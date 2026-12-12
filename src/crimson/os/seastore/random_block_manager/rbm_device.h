@@ -5,6 +5,7 @@
 
 #include "crimson/os/seastore/seastore_types.h"
 #include "crimson/os/seastore/random_block_manager.h"
+#include "crimson/os/seastore/extblkdev_provider.h"
 #include "crimson/os/seastore/device.h"
 
 namespace ceph {
@@ -62,8 +63,11 @@ using open_ertr = crimson::errorator<
 using nvme_command_ertr = crimson::errorator<
   crimson::ct_error::input_output_error>;
 
+// Must match BlockIODriver::discard_ertr: NVMeIODriver derives from
+// BlockIODriver and inherits its discard().
 using discard_ertr = crimson::errorator<
-  crimson::ct_error::input_output_error>;
+  crimson::ct_error::input_output_error,
+  crimson::ct_error::operation_not_supported>;
 
 constexpr uint32_t RBM_SUPERBLOCK_SIZE = 4096;
 
@@ -86,6 +90,9 @@ public:
 protected:
   device_superblock_t super;
   device_shard_info_t shard_info;
+  // Set up during do_shard_mount() when an ExtBlkDev plugin claims the
+  // device; null otherwise, which is the normal case for ordinary drives.
+  ExtBlkDevProviderRef capability;
   uint32_t device_shard_nums = 0;
   store_index_t store_index = 0;
   bool shard_status = true;
@@ -151,6 +158,11 @@ public:
     uint64_t offset,
     uint64_t len) { return seastar::now(); }
 
+  /// False when discard() will never reach the device, so SeaStore can skip
+  /// the discard pipeline and tell the operator instead of silently
+  /// believing space was reclaimed.
+  virtual bool is_discard_supported() const { return false; }
+
   virtual open_ertr::future<> open(
       const std::string& path,
       seastar::open_flags mode) = 0;
@@ -163,6 +175,29 @@ public:
   bool is_end_to_end_data_protection() const final {
     return super.is_end_to_end_data_protection();
   }
+
+  ExtBlkDevProvider* get_capability_provider() const final {
+    return capability.get();
+  }
+
+  bool needs_discard_reconciliation() const final {
+    return !super.clean_unmount;
+  }
+
+  seastar::future<> record_mount_state(bool clean) final;
+
+  /**
+   * This shard's share of the device's logical address space.
+   *
+   * Device-level capacity figures are scaled by this so that, when
+   * SeaStore::stat() sums across shards, the result is the device's capacity
+   * rather than N times it. See the apportionment argument in
+   * doc/dev/crimson/FCM_Crimson_Design.md.
+   */
+  double get_partition_frac() const;
+
+  /// Detect and attach an ExtBlkDev plugin. Called from do_shard_mount().
+  seastar::future<> attach_capability_provider();
 
   virtual nvme_command_ertr::future<> initialize_nvme_features() { 
     return nvme_command_ertr::now(); 

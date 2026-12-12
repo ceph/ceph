@@ -1468,12 +1468,19 @@ seastar::future<> OSDSingletonState::send_incremental_map_to_osd(
 void OSDSingletonState::update_osd_stat(
   epoch_t up_epoch,
   const Heartbeat::osds_t& peers,
-  const store_statfs_t& st)
+  const store_statfs_t& st,
+  osd_alert_list_t alerts)
 {
   osd_stat_seq++;
   osd_stat.up_from = up_epoch;
   osd_stat.hb_peers = peers;
   osd_stat.statfs = st;
+  // os_alerts is keyed by OSD id, as classic's OSD::heartbeat() does: the
+  // monitor merges each OSD's map into the cluster-wide view.
+  osd_stat.os_alerts.clear();
+  if (!alerts.empty()) {
+    osd_stat.os_alerts[whoami].swap(alerts);
+  }
   osd_stat.seq = (static_cast<uint64_t>(up_epoch) << 32
   ) | osd_stat_seq;
 }

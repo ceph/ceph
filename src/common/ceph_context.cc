@@ -83,16 +83,30 @@ using ceph::HeartbeatMap;
 
 
 #ifdef WITH_CRIMSON
+#include "crimson/common/plugin_registry.h"
+
 namespace crimson::common {
 CephContext::CephContext()
   : _conf{crimson::common::local_conf()},
     _perf_counters_collection{crimson::common::local_perf_coll()},
-    _crypto_random{std::make_unique<CryptoRandom>()}
+    _crypto_random{std::make_unique<CryptoRandom>()},
+    _plugin_registry{new crimson::common::PluginRegistry(this)}
 {}
 
-// define the dtor in .cc as CryptoRandom is an incomplete type in the header
-CephContext::~CephContext()
+CephContext::CephContext(CephContext&& o) noexcept
+  : _conf{o._conf},
+    _perf_counters_collection{o._perf_counters_collection},
+    _crypto_random{std::move(o._crypto_random)},
+    _plugin_registry{std::exchange(o._plugin_registry, nullptr)},
+    nref{o.nref}
 {}
+
+// define the dtor in .cc as CryptoRandom and PluginRegistry are incomplete
+// types in the header
+CephContext::~CephContext()
+{
+  delete _plugin_registry;
+}
 
 uint32_t CephContext::get_module_type() const
 {

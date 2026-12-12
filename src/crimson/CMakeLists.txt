@@ -22,6 +22,7 @@ set(crimson_common_srcs
   common/fatal_signal.cc
   common/formatter.cc
   common/perf_counters_collection.cc
+  common/plugin_registry.cc
   common/log.cc
   common/logclient.cc
   common/operation.cc

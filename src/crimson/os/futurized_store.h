@@ -66,6 +66,16 @@ public:
     // the client resends. Default false.
     virtual bool is_storage_full() const { return false; }
 
+    /**
+     * Append any objectstore-level health warnings for this shard.
+     *
+     * The classic OSD gets these from BlueStore::statfs(buf, alerts); the
+     * monitor already knows how to aggregate osd_stat_t::os_alerts into
+     * health output (PGMap.cc), so populating it is all that was missing
+     * under Crimson. Default: nothing to report.
+     */
+    virtual void collect_alerts(osd_alert_list_t &alerts) const {}
+
     using CollectionRef = boost::intrusive_ptr<FuturizedCollection>;
     using base_errorator = crimson::errorator<crimson::ct_error::input_output_error>;
     using read_errorator = crimson::errorator<crimson::ct_error::enoent,
@@ -281,6 +291,19 @@ public:
   virtual mkfs_ertr::future<> mkfs(uuid_d new_osd_fsid) = 0;
 
   virtual seastar::future<store_statfs_t> stat() const = 0;
+
+  /// Merge every shard's objectstore health warnings. See
+  /// Shard::collect_alerts().
+  virtual seastar::future<osd_alert_list_t> collect_alerts() const {
+    return seastar::make_ready_future<osd_alert_list_t>();
+  }
+
+  /// Device properties worth reporting in `ceph osd metadata`, e.g. the
+  /// physical and logical size of a compressing drive.
+  virtual seastar::future<std::map<std::string, std::string>>
+  get_device_metadata() const {
+    return seastar::make_ready_future<std::map<std::string, std::string>>();
+  }
 
   virtual seastar::future<store_statfs_t> pool_statfs(int64_t pool_id) const = 0;
 

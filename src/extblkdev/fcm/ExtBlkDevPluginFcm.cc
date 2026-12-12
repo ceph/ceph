@@ -8,6 +8,7 @@
 
 #include "ceph_ver.h"
 #include "extblkdev/ExtBlkDevInterface.h"
+#include "extblkdev/fcm/fcm_log_page.h"
 #include "common/blkdev.h"
 #include "include/stringify.h"
 #include "include/compat.h"
@@ -62,8 +63,10 @@ class ExtBlkDevFcm : public ceph::ExtBlkDevInterface
   class fcm_dev{
     int fd = -1; //! file descriptor for underlying device, used for issueing log queries
     std::string fcm_devname; //! name of the underlying fcm device
-    uint64_t log[4]; //! utilization queried from device log page (0xCA)
-    uint64_t dedup_log[4]; //! dedup stats queried from device log page (0xE0): [NAS, NML, NLO, SPU]
+    //! utilization queried from device log page (0xCA)
+    ceph::extblkdev::fcm::utilization_log_t log;
+    //! dedup stats queried from device log page (0xE0): [NAS, NML, NLO, SPU]
+    ceph::extblkdev::fcm::dedup_log_t dedup_log;
 
   public:
     fcm_dev(const std::string& name):fcm_devname(name){}
@@ -73,26 +76,8 @@ class ExtBlkDevFcm : public ceph::ExtBlkDevInterface
     }
     int query_log()
     {
-      // fetch only 4 numbers from the log
-
-      // number of bytes to transfer
-      unsigned log_size=sizeof(log);
-      // number of double word (32b) blocks
-      uint32_t num_dw = (log_size >> 2) - 1;
-
-      struct nvme_passthru_cmd cmd = {
-        .opcode     = 2, // get admin log page
-        .nsid       = 0xffffffff, // nsid == all
-        .addr       = (__u64)(uintptr_t)log,
-        .data_len   = log_size,
-        .cdw10      = 202 | ((num_dw & 0xffff)<<16), // log 202 contains phys util number
-        .cdw11      = num_dw>>16,
-        .cdw12      = 280, // avail numbers start at offset 280
-        .cdw13      = 0,
-        .cdw14      = 0,
-        .timeout_ms = 0,
-      };
-
+      // fetch only 4 numbers from the log; see fcm_log_page.h for the layout
+      auto cmd = ceph::extblkdev::fcm::make_utilization_cmd(log);
       int rc=ioctl(fd, NVME_IOCTL_ADMIN_CMD, &cmd);
       if(rc<0)
 	return -errno;
@@ -101,22 +86,7 @@ class ExtBlkDevFcm : public ceph::ExtBlkDevInterface
     int query_dedup_log()
     {
       // fetch 4 dedup counters from log page 0xE0: NAS, NML, NLO, SPU
-      unsigned log_size = sizeof(dedup_log);
-      uint32_t num_dw   = (log_size >> 2) - 1;
-
-      struct nvme_passthru_cmd cmd = {
-        .opcode     = 2,            // get admin log page
-        .nsid       = 0xffffffff,   // nsid == all
-        .addr       = (__u64)(uintptr_t)dedup_log,
-        .data_len   = log_size,
-        .cdw10      = 0xE0 | ((num_dw & 0xffff) << 16), // log page 0xE0 (dedup stats)
-        .cdw11      = num_dw >> 16,
-        .cdw12      = 0,            // NAS/NML/NLO/SPU start at offset 0
-        .cdw13      = 0,
-        .cdw14      = 0,
-        .timeout_ms = 0,
-      };
-
+      auto cmd = ceph::extblkdev::fcm::make_dedup_cmd(dedup_log);
       int rc = ioctl(fd, NVME_IOCTL_ADMIN_CMD, &cmd);
       if (rc < 0)
         return -errno;
@@ -132,22 +102,18 @@ class ExtBlkDevFcm : public ceph::ExtBlkDevInterface
       }
       return 0;
     }
-    uint64_t get_device_physical_size() const {return log[0];}
-    uint64_t get_device_physical_util() const {return log[1];}
-    uint64_t get_device_physical_avail() const {
-      int64_t avail=get_device_physical_size()-get_device_physical_util();
-      return avail<0 ? 0 : avail;}
-    uint64_t get_device_logical_size() const {return log[2];}
-    uint64_t get_device_logical_util() const {return log[3];}
-    uint64_t get_device_logical_avail() const {
-      int64_t avail=get_device_logical_size()-get_device_logical_util();
-      return avail<0 ? 0 : avail;}
+    uint64_t get_device_physical_size() const {return log.physical_size();}
+    uint64_t get_device_physical_util() const {return log.physical_util();}
+    uint64_t get_device_physical_avail() const {return log.physical_avail();}
+    uint64_t get_device_logical_size() const {return log.logical_size();}
+    uint64_t get_device_logical_util() const {return log.logical_util();}
+    uint64_t get_device_logical_avail() const {return log.logical_avail();}
     // dedup log accessors (log page 0xE0)
     // NAS and NML are in units of DSS (Drive Slot Size = 16 kB, multiply by 16384 for bytes)
-    uint64_t get_device_dedup_nas() const { return dedup_log[0]; } // active slots (DSS units, 16 kB)
-    uint64_t get_device_dedup_nml() const { return dedup_log[1]; } // mapped LBAs (DSS units, 16 kB)
-    uint64_t get_device_dedup_nlo() const { return dedup_log[2]; } // LBAs overwritten (monotonic counter)
-    uint64_t get_device_dedup_spu() const { return dedup_log[3]; } // NAND bytes used by dedup (bytes)
+    uint64_t get_device_dedup_nas() const { return dedup_log.active_slots(); }
+    uint64_t get_device_dedup_nml() const { return dedup_log.mapped_lbas(); }
+    uint64_t get_device_dedup_nlo() const { return dedup_log.overwritten_lbas(); }
+    uint64_t get_device_dedup_spu() const { return dedup_log.dedup_nand_bytes(); }
   };
 
   std::vector<fcm_dev> fcm_devices;
@@ -457,7 +423,8 @@ public:
         dout(10) << __func__ << "found device=" << device
                  << " vendor=" << vendor << " at " << devpath << dendl;
         // get vendor and device id of underlying hardware, compare with FCM ids
-        if (vendor == 0x1014 && device == 0x0634) {
+        if (vendor == ceph::extblkdev::fcm::FCM_PCI_VENDOR_ID &&
+            device == ceph::extblkdev::fcm::FCM_PCI_DEVICE_ID) {
           fcm_devices.push_back(fcm_dev(d));
           dout(1) << __func__ << " Found FCM vendor/device id on " << d << dendl;
         }
@@ -663,6 +630,9 @@ public:
     // set SYS_ADMIN capability in permitted set
     return cap_set_flag(caps, CAP_PERMITTED, 1, adm, CAP_SET);
   }
+  // the base class also declares a tunables-aware overload
+  using ceph::ExtBlkDevPlugin::factory;
+
   int factory(const std::string& logdevname,
 	      ceph::ExtBlkDevInterfaceRef& ext_blk_dev)
   {

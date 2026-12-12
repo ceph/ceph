@@ -67,6 +67,9 @@ public:
   nvme_command_ertr::future<int> pass_through_io(
     nvme_io_command_t &io_cmd) final;
 
+  // SPDK discard would need an NVMe Dataset Management command this driver
+  // does not model; say so rather than silently appear to reclaim space.
+  bool is_discard_supported() const final { return false; }
   discard_ertr::future<> discard(uint64_t offset, uint64_t len) final;
 
 private:

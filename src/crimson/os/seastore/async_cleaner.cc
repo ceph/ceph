@@ -11,6 +11,7 @@
 
 #include "common/ceph_time_fmt.h"
 #include "crimson/os/seastore/async_cleaner.h"
+#include "crimson/os/seastore/extblkdev_provider.h"
 #include "crimson/os/seastore/backref_manager.h"
 #include "crimson/os/seastore/lba_manager.h"
 #include "crimson/os/seastore/transaction_manager.h"
@@ -1975,6 +1976,108 @@ RBMCleaner::RBMCleaner(
     backref_manager(backref_manager),
     lba_manager(lba_manager)
 {}
+
+namespace {
+
+/**
+ * Replace logical capacity figures with the physical capacity an ExtBlkDev
+ * plugin reports, summed over the devices that have one.
+ *
+ * This is the whole point of the feature: on a compressing drive the logical
+ * address space is several times the physical media, so an OSD that reports
+ * logical capacity will keep allocating long after the media is gone and
+ * will eventually take a hard ENOSPC from the drive -- at which point
+ * SeaStore cannot even write the metadata that deleting objects requires.
+ *
+ * `available` takes the minimum of the two views, exactly as
+ * BlueStore::_get_statfs_overall() does: the store is limited by whichever
+ * of its own allocator and the physical media is more constrained. That
+ * single min() is the entire safety property.
+ *
+ * Devices whose plugin has no fresh answer are skipped, which degrades to
+ * the logical figures plus a health warning rather than to a guess.
+ */
+template <typename DeviceIter>
+void apply_capability_over(store_statfs_t &st, DeviceIter begin, DeviceIter end)
+{
+  uint64_t phys_total = 0;
+  uint64_t phys_avail = 0;
+  bool any = false;
+  for (auto it = begin; it != end; ++it) {
+    const Device *dev = *it;
+    if (!dev) {
+      continue;
+    }
+    auto *provider = dev->get_capability_provider();
+    if (!provider) {
+      continue;
+    }
+    auto cap = provider->get_state();
+    if (!cap) {
+      continue;
+    }
+    any = true;
+    phys_total += cap->physical_total;
+    phys_avail += cap->physical_avail;
+  }
+  if (!any) {
+    return;
+  }
+  st.total = phys_total;
+  st.available = std::min(st.available, phys_avail);
+  // Keep the triple self-consistent: OSD::check_full_status() derives its
+  // ratio from (total - available), so `allocated` must agree with that
+  // rather than with the raw physical utilisation.
+  st.allocated = st.total - st.available;
+}
+
+}
+
+seastar::future<> SegmentCleaner::reconcile_discards()
+{
+  if (!sm_group) {
+    co_return;
+  }
+  for (auto *sm : sm_group->get_segment_managers()) {
+    if (sm) {
+      co_await sm->reconcile_discards();
+    }
+  }
+}
+
+void SegmentCleaner::apply_device_capability(store_statfs_t &st) const
+{
+  if (!sm_group) {
+    return;
+  }
+  auto sms = sm_group->get_segment_managers();
+  std::vector<const Device*> devices(sms.begin(), sms.end());
+  apply_capability_over(st, devices.begin(), devices.end());
+}
+
+seastar::future<> RBMCleaner::reconcile_discards()
+{
+  if (!rb_group) {
+    co_return;
+  }
+  for (auto *rbm : rb_group->get_rb_managers()) {
+    if (rbm) {
+      co_await rbm->reconcile_discards();
+    }
+  }
+}
+
+void RBMCleaner::apply_device_capability(store_statfs_t &st) const
+{
+  if (!rb_group) {
+    return;
+  }
+  std::vector<const Device*> devices;
+  for (auto *rbm : rb_group->get_rb_managers()) {
+    devices.push_back(rbm->get_device());
+  }
+  apply_capability_over(st, devices.begin(), devices.end());
+}
 
 void RBMCleaner::print(std::ostream &os, bool is_detailed) const
 {

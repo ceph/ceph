@@ -22,3 +22,12 @@ else()
   add_custom_target(extblkdev_plugins DEPENDS
       ceph_ebd_vdo)
 endif()
+
+if(WITH_CRIMSON AND HAVE_BLKID)
+  # crimson-osd depends on this target rather than extblkdev_plugins, so that
+  # a Crimson build does not have to produce the classic plugins and vice
+  # versa.
+  add_custom_target(crimson_extblkdev_plugins DEPENDS
+      ceph_ebd_fcm_crimson
+      ceph_ebd_fcm_fake)
+endif()

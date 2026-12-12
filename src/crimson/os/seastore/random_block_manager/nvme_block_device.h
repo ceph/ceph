@@ -80,6 +80,10 @@ public:
 
   close_ertr::future<> close() override;
 
+  bool is_discard_supported() const final {
+    return driver && driver->is_discard_supported();
+  }
+
   discard_ertr::future<> discard(
     uint64_t offset,
     uint64_t len) override;

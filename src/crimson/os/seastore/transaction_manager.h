@@ -1255,6 +1255,12 @@ public:
     return epm->get_stat();
   }
 
+  /// Discard everything currently free. Run in the background after an
+  /// unclean mount; see AsyncCleaner::reconcile_discards.
+  seastar::future<> reconcile_discards() {
+    return epm->reconcile_discards();
+  }
+
   bool is_storage_full() const {
     return epm->is_storage_full();
   }

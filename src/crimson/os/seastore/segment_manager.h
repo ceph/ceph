@@ -121,6 +121,9 @@ public:
     crimson::ct_error::enoent>;
   virtual release_ertr::future<> release(segment_id_t id) = 0;
 
+  /// Discard every segment currently in state EMPTY. See BlockSegmentManager.
+  virtual seastar::future<> reconcile_discards() { return seastar::now(); }
+
   /* Methods for discovering device geometry, segmentid set, etc */
   virtual segment_off_t get_segment_size() const = 0;
   virtual device_segment_id_t get_num_segments() const {

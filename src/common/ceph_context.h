@@ -73,6 +73,8 @@ namespace ceph {
 
 #ifdef WITH_CRIMSON
 namespace crimson::common {
+class PluginRegistry;
+
 class CephContext {
 public:
   CephContext();
@@ -81,7 +83,9 @@ public:
 	      int = 0)
     : CephContext{}
   {}
-  CephContext(CephContext&&) = default;
+  // Defined out of line: the raw _plugin_registry below has to be stolen
+  // rather than copied, or both objects would delete it.
+  CephContext(CephContext&&) noexcept;
   ~CephContext();
 
   uint32_t get_module_type() const;
@@ -91,12 +95,33 @@ public:
   }
   CryptoRandom* random() const;
   PerfCountersCollectionImpl* get_perfcounters_collection();
+  /**
+   * Registry of dlopen()ed plugins (erasure-code, extblkdev, ...).
+   *
+   * Crimson needs this so that out-of-tree ExtBlkDev plugins -- which report
+   * the real physical capacity of thin-provisioned/compressing drives -- can be
+   * loaded without being compiled into the OSD. See
+   * doc/dev/crimson/FCM_Crimson_Design.md.
+   *
+   * NOTE: a plugin is dlopen()ed into one process-wide namespace but Crimson is
+   * sharded. The registry itself is only mutated during preload (before any
+   * sharded service is up); plugin instances created from it are owned by the
+   * component that created them and must honour that component's threading
+   * contract (see ExtBlkDevInterface.h).
+   */
+  crimson::common::PluginRegistry *get_plugin_registry() {
+    return _plugin_registry;
+  }
   crimson::common::ConfigProxy& _conf;
   crimson::common::PerfCountersCollection& _perf_counters_collection;
   CephContext* get();
   void put();
 private:
   std::unique_ptr<CryptoRandom> _crypto_random;
+  // Raw rather than unique_ptr: the defaulted move constructor below would
+  // otherwise need PluginRegistry to be complete in every translation unit
+  // that includes this header. The classic CephContext does the same.
+  crimson::common::PluginRegistry *_plugin_registry = nullptr;
   unsigned nref = 1;
 };
 }

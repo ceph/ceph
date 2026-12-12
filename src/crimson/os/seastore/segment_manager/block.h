@@ -13,6 +13,8 @@
 #include "crimson/common/layout.h"
 
 #include "crimson/os/seastore/block_io_driver.h"
+#include "crimson/os/seastore/discard_queue.h"
+#include "crimson/os/seastore/extblkdev_provider.h"
 #include "crimson/os/seastore/seastore_dma_alloc.h"
 #include "crimson/os/seastore/segment_manager.h"
 
@@ -167,6 +169,22 @@ public:
     return superblock.segment_size;
   }
 
+  ExtBlkDevProvider* get_capability_provider() const override {
+    return capability.get();
+  }
+
+  DiscardQueue* get_discard_queue() { return discard_queue.get(); }
+
+  /**
+   * Discard every segment currently in state EMPTY.
+   *
+   * Run after an unclean shutdown. The segment state tracker is persisted
+   * before release() returns, so after any restart an EMPTY segment is known
+   * to hold nothing live -- which makes re-discarding it both safe and
+   * sufficient, with no intent log to maintain.
+   */
+  seastar::future<> reconcile_discards();
+
   device_set_t& get_cache_devices() override {
     return superblock.config.cache_devices;
   }
@@ -224,6 +242,10 @@ private:
   device_shard_info_t shard_info;
   device_superblock_t superblock;
   BlockIODriverRef driver;
+  // Set up during shard_mount() when an ExtBlkDev plugin claims the device;
+  // null otherwise, which is the normal case for ordinary drives.
+  ExtBlkDevProviderRef capability;
+  DiscardQueueRef discard_queue;
 
   size_t get_offset(paddr_t addr) {
     auto& seg_addr = addr.as_seg_paddr();
@@ -247,6 +269,10 @@ private:
   // create the I/O driver for this shard and open the underlying device,
   // returning its detected {size, block_size}. Stores the driver in `driver`.
   access_ertr::future<seastar::stat_data> open_driver();
+
+  double get_partition_frac() const;
+  /// Detect and attach an ExtBlkDev plugin, and create the discard queue.
+  mount_ret attach_capability_provider();
 
   // shard 0 mkfs
   mkfs_ret primary_mkfs(device_config_t);

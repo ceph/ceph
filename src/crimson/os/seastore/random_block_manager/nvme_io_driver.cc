@@ -14,6 +14,7 @@
 #include "include/buffer.h"
 #include "nvme_io_driver.h"
 #include "crimson/os/seastore/logging.h"
+#include "crimson/os/seastore/block_io_driver.h"
 #ifdef HAVE_CRIMSON_SPDK
 #include "spdk_nvme_io_driver.h"
 #endif
@@ -44,6 +45,11 @@ class KernelNVMeIODriver final : public NVMeIODriver {
 
   uint32_t stream_index_to_open = WRITE_LIFE_NOT_SET;
   uint32_t stream_id_count = 1; // stream is disabled, defaultly.
+
+  // Which discard primitive applies, and whether the device has already
+  // refused one. See raw_discard() in block_io_driver.h.
+  bool is_block_device = false;
+  bool discard_unsupported = false;
 
   open_ertr::future<> open_for_io(
     const std::string &in_path, seastar::open_flags mode)
@@ -116,6 +122,7 @@ public:
 
     seastar::stat_data stat = co_await seastar::file_stat(
       in_path, seastar::follow_symlink::yes);
+    is_block_device = (stat.type == seastar::directory_entry_type::block_device);
     stat.size = co_await device.size();
     // LBA format provides the LBA size (power of 2); fall back to the RBM
     // superblock size when identify is unavailable.
@@ -210,8 +217,34 @@ public:
     co_return ret;
   }
 
+  bool is_discard_supported() const final {
+    return !discard_unsupported;
+  }
+
   discard_ertr::future<> discard(uint64_t offset, uint64_t len) final {
-    co_return co_await device.discard(offset, len);
+    LOG_PREFIX(KernelNVMeIODriver::discard);
+    if (discard_unsupported) {
+      return crimson::ct_error::operation_not_supported::make();
+    }
+    if (len == 0) {
+      return discard_ertr::now();
+    }
+    return raw_discard(device, is_block_device, offset, len
+    ).then([this, FNAME, offset, len](int r) -> discard_ertr::future<> {
+      if (r == 0) {
+        return discard_ertr::now();
+      }
+      if (r == -EOPNOTSUPP) {
+        // Latch off rather than retry forever; SeaStore falls back to
+        // releasing space without discarding it and warns the operator.
+        ERROR("poffset=0x{:x}~0x{:x} discard unsupported, "
+              "disabling discard for this device", offset, len);
+        discard_unsupported = true;
+        return crimson::ct_error::operation_not_supported::make();
+      }
+      ERROR("poffset=0x{:x}~0x{:x} discard failed -- {}", offset, len, r);
+      return crimson::ct_error::input_output_error::make();
+    });
   }
 
   // ---- data path -------------------------------------------------------

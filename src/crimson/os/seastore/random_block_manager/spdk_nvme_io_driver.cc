@@ -213,8 +213,10 @@ nvme_command_ertr::future<int> SPDKNVMeIODriver::pass_through_io(
 discard_ertr::future<> SPDKNVMeIODriver::discard(uint64_t, uint64_t)
 {
   // TRIM is advisory; SPDK dataset-management deallocate is not implemented in
-  // this first version, so discard is a no-op (no correctness impact).
-  return discard_ertr::now();
+  // this first version. Report it as unsupported rather than silently
+  // succeeding: SeaStore must not believe space was reclaimed when it was
+  // not, or it will under-report utilisation on a compressing drive.
+  return crimson::ct_error::operation_not_supported::make();
 }
 
 ceph::unique_leakable_ptr<ceph::buffer::raw>

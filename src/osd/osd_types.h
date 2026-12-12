@@ -41,6 +41,7 @@
 #endif
 
 #include "include/mempool.h"
+#include "osd/osd_alert_types.h"
 #include "common/fmt_common.h"
 
 #include "msg/msg_types.h"
@@ -144,9 +145,6 @@ std::string ceph_osd_op_flag_string(unsigned flags);
 /// conver CEPH_OSD_ALLOC_HINT_FLAG_* op flags to a std::string
 std::string ceph_osd_alloc_hint_flag_string(unsigned flags);
 
-typedef std::map<std::string,std::string> osd_alert_list_t;
-/// map osd id -> alert_list_t
-typedef std::map<int, osd_alert_list_t> osd_alerts_t;
 void dump(ceph::Formatter* f, const osd_alerts_t& alerts);
 
 

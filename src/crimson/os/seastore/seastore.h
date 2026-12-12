@@ -13,6 +13,7 @@
 #include <vector>
 
 #include <seastar/core/future.hh>
+#include <seastar/core/gate.hh>
 #include <seastar/core/lowres_clock.hh>
 #include <seastar/core/metrics_types.hh>
 
@@ -222,6 +223,12 @@ public:
     bool is_storage_full() const override final {
       return transaction_manager ? transaction_manager->is_storage_full() : false;
     }
+
+    void collect_alerts(osd_alert_list_t &alerts) const override final;
+
+    /// Device properties worth reporting in `ceph osd metadata`, from
+    /// whichever ExtBlkDev plugin is attached. Empty when none is.
+    std::map<std::string, std::string> get_device_metadata() const;
 
     omap_root_t select_log_omap_root(Onode& onode) const;
 
@@ -803,6 +810,9 @@ public:
     Device* primary_device = nullptr;
     std::vector<Device*> cache_devices;
     std::vector<Device*> data_devices;
+    // Holds the background discard reconciliation sweep, so umount() waits
+    // for it rather than tearing the device out from under it.
+    seastar::gate discard_sweep_gate;
     TransactionManagerRef transaction_manager;
     collection_manager::FlatCollectionManagerRef collection_manager;
     OnodeManagerRef onode_manager;
@@ -860,6 +870,9 @@ public:
   }
 
   seastar::future<store_statfs_t> stat() const override;
+  seastar::future<osd_alert_list_t> collect_alerts() const override;
+  seastar::future<std::map<std::string, std::string>>
+  get_device_metadata() const override;
   seastar::future<store_statfs_t> pool_statfs(int64_t pool_id) const override;
   seastar::future<bool> is_any_shard_storage_full() const override;
 

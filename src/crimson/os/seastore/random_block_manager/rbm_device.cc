@@ -81,6 +81,37 @@ RBMDevice::mkfs_ret RBMDevice::do_primary_mkfs(device_config_t config,
     "Invalid error open in RBMDevice::do_primary_mkfs")
   );
   co_await initialize_nvme_features();
+
+  // Discard the whole device before laying down the superblock. Without
+  // this, redeploying an OSD on a compressing drive leaves the previous
+  // tenant's data occupying physical media even though the store is
+  // logically empty -- the drive has no idea the host threw the data away.
+  if (crimson::common::get_conf<bool>("seastore_discard_on_mkfs") &&
+      is_discard_supported()) {
+    const uint64_t max_len = crimson::common::get_conf<Option::size_t>(
+      "seastore_discard_max_length").value;
+    const uint64_t total = (*st).size;
+    LOG_PREFIX(RBMDevice::do_primary_mkfs);
+    INFO("{} discarding whole device, 0x{:x} bytes",
+         device_id_printer_t{get_device_id()}, total);
+    for (uint64_t pos = 0; pos < total; pos += max_len) {
+      uint64_t chunk = std::min<uint64_t>(max_len, total - pos);
+      bool ok = co_await discard(pos, chunk
+      ).safe_then([] {
+        return seastar::make_ready_future<bool>(true);
+      }).handle_error(crimson::ct_error::all_same_way([] {
+        return seastar::make_ready_future<bool>(false);
+      }));
+      if (!ok) {
+        // Not fatal: mkfs still produces a usable store, the drive just
+        // starts out holding stale data.
+        WARN("{} whole-device discard failed at 0x{:x}, continuing",
+             device_id_printer_t{get_device_id()}, pos);
+        break;
+      }
+    }
+  }
+
   co_await write_rbm_superblock(
   ).handle_error(
     mkfs_ertr::pass_further{},
@@ -231,6 +262,95 @@ RBMDevice::mount_ret RBMDevice::do_shard_mount()
   shard_info = s.shard_infos[seastar::this_shard_id() + seastar::this_smp_shard_count() * store_index];
   INFO("{} read {}", device_id_printer_t{get_device_id()}, shard_info);
   s.validate();
+
+  co_await attach_capability_provider();
+}
+
+double RBMDevice::get_partition_frac() const
+{
+  // Every shard carves its slice out of one logical address space, and the
+  // drive compresses uniformly across that space, so a shard's expected
+  // share of the physical media is its share of the logical space. Summing
+  // the scaled figures across shards reproduces the device total exactly,
+  // because the fractions sum to 1 by construction.
+  uint64_t total = 0;
+  for (const auto &si : super.shard_infos) {
+    total += si.size;
+  }
+  if (total == 0 || shard_info.size == 0) {
+    return 1.0;
+  }
+  return static_cast<double>(shard_info.size) / static_cast<double>(total);
+}
+
+seastar::future<> RBMDevice::record_mount_state(bool clean)
+{
+  LOG_PREFIX(RBMDevice::record_mount_state);
+  // Runs on the root device object, which holds no open handle outside
+  // mkfs, so open around the write. Three small I/Os at mount and unmount
+  // is a cheap price for not having N shards race on one superblock.
+  //
+  // Every failure here is non-fatal and deliberately so: the worst outcome
+  // is that the next mount runs a reconciliation sweep it did not need, or
+  // skips one it did -- and the latter cannot happen, because a failure to
+  // write `true` leaves the flag at `false`.
+  bool opened = co_await open(get_device_path(),
+    seastar::open_flags::rw | seastar::open_flags::dsync
+  ).safe_then([] {
+    return seastar::make_ready_future<bool>(true);
+  }).handle_error(crimson::ct_error::all_same_way([] {
+    return seastar::make_ready_future<bool>(false);
+  }));
+  if (!opened) {
+    WARN("{} cannot open device to record mount state",
+         device_id_printer_t{get_device_id()});
+    co_return;
+  }
+
+  auto st = co_await stat_device(
+  ).safe_then([](auto st) {
+    return seastar::make_ready_future<std::optional<seastar::stat_data>>(st);
+  }).handle_error(crimson::ct_error::all_same_way([] {
+    return seastar::make_ready_future<std::optional<seastar::stat_data>>();
+  }));
+
+  if (st) {
+    super.block_size = (*st).block_size;
+    auto sb = co_await read_rbm_superblock(RBM_START_ADDRESS
+    ).safe_then([](auto sb) {
+      return seastar::make_ready_future<std::optional<device_superblock_t>>(sb);
+    }).handle_error(crimson::ct_error::all_same_way([] {
+      return seastar::make_ready_future<std::optional<device_superblock_t>>();
+    }));
+    if (sb) {
+      super = *sb;
+      super.clean_unmount = clean;
+      co_await write_rbm_superblock().handle_error(
+        crimson::ct_error::all_same_way([] {
+          return seastar::now();
+        }));
+      DEBUG("{} clean_unmount={}",
+            device_id_printer_t{get_device_id()}, clean);
+    } else {
+      WARN("{} cannot read superblock to record mount state",
+           device_id_printer_t{get_device_id()});
+    }
+  }
+
+  co_await close().handle_error(crimson::ct_error::all_same_way([] {
+    return seastar::now();
+  }));
+}
+
+seastar::future<> RBMDevice::attach_capability_provider()
+{
+  LOG_PREFIX(RBMDevice::attach_capability_provider);
+  capability = co_await ExtBlkDevProvider::detect(
+    get_device_path(), get_partition_frac(), get_device_id());
+  if (capability) {
+    INFO("{} capability provider \"{}\" attached",
+         device_id_printer_t{get_device_id()}, capability->get_plugin_id());
+  }
 }
 
 read_ertr::future<uint32_t> RBMDevice::get_shard_nums()

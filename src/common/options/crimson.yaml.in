@@ -568,3 +568,253 @@ options:
   level: dev
   default: false
   desc: Inject read errors for testing scrub and repair functionality
+
+# -----------------------------------------------------------------------
+# ExtBlkDev support for SeaStore (thin-provisioned / compressing drives)
+# See doc/dev/crimson/FCM_Crimson_Design.md
+# -----------------------------------------------------------------------
+
+- name: seastore_extblkdev_plugins
+  type: str
+  level: advanced
+  desc: ExtBlkDev plugins SeaStore should try to load, space separated
+  long_desc: Plugins report the real physical (post-compression,
+    post-deduplication) capacity of thin-provisioned drives such as IBM
+    FlashCore Modules, so that SeaStore reports true capacity and stops
+    accepting writes before the drive's physical media is exhausted.
+    Each name is loaded as <plugin_dir>/extblkdev/libceph_ebd_<name>.so.
+    Crimson requires plugins built against crimson-common, hence the
+    _crimson suffix on the in-tree FCM plugin. "fcm_fake" is a simulator for
+    test clusters without FCM hardware; it reports SIMULATED capacity and
+    raises a permanent health warning saying so. Unset (the default)
+    disables the feature entirely, and no plugin is dlopen()ed.
+  see_also:
+  - seastore_require_extblkdev_plugin
+  - seastore_enable_discard
+  flags:
+  - startup
+
+- name: seastore_require_extblkdev_plugin
+  type: bool
+  level: advanced
+  desc: Warn if the plugin recorded at mkfs is not active at mount
+  long_desc: When a device was created with an ExtBlkDev plugin attached, the
+    plugin's absence later means SeaStore silently reverts to reporting the
+    drive's inflated logical capacity. With this set, that condition raises a
+    SEASTORE_DEVICE health warning instead of passing unnoticed. Mirrors
+    bluestore_use_ebd.
+  default: true
+  see_also:
+  - seastore_extblkdev_plugins
+
+- name: seastore_extblkdev_query_interval
+  type: secs
+  level: advanced
+  desc: How often to re-read device capacity from the ExtBlkDev plugin
+  long_desc: The query is a blocking device ioctl issued from a dedicated
+    non-reactor thread. Unobserved physical consumption is bounded by
+    write_bandwidth x this interval, so it must stay well below the headroom
+    reserved by seastore_extblkdev_delete_reserve_ratio.
+  default: 15
+  min: 1
+  see_also:
+  - seastore_extblkdev_stale_timeout
+
+- name: seastore_extblkdev_stale_timeout
+  type: secs
+  level: advanced
+  desc: Age at which cached ExtBlkDev capacity is no longer trusted
+  long_desc: After this long without a successful query, SeaStore stops using
+    the plugin's figures and falls back to the device's logical capacity,
+    raising a health warning. Falling back is deliberate - a frozen stale
+    figure that happens to say "plenty of room" is more dangerous than a
+    visibly wrong figure accompanied by an alert.
+  default: 120
+  min: 1
+  see_also:
+  - seastore_extblkdev_query_interval
+
+- name: seastore_extblkdev_delete_reserve_ratio
+  type: float
+  level: advanced
+  desc: Fraction of physical capacity withheld so deletes can always proceed
+  long_desc: SeaStore must write metadata in order to delete an object, so the
+    store has to refuse writes while physical media still remains, or the pool
+    becomes unrecoverable. This reserve is subtracted from the reported
+    available bytes, making every downstream consumer (full ratios, monitor,
+    the per-shard failsafe) treat the device as full while the reserve is
+    still intact.
+  default: 0.02
+  min: 0
+  max: 0.5
+  see_also:
+  - seastore_extblkdev_delete_reserve_min
+
+- name: seastore_extblkdev_delete_reserve_min
+  type: size
+  level: advanced
+  desc: Lower bound for the delete reserve
+  default: 8_G
+  see_also:
+  - seastore_extblkdev_delete_reserve_ratio
+
+# -----------------------------------------------------------------------
+# Discard / TRIM
+# -----------------------------------------------------------------------
+
+- name: seastore_enable_discard
+  type: bool
+  level: advanced
+  desc: Discard (TRIM) device space as SeaStore frees it
+  long_desc: On a compressing or thin-provisioned drive, space that SeaStore
+    has freed but not discarded is a permanent loss of physical capacity, not
+    merely a performance cost. Enabling this is effectively mandatory with an
+    ExtBlkDev plugin active, and SeaStore raises a health warning if a plugin
+    is attached while this is off.
+  default: false
+  see_also:
+  - seastore_discard_max_length
+  - seastore_discard_max_concurrent
+  flags:
+  - runtime
+
+- name: seastore_discard_on_mkfs
+  type: bool
+  level: advanced
+  desc: Discard the whole device during mkfs
+  long_desc: Without this, redeploying an OSD on a compressing drive leaves the
+    previous tenant's data occupying physical media even though the store is
+    logically empty.
+  default: true
+  see_also:
+  - seastore_enable_discard
+
+- name: seastore_discard_max_length
+  type: size
+  level: advanced
+  desc: Maximum bytes per discard request
+  long_desc: BLKDISCARD is synchronous in the kernel; chunking bounds how long
+    any single request occupies a Seastar syscall thread. Mirrors
+    bdev_max_discard_length.
+  default: 2_G
+  min: 4_K
+  flags:
+  - runtime
+
+- name: seastore_discard_max_concurrent
+  type: uint
+  level: advanced
+  desc: Maximum discard requests in flight per device, per shard
+  long_desc: Discards are issued through the Seastar syscall thread pool, which
+    is shared with ordinary file operations, so this caps how much of that pool
+    discard may occupy.
+  default: 4
+  min: 1
+  flags:
+  - runtime
+
+- name: seastore_discard_max_backlog_bytes
+  type: size
+  level: advanced
+  desc: Maximum bytes freed but not yet discarded
+  long_desc: Freed extents are withheld from the allocator until their discard
+    completes, so an unbounded backlog is itself a capacity risk. Past this
+    bound SeaStore releases space immediately without discarding it and leaves
+    the reconciliation sweep to reclaim it, raising a health warning if the
+    condition persists.
+  default: 1_G
+  min: 0
+  flags:
+  - runtime
+
+- name: seastore_discard_sweep_bytes_per_second
+  type: size
+  level: advanced
+  desc: Rate limit for the background discard reconciliation sweep
+  long_desc: After an unclean shutdown SeaStore discards every region its
+    rebuilt allocator reports as free. The sweep runs in the background and is
+    rate limited so it does not displace client I/O.
+  default: 256_M
+  min: 1_M
+  flags:
+  - runtime
+
+- name: seastore_discard_sweep_interval
+  type: secs
+  level: advanced
+  desc: Period of the background discard reconciliation sweep, 0 to disable
+  long_desc: A periodic sweep reclaims anything missed by the inline discard
+    path (backlog overflow, transient device errors) on OSDs that run for a
+    long time without restarting.
+  default: 86400
+  min: 0
+  flags:
+  - runtime
+
+- name: seastore_discard_validate_free
+  type: bool
+  level: dev
+  desc: Cross-check every discard range against the allocator before issuing it
+  long_desc: Test and field-escalation aid for the one code path in SeaStore
+    that can destroy data if its ordering is wrong. Costs CPU on every discard.
+  default: false
+  flags:
+  - runtime
+
+# -----------------------------------------------------------------------
+# Fake FCM plugin (libceph_ebd_fcm_fake.so) - test only
+# -----------------------------------------------------------------------
+
+- name: extblkdev_fake_fcm_overprovision_ratio
+  type: float
+  level: dev
+  desc: Simulated ratio of logical (LBA) capacity to physical (NAND) capacity
+  long_desc: Real FCMs advertise roughly 6x their physical capacity. Only
+    consulted by the fcm_fake plugin.
+  default: 6.0
+  min: 1.0
+
+- name: extblkdev_fake_fcm_compression_ratio
+  type: float
+  level: dev
+  desc: Simulated compression ratio achieved by the fake FCM
+  long_desc: Physical utilisation is modelled as logical utilisation divided by
+    this. Set below the overprovision ratio to make the simulated device run
+    out of physical capacity before logical capacity, which is the condition
+    the design exists to handle. Only consulted by the fcm_fake plugin.
+  default: 3.0
+  min: 1.0
+
+- name: extblkdev_fake_fcm_logical_used_override
+  type: size
+  level: dev
+  desc: Force the fake FCM's logical utilisation instead of measuring it
+  long_desc: By default the fake plugin derives logical utilisation from the
+    allocated size (st_blocks) of the backing file, so that real discards
+    really do reclaim simulated capacity. Set this to drive capacity
+    transitions deterministically, or when the backing store is a block device
+    where allocation cannot be observed. 0 means measure.
+  default: 0
+  flags:
+  - runtime
+
+- name: extblkdev_fake_fcm_dedup_enabled
+  type: bool
+  level: dev
+  desc: Report simulated deduplication counters from the fake FCM
+  long_desc: Set false to emulate firmware that does not implement NVMe log
+    page 0xE0, exercising the best-effort path.
+  default: true
+  flags:
+  - runtime
+
+- name: extblkdev_fake_fcm_inject_query_error
+  type: bool
+  level: dev
+  desc: Make every fake FCM capacity query fail
+  long_desc: Drives the "capacity log unreadable" failure path (fall back to
+    logical capacity, raise a health warning) without needing to manipulate
+    device permissions.
+  default: false
+  flags:
+  - runtime

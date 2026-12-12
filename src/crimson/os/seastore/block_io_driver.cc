@@ -2,7 +2,10 @@
 // vim: ts=8 sw=2 sts=2 expandtab
 
 
+#include <array>
 #include <stdexcept>
+
+#include <linux/fs.h>
 
 #include <seastar/core/reactor.hh>
 
@@ -199,6 +202,10 @@ namespace {
  */
 class KernelBlockIODriver final : public BlockIODriver {
   seastar::file device;
+  // Which discard primitive applies: see discard() below.
+  bool is_block_device = false;
+  // Latched once the device has refused a discard, so we stop asking.
+  bool discard_unsupported = false;
 
 public:
   KernelBlockIODriver() = default;
@@ -210,6 +217,8 @@ public:
     LOG_PREFIX(KernelBlockIODriver::open);
     return seastar::file_stat(path, seastar::follow_symlink::yes
     ).then([this, path, flags, FNAME](auto stat) mutable {
+      is_block_device =
+        (stat.type == seastar::directory_entry_type::block_device);
       return seastar::open_file_dma(path, flags
       ).then([this, stat, path, FNAME](auto file) mutable {
         device = file;
@@ -273,9 +282,95 @@ public:
   {
     return do_readv(device_id, device, offset, std::move(ptrs));
   }
+
+  bool is_discard_supported() const final {
+    return !discard_unsupported;
+  }
+
+  /**
+   * Two different primitives, because neither works for both backings.
+   *
+   * On a raw block device the right call is ioctl(BLKDISCARD). Seastar's
+   * file::discard() is fallocate(PUNCH_HOLE|KEEP_SIZE), which the kernel maps
+   * to write-zeroes-with-unmap for a block device and which many drives
+   * reject outright; BLKDISCARD is also the primitive BlueStore has years of
+   * field experience with.
+   *
+   * On a regular file (vstart, and the CI configuration) punch-hole is the
+   * only thing that means anything, and it has the pleasant property that the
+   * file's allocated size really does shrink -- which is what lets the fake
+   * FCM plugin model reclaimed capacity honestly.
+   *
+   * Both go through Seastar's syscall thread pool, so neither blocks the
+   * reactor; BLKDISCARD in particular is synchronous in the kernel and can
+   * take a while on a large range.
+   */
+  discard_ertr::future<> discard(uint64_t offset, uint64_t length) final
+  {
+    LOG_PREFIX(KernelBlockIODriver::discard);
+    if (discard_unsupported) {
+      return crimson::ct_error::operation_not_supported::make();
+    }
+    if (length == 0) {
+      return discard_ertr::now();
+    }
+    return raw_discard(device, is_block_device, offset, length
+    ).then([this, FNAME, offset, length](int r) -> discard_ertr::future<> {
+      if (r == 0) {
+        return discard_ertr::now();
+      }
+      if (r == -EOPNOTSUPP) {
+        // The device has told us it cannot do this. Latch off rather than
+        // retry forever: SeaStore falls back to releasing space without
+        // discarding it, and raises a health warning.
+        ERROR("poffset=0x{:x}~0x{:x} discard unsupported, "
+              "disabling discard for this device", offset, length);
+        discard_unsupported = true;
+        return crimson::ct_error::operation_not_supported::make();
+      }
+      ERROR("poffset=0x{:x}~0x{:x} discard failed -- {}", offset, length, r);
+      return crimson::ct_error::input_output_error::make();
+    });
+  }
 };
 
 } // anonymous namespace
+
+seastar::future<int> raw_discard(
+  seastar::file &device,
+  bool is_block_device,
+  uint64_t offset,
+  uint64_t length)
+{
+  LOG_PREFIX(raw_discard);
+  if (length == 0) {
+    co_return 0;
+  }
+  TRACE("poffset=0x{:x}~0x{:x} is_block_device={} ...",
+        offset, length, is_block_device);
+  try {
+    if (is_block_device) {
+      // BLKDISCARD takes a two-element array of {offset, length}.
+      std::array<uint64_t, 2> range{offset, length};
+      co_await device.ioctl(BLKDISCARD, range.data());
+    } else {
+      co_await device.discard(offset, length);
+    }
+  } catch (const std::system_error &se) {
+    int err = se.code().value();
+    // EINVAL from BLKDISCARD means the device has no discard support (or the
+    // range is misaligned, which for us would be a bug); treat it the same
+    // as an explicit refusal so the caller latches off instead of spinning.
+    if (err == EOPNOTSUPP || err == ENOTSUP || err == EINVAL) {
+      co_return -EOPNOTSUPP;
+    }
+    co_return -err;
+  } catch (...) {
+    co_return -EIO;
+  }
+  TRACE("poffset=0x{:x}~0x{:x} done", offset, length);
+  co_return 0;
+}
 
 BlockIODriverRef make_block_io_driver(
   const std::string &path,

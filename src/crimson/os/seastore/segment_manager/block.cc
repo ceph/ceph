@@ -17,6 +17,8 @@
 #include "crimson/common/coroutine.h"
 
 #include "crimson/os/seastore/logging.h"
+#include <seastar/core/sleep.hh>
+
 #include "crimson/os/seastore/segment_manager/block.h"
 
 SET_SUBSYS(seastore_device);
@@ -407,10 +409,107 @@ BlockSegmentManager::mount_ret BlockSegmentManager::shard_mount()
           get_device_id(), *driver,
           shard_info.tracker_offset);
     });
+  }).safe_then([this] {
+    return attach_capability_provider();
   }).safe_then([this, FNAME] {
     INFO("{} complete", device_id_printer_t{get_device_id()});
     register_metrics(store_index);
   });
+}
+
+double BlockSegmentManager::get_partition_frac() const
+{
+  // Every shard carves its slice out of one logical address space, and the
+  // drive compresses uniformly across it, so a shard's expected share of the
+  // physical media is its share of the logical space. The fractions sum to 1
+  // by construction, so summing the scaled figures across shards reproduces
+  // the device total rather than multiplying it.
+  uint64_t total = 0;
+  for (const auto &si : superblock.shard_infos) {
+    total += si.size;
+  }
+  if (total == 0 || shard_info.size == 0) {
+    return 1.0;
+  }
+  return static_cast<double>(shard_info.size) / static_cast<double>(total);
+}
+
+BlockSegmentManager::mount_ret
+BlockSegmentManager::attach_capability_provider()
+{
+  LOG_PREFIX(BlockSegmentManager::attach_capability_provider);
+  capability = co_await ExtBlkDevProvider::detect(
+    get_device_path(), get_partition_frac(), get_device_id());
+  if (capability) {
+    INFO("{} capability provider \"{}\" attached",
+         device_id_printer_t{get_device_id()}, capability->get_plugin_id());
+  }
+
+  discard_queue = std::make_unique<DiscardQueue>(
+    get_device_id(),
+    [this](uint64_t off, uint64_t len) -> seastar::future<int> {
+      return driver->discard(off, len
+      ).safe_then([] { return seastar::make_ready_future<int>(0); }
+      ).handle_error(
+        crimson::ct_error::operation_not_supported::handle([] {
+          return seastar::make_ready_future<int>(-EOPNOTSUPP);
+        }),
+        crimson::ct_error::input_output_error::handle([] {
+          return seastar::make_ready_future<int>(-EIO);
+        })
+      );
+    },
+    [this] { return driver && driver->is_discard_supported(); },
+    // Segments are handed back by release() before the discard is issued, so
+    // nothing is owed here. See the hold=false rationale in discard_queue.h.
+    [](uint64_t, uint64_t) {});
+}
+
+seastar::future<> BlockSegmentManager::reconcile_discards()
+{
+  LOG_PREFIX(BlockSegmentManager::reconcile_discards);
+  if (!discard_queue || !tracker || !driver ||
+      !driver->is_discard_supported() ||
+      !crimson::common::local_conf().get_val<bool>("seastore_enable_discard")) {
+    co_return;
+  }
+  const uint64_t rate = crimson::common::local_conf().get_val<Option::size_t>(
+    "seastore_discard_sweep_bytes_per_second").value;
+  const uint64_t max_len = crimson::common::local_conf().get_val<Option::size_t>(
+    "seastore_discard_max_length").value;
+
+  uint64_t swept = 0;
+  for (device_segment_id_t i = 0; i < tracker->get_capacity(); ++i) {
+    if (tracker->get(i) != segment_state_t::EMPTY) {
+      continue;
+    }
+    const uint64_t base =
+      shard_info.first_segment_offset + (uint64_t)i * superblock.segment_size;
+    for (uint64_t pos = 0; pos < (uint64_t)superblock.segment_size; ) {
+      // Re-check each chunk: the sweep yields, and a segment that was EMPTY
+      // when we looked may have been opened for writing since.
+      if (tracker->get(i) != segment_state_t::EMPTY) {
+        break;
+      }
+      uint64_t chunk =
+        std::min<uint64_t>(max_len, (uint64_t)superblock.segment_size - pos);
+      int r = co_await discard_queue->discard_now(base + pos, chunk);
+      if (r == -EOPNOTSUPP) {
+        WARN("{} device stopped supporting discard, abandoning sweep",
+             device_id_printer_t{get_device_id()});
+        co_return;
+      }
+      swept += chunk;
+      discard_queue->account_sweep_bytes(chunk);
+      pos += chunk;
+      if (rate > 0) {
+        co_await seastar::sleep(
+          std::chrono::microseconds(chunk * 1000000 / rate));
+      }
+    }
+  }
+  INFO("{} discard reconciliation sweep complete, 0x{:x} bytes",
+       device_id_printer_t{get_device_id()}, swept);
 }
 
 BlockSegmentManager::mkfs_ret BlockSegmentManager::mkfs(
@@ -490,7 +589,19 @@ BlockSegmentManager::close_ertr::future<> BlockSegmentManager::close()
   LOG_PREFIX(BlockSegmentManager::close);
   INFO("{}", device_id_printer_t{get_device_id()});
   metrics.clear();
-  return driver->close();
+  co_await [this]() -> seastar::future<> {
+    if (discard_queue) {
+      // Drain before closing, so a clean unmount really does leave nothing
+      // freed-but-undiscarded and the next mount can skip the sweep.
+      co_await discard_queue->stop();
+      discard_queue.reset();
+    }
+    if (capability) {
+      co_await capability->stop();
+      capability.reset();
+    }
+  }();
+  co_return co_await driver->close();
 }
 
 SegmentManager::open_ertr::future<SegmentRef> BlockSegmentManager::open(
@@ -550,7 +661,22 @@ SegmentManager::release_ertr::future<> BlockSegmentManager::release(
   stats.metadata_write.increment(tracker->get_size());
   return tracker->write_out(
       get_device_id(), *driver,
-      shard_info.tracker_offset);
+      shard_info.tracker_offset
+  ).safe_then([this, s_id] {
+    // Only now, with the EMPTY state durable, is the segment discardable --
+    // and it is discardable for good: after any restart the tracker still
+    // says EMPTY, so re-discarding is safe and the mount-time sweep can
+    // recover anything a crash loses here. That is why the segment does not
+    // have to be withheld from reuse (hold=false), unlike an RBM extent.
+    if (discard_queue) {
+      discard_queue->enqueue(
+        shard_info.first_segment_offset +
+          (uint64_t)s_id * superblock.segment_size,
+        superblock.segment_size,
+        /*hold=*/false);
+    }
+    return release_ertr::now();
+  });
 }
 
 SegmentManager::read_ertr::future<> BlockSegmentManager::readv(
