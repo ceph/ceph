@@ -16183,6 +16183,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     return true;
   } else if (prefix == "osd blocklist" ||
 	     prefix == "osd blacklist") {
+    const bool legacy = prefix == "osd blacklist";
     string addrstr, rangestr;
     bool range = false;
     cmd_getval(cmdmap, "addr", addrstr);
@@ -16229,10 +16230,11 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
 	}
       }
 
+      // Read only the op argument of the spelling used: a mon cap grant for
+      // that spelling constrains it, so the other one must not override it.
+      const char *opname = legacy ? "blacklistop" : "blocklistop";
       string blocklistop;
-      if (!cmd_getval(cmdmap, "blocklistop", blocklistop)) {
-	cmd_getval(cmdmap, "blacklistop", blocklistop);
-      }
+      cmd_getval(cmdmap, opname, blocklistop);
       if (blocklistop == "add") {
 	utime_t expires = ceph_clock_now();
 	// default one hour
@@ -16294,6 +16296,10 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
 	}
 	ss << addr << " isn't blocklisted";
 	err = 0;
+	goto reply_no_propose;
+      } else {
+	ss << opname << " must be add or rm";
+	err = -EINVAL;
 	goto reply_no_propose;
       }
     }
