@@ -25,5 +25,5 @@ endif()
 add_library(common-auth-objs OBJECT ${auth_srcs})
 target_include_directories(common-auth-objs PRIVATE ${OPENSSL_INCLUDE_DIR})
 target_link_libraries(common-auth-objs
-  PUBLIC legacy-option-headers
+  PUBLIC legacy-option-headers ${FMT_LIB}
   PRIVATE ceph-json-headers)
