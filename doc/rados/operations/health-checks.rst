@@ -2633,8 +2633,9 @@ ____________________
 
 One or more erasure code profiles are using deprecated plugins or techniques.
 The SHEC and CLAY plugins, as well as Jerasure techniques other than
-``reed_sol_van``, are deprecated as of the Umbrella release and will be
-removed in the Vampire release.
+``reed_sol_van``, are deprecated as of the Umbrella release. The LRC plugin is
+deprecated as of the Vampire release. Support for all of these plugins and
+techniques will be removed in the Whiplash release.
 
 To resolve this warning, migrate data from pools using deprecated erasure code
 configurations to new pools that use supported configurations. See
