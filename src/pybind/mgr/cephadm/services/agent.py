@@ -49,6 +49,7 @@ class CephadmAgent(CephService):
         # additions/removals invalidate every agent's deps and trigger a
         # cluster-wide config push.
         agent_static_cfg_opts = [f"{opt}: {mgr.get_module_option(opt)}" for opt in agent_options]
+        tls_policy = mgr.get_tls_policy()
 
         return sorted(
             [
@@ -57,6 +58,11 @@ class CephadmAgent(CephService):
                 mgr.cert_mgr.get_root_ca(),
                 str(mgr.get_module_option("device_enhanced_scan")),
                 container_image,
+                f"tls_groups: {tls_policy.get('groups', '') or ''}",
+                f"tls_ciphersuites: {tls_policy.get('ciphersuites', '') or ''}",
+                f"tls_ciphers: {tls_policy.get('ciphers', '') or ''}",
+                f"tls_sigalgs: {tls_policy.get('sigalgs', '') or ''}",
+                f"tls_min_version: {tls_policy.get('min_version', '') or ''}",
                 *agent_static_cfg_opts,
             ]
         )
@@ -97,6 +103,7 @@ class CephadmAgent(CephService):
                 'Cannot deploy agent daemons until cephadm endpoint has finished generating certs')
 
         container_image = self._get_ceph_volume_image(self.mgr)
+        tls_policy = self.mgr.get_tls_policy()
         cfg = {'target_ip': self.mgr.get_mgr_ip(),
                'target_port': agent.server_port,
                'listener_port': self.mgr.agent_starting_port,
@@ -107,7 +114,12 @@ class CephadmAgent(CephService):
                'refresh_period': agent.compute_agents_refrsh_rate(),
                'initial_startup_delay_max': agent.get_initial_delay(),
                'jitter_seconds': agent.get_jitter(),
-               'report_timeout': agent.get_report_timeout()}
+               'report_timeout': agent.get_report_timeout(),
+               'tls_groups': str(tls_policy.get('groups', '') or ''),
+               'tls_ciphersuites': str(tls_policy.get('ciphersuites', '') or ''),
+               'tls_ciphers': str(tls_policy.get('ciphers', '') or ''),
+               'tls_sigalgs': str(tls_policy.get('sigalgs', '') or ''),
+               'tls_min_version': str(tls_policy.get('min_version', '') or '')}
 
         tls_creds = self.get_certificates(daemon_spec)
         if not tls_creds.cert or not tls_creds.key:
