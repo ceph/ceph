@@ -12,6 +12,7 @@ add_library(bluestore OBJECT
   bluestore_types.cc
   BlueStore_objects.cc
   BlueStore_components.cc
+  Discarder.cc
   fastbmap_allocator_impl.cc
   FreelistManager.cc
   StupidAllocator.cc
