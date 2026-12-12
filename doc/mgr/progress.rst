@@ -1,6 +1,10 @@
 Progress Module
 ===============
 
+.. meta::
+   :description: The Manager progress module for long-running operations: the Global Recovery Event in ceph status, ceph progress commands to show, clear or stop tracking events, and the optional PG recovery event.
+   :ceph-page-type: reference
+
 The progress module reports the progress of long-running operations that
 other Manager modules start, for example ``pg_autoscaler`` changing the number
 of PGs in a pool. When the ``allow_pg_recovery_event`` option is on, it also

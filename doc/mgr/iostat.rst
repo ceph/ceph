@@ -3,6 +3,10 @@
 iostat
 ======
 
+.. meta::
+   :description: Print cluster throughput and IOPS with the ceph iostat command: enable the Manager iostat module, then get a new line every second or at a period that you set.
+   :ceph-page-type: procedure
+
 The ``iostat`` module reports metrics for cluster throughput and IOPS.
 
 Enabling

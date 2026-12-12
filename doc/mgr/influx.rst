@@ -2,6 +2,10 @@
 Influx Module
 =============
 
+.. meta::
+   :description: The Manager influx module that sends pool and daemon statistics to an InfluxDB server: its settings, the influxdb Python package it needs, how to enable and debug it, and some of its counters.
+   :ceph-page-type: reference
+
 .. mgr_module:: influx
 
 The influx module continuously collects and sends time series data to an

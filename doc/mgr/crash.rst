@@ -1,6 +1,10 @@
 Crash Module
 ============
 
+.. meta::
+   :description: The ceph crash commands that list, show, archive, prune and remove daemon crash reports, the upload key that ceph-crash needs, where crash dumps are written, and the crash module options.
+   :ceph-page-type: reference
+
 The crash module collects information about daemon crashdumps and stores
 it in the Ceph cluster for later analysis.
 

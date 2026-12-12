@@ -1,6 +1,10 @@
 Insights Module
 ===============
 
+.. meta::
+   :description: Enable the Manager insights module, generate a report of cluster health, crashes, software versions and configuration for Insights Core, and prune the health history.
+   :ceph-page-type: procedure
+
 The ``insights`` module collects and exposes system information to the
 Insights Core data analysis framework. It is intended to replace explicit
 interrogation of Ceph CLIs and daemon admin sockets, reducing the API surface
