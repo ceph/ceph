@@ -317,7 +317,7 @@ int remove(const DoutPrefixProvider* dpp,
     // the vector buckets of an account are kept in the namespace of the account
     ret = driver->list_vector_buckets(dpp, info.id, info.id,
                                       vector_buckets.next_marker, "",
-                                      max_items, vector_buckets, y);
+                                      max_items, false, vector_buckets, y);
     if (ret < 0) {
       err_msg = "Unable to list account vector buckets";
       return ret;
@@ -589,8 +589,8 @@ int stats(const DoutPrefixProvider* dpp,
   RGWStorageStats stats;
   ceph::real_time last_synced;
   ceph::real_time last_updated;
-  ret = driver->load_stats(dpp, y, owner, stats,
-                           last_synced, last_updated);
+  ret = rgw_load_owner_stats(dpp, y, driver, owner, stats,
+                             last_synced, last_updated);
   if (ret < 0) {
     return ret;
   }
