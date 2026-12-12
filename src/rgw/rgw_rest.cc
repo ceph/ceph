@@ -304,8 +304,32 @@ void dump_header(req_state* const s,
                  const std::string_view& name,
                  const std::string_view& val)
 {
+  // Every named response header an op emits passes through here, and the
+  // frontend writes name and value as they are. RFC 9110 section 5.5 forbids
+  // CR, LF and NUL in a field: any of them would end the header line early.
+  // A name that carries one is not sent; in a value each is replaced with
+  // SP, as RFC 9110 directs a recipient to do.
+  static constexpr std::string_view forbidden{"\r\n\0", 3};
+  if (name.find_first_of(forbidden) != std::string_view::npos) {
+    ldpp_dout(s, 5) << "WARNING: not sending a response header whose name "
+                    << "contains CR, LF or NUL" << dendl;
+    return;
+  }
+  std::string sanitized;
+  std::string_view out = val;
+  if (val.find_first_of(forbidden) != std::string_view::npos) {
+    sanitized.assign(val);
+    for (auto& c : sanitized) {
+      if (c == '\r' || c == '\n' || c == '\0') {
+        c = ' ';
+      }
+    }
+    out = sanitized;
+    ldpp_dout(s, 5) << "WARNING: replaced CR, LF or NUL in the value of "
+                    << "response header " << name << dendl;
+  }
   try {
-    RESTFUL_IO(s)->send_header(name, val);
+    RESTFUL_IO(s)->send_header(name, out);
   } catch (rgw::io::Exception& e) {
     ldpp_dout(s, 0) << "ERROR: s->cio->send_header() returned err="
                      << e.what() << dendl;
