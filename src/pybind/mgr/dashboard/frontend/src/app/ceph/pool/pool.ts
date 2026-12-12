@@ -6,7 +6,7 @@ export enum PoolType {
   REPLICATED = 'replicated'
 }
 
-export const POOL_APPLICATION_LABELS: Record<string, string> = {
+const POOL_APPLICATION_LABELS: Record<string, string> = {
   cephfs: $localize`File system`,
   rbd: $localize`Block`,
   rgw: $localize`Object`

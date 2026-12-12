@@ -1,4 +1,4 @@
-export interface PathLevel {
+interface PathLevel {
   options: string[];
   selected: string;
 }

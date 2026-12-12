@@ -1,4 +1,4 @@
-export interface SmartAttribute {
+interface SmartAttribute {
   flags: {
     auto_keep: boolean;
     error_rate: boolean;
@@ -77,7 +77,7 @@ interface SmartCtlBaseDataV1 {
   user_capacity: { blocks: number; bytes: number };
 }
 
-export interface RVWAttributes {
+interface RVWAttributes {
   correction_algorithm_invocations: number;
   errors_corrected_by_eccdelayed: number;
   errors_corrected_by_eccfast: number;

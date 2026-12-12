@@ -14,7 +14,7 @@ export interface RgwRole {
   PermissionPolicies?: string[];
 }
 
-export interface RgwPolicyStatement {
+interface RgwPolicyStatement {
   Effect?: string;
   Action?: string | string[];
   Resource?: string | string[];

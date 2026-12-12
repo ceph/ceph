@@ -3,7 +3,7 @@ export interface CephfsSubvolumeGroup {
   info?: CephfsSubvolumeGroupInfo;
 }
 
-export interface CephfsSubvolumeGroupInfo {
+interface CephfsSubvolumeGroupInfo {
   mode: number;
   bytes_pcent: number;
   bytes_quota: number;

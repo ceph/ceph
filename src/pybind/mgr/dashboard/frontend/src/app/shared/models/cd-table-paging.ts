@@ -1,4 +1,4 @@
-export const PAGE_LIMIT = 10;
+const PAGE_LIMIT = 10;
 
 export class PageInfo {
   // Total number of rows in a table

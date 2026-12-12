@@ -37,7 +37,7 @@ import {
 } from '@angular/core';
 import { ControlContainer, UntypedFormControl } from '@angular/forms';
 
-export function controlPath(name: string, parent: ControlContainer): string[] {
+function controlPath(name: string, parent: ControlContainer): string[] {
   // tslint:disable-next-line:no-non-null-assertion
   return [...parent.path!, name];
 }

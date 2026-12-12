@@ -1,13 +1,5 @@
 import { ComboBoxItem } from './combo-box.model';
 
-export interface NotificationConfig {
-  NotificationConfiguration: NotificationConfiguration;
-}
-
-export interface NotificationConfiguration {
-  TopicConfiguration: TopicConfiguration[];
-}
-
 export interface TopicConfiguration {
   Id: string;
   Topic: string;
@@ -15,19 +7,19 @@ export interface TopicConfiguration {
   Filter?: Filter;
 }
 
-export interface Filter {
+interface Filter {
   S3Key: Key;
   S3Metadata: Metadata;
   S3Tags: Tags;
 }
 
-export interface Key {
+interface Key {
   FilterRules: FilterRules[];
 }
-export interface Metadata {
+interface Metadata {
   FilterRules: FilterRules[];
 }
-export interface Tags {
+interface Tags {
   FilterRules: FilterRules[];
 }
 export interface FilterRules {
