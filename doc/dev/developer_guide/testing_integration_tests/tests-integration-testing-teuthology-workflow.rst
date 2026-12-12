@@ -241,6 +241,40 @@ teuthology. This procedure explains how to run tests using teuthology.
 #. Wait for the tests to run. ``teuthology-suite`` prints a link to
    `Pulpito`_ where the test results can be viewed.
 
+Scheduling against ``main`` or a stable branch
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+WIP branches that developers push to ``ceph-ci`` still work with ``-c
+<branch>`` as shown above: teuthology clones that branch (including
+``qa/suites``) from ``ceph-ci``.
+
+``main`` and the stable release branches are different. Packages for those
+branches are built and published on `Shaman`_, but the ``main`` branch on
+``ceph-ci`` is a stub that does **not** contain ``qa/suites``. Scheduling a
+suite against a ``main`` or stable SHA without overriding the suite repo
+therefore fails when teuthology looks for ``qa/suites/...`` in that stub.
+
+For ``main`` or a stable branch whose packages are already on Shaman, point
+the suite at the full ``ceph.git`` tree and pass the commit you want to test:
+
+.. prompt:: bash $
+
+   teuthology-suite -v \
+    -m <machine_type> \
+    -s <suite> \
+    -S <sha1> \
+    --suite-repo https://git.ceph.com/ceph.git \
+    --suite-branch <main|tentacle|...>
+
+- ``-S <sha1>`` selects the Ceph packages (from Shaman/Chacra) to install.
+- ``--suite-repo`` / ``--suite-branch`` select where teuthology loads
+  ``qa/suites`` from. Use ``https://git.ceph.com/ceph.git`` (or the GitHub
+  mirror) so the suite tree is complete.
+- For a ``wip-`` branch on ``ceph-ci``, continue to use ``-c <branch>`` and
+  omit ``--suite-repo``; that branch already carries ``qa/``.
+
+Dry-run and other options
+~~~~~~~~~~~~~~~~~~~~~~~~~
 
 The ``--dry-run`` option allows you to demo-run ``teuthology-suite`` command without 
 actually scheduling teuthology tests. This is helpful to check how many jobs and which jobs
