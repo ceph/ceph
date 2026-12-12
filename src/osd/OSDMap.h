@@ -1077,6 +1077,29 @@ public:
     ceph_assert(ret == 0);
     return pg;
   }
+  /// The PG an object is in now, for placement hints: an object of a pool
+  /// migration source stub is in the migration target, unless its target is
+  /// still migrating and the object's PG in the target's source has not
+  /// finished. Clients route I/O with more state (the Objecter's watermarks).
+  pg_t object_locator_to_current_pg(const object_t& oid,
+                                    const object_locator_t& loc) const {
+    pg_t pg = object_locator_to_pg(oid, loc);
+    const int64_t tip = get_pool_migration_tip(loc.get_pool());
+    if (tip == loc.get_pool())
+      return pg;
+    const pg_pool_t *t = get_pg_pool(tip);
+    if (const pg_pool_t *s =
+          t->migration_src ? get_pg_pool(*t->migration_src) : nullptr; s) {
+      object_locator_t sl = loc;
+      sl.pool = *t->migration_src;
+      pg_t spg = object_locator_to_pg(oid, sl);
+      if (!s->has_pg_migrated(s->raw_pg_to_pg(spg)))
+        return spg;
+    }
+    object_locator_t tl = loc;
+    tl.pool = tip;
+    return object_locator_to_pg(oid, tl);
+  }
 
 
   static object_locator_t file_to_object_locator(const file_layout_t& layout) {
@@ -1304,6 +1327,39 @@ public:
         return *tip->migration_root;
     }
     return -1;
+  }
+  /// The id that names a pool for comparisons: the chain root for a pool in
+  /// a migration chain, else the pool's own id. Ids stored before and after
+  /// a migration (the stub's, the target's) all map to the same value.
+  int64_t get_pool_migration_root_or_self(int64_t pid) const {
+    int64_t root = get_pool_migration_root(pid);
+    return root >= 0 ? root : pid;
+  }
+  /// true if two pool ids are the same pool or pools of one migration chain
+  bool is_same_pool_migration_chain(int64_t a, int64_t b) const {
+    return a == b ||
+      get_pool_migration_root_or_self(a) == get_pool_migration_root_or_self(b);
+  }
+  /// The pool that holds the data now: the migration target of a source
+  /// stub (every stub of a chain points at the newest pool), else the pool
+  /// itself. Use it to show a pool's name, stats, size or flags.
+  int64_t get_pool_migration_tip(int64_t pid) const {
+    const pg_pool_t *p = get_pg_pool(pid);
+    if (p && p->migration_target && have_pg_pool(*p->migration_target))
+      return *p->migration_target;
+    return pid;
+  }
+  /// every pool of the migration chain that pid is in (pid alone if none)
+  std::vector<int64_t> get_pool_migration_chain(int64_t pid) const {
+    const int64_t tip = get_pool_migration_tip(pid);
+    std::vector<int64_t> chain;
+    for (const auto& [id, p] : pools) {
+      if (id == tip || (p.migration_target && *p.migration_target == tip))
+        chain.push_back(id);
+    }
+    if (chain.empty())
+      chain.push_back(pid);
+    return chain;
   }
 
   const pg_pool_t* get_pg_pool(int64_t p) const {
