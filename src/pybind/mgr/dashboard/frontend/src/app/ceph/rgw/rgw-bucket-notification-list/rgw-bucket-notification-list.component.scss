@@ -3,3 +3,23 @@
 ::ng-deep.cds--type-mono {
   margin-right: layout.$spacing-02;
 }
+
+:host ::ng-deep {
+  .cds--data-table tbody tr {
+    block-size: auto;
+    height: auto;
+  }
+
+  .notification-event-tag.cds--tag {
+    block-size: auto;
+    height: auto;
+    max-inline-size: 100%;
+    white-space: normal;
+  }
+
+  .notification-event-tag .cds--tag__label {
+    overflow: visible;
+    text-overflow: unset;
+    white-space: normal;
+  }
+}
