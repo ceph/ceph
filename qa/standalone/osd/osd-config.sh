@@ -75,9 +75,9 @@ function TEST_config_track() {
 }
 
 function TEST_default_adjustment() {
-    a=$(ceph-osd --no-mon-config --show-config-value rgw_torrent_origin)
-    b=$(ceph-osd --no-mon-config --show-config-value rgw_torrent_origin --default-rgw-torrent-origin default)
-    c=$(ceph-osd --no-mon-config --show-config-value rgw_torrent_origin --default-rgw-torrent-origin arg)
+    a=$(ceph-osd --no-mon-config --show-config-value osd_class_dir)
+    b=$(ceph-osd --no-mon-config --show-config-value osd_class_dir --default-osd-class-dir default)
+    c=$(ceph-osd --no-mon-config --show-config-value osd_class_dir --default-osd-class-dir arg)
     [ "$a" != "default" ] || return 1
     [ "$b" = "default" ] || return 1
     [ "$c" = "arg" ] || return 1
