@@ -2687,6 +2687,65 @@ TEST(BlueFS, test_69481_truncate_asserts) {
   fs.umount();
 }
 
+TEST(BlueFS, test_fsync_extendlog_race) {
+  uint64_t max_log_runway = 65536;
+  ConfSaver conf(g_ceph_context->_conf);
+  conf.SetVal("bluefs_compact_log_sync", "false");
+  conf.SetVal("bluefs_min_log_runway", "32768");
+  conf.SetVal("bluefs_max_log_runway", std::to_string(max_log_runway).c_str());
+  conf.ApplyChanges();
+
+  uint64_t size = 1048576 * 128;
+  TempBdev bdev{size};
+  BlueFS fs(g_ceph_context);
+  ASSERT_EQ(0, fs.add_block_device(BlueFS::BDEV_DB, bdev.path, false));
+  uuid_d fsid;
+  ASSERT_EQ(0, fs.mkfs(fsid, { BlueFS::BDEV_DB, false, false }));
+  ASSERT_EQ(0, fs.mount());
+  ASSERT_EQ(0, fs.maybe_verify_layout({ BlueFS::BDEV_DB, false, false }));
+
+  BlueFS::FileWriter *hhh;
+  std::atomic_bool file_written = false;
+  auto parallel_fsync_action = [&] () {
+    hhh->append("0123456", 7);
+    fs.fsync(hhh);
+    file_written = true;
+    fs.close_writer(hhh);
+  };
+  std::thread parallel_fsync_thread;
+  auto on_extend_log = [&]() {
+    parallel_fsync_thread = std::thread(parallel_fsync_action);
+    usleep(100000);
+  };
+
+  ASSERT_EQ(0, fs.mkdir("dir"));
+  ASSERT_EQ(0, fs.open_for_write("dir", "racing_file", &hhh, false));
+  fs.sync_metadata(false);
+  fs.unittest_before_extend_log = on_extend_log;
+  // longer transaction than current runway
+  std::string longdir(max_log_runway, 'a');
+  fs.mkdir(longdir);
+  {
+    BlueFS::FileWriter *h;
+    ASSERT_EQ(0, fs.open_for_write("dir", "just_flow", &h, false));
+    h->append("foo", 3);
+    // this is triggering expand
+    fs.fsync(h);
+    fs.close_writer(h);
+  }
+  parallel_fsync_thread.join();
+
+  fs.umount(true);
+  fs.mount();
+
+  EXPECT_TRUE(file_written) << "test invalid, collision not tested";
+  uint64_t file_size = 0;
+  utime_t mtime;
+  fs.stat("dir", "racing_file", &file_size, &mtime);
+  EXPECT_EQ(file_size, 7);
+  fs.umount();
+}
+
 TEST(FileWriter, get_flush_buffer) {
   size_t block_size = 32;
   BlueFS::FileRef file = ceph::make_ref<BlueFS::File>();

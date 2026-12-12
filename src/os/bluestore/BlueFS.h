@@ -739,14 +739,14 @@ private:
   void _wait_for_aio(FileWriter *h);  // safe to call without a lock
 #endif
 
-  uint64_t _need_extend_log();
-  void _extend_log(uint64_t seq, uint64_t amount);
-  void _log_advance_seq_live();
+  int64_t _maybe_extend_log();
+  void _extend_log(uint64_t amount);
+  uint64_t _log_advance_seq();
   void _consume_dirty(uint64_t seq);
   void _clear_dirty_set_stable_D(uint64_t seq_stable);
   void _release_pending_allocations(std::vector<interval_set<uint64_t>>& to_release);
 
-  void _flush_and_sync_log_core(uint64_t seq);
+  void _flush_and_sync_log_core();
   int _flush_and_sync_log_jump_D(uint64_t jump_to);
   int _flush_and_sync_log_LD(uint64_t want_seq = 0);
 
@@ -764,7 +764,8 @@ private:
     RENAME_SLOW2DB = 4,
     RENAME_DB2SLOW = 8,
   };
-  void _compact_log_dump_metadata_NF(bluefs_transaction_t *t,
+  void _compact_log_dump_metadata_NF(uint64_t start_seq,
+                                     bluefs_transaction_t *t,
 				     int flags,
 				     uint64_t capture_before_seq);
 
@@ -1007,6 +1008,7 @@ public:
   debug_point_t<std::function<void(uint32_t)>> tracepoint_async_compact;
   void trim_free_space(const std::string& type, std::ostream& outss);
   debug_point_t<std::function<void()>> unittest_inject_delay;
+  debug_point_t<std::function<void()>> unittest_before_extend_log;
 
 private:
   // Wrappers for BlockDevice::read(...) and BlockDevice::read_random(...)

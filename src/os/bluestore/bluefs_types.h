@@ -365,10 +365,9 @@ struct bluefs_transaction_t {
   uint64_t seq;         ///< sequence number
   ceph::buffer::list op_bl;     ///< encoded transaction ops
   bluefs_transaction_t() : seq(0) {}
-  bluefs_transaction_t(const uuid_d& _uuid, uint64_t s) : uuid(_uuid), seq(s) {}
 
-  void reset(const uuid_d& uuid) {
-    *this = bluefs_transaction_t(uuid, 0);
+  void clear() {
+    *this = bluefs_transaction_t();
   }
   bool empty() const {
     return op_bl.length() == 0;
