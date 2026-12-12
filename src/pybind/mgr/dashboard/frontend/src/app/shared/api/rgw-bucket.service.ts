@@ -8,6 +8,7 @@ import { RgwRateLimitConfig } from '~/app/ceph/rgw/models/rgw-rate-limit';
 
 import { ApiClient } from '~/app/shared/api/api-client';
 import { RgwDaemonService } from '~/app/shared/api/rgw-daemon.service';
+import { RgwTopicService } from '~/app/shared/api/rgw-topic.service';
 import { cdEncode, cdEncodeNot } from '~/app/shared/decorators/cd-encode';
 import { KmipConfig, VaultConfig } from '../models/rgw-encryption-config-keys';
 
@@ -30,7 +31,8 @@ export class RgwBucketService extends ApiClient {
 
   constructor(
     private http: HttpClient,
-    private rgwDaemonService: RgwDaemonService
+    private rgwDaemonService: RgwDaemonService,
+    private rgwTopicService: RgwTopicService
   ) {
     super();
 
@@ -400,7 +402,12 @@ export class RgwBucketService extends ApiClient {
         });
         return this.http.put(`${this.url}/notification`, null, { params: params });
       })
-      .pipe(tap(() => this.invalidateBucketCache(bucket_name)));
+      .pipe(
+        tap(() => {
+          this.invalidateBucketCache(bucket_name);
+          this.rgwTopicService.invalidateCache();
+        })
+      );
   }
 
   deleteNotification(bucket_name: string, notification_id: string) {
@@ -412,6 +419,11 @@ export class RgwBucketService extends ApiClient {
         });
         return this.http.delete(`${this.url}/notification`, { params });
       })
-      .pipe(tap(() => this.invalidateBucketCache(bucket_name)));
+      .pipe(
+        tap(() => {
+          this.invalidateBucketCache(bucket_name);
+          this.rgwTopicService.invalidateCache();
+        })
+      );
   }
 }

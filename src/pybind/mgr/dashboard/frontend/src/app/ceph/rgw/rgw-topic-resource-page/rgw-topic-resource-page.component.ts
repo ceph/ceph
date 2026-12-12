@@ -1,7 +1,8 @@
 import { Component, OnDestroy, OnInit } from '@angular/core';
-import { ActivatedRoute, ParamMap } from '@angular/router';
+import { ActivatedRoute } from '@angular/router';
 import _ from 'lodash';
-import { Subscription } from 'rxjs';
+import { combineLatest, forkJoin, Subscription } from 'rxjs';
+import { map } from 'rxjs/operators';
 
 import { RgwTopicService } from '~/app/shared/api/rgw-topic.service';
 import { OverviewField } from '~/app/shared/components/resource-overview-card/resource-overview-card.component';
@@ -31,14 +32,14 @@ export class RgwTopicResourcePageComponent implements OnInit, OnDestroy {
   ) {}
 
   ngOnInit(): void {
-    this.sub.add(
-      this.route.data.subscribe((data) => {
-        this.section = data['section'] ?? '';
-      })
-    );
+    const parentParams = this.route.parent?.paramMap;
+    if (!parentParams) {
+      return;
+    }
 
     this.sub.add(
-      this.route.parent?.paramMap.subscribe((pm: ParamMap) => {
+      combineLatest([this.route.data, parentParams]).subscribe(([data, pm]) => {
+        this.section = data['section'] ?? '';
         this.loadTopic(pm.get('name') ?? '');
       })
     );
@@ -63,8 +64,19 @@ export class RgwTopicResourcePageComponent implements OnInit, OnDestroy {
     this.loading = true;
     this.loadError = false;
 
+    const topic$ = this.rgwTopicService.getTopic(topicKey);
+    const details$ =
+      this.section === 'subscribed-buckets'
+        ? forkJoin([topic$, this.rgwTopicService.getSubscribedBuckets(topicKey)]).pipe(
+            map(([topic, subscribedBuckets]) => ({
+              ...topic,
+              subscribed_buckets: subscribedBuckets
+            }))
+          )
+        : topic$;
+
     this.sub.add(
-      this.rgwTopicService.getTopic(topicKey).subscribe({
+      details$.subscribe({
         next: (topic: Topic) => {
           this.topic = topic;
           this.hasTopic = true;
@@ -136,6 +148,10 @@ export class RgwTopicResourcePageComponent implements OnInit, OnDestroy {
         value: details?.opaqueData
       }
     ];
+  }
+
+  get subscribedBucketsUnavailable(): boolean {
+    return this.topic?.subscribed_buckets == null;
   }
 
   private parsePolicy(policy: string | object): string | object {
