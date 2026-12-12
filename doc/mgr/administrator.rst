@@ -348,3 +348,13 @@ Configuration
 .. confval:: mgr_stats_period
 .. confval:: mgr_stats_period_autotune
 .. confval:: mgr_stats_period_autotune_queue_threshold
+
+TLS Settings
+------------
+
+``ceph-mgr`` honors the global :confval:`security_profile` (and, under
+``custom``, :confval:`tls_min_version`, :confval:`tls_groups`,
+:confval:`tls_ciphersuites`, :confval:`tls_ciphers`, and :confval:`tls_sigalgs`)
+across its CherryPy HTTPS servers, outbound Python TLS clients, and (when
+``cephadm`` is enabled) host-side ``cephadm`` agents. Runtime changes reload
+mounted HTTPS server SSL contexts without restarting ``ceph-mgr``.

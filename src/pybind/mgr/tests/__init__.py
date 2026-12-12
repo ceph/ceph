@@ -184,6 +184,14 @@ if 'UNITTEST' in os.environ:
             self._ceph_get_version = mock.Mock()
             self._ceph_get_ceph_conf_path = mock.MagicMock()
             self._ceph_get_option = mock.MagicMock()
+            self._ceph_get_tls_policy = mock.MagicMock(return_value={
+                'profile': 'default',
+                'min_version': '',
+                'groups': '',
+                'ciphersuites': '',
+                'ciphers': '',
+                'sigalgs': '',
+            })
             self._ceph_get_context = mock.MagicMock()
             self._ceph_register_client = mock.MagicMock()
             self._ceph_set_health_checks = mock.MagicMock()

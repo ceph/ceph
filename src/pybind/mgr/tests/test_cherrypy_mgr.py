@@ -85,6 +85,7 @@ class TestCherryPyAccessFilter(unittest.TestCase):
 class TestCherryPyMgr(unittest.TestCase):
     def setUp(self):
         CherryPyMgr._trees = {}
+        CherryPyMgr._ssl_adapters = {}
         self.patcher_engine = mock.patch('cherrypy_mgr.cherrypy.engine')
         self.mock_engine = self.patcher_engine.start()
         self.mock_engine.state = cherrypy.engine.states.STOPPED
@@ -226,6 +227,83 @@ class TestCherryPyMgr(unittest.TestCase):
         # test non-existent app and mount point
         self.assertIsNone(CherryPyMgr.get_server_config('ghost_app'))
         self.assertIsNone(CherryPyMgr.get_server_config('test_app', '/missing'))
+
+    def test_reload_ssl_contexts_preserves_explicit_floor_and_swaps_default(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cert_path, key_path = _self_signed_cert(tmp)
+            orig_ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+            orig_ctx.load_cert_chain(cert_path, key_path)
+            orig_ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+
+            tree = mock.MagicMock(spec=cherrypy._cptree.Tree)
+            with mock.patch('cherrypy_mgr.ServerAdapter') as mock_sa:
+                def fake_sa(engine, server, bind_addr):
+                    sa = mock.MagicMock()
+                    sa.httpserver = server
+                    return sa
+                mock_sa.side_effect = fake_sa
+
+                dash_adapter, _ = CherryPyMgr.mount(
+                    tree,
+                    'dash_ssl',
+                    ('127.0.0.1', 8443),
+                    ssl_info={'cert': cert_path, 'key': key_path, 'context': orig_ctx},
+                )
+                prom_adapter, _ = CherryPyMgr.mount(
+                    tree,
+                    'prom_ssl',
+                    ('127.0.0.1', 9283),
+                    ssl_info={'cert': cert_path, 'key': key_path},
+                )
+
+                self.assertIs(dash_adapter.httpserver.ssl_adapter.context, orig_ctx)
+                orig_prom_ctx = prom_adapter.httpserver.ssl_adapter.context
+                reloaded = CherryPyMgr.reload_ssl_contexts()
+                self.assertEqual(reloaded, 2)
+
+                new_dash_ctx = dash_adapter.httpserver.ssl_adapter.context
+                self.assertIsInstance(new_dash_ctx, ssl.SSLContext)
+                self.assertIsNot(new_dash_ctx, orig_ctx)
+                self.assertEqual(new_dash_ctx.minimum_version, ssl.TLSVersion.TLSv1_3)
+                self.assertEqual(new_dash_ctx.verify_mode, orig_ctx.verify_mode)
+
+                new_prom_ctx = prom_adapter.httpserver.ssl_adapter.context
+                self.assertIsInstance(new_prom_ctx, ssl.SSLContext)
+                self.assertIsNot(new_prom_ctx, orig_prom_ctx)
+
+                CherryPyMgr.unregister('dash_ssl')
+                CherryPyMgr.unregister('prom_ssl')
+                self.assertEqual(CherryPyMgr.reload_ssl_contexts(), 0)
+
+    def test_reload_ssl_contexts_keeps_existing_context_on_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cert_path, key_path = _self_signed_cert(tmp)
+            orig_ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+            orig_ctx.load_cert_chain(cert_path, key_path)
+
+            tree = mock.MagicMock(spec=cherrypy._cptree.Tree)
+            with mock.patch('cherrypy_mgr.ServerAdapter') as mock_sa:
+                def fake_sa(engine, server, bind_addr):
+                    sa = mock.MagicMock()
+                    sa.httpserver = server
+                    return sa
+                mock_sa.side_effect = fake_sa
+
+                adapter, _ = CherryPyMgr.mount(
+                    tree,
+                    'bad_reload',
+                    ('127.0.0.1', 8444),
+                    ssl_info={
+                        'cert': cert_path,
+                        'key': key_path,
+                        'context': orig_ctx,
+                        'context_factory': mock.Mock(side_effect=RuntimeError('boom')),
+                    },
+                )
+
+                reloaded = CherryPyMgr.reload_ssl_contexts()
+                self.assertEqual(reloaded, 0)
+                self.assertIs(adapter.httpserver.ssl_adapter.context, orig_ctx)
 
 
 def _self_signed_cert(directory: str):
