@@ -47,7 +47,8 @@ PATH=$(pwd)/bin:$PATH
 # add /sbin and /usr/sbin to PATH to find sysctl in those cases where the
 # user's PATH does not get these directories by default (e.g., tumbleweed)
 PATH=$PATH:/sbin:/usr/sbin
-
+RUNLOCAL=${RUNLOCAL=yes} # if RUNLOCAL exists, but has empty value
+                         # "RUNLOCAL=", do not print logs
 export LD_LIBRARY_PATH="$(pwd)/lib"
 
 # TODO: Use getops
@@ -123,7 +124,6 @@ do
         if ! PATH=$PATH:bin \
 	    CEPH_ROOT=.. \
 	    CEPH_LIB=lib \
-	    LOCALRUN=yes \
 	    time -f "Elapsed %E (%e seconds)" $cmd ; then
           echo "$f .............. FAILED"
           errors=$(expr $errors + 1)
