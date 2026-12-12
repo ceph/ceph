@@ -927,6 +927,10 @@ function test_mon_misc()
   ceph log "$mymsg"
   ceph log last | grep "$mymsg"
   ceph log last 100 | grep "$mymsg"
+  # Misordered args must not silently inject text via `ceph log`
+  expect_false ceph log 100 last
+  expect_false ceph log 100 last cephadm
+  ceph log 'contains last as one token' >/dev/null
   ceph_watch_wait "$mymsg"
 
   ceph mgr stat
