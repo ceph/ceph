@@ -1094,6 +1094,7 @@ private:
 
   // cache trim control
   uint64_t cache_size = 0;       ///< total cache size
+  const char* cache_size_option = "bluestore_cache_size"; ///< option that set cache_size
   double cache_meta_ratio = 0;   ///< cache ratio dedicated to metadata
   double cache_kv_ratio = 0;     ///< cache ratio dedicated to kv (e.g., rocksdb)
   double cache_kv_onode_ratio = 0; ///< cache ratio dedicated to kv onodes (e.g., rocksdb onode CF)
@@ -2300,6 +2301,16 @@ private:
   std::string spurious_read_errors_alert;
   std::string no_db_sharding_alert;
   std::string legacy_min_alloc_size_alert;
+  std::string cache_memory_target_alert;
+  // the caches as mounted, for cache_memory_target_alert; set by
+  // _set_cache_memory_layout() so that the check needs no db access
+  bool cache_layout_set = false;
+  bool cache_layout_autotune = false;  ///< bluestore_cache_autotune
+  bool cache_layout_autotuned = false; ///< the cache autotuner sizes them
+  uint64_t cache_layout_size = 0;      ///< cache_size
+  uint64_t cache_layout_onode = 0;     ///< RocksDB's own onode block cache
+  uint64_t cache_layout_onode_extra = 0; ///< the part beyond its share
+  const char* cache_layout_option = "bluestore_cache_size"; ///< set cache_size
   std::queue <std::pair<ceph::mono_clock::time_point, bool>> slow_op_event_queue;
   size_t slow_op_event_count = 0;
   size_t slow_scrub_op_event_count = 0;
@@ -2328,6 +2339,8 @@ private:
   void _check_no_db_sharding_alert();
   uint64_t _get_default_min_alloc_size();
   void _check_legacy_min_alloc_size_alert();
+  void _set_cache_memory_layout();
+  void _check_cache_memory_target_alert();
   void _set_disk_size_mismatch_alert(const std::string& s) {
     std::lock_guard l(qlock);
     disk_size_mismatch_alert = s;
