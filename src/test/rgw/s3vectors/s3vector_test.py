@@ -11,6 +11,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 import boto3
 import json
+import contextlib
 
 from . import(
     configfile,
@@ -2132,6 +2133,30 @@ def assert_put_vectors_validation_error(conn, expected_paths, **kwargs):
         conn.meta.events.unregister(event, capture)
 
 
+@contextlib.contextmanager
+def put_vectors_names_after_vectors(conn):
+    """Send the PutVectors requests made inside the context with the "vectors" field first,
+    followed by the names of the vector bucket and index.
+    boto3 sends the fields in the order of the keyword arguments of the call,
+    so the body of the request is reordered before it is signed."""
+    reordered = []
+    def reorder(request, **kw):
+        body = json.loads(request.data)
+        names = {name: value for name, value in body.items() if name != 'vectors'}
+        request.data = json.dumps({'vectors': body['vectors'], **names}).encode('utf-8')
+        reordered.append(list(json.loads(request.data).keys()))
+    event = 'before-sign.s3vectors.PutVectors'
+    conn.meta.events.register(event, reorder)
+    try:
+        yield
+        assert reordered, 'the PutVectors request was not reordered'
+        for fields in reordered:
+            assert fields[0] == 'vectors' and len(fields) > 1, \
+                f'expected "vectors" to be the first field but got {fields}'
+    finally:
+        conn.meta.events.unregister(event, reorder)
+
+
 def assert_query_vectors_validation_error(conn, expected_paths, **kwargs):
     """Call query_vectors expecting a ValidationException, verify the fieldList paths.
     expected_paths can be a single string or a list of strings."""
@@ -3406,6 +3431,115 @@ def test_put_vectors_null_metadata_value():
     # cleanup
     _ = _delete_vector_bucket(conn, bucket_name)
     _delete_s3_bucket_for_vector_bucket(bucket_name)
+
+@pytest.mark.vector_test
+def test_put_vectors_invalid_vector_names_after_vectors():
+    """Test that an invalid vector is reported with its path also when the names of
+    the vector bucket and index follow the vectors in the body of the request."""
+    conn = connection()
+    bucket_name = gen_bucket_name()
+    dimension = 4
+    _ensure_s3_bucket_for_vector_bucket(bucket_name)
+    result = conn.create_vector_bucket(vectorBucketName=bucket_name)
+    assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+
+    index_name = 'test-index'
+    result = conn.create_index(vectorBucketName=bucket_name, indexName=index_name,
+                               dataType='float32', dimension=dimension, distanceMetric='euclidean')
+    assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+
+    with put_vectors_names_after_vectors(conn):
+        # invalid first vector
+        vectors = [
+            {'key': 'v0', 'data': generate_data(dimension, 0),
+             'metadata': '{"color": null}'},
+            {'key': 'v1', 'data': generate_data(dimension, 1)},
+        ]
+        assert_put_vectors_validation_error(conn,
+            'vectors[0].metadata.color',
+            vectorBucketName=bucket_name, indexName=index_name, vectors=vectors)
+
+        # valid vector followed by an invalid one
+        vectors = [
+            {'key': 'v0', 'data': generate_data(dimension, 0),
+             'metadata': json.dumps({'color': 'red'})},
+            {'key': 'v1', 'data': generate_data(dimension, 1),
+             'metadata': '{"color": "red", "color": "blue"}'},
+            {'key': 'v2', 'data': generate_data(dimension, 2)},
+        ]
+        assert_put_vectors_validation_error(conn,
+            'vectors[1].metadata.color',
+            vectorBucketName=bucket_name, indexName=index_name, vectors=vectors)
+
+        # verify no vectors were inserted
+        result = conn.list_vectors(vectorBucketName=bucket_name, indexName=index_name, maxResults=100)
+        assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+        assert len(result.get('vectors', [])) == 0
+
+        # valid vectors are inserted when the names follow them
+        vectors = [
+            {'key': 'v0', 'data': generate_data(dimension, 0),
+             'metadata': json.dumps({'color': 'red'})},
+            {'key': 'v1', 'data': generate_data(dimension, 1)},
+        ]
+        result = conn.put_vectors(vectorBucketName=bucket_name, indexName=index_name, vectors=vectors)
+        assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+
+    result = conn.list_vectors(vectorBucketName=bucket_name, indexName=index_name, maxResults=100)
+    assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+    assert sorted(vector['key'] for vector in result.get('vectors', [])) == ['v0', 'v1']
+
+    # cleanup
+    _ = _delete_vector_bucket(conn, bucket_name)
+    _delete_s3_bucket_for_vector_bucket(bucket_name)
+
+
+@pytest.mark.vector_test
+def test_put_vectors_invalid_vector_nonexistent_index():
+    """Test that an invalid vector is reported with its path also when the index, or the
+    vector bucket, do not exist. The vectors are validated when the request is parsed,
+    before its index is looked up."""
+    conn = connection()
+    bucket_name = gen_bucket_name()
+    dimension = 4
+    _ensure_s3_bucket_for_vector_bucket(bucket_name)
+    result = conn.create_vector_bucket(vectorBucketName=bucket_name)
+    assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+
+    index_name = 'no-such-index'
+    invalid_vectors = [
+        {'key': 'v0', 'data': generate_data(dimension, 0)},
+        {'key': 'v1', 'data': generate_data(dimension, 1),
+         'metadata': '{"color": null}'},
+    ]
+    valid_vectors = [
+        {'key': 'v0', 'data': generate_data(dimension, 0)},
+        {'key': 'v1', 'data': generate_data(dimension, 1),
+         'metadata': json.dumps({'color': 'red'})},
+    ]
+
+    # the index does not exist
+    assert_put_vectors_validation_error(conn,
+        'vectors[1].metadata.color',
+        vectorBucketName=bucket_name, indexName=index_name, vectors=invalid_vectors)
+    # valid vectors fail, since the index does not exist, and not as a validation error
+    with pytest.raises(conn.exceptions.ClientError) as exc_info:
+        conn.put_vectors(vectorBucketName=bucket_name, indexName=index_name, vectors=valid_vectors)
+    assert exc_info.value.response['Error']['Code'] != 'ValidationException'
+
+    # the vector bucket does not exist
+    invalid_bucket_name = bucket_name + '-invalid'
+    assert_put_vectors_validation_error(conn,
+        'vectors[1].metadata.color',
+        vectorBucketName=invalid_bucket_name, indexName=index_name, vectors=invalid_vectors)
+    with pytest.raises(conn.exceptions.ClientError) as exc_info:
+        conn.put_vectors(vectorBucketName=invalid_bucket_name, indexName=index_name, vectors=valid_vectors)
+    assert exc_info.value.response['Error']['Code'] != 'ValidationException'
+
+    # cleanup
+    _ = _delete_vector_bucket(conn, bucket_name)
+    _delete_s3_bucket_for_vector_bucket(bucket_name)
+
 
 @pytest.mark.vector_test
 def test_put_vectors_invalid_metadata_field_names():
