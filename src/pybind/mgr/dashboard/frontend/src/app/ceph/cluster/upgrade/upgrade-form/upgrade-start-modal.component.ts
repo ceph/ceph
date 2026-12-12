@@ -26,6 +26,8 @@ export class UpgradeStartModalComponent implements OnInit {
   upgradeForm: CdFormGroup;
   icons = Icons;
   versions: string[];
+  healthStatus: string;
+  selectedVersion: string;
 
   showImageField = false;
 
@@ -45,6 +47,15 @@ export class UpgradeStartModalComponent implements OnInit {
       useImage: new FormControl(false),
       customImageName: new FormControl(null)
     });
+    if (this.isClusterUnhealthy()) {
+      this.upgradeForm.addControl(
+        'acknowledgeHealth',
+        new FormControl(false, [Validators.requiredTrue])
+      );
+    }
+    if (this.selectedVersion && this.versions?.includes(this.selectedVersion)) {
+      this.upgradeForm.get('availableVersions').setValue(this.selectedVersion);
+    }
     if (this.versions === undefined) {
       const availableVersionsControl = this.upgradeForm.get('availableVersions');
       availableVersionsControl.clearValidators();
@@ -52,6 +63,10 @@ export class UpgradeStartModalComponent implements OnInit {
       customImageNameControl.setValidators(Validators.required);
       customImageNameControl.updateValueAndValidity();
     }
+  }
+
+  isClusterUnhealthy(): boolean {
+    return !!this.healthStatus && this.healthStatus !== 'HEALTH_OK';
   }
 
   startUpgrade() {
