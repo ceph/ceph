@@ -178,9 +178,9 @@ allocated-zeros and unallocated regions.
 **Object Info Extension**
 
 Force-allocated extents are stored in ``object_info_t`` as a
-``force_allocated_extents_t``, a custom type that holds an adaptive
-representation (interval set or bitmap — see section 6.1) with deferred
-decode semantics (see section 6.2):
+``force_allocated_extents_t``, a custom type that holds a map of per-run
+bitmaps kept locally optimal (see section 6.1) with a zero-copy re-encode
+cache (see section 6.2):
 
 .. code-block:: cpp
 
@@ -193,111 +193,83 @@ decode semantics (see section 6.2):
 **Note:** ``force_allocated_extents`` is only populated and consulted for fast
 EC pools. It is never set or read for replicated pools.
 
-6.1. Adaptive Representation
+6.1. In-memory Representation
 -----------------------------
 
-The representation used for ``force_allocated_extents`` is chosen dynamically
-on each encode: whichever of the two representations is smaller is used. No
-fixed threshold or hysteresis is applied — the decision is made purely on
-encoded size at the time of writing. Both directions of conversion must be
-supported (interval_set → bitmap and bitmap → interval_set) since the optimal
-choice can change as extents are added or removed.
+``force_allocated_extents_t`` holds a single representation: a
+``std::map<uint64_t, fae_bitmap_t>`` (``bitmaps_``).  Each map key is a
+4K-block-aligned byte offset, and each value is a compact bitmap covering one
+or more contiguous blocks starting at that offset (one bit per block, set when
+the block is force-allocated).  A single set block uses an empty ``words``
+vector as a fast path.
 
-**interval_set<uint32_t> (sparse representation)**
+The map is kept *locally optimal* as extents are added and removed:
 
-Each interval stores a start block index and a length in units of 4K blocks,
-using 32-bit values. Encoded size is proportional to the number of intervals.
-This is the smaller representation when extents are few and clustered.
+- Adjacent bitmaps are **merged** (``try_merge_with_right``) when a single
+  merged bitmap, including the zero bits spanning any gap between them, costs
+  fewer bytes than two separate map nodes.
+- A bitmap is **split** (``try_split_at``) when a run of clear bits inside it is
+  wide enough that the zero words spanning the gap cost more than an extra map
+  node.
 
-**Bitmap (dense representation)**
+Both heuristics compare against ``FAE_MAP_NODE_BYTES`` (the approximate byte
+cost of one ``std::map`` node).  This keeps a clustered extent set compact as a
+few wide bitmaps, while a fragmented set is stored as many small bitmaps rather
+than one bitmap full of holes — so the structure stays close to the smaller of
+"interval list" and "dense bitmap" at all times without maintaining two
+separate representations.
 
-A bit-count field is stored at the beginning of the bitmap, followed by one
-bit per 4K block of the object. Bit ``n`` is set if block ``n`` is
-force-allocated. The bitmap size is fixed by the object size rounded up to a
-4K boundary, regardless of how many bits are set. This is the smaller
-representation when extents are numerous and fragmented.
+**Encoding**
 
-The leading bit-count field allows the decoder to distinguish a bitmap from an
-interval_set encoding and to allocate the correct buffer without needing a
-separate tag byte.
-
-**Storage Characteristics**
-
-- For encrypted workloads, the probability of a 4K block encrypting to all
-  zeros is pathologically low (theoretically 1 in 2^(4096×8)), so the
-  interval_set will almost always be empty and the bitmap will never be chosen.
-- For other workloads, force-allocated extents are relatively rare; the
-  interval_set will be smaller in almost all realistic cases.
-- The bitmap is a safety net for adversarial or highly fragmented patterns.
-  The dynamic selection means there is no sharp cliff — as fragmentation
-  increases, the representation transitions smoothly to bitmap at exactly the
-  point it becomes beneficial.
+``encode()`` serialises ``bitmaps_`` directly: a count followed by, for each
+entry, the key, the span in blocks, and the bitmap words.  There is a single
+on-disk form (there is *no* separate interval_set encoding and no per-encode
+choice between representations).
 
 **OBC Cache Memory Requirement**
 
 ``object_info_t`` is cached in the Object Context (OBC) cache in memory for
-each open object. The encoded ``force_allocated_extents`` field contributes to
-the in-memory size of every cached OBC. The representation must therefore
-remain small: an unbounded or linearly-growing structure would cause memory
-pressure proportional to the number of concurrently cached objects. The bitmap
-representation imposes a hard upper bound of ``object_size / 4K / 8`` bytes
-per object (e.g. 512 bytes for a 4 MiB RBD object), which is acceptable. The
-adaptive selection between interval_set and bitmap ensures this bound is
-respected regardless of access pattern.
+each open object, so the FAE field contributes to the in-memory size of every
+cached OBC.  The per-run-bitmap representation keeps this small: for the common
+clustered case the whole set is a handful of map nodes, and the merge/split
+heuristics bound the overhead of fragmented patterns by never storing a bitmap
+whose internal holes cost more than splitting into separate nodes.  For
+encrypted workloads the probability of a 4K block encrypting to all zeros is
+pathologically low, so the set is almost always empty.
 
-6.2. Deferred Decode and Zero-Copy Re-encode
---------------------------------------------
+6.2. Zero-Copy Re-encode (encode cache)
+---------------------------------------
 
-``force_allocated_extents_t`` uses a lazy decode strategy to avoid paying
-decode and re-encode costs on operations that never touch the FAE field.
+``bitmaps_`` is always authoritative.  To avoid re-encoding the field on the
+common path — an OI read followed by a write that never modifies FAE —
+``force_allocated_extents_t`` caches the encoded bytes.
 
 **Storage layout**
 
-The object holds two representations simultaneously:
+- ``bitmaps_`` — the live in-memory ``map<uint64_t, fae_bitmap_t>``, used for
+  all queries and mutations, and always authoritative.
+- ``raw_`` — a ``bufferlist`` cache of the encoded form of ``bitmaps_``.  Valid
+  only while ``dirty_`` is ``false``.
+- ``dirty_`` — ``true`` when the ``raw_`` cache is stale (the set has been
+  mutated, or never encoded).  Every mutating method sets ``dirty_ = true`` and
+  clears ``raw_``.
 
-- ``raw_`` — a ``bufferlist`` containing the encoded bytes exactly as they
-  were read from the OI xattr.  This is the authoritative copy while the field
-  has not been accessed.
-- ``bitmaps_`` — the live in-memory ``map<uint64_t, fae_bitmap_t>`` used for
-  all queries and mutations.  This is populated on first access and becomes
-  authoritative after any mutation.
-- ``dirty_`` — a flag that tracks which representation is authoritative.
-  When ``dirty_`` is ``false`` and ``raw_`` is non-empty, the encoded bytes
-  in ``raw_`` are authoritative and ``bitmaps_`` has not yet been populated.
-  Once ``materialise()`` runs (populating ``bitmaps_`` from ``raw_``), or once
-  any mutation is applied, ``dirty_`` is set to ``true`` to indicate that
-  ``bitmaps_`` is now authoritative.
+**Decode**
 
-**Decode path (materialise)**
-
-On first access to any query or mutation method, ``materialise()`` is called.
-If ``dirty_`` is already ``true``, ``bitmaps_`` is already authoritative and
-the call returns immediately with no work done.  Otherwise it parses ``raw_``
-into ``bitmaps_``, clears ``raw_``, and sets ``dirty_ = true``.
-
-**OI decode fast path**
-
-When ``object_info_t`` is decoded from an xattr, the FAE field bytes are
-consumed from the stream and stored in ``raw_`` verbatim.  ``bitmaps_`` is left
-empty and ``dirty_`` is set to ``false``.  No bitmap parsing takes place at
-this point.  Operations that read or modify other OI fields (e.g. size, mtime)
-pay zero cost for the FAE field.
+When the field is decoded from an xattr, the bytes are parsed into ``bitmaps_``
+and the exact bytes consumed are also captured into ``raw_``, with
+``dirty_`` set to ``false``.  A read accessor does **not** invalidate this
+cache, so a decode-then-reencode cycle (with no mutation) reuses the cached
+bytes even after the extents have been read.
 
 **Encode fast path**
 
 When ``object_info_t`` is serialised back to an xattr:
 
-- If ``dirty_`` is ``false`` and ``raw_`` is non-empty, the original bytes are
-  appended directly to the output ``bufferlist`` with no re-encoding.  This
-  path is taken whenever the FAE field was decoded from storage but never
-  modified.
-- If ``dirty_`` is ``true``, the live ``bitmaps_`` are encoded into ``raw_``
-  and then appended.  The result is cached in ``raw_`` so that subsequent
-  encodes of the same object also take the fast path.
-
-The net effect is that the common case — an OI read followed by a write that
-does not touch FAE — touches the FAE bytes only twice: once to copy them into
-``raw_`` on decode, and once to copy them back out on encode.
+- If ``dirty_`` is ``false`` and ``raw_`` is non-empty, the cached bytes are
+  appended directly with no re-encoding.
+- Otherwise ``bitmaps_`` is encoded, the result is cached in ``raw_``, and
+  ``dirty_`` is cleared so subsequent encodes take the fast path.
 
 7. Recovery Rules
 =================
@@ -381,19 +353,20 @@ data and an extent map showing which regions contained data.
 
 **New Behavior:**
 
-SPARSE_READ on EC pools has two code paths depending on the release gate and
-pool type:
+SPARSE_READ on EC pools has two code paths depending on the sparse-reads gate
+and pool type:
 
-**Legacy / pre-Vampire fallback:**
+**Legacy / pre-commit fallback:**
 
-When ``require_osd_release`` has not yet reached *Vampire*, or when the pool
+When the ``sparse_reads`` OSDMap flag is not yet set, or when the pool
 does not have EC optimisations enabled (Classic EC), ``objects_sparse_read_async``
 returns ``-EOPNOTSUPP`` and SPARSE_READ falls back to issuing a normal full
 async read.  The result is wrapped in a synthetic extent map that reports the
 entire requested range as a single allocated extent.
 
-This fallback does not violate any allocation-accuracy promise: the Vampire
-release gate and the ``preserve_allocation`` / ``CEPH_OSD_FLAG_PRESERVE_ALLOCATION``
+This fallback does not violate any allocation-accuracy promise: the
+``sparse_reads`` gate and the ``preserve_allocation`` /
+``CEPH_OSD_FLAG_PRESERVE_ALLOCATION``
 tracking mechanisms are both inactive on these paths, so no FAE metadata has
 been accumulated and no accuracy guarantee has been made to the client.
 
@@ -470,7 +443,7 @@ The lack of MAPEXT support on EC pools is due to:
 MAPEXT is implemented for fast EC pools (those with EC optimisations enabled)
 following the same rules as SPARSE_READ.  Classic EC pools (without EC
 optimisations) continue to return ``-EOPNOTSUPP`` permanently, regardless of
-the release gate, because they lack the shard-level fiemap infrastructure
+the sparse-reads gate, because they lack the shard-level fiemap infrastructure
 required to construct an accurate extent map.
 
 **Good Path:**
@@ -598,7 +571,7 @@ OID (potentially in a different pool) to the destination object.
 
 Whether FAE is tracked on the destination is determined entirely by the
 *destination* pool: tracking is active when the destination is a fast EC pool
-(``allows_ecoptimizations()``) and the release gate has been reached.  The
+(``allows_ecoptimizations()``) and the sparse_reads flag has been set.  The
 source pool type and whether the source object has FAE are irrelevant.
 
 For each chunk of data received during the copy, two paths exist:
@@ -620,7 +593,7 @@ Classic EC destination pools do not have FAE set because the
 (e.g. replicated source → fast EC destination) are handled correctly because
 the FAE decision is based solely on the destination pool.
 
-This feature is gated on the *Vampire* release (see section 9).
+This feature is gated on the ``sparse_reads`` OSDMap flag (see section 9).
 
 8.9. Snapshots and Clones
 -------------------------
@@ -644,36 +617,101 @@ OID reflect the allocation state captured at snapshot time.
 
 All new OSD-side behaviour introduced by this design — FAE tracking on writes,
 MAPEXT support, SPARSE_READ reconstruction, and FAE handling on copy-from — is
-gated behind the *Vampire* release flag (``require_osd_release >= Vampire``).
+gated behind the ``sparse_reads`` OSDMap flag (``CEPH_OSDMAP_SPARSE_READS``),
+not behind ``require_osd_release`` alone. Sparse reads arrive within a release:
+OSDs of the same release (``umbrella``) may or may not support them, so the
+release by itself cannot tell whether every OSD does.
 
-**Behaviour before Vampire is reached**
+The gate has three parts, mirroring the pools-over-zones design:
 
-- OSDs running the new code but operating in a cluster whose
-  ``require_osd_release`` is below *Vampire* behave identically to unmodified
-  OSDs.  Zero detection is not performed, ``force_allocated_extents`` is never
-  written to object info, and MAPEXT continues to return ``-EOPNOTSUPP`` on EC
-  pools.
-- Pre-Vampire OSDs will therefore never encounter the
+- An OSD-to-OSD **feature bit**, ``SPARSE_READS`` (bit 55, incarnation 2), that
+  an OSD advertises only when it implements sparse reads, MAPEXT, sparse
+  copy-get and the FAE encoding. An OSD that predates sparse reads lacks it even
+  though it may share the same release and the ``OSD_STRETCH_ZONES`` bit with an
+  OSD that supports them.
+- The **OSDMap flag** ``sparse_reads``, the commit marker. It is set exactly
+  once and never cleared; the per-pool ``FLAG_SUPPORTS_SPARSE_READS`` is set in
+  the same incremental on replicated pools and on erasure-coded pools with EC
+  optimizations (excluding Crimson pools).
+- A **trigger**: the step that ends every upgrade,
+
+  .. prompt:: bash #
+
+     ceph osd require-osd-release umbrella
+
+  run by the operator or by ``cephadm``, with ``umbrella`` or any later
+  release. If sparse reads are not yet enabled, the command enables them as
+  well as setting ``require_osd_release``. Unlike for other releases, it is
+  not a no-op when ``require_osd_release`` is already that release: an
+  upgrade within ``umbrella`` must run it again to enable sparse reads. A new
+  cluster whose ``require_osd_release`` is ``umbrella`` or later has the flag
+  from creation.
+
+**Checks made by** ``ceph osd require-osd-release`` **when it enables sparse
+reads**
+
+These checks are made in addition to the usual checks for the release. If any
+check fails, the whole command fails and neither ``require_osd_release`` nor
+the flag is changed.
+
+- Every monitor in the quorum must support sparse reads. This check is always
+  enforced.
+- Every up OSD must have the ``SPARSE_READS`` feature; the command's error
+  names each up OSD that lacks it. As for the release itself, down OSDs are
+  not checked, and ``--yes-i-really-mean-it`` skips the OSD check (up OSDs
+  that lack the feature are then marked down).
+
+When the command succeeds, its reply lists any OSDs that lack the feature:
+down OSDs that have not been upgraded, OSDs that have never booted, and up
+OSDs if ``--yes-i-really-mean-it`` was passed. They cannot join the cluster
+until they are upgraded.
+
+At the end of an upgrade to ``umbrella`` or later, ``cephadm`` runs
+``ceph osd require-osd-release`` if the release is raised, or if the
+``sparse_reads`` flag is not yet set (even when the release is unchanged). If
+the command fails, the upgrade fails as it does for any other
+``require-osd-release`` failure; the monitor's message names the OSDs to
+upgrade or remove. Operators who upgrade without ``cephadm`` run the command
+after the last OSD is upgraded.
+
+**Behaviour before the flag is set**
+
+- OSDs running the new code in a cluster whose ``sparse_reads`` flag is unset
+  behave identically to unmodified OSDs. Zero detection is not performed,
+  ``force_allocated_extents`` is never written to object info, and MAPEXT
+  continues to return ``-EOPNOTSUPP`` on EC pools.
+- OSDs without the feature therefore never encounter the
   ``force_allocated_extents`` field in an object info record.
+- SPARSE_READ on an erasure-coded pool falls back to a normal read. This is
+  correct, permanent behaviour (the extent map may report zeros as
+  allocated) and is not reported as an error; on a pool with EC
+  optimizations, the OSD's level 10 debug log says that sparse reads are not
+  enabled and how to enable them.
+- MAPEXT returns ``-EOPNOTSUPP``. ``rados mapext`` explains the requirements
+  and suggests ``ceph osd require-osd-release umbrella`` (or a later
+  release); the OSD logs
+  the reason at debug level 10. The monitor refuses to set
+  ``preserve_allocation`` or ``supports_sparse_reads`` with the same advice.
 
 **Rolling-upgrade safety**
 
-During a rolling upgrade from a pre-Vampire release, the cluster passes through
-a mixed-version state.  Because all new behaviour is disabled until
-``require_osd_release`` is advanced by the operator, mixed-version clusters
-operate correctly throughout the upgrade:
+During a rolling upgrade the cluster passes through a mixed-version state.
+Because all new behaviour is gated on the ``sparse_reads`` flag, the flag is
+set only by an explicit step that checks every up OSD, and from then on an OSD
+without the feature cannot join, mixed-version clusters operate correctly
+throughout:
 
-1. New OSDs do not write ``force_allocated_extents`` until the gate opens.
+1. New OSDs do not write ``force_allocated_extents`` until the flag is set.
 2. Old OSDs never see an unknown OI field.
-3. Recovery code on new OSDs checks the release gate before consulting FAE,
-   so no shard will be incorrectly retained or discarded during a mixed-version
-   recovery.
+3. Recovery code on new OSDs checks the flag before consulting FAE, so no shard
+   is incorrectly retained or discarded during a mixed-version recovery.
 
-The gate is advanced by the operator with::
+Once the flag is set, an OSD that lacks the ``SPARSE_READS`` feature is refused
+at boot and marked down, so a down OSD that was not upgraded must be upgraded
+before it rejoins, and a downgrade is prevented.
 
-    ceph osd require-osd-release vampire
-
-after all OSDs have been upgraded to the *Vampire* release or later.
+(See also PR 72643, pools over zones, for the feature-bit / OSDMap-flag pattern
+this gate follows.)
 
 10. Development Notes
 =====================

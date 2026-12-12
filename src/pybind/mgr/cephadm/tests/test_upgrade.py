@@ -4115,3 +4115,72 @@ def test_staggered_start_keeps_metadata_only_when_prepull_enabled(
                     assert state.target_image_pre_pull_hosts == ['test']
                     assert 'Upgrade: Target is version 19.2.0 (tentacle)' in caplog.text
                     assert 'Upgrade: Target container is' in caplog.text
+
+
+def _require_osd_release_commands(
+        cephadm_module: CephadmOrchestrator) -> List[dict]:
+    return [
+        call.args[0]
+        for call in cephadm_module.check_mon_command.call_args_list
+        if call.args[0].get('prefix') == 'osd require-osd-release'
+    ]
+
+
+@pytest.mark.parametrize(
+    "require_osd_release, flags, target_major, target_name, expect_run",
+    [
+        # an upgrade within a release: require_osd_release is unchanged, but
+        # it is run again to enable sparse reads
+        ('umbrella', 'sortbitwise,recovery_deletes', '21', 'umbrella', True),
+        # tentacle -> umbrella: raises the release and enables sparse reads
+        ('tentacle', 'sortbitwise,recovery_deletes', '21', 'umbrella', True),
+        # unchanged release, sparse reads already enabled
+        ('umbrella', 'sortbitwise,sparse_reads', '21', 'umbrella', False),
+        # umbrella -> vampire with sparse reads already enabled
+        ('umbrella', 'sortbitwise,sparse_reads', '22', 'vampire', True),
+        # target release predates sparse reads
+        ('squid', 'sortbitwise', '20', 'tentacle', True),
+        ('tentacle', 'sortbitwise', '20', 'tentacle', False),
+    ])
+def test_complete_osd_upgrade_require_osd_release(
+    cephadm_module: CephadmOrchestrator,
+    require_osd_release: str,
+    flags: str,
+    target_major: str,
+    target_name: str,
+    expect_run: bool,
+):
+    cephadm_module.check_mon_command = mock.MagicMock(
+        return_value=(0, '', ''))
+    with mock.patch("cephadm.module.CephadmOrchestrator.get",
+                    return_value={
+                        'require_osd_release': require_osd_release,
+                        'flags': flags,
+                    }):
+        cephadm_module.upgrade._complete_osd_upgrade(target_major, target_name)
+    cmds = _require_osd_release_commands(cephadm_module)
+    if expect_run:
+        assert cmds == [{'prefix': 'osd require-osd-release',
+                         'release': target_name}]
+    else:
+        assert cmds == []
+
+
+def test_complete_osd_upgrade_sparse_reads_failure_is_fatal(
+    cephadm_module: CephadmOrchestrator,
+):
+    def _check(cmd):
+        if cmd.get('prefix') == 'osd require-osd-release':
+            raise MonCommandFailed(
+                '1 up OSD(s) do not support sparse reads: osd.3 (up); ...')
+        return 0, '', ''
+
+    cephadm_module.check_mon_command = mock.MagicMock(side_effect=_check)
+    with mock.patch("cephadm.module.CephadmOrchestrator.get",
+                    return_value={
+                        'require_osd_release': 'umbrella',
+                        'flags': 'sortbitwise',
+                    }):
+        with pytest.raises(MonCommandFailed, match='osd.3'):
+            cephadm_module.upgrade._complete_osd_upgrade('21', 'umbrella')
+    assert len(_require_osd_release_commands(cephadm_module)) == 1

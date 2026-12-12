@@ -1132,6 +1132,45 @@ public:
   // require_osd_release to it sets the OSDMap flag stretch_zones; until
   // then the monitors keep the behavior of earlier releases.
   static constexpr ceph_release_t NUM_ZONES_RELEASE = ceph_release_t::vampire;
+
+  // The first release whose OSDs can support sparse reads. Sparse reads
+  // arrive within a release, so not every OSD of this release supports them.
+  // `ceph osd require-osd-release <release>` with this release or a later one
+  // sets the OSDMap flag sparse_reads (even when require_osd_release is
+  // already that release) once every up OSD has the SPARSE_READS feature bit.
+  // From then on, an OSD without the feature bit is refused at boot and
+  // marked down.
+  static constexpr ceph_release_t SPARSE_READS_RELEASE =
+    ceph_release_t::umbrella;
+  // The OSDs that exist (up or down, not destroyed) and have not recorded
+  // every bit of feature_mask. A down OSD keeps its last-known features; an
+  // OSD that has never booted has none.
+  static std::vector<int> osds_lacking_feature(const OSDMap& map,
+                                               uint64_t feature_mask);
+  // Lists osds with their state, e.g. "osd.1 (up), osd.5 (down),
+  // osd.7 (never booted)", for the reply to `ceph osd require-osd-release`
+  static std::string describe_osds(const OSDMap& map,
+                                   const std::vector<int>& osds);
+  // the pending update enables sparse reads
+  bool sparse_reads_commit_pending() const {
+    return !osdmap.sparse_reads() &&
+           pending_inc.new_flags >= 0 &&
+           (pending_inc.new_flags & CEPH_OSDMAP_SPARSE_READS);
+  }
+  // The sparse reads checks of `ceph osd require-osd-release <rel>`, for a
+  // rel that enables sparse reads: every monitor in the quorum must support
+  // them (never bypassed), and so must every up OSD (skipped with sure).
+  // Returns 0, or an error with the reason in ss.
+  int check_enable_sparse_reads(bool sure, std::ostream& ss) const;
+
+  // Whether p gets FLAG_SUPPORTS_SPARSE_READS once sparse reads are committed:
+  // replicated pools, and EC pools with optimizations (not crimson).
+  static bool pool_gets_sparse_reads(const pg_pool_t& p) {
+    return p.can_support_sparse_reads();
+  }
+  // Adds FLAG_SUPPORTS_SPARSE_READS when sparse reads are committed this epoch.
+  static void enable_sparse_reads_at_commit(const OSDMap& tmp,
+                                            OSDMap::Incremental& inc);
   bool num_zones_supported() const {
     return osdmap.stretch_zones();
   }
@@ -1141,17 +1180,22 @@ public:
            osdmap.require_osd_release < NUM_ZONES_RELEASE &&
            pending_inc.new_require_osd_release >= NUM_ZONES_RELEASE;
   }
-  // Why an OSD with these features cannot join a cluster at release, with
-  // the upgrade to pools over zones committed if stretch_zones: it would
-  // judge the osdmaps by the rules of an earlier release. Empty if it can.
+  // Returns why an OSD advertising these features cannot join the cluster,
+  // or an empty string if it can. It is refused when it would judge the
+  // osdmaps by the rules of an earlier release: its features must satisfy
+  // the given require_osd_release, and must include OSD_STRETCH_ZONES if
+  // stretch_zones is set (pools over zones committed), and SPARSE_READS if
+  // sparse_reads is set (sparse reads enabled).
   static std::string why_osd_cannot_join(uint64_t features,
                                          ceph_release_t release,
-                                         bool stretch_zones);
+                                         bool stretch_zones,
+                                         bool sparse_reads);
   // the same at the committed osdmap, or with the pending update applied
   std::string why_osd_cannot_join(uint64_t features,
                                   bool pending = false) const;
   void mark_down_osds_that_cannot_join(ceph_release_t release,
-                                       bool stretch_zones);
+                                       bool stretch_zones,
+                                       bool sparse_reads);
   // What check_pool_params() needs from this cluster, with crush as its
   // CRUSH map. crush must outlive the result.
   PoolCreateCluster pool_create_cluster(CrushWrapper& crush);

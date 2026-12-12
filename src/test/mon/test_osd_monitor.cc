@@ -1954,14 +1954,209 @@ TEST(OSDMonitorJoinTest, WhyOsdCannotJoin) {
   const uint64_t umbrella = vampire_no_zones & ~CEPH_FEATURE_SERVER_VAMPIRE;
   const auto v = ceph_release_t::vampire;
 
-  EXPECT_EQ("", OSDMonitor::why_osd_cannot_join(vampire, v, true));
-  EXPECT_EQ("", OSDMonitor::why_osd_cannot_join(vampire_no_zones, v, false));
+  // release and stretch gates, sparse reads not committed
+  EXPECT_EQ("", OSDMonitor::why_osd_cannot_join(vampire, v, true, false));
   EXPECT_EQ("", OSDMonitor::why_osd_cannot_join(
-              umbrella, ceph_release_t::umbrella, false));
+              vampire_no_zones, v, false, false));
+  EXPECT_EQ("", OSDMonitor::why_osd_cannot_join(
+              umbrella, ceph_release_t::umbrella, false, false));
   EXPECT_EQ("lacks support for pools over zones",
-            OSDMonitor::why_osd_cannot_join(vampire_no_zones, v, true));
+            OSDMonitor::why_osd_cannot_join(vampire_no_zones, v, true, false));
   EXPECT_EQ("is of a release before vampire",
-            OSDMonitor::why_osd_cannot_join(umbrella, v, false));
+            OSDMonitor::why_osd_cannot_join(umbrella, v, false, false));
   EXPECT_EQ("is of a release before vampire",
-            OSDMonitor::why_osd_cannot_join(umbrella, v, true));
+            OSDMonitor::why_osd_cannot_join(umbrella, v, true, true));
+
+  // Sparse reads gate. Two OSDs of the same release (umbrella) both have the
+  // stretch-zones bit; only SPARSE_READS tells them apart, so the one without
+  // it passes the release and stretch checks and is refused only by this one.
+  const uint64_t osd_sparse = CEPH_FEATURES_ALL & ~CEPH_FEATURE_SERVER_VAMPIRE;
+  const uint64_t osd_no_sparse = osd_sparse & ~CEPH_FEATURE_SPARSE_READS;
+  const auto u = ceph_release_t::umbrella;
+  EXPECT_EQ("", OSDMonitor::why_osd_cannot_join(osd_no_sparse, u, true, false));
+  EXPECT_EQ("lacks support for sparse reads",
+            OSDMonitor::why_osd_cannot_join(osd_no_sparse, u, true, true));
+  EXPECT_EQ("", OSDMonitor::why_osd_cannot_join(osd_sparse, u, true, true));
+}
+
+// Sparse reads are committed (the OSDMap flag sparse_reads is set) by
+// `ceph osd require-osd-release` with umbrella or a later release, even when
+// require_osd_release is already that release; the commit sets
+// FLAG_SUPPORTS_SPARSE_READS on the pools that get it
+class OSDMonitorSparseReadsCommitTest : public ::testing::Test {
+protected:
+  static constexpr int64_t replicated_id = 1;
+  static constexpr int64_t fast_ec_id = 2;
+  static constexpr int64_t plain_ec_id = 3;
+  static constexpr int64_t crimson_ec_id = 4;
+
+  unique_ptr<CephContext> cct;
+  OSDMap tmp;
+  OSDMap::Incremental inc;
+
+  void SetUp() override {
+    cct.reset(new CephContext(CEPH_ENTITY_TYPE_MON));
+    g_ceph_context = cct.get();
+    common_init_finish(g_ceph_context);
+
+    uuid_d fsid;
+    tmp.build_simple(g_ceph_context, 1, fsid, 12);
+    OSDMap::Incremental setup(tmp.get_epoch() + 1);
+    setup.fsid = tmp.get_fsid();
+    add_pool(setup, replicated_id, pg_pool_t::TYPE_REPLICATED, 0);
+    add_pool(setup, fast_ec_id, pg_pool_t::TYPE_ERASURE,
+             pg_pool_t::FLAG_EC_OPTIMIZATIONS);
+    add_pool(setup, plain_ec_id, pg_pool_t::TYPE_ERASURE, 0);
+    add_pool(setup, crimson_ec_id, pg_pool_t::TYPE_ERASURE,
+             pg_pool_t::FLAG_EC_OPTIMIZATIONS | pg_pool_t::FLAG_CRIMSON);
+    ASSERT_EQ(0, tmp.apply_incremental(setup));
+    inc = OSDMap::Incremental(tmp.get_epoch() + 1);
+  }
+
+  void TearDown() override {
+    g_ceph_context = nullptr;
+  }
+
+  static void add_pool(OSDMap::Incremental& i, int64_t id, int type,
+                       uint64_t flags) {
+    pg_pool_t p;
+    p.type = type;
+    p.size = 3;
+    p.min_size = 2;
+    p.flags = flags;
+    p.set_pg_num(8);
+    p.set_pgp_num(8);
+    i.new_pools[id] = p;
+    i.new_pool_names[id] = "pool" + std::to_string(id);
+  }
+
+  bool flagged(int64_t id) const {
+    auto it = inc.new_pools.find(id);
+    return it != inc.new_pools.end() &&
+           it->second.has_flag(pg_pool_t::FLAG_SUPPORTS_SPARSE_READS);
+  }
+};
+
+TEST_F(OSDMonitorSparseReadsCommitTest, PoolGetsSparseReads) {
+  EXPECT_TRUE(OSDMonitor::pool_gets_sparse_reads(*tmp.get_pg_pool(replicated_id)));
+  EXPECT_TRUE(OSDMonitor::pool_gets_sparse_reads(*tmp.get_pg_pool(fast_ec_id)));
+  EXPECT_FALSE(OSDMonitor::pool_gets_sparse_reads(*tmp.get_pg_pool(plain_ec_id)));
+  EXPECT_FALSE(OSDMonitor::pool_gets_sparse_reads(*tmp.get_pg_pool(crimson_ec_id)));
+}
+
+// Replicated pools and fast EC pools get the flag; other EC pools and
+// crimson EC pools do not, and are not touched
+TEST_F(OSDMonitorSparseReadsCommitTest, SetsFlagOnPoolsThatGetIt) {
+  OSDMonitor::enable_sparse_reads_at_commit(tmp, inc);
+  EXPECT_TRUE(flagged(replicated_id));
+  EXPECT_TRUE(flagged(fast_ec_id));
+  EXPECT_FALSE(inc.new_pools.contains(plain_ec_id));
+  EXPECT_FALSE(inc.new_pools.contains(crimson_ec_id));
+}
+
+TEST_F(OSDMonitorSparseReadsCommitTest, SkipsDeletedPools) {
+  inc.old_pools.insert(replicated_id);
+  OSDMonitor::enable_sparse_reads_at_commit(tmp, inc);
+  EXPECT_FALSE(inc.new_pools.contains(replicated_id));
+  EXPECT_TRUE(flagged(fast_ec_id));
+}
+
+// A change the pending update made after tmp was built is kept
+TEST_F(OSDMonitorSparseReadsCommitTest, KeepsPendingPoolChanges) {
+  pg_pool_t pending = *tmp.get_pg_pool(fast_ec_id);
+  pending.flags |= pg_pool_t::FLAG_OMAP;
+  inc.new_pools[fast_ec_id] = pending;
+  OSDMonitor::enable_sparse_reads_at_commit(tmp, inc);
+  EXPECT_TRUE(flagged(fast_ec_id));
+  EXPECT_TRUE(inc.new_pools[fast_ec_id].has_flag(pg_pool_t::FLAG_OMAP));
+}
+
+// A pool that was made fast EC by the pending update gets the flag too
+TEST_F(OSDMonitorSparseReadsCommitTest, UsesPendingPoolToDecide) {
+  pg_pool_t pending = *tmp.get_pg_pool(plain_ec_id);
+  pending.flags |= pg_pool_t::FLAG_EC_OPTIMIZATIONS;
+  inc.new_pools[plain_ec_id] = pending;
+  OSDMonitor::enable_sparse_reads_at_commit(tmp, inc);
+  EXPECT_TRUE(flagged(plain_ec_id));
+}
+
+TEST_F(OSDMonitorSparseReadsCommitTest, LeavesPoolsThatAlreadyHaveIt) {
+  OSDMonitor::enable_sparse_reads_at_commit(tmp, inc);
+  OSDMap::Incremental first = inc;
+  first.fsid = tmp.get_fsid();
+  ASSERT_EQ(0, tmp.apply_incremental(first));
+  inc = OSDMap::Incremental(tmp.get_epoch() + 1);
+  OSDMonitor::enable_sparse_reads_at_commit(tmp, inc);
+  EXPECT_TRUE(inc.new_pools.empty());
+}
+
+TEST_F(OSDMonitorSparseReadsCommitTest, OsdsLackingFeature) {
+  const uint64_t mask = CEPH_FEATUREMASK_SPARSE_READS;
+  // no OSD exists in the bare build_simple map
+  EXPECT_TRUE(OSDMonitor::osds_lacking_feature(tmp, mask).empty());
+
+  // bring every OSD into existence; their features are still unrecorded (0)
+  OSDMap::Incremental exist(tmp.get_epoch() + 1);
+  exist.fsid = tmp.get_fsid();
+  for (int osd = 0; osd < tmp.get_max_osd(); ++osd) {
+    exist.new_state[osd] = CEPH_OSD_EXISTS;
+  }
+  ASSERT_EQ(0, tmp.apply_incremental(exist));
+  EXPECT_EQ(static_cast<size_t>(tmp.get_max_osd()),
+            OSDMonitor::osds_lacking_feature(tmp, mask).size());
+
+  // record the feature on every OSD
+  OSDMap::Incremental all(tmp.get_epoch() + 1);
+  all.fsid = tmp.get_fsid();
+  for (int osd = 0; osd < tmp.get_max_osd(); ++osd) {
+    osd_xinfo_t xi;
+    xi.features = CEPH_FEATURES_ALL;
+    all.new_xinfo[osd] = xi;
+  }
+  ASSERT_EQ(0, tmp.apply_incremental(all));
+  EXPECT_TRUE(OSDMonitor::osds_lacking_feature(tmp, mask).empty());
+
+  // one OSD that predates sparse reads (down, not yet upgraded), and one
+  // that has never booted
+  OSDMap::Incremental some(tmp.get_epoch() + 1);
+  some.fsid = tmp.get_fsid();
+  osd_xinfo_t old_xi;
+  old_xi.features = CEPH_FEATURES_ALL & ~CEPH_FEATURE_SPARSE_READS;
+  some.new_xinfo[5] = old_xi;
+  some.new_xinfo[7] = osd_xinfo_t();
+  ASSERT_EQ(0, tmp.apply_incremental(some));
+  EXPECT_EQ((std::vector<int>{5, 7}),
+            OSDMonitor::osds_lacking_feature(tmp, mask));
+
+  // require-osd-release blocks only on up OSDs; down and never-booted ones
+  // are listed in its reply
+  EXPECT_EQ("osd.5 (down), osd.7 (never booted)",
+            OSDMonitor::describe_osds(
+              tmp, OSDMonitor::osds_lacking_feature(tmp, mask)));
+
+  // an up OSD lacking the feature
+  OSDMap::Incremental up(tmp.get_epoch() + 1);
+  up.fsid = tmp.get_fsid();
+  entity_addrvec_t addrs;
+  addrs.v.push_back(entity_addr_t());
+  up.new_up_client[3] = addrs;
+  up.new_up_cluster[3] = addrs;
+  up.new_hb_back_up[3] = addrs;
+  up.new_hb_front_up[3] = addrs;
+  up.new_xinfo[3] = old_xi;
+  ASSERT_EQ(0, tmp.apply_incremental(up));
+  ASSERT_TRUE(tmp.is_up(3));
+  EXPECT_EQ((std::vector<int>{3, 5, 7}),
+            OSDMonitor::osds_lacking_feature(tmp, mask));
+  EXPECT_EQ("osd.3 (up), osd.5 (down), osd.7 (never booted)",
+            OSDMonitor::describe_osds(
+              tmp, OSDMonitor::osds_lacking_feature(tmp, mask)));
+
+  // a destroyed OSD is not counted
+  OSDMap::Incremental destroy(tmp.get_epoch() + 1);
+  destroy.fsid = tmp.get_fsid();
+  destroy.new_state[7] = CEPH_OSD_DESTROYED;
+  ASSERT_EQ(0, tmp.apply_incremental(destroy));
+  EXPECT_EQ((std::vector<int>{3, 5}),
+            OSDMonitor::osds_lacking_feature(tmp, mask));
 }

@@ -4,6 +4,16 @@
   client with ``client_reconnect_stale`` may reconnect by itself after being
   blocklisted: it used to be a fixed 30 minutes, which stays the default, and 0
   now means no limit. The first such reconnect is always allowed.
+* RADOS: Sparse reads and ``mapext`` on erasure-coded pools with EC
+  optimizations are enabled by ``ceph osd require-osd-release`` with
+  ``umbrella`` or a later release. Because sparse reads arrive within a
+  release, the command enables them even when ``require_osd_release`` is
+  already that release, so it must be run again after an upgrade within
+  ``umbrella``. It fails, and changes nothing, unless every up OSD supports
+  sparse reads, and names the OSDs to upgrade. Cephadm runs it at the end of
+  an upgrade; operators who upgrade without cephadm should run it after the
+  last OSD is upgraded. Once enabled, OSDs that do not support sparse reads
+  cannot join the cluster.
 
 * RBD: The ``schedule_time`` field in the output of
   ``rbd mirror snapshot schedule status`` and
