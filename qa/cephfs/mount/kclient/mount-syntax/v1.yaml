@@ -1,3 +1,16 @@
+# With the old mount syntax and no ms_mode option, mount.ceph hands the
+# kernel v1 monitor addresses and the kernel uses the legacy messenger.
+# crimson-osd has no msgr v1: its OSDs have only v2 addresses in the
+# osdmap, the kernel fails to decode the map ("no match of type 1 in
+# addrvec") and the mount times out.
+teuthology:
+  postmerge:
+    - |
+      local ceph = py_attrgetter(yaml.overrides).get('ceph')
+      if ceph ~= nil and py_attrgetter(ceph).get('crimson_compat') then
+        log.debug("not using the v1 mount syntax with crimson: no msgr v1")
+        reject()
+      end
 overrides:
   kclient:
       syntax: 'v1'
