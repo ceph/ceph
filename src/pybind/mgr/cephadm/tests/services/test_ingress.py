@@ -18,6 +18,8 @@ from orchestrator._interface import DaemonDescription, DaemonDescriptionStatus
 from orchestrator import HostSpec
 from cephadm import utils
 from cephadm.services.ingress import IngressService
+from cephadm.template import TemplateMgr
+from cephadm.tlsobject_types import TLSCredentials
 
 
 class TestIngressService:
@@ -2110,3 +2112,206 @@ def test_haproxy_monitor_tls_reuse_service_cert_has_no_duplicate_cert_dependenci
     assert f'ssl_key: {utils.config_hash(spec.ssl_key)}' in deps
     assert not any(dep.startswith('monitor_ssl_cert:') for dep in deps)
     assert not any(dep.startswith('monitor_ssl_key:') for dep in deps)
+
+
+def test_haproxy_global_tls_policy_applied_frontend_and_backend():
+    """Global TLS policy populates bind and server directives in haproxy.cfg."""
+    mgr = MagicMock()
+    mgr.template = TemplateMgr(mgr)
+    mgr.get_store.side_effect = lambda k, default=None: 'secretpw' if k.endswith('/monitor_password') else default
+    mgr.inventory.get_addr.return_value = '10.0.0.1'
+    mgr.get_tls_policy.return_value = {
+        'profile': 'cnsa-2.0',
+        'min_version': 'TLSv1.3',
+        'groups': 'MLKEM1024',
+        'ciphersuites': 'TLS_AES_256_GCM_SHA384',
+        'ciphers': '',
+        'sigalgs': 'mldsa87',
+    }
+    backend_spec = RGWSpec(service_id='foo', ssl=True)
+    ingress_spec = IngressSpec(
+        service_id='rgw.foo',
+        backend_service='rgw.foo',
+        frontend_port=8443,
+        monitor_port=1967,
+        virtual_ip='192.168.122.100/24',
+        ssl=True,
+        certificate_source='cephadm-signed',
+    )
+    from types import SimpleNamespace
+    mgr.spec_store.__contains__.side_effect = lambda k: k in ('rgw.foo', 'ingress.rgw.foo')
+    mgr.spec_store.__getitem__.side_effect = lambda k: SimpleNamespace(
+        spec=backend_spec if k == 'rgw.foo' else ingress_spec
+    )
+    mgr.cache.get_daemons_by_service.return_value = [
+        DaemonDescription(
+            daemon_type='rgw',
+            daemon_id='foo.host1',
+            hostname='host1',
+            service_name='rgw.foo',
+            ip='10.0.0.1',
+            ports=[8443],
+        )
+    ]
+
+    svc = IngressService(mgr)
+    svc.get_certificates = MagicMock(
+        return_value=TLSCredentials(cert='CERT', key='KEY')
+    )
+    svc.get_monitoring_details = MagicMock(return_value=(None, 1967))
+    daemon_spec = CephadmDaemonDeploySpec(
+        host='host1',
+        daemon_id='rgw.foo.host1',
+        daemon_type='haproxy',
+        service_name='ingress.rgw.foo',
+        ports=[8443],
+    )
+
+    cfg, deps = svc.haproxy_generate_config(daemon_spec)
+    haproxy_cfg = cfg['files']['haproxy.cfg']
+
+    assert 'ssl-default-bind-ciphersuites TLS_AES_256_GCM_SHA384' in haproxy_cfg
+    assert 'ssl-default-bind-curves MLKEM1024' in haproxy_cfg
+    assert 'ssl-default-bind-sigalgs mldsa87' in haproxy_cfg
+    assert 'ssl-default-bind-options ssl-min-ver TLSv1.3' in haproxy_cfg
+    assert 'ssl-default-bind-ciphers ' not in haproxy_cfg
+    assert 'ssl-default-server-ciphersuites TLS_AES_256_GCM_SHA384' in haproxy_cfg
+    assert 'ssl-default-server-curves MLKEM1024' in haproxy_cfg
+    assert 'ssl-default-server-sigalgs mldsa87' in haproxy_cfg
+    assert 'ssl-default-server-options ssl-min-ver TLSv1.3' in haproxy_cfg
+    assert 'haproxy_tls_bind_curves: MLKEM1024' in deps
+    assert 'haproxy_tls_server_curves: MLKEM1024' in deps
+
+
+def test_haproxy_spec_tls_overrides_global_policy():
+    """Per-spec IngressSpec TLS fields override global TLS policy."""
+    mgr = MagicMock()
+    mgr.template = TemplateMgr(mgr)
+    mgr.get_store.side_effect = lambda k, default=None: 'secretpw' if k.endswith('/monitor_password') else default
+    mgr.inventory.get_addr.return_value = '10.0.0.1'
+    mgr.get_tls_policy.return_value = {
+        'profile': 'fips-140-3',
+        'min_version': 'TLSv1.2',
+        'groups': 'secp384r1:prime256v1',
+        'ciphersuites': 'TLS_AES_256_GCM_SHA384:TLS_AES_128_GCM_SHA256',
+        'ciphers': 'ECDHE-ECDSA-AES256-GCM-SHA384',
+        'sigalgs': 'ecdsa_secp384r1_sha384',
+    }
+    backend_spec = RGWSpec(service_id='foo', ssl=False)
+    ingress_spec = IngressSpec(
+        service_id='rgw.foo',
+        backend_service='rgw.foo',
+        frontend_port=8443,
+        monitor_port=1967,
+        virtual_ip='192.168.122.100/24',
+        ssl=True,
+        certificate_source='cephadm-signed',
+        ssl_dh_param='4096',
+        ssl_ciphers=['ECDHE-RSA-AES256-GCM-SHA384'],
+        ssl_ciphersuites=['TLS_AES_256_GCM_SHA384'],
+        ssl_curves=['X25519MLKEM768'],
+        ssl_sigalgs=['mldsa87'],
+        ssl_min_ver='TLSv1.3',
+        ssl_options=['no-tls-tickets'],
+    )
+    from types import SimpleNamespace
+    mgr.spec_store.__contains__.side_effect = lambda k: k in ('rgw.foo', 'ingress.rgw.foo')
+    mgr.spec_store.__getitem__.side_effect = lambda k: SimpleNamespace(
+        spec=backend_spec if k == 'rgw.foo' else ingress_spec
+    )
+    mgr.cache.get_daemons_by_service.return_value = []
+
+    svc = IngressService(mgr)
+    svc.get_certificates = MagicMock(
+        return_value=TLSCredentials(cert='CERT', key='KEY')
+    )
+    svc.get_monitoring_details = MagicMock(return_value=(None, 1967))
+    daemon_spec = CephadmDaemonDeploySpec(
+        host='host1',
+        daemon_id='rgw.foo.host1',
+        daemon_type='haproxy',
+        service_name='ingress.rgw.foo',
+        ports=[8443],
+    )
+
+    cfg, _ = svc.haproxy_generate_config(daemon_spec)
+    haproxy_cfg = cfg['files']['haproxy.cfg']
+
+    assert 'tune.ssl.default-dh-param 4096' in haproxy_cfg
+    assert 'ssl-default-bind-ciphers ECDHE-RSA-AES256-GCM-SHA384' in haproxy_cfg
+    assert 'ssl-default-bind-ciphersuites TLS_AES_256_GCM_SHA384' in haproxy_cfg
+    assert 'ssl-default-bind-curves X25519MLKEM768' in haproxy_cfg
+    assert 'ssl-default-bind-sigalgs mldsa87' in haproxy_cfg
+    assert 'ssl-default-bind-options no-tls-tickets ssl-min-ver TLSv1.3' in haproxy_cfg
+    assert 'ssl-default-server-' not in haproxy_cfg
+
+
+def test_haproxy_tcp_passthrough_does_not_emit_server_tls():
+    """TCP-mode RGW passthrough does not terminate/originate TLS."""
+    mgr = MagicMock()
+    mgr.get_tls_policy.return_value = {
+        'profile': 'cnsa-2.0',
+        'min_version': 'TLSv1.3',
+        'groups': 'MLKEM1024',
+        'ciphersuites': 'TLS_AES_256_GCM_SHA384',
+        'ciphers': '',
+        'sigalgs': 'mldsa87',
+    }
+    backend_spec = RGWSpec(service_id='foo', ssl=True)
+    ingress_spec = IngressSpec(
+        service_id='rgw.foo',
+        backend_service='rgw.foo',
+        frontend_port=8443,
+        monitor_port=1967,
+        virtual_ip='192.168.122.100/24',
+        ssl=False,
+        use_tcp_mode_over_rgw=True,
+    )
+    mgr.spec_store.__getitem__.return_value.spec = backend_spec
+    mgr.cache.get_daemons_by_service.return_value = []
+
+    deps = IngressService.get_dependencies(mgr, ingress_spec, 'haproxy')
+    assert not any(d.startswith('haproxy_tls_') for d in deps)
+
+
+def test_haproxy_tls_policy_change_updates_dependencies_only_for_haproxy():
+    mgr = MagicMock()
+    backend_spec = RGWSpec(service_id='foo', ssl=False)
+    ingress_spec = IngressSpec(
+        service_id='rgw.foo',
+        backend_service='rgw.foo',
+        frontend_port=8443,
+        monitor_port=1967,
+        virtual_ip='192.168.122.100/24',
+        ssl=True,
+        certificate_source='cephadm-signed',
+    )
+    mgr.spec_store.__getitem__.return_value.spec = backend_spec
+    mgr.cache.get_daemons_by_service.return_value = []
+
+    mgr.get_tls_policy.return_value = {
+        'profile': 'default',
+        'min_version': '',
+        'groups': '',
+        'ciphersuites': '',
+        'ciphers': '',
+        'sigalgs': '',
+    }
+    default_deps = IngressService.get_dependencies(mgr, ingress_spec, 'haproxy')
+    assert not any(d.startswith('haproxy_tls_') for d in default_deps)
+
+    mgr.get_tls_policy.return_value = {
+        'profile': 'cnsa-2.0',
+        'min_version': 'TLSv1.3',
+        'groups': 'MLKEM1024',
+        'ciphersuites': 'TLS_AES_256_GCM_SHA384',
+        'ciphers': '',
+        'sigalgs': 'mldsa87',
+    }
+    cnsa_deps = IngressService.get_dependencies(mgr, ingress_spec, 'haproxy')
+    keepalived_deps = IngressService.get_dependencies(mgr, ingress_spec, 'keepalived')
+
+    assert cnsa_deps != default_deps
+    assert 'haproxy_tls_bind_curves: MLKEM1024' in cnsa_deps
+    assert 'haproxy_tls_bind_sigalgs: mldsa87' in cnsa_deps
+    assert not any(d.startswith('haproxy_tls_') for d in keepalived_deps)
