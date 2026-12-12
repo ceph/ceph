@@ -3354,6 +3354,22 @@ bool Locker::is_revoking_any_caps_from(client_t client)
   return !it->second.empty();
 }
 
+/*
+ * A lease is being revoked from the client when its dentry lock has moved
+ * to a state that allows no lease: revoke_client_leases() was sent, and
+ * the lease stays until the client acks it or the lease expires.
+ */
+bool Locker::is_revoking_any_leases_from(Session *session)
+{
+  for (auto p = session->leases.begin(); !p.end(); ++p) {
+    ClientLease *l = *p;
+    CDentry *dn = static_cast<CDentry*>(l->parent);
+    if (!dn->lock.can_lease(l->get_client()))
+      return true;
+  }
+  return false;
+}
+
 void Locker::_do_null_snapflush(CInode *head_in, client_t client, snapid_t last)
 {
   dout(10) << "_do_null_snapflush client." << client << " on " << *head_in << dendl;
@@ -4637,13 +4653,14 @@ void Locker::handle_client_lease(const cref_t<MClientLease> &m)
 	      << (!dn->lock.can_lease(client)?", revoking lease":"") << dendl;
       if (dn->lock.can_lease(client)) {
         auto reply = ceph::make_message<MClientLease>(*m);
-	int pool = 1;   // fixme.. do something smart!
-	reply->h.duration_ms = (int)(1000 * mdcache->client_lease_durations[pool]);
+	int pool = lease_pool(dn, dn->get_linkage()->is_null());
+	double dur = lease_duration(pool);
+	reply->h.duration_ms = (int)(1000 * dur);
 	reply->h.seq = ++l->seq;
 	reply->clear_payload();
 
 	utime_t now = ceph_clock_now();
-	now += mdcache->client_lease_durations[pool];
+	now += dur;
 	mdcache->touch_client_lease(l, pool, now);
 
 	mds->send_message_client_counted(reply, m->get_connection());
@@ -4657,6 +4674,45 @@ void Locker::handle_client_lease(const cref_t<MClientLease> &m)
   }
 }
 
+
+/*
+ * Dentry leases go to LEASE_POOL_DENTRY and last 30 s.  When
+ * mds_null_dentry_lease_duration is longer (its default and minimum are
+ * the 30 s), a lease on a null dentry, i.e. a name that does not exist,
+ * goes to LEASE_POOL_NULL_DENTRY and lasts that long, but only from the
+ * second lookup (or renewal) of the missing name on: the first lease
+ * keeps the 30 s and marks the dentry.  A client then answers the
+ * lookups of a name that is checked again and again itself, even when
+ * another client changes the directory and takes its Fs cap away.  A
+ * name that is looked up once and then created by another client (a
+ * temporary file, say) makes the create wait for no longer revoke than
+ * today, and names looked up once (a scan) do not stay pinned in the
+ * cache.  A long lease is still revoked when the name is created (the
+ * dentry lock changes).  Every lease in a pool has the same length,
+ * which trim_client_leases() relies on.
+ */
+int Locker::lease_pool(CDentry *dn, bool null_dentry) const
+{
+  if (!null_dentry) {
+    return MDCache::LEASE_POOL_DENTRY;
+  }
+  if (mdcache->null_dentry_lease_duration <= MDCache::dentry_lease_duration) {
+    return MDCache::LEASE_POOL_DENTRY;
+  }
+  if (!dn->state_test(CDentry::STATE_NULLLEASED)) {
+    dn->state_set(CDentry::STATE_NULLLEASED);
+    return MDCache::LEASE_POOL_DENTRY;
+  }
+  return MDCache::LEASE_POOL_NULL_DENTRY;
+}
+
+double Locker::lease_duration(int pool) const
+{
+  if (pool == MDCache::LEASE_POOL_NULL_DENTRY) {
+    return mdcache->null_dentry_lease_duration;
+  }
+  return MDCache::dentry_lease_duration;
+}
 
 bool Locker::can_lease_dentries_in(CInode *diri, const MDRequestRef& mdr)
 {
@@ -4683,6 +4739,7 @@ void Locker::issue_client_lease(CDentry *dn, CInode *in, const MDRequestRef& mdr
   if (dir_leasable && dn->lock.can_lease(client)) {
     int mask = 0;
     CDentry::linkage_t *dnl = dn->get_linkage(client, mdr);
+    bool null_dn = !dnl->is_primary() && !dnl->is_remote();
     if (dnl->is_primary()) {
       ceph_assert(dnl->get_inode() == in);
       mask = CEPH_LEASE_PRIMARY_LINK;
@@ -4696,13 +4753,14 @@ void Locker::issue_client_lease(CDentry *dn, CInode *in, const MDRequestRef& mdr
     ClientLease *l = dn->add_client_lease(session);
     session->touch_lease(l);
     
-    int pool = 1;   // fixme.. do something smart!
-    now += mdcache->client_lease_durations[pool];
+    int pool = lease_pool(dn, null_dn);
+    double dur = lease_duration(pool);
+    now += dur;
     mdcache->touch_client_lease(l, pool, now);
 
     LeaseStat lstat;
     lstat.mask = CEPH_LEASE_VALID | mask;
-    lstat.duration_ms = (uint32_t)(1000 * mdcache->client_lease_durations[pool]);
+    lstat.duration_ms = (uint32_t)(1000 * dur);
     lstat.seq = ++l->seq;
     lstat.alternate_name = std::string(dn->alternate_name);
     encode_lease(bl, session->info, lstat);

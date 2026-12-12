@@ -175,6 +175,14 @@ struct QuiesceInodeState {
 };
 using QuiesceInodeStateRef = std::shared_ptr<QuiesceInodeState>;
 
+// the option takes 30 to 86400 s; the max keeps duration_ms (32 bits, in
+// ms) from overflowing
+static double get_null_dentry_lease_duration()
+{
+  return std::min(g_conf().get_val<double>("mds_null_dentry_lease_duration"),
+                  86400.0);
+}
+
 MDCache::MDCache(MDSRank *m, PurgeQueue &purge_queue_) :
   mds(m),
   open_file_table(m),
@@ -194,6 +202,7 @@ MDCache::MDCache(MDSRank *m, PurgeQueue &purge_queue_) :
 
   cache_memory_limit = g_conf().get_val<Option::size_t>("mds_cache_memory_limit");
   cache_reservation = g_conf().get_val<double>("mds_cache_reservation");
+  null_dentry_lease_duration = get_null_dentry_lease_duration();
   cache_health_threshold = g_conf().get_val<double>("mds_health_cache_threshold");
 
   export_ephemeral_distributed_config =  g_conf().get_val<bool>("mds_export_ephemeral_distributed");
@@ -231,6 +240,8 @@ void MDCache::handle_conf_change(const std::set<std::string>& changed, const MDS
     cache_memory_limit = g_conf().get_val<Option::size_t>("mds_cache_memory_limit");
   if (changed.count("mds_cache_reservation"))
     cache_reservation = g_conf().get_val<double>("mds_cache_reservation");
+  if (changed.count("mds_null_dentry_lease_duration"))
+    null_dentry_lease_duration = get_null_dentry_lease_duration();
 
   bool ephemeral_pin_config_changed = false;
   if (changed.count("mds_export_ephemeral_distributed")) {
@@ -8194,6 +8205,16 @@ void MDCache::dentry_remove_replica(CDentry *dn, mds_rank_t from, set<SimpleLock
   }
 }
 
+void MDCache::touch_client_lease(ClientLease *r, int pool, utime_t ttl)
+{
+  client_leases[pool].push_back(&r->item_lease);
+  r->ttl = ttl;
+  if (logger) {
+    logger->inc(pool == LEASE_POOL_NULL_DENTRY ?
+                l_mdc_long_null_dentry_leases_given : l_mdc_dentry_leases_given);
+  }
+}
+
 void MDCache::trim_client_leases()
 {
   utime_t now = ceph_clock_now();
@@ -8217,6 +8238,12 @@ void MDCache::trim_client_leases()
     auto after = list.size();
     dout(10) << "trim_client_leases pool " << pool << " trimmed "
 	     << (before-after) << " leases, " << after << " left" << dendl;
+  }
+
+  if (logger) {
+    logger->set(l_mdc_dentry_leases, client_leases[LEASE_POOL_DENTRY].size());
+    logger->set(l_mdc_long_null_dentry_leases,
+                client_leases[LEASE_POOL_NULL_DENTRY].size());
   }
 }
 
@@ -14257,6 +14284,17 @@ void MDCache::register_perfcounters()
     pcb.add_u64_counter(l_mdc_cache_trim_throttle, "cache_trim_throttle",
                         "Cache trim throttle counter", "ctt",
                         PerfCountersBuilder::PRIO_INTERESTING);
+
+    // dentry leases (mds_null_dentry_lease_duration)
+    pcb.add_u64(l_mdc_dentry_leases, "dentry_leases",
+                "Dentry leases held by clients, 30 s each");
+    pcb.add_u64(l_mdc_long_null_dentry_leases, "long_null_dentry_leases",
+                "Long leases on null dentries held by clients");
+    pcb.add_u64_counter(l_mdc_dentry_leases_given, "dentry_leases_given",
+                        "Dentry leases given or renewed, 30 s each");
+    pcb.add_u64_counter(l_mdc_long_null_dentry_leases_given,
+                        "long_null_dentry_leases_given",
+                        "Long leases on null dentries given or renewed");
 
     logger.reset(pcb.create_perf_counters());
     g_ceph_context->get_perfcounters_collection()->add(logger.get());

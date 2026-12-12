@@ -129,6 +129,12 @@ enum {
 
   l_mdc_cache_trim_throttle,
 
+  // dentry leases held, and given or renewed, per lease pool
+  l_mdc_dentry_leases,
+  l_mdc_long_null_dentry_leases,
+  l_mdc_dentry_leases_given,
+  l_mdc_long_null_dentry_leases_given,
+
   l_mdc_last,
 };
 
@@ -298,10 +304,7 @@ class MDCache {
 
   void register_perfcounters();
 
-  void touch_client_lease(ClientLease *r, int pool, utime_t ttl) {
-    client_leases[pool].push_back(&r->item_lease);
-    r->ttl = ttl;
-  }
+  void touch_client_lease(ClientLease *r, int pool, utime_t ttl);
 
   void notify_stray_removed()
   {
@@ -1203,8 +1206,17 @@ private:
   file_layout_t default_log_layout;
 
   // -- client leases --
-  static constexpr std::size_t client_lease_pools = 3;
-  std::array<float, client_lease_pools> client_lease_durations{5.0, 30.0, 300.0};
+  // Each pool is a list of leases of one length, in the order they end:
+  // every dentry lease lasts dentry_lease_duration, except the long leases
+  // on null dentries, which last mds_null_dentry_lease_duration.
+  enum : int {
+    LEASE_POOL_DENTRY = 0,
+    LEASE_POOL_NULL_DENTRY,
+    LEASE_POOLS
+  };
+  static constexpr double dentry_lease_duration = 30.0;
+  // mds_null_dentry_lease_duration, read on every lease issued or renewed
+  double null_dentry_lease_duration = 0;
 
   // -- client caps --
   uint64_t last_cap_id = 0;
@@ -1416,7 +1428,7 @@ private:
   std::unique_ptr<PerfCounters> logger;
 
   Filer filer;
-  std::array<xlist<ClientLease*>, client_lease_pools> client_leases{};
+  std::array<xlist<ClientLease*>, LEASE_POOLS> client_leases{};
 
   /* subtree keys and each tree's non-recursive nested subtrees (the "bounds") */
   std::map<CDir*,std::set<CDir*> > subtrees;
