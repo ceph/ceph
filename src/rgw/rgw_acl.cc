@@ -157,6 +157,16 @@ uint32_t RGWAccessControlList::get_referer_perm(const DoutPrefixProvider *dpp,
   return referer_perm & perm_mask;
 }
 
+bool RGWAccessControlList::has_anonymous_grant() const
+{
+  if (std::any_of(referer_list.begin(), referer_list.end(),
+                  [] (const ACLReferer& r) { return r.perm != 0; })) {
+    return true;
+  }
+  const auto iter = acl_user_map.find(RGW_USER_ANON_ID);
+  return iter != acl_user_map.end() && iter->second != 0;
+}
+
 uint32_t RGWAccessControlPolicy::get_perm(const DoutPrefixProvider* dpp,
                                           const rgw::auth::Identity& auth_identity,
                                           const uint32_t perm_mask,
@@ -166,7 +176,12 @@ uint32_t RGWAccessControlPolicy::get_perm(const DoutPrefixProvider* dpp,
   ldpp_dout(dpp, 20) << "-- Getting permissions begin with perm_mask=" << perm_mask
                  << dendl;
 
-  uint32_t perm = acl.get_perm(dpp, auth_identity, perm_mask);
+  /* a grant naming the anonymous user is as public as one to AllUsers (a
+   * Swift container ACL can name it), so IgnorePublicAcls ignores it too */
+  uint32_t perm = 0;
+  if (!ignore_public_acls || !auth_identity.is_anonymous()) {
+    perm = acl.get_perm(dpp, auth_identity, perm_mask);
+  }
 
   if (auth_identity.is_owner_of(owner.id)) {
     perm |= perm_mask & (RGW_PERM_READ_ACP | RGW_PERM_WRITE_ACP);
@@ -186,8 +201,10 @@ uint32_t RGWAccessControlPolicy::get_perm(const DoutPrefixProvider* dpp,
     }
   }
 
-  /* Should we continue looking up even deeper? */
-  if (nullptr != http_referer && (perm & perm_mask) != perm_mask) {
+  /* Should we continue looking up even deeper? Any client can send the
+   * Referer a grant asks for, so referrer grants are public as well. */
+  if (!ignore_public_acls && nullptr != http_referer &&
+      (perm & perm_mask) != perm_mask) {
     perm = acl.get_referer_perm(dpp, perm, http_referer, perm_mask);
   }
 
@@ -235,14 +252,17 @@ bool RGWAccessControlPolicy::verify_permission(const DoutPrefixProvider* dpp,
 bool RGWAccessControlPolicy::is_public(const DoutPrefixProvider *dpp) const
 {
 
+  /* the Swift READ_OBJS/WRITE_OBJS bits grant access just as the S3 bits do */
+  static constexpr uint32_t any_perm =
+      RGW_PERM_FULL_CONTROL | RGW_PERM_READ_OBJS | RGW_PERM_WRITE_OBJS;
   static constexpr auto public_groups = {ACL_GROUP_ALL_USERS,
 					 ACL_GROUP_AUTHENTICATED_USERS};
   return std::any_of(public_groups.begin(), public_groups.end(),
                          [&, dpp](ACLGroupTypeEnum g) {
-                           auto p = acl.get_group_perm(dpp, g, RGW_PERM_FULL_CONTROL);
+                           auto p = acl.get_group_perm(dpp, g, any_perm);
                            return (p != RGW_PERM_NONE) && (p != RGW_PERM_INVALID);
                          }
-                         );
+                         ) || acl.has_anonymous_grant();
 
 }
 
