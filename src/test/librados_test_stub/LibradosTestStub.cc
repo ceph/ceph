@@ -1201,6 +1201,18 @@ int Rados::pool_get_base_tier(int64_t pool, int64_t* base_tier) {
   return impl->pool_get_base_tier(pool, base_tier);
 }
 
+int Rados::pool_get_migration_root(int64_t pool, int64_t* root) {
+  // the test stub has no pool migration: every pool is its own root
+  TestRadosClient *impl = reinterpret_cast<TestRadosClient*>(client);
+  int64_t base_tier;
+  int r = impl->pool_get_base_tier(pool, &base_tier);
+  if (r < 0) {
+    return r;
+  }
+  *root = pool;
+  return 0;
+}
+
 int Rados::pool_list(std::list<std::string>& v) {
   TestRadosClient *impl = reinterpret_cast<TestRadosClient*>(client);
   std::list<std::pair<int64_t, std::string> > pools;

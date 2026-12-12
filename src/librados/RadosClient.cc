@@ -170,7 +170,9 @@ int librados::RadosClient::pool_get_name(uint64_t pool_id, std::string *s, bool 
 	r = -ENOENT;
       } else {
 	r = 0;
-	*s = o.get_pool_name(pool_id);
+	// a pool migration source stub is known by its target's name, which
+	// the pool had before the migration and which a lookup by name gives
+	*s = o.get_pool_name(o.get_pool_migration_tip(pool_id));
       }
     });
   if (r == -ENOENT && wait_latest_map) {
@@ -655,6 +657,8 @@ int librados::RadosClient::pool_is_in_selfmanaged_snaps_mode(
       if (poolid < 0) {
         return -ENOENT;
       }
+      // the snap mode of a migrated pool lives on its chain root
+      poolid = osdmap.get_pool_migration_root_or_self(poolid);
       return static_cast<int>(
         osdmap.get_pg_pool(poolid)->is_unmanaged_snaps_mode());
     });
@@ -745,6 +749,25 @@ int librados::RadosClient::pool_get_base_tier(int64_t pool_id, int64_t* base_tie
 	r = 0;
       } else {
 	r = -ENOENT;
+      }
+    });
+  return r;
+}
+
+int librados::RadosClient::pool_get_migration_root(int64_t pool_id,
+                                                   int64_t* root)
+{
+  int r = wait_for_osdmap();
+  if (r < 0) {
+    return r;
+  }
+
+  objecter->with_osdmap([&](const OSDMap& o) {
+      if (o.have_pg_pool(pool_id)) {
+        *root = o.get_pool_migration_root_or_self(pool_id);
+        r = 0;
+      } else {
+        r = -ENOENT;
       }
     });
   return r;

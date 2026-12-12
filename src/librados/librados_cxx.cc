@@ -2602,6 +2602,11 @@ int librados::Rados::pool_get_base_tier(int64_t pool_id, int64_t* base_tier)
   return retval;
 }
 
+int librados::Rados::pool_get_migration_root(int64_t pool_id, int64_t* root)
+{
+  return client->pool_get_migration_root(pool_id, root);
+}
+
 int librados::Rados::pool_delete(const char *name)
 {
   return client->pool_delete(name);

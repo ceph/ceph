@@ -2162,7 +2162,8 @@ int librados::IoCtxImpl::application_list(std::set<std::string> *app_names)
   int r = 0;
   app_names->clear();
   objecter->with_osdmap([&](const OSDMap& o) {
-      auto pg_pool = o.get_pg_pool(poolid);
+      // a pool migration stub's applications are its target's
+      auto pg_pool = o.get_pg_pool(o.get_pool_migration_tip(poolid));
       if (pg_pool == nullptr) {
 	r = -ENOENT;
         return;
@@ -2181,7 +2182,8 @@ int librados::IoCtxImpl::application_metadata_get(const std::string& app_name,
 {
   int r = 0;
   objecter->with_osdmap([&](const OSDMap& o) {
-      auto pg_pool = o.get_pg_pool(poolid);
+      // a pool migration stub's applications are its target's
+      auto pg_pool = o.get_pg_pool(o.get_pool_migration_tip(poolid));
       if (pg_pool == nullptr) {
 	r = -ENOENT;
         return;
@@ -2252,7 +2254,8 @@ int librados::IoCtxImpl::application_metadata_list(const std::string& app_name,
   int r = 0;
   values->clear();
   objecter->with_osdmap([&](const OSDMap& o) {
-      auto pg_pool = o.get_pg_pool(poolid);
+      // a pool migration stub's applications are its target's
+      auto pg_pool = o.get_pg_pool(o.get_pool_migration_tip(poolid));
       if (pg_pool == nullptr) {
         r = -ENOENT;
         return;

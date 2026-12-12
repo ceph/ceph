@@ -1576,6 +1576,20 @@ inline namespace v14_2_0 {
       __attribute__ ((deprecated));
     int pool_create_with_rule_async(const char *name, uint8_t crush_rule, PoolAsyncCompletion *c);
     int pool_get_base_tier(int64_t pool, int64_t* base_tier);
+    /**
+     * Get the id that names a pool for comparisons across a pool migration
+     *
+     * After a pool migration the old pool id is a source stub and the pool
+     * name belongs to the migration target. Ids stored before and after the
+     * migration (the stub's, the target's) map to the same id here: the root
+     * of the migration chain. A pool outside any migration chain maps to its
+     * own id.
+     *
+     * @param pool the pool id
+     * @param root where to store the id
+     * @returns 0 on success, -ENOENT if the pool does not exist
+     */
+    int pool_get_migration_root(int64_t pool, int64_t* root);
     int pool_delete(const char *name);
     int pool_delete_async(const char *name, PoolAsyncCompletion *c);
     int64_t pool_lookup(const char *name);
