@@ -1259,6 +1259,74 @@ def test_rgw_get_active_ports_is_the_union_of_the_daemon_ports():
     assert RgwService(mgr).get_active_ports('rgw.foo') == [443, 445, 8081, 8082]
 
 
+@pytest.mark.parametrize(
+    "spec_kwargs, daemon_ports, expected_endpoints",
+    [
+        # dual listener: HTTPS primary + plain HTTP secondary
+        (
+            dict(ssl=True, rgw_frontend_port=443, rgw_frontend_http_port=8080),
+            [443, 8080],
+            ['https://192.0.2.10:443', 'http://192.0.2.10:8080'],
+        ),
+        # single HTTPS port keeps https scheme
+        (
+            dict(ssl=True, rgw_frontend_port=443),
+            [443],
+            ['https://192.0.2.10:443'],
+        ),
+        # plain HTTP only
+        (
+            dict(ssl=False, rgw_frontend_port=80),
+            [80],
+            ['http://192.0.2.10:80'],
+        ),
+        # count_per_host offset on both ports
+        (
+            dict(ssl=True, rgw_frontend_port=443, rgw_frontend_http_port=8080,
+                 placement=PlacementSpec(hosts=['host1'], count_per_host=2)),
+            [444, 8081],
+            ['https://192.0.2.10:444', 'http://192.0.2.10:8081'],
+        ),
+        # extra ssl_port remains https alongside the HTTP port
+        (
+            dict(ssl=True, rgw_frontend_port=443, rgw_frontend_http_port=8080,
+                 rgw_frontend_extra_args=['port=8081', 'ssl_port=8443']),
+            [443, 8080, 8081, 8443],
+            ['https://192.0.2.10:443', 'http://192.0.2.10:8080',
+             'http://192.0.2.10:8081',
+             'https://192.0.2.10:8443'],
+        ),
+    ],
+)
+def test_update_rgw_endpoints_scheme_per_port(spec_kwargs, daemon_ports,
+                                              expected_endpoints):
+    from cephadm.serve import CephadmServe
+    from orchestrator import DaemonDescription
+
+    mgr = MagicMock()
+    mgr.inventory.get_addr.return_value = '192.0.2.10'
+    mgr.mon_command.return_value = (0, '', '')
+    mgr.cache.get_daemons_by_service.return_value = [
+        DaemonDescription(daemon_type='rgw', daemon_id='foo.host1.a',
+                          hostname='host1', ports=list(daemon_ports),
+                          service_name='rgw.foo'),
+    ]
+    spec = RGWSpec(
+        service_id='foo',
+        rgw_realm='realm',
+        rgw_zonegroup='zg',
+        rgw_zone='zone',
+        rgw_realm_token='token',
+        update_endpoints=True,
+        **spec_kwargs,
+    )
+    CephadmServe(mgr)._update_rgw_endpoints(spec)
+    cmd = mgr.mon_command.call_args[0][0]
+    assert cmd['prefix'] == 'rgw zone modify'
+    assert cmd['zone_endpoints'] == expected_endpoints
+    assert spec.update_endpoints is False
+
+
 class TestRGWListDaemonsPorts:
     @staticmethod
     def _deployed_ports(cephadm_module: CephadmOrchestrator):

@@ -4,6 +4,7 @@ import ipaddress
 import hashlib
 import json
 import logging
+import re
 import uuid
 import os
 import time
@@ -823,18 +824,39 @@ class CephadmServe:
             return
 
         ep = []
-        protocol = 'https' if rgw_spec.ssl else 'http'
         daemons = self.mgr.cache.get_daemons_by_service(rgw_spec.service_name())
         if not daemons:
             self.log.debug(f'No rgw daemons found yet for \
                 service {rgw_spec.service_name()}, will retry')
             return
 
+        extra_protocols = {}  # type: Dict[int, str]
+        for arg in rgw_spec.rgw_frontend_extra_args or []:
+            key, _, value = arg.partition('=')
+            if key not in ('port', 'ssl_port', 'endpoint', 'ssl_endpoint'):
+                continue
+            for token in value.split('+'):
+                match = re.search(r'(?:^|:)(\d+)(s?)$', token.strip())
+                if match:
+                    is_ssl = key.startswith('ssl_') or bool(match.group(2))
+                    extra_protocols[int(match.group(1))] = 'https' if is_ssl else 'http'
+
+        spec_http = rgw_spec.get_http_port()
+        primary_port = rgw_spec.get_port()[0]
+
         for s in daemons:
             if s.ports:
+                protocols = dict(extra_protocols)
+                protocols[s.ports[0]] = 'https' if rgw_spec.ssl else 'http'
+                http_port = None
+                if spec_http is not None:
+                    http_port = spec_http + (s.ports[0] - primary_port)
+                    protocols[http_port] = 'http'
                 for p in s.ports:
                     if s.hostname is not None:
                         host_addr = self.mgr.inventory.get_addr(s.hostname)
+                        protocol = protocols.get(
+                            p, 'https' if rgw_spec.ssl else 'http')
                         ep.append(f'{protocol}://{host_addr}:{p}')
                     else:
                         logger.error("Hostname is None for service: %s", s)
