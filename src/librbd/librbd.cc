@@ -3576,6 +3576,7 @@ extern "C" int rbd_mirror_peer_site_list(
     peers[i].site_name = strdup(peer_vector[i].site_name.c_str());
     peers[i].mirror_uuid = strdup(peer_vector[i].mirror_uuid.c_str());
     peers[i].client_name = strdup(peer_vector[i].client_name.c_str());
+    peers[i].last_seen = peer_vector[i].last_seen;
   }
   *max_peers = static_cast<int>(peer_vector.size());
   return 0;
