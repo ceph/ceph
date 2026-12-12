@@ -872,6 +872,9 @@ public:
   virtual const std::optional<rgw::cksum::Cksum>& get_cksum() {
     return info.cksum;
   }
+  virtual const std::optional<rgw::cksum::Cksum>& get_sys_cksum() override {
+    return info.sys_cksum;
+  }
 
   /* For RadosStore code */
   RGWObjManifest& get_manifest() { return info.manifest; }

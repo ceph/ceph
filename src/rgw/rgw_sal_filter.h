@@ -965,6 +965,9 @@ public:
   virtual const std::optional<rgw::cksum::Cksum>& get_cksum() override {
     return next->get_cksum();
   }
+  virtual const std::optional<rgw::cksum::Cksum>& get_sys_cksum() override {
+    return next->get_sys_cksum();
+  }
 };
 
 class FilterMultipartUpload : public MultipartUpload {
