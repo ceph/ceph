@@ -3,11 +3,26 @@ import json
 import logging
 import os
 import threading
+from enum import Enum
 
 import rados
 import cephfs
 
 from .exception import MirrorException
+
+class AuthMode(Enum):
+    """Where a peer is stored and which directories go to it: a legacy peer is
+    in the fs map and gets the directories not mapped to any peer; a per_share
+    peer is in the mirror object and gets the directories mapped to it."""
+    legacy = 'legacy'
+    per_share = 'per_share'
+
+class Credential(Enum):
+    """The key a per-share peer holds: fs_key has 'rwps' on '/' of the remote
+    file system, like a legacy peer's key; super_key has no mds or osd caps
+    and is for fetching per-share keys, which nothing mints yet."""
+    fs_key = 'fs_key'
+    super_key = 'super_key'
 
 MIRROR_OBJECT_PREFIX = 'cephfs_mirror'
 MIRROR_OBJECT_NAME = MIRROR_OBJECT_PREFIX
@@ -15,6 +30,13 @@ MIRROR_OBJECT_NAME = MIRROR_OBJECT_PREFIX
 INSTANCE_ID_PREFIX = "instance_"
 DIRECTORY_MAP_PREFIX = "dir_map_"
 SYNC_STAT_KEY_PREFIX = "sync_stat"
+PEER_KEY_PREFIX = "peer_"
+SHARE_KEY_PREFIX = "share_"
+
+# advertised in a mirror daemon's heartbeat reply when it understands version
+# 2 acquire messages: it routes each directory to the peer named in the
+# message and syncs the snapshot directories the message lists
+PER_SHARE_FEATURE = "per_share"
 
 log = logging.getLogger(__name__)
 
