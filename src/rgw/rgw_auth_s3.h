@@ -185,6 +185,13 @@ class AWSAuthStrategy : public rgw::auth::Strategy,
                             const std::optional<uint32_t>& perm_mask,
                             const std::string& access_key_id,
                             bool is_impersonating) const override {
+    if (s->op_type == RGW_OP_OPTIONS_CORS) {
+      /* LocalEngine grants a CORS preflight without comparing the signature,
+       * so this identity is unverified and must not become a system request */
+      return aplptr_t(new LocalApplier(cct, std::move(user), std::move(account),
+                                       std::move(policies), subuser, perm_mask,
+                                       access_key_id));
+    }
     auto apl = rgw::auth::add_sysreq(cct, driver, s,
       LocalApplier(cct, std::move(user), std::move(account), std::move(policies),
                    subuser, perm_mask, access_key_id), is_impersonating);
