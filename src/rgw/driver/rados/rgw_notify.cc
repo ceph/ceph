@@ -473,11 +473,11 @@ private:
             topic_info.dest.push_endpoint, topic_info.dest.arn_topic,
             RGWHTTPArgs(topic_info.dest.push_endpoint_args, this), cct);
         ldpp_dout(this, 20)
-            << "INFO: push endpoint created: " << topic_info.dest.push_endpoint
+            << "INFO: push endpoint created for topic: " << topic_info.dest.arn_topic
             << dendl;
       } catch (const RGWPubSubEndpoint::configuration_error& e) {
-        ldpp_dout(this, 5) << "WARNING: failed to create push endpoint: "
-                           << topic_info.dest.push_endpoint
+        ldpp_dout(this, 5) << "WARNING: failed to create push endpoint for topic: "
+                           << topic_info.dest.arn_topic
                            << ". error: " << e.what()
                            << " (will retry sending events) " << dendl;
         continue;
@@ -1309,8 +1309,8 @@ int publish_commit(rgw::sal::Object* obj,
 	  topic.cfg.dest.arn_topic,
 	  RGWHTTPArgs(topic.cfg.dest.push_endpoint_args, dpp),
 	  dpp->get_cct());
-        ldpp_dout(res.dpp, 20) << "INFO: push endpoint created: "
-			       << topic.cfg.dest.push_endpoint << dendl;
+        ldpp_dout(res.dpp, 20) << "INFO: push endpoint created for topic: "
+			       << topic.cfg.dest.arn_topic << dendl;
         const auto ret = push_endpoint->send(dpp, event_entry.event, res.yield);
         if (ret < 0) {
           ldpp_dout(dpp, 1)
