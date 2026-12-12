@@ -1,33 +1,60 @@
-===========
- Snapshots
-===========
+.. _rbd-snapshot:
+
+=============================================
+ Creating and Cloning Block Device Snapshots
+=============================================
+
+.. meta::
+   :description: Create, list, roll back and delete snapshots of a Ceph block device image, and clone a snapshot into new images, with the rbd command.
+   :ceph-page-type: procedure
 
 .. index:: Ceph Block Device; snapshots
 
 A snapshot is a read-only logical copy of an image at a particular point in
-time: a checkpoint. One of the advanced features of Ceph block devices is that
-you can create snapshots of images to retain point-in-time state history.  Ceph
-also supports snapshot layering, which allows you to clone images (for example,
-VM images) quickly and easily. Ceph block device snapshots are managed using
-the ``rbd`` command and several higher-level interfaces, including `QEMU`_,
-`libvirt`_, `OpenStack`_, `OpenNebula`_ and `CloudStack`_.
+time: a checkpoint. Administrators of a Ceph cluster and of its block device
+clients use the ``rbd`` command to create, list, roll back and delete
+snapshots of a :term:`Ceph Block Device` image, and to clone a snapshot into
+new images quickly, for example virtual machine images (layering). QEMU,
+libvirt, OpenStack, OpenNebula and CloudStack also manage snapshots. See
+`Additional Resources`_.
 
-.. important:: To use RBD snapshots, you must have a running Ceph cluster.
+.. _cephx-notes:
 
+Prerequisites
+=============
 
-.. note:: Because RBD is unaware of any file system within an image (volume),
-   snapshots are merely `crash-consistent` unless they are coordinated within
-   the mounting (attaching) operating system. We therefore recommend that you
-   pause or stop I/O before taking a snapshot.
+- A running Ceph cluster, and an image in it. The examples use the image
+  ``image1701`` in the :term:`pool <Pools>` ``rbd1701``, and the snapshot
+  ``snap1701``. The commands name an image as ``{pool-name}/{image-name}``
+  and a snapshot as ``{pool-name}/{image-name}@{snap-name}``. To create a
+  pool and an image, see :ref:`rbd-create-pool` and :ref:`rbd-create-image`.
+- A host that has the ``ceph-common`` package installed, which supplies the
+  ``ceph`` and ``rbd`` commands, and a copy of ``/etc/ceph/ceph.conf`` and of
+  a :term:`keyring <Keyring>` for the Ceph user that runs the commands. The
+  examples run as ``root``, who can read the keyring. See
+  :ref:`cephadm-client-setup`.
+- The examples run ``rbd`` as ``client.admin``, the user that ``rbd`` uses
+  when you name none, with its keyring in ``/etc/ceph``. To create a user for
+  block devices and run ``rbd`` as that user, see :ref:`rbd-create-user`.
 
-   If the volume contains a file system, the file system should be in an
-   internally consistent state before a snapshot is taken. Snapshots taken
-   without write quiescing could need an `fsck` pass before they are mounted
-   again. To quiesce I/O you can use `fsfreeze` command. See the `fsfreeze(8)`
-   man page for more details.
+Snapshot Basics
+===============
 
-   For virtual machines, `qemu-guest-agent` can be used to automatically freeze
-   file systems when creating a snapshot.
+.. _create-snapshot:
+
+Creating a Snapshot
+-------------------
+
+Pause or stop I/O to the image before you take a snapshot. :term:`RBD` is
+unaware of any file system within an image (volume), so a snapshot is only
+crash-consistent unless the operating system that mounts (attaches) the image
+coordinates it. If the image holds a file system, the file system should be
+in an internally consistent state when the snapshot is taken. A snapshot
+taken without quiescing writes might need an ``fsck`` pass before it is
+mounted again. To quiesce I/O, use the ``fsfreeze`` command. See the
+``fsfreeze(8)`` man page. For virtual machines, ``qemu-guest-agent`` can
+freeze the file systems. With libvirt, run ``virsh domfsfreeze`` before
+``rbd snap create`` and ``virsh domfsthaw`` after it.
 
 .. ditaa::
 
@@ -38,154 +65,109 @@ the ``rbd`` command and several higher-level interfaces, including `QEMU`_,
            | (stop i/o) |         | (read only) |
            +------------+         +-------------+
 
+Create the snapshot, and name it as
+``{pool-name}/{image-name}@{snap-name}``:
 
-CephX Notes
-===========
+.. prompt:: bash #
 
-When :ref:`CephX <rados-cephx-config-ref>` authentication is enabled (it is by
-default), ``rbd`` uses ``client.admin`` and the default keyring paths unless
-you specify a user name or ID and, if needed, a path to the keyring containing
-the corresponding key. See :ref:`User Management <user-management>` for details.
+   rbd snap create rbd1701/image1701@snap1701
 
-.. prompt:: bash $
+The command prints ``Creating snap: 100% complete...done.``
 
-	rbd --id {user-ID} --keyring /path/to/secret [commands]
-	rbd --name {username} --keyring /path/to/secret [commands]
+.. _list-snapshots:
 
-For example:
+Listing Snapshots
+-----------------
 
-.. prompt:: bash $
+List the snapshots of the image, which you name as
+``{pool-name}/{image-name}``:
 
-	rbd --id admin --keyring /etc/ceph/ceph.keyring [commands]
-	rbd --name client.admin --keyring /etc/ceph/ceph.keyring [commands]
+.. prompt:: bash #
 
-.. tip:: Add the user and secret to the ``CEPH_ARGS`` environment variable to
-   avoid re-entry of these parameters.
+   rbd snap ls rbd1701/image1701
 
+The command prints a table with one row for each snapshot and the columns
+``SNAPID``, ``NAME``, ``SIZE``, ``PROTECTED`` and ``TIMESTAMP``. The
+``PROTECTED`` column shows ``yes`` for a protected snapshot. The command
+prints nothing if the image has no snapshots.
 
-Snapshot Basics
-===============
+.. _roll-back-snapshot:
 
-The following procedures demonstrate how to create, list, and remove
-snapshots using the ``rbd`` command.
+Rolling Back to a Snapshot
+--------------------------
 
-Create Snapshot
----------------
+The time that a rollback takes grows with the size of the image. It is
+**faster to clone** from a snapshot **than to roll back** an image to it, so
+cloning from a snapshot is the preferred way to return to an earlier state.
+See `Layering`_.
 
-To create a snapshot, use the ``rbd snap create`` command and specify the pool
-name, the image name, and the snap name:
-
-.. prompt:: bash $
-
-   rbd snap create {pool-name}/{image-name}@{snap-name}
-
-For example:
-
-.. prompt:: bash $
-
-   rbd snap create rbd/foo@snapname
-
-
-List Snapshots
---------------
-
-To list the snapshots of an image, use the ``rbd snap ls`` command and specify
-the pool name and the image name:
-
-.. prompt:: bash $
-
-   rbd snap ls {pool-name}/{image-name}
-
-For example:
-
-.. prompt:: bash $
-
-   rbd snap ls rbd/foo
-
-
-Roll back Snapshot
-------------------
+Roll the image back to the snapshot:
 
 .. warning:: Rolling back replaces the current content of the image with the
    content of the snapshot, and every write made since the snapshot is lost,
    unless a later snapshot holds it. Unmount and unmap the image, or shut
    down the virtual machine that uses it, before you roll back.
-   ``rbd snap rollback`` fails with
-   ``rbd: rollback failed: (30) Read-only file system`` while another client
-   holds the exclusive lock of the image, but it does not stop for a client
-   that has the image open without the lock.
+   ``rbd snap rollback`` runs even while a client has the image open
+   without its exclusive lock.
 
-To roll back to a snapshot,  use the ``rbd snap rollback`` command and specify
-the pool name, the image name, and the snap name:
+.. prompt:: bash #
 
-.. prompt:: bash $
+   rbd snap rollback rbd1701/image1701@snap1701
 
-   rbd snap rollback {pool-name}/{image-name}@{snap-name}
+The command prints ``Rolling back to snapshot: 100% complete...done.``
 
-For example:
+.. _delete-a-snapshot:
 
-.. prompt:: bash $
+Deleting a Snapshot
+-------------------
 
-   rbd snap rollback rbd/foo@snapname
+Delete the snapshot:
 
+.. warning:: A deleted snapshot cannot be restored. No ``rbd snap`` command
+   brings it back.
 
-.. note:: Rolling back an image to a snapshot means overwriting the current
-   version of the image with data from a snapshot. The time it takes to execute
-   a rollback increases with the size of the image. It is **faster to clone**
-   from a snapshot **than to roll back** an image to a snapshot. Cloning from a
-   snapshot is the preferred method of returning to a pre-existing state.
+.. prompt:: bash #
 
+   rbd snap rm rbd1701/image1701@snap1701
 
-Delete a Snapshot
+The command prints ``Removing snap: 100% complete...done.``
+
+.. note:: :term:`Ceph OSDs <Ceph OSD>` delete data asynchronously, so
+   deleting a snapshot does not immediately free up the capacity of the
+   underlying OSDs. This process is known as "snaptrim", and ``ceph status``
+   output refers to it as such.
+
+.. _purge-snapshots:
+
+Purging Snapshots
 -----------------
 
-To delete a snapshot, use the ``rbd snap rm`` command and specify the pool
-name, the image name, and the snap name:
+Delete all the snapshots of the image:
 
-.. prompt:: bash $
+.. warning:: ``rbd snap purge`` deletes every snapshot of the image that is
+   not protected, and they cannot be restored. It keeps the protected
+   snapshots and names them in an error message.
 
-   rbd snap rm {pool-name}/{image-name}@{snap-name}
+.. prompt:: bash #
 
-For example:
+   rbd snap purge rbd1701/image1701
 
-.. prompt:: bash $
-
-   rbd snap rm rbd/foo@snapname
-
-
-.. note:: Ceph OSDs delete data asynchronously, so deleting a snapshot  does
-   not immediately free up the capacity of the underlying OSDs. This process is
-   known as "snaptrim", and is referred to as such in ``ceph status`` output.
-
-Purge Snapshots
----------------
-
-To delete all snapshots, use the ``rbd snap purge`` command and specify the
-pool name and the image name:
-
-.. prompt:: bash $
-
-   rbd snap purge {pool-name}/{image-name}
-
-For example:
-
-.. prompt:: bash $
-
-   rbd snap purge rbd/foo
-
+The command prints ``Removing all snapshots: 100% complete...done.``, or
+nothing if the image has no snapshots.
 
 .. index:: Ceph Block Device; snapshot layering
+
+.. _rbd-snapshot-layering:
 
 Layering
 ========
 
-Ceph supports the ability to create many copy-on-write (COW) clones of a block
-device snapshot. Snapshot layering enables Ceph block device clients to create
-images very quickly. For example, you might create a block device image with a
-Linux VM written to it, snapshot the image, protect the snapshot, and create as
-many copy-on-write clones as you like. A snapshot is read-only, so cloning a
-snapshot simplifies semantics, making it possible to create clones rapidly.
-
+Ceph can create many copy-on-write (COW) clones of a block device snapshot.
+Snapshot layering lets Ceph block device clients create images very quickly.
+For example, you might create a block device image with a Linux VM written to
+it, snapshot the image, and create as many copy-on-write clones of the
+snapshot as you like. Because a snapshot is read-only, cloning it is simple
+and fast.
 
 .. ditaa::
 
@@ -201,28 +183,52 @@ snapshot simplifies semantics, making it possible to create clones rapidly.
 
 .. note:: The terms "parent" and "child" refer to a Ceph block device snapshot
    (parent) and the corresponding image cloned from the snapshot (child).
-   These terms are important for the command line usage below.
 
-Each cloned image (child) stores a reference to its parent image, which enables
-the cloned image to open the parent snapshot and read it.
+Each cloned image (child) stores a reference to its parent snapshot: the pool
+ID, the image ID and the snapshot ID. Through it, the clone opens the parent
+snapshot and reads it. Because the reference includes the pool ID, you can
+clone a snapshot from one pool to an image in another pool.
 
-A copy-on-write clone of a snapshot behaves exactly like any other Ceph
-block device image. You can read from, write to, clone, and resize cloned
-images. There are no special restrictions with cloned images. However, the
-copy-on-write clone of a snapshot depends on the snapshot, so you must
-protect the snapshot before you clone it. The diagram below depicts this
-process.
+A copy-on-write clone of a snapshot behaves exactly like any other Ceph block
+device image. You can read from, write to, clone, and resize cloned images.
+There are no special restrictions with cloned images. However, a clone
+depends on its parent snapshot. The table in `Getting Started with Layering`_
+says what that means for the snapshot.
 
-.. note:: Ceph supports the cloning of only "RBD format 2" images (that is,
-   images created without specifying ``--image-format 1``). The Linux kernel
-   client supports cloned images beginning with the 3.10 release.
+Layering serves these use cases:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 25 75
+
+   * - Use case
+     - How layering serves it
+   * - **Image Template**
+     - Create a base image and a snapshot of it that serves as a template for
+       clones, for example an image of a Linux distribution such as Ubuntu
+       22.04. From time to time, update the image (for example with
+       ``sudo apt-get update``, ``sudo apt-get upgrade`` or
+       ``sudo apt-get dist-upgrade``) and create a new snapshot with
+       ``rbd snap create``. You can clone any one of the snapshots.
+   * - **Extended Template**
+     - Clone a template image (for example, a VM template), install more
+       software in the clone (for example, a database, a content management
+       system or an analytics system), then snapshot the extended image. You
+       can update the extended image just like the base image.
+   * - **Template Pool**
+     - Keep base images that act as templates, and snapshots of those
+       templates, in one pool. Give users read-only privileges, so that they
+       can clone the snapshots even though they cannot write or execute
+       within the pool.
+   * - **Image Migration/Recovery**
+     - Migrate or recover data from one pool into another pool.
 
 Getting Started with Layering
 -----------------------------
 
-Ceph block device layering is a simple process. You must have an image. You
-must create a snapshot of the image. You must protect the snapshot. After you
-have performed these steps, you can begin cloning the snapshot.
+Create a block device image, create a snapshot of it as in
+`Creating a Snapshot`_, protect the snapshot if the clone format needs it,
+and then clone the snapshot:
 
 .. ditaa::
 
@@ -241,138 +247,190 @@ have performed these steps, you can begin cloning the snapshot.
            |                            |        |                             |
            +----------------------------+        +-----------------------------+
 
+Ceph clones only images in "RBD format 2" (images created without
+``--image-format 1``). The Linux kernel client supports cloned images from
+the 3.10 release. The clone format, 1 or 2, is not the image format. It
+decides whether you must protect the snapshot before you clone it, and what
+happens when you delete the snapshot.
 
-The cloned image has a reference to the parent snapshot, and includes the pool
-ID, the image ID, and the snapshot ID. The inclusion of the pool ID means that
-you may clone snapshots from one pool to images in another pool.
+.. list-table::
+   :header-rows: 1
+   :widths: 12 44 44
 
-#. **Image Template:** A common use case for block device layering is to create
-   a base image and a snapshot that serves as a template for clones. For
-   example: a user may create an image for a Linux distribution (for example,
-   Ubuntu 22.04) and create a snapshot of it. The user may occasionally update
-   the image and create a new snapshot (by using such commands as ``sudo
-   apt-get update``, ``sudo apt-get upgrade``, or ``sudo apt-get dist-upgrade``
-   followed by ``rbd snap create``). As the image matures, the user can clone
-   any one of the snapshots.
+   * - Clone format
+     - When ``rbd clone`` uses it
+     - The parent snapshot
+   * - 1
+     - :confval:`rbd_default_clone_format` is ``1``, or it is ``auto`` (the
+       default) and the cluster neither requires Mimic or later clients nor
+       uses a feature that needs them. A new cluster requires only Luminous
+       clients, so it makes format 1 clones unless you change one of these
+       settings.
+     - Must be protected before you clone it. You cannot unprotect or delete
+       it until each of its clones is flattened or deleted.
+   * - 2
+     - :confval:`rbd_default_clone_format` is ``2``, or it is ``auto`` and
+       the cluster requires Mimic or later clients or uses a feature that
+       needs them, such as an MSR CRUSH rule. See
+       :ref:`require_min_compat_client`.
+     - Need not be protected. If you delete it while it has clones, it moves
+       to the snapshot trash, and Ceph removes it when its last clone is
+       flattened or deleted. Clients older than Mimic cannot write to the
+       clone or to its parent image, and the Linux kernel client maps such a
+       clone from the 4.16 release.
 
-#. **Extended Template:** A more advanced use case includes extending a
-   template image to provide more information than a base image. For
-   example, a user may clone an image (for example, a VM template) and install
-   other software (for example, a database, a content management system, an
-   analytics system) and then snapshot the extended image, which may itself be
-   updated just like the base image.
-
-#. **Template Pool:** One way to use block device layering is to create a pool
-   that contains (1) base images that act as templates and (2) snapshots of
-   those templates. You may then extend read-only privileges to users so that
-   they may clone the snapshots even though they do not have permissions that
-   allow them to write or execute within the pool.
-
-#. **Image Migration/Recovery:** One way to use block device layering is to
-   migrate or recover data from one pool into another pool.
+To see which release the cluster requires of its clients, run
+``ceph osd get-require-min-compat-client``. The command prints the name of a
+release, for example ``luminous``. The ``min_compat_client`` line of
+``ceph osd dump`` names the oldest release that the features in use need.
 
 Protecting a Snapshot
 ---------------------
 
-Clones access the parent snapshots. All clones would break if a user
-inadvertently deleted the parent snapshot. To prevent data loss, you must
-protect the snapshot before you can clone it:
+Protect the snapshot when the clone uses format 1 (see the table in
+`Getting Started with Layering`_):
 
-.. prompt:: bash $
+.. prompt:: bash #
 
-   rbd snap protect {pool-name}/{image-name}@{snapshot-name}
+   rbd snap protect rbd1701/image1701@snap1701
 
-For example:
-
-.. prompt:: bash $
-
-   rbd snap protect rbd/foo@snapname
-
-.. note:: You cannot delete a protected snapshot.
+The command prints nothing on success. Clones access their parent snapshot,
+so all clones would break if a user deleted it by mistake. Protection
+prevents that data loss, because ``rbd snap rm`` does not delete a protected
+snapshot. Only ``rbd snap rm --force`` does, after it flattens every clone
+of the snapshot and unprotects the snapshot.
 
 Cloning a Snapshot
 ------------------
 
-To clone a snapshot, specify the parent pool, the parent image, and the parent
-snapshot; and also the child pool together with the image name. You must
-protect the snapshot before you can clone it:
+Protect the snapshot first if the clone format is 1 (see
+`Protecting a Snapshot`_). Clone the snapshot. Name the parent snapshot as
+``{pool-name}/{parent-image-name}@{snap-name}``, and then the clone (child)
+as ``{pool-name}/{child-image-name}``:
 
-.. prompt:: bash $
+.. prompt:: bash #
 
-   rbd clone {pool-name}/{parent-image-name}@{snap-name} {pool-name}/{child-image-name}
+   rbd clone rbd1701/image1701@snap1701 rbd1701/clone1701
 
-For example:
-
-.. prompt:: bash $
-
-   rbd clone rbd/foo@snapname rbd/bar
-
-
-.. note:: You may clone a snapshot from one pool to an image in another pool.
-   For example, you may maintain read-only images and snapshots as templates in
-   one pool, and writeable clones in another pool.
+The command prints nothing on success. To put the clone in another pool, name
+that pool for the child. For example, you can maintain read-only images and
+snapshots as templates in one pool, and writable clones in another pool.
 
 Unprotecting a Snapshot
 -----------------------
 
-Before you can delete a snapshot, you must first unprotect it. Additionally,
-you may *NOT* delete snapshots that have references from clones. You must
-flatten or delete each clone of a snapshot before you can unprotect the
-snapshot:
+Unprotect a protected snapshot before you delete it. Unprotecting fails while
+format 1 clones of the snapshot exist, so flatten or delete each of them first
+(see `Listing Children of a Snapshot`_ and `Flattening a Cloned Image`_).
+Then unprotect the snapshot:
 
-.. prompt:: bash $
+.. prompt:: bash #
 
-   rbd snap unprotect {pool-name}/{image-name}@{snapshot-name}
+   rbd snap unprotect rbd1701/image1701@snap1701
 
-For example:
-
-.. prompt:: bash $
-
-   rbd snap unprotect rbd/foo@snapname
-
+The command prints nothing on success.
 
 Listing Children of a Snapshot
 ------------------------------
 
-To list the children of a snapshot, use the ``rbd children`` command and
-specify the pool name, the image name, and the snap name:
+List the clones (children) of the snapshot:
 
-.. prompt:: bash $
+.. prompt:: bash #
 
-   rbd children {pool-name}/{image-name}@{snapshot-name}
+   rbd children rbd1701/image1701@snap1701
 
-For example:
-
-.. prompt:: bash $
-
-   rbd children rbd/foo@snapname
-
+The command prints each child as ``{pool-name}/{image-name}``, one per line,
+for example ``rbd1701/clone1701``. It prints nothing if the snapshot has no
+children. Clones that were moved to the trash are listed only with
+``rbd children --all``.
 
 Flattening a Cloned Image
 -------------------------
 
-Cloned images retain a reference to the parent snapshot. When you remove the
-reference to the parent snapshot from the clone, you effectively "flatten" the
-clone by copying the data stored in the snapshot to the clone.  The time it
-takes to flatten a clone increases with the size of the snapshot.  To delete a
-snapshot, you must first flatten the child images (or delete them):
+Flatten a clone to make it independent of its parent snapshot, for example
+so that you can delete a parent snapshot that has format 1 clones:
 
-.. prompt:: bash $
+.. prompt:: bash #
 
-   rbd flatten {pool-name}/{image-name}
+   rbd flatten rbd1701/clone1701
 
-For example:
+The command prints ``Image flatten: 100% complete...done.``
 
-.. prompt:: bash $
+Flattening copies the data stored in the parent snapshot to the clone, and
+removes the clone's reference to the snapshot. The time it takes grows with
+the size of the snapshot.
 
-   rbd flatten rbd/bar
+.. note:: Because a flattened image contains all the data stored in the
+   snapshot, it takes up more storage space than a layered clone does.
 
-.. note:: Since a flattened image contains all the data stored in the snapshot,
-   a flattened image takes up more storage space than a layered clone does.
+Verification
+============
 
+- After you create or delete a snapshot, list the snapshots of the image:
 
-.. _QEMU: ../qemu-rbd/
-.. _OpenStack: ../rbd-openstack/
+  .. prompt:: bash #
+
+     rbd snap ls rbd1701/image1701
+
+  The output has a row named ``snap1701`` after you create the snapshot, and
+  none after you delete it.
+
+- Check that a clone refers to its parent snapshot:
+
+  .. prompt:: bash #
+
+     rbd info rbd1701/clone1701
+
+  The output includes the line ``parent: rbd1701/image1701@snap1701``. After
+  you flatten the clone, the output has no ``parent:`` line.
+
+Troubleshooting
+===============
+
+- **"rbd: snapshot 'snap1701' is protected from removal." from "rbd snap
+  rm".** The snapshot is protected. Flatten or delete its format 1 clones,
+  unprotect it (see `Unprotecting a Snapshot`_), then delete it again.
+- **"rbd: error removing snapshot(s) 'snap1701', which is protected - these
+  must be unprotected with `rbd snap unprotect`." from "rbd snap purge".**
+  The command deleted the snapshots that are not protected and kept the ones
+  that it names. Unprotect them, then run ``rbd snap purge`` again.
+- **"rbd: unprotecting snap failed: (16) Device or resource busy" from "rbd
+  snap unprotect".** Format 1 clones of the snapshot still exist. List them
+  with ``rbd children --all``, which also lists clones in the trash, flatten
+  or delete each of them, then unprotect the snapshot again.
+- **"rbd: snap is already unprotected" from "rbd snap unprotect".** The
+  snapshot is not protected, so you can delete it as it is.
+- **"rbd: clone error: (22) Invalid argument" from "rbd clone".** The clone
+  uses format 1 and the parent snapshot is not protected. Protect the snapshot
+  (see `Protecting a Snapshot`_), then clone it again. If the parent image is
+  in RBD format 1 (``rbd info`` on the parent image shows ``format: 1``), the
+  command prints ``rbd: clone error: (2) No such file or directory`` instead,
+  because a format 1 image cannot be cloned.
+- **"rbd: rollback failed: (30) Read-only file system" from "rbd snap
+  rollback".** Another client holds the exclusive lock of the image. Unmount
+  and unmap the image, or shut down the virtual machine that uses it, then
+  roll back again. See :ref:`rbd-exclusive-locks`.
+
+Next Steps
+==========
+
+- Map an image or a clone to a block device on a Linux host. See
+  :doc:`rbd-ko`.
+- Move an image, with its snapshots, to another pool. See
+  :doc:`rbd-live-migration`.
+
+Additional Resources
+====================
+
+- :doc:`qemu-rbd`
+- :doc:`libvirt`
+- :doc:`rbd-openstack`
+- `OpenNebula`_
+- :doc:`rbd-cloudstack`
+- :doc:`rados-rbd-cmds`
+- :ref:`rbd-config-ref`
+- :ref:`user-management`
+- :ref:`rados-cephx-config-ref`
+- :doc:`rbd manpage </man/8/rbd>`
+
 .. _OpenNebula: https://docs.opennebula.io/stable/product/virtual_machines_operation/virtual_machines/vm_resources/#managing-disk-snapshots
-.. _CloudStack: ../rbd-cloudstack/
-.. _libvirt: ../libvirt/
