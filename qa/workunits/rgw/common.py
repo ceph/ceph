@@ -44,14 +44,27 @@ def rgw_endpoints():
     """
     The radosgw endpoints to try, in order.
 
-    AWS_ENDPOINT_URL, if set, is the only endpoint. Otherwise try RGW_HOST
-    (default: localhost) on port 80, then 8000, then 443 with ssl.
+    Precedence:
+      1. AWS_ENDPOINT_URL, if set (only that endpoint)
+      2. RGW_HOST, if set: try host on port 80, then 8000, then 443 with ssl
+      3. ${TESTDIR}/url_file, if present (teuthology rgw task)
+      4. localhost on the same ports as (2)
     """
     url = os.environ.get('AWS_ENDPOINT_URL')
     if url:
         return [url]
-    host = os.environ.get('RGW_HOST', 'localhost')
-    return [f'http://{host}:80', f'http://{host}:8000', f'https://{host}:443']
+    host = os.environ.get('RGW_HOST')
+    if host:
+        return [f'http://{host}:80', f'http://{host}:8000', f'https://{host}:443']
+    testdir = os.environ.get('TESTDIR')
+    if testdir:
+        url_file = os.path.join(testdir, 'url_file')
+        if os.path.isfile(url_file):
+            with open(url_file) as f:
+                url = f.read().strip()
+            if url:
+                return [url]
+    return ['http://localhost:80', 'http://localhost:8000', 'https://localhost:443']
 
 def boto_connect(access_key, secret_key, config=None):
     """
