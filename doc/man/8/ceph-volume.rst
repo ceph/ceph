@@ -28,9 +28,16 @@ Description
 volumes as OSDs. It maintains an API similar to that of the older ``ceph-disk``
 tool when preparing, activating, and creating OSDs.
 
-Unlike ``ceph-disk``, it does not interact with or rely on udev rules. Those
-rules allowed automatic detection of previously set up devices, which were in
-turn fed into ``ceph-disk`` to activate them.
+Unlike legacy ``ceph-disk``, it does not interact with or rely on udev
+rules. Those rules allowed automatic detection of previously set up
+devices, which were in turn fed into ``ceph-disk`` to activate them.
+
+To identify block devices (for example in ``inventory`` or ``raw list``),
+``ceph-volume`` reads device metadata from ``/run/udev/data/``, a cache
+maintained by ``systemd-udevd`` on the host. This avoids spawning
+``udevadm`` subprocesses for each device. ``/run/udev`` must be visible to
+``ceph-volume`` (for example when run inside a container), and block devices
+must already have been processed by udev before these commands are invoked.
 
 
 Commands

@@ -6,17 +6,27 @@ The ``ceph-volume`` tool deploys and manages OSDs on logical volumes. It
 maintains an API similar to that of the older ``ceph-disk`` tool when
 preparing, activating, and creating OSDs.
 
-Unlike ``ceph-disk``, it does not interact with or rely on udev rules. Those
-rules allowed automatic detection of previously set up devices, which were in
-turn fed into ``ceph-disk`` to activate them.
+Unlike legacy ``ceph-disk``, it does not interact with or rely on udev
+rules. Those rules allowed automatic detection of previously set up
+devices, which were in turn fed into ``ceph-disk`` to activate them.
+
+``ceph-volume`` does need the device metadata provided by udev to discover
+and classify block devices (for example in ``inventory`` or ``raw list``). It
+reads this metadata from ``/run/udev/data/``, a cache populated by
+``systemd-udevd``, rather than spawning ``udevadm`` subprocesses for each
+device. This is an operational requirement distinct from the ``ceph-disk`` udev
+rules above: ``systemd-udevd`` must be running on the host, block devices must
+have been processed by udev, and ``/run/udev`` must be visible wherever
+``ceph-volume`` runs.
 
 Cephadm shell
 -------------
 Do not run ``ceph-volume`` from a container session that was started with
 ``cephadm shell`` while relying on that shell's default bind mounts. By design,
 ``cephadm shell`` omits several host bind mounts that ``ceph-volume`` expects
-(for example /run/udev, /run/lvm, etc.). Invoking ``ceph-volume`` in that
-environment is likely to fail or behave incorrectly.
+(for example ``/run/udev``, ``/run/lvm``, etc.). Without ``/run/udev``, the
+udev metadata cache is unavailable and commands such as ``inventory`` or
+``raw list`` are likely to fail.
 
 Running ``ceph-volume`` yourself, outside of what ``ceph orch`` / cephadm
 drives, is not the normal operational path: it is mainly for debugging,
