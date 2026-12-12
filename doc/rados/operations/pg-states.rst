@@ -2,6 +2,10 @@
  Placement Group States
 ========================
 
+.. meta::
+   :description: The placement group states that ceph -s and ceph -w report, such as active, clean, degraded, peering, backfilling and stale, and what each one means.
+   :ceph-page-type: reference
+
 When checking a cluster's status (e.g., running ``ceph -w`` or ``ceph -s``), 
 Ceph will report on the status of the placement groups. A placement group has 
 one or more states. The optimum state for placement groups in the placement group

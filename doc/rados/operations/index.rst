@@ -4,6 +4,10 @@
  Cluster Operations
 ====================
 
+.. meta::
+   :description: Check the cluster's health, monitor it, manage pools and data placement, and add or replace hardware.
+   :ceph-page-type: assembly
+
 .. raw:: html
 
 	<table><colgroup><col width="50%"><col width="50%"></colgroup><tbody valign="top"><tr><td><h3>High-level Operations</h3>

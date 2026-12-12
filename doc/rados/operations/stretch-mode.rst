@@ -4,6 +4,10 @@
 Stretch Clusters
 ================
 
+.. meta::
+   :description: Set up a two-zone stretch cluster in stretch mode, stretch pools with num_zones, place the tiebreaker Monitor, upgrade from earlier releases, troubleshoot, and disable stretch mode.
+   :ceph-page-type: procedure
+
 A stretch cluster is a method of implementing synchronous mirroring of data
 between two zones (usually data centers). One Ceph cluster spans both zones,
 and while both are up, each write is stored in both zones before it is

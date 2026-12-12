@@ -4,6 +4,10 @@
  Monitoring OSDs and PGs
 =========================
 
+.. meta::
+   :description: Check that OSDs are up and in, read placement group states, find stuck PGs and an object's location, and track PG vulnerability and rebuild duration counters.
+   :ceph-page-type: procedure
+
 High availability and high reliability require a fault-tolerant approach to
 managing hardware and software issues. Ceph has no single point of failure and
 it can service requests for data even when in a "degraded" mode. Ceph's

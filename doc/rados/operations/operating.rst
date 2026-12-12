@@ -2,6 +2,10 @@
  Operating a Cluster
 =====================
 
+.. meta::
+   :description: The commands that start, stop, restart and check Ceph daemons, in clusters managed by cephadm and in clusters installed from packages and run by systemd.
+   :ceph-page-type: reference
+
 .. index:: systemd; operating a cluster
 
 

@@ -4,6 +4,10 @@
 Erasure code profiles
 =====================
 
+.. meta::
+   :description: The ceph osd erasure-code-profile commands that set, get, list, and remove erasure code profiles, their parameters and defaults, and how profiles are created and deleted with pools.
+   :ceph-page-type: reference
+
 Erasure code is defined by a **profile** and is used when creating an
 erasure coded pool and the associated CRUSH rule.
 

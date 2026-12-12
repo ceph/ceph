@@ -3,6 +3,10 @@
 Device Management
 =================
 
+.. meta::
+   :description: List the storage devices that Ceph tracks, blink their LEDs, collect SMART health metrics, predict device failure, and control health alerts and automatic data migration.
+   :ceph-page-type: procedure
+
 Device management allows Ceph to address hardware failure. Ceph tracks hardware
 storage devices (HDDs, SSDs) to see which devices are managed by which daemons.
 Ceph also collects health metrics about these devices. By doing so, Ceph can

@@ -3,6 +3,10 @@
 Messenger v2
 ============
 
+.. meta::
+   :description: What the msgr2 on-wire protocol is: its address formats, connection and compression modes and their options, and how to enable v2 on the Monitors and update mon_host.
+   :ceph-page-type: concept
+
 What is it
 ----------
 

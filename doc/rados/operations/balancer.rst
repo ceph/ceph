@@ -3,6 +3,10 @@
 Balancer Module
 =======================
 
+.. meta::
+   :description: The balancer module that spreads PGs evenly across OSDs: its upmap, crush-compat, read, and upmap-read modes, throttling and schedule settings, and supervised plans.
+   :ceph-page-type: reference
+
 The *balancer* can optimize the allocation of placement groups (PGs) across
 OSDs in order to achieve a balanced distribution. The balancer can operate
 either automatically or in a supervised fashion.
