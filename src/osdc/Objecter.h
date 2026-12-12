@@ -2693,6 +2693,7 @@ public:
   ceph::timespan osd_timeout;
 
   uint64_t min_split_replica_read_size;
+  bool replica_read_policy_on_objclass;
 
   // last time osdmap was requested
   ceph::coarse_mono_time last_osdmap_request_time;
@@ -3127,6 +3128,10 @@ public:
 
   uint64_t get_min_split_replica_read_size() {
     return min_split_replica_read_size;
+  }
+
+  bool get_replica_read_policy_on_objclass() {
+    return replica_read_policy_on_objclass;
   }
 
   /// cancel an in-progress request with the given return code
