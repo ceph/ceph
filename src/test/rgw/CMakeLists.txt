@@ -545,6 +545,13 @@ add_executable(unittest_rgw_asio_frontend_connection test_rgw_asio_frontend_conn
 add_ceph_unittest(unittest_rgw_asio_frontend_connection)
 target_link_libraries(unittest_rgw_asio_frontend_connection ${rgw_libs} ${UNITTEST_LIBS})
 
+add_executable(unittest_rgw_asio_frontend_emfile
+  test_rgw_asio_frontend_emfile.cc
+  $<TARGET_OBJECTS:unit-main>)
+add_ceph_unittest(unittest_rgw_asio_frontend_emfile --no-config-file)
+target_link_libraries(unittest_rgw_asio_frontend_emfile
+  rgw_common ${rgw_libs} rgw_schedulers global)
+
 add_executable(unittest_rgw_tag test_rgw_tag.cc)
 add_ceph_unittest(unittest_rgw_tag)
 target_link_libraries(unittest_rgw_tag ${rgw_libs} ${UNITTEST_LIBS})
