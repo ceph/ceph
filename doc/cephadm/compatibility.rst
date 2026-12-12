@@ -35,12 +35,12 @@ Use the last row that matches your Ceph release.
 - ``True`` and ``False`` say whether the pair is expected to work. Podman
   and Ceph have different end-of-life strategies, and not every Podman
   version has been tested with every Ceph release.
-- ``2.0.2+`` means Podman 2.0.2 or a later 2.0 release. Since Pacific
-  (16.2.0), ``cephadm`` rejects Podman older than 2.0.2: most ``cephadm``
+- ``2.0.2+`` means Podman 2.0.2 or a later 2.0 release. From Ceph 16.2.0
+  onward, ``cephadm`` rejects Podman older than 2.0.2: most ``cephadm``
   commands stop with the error
   ``podman version 2.0.2 or later is required``.
-- Podman 2.2.1 does not work with Ceph Pacific.
-- "Kubic stable" is known to work with Ceph Pacific, but it must be run with
+- Podman 2.2.1 does not work with Ceph 16.2.z.
+- "Kubic stable" is known to work with Ceph 16.2.z, but it must be run with
   a newer kernel.
 - The SMB service needs Podman 4.1.0 or later (see
   :ref:`deploy-cephadm-smb-samba`). Ubuntu 22.04 ships Podman 3.4.4, so the

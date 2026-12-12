@@ -32,8 +32,8 @@ dashboard (GUI).
 To use ``cephadm`` to get started with Ceph, follow the instructions in
 :ref:`cephadm_deploying_new_cluster`.
 
-``cephadm`` was introduced in Ceph release v15.2.0 (Octopus) and does not
-support older versions of Ceph.
+``cephadm`` is the recommended way to deploy and manage Ceph. It requires
+Ceph v15.2.0 or later.
 
 .. toctree::
     :maxdepth: 2
