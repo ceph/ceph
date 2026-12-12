@@ -19,8 +19,7 @@ from teuthology.parallel import parallel
 from teuthology import contextutil
 
 from tasks.ceph_manager import write_conf
-from tasks.ceph_manager import CephManager
-from tasks.ceph_test_case import RunCephCmd
+from tasks.ceph_manager import CephManager, RunCephCmd
 
 
 log = logging.getLogger(__name__)
@@ -90,6 +89,8 @@ class FSStatus(RunCephCmd):
     """
     def __init__(self, mon_manager, epoch=None):
         self.mon_manager = mon_manager
+        super().__init__(self.mon_manager)
+
         cmd = ["fs", "dump", "--format=json"]
         if epoch is not None:
             cmd.append(str(epoch))
@@ -250,6 +251,7 @@ class CephClusterBase(RunCephCmd):
             manager = CephManager(self.admin_remote, ctx=ctx,
                                   logger=log.getChild('ceph_manager'))
         self.mon_manager = manager
+        super().__init__(self.mon_manager)
 
     def get_config(self, key, service_type=None):
         """
@@ -572,6 +574,7 @@ class FilesystemBase(MDSClusterBase):
                 raise RuntimeError("cannot specify fscid when creating fs")
             if create and not self.legacy_configured():
                 self.create(**kwargs)
+                self.getinfo(True)
         else:
             if fscid is not None:
                 self.id = fscid
@@ -713,9 +716,11 @@ class FilesystemBase(MDSClusterBase):
         if self.metadata_pool_name is None:
             self.metadata_pool_name = "{0}_metadata".format(self.name)
         if self.data_pool_name is None:
-            data_pool_name = "{0}_data".format(self.name)
-        else:
-            data_pool_name = self.data_pool_name
+            self.data_pool_name = f'{self.name}_data'
+        # TODO: remove if there are not repercussions, else needs
+        # re-consideration.
+        #else:
+        #    data_pool_name = self.data_pool_name
 
         recover = kwargs.pop("recover", False)
         metadata_overlay = kwargs.pop("metadata_overlay", False)
@@ -734,7 +739,7 @@ class FilesystemBase(MDSClusterBase):
             self.run_ceph_cmd('osd', 'pool', 'create',self.metadata_pool_name,
                               '--pg_num_min', str(self.pg_num_min))
 
-            self.run_ceph_cmd('osd', 'pool', 'create', data_pool_name,
+            self.run_ceph_cmd('osd', 'pool', 'create', self.data_pool_name,
                               str(self.pg_num),
                               '--pg_num_min', str(self.pg_num_min),
                               '--target_size_ratio',
@@ -745,13 +750,13 @@ class FilesystemBase(MDSClusterBase):
                                   self.metadata_pool_name,
                                   str(self.pg_num_min))
 
-                self.run_ceph_cmd('osd', 'pool', 'create',
-                                  data_pool_name, str(self.pg_num),
-                                  str(self.pg_num_min))
+                self.run_ceph_cmd('osd', 'pool', 'create', self.data_pool_name,
+                                  str(self.pg_num), str(self.pg_num_min))
             else:
                 raise
 
-        args = ["fs", "new", self.name, self.metadata_pool_name, data_pool_name]
+        args = ["fs", "new", self.name, self.metadata_pool_name,
+                self.data_pool_name]
         if recover:
             args.append('--recover')
         if metadata_overlay:
@@ -766,7 +771,7 @@ class FilesystemBase(MDSClusterBase):
 
         if not recover:
             if self.ec_profile and 'disabled' not in self.ec_profile:
-                ec_data_pool_name = data_pool_name + "_ec"
+                ec_data_pool_name = self.data_pool_name + "_ec"
                 log.debug("EC profile is %s", self.ec_profile)
                 cmd = ['osd', 'erasure-code-profile', 'set', ec_data_pool_name]
                 cmd.extend(self.ec_profile)
@@ -792,7 +797,7 @@ class FilesystemBase(MDSClusterBase):
                 self.run_client_payload(f"setfattr -n ceph.dir.layout.pool -v {ec_data_pool_name} . && getfattr -n ceph.dir.layout .")
 
         self.check_pool_application(self.metadata_pool_name)
-        self.check_pool_application(data_pool_name)
+        self.check_pool_application(self.data_pool_name)
 
         # Turn off spurious standby count warnings from modifying max_mds in tests.
         try:

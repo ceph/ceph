@@ -43,6 +43,20 @@ class CloneProgressReporterHelper(TestVolumesHelper):
         subvols = self.get_ceph_cmd_stdout(f'fs subvolume ls {v} --format '
                                            'json')
         subvols = json.loads(subvols)
+
+        # cancel clones left running by the test (e.g. when it failed before
+        # cancelling them). otherwise "subvolume rm --force" below fails with
+        # EAGAIN and clones keep running while next test recreates the fs.
+        for i in subvols:
+            sv = tuple(i.values())[0]
+            if 'clone' not in sv:
+                continue
+            proc = self.run_ceph_cmd(f'fs clone cancel {v} {sv}',
+                                     stderr=StringIO(), check_status=False)
+            if proc.exitstatus != 0:
+                log.info(f'ignoring failure to cancel clone {sv}: '
+                         f'{proc.stderr.getvalue().strip()}')
+
         for i in subvols:
             sv = tuple(i.values())[0]
             if 'clone' in sv:
@@ -580,7 +594,8 @@ class TestCloneProgressReporter(CloneProgressReporterHelper):
         # the clone in pending long enough that the bar is still up at the
         # second sample. 0% progress still reports "1 ongoing clones".
         self.config_set('mgr', 'mgr/volumes/snapshot_clone_delay', '15')
-        self.addCleanup(self.config_rm, 'mgr', 'mgr/volumes/snapshot_clone_delay')
+        self.addCleanup(self.config_set, 'mgr',
+                        'mgr/volumes/snapshot_clone_delay', 0)
 
         self.run_ceph_cmd(f'fs subvolume snapshot clone {v} {sv} {ss} {c}')
 
@@ -734,19 +749,27 @@ class TestCloneProgressReporter(CloneProgressReporterHelper):
         # The bar is published at 0% as soon as a clone is queued. Adding
         # more 0% clones does not lower the average, so wait until the
         # first set has actually copied some data.
-        msg = 'clone progress stayed at 0%'
-        with safe_while(tries=20, sleep=1, action=msg) as proceed:
+        #
+        # Wait until ongoing+pending average is at least 25%. Clones keep
+        # copying after this sample, so with a small baseline the average
+        # can rise despite the 15 new clones (seen at 1.1% baseline). After
+        # launching them there are 20 clones, of which only the 4 ongoing
+        # (max_concurrent_clones) have data, so the new average is at most
+        # 4 * 100% / 20 = 20%, which is less than this baseline.
+        msg = 'clone progress for ongoing+pending clones stayed below 25%'
+        with safe_while(tries=180, sleep=1, action=msg) as proceed:
             while proceed():
                 on_p, onpen_p, onpen_count = \
                     self.get_both_progress_fractions_and_onpen_count()
-                if onpen_p > 0:
+                if onpen_p >= 0.25:
                     break
 
         # Keep the clones launched below at 0% (pending) so they pull the
         # ongoing+pending average down. Without this they start copying
         # during the launch loop and the average may not fall.
         self.config_set('mgr', 'mgr/volumes/snapshot_clone_delay', '15')
-        self.addCleanup(self.config_rm, 'mgr', 'mgr/volumes/snapshot_clone_delay')
+        self.addCleanup(self.config_set, 'mgr',
+                        'mgr/volumes/snapshot_clone_delay', 0)
 
         # this should cause onpen progress bar to go back
         for i in c[5:]:

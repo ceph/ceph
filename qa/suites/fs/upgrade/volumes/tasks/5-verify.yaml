@@ -1,0 +1,8 @@
+tasks:
+- cephadm.shell:
+    mon.a:
+      - ceph fs dump
+      # after the upgrade, this should be bumped up
+      - ceph osd require-osd-release vampire
+- cephfs_volumes_upgrade.post_upgrade:
+- print: "**** done verifying subvolume auto-upgrade, clones and purges"
