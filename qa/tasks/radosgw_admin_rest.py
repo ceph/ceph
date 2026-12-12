@@ -15,6 +15,7 @@ import time
 import boto3
 from botocore.auth import SigV4Auth
 from botocore.awsrequest import AWSRequest
+from botocore.config import Config
 from botocore.credentials import Credentials
 from botocore.exceptions import ClientError
 
@@ -247,6 +248,52 @@ def test_cap_user_info_without_keys(ctx, client, endpoint, admin_creds, admin_us
     logging.error(out)
     logging.error(err)
     assert not err
+
+def test_ratelimit_enforced_without_account(endpoint, admin_creds):
+    """
+    A user that belongs to no account exceeds its own read limit. The refused
+    request must get 503 SlowDown and leave the gateway running, so the
+    limiter must not touch an account the requester does not have.
+    """
+    uid = 'ratelimit_noaccount_user'
+    access_key = 'KZWLZSNNI4PYCLH6QCRT'
+    secret_key = '0123456789abcdef0123456789abcdef01234567'
+    bucket = 'ratelimit-noaccount-bucket'
+
+    (ret, out) = rgwadmin_rest(endpoint, admin_creds, ['user', 'create'],
+            {'uid' : uid, 'display-name' : uid,
+             'access-key' : access_key, 'secret-key' : secret_key})
+    assert ret == 200
+    assert not out.get('account_id')
+
+    client = boto3.client(service_name='s3',
+                          aws_access_key_id=access_key,
+                          aws_secret_access_key=secret_key,
+                          endpoint_url=endpoint.url(),
+                          use_ssl=False,
+                          config=Config(retries={'total_max_attempts': 1}))
+    client.create_bucket(Bucket=bucket)
+    client.put_object(Bucket=bucket, Key='obj', Body=b'data')
+
+    (ret, out) = rgwadmin_rest(endpoint, admin_creds, ['ratelimit', 'modify'],
+            {'ratelimit-scope' : 'user', 'uid' : uid,
+             'max-read-ops' : '1', 'enabled' : 'true'})
+    assert ret == 200
+
+    client.get_object(Bucket=bucket, Key='obj')
+    try:
+        client.get_object(Bucket=bucket, Key='obj')
+        raise AssertionError('the second read was not rate limited')
+    except ClientError as e:
+        assert e.response['ResponseMetadata']['HTTPStatusCode'] == 503
+
+    (ret, out) = rgwadmin_rest(endpoint, admin_creds, ['ratelimit', 'info'],
+            {'ratelimit-scope' : 'user', 'uid' : uid})
+    assert ret == 200
+
+    (ret, out) = rgwadmin_rest(endpoint, admin_creds, ['user', 'rm'],
+            {'uid' : uid, 'purge-data' : True})
+    assert ret == 200
 
 def task(ctx, config):
     """
@@ -996,6 +1043,9 @@ def task(ctx, config):
     assert user_ratelimit['max_write_ops'] == 800
     assert user_ratelimit['max_list_ops'] == 600
     assert user_ratelimit['max_delete_ops'] == 400
+
+    # TESTCASE 'ratelimit' 'user' 'enforce' 'non-account user over its read limit' 'refused with 503, gateway stays up'
+    test_ratelimit_enforced_without_account(endpoint, admin_creds)
 
     # TESTCASE 'create account' 'account' 'post' 'creating a new account' 'succeeds'
     (ret, out) = rgwadmin_rest(endpoint, admin_creds, ['account', 'post'], {'id' : account_id, 'name': account_id})
