@@ -2,6 +2,8 @@ import errno
 import json
 from typing import List
 
+from ..exception import VolumeException
+
 
 def prepare_updated_caps_list(existing_caps, mds_cap_str, osd_cap_str, authorize=True):
     caps_list: List[str]  = []
@@ -25,13 +27,20 @@ def prepare_updated_caps_list(existing_caps, mds_cap_str, osd_cap_str, authorize
 
 
 def allow_access(mgr, client_entity, want_mds_cap, want_osd_cap,
-                 unwanted_mds_cap, unwanted_osd_cap, existing_caps):
+                 unwanted_mds_cap, unwanted_osd_cap, existing_caps,
+                 key_type=None):
     if existing_caps is None:
-        ret, out, err = mgr.mon_command({
+        cmd = {
             "prefix": "auth get-or-create",
             "entity": client_entity,
             "caps": ['mds', want_mds_cap, 'osd', want_osd_cap, 'mon', 'allow r'],
-            "format": "json"})
+            "format": "json",
+        }
+        if key_type is not None:
+            cmd["key_type"] = key_type
+        ret, out, err = mgr.mon_command(cmd)
+        if ret != 0:
+            raise VolumeException(ret, err)
     else:
         cap = existing_caps[0]
 
@@ -65,18 +74,22 @@ def allow_access(mgr, client_entity, want_mds_cap, want_osd_cap,
             unwanted_mds_cap, unwanted_osd_cap)
 
         caps_list = prepare_updated_caps_list(cap, mds_cap_str, osd_cap_str)
-        mgr.mon_command(
+        ret, out, err = mgr.mon_command(
             {
                 "prefix": "auth caps",
                 'entity': client_entity,
                 'caps': caps_list
             })
+        if ret != 0:
+            raise VolumeException(ret, err)
         ret, out, err = mgr.mon_command(
             {
                 'prefix': 'auth get',
                 'entity': client_entity,
                 'format': 'json'
             })
+        if ret != 0:
+            raise VolumeException(ret, err)
 
     # Result expected like this:
     # [
