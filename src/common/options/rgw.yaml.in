@@ -180,6 +180,20 @@ options:
   services:
   - rgw
   with_legacy: true
+- name: rgw_max_post_pre_data_length
+  type: size
+  level: advanced
+  desc: The maximum size of the form data before the file in a POST object or
+    Swift FormPost request
+  long_desc: RGW reads the form fields that precede the file of an S3 POST
+    object or Swift FormPost request before it authenticates the request, so
+    this bounds what an anonymous client can make RGW parse and keep. Every
+    byte of the body before the file's content counts, including boundaries
+    and part headers. A request with more is refused with 400 Bad Request,
+    in S3 with the error code MaxPostPreDataLengthExceeded.
+  default: 20_K
+  services:
+  - rgw
 - name: rgw_max_attr_size
   type: size
   level: advanced
