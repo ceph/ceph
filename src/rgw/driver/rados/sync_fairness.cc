@@ -18,7 +18,7 @@
 #include <boost/container/flat_map.hpp>
 #include "include/encoding.h"
 #include "include/rados/librados.hpp"
-#include "rgw_sal_rados.h"
+#include "sal/drivers/rados/rgw_sal_rados.h"
 #include "rgw_cr_rados.h"
 #include "sync_fairness.h"
 

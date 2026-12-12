@@ -7,8 +7,8 @@
 #include "rgw_rest_s3.h"
 #include "rgw_rest_config.h"
 #include "rgw_zone.h"
-#include "rgw_sal_rados.h"
-#include "rgw_sal_config.h"
+#include "sal/drivers/rados/rgw_sal_rados.h"
+#include "sal/config.h"
 #include "rgw_process_env.h"
 
 #include "services/svc_zone.h"

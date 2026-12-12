@@ -9,9 +9,9 @@
 #include "rgw_rest.h"
 #include "driver/rados/rgw_user.h"
 #include "rgw_process_env.h"
-#include "rgw_sal.h"
+#include "sal/rgw_sal.h"
 #ifdef WITH_RADOSGW_RADOS
-#include "rgw_sal_rados.h"
+#include "sal/drivers/rados/rgw_sal_rados.h"
 #endif
 
 #include "services/svc_zone.h"

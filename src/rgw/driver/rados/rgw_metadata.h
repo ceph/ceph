@@ -15,7 +15,7 @@
 #include "cls/log/cls_log_types.h"
 #include "common/RefCountedObj.h"
 #include "common/ceph_time.h"
-#include "rgw_sal_fwd.h"
+#include "sal/fwd.h"
 
 
 class RGWCoroutine;

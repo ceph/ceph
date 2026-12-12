@@ -10,12 +10,12 @@
 #include "common/ceph_argparse.h"
 #include "rgw_auth_registry.h"
 #include "rgw_aio_throttle.h"
-#include "rgw_sal.h"
-#include "rgw_sal_store.h"
-#include "rgw_sal_config.h"
-#include "driver/dbstore/common/dbstore.h"
-#include "rgw_sal_d4n.h"
-#include "rgw_sal_filter.h"
+#include "sal/rgw_sal.h"
+#include "sal/store.h"
+#include "sal/config.h"
+#include "sal/drivers/dbstore/common/dbstore.h"
+#include "sal/drivers/d4n/rgw_sal_d4n.h"
+#include "sal/filter.h"
 
 #define dout_subsys ceph_subsys_rgw
 

@@ -22,7 +22,7 @@
 #include "rgw_common.h"
 #include "rgw_metadata.h"
 #include "rgw_metadata_lister.h"
-#include "rgw_role.h"
+#include "sal/role.h"
 #include "rgw_string.h"
 #include "rgw_tools.h"
 #include "rgw_zone.h"

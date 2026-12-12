@@ -8,7 +8,7 @@
 #include "common/async/yield_context.h"
 
 #include "rgw_putobj.h"
-#include "rgw_sal_fwd.h"
+#include "sal/fwd.h"
 
 //control characters
 void bencode_dict(bufferlist& bl);

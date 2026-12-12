@@ -19,10 +19,10 @@
 
 #include "rgw_coroutine.h"
 #include "rgw_cr_rados.h"
-#include "rgw_sal.h"
-#include "rgw_sal_rados.h"
+#include "sal/rgw_sal.h"
+#include "sal/drivers/rados/rgw_sal_rados.h"
 #include "rgw/rgw_zone.h"
-#include "rgw_sal_config.h"
+#include "sal/config.h"
 
 #include "gtest/gtest.h"
 

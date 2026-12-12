@@ -15,7 +15,7 @@
 
 #include "common/Formatter.h"
 #include "rgw_formats.h"
-#include "rgw_sal_fwd.h"
+#include "sal/fwd.h"
 
 #define RGW_USER_ANON_ID "anonymous"
 
