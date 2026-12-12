@@ -165,6 +165,9 @@ The ThreadMonitor provides per-module performance counters accessible via
 - ``serve_cpu_usage``: CPU percentage for the module's serve thread (if present)
 - ``mem_rss_current``: Current process memory usage (RSS) in bytes
 - ``mem_rss_change``: Memory usage change since last measurement in bytes
+- ``cmd_in_flight``: Commands queued or running in the module
+- ``cmd_eagain``: Commands rejected with ``EAGAIN`` because the module reached
+  its ``max_command_queue_length``
 
 The CPU counters help identify modules that use a lot of CPU in those threads.
 The memory counters describe the whole ``ceph-mgr`` process and show the same
@@ -173,6 +176,43 @@ growth, not to find which module is responsible. The ``notify_avg_usec`` and
 ``cmd_avg_usec`` counters track the performance of module operations, while
 the CPU and memory counters monitor resource consumption. The default monitoring
 interval is 5 seconds.
+
+Module Command Queue Limit
+--------------------------
+
+Each module runs its commands one at a time on its own thread. Commands that
+wait for a slow or stuck module count against the Manager's client message
+throttle (:confval:`mgr_client_messages`). When a slow or stuck module has
+caused the Manager to throttle client messages, the Manager stops accepting
+commands from *all* clients.
+
+To prevent this, a module can be given a limit on the number of commands it
+has queued or running. When the limit is reached, new commands for that module
+fail right away with ``EAGAIN`` and the client can retry later. Commands for
+other modules are not affected. The limit is disabled (``0``) by default:
+
+.. prompt:: bash #
+
+   ceph config set mgr mgr/<module>/max_command_queue_length <count>
+
+To remove the limit, set it to ``0``. Removing the option with
+``ceph config rm`` does not take effect until the Manager restarts.
+
+Set the limit well above the number of commands that clients normally send to
+the module at the same time. A value of at least ``100`` is reasonable. A low
+value, such as a single digit, makes ordinary bursts of commands fail with
+``EAGAIN``, and many clients, including the ``ceph`` CLI, do not retry.
+
+Keep the sum of the limits of all modules below :confval:`mgr_client_messages`,
+so that the Manager can still read commands when all of these modules are
+stuck. The ``cmd_in_flight`` and ``cmd_eagain`` perf counters show how close a
+module is to its limit.
+
+If the Manager has already stopped answering commands, a new limit alone
+does not help: the queued commands keep their throttle slots until the
+module completes them. Set the limit, then fail over the Manager with
+``ceph mgr fail``. The clients send their commands again to the new active
+Manager, which applies the limit.
 
 
 Automatic Stats Period Tuning
@@ -339,6 +379,7 @@ Configuration
 .. confval:: mon_mgr_beacon_grace
 .. confval:: mgr_dispatch_throttle_bytes
 .. confval:: mgr_client_bytes
+.. confval:: mgr_client_messages
 .. confval:: mgr_osd_bytes
 .. confval:: mgr_osd_messages
 .. confval:: mgr_mds_bytes
