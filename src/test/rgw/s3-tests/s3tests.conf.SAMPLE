@@ -13,6 +13,11 @@ is_secure = False
 ## say "False" to disable SSL Verify
 ssl_verify = False
 
+## rgw_dns_s3website_name of a gateway that serves the s3website API on
+## the port above; the s3website tests connect to this name and are
+## skipped without it
+#s3website_domain = s3-website.example.com
+
 [fixtures]
 ## all the buckets created will start with this prefix;
 ## {random} will be filled with random characters to pad
