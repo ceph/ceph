@@ -23,6 +23,50 @@ RGW_FRONTEND_ENCRYPTED_KEY = """-----BEGIN ENCRYPTED PRIVATE KEY-----\nMIIB\n---
 
 class TestRGWService:
 
+    def test_purge_removes_realm_zonegroup_and_zone_config(
+            self, cephadm_module: CephadmOrchestrator):
+        from cephadm.serve import CephadmServe
+
+        service_name = 'rgw.test'
+        section = 'client.rgw.test'
+        spec = RGWSpec(
+            service_id='test',
+            rgw_realm='realm',
+            rgw_zonegroup='old-group',
+            rgw_zone='zone',
+        )
+        rgw_service = service_registry.get_service('rgw')
+        rgw_service.config(spec)
+
+        for name, value in (
+            ('rgw_realm', 'realm'),
+            ('rgw_zonegroup', 'old-group'),
+            ('rgw_zone', 'zone'),
+        ):
+            assert cephadm_module.get_foreign_ceph_option(section, name) == value
+
+        cephadm_module.remove_service(service_name)
+        assert service_name in cephadm_module.spec_store.spec_deleted
+        # Service cleanup is deferred until all of its daemons are gone.
+        assert cephadm_module.get_foreign_ceph_option(
+            section, 'rgw_zonegroup') == 'old-group'
+
+        CephadmServe(cephadm_module)._purge_deleted_services()
+
+        assert service_name not in cephadm_module.spec_store
+        for name in ('rgw_realm', 'rgw_zonegroup', 'rgw_zone'):
+            assert cephadm_module.get_foreign_ceph_option(section, name) is None
+
+        # Reusing the service ID without a zonegroup must not inherit the old
+        # service's override.
+        rgw_service.config(RGWSpec(
+            service_id='test',
+            rgw_realm='new-realm',
+            rgw_zone='new-zone',
+        ))
+        assert cephadm_module.get_foreign_ceph_option(
+            section, 'rgw_zonegroup') is None
+
     @pytest.mark.parametrize(
         "frontend, ssl, extra_args, expected",
         [
