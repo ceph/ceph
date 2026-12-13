@@ -2237,6 +2237,85 @@ unsigned PG::get_scrub_priority()
     crimson::common::local_conf().get_val<uint64_t>("osd_scrub_priority");
 }
 
+seastar::future<> PG::split_colls(
+  spg_t child,
+  int split_bits,
+  int seed,
+  const pg_pool_t *pool,
+  ObjectStore::Transaction &t)
+{
+  LOG_PREFIX(PG::split_colls);
+  using omap_iter_ret_t = ObjectStore::omap_iter_ret_t;
+  auto store = shard_services.get_store(store_index);
+  const coll_t parent_coll = coll_ref->get_cid();
+  const coll_t child_coll{child};
+  const auto parent_mapper_oid = pgid.make_snapmapper_oid();
+  const auto child_mapper_oid = child.make_snapmapper_oid();
+
+  // Each PG has a snap mapper object of its own. The split moves the
+  // clones that belong to the child, and the snap mapper keys of those
+  // clones must follow: otherwise the child is not able to trim them,
+  // while the parent is left with keys of objects it no longer holds.
+  //
+  // The keys are read from the store. So, first wait for the snap mapper
+  // updates that were already submitted to be readable. No new ones are
+  // expected: the split starts a new interval, and the client and the
+  // snap-trim operations of the previous one were interrupted.
+  co_await crimson::os::with_store<
+    &crimson::os::FuturizedStore::Shard::flush>(store, coll_ref);
+
+  const auto child_prefixes = SnapMapper::make_object_prefixes(
+    split_bits, seed, child.pool(), child.shard);
+  std::map<std::string, ceph::bufferlist> child_keys;
+  auto select = [&](std::string_view key, std::string_view value) {
+    if (SnapMapper::is_key_under_prefixes(key, child_prefixes)) {
+      ceph::bufferlist bl;
+      bl.append(value);
+      child_keys.emplace(key, std::move(bl));
+    }
+    return omap_iter_ret_t::NEXT;
+  };
+  auto restart = [&] {
+    // the read is restarted from the first key
+    child_keys.clear();
+    return omap_iter_ret_t::NEXT;
+  };
+  co_await crimson::os::with_store<
+    &crimson::os::FuturizedStore::Shard::omap_iterate>(
+      store,
+      coll_ref,
+      parent_mapper_oid,
+      ObjectStore::omap_iter_seek_t::min_lower_bound(),
+      std::move(select), 0, std::move(restart)
+  ).handle_error(
+    crimson::ct_error::enoent::handle([] {
+      // no snap mapper object: no keys to move
+      return omap_iter_ret_t::NEXT;
+    }),
+    crimson::ct_error::assert_all("snap mapper omap_iterate error"));
+  DEBUGDPP("child {}: moving {} snap mapper keys",
+           *this, child, child_keys.size());
+
+  create_pg_collection(t, child, split_bits);
+  t.split_collection(
+    parent_coll,
+    split_bits,
+    seed,
+    child_coll);
+  init_pg_ondisk(t, child, pool);
+  t.touch(child_coll, child_mapper_oid);
+  if (!child_keys.empty()) {
+    std::set<std::string> moved;
+    for (const auto& [key, _] : child_keys) {
+      moved.insert(key);
+    }
+    t.omap_setkeys(child_coll, child_mapper_oid, child_keys);
+    t.omap_rmkeys(parent_coll, parent_mapper_oid, moved);
+  }
+  co_await crimson::os::with_store_do_transaction(
+    store, coll_ref, std::move(t));
+}
+
 void PG::add_merge_source(
     spg_t source,
     core_id_t birth_shard,

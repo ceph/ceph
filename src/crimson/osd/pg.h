@@ -920,25 +920,16 @@ public:
     peering_state.finish_split_stats(stats, t);
   }
 
+  /**
+   * Split the PG's collection: move the objects that belong to 'child'
+   * into the child's collection, together with their snap mapper keys.
+   */
   seastar::future<> split_colls(
     spg_t child,
     int split_bits,
     int seed,
     const pg_pool_t *pool,
-    ObjectStore::Transaction &t) {
-    coll_t target = coll_t(child);
-    create_pg_collection(t, child, split_bits);
-    coll_t parent_coll = coll_ref->get_cid();
-    t.split_collection(
-      parent_coll,
-      split_bits,
-      seed,
-      target);
-    init_pg_ondisk(t, child, pool);
-    return crimson::os::with_store_do_transaction(
-      shard_services.get_store(store_index),
-      coll_ref, std::move(t));
-  }
+    ObjectStore::Transaction &t);
 
   void split_into(pg_t child_pgid, Ref<PG> child, unsigned split_bits) {
     peering_state.split_into(child_pgid, &child->peering_state, split_bits);

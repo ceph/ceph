@@ -214,8 +214,6 @@ seastar::future<Ref<PG>> PGAdvanceMap::handle_split_pg_creation(
                            &child_pg->get_pgpool().info, child_rctx.transaction);
   DEBUG(" {} split collection done", child_pg->get_pgid());
   pg->split_into(child_pg->get_pgid().pgid, child_pg, split_bits);
-  auto child_coll_ref = child_pg->get_collection_ref();
-  child_rctx.transaction.touch(child_coll_ref->get_cid(), child_pg->get_pgid().make_snapmapper_oid());
   child_pg->finish_split_stats(stats, child_rctx.transaction);
 
   // We must create a new Trigger instance for each pg.
