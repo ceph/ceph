@@ -410,7 +410,8 @@ class CephadmUpgrade:
         'UPGRADE_INVALID_CRUSH_BUCKET',
         'UPGRADE_OSD_NO_VERSION',
         'UPGRADE_KEY_ROTATION',
-        'UPGRADE_INCOMPATIBLE_HOST_CPU'
+        'UPGRADE_INCOMPATIBLE_HOST_CPU',
+        'UPGRADE_OSD_OK_TO_STOP_UNSATISFIABLE',
     ]
 
     def __init__(self, mgr: "CephadmOrchestrator"):
@@ -1369,6 +1370,43 @@ class CephadmUpgrade:
             return True
         return False
 
+    def _replicated_pools_with_no_osd_stop_headroom(self) -> List[str]:
+        """Pools where size == min_size cannot lose an OSD without going below min_size."""
+        try:
+            dump = self.mgr.get('osd_map')
+        except Exception:
+            logger.exception('Upgrade: failed to read osd_map for ok-to-stop headroom check')
+            return []
+        blocked: List[str] = []
+        for pool in dump.get('pools', []):
+            if pool.get('type') != 1:  # replicated
+                continue
+            size = int(pool.get('size', 0))
+            min_size = int(pool.get('min_size', 0))
+            if size > 0 and size == min_size:
+                blocked.append(pool.get('pool_name') or str(pool.get('pool')))
+        return blocked
+
+    def _fail_osd_ok_to_stop_unsatisfiable(self, daemon_name: str, detail: str) -> None:
+        pools = self._replicated_pools_with_no_osd_stop_headroom()
+        pool_hint = ''
+        if pools:
+            shown = ', '.join(pools[:8])
+            more = '' if len(pools) <= 8 else f' (+{len(pools) - 8} more)'
+            pool_hint = (
+                f' Replicated pool(s) with size==min_size: {shown}{more}.'
+                ' Temporarily lower min_size (or add capacity) before resuming the upgrade.'
+            )
+        self._fail_upgrade('UPGRADE_OSD_OK_TO_STOP_UNSATISFIABLE', {
+            'severity': 'Upgrade cannot stop OSDs safely',
+            'count': 1,
+            'detail': [
+                f'{daemon_name}: {detail}.{pool_hint}'
+                ' Pause with `ceph orch upgrade pause`, fix pool min_size/topology,'
+                ' then `ceph orch upgrade resume`.'
+            ],
+        })
+
     def _wait_for_ok_to_stop(
             self, s: DaemonDescription,
             known: Optional[List[str]] = None,  # NOTE: output argument!
@@ -1377,6 +1415,7 @@ class CephadmUpgrade:
         assert s.daemon_type is not None
         assert s.daemon_id is not None
         tries = 4
+        last_err = ''
         while tries > 0:
             if not self.upgrade_state or self.upgrade_state.paused:
                 return False
@@ -1390,9 +1429,15 @@ class CephadmUpgrade:
                 logger.info(f'Upgrade: {r.stdout}')
                 return True
             logger.info(f'Upgrade: {r.stderr}')
+            last_err = r.stderr or last_err
 
             time.sleep(15)
             tries -= 1
+        # Avoid an infinite serve-loop when ok-to-stop can never succeed because
+        # every replica of a pool is required (size == min_size).
+        if s.daemon_type == 'osd' and self._replicated_pools_with_no_osd_stop_headroom():
+            self._fail_osd_ok_to_stop_unsatisfiable(
+                s.name(), (last_err or 'ok-to-stop refused').strip())
         return False
 
     def _upgrade_uses_ok_to_upgrade_for_osds(self) -> bool:
