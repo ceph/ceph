@@ -114,6 +114,13 @@ target_link_libraries(ceph_test_rgw_ssd_driver PRIVATE
 install(TARGETS ceph_test_rgw_ssd_driver DESTINATION ${CMAKE_INSTALL_BINDIR})
 endif()
 
+#unittest_rgw_multipart_index_check
+add_executable(unittest_rgw_multipart_index_check
+  test_rgw_multipart_index_check.cc)
+add_ceph_unittest(unittest_rgw_multipart_index_check)
+target_include_directories(unittest_rgw_multipart_index_check
+  SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/src/rgw")
+
 #unittest_rgw_bencode
 add_executable(unittest_rgw_bencode test_rgw_bencode.cc)
 add_ceph_unittest(unittest_rgw_bencode)
