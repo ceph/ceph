@@ -241,16 +241,16 @@ bool DwarfParser::translate_param_location(Dwarf_Die *func,
     return false;
   }
 
-  Dwarf_Op *expr;
-  size_t len;
+  Dwarf_Op *expr = nullptr;
+  size_t len = 0;
   int r = dwarf_getlocation_addr(&loc_attr, pc, &expr, &len, 1);
-  if (r != 1 || len <= 0) {
+  if (r != 1 || expr == nullptr || len == 0) {
     cerr << "Error: failed to get location expr for param " << symbol << endl;
     return false;
   }
 
   varloc = {};
-  return translate_expr(fb_attr, expr, pc, varloc);
+  return translate_expr(fb_attr, expr, len, pc, varloc);
 }
 
 bool DwarfParser::find_prologue(Dwarf_Die *func, Dwarf_Addr &pc) {
@@ -438,14 +438,15 @@ bool DwarfParser::translate_fields(Dwarf_Die *vardie, Dwarf_Die *typedie,
           cerr << "Error: failed to find class member " << fields[i] << endl;
           return false;
         }
-        Dwarf_Op *expr;
-        size_t len;
-        if (dwarf_getlocation_addr(&attr, pc, &expr, &len, 1) != 1) {
+        Dwarf_Op *expr = nullptr;
+        size_t len = 0;
+        if (dwarf_getlocation_addr(&attr, pc, &expr, &len, 1) != 1 ||
+            expr == nullptr || len == 0) {
           cerr << "Error: failed to get location of attr for field " << fields[i] << endl;
           return false;
         }
-        VarLocation varloc;
-        if (!translate_expr(nullptr, expr, pc, varloc)) {
+        VarLocation varloc{};
+        if (!translate_expr(nullptr, expr, len, pc, varloc)) {
           return false;
         }
         res[i].offset = varloc.offset;
@@ -628,72 +629,53 @@ int handle_function(Dwarf_Die *die, void *data) {
   return DWARF_CB_OK;
 }
 
-bool DwarfParser::translate_expr(Dwarf_Attribute *fb_attr, Dwarf_Op *expr,
+bool DwarfParser::translate_expr(Dwarf_Attribute *fb_attr,
+                                 const Dwarf_Op *expr, size_t exprlen,
                                  Dwarf_Addr pc, VarLocation &varloc) {
-  assert(expr != nullptr);
+  assert(expr != nullptr && exprlen > 0);
+  if (exprlen != 1) {
+    cerr << "Error: unsupported multi-op DWARF expression (len=" << exprlen
+         << ", first atom=0x" << std::hex << static_cast<unsigned>(expr[0].atom)
+         << std::dec << ")" << endl;
+    return false;
+  }
+
   int atom = expr->atom;
 
-  // TODO can put a debug message to print the atom's name in string
-
   switch (atom) {
-  case DW_OP_deref:
-  case DW_OP_dup:
-  case DW_OP_drop:
-  case DW_OP_over:
-  case DW_OP_swap:
-  case DW_OP_rot:
-  case DW_OP_xderef:
-  case DW_OP_abs:
-  case DW_OP_and:
-  case DW_OP_div:
-  case DW_OP_minus:
-  case DW_OP_mod:
-  case DW_OP_mul:
-  case DW_OP_neg:
-  case DW_OP_not:
-  case DW_OP_or:
-  case DW_OP_plus:
-  case DW_OP_shl:
-  case DW_OP_shr:
-  case DW_OP_shra:
-  case DW_OP_xor:
-  case DW_OP_eq:
-  case DW_OP_ge:
-  case DW_OP_gt:
-  case DW_OP_le:
-  case DW_OP_lt:
-  case DW_OP_ne:
-  case DW_OP_lit0 ... DW_OP_lit31:
-  case DW_OP_nop:
-  case DW_OP_stack_value:
-  case DW_OP_form_tls_address:
-      /* No arguments. */
-      debug_print("atom ", atom, "\n");
+  case DW_OP_reg0 ... DW_OP_reg31:
+      varloc.reg = expr->atom - DW_OP_reg0;
       break;
 
-  case DW_OP_bregx:
-      varloc.reg = expr->number;
-      varloc.offset = expr->number2;
+  case DW_OP_regx:
+      varloc.reg = static_cast<int>(expr->number);
       break;
 
   case DW_OP_breg0 ... DW_OP_breg31:
       varloc.reg = expr->atom - DW_OP_breg0;
-      varloc.offset = expr->number;
+      varloc.offset = static_cast<int>(static_cast<Dwarf_Sword>(expr->number));
+      varloc.stack = true;
+      break;
+
+  case DW_OP_bregx:
+      varloc.reg = static_cast<int>(expr->number);
+      varloc.offset = static_cast<int>(static_cast<Dwarf_Sword>(expr->number2));
+      varloc.stack = true;
       break;
 
   case DW_OP_fbreg: {
       Dwarf_Op *fb_expr = nullptr;
       size_t fb_exprlen = 0;
       int res = fb_attr ? dwarf_getlocation_addr(fb_attr, pc, &fb_expr, &fb_exprlen, 1) : -1;
-      if (res != 1) {
+      if (res != 1 || fb_expr == nullptr || fb_exprlen == 0) {
         cerr << "Error: translate_expr failed to get fb_expr" << endl;
         return false;
       }
 
-      if (!translate_expr(fb_attr, fb_expr, pc, varloc)) {
+      if (!translate_expr(nullptr, fb_expr, fb_exprlen, pc, varloc)) {
         return false;
       }
-      varloc.offset += expr->number;
+      varloc.offset += static_cast<int>(static_cast<Dwarf_Sword>(expr->number));
       varloc.stack = true;
     } break;
 
@@ -704,41 +686,46 @@ bool DwarfParser::translate_expr(Dwarf_Attribute *fb_attr, Dwarf_Op *expr,
       Dwarf_Frame *frame = nullptr;
       if (cfi_debug != nullptr) {
         if (dwarf_cfi_addrframe(cfi_debug, pc, &frame) == 0) {
-          dwarf_frame_cfa(frame, &cfa_ops, &cfa_nops);
+          if (dwarf_frame_cfa(frame, &cfa_ops, &cfa_nops) != 0) {
+            cfa_ops = nullptr;
+            cfa_nops = 0;
+          }
         } else {
           cerr << "dwarf_frame_cfa add debug frame failed" << endl;
         }
       }
 
-      if (cfa_ops == nullptr && cfi_eh != nullptr) {
+      if ((cfa_ops == nullptr || cfa_nops == 0) && cfi_eh != nullptr) {
         free(frame);
         frame = nullptr;
         if (dwarf_cfi_addrframe(cfi_eh, pc, &frame) == 0) {
-          dwarf_frame_cfa(frame, &cfa_ops, &cfa_nops);
+          if (dwarf_frame_cfa(frame, &cfa_ops, &cfa_nops) != 0) {
+            cfa_ops = nullptr;
+            cfa_nops = 0;
+          }
         } else {
           cerr << "dwarf_frame_cfa add eh frame failed" << endl;
         }
       }
 
-      if (cfa_ops == nullptr) {
+      if (cfa_ops == nullptr || cfa_nops == 0) {
         free(frame);
         cerr << "Error: failed to resolve CFA for DW_OP_call_frame_cfa" << endl;
         return false;
       }
-      bool ok = translate_expr(fb_attr, cfa_ops, pc, varloc);
+      bool ok = translate_expr(nullptr, cfa_ops, cfa_nops, pc, varloc);
       free(frame);
       return ok;
     } break;
-  case DW_OP_reg0 ... DW_OP_reg31:
-      varloc.reg = expr->atom - DW_OP_reg0;
-      break;
 
   case DW_OP_plus_uconst:
-      varloc.offset = expr->number;
+      varloc.offset = static_cast<int>(expr->number);
       break;
 
   default:
-    break;
+      cerr << "Error: unsupported DWARF expression opcode 0x" << std::hex
+           << static_cast<unsigned>(atom) << std::dec << endl;
+      return false;
   }
   return true;
 }
