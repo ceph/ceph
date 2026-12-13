@@ -73,6 +73,14 @@ def create_parser(prog: str, description: str) -> argparse.ArgumentParser:
         type=str,
     ),
     parser.add_argument(
+        '--no-mon-dmcrypt-key',
+        dest='no_mon_dmcrypt_key',
+        help=('Do not store the dmcrypt key on the monitors. Use this when the '
+              'key is kept elsewhere, such as in an external KMS. Requires '
+              '--dmcrypt and cannot be used with --with-tpm.'),
+        action='store_true'
+    )
+    parser.add_argument(
         '--osd-id',
         help='Reuse an existing OSD id',
         default=None,

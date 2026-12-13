@@ -53,6 +53,9 @@ class Prepare(object):
         self.args = parser.parse_args(self.argv)
         if self.args.bluestore:
             self.args.objectstore = 'bluestore'
+        if self.args.no_mon_dmcrypt_key and (not self.args.dmcrypt or self.args.with_tpm):
+            terminal.error('--no-mon-dmcrypt-key requires --dmcrypt and cannot be used with --with-tpm')
+            raise SystemExit(1)
         if self.args.report:
             self.report()
             return

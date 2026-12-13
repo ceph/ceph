@@ -91,7 +91,11 @@ class Raw(BaseObjectStore):
         crush_device_class = self.args.crush_device_class
         if self.encrypted and not self.with_tpm:
             self.dmcrypt_key = os.getenv('CEPH_VOLUME_DMCRYPT_SECRET', '')
-            self.secrets['dmcrypt_key'] = self.dmcrypt_key
+            if getattr(self.args, 'no_mon_dmcrypt_key', False):
+                # the mon requires dmcrypt_key and cephx_lockbox_secret together
+                self.secrets.pop('cephx_lockbox_secret', None)
+            else:
+                self.secrets['dmcrypt_key'] = self.dmcrypt_key
         if crush_device_class:
             self.secrets['crush_device_class'] = crush_device_class
 
@@ -149,6 +153,7 @@ class Raw(BaseObjectStore):
                 self.db_device_path,
                 self.wal_device_path,
             ) = mappers.mapper_paths()
+            self._check_mappers_open()
 
         # mount on tmpfs the osd directory
         self.osd_path = '/var/lib/ceph/osd/%s-%s' % (conf.cluster, self.osd_id)
@@ -188,6 +193,14 @@ class Raw(BaseObjectStore):
         system.chown(self.osd_path)
         terminal.success("ceph-volume raw activate "
                          "successful for osd ID: %s" % self.osd_id)
+
+    def _check_mappers_open(self) -> None:
+        for path in (self.block_device_path,
+                     self.db_device_path,
+                     self.wal_device_path):
+            if path and not os.path.exists(path):
+                hint = '' if self.with_tpm else ', check CEPH_VOLUME_DMCRYPT_SECRET'
+                raise RuntimeError(f'{path} is not open{hint}')
 
     @decorators.needs_root
     def activate(self) -> None:

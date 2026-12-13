@@ -1,3 +1,4 @@
+import json
 import pytest
 from unittest.mock import patch, Mock, MagicMock, call
 from ceph_volume.objectstore.raw import Raw
@@ -93,6 +94,96 @@ class TestRaw:
         assert self.raw_bs.osd_mkfs.called
         assert self.raw_bs.prepare_dmcrypt.called
         m_generate_uuid.assert_called_once()
+
+    @pytest.mark.parametrize('no_mon_dmcrypt_key,expected', [
+        (False, {'cephx_secret', 'cephx_lockbox_secret', 'dmcrypt_key'}),
+        (True, {'cephx_secret'}),
+    ])
+    @patch.dict('os.environ', {'CEPH_VOLUME_DMCRYPT_SECRET': 'dmcrypt-key'})
+    @patch('ceph_volume.objectstore.raw.prepare_utils.create_id')
+    @patch('ceph_volume.util.prepare.create_key', Mock(return_value='fake-secret'))
+    def test_prepare_secrets_sent_to_mon(self, m_create_id, is_root, factory,
+                                         no_mon_dmcrypt_key, expected):
+        raw_bs = Raw(factory(dmcrypt=True,
+                             data='/dev/foo',
+                             crush_device_class='',
+                             no_tmpfs=False,
+                             no_mon_dmcrypt_key=no_mon_dmcrypt_key))
+        raw_bs.precondition_block_device = MagicMock(return_value=False)
+        raw_bs.prepare_dmcrypt = MagicMock()
+        raw_bs.prepare_osd_req = MagicMock()
+        raw_bs.osd_mkfs = MagicMock()
+        raw_bs.prepare()
+        sent = json.loads(m_create_id.call_args.args[1])
+        assert set(sent) == expected
+        if not no_mon_dmcrypt_key:
+            assert sent['dmcrypt_key'] == 'dmcrypt-key'
+        assert raw_bs.dmcrypt_key == 'dmcrypt-key'
+
+    def _activate_encrypted(self, m_mappers):
+        self.raw_bs.args = Mock(no_tmpfs=False)
+        self.raw_bs.osd_id = '1'
+        self.raw_bs.block_device_path = '/dev/sda'
+        m_mappers.return_value.applies.return_value = True
+        m_mappers.return_value.mapper_paths.return_value = ('/dev/mapper/block', '', '')
+        self.raw_bs._activate()
+
+    @patch('os.path.exists', Mock(return_value=False))
+    @patch('ceph_volume.objectstore.raw.prepare_utils.create_osd_path')
+    @patch('ceph_volume.objectstore.raw.RawOsdCryptMappers')
+    def test__activate_fails_if_mapper_is_missing(self, m_mappers, m_create_osd_path):
+        with pytest.raises(RuntimeError) as error:
+            self._activate_encrypted(m_mappers)
+        assert '/dev/mapper/block' in str(error.value)
+        assert 'CEPH_VOLUME_DMCRYPT_SECRET' in str(error.value)
+        m_create_osd_path.assert_not_called()
+
+    @patch.dict('os.environ', {'CEPH_VOLUME_DMCRYPT_SECRET': 'dmcrypt-key'})
+    @patch('os.path.exists', Mock(return_value=True))
+    @patch('ceph_volume.objectstore.raw.system.path_is_mounted', Mock(return_value=True))
+    @patch('ceph_volume.objectstore.raw.system.chown', Mock())
+    @patch('ceph_volume.objectstore.raw.prepare_utils.link_block')
+    @patch('ceph_volume.objectstore.raw.process.run')
+    @patch('ceph_volume.objectstore.raw.RawOsdCryptMappers')
+    def test__activate_keeps_open_mappers_if_refresh_fails(self, m_mappers, m_run, m_link_block):
+        m_mappers.return_value.refresh.side_effect = RuntimeError('busy')
+        self._activate_encrypted(m_mappers)
+        m_mappers.return_value.refresh.assert_called_once_with()
+        m_link_block.assert_called_once_with('/dev/mapper/block', '1')
+
+    @patch.dict('os.environ', {}, clear=True)
+    @patch('os.path.exists', Mock(return_value=True))
+    @patch('ceph_volume.objectstore.raw.system.path_is_mounted', Mock(return_value=True))
+    @patch('ceph_volume.objectstore.raw.system.chown', Mock())
+    @patch('ceph_volume.objectstore.raw.prepare_utils.link_block', Mock())
+    @patch('ceph_volume.objectstore.raw.process.run', Mock())
+    @patch('ceph_volume.objectstore.raw.RawOsdCryptMappers')
+    def test__activate_refreshes_tpm_mappers_without_secret(self, m_mappers):
+        self.raw_bs.with_tpm = 1
+        self._activate_encrypted(m_mappers)
+        m_mappers.return_value.refresh.assert_called_once_with()
+
+    @patch.dict('os.environ', {}, clear=True)
+    @patch('os.path.exists', Mock(return_value=True))
+    @patch('ceph_volume.objectstore.raw.system.path_is_mounted', Mock(return_value=True))
+    @patch('ceph_volume.objectstore.raw.system.chown', Mock())
+    @patch('ceph_volume.objectstore.raw.prepare_utils.link_block')
+    @patch('ceph_volume.objectstore.raw.process.run')
+    @patch('ceph_volume.objectstore.raw.RawOsdCryptMappers')
+    def test__activate_without_secret_or_mon_key_uses_open_mappers(self, m_mappers, m_run, m_link_block):
+        m_mappers.return_value.refresh.side_effect = RuntimeError('Unable to retrieve dmcrypt secret')
+        self._activate_encrypted(m_mappers)
+        m_mappers.return_value.refresh.assert_called_once_with()
+        m_link_block.assert_called_once_with('/dev/mapper/block', '1')
+
+    @pytest.mark.parametrize('missing', ['db', 'wal'])
+    def test_check_mappers_open_covers_db_and_wal(self, missing):
+        self.raw_bs.block_device_path = '/dev/mapper/block'
+        self.raw_bs.db_device_path = '/dev/mapper/db'
+        self.raw_bs.wal_device_path = '/dev/mapper/wal'
+        with patch('os.path.exists', lambda path: path != f'/dev/mapper/{missing}'):
+            with pytest.raises(RuntimeError, match=f'/dev/mapper/{missing} is not open'):
+                self.raw_bs._check_mappers_open()
 
     @patch('ceph_volume.objectstore.raw.nvme_utils.preformat', return_value=False)
     @patch('ceph_volume.objectstore.raw.prepare_utils.create_id')
