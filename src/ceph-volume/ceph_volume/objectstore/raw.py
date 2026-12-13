@@ -2,7 +2,7 @@ import logging
 import json
 import os
 from .baseobjectstore import BaseObjectStore
-from ceph_volume import terminal, decorators, conf, process
+from ceph_volume import terminal, decorators, conf, exceptions, process
 from ceph_volume.util import system, disk
 from ceph_volume.util import prepare as prepare_utils
 from ceph_volume.util import encryption as encryption_utils
@@ -75,6 +75,9 @@ class Raw(BaseObjectStore):
             self.args = args  # This should be moved (to __init__ ?)
         try:
             self.prepare()
+        except exceptions.SuperUserError:
+            # nothing was done yet, so there is nothing to roll back
+            raise
         except Exception:
             logger.exception('raw prepare was unable to complete')
             logger.info('will rollback OSD ID creation')
@@ -87,6 +90,10 @@ class Raw(BaseObjectStore):
 
     @decorators.needs_root
     def prepare(self) -> None:
+        # self.osd_id must stay empty until create_id() registers the OSD,
+        # otherwise a failure rolls back (purges and zaps) an existing one
+        # that has not booted yet
+        requested_osd_id, self.osd_id = self.osd_id, ''
         self.osd_fsid = self.osd_fsid or system.generate_uuid()
         crush_device_class = self.args.crush_device_class
         if self.encrypted and not self.with_tpm:
@@ -103,7 +110,7 @@ class Raw(BaseObjectStore):
 
         # reuse a given ID if it exists, otherwise create a new ID
         self.osd_id = prepare_utils.create_id(
-            self.osd_fsid, json.dumps(self.secrets), self.osd_id)
+            self.osd_fsid, json.dumps(self.secrets), requested_osd_id)
 
         if self.precondition_block_device():
             self.skip_mkfs_discard = True

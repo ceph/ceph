@@ -1,6 +1,7 @@
 import json
 import pytest
 from unittest.mock import patch, Mock, MagicMock, call
+from ceph_volume.exceptions import SuperUserError
 from ceph_volume.objectstore.raw import Raw
 from ceph_volume.util import system
 
@@ -62,6 +63,34 @@ class TestRaw:
         with pytest.raises(Exception):
             self.raw_bs.safe_prepare()
         assert m_rollback_osd.mock_calls == [call('1')]
+
+    @pytest.mark.parametrize('create_id_fails', [True, False])
+    @patch('ceph_volume.devices.lvm.common.Zap')
+    @patch('ceph_volume.devices.lvm.common.process.run')
+    @patch('ceph_volume.objectstore.raw.prepare_utils.create_id')
+    @patch('ceph_volume.util.prepare.create_key', Mock(return_value='fake-secret'))
+    def test_safe_prepare_only_rolls_back_a_registered_osd(
+            self, m_create_id, m_run, m_zap, is_root, factory, create_id_fails):
+        m_create_id.return_value = '3'
+        if create_id_fails:
+            m_create_id.side_effect = RuntimeError('The osd ID 3 is already in use')
+        raw_bs = Raw(factory(osd_id='3',
+                             data='/dev/foo',
+                             crush_device_class='',
+                             no_tmpfs=False))
+        raw_bs.precondition_block_device = MagicMock(side_effect=RuntimeError('boom'))
+        with pytest.raises(RuntimeError):
+            raw_bs.safe_prepare()
+        assert m_create_id.call_args.args[2] == '3'
+        assert m_run.called is not create_id_fails
+        assert m_zap.called is not create_id_fails
+
+    @patch('ceph_volume.objectstore.raw.rollback_osd')
+    @patch('ceph_volume.objectstore.raw.Raw.prepare', MagicMock(side_effect=SuperUserError))
+    def test_safe_prepare_without_root_rolls_back_nothing(self, m_rollback_osd, factory):
+        with pytest.raises(SuperUserError):
+            self.raw_bs.safe_prepare(factory(data='/dev/foo'))
+        m_rollback_osd.assert_not_called()
 
     @patch('ceph_volume.objectstore.raw.Raw.prepare', MagicMock())
     def test_safe_prepare(self,
