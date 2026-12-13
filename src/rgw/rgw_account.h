@@ -22,6 +22,7 @@
 #include "include/common_fwd.h"
 
 #include "rgw_sal_fwd.h"
+#include "salad/integration/owner_buckets.h"
 
 class DoutPrefixProvider;
 class RGWFormatterFlusher;
@@ -73,6 +74,7 @@ int modify(const DoutPrefixProvider* dpp, rgw::sal::Driver* driver,
 
 /// remove an existing account
 int remove(const DoutPrefixProvider* dpp, rgw::sal::Driver* driver,
+           const rgw::salad::owner_bucket_reader& owner_buckets,
            AdminOpState& op_state, std::string& err_msg,
            RGWFormatterFlusher& flusher, optional_yield y);
 
@@ -83,6 +85,7 @@ int info(const DoutPrefixProvider* dpp, rgw::sal::Driver* driver,
 
 /// dump account storage stats
 int stats(const DoutPrefixProvider* dpp, rgw::sal::Driver* driver,
+          const rgw::salad::owner_bucket_reader& owner_buckets,
           AdminOpState& op_state, bool sync_stats,
           bool reset_stats, std::string& err_msg,
           RGWFormatterFlusher& flusher, optional_yield y);

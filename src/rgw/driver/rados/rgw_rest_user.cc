@@ -127,7 +127,8 @@ void RGWOp_User_Info::execute(optional_yield y)
     ldpp_dout(s, 20) << "dump_keys is set to true" << dendl;
   }
 
-  op_ret = RGWUserAdminOp_User::info(s, driver, op_state, flusher, dump_keys, y);
+  op_ret = RGWUserAdminOp_User::info(
+      s, driver, s->penv.owner_buckets, op_state, flusher, dump_keys, y);
 }
 
 class RGWOp_User_Create : public RGWRESTOp {
@@ -444,7 +445,7 @@ void RGWOp_User_Modify::execute(optional_yield y)
     op_state.set_generate_key();
   }
 
-  op_ret = RGWUserAdminOp_User::modify(s, driver, op_state, flusher, y);
+  op_ret = RGWUserAdminOp_User::modify(s, driver, s->penv.owner_buckets, op_state, flusher, y);
 }
 
 class RGWOp_User_Remove : public RGWRESTOp {
@@ -485,7 +486,8 @@ void RGWOp_User_Remove::execute(optional_yield y)
     ldpp_dout(this, 0) << "forward_request_to_master returned ret=" << op_ret << dendl;
     return;
   }
-  op_ret = RGWUserAdminOp_User::remove(s, driver, op_state, flusher, s->yield);
+  op_ret = RGWUserAdminOp_User::remove(
+      s, driver, s->penv.owner_buckets, op_state, flusher, s->yield);
 }
 
 class RGWOp_Subuser_Create : public RGWRESTOp {
@@ -1129,7 +1131,7 @@ void RGWOp_Quota_Set::execute(optional_yield y)
   }
 
   string err;
-  op_ret = user.modify(s, op_state, y, &err);
+  op_ret = user.modify(s, s->penv.owner_buckets, op_state, y, &err);
   if (op_ret < 0) {
     ldpp_dout(this, 20) << "failed updating user info: " << op_ret << ": " << err << dendl;
     return;

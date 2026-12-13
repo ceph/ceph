@@ -683,6 +683,12 @@ int get_bucket_notifications(const DoutPrefixProvider* dpp,
                              rgw::sal::Bucket* bucket,
                              rgw_pubsub_bucket_topics& bucket_topics);
 
+int get_bucket_notifications(
+  const DoutPrefixProvider *dpp,
+  const rgw::sal::Attrs& attrs,
+  std::string_view bucket_name,
+  rgw_pubsub_bucket_topics& bucket_topics);
+
 // format and parse topic metadata keys as tenant:name
 std::string get_topic_metadata_key(std::string_view tenant,
                                    std::string_view topic_name);

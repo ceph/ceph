@@ -1,6 +1,7 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
 // vim: ts=8 sw=2 sts=2 expandtab
 
+#include "rgw_read_range.h"
 #include "dbstore.h"
 #include "log/Log.h"
 
@@ -1564,7 +1565,7 @@ int DB::Object::Read::prepare(const DoutPrefixProvider *dpp)
       string if_match_str = rgw_string_unquote(conds.if_match);
       if (if_match_str.compare("*") != 0) {
         ldpp_dout(dpp, 10) << "ETag: " << string(etag.c_str(), etag.length()) << " " << " If-Match: " << if_match_str << dendl;
-        if (if_match_str.compare(0, etag.length(), etag.c_str(), etag.length()) != 0) {
+        if (if_match_str.compare(0, std::string::npos, etag.c_str(), etag.length()) != 0) {
           return -ERR_PRECONDITION_FAILED;
         }
       } else {
@@ -1579,7 +1580,7 @@ int DB::Object::Read::prepare(const DoutPrefixProvider *dpp)
         return -ERR_NOT_MODIFIED;
       }
       ldpp_dout(dpp, 10) << "ETag: " << string(etag.c_str(), etag.length()) << " " << " If-NoMatch: " << if_nomatch_str << dendl;
-      if (if_nomatch_str.compare(0, etag.length(), etag.c_str(), etag.length()) == 0) {
+      if (if_nomatch_str.compare(0, std::string::npos, etag.c_str(), etag.length()) == 0) {
         return -ERR_NOT_MODIFIED;
       }
     }
@@ -1595,24 +1596,7 @@ int DB::Object::Read::prepare(const DoutPrefixProvider *dpp)
 
 int DB::Object::Read::range_to_ofs(uint64_t obj_size, int64_t &ofs, int64_t &end)
 {
-  if (ofs < 0) {
-    ofs += obj_size;
-    if (ofs < 0)
-      ofs = 0;
-    end = obj_size - 1;
-  } else if (end < 0) {
-    end = obj_size - 1;
-  }
-
-  if (obj_size > 0) {
-    if (ofs >= (off_t)obj_size) {
-      return -ERANGE;
-    }
-    if (end >= (off_t)obj_size) {
-      end = obj_size - 1;
-    }
-  }
-  return 0;
+  return ::rgw::range_to_ofs(obj_size, ofs, end);
 }
 
 int DB::Object::Read::read(int64_t ofs, int64_t end, bufferlist& bl, const DoutPrefixProvider *dpp)

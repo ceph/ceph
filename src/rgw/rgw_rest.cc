@@ -31,6 +31,11 @@
 #include "rgw_ratelimit.h"
 #include <numeric>
 
+#ifdef WITH_RADOSGW_RADOS
+#include "rgw_process_env.h"
+#include "salad/attachment/rados/rgw_multipart.h"
+#endif
+
 #define dout_subsys ceph_subsys_rgw
 
 using namespace std;
@@ -256,27 +261,33 @@ static void dump_status(req_state *s, int status,
   }
 }
 
-void rgw_flush_formatter_and_reset(req_state *s, Formatter *formatter)
+int rgw_flush_formatter_and_reset(req_state *s, Formatter *formatter)
 {
   std::ostringstream oss;
   formatter->output_footer();
   formatter->flush(oss);
   std::string outs(oss.str());
+
+  int ret = 0;
   if (!outs.empty() && s->op != OP_HEAD) {
-    dump_body(s, outs);
+    ret = dump_body(s, outs);
   }
 
   s->formatter->reset();
+
+  return std::min(0, ret);
 }
 
-void rgw_flush_formatter(req_state *s, Formatter *formatter)
+int rgw_flush_formatter(req_state *s, Formatter *formatter)
 {
   std::ostringstream oss;
   formatter->flush(oss);
   std::string outs(oss.str());
   if (!outs.empty() && s->op != OP_HEAD) {
-    dump_body(s, outs);
+    return std::min(0, dump_body(s, outs));
   }
+
+  return 0;
 }
 
 void dump_errno(int http_ret, string& out) {
@@ -555,9 +566,11 @@ void end_header(req_state* s, RGWOp* op, const char *content_type,
 
   dump_trans_id(s);
 
-  if ((!s->is_err()) && s->bucket &&
-      (!s->auth.identity->is_owner_of(s->bucket->get_info().owner)) &&
-      (s->bucket->get_info().requester_pays)) {
+  const auto *bucket_info = s->get_bucket_info();
+
+  if ((!s->is_err()) && bucket_info &&
+      (!s->auth.identity->is_owner_of(bucket_info->owner)) &&
+      bucket_info->requester_pays) {
     dump_header(s, "x-amz-request-charged", "requester");
   }
 
@@ -759,7 +772,7 @@ int dump_body(req_state* const s,
   if(len > 0 && !healthcheck) {
     const char *method = s->info.method;
     s->ratelimit_data->decrease_bytes(method, s->ratelimit_user_name, len, &s->user_ratelimit);
-    if(!rgw::sal::Bucket::empty(s->bucket.get()))
+    if (s->get_bucket_info())
       s->ratelimit_data->decrease_bytes(method, s->ratelimit_bucket_marker, len, &s->bucket_ratelimit);
   }
   try {
@@ -796,7 +809,7 @@ int recv_body(req_state* const s,
   if(len > 0 && !healthcheck) {
     const char *method = s->info.method;
     s->ratelimit_data->decrease_bytes(method, s->ratelimit_user_name, len, &s->user_ratelimit);
-    if(!rgw::sal::Bucket::empty(s->bucket.get()))
+    if (s->get_bucket_info())
       s->ratelimit_data->decrease_bytes(method, s->ratelimit_bucket_marker, len, &s->bucket_ratelimit);
   }
   return len;
@@ -1442,11 +1455,11 @@ int RGWPostObj_ObjStore::get_params(optional_yield y)
 }
 
 
-int RGWPutACLs_ObjStore::get_params(optional_yield y)
+int RGWPutBucketACLs_ObjStore::get_params(optional_yield y)
 {
   const auto max_size = s->cct->_conf->rgw_max_put_param_size;
   std::tie(op_ret, data) = read_all_input(s, max_size, false);
-  ldpp_dout(s, 20) << "RGWPutACLs_ObjStore::get_params read data is: " << data.c_str() << dendl;
+  ldpp_dout(s, 20) << "RGWPutBucketACLs_ObjStore::get_params read data is: " << data.c_str() << dendl;
   return op_ret;
 }
 
@@ -1457,19 +1470,6 @@ int RGWPutLC_ObjStore::get_params(optional_yield y)
   return op_ret;
 }
 
-int RGWPutBucketObjectLock_ObjStore::get_params(optional_yield y)
-{
-  const auto max_size = s->cct->_conf->rgw_max_put_param_size;
-  std::tie(op_ret, data) = read_all_input(s, max_size, false);
-  return op_ret;
-}
-
-int RGWPutObjLegalHold_ObjStore::get_params(optional_yield y)
-{
-  const auto max_size = s->cct->_conf->rgw_max_put_param_size;
-  std::tie(op_ret, data) = read_all_input(s, max_size, false);
-  return op_ret;
-}
 
 
 static std::tuple<int, bufferlist> read_all_chunked_input(req_state *s, const uint64_t max_read)
@@ -1568,69 +1568,6 @@ int RGWCompleteMultipart_ObjStore::get_params(optional_yield y)
   return 0;
 }
 
-int RGWListMultipart_ObjStore::get_params(optional_yield y)
-{
-  upload_id = s->info.args.get("uploadId");
-
-  if (upload_id.empty()) {
-    op_ret = -ENOTSUP;
-  }
-  string marker_str = s->info.args.get("part-number-marker");
-
-  if (!marker_str.empty()) {
-    string err;
-    marker = strict_strtol(marker_str.c_str(), 10, &err);
-    if (!err.empty()) {
-      ldpp_dout(s, 20) << "bad marker: "  << marker << dendl;
-      op_ret = -EINVAL;
-      return op_ret;
-    }
-  }
-  
-  string str = s->info.args.get("max-parts");
-  op_ret = parse_value_and_bound(str, max_parts, 0,
-			g_conf().get_val<uint64_t>("rgw_max_listing_results"),
-			max_parts);
-
-  return op_ret;
-}
-
-int RGWListBucketMultiparts_ObjStore::get_params(optional_yield y)
-{
-  delimiter = s->info.args.get("delimiter");
-  prefix = s->info.args.get("prefix");
-  string str = s->info.args.get("max-uploads");
-  op_ret = parse_value_and_bound(str, max_uploads, 0,
-			g_conf().get_val<uint64_t>("rgw_max_listing_results"),
-			default_max);
-  if (op_ret < 0) {
-    return op_ret;
-  }
-
-  if (auto encoding_type = s->info.args.get_optional("encoding-type");
-      encoding_type != boost::none) {
-    if (strcasecmp(encoding_type->c_str(), "url") != 0) {
-      op_ret = -EINVAL;
-      s->err.message="Invalid Encoding Method specified in Request";
-      return op_ret;
-    }
-    encode_url = true;
-  }
-
-  string key_marker = s->info.args.get("key-marker");
-  string upload_id_marker = s->info.args.get("upload-id-marker");
-  if (!key_marker.empty()) {
-    std::unique_ptr<rgw::sal::MultipartUpload> upload;
-    upload = s->bucket->get_multipart_upload(key_marker,
-					 upload_id_marker);
-    marker_meta = upload->get_meta();
-    marker_key = upload->get_key();
-    marker_upload_id = upload->get_upload_id();
-  }
-
-  return 0;
-}
-
 int RGWDeleteMultiObj_ObjStore::get_params(optional_yield y)
 {
 
@@ -1638,9 +1575,6 @@ int RGWDeleteMultiObj_ObjStore::get_params(optional_yield y)
     op_ret = -EINVAL;
     return op_ret;
   }
-
-  // everything is probably fine, set the bucket
-  bucket = s->bucket.get();
 
   const auto max_size = s->cct->_conf->rgw_max_put_param_size;
   std::tie(op_ret, data) = read_all_input(s, max_size, false);
@@ -1860,7 +1794,7 @@ int RGWHandler_REST::init_permissions(RGWOp* op, optional_yield y)
     return 0;
   }
 
-  return do_init_permissions(op, y);
+  return do_init_permissions(*op, y);
 }
 
 int RGWHandler_REST::read_permissions(RGWOp* op_obj, optional_yield y)
@@ -1907,6 +1841,12 @@ int RGWHandler_REST::read_permissions(RGWOp* op_obj, optional_yield y)
   case OP_HEAD:
   case OP_GET:
     if (ret == -ENOENT /* note, access already accounted for */) [[unlikely]] {
+      if (op_obj->has_salad_metadata_result()) {
+        dump_header(s, "x-amz-delete-marker",
+                    op_obj->salad_metadata_is_delete_marker()
+                      ? "true" : "false");
+        break;
+      }
       (void) s->object->load_obj_state(s, s->yield, true /* follow_olh */);
       auto tf = s->object->is_delete_marker() ? "true" : "false";
       dump_header(s, "x-amz-delete-marker", tf);
@@ -2275,6 +2215,11 @@ int RGWREST::preprocess(req_state *s, rgw::io::BasicClient* cio)
   return 0;
 }
 
+RGWRESTMgr *RGWREST::get_manager(req_state *s, const std::string& frontend_prefix)
+{
+  return mgr.get_manager(s, frontend_prefix, s->decoded_uri, &s->relative_uri);
+}
+
 RGWHandler_REST* RGWREST::get_handler(
   rgw::sal::Driver*  const driver,
   req_state* const s,
@@ -2284,13 +2229,12 @@ RGWHandler_REST* RGWREST::get_handler(
   RGWRESTMgr** const pmgr,
   int* const init_error
 ) {
-  *init_error = preprocess(s, rio);
+  *init_error = s->salad_rest_preprocessed ? 0 : preprocess(s, rio);
   if (*init_error < 0) {
     return nullptr;
   }
 
-  RGWRESTMgr *m = mgr.get_manager(s, frontend_prefix, s->decoded_uri,
-                                  &s->relative_uri);
+  RGWRESTMgr *m = get_manager(s, frontend_prefix);
   if (! m) {
     *init_error = -ERR_METHOD_NOT_ALLOWED;
     return nullptr;
@@ -2314,7 +2258,10 @@ RGWHandler_REST* RGWREST::get_handler(
     return nullptr;
   }
 
-  s->info.init_meta_info(s, &s->has_bad_meta, s->prot_flags);
+  // Native S3 admission retains both parsed headers and their metadata map.
+  if (!s->salad_s3_initialized) {
+    s->info.init_meta_info(s, &s->has_bad_meta, s->prot_flags);
+  }
 
   return handler;
 } /* get stream handler */

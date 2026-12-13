@@ -89,9 +89,20 @@
 #include "rgw_s3vector_background.h"
 #endif
 
+#include "salad/attachment/sal/rgw_attachment.h"
+#ifdef WITH_RADOSGW_RADOS
+#include "salad/attachment/fdb_metadata_runtime.h"
+#include "salad/include/operation/catalog_binding_cache.h"
+#endif
+
 #ifdef HAVE_SYS_PRCTL_H
 #include <sys/prctl.h>
 #endif
+
+#ifdef WITH_RADOSGW_RADOS
+namespace salad_op = rgw::salad::operation;
+#endif
+namespace salad_api = rgw::salad;
 
 #define dout_subsys ceph_subsys_rgw
 
@@ -142,6 +153,11 @@ rgw::AppMain::AppMain(const DoutPrefixProvider* dpp) : dpp(dpp), context_pool(dp
 
 rgw::AppMain::~AppMain()
 {
+#ifdef WITH_RADOSGW_RADOS
+  if (owns_fdb_runtime && dpp) {
+    salad_api::shutdown_metadata_runtime(*dpp);
+  }
+#endif
   unregister_heap_profiler_hook();
 }
 
@@ -292,7 +308,7 @@ void rgw::AppMain::init_numa()
   }
 } /* init_numa */
 
-int rgw::AppMain::init_storage()
+int rgw::AppMain::init_storage(const bool owns_fdb_process_runtime)
 {
   auto config_store_type = g_conf().get_val<std::string>("rgw_config_store");
   cfgstore = DriverManager::create_config_store(dpp, config_store_type);
@@ -337,7 +353,17 @@ int rgw::AppMain::init_storage()
   auto run_quota = g_conf()->rgw_enable_quota_threads && get_thread_flag("quota");
   auto run_sync = g_conf()->rgw_run_sync_thread && get_thread_flag("sync");
 
+#ifdef WITH_RADOSGW_RADOS
+  owns_fdb_runtime = owns_fdb_process_runtime;
+  if (dpp) {
+    salad_api::initialize_metadata_runtime(*dpp, owns_fdb_process_runtime);
+  }
+#endif
+
   DriverManager::Config cfg = DriverManager::get_config(false, g_ceph_context);
+  cfg.owner_buckets = &env.owner_buckets;
+  cfg.owner_user = &env.owner_user;
+  cfg.native_requests = &env.native_requests;
   env.driver = DriverManager::get_storage(dpp, dpp->get_cct(),
           cfg,
           *context_pool,
@@ -355,6 +381,13 @@ int rgw::AppMain::init_storage()
   if (!env.driver) {
     return -EIO;
   }
+
+#ifdef WITH_RADOSGW_RADOS
+  env.salad_rados = salad_api::native_rados_backend(*env.driver);
+  env.salad_catalog_bindings = std::make_shared<
+    salad_op::catalog_binding_cache>();
+#endif
+
   return 0;
 } /* init_storage */
 
@@ -749,10 +782,11 @@ void rgw::AppMain::init_lua()
 #endif
 
   env.lua.manager = env.driver->get_lua_manager(install_dir);
+  env.native_requests.lua = salad_api::bind_request_lua(env.lua.manager.get());
 #ifdef WITH_RADOSGW_RADOS
   if (driver->get_name() == "rados") { /* Supported for only RadosStore */
     lua_background = std::make_unique<
-      rgw::lua::Background>(dpp->get_cct(), env.lua.manager.get());
+      rgw::lua::Background>(dpp->get_cct(), salad_api::bind_background_lua(env.lua.manager.get()));
     lua_background->start();
     env.lua.background = lua_background.get();
     static_cast<rgw::sal::RadosLuaManager*>(env.lua.manager.get())->watch_reload(dpp);
@@ -817,8 +851,7 @@ void rgw::AppMain::init_s3vector()
 
 void rgw::AppMain::shutdown(std::function<void(void)> finalize_async_signals)
 {
-  // stop the realm reloader. its destructor waits for a reload in progress,
-  // which still uses the pausers
+  // Drain reloads before destroying the pause helpers they still use.
   realm_watcher.reset();
   reloader.reset();
   rgw_pauser.reset();
@@ -861,13 +894,32 @@ void rgw::AppMain::shutdown(std::function<void(void)> finalize_async_signals)
   s3vector_pauser.reset();
 #endif
 
+#ifdef WITH_RADOSGW_RADOS
+  env.salad_catalog_bindings.reset();
+  env.salad_rados.reset();
+#endif
+
   env.driver->shutdown();
   // Do this before closing storage so requests don't try to call into
   // closed storage.
   context_pool->finish();
 
+  env.owner_buckets = nullptr;
+  env.owner_user = nullptr;
+  env.native_requests = {};
+  env.lua.manager.reset();
+  if (lua_background) {
+    lua_background->set_script_source({});
+  }
+
   cfgstore.reset(); // deletes
   DriverManager::close_storage(env.driver);
+
+#ifdef WITH_RADOSGW_RADOS
+  if (owns_fdb_runtime && dpp) {
+    salad_api::shutdown_metadata_runtime(*dpp);
+  }
+#endif
 
   // Fe can't be deleted until nobody's exeucting `io_context::run`
   for (auto& fe : fes) {

@@ -1,8 +1,9 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
 // vim: ts=8 sw=2 sts=2 expandtab ft=cpp
 
-#include <algorithm>
 #include <iterator>
+#include <optional>
+#include <algorithm>
 
 #include <fmt/format.h>
 
@@ -19,10 +20,19 @@
 #include "common/async/blocked_completion.h"
 #include "common/errno.h"
 
+#ifdef WITH_RADOSGW_RADOS
+#include "salad/attachment/rados/rados_catalog_generation.h"
+#include "salad/attachment/rados/rados_metadata_source_change.h"
+#endif
+
 #define dout_subsys ceph_subsys_rgw
 
 using namespace std;
 using rgwrados::shard_io::Result;
+
+#ifdef WITH_RADOSGW_RADOS
+namespace salad_attachment = rgw::salad::attachment;
+#endif
 
 static string dir_oid_prefix = ".dir.";
 
@@ -411,8 +421,8 @@ int RGWSI_BucketIndex_RADOS::cls_bucket_head(const DoutPrefixProvider *dpp,
   return 0;
 }
 
-// init_index() is all-or-nothing so if we fail to initialize all shards,
-// we undo the creation of others. RevertibleWriter provides these semantics
+// Legacy initialization is all-or-nothing: undo any shards created before a
+// sibling failed. RevertibleWriter provides these semantics.
 struct IndexInitWriter : rgwrados::shard_io::RadosRevertibleWriter {
   bool judge_support_logrecord;
 
@@ -438,17 +448,43 @@ struct IndexInitWriter : rgwrados::shard_io::RadosRevertibleWriter {
     op.remove();
   }
   Result on_complete(int, boost::system::error_code ec) override {
-    // ignore EEXIST
-    if (ec && ec != boost::system::errc::file_exists) {
-      return Result::Error;
-    } else {
+    // The legacy path has always treated an existing shard as initialized:
+    if (!ec || ec == boost::system::errc::file_exists) {
       return Result::Success;
     }
+
+    return Result::Error;
   }
   void add_prefix(std::ostream& out) const override {
     out << "init index shards: ";
   }
 };
+
+#ifdef WITH_RADOSGW_RADOS
+// Retain partial success: each shard initializer is replay-safe, while
+// rollback cannot distinguish a newly created shard from a completed replay.
+struct CatalogIndexInitWriter : rgwrados::shard_io::RadosWriter {
+  uint64_t active_generation;
+
+  CatalogIndexInitWriter(const DoutPrefixProvider& dpp,
+                         boost::asio::any_io_executor executor,
+                         librados::IoCtx& io,
+                         const uint64_t active_generation)
+    : RadosWriter(dpp, std::move(executor), io),
+      active_generation(active_generation)
+  {}
+
+  void prepare_write(int, librados::ObjectWriteOperation& op) override
+  {
+    cls_rgw_bucket_init_index_with_generation(op, active_generation);
+  }
+
+  void add_prefix(std::ostream& out) const override
+  {
+    out << "initialize catalog-bound index shards: ";
+  }
+};
+#endif
 
 int RGWSI_BucketIndex_RADOS::init_index(const DoutPrefixProvider *dpp,
                                         optional_yield y,
@@ -459,6 +495,19 @@ int RGWSI_BucketIndex_RADOS::init_index(const DoutPrefixProvider *dpp,
   if (idx_layout.layout.type != rgw::BucketIndexType::Normal) {
     return 0;
   }
+
+  std::optional<uint64_t> catalog_generation;
+#ifdef WITH_RADOSGW_RADOS
+  const auto observed_generation =
+    salad_attachment::rados_catalog_generation_for_bucket(
+      *dpp, y, *rados, *svc.zone, bucket_info);
+
+  if (!observed_generation) {
+    return observed_generation.error();
+  }
+
+  catalog_generation = *observed_generation;
+#endif
 
   librados::IoCtx index_pool;
 
@@ -479,28 +528,88 @@ int RGWSI_BucketIndex_RADOS::init_index(const DoutPrefixProvider *dpp,
     // run on the coroutine's executor and suspend until completion
     auto yield = y.get_yield_context();
     auto ex = yield.get_executor();
-    auto writer = IndexInitWriter{*dpp, ex, index_pool, judge_support_logrecord};
 
-    rgwrados::shard_io::async_writes(writer, bucket_objs, max_aio, yield[ec]);
+    if (catalog_generation) {
+#ifdef WITH_RADOSGW_RADOS
+      auto writer = CatalogIndexInitWriter {
+        *dpp, ex, index_pool, *catalog_generation
+      };
+      rgwrados::shard_io::async_writes(
+        writer, bucket_objs, max_aio, yield[ec]);
+#endif
+    }
+
+    if (!catalog_generation) {
+      auto writer = IndexInitWriter {
+        *dpp, ex, index_pool, judge_support_logrecord
+      };
+
+      rgwrados::shard_io::async_writes(
+        writer, bucket_objs, max_aio, yield[ec]);
+    }
   } else {
     // run a strand on the system executor and block on a condition variable
     auto ex = boost::asio::make_strand(boost::asio::system_executor{});
-    auto writer = IndexInitWriter{*dpp, ex, index_pool, judge_support_logrecord};
 
     maybe_warn_about_blocking(dpp);
-    rgwrados::shard_io::async_writes(writer, bucket_objs, max_aio,
-                                     ceph::async::use_blocked[ec]);
+
+    if (catalog_generation) {
+#ifdef WITH_RADOSGW_RADOS
+      auto writer = CatalogIndexInitWriter {
+        *dpp, ex, index_pool, *catalog_generation
+      };
+      rgwrados::shard_io::async_writes(
+        writer, bucket_objs, max_aio, ceph::async::use_blocked[ec]);
+#endif
+    }
+
+    if (!catalog_generation) {
+      auto writer = IndexInitWriter {
+        *dpp, ex, index_pool, judge_support_logrecord
+      };
+      rgwrados::shard_io::async_writes(
+        writer, bucket_objs, max_aio, ceph::async::use_blocked[ec]);
+    }
   }
-  return ceph::from_error_code(ec);
+
+  const auto status = ceph::from_error_code(ec);
+  if (status < 0) {
+    return status;
+  }
+
+#ifdef WITH_RADOSGW_RADOS
+  return salad_attachment::complete_current_metadata_source_write(
+    *cct, *dpp, *rados, *svc.zone, bucket_info, y);
+#else
+  return status;
+#endif
 }
 
 struct IndexCleanWriter : rgwrados::shard_io::RadosWriter {
+  bool protect_metadata;
+  std::optional<uint64_t> catalog_generation;
+
   IndexCleanWriter(const DoutPrefixProvider& dpp,
                    boost::asio::any_io_executor ex,
-                   librados::IoCtx& ioctx)
-    : RadosWriter(dpp, std::move(ex), ioctx)
+                   librados::IoCtx& ioctx,
+                   const bool protect_metadata,
+                   std::optional<uint64_t> catalog_generation)
+    : RadosWriter(dpp, std::move(ex), ioctx),
+      protect_metadata(protect_metadata),
+      catalog_generation(catalog_generation)
   {}
+
   void prepare_write(int shard, librados::ObjectWriteOperation& op) override {
+    cls_rgw_bucket_salad_catalog_guard(op, catalog_generation);
+
+#ifdef WITH_RADOSGW_RADOS
+    if (protect_metadata) {
+      cls_rgw_bucket_salad_source_retire(op);
+
+      return;
+    }
+#endif
+
     op.remove();
   }
   Result on_complete(int, boost::system::error_code ec) override {
@@ -525,6 +634,19 @@ int RGWSI_BucketIndex_RADOS::clean_index(const DoutPrefixProvider *dpp,
     return 0;
   }
 
+  std::optional<uint64_t> catalog_generation;
+#ifdef WITH_RADOSGW_RADOS
+  const auto observed_generation =
+    salad_attachment::rados_catalog_generation_for_bucket(
+      *dpp, y, *rados, *svc.zone, bucket_info);
+
+  if (!observed_generation) {
+    return observed_generation.error();
+  }
+
+  catalog_generation = *observed_generation;
+#endif
+
   librados::IoCtx index_pool;
 
   std::string dir_oid = dir_oid_prefix;
@@ -540,18 +662,28 @@ int RGWSI_BucketIndex_RADOS::clean_index(const DoutPrefixProvider *dpp,
                            idx_layout.gen, &bucket_objs);
 
   const size_t max_aio = cct->_conf->rgw_bucket_index_max_aio;
+#ifdef WITH_RADOSGW_RADOS
+  const auto protect_metadata =
+    cct->_conf.get_val<bool>("rgw_salad_metadata_journal");
+#else
+  constexpr auto protect_metadata = false;
+#endif
   boost::system::error_code ec;
   if (y) {
     // run on the coroutine's executor and suspend until completion
     auto yield = y.get_yield_context();
     auto ex = yield.get_executor();
-    auto writer = IndexCleanWriter{*dpp, ex, index_pool};
+    auto writer = IndexCleanWriter {
+      *dpp, ex, index_pool, protect_metadata, catalog_generation
+    };
 
     rgwrados::shard_io::async_writes(writer, bucket_objs, max_aio, yield[ec]);
   } else {
     // run a strand on the system executor and block on a condition variable
     auto ex = boost::asio::make_strand(boost::asio::system_executor{});
-    auto writer = IndexCleanWriter{*dpp, ex, index_pool};
+    auto writer = IndexCleanWriter {
+      *dpp, ex, index_pool, protect_metadata, catalog_generation
+    };
 
     maybe_warn_about_blocking(dpp);
     rgwrados::shard_io::async_writes(writer, bucket_objs, max_aio,
@@ -885,11 +1017,25 @@ int RGWSI_BucketIndex_RADOS::check_index(const DoutPrefixProvider *dpp, optional
 }
 
 struct RebuildWriter : rgwrados::shard_io::RadosWriter {
-  using RadosWriter::RadosWriter;
-  void prepare_write(int, librados::ObjectWriteOperation& op) override {
+  std::optional<uint64_t> catalog_generation;
+
+  RebuildWriter(const DoutPrefixProvider& dpp,
+                boost::asio::any_io_executor ex,
+                librados::IoCtx& ioctx,
+                std::optional<uint64_t> catalog_generation)
+    : RadosWriter(dpp, std::move(ex), ioctx),
+      catalog_generation(catalog_generation)
+  {}
+
+  void prepare_write(int, librados::ObjectWriteOperation& op) override
+  {
+    cls_rgw_bucket_salad_catalog_guard(op, catalog_generation);
+
     cls_rgw_bucket_rebuild_index(op);
   }
-  void add_prefix(std::ostream& out) const override {
+
+  void add_prefix(std::ostream& out) const override
+  {
     out << "rebuild index shards: ";
   }
 };
@@ -898,6 +1044,19 @@ int RGWSI_BucketIndex_RADOS::rebuild_index(const DoutPrefixProvider *dpp,
                                            optional_yield y,
                                            const RGWBucketInfo& bucket_info)
 {
+  std::optional<uint64_t> catalog_generation;
+#ifdef WITH_RADOSGW_RADOS
+  const auto observed_generation =
+    salad_attachment::rados_catalog_generation_for_bucket(
+      *dpp, y, *rados, *svc.zone, bucket_info);
+
+  if (!observed_generation) {
+    return observed_generation.error();
+  }
+
+  catalog_generation = *observed_generation;
+#endif
+
   librados::IoCtx index_pool;
   map<int, string> bucket_objs;
 
@@ -912,13 +1071,17 @@ int RGWSI_BucketIndex_RADOS::rebuild_index(const DoutPrefixProvider *dpp,
     // run on the coroutine's executor and suspend until completion
     auto yield = y.get_yield_context();
     auto ex = yield.get_executor();
-    auto writer = RebuildWriter{*dpp, ex, index_pool};
+    auto writer = RebuildWriter {
+      *dpp, ex, index_pool, catalog_generation
+    };
 
     rgwrados::shard_io::async_writes(writer, bucket_objs, max_aio, yield[ec]);
   } else {
     // run a strand on the system executor and block on a condition variable
     auto ex = boost::asio::make_strand(boost::asio::system_executor{});
-    auto writer = RebuildWriter{*dpp, ex, index_pool};
+    auto writer = RebuildWriter {
+      *dpp, ex, index_pool, catalog_generation
+    };
 
     maybe_warn_about_blocking(dpp);
     rgwrados::shard_io::async_writes(writer, bucket_objs, max_aio,
@@ -934,6 +1097,7 @@ struct ListReader : rgwrados::shard_io::RadosReader {
   uint32_t num_entries;
   bool list_versions;
   std::map<int, rgw_cls_list_ret>& results;
+  std::optional<uint64_t> salad_catalog_generation;
 
   ListReader(const DoutPrefixProvider& dpp,
              boost::asio::any_io_executor ex,
@@ -942,11 +1106,13 @@ struct ListReader : rgwrados::shard_io::RadosReader {
              const std::string& prefix,
              const std::string& delimiter,
              uint32_t num_entries, bool list_versions,
-             std::map<int, rgw_cls_list_ret>& results)
+             std::map<int, rgw_cls_list_ret>& results,
+             std::optional<uint64_t> salad_catalog_generation)
     : RadosReader(dpp, std::move(ex), ioctx),
       start_obj(start_obj), prefix(prefix), delimiter(delimiter),
       num_entries(num_entries), list_versions(list_versions),
-      results(results)
+      results(results),
+      salad_catalog_generation(salad_catalog_generation)
   {}
   void prepare_read(int shard, librados::ObjectReadOperation& op) override {
     // set the marker depending on whether we've already queried this
@@ -958,7 +1124,7 @@ struct ListReader : rgwrados::shard_io::RadosReader {
     const cls_rgw_obj_key& marker =
         result.marker.empty() ? start_obj : result.marker;
     cls_rgw_bucket_list_op(op, marker, prefix, delimiter,
-                           num_entries, list_versions, &result);
+                           num_entries, list_versions, &result, salad_catalog_generation);
   }
   Result on_complete(int, boost::system::error_code ec) override {
     if (ec.value() == -RGWBIAdvanceAndRetryError) {
@@ -981,7 +1147,8 @@ int RGWSI_BucketIndex_RADOS::list_objects(const DoutPrefixProvider* dpp, optiona
                                           const std::string& prefix,
                                           const std::string& delimiter,
                                           uint32_t num_entries, bool list_versions,
-                                          std::map<int, rgw_cls_list_ret>& results)
+                                          std::map<int, rgw_cls_list_ret>& results,
+                                          const std::optional<uint64_t> salad_catalog_generation)
 {
   const size_t max_aio = cct->_conf->rgw_bucket_index_max_aio;
   boost::system::error_code ec;
@@ -990,14 +1157,16 @@ int RGWSI_BucketIndex_RADOS::list_objects(const DoutPrefixProvider* dpp, optiona
     auto yield = y.get_yield_context();
     auto ex = yield.get_executor();
     auto reader = ListReader{*dpp, ex, index_pool, start_obj, prefix, delimiter,
-                             num_entries, list_versions, results};
+                             num_entries, list_versions, results,
+                             salad_catalog_generation};
 
     rgwrados::shard_io::async_reads(reader, bucket_objs, max_aio, yield[ec]);
   } else {
     // run a strand on the system executor and block on a condition variable
     auto ex = boost::asio::make_strand(boost::asio::system_executor{});
     auto reader = ListReader{*dpp, ex, index_pool, start_obj, prefix, delimiter,
-                             num_entries, list_versions, results};
+                             num_entries, list_versions, results,
+                             salad_catalog_generation};
 
     maybe_warn_about_blocking(dpp);
     rgwrados::shard_io::async_reads(reader, bucket_objs, max_aio,

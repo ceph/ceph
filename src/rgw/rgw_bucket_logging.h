@@ -17,6 +17,8 @@ class XMLObj;
 namespace ceph { class Formatter; }
 class DoutPrefixProvider;
 struct req_state;
+struct rgw_obj_key;
+struct RGWBucketInfo;
 struct RGWObjVersionTracker;
 class RGWOp;
 
@@ -201,7 +203,7 @@ int rollover_logging_object(const configuration& conf,
     std::string& obj_name,
     const DoutPrefixProvider *dpp,
     const std::string& region,
-    rgw::sal::Bucket* source_bucket,
+    const RGWBucketInfo& source_bucket,
     optional_yield y,
     bool must_commit,
     RGWObjVersionTracker* objv_tracker,
@@ -229,6 +231,34 @@ int log_record(rgw::sal::Driver* driver,
     bool async_completion,
     bool log_source_bucket,
     bool bucket_deleted);
+
+// Request-state variant with an explicit native object identity:
+int log_record(rgw::sal::Driver *driver,
+    LoggingType type,
+    const rgw_obj_key& object,
+    req_state *s,
+    const std::string& op_name,
+    const std::string& etag,
+    size_t size,
+    const DoutPrefixProvider *dpp,
+    optional_yield y,
+    bool async_completion,
+    bool log_source_bucket,
+    bool bucket_deleted);
+
+// Request-state variant with explicit bucket values and native object identity:
+int log_record(rgw::sal::Driver *driver,
+    LoggingType type,
+    const RGWBucketInfo& bucket_info,
+    const rgw::sal::Attrs& bucket_attrs,
+    const rgw_obj_key& object,
+    req_state *s,
+    const std::string& op_name,
+    const std::string& etag,
+    size_t size,
+    const DoutPrefixProvider *dpp,
+    optional_yield y,
+    bool async_completion);
 
 // no-req_state variant of the log_record(LoggingType, ..., req_state*) overload above
 int log_record(rgw::sal::Driver* driver,
@@ -322,4 +352,3 @@ int get_target_and_conf_from_source(
     optional_yield y);
 
 } // namespace rgw::bucketlogging
-

@@ -4,8 +4,10 @@
 #pragma once
 
 #include <vector>
-#include <initializer_list>
+#include <cstdint>
+#include <optional>
 #include <functional>
+#include <initializer_list>
 #include <iterator>
 #include <algorithm>
 
@@ -22,6 +24,8 @@
 #include "rgw_common.h"
 #include "common/fault_injector.h"
 
+
+namespace rgw::multipart { enum struct metadata_index_mode : std::uint8_t; }
 
 class RGWReshard;
 
@@ -97,7 +101,9 @@ class RGWBucketReshard {
 
   int do_reshard(const rgw::bucket_index_layout_generation& current,
                  const rgw::bucket_index_layout_generation& target,
+                 std::optional<uint64_t> catalog_generation,
                  int max_entries, bool support_logrecord,
+                 rgw::multipart::metadata_index_mode multipart_mode,
                  bool verbose,
                  std::ostream *os,
 		 Formatter *formatter,

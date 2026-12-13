@@ -131,6 +131,7 @@ constexpr auto SECOND_UPVAL   = 2;
 constexpr auto THIRD_UPVAL    = 3;
 constexpr auto FOURTH_UPVAL   = 4;
 constexpr auto FIFTH_UPVAL    = 5;
+constexpr auto SIXTH_UPVAL    = 6;
 
 constexpr auto NO_RETURNVAL    = 0;
 constexpr auto ONE_RETURNVAL    = 1;

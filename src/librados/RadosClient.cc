@@ -189,9 +189,7 @@ int librados::RadosClient::get_fsid(std::string *s)
   if (!s)
     return -EINVAL;
   std::lock_guard l(lock);
-  ostringstream oss;
-  oss << monclient.get_fsid();
-  *s = oss.str();
+  *s = monclient.get_fsid().to_string();
   return 0;
 }
 

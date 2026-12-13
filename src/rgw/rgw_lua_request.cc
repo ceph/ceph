@@ -1,3 +1,5 @@
+#include "rgw_lua_request.h"
+
 #include <array>
 #include <sstream>
 #include <utility>
@@ -8,6 +10,7 @@
 #include "services/svc_zone.h"
 #include "rgw_lua_utils.h"
 #include "rgw_lua.h"
+#include "rgw_auth.h"
 #include "rgw_common.h"
 #include "rgw_log.h"
 #include "rgw_op.h"
@@ -16,6 +19,7 @@
 #include "rgw_acl.h"
 #include "rgw_lua_background.h"
 #include "rgw_perf_counters.h"
+#include "include/scope_guard.h"
 
 #define dout_subsys ceph_subsys_rgw
 
@@ -295,11 +299,11 @@ struct BucketTagsTable : public EmptyMetaTable {
 struct BucketMetaTable : public EmptyMetaTable {
   static int IndexClosure(lua_State* L) {
     const auto s = reinterpret_cast<req_state*>(lua_touserdata(L, lua_upvalueindex(SECOND_UPVAL)));
-    const auto bucket = s->bucket.get();
+    auto *bucket = s->get_bucket_info();
 
     const auto index = lua_checkstring_view(L, 2);
 
-    if (rgw::sal::Bucket::empty(bucket)) {
+    if (!bucket) {
       if (boost::iequals(index, "Name")) {
         pushstring(L, s->init_state.url_bucket);
         return ONE_RETURNVAL;
@@ -310,31 +314,31 @@ struct BucketMetaTable : public EmptyMetaTable {
 
     static constexpr std::array fields {
       lua_callback("Tenant", [](lua_field_context ctx, req_state& s) {
-        pushstring(ctx.L, s.bucket->get_tenant());
+        pushstring(ctx.L, s.get_bucket_info()->bucket.tenant);
         return ONE_RETURNVAL;
       }),
       lua_callback("Name", [](lua_field_context ctx, req_state& s) {
-        pushstring(ctx.L, s.bucket->get_name());
+        pushstring(ctx.L, s.get_bucket_info()->bucket.name);
         return ONE_RETURNVAL;
       }),
       lua_callback("Marker", [](lua_field_context ctx, req_state& s) {
-        pushstring(ctx.L, s.bucket->get_marker());
+        pushstring(ctx.L, s.get_bucket_info()->bucket.marker);
         return ONE_RETURNVAL;
       }),
       lua_callback("Id", [](lua_field_context ctx, req_state& s) {
-        pushstring(ctx.L, s.bucket->get_bucket_id());
+        pushstring(ctx.L, s.get_bucket_info()->bucket.bucket_id);
         return ONE_RETURNVAL;
       }),
       lua_callback("ZoneGroupId", [](lua_field_context ctx, req_state& s) {
-        pushstring(ctx.L, s.bucket->get_info().zonegroup);
+        pushstring(ctx.L, (*s.get_bucket_info()).zonegroup);
         return ONE_RETURNVAL;
       }),
       lua_callback("CreationTime", [](lua_field_context ctx, req_state& s) {
-        pushtime(ctx.L, s.bucket->get_creation_time());
+        pushtime(ctx.L, s.get_bucket_info()->creation_time);
         return ONE_RETURNVAL;
       }),
       lua_callback("MTime", [](lua_field_context ctx, req_state& s) {
-        pushtime(ctx.L, s.bucket->get_modification_time());
+        pushtime(ctx.L, s.bucket_mtime);
         return ONE_RETURNVAL;
       }),
       lua_callback("Tags", [](lua_field_context ctx, req_state& s) {
@@ -348,16 +352,16 @@ struct BucketMetaTable : public EmptyMetaTable {
       }),
       lua_callback("Quota", [](lua_field_context ctx, req_state& s) {
         create_metatable<QuotaMetaTable>(
-          ctx.L, ctx.table_name, ctx.field_name, false, &(s.bucket->get_info().quota));
+          ctx.L, ctx.table_name, ctx.field_name, false, &((*s.get_bucket_info()).quota));
         return ONE_RETURNVAL;
       }),
       lua_callback("PlacementRule", [](lua_field_context ctx, req_state& s) {
         create_metatable<PlacementRuleMetaTable>(ctx.L, ctx.table_name, ctx.field_name, false,
-                                                 &(s.bucket->get_info().placement_rule));
+                                                 &((*s.get_bucket_info()).placement_rule));
         return ONE_RETURNVAL;
       }),
       lua_callback("User", [](lua_field_context ctx, req_state& s) {
-        if (const auto u = std::get_if<rgw_user>(&s.bucket->get_owner()); u) {
+        if (const auto u = std::get_if<rgw_user>(&s.get_bucket_info()->owner); u) {
           create_metatable<UserMetaTable>(
             ctx.L, ctx.table_name, ctx.field_name, false, const_cast<rgw_user*>(u));
           return ONE_RETURNVAL;
@@ -366,7 +370,7 @@ struct BucketMetaTable : public EmptyMetaTable {
         return return_nil(ctx.L);
       }),
       lua_callback("Account", [](lua_field_context ctx, req_state& s) {
-        if (const auto a = std::get_if<rgw_account_id>(&s.bucket->get_owner()); a) {
+        if (const auto a = std::get_if<rgw_account_id>(&s.get_bucket_info()->owner); a) {
           pushstring(ctx.L, *a);
           return ONE_RETURNVAL;
         }
@@ -381,11 +385,11 @@ struct BucketMetaTable : public EmptyMetaTable {
   static int NewIndexClosure(lua_State* L) {
     const auto name = table_name_upvalue(L);
     const auto s = reinterpret_cast<req_state*>(lua_touserdata(L, lua_upvalueindex(SECOND_UPVAL)));
-    const auto bucket = s->bucket.get();
+    auto *bucket = s->get_bucket_info();
 
     const auto index = lua_checkstring_view(L, 2);
 
-    if (rgw::sal::Bucket::empty(bucket)) {
+    if (!bucket) {
       if (boost::iequals(index, "Name")) {
         s->init_state.url_bucket = luaL_checkstring(L, 3);
         return NO_RETURNVAL;
@@ -396,7 +400,7 @@ struct BucketMetaTable : public EmptyMetaTable {
   }
 };
 
-struct ObjectMetaTable : public EmptyMetaTable {
+struct SalObjectMetaTable : public EmptyMetaTable {
   using Type = rgw::sal::Object;
 
   static int IndexClosure(lua_State* L) {
@@ -426,6 +430,106 @@ struct ObjectMetaTable : public EmptyMetaTable {
     };
 
     return lua_dispatch_fields(L, *obj, fields);
+  }
+};
+
+// Present one request-object view before and after native object resolution:
+struct request_object_accessor final {
+  const rgw_obj_key& requested;
+  const std::optional<rgw_resolved_object>& resolved;
+  const std::unique_ptr<rgw::sal::Object>& object;
+  const rgw_resolved_object* override = nullptr;
+
+  const rgw_obj_key& key() const noexcept
+  {
+    if (override) {
+      return override->key;
+    }
+    if (resolved) {
+      return resolved->key;
+    }
+
+    if (object) {
+      return object->get_key();
+    }
+
+    return requested;
+  }
+
+  uint64_t size() const noexcept
+  {
+    if (override) {
+      return override->size;
+    }
+    if (resolved) {
+      return resolved->size;
+    }
+
+    return object ? object->get_size() : 0;
+  }
+
+  ceph::real_time mtime() const noexcept
+  {
+    if (override) {
+      return override->mtime;
+    }
+    if (resolved) {
+      return resolved->mtime;
+    }
+
+    return object ? object->get_mtime() : ceph::real_time {};
+  }
+};
+
+template <bool Source = false>
+struct ObjectMetaTable : public EmptyMetaTable {
+  static int IndexClosure(lua_State *L) {
+    const auto request = reinterpret_cast<const req_state *>(
+      lua_touserdata(L, lua_upvalueindex(SECOND_UPVAL)));
+    const auto native_object = reinterpret_cast<const rgw_resolved_object*>(
+      lua_touserdata(L, lua_upvalueindex(THIRD_UPVAL)));
+    const auto object = [request, native_object] {
+      if constexpr (Source) {
+        return request_object_accessor {
+          request->src_object_key, request->resolved_source_object,
+          request->src_object
+        };
+      } else {
+        return request_object_accessor {
+          request->object_key, request->resolved_object, request->object, native_object
+        };
+      }
+    }();
+
+    static constexpr std::array fields {
+      lua_callback("Name", [](lua_field_context ctx,
+                              const request_object_accessor& object) {
+        pushstring(ctx.L, object.key().name);
+        return ONE_RETURNVAL;
+      }),
+      lua_callback("Instance", [](lua_field_context ctx,
+                                  const request_object_accessor& object) {
+        pushstring(ctx.L, object.key().instance);
+        return ONE_RETURNVAL;
+      }),
+      lua_callback("Id", [](lua_field_context ctx,
+                            const request_object_accessor& object) {
+        pushstring(ctx.L, object.key().get_oid());
+        return ONE_RETURNVAL;
+      }),
+      lua_callback("Size", [](lua_field_context ctx,
+                              const request_object_accessor& object) {
+        lua_pushinteger(ctx.L, object.size());
+        return ONE_RETURNVAL;
+      }),
+      lua_callback("MTime", [](lua_field_context ctx,
+                               const request_object_accessor& object) {
+        pushtime(ctx.L, object.mtime());
+        return ONE_RETURNVAL;
+      })
+    };
+
+    return lua_dispatch_fields(L, object, fields);
   }
 };
 
@@ -638,7 +742,12 @@ struct CopyFromMetaTable : public EmptyMetaTable {
       lua_mutable_member<&req_state::src_tenant_name>("Tenant"),
       lua_mutable_member<&req_state::src_bucket_name>("Bucket"),
       lua_callback("Object", [](lua_field_context ctx, req_state& s) {
-        create_metatable<ObjectMetaTable>(ctx.L, ctx.table_name, ctx.field_name, false, s.src_object);
+        if (!s.resolved_source_object && !s.src_object &&
+            s.src_object_key.empty()) {
+          return return_nil(ctx.L);
+        }
+        create_metatable<ObjectMetaTable<true>>(
+          ctx.L, ctx.table_name, ctx.field_name, false, &s);
         return ONE_RETURNVAL;
       }),
     };
@@ -663,16 +772,22 @@ struct ZoneGroupMetaTable : public EmptyMetaTable {
 struct request_lua_context {
   req_state& s;
   const char *op_name;
+  const rgw_user *user;
   rgw::sal::Object *multi_delete_obj;
+  const rgw_resolved_object *native_object;
 };
 
 struct RequestMetaTable : public EmptyMetaTable {
   static int IndexClosure(lua_State* L) {
     const auto s = reinterpret_cast<req_state*>(lua_touserdata(L, lua_upvalueindex(SECOND_UPVAL)));
     const auto op_name = reinterpret_cast<const char*>(lua_touserdata(L, lua_upvalueindex(THIRD_UPVAL)));
-    const auto multi_delete_obj = reinterpret_cast<rgw::sal::Object*>(
+    const auto user = reinterpret_cast<const rgw_user*>(
       lua_touserdata(L, lua_upvalueindex(FOURTH_UPVAL)));
-    request_lua_context ctx {*s, op_name, multi_delete_obj};
+    const auto multi_delete_obj = reinterpret_cast<rgw::sal::Object*>(
+      lua_touserdata(L, lua_upvalueindex(FIFTH_UPVAL)));
+    const auto native_object = reinterpret_cast<const rgw_resolved_object*>(
+      lua_touserdata(L, lua_upvalueindex(SIXTH_UPVAL)));
+    request_lua_context ctx {*s, op_name, user, multi_delete_obj, native_object};
 
     static constexpr std::array fields {
       lua_callback("RGWOp", [](lua_field_context field, request_lua_context& ctx) {
@@ -709,9 +824,18 @@ struct RequestMetaTable : public EmptyMetaTable {
         return ONE_RETURNVAL;
       }),
       lua_callback("Object", [](lua_field_context field, request_lua_context& ctx) {
-        create_metatable<ObjectMetaTable>(
-          field.L, field.table_name, field.field_name, false,
-          ctx.multi_delete_obj ? ctx.multi_delete_obj : ctx.s.object.get());
+        if (ctx.multi_delete_obj) {
+          create_metatable<SalObjectMetaTable>(
+              field.L, field.table_name, field.field_name, false, ctx.multi_delete_obj);
+          return ONE_RETURNVAL;
+        }
+        if (!ctx.native_object && !ctx.s.resolved_object && !ctx.s.object && ctx.s.object_key.empty()) {
+          return return_nil(field.L);
+        }
+
+        create_metatable<ObjectMetaTable<>>(
+          field.L, field.table_name, field.field_name, false, &ctx.s,
+          const_cast<rgw_resolved_object*>(ctx.native_object));
         return ONE_RETURNVAL;
       }),
       lua_callback("CopyFrom", [](lua_field_context field, request_lua_context& ctx) {
@@ -792,12 +916,12 @@ struct RequestMetaTable : public EmptyMetaTable {
         return ONE_RETURNVAL;
       }),
       lua_callback("User", [](lua_field_context field, request_lua_context& ctx) {
-        if (!ctx.s.user) {
+        if (!ctx.user) {
           return return_nil(field.L);
         }
 
         create_metatable<UserMetaTable>(
-          field.L, field.table_name, field.field_name, false, const_cast<rgw_user*>(&(ctx.s.user->get_id())));
+          field.L, field.table_name, field.field_name, false, const_cast<rgw_user*>(ctx.user));
         return ONE_RETURNVAL;
       }),
       lua_callback("Trace", [](lua_field_context field, request_lua_context& ctx) {
@@ -810,13 +934,27 @@ struct RequestMetaTable : public EmptyMetaTable {
   }
 };
 
-void create_top_metatable(lua_State* L, req_state* s, const char* op_name,
-                          const rgw::sal::Object* multi_delete_obj) {
-  static const char* request_table_name = "Request";
-  create_metatable<RequestMetaTable>(L, "", request_table_name, true, s,
-    const_cast<char*>(op_name), const_cast<rgw::sal::Object*>(multi_delete_obj));
-  const auto type = lua_getglobal(L, request_table_name);
+static void create_request_metatable(lua_State* L, req_state* s, const char* op_name,
+    const rgw_user* user, const rgw::sal::Object* object,
+    const rgw_resolved_object* native_object) {
+  create_metatable<RequestMetaTable>(L, "", "Request", true, s,
+    const_cast<char*>(op_name), const_cast<rgw_user*>(user),
+    const_cast<rgw::sal::Object*>(object), const_cast<rgw_resolved_object*>(native_object));
+  const auto type = lua_getglobal(L, "Request");
   ceph_assert(type == LUA_TTABLE);
+}
+
+void create_top_metatable(lua_State* L, req_state* s, const char* op_name,
+    const rgw::sal::Object* object) {
+  const auto *user = s->user ? &s->user->get_id() : nullptr;
+#ifdef WITH_RADOSGW_RADOS
+  if (!user && s->salad_native_bucket && s->auth.identity &&
+      !s->auth.identity->is_anonymous()) {
+    user = &rgw::auth::request_user_id(*s);
+  }
+#endif
+
+  create_request_metatable(L, s, op_name, user, object, nullptr);
 }
 
 int execute(
@@ -826,7 +964,9 @@ int execute(
     RGWOp* op,
     const rgw::lua::LuaCodeType& code,
     int& script_return_code,
-    const rgw::sal::Object* multi_delete_obj)
+    const std::move_only_function<void(lua_State *) const>& configure_path,
+    const rgw_user* user,
+    const rgw::sal::Object* multi_delete_obj, const rgw_resolved_object* native_object)
 {
   lua_state_guard lguard(s->cct->_conf->rgw_lua_max_memory_per_state,
                          s->cct->_conf->rgw_lua_max_runtime_per_state, s);
@@ -840,11 +980,11 @@ int execute(
   int rc = 0;
   try {
     open_standard_libs(L);
-    set_package_path(L, s->penv.lua.manager->luarocks_path());
+    configure_path(L);
 
     create_debug_action(L, s->cct);  
   
-    create_top_metatable(L, s, const_cast<char*>(op_name), multi_delete_obj);
+    create_request_metatable(L, s, op_name, user, multi_delete_obj, native_object);
 
     //Make special error code available to lua scripts
     lua_pushinteger(L, -EPERM);
@@ -880,6 +1020,26 @@ int execute(
   }
 
   return rc;
+}
+
+int execute(RGWREST* rest, OpsLogSink* olog, req_state* s, RGWOp* op,
+    const rgw::lua::LuaCodeType& code, int& script_return_code,
+    const rgw::sal::Object* multi_delete_obj)
+{
+  // A legacy pre-hook has no bucket yet; retained native facts are private
+  // preparation until the SAL permission stage attaches its bucket.
+  std::unique_ptr<RGWBucketInfo> retained;
+  if (!s->bucket) {
+    retained = std::move(s->salad_native_bucket);
+  }
+  auto restore = make_scope_guard([&] {
+    if (retained) {
+      s->salad_native_bucket = std::move(retained);
+    }
+  });
+  return execute(rest, olog, s, op, code, script_return_code,
+    [s](lua_State *L) { set_package_path(L, s->penv.lua.manager->luarocks_path()); },
+    s->user ? &s->user->get_id() : nullptr, multi_delete_obj, nullptr);
 }
 
 int execute(

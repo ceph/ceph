@@ -73,14 +73,11 @@ public:
     return oid;
   }
   bool from_meta(const std::string& meta) {
-    int end_pos = meta.rfind('.'); // search for ".meta"
-    if (end_pos < 0)
+    const auto parsed = ::rgw::multipart::parse_metadata_name(meta);
+    if (!parsed)
       return false;
-    int mid_pos = meta.rfind('.', end_pos - 1); // <key>.<upload_id>
-    if (mid_pos < 0)
-      return false;
-    oid = meta.substr(0, mid_pos);
-    upload_id = meta.substr(mid_pos + 1, end_pos - mid_pos - 1);
+    oid = parsed->key;
+    upload_id = parsed->upload_id;
     init(oid, upload_id, upload_id);
     return true;
   }

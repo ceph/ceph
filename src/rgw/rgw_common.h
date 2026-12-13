@@ -19,6 +19,7 @@
 #include <array>
 #include <cstdint>
 #include <iterator>
+#include <optional>
 #include <ranges>
 #include <string_view>
 #include <unordered_map>
@@ -45,6 +46,7 @@
 #include "rgw_website.h"
 #include "rgw_object_lock.h"
 #include "rgw_object_ownership.h"
+#include "rgw_multipart_types.h"
 #include "rgw_tag.h"
 #include "rgw_op_type.h"
 #include "rgw_sync_policy.h"
@@ -343,7 +345,7 @@ inline constexpr const char* RGW_REST_STS_XMLNS =
 #define ERR_DELETE_CONFLICT      2206
 #define ERR_NO_SUCH_BUCKET_POLICY  2207
 #define ERR_INVALID_LOCATION_CONSTRAINT 2208
-#define ERR_TAG_CONFLICT         2209
+#define ERR_OPERATION_ABORTED         2209
 #define ERR_INVALID_TAG          2210
 #define ERR_ZERO_IN_URL          2211
 #define ERR_MALFORMED_ACL_ERROR  2212
@@ -1092,6 +1094,7 @@ enum RGWBucketFlags {
   BUCKET_OBJ_LOCK_ENABLED = 0X20,
   BUCKET_DELETED = 0X40,
   BUCKET_VECTOR = 0X80,
+  BUCKET_SALAD_CATALOG_ENROLLED = 0X100
 };
 
 class RGWSI_Zone;
@@ -1154,6 +1157,7 @@ struct RGWBucketInfo {
   bool bucket_suspended() const { return (flags & BUCKET_SUSPENDED) != 0; }
   bool bucket_deleted() const { return (flags & BUCKET_DELETED) != 0; }
   bool is_vector() const { return (flags & BUCKET_VECTOR) != 0; }
+  bool salad_catalog_enrolled() const { return (flags & BUCKET_SALAD_CATALOG_ENROLLED) != 0; }
 
   bool has_swift_versioning() const {
     /* A bucket may be versioned through one mechanism only. */
@@ -1175,6 +1179,10 @@ struct RGWBucketInfo {
   }
 
   RGWBucketInfo();
+  RGWBucketInfo(const RGWBucketInfo&) = default;
+  RGWBucketInfo(RGWBucketInfo&&) = default;
+  RGWBucketInfo& operator=(const RGWBucketInfo&) = default;
+  RGWBucketInfo& operator=(RGWBucketInfo&&) = default;
   ~RGWBucketInfo();
 };
 WRITE_CLASS_ENCODER(RGWBucketInfo)
@@ -1309,6 +1317,13 @@ struct req_init_state {
   std::string src_bucket;
 };
 
+// The resolved result of an object request, independent of its storage path:
+struct rgw_resolved_object final {
+  rgw_obj_key key;
+  uint64_t size = 0;
+  ceph::real_time mtime;
+};
+
 #include "rgw_auth.h"
 
 class RGWObjectCtx;
@@ -1351,14 +1366,22 @@ struct req_state : DoutPrefixProvider {
   std::string bucket_tenant;
   std::string bucket_name;
   rgw_obj_key object_key; // requested object name and version id
+  std::optional<rgw_resolved_object> resolved_object;
 
   /* bucket is only created in rgw_build_bucket_policies() and should never be
    * overwritten */
   std::unique_ptr<rgw::sal::Bucket> bucket;
   std::unique_ptr<rgw::sal::Object> object;
+  // Allocate the large native record only for selected SALAD routes:
+  std::unique_ptr<RGWBucketInfo> salad_native_bucket;
+  bool salad_rest_preprocessed = false;
+  bool salad_s3_initialized = false;
+  // Deferred local authentication retains these attrs in its enclosing observation.
+  const std::map<std::string, bufferlist>* salad_account_attrs = nullptr;
   std::string src_tenant_name;
   std::string src_bucket_name;
   rgw_obj_key src_object_key; // requested source object name and version id
+  std::optional<rgw_resolved_object> resolved_source_object;
   std::unique_ptr<rgw::sal::Object> src_object;
   ACLOwner bucket_owner;
   // Resource owner for the authenticated identity, initialized in authorize()
@@ -1477,6 +1500,10 @@ struct req_state : DoutPrefixProvider {
   req_state(CephContext* _cct, const RGWProcessEnv& penv, RGWEnv* e, uint64_t id);
   ~req_state();
 
+  // This non-owning result is valid for the request lifetime. It unifies the
+  // native SALAD record with the existing SAL bucket for common edge code:
+  [[nodiscard]] RGWBucketInfo *get_bucket_info() noexcept;
+  [[nodiscard]] const RGWBucketInfo *get_bucket_info() const noexcept;
 
   void set_user(std::unique_ptr<rgw::sal::User>& u) { user.swap(u); }
   bool is_err() const { return err.is_err(); }
@@ -1513,15 +1540,21 @@ struct RGWBucketEnt {
   }
   RGWBucketEnt(const RGWBucketEnt&) = default;
   RGWBucketEnt(RGWBucketEnt&&) = default;
-  explicit RGWBucketEnt(const rgw_user& u, cls_user_bucket_entry&& e)
-    : bucket(u, std::move(e.bucket)),
+  explicit RGWBucketEnt(std::string_view tenant, cls_user_bucket_entry&& e)
+    : bucket(tenant, std::move(e.bucket)),
       size(e.size),
       size_rounded(e.size_rounded),
       creation_time(e.creation_time),
-      count(e.count) {
+      count(e.count)
+  {
+  }
+  explicit RGWBucketEnt(const rgw_user& u, cls_user_bucket_entry&& e)
+    : RGWBucketEnt(u.tenant, std::move(e))
+  {
   }
 
   RGWBucketEnt& operator=(const RGWBucketEnt&) = default;
+  RGWBucketEnt& operator=(RGWBucketEnt&&) = default;
 
   void convert(cls_user_bucket_entry *b) const {
     bucket.convert(&b->bucket);
@@ -1600,9 +1633,10 @@ struct multipart_upload_info
   RGWObjectLegalHold obj_legal_hold;
   rgw::cksum::Type cksum_type {rgw::cksum::Type::none};
   uint16_t cksum_flags{rgw::cksum::Cksum::FLAG_CKSUM_NONE};
+  std::optional<rgw::multipart::creation_record> creation;
 
   void encode(bufferlist& bl) const {
-    ENCODE_START(4, 1, bl);
+    ENCODE_START(5, 1, bl);
     encode(dest_placement, bl);
     encode(obj_retention_exist, bl);
     encode(obj_legal_hold_exist, bl);
@@ -1611,11 +1645,15 @@ struct multipart_upload_info
     uint16_t ct{uint16_t(cksum_type)};
     encode(ct, bl);
     encode(cksum_flags, bl);
+    encode(creation, bl);
     ENCODE_FINISH(bl);
   }
 
   void decode(bufferlist::const_iterator& bl) {
-    DECODE_START_LEGACY_COMPAT_LEN(4, 1, 1, bl);
+    DECODE_START_LEGACY_COMPAT_LEN(5, 1, 1, bl);
+    cksum_type = rgw::cksum::Type::none;
+    cksum_flags = rgw::cksum::Cksum::FLAG_CKSUM_NONE;
+    creation.reset();
     decode(dest_placement, bl);
     if (struct_v >= 2) {
       decode(obj_retention_exist, bl);
@@ -1625,14 +1663,23 @@ struct multipart_upload_info
       if (struct_v >= 3) {
 	uint16_t ct;
 	decode(ct, bl);
+        if (ct >= std::size(rgw::cksum::Cksum::checksums)) {
+          throw buffer::malformed_input("invalid multipart checksum algorithm");
+        }
 	cksum_type = rgw::cksum::Type(ct);
 	if (struct_v >= 4) {
 	  decode(cksum_flags, bl);
+        } else if (rgw::cksum::Type::none != cksum_type) {
+          // Before checksum-type negotiation, uploads used composite checksums.
+          cksum_flags = rgw::cksum::Cksum::FLAG_COMPOSITE;
 	}
       }
     } else {
       obj_retention_exist = false;
       obj_legal_hold_exist = false;
+    }
+    if (struct_v >= 5) {
+      decode(creation, bl);
     }
     DECODE_FINISH(bl);
   }
@@ -1732,74 +1779,6 @@ extern void rgw_to_iso8601(const real_time& t, char *dest, int buf_size);
 extern void rgw_to_iso8601(const real_time& t, std::string *dest);
 extern std::string rgw_to_asctime(const utime_t& t);
 
-struct perm_state_base {
-  CephContext *cct;
-  const rgw::IAM::Environment& env;
-  rgw::auth::Identity *identity;
-  const RGWBucketInfo bucket_info;
-  rgw::s3::ObjectOwnership bucket_object_ownership;
-  int perm_mask;
-  bool defer_to_bucket_acls;
-  PublicAccessBlockConfiguration public_access_block;
-
-  perm_state_base(CephContext *_cct,
-                  const rgw::IAM::Environment& _env,
-                  rgw::auth::Identity *_identity,
-                  const RGWBucketInfo& _bucket_info,
-                  rgw::s3::ObjectOwnership bucket_object_ownership,
-                  int _perm_mask,
-                  bool _defer_to_bucket_acls,
-                  PublicAccessBlockConfiguration _public_access_block = {}) :
-                                                cct(_cct),
-                                                env(_env),
-                                                identity(_identity),
-                                                bucket_info(_bucket_info),
-                                                bucket_object_ownership(bucket_object_ownership),
-                                                perm_mask(_perm_mask),
-                                                defer_to_bucket_acls(_defer_to_bucket_acls),
-                                                public_access_block(_public_access_block)
-  {}
-
-  virtual ~perm_state_base() {}
-
-  virtual const char *get_referer() const = 0;
-  virtual std::optional<bool> get_request_payer() const = 0; /*
-                                                              * empty state means that request_payer param was not passed in
-                                                              */
-
-};
-
-struct perm_state : public perm_state_base {
-  const char *referer;
-  bool request_payer;
-
-  perm_state(CephContext *_cct,
-             const rgw::IAM::Environment& _env,
-             rgw::auth::Identity *_identity,
-             const RGWBucketInfo& _bucket_info,
-             rgw::s3::ObjectOwnership bucket_object_ownership,
-             int _perm_mask,
-             bool _defer_to_bucket_acls,
-             const char *_referer,
-             bool _request_payer) : perm_state_base(_cct,
-                                                    _env,
-                                                    _identity,
-                                                    _bucket_info,
-                                                    bucket_object_ownership,
-                                                    _perm_mask,
-                                                    _defer_to_bucket_acls),
-                                    referer(_referer),
-                                    request_payer(_request_payer) {}
-
-  const char *get_referer() const override {
-    return referer;
-  }
-
-  std::optional<bool> get_request_payer() const override {
-    return request_payer;
-  }
-};
-
 /* A Keystone identity whose role tier caps its implicit permissions
  * (a project reader or an implicit-deny role). The identity-type check
  * matters: Swift read-only subusers of local users also carry a reduced
@@ -1819,28 +1798,6 @@ bool is_capped_keystone_identity(uint32_t perm_mask,
 bool verify_owner_permission(const rgw::auth::Identity& identity,
                              uint32_t perm_mask,
                              const rgw_owner& owner, uint32_t perm);
-
-/** Check if the req_state's user has the necessary permissions
- * to do the requested action  */
-bool verify_bucket_permission_no_policy(
-  const DoutPrefixProvider* dpp,
-  const perm_state_base * const s,
-  const RGWAccessControlPolicy& user_acl,
-  const RGWAccessControlPolicy& bucket_acl,
-  const int perm, bool* granted_by_acl = nullptr);
-
-bool verify_user_permission_no_policy(const DoutPrefixProvider* dpp,
-                                      struct perm_state_base * const s,
-                                      const RGWAccessControlPolicy& user_acl,
-                                      const int perm);
-
-bool verify_object_permission_no_policy(const DoutPrefixProvider* dpp,
-                                        struct perm_state_base * const s,
-					const RGWAccessControlPolicy& user_acl,
-					const RGWAccessControlPolicy& bucket_acl,
-					const RGWAccessControlPolicy& object_acl,
-					const int perm,
-                                        bool *granted_by_acl = nullptr);
 
 // determine whether a request is allowed or denied within an account
 rgw::IAM::Effect evaluate_iam_policies(
@@ -1891,18 +1848,6 @@ bool verify_resource_permission(
     const std::vector<rgw::IAM::Policy>& identity_policies,
     const std::vector<rgw::IAM::Policy>& session_policies);
 
-bool verify_bucket_permission(const DoutPrefixProvider* dpp,
-                              const perm_state_base * const s,
-                              const rgw::ARN& arn,
-                              bool account_root,
-                              const RGWAccessControlPolicy& user_acl,
-                              const RGWAccessControlPolicy& bucket_acl,
-			      const boost::optional<rgw::IAM::Policy>& bucket_policy,
-                              const std::vector<rgw::IAM::Policy>& identity_policies,
-                              const std::vector<rgw::IAM::Policy>& session_policies,
-                              const uint64_t op,
-                              bool cross_account,
-                              bool *granted_by_acl = nullptr);
 bool verify_bucket_permission(
   const DoutPrefixProvider* dpp,
   req_state * const s,
@@ -1937,6 +1882,9 @@ extern bool verify_object_permission(
   const std::vector<rgw::IAM::Policy>& identity_policies,
   const std::vector<rgw::IAM::Policy>& session_policies,
   const uint64_t op);
+extern bool verify_object_permission(const DoutPrefixProvider *dpp,
+                                     req_state *s, const rgw_obj_key& key,
+                                     uint64_t op);
 extern bool verify_object_permission(const DoutPrefixProvider* dpp, req_state *s, uint64_t op);
 extern bool verify_object_permission_no_policy(const DoutPrefixProvider* dpp, req_state *s,
 					       int perm);

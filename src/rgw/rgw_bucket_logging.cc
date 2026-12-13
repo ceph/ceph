@@ -4,6 +4,8 @@
 #include <time.h>
 #include <random>
 #include <fmt/chrono.h>
+#include <optional>
+#include <functional>
 #include "common/ceph_time.h"
 #include "rgw_bucket_logging.h"
 #include "rgw_bucket_logging_types.h"
@@ -11,6 +13,7 @@
 #include "rgw_sal.h"
 #include "rgw_op.h"
 #include "rgw_auth_s3.h"
+#include "salad/implementation/request_admission.h"
 #include <boost/lexical_cast.hpp>
 
 #define dout_subsys ceph_subsys_rgw
@@ -241,11 +244,12 @@ ceph::coarse_real_time time_from_name(const std::string& obj_name, const DoutPre
   return extracted_time;
 }
 
-std::string full_bucket_name(const rgw::sal::Bucket* bucket) {
-  if (bucket->get_tenant().empty()) {
-    return bucket->get_name();
+std::string full_bucket_name(const rgw_bucket& bucket) {
+  if (bucket.tenant.empty()) {
+    return bucket.name;
   }
-  return fmt::format("{}:{}", bucket->get_tenant(), bucket->get_name());
+
+  return fmt::format("{}:{}", bucket.tenant, bucket.name);
 }
 
 int new_logging_object(const configuration& conf,
@@ -253,7 +257,7 @@ int new_logging_object(const configuration& conf,
     std::string& obj_name,
     const DoutPrefixProvider *dpp,
     const std::string& region,
-    rgw::sal::Bucket* source_bucket,
+    const RGWBucketInfo& source_bucket,
     optional_yield y,
     std::optional<std::string> old_name,
     RGWObjVersionTracker* objv_tracker) {
@@ -277,9 +281,9 @@ int new_logging_object(const configuration& conf,
         // [DestinationPrefix][SourceAccountId]/[SourceRegion]/[SourceBucket]/[YYYY]/[MM]/[DD]/[YYYY]-[MM]-[DD]-[hh]-[mm]-[ss]-[UniqueString]
         obj_name = fmt::format("{}{}/{}/{}/{:%Y/%m/%d}/{:%Y-%m-%d-%H-%M-%S}-{}",
           conf.target_prefix,
-          to_string(source_bucket->get_owner()),
+          to_string(source_bucket.owner),
           region,
-          full_bucket_name(source_bucket),
+          full_bucket_name(source_bucket.bucket),
           t,
           t,
           unique);
@@ -349,7 +353,7 @@ int rollover_logging_object(const configuration& conf,
     std::string& obj_name,
     const DoutPrefixProvider *dpp,
     const std::string& region,
-    rgw::sal::Bucket* source_bucket,
+    const RGWBucketInfo& source_bucket,
     optional_yield y,
     bool must_commit,
     RGWObjVersionTracker* objv_tracker,
@@ -412,9 +416,7 @@ int rollover_logging_object(const configuration& conf,
 }
 
 #define dash_if_empty(S) (S).empty() ? "-" : S
-#define dash_if_empty_or_null(P, S) (((P) == nullptr) || (S).empty()) ? "-" : S
 #define dash_if_zero(I) (I) == 0 ? "-" : std::to_string(I)
-#define dash_if_zero_or_null(P, I) (((P) == nullptr) || ((I) == 0)) ? "-" : std::to_string(I)
 
 /* S3 bucket standard log record
  * based on: https://docs.aws.amazon.com/AmazonS3/latest/userguide/LogFormat.html
@@ -456,25 +458,53 @@ S3 bucket short (ceph) log record
   - eTag
 };*/
 
-int log_record(rgw::sal::Driver* driver,
-    const sal::Object* obj,
-    req_state* s,
-    const std::string& op_name,
-    const std::string& etag,
-    size_t size,
-    const configuration& conf,
-    const DoutPrefixProvider *dpp,
-    optional_yield y,
-    bool async_completion,
-    bool log_source_bucket,
-    bool bucket_deleted) {
-  record_input input;
-  input.bucket = s->bucket.get();
-  input.time = s->time;
-  if (obj) {
-    input.version_id = obj->get_instance();
+using explicit_object_key =
+  std::optional<std::reference_wrapper<const rgw_obj_key>>;
+
+static const std::string& request_object_name(
+    const req_state& request,
+    const sal::Object *object,
+    const explicit_object_key target = std::nullopt)
+{
+  if (target) {
+    return target->get().name;
   }
-  input.journal_err_out = &s->err.message;
+
+  if (request.resolved_object &&
+      (!object || object == request.object.get())) {
+    return request.resolved_object->key.name;
+  }
+
+  return object ? object->get_name() : request.object_key.name;
+}
+
+static void populate_request_record(record_input& input,
+    const sal::Object *obj,
+    const explicit_object_key target,
+    req_state *s) {
+  input.time = s->time;
+
+  input.authenticated_account = salad::domain::rgw::retained_account(*s);
+
+  const bool resolved_target = !target &&
+    s->resolved_object && (!obj || obj == s->object.get());
+
+  input.object_name = request_object_name(*s, obj, target);
+  input.version_id = [&]() -> std::string_view {
+    if (target) {
+      return target->get().instance;
+    }
+
+    if (resolved_target) {
+      return s->resolved_object->key.instance;
+    }
+
+    return obj ? std::string_view {obj->get_instance()} : std::string_view {};
+  }();
+
+  // A MultiDelete member has no request-wide error output of its own:
+  input.journal_err_out = target ? nullptr : &s->err.message;
+
   // AWS S3 spec: log the assumed-role ARN for STS-credentialed requests.
   if (s->auth.identity && s->auth.identity->get_identity_type() == TYPE_ROLE) {
     if (auto caller_arn = s->auth.identity->get_caller_identity(); caller_arn) {
@@ -514,11 +544,52 @@ int log_record(rgw::sal::Driver* driver,
   input.granted_by_acl = s->granted_by_acl;
   input.src_object = s->src_object.get();
   input.src_bucket_name = s->src_bucket_name;
+}
+
+static int log_request_record(rgw::sal::Driver *driver,
+    const sal::Object *obj,
+    const explicit_object_key target,
+    req_state *s,
+    const std::string& op_name,
+    const std::string& etag,
+    size_t size,
+    const configuration& conf,
+    const DoutPrefixProvider *dpp,
+    optional_yield y,
+    bool async_completion,
+    bool log_source_bucket,
+    bool bucket_deleted) {
+  const auto *bucket_info = s->get_bucket_info();
+
+  if (!bucket_info) {
+    ldpp_dout(dpp, 1) << "ERROR: only bucket operations are logged in bucket logging" << dendl;
+    return -EINVAL;
+  }
+
+  record_input input {*bucket_info, s->bucket_attrs};
+  populate_request_record(input, obj, target, s);
   return log_record(driver, obj, input, op_name, etag, size, conf,
                     dpp, y, async_completion, log_source_bucket, bucket_deleted);
 }
 
-int log_record(rgw::sal::Driver* driver,
+int log_record(rgw::sal::Driver *driver,
+    const sal::Object *obj,
+    req_state *s,
+    const std::string& op_name,
+    const std::string& etag,
+    size_t size,
+    const configuration& conf,
+    const DoutPrefixProvider *dpp,
+    optional_yield y,
+    bool async_completion,
+    bool log_source_bucket,
+    bool bucket_deleted) {
+  return log_request_record(
+    driver, obj, std::nullopt, s, op_name, etag, size, conf, dpp, y,
+    async_completion, log_source_bucket, bucket_deleted);
+}
+
+int log_record(rgw::sal::Driver *driver,
     const sal::Object* obj,
     const record_input& input,
     const std::string& op_name,
@@ -537,7 +608,7 @@ int log_record(rgw::sal::Driver* driver,
   };
   std::string target_bucket_name;
   std::string target_tenant_name;
-  int ret = rgw_parse_url_bucket(conf.target_bucket, input.bucket->get_tenant(),
+  int ret = rgw_parse_url_bucket(conf.target_bucket, input.bucket_info.bucket.tenant,
                                  target_tenant_name, target_bucket_name);
   if (ret < 0) {
     ldpp_dout(dpp, 1) << "ERROR: failed to parse logging bucket name '" << conf.target_bucket << "', ret = " << ret << dendl;
@@ -558,8 +629,8 @@ int log_record(rgw::sal::Driver* driver,
   std::string err_message;
   if (ret = verify_target_bucket_policy(dpp, target_bucket.get(), target_resource_arn,
                                         dpp->get_cct(),
-                                        rgw::ARN(input.bucket->get_key()).to_string(),
-                                        to_string(input.bucket->get_owner()),
+                                        rgw::ARN(input.bucket_info.bucket).to_string(),
+                                        to_string(input.bucket_info.owner),
                                         &err_message); ret < 0) {
     set_journal_err(err_message);
     return ret;
@@ -572,9 +643,9 @@ int log_record(rgw::sal::Driver* driver,
 
   if (!bucket_deleted) {
     // make sure that the logging source attribute is up-to-date if the src bucket is not being deleted
-    if (ret = update_bucket_logging_sources(dpp, target_bucket, input.bucket->get_key(), true, y); ret < 0) {
+    if (ret = update_bucket_logging_sources(dpp, target_bucket, input.bucket_info.bucket, true, y); ret < 0) {
       ldpp_dout(dpp, 5) << "WARNING: could not update bucket logging source '" <<
-        input.bucket->get_key() << "' in logging bucket '" << target_bucket_id << "' attribute, during record logging. ret = " << ret << dendl;
+        input.bucket_info.bucket << "' in logging bucket '" << target_bucket_id << "' attribute, during record logging. ret = " << ret << dendl;
     }
   }
   const auto region = driver->get_zone()->get_zonegroup().get_api_name();
@@ -586,7 +657,7 @@ int log_record(rgw::sal::Driver* driver,
     if (ceph::coarse_real_time::clock::now() > time_to_commit) {
       ldpp_dout(dpp, 20) << "INFO: logging object '" << obj_name << "' exceeded its time, will be committed to logging bucket '" <<
         target_bucket_id << "'" << dendl;
-      if (ret = rollover_logging_object(conf, target_bucket, obj_name, dpp, region, input.bucket, y, false, &objv_tracker, true, nullptr, &err_message); ret < 0 && ret != -ECANCELED) {
+      if (ret = rollover_logging_object(conf, target_bucket, obj_name, dpp, region, input.bucket_info, y, false, &objv_tracker, true, nullptr, &err_message); ret < 0 && ret != -ECANCELED) {
         set_journal_err(err_message);
         return ret;
       }
@@ -595,7 +666,7 @@ int log_record(rgw::sal::Driver* driver,
     }
   } else if (ret == -ENOENT) {
     // try to create the temporary log object for the first time
-    ret = new_logging_object(conf, target_bucket, obj_name, dpp, region, input.bucket, y, std::nullopt, &objv_tracker);
+    ret = new_logging_object(conf, target_bucket, obj_name, dpp, region, input.bucket_info, y, std::nullopt, &objv_tracker);
     if (ret == 0) {
       ldpp_dout(dpp, 20) << "INFO: first time logging for logging bucket '" << target_bucket_id << "' and prefix '" <<
         conf.target_prefix << "'" << dendl;
@@ -631,8 +702,8 @@ int log_record(rgw::sal::Driver* driver,
     bucket_owner = to_string(input.src_object->get_bucket()->get_owner());
     bucket_name = input.src_bucket_name;
   } else {
-    bucket_owner = to_string(input.bucket->get_owner());
-    bucket_name = full_bucket_name(input.bucket);
+    bucket_owner = to_string(input.bucket_info.owner);
+    bucket_name = full_bucket_name(input.bucket_info.bucket);
   }
 
   switch (conf.logging_type) {
@@ -645,7 +716,7 @@ int log_record(rgw::sal::Driver* driver,
         dash_if_empty(input.user_or_account),
         dash_if_empty(input.trans_id),
         op_name,
-        dash_if_empty_or_null(obj, obj->get_name()),
+        dash_if_empty(input.object_name),
         input.method,
         input.request_uri,
         input.request_params.empty() ? "" : "?",
@@ -674,7 +745,7 @@ int log_record(rgw::sal::Driver* driver,
         dash_if_empty(bucket_name),
         t,
         op_name,
-        dash_if_empty_or_null(obj, obj->get_name()),
+        dash_if_empty(input.object_name),
         dash_if_zero(size),
         dash_if_empty(input.version_id),
         dash_if_empty(etag));
@@ -687,7 +758,8 @@ int log_record(rgw::sal::Driver* driver,
 
   // get quota of the owner of the target bucket
   RGWQuota user_quota;
-  if (ret = get_owner_quota_info(dpp, y, driver, target_bucket->get_owner(), user_quota); ret < 0) {
+  if (ret = get_owner_quota_info(dpp, y, driver, target_bucket->get_owner(), user_quota,
+                                input.authenticated_account); ret < 0) {
     ldpp_dout(dpp, 1) << "ERROR: failed to get quota of owner of logging bucket '" <<
       target_bucket_id << "' failed. ret = " << ret << dendl;
     set_journal_err(fmt::format("Failed to get quota of owner of logging bucket '{}'", target_bucket->get_name()));
@@ -727,7 +799,7 @@ int log_record(rgw::sal::Driver* driver,
   if (ret == -EFBIG) {
     ldpp_dout(dpp, 5) << "WARNING: logging object '" << obj_name << "' is full, will be committed to logging bucket '" <<
       target_bucket->get_key() << "'" << dendl;
-    if (ret = rollover_logging_object(conf, target_bucket, obj_name, dpp, region, input.bucket, y, true, &objv_tracker, true, nullptr, &err_message); ret < 0 && ret != -ECANCELED) {
+    if (ret = rollover_logging_object(conf, target_bucket, obj_name, dpp, region, input.bucket_info, y, true, &objv_tracker, true, nullptr, &err_message); ret < 0 && ret != -ECANCELED) {
       set_journal_err(err_message);
       return ret;
     }
@@ -749,7 +821,7 @@ int log_record(rgw::sal::Driver* driver,
   if (bucket_deleted) {
     // Commit the last log record in case the src bucket is being deleted or it will never be accessible
     if (ret = rollover_logging_object(conf, target_bucket, obj_name, dpp, region,
-                                      input.bucket, y, true, &objv_tracker, false, nullptr, &err_message); ret < 0 && ret != -ECANCELED) {
+                                      input.bucket_info, y, true, &objv_tracker, false, nullptr, &err_message); ret < 0 && ret != -ECANCELED) {
       ldpp_dout(dpp, 5) << "WARNING: could not commit pending logging object of bucket '" <<
         input.src_bucket_name << ", ret = " << ret << dendl;
       return ret;
@@ -763,10 +835,10 @@ std::string object_name_oid(const rgw::sal::Bucket* bucket, const std::string& p
   return fmt::format("logging.{}.bucket.{}/{}", bucket->get_tenant(), bucket->get_bucket_id(), prefix);
 }
 
-int log_record(rgw::sal::Driver* driver,
-    LoggingType type,
-    const sal::Object* obj,
-    req_state* s,
+static int log_request_record(rgw::sal::Driver *driver, LoggingType type,
+    const sal::Object *obj,
+    const explicit_object_key target,
+    req_state *s,
     const std::string& op_name,
     const std::string& etag,
     size_t size,
@@ -775,12 +847,14 @@ int log_record(rgw::sal::Driver* driver,
     bool async_completion,
     bool log_source_bucket,
     bool bucket_deleted) {
-  if (!s->bucket) {
+  const auto *bucket_info = s->get_bucket_info();
+
+  if (!bucket_info) {
     ldpp_dout(dpp, 1) << "ERROR: only bucket operations are logged in bucket logging" << dendl;
     return -EINVAL;
   }
   // check if bucket logging is needed
-  const auto& bucket_attrs = s->bucket->get_attrs();
+  const auto& bucket_attrs = s->bucket_attrs;
   auto iter = bucket_attrs.find(RGW_ATTR_BUCKET_LOGGING);
   if (iter == bucket_attrs.end()) {
     return 0;
@@ -796,14 +870,19 @@ int log_record(rgw::sal::Driver* driver,
     if (configuration.key_filter.has_content()) {
       // No-op (rather than crash) for bucket-level ops with no object: can't
       // tell if a missing key matches the filter.
-      if (!obj || !match(configuration.key_filter, obj->get_name())) {
+      const auto& object_name = request_object_name(*s, obj, target);
+
+      if (object_name.empty() || !match(configuration.key_filter, object_name)) {
         return 0;
       }
     }
-    ldpp_dout(dpp, 20) << "INFO: found matching logging configuration of bucket '" << s->bucket->get_key() <<
+    ldpp_dout(dpp, 20) << "INFO: found matching logging configuration of bucket '" << bucket_info->bucket <<
       "' configuration: " << configuration.to_json_str() << dendl;
-    if (const int ret = log_record(driver, obj, s, op_name, etag, size, configuration, dpp, y, async_completion, log_source_bucket, bucket_deleted); ret < 0) {
-      ldpp_dout(dpp, 1) << "ERROR: failed to perform logging for bucket '" << s->bucket->get_key() <<
+    if (const int ret = log_request_record(
+          driver, obj, target, s, op_name, etag, size, configuration, dpp, y,
+          async_completion, log_source_bucket, bucket_deleted);
+        ret < 0) {
+      ldpp_dout(dpp, 1) << "ERROR: failed to perform logging for bucket '" << bucket_info->bucket <<
         "'. ret=" << ret << dendl;
       return ret;
     }
@@ -813,6 +892,61 @@ int log_record(rgw::sal::Driver* driver,
     return -EINVAL;
   }
   return 0;
+}
+
+int log_record(rgw::sal::Driver *driver,
+    LoggingType type,
+    const sal::Object *obj,
+    req_state *s,
+    const std::string& op_name,
+    const std::string& etag,
+    size_t size,
+    const DoutPrefixProvider *dpp,
+    optional_yield y,
+    bool async_completion,
+    bool log_source_bucket,
+    bool bucket_deleted) {
+  return log_request_record(
+    driver, type, obj, std::nullopt, s, op_name, etag, size, dpp, y,
+    async_completion, log_source_bucket, bucket_deleted);
+}
+
+int log_record(rgw::sal::Driver *driver, LoggingType type,
+    const rgw_obj_key& object,
+    req_state *s,
+    const std::string& op_name,
+    const std::string& etag,
+    size_t size,
+    const DoutPrefixProvider *dpp,
+    optional_yield y,
+    bool async_completion,
+    bool log_source_bucket,
+    bool bucket_deleted) {
+  return log_request_record(
+    driver, type, nullptr, std::cref(object), s, op_name, etag, size, dpp, y,
+    async_completion, log_source_bucket, bucket_deleted);
+}
+
+int log_record(rgw::sal::Driver *driver, LoggingType type,
+    const RGWBucketInfo& bucket_info,
+    const rgw::sal::Attrs& bucket_attrs,
+    const rgw_obj_key& object,
+    req_state *s,
+    const std::string& op_name,
+    const std::string& etag,
+    size_t size,
+    const DoutPrefixProvider *dpp,
+    optional_yield y,
+    bool async_completion) {
+  if (!bucket_attrs.contains(RGW_ATTR_BUCKET_LOGGING)) {
+    return 0;
+  }
+
+  record_input input {bucket_info, bucket_attrs};
+  populate_request_record(input, nullptr, std::cref(object), s);
+
+  return log_record(driver, type, nullptr, input, op_name, etag, size, dpp, y,
+                    async_completion, false, false);
 }
 
 int log_record(rgw::sal::Driver* driver,
@@ -827,12 +961,8 @@ int log_record(rgw::sal::Driver* driver,
     bool async_completion,
     bool log_source_bucket,
     bool bucket_deleted) {
-  if (!input.bucket) {
-    ldpp_dout(dpp, 1) << "ERROR: only bucket operations are logged in bucket logging" << dendl;
-    return -EINVAL;
-  }
   // check if bucket logging is needed
-  const auto& bucket_attrs = input.bucket->get_attrs();
+  const auto& bucket_attrs = input.bucket_attrs;
   auto iter = bucket_attrs.find(RGW_ATTR_BUCKET_LOGGING);
   if (iter == bucket_attrs.end()) {
     return 0;
@@ -848,14 +978,15 @@ int log_record(rgw::sal::Driver* driver,
     if (configuration.key_filter.has_content()) {
       // No-op (rather than crash) for bucket-level ops with no object: can't
       // tell if a missing key matches the filter.
-      if (!obj || !match(configuration.key_filter, obj->get_name())) {
+      if (input.object_name.empty() ||
+          !match(configuration.key_filter, std::string {input.object_name})) {
         return 0;
       }
     }
-    ldpp_dout(dpp, 20) << "INFO: found matching logging configuration of bucket '" << input.bucket->get_key() <<
+    ldpp_dout(dpp, 20) << "INFO: found matching logging configuration of bucket '" << input.bucket_info.bucket <<
       "' configuration: " << configuration.to_json_str() << dendl;
     if (const int ret = log_record(driver, obj, input, op_name, etag, size, configuration, dpp, y, async_completion, log_source_bucket, bucket_deleted); ret < 0) {
-      ldpp_dout(dpp, 1) << "ERROR: failed to perform logging for bucket '" << input.bucket->get_key() <<
+      ldpp_dout(dpp, 1) << "ERROR: failed to perform logging for bucket '" << input.bucket_info.bucket <<
         "'. ret=" << ret << dendl;
       return ret;
     }
@@ -1234,4 +1365,3 @@ int get_target_and_conf_from_source(
 }
 
 } // namespace rgw::bucketlogging
-

@@ -2,6 +2,7 @@
 // vim: ts=8 sw=2 sts=2 expandtab ft=cpp
 
 #include "rgw_perf_counters.h"
+#include "salad/implementation/counters.h"
 #include "common/perf_counters.h"
 #include "common/perf_counters_key.h"
 #include "common/ceph_context.h"
@@ -93,6 +94,46 @@ void add_rgw_frontend_counters(PerfCountersBuilder *pcb) {
   pcb->add_time_avg(l_rgw_bucket_reshard_ok_time_avg,
                     "bucket_reshard_ok_time_avg",
                     "Average time span to complete successful reshards");
+
+  pcb->add_u64_counter(l_rgw_salad_fdb_head_attempt,
+		       "salad_fdb_head_attempt",
+		       "Eligible authoritative SALad FDB HEAD attempts");
+  pcb->add_u64_counter(l_rgw_salad_fdb_head_served,
+		       "salad_fdb_head_served",
+		       "Authoritative SALad FDB HEAD results served");
+  pcb->add_u64_counter(l_rgw_salad_fdb_head_fallback,
+		       "salad_fdb_head_fallback",
+		       "Authoritative SALad FDB HEAD attempts not served");
+  pcb->add_time_avg(l_rgw_salad_fdb_head_lat,
+		    "salad_fdb_head_lat",
+		    "Authoritative SALad FDB HEAD attempt latency");
+  pcb->add_u64_counter(l_rgw_salad_fdb_head_invalid_request,
+		       "salad_fdb_head_invalid_request",
+		       "SALad FDB HEAD failures for invalid requests");
+  pcb->add_u64_counter(l_rgw_salad_fdb_head_source_unavailable,
+		       "salad_fdb_head_source_unavailable",
+		       "SALad FDB HEAD failures because its source was unavailable");
+  pcb->add_u64_counter(l_rgw_salad_fdb_head_authority_mismatch,
+		       "salad_fdb_head_authority_mismatch",
+		       "SALad FDB HEAD failures for catalog authority mismatch");
+  pcb->add_u64_counter(l_rgw_salad_fdb_head_malformed_state,
+		       "salad_fdb_head_malformed_state",
+		       "SALad FDB HEAD failures for malformed durable state");
+  pcb->add_u64_counter(l_rgw_salad_fdb_head_cancelled,
+		       "salad_fdb_head_cancelled",
+		       "Cancelled SALad FDB HEAD attempts");
+  pcb->add_u64_counter(l_rgw_salad_fdb_head_timed_out,
+		       "salad_fdb_head_timed_out",
+		       "Timed-out SALad FDB HEAD attempts");
+  pcb->add_u64_counter(l_rgw_salad_fdb_head_schema_incompatible,
+		       "salad_fdb_head_schema_incompatible",
+		       "SALad FDB HEAD failures for incompatible projection schemas");
+  pcb->add_u64_counter(l_rgw_salad_fdb_head_response_rejected,
+		       "salad_fdb_head_response_rejected",
+		       "SALad FDB HEAD results rejected by RGW response projection");
+  pcb->add_u64_counter(l_rgw_salad_fdb_head_failed,
+		       "salad_fdb_head_failed",
+		       "SALad FDB HEAD attempts with unexpected failures");
 }
 
 void add_rgw_op_counters(PerfCountersBuilder *lpcb) {
@@ -150,8 +191,8 @@ ceph::perf_counters::PerfCountersCache *user_counters_cache = NULL;
 ceph::perf_counters::PerfCountersCache *bucket_counters_cache = NULL;
 PerfCounters *global_op_counters = NULL;
 const std::string rgw_global_op_counters_key = "rgw_op";
-const std::string rgw_user_op_counters_key = "rgw_op_per_user";
-const std::string rgw_bucket_op_counters_key = "rgw_op_per_bucket";
+extern const std::string rgw_user_op_counters_key = "rgw_op_per_user";
+extern const std::string rgw_bucket_op_counters_key = "rgw_op_per_bucket";
 
 std::shared_ptr<PerfCounters> create_rgw_op_counters(const std::string& name, CephContext *cct) {
   std::string_view key = ceph::perf_counters::key_name(name);
@@ -172,29 +213,19 @@ void global_op_counters_init(CephContext *cct) {
   global_op_counters = new_counters;
 }
 
-CountersContainer get(req_state *s) {
-  CountersContainer counters;
-  std::string key;
+CountersContainer get(const rgw_user& user)
+{
+  return salad::domain::rgw::lookup_counters(user.id, user.tenant);
+}
 
-  if (user_counters_cache && !s->user->get_id().id.empty()) {
-    if (s->user->get_tenant().empty()) {
-      key = ceph::perf_counters::key_create(rgw_user_op_counters_key, {{"user", s->user->get_id().id}});
-    } else {
-      key = ceph::perf_counters::key_create(rgw_user_op_counters_key, {{"user", s->user->get_id().id}, {"tenant", s->user->get_tenant()}});
-    }
-    counters.user_counters = user_counters_cache->get(key);
+CountersContainer get(req_state *s)
+{
+  if (user_counters_cache && s->user) {
+    return salad::domain::rgw::lookup_counters(
+      s->user->get_id().id, s->user->get_tenant(), s->bucket_name, s->bucket_tenant);
   }
 
-  if (bucket_counters_cache && !s->bucket_name.empty()) {
-    if (s->bucket_tenant.empty()) {
-      key = ceph::perf_counters::key_create(rgw_bucket_op_counters_key, {{"bucket", s->bucket_name}});
-    } else {
-      key = ceph::perf_counters::key_create(rgw_bucket_op_counters_key, {{"bucket", s->bucket_name}, {"tenant", s->bucket_tenant}});
-    }
-    counters.bucket_counters = bucket_counters_cache->get(key);
-  }
-
-  return counters;
+  return salad::domain::rgw::lookup_counters({}, {}, s->bucket_name, s->bucket_tenant);
 }
 
 void inc(const CountersContainer &counters, int idx, uint64_t v) {

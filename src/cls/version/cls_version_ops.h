@@ -160,6 +160,7 @@ struct ClassId {
 namespace method {
 constexpr auto set = ClsMethod<RdWrTag,  ClassId>("set");
 constexpr auto inc = ClsMethod<RdWrTag,  ClassId>("inc");
+constexpr auto inc_read = ClsMethod<RdWrTag, ClassId>("inc_read");
 constexpr auto inc_conds = ClsMethod<RdWrTag,  ClassId>("inc_conds");
 constexpr auto read = ClsMethod<RdTag,  ClassId>("read");
 constexpr auto check_conds = ClsMethod<RdTag,  ClassId>("check_conds");

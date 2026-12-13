@@ -67,6 +67,19 @@ enum {
   l_rgw_bucket_reshard_failed_end_time,
   l_rgw_bucket_reshard_ok_time_avg,
 
+  l_rgw_salad_fdb_head_attempt,
+  l_rgw_salad_fdb_head_served,
+  l_rgw_salad_fdb_head_fallback,
+  l_rgw_salad_fdb_head_lat,
+  l_rgw_salad_fdb_head_invalid_request,
+  l_rgw_salad_fdb_head_source_unavailable,
+  l_rgw_salad_fdb_head_authority_mismatch,
+  l_rgw_salad_fdb_head_malformed_state,
+  l_rgw_salad_fdb_head_cancelled,
+  l_rgw_salad_fdb_head_timed_out,
+  l_rgw_salad_fdb_head_schema_incompatible,
+  l_rgw_salad_fdb_head_response_rejected,
+  l_rgw_salad_fdb_head_failed,
   l_rgw_last,
 };
 
@@ -151,6 +164,7 @@ struct CountersContainer {
 };
 
 CountersContainer get(req_state *s);
+CountersContainer get(const rgw_user& user);
 
 void inc(const CountersContainer &counters, int idx, uint64_t v);
 

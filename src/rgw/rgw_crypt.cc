@@ -11,6 +11,7 @@
 
 #include <rgw/rgw_op.h>
 #include <rgw/rgw_crypt.h>
+#include "rgw_auth.h"
 #include <auth/Crypto.h>
 #include <rgw/rgw_b64.h>
 #include <rgw/rgw_rest_s3.h>
@@ -226,9 +227,12 @@ add_object_to_context(rgw_obj &obj, rapidjson::Document &d)
 static inline const std::string &
 get_tenant_or_id(req_state *s)
 {
-    const std::string &tenant{ s->user->get_tenant() };
-    if (!tenant.empty()) return tenant;
-    return s->user->get_id().id;
+    if (s->user) {
+        const auto& tenant = s->user->get_tenant();
+        return tenant.empty() ? s->user->get_id().id : tenant;
+    }
+    const auto& user = rgw::auth::request_user_id(*s);
+    return user.tenant.empty() ? user.id : user.tenant;
 }
 
 int
@@ -244,10 +248,15 @@ mec_option::empty };
     rgw_obj obj;
     std::ostringstream oss;
     canonical_char_sorter<MyMember> ccs{s, s->cct};
+    const auto *const bucket = s->get_bucket_info();
+
+    if (!bucket) {
+        return -ERR_NO_SUCH_BUCKET;
+    }
 
     obj.bucket.tenant = get_tenant_or_id(s);
-    obj.bucket.name = s->bucket->get_name();
-    obj.key.name = s->object->get_name();
+    obj.bucket.name = bucket->bucket.name;
+    obj.key.name = s->object_key.name;
     std::string iline;
     rapidjson::Document::AllocatorType &allocator { d.GetAllocator() };
 
@@ -1460,6 +1469,56 @@ RGWGetObj_BlockDecrypt::RGWGetObj_BlockDecrypt(const DoutPrefixProvider *dpp,
 RGWGetObj_BlockDecrypt::~RGWGetObj_BlockDecrypt() {
 }
 
+namespace {
+
+template<typename T>
+auto decode_crypt_attribute(const DoutPrefixProvider *dpp,
+                           const bufferlist& attr, const char *name)
+  -> std::expected<T, int>
+try {
+  T value;
+  auto iter = attr.cbegin();
+  using ceph::decode;
+  decode(value, iter);
+  return value;
+} catch (const buffer::error&) {
+  if (dpp) {
+    ldpp_dout(dpp, 1) << "failed to decode " << name << dendl;
+  }
+  return std::unexpected {-EIO};
+}
+
+} // anonymous namespace
+
+auto rgw_crypt_read_part_lengths(const DoutPrefixProvider *dpp,
+                                const std::map<std::string, bufferlist>& attrs,
+                                const bufferlist *manifest_bl)
+  -> std::expected<std::vector<uint64_t>, int>
+{
+  if (auto attr = attrs.find(RGW_ATTR_CRYPT_PARTS); attr != attrs.end()) {
+    return decode_crypt_attribute<std::vector<uint64_t>>(dpp, attr->second, RGW_ATTR_CRYPT_PARTS);
+  }
+  std::vector<uint64_t> parts_len;
+  if (manifest_bl) {
+    if (const int ret = RGWGetObj_BlockDecrypt::read_manifest_parts(dpp, *manifest_bl, parts_len);
+        ret < 0) {
+      return std::unexpected {ret};
+    }
+  }
+  return parts_len;
+}
+
+auto rgw_crypt_read_part_keys(const DoutPrefixProvider *dpp,
+                             const std::map<std::string, bufferlist>& attrs)
+  -> std::expected<std::vector<std::pair<uint32_t, std::string>>, int>
+{
+  if (auto attr = attrs.find(RGW_ATTR_CRYPT_PART_NUMS); attr != attrs.end()) {
+    return decode_crypt_attribute<std::vector<std::pair<uint32_t, std::string>>>(
+      dpp, attr->second, RGW_ATTR_CRYPT_PART_NUMS);
+  }
+  return std::vector<std::pair<uint32_t, std::string>> {};
+}
+
 int RGWGetObj_BlockDecrypt::read_manifest_parts(const DoutPrefixProvider *dpp,
                                                 const bufferlist& manifest_bl,
                                                 std::vector<uint64_t>& parts_len)
@@ -1777,6 +1836,7 @@ std::string fetch_bucket_key_id(req_state *s)
 const std::string cant_expand_key{ "\uFFFD" };
 std::string expand_key_name(req_state *s, const std::string_view&t)
 {
+  const auto& bucket = *s->get_bucket_info();
   std::string r;
   size_t i, j;
   for (i = 0;;) {
@@ -1796,7 +1856,7 @@ std::string expand_key_name(req_state *s, const std::string_view&t)
       continue;
     }
     if (t.compare(i+1, 9, "bucket_id") == 0) {
-      r.append(s->bucket->get_marker());
+      r.append(bucket.bucket.marker);
       i += 10;
       continue;
     }
@@ -1807,7 +1867,7 @@ std::string expand_key_name(req_state *s, const std::string_view&t)
           },
           [] (const rgw_account_id& account_id) -> const std::string& {
             return account_id;
-          }), s->bucket->get_info().owner));
+          }), bucket.owner));
       i += 9;
       continue;
     }
@@ -1966,27 +2026,15 @@ bool rgw_get_aead_decrypted_size(const DoutPrefixProvider* dpp,
     return false;
   }
 
-  /* Try CRYPT_PARTS first (more accurate for multipart) */
-  if (auto i = attrs.find(RGW_ATTR_CRYPT_PARTS); i != attrs.end()) {
-    std::vector<uint64_t> parts_len;
-    try {
-      auto iter = i->second.cbegin();
-      using ceph::decode;
-      decode(parts_len, iter);
-    } catch (const buffer::error&) {
-      if (dpp) {
-        ldpp_dout(dpp, 1) << "failed to decode RGW_ATTR_CRYPT_PARTS" << dendl;
-      }
-      parts_len.clear();
+  // Size estimation tolerates missing or malformed lengths and never reads the manifest.
+  if (auto parts_len = rgw_crypt_read_part_lengths(dpp, attrs, nullptr);
+      parts_len && !parts_len->empty()) {
+    uint64_t total = 0;
+    for (uint64_t enc_part : *parts_len) {
+      total += aead_encrypted_to_plaintext_size(enc_part, dpp);
     }
-    if (!parts_len.empty()) {
-      uint64_t total = 0;
-      for (uint64_t enc_part : parts_len) {
-        total += aead_encrypted_to_plaintext_size(enc_part, dpp);
-      }
-      *decrypted_size = total;
-      return true;
-    }
+    *decrypted_size = total;
+    return true;
   }
 
   /* Fallback: calculate from total encrypted size */
@@ -2053,6 +2101,12 @@ int rgw_s3_prepare_encrypt(req_state* s, optional_yield y,
   int res = 0;
   CryptAttributes crypt_attributes { s };
   const bool is_copy = (s->op_type == RGW_OP_COPY_OBJ);
+  const auto *const bucket = s->get_bucket_info();
+
+  if (!bucket) {
+    return -ERR_NO_SUCH_BUCKET;
+  }
+
   crypt_http_responses.clear();
 
   {
@@ -2160,11 +2214,12 @@ int rgw_s3_prepare_encrypt(req_state* s, optional_yield y,
           if (!gcm->derive_object_key(
                   reinterpret_cast<const uint8_t*>(key_bin.c_str()),
                   AES_256_KEYSIZE,
-                  s->bucket->get_marker(),
-                  s->object->get_name(),
+                  bucket->bucket.marker,
+                  s->object_key.name,
                   part_number)) {
             ldpp_dout(s, 5) << "ERROR: SSE-C-AES256-GCM key derivation failed for "
-                             << s->bucket->get_name() << "/" << s->object->get_name() << dendl;
+                             << bucket->bucket.name << "/"
+                             << s->object_key.name << dendl;
             s->err.message = "Failed to derive encryption key.";
             ::ceph::crypto::zeroize_for_security(key_bin.data(), key_bin.length());
             return -EIO;
@@ -2284,8 +2339,8 @@ int rgw_s3_prepare_encrypt(req_state* s, optional_yield y,
             if (!gcm || !gcm->derive_object_key(
                     reinterpret_cast<const uint8_t*>(actual_key.c_str()),
                     AES_256_KEYSIZE,
-                    s->bucket->get_marker(),
-                    s->object->get_name(),
+                    bucket->bucket.marker,
+                    s->object_key.name,
                     part_number,
                     "SSE-KMS-GCM")) {
               ldpp_dout(s, 5) << "ERROR: SSE-KMS-GCM key derivation failed" << dendl;
@@ -2382,8 +2437,8 @@ int rgw_s3_prepare_encrypt(req_state* s, optional_yield y,
           if (!gcm || !gcm->derive_object_key(
                   reinterpret_cast<const uint8_t*>(actual_key.c_str()),
                   AES_256_KEYSIZE,
-                  s->bucket->get_marker(),
-                  s->object->get_name(),
+                  bucket->bucket.marker,
+                  s->object_key.name,
                   part_number,
                   "AES256-GCM")) {
             ldpp_dout(s, 5) << "ERROR: AES256-GCM key derivation failed" << dendl;
@@ -2451,12 +2506,13 @@ int rgw_s3_prepare_encrypt(req_state* s, optional_yield y,
           if (!gcm->derive_object_key(
                   reinterpret_cast<const uint8_t*>(master_encryption_key.c_str()),
                   AES_256_KEYSIZE,
-                  s->bucket->get_marker(),
-                  s->object->get_name(),
+                  bucket->bucket.marker,
+                  s->object_key.name,
                   part_number,
                   "RGW-AUTO-GCM")) {
             ldpp_dout(s, 5) << "ERROR: RGW-AUTO-GCM key derivation failed for "
-                             << s->bucket->get_name() << "/" << s->object->get_name() << dendl;
+                             << bucket->bucket.name << "/"
+                             << s->object_key.name << dendl;
             return -EIO;
           }
           *block_crypt = std::move(gcm);
@@ -2510,8 +2566,8 @@ static void pick_gcm_identity(req_state* s,
       return;
     }
   }
-  bucket_id = s->bucket->get_marker();
-  object_name = s->object->get_name();
+  bucket_id = s->get_bucket_info()->bucket.marker;
+  object_name = s->object_key.name;
 }
 
 int rgw_s3_prepare_decrypt(req_state* s, optional_yield y,
@@ -3329,4 +3385,3 @@ int rgw_prepare_reencrypt_object(const DoutPrefixProvider* dpp,
   }
   return r;
 }
-

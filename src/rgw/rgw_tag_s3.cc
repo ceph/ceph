@@ -56,8 +56,14 @@ void RGWObjTagging_S3::decode_xml(XMLObj *obj) {
   RGWXMLDecoder::decode_xml("TagSet", tagset, obj, true);
 }
 
-void RGWObjTagSet_S3::dump_xml(Formatter *f) const {
-  for (const auto& tag : tag_map){
+void RGWObjTagSet_S3::dump_xml(Formatter *f) const
+{
+  dump_xml(*this, f);
+}
+
+void RGWObjTagSet_S3::dump_xml(const RGWObjTags& tags, Formatter *f)
+{
+  for (const auto& tag : tags.get_tags()) {
     Formatter::ObjectSection os(*f, "Tag");
     encode_xml("Key", tag.first, f);
     encode_xml("Value", tag.second, f);

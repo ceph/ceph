@@ -726,10 +726,10 @@ static void send_log_record(const DoutPrefixProvider* dpp,
                             const std::string& version_id,
                             const std::string& op_name,
                             rgw::bucketlogging::LoggingType logging_type) {
-  rgw::bucketlogging::record_input input;
-  input.bucket = bucket;
+  rgw::bucketlogging::record_input input {bucket->get_info(), bucket->get_attrs()};
   input.user_or_account = to_string(bucket->get_owner());
   input.time = ceph::coarse_real_time::clock::now();
+  input.object_name = obj->get_name();
   input.version_id = version_id;
 
   const int ret = rgw::bucketlogging::log_record(
@@ -987,7 +987,7 @@ int RGWLC::handle_multipart_expiration(rgw::sal::Bucket* target,
                             const rgw_bucket_dir_entry& obj) {
     int ret{0};
 
-    if (obj_has_expired(this, cct, obj.meta.mtime, rule.mp_expiration)) {
+    if (obj_has_expired(this, cct, obj.multipart_initiated(), rule.mp_expiration)) {
       rgw_obj_key key(obj.key);
       auto mpu = target->get_multipart_upload(key.name);
       auto sal_obj = target->get_object(key);
@@ -3617,4 +3617,3 @@ void RGWLifecycleConfiguration::dump(Formatter *f) const
   }
   f->close_section();
 }
-

@@ -20,12 +20,13 @@ public:
 
 void cls_user_set_buckets(librados::ObjectWriteOperation& op, std::list<cls_user_bucket_entry>& entries, bool add);
 void cls_user_complete_stats_sync(librados::ObjectWriteOperation& op);
+/// Remove by name, conditionally matching the bucket ID when it is present.
 void cls_user_remove_bucket(librados::ObjectWriteOperation& op,  const cls_user_bucket& bucket);
 void cls_user_bucket_list(librados::ObjectReadOperation& op,
 			  const std::string& in_marker,
 			  const std::string& end_marker,
 			  int max_entries,
-			  std::list<cls_user_bucket_entry>& entries,
+			  std::vector<cls_user_bucket_entry>& entries,
 			  std::string *out_marker,
 			  bool *truncated,
 			  int *pret);

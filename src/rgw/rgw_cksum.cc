@@ -148,10 +148,14 @@ namespace rgw::cksum {
     switch(t) {
     case cksum::Type::crc32:
     case cksum::Type::crc32c:
+      if (flags & Cksum::FLAG_COMPOSITE) {
+        return std::make_unique<DigestCombiner>(t);
+      }
+      [[fallthrough]];
     case cksum::Type::crc64nvme:
-      return std::unique_ptr<Combiner>(new CRCCombiner(t));
+      return std::make_unique<CRCCombiner>(t);
     default:
-      return std::unique_ptr<Combiner>(new DigestCombiner(t));
+      return std::make_unique<DigestCombiner>(t);
     };
   }
 

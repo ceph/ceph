@@ -15,6 +15,7 @@
 
 #pragma once
 
+#include "rgw_restore_types.h"
 #include "include/neorados/RADOS.hpp"
 
 #include <boost/asio/io_context.hpp>
@@ -27,6 +28,15 @@
 #include "rgw_putobj_processor.h"
 #include "services/svc_tier_rados.h"
 #include "cls/lock/cls_lock_client.h"
+
+#include <functional>
+
+namespace ceph::salad::domain::rgw { class lua_scripts; }
+
+namespace rgw::multipart {
+class multipart_metadata_lock;
+class multipart_part_write_session;
+}
 
 namespace rgw { namespace sal {
 
@@ -278,7 +288,6 @@ class RadosStore : public StoreDriver {
     virtual Zone* get_zone() { return zone.get(); }
     virtual std::string zone_unique_id(uint64_t unique_num) override;
     virtual std::string zone_unique_trans_id(const uint64_t unique_num) override;
-    virtual int get_zonegroup(const std::string& id, std::unique_ptr<ZoneGroup>* zonegroup) override;
     virtual int list_all_zones(const DoutPrefixProvider* dpp, std::list<std::string>& zone_ids) override;
     virtual int cluster_stat(RGWClusterStat& stats) override;
     virtual std::unique_ptr<Lifecycle> get_lifecycle(void) override;
@@ -701,10 +710,9 @@ class RadosObject : public StoreObject {
 			   bool is_multipart_upload,
 			   rgw_placement_rule& target_placement,
 			   Object* head_obj);
-    int handle_obj_expiry(const DoutPrefixProvider* dpp, optional_yield y);
     int set_cloud_restore_status(const DoutPrefixProvider* dpp,
 			         optional_yield y,
-		                 RGWRestoreStatus restore_status);
+		                 rgw::restore::RGWRestoreStatus restore_status);
     RGWObjManifest* get_manifest() { return manifest; }
     RGWObjectCtx& get_ctx() { return *rados_ctx; }
 
@@ -738,6 +746,9 @@ class RadosBucket : public StoreBucket {
     }
 
     virtual ~RadosBucket();
+    // Native source binding for enclosing-provider adapters, without a
+    // per-operation SAL listing interface.
+    RGWRados& native_backend() const noexcept { return *store->getRados(); }
     virtual std::unique_ptr<Object> get_object(const rgw_obj_key& k) override;
     virtual int list(const DoutPrefixProvider* dpp, ListParams&, int, ListResults&, optional_yield y) override;
     virtual int remove(const DoutPrefixProvider* dpp, bool delete_children, optional_yield y) override;
@@ -863,6 +874,11 @@ protected:
 
 public:
   RadosMultipartPart() = default;
+  explicit RadosMultipartPart(RGWUploadPartInfo info)
+    : info(std::move(info))
+  {
+  }
+
   virtual ~RadosMultipartPart() = default;
 
   virtual uint32_t get_num() { return info.num; }
@@ -886,7 +902,6 @@ class RadosMultipartUpload : public StoreMultipartUpload {
   ACLOwner owner;
   ceph::real_time mtime;
   rgw_placement_rule placement;
-  RGWObjManifest manifest;
   multipart_upload_info upload_information;
   rgw::sal::Attrs cached_attrs;
 
@@ -945,30 +960,18 @@ protected:
 };
 
 class MPRadosSerializer : public StoreMPSerializer {
-  const DoutPrefixProvider* dpp;
-  optional_yield y; // context of request coroutine/thread
-  librados::IoCtx ioctx;
-  ::rados::cls::lock::Lock lock_state;
-
-  // lock renewal state
-  boost::asio::any_io_executor ex; // strand executor for renewal
-  using Timer = boost::asio::basic_waitable_timer<ceph::coarse_mono_clock>;
-  Timer timer;
-  boost::asio::cancellation_signal signal;
-  std::mutex mutex;
-  ceph::async::async_cond<> cond;
-  bool renew_started = false;
-  bool renew_canceled = false;
-  void start_renewal(ceph::timespan dur);
-  void stop_renewal();
+  std::unique_ptr<rgw::multipart::multipart_metadata_lock> lock;
 
 public:
   MPRadosSerializer(const DoutPrefixProvider *dpp, optional_yield y,
                     RadosStore* store, RadosObject* obj, const std::string& lock_name);
   ~MPRadosSerializer() override;
 
-  virtual int try_lock(const DoutPrefixProvider *dpp, ceph::timespan dur, optional_yield y) override;
-  virtual int unlock(const DoutPrefixProvider* dpp, optional_yield y) override;
+  void clear_locked() override;
+  bool is_locked() override;
+  int try_lock(const DoutPrefixProvider *dpp, ceph::timespan dur,
+               optional_yield y) override;
+  int unlock(const DoutPrefixProvider *dpp, optional_yield y) override;
 };
 
 class LCRadosSerializer : public StoreLCSerializer {
@@ -1218,11 +1221,7 @@ public:
 };
 
 class RadosMultipartWriter : public StoreWriter {
-protected:
-  rgw::sal::RadosStore* store;
-  std::unique_ptr<Aio> aio;
-  RGWObjectCtx& obj_ctx;
-  rgw::putobj::MultipartObjectProcessor processor;
+  std::unique_ptr<rgw::multipart::multipart_part_write_session> session;
 
 public:
   RadosMultipartWriter(const DoutPrefixProvider *dpp,
@@ -1230,20 +1229,12 @@ public:
 		       RGWBucketInfo& bucket_info,
 		       RGWObjectCtx& obj_ctx,
 		       const rgw_obj& obj,
-		       RadosStore* _store, std::unique_ptr<Aio> _aio,
+		       RadosStore* _store,
 		       const ACLOwner& owner,
 		       const rgw_placement_rule *ptail_placement_rule,
-		       uint64_t part_num, const std::string& part_num_str, jspan_context& trace) :
-			StoreWriter(dpp, y),
-			store(_store),
-			aio(std::move(_aio)),
-			obj_ctx(obj_ctx),
-			processor(&*aio, store->getRados(), bucket_info,
-				  ptail_placement_rule, owner, obj_ctx,
-				  obj, upload_id,
-				  part_num, part_num_str, dpp, y, trace)
-  {}
-  ~RadosMultipartWriter() = default;
+		       uint64_t part_num, const std::string& part_num_str,
+                       jspan_context& trace);
+  ~RadosMultipartWriter() override;
 
   // prepare to start processing object data
   virtual int prepare(optional_yield y) override;
@@ -1281,44 +1272,23 @@ class RadosLuaManager : public StoreLuaManager {
     std::ostream& gen_prefix(std::ostream& out) const override;
   };
 
-  class ScriptsWatcher : public librados::WatchCtx2, public DoutPrefixProvider {
-    RadosLuaManager* const parent;
-  public:
-    ScriptsWatcher(RadosLuaManager* _parent) :
-      parent(_parent) {}
-    ~ScriptsWatcher() override = default;
-    void handle_notify(uint64_t notify_id, uint64_t cookie,
-                   uint64_t notifier_id, bufferlist& bl) override;
-    void handle_error(uint64_t cookie, int err) override;
-
-    // DoutPrefixProvider iterface
-    CephContext* get_cct() const override;
-    unsigned get_subsys() const override;
-    std::ostream& gen_prefix(std::ostream& out) const override;
-  };
-
   RadosStore* const store;
-  rgw_pool pool;
   librados::IoCtx& ioctx;
-  librados::IoCtx ioctx_scripts;
   PackagesWatcher packages_watcher;
-  ScriptsWatcher scripts_watcher;
+  std::shared_ptr<ceph::salad::domain::rgw::lua_scripts> scripts;
   void ack_reload(const DoutPrefixProvider* dpp, uint64_t notify_id, uint64_t cookie, int reload_status);
   void handle_reload_notify(const DoutPrefixProvider* dpp, optional_yield y, uint64_t notify_id, uint64_t cookie);
-  void ack_script_update(const DoutPrefixProvider* dpp, uint64_t notify_id, uint64_t cookie, int reload_status);
-  void handle_script_update_notify(const DoutPrefixProvider* dpp, optional_yield y, uint64_t notify_id, uint64_t cookie);
-  int notify_script_update(const DoutPrefixProvider *dpp, const std::string& script_oid, optional_yield y);
-  uint64_t get_watch_handle_for_script(const std::string& script_oid);
-  std::string get_script_for_watch_handle(uint64_t handle);
 
   uint64_t watch_handle = 0;
-  std::map<std::string, uint64_t> script_watches;
-  std::map<uint64_t, std::string> reverse_script_watches;
-  std::shared_mutex watch_mutex;
+
+  std::mutex reload_mutex;
+
+  bool stopping = false;
 
 public:
   RadosLuaManager(RadosStore* _s, const std::string& _luarocks_path);
-  ~RadosLuaManager() override = default;
+
+  ~RadosLuaManager() override;
 
   // To be used by the radosgw-admin process
   int get_script(const DoutPrefixProvider* dpp, optional_yield y, const std::string& key, std::string& script) override;
@@ -1332,8 +1302,11 @@ public:
   int reload_packages(const DoutPrefixProvider* dpp, optional_yield y) override;
   int watch_reload(const DoutPrefixProvider* dpp);
   int unwatch_reload(const DoutPrefixProvider* dpp);
-  int watch_script(const DoutPrefixProvider* dpp, const std::string& script_oid);
-  int unwatch_script(const DoutPrefixProvider* dpp, const std::string& script_oid);
+
+  const std::shared_ptr<ceph::salad::domain::rgw::lua_scripts>& native_scripts() const;
+  const std::string& luarocks_path() const override;
+  void set_luarocks_path(const std::string& path) override;
+  void set_lua_background(rgw::lua::Background* background) override;
 
 };
 

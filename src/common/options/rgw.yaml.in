@@ -636,6 +636,35 @@ options:
   services:
   - rgw
   with_legacy: true
+- name: rgw_restore_durable_admission
+  type: bool
+  level: dev
+  desc: Persist generation-bound Restore requests before admitting the local object
+  long_desc: Experimental native RADOS Restore admission protocol. Enable only after all
+    native head mutators and Restore workers support v4 retained publication proofs,
+    and existing v1/v2/v3 work has drained. Version 4 retains prepared completion
+    events and atomic head proofs until delivery ACK, then reclaims its receipts.
+    Disabling admission still drains existing durable requests. Do not downgrade
+    binaries or change the Restore shard count until all queues are empty.
+  default: false
+  flags:
+  - startup
+  services:
+  - rgw
+- name: rgw_preserve_multipart_layout
+  type: bool
+  level: dev
+  desc: Preserve logical multipart layout across cloud transition and Restore
+  long_desc: Experimental native layout capture for plain multipart objects. Enable only
+    after every frontend and reader understands the multipart layout attribute.
+    Transformed multipart objects are rejected before source retirement. Readers
+    continue honoring captured layouts when new capture is disabled. Existing cloud
+    objects without captured layout cannot recover their original part boundaries.
+  default: false
+  flags:
+  - startup
+  services:
+  - rgw
 - name: rgw_restore_max_objs
   type: int
   level: advanced
@@ -3759,6 +3788,186 @@ options:
   services:
   - rgw
   with_legacy: true
+- name: rgw_salad_profile
+  type: str
+  level: dev
+  desc: Select a coherent SALad request-routing profile; none leaves routing to development-only per-route switches
+  default: none
+  enum_values:
+  - none
+  - ordinary-s3
+  - direct-s3
+  services:
+  - rgw
+  flags:
+  - runtime
+- name: rgw_salad_route_create_bucket
+  type: bool
+  level: dev
+  desc: Development-only switch for the SALad native-RADOS S3 CreateBucket route
+  default: false
+  services:
+  - rgw
+  flags:
+  - runtime
+- name: rgw_salad_route_delete_bucket
+  type: bool
+  level: dev
+  desc: Development-only switch for the SALad native-RADOS S3 DeleteBucket route
+  default: false
+  services:
+  - rgw
+  flags:
+  - runtime
+- name: rgw_salad_route_object_metadata
+  type: bool
+  level: dev
+  desc: Development-only switch for supported SALad object metadata requests
+  default: false
+  services:
+  - rgw
+  flags:
+  - runtime
+- name: rgw_salad_route_get_object
+  type: bool
+  level: dev
+  desc: Development-only switch for the SALad native-RADOS S3 GET route
+  default: false
+  services:
+  - rgw
+  flags:
+  - runtime
+- name: rgw_salad_route_delete_object
+  type: bool
+  level: dev
+  desc: Development-only switch for the SALad native-RADOS S3 DeleteObject route
+  default: false
+  services:
+  - rgw
+  flags:
+  - runtime
+- name: rgw_salad_route_multi_delete
+  type: bool
+  level: dev
+  desc: Development-only switch for the SALad native-RADOS S3 multi-delete route
+  default: false
+  services:
+  - rgw
+  flags:
+  - runtime
+- name: rgw_salad_route_put_object
+  type: bool
+  level: dev
+  desc: Development-only switch for the SALad native-RADOS S3 PutObject route
+  default: false
+  services:
+  - rgw
+  flags:
+  - runtime
+- name: rgw_salad_route_copy_object
+  type: bool
+  level: dev
+  desc: Development-only switch for the SALad native-RADOS S3 CopyObject route
+  default: false
+  services:
+  - rgw
+  flags:
+  - runtime
+- name: rgw_salad_route_multipart
+  type: bool
+  level: dev
+  desc: Development-only switch for the SALad native-RADOS S3 multipart routes
+  default: false
+  services:
+  - rgw
+  flags:
+  - runtime
+- name: rgw_salad_object_read_timeout_msec
+  type: uint
+  level: dev
+  desc: Cooperative SALad object-read deadline in milliseconds, or zero for no deadline
+  default: 0
+  services:
+  - rgw
+  flags:
+  - runtime
+- name: rgw_salad_catalog_store
+  type: str
+  level: dev
+  desc: Desired object-catalog store for explicitly enrolled buckets; valid values are rados and foundationdb
+  default: rados
+  enum_values:
+  - rados
+  - foundationdb
+  services:
+  - rgw
+  flags:
+  - startup
+- name: rgw_salad_fdb_runtime
+  type: bool
+  level: dev
+  desc: Enable the FoundationDB metadata runtime for existing bindings independently of the desired catalog store and projection settings
+  default: false
+  services:
+  - rgw
+  flags:
+  - startup
+- name: rgw_salad_fdb_metadata_authoritative_head
+  type: bool
+  level: dev
+  desc: Serve eligible S3 HEAD metadata from an enrolled bucket whose active FoundationDB catalog receipt claims current-HEAD authority
+  default: false
+  services:
+  - rgw
+  flags:
+  - startup
+- name: rgw_salad_fdb_metadata_read_timeout_msec
+  type: uint
+  level: dev
+  desc: Total time budget in milliseconds for an authority-bound SALad FoundationDB HEAD transaction; a timeout after current-HEAD authority transfers fails the request
+  default: 50
+  min: 1
+  max: 60000
+  services:
+  - rgw
+  flags:
+  - startup
+- name: rgw_salad_fdb_cluster_file
+  type: str
+  level: dev
+  desc: FoundationDB cluster file for SALad metadata; empty uses the client default
+  services:
+  - rgw
+  flags:
+  - startup
+- name: rgw_salad_fdb_metadata_projection
+  type: bool
+  level: dev
+  desc: Project authoritative RGW object metadata into FoundationDB in the background; requires the native metadata journal
+  default: false
+  services:
+  - rgw
+  flags:
+  - startup
+- name: rgw_salad_metadata_projection_interval_msec
+  type: uint
+  level: dev
+  desc: Delay in milliseconds between bounded SALad metadata projection turns
+  default: 1000
+  min: 1
+  services:
+  - rgw
+  flags:
+  - startup
+- name: rgw_salad_metadata_journal
+  type: bool
+  level: dev
+  desc: Atomically journal authoritative RGW object metadata mutations for SALad convergence
+  default: false
+  services:
+  - rgw
+  flags:
+  - startup
 - name: rgw_rest_getusage_op_compat
   type: bool
   level: advanced

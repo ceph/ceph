@@ -17,7 +17,9 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <cstddef>
 #include <iomanip>
+#include <iterator>
 #include <boost/optional.hpp>
 
 /*
@@ -132,41 +134,78 @@ struct hex_formatter {
   }
 };
 
-std::ostream& operator<<(std::ostream& out, const xml_stream_escaper& e)
-{
-  boost::optional<hex_formatter> fmt;
+namespace {
 
-  for (unsigned char c : e.str) {
+template <typename ConsumeT>
+void for_each_xml_escaped_fragment(const std::string_view input,
+                                   ConsumeT consume)
+{
+  constexpr std::string_view hex_digits = "0123456789abcdef";
+  std::size_t fragment_begin = 0;
+
+  for (std::size_t i = 0; i < std::size(input); ++i) {
+    const auto c = static_cast<unsigned char>(input[i]);
+    std::string_view escaped;
+    char escaped_control[] = "&#x00;";
+
     switch (c) {
     case '<':
-      out << LESS_THAN_XESCAPE;
+      escaped = LESS_THAN_XESCAPE;
       break;
     case '&':
-      out << AMPERSAND_XESCAPE;
+      escaped = AMPERSAND_XESCAPE;
       break;
     case '>':
-      out << GREATER_THAN_XESCAPE;
+      escaped = GREATER_THAN_XESCAPE;
       break;
     case '\'':
-      out << SGL_QUOTE_XESCAPE;
+      escaped = SGL_QUOTE_XESCAPE;
       break;
     case '"':
-      out << DBL_QUOTE_XESCAPE;
+      escaped = DBL_QUOTE_XESCAPE;
       break;
     default:
       // Escape control characters.
-      if (((c < 0x20) && (c != 0x09) && (c != 0x0a)) || (c == 0x7f)) {
-        if (!fmt) {
-          fmt.emplace(out); // enable hex formatting
-        }
-        out << "&#x" << std::setw(2) << static_cast<unsigned int>(c) << ';';
-      } else {
-        out << c;
+      if (!(((c < 0x20) && (c != 0x09) && (c != 0x0a)) || (c == 0x7f))) {
+        continue;
       }
+
+      escaped_control[3] = hex_digits[c >> 4];
+      escaped_control[4] = hex_digits[c & 0x0f];
+      escaped = std::string_view {escaped_control, 6};
       break;
     }
+
+    if (fragment_begin != i) {
+      consume(input.substr(fragment_begin, i - fragment_begin));
+    }
+
+    consume(escaped);
+    fragment_begin = 1 + i;
   }
+
+  if (fragment_begin != std::size(input)) {
+    consume(input.substr(fragment_begin));
+  }
+}
+
+} // namespace
+
+std::ostream& operator<<(std::ostream& out, const xml_stream_escaper& e)
+{
+  for_each_xml_escaped_fragment(e.str, [&out](const std::string_view fragment) {
+    out.write(fragment.data(), std::size(fragment));
+  });
+
   return out;
+}
+
+void append_xml_escaped(std::string& out, const std::string_view input)
+{
+  for_each_xml_escaped_fragment(input,
+    [&out](const std::string_view fragment) {
+      out.append(fragment);
+    });
 }
 
 #define DBL_QUOTE_JESCAPE "\\\""

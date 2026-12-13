@@ -2290,21 +2290,6 @@ std::string POSIXDriver::zone_unique_trans_id(const uint64_t unique_num)
   return std::string(buf);
 }
 
-int POSIXDriver::get_zonegroup(const std::string& id, std::unique_ptr<ZoneGroup>* zg)
-{
-  /* XXX: for now only one zonegroup supported */
-  std::unique_ptr<RGWZoneGroup> rzg =
-      std::make_unique<RGWZoneGroup>("default", "default");
-  rzg->api_name = "default";
-  rzg->is_master = true;
-  ZoneGroup* group = new POSIXZoneGroup(this, std::move(rzg));
-  if (!group)
-    return -ENOMEM;
-
-  zg->reset(group);
-  return 0;
-}
-
 int POSIXDriver::list_all_zones(const DoutPrefixProvider* dpp,
 			    std::list<std::string>& zone_ids)
 {

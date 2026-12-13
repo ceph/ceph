@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include <expected>
 #include <string_view>
 
 #include <rgw/rgw_op.h>
@@ -24,6 +25,17 @@ struct rgw_crypt_src_identity {
     return !bucket_id.empty() && !bucket.empty() && !object.empty();
   }
 };
+
+// An encoded empty part-length vector denotes a single stream and suppresses manifest fallback.
+auto rgw_crypt_read_part_lengths(const DoutPrefixProvider *dpp,
+                                const std::map<std::string, bufferlist>& attrs,
+                                const bufferlist *manifest_bl)
+  -> std::expected<std::vector<uint64_t>, int>;
+
+// Missing keys are empty; malformed metadata returns an error without publishing partial keys.
+auto rgw_crypt_read_part_keys(const DoutPrefixProvider *dpp,
+                             const std::map<std::string, bufferlist>& attrs)
+  -> std::expected<std::vector<std::pair<uint32_t, std::string>>, int>;
 
 /**
  * \brief Interface for block encryption methods

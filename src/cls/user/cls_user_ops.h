@@ -4,6 +4,8 @@
 #ifndef CEPH_CLS_USER_OPS_H
 #define CEPH_CLS_USER_OPS_H
 
+#include <vector>
+
 #include "cls_user_types.h"
 #include "include/rados/cls_traits.hpp"
 
@@ -90,7 +92,8 @@ struct cls_user_list_buckets_op {
 WRITE_CLASS_ENCODER(cls_user_list_buckets_op)
 
 struct cls_user_list_buckets_ret {
-  std::list<cls_user_bucket_entry> entries;
+  // std::list<> and std::vector<> share count-plus-elements encoding:
+  std::vector<cls_user_bucket_entry> entries;
   std::string marker;
   bool truncated;
 

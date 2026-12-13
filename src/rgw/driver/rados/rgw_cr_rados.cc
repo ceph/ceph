@@ -735,8 +735,8 @@ void send_sync_notification(const DoutPrefixProvider* dpp,
   rgw::notify::reservation_t notify_res(dpp, store, obj, nullptr, bucket,
                                         user_id, bucket->get_tenant(), req_id,
                                         null_yield);
-  int ret = rgw::notify::publish_reserve(dpp, *store->svc()->site, event_types,
-                                         notify_res, &obj_tags);
+  int ret = rgw::notify::publish_reserve(
+    dpp, event_types, notify_res, &obj_tags);
   if (ret < 0) {
     ldpp_dout(dpp, 1) << "ERROR: reserving notification failed, with error: "
                       << ret << dendl;

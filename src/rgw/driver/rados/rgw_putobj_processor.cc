@@ -13,10 +13,13 @@
  *
  */
 
+#include "rgw_restore_types.h"
 #include "include/rados/librados.hpp"
+#include "include/scope_guard.h"
 #include "rgw_aio.h"
 #include "rgw_putobj_processor.h"
 #include "rgw_multi.h"
+#include "rgw_multipart_layout.h"
 #include "rgw_compression.h"
 #include "services/svc_sys_obj.h"
 #include "services/svc_zone.h"
@@ -29,6 +32,25 @@
 using namespace std;
 
 namespace rgw::putobj {
+
+namespace {
+
+auto track_head_mutation(RadosWriter& writer, RGWRados::Object::Write& write,
+                         rgw::mutation_state *mutation)
+{
+  return make_scope_guard([&writer, &write, mutation] {
+    if (mutation) {
+      *mutation = write.result.mutation_state;
+    }
+
+    // A possible head must retain the tail objects named by its manifest.
+    if (rgw::mutation_state::not_committed != write.result.mutation_state) {
+      writer.clear_written();
+    }
+  });
+}
+
+} // anonymous namespace
 
 /*
  * For the cloudtiered objects, update the object manifest with the
@@ -79,10 +101,10 @@ int read_cloudtier_info_from_attrs(rgw::sal::Attrs& attrs, RGWObjCategory& categ
        */
       auto r_iter = attrs.find(RGW_ATTR_RESTORE_TYPE);
       if (r_iter != attrs.end()) {
-        rgw::sal::RGWRestoreType restore_type;
+        rgw::restore::RGWRestoreType restore_type;
         using ceph::decode;
         decode(restore_type, r_iter->second);
-        if (restore_type != rgw::sal::RGWRestoreType::Temporary) {
+        if (restore_type != rgw::restore::RGWRestoreType::Temporary) {
 	        attrs.erase(attr_iter);
         }
       }
@@ -130,16 +152,20 @@ int HeadObjectProcessor::process(bufferlist&& data, uint64_t logical_offset)
 }
 
 
-static int process_completed(const AioResultList& completed, RawObjSet *written)
+static int process_completed(AioResultList&& completed, RawObjSet *written)
 {
   std::optional<int> error;
   for (auto& r : completed) {
     if (r.result >= 0) {
-      written->insert(r.obj);
-    } else if (!error) { // record first error code
+      written->insert(std::move(r.obj));
+      continue;
+    }
+
+    if (!error) { // record first error code
       error = r.result;
     }
   }
+
   return error.value_or(0);
 }
 
@@ -152,11 +178,6 @@ void RadosWriter::add_write_hint(librados::ObjectWriteOperation& op) {
   }
 
   op.set_alloc_hint2(0, 0, alloc_hint_flags);
-}
-
-void RadosWriter::set_head_obj(const rgw_obj& head)
-{
-  head_obj = head;
 }
 
 int RadosWriter::set_stripe_obj(const rgw_raw_obj& raw_obj)
@@ -183,7 +204,7 @@ int RadosWriter::process(bufferlist&& bl, uint64_t offset)
   auto c = aio->get(stripe_obj.obj, Aio::librados_op(stripe_obj.ioctx,
 						     std::move(op), y, &trace),
 		    cost, id);
-  return process_completed(c, &written);
+  return process_completed(std::move(c), &written);
 }
 
 int RadosWriter::write_exclusive(const bufferlist& data)
@@ -201,7 +222,7 @@ int RadosWriter::write_exclusive(const bufferlist& data)
 		    cost, id);
   auto d = aio->drain();
   c.splice(c.end(), d);
-  return process_completed(c, &written);
+  return process_completed(std::move(c), &written);
 }
 
 int RadosWriter::drain()
@@ -261,12 +282,12 @@ RadosWriter::~RadosWriter()
 int ManifestObjectProcessor::next(uint64_t offset, uint64_t *pstripe_size)
 {
   // advance the manifest
-  int r = manifest_gen.create_next(offset);
+  int r = layout.advance(offset);
   if (r < 0) {
     return r;
   }
 
-  rgw_raw_obj stripe_obj = manifest_gen.get_cur_obj(store);
+  rgw_raw_obj stripe_obj = layout.current_object(*store);
 
   uint64_t chunk_size = 0;
   r = store->get_max_chunk_size(stripe_obj.pool, &chunk_size, dpp);
@@ -279,7 +300,7 @@ int ManifestObjectProcessor::next(uint64_t offset, uint64_t *pstripe_size)
   }
 
   chunk = ChunkProcessor(&writer, chunk_size);
-  *pstripe_size = manifest_gen.cur_stripe_max_size();
+  *pstripe_size = layout.stripe_capacity();
   return 0;
 }
 
@@ -293,8 +314,14 @@ int AtomicObjectProcessor::process_first_chunk(bufferlist&& data,
   return 0;
 }
 
-int AtomicObjectProcessor::prepare(optional_yield y)
+int AtomicObjectProcessor::prepare(optional_yield y,
+                                   const std::optional<uint64_t> expected_head_version)
 {
+  if (expected_head_version && *expected_head_version == 0) {
+    return -EINVAL;
+  }
+  head_version = expected_head_version;
+
   uint64_t max_head_chunk_size;
   uint64_t head_max_size = 0;
   uint64_t chunk_size = 0;
@@ -346,15 +373,13 @@ int AtomicObjectProcessor::prepare(optional_yield y)
 
   manifest.set_trivial_rule(head_max_size, stripe_size);
 
-  r = manifest_gen.create_begin(store->ctx(), &manifest,
-                                bucket_info.placement_rule,
-                                &tail_placement_rule,
-                                head_obj.bucket, head_obj);
+  r = layout.start(*store->ctx(), manifest, bucket_info.placement_rule,
+                   std::cref(tail_placement_rule), head_obj.bucket, head_obj);
   if (r < 0) {
     return r;
   }
 
-  rgw_raw_obj stripe_obj = manifest_gen.get_cur_obj(store);
+  rgw_raw_obj stripe_obj = layout.current_object(*store);
 
   r = writer.set_stripe_obj(stripe_obj);
   if (r < 0) {
@@ -382,14 +407,24 @@ int AtomicObjectProcessor::complete(
 				rgw_zone_set *zones_trace,
 				bool *pcanceled, 
 				const req_context& rctx,
-				uint32_t flags)
+				bool log_op,
+                                rgw::mutation_state *mutation_state)
 {
+  const auto logical = rgw::multipart::read_layout(attrs);
+  if (!logical) {
+    return logical.error();
+  }
+  if (*logical && (**logical).byte_size() != accounted_size) {
+    // A payload-changing rewrite cannot inherit the source's upload boundaries.
+    // Restore validates its cloud body against this record before calling complete().
+    attrs.erase(rgw::multipart::layout_attribute);
+  }
   int r = writer.drain();
   if (r < 0) {
     return r;
   }
   const uint64_t actual_size = get_actual_size();
-  r = manifest_gen.create_next(actual_size);
+  r = layout.advance(actual_size);
   if (r < 0) {
     return r;
   }
@@ -413,10 +448,12 @@ int AtomicObjectProcessor::complete(
   obj_op.meta.bucket_owner = bucket_info.owner;
   obj_op.meta.flags = PUT_OBJ_CREATE;
   obj_op.meta.olh_epoch = olh_epoch;
+  obj_op.meta.head_version = head_version;
   obj_op.meta.delete_at = delete_at;
   obj_op.meta.user_data = user_data;
   obj_op.meta.zones_trace = zones_trace;
   obj_op.meta.modify_tail = true;
+  obj_op.meta.report_mutation_state = nullptr != mutation_state;
 
   r = read_cloudtier_info_from_attrs(attrs, obj_op.meta.category, obj_op.meta.olh_epoch, manifest);
 
@@ -424,23 +461,19 @@ int AtomicObjectProcessor::complete(
     return r;
   }
 
+  auto conclude_mutation = track_head_mutation(writer, obj_op, mutation_state);
+
   r = obj_op.write_meta(actual_size, accounted_size, attrs, rctx,
-                        writer.get_trace(), flags & rgw::sal::FLAG_LOG_OP);
+                        writer.get_trace(), log_op);
+
   if (r < 0) {
-    if (r == -ETIMEDOUT) {
-      // The head object write may eventually succeed, clear the set of objects for deletion. if it
-      // doesn't ever succeed, we'll orphan any tail objects as if we'd crashed before that write
-      writer.clear_written();
-    }
     return r;
   }
-  if (!obj_op.meta.canceled) {
-    // on success, clear the set of objects for deletion
-    writer.clear_written();
-  }
+
   if (pcanceled) {
     *pcanceled = obj_op.meta.canceled;
   }
+
   return 0;
 }
 
@@ -488,26 +521,22 @@ int MultipartObjectProcessor::prepare_head()
 
   manifest.set_multipart_part_rule(stripe_size, part_num);
 
-  r = manifest_gen.create_begin(store->ctx(), &manifest,
-				bucket_info.placement_rule,
-				&tail_placement_rule,
-				target_obj.bucket, target_obj);
+  r = layout.start(*store->ctx(), manifest, bucket_info.placement_rule,
+                   std::cref(tail_placement_rule),
+                   target_obj.bucket, target_obj);
   if (r < 0) {
     return r;
   }
 
-  rgw_raw_obj stripe_obj = manifest_gen.get_cur_obj(store);
+  rgw_raw_obj stripe_obj = layout.current_object(*store);
   RGWSI_Tier_RADOS::raw_obj_to_obj(head_obj.bucket, stripe_obj, &head_obj);
   head_obj.index_hash_source = target_obj.key.name;
-
-  // point part uploads at the part head instead of the final multipart head
-  writer.set_head_obj(head_obj);
 
   r = writer.set_stripe_obj(stripe_obj);
   if (r < 0) {
     return r;
   }
-  stripe_size = manifest_gen.cur_stripe_max_size();
+  stripe_size = layout.stripe_capacity();
   set_head_chunk_size(stripe_size);
 
   chunk = ChunkProcessor(&writer, chunk_size);
@@ -536,14 +565,19 @@ int MultipartObjectProcessor::complete(
 			       rgw_zone_set *zones_trace,
 			       bool *pcanceled, 
 			       const req_context& rctx,
-			       uint32_t flags)
+			       uint32_t flags,
+			       rgw::mutation_state *mutation_state)
 {
+  if (mutation_state) {
+    *mutation_state = rgw::mutation_state::not_committed;
+  }
+
   int r = writer.drain();
   if (r < 0) {
     return r;
   }
   const uint64_t actual_size = get_actual_size();
-  r = manifest_gen.create_next(actual_size);
+  r = layout.advance(actual_size);
   if (r < 0) {
     return r;
   }
@@ -644,8 +678,16 @@ int MultipartObjectProcessor::complete(
       // The meta_obj_ref write may eventually succeed, clear the set of objects for deletion. if it
       // doesn't ever succeed, we'll orphan any tail objects as if we'd crashed before that write
       writer.clear_written();
+
+      if (mutation_state) {
+        *mutation_state = rgw::mutation_state::indeterminate;
+      }
     }
     return r == -ENOENT ? -ERR_NO_SUCH_UPLOAD : r;
+  }
+
+  if (mutation_state) {
+    *mutation_state = rgw::mutation_state::committed;
   }
 
   if (!obj_op.meta.canceled) {
@@ -658,7 +700,8 @@ int MultipartObjectProcessor::complete(
   return 0;
 }
 
-int AppendObjectProcessor::process_first_chunk(bufferlist &&data, rgw::sal::DataProcessor **processor)
+int AppendObjectProcessor::process_first_chunk(bufferlist &&data,
+                                               rgw::DataProcessor **processor)
 {
   int r = writer.write_exclusive(data);
   if (r < 0) {
@@ -732,11 +775,12 @@ int AppendObjectProcessor::prepare(optional_yield y)
   }
   manifest.set_multipart_part_rule(store->ctx()->_conf->rgw_obj_stripe_size, cur_part_num);
 
-  r = manifest_gen.create_begin(store->ctx(), &manifest, bucket_info.placement_rule, &tail_placement_rule, head_obj.bucket, head_obj);
+  r = layout.start(*store->ctx(), manifest, bucket_info.placement_rule,
+                   std::cref(tail_placement_rule), head_obj.bucket, head_obj);
   if (r < 0) {
     return r;
   }
-  rgw_raw_obj stripe_obj = manifest_gen.get_cur_obj(store);
+  rgw_raw_obj stripe_obj = layout.current_object(*store);
 
   uint64_t chunk_size = 0;
   r = store->get_max_chunk_size(stripe_obj.pool, &chunk_size, dpp);
@@ -748,7 +792,7 @@ int AppendObjectProcessor::prepare(optional_yield y)
     return r;
   }
 
-  uint64_t stripe_size = manifest_gen.cur_stripe_max_size();
+  uint64_t stripe_size = layout.stripe_capacity();
 
   uint64_t max_head_size = std::min(chunk_size, stripe_size);
   set_head_chunk_size(max_head_size);
@@ -757,6 +801,8 @@ int AppendObjectProcessor::prepare(optional_yield y)
   chunk = ChunkProcessor(&writer, chunk_size);
   stripe = StripeProcessor(&chunk, this, stripe_size);
 
+  ldpp_dout(dpp, 20) << "append ready: object=" << head_obj.key
+                     << " position=" << position << dendl;
   return 0;
 }
 
@@ -769,13 +815,14 @@ int AppendObjectProcessor::complete(
 			    const char *if_nomatch,
 			    const string *user_data, rgw_zone_set *zones_trace,
 			    bool *pcanceled,
-			    const req_context& rctx, uint32_t flags)
+			    const req_context& rctx, uint32_t flags,
+                            rgw::mutation_state *mutation_state)
 {
   int r = writer.drain();
   if (r < 0)
     return r;
   const uint64_t actual_size = get_actual_size();
-  r = manifest_gen.create_next(actual_size);
+  r = layout.advance(actual_size);
   if (r < 0) {
     return r;
   }
@@ -804,6 +851,7 @@ int AppendObjectProcessor::complete(
   obj_op.meta.appendable = true;
   obj_op.meta.if_match = if_match;
   obj_op.meta.if_nomatch = if_nomatch;
+  obj_op.meta.report_mutation_state = nullptr != mutation_state;
   //Add the append part number
   bufferlist cur_part_num_bl;
   using ceph::encode;
@@ -831,21 +879,20 @@ int AppendObjectProcessor::complete(
     });
     attrs[RGW_ATTR_ETAG] = std::move(etag_bl);
   }
+  // Capture the persisted ETag before publishing the head; allocation can fail.
+  if (effective_etag) {
+    *effective_etag = attrs.at(RGW_ATTR_ETAG).to_str();
+    if (!effective_etag->empty() && '\0' == effective_etag->back()) {
+      effective_etag->pop_back();
+    }
+  }
+  auto conclude_mutation = track_head_mutation(writer, obj_op, mutation_state);
   r = obj_op.write_meta(actual_size + cur_size,
 			accounted_size + *cur_accounted_size,
 			attrs, rctx, writer.get_trace(),
 			flags & rgw::sal::FLAG_LOG_OP);
   if (r < 0) {
-      if (r == -ETIMEDOUT) {
-      // The head object write may eventually succeed, clear the set of objects for deletion. if it
-      // doesn't ever succeed, we'll orphan any tail objects as if we'd crashed before that write
-      writer.clear_written();
-    }
     return r;
-  }
-  if (!obj_op.meta.canceled) {
-    // on success, clear the set of objects for deletion
-    writer.clear_written();
   }
   if (pcanceled) {
     *pcanceled = obj_op.meta.canceled;

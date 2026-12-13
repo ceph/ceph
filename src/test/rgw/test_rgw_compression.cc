@@ -4,6 +4,7 @@
 #include "gtest/gtest.h"
 
 #include "rgw_compression.h"
+#include "common/dout.h"
 
 class ut_get_sink : public RGWGetObj_Filter {
   bufferlist sink;
@@ -184,4 +185,210 @@ TEST(Compress, BillionZeros)
   decompress.handle_data(empty, 0, 0);
 
   ASSERT_EQ(d_sink.get_sink().length() , size*1000);
+}
+
+namespace {
+
+class ut_copy_transform final : public RGWRecompressDPF {
+  std::string compression_type;
+
+protected:
+  int get_decrypt_crypt(const DoutPrefixProvider *, optional_yield,
+                        const rgw::sal::Attrs&, std::unique_ptr<BlockCrypt> *crypt) override
+  {
+    *crypt = std::move(decrypt_crypt);
+    return decrypt_error;
+  }
+
+  int get_encrypt_crypt(const DoutPrefixProvider *, optional_yield,
+                        rgw::sal::Attrs&, std::unique_ptr<BlockCrypt> *) override
+  {
+    return encrypt_error;
+  }
+
+  const std::string& get_dest_compression() override { return compression_type; }
+  bool supports_compress_encrypted() override { return false; }
+  void mark_compressed() override { compressed = true; }
+
+public:
+  int decrypt_error = 0;
+  int encrypt_error = 0;
+  bool compressed = false;
+  std::unique_ptr<BlockCrypt> decrypt_crypt;
+
+  ut_copy_transform(uint64_t& size, const rgw::sal::Attrs& attrs,
+                    std::string compression = "none")
+    : RGWRecompressDPF(g_ceph_context, size, attrs), compression_type(std::move(compression))
+  {}
+};
+
+} // namespace
+
+TEST(CopyTransform, BindsBorrowedFilterForPlainAndEmptyData)
+{
+  NoDoutPrefix dpp {g_ceph_context, ceph_subsys_rgw};
+  for (const std::string original : {"selected bytes", ""}) {
+    bufferlist data;
+    data.append(original);
+    uint64_t size = original.size();
+    rgw::sal::Attrs attrs;
+    attrs[RGW_ATTR_ETAG].append("retained-etag");
+    ut_put_sink sink;
+    ut_copy_transform transform {size, attrs};
+    rgw::DataProcessorFactory& transfer = transform;
+    const auto bound = transfer.set_writer(sink, attrs, &dpp, null_yield);
+    ASSERT_TRUE(bound);
+    EXPECT_LE(0, bound->get().handle_data(data, 0, data.length()));
+    EXPECT_EQ(0, bound->get().flush());
+    EXPECT_EQ(original, sink.get_sink().to_str());
+    EXPECT_FALSE(transfer.finalize_attrs(attrs));
+    EXPECT_EQ("retained-etag", attrs.at(RGW_ATTR_ETAG).to_str());
+  }
+}
+
+TEST(CopyTransform, BindingErrorsDoNotExposeAFilterOrStreamBytes)
+{
+  NoDoutPrefix dpp {g_ceph_context, ceph_subsys_rgw};
+  for (const bool source_error : {false, true}) {
+    uint64_t size = 14;
+    rgw::sal::Attrs attrs;
+    ut_put_sink sink;
+    ut_copy_transform transform {size, attrs};
+    if (source_error) {
+      transform.decrypt_error = -EACCES;
+    } else {
+      transform.encrypt_error = -EACCES;
+    }
+    const auto bound = transform.set_writer(sink, attrs, &dpp, null_yield);
+    ASSERT_FALSE(bound);
+    EXPECT_EQ(-EACCES, bound.error());
+    EXPECT_EQ(0, sink.get_sink().length());
+    EXPECT_FALSE(transform.compressed);
+  }
+}
+
+TEST(CopyTransform, MalformedSourceCompressionCannotBindAStream)
+{
+  NoDoutPrefix dpp {g_ceph_context, ceph_subsys_rgw};
+  uint64_t size = 14;
+  rgw::sal::Attrs attrs;
+  attrs[RGW_ATTR_COMPRESSION].append("invalid");
+  ut_put_sink sink;
+  ut_copy_transform transform {size, attrs};
+  const auto bound = transform.set_writer(sink, attrs, &dpp, null_yield);
+  ASSERT_FALSE(bound);
+  EXPECT_EQ(-EIO, bound.error());
+  EXPECT_EQ(0, sink.get_sink().length());
+}
+
+TEST(CopyTransform, DecryptionRejectsMalformedLayoutBeforeBindingAStream)
+{
+  NoDoutPrefix dpp {g_ceph_context, ceph_subsys_rgw};
+  const std::string key(32, 'x');
+  for (const char *attribute : {RGW_ATTR_CRYPT_PARTS, RGW_ATTR_CRYPT_PART_NUMS}) {
+    for (const bool decrypt_available : {false, true}) {
+      uint64_t size = AEAD_ENCRYPTED_CHUNK_SIZE;
+      rgw::sal::Attrs attrs;
+      set_attr(attrs, RGW_ATTR_CRYPT_MODE, "SSE-C-AES256-GCM");
+      encode(uint32_t {2}, attrs[attribute]); // Truncated vector with a bounded element count.
+      ut_put_sink sink;
+      ut_copy_transform transform {size, attrs};
+      if (decrypt_available) {
+        transform.decrypt_crypt = AES_256_GCM_create(
+          &dpp, g_ceph_context, reinterpret_cast<const uint8_t *>(key.data()), key.size());
+        ASSERT_TRUE(transform.decrypt_crypt);
+      }
+      const auto bound = transform.set_writer(sink, attrs, &dpp, null_yield);
+      EXPECT_EQ(!decrypt_available, bool(bound));
+      if (!bound) EXPECT_EQ(-EIO, bound.error());
+      EXPECT_EQ(0, sink.get_sink().length());
+    }
+  }
+}
+
+TEST(CopyTransform, EmptyPartLengthsSuppressManifestFallbackDuringDecryption)
+{
+  NoDoutPrefix dpp {g_ceph_context, ceph_subsys_rgw};
+  const std::string key(32, 'x');
+  uint64_t size = AEAD_ENCRYPTED_CHUNK_SIZE;
+  rgw::sal::Attrs attrs;
+  set_attr(attrs, RGW_ATTR_CRYPT_MODE, "SSE-C-AES256-GCM");
+  encode(std::vector<size_t> {}, attrs[RGW_ATTR_CRYPT_PARTS]);
+  attrs[RGW_ATTR_MANIFEST].append("invalid");
+  ut_put_sink sink;
+  ut_copy_transform transform {size, attrs};
+  transform.decrypt_crypt = AES_256_GCM_create(
+    &dpp, g_ceph_context, reinterpret_cast<const uint8_t *>(key.data()), key.size());
+  ASSERT_TRUE(transform.decrypt_crypt);
+  const auto bound = transform.set_writer(sink, attrs, &dpp, null_yield);
+  ASSERT_TRUE(bound);
+  EXPECT_EQ(AEAD_CHUNK_SIZE, size);
+  EXPECT_EQ(0, sink.get_sink().length());
+}
+
+TEST(CopyTransform, DecompressionFinalizesAttributesAndLogicalSizeTogether)
+{
+  NoDoutPrefix dpp {g_ceph_context, ceph_subsys_rgw};
+  const auto plugin = Compressor::create(g_ceph_context, Compressor::COMP_ALG_ZLIB);
+  ASSERT_TRUE(plugin);
+  const std::string original(1 << 20, 'a');
+  bufferlist data;
+  data.append(original);
+  ut_put_sink compressed;
+  RGWPutObj_Compress compressor {g_ceph_context, plugin, &compressed};
+  ASSERT_EQ(0, compressor.process(std::move(data), 0));
+  ASSERT_EQ(0, compressor.process({}, original.size()));
+  ASSERT_TRUE(compressor.is_compressed());
+  RGWCompressionInfo source_info;
+  source_info.compression_type = plugin->get_type_name();
+  source_info.orig_size = original.size();
+  source_info.compressor_message = compressor.get_compressor_message();
+  source_info.blocks = std::move(compressor.get_compression_blocks());
+  rgw::sal::Attrs attrs;
+  encode(source_info, attrs[RGW_ATTR_COMPRESSION]);
+  uint64_t size = compressed.get_sink().length();
+  ASSERT_LT(size, original.size());
+  ut_put_sink sink;
+  // Passing the same attribute map exercises the source metadata ownership.
+  ut_copy_transform transform {size, attrs};
+  const auto bound = transform.set_writer(sink, attrs, &dpp, null_yield);
+  ASSERT_TRUE(bound);
+  EXPECT_EQ(original.size(), size);
+  EXPECT_LE(0, bound->get().handle_data(
+    compressed.get_sink(), 0, compressed.get_sink().length()));
+  EXPECT_EQ(0, bound->get().flush());
+  EXPECT_EQ(original, sink.get_sink().to_str());
+  EXPECT_EQ(std::optional<uint64_t> {original.size()}, transform.finalize_attrs(attrs));
+  EXPECT_FALSE(attrs.contains(RGW_ATTR_COMPRESSION));
+}
+
+TEST(CopyTransform, DestinationCompressionMetadataDescribesFlushedData)
+{
+  NoDoutPrefix dpp {g_ceph_context, ceph_subsys_rgw};
+  const std::string original(1 << 20, 'b');
+  bufferlist data;
+  data.append(original);
+  uint64_t size = original.size();
+  rgw::sal::Attrs attrs;
+  ut_put_sink sink;
+  ut_copy_transform transform {size, attrs, "zlib"};
+  const auto bound = transform.set_writer(sink, attrs, &dpp, null_yield);
+  ASSERT_TRUE(bound);
+  ASSERT_TRUE(transform.compressed);
+  EXPECT_LE(0, bound->get().handle_data(data, 0, data.length()));
+  EXPECT_EQ(0, bound->get().flush());
+  EXPECT_FALSE(transform.finalize_attrs(attrs));
+  bool compressed = false;
+  RGWCompressionInfo info;
+  ASSERT_EQ(0, rgw_compression_info_from_attrset(attrs, compressed, info));
+  ASSERT_TRUE(compressed);
+  EXPECT_EQ(original.size(), info.orig_size);
+  EXPECT_LT(sink.get_sink().length(), original.size());
+  ut_get_sink output;
+  RGWGetObj_Decompress decompress {g_ceph_context, &info, false, &output};
+  off_t first = 0;
+  off_t last = original.size() - 1;
+  ASSERT_EQ(0, decompress.fixup_range(first, last));
+  EXPECT_EQ(0, decompress.handle_data(sink.get_sink(), 0, sink.get_sink().length()));
+  EXPECT_EQ(original, output.get_sink().to_str());
 }

@@ -13,10 +13,16 @@
  *
  */
 
+#include "rgw_restore_types.h"
+#include "rgw_multipart_layout.h"
+#include "salad/integration/owner_bucket_metadata.h"
+#include "salad/implementation/rados_object_index.h"
+#include "salad/implementation/lua_scripts.h"
 #include <cerrno>
 #include <cstdlib>
 #include <string>
 #include <shared_mutex>
+#include <utility>
 
 #include <unistd.h>
 
@@ -47,6 +53,8 @@
 #include "rgw_lc_tier.h"
 #include "rgw_lc_tier.h"
 #include "rgw_mdlog.h"
+#include "rgw_multipart.h"
+#include "rgw_multipart_meta_filter.h"
 #include "rgw_multi.h"
 #include "rgw_obj_types.h"
 #include "rgw_oidc_provider.h"
@@ -72,6 +80,7 @@
 #include "rgw_tracer.h"
 #include "rgw_zone.h"
 #include "rgw_restore.h"
+#include "rgw_restore_rados.h"
 #include "rgw_multipart_meta_filter.h"
 #include "yield_completion.h"
 
@@ -90,10 +99,12 @@
 
 #include "account.h"
 #include "buckets.h"
+#include "salad/integration/owner_buckets.h"
 #include "group.h"
 #include "groups.h"
 #include "oidc.h"
 #include "rgw_pubsub.h"
+#include "rgw_pubsub_rados.h"
 #include "role.h"
 #include "roles.h"
 #include "topic.h"
@@ -111,8 +122,8 @@ namespace rgw::sal {
 // default number of entries to list with each bucket listing call
 // (use marker to bridge between calls)
 static constexpr size_t listing_max_entries = 1000;
-const std::string pubsub_oid_prefix = "pubsub.";
-const std::string pubsub_bucket_oid_infix  = ".bucket.";
+const std::string pubsub_oid_prefix {rgw::pubsub::rados::topics_prefix};
+const std::string pubsub_bucket_oid_infix {rgw::pubsub::rados::bucket_topics_infix};
 
 static int drain_aio(std::list<librados::AioCompletion*>& handles)
 {
@@ -130,24 +141,14 @@ static int drain_aio(std::list<librados::AioCompletion*>& handles)
   return ret;
 }
 
-// return the {user}.buckets or {account}.buckets object
-static rgw_raw_obj get_owner_buckets_obj(RGWSI_User* svc_user,
-                                         RGWSI_Zone* svc_zone,
+// Return the {user}.buckets or {account}.buckets object:
+static rgw_raw_obj get_owner_buckets_obj(RGWSI_User *user,
+                                         RGWSI_Zone *zone,
                                          const rgw_owner& owner)
 {
-  struct visitor {
-    RGWSI_User* svc_user;
-    RGWSI_Zone* svc_zone;
-
-    rgw_raw_obj operator()(const rgw_user& user) {
-      return svc_user->get_buckets_obj(user);
-    }
-    rgw_raw_obj operator()(const rgw_account_id& id) {
-      const RGWZoneParams& zone = svc_zone->get_zone_params();
-      return rgwrados::account::get_buckets_obj(zone, id);
-    }
-  };
-  return std::visit(visitor{svc_user, svc_zone}, owner);
+  return std::visit([user, zone](const auto& id) {
+    return rgwrados::buckets::get_owner_buckets_obj(*user, *zone, id);
+  }, owner);
 }
 
 static rgw_raw_obj get_owner_vector_buckets_obj(RGWSI_User* svc_user,
@@ -175,23 +176,12 @@ int RadosStore::list_buckets(const DoutPrefixProvider* dpp,
                              uint64_t max, bool need_stats,
                              BucketList& listing, optional_yield y)
 {
-  librados::Rados& rados = *getRados()->get_rados_handle();
-  const rgw_raw_obj& obj = get_owner_buckets_obj(svc()->user, svc()->zone, owner);
+  const rgw::salad::owner_bucket_request request {owner, tenant, marker, end_marker, max,
+    need_stats ? rgw::salad::owner_bucket_details::live_stats
+               : rgw::salad::owner_bucket_details::cached};
 
-  int ret = rgwrados::buckets::list(dpp, y, rados, obj, tenant,
-                                    marker, end_marker, max, listing);
-  if (ret < 0) {
-    return ret;
-  }
-
-  if (need_stats) {
-    ret = ctl()->bucket->read_buckets_stats(listing.buckets, y, dpp);
-    if (ret < 0 && ret != -ENOENT) {
-      ldpp_dout(dpp, 0) << "ERROR: could not get stats for buckets" << dendl;
-      return ret;
-    }
-  }
-  return 0;
+  return rgwrados::buckets::list(dpp, y, *getRados(), request,
+                                listing.buckets, listing.next_marker);
 }
 
 int RadosBucket::create(const DoutPrefixProvider* dpp,
@@ -1148,7 +1138,7 @@ int RadosBucket::purge_instance(const DoutPrefixProvider* dpp, optional_yield y)
            << "): " << cpp_strerror(-ret) << std::endl;
       return ret;
     }
-    ret = store->getRados()->bi_remove(dpp, bs);
+    ret = store->getRados()->bi_remove(dpp, bs, y);
     if (ret < 0) {
       cerr << "ERROR: failed to remove bucket index object: "
            << cpp_strerror(-ret) << std::endl;
@@ -1185,32 +1175,30 @@ std::unique_ptr<Object> RadosBucket::get_object(const rgw_obj_key& k)
   return std::make_unique<RadosObject>(this->store, k, this);
 }
 
-int RadosBucket::list(const DoutPrefixProvider* dpp, ListParams& params, int max, ListResults& results, optional_yield y)
+int RadosBucket::list(const DoutPrefixProvider* dpp, ListParams& params,
+                      int max, ListResults& results, optional_yield y)
 {
-  RGWRados::Bucket target(store->getRados(), get_info());
+  RGWRados::Bucket target {store->getRados(), get_info()};
   if (params.shard_id >= 0) {
     target.set_shard_id(params.shard_id);
   }
-  RGWRados::Bucket::List list_op(&target);
+  RGWRados::Bucket::List::Params request;
+  request.prefix = params.prefix;
+  request.delim = params.delim;
+  request.marker = params.marker;
+  request.ns = params.ns;
+  request.end_marker = params.end_marker;
+  request.enforce_ns = params.enforce_ns;
+  request.access_list_filter = params.access_list_filter;
+  request.force_check_filter = params.force_check_filter;
+  request.list_versions = params.list_versions;
+  request.allow_unordered = params.allow_unordered;
 
-  list_op.params.prefix = params.prefix;
-  list_op.params.delim = params.delim;
-  list_op.params.marker = params.marker;
-  list_op.params.ns = params.ns;
-  list_op.params.end_marker = params.end_marker;
-  list_op.params.ns = params.ns;
-  list_op.params.enforce_ns = params.enforce_ns;
-  list_op.params.access_list_filter = params.access_list_filter;
-  list_op.params.force_check_filter = params.force_check_filter;
-  list_op.params.list_versions = params.list_versions;
-  list_op.params.allow_unordered = params.allow_unordered;
-
-  int ret = list_op.list_objects(dpp, max, &results.objs, &results.common_prefixes, &results.is_truncated, y);
+  const auto ret = salad::domain::rgw::read_object_index(*dpp, target, std::move(request), max,
+    {results.objs, results.common_prefixes, results.next_marker, results.is_truncated}, y);
   if (ret >= 0) {
-    results.next_marker = list_op.get_next_marker();
     params.marker = results.next_marker;
   }
-
   return ret;
 }
 
@@ -1232,22 +1220,14 @@ int RadosBucket::list_multiparts(const DoutPrefixProvider *dpp,
 				 map<string, bool> *common_prefixes,
 				 bool *is_truncated, optional_yield y)
 {
-  rgw::sal::Bucket::ListParams params;
-  rgw::sal::Bucket::ListResults results;
+  auto page = ::rgw::multipart::read_multipart_uploads(
+    *dpp, *store->getRados(), get_info(), prefix, marker, delim, max_uploads, y);
+  if (!page) {
+    return page.error();
+  }
 
-  params.prefix = prefix;
-  params.delim = delim;
-  params.marker = marker;
-  params.ns = RGW_OBJ_NS_MULTIPART;
-  params.access_list_filter = MultipartMetaFilter;
-
-  int ret = list(dpp, params, max_uploads, results, y);
-
-  if (ret < 0)
-    return ret;
-
-  if (!results.objs.empty()) {
-    for (const rgw_bucket_dir_entry& dentry : results.objs) {
+  if (!page->uploads.empty()) {
+    for (const rgw_bucket_dir_entry& dentry : page->uploads) {
       rgw_obj_key key(dentry.key);
       const ACLOwner owner{
         .id = rgw_user(dentry.meta.owner),
@@ -1258,10 +1238,10 @@ int RadosBucket::list_multiparts(const DoutPrefixProvider *dpp,
     }
   }
   if (common_prefixes) {
-    *common_prefixes = std::move(results.common_prefixes);
+    *common_prefixes = std::move(page->common_prefixes);
   }
-  *is_truncated = results.is_truncated;
-  marker = params.marker.name;
+  *is_truncated = page->truncated;
+  marker = std::move(page->next_marker.name);
 
   return 0;
 }
@@ -1324,47 +1304,14 @@ int RadosBucket::abort_multiparts(const DoutPrefixProvider* dpp,
 }
 
 std::string RadosBucket::topics_oid() const {
-  return pubsub_oid_prefix + get_tenant() + pubsub_bucket_oid_infix + get_name() + "/" + get_marker();
+  return rgw::pubsub::rados::bucket_topics_oid(info);
 }
 
 int RadosBucket::read_topics(rgw_pubsub_bucket_topics& notifications,
     RGWObjVersionTracker* objv_tracker, optional_yield y, const DoutPrefixProvider *dpp)
 {
-  // read from cache
-  auto cache = store->getRados()->get_topic_cache();
-  const std::string key = store->svc()->zone->get_zone_params().log_pool.to_str() + topics_oid();
-  if (auto e = cache->find(key)) {
-    notifications = e->info;
-    return 0;
-  }
-
-  bufferlist bl;
-  rgw_cache_entry_info cache_info;
-  const int ret = rgw_get_system_obj(store->svc()->sysobj,
-                               store->svc()->zone->get_zone_params().log_pool,
-                               topics_oid(),
-                               bl,
-                               objv_tracker, nullptr,
-                               y, dpp, nullptr, &cache_info);
-  if (ret < 0) {
-    return ret;
-  }
-
-  auto iter = bl.cbegin();
-  try {
-    decode(notifications, iter);
-  } catch (buffer::error& err) {
-    ldpp_dout(dpp, 20) << " failed to decode bucket notifications from oid: " << topics_oid() << ". for bucket: "
-      << get_name() << ". error: " << err.what() << dendl;
-    return -EIO;
-  }
-
-  pubsub_bucket_topics_entry e;
-  e.info = notifications;
-  if (!cache->put(dpp, store->getRados()->svc.cache, key, &e, { &cache_info })) {
-    ldpp_dout(dpp, 10) << "couldn't put bucket topics cache entry" << dendl;
-  }
-  return 0;
+  return rgw::pubsub::rados::read_bucket_topics(
+    *store->getRados(), *dpp, get_info(), notifications, objv_tracker, y);
 }
 
 int RadosBucket::write_topics(const rgw_pubsub_bucket_topics& notifications,
@@ -1751,24 +1698,23 @@ int RadosBucket::commit_logging_object(const std::string& obj_name,
   RGWObjManifest manifest;
   manifest.set_prefix(obj_name);
   manifest.set_trivial_rule(0, max_obj_size);
-  RGWObjManifest::generator manifest_gen;
-  if (const auto ret = manifest_gen.create_begin(store->ctx(), &manifest,
-                                placement_rule,
-                                nullptr, // no special placment for tail
-                                get_key(),
-                                head_obj); ret < 0) {
+  rgw::object_layout::mutator layout;
+  if (const auto ret = layout.start(*store->ctx(), manifest, placement_rule,
+                                   std::nullopt,
+                                   get_key(), head_obj); ret < 0) {
     ldpp_dout(dpp, 1) << "ERROR: failed to create manifest when committing logging object. error: " <<
       ret << dendl;
     return ret;
   }
 
-  if (const auto ret = manifest_gen.create_next(size); ret < 0) {
+  if (const auto ret = layout.advance(size); ret < 0) {
     ldpp_dout(dpp, 1) << "ERROR: failed to add object to manifest when committing logging object. error: " <<
       ret << dendl;
     return ret;
   }
 
-  if (const auto expected_temp_obj = manifest_gen.get_cur_obj(store->getRados());
+  if (const auto expected_temp_obj =
+        layout.current_object(*store->getRados());
       temp_obj_name != expected_temp_obj.oid) {
     // TODO: cleanup temporary object, commit would never succeed
     ldpp_dout(dpp, 1) << "ERROR: temporary logging object name mismatch: '" <<
@@ -2445,23 +2391,6 @@ std::string RadosStore::zone_unique_trans_id(const uint64_t unique_num)
   return svc()->zone_utils->unique_trans_id(unique_num);
 }
 
-int RadosStore::get_zonegroup(const std::string& id,
-			      std::unique_ptr<ZoneGroup>* zonegroup)
-{
-  ZoneGroup* zg;
-  RGWZoneGroup rzg;
-  int r = svc()->zone->get_zonegroup(id, rzg);
-  if (r < 0)
-    return r;
-
-  zg = new RadosZoneGroup(this, rzg);
-  if (!zg)
-    return -ENOMEM;
-
-  zonegroup->reset(zg);
-  return 0;
-}
-
 int RadosStore::list_all_zones(const DoutPrefixProvider* dpp, std::list<std::string>& zone_ids)
 {
   return svc()->zone->list_zones(dpp, zone_ids);
@@ -2522,36 +2451,18 @@ std::unique_ptr<Notification> RadosStore::get_notification(
 }
 
 std::string RadosStore::topics_oid(const std::string& tenant) const {
-  return pubsub_oid_prefix + tenant;
+  return rgw::pubsub::rados::account_topics_oid(tenant);
 }
 
 int RadosStore::read_topics(const std::string& tenant, rgw_pubsub_topics& topics, RGWObjVersionTracker* objv_tracker,
         optional_yield y, const DoutPrefixProvider *dpp) {
-  bufferlist bl;
-  const int ret = rgw_get_system_obj(svc()->sysobj,
-                               svc()->zone->get_zone_params().log_pool,
-                               topics_oid(tenant),
-                               bl,
-                               objv_tracker,
-                               nullptr, y, dpp, nullptr);
-  if (ret < 0) {
-    return ret;
-  }
-
-  auto iter = bl.cbegin();
-  try {
-    decode(topics, iter);
-  } catch (buffer::error& err) {
-    ldpp_dout(dpp, 20) << " failed to decode topics from oid: " << topics_oid(tenant) <<
-      ". error: " << err.what() << dendl;
-    return -EIO;
-  }
-
-  return 0;
+  return rgw::pubsub::rados::read_account_topics(
+    *getRados(), *dpp, tenant, topics, objv_tracker, y);
 }
 
 int RadosStore::stat_topics_v1(const std::string& tenant, optional_yield y, const DoutPrefixProvider *dpp) {
-  return rgw_stat_system_obj(dpp, svc()->sysobj, svc()->zone->get_zone_params().log_pool, topics_oid(tenant), nullptr, nullptr, nullptr, y, nullptr);
+  return rgw::pubsub::rados::stat_account_topics(
+    *getRados(), *dpp, tenant, y);
 }
 
 int RadosStore::write_topics(const std::string& tenant, const rgw_pubsub_topics& topics, RGWObjVersionTracker* objv_tracker,
@@ -3029,9 +2940,10 @@ int RadosStore::list_vector_buckets(const DoutPrefixProvider* dpp,
   librados::Rados& rados = *getRados()->get_rados_handle();
   const rgw_raw_obj& obj = get_owner_vector_buckets_obj(svc()->user, svc()->zone, owner);
 
-  // the namespace takes the place of the tenant in the keys of the vector buckets
+  // The namespace takes the place of the tenant in vector-bucket keys.
   return rgwrados::buckets::list(dpp, y, rados, obj, ns,
-                                    marker, end_marker, max, listing);
+                                    marker, end_marker, max,
+                                    listing.buckets, listing.next_marker);
 }
 
 RadosObject::~RadosObject()
@@ -3081,6 +2993,36 @@ int RadosObject::list_parts(const DoutPrefixProvider* dpp, CephContext* cct,
 			   optional_yield y)
 {
   int ret{0};
+
+  const auto logical = rgw::multipart::read_layout(get_attrs());
+  if (!logical) {
+    return logical.error();
+  }
+  if (*logical) {
+    *truncated = false;
+    *next_marker = marker;
+    for (const auto& part : (**logical).parts) {
+      if (std::cmp_less_equal(part.number, marker)) {
+        continue;
+      }
+      if (max_parts < 1) {
+        *truncated = true;
+        break;
+      }
+      Object::Part value {};
+      value.part_number = part.number;
+      value.part_size = part.size;
+      if (part.checksum) {
+        value.cksum = *part.checksum;
+      }
+      if (const int error = each_func(value); error < 0) {
+        return error;
+      }
+      *next_marker = part.number;
+      --max_parts;
+    }
+    return 0;
+  }
 
   /* require an object with a manifest, so call to get_obj_state() must precede this */
   if (! manifest) {
@@ -3469,116 +3411,15 @@ int RadosObject::transition(Bucket* bucket,
 }
 
 int RadosObject::restore_obj_from_cloud(Bucket* bucket,
-                                  rgw::sal::PlacementTier* tier,
-                          	  CephContext* cct,
-                                  std::optional<uint64_t> days,
-				  bool& in_progress,
-				  uint64_t& size,
-                                  const DoutPrefixProvider* dpp, 
-                                  optional_yield y)
+                                       rgw::sal::PlacementTier* tier,
+                                       CephContext*, std::optional<uint64_t> days,
+                                       bool& in_progress, uint64_t& size,
+                                       const DoutPrefixProvider* dpp, optional_yield y)
 {
-  /* init */
-  rgw::sal::RadosPlacementTier* rtier = static_cast<rgw::sal::RadosPlacementTier*>(tier);
-  string id = "cloudid";
-  string endpoint = rtier->get_rt().t.s3.endpoint;
-  RGWAccessKey key = rtier->get_rt().t.s3.key;
-  string region = rtier->get_rt().t.s3.region;
-  HostStyle host_style = rtier->get_rt().t.s3.host_style;
-  const rgw::sal::ZoneGroup& zonegroup = store->get_zone()->get_zonegroup();
-  // extract owner (user_id or account_id depending on ownership type)
-  std::string owner;
-  if (const auto* acct = std::get_if<rgw_account_id>(&bucket->get_owner()); acct) {
-    owner = *acct;
-  } else if (const auto* user = std::get_if<rgw_user>(&bucket->get_owner()); user) {
-    owner = user->id;
-  }
-  string bucket_name = rtier->get_rt().t.s3.make_target_bucket_name(
-      zonegroup.get_name(),
-      tier->get_storage_class(), bucket->get_name(),
-      bucket->get_tenant(), owner);
-  int ret = 0;
-
-  auto& attrs = get_attrs();
-  RGWObjTier tier_config;
-
-  auto attr_iter = attrs.find(RGW_ATTR_MANIFEST);
-  if (attr_iter != attrs.end()) {
-    RGWObjManifest m;
-    try {
-      using ceph::decode;
-      decode(m, attr_iter->second);
-      m.get_tier_config(&tier_config);
-    } catch (const std::exception& e) {
-      ldpp_dout(dpp, -1) << "Error reading manifest of object:" << get_key() << dendl;
-      return -EIO;
-    }
-  }
-
-  // update tier_config in case tier params are updated
-  tier_config.tier_placement = rtier->get_rt();
-
-  rgw_bucket_dir_entry ent;
-  ent.key.name = get_key().name;
-  ent.key.instance = get_key().instance;
-  ent.meta.accounted_size = ent.meta.size = get_size();
-  ent.meta.etag = "" ;
-
-  if (!ent.key.instance.empty()) { // non-current versioned object
-    ent.flags |= rgw_bucket_dir_entry::FLAG_VER;
-  }
-
-  /* Create RGW REST connection */
-  S3RESTConn conn(cct, id, { endpoint }, key, zonegroup.get_id(), region, host_style);
-
-  // save source cloudtier storage class
-  RGWLCCloudTierCtx tier_ctx(cct, dpp, ent, store, bucket->get_info(),
-           this, conn, bucket_name,
-           rtier->get_rt().t.s3.target_storage_class,
-           rtier->get_rt().t.s3.target_by_bucket, y);
-  tier_ctx.acl_mappings = rtier->get_rt().t.s3.acl_mappings;
-  tier_ctx.multipart_min_part_size = rtier->get_rt().t.s3.multipart_min_part_size;
-  tier_ctx.multipart_sync_threshold = rtier->get_rt().t.s3.multipart_sync_threshold;
-  tier_ctx.storage_class = tier->get_storage_class();
-  tier_ctx.restore_storage_class = rtier->get_rt().restore_storage_class;
-  tier_ctx.tier_type = rtier->get_rt().tier_type;
-  tier_ctx.location_constraint = rtier->get_rt().t.s3.location_constraint;
-  tier_ctx.retain_current_version = rtier->get_rt().retain_current_version;
-
-  ldpp_dout(dpp, 20) << "Restoring object(" << get_key() << ") from the cloud endpoint(" << endpoint << ")" << dendl;
-
-  if (days && days == 0) {
-    ldpp_dout(dpp, 0) << "Days = 0 not valid; Not restoring object (" << get_key() << ") from the cloud endpoint(" << endpoint << ")" << dendl;
-    return 0;
-  }
-
-  /* Restore object from the cloud endpoint.
-   * All restore related status and attrs are set as part of object download to
-   * avoid any races */
-  ret = store->getRados()->restore_obj_from_cloud(tier_ctx, *rados_ctx,
-                                bucket->get_info(), get_obj(),
-                                tier_config, days, in_progress, size, dpp, y);
-
-  if (ret < 0) { //failed to restore
-    ldpp_dout(dpp, 0) << "Restoring object(" << get_key() << ") from the cloud endpoint(" << endpoint << ") failed, ret=" << ret << dendl;
-
-    rgw_placement_rule target_placement;
-    target_placement.inherit_from(tier_ctx.bucket_info.placement_rule);
-    target_placement.storage_class = tier->get_storage_class();
-
-    /* Reset HEAD object as CloudTiered */
-    int reset_ret = write_cloud_tier(dpp, y, tier_ctx.o.versioned_epoch,
-			   tier, tier_ctx.is_multipart_upload,
-			   target_placement, tier_ctx.obj);
-
-    if (reset_ret < 0) {
-      ldpp_dout(dpp, 0) << " Reset to cloud_tier of object(" << get_key() << ") from the cloud endpoint(" << endpoint << ") failed, ret=" << reset_ret << dendl;
-    }
-    return ret;
-  }
-
-  ldpp_dout(dpp, 20) << "Successfully restored object(" << get_key() << ") from the cloud endpoint(" << endpoint << ")" << dendl;
-
-  return ret;
+  const auto& native_tier = static_cast<RadosPlacementTier*>(tier)->get_rt();
+  return rgw::restore::restore_object(
+    dpp, *store->getRados(), native_tier,
+    {bucket->get_info(), *rados_ctx, get_key()}, days, in_progress, size, y);
 }
 
 int RadosObject::transition_to_cloud(Bucket* bucket,
@@ -3665,143 +3506,6 @@ int RadosObject::transition_to_cloud(Bucket* bucket,
   return ret;
 }
 
-/*
- * If the object is restored temporarily and is expired, delete the data and
- * reset the HEAD object as cloud-transitioned.
- */
-int RadosObject::handle_obj_expiry(const DoutPrefixProvider* dpp, optional_yield y) {
-  int ret = 0;
-
-  /* once bucket versioning is enabled, the non-current entries with
-   * instance empty should have instance set to "null" to be able
-   * to correctly read its olh version entry.
-   */
-  rgw_obj_key& obj_key = get_key();
-  rgw::sal::Bucket* bucket = get_bucket();
-
-  if (obj_key.instance.empty() && bucket->versioned()) {
-    obj_key.instance = "null";
-  }
-
-  ret = get_obj_attrs(y, dpp);
-  if (ret < 0) {
-    ldpp_dout(dpp, -1) << "handle_obj_expiry Obj:" << get_key() << 
-	    ", getting object attrs failed ret=" << ret << dendl;
-    return ret;
-  }
-
-  if (obj_key.instance == "null") {
-    obj_key.instance.clear();
-  }
-
-  // ensure object is not overwritten and is really expired
-  if (!is_expired()) {
-    return 0;
-  }
-
-  set_atomic(true);
-  map<string, bufferlist> attrs = get_attrs();
-  RGWRados::Object op_target(store->getRados(), bucket->get_info(), *rados_ctx, get_obj());
-  RGWRados::Object::Write obj_op(&op_target);
-	Object* obj = (Object*)this;
-
-  bufferlist bl;
-  auto attr_iter = attrs.find(RGW_ATTR_RESTORE_TYPE);
-  if (attr_iter != attrs.end()) {
-    using ceph::decode;
-    rgw::sal::RGWRestoreType restore_type;
-    decode(restore_type, attr_iter->second);
-    if (restore_type == rgw::sal::RGWRestoreType::Temporary) {
-      ldpp_dout(dpp, 10) << "Expiring temporary restored Obj:" << get_key() << dendl;
-
-      attr_iter = attrs.find(RGW_ATTR_MANIFEST);
-      if (attr_iter != attrs.end()) {
-        RGWObjManifest m;
-        try {
-          using ceph::decode;
-          decode(m, attr_iter->second);
-          obj_op.meta.modify_tail = true;
-          obj_op.meta.flags = PUT_OBJ_CREATE;
-          obj_op.meta.category = RGWObjCategory::CloudTiered;
-          obj_op.meta.delete_at = real_time();
-          bufferlist blo;
-          obj_op.meta.data = &blo;
-          obj_op.meta.if_match = NULL;
-          obj_op.meta.if_nomatch = NULL;
-          obj_op.meta.user_data = NULL;
-          obj_op.meta.zones_trace = NULL;
-          obj_op.meta.set_mtime = state.mtime;
-
-          RGWObjManifest *pmanifest;
-          pmanifest = &m;
-
-          Object* head_obj = (Object*)this;
-          RGWObjTier tier_config;
-          m.get_tier_config(&tier_config);
-	
-          rgw_placement_rule target_placement(pmanifest->get_head_placement_rule(), tier_config.name);
-
-          pmanifest->set_head(target_placement, head_obj->get_obj(), 0);
-          pmanifest->set_tail_placement(target_placement, head_obj->get_obj().bucket);
-          pmanifest->set_obj_size(0);
-          obj_op.meta.manifest = pmanifest;
-
-          auto v_iter = attrs.find(RGW_ATTR_RESTORE_VERSIONED_EPOCH);
-          if (v_iter != attrs.end()) {
-            uint64_t versioned_epoch;
-            using ceph::decode;
-            decode(versioned_epoch, v_iter->second);
-            obj_op.meta.olh_epoch = versioned_epoch;
-          }
-
-          // erase restore attrs
-          attrs.erase(RGW_ATTR_RESTORE_STATUS);
-          attrs.erase(RGW_ATTR_RESTORE_TYPE);
-          attrs.erase(RGW_ATTR_RESTORE_TIME);
-          attrs.erase(RGW_ATTR_RESTORE_EXPIRY_DATE);
-          attrs.erase(RGW_ATTR_CLOUDTIER_STORAGE_CLASS);
-      	  attrs.erase(RGW_ATTR_RESTORE_VERSIONED_EPOCH);
-      	  attrs.erase(RGW_ATTR_DELETE_AT);
-
-          bufferlist bl;
-          bl.append(tier_config.name);
-          attrs[RGW_ATTR_STORAGE_CLASS] = bl;
-	  {
-	    ceph::real_time deletion_time = real_clock::now();
-	    bufferlist bl;
-	    encode(deletion_time, bl);
-	    attrs[RGW_ATTR_INTERNAL_MTIME] = std::move(bl);
-	  }
-          const req_context rctx{dpp, y, nullptr};
-          ret = obj_op.write_meta(0, 0, attrs, rctx, head_obj->get_trace(), false);
-
-          // send notification in case the temporary copy of restored obj is expired
-          if (!ret) { //send notification
-            string etag;
-            attr_iter = attrs.find(RGW_ATTR_ETAG);
-            if (attr_iter != attrs.end()) {
-              etag = rgw_bl_str(attr_iter->second);
-            }
-            store->get_rgwrestore()->send_notification(dpp, store, this, bucket, etag, 0,
-                      get_obj().key.instance,
-                      {rgw::notify::ObjectRestoreExpired}, y);
-
-          }
-        } catch (const buffer::end_of_buffer&) {
-          // ignore empty manifest; it's not cloud-tiered
-        } catch (const std::exception& e) {
-        }
-      }
-      return ret;
-    }
-  }
-  // object is not restored/temporary; go for regular deletion
-    ldpp_dout(dpp, 10) << "Deleting expired obj:" << get_key() << dendl;
-
-    ret = obj->delete_object(dpp, null_yield, rgw::sal::FLAG_LOG_OP, nullptr, nullptr);
-
-  return ret;
-}
 int RadosObject::write_cloud_tier(const DoutPrefixProvider* dpp,
 				  optional_yield y,
 				  uint64_t olh_epoch,
@@ -3812,6 +3516,13 @@ int RadosObject::write_cloud_tier(const DoutPrefixProvider* dpp,
 {
   rgw::sal::RadosPlacementTier* rtier = static_cast<rgw::sal::RadosPlacementTier*>(tier);
   map<string, bufferlist> attrs = get_attrs();
+  if (store->ctx()->_conf.get_val<bool>("rgw_preserve_multipart_layout")) {
+    const int captured = rgw::multipart::capture_completed_layout(
+      *dpp, *store->getRados(), bucket->get_info(), *rados_ctx, attrs, y);
+    if (captured < 0) {
+      return captured;
+    }
+  }
   rgw_obj_key& obj_key = get_key();
   // bi expects empty instance for the entries created when bucket versioning
   // is not enabled or suspended.
@@ -4084,7 +3795,12 @@ int RadosObject::delete_object(const DoutPrefixProvider* dpp,
     : bucket->get_info().versioning_status();
   del_op.params.remove_objs = remove_objs;
   if (objv) {
-      del_op.params.check_objv = objv->version_for_check();
+    const auto& key = del_target.get_obj().key;
+    // Older MPU metadata can have no class version until its first part write.
+    del_op.params.check_objv = RGW_OBJ_NS_MULTIPART == key.ns &&
+                              key.name.ends_with(rgw::multipart::metadata_suffix)
+      ? objv->version_for_read()
+      : objv->version_for_check();
   }
 
   // convert flags to bool params
@@ -4301,118 +4017,12 @@ int RadosMultipartUpload::cleanup_part_history(const DoutPrefixProvider* dpp,
 }
 
 
-int RadosMultipartUpload::abort(const DoutPrefixProvider *dpp, CephContext *cct, optional_yield y)
+int RadosMultipartUpload::abort(
+  const DoutPrefixProvider *dpp, CephContext *, const optional_yield y)
 {
-  std::unique_ptr<rgw::sal::Object> meta_obj = get_meta_obj();
-  meta_obj->set_in_extra_data(true);
-  meta_obj->set_hash_source(mp_obj.get_key());
-  cls_rgw_obj_chain chain;
-  list<rgw_obj_index_key> remove_objs;
-  bool truncated;
-  int marker = 0;
-  int ret = 0;
-  uint64_t parts_accounted_size = 0;
-
-  prefix_map_t processed_prefixes;
-
-  static constexpr auto MAX_DELETE_RETRIES = 15u;
-  for (auto i = 0u; i < MAX_DELETE_RETRIES; i++) {
-    ret = meta_obj->get_obj_attrs(y, dpp);
-    if (ret < 0) {
-      ldpp_dout(dpp, 0) << __func__ << ": ERROR: failed to get obj attrs, obj=" << meta_obj
-                        << " ret=" << ret << dendl;
-      return (ret == -ENOENT) ? -ERR_NO_SUCH_UPLOAD : ret;
-    }
-
-    RGWObjVersionTracker objv_tracker = meta_obj->get_version_tracker();
-
-    do {
-      ret = list_parts(dpp, cct, 1000, marker, &marker, &truncated, y);
-      if (ret < 0) {
-        ldpp_dout(dpp, 20) << __func__ << ": RadosMultipartUpload::list_parts returned " << ret << dendl;
-        return (ret == -ENOENT) ? -ERR_NO_SUCH_UPLOAD : ret;
-      }
-
-      for (auto part_it = parts.begin(); part_it != parts.end(); ++part_it) {
-        RadosMultipartPart* obj_part = dynamic_cast<RadosMultipartPart*>(part_it->second.get());
-
-        if (obj_part->info.manifest.empty()) {
-          std::unique_ptr<rgw::sal::Object> obj = bucket->get_object(
-            rgw_obj_key(obj_part->oid, std::string(), RGW_OBJ_NS_MULTIPART));
-          obj->set_hash_source(mp_obj.get_key());
-          ret = obj->delete_object(dpp, y, 0, nullptr, nullptr);
-          if (ret < 0 && ret != -ENOENT)
-            return ret;
-        } else {
-          auto manifest_prefix = obj_part->info.manifest.get_prefix();
-          auto [it, inserted] = processed_prefixes.emplace(obj_part->info.num, boost::container::flat_set<std::string>{});
-          if (not manifest_prefix.empty()) {
-            if (it->second.find(manifest_prefix) != it->second.end()) {
-              continue;
-            }
-            it->second.emplace(manifest_prefix);
-          }
-
-          auto target = meta_obj->get_obj();
-          store->getRados()->update_gc_chain(dpp, target, obj_part->info.manifest, &chain);
-          RGWObjManifest::obj_iterator oiter = obj_part->info.manifest.obj_begin(dpp);
-          if (oiter != obj_part->info.manifest.obj_end(dpp)) {
-            std::unique_ptr<rgw::sal::Object> head = bucket->get_object(rgw_obj_key());
-            rgw_raw_obj raw_head = oiter.get_location().get_raw_obj(store->getRados());
-            dynamic_cast<rgw::sal::RadosObject*>(head.get())->raw_obj_to_obj(raw_head);
-
-            rgw_obj_index_key key;
-            head->get_key().get_index_key(&key);
-            remove_objs.push_back(key);
-
-            cleanup_part_history(dpp, null_yield, obj_part, remove_objs, it->second);
-          }
-        }
-        parts_accounted_size += obj_part->info.accounted_size;
-      }
-    } while (truncated);
-
-    if (store->getRados()->get_gc() == nullptr) {
-      //Delete objects inline if gc hasn't been initialised (in case when bypass gc is specified)
-      store->getRados()->delete_objs_inline(dpp, chain, mp_obj.get_upload_id(), y);
-    } else {
-      /* use upload id as tag and do it synchronously */
-      auto [ret, leftover_chain] = store->getRados()->send_chain_to_gc(chain, mp_obj.get_upload_id(), y);
-      if (ret < 0 && leftover_chain) {
-        ldpp_dout(dpp, 5) << __func__ << ": gc->send_chain() returned " << ret << dendl;
-        if (ret == -ENOENT) {
-          return -ERR_NO_SUCH_UPLOAD;
-        }
-        //Delete objects inline if send chain to gc fails
-        store->getRados()->delete_objs_inline(dpp, *leftover_chain, mp_obj.get_upload_id(), y);
-      }
-    }
-
-    std::unique_ptr<rgw::sal::Object::DeleteOp> del_op = meta_obj->get_delete_op();
-    del_op->params.bucket_owner = bucket->get_info().owner;
-    del_op->params.versioning_status = 0;
-    if (!remove_objs.empty()) {
-      del_op->params.remove_objs = &remove_objs;
-    }
-
-    del_op->params.abortmp = true;
-    del_op->params.parts_accounted_size = parts_accounted_size;
-    del_op->params.objv_tracker = &objv_tracker;
-
-    // and also remove the metadata obj
-    ret = del_op->delete_obj(dpp, y, 0);
-    if (ret != -ECANCELED) {
-      if (ret < 0) {
-        ldpp_dout(dpp, 20) << __func__ << ": del_op.delete_obj returned " << ret << dendl;
-      }
-      break;
-    }
-    ldpp_dout(dpp, 20) << "deleting meta_obj is cancelled due to mismatch cls_version: " << objv_tracker << dendl;
-    chain.objs.clear();
-    marker = 0;
-  }
-
-  return (ret == -ENOENT) ? -ERR_NO_SUCH_UPLOAD : ret;
+  return rgw::multipart::abort_multipart_upload(
+    *dpp, *store->getRados(), bucket->get_info(), mp_obj, std::nullopt,
+    y).code;
 }
 
 std::unique_ptr<rgw::sal::Object> RadosMultipartUpload::get_meta_obj()
@@ -4422,417 +4032,112 @@ std::unique_ptr<rgw::sal::Object> RadosMultipartUpload::get_meta_obj()
 
 int RadosMultipartUpload::init(const DoutPrefixProvider *dpp, optional_yield y, ACLOwner& owner, rgw_placement_rule& dest_placement, rgw::sal::Attrs& attrs)
 {
-  int ret;
-  std::string oid = mp_obj.get_key();
-  RGWObjectCtx obj_ctx(store);
-  const req_context rctx{dpp, y, nullptr};
+  const auto object_name = mp_obj.get_key();
+  multipart_upload_info information {
+    .dest_placement = dest_placement,
+    .obj_retention_exist = obj_retention.has_value(),
+    .obj_legal_hold_exist = obj_legal_hold.has_value(),
+    .obj_retention = obj_retention.value_or(RGWObjectRetention {}),
+    .obj_legal_hold = obj_legal_hold.value_or(RGWObjectLegalHold {}),
+    .cksum_type = cksum_type,
+    .cksum_flags = cksum_flags
+  };
+  auto result = rgw::multipart::initiate_multipart_upload(
+    *dpp, *store->getRados(), bucket->get_info(),
+    rgw_obj_key {object_name}, owner, initiator, information, attrs, get_trace(), y);
 
-  do {
-    char buf[33];
-    string tmp_obj_name;
-    std::unique_ptr<rgw::sal::Object> obj;
-    gen_rand_alphanumeric(store->ctx(), buf, sizeof(buf) - 1);
-    std::string upload_id = MULTIPART_UPLOAD_ID_PREFIX; /* v2 upload id */
-    upload_id.append(buf);
+  if (0 <= result.code) {
+    mp_obj.init(object_name, result.upload_id);
+    mtime = result.mtime;
+  }
 
-    mp_obj.init(oid, upload_id);
-    tmp_obj_name = mp_obj.get_meta();
-
-    obj = bucket->get_object(rgw_obj_key(tmp_obj_name, string(), mp_ns));
-    // the meta object will be indexed with 0 size, we c
-    obj->set_in_extra_data(true);
-    obj->set_hash_source(oid);
-
-
-    const RGWBucketInfo& bucket_info = obj->get_bucket()->get_info();
-
-    RGWRados::Object op_target(store->getRados(), bucket_info,
-			       obj_ctx, obj->get_obj());
-    RGWRados::Object::Write obj_op(&op_target);
-
-    op_target.set_versioning_disabled(true); /* no versioning for multipart meta */
-    obj_op.meta.owner = owner;
-    obj_op.meta.bucket_owner = bucket_info.owner;
-    obj_op.meta.category = RGWObjCategory::MultiMeta;
-    obj_op.meta.flags = PUT_OBJ_CREATE_EXCL;
-    obj_op.meta.mtime = &mtime;
-
-    multipart_upload_info upload_info;
-    upload_info.dest_placement = dest_placement;
-    upload_info.cksum_type = cksum_type;
-    upload_info.cksum_flags = cksum_flags;
-
-    if (obj_legal_hold) {
-      upload_info.obj_legal_hold_exist = true;
-      upload_info.obj_legal_hold = (*obj_legal_hold);
-    }
-    if (obj_retention) {
-      upload_info.obj_retention_exist = true;
-      upload_info.obj_retention = (*obj_retention);
-    }
-
-    bufferlist bl;
-    encode(upload_info, bl);
-    obj_op.meta.data = &bl;
-
-    ret = obj_op.write_meta(bl.length(), 0, attrs, rctx, get_trace(), false);
-  } while (ret == -EEXIST);
-
-  return ret;
+  return result.code;
 }
 
-int RadosMultipartUpload::list_parts(const DoutPrefixProvider *dpp, CephContext *cct,
+int RadosMultipartUpload::list_parts(const DoutPrefixProvider *dpp, CephContext *,
 				     int num_parts, int marker,
 				     int *next_marker, bool *truncated, optional_yield y,
 				     bool assume_unsorted)
 {
-  map<string, bufferlist> parts_map;
-  map<string, bufferlist>::iterator iter;
+  auto page = rgw::multipart::read_multipart_parts(
+    *dpp, *store->getRados(), bucket->get_info(), mp_obj,
+    std::max(num_parts, 0), std::max(marker, 0), y, assume_unsorted);
 
-  rgw_obj_key key(get_meta(), std::string(), RGW_OBJ_NS_MULTIPART);
-  rgw_obj obj(bucket->get_key(), key);
-  obj.in_extra_data = true;
-
-  rgw_raw_obj raw_obj;
-  store->getRados()->obj_to_raw(bucket->get_placement_rule(), obj, &raw_obj);
-  auto sysobj = store->svc()->sysobj->get_obj(raw_obj);
-
-  bool sorted_omap = is_v2_upload_id(get_upload_id()) && !assume_unsorted;
+  if (!page) {
+    return page.error();
+  }
 
   parts.clear();
 
-  int ret;
-  if (sorted_omap) {
-    string p;
-    p = "part.";
-    char buf[32];
-
-    snprintf(buf, sizeof(buf), "%08d", marker);
-    p.append(buf);
-
-    ret = sysobj.omap().get_vals(dpp, p, num_parts + 1, &parts_map,
-                                 nullptr, y);
-  } else {
-    ret = sysobj.omap().get_all(dpp, &parts_map, y);
-  }
-  if (ret < 0) {
-    return ret;
-  }
-
-  int i;
-  int last_num = 0;
-
-  uint32_t expected_next = marker + 1;
-
-  for (i = 0, iter = parts_map.begin();
-       (i < num_parts || !sorted_omap) && iter != parts_map.end();
-       ++iter, ++i) {
-    bufferlist& bl = iter->second;
-    auto bli = bl.cbegin();
-    std::unique_ptr<RadosMultipartPart> part = std::make_unique<RadosMultipartPart>();
-    try {
-      decode(part->info, bli);
-    } catch (buffer::error& err) {
-      ldpp_dout(dpp, 0) << "ERROR: could not part info, caught buffer::error" <<
-	dendl;
-      return -EIO;
-    }
-    if (sorted_omap) {
-      if (part->info.num != expected_next) {
-        /* ouch, we expected a specific part num here, but we got a
-         * different one. Either a part is missing, or it could be a
-         * case of mixed rgw versions working on the same upload,
-         * where one gateway doesn't support correctly sorted omap
-         * keys for multipart upload just assume data is unsorted.
-         */
-        return list_parts(dpp, cct, num_parts, marker, next_marker, truncated, y, true);
-      }
-      expected_next++;
-    }
-    if (sorted_omap ||
-      (int)part->info.num > marker) {
-      last_num = part->info.num;
-      parts[part->info.num] = std::move(part);
-    }
-  }
-
-  if (sorted_omap) {
-    if (truncated) {
-      *truncated = (iter != parts_map.end());
-    }
-  } else {
-    /* rebuild a map with only num_parts entries */
-    std::map<uint32_t, std::unique_ptr<MultipartPart>> new_parts;
-    std::map<uint32_t, std::unique_ptr<MultipartPart>>::iterator piter;
-    for (i = 0, piter = parts.begin();
-	 i < num_parts && piter != parts.end();
-	 ++i, ++piter) {
-      last_num = piter->first;
-      new_parts[piter->first] = std::move(piter->second);
-    }
-
-    if (truncated) {
-      *truncated = (piter != parts.end());
-    }
-
-    parts.swap(new_parts);
+  for (auto& [part_number, part] : page->parts) {
+    parts.emplace(
+      part_number, std::make_unique<RadosMultipartPart>(std::move(part)));
   }
 
   if (next_marker) {
-    *next_marker = last_num;
+    *next_marker = page->next_marker;
+  }
+
+  if (truncated) {
+    *truncated = page->truncated;
   }
 
   return 0;
 }
 
-int RadosMultipartUpload::complete(const DoutPrefixProvider *dpp,
-				   optional_yield y, CephContext* cct,
-				   map<int, string>& part_etags,
-				   list<rgw_obj_index_key>& remove_objs,
-				   uint64_t& accounted_size, bool& compressed,
-				   RGWCompressionInfo& cs_info, off_t& ofs,
-				   std::string& tag, ACLOwner& owner,
-				   uint64_t olh_epoch,
-				   rgw::sal::Object* target_obj,
-				   prefix_map_t& processed_prefixes,
-           const char *if_match,
-           const char *if_nomatch)
+int RadosMultipartUpload::complete(
+  const DoutPrefixProvider *dpp,
+  const optional_yield y,
+  CephContext *,
+  std::map<int, std::string>& part_etags,
+  std::list<rgw_obj_index_key>& remove_objs,
+  std::uint64_t& accounted_size,
+  bool& compressed,
+  RGWCompressionInfo& cs_info,
+  off_t& ofs,
+  std::string& tag,
+  ACLOwner& owner,
+  const std::uint64_t olh_epoch,
+  rgw::sal::Object *target_obj,
+  prefix_map_t& processed_prefixes,
+  const char *if_match,
+  const char *if_nomatch)
 {
-  char final_etag[CEPH_CRYPTO_MD5_DIGESTSIZE];
-  MD5 hash;
-  // Allow use of MD5 digest in FIPS mode for non-cryptographic purposes
-  hash.SetFlags(EVP_MD_CTX_FLAG_NON_FIPS_ALLOW);
-  bool truncated;
-  int ret;
+  auto& target = static_cast<RadosObject&>(*target_obj);
+  auto upload_state = rgw::multipart::read_multipart_upload(
+    *dpp, *store->getRados(), bucket->get_info(), mp_obj, y);
 
-  int total_parts = 0;
-  int handled_parts = 0;
-  int max_parts = 1000;
-  int marker = 0;
-  uint64_t min_part_size = cct->_conf->rgw_multipart_min_part_size;
-  auto etags_iter = part_etags.begin();
-  rgw::sal::Attrs& attrs = target_obj->get_attrs();
-
-  // Check if this is AEAD encryption to track plaintext size
-  bool is_aead = false;
-  uint64_t plaintext_ofs = 0;
-  auto mode_iter = attrs.find(RGW_ATTR_CRYPT_MODE);
-  if (mode_iter != attrs.end()) {
-    std::string crypt_mode = mode_iter->second.to_str();
-    is_aead = is_aead_mode(crypt_mode);
-  }
-  // AEAD: (S3 part number, GCM salt) per selected part, in manifest-segment order.
-  std::vector<std::pair<uint32_t, std::string>> part_keys;
-
-  do {
-    ret = list_parts(dpp, cct, max_parts, marker, &marker, &truncated, y);
-    if (ret == -ENOENT) {
-      ret = -ERR_NO_SUCH_UPLOAD;
-    }
-    if (ret < 0)
-      return ret;
-
-    total_parts += parts.size();
-    if (!truncated && total_parts != (int)part_etags.size()) {
-      ldpp_dout(dpp, 0) << "NOTICE: total parts mismatch: have: " << total_parts
-		       << " expected: " << part_etags.size() << dendl;
-      ret = -ERR_INVALID_PART;
-      return ret;
-    }
-
-    for (auto obj_iter = parts.begin(); etags_iter != part_etags.end() && obj_iter != parts.end(); ++etags_iter, ++obj_iter, ++handled_parts) {
-      RadosMultipartPart* part = dynamic_cast<rgw::sal::RadosMultipartPart*>(obj_iter->second.get());
-      uint64_t part_size = part->get_size();
-      if (handled_parts < (int)part_etags.size() - 1 &&
-          part_size < min_part_size) {
-        ret = -ERR_TOO_SMALL;
-        return ret;
-      }
-
-      char petag[CEPH_CRYPTO_MD5_DIGESTSIZE];
-      if (etags_iter->first != (int)obj_iter->first) {
-        ldpp_dout(dpp, 0) << "NOTICE: parts num mismatch: next requested: "
-			 << etags_iter->first << " next uploaded: "
-			 << obj_iter->first << dendl;
-        ret = -ERR_INVALID_PART;
-        return ret;
-      }
-      string part_etag = rgw_string_unquote(etags_iter->second);
-      if (part_etag.compare(part->get_etag()) != 0) {
-        ldpp_dout(dpp, 0) << "NOTICE: etag mismatch: part: " << etags_iter->first
-			 << " etag: " << etags_iter->second << dendl;
-        ret = -ERR_INVALID_PART;
-        return ret;
-      }
-
-      hex_to_buf(part->get_etag().c_str(), petag,
-		CEPH_CRYPTO_MD5_DIGESTSIZE);
-      hash.Update((const unsigned char *)petag, sizeof(petag));
-
-      RGWUploadPartInfo& obj_part = part->info;
-
-      /* update manifest for part */
-      string oid = mp_obj.get_part(part->info.num);
-      rgw_obj src_obj;
-      src_obj.init_ns(bucket->get_key(), oid, mp_ns);
-
-      auto [it, inserted] = processed_prefixes.emplace(part->info.num, boost::container::flat_set<std::string>{});
-
-      if (obj_part.manifest.empty()) {
-        ldpp_dout(dpp, 0) << "ERROR: empty manifest for object part: obj="
-			 << src_obj << dendl;
-        ret = -ERR_INVALID_PART;
-        return ret;
-      } else {
-        manifest.append(dpp, obj_part.manifest, store->svc()->zone->get_zonegroup(), store->svc()->zone->get_zone_params());
-        auto manifest_prefix = part->info.manifest.get_prefix();
-        if (not manifest_prefix.empty()) {
-          // It has an explicit prefix. Override the default one.
-          src_obj.init_ns(bucket->get_key(), manifest_prefix + "." + std::to_string(part->info.num), mp_ns);
-	  it->second.emplace(manifest_prefix);
-        }
-      }
-
-      bool part_compressed = (obj_part.cs_info.compression_type != "none");
-      if ((handled_parts > 0) &&
-          ((part_compressed != compressed) ||
-           (cs_info.compression_type != obj_part.cs_info.compression_type) ||
-           (cs_info.compressor_message.has_value() &&
-           (cs_info.compressor_message != obj_part.cs_info.compressor_message)))) {
-          ldpp_dout(dpp, 0) << "ERROR: compression type or compressor message was changed during multipart upload ("
-                            << cs_info.compression_type << ">>" << obj_part.cs_info.compression_type << "), "
-                            << cs_info.compressor_message << ">>" << obj_part.cs_info.compressor_message << ") "
-                            << dendl;
-          ret = -ERR_INVALID_PART;
-          return ret;
-      }
-
-      if (part_compressed) {
-        int64_t new_ofs; // offset in compression data for new part
-        if (cs_info.blocks.size() > 0)
-          new_ofs = cs_info.blocks.back().new_ofs + cs_info.blocks.back().len;
-        else
-          new_ofs = 0;
-        for (const auto& block : obj_part.cs_info.blocks) {
-          compression_block cb;
-          cb.old_ofs = block.old_ofs + cs_info.orig_size;
-          cb.new_ofs = new_ofs;
-          cb.len = block.len;
-          cs_info.blocks.push_back(cb);
-          new_ofs = cb.new_ofs + cb.len;
-        }
-        if (!compressed) {
-          cs_info.compression_type = obj_part.cs_info.compression_type;
-          if (obj_part.cs_info.compressor_message.has_value())
-            cs_info.compressor_message = obj_part.cs_info.compressor_message;
-        }
-        cs_info.orig_size += obj_part.cs_info.orig_size;
-        compressed = true;
-      }
-
-      rgw_obj_index_key remove_key;
-      src_obj.key.get_index_key(&remove_key);
-
-      remove_objs.push_back(remove_key);
-
-      cleanup_part_history(dpp, y, part, remove_objs, it->second);
-
-      ofs += obj_part.size;
-      accounted_size += obj_part.accounted_size;
-
-      // Track plaintext size for AEAD encryption
-      if (is_aead) {
-        part_keys.push_back({obj_part.num, obj_part.crypt_salt});
-        if (part_compressed) {
-          // For compressed parts, use the uncompressed size directly
-          plaintext_ofs += obj_part.accounted_size;
-        } else {
-          plaintext_ofs += aead_encrypted_to_plaintext_size(obj_part.size);
-        }
-      }
-    }
-  } while (truncated);
-  hash.Final((unsigned char *)final_etag);
-
-  bufferlist etag_bl;
-  append_bl(etag_bl, CEPH_CRYPTO_MD5_DIGESTSIZE * 2 + 16, [&](auto iter) {
-    auto start = iter;
-    iter = buf_to_hex(final_etag, iter);
-    iter = fmt::format_to(iter, "-{}", part_etags.size());
-    ldpp_dout(dpp, 10) << "calculated etag: " << std::string_view{start, iter}
-                       << dendl;
-    return iter;
-  });
-  attrs[RGW_ATTR_ETAG] = std::move(etag_bl);
-
-  rgw_placement_rule* ru;
-  ru = &placement;
-  rgw::sal::Attrs mpu_attrs; // don't overwrite the target object attrs we are updating
-  ret = RadosMultipartUpload::get_info(dpp, y, &ru, &mpu_attrs);
-
-  if (upload_information.obj_retention_exist) {
-    bufferlist obj_retention_bl;
-    upload_information.obj_retention.encode(obj_retention_bl);
-    attrs[RGW_ATTR_OBJECT_RETENTION] = std::move(obj_retention_bl);
-  }
-  if (upload_information.obj_legal_hold_exist) {
-    bufferlist obj_legal_hold_bl;
-    upload_information.obj_legal_hold.encode(obj_legal_hold_bl);
-    attrs[RGW_ATTR_OBJECT_LEGAL_HOLD] = std::move(obj_legal_hold_bl);
+  if (!upload_state) {
+    return upload_state.error();
   }
 
-  if (compressed) {
-    // write compression attribute to full object
-    bufferlist tmp;
-    encode(cs_info, tmp);
-    attrs[RGW_ATTR_COMPRESSION] = tmp;
-  }
+  auto result = rgw::multipart::complete_multipart_upload(
+    *dpp, *store->getRados(), bucket->get_info(), mp_obj,
+    *upload_state,
+    rgw::multipart::multipart_complete_request {
+      .part_etags = part_etags,
+      .attrs = target.get_attrs(),
+      .context = target.get_ctx(),
+      .object = target.get_obj(),
+      .owner = owner,
+      .tag = tag,
+      .supplied_checksum = {},
+      .commit_lock = std::nullopt,
+      .if_match = if_match,
+      .if_none_match = if_nomatch,
+      .olh_epoch = olh_epoch
+    },
+    get_trace(), y);
 
-  // For AEAD encryption: store total plaintext size (calculated during loop)
-  if (is_aead) {
-    bufferlist bl;
-    bl.append(std::to_string(plaintext_ofs));
-    attrs[RGW_ATTR_CRYPT_ORIGINAL_SIZE] = std::move(bl);
+  remove_objs = std::move(result.remove_objects);
+  processed_prefixes = std::move(result.processed_prefixes);
+  accounted_size = result.accounted_size;
+  compressed = result.compressed;
+  cs_info = std::move(result.compression);
+  ofs = static_cast<off_t>(result.size);
 
-    // Store (S3 part number, GCM salt) pairs (collected in selection order
-    // above) for correct key derivation during decrypt.
-    bufferlist part_keys_bl;
-    using ceph::encode;
-    encode(part_keys, part_keys_bl);
-    attrs[RGW_ATTR_CRYPT_PART_NUMS] = std::move(part_keys_bl);
-    ldpp_dout(dpp, 20) << "Stored CRYPT_PART_NUMS with " << part_keys.size()
-                       << " parts" << dendl;
-  }
-
-  target_obj->set_atomic(true);
-
-  const RGWBucketInfo& bucket_info = target_obj->get_bucket()->get_info();
-  RGWRados::Object op_target(store->getRados(), bucket_info,
-			     dynamic_cast<RadosObject*>(target_obj)->get_ctx(),
-			     target_obj->get_obj());
-  RGWRados::Object::Write obj_op(&op_target);
-
-  obj_op.meta.manifest = &manifest;
-  obj_op.meta.remove_objs = &remove_objs;
-
-  obj_op.meta.ptag = &tag; /* use req_id as operation tag */
-  obj_op.meta.owner = owner;
-  obj_op.meta.bucket_owner = bucket_info.owner;
-  obj_op.meta.flags = PUT_OBJ_CREATE;
-  obj_op.meta.modify_tail = true;
-  obj_op.meta.completeMultipart = true;
-  obj_op.meta.olh_epoch = olh_epoch;
-  obj_op.meta.if_match = if_match;
-  obj_op.meta.if_nomatch = if_nomatch;
-
-  const req_context rctx{dpp, y, nullptr};
-  ret = obj_op.write_meta(ofs, accounted_size, attrs, rctx, get_trace());
-  if (ret < 0)
-    return ret;
-
-  return ret;
+  return result.code;
 }
-
 int RadosMultipartUpload::get_info(const DoutPrefixProvider *dpp, optional_yield y, rgw_placement_rule** rule, rgw::sal::Attrs* attrs)
 {
   if (!rule && !attrs) {
@@ -4860,65 +4165,28 @@ int RadosMultipartUpload::get_info(const DoutPrefixProvider *dpp, optional_yield
     }
   }
 
-  /* We need either attributes or placement, so we need a read */
-  std::unique_ptr<rgw::sal::Object> meta_obj;
-  meta_obj = get_meta_obj();
-  meta_obj->set_in_extra_data(true);
+  auto result = rgw::multipart::read_multipart_upload(
+    *dpp, *store->getRados(), bucket->get_info(), mp_obj, y);
 
-  multipart_upload_info upload_info;
-  bufferlist headbl;
-
-  /* Read the obj head which contains the multipart_upload_info */
-  std::unique_ptr<rgw::sal::Object::ReadOp> read_op = meta_obj->get_read_op();
-  meta_obj->set_prefetch_data();
-
-  int ret = read_op->prepare(y, dpp);
-  if (ret < 0) {
-    if (ret == -ENOENT) {
-      return -ERR_NO_SUCH_UPLOAD;
-    }
-    return ret;
+  if (!result) {
+    return result.error();
   }
 
-  /* Cache attrs filled in by prepare */
-  cached_attrs = meta_obj->get_attrs();
-
-  extract_span_context(meta_obj->get_attrs(), trace_ctx);
+  cached_attrs = std::move(result->attrs);
+  upload_information = std::move(result->information);
+  placement = upload_information.dest_placement;
+  cksum_type = upload_information.cksum_type;
+  cksum_flags = upload_information.cksum_flags;
+  mtime = result->mtime;
+  extract_span_context(cached_attrs, trace_ctx);
 
   if (attrs) {
     *attrs = cached_attrs;
-    if (!rule || *rule != nullptr) {
-      /* placement was cached; don't actually read */
-      return 0;
-    }
   }
 
-  /* Now read the placement from the head */
-  ret = read_op->read(0, store->ctx()->_conf->rgw_max_chunk_size, headbl, y, dpp);
-  if (ret < 0) {
-    if (ret == -ENOENT) {
-      return -ERR_NO_SUCH_UPLOAD;
-    }
-    return ret;
+  if (rule) {
+    *rule = &placement;
   }
-
-  if (headbl.length() <= 0) {
-    return -ERR_NO_SUCH_UPLOAD;
-  }
-
-  /* Decode multipart_upload_info */
-  auto hiter = headbl.cbegin();
-  try {
-    decode(upload_info, hiter);
-  } catch (buffer::error& err) {
-    ldpp_dout(dpp, 0) << "ERROR: failed to decode multipart upload info" << dendl;
-    return -EIO;
-  }
-  cksum_type = upload_info.cksum_type;
-  cksum_flags = upload_info.cksum_flags;
-  placement = upload_info.dest_placement;
-  upload_information = upload_info;
-  *rule = &placement;
 
   return 0;
 }
@@ -4934,170 +4202,58 @@ std::unique_ptr<Writer> RadosMultipartUpload::get_writer(
 {
   RGWBucketInfo& bucket_info = obj->get_bucket()->get_info();
   RGWObjectCtx& obj_ctx = static_cast<RadosObject*>(obj)->get_ctx();
-  auto aio = rgw::make_throttle(store->ctx()->_conf->rgw_put_obj_min_window_size, y);
   return std::make_unique<RadosMultipartWriter>(dpp, y, get_upload_id(),
 				 bucket_info, obj_ctx,
-				 obj->get_obj(), store, std::move(aio), owner,
+				 obj->get_obj(), store, owner,
 				 ptail_placement_rule, part_num, part_num_str, obj->get_trace());
 }
 
 MPRadosSerializer::MPRadosSerializer(const DoutPrefixProvider *dpp, optional_yield y,
                                      RadosStore* store, RadosObject* obj,
                                      const std::string& lock_name)
-  : dpp(dpp),
-    y(y),
-    lock_state(lock_name),
-    ex(boost::asio::make_strand(store->get_io_context())),
-    timer(ex),
-    cond(ex)
+  : lock(std::make_unique<rgw::multipart::multipart_metadata_lock>(
+      *dpp, *store->getRados(), obj->get_bucket()->get_info(),
+      obj->get_obj(), lock_name, store->get_io_context().get_executor(), y))
 {
-  rgw_pool meta_pool;
-  rgw_raw_obj raw_obj;
-
-  obj->get_raw_obj(&raw_obj);
-  oid = raw_obj.oid;
-  store->getRados()->get_obj_data_pool(obj->get_bucket()->get_placement_rule(),
-				       obj->get_obj(), &meta_pool);
-  store->getRados()->open_pool_ctx(dpp, meta_pool, ioctx, true, true);
+  rgw_raw_obj raw;
+  obj->get_raw_obj(&raw);
+  oid = std::move(raw.oid);
 }
 
-MPRadosSerializer::~MPRadosSerializer()
+MPRadosSerializer::~MPRadosSerializer() = default;
+
+void MPRadosSerializer::clear_locked()
 {
-  // stop the renewal coroutine if unlock() wasn't called
-  stop_renewal();
+  lock->disarm();
+  StoreMPSerializer::clear_locked();
 }
 
-static void renewal(const DoutPrefixProvider* dpp,
-                    rgw::sal::MPSerializer& serializer,
-                    librados::IoCtx& ioctx,
-                    const std::string& oid,
-                    rados::cls::lock::Lock lock,
-                    auto& timer,
-                    ceph::timespan dur,
-                    boost::asio::yield_context yield)
+bool MPRadosSerializer::is_locked()
 {
-  const ceph::timespan renew_every = dur / 2;
-  lock.set_duration(dur);
-  lock.set_must_renew(true);
-
-  // run the renewal loop until canceled
-  while (yield.get_cancellation_state().cancelled() == boost::asio::cancellation_type::none) {
-    boost::system::error_code ec;
-    timer.expires_after(renew_every);
-    timer.async_wait(yield[ec]);
-    if (ec) {
-      break;
-    }
-
-    // for renewal testing, inject an error from lock renewal
-    ceph_assert(dpp->get_cct());
-    int ret = dpp->get_cct()->_conf.get_val<int64_t>("rgw_mp_lock_inject_renewal_error");
-    if (ret < 0) {
-      ldpp_dout(dpp, 0) << "MPSerializer lock renewal on "
-          << oid << " failed with injected error " << ret << dendl;
-      serializer.clear_locked();
-      return;
-    }
-
-    librados::ObjectWriteOperation op;
-    op.assert_exists();
-    lock.lock_exclusive(&op);
-    ret = rgw_rados_operate(dpp, ioctx, oid, std::move(op), yield);
-    if (ret < 0) {
-      ldpp_dout(dpp, 0) << "ERROR: MPSerializer lock renewal on "
-          << oid << " failed with " << ret << ". If this upload completes, "
-          "a racing request may overwrite and corrupt it." << dendl;
-      serializer.clear_locked();
-      return;
-    }
-  }
-  ldpp_dout(dpp, 20) << "MPSerializer lock renewal canceled" << dendl;
+  return lock->owns_lock();
 }
 
-void MPRadosSerializer::start_renewal(ceph::timespan dur)
+int MPRadosSerializer::try_lock(
+  const DoutPrefixProvider *, const ceph::timespan duration, optional_yield)
 {
-  auto lock = std::lock_guard{mutex};
-  renew_started = true;
+  const auto ret = lock->lock(duration);
 
-  // spawn a cancellable lock renewal coroutine that notifies a condition
-  // variable on completion
-  struct renewal_completion {
-    std::mutex& mutex;
-    ceph::async::async_cond<>& cond;
-    bool& done;
-
-    void operator()(std::exception_ptr) {
-      auto lock = std::unique_lock{mutex};
-      done = true;
-      cond.notify(lock);
-    }
-  };
-  auto completion = renewal_completion{mutex, cond, renew_canceled};
-
-  using namespace boost::asio;
-  spawn(ex,
-      [this, dur] (yield_context yield) {
-        renewal(this->dpp, *this, ioctx, oid, lock_state, timer, dur, yield);
-      }, bind_cancellation_slot(signal.slot(),
-                                bind_executor(ex, std::move(completion))));
-}
-
-void MPRadosSerializer::stop_renewal()
-{
-  auto lock = std::unique_lock{mutex};
-  if (!renew_started || // never started
-      renew_canceled) { // already done
-    return;
-  }
-
-  // signal cancellation
-  boost::asio::post(ex, [this] {
-      signal.emit(boost::asio::cancellation_type::terminal); });
-
-  // wait for notification of completion
-  boost::system::error_code ec_ignored;
-  cond.async_wait(lock, rgw::maybe_yield(dpp, y, ec_ignored));
-}
-
-int MPRadosSerializer::try_lock(const DoutPrefixProvider *dpp, ceph::timespan dur, optional_yield y)
-{
-  librados::ObjectWriteOperation op;
-  op.assert_exists();
-  lock_state.set_duration(dur);
-  lock_state.set_may_renew(false);
-  lock_state.lock_exclusive(&op);
-  int ret = rgw_rados_operate(dpp, ioctx, oid, std::move(op), y);
-  if (! ret) {
+  if (0 <= ret) {
     locked = true;
-
-    start_renewal(dur);
-
-    // for renewal testing, inject a delay after lock acquisition
-    ceph_assert(dpp->get_cct());
-    const auto inject_delay = dpp->get_cct()->_conf.get_val<int64_t>("rgw_mp_lock_inject_delay");
-    if (inject_delay) {
-      ldpp_dout(dpp, 10) << "MPSerializer injecting delay after lock..." << dendl;
-      auto timer = Timer{ex, std::chrono::seconds(inject_delay)};
-      if (y) {
-        timer.async_wait(y.get_yield_context());
-      } else {
-        timer.wait();
-      }
-      ldpp_dout(dpp, 10) << "MPSerializer waking up after injected delay" << dendl;
-    }
   }
+
   return ret;
 }
 
-int MPRadosSerializer::unlock(const DoutPrefixProvider *dpp, optional_yield y)
+int MPRadosSerializer::unlock(const DoutPrefixProvider *, optional_yield)
 {
-  // wait for the renewal coroutine to finish so it doesn't race with unlock
-  stop_renewal();
+  const auto ret = lock->unlock();
 
-  librados::ObjectWriteOperation op;
-  op.assert_exists();
-  lock_state.unlock(&op);
-  return rgw_rados_operate(dpp, ioctx, oid, std::move(op), y);
+  if (0 <= ret || -ENOENT == ret) {
+    StoreMPSerializer::clear_locked();
+  }
+
+  return ret;
 }
 
 LCRadosSerializer::LCRadosSerializer(RadosStore* store, const std::string& _oid, const std::string& lock_name, const std::string& cookie) :
@@ -5455,14 +4611,13 @@ int RadosRestore::list(const DoutPrefixProvider *dpp, optional_yield y,
     entries.clear();
 
     for (const auto& entry : lentries) {
-      rgw_restore_fifo_entry r_entry;
-      r_entry.id = entry.marker;
-      r_entry.mtime = entry.mtime;
-
-      auto liter = entry.data.cbegin();
-      decode(r_entry.entry, liter);
-      rgw::restore::RestoreEntry& e = r_entry.entry;
-      entries.push_back(std::move(e));
+      auto decoded = rgw::restore::decode_restore_entry(entry.data);
+      if (!decoded) {
+        // Retain the entire batch; never trim malformed or unsupported records.
+        entries.clear();
+        return decoded.error();
+      }
+      entries.push_back(std::move(*decoded));
       omark = entry.marker;
     }
     if (!lmark.empty()) {
@@ -5522,7 +4677,7 @@ int RadosRestore::trim(const DoutPrefixProvider *dpp, optional_yield y,
 
 int RadosNotification::publish_reserve(const DoutPrefixProvider *dpp, RGWObjTags* obj_tags)
 {
-  return rgw::notify::publish_reserve(dpp, *store->svc()->site, event_types, res, obj_tags);
+  return rgw::notify::publish_reserve(dpp, event_types, res, obj_tags);
 }
 
 int RadosNotification::publish_commit(const DoutPrefixProvider* dpp, uint64_t size,
@@ -5554,7 +4709,8 @@ int RadosAtomicWriter::complete(size_t accounted_size, const std::string& etag,
 {
   return processor.complete(accounted_size, etag, mtime, set_mtime, attrs,
 			    cksum, delete_at, if_match, if_nomatch,
-			    user_data, zones_trace, canceled, rctx, flags);
+			    user_data, zones_trace, canceled, rctx,
+                            0 != (flags & rgw::sal::FLAG_LOG_OP));
 }
 
 int RadosAppendWriter::prepare(optional_yield y)
@@ -5583,14 +4739,36 @@ int RadosAppendWriter::complete(size_t accounted_size, const std::string& etag,
 			    user_data, zones_trace, canceled, rctx, flags);
 }
 
+RadosMultipartWriter::RadosMultipartWriter(
+  const DoutPrefixProvider *dpp,
+  const optional_yield y,
+  const std::string& upload_id,
+  RGWBucketInfo& bucket_info,
+  RGWObjectCtx& obj_ctx,
+  const rgw_obj& obj,
+  RadosStore *store,
+  const ACLOwner& owner,
+  const rgw_placement_rule *tail_placement,
+  const std::uint64_t part_number,
+  const std::string& part_number_text,
+  jspan_context& trace)
+  : StoreWriter(dpp, y),
+    session(std::make_unique<rgw::multipart::multipart_part_write_session>(
+      *dpp, *store->getRados(), bucket_info, obj_ctx, obj.key, upload_id,
+      owner, *tail_placement, part_number, part_number_text, trace, y))
+{
+}
+
+RadosMultipartWriter::~RadosMultipartWriter() = default;
+
 int RadosMultipartWriter::prepare(optional_yield y)
 {
-  return processor.prepare(y);
+  return session->prepare(y);
 }
 
 int RadosMultipartWriter::process(bufferlist&& data, uint64_t offset)
 {
-  return processor.process(std::move(data), offset);
+  return session->process(std::move(data), offset);
 }
 
 int RadosMultipartWriter::complete(
@@ -5606,9 +4784,33 @@ int RadosMultipartWriter::complete(
                        const req_context& rctx,
                        uint32_t flags)
 {
-  return processor.complete(accounted_size, etag, mtime, set_mtime, attrs,
-			    cksum, delete_at, if_match, if_nomatch,
-			    user_data, zones_trace, canceled, rctx, flags);
+  const auto user_data_view = user_data
+    ? std::optional {std::cref(*user_data)}
+    : std::optional<std::reference_wrapper<const std::string>> {};
+  const auto completion = rgw::multipart::multipart_part_write_completion {
+    .attrs = attrs,
+    .checksum = cksum,
+    .context = rctx,
+    .etag = etag,
+    .user_data = user_data_view,
+    .if_match = if_match,
+    .if_none_match = if_nomatch,
+    .set_mtime = set_mtime,
+    .delete_at = delete_at,
+    .size = accounted_size,
+    .flags = flags
+  };
+  const auto result = std::move(*session).complete(*dpp, completion);
+
+  if (mtime) {
+    *mtime = result.mtime;
+  }
+
+  if (canceled) {
+    *canceled = result.canceled;
+  }
+
+  return result.code;
 }
 
 bool RadosZoneGroup::placement_target_exists(std::string& target) const
@@ -5759,237 +4961,71 @@ RGWBucketSyncPolicyHandlerRef RadosZone::get_sync_policy_handler()
   return store->svc()->zone->get_sync_policy_handler(get_id());
 }
 
-RadosLuaManager::RadosLuaManager(RadosStore* _s, const std::string& _luarocks_path) :
-  StoreLuaManager(_luarocks_path),
-  store(_s),
-  pool((store->svc() && store->svc()->zone) ? store->svc()->zone->get_zone_params().log_pool : rgw_pool()),
-  ioctx(*store->getRados()->get_lc_pool_ctx()),
-  packages_watcher(this),
-  scripts_watcher(this)
+RadosLuaManager::RadosLuaManager(RadosStore* store, const std::string& path)
+  : StoreLuaManager(""), store(store),
+    ioctx(*store->getRados()->get_lc_pool_ctx()), packages_watcher(this),
+    scripts(std::make_shared<ceph::salad::domain::rgw::lua_scripts>(*store->getRados(), path))
 {
-  if (!pool.empty()) {
-    //TODO: error check
-    // The packages and script rados objects are in different namespaces
-    rgw_init_ioctx(&scripts_watcher, store->getRados()->get_rados_handle(), pool, ioctx_scripts);
-  }
 }
 
-uint64_t RadosLuaManager::get_watch_handle_for_script(const std::string& script_oid) {
-  std::shared_lock<std::shared_mutex> lock(watch_mutex);
-  auto search = script_watches.find(script_oid);
-  if (search != script_watches.end()) {
-    return search->second;
-  }
-  return 0;
-}
-
-std::string RadosLuaManager::get_script_for_watch_handle(uint64_t handle) {
-  std::shared_lock<std::shared_mutex> lock(watch_mutex);
-  auto search = reverse_script_watches.find(handle);
-  if (search != reverse_script_watches.end()) {
-    return search->second;
-  }
-  return {};
-}
-
-int RadosLuaManager::watch_script(const DoutPrefixProvider* dpp, const std::string& script_oid) {
-  if(!lua_background) {
-    return 0;
-  }
-
-  if (get_watch_handle_for_script(script_oid) == 0) {
-    uint64_t w_handle;
-    auto r = ioctx_scripts.watch2(script_oid, &w_handle, &scripts_watcher);
-    if (r < 0) {
-      ldpp_dout(dpp, 1) << "ERROR: failed to watch " << script_oid
-                        << ". error: " << cpp_strerror(r) << dendl;
-      // Let the background thread know to update the script cache
-      if (lua_background) {
-        lua_background->process_script_add(script_oid);
-      }
-      return r;
-    }
-    ldpp_dout(dpp, 20) << "INFO: inited watch on " << script_oid  << " with handle " << w_handle << dendl;
-    {
-      std::lock_guard<std::shared_mutex> lock(watch_mutex);
-      script_watches.emplace(script_oid, w_handle);
-      reverse_script_watches.emplace(w_handle, script_oid);
-    }
-  }
-  return 0;
-}
-
-int RadosLuaManager::unwatch_script(const DoutPrefixProvider* dpp, const std::string& script_oid) {
-  if(!lua_background) {
-    return 0;
-  }
-  if (!ioctx_scripts.is_valid()) {
-    ldpp_dout(dpp, 1) << "ERROR: invalid pool when unwatch Lua script " << script_oid << dendl;
-    return 0;
-  }
-
-  auto w_handle = get_watch_handle_for_script(script_oid);
-  if (w_handle == 0) {
-    return 0;
-  }
-
-  const auto r = ioctx_scripts.unwatch2(w_handle);
-  if (r < 0 && r != -ENOENT) {
-    ldpp_dout(dpp, 1) << "ERROR: failed to unwatch Lua script " << script_oid
-        << ". error: " << cpp_strerror(r) << dendl;
-    return r;
-  }
-  {
-    std::lock_guard<std::shared_mutex> lock(watch_mutex);
-    script_watches.erase(script_oid);
-    reverse_script_watches.erase(w_handle);
-  }
-  ldpp_dout(dpp, 20) << "Stopped watching for updates of Lua script " << script_oid
-    << " with handle: " << w_handle << dendl;
-
-  return 0;
-}
-
-int RadosLuaManager::get_script(const DoutPrefixProvider* dpp, optional_yield y, const std::string& key, std::string& script)
+int RadosLuaManager::get_script(const DoutPrefixProvider* dpp, optional_yield y,
+  const std::string& key, std::string& script)
 {
-  if (pool.empty()) {
-    ldpp_dout(dpp, 10) << "WARNING: missing pool when reading Lua script " << dendl;
-    return 0;
-  }
-  bufferlist bl;
-
-  int r = rgw_get_system_obj(store->svc()->sysobj, pool, key, bl, nullptr, nullptr, y, dpp);
-  if (r < 0) {
-    return r;
-  }
-
-  auto iter = bl.cbegin();
-  try {
-    ceph::decode(script, iter);
-  } catch (buffer::error& err) {
-    return -EIO;
-  }
-
-  return 0;
+  return scripts->get(dpp, y, key, script);
 }
 
-std::tuple<rgw::lua::LuaCodeType, int> RadosLuaManager::get_script_or_bytecode(const DoutPrefixProvider* dpp, optional_yield y,
-                                                                               const std::string& key)
+std::tuple<rgw::lua::LuaCodeType, int> RadosLuaManager::get_script_or_bytecode(
+  const DoutPrefixProvider* dpp, optional_yield y, const std::string& key)
 {
-  if (pool.empty()) {
-    ldpp_dout(dpp, 10) << "WARNING: missing pool when reading Lua script " << dendl;
-    return std::make_tuple("", 0);
-  }
-
-  if (lua_background) {
-    std::vector<char> lua_bytecode;
-    lua_bytecode.clear();
-    // First try to get the bytecode
-    int r = lua_background->get_script_bytecode(key, lua_bytecode);
-    if (r == 0) {
-      return std::make_tuple(lua_bytecode, 0);
-    }
-  }
-  std::string script;
-  bufferlist bl;
-  int r = rgw_get_system_obj(store->svc()->sysobj, pool, key, bl, nullptr, nullptr, y, dpp);
-  if (r < 0) {
-    return std::make_tuple("", r);
-  }
-
-  // The bytecode has not been cached yet. Let the lua background know.
-  if (lua_background) {
-    lua_background->process_script_add(key);
-  }
-
-  auto iter = bl.cbegin();
-  try {
-    ceph::decode(script, iter);
-  } catch (buffer::error& err) {
-    ldpp_dout(dpp, 1) << "ERROR : failed to decode Lua script " << key
-                      <<  ", error = " << err.what() << dendl;
-    return std::make_tuple("", -EIO);
-  }
-  r = watch_script(dpp, key);
-  if (r < 0) {
-    ldpp_dout(dpp, 10) << "WARNING: failed to watch Lua script: " << key << ", err:"
-                       << r << dendl;
-  }
-
-  return std::make_tuple(script, 0);
+  return scripts->read(dpp, y, key);
 }
 
 int RadosLuaManager::put_script(const DoutPrefixProvider* dpp, optional_yield y,
-                                const std::string& key, const std::string& script)
+  const std::string& key, const std::string& script)
 {
-  if (pool.empty()) {
-    ldpp_dout(dpp, 10) << "WARNING: missing pool when writing Lua script " << dendl;
-    return 0;
-  }
-  bufferlist bl;
-  ceph::encode(script, bl);
-
-  int r = rgw_put_system_obj(dpp, store->svc()->sysobj, pool, key, bl, false, nullptr, real_time(), y);
-  if (r < 0) {
-    return r;
-  }
-
-  r = notify_script_update(dpp, key, y);
-  if (r < 0) {
-    ldpp_dout(dpp, 10) << "WARNING: failed to send Lua script update notification :" << key << ", err:" << r << dendl;
-    return r;
-  }
-  return 0;
+  return scripts->put(dpp, y, key, script);
 }
 
-int RadosLuaManager::del_script(const DoutPrefixProvider* dpp, optional_yield y, const std::string& key)
+int RadosLuaManager::del_script(const DoutPrefixProvider* dpp, optional_yield y,
+  const std::string& key)
 {
-  if (pool.empty()) {
-    ldpp_dout(dpp, 10) << "WARNING: missing pool when deleting Lua script " << dendl;
-    return 0;
-  }
-  int r = rgw_delete_system_obj(dpp, store->svc()->sysobj, pool, key, nullptr, y);
-  if (r < 0 && r != -ENOENT) {
-    return r;
-  }
-
-  return 0;
+  return scripts->remove(dpp, y, key);
 }
 
-void RadosLuaManager::ack_script_update(const DoutPrefixProvider* dpp,
-                                        uint64_t notify_id, uint64_t cookie,
-                                        int update_status)
+const std::shared_ptr<ceph::salad::domain::rgw::lua_scripts>&
+RadosLuaManager::native_scripts() const
 {
-  if (!ioctx_scripts.is_valid()) {
-    ldpp_dout(dpp, 10) << "WARNING: missing pool when acking Lua script update" << dendl;
-    return;
-  }
-
-  std::string script_oid = get_script_for_watch_handle(cookie);
-  if (script_oid.empty()) {
-    ldpp_dout(dpp, 10) << "WARNING: failed to find script when acking Lua script update" << dendl;
-    return;
-  }
-
-  bufferlist reply;
-  ceph::encode(update_status, reply);
-  ioctx_scripts.notify_ack(script_oid, notify_id, cookie, reply);
+  return scripts;
 }
 
-void RadosLuaManager::handle_script_update_notify(const DoutPrefixProvider* dpp,
-                                                  optional_yield y, uint64_t notify_id,
-                                                  uint64_t cookie)
+RadosLuaManager::~RadosLuaManager()
 {
-  std::string key = get_script_for_watch_handle(cookie);
-  if (key.empty()) {
-    ldpp_dout(dpp, 10) << "WARNING: missing Lua script for watch handle: " << cookie << dendl;
-    return;
+  {
+    std::lock_guard lock {reload_mutex};
+    stopping = true;
   }
-  // Let the background thread know to remove the bytecode from the cache
-  if (lua_background) {
-    lua_background->process_script_add(key);
+  const DoutPrefix dpp {store->ctx(), dout_subsys, "rgw lua shutdown: "};
+  std::ignore = unwatch_reload(&dpp);
+  if (ioctx.is_valid()) {
+    librados::Rados cluster {ioctx};
+    std::ignore = cluster.watch_flush();
   }
-  ack_script_update(dpp, notify_id, cookie, 0);
+}
+
+const std::string& RadosLuaManager::luarocks_path() const
+{
+  return scripts->package_path();
+}
+
+void RadosLuaManager::set_luarocks_path(const std::string& path)
+{
+  scripts->package_path(path);
+}
+
+void RadosLuaManager::set_lua_background(rgw::lua::Background* background)
+{
+  StoreLuaManager::set_lua_background(background);
+  scripts->background(background);
 }
 
 const std::string PACKAGE_LIST_OBJECT_NAME = "lua_package_allowlist";
@@ -6078,6 +5114,10 @@ int RadosLuaManager::list_packages(const DoutPrefixProvider *dpp, optional_yield
 
 int RadosLuaManager::watch_reload(const DoutPrefixProvider* dpp)
 {
+  std::lock_guard lock {reload_mutex};
+  if (stopping) {
+    return -ESHUTDOWN;
+  }
   if (!ioctx.is_valid()) {
     ldpp_dout(dpp, 10) << "WARNING: missing pool when watching reloads of Lua packages" << dendl;
     return -ENOENT;
@@ -6106,6 +5146,7 @@ int RadosLuaManager::watch_reload(const DoutPrefixProvider* dpp)
 
 int RadosLuaManager::unwatch_reload(const DoutPrefixProvider* dpp)
 {
+  std::lock_guard lock {reload_mutex};
   if (watch_handle == 0) {
     // nothing to unwatch
     return 0;
@@ -6124,6 +5165,7 @@ int RadosLuaManager::unwatch_reload(const DoutPrefixProvider* dpp)
   ldpp_dout(dpp, 20) << "Stopped watching for reloads of " << PACKAGE_LIST_OBJECT_NAME
     << " with handle: " << watch_handle << dendl;
 
+  watch_handle = 0;
   return 0;
 }
 
@@ -6138,8 +5180,11 @@ void RadosLuaManager::ack_reload(const DoutPrefixProvider* dpp, uint64_t notify_
 }
 
 void RadosLuaManager::handle_reload_notify(const DoutPrefixProvider* dpp, optional_yield y, uint64_t notify_id, uint64_t cookie) {
-  if (cookie != watch_handle) {
-    return;
+  {
+    std::lock_guard lock {reload_mutex};
+    if (stopping || cookie != watch_handle) {
+      return;
+    }
   }
 
 #ifdef WITH_RADOSGW_LUA_PACKAGES
@@ -6207,49 +5252,6 @@ int RadosLuaManager::reload_packages(const DoutPrefixProvider *dpp, optional_yie
   return 0;
 }
 
-int RadosLuaManager::notify_script_update(const DoutPrefixProvider *dpp, const std::string& script_oid, optional_yield y)
-{
-  if (!ioctx_scripts.is_valid()) {
-    ldpp_dout(dpp, 10) << "WARNING: missing pool when attempting Lua script update notification" << dendl;
-    return -ENOENT;
-  }
-  bufferlist empty_bl;
-  bufferlist reply_bl;
-  const uint64_t timeout_ms = 0;
-  auto r = rgw_rados_notify(dpp,
-      ioctx_scripts,
-      script_oid,
-      empty_bl, timeout_ms, &reply_bl, y);
-  if (r < 0) {
-    ldpp_dout(dpp, 1) << "ERROR: failed to notify update on " << script_oid
-        << ". error: " << cpp_strerror(r) << dendl;
-    return r;
-  }
-
-  std::vector<librados::notify_ack_t> acks;
-  std::vector<librados::notify_timeout_t> timeouts;
-  ioctx_scripts.decode_notify_response(reply_bl, &acks, &timeouts);
-  if (timeouts.size() > 0) {
-    ldpp_dout(dpp, 1) << "ERROR: failed to notify update on " << script_oid
-      << ". error: timeout" << dendl;
-    return -EAGAIN;
-  }
-  for (auto& ack : acks) {
-    try {
-      auto iter = ack.payload_bl.cbegin();
-      ceph::decode(r, iter);
-    } catch (buffer::error& err) {
-      ldpp_dout(dpp, 1) << "ERROR: couldn't decode Lua script update status for "
-                        << script_oid << ", error: " << err.what() << dendl;
-      return -EINVAL;
-    }
-    if (r < 0) {
-      return r;
-    }
-  }
-  return 0;
-}
-
 void RadosLuaManager::PackagesWatcher::handle_notify(uint64_t notify_id, uint64_t cookie, uint64_t notifier_id, bufferlist &bl)
 {
   parent->handle_reload_notify(this, null_yield, notify_id, cookie);
@@ -6257,8 +5259,11 @@ void RadosLuaManager::PackagesWatcher::handle_notify(uint64_t notify_id, uint64_
 
 void RadosLuaManager::PackagesWatcher::handle_error(uint64_t cookie, int err)
 {
-  if (parent->watch_handle != cookie) {
-    return;
+  {
+    std::lock_guard lock {parent->reload_mutex};
+    if (parent->stopping || parent->watch_handle != cookie) {
+      return;
+    }
   }
   ldpp_dout(this, 5) << "WARNING: restarting reload watch handler. error: " << err << dendl;
 
@@ -6276,42 +5281,6 @@ unsigned RadosLuaManager::PackagesWatcher::get_subsys() const {
 
 std::ostream& RadosLuaManager::PackagesWatcher::gen_prefix(std::ostream& out) const {
   return out << "rgw lua package reloader: ";
-}
-
-CephContext* RadosLuaManager::ScriptsWatcher::get_cct() const {
-  return parent->store->ctx();
-}
-
-unsigned RadosLuaManager::ScriptsWatcher::get_subsys() const {
-  return dout_subsys;
-}
-
-std::ostream& RadosLuaManager::ScriptsWatcher::gen_prefix(std::ostream& out) const {
-  return out << "rgw lua scripts watcher: ";
-}
-
-void RadosLuaManager::ScriptsWatcher::handle_notify(uint64_t notify_id, uint64_t cookie, uint64_t notifier_id, bufferlist &bl)
-{
-  parent->handle_script_update_notify(this, null_yield, notify_id, cookie);
-}
-
-void RadosLuaManager::ScriptsWatcher::handle_error(uint64_t cookie, int err)
-{
-  std::string script_oid = parent->get_script_for_watch_handle(cookie);
-  if (script_oid.empty()) {
-    ldpp_dout(this, 5) << "ERROR: failed to find the script for watch handle: "
-                       << cookie << dendl;
-    return;
-  }
-
-  if (parent->lua_background) {
-    parent->lua_background->process_script_add(script_oid);
-  }
-  ldpp_dout(this, 5) << "WARNING: restarting watch handler for script: "
-                     << script_oid << ", err:" << err << dendl;
-
-  parent->unwatch_script(this, script_oid);
-  parent->watch_script(this, script_oid);
 }
 
 int RadosRole::store_info(const DoutPrefixProvider *dpp, bool exclusive, optional_yield y)

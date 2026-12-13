@@ -8,6 +8,7 @@
 
 #include "include/types.h"
 #include "common/split.h"
+#include "common/escape.h"
 
 #include "rgw_acl_s3.h"
 #include "driver/rados/rgw_user.h"
@@ -174,9 +175,9 @@ void to_xml(const ACLOwner& o, std::ostream& out)
   const std::string s = to_string(o.id);
   if (s.empty())
     return;
-  out << "<Owner>" << "<ID>" << s << "</ID>";
+  out << "<Owner>" << "<ID>" << xml_stream_escaper(s) << "</ID>";
   if (!o.display_name.empty())
-    out << "<DisplayName>" << o.display_name << "</DisplayName>";
+    out << "<DisplayName>" << xml_stream_escaper(o.display_name) << "</DisplayName>";
   out << "</Owner>";
 }
 
@@ -257,12 +258,12 @@ void to_xml(const ACLGrant& grant, ostream& out)
          "<Grantee xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:type=\"" << type << "\">";
 
   if (const auto* user = grant.get_user(); user) {
-    out << "<ID>" << user->id << "</ID>";
+    out << "<ID>" << xml_stream_escaper(to_string(user->id)) << "</ID>";
     if (user->name.size()) {
-      out << "<DisplayName>" << user->name << "</DisplayName>";
+      out << "<DisplayName>" << xml_stream_escaper(user->name) << "</DisplayName>";
     }
   } else if (const auto* email = grant.get_email(); email) {
-    out << "<EmailAddress>" << email->address << "</EmailAddress>";
+    out << "<EmailAddress>" << xml_stream_escaper(email->address) << "</EmailAddress>";
   } else if (const auto* group = grant.get_group(); group) {
     std::string uri;
     rgw::s3::acl_group_to_uri(group->type, uri);
@@ -336,9 +337,7 @@ static int read_aclowner_by_email(const DoutPrefixProvider* dpp,
                                  aclowner.display_name);
 }
 
-static int parse_grantee_str(const DoutPrefixProvider* dpp,
-                             optional_yield y,
-                             rgw::sal::Driver* driver,
+static int parse_grantee_str(const rgw::s3::acl_identity_source& identities,
                              const std::string& grantee_str,
                              const s3_acl_header* perm,
                              ACLGrant& grant)
@@ -355,7 +354,7 @@ static int parse_grantee_str(const DoutPrefixProvider* dpp,
 
   if (strcasecmp(id_type.c_str(), "emailAddress") == 0) {
     ACLOwner owner;
-    ret = read_aclowner_by_email(dpp, y, driver, id_val, owner);
+    ret = identities.by_email(id_val, owner);
     if (ret < 0)
       return ret;
 
@@ -363,8 +362,7 @@ static int parse_grantee_str(const DoutPrefixProvider* dpp,
   } else if (strcasecmp(id_type.c_str(), "id") == 0) {
     ACLOwner owner;
     owner.id = parse_owner(id_val);
-    ret = read_owner_display_name(dpp, y, driver,
-                                  owner.id, owner.display_name);
+    ret = identities.display_name(owner.id, owner.display_name);
     if (ret < 0)
       return ret;
 
@@ -382,8 +380,7 @@ static int parse_grantee_str(const DoutPrefixProvider* dpp,
   return 0;
 }
 
-static int parse_acl_header(const DoutPrefixProvider* dpp,
-                            optional_yield y, rgw::sal::Driver* driver,
+static int parse_acl_header(const rgw::s3::acl_identity_source& identities,
                             const RGWEnv& env, const s3_acl_header* perm,
                             RGWAccessControlList& acl)
 {
@@ -394,7 +391,7 @@ static int parse_acl_header(const DoutPrefixProvider* dpp,
 
   for (std::string_view grantee : ceph::split(hacl, ",")) {
     ACLGrant grant;
-    int ret = parse_grantee_str(dpp, y, driver, std::string{grantee}, perm, grant);
+    int ret = parse_grantee_str(identities, std::string{grantee}, perm, grant);
     if (ret < 0)
       return ret;
 
@@ -489,8 +486,8 @@ static const s3_acl_header acl_header_perms[] = {
   {0, NULL}
 };
 
-static int resolve_grant(const DoutPrefixProvider* dpp, optional_yield y,
-                         rgw::sal::Driver* driver, ACLGrant_S3& xml_grant,
+static int resolve_grant(const DoutPrefixProvider* dpp,
+                         const rgw::s3::acl_identity_source& identities, ACLGrant_S3& xml_grant,
                          ACLGrant& grant, std::string& err_msg)
 {
   const uint32_t perm = xml_grant.permission->flags;
@@ -501,7 +498,7 @@ static int resolve_grant(const DoutPrefixProvider* dpp, optional_yield y,
     if (xml_grant.email.empty()) {
       return -EINVAL;
     }
-    if (read_aclowner_by_email(dpp, y, driver, xml_grant.email, owner) < 0) {
+    if (identities.by_email(xml_grant.email, owner) < 0) {
       ldpp_dout(dpp, 10) << "grant user email not found or other error" << dendl;
       err_msg = "The e-mail address you provided does not match any account on record.";
       return -ERR_UNRESOLVABLE_EMAIL;
@@ -511,8 +508,7 @@ static int resolve_grant(const DoutPrefixProvider* dpp, optional_yield y,
 
   case ACL_TYPE_CANON_USER:
     owner.id = parse_owner(xml_grant.id);
-    if (read_owner_display_name(dpp, y, driver, owner.id,
-                                owner.display_name) < 0) {
+    if (identities.display_name(owner.id, owner.display_name) < 0) {
       ldpp_dout(dpp, 10) << "grant user does not exist: " << xml_grant.id << dendl;
       err_msg = "Invalid CanonicalUser id";
       return -EINVAL;
@@ -606,8 +602,8 @@ bool acl_group_to_uri(ACLGroupTypeEnum group, std::string& uri)
   }
 }
 
-int parse_policy(const DoutPrefixProvider* dpp, optional_yield y,
-                 rgw::sal::Driver* driver, std::string_view document,
+int parse_policy(const DoutPrefixProvider* dpp,
+                 const acl_identity_source& identities, std::string_view document,
                  RGWAccessControlPolicy& policy, std::string& err_msg)
 {
   RGWACLXMLParser_S3 parser(dpp->get_cct());
@@ -636,7 +632,7 @@ int parse_policy(const DoutPrefixProvider* dpp, optional_yield y,
   owner.id = parse_owner(xml_owner->id);
 
   // owner must exist
-  int r = read_owner_display_name(dpp, y, driver, owner.id, owner.display_name);
+  int r = identities.display_name(owner.id, owner.display_name);
   if (r < 0) {
     ldpp_dout(dpp, 10) << "acl owner " << owner.id << " does not exist" << dendl;
     err_msg = "Invalid Owner ID";
@@ -658,7 +654,7 @@ int parse_policy(const DoutPrefixProvider* dpp, optional_yield y,
   ACLGrant_S3* xml_grant = static_cast<ACLGrant_S3*>(iter.get_next());
   while (xml_grant) {
     ACLGrant grant;
-    r = resolve_grant(dpp, y, driver, *xml_grant, grant, err_msg);
+    r = resolve_grant(dpp, identities, *xml_grant, grant, err_msg);
     if (r < 0) {
       return r;
     }
@@ -667,6 +663,19 @@ int parse_policy(const DoutPrefixProvider* dpp, optional_yield y,
   }
 
   return 0;
+}
+
+int parse_policy(const DoutPrefixProvider* dpp, optional_yield y,
+                 rgw::sal::Driver* driver, std::string_view document,
+                 RGWAccessControlPolicy& policy, std::string& err_msg)
+{
+  const auto display_name = [&](const rgw_owner& owner, std::string& name) {
+    return read_owner_display_name(dpp, y, driver, owner, name);
+  };
+  const auto by_email = [&](std::string_view email, ACLOwner& owner) {
+    return read_aclowner_by_email(dpp, y, driver, email, owner);
+  };
+  return parse_policy(dpp, {display_name, by_email}, document, policy, err_msg);
 }
 
 void write_policy_xml(const RGWAccessControlPolicy& policy,
@@ -706,9 +715,7 @@ int create_canned_acl(const ACLOwner& owner,
   return create_canned(owner, bucket_owner, canned_acl, policy.get_acl());
 }
 
-int create_policy_from_headers(const DoutPrefixProvider* dpp,
-                               optional_yield y,
-                               rgw::sal::Driver* driver,
+int create_policy_from_headers(const acl_identity_source& identities,
                                const ACLOwner& owner,
                                const RGWEnv& env,
                                RGWAccessControlPolicy& policy)
@@ -717,13 +724,27 @@ int create_policy_from_headers(const DoutPrefixProvider* dpp,
   auto& acl = policy.get_acl();
 
   for (const s3_acl_header* p = acl_header_perms; p->rgw_perm; p++) {
-    int r = parse_acl_header(dpp, y, driver, env, p, acl);
+    int r = parse_acl_header(identities, env, p, acl);
     if (r < 0) {
       return r;
     }
   }
 
   return 0;
+}
+
+int create_policy_from_headers(const DoutPrefixProvider* dpp,
+                               optional_yield y, rgw::sal::Driver* driver,
+                               const ACLOwner& owner, const RGWEnv& env,
+                               RGWAccessControlPolicy& policy)
+{
+  const auto display_name = [&](const rgw_owner& id, std::string& name) {
+    return read_owner_display_name(dpp, y, driver, id, name);
+  };
+  const auto by_email = [&](std::string_view email, ACLOwner& id) {
+    return read_aclowner_by_email(dpp, y, driver, email, id);
+  };
+  return create_policy_from_headers({display_name, by_email}, owner, env, policy);
 }
 
 } // namespace rgw::s3

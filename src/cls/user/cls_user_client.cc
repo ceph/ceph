@@ -4,6 +4,9 @@
 #include <errno.h>
 
 #include "cls/user/cls_user_client.h"
+#include "cls/user/cls_user_protocol.h"
+#include "cls/typed_client.h"
+#include "cls/typed_status_client.h"
 #include "include/rados/librados.hpp"
 
 using std::list;
@@ -46,54 +49,22 @@ void cls_user_remove_bucket(librados::ObjectWriteOperation& op, const cls_user_b
   op.exec(method::remove_bucket, in);
 }
 
-class ClsUserListCtx : public ObjectOperationCompletion {
-  list<cls_user_bucket_entry> *entries;
-  string *marker;
-  bool *truncated;
-  int *pret;
-public:
-  ClsUserListCtx(list<cls_user_bucket_entry> *_entries, string *_marker, bool *_truncated, int *_pret) :
-                                      entries(_entries), marker(_marker), truncated(_truncated), pret(_pret) {}
-  void handle_completion(int r, bufferlist& outbl) override {
-    if (r >= 0) {
-      cls_user_list_buckets_ret ret;
-      try {
-        auto iter = outbl.cbegin();
-        decode(ret, iter);
-        if (entries)
-	  *entries = ret.entries;
-        if (truncated)
-          *truncated = ret.truncated;
-        if (marker)
-          *marker = ret.marker;
-      } catch (ceph::buffer::error& err) {
-        r = -EIO;
-      }
-    }
-    if (pret) {
-      *pret = r;
-    }
-  }
-};
-
 void cls_user_bucket_list(librados::ObjectReadOperation& op,
                           const string& in_marker,
                           const string& end_marker,
                           int max_entries,
-                          list<cls_user_bucket_entry>& entries,
+                          std::vector<cls_user_bucket_entry>& entries,
                           string *out_marker,
                           bool *truncated,
                           int *pret)
 {
-  bufferlist inbl;
   cls_user_list_buckets_op call;
   call.marker = in_marker;
   call.end_marker = end_marker;
   call.max_entries = max_entries;
 
-  encode(call, inbl);
-
-  op.exec(method::list_buckets, inbl, new ClsUserListCtx(&entries, out_marker, truncated, pret));
+  ::cls::append_reply(op, ::cls::user::list_buckets, call,
+      ::cls::page_destination {entries, out_marker, truncated}, pret);
 }
 
 class ClsUserGetHeaderCtx : public ObjectOperationCompletion {
@@ -167,104 +138,24 @@ int cls_user_get_header_async(IoCtx& io_ctx, string& oid, RGWGetUserHeader_CB *c
 
 void cls_user_account_resource_add(librados::ObjectWriteOperation& op,
                                    const cls_user_account_resource& entry,
-                                   bool exclusive, uint32_t limit)
+                                   const bool exclusive, const uint32_t limit)
 {
-  cls_user_account_resource_add_op call;
-  call.entry = entry;
-  call.exclusive = exclusive;
-  call.limit = limit;
-
-  bufferlist inbl;
-  encode(call, inbl);
-  op.exec(method::account_resource_add, inbl);
+  ::cls::append(op, add_account_resource, account_resource_add_view {entry, exclusive, limit});
 }
-
-class ResourceGetCB : public librados::ObjectOperationCompletion {
-  cls_user_account_resource* entry;
-  int* pret;
-public:
-  ResourceGetCB(cls_user_account_resource* entry, int* pret)
-    : entry(entry), pret(pret)
-  {}
-  void handle_completion(int r, bufferlist& outbl) override {
-    if (r >= 0) {
-      cls_user_account_resource_get_ret ret;
-      try {
-        auto iter = outbl.cbegin();
-        decode(ret, iter);
-        if (entry) {
-          *entry = std::move(ret.entry);
-        }
-      } catch (const ceph::buffer::error& err) {
-        r = -EIO;
-      }
-    }
-    if (pret) {
-      *pret = r;
-    }
-  }
-};
 
 void cls_user_account_resource_get(librados::ObjectReadOperation& op,
                                    std::string_view name,
                                    cls_user_account_resource& entry,
                                    int* pret)
 {
-  cls_user_account_resource_get_op call;
-  call.name = name;
-
-  bufferlist inbl;
-  encode(call, inbl);
-  op.exec(method::account_resource_get, inbl,
-          new ResourceGetCB(&entry, pret));
+  ::cls::user::append_account_resource_get(op, name, entry, pret);
 }
 
 void cls_user_account_resource_rm(librados::ObjectWriteOperation& op,
                                   std::string_view name)
 {
-  cls_user_account_resource_rm_op call;
-  call.name = name;
-
-  bufferlist inbl;
-  encode(call, inbl);
-  op.exec(method::account_resource_rm, inbl);
+  ::cls::append(op, ::cls::user::remove_account_resource, name);
 }
-
-class ResourceListCB : public librados::ObjectOperationCompletion {
-  std::vector<cls_user_account_resource>* entries;
-  bool* truncated;
-  std::string* next_marker;
-  int* pret;
-public:
-  ResourceListCB(std::vector<cls_user_account_resource>* entries,
-                 bool* truncated, std::string* next_marker, int* pret)
-    : entries(entries), truncated(truncated),
-      next_marker(next_marker), pret(pret)
-  {}
-  void handle_completion(int r, bufferlist& outbl) override {
-    if (r >= 0) {
-      cls_user_account_resource_list_ret ret;
-      try {
-        auto iter = outbl.cbegin();
-        decode(ret, iter);
-        if (entries) {
-          *entries = std::move(ret.entries);
-        }
-        if (next_marker) {
-          *next_marker = std::move(ret.marker);
-        }
-        if (truncated) {
-          *truncated = ret.truncated;
-        }
-      } catch (const ceph::buffer::error& err) {
-        r = -EIO;
-      }
-    }
-    if (pret) {
-      *pret = r;
-    }
-  }
-};
 
 void cls_user_account_resource_list(librados::ObjectReadOperation& op,
                                     std::string_view marker,
@@ -279,8 +170,5 @@ void cls_user_account_resource_list(librados::ObjectReadOperation& op,
   call.path_prefix = path_prefix;
   call.max_entries = max_entries;
 
-  bufferlist inbl;
-  encode(call, inbl);
-  op.exec(method::account_resource_list, inbl,
-          new ResourceListCB(&entries, truncated, next_marker, pret));
+  ::cls::user::append_account_resource_list(op, call, entries, truncated, next_marker, pret);
 }

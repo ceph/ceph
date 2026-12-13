@@ -5,6 +5,7 @@
  * Copyright (C) 2025 IBM
  */
 
+#include "rgw_restore_types.h"
 #include <cerrno>
 #include <optional>
 #include <string>
@@ -108,7 +109,17 @@ extern "C" {
 #endif
 #include "driver/rados/rgw_bl_rados.h"
 
+#ifdef WITH_RADOSGW_RADOS
+#include "include/scope_guard.h"
+#include "driver/rados/rgw_multipart_inventory.h"
+#include "driver/rados/rgw_reshard.h"
+#include "salad/attachment/rados/catalog_authority_admin.h"
+#endif
+
 #include <iomanip>
+
+namespace salad_op = rgw::salad::operation;
+namespace salad_attachment = rgw::salad::attachment;
 
 #define dout_context g_ceph_context
 
@@ -124,6 +135,118 @@ static const DoutPrefixProvider* dpp() {
   static GlobalPrefix global_dpp;
   return &global_dpp;
 }
+
+#ifdef WITH_RADOSGW_RADOS
+static void dump_multipart_inventory_source(
+  const rgw::multipart::metadata_inventory_scope& source, Formatter *formatter)
+{
+  encode_json("cluster", source.cluster, formatter);
+  encode_json("pool", source.pool.name, formatter);
+  encode_json("namespace", source.pool.ns, formatter);
+  encode_json("pool_id", source.pool_id, formatter);
+  encode_json("bucket_key", source.bucket_key, formatter);
+  encode_json("prefix", source.prefix, formatter);
+}
+
+static void dump_multipart_inventory(
+  const std::uint64_t run_id, const rgw::multipart::metadata_inventory_run& run, Formatter *formatter)
+{
+  formatter->open_object_section("multipart_inventory");
+  encode_json("run_id", run_id, formatter);
+  encode_json("index_generation", run.layout.gen, formatter);
+  encode_json("source_ordinal", run.source, formatter);
+  encode_json("declared_sources_walked", run.finished(), formatter);
+  if (run.cursor) {
+    encode_json("source_cursor", *run.cursor, formatter);
+  }
+  formatter->open_array_section("sources");
+  for (const auto& source : run.sources) {
+    formatter->open_object_section("source");
+    dump_multipart_inventory_source(source, formatter);
+    formatter->close_section();
+  }
+  formatter->close_section();
+  if (run.projection) {
+    const auto& projection = *run.projection;
+    const auto pass = [&] {
+      using enum rgw::multipart::metadata_projection_pass;
+      switch (projection.pass) {
+      case primary: return "primary";
+      case reverse: return "reverse";
+      case epochs: return "epochs";
+      case complete: return "complete";
+      case inventory: return "inventory";
+      case release: return "release";
+      case protect: return "protect";
+      case protected_protocol: return "protected_protocol";
+      case activate: return "activate";
+      case active: return "active";
+      }
+      return "invalid";
+    }();
+    formatter->open_object_section("current_generation_projection_walk");
+    encode_json("pass", pass, formatter);
+    encode_json("shard_ordinal", projection.shard, formatter);
+    encode_json("shard_count", projection.shards.size(), formatter);
+    encode_json("walk_finished", projection.finished(), formatter);
+    if (projection.admission_required) {
+      encode_json("admission_closures_recorded", std::ranges::count_if(projection.shards,
+        [](const auto& shard) { return shard.admission_confirmed; }), formatter);
+      encode_json("admission_released", projection.pass == rgw::multipart::metadata_projection_pass::release &&
+        projection.shard == projection.shards.size(), formatter);
+    }
+    formatter->close_section();
+  }
+  formatter->close_section();
+}
+
+static void dump_catalog_authority_status(
+  const salad_attachment::catalog_authority_admin_status& status,
+  Formatter *formatter)
+{
+  const auto& authority = status.authority;
+
+  formatter->open_object_section("catalog_authority");
+  encode_json("bucket_enrolled", status.bucket_enrolled, formatter);
+  encode_json("control_initialized", authority.enrolled(), formatter);
+
+  if (authority.object_version) {
+    encode_json("control_version", *authority.object_version, formatter);
+  }
+
+  encode_json(
+    "phase",
+    salad_op::catalog_authority_phase_name(authority.phase),
+    formatter);
+  encode_json("effective_store", authority.effective_store, formatter);
+  encode_json("desired_store", authority.desired_store, formatter);
+  encode_json(
+    "effective_generation", authority.effective_generation.value, formatter);
+
+  if (authority.target_generation) {
+    encode_json(
+      "target_generation", authority.target_generation->value, formatter);
+  }
+
+  if (authority.transition) {
+    encode_json("transition_id", authority.transition->value, formatter);
+  }
+
+  if (authority.source_revision) {
+    encode_json(
+      "source_revision", authority.source_revision->bytes, formatter);
+  }
+
+  if (!std::empty(authority.quarantine_reason)) {
+    encode_json(
+      "quarantine_reason", authority.quarantine_reason, formatter);
+  }
+
+  encode_json(
+    "operations_fenced", authority.ordinary_operations_fenced(), formatter);
+  formatter->close_section();
+}
+#endif
 
 #define CHECK_TRUE(x, msg, err) \
   do { \
@@ -202,6 +325,19 @@ void usage()
   cout << "  bucket logging flush             flush pending log records object of source bucket to the log bucket\n";
   cout << "  bucket logging info              get info on bucket logging configuration on source bucket or list of sources in log bucket\n";
   cout << "  bucket logging list              list the log objects pending commit for the source bucket\n";
+#ifdef WITH_RADOSGW_RADOS
+  cout << "  bucket multipart inventory source   describe the current native metadata source\n";
+  cout << "  bucket multipart inventory begin    create a --run-id manifest; historical --infile is optional\n";
+  cout << "  bucket multipart inventory status   show durable source/projection walk observations\n";
+  cout << "  bucket multipart inventory advance  perform one bounded maintenance step\n";
+  cout << "  bucket multipart inventory quiesce  schedule owned barriers before walking sources\n";
+  cout << "  bucket multipart inventory release  abandon the run and release one bound shard per call\n";
+  cout << "  bucket multipart inventory protect  preserve audited source protocol after release (requires current writers)\n";
+  cout << "  bucket multipart inventory activate install ordered listing after the completed held audit\n";
+  cout << "  bucket catalog status            show SALad object-catalog authority\n";
+  cout << "  bucket catalog advance           advance a quiesced SALad catalog migration by one state\n";
+  cout << "  bucket catalog abort             abort a reversible quiesced SALad catalog migration\n";
+#endif
   cout << "  bi get                           retrieve bucket index object entries\n";
   cout << "  bi put                           store bucket index object entries\n";
   cout << "  bi list                          list raw bucket index entries\n";
@@ -494,10 +630,25 @@ void usage()
   cout << "   --skip-zero-entries               log show only dumps entries that don't have zero value\n";
   cout << "                                     in one of the numeric field\n";
   cout << "   --infile=<file>                   file to read in when setting data\n";
+#ifdef WITH_RADOSGW_RADOS
+  cout << "   --run-id=<positive integer>       immutable multipart maintenance run identity\n";
+  cout << "                                    begin defaults to the current metadata source\n";
+  cout << "                                    optionally add {\"historical_sources\":[...]} with --infile using inventory source output\n";
+  cout << "                                    advance uses --max-entries (default 128, maximum 1024)\n";
+  cout << "                                    a stale walk requires a new run id; status recovers uncertain writes\n";
+  cout << "                                    quiesce/advance close new metadata intents, imports, and reshard entry\n";
+  cout << "                                    barriers do not drain RPCs already submitted by older writers\n";
+  cout << "                                    activate installs source protection and ordered listing together; protect alone is optional\n";
+  cout << "                                    ordered format persists after release; older readers and rollback binaries cannot read it\n";
+#endif
   cout << "   --categories=<list>               comma separated list of categories, used in usage show\n";
   cout << "   --caps=<caps>                     list of caps (e.g., \"usage=read, write; user=read\")\n";
   cout << "   --op-mask=<op-mask>               permission of user's operations (e.g., \"read, write, delete, *\")\n";
   cout << "   --yes-i-really-mean-it            required for certain operations\n";
+#ifdef WITH_RADOSGW_RADOS
+  cout << "   --transition-id=<id>              durable SALad catalog migration identity\n";
+  cout << "   --confirm-fleet-quiesced          confirm compatible RGWs are stopped and drained\n";
+#endif
   cout << "   --warnings-only                   when specified with bucket limit check, list\n";
   cout << "                                     only buckets nearing or over the current max\n";
   cout << "                                     objects per shard value\n";
@@ -656,6 +807,19 @@ static SimpleCmd::Commands all_cmds = {
   { "bucket logging flush", OPT::BUCKET_LOGGING_FLUSH },
   { "bucket logging info", OPT::BUCKET_LOGGING_INFO },
   { "bucket logging list", OPT::BUCKET_LOGGING_LIST },
+#ifdef WITH_RADOSGW_RADOS
+  { "bucket multipart inventory source", OPT::BUCKET_MULTIPART_INVENTORY_SOURCE },
+  { "bucket multipart inventory begin", OPT::BUCKET_MULTIPART_INVENTORY_BEGIN },
+  { "bucket multipart inventory status", OPT::BUCKET_MULTIPART_INVENTORY_STATUS },
+  { "bucket multipart inventory advance", OPT::BUCKET_MULTIPART_INVENTORY_ADVANCE },
+  { "bucket multipart inventory quiesce", OPT::BUCKET_MULTIPART_INVENTORY_QUIESCE },
+  { "bucket multipart inventory release", OPT::BUCKET_MULTIPART_INVENTORY_RELEASE },
+  { "bucket multipart inventory protect", OPT::BUCKET_MULTIPART_INVENTORY_PROTECT },
+  { "bucket multipart inventory activate", OPT::BUCKET_MULTIPART_INVENTORY_ACTIVATE },
+  { "bucket catalog status", OPT::BUCKET_CATALOG_STATUS },
+  { "bucket catalog advance", OPT::BUCKET_CATALOG_ADVANCE },
+  { "bucket catalog abort", OPT::BUCKET_CATALOG_ABORT },
+#endif
   { "policy", OPT::POLICY },
 #ifdef WITH_RADOSGW_RADOS
   { "log list", OPT::LOG_LIST },
@@ -991,13 +1155,16 @@ static void show_topics_info_v2(const rgw_pubsub_topic& topic,
 class StoreDestructor {
   rgw::sal::Driver* driver;
   ceph::async::io_context_pool* pool;
+  rgw::salad::owner_bucket_reader& owner_buckets;
 public:
   explicit StoreDestructor(rgw::sal::Driver* _s,
-			   ceph::async::io_context_pool* pool)
-    : driver(_s), pool(pool) {}
+			   ceph::async::io_context_pool* pool,
+                           rgw::salad::owner_bucket_reader& owner_buckets)
+    : driver(_s), pool(pool), owner_buckets(owner_buckets) {}
   ~StoreDestructor() {
     driver->shutdown();
     pool->finish();
+    owner_buckets = nullptr;
     DriverManager::close_storage(driver);
     rgw_http_client_cleanup();
   }
@@ -1053,6 +1220,49 @@ static int read_input(const string& infile, bufferlist& bl)
   }
   return err;
 }
+
+#ifdef WITH_RADOSGW_RADOS
+static int read_multipart_inventory_manifest(
+  const string& infile, std::vector<rgw::multipart::metadata_inventory_scope>& historical)
+{
+  bufferlist input;
+  JSONParser parser;
+  if (const auto status = read_input(infile, input); status < 0) {
+    return status;
+  }
+  if (input.length() > rgw::multipart::maximum_metadata_inventory_control_bytes) {
+    return -E2BIG;
+  }
+  if (!parser.parse(input.c_str(), input.length())) {
+    return -EINVAL;
+  }
+  auto *sources = parser.find_obj("historical_sources");
+  if (!sources || !sources->is_array()) {
+    return -EINVAL;
+  }
+  try {
+    for (auto item = sources->find_first(); !item.end(); ++item) {
+      if (historical.size() + 1 >= rgw::multipart::maximum_metadata_inventory_sources) {
+        return -E2BIG;
+      }
+      auto *object = *item;
+      if (!object->is_object()) {
+        return -EINVAL;
+      }
+      auto& source = historical.emplace_back();
+      JSONDecoder::decode_json("cluster", source.cluster, object, true);
+      JSONDecoder::decode_json("pool", source.pool.name, object, true);
+      JSONDecoder::decode_json("namespace", source.pool.ns, object, true);
+      JSONDecoder::decode_json("pool_id", source.pool_id, object, true);
+      JSONDecoder::decode_json("bucket_key", source.bucket_key, object, true);
+      JSONDecoder::decode_json("prefix", source.prefix, object, true);
+    }
+  } catch (const JSONDecoder::err&) {
+    return -EINVAL;
+  }
+  return 0;
+}
+#endif
 
 template <class T>
 static int read_decode_json(const string& infile, T& t)
@@ -1472,7 +1682,9 @@ int show_account_ratelimit(rgw::sal::Driver* driver, const rgw_account_id& accou
   cout << std::endl;
   return 0;
 }
-int set_user_bucket_quota(OPT opt_cmd, RGWUser& user, RGWUserAdminOpState& op_state, int64_t max_size, int64_t max_objects,
+int set_user_bucket_quota(OPT opt_cmd, RGWUser& user,
+                          const rgw::salad::owner_bucket_reader& owner_buckets,
+                          RGWUserAdminOpState& op_state, int64_t max_size, int64_t max_objects,
                           bool have_max_size, bool have_max_objects)
 {
   RGWUserInfo& user_info = op_state.get_user_info();
@@ -1482,7 +1694,7 @@ int set_user_bucket_quota(OPT opt_cmd, RGWUser& user, RGWUserAdminOpState& op_st
   op_state.set_bucket_quota(user_info.quota.bucket_quota);
 
   string err;
-  int r = user.modify(dpp(), op_state, null_yield, &err);
+  int r = user.modify(dpp(), owner_buckets, op_state, null_yield, &err);
   if (r < 0) {
     cerr << "ERROR: failed updating user info: " << cpp_strerror(-r) << ": " << err << std::endl;
     return -r;
@@ -1490,7 +1702,9 @@ int set_user_bucket_quota(OPT opt_cmd, RGWUser& user, RGWUserAdminOpState& op_st
   return 0;
 }
 
-int set_user_quota(OPT opt_cmd, RGWUser& user, RGWUserAdminOpState& op_state, int64_t max_size, int64_t max_objects,
+int set_user_quota(OPT opt_cmd, RGWUser& user,
+                   const rgw::salad::owner_bucket_reader& owner_buckets,
+                   RGWUserAdminOpState& op_state, int64_t max_size, int64_t max_objects,
                    bool have_max_size, bool have_max_objects)
 {
   RGWUserInfo& user_info = op_state.get_user_info();
@@ -1500,7 +1714,7 @@ int set_user_quota(OPT opt_cmd, RGWUser& user, RGWUserAdminOpState& op_state, in
   op_state.set_user_quota(user_info.quota.user_quota);
 
   string err;
-  int r = user.modify(dpp(), op_state, null_yield, &err);
+  int r = user.modify(dpp(), owner_buckets, op_state, null_yield, &err);
   if (r < 0) {
     cerr << "ERROR: failed updating user info: " << cpp_strerror(-r) << ": " << err << std::endl;
     return -r;
@@ -3437,6 +3651,7 @@ int main(int argc, const char **argv)
   auto cct = rgw_global_init(&defaults, args, CEPH_ENTITY_TYPE_CLIENT,
 			     CODE_ENVIRONMENT_UTILITY, 0);
   ceph::async::io_context_pool context_pool(cct->_conf->rgw_thread_pool_size);
+  rgw::salad::owner_bucket_reader owner_buckets;
 
   // for region -> zonegroup conversion (must happen before common_init_finish())
   if (!g_conf()->rgw_region.empty() && g_conf()->rgw_zonegroup.empty()) {
@@ -3517,6 +3732,11 @@ int main(int argc, const char **argv)
   int skip_zero_entries = false;  // log show
   int purge_keys = false;
   int yes_i_really_mean_it = false;
+#ifdef WITH_RADOSGW_RADOS
+  int confirm_fleet_quiesced = false;
+  std::optional<std::uint64_t> catalog_transition_id;
+  std::optional<std::uint64_t> multipart_inventory_run_id;
+#endif
   int throttle_stat = false;
   int delete_child_objects = false;
   int fix = false;
@@ -4005,6 +4225,25 @@ int main(int argc, const char **argv)
         cerr << "ERROR: failed to parse gen id: " << err << std::endl;
         return EINVAL;
       }
+#ifdef WITH_RADOSGW_RADOS
+    } else if (ceph_argparse_witharg(args, i, &val, "--run-id", (char*)NULL)) {
+      const auto run = strict_strtoull(val, 10, &err);
+      if (!err.empty() || !run || val.find_first_not_of("0123456789") != string::npos) {
+        cerr << "ERROR: run id must be a positive integer" << std::endl;
+        return EINVAL;
+      }
+      multipart_inventory_run_id = run;
+    } else if (ceph_argparse_witharg(
+                 args, i, &val, "--transition-id", (char*)NULL)) {
+      const auto transition = strict_strtoull(val, 10, &err);
+
+      if (!std::empty(err) || 0 == transition) {
+        cerr << "ERROR: transition id must be a positive integer" << std::endl;
+        return EINVAL;
+      }
+
+      catalog_transition_id = transition;
+#endif
     } else if (ceph_argparse_witharg(args, i, &val, "--access", (char*)NULL)) {
       access = val;
       perm_mask = rgw_str_to_perm(access.c_str());
@@ -4047,6 +4286,12 @@ int main(int argc, const char **argv)
       // do nothing
     } else if (ceph_argparse_binary_flag(args, i, &yes_i_really_mean_it, NULL, "--yes-i-really-mean-it", (char*)NULL)) {
       // do nothing
+#ifdef WITH_RADOSGW_RADOS
+    } else if (ceph_argparse_binary_flag(
+                 args, i, &confirm_fleet_quiesced, NULL,
+                 "--confirm-fleet-quiesced", (char*)NULL)) {
+      // do nothing
+#endif
     } else if (ceph_argparse_binary_flag(args, i, &throttle_stat, NULL, "--stat", (char*)NULL)) {
       // do nothing
     } else if (ceph_argparse_binary_flag(args, i, &fix, NULL, "--fix", (char*)NULL)) {
@@ -4466,6 +4711,11 @@ int main(int argc, const char **argv)
 			 OPT::BUCKET_LAYOUT,
 			 OPT::BUCKET_STATS,
 #ifdef WITH_RADOSGW_RADOS
+                         OPT::BUCKET_MULTIPART_INVENTORY_SOURCE,
+                         OPT::BUCKET_MULTIPART_INVENTORY_STATUS,
+                         OPT::BUCKET_CATALOG_STATUS,
+#endif
+#ifdef WITH_RADOSGW_RADOS
 			 OPT::BUCKET_SYNC_CHECKPOINT,
 			 OPT::BUCKET_SYNC_INFO,
 			 OPT::BUCKET_SYNC_STATUS,
@@ -4584,6 +4834,7 @@ int main(int argc, const char **argv)
     bool need_gc = (gc_ops_list.find(opt_cmd) != gc_ops_list.end()) && !bypass_gc;
 
     DriverManager::Config cfg = DriverManager::get_config(true, g_ceph_context);
+    cfg.owner_buckets = &owner_buckets;
 
     auto config_store_type = g_conf().get_val<std::string>("rgw_config_store");
     cfgstore = DriverManager::create_config_store(dpp(), config_store_type);
@@ -4767,7 +5018,7 @@ int main(int argc, const char **argv)
 
   oath_init();
 
-  StoreDestructor store_destructor(driver, &context_pool);
+  StoreDestructor store_destructor(driver, &context_pool, owner_buckets);
 
   if (raw_storage_op) {
     switch (opt_cmd) {
@@ -6939,7 +7190,7 @@ int main(int argc, const char **argv)
     }
     break;
   case OPT::USER_RM:
-    ret = ruser.remove(dpp(), user_op, null_yield, &err_msg);
+    ret = ruser.remove(dpp(), owner_buckets, user_op, null_yield, &err_msg);
     if (ret < 0) {
       cerr << "could not remove user: " << err_msg << std::endl;
       return -ret;
@@ -6951,7 +7202,7 @@ int main(int argc, const char **argv)
     if (yes_i_really_mean_it) {
       user_op.set_overwrite_new_user(true);
     }
-    ret = ruser.rename(user_op, null_yield, dpp(), &err_msg);
+    ret = ruser.rename(user_op, null_yield, dpp(), owner_buckets, &err_msg);
     if (ret < 0) {
       if (ret == -EEXIST) {
         err_msg += ". to overwrite this user, add --yes-i-really-mean-it";
@@ -6964,7 +7215,7 @@ int main(int argc, const char **argv)
   case OPT::USER_ENABLE:
   case OPT::USER_SUSPEND:
   case OPT::USER_MODIFY:
-    ret = ruser.modify(dpp(), user_op, null_yield, &err_msg);
+    ret = ruser.modify(dpp(), owner_buckets, user_op, null_yield, &err_msg);
     if (ret < 0) {
       cerr << "could not modify user: " << err_msg << std::endl;
       return -ret;
@@ -7682,9 +7933,9 @@ int main(int argc, const char **argv)
     bool truncated;
 
     if (!rgw::sal::User::empty(user)) {
-      user_ids.push_back(user->get_id().id);
+      user_ids.push_back(user->get_id().to_str());
       ret =
-	RGWBucketAdminOp::limit_check(driver, bucket_op, user_ids, stream_flusher,
+	RGWBucketAdminOp::limit_check(driver, owner_buckets, bucket_op, user_ids, stream_flusher,
 				      null_yield, dpp(), warnings_only);
     } else {
       /* list users in groups of max-keys, then perform user-bucket
@@ -7706,7 +7957,7 @@ int main(int argc, const char **argv)
 	} else {
 	  /* ok, do the limit checks for this group */
 	  ret =
-	    RGWBucketAdminOp::limit_check(driver, bucket_op, user_ids, stream_flusher,
+	    RGWBucketAdminOp::limit_check(driver, owner_buckets, bucket_op, user_ids, stream_flusher,
 					  null_yield, dpp(), warnings_only);
 	  if (ret < 0)
 	    break;
@@ -7717,6 +7968,168 @@ int main(int argc, const char **argv)
     }
     return -ret;
   } /* OPT::BUCKET_LIMIT_CHECK */
+
+#ifdef WITH_RADOSGW_RADOS
+  if (opt_cmd == OPT::BUCKET_MULTIPART_INVENTORY_SOURCE ||
+      opt_cmd == OPT::BUCKET_MULTIPART_INVENTORY_BEGIN ||
+      opt_cmd == OPT::BUCKET_MULTIPART_INVENTORY_STATUS ||
+      opt_cmd == OPT::BUCKET_MULTIPART_INVENTORY_ADVANCE ||
+      opt_cmd == OPT::BUCKET_MULTIPART_INVENTORY_QUIESCE ||
+      opt_cmd == OPT::BUCKET_MULTIPART_INVENTORY_PROTECT ||
+      opt_cmd == OPT::BUCKET_MULTIPART_INVENTORY_ACTIVATE ||
+      opt_cmd == OPT::BUCKET_MULTIPART_INVENTORY_RELEASE) {
+    const bool describe = opt_cmd == OPT::BUCKET_MULTIPART_INVENTORY_SOURCE;
+    const bool begin = opt_cmd == OPT::BUCKET_MULTIPART_INVENTORY_BEGIN;
+    const bool advance = opt_cmd == OPT::BUCKET_MULTIPART_INVENTORY_ADVANCE;
+    const bool quiesce = opt_cmd == OPT::BUCKET_MULTIPART_INVENTORY_QUIESCE;
+    const bool release = opt_cmd == OPT::BUCKET_MULTIPART_INVENTORY_RELEASE;
+    const bool protect = opt_cmd == OPT::BUCKET_MULTIPART_INVENTORY_PROTECT;
+    const bool activate = opt_cmd == OPT::BUCKET_MULTIPART_INVENTORY_ACTIVATE;
+    const auto visits = max_entries_specified ? max_entries : 128;
+    if ((!describe && !multipart_inventory_run_id) ||
+        (advance && (visits < 1 || visits > 1024))) {
+      cerr << "ERROR: inventory requires --run-id; advance requires --max-entries in [1,1024]"
+           << std::endl;
+      return EINVAL;
+    }
+    std::vector<rgw::multipart::metadata_inventory_scope> historical;
+    if (begin && !infile.empty()) {
+      const auto parsed = read_multipart_inventory_manifest(infile, historical);
+      if (parsed < 0) {
+        cerr << "ERROR: --infile must declare {\"historical_sources\":[...]}: "
+             << cpp_strerror(-parsed) << std::endl;
+        return -parsed;
+      }
+    }
+    const auto loaded = init_bucket(tenant, bucket_name, bucket_id, &bucket);
+    if (loaded < 0) {
+      cerr << "ERROR: failed to load bucket: " << cpp_strerror(-loaded) << std::endl;
+      return -loaded;
+    }
+    auto *store = dynamic_cast<rgw::sal::RadosStore *>(driver);
+    if (!store || !store->getRados()) {
+      return ENOTSUP;
+    }
+    auto& rados = *store->getRados();
+    if (describe) {
+      auto source = rgw::multipart::describe_metadata_inventory_source(*dpp(), rados, bucket->get_info());
+      if (!source) {
+        return -source.error();
+      }
+      formatter->open_object_section("source");
+      dump_multipart_inventory_source(*source, formatter.get());
+      formatter->close_section();
+      formatter->flush(cout);
+      return 0;
+    }
+    // Reuse the native reshard lease and refresh after acquisition. Neither this
+    // lease nor completion of these walks proves fleet-wide metadata RPC drain.
+    RGWBucketReshardLock topology {store, bucket->get_info(), true};
+    const bool mutating = begin || advance || quiesce || release || protect || activate;
+    if (mutating) {
+      if (const auto locked = topology.lock(dpp()); locked < 0) {
+        return -locked;
+      }
+    }
+    auto unlock = make_scope_guard([&] { if (mutating) { topology.unlock(); } });
+    std::unique_ptr<rgw::sal::Bucket> refreshed;
+    if (const auto status = store->load_bucket(
+          dpp(), bucket->get_info().bucket, &refreshed, null_yield); status < 0) {
+      return -status;
+    }
+    const auto& info = refreshed->get_info();
+    rgw_rados_ref control;
+    if (const auto status = rgw::multipart::open_metadata_inventory_control(
+          *dpp(), rados, info, *multipart_inventory_run_id, control); status < 0) {
+      return -status;
+    }
+    auto status = begin
+      ? rgw::multipart::begin_metadata_inventory(*dpp(), rados, info, control, historical, null_yield)
+      : release
+      ? rgw::multipart::release_metadata_inventory(*dpp(), rados, info, control, null_yield)
+      : quiesce
+      ? rgw::multipart::quiesce_metadata_inventory(*dpp(), rados, info, control, null_yield)
+      : protect
+      ? rgw::multipart::protect_metadata_inventory(*dpp(), rados, info, control, null_yield)
+      : activate
+      ? rgw::multipart::activate_metadata_inventory(*dpp(), rados, info, control, null_yield)
+      : rgw::multipart::inspect_metadata_inventory(*dpp(), rados, info, control, null_yield);
+    if (status && advance) {
+      if (status->projection && status->projection->pass == rgw::multipart::metadata_projection_pass::release) {
+        status = rgw::multipart::release_metadata_inventory(*dpp(), rados, info, control, null_yield);
+      } else if (status->projection && status->projection->pass == rgw::multipart::metadata_projection_pass::protect) {
+        status = rgw::multipart::protect_metadata_inventory(*dpp(), rados, info, control, null_yield);
+      } else if (status->projection && status->projection->pass == rgw::multipart::metadata_projection_pass::activate) {
+        status = rgw::multipart::activate_metadata_inventory(*dpp(), rados, info, control, null_yield);
+      } else if (status->projection && status->projection->admission_required && !status->projection->quiesced()) {
+        status = rgw::multipart::quiesce_metadata_inventory(*dpp(), rados, info, control, null_yield);
+      } else {
+        status = status->finished()
+        ? rgw::multipart::advance_metadata_projection(
+            *dpp(), rados, info, control, visits, 1 << 20, null_yield)
+        : rgw::multipart::advance_metadata_inventory(
+            *dpp(), rados, info, control, visits, 3, null_yield);
+      }
+    }
+    if (!status) {
+      cerr << "ERROR: multipart maintenance failed: " << cpp_strerror(-status.error()) << std::endl;
+      return -status.error();
+    }
+    if (mutating) {
+      if (const auto renewed = topology.renew(ceph::coarse_mono_clock::now()); renewed < 0) {
+        return -renewed;
+      }
+    }
+    dump_multipart_inventory(*multipart_inventory_run_id, *status, formatter.get());
+    formatter->flush(cout);
+    return 0;
+  }
+
+  if (opt_cmd == OPT::BUCKET_CATALOG_STATUS ||
+      opt_cmd == OPT::BUCKET_CATALOG_ADVANCE ||
+      opt_cmd == OPT::BUCKET_CATALOG_ABORT) {
+    const auto loaded = init_bucket(
+      tenant, bucket_name, bucket_id, &bucket);
+
+    if (loaded < 0) {
+      cerr << "ERROR: failed to load bucket: "
+           << cpp_strerror(-loaded) << std::endl;
+      return -loaded;
+    }
+
+    auto *rados_store = dynamic_cast<rgw::sal::RadosStore *>(driver);
+
+    if (nullptr == rados_store || nullptr == rados_store->getRados()) {
+      cerr << "ERROR: SALad catalog authority requires a RADOS backing store"
+           << std::endl;
+      return ENOTSUP;
+    }
+
+    auto& rados = *rados_store->getRados();
+    auto status = opt_cmd == OPT::BUCKET_CATALOG_STATUS
+      ? salad_attachment::inspect_catalog_authority(
+          *dpp(), rados, bucket->get_info())
+      : salad_attachment::manage_catalog_authority(
+          *dpp(), *rados_store, bucket->get_info(), {
+            .action = opt_cmd == OPT::BUCKET_CATALOG_ABORT
+              ? salad_attachment::catalog_authority_admin_action::abort
+              : salad_attachment::catalog_authority_admin_action::advance,
+            .transition = {.value = catalog_transition_id.value_or(0)},
+            .fleet_quiesced = 0 != confirm_fleet_quiesced
+          });
+
+    if (!status) {
+      cerr << "ERROR: SALad catalog authority operation failed: "
+           << cpp_strerror(-status.error()) << std::endl;
+      return -status.error();
+    }
+
+    dump_catalog_authority_status(*status, formatter.get());
+    formatter->flush(cout);
+
+    return 0;
+  }
+#endif
 
   if (opt_cmd == OPT::BUCKETS_LIST) {
     if (bucket_name.empty()) {
@@ -7731,7 +8144,8 @@ int main(int argc, const char **argv)
         bucket_op.max_entries = max_entries;
       else
         bucket_op.max_entries = 0; /* for backward compatibility */
-      RGWBucketAdminOp::info(driver, *site, bucket_op, stream_flusher, null_yield, dpp());
+      RGWBucketAdminOp::info(
+          driver, owner_buckets, *site, bucket_op, stream_flusher, null_yield, dpp());
     } else {
       int ret = init_bucket(tenant, bucket_name, bucket_id, &bucket);
       if (ret < 0) {
@@ -7863,7 +8277,8 @@ int main(int argc, const char **argv)
       bucket_op.max_entries = 0; /* for backward compatibility */
     bucket_op.set_restore_stats(bool(show_restore_stats));
 
-    int r = RGWBucketAdminOp::info(driver, *site, bucket_op, stream_flusher, null_yield, dpp());
+    int r = RGWBucketAdminOp::info(
+        driver, owner_buckets, *site, bucket_op, stream_flusher, null_yield, dpp());
     if (r < 0) {
       cerr << "failure: " << cpp_strerror(-r) << ": " << err << std::endl;
       return posix_errortrans(-r);
@@ -8053,7 +8468,9 @@ int main(int argc, const char **argv)
     }
     std::string old_obj;
     const auto region = driver->get_zone()->get_zonegroup().get_api_name();
-    ret = rgw::bucketlogging::rollover_logging_object(configuration, target_bucket, obj_name, dpp(), region, bucket.get(), null_yield, true, &objv_tracker, false, &old_obj);
+    ret = rgw::bucketlogging::rollover_logging_object(
+      configuration, target_bucket, obj_name, dpp(), region,
+      bucket->get_info(), null_yield, true, &objv_tracker, false, &old_obj);
     if (ret < 0) {
       cerr << "ERROR: failed to flush pending logging object '" << obj_name << "' to target bucket '" << configuration.target_bucket
         << "'. error: " << cpp_strerror(-ret) << std::endl;
@@ -8493,7 +8910,8 @@ next:
 
     rgw_obj obj(bucket->get_key(), key);
 
-    ret = static_cast<rgw::sal::RadosStore*>(driver)->getRados()->bi_put(dpp(), bucket->get_key(), obj, entry, null_yield);
+    ret = static_cast<rgw::sal::RadosStore*>(driver)->getRados()->bi_put(
+      dpp(), bucket->get_info(), obj, entry, null_yield);
     if (ret < 0) {
       cerr << "ERROR: bi_put(): " << cpp_strerror(-ret) << std::endl;
       return -ret;
@@ -8637,7 +9055,8 @@ next:
         return -ret;
       }
 
-      ret = static_cast<rgw::sal::RadosStore*>(driver)->getRados()->bi_remove(dpp(), bs);
+      ret = static_cast<rgw::sal::RadosStore*>(driver)->getRados()->bi_remove(
+        dpp(), bs, null_yield);
       if (ret < 0) {
         cerr << "ERROR: failed to remove bucket index object: " << cpp_strerror(-ret) << std::endl;
         return -ret;
@@ -8891,7 +9310,6 @@ next:
     uint16_t expansion_factor = 1;
     while (is_truncated) {
       RGWRados::ent_map_t result;
-      result.reserve(NUM_ENTRIES);
 
       const auto& current_index = bucket->get_info().layout.current_index;
       int r = static_cast<rgw::sal::RadosStore*>(driver)->getRados()->cls_bucket_list_ordered(
@@ -9310,14 +9728,14 @@ next:
       } else if (iter->first == RGW_ATTR_RESTORE_TIME) {
         handled = decode_dump<ceph::real_time>("restore_time", bl, formatter.get());
       } else if (iter->first == RGW_ATTR_RESTORE_TYPE) {
-        rgw::sal::RGWRestoreType rt;
+        rgw::restore::RGWRestoreType rt;
         decode(rt, bl);
-        formatter->dump_string("RestoreType", rgw::sal::rgw_restore_type_dump(rt));
+        formatter->dump_string("RestoreType", rgw::restore::rgw_restore_type_dump(rt));
         handled = true;
       } else if (iter->first == RGW_ATTR_RESTORE_STATUS) {
-        rgw::sal::RGWRestoreStatus rs;
+        rgw::restore::RGWRestoreStatus rs;
         decode(rs, bl);
-        formatter->dump_string("RestoreStatus", rgw::sal::rgw_restore_status_dump(rs));
+        formatter->dump_string("RestoreStatus", rgw::restore::rgw_restore_status_dump(rs));
         handled = true;
       } else if (iter->first == RGW_ATTR_TRANSITION_TIME) {
         handled = decode_dump<utime_t>("transition_time", bl, formatter.get());
@@ -9906,7 +10324,7 @@ next:
 #endif
 
   if (opt_cmd == OPT::USER_CHECK) {
-    check_bad_owner_bucket_mapping(driver, user->get_id(),
+    check_bad_owner_bucket_mapping(driver, owner_buckets, user->get_id(),
                                    user->get_display_name(), user->get_tenant(),
                                    fix, null_yield, dpp());
   }
@@ -9949,7 +10367,7 @@ next:
           return -ret;
         }
       } else {
-        int ret = rgw_sync_all_stats(dpp(), null_yield, driver,
+        int ret = rgw_sync_all_stats(dpp(), null_yield, driver, owner_buckets,
                                      user->get_id(), user->get_tenant());
         if (ret < 0) {
           cerr << "ERROR: could not sync user stats: " <<
@@ -11695,9 +12113,11 @@ next:
                        max_size, max_objects, have_max_size, have_max_objects);
     } else if (!rgw::sal::User::empty(user)) {
       if (quota_scope == "bucket") {
-        return set_user_bucket_quota(opt_cmd, ruser, user_op, max_size, max_objects, have_max_size, have_max_objects);
+        return set_user_bucket_quota(opt_cmd, ruser, owner_buckets, user_op,
+                                     max_size, max_objects, have_max_size, have_max_objects);
       } else if (quota_scope == "user") {
-        return set_user_quota(opt_cmd, ruser, user_op, max_size, max_objects, have_max_size, have_max_objects);
+        return set_user_quota(opt_cmd, ruser, owner_buckets, user_op,
+                              max_size, max_objects, have_max_size, have_max_objects);
       } else {
         cerr << "ERROR: invalid quota scope specification. Please specify either --quota-scope=bucket, or --quota-scope=user" << std::endl;
         return EINVAL;
@@ -11884,7 +12304,7 @@ next:
     user_info.mfa_ids.insert(totp_serial);
     user_op.set_mfa_ids(user_info.mfa_ids);
     string err;
-    ret = ruser.modify(dpp(), user_op, null_yield, &err);
+    ret = ruser.modify(dpp(), owner_buckets, user_op, null_yield, &err);
     if (ret < 0) {
       cerr << "ERROR: failed storing user info, error: " << err << std::endl;
       return -ret;
@@ -11921,7 +12341,7 @@ next:
     user_info.mfa_ids.erase(totp_serial);
     user_op.set_mfa_ids(user_info.mfa_ids);
     string err;
-    ret = ruser.modify(dpp(), user_op, null_yield, &err);
+    ret = ruser.modify(dpp(), owner_buckets, user_op, null_yield, &err);
     if (ret < 0) {
       cerr << "ERROR: failed storing user info, error: " << err << std::endl;
       return -ret;
@@ -12769,7 +13189,7 @@ next:
     }
 
     if (opt_cmd == OPT::ACCOUNT_STATS) {
-      ret = rgw::account::stats(dpp(), driver, op_state,
+      ret = rgw::account::stats(dpp(), driver, owner_buckets, op_state,
                                 sync_stats, reset_stats, err_msg,
                                 stream_flusher, null_yield);
       if (ret < 0) {
@@ -12780,7 +13200,7 @@ next:
     }
 
     if (opt_cmd == OPT::ACCOUNT_RM) {
-      ret = rgw::account::remove(dpp(), driver, op_state, err_msg,
+      ret = rgw::account::remove(dpp(), driver, owner_buckets, op_state, err_msg,
                                  stream_flusher, null_yield);
       if (ret < 0) {
         cerr << "ERROR: failed to remove account with " << cpp_strerror(-ret)

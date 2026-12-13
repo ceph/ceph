@@ -33,7 +33,7 @@ inline std::ostream& operator<<(std::ostream& out, const Op& op) {
   return out << "{off=" << op.offset << " data='" << op.data << "'}";
 }
 
-struct MockProcessor : rgw::sal::DataProcessor {
+struct MockProcessor : rgw::DataProcessor {
   std::vector<Op> ops;
 
   int process(bufferlist&& data, uint64_t offset) override {

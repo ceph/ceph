@@ -16,6 +16,7 @@
 #ifndef CEPH_RGW_ESCAPE_H
 #define CEPH_RGW_ESCAPE_H
 
+#include <string>
 #include <ostream>
 #include <string_view>
 
@@ -55,6 +56,9 @@ struct xml_stream_escaper {
   xml_stream_escaper(std::string_view str) : str(str.data(), str.size()) {}
 };
 std::ostream& operator<<(std::ostream& out, const xml_stream_escaper& e);
+
+// Append XML element text using the same escaping as xml_stream_escaper:
+void append_xml_escaped(std::string& out, std::string_view input);
 
 struct json_stream_escaper {
   std::string_view str;

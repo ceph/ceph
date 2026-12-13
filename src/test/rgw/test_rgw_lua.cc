@@ -212,6 +212,10 @@ void set_read_time(rgw::sal::LuaManager* manager, unsigned read_time) {
 #define INIT_TRACE tracer.init(g_ceph_context, "test"); \
                    s.trace = tracer.start_trace("test", true);
 
+static_assert(requires(lua_State *state, req_state *request) {
+  rgw::lua::request::create_top_metatable(state, request, "test", nullptr);
+});
+
 TEST(TestRGWLua, EmptyScript)
 {
   const std::string script;
@@ -220,6 +224,76 @@ TEST(TestRGWLua, EmptyScript)
 
   const auto rc = lua::request::execute(nullptr, nullptr, &s, nullptr, script);
   ASSERT_EQ(rc, 0);
+}
+
+TEST(TestRGWLua, RetainedNativeBucketVisibility)
+{
+  DEFINE_REQ_STATE;
+  s.salad_native_bucket = std::make_unique<RGWBucketInfo>();
+  s.salad_native_bucket->bucket.bucket_id = "retained-bucket";
+  auto *const retained = s.salad_native_bucket.get();
+  const std::string legacy = "assert(Request.Bucket.Id == nil)";
+  EXPECT_EQ(0, lua::request::execute(nullptr, nullptr, &s, nullptr, legacy));
+  EXPECT_EQ(retained, s.salad_native_bucket.get());
+
+  const std::string broken = "error('script failure')";
+  EXPECT_LT(lua::request::execute(nullptr, nullptr, &s, nullptr, broken), 0);
+  EXPECT_EQ(retained, s.salad_native_bucket.get());
+
+  const rgw_user user {"native"};
+  int result = 0;
+  const std::string native = "assert(Request.Bucket.Id == 'retained-bucket')";
+  EXPECT_EQ(0, lua::request::execute(nullptr, nullptr, &s, nullptr, native, result,
+    [](lua_State *) {}, &user));
+  EXPECT_EQ(retained, s.salad_native_bucket.get());
+}
+
+TEST(TestRGWLua, NativeMultiDeleteObjectOverride)
+{
+  DEFINE_REQ_STATE;
+  const rgw_user user {"native"};
+  s.object_key = rgw_obj_key {"request-key"};
+  const rgw_resolved_object first {rgw_obj_key {"first", "v1"}, 17, {}};
+  const rgw_resolved_object second {rgw_obj_key {"second", "v2"}, 29, {}};
+  int result = 0;
+  const auto execute = [&](const std::string& code, const rgw_resolved_object& object) {
+    return lua::request::execute(nullptr, nullptr, &s, nullptr, code, result,
+      [](lua_State *) {}, &user, nullptr, &object);
+  };
+  EXPECT_EQ(0, execute("assert(Request.Object.Name == 'first'); "
+    "assert(Request.Object.Instance == 'v1'); assert(Request.Object.Size == 17); "
+    "return RGW_ABORT_REQUEST", first));
+  EXPECT_EQ(-EPERM, result);
+  EXPECT_EQ(0, execute("assert(Request.Object.Name == 'second'); "
+    "assert(Request.Object.Instance == 'v2'); assert(Request.Object.Size == 29)", second));
+  EXPECT_EQ("request-key", s.object_key.name);
+  EXPECT_FALSE(s.resolved_object);
+  EXPECT_FALSE(s.object);
+}
+
+TEST(TestRGWLua, CachedReturnMatchesText)
+{
+  DEFINE_REQ_STATE;
+  const std::string script = "return 7, RGW_ABORT_REQUEST";
+  rgw::lua::lua_state_guard compiler {0, 0, &s};
+  auto *L = compiler.get();
+  ASSERT_NE(nullptr, L);
+  ASSERT_EQ(LUA_OK, luaL_loadstring(L, script.c_str()));
+  std::vector<char> bytes;
+  const auto writer = [](lua_State *, const void *data, std::size_t size, void *context) {
+    auto& output = *static_cast<std::vector<char> *>(context);
+    const auto *begin = static_cast<const char *>(data);
+    output.insert(output.end(), begin, begin + size);
+    return 0;
+  };
+  ASSERT_EQ(0, lua_dump(L, writer, &bytes, 0));
+  int text_result = 0;
+  int cached_result = 0;
+  EXPECT_EQ(0, lua::request::execute(nullptr, nullptr, &s, nullptr, script, text_result));
+  EXPECT_EQ(0, lua::request::execute(nullptr, nullptr, &s, nullptr,
+    rgw::lua::LuaCodeType {std::move(bytes)}, cached_result));
+  EXPECT_EQ(-EPERM, text_result);
+  EXPECT_EQ(text_result, cached_result);
 }
 
 TEST(TestRGWLua, SyntaxError)
@@ -873,7 +947,15 @@ public:
   TestBackground(rgw::sal::LuaManager* manager) : 
     rgw::lua::Background(
         g_ceph_context,
-        manager,
+        {
+          .read = [manager](const DoutPrefixProvider *dpp, const std::string& key,
+                            std::string& text) {
+            return manager->get_script(dpp, null_yield, key, text);
+          },
+          .configure_path = [manager](lua_State *L) {
+            rgw::lua::set_package_path(L, manager->luarocks_path());
+          }
+        },
         1 /* run every second */) {
     }
 
@@ -894,6 +976,53 @@ TEST(TestRGWLuaBackground, Start)
     TestBackground lua_background(manager.get());
     lua_background.start();
   }
+}
+
+TEST(TestRGWLuaBackground, NativeSourceReplacement)
+{
+  unsigned stale_reads = 0;
+  const auto source = [&stale_reads](std::string script) {
+    return rgw::lua::script_source {
+      .read = [script = std::move(script), &stale_reads](const DoutPrefixProvider *,
+        const std::string& key, std::string& text) {
+        if ("queued-old-key" == key) {
+          ++stale_reads;
+        }
+        if ("script.prerequest.tenant" != key) {
+          return -ENOENT;
+        }
+        text = script;
+        return 0;
+      },
+      .configure_path = [](lua_State *L) { rgw::lua::set_package_path(L, ""); }
+    };
+  };
+  rgw::lua::Background background {g_ceph_context, source("return 1"), 1};
+  const std::string key = "script.prerequest.tenant";
+  const auto compile = [&] {
+    std::vector<char> bytes;
+    background.process_script_add(key);
+    background.start();
+    for (unsigned attempt = 0; attempt < 100; ++attempt) {
+      if (0 == background.get_script_bytecode(key, bytes)) {
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds {20});
+    }
+    background.shutdown();
+    return bytes;
+  };
+  const auto original = compile();
+  ASSERT_FALSE(original.empty());
+  background.process_script_add("queued-old-key");
+  background.set_script_source(source("return 2"));
+  std::vector<char> bytes;
+  EXPECT_EQ(-ENOENT, background.get_script_bytecode(key, bytes));
+  const auto replacement = compile();
+  EXPECT_FALSE(replacement.empty());
+  EXPECT_NE(original, replacement);
+  EXPECT_EQ(0U, stale_reads);
+  background.set_script_source({});
 }
 
 constexpr auto wait_time = std::chrono::milliseconds(100);

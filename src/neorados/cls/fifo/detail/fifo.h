@@ -38,6 +38,7 @@
 
 #include "cls/fifo/cls_fifo_types.h"
 #include "cls/fifo/cls_fifo_ops.h"
+#include "cls/fifo/cls_fifo_protocol.h"
 
 #include "neorados/cls/common.h"
 #include "neorados/cls/fifo/entry.h"
@@ -438,20 +439,12 @@ private:
 	   WriteOp op;
 	   op.assert_exists();
 
-	   fifo::op::push_part pp;
-
-	   pp.data_bufs = std::move(entries);
-	   pp.total_len = 0;
-
-           for (const auto &bl : pp.data_bufs)
-             pp.total_len += bl.length();
-
-           buffer::list in;
-           encode(pp, in);
+           auto in = ::cls::encode_request(fifo::push_protocol {}, fifo::push_view {entries});
            int pushes;
-           op.exec(fifo::method::push_part, in,
-                   [&pushes](sys::error_code, int r, const buffer::list &) {
-                     pushes = r;
+           op.exec(fifo::push_protocol::method, in,
+                   [&pushes](sys::error_code, int r, const buffer::list& bytes) {
+                     const auto result = fifo::push_protocol::decode_completion(r, bytes);
+                     pushes = result ? result->count : result.error();
                    });
            op.returnvec();
            co_await f->rados.execute(std::move(oid), f->ioc, std::move(op),

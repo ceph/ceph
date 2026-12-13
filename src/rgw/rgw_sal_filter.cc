@@ -409,21 +409,6 @@ std::string FilterDriver::zone_unique_trans_id(uint64_t unique_num)
   return next->zone_unique_trans_id(unique_num);
 }
 
-int FilterDriver::get_zonegroup(const std::string& id,
-			       std::unique_ptr<ZoneGroup>* zonegroup)
-{
-  std::unique_ptr<ZoneGroup> ngz;
-  int ret;
-
-  ret = next->get_zonegroup(id, &ngz);
-  if (ret != 0)
-    return ret;
-
-  ZoneGroup* zg = new FilterZoneGroup(std::move(ngz));
-  zonegroup->reset(zg);
-  return 0;
-}
-
 int FilterDriver::cluster_stat(RGWClusterStat& stats)
 {
   return next->cluster_stat(stats);
@@ -1313,7 +1298,9 @@ int FilterMultipartUpload::init(const DoutPrefixProvider *dpp, optional_yield y,
 {
   next->obj_legal_hold = obj_legal_hold;
   next->obj_retention = obj_retention;
+  next->initiator = initiator;
   next->cksum_type = cksum_type;
+  next->cksum_flags = cksum_flags;
   return next->init(dpp, y, owner, dest_placement, attrs);
 }
 
@@ -1382,6 +1369,7 @@ int FilterMultipartUpload::get_info(const DoutPrefixProvider *dpp,
   this->obj_legal_hold = next->obj_legal_hold;
   this->obj_retention = next->obj_retention;
   this->cksum_type = next->cksum_type;
+  this->cksum_flags = next->cksum_flags;
   return 0;
 }
 

@@ -35,6 +35,7 @@ public:
   int rebuild(RGWObjTags& dest);
 
   void dump_xml(Formatter *f) const;
+  static void dump_xml(const RGWObjTags& tags, Formatter *f);
   void decode_xml(XMLObj *obj);
 };
 

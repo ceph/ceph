@@ -21,7 +21,7 @@
 
 #include <iosfwd>
 #include <string>
-#include <variant>
+#include "rgw_owner_fwd.h"
 #include <fmt/format.h>
 
 #include "common/Formatter.h"
@@ -142,7 +142,6 @@ WRITE_CLASS_ENCODER(rgw_user)
 ///
 /// This variant is present in binary encoding formats, so existing types cannot
 /// be changed or removed. New types can only be added to the end.
-using rgw_owner = std::variant<rgw_user, rgw_account_id>;
 
 rgw_owner parse_owner(const std::string& str);
 std::string to_string(const rgw_owner& o);

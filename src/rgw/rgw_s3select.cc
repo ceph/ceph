@@ -3,6 +3,8 @@
 
 #include "rgw_s3select_private.h"
 
+#include <limits>
+
 #define dout_subsys ceph_subsys_rgw
 
 namespace rgw::s3select {
@@ -345,9 +347,14 @@ RGWSelectObj_ObjStore_S3::~RGWSelectObj_ObjStore_S3()
 
 int RGWSelectObj_ObjStore_S3::get_params(optional_yield y)
 {
-  if (m_s3select_query.empty() == false) {
-    return 0;
+  if (!params_result) {
+    params_result = parse_params(y);
   }
+  return *params_result;
+}
+
+int RGWSelectObj_ObjStore_S3::parse_params(optional_yield y)
+{
 #ifndef _ARROW_EXIST
     m_parquet_type = false;
     ldpp_dout(this, 10) << "arrow library is not installed" << dendl;
@@ -656,7 +663,8 @@ int RGWSelectObj_ObjStore_S3::handle_aws_cli_parameters(std::string& sql_query)
   }
   if (m_compression_type.length()>0 && m_compression_type.compare("NONE") != 0) {
     ldpp_dout(this, 10) << "RGW supports currently only NONE option for compression type" << dendl;
-    return -1;
+    s->err.message = "Select input CompressionType must be NONE.";
+    return -ERR_INVALID_REQUEST;
   }
   extract_by_tag(m_s3select_query, "Start", m_start_scan);
   extract_by_tag(m_s3select_query, "End", m_end_scan);
@@ -702,19 +710,35 @@ size_t RGWSelectObj_ObjStore_S3::get_obj_size()
 
 int RGWSelectObj_ObjStore_S3::range_request(int64_t ofs, int64_t len, void* buff, optional_yield y)
 {
+  if (0 > ofs || 0 > len || std::numeric_limits<int>::max() < len) {
+    return -EINVAL;
+  }
+  if (0 == len) {
+    return 0;
+  }
+  if (std::numeric_limits<int64_t>::max() - (len - 1) < ofs) {
+    return -EINVAL;
+  }
   //purpose: implementation for arrow::ReadAt, this may take several async calls.
   //send_response_date(call_back) accumulate buffer, upon completion control is back to ReadAt.
-  range_req_str = "bytes=" + std::to_string(ofs) + "-" + std::to_string(ofs+len-1);
+  range_req_str = "bytes=" + std::to_string(ofs) + "-" + std::to_string(ofs + (len - 1));
   range_str = range_req_str.c_str();
   range_parsed = false;
   RGWGetObj::parse_range();
   requested_buffer.clear();
-  m_request_range = len;
-  m_aws_response_handler.update_processed_size(len);
   ldout(s->cct, 10) << "S3select: calling execute(async):" << " request-offset :" << ofs << " request-length :" << len << " buffer size : " << requested_buffer.size() << dendl;
   RGWGetObj::execute(y);
+  if (op_ret < 0) {
+    return op_ret;
+  }
   if (buff) {
-    memcpy(buff, requested_buffer.data(), len);
+    if (static_cast<uint64_t>(len) < requested_buffer.size()) {
+      op_ret = -EIO;
+      return op_ret;
+    }
+    m_aws_response_handler.update_processed_size(requested_buffer.size());
+    memcpy(buff, requested_buffer.data(), requested_buffer.size());
+    return requested_buffer.size();
   }
   ldout(s->cct, 10) << "S3select: done waiting, buffer is complete buffer-size:" << requested_buffer.size() << dendl;
   return len;
@@ -726,7 +750,12 @@ void RGWSelectObj_ObjStore_S3::execute(optional_yield y)
   char parquet_magic[4];
   static constexpr uint8_t parquet_magic1[4] = {'P', 'A', 'R', '1'};
   static constexpr uint8_t parquet_magicE[4] = {'P', 'A', 'R', 'E'};
-  get_params(y);
+  op_ret = get_params(y);
+  if (op_ret < 0) {
+    bufferlist empty;
+    RGWGetObj_ObjStore_S3::send_response_data(empty, 0, 0);
+    return;
+  }
 #ifdef _ARROW_EXIST
   m_rgw_api.m_y = &y;
 #endif
@@ -747,10 +776,19 @@ void RGWSelectObj_ObjStore_S3::execute(optional_yield y)
 
   if (m_parquet_type) {
     //parquet processing
-    range_request(0, 4, parquet_magic, y);
-    if (memcmp(parquet_magic, parquet_magic1, 4) && memcmp(parquet_magic, parquet_magicE, 4)) {
-      ldout(s->cct, 10) << s->object->get_name() << " does not contain parquet magic" << dendl;
+    const auto read = range_request(0, sizeof(parquet_magic), parquet_magic, y);
+    if (read < 0) {
+      op_ret = read;
+      bufferlist empty;
+      RGWGetObj_ObjStore_S3::send_response_data(empty, 0, 0);
+      return;
+    }
+    if (read != sizeof(parquet_magic) ||
+        (memcmp(parquet_magic, parquet_magic1, 4) && memcmp(parquet_magic, parquet_magicE, 4))) {
+      ldout(s->cct, 10) << s->object_key.name << " does not contain parquet magic" << dendl;
       op_ret = -ERR_INVALID_REQUEST;
+      m_aws_response_handler.send_error_response_rgw_formatter(
+        "InvalidRequest", "Object does not contain a complete Parquet header.");
       return;
     }
     s3select_syntax.parse_query(m_sql_query.c_str());
@@ -759,7 +797,7 @@ void RGWSelectObj_ObjStore_S3::execute(optional_yield y)
     //the parquet-reader indicates the end of the parquet object.
     status = run_s3select_on_parquet(m_sql_query.c_str());
     if (status) {
-      ldout(s->cct, 10) << "S3select: failed to process query <" << m_sql_query << "> on object " << s->object->get_name() << dendl;
+      ldout(s->cct, 10) << "S3select: failed to process query <" << m_sql_query << "> on object " << s->object_key.name << dendl;
       op_ret = -ERR_INVALID_REQUEST;
     } else {
       //status per amount of processed data
@@ -797,29 +835,10 @@ void RGWSelectObj_ObjStore_S3::execute(optional_yield y)
 }
 
 int RGWSelectObj_ObjStore_S3::parquet_processing(bufferlist& bl, off_t ofs, off_t len)
-{//purpose: to process the returned buffer from range-request, and to send it to the Parquet-reader.
- //range_request() is called by arrow::ReadAt, and upon request completion the control is back to RGWSelectObj_ObjStore_S3::execute()
-    fp_chunked_transfer_encoding();
-    size_t append_in_callback = 0;
-    int part_no = 1;
-    //concat the requested buffer
-    for (auto& it : bl.buffers()) {
-      if (it.length() == 0) {
-        ldout(s->cct, 10) << "S3select: get zero-buffer while appending request-buffer " << dendl;
-      }
-      append_in_callback += it.length();
-      ldout(s->cct, 10) << "S3select: part " << part_no++ << " it.length() = " << it.length() << dendl;
-      requested_buffer.append(&(it)[0]+ofs, len);
-    }
-    ldout(s->cct, 10) << "S3select:append_in_callback = " << append_in_callback << dendl;
-    if (requested_buffer.size() < m_request_range) {
-      ldout(s->cct, 10) << "S3select: need another round buffer-size: " << requested_buffer.size() << " request range length:" << m_request_range << dendl;
-      return 0;
-    } else {//buffer is complete
-      ldout(s->cct, 10) << "S3select: buffer is complete " << requested_buffer.size() << " request range length:" << m_request_range << dendl;
-      m_request_range = 0;
-    }
-    return 0;
+{
+  // Buffer ranges before publishing headers so invalid Parquet can still fail.
+  bl.begin(ofs).copy(len, requested_buffer);
+  return 0;
 }
 
 void RGWSelectObj_ObjStore_S3::shape_chunk_per_trino_requests(const char* it_cp, off_t& ofs, off_t& len)
@@ -838,9 +857,9 @@ void RGWSelectObj_ObjStore_S3::shape_chunk_per_trino_requests(const char* it_cp,
 
     //chop the head of the first chunk and only upon the slice does not include the head of the object.
     if (m_start_scan_sz && (m_aws_response_handler.get_processed_size()==0)){
-      char* p = const_cast<char*>(it_cp+ofs);
-      while(strncmp(row_delimiter,p,1) && (p - (it_cp+ofs)) < len)p++;
-      if (!strncmp(row_delimiter,p,1)){
+      const char *p = it_cp + ofs;
+      while ((p - (it_cp + ofs)) < len && strncmp(row_delimiter, p, 1)) p++;
+      if ((p - (it_cp + ofs)) < len && !strncmp(row_delimiter, p, 1)) {
 	new_offset += (p - (it_cp+ofs))+1;
       } 
     }
@@ -871,7 +890,7 @@ void RGWSelectObj_ObjStore_S3::shape_chunk_per_trino_requests(const char* it_cp,
 
       for(sc=start;sc<len;sc++)//assumption : row-delimiter must exist or its end ebject
       {
-	char* p = const_cast<char*>(it_cp) + ofs + sc;
+	const char *p = it_cp + ofs + sc;
 	if (!strncmp(row_delimiter,p,1)){
 	      ldout(s->cct, 10) << "S3select: found row-delimiter on " << sc << " get_processed_size = " << m_aws_response_handler.get_processed_size() <<  dendl;
 	      len = sc + 1;//+1 is for delimiter.  TODO what about m_object_size_for_processing (to update according to len)
@@ -902,42 +921,28 @@ int RGWSelectObj_ObjStore_S3::csv_processing(bufferlist& bl, off_t ofs, off_t le
       return -EINVAL;
     }
   } else {
-    auto bl_len = bl.get_num_buffers();
-    int buff_no=0;
-    for(auto& it : bl.buffers()) {
-      ldpp_dout(this, 10) << "s3select :processing segment " << buff_no << " out of " << bl_len << " off " << ofs
-                          << " len " << len << " obj-size " << m_object_size_for_processing << dendl;
-      if (it.length() == 0 || len == 0) {
-        ldpp_dout(this, 10) << "s3select :it->_len is zero. segment " << buff_no << " out of " << bl_len
-                            <<  " obj-size " << m_object_size_for_processing << dendl;
+    auto input = bl.cbegin(ofs);
+    while (0 < len) {
+      const char *data;
+      const auto count = input.get_ptr_and_advance(len, &data);
+      if (0 == count) {
         continue;
       }
-
-
-      if (ofs > it.length()){
-      //safety check
-	ldpp_dout(this, 10) << "offset and length may cause invalid read: ofs = " << ofs << " len = " << len << " it.length() = " << it.length() << dendl;
-	ofs = 0;
+      len -= count;
+      off_t offset = 0;
+      off_t length = count;
+      if (m_is_trino_request) {
+        shape_chunk_per_trino_requests(data, offset, length);
       }
-
-    if (m_is_trino_request){
-      //TODO replace len with it.length() ? ; test Trino flow with compressed objects.
-      //is it possible to send get-by-ranges? in parallel?
-      shape_chunk_per_trino_requests(&(it)[0], ofs, len); 
+      m_aws_response_handler.update_processed_size(length);
+      status = run_s3select_on_csv(m_sql_query.c_str(), data + offset, length);
+      if (status < 0) {
+        return -EINVAL;
+      }
+      if (m_s3_csv_object.is_sql_limit_reached() || m_skip_next_chunk) {
+        break;
+      }
     }
-
-    ldpp_dout(this, 10) << "s3select: chunk:  ofs = " << ofs << " len = " << len << " it.length() = " << it.length() << " m_object_size_for_processing = " << m_object_size_for_processing << dendl;
-    
-    m_aws_response_handler.update_processed_size(it.length());//NOTE : to run analysis to validate len is aligned with m_processed_bytes
-    status = run_s3select_on_csv(m_sql_query.c_str(), &(it)[0] + ofs, it.length());
-    if (status<0) {
-	  return -EINVAL;
-    }
-    if (m_s3_csv_object.is_sql_limit_reached()) {
-	  break;
-    }
-    buff_no++;
-  }//for
   }//else
 
   ldpp_dout(this, 10) << "s3select : m_aws_response_handler.get_processed_size() " << m_aws_response_handler.get_processed_size() 
@@ -971,36 +976,24 @@ int RGWSelectObj_ObjStore_S3::json_processing(bufferlist& bl, off_t ofs, off_t l
     if (status<0)
       return -EINVAL;
   } else {
-    //loop on buffer-list(chunks)
-    auto bl_len = bl.get_num_buffers();
-    int i=0;
-    for(auto& it : bl.buffers()) {
-      ldpp_dout(this, 10) << "processing segment " << i << " out of " << bl_len << " off " << ofs
-                          << " len " << len << " obj-size " << m_object_size_for_processing << dendl;
-      //skipping the empty chunks
-      if (len == 0) {
-        ldpp_dout(this, 10) << "s3select:it->_len is zero. segment " << i << " out of " << bl_len
-                            <<  " obj-size " << m_object_size_for_processing << dendl;
+    auto input = bl.cbegin(ofs);
+    while (0 < len) {
+      const char *data;
+      const auto count = input.get_ptr_and_advance(len, &data);
+      if (0 == count) {
         continue;
       }
-
-      if ((ofs + len) > it.length()){
-	ldpp_dout(this, 10) << "s3select: offset and length may cause invalid read: ofs = " << ofs << " len = " << len << " it.length() = " << it.length() << dendl;
-	ofs = 0;
-	len = it.length();
-      }
-
-      m_aws_response_handler.update_processed_size(len);
-      status = run_s3select_on_json(m_sql_query.c_str(), &(it)[0] + ofs, len);
-      if (status<0) {
-	status = -EINVAL;
+      len -= count;
+      m_aws_response_handler.update_processed_size(count);
+      status = run_s3select_on_json(m_sql_query.c_str(), data, count);
+      if (status < 0) {
+        status = -EINVAL;
         break;
       }
       if (m_s3_json_object.is_sql_limit_reached()) {
-	break;
+        break;
       }
-      i++;
-    }//for
+    }
   }//else
 
   if (status>=0 && (m_aws_response_handler.get_processed_size() == uint64_t(m_object_size_for_processing) || m_s3_json_object.is_sql_limit_reached())) {

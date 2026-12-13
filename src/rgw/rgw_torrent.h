@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <cstdint>
+
 #include "common/ceph_crypto.h"
 #include "common/dout.h"
 #include "common/async/yield_context.h"
@@ -19,17 +21,20 @@ void bencode_end(bufferlist& bl);
 void bencode_key(std::string_view key, bufferlist& bl);
 
 //single values
-void bencode(int value, bufferlist& bl);
+void bencode(std::uint64_t value, bufferlist& bl);
 
 //single values
 void bencode(std::string_view str, bufferlist& bl);
 
 //dictionary elements
-void bencode(std::string_view key, int value, bufferlist& bl);
+void bencode(std::string_view key, std::uint64_t value, bufferlist& bl);
 
 //dictionary elements
 void bencode(std::string_view key, std::string_view value, bufferlist& bl);
 
+
+// Add configured fields to the stored torrent info fragment.
+int rgw_encode_torrent_file(const DoutPrefixProvider *dpp, bufferlist&& info, bufferlist& out);
 
 // read the bencoded torrent file from the given object
 int rgw_read_torrent_file(const DoutPrefixProvider* dpp,
@@ -44,7 +49,6 @@ class RGWPutObj_Torrent : public rgw::putobj::Pipe {
   bufferlist piece_hashes;
   size_t len = 0;
   size_t piece_offset = 0;
-  uint32_t piece_count = 0;
   ceph::crypto::SHA1 digest;
 
  public:

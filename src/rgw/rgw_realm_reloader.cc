@@ -6,6 +6,7 @@
 #include "rgw_auth_registry.h"
 #include "rgw_bucket.h"
 #include "rgw_log.h"
+#include "rgw_lua_background.h"
 #include "rgw_rest.h"
 #include "driver/rados/rgw_user.h"
 #include "rgw_process_env.h"
@@ -17,6 +18,16 @@
 #include "services/svc_zone.h"
 
 #include "common/errno.h"
+
+#include "salad/attachment/sal/rgw_attachment.h"
+#ifdef WITH_RADOSGW_RADOS
+#include "salad/include/operation/catalog_binding_cache.h"
+#endif
+
+#ifdef WITH_RADOSGW_RADOS
+namespace salad_op = rgw::salad::operation;
+#endif
+namespace salad_api = rgw::salad;
 
 #define dout_subsys ceph_subsys_rgw
 
@@ -96,6 +107,29 @@ void RGWRealmReloader::reload()
 
   ldpp_dout(&dp, 1) << "Frontends paused" << dendl;
 
+  const auto lua_path = salad_api::lua_package_path(env.lua.manager.get());
+  if (env.lua.background) {
+    env.lua.background->shutdown();
+  }
+#ifdef WITH_RADOSGW_RADOS
+  if (auto *const manager = dynamic_cast<rgw::sal::RadosLuaManager *>(env.lua.manager.get())) {
+    std::ignore = manager->unwatch_reload(&dp);
+  }
+#endif
+
+  env.owner_buckets = nullptr;
+  env.owner_user = nullptr;
+  env.native_requests = {};
+  env.lua.manager.reset();
+  if (env.lua.background) {
+    env.lua.background->set_script_source({});
+  }
+
+#ifdef WITH_RADOSGW_RADOS
+  env.salad_catalog_bindings.reset();
+  env.salad_rados.reset();
+#endif
+
   // TODO: make RGWRados responsible for rgw_log_usage lifetime
   rgw_log_usage_finalize();
 
@@ -113,6 +147,10 @@ void RGWRealmReloader::reload()
   }
 
 
+  rgw::salad::owner_bucket_reader owner_buckets;
+  rgw::salad::owner_user_reader owner_user;
+  rgw::salad::request_services native_requests;
+
   while (!env.driver) {
     // reload the new configuration from ConfigStore
     int r = env.site->load(&dp, null_yield, env.cfgstore);
@@ -121,6 +159,9 @@ void RGWRealmReloader::reload()
 
       // recreate and initialize a new driver
       DriverManager::Config cfg = DriverManager::get_config(false, g_ceph_context);
+      cfg.owner_buckets = &owner_buckets;
+      cfg.owner_user = &owner_user;
+      cfg.native_requests = &native_requests;
       cfg.filter_name = "none";
       env.driver = DriverManager::get_storage(&dp, cct, cfg, io_context,
 	  *env.site,
@@ -170,6 +211,9 @@ void RGWRealmReloader::reload()
       ldpp_dout(&dp, 4) << "Got another notification, restarting realm "
           "reload." << dendl;
 
+      owner_buckets = nullptr;
+      owner_user = nullptr;
+      native_requests = {};
       DriverManager::close_storage(store_cleanup);
     }
   }
@@ -192,19 +236,37 @@ void RGWRealmReloader::reload()
    * the dynamic reconfiguration. */
   env.auth_registry = rgw::auth::StrategyRegistry::create(
       cct, implicit_tenants, env.driver);
-  if (env.lua.manager.get()) {
-    env.lua.manager = env.driver->get_lua_manager(
-        env.lua.manager->luarocks_path());
+  if (lua_path) {
+    env.lua.manager = env.driver->get_lua_manager(*lua_path);
+  }
+  if (env.lua.manager) {
 #ifdef WITH_RADOSGW_RADOS
     if (env.driver->get_name() == "rados") {
       static_cast<rgw::sal::RadosLuaManager*>(env.lua.manager.get())->watch_reload(&dp);
-      if (env.lua.background) {
-        env.lua.background->set_manager(env.lua.manager.get());
-        env.lua.manager.get()->set_lua_background(env.lua.background);
-      }
     }
 #endif
+    if (env.lua.background) {
+      auto source = salad_api::bind_background_lua(env.lua.manager.get());
+      if (source) {
+        env.lua.background->set_script_source(std::move(source));
+        env.lua.manager->set_lua_background(env.lua.background);
+        env.lua.background->start();
+      }
+    }
   }
+
+#ifdef WITH_RADOSGW_RADOS
+  env.salad_rados = salad_api::native_rados_backend(*env.driver);
+  env.salad_catalog_bindings = std::make_shared<
+    salad_op::catalog_binding_cache>();
+#endif
+
+  env.owner_buckets = std::move(owner_buckets);
+  env.owner_user = std::move(owner_user);
+  if (env.lua.manager) {
+    native_requests.lua = salad_api::bind_request_lua(env.lua.manager.get());
+  }
+  env.native_requests = std::move(native_requests);
 
   ldpp_dout(&dp, 1) << "Resuming frontends with new realm configuration." << dendl;
 

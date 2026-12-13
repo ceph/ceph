@@ -280,8 +280,14 @@ namespace rgw { namespace cksum {
       DECODE_START(2, p);
       uint16_t tt;
       decode(tt, p);
+      if (uint16_t(Type::COUNT) <= tt) {
+        throw buffer::malformed_input {"invalid checksum algorithm"};
+      }
       type = cksum::Type(tt);
       decode(tt, p); /* <= max_digest_size */
+      if (tt != checksums[uint16_t(type)].digest_size || max_digest_size < tt) {
+        throw buffer::malformed_input {"invalid checksum digest size"};
+      }
       p.copy(tt, (char*)digest.data());
       if (struct_v < 2) {
 	flags = 0;
@@ -415,12 +421,15 @@ namespace rgw { namespace cksum {
   } /* get_checksum_type */
 
   static inline ChecksumTypeResult
+  get_part_checksum_type(const uint16_t flags) {
+    return flags & Cksum::FLAG_COMPOSITE
+      ? ChecksumTypeResult(Cksum::FLAG_COMPOSITE, "COMPOSITE")
+      : ChecksumTypeResult(Cksum::FLAG_CKSUM_NONE, "FULL_OBJECT");
+  }
+
+  static inline ChecksumTypeResult
   get_part_checksum_type(const Cksum& cksum) {
-    if (cksum.flags & Cksum::FLAG_COMPOSITE) {
-      return ChecksumTypeResult(Cksum::FLAG_COMPOSITE, "COMPOSITE");
-    } else {
-      return ChecksumTypeResult(Cksum::FLAG_CKSUM_NONE, "FULL_OBJECT");
-    }
+    return get_part_checksum_type(cksum.flags);
   } /* get_part_checksum_type */
 
 }} /* namespace */

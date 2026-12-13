@@ -10,20 +10,28 @@
 #include "common/ceph_time.h"
 #include "rgw_sal_fwd.h"
 
+struct RGWBucketInfo;
+struct RGWAccountInfo;
+
 namespace rgw::bucketlogging {
 
 // Per-record input metadata for log_record(). The req_state* overloads populate
 // this from the request state; no-req_state callers (e.g. the lifecycle thread)
-// build it directly. Non-owning views point into request-lifetime storage.
+// build it directly. Non-owning references and views point into
+// request-lifetime storage.
 struct record_input {
-  rgw::sal::Bucket* bucket{nullptr};
+  const RGWBucketInfo& bucket_info;
+  const rgw::sal::Attrs& bucket_attrs;
   // Requester field for Standard records. HTTP callers: assumed-role ARN,
   // account name, or user id. LC callers: the source bucket's owner.
   // std::string (not view) because the populate code builds it in place.
   std::string user_or_account;
   ceph::coarse_real_time time;
+  // The request target or explicitly supplied object. This view points at
+  // request- or object-lifetime storage.
+  std::string_view object_name;
   // Object's version id for the record. HTTP callers derive this from the
-  // request's object; LC callers pass the pre-deletion instance.
+  // request target; LC callers pass the pre-deletion instance.
   std::string_view version_id;
   // Where to write the Journal-mode error message on failure. HTTP callers
   // point at s->err.message; no-req_state callers leave it null.
@@ -53,6 +61,9 @@ struct record_input {
   // For COPY operations (used only with log_source_bucket=true, Standard mode).
   const sal::Object* src_object{nullptr};
   std::string_view src_bucket_name;
+
+  // Borrowed only through synchronous quota preparation, before any async write:
+  const RGWAccountInfo *authenticated_account = nullptr;
 };
 
 } // namespace rgw::bucketlogging

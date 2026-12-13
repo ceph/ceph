@@ -28,7 +28,7 @@
 #include "include/utime.h"
 #include "include/str_list.h"
 
-#include "rgw_sal_rados.h"
+#include "rgw_rados.h"
 
 class RGWSI_Zone;
 class RGWBucketInfo;
@@ -36,10 +36,9 @@ class cls_timeindex_entry;
 
 class RGWObjExpStore {
   CephContext *cct;
-  rgw::sal::RadosStore* driver;
+  RGWRados& store;
 public:
-  RGWObjExpStore(CephContext *_cct, rgw::sal::RadosStore* _driver) : cct(_cct),
-								     driver(_driver) {}
+  explicit RGWObjExpStore(RGWRados& store) : cct(store.ctx()), store(store) {}
 
   int objexp_hint_add(const DoutPrefixProvider *dpp, 
                       const ceph::real_time& delete_at,
@@ -68,7 +67,7 @@ public:
 
 class RGWObjectExpirer {
 protected:
-  rgw::sal::Driver* driver;
+  RGWRados& store;
   RGWObjExpStore exp_store;
 
   class OEWorker : public Thread, public DoutPrefixProvider {
@@ -96,11 +95,8 @@ protected:
   std::atomic<bool> down_flag = { false };
 
 public:
-  explicit RGWObjectExpirer(rgw::sal::Driver* _driver)
-    : driver(_driver),
-      exp_store(_driver->ctx(), static_cast<rgw::sal::RadosStore*>(driver)),
-      worker(NULL) {
-  }
+  explicit RGWObjectExpirer(RGWRados& store) : store(store), exp_store(store) {}
+
   ~RGWObjectExpirer() {
     stop_processor();
   }
@@ -121,7 +117,7 @@ public:
                      std::list<cls_timeindex_entry>& entries, /* in  */
                      bool& need_trim);                        /* out */
 
-  void trim_chunk(const DoutPrefixProvider *dpp, 
+  int trim_chunk(const DoutPrefixProvider *dpp,
                   const std::string& shard,
                   const utime_t& from,
                   const utime_t& to,

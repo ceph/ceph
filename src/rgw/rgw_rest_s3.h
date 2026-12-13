@@ -6,6 +6,7 @@
 #define TIME_BUF_SIZE 128
 
 #include <mutex>
+#include <optional>
 #include <string_view>
 
 #include <boost/container/static_vector.hpp>
@@ -28,6 +29,14 @@
 #include "rgw_auth.h"
 #include "rgw_auth_filters.h"
 #include "rgw_sts.h"
+#include "salad/implementation/xml_output.h"
+
+namespace rgw::salad::attachment::s3 {
+struct object_listing_response_options;
+}
+
+namespace salad_op = rgw::salad::operation;
+namespace salad_s3 = rgw::salad::attachment::s3;
 
 struct rgw_http_error {
   int http_ret;
@@ -65,57 +74,6 @@ public:
                          bufferlist* manifest_bl) override;
 };
 
-class RGWGetObjTags_ObjStore_S3 : public RGWGetObjTags_ObjStore
-{
-public:
-  RGWGetObjTags_ObjStore_S3() {}
-  ~RGWGetObjTags_ObjStore_S3() {}
-
-  void send_response_data(bufferlist &bl) override;
-};
-
-class RGWPutObjTags_ObjStore_S3 : public RGWPutObjTags_ObjStore
-{
-public:
-  RGWPutObjTags_ObjStore_S3() {}
-  ~RGWPutObjTags_ObjStore_S3() {}
-
-  int get_params(optional_yield y) override;
-  void send_response() override;
-};
-
-class RGWDeleteObjTags_ObjStore_S3 : public RGWDeleteObjTags
-{
-public:
-  ~RGWDeleteObjTags_ObjStore_S3() override {}
-  void send_response() override;
-};
-
-class RGWGetBucketTags_ObjStore_S3 : public RGWGetBucketTags_ObjStore
-{
-  bufferlist tags_bl;
-public:
-  void send_response_data(bufferlist &bl) override;
-};
-
-class RGWPutBucketTags_ObjStore_S3 : public RGWPutBucketTags_ObjStore
-{
-public:
-  int get_params(const DoutPrefixProvider *dpp, optional_yield y) override;
-  void send_response() override;
-};
-
-class RGWDeleteBucketTags_ObjStore_S3 : public RGWDeleteBucketTags
-{
-public:
-  void send_response() override;
-};
-
-class RGWGetBucketReplication_ObjStore_S3 : public RGWGetBucketReplication_ObjStore
-{
-public:
-  void send_response_data() override;
-};
 
 class RGWPutBucketReplication_ObjStore_S3 : public RGWPutBucketReplication_ObjStore
 {
@@ -133,6 +91,11 @@ public:
 };
 
 class RGWListBuckets_ObjStore_S3 : public RGWListBuckets_ObjStore {
+  std::optional<salad::rgw::xml_output> canonical_xml;
+
+private:
+  bool publishes_canonical_xml() const noexcept;
+
 public:
   RGWListBuckets_ObjStore_S3() {}
   ~RGWListBuckets_ObjStore_S3() override {}
@@ -160,6 +123,8 @@ protected:
   int get_common_params();
   void send_common_response();
   void send_common_versioned_response();
+  void send_salad_response(
+    const salad_s3::object_listing_response_options& options);
   public:
   RGWListBucket_ObjStore_S3() : objs_container(false) {
     default_max = 1000;
@@ -187,63 +152,13 @@ public:
   void send_versioned_response();
 };
 
-class RGWGetBucketLocation_ObjStore_S3 : public RGWGetBucketLocation {
-public:
-  RGWGetBucketLocation_ObjStore_S3() {}
-  ~RGWGetBucketLocation_ObjStore_S3() override {}
-
-  void send_response() override;
-};
-
-class RGWGetBucketVersioning_ObjStore_S3 : public RGWGetBucketVersioning {
-public:
-  RGWGetBucketVersioning_ObjStore_S3() {}
-  ~RGWGetBucketVersioning_ObjStore_S3() override {}
-
-  void send_response() override;
-};
-
-class RGWSetBucketVersioning_ObjStore_S3 : public RGWSetBucketVersioning {
-public:
-  RGWSetBucketVersioning_ObjStore_S3() {}
-  ~RGWSetBucketVersioning_ObjStore_S3() override {}
-
-  int get_params(optional_yield y) override;
-  void send_response() override;
-};
-
-class RGWGetBucketWebsite_ObjStore_S3 : public RGWGetBucketWebsite {
-public:
-  RGWGetBucketWebsite_ObjStore_S3() {}
-  ~RGWGetBucketWebsite_ObjStore_S3() override {}
-
-  void send_response() override;
-};
-
-class RGWSetBucketWebsite_ObjStore_S3 : public RGWSetBucketWebsite {
-public:
-  RGWSetBucketWebsite_ObjStore_S3() {}
-  ~RGWSetBucketWebsite_ObjStore_S3() override {}
-
-  int get_params(optional_yield y) override;
-  void send_response() override;
-};
-
-class RGWDeleteBucketWebsite_ObjStore_S3 : public RGWDeleteBucketWebsite {
-public:
-  RGWDeleteBucketWebsite_ObjStore_S3() {}
-  ~RGWDeleteBucketWebsite_ObjStore_S3() override {}
-
-  void send_response() override;
-};
-
 class RGWStatBucket_ObjStore_S3 : public RGWStatBucket_ObjStore {
 public:
   RGWStatBucket_ObjStore_S3() {}
   ~RGWStatBucket_ObjStore_S3() override {}
 
   void send_response() override;
-  int get_params(optional_yield y) override;
+  int get_params(optional_yield y) override { return 0; }
 };
 
 class RGWCreateBucket_ObjStore_S3 : public RGWCreateBucket_ObjStore {
@@ -296,7 +211,6 @@ class RGWPostObj_ObjStore_S3 : public RGWPostObj_ObjStore {
 
   int get_policy(optional_yield y);
   int get_tags();
-  void rebuild_key(rgw::sal::Object* obj);
 
   std::string get_current_filename() const override;
   std::string get_current_content_type() const override;
@@ -355,25 +269,6 @@ public:
   int check_storage_class(const rgw_placement_rule& src_placement) override;
   void send_partial_response(off_t ofs) override;
   void send_response() override;
-};
-
-class RGWGetACLs_ObjStore_S3 : public RGWGetACLs_ObjStore {
-public:
-  RGWGetACLs_ObjStore_S3() {}
-  ~RGWGetACLs_ObjStore_S3() override {}
-
-  void send_response() override;
-};
-
-class RGWPutACLs_ObjStore_S3 : public RGWPutACLs_ObjStore {
-public:
-  RGWPutACLs_ObjStore_S3() {}
-  ~RGWPutACLs_ObjStore_S3() override {}
-
-  int get_policy_from_state(const ACLOwner& owner,
-                            RGWAccessControlPolicy& p) override;
-  void send_response() override;
-  int get_params(optional_yield y) override;
 };
 
 class RGWGetObjAttrs_ObjStore_S3 : public RGWGetObjAttrs_ObjStore {
@@ -448,46 +343,6 @@ public:
   void send_response() override;
 };
 
-class RGWGetBucketEncryption_ObjStore_S3 : public RGWGetBucketEncryption_ObjStore {
-public:
-  RGWGetBucketEncryption_ObjStore_S3() {}
-  ~RGWGetBucketEncryption_ObjStore_S3() override {}
-
-  void send_response() override;
-};
-
-class RGWPutBucketEncryption_ObjStore_S3 : public RGWPutBucketEncryption_ObjStore {
-public:
-  RGWPutBucketEncryption_ObjStore_S3() {}
-  ~RGWPutBucketEncryption_ObjStore_S3() override {}
-
-  void send_response() override;
-};
-
-class RGWDeleteBucketEncryption_ObjStore_S3 : public RGWDeleteBucketEncryption_ObjStore {
-public:
-  RGWDeleteBucketEncryption_ObjStore_S3() {}
-  ~RGWDeleteBucketEncryption_ObjStore_S3() override {}
-
-  void send_response() override;
-};
-
-class RGWGetBucketOwnershipControls_ObjStore_S3 : public RGWGetBucketOwnershipControls_ObjStore {
- public:
-  void send_response() override;
-};
-
-class RGWPutBucketOwnershipControls_ObjStore_S3 : public RGWPutBucketOwnershipControls_ObjStore {
-  int get_params(optional_yield y) override;
- public:
-  void send_response() override;
-};
-
-class RGWDeleteBucketOwnershipControls_ObjStore_S3 : public RGWDeleteBucketOwnershipControls_ObjStore {
- public:
-  void send_response() override;
-};
-
 class RGWGetRequestPayment_ObjStore_S3 : public RGWGetRequestPayment {
 public:
   RGWGetRequestPayment_ObjStore_S3() {}
@@ -538,24 +393,6 @@ public:
   void send_response() override;
 };
 
-class RGWListMultipart_ObjStore_S3 : public RGWListMultipart_ObjStore {
-public:
-  RGWListMultipart_ObjStore_S3() {}
-  ~RGWListMultipart_ObjStore_S3() override {}
-
-  void send_response() override;
-};
-
-class RGWListBucketMultiparts_ObjStore_S3 : public RGWListBucketMultiparts_ObjStore {
-public:
-  RGWListBucketMultiparts_ObjStore_S3() {
-    default_max = 1000;
-  }
-  ~RGWListBucketMultiparts_ObjStore_S3() override {}
-
-  void send_response() override;
-};
-
 class RGWDeleteMultiObj_ObjStore_S3 : public RGWDeleteMultiObj_ObjStore {
 public:
   RGWDeleteMultiObj_ObjStore_S3() {}
@@ -570,48 +407,7 @@ public:
   void end_response() override;
 };
 
-class RGWPutBucketObjectLock_ObjStore_S3 : public RGWPutBucketObjectLock_ObjStore {
-public:
-  RGWPutBucketObjectLock_ObjStore_S3() {}
-  ~RGWPutBucketObjectLock_ObjStore_S3() override {}
-  void send_response() override;
-};
 
-class RGWGetBucketObjectLock_ObjStore_S3 : public RGWGetBucketObjectLock_ObjStore {
-public:
-  RGWGetBucketObjectLock_ObjStore_S3() {}
-  ~RGWGetBucketObjectLock_ObjStore_S3() {}
-  void send_response() override;
-};
-
-class RGWPutObjRetention_ObjStore_S3 : public RGWPutObjRetention_ObjStore {
-public:
-  RGWPutObjRetention_ObjStore_S3() {}
-  ~RGWPutObjRetention_ObjStore_S3() {}
-  int get_params(optional_yield y) override;
-  void send_response() override;
-};
-
-class RGWGetObjRetention_ObjStore_S3 : public RGWGetObjRetention_ObjStore {
-public:
-  RGWGetObjRetention_ObjStore_S3() {}
-  ~RGWGetObjRetention_ObjStore_S3() {}
-  void send_response() override;
-};
-
-class RGWPutObjLegalHold_ObjStore_S3 : public RGWPutObjLegalHold_ObjStore {
-public:
-  RGWPutObjLegalHold_ObjStore_S3() {}
-  ~RGWPutObjLegalHold_ObjStore_S3() {}
-  void send_response() override;
-};
-
-class RGWGetObjLegalHold_ObjStore_S3 : public RGWGetObjLegalHold_ObjStore {
-public:
-  RGWGetObjLegalHold_ObjStore_S3() {}
-  ~RGWGetObjLegalHold_ObjStore_S3() {}
-  void send_response() override;
-};
 
 class RGWGetObjLayout_ObjStore_S3 : public RGWGetObjLayout {
 public:
@@ -643,21 +439,6 @@ public:
   RGWDelBucketMetaSearch_ObjStore_S3() {}
   ~RGWDelBucketMetaSearch_ObjStore_S3() {}
 
-  void send_response() override;
-};
-
-class RGWGetBucketPolicyStatus_ObjStore_S3 : public RGWGetBucketPolicyStatus {
-public:
-  void send_response() override;
-};
-
-class RGWPutBucketPublicAccessBlock_ObjStore_S3 : public RGWPutBucketPublicAccessBlock {
-public:
-  void send_response() override;
-};
-
-class RGWGetBucketPublicAccessBlock_ObjStore_S3 : public RGWGetBucketPublicAccessBlock {
-public:
   void send_response() override;
 };
 
@@ -698,6 +479,7 @@ class RGWHandler_REST_S3 : public RGWHandler_REST {
 protected:
   const rgw::auth::StrategyRegistry& auth_registry;
 public:
+  // A null driver parses request identity without allocating provider resources:
   static int init_from_header(rgw::sal::Driver* driver, req_state *s, RGWFormat default_formatter,
 			      bool configurable_format);
 

@@ -2,13 +2,17 @@
 // vim: ts=8 sw=2 sts=2 expandtab
 
 #include <errno.h>
-#include <algorithm>
+
 #include <cctype>
+#include <iterator>
+#include <algorithm>
 
 #include "include/utime.h"
 #include "objclass/objclass.h"
 
 #include "cls_user_ops.h"
+#include "cls_user_protocol.h"
+#include "cls/typed_server.h"
 #include "rgw/rgw_string.h"
 
 using std::map;
@@ -20,6 +24,8 @@ using ceph::encode;
 
 CLS_VER(1,0)
 CLS_NAME(user)
+
+static constexpr size_t max_omap_entries = 1000;
 
 static int write_entry(cls_method_context_t hctx, const string& key, const cls_user_bucket_entry& entry)
 {
@@ -269,6 +275,12 @@ static int cls_user_remove_bucket(cls_method_context_t hctx, bufferlist *in, buf
     return ret;
   }
 
+  // A stale unlink must not remove a replacement bucket:
+  if (!op.bucket.bucket_id.empty() &&
+      entry.bucket.bucket_id != op.bucket.bucket_id) {
+    return 0;
+  }
+
   CLS_LOG(20, "removing entry at %s", key.c_str());
 
   ret = remove_entry(hctx, key);
@@ -288,35 +300,25 @@ static int cls_user_remove_bucket(cls_method_context_t hctx, bufferlist *in, buf
   return cls_cxx_map_write_header(hctx, &bl);
 }
 
-static int cls_user_list_buckets(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
+static cls_user_list_buckets_ret cls_user_list_buckets(
+    ::cls::read_context& context, const cls_user_list_buckets_op& op)
 {
-  auto in_iter = in->cbegin();
-
-  cls_user_list_buckets_op op;
-  try {
-    decode(op, in_iter);
-  } catch (ceph::buffer::error& err) {
-    CLS_LOG(1, "ERROR: cls_user_list_op(): failed to decode op");
-    return -EINVAL;
-  }
-
-  map<string, bufferlist> keys;
+  map<string, ::ceph::buffer::list> keys;
 
   const string& from_index = op.marker;
   const string& to_index = op.end_marker;
   const bool to_index_valid = !to_index.empty();
 
-#define MAX_ENTRIES 1000
-  size_t max_entries = op.max_entries;
-  if (max_entries > MAX_ENTRIES)
-    max_entries = MAX_ENTRIES;
+  // Preserve the native signed-to-size conversion, including negative limits.
+  const auto max_entries = std::min(size_t(op.max_entries), max_omap_entries);
 
   string match_prefix;
   cls_user_list_buckets_ret ret;
 
-  int rc = cls_cxx_map_get_vals(hctx, from_index, match_prefix, max_entries, &keys, &ret.truncated);
-  if (rc < 0)
-    return rc;
+  if (const int rc = cls_cxx_map_get_vals(context.native_handle(), from_index,
+                                        match_prefix, max_entries, &keys, &ret.truncated); rc < 0) {
+    throw ::cls::method_error {rc};
+  }
 
   CLS_LOG(20, "from_index=%s to_index=%s match_prefix=%s",
           from_index.c_str(),
@@ -324,12 +326,11 @@ static int cls_user_list_buckets(cls_method_context_t hctx, bufferlist *in, buff
           match_prefix.c_str());
 
   auto& entries = ret.entries;
-  auto iter = keys.begin();
+  entries.reserve(std::size(keys));
 
   string marker;
 
-  for (; iter != keys.end(); ++iter) {
-    const string& index = iter->first;
+  for (const auto& [index, bl] : keys) {
     marker = index;
 
     if (to_index_valid && to_index.compare(index) <= 0) {
@@ -337,12 +338,11 @@ static int cls_user_list_buckets(cls_method_context_t hctx, bufferlist *in, buff
       break;
     }
 
-    bufferlist& bl = iter->second;
     auto biter = bl.cbegin();
     try {
       cls_user_bucket_entry e;
       decode(e, biter);
-      entries.push_back(e);
+      entries.push_back(std::move(e));
     } catch (ceph::buffer::error& err) {
       CLS_LOG(0, "ERROR: cls_user_list: could not decode entry, index=%s", index.c_str());
     }
@@ -352,9 +352,7 @@ static int cls_user_list_buckets(cls_method_context_t hctx, bufferlist *in, buff
     ret.marker = marker;
   }
 
-  encode(ret, *out);
-
-  return 0;
+  return ret;
 }
 
 static int cls_user_get_header(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
@@ -402,7 +400,7 @@ static int cls_user_reset_stats(cls_method_context_t hctx,
   string from_index, prefix;
   do {
     map<string, bufferlist> keys;
-    int rc = cls_cxx_map_get_vals(hctx, from_index, prefix, MAX_ENTRIES,
+    int rc = cls_cxx_map_get_vals(hctx, from_index, prefix, max_omap_entries,
 				  &keys, &truncated);
     if (rc < 0) {
       CLS_LOG(0, "ERROR: %s failed to retrieve omap key-values", __func__);
@@ -459,7 +457,7 @@ static int cls_user_reset_stats2(cls_method_context_t hctx,
   cls_user_reset_stats2_ret ret;
 
   map<string, buffer::list> keys;
-  int rc = cls_cxx_map_get_vals(hctx, from_index, prefix, MAX_ENTRIES,
+  int rc = cls_cxx_map_get_vals(hctx, from_index, prefix, max_omap_entries,
 				&keys, &ret.truncated);
   if (rc < 0) {
     CLS_LOG(0, "ERROR: %s failed to retrieve omap key-values", __func__);
@@ -740,7 +738,8 @@ CLS_INIT(user)
   cls.register_cxx_method(method::set_buckets_info,      cls_user_set_buckets_info,    &h_user_set_buckets_info);
   cls.register_cxx_method(method::complete_stats_sync,   cls_user_complete_stats_sync, &h_user_complete_stats_sync);
   cls.register_cxx_method(method::remove_bucket,         cls_user_remove_bucket,       &h_user_remove_bucket);
-  cls.register_cxx_method(method::list_buckets,          cls_user_list_buckets,        &h_user_list_buckets);
+  cls.register_cxx_method(list_buckets_protocol::method,
+      ::cls::bind<list_buckets_protocol, &cls_user_list_buckets>(), &h_user_list_buckets);
   cls.register_cxx_method(method::get_header,            cls_user_get_header,          &h_user_get_header);
   cls.register_cxx_method(method::reset_user_stats,      cls_user_reset_stats,         &h_user_reset_stats);
   cls.register_cxx_method(method::reset_user_stats2,     cls_user_reset_stats2,        &h_user_reset_stats2);

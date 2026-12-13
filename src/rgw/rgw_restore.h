@@ -3,14 +3,20 @@
 
 #pragma once
 
-#include <map>
 #include <array>
-#include <string>
+#include <atomic>
+#include <expected>
 #include <iostream>
+#include <map>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <tuple>
 
 #include "common/debug.h"
 
 #include "include/types.h"
+#include "include/function2.hpp"
 #include "include/rados/librados.hpp"
 #include "common/ceph_mutex.h"
 #include "common/Cond.h"
@@ -20,58 +26,35 @@
 #include "cls/rgw/cls_rgw_types.h"
 #include "rgw_sal.h"
 #include "rgw_restore_waiter.h"
-
-#include <atomic>
-#include <tuple>
+#include "rgw_restore_types.h"
 
 #define HASH_PRIME 7877
 #define MAX_ID_LEN 255
 static constexpr std::string_view restore_oid_prefix = "restore";
 static constexpr std::string_view restore_index_lock_name = "restore_process";
 
+class RGWRados;
+
 namespace rgw::restore {
 
-/** Single Restore entry state */
-struct RestoreEntry {
-  rgw_bucket bucket;
-  rgw_obj_key obj_key;
-  std::optional<uint64_t> days;
-  std::string zone_id; // or should it be zone name?
-  rgw::sal::RGWRestoreStatus status;
+// The selected storage class overrides the bucket rule; only S3 cloud tiers succeed.
+auto cloud_tier_for(sal::ZoneGroup& zonegroup, rgw_placement_rule placement,
+                    const sal::Attrs& attrs)
+  -> std::expected<std::unique_ptr<sal::PlacementTier>, int>;
 
-  RestoreEntry() {}
-
-  void encode(ceph::buffer::list& bl) const {
-    ENCODE_START(1, 1, bl);
-    encode(bucket, bl);
-    encode(obj_key, bl);
-    encode(days, bl);
-    encode(zone_id, bl);
-    encode(status, bl);
-    ENCODE_FINISH(bl);
-  }
-
-  void decode(ceph::buffer::list::const_iterator& bl) {
-    DECODE_START(1, bl);
-    decode(bucket, bl);
-    decode(obj_key, bl);
-    decode(days, bl);
-    decode(zone_id, bl);
-    decode(status, bl);
-    DECODE_FINISH(bl);
-  }
-  void dump(ceph::Formatter* f) const;
-  void decode_json(JSONObj* obj);
-  static void generate_test_instances(std::list<rgw::restore::RestoreEntry*>& l);
-};
-WRITE_CLASS_ENCODER(RestoreEntry)
 
 class Restore : public DoutPrefixProvider {
   CephContext *cct;
   rgw::sal::Driver* driver;
-  std::unique_ptr<rgw::sal::Restore> sal_restore;
+  RGWRados* native_store = nullptr;
+  struct queue_handle final {
+    std::unique_ptr<rgw::sal::Restore> backend;
+    std::vector<std::string> names;
+  };
+  std::array<queue_handle, 4> queues;
+  std::string completion_cursor;
   int max_objs{0};
-  std::vector<std::string> obj_names;
+  std::atomic<bool> previous_drained = false;
   std::atomic<bool> down_flag = { false };
   std::shared_ptr<RestoreWaiterRegistry> waiter_registry;
 
@@ -102,6 +85,9 @@ class Restore : public DoutPrefixProvider {
 
   std::unique_ptr<Restore::RestoreWorker> worker;
 
+  int process(sal::Restore& queue, int index, const std::string& oid,
+              int max_secs, optional_yield y);
+
 public:
   ~Restore() {
     stop_processor();
@@ -112,7 +98,7 @@ public:
 
   Restore() : cct(nullptr), driver(nullptr), max_objs(0) {}
 
-  int initialize(CephContext *_cct, rgw::sal::Driver* _driver);
+  int initialize(CephContext *_cct, rgw::sal::Driver* _driver, RGWRados* native = nullptr);
   void finalize();
 
   bool going_down();
@@ -122,7 +108,7 @@ public:
   std::shared_ptr<RestoreWaiterRegistry> get_waiter_registry() const { return waiter_registry; }
 
   CephContext *get_cct() const override { return cct; }
-  rgw::sal::Restore* get_restore() const { return sal_restore.get(); }
+  rgw::sal::Restore* get_restore() const { return queues.front().backend.get(); }
   unsigned get_subsys() const;
 
   std::ostream& gen_prefix(std::ostream& out) const;
@@ -136,16 +122,23 @@ public:
   /** Set the restore status for the given object */
   int set_cloud_restore_status(const DoutPrefixProvider* dpp, rgw::sal::Object* pobj,
 		  	   optional_yield y,
-			   const rgw::sal::RGWRestoreStatus& restore_status);
-
-  /** Calculate expiration date based on expiry days */
-  void get_expiration_date(const DoutPrefixProvider* dpp,
-                           int expiry_days, ceph::real_time& exp_date);
+			   const rgw::restore::RGWRestoreStatus& restore_status);
 
   /** Update expiry date for temp restored copies */
-  int update_cloud_restore_exp_date(rgw::sal::Bucket* pbucket,
-	       			       rgw::sal::Object* pobj, std::optional<uint64_t> days,
-				             const DoutPrefixProvider* dpp, optional_yield y);
+  int update_cloud_restore_exp_date(rgw::sal::Object& object, std::optional<uint64_t> days,
+                                   const DoutPrefixProvider *dpp, optional_yield y);
+
+  // Borrow update_status for this call. An enqueue error can follow a committed
+  // append, so retain Pending status and never reset or retry on that error.
+  int restore_obj_from_cloud(RestoreEntry entry, std::string_view tier_type,
+                             fu2::function_view<int(rgw::restore::RGWRestoreStatus)> update_status,
+                             const DoutPrefixProvider& dpp, optional_yield y);
+
+  bool durable_admission_enabled() const;
+
+  // Persist the complete request before conditionally admitting its source generation.
+  int restore_obj_from_cloud(RestoreEntry entry, RGWBucketInfo& bucket,
+                             const DoutPrefixProvider& dpp, optional_yield y);
 
   /** Given <bucket, obj>, restore the object from the cloud-tier. In case the
    * object cannot be restored immediately, save that restore state(/entry) 

@@ -138,7 +138,8 @@ public:
       int write(const DoutPrefixProvider *dpp, bufferlist& bl, optional_yield y);
 
       int write_data(const DoutPrefixProvider *dpp, bufferlist& bl, optional_yield y); /* write data only */
-      int write_attrs(const DoutPrefixProvider *dpp, optional_yield y); /* write attrs only */
+      int write_attrs(const DoutPrefixProvider *dpp, optional_yield y,
+                      std::map<std::string, bufferlist> *rmattrs = nullptr); /* write attrs only */
       int write_attr(const DoutPrefixProvider *dpp, const char *name, bufferlist& bl,
                      optional_yield y); /* write attrs only */
     };

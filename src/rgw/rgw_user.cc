@@ -8,6 +8,7 @@
 
 // until everything is moved from rgw_common
 #include "rgw_common.h"
+#include "salad/attachment/sal/owner_buckets.h"
 
 #define dout_subsys ceph_subsys_rgw
 
@@ -15,21 +16,20 @@ using namespace std;
 
 int rgw_sync_all_stats(const DoutPrefixProvider *dpp,
                        optional_yield y, rgw::sal::Driver* driver,
+                       const rgw::salad::owner_bucket_reader& owner_buckets,
                        const rgw_owner& owner, const std::string& tenant)
 {
   size_t max_entries = dpp->get_cct()->_conf->rgw_list_buckets_max_chunk;
 
-  rgw::sal::BucketList listing;
   int ret = 0;
-  do {
-    ret = driver->list_buckets(dpp, owner, tenant, listing.next_marker,
-                               string(), max_entries, false, listing, y);
-    if (ret < 0) {
-      ldpp_dout(dpp, 0) << "failed to list buckets: " << cpp_strerror(ret) << dendl;
-      return ret;
+  for (auto page : rgw::salad::owner_bucket_pages(owner_buckets, *driver, dpp, y,
+      owner, tenant, max_entries, rgw::salad::owner_bucket_details::cached)) {
+    if (!page) {
+      ldpp_dout(dpp, 0) << "failed to list buckets: " << cpp_strerror(page.error()) << dendl;
+      return page.error();
     }
 
-    for (auto& ent : listing.buckets) {
+    for (auto& ent : *page) {
       std::unique_ptr<rgw::sal::Bucket> bucket;
       ret = driver->load_bucket(dpp, ent.bucket, &bucket, y);
       if (ret < 0) {
@@ -46,7 +46,7 @@ int rgw_sync_all_stats(const DoutPrefixProvider *dpp,
 	ldpp_dout(dpp, 0) << "ERROR in check_bucket_shards: " << cpp_strerror(-ret)<< dendl;
       }
     }
-  } while (!listing.next_marker.empty());
+  }
 
   ret = driver->complete_flush_stats(dpp, y, owner);
   if (ret < 0) {
@@ -60,22 +60,21 @@ int rgw_sync_all_stats(const DoutPrefixProvider *dpp,
 int rgw_user_get_all_buckets_stats(const DoutPrefixProvider *dpp,
 				   rgw::sal::Driver* driver,
 				   rgw::sal::User* user,
+                                   const rgw::salad::owner_bucket_reader& owner_buckets,
 				   map<string, bucket_meta_entry>& buckets_usage_map,
 				   optional_yield y)
 {
   size_t max_entries = dpp->get_cct()->_conf->rgw_list_buckets_max_chunk;
 
-  rgw::sal::BucketList listing;
-  do {
-    int ret = driver->list_buckets(dpp, user->get_id(), user->get_tenant(),
-                                   listing.next_marker, string(),
-                                   max_entries, false, listing, y);
-    if (ret < 0) {
-      ldpp_dout(dpp, 0) << "failed to read user buckets: ret=" << ret << dendl;
-      return ret;
+  for (auto page : rgw::salad::owner_bucket_pages(owner_buckets, *driver, dpp, y,
+      user->get_id(), user->get_tenant(), max_entries,
+      rgw::salad::owner_bucket_details::cached)) {
+    if (!page) {
+      ldpp_dout(dpp, 0) << "failed to read user buckets: ret=" << page.error() << dendl;
+      return page.error();
     }
 
-    for (const auto& ent : listing.buckets) {
+    for (const auto& ent : *page) {
       bucket_meta_entry entry;
       entry.size = ent.size;
       entry.size_rounded = ent.size_rounded;
@@ -83,7 +82,7 @@ int rgw_user_get_all_buckets_stats(const DoutPrefixProvider *dpp,
       entry.count = ent.count;
       buckets_usage_map.emplace(ent.bucket.name, entry);
     }
-  } while (!listing.next_marker.empty());
+  }
 
   return 0;
 }

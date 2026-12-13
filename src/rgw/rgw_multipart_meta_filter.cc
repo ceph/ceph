@@ -3,28 +3,15 @@
 
 #include "rgw_multipart_meta_filter.h"
 
-const std::string MP_META_SUFFIX = ".meta";
+const std::string MP_META_SUFFIX {::rgw::multipart::metadata_suffix};
 
 bool MultipartMetaFilter(const std::string& name, std::string& key) {
-  // the length of the suffix so we can skip past it
-  static const size_t MP_META_SUFFIX_LEN = MP_META_SUFFIX.length();
-
-  size_t len = name.size();
-
-  // make sure there's room for suffix plus at least one more
-  // character
-  if (len <= MP_META_SUFFIX_LEN)
+  if (name.size() <= MP_META_SUFFIX.size() || !name.ends_with(MP_META_SUFFIX))
     return false;
-
-  size_t pos = name.find(MP_META_SUFFIX, len - MP_META_SUFFIX_LEN);
-  if (pos == std::string::npos)
+  const auto parsed = ::rgw::multipart::parse_metadata_name(name);
+  if (!parsed)
     return false;
-
-  pos = name.rfind('.', pos - 1);
-  if (pos == std::string::npos)
-    return false;
-
-  key = name.substr(0, pos);
+  key = parsed->key;
 
   return true;
 }

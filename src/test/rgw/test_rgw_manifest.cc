@@ -13,10 +13,13 @@
  *
  */
 #include <iostream>
+#include <iterator>
+#include <optional>
 #include "global/global_init.h"
 #include "common/ceph_argparse.h"
 #include "rgw_common.h"
 #include "rgw_rados.h"
+#include "driver/rados/rgw_object_layout.h"
 #include "test_rgw_common.h"
 #include <gtest/gtest.h>
 
@@ -120,55 +123,52 @@ void append_stripes(list<rgw_obj> *objs, RGWObjManifest& manifest, uint64_t obj_
   }
 }
 
-static void gen_obj(test_rgw_env& env, uint64_t obj_size, uint64_t head_max_size, uint64_t stripe_size,
-                    RGWObjManifest *manifest, const rgw_placement_rule& placement_rule, rgw_bucket *bucket, rgw_obj *head, RGWObjManifest::generator *gen,
-                    list<rgw_obj> *test_objs)
+static void gen_obj(test_rgw_env& env, uint64_t obj_size,
+                    uint64_t head_max_size, uint64_t stripe_size,
+                    RGWObjManifest& manifest,
+                    const rgw_placement_rule& placement_rule,
+                    rgw_bucket& bucket, rgw_obj& head,
+                    rgw::object_layout::mutator& layout,
+                    list<rgw_obj>& test_objs)
 {
-  manifest->set_trivial_rule(head_max_size, stripe_size);
+  manifest.set_trivial_rule(head_max_size, stripe_size);
 
-  test_rgw_init_bucket(bucket, "buck");
+  test_rgw_init_bucket(&bucket, "buck");
 
-  *head = rgw_obj(*bucket, "oid");
-  gen->create_begin(g_ceph_context, manifest, placement_rule, nullptr, *bucket, *head);
+  head = rgw_obj(bucket, "oid");
+  ASSERT_EQ(0, layout.start(*g_ceph_context, manifest, placement_rule,
+                            std::nullopt, bucket, head));
 
-  append_head(test_objs, *head);
-  cout << "test_objs.size()=" << test_objs->size() << std::endl;
-  append_stripes(test_objs, *manifest, obj_size, stripe_size);
+  append_head(&test_objs, head);
+  cout << "test_objs.size()=" << std::size(test_objs) << std::endl;
+  append_stripes(&test_objs, manifest, obj_size, stripe_size);
 
-  cout << "test_objs.size()=" << test_objs->size() << std::endl;
+  cout << "test_objs.size()=" << std::size(test_objs) << std::endl;
 
-  ASSERT_EQ((int)manifest->get_obj_size(), 0);
-  ASSERT_EQ((int)manifest->get_head_size(), 0);
-  ASSERT_EQ(manifest->has_tail(), false);
+  ASSERT_EQ((int)manifest.get_obj_size(), 0);
+  ASSERT_EQ((int)manifest.get_head_size(), 0);
+  ASSERT_EQ(manifest.has_tail(), false);
 
   uint64_t ofs = 0;
-  list<rgw_obj>::iterator iter = test_objs->begin();
 
   while (ofs < obj_size) {
-    rgw_raw_obj obj = gen->get_cur_obj(env.zonegroup, env.zone_params);
-    cout << "obj=" << obj << std::endl;
-    rgw_raw_obj test_raw = rgw_obj_select(*iter).get_raw_obj(env.zonegroup, env.zone_params);
-    ASSERT_TRUE(obj == test_raw);
-
-    ofs = std::min(ofs + gen->cur_stripe_max_size(), obj_size);
-    gen->create_next(ofs);
-
-  cout << "obj=" << obj << " *iter=" << *iter << std::endl;
-  cout << "test_objs.size()=" << test_objs->size() << std::endl;
-    ++iter;
-
+    ofs = std::min(ofs + layout.stripe_capacity(), obj_size);
+    ASSERT_EQ(0, layout.advance(ofs));
   }
 
-  if (manifest->has_tail()) {
-    rgw_raw_obj obj = gen->get_cur_obj(env.zonegroup, env.zone_params);
-    rgw_raw_obj test_raw = rgw_obj_select(*iter).get_raw_obj(env.zonegroup, env.zone_params);
-    ASSERT_TRUE(obj == test_raw);
-    ++iter;
+  auto actual = manifest.obj_begin(&dp);
+  const auto actual_end = manifest.obj_end(&dp);
+
+  for (const auto& expected : test_objs) {
+    ASSERT_NE(actual, actual_end);
+    ASSERT_EQ(env.get_raw(expected), env.get_raw(actual.get_location()));
+    ++actual;
   }
-  ASSERT_TRUE(iter == test_objs->end());
-  ASSERT_EQ(manifest->get_obj_size(), obj_size);
-  ASSERT_EQ(manifest->get_head_size(), std::min(obj_size, head_max_size));
-  ASSERT_EQ(manifest->has_tail(), (obj_size > head_max_size));
+
+  ASSERT_EQ(actual, actual_end);
+  ASSERT_EQ(manifest.get_obj_size(), obj_size);
+  ASSERT_EQ(manifest.get_head_size(), std::min(obj_size, head_max_size));
+  ASSERT_EQ(manifest.has_tail(), (obj_size > head_max_size));
 }
 
 static void gen_old_obj(test_rgw_env& env, uint64_t obj_size, uint64_t head_max_size, uint64_t stripe_size,
@@ -212,13 +212,15 @@ TEST(TestRGWManifest, head_only_obj) {
   RGWObjManifest manifest;
   rgw_bucket bucket;
   rgw_obj head;
-  RGWObjManifest::generator gen;
+  rgw::object_layout::mutator layout;
 
   int obj_size = 256 * 1024;
 
   list<rgw_obj> objs;
 
-  gen_obj(env, obj_size, 512 * 1024, 4 * 1024 * 1024, &manifest, env.zonegroup.default_placement, &bucket, &head, &gen, &objs);
+  gen_obj(env, obj_size, 512 * 1024, 4 * 1024 * 1024,
+          manifest, env.zonegroup.default_placement,
+          bucket, head, layout, objs);
 
   cout <<  " manifest.get_obj_size()=" << manifest.get_obj_size() << std::endl;
   cout <<  " manifest.get_head_size()=" << manifest.get_head_size() << std::endl;
@@ -246,7 +248,7 @@ TEST(TestRGWManifest, obj_with_head_and_tail) {
   RGWObjManifest manifest;
   rgw_bucket bucket;
   rgw_obj head;
-  RGWObjManifest::generator gen;
+  rgw::object_layout::mutator layout;
 
   list<rgw_obj> objs;
 
@@ -254,7 +256,9 @@ TEST(TestRGWManifest, obj_with_head_and_tail) {
   int stripe_size = 4 * 1024 * 1024;
   int head_size = 512 * 1024;
 
-  gen_obj(env, obj_size, head_size, stripe_size, &manifest, env.zonegroup.default_placement, &bucket, &head, &gen, &objs);
+  gen_obj(env, obj_size, head_size, stripe_size,
+          manifest, env.zonegroup.default_placement,
+          bucket, head, layout, objs);
 
   list<rgw_obj>::iterator liter;
 
@@ -297,7 +301,7 @@ TEST(TestRGWManifest, multipart) {
 
   for (int i = 0; i < num_parts; ++i) {
     RGWObjManifest& manifest = pm[i];
-    RGWObjManifest::generator gen;
+    rgw::object_layout::mutator layout;
     manifest.set_prefix(upload_id);
 
     manifest.set_multipart_part_rule(stripe_size, i + 1);
@@ -307,15 +311,16 @@ TEST(TestRGWManifest, multipart) {
     for (ofs = 0; ofs < part_size; ofs += stripe_size) {
       if (ofs == 0) {
         rgw_placement_rule rule(env.zonegroup.default_placement.name, RGW_STORAGE_CLASS_STANDARD);
-        int r = gen.create_begin(g_ceph_context, &manifest, rule, nullptr, bucket, head);
+        int r = layout.start(*g_ceph_context, manifest, rule, std::nullopt,
+                             bucket, head);
         ASSERT_EQ(r, 0);
         continue;
       }
-      gen.create_next(ofs);
+      ASSERT_EQ(0, layout.advance(ofs));
     }
 
     if (ofs > part_size) {
-      gen.create_next(part_size);
+      ASSERT_EQ(0, layout.advance(part_size));
     }
   }
 
@@ -518,4 +523,3 @@ int main(int argc, char **argv) {
   ::testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();
 }
-

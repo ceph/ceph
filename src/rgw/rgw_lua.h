@@ -2,6 +2,7 @@
 
 #include <string>
 #include <set>
+#include <tuple>
 #include "rgw_lua_version.h"
 #include "rgw_lua_types.h"
 #include "common/async/yield_context.h"
@@ -28,6 +29,8 @@ enum class context {
   putData,
   none
 };
+
+std::string script_oid(context ctx, const std::string& tenant);
 
 // get context enum from string 
 // the expected string the same as the enum (case insensitive)

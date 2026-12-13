@@ -14,6 +14,7 @@
  */
 
 #include "buckets.h"
+#include "include/rados.h"
 #include "include/rados/librados.hpp"
 #include "common/async/yield_context.h"
 #include "common/dout.h"
@@ -21,6 +22,10 @@
 #include "rgw_common.h"
 #include "rgw_sal.h"
 #include "rgw_tools.h"
+
+#include <map>
+#include <set>
+#include <iterator>
 
 namespace rgwrados::buckets {
 
@@ -75,68 +80,6 @@ int remove(const DoutPrefixProvider* dpp, optional_yield y,
   librados::ObjectWriteOperation op;
   ::cls_user_remove_bucket(op, clsbucket);
   return ref.operate(dpp, std::move(op), y);
-}
-
-int list(const DoutPrefixProvider* dpp, optional_yield y,
-         librados::Rados& rados, const rgw_raw_obj& obj,
-         const std::string& tenant, const std::string& start_marker,
-         const std::string& end_marker, uint64_t max,
-         rgw::sal::BucketList& listing)
-{
-  listing.buckets.clear();
-
-  rgw_rados_ref ref;
-  int r = rgw_get_rados_ref(dpp, &rados, obj, &ref);
-  if (r < 0) {
-    return r;
-  }
-
-  std::string marker = start_marker;
-  bool truncated = false;
-
-  do {
-    const uint64_t count = max - listing.buckets.size();
-    std::list<cls_user_bucket_entry> entries;
-
-    librados::ObjectReadOperation op;
-    int rc = 0;
-    ::cls_user_bucket_list(op, marker, end_marker, count,
-                           entries, &marker, &truncated, &rc);
-
-    bufferlist bl;
-    int r = ref.operate(dpp, std::move(op), &bl, y);
-    if (r == -ENOENT) {
-      listing.next_marker.clear();
-      return 0;
-    }
-    if (r < 0) {
-      return r;
-    }
-    if (rc < 0) {
-      return rc;
-    }
-
-    for (auto& entry : entries) {
-      RGWBucketEnt ent;
-      ent.bucket.tenant = tenant;
-      ent.bucket.name = std::move(entry.bucket.name);
-      ent.bucket.marker = std::move(entry.bucket.marker);
-      ent.bucket.bucket_id = std::move(entry.bucket.bucket_id);
-      ent.size = entry.size;
-      ent.size_rounded = entry.size_rounded;
-      ent.creation_time = entry.creation_time;
-      ent.count = entry.count;
-
-      listing.buckets.push_back(std::move(ent));
-    }
-  } while (truncated && listing.buckets.size() < max);
-
-  if (truncated) {
-    listing.next_marker = std::move(marker);
-  } else {
-    listing.next_marker.clear();
-  }
-  return 0;
 }
 
 int write_stats(const DoutPrefixProvider* dpp, optional_yield y,

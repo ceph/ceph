@@ -13,6 +13,7 @@
  *
  */
 
+#include "rgw_read_range.h"
 #include <optional>
 
 #include <errno.h>
@@ -99,6 +100,19 @@ rgw::sal::Driver* DriverManager::init_storage_provider(const DoutPrefixProvider*
 						     bool background_tasks,
 						    optional_yield y, rgw::sal::ConfigStore* cfgstore, bool admin)
 {
+  if (cfg.owner_buckets) {
+    *cfg.owner_buckets = nullptr;
+  }
+  rgw::salad::owner_bucket_reader staged_owner_buckets;
+  if (cfg.owner_user) {
+    *cfg.owner_user = nullptr;
+  }
+  rgw::salad::owner_user_reader staged_owner_user;
+  if (cfg.native_requests) {
+    *cfg.native_requests = {};
+  }
+  rgw::salad::request_services staged_native_requests;
+
   rgw::sal::Driver* driver{nullptr};
 
   if (cfg.store_name.compare("rados") == 0) {
@@ -125,10 +139,19 @@ rgw::sal::Driver* DriverManager::init_storage_provider(const DoutPrefixProvider*
       delete driver;
       return nullptr;
     }
-    if (rados->init_complete(dpp, y, cfgstore) < 0) {
+    if (rados->init_complete(dpp, y, cfgstore, background_tasks) < 0) {
       delete driver;
       return nullptr;
     }
+
+    staged_owner_buckets = rgw::salad::bind_owner_buckets(*rados);
+    if (cfg.native_requests) {
+      staged_native_requests = rgw::salad::bind_request_services(*rados);
+    }
+    if (cfg.owner_user) {
+      staged_owner_user = rgw::salad::bind_owner_user(*rados);
+    }
+
 #endif
   }
 #ifdef WITH_RADOSGW_RADOS
@@ -160,10 +183,19 @@ rgw::sal::Driver* DriverManager::init_storage_provider(const DoutPrefixProvider*
       delete driver;
       return nullptr;
     }
-    if (rados->init_complete(dpp, y, cfgstore) < 0) {
+    if (rados->init_complete(dpp, y, cfgstore, background_tasks) < 0) {
       delete driver;
       return nullptr;
     }
+
+    staged_owner_buckets = rgw::salad::bind_owner_buckets(*rados);
+    if (cfg.native_requests) {
+      staged_native_requests = rgw::salad::bind_request_services(*rados);
+    }
+    if (cfg.owner_user) {
+      staged_owner_user = rgw::salad::bind_owner_user(*rados);
+    }
+
 
     lsubdout(cct, rgw, 1) << "rgw_d3n: rgw_d3n_l1_local_datacache_enabled=" <<
       cct->_conf->rgw_d3n_l1_local_datacache_enabled << dendl;
@@ -242,6 +274,19 @@ rgw::sal::Driver* DriverManager::init_storage_provider(const DoutPrefixProvider*
   }
 #endif
 
+  if (cfg.owner_buckets) {
+    *cfg.owner_buckets = std::move(staged_owner_buckets);
+  }
+  if (cfg.owner_user) {
+    *cfg.owner_user = std::move(staged_owner_user);
+  }
+  if (cfg.native_requests) {
+    if (cfg.store_name == "posix" || cfg.store_name == "dbstore") {
+      staged_native_requests.fixed_bucket_location = "default";
+    }
+    *cfg.native_requests = std::move(staged_native_requests);
+  }
+
   return driver;
 }
 
@@ -249,6 +294,15 @@ rgw::sal::Driver* DriverManager::init_raw_storage_provider(const DoutPrefixProvi
 							   const Config& cfg, boost::asio::io_context& io_context,
 							   const rgw::SiteConfig& site_config, rgw::sal::ConfigStore* cfgstore)
 {
+  if (cfg.owner_buckets) {
+    *cfg.owner_buckets = nullptr;
+  }
+  if (cfg.owner_user) {
+    *cfg.owner_user = nullptr;
+  }
+  if (cfg.native_requests) {
+    *cfg.native_requests = {};
+  }
   rgw::sal::Driver* driver = nullptr;
   if (cfg.store_name.compare("rados") == 0) {
 #ifdef WITH_RADOSGW_RADOS
@@ -440,59 +494,12 @@ auto DriverManager::create_config_store(const DoutPrefixProvider* dpp,
 }
 
 namespace rgw::sal {
+
 int Object::range_to_ofs(uint64_t obj_size, int64_t &ofs, int64_t &end)
 {
-  if (ofs < 0) {
-    ofs += obj_size;
-    if (ofs < 0)
-      ofs = 0;
-    end = obj_size - 1;
-  } else if (end < 0) {
-    end = obj_size - 1;
-  }
-
-  if (obj_size > 0) {
-    if (ofs >= (off_t)obj_size) {
-      return -ERANGE;
-    }
-    if (end >= (off_t)obj_size) {
-      end = obj_size - 1;
-    }
-  }
-  return 0;
+  return ::rgw::range_to_ofs(obj_size, ofs, end);
 }
 
 
-std::string_view rgw_restore_status_dump(rgw::sal::RGWRestoreStatus status)
-{
-  switch (status)
-  {
-  case RGWRestoreStatus::None:
-    return "None";
-  case RGWRestoreStatus::RestoreAlreadyInProgress:
-    return "RestoreAlreadyInProgress";
-  case RGWRestoreStatus::CloudRestored:
-    return "CloudRestored";
-  case RGWRestoreStatus::RestoreFailed:
-    return "RestoreFailed";
-  default:
-    return "";
-  }
-}
-
-std::string_view rgw_restore_type_dump(rgw::sal::RGWRestoreType type)
-{
-  switch (type)
-  {
-  case RGWRestoreType::None:
-    return "None";
-  case RGWRestoreType::Temporary:
-    return "Temporary";
-  case RGWRestoreType::Permanent:
-    return "Permanent";
-  default:
-    return "";
-  }
-}
 
 } // namespace rgw::sal

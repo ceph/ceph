@@ -1550,6 +1550,12 @@ namespace rgw {
   {
     using event = RGWLibFS::event;
     using boost::get;
+
+    auto admission = g_rgwlib->get_fe()->admit_owner_request();
+    if (!admission) {
+      return -ESHUTDOWN;
+    }
+
     int rc = 0;
     struct timespec now;
     CephContext* cct = fs->get_context();

@@ -1,10 +1,10 @@
-#include "driver/rados/rgw_sal_rados.h"
 #include "rgw_lua_background.h"
 #include "rgw_lua.h"
 #include "rgw_lua_utils.h"
 #include "rgw_perf_counters.h"
 #include "include/ceph_assert.h"
 #include <concepts>
+#include <utility>
 #include <lua.hpp>
 
 #define dout_subsys ceph_subsys_rgw
@@ -75,16 +75,20 @@ static int bytecode_writer (lua_State *L, const void* p, size_t sz, void* ud) {
 
 Background::Background(
     CephContext* _cct,
-    rgw::sal::LuaManager* _lua_manager,
+    script_source source,
     int _execute_interval) :
     execute_interval(_execute_interval)
     , dp(_cct, dout_subsys, "lua background: ")
-    , lua_manager(_lua_manager)
+    , scripts(std::move(source))
     , cct(_cct)
 {}
 
 void Background::shutdown(){
-  stopped = true;
+  // Publish before notify under the wait mutex, including the paused wait.
+  {
+    std::lock_guard lock {cond_mutex};
+    stopped = true;
+  }
   cond.notify_all();
   if (runner.joinable()) {
     runner.join();
@@ -98,20 +102,25 @@ void Background::start() {
     // start the thread only once
     return;
   }
+  ceph_assert(scripts);
   started = true;
   runner = std::thread(&Background::run, this);
 }
 
 void Background::pause() {
   {
-    std::unique_lock cond_lock(pause_mutex);
+    std::unique_lock pause_lock {pause_mutex};
+    std::lock_guard cond_lock {cond_mutex};
     paused = true;
   }
   cond.notify_all();
 }
 
 void Background::resume(rgw::sal::Driver*) {
-  paused = false;
+  {
+    std::lock_guard lock {cond_mutex};
+    paused = false;
+  }
   cond.notify_all();
 }
 
@@ -124,8 +133,7 @@ int Background::read_script() {
   if (paused) {
     return -EAGAIN;
   }
-  std::string tenant;
-  return rgw::lua::read_script(&dp, lua_manager, tenant, null_yield, rgw::lua::context::background, rgw_script);
+  return scripts.read(&dp, script_oid(context::background, ""), rgw_script);
 }
 
 std::unique_ptr<lua_state_guard> Background::initialize_lguard_state() {
@@ -140,7 +148,7 @@ std::unique_ptr<lua_state_guard> Background::initialize_lguard_state() {
   }
   try {
     open_standard_libs(L);
-    set_package_path(L, lua_manager->luarocks_path());
+    scripts.configure_path(L);
     create_debug_action(L, cct);
     create_background_metatable(L);
   } catch (const std::runtime_error& e) {
@@ -210,12 +218,8 @@ void Background::run() {
     }
     process_scripts();
     std::unique_lock cond_lock(cond_mutex);
-    auto status = cond.wait_for(cond_lock, std::chrono::seconds(execute_interval), [this]{return stopped || !processing_q.empty();});
-    if (status) {
-      ldpp_dout(dpp, 20) << "Lua background thread awakened because data is available. " << dendl;
-    } else {
-      ldpp_dout(dpp, 20) << "Lua background thread awakened due to timeout. " << dendl;
-    }
+    cond.wait_for(cond_lock, std::chrono::seconds(execute_interval),
+      [this] { return stopped.load(); });
   }
   ldpp_dout(dpp, 10) << "Lua background thread stopped" << dendl;
 }
@@ -227,8 +231,14 @@ void Background::create_background_metatable(lua_State* L) {
   ceph_assert(lua_istable(L, -1));
 }
 
-void Background::set_manager(rgw::sal::LuaManager* _lua_manager) {
-  lua_manager = _lua_manager;
+void Background::set_script_source(script_source source)
+{
+  ceph_assert(!started);
+  std::unique_lock lock {updating_mutex};
+  lua_bytecode_cache.clear();
+  processing_q.consume_all([](std::string *script) { delete script; });
+  rgw_script.clear();
+  scripts = std::move(source);
 }
 
 void Background::process_script_add(std::string script_oid) {
@@ -259,7 +269,7 @@ void Background::process_scripts() {
   }
   std::string script;
   for (const auto& key: updated_scripts) {
-    int r = lua_manager->get_script(&dp, null_yield, key, script);
+    int r = scripts.read(&dp, key, script);
     if (r < 0 && r != -ENOENT) {
       ldpp_dout(&dp, 10) << "ERROR: Failed to get script : " << key
                          << ". r = " << r << dendl;
@@ -304,7 +314,7 @@ void Background::process_scripts() {
   }
 }
 
-int Background::get_script_bytecode(std::string script, std::vector<char>& lua_bytecode) {
+int Background::get_script_bytecode(const std::string& script, std::vector<char>& lua_bytecode) {
   lua_bytecode.clear();
   std::shared_lock<std::shared_mutex> lock(updating_mutex);
   auto itr = lua_bytecode_cache.find(script);

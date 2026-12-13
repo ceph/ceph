@@ -1403,6 +1403,13 @@ public:
     sent_data = true;
   }
 
+  bool handle_listing_chunk(std::span<RGWBucketEnt> buckets) override
+  {
+    send_response_data(buckets);
+
+    return !rcb_eof;
+  }
+
   void send_response_data(std::span<const RGWBucketEnt> buckets) override {
     if (!sent_data)
       return;

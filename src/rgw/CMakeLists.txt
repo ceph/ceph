@@ -42,6 +42,46 @@ endfunction()
 find_package(ICU 52.0 COMPONENTS uc REQUIRED)
 
 set(librgw_common_srcs
+  salad/attachment/owner_listing.cc
+  salad/attachment/route_config.cc
+  salad/attachment/sal/owner_buckets.cc
+  salad/attachment/s3/bucket_policy_status.cc
+  salad/attachment/s3/bucket_configuration.cc
+  salad/attachment/s3/delete_bucket_metadata.cc
+  salad/attachment/s3/delete_object_tagging.cc
+  salad/attachment/s3/get_bucket_acl.cc
+  salad/attachment/s3/get_bucket_encryption.cc
+  salad/attachment/s3/get_bucket_location.cc
+  salad/attachment/s3/get_bucket_logging.cc
+  salad/attachment/s3/get_bucket_object_lock.cc
+  salad/attachment/s3/get_bucket_ownership_controls.cc
+  salad/attachment/s3/get_bucket_policy.cc
+  salad/attachment/s3/get_bucket_replication.cc
+  salad/attachment/s3/get_bucket_tagging.cc
+  salad/attachment/s3/get_bucket_versioning.cc
+  salad/attachment/s3/get_bucket_website.cc
+  salad/attachment/s3/get_object_metadata.cc
+  salad/attachment/s3/get_public_access_block.cc
+  salad/attachment/s3/head_bucket.cc
+  salad/attachment/s3/list_multipart_uploads.cc
+  salad/attachment/s3/list_parts.cc
+  salad/attachment/s3/put_bucket_metadata.cc
+  salad/attachment/s3/put_object_metadata.cc
+  salad/attachment/s3/put_object_acl.cc
+  salad/implementation/tagging.cc
+  salad/attachment/s3/rgw_list_buckets_response.cc
+  salad/integration/owner_bucket_pages.cc
+  salad/implementation/bucket_logging.cc
+  salad/implementation/bucket_configuration.cc
+  salad/implementation/bucket_quota.cc
+  salad/implementation/counters.cc
+  salad/implementation/object_metadata.cc
+  salad/implementation/request_preparation.cc
+  salad/implementation/object_mutation.cc
+  salad/implementation/multipart.cc
+  salad/implementation/policy.cc
+  salad/implementation/rate_limit.cc
+  salad/implementation/request_admission.cc
   spdk/crc64.c
   madler/crc64nvme.c
   madler/crc32iso_hdlc.c
@@ -78,9 +118,11 @@ set(librgw_common_srcs
   rgw_lc.cc
   rgw_lc_s3.cc
   rgw_restore.cc
+  rgw_restore_types.cc
   rgw_restore_waiter.cc
   rgw_metadata.cc
   rgw_multi.cc
+  rgw_multipart_layout.cc
   rgw_multi_del.cc
   rgw_multipart_meta_filter.cc
   rgw_obj_manifest.cc
@@ -212,11 +254,15 @@ list(APPEND librgw_rados_srcs
   services/svc_zone.cc
   services/svc_zone_utils.cc
   driver/rados/account.cc
+  driver/rados/bucket_listing.cc
+  driver/rados/request_services.cc
+  salad/implementation/rados_object_index.cc
   driver/rados/buckets.cc
   driver/rados/group.cc
   driver/rados/groups.cc
   driver/rados/rgw_bucket.cc
   driver/rados/rgw_bl_rados.cc
+  driver/rados/rgw_cloud_tier.cc
   driver/rados/rgw_cr_rados.cc
   driver/rados/rgw_cr_tools.cc
   driver/rados/rgw_bilog.cc
@@ -230,13 +276,24 @@ list(APPEND librgw_rados_srcs
   driver/rados/rgw_lc_tier.cc
   driver/rados/rgw_log_backing.cc
   driver/rados/rgw_metadata.cc
+  driver/rados/rgw_multipart.cc
+  driver/rados/rgw_multipart_reservation.cc
+  driver/rados/rgw_multipart_candidates.cc
+  driver/rados/rgw_multipart_inventory.cc
+  driver/rados/rgw_multipart_observation.cc
+  driver/rados/rgw_multipart_pages.cc
   driver/rados/rgw_notify.cc
   driver/rados/rgw_obj_manifest.cc
+  driver/rados/rgw_object_layout.cc
+  driver/rados/rgw_multipart_layout.cc
   driver/rados/rgw_object_expirer_core.cc
   driver/rados/rgw_otp.cc
+  driver/rados/rgw_pubsub_rados.cc
   driver/rados/rgw_pubsub_push.cc
   driver/rados/rgw_putobj_processor.cc
   driver/rados/rgw_rados.cc
+  driver/rados/rgw_restore_events.cc
+  driver/rados/rgw_restore_rados.cc
   driver/rados/rgw_reshard.cc
   driver/rados/rgw_rest_bucket.cc
   driver/rados/rgw_rest_log.cc
@@ -351,6 +408,17 @@ add_library(rgw_common STATIC
   ${librgw_common_srcs}
   ${librgw_driver_srcs})
 
+if(WITH_RADOSGW_RADOS)
+  add_library(rgw_multipart_data OBJECT rgw_multipart_marker.cc)
+  target_link_libraries(rgw_multipart_data PRIVATE datum::core)
+  target_include_directories(rgw_multipart_data PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+  set_target_properties(rgw_multipart_data PROPERTIES
+    POSITION_INDEPENDENT_CODE ON
+    CXX_SCAN_FOR_MODULES OFF)
+  target_sources(rgw_common PRIVATE
+    $<TARGET_OBJECTS:rgw_multipart_data> $<TARGET_OBJECTS:rgw_multipart_index_data>)
+endif()
+
 include(CheckCXXCompilerFlag)
 check_cxx_compiler_flag("-Wimplicit-const-int-float-conversion"
   COMPILER_SUPPORTS_WARN_IMPLICIT_CONST_INT_FLOAT_CONVERSION)
@@ -398,6 +466,36 @@ target_include_directories(rgw_common
 target_compile_definitions(rgw_common PUBLIC
   $<$<CONFIG:Debug>:XXH_NO_INLINE_HINTS=1>
   $<$<CONFIG:RelWithDebInfo>:XXH_NO_INLINE_HINTS=1>)
+
+add_subdirectory(datum)
+if(NOT DATUM_ENABLE_ZPP)
+  message(FATAL_ERROR "RGW CLS wire bindings require DATUM_ENABLE_ZPP")
+endif()
+
+add_subdirectory(salad)
+target_link_libraries(rgw_common PUBLIC rgw_salad_request
+  PRIVATE datum::ceph rgw_salad_direct_bucket)
+target_sources(rgw_common PRIVATE
+  $<TARGET_OBJECTS:rgw_salad_runtime>
+  $<TARGET_OBJECTS:rgw_salad_attachment>
+  $<TARGET_OBJECTS:rgw_salad_sal_attachment>)
+if(WITH_RADOSGW_RADOS)
+  target_link_libraries(rgw_common PRIVATE
+    rgw_salad_direct_object rgw_salad_payload_rados rgw_salad_publication_rados)
+  if(WITH_RADOSGW_FDB)
+    target_link_libraries(rgw_common PRIVATE rgw_salad_publication_fdb)
+  endif()
+  target_sources(rgw_common PRIVATE
+    $<TARGET_OBJECTS:rgw_salad_direct_s3>
+    $<TARGET_OBJECTS:rgw_salad_direct_bucket_rados>
+    $<TARGET_OBJECTS:rgw_salad_native_rados>
+    $<TARGET_OBJECTS:rgw_salad_rados_attachment>)
+endif()
+if(WITH_RADOSGW_FDB)
+  target_sources(rgw_common PRIVATE
+    $<TARGET_OBJECTS:rgw_salad_database>
+    $<TARGET_OBJECTS:rgw_salad_native_fdb>)
+endif()
 
 #target_compile_definitions(rgw_common
   #PUBLIC "-DCLS_CLIENT_HIDE_IOCTX")
@@ -468,7 +566,13 @@ endif()
 if(WITH_RADOSGW_STANDALONE)
   add_library(rgw_common_standalone STATIC
     ${librgw_common_srcs}
-    ${librgw_driver_standalone_srcs})
+    ${librgw_driver_standalone_srcs}
+    salad/attachment/fdb_metadata_runtime.cc
+    salad/attachment/sal/rgw_attachment.cc
+    $<TARGET_OBJECTS:rgw_salad_attachment>)
+  target_link_libraries(rgw_common_standalone
+    PUBLIC rgw_salad_request
+    PRIVATE datum::ceph)
 
   include(CheckCXXCompilerFlag)
   check_cxx_compiler_flag("-Wimplicit-const-int-float-conversion"
@@ -663,6 +767,7 @@ set(rgw_a_srcs
   rgw_opa.cc
   rgw_os_lib.cc
   rgw_process.cc
+  salad/attachment/request.cc
   rgw_realm_reloader.cc
   rgw_rest_config.cc
   rgw_rest_info.cc
@@ -854,30 +959,19 @@ target_link_libraries(radosgw PRIVATE
   ${ALLOC_LIBS})
 
 if(WITH_RADOSGW_FDB)
- message("FoundationDB support is active (experimental)")
+  message(STATUS "FoundationDB support is active (experimental)")
 
- add_library(rgw_fdb INTERFACE)
+  add_library(rgw_fdb INTERFACE)
 
- target_link_libraries(rgw_fdb INTERFACE
-  FoundationDB::FoundationDB
-  -lm
-  -lrt
- )
+  target_link_libraries(rgw_fdb INTERFACE
+    FoundationDB::Client
+    Threads::Threads
+    fmt::fmt
+    zpp_bits)
 
- target_compile_options(rgw_fdb INTERFACE
-   -pthread)
+  target_link_libraries(rgw_common PRIVATE rgw_fdb)
 
- target_link_libraries(rgw_common PUBLIC
-  rgw_fdb)
-
- # Use the zpp_bits back-end for serialization:
- add_library(zpp_bits INTERFACE)
-
- # JFW: there must be a nicer way to refer to this path (or ask it to be installed somewhere?):
- target_include_directories(zpp_bits INTERFACE "${CMAKE_BINARY_DIR}/_deps/zpp_bits-src/")
-
- target_link_libraries(rgw_fdb INTERFACE zpp_bits)
-
+  add_subdirectory(fdb/experimental)
 endif(WITH_RADOSGW_FDB)
 
 install(TARGETS radosgw DESTINATION bin)
@@ -939,6 +1033,8 @@ if(WITH_RADOSGW_RADOS)
   endif(WITH_RADOSGW_ARROW_FLIGHT)
 
   target_compile_OPTIONS(radosgw-admin PUBLIC "-DWITH_RADOSGW_RADOS")
+
+  target_link_libraries(radosgw-admin rgw_salad_request)
 
   install(TARGETS radosgw-admin DESTINATION bin)
 endif()

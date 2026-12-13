@@ -1864,21 +1864,6 @@ namespace rgw::sal {
     return "";
   }
 
-  int DBStore::get_zonegroup(const std::string& id, std::unique_ptr<ZoneGroup>* zg)
-  {
-    /* XXX: for now only one zonegroup supported */
-    std::unique_ptr<RGWZoneGroup> rzg =
-        std::make_unique<RGWZoneGroup>("default", "default");
-    rzg->api_name = "default";
-    rzg->is_master = true;
-    ZoneGroup* group = new DBZoneGroup(this, std::move(rzg));
-    if (!group)
-      return -ENOMEM;
-
-    zg->reset(group);
-    return 0;
-  }
-
   int DBStore::list_all_zones(const DoutPrefixProvider* dpp,
 			      std::list<std::string>& zone_ids)
   {

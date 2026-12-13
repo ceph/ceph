@@ -14,6 +14,7 @@
  */
 
 #include "rgw_account.h"
+#include "salad/attachment/sal/owner_buckets.h"
 
 #include <algorithm>
 #include <fmt/format.h>
@@ -273,6 +274,7 @@ int modify(const DoutPrefixProvider* dpp,
 
 int remove(const DoutPrefixProvider* dpp,
            rgw::sal::Driver* driver,
+           const rgw::salad::owner_bucket_reader& owner_buckets,
            AdminOpState& op_state,
            std::string& err_msg,
            RGWFormatterFlusher& flusher,
@@ -364,23 +366,19 @@ int remove(const DoutPrefixProvider* dpp,
     }
   } while (!users.next_marker.empty());
 
-  constexpr bool need_stats = false;
-  rgw::sal::BucketList buckets;
-  do {
-    ret = driver->list_buckets(dpp, info.id, info.tenant,
-                               buckets.next_marker, "",
-                               max_items, need_stats, buckets, y);
-    if (ret < 0) {
+  for (auto page : rgw::salad::owner_bucket_pages(owner_buckets, *driver, dpp, y,
+      info.id, info.tenant, max_items, rgw::salad::owner_bucket_details::cached)) {
+    if (!page) {
       err_msg = "Unable to list account buckets";
-      return ret;
+      return page.error();
     }
 
-    if (!buckets.buckets.empty() && !op_state.purge_data) {
+    if (!page->empty() && !op_state.purge_data) {
       err_msg = "The account cannot be deleted until all buckets are removed.";
       return -EEXIST; // change to code that maps to 409: conflict
     }
 
-    for (const auto& ent : buckets.buckets) {
+    for (const auto& ent : *page) {
       std::unique_ptr<rgw::sal::Bucket> bucket;
       ret = driver->load_bucket(dpp, ent.bucket, &bucket, y);
       if (ret < 0) {
@@ -396,7 +394,7 @@ int remove(const DoutPrefixProvider* dpp,
       }
       ldpp_dout_fmt(dpp, 1, "Deleted account bucket {}", ent.bucket.name);
     }
-  } while (!buckets.next_marker.empty());
+  }
 
   rgw::sal::RoleList roles;
   do {
@@ -533,6 +531,7 @@ int info(const DoutPrefixProvider* dpp,
 
 int stats(const DoutPrefixProvider* dpp,
           rgw::sal::Driver* driver,
+          const rgw::salad::owner_bucket_reader& owner_buckets,
           AdminOpState& op_state,
           bool sync_stats,
           bool reset_stats,
@@ -566,7 +565,7 @@ int stats(const DoutPrefixProvider* dpp,
   const rgw_owner owner = rgw_account_id{info.id};
 
   if (sync_stats) {
-    ret = rgw_sync_all_stats(dpp, y, driver, owner, info.tenant);
+    ret = rgw_sync_all_stats(dpp, y, driver, owner_buckets, owner, info.tenant);
     if (ret < 0) {
       err_msg = "failed to sync account stats";
       return ret;

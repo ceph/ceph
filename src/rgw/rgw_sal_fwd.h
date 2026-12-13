@@ -21,6 +21,9 @@
 #include "include/buffer_fwd.h"
 
 namespace rgw {
+class DataProcessor;
+class DataProcessorFactory;
+
 using AccessListFilter =
   std::function<bool(const std::string&, std::string&)>;
 
@@ -57,7 +60,8 @@ using Attrs = std::map<std::string, ceph::buffer::list>;
   struct RoleList;
   struct GroupList;
   struct TopicList;
-  class DataProcessor;
+  using DataProcessor = rgw::DataProcessor;
+  using DataProcessorFactory = rgw::DataProcessorFactory;
   class ObjectProcessor;
   class ReadStatsCB;
 

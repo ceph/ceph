@@ -145,9 +145,9 @@ static bool check_conds(list<obj_version_cond>& conds, obj_version& objv)
   return true;
 }
 
-static int cls_version_inc(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
+static int increment_version(cls_method_context_t hctx, const bufferlist& input, obj_version& objv)
 {
-  auto in_iter = in->cbegin();
+  auto in_iter = input.cbegin();
 
   cls_version_inc_op op;
   try {
@@ -157,7 +157,6 @@ static int cls_version_inc(cls_method_context_t hctx, bufferlist *in, bufferlist
     return -EINVAL;
   }
 
-  obj_version objv;
   int ret = read_version(hctx, &objv, true);
   if (ret < 0)
     return ret;
@@ -171,6 +170,24 @@ static int cls_version_inc(cls_method_context_t hctx, bufferlist *in, bufferlist
   if (ret < 0)
     return ret;
 
+  return 0;
+}
+
+static int cls_version_inc(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
+{
+  obj_version objv;
+  return increment_version(hctx, *in, objv);
+}
+
+static int cls_version_inc_read(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
+{
+  cls_version_read_ret reply;
+  const int ret = increment_version(hctx, *in, reply.objv);
+  if (ret < 0) {
+    return ret;
+  }
+  // The caller consumes this value only after the enclosing write commits.
+  encode(reply, *out);
   return 0;
 }
 
@@ -220,6 +237,7 @@ CLS_INIT(version)
   cls_handle_t h_class;
   cls_method_handle_t h_version_set;
   cls_method_handle_t h_version_inc;
+  cls_method_handle_t h_version_inc_read;
   cls_method_handle_t h_version_inc_conds;
   cls_method_handle_t h_version_read;
   cls_method_handle_t h_version_check_conds;
@@ -231,6 +249,7 @@ CLS_INIT(version)
 
   cls.register_cxx_method(method::set, cls_version_set, &h_version_set);
   cls.register_cxx_method(method::inc, cls_version_inc, &h_version_inc);
+  cls.register_cxx_method(method::inc_read, cls_version_inc_read, &h_version_inc_read);
   cls.register_cxx_method(method::inc_conds, cls_version_inc, &h_version_inc_conds);
   cls.register_cxx_method(method::read, cls_version_read, &h_version_read);
   cls.register_cxx_method(method::check_conds, cls_version_check, &h_version_check_conds);

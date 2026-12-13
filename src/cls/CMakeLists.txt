@@ -142,7 +142,7 @@ set_target_properties(cls_log PROPERTIES
   CXX_VISIBILITY_PRESET hidden)
 install(TARGETS cls_log DESTINATION ${cls_dir})
 
-set(cls_log_client_srcs log/cls_log_client.cc)
+set(cls_log_client_srcs log/cls_log_client.cc log/cls_log_protocol.cc)
 add_library(cls_log_client STATIC ${cls_log_client_srcs})
 
 
@@ -158,6 +158,7 @@ install(TARGETS cls_timeindex DESTINATION ${cls_dir})
 
 set(cls_timeindex_client_srcs
   timeindex/cls_timeindex_types.cc
+  timeindex/cls_timeindex_protocol.cc
   timeindex/cls_timeindex_client.cc)
 add_library(cls_timeindex_client STATIC ${cls_timeindex_client_srcs})
 
@@ -174,9 +175,23 @@ install(TARGETS cls_user DESTINATION ${cls_dir})
 
 set(cls_user_client_srcs
   user/cls_user_client.cc
+  user/cls_user_protocol.cc
   user/cls_user_types.cc
   user/cls_user_ops.cc)
 add_library(cls_user_client STATIC ${cls_user_client_srcs})
+
+if(WITH_RADOSGW)
+  # Datum is registered by rgw later in the configure traversal. Keep its
+  # reflection/C++26 requirements private to this object, not native callers.
+  add_library(cls_user_datum OBJECT user/cls_user_datum.cc)
+  target_link_libraries(cls_user_datum PRIVATE datum::reflection)
+  set_target_properties(cls_user_datum PROPERTIES
+    POSITION_INDEPENDENT_CODE ON
+    CXX_VISIBILITY_PRESET hidden
+    CXX_SCAN_FOR_MODULES OFF)
+  target_link_libraries(cls_user_client PRIVATE cls_user_datum)
+  target_compile_definitions(cls_user_client PRIVATE WITH_CLS_USER_DATUM)
+endif()
 
 
 # cls_journal
@@ -201,11 +216,48 @@ add_library(cls_journal_client STATIC ${cls_journal_client_srcs})
 if (WITH_RADOSGW)
   set(cls_rgw_srcs
     rgw/cls_rgw.cc
+    rgw/cls_rgw_salad_index.cc
+    rgw/cls_rgw_salad_publication.cc
     rgw/cls_rgw_ops.cc
     rgw/cls_rgw_types.cc
     ${CMAKE_SOURCE_DIR}/src/common/ceph_json.cc)
   add_library(cls_rgw SHARED ${cls_rgw_srcs})
-  target_link_libraries(cls_rgw ${FMT_LIB})
+  target_link_libraries(cls_rgw PRIVATE rgw_salad_index rgw_salad_publication)
+  include("${CMAKE_SOURCE_DIR}/src/rgw/datum/core.cmake")
+  add_library(rgw_multipart_index_data OBJECT
+    "${CMAKE_SOURCE_DIR}/src/rgw/driver/rados/rgw_multipart_index.cc")
+  target_link_libraries(rgw_multipart_index_data PRIVATE datum::core)
+  target_include_directories(rgw_multipart_index_data PRIVATE "${CMAKE_SOURCE_DIR}/src/rgw")
+  set_target_properties(rgw_multipart_index_data PROPERTIES
+    POSITION_INDEPENDENT_CODE ON
+    CXX_VISIBILITY_PRESET hidden
+    CXX_SCAN_FOR_MODULES OFF)
+  target_link_libraries(cls_rgw PRIVATE rgw_multipart_index_data)
+  add_library(cls_rgw_datum OBJECT rgw/cls_rgw_datum.cc)
+  target_include_directories(cls_rgw_datum PRIVATE
+    "${CMAKE_SOURCE_DIR}/src/rgw/driver/rados" "${CMAKE_SOURCE_DIR}/src/rgw")
+  set_target_properties(cls_rgw_datum PROPERTIES
+    POSITION_INDEPENDENT_CODE ON
+    CXX_VISIBILITY_PRESET hidden
+    CXX_SCAN_FOR_MODULES OFF)
+  target_link_libraries(cls_rgw_datum PRIVATE datum::reflection)
+  target_compile_definitions(cls_rgw_datum PRIVATE WITH_CLS_RGW_DATUM)
+  target_link_libraries(cls_rgw PRIVATE cls_rgw_datum)
+  add_library(cls_rgw_write_datum OBJECT
+    "${CMAKE_SOURCE_DIR}/src/rgw/datum/adapters/cls/write.cc")
+  # OSD class plugins resolve Ceph symbols from their host. datum::ceph would
+  # also load the shared core and initialize the host's globals a second time.
+  target_link_libraries(cls_rgw_write_datum PRIVATE
+    datum::reflection datum::zpp ${FMT_LIB})
+  target_include_directories(cls_rgw_write_datum PRIVATE
+    "${CMAKE_SOURCE_DIR}/src/rgw/datum/adapters"
+    "${CMAKE_SOURCE_DIR}/src/rgw/driver/rados" "${CMAKE_SOURCE_DIR}/src/rgw")
+  set_target_properties(cls_rgw_write_datum PROPERTIES
+    POSITION_INDEPENDENT_CODE ON
+    CXX_VISIBILITY_PRESET hidden
+    CXX_SCAN_FOR_MODULES OFF)
+  target_link_libraries(cls_rgw PRIVATE cls_rgw_write_datum)
+  target_link_libraries(cls_rgw PRIVATE ${FMT_LIB})
   target_include_directories(cls_rgw
 	  PUBLIC "${CMAKE_SOURCE_DIR}/src/rgw/driver/rados"
 	  PUBLIC "${CMAKE_SOURCE_DIR}/src/rgw")
@@ -222,9 +274,23 @@ if (WITH_RADOSGW)
 
   set(cls_rgw_client_srcs
     rgw/cls_rgw_client.cc
+    rgw/cls_rgw_protocol.cc
+    rgw/cls_rgw_data_protocol.cc
     rgw/cls_rgw_types.cc
     rgw/cls_rgw_ops.cc)
+  add_library(cls_gc_protocol STATIC rgw/cls_rgw_gc_protocol.cc)
+  target_include_directories(cls_gc_protocol PRIVATE
+    "${CMAKE_SOURCE_DIR}/src/rgw/driver/rados" "${CMAKE_SOURCE_DIR}/src/rgw")
+  add_library(cls_gc_datum OBJECT rgw/cls_rgw_gc_datum.cc)
+  target_include_directories(cls_gc_datum PRIVATE
+    "${CMAKE_SOURCE_DIR}/src/rgw/driver/rados" "${CMAKE_SOURCE_DIR}/src/rgw")
+  target_link_libraries(cls_gc_datum PRIVATE datum::reflection)
+  set_target_properties(cls_gc_datum PROPERTIES POSITION_INDEPENDENT_CODE ON
+    CXX_VISIBILITY_PRESET hidden CXX_SCAN_FOR_MODULES OFF)
+  target_link_libraries(cls_gc_protocol PRIVATE cls_gc_datum)
+  target_compile_definitions(cls_gc_protocol PRIVATE WITH_CLS_GC_DATUM)
   add_library(cls_rgw_client STATIC ${cls_rgw_client_srcs})
+  target_link_libraries(cls_rgw_client PRIVATE cls_gc_protocol cls_rgw_write_datum)
   target_include_directories(cls_rgw_client
 	  PUBLIC "${CMAKE_SOURCE_DIR}/src/rgw/driver/rados"
 	  PUBLIC "${CMAKE_SOURCE_DIR}/src/rgw")
@@ -312,7 +378,9 @@ install(TARGETS cls_queue DESTINATION ${cls_dir})
 
 set(cls_queue_client_srcs
   queue/cls_queue_client.cc)
+add_library(cls_queue_protocol STATIC queue/cls_queue_protocol.cc)
 add_library(cls_queue_client STATIC ${cls_queue_client_srcs})
+target_link_libraries(cls_queue_client PRIVATE cls_queue_protocol)
 
 # cls_rgw_gc
 if (WITH_RADOSGW)
@@ -339,6 +407,7 @@ if (WITH_RADOSGW)
     rgw_gc/cls_rgw_gc_client.cc
     rgw/cls_rgw_types.cc)
   add_library(cls_rgw_gc_client STATIC ${cls_rgw_gc_client_srcs})
+  target_link_libraries(cls_rgw_gc_client PRIVATE cls_gc_protocol)
   target_include_directories(cls_rgw_gc_client
 	  PUBLIC "${CMAKE_SOURCE_DIR}/src/rgw/driver/rados"
 	  PUBLIC "${CMAKE_SOURCE_DIR}/src/rgw")
@@ -364,6 +433,7 @@ install(TARGETS cls_2pc_queue DESTINATION ${cls_dir})
 set(cls_2pc_queue_client_srcs
   2pc_queue/cls_2pc_queue_client.cc)
 add_library(cls_2pc_queue_client STATIC ${cls_2pc_queue_client_srcs})
+target_link_libraries(cls_2pc_queue_client PRIVATE cls_queue_protocol)
 
 
 add_subdirectory(cmpomap)

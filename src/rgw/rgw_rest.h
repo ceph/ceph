@@ -20,10 +20,11 @@ extern std::map<std::string, std::string> rgw_to_http_attrs;
 
 extern void rgw_rest_init(CephContext *cct, const rgw::sal::ZoneGroup& zone_group);
 
-extern void rgw_flush_formatter_and_reset(req_state *s,
+// Return zero on success, or the negative body-write error:
+extern int rgw_flush_formatter_and_reset(req_state *s,
 					 ceph::Formatter *formatter);
 
-extern void rgw_flush_formatter(req_state *s,
+extern int rgw_flush_formatter(req_state *s,
 				ceph::Formatter *formatter);
 
 inline std::string_view rgw_sanitized_hdrval(ceph::buffer::list& raw)
@@ -131,35 +132,6 @@ public:
   int get_params(optional_yield y) override;
 };
 
-class RGWGetObjTags_ObjStore : public RGWGetObjTags {
-public:
-  RGWGetObjTags_ObjStore() {};
-  ~RGWGetObjTags_ObjStore() {};
-};
-
-class RGWPutObjTags_ObjStore: public RGWPutObjTags {
-public:
-  RGWPutObjTags_ObjStore() {};
-  ~RGWPutObjTags_ObjStore() {};
-};
-
-class RGWGetBucketTags_ObjStore : public RGWGetBucketTags {
-public:
-  RGWGetBucketTags_ObjStore() = default;
-  virtual ~RGWGetBucketTags_ObjStore() = default;
-};
-
-class RGWPutBucketTags_ObjStore: public RGWPutBucketTags {
-public:
-  RGWPutBucketTags_ObjStore() = default;
-  virtual ~RGWPutBucketTags_ObjStore() = default;
-};
-
-class RGWGetBucketReplication_ObjStore : public RGWGetBucketReplication {
-public:
-  RGWGetBucketReplication_ObjStore() {};
-  ~RGWGetBucketReplication_ObjStore() {};
-};
 
 class RGWPutBucketReplication_ObjStore: public RGWPutBucketReplication {
 public:
@@ -348,16 +320,11 @@ public:
   ~RGWCopyObj_ObjStore() override {}
 };
 
-class RGWGetACLs_ObjStore : public RGWGetACLs {
+class RGWPutBucketACLs_ObjStore : public RGWPutBucketACLs
+{
 public:
-  RGWGetACLs_ObjStore() {}
-  ~RGWGetACLs_ObjStore() override {}
-};
-
-class RGWPutACLs_ObjStore : public RGWPutACLs {
-public:
-  RGWPutACLs_ObjStore() {}
-  ~RGWPutACLs_ObjStore() override {}
+  RGWPutBucketACLs_ObjStore() {}
+  ~RGWPutBucketACLs_ObjStore() override {}
   int get_params(optional_yield y) override;
 };
 
@@ -416,30 +383,6 @@ public:
   ~RGWOptionsCORS_ObjStore() override {}
 };
 
-class RGWGetBucketEncryption_ObjStore : public RGWGetBucketEncryption {
-public:
-  RGWGetBucketEncryption_ObjStore() {}
-  ~RGWGetBucketEncryption_ObjStore() override {}
-};
-
-class RGWPutBucketEncryption_ObjStore : public RGWPutBucketEncryption {
-public:
-  RGWPutBucketEncryption_ObjStore() {}
-  ~RGWPutBucketEncryption_ObjStore() override {}
-};
-
-class RGWDeleteBucketEncryption_ObjStore : public RGWDeleteBucketEncryption {
-public:
-  RGWDeleteBucketEncryption_ObjStore() {}
-  ~RGWDeleteBucketEncryption_ObjStore() override {}
-};
-
-class RGWGetBucketOwnershipControls_ObjStore : public RGWGetBucketOwnershipControls {};
-
-class RGWPutBucketOwnershipControls_ObjStore : public RGWPutBucketOwnershipControls {};
-
-class RGWDeleteBucketOwnershipControls_ObjStore : public RGWDeleteBucketOwnershipControls {};
-
 class RGWInitMultipart_ObjStore : public RGWInitMultipart {
 public:
   RGWInitMultipart_ObjStore() {}
@@ -457,20 +400,6 @@ class RGWAbortMultipart_ObjStore : public RGWAbortMultipart {
 public:
   RGWAbortMultipart_ObjStore() {}
   ~RGWAbortMultipart_ObjStore() override {}
-};
-
-class RGWListMultipart_ObjStore : public RGWListMultipart {
-public:
-  RGWListMultipart_ObjStore() {}
-  ~RGWListMultipart_ObjStore() override {}
-  int get_params(optional_yield y) override;
-};
-
-class RGWListBucketMultiparts_ObjStore : public RGWListBucketMultiparts {
-public:
-  RGWListBucketMultiparts_ObjStore() {}
-  ~RGWListBucketMultiparts_ObjStore() override {}
-  int get_params(optional_yield y) override;
 };
 
 class RGWBulkDelete_ObjStore : public RGWBulkDelete {
@@ -499,43 +428,7 @@ public:
     ~RGWInfo_ObjStore() override = default;
 };
 
-class RGWPutBucketObjectLock_ObjStore : public RGWPutBucketObjectLock {
-public:
-  RGWPutBucketObjectLock_ObjStore() = default;
-  ~RGWPutBucketObjectLock_ObjStore() = default;
-  int get_params(optional_yield y) override;
-};
 
-class RGWGetBucketObjectLock_ObjStore : public RGWGetBucketObjectLock {
-public:
-  RGWGetBucketObjectLock_ObjStore() = default;
-  ~RGWGetBucketObjectLock_ObjStore() override = default;
-};
-
-class RGWPutObjRetention_ObjStore : public RGWPutObjRetention {
-public:
-  RGWPutObjRetention_ObjStore() = default;
-  ~RGWPutObjRetention_ObjStore() override = default;
-};
-
-class RGWGetObjRetention_ObjStore : public RGWGetObjRetention {
-public:
-  RGWGetObjRetention_ObjStore() = default;
-  ~RGWGetObjRetention_ObjStore() = default;
-};
-
-class RGWPutObjLegalHold_ObjStore : public RGWPutObjLegalHold {
-public:
-  RGWPutObjLegalHold_ObjStore() = default;
-  ~RGWPutObjLegalHold_ObjStore() override = default;
-  int get_params(optional_yield y) override;
-};
-
-class RGWGetObjLegalHold_ObjStore : public RGWGetObjLegalHold {
-public:
-  RGWGetObjLegalHold_ObjStore() = default;
-  ~RGWGetObjLegalHold_ObjStore() = default;
-};
 
 class RGWRESTOp : public RGWOp {
 protected:
@@ -664,8 +557,10 @@ class RGWREST {
   boost::container::flat_set<x_header> x_headers;
   RGWRESTMgr mgr;
 
-  static int preprocess(req_state *s, rgw::io::BasicClient* rio);
 public:
+  static int preprocess(req_state *s, rgw::io::BasicClient* rio);
+  RGWRESTMgr *get_manager(req_state *s, const std::string& frontend_prefix);
+
   RGWREST() {}
   RGWHandler_REST *get_handler(rgw::sal::Driver* driver,
                                req_state *s,

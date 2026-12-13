@@ -219,7 +219,7 @@ void RGWOp_Account_Delete::execute(optional_yield y)
   RESTArgs::get_string(s, "tenant", "", &op_state.tenant);
   RESTArgs::get_string(s, "name", "", &op_state.account_name);
 
-  op_ret = rgw::account::remove(this, driver, op_state,
+  op_ret = rgw::account::remove(this, driver, s->penv.owner_buckets, op_state,
                                 s->err.message, flusher, y);
 }
 

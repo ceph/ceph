@@ -3,7 +3,7 @@
 
 #include <errno.h>
 
-#include "cls/log/cls_log_ops.h"
+#include "cls/log/cls_log_protocol.h"
 #include "include/rados/librados.hpp"
 #include "include/compat.h"
 
@@ -89,74 +89,20 @@ int cls_log_trim(librados::IoCtx& io_ctx, const string& oid,
   return 0;
 }
 
-class LogListCtx : public ObjectOperationCompletion {
-  vector<cls::log::entry>* entries;
-  string *marker;
-  bool *truncated;
-public:
-  LogListCtx(vector<cls::log::entry> *_entries, string *_marker, bool *_truncated) :
-    entries(_entries), marker(_marker), truncated(_truncated) {}
-  void handle_completion(int r, bufferlist& outbl) override {
-    if (r >= 0) {
-      cls::log::ops::list_ret ret;
-      try {
-        auto iter = outbl.cbegin();
-        decode(ret, iter);
-        if (entries)
-          *entries = std::move(ret.entries);
-        if (truncated)
-          *truncated = ret.truncated;
-        if (marker)
-          *marker = std::move(ret.marker);
-      } catch (ceph::buffer::error& err) {
-        // nothing we can do about it atm
-      }
-    }
-  }
-};
-
 void cls_log_list(librados::ObjectReadOperation& op, ceph::real_time from,
 		  ceph::real_time to, const string& in_marker, int max_entries,
 		  vector<cls::log::entry>& entries,
                   string *out_marker, bool *truncated)
 {
-  bufferlist inbl;
   cls::log::ops::list_op call;
   call.from_time = from;
   call.to_time = to;
   call.marker = in_marker;
   call.max_entries = max_entries;
-
-  encode(call, inbl);
-
-  op.exec(method::list, inbl, new LogListCtx(&entries, out_marker, truncated));
+  ::cls::log::append_list(op, call, entries, out_marker, truncated);
 }
-
-class LogInfoCtx : public ObjectOperationCompletion {
-  cls::log::header* header;
-public:
-  explicit LogInfoCtx(cls::log::header *_header) : header(_header) {}
-  void handle_completion(int r, bufferlist& outbl) override {
-    if (r >= 0) {
-      cls::log::ops::info_ret ret;
-      try {
-        auto iter = outbl.cbegin();
-        decode(ret, iter);
-        if (header)
-	  *header = ret.header;
-      } catch (ceph::buffer::error& err) {
-        // nothing we can do about it atm
-      }
-    }
-  }
-};
 
 void cls_log_info(librados::ObjectReadOperation& op, cls::log::header *header)
 {
-  bufferlist inbl;
-  cls::log::ops::info_op call;
-
-  encode(call, inbl);
-
-  op.exec(method::info, inbl, new LogInfoCtx(header));
+  ::cls::log::append_info(op, cls::log::ops::info_op {}, header);
 }

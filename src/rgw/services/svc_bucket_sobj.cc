@@ -7,6 +7,7 @@
 #include "svc_sys_obj.h"
 #include "svc_sys_obj_cache.h"
 #include "svc_bi.h"
+#include "svc_bi_rados.h"
 #include "svc_mdlog.h"
 #include "svc_sync_modules.h"
 
@@ -16,25 +17,40 @@
 #include "driver/rados/rgw_tools.h"
 #include "rgw_zone.h"
 
+#include <utility>
+
+#ifdef WITH_RADOSGW_RADOS
+#include "salad/attachment/rados/rados_metadata_source_change.h"
+#endif
+
 #define dout_subsys ceph_subsys_rgw
 
 using namespace std;
 
-// convert bucket instance oids back to the tenant/ format for metadata keys.
-// it's safe to parse 'tenant:' only for oids, because they won't contain the
-// optional :shard at the end
-std::string RGWSI_Bucket_SObj::instance_meta_key_to_oid(const std::string& metadata_key) const
+#ifdef WITH_RADOSGW_RADOS
+namespace salad_attachment = rgw::salad::attachment;
+#endif
+
+rgw_raw_obj RGWSI_Bucket_SObj::entrypoint_object(const std::string& metadata_key) const
+{
+  return {get_entrypoint_pool(), metadata_key};
+}
+
+// Map the tenant/ metadata key to its native tenant: instance object:
+rgw_raw_obj RGWSI_Bucket_SObj::instance_object(const std::string& metadata_key) const
 {
   const auto& prefix = instance_oid_prefix();
-  std::string oid = string_cat_reserve(prefix, metadata_key);
+  rgw_raw_obj object;
+  object.pool = get_instance_pool();
+  object.oid = string_cat_reserve(prefix, metadata_key);
 
   // replace tenant/ with tenant:
-  auto c = oid.find('/', prefix.size());
+  auto c = object.oid.find('/', prefix.size());
   if (c != string::npos) {
-    oid[c] = ':';
+    object.oid[c] = ':';
   }
 
-  return oid;
+  return object;
 }
 
 // convert bucket instance oids back to the tenant/ format for metadata keys.
@@ -68,7 +84,8 @@ RGWSI_Bucket_SObj::~RGWSI_Bucket_SObj() {
 }
 
 void RGWSI_Bucket_SObj::init(RGWSI_Zone *_zone_svc, RGWSI_SysObj *_sysobj_svc,
-                             RGWSI_SysObj_Cache *_cache_svc, RGWSI_BucketIndex *_bi,
+                             RGWSI_SysObj_Cache *_cache_svc,
+                             RGWSI_BucketIndex_RADOS *_bi,
                              RGWSI_MDLog* mdlog_svc,
                              RGWSI_SyncModules *_sync_modules_svc,
                              RGWSI_Bucket_Sync *_bucket_sync_svc)
@@ -193,9 +210,9 @@ int RGWSI_Bucket_SObj::read_bucket_entrypoint_info(const string& key,
                                                    rgw_cache_entry_info *cache_info,
                                                    boost::optional<obj_version> refresh_version)
 {
-  const rgw_pool& pool = get_entrypoint_pool();
+  const auto object = entrypoint_object(key);
   bufferlist bl;
-  int ret = rgw_get_system_obj(svc.sysobj, pool, key, bl,
+  int ret = rgw_get_system_obj(svc.sysobj, object.pool, object.oid, bl,
                                objv_tracker, pmtime, y, dpp,
                                pattrs, cache_info, refresh_version);
   if (ret < 0) {
@@ -231,8 +248,8 @@ int RGWSI_Bucket_SObj::store_bucket_entrypoint_info(const string& key,
   bufferlist bl;
   encode(info, bl);
 
-  const rgw_pool& pool = get_entrypoint_pool();
-  int ret = rgw_put_system_obj(dpp, svc.sysobj, pool, key, bl, exclusive,
+  const auto object = entrypoint_object(key);
+  int ret = rgw_put_system_obj(dpp, svc.sysobj, object.pool, object.oid, bl, exclusive,
                                objv_tracker, mtime, y, pattrs);
   if (ret < 0) {
     return ret;
@@ -246,8 +263,8 @@ int RGWSI_Bucket_SObj::remove_bucket_entrypoint_info(const string& key,
                                                      optional_yield y,
                                                      const DoutPrefixProvider *dpp)
 {
-  const rgw_pool& pool = get_entrypoint_pool();
-  int ret = rgw_delete_system_obj(dpp, svc.sysobj, pool, key, objv_tracker, y);
+  const auto object = entrypoint_object(key);
+  int ret = rgw_delete_system_obj(dpp, svc.sysobj, object.pool, object.oid, objv_tracker, y);
   if (ret < 0) {
     return ret;
   }
@@ -274,9 +291,9 @@ int RGWSI_Bucket_SObj::read_bucket_instance_info(const string& key,
         << "so I will try to recover." << dendl;
       binfo_cache->invalidate(key);
     } else {
-      *info = e->info;
+      *info = std::move(e->info);
       if (pattrs)
-	*pattrs = e->attrs;
+	*pattrs = std::move(e->attrs);
       if (pmtime)
 	*pmtime = e->mtime;
       return 0;
@@ -332,12 +349,11 @@ int RGWSI_Bucket_SObj::do_read_bucket_instance_info(const string& key,
                                                     optional_yield y,
                                                     const DoutPrefixProvider *dpp)
 {
-  const rgw_pool& pool = get_instance_pool();
-  const std::string oid = instance_meta_key_to_oid(key);
+  const auto object = instance_object(key);
   bufferlist bl;
   RGWObjVersionTracker objv;
 
-  int ret = rgw_get_system_obj(svc.sysobj, pool, oid, bl, &objv, pmtime, y,
+  int ret = rgw_get_system_obj(svc.sysobj, object.pool, object.oid, bl, &objv, pmtime, y,
                                dpp, pattrs, cache_info, refresh_version);
   if (ret < 0) {
     return ret;
@@ -386,9 +402,9 @@ int RGWSI_Bucket_SObj::read_bucket_info(const rgw_bucket& bucket,
         << "so I will try to recover." << dendl;
       binfo_cache->invalidate(cache_key);
     } else {
-      *info = e->info;
+      *info = std::move(e->info);
       if (pattrs)
-	*pattrs = e->attrs;
+	*pattrs = std::move(e->attrs);
       if (pmtime)
 	*pmtime = e->mtime;
       return 0;
@@ -496,6 +512,18 @@ int RGWSI_Bucket_SObj::store_bucket_instance_info(const string& key,
     }
   }
 
+#ifdef WITH_RADOSGW_RADOS
+  const auto salad_previous = orig_info && nullptr != *orig_info
+    ? std::optional {std::cref(**orig_info)}
+    : std::nullopt;
+
+  if (const auto result = salad_attachment::validate_metadata_source_write(
+        *cct, *dpp, salad_previous, info);
+      result < 0) {
+    return result;
+  }
+#endif
+
   if (orig_info && *orig_info && !exclusive) {
     int r = svc.bi->handle_overwrite(dpp, info, *(orig_info.value()), y);
     if (r < 0) {
@@ -504,9 +532,17 @@ int RGWSI_Bucket_SObj::store_bucket_instance_info(const string& key,
     }
   }
 
-  const rgw_pool& pool = get_instance_pool();
-  const std::string oid = instance_meta_key_to_oid(key);
-  int ret = rgw_put_system_obj(dpp, svc.sysobj, pool, oid, bl, exclusive,
+#ifdef WITH_RADOSGW_RADOS
+  auto salad_change = salad_attachment::rados_metadata_source_change::prepare_write(
+    *cct, *dpp, *svc.bi->rados, *svc.zone, salad_previous, info, y);
+
+  if (!salad_change) {
+    return salad_change.error();
+  }
+#endif
+
+  const auto object = instance_object(key);
+  int ret = rgw_put_system_obj(dpp, svc.sysobj, object.pool, object.oid, bl, exclusive,
                                &info.objv_tracker, mtime, y, pattrs);
   if (ret >= 0) {
     // Shared instance storage also allows writes through the S3 bucket service.
@@ -540,6 +576,12 @@ int RGWSI_Bucket_SObj::store_bucket_instance_info(const string& key,
     return ret;
   }
 
+#ifdef WITH_RADOSGW_RADOS
+  if (const auto result = salad_change->complete(*dpp, info); result < 0) {
+    return result;
+  }
+#endif
+
   return ret;
 }
 
@@ -549,13 +591,27 @@ int RGWSI_Bucket_SObj::remove_bucket_instance_info(const string& key,
                                                    optional_yield y,
                                                    const DoutPrefixProvider *dpp)
 {
-  const rgw_pool& pool = get_instance_pool();
-  const std::string oid = instance_meta_key_to_oid(key);
-  int ret = rgw_delete_system_obj(dpp, svc.sysobj, pool, oid, objv_tracker, y);
+#ifdef WITH_RADOSGW_RADOS
+  auto salad_change = salad_attachment::rados_metadata_source_change::prepare_removal(
+    *cct, *dpp, *svc.bi->rados, *svc.zone, info, y);
+
+  if (!salad_change) {
+    return salad_change.error();
+  }
+#endif
+
+  const auto object = instance_object(key);
+  int ret = rgw_delete_system_obj(dpp, svc.sysobj, object.pool, object.oid, objv_tracker, y);
   if (ret < 0 &&
       ret != -ENOENT) {
     return ret;
   }
+
+#ifdef WITH_RADOSGW_RADOS
+  if (const auto result = salad_change->complete(*dpp, info); result < 0) {
+    return result;
+  }
+#endif
 
   if (info.is_vector()) {
     return 0;

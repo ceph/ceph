@@ -1,15 +1,36 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
 // vim: ts=8 sw=2 sts=2 expandtab ft=cpp
 
+#include "rgw_permissions.h"
+#include "rgw_s3_metadata.h"
+#include "rgw_restore_types.h"
+#include "salad/implementation/policy.h"
+#include "salad/implementation/counters.h"
+#include "salad/implementation/request_admission.h"
+#include "salad/implementation/mutation.h"
+#include "salad/implementation/object_metadata.h"
+#include "salad/implementation/request_preparation.h"
+#include "salad/attachment/sal/rgw_attachment.h"
+#include "salad/attachment/s3/get_object_metadata.h"
+#include "salad/attachment/s3/put_object_metadata.h"
+#include "salad/attachment/s3/list_parts.h"
+#include "salad/implementation/multipart.h"
+#include "salad/attachment/sal/owner_buckets.h"
+#include <span>
+#include <tuple>
 #include <cerrno>
 #include <array>
 #include <concepts>
-#include <optional>
+#include <charconv>
+#include <memory>
 #include <cstdlib>
-#include <system_error>
-#include <span>
 #include <sstream>
+#include <utility>
+#include <exception>
+#include <expected>
+#include <optional>
 #include <string_view>
+#include <system_error>
 
 #include <unistd.h>
 
@@ -19,6 +40,8 @@
 #include <fmt/format.h>
 
 #include "common/dout.h"
+#include "rgw_multipart_marker.h"
+#include "rgw_read_range.h"
 #include "include/scope_guard.h"
 #include "common/XMLFormatter.h"
 #include "common/Clock.h"
@@ -31,6 +54,7 @@
 #include "common/static_ptr.h"
 #include "common/perf_counters_key.h"
 #include "rgw_cksum.h"
+#include "rgw_multipart_layout.h"
 #include "rgw_cksum_digest.h"
 #include "rgw_common.h"
 #include "common/split.h"
@@ -38,6 +62,7 @@
 
 #include "rgw_zone.h"
 #include "rgw_op.h"
+#include "salad/implementation/tagging.h"
 #include "rgw_rest.h"
 #include "rgw_acl.h"
 #include "rgw_acl_s3.h"
@@ -72,6 +97,40 @@
 #include "rgw_restore.h"
 #include "rgw_restore_waiter.h"
 
+#include "salad/attachment/fdb_metadata_config.h"
+// Narrow SALad RGW-edge attachments; implementation is isolated in
+// src/rgw/salad so this file does not absorb the experimental machinery.
+#include "salad/include/model/data.h"
+#include "salad/include/operation/object_access.h"
+#include "salad/include/operation/object_read.h"
+#include "salad/include/operation/multipart.h"
+#include "salad/include/operation/object_listing.h"
+#include "salad/include/plumbing/rgw_bridge.h"
+#include "salad/attachment/serve.h"
+#include "salad/attachment/rados/rgw_object_metadata_route.h"
+#include "salad/attachment/sal/rgw_attachment.h"
+#ifdef WITH_RADOSGW_RADOS
+ #include "driver/rados/account.h"
+#include "driver/rados/rgw_notify.h"
+#include "driver/rados/rgw_rados.h"
+#include "driver/rados/rgw_restore_rados.h"
+#include "salad/attachment/rados/rgw_bucket_create.h"
+#include "salad/attachment/rados/direct_bucket.h"
+#include "salad/attachment/rados/rgw_bucket_create_route.h"
+#include "salad/attachment/rados/rgw_bucket_delete.h"
+#include "salad/attachment/rados/rgw_bucket_public_access.h"
+#include "salad/attachment/rados/rgw_bucket_tags.h"
+#include "salad/attachment/rados/rgw_bucket_versioning.h"
+#include "salad/attachment/rados/rgw_list_objects.h"
+#include "salad/attachment/rados/rgw_object_copy.h"
+#include "salad/attachment/rados/rgw_object_delete.h"
+#include "salad/attachment/rados/rgw_multipart.h"
+#include "driver/rados/rgw_multipart.h"
+#include "salad/attachment/rados/rgw_object_write.h"
+#include "salad/implementation/rados_resources.h"
+#include "salad/implementation/object_mutation.h"
+#endif
+
 #include "services/svc_zone.h"
 #include "services/svc_quota.h"
 #include "services/svc_sys_obj.h"
@@ -100,6 +159,94 @@
 #else
 #define tracepoint(...)
 #endif
+
+
+namespace datum = ceph::salad::datum;
+namespace salad_op = rgw::salad::operation;
+namespace salad_integration = rgw::salad::integration;
+namespace salad_attachment = rgw::salad::attachment;
+namespace salad_data = rgw::salad::data;
+namespace salad_api = rgw::salad;
+
+namespace salad_bridge = rgw::salad::plumbing::rgw_bridge;
+
+namespace {
+
+#ifdef WITH_RADOSGW_RADOS
+using salad_integration::multipart_route_features_for;
+using salad_integration::object_copy_route_features_for;
+using salad_integration::object_write_route_features_for;
+using salad_integration::uses_vault_managed_bucket_key;
+
+RGWBucketInfo& rados_bucket_for(req_state& state) noexcept
+{
+  return state.salad_native_bucket
+    ? *state.salad_native_bucket
+    : state.bucket->get_info();
+}
+
+auto rados_multipart_target_for(
+  req_state& state,
+  const std::string& upload_id) noexcept
+  -> salad_integration::rados_multipart_target
+{
+  return {
+    .bucket = rados_bucket_for(state),
+    .object = state.object_key,
+    .upload_id = upload_id
+  };
+}
+
+int read_rados_owner_quota(const DoutPrefixProvider& dpp, RGWRados& rados,
+  const rgw_owner& owner, RGWQuota& quotas, const optional_yield y)
+{
+  return std::visit(fu2::overload(
+    [&](const rgw_user& uid) {
+      RGWUserInfo info;
+      const auto ret = rados.ctl.user->get_info_by_uid(&dpp, uid, &info, y);
+      if (0 <= ret) {
+        quotas = info.quota;
+      }
+
+      return ret;
+    },
+    [&](const rgw_account_id& id) {
+      RGWAccountInfo info;
+      std::map<std::string, bufferlist> attrs;
+      RGWObjVersionTracker version;
+      ceph::real_time mtime;
+      const auto ret = rgwrados::account::read(&dpp, y, *rados.svc.sysobj,
+        rados.svc.zone->get_zone_params(), id, info, attrs, mtime, version);
+      if (0 <= ret) {
+        quotas = {info.quota, info.bucket_quota};
+      }
+
+      return ret;
+    }), owner);
+}
+
+#endif
+
+int check_object_write_quota(
+  DoutPrefixProvider& dpp,
+  req_state& state,
+  RGWQuota& quota,
+  const std::uint64_t size,
+  const optional_yield y,
+  const bool native_target = false)
+{
+#ifdef WITH_RADOSGW_RADOS
+  if ((native_target || state.salad_native_bucket) && state.penv.salad_rados) {
+    return salad_integration::check_rados_object_write_quota(
+      dpp, state.penv.salad_rados->get(), rados_bucket_for(state),
+      quota, size, y);
+  }
+#endif
+
+  return state.bucket->check_quota(&dpp, quota, size, y);
+}
+
+} // namespace
 
 #define dout_context g_ceph_context
 #define dout_subsys ceph_subsys_rgw
@@ -310,89 +457,91 @@ done:
   return r;
 }
 
-static int decode_policy(const DoutPrefixProvider *dpp,
-                         CephContext *cct,
-                         bufferlist& bl,
-                         RGWAccessControlPolicy& policy)
-{
-  auto iter = bl.cbegin();
-  try {
-    policy.decode(iter);
-  } catch (buffer::error& err) {
-    ldpp_dout(dpp, 0) << "ERROR: could not decode policy, caught buffer::error" << dendl;
-    return -EIO;
-  }
-  if (cct->_conf->subsys.should_gather<ceph_subsys_rgw, 15>()) {
-    ldpp_dout(dpp, 15) << __func__ << " Read AccessControlPolicy";
-    rgw::s3::write_policy_xml(policy, *_dout);
-    *_dout << dendl;
-  }
-  return 0;
-}
-
 
 static int get_user_policy_from_attr(const DoutPrefixProvider *dpp,
-                                     CephContext * const cct,
-				     map<string, bufferlist>& attrs,
+				     const map<string, bufferlist>& attrs,
 				     RGWAccessControlPolicy& policy    /* out */)
 {
   auto i = attrs.find(RGW_ATTR_ACL);
   if (i == attrs.end()) {
     return -ENOENT;
   }
-  return decode_policy(dpp, cct, i->second, policy);
+  return salad::rgw::decode_acl(*dpp, i->second, policy);
 }
 
-/**
- * Get the AccessControlPolicy for an object off of disk.
- * policy: must point to a valid RGWACL, and will be filled upon return.
- * bucket: name of the bucket containing the object.
- * object: name of the object to get the ACL for.
- * Returns: 0 on success, -ERR# otherwise.
- */
-int rgw_op_get_bucket_policy_from_attr(const DoutPrefixProvider *dpp, 
-                                       CephContext *cct,
-				       rgw::sal::Driver* driver,
-				       const rgw_owner& bucket_owner,
-				       map<string, bufferlist>& bucket_attrs,
-				       RGWAccessControlPolicy& policy,
-				       optional_yield y)
+static auto evaluate_object_conditions(
+  const salad_op::object_conditions_view& conditions,
+  const rgw::sal::Attrs& attrs, const ceph::real_time mtime)
+  -> salad_op::object_condition_outcome
 {
-  map<string, bufferlist>::iterator aiter = bucket_attrs.find(RGW_ATTR_ACL);
-
-  if (aiter != bucket_attrs.end()) {
-    int ret = decode_policy(dpp, cct, aiter->second, policy);
-    if (ret < 0)
-      return ret;
-  } else {
-    ldpp_dout(dpp, 0) << "WARNING: couldn't find acl header for bucket, generating default" << dendl;
-    policy.create_default(bucket_owner, "");
+  std::optional<std::string> etag;
+  if (conditions.if_match || conditions.if_none_match) {
+    if (const auto found = attrs.find(RGW_ATTR_ETAG); found != attrs.end()) {
+      etag.emplace(found->second.to_str());
+    }
   }
-  return 0;
+  return salad_op::evaluate_object_conditions(conditions, {
+    .last_modified = std::chrono::sys_time {
+      std::chrono::duration_cast<std::chrono::nanoseconds>(mtime.time_since_epoch())
+    },
+    .etag = etag ? std::optional {std::string_view {*etag}} : std::nullopt
+  });
 }
 
-static int get_obj_policy_from_attr(const DoutPrefixProvider *dpp, 
-                                    CephContext *cct,
-				    rgw::sal::Driver* driver,
+static int read_copy_source_conditions(
+  const RGWEnv& env, salad_op::object_conditions_view& conditions)
+{
+  if (const auto match = env.get("HTTP_X_AMZ_COPY_SOURCE_IF_MATCH")) {
+    conditions.if_match = match;
+  }
+  if (const auto match = env.get("HTTP_X_AMZ_COPY_SOURCE_IF_NONE_MATCH")) {
+    conditions.if_none_match = match;
+  }
+  const auto read_time = [&env](const char *header, auto& result) {
+    if (const auto field = env.get(header)) {
+      ceph::real_time time;
+      if (parse_time(field, &time) < 0) { return -EINVAL; }
+      result = std::chrono::sys_time {
+        std::chrono::duration_cast<std::chrono::nanoseconds>(time.time_since_epoch())
+      };
+    }
+    return 0;
+  };
+  if (const auto ret = read_time("HTTP_X_AMZ_COPY_SOURCE_IF_MODIFIED_SINCE",
+                                  conditions.if_modified_since); ret < 0) {
+    return ret;
+  }
+  return read_time("HTTP_X_AMZ_COPY_SOURCE_IF_UNMODIFIED_SINCE", conditions.if_unmodified_since);
+}
+
+static int get_obj_policy_from_attr(const DoutPrefixProvider *dpp,
 				    const ACLOwner& bucket_owner,
 				    RGWAccessControlPolicy& policy,
                                     string *storage_class,
 				    rgw::sal::Object* obj,
-                                    optional_yield y)
+                                    optional_yield y, const bool copy_source = false)
 {
   bufferlist bl;
   int ret = 0;
 
+  ceph::real_time mtime;
+  rgw_obj selected;
   std::unique_ptr<rgw::sal::Object::ReadOp> rop = obj->get_read_op();
 
+  rop->params.lastmod = &mtime;
+  if (copy_source) { rop->params.target_obj = &selected; }
   ret = rop->prepare(y, dpp);
   if (ret < 0) {
     return ret;
   }
+  obj->set_mtime(mtime);
+  if (copy_source && !selected.key.empty() && selected.key.instance != obj->get_instance()) {
+    obj->set_instance(selected.key.instance);
+  }
 
   ret = rop->get_attr(dpp, RGW_ATTR_ACL, bl, y);
   if (ret >= 0) {
-    ret = decode_policy(dpp, cct, bl, policy);
+    ret = salad::rgw::decode_acl(*dpp, bl, policy);
     if (ret < 0)
       return ret;
   } else if (ret == -ENODATA) {
@@ -415,34 +564,23 @@ static int get_obj_policy_from_attr(const DoutPrefixProvider *dpp,
   return ret;
 }
 
-static PublicAccessBlockConfiguration
-get_public_access_conf_from_attr(const map<string, bufferlist>& attrs)
-{
-  PublicAccessBlockConfiguration configuration;
-  if (auto aiter = attrs.find(RGW_ATTR_PUBLIC_ACCESS);
-      aiter != attrs.end()) {
-    bufferlist::const_iterator iter{&aiter->second};
-    try {
-      configuration.decode(iter);
-    } catch (const buffer::error&) {
-      // reset to default
-      configuration = PublicAccessBlockConfiguration{};
-    }
-  }
-  return configuration;
-}
-
 static int read_public_access_conf(const DoutPrefixProvider *dpp,
                                    optional_yield y, rgw::sal::Driver* driver,
                                    const rgw_owner& bucket_owner,
                                    const std::map<std::string, bufferlist>& bucket_attrs,
-                                   PublicAccessBlockConfiguration& config)
+                                   PublicAccessBlockConfiguration& config,
+                                   const std::map<std::string, bufferlist>* observed_attrs = nullptr)
 {
-  auto bucket_config = get_public_access_conf_from_attr(bucket_attrs);
+  auto bucket_config = salad::rgw::read_public_access(bucket_attrs);
 
   const auto* account_id = std::get_if<rgw_account_id>(&bucket_owner);
   if (!account_id) {
     config = std::move(bucket_config);
+    return 0;
+  }
+
+  if (observed_attrs) {
+    config = config_union(bucket_config, salad::rgw::read_public_access(*observed_attrs));
     return 0;
   }
 
@@ -458,19 +596,17 @@ static int read_public_access_conf(const DoutPrefixProvider *dpp,
     return r;
   }
 
-  auto account_config = get_public_access_conf_from_attr(account_attrs);
+  auto account_config = salad::rgw::read_public_access(account_attrs);
   config = config_union(bucket_config, account_config);
   return 0;
 }
 
-static int read_bucket_policy(const DoutPrefixProvider *dpp, 
-                              rgw::sal::Driver* driver,
+static int read_bucket_policy(const DoutPrefixProvider *dpp,
                               req_state *s,
-                              RGWBucketInfo& bucket_info,
-                              map<string, bufferlist>& bucket_attrs,
+                              const RGWBucketInfo& bucket_info,
+                              const map<string, bufferlist>& bucket_attrs,
                               RGWAccessControlPolicy& policy,
-                              rgw_bucket& bucket,
-			      optional_yield y)
+                              const rgw_bucket& bucket)
 {
   if (!s->auth.identity->is_admin() && bucket_info.bucket_suspended()) {
     ldpp_dout(dpp, 0) << "NOTICE: bucket " << bucket_info.bucket.name
@@ -482,13 +618,7 @@ static int read_bucket_policy(const DoutPrefixProvider *dpp,
     return 0;
   }
 
-  int ret = rgw_op_get_bucket_policy_from_attr(dpp, s->cct, driver, bucket_info.owner,
-                                               bucket_attrs, policy, y);
-  if (ret == -ENOENT) {
-    ret = -ERR_NO_SUCH_BUCKET;
-  }
-
-  return ret;
+  return salad::rgw::read_acl(*dpp, bucket_attrs, bucket_info.owner, policy);
 }
 
 static int read_obj_policy(const DoutPrefixProvider *dpp, 
@@ -527,36 +657,57 @@ static int read_obj_policy(const DoutPrefixProvider *dpp,
   }
   policy = get_iam_policy_from_attr(s->cct, bucket_attrs, s->bucket_tenant);
 
-  int ret = get_obj_policy_from_attr(dpp, s->cct, driver, s->bucket_owner,
-				     acl, storage_class, object, s->yield);
+  int ret = get_obj_policy_from_attr(
+    dpp, copy_src ? ACLOwner {bucket_info.owner, {}} : s->bucket_owner,
+    acl, storage_class, object, s->yield, copy_src);
   if (ret == -ENOENT) {
-    // the object doesn't exist, but we can't expose that information to clients
-    // that don't have permission to list the bucket and learn that for
-    // themselves. in that case, return -EACCES instead
-    RGWAccessControlPolicy bucket_policy;
-    ret = rgw_op_get_bucket_policy_from_attr(dpp, s->cct, driver, bucket_info.owner,
-                                             bucket_attrs, bucket_policy, y);
-    if (ret < 0) {
-      return ret;
-    }
-
-    if (s->auth.identity->is_admin()) {
-      return -ENOENT;
-    }
-
-    s->env.emplace("s3:prefix", object->get_name());
-
-    if (verify_bucket_permission(dpp, s, bucket->get_key(), s->user_acl,
-                                 bucket_policy, policy, s->iam_identity_policies,
-                                 s->session_policies, rgw::IAM::s3ListBucket)) {
-      return -ENOENT;
-    } else {
-      return -EACCES;
-    }
+    return salad::rgw::missing_object_result(
+      *dpp, *s, bucket_info, bucket_attrs, policy, object->get_name());
+  }
+  if (ret >= 0 && copy_src) {
+    s->resolved_source_object = rgw_resolved_object {
+      .key = object->get_key(),
+      .size = object->get_size(),
+      .mtime = object->get_mtime()
+    };
   }
 
   return ret;
 }
+
+#ifdef WITH_RADOSGW_RADOS
+static int read_obj_policy(
+  const DoutPrefixProvider *dpp, rgw::sal::Driver *driver, req_state *s,
+  salad_integration::rados_object_copy_source& source,
+  const std::string& requested_key, RGWAccessControlPolicy& acl,
+  boost::optional<Policy>& policy, const optional_yield y)
+{
+  auto& resources = source.resources();
+  auto& bucket = resources.bucket;
+  if (!s->auth.identity->is_admin() && bucket.bucket_suspended()) {
+    return -ERR_BUCKET_SUSPENDED;
+  }
+  policy = get_iam_policy_from_attr(s->cct, resources.bucket_attrs, s->bucket_tenant);
+  auto ret = source.observe(*dpp, y);
+  if (-ENOENT == ret) {
+    return salad::rgw::missing_object_result(
+      *dpp, *s, bucket, resources.bucket_attrs, policy, requested_key);
+  }
+  if (ret < 0) {
+    return ret;
+  }
+  const auto selected = source.observation();
+  ret = salad::rgw::read_acl(*dpp, selected.attrs, bucket.owner, acl);
+  if (ret >= 0) {
+    s->resolved_source_object = rgw_resolved_object {
+      .key = selected.object.key,
+      .size = selected.size,
+      .mtime = selected.mtime
+    };
+  }
+  return ret;
+}
+#endif
 
 // try to read swift account acls from the owning user
 static int get_swift_owner_account_acl(const DoutPrefixProvider* dpp,
@@ -577,7 +728,7 @@ static int get_swift_owner_account_acl(const DoutPrefixProvider* dpp,
   std::unique_ptr<rgw::sal::User> user = driver->get_user(*uid);
   int ret = user->read_attrs(dpp, y);
   if (!ret) {
-    ret = get_user_policy_from_attr(dpp, dpp->get_cct(),
+    ret = get_user_policy_from_attr(dpp,
                                     user->get_attrs(), policy);
   }
   if (-ENOENT == ret) {
@@ -594,14 +745,17 @@ static int get_swift_owner_account_acl(const DoutPrefixProvider* dpp,
   return ret;
 }
 
+
 /**
  * Get the AccessControlPolicy for an user, bucket or object off of disk.
  * s: The req_state to draw information from.
  * only_bucket: If true, reads the user and bucket ACLs rather than the object ACL.
  * Returns: 0 on success, -ERR# otherwise.
  */
-int rgw_build_bucket_policies(const DoutPrefixProvider *dpp, rgw::sal::Driver* driver, req_state* s, optional_yield y)
+int rgw_build_bucket_policies(RGWOp& op, rgw::sal::Driver *driver,
+                              req_state *s, optional_yield y)
 {
+  const auto *const dpp = &op;
   int ret = 0;
 
   string bi = s->info.args.get(RGW_SYS_PARAM_PREFIX "bucket-instance");
@@ -617,12 +771,32 @@ int rgw_build_bucket_policies(const DoutPrefixProvider *dpp, rgw::sal::Driver* d
 
   /* check if copy source is within the current domain */
   if (!s->src_bucket_name.empty()) {
-    std::unique_ptr<rgw::sal::Bucket> src_bucket;
-    ret = driver->load_bucket(dpp, rgw_bucket(s->src_tenant_name,
-                                              s->src_bucket_name),
-                              &src_bucket, y);
-    if (ret == 0) {
-      s->local_source = zonegroup.equals(src_bucket->get_info().zonegroup);
+#ifdef WITH_RADOSGW_RADOS
+    if (auto *copy = dynamic_cast<RGWCopyObj*>(&op);
+        copy && s->penv.salad_rados && "s3" == s->dialect &&
+        salad_api::route_enabled(op, salad_api::request_route::copy_object)) {
+      auto resolved = salad_integration::resolve_rados_request_resources(
+        op, s->penv.salad_rados->get(),
+        rgw_bucket(s->src_tenant_name, s->src_bucket_name), y);
+      ret = resolved ? 0 : resolved.error();
+      if (resolved) {
+        s->local_source = zonegroup.equals(resolved->bucket.zonegroup);
+        copy->retain_native_source(
+          s->penv.salad_rados->get(), std::move(*resolved));
+      }
+    } else
+#endif
+    {
+      std::unique_ptr<rgw::sal::Bucket> src_bucket;
+      ret = driver->load_bucket(dpp, rgw_bucket(s->src_tenant_name,
+                                                s->src_bucket_name),
+                                &src_bucket, y);
+      if (ret == 0) {
+        s->local_source = zonegroup.equals(src_bucket->get_info().zonegroup);
+        if (auto* copy = dynamic_cast<RGWCopyObj*>(&op)) {
+          copy->retain_source_bucket(std::move(src_bucket));
+        }
+      }
     }
   }
 
@@ -632,11 +806,37 @@ int rgw_build_bucket_policies(const DoutPrefixProvider *dpp, rgw::sal::Driver* d
   if (!s->bucket_name.empty()) {
     s->bucket_exists = true;
 
-    /* This is the only place that s->bucket is created.  It should never be
+    const auto requested = rgw_bucket {
+      s->bucket_tenant,
+      s->bucket_name,
+      s->bucket_instance_id
+    };
+
+#ifdef WITH_RADOSGW_RADOS
+    // Native request resources feed SALAD operations and hydrate compatibility
+    // handles for the untouched outer request machinery from the same read:
+    if (const auto bound =
+          salad_integration::bind_rados_request_resources(
+            op, *driver, *s, requested, y);
+        !bound) {
+      ret = bound.error();
+    }
+
+#endif
+
+    /* This is the only place that s->bucket is created. It should never be
      * overwritten. */
-    ret = driver->load_bucket(dpp, rgw_bucket(s->bucket_tenant, s->bucket_name,
-                                              s->bucket_instance_id),
-                              &s->bucket, y);
+    if (!s->get_bucket_info() && 0 == ret) {
+      ret = driver->load_bucket(
+        dpp, requested, &s->bucket, y);
+    }
+
+#ifdef WITH_RADOSGW_RADOS
+    if (RGW_OP_COPY_OBJ == op.get_type() && s->bucket) {
+      salad_integration::bind_compatibility_object(*driver, *s);
+    }
+#endif
+
     if (ret < 0) {
       if (ret != -ENOENT) {
 	string bucket_log;
@@ -652,15 +852,20 @@ int rgw_build_bucket_policies(const DoutPrefixProvider *dpp, rgw::sal::Driver* d
       }
       return -ERR_NO_SUCH_BUCKET;
     }
-    if (!rgw::sal::Object::empty(s->object.get())) {
+    if (s->bucket && !rgw::sal::Object::empty(s->object.get())) {
       s->object->set_bucket(s->bucket.get());
     }
-    
-    s->bucket_mtime = s->bucket->get_modification_time();
-    s->bucket_attrs = s->bucket->get_attrs();
-    ret = read_bucket_policy(dpp, driver, s, s->bucket->get_info(),
-			     s->bucket->get_attrs(),
-			     s->bucket_acl, s->bucket->get_key(), y);
+
+    auto& bucket_info = *s->get_bucket_info();
+
+    if (s->bucket) {
+      s->bucket_mtime = s->bucket->get_modification_time();
+      s->bucket_attrs = s->bucket->get_attrs();
+    }
+
+    ret = read_bucket_policy(dpp, s, bucket_info,
+			     s->bucket_attrs,
+			     s->bucket_acl, bucket_info.bucket);
     if (ret < 0) {
       ldpp_dout(dpp, 0) << "failed to read bucket policy, err: "
           << cpp_strerror(ret) << dendl;
@@ -670,7 +875,7 @@ int rgw_build_bucket_policies(const DoutPrefixProvider *dpp, rgw::sal::Driver* d
     s->bucket_owner = s->bucket_acl.get_owner();
     acct_acl_user = &s->bucket_owner;
 
-    const std::string& bucket_zonegroup_id = s->bucket->get_info().zonegroup;
+    const std::string& bucket_zonegroup_id = bucket_info.zonegroup;
 
     /* the zonegroup that holds the bucket, which is where any redirect has to
      * point. using the local zonegroup here would send the client back to the
@@ -707,17 +912,22 @@ int rgw_build_bucket_policies(const DoutPrefixProvider *dpp, rgw::sal::Driver* d
 
     /* init dest placement */
     s->dest_placement.storage_class = s->info.storage_class;
-    s->dest_placement.inherit_from(s->bucket->get_placement_rule());
+    s->dest_placement.inherit_from(bucket_info.placement_rule);
 
     if (!driver->valid_placement(s->dest_placement)) {
       ldpp_dout(dpp, 0) << "NOTICE: invalid dest placement: " << s->dest_placement.to_str() << dendl;
       return -EINVAL;
     }
 
+    const std::map<std::string, bufferlist>* account_attrs = nullptr;
+    if (const auto* account_id = std::get_if<rgw_account_id>(&bucket_info.owner);
+        account_id && s->user && s->user->get_info().account_id == *account_id) {
+      account_attrs = s->salad_account_attrs;
+    }
     ret = read_public_access_conf(dpp, y, driver,
-                                  s->bucket->get_owner(),
-                                  s->bucket->get_attrs(),
-                                  s->public_access_block);
+                                  bucket_info.owner,
+                                  s->bucket_attrs,
+                                  s->public_access_block, account_attrs);
     if (ret < 0) {
       return ret;
     }
@@ -787,12 +997,13 @@ int rgw_build_object_policies(const DoutPrefixProvider *dpp, rgw::sal::Driver* d
                          s->object.get(), y);
 }
 
-static int rgw_iam_remove_objtags(const DoutPrefixProvider *dpp, req_state* s, rgw::sal::Object* object, bool has_existing_obj_tag, bool has_resource_tag) {
-  object->set_atomic(true);
-  int op_ret = object->get_obj_attrs(s->yield, dpp);
-  if (op_ret < 0)
-    return op_ret;
-  rgw::sal::Attrs attrs = object->get_attrs();
+static int rgw_iam_remove_objtags(req_state *s,
+                                  const rgw::sal::Attrs& attrs,
+                                  const bool has_existing_obj_tag,
+                                  const bool has_resource_tag) {
+  if (!has_existing_obj_tag && !has_resource_tag) {
+    return 0;
+  }
   auto tags = attrs.find(RGW_ATTR_TAGS);
   if (tags != attrs.end()) {
     RGWObjTags tagset;
@@ -837,6 +1048,19 @@ static int rgw_iam_remove_objtags(const DoutPrefixProvider *dpp, req_state* s, r
   return 0;
 }
 
+static int rgw_iam_remove_objtags(const DoutPrefixProvider *dpp, req_state* s, rgw::sal::Object* object, bool has_existing_obj_tag, bool has_resource_tag) {
+  if (!has_existing_obj_tag && !has_resource_tag) {
+    return 0;
+  }
+  object->set_atomic(true);
+  if (const int ret = object->get_obj_attrs(s->yield, dpp); ret < 0) {
+    return ret;
+  }
+
+  return rgw_iam_remove_objtags(
+    s, object->get_attrs(), has_existing_obj_tag, has_resource_tag);
+}
+
 void rgw_add_to_iam_environment(rgw::IAM::Environment& e, std::string_view key, std::string_view val){
   // This variant just adds non empty key pairs to IAM env., values can be empty
   // in certain cases like tagging
@@ -844,36 +1068,8 @@ void rgw_add_to_iam_environment(rgw::IAM::Environment& e, std::string_view key, 
     e.emplace(key,val);
 }
 
-static int rgw_iam_add_tags_from_bl(req_state* s, bufferlist& bl, bool has_existing_obj_tag=false, bool has_resource_tag=false){
-  RGWObjTags& tagset = s->tagset;
-  try {
-    auto bliter = bl.cbegin();
-    tagset.decode(bliter);
-  } catch (buffer::error& err) {
-    ldpp_dout(s, 0) << "ERROR: caught buffer::error, couldn't decode TagSet" << dendl;
-    return -EIO;
-  }
-
-  for (const auto& tag: tagset.get_tags()){
-    if (has_existing_obj_tag)
-      rgw_add_to_iam_environment(s->env, "s3:ExistingObjectTag/" + tag.first, tag.second);
-    if (has_resource_tag)
-      rgw_add_to_iam_environment(s->env, "s3:ResourceTag/" + tag.first, tag.second);
-  }
-  return 0;
-}
-
 static int rgw_iam_add_objtags(const DoutPrefixProvider *dpp, req_state* s, rgw::sal::Object* object, bool has_existing_obj_tag, bool has_resource_tag) {
-  object->set_atomic(true);
-  int op_ret = object->get_obj_attrs(s->yield, dpp);
-  if (op_ret < 0)
-    return op_ret;
-  rgw::sal::Attrs attrs = object->get_attrs();
-  auto tags = attrs.find(RGW_ATTR_TAGS);
-  if (tags != attrs.end()){
-    return rgw_iam_add_tags_from_bl(s, tags->second, has_existing_obj_tag, has_resource_tag);
-  }
-  return 0;
+  return salad::rgw::add_iam_tags(*dpp, *s, *object, has_existing_obj_tag, has_resource_tag);
 }
 
 static int rgw_iam_add_objtags(const DoutPrefixProvider *dpp, req_state* s, bool has_existing_obj_tag, bool has_resource_tag) {
@@ -883,17 +1079,8 @@ static int rgw_iam_add_objtags(const DoutPrefixProvider *dpp, req_state* s, bool
   return 0;
 }
 
-static int rgw_iam_add_buckettags(const DoutPrefixProvider *dpp, req_state* s, rgw::sal::Bucket* bucket) {
-  rgw::sal::Attrs attrs = bucket->get_attrs();
-  auto tags = attrs.find(RGW_ATTR_TAGS);
-  if (tags != attrs.end()) {
-    return rgw_iam_add_tags_from_bl(s, tags->second, false, true);
-  }
-  return 0;
-}
-
-int rgw_iam_add_buckettags(const DoutPrefixProvider *dpp, req_state* s) {
-  return rgw_iam_add_buckettags(dpp, s, s->bucket.get());
+int rgw_iam_add_buckettags(const DoutPrefixProvider *, req_state *s) {
+  return salad::rgw::add_iam_tags(*s, s->tagset, s->env, s->bucket_attrs, false, true);
 }
 
 static void rgw_iam_add_crypt_attrs(rgw::IAM::Environment& e,
@@ -918,76 +1105,38 @@ static void rgw_iam_add_crypt_attrs(rgw::IAM::Environment& e,
   }
 }
 
-static std::tuple<bool, bool> rgw_check_policy_condition(const DoutPrefixProvider *dpp,
-                                                          boost::optional<rgw::IAM::Policy> iam_policy,
-                                                          boost::optional<vector<rgw::IAM::Policy>> identity_policies,
-                                                          boost::optional<vector<rgw::IAM::Policy>> session_policies,
-                                                          bool check_obj_exist_tag=true) {
-  bool has_existing_obj_tag = false, has_resource_tag = false;
-  bool iam_policy_s3_exist_tag = false, iam_policy_s3_resource_tag = false;
-  if (iam_policy) {
-    if (check_obj_exist_tag) {
-      iam_policy_s3_exist_tag = iam_policy->has_partial_conditional(S3_EXISTING_OBJTAG);
-    }
-    iam_policy_s3_resource_tag = iam_policy->has_partial_conditional(S3_RESOURCE_TAG) || iam_policy->has_partial_conditional_value(S3_RUNTIME_RESOURCE_VAL);
-  }
-
-  bool identity_policy_s3_exist_tag = false, identity_policy_s3_resource_tag = false;
-  if (identity_policies) {
-    for (auto& identity_policy : identity_policies.get()) {
-      if (check_obj_exist_tag) {
-        if (identity_policy.has_partial_conditional(S3_EXISTING_OBJTAG))
-          identity_policy_s3_exist_tag = true;
-      }
-      if (identity_policy.has_partial_conditional(S3_RESOURCE_TAG) || identity_policy.has_partial_conditional_value(S3_RUNTIME_RESOURCE_VAL))
-        identity_policy_s3_resource_tag = true;
-      if (identity_policy_s3_exist_tag && identity_policy_s3_resource_tag) // check all policies till both are set to true
-        break;
-    }
-  }
-
-  bool session_policy_s3_exist_tag = false, session_policy_s3_resource_flag = false;
-  if (session_policies) {
-    for (auto& session_policy : session_policies.get()) {
-      if (check_obj_exist_tag) {
-        if (session_policy.has_partial_conditional(S3_EXISTING_OBJTAG))
-          session_policy_s3_exist_tag = true;
-      }
-      if (session_policy.has_partial_conditional(S3_RESOURCE_TAG) || session_policy.has_partial_conditional_value(S3_RUNTIME_RESOURCE_VAL))
-        session_policy_s3_resource_flag = true;
-      if (session_policy_s3_exist_tag && session_policy_s3_resource_flag)
-        break;
-    }
-  }
-
-  has_existing_obj_tag = iam_policy_s3_exist_tag || identity_policy_s3_exist_tag || session_policy_s3_exist_tag;
-  has_resource_tag = iam_policy_s3_resource_tag || identity_policy_s3_resource_tag || session_policy_s3_resource_flag;
-  return make_tuple(has_existing_obj_tag, has_resource_tag);
-}
-
-std::tuple<bool, bool> rgw_check_policy_condition(const DoutPrefixProvider *dpp, req_state* s, bool check_obj_exist_tag) {
-  return rgw_check_policy_condition(dpp, s->iam_policy, s->iam_identity_policies, s->session_policies, check_obj_exist_tag);
-}
-
-static void rgw_add_grant_to_iam_environment(rgw::IAM::Environment& e, req_state *s){
-
-  using header_pair_t = std::pair <const char*, const char*>;
-  static const std::initializer_list <header_pair_t> acl_header_conditionals {
-    {"HTTP_X_AMZ_GRANT_READ", "s3:x-amz-grant-read"},
-    {"HTTP_X_AMZ_GRANT_WRITE", "s3:x-amz-grant-write"},
-    {"HTTP_X_AMZ_GRANT_READ_ACP", "s3:x-amz-grant-read-acp"},
-    {"HTTP_X_AMZ_GRANT_WRITE_ACP", "s3:x-amz-grant-write-acp"},
-    {"HTTP_X_AMZ_GRANT_FULL_CONTROL", "s3:x-amz-grant-full-control"}
+std::tuple<bool, bool> rgw_check_policy_condition(
+  const boost::optional<rgw::IAM::Policy>& iam_policy,
+  std::span<const rgw::IAM::Policy> identity_policies,
+  std::span<const rgw::IAM::Policy> session_policies,
+  const bool check_obj_exist_tag)
+{
+  bool has_existing_obj_tag = false;
+  bool has_resource_tag = false;
+  const auto inspect = [&](const rgw::IAM::Policy& policy) {
+    has_existing_obj_tag = has_existing_obj_tag ||
+      (check_obj_exist_tag && policy.has_partial_conditional(S3_EXISTING_OBJTAG));
+    has_resource_tag = has_resource_tag || policy.has_partial_conditional(S3_RESOURCE_TAG) ||
+      policy.has_partial_conditional_value(S3_RUNTIME_RESOURCE_VAL);
+    return (!check_obj_exist_tag || has_existing_obj_tag) && has_resource_tag;
   };
 
-  if (s->has_acl_header){
-    for (const auto& c: acl_header_conditionals){
-      auto hdr = s->info.env->get(c.first);
-      if(hdr) {
-        e.emplace(c.second, hdr);
-      }
+  if (iam_policy) {
+    inspect(*iam_policy);
+  }
+  for (const auto policies : {identity_policies, session_policies}) {
+    for (const auto& policy : policies) {
+      if (inspect(policy)) { break; }
     }
   }
+  return {has_existing_obj_tag, has_resource_tag};
+}
+
+std::tuple<bool, bool> rgw_check_policy_condition(
+  const DoutPrefixProvider *, req_state *s, const bool check_obj_exist_tag)
+{
+  return rgw_check_policy_condition(
+    s->iam_policy, s->iam_identity_policies, s->session_policies, check_obj_exist_tag);
 }
 
 void rgw_build_iam_environment(req_state* s)
@@ -1149,7 +1298,7 @@ static int wait_for_restore_completion(req_state* s, const DoutPrefixProvider *d
         return result < 0 ? result : -EIO;
       }
       ldpp_dout(dpp, 10) << "Restore completed successfully in " << elapsed_ms() << "ms (notified)" << dendl;
-      return static_cast<int>(rgw::sal::RGWRestoreStatus::CloudRestored);
+      return static_cast<int>(rgw::restore::RGWRestoreStatus::CloudRestored);
     }
 
     // No notification - poll RADOS to check status (for cross-instance restores)
@@ -1166,15 +1315,15 @@ static int wait_for_restore_completion(req_state* s, const DoutPrefixProvider *d
     const rgw::sal::Attrs& attrs = s->object->get_attrs();
     auto attr_iter = attrs.find(RGW_ATTR_RESTORE_STATUS);
     if (attr_iter != attrs.end()) {
-      rgw::sal::RGWRestoreStatus restore_status;
+      rgw::restore::RGWRestoreStatus restore_status;
       auto iter = attr_iter->second.cbegin();
       decode(restore_status, iter);
 
-      if (restore_status == rgw::sal::RGWRestoreStatus::CloudRestored) {
+      if (restore_status == rgw::restore::RGWRestoreStatus::CloudRestored) {
         ldpp_dout(dpp, 10) << "Restore completed successfully in " << elapsed_ms() << "ms (polled)" << dendl;
-        return static_cast<int>(rgw::sal::RGWRestoreStatus::CloudRestored);
+        return static_cast<int>(rgw::restore::RGWRestoreStatus::CloudRestored);
       }
-      if (restore_status == rgw::sal::RGWRestoreStatus::RestoreFailed) {
+      if (restore_status == rgw::restore::RGWRestoreStatus::RestoreFailed) {
         ldpp_dout(dpp, 0) << "Restore failed after " << elapsed_ms() << "ms (polled)" << dendl;
         s->err.message = "restore operation failed";
         return -EIO;
@@ -1196,9 +1345,12 @@ int handle_cloudtier_obj(req_state* s, const DoutPrefixProvider *dpp, rgw::sal::
                          rgw::sal::Attrs& attrs, bool sync_cloudtiered, std::optional<uint64_t> days,
                          bool read_through, optional_yield y)
 {
+  namespace restore = rgw::restore;
+  namespace sal = rgw::sal;
+
   int op_ret = 0;
   ldpp_dout(dpp, 20) << "reached handle cloud tier " << dendl;
-  rgw::restore::Restore* restore_handle = driver ? driver->get_rgwrestore() : nullptr;
+  restore::Restore *restore_handle = driver ? driver->get_rgwrestore() : nullptr;
   auto waiter_registry = restore_handle ? restore_handle->get_waiter_registry() : nullptr;
   auto attr_iter = attrs.find(RGW_ATTR_MANIFEST);
   if (attr_iter == attrs.end()) {
@@ -1234,7 +1386,7 @@ int handle_cloudtier_obj(req_state* s, const DoutPrefixProvider *dpp, rgw::sal::
       return op_ret;
     }
     attr_iter = attrs.find(RGW_ATTR_RESTORE_STATUS);
-    rgw::sal::RGWRestoreStatus restore_status = rgw::sal::RGWRestoreStatus::None;
+    rgw::restore::RGWRestoreStatus restore_status = rgw::restore::RGWRestoreStatus::None;
     if (attr_iter != attrs.end()) {
       bufferlist bl = attr_iter->second;
       auto iter = bl.cbegin();
@@ -1252,7 +1404,7 @@ int handle_cloudtier_obj(req_state* s, const DoutPrefixProvider *dpp, rgw::sal::
       s->object->set_instance("");
     }
 
-    if (restore_status == rgw::sal::RGWRestoreStatus::RestoreAlreadyInProgress) {
+    if (restore_status == rgw::restore::RGWRestoreStatus::RestoreAlreadyInProgress) {
       if (read_through) {
         // For glacier tier, fail immediately as restores can take hours/days
         int64_t timeout_ms = (tier_config.tier_placement.tier_type == "cloud-s3-glacier")
@@ -1260,13 +1412,13 @@ int handle_cloudtier_obj(req_state* s, const DoutPrefixProvider *dpp, rgw::sal::
         return wait_for_restore_completion(s, dpp, timeout_ms, nullptr, waiter_registry, y);
       } else {
        	// for restore-op, corresponds to RESTORE_ALREADY_IN_PROGRESS
-        return static_cast<int>(rgw::sal::RGWRestoreStatus::RestoreAlreadyInProgress);
+        return static_cast<int>(rgw::restore::RGWRestoreStatus::RestoreAlreadyInProgress);
       } 
-    } else if (restore_status == rgw::sal::RGWRestoreStatus::CloudRestored) {
+    } else if (restore_status == rgw::restore::RGWRestoreStatus::CloudRestored) {
       // corresponds to CLOUD_RESTORED
       if (!read_through) { //update expiry date iff its temp restored copy
-        op_ret = driver->get_rgwrestore()->update_cloud_restore_exp_date(s->bucket.get(),
-                                              		      s->object.get(), days, dpp, y);
+        op_ret = driver->get_rgwrestore()->update_cloud_restore_exp_date(
+          *s->object, days, dpp, y);
 
         if (op_ret < 0) {
 	        ldpp_dout(dpp, 20) << "Updating expiry-date of restored object " << s->object->get_key() << " failed - " << op_ret << dendl;
@@ -1274,31 +1426,20 @@ int handle_cloudtier_obj(req_state* s, const DoutPrefixProvider *dpp, rgw::sal::
           return op_ret;
         }
       }
-      return static_cast<int>(rgw::sal::RGWRestoreStatus::CloudRestored);
+      return static_cast<int>(rgw::restore::RGWRestoreStatus::CloudRestored);
     } else { // first time restore or previous restore failed.
       // Restore the object.
-      std::unique_ptr<rgw::sal::PlacementTier> tier;
-      rgw_placement_rule target_placement;
-      target_placement.inherit_from(s->bucket->get_placement_rule());
-      auto attr_iter = attrs.find(RGW_ATTR_STORAGE_CLASS);
-      if (attr_iter != attrs.end()) {
-        target_placement.storage_class = attr_iter->second.to_str();
-      }
-      op_ret = driver->get_zone()->get_zonegroup().get_placement_tier(target_placement, &tier);
-      if (op_ret < 0) {
-	ldpp_dout(dpp, -1) << "failed to fetch tier placement handle, ret = " << op_ret << dendl;
+      auto resolved_tier = restore::cloud_tier_for(
+        driver->get_zone()->get_zonegroup(), s->bucket->get_placement_rule(), attrs);
+      if (!resolved_tier) {
+        op_ret = resolved_tier.error();
+        if (op_ret == -EINVAL) {
+          s->err.message = "failed to restore object";
+        }
+        ldpp_dout(dpp, -1) << "failed to resolve cloud Restore tier, ret=" << op_ret << dendl;
         return op_ret;
-      } else {
-        ldpp_dout(dpp, 20) << "getting tier placement handle cloud tier for " <<
-                         " storage class " << target_placement.storage_class << dendl;
       }
-
-      if (!tier->is_tier_type_s3()) {
-        ldpp_dout(dpp, -1) << "ERROR: not s3 tier type - " << tier->get_tier_type() <<
-                       " for storage class " << target_placement.storage_class << dendl;
-        s->err.message = "failed to restore object";
-        return -EINVAL;
-      }
+      auto tier = std::move(*resolved_tier);
 
       if (read_through) {
         if (tier->allow_read_through()) {
@@ -1311,8 +1452,8 @@ int handle_cloudtier_obj(req_state* s, const DoutPrefixProvider *dpp, rgw::sal::
       }
 
       // For read-through, register waiter BEFORE initiating restore
-      std::shared_ptr<rgw::restore::RestoreWaiter> waiter;
-      std::unique_ptr<rgw::restore::WaiterGuard> guard;
+      std::shared_ptr<restore::RestoreWaiter> waiter;
+      std::unique_ptr<restore::WaiterGuard> guard;
 
       if (read_through && waiter_registry) {
         // For glacier tier, fail immediately as restores can take hours/days
@@ -1323,7 +1464,7 @@ int handle_cloudtier_obj(req_state* s, const DoutPrefixProvider *dpp, rgw::sal::
             s->bucket->get_key(),
             s->object->get_key()
           );
-          guard = std::make_unique<rgw::restore::WaiterGuard>(
+          guard = std::make_unique<restore::WaiterGuard>(
             waiter_registry,
             waiter
           );
@@ -1370,22 +1511,41 @@ void rgw_bucket_object_pre_exec(req_state *s)
 
 int RGWGetObj::verify_permission(optional_yield y)
 {
-  s->object->set_atomic(true);
+  // S3 parameters are otherwise parsed during execute(), after the IAM action is chosen.
+  get_torrent = s->dialect == "s3" && s->info.args.exists("torrent");
+  const bool native_metadata = has_salad_metadata();
 
-  if (prefetch_data()) {
-    s->object->set_prefetch_data();
+  if (!native_metadata) {
+    s->object->set_atomic(true);
+
+    if (prefetch_data()) {
+      s->object->set_prefetch_data();
+    }
   }
 
-  auto [has_s3_existing_tag, has_s3_resource_tag] = rgw_check_policy_condition(this, s);
-    if (has_s3_existing_tag || has_s3_resource_tag)
-      rgw_iam_add_objtags(this, s, has_s3_existing_tag, has_s3_resource_tag);
+  const auto has_permission = [&](const rgw::IAM::action_t requested_action) {
+    return native_metadata
+      ? verify_object_permission(this, s, s->object_key, requested_action)
+      : verify_object_permission(this, s, requested_action);
+  };
+
+  auto [has_s3_existing_tag, has_s3_resource_tag] =
+    rgw_check_policy_condition(this, s);
+  if (has_s3_existing_tag || has_s3_resource_tag) {
+    std::ignore = native_metadata
+      ? salad::rgw::add_iam_tags(*s, s->tagset, s->env, attrs,
+                                has_s3_existing_tag, has_s3_resource_tag)
+      : rgw_iam_add_objtags(this, s,
+                            has_s3_existing_tag, has_s3_resource_tag);
+  }
 
   // for system requests, assume replication context and validate replication permissions.
   // non-impersonated or standard system requests will be handled in rgw_process_authenticated().
   const bool is_replication_request = s->system_request;
+  const auto& bucket = *s->get_bucket_info();
 
-  if (s->bucket->get_info().obj_lock_enabled()) {
-    get_retention = verify_object_permission(this, s, rgw::IAM::s3GetObjectRetention);
+  if (bucket.obj_lock_enabled()) {
+    get_retention = has_permission(rgw::IAM::s3GetObjectRetention);
     if (is_replication_request && !get_retention) {
       s->err.message = "missing s3:GetObjectRetention permission";
       ldpp_dout(this, 4) << "ERROR: fetching object for replication object=" << s->object << " reason=" << s->err.message << dendl;
@@ -1393,7 +1553,7 @@ int RGWGetObj::verify_permission(optional_yield y)
       return -EACCES;
     }
 
-    get_legal_hold = verify_object_permission(this, s, rgw::IAM::s3GetObjectLegalHold);
+    get_legal_hold = has_permission(rgw::IAM::s3GetObjectLegalHold);
     if (is_replication_request && !get_legal_hold) {
       s->err.message = "missing s3:GetObjectLegalHold permission";
       ldpp_dout(this, 4) << "ERROR: fetching object for replication object=" << s->object << " reason=" << s->err.message << dendl;
@@ -1405,7 +1565,7 @@ int RGWGetObj::verify_permission(optional_yield y)
   if (is_replication_request) {
     // check for s3:GetObject(Version)Acl permission
     action = s->object_key.instance.empty() ? rgw::IAM::s3GetObjectAcl : rgw::IAM::s3GetObjectVersionAcl;
-    if (!verify_object_permission(this, s, action)) {
+    if (!has_permission(action)) {
       s->err.message = fmt::format("missing {} permission", rgw::IAM::action_bit_string(action));
       ldpp_dout(this, 4) << "ERROR: fetching object for replication object=" << s->object << " reason=" << s->err.message << dendl;
 
@@ -1416,7 +1576,7 @@ int RGWGetObj::verify_permission(optional_yield y)
     // for versioned buckets, sync requests include `versionId`; for non-versioned, they don't.
     // so s3:GetObjectForReplication doesn't help to be introduced as it doesn't add any value.
     action = rgw::IAM::s3GetObjectVersionForReplication;
-    if (verify_object_permission(this, s, action)) {
+    if (has_permission(action)) {
       return 0;
     }
 
@@ -1437,7 +1597,7 @@ int RGWGetObj::verify_permission(optional_yield y)
     action = s->object_key.instance.empty() ? rgw::IAM::s3GetObject : rgw::IAM::s3GetObjectVersion;
   }
 
-  if (!verify_object_permission(this, s, action)) {
+  if (!has_permission(action)) {
     s->err.message = fmt::format("missing {} permission", rgw::IAM::action_bit_string(action));
 
     if (is_replication_request) {
@@ -1451,6 +1611,23 @@ int RGWGetObj::verify_permission(optional_yield y)
 }
 
 RGWOp::~RGWOp(){};
+
+void RGWOp::accept_salad_metadata_status(
+  const salad_integration::rgw_object_metadata_status status) noexcept
+{
+  salad_object_metadata_status = status;
+}
+
+bool RGWOp::has_salad_metadata_result() const noexcept
+{
+  return salad_object_metadata_status.has_value();
+}
+
+bool RGWOp::salad_metadata_is_delete_marker() const noexcept
+{
+  return salad_integration::rgw_object_metadata_status::delete_marker ==
+         salad_object_metadata_status;
+}
 
 int RGWOp::verify_op_mask()
 {
@@ -1470,275 +1647,6 @@ int RGWOp::verify_op_mask()
   }
 
   return 0;
-}
-
-int RGWGetObjTags::verify_permission(optional_yield y)
-{
-  auto iam_action = s->object_key.instance.empty() ?
-    rgw::IAM::s3GetObjectTagging:
-    rgw::IAM::s3GetObjectVersionTagging;
-
-  auto [has_s3_existing_tag, has_s3_resource_tag] = rgw_check_policy_condition(this, s);
-  if (has_s3_existing_tag || has_s3_resource_tag)
-    rgw_iam_add_objtags(this, s, has_s3_existing_tag, has_s3_resource_tag);
-  if (!verify_object_permission(this, s,iam_action))
-    return -EACCES;
-
-  return 0;
-}
-
-void RGWGetObjTags::pre_exec()
-{
-  rgw_bucket_object_pre_exec(s);
-}
-
-void RGWGetObjTags::execute(optional_yield y)
-{
-  rgw::sal::Attrs attrs;
-
-  s->object->set_atomic(true);
-
-  op_ret = s->object->get_obj_attrs(y, this);
-
-  if (op_ret == 0){
-    attrs = s->object->get_attrs();
-    auto tags = attrs.find(RGW_ATTR_TAGS);
-    if(tags != attrs.end()){
-      has_tags = true;
-      tags_bl.append(tags->second);
-    }
-  }
-  send_response_data(tags_bl);
-}
-
-int RGWPutObjTags::verify_permission(optional_yield y)
-{
-  auto iam_action = s->object_key.instance.empty() ?
-    rgw::IAM::s3PutObjectTagging:
-    rgw::IAM::s3PutObjectVersionTagging;
-
-  //Using buckets tags for authorization makes more sense.
-  auto [has_s3_existing_tag, has_s3_resource_tag] = rgw_check_policy_condition(this, s, true);
-  if (has_s3_existing_tag)
-    rgw_iam_add_objtags(this, s, true, false);
-  if (has_s3_resource_tag)
-    rgw_iam_add_buckettags(this, s);
-  if (!verify_object_permission(this, s,iam_action))
-    return -EACCES;
-  return 0;
-}
-
-void RGWPutObjTags::execute(optional_yield y)
-{
-  op_ret = get_params(y);
-  if (op_ret < 0)
-    return;
-
-  if (rgw::sal::Object::empty(s->object.get())){
-    op_ret= -EINVAL; // we only support tagging on existing objects
-    return;
-  }
-
-  op_ret = s->object->get_obj_attrs(y, this);
-  if (op_ret < 0) {
-    ldpp_dout(this, 0) << "ERROR: failed to get obj attrs, obj=" << s->object
-                       << " ret=" << op_ret << dendl;
-    return;
-  }
-  const auto etag = s->object->get_attrs()[RGW_ATTR_ETAG].to_str();
-  op_ret = rgw::bucketlogging::log_record(driver,
-      rgw::bucketlogging::LoggingType::Journal,
-      s->object.get(),
-      s,
-      canonical_name(),
-      etag,
-      s->object->get_size(),
-      this, y, false, false, false);
-  if (op_ret < 0) {
-    return;
-  }
-
-  s->object->set_atomic(true);
-  op_ret = s->object->modify_obj_attrs(RGW_ATTR_TAGS, tags_bl, y, this);
-  if (op_ret == -ECANCELED){
-    op_ret = -ERR_TAG_CONFLICT;
-  }
-}
-
-void RGWDeleteObjTags::pre_exec()
-{
-  rgw_bucket_object_pre_exec(s);
-}
-
-
-int RGWDeleteObjTags::verify_permission(optional_yield y)
-{
-  if (!rgw::sal::Object::empty(s->object.get())) {
-    auto iam_action = s->object_key.instance.empty() ?
-      rgw::IAM::s3DeleteObjectTagging:
-      rgw::IAM::s3DeleteObjectVersionTagging;
-
-  auto [has_s3_existing_tag, has_s3_resource_tag] = rgw_check_policy_condition(this, s);
-  if (has_s3_existing_tag || has_s3_resource_tag)
-    rgw_iam_add_objtags(this, s, has_s3_existing_tag, has_s3_resource_tag);
-  if (!verify_object_permission(this, s, iam_action))
-    return -EACCES;
-  }
-  return 0;
-}
-
-void RGWDeleteObjTags::execute(optional_yield y)
-{
-  if (rgw::sal::Object::empty(s->object.get()))
-    return;
-
-  op_ret = s->object->get_obj_attrs(y, this);
-  if (op_ret < 0) {
-    ldpp_dout(this, 0) << "ERROR: failed to get obj attrs, obj=" << s->object
-                       << " ret=" << op_ret << dendl;
-    return;
-  }
-  const auto etag = s->object->get_attrs()[RGW_ATTR_ETAG].to_str();
-  op_ret = rgw::bucketlogging::log_record(driver,
-      rgw::bucketlogging::LoggingType::Journal,
-      s->object.get(),
-      s,
-      canonical_name(),
-      etag,
-      s->object->get_size(),
-      this, y, false, false, false);
-  if (op_ret < 0) {
-    return;
-  }
-
-  op_ret = s->object->delete_obj_attrs(this, RGW_ATTR_TAGS, y);
-}
-
-int RGWGetBucketTags::verify_permission(optional_yield y)
-{
-  auto [has_s3_existing_tag, has_s3_resource_tag] = rgw_check_policy_condition(this, s, false);
-  if (has_s3_resource_tag)
-    rgw_iam_add_buckettags(this, s);
-
-  if (!verify_bucket_permission(this, s, rgw::IAM::s3GetBucketTagging)) {
-    return -EACCES;
-  }
-
-  return 0;
-}
-
-void RGWGetBucketTags::pre_exec()
-{
-  rgw_bucket_object_pre_exec(s);
-}
-
-void RGWGetBucketTags::execute(optional_yield y)
-{
-  auto iter = s->bucket_attrs.find(RGW_ATTR_TAGS);
-  if (iter != s->bucket_attrs.end()) {
-    has_tags = true;
-    tags_bl.append(iter->second);
-  } else {
-    op_ret = -ERR_NO_SUCH_TAG_SET;
-  }
-  send_response_data(tags_bl);
-}
-
-int RGWPutBucketTags::verify_permission(optional_yield y) {
-  auto [has_s3_existing_tag, has_s3_resource_tag] = rgw_check_policy_condition(this, s, false);
-  if (has_s3_resource_tag)
-    rgw_iam_add_buckettags(this, s);
-
-  if (!verify_bucket_permission(this, s, rgw::IAM::s3PutBucketTagging)) {
-    return -EACCES;
-  }
-
-  return 0;
-}
-
-void RGWPutBucketTags::execute(optional_yield y)
-{
-
-  op_ret = get_params(this, y);
-  if (op_ret < 0) 
-    return;
-
-  op_ret = rgw_forward_request_to_master(this, *s->penv.site, s->owner.id,
-                                         &in_data, nullptr, s->info, s->err, y);
-  if (op_ret < 0) {
-    ldpp_dout(this, 0) << "forward_request_to_master returned ret=" << op_ret << dendl;
-    return;
-  }
-
-  op_ret = retry_raced_bucket_write(this, s->bucket.get(), [this, y] {
-    rgw::sal::Attrs attrs = s->bucket->get_attrs();
-    attrs[RGW_ATTR_TAGS] = tags_bl;
-    return s->bucket->merge_and_store_attrs(this, attrs, y);
-  }, y);
-
-}
-
-void RGWDeleteBucketTags::pre_exec()
-{
-  rgw_bucket_object_pre_exec(s);
-}
-
-int RGWDeleteBucketTags::verify_permission(optional_yield y)
-{
-  auto [has_s3_existing_tag, has_s3_resource_tag] = rgw_check_policy_condition(this, s, false);
-  if (has_s3_resource_tag)
-    rgw_iam_add_buckettags(this, s);
-
-  if (!verify_bucket_permission(this, s, rgw::IAM::s3PutBucketTagging)) {
-    return -EACCES;
-  }
-
-  return 0;
-}
-
-void RGWDeleteBucketTags::execute(optional_yield y)
-{
-  op_ret = rgw_forward_request_to_master(this, *s->penv.site, s->owner.id,
-                                         nullptr, nullptr, s->info, s->err, y);
-  if (op_ret < 0) {
-    ldpp_dout(this, 0) << "forward_request_to_master returned ret=" << op_ret << dendl;
-    return;
-  }
-
-  op_ret = retry_raced_bucket_write(this, s->bucket.get(), [this, y] {
-    rgw::sal::Attrs& attrs = s->bucket->get_attrs();
-    attrs.erase(RGW_ATTR_TAGS);
-    op_ret = s->bucket->put_info(this, false, real_time(), y);
-    if (op_ret < 0) {
-      ldpp_dout(this, 0) << "RGWDeleteBucketTags() failed to remove RGW_ATTR_TAGS on bucket="
-			 << s->bucket->get_name()
-			 << " returned err= " << op_ret << dendl;
-    }
-    return op_ret;
-  }, y);
-}
-
-int RGWGetBucketReplication::verify_permission(optional_yield y)
-{
-  auto [has_s3_existing_tag, has_s3_resource_tag] = rgw_check_policy_condition(this, s, false);
-  if (has_s3_resource_tag)
-    rgw_iam_add_buckettags(this, s);
-
-  if (!verify_bucket_permission(this, s, rgw::IAM::s3GetReplicationConfiguration)) {
-    return -EACCES;
-  }
-
-  return 0;
-}
-
-void RGWGetBucketReplication::pre_exec()
-{
-  rgw_bucket_object_pre_exec(s);
-}
-
-void RGWGetBucketReplication::execute(optional_yield y)
-{
-  send_response_data();
 }
 
 int RGWPutBucketReplication::verify_permission(optional_yield y) {
@@ -1860,7 +1768,8 @@ int get_owner_quota_info(const DoutPrefixProvider* dpp,
                                 optional_yield y,
                                 rgw::sal::Driver* driver,
                                 const rgw_owner& owner,
-                                RGWQuota& quotas)
+                                RGWQuota& quotas,
+                                const RGWAccountInfo *observed_account)
 {
   return std::visit(fu2::overload(
       [&] (const rgw_user& uid) {
@@ -1872,6 +1781,12 @@ int get_owner_quota_info(const DoutPrefixProvider* dpp,
         return r;
       },
       [&] (const rgw_account_id& account_id) {
+        if (observed_account && account_id == observed_account->id) {
+          quotas = {observed_account->quota, observed_account->bucket_quota};
+
+          return 0;
+        }
+
         RGWAccountInfo info;
         rgw::sal::Attrs attrs; // ignored
         RGWObjVersionTracker objv; // ignored
@@ -1886,33 +1801,75 @@ int get_owner_quota_info(const DoutPrefixProvider* dpp,
 
 int RGWOp::init_quota()
 {
+  // An observed read has no quota admission or accounting work:
+  if (has_salad_metadata_result() && 0 == (op_mask() & RGW_OP_TYPE_MODIFY)) {
+    return 0;
+  }
+
   /* no quota enforcement for system requests */
   if (s->system_request)
     return 0;
 
-  /* init quota related stuff */
-  if (!(s->user->get_info().op_mask & RGW_OP_TYPE_MODIFY)) {
+  const auto& requester = rgw::auth::request_user_info(*s);
+  if (!(requester.op_mask & RGW_OP_TYPE_MODIFY)) {
     return 0;
   }
 
-  /* Need a bucket to get quota */
-  if (rgw::sal::Bucket::empty(s->bucket.get())) {
+  const auto *const bucket = s->get_bucket_info();
+  if (!bucket) {
     return 0;
   }
 
   RGWQuota user_quotas;
+  const auto *account = salad::rgw::retained_account(*s);
 
-  // consult the bucket owner's quota
-  int r = get_owner_quota_info(this, s->yield, driver,
-                               s->bucket_owner.id, user_quotas);
-  if (r < 0) {
-    return r;
+#ifdef WITH_RADOSGW_RADOS
+  const auto native_rados = s->salad_native_bucket ? s->penv.salad_rados : std::nullopt;
+  if (native_rados) {
+    const auto& observed = s->auth.identity->get_account();
+    account = observed ? &*observed : nullptr;
+  }
+#endif
+
+  const auto read_owner = [&] {
+    if (const auto *uid = std::get_if<rgw_user>(&s->bucket_owner.id);
+        uid && requester.user_id == *uid) {
+      user_quotas = requester.quota;
+      return 0;
+    }
+    if (const auto *id = std::get_if<rgw_account_id>(&s->bucket_owner.id);
+        id && account && account->id == *id) {
+      user_quotas = {account->quota, account->bucket_quota};
+      return 0;
+    }
+
+#ifdef WITH_RADOSGW_RADOS
+    if (native_rados) {
+      return read_rados_owner_quota(*this, native_rados->get(), s->bucket_owner.id,
+        user_quotas, s->yield);
+    }
+#endif
+
+    return get_owner_quota_info(this, s->yield, driver, s->bucket_owner.id, user_quotas);
+  };
+
+  if (const auto ret = read_owner(); ret < 0) {
+    return ret;
   }
 
-  driver->get_quota(quota);
+  [&] {
+#ifdef WITH_RADOSGW_RADOS
+    if (native_rados) {
+      quota = native_rados->get().svc.zone->get_current_period().get_config().quota;
+      return;
+    }
+#endif
 
-  if (s->bucket->get_info().quota.enabled) {
-    quota.bucket_quota = s->bucket->get_info().quota;
+    driver->get_quota(quota);
+  }();
+
+  if (bucket->quota.enabled) {
+    quota.bucket_quota = bucket->quota;
   } else if (user_quotas.bucket_quota.enabled) {
     quota.bucket_quota = user_quotas.bucket_quota;
   }
@@ -2497,7 +2454,8 @@ int RGWGetObj::handle_user_manifest(const char *prefix, optional_yield y)
       return r;
     }
     bucket_acl = &_bucket_acl;
-    r = read_bucket_policy(this, driver, s, ubucket->get_info(), bucket_attrs, *bucket_acl, ubucket->get_key(), y);
+    r = read_bucket_policy(
+      this, s, ubucket->get_info(), bucket_attrs, *bucket_acl, ubucket->get_key());
     if (r < 0) {
       ldpp_dout(this, 0) << "failed to read bucket policy" << dendl;
       return r;
@@ -2522,7 +2480,7 @@ int RGWGetObj::handle_user_manifest(const char *prefix, optional_yield y)
   if (r < 0) {
     return r;
   }
-  s->object->set_obj_size(s->obj_size);
+  set_response_size(s->obj_size);
 
   r = s->object->range_to_ofs(s->obj_size, ofs, end);
   if (r < 0) {
@@ -2629,8 +2587,8 @@ int RGWGetObj::handle_slo_manifest(bufferlist& bl, optional_yield y)
         }
         bucket = tmp_bucket.get();
         bucket_acl = &_bucket_acl;
-        r = read_bucket_policy(this, driver, s, tmp_bucket->get_info(), tmp_bucket->get_attrs(), *bucket_acl,
-                               tmp_bucket->get_key(), y);
+        r = read_bucket_policy(
+          this, s, tmp_bucket->get_info(), tmp_bucket->get_attrs(), *bucket_acl, tmp_bucket->get_key());
         if (r < 0) {
           ldpp_dout(this, 0) << "failed to read bucket ACL for bucket "
                            << bucket << dendl;
@@ -2670,8 +2628,7 @@ int RGWGetObj::handle_slo_manifest(bufferlist& bl, optional_yield y)
 
   complete_etag(etag_sum, &lo_etag);
 
-  s->obj_size = slo_info.total_size;
-  s->object->set_obj_size(slo_info.total_size);
+  set_response_size(slo_info.total_size);
   ldpp_dout(this, 20) << "s->obj_size=" << s->obj_size << dendl;
 
   int r = s->object->range_to_ofs(total_len, ofs, end);
@@ -2709,8 +2666,14 @@ static int make_lua_data_filter(req_state * const s,
                                 std::unique_ptr<BaseFilterT>& filter,
                                 BaseFilterT * const cb)
 {
-  const auto [script, rc] = rgw::lua::read_script_or_bytecode(
-    s, s->penv.lua.manager.get(), s->bucket_tenant, s->yield, ctx);
+  const auto [script, rc] =
+#ifdef WITH_RADOSGW_RADOS
+    s->salad_native_bucket && s->penv.native_requests.lua
+      ? s->penv.native_requests.lua.read(s, s->yield, s->bucket_tenant, ctx)
+      :
+#endif
+    rgw::lua::read_script_or_bytecode(
+      s, s->penv.lua.manager.get(), s->bucket_tenant, s->yield, ctx);
 
   if (-ENOENT == rc) {
     return 0;
@@ -2748,9 +2711,159 @@ bool RGWGetObj::prefetch_data()
   return get_data;
 }
 
+void RGWGetObj::set_response_size(const uint64_t size)
+{
+  s->obj_size = size;
+
+  if (s->resolved_object) {
+    s->resolved_object->size = size;
+  }
+
+  if (has_salad_metadata()) {
+    return;
+  }
+
+  s->object->set_obj_size(size);
+}
+
 void RGWGetObj::pre_exec()
 {
   rgw_bucket_object_pre_exec(s);
+}
+
+void RGWGetObj::accept_salad_metadata(
+  salad_integration::rgw_object_metadata_result&& result)
+{
+  salad_metadata_status = result.status;
+  salad_metadata_source = result.source;
+#ifdef WITH_RADOSGW_RADOS
+  salad_read_session.reset();
+  if (auto *session = std::get_if<salad_integration::rados_object_session>(&result.snapshot)) {
+    salad_read_session.emplace(std::move(*session));
+  }
+#endif
+
+  if (!result.found()) {
+    return;
+  }
+
+  version_id = std::move(result.version_id);
+  total_len = result.size;
+  lastmod = result.lastmod;
+  salad_conditional_lastmod = result.conditional_lastmod;
+  attrs = std::move(result.attrs);
+  multipart_parts_count = result.multipart_parts_count;
+
+  s->resolved_object = rgw_resolved_object {
+    .key = rgw_obj_key {
+      s->object_key.name, version_id, s->object_key.ns
+    },
+    .mtime = lastmod
+  };
+  set_response_size(total_len);
+  encrypted_obj_size = total_len;
+}
+
+int RGWGetObj::evaluate_salad_conditions() const
+{
+  const auto outcome = ::evaluate_object_conditions(
+    {
+      .if_match = salad_bridge::optional_string_view(
+        if_match),
+      .if_none_match =
+        salad_bridge::optional_string_view(if_nomatch),
+      .if_modified_since =
+        salad_bridge::optional_object_time(mod_ptr),
+      .if_unmodified_since =
+        salad_bridge::optional_object_time(unmod_ptr)
+    }, attrs, salad_conditional_lastmod);
+
+  switch (outcome) {
+  default:
+    std::unreachable();
+  case salad_op::object_condition_outcome::satisfied:
+    return 0;
+  case salad_op::object_condition_outcome::not_modified:
+    return -ERR_NOT_MODIFIED;
+  case salad_op::object_condition_outcome::precondition_failed:
+    return -ERR_PRECONDITION_FAILED;
+  }
+}
+
+#ifdef WITH_RADOSGW_RADOS
+int RGWGetObj::select_salad_part(const optional_yield y)
+{
+  if (!multipart_part_num) {
+    return 0;
+  }
+
+  if (!salad_read_session) {
+    ldpp_dout(this, 0) << "SALAD object part requested without a read session"
+                       << dendl;
+
+    return -EIO;
+  }
+
+  auto selected = salad_read_session->select_part(*this, *multipart_part_num, y);
+
+  if (!selected) {
+    return rgw::salad::attachment::s3::object_read_error(selected.error());
+  }
+
+  if (selected->parts_count.has_value() != multipart_parts_count.has_value()) {
+    return -ERR_OPERATION_ABORTED;
+  }
+
+  if (selected->parts_count &&
+      !std::cmp_equal(*selected->parts_count, *multipart_parts_count)) {
+    return -ERR_OPERATION_ABORTED;
+  }
+
+  if (selected->parts_count) {
+    // Native part responses omit the parent version header. The resolved
+    // object still retains that selected version for authorization and hooks.
+    version_id.clear();
+  }
+  if (selected->attrs) {
+    auto part_attrs = std::move(*selected->attrs);
+
+    for (auto& [name, value] : attrs) {
+      if (!name.starts_with(RGW_ATTR_CRYPT_PREFIX)) {
+        continue;
+      }
+
+      if (RGW_ATTR_CRYPT_ORIGINAL_SIZE == name || RGW_ATTR_CRYPT_PARTS == name) {
+        continue;
+      }
+
+      part_attrs.try_emplace(name, std::move(value));
+    }
+
+    if (const auto etag = attrs.find(RGW_ATTR_ETAG); std::end(attrs) != etag) {
+      part_attrs.insert_or_assign(RGW_ATTR_ETAG, std::move(etag->second));
+    }
+
+    attrs = std::move(part_attrs);
+  }
+  if (selected->parts_count && !selected->attrs) {
+    attrs.erase(RGW_ATTR_CKSUM);
+    if (selected->checksum) {
+      attrs.emplace(RGW_ATTR_CKSUM, std::move(*selected->checksum));
+    }
+  }
+
+  set_response_size(selected->size);
+  total_len = selected->size;
+  encrypted_obj_size = selected->size;
+
+  return 0;
+}
+#endif
+
+bool RGWGetObj::has_salad_metadata() const noexcept
+{
+  return salad_integration::rgw_object_metadata_status::found ==
+         salad_metadata_status;
 }
 
 static inline void rgw_cond_decode_objtags(
@@ -2815,8 +2928,58 @@ void RGWGetObj::execute(optional_yield y)
   auto counters = rgw::op_counters::get(s);
   rgw::op_counters::inc(counters, l_rgw_op_get_obj, 1);
 
-  std::unique_ptr<rgw::sal::Object::ReadOp> read_op(s->object->get_read_op());
+  std::unique_ptr<rgw::sal::Object::ReadOp> read_op;
   std::string etag;
+  const bool cache_request =
+    s->info.env->get_optional("HTTP_X_RGW_CACHE_REQUEST").has_value();
+  const bool native_metadata = has_salad_metadata();
+
+  const auto normalize_range = [&] {
+#ifdef WITH_RADOSGW_RADOS
+    if (native_metadata) {
+      const auto range = salad_op::bounded_range_for(
+        s->obj_size,
+        {
+          .first = ofs,
+          .last = end
+        });
+
+      if (!range) {
+        return -ERANGE;
+      }
+
+      ofs = range->first;
+      end = range->last;
+
+      return 0;
+    }
+#endif
+
+    return s->object->range_to_ofs(s->obj_size, ofs, end);
+  };
+
+  const auto iterate_bytes = [&] {
+#ifdef WITH_RADOSGW_RADOS
+    if (native_metadata) {
+      if (!salad_read_session) {
+        ldpp_dout(this, 0)
+          << "SALAD object data requested without a read session" << dendl;
+        return -EIO;
+      }
+
+      const auto extent = datum::byte_extent {
+        .offset = static_cast<salad_data::byte_count>(ofs_x),
+        .length = 1 + static_cast<salad_data::byte_count>(end_x) -
+                  static_cast<salad_data::byte_count>(ofs_x)
+      };
+
+      return rgw::salad::attachment::s3::object_read_error(
+        salad_read_session->iterate(*this, extent, *filter, s->yield));
+    }
+#endif
+
+    return read_op->iterate(this, ofs_x, end_x, filter, s->yield);
+  };
 
   op_ret = get_params(y);
   if (op_ret < 0)
@@ -2826,30 +2989,74 @@ void RGWGetObj::execute(optional_yield y)
   if (op_ret < 0)
     goto done_err;
 
-  read_op->params.mod_ptr = mod_ptr;
-  read_op->params.unmod_ptr = unmod_ptr;
-  read_op->params.high_precision_time = s->system_request; /* system request need to use high precision time */
-  read_op->params.mod_zone_id = mod_zone_id;
-  read_op->params.mod_pg_ver = mod_pg_ver;
-  read_op->params.if_match = if_match;
-  read_op->params.if_nomatch = if_nomatch;
-  read_op->params.lastmod = &lastmod;
-  if (multipart_part_num) {
-    read_op->params.part_num = &*multipart_part_num;
-  }
-  if (s->info.env->get_optional("HTTP_X_RGW_CACHE_REQUEST"))
-    s->object->set_cache_request();
+  if (native_metadata) {
+    // Operation parameters are parsed after permission-stage source
+    // selection, so catch FDB-only response gaps here:
+    if (salad_metadata_source &&
+        salad_integration::rgw_object_metadata_source::foundationdb ==
+          *salad_metadata_source &&
+        salad_metadata_status &&
+        salad_integration::rgw_object_metadata_status::found ==
+          *salad_metadata_status &&
+        (if_match || if_nomatch || mod_ptr || unmod_ptr)) {
+      op_ret = -ENOTSUP;
 
-  op_ret = read_op->prepare(s->yield, this);
-  version_id = s->object->get_instance();
-  s->obj_size = s->object->get_size();
-  // Preserve encrypted size before compression/decompression modifies s->obj_size
-  // (needed for AEAD decrypt filter range clamping)
-  encrypted_obj_size = s->obj_size;
-  attrs = s->object->get_attrs();
-  multipart_parts_count = read_op->params.parts_count;
-  if (op_ret < 0)
-    goto done_err;
+      goto done_err;
+    }
+
+    op_ret = evaluate_salad_conditions();
+
+    if (op_ret < 0) {
+      goto done_err;
+    }
+  }
+
+#ifdef WITH_RADOSGW_RADOS
+  if (native_metadata) {
+    op_ret = select_salad_part(y);
+
+    if (op_ret < 0) {
+      goto done_err;
+    }
+  }
+#endif
+
+  if (!native_metadata) {
+    read_op = s->object->get_read_op();
+
+    read_op->params.mod_ptr = mod_ptr;
+    read_op->params.unmod_ptr = unmod_ptr;
+    // System requests compare the complete timestamp and version weight:
+    read_op->params.high_precision_time = s->system_request;
+    read_op->params.mod_zone_id = mod_zone_id;
+    read_op->params.mod_pg_ver = mod_pg_ver;
+    read_op->params.if_match = if_match;
+    read_op->params.if_nomatch = if_nomatch;
+    read_op->params.lastmod = &lastmod;
+
+    if (multipart_part_num) {
+      read_op->params.part_num = &*multipart_part_num;
+    }
+
+    if (cache_request) {
+      s->object->set_cache_request();
+    }
+
+    op_ret = read_op->prepare(s->yield, this);
+    version_id = s->object->get_instance();
+    s->obj_size = s->object->get_size();
+    // Preserve encrypted size before transforms change the response size:
+    encrypted_obj_size = s->obj_size;
+    attrs = s->object->get_attrs();
+    multipart_parts_count = read_op->params.parts_count;
+    if (multipart_part_num && attrs.contains(rgw::multipart::layout_attribute)) {
+      version_id.clear();
+    }
+
+    if (op_ret < 0) {
+      goto done_err;
+    }
+  }
 
   /* STAT ops don't need data, and do no i/o */
   if (get_type() == RGW_OP_STAT_OBJ) {
@@ -2857,8 +3064,13 @@ void RGWGetObj::execute(optional_yield y)
   }
   
   if (s->info.env->exists("HTTP_X_RGW_AUTH")) {
+    total_len = 0;
     op_ret = 0;
-    goto done_err;
+    if (native_metadata) {
+      ldpp_dout(this, 20) << "SALad object auth probe native: " << s->object_key << dendl;
+    }
+    op_ret = send_response_data(bl, 0, 0);
+    return;
   }
   /* start gettorrent */
   if (get_torrent) {
@@ -2875,12 +3087,39 @@ void RGWGetObj::execute(optional_yield y)
     }
     // read torrent info from attr
     bufferlist torrentbl;
-    op_ret = rgw_read_torrent_file(this, s->object.get(), torrentbl, y);
+#ifdef WITH_RADOSGW_RADOS
+    if (native_metadata) {
+      bufferlist info;
+      const auto found = attrs.find(RGW_ATTR_TORRENT);
+      if (found != attrs.end()) {
+        info = found->second;
+      }
+      if (found == attrs.end()) {
+        if (!salad_read_session) {
+          op_ret = -EIO;
+          goto done_err;
+        }
+        auto legacy = salad_read_session->torrent_info(*this, y);
+        if (!legacy) {
+          op_ret = rgw::salad::attachment::s3::object_read_error(legacy.error());
+          goto done_err;
+        }
+        info = std::move(*legacy);
+      }
+      op_ret = rgw_encode_torrent_file(this, std::move(info), torrentbl);
+      ldpp_dout(this, 20) << "SALad GetObjectTorrent native: " << s->object_key << dendl;
+    }
+    if (!native_metadata)
+#endif
+    {
+      op_ret = rgw_read_torrent_file(this, s->object.get(), torrentbl, y);
+    }
     if (op_ret < 0) {
       ldpp_dout(this, 0) << "ERROR: failed to get_torrent_file ret= " << op_ret
                        << dendl;
       goto done_err;
     }
+    total_len = torrentbl.length();
     op_ret = send_response_data(torrentbl, 0, torrentbl.length());
     if (op_ret < 0) {
       ldpp_dout(this, 0) << "ERROR: failed to send_response_data ret= " << op_ret << dendl;
@@ -2924,13 +3163,14 @@ void RGWGetObj::execute(optional_yield y)
   encrypted = attrs.count(RGW_ATTR_CRYPT_MODE);
 
   if (need_decompress && (!encrypted || !skip_decrypt)) {
-    s->obj_size = cs_info.orig_size;
-    s->object->set_obj_size(cs_info.orig_size);
+    set_response_size(cs_info.orig_size);
     decompress.emplace(s->cct, &cs_info, partial_content, filter);
     filter = &*decompress;
   }
 
-  handle_replication_status_header(this, y, attrs, s, lastmod);
+  if (!native_metadata) {
+    handle_replication_status_header(this, y, attrs, s, lastmod);
+  }
 
   attr_iter = attrs.find(RGW_ATTR_OBJ_REPLICATION_TRACE);
   if (attr_iter != attrs.end()) {
@@ -2949,7 +3189,7 @@ void RGWGetObj::execute(optional_yield y)
     } catch (const buffer::error&) {}
   }
 
-  if (get_type() == RGW_OP_GET_OBJ && get_data) {
+  if (get_type() == RGW_OP_GET_OBJ && get_data && !native_metadata) {
     std::optional<uint64_t> days;
     op_ret = handle_cloudtier_obj(s, this, driver, attrs, sync_cloudtiered, days, true, y);
     if (op_ret < 0) {
@@ -2958,7 +3198,7 @@ void RGWGetObj::execute(optional_yield y)
       goto done_err;
     }
     // If restore completed (via wait), invalidate cache and reload attrs
-    if (op_ret == static_cast<int>(rgw::sal::RGWRestoreStatus::CloudRestored)) {
+    if (op_ret == static_cast<int>(rgw::restore::RGWRestoreStatus::CloudRestored)) {
       // Invalidate cached state to force fresh read from RADOS with updated manifest
       s->object->invalidate();
 
@@ -2969,6 +3209,18 @@ void RGWGetObj::execute(optional_yield y)
       }
       attrs = s->object->get_attrs();
       s->obj_size = s->object->get_size();
+      if (multipart_part_num && attrs.contains(rgw::multipart::layout_attribute)) {
+        // The cold part view referred to a stub. Bind its logical range to the
+        // restored parent's fresh manifest and physical generation.
+        op_ret = read_op->prepare(y, this);
+        if (op_ret < 0) {
+          goto done_err;
+        }
+        attrs = s->object->get_attrs();
+        s->obj_size = s->object->get_size();
+        encrypted_obj_size = s->obj_size;
+        multipart_parts_count = read_op->params.parts_count;
+      }
     }
   }
 
@@ -3007,8 +3259,7 @@ void RGWGetObj::execute(optional_yield y)
       // no compression: try ORIGINAL_SIZE, then decrypted fallback
       uint64_t size = 0;
       if (rgw_calc_aead_obj_size(this, attrs, encrypted_obj_size, false, &size)) {
-        s->obj_size = size;
-        s->object->set_obj_size(s->obj_size);
+        set_response_size(size);
       }
     }
   }
@@ -3020,16 +3271,40 @@ void RGWGetObj::execute(optional_yield y)
     goto done_err;
   }
 
-  op_ret = s->object->range_to_ofs(s->obj_size, ofs, end);
+  op_ret = normalize_range();
+
   if (op_ret < 0)
     goto done_err;
   total_len = (ofs <= end ? end + 1 - ofs : 0);
 
   /* Check whether the object has expired. Swift API documentation
    * stands that we should return 404 Not Found in such case. */
-  if (need_object_expiration() && s->object->is_expired()) {
-    op_ret = -ENOENT;
-    goto done_err;
+  if (need_object_expiration()) {
+    const bool expired = [&] {
+      if (!native_metadata) {
+        return s->object->is_expired();
+      }
+      const auto attr = attrs.find(RGW_ATTR_DELETE_AT);
+      if (std::end(attrs) == attr) {
+        return false;
+      }
+      try
+       {
+        utime_t deadline;
+        auto input = attr->second.cbegin();
+        decode(deadline, input);
+        return !deadline.is_zero() && deadline <= ceph_clock_now();
+       }
+      catch (const buffer::error&)
+       {
+        ldpp_dout(this, 0) << "ERROR: failed to decode " RGW_ATTR_DELETE_AT " attr" << dendl;
+        return false;
+       }
+    }();
+    if (expired) {
+      op_ret = -ENOENT;
+      goto done_err;
+    }
   }
 
   /* Decode S3 objtags, if any */
@@ -3063,7 +3338,7 @@ void RGWGetObj::execute(optional_yield y)
 
   rgw::op_counters::inc(counters, l_rgw_op_get_obj_b, end-ofs);
 
-  op_ret = read_op->iterate(this, ofs_x, end_x, filter, s->yield);
+  op_ret = iterate_bytes();
 
   if (op_ret >= 0)
     op_ret = filter->flush();
@@ -3133,100 +3408,13 @@ int RGWGetUsage::verify_permission(optional_yield y)
 
 void RGWListBuckets::execute(optional_yield y)
 {
-  bool done;
-  bool started = false;
-  uint64_t total_count = 0;
+  execute_listing(s->penv.owner_buckets, nullptr, y);
+}
 
-  const uint64_t max_buckets = s->cct->_conf->rgw_list_buckets_max_chunk;
-
-  auto counters = rgw::op_counters::get(s);
-  rgw::op_counters::inc(counters, l_rgw_op_list_buckets, 1);
-
-  auto g = make_scope_guard([this, &started] {
-      if (!started) {
-        send_response_begin(false);
-      }
-      send_response_end();
-    });
-
-  op_ret = get_params(y);
-  if (op_ret < 0) {
-    return;
-  }
-
-  if (supports_account_metadata()) {
-    op_ret = s->user->read_attrs(this, s->yield);
-    if (op_ret < 0) {
-      return;
-    }
-  }
-
-  /* We need to have stats for all our policies - even if a given policy
-   * isn't actually used in a given account. In such situation its usage
-   * stats would be simply full of zeros. */
-  std::set<std::string> targets;
-  driver->get_zone()->get_zonegroup().get_placement_target_names(targets);
-  for (const auto& policy : targets) {
-    policies_stats[policy] = {};
-  }
-
-  rgw::sal::BucketList listing;
-  do {
-    uint64_t read_count;
-    if (limit == 0) {
-      break;
-    } else if (limit > 0) {
-      read_count = min(limit - total_count, max_buckets);
-    } else {
-      read_count = max_buckets;
-    }
-
-    if (s->auth.identity->is_anonymous()) {
-      ldpp_dout(this, 20) << "skipping list_buckets() for anonymous user" << dendl;
-      marker.clear();
-      break;
-    }
-
-    op_ret = driver->list_buckets(this, s->owner.id, s->auth.identity->get_tenant(),
-                                  marker, end_marker, read_count, should_get_stats(), listing, y);
-
-    if (op_ret < 0) {
-      /* hmm.. something wrong here.. the user was authenticated, so it
-         should exist */
-      ldpp_dout(this, 10) << "WARNING: failed on list_buckets owner="
-			<< s->owner.id << dendl;
-      break;
-    }
-
-    marker = listing.next_marker;
-
-    for (const auto& ent : listing.buckets) {
-      global_stats.bytes_used += ent.size;
-      global_stats.bytes_used_rounded += ent.size_rounded;
-      global_stats.objects_count += ent.count;
-
-      /* operator[] still can create a new entry for storage policy seen
-       * for first time. */
-      auto& policy_stats = policies_stats[ent.placement_rule.to_str()];
-      policy_stats.bytes_used += ent.size;
-      policy_stats.bytes_used_rounded += ent.size_rounded;
-      policy_stats.buckets_count++;
-      policy_stats.objects_count += ent.count;
-    }
-    global_stats.buckets_count += listing.buckets.size();
-    total_count += listing.buckets.size();
-
-    done = (limit >= 0 && std::cmp_greater_equal(total_count, limit));
-
-    if (!started) {
-      send_response_begin(!listing.buckets.empty());
-      started = true;
-    }
-
-    handle_listing_chunk(listing.buckets);
-  } while (!marker.empty() && !done);
-  
-  rgw::op_counters::tinc(counters, l_rgw_op_list_buckets_lat, s->time_elapsed());
+void RGWListBuckets::execute_native(const rgw::salad::owner_bucket_reader& reader,
+                                    const rgw_user& user, optional_yield y)
+{
+  execute_listing(reader, &user, y);
 }
 
 void RGWGetUsage::execute(optional_yield y)
@@ -3277,14 +3465,15 @@ void RGWGetUsage::execute(optional_yield y)
     }
   }
 
-  op_ret = rgw_sync_all_stats(this, y, driver, s->user->get_id(),
+  op_ret = rgw_sync_all_stats(this, y, driver, s->penv.owner_buckets, s->user->get_id(),
                               s->user->get_tenant());
   if (op_ret < 0) {
     ldpp_dout(this, 0) << "ERROR: failed to sync user stats" << dendl;
     return;
   }
 
-  op_ret = rgw_user_get_all_buckets_stats(this, driver, s->user.get(), buckets_usage, y);
+  op_ret = rgw_user_get_all_buckets_stats(
+      this, driver, s->user.get(), s->penv.owner_buckets, buckets_usage, y);
   if (op_ret < 0) {
     ldpp_dout(this, 0) << "ERROR: failed to get user's buckets stats" << dendl;
     return;
@@ -3309,303 +3498,6 @@ int RGWStatAccount::verify_permission(optional_yield y)
   }
 
   return 0;
-}
-
-void RGWStatAccount::execute(optional_yield y)
-{
-  uint64_t max_buckets = s->cct->_conf->rgw_list_buckets_max_chunk;
-
-  /* We need to have stats for all our policies - even if a given policy
-   * isn't actually used in a given account. In such situation its usage
-   * stats would be simply full of zeros. */
-  std::set<std::string> names;
-  driver->get_zone()->get_zonegroup().get_placement_target_names(names);
-  for (const auto& policy : names) {
-    policies_stats.emplace(policy, decltype(policies_stats)::mapped_type());
-  }
-
-  rgw::sal::BucketList listing;
-  do {
-    op_ret = driver->list_buckets(this, s->owner.id, s->auth.identity->get_tenant(),
-                                  listing.next_marker, string(),
-                                  max_buckets, true, listing, y);
-    if (op_ret < 0) {
-      /* hmm.. something wrong here.. the user was authenticated, so it
-         should exist */
-      ldpp_dout(this, 10) << "WARNING: failed on list_buckets owner="
-			<< s->owner.id << " ret=" << op_ret << dendl;
-      return;
-    }
-
-    for (const auto& ent : listing.buckets) {
-      global_stats.bytes_used += ent.size;
-      global_stats.bytes_used_rounded += ent.size_rounded;
-      global_stats.objects_count += ent.count;
-
-      /* operator[] still can create a new entry for storage policy seen
-       * for first time. */
-      auto& policy_stats = policies_stats[ent.placement_rule.to_str()];
-      policy_stats.bytes_used += ent.size;
-      policy_stats.bytes_used_rounded += ent.size_rounded;
-      policy_stats.buckets_count++;
-      policy_stats.objects_count += ent.count;
-    }
-    global_stats.buckets_count += listing.buckets.size();
-  } while (!listing.next_marker.empty());
-}
-
-int RGWGetBucketVersioning::verify_permission(optional_yield y)
-{
-  auto [has_s3_existing_tag, has_s3_resource_tag] = rgw_check_policy_condition(this, s, false);
-  if (has_s3_resource_tag)
-    rgw_iam_add_buckettags(this, s);
-
-  if (!verify_bucket_permission(this, s, rgw::IAM::s3GetBucketVersioning)) {
-    return -EACCES;
-  }
-
-  return 0;
-}
-
-void RGWGetBucketVersioning::pre_exec()
-{
-  rgw_bucket_object_pre_exec(s);
-}
-
-void RGWGetBucketVersioning::execute(optional_yield y)
-{
-  if (! s->bucket_exists) {
-    op_ret = -ERR_NO_SUCH_BUCKET;
-    return;
-  }
-
-  versioned = s->bucket->versioned();
-  versioning_enabled = s->bucket->versioning_enabled();
-  mfa_enabled = s->bucket->get_info().mfa_enabled();
-}
-
-int RGWSetBucketVersioning::verify_permission(optional_yield y)
-{
-  auto [has_s3_existing_tag, has_s3_resource_tag] = rgw_check_policy_condition(this, s, false);
-  if (has_s3_resource_tag)
-    rgw_iam_add_buckettags(this, s);
-
-  if (!verify_bucket_permission(this, s, rgw::IAM::s3PutBucketVersioning)) {
-    return -EACCES;
-  }
-
-  return 0;
-}
-
-void RGWSetBucketVersioning::pre_exec()
-{
-  rgw_bucket_object_pre_exec(s);
-}
-
-void RGWSetBucketVersioning::execute(optional_yield y)
-{
-  op_ret = get_params(y);
-  if (op_ret < 0)
-    return;
-
-  if (! s->bucket_exists) {
-    op_ret = -ERR_NO_SUCH_BUCKET;
-    return;
-  }
-
-  if (s->bucket->get_info().obj_lock_enabled() && versioning_status != VersioningEnabled) {
-    s->err.message = "bucket versioning cannot be disabled on buckets with object lock enabled";
-    ldpp_dout(this, 4) << "ERROR: " << s->err.message << dendl;
-    op_ret = -ERR_INVALID_BUCKET_STATE;
-    return;
-  }
-
-  bool cur_mfa_status = s->bucket->get_info().mfa_enabled();
-
-  mfa_set_status &= (mfa_status != cur_mfa_status);
-
-  if (mfa_set_status &&
-      !s->mfa_verified) {
-    op_ret = -ERR_MFA_REQUIRED;
-    return;
-  }
-  //if mfa is enabled for bucket, make sure mfa code is validated in case versioned status gets changed
-  if (cur_mfa_status) {
-    bool req_versioning_status = false;
-    //if requested versioning status is not the same as the one set for the bucket, return error
-    if (versioning_status == VersioningEnabled) {
-      req_versioning_status = (s->bucket->get_info().flags & BUCKET_VERSIONS_SUSPENDED) != 0;
-    } else if (versioning_status == VersioningSuspended) {
-      req_versioning_status = (s->bucket->get_info().flags & BUCKET_VERSIONS_SUSPENDED) == 0;
-    }
-    if (req_versioning_status && !s->mfa_verified) {
-      op_ret = -ERR_MFA_REQUIRED;
-      return;
-    }
-  }
-
-  op_ret = rgw_forward_request_to_master(this, *s->penv.site, s->owner.id,
-                                         &in_data, nullptr, s->info, s->err, y);
-  if (op_ret < 0) {
-    ldpp_dout(this, 0) << "forward_request_to_master returned ret=" << op_ret << dendl;
-    return;
-  }
-
-  bool modified = mfa_set_status;
-
-  op_ret = retry_raced_bucket_write(this, s->bucket.get(), [&] {
-      if (mfa_set_status) {
-        if (mfa_status) {
-          s->bucket->get_info().flags |= BUCKET_MFA_ENABLED;
-        } else {
-          s->bucket->get_info().flags &= ~BUCKET_MFA_ENABLED;
-        }
-      }
-
-      if (versioning_status == VersioningEnabled) {
-	s->bucket->get_info().flags |= BUCKET_VERSIONED;
-	s->bucket->get_info().flags &= ~BUCKET_VERSIONS_SUSPENDED;
-        modified = true;
-      } else if (versioning_status == VersioningSuspended) {
-	s->bucket->get_info().flags |= (BUCKET_VERSIONED | BUCKET_VERSIONS_SUSPENDED);
-        modified = true;
-      } else {
-	return op_ret;
-      }
-      s->bucket->set_attrs(rgw::sal::Attrs(s->bucket_attrs));
-      return s->bucket->put_info(this, false, real_time(), y);
-    }, y);
-
-  if (!modified) {
-    return;
-  }
-
-  if (op_ret < 0) {
-    ldpp_dout(this, 0) << "NOTICE: put_bucket_info on bucket=" << s->bucket->get_name()
-		     << " returned err=" << op_ret << dendl;
-    return;
-  }
-}
-
-int RGWGetBucketWebsite::verify_permission(optional_yield y)
-{
-  auto [has_s3_existing_tag, has_s3_resource_tag] = rgw_check_policy_condition(this, s, false);
-  if (has_s3_resource_tag)
-    rgw_iam_add_buckettags(this, s);
-
-  if (!verify_bucket_permission(this, s, rgw::IAM::s3GetBucketWebsite)) {
-    return -EACCES;
-  }
-
-  return 0;
-}
-
-void RGWGetBucketWebsite::pre_exec()
-{
-  rgw_bucket_object_pre_exec(s);
-}
-
-void RGWGetBucketWebsite::execute(optional_yield y)
-{
-  if (!s->bucket->get_info().has_website) {
-    op_ret = -ERR_NO_SUCH_WEBSITE_CONFIGURATION;
-  }
-}
-
-int RGWSetBucketWebsite::verify_permission(optional_yield y)
-{
-  auto [has_s3_existing_tag, has_s3_resource_tag] = rgw_check_policy_condition(this, s, false);
-  if (has_s3_resource_tag)
-    rgw_iam_add_buckettags(this, s);
-
-  if (!verify_bucket_permission(this, s, rgw::IAM::s3PutBucketWebsite)) {
-    return -EACCES;
-  }
-
-  return 0;
-}
-
-void RGWSetBucketWebsite::pre_exec()
-{
-  rgw_bucket_object_pre_exec(s);
-}
-
-void RGWSetBucketWebsite::execute(optional_yield y)
-{
-  op_ret = get_params(y);
-
-  if (op_ret < 0)
-    return;
-
-  if (!s->bucket_exists) {
-    op_ret = -ERR_NO_SUCH_BUCKET;
-    return;
-  }
-
-  op_ret = rgw_forward_request_to_master(this, *s->penv.site, s->owner.id,
-                                         &in_data, nullptr, s->info, s->err, y);
-  if (op_ret < 0) {
-    ldpp_dout(this, 0) << " forward_request_to_master returned ret=" << op_ret << dendl;
-    return;
-  }
-
-  op_ret = retry_raced_bucket_write(this, s->bucket.get(), [this, y] {
-      s->bucket->get_info().has_website = true;
-      s->bucket->get_info().website_conf = website_conf;
-      op_ret = s->bucket->put_info(this, false, real_time(), y);
-      return op_ret;
-    }, y);
-
-  if (op_ret < 0) {
-    ldpp_dout(this, 0) << "NOTICE: put_bucket_info on bucket=" << s->bucket->get_name()
-        << " returned err=" << op_ret << dendl;
-    return;
-  }
-}
-
-int RGWDeleteBucketWebsite::verify_permission(optional_yield y)
-{
-  auto [has_s3_existing_tag, has_s3_resource_tag] = rgw_check_policy_condition(this, s, false);
-  if (has_s3_resource_tag)
-    rgw_iam_add_buckettags(this, s);
-
-  if (!verify_bucket_permission(this, s, rgw::IAM::s3DeleteBucketWebsite)) {
-    return -EACCES;
-  }
-
-  return 0;
-}
-
-void RGWDeleteBucketWebsite::pre_exec()
-{
-  rgw_bucket_object_pre_exec(s);
-}
-
-void RGWDeleteBucketWebsite::execute(optional_yield y)
-{
-  if (!s->bucket_exists) {
-    op_ret = -ERR_NO_SUCH_BUCKET;
-    return;
-  }
-
-  op_ret = rgw_forward_request_to_master(this, *s->penv.site, s->owner.id,
-                                         nullptr, nullptr, s->info, s->err, y);
-  if (op_ret < 0) {
-    ldpp_dout(this, 0) << "NOTICE: forward_to_master failed on bucket=" << s->bucket->get_name()
-      << "returned err=" << op_ret << dendl;
-    return;
-  }
-  op_ret = retry_raced_bucket_write(this, s->bucket.get(), [this, y] {
-      s->bucket->get_info().has_website = false;
-      s->bucket->get_info().website_conf = RGWBucketWebsiteConf();
-      op_ret = s->bucket->put_info(this, false, real_time(), y);
-      return op_ret;
-    }, y);
-  if (op_ret < 0) {
-    ldpp_dout(this, 0) << "NOTICE: put_bucket_info on bucket=" << s->bucket
-        << " returned err=" << op_ret << dendl;
-    return;
-  }
 }
 
 int RGWStatBucket::verify_permission(optional_yield y)
@@ -3655,9 +3547,7 @@ void RGWStatBucket::execute(optional_yield y)
     return;
   }
 
-  if (report_stats) {
-    op_ret = load_bucket_stats(this, y, *s->bucket, stats);
-  }
+  op_ret = load_bucket_stats(this, y, *s->bucket, stats);
 }
 
 int RGWListBucket::verify_permission(optional_yield y)
@@ -3677,9 +3567,10 @@ int RGWListBucket::verify_permission(optional_yield y)
   // expose rgw's allow-unordered extension to policy evaluation
   s->env.emplace("rgw:allow-unordered", allow_unordered ? "true" : "false");
 
-  auto [has_s3_existing_tag, has_s3_resource_tag] = rgw_check_policy_condition(this, s, false);
-  if (has_s3_resource_tag)
-    rgw_iam_add_buckettags(this, s);
+  if (const auto tags = salad::rgw::prepare_bucket_iam_tags(*this, *s);
+      tags && *tags < 0) {
+    return *tags;
+  }
 
   if (!verify_bucket_permission(this,
                                 s,
@@ -3703,6 +3594,10 @@ int RGWListBucket::parse_max_keys()
 			default_max);
 }
 
+RGWListBucket::RGWListBucket() = default;
+
+RGWListBucket::~RGWListBucket() = default;
+
 void RGWListBucket::pre_exec()
 {
   rgw_bucket_object_pre_exec(s);
@@ -3710,12 +3605,29 @@ void RGWListBucket::pre_exec()
 
 void RGWListBucket::execute(optional_yield y)
 {
+  execute_listing(nullptr, y);
+}
+
+void RGWListBucket::execute_native(const rgw_user& user, optional_yield y)
+{
+  execute_listing(&user, y);
+}
+
+void RGWListBucket::execute_listing(const rgw_user* native_user, optional_yield y)
+{
   if (!s->bucket_exists) {
     op_ret = -ERR_NO_SUCH_BUCKET;
     return;
   }
 
-  if (const auto& current_index = s->bucket->get_info().layout.current_index;
+  auto* observed_bucket = s->get_bucket_info();
+  if (!observed_bucket) {
+    op_ret = -EIO;
+    return;
+  }
+  auto& bucket_info = *observed_bucket;
+
+  if (const auto& current_index = bucket_info.layout.current_index;
       current_index.layout.type == rgw::BucketIndexType::Indexless) {
     s->err.message = "Indexless buckets cannot be listed";
     op_ret = -ERR_METHOD_NOT_ALLOWED;
@@ -3736,43 +3648,80 @@ void RGWListBucket::execute(optional_yield y)
     }
   }
 
-  rgw::sal::Bucket::ListParams params;
-  params.prefix = prefix;
-  params.delim = delimiter;
-  params.marker = marker;
-  params.end_marker = end_marker;
-  params.list_versions = list_versions;
-  params.allow_unordered = allow_unordered;
-  params.shard_id = shard_id;
-  if (s->info.env->get_optional("HTTP_X_RGW_CACHE_REQUEST"))
-    s->bucket->set_cache_request();
+#ifdef WITH_RADOSGW_RADOS
+  // Freeze route admission and its backend for this request:
+  const auto route_features = salad_api::object_listing_route_features {
+    .s3_xml = "s3" == s->dialect && RGWFormat::XML == s->format,
+    .website = 0 != (s->prot_flags & RGW_REST_WEBSITE),
+    .system_request = s->system_request,
+    .unordered = allow_unordered,
+    .explicit_shard = 0 <= shard_id,
+    .cache_request = s->info.env->exists("HTTP_X_RGW_CACHE_REQUEST"),
+    .v2_versions = list_versions && "2" == s->info.args.get("list-type")
+  };
+  salad_page.reset();
+  auto selected_listing = salad_api::select_catalog_listing(
+    *this, s->penv.salad_rados, s->penv.salad_catalog_bindings,
+    bucket_info, route_features, y);
 
-  rgw::sal::Bucket::ListResults results;
-
-  op_ret = s->bucket->list(this, params, max, results, y);
-  if (op_ret >= 0) {
-    next_marker = results.next_marker;
-    is_truncated = results.is_truncated;
-    objs = std::move(results.objs);
-    common_prefixes = std::move(results.common_prefixes);
+  if (!selected_listing) {
+    op_ret = selected_listing.error();
+    return;
   }
 
-  auto counters = rgw::op_counters::get(s);
+  auto& salad_listing = *selected_listing;
+  if (salad_listing) {
+    auto page = salad_listing->read_page(
+      prefix, delimiter, marker, end_marker, list_versions, max);
+
+    if (!page) {
+      op_ret = page.error();
+    }
+
+    if (page) {
+      salad_page = std::make_unique<
+        salad_op::object_listing_page>(std::move(*page));
+    }
+  }
+#else
+  constexpr auto salad_listing = std::optional<int> {};
+#endif
+
+  if (!salad_listing) {
+    if (!s->bucket) {
+      op_ret = -ENOTSUP;
+      return;
+    }
+    rgw::sal::Bucket::ListParams params;
+    rgw::sal::Bucket::ListResults results;
+    params.prefix = prefix;
+    params.delim = delimiter;
+    params.marker = marker;
+    params.end_marker = end_marker;
+    params.list_versions = list_versions;
+    params.allow_unordered = allow_unordered;
+    params.shard_id = shard_id;
+
+    if (s->info.env->get_optional("HTTP_X_RGW_CACHE_REQUEST")) {
+      s->bucket->set_cache_request();
+    }
+
+    op_ret = s->bucket->list(this, params, max, results, y);
+
+    if (op_ret >= 0) {
+      next_marker = results.next_marker;
+      is_truncated = results.is_truncated;
+      objs = std::move(results.objs);
+      common_prefixes = std::move(results.common_prefixes);
+    }
+  }
+
+  auto counters = native_user
+    ? salad::rgw::lookup_counters(native_user->id, native_user->tenant,
+        s->bucket_name, s->bucket_tenant)
+    : rgw::op_counters::get(s);
   rgw::op_counters::inc(counters, l_rgw_op_list_obj, 1);
   rgw::op_counters::tinc(counters, l_rgw_op_list_obj_lat, s->time_elapsed());
-}
-
-int RGWGetBucketLocation::verify_permission(optional_yield y)
-{
-  auto [has_s3_existing_tag, has_s3_resource_tag] = rgw_check_policy_condition(this, s, false);
-  if (has_s3_resource_tag)
-    rgw_iam_add_buckettags(this, s);
-
-  if (!verify_bucket_permission(this, s, rgw::IAM::s3GetBucketLocation)) {
-    return -EACCES;
-  }
-
-  return 0;
 }
 
 static int get_account_max_buckets(const DoutPrefixProvider* dpp,
@@ -3812,33 +3761,11 @@ static int check_owner_max_buckets(const DoutPrefixProvider* dpp,
     remaining = s->user->get_max_buckets();
   }
 
-  if (remaining < 0) {
-    return -EPERM;
-  }
-  if (!remaining) { // unlimited
-    return 0;
-  }
-
   const uint64_t chunk_size = dpp->get_cct()->_conf->rgw_list_buckets_max_chunk;
   const std::string& tenant = s->auth.identity->get_tenant();
 
-  rgw::sal::BucketList listing;
-  do {
-    size_t to_read = std::max<size_t>(chunk_size, remaining);
-
-    int ret = driver->list_buckets(dpp, s->owner.id, tenant, listing.next_marker,
-                                   "", to_read, false, listing, y);
-    if (ret < 0) {
-      return ret;
-    }
-
-    remaining -= listing.buckets.size();
-    if (remaining <= 0) {
-      return -ERR_TOO_MANY_BUCKETS;
-    }
-  } while (!listing.next_marker.empty());
-
-  return 0;
+  return rgw::salad::check_owner_bucket_limit(s->penv.owner_buckets, *driver, dpp, y,
+                                              s->owner.id, tenant, remaining, chunk_size);
 }
 
 int RGWCreateBucket::verify_permission(optional_yield y)
@@ -3858,11 +3785,57 @@ int RGWCreateBucket::verify_permission(optional_yield y)
     return -EACCES;
   }
 
-  // CreateBucket doesn't call rgw_build_bucket_policies() to initialize this
-  int r = read_public_access_conf(this, y, driver, s->owner.id, s->bucket_attrs,
-                                  s->public_access_block);
-  if (r < 0) {
-    return -EACCES;
+  std::optional<std::int32_t> native_maximum_buckets;
+#ifdef WITH_RADOSGW_RADOS
+  const auto route_features =
+    salad_integration::bucket_create_route_features {
+      .s3 = "s3" == s->dialect,
+      .metadata_master = s->penv.site->is_meta_master(),
+      .system_request = s->system_request,
+      .acl_grant_headers = s->has_acl_header
+    };
+  native_rados_create = s->penv.salad_rados &&
+                        salad_integration::supports_bucket_create_route(
+                          route_features) &&
+                        salad_api::route_enabled(
+                          *this,
+                          salad_api::request_route::create_bucket);
+
+  if ("direct-s3" == s->cct->_conf.get_val<std::string>("rgw_salad_profile") && !native_rados_create) {
+    return -ERR_NOT_IMPLEMENTED;
+  }
+
+  if (native_rados_create) {
+    auto constraints =
+      salad_integration::read_rados_bucket_creation_constraints(
+        *this, s->penv.salad_rados->get(), s->owner.id,
+        s->user->get_max_buckets(), y);
+
+    if (!constraints) {
+      ldpp_dout(this, 1) << "ERROR: failed to load bucket owner's native "
+                            "creation constraints: "
+                         << cpp_strerror(constraints.error()) << dendl;
+      return -EACCES;
+    }
+
+    auto bucket_config = salad::rgw::read_public_access(s->bucket_attrs);
+    auto account_config =
+      salad::rgw::read_public_access(constraints->account_attrs);
+    s->public_access_block = config_union(bucket_config, account_config);
+    native_maximum_buckets = constraints->maximum_buckets;
+  }
+#endif
+
+  if (!native_maximum_buckets) {
+    // CreateBucket doesn't call rgw_build_bucket_policies() to initialize
+    // this:
+    const auto r = read_public_access_conf(
+      this, y, driver, s->owner.id, s->bucket_attrs,
+      s->public_access_block);
+
+    if (r < 0) {
+      return -EACCES;
+    }
   }
 
   // reject public canned acls
@@ -3890,6 +3863,23 @@ int RGWCreateBucket::verify_permission(optional_yield y)
       return -EACCES;
     }
   }
+
+#ifdef WITH_RADOSGW_RADOS
+  if (native_maximum_buckets) {
+    const auto limit = salad_integration::check_rados_bucket_limit(
+      *this, s->penv.salad_rados->get(), s->owner.id,
+      s->auth.identity->get_tenant(), *native_maximum_buckets,
+      s->cct->_conf->rgw_list_buckets_max_chunk, y);
+
+    if (limit) { return 0; }
+    if (-ERR_TOO_MANY_BUCKETS == limit.error()) {
+      const auto existing = rgw::salad::attachment::find_direct_bucket(*this,
+        s->penv.salad_rados->get(), rgw_bucket {s->bucket_tenant, s->bucket_name}, y);
+      if (existing && *existing && (**existing).native.bucket.owner == s->owner.id) { return 0; }
+    }
+    return limit.error();
+  }
+#endif
 
   return check_owner_max_buckets(this, driver, s, y);
 }
@@ -4277,16 +4267,76 @@ void RGWCreateBucket::execute(optional_yield y)
     }
   }
 
-  // read the bucket info if it exists
-  op_ret = driver->load_bucket(this, rgw_bucket(s->bucket_tenant, s->bucket_name),
-                               &s->bucket, y);
-  if (op_ret < 0 && op_ret != -ENOENT)
-    return;
-  s->bucket_exists = (op_ret != -ENOENT);
-  ceph_assert(s->bucket); // creates handle even on ENOENT
+  std::optional<std::reference_wrapper<const RGWBucketInfo>> existing_info;
+  std::optional<std::reference_wrapper<const map<string, bufferlist>>>
+    existing_attrs;
+  auto bucket_lookup_complete = false;
+#ifdef WITH_RADOSGW_RADOS
+  std::optional<salad_integration::rados_request_resources>
+    native_resources;
+
+  const auto native_status = [](const int status) {
+    if (-ESHUTDOWN == status) { return -ERR_OPERATION_ABORTED; }
+    if (-ENOTSUP == status) { return -ERR_NOT_IMPLEMENTED; }
+    if (-EAGAIN == status || -ETIMEDOUT == status || -EINPROGRESS == status) {
+      return -ERR_SERVICE_UNAVAILABLE;
+    }
+    return status;
+  };
+  std::optional<rgw::salad::direct::bucket_binding> direct_creation_binding;
+
+  if (native_rados_create) {
+    auto resolved = [this, y, &direct_creation_binding]()
+      -> std::expected<salad_integration::rados_request_resources, int> {
+      auto& rados = s->penv.salad_rados->get();
+      const rgw_bucket requested {s->bucket_tenant, s->bucket_name};
+      auto direct = rgw::salad::attachment::find_direct_bucket(*this, rados, requested, y);
+      if (!direct) { return std::unexpected(direct.error()); }
+      if (*direct) {
+        direct_creation_binding = std::move((**direct).binding);
+        return std::move((**direct).native);
+      }
+      return salad_integration::resolve_rados_request_resources(*this, rados, requested, y);
+    }();
+
+    if (!resolved && -ENOENT != resolved.error()) {
+      op_ret = resolved.error();
+      return;
+    }
+
+    if (resolved) {
+      native_resources = std::move(*resolved);
+      existing_info = std::cref(native_resources->bucket);
+      existing_attrs = std::cref(native_resources->bucket_attrs);
+    }
+
+    s->bucket_exists = resolved.has_value();
+    bucket_lookup_complete = true;
+  }
+#endif
+
+  if (!bucket_lookup_complete) {
+    // Read the bucket info if it exists:
+    op_ret = driver->load_bucket(
+      this, rgw_bucket {s->bucket_tenant, s->bucket_name}, &s->bucket, y);
+
+    if (op_ret < 0 && -ENOENT != op_ret) {
+      return;
+    }
+
+    s->bucket_exists = -ENOENT != op_ret;
+    ceph_assert(s->bucket); // creates handle even on ENOENT
+
+    if (s->bucket_exists) {
+      existing_info = std::cref(s->bucket->get_info());
+      existing_attrs = std::cref(s->bucket->get_attrs());
+    }
+  }
 
   if (s->bucket_exists) {
-    const RGWBucketInfo& info = s->bucket->get_info();
+    ceph_assert(existing_info);
+    ceph_assert(existing_attrs);
+    const auto& info = existing_info->get();
 
     if (!s->system_request && createparams.zonegroup_id != info.zonegroup) {
       s->err.message = "Cannot modify existing bucket's zonegroup";
@@ -4325,22 +4375,41 @@ void RGWCreateBucket::execute(optional_yield y)
 
     // don't allow changes to the acl policy
     RGWAccessControlPolicy old_policy;
-    int r = rgw_op_get_bucket_policy_from_attr(this, s->cct, driver, info.owner,
-                                               s->bucket->get_attrs(),
-                                               old_policy, y);
+    int r = salad::rgw::read_acl(
+      *this, existing_attrs->get(), info.owner, old_policy);
     if (r >= 0 && old_policy != policy) {
       s->err.message = "Cannot modify existing access control policy";
       op_ret = -EEXIST;
       return;
     }
 
+#ifdef WITH_RADOSGW_RADOS
+    if (direct_creation_binding) {
+      if (info.owner != s->owner.id) {
+        op_ret = -EEXIST;
+        return;
+      }
+      const auto repaired = rgw::salad::attachment::enroll_direct_bucket(*this,
+        s->penv.salad_rados->get(), *direct_creation_binding, info, existing_attrs->get(), y);
+      op_ret = repaired ? -ERR_BUCKET_EXISTS : native_status(repaired.error().code);
+      return;
+    }
+#endif
+
     // For s3::CreateBucket just return back if bucket exists, as we do not allow
     // any changes in bucket config param. need_metadata_upload() is always false
     // for S3, so use the check to decide if its s3 request and not swift request.
-    if (!need_metadata_upload()) {
+    auto reconcile_native_create = false;
+#ifdef WITH_RADOSGW_RADOS
+    reconcile_native_create = native_rados_create;
+#endif
+
+    if (!need_metadata_upload() && !reconcile_native_create) {
       op_ret = -ERR_BUCKET_EXISTS;
       return;
-    } else {
+    }
+
+    if (need_metadata_upload()) {
       // For swift, update the bucket metadata and do not call createbucket.
       op_ret = put_swift_bucket_metadata(
           this, s, policy, has_policy, policy_rw_mask, cors_config, has_cors,
@@ -4394,7 +4463,15 @@ void RGWCreateBucket::execute(optional_yield y)
 
   set_default_bucket_encryption(s->cct, createparams.attrs);
 
-  if (!driver->is_meta_master()) {
+#ifdef WITH_RADOSGW_RADOS
+  const auto metadata_master = native_rados_create
+    ? site.is_meta_master()
+    : driver->is_meta_master();
+#else
+  const auto metadata_master = driver->is_meta_master();
+#endif
+
+  if (!metadata_master) {
     // apply bucket creation on the master zone first
     JSONParser jp;
     op_ret = rgw_forward_request_to_master(this, *s->penv.site, s->owner.id,
@@ -4415,7 +4492,44 @@ void RGWCreateBucket::execute(optional_yield y)
     createparams.creation_time = master_info.creation_time;
   }
 
-  ldpp_dout(this, 10) << "user=" << s->user << " bucket=" << s->bucket << dendl;
+  ldpp_dout(this, 10) << "user=" << s->user
+                      << " bucket=" << s->bucket_name << dendl;
+#ifdef WITH_RADOSGW_RADOS
+  if (native_rados_create) {
+    const auto key = rgw_bucket {s->bucket_tenant, s->bucket_name};
+    const auto zone_placement = createparams.zone_placement
+      ? std::optional<std::reference_wrapper<const RGWZonePlacementInfo>> {
+          std::cref(*createparams.zone_placement)
+        }
+      : std::nullopt;
+    const auto request =
+      salad_integration::rados_bucket_create_request {
+        .bucket = key,
+        .owner = createparams.owner,
+        .zonegroup_id = createparams.zonegroup_id,
+        .placement_rule = createparams.placement_rule,
+        .zone_placement = zone_placement,
+        .attrs = createparams.attrs,
+        .object_lock_enabled = createparams.obj_lock_enabled,
+        .index_type = createparams.index_type,
+        .index_shards = createparams.index_shards
+      };
+    auto created = salad_integration::create_rados_bucket(
+      *this, s->penv.salad_rados->get(), request, y);
+
+    if (!created) {
+      op_ret = native_status(created.error());
+      return;
+    }
+
+    s->salad_native_bucket =
+      std::make_unique<RGWBucketInfo>(std::move(*created));
+    s->bucket_attrs = std::move(createparams.attrs);
+    op_ret = 0;
+    return;
+  }
+#endif
+
   op_ret = s->bucket->create(this, createparams, y);
 
   /* continue if EEXIST and create_bucket will fail below.  this way we can
@@ -4453,6 +4567,44 @@ void RGWDeleteBucket::execute(optional_yield y)
     op_ret = -ERR_NO_SUCH_BUCKET;
     return;
   }
+
+#ifdef WITH_RADOSGW_RADOS
+  if (s->salad_native_bucket && s->penv.salad_rados) {
+    auto& bucket = *s->salad_native_bucket;
+    const auto features = salad_integration::bucket_delete_route_features {
+      .s3 = "s3" == s->dialect,
+      .metadata_master = s->penv.site->is_meta_master(),
+      .system_request = s->system_request,
+      .local_bucket =
+        s->penv.site->get_zonegroup().get_id() == bucket.zonegroup,
+      .notification_v2 = rgw::all_zonegroups_support(
+        *s->penv.site, rgw::zone_features::notification_v2)
+    };
+    auto deleted = salad_integration::try_delete_rados_bucket(
+      *this, s->penv.salad_rados->get(), bucket, s->bucket_attrs,
+      features, y);
+
+    if (!deleted) {
+      op_ret = deleted.error();
+      return;
+    }
+
+    if (*deleted) {
+      salad::rgw::report_deferred_effect_failure(
+        *this, "DeleteBucket", (**deleted).post_commit_error);
+      op_ret = 0;
+
+      auto counters = rgw::op_counters::get(s);
+      rgw::op_counters::inc(counters, l_rgw_op_del_bucket, 1);
+      rgw::op_counters::tinc(
+        counters, l_rgw_op_del_bucket_lat, s->time_elapsed());
+
+      return;
+    }
+
+    salad_integration::bind_compatibility_bucket(*driver, *s);
+  }
+#endif
 
   const bool own_bucket = s->penv.site->get_zonegroup().get_id() == s->bucket->get_info().zonegroup;
 
@@ -4520,98 +4672,93 @@ void RGWDeleteBucket::execute(optional_yield y)
 }
 
 int RGWPutObj::init_processing(optional_yield y) {
-  copy_source = url_decode(s->info.env->get("HTTP_X_AMZ_COPY_SOURCE", ""));
+  copy_source = s->info.env->get("HTTP_X_AMZ_COPY_SOURCE", "");
   copy_source_range = s->info.env->get("HTTP_X_AMZ_COPY_SOURCE_RANGE");
-  size_t pos;
   int ret;
+#ifdef WITH_RADOSGW_RADOS
+  ceph::real_time source_bucket_mtime;
+#endif
 
   /* handle x-amz-copy-source */
-  std::string_view cs_view(copy_source);
-  if (! cs_view.empty()) {
-    if (cs_view[0] == '/')
-      cs_view.remove_prefix(1);
-    copy_source_bucket_name = std::string(cs_view);
-    pos = copy_source_bucket_name.find("/");
-    if (pos == std::string::npos) {
+  if (!copy_source.empty()) {
+    std::string source_bucket;
+    rgw_obj_key source_key;
+    if (!RGWCopyObj::parse_copy_location(copy_source, source_bucket, source_key, s)) {
       ret = -EINVAL;
       ldpp_dout(this, 5) << "x-amz-copy-source bad format" << dendl;
       return ret;
     }
-    copy_source_object_name =
-      copy_source_bucket_name.substr(pos + 1, copy_source_bucket_name.size());
-    copy_source_bucket_name = copy_source_bucket_name.substr(0, pos);
-#define VERSION_ID_STR "?versionId="
-    pos = copy_source_object_name.find(VERSION_ID_STR);
-    if (pos != std::string::npos) {
-      copy_source_version_id =
-        copy_source_object_name.substr(pos + sizeof(VERSION_ID_STR) - 1);
-      copy_source_object_name =
-        copy_source_object_name.substr(0, pos);
+    ret = rgw_parse_url_bucket(source_bucket, s->auth.identity->get_tenant(),
+                               copy_source_tenant_name, copy_source_bucket_name);
+    if (ret < 0) {
+      ldpp_dout(this, 5) << "source bucket name is empty" << dendl;
+      return -EINVAL;
     }
-    if (copy_source_object_name.empty()) {
-      //means copy_source_object_name is empty string so the url is formatted badly
-      ret = -EINVAL;
-      ldpp_dout(this, 5) << "x-amz-copy-source bad format" << dendl;
-      return ret;
-    }
-    pos = copy_source_bucket_name.find(":");
-    if (pos == std::string::npos) {
-      // if tenant is not specified in x-amz-copy-source, use tenant of the requester
-      copy_source_tenant_name = s->auth.identity->get_tenant();
-    } else {
-      copy_source_tenant_name = copy_source_bucket_name.substr(0, pos);
-      copy_source_bucket_name = copy_source_bucket_name.substr(pos + 1, copy_source_bucket_name.size());
-      if (copy_source_bucket_name.empty()) {
-        ret = -EINVAL;
-        ldpp_dout(this, 5) << "source bucket name is empty" << dendl;
-        return ret;
+    copy_source_object_name = std::move(source_key.name);
+    copy_source_version_id = std::move(source_key.instance);
+    const rgw_bucket requested {copy_source_tenant_name, copy_source_bucket_name};
+#ifdef WITH_RADOSGW_RADOS
+    if (s->penv.salad_rados && !s->info.args.get("uploadId").empty() &&
+        salad_api::route_enabled(*this, salad_api::request_route::multipart) &&
+        salad_integration::supports_rados_multipart_route(
+          s->penv.salad_rados->get(), multipart_route_features_for(*s))) {
+      auto resources = salad_integration::resolve_rados_request_resources(
+        *this, s->penv.salad_rados->get(), requested, y);
+      ret = resources ? 0 : resources.error();
+      if (resources) {
+        copy_source_bucket_info = std::move(resources->bucket);
+        copy_source_bucket_attrs = std::move(resources->bucket_attrs);
+        source_bucket_mtime = resources->bucket_mtime;
+      }
+    } else
+#endif
+    {
+      std::unique_ptr<rgw::sal::Bucket> bucket;
+      ret = driver->load_bucket(this, requested, &bucket, y);
+      if (ret == 0) {
+        copy_source_bucket_info = bucket->get_info();
+        copy_source_bucket_attrs = bucket->get_attrs();
+#ifdef WITH_RADOSGW_RADOS
+        source_bucket_mtime = bucket->get_modification_time();
+#endif
       }
     }
-    std::unique_ptr<rgw::sal::Bucket> bucket;
-    ret = driver->load_bucket(this, rgw_bucket(copy_source_tenant_name,
-                                               copy_source_bucket_name),
-                              &bucket, y);
     if (ret < 0) {
-      ldpp_dout(this, 5) << __func__ << "(): load_bucket() returned ret=" << ret << dendl;
+      ldpp_dout(this, 5) << "failed to read copy source bucket: " << ret << dendl;
       if (ret == -ENOENT) {
         ret = -ERR_NO_SUCH_BUCKET;
       }
       return ret;
     }
-    copy_source_bucket_info = bucket->get_info();
-    copy_source_bucket_attrs = bucket->get_attrs();
 
     /* handle x-amz-copy-source-range */
     if (copy_source_range) {
-      string range = copy_source_range;
-      pos = range.find("bytes=");
-      if (pos == std::string::npos || pos != 0) {
-        ret = -EINVAL;
+      std::string_view range {copy_source_range};
+      if (!range.starts_with("bytes=")) {
         ldpp_dout(this, 5) << "x-amz-copy-source-range bad format" << dendl;
-        return ret;
+        return -EINVAL;
       }
-      /* 6 is the length of "bytes=" */
-      range = range.substr(pos + 6);
-      pos = range.find("-");
-      if (pos == std::string::npos) {
-        ret = -EINVAL;
+      range.remove_prefix(6);
+      const auto separator = range.find('-');
+      if (separator == std::string_view::npos) {
         ldpp_dout(this, 5) << "x-amz-copy-source-range bad format" << dendl;
-        return ret;
+        return -EINVAL;
       }
-      string first = range.substr(0, pos);
-      string last = range.substr(pos + 1);
-      if (first.find_first_not_of("0123456789") != std::string::npos ||
-	  last.find_first_not_of("0123456789") != std::string::npos) {
-        ldpp_dout(this, 5) << "x-amz-copy-source-range bad format not an integer" << dendl;
-        ret = -EINVAL;
-        return ret;
+      const auto parse_offset = [](const std::string_view text, off_t& value) {
+        if (text.empty() || text.front() < '0' || text.front() > '9') {
+          return false;
+        }
+        const auto parsed = std::from_chars(text.data(), text.data() + text.size(), value);
+        return parsed.ec == std::errc {} && parsed.ptr == text.data() + text.size();
+      };
+      if (!parse_offset(range.substr(0, separator), copy_source_range_fst) ||
+          !parse_offset(range.substr(separator + 1), copy_source_range_lst)) {
+        ldpp_dout(this, 5) << "x-amz-copy-source-range requires bounded decimal offsets" << dendl;
+        return -EINVAL;
       }
-      copy_source_range_fst = strtoull(first.c_str(), NULL, 10);
-      copy_source_range_lst = strtoull(last.c_str(), NULL, 10);
       if (copy_source_range_fst > copy_source_range_lst) {
-        ret = -ERANGE;
         ldpp_dout(this, 5) << "x-amz-copy-source-range bad format first number bigger than second" << dendl;
-        return ret;
+        return -ERANGE;
       }
     }
   } /* copy_source */
@@ -4630,62 +4777,167 @@ int RGWPutObj::init_processing(optional_yield y) {
     return ret;
   }
 
+  if (s->dialect == "s3" && !copy_source.empty() && !multipart_upload_id.empty()) {
+    ret = read_copy_source_conditions(*s->info.env, copy_source_conditions);
+    if (ret < 0) { return ret; }
+  }
+
+#ifdef WITH_RADOSGW_RADOS
+  if (!copy_source.empty() && !multipart_upload_id.empty() && !append &&
+      !dlo_manifest && !slo_info && s->penv.salad_rados && s->get_bucket_info() &&
+      salad_api::route_enabled(*this, salad_api::request_route::multipart) &&
+      salad_integration::supports_rados_object_copy(
+        s->penv.salad_rados->get(), object_copy_route_features_for(*s, true),
+        copy_source_bucket_info, *s->get_bucket_info())) {
+    native_copy_source.emplace(s->penv.salad_rados->get(),
+      salad_integration::rados_request_resources {
+        .bucket = std::move(copy_source_bucket_info),
+        .bucket_attrs = std::move(copy_source_bucket_attrs),
+        .bucket_mtime = source_bucket_mtime
+      }, rgw_obj_key {copy_source_object_name, copy_source_version_id});
+  }
+  if (const auto native_rados = s->penv.salad_rados;
+      native_rados && (s->salad_native_bucket ||
+        ("swift" == s->dialect && s->bucket &&
+         salad_api::route_enabled(*this, salad_api::request_route::put_object)))) {
+    auto features = object_write_route_features_for(*s);
+    features.multipart = !multipart_upload_id.empty();
+    features.append = append;
+    features.copy = !copy_source.empty();
+    features.dlo = nullptr != dlo_manifest;
+    features.slo = nullptr != slo_info;
+    native_write = !s->info.env->exists("HTTP_X_AMZ_RDMA_TOKEN") &&
+      (features.multipart
+      ? salad_integration::supports_multipart_part_route(features) &&
+        (!features.copy || native_copy_source.has_value())
+      : supports_rados_object_write(native_rados->get(), features));
+
+    if (!native_write && driver) {
+      salad_integration::bind_compatibility_bucket(*driver, *s);
+      // Freeze the compatibility route: later helpers must not select native
+      // bucket operations.
+      s->salad_native_bucket.reset();
+    }
+  }
+
+  if (!native_write) {
+    if (!driver) {
+      return -ENOTSUP;
+    }
+
+    salad_integration::bind_compatibility_object(*driver, *s);
+  }
+
+  // Native write initialization prepares quotas without a dialect handler:
+  if (!dialect_handler) {
+    op_ret = init_quota();
+    return op_ret;
+  }
+#endif
+
   return RGWOp::init_processing(y);
+}
+
+RGWBucketInfo& RGWPutObj::source_bucket_info()
+{
+#ifdef WITH_RADOSGW_RADOS
+  if (native_copy_source) { return native_copy_source->resources().bucket; }
+#endif
+  return copy_source_bucket_info;
+}
+
+rgw::sal::Attrs& RGWPutObj::source_bucket_attrs()
+{
+#ifdef WITH_RADOSGW_RADOS
+  if (native_copy_source) { return native_copy_source->resources().bucket_attrs; }
+#endif
+  return copy_source_bucket_attrs;
 }
 
 int RGWPutObj::verify_permission(optional_yield y)
 {
+  std::unique_ptr<rgw::sal::Bucket> cs_bucket;
+  std::unique_ptr<rgw::sal::Object> cs_object;
   if (! copy_source.empty()) {
 
     RGWAccessControlPolicy cs_acl;
     boost::optional<Policy> policy;
-    auto cs_bucket = driver->get_bucket(copy_source_bucket_info);
-    auto cs_object = cs_bucket->get_object(rgw_obj_key(copy_source_object_name,
-                                                       copy_source_version_id));
-    cs_object->set_atomic(true);
-    cs_object->set_prefetch_data();
-
-    /* check source object permissions */
-    int ret = read_obj_policy(this, driver, s, copy_source_bucket_info, copy_source_bucket_attrs, cs_acl, nullptr,
-                              policy, cs_bucket.get(), cs_object.get(), y, true);
+    int ret;
+#ifdef WITH_RADOSGW_RADOS
+    if (native_copy_source) {
+      ret = read_obj_policy(
+        this, driver, s, *native_copy_source, copy_source_object_name, cs_acl, policy, y);
+    }
+    if (!native_copy_source)
+#endif
+    {
+      cs_bucket = driver->get_bucket(source_bucket_info());
+      cs_object = cs_bucket->get_object(rgw_obj_key {
+        copy_source_object_name, copy_source_version_id
+      });
+      cs_object->set_atomic(true);
+      cs_object->set_prefetch_data();
+      ret = read_obj_policy(this, driver, s, source_bucket_info(), source_bucket_attrs(),
+                            cs_acl, nullptr, policy, cs_bucket.get(), cs_object.get(), y, true);
+    }
     if (ret < 0) {
       return ret;
     }
 
     RGWAccessControlPolicy cs_bucket_acl;
-    ret = rgw_op_get_bucket_policy_from_attr(this, s->cct, driver,
-                                             copy_source_bucket_info.owner,
-                                             copy_source_bucket_attrs, cs_bucket_acl, y);
+    ret = salad::rgw::read_acl(
+      *this, source_bucket_attrs(), source_bucket_info().owner, cs_bucket_acl);
     if (ret < 0) {
       return ret;
     }
 
     // add source object tags for permission evaluation
-    auto [has_s3_existing_tag, has_s3_resource_tag] = rgw_check_policy_condition(this, policy, s->iam_identity_policies, s->session_policies);
-    if (has_s3_existing_tag || has_s3_resource_tag)
-      rgw_iam_add_objtags(this, s, cs_object.get(), has_s3_existing_tag, has_s3_resource_tag);
+    auto [has_s3_existing_tag, has_s3_resource_tag] = rgw_check_policy_condition(
+      policy, s->iam_identity_policies, s->session_policies);
+    if (has_s3_existing_tag || has_s3_resource_tag) {
+#ifdef WITH_RADOSGW_RADOS
+      if (native_copy_source) {
+        salad::rgw::add_iam_tags(*s, s->tagset, s->env, native_copy_source->observation().attrs,
+                                has_s3_existing_tag, has_s3_resource_tag);
+      }
+      if (!native_copy_source)
+#endif
+      {
+        rgw_iam_add_objtags(this, s, cs_object.get(), has_s3_existing_tag, has_s3_resource_tag);
+      }
+    }
 
     const auto action = copy_source_version_id.empty() ?
         rgw::IAM::s3GetObject :
         rgw::IAM::s3GetObjectVersion;
 
-    if (!verify_object_permission(this, s, cs_object->get_obj(),
+    const auto selected =
+#ifdef WITH_RADOSGW_RADOS
+      native_copy_source ? native_copy_source->observation().object :
+#endif
+      cs_object->get_obj();
+    if (!verify_object_permission(this, s, selected,
                                   s->user_acl, cs_bucket_acl, cs_acl,
                                   policy, s->iam_identity_policies,
                                   s->session_policies, action)) {
       return -EACCES;
     }
 
-    rgw_iam_remove_objtags(this, s, cs_object.get(), has_s3_existing_tag, has_s3_resource_tag);
+#ifdef WITH_RADOSGW_RADOS
+    if (native_copy_source) {
+      rgw_iam_remove_objtags(s, native_copy_source->observation().attrs,
+                            has_s3_existing_tag, has_s3_resource_tag);
+    }
+    if (!native_copy_source)
+#endif
+    {
+      rgw_iam_remove_objtags(this, s, cs_object.get(), has_s3_existing_tag, has_s3_resource_tag);
+    }
   }
 
-  rgw_add_grant_to_iam_environment(s->env, s);
+  salad::rgw::add_acl_conditions(*s);
 
-  rgw_add_to_iam_environment(s->env, "s3:x-amz-acl", s->canned_acl);
-
-  for (const auto& kv: obj_tags.get_tags()) {
-    rgw_add_to_iam_environment(s->env, "s3:RequestObjectTag/"+kv.first, kv.second);
-  }
+  salad::rgw::add_request_tags(*s, obj_tags);
 
   // add server-side encryption headers
   rgw_iam_add_crypt_attrs(s->env, s->info.crypt_attribute_map);
@@ -4695,12 +4947,79 @@ int RGWPutObj::verify_permission(optional_yield y)
   if (has_s3_resource_tag)
     rgw_iam_add_buckettags(this, s);
 
-  if (!verify_bucket_permission(this, s, ARN(s->object->get_obj()),
-                                rgw::IAM::s3PutObject)) {
+  const auto *const bucket = s->get_bucket_info();
+  if (!bucket) {
+    return -ERR_NO_SUCH_BUCKET;
+  }
+
+  const auto arn = ARN {rgw_obj {bucket->bucket, s->object_key}};
+  if (!verify_bucket_permission(this, s, arn, rgw::IAM::s3PutObject)) {
     return -EACCES;
   }
 
+  if ("s3" == s->dialect &&
+      (!obj_tags.get_tags().empty() || s->info.env->exists("HTTP_X_AMZ_TAGGING")) &&
+      !verify_bucket_permission(this, s, arn, rgw::IAM::s3PutObjectTagging)) {
+    return -EACCES;
+  }
+
+  if ("s3" == s->dialect && (salad::rgw::specific_entity_tag(if_match) ||
+      salad::rgw::specific_entity_tag(if_nomatch))) {
+    const rgw_obj target {bucket->bucket, s->object_key};
+#ifdef WITH_RADOSGW_RADOS
+    if (native_write) {
+      RGWObjectCtx context {nullptr};
+      RGWObjStateManifest *observed = nullptr;
+      auto& native_bucket = rados_bucket_for(*s);
+      const auto status = s->penv.salad_rados->get().get_obj_state(this, &context,
+        native_bucket, target, &observed, true, y);
+      if (status < 0 && -ENOENT != status) { return status; }
+      const rgw::sal::Attrs empty;
+      const auto& observed_attrs = observed && observed->state.exists ? observed->state.attrset : empty;
+      if (const auto permission = salad::rgw::authorize_object_read(*this, *s, target,
+          observed_attrs); permission < 0) { return permission; }
+      if (observed && observed->state.exists && !native_bucket.versioned()) {
+        if (0 == observed->state.epoch) { return -EIO; }
+        native_authorized_version = observed->state.epoch;
+      }
+    }
+    if (!native_write)
+#endif
+    {
+      s->object->set_atomic(true);
+      const auto status = s->object->load_obj_state(this, y, true);
+      if (status < 0 && -ENOENT != status) { return status; }
+      if (const auto permission = salad::rgw::authorize_object_read(*this, *s, target,
+          s->object->get_attrs()); permission < 0) { return permission; }
+    }
+  }
+
+  // Both resources are authorized before returning source condition details.
+  if (!copy_source.empty()) {
+#ifdef WITH_RADOSGW_RADOS
+    if (native_copy_source) {
+      const auto source = native_copy_source->observation();
+      const auto ret = check_copy_source_conditions(source.attrs, source.mtime);
+      if (ret < 0) { return ret; }
+      if (source.cloud_tiered) {
+        s->err.message = "This object was transitioned to cloud-s3";
+        return -ERR_INVALID_OBJECT_STATE;
+      }
+      return 0;
+    }
+#endif
+    return check_copy_source_conditions(cs_object->get_attrs(), cs_object->get_mtime());
+  }
   return 0;
+}
+
+int RGWPutObj::check_copy_source_conditions(
+  const rgw::sal::Attrs& source_attrs, const ceph::real_time source_mtime) const
+{
+  // Copy failures use 412, including conditions that return 304 for a GET.
+  return ::evaluate_object_conditions(copy_source_conditions, source_attrs, source_mtime) ==
+         salad_op::object_condition_outcome::satisfied
+    ? 0 : -ERR_PRECONDITION_FAILED;
 }
 
 
@@ -4723,10 +5042,10 @@ public:
 
 int RGWPutObj::get_data_cb(bufferlist& bl, off_t bl_ofs, off_t bl_len)
 {
-  bufferlist bl_tmp;
-  bl.begin(bl_ofs).copy(bl_len, bl_tmp);
-
-  bl_aux.append(bl_tmp);
+  if (static_cast<uint64_t>(ofs) + bl_aux.length() + bl_len > s->cct->_conf->rgw_max_put_size) {
+    return -ERR_TOO_LARGE;
+  }
+  bl.begin(bl_ofs).copy(bl_len, bl_aux);
 
   return bl_len;
 }
@@ -4742,25 +5061,44 @@ int RGWPutObj::get_data(const off_t fst, const off_t lst, bufferlist& bl)
   int ret = 0;
 
   uint64_t obj_size;
+  ceph::real_time source_mtime;
   int64_t new_ofs, new_end;
 
   new_ofs = fst;
   new_end = lst;
 
-  auto bucket = driver->get_bucket(copy_source_bucket_info);
-  auto obj = bucket->get_object(rgw_obj_key(copy_source_object_name,
-                                            copy_source_version_id));
-  auto read_op = obj->get_read_op();
-
-  ret = read_op->prepare(s->yield, this);
-  if (ret < 0)
-    return ret;
-
-  obj_size = obj->get_size();
+  std::unique_ptr<rgw::sal::Bucket> bucket;
+  std::unique_ptr<rgw::sal::Object> obj;
+  std::unique_ptr<rgw::sal::Object::ReadOp> read_op;
+  std::reference_wrapper<rgw::sal::Attrs> selected_attrs {attrs};
+#ifdef WITH_RADOSGW_RADOS
+  if (native_copy_source) {
+    const auto selected = native_copy_source->observation();
+    obj_size = selected.size;
+    source_mtime = selected.mtime;
+    // Decryption may modify attrs; keep the authorization snapshot immutable.
+    attrs = selected.attrs;
+  }
+  if (!native_copy_source)
+#endif
+  {
+    bucket = driver->get_bucket(source_bucket_info());
+    obj = bucket->get_object(s->resolved_source_object
+      ? s->resolved_source_object->key : rgw_obj_key {copy_source_object_name, copy_source_version_id});
+    read_op = obj->get_read_op();
+    read_op->params.lastmod = &source_mtime;
+    ret = read_op->prepare(s->yield, this);
+    if (ret < 0) { return ret; }
+    obj_size = obj->get_size();
+    selected_attrs = std::ref(obj->get_attrs());
+  }
+  auto& source_attrs = selected_attrs.get();
+  ret = check_copy_source_conditions(source_attrs, source_mtime);
+  if (ret < 0) { return ret; }
   uint64_t encrypted_size = obj_size; // capture before any mutation
 
   bool need_decompress;
-  op_ret = rgw_compression_info_from_attrset(obj->get_attrs(), need_decompress, cs_info);
+  op_ret = rgw_compression_info_from_attrset(source_attrs, need_decompress, cs_info);
   if (op_ret < 0) {
     ldpp_dout(this, 0) << "ERROR: failed to decode compression info" << dendl;
     return -EIO;
@@ -4774,11 +5112,11 @@ int RGWPutObj::get_data(const off_t fst, const off_t lst, bufferlist& bl)
     filter = &*decompress;
   }
 
-  auto attr_iter = obj->get_attrs().find(RGW_ATTR_MANIFEST);
+  auto attr_iter = source_attrs.find(RGW_ATTR_MANIFEST);
   op_ret = this->get_decrypt_filter(&decrypt,
                                     filter,
-                                    obj->get_attrs(),
-                                    attr_iter != obj->get_attrs().end() ? &(attr_iter->second) : nullptr);
+                                    source_attrs,
+                                    attr_iter != source_attrs.end() ? &(attr_iter->second) : nullptr);
   if (decrypt != nullptr) {
     filter = decrypt.get();
   }
@@ -4796,19 +5134,24 @@ int RGWPutObj::get_data(const off_t fst, const off_t lst, bufferlist& bl)
     } else {
       // no compression: try ORIGINAL_SIZE, then decrypted fallback (safe)
       uint64_t size = 0;
-      if (rgw_calc_aead_obj_size(this, obj->get_attrs(), encrypted_size,
-                                obj->get_attrs().count(RGW_ATTR_COMPRESSION), &size)) {
+      if (rgw_calc_aead_obj_size(this, source_attrs, encrypted_size,
+                                source_attrs.count(RGW_ATTR_COMPRESSION), &size)) {
         obj_size = size;
       }
     }
   }
 
-  ret = obj->range_to_ofs(obj_size, new_ofs, new_end);
+  ret = ::rgw::range_to_ofs(obj_size, new_ofs, new_end);
   if (ret < 0)
     return ret;
 
-  filter->fixup_range(new_ofs, new_end);
-  ret = read_op->iterate(this, new_ofs, new_end, filter, s->yield);
+  ret = filter->fixup_range(new_ofs, new_end);
+  if (ret < 0) { return ret; }
+  ret =
+#ifdef WITH_RADOSGW_RADOS
+    native_copy_source ? native_copy_source->read(*this, new_ofs, new_end, *filter, s->yield) :
+#endif
+    read_op->iterate(this, new_ofs, new_end, filter, s->yield);
 
   if (ret >= 0)
     ret = filter->flush();
@@ -4867,11 +5210,15 @@ int RGWPutObj::get_lua_filter(std::unique_ptr<rgw::sal::DataProcessor>* filter, 
 
 void RGWPutObj::execute(optional_yield y)
 {
+#ifdef WITH_RADOSGW_RADOS
+  const bool native_target = native_write;
+  rgw_obj_key write_key = native_target ? s->object_key : rgw_obj_key {};
+  auto write_trace = s->trace->GetContext();
+#else
+  constexpr bool native_target = false;
+#endif
   char supplied_md5_bin[CEPH_CRYPTO_MD5_DIGESTSIZE + 1];
   std::string supplied_md5;
-  supplied_md5.reserve(CEPH_CRYPTO_MD5_DIGESTSIZE * 2);
-  std::string calc_md5;
-  calc_md5.reserve(CEPH_CRYPTO_MD5_DIGESTSIZE * 2);
   unsigned char m[CEPH_CRYPTO_MD5_DIGESTSIZE];
   MD5 hash;
   // Allow use of MD5 digest in FIPS mode for non-cryptographic purposes
@@ -4890,10 +5237,10 @@ void RGWPutObj::execute(optional_yield y)
   // report latency on return
   auto put_lat = make_scope_guard([&] {
       rgw::op_counters::tinc(counters, l_rgw_op_put_obj_lat, s->time_elapsed());
-    });
+  });
 
   op_ret = -EINVAL;
-  if (rgw::sal::Object::empty(s->object.get())) {
+  if (!native_target && rgw::sal::Object::empty(s->object.get())) {
     return;
   }
 
@@ -4921,13 +5268,15 @@ void RGWPutObj::execute(optional_yield y)
       return;
     }
 
+    supplied_md5.reserve(CEPH_CRYPTO_MD5_DIGESTSIZE * 2);
     buf_to_hex(std::span{supplied_md5_bin, CEPH_CRYPTO_MD5_DIGESTSIZE}, std::back_inserter(supplied_md5));
     ldpp_dout(this, 15) << "supplied_md5=" << supplied_md5 << dendl;
   }
 
   if (!chunked_upload) { /* with chunked upload we don't know how big is the upload.
                             we also check sizes at the end anyway */
-    op_ret = s->bucket->check_quota(this, quota, s->content_length, y);
+    op_ret = check_object_write_quota(
+      *this, *s, quota, s->content_length, y, native_target);
     if (op_ret < 0) {
       ldpp_dout(this, 20) << "check_quota() returned ret=" << op_ret << dendl;
       return;
@@ -4938,10 +5287,21 @@ void RGWPutObj::execute(optional_yield y)
     supplied_md5 = supplied_etag;
   }
 
+  const auto *const bucket = s->get_bucket_info();
+  if (!bucket) {
+    op_ret = -ERR_NO_SUCH_BUCKET;
+    return;
+  }
+
   const bool multipart = !multipart_upload_id.empty();
 
+  if (!multipart && append && bucket->versioned()) {
+    op_ret = -ERR_INVALID_BUCKET_STATE;
+    return;
+  }
+
   /* Handle object versioning of Swift API. */
-  if (! multipart) {
+  if (!multipart && !native_target) {
     op_ret = s->object->swift_versioning_copy(s->owner, s->user->get_id(),
                                               this, s->yield);
     if (op_ret < 0) {
@@ -4950,127 +5310,282 @@ void RGWPutObj::execute(optional_yield y)
   }
 
   // make reservation for notification if needed
-  std::unique_ptr<rgw::sal::Notification> res
-		     = driver->get_notification(
-		       s->object.get(), s->src_object.get(), s,
-		       rgw::notify::ObjectCreatedPut, y);
-  if(!multipart) {
-    op_ret = res->publish_reserve(this, &obj_tags);
-    if (op_ret < 0) {
-      return;
+  std::unique_ptr<rgw::sal::Notification> legacy_notification;
+
+#ifdef WITH_RADOSGW_RADOS
+  std::optional<rgw::notify::reservation_t> native_notification;
+
+  if (native_target && !multipart) {
+    auto& reservation = native_notification.emplace(
+      *this, s->penv.salad_rados->get(), *s, rados_bucket_for(*s),
+      s->bucket_attrs, write_key, attrs, obj_tags, y);
+    const std::array event_types {rgw::notify::ObjectCreatedPut};
+    op_ret = rgw::notify::publish_reserve(
+      this, event_types, reservation, &obj_tags);
+  }
+
+  if (!native_target)
+#endif
+  {
+    legacy_notification = driver->get_notification(
+      s->object.get(), s->src_object.get(), s,
+      rgw::notify::ObjectCreatedPut, y);
+
+    if (!multipart) {
+      op_ret = legacy_notification->publish_reserve(this, &obj_tags);
     }
+  }
+
+  if (op_ret < 0) {
+    return;
   }
 
   // create the object processor
   std::unique_ptr<rgw::sal::Writer> processor;
+#ifdef WITH_RADOSGW_RADOS
+  std::optional<salad_integration::rados_object_write_session>
+    write_session;
+  std::optional<salad_integration::rados_multipart_part_session>
+    multipart_part_session;
+  std::optional<salad_op::object_write_receipt>
+    write_receipt;
+  auto release_multipart_attrs = make_scope_guard([this] {
+    native_multipart_attrs.reset();
+  });
+#endif
 
   rgw_placement_rule *pdest_placement = &s->dest_placement;
 
+#ifdef WITH_RADOSGW_RADOS
+  if (!native_target) {
+    s->object->set_trace(std::move(write_trace));
+  }
+#else
   s->object->set_trace(s->trace->GetContext());
+#endif
 
   if (multipart) {
-    std::unique_ptr<rgw::sal::MultipartUpload> upload;
-    upload = s->bucket->get_multipart_upload(s->object->get_name(),
-					 multipart_upload_id);
-    op_ret = upload->get_info(this, s->yield, &pdest_placement);
+#ifdef WITH_RADOSGW_RADOS
+    if (native_target) {
+      auto prepared = salad_integration::prepare_rados_multipart_part(
+          *this, s->penv.salad_rados->get(),
+          salad_integration::rados_multipart_part_request {
+            .bucket = rados_bucket_for(*s),
+            .object = write_key,
+            .upload_id = multipart_upload_id,
+            .owner = s->owner,
+            .part_number = static_cast<std::uint32_t>(multipart_part_num),
+            .part_number_text = multipart_part_str,
+            .trace = write_trace
+          },
+          y);
+
+      if (!prepared) {
+        op_ret = prepared.error();
+        return;
+      }
+
+      multipart_part_session.emplace(std::move(*prepared));
+      native_multipart_attrs = std::ref(multipart_part_session->attrs());
+      s->dest_placement = multipart_part_session->placement();
+      pdest_placement = &s->dest_placement;
+      multipart_cksum_type = multipart_part_session->checksum();
+      multipart_cksum_flags = multipart_part_session->checksum_flags();
+      multipart_trace = tracing::rgw::tracer.add_span(
+        name(), multipart_part_session->upload_trace());
+    }
+#endif
+
+    if (!native_target) {
+      auto upload = s->bucket->get_multipart_upload(
+        s->object->get_name(), multipart_upload_id);
+      op_ret = upload->get_info(this, s->yield, &pdest_placement);
+
+      if (op_ret < 0) {
+        if (-ENOENT != op_ret) {
+          ldpp_dout(this, 0)
+            << "ERROR: get_multipart_info returned " << op_ret << ": "
+            << cpp_strerror(-op_ret) << dendl;
+        }
+
+        if (-ENOENT == op_ret) {
+          ldpp_dout(this, 20)
+            << "failed to get multipart info (returned " << op_ret << ": "
+            << cpp_strerror(-op_ret)
+            << "): probably raced with upload complete / cancel" << dendl;
+        }
+
+        return;
+      }
+
+      multipart_cksum_type = upload->cksum_type;
+      multipart_cksum_flags = upload->cksum_flags;
+      multipart_trace = tracing::rgw::tracer.add_span(
+        name(), upload->get_trace());
+
+      /* upload will go out of scope, so copy the dest placement for later use */
+      s->dest_placement = *pdest_placement;
+      pdest_placement = &s->dest_placement;
+      processor = upload->get_writer(
+        this, s->yield, s->object.get(), s->owner, pdest_placement,
+        multipart_part_num, multipart_part_str);
+    }
 
     s->trace->SetAttribute(tracing::rgw::UPLOAD_ID, multipart_upload_id);
-    multipart_trace = tracing::rgw::tracer.add_span(name(), upload->get_trace());
-
-    if (op_ret < 0) {
-      if (op_ret != -ENOENT) {
-        ldpp_dout(this, 0) << "ERROR: get_multipart_info returned " << op_ret << ": " << cpp_strerror(-op_ret) << dendl;
-      } else {// -ENOENT: raced with upload complete/cancel, no need to spam log
-        ldpp_dout(this, 20) << "failed to get multipart info (returned " << op_ret << ": " << cpp_strerror(-op_ret) << "): probably raced with upload complete / cancel" << dendl;
-      }
-      return;
-    }
-
-    multipart_cksum_type = upload->cksum_type;
-    multipart_cksum_flags = upload->cksum_flags;
-
-    /* upload will go out of scope, so copy the dest placement for later use */
-    s->dest_placement = *pdest_placement;
-    pdest_placement = &s->dest_placement;
-    ldpp_dout(this, 20) << "dest_placement for part=" << *pdest_placement << dendl;
-    processor = upload->get_writer(this, s->yield, s->object.get(),
-				   s->owner, pdest_placement,
-				   multipart_part_num, multipart_part_str);
-  } else if(append) {
-    if (s->bucket->versioned()) {
-      op_ret = -ERR_INVALID_BUCKET_STATE;
-      return;
-    }
-    processor = driver->get_append_writer(this, s->yield, s->object.get(),
-					 s->owner,
-					 pdest_placement, s->req_id, position,
-					 &cur_accounted_size);
+    ldpp_dout(this, 20)
+      << "dest_placement for part=" << *pdest_placement << dendl;
   } else {
-    if (s->bucket->versioning_enabled()) {
+    if (!append && bucket->versioning_enabled()) {
       if (!version_id.empty()) {
-        s->object->set_instance(version_id);
+#ifdef WITH_RADOSGW_RADOS
+        if (native_target) {
+          write_key.instance = version_id;
+        }
+
+        if (!native_target)
+#endif
+        {
+          s->object->set_instance(version_id);
+        }
       } else {
-	s->object->gen_rand_obj_instance_name();
-        version_id = s->object->get_instance();
+#ifdef WITH_RADOSGW_RADOS
+        if (native_target) {
+          salad_integration::generate_rados_object_instance(
+            s->penv.salad_rados->get(), write_key);
+          version_id = write_key.instance;
+        }
+
+        if (!native_target)
+#endif
+        {
+          s->object->gen_rand_obj_instance_name();
+          version_id = s->object->get_instance();
+        }
       }
     }
-    processor = driver->get_atomic_writer(this, s->yield, s->object.get(),
-					 s->owner,
-					 pdest_placement, olh_epoch, s->req_id);
-  }
-  if (s->info.env->get_optional("HTTP_X_RGW_CACHE_REQUEST"))
-    s->object->set_cache_request();
 
-  op_ret = processor->prepare(s->yield);
-  if (op_ret < 0) {
-    ldpp_dout(this, 20) << "processor->prepare() returned ret=" << op_ret
-		      << dendl;
-    return;
+#ifdef WITH_RADOSGW_RADOS
+    if (native_target) {
+      const auto request = salad_integration::rados_object_write_request {
+        .bucket = rados_bucket_for(*s),
+        .object = write_key,
+        .owner = s->owner,
+        .tail_placement = *pdest_placement,
+        .operation_tag = s->req_id,
+        .trace = write_trace,
+        .olh_epoch = olh_epoch,
+        .expected_head_version = native_authorized_version
+      };
+      auto prepared = append
+        ? salad_integration::prepare_rados_object_write(
+            *this, s->penv.salad_rados->get(), request, position, cur_accounted_size, y)
+        : salad_integration::prepare_rados_object_write(
+            *this, s->penv.salad_rados->get(), request, y);
+
+      if (!prepared) {
+        op_ret = prepared.error();
+        return;
+      }
+
+      write_session.emplace(std::move(*prepared));
+      s->resolved_object = rgw_resolved_object {.key = std::move(write_key)};
+      if ("swift" == s->dialect) {
+        ldpp_dout(this, 20) << "SALad Swift PUT native: " << s->resolved_object->key << dendl;
+      }
+    }
+#endif
+
+    if (!native_target) {
+      processor = append
+        ? driver->get_append_writer(
+            this, s->yield, s->object.get(), s->owner, pdest_placement,
+            s->req_id, position, &cur_accounted_size)
+        : driver->get_atomic_writer(
+            this, s->yield, s->object.get(), s->owner, pdest_placement, olh_epoch, s->req_id);
+    }
+  }
+
+  if (!native_target &&
+      s->info.env->get_optional("HTTP_X_RGW_CACHE_REQUEST")) {
+    s->object->set_cache_request();
+  }
+
+  if (!native_target) {
+    op_ret = processor->prepare(s->yield);
+    if (op_ret < 0) {
+      ldpp_dout(this, 20) << "processor->prepare() returned ret=" << op_ret
+			<< dendl;
+      return;
+    }
   }
   if ((! copy_source.empty()) && !copy_source_range) {
-    auto bucket = driver->get_bucket(copy_source_bucket_info);
-    auto obj = bucket->get_object(rgw_obj_key(copy_source_object_name,
-                                              copy_source_version_id));
-
-    op_ret = obj->load_obj_state(this, s->yield);
-    if (op_ret < 0) {
-      ldpp_dout(this, 0) << "ERROR: get copy source obj state returned with error" << op_ret << dendl;
-      return;
+#ifdef WITH_RADOSGW_RADOS
+    if (native_copy_source) {
+      const auto selected = native_copy_source->observation();
+      lst = selected.accounted_size - 1;
     }
-    bufferlist bl;
-    if (obj->get_attr(RGW_ATTR_MANIFEST, bl)) {
-      RGWObjManifest m;
-      try{
-        decode(m, bl);
-        if (m.is_tier_type_s3()) {
-          op_ret = -ERR_INVALID_OBJECT_STATE;
-          s->err.message = "This object was transitioned to cloud-s3";
-          ldpp_dout(this, 4) << "Cannot copy cloud tiered object. Failing with "
-                         << op_ret << dendl;
-          return;
-        }
-      } catch (const buffer::end_of_buffer&) {
-        // ignore empty manifest; it's not cloud-tiered
-      } catch (const std::exception& e) {
-        ldpp_dout(this, 1) << "WARNING: failed to decode object manifest for "
-            << *s->object << ": " << e.what() << dendl;
+    if (!native_copy_source)
+#endif
+    {
+      auto bucket = driver->get_bucket(source_bucket_info());
+      auto obj = bucket->get_object(s->resolved_source_object
+        ? s->resolved_source_object->key : rgw_obj_key {copy_source_object_name, copy_source_version_id});
+
+      op_ret = obj->load_obj_state(this, s->yield);
+      if (op_ret < 0) {
+        ldpp_dout(this, 0) << "ERROR: get copy source obj state returned with error" << op_ret << dendl;
+        return;
       }
-    }
+      bufferlist bl;
+      if (obj->get_attr(RGW_ATTR_MANIFEST, bl)) {
+        RGWObjManifest m;
+        try{
+          decode(m, bl);
+          if (m.is_tier_type_s3()) {
+            op_ret = -ERR_INVALID_OBJECT_STATE;
+            s->err.message = "This object was transitioned to cloud-s3";
+            ldpp_dout(this, 4) << "Cannot copy cloud tiered object. Failing with "
+                           << op_ret << dendl;
+            return;
+          }
+        } catch (const buffer::end_of_buffer&) {
+          // ignore empty manifest; it's not cloud-tiered
+        } catch (const std::exception& e) {
+          ldpp_dout(this, 1) << "WARNING: failed to decode object manifest for "
+              << *s->object << ": " << e.what() << dendl;
+        }
+      }
 
-    if (!obj->exists()){
-      op_ret = -ENOENT;
-      return;
+      if (!obj->exists()){
+        op_ret = -ENOENT;
+        return;
+      }
+      lst = obj->get_accounted_size() - 1;
     }
-    lst = obj->get_accounted_size() - 1;
   } else {
     lst = copy_source_range_lst;
   }
   fst = copy_source_range_fst;
 
   // no filters by default
-  rgw::sal::DataProcessor *filter = processor.get();
+  rgw::DataProcessor *filter = processor.get();
+#ifdef WITH_RADOSGW_RADOS
+  if (multipart_part_session) {
+    filter = &*multipart_part_session;
+  }
 
-  const auto& compression_type = driver->get_compression_type(*pdest_placement);
+  if (write_session) {
+    filter = &*write_session;
+  }
+#endif
+
+  const auto& compression_type =
+#ifdef WITH_RADOSGW_RADOS
+    native_target
+      ? s->penv.salad_rados->get().svc.zone->get_zone_params().get_compression_type(*pdest_placement)
+      :
+#endif
+    driver->get_compression_type(*pdest_placement);
   CompressorRef plugin;
   std::optional<RGWPutObj_Compress> compressor;
   std::optional<RGWPutObj_Torrent> torrent;
@@ -5103,7 +5618,21 @@ void RGWPutObj::execute(optional_yield y)
         compressor.emplace(s->cct, plugin, filter);
         filter = &*compressor;
         // always send incompressible hint when rgw is itself doing compression
-        s->object->set_compressed();
+#ifdef WITH_RADOSGW_RADOS
+        if (native_target) {
+          if (multipart) {
+            multipart_part_session->set_compressed();
+          }
+
+          if (!multipart) {
+            write_session->set_compressed();
+          }
+        }
+#endif
+
+        if (!native_target) {
+          s->object->set_compressed();
+        }
       }
     }
     if (torrent = get_torrent_filter(filter); torrent) {
@@ -5212,7 +5741,9 @@ void RGWPutObj::execute(optional_yield y)
     }
     s->obj_size = ofs;
     s->rdma_bytes_transferred = ofs;
-    s->object->set_obj_size(ofs);
+    if (!native_target) {
+      s->object->set_obj_size(ofs);
+    }
   } else {
     tracepoint(rgw_op, before_data_transfer, s->req_id.c_str());
     do {
@@ -5239,7 +5770,9 @@ void RGWPutObj::execute(optional_yield y)
       }
 
       if (need_calc_md5) {
-        hash.Update((const unsigned char *)data.c_str(), data.length());
+        for (const auto& fragment : data.buffers()) {
+          hash.Update(reinterpret_cast<const unsigned char*>(fragment.c_str()), fragment.length());
+        }
       }
 
       op_ret = filter->process(std::move(data), ofs);
@@ -5264,7 +5797,13 @@ void RGWPutObj::execute(optional_yield y)
       return;
     }
     s->obj_size = ofs;
-    s->object->set_obj_size(ofs);
+    if (!native_target) {
+      s->object->set_obj_size(ofs);
+    }
+  }
+
+  if (native_target && !multipart) {
+    s->resolved_object->size = ofs;
   }
 
   /* For AEAD modes, ensure ORIGINAL_SIZE is set now that final size is known.
@@ -5288,7 +5827,7 @@ void RGWPutObj::execute(optional_yield y)
     return;
   }
 
-  op_ret = s->bucket->check_quota(this, quota, s->obj_size, y);
+  op_ret = check_object_write_quota(*this, *s, quota, s->obj_size, y, native_target);
   if (op_ret < 0) {
     ldpp_dout(this, 20) << "second check_quota() returned op_ret=" << op_ret << dendl;
     return;
@@ -5315,7 +5854,7 @@ void RGWPutObj::execute(optional_yield y)
         << ", blocks=" << cs_info.blocks.size() << dendl;
   }
   if (torrent) {
-    auto bl = torrent->bencode_torrent(s->object->get_name());
+    auto bl = torrent->bencode_torrent(s->object_key.name);
     if (bl.length()) {
       ldpp_dout(this, 20) << "storing " << bl.length()
          << " bytes of torrent info in " << RGW_ATTR_TORRENT << dendl;
@@ -5323,11 +5862,11 @@ void RGWPutObj::execute(optional_yield y)
     }
   }
 
-  buf_to_hex(m, std::back_inserter(calc_md5));
+  etag.clear();
+  etag.reserve(CEPH_CRYPTO_MD5_DIGESTSIZE * 2);
+  buf_to_hex(m, std::back_inserter(etag));
 
-  etag = calc_md5;
-
-  if (supplied_md5_b64 && (calc_md5 != supplied_md5)) {
+  if (supplied_md5_b64 && (etag != supplied_md5)) {
     op_ret = -ERR_BAD_DIGEST;
     return;
   }
@@ -5343,14 +5882,32 @@ void RGWPutObj::execute(optional_yield y)
     }
   }
 
-  RGWBucketSyncPolicyHandlerRef policy_handler;
-  op_ret = driver->get_sync_policy_handler(this, std::nullopt, s->bucket->get_key(), &policy_handler, s->yield);
+  const auto exports_object = [&]() -> std::expected<bool, int> {
+#ifdef WITH_RADOSGW_RADOS
+    if ((native_target || s->salad_native_bucket) && s->penv.salad_rados) {
+      return salad_integration::rados_bucket_exports_object(
+        *this, s->penv.salad_rados->get(), rados_bucket_for(*s),
+        s->object_key.name, obj_tags, s->yield);
+    }
+#endif
 
-  if (op_ret < 0) {
-    ldpp_dout(this, 0) << "failed to read sync policy for bucket: " << s->bucket << dendl;
+    RGWBucketSyncPolicyHandlerRef policy;
+    if (const auto ret = driver->get_sync_policy_handler(
+          this, std::nullopt, s->bucket->get_key(), &policy, s->yield); ret < 0) {
+      return std::unexpected {ret};
+    }
+
+    return policy && policy->bucket_exports_object(s->object->get_name(), obj_tags);
+  }();
+
+  if (!exports_object) {
+    op_ret = exports_object.error();
+    ldpp_dout(this, 0)
+      << "failed to read sync policy for bucket: " << bucket->bucket << dendl;
     return;
   }
-  if (policy_handler && policy_handler->bucket_exports_object(s->object->get_name(), obj_tags)) {
+
+  if (*exports_object) {
     bufferlist repl_bl;
     repl_bl.append("PENDING");
     emplace_attr(RGW_ATTR_OBJ_REPLICATION_STATUS, std::move(repl_bl));
@@ -5406,6 +5963,9 @@ void RGWPutObj::execute(optional_yield y)
   }
 
   populate_with_generic_attrs(s, attrs);
+  if ("s3" == s->dialect) {
+    rgw::s3::retain_user_metadata(s->info.x_meta_map);
+  }
   op_ret = rgw_get_request_metadata(this, s->cct, s->info, attrs);
 
   if (op_ret < 0) {
@@ -5433,12 +5993,31 @@ void RGWPutObj::execute(optional_yield y)
     obj_retention->encode(obj_retention_bl);
     emplace_attr(RGW_ATTR_OBJECT_RETENTION, std::move(obj_retention_bl));
   }
+
+#ifdef WITH_RADOSGW_RADOS
+  if (native_target && !multipart && !native_notification->topics.empty()) {
+    rgw::notify::capture_object_attributes(*native_notification, attrs);
+  }
+#endif
  
   if (!multipart) {
-    op_ret = rgw::bucketlogging::log_record(driver, rgw::bucketlogging::LoggingType::Journal, s->object.get(), s, canonical_name(), etag, s->object->get_size(), this, y, false, false, false);
-    if (op_ret  < 0) {
+#ifdef WITH_RADOSGW_RADOS
+    if (native_target) {
+      op_ret = rgw::bucketlogging::log_record(
+        driver, rgw::bucketlogging::LoggingType::Journal, nullptr, s,
+        canonical_name(), etag, s->obj_size, this, y, false, false, false);
+    }
+#endif
+
+    if (!native_target) {
+      op_ret = rgw::bucketlogging::log_record(
+        driver, rgw::bucketlogging::LoggingType::Journal, s->object.get(), s,
+        canonical_name(), etag, s->object->get_size(), this, y, false, false, false);
+    }
+
+    if (op_ret < 0) {
       return;
-   }
+    }
   }
 
   // don't track the individual parts of multipart uploads. they replicate in
@@ -5448,17 +6027,135 @@ void RGWPutObj::execute(optional_yield y)
   tracepoint(rgw_op, processor_complete_enter, s->req_id.c_str());
   const req_context rctx{this, s->yield, s->trace.get()};
 
-  op_ret =
-    processor->complete(s->obj_size, etag, &mtime, real_time(), attrs,
-			cksum, (delete_at ? *delete_at : real_time()),
-			if_match, if_nomatch,
-			(user_data.empty() ? nullptr : &user_data),
-			nullptr, nullptr, rctx, complete_flags);
+#ifdef WITH_RADOSGW_RADOS
+  if (native_target) {
+    const auto write_user_data = user_data.empty()
+      ? std::optional<std::reference_wrapper<const std::string>> {}
+      : std::optional {std::cref(user_data)};
+
+    if (multipart) {
+      const auto completion =
+        salad_integration::rados_multipart_part_completion {
+          .attrs = attrs,
+          .checksum = cksum,
+          .context = rctx,
+          .etag = etag,
+          .user_data = write_user_data,
+          .if_match = if_match,
+          .if_none_match = if_nomatch,
+          .set_mtime = real_time(),
+          .delete_at = delete_at ? *delete_at : real_time(),
+          .size = s->obj_size,
+          .flags = complete_flags
+        };
+      auto outcome = std::move(*multipart_part_session).complete(
+        *this, completion);
+
+      if (!outcome) {
+        op_ret = salad::rgw::report_mutation_failure(
+          *this, "multipart part", outcome.error());
+      }
+
+      if (outcome) {
+        op_ret = 0;
+        mtime = salad_bridge::convert_time(
+          outcome->mtime);
+
+        salad::rgw::report_deferred_effect_failure(
+          *this, "multipart part", outcome->post_commit_error);
+      }
+    }
+
+    if (!multipart) {
+      const auto completion =
+        salad_integration::rados_object_write_completion {
+        .attrs = attrs,
+        .checksum = cksum,
+        .context = rctx,
+        .etag = etag,
+        .user_data = write_user_data,
+        .if_match = if_match,
+        .if_none_match = if_nomatch,
+        .set_mtime = real_time(),
+        .delete_at = delete_at ? *delete_at : real_time(),
+        .size = s->obj_size,
+        .log_operation = 0 != (complete_flags & rgw::sal::FLAG_LOG_OP)
+      };
+      auto outcome = std::move(*write_session).complete(*this, completion);
+
+      if (!outcome) {
+        op_ret = salad::rgw::report_mutation_failure(
+          *this, "PutObject", outcome.error());
+        if (native_authorized_version &&
+            salad_op::mutation_failure_kind::not_committed == outcome.error().kind &&
+            (-ECANCELED == op_ret || -ERANGE == op_ret || -EOVERFLOW == op_ret || -ENOENT == op_ret)) {
+          op_ret = -ERR_OPERATION_ABORTED;
+        }
+      }
+
+      if (outcome) {
+        op_ret = 0;
+        write_receipt.emplace(std::move(*outcome));
+        mtime = salad_bridge::convert_time(
+          write_receipt->mtime);
+        s->resolved_object->mtime = mtime;
+        s->resolved_object->size = write_receipt->size;
+        if (append) {
+          cur_accounted_size = write_receipt->size;
+        }
+
+        salad::rgw::report_deferred_effect_failure(
+          *this, "PutObject", write_receipt->post_commit_error);
+      }
+    }
+  }
+
+#endif
+
+  if (!native_target) {
+    op_ret = processor->complete(
+      s->obj_size, etag, &mtime, real_time(), attrs, cksum,
+      delete_at ? *delete_at : real_time(), if_match, if_nomatch,
+      user_data.empty() ? nullptr : &user_data, nullptr, nullptr, rctx,
+      complete_flags);
+  }
   tracepoint(rgw_op, processor_complete_exit, s->req_id.c_str());
   if (op_ret < 0) {
     return;
   }
-  auto ret = res->publish_commit(this, s->obj_size, mtime, etag, s->object->get_instance());
+
+#ifdef WITH_RADOSGW_RADOS
+  if (native_target) {
+    if (multipart) {
+      return;
+    }
+
+    ceph_assert(write_receipt);
+    ceph_assert(native_notification);
+
+    if (salad_op::object_write_disposition::committed ==
+        write_receipt->disposition) {
+      const auto notified = rgw::notify::publish_commit(
+        nullptr, write_receipt->size,
+        salad_bridge::convert_time(write_receipt->mtime),
+        write_receipt->etag, write_receipt->object.instance,
+        *native_notification, this);
+
+      if (notified < 0) {
+        ldpp_dout_fmt(
+          this, 1,
+          "Notification publication failed after SALad PutObject committed: {}",
+          notified);
+      }
+    }
+
+    version_id = std::move(write_receipt->object.instance);
+
+    return;
+  }
+#endif
+
+  auto ret = legacy_notification->publish_commit(this, s->obj_size, mtime, etag, s->object->get_instance());
   if (ret < 0) {
     ldpp_dout(this, 1) << "ERROR: publishing notification failed, with error: " << ret << dendl;
     // too late to rollback operation, hence op_ret is not set here
@@ -5478,18 +6175,40 @@ int RGWPostObj::init_processing(optional_yield y)
     return ret;
   }
 
+#ifdef WITH_RADOSGW_RADOS
+  if (s->salad_native_bucket && !supports_rados_object_write(
+        s->penv.salad_rados->get(), object_write_route_features_for(*s))) {
+    salad_integration::bind_compatibility_bucket(*driver, *s);
+    salad_integration::bind_compatibility_object(*driver, *s);
+    s->salad_native_bucket.reset();
+  }
+#endif
+
   return RGWOp::init_processing(y);
 }
 
 int RGWPostObj::verify_permission(optional_yield y)
 {
+  rgw_add_to_iam_environment(s->env, "s3:x-amz-acl", s->canned_acl);
+  salad::rgw::add_request_tags(*s, s->tagset);
   // add server-side encryption headers
   rgw_iam_add_crypt_attrs(s->env, s->info.crypt_attribute_map);
+  const auto [existing_tags, resource_tags] = rgw_check_policy_condition(this, s, false);
+  if (resource_tags) {
+    rgw_iam_add_buckettags(this, s);
+  }
 
   ldpp_dout(this, 20) << "user policy count=" << s->iam_identity_policies.size() << dendl;
 
-  if (!verify_bucket_permission(this, s, ARN(s->object->get_obj()),
+  const auto destination = s->object ? ARN(s->object->get_obj())
+    : ARN(s->get_bucket_info()->bucket, s->object_key.name);
+  if (!verify_bucket_permission(this, s, destination,
                                 rgw::IAM::s3PutObject)) {
+    return -EACCES;
+  }
+
+  if ("s3" == s->dialect && !s->tagset.get_tags().empty() &&
+      !verify_bucket_permission(this, s, destination, rgw::IAM::s3PutObjectTagging)) {
     return -EACCES;
   }
 
@@ -5503,30 +6222,44 @@ void RGWPostObj::pre_exec()
 
 void RGWPostObj::execute(optional_yield y)
 {
-  boost::optional<RGWPutObj_Compress> compressor;
-  CompressorRef plugin;
-  std::string supplied_md5;
-  supplied_md5.reserve(CEPH_CRYPTO_MD5_DIGESTSIZE * 2);
+#ifdef WITH_RADOSGW_RADOS
+  const bool native_swift_target =
+    "swift" == s->dialect && s->bucket && s->penv.salad_rados &&
+    salad_api::route_enabled(*this, salad_api::request_route::put_object) &&
+    supports_rados_object_write(
+      s->penv.salad_rados->get(), object_write_route_features_for(*s));
+  const bool native_target = native_swift_target || (s->salad_native_bucket && !s->bucket);
+  auto* native_bucket = native_target ? &rados_bucket_for(*s) : nullptr;
+  auto write_trace = s->trace->GetContext();
+#else
+  constexpr bool native_target = false;
+#endif
 
-  // make reservation for notification if needed
-  std::unique_ptr<rgw::sal::Notification> res
-    = driver->get_notification(s->object.get(), s->src_object.get(), s,
-			       rgw::notify::ObjectCreatedPost, y);
-  op_ret = res->publish_reserve(this);
-  if (op_ret < 0) {
-    return;
+  std::string supplied_md5;
+
+  std::optional<std::map<std::string, bufferlist>> form_attrs;
+  if ("swift" == s->dialect) {
+    form_attrs.emplace(attrs);
   }
 
   /* Start iteration over data fields. It's necessary as Swift's FormPost
    * is capable to handle multiple files in single form. */
   do {
+    ofs = 0;
+    s->obj_size = 0;
+    cksum.reset();
+    if (form_attrs) {
+      attrs = *form_attrs;
+    }
+    const auto filename = get_current_filename();
     unsigned char m[CEPH_CRYPTO_MD5_DIGESTSIZE];
     MD5 hash;
     // Allow use of MD5 digest in FIPS mode for non-cryptographic purposes
     hash.SetFlags(EVP_MD_CTX_FLAG_NON_FIPS_ALLOW);
     ceph::buffer::list bl, aclbl;
 
-    op_ret = s->bucket->check_quota(this, quota, s->content_length, y);
+    // The HTTP length includes form fields; account the file after streaming.
+    op_ret = check_object_write_quota(*this, *s, quota, 0, y, native_target);
     if (op_ret < 0) {
       return;
     }
@@ -5543,33 +6276,88 @@ void RGWPostObj::execute(optional_yield y)
       }
 
       supplied_md5.clear();
+      supplied_md5.reserve(CEPH_CRYPTO_MD5_DIGESTSIZE * 2);
       buf_to_hex(std::span{supplied_md5_bin, CEPH_CRYPTO_MD5_DIGESTSIZE}, std::back_inserter(supplied_md5));
       ldpp_dout(this, 15) << "supplied_md5=" << supplied_md5 << dendl;
     }
 
-    std::unique_ptr<rgw::sal::Object> obj =
-		     s->bucket->get_object(rgw_obj_key(get_current_filename()));
-    if (s->bucket->versioning_enabled()) {
-      obj->gen_rand_obj_instance_name();
-    }
-
+    std::unique_ptr<rgw::sal::Object> obj;
     std::unique_ptr<rgw::sal::Writer> processor;
-    // every file needs a tail tag of its own, not the req_id shared by the whole post
+    // Each form file needs a distinct tail tag, including repeated destination names.
     std::string tag;
     append_rand_alpha(s->cct, s->req_id, tag, 32);
-    processor = driver->get_atomic_writer(this, s->yield, obj.get(),
-					 s->owner,
-					 &s->dest_placement, 0, tag);
-    op_ret = processor->prepare(s->yield);
-    if (op_ret < 0) {
-      return;
+#ifdef WITH_RADOSGW_RADOS
+    std::optional<salad_integration::rados_object_write_session> writer;
+    std::optional<rgw::notify::reservation_t> native_notification;
+    if (native_target) {
+      auto key = native_swift_target ? rgw_obj_key {filename} : s->object_key;
+      key.name = filename;
+      if (native_bucket->versioning_enabled()) {
+        salad_integration::generate_rados_object_instance(s->penv.salad_rados->get(), key);
+      }
+      auto& reservation = native_notification.emplace(
+        *this, s->penv.salad_rados->get(), *s, *native_bucket,
+        s->bucket_attrs, key, attrs, y);
+      const std::array events {rgw::notify::ObjectCreatedPost};
+      op_ret = rgw::notify::publish_reserve(this, events, reservation, nullptr);
+      if (op_ret < 0) {
+        return;
+      }
+      auto prepared = salad_integration::prepare_rados_object_write(
+        *this, s->penv.salad_rados->get(),
+        salad_integration::rados_object_write_request {
+          .bucket = *native_bucket,
+          .object = key,
+          .owner = s->owner,
+          .tail_placement = s->dest_placement,
+          .operation_tag = tag,
+          .trace = write_trace
+        }, y);
+      if (!prepared) {
+        op_ret = prepared.error();
+        return;
+      }
+      writer.emplace(std::move(*prepared));
+      s->object_key = key;
+      s->resolved_object = rgw_resolved_object {.key = std::move(key)};
+      ldpp_dout(this, 20) << "SALad Browser POST native writer: object="
+                        << s->object_key.name << dendl;
+    }
+#endif
+    std::unique_ptr<rgw::sal::Notification> res;
+    if (!native_target) {
+      rgw_obj_key key;
+      key.name = filename;
+      obj = s->bucket->get_object(key);
+      if (s->bucket->versioning_enabled()) {
+        obj->gen_rand_obj_instance_name();
+      }
+      res = driver->get_notification(obj.get(), s->src_object.get(), s,
+                                     rgw::notify::ObjectCreatedPost, y);
+      op_ret = res->publish_reserve(this);
+      if (op_ret < 0) {
+        return;
+      }
+      processor = driver->get_atomic_writer(
+        this, s->yield, obj.get(), s->owner, &s->dest_placement, 0, tag);
+      op_ret = processor->prepare(s->yield);
+      if (op_ret < 0) {
+        return;
+      }
     }
 
+    CompressorRef plugin;
+    boost::optional<RGWPutObj_Compress> compressor;
     std::unique_ptr<rgw::putobj::RGWPutObj_Cksum> cksum_filter;
     std::unique_ptr<rgw::sal::DataProcessor> encrypt;
 
     /* No filters by default. */
     rgw::sal::DataProcessor *filter = processor.get();
+#ifdef WITH_RADOSGW_RADOS
+    if (native_target) {
+      filter = &*writer;
+    }
+#endif
 
     /* last filter runs first */
     op_ret = get_encrypt_filter(&encrypt, filter);
@@ -5588,6 +6376,11 @@ void RGWPostObj::execute(optional_yield y)
         } else {
           compressor.emplace(s->cct, plugin, filter);
           filter = &*compressor;
+#ifdef WITH_RADOSGW_RADOS
+          if (native_target) {
+            writer->set_compressed();
+          }
+#endif
         }
       }
     }
@@ -5622,8 +6415,9 @@ void RGWPostObj::execute(optional_yield y)
         break;
       }
 
-      /* XXXX we should modernize to use component buffers? */
-      hash.Update((const unsigned char *)data.c_str(), data.length());
+      for (const auto& fragment : data.buffers()) {
+        hash.Update(reinterpret_cast<const unsigned char *>(fragment.c_str()), fragment.length());
+      }
       op_ret = filter->process(std::move(data), ofs);
       if (op_ret < 0) {
         return;
@@ -5649,8 +6443,15 @@ void RGWPostObj::execute(optional_yield y)
     }
 
     s->obj_size = ofs;
-    s->object->set_obj_size(ofs);
-    obj->set_obj_size(ofs);
+    if (!native_target) {
+      s->object->set_obj_size(ofs);
+      obj->set_obj_size(ofs);
+    }
+#ifdef WITH_RADOSGW_RADOS
+    if (native_target) {
+      s->resolved_object->size = ofs;
+    }
+#endif
 
     /* For AEAD modes, always overwrite ORIGINAL_SIZE with the actual file
      * payload size. set_gcm_plaintext_size() stored s->content_length which,
@@ -5663,7 +6464,7 @@ void RGWPostObj::execute(optional_yield y)
       }
     }
 
-    op_ret = s->bucket->check_quota(this, quota, s->obj_size, y);
+    op_ret = check_object_write_quota(*this, *s, quota, s->obj_size, y, native_target);
     if (op_ret < 0) {
       return;
     }
@@ -5730,7 +6531,46 @@ void RGWPostObj::execute(optional_yield y)
     }
 
     const req_context rctx{this, s->yield, s->trace.get()};
-    op_ret = processor->complete(s->obj_size, etag, nullptr, real_time(),
+    op_ret = rgw::bucketlogging::log_record(
+      driver, rgw::bucketlogging::LoggingType::Journal, obj.get(), s,
+      canonical_name(), etag, s->obj_size, this, y, false, false, false);
+    if (op_ret < 0) {
+      return;
+    }
+#ifdef WITH_RADOSGW_RADOS
+    if (native_target) {
+      if (!native_notification->topics.empty()) {
+        rgw::notify::capture_object_attributes(*native_notification, attrs);
+      }
+      auto completed = std::move(*writer).complete(
+        *this, salad_integration::rados_object_write_completion {
+          .attrs = attrs,
+          .checksum = cksum,
+          .context = rctx,
+          .etag = etag,
+          .delete_at = delete_at ? *delete_at : real_time(),
+          .size = s->obj_size
+        });
+      if (!completed) {
+        op_ret = salad::rgw::report_mutation_failure(*this, "Browser POST", completed.error());
+        return;
+      }
+      op_ret = 0;
+      const auto mtime = salad_bridge::convert_time(completed->mtime);
+      s->resolved_object->mtime = mtime;
+      salad::rgw::report_deferred_effect_failure(*this, "Browser POST", completed->post_commit_error);
+      if (salad_op::object_write_disposition::committed == completed->disposition) {
+        const auto notified = rgw::notify::publish_commit(
+          nullptr, completed->size, mtime, completed->etag, completed->object.instance,
+          *native_notification, this);
+        salad::rgw::report_deferred_effect_failure(*this, "Browser POST notification",
+                                      notified < 0 ? std::optional {notified} : std::nullopt);
+      }
+      continue;
+    }
+#endif
+    real_time mtime;
+    op_ret = processor->complete(s->obj_size, etag, &mtime, real_time(),
 				 attrs, cksum,
 				 (delete_at ? *delete_at : real_time()),
 				 nullptr, nullptr, nullptr, nullptr, nullptr,
@@ -5738,17 +6578,15 @@ void RGWPostObj::execute(optional_yield y)
     if (op_ret < 0) {
       return;
     }
+    s->object->set_mtime(mtime);
+    s->object->set_instance(obj->get_instance());
 
-    /* XXX shouldn't we have an op-counter update here? */
-
+    const int notified = res->publish_commit(this, ofs, mtime, etag, obj->get_instance());
+    if (notified < 0) {
+      ldpp_dout(this, 1) << "ERROR: publishing notification failed, with error: "
+                        << notified << dendl;
+    }
   } while (is_next_file_to_upload());
-
-  // send request to notification manager
-  int ret = res->publish_commit(this, ofs, s->object->get_mtime(), etag, s->object->get_instance());
-  if (ret < 0) {
-    ldpp_dout(this, 1) << "ERROR: publishing notification failed, with error: " << ret << dendl;
-    // too late to rollback operation, hence op_ret is not set here
-  }
 } /* RGWPostObj::execute() */
 
 void RGWPutMetadataAccount::filter_out_temp_url(map<string, bufferlist>& add_attrs,
@@ -5973,17 +6811,91 @@ void RGWPutMetadataObject::execute(optional_yield y)
 
 int RGWRestoreObj::init_processing(optional_yield y)
 {
-  int op_ret = get_params(y);
-  if (op_ret < 0) {
-    return op_ret;
+  if (const auto ret = get_params(y); ret < 0) {
+    return ret;
+  }
+  if (const auto ret = RGWOp::init_processing(y); ret < 0) {
+    return ret;
   }
 
-  return RGWOp::init_processing(y);
+#ifdef WITH_RADOSGW_RADOS
+  if (s->salad_native_bucket) {
+    namespace sal = rgw::sal;
+
+    const auto compatibility = [this] {
+      // The retained session borrows this bucket:
+      salad_metadata.reset();
+      salad_integration::bind_compatibility_bucket(*driver, *s);
+      salad_integration::bind_compatibility_object(*driver, *s);
+      s->salad_native_bucket.reset();
+      op_ret = 0;
+    };
+    const auto features = salad_integration::object_metadata_route_features_for(*this, *s);
+    ceph_assert(features);
+    const auto observation = salad::rgw::observe_object_permissions(
+      *this, *s, *features, y);
+    if (observation && *observation < 0) {
+      return *observation;
+    }
+    if (!observation) {
+      compatibility();
+    }
+    if (salad_metadata) {
+      op_ret = salad_metadata->found() ? -ERR_INVALID_OBJECT_STATE : -ENOENT;
+      try {
+        const auto found = salad_metadata->attrs.find(RGW_ATTR_MANIFEST);
+        if (found != salad_metadata->attrs.end()) {
+          RGWObjManifest manifest;
+          auto input = found->second.cbegin();
+          decode(manifest, input);
+          if (manifest.is_tier_type_s3()) {
+            auto status = rgw::restore::RGWRestoreStatus::None;
+            if (const auto attr = salad_metadata->attrs.find(RGW_ATTR_RESTORE_STATUS);
+                attr != salad_metadata->attrs.end()) {
+              auto encoded = attr->second.cbegin();
+              decode(status, encoded);
+            }
+            op_ret = status == rgw::restore::RGWRestoreStatus::RestoreAlreadyInProgress ||
+                     status == rgw::restore::RGWRestoreStatus::CloudRestored
+              ? static_cast<int>(status) : 0;
+          }
+        }
+      } catch (const buffer::error&) {
+        op_ret = -EIO;
+      }
+      accept_salad_metadata_status(salad_metadata->status);
+      auto key = s->object_key;
+      key.instance = salad_metadata->version_id;
+      s->resolved_object = rgw_resolved_object {
+        .key = std::move(key), .size = salad_metadata->size, .mtime = salad_metadata->lastmod
+      };
+      ldpp_dout(this, 20) << "SALad Restore native metadata: object=" << s->object_key.name
+                        << " action=" << op_ret << dendl;
+    }
+  }
+#endif
+
+  return 0;
 }
 
 int RGWRestoreObj::verify_permission(optional_yield y)
 {
-  if (!verify_bucket_permission(this, s, ARN(s->object->get_obj()),
+  const auto [existing_tags, resource_tags] = rgw_check_policy_condition(this, s);
+  if (existing_tags || resource_tags) {
+    const auto ret =
+#ifdef WITH_RADOSGW_RADOS
+      salad_metadata
+      ? salad::rgw::add_iam_tags(*s, s->tagset, s->env, salad_metadata->attrs, existing_tags, resource_tags)
+      :
+#endif
+      rgw_iam_add_objtags(this, s, existing_tags, resource_tags);
+    if (ret < 0 && ret != -ENOENT) {
+      return ret;
+    }
+  }
+
+  const auto target = ARN(s->get_bucket_info()->bucket, s->object_key.name);
+  if (!verify_bucket_permission(this, s, target,
                                 rgw::IAM::s3RestoreObject)) {
     return -EACCES;
   }
@@ -6002,22 +6914,145 @@ void RGWRestoreObj::execute(optional_yield y)
     op_ret = -ERR_NO_SUCH_BUCKET;
     return;
   }
-  
+
+#ifdef WITH_RADOSGW_RADOS
+  if (salad_metadata) {
+    namespace notify = rgw::notify;
+    namespace restore = rgw::restore;
+    namespace sal = rgw::sal;
+
+    if (op_ret < 0 || op_ret == static_cast<int>(rgw::restore::RGWRestoreStatus::RestoreAlreadyInProgress)) {
+      if (op_ret == -ERR_INVALID_OBJECT_STATE) {
+        s->err.message = "only cloud tier object can be restored";
+      }
+      return;
+    }
+    try {
+      if (op_ret == 0) {
+        auto *const service = driver->get_rgwrestore();
+        if (!service) {
+          op_ret = -EIO;
+          return;
+        }
+        auto& bucket = *s->get_bucket_info();
+        auto resolved_tier = restore::cloud_tier_for(
+          s->penv.salad_rados->get().svc.zone->get_zonegroup(), bucket.placement_rule,
+          salad_metadata->attrs);
+        if (!resolved_tier) {
+          op_ret = resolved_tier.error();
+          if (op_ret == -EINVAL) {
+            s->err.message = "failed to restore object";
+          }
+          return;
+        }
+        const auto& tier = resolved_tier->get();
+
+        auto key = s->resolved_object->key;
+        if (!bucket.versioned() && key.have_null_instance()) {
+          key.instance.clear();
+        }
+        restore::RestoreEntry entry {
+          .bucket = bucket.bucket,
+          .obj_key = key,
+          .days = expiry_days,
+          .zone_id = driver->get_zone()->get_id()
+        };
+        std::string etag;
+        if (const auto attr = salad_metadata->attrs.find(RGW_ATTR_ETAG);
+            attr != salad_metadata->attrs.end()) {
+          etag = rgw_bl_str(attr->second);
+        }
+        notify::reservation_t notification {
+          *this, s->penv.salad_rados->get(), bucket, s->bucket_attrs, key,
+          salad_metadata->attrs, "rgw restore", bucket.bucket.tenant, "0", y
+        };
+        const std::array events {notify::ObjectRestoreInitiated};
+        op_ret = notify::publish_reserve(this, events, notification, nullptr);
+        if (op_ret < 0) {
+          return;
+        }
+        auto update_status = [this, y](const rgw::restore::RGWRestoreStatus status) {
+          sal::Attrs attrs;
+          encode(status, attrs[RGW_ATTR_RESTORE_STATUS]);
+          return salad::rgw::mutate_object_attributes(
+            *this, driver, *s, *salad_metadata, std::move(attrs), {}, y, false);
+        };
+        if (service->durable_admission_enabled()) {
+          auto intent = restore::make_restore_intent(
+            *this, s->penv.salad_rados->get(),
+            s->penv.salad_rados->get().svc.zone->get_zonegroup(), bucket, key,
+            salad_metadata->attrs, tier, y);
+          if (!intent) {
+            op_ret = intent.error();
+            return;
+          }
+          entry.intent = std::move(*intent);
+          op_ret = salad::rgw::log_object_mutation(*this, driver, *s, *salad_metadata, y);
+          if (op_ret < 0) {
+            return;
+          }
+          op_ret = service->restore_obj_from_cloud(std::move(entry), bucket, *this, y);
+        }
+        if (!service->durable_admission_enabled()) {
+          op_ret = service->restore_obj_from_cloud(
+            std::move(entry), tier.tier_type, update_status, *this, y);
+        }
+        if (op_ret < 0) {
+          return;
+        }
+        op_ret = notify::publish_commit(
+          nullptr, salad_metadata->size, ceph::real_clock::now(), etag, key.instance,
+          notification, this);
+        return;
+      }
+      if (!restore::is_temporary_restore(salad_metadata->attrs)) {
+        return;
+      }
+      const auto now = ceph::real_clock::now();
+      restore_expiration = expiry_days ? restore::restore_expiration(
+        now, *expiry_days, s->cct->_conf->rgw_restore_debug_interval) : std::nullopt;
+      if (!restore_expiration) {
+        op_ret = -EINVAL;
+        return;
+      }
+      sal::Attrs attrs;
+      restore::encode_restore_expiration(attrs, *restore_expiration, now);
+      op_ret = salad::rgw::mutate_object_attributes(
+        *this, driver, *s, *salad_metadata, std::move(attrs), {}, y, false);
+      if (op_ret >= 0) {
+        op_ret = static_cast<int>(rgw::restore::RGWRestoreStatus::CloudRestored);
+      }
+      return;
+    } catch (const buffer::error&) {
+      op_ret = -EIO;
+      return;
+    }
+  }
+#endif
+
   s->object->set_atomic(true);
-  int op_ret = s->object->get_obj_attrs(y, this);
+  op_ret = s->object->get_obj_attrs(y, this);
   if (op_ret < 0) {
     ldpp_dout(this, 1) << "failed to fetch get_obj_attrs op ret = " << op_ret << dendl;
-    restore_ret = op_ret;
     return;
   }
-  rgw::sal::Attrs attrs;
-  attrs = s->object->get_attrs();
+  auto& attrs = s->object->get_attrs();
   op_ret = handle_cloudtier_obj(s, this, driver, attrs, false, expiry_days, false, y);
-  restore_ret = op_ret;
-  ldpp_dout(this, 20) << "Restore completed of object: " << *s->object << "with op ret: " << restore_ret <<dendl;
-
-  return;
-} 
+  if (op_ret == static_cast<int>(rgw::restore::RGWRestoreStatus::CloudRestored)) {
+    try {
+      if (rgw::restore::is_temporary_restore(attrs)) {
+        if (const auto attr = attrs.find(RGW_ATTR_RESTORE_EXPIRY_DATE); attr != attrs.end()) {
+          auto input = attr->second.cbegin();
+          decode(restore_expiration.emplace(), input);
+        }
+      }
+    } catch (const buffer::error&) {
+      op_ret = -EIO;
+    }
+  }
+  ldpp_dout(this, 20) << "Restore completed of object: " << *s->object
+                    << " with op ret: " << op_ret << dendl;
+}
 
 int RGWDeleteObj::handle_slo_manifest(bufferlist& bl, optional_yield y)
 {
@@ -6073,22 +7108,109 @@ int RGWDeleteObj::handle_slo_manifest(bufferlist& bl, optional_yield y)
   return 0;
 }
 
+#ifdef WITH_RADOSGW_RADOS
+struct RGWDeleteObj::native_delete_state final {
+  salad_integration::rados_object_delete_session session;
+  std::optional<rgw::notify::reservation_t> notification;
+
+  explicit native_delete_state(
+    salad_integration::rados_object_delete_session session)
+    : session(std::move(session))
+  {
+  }
+};
+#endif
+
+RGWDeleteObj::RGWDeleteObj()
+  : delete_marker(false),
+    multipart_delete(false),
+    no_precondition_error(false),
+    deleter(nullptr),
+    bypass_perm(true),
+    bypass_governance_mode(false)
+{
+}
+
+RGWDeleteObj::~RGWDeleteObj() = default;
+
 int RGWDeleteObj::init_processing(optional_yield y)
 {
-  int ret = get_params(y);
+  const auto ret = get_params(y);
   if (ret) {
     return ret;
   }
+
+#ifdef WITH_RADOSGW_RADOS
+  if (const auto native_rados = s->penv.salad_rados;
+      native_rados && (s->salad_native_bucket ||
+        ("swift" == s->dialect && s->bucket &&
+         salad_api::route_enabled(*this, salad_api::request_route::delete_object)))) {
+    auto& bucket = rados_bucket_for(*s);
+    const auto features = salad_integration::object_delete_route_features {
+      .s3 = "s3" == s->dialect,
+      .swift = "swift" == s->dialect,
+      .multipart = multipart_delete,
+      .expiration = need_object_expiration(),
+      .system_request = s->system_request,
+      .cache_request = s->info.env->exists("HTTP_X_RGW_CACHE_REQUEST"),
+      .website = 0 != (s->prot_flags & RGW_REST_WEBSITE),
+      .swift_versioning = bucket.has_swift_versioning()
+    };
+    auto selected_delete = salad_integration::prepare_rados_object_delete(
+      *this, native_rados->get(),
+      salad_integration::rados_object_delete_target {
+        .bucket = bucket,
+        .object = s->object_key,
+        .features = features
+      },
+      y);
+
+    if (!selected_delete) {
+      return selected_delete.error();
+    }
+
+    if (*selected_delete) {
+      native_delete = std::make_unique<native_delete_state>(
+        std::move(**selected_delete));
+    }
+  }
+
+  if (!native_delete) {
+    salad_integration::bind_compatibility_bucket(*driver, *s);
+    salad_integration::bind_compatibility_object(*driver, *s);
+  }
+#endif
+
   return RGWOp::init_processing(y);
 }
 
 int RGWDeleteObj::verify_permission(optional_yield y)
 {
+#ifdef WITH_RADOSGW_RADOS
+  const auto *const delete_session = native_delete
+    ? &native_delete->session
+    : nullptr;
+#endif
   auto [has_s3_existing_tag, has_s3_resource_tag] = rgw_check_policy_condition(this, s);
-  if (has_s3_existing_tag || has_s3_resource_tag)
-    rgw_iam_add_objtags(this, s, has_s3_existing_tag, has_s3_resource_tag);
+  if (has_s3_existing_tag || has_s3_resource_tag) {
+#ifdef WITH_RADOSGW_RADOS
+    std::ignore = delete_session
+      ? salad::rgw::add_iam_tags(*s, s->tagset, s->env, delete_session->attrs(),
+          has_s3_existing_tag, has_s3_resource_tag)
+      : rgw_iam_add_objtags(
+          this, s, has_s3_existing_tag, has_s3_resource_tag);
+#else
+    std::ignore = rgw_iam_add_objtags(
+      this, s, has_s3_existing_tag, has_s3_resource_tag);
+#endif
+  }
 
-  const auto arn = ARN{s->object->get_obj()};
+  const auto *const bucket = s->get_bucket_info();
+  if (!bucket) {
+    return -ERR_NO_SUCH_BUCKET;
+  }
+
+  const auto arn = ARN {rgw_obj {bucket->bucket, s->object_key}};
   const auto action = s->object_key.instance.empty() ?
       rgw::IAM::s3DeleteObject :
       rgw::IAM::s3DeleteObjectVersion;
@@ -6097,12 +7219,30 @@ int RGWDeleteObj::verify_permission(optional_yield y)
     return -EACCES;
   }
 
-  if (s->bucket->get_info().obj_lock_enabled() && bypass_governance_mode) {
+  if ("s3" == s->dialect && salad::rgw::specific_entity_tag(if_match)) {
+    const rgw_obj target {bucket->bucket, s->object_key};
+#ifdef WITH_RADOSGW_RADOS
+    if (delete_session) {
+      if (const auto permission = salad::rgw::authorize_object_read(*this, *s, target,
+          delete_session->attrs()); permission < 0) { return permission; }
+    }
+    if (!delete_session)
+#endif
+    {
+      s->object->set_atomic(true);
+      const auto status = s->object->load_obj_state(this, y, true);
+      if (status < 0 && -ENOENT != status) { return status; }
+      if (const auto permission = salad::rgw::authorize_object_read(*this, *s, target,
+          s->object->get_attrs()); permission < 0) { return permission; }
+    }
+  }
+
+  if (bucket->obj_lock_enabled() && bypass_governance_mode) {
     // require s3BypassGovernanceRetention for x-amz-bypass-governance-retention
     bypass_perm = verify_bucket_permission(this, s, arn, rgw::IAM::s3BypassGovernanceRetention);
   }
 
-  if (s->bucket->get_info().mfa_enabled() &&
+  if (bucket->mfa_enabled() &&
       !s->object_key.instance.empty() &&
       !s->mfa_verified) {
     ldpp_dout(this, 5) << "NOTICE: object delete request with a versioned object, mfa auth not provided" << dendl;
@@ -6124,107 +7264,243 @@ void RGWDeleteObj::execute(optional_yield y)
     return;
   }
 
-  if (!rgw::sal::Object::empty(s->object.get())) {
-    uint64_t obj_size = 0;
-    std::string etag;
-    bool null_verid;
-    {
-      int state_loaded = -1;
-      bool check_obj_lock = s->object->have_instance() && s->bucket->get_info().obj_lock_enabled();
-      null_verid = (s->object->get_instance() == "null");
+#ifdef WITH_RADOSGW_RADOS
+  auto *const delete_session = native_delete
+    ? &native_delete->session
+    : nullptr;
+  const bool native_target = nullptr != delete_session;
+  bool delete_committed = false;
+  std::optional<utime_t> native_expiration;
+#else
+  constexpr bool native_target = false;
+#endif
+  if (!native_target && rgw::sal::Object::empty(s->object.get())) {
+    op_ret = -EINVAL;
+    return;
+  }
 
-      op_ret = state_loaded = s->object->load_obj_state(this, s->yield, true);
-      if (op_ret < 0) {
-        if (need_object_expiration() || multipart_delete) {
-          return;
-        }
+  const auto *const bucket = s->get_bucket_info();
+  if (!bucket) {
+    op_ret = -ERR_NO_SUCH_BUCKET;
+    return;
+  }
 
-        if (check_obj_lock) {
-          /* check if obj exists, read orig attrs */
-          if (op_ret == -ENOENT) {
-            /* object maybe delete_marker, skip check_obj_lock*/
-            check_obj_lock = false;
-          } else {
-            return;
+  uint64_t obj_size = 0;
+  std::string etag;
+  const bool null_verid = "null" == s->object_key.instance;
+  {
+    int state_loaded = -1;
+    bool check_obj_lock = !s->object_key.instance.empty() &&
+                          bucket->obj_lock_enabled();
+
+#ifdef WITH_RADOSGW_RADOS
+    if (delete_session) {
+      const auto found = delete_session->found();
+      state_loaded = found ? 0 : -ENOENT;
+      op_ret = state_loaded;
+
+      if (found) {
+        obj_size = delete_session->size();
+        etag = delete_session->etag();
+        if (need_object_expiration()) {
+          // erase() consumes the observed state; retain the deadline value.
+          const auto& attrs = delete_session->attrs();
+          if (const auto attr = attrs.find(RGW_ATTR_DELETE_AT);
+              std::end(attrs) != attr) {
+            try
+             {
+              utime_t deadline;
+              auto input = attr->second.cbegin();
+              decode(deadline, input);
+              if (!deadline.is_zero()) {
+                native_expiration = deadline;
+              }
+             }
+            catch (const buffer::error&)
+             {
+              ldpp_dout(this, 0) << "ERROR: failed to decode "
+                RGW_ATTR_DELETE_AT " attr" << dendl;
+             }
           }
         }
-      } else {
+      }
+    }
+
+    if (!delete_session)
+#endif
+    {
+      op_ret = state_loaded = s->object->load_obj_state(this, s->yield, true);
+      if (0 == op_ret) {
         obj_size = s->object->get_size();
         etag = s->object->get_attrs()[RGW_ATTR_ETAG].to_str();
       }
+    }
 
-      // ignore return value from get_obj_attrs in all other cases
-      op_ret = 0;
-      if (check_obj_lock) {
-        ceph_assert(state_loaded == 0);
-        int object_lock_response = verify_object_lock(this, s->object->get_attrs(), bypass_perm, bypass_governance_mode);
-        if (object_lock_response != 0) {
-          op_ret = object_lock_response;
-          if (op_ret == -EACCES) {
-            s->err.message = "forbidden by object lock";
-          }
-          return;
-        }
+    if (op_ret < 0) {
+      if (need_object_expiration() || multipart_delete) {
+        return;
       }
 
-      if (multipart_delete) {
-        if (state_loaded < 0) {
-          op_ret = -ERR_NOT_SLO_MANIFEST;
+      if (check_obj_lock) {
+        /* check if obj exists, read orig attrs */
+        if (-ENOENT != op_ret) {
           return;
         }
 
-	bufferlist slo_attr;
-	if (s->object->get_attr(RGW_ATTR_SLO_MANIFEST, slo_attr)) {
-          op_ret = handle_slo_manifest(slo_attr, y);
-          if (op_ret < 0) {
-            ldpp_dout(this, 0) << "ERROR: failed to handle slo manifest ret=" << op_ret << dendl;
-          }
-        } else {
-          op_ret = -ERR_NOT_SLO_MANIFEST;
-        }
+        /* object maybe delete_marker, skip check_obj_lock*/
+        check_obj_lock = false;
+      }
+    }
 
+    // ignore return value from get_obj_attrs in all other cases
+    op_ret = 0;
+    if (check_obj_lock) {
+      ceph_assert(state_loaded == 0);
+#ifdef WITH_RADOSGW_RADOS
+      const auto& attrs = delete_session
+        ? delete_session->attrs()
+        : s->object->get_attrs();
+#else
+      const auto& attrs = s->object->get_attrs();
+#endif
+      const auto object_lock_response = verify_object_lock(
+        this, attrs, bypass_perm, bypass_governance_mode);
+      if (object_lock_response != 0) {
+        op_ret = object_lock_response;
+        if (op_ret == -EACCES) {
+          s->err.message = "forbidden by object lock";
+        }
         return;
       }
     }
 
-    // make reservation for notification if needed
-    const auto versioned_object = s->bucket->versioning_enabled();
-    const auto event_type = versioned_object &&
-      s->object_key.instance.empty() ?
-      rgw::notify::ObjectRemovedDeleteMarkerCreated :
-      rgw::notify::ObjectRemovedDelete;
-    std::unique_ptr<rgw::sal::Notification> res
-      = driver->get_notification(s->object.get(), s->src_object.get(), s,
-				event_type, y);
-    op_ret = res->publish_reserve(this);
-    if (op_ret < 0) {
-      return;
-    }
-
-    s->object->set_atomic(true);
-    
-    bool ver_restored = false;
-    op_ret = s->object->swift_versioning_restore(s->owner, s->user->get_id(),
-                                                 ver_restored, this, y);
-    if (op_ret < 0) {
-      return;
-    }
-
-    if (!ver_restored) {
-      uint64_t epoch = 0;
-
-      /* Swift's versioning mechanism hasn't found any previous version of
-       * the object that could be restored. This means we should proceed
-       * with the regular delete path. */
-      op_ret = get_system_versioning_params(s, &epoch, &version_id);
-      if (op_ret < 0) {
-	return;
+    if (multipart_delete) {
+      if (state_loaded < 0) {
+        op_ret = -ERR_NOT_SLO_MANIFEST;
+        return;
       }
 
-      std::unique_ptr<rgw::sal::Object::DeleteOp> del_op = s->object->get_delete_op();
+      bufferlist slo_attr;
+      if (!s->object->get_attr(RGW_ATTR_SLO_MANIFEST, slo_attr)) {
+        op_ret = -ERR_NOT_SLO_MANIFEST;
+        return;
+      }
+
+      op_ret = handle_slo_manifest(slo_attr, y);
+      if (op_ret < 0) {
+        ldpp_dout(this, 0)
+          << "ERROR: failed to handle slo manifest ret=" << op_ret << dendl;
+      }
+
+      return;
+    }
+  }
+
+  // make reservation for notification if needed
+  const auto versioned_object = bucket->versioning_enabled();
+  const auto event_type = versioned_object && s->object_key.instance.empty() ?
+    rgw::notify::ObjectRemovedDeleteMarkerCreated :
+    rgw::notify::ObjectRemovedDelete;
+
+  std::unique_ptr<rgw::sal::Notification> legacy_notification;
+
+#ifdef WITH_RADOSGW_RADOS
+  if (delete_session) {
+    auto& reservation = native_delete->notification.emplace(
+      *this, s->penv.salad_rados->get(), *s,
+      rados_bucket_for(*s), s->bucket_attrs, s->object_key,
+      delete_session->attrs(), y);
+    const std::array event_types {event_type};
+    op_ret = rgw::notify::publish_reserve(
+      this, event_types, reservation, nullptr);
+  }
+
+  if (!delete_session)
+#endif
+  {
+    legacy_notification = driver->get_notification(
+      s->object.get(), s->src_object.get(), s, event_type, y);
+    op_ret = legacy_notification->publish_reserve(this);
+  }
+
+  if (op_ret < 0) {
+    return;
+  }
+
+#ifdef WITH_RADOSGW_RADOS
+  if (!delete_session)
+#endif
+  {
+    s->object->set_atomic(true);
+  }
+
+  bool ver_restored = false;
+#ifdef WITH_RADOSGW_RADOS
+  if (!delete_session)
+#endif
+  {
+    op_ret = s->object->swift_versioning_restore(
+      s->owner, s->user->get_id(), ver_restored, this, y);
+  }
+  if (op_ret < 0) {
+    return;
+  }
+
+  if (!ver_restored) {
+    uint64_t epoch = 0;
+
+    /* Swift's versioning mechanism hasn't found any previous version of
+     * the object that could be restored. This means we should proceed
+     * with the regular delete path. */
+    op_ret = get_system_versioning_params(s, &epoch, &version_id);
+    if (op_ret < 0) {
+      return;
+    }
+
+#ifdef WITH_RADOSGW_RADOS
+    if (delete_session) {
+      const auto request = salad_integration::rados_object_delete_request {
+        .bucket_owner = s->bucket_owner.id,
+        .object_owner = s->owner,
+        .versioning_status = bucket->versioning_status(),
+        .null_version = null_verid,
+        .unmodified_since = unmod_since,
+        .last_modified_match = last_mod_time_match,
+        .size_match = size_match,
+        .etag_match = if_match
+      };
+
+      if ("swift" == s->dialect) {
+        ldpp_dout(this, 20) << "SALad Swift DELETE native: " << s->object_key << dendl;
+      }
+      auto outcome = std::move(*delete_session).erase(*this, request, y);
+
+      if (!outcome) {
+        op_ret = salad::rgw::report_mutation_failure(*this, "DeleteObject", outcome.error());
+      }
+
+      if (outcome) {
+        op_ret = 0;
+        delete_committed = true;
+        delete_marker = outcome->delete_marker;
+        version_id = std::move(outcome->version_id);
+
+        salad::rgw::report_deferred_effect_failure(
+            *this, "DeleteObject", outcome->post_commit_error);
+      }
+    }
+#endif
+
+#ifdef WITH_RADOSGW_RADOS
+    if (!delete_session)
+#endif
+    {
+      std::unique_ptr<rgw::sal::Object::DeleteOp> del_op =
+        s->object->get_delete_op();
       del_op->params.obj_owner = s->owner;
       del_op->params.bucket_owner = s->bucket_owner.id;
-      del_op->params.versioning_status = s->bucket->get_info().versioning_status();
+      del_op->params.versioning_status =
+          s->bucket->get_info().versioning_status();
       del_op->params.unmod_since = unmod_since;
       del_op->params.last_mod_time_match = last_mod_time_match;
       del_op->params.high_precision_time = s->system_request;
@@ -6234,54 +7510,86 @@ void RGWDeleteObj::execute(optional_yield y)
       del_op->params.size_match = size_match;
       del_op->params.if_match = if_match;
 
-      if (s->info.env->get_optional("HTTP_X_RGW_CACHE_REQUEST"))
+      if (s->info.env->get_optional("HTTP_X_RGW_CACHE_REQUEST")) {
         s->object->set_cache_request();
+      }
 
       op_ret = del_op->delete_obj(this, y, rgw::sal::FLAG_LOG_OP);
       if (op_ret >= 0) {
-	delete_marker = del_op->result.delete_marker;
-	version_id = del_op->result.version_id;
-      }
-
-      /* Check whether the object has expired. Swift API documentation
-       * stands that we should return 404 Not Found in such case. */
-      if (need_object_expiration() && s->object->is_expired()) {
-        op_ret = -ENOENT;
-        return;
+        delete_marker = del_op->result.delete_marker;
+        version_id = del_op->result.version_id;
       }
     }
 
-    if (op_ret == 0) {
-      if (auto ret = rgw::bucketlogging::log_record(driver, rgw::bucketlogging::LoggingType::Journal, s->object.get(), s, canonical_name(), etag, obj_size, this, y, false, false, false); ret < 0) {
-          // don't reply with an error in case of failed delete logging
-          ldpp_dout(this, 5) << "WARNING: DELETE operation ignores bucket logging failure: " << ret << dendl;
-      }
-    }
-
-    if (op_ret == -ECANCELED) {
-      op_ret = 0;
-    }
-    if (op_ret == -ERR_PRECONDITION_FAILED && no_precondition_error) {
-      op_ret = 0;
-    }
-
-    auto counters = rgw::op_counters::get(s);
-    rgw::op_counters::inc(counters, l_rgw_op_del_obj, 1);
-    rgw::op_counters::inc(counters, l_rgw_op_del_obj_b, obj_size);
-    rgw::op_counters::tinc(counters, l_rgw_op_del_obj_lat, s->time_elapsed());
-
-    if (op_ret < 0) {
+    /* Check whether the object has expired. Swift API documentation
+     * stands that we should return 404 Not Found in such case. */
+    if (need_object_expiration() &&
+#ifdef WITH_RADOSGW_RADOS
+        (delete_session
+          ? native_expiration && *native_expiration <= ceph_clock_now()
+          : s->object->is_expired())) {
+#else
+        s->object->is_expired()) {
+#endif
+      op_ret = -ENOENT;
       return;
     }
+  }
 
-    // send request to notification manager
-    int ret = res->publish_commit(this, obj_size, ceph::real_clock::now(), etag, version_id);
-    if (ret < 0) {
-      ldpp_dout(this, 1) << "ERROR: publishing notification failed, with error: " << ret << dendl;
-      // too late to rollback operation, hence op_ret is not set here
+  if (op_ret == 0) {
+    auto *const logging_object = native_target ? nullptr : s->object.get();
+    if (auto ret = rgw::bucketlogging::log_record(
+          driver, rgw::bucketlogging::LoggingType::Journal, logging_object, s,
+          canonical_name(), etag, obj_size, this, y, false, false, false);
+        ret < 0) {
+      // don't reply with an error in case of failed delete logging
+      ldpp_dout(this, 5)
+        << "WARNING: DELETE operation ignores bucket logging failure: "
+        << ret << dendl;
     }
-  } else {
-    op_ret = -EINVAL;
+  }
+
+  if (-ECANCELED == op_ret ||
+      (-ERR_PRECONDITION_FAILED == op_ret && no_precondition_error)) {
+    op_ret = 0;
+  }
+
+  auto counters = rgw::op_counters::get(s);
+  rgw::op_counters::inc(counters, l_rgw_op_del_obj, 1);
+  rgw::op_counters::inc(counters, l_rgw_op_del_obj_b, obj_size);
+  rgw::op_counters::tinc(counters, l_rgw_op_del_obj_lat, s->time_elapsed());
+
+  if (op_ret < 0) {
+    return;
+  }
+
+#ifdef WITH_RADOSGW_RADOS
+  if (delete_session && !delete_committed) {
+    return;
+  }
+#endif
+
+  // send request to notification manager
+  int ret = 0;
+
+#ifdef WITH_RADOSGW_RADOS
+  if (delete_session) {
+    ret = rgw::notify::publish_commit(
+      nullptr, obj_size, ceph::real_clock::now(), etag, version_id,
+      *native_delete->notification, this);
+  }
+
+  if (!delete_session)
+#endif
+  {
+    ret = legacy_notification->publish_commit(
+      this, obj_size, ceph::real_clock::now(), etag, version_id);
+  }
+
+  if (ret < 0) {
+    ldpp_dout(this, 1) << "ERROR: publishing notification failed, with error: "
+                       << ret << dendl;
+    // too late to rollback operation, hence op_ret is not set here
   }
 }
 
@@ -6306,8 +7614,12 @@ static bool copy_dest_requests_encryption(req_state* s)
 
 class RGWCopyObjDPF : public RGWRecompressDPF {
   req_state* s;
+  const rgw_bucket& source_bucket;
   std::string normalized_dest_compression;
   std::map<std::string, std::string>& crypt_http_responses;
+#ifdef WITH_RADOSGW_RADOS
+  salad_integration::rados_object_copy_session* native_copy = nullptr;
+#endif
 
 protected:
   int get_decrypt_crypt(const DoutPrefixProvider* dpp,
@@ -6317,8 +7629,12 @@ protected:
   {
     // copy: rgw_s3_prepare_decrypt takes non-const attrs
     auto mutable_attrs = src_attrs;
+    const rgw_crypt_src_identity source_identity {
+      source_bucket.marker, source_bucket.name, s->src_object_key.name
+    };
     return rgw_s3_prepare_decrypt(s, y, mutable_attrs, crypt,
-                                  nullptr, true /* copy_source */);
+                                  nullptr, true /* copy_source */, 0,
+                                  &source_identity);
   }
 
   int get_encrypt_crypt(const DoutPrefixProvider* dpp,
@@ -6356,14 +7672,24 @@ protected:
   }
 
   void mark_compressed() override {
+#ifdef WITH_RADOSGW_RADOS
+    if (native_copy) {
+      native_copy->set_compressed();
+      return;
+    }
+#endif
     s->object->set_compressed();
   }
 
   void on_obj_size_changed(uint64_t new_size) override {
-    // The src_object's in-memory state is what downstream consumers
-    // in RGWCopyObj::execute (bucket logging, publish_commit, op
-    // counters) read via the obj_size reference held by the base.
-    s->src_object->set_obj_size(new_size);
+    // The base updates the shared logical size; compatibility objects also
+    // expose it to their request hooks.
+    if (s->src_object) {
+      s->src_object->set_obj_size(new_size);
+    }
+    if (s->resolved_source_object) {
+      s->resolved_source_object->size = new_size;
+    }
   }
 
   bool dest_requests_encryption() const {
@@ -6371,13 +7697,22 @@ protected:
   }
 
 public:
+#ifdef WITH_RADOSGW_RADOS
+  void bind_native_copy(
+    salad_integration::rados_object_copy_session& session) noexcept
+  {
+    native_copy = &session;
+  }
+#endif
   RGWCopyObjDPF(req_state* s_,
+                const rgw_bucket& source_bucket,
                 uint64_t& obj_size,
                 const rgw::sal::Attrs& src_attrs,
                 const std::string& dest_compression,
                 std::map<std::string, std::string>& crypt_http_responses_)
     : RGWRecompressDPF(s_->cct, obj_size, src_attrs),
       s(s_),
+      source_bucket(source_bucket),
       normalized_dest_compression(dest_compression),
       crypt_http_responses(crypt_http_responses_)
   {}
@@ -6396,12 +7731,7 @@ public:
                                           cs_info) < 0) {
       return true;
     }
-    bool compression_matches =
-        normalized_dest_compression != "random" &&
-        ((!src_compressed && normalized_dest_compression == "none") ||
-         (src_compressed &&
-          cs_info.compression_type == normalized_dest_compression));
-    return !compression_matches;
+    return !rgw_compression_matches(cs_info.compression_type, normalized_dest_compression);
   }
 };
 
@@ -6468,19 +7798,91 @@ int RGWCopyObj::init_processing(optional_yield y)
     return op_ret;
   }
 
-  op_ret = driver->load_bucket(this, rgw_bucket(s->src_tenant_name,
-                                                s->src_bucket_name),
-                               &src_bucket, y);
-  if (op_ret < 0) {
-    if (op_ret == -ENOENT) {
-      op_ret = -ERR_NO_SUCH_BUCKET;
+#ifdef WITH_RADOSGW_RADOS
+  if (!native_source && !src_bucket && s->penv.salad_rados &&
+      salad_api::route_enabled(*this, salad_api::request_route::copy_object)) {
+    auto resolved = salad_integration::resolve_rados_request_resources(
+      *this, s->penv.salad_rados->get(),
+      rgw_bucket(s->src_tenant_name, s->src_bucket_name), y);
+    if (!resolved) {
+      return -ENOENT == resolved.error()
+        ? -ERR_NO_SUCH_BUCKET : resolved.error();
     }
-    return op_ret;
+    retain_native_source(s->penv.salad_rados->get(), std::move(*resolved));
   }
-
-  /* This is the only place the bucket is set on src_object */
-  s->src_object->set_bucket(src_bucket.get());
+  if (!native_source)
+#endif
+  {
+    if (!src_bucket) {
+      op_ret = driver->load_bucket(this, rgw_bucket(s->src_tenant_name,
+                                                   s->src_bucket_name),
+                                  &src_bucket, y);
+      if (op_ret < 0) {
+        if (op_ret == -ENOENT) {
+          op_ret = -ERR_NO_SUCH_BUCKET;
+        }
+        return op_ret;
+      }
+    }
+  }
+#ifdef WITH_RADOSGW_RADOS
+  if (s->salad_native_bucket && !s->bucket) {
+    const auto features = object_copy_route_features_for(
+      *s, s->local_source && source_zone.empty(), copy_if_newer);
+    if (dest_if_match || dest_if_nomatch || !native_source || !salad_integration::supports_rados_object_copy(
+          s->penv.salad_rados->get(), features, source_bucket_info(),
+          *s->salad_native_bucket)) {
+      salad_integration::bind_compatibility_bucket(*driver, *s);
+    }
+  }
+  if (s->bucket) {
+    salad_integration::bind_compatibility_object(*driver, *s);
+  }
+  if (native_source && (!s->salad_native_bucket || s->bucket)) {
+    auto& resources = native_source->resources();
+    src_bucket = driver->get_bucket(resources.bucket);
+    src_bucket->get_modification_time() = resources.bucket_mtime;
+    src_bucket->get_attrs() = std::move(resources.bucket_attrs);
+    native_source.reset();
+  }
+#endif
+  if (src_bucket) {
+    if (!s->src_object) {
+      s->src_object = src_bucket->get_object(s->src_object_key);
+    }
+    s->src_object->set_bucket(src_bucket.get());
+  }
   return 0;
+}
+
+RGWBucketInfo& RGWCopyObj::source_bucket_info()
+{
+#ifdef WITH_RADOSGW_RADOS
+  if (native_source) {
+    return native_source->resources().bucket;
+  }
+#endif
+  return src_bucket->get_info();
+}
+
+rgw::sal::Attrs& RGWCopyObj::source_bucket_attrs()
+{
+#ifdef WITH_RADOSGW_RADOS
+  if (native_source) {
+    return native_source->resources().bucket_attrs;
+  }
+#endif
+  return src_bucket->get_attrs();
+}
+
+const rgw::sal::Attrs& RGWCopyObj::source_attrs() const
+{
+#ifdef WITH_RADOSGW_RADOS
+  if (native_source) {
+    return native_source->observation().attrs;
+  }
+#endif
+  return s->src_object->get_attrs();
 }
 
 int RGWCopyObj::verify_permission(optional_yield y)
@@ -6490,22 +7892,37 @@ int RGWCopyObj::verify_permission(optional_yield y)
 
   /* get buckets info (source and dest) */
   if (s->local_source &&  source_zone.empty()) {
-    s->src_object->set_atomic(true);
-    s->src_object->set_prefetch_data();
-
     rgw_placement_rule src_placement;
 
     /* check source object permissions */
-    op_ret = read_obj_policy(this, driver, s, src_bucket->get_info(),
-			     src_bucket->get_attrs(), src_acl, &src_placement.storage_class,
-			     src_policy, src_bucket.get(), s->src_object.get(), y);
+#ifdef WITH_RADOSGW_RADOS
+    if (native_source) {
+      op_ret = read_obj_policy(
+        this, driver, s, *native_source, s->src_object_key.name, src_acl, src_policy, y);
+      if (op_ret < 0) {
+        return op_ret;
+      }
+      if (const auto storage = source_attrs().find(RGW_ATTR_STORAGE_CLASS);
+          std::end(source_attrs()) != storage) {
+        src_placement.storage_class = storage->second.to_str();
+      }
+    } else
+#endif
+    {
+      s->src_object->set_atomic(true);
+      s->src_object->set_prefetch_data();
+      op_ret = read_obj_policy(this, driver, s, src_bucket->get_info(),
+                               src_bucket->get_attrs(), src_acl,
+                               &src_placement.storage_class, src_policy,
+                               src_bucket.get(), s->src_object.get(), y, true);
+    }
     if (op_ret < 0) {
       return op_ret;
     }
 
     /* follow up on previous checks that required reading source object head */
     if (need_to_check_storage_class) {
-      src_placement.inherit_from(src_bucket->get_placement_rule());
+      src_placement.inherit_from(source_bucket_info().placement_rule);
 
       op_ret  = check_storage_class(src_placement);
       if (op_ret < 0) {
@@ -6514,49 +7931,63 @@ int RGWCopyObj::verify_permission(optional_yield y)
     }
 
     RGWAccessControlPolicy src_bucket_acl;
-    op_ret = rgw_op_get_bucket_policy_from_attr(this, s->cct, driver,
-                                                src_bucket->get_owner(),
-                                                src_bucket->get_attrs(),
-                                                src_bucket_acl, y);
+    op_ret = salad::rgw::read_acl(
+      *this, source_bucket_attrs(), source_bucket_info().owner, src_bucket_acl);
     if (op_ret < 0) {
       return op_ret;
     }
 
-    auto [has_s3_existing_tag, has_s3_resource_tag] = rgw_check_policy_condition(this, src_policy, s->iam_identity_policies, s->session_policies);
+    auto [has_s3_existing_tag, has_s3_resource_tag] = rgw_check_policy_condition(
+      src_policy, s->iam_identity_policies, s->session_policies);
     if (has_s3_existing_tag || has_s3_resource_tag)
-      rgw_iam_add_objtags(this, s, s->src_object.get(), has_s3_existing_tag, has_s3_resource_tag);
+      salad::rgw::add_iam_tags(*s, s->tagset, s->env, source_attrs(), has_s3_existing_tag, has_s3_resource_tag);
 
     const auto action = s->src_object_key.instance.empty() ?
         rgw::IAM::s3GetObject :
         rgw::IAM::s3GetObjectVersion;
 
-    if (!verify_bucket_permission(this, s, ARN(s->src_object->get_obj()),
+    const auto& source_key =
+#ifdef WITH_RADOSGW_RADOS
+      native_source ? native_source->observation().object.key :
+#endif
+      s->src_object->get_key();
+    if (!verify_bucket_permission(this, s, ARN(rgw_obj {source_bucket_info().bucket, source_key}),
                                   s->user_acl, src_bucket_acl,
                                   src_policy, s->iam_identity_policies,
                                   s->session_policies, action)) {
       return -EACCES;
     }
 
-    rgw_iam_remove_objtags(this, s, s->src_object.get(), has_s3_existing_tag, has_s3_resource_tag);
+    rgw_iam_remove_objtags(s, source_attrs(), has_s3_existing_tag, has_s3_resource_tag);
   }
 
-  RGWAccessControlPolicy dest_bucket_policy;
-
-  s->object->set_atomic(true);
-
-  /* check dest bucket permissions */
-  op_ret = read_bucket_policy(this, driver, s, s->bucket->get_info(),
-			      s->bucket->get_attrs(),
-                              dest_bucket_policy, s->bucket->get_key(), y);
-  if (op_ret < 0) {
-    return op_ret;
+  if (s->object) {
+    s->object->set_atomic(true);
   }
-  auto dest_iam_policy = get_iam_policy_from_attr(s->cct, s->bucket->get_attrs(), s->bucket_tenant);
+
+  auto& destination_attrs = s->bucket
+    ? s->bucket->get_attrs() : s->bucket_attrs;
+  const ARN destination_arn {rgw_obj {s->get_bucket_info()->bucket, s->object_key}};
+
+  boost::optional<Policy> compatibility_policy;
+  if (s->bucket) {
+    auto& destination = s->bucket->get_info();
+    RGWAccessControlPolicy destination_acl;
+    op_ret = read_bucket_policy(this, s, destination,
+                               destination_attrs, destination_acl, destination.bucket);
+    if (op_ret < 0) {
+      return op_ret;
+    }
+    compatibility_policy = get_iam_policy_from_attr(s->cct, destination_attrs, s->bucket_tenant);
+  }
+  // Native preparation already decoded this retained bucket snapshot:
+  const auto& destination_policy = s->bucket ? compatibility_policy : s->iam_policy;
 
   //Add destination bucket tags for authorization
-  auto [has_s3_existing_tag, has_s3_resource_tag] = rgw_check_policy_condition(this, dest_iam_policy, s->iam_identity_policies, s->session_policies);
+  auto [has_s3_existing_tag, has_s3_resource_tag] = rgw_check_policy_condition(
+    destination_policy, s->iam_identity_policies, s->session_policies);
   if (has_s3_resource_tag)
-    rgw_iam_add_buckettags(this, s, s->bucket.get());
+    salad::rgw::add_iam_tags(*s, s->tagset, s->env, destination_attrs, false, true);
 
   rgw_add_to_iam_environment(s->env, "s3:x-amz-copy-source", copy_source);
   if (md_directive)
@@ -6569,14 +8000,15 @@ int RGWCopyObj::verify_permission(optional_yield y)
    * tagging and expose the tags to policy conditions. For a copied tag-set the
    * source is read here to learn whether the destination will carry tags.
    */
-  std::optional<RGWObjTags> dest_obj_tags = obj_tags;
-  if (!dest_obj_tags && copy_source_tags &&
+  if (!obj_tags && copy_source_tags &&
       s->local_source && source_zone.empty()) {
-    op_ret = s->src_object->get_obj_attrs(y, this);
+    if (s->src_object) {
+      op_ret = s->src_object->get_obj_attrs(y, this);
+    }
     if (op_ret < 0) {
       return op_ret;
     }
-    const auto& src_attrs = s->src_object->get_attrs();
+    const auto& src_attrs = source_attrs();
     auto titer = src_attrs.find(RGW_ATTR_TAGS);
     if (titer != src_attrs.end()) {
       RGWObjTags tagset;
@@ -6587,24 +8019,22 @@ int RGWCopyObj::verify_permission(optional_yield y)
         ldpp_dout(s, 0) << "ERROR: caught buffer::error, couldn't decode TagSet" << dendl;
         return -EIO;
       }
-      dest_obj_tags = std::move(tagset);
+      obj_tags = std::move(tagset);
     }
   }
 
-  if (dest_obj_tags) {
-    for (const auto& kv : dest_obj_tags->get_tags()) {
-      rgw_add_to_iam_environment(s->env, "s3:RequestObjectTag/" + kv.first, kv.second);
-    }
+  if (obj_tags) {
+    salad::rgw::add_request_tags(*s, *obj_tags);
   }
 
-  if (!verify_bucket_permission(this, s, ARN(s->object->get_obj()),
+  if (!verify_bucket_permission(this, s, destination_arn,
                                 rgw::IAM::s3PutObject)) {
     return -EACCES;
   }
 
   // writing or clearing object tags requires the tagging permission too
-  if (dest_obj_tags &&
-      !verify_bucket_permission(this, s, ARN(s->object->get_obj()),
+  if (obj_tags &&
+      !verify_bucket_permission(this, s, destination_arn,
                                 rgw::IAM::s3PutObjectTagging)) {
     return -EACCES;
   }
@@ -6640,6 +8070,9 @@ int RGWCopyObj::init_common()
   dest_policy.encode(aclbl);
   emplace_attr(RGW_ATTR_ACL, std::move(aclbl));
 
+  if ("s3" == s->dialect) {
+    rgw::s3::retain_user_metadata(s->info.x_meta_map);
+  }
   op_ret = rgw_get_request_metadata(this, s->cct, s->info, attrs);
   if (op_ret < 0) {
     return op_ret;
@@ -6704,31 +8137,63 @@ void RGWCopyObj::execute(optional_yield y)
   if (init_common() < 0)
     return;
 
-  // expose replacement tags to the notification event payload
+  // expose the resolved destination tags to the notification event payload
   if (obj_tags) {
     s->tagset = *obj_tags;
   }
 
-  // make reservation for notification if needed
-  std::unique_ptr<rgw::sal::Notification> res
-				   = driver->get_notification(
-				     s->object.get(), s->src_object.get(),
-				     s, rgw::notify::ObjectCreatedCopy, y);
+#ifdef WITH_RADOSGW_RADOS
+  const bool native_target = s->salad_native_bucket && !s->bucket;
+  const auto& native_rados = s->penv.salad_rados;
+  auto destination = s->object_key;
+  jspan_context copy_trace {false, false};
+  std::optional<rgw::notify::reservation_t> native_notification;
 
-  // expose replacement tags to notification filtering
-  op_ret = res->publish_reserve(this, obj_tags ? &*obj_tags : nullptr);
+  if (native_target) {
+    if (!version_id.empty()) {
+      destination.instance = version_id;
+    } else if (s->salad_native_bucket->versioning_enabled()) {
+      salad_integration::generate_rados_object_instance(
+        native_rados->get(), destination);
+    }
+
+    const auto& notification_attrs = rgw::sal::ATTRSMOD_REPLACE == attrs_mod
+      ? attrs : source_attrs();
+    auto& reservation = native_notification.emplace(
+      *this, native_rados->get(), *s, *s->salad_native_bucket,
+      s->bucket_attrs, destination, notification_attrs, y);
+    const std::array events {rgw::notify::ObjectCreatedCopy};
+    op_ret = rgw::notify::publish_reserve(
+      this, events, reservation, obj_tags ? &*obj_tags : nullptr);
+    s->resolved_object = rgw_resolved_object {.key = destination};
+  } else
+#endif
+  {
+    if (!version_id.empty()) {
+      s->object->set_instance(version_id);
+    } else if (s->bucket->versioning_enabled()) {
+      s->object->gen_rand_obj_instance_name();
+    }
+    s->object->set_atomic(true);
+  }
+
+  std::unique_ptr<rgw::sal::Notification> res;
+#ifdef WITH_RADOSGW_RADOS
+  if (!native_target)
+#endif
+  {
+    res = driver->get_notification(
+      s->object.get(), s->src_object.get(), s,
+      rgw::notify::ObjectCreatedCopy, y);
+    op_ret = res->publish_reserve(this, obj_tags ? &*obj_tags : nullptr);
+  }
   if (op_ret < 0) {
     return;
   }
 
-  if ( ! version_id.empty()) {
-    s->object->set_instance(version_id);
-  } else if (s->bucket->versioning_enabled()) {
-    s->object->gen_rand_obj_instance_name();
+  if (s->src_object) {
+    s->src_object->set_atomic(true);
   }
-
-  s->src_object->set_atomic(true);
-  s->object->set_atomic(true);
 
   encode_delete_at_attr(delete_at, attrs);
 
@@ -6744,44 +8209,63 @@ void RGWCopyObj::execute(optional_yield y)
   }
 
   uint64_t obj_size = 0;
+  uint64_t accounted_size = 0;
   {
-    // get src object size (cached in obj_ctx from verify_permission())
-    op_ret = s->src_object->load_obj_state(this, s->yield, true);
-    if (op_ret < 0) {
-      return;
+    if (s->src_object) {
+      op_ret = s->src_object->load_obj_state(this, s->yield, true);
+      if (op_ret < 0) {
+        return;
+      }
     }
-    obj_size = s->src_object->get_size();
+    obj_size =
+#ifdef WITH_RADOSGW_RADOS
+      native_source ? native_source->observation().size :
+#endif
+      s->src_object->get_size();
+    accounted_size =
+#ifdef WITH_RADOSGW_RADOS
+      native_source ? native_source->observation().accounted_size :
+#endif
+      s->src_object->get_accounted_size();
 
-    /* Check if the src object is cloud-tiered */
-    bufferlist bl;
-    if (s->src_object->get_attr(RGW_ATTR_MANIFEST, bl)) {
+    bool cloud_tiered = false;
+#ifdef WITH_RADOSGW_RADOS
+    if (native_source) {
+      cloud_tiered = native_source->observation().cloud_tiered;
+    } else
+#endif
+    if (const auto manifest = source_attrs().find(RGW_ATTR_MANIFEST);
+        std::end(source_attrs()) != manifest) {
       RGWObjManifest m;
       try{
-        decode(m, bl);
-	// if object size is zero, then it transitioned object
-        if (m.is_tier_type_s3() && (obj_size == 0)) {
-          op_ret = -ERR_INVALID_OBJECT_STATE;
-          s->err.message = "This object was transitioned to cloud-s3";
-          ldpp_dout(this, 4) << "Cannot copy cloud tiered object. Failing with "
-                         << op_ret << dendl;
-          return;
-        }
+        decode(m, manifest->second);
+        cloud_tiered = m.is_tier_type_s3();
       } catch (const buffer::end_of_buffer&) {
         // ignore empty manifest; it's not cloud-tiered
       } catch (const std::exception& e) {
         ldpp_dout(this, 1) << "WARNING: failed to decode object manifest for "
-            << *s->object << ": " << e.what() << dendl;
+            << s->object_key << ": " << e.what() << dendl;
       }
     }
 
 
+    if (cloud_tiered && 0 == obj_size) {
+      op_ret = -ERR_INVALID_OBJECT_STATE;
+      s->err.message = "This object was transitioned to cloud-s3";
+      ldpp_dout(this, 4) << "Cannot copy cloud tiered object. Failing with "
+                       << op_ret << dendl;
+      return;
+    }
+
     if (!s->system_request) { // no quota enforcement for system requests
-      if (s->src_object->get_accounted_size() > static_cast<size_t>(s->cct->_conf->rgw_max_put_size)) {
+      if (accounted_size > static_cast<size_t>(s->cct->_conf->rgw_max_put_size)) {
         op_ret = -ERR_TOO_LARGE;
         return;
       }
       // enforce quota against the destination bucket owner
-      op_ret = s->bucket->check_quota(this, quota, s->src_object->get_accounted_size(), y);
+      op_ret = check_object_write_quota(
+        *this, *s, quota, accounted_size, y);
+
       if (op_ret < 0) {
         return;
       }
@@ -6792,22 +8276,30 @@ void RGWCopyObj::execute(optional_yield y)
 
   /* Handle object versioning of Swift API. In case of copying to remote this
    * should fail gently (op_ret == 0) as the dst_obj will not exist here. */
-  op_ret = s->object->swift_versioning_copy(s->owner, s->user->get_id(),
-                                            this, s->yield);
+  if (s->object) {
+    op_ret = s->object->swift_versioning_copy(s->owner, s->user->get_id(),
+                                             this, s->yield);
+    if (op_ret < 0) {
+      return;
+    }
+  }
+
+  if (const auto source_etag = source_attrs().find(RGW_ATTR_ETAG);
+      std::end(source_attrs()) != source_etag) {
+    etag = source_etag->second.to_str();
+  }
+  const auto journal_size = s->local_source && source_zone.empty()
+    ? accounted_size : obj_size;
+  op_ret = rgw::bucketlogging::log_record(driver, rgw::bucketlogging::LoggingType::Journal,
+      s->object.get(), s, canonical_name(), etag, journal_size, this, y, false, false, false);
   if (op_ret < 0) {
     return;
   }
 
-  etag = s->src_object->get_attrs()[RGW_ATTR_ETAG].to_str();
-  op_ret = rgw::bucketlogging::log_record(driver, rgw::bucketlogging::LoggingType::Journal, s->object.get(), s, canonical_name(), etag, obj_size, this, y, false, false, false);
-  if (op_ret < 0) {
-    return;
-  }
-
-  if (copy_source_tags && attrs_mod == rgw::sal::ATTRSMOD_REPLACE) {
-    bufferlist tags_bl;
-    if (s->src_object->get_attr(RGW_ATTR_TAGS, tags_bl)) {
-      attrs[RGW_ATTR_TAGS] = std::move(tags_bl);
+  if (!obj_tags && copy_source_tags && attrs_mod == rgw::sal::ATTRSMOD_REPLACE) {
+    if (const auto tags = source_attrs().find(RGW_ATTR_TAGS);
+        std::end(source_attrs()) != tags) {
+      attrs[RGW_ATTR_TAGS] = tags->second;
     }
   }
 
@@ -6827,41 +8319,120 @@ void RGWCopyObj::execute(optional_yield y)
     dest_compression = "none";
   }
 
-  RGWCopyObjDPF copy_obj_dpf(s, obj_size, s->src_object->get_attrs(),
+  RGWCopyObjDPF copy_obj_dpf(s, source_bucket_info().bucket, obj_size, source_attrs(),
                               dest_compression, crypt_http_responses);
 
-  op_ret = s->src_object->copy_object(s->owner,
-	   s->user->get_id(),
-	   &s->info,
-	   source_zone,
-	   s->object.get(),
-	   s->bucket.get(),
-	   src_bucket.get(),
-	   s->dest_placement,
-	   &src_mtime,
-	   &mtime,
-	   mod_ptr,
-	   unmod_ptr,
-	   high_precision_time,
-	   if_match,
-	   if_nomatch,
-	   dest_if_match,
-	   dest_if_nomatch,
-	   attrs_mod,
-	   copy_if_newer,
-	   attrs,
-	   RGWObjCategory::Main,
-	   olh_epoch,
-	   delete_at,
-	   (version_id.empty() ? NULL : &version_id),
-	   &s->req_id, /* use req_id as tag */
-	   &etag,
-	   copy_obj_progress_cb, (void *)this,
-	   &copy_obj_dpf,
-	   this,
-	   s->yield);
+#ifdef WITH_RADOSGW_RADOS
+  if (native_target) {
+    auto metadata = salad_integration::object_copy_metadata::copy;
 
-  int ret = rgw::bucketlogging::log_record(driver, rgw::bucketlogging::LoggingType::Standard, s->src_object.get(), s, "REST.COPY.OBJECT_GET", etag, obj_size, this, y, true, true, false);
+    switch (attrs_mod) {
+    default:
+    case rgw::sal::ATTRSMOD_NONE:
+      break;
+    case rgw::sal::ATTRSMOD_REPLACE:
+      metadata = salad_integration::object_copy_metadata::replace;
+      break;
+    case rgw::sal::ATTRSMOD_MERGE:
+      metadata = salad_integration::object_copy_metadata::merge;
+      break;
+    }
+
+    const auto conditions = salad_op::object_conditions_view {
+      .if_match = salad_bridge::optional_string_view(
+        if_match),
+      .if_none_match =
+        salad_bridge::optional_string_view(if_nomatch),
+      .if_modified_since =
+        salad_bridge::optional_object_time(mod_ptr),
+      .if_unmodified_since =
+        salad_bridge::optional_object_time(unmod_ptr)
+    };
+    const auto request =
+      salad_integration::rados_object_copy_request {
+        .source = *native_source,
+        .destination_bucket = rados_bucket_for(*s),
+        .destination_object = destination,
+        .destination_owner = s->owner,
+        .destination_placement = s->dest_placement,
+        .destination_attrs = attrs,
+        .source_conditions = conditions,
+        .transform = copy_obj_dpf,
+        .operation_tag = s->req_id,
+        .trace = copy_trace,
+        .metadata = metadata,
+        .delete_at = delete_at ? *delete_at : ceph::real_time {},
+        .olh_epoch = olh_epoch
+      };
+    auto copy_session = salad_integration::prepare_rados_object_copy(
+      *this, request);
+
+    if (!copy_session) {
+      op_ret = copy_session.error();
+      return;
+    }
+
+    copy_obj_dpf.bind_native_copy(*copy_session);
+    auto outcome = std::move(*copy_session).execute(*this, y);
+
+    if (!outcome) {
+      op_ret = salad::rgw::report_mutation_failure(
+        *this, "CopyObject", outcome.error());
+    }
+
+    if (outcome) {
+      op_ret = 0;
+      mtime = salad_bridge::convert_time(
+        outcome->mtime);
+      etag = std::move(outcome->etag);
+      version_id = std::move(outcome->object.instance);
+      obj_size = outcome->size;
+      s->resolved_object->size = obj_size;
+      s->resolved_object->mtime = mtime;
+      if (!native_notification->topics.empty()) {
+        rgw::notify::capture_object_attributes(*native_notification, attrs);
+      }
+
+      salad::rgw::report_deferred_effect_failure(
+        *this, "CopyObject", outcome->post_commit_error);
+    }
+  } else
+#endif
+  {
+    op_ret = s->src_object->copy_object(
+      s->owner, s->user->get_id(), &s->info, source_zone,
+      s->object.get(), s->bucket.get(), src_bucket.get(), s->dest_placement,
+      &src_mtime, &mtime, mod_ptr, unmod_ptr, high_precision_time, if_match,
+      if_nomatch, dest_if_match, dest_if_nomatch, attrs_mod, copy_if_newer, attrs, RGWObjCategory::Main,
+      olh_epoch, delete_at, version_id.empty() ? nullptr : &version_id,
+      &s->req_id, &etag, copy_obj_progress_cb, this, &copy_obj_dpf, this,
+      s->yield);
+    if (op_ret >= 0) {
+      version_id = s->object->get_instance();
+      // Cloning and transforming a local source preserve its logical size.
+      if (s->local_source && source_zone.empty()) {
+        obj_size = accounted_size;
+      }
+    }
+  }
+
+  if (op_ret == -ERR_NOT_MODIFIED && s->dialect == "s3" && !s->system_request) {
+    op_ret = -ERR_PRECONDITION_FAILED;
+  }
+
+  int ret;
+#ifdef WITH_RADOSGW_RADOS
+  if (native_source) {
+    ret = rgw::bucketlogging::log_record(
+      driver, rgw::bucketlogging::LoggingType::Standard,
+      source_bucket_info(), source_bucket_attrs(),
+      native_source->observation().object.key, s, "REST.COPY.OBJECT_GET",
+      etag, obj_size, this, y, true);
+  } else
+#endif
+  {
+    ret = rgw::bucketlogging::log_record(driver, rgw::bucketlogging::LoggingType::Standard, s->src_object.get(), s, "REST.COPY.OBJECT_GET", etag, obj_size, this, y, true, true, false);
+  }
   if (ret < 0) {
     ldpp_dout(this, 5) << "WARNING: COPY operation ignores bucket logging failure of the GET part: " << ret << dendl;
   }
@@ -6870,7 +8441,15 @@ void RGWCopyObj::execute(optional_yield y)
   }
 
   // send request to notification manager
-  ret = res->publish_commit(this, obj_size, mtime, etag, s->object->get_instance());
+#ifdef WITH_RADOSGW_RADOS
+  if (native_target) {
+    ret = rgw::notify::publish_commit(
+      nullptr, obj_size, mtime, etag, version_id, *native_notification, this);
+  } else
+#endif
+  {
+    ret = res->publish_commit(this, obj_size, mtime, etag, version_id);
+  }
   if (ret < 0) {
     ldpp_dout(this, 1) << "ERROR: publishing notification failed, with error: " << ret << dendl;
     // too late to rollback operation, hence op_ret is not set here
@@ -6882,66 +8461,11 @@ void RGWCopyObj::execute(optional_yield y)
   rgw::op_counters::tinc(counters, l_rgw_op_copy_obj_lat, s->time_elapsed());
 }
 
-int RGWGetACLs::verify_permission(optional_yield y)
+int RGWPutBucketACLs::verify_permission(optional_yield y)
 {
-  bool perm;
-  auto [has_s3_existing_tag, has_s3_resource_tag] = rgw_check_policy_condition(this, s);
-  if (!rgw::sal::Object::empty(s->object.get())) {
-    auto iam_action = s->object_key.instance.empty() ?
-      rgw::IAM::s3GetObjectAcl :
-      rgw::IAM::s3GetObjectVersionAcl;
-    if (has_s3_existing_tag || has_s3_resource_tag)
-      rgw_iam_add_objtags(this, s, has_s3_existing_tag, has_s3_resource_tag);
-    perm = verify_object_permission(this, s, iam_action);
-  } else {
-    if (!s->bucket_exists) {
-      return -ERR_NO_SUCH_BUCKET;
-    }
-    if (has_s3_resource_tag)
-      rgw_iam_add_buckettags(this, s);
-    perm = verify_bucket_permission(this, s, rgw::IAM::s3GetBucketAcl);
-  }
-  if (!perm)
-    return -EACCES;
-
-  return 0;
-}
-
-void RGWGetACLs::pre_exec()
-{
-  rgw_bucket_object_pre_exec(s);
-}
-
-void RGWGetACLs::execute(optional_yield y)
-{
-  stringstream ss;
-  if (rgw::sal::Object::empty(s->object.get())) {
-    rgw::s3::write_policy_xml(s->bucket_acl, ss);
-  } else {
-    rgw::s3::write_policy_xml(s->object_acl, ss);
-  }
-  acls = ss.str();
-}
-
-int RGWPutACLs::verify_permission(optional_yield y)
-{
-  bool perm;
-
-  rgw_add_to_iam_environment(s->env, "s3:x-amz-acl", s->canned_acl);
-
-  rgw_add_grant_to_iam_environment(s->env, s);
-  if (!rgw::sal::Object::empty(s->object.get())) {
-    auto iam_action = s->object_key.instance.empty() ? rgw::IAM::s3PutObjectAcl : rgw::IAM::s3PutObjectVersionAcl;
-    op_ret = rgw_iam_add_objtags(this, s, true, true);
-    perm = verify_object_permission(this, s, iam_action);
-  } else {
-    op_ret = rgw_iam_add_buckettags(this, s);
-    perm = verify_bucket_permission(this, s, rgw::IAM::s3PutBucketAcl);
-  }
-  if (!perm)
-    return -EACCES;
-
-  return 0;
+  salad::rgw::add_acl_conditions(*s);
+  op_ret = rgw_iam_add_buckettags(this, s);
+  return verify_bucket_permission(this, s, rgw::IAM::s3PutBucketAcl) ? 0 : -EACCES;
 }
 
 uint16_t RGWGetObjAttrs::recognize_attrs(const std::string& hdr, uint16_t deflt)
@@ -6968,13 +8492,22 @@ uint16_t RGWGetObjAttrs::recognize_attrs(const std::string& hdr, uint16_t deflt)
   return attrs;
 } /* RGWGetObjAttrs::recognize_attrs */
 
+// The owned page is forward-declared in rgw_op.h, so these definitions need
+// the complete SALAD type here:
+RGWGetObjAttrs::RGWGetObjAttrs()
+{
+  RGWGetObj::get_data = false; // it's extra false
+}
+
+RGWGetObjAttrs::~RGWGetObjAttrs() = default;
+
 int RGWGetObjAttrs::verify_permission(optional_yield y)
 {
   bool perm = false;
   auto [has_s3_existing_tag, has_s3_resource_tag] =
     rgw_check_policy_condition(this, s);
 
-  if (! rgw::sal::Object::empty(s->object.get())) {
+  if (!s->object_key.empty()) {
 
     auto iam_action1 = s->object_key.instance.empty() ?
       rgw::IAM::s3GetObject :
@@ -6984,8 +8517,10 @@ int RGWGetObjAttrs::verify_permission(optional_yield y)
       rgw::IAM::s3GetObjectAttributes :
       rgw::IAM::s3GetObjectVersionAttributes;
 
-    if (has_s3_existing_tag || has_s3_resource_tag) {
-      rgw_iam_add_objtags(this, s, has_s3_existing_tag, has_s3_resource_tag);
+    if ((has_s3_existing_tag || has_s3_resource_tag) &&
+        !has_salad_metadata_result()) {
+      std::ignore = rgw_iam_add_objtags(
+        this, s, has_s3_existing_tag, has_s3_resource_tag);
     }
 
     perm = (verify_object_permission(this, s, iam_action1) &&
@@ -7007,6 +8542,46 @@ void RGWGetObjAttrs::pre_exec()
 void RGWGetObjAttrs::execute(optional_yield y)
 {
   RGWGetObj::execute(y);
+
+#ifdef WITH_RADOSGW_RADOS
+  if (op_ret < 0 || !has_salad_metadata() ||
+      !(requested_attributes & as_flag(ReqAttributes::ObjectParts)) ||
+      !multipart_parts_count || *multipart_parts_count <= 0) {
+    return;
+  }
+
+  if (!salad_read_session) {
+    op_ret = -EIO;
+
+    return;
+  }
+
+  if (max_parts.value_or(1000) < 0 || marker.value_or(0) < 0) {
+    op_ret = -ERR_INVALID_PART;
+
+    return;
+  }
+
+  auto page = std::make_unique<salad_op::multipart_part_page>();
+  const auto populated = salad_read_session->parts(*this,
+    static_cast<std::uint32_t>(max_parts.value_or(1000)),
+    static_cast<std::uint32_t>(marker.value_or(0)), *page, y);
+
+  if (!populated) {
+    op_ret = rgw::salad::attachment::s3::object_read_error(populated.error());
+
+    return;
+  }
+
+  if (static_cast<std::uint32_t>(*multipart_parts_count) != *populated) {
+    op_ret = -EIO;
+
+    return;
+  }
+
+  multipart_parts_count = static_cast<int>(*populated);
+  salad_object_parts = std::move(page);
+#endif
 } /* RGWGetObjAttrs::execute */
 
 int RGWGetLC::verify_permission(optional_yield y)
@@ -7051,7 +8626,7 @@ int RGWDeleteLC::verify_permission(optional_yield y)
   return 0;
 }
 
-void RGWPutACLs::pre_exec()
+void RGWPutBucketACLs::pre_exec()
 {
   rgw_bucket_object_pre_exec(s);
 }
@@ -7071,7 +8646,7 @@ void RGWDeleteLC::pre_exec()
   rgw_bucket_object_pre_exec(s);
 }
 
-void RGWPutACLs::execute(optional_yield y)
+void RGWPutBucketACLs::execute(optional_yield y)
 {
   if (s->bucket_object_ownership == rgw::s3::ObjectOwnership::BucketOwnerEnforced) {
     s->err.message = "Cannot set ACLs when ObjectOwnership is BucketOwnerEnforced.";
@@ -7079,9 +8654,7 @@ void RGWPutACLs::execute(optional_yield y)
     return;
   }
 
-  const RGWAccessControlPolicy& existing_policy = \
-    (rgw::sal::Object::empty(s->object.get()) ? s->bucket_acl : s->object_acl);
-
+  const auto& existing_policy = s->bucket_acl;
   const ACLOwner& existing_owner = existing_policy.get_owner();
 
   op_ret = get_params(y);
@@ -7106,53 +8679,26 @@ void RGWPutACLs::execute(optional_yield y)
   }
 
   RGWAccessControlPolicy new_policy;
-  if (!s->canned_acl.empty() || s->has_acl_header) {
+  const auto header_policy = !s->canned_acl.empty() || s->has_acl_header;
+  if (header_policy) {
     op_ret = get_policy_from_state(existing_owner, new_policy);
-  } else {
+  }
+  if (!header_policy) {
     op_ret = rgw::s3::parse_policy(this, y, driver, {data.c_str(), data.length()},
                                    new_policy, s->err.message);
   }
   if (op_ret < 0)
     return;
 
-  // only allow acl owner to change if the requester views them as equivalent.
-  // the requester may change between their user id and account id.
-  if (!existing_owner.empty() &&
-      existing_owner.id != new_policy.get_owner().id &&
-      !(s->auth.identity->is_owner_of(existing_owner.id) &&
-        s->auth.identity->is_owner_of(new_policy.get_owner().id))) {
-    s->err.message = "Cannot modify ACL Owner";
-    op_ret = -EPERM;
-    return;
-  }
+  op_ret = salad::rgw::validate_acl_update(*this, *s, existing_owner, new_policy);
+  if (op_ret < 0) { return; }
 
-  const RGWAccessControlList& req_acl = new_policy.get_acl();
-  const multimap<string, ACLGrant>& req_grant_map = req_acl.get_grant_map();
-#define ACL_GRANTS_MAX_NUM      100
-  int max_num = s->cct->_conf->rgw_acl_grants_max_num;
-  if (max_num < 0) {
-    max_num = ACL_GRANTS_MAX_NUM;
-  }
-
-  int grants_num = req_grant_map.size();
-  if (grants_num > max_num) {
-    ldpp_dout(this, 4) << "An acl can have up to " << max_num
-        << " grants, request acl grants num: " << grants_num << dendl;
-    op_ret = -ERR_LIMIT_EXCEEDED;
-    s->err.message = "The request is rejected, because the acl grants number you requested is larger than the maximum "
-                     + std::to_string(max_num)
-                     + " grants allowed in an acl.";
-    return;
-  }
-
-  // forward bucket acl requests to meta master zone
-  if ((rgw::sal::Object::empty(s->object.get()))) {
-    op_ret = rgw_forward_request_to_master(this, *s->penv.site, s->owner.id,
+  // Forward bucket ACL requests to the metadata master zone:
+  op_ret = rgw_forward_request_to_master(this, *s->penv.site, s->owner.id,
                                            &data, nullptr, s->info, s->err, y);
-    if (op_ret < 0) {
-      ldpp_dout(this, 0) << "forward_request_to_master returned ret=" << op_ret << dendl;
-      return;
-    }
+  if (op_ret < 0) {
+    ldpp_dout(this, 0) << "forward_request_to_master returned ret=" << op_ret << dendl;
+    return;
   }
 
   if (s->cct->_conf->subsys.should_gather<ceph_subsys_rgw, 15>()) {
@@ -7171,35 +8717,12 @@ void RGWPutACLs::execute(optional_yield y)
     return;
   }
 
-  if (!rgw::sal::Object::empty(s->object)) {
-    // in journal mode we log only object ACLs
-    const auto etag = s->object->get_attrs()[RGW_ATTR_ETAG].to_str();
-    op_ret = rgw::bucketlogging::log_record(driver,
-        rgw::bucketlogging::LoggingType::Journal,
-        s->object.get(),
-        s,
-        canonical_name(),
-        etag,
-        s->object->get_size(),
-        this, y, false, false, false);
-    if (op_ret < 0) {
-      return;
-    }
-  }
-
   bufferlist bl;
   new_policy.encode(bl);
-  map<string, bufferlist> attrs;
 
-  if (!rgw::sal::Object::empty(s->object.get())) {
-    s->object->set_atomic(true);
-    //if instance is empty, we should modify the latest object
-    op_ret = s->object->modify_obj_attrs(RGW_ATTR_ACL, bl, s->yield, this);
-  } else {
-    map<string,bufferlist> attrs = s->bucket_attrs;
-    attrs[RGW_ATTR_ACL] = bl;
-    op_ret = s->bucket->merge_and_store_attrs(this, attrs, y);
-  }
+  auto attrs = s->bucket_attrs;
+  attrs[RGW_ATTR_ACL] = std::move(bl);
+  op_ret = s->bucket->merge_and_store_attrs(this, attrs, y);
   if (op_ret == -ECANCELED) {
     op_ret = 0; /* lost a race, but it's ok because acls are immutable */
   }
@@ -7567,13 +9090,19 @@ void RGWSetRequestPayment::execute(optional_yield y)
 int RGWInitMultipart::verify_permission(optional_yield y)
 {
   auto [has_s3_existing_tag, has_s3_resource_tag] = rgw_check_policy_condition(this, s);
-  if (has_s3_existing_tag || has_s3_resource_tag)
-    rgw_iam_add_objtags(this, s, has_s3_existing_tag, has_s3_resource_tag);
+  if (s->bucket) {
+    salad_integration::bind_compatibility_object(*driver, *s);
+  }
+  if (const auto ret = salad::rgw::add_multipart_destination_tags(
+        *this, *s, has_s3_existing_tag, has_s3_resource_tag); ret < 0) {
+    return ret;
+  }
 
   // add server-side encryption headers
   rgw_iam_add_crypt_attrs(s->env, s->info.crypt_attribute_map);
 
-  if (!verify_bucket_permission(this, s, ARN(s->object->get_obj()),
+  if (!verify_bucket_permission(this, s,
+                                ARN(rgw_obj(s->get_bucket_info()->bucket, s->object_key)),
                                 rgw::IAM::s3PutObject)) {
     return -EACCES;
   }
@@ -7596,8 +9125,20 @@ void RGWInitMultipart::execute(optional_yield y)
     return;
   }
 
-  if (rgw::sal::Object::empty(s->object.get()))
+  if (s->object_key.empty())
     return;
+
+  bool use_native_multipart = false;
+#ifdef WITH_RADOSGW_RADOS
+  use_native_multipart = s->salad_native_bucket && !s->bucket;
+  if (use_native_multipart &&
+      !salad_integration::supports_multipart_initiation_route(
+        multipart_route_features_for(*s), uses_vault_managed_bucket_key(*s))) {
+    salad_integration::bind_compatibility_bucket(*driver, *s);
+    salad_integration::bind_compatibility_object(*driver, *s);
+    use_native_multipart = false;
+  }
+#endif
 
   if (multipart_trace) {
     tracing::encode(multipart_trace->GetContext(), tracebl);
@@ -7622,23 +9163,65 @@ void RGWInitMultipart::execute(optional_yield y)
   encode_obj_tags_attr(obj_tags, attrs);
   rgw_cond_decode_objtags(s, attrs);
 
-  std::unique_ptr<rgw::sal::MultipartUpload> upload;
-  upload = s->bucket->get_multipart_upload(s->object->get_name(),
-				       upload_id);
+  auto initiator = salad::rgw::multipart_initiator_for(
+    *s->auth.identity, s->user.get());
 
-  /* apparently, we are assured of upload */
-  upload->obj_legal_hold = obj_legal_hold;
-  upload->obj_retention = obj_retention;
-  upload->cksum_type = cksum_algo;
-  /* cksum_flags have been validated against algorithm, so, e.g., if
-   * FLAG_COMPOSITE is set, the algorithm can be used with a composite/
-   * digest checksum (e.g., it's not CRC64NVME) */
-  upload->cksum_flags = cksum_flags;
+#ifdef WITH_RADOSGW_RADOS
+  if (use_native_multipart) {
+    jspan_context write_trace {false, false};
+    auto initiated = salad_integration::initiate_rados_multipart(
+      *this, s->penv.salad_rados->get(),
+      salad_integration::rados_multipart_init_request {
+        .bucket = rados_bucket_for(*s),
+        .object = s->object_key,
+        .owner = s->owner,
+        .actor = initiator,
+        .placement = s->dest_placement,
+        .attrs = attrs,
+        .retention = obj_retention,
+        .legal_hold = obj_legal_hold,
+        .trace = write_trace,
+        .checksum = cksum_algo,
+        .checksum_flags = cksum_flags
+      },
+      y);
 
-  op_ret = upload->init(this, s->yield, s->owner, s->dest_placement, attrs);
-  if (op_ret == 0) {
-    upload_id = upload->get_upload_id();
+    if (!initiated) {
+      op_ret = salad::rgw::report_mutation_failure(
+        *this, "multipart initiation", initiated.error());
+      return;
+    }
+
+    op_ret = 0;
+    mtime = salad_bridge::convert_time(initiated->mtime);
+    upload_id = std::move(initiated->upload_id);
+    salad::rgw::report_deferred_effect_failure(
+      *this, "multipart initiation", initiated->post_commit_error);
   }
+#endif
+
+  if (!use_native_multipart) {
+    auto upload = s->bucket->get_multipart_upload(
+      s->object->get_name(), upload_id);
+
+    upload->obj_legal_hold = obj_legal_hold;
+    upload->obj_retention = obj_retention;
+    upload->initiator = std::move(initiator);
+    upload->cksum_type = cksum_algo;
+    /* cksum_flags have been validated against algorithm, so, e.g., if
+     * FLAG_COMPOSITE is set, the algorithm can be used with a composite/
+     * digest checksum (e.g., it's not CRC64NVME) */
+    upload->cksum_flags = cksum_flags;
+
+    op_ret = upload->init(
+      this, s->yield, s->owner, s->dest_placement, attrs);
+
+    if (0 == op_ret) {
+      upload_id = upload->get_upload_id();
+      mtime = upload->get_mtime();
+    }
+  }
+
   s->trace->SetAttribute(tracing::rgw::UPLOAD_ID, upload_id);
   multipart_trace->UpdateName(tracing::rgw::MULTIPART + upload_id);
 
@@ -7647,13 +9230,24 @@ void RGWInitMultipart::execute(optional_yield y)
 int RGWCompleteMultipart::verify_permission(optional_yield y)
 {
   auto [has_s3_existing_tag, has_s3_resource_tag] = rgw_check_policy_condition(this, s);
-  if (has_s3_existing_tag || has_s3_resource_tag)
-    rgw_iam_add_objtags(this, s, has_s3_existing_tag, has_s3_resource_tag);
+#ifdef WITH_RADOSGW_RADOS
+  if (!y) {
+    salad_integration::bind_compatibility_bucket(*driver, *s);
+  }
+#endif
+  if (s->bucket) {
+    salad_integration::bind_compatibility_object(*driver, *s);
+  }
+  if (const auto ret = salad::rgw::add_multipart_destination_tags(
+        *this, *s, has_s3_existing_tag, has_s3_resource_tag); ret < 0) {
+    return ret;
+  }
 
   // add server-side encryption headers
   rgw_iam_add_crypt_attrs(s->env, s->info.crypt_attribute_map);
 
-  if (!verify_bucket_permission(this, s, ARN(s->object->get_obj()),
+  if (!verify_bucket_permission(this, s,
+                                ARN(rgw_obj(s->get_bucket_info()->bucket, s->object_key)),
                                 rgw::IAM::s3PutObject)) {
     return -EACCES;
   }
@@ -7833,6 +9427,110 @@ void RGWCompleteMultipart::execute(optional_yield y)
     op_ret = -ERANGE;
     return;
   }
+
+#ifdef WITH_RADOSGW_RADOS
+  if (s->salad_native_bucket && !s->bucket) {
+    auto& rados = s->penv.salad_rados->get();
+    auto& bucket = *s->salad_native_bucket;
+    auto prepared = salad_integration::prepare_rados_multipart_completion(
+      *this, rados, rados_multipart_target_for(*s, upload_id), y);
+
+    if (!prepared) {
+      op_ret = prepared.error();
+      if (-ERR_NO_SUCH_UPLOAD == op_ret && check_previously_completed(parts)) {
+        ldpp_dout(this, 4)
+          << "NOTICE: This multipart completion is already completed" << dendl;
+        op_ret = 0;
+        return;
+      }
+      if (-ERR_NO_SUCH_UPLOAD == op_ret) {
+        s->err.message = "The specified multipart upload does not exist.";
+      }
+      return;
+    }
+
+    auto completion = std::move(*prepared);
+    op_ret = verify_encryption(completion.attrs(), completion.checksum_type());
+    if (op_ret < 0) {
+      return;
+    }
+
+    s->trace->SetAttribute(tracing::rgw::UPLOAD_ID, upload_id);
+    jspan_context trace_context(false, false);
+    extract_span_context(completion.attrs(), trace_context);
+    multipart_trace = tracing::rgw::tracer.add_span(name(), trace_context);
+
+    auto object = s->object_key;
+    if (bucket.versioning_enabled()) {
+      if (version_id.empty()) {
+        salad_integration::generate_rados_object_instance(rados, object);
+        version_id = object.instance;
+      } else {
+        object.instance = version_id;
+      }
+    }
+
+    rgw::notify::reservation_t notification {
+      *this, rados, *s, bucket, s->bucket_attrs, object, completion.attrs(), y
+    };
+    const std::array events {rgw::notify::ObjectCreatedCompleteMultipartUpload};
+    op_ret = rgw::notify::publish_reserve(this, events, notification, nullptr);
+    if (op_ret < 0) {
+      return;
+    }
+
+    s->resolved_object = rgw_resolved_object {.key = object};
+    op_ret = rgw::bucketlogging::log_record(
+      driver, rgw::bucketlogging::LoggingType::Journal, nullptr, s,
+      canonical_name(), "", 0, this, y, false, false, false);
+    if (op_ret < 0) {
+      return;
+    }
+
+    const std::string_view supplied_checksum = rgw::cksum::Type::none != completion.checksum_type()
+      ? rgw::putobj::find_hdr_cksum(*s->info.env).second
+      : std::string_view {};
+    jspan_context write_trace {false, false};
+    auto outcome = std::move(completion).complete(
+      *this,
+      salad_integration::rados_multipart_complete_request {
+        .part_etags = parts->parts,
+        .object = object,
+        .owner = s->owner,
+        .tag = s->req_id,
+        .supplied_checksum = supplied_checksum,
+        .if_match = if_match,
+        .if_none_match = if_nomatch,
+        .olh_epoch = olh_epoch
+      },
+      write_trace, y);
+    if (!outcome) {
+      op_ret = salad::rgw::report_mutation_failure(*this, "multipart completion", outcome.error());
+      return;
+    }
+
+    op_ret = 0;
+    ofs = outcome->receipt.size;
+    s->obj_size = ofs;
+    etag = std::move(outcome->receipt.etag);
+    upload_time = salad_bridge::convert_time(outcome->receipt.upload_time);
+    cksum = std::move(outcome->checksum);
+    armored_cksum = std::move(outcome->receipt.checksum);
+    s->resolved_object->size = ofs;
+    if (!notification.topics.empty()) {
+      rgw::notify::capture_object_attributes(notification, outcome->attrs);
+    }
+    salad::rgw::report_deferred_effect_failure(
+      *this, "multipart completion", outcome->receipt.post_commit_error);
+
+    if (const auto published = rgw::notify::publish_commit(
+          nullptr, ofs, upload_time, etag, object.instance, notification, this);
+        published < 0) {
+      ldpp_dout_fmt(this, 1, "publishing multipart notification failed: {}", published);
+    }
+    return;
+  }
+#endif
 
   upload = s->bucket->get_multipart_upload(s->object->get_name(), upload_id);
 
@@ -8079,13 +9777,34 @@ void RGWCompleteMultipart::execute(optional_yield y)
 bool RGWCompleteMultipart::check_previously_completed(const RGWMultiCompleteUpload* parts)
 {
   // re-calculate the etag from the parts and compare to the existing object
-  int ret = s->object->get_obj_attrs(s->yield, this);
-  if (ret < 0) {
-    ldpp_dout(this, 0) << __func__ << "() ERROR: get_obj_attrs() returned ret=" << ret << dendl;
+  std::optional<std::reference_wrapper<const rgw::sal::Attrs>> stored_attrs;
+#ifdef WITH_RADOSGW_RADOS
+  std::optional<salad_integration::rados_multipart_completed_object> observed;
+  if (s->salad_native_bucket && !s->bucket) {
+    auto result = salad_integration::read_rados_multipart_completed_object(
+      *this, s->penv.salad_rados->get(), *s->salad_native_bucket, s->object_key, s->yield);
+    if (!result) {
+      op_ret = -ENOENT == result.error() ? -ERR_NO_SUCH_UPLOAD : result.error();
+      return false;
+    }
+    observed.emplace(std::move(*result));
+    stored_attrs = std::cref(observed->attrs);
+  }
+#endif
+  if (!stored_attrs) {
+    int ret = s->object->get_obj_attrs(s->yield, this);
+    if (ret < 0) {
+      ldpp_dout(this, 0) << __func__ << "() ERROR: get_obj_attrs() returned ret=" << ret << dendl;
+      return false;
+    }
+    stored_attrs = std::cref(s->object->get_attrs());
+  }
+  const auto& sattrs = stored_attrs->get();
+  const auto found_etag = sattrs.find(RGW_ATTR_ETAG);
+  if (found_etag == sattrs.end()) {
     return false;
   }
-  rgw::sal::Attrs sattrs = s->object->get_attrs();
-  string oetag = sattrs[RGW_ATTR_ETAG].to_str();
+  string oetag = found_etag->second.to_str();
 
   MD5 hash;
   // Allow use of MD5 digest in FIPS mode for non-cryptographic purposes
@@ -8093,7 +9812,9 @@ bool RGWCompleteMultipart::check_previously_completed(const RGWMultiCompleteUplo
   for (const auto& [index, part] : parts->parts) {
     std::string partetag = rgw_string_unquote(part);
     char petag[CEPH_CRYPTO_MD5_DIGESTSIZE];
-    hex_to_buf(partetag.c_str(), petag, CEPH_CRYPTO_MD5_DIGESTSIZE);
+    if (hex_to_buf(partetag.c_str(), petag, std::ssize(petag)) != std::ssize(petag)) {
+      return false;
+    }
     hash.Update((const unsigned char *)petag, sizeof(petag));
     ldpp_dout(this, 20)
       << __func__ << "() re-calculating multipart etag: part: "
@@ -8116,6 +9837,18 @@ bool RGWCompleteMultipart::check_previously_completed(const RGWMultiCompleteUplo
                      << "() object etag and re-calculated etag match, etag: "
                      << oetag << dendl;
   etag = oetag;
+#ifdef WITH_RADOSGW_RADOS
+  if (observed) {
+    version_id = observed->object.instance;
+    s->obj_size = observed->size;
+    s->resolved_object = rgw_resolved_object {
+      .key = std::move(observed->object), .size = observed->size, .mtime = observed->mtime
+    };
+  } else
+#endif
+  {
+    version_id = s->object->get_instance();
+  }
 
   /* assign cksum and armored_cksum */
   auto iter = sattrs.find(RGW_ATTR_CKSUM);
@@ -8126,20 +9859,9 @@ bool RGWCompleteMultipart::check_previously_completed(const RGWMultiCompleteUplo
       tcksum.decode(bliter);
       cksum = std::move(tcksum);
 
-      /* extract a multipart etag's part-count suffix, or "" if
-       * (impossibly) it's not present */
-      auto extract_part_count = [](std::string& etag) -> std::string {
-        std::string str{""};
-        auto pos = etag.find("-");
-        if (pos != std::string::npos) {
-          str = etag.substr(pos, etag.length()-pos);
-        }
-          return str;
-      };
-
       armored_cksum = cksum->to_armor();
       if (cksum->composite()) {
-        *armored_cksum += extract_part_count(etag);
+        armored_cksum->append(etag, CEPH_CRYPTO_MD5_DIGESTSIZE * 2);
       }
     } catch (buffer::error& err) {
       ldpp_dout(this, 0) << "ERROR: could not decode stored cksum, caught buffer::error" << dendl;
@@ -8165,10 +9887,21 @@ void RGWCompleteMultipart::complete()
 int RGWAbortMultipart::verify_permission(optional_yield y)
 {
   auto [has_s3_existing_tag, has_s3_resource_tag] = rgw_check_policy_condition(this, s);
-  if (has_s3_existing_tag || has_s3_resource_tag)
-    rgw_iam_add_objtags(this, s, has_s3_existing_tag, has_s3_resource_tag);
+#ifdef WITH_RADOSGW_RADOS
+  if (!y) {
+    salad_integration::bind_compatibility_bucket(*driver, *s);
+  }
+#endif
+  if (s->bucket) {
+    salad_integration::bind_compatibility_object(*driver, *s);
+  }
+  if (const auto ret = salad::rgw::add_multipart_destination_tags(
+        *this, *s, has_s3_existing_tag, has_s3_resource_tag); ret < 0) {
+    return ret;
+  }
 
-  if (!verify_bucket_permission(this, s, ARN(s->object->get_obj()),
+  if (!verify_bucket_permission(this, s,
+                                ARN(rgw_obj(s->get_bucket_info()->bucket, s->object_key)),
                                 rgw::IAM::s3AbortMultipartUpload)) {
     return -EACCES;
   }
@@ -8184,13 +9917,32 @@ void RGWAbortMultipart::pre_exec()
 void RGWAbortMultipart::execute(optional_yield y)
 {
   op_ret = -EINVAL;
-  string upload_id;
-  upload_id = s->info.args.get("uploadId");
+  const auto upload_id = s->info.args.get("uploadId");
+
+  if (std::empty(upload_id) || s->object_key.empty()) {
+    return;
+  }
+
+#ifdef WITH_RADOSGW_RADOS
+  if (s->salad_native_bucket && !s->bucket) {
+    auto result = salad_integration::abort_rados_multipart(
+      *this, s->penv.salad_rados->get(),
+      rados_multipart_target_for(*s, upload_id),
+      y);
+
+    if (!result) {
+      op_ret = salad::rgw::report_mutation_failure(*this, "multipart abort", result.error());
+      return;
+    }
+
+    op_ret = 0;
+    salad::rgw::report_deferred_effect_failure(*this, "multipart abort", result->post_commit_error);
+    return;
+  }
+#endif
+
   std::unique_ptr<rgw::sal::Object> meta_obj;
   std::unique_ptr<rgw::sal::MultipartUpload> upload;
-
-  if (upload_id.empty() || rgw::sal::Object::empty(s->object.get()))
-    return;
 
   upload = s->bucket->get_multipart_upload(s->object->get_name(), upload_id);
   meta_obj = upload->get_meta_obj();
@@ -8219,116 +9971,6 @@ void RGWAbortMultipart::execute(optional_yield y)
   serializer->unlock(this, y);
 }
 
-int RGWListMultipart::verify_permission(optional_yield y)
-{
-  auto [has_s3_existing_tag, has_s3_resource_tag] = rgw_check_policy_condition(this, s);
-  if (has_s3_existing_tag || has_s3_resource_tag)
-    rgw_iam_add_objtags(this, s, has_s3_existing_tag, has_s3_resource_tag);
-
-  if (!verify_object_permission(this, s, rgw::IAM::s3ListMultipartUploadParts))
-    return -EACCES;
-
-  return 0;
-}
-
-void RGWListMultipart::pre_exec()
-{
-  rgw_bucket_object_pre_exec(s);
-}
-
-void RGWListMultipart::execute(optional_yield y)
-{
-  op_ret = get_params(y);
-  if (op_ret < 0)
-    return;
-
-  upload = s->bucket->get_multipart_upload(s->object->get_name(), upload_id);
-
-  rgw::sal::Attrs attrs;
-  op_ret = upload->get_info(this, s->yield, &placement, &attrs);
-  /* decode policy */
-  map<string, bufferlist>::iterator iter = attrs.find(RGW_ATTR_ACL);
-  if (iter != attrs.end()) {
-    auto bliter = iter->second.cbegin();
-    try {
-      policy.decode(bliter);
-    } catch (buffer::error& err) {
-      ldpp_dout(this, 0) << "ERROR: could not decode policy, caught buffer::error" << dendl;
-      op_ret = -EIO;
-    }
-  }
-  if (op_ret < 0)
-    return;
-
-  iter = attrs.find(RGW_ATTR_CKSUM);
-  if (iter != attrs.end()) {
-    auto bliter = iter->second.cbegin();
-    try {
-      rgw::cksum::Cksum tcksum;
-      tcksum.decode(bliter);
-      cksum = std::move(tcksum);
-    } catch (buffer::error& err) {
-      ldpp_dout(this, 0) << "ERROR: could not decode stored cksum, caught buffer::error" << dendl;
-      op_ret = -EIO;
-    }
-  }
-  if (op_ret < 0)
-    return;
-
-  op_ret = upload->list_parts(this, s->cct, max_parts, marker, NULL, &truncated, y);
-}
-
-int RGWListBucketMultiparts::verify_permission(optional_yield y)
-{
-  auto [has_s3_existing_tag, has_s3_resource_tag] = rgw_check_policy_condition(this, s, false);
-  if (has_s3_resource_tag)
-    rgw_iam_add_buckettags(this, s);
-
-  if (!verify_bucket_permission(this,
-                                s,
-				rgw::IAM::s3ListBucketMultipartUploads))
-    return -EACCES;
-
-  return 0;
-}
-
-void RGWListBucketMultiparts::pre_exec()
-{
-  rgw_bucket_object_pre_exec(s);
-}
-
-void RGWListBucketMultiparts::execute(optional_yield y)
-{
-  op_ret = get_params(y);
-  if (op_ret < 0)
-    return;
-
-  if (s->prot_flags & RGW_REST_SWIFT) {
-    string path_args;
-    path_args = s->info.args.get("path");
-    if (!path_args.empty()) {
-      if (!delimiter.empty() || !prefix.empty()) {
-        op_ret = -EINVAL;
-        return;
-      }
-      prefix = path_args;
-      delimiter="/";
-    }
-  }
-
-  op_ret = s->bucket->list_multiparts(this, prefix, marker_meta,
-				      delimiter, max_uploads, uploads,
-				      &common_prefixes, &is_truncated, y);
-  if (op_ret < 0) {
-    return;
-  }
-
-  if (!uploads.empty()) {
-    next_marker_key = uploads.back()->get_key();
-    next_marker_upload_id = uploads.back()->get_upload_id();
-  }
-}
-
 void RGWGetHealthCheck::execute(optional_yield y)
 {
   if (!g_conf()->rgw_healthcheck_disabling_path.empty() &&
@@ -8342,10 +9984,33 @@ void RGWGetHealthCheck::execute(optional_yield y)
 
 int RGWDeleteMultiObj::init_processing(optional_yield y)
 {
-  int ret = get_params(y);
+  const auto ret = get_params(y);
   if (ret) {
     return ret;
   }
+
+#ifdef WITH_RADOSGW_RADOS
+  if (const auto native_rados = s->penv.salad_rados;
+      native_rados && s->salad_native_bucket) {
+    const auto& native_bucket = *s->salad_native_bucket;
+
+    // Bucket state is available now; freeze the final route before members run:
+    const auto features = salad_integration::object_delete_route_features {
+      .s3 = "s3" == s->dialect,
+      .system_request = s->system_request,
+      .cache_request = s->info.env->exists("HTTP_X_RGW_CACHE_REQUEST"),
+      .website = 0 != (s->prot_flags & RGW_REST_WEBSITE),
+      .swift_versioning = native_bucket.has_swift_versioning()
+    };
+    native_delete = salad_api::route_enabled(
+      *this, salad_api::request_route::multi_delete) &&
+      supports_rados_object_delete(native_rados->get(), features);
+
+    if (!native_delete) {
+      salad_integration::bind_compatibility_bucket(*driver, *s);
+    }
+  }
+#endif
 
   return RGWOp::init_processing(y);
 }
@@ -8356,7 +10021,12 @@ int RGWDeleteMultiObj::verify_permission(optional_yield y)
   if (has_s3_existing_tag || has_s3_resource_tag)
     rgw_iam_add_objtags(this, s, has_s3_existing_tag, has_s3_resource_tag);
 
-  if (s->bucket->get_info().obj_lock_enabled() && bypass_governance_mode) {
+  const auto *const bucket = s->get_bucket_info();
+  if (!bucket) {
+    return -ERR_NO_SUCH_BUCKET;
+  }
+
+  if (bucket->obj_lock_enabled() && bypass_governance_mode) {
     // require s3BypassGovernanceRetention for x-amz-bypass-governance-retention
     bypass_perm = verify_bucket_permission(this, s, rgw::IAM::s3BypassGovernanceRetention);
   }
@@ -8388,35 +10058,252 @@ void RGWDeleteMultiObj::write_ops_log_entry(rgw_log_entry& entry) const {
 
 int RGWDeleteMultiObj::run_lua_script(rgw::lua::context ctx,
                                       const rgw::sal::Object* multi_delete_obj,
-                                      optional_yield y)
+                                      optional_yield y,
+                                      const rgw_resolved_object* native_object)
 {
-  auto [lua_script, rc] = rgw::lua::read_script_or_bytecode(s, s->penv.lua.manager.get(),
-                                                  s->bucket_tenant, y, ctx);
-  if (rc == -ENOENT) {
-    // no script, nothing to do
-  } else if (rc < 0) {
-    ldpp_dout(this, 5) <<
-      "WARNING: failed to execute " << rgw::lua::to_string(ctx) << " script. "
-      "error: " << rc << dendl;
-  } else {
-    int script_return_code = 0;
-    rc = rgw::lua::request::execute(s->penv.rest, s->penv.olog.get(), s, this,
-                                    lua_script, script_return_code, multi_delete_obj);
-
-    if (rc < 0) {
-      ldpp_dout(this, 5) <<
-        "WARNING: failed to execute " << rgw::lua::to_string(ctx) << " script. "
-        "error: " << rc << dendl;
-    }
-    return script_return_code;
+  const auto& scripts = s->penv.native_requests.lua;
+  if (native_object && !scripts) {
+    return -EIO;
   }
-  return 0;
+  const auto [code, read_error] = native_object
+    ? scripts.read(s, y, s->bucket_tenant, ctx)
+    : rgw::lua::read_script_or_bytecode(
+        s, s->penv.lua.manager.get(), s->bucket_tenant, y, ctx);
+  if (-ENOENT == read_error) {
+    return 0;
+  }
+  if (read_error < 0) {
+    ldpp_dout(this, 5) << "WARNING: failed to read " << rgw::lua::to_string(ctx)
+                     << " script. error: " << read_error << dendl;
+    return 0;
+  }
+  int result = 0;
+  const auto ret = native_object
+    ? rgw::lua::request::execute(s->penv.rest, s->penv.olog.get(), s, this,
+        code, result, scripts.configure_path, &s->user->get_id(), nullptr, native_object)
+    : rgw::lua::request::execute(s->penv.rest, s->penv.olog.get(), s, this,
+        code, result, multi_delete_obj);
+  if (ret < 0) {
+    ldpp_dout(this, 5) << "WARNING: failed to execute " << rgw::lua::to_string(ctx)
+                     << " script. error: " << ret << dendl;
+  }
+  return result;
 }
+
+namespace {
+
+struct MultiDeleteObjectPrefix final : DoutPrefixPipe {
+  const rgw_obj_key& target;
+
+  MultiDeleteObjectPrefix(const DoutPrefixProvider& dpp,
+                          const rgw_obj_key& target)
+    : DoutPrefixPipe(dpp), target(target)
+  {
+  }
+
+  void add_prefix(std::ostream& out) const override
+  {
+    out << target << ' ';
+  }
+};
+
+} // namespace
+
+#ifdef WITH_RADOSGW_RADOS
+void RGWDeleteMultiObj::handle_native_object(
+  const RGWMultiDelObject& object,
+  const optional_yield y,
+  const bool skip_olh_obj_update)
+{
+  using Clock = ceph::coarse_real_clock;
+
+  const auto started_at = Clock::now();
+  rgw_resolved_object lua_object {
+    .key = rgw_obj_key {object.get_key(), object.get_version_id()}
+  };
+  const auto& target = lua_object.key;
+
+  MultiDeleteObjectPrefix prefix {*this, target};
+
+  if (target.empty()) {
+    send_partial_response(target, false, "", -EINVAL);
+
+    return;
+  }
+
+  ceph_assert(s->penv.salad_rados);
+  ceph_assert(s->salad_native_bucket);
+  auto& bucket = *s->salad_native_bucket;
+
+  const auto action = target.instance.empty()
+    ? rgw::IAM::s3DeleteObject
+    : rgw::IAM::s3DeleteObjectVersion;
+  const auto arn = ARN {rgw_obj {bucket.bucket, target}};
+
+  if (!verify_bucket_permission(&prefix, s, arn, action)) {
+    send_partial_response(target, false, "", -EACCES);
+
+    return;
+  }
+
+  auto& rados = s->penv.salad_rados->get();
+  auto prepared = salad_integration::prepare_rados_object_delete(
+    prefix, rados,
+    salad_integration::rados_object_delete_target {
+      .bucket = bucket,
+      .object = target,
+      .features = {
+        .s3 = true,
+        .swift_versioning = bucket.has_swift_versioning()
+      }
+    },
+    y);
+
+  if (!prepared) {
+    send_partial_response(target, false, "", prepared.error());
+
+    return;
+  }
+
+  if (!*prepared) {
+    send_partial_response(target, false, "", -ENOTSUP);
+
+    return;
+  }
+
+  auto session = std::move(**prepared);
+  const auto obj_size = session.size();
+  const auto etag = session.etag();
+  const auto& attrs = session.attrs();
+  if (salad::rgw::specific_entity_tag(object.get_if_match())) {
+    if (const auto permission = salad::rgw::authorize_object_read(prefix, *s,
+        rgw_obj {bucket.bucket, target}, attrs); permission < 0) {
+      send_partial_response(target, false, "", permission);
+      return;
+    }
+  }
+  const auto check_obj_lock = !target.instance.empty() &&
+                              bucket.obj_lock_enabled() && session.found();
+
+  if (check_obj_lock) {
+    const auto lock_status = verify_object_lock(
+      &prefix, attrs, bypass_perm, bypass_governance_mode);
+
+    if (lock_status) {
+      send_partial_response(target, false, "", lock_status);
+
+      return;
+    }
+  }
+
+  const auto event_type = bucket.versioning_enabled() &&
+                          target.instance.empty()
+    ? rgw::notify::ObjectRemovedDeleteMarkerCreated
+    : rgw::notify::ObjectRemovedDelete;
+  auto notification = rgw::notify::reservation_t {
+    prefix, rados, *s, bucket, s->bucket_attrs, target, attrs, y
+  };
+  const std::array event_types {event_type};
+  auto ret = rgw::notify::publish_reserve(
+    &prefix, event_types, notification, nullptr);
+
+  if (ret < 0) {
+    send_partial_response(target, false, "", ret);
+
+    return;
+  }
+
+  lua_object.size = obj_size;
+  lua_object.mtime = session.mtime();
+  const auto script_result = run_lua_script(
+    rgw::lua::context::postAuth, nullptr, y, &lua_object);
+  auto delete_marker = false;
+  auto committed = false;
+  std::string version_id;
+  ret = 0;
+
+  if (-EPERM != script_result) {
+    auto outcome = std::move(session).erase(
+      prefix,
+      salad_integration::rados_object_delete_request {
+        .bucket_owner = s->bucket_owner.id,
+        .object_owner = s->owner,
+        .versioning_status = bucket.versioning_status(),
+        .null_version = "null" == target.instance,
+        .skip_olh_update = skip_olh_obj_update,
+        .last_modified_match = object.get_last_mod_time(),
+        .size_match = object.get_size_match(),
+        .etag_match = object.get_if_match()
+      },
+      y);
+    if (outcome) {
+      committed = true;
+      delete_marker = outcome->delete_marker;
+      version_id = std::move(outcome->version_id);
+      salad::rgw::report_deferred_effect_failure(
+        prefix, "MultiDeleteObject", outcome->post_commit_error);
+      ret = 0;
+    }
+
+    if (!outcome) {
+      ret = salad::rgw::report_mutation_failure(
+        prefix, "MultiDeleteObject", outcome.error());
+
+      if (-ENOENT == ret &&
+          salad_op::mutation_failure_kind::not_committed ==
+            outcome.error().kind) {
+        ret = 0;
+      }
+    }
+  }
+
+  std::ignore = run_lua_script(
+    rgw::lua::context::postRequest, nullptr, y, &lua_object);
+
+  if (auto logged = rgw::bucketlogging::log_record(
+        driver, rgw::bucketlogging::LoggingType::Any, target, s,
+        canonical_name(), etag, obj_size, &prefix, y, true, false, false);
+      logged < 0) {
+    ldpp_dout(&prefix, 5)
+      << "WARNING: multi DELETE operation ignores bucket logging failure: "
+      << logged << dendl;
+  }
+
+  if (committed) {
+    const auto published = rgw::notify::publish_commit(
+      nullptr, obj_size, ceph::real_clock::now(), etag, version_id,
+      notification, &prefix);
+
+    if (published < 0) {
+      ldpp_dout(&prefix, 1)
+        << "ERROR: publishing notification failed, with error: "
+        << published << dendl;
+    }
+  }
+
+  send_partial_response(target, delete_marker, version_id, ret);
+
+  auto counters = rgw::op_counters::get(s);
+  rgw::op_counters::inc(counters, l_rgw_op_del_obj, 1);
+  rgw::op_counters::inc(counters, l_rgw_op_del_obj_b, obj_size);
+  rgw::op_counters::tinc(
+    counters, l_rgw_op_del_obj_lat, Clock::now() - started_at);
+}
+#endif
 
 void RGWDeleteMultiObj::handle_individual_object(const RGWMultiDelObject& object,
                                                  optional_yield y,
                                                  const bool skip_olh_obj_update)
 {
+#ifdef WITH_RADOSGW_RADOS
+  if (native_delete) {
+    handle_native_object(object, y, skip_olh_obj_update);
+
+    return;
+  }
+#endif
+
+  auto* bucket = s->bucket.get();
   const string& key = object.get_key();
   const string& instance = object.get_version_id();
   rgw_obj_key o(key, instance);
@@ -8484,6 +10371,14 @@ void RGWDeleteMultiObj::handle_individual_object(const RGWMultiDelObject& object
     }
   }
 
+  if (salad::rgw::specific_entity_tag(object.get_if_match())) {
+    if (const auto permission = salad::rgw::authorize_object_read(*dpp, *s,
+        obj->get_obj(), obj->get_attrs()); permission < 0) {
+      send_partial_response(o, false, "", permission);
+      return;
+    }
+  }
+
   // make reservation for notification if needed
   const auto versioned_object = s->bucket->versioning_enabled();
   const auto event_type = versioned_object && o.instance.empty() ?
@@ -8547,18 +10442,18 @@ void RGWDeleteMultiObj::handle_objects(const std::vector<RGWMultiDelObject>& obj
                                        boost::asio::yield_context yield)
 {
   std::vector<rgw::multi_delete::Item> items;
-  items.reserve(objects.size());
+  items.reserve(std::size(objects));
 
-  for (size_t i = 0; i < objects.size(); ++i) {
+  for (size_t i = 0; i < std::size(objects); ++i) {
     items.push_back(rgw::multi_delete::Item{
       rgw_obj_key(objects[i].get_key(), objects[i].get_version_id()),
-      i,
+      i
     });
   }
 
   rgw::multi_delete::dispatch(
       items,
-      bucket->versioned(),
+      s->get_bucket_info()->versioned(),
       max_aio,
       yield,
       [this, &objects] (const rgw::multi_delete::Item& item,
@@ -8567,7 +10462,14 @@ void RGWDeleteMultiObj::handle_objects(const std::vector<RGWMultiDelObject>& obj
         handle_individual_object(objects[item.index], y, skip_update_olh);
       },
       [this] (const rgw_obj_key& key, boost::asio::yield_context y) {
-        bucket->get_object(key)->update_olh(this, y, rgw::sal::FLAG_LOG_OP);
+#ifdef WITH_RADOSGW_RADOS
+        if (native_delete) {
+          salad_integration::complete_rados_object_delete(*this,
+            s->penv.salad_rados->get(), *s->salad_native_bucket, key, y);
+          return;
+        }
+#endif
+        s->bucket->get_object(key)->update_olh(this, y, rgw::sal::FLAG_LOG_OP);
       },
       [this] {
         rgw_flush_formatter(s, s->formatter);
@@ -8622,9 +10524,9 @@ void RGWDeleteMultiObj::execute(optional_yield y)
   if (multi_delete->is_quiet())
     quiet = true;
 
-  if (s->bucket->get_info().mfa_enabled()) {
+  if (s->get_bucket_info()->mfa_enabled()) {
     bool has_versioned = false;
-    for (auto object : multi_delete->objects) {
+    for (const auto& object : multi_delete->objects) {
       const string& instance = object.get_version_id();
       if (!instance.empty()) {
         has_versioned = true;
@@ -8682,7 +10584,7 @@ bool RGWBulkDelete::Deleter::verify_permission(RGWBucketInfo& binfo,
 					       optional_yield y)
 {
   RGWAccessControlPolicy bacl;
-  int ret = read_bucket_policy(dpp, driver, s, binfo, battrs, bacl, binfo.bucket, y);
+  int ret = read_bucket_policy(dpp, s, binfo, battrs, bacl, binfo.bucket);
   if (ret < 0) {
     return false;
   }
@@ -9024,7 +10926,7 @@ bool RGWBulkUploadOp::handle_file_verify_permission(RGWBucketInfo& binfo,
 						    optional_yield y)
 {
   RGWAccessControlPolicy bacl;
-  op_ret = read_bucket_policy(this, driver, s, binfo, battrs, bacl, binfo.bucket, y);
+  op_ret = read_bucket_policy(this, s, binfo, battrs, bacl, binfo.bucket);
   if (op_ret < 0) {
     ldpp_dout(this, 20) << "cannot read_policy() for bucket" << dendl;
     return false;
@@ -9342,8 +11244,8 @@ int RGWGetAttrs::verify_permission(optional_yield y)
   s->object->set_atomic(true);
 
   auto [has_s3_existing_tag, has_s3_resource_tag] = rgw_check_policy_condition(this, s);
-    if (has_s3_existing_tag || has_s3_resource_tag)
-      rgw_iam_add_objtags(this, s, has_s3_existing_tag, has_s3_resource_tag);
+  if (has_s3_existing_tag || has_s3_resource_tag)
+    rgw_iam_add_objtags(this, s, has_s3_existing_tag, has_s3_resource_tag);
 
   auto iam_action = s->object_key.instance.empty() ?
     rgw::IAM::s3GetObject :
@@ -9556,6 +11458,29 @@ void RGWDelBucketMetaSearch::execute(optional_yield y)
   s->bucket_attrs = s->bucket->get_attrs();
 }
 
+static int finish_read_permissions(RGWOp *op,
+                                   req_state *s,
+                                   const bool only_bucket,
+                                   int ret)
+{
+  if (ret >= 0) {
+    return ret;
+  }
+
+  ldpp_dout(op, 10) << "read_permissions on " << s->bucket << ":"
+                    << s->object << " only_bucket=" << only_bucket
+                    << " ret=" << ret << dendl;
+
+  if (-ENODATA == ret) {
+    ret = -EACCES;
+  }
+
+  if (s->auth.identity->is_anonymous() && -EACCES == ret) {
+    ret = -EPERM;
+  }
+
+  return ret;
+}
 
 RGWHandler::~RGWHandler()
 {
@@ -9571,11 +11496,11 @@ int RGWHandler::init(rgw::sal::Driver* _driver,
   return 0;
 }
 
-int RGWHandler::do_init_permissions(const DoutPrefixProvider *dpp, optional_yield y)
+int RGWHandler::do_init_permissions(RGWOp& op, optional_yield y)
 {
-  int ret = rgw_build_bucket_policies(dpp, driver, s, y);
+  int ret = rgw_build_bucket_policies(op, driver, s, y);
   if (ret < 0) {
-    ldpp_dout(dpp, 10) << "init_permissions on " << s->bucket
+    ldpp_dout(&op, 10) << "init_permissions on " << s->bucket
         << " failed, ret=" << ret << dendl;
     return ret==-ENODATA ? -EACCES : ret;
   }
@@ -9590,19 +11515,33 @@ int RGWHandler::do_read_permissions(RGWOp *op, bool only_bucket, optional_yield 
     /* already read bucket info */
     return 0;
   }
-  int ret = rgw_build_object_policies(op, driver, s, op->prefetch_data(), y);
 
-  if (ret < 0) {
-    ldpp_dout(op, 10) << "read_permissions on " << s->bucket << ":"
-		      << s->object << " only_bucket=" << only_bucket
-		      << " ret=" << ret << dendl;
-    if (ret == -ENODATA)
-      ret = -EACCES;
-    if (s->auth.identity->is_anonymous() && ret == -EACCES)
-      ret = -EPERM;
+#ifdef WITH_RADOSGW_RADOS
+  if (RGW_OP_LIST_MULTIPART == op->get_type()) {
+    if (const auto ret = static_cast<salad_api::attachment::s3::list_parts&>(*op).observe_permissions(y)) {
+      return finish_read_permissions(op, s, only_bucket, *ret);
+    }
+    salad_integration::bind_compatibility_bucket(*driver, *s);
+    salad_integration::bind_compatibility_object(*driver, *s);
   }
 
-  return ret;
+  if (const auto features =
+        salad_integration::object_metadata_route_features_for(*op, *s)) {
+    if (const auto ret =
+          salad::rgw::observe_object_permissions(*op, *s, *features, y)) {
+      return finish_read_permissions(op, s, only_bucket, *ret);
+    }
+
+    salad_integration::bind_compatibility_bucket(*driver, *s);
+    salad_integration::bind_compatibility_object(*driver, *s);
+  }
+#endif
+
+  const auto ret = rgw_build_object_policies(op, driver, s, op->prefetch_data(), y);
+  if (0 <= ret) {
+    salad_api::attachment::s3::bind_prepared_object_view(*op, *s);
+  }
+  return finish_read_permissions(op, s, only_bucket, ret);
 }
 
 int RGWOp::error_handler(int err_no, string *error_content, optional_yield y) {
@@ -9628,989 +11567,9 @@ void RGWDefaultResponseOp::send_response() {
   end_header(s);
 }
 
-void RGWPutBucketPolicy::send_response()
-{
-  if (!op_ret) {
-    /* A successful Put Bucket Policy should return a 204 on success */
-    op_ret = STATUS_NO_CONTENT;
-  }
-  if (op_ret) {
-    set_req_state_err(s, op_ret);
-  }
-  dump_errno(s);
-  end_header(s, this);
-}
-
-int RGWPutBucketPolicy::verify_permission(optional_yield y)
-{
-  // If the user is the root account of the bucket owner,
-  // and x-amz-confirm-remove-self-bucket-access was not set,
-  // then the user can put bucket policy.
-  if (s->auth.identity->is_root_of(s->bucket_owner.id) &&
-      s->bucket_attrs.find(RGW_ATTR_IAM_POLICY_REMOVE_SELF_ACCESS) == s->bucket_attrs.end()) {
-    return 0;
-  }
-
-  auto [has_s3_existing_tag, has_s3_resource_tag] = rgw_check_policy_condition(this, s, false);
-  if (has_s3_resource_tag)
-    rgw_iam_add_buckettags(this, s);
-
-  if (!verify_bucket_permission(this, s, rgw::IAM::s3PutBucketPolicy)) {
-    return -EACCES;
-  }
-
-  return 0;
-}
-
-int RGWPutBucketPolicy::get_params(optional_yield y)
-{
-  const auto max_size = s->cct->_conf->rgw_max_put_param_size;
-  // At some point when I have more time I want to make a version of
-  // rgw_rest_read_all_input that doesn't use malloc.
-  std::tie(op_ret, data) = read_all_input(s, max_size, false);
-
-  // And throws exceptions.
-  return op_ret;
-}
-
-void RGWPutBucketPolicy::execute(optional_yield y)
-{
-  op_ret = get_params(y);
-  if (op_ret < 0) {
-    return;
-  }
-
-  op_ret = rgw_forward_request_to_master(this, *s->penv.site, s->owner.id,
-                                         &data, nullptr, s->info, s->err, y);
-  if (op_ret < 0) {
-    ldpp_dout(this, 20) << "forward_request_to_master returned ret=" << op_ret << dendl;
-    return;
-  }
-
-  try {
-    const Policy p(
-      s->cct, &s->bucket_tenant, data.to_str(),
-      s->cct->_conf.get_val<bool>("rgw_policy_reject_invalid_principals"));
-    rgw::sal::Attrs attrs(s->bucket_attrs);
-    if (s->public_access_block.BlockPublicPolicy &&
-        rgw::IAM::is_public(this, p)) {
-      op_ret = -EACCES;
-      return;
-    }
-
-    op_ret = retry_raced_bucket_write(this, s->bucket.get(), [&p, this, &attrs] {
-        attrs[RGW_ATTR_IAM_POLICY].clear();
-        attrs[RGW_ATTR_IAM_POLICY].append(p.text);
-        if (s->info.env->exists("HTTP_X_AMZ_CONFIRM_REMOVE_SELF_BUCKET_ACCESS")) {
-          attrs[RGW_ATTR_IAM_POLICY_REMOVE_SELF_ACCESS].clear();
-        } else {
-          attrs.erase(RGW_ATTR_IAM_POLICY_REMOVE_SELF_ACCESS);
-        }
-        op_ret = s->bucket->merge_and_store_attrs(this, attrs, s->yield);
-        return op_ret;
-      }, y);
-  } catch (rgw::IAM::PolicyParseException& e) {
-    ldpp_dout(this, 5) << "failed to parse policy: " << e.what() << dendl;
-    op_ret = -EINVAL;
-    s->err.message = e.what();
-  }
-}
-
-void RGWGetBucketPolicy::send_response()
-{
-  if (op_ret) {
-    set_req_state_err(s, op_ret);
-  }
-  dump_errno(s);
-  end_header(s, this, "application/json");
-  dump_body(s, policy);
-}
-
-int RGWGetBucketPolicy::verify_permission(optional_yield y)
-{
-  // If the user is the root account of the bucket owner,
-  // and x-amz-confirm-remove-self-bucket-access was not set,
-  // then the user can put bucket policy.
-  if (s->auth.identity->is_root_of(s->bucket_owner.id) &&
-      s->bucket_attrs.find(RGW_ATTR_IAM_POLICY_REMOVE_SELF_ACCESS) == s->bucket_attrs.end()) {
-    return 0;
-  }
-
-  auto [has_s3_existing_tag, has_s3_resource_tag] = rgw_check_policy_condition(this, s, false);
-  if (has_s3_resource_tag)
-    rgw_iam_add_buckettags(this, s);
-
-  if (!verify_bucket_permission(this, s, rgw::IAM::s3GetBucketPolicy)) {
-    return -EACCES;
-  }
-
-  return 0;
-}
-
-void RGWGetBucketPolicy::execute(optional_yield y)
-{
-  rgw::sal::Attrs attrs(s->bucket_attrs);
-  auto aiter = attrs.find(RGW_ATTR_IAM_POLICY);
-  if (aiter == attrs.end()) {
-    ldpp_dout(this, 20) << "can't find bucket IAM POLICY attr bucket_name = "
-        << s->bucket_name << dendl;
-    op_ret = -ERR_NO_SUCH_BUCKET_POLICY;
-    s->err.message = "The bucket policy does not exist";
-    return;
-  } else {
-    policy = attrs[RGW_ATTR_IAM_POLICY];
-
-    if (policy.length() == 0) {
-      ldpp_dout(this, 10) << "The bucket policy does not exist, bucket: "
-          << s->bucket_name << dendl;
-      op_ret = -ERR_NO_SUCH_BUCKET_POLICY;
-      s->err.message = "The bucket policy does not exist";
-      return;
-    }
-  } 
-}
-
-void RGWDeleteBucketPolicy::send_response()
-{
-  if (!op_ret) {
-    /* A successful Delete Bucket Policy should return a 204 on success */
-    op_ret = STATUS_NO_CONTENT;
-  }
-  if (op_ret) {
-    set_req_state_err(s, op_ret);
-  }
-  dump_errno(s);
-  end_header(s, this);
-}
-
-int RGWDeleteBucketPolicy::verify_permission(optional_yield y)
-{
-  // If the user is the root account of the bucket owner,
-  // and x-amz-confirm-remove-self-bucket-access was not set,
-  // then the user can put bucket policy.
-  if (s->auth.identity->is_root_of(s->bucket_owner.id) &&
-      s->bucket_attrs.find(RGW_ATTR_IAM_POLICY_REMOVE_SELF_ACCESS) == s->bucket_attrs.end()) {
-    return 0;
-  }
-
-  auto [has_s3_existing_tag, has_s3_resource_tag] = rgw_check_policy_condition(this, s, false);
-  if (has_s3_resource_tag)
-    rgw_iam_add_buckettags(this, s);
-
-  if (!verify_bucket_permission(this, s, rgw::IAM::s3DeleteBucketPolicy)) {
-    return -EACCES;
-  }
-
-  return 0;
-}
-
-void RGWDeleteBucketPolicy::execute(optional_yield y)
-{
-  op_ret = rgw_forward_request_to_master(this, *s->penv.site, s->owner.id,
-                                         nullptr, nullptr, s->info, s->err, y);
-  if (op_ret < 0) {
-    ldpp_dout(this, 0) << "forward_request_to_master returned ret=" << op_ret << dendl;
-    return;
-  }
-
-  op_ret = retry_raced_bucket_write(this, s->bucket.get(), [this] {
-      rgw::sal::Attrs& attrs = s->bucket->get_attrs();
-      attrs.erase(RGW_ATTR_IAM_POLICY);
-      attrs.erase(RGW_ATTR_IAM_POLICY_REMOVE_SELF_ACCESS);
-      op_ret = s->bucket->put_info(this, false, real_time(), s->yield);
-      return op_ret;
-    }, y);
-}
-
-void RGWPutBucketObjectLock::pre_exec()
-{
-  rgw_bucket_object_pre_exec(s);
-}
-
-int RGWPutBucketObjectLock::verify_permission(optional_yield y)
-{
-  auto [has_s3_existing_tag, has_s3_resource_tag] = rgw_check_policy_condition(this, s, false);
-  if (has_s3_resource_tag)
-    rgw_iam_add_buckettags(this, s);
-
-  if (!verify_bucket_permission(this, s, rgw::IAM::s3PutBucketObjectLockConfiguration)) {
-    return -EACCES;
-  }
-
-  return 0;
-}
-
-void RGWPutBucketObjectLock::execute(optional_yield y)
-{
-  if (!s->bucket->get_info().versioning_enabled()) {
-    s->err.message = "Object lock cannot be enabled unless the "
-        "bucket has versioning enabled";
-    ldpp_dout(this, 4) << "ERROR: " << s->err.message << dendl;
-    op_ret = -ERR_INVALID_BUCKET_STATE;
-    return;
-  }
-
-  RGWXMLDecoder::XMLParser parser;
-  if (!parser.init()) {
-    ldpp_dout(this, 0) << "ERROR: failed to initialize parser" << dendl;
-    op_ret = -EINVAL;
-    return;
-  }
-  op_ret = get_params(y);
-  if (op_ret < 0) {
-    return;
-  }
-  if (!parser.parse(data.c_str(), data.length(), 1)) {
-    op_ret = -ERR_MALFORMED_XML;
-    return;
-  }
-
-  try {
-    RGWXMLDecoder::decode_xml("ObjectLockConfiguration", obj_lock, &parser, true);
-  } catch (RGWXMLDecoder::err& err) {
-    ldpp_dout(this, 5) << "unexpected xml:" << err << dendl;
-    op_ret = -ERR_MALFORMED_XML;
-    return;
-  }
-  if (obj_lock.has_rule() && !obj_lock.retention_period_valid()) {
-    s->err.message = "retention period must be a positive integer value";
-    ldpp_dout(this, 4) << "ERROR: " << s->err.message << dendl;
-    op_ret = -ERR_INVALID_RETENTION_PERIOD;
-    return;
-  }
-
-  op_ret = rgw_forward_request_to_master(this, *s->penv.site, s->owner.id,
-                                         &data, nullptr, s->info, s->err, y);
-  if (op_ret < 0) {
-    ldpp_dout(this, 20) << __func__ << "forward_request_to_master returned ret=" << op_ret << dendl;
-    return;
-  }
-
-  op_ret = retry_raced_bucket_write(this, s->bucket.get(), [this, y] {
-    if (!s->bucket->get_info().obj_lock_enabled()) {
-      // automatically enable object lock if the bucket is versioning-enabled
-      if (!s->bucket->get_info().versioning_enabled()) {
-        s->err.message = "Object lock cannot be enabled unless the "
-            "bucket has versioning enabled";
-        ldpp_dout(this, 4) << "ERROR: " << s->err.message << dendl;
-        return -ERR_INVALID_BUCKET_STATE;
-      }
-      s->bucket->get_info().flags |= BUCKET_OBJ_LOCK_ENABLED;
-    }
-
-    s->bucket->get_info().obj_lock = obj_lock;
-    op_ret = s->bucket->put_info(this, false, real_time(), y);
-    return op_ret;
-  }, y);
-  return;
-}
-
-void RGWGetBucketObjectLock::pre_exec()
-{
-  rgw_bucket_object_pre_exec(s);
-}
-
-int RGWGetBucketObjectLock::verify_permission(optional_yield y)
-{
-  auto [has_s3_existing_tag, has_s3_resource_tag] = rgw_check_policy_condition(this, s, false);
-  if (has_s3_resource_tag)
-    rgw_iam_add_buckettags(this, s);
-
-  if (!verify_bucket_permission(this, s, rgw::IAM::s3GetBucketObjectLockConfiguration)) {
-    return -EACCES;
-  }
-
-  return 0;
-}
-
-void RGWGetBucketObjectLock::execute(optional_yield y)
-{
-  if (!s->bucket->get_info().obj_lock_enabled()) {
-    op_ret = -ERR_NO_SUCH_OBJECT_LOCK_CONFIGURATION;
-    return;
-  }
-}
-
-int RGWPutObjRetention::verify_permission(optional_yield y)
-{
-  auto [has_s3_existing_tag, has_s3_resource_tag] = rgw_check_policy_condition(this, s);
-    if (has_s3_existing_tag || has_s3_resource_tag)
-      rgw_iam_add_objtags(this, s, has_s3_existing_tag, has_s3_resource_tag);
-
-  if (!verify_object_permission(this, s, rgw::IAM::s3PutObjectRetention)) {
-    return -EACCES;
-  }
-  op_ret = get_params(y);
-  if (op_ret) {
-    return op_ret;
-  }
-  if (bypass_governance_mode) {
-    bypass_perm = verify_object_permission(this, s, rgw::IAM::s3BypassGovernanceRetention);
-  }
-  return 0;
-}
-
-void RGWPutObjRetention::pre_exec()
-{
-  rgw_bucket_object_pre_exec(s);
-}
-
-void RGWPutObjRetention::execute(optional_yield y)
-{
-  if (!s->bucket->get_info().obj_lock_enabled()) {
-    s->err.message = "object retention can't be set if bucket object lock not configured";
-    ldpp_dout(this, 4) << "ERROR: " << s->err.message << dendl;
-    op_ret = -ERR_INVALID_REQUEST;
-    return;
-  }
-
-  RGWXMLDecoder::XMLParser parser;
-  if (!parser.init()) {
-    ldpp_dout(this, 0) << "ERROR: failed to initialize parser" << dendl;
-    op_ret = -EINVAL;
-    return;
-  }
-
-  if (!parser.parse(data.c_str(), data.length(), 1)) {
-    op_ret = -ERR_MALFORMED_XML;
-    return;
-  }
-
-  try {
-    RGWXMLDecoder::decode_xml("Retention", obj_retention, &parser, true);
-  } catch (RGWXMLDecoder::err& err) {
-    ldpp_dout(this, 5) << "unexpected xml:" << err << dendl;
-    op_ret = -ERR_MALFORMED_XML;
-    return;
-  }
-
-  if (ceph::real_clock::to_time_t(obj_retention.get_retain_until_date()) < ceph_clock_now()) {
-    s->err.message = "the retain-until date must be in the future";
-    ldpp_dout(this, 0) << "ERROR: " << s->err.message << dendl;
-    op_ret = -EINVAL;
-    return;
-  }
-  bufferlist bl;
-  obj_retention.encode(bl);
-
-  //check old retention
-  op_ret = s->object->get_obj_attrs(s->yield, this);
-  if (op_ret < 0) {
-    ldpp_dout(this, 0) << "ERROR: get obj attr error"<< dendl;
-    return;
-  }
-  rgw::sal::Attrs attrs = s->object->get_attrs();
-  auto aiter = attrs.find(RGW_ATTR_OBJECT_RETENTION);
-  if (aiter != attrs.end()) {
-    RGWObjectRetention old_obj_retention;
-    try {
-      decode(old_obj_retention, aiter->second);
-    } catch (buffer::error& err) {
-      ldpp_dout(this, 0) << "ERROR: failed to decode RGWObjectRetention" << dendl;
-      op_ret = -EIO;
-      return;
-    }
-    if (ceph::real_clock::to_time_t(obj_retention.get_retain_until_date()) < ceph::real_clock::to_time_t(old_obj_retention.get_retain_until_date())) {
-      if (old_obj_retention.get_mode().compare("GOVERNANCE") != 0 || !bypass_perm || !bypass_governance_mode) {
-	  s->err.message = "proposed retain-until date shortens an existing retention period and governance bypass check failed";
-        op_ret = -EACCES;
-        return;
-      }
-    } else if (old_obj_retention.get_mode() == obj_retention.get_mode()) {
-      // ok if retention mode doesn't change
-    } else if (obj_retention.get_mode() == "GOVERNANCE") {
-      s->err.message = "can't change retention mode from COMPLIANCE to GOVERNANCE";
-      op_ret = -EACCES;
-      return;
-    } else if (!bypass_perm || !bypass_governance_mode) {
-      s->err.message = "can't change retention mode from GOVERNANCE without governance bypass";
-      op_ret = -EACCES;
-      return;
-    }
-  }
-
-  const auto etag = s->object->get_attrs()[RGW_ATTR_ETAG].to_str();
-  op_ret = rgw::bucketlogging::log_record(driver,
-      rgw::bucketlogging::LoggingType::Journal,
-      s->object.get(),
-      s,
-      canonical_name(),
-      etag,
-      s->object->get_size(),
-      this, y, false, false, false);
-  if (op_ret < 0) {
-    return;
-  }
-
-  op_ret = s->object->modify_obj_attrs(RGW_ATTR_OBJECT_RETENTION, bl, s->yield, this);
-
-  return;
-}
-
-int RGWGetObjRetention::verify_permission(optional_yield y)
-{
-  auto [has_s3_existing_tag, has_s3_resource_tag] = rgw_check_policy_condition(this, s);
-    if (has_s3_existing_tag || has_s3_resource_tag)
-      rgw_iam_add_objtags(this, s, has_s3_existing_tag, has_s3_resource_tag);
-
-  if (!verify_object_permission(this, s, rgw::IAM::s3GetObjectRetention)) {
-    return -EACCES;
-  }
-  return 0;
-}
-
-void RGWGetObjRetention::pre_exec()
-{
-  rgw_bucket_object_pre_exec(s);
-}
-
-void RGWGetObjRetention::execute(optional_yield y)
-{
-  if (!s->bucket->get_info().obj_lock_enabled()) {
-    s->err.message = "bucket object lock not configured";
-    ldpp_dout(this, 4) << "ERROR: " << s->err.message << dendl;
-    op_ret = -ERR_INVALID_REQUEST;
-    return;
-  }
-  op_ret = s->object->get_obj_attrs(s->yield, this);
-  if (op_ret < 0) {
-    ldpp_dout(this, 0) << "ERROR: failed to get obj attrs, obj=" << s->object
-                       << " ret=" << op_ret << dendl;
-    return;
-  }
-  rgw::sal::Attrs attrs = s->object->get_attrs();
-  auto aiter = attrs.find(RGW_ATTR_OBJECT_RETENTION);
-  if (aiter == attrs.end()) {
-    op_ret = -ERR_NO_SUCH_OBJECT_LOCK_CONFIGURATION;
-    return;
-  }
-
-  bufferlist::const_iterator iter{&aiter->second};
-  try {
-    obj_retention.decode(iter);
-  } catch (const buffer::error& e) {
-    ldpp_dout(this, 0) << __func__ <<  "decode object retention config failed" << dendl;
-    op_ret = -EIO;
-    return;
-  }
-  return;
-}
-
-int RGWPutObjLegalHold::verify_permission(optional_yield y)
-{
-  auto [has_s3_existing_tag, has_s3_resource_tag] = rgw_check_policy_condition(this, s);
-    if (has_s3_existing_tag || has_s3_resource_tag)
-      rgw_iam_add_objtags(this, s, has_s3_existing_tag, has_s3_resource_tag);
-
-  if (!verify_object_permission(this, s, rgw::IAM::s3PutObjectLegalHold)) {
-    return -EACCES;
-  }
-  return 0;
-}
-
-void RGWPutObjLegalHold::pre_exec()
-{
-  rgw_bucket_object_pre_exec(s);
-}
-
-void RGWPutObjLegalHold::execute(optional_yield y) {
-  if (!s->bucket->get_info().obj_lock_enabled()) {
-    s->err.message = "object legal hold can't be set if bucket object lock not enabled";
-    ldpp_dout(this, 4) << "ERROR: " << s->err.message << dendl;
-    op_ret = -ERR_INVALID_REQUEST;
-    return;
-  }
-
-  RGWXMLDecoder::XMLParser parser;
-  if (!parser.init()) {
-    ldpp_dout(this, 0) << "ERROR: failed to initialize parser" << dendl;
-    op_ret = -EINVAL;
-    return;
-  }
-
-  op_ret = get_params(y);
-  if (op_ret < 0)
-    return;
-
-  if (!parser.parse(data.c_str(), data.length(), 1)) {
-    op_ret = -ERR_MALFORMED_XML;
-    return;
-  }
-
-  try {
-    RGWXMLDecoder::decode_xml("LegalHold", obj_legal_hold, &parser, true);
-  } catch (RGWXMLDecoder::err &err) {
-    ldpp_dout(this, 5) << "unexpected xml:" << err << dendl;
-    op_ret = -ERR_MALFORMED_XML;
-    return;
-  }
-
-  op_ret = s->object->get_obj_attrs(y, this);
-  if (op_ret < 0) {
-    ldpp_dout(this, 0) << "ERROR: failed to get obj attrs, obj=" << s->object
-                       << " ret=" << op_ret << dendl;
-    return;
-  }
-  const auto etag = s->object->get_attrs()[RGW_ATTR_ETAG].to_str();
-  op_ret = rgw::bucketlogging::log_record(driver,
-      rgw::bucketlogging::LoggingType::Journal,
-      s->object.get(),
-      s,
-      canonical_name(),
-      etag,
-      s->object->get_size(),
-      this, y, false, false, false);
-  if (op_ret < 0) {
-    return;
-  }
-
-  bufferlist bl;
-  obj_legal_hold.encode(bl);
-  //if instance is empty, we should modify the latest object
-  op_ret = s->object->modify_obj_attrs(RGW_ATTR_OBJECT_LEGAL_HOLD, bl, s->yield, this);
-  return;
-}
-
-int RGWGetObjLegalHold::verify_permission(optional_yield y)
-{
-  auto [has_s3_existing_tag, has_s3_resource_tag] = rgw_check_policy_condition(this, s);
-    if (has_s3_existing_tag || has_s3_resource_tag)
-      rgw_iam_add_objtags(this, s, has_s3_existing_tag, has_s3_resource_tag);
-
-  if (!verify_object_permission(this, s, rgw::IAM::s3GetObjectLegalHold)) {
-    return -EACCES;
-  }
-  return 0;
-}
-
-void RGWGetObjLegalHold::pre_exec()
-{
-  rgw_bucket_object_pre_exec(s);
-}
-
-void RGWGetObjLegalHold::execute(optional_yield y)
-{
-  if (!s->bucket->get_info().obj_lock_enabled()) {
-    s->err.message = "bucket object lock not configured";
-    ldpp_dout(this, 4) << "ERROR: " << s->err.message << dendl;
-    op_ret = -ERR_INVALID_REQUEST;
-    return;
-  }
-  map<string, bufferlist> attrs;
-  op_ret = s->object->get_obj_attrs(s->yield, this);
-  if (op_ret < 0) {
-    ldpp_dout(this, 0) << "ERROR: failed to get obj attrs, obj=" << s->object
-                       << " ret=" << op_ret << dendl;
-    return;
-  }
-  auto aiter = s->object->get_attrs().find(RGW_ATTR_OBJECT_LEGAL_HOLD);
-  if (aiter == s->object->get_attrs().end()) {
-    op_ret = -ERR_NO_SUCH_OBJECT_LOCK_CONFIGURATION;
-    return;
-  }
-
-  bufferlist::const_iterator iter{&aiter->second};
-  try {
-    obj_legal_hold.decode(iter);
-  } catch (const buffer::error& e) {
-    ldpp_dout(this, 0) << __func__ <<  "decode object legal hold config failed" << dendl;
-    op_ret = -EIO;
-    return;
-  }
-  return;
-}
-
 void RGWGetClusterStat::execute(optional_yield y)
 {
   op_ret = driver->cluster_stat(stats_op);
-}
-
-int RGWGetBucketPolicyStatus::verify_permission(optional_yield y)
-{
-  auto [has_s3_existing_tag, has_s3_resource_tag] = rgw_check_policy_condition(this, s, false);
-  if (has_s3_resource_tag)
-    rgw_iam_add_buckettags(this, s);
-
-  if (!verify_bucket_permission(this, s, rgw::IAM::s3GetBucketPolicyStatus)) {
-    return -EACCES;
-  }
-
-  return 0;
-}
-
-void RGWGetBucketPolicyStatus::execute(optional_yield y)
-{
-  isPublic = (s->iam_policy && rgw::IAM::is_public(this, *s->iam_policy)) ||
-             s->bucket_acl.is_public(this);
-}
-
-int RGWPutBucketPublicAccessBlock::verify_permission(optional_yield y)
-{
-  auto [has_s3_existing_tag, has_s3_resource_tag] = rgw_check_policy_condition(this, s, false);
-  if (has_s3_resource_tag)
-    rgw_iam_add_buckettags(this, s);
-
-  if (!verify_bucket_permission(this, s, rgw::IAM::s3PutBucketPublicAccessBlock)) {
-    return -EACCES;
-  }
-
-  return 0;
-}
-
-int RGWPutBucketPublicAccessBlock::get_params(optional_yield y)
-{
-  const auto max_size = s->cct->_conf->rgw_max_put_param_size;
-  std::tie(op_ret, data) = read_all_input(s, max_size, false);
-  return op_ret;
-}
-
-void RGWPutBucketPublicAccessBlock::execute(optional_yield y)
-{
-  RGWXMLDecoder::XMLParser parser;
-  if (!parser.init()) {
-    ldpp_dout(this, 0) << "ERROR: failed to initialize parser" << dendl;
-    op_ret = -EINVAL;
-    return;
-  }
-
-  op_ret = get_params(y);
-  if (op_ret < 0)
-    return;
-
-  if (!parser.parse(data.c_str(), data.length(), 1)) {
-    ldpp_dout(this, 0) << "ERROR: malformed XML" << dendl;
-    op_ret = -ERR_MALFORMED_XML;
-    return;
-  }
-
-  try {
-    RGWXMLDecoder::decode_xml("PublicAccessBlockConfiguration", access_conf, &parser, true);
-  } catch (RGWXMLDecoder::err &err) {
-    ldpp_dout(this, 5) << "unexpected xml:" << err << dendl;
-    op_ret = -ERR_MALFORMED_XML;
-    return;
-  }
-
-  op_ret = rgw_forward_request_to_master(this, *s->penv.site, s->owner.id,
-                                         &data, nullptr, s->info, s->err, y);
-  if (op_ret < 0) {
-    ldpp_dout(this, 0) << "forward_request_to_master returned ret=" << op_ret << dendl;
-    return;
-  }
-
-  bufferlist bl;
-  access_conf.encode(bl);
-  op_ret = retry_raced_bucket_write(this, s->bucket.get(), [this, &bl] {
-      rgw::sal::Attrs attrs(s->bucket_attrs);
-      attrs[RGW_ATTR_PUBLIC_ACCESS] = bl;
-      return s->bucket->merge_and_store_attrs(this, attrs, s->yield);
-    }, y);
-
-}
-
-int RGWGetBucketPublicAccessBlock::verify_permission(optional_yield y)
-{
-  auto [has_s3_existing_tag, has_s3_resource_tag] = rgw_check_policy_condition(this, s, false);
-  if (has_s3_resource_tag)
-    rgw_iam_add_buckettags(this, s);
-
-  if (!verify_bucket_permission(this, s, rgw::IAM::s3GetBucketPublicAccessBlock)) {
-    return -EACCES;
-  }
-
-  return 0;
-}
-
-void RGWGetBucketPublicAccessBlock::execute(optional_yield y)
-{
-  auto attrs = s->bucket_attrs;
-  if (auto aiter = attrs.find(RGW_ATTR_PUBLIC_ACCESS);
-      aiter == attrs.end()) {
-    ldpp_dout(this, 20) << "can't find bucket IAM POLICY attr bucket_name = "
-		       << s->bucket_name << dendl;
-
-    op_ret = -ERR_NO_SUCH_PUBLIC_ACCESS_BLOCK_CONFIGURATION;
-    s->err.message = "The public access block configuration was not found";
-
-    return;
-  } else {
-    bufferlist::const_iterator iter{&aiter->second};
-    try {
-      access_conf.decode(iter);
-    } catch (const buffer::error& e) {
-      ldpp_dout(this, 0) << __func__ <<  "decode access_conf failed" << dendl;
-      op_ret = -EIO;
-      return;
-    }
-  }
-}
-
-
-void RGWDeleteBucketPublicAccessBlock::send_response()
-{
-  if (!op_ret) {
-    /* A successful Delete request should return a 204 */
-    op_ret = STATUS_NO_CONTENT;
-  }
-
-  set_req_state_err(s, op_ret);
-  dump_errno(s);
-  end_header(s, this);
-}
-
-int RGWDeleteBucketPublicAccessBlock::verify_permission(optional_yield y)
-{
-  auto [has_s3_existing_tag, has_s3_resource_tag] = rgw_check_policy_condition(this, s, false);
-  if (has_s3_resource_tag)
-    rgw_iam_add_buckettags(this, s);
-
-  if (!verify_bucket_permission(this, s, rgw::IAM::s3PutBucketPublicAccessBlock)) {
-    return -EACCES;
-  }
-
-  return 0;
-}
-
-void RGWDeleteBucketPublicAccessBlock::execute(optional_yield y)
-{
-  op_ret = rgw_forward_request_to_master(this, *s->penv.site, s->owner.id,
-                                         nullptr, nullptr, s->info, s->err, y);
-  if (op_ret < 0) {
-    ldpp_dout(this, 0) << "forward_request_to_master returned ret=" << op_ret << dendl;
-    return;
-  }
-
-  op_ret = retry_raced_bucket_write(this, s->bucket.get(), [this] {
-      rgw::sal::Attrs& attrs = s->bucket->get_attrs();
-      attrs.erase(RGW_ATTR_PUBLIC_ACCESS);
-      op_ret = s->bucket->put_info(this, false, real_time(), s->yield);
-      return op_ret;
-    }, y);
-}
-
-int RGWPutBucketEncryption::get_params(optional_yield y)
-{
-  const auto max_size = s->cct->_conf->rgw_max_put_param_size;
-  std::tie(op_ret, data) = read_all_input(s, max_size, false);
-  return op_ret;
-}
-
-int RGWPutBucketEncryption::verify_permission(optional_yield y)
-{
-  if (!verify_bucket_permission(this, s, rgw::IAM::s3PutBucketEncryption)) {
-    return -EACCES;
-  }
-  return 0;
-}
-
-void RGWPutBucketEncryption::execute(optional_yield y)
-{
-  RGWXMLDecoder::XMLParser parser;
-  if (!parser.init()) {
-    ldpp_dout(this, 0) << "ERROR: failed to initialize parser" << dendl;
-    op_ret = -EINVAL;
-    return;
-  }
-  op_ret = get_params(y);
-  if (op_ret < 0) {
-    return;
-  }
-  if (!parser.parse(data.c_str(), data.length(), 1)) {
-    ldpp_dout(this, 0) << "ERROR: malformed XML" << dendl;
-    op_ret = -ERR_MALFORMED_XML;
-    return;
-  }
-
-  try {
-    RGWXMLDecoder::decode_xml("ServerSideEncryptionConfiguration", bucket_encryption_conf, &parser, true);
-  } catch (RGWXMLDecoder::err& err) {
-    ldpp_dout(this, 5) << "unexpected xml:" << err << dendl;
-    op_ret = -ERR_MALFORMED_XML;
-    return;
-  }
-
-  op_ret = rgw_forward_request_to_master(this, *s->penv.site, s->owner.id,
-                                         &data, nullptr, s->info, s->err, y);
-  if (op_ret < 0) {
-    ldpp_dout(this, 20) << "forward_request_to_master returned ret=" << op_ret << dendl;
-    return;
-  }
-
-  bufferlist conf_bl;
-  bucket_encryption_conf.encode(conf_bl);
-  op_ret = retry_raced_bucket_write(this, s->bucket.get(), [this, y, &conf_bl] {
-    rgw::sal::Attrs attrs = s->bucket->get_attrs();
-    attrs[RGW_ATTR_BUCKET_ENCRYPTION_POLICY] = conf_bl;
-    return s->bucket->merge_and_store_attrs(this, attrs, y);
-  }, y);
-}
-
-int RGWGetBucketEncryption::verify_permission(optional_yield y)
-{
-  if (!verify_bucket_permission(this, s, rgw::IAM::s3GetBucketEncryption)) {
-    return -EACCES;
-  }
-  return 0;
-}
-
-void RGWGetBucketEncryption::execute(optional_yield y)
-{
-  const auto& attrs = s->bucket_attrs;
-  if (auto aiter = attrs.find(RGW_ATTR_BUCKET_ENCRYPTION_POLICY);
-      aiter == attrs.end()) {
-    ldpp_dout(this, 20) << "can't find BUCKET ENCRYPTION attr for bucket_name = " << s->bucket_name << dendl;
-    op_ret = -ENOENT;
-    s->err.message = "The server side encryption configuration was not found";
-    return;
-  } else {
-    bufferlist::const_iterator iter{&aiter->second};
-    try {
-      bucket_encryption_conf.decode(iter);
-    } catch (const buffer::error& e) {
-      ldpp_dout(this, 0) << __func__ <<  "decode bucket_encryption_conf failed" << dendl;
-      op_ret = -EIO;
-      return;
-    }
-  }
-}
-
-int RGWDeleteBucketEncryption::verify_permission(optional_yield y)
-{
-  if (!verify_bucket_permission(this, s, rgw::IAM::s3PutBucketEncryption)) {
-    return -EACCES;
-  }
-  return 0;
-}
-
-void RGWDeleteBucketEncryption::execute(optional_yield y)
-{
-  op_ret = rgw_forward_request_to_master(this, *s->penv.site, s->owner.id,
-                                         nullptr, nullptr, s->info, s->err, y);
-  if (op_ret < 0) {
-    ldpp_dout(this, 0) << "forward_request_to_master returned ret=" << op_ret << dendl;
-    return;
-  }
-
-  op_ret = retry_raced_bucket_write(this, s->bucket.get(), [this, y] {
-    rgw::sal::Attrs& attrs = s->bucket->get_attrs();
-    attrs.erase(RGW_ATTR_BUCKET_ENCRYPTION_POLICY);
-    attrs.erase(RGW_ATTR_BUCKET_ENCRYPTION_KEY_ID);
-    op_ret = s->bucket->put_info(this, false, real_time(), y);
-    return op_ret;
-  }, y);
-}
-
-int RGWPutBucketOwnershipControls::verify_permission(optional_yield y)
-{
-  if (!verify_bucket_permission(this, s, rgw::IAM::s3PutBucketOwnershipControls)) {
-    return -EACCES;
-  }
-  return 0;
-}
-
-void RGWPutBucketOwnershipControls::execute(optional_yield y)
-{
-  op_ret = get_params(y);
-  if (op_ret < 0) {
-    return;
-  }
-
-  op_ret = rgw_forward_request_to_master(this, *s->penv.site, s->owner.id,
-                                         &data, nullptr, s->info, s->err, y);
-  if (op_ret < 0) {
-    ldpp_dout(this, 20) << "forward_request_to_master returned ret=" << op_ret << dendl;
-    return;
-  }
-
-  bufferlist conf_bl;
-  encode(ownership, conf_bl);
-
-  // construct a default private acl for BucketOwnerEnforced comparison
-  RGWAccessControlPolicy private_acl;
-  private_acl.create_default(s->bucket_owner.id,
-                             s->bucket_owner.display_name);
-
-  op_ret = retry_raced_bucket_write(this, s->bucket.get(),
-      [this, y, &conf_bl, &private_acl] {
-        rgw::sal::Attrs& attrs = s->bucket->get_attrs();
-
-        using rgw::s3::ObjectOwnership::BucketOwnerEnforced;
-        if (ownership.object_ownership == BucketOwnerEnforced) {
-          // reject BucketOwnerEnforced if the bucket's acl doesn't
-          // match the default private acl policy
-          RGWAccessControlPolicy bucket_acl;
-          if (auto i = attrs.find(RGW_ATTR_ACL); i != attrs.end()) {
-            try {
-              auto p = i->second.cbegin();
-              decode(bucket_acl, p);
-            } catch (const buffer::error&) {
-              ldpp_dout(this, 20) << "failed to decode RGW_ATTR_ACL" << dendl;
-              return -EIO;
-            }
-            if (bucket_acl != private_acl) {
-              s->err.message = "The bucket's ACL must be made private "
-                  "before setting BucketOwnerEnforced.";
-              return -ERR_INVALID_BUCKET_ACL;
-            }
-          }
-        }
-
-        attrs[RGW_ATTR_OWNERSHIP_CONTROLS] = conf_bl;
-        return s->bucket->put_info(this, false, real_time(), y);
-      }, y);
-}
-
-int RGWGetBucketOwnershipControls::verify_permission(optional_yield y)
-{
-  if (!verify_bucket_permission(this, s, rgw::IAM::s3GetBucketOwnershipControls)) {
-    return -EACCES;
-  }
-  return 0;
-}
-
-void RGWGetBucketOwnershipControls::execute(optional_yield y)
-{
-  const auto& attrs = s->bucket_attrs;
-  if (auto aiter = attrs.find(RGW_ATTR_OWNERSHIP_CONTROLS);
-      aiter == attrs.end()) {
-    op_ret = -ENOENT;
-    s->err.message = "The bucket ownership controls were not found";
-    return;
-  } else {
-    bufferlist::const_iterator iter{&aiter->second};
-    try {
-      decode(ownership, iter);
-    } catch (const buffer::error& e) {
-      ldpp_dout(this, 0) << __func__ << " failed to decode "
-          "RGW_ATTR_OWNERSHIP_CONTROLS: " << e.what() << dendl;
-      op_ret = -EIO;
-      return;
-    }
-  }
-}
-
-int RGWDeleteBucketOwnershipControls::verify_permission(optional_yield y)
-{
-  if (!verify_bucket_permission(this, s, rgw::IAM::s3PutBucketOwnershipControls)) {
-    return -EACCES;
-  }
-  return 0;
-}
-
-void RGWDeleteBucketOwnershipControls::execute(optional_yield y)
-{
-  op_ret = rgw_forward_request_to_master(this, *s->penv.site, s->owner.id,
-                                         nullptr, nullptr, s->info, s->err, y);
-  if (op_ret < 0) {
-    ldpp_dout(this, 0) << "forward_request_to_master returned ret=" << op_ret << dendl;
-    return;
-  }
-
-  op_ret = retry_raced_bucket_write(this, s->bucket.get(), [this, y] {
-    rgw::sal::Attrs& attrs = s->bucket->get_attrs();
-    attrs.erase(RGW_ATTR_OWNERSHIP_CONTROLS);
-    return s->bucket->put_info(this, false, real_time(), y);
-  }, y);
 }
 
 void rgw_slo_entry::decode_json(JSONObj *obj)
@@ -10643,22 +11602,9 @@ int get_decrypt_filter(
     return 0;
   }
 
-  // in case of a multipart upload, we need to know the part lengths to
-  // correctly decrypt across part boundaries
-  std::vector<uint64_t> parts_len;
-
-  // Read (S3 part number, GCM salt) pairs from the attribute (set by Complete).
-  std::vector<std::pair<uint32_t, std::string>> part_keys;
-  if (auto it = attrs.find(RGW_ATTR_CRYPT_PART_NUMS); it != attrs.end()) {
-    try {
-      auto p = it->second.cbegin();
-      using ceph::decode;
-      decode(part_keys, p);
-    } catch (const buffer::error&) {
-      ldpp_dout(s, 1) << "failed to decode RGW_ATTR_CRYPT_PART_NUMS" << dendl;
-      // Continue with empty part_keys - will fail for multipart, ok for single-part
-    }
-  }
+  // GET tolerates malformed key metadata, but never uses a partially decoded vector.
+  auto part_keys = rgw_crypt_read_part_keys(s, attrs).value_or(
+    std::vector<std::pair<uint32_t, std::string>> {});
 
   /*
    * GET ?partNumber=N receives the full pair vector; reduce it to the requested
@@ -10686,24 +11632,11 @@ int get_decrypt_filter(
     part_keys.push_back({static_cast<uint32_t>(part_num), {}});
   }
 
-  // for replicated objects, the original part lengths are preserved in an xattr
-  if (auto i = attrs.find(RGW_ATTR_CRYPT_PARTS); i != attrs.end()) {
-    try {
-      auto p = i->second.cbegin();
-      using ceph::decode;
-      decode(parts_len, p);
-    } catch (const buffer::error&) {
-      ldpp_dout(s, 1) << "failed to decode RGW_ATTR_CRYPT_PARTS" << dendl;
-      return -EIO;
-    }
-  } else if (manifest_bl) {
-    // otherwise, we read the part lengths from the manifest
-    res = RGWGetObj_BlockDecrypt::read_manifest_parts(s, *manifest_bl,
-                                                      parts_len);
-    if (res < 0) {
-      return res;
-    }
+  auto decoded_parts = rgw_crypt_read_part_lengths(s, attrs, manifest_bl);
+  if (!decoded_parts) {
+    return decoded_parts.error();
   }
+  auto parts_len = std::move(*decoded_parts);
 
   /**
    * For AEAD ciphers (GCM), we need encrypted_total_size to properly clamp

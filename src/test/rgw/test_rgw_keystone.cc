@@ -28,6 +28,7 @@
 #include "rgw_acl_types.h"
 #include "rgw_auth.h"
 #include "rgw_common.h"
+#include "rgw_permissions.h"
 #include "rgw_iam_policy.h"
 #include "rgw_keystone.h"
 
@@ -264,20 +265,18 @@ protected:
 
   // Check if PutObject on testbucket/obj is allowed with the given
   // mask, request environment, bucket policy and bucket ACL.
-  // perm_state holds the request data the permission code reads; in
+  // permission_context holds the request facts the permission code reads; in
   // the real server it is filled in after authentication.
   bool put_allowed(uint32_t perm_mask, const rgw::IAM::Environment& env,
                    const boost::optional<rgw::IAM::Policy>& bucket_policy,
                    const RGWAccessControlPolicy& bucket_acl = {}) {
     CappedKeystoneIdentity identity(USERID, perm_mask);
-    perm_state ps(cct.get(), env, &identity, bucket_info,
-                  rgw::s3::ObjectOwnership::ObjectWriter,
-                  perm_mask, false /* defer_to_bucket_acls */,
-                  nullptr /* referer */, false /* request_payer */);
+    permission_context ps {.env = env, .identity = identity,
+      .bucket_owner = bucket_info.owner, .perm_mask = static_cast<int>(perm_mask)};
     const NoDoutPrefix ndp(cct.get(), ceph_subsys_rgw);
     rgw_bucket b;
     b.name = "testbucket";
-    return verify_bucket_permission(&ndp, &ps, rgw::ARN(b, "obj"), false,
+    return verify_bucket_permission(&ndp, ps, rgw::ARN(b, "obj"), false,
                                     {} /* user_acl */, bucket_acl,
                                     bucket_policy, {}, {},
                                     rgw::IAM::s3PutObject,
@@ -336,13 +335,12 @@ TEST_F(KeystoneCapEnforcement, GateBlocksAccountScopedWriteForCappedKeystone)
 {
   CappedKeystoneIdentity reader(USERID, RGW_PERM_READ, TYPE_KEYSTONE);
   const rgw::IAM::Environment env;
-  perm_state ps(cct.get(), env, &reader, bucket_info,
-                rgw::s3::ObjectOwnership::ObjectWriter,
-                RGW_PERM_READ, false, nullptr, false);
+  permission_context ps {.env = env, .identity = reader,
+    .bucket_owner = bucket_info.owner, .perm_mask = RGW_PERM_READ};
   const NoDoutPrefix ndp(cct.get(), ceph_subsys_rgw);
   const RGWAccessControlPolicy empty_user_acl;
   // a write the read-only mask lacks is denied even with an empty user ACL
-  EXPECT_FALSE(verify_user_permission_no_policy(&ndp, &ps, empty_user_acl,
+  EXPECT_FALSE(verify_user_permission_no_policy(&ndp, ps, empty_user_acl,
                                                 RGW_PERM_WRITE));
 }
 
@@ -354,12 +352,11 @@ TEST_F(KeystoneCapEnforcement, NonKeystoneReducedMaskNotCapped)
   // TYPE_KEYSTONE check in is_capped_keystone_identity() protects.
   CappedKeystoneIdentity local_subuser(USERID, RGW_PERM_READ, TYPE_RGW);
   const rgw::IAM::Environment env;
-  perm_state ps(cct.get(), env, &local_subuser, bucket_info,
-                rgw::s3::ObjectOwnership::ObjectWriter,
-                RGW_PERM_READ, false, nullptr, false);
+  permission_context ps {.env = env, .identity = local_subuser,
+    .bucket_owner = bucket_info.owner, .perm_mask = RGW_PERM_READ};
   const NoDoutPrefix ndp(cct.get(), ceph_subsys_rgw);
   const RGWAccessControlPolicy empty_user_acl;
-  EXPECT_TRUE(verify_user_permission_no_policy(&ndp, &ps, empty_user_acl,
+  EXPECT_TRUE(verify_user_permission_no_policy(&ndp, ps, empty_user_acl,
                                                RGW_PERM_WRITE));
 }
 

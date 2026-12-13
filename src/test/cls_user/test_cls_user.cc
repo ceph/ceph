@@ -17,13 +17,138 @@
 #include "test/librados/test_pool_types.h"
 #include "gtest/gtest.h"
 
+#include <list>
+#include <iterator>
 #include <optional>
 #include <system_error>
+#include <utility>
+#include <vector>
 #include "include/expected.hpp"
 using ceph::test::PoolType;
 using ceph::test::pool_type_name;
 using ceph::test::create_pool_by_type;
 using ceph::test::destroy_pool_by_type;
+
+TEST(cls_user_list_buckets_ret, list_and_vector_wire_formats_match)
+{
+  cls_user_bucket_entry entry;
+  entry.bucket.name = "bucket";
+  entry.bucket.marker = "marker";
+  entry.bucket.bucket_id = "bucket-id";
+  entry.size = 42;
+  entry.size_rounded = 4096;
+  entry.count = 3;
+
+  const std::list legacy_entries {entry};
+  ceph::buffer::list legacy;
+  ENCODE_START(1, 1, legacy);
+  encode(legacy_entries, legacy);
+  encode(std::string {"next"}, legacy);
+  encode(true, legacy);
+  ENCODE_FINISH(legacy);
+
+  cls_user_list_buckets_ret current;
+  current.entries.push_back(std::move(entry));
+  current.marker = "next";
+  current.truncated = true;
+
+  ceph::buffer::list contiguous;
+  encode(current, contiguous);
+  EXPECT_TRUE(legacy.contents_equal(contiguous));
+
+  cls_user_list_buckets_ret decoded;
+  auto cursor = legacy.cbegin();
+  decode(decoded, cursor);
+
+  ASSERT_EQ(1, std::size(decoded.entries));
+  EXPECT_EQ("bucket", decoded.entries.front().bucket.name);
+  EXPECT_EQ("next", decoded.marker);
+  EXPECT_TRUE(decoded.truncated);
+}
+
+class TestClsUserBuckets : public ceph::test::ClsTestFixture {
+ protected:
+  int set(const std::string& oid, cls_user_bucket_entry entry)
+  {
+    std::list entries {std::move(entry)};
+    librados::ObjectWriteOperation operation;
+    cls_user_set_buckets(operation, entries, true);
+
+    return ioctx.operate(oid, &operation);
+  }
+
+  int remove(const std::string& oid, const cls_user_bucket& bucket)
+  {
+    librados::ObjectWriteOperation operation;
+    cls_user_remove_bucket(operation, bucket);
+
+    return ioctx.operate(oid, &operation);
+  }
+
+  auto list(const std::string& oid) -> std::vector<cls_user_bucket_entry>
+  {
+    std::vector<cls_user_bucket_entry> entries;
+    std::string marker;
+    auto truncated = false;
+    auto result = 0;
+    librados::ObjectReadOperation operation;
+    cls_user_bucket_list(
+      operation, {}, {}, 100, entries, &marker, &truncated, &result);
+
+    const auto ret = ioctx.operate(oid, &operation, nullptr);
+
+    if (ret < 0 || result < 0) {
+      throw std::system_error(
+        ret < 0 ? ret : result, std::system_category());
+    }
+
+    return entries;
+  }
+};
+
+TEST_P(TestClsUserBuckets, stale_remove_preserves_replacement_instance)
+{
+  const std::string oid = __PRETTY_FUNCTION__;
+  cls_user_bucket_entry replacement;
+  replacement.bucket.name = "bucket";
+  replacement.bucket.marker = "replacement";
+  replacement.bucket.bucket_id = "replacement";
+
+  ASSERT_EQ(0, ioctx.create(oid, true));
+  ASSERT_EQ(0, set(oid, replacement));
+
+  auto stale = replacement.bucket;
+  stale.marker = "stale";
+  stale.bucket_id = "stale";
+
+  ASSERT_EQ(0, remove(oid, stale));
+
+  const auto after_stale_remove = list(oid);
+
+  ASSERT_EQ(1, std::size(after_stale_remove));
+  EXPECT_EQ(
+    replacement.bucket.bucket_id,
+    after_stale_remove.front().bucket.bucket_id);
+
+  ASSERT_EQ(0, remove(oid, replacement.bucket));
+  EXPECT_TRUE(std::empty(list(oid)));
+
+  // An empty instance ID retains the historical name-only operation:
+  ASSERT_EQ(0, set(oid, replacement));
+  auto name_only = replacement.bucket;
+  name_only.bucket_id.clear();
+
+  ASSERT_EQ(0, remove(oid, name_only));
+  EXPECT_TRUE(std::empty(list(oid)));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+  PoolTypes,
+  TestClsUserBuckets,
+  ::testing::Values(PoolType::REPLICATED, PoolType::FAST_EC),
+  [](const ::testing::TestParamInfo<PoolType>& info) {
+    return pool_type_name(info.param);
+  });
 
 // test fixture with helper functions
 class TestClsAccount : public ceph::test::ClsTestFixture {

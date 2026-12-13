@@ -23,9 +23,13 @@
 #include "rgw_lua_request.h"
 #include "rgw_tracer.h"
 #include "rgw_ratelimit.h"
+#include "salad/implementation/rate_limit.h"
 #include "rgw_bucket_logging.h"
 
 #include "services/svc_zone_utils.h"
+#include "salad/attachment/request.h"
+#include "salad/attachment/sal/rgw_attachment.h"
+#include "salad/integration/request_user.h"
 
 #define dout_subsys ceph_subsys_rgw
 
@@ -94,10 +98,10 @@ void RGWProcess::RGWWQ::_process(RGWRequest *req, ThreadPool::TPHandle &) {
   process->req_throttle.put(1);
   perfcounter->inc(l_rgw_qactive, -1);
 }
-bool rate_limit(rgw::sal::Driver* driver, req_state* s) {
+int rate_limit(rgw::sal::Driver* driver, req_state* s) {
   // we dont want to limit health check or system or admin requests
   if ((s->op_type ==  RGW_OP_GET_HEALTH_CHECK) || s->system_request)
-    return false;
+    return 0;
   std::string userfind;
   RGWRateLimitInfo global_user;
   RGWRateLimitInfo global_bucket;
@@ -111,7 +115,10 @@ bool rate_limit(rgw::sal::Driver* driver, req_state* s) {
   s->user->get_id().to_str(userfind);
   userfind = "u" + userfind;
   s->ratelimit_user_name = userfind;
-  std::string bucketfind = !rgw::sal::Bucket::empty(s->bucket.get()) ? "b" + s->bucket->get_marker() : "";
+  const auto *bucket_info = s->get_bucket_info();
+  std::string bucketfind = bucket_info
+    ? "b" + bucket_info->bucket.marker
+    : "";
   s->ratelimit_bucket_marker = bucketfind;
   const char *method = s->info.method;
 
@@ -124,7 +131,7 @@ bool rate_limit(rgw::sal::Driver* driver, req_state* s) {
                                 account_attrs, tracker);
     if (r < 0) {
       ldpp_dout(s, 0) << "could not get account info for account=" << account->id << ": " << cpp_strerror(-r) << dendl;
-      return -r;
+      return r;
     }
     RGWRateLimitInfo account_ratelimit_info;
     auto iter = account_attrs.find(RGW_ATTR_RATELIMIT);
@@ -149,23 +156,22 @@ bool rate_limit(rgw::sal::Driver* driver, req_state* s) {
       ldpp_dout(s, 0) << "checking rate_limit: uid=" << std::quoted(s->user->get_id().to_str()) << " failed to read user attrs" << dendl;
     }
   }
-  auto iter = s->user->get_attrs().find(RGW_ATTR_RATELIMIT);
-  if(iter != s->user->get_attrs().end()) {
-    try {
-      RGWRateLimitInfo user_ratelimit_temp;
-      bufferlist& bl = iter->second;
-      auto biter = bl.cbegin();
-      decode(user_ratelimit_temp, biter);
-      // override global rate limiting only if local rate limiting is enabled
-      if (user_ratelimit_temp.enabled)
-        *user_ratelimit = user_ratelimit_temp;
-    } catch (buffer::error& err) {
-      ldpp_dout(s, 0) << "ERROR: failed to decode rate limit" << dendl;
-      return -EIO;
-    }
-  } else {
+  if (!s->user->get_attrs().contains(RGW_ATTR_RATELIMIT)) {
     ldpp_dout(s, 21) << "checking rate_limit: uid=" << std::quoted(s->user->get_id().to_str()) << " does not have a rate limit attribute" << dendl;
   }
+
+  if (const auto ret = salad::rgw::override_rate_limit(
+        *s, s->user->get_attrs(), *user_ratelimit); ret < 0) {
+    return ret;
+  }
+
+  if (bucket_info) {
+    if (const auto ret = salad::rgw::override_rate_limit(
+          *s, s->bucket_attrs, *bucket_ratelimit); ret < 0) {
+      return ret;
+    }
+  }
+
   if (s->user->get_id().id == RGW_USER_ANON_ID && global_anon.enabled) {
     *user_ratelimit = global_anon;
   }
@@ -184,30 +190,14 @@ bool rate_limit(rgw::sal::Driver* driver, req_state* s) {
     limit_user = s->ratelimit_data->should_rate_limit(method, s->ratelimit_user_name, s->time, user_ratelimit, s->info.request_params);
   }
 
-  if(!rgw::sal::Bucket::empty(s->bucket.get()))
-  {
-    iter = s->bucket->get_attrs().find(RGW_ATTR_RATELIMIT);
-    if(iter != s->bucket->get_attrs().end()) {
-      try {
-        RGWRateLimitInfo bucket_ratelimit_temp;
-        bufferlist& bl = iter->second;
-        auto biter = bl.cbegin();
-        decode(bucket_ratelimit_temp, biter);
-        // override global rate limiting only if local rate limiting is enabled
-        if (bucket_ratelimit_temp.enabled)
-          *bucket_ratelimit = bucket_ratelimit_temp;
-      } catch (buffer::error& err) {
-        ldpp_dout(s, 0) << "ERROR: failed to decode rate limit" << dendl;
-        return -EIO;
-      }
-    }
+  if (bucket_info) {
     if (!limit_user && !limit_account) {
       limit_bucket = s->ratelimit_data->should_rate_limit(method, s->ratelimit_bucket_marker, s->time, bucket_ratelimit, s->info.request_params);
     }
   }
 
   // Token giveback logic: if a lower-level limit blocks, give back tokens to higher levels
-  if (!limit_account && (limit_bucket || limit_user)) {
+  if (account && !limit_account && (limit_bucket || limit_user)) {
     // Give back account tokens
     std::string account_key = account->id;
     s->ratelimit_data->giveback_tokens(method, account_key, s->info.request_params, &account_ratelimit);
@@ -231,7 +221,7 @@ bool rate_limit(rgw::sal::Driver* driver, req_state* s) {
   if (delay > 0) {
     s->ratelimit_retry_after = delay;
   }
-  return (limit_account || limit_user || limit_bucket);
+  return delay > 0 ? -ERR_RATE_LIMITED : 0;
 }
 
 static int execute_request_lua_script(RGWOp * const op,
@@ -393,8 +383,8 @@ int rgw_process_authenticated(RGWHandler_REST * const handler,
   op->pre_exec();
 
   ldpp_dout(op, 2) << "check rate limiting" << dendl;
-  if (rate_limit(driver, s)) {
-    return -ERR_RATE_LIMITED;
+  if (const auto ret = rate_limit(driver, s); ret < 0) {
+    return ret;
   }
 
   ret = execute_post_auth_lua_script(op, s);
@@ -428,21 +418,38 @@ int process_request(const RGWProcessEnv& penv,
                     uint64_t* rdma_bytes)
 {
   int ret = client_io->init(g_ceph_context);
+  // Native identities borrow the observation, so it outlives the shared state.
+  rgw::salad::request_user observed;
+  req_state rstate(g_ceph_context, penv, &client_io->get_env(), req->id);
+  req_state *s = &rstate;
+  if (0 <= ret) {
+    const auto native = rgw::salad::try_process_request(*s, observed, frontend_prefix,
+      *client_io, yield, scheduler, user, latency, http_ret);
+    if (native.handled()) {
+      if (rdma_bytes) {
+        *rdma_bytes = 0;
+      }
+      return native.ret;
+    }
+  }
   rgw::sal::Driver* driver = penv.driver;
-  auto trans_id = driver->zone_unique_trans_id(req->id);
+  if (s->trans_id.empty()) {
+    s->trans_id = driver->zone_unique_trans_id(req->id);
+  }
+  const auto& trans_id = s->trans_id;
   dout(1) << "====== starting new request req=" << hex << req << dec
           << " request_id=" << trans_id << " =====" << dendl;
   perfcounter->inc(l_rgw_req);
 
-  RGWEnv& rgw_env = client_io->get_env();
-
-  req_state rstate(g_ceph_context, penv, &rgw_env, req->id);
-  req_state *s = &rstate;
+  ldpp_dout(s, 30) << "serving route=sal" << dendl;
 
   s->ratelimit_data = penv.ratelimiting->get_active();
 
-  std::unique_ptr<rgw::sal::User> u = driver->get_user(rgw_user());
-  s->set_user(u);
+  const bool authenticated = rgw::salad::prepare_sal_request(*s, observed);
+  if (!authenticated) {
+    std::unique_ptr<rgw::sal::User> u = driver->get_user(rgw_user());
+    s->set_user(u);
+  }
 
   if (ret < 0) {
     s->cio = client_io;
@@ -450,9 +457,12 @@ int process_request(const RGWProcessEnv& penv,
     return ret;
   }
 
-  s->req_id = driver->zone_unique_id(req->id);
-  s->trans_id = trans_id;
-  s->host_id = driver->get_host_id();
+  if (s->req_id.empty()) {
+    s->req_id = driver->zone_unique_id(req->id);
+  }
+  if (s->host_id.empty()) {
+    s->host_id = driver->get_host_id();
+  }
   s->yield = yield;
 
   RGWOp* op = nullptr;
@@ -494,7 +504,7 @@ int process_request(const RGWProcessEnv& penv,
   s->op_type = op->get_type();
   try {
     ldpp_dout(op, 2) << "verifying requester" << dendl;
-    ret = op->verify_requester(*penv.auth_registry, yield);
+    ret = authenticated ? 0 : op->verify_requester(*penv.auth_registry, yield);
     if (ret < 0) {
       dout(10) << "failed to authorize request" << dendl;
       abort_early(s, op, ret, handler, yield);
@@ -536,6 +546,9 @@ int process_request(const RGWProcessEnv& penv,
     s->trace = tracing::rgw::tracer.start_trace(op->name(), s->trace_enabled);
     s->trace->SetAttribute(tracing::rgw::TRANS_ID, s->trans_id);
 
+    if (authenticated) {
+      rgw::salad::prepare_sal_bucket(*s);
+    }
     ret = rgw_process_authenticated(handler, op, req, s, yield, driver);
     if (ret < 0) {
       abort_early(s, op, ret, handler, yield);
@@ -555,11 +568,13 @@ done:
       if (!rgw::sal::User::empty(s->user)) {
         s->trace->SetAttribute(tracing::rgw::USER_ID, s->user->get_id().id);
       }
-      if (!rgw::sal::Bucket::empty(s->bucket)) {
-        s->trace->SetAttribute(tracing::rgw::BUCKET_NAME, s->bucket->get_name());
+      if (const auto *bucket_info = s->get_bucket_info()) {
+        s->trace->SetAttribute(
+          tracing::rgw::BUCKET_NAME, bucket_info->bucket.name);
       }
-      if (!rgw::sal::Object::empty(s->object)) {
-        s->trace->SetAttribute(tracing::rgw::OBJECT_NAME, s->object->get_name());
+      if (!s->object_key.empty()) {
+        s->trace->SetAttribute(
+          tracing::rgw::OBJECT_NAME, s->object_key.name);
       }
     }
     execute_post_request_lua_script(op, s);
@@ -578,14 +593,25 @@ done:
   }
 
   if (op && op->always_do_bucket_logging()) {
+    const auto log_size = [&] {
+      if (s->src_object) {
+        return s->src_object->get_size();
+      }
+
+      if (s->resolved_object) {
+        return s->resolved_object->size;
+      }
+
+      return s->object && s->object->get_size() > 0 ? s->object->get_size() : s->obj_size;
+    }();
+
     std::ignore = rgw::bucketlogging::log_record(driver,
         rgw::bucketlogging::LoggingType::Standard,
         s->object.get(),
         s,
         op->canonical_name(),
         "",
-        (s->src_object ? s->src_object->get_size() :
-         (s->object && s->object->get_size() > 0 ? s->object->get_size() : s->obj_size)),
+        log_size,
         op,
         yield,
         true,

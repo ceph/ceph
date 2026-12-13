@@ -3,6 +3,11 @@
 
 #pragma once
 
+#include <expected>
+#include <optional>
+#include <string_view>
+#include <utility>
+
 #include <boost/intrusive_ptr.hpp>
 #include <boost/smart_ptr/intrusive_ref_counter.hpp>
 #include "include/str_list.h"
@@ -128,6 +133,8 @@ public:
 /* bucket index */
 void cls_rgw_bucket_init_index(librados::ObjectWriteOperation& o);
 void cls_rgw_bucket_init_index2(librados::ObjectWriteOperation& o);
+void cls_rgw_bucket_init_index_with_generation(
+  librados::ObjectWriteOperation& op, uint64_t active_generation);
 
 void cls_rgw_bucket_set_tag_timeout(librados::ObjectWriteOperation& op,
                                     uint64_t timeout);
@@ -137,8 +144,22 @@ void cls_rgw_bucket_update_stats(librados::ObjectWriteOperation& o,
                                  const std::map<RGWObjCategory, rgw_bucket_category_stats>& stats,
                                  const std::map<RGWObjCategory, rgw_bucket_category_stats>* dec_stats = nullptr);
 
+// Required replies select prepare16 for data operations or identity-only prepare17 for OLH
+// OLH intents require source capture and a 25-byte reply budget, without native pending-map rows
+// Staged/finished OLH work returns EALREADY; CANCEL closes matching definitely unsubmitted open work
 void cls_rgw_bucket_prepare_op(librados::ObjectWriteOperation& o, RGWModifyOp op, const std::string& tag,
-                               const cls_rgw_obj_key& key, const std::string& locator);
+                               const cls_rgw_obj_key& key, const std::string& locator,
+                               const std::optional<rgw_cls_salad_source_identity>& salad_source = std::nullopt,
+                               const std::optional<::rgw::multipart::listing_descriptor>& multipart = std::nullopt,
+                               int64_t source_pool = -1, const std::string& source_namespace = {},
+                               bool require_catalog_reply = false);
+
+// Borrow an identity already owned by the native operation:
+void cls_rgw_bucket_prepare_op(librados::ObjectWriteOperation& operation, RGWModifyOp kind,
+                              const std::string& tag, const cls_rgw_obj_key& key,
+                              const std::string& locator,
+                              const rgw_cls_salad_source_identity& source,
+                              bool require_catalog_reply);
 
 void cls_rgw_bucket_complete_op(librados::ObjectWriteOperation& o, RGWModifyOp op, const std::string& tag,
                                 const rgw_bucket_entry_ver& ver,
@@ -146,10 +167,23 @@ void cls_rgw_bucket_complete_op(librados::ObjectWriteOperation& o, RGWModifyOp o
                                 const rgw_bucket_dir_entry_meta& dir_meta,
 				const std::list<cls_rgw_obj_key> *remove_objs, bool log_op,
                                 uint16_t bilog_op, const rgw_zone_set *zones_trace,
-				const std::string& obj_locator = ""); // ignored if it's the empty string
+				const std::string& obj_locator = "",
+                                const rgw_cls_salad_outbox_entry* salad_outbox =
+                                  nullptr,
+                                std::optional<rgw_cls_multipart_publication> multipart =
+                                  std::nullopt,
+                                ceph::buffer::list *salad_reply = nullptr); // locator is ignored if empty
+
+[[nodiscard]] auto cls_rgw_decode_multipart_reply(
+  int status, const ceph::buffer::list& output,
+  const rgw_bucket_entry_ver& observed)
+  -> std::expected<rgw_cls_multipart_complete_ret, int>;
 
 void cls_rgw_remove_obj(librados::ObjectWriteOperation& o, std::list<std::string>& keep_attr_prefixes);
 void cls_rgw_obj_store_pg_ver(librados::ObjectWriteOperation& o, const std::string& attr);
+// The explicit output overload requires profile2 and returns the stored raw64-bit value:
+void cls_rgw_obj_store_pg_ver(librados::ObjectWriteOperation& operation,
+                              const std::string& attr, ceph::buffer::list& output);
 void cls_rgw_obj_check_attrs_prefix(librados::ObjectOperation& o, const std::string& prefix, bool fail_if_exist);
 void cls_rgw_obj_check_mtime(librados::ObjectOperation& o, const ceph::real_time& mtime, bool high_precision_time, RGWCheckMTimeType type);
 
@@ -163,20 +197,135 @@ void cls_rgw_bi_put(librados::ObjectWriteOperation& op, const std::string oid, c
 // their stats first.
 void cls_rgw_bi_put_entries(librados::ObjectWriteOperation& op,
                             std::vector<rgw_cls_bi_entry> entries,
-                            bool check_existing);
+                            bool check_existing, bool multipart_replay = false);
 int cls_rgw_bi_list(librados::IoCtx& io_ctx, const std::string& oid,
                    const std::string& name, const std::string& marker, uint32_t max,
                    std::list<rgw_cls_bi_entry> *entries, bool *is_truncated, bool reshardlog = false);
 
+// Canonical replies require link7/unlink5: optional epoch followed by completion_reply
+// Defaults retain the native epoch-only response; canonical requests require source capture
 void cls_rgw_bucket_link_olh(librados::ObjectWriteOperation& op,
                             const cls_rgw_obj_key& key, const ceph::buffer::list& olh_tag,
                             bool delete_marker, const std::string& op_tag, const rgw_bucket_dir_entry_meta *meta,
-                            uint64_t olh_epoch, ceph::real_time unmod_since, bool high_precision_time, bool log_op, const rgw_zone_set& zones_trace,
-                            ceph::buffer::list* epoch_out_bl = nullptr);
+                            uint64_t olh_epoch, ceph::real_time unmod_since,
+                            bool high_precision_time, bool log_op,
+                            const rgw_zone_set& zones_trace,
+                            ceph::buffer::list* epoch_out_bl = nullptr,
+                            const rgw_cls_salad_outbox_entry* salad_outbox =
+                              nullptr, bool catalog_reply = false);
 void cls_rgw_bucket_unlink_instance(librados::ObjectWriteOperation& op,
-                                   const cls_rgw_obj_key& key, const std::string& op_tag,
-                                   const std::string& olh_tag, uint64_t olh_epoch, bool log_op, uint16_t bilog_flags, const rgw_zone_set& zones_trace,
-                                   ceph::buffer::list* epoch_out_bl = nullptr);
+                                    const cls_rgw_obj_key& key,
+                                    const std::string& op_tag,
+                                    const std::string& olh_tag,
+                                    uint64_t olh_epoch, bool log_op,
+                                    uint16_t bilog_flags,
+                                    const rgw_zone_set& zones_trace,
+                                    ceph::buffer::list* epoch_out_bl = nullptr,
+                                    const rgw_cls_salad_outbox_entry*
+                                      salad_outbox = nullptr, bool catalog_reply = false);
+int cls_rgw_bucket_salad_outbox_list(
+  librados::IoCtx& io_ctx, const std::string& oid,
+  const std::string& marker, uint32_t maximum,
+  rgw_cls_salad_outbox_list_ret& result);
+int cls_rgw_bucket_salad_outbox_ack(
+  librados::IoCtx& io_ctx, const std::string& oid,
+  const std::string& marker, uint32_t maximum);
+int cls_rgw_bucket_salad_outbox_ack(
+  librados::IoCtx& io_ctx, const std::string& oid,
+  const std::string& marker, uint32_t maximum,
+  rgw_cls_salad_outbox_ack_ret& result);
+int cls_rgw_bucket_salad_retention_get(
+  librados::IoCtx& io_ctx, const std::string& oid,
+  const std::string& capture,
+  rgw_cls_salad_retention& result);
+int cls_rgw_bucket_salad_retention_pin(
+  librados::IoCtx& io_ctx, const std::string& oid,
+  const std::string& capture,
+  rgw_cls_salad_retention& result);
+int cls_rgw_bucket_salad_retention_advance(
+  librados::IoCtx& io_ctx, const std::string& oid,
+  const std::string& capture, uint64_t event_lower,
+  rgw_cls_salad_retention& result);
+int cls_rgw_bucket_salad_retention_release(
+  librados::IoCtx& io_ctx, const std::string& oid,
+  const std::string& capture);
+int cls_rgw_bucket_salad_source_get(
+  librados::IoCtx& io_ctx, const std::string& oid,
+  rgw_cls_salad_source_partition& result);
+void cls_rgw_bucket_salad_source_bind(
+  librados::ObjectWriteOperation& op,
+  std::string_view previous_epoch,
+  std::string_view source_epoch,
+  bufferlist& output,
+  int& result);
+int cls_rgw_bucket_salad_source_bind(
+  librados::IoCtx& io_ctx,
+  const std::string& oid,
+  std::string_view previous_epoch,
+  std::string_view source_epoch);
+void cls_rgw_bucket_salad_source_retire(
+  librados::ObjectWriteOperation& op);
+
+// A write method cannot return durable replay evidence. The client assembles
+// this result by observing the committed state instead:
+struct rgw_cls_salad_source_resolve_ret final {
+  rgw_cls_salad_source_partition partition;
+  rgw_cls_salad_source_work work;
+  bool replayed = false;
+};
+
+int cls_rgw_bucket_salad_source_work_list(
+  librados::IoCtx& io_ctx, const std::string& oid,
+  uint64_t after, uint32_t maximum,
+  rgw_cls_salad_source_work_list_ret& result);
+int cls_rgw_bucket_salad_source_work_get(
+  librados::IoCtx& io_ctx, const std::string& oid,
+  const std::string& token,
+  rgw_cls_salad_source_work_get_ret& result,
+  bool include_event = false);
+int cls_rgw_bucket_salad_source_resolve(
+  librados::IoCtx& io_ctx, const std::string& oid,
+  const rgw_cls_salad_source_resolve_op& resolution,
+  rgw_cls_salad_source_resolve_ret& result);
+void cls_rgw_bucket_salad_source_invalidate(
+  librados::ObjectWriteOperation& op, std::string_view reason);
+void cls_rgw_bucket_salad_catalog_guard(
+  librados::ObjectOperation& op, uint64_t expected_generation);
+
+// An empty expectation leaves a legacy, un-enrolled operation unguarded:
+inline void cls_rgw_bucket_salad_catalog_guard(
+  librados::ObjectOperation& op,
+  const std::optional<uint64_t> expected_generation)
+{
+  if (expected_generation) {
+    cls_rgw_bucket_salad_catalog_guard(op, *expected_generation);
+  }
+}
+
+void cls_rgw_bucket_salad_catalog_transition(
+  librados::ObjectWriteOperation& op,
+  std::optional<uint64_t> expected_generation,
+  std::optional<uint64_t> desired_generation,
+  uint64_t execution_epoch,
+  std::optional<rgw_cls_salad_catalog_preparation> preparation = std::nullopt,
+  bool unconditional_disable = false);
+
+inline void cls_rgw_bucket_salad_catalog_disable(
+  librados::ObjectWriteOperation& op,
+  const uint64_t execution_epoch)
+{
+  cls_rgw_bucket_salad_catalog_transition(
+    op, std::nullopt, std::nullopt, execution_epoch, std::nullopt, true);
+}
+
+inline void cls_rgw_bucket_salad_catalog_prepare(
+  librados::ObjectWriteOperation& op,
+  rgw_cls_salad_catalog_preparation preparation,
+  const uint64_t execution_epoch)
+{
+  cls_rgw_bucket_salad_catalog_transition(
+    op, std::nullopt, std::nullopt, execution_epoch, std::move(preparation));
+}
 void cls_rgw_get_olh_log(librados::ObjectReadOperation& op, const cls_rgw_obj_key& olh, uint64_t ver_marker, const std::string& olh_tag, rgw_cls_read_olh_log_ret& log_ret, int& op_ret);
 void cls_rgw_trim_olh_log(librados::ObjectWriteOperation& op, const cls_rgw_obj_key& olh, uint64_t ver, const std::string& olh_tag);
 void cls_rgw_clear_olh(librados::ObjectWriteOperation& op, const cls_rgw_obj_key& olh, const std::string& olh_tag);
@@ -188,11 +337,20 @@ void cls_rgw_bucket_refresh_instance(librados::ObjectWriteOperation& op, const c
 int cls_rgw_bucket_link_olh(librados::IoCtx& io_ctx, const std::string& oid,
                             const cls_rgw_obj_key& key, const ceph::buffer::list& olh_tag,
                             bool delete_marker, const std::string& op_tag, const rgw_bucket_dir_entry_meta *meta,
-                            uint64_t olh_epoch, ceph::real_time unmod_since, bool high_precision_time, bool log_op, const rgw_zone_set& zones_trace);
+                            uint64_t olh_epoch, ceph::real_time unmod_since,
+                            bool high_precision_time, bool log_op,
+                            const rgw_zone_set& zones_trace,
+                            const rgw_cls_salad_outbox_entry* salad_outbox =
+                              nullptr);
 int cls_rgw_bucket_unlink_instance(librados::IoCtx& io_ctx, const std::string& oid,
-                                   const cls_rgw_obj_key& key, const std::string& op_tag,
-                                   const std::string& olh_tag, uint64_t olh_epoch, bool log_op,
-                                   uint16_t bilog_flags, const rgw_zone_set& zones_trace);
+                                   const cls_rgw_obj_key& key,
+                                   const std::string& op_tag,
+                                   const std::string& olh_tag,
+                                   uint64_t olh_epoch, bool log_op,
+                                   uint16_t bilog_flags,
+                                   const rgw_zone_set& zones_trace,
+                                   const rgw_cls_salad_outbox_entry*
+                                     salad_outbox = nullptr);
 int cls_rgw_get_olh_log(librados::IoCtx& io_ctx, std::string& oid, const cls_rgw_obj_key& olh, uint64_t ver_marker,
                         const std::string& olh_tag, rgw_cls_read_olh_log_ret& log_ret);
 int cls_rgw_clear_olh(librados::IoCtx& io_ctx, std::string& oid, const cls_rgw_obj_key& olh, const std::string& olh_tag);
@@ -206,7 +364,8 @@ void cls_rgw_bucket_list_op(librados::ObjectReadOperation& op,
 			    const std::string& delimiter,
                             uint32_t num_entries,
                             bool list_versions,
-                            rgw_cls_list_ret* result);
+                            rgw_cls_list_ret* result,
+                            std::optional<uint64_t> expected_generation = std::nullopt);
 
 void cls_rgw_bilog_list(librados::ObjectReadOperation& op,
                         const std::string& marker, uint32_t max,

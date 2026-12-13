@@ -15,6 +15,200 @@ add_catch2_test(${test_name}
  EXTRA_INCS "SYSTEM PRIVATE ${CMAKE_SOURCE_DIR}/src/rgw")
 endfunction()
 
+if(WITH_CATCH2)
+  add_catch2_test_rgw(rgw_owner_bucket_pages)
+  add_catch2_test_rgw(rgw_owner_consumers)
+  add_catch2_test_rgw(rgw_sync_request_gate)
+  set_tests_properties(unittest_rgw_sync_request_gate PROPERTIES TIMEOUT 30)
+endif()
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND WITH_RADOSGW_RADOS AND WITH_CATCH2)
+  add_catch2_test_rgw(rgw_multipart_parts)
+  set(multipart_raw_symbol
+    _ZN8RGWRados10obj_to_rawERK18rgw_placement_ruleRK7rgw_objP11rgw_raw_obj)
+  target_compile_definitions(unittest_rgw_multipart_parts PRIVATE
+    RGW_MULTIPART_RAW_WRAPPER=__wrap_${multipart_raw_symbol})
+  target_link_options(unittest_rgw_multipart_parts PRIVATE
+    "-Wl,--wrap=${multipart_raw_symbol}")
+
+  add_catch2_test_rgw(rgw_object_index)
+  target_sources(unittest_rgw_object_index PRIVATE
+    "${CMAKE_SOURCE_DIR}/src/rgw/salad/implementation/rados_object_index.cc")
+  set(object_index_ordered_symbol
+    _ZN8RGWRados6Bucket4List20list_objects_orderedEPK18DoutPrefixProviderlPSt6vectorI20rgw_bucket_dir_entrySaIS6_EEPSt3mapINSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEbSt4lessISG_ESaISt4pairIKSG_bEEEPb14optional_yield)
+  set(object_index_unordered_symbol
+    _ZN8RGWRados6Bucket4List22list_objects_unorderedEPK18DoutPrefixProviderlPSt6vectorI20rgw_bucket_dir_entrySaIS6_EEPSt3mapINSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEbSt4lessISG_ESaISt4pairIKSG_bEEEPb14optional_yield)
+  target_compile_definitions(unittest_rgw_object_index PRIVATE
+    RGW_INDEX_ORDERED_WRAPPER=__wrap_${object_index_ordered_symbol}
+    RGW_INDEX_UNORDERED_WRAPPER=__wrap_${object_index_unordered_symbol})
+  target_link_options(unittest_rgw_object_index PRIVATE
+    "-Wl,--wrap=${object_index_ordered_symbol}"
+    "-Wl,--wrap=${object_index_unordered_symbol}")
+
+  add_catch2_test_rgw(rgw_owner_buckets)
+  target_sources(unittest_rgw_owner_buckets PRIVATE
+    "${CMAKE_SOURCE_DIR}/src/rgw/driver/rados/bucket_listing.cc")
+  target_compile_options(unittest_rgw_owner_buckets PRIVATE
+    -ffunction-sections -fdata-sections)
+  target_link_options(unittest_rgw_owner_buckets PRIVATE -Wl,--gc-sections)
+  add_catch2_test_rgw(rgw_owner_enrichment)
+  set(owner_buckets_ref_symbol
+    _Z17rgw_get_rados_refPK18DoutPrefixProviderPN8librados7v14_2_05RadosE11rgw_raw_objP13rgw_rados_ref)
+  set(owner_buckets_operate_symbol
+    _Z17rgw_rados_operatePK18DoutPrefixProviderRN8librados7v14_2_05IoCtxERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEONS3_19ObjectReadOperationEPN4ceph6buffer7v15_2_04listE14optional_yieldiPKN13opentelemetry2v15trace11SpanContextEPm)
+  set(owner_buckets_exec_symbol
+    _ZN8librados7v14_2_015ObjectOperation9exec_implEPKcS3_RN4ceph6buffer7v15_2_04listEPNS0_25ObjectOperationCompletionE)
+  set(owner_zone_symbol _ZNK10RGWSI_Zone15get_zone_paramsEv)
+  target_compile_definitions(unittest_rgw_owner_buckets PRIVATE
+    RGW_OWNER_GET_REF_WRAPPER=__wrap_${owner_buckets_ref_symbol}
+    RGW_OWNER_OPERATE_WRAPPER=__wrap_${owner_buckets_operate_symbol}
+    RGW_OWNER_EXEC_WRAPPER=__wrap_${owner_buckets_exec_symbol}
+    RGW_OWNER_ZONE_WRAPPER=__wrap_${owner_zone_symbol})
+  target_link_options(unittest_rgw_owner_buckets PRIVATE
+    "-Wl,--wrap=${owner_buckets_ref_symbol}"
+    "-Wl,--wrap=${owner_buckets_operate_symbol}"
+    "-Wl,--wrap=${owner_buckets_exec_symbol}"
+    "-Wl,--wrap=${owner_zone_symbol}")
+endif()
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND WITH_RADOSGW_RADOS AND WITH_CATCH2)
+  add_catch2_test_rgw(rgw_owner_binding)
+  target_compile_options(unittest_rgw_owner_binding PRIVATE
+    -ffunction-sections -fdata-sections)
+  set(owner_init_begin_symbol
+    _ZN8RGWRados10init_beginEPN4ceph6common11CephContextEPK18DoutPrefixProviderbRKN3rgw10SiteConfigEPNS7_3sal11ConfigStoreE)
+  set(owner_init_complete_symbol
+    _ZN8RGWRados13init_completeEPK18DoutPrefixProvider14optional_yieldPN3rgw3sal11ConfigStoreEb)
+  set(owner_neorados_symbol
+    _Z13make_neoradosPN4ceph6common11CephContextERN5boost4asio10io_contextESt8optionalINSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEE)
+  set(owner_bind_symbol _ZN3rgw5salad18bind_owner_bucketsB5cxx11ER8RGWRados)
+  target_compile_definitions(unittest_rgw_owner_binding PRIVATE
+    LMDB_SAFE_NO_CPP_UTILITIES
+    RGW_OWNER_INIT_BEGIN_WRAPPER=__wrap_${owner_init_begin_symbol}
+    RGW_OWNER_INIT_COMPLETE_WRAPPER=__wrap_${owner_init_complete_symbol}
+    RGW_OWNER_NEORADOS_WRAPPER=__wrap_${owner_neorados_symbol}
+    RGW_OWNER_BIND_WRAPPER=__wrap_${owner_bind_symbol})
+  target_link_options(unittest_rgw_owner_binding PRIVATE -Wl,--gc-sections
+    -Wl,--wrap=newRadosStore -Wl,--wrap=newBaseFilter
+    -Wl,--wrap=newDBStore -Wl,--wrap=newPOSIXDriver
+    "-Wl,--wrap=${owner_init_begin_symbol}"
+    "-Wl,--wrap=${owner_init_complete_symbol}"
+    "-Wl,--wrap=${owner_neorados_symbol}"
+    "-Wl,--wrap=${owner_bind_symbol}")
+
+  add_catch2_test_rgw(rgw_owner_listing)
+  add_catch2_test_rgw(rgw_native_request)
+  target_link_libraries(unittest_rgw_native_request datum::ceph)
+  set(native_bucket_observation_symbol
+    _ZN3rgw5salad11integration31resolve_rados_request_resourcesERK18DoutPrefixProviderR8RGWRadosRK10rgw_bucket14optional_yield)
+  set(native_catalog_page_symbol
+    _ZNK3rgw5salad23catalog_listing_session9read_pageESt17basic_string_viewIcSt11char_traitsIcEES5_RK11rgw_obj_keyS8_bi)
+  set(native_metadata_symbol
+    _ZN3rgw5salad24try_read_object_metadataERK18DoutPrefixProviderR8RGWRadosNS0_21object_metadata_routeER13RGWBucketInfoRK11rgw_obj_keyNS0_11integration30object_metadata_route_featuresERKSt10shared_ptrINS0_9operation21catalog_binding_cacheEE14optional_yield)
+  set(native_uploads_symbol
+    _ZN3rgw9multipart29read_multipart_upload_listingERK18DoutPrefixProviderR8RGWRadosRK13RGWBucketInfoRKNS0_22upload_listing_requestE14optional_yield)
+  set(native_parts_symbol
+    _ZN3rgw5salad11integration31prepare_rados_multipart_listingERK18DoutPrefixProviderR8RGWRadosRKNS1_22rados_multipart_targetE14optional_yield)
+  set(native_abort_symbol
+    _ZN3rgw5salad11integration21abort_rados_multipartERK18DoutPrefixProviderR8RGWRadosRKNS1_22rados_multipart_targetE14optional_yield)
+  set(native_initiation_symbol
+    _ZN3rgw5salad11integration24initiate_rados_multipartERK18DoutPrefixProviderR8RGWRadosRKNS1_28rados_multipart_init_requestE14optional_yield)
+  set(native_zone_params_symbol _ZNK10RGWSI_Zone15get_zone_paramsEv)
+  set(native_multipart_route_symbol
+    _ZN3rgw5salad11integration30supports_rados_multipart_routeERK8RGWRadosNS1_24multipart_route_featuresE)
+  set(native_write_route_symbol
+    _ZN3rgw5salad11integration27supports_rados_object_writeERK8RGWRadosNS1_27object_write_route_featuresE)
+  set(native_write_quota_symbol
+    _ZN3rgw5salad11integration30check_rados_object_write_quotaERK18DoutPrefixProviderR8RGWRadosR13RGWBucketInfoR8RGWQuotam14optional_yield)
+  set(native_multipart_tags_symbol
+    _ZN3rgw5salad11integration37read_rados_multipart_destination_tagsERK18DoutPrefixProviderR8RGWRadosR13RGWBucketInfoRK11rgw_obj_key14optional_yield)
+  set(native_bucket_tags_symbol
+    _ZN3rgw5salad11integration24update_rados_bucket_tagsERK18DoutPrefixProviderR8RGWRadosRKNS1_24rados_bucket_tags_updateE14optional_yield)
+  set(native_public_access_symbol
+    _ZN3rgw5salad11integration33update_rados_bucket_public_accessERK18DoutPrefixProviderR8RGWRadosRKNS1_33rados_bucket_public_access_updateE14optional_yield)
+  set(native_versioning_symbol
+    _ZN3rgw5salad11integration30update_rados_bucket_versioningERK18DoutPrefixProviderR8RGWRadosRKNS1_30rados_bucket_versioning_updateE14optional_yield)
+  set(native_configuration_symbol
+    _ZN3rgw5salad11integration33update_rados_bucket_configurationERK18DoutPrefixProviderR8RGWRadosRKNS1_33rados_bucket_configuration_updateE14optional_yield)
+  set(native_zone_writeable_symbol _ZN10RGWSI_Zone17zone_is_writeableEv)
+  set(native_attribute_mutation_symbol
+    _ZN4ceph5salad6domain3rgw23mutate_object_attributeER5RGWOpPN3rgw3sal6DriverER9req_stateRNS5_5salad11integration26rgw_object_metadata_resultENSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEESt8optionalINS_6buffer7v15_2_04listEE14optional_yield)
+  target_compile_definitions(unittest_rgw_native_request PRIVATE
+    RGW_NATIVE_BUCKET_WRAPPER=__wrap_${native_bucket_observation_symbol}
+    RGW_NATIVE_PAGE_WRAPPER=__wrap_${native_catalog_page_symbol}
+    RGW_NATIVE_METADATA_WRAPPER=__wrap_${native_metadata_symbol}
+    RGW_NATIVE_UPLOADS_WRAPPER=__wrap_${native_uploads_symbol}
+    RGW_NATIVE_PARTS_WRAPPER=__wrap_${native_parts_symbol}
+    RGW_NATIVE_ABORT_WRAPPER=__wrap_${native_abort_symbol}
+    RGW_NATIVE_INIT_WRAPPER=__wrap_${native_initiation_symbol}
+    RGW_NATIVE_INIT_REAL=__real_${native_initiation_symbol}
+    RGW_NATIVE_ZONE_PARAMS_WRAPPER=__wrap_${native_zone_params_symbol}
+    RGW_NATIVE_ZONE_PARAMS_REAL=__real_${native_zone_params_symbol}
+    RGW_NATIVE_MULTIPART_ROUTE_WRAPPER=__wrap_${native_multipart_route_symbol}
+    RGW_NATIVE_WRITE_ROUTE_WRAPPER=__wrap_${native_write_route_symbol}
+    RGW_NATIVE_WRITE_ROUTE_REAL=__real_${native_write_route_symbol}
+    RGW_NATIVE_WRITE_QUOTA_WRAPPER=__wrap_${native_write_quota_symbol}
+    RGW_NATIVE_WRITE_QUOTA_REAL=__real_${native_write_quota_symbol}
+    RGW_NATIVE_MULTIPART_TAGS_WRAPPER=__wrap_${native_multipart_tags_symbol}
+    RGW_NATIVE_BUCKET_TAGS_WRAPPER=__wrap_${native_bucket_tags_symbol}
+    RGW_NATIVE_PUBLIC_ACCESS_WRAPPER=__wrap_${native_public_access_symbol}
+    RGW_NATIVE_VERSIONING_WRAPPER=__wrap_${native_versioning_symbol}
+    RGW_NATIVE_CONFIGURATION_WRAPPER=__wrap_${native_configuration_symbol}
+    RGW_NATIVE_ZONE_WRITEABLE_WRAPPER=__wrap_${native_zone_writeable_symbol}
+    RGW_NATIVE_ATTRIBUTE_WRAPPER=__wrap_${native_attribute_mutation_symbol})
+  target_link_options(unittest_rgw_native_request PRIVATE
+    "-Wl,--wrap=${native_bucket_observation_symbol}"
+    "-Wl,--wrap=${native_catalog_page_symbol}"
+    "-Wl,--wrap=${native_metadata_symbol}"
+    "-Wl,--wrap=${native_uploads_symbol}"
+    "-Wl,--wrap=${native_parts_symbol}"
+    "-Wl,--wrap=${native_abort_symbol}"
+    "-Wl,--wrap=${native_initiation_symbol}"
+    "-Wl,--wrap=${native_zone_params_symbol}"
+    "-Wl,--wrap=${native_multipart_route_symbol}"
+    "-Wl,--wrap=${native_write_route_symbol}"
+    "-Wl,--wrap=${native_write_quota_symbol}"
+    "-Wl,--wrap=${native_multipart_tags_symbol}"
+    "-Wl,--wrap=${native_bucket_tags_symbol}"
+    "-Wl,--wrap=${native_public_access_symbol}"
+    "-Wl,--wrap=${native_versioning_symbol}"
+    "-Wl,--wrap=${native_configuration_symbol}"
+    "-Wl,--wrap=${native_zone_writeable_symbol}"
+    "-Wl,--wrap=${native_attribute_mutation_symbol}")
+  set(native_completion_effects
+    "RAW|_ZN8RGWRados10obj_to_rawERK18rgw_placement_ruleRK7rgw_objP11rgw_raw_obj"
+    "POOL|_ZN8RGWRados17get_obj_data_poolERK18rgw_placement_ruleRK7rgw_objP8rgw_pool"
+    "IOCTX|_Z14rgw_init_ioctxPK18DoutPrefixProviderPN8librados7v14_2_05RadosERK8rgw_poolRNS3_5IoCtxEbbb"
+    "LOCK|_ZN3rgw9multipart23multipart_metadata_lock4lockENSt6chrono8durationImSt5ratioILl1ELl1000000000EEEE"
+    "READ|_ZN3rgw9multipart21read_multipart_uploadERK18DoutPrefixProviderR8RGWRadosR13RGWBucketInfoRK8RGWMPObj14optional_yield"
+    "COMMIT|_ZNO3rgw5salad11integration32rados_multipart_complete_session8completeERK18DoutPrefixProviderRKNS1_32rados_multipart_complete_requestERN13opentelemetry2v15trace11SpanContextE14optional_yield"
+    "OBSERVE|_ZN3rgw5salad11integration37read_rados_multipart_completed_objectERK18DoutPrefixProviderR8RGWRadosR13RGWBucketInfoRK11rgw_obj_key14optional_yield"
+    "RESERVE|_ZN3rgw6notify15publish_reserveEPK18DoutPrefixProviderSt4spanIKNS0_9EventTypeELm18446744073709551615EERNS0_13reservation_tEPK10RGWObjTags"
+    "PUBLISH|_ZN3rgw6notify14publish_commitEPNS_3sal6ObjectEmRKNSt6chrono10time_pointIN4ceph10real_clockENS4_8durationImSt5ratioILl1ELl1000000000EEEEEERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEESM_RNS0_13reservation_tEPK18DoutPrefixProvider")
+  foreach(entry IN LISTS native_completion_effects)
+    string(REPLACE "|" ";" fields "${entry}")
+    list(GET fields 0 role)
+    list(GET fields 1 symbol)
+    target_compile_definitions(unittest_rgw_native_request PRIVATE
+      RGW_NATIVE_COMPLETE_${role}_WRAPPER=__wrap_${symbol}
+      RGW_NATIVE_COMPLETE_${role}_REAL=__real_${symbol})
+    target_link_options(unittest_rgw_native_request PRIVATE "-Wl,--wrap=${symbol}")
+  endforeach()
+  set(native_quota_sources
+    "USER|_ZN10RGWUserCtl15get_info_by_uidEPK18DoutPrefixProviderRK8rgw_userP11RGWUserInfo14optional_yieldRKNS_9GetParamsE"
+    "ACCOUNT|_ZN8rgwrados7account4readEPK18DoutPrefixProvider14optional_yieldR12RGWSI_SysObjRK13RGWZoneParamsSt17basic_string_viewIcSt11char_traitsIcEER14RGWAccountInfoRSt3mapINSt7__cxx1112basic_stringIcSC_SaIcEEEN4ceph6buffer7v15_2_04listESt4lessISK_ESaISt4pairIKSK_SO_EEERNSt6chrono10time_pointINSL_10real_clockENSX_8durationImSt5ratioILl1ELl1000000000EEEEEER20RGWObjVersionTracker"
+    "PERIOD|_ZNK10RGWSI_Zone18get_current_periodEv")
+  foreach(entry IN LISTS native_quota_sources)
+    string(REPLACE "|" ";" fields "${entry}")
+    list(GET fields 0 role)
+    list(GET fields 1 symbol)
+    target_compile_definitions(unittest_rgw_native_request PRIVATE
+      RGW_NATIVE_QUOTA_${role}_WRAPPER=__wrap_${symbol}
+      RGW_NATIVE_QUOTA_${role}_REAL=__real_${symbol})
+    target_link_options(unittest_rgw_native_request PRIVATE "-Wl,--wrap=${symbol}")
+  endforeach()
+endif()
+
 if(WITH_RADOSGW_AMQP_ENDPOINT)
   # amqp mock library
   set(amqp_mock_src
@@ -156,6 +350,14 @@ add_executable(unittest_rgw_compression
   $<TARGET_OBJECTS:unit-main>)
 add_ceph_unittest(unittest_rgw_compression)
 target_link_libraries(unittest_rgw_compression ${rgw_libs})
+
+if(WITH_RADOSGW_DBSTORE OR WITH_RADOSGW_STANDALONE)
+  add_executable(unittest_rgw_dbstore
+    test_rgw_dbstore.cc
+    $<TARGET_OBJECTS:unit-main>)
+  add_ceph_unittest(unittest_rgw_dbstore)
+  target_link_libraries(unittest_rgw_dbstore ${rgw_libs})
+endif()
 
 # unittest_rgw_cache
 add_executable(unittest_rgw_cache
@@ -566,12 +768,29 @@ target_link_libraries(unittest_yield_completion
   rgw_common ${rgw_libs} ${UNITTEST_LIBS})
 
 if(WITH_RADOSGW_FDB)
- list(APPEND rgw_incs "${CMAKE_BINARY_DIR}/_deps/zpp_bits-src/")
+ list(APPEND rgw_libs rgw_fdb)
  add_catch2_test_rgw(rgw_hex)
  add_catch2_test_rgw(fdb NO_CATCH2_MAIN)
  add_catch2_test_rgw(fdb_query)
+ add_catch2_test_rgw(fdb_query_algebra)
  add_catch2_test_rgw(fdb_ceph NO_CATCH2_MAIN)
  add_catch2_test_rgw(fdb_content)
+
+ if(LIBFDB_EXPERIMENTAL_CONCURRENCY STREQUAL "NVIDIA_STDEXEC")
+  add_catch2_test_rgw(fdb_execution NO_CATCH2_MAIN)
+  target_link_libraries(unittest_fdb_execution rgw_fdb_execution)
+ endif()
+
+ if(LIBFDB_EXPERIMENTAL_CONCURRENCY STREQUAL "ASIO")
+  add_catch2_test_rgw(fdb_asio NO_CATCH2_MAIN)
+  target_link_libraries(unittest_fdb_asio rgw_fdb_execution)
+ endif()
+
+ if(NOT LIBFDB_EXPERIMENTAL_CONCURRENCY STREQUAL "OFF")
+  add_executable(bench_fdb_concurrency EXCLUDE_FROM_ALL bench_fdb_concurrency.cc)
+  target_link_libraries(bench_fdb_concurrency rgw_fdb_execution)
+ endif()
+
 endif()
 
 if(WITH_RADOSGW_LANCEDB)
@@ -644,3 +863,6 @@ if(WITH_RADOSGW_RADOS)
       rgw_common ${rgw_libs} global)
   endforeach()
 endif()
+
+add_subdirectory(datum)
+add_subdirectory(salad)

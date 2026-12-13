@@ -42,6 +42,7 @@
 
 #include "rgw_request.h"
 #include "rgw_process.h"
+#include "rgw_process_env.h"
 #include "rgw_iam_policy.h"
 #include "rgw_iam_policy_keywords.h"
 
@@ -57,6 +58,21 @@
 using namespace std;
 
 namespace rgw::auth::sts {
+
+auto DefaultStrategy::create_apl_web_identity(
+  CephContext *cct, const req_state *s,
+  const std::string& role_id, const std::string& role_session, const std::string& role_tenant,
+  const std::unordered_multimap<std::string, std::string>& token,
+  boost::optional<std::multimap<std::string, std::string>> role_tags,
+  boost::optional<std::set<std::pair<std::string, std::string>>> principal_tags,
+  std::optional<RGWAccountInfo> account, const bool is_global_oidc) const -> aplptr_t
+{
+  auto apl = rgw::auth::add_sysreq(cct, driver, s,
+      rgw::auth::WebIdentityApplier(cct, driver, role_id, role_session,
+          role_tenant, token, std::move(role_tags), std::move(principal_tags), std::move(account),
+          s->penv.owner_buckets, is_global_oidc));
+  return aplptr_t(new decltype(apl)(std::move(apl)));
+}
 
 bool
 WebTokenEngine::is_applicable(const std::string& token) const noexcept

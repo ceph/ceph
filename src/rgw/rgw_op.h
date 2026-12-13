@@ -34,12 +34,19 @@
 #include "common/utf8.h"
 #include "common/ceph_json.h"
 #include "common/ceph_time.h"
+#include "salad/include/operation/object_access.h"
+
+#ifdef WITH_RADOSGW_RADOS
+#include "salad/attachment/rados/rgw_object_metadata_result.h"
+#include "salad/attachment/rados/rgw_object_copy_source.h"
+#endif
 
 #include "rgw_cksum.h"
 #include "rgw_common.h"
 #include "rgw_dmclock.h"
 
 struct rgw_crypt_src_identity;
+
 #include "rgw_sal.h"
 #include "driver/rados/rgw_user.h"
 #include "rgw_bucket.h"
@@ -61,6 +68,8 @@ struct rgw_crypt_src_identity;
 
 #include "include/ceph_assert.h"
 
+namespace salad_op = rgw::salad::operation;
+
 struct req_state;
 class RGWOp;
 class RGWRados;
@@ -70,20 +79,28 @@ class RGWMultiDelObject;
 
 namespace rgw::auth::registry { class StrategyRegistry; }
 
+namespace rgw::salad::integration {
+enum struct rgw_object_metadata_source : std::uint8_t;
+enum struct rgw_object_metadata_status : std::uint8_t;
+struct rgw_object_metadata_result;
+class rados_multipart_listing_session;
+}
+
+namespace rgw::salad::operation {
+struct object_listing_page;
+#ifdef WITH_RADOSGW_RADOS
+struct multipart_part_page;
+#endif
+}
+
+namespace salad_integration = rgw::salad::integration;
+
 int rgw_forward_request_to_master(const DoutPrefixProvider* dpp,
                                   const rgw::SiteConfig& site,
                                   const rgw_owner& effective_owner,
                                   bufferlist* indata, JSONParser* jp,
                                   const req_info& req, rgw_err& err,
                                   optional_yield y);
-
-int rgw_op_get_bucket_policy_from_attr(const DoutPrefixProvider *dpp,
-                                       CephContext *cct,
-                                       rgw::sal::Driver* driver,
-                                       const rgw_user& bucket_owner,
-                                       std::map<std::string, bufferlist>& bucket_attrs,
-                                       RGWAccessControlPolicy& policy,
-                                       optional_yield y);
 
 std::tuple<bool, bool> rgw_check_policy_condition(const DoutPrefixProvider *dpp, req_state* s, bool check_obj_exist_tag=true);
 
@@ -94,18 +111,20 @@ int select_bucket_placement(const DoutPrefixProvider* dpp,
                             const RGWUserInfo& user,
                             rgw_placement_rule& rule);
 
+// Reuse supplied account facts only for the matching owner ID:
 int get_owner_quota_info(const DoutPrefixProvider* dpp,
                                 optional_yield y,
                                 rgw::sal::Driver* driver,
                                 const rgw_owner& owner,
-                                RGWQuota& quotas);
+                                RGWQuota& quotas,
+                                const RGWAccountInfo *observed_account = nullptr);
 
 class RGWHandler {
 protected:
   rgw::sal::Driver* driver{nullptr};
   req_state *s{nullptr};
 
-  int do_init_permissions(const DoutPrefixProvider *dpp, optional_yield y);
+  int do_init_permissions(RGWOp& op, optional_yield y);
   int do_read_permissions(RGWOp* op, bool only_bucket, optional_yield y);
 
 public:
@@ -217,6 +236,10 @@ int retry_raced_bucket_write(const DoutPrefixProvider *dpp,
  * Provide the base class for all ops.
  */
 class RGWOp : public DoutPrefixProvider {
+  // Engaged when the native metadata route handled this operation:
+  std::optional<salad_integration::rgw_object_metadata_status>
+    salad_object_metadata_status;
+
 protected:
   req_state *s;
   RGWHandler *dialect_handler;
@@ -239,7 +262,7 @@ protected:
     bufferlist data;
     std::tie(rv, data) = rgw_rest_read_all_input(s, max_len);
     if (rv >= 0) {
-      do_aws4_auth_completion();
+      rv = do_aws4_auth_completion();
     }
 
     return std::make_tuple(rv, std::move(data));
@@ -250,7 +273,7 @@ protected:
                      uint64_t max_len, bool *empty) {
     int r = rgw_rest_get_json_input(cct, s, out, max_len, empty);
     if (r >= 0) {
-      do_aws4_auth_completion();
+      r = do_aws4_auth_completion();
     }
     return r;
   }
@@ -333,12 +356,19 @@ public:
   }
   // by default we log all bucket operations
   virtual bool always_do_bucket_logging() const {
-    return s->bucket != nullptr;
+    return nullptr != s->get_bucket_info();
   }
 
   virtual uint32_t op_mask() { return 0; }
 
   virtual int error_handler(int err_no, std::string *error_content, optional_yield y);
+
+  virtual void accept_salad_metadata(
+    salad_integration::rgw_object_metadata_result&&) {}
+  void accept_salad_metadata_status(
+    salad_integration::rgw_object_metadata_status status) noexcept;
+  bool has_salad_metadata_result() const noexcept;
+  bool salad_metadata_is_delete_marker() const noexcept;
 
   // implements DoutPrefixProvider
   std::ostream& gen_prefix(std::ostream& out) const override;
@@ -483,7 +513,23 @@ protected:
   // Used by decrypt filter for range clamping. For non-AEAD modes, equals s->obj_size.
   off_t encrypted_obj_size{0};
 
+  std::optional<salad_integration::rgw_object_metadata_status>
+    salad_metadata_status;
+  std::optional<salad_integration::rgw_object_metadata_source>
+    salad_metadata_source;
+#ifdef WITH_RADOSGW_RADOS
+  std::optional<salad_integration::rados_object_session>
+    salad_read_session;
+#endif
+  ceph::real_time salad_conditional_lastmod;
+
   int init_common();
+  void set_response_size(uint64_t size);
+  int evaluate_salad_conditions() const;
+#ifdef WITH_RADOSGW_RADOS
+  int select_salad_part(optional_yield y);
+#endif
+
 public:
   RGWGetObj() {
     range_str = NULL;
@@ -523,6 +569,9 @@ public:
   int verify_permission(optional_yield y) override;
   void pre_exec() override;
   void execute(optional_yield y) override;
+  void accept_salad_metadata(
+    salad_integration::rgw_object_metadata_result&& result) override;
+  bool has_salad_metadata() const noexcept;
   int parse_range();
   int read_user_manifest_part(
     rgw::sal::Bucket* bucket,
@@ -538,6 +587,7 @@ public:
   int get_data_cb(bufferlist& bl, off_t ofs, off_t len);
 
   virtual int get_params(optional_yield y) = 0;
+
   virtual int send_response_data_error(optional_yield y) = 0;
   virtual int send_response_data(bufferlist& bl, off_t ofs, off_t len) = 0;
 
@@ -578,108 +628,21 @@ public:
   }
 };
 
-class RGWGetObjTags : public RGWOp {
+class RGWObjectMetadataMutation : public RGWOp {
+#ifdef WITH_RADOSGW_RADOS
  protected:
-  bufferlist tags_bl;
-  bool has_tags{false};
+  std::optional<salad_integration::rgw_object_metadata_result> salad_metadata;
  public:
-  int verify_permission(optional_yield y) override;
-  void execute(optional_yield y) override;
-  void pre_exec() override;
-
-  virtual void send_response_data(bufferlist& bl) = 0;
-  const char* name() const override { return "get_obj_tags"; }
-  std::string canonical_name() const override { return fmt::format("REST.{}.OBJECT_TAGGING", s->info.method); }
-  virtual uint32_t op_mask() override { return RGW_OP_TYPE_READ; }
-  RGWOpType get_type() override { return RGW_OP_GET_OBJ_TAGGING; }
-
+  void accept_salad_metadata(
+    salad_integration::rgw_object_metadata_result&& result) override
+  {
+    salad_metadata.emplace(std::move(result));
+  }
+#endif
 };
 
-class RGWPutObjTags : public RGWOp {
- protected:
-  bufferlist tags_bl;
- public:
-  int verify_permission(optional_yield y) override;
-  void execute(optional_yield y) override;
-
-  virtual void send_response() override = 0;
-  virtual int get_params(optional_yield y) = 0;
-  const char* name() const override { return "put_obj_tags"; }
-  std::string canonical_name() const override { return fmt::format("REST.{}.OBJECT_TAGGING", s->info.method); }
-  virtual uint32_t op_mask() override { return RGW_OP_TYPE_WRITE; }
-  RGWOpType get_type() override { return RGW_OP_PUT_OBJ_TAGGING; }
-
-};
-
-class RGWDeleteObjTags: public RGWOp {
- public:
-  void pre_exec() override;
-  int verify_permission(optional_yield y) override;
-  void execute(optional_yield y) override;
-
-  const char* name() const override { return "delete_obj_tags"; }
-  std::string canonical_name() const override { return fmt::format("REST.{}.OBJECT_TAGGING", s->info.method); }
-  virtual uint32_t op_mask() override { return RGW_OP_TYPE_DELETE; }
-  RGWOpType get_type() override { return RGW_OP_DELETE_OBJ_TAGGING;}
-};
-
-class RGWGetBucketTags : public RGWOp {
-protected:
-  bufferlist tags_bl;
-  bool has_tags{false};
-public:
-  int verify_permission(optional_yield y) override;
-  void execute(optional_yield y) override;
-  void pre_exec() override;
-
-  virtual void send_response_data(bufferlist& bl) = 0;
-  const char* name() const override { return "get_bucket_tags"; }
-  std::string canonical_name() const override { return fmt::format("REST.{}.TAGGING", s->info.method); }
-  virtual uint32_t op_mask() override { return RGW_OP_TYPE_READ; }
-  RGWOpType get_type() override { return RGW_OP_GET_BUCKET_TAGGING; }
-};
-
-class RGWPutBucketTags : public RGWOp {
-protected:
-  bufferlist tags_bl;
-  bufferlist in_data;
-public:
-  int verify_permission(optional_yield y) override;
-  void execute(optional_yield y) override;
-
-  virtual void send_response() override = 0;
-  virtual int get_params(const DoutPrefixProvider *dpp, optional_yield y) = 0;
-  const char* name() const override { return "put_bucket_tags"; }
-  std::string canonical_name() const override { return fmt::format("REST.{}.TAGGING", s->info.method); }
-  virtual uint32_t op_mask() override { return RGW_OP_TYPE_WRITE; }
-  RGWOpType get_type() override { return RGW_OP_PUT_BUCKET_TAGGING; }
-};
-
-class RGWDeleteBucketTags : public RGWOp {
-public:
-  void pre_exec() override;
-  int verify_permission(optional_yield y) override;
-  void execute(optional_yield y) override;
-
-  const char* name() const override { return "delete_bucket_tags"; }
-  virtual uint32_t op_mask() override { return RGW_OP_TYPE_DELETE; }
-  RGWOpType get_type() override { return RGW_OP_DELETE_BUCKET_TAGGING;}
-};
 
 struct rgw_sync_policy_group;
-
-class RGWGetBucketReplication : public RGWOp {
-public:
-  int verify_permission(optional_yield y) override;
-  void execute(optional_yield y) override;
-  void pre_exec() override;
-
-  virtual void send_response_data() = 0;
-  const char* name() const override { return "get_bucket_replication"; }
-  std::string canonical_name() const override { return fmt::format("REST.{}.REPLICATION", s->info.method); }
-  virtual uint32_t op_mask() override { return RGW_OP_TYPE_READ; }
-  RGWOpType get_type() override { return RGW_OP_GET_BUCKET_REPLICATION; }
-};
 
 class RGWPutBucketReplication : public RGWOp {
 protected:
@@ -942,8 +905,28 @@ protected:
   uint64_t limit_max;
   bool is_truncated;
 
+  bool native_owner_listing = false;
+
+  struct account_snapshot final {
+    RGWUserInfo info;
+    std::map<std::string, bufferlist> attrs;
+  };
+
+  std::unique_ptr<account_snapshot> native_account;
+
   RGWUsageStats global_stats;
   std::map<std::string, RGWUsageStats> policies_stats;
+
+  bool supports_native_account_metadata() const;
+  int prepare_account_metadata(optional_yield y);
+
+  const RGWUserInfo& account_info() const;
+  const std::string& account_display_name() const;
+  int32_t account_max_buckets() const;
+  std::map<std::string, bufferlist>& account_attrs();
+
+  void execute_listing(const rgw::salad::owner_bucket_reader& reader,
+                        const rgw_user *native_user, optional_yield y);
 
   virtual uint64_t get_default_max() const {
     return 1000;
@@ -960,13 +943,19 @@ public:
   int verify_permission(optional_yield y) override;
   void execute(optional_yield y) override;
 
+  void execute_native(const rgw::salad::owner_bucket_reader& reader,
+                       const rgw_user& user, optional_yield y);
+
   virtual int get_params(optional_yield y) = 0;
-  virtual void handle_listing_chunk(std::span<RGWBucketEnt> buckets) {
-    /* The default implementation, used by e.g. S3, just generates a new
-     * part of listing and sends it client immediately. Swift can behave
-     * differently: when the reverse option is requested, all incoming
-     * instances of RGWBucketList are buffered and finally reversed. */
-    return send_response_data(buckets);
+  // Return false when the consumer stops, including within a page:
+  virtual bool handle_listing_chunk(std::span<RGWBucketEnt> buckets) {
+    if (op_ret < 0) {
+      return false;
+    }
+
+    // S3 emits each page; Swift buffers until account totals are complete:
+    send_response_data(buckets);
+    return 0 <= op_ret;
   }
   virtual void send_response_begin(bool has_buckets) = 0;
   virtual void send_response_data(std::span<const RGWBucketEnt> buckets) = 0;
@@ -974,6 +963,8 @@ public:
   void send_response() override {}
 
   virtual bool should_get_stats() { return false; }
+
+  // Account metadata requires a complete owner scan before response headers:
   virtual bool supports_account_metadata() { return false; }
 
   const char* name() const override { return "list_buckets"; }
@@ -1030,6 +1021,7 @@ public:
 
 class RGWListBucket : public RGWOp {
 protected:
+  std::unique_ptr<salad_op::object_listing_page> salad_page;
   std::string prefix;
   rgw_obj_key marker;
   rgw_obj_key next_marker;
@@ -1051,10 +1043,18 @@ protected:
 
   int parse_max_keys();
 
+  void execute_listing(const rgw_user* native_user, optional_yield y);
+
 public:
+  RGWListBucket();
+
+  ~RGWListBucket() override;
+
   int verify_permission(optional_yield y) override;
   void pre_exec() override;
   void execute(optional_yield y) override;
+
+  void execute_native(const rgw_user& user, optional_yield y);
 
   void init(rgw::sal::Driver* driver, req_state *s, RGWHandler *h) override {
     RGWOp::init(driver, s, h);
@@ -1068,122 +1068,9 @@ public:
   virtual bool need_container_stats() { return false; }
 };
 
-class RGWGetBucketLocation : public RGWOp {
-public:
-  RGWGetBucketLocation() {}
-  ~RGWGetBucketLocation() override {}
-  int verify_permission(optional_yield y) override;
-  void execute(optional_yield) override { }
-
-  void send_response() override = 0;
-  const char* name() const override { return "get_bucket_location"; }
-  std::string canonical_name() const override { return fmt::format("REST.{}.LOCATION", s->info.method); }
-  RGWOpType get_type() override { return RGW_OP_GET_BUCKET_LOCATION; }
-  uint32_t op_mask() override { return RGW_OP_TYPE_READ; }
-};
-
-class RGWGetBucketVersioning : public RGWOp {
-protected:
-  bool versioned{false};
-  bool versioning_enabled{false};
-  bool mfa_enabled{false};
-public:
-  RGWGetBucketVersioning() = default;
-
-  int verify_permission(optional_yield y) override;
-  void pre_exec() override;
-  void execute(optional_yield y) override;
-
-  void send_response() override = 0;
-  const char* name() const override { return "get_bucket_versioning"; }
-  std::string canonical_name() const override { return fmt::format("REST.{}.VERSIONING", s->info.method); }
-  RGWOpType get_type() override { return RGW_OP_GET_BUCKET_VERSIONING; }
-  uint32_t op_mask() override { return RGW_OP_TYPE_READ; }
-};
-
-enum BucketVersionStatus {
-  VersioningStatusInvalid = -1,
-  VersioningNotChanged = 0,
-  VersioningEnabled = 1,
-  VersioningSuspended =2,
-};
-
-class RGWSetBucketVersioning : public RGWOp {
-protected:
-  int versioning_status;
-  bool mfa_set_status{false};
-  bool mfa_status{false};
-  bufferlist in_data;
-public:
-  RGWSetBucketVersioning() : versioning_status(VersioningNotChanged) {}
-
-  int verify_permission(optional_yield y) override;
-  void pre_exec() override;
-  void execute(optional_yield y) override;
-
-  virtual int get_params(optional_yield y) { return 0; }
-
-  void send_response() override = 0;
-  const char* name() const override { return "set_bucket_versioning"; }
-  std::string canonical_name() const override { return fmt::format("REST.{}.VERSIONING", s->info.method); }
-  RGWOpType get_type() override { return RGW_OP_SET_BUCKET_VERSIONING; }
-  uint32_t op_mask() override { return RGW_OP_TYPE_WRITE; }
-};
-
-class RGWGetBucketWebsite : public RGWOp {
-public:
-  RGWGetBucketWebsite() {}
-
-  int verify_permission(optional_yield y) override;
-  void pre_exec() override;
-  void execute(optional_yield y) override;
-
-  void send_response() override = 0;
-  const char* name() const override { return "get_bucket_website"; }
-  std::string canonical_name() const override { return fmt::format("REST.{}.WEBSITE", s->info.method); }
-  RGWOpType get_type() override { return RGW_OP_GET_BUCKET_WEBSITE; }
-  uint32_t op_mask() override { return RGW_OP_TYPE_READ; }
-};
-
-class RGWSetBucketWebsite : public RGWOp {
-protected:
-  bufferlist in_data;
-  RGWBucketWebsiteConf website_conf;
-public:
-  RGWSetBucketWebsite() {}
-
-  int verify_permission(optional_yield y) override;
-  void pre_exec() override;
-  void execute(optional_yield y) override;
-
-  virtual int get_params(optional_yield y) { return 0; }
-
-  void send_response() override = 0;
-  const char* name() const override { return "set_bucket_website"; }
-  std::string canonical_name() const override { return fmt::format("REST.{}.WEBSITE", s->info.method); }
-  RGWOpType get_type() override { return RGW_OP_SET_BUCKET_WEBSITE; }
-  uint32_t op_mask() override { return RGW_OP_TYPE_WRITE; }
-};
-
-class RGWDeleteBucketWebsite : public RGWOp {
-public:
-  RGWDeleteBucketWebsite() {}
-
-  int verify_permission(optional_yield y) override;
-  void pre_exec() override;
-  void execute(optional_yield y) override;
-
-  void send_response() override = 0;
-  const char* name() const override { return "delete_bucket_website"; }
-  std::string canonical_name() const override { return fmt::format("REST.{}.WEBSITE", s->info.method); }
-  RGWOpType get_type() override { return RGW_OP_SET_BUCKET_WEBSITE; }
-  uint32_t op_mask() override { return RGW_OP_TYPE_WRITE; }
-};
-
 class RGWStatBucket : public RGWOp {
 protected:
   RGWStorageStats stats;
-  bool report_stats{true};
 
 public:
   int verify_permission(optional_yield y) override;
@@ -1210,6 +1097,9 @@ class RGWCreateBucket : public RGWOp {
   std::set<std::string> rmattr_names;
   bufferlist in_data;
   std::optional<rgw::s3::ObjectOwnership> object_ownership;
+#ifdef WITH_RADOSGW_RADOS
+  bool native_rados_create = false;
+#endif
 
   virtual bool need_metadata_upload() const { return false; }
 
@@ -1308,6 +1198,12 @@ WRITE_CLASS_ENCODER(RGWSLOInfo)
 
 class RGWPutObj : public RGWOp {
 protected:
+#ifdef WITH_RADOSGW_RADOS
+  bool native_write = false;
+  std::optional<std::uint64_t> native_authorized_version;
+  std::optional<std::reference_wrapper<rgw::sal::Attrs>> native_multipart_attrs;
+  std::optional<salad_integration::rados_object_copy_source> native_copy_source;
+#endif
   off_t ofs;
   const char *supplied_md5_b64;
   const char *supplied_etag;
@@ -1321,6 +1217,7 @@ protected:
   std::string copy_source_bucket_name;
   std::string copy_source_object_name;
   std::string copy_source_version_id;
+  salad_op::object_conditions_view copy_source_conditions;
   off_t copy_source_range_fst;
   off_t copy_source_range_lst;
   std::string etag;
@@ -1355,6 +1252,11 @@ protected:
   RGWObjectLegalHold *obj_legal_hold;
 
   std::optional<rgw::cksum::Cksum> cksum;
+
+  RGWBucketInfo& source_bucket_info();
+  rgw::sal::Attrs& source_bucket_attrs();
+  int check_copy_source_conditions(const rgw::sal::Attrs& source_attrs,
+                                   ceph::real_time source_mtime) const;
 
 public:
   RGWPutObj() : ofs(0),
@@ -1565,10 +1467,10 @@ public:
   virtual bool need_object_expiration() { return false; }
 };
 
-class RGWRestoreObj : public RGWOp {
+class RGWRestoreObj : public RGWObjectMetadataMutation {
 protected:
   std::optional<uint64_t> expiry_days;
-  int restore_ret;
+  std::optional<ceph::real_time> restore_expiration;
 public:
   RGWRestoreObj() {}
 
@@ -1587,6 +1489,10 @@ public:
 
 class RGWDeleteObj : public RGWOp {
 protected:
+#ifdef WITH_RADOSGW_RADOS
+  struct native_delete_state;
+  std::unique_ptr<native_delete_state> native_delete;
+#endif
   bool delete_marker;
   bool multipart_delete;
   std::string version_id;
@@ -1600,14 +1506,8 @@ protected:
   bool bypass_governance_mode;
 
 public:
-  RGWDeleteObj()
-    : delete_marker(false),
-      multipart_delete(false),
-      no_precondition_error(false),
-      deleter(nullptr),
-      bypass_perm(true),
-      bypass_governance_mode(false) {
-  }
+  RGWDeleteObj();
+  ~RGWDeleteObj() override;
 
   int init_processing(optional_yield y) override;
   int verify_permission(optional_yield y) override;
@@ -1651,6 +1551,9 @@ protected:
   ceph::real_time *unmod_ptr;
   rgw::sal::Attrs attrs;
   std::unique_ptr<rgw::sal::Bucket> src_bucket;
+#ifdef WITH_RADOSGW_RADOS
+  std::optional<salad_integration::rados_object_copy_source> native_source;
+#endif
   ceph::real_time src_mtime;
   ceph::real_time mtime;
   rgw::sal::AttrsMod attrs_mod;
@@ -1684,6 +1587,10 @@ protected:
 
   int init_common();
 
+  RGWBucketInfo& source_bucket_info();
+  rgw::sal::Attrs& source_bucket_attrs();
+  const rgw::sal::Attrs& source_attrs() const;
+
 public:
   RGWCopyObj() {
     if_mod = NULL;
@@ -1712,6 +1619,18 @@ public:
                                   std::string& bucket_name,
                                   rgw_obj_key& object,
                                   req_state *s);
+
+  void retain_source_bucket(std::unique_ptr<rgw::sal::Bucket> bucket) noexcept {
+    src_bucket = std::move(bucket);
+  }
+
+#ifdef WITH_RADOSGW_RADOS
+  void retain_native_source(
+    RGWRados& rados,
+    salad_integration::rados_request_resources resources) {
+    native_source.emplace(rados, std::move(resources), s->src_object_key);
+  }
+#endif
 
   void emplace_attr(std::string&& key, buffer::list&& bl) {
     attrs.emplace(std::move(key), std::move(bl));
@@ -1745,31 +1664,14 @@ public:
   dmc::client_id dmclock_client() override { return dmc::client_id::data; }
 };
 
-class RGWGetACLs : public RGWOp {
-protected:
-  std::string acls;
-
-public:
-  RGWGetACLs() {}
-
-  int verify_permission(optional_yield y) override;
-  void pre_exec() override;
-  void execute(optional_yield y) override;
-
-  void send_response() override = 0;
-  const char* name() const override { return "get_acls"; }
-  std::string canonical_name() const override { return fmt::format("REST.{}.ACL", s->info.method); }
-  RGWOpType get_type() override { return RGW_OP_GET_ACLS; }
-  uint32_t op_mask() override { return RGW_OP_TYPE_READ; }
-};
-
-class RGWPutACLs : public RGWOp {
+class RGWPutBucketACLs : public RGWOp
+{
 protected:
   bufferlist data;
 
 public:
-  RGWPutACLs() {}
-  ~RGWPutACLs() override {}
+  RGWPutBucketACLs() {}
+  ~RGWPutBucketACLs() override {}
 
   int verify_permission(optional_yield y) override;
   void pre_exec() override;
@@ -1787,11 +1689,14 @@ public:
 
 class RGWGetObjAttrs : public RGWGetObj {
 protected:
-  std::string version_id;
   std::string expected_bucket_owner;
   std::optional<int> marker;
   std::optional<int> max_parts;
   uint16_t requested_attributes{0};
+#ifdef WITH_RADOSGW_RADOS
+  std::unique_ptr<salad_op::multipart_part_page>
+    salad_object_parts;
+#endif
 #if 0
   /* used to decrypt attributes for objects stored with SSE-C */
   x-amz-server-side-encryption-customer-algorithm
@@ -1799,6 +1704,7 @@ protected:
   x-amz-server-side-encryption-customer-key-MD5
 #endif
 public:
+  ~RGWGetObjAttrs() override;
 
   enum class ReqAttributes : uint16_t {
     None = 0,
@@ -1815,10 +1721,7 @@ public:
 
   static uint16_t recognize_attrs(const std::string& hdr, uint16_t deflt = 0);
 
-  RGWGetObjAttrs() : RGWGetObj()
-  {
-    RGWGetObj::get_data = false; // it's extra false
-  }
+  RGWGetObjAttrs();
 
   int verify_permission(optional_yield y) override;
   void pre_exec() override;
@@ -1968,86 +1871,6 @@ public:
   uint32_t op_mask() override { return RGW_OP_TYPE_READ; }
 };
 
-class RGWPutBucketEncryption : public RGWOp {
-protected:
-  RGWBucketEncryptionConfig bucket_encryption_conf;
-  bufferlist data;
-public:
-  RGWPutBucketEncryption() = default;
-  ~RGWPutBucketEncryption() {}
-
-  int get_params(optional_yield y);
-  int verify_permission(optional_yield y) override;
-  void execute(optional_yield y) override;
-  const char* name() const override { return "put_bucket_encryption"; }
-  std::string canonical_name() const override { return fmt::format("REST.{}.ENCRYPTION", s->info.method); }
-  RGWOpType get_type() override { return RGW_OP_PUT_BUCKET_ENCRYPTION; }
-  uint32_t op_mask() override { return RGW_OP_TYPE_WRITE; }
-};
-
-class RGWGetBucketEncryption : public RGWOp {
-protected:
-  RGWBucketEncryptionConfig bucket_encryption_conf;
-public:
-  RGWGetBucketEncryption() {}
-
-  int get_params(optional_yield y);
-  int verify_permission(optional_yield y) override;
-  void execute(optional_yield y) override;
-  const char* name() const override { return "get_bucket_encryption"; }
-  std::string canonical_name() const override { return fmt::format("REST.{}.ENCRYPTION", s->info.method); }
-  RGWOpType get_type() override { return RGW_OP_GET_BUCKET_ENCRYPTION; }
-  uint32_t op_mask() override { return RGW_OP_TYPE_READ; }
-};
-
-class RGWDeleteBucketEncryption : public RGWOp {
-protected:
-  RGWBucketEncryptionConfig bucket_encryption_conf;
-public:
-  RGWDeleteBucketEncryption() {}
-
-  int get_params(optional_yield y);
-  int verify_permission(optional_yield y) override;
-  void execute(optional_yield y) override;
-  const char* name() const override { return "delete_bucket_encryption"; }
-  std::string canonical_name() const override { return fmt::format("REST.{}.ENCRYPTION", s->info.method); }
-  RGWOpType get_type() override { return RGW_OP_DELETE_BUCKET_ENCRYPTION; }
-  uint32_t op_mask() override { return RGW_OP_TYPE_WRITE; }
-};
-
-class RGWPutBucketOwnershipControls : public RGWOp {
- protected:
-  rgw::s3::OwnershipControls ownership;
-  bufferlist data;
- public:
-  virtual int get_params(optional_yield y) = 0;
-  int verify_permission(optional_yield y) override;
-  void execute(optional_yield y) override;
-  const char* name() const override { return "put_bucket_ownership_controls"; }
-  RGWOpType get_type() override { return RGW_OP_PUT_BUCKET_OWNERSHIP_CONTROLS; }
-  uint32_t op_mask() override { return RGW_OP_TYPE_WRITE; }
-};
-
-class RGWGetBucketOwnershipControls : public RGWOp {
- protected:
-  rgw::s3::OwnershipControls ownership;
- public:
-  int verify_permission(optional_yield y) override;
-  void execute(optional_yield y) override;
-  const char* name() const override { return "get_bucket_ownership_controls"; }
-  RGWOpType get_type() override { return RGW_OP_GET_BUCKET_OWNERSHIP_CONTROLS; }
-  uint32_t op_mask() override { return RGW_OP_TYPE_READ; }
-};
-
-class RGWDeleteBucketOwnershipControls : public RGWOp {
- public:
-  int verify_permission(optional_yield y) override;
-  void execute(optional_yield y) override;
-  const char* name() const override { return "delete_bucket_ownership_controls"; }
-  RGWOpType get_type() override { return RGW_OP_DELETE_BUCKET_OWNERSHIP_CONTROLS; }
-  uint32_t op_mask() override { return RGW_OP_TYPE_WRITE; }
-};
-
 class RGWGetRequestPayment : public RGWOp {
 protected:
   bool requester_pays;
@@ -2170,77 +1993,6 @@ public:
   uint32_t op_mask() override { return RGW_OP_TYPE_DELETE; }
 };
 
-class RGWListMultipart : public RGWOp {
-protected:
-  std::string upload_id;
-  std::unique_ptr<rgw::sal::MultipartUpload> upload;
-  int max_parts;
-  int marker;
-  RGWAccessControlPolicy policy;
-  bool truncated;
-  rgw_placement_rule* placement;
-  std::optional<rgw::cksum::Cksum> cksum;
-
-public:
-  RGWListMultipart() {
-    max_parts = 1000;
-    marker = 0;
-    truncated = false;
-  }
-
-  int verify_permission(optional_yield y) override;
-  void pre_exec() override;
-  void execute(optional_yield y) override;
-
-  virtual int get_params(optional_yield y) = 0;
-  void send_response() override = 0;
-  const char* name() const override { return "list_multipart"; }
-  std::string canonical_name() const override { return fmt::format("REST.{}.UPLOAD", s->info.method); }
-  RGWOpType get_type() override { return RGW_OP_LIST_MULTIPART; }
-  uint32_t op_mask() override { return RGW_OP_TYPE_READ; }
-};
-
-class RGWListBucketMultiparts : public RGWOp {
-protected:
-  std::string prefix;
-  std::string marker_meta;
-  std::string marker_key;
-  std::string marker_upload_id;
-  std::string next_marker_key;
-  std::string next_marker_upload_id;
-  int max_uploads;
-  std::string delimiter;
-  std::vector<std::unique_ptr<rgw::sal::MultipartUpload>> uploads;
-  std::map<std::string, bool> common_prefixes;
-  bool is_truncated;
-  int default_max;
-  bool encode_url {false};
-
-public:
-  RGWListBucketMultiparts() {
-    max_uploads = 0;
-    is_truncated = false;
-    default_max = 0;
-  }
-
-  void init(rgw::sal::Driver* driver, req_state *s, RGWHandler *h) override {
-    RGWOp::init(driver, s, h);
-    max_uploads = default_max;
-  }
-
-  int verify_permission(optional_yield y) override;
-  void pre_exec() override;
-  void execute(optional_yield y) override;
-
-  virtual int get_params(optional_yield y) = 0;
-  void send_response() override = 0;
-  const char* name() const override { return "list_bucket_multiparts"; }
-  std::string canonical_name() const override { return fmt::format("REST.{}.UPLOADS", s->info.method); }
-  RGWOpType get_type() override { return RGW_OP_LIST_BUCKET_MULTIPARTS; }
-  uint32_t op_mask() override { return RGW_OP_TYPE_READ; }
-};
-
-
 class RGWGetCrossDomainPolicy : public RGWOp {
 public:
   RGWGetCrossDomainPolicy() = default;
@@ -2289,6 +2041,21 @@ public:
 };
 
 class RGWDeleteMultiObj : public RGWOp {
+protected:
+  std::vector<delete_multi_obj_entry> ops_log_entries;
+  bufferlist data;
+  bool native_delete = false;
+  bool quiet = false;
+  bool status_dumped = false;
+  bool bypass_perm = true;
+  bool bypass_governance_mode = false;
+
+private:
+#ifdef WITH_RADOSGW_RADOS
+  void handle_native_object(const RGWMultiDelObject& object, optional_yield y,
+                            bool skip_olh_obj_update);
+#endif
+
   /**
    * Handles the deletion of an individual object and uses
    * set_partial_response to record the outcome.
@@ -2302,24 +2069,11 @@ class RGWDeleteMultiObj : public RGWOp {
 
   int run_lua_script(rgw::lua::context ctx,
                      const rgw::sal::Object* multi_delete_obj,
-                     optional_yield y);
-
-protected:
-  std::vector<delete_multi_obj_entry> ops_log_entries;
-  bufferlist data;
-  rgw::sal::Bucket* bucket;
-  bool quiet;
-  bool status_dumped;
-  bool bypass_perm;
-  bool bypass_governance_mode;
+                     optional_yield y,
+                     const rgw_resolved_object* native_object = nullptr);
 
 public:
-  RGWDeleteMultiObj() {
-    quiet = false;
-    status_dumped = false;
-    bypass_perm = true;
-    bypass_governance_mode = false;
-  }
+  RGWDeleteMultiObj() = default;
 
   int init_processing(optional_yield y) override;
   int verify_permission(optional_yield y) override;
@@ -2353,8 +2107,8 @@ public:
   uint32_t op_mask() override { return RGW_OP_TYPE_READ; }
 };
 
-extern int rgw_build_bucket_policies(const DoutPrefixProvider *dpp, rgw::sal::Driver* driver,
-				     req_state* s, optional_yield y);
+extern int rgw_build_bucket_policies(RGWOp& op, rgw::sal::Driver *driver,
+				     req_state *s, optional_yield y);
 extern int rgw_build_object_policies(const DoutPrefixProvider *dpp, rgw::sal::Driver* driver,
 				     req_state *s, bool prefetch_data, optional_yield y);
 extern void rgw_build_iam_environment(req_state* s);
@@ -2637,153 +2391,7 @@ public:
   virtual uint32_t op_mask() override { return RGW_OP_TYPE_READ; }
 };
 
-class RGWPutBucketPolicy : public RGWOp {
-  bufferlist data;
-public:
-  RGWPutBucketPolicy() = default;
-  ~RGWPutBucketPolicy() {
-  }
-  void send_response() override;
-  int verify_permission(optional_yield y) override;
-  uint32_t op_mask() override {
-    return RGW_OP_TYPE_WRITE;
-  }
-  void execute(optional_yield y) override;
-  int get_params(optional_yield y);
-  const char* name() const override { return "put_bucket_policy"; }
-  std::string canonical_name() const override { return fmt::format("REST.{}.BUCKETPOLICY", s->info.method); }
-  RGWOpType get_type() override {
-    return RGW_OP_PUT_BUCKET_POLICY;
-  }
-};
 
-class RGWGetBucketPolicy : public RGWOp {
-  buffer::list policy;
-public:
-  RGWGetBucketPolicy() = default;
-  void send_response() override;
-  int verify_permission(optional_yield y) override;
-  uint32_t op_mask() override {
-    return RGW_OP_TYPE_READ;
-  }
-  void execute(optional_yield y) override;
-  const char* name() const override { return "get_bucket_policy"; }
-  std::string canonical_name() const override { return fmt::format("REST.{}.BUCKETPOLICY", s->info.method); }
-  RGWOpType get_type() override {
-    return RGW_OP_GET_BUCKET_POLICY;
-  }
-};
-
-class RGWDeleteBucketPolicy : public RGWOp {
-public:
-  RGWDeleteBucketPolicy() = default;
-  void send_response() override;
-  int verify_permission(optional_yield y) override;
-  uint32_t op_mask() override {
-    return RGW_OP_TYPE_WRITE;
-  }
-  void execute(optional_yield y) override;
-  int get_params(optional_yield y);
-  const char* name() const override { return "delete_bucket_policy"; }
-  std::string canonical_name() const override { return fmt::format("REST.{}.BUCKETPOLICY", s->info.method); }
-  RGWOpType get_type() override {
-    return RGW_OP_DELETE_BUCKET_POLICY;
-  }
-};
-
-class RGWPutBucketObjectLock : public RGWOp {
-protected:
-  bufferlist data;
-  bufferlist obj_lock_bl;
-  RGWObjectLock obj_lock;
-public:
-  RGWPutBucketObjectLock() = default;
-  ~RGWPutBucketObjectLock() {}
-  int verify_permission(optional_yield y) override;
-  void pre_exec() override;
-  void execute(optional_yield y) override;
-  virtual void send_response() override = 0;
-  virtual int get_params(optional_yield y) = 0;
-  const char* name() const override { return "put_bucket_object_lock"; }
-  std::string canonical_name() const override { return fmt::format("REST.{}.OBJECT_LOCK", s->info.method); }
-  RGWOpType get_type() override { return RGW_OP_PUT_BUCKET_OBJ_LOCK; }
-  uint32_t op_mask() override { return RGW_OP_TYPE_WRITE; }
-};
-
-class RGWGetBucketObjectLock : public RGWOp {
-public:
-  int verify_permission(optional_yield y) override;
-  void pre_exec() override;
-  void execute(optional_yield y) override;
-  virtual void send_response() override = 0;
-  const char* name() const override {return "get_bucket_object_lock"; }
-  std::string canonical_name() const override { return fmt::format("REST.{}.OBJECT_LOCK", s->info.method); }
-  RGWOpType get_type() override { return RGW_OP_GET_BUCKET_OBJ_LOCK; }
-  uint32_t op_mask() override { return RGW_OP_TYPE_READ; }
-};
-
-class RGWPutObjRetention : public RGWOp {
-protected:
-  bufferlist data;
-  RGWObjectRetention obj_retention;
-  bool bypass_perm;
-  bool bypass_governance_mode;
-public:
-  RGWPutObjRetention():bypass_perm(true), bypass_governance_mode(false) {}
-  int verify_permission(optional_yield y) override;
-  void pre_exec() override;
-  void execute(optional_yield y) override;
-  virtual void send_response() override = 0;
-  virtual int get_params(optional_yield y) = 0;
-  const char* name() const override { return "put_obj_retention"; }
-  std::string canonical_name() const override { return fmt::format("REST.{}.RETENTION", s->info.method); }
-  uint32_t op_mask() override { return RGW_OP_TYPE_WRITE; }
-  RGWOpType get_type() override { return RGW_OP_PUT_OBJ_RETENTION; }
-};
-
-class RGWGetObjRetention : public RGWOp {
-protected:
-  RGWObjectRetention obj_retention;
-public:
-  int verify_permission(optional_yield y) override;
-  void pre_exec() override;
-  void execute(optional_yield y) override;
-  virtual void send_response() override = 0;
-  const char* name() const override {return "get_obj_retention"; }
-  std::string canonical_name() const override { return fmt::format("REST.{}.RETENTION", s->info.method); }
-  RGWOpType get_type() override { return RGW_OP_GET_OBJ_RETENTION; }
-  uint32_t op_mask() override { return RGW_OP_TYPE_READ; }
-};
-
-class RGWPutObjLegalHold : public RGWOp {
-protected:
-  bufferlist data;
-  RGWObjectLegalHold obj_legal_hold;
-public:
-  int verify_permission(optional_yield y) override;
-  void pre_exec() override;
-  void execute(optional_yield y) override;
-  virtual void send_response() override = 0;
-  virtual int get_params(optional_yield y) = 0;
-  const char* name() const override { return "put_obj_legal_hold"; }
-  std::string canonical_name() const override { return fmt::format("REST.{}.LEGAL_HOLD", s->info.method); }
-  uint32_t op_mask() override { return RGW_OP_TYPE_WRITE; }
-  RGWOpType get_type() override { return RGW_OP_PUT_OBJ_LEGAL_HOLD; }
-};
-
-class RGWGetObjLegalHold : public RGWOp {
-protected:
-  RGWObjectLegalHold obj_legal_hold;
-public:
-  int verify_permission(optional_yield y) override;
-  void pre_exec() override;
-  void execute(optional_yield y) override;
-  virtual void send_response() override = 0;
-  const char* name() const override {return "get_obj_legal_hold"; }
-  std::string canonical_name() const override { return fmt::format("REST.{}.LEGAL_HOLD", s->info.method); }
-  RGWOpType get_type() override { return RGW_OP_GET_OBJ_LEGAL_HOLD; }
-  uint32_t op_mask() override { return RGW_OP_TYPE_READ; }
-};
 
 
 class RGWConfigBucketMetaSearch : public RGWOp {
@@ -2843,62 +2451,6 @@ public:
   void execute(optional_yield y) override;
   const char* name() const override { return "get_cluster_stat"; }
   dmc::client_id dmclock_client() override { return dmc::client_id::admin; }
-};
-
-class RGWGetBucketPolicyStatus : public RGWOp {
-protected:
-  bool isPublic {false};
-public:
-  int verify_permission(optional_yield y) override;
-  const char* name() const override { return "get_bucket_policy_status"; }
-  virtual RGWOpType get_type() override { return RGW_OP_GET_BUCKET_POLICY_STATUS; }
-  virtual uint32_t op_mask() override { return RGW_OP_TYPE_READ; }
-  void execute(optional_yield y) override;
-  dmc::client_id dmclock_client() override { return dmc::client_id::metadata; }
-};
-
-class RGWPutBucketPublicAccessBlock : public RGWOp {
-protected:
-  bufferlist data;
-  PublicAccessBlockConfiguration access_conf;
-public:
-  int verify_permission(optional_yield y) override;
-  const char* name() const override { return "put_bucket_public_access_block";}
-  virtual RGWOpType get_type() override { return RGW_OP_PUT_BUCKET_PUBLIC_ACCESS_BLOCK; }
-  std::string canonical_name() const override { return fmt::format("REST.{}.PUBLIC_ACCESS_BLOCK", s->info.method); }
-  virtual uint32_t op_mask() override { return RGW_OP_TYPE_WRITE; }
-  int get_params(optional_yield y);
-  void execute(optional_yield y) override;
-  dmc::client_id dmclock_client() override { return dmc::client_id::metadata; }
-};
-
-class RGWGetBucketPublicAccessBlock : public RGWOp {
-protected:
-  PublicAccessBlockConfiguration access_conf;
-public:
-  int verify_permission(optional_yield y) override;
-  const char* name() const override { return "get_bucket_public_access_block";}
-  std::string canonical_name() const override { return fmt::format("REST.{}.PUBLIC_ACCESS_BLOCK", s->info.method); }
-  virtual RGWOpType get_type() override { return RGW_OP_GET_BUCKET_PUBLIC_ACCESS_BLOCK; }
-  virtual uint32_t op_mask() override { return RGW_OP_TYPE_READ; }
-  int get_params(optional_yield y);
-  void execute(optional_yield y) override;
-  dmc::client_id dmclock_client() override { return dmc::client_id::metadata; }
-};
-
-class RGWDeleteBucketPublicAccessBlock : public RGWOp {
-protected:
-  PublicAccessBlockConfiguration access_conf;
-public:
-  int verify_permission(optional_yield y) override;
-  const char* name() const override { return "delete_bucket_public_access_block";}
-  std::string canonical_name() const override { return fmt::format("REST.{}.PUBLIC_ACCESS_BLOCK", s->info.method); }
-  virtual RGWOpType get_type() override { return RGW_OP_DELETE_BUCKET_PUBLIC_ACCESS_BLOCK; }
-  virtual uint32_t op_mask() override { return RGW_OP_TYPE_WRITE; }
-  int get_params(optional_yield y);
-  void execute(optional_yield y) override;
-  void send_response() override;
-  dmc::client_id dmclock_client() override { return dmc::client_id::metadata; }
 };
 
 inline int parse_value_and_bound(

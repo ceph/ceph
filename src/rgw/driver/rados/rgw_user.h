@@ -16,6 +16,7 @@
 #include "common/Formatter.h"
 #include "rgw_formats.h"
 #include "rgw_sal_fwd.h"
+#include "salad/integration/owner_buckets.h"
 
 #define RGW_USER_ANON_ID "anonymous"
 
@@ -80,9 +81,11 @@ struct bucket_meta_entry {
 
 int rgw_sync_all_stats(const DoutPrefixProvider *dpp,
                        optional_yield y, rgw::sal::Driver* driver,
+                       const rgw::salad::owner_bucket_reader& owner_buckets,
                        const rgw_owner& owner, const std::string& tenant);
 extern int rgw_user_get_all_buckets_stats(const DoutPrefixProvider *dpp,
   rgw::sal::Driver* driver, rgw::sal::User* user,
+  const rgw::salad::owner_bucket_reader& owner_buckets,
   std::map<std::string, bucket_meta_entry>& buckets_usage_map, optional_yield y);
 
 /**
@@ -610,10 +613,16 @@ private:
   /* API Contract Fulfillment */
   int execute_add(const DoutPrefixProvider *dpp, RGWUserAdminOpState& op_state, std::string *err_msg,
 		  optional_yield y);
-  int execute_remove(const DoutPrefixProvider *dpp, RGWUserAdminOpState& op_state,
+  int execute_remove(const DoutPrefixProvider *dpp,
+                    const rgw::salad::owner_bucket_reader& owner_buckets,
+                    RGWUserAdminOpState& op_state,
                     std::string *err_msg, optional_yield y);
-  int execute_modify(const DoutPrefixProvider *dpp, RGWUserAdminOpState& op_state, std::string *err_msg, optional_yield y);
-  int execute_rename(const DoutPrefixProvider *dpp, RGWUserAdminOpState& op_state, std::string *err_msg, optional_yield y);
+  int execute_modify(const DoutPrefixProvider *dpp,
+                     const rgw::salad::owner_bucket_reader& owner_buckets,
+                     RGWUserAdminOpState& op_state, std::string *err_msg, optional_yield y);
+  int execute_rename(const DoutPrefixProvider *dpp,
+                     const rgw::salad::owner_bucket_reader& owner_buckets,
+                     RGWUserAdminOpState& op_state, std::string *err_msg, optional_yield y);
 
 public:
   RGWUser();
@@ -635,14 +644,19 @@ public:
   /* API Contracted Methods */
   int add(const DoutPrefixProvider *dpp, RGWUserAdminOpState& op_state, optional_yield y, std::string *err_msg = NULL);
 
-  int remove(const DoutPrefixProvider *dpp, RGWUserAdminOpState& op_state, optional_yield y, std::string *err_msg = NULL);
+  int remove(const DoutPrefixProvider *dpp,
+              const rgw::salad::owner_bucket_reader& owner_buckets,
+              RGWUserAdminOpState& op_state, optional_yield y, std::string *err_msg = NULL);
 
-  int rename(RGWUserAdminOpState& op_state, optional_yield y, const DoutPrefixProvider *dpp, std::string *err_msg = NULL);
+  int rename(RGWUserAdminOpState& op_state, optional_yield y, const DoutPrefixProvider *dpp,
+              const rgw::salad::owner_bucket_reader& owner_buckets, std::string *err_msg = NULL);
 
   /* remove an already populated RGWUser */
   int remove(std::string *err_msg = NULL);
 
-  int modify(const DoutPrefixProvider *dpp, RGWUserAdminOpState& op_state, optional_yield y, std::string *err_msg = NULL);
+  int modify(const DoutPrefixProvider *dpp,
+              const rgw::salad::owner_bucket_reader& owner_buckets,
+              RGWUserAdminOpState& op_state, optional_yield y, std::string *err_msg = NULL);
 
   /* retrieve info from an existing user in the RGW system */
   int info(const DoutPrefixProvider *dpp, RGWUserAdminOpState& op_state, RGWUserInfo& fetched_info, optional_yield y,
@@ -669,6 +683,7 @@ public:
 
   static int info(const DoutPrefixProvider *dpp,
 		  rgw::sal::Driver* driver,
+                  const rgw::salad::owner_bucket_reader& owner_buckets,
                   RGWUserAdminOpState& op_state, RGWFormatterFlusher& flusher,
 		  bool dump_keys, optional_yield y);
 
@@ -679,9 +694,11 @@ public:
 
   static int modify(const DoutPrefixProvider *dpp,
 		    rgw::sal::Driver* driver,
+                    const rgw::salad::owner_bucket_reader& owner_buckets,
 		    RGWUserAdminOpState& op_state, RGWFormatterFlusher& flusher, optional_yield y);
 
   static int remove(const DoutPrefixProvider *dpp, rgw::sal::Driver* driver,
+                  const rgw::salad::owner_bucket_reader& owner_buckets,
                   RGWUserAdminOpState& op_state, RGWFormatterFlusher& flusher, optional_yield y);
 };
 

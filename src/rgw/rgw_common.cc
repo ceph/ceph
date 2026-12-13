@@ -1,6 +1,7 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
 // vim: ts=8 sw=2 sts=2 expandtab ft=cpp
 
+#include "rgw_permissions.h"
 #include <errno.h>
 #include <vector>
 #include <algorithm>
@@ -112,7 +113,7 @@ rgw_http_errors rgw_http_s3_errors({
     { ERR_USER_EXIST, {409, "UserAlreadyExists" }},
     { ERR_EMAIL_EXIST, {409, "EmailExists" }},
     { ERR_KEY_EXIST, {409, "KeyExists"}},
-    { ERR_TAG_CONFLICT, {409, "OperationAborted"}},
+    { ERR_OPERATION_ABORTED, {409, "OperationAborted"}},
     { ERR_POSITION_NOT_EQUAL_TO_LENGTH, {409, "PositionNotEqualToLength"}},
     { ERR_OBJECT_NOT_APPENDABLE, {409, "ObjectNotAppendable"}},
     { ERR_INVALID_BUCKET_STATE, {409, "InvalidBucketState"}},
@@ -304,6 +305,32 @@ req_state::req_state(CephContext* _cct, const RGWProcessEnv& penv,
 
 req_state::~req_state() {
   delete formatter;
+}
+
+RGWBucketInfo *req_state::get_bucket_info() noexcept
+{
+  if (bucket) {
+    return &bucket->get_info();
+  }
+
+  if (salad_native_bucket) {
+    return salad_native_bucket.get();
+  }
+
+  return nullptr;
+}
+
+const RGWBucketInfo *req_state::get_bucket_info() const noexcept
+{
+  if (bucket) {
+    return &bucket->get_info();
+  }
+
+  if (salad_native_bucket) {
+    return salad_native_bucket.get();
+  }
+
+  return nullptr;
 }
 
 std::ostream& req_state::gen_prefix(std::ostream& out) const
@@ -1112,40 +1139,32 @@ bool rgw_transport_is_secure(CephContext *cct, const RGWEnv& env)
 
 namespace {
 
-struct perm_state_from_req_state : public perm_state_base {
-  req_state * const s;
-  perm_state_from_req_state(req_state * const _s)
-    : perm_state_base(_s->cct,
-		      _s->env,
-		      _s->auth.identity.get(),
-		      _s->bucket.get() ? _s->bucket->get_info() : RGWBucketInfo(),
-		      _s->bucket_object_ownership,
-		      _s->perm_mask,
-		      _s->defer_to_bucket_acls,
-		      _s->public_access_block),
-      s(_s) {}
-
-  std::optional<bool> get_request_payer() const override {
-    const char *request_payer = s->info.env->get("HTTP_X_AMZ_REQUEST_PAYER");
-    if (!request_payer) {
-      bool exists;
-      request_payer = s->info.args.get("x-amz-request-payer", &exists).c_str();
-      if (!exists) {
-        return false;
-      }
-    }
-
-    if (strcasecmp(request_payer, "requester") == 0) {
-      return true;
-    }
-
-    return std::nullopt;
+bool is_requester_payer(const req_state& state)
+{
+  if (const auto *header = state.info.env->get("HTTP_X_AMZ_REQUEST_PAYER")) {
+    return 0 == strcasecmp(header, "requester");
   }
+  bool exists;
+  const auto& argument = state.info.args.get("x-amz-request-payer", &exists);
 
-  const char *get_referer() const override {
-    return s->info.env->get("HTTP_REFERER");
-  }
-};
+  return exists && 0 == strcasecmp(argument.c_str(), "requester");
+}
+
+permission_context request_permissions(const req_state& state)
+{
+  const auto *bucket = state.get_bucket_info();
+
+  return {.env = state.env, .identity = *state.auth.identity,
+    .bucket_owner = bucket ? bucket->owner : rgw_owner {},
+    .bucket_object_ownership = state.bucket_object_ownership,
+    .perm_mask = static_cast<int>(state.perm_mask),
+    .defer_to_bucket_acls = state.defer_to_bucket_acls,
+    .public_access_block = state.public_access_block,
+    .requester_pays = bucket && bucket->requester_pays,
+    .requester_payer = bucket && bucket->requester_pays && is_requester_payer(state),
+    .enforce_swift_acls = state.cct->_conf->rgw_enforce_swift_acls,
+    .referer = state.info.env->get("HTTP_REFERER")};
+}
 
 Effect eval_or_pass(const DoutPrefixProvider* dpp,
                     const boost::optional<Policy>& policy,
@@ -1279,7 +1298,7 @@ Effect evaluate_iam_policies(
 }
 
 bool verify_user_permission(const DoutPrefixProvider* dpp,
-                            perm_state_base * const s,
+                            const permission_context& s,
                             const RGWAccessControlPolicy& user_acl,
                             const vector<rgw::IAM::Policy>& user_policies,
                             const vector<rgw::IAM::Policy>& session_policies,
@@ -1287,9 +1306,9 @@ bool verify_user_permission(const DoutPrefixProvider* dpp,
                             const uint64_t op,
                             bool mandatory_policy)
 {
-  const bool account_root = (s->identity->get_identity_type() == TYPE_ROOT);
+  const bool account_root = (s.identity.get_identity_type() == TYPE_ROOT);
   constexpr bool cross_account = false;
-  const auto effect = evaluate_iam_policies(dpp, s->env, *s->identity,
+  const auto effect = evaluate_iam_policies(dpp, s.env, s.identity,
                                             account_root, op, res, res, {},
                                             user_policies, session_policies,
                                             cross_account);
@@ -1330,11 +1349,11 @@ bool verify_owner_permission(const rgw::auth::Identity& identity,
 }
 
 bool verify_user_permission_no_policy(const DoutPrefixProvider* dpp,
-                                      struct perm_state_base * const s,
+                                      const permission_context& s,
                                       const RGWAccessControlPolicy& user_acl,
                                       const int perm)
 {
-  if (s->identity->get_identity_type() == TYPE_ROLE)
+  if (s.identity.get_identity_type() == TYPE_ROLE)
     return false;
 
   /* A capped Keystone identity must not pass the account-scoped
@@ -1342,18 +1361,18 @@ bool verify_user_permission_no_policy(const DoutPrefixProvider* dpp,
    * bulk-upload container creation). Enforce the mask before the empty-ACL
    * shortcut. A bucket policy naming the user is evaluated earlier in
    * verify_user_permission() and is unaffected. */
-  if (is_capped_keystone_identity(s->perm_mask, *s->identity) &&
-      (perm & (int)s->perm_mask) != perm)
+  if (is_capped_keystone_identity(s.perm_mask, s.identity) &&
+      (perm & (int)s.perm_mask) != perm)
     return false;
 
   /* S3 doesn't support account ACLs, so user_acl will be uninitialized. */
   if (user_acl.get_owner().empty())
     return true;
 
-  if ((perm & (int)s->perm_mask) != perm)
+  if ((perm & (int)s.perm_mask) != perm)
     return false;
 
-  return user_acl.verify_permission(dpp, *s->identity, perm, perm);
+  return user_acl.verify_permission(dpp, s.identity, perm, perm);
 }
 
 bool verify_user_permission(const DoutPrefixProvider* dpp,
@@ -1362,21 +1381,22 @@ bool verify_user_permission(const DoutPrefixProvider* dpp,
                             const uint64_t op,
                             bool mandatory_policy)
 {
-  perm_state_from_req_state ps(s);
+  auto ps = request_permissions(*s);
 
   if (s->auth.identity->get_account()) {
     // account users always require an Allow from identity-based policy
     mandatory_policy = true;
   }
-  return verify_user_permission(dpp, &ps, s->user_acl, s->iam_identity_policies, s->session_policies, res, op, mandatory_policy);
+  return verify_user_permission(dpp, ps, s->user_acl, s->iam_identity_policies,
+    s->session_policies, res, op, mandatory_policy);
 }
 
 bool verify_user_permission_no_policy(const DoutPrefixProvider* dpp, 
                                       req_state * const s,
                                       const int perm)
 {
-  perm_state_from_req_state ps(s);
-  return verify_user_permission_no_policy(dpp, &ps, s->user_acl, perm);
+  auto ps = request_permissions(*s);
+  return verify_user_permission_no_policy(dpp, ps, s->user_acl, perm);
 }
 
 Effect evaluate_resource_permission(
@@ -1454,28 +1474,23 @@ bool verify_resource_permission(
       identity_policies, session_policies);
 }
 
-bool verify_requester_payer_permission(const perm_state_base *s)
+bool verify_requester_payer_permission(const permission_context& s)
 {
-  if (!s->bucket_info.requester_pays)
+  if (!s.requester_pays)
     return true;
 
-  if (s->identity->is_owner_of(s->bucket_info.owner))
+  if (s.identity.is_owner_of(s.bucket_owner))
     return true;
 
-  if (s->identity->is_anonymous()) {
+  if (s.identity.is_anonymous()) {
     return false;
   }
 
-  auto request_payer = s->get_request_payer();
-  if (request_payer) {
-    return *request_payer;
-  }
-
-  return false;
+  return s.requester_payer;
 }
 
 bool verify_bucket_permission(const DoutPrefixProvider* dpp,
-                              const perm_state_base * const s,
+                              const permission_context& s,
                               const rgw::ARN& arn,
                               bool account_root,
                               const RGWAccessControlPolicy& user_acl,
@@ -1497,15 +1512,15 @@ bool verify_bucket_permission(const DoutPrefixProvider* dpp,
 
   // If RestrictPublicBuckets is enabled and the bucket policy allows public access,
   // deny the request if the requester is not in the bucket owner account
-  if (s->public_access_block.RestrictPublicBuckets &&
+  if (s.public_access_block.RestrictPublicBuckets &&
       bucket_policy && rgw::IAM::is_public(dpp, *bucket_policy) &&
-      !s->identity->is_owner_of(s->bucket_info.owner)) {
+      !s.identity.is_owner_of(s.bucket_owner)) {
     ldpp_dout(dpp, 10) << __func__ << ": public policies are blocked by the RestrictPublicBuckets block public access setting" << dendl;
     return false;
   }
 
   const auto effect = evaluate_iam_policies(
-      dpp, s->env, *s->identity, account_root, op, arn, arn,
+      dpp, s.env, s.identity, account_root, op, arn, arn,
       bucket_policy, identity_policies, session_policies, cross_account);
   if (effect == Effect::Deny) {
     return false;
@@ -1528,66 +1543,68 @@ bool verify_bucket_permission(const DoutPrefixProvider* dpp,
                               const vector<Policy>& session_policies,
                               const uint64_t op)
 {
-  perm_state_from_req_state ps(s);
+  auto ps = request_permissions(*s);
   auto expected = s->info.env->get("HTTP_X_AMZ_EXPECTED_BUCKET_OWNER");
+  const auto *info = s->get_bucket_info();
 
-  if (expected && expected != to_expected_bucket_owner(s->bucket->get_owner())) {
+  if (expected &&
+      (!info || expected != to_expected_bucket_owner(info->owner))) {
     ldpp_dout(dpp, 4) << "ERROR: The expected-source-bucket-owner does not match bucket owner." << dendl;
     return false;
   }
 
-  if (ps.identity->get_account()) {
-    const bool account_root = (ps.identity->get_identity_type() == TYPE_ROOT);
-    if (!ps.identity->is_owner_of(s->bucket_owner.id)) {
+  return verify_bucket_permission(dpp, ps, arn, user_acl, bucket_acl, bucket_policy,
+    user_policies, session_policies, op, &s->granted_by_acl);
+}
+
+bool verify_bucket_permission(const DoutPrefixProvider* dpp, const permission_context& state,
+  const rgw::ARN& arn, const RGWAccessControlPolicy& user_acl,
+  const RGWAccessControlPolicy& bucket_acl, const boost::optional<Policy>& bucket_policy,
+  const vector<Policy>& user_policies, const vector<Policy>& session_policies,
+  const uint64_t op, bool* granted_by_acl)
+{
+  if (state.identity.get_account()) {
+    const bool account_root = (state.identity.get_identity_type() == TYPE_ROOT);
+    if (!state.identity.is_owner_of(state.bucket_owner)) {
       ldpp_dout(dpp, 4) << "cross-account request for bucket owner "
-          << s->bucket_owner.id << " != " << s->owner.id << dendl;
+          << state.bucket_owner << " != " << state.identity.get_aclowner().id << dendl;
       constexpr bool cross_account = true;
-      // cross-account requests evaluate the identity-based policies separately
-      // from the resource-based policies and require Allow from both
-      return verify_bucket_permission(dpp, &ps, arn, account_root, {}, {}, {},
-                                      user_policies, session_policies, op,
-                                      cross_account, &s->granted_by_acl)
-          && verify_bucket_permission(dpp, &ps, arn, false, user_acl,
-                                      bucket_acl, bucket_policy, {}, {}, op,
-                                      cross_account, &s->granted_by_acl);
-    } else {
-      constexpr bool cross_account = false;
-      // don't consult acls for same-account access. require an Allow from
-      // either identity- or resource-based policy
-      return verify_bucket_permission(dpp, &ps, arn, account_root, {}, {},
-                                      bucket_policy, user_policies,
-                                      session_policies, op,
-                                      cross_account, &s->granted_by_acl);
+      // Cross-account access requires both identity and resource policy grants:
+      return verify_bucket_permission(dpp, state, arn, account_root, {}, {}, {},
+        user_policies, session_policies, op, cross_account, granted_by_acl)
+        && verify_bucket_permission(dpp, state, arn, false, user_acl, bucket_acl,
+          bucket_policy, {}, {}, op, cross_account, granted_by_acl);
     }
+    constexpr bool cross_account = false;
+    // Same-account access requires an identity or resource policy grant:
+    return verify_bucket_permission(dpp, state, arn, account_root, {}, {}, bucket_policy,
+      user_policies, session_policies, op, cross_account, granted_by_acl);
   }
   constexpr bool account_root = false;
   constexpr bool cross_account = false;
-  return verify_bucket_permission(dpp, &ps, arn, account_root,
-                                  user_acl, bucket_acl,
-                                  bucket_policy, user_policies,
-                                  session_policies, op,
-                                  cross_account, &s->granted_by_acl);
+  return verify_bucket_permission(dpp, state, arn, account_root, user_acl, bucket_acl,
+    bucket_policy, user_policies, session_policies, op, cross_account, granted_by_acl);
 }
 
 bool verify_bucket_permission_no_policy(const DoutPrefixProvider* dpp,
-                                        const perm_state_base * const ps,
+                                        const permission_context& ps,
 					const RGWAccessControlPolicy& user_acl,
 					const RGWAccessControlPolicy& bucket_acl,
 					const int perm, bool* granted_by_acl)
 {
-  if ((perm & (int)ps->perm_mask) != perm)
+  if ((perm & (int)ps.perm_mask) != perm)
     return false;
 
-  if (bucket_acl.verify_permission(dpp, *ps->identity, perm, perm,
-                                   ps->get_referer(),
-                                   ps->public_access_block.IgnorePublicAcls)) {
+  if (bucket_acl.verify_permission(dpp, ps.identity, perm, perm,
+                                   ps.referer,
+                                   ps.public_access_block.IgnorePublicAcls)) {
     ldpp_dout(dpp, 10) << __func__ << ": granted by bucket acl" << dendl;
     if (granted_by_acl) {
       *granted_by_acl = true;
     }
     return true;
   }
-  if (user_acl.verify_permission(dpp, *ps->identity, perm, perm)) {
+  if (user_acl.verify_permission(dpp, ps.identity, perm, perm)) {
     ldpp_dout(dpp, 10) << __func__ << ": granted by user acl" << dendl;
     if (granted_by_acl) {
       *granted_by_acl = true;
@@ -1602,9 +1619,9 @@ bool verify_bucket_permission_no_policy(const DoutPrefixProvider* dpp, req_state
 					const RGWAccessControlPolicy& bucket_acl,
 					const int perm)
 {
-  perm_state_from_req_state ps(s);
+  auto ps = request_permissions(*s);
   return verify_bucket_permission_no_policy(dpp,
-                                            &ps,
+                                            ps,
                                             user_acl,
                                             bucket_acl,
                                             perm, &s->granted_by_acl);
@@ -1612,13 +1629,13 @@ bool verify_bucket_permission_no_policy(const DoutPrefixProvider* dpp, req_state
 
 bool verify_bucket_permission_no_policy(const DoutPrefixProvider* dpp, req_state * const s, const int perm)
 {
-  perm_state_from_req_state ps(s);
+  auto ps = request_permissions(*s);
 
-  if (!verify_requester_payer_permission(&ps))
+  if (!verify_requester_payer_permission(ps))
     return false;
 
   return verify_bucket_permission_no_policy(dpp,
-                                            &ps,
+                                            ps,
                                             s->user_acl,
                                             s->bucket_acl,
                                             perm, &s->granted_by_acl);
@@ -1634,27 +1651,30 @@ bool verify_bucket_permission(const DoutPrefixProvider* dpp, req_state* s,
 
 bool verify_bucket_permission(const DoutPrefixProvider* dpp, req_state* s, uint64_t op)
 {
-  if (rgw::sal::Bucket::empty(s->bucket)) {
+  const auto *info = s->get_bucket_info();
+
+  if (!info) {
     // request is missing a bucket name
     return false;
   }
-  return verify_bucket_permission(dpp, s, ARN(s->bucket->get_key()), op);
+
+  return verify_bucket_permission(dpp, s, ARN(info->bucket), op);
 }
 
 
 static inline bool check_deferred_bucket_only_acl(const DoutPrefixProvider* dpp,
-                                                  struct perm_state_base * const ps,
+                                                  const permission_context& ps,
 						  const RGWAccessControlPolicy& user_acl,
 						  const RGWAccessControlPolicy& bucket_acl,
 						  const uint8_t deferred_check,
 						  const int perm, bool* granted_by_acl = nullptr)
 {
-  return (ps->defer_to_bucket_acls == deferred_check \
+  return (ps.defer_to_bucket_acls == deferred_check \
 	  && verify_bucket_permission_no_policy(dpp, ps, user_acl, bucket_acl, perm,
                                                 granted_by_acl));
 }
 
-bool verify_object_permission(const DoutPrefixProvider* dpp, struct perm_state_base * const ps,
+bool verify_object_permission(const DoutPrefixProvider* dpp, const permission_context& ps,
 			      const rgw_obj& obj, bool account_root,
                               const RGWAccessControlPolicy& user_acl,
                               const RGWAccessControlPolicy& bucket_acl,
@@ -1671,16 +1691,16 @@ bool verify_object_permission(const DoutPrefixProvider* dpp, struct perm_state_b
 
   // If RestrictPublicBuckets is enabled and the bucket policy allows public access,
   // deny the request if the requester is not in the bucket owner account
-  if (ps->public_access_block.RestrictPublicBuckets &&
+  if (ps.public_access_block.RestrictPublicBuckets &&
       bucket_policy && rgw::IAM::is_public(dpp, *bucket_policy) &&
-      !ps->identity->is_owner_of(ps->bucket_info.owner)) {
+      !ps.identity.is_owner_of(ps.bucket_owner)) {
     ldpp_dout(dpp, 10) << __func__ << ": public policies are blocked by the RestrictPublicBuckets block public access setting" << dendl;
     return false;
   }
 
   const auto arn = rgw::ARN(obj);
   const auto effect = evaluate_iam_policies(
-      dpp, ps->env, *ps->identity, account_root, op, arn, arn,
+      dpp, ps.env, ps.identity, account_root, op, arn, arn,
       bucket_policy, identity_policies, session_policies, cross_account);
   if (effect == Effect::Deny) {
     return false;
@@ -1704,53 +1724,55 @@ bool verify_object_permission(const DoutPrefixProvider* dpp, req_state * const s
                               const vector<Policy>& session_policies,
                               const uint64_t op)
 {
-  perm_state_from_req_state ps(s);
+  auto ps = request_permissions(*s);
   auto expected = s->info.env->get("HTTP_X_AMZ_EXPECTED_BUCKET_OWNER");
+  const auto *info = s->get_bucket_info();
 
-  if (expected && expected != to_expected_bucket_owner(s->bucket->get_owner())) {
+  if (expected &&
+      (!info || expected != to_expected_bucket_owner(info->owner))) {
     ldpp_dout(dpp, 4) << "ERROR: The expected-source-bucket-owner does not match bucket owner." << dendl;
     return false;
   }
 
-  if (ps.identity->get_account()) {
-    const bool account_root = (ps.identity->get_identity_type() == TYPE_ROOT);
+  return verify_object_permission(dpp, ps, obj, user_acl, bucket_acl, object_acl, bucket_policy,
+    identity_policies, session_policies, op, &s->granted_by_acl);
+}
+
+bool verify_object_permission(const DoutPrefixProvider* dpp, const permission_context& state,
+  const rgw_obj& obj, const RGWAccessControlPolicy& user_acl,
+  const RGWAccessControlPolicy& bucket_acl, const RGWAccessControlPolicy& object_acl,
+  const boost::optional<Policy>& bucket_policy, const vector<Policy>& identity_policies,
+  const vector<Policy>& session_policies, const uint64_t op, bool* granted_by_acl)
+{
+  if (state.identity.get_account()) {
+    const bool account_root = (state.identity.get_identity_type() == TYPE_ROOT);
 
     const rgw_owner& object_owner = !object_acl.get_owner().empty() ?
-        object_acl.get_owner().id : s->bucket_owner.id;
-    if (!ps.identity->is_owner_of(object_owner)) {
+        object_acl.get_owner().id : state.bucket_owner;
+    if (!state.identity.is_owner_of(object_owner)) {
       ldpp_dout(dpp, 4) << "cross-account request for object owner "
-          << object_owner << " != " << s->owner.id << dendl;
+          << object_owner << " != " << state.identity.get_aclowner().id << dendl;
       constexpr bool cross_account = true;
-      // cross-account requests evaluate the identity-based policies separately
-      // from the resource-based policies and require Allow from both
-      return verify_object_permission(dpp, &ps, obj, account_root, {}, {}, {}, {},
-                                      identity_policies, session_policies, op,
-                                      cross_account, &s->granted_by_acl)
-          && verify_object_permission(dpp, &ps, obj, false,
-                                      user_acl, bucket_acl, object_acl,
-                                      bucket_policy, {}, {}, op,
-                                      cross_account, &s->granted_by_acl);
-    } else {
-      constexpr bool cross_account = false;
-      // don't consult acls for same-account access. require an Allow from
-      // either identity- or resource-based policy
-      return verify_object_permission(dpp, &ps, obj, account_root, {}, {}, {},
-                                      bucket_policy, identity_policies,
-                                      session_policies, op,
-                                      cross_account, &s->granted_by_acl);
+      // Cross-account access requires both identity and resource policy grants:
+      return verify_object_permission(dpp, state, obj, account_root, {}, {}, {}, {},
+        identity_policies, session_policies, op, cross_account, granted_by_acl)
+        && verify_object_permission(dpp, state, obj, false, user_acl, bucket_acl, object_acl,
+          bucket_policy, {}, {}, op, cross_account, granted_by_acl);
     }
+    constexpr bool cross_account = false;
+    // Same-account access requires an identity or resource policy grant:
+    return verify_object_permission(dpp, state, obj, account_root, {}, {}, {}, bucket_policy,
+      identity_policies, session_policies, op, cross_account, granted_by_acl);
   }
   constexpr bool account_root = false;
   constexpr bool cross_account = false;
-  return verify_object_permission(dpp, &ps, obj, account_root,
-                                  user_acl, bucket_acl,
-                                  object_acl, bucket_policy,
-                                  identity_policies, session_policies, op,
-                                  cross_account, &s->granted_by_acl);
+  return verify_object_permission(dpp, state, obj, account_root, user_acl, bucket_acl,
+    object_acl, bucket_policy, identity_policies, session_policies, op, cross_account,
+    granted_by_acl);
 }
 
 bool verify_object_permission_no_policy(const DoutPrefixProvider* dpp,
-                                        struct perm_state_base * const ps,
+                                        const permission_context& ps,
 					const RGWAccessControlPolicy& user_acl,
 					const RGWAccessControlPolicy& bucket_acl,
 					const RGWAccessControlPolicy& object_acl,
@@ -1762,10 +1784,10 @@ bool verify_object_permission_no_policy(const DoutPrefixProvider* dpp,
   }
 
   // object ACLs don't apply for BucketOwnerEnforced
-  if (ps->bucket_object_ownership != rgw::s3::ObjectOwnership::BucketOwnerEnforced &&
-      object_acl.verify_permission(dpp, *ps->identity, ps->perm_mask, perm,
+  if (ps.bucket_object_ownership != rgw::s3::ObjectOwnership::BucketOwnerEnforced &&
+      object_acl.verify_permission(dpp, ps.identity, ps.perm_mask, perm,
                                    nullptr, /* http referrer */
-                                   ps->public_access_block.IgnorePublicAcls)) {
+                                   ps.public_access_block.IgnorePublicAcls)) {
     ldpp_dout(dpp, 10) << __func__ << ": granted by object acl" << dendl;
     if (granted_by_acl) {
       *granted_by_acl = true;
@@ -1773,10 +1795,10 @@ bool verify_object_permission_no_policy(const DoutPrefixProvider* dpp,
     return true;
   }
 
-  if (!ps->cct->_conf->rgw_enforce_swift_acls)
+  if (!ps.enforce_swift_acls)
     return false;
 
-  if ((perm & (int)ps->perm_mask) != perm)
+  if ((perm & (int)ps.perm_mask) != perm)
     return false;
 
   int swift_perm = 0;
@@ -1790,15 +1812,15 @@ bool verify_object_permission_no_policy(const DoutPrefixProvider* dpp,
 
   /* we already verified the user mask above, so we pass swift_perm as the mask here,
      otherwise the mask might not cover the swift permissions bits */
-  if (bucket_acl.verify_permission(dpp, *ps->identity, swift_perm, swift_perm,
-                                   ps->get_referer())) {
+  if (bucket_acl.verify_permission(dpp, ps.identity, swift_perm, swift_perm,
+                                   ps.referer)) {
     ldpp_dout(dpp, 10) << __func__ << ": granted by bucket acl" << dendl;
     if (granted_by_acl) {
       *granted_by_acl = true;
     }
     return true;
   }
-  if (user_acl.verify_permission(dpp, *ps->identity, swift_perm, swift_perm)) {
+  if (user_acl.verify_permission(dpp, ps.identity, swift_perm, swift_perm)) {
     ldpp_dout(dpp, 10) << __func__ << ": granted by user acl" << dendl;
     if (granted_by_acl) {
       *granted_by_acl = true;
@@ -1810,23 +1832,31 @@ bool verify_object_permission_no_policy(const DoutPrefixProvider* dpp,
 
 bool verify_object_permission_no_policy(const DoutPrefixProvider* dpp, req_state *s, int perm)
 {
-  perm_state_from_req_state ps(s);
+  auto ps = request_permissions(*s);
 
-  if (!verify_requester_payer_permission(&ps))
+  if (!verify_requester_payer_permission(ps))
     return false;
 
   return verify_object_permission_no_policy(dpp,
-                                            &ps,
+                                            ps,
                                             s->user_acl,
                                             s->bucket_acl,
                                             s->object_acl,
                                             perm, &s->granted_by_acl);
 }
 
-bool verify_object_permission(const DoutPrefixProvider* dpp, req_state *s, uint64_t op)
+bool verify_object_permission(const DoutPrefixProvider *dpp,
+                              req_state *s, const rgw_obj_key& key,
+                              uint64_t op)
 {
+  const auto *info = s->get_bucket_info();
+
+  if (!info) {
+    return false;
+  }
+
   return verify_object_permission(dpp, s,
-                                  rgw_obj(s->bucket->get_key(), s->object->get_key()),
+                                  rgw_obj(info->bucket, key),
                                   s->user_acl,
                                   s->bucket_acl,
                                   s->object_acl,
@@ -1834,6 +1864,11 @@ bool verify_object_permission(const DoutPrefixProvider* dpp, req_state *s, uint6
                                   s->iam_identity_policies,
                                   s->session_policies,
                                   op);
+}
+
+bool verify_object_permission(const DoutPrefixProvider *dpp, req_state *s, uint64_t op)
+{
+  return verify_object_permission(dpp, s, s->object->get_key(), op);
 }
 
 

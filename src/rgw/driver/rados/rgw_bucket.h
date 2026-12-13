@@ -219,6 +219,7 @@ extern int rgw_object_get_attr(rgw::sal::Driver* driver, rgw::sal::Object* obj,
 			       optional_yield y);
 
 void check_bad_owner_bucket_mapping(rgw::sal::Driver* driver,
+                                    const rgw::salad::owner_bucket_reader& owner_buckets,
                                     const rgw_owner& owner,
                                     const std::string& owner_name,
                                     const std::string& tenant,
@@ -407,8 +408,13 @@ public:
   static int remove_bucket(rgw::sal::Driver* driver, const rgw::SiteConfig& site, RGWBucketAdminOpState& op_state, optional_yield y,
 			   const DoutPrefixProvider *dpp, bool bypass_gc = false, bool keep_index_consistent = true, bool forwarded_request = false);
   static int remove_object(rgw::sal::Driver* driver, RGWBucketAdminOpState& op_state, const DoutPrefixProvider *dpp, optional_yield y);
-  static int info(rgw::sal::Driver* driver, const rgw::SiteConfig& site, RGWBucketAdminOpState& op_state, RGWFormatterFlusher& flusher, optional_yield y, const DoutPrefixProvider *dpp);
-  static int limit_check(rgw::sal::Driver* driver, RGWBucketAdminOpState& op_state,
+  static int info(rgw::sal::Driver* driver,
+                  const rgw::salad::owner_bucket_reader& owner_buckets,
+                  const rgw::SiteConfig& site, RGWBucketAdminOpState& op_state,
+                  RGWFormatterFlusher& flusher, optional_yield y, const DoutPrefixProvider *dpp);
+  static int limit_check(rgw::sal::Driver* driver,
+                         const rgw::salad::owner_bucket_reader& owner_buckets,
+                         RGWBucketAdminOpState& op_state,
 			 const std::list<std::string>& user_ids,
 			 RGWFormatterFlusher& flusher, optional_yield y,
                          const DoutPrefixProvider *dpp,

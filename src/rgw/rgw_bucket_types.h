@@ -20,6 +20,7 @@
 #pragma once
 
 #include <fmt/format.h>
+#include <string_view>
 
 #include "rgw_pool_types.h"
 #include "rgw_user_types.h"
@@ -55,6 +56,7 @@ struct rgw_bucket {
   rgw_bucket() { }
   // cppcheck-suppress noExplicitConstructor
   explicit rgw_bucket(const rgw_user& u, const cls_user_bucket& b);
+  rgw_bucket(std::string_view tenant_name, cls_user_bucket&& bucket);
 
   rgw_bucket(const std::string& _tenant,
 	     const std::string& _name,
@@ -164,6 +166,7 @@ struct rgw_bucket {
   static std::list<rgw_bucket> generate_test_instances();
 
   rgw_bucket& operator=(const rgw_bucket&) = default;
+  rgw_bucket& operator=(rgw_bucket&&) = default;
 
   bool operator<(const rgw_bucket& b) const {
     if (tenant < b.tenant) {

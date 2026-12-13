@@ -15,12 +15,15 @@
 
 #pragma once
 
-#include <cstdint>
 #include <string>
+#include <cstdint>
+
 #include <boost/intrusive_ptr.hpp>
+
 #include "include/rados/librados_fwd.hpp"
 #include "common/ceph_time.h"
 #include "rgw_sal_fwd.h"
+#include "driver/rados/bucket_listing.h"
 
 class DoutPrefixProvider;
 class optional_yield;
@@ -41,23 +44,13 @@ int add(const DoutPrefixProvider* dpp,
         const rgw_bucket& bucket,
         ceph::real_time creation_time);
 
-/// Remove the given bucket from the list.
+/// Remove the given bucket from the list. When its instance ID is present,
+/// leave a replacement instance with the same name untouched.
 int remove(const DoutPrefixProvider* dpp,
            optional_yield y,
            librados::Rados& rados,
            const rgw_raw_obj& obj,
            const rgw_bucket& bucket);
-
-/// Return a paginated list of buckets.
-int list(const DoutPrefixProvider* dpp,
-         optional_yield y,
-         librados::Rados& rados,
-         const rgw_raw_obj& obj,
-         const std::string& tenant,
-         const std::string& marker,
-         const std::string& end_marker,
-         uint64_t max,
-         rgw::sal::BucketList& buckets);
 
 /// Update usage stats for the given bucket.
 int write_stats(const DoutPrefixProvider* dpp,

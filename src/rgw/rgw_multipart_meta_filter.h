@@ -14,9 +14,50 @@
  */
 
 
-#pragma once
+#ifndef CEPH_RGW_MULTIPART_META_FILTER_H
+ #define CEPH_RGW_MULTIPART_META_FILTER_H
 
+#include <optional>
 #include <string>
+#include <string_view>
+
+namespace rgw::multipart {
+
+inline constexpr std::string_view metadata_suffix = ".meta";
+inline constexpr std::string_view metadata_index_prefix = "_multipart_";
+
+struct metadata_name final {
+  std::string_view key;
+  std::string_view upload_id;
+};
+
+// Preserve native splitting, including from_meta's accepted non-meta suffixes.
+inline auto parse_metadata_name(const std::string_view name) -> std::optional<metadata_name>
+{
+  const auto suffix = name.rfind('.');
+  if (std::string_view::npos == suffix) {
+    return std::nullopt;
+  }
+  const auto separator = name.rfind('.', suffix - 1);
+  if (std::string_view::npos == separator) {
+    return std::nullopt;
+  }
+  return metadata_name {
+    .key = name.substr(0, separator),
+    .upload_id = name.substr(separator + 1, suffix - separator - 1)
+  };
+}
+
+inline auto parse_metadata_index_name(std::string_view name) -> std::optional<metadata_name>
+{
+  if (!name.starts_with(metadata_index_prefix) || !name.ends_with(metadata_suffix)) {
+    return std::nullopt;
+  }
+  name.remove_prefix(metadata_index_prefix.size());
+  return parse_metadata_name(name);
+}
+
+} // namespace rgw::multipart
 
 extern const std::string MP_META_SUFFIX;
 
@@ -39,3 +80,5 @@ extern const std::string MP_META_SUFFIX;
  *         object, false otherwise
  */
 bool MultipartMetaFilter(const std::string& name, std::string& key);
+
+#endif

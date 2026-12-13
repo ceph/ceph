@@ -8,43 +8,25 @@
 
 #include "cls_timeindex_ops.h"
 
-/**
- * timeindex objclass
- */
+// Retain the public completion surface. Publication moves the decoded owners;
+// optional destinations and the original unreported decode failure stay native.
 class TimeindexListCtx : public librados::ObjectOperationCompletion {
   std::list<cls_timeindex_entry> *entries;
   std::string *marker;
   bool *truncated;
 
 public:
-  ///* ctor
-  TimeindexListCtx(
-    std::list<cls_timeindex_entry> *_entries,
-    std::string *_marker,
-    bool *_truncated)
-    : entries(_entries), marker(_marker), truncated(_truncated) {}
-
-  ///* dtor
-  ~TimeindexListCtx() {}
-
-  void handle_completion(int r, ceph::buffer::list& bl) override {
-    if (r >= 0) {
-      cls_timeindex_list_ret ret;
-      try {
-        auto iter = bl.cbegin();
-        decode(ret, iter);
-        if (entries)
-          *entries = ret.entries;
-        if (truncated)
-          *truncated = ret.truncated;
-        if (marker)
-          *marker = ret.marker;
-      } catch (ceph::buffer::error& err) {
-        // nothing we can do about it atm
-      }
-    }
-  }
+  TimeindexListCtx(std::list<cls_timeindex_entry> *entries,
+                   std::string *marker, bool *truncated)
+    : entries(entries), marker(marker), truncated(truncated) {}
+  void handle_completion(int status, ceph::buffer::list& bytes) override;
 };
+
+void cls_timeindex_add_prepare_entry(
+  cls_timeindex_entry& entry,
+  const utime_t& key_timestamp,
+  const std::string& key_ext,
+  ceph::buffer::list& bl);
 
 void cls_timeindex_add_prepare_entry(
   cls_timeindex_entry& entry,

@@ -1,14 +1,16 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
 // vim: ts=8 sw=2 sts=2 expandtab ft=cpp
 
+#include <chrono>
 #include <limits>
 #include <sstream>
-#include <chrono>
+#include <optional>
 
 #include "rgw_zone.h"
 #include "driver/rados/rgw_bucket.h"
 #include "rgw_asio_thread.h"
 #include "rgw_reshard.h"
+#include "rgw_multipart_inventory.h"
 #include "rgw_sal.h"
 #include "rgw_sal_rados.h"
 #include "rgw_perf_counters.h"
@@ -24,6 +26,10 @@
 #include "services/svc_sys_obj.h"
 #include "services/svc_tier_rados.h"
 #include "services/svc_bilog_rados.h"
+
+#include "salad/attachment/rados/rados_catalog_generation.h"
+
+namespace salad_attachment = rgw::salad::attachment;
 
 #define dout_context g_ceph_context
 #define dout_subsys ceph_subsys_rgw
@@ -160,6 +166,7 @@ class BucketReshardShard {
   deque<librados::AioCompletion *>& aio_completions;
   uint64_t max_aio_completions;
   uint64_t reshard_shard_batch_size;
+  std::optional<uint64_t> catalog_generation;
 
   int wait_next_completion() {
     librados::AioCompletion *c = aio_completions.front();
@@ -196,9 +203,12 @@ public:
   BucketReshardShard(const DoutPrefixProvider *dpp,
 		     rgw::sal::RadosStore *_store, const RGWBucketInfo& _bucket_info,
                      const rgw::bucket_index_layout_generation& index,
-                     int shard_id, deque<librados::AioCompletion *>& _completions) :
+                     int shard_id,
+                     deque<librados::AioCompletion *>& _completions,
+                     std::optional<uint64_t> catalog_generation) :
     store(_store), bucket_info(_bucket_info), shard_id(shard_id),
-    bs(store->getRados()), aio_completions(_completions)
+    bs(store->getRados()), aio_completions(_completions),
+    catalog_generation(catalog_generation)
   {
     bs.init(dpp, bucket_info, index, shard_id, null_yield);
 
@@ -239,12 +249,14 @@ public:
     }
 
     librados::ObjectWriteOperation op;
+    cls_rgw_bucket_salad_catalog_guard(op, catalog_generation);
+
     if (process_log) {
       // write the entries in bulk and update the stats. since we may have
       // already written some of these entries during the InLogrecord stage,
       // check for existing entries and decrement their stats first
       const bool check_existing = true;
-      cls_rgw_bi_put_entries(op, std::move(entries), check_existing);
+      cls_rgw_bi_put_entries(op, std::move(entries), check_existing, true);
     } else {
       for (auto& entry : entries) {
         store->getRados()->bi_put(op, bs, entry, null_yield);
@@ -290,13 +302,16 @@ public:
   BucketReshardManager(const DoutPrefixProvider *dpp,
 		       rgw::sal::RadosStore *_store,
 		       const RGWBucketInfo& bucket_info,
-                       const rgw::bucket_index_layout_generation& target)
+                       const rgw::bucket_index_layout_generation& target,
+                       std::optional<uint64_t> catalog_generation)
     : store(_store)
   {
     const uint32_t num_shards = rgw::num_shards(target.layout.normal);
     target_shards.reserve(num_shards);
     for (uint32_t i = 0; i < num_shards; ++i) {
-      target_shards.emplace_back(dpp, store, bucket_info, target, i, completions);
+      target_shards.emplace_back(
+        dpp, store, bucket_info, target, i, completions,
+        catalog_generation);
     }
   }
 
@@ -386,6 +401,7 @@ static int init_target_index(rgw::sal::RadosStore* store,
                              const rgw::bucket_index_layout_generation& index,
                              ReshardFaultInjector& fault,
                              bool& support_logrecord,
+                             rgw::multipart::metadata_index_mode multipart_mode,
                              const DoutPrefixProvider* dpp, optional_yield y)
 {
 
@@ -399,10 +415,19 @@ static int init_target_index(rgw::sal::RadosStore* store,
                       << "falling back to block reshard mode." << dendl;
     support_logrecord = false;
     ret = store->svc()->bi->init_index(dpp, y, bucket_info, index, false);
-  } else if (ret < 0) {
+  }
+  if (ret < 0) {
     ldpp_dout(dpp, 0) << "ERROR: " << __func__ << " failed to initialize "
        "target index shard objects: " << cpp_strerror(ret) << dendl;
     return ret;
+  }
+
+  if (multipart_mode != rgw::multipart::metadata_index_mode::physical) {
+    ret = rgw::multipart::require_multipart_protocol(*dpp, *store->getRados(), bucket_info, index, multipart_mode, y);
+    if (ret < 0) {
+      store->svc()->bi->clean_index(dpp, y, bucket_info, index);
+      return ret;
+    }
   }
 
   if (!bucket_info.datasync_flag_enabled()) {
@@ -429,6 +454,7 @@ static int init_target_layout(rgw::sal::RadosStore* store,
                               ReshardFaultInjector& fault,
                               const uint32_t new_num_shards,
                               bool& support_logrecord,
+                              rgw::multipart::metadata_index_mode multipart_mode,
                               const DoutPrefixProvider* dpp, optional_yield y)
 {
   auto prev = bucket_info.layout; // make a copy for cleanup
@@ -467,7 +493,8 @@ static int init_target_layout(rgw::sal::RadosStore* store,
   }
 
   // create the index shard objects
-  int ret = init_target_index(store, bucket_info, target, fault, support_logrecord, dpp, y);
+  int ret = init_target_index(store, bucket_info, target, fault, support_logrecord,
+                              multipart_mode, dpp, y);
   if (ret < 0) {
     return ret;
   }
@@ -617,12 +644,24 @@ static int revert_target_layout(rgw::sal::RadosStore* store,
   return 0;
 } // remove_target_layout
 
+static int set_source_reshard_status(rgw::sal::RadosStore* store,
+                                     const RGWBucketInfo& bucket_info,
+                                     cls_rgw_reshard_status status,
+                                     rgw::multipart::metadata_index_mode multipart_mode,
+                                     const DoutPrefixProvider *dpp, optional_yield y)
+{
+  return multipart_mode != rgw::multipart::metadata_index_mode::physical
+    ? rgw::multipart::set_multipart_resharding(*dpp, *store->getRados(), bucket_info, status, y)
+    : store->svc()->bi_rados->set_reshard_status(dpp, y, bucket_info, status);
+}
+
 static int init_reshard(rgw::sal::RadosStore* store,
                         RGWBucketInfo& bucket_info,
 			std::map<std::string, bufferlist>& bucket_attrs,
                         ReshardFaultInjector& fault,
                         const uint32_t new_num_shards,
                         bool& support_logrecord,
+                        rgw::multipart::metadata_index_mode multipart_mode,
                         const DoutPrefixProvider *dpp, optional_yield y)
 {
   if (new_num_shards == 0) {
@@ -631,7 +670,7 @@ static int init_reshard(rgw::sal::RadosStore* store,
   }
 
   int ret = init_target_layout(store, bucket_info, bucket_attrs, fault, new_num_shards,
-                               support_logrecord, dpp, y);
+                               support_logrecord, multipart_mode, dpp, y);
   if (ret < 0) {
     return ret;
   }
@@ -659,12 +698,12 @@ static int init_reshard(rgw::sal::RadosStore* store,
   if (support_logrecord) {
     if (ret = fault.check("logrecord_writes");
         ret == 0) { // no fault injected, record log with writing to the current index shards
-      ret = store->svc()->bi_rados->set_reshard_status(
-          dpp, y, bucket_info, cls_rgw_reshard_status::IN_LOGRECORD);
+      ret = set_source_reshard_status(store, bucket_info, cls_rgw_reshard_status::IN_LOGRECORD,
+                                       multipart_mode, dpp, y);
     }
   } else {
-    ret = store->svc()->bi_rados->set_reshard_status(
-        dpp, y, bucket_info, cls_rgw_reshard_status::IN_PROGRESS);
+    ret = set_source_reshard_status(store, bucket_info, cls_rgw_reshard_status::IN_PROGRESS,
+                                     multipart_mode, dpp, y);
   }
   if (ret < 0) {
     ldpp_dout(dpp, 0) << "ERROR: " << __func__ << " failed to pause "
@@ -680,6 +719,7 @@ static int change_reshard_state(rgw::sal::RadosStore* store,
                                 RGWBucketInfo& bucket_info,
                                 std::map<std::string, bufferlist>& bucket_attrs,
                                 ReshardFaultInjector& fault,
+                                rgw::multipart::metadata_index_mode multipart_mode,
                                 const DoutPrefixProvider *dpp, optional_yield y)
 {
   auto prev = bucket_info.layout; // make a copy for cleanup
@@ -743,8 +783,8 @@ static int change_reshard_state(rgw::sal::RadosStore* store,
 
   if (ret = fault.check("block_writes");
       ret == 0) { // no fault injected, block writes to the current index shards
-    ret = store->svc()->bi_rados->set_reshard_status(
-        dpp, y, bucket_info, cls_rgw_reshard_status::IN_PROGRESS);
+    ret = set_source_reshard_status(store, bucket_info, cls_rgw_reshard_status::IN_PROGRESS,
+                                     multipart_mode, dpp, y);
   }
 
   if (ret < 0) {
@@ -1206,8 +1246,10 @@ int RGWBucketReshard::reshard_process(const rgw::bucket_index_layout_generation&
 
 int RGWBucketReshard::do_reshard(const rgw::bucket_index_layout_generation& current,
                                  const rgw::bucket_index_layout_generation& target,
+                                 std::optional<uint64_t> catalog_generation,
                                  int max_op_entries, // max num to process per op
                                  bool support_logrecord,
+				 rgw::multipart::metadata_index_mode multipart_mode,
 				 bool verbose,
 				 ostream *out,
 				 Formatter *formatter,
@@ -1225,7 +1267,8 @@ int RGWBucketReshard::do_reshard(const rgw::bucket_index_layout_generation& curr
     return -EINVAL;
   }
 
-  BucketReshardManager target_shards_mgr(dpp, store, bucket_info, target);
+  BucketReshardManager target_shards_mgr(
+    dpp, store, bucket_info, target, catalog_generation);
 
   bool verbose_json_out = verbose && (formatter != nullptr) && (out != nullptr);
 
@@ -1239,7 +1282,8 @@ int RGWBucketReshard::do_reshard(const rgw::bucket_index_layout_generation& curr
       return ret;
     }
 
-    ret = change_reshard_state(store, bucket_info, bucket_attrs, fault, dpp, y);
+    ret = change_reshard_state(store, bucket_info, bucket_attrs, fault,
+                               multipart_mode, dpp, y);
     if (ret < 0) {
       return ret;
     }
@@ -1291,6 +1335,33 @@ int RGWBucketReshard::execute(int num_shards,
   // TODO: release the lock when purging the old index shards or
   // unsucessful new index shards
   auto unlock = make_scope_guard([this] { reshard_lock.unlock(); });
+
+  // Refresh under the lease before observing the source generation's barriers.
+  ret = store->getRados()->get_bucket_instance_info(
+    bucket_info.bucket, bucket_info, nullptr, &bucket_attrs, y, dpp);
+  if (ret < 0) {
+    return ret;
+  }
+
+  std::optional<uint64_t> catalog_generation;
+  // Resolve authority before publishing a target layout: an FDB-authoritative
+  // bucket must reject resharding without leaving a partial topology.
+  const auto observed_generation =
+    salad_attachment::rados_catalog_generation_for_bucket(
+      *dpp, y, *store->getRados()->get_rados_handle(), *store->svc()->zone,
+      bucket_info);
+
+  if (!observed_generation) {
+    return observed_generation.error();
+  }
+
+  catalog_generation = *observed_generation;
+
+  const auto multipart_admission =
+    rgw::multipart::check_multipart_admission(*dpp, *store->getRados(), bucket_info, y);
+  if (!multipart_admission) {
+    return multipart_admission.error();
+  }
 
   const utime_t start_time = ceph_clock_now();
   const auto current_num_shards =
@@ -1345,7 +1416,7 @@ int RGWBucketReshard::execute(int num_shards,
   bool support_logrecord = true;
   // prepare the target index and add its layout the bucket info
   ret = init_reshard(store, bucket_info, bucket_attrs, fault, num_shards,
-                     support_logrecord, dpp, y);
+                     support_logrecord, *multipart_admission, dpp, y);
   if (ret < 0) {
     perf_counter_failure_complete();
     return ret;
@@ -1355,7 +1426,8 @@ int RGWBucketReshard::execute(int num_shards,
       ret == 0) { // no fault injected, do the reshard
     ret = do_reshard(bucket_info.layout.current_index,
                      *bucket_info.layout.target_index,
-                     max_op_entries, support_logrecord,
+                     catalog_generation,
+                     max_op_entries, support_logrecord, *multipart_admission,
                      verbose, out, formatter, fault, dpp, y);
   }
 

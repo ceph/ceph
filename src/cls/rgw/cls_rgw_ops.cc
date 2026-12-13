@@ -141,6 +141,7 @@ void rgw_cls_obj_prepare_op::dump(Formatter *f) const
   f->dump_string("name", key.name);
   f->dump_string("tag", tag);
   f->dump_string("locator", locator);
+  f->dump_bool("require_catalog_reply", require_catalog_reply);
 }
 
 list<rgw_cls_obj_complete_op> rgw_cls_obj_complete_op::generate_test_instances()
@@ -179,6 +180,7 @@ void rgw_cls_obj_complete_op::dump(Formatter *f) const
   f->dump_bool("log_op", log_op);
   f->dump_int("bilog_flags", bilog_flags);
   encode_json("zones_trace", zones_trace, f);
+  f->dump_bool("catalog_reply", catalog_reply);
 }
 
 list<rgw_cls_link_olh_op> rgw_cls_link_olh_op::generate_test_instances()
@@ -215,6 +217,7 @@ void rgw_cls_link_olh_op::dump(Formatter *f) const
   encode_json("unmod_since", ut, f);
   encode_json("high_precision_time", high_precision_time, f);
   encode_json("zones_trace", zones_trace, f);
+  encode_json("catalog_reply", catalog_reply, f);
 }
 
 list<rgw_cls_refresh_instance_op> rgw_cls_refresh_instance_op::generate_test_instances()
@@ -255,6 +258,7 @@ void rgw_cls_unlink_instance_op::dump(Formatter *f) const
   encode_json("log_op", log_op, f);
   encode_json("bilog_flags", (uint32_t)bilog_flags, f);
   encode_json("zones_trace", zones_trace, f);
+  encode_json("catalog_reply", catalog_reply, f);
 }
 
 list<rgw_cls_read_olh_log_op> rgw_cls_read_olh_log_op::generate_test_instances()

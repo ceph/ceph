@@ -2,13 +2,99 @@
 // vim: ts=8 sw=2 sts=2 expandtab ft=cpp
 
 #include "driver/rados/rgw_obj_manifest.h"
+#include "driver/rados/rgw_object_layout.h"
 
-#include "rgw_bucket.h" // RGW_OBJ_NS_SHADOW and RGW_OBJ_NS_MULTIPART
+#include "rgw_bucket.h"
+
+#include <limits>
+#include <string>
+#include <charconv>
+#include <iterator>
 
 using namespace std;
 
+namespace {
+
+void append_decimal(std::string& output, const int value)
+{
+  // The buffer holds the sign and every decimal digit of an int, so this
+  // conversion cannot exhaust it:
+  char buffer[std::numeric_limits<int>::digits10 + 3];
+  const auto converted = std::to_chars(
+    std::begin(buffer), std::end(buffer), value);
+  output.append(std::begin(buffer), converted.ptr);
+}
+
+void resolve_location(
+  rgw_obj_select& selected,
+  const RGWObjManifest& manifest,
+  const int part,
+  const int stripe,
+  const std::uint64_t logical_offset,
+  const std::string_view override_prefix)
+{
+  if (0 == part && logical_offset < manifest.get_max_head_size()) {
+    selected = manifest.get_obj();
+    selected.set_placement_rule(manifest.get_head_placement_rule());
+
+    return;
+  }
+
+  rgw_obj object;
+  auto& name = object.key.name;
+
+  name = std::empty(override_prefix)
+    ? manifest.get_prefix()
+    : override_prefix;
+
+  if (0 == part) {
+    append_decimal(name, stripe);
+    object.key.ns = RGW_OBJ_NS_SHADOW;
+  }
+
+  if (0 != part) {
+    name += '.';
+    append_decimal(name, part);
+
+    if (0 != stripe) {
+      name += '_';
+      append_decimal(name, stripe);
+    }
+
+    object.key.ns = 0 == stripe
+      ? RGW_OBJ_NS_MULTIPART
+      : RGW_OBJ_NS_SHADOW;
+  }
+
+  object.bucket = std::empty(manifest.get_tail_placement().bucket.name)
+    ? manifest.get_obj().bucket
+    : manifest.get_tail_placement().bucket;
+  object.key.set_instance(manifest.get_tail_instance());
+
+  // Copy assignment reuses the selected object's strings across stripes:
+  selected = object;
+  selected.set_placement_rule(manifest.get_tail_placement().placement_rule);
+}
+
+} // namespace
+
+rgw_obj_select rgw::object_layout::location(
+  const RGWObjManifest& manifest,
+  const int part,
+  const int stripe,
+  const std::uint64_t logical_offset,
+  const std::string_view override_prefix)
+{
+  rgw_obj_select selected;
+  resolve_location(selected, manifest, part, stripe, logical_offset, override_prefix);
+
+  return selected;
+}
+
 void RGWObjManifest::obj_iterator::operator++()
 {
+  location_current = false;
+
   if (manifest->explicit_objs) {
     ++explicit_iter;
 
@@ -20,7 +106,6 @@ void RGWObjManifest::obj_iterator::operator++()
 
     update_explicit_pos();
 
-    update_location();
     return;
   }
 
@@ -46,7 +131,6 @@ void RGWObjManifest::obj_iterator::operator++()
     if (rule->part_size > 0) {
       stripe_size = std::min(stripe_size, rule->part_size);
     }
-    update_location();
     return;
   }
 
@@ -54,12 +138,8 @@ void RGWObjManifest::obj_iterator::operator++()
 
   stripe_ofs += rule->stripe_max_size;
   cur_stripe++;
-  ldpp_dout(dpp, 20) << "RGWObjManifest::operator++(): rule->part_size=" << rule->part_size << " rules.size()=" << manifest->rules.size() << dendl;
-
   if (rule->part_size > 0) {
     /* multi part, multi stripes object */
-
-    ldpp_dout(dpp, 20) << "RGWObjManifest::operator++(): stripe_ofs=" << stripe_ofs << " part_ofs=" << part_ofs << " rule->part_size=" << rule->part_size << dendl;
 
     if (stripe_ofs >= part_ofs + rule->part_size) {
       /* moved to the next part */
@@ -86,21 +166,17 @@ void RGWObjManifest::obj_iterator::operator++()
     stripe_size = std::min(rule->part_size - (stripe_ofs - part_ofs), rule->stripe_max_size);
   }
 
-  cur_override_prefix = rule->override_prefix;
-
   ofs = stripe_ofs;
   if (ofs > obj_size) {
     ofs = obj_size;
     stripe_ofs = ofs;
     stripe_size = 0;
   }
-
-  ldpp_dout(dpp, 20) << "RGWObjManifest::operator++(): result: ofs=" << ofs << " stripe_ofs=" << stripe_ofs << " part_ofs=" << part_ofs << " rule->part_size=" << rule->part_size << dendl;
-  update_location();
 }
 
 void RGWObjManifest::obj_iterator::seek(uint64_t o)
 {
+  location_current = false;
   ofs = o;
   if (manifest->explicit_objs) {
     explicit_iter = manifest->objs.upper_bound(ofs);
@@ -112,7 +188,6 @@ void RGWObjManifest::obj_iterator::seek(uint64_t o)
     } else {
       ofs = manifest->obj_size;
     }
-    update_location();
     return;
   }
 
@@ -122,9 +197,7 @@ void RGWObjManifest::obj_iterator::seek(uint64_t o)
     stripe_size = manifest->get_head_size();
     if (rule_iter != manifest->rules.end()) {
       cur_part_id = rule_iter->second.start_part_num;
-      cur_override_prefix = rule_iter->second.override_prefix;
     }
-    update_location();
     return;
   }
 
@@ -135,7 +208,6 @@ void RGWObjManifest::obj_iterator::seek(uint64_t o)
   }
 
   if (rule_iter == manifest->rules.end()) {
-    update_location();
     return;
   }
 
@@ -184,10 +256,6 @@ void RGWObjManifest::obj_iterator::seek(uint64_t o)
     uint64_t next = std::min(stripe_ofs + rule.stripe_max_size, part_ofs + rule.part_size);
     stripe_size = next - stripe_ofs;
   }
-
-  cur_override_prefix = rule.override_prefix;
-
-  update_location();
 }
 
 void RGWObjManifest::obj_iterator::update_explicit_pos()
@@ -204,7 +272,19 @@ void RGWObjManifest::obj_iterator::update_explicit_pos()
   }
 }
 
-void RGWObjManifest::obj_iterator::update_location()
+const std::string& RGWObjManifest::obj_iterator::get_cur_override_prefix() const
+{
+  if (manifest && !manifest->explicit_objs &&
+      rule_iter != manifest->rules.end()) {
+    return rule_iter->second.override_prefix;
+  }
+
+  static const std::string empty;
+
+  return empty;
+}
+
+void RGWObjManifest::obj_iterator::update_location() const
 {
   if (manifest->explicit_objs) {
     if (manifest->empty()) {
@@ -212,67 +292,12 @@ void RGWObjManifest::obj_iterator::update_location()
     } else {
       location = explicit_iter->second.loc;
     }
+
+    location_current = true;
+
     return;
   }
 
-  if (ofs < manifest->get_head_size()) {
-    location = manifest->get_obj();
-    location.set_placement_rule(manifest->get_head_placement_rule());
-    return;
-  }
-
-  manifest->get_implicit_location(cur_part_id, cur_stripe, ofs, &cur_override_prefix, &location);
+  resolve_location(location, *manifest, cur_part_id, cur_stripe, ofs, get_cur_override_prefix());
+  location_current = true;
 }
-
-void RGWObjManifest::get_implicit_location(uint64_t cur_part_id, uint64_t cur_stripe,
-                                           uint64_t ofs, const string *override_prefix, rgw_obj_select *location) const
-{
-  rgw_obj loc;
-
-  string& oid = loc.key.name;
-  string& ns = loc.key.ns;
-
-  if (!override_prefix || override_prefix->empty()) {
-    oid = prefix;
-  } else {
-    oid = *override_prefix;
-  }
-
-  if (!cur_part_id) {
-    if (ofs < max_head_size) {
-      location->set_placement_rule(head_placement_rule);
-      *location = obj;
-      return;
-    } else {
-      char buf[16];
-      snprintf(buf, sizeof(buf), "%d", (int)cur_stripe);
-      oid += buf;
-      ns = RGW_OBJ_NS_SHADOW;
-    }
-  } else {
-    char buf[32];
-    if (cur_stripe == 0) {
-      snprintf(buf, sizeof(buf), ".%d", (int)cur_part_id);
-      oid += buf;
-      ns= RGW_OBJ_NS_MULTIPART;
-    } else {
-      snprintf(buf, sizeof(buf), ".%d_%d", (int)cur_part_id, (int)cur_stripe);
-      oid += buf;
-      ns = RGW_OBJ_NS_SHADOW;
-    }
-  }
-
-  if (!tail_placement.bucket.name.empty()) {
-    loc.bucket = tail_placement.bucket;
-  } else {
-    loc.bucket = obj.bucket;
-  }
-
-  // Always overwrite instance with tail_instance
-  // to get the right shadow object location
-  loc.key.set_instance(tail_instance);
-
-  location->set_placement_rule(tail_placement.placement_rule);
-  *location = loc;
-}
-

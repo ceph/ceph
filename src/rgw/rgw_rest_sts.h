@@ -118,14 +118,7 @@ class DefaultStrategy : public rgw::auth::Strategy,
                                     boost::optional<std::multimap<std::string, std::string>> role_tags,
                                     boost::optional<std::set<std::pair<std::string, std::string>>> principal_tags,
                                     std::optional<RGWAccountInfo> account,
-                                    bool is_global_oidc) const override {
-    auto apl = rgw::auth::add_sysreq(cct, driver, s,
-      rgw::auth::WebIdentityApplier(cct, driver, role_id, role_session,
-                                    role_tenant, token, role_tags,
-                                    principal_tags, std::move(account),
-                                    is_global_oidc));
-    return aplptr_t(new decltype(apl)(std::move(apl)));
-  }
+                                    bool is_global_oidc) const override;
 
 public:
   DefaultStrategy(CephContext* const cct,

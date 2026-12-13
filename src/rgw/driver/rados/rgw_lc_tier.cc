@@ -34,7 +34,7 @@ using namespace std;
 
 int retry_on_transient_error(optional_yield y, const DoutPrefixProvider *dpp,
                   CephContext *cct, const char *op_name,
-                  std::function<int()> op)
+                  fu2::function_view<int()> op)
 {
   const int max_attempts = cct->_conf.get_val<int64_t>("rgw_cloud_tier_retry_limit");
   const int64_t initial_ms = cct->_conf.get_val<int64_t>("rgw_cloud_tier_retry_delay_ms");
@@ -122,16 +122,6 @@ struct rgw_lc_multipart_upload_info {
 };
 WRITE_CLASS_ENCODER(rgw_lc_multipart_upload_info)
 
-static inline string get_key_instance(const rgw_obj_key& key)
-{
-  // if non-current entry, add the encoded version id to the
-  // transitioned object name.
-  if (key.need_to_encode_instance()) {
-    return "-" + key.instance;
-  }
-  return "";
-}
-
 static inline string get_key_oid(const rgw_obj_key& key)
 {
   string oid = key.name;
@@ -149,21 +139,9 @@ static inline string obj_to_aws_path(const rgw_obj& obj)
 
 static inline string make_target_obj_name(const RGWLCCloudTierCtx& tier_ctx)
 {
-  string target_obj_name;
-  if (tier_ctx.target_by_bucket) {
-    // Per-bucket targeting: object key only, no source bucket prefix
-    target_obj_name = tier_ctx.obj->get_name();
-  } else {
-    // Legacy: include source bucket name as prefix
-    target_obj_name = tier_ctx.bucket_info.bucket.name + "/" +
-                      tier_ctx.obj->get_name();
-  }
-  /** Append version ID for non-current objects (existing behavior),
-   * or for current objects when retain_current_version is enabled */
-  if (!tier_ctx.o.is_current() || tier_ctx.retain_current_version) {
-    target_obj_name += get_key_instance(tier_ctx.obj->get_key());
-  }
-  return target_obj_name;
+  return rgw::cloud_tier::target_object_name(
+    tier_ctx.bucket_info.bucket, tier_ctx.obj->get_key(), tier_ctx.o.is_current(),
+    tier_ctx.target_by_bucket, tier_ctx.retain_current_version);
 }
 
 static int read_upload_status(const DoutPrefixProvider *dpp, rgw::sal::Driver *driver,
@@ -292,187 +270,6 @@ static void init_headers(map<string, bufferlist>& attrs,
   }
 }
 
-struct generic_attr {
-  const char *http_header;
-  const char *rgw_attr;
-};
-
-/*
- * mapping between http env fields and rgw object attrs
- */
-static const struct generic_attr generic_attrs[] = {
-  { "CONTENT_TYPE",             RGW_ATTR_CONTENT_TYPE },
-  { "HTTP_CONTENT_LANGUAGE",    RGW_ATTR_CONTENT_LANG },
-  { "HTTP_EXPIRES",             RGW_ATTR_EXPIRES },
-  { "HTTP_CACHE_CONTROL",       RGW_ATTR_CACHE_CONTROL },
-  { "HTTP_CONTENT_DISPOSITION", RGW_ATTR_CONTENT_DISP },
-  { "HTTP_CONTENT_ENCODING",    RGW_ATTR_CONTENT_ENC },
-  { "HTTP_X_ROBOTS_TAG",        RGW_ATTR_X_ROBOTS_TAG },
-  { "ETAG",                     RGW_ATTR_ETAG },
-};
-
-/* Restore object from remote endpoint.
- */
-int rgw_cloud_tier_restore_object(RGWLCCloudTierCtx& tier_ctx,
-                         std::map<std::string, std::string>& headers,
-                         real_time* pset_mtime, std::string& etag,
-                         uint64_t& accounted_size, rgw::sal::Attrs& attrs,
-                         std::optional<uint64_t> days,
-                         RGWZoneGroupTierS3Glacier& glacier_params,
-			 bool& in_progress,
-                         void* cb) {
-  RGWRESTConn::get_obj_params req_params;
-  std::string target_obj_name;
-  int ret = 0;
-  rgw_lc_obj_properties obj_properties(tier_ctx.o.meta.mtime, tier_ctx.o.meta.etag,
-        tier_ctx.o.versioned_epoch, tier_ctx.acl_mappings,
-        tier_ctx.target_storage_class);
-
-  rgw_bucket dest_bucket;
-  dest_bucket.name = tier_ctx.target_bucket_name;
-  target_obj_name = make_target_obj_name(tier_ctx);
-
-  rgw_obj dest_obj(dest_bucket, rgw_obj_key(target_obj_name));
-
-  ret = retry_on_transient_error(tier_ctx.y, tier_ctx.dpp, tier_ctx.cct, __func__, [&]() -> int {
-    if (!in_progress) { // first time. Send RESTORE req.
-      ret = cloud_tier_restore(tier_ctx.dpp, tier_ctx.conn, dest_obj, days, glacier_params, tier_ctx.y);
-      ldpp_dout(tier_ctx.dpp, 20) << __func__ << "Restoring object=" << target_obj_name << "returned ret = " << ret << dendl;
-      if (ret < 0 ) {
-        ldpp_dout(tier_ctx.dpp, -1) << __func__ << "ERROR: failed to restore object=" << dest_obj << "; ret = " << ret << dendl;
-        return ret;
-      }
-      in_progress = true;
-    }
-
-    // now send HEAD request and verify if restore is complete on glacier/tape endpoint
-    static constexpr int MAX_RETRIES = 2;
-    uint32_t retries = 0;
-    do {
-      ret = rgw_cloud_tier_get_object(tier_ctx, true, headers, nullptr, etag,
-                                      accounted_size, attrs, nullptr);
-      if (ret < 0) {
-        ldpp_dout(tier_ctx.dpp, 0) << __func__ << "ERROR: failed to fetch HEAD from cloud for obj=" << tier_ctx.obj << " , ret = " << ret << dendl;
-        return ret;
-      }
-      in_progress = is_restore_in_progress(tier_ctx.dpp, headers);
-    } while(retries++ < MAX_RETRIES && in_progress);
-    return 0;
-  });
-  if (ret < 0) return ret;
-
-  if (in_progress) {
-    ldpp_dout(tier_ctx.dpp, 20) << __func__ << "Restoring object=" << target_obj_name << " still in progress; returning " << dendl;
-    return 0;
-  }
-
-  ret = retry_on_transient_error(tier_ctx.y, tier_ctx.dpp, tier_ctx.cct, __func__, [&]() {
-    return rgw_cloud_tier_get_object(tier_ctx, false, headers, pset_mtime,
-                                     etag, accounted_size, attrs, cb);
-  });
-
-  ldpp_dout(tier_ctx.dpp, 20) << __func__ << "(): fetching object from cloud bucket:" << dest_bucket << ", object: " << target_obj_name << " returned ret:" << ret << dendl;
-
-  return ret;
-}
-
-/* Read object or just head from remote endpoint.
- */
-int rgw_cloud_tier_get_object(RGWLCCloudTierCtx& tier_ctx, bool head,
-                         std::map<std::string, std::string>& headers,
-                         real_time* pset_mtime, std::string& etag,
-                         uint64_t& accounted_size, rgw::sal::Attrs& attrs,
-                         void* cb) {
-  RGWRESTConn::get_obj_params req_params;
-  std::string target_obj_name;
-  int ret = 0;
-  rgw_lc_obj_properties obj_properties(tier_ctx.o.meta.mtime, tier_ctx.o.meta.etag,
-        tier_ctx.o.versioned_epoch, tier_ctx.acl_mappings,
-        tier_ctx.target_storage_class);
-  RGWRESTStreamRWRequest *in_req;
-
-  rgw_bucket dest_bucket;
-  dest_bucket.name = tier_ctx.target_bucket_name;
-  target_obj_name = make_target_obj_name(tier_ctx);
-
-  rgw_obj dest_obj(dest_bucket, rgw_obj_key(target_obj_name));
-
-  /* init input connection */
-  req_params.get_op = !head;
-  req_params.cb = (RGWHTTPStreamRWRequest::ReceiveCB *)cb;
-
-  ldpp_dout(tier_ctx.dpp, 20) << __func__ << "(): fetching object from cloud bucket:" << dest_bucket << ", object: " << target_obj_name << dendl;
-
-  static constexpr int NUM_ENPOINT_IOERROR_RETRIES = 20;
-  for (int tries = 0; tries < NUM_ENPOINT_IOERROR_RETRIES; tries++) {
-    ret = tier_ctx.conn.get_obj(tier_ctx.dpp, dest_obj, req_params, true /* send */, &in_req);
-    if (ret < 0) {
-      ldpp_dout(tier_ctx.dpp, 0) << "ERROR: " << __func__ << "(): conn.get_obj() returned ret=" << ret << dendl;
-      return ret;
-    }
-
-    /* fetch headers */
-    // accounted_size in complete_request() reads from RGWX_OBJECT_SIZE which is set
-    // only for internal ops/sync. So instead read from headers[CONTENT_LEN].
-    // Same goes for pattrs.
-    ret = tier_ctx.conn.complete_request(tier_ctx.dpp, in_req, &etag, pset_mtime, nullptr, nullptr, &headers, tier_ctx.y);
-    if (ret < 0) {
-      if (ret == -EIO && tries < NUM_ENPOINT_IOERROR_RETRIES - 1) {
-        ldpp_dout(tier_ctx.dpp, 20) << __func__  << "(): failed to fetch object from remote. retries=" << tries << dendl;
-        continue;
-      }
-      return ret;
-    }
-    break;
-  }
-
-  static map<string, string> generic_attrs_map;
-  for (const auto& http2rgw : generic_attrs) {
-    generic_attrs_map[http2rgw.http_header] = http2rgw.rgw_attr;
-  }
-
-  for (auto header: headers) {
-    const char* name = header.first.c_str();
-    const string& val = header.second;
-    bufferlist bl;
-    bl.append(val.c_str(), val.size());
-
-    const auto aiter = generic_attrs_map.find(name);
-    if (aiter != std::end(generic_attrs_map)) {
-      attrs[aiter->second] = bl;
-    } else {
-      std::string s1 = boost::algorithm::to_lower_copy(header.first);
-      std::replace(s1.begin(), s1.end(), '_', '-');
-
-      // copy versioned epoch
-      if (s1 == "x-amz-meta-rgwx-versioned-epoch") {
-        attrs[s1] = bl;
-      }
-    }
-    
-    if (header.first == "CONTENT_LENGTH") {
-      char* end = nullptr;
-      accounted_size = strtoull(val.c_str(), &end, 10);	    
-    }
-  }
-
-  /*
-   * The HTTP ETag header value is a quoted-string per RFC 7232.
-   * Strip the surrounding quotes so we do not double quote them.
-   */
-  etag = rgw_string_unquote(etag);
-
-  if (auto i = attrs.find(RGW_ATTR_ETAG); i != attrs.end()) {
-    const string unquoted = rgw_string_unquote(i->second.to_str());
-    bufferlist bl;
-    bl.append(unquoted);
-    i->second = std::move(bl);
-  }
-
-  ldpp_dout(tier_ctx.dpp, 20) << __func__ << "(): Successfully fetched object from cloud bucket:" << dest_bucket << ", object: " << target_obj_name << dendl;
-  return ret;
-}
-
 static bool is_already_tiered(const DoutPrefixProvider *dpp,
                              std::map<std::string, std::string>& headers,
                              ceph::real_time& mtime) {
@@ -499,30 +296,6 @@ static bool is_already_tiered(const DoutPrefixProvider *dpp,
     return 1;
   }
   return 0;
-}
-
-bool is_restore_in_progress(const DoutPrefixProvider *dpp,
-                            std::map<std::string, std::string>& headers) {
-  map<string, string> attrs = headers;
-
-  for (const auto& a : attrs) {
-    ldpp_dout(dpp, 20) << "GetCrf attr[" << a.first << "] = " << a.second <<dendl;
-  }
-  string s = attrs["X_AMZ_RESTORE"];
-
-  if (s.empty())
-    s = attrs["x_amz_restore"];
-
-  ldpp_dout(dpp, 0) << "is_already_tiered attrs[X_AMZ_RESTORE] = " << s <<dendl;
-
-  if (!s.empty()){
-    const char *r_str = "ongoing-request=\"true\"";
-    const char *found = std::strstr(s.c_str(), r_str);
-    if (found) {
-    	return true;
-    }
-  }
-  return false;;
 }
 
 /* Read object locally & also initialize dest rest obj based on read attrs */
@@ -1492,11 +1265,19 @@ static int cloud_tier_check_object(RGWLCCloudTierCtx& tier_ctx, bool& already_ti
   int ret;
   std::map<std::string, std::string> headers;
   std::string etag;
-  uint64_t accounted_size;
+  uint64_t accounted_size = 0;
   rgw::sal::Attrs attrs;
 
   /* Fetch Head object */
-  ret = rgw_cloud_tier_get_object(tier_ctx, true, headers, nullptr, etag, accounted_size, attrs, nullptr);
+  rgw_bucket remote_bucket;
+  remote_bucket.name = tier_ctx.target_bucket_name;
+  const rgw::cloud_tier::object_source source {
+    tier_ctx.conn, rgw_obj {remote_bucket, rgw_obj_key {make_target_obj_name(tier_ctx)}}
+  };
+  const rgw::cloud_tier::object_response response {
+    headers, nullptr, etag, accounted_size, attrs
+  };
+  ret = rgw::cloud_tier::read_object(tier_ctx.dpp, source, true, response, tier_ctx.y);
 
   if (ret < 0) {
     ldpp_dout(tier_ctx.dpp, 0) << "ERROR: failed to fetch HEAD from cloud for obj=" << tier_ctx.obj << " , ret = " << ret << dendl;

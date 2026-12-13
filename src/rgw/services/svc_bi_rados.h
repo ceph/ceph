@@ -159,7 +159,8 @@ public:
                    const std::string& prefix,
                    const std::string& delimiter,
                    uint32_t num_entries, bool list_versions,
-                   std::map<int, rgw_cls_list_ret>& results);
+                   std::map<int, rgw_cls_list_ret>& results,
+                   std::optional<uint64_t> salad_catalog_generation = std::nullopt);
 
   int handle_overwrite(const DoutPrefixProvider *dpp, const RGWBucketInfo& info,
                        const RGWBucketInfo& orig_info,

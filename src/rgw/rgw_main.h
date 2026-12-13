@@ -100,6 +100,7 @@ class AppMain {
   bool have_http_frontend{false};
   InstanceType instance_type{InstanceType::Daemon};
   ProtocolType protocol_type{ProtocolType::HTTP_S3};
+  bool owns_fdb_runtime{false};
 
   std::vector<RGWFrontend*> fes;
   std::vector<RGWFrontendConfig*> fe_configs;
@@ -177,7 +178,7 @@ public:
   void init_frontends1(InstanceType inst_type = InstanceType::Daemon,
                        ProtocolType proto_type = ProtocolType::HTTP_S3);
   void init_numa();
-  int init_storage();
+  int init_storage(bool owns_fdb_process_runtime);
   void init_perfcounters();
   void init_heap_release();
   void init_http_clients();
@@ -228,4 +229,3 @@ static inline RGWRESTMgr *rest_filter(rgw::sal::Driver*, int, RGWRESTMgr* orig)
   return orig;
 }
 #endif
-

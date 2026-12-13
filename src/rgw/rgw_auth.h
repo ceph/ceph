@@ -4,6 +4,7 @@
 #pragma once
 
 #include <functional>
+#include <memory>
 #include <optional>
 #include <ostream>
 #include <type_traits>
@@ -16,12 +17,14 @@
 #include "include/function2.hpp"
 
 #include "rgw_common.h"
+#include "salad/integration/owner_buckets.h"
 #include "rgw_web_idp.h"
 #include "rgw_keystone_scope.h"
 
 #define RGW_USER_ANON_ID "anonymous"
 
 class RGWCtl;
+class RGWRados;
 struct rgw_log_entry;
 struct req_state;
 
@@ -133,6 +136,25 @@ int load_account_and_policies(const DoutPrefixProvider* dpp,
                               const sal::Attrs& attrs,
                               std::optional<RGWAccountInfo>& account,
                               std::vector<IAM::Policy>& policies);
+
+#ifdef WITH_RADOSGW_RADOS
+int load_account_and_policies(const DoutPrefixProvider* dpp, optional_yield y,
+                              RGWRados& rados, const RGWUserInfo& info,
+                              const std::map<std::string, bufferlist>& attrs,
+                              std::optional<RGWAccountInfo>& account,
+                              std::map<std::string, bufferlist>& account_attrs,
+                              std::vector<IAM::Policy>& policies);
+#endif
+
+// The caller retains the observed user/account facts through identity use:
+std::unique_ptr<Identity> make_local_identity(
+  const RGWUserInfo& info, const std::optional<RGWAccountInfo>& account, std::string subuser);
+
+// Borrow the applied user, or the authenticated local user when no provider is present:
+const rgw_user& request_user_id(const req_state& state);
+
+// Borrow the same user's observed facts for request policy and quota preparation:
+const RGWUserInfo& request_user_info(const req_state& state);
 
 
 /* Interface for classes applying changes to request state/RADOS store
@@ -408,6 +430,9 @@ class WebIdentityApplier : public IdentityApplier {
 protected:
   CephContext* const cct;
   rgw::sal::Driver* driver;
+
+  const rgw::salad::owner_bucket_reader& owner_buckets;
+
   std::string role_id;
   std::string role_session;
   std::string role_tenant;
@@ -433,9 +458,11 @@ public:
                       boost::optional<std::multimap<std::string,std::string>> role_tags,
                       boost::optional<std::set<std::pair<std::string, std::string>>> principal_tags,
                       std::optional<RGWAccountInfo> account,
+                      const rgw::salad::owner_bucket_reader& owner_buckets,
                       bool is_global_oidc = false)
       : cct(cct),
       driver(driver),
+      owner_buckets(owner_buckets),
       role_id(role_id),
       role_session(role_session),
       role_tenant(role_tenant),

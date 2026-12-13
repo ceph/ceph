@@ -7,6 +7,7 @@
 #include <string>
 #include <iosfwd>
 #include <include/types.h>
+#include "include/function2.hpp"
 
 #include "common/async/yield_context.h"
 #include "rgw_xml.h"
@@ -20,6 +21,20 @@ namespace rgw::s3 {
 
 ACLGroupTypeEnum acl_uri_to_group(std::string_view uri);
 bool acl_group_to_uri(ACLGroupTypeEnum group, std::string& uri);
+
+// Borrowed identity lookup capabilities. Parsing does not retain these callables.
+struct acl_identity_source final {
+  fu2::function_view<int(const rgw_owner&, std::string&) const> display_name;
+  fu2::function_view<int(std::string_view, ACLOwner&) const> by_email;
+};
+
+int parse_policy(const DoutPrefixProvider* dpp,
+                 const acl_identity_source& identities, std::string_view document,
+                 RGWAccessControlPolicy& policy, std::string& err_msg);
+
+int create_policy_from_headers(const acl_identity_source& identities,
+                               const ACLOwner& owner, const RGWEnv& env,
+                               RGWAccessControlPolicy& policy);
 
 /// Construct a policy from an AccessControlPolicy xml document. Email grantees
 /// are looked up and converted to a corresponding CanonicalUser grant. All user

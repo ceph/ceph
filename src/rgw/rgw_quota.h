@@ -23,6 +23,7 @@
 #include "rgw/rgw_user_types.h"
 #include "common/async/yield_context.h"
 #include "rgw_sal_fwd.h"
+#include "salad/integration/owner_buckets.h"
 
 struct rgw_bucket;
 
@@ -38,6 +39,8 @@ public:
   virtual void update_stats(const rgw_owner& bucket_owner, rgw_bucket& bucket, int obj_delta, uint64_t added_bytes, uint64_t removed_bytes) = 0;
 
   static RGWQuotaHandler *generate_handler(rgw::sal::Driver* driver, bool quota_threads);
+  static RGWQuotaHandler *generate_handler(rgw::sal::Driver* driver, bool quota_threads,
+                                          rgw::salad::owner_bucket_reader owner_buckets);
   static void free_handler(RGWQuotaHandler *handler);
 };
 

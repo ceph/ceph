@@ -3,9 +3,12 @@
 
 #pragma once
 
-#include <string>
 #include <list>
+#include <string>
 #include <vector>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
 #include <boost/container/flat_map.hpp>
 #include "common/ceph_time.h"
 #include "common/Formatter.h"
@@ -13,6 +16,7 @@
 #include <fmt/format.h>
 
 #include "rgw/rgw_basic_types.h"
+#include "rgw/rgw_multipart_types.h"
 
 #include "include/rados/cls_traits.hpp"
 
@@ -107,7 +111,44 @@ enum RGWModifyOp {
   CLS_RGW_OP_UNLINK_INSTANCE = 6,
   CLS_RGW_OP_SYNCSTOP        = 7,
   CLS_RGW_OP_RESYNC          = 8,
+  CLS_RGW_OP_OBSERVE         = 9,
+  CLS_RGW_OP_CREATE          = 10,
+  CLS_RGW_OP_CANCEL_CREATE   = 11,
+  // RETIRE submits an existing nonzero, tagged native class-version predicate.
+  CLS_RGW_OP_RETIRE          = 12,
+  CLS_RGW_OP_CANCEL_RETIRE   = 13,
+  // Internal issuer: the observer advanced the source class version after preparation.
+  CLS_RGW_OP_PUBLISH_FENCED  = 14,
+  // INITIALIZE never creates: it asserts an existing reservation's native version.
+  CLS_RGW_OP_INITIALIZE      = 15,
+  CLS_RGW_OP_CANCEL_INITIALIZE = 16
 };
+
+constexpr bool is_multipart_creation(const int operation)
+{
+  return CLS_RGW_OP_CREATE == operation || CLS_RGW_OP_INITIALIZE == operation;
+}
+
+// These source mutations require the captured native class version and cannot recreate metadata.
+constexpr bool is_multipart_versioned_source(const int operation)
+{
+  return CLS_RGW_OP_INITIALIZE == operation || CLS_RGW_OP_RETIRE == operation;
+}
+
+constexpr RGWModifyOp complete_modify_op(const RGWModifyOp operation)
+{
+  switch (operation) {
+    default: return operation;
+    case CLS_RGW_OP_CREATE:
+    case CLS_RGW_OP_INITIALIZE:
+    case CLS_RGW_OP_PUBLISH_FENCED: return CLS_RGW_OP_ADD;
+    case CLS_RGW_OP_RETIRE: return CLS_RGW_OP_DEL;
+    case CLS_RGW_OP_OBSERVE:
+    case CLS_RGW_OP_CANCEL_CREATE:
+    case CLS_RGW_OP_CANCEL_INITIALIZE:
+    case CLS_RGW_OP_CANCEL_RETIRE: return CLS_RGW_OP_CANCEL;
+  }
+}
 
 std::string_view to_string(RGWModifyOp op);
 RGWModifyOp parse_modify_op(std::string_view name);
@@ -405,12 +446,16 @@ struct rgw_bucket_dir_entry {
   std::string tag;
   uint16_t flags;
   uint64_t versioned_epoch;
+  std::optional<::rgw::multipart::listing_descriptor> multipart;
+  // Unknown differs from the known default RADOS namespace.
+  std::optional<std::string> multipart_source_namespace;
 
   rgw_bucket_dir_entry() :
     exists(false), index_ver(0), flags(0), versioned_epoch(0) {}
 
   void encode(ceph::buffer::list &bl) const {
-    ENCODE_START(8, 3, bl);
+    ENCODE_START(multipart_source_namespace ? 10 : multipart ? 9 : 8,
+                 multipart_source_namespace ? 10 : 3, bl);
     encode(key.name, bl);
     encode(ver.epoch, bl);
     encode(exists, bl);
@@ -423,10 +468,16 @@ struct rgw_bucket_dir_entry {
     encode(key.instance, bl);
     encode(flags, bl);
     encode(versioned_epoch, bl);
+    if (multipart || multipart_source_namespace) {
+      encode(multipart, bl);
+    }
+    if (multipart_source_namespace) {
+      encode(multipart_source_namespace, bl);
+    }
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator &bl) {
-    DECODE_START_LEGACY_COMPAT_LEN(8, 3, 3, bl);
+    DECODE_START_LEGACY_COMPAT_LEN(10, 3, 3, bl);
     decode(key.name, bl);
     decode(ver.epoch, bl);
     decode(exists, bl);
@@ -453,6 +504,14 @@ struct rgw_bucket_dir_entry {
     if (struct_v >= 8) {
       decode(versioned_epoch, bl);
     }
+    multipart.reset();
+    if (struct_v >= 9) {
+      decode(multipart, bl);
+    }
+    multipart_source_namespace.reset();
+    if (struct_v >= 10) {
+      decode(multipart_source_namespace, bl);
+    }
     DECODE_FINISH(bl);
   }
 
@@ -469,10 +528,16 @@ struct rgw_bucket_dir_entry {
     return is_current() && !is_delete_marker();
   }
   bool is_valid() const {
+    // Only excludes version-marker placeholders from listings; this does not
+    // validate the entry's key, metadata, or consistency with stored object state.
     return (flags & rgw_bucket_dir_entry::FLAG_VER_MARKER) == 0;
   }
   bool is_common_prefix() const {
     return flags & rgw_bucket_dir_entry::FLAG_COMMON_PREFIX;
+  }
+
+  ceph::real_time multipart_initiated() const {
+    return multipart ? multipart->creation.initiated : meta.mtime;
   }
 
   void dump(ceph::Formatter *f) const;
@@ -481,13 +546,497 @@ struct rgw_bucket_dir_entry {
 };
 WRITE_CLASS_ENCODER(rgw_bucket_dir_entry)
 
-enum class BIIndexType : uint8_t {
-  Invalid        = 0,
-  Plain          = 1,
-  Instance       = 2,
-  OLH            = 3,
-  ReshardDeleted = 4,
+enum struct BIIndexType : uint8_t {
+  Invalid            = 0,
+  Plain              = 1,
+  Instance           = 2,
+  OLH                = 3,
+  ReshardDeleted     = 4,
+  SaladOutboxEvent   = 5,
+  SaladOutboxReceipt = 6,
+  SaladOutboxStage   = 7,
+  SaladSourceWork    = 8,
+  SaladSourceOpen    = 9,
+  SaladSourceState   = 10,
+  SaladRetention     = 11,
+  SaladCatalogGeneration = 12,
+  MultipartOrder     = 13
 };
+
+// The absence of an active generation fences this bucket-index shard:
+struct rgw_cls_salad_catalog_generation final {
+  static constexpr uint16_t schema = 1;
+
+  uint16_t schema_version = schema;
+  std::optional<uint64_t> active_generation;
+
+  bool operator==(const rgw_cls_salad_catalog_generation&) const = default;
+
+  void encode(ceph::buffer::list& bl) const {
+    ENCODE_START(1, 1, bl);
+    ceph::encode(schema_version, bl);
+    ceph::encode(active_generation, bl);
+    ENCODE_FINISH(bl);
+  }
+
+  void decode(ceph::buffer::list::const_iterator& bl) {
+    DECODE_START(1, bl);
+    ceph::decode(schema_version, bl);
+    ceph::decode(active_generation, bl);
+    DECODE_FINISH(bl);
+  }
+};
+WRITE_CLASS_ENCODER(rgw_cls_salad_catalog_generation)
+
+struct rgw_cls_salad_catalog_preparation final {
+  static constexpr uint16_t schema = 2;
+  static constexpr std::size_t maximum_source_revision_bytes = 1'024;
+
+  uint16_t schema_version = schema;
+  uint64_t transition = 0;
+  uint64_t generation = 0;
+  std::string source_revision;
+  bool current_head = false;
+
+  bool operator==(const rgw_cls_salad_catalog_preparation&) const = default;
+
+  void encode(ceph::buffer::list& bl) const {
+    ENCODE_START(2, 1, bl);
+    ceph::encode(schema_version, bl);
+    ceph::encode(transition, bl);
+    ceph::encode(generation, bl);
+    ceph::encode(source_revision, bl);
+    ceph::encode(current_head, bl);
+    ENCODE_FINISH(bl);
+  }
+
+  void decode(ceph::buffer::list::const_iterator& bl) {
+    DECODE_START(2, bl);
+    ceph::decode(schema_version, bl);
+    ceph::decode(transition, bl);
+    ceph::decode(generation, bl);
+    ceph::decode(source_revision, bl);
+
+    current_head = false;
+
+    if (2 <= struct_v) {
+      ceph::decode(current_head, bl);
+    }
+
+    if (1 == schema_version) {
+      schema_version = schema;
+      current_head = false;
+    }
+
+    DECODE_FINISH(bl);
+  }
+};
+WRITE_CLASS_ENCODER(rgw_cls_salad_catalog_preparation)
+
+enum struct rgw_cls_salad_source_work_kind : uint8_t {
+  write,
+  remove,
+  link,
+  unlink,
+  repair
+};
+
+enum struct rgw_cls_salad_source_work_state : uint8_t {
+  open,
+  awaiting_join,
+  published,
+  no_op,
+  invalidated
+};
+
+struct rgw_cls_salad_source_identity final {
+  static constexpr uint16_t schema = 1;
+  static constexpr std::size_t maximum_token_bytes = 256;
+  static constexpr std::size_t maximum_identity_bytes = 256;
+  static constexpr std::size_t maximum_object_bytes = 1'024;
+  static constexpr std::size_t maximum_locator_bytes = 1'024;
+
+  uint16_t schema_version = schema;
+
+  // This durable idempotency key must name only one logical operation:
+  std::string token;
+  std::string tenant;
+  std::string bucket_name;
+  std::string bucket_instance;
+  std::string object_name;
+  std::string object_namespace;
+  std::string object_instance;
+  std::string locator;
+  rgw_cls_salad_source_work_kind kind =
+    rgw_cls_salad_source_work_kind::write;
+
+  bool operator==(const rgw_cls_salad_source_identity&) const = default;
+
+  void encode(ceph::buffer::list& bl) const {
+    ENCODE_START(1, 1, bl);
+    ceph::encode(schema_version, bl);
+    ceph::encode(token, bl);
+    ceph::encode(tenant, bl);
+    ceph::encode(bucket_name, bl);
+    ceph::encode(bucket_instance, bl);
+    ceph::encode(object_name, bl);
+    ceph::encode(object_namespace, bl);
+    ceph::encode(object_instance, bl);
+    ceph::encode(locator, bl);
+    ceph::encode(static_cast<uint8_t>(kind), bl);
+    ENCODE_FINISH(bl);
+  }
+
+  void decode(ceph::buffer::list::const_iterator& bl) {
+    DECODE_START(1, bl);
+    ceph::decode(schema_version, bl);
+    ceph::decode(token, bl);
+    ceph::decode(tenant, bl);
+    ceph::decode(bucket_name, bl);
+    ceph::decode(bucket_instance, bl);
+    ceph::decode(object_name, bl);
+    ceph::decode(object_namespace, bl);
+    ceph::decode(object_instance, bl);
+    ceph::decode(locator, bl);
+    uint8_t value;
+    ceph::decode(value, bl);
+    kind = static_cast<rgw_cls_salad_source_work_kind>(value);
+    DECODE_FINISH(bl);
+  }
+};
+WRITE_CLASS_ENCODER(rgw_cls_salad_source_identity)
+
+struct rgw_cls_salad_source_partition final {
+  static constexpr uint16_t schema = 2;
+  static constexpr std::size_t maximum_epoch_bytes = 256;
+
+  uint16_t schema_version = schema;
+  uint64_t work_high_water = 0;
+  uint64_t event_high_water = 0;
+
+  // The generation never resets. A reason marks the current generation as
+  // invalid; the bound source epoch records the generation it has absorbed:
+  uint64_t invalidation_generation = 0;
+  std::string invalidation_reason;
+  uint64_t source_invalidation_generation = 0;
+  std::string source_epoch;
+
+  bool operator==(const rgw_cls_salad_source_partition&) const = default;
+
+  void encode(ceph::buffer::list& bl) const {
+    ENCODE_START(2, 1, bl);
+    ceph::encode(schema_version, bl);
+    ceph::encode(work_high_water, bl);
+    ceph::encode(event_high_water, bl);
+    ceph::encode(invalidation_generation, bl);
+    ceph::encode(invalidation_reason, bl);
+    ceph::encode(source_invalidation_generation, bl);
+    ceph::encode(source_epoch, bl);
+    ENCODE_FINISH(bl);
+  }
+
+  void decode(ceph::buffer::list::const_iterator& bl) {
+    DECODE_START(2, bl);
+    ceph::decode(schema_version, bl);
+    ceph::decode(work_high_water, bl);
+    ceph::decode(event_high_water, bl);
+    ceph::decode(invalidation_generation, bl);
+    ceph::decode(invalidation_reason, bl);
+    if (2 <= struct_v) {
+      ceph::decode(source_invalidation_generation, bl);
+      ceph::decode(source_epoch, bl);
+    }
+    DECODE_FINISH(bl);
+  }
+};
+WRITE_CLASS_ENCODER(rgw_cls_salad_source_partition)
+
+enum struct rgw_cls_salad_retention_state : uint8_t {
+  active,
+  released
+};
+
+struct rgw_cls_salad_retention final {
+  static constexpr uint16_t schema = 1;
+  static constexpr std::size_t maximum_capture_bytes = 800;
+
+  uint16_t schema_version = schema;
+  std::string capture;
+  uint64_t event_lower = 0;
+  rgw_cls_salad_retention_state state =
+    rgw_cls_salad_retention_state::active;
+
+  bool operator==(const rgw_cls_salad_retention&) const = default;
+
+  void encode(ceph::buffer::list& bl) const {
+    ENCODE_START(1, 1, bl);
+    ceph::encode(schema_version, bl);
+    ceph::encode(capture, bl);
+    ceph::encode(event_lower, bl);
+    ceph::encode(static_cast<uint8_t>(state), bl);
+    ENCODE_FINISH(bl);
+  }
+
+  void decode(ceph::buffer::list::const_iterator& bl) {
+    DECODE_START(1, bl);
+    ceph::decode(schema_version, bl);
+    ceph::decode(capture, bl);
+    ceph::decode(event_lower, bl);
+    uint8_t value;
+    ceph::decode(value, bl);
+    state = static_cast<rgw_cls_salad_retention_state>(value);
+    DECODE_FINISH(bl);
+  }
+};
+WRITE_CLASS_ENCODER(rgw_cls_salad_retention)
+
+struct rgw_cls_salad_retention_advance_op final {
+  static constexpr uint16_t schema = 1;
+
+  uint16_t schema_version = schema;
+  std::string capture;
+  uint64_t event_lower = 0;
+
+  void encode(ceph::buffer::list& bl) const {
+    ENCODE_START(1, 1, bl);
+    ceph::encode(schema_version, bl);
+    ceph::encode(capture, bl);
+    ceph::encode(event_lower, bl);
+    ENCODE_FINISH(bl);
+  }
+
+  void decode(ceph::buffer::list::const_iterator& bl) {
+    DECODE_START(1, bl);
+    ceph::decode(schema_version, bl);
+    ceph::decode(capture, bl);
+    ceph::decode(event_lower, bl);
+    DECODE_FINISH(bl);
+  }
+};
+WRITE_CLASS_ENCODER(rgw_cls_salad_retention_advance_op)
+
+struct rgw_cls_salad_source_work final {
+  static constexpr uint16_t schema = 1;
+  static constexpr uint32_t maximum_page_records = 128;
+  static constexpr uint32_t maximum_repair_attempts = 64;
+  static constexpr std::size_t maximum_page_bytes = 1'048'576;
+  static constexpr std::size_t maximum_invalidation_bytes = 1'024;
+
+  uint16_t schema_version = schema;
+  uint64_t position = 0;
+  rgw_cls_salad_source_identity identity;
+  rgw_cls_salad_source_work_state state =
+    rgw_cls_salad_source_work_state::open;
+
+  // This counts retry deferrals already persisted, not the final attempt:
+  uint32_t attempts = 0;
+
+  // A zero value is ready now; other values are Unix-epoch nanoseconds:
+  uint64_t retry_after = 0;
+  uint64_t event_position = 0;
+  uint64_t invalidation_generation = 0;
+  std::string invalidation_reason;
+
+  // Retain the native OLH result independently of event collection:
+  std::optional<uint64_t> olh_epoch;
+
+  bool operator==(const rgw_cls_salad_source_work&) const = default;
+
+  void encode(ceph::buffer::list& bl) const {
+    ENCODE_START(olh_epoch ? 3 : 2, 1, bl);
+    ceph::encode(schema_version, bl);
+    ceph::encode(position, bl);
+    identity.encode(bl);
+    ceph::encode(static_cast<uint8_t>(state), bl);
+    ceph::encode(attempts, bl);
+    ceph::encode(retry_after, bl);
+    ceph::encode(event_position, bl);
+    ceph::encode(invalidation_generation, bl);
+    ceph::encode(invalidation_reason, bl);
+    if (olh_epoch) {
+      ceph::encode(*olh_epoch, bl);
+    }
+    ENCODE_FINISH(bl);
+  }
+
+  void decode(ceph::buffer::list::const_iterator& bl) {
+    DECODE_START(3, bl);
+    ceph::decode(schema_version, bl);
+    ceph::decode(position, bl);
+    identity.decode(bl);
+    uint8_t value;
+    ceph::decode(value, bl);
+    state = static_cast<rgw_cls_salad_source_work_state>(value);
+    ceph::decode(attempts, bl);
+    ceph::decode(retry_after, bl);
+    ceph::decode(event_position, bl);
+    if (2 <= struct_v) {
+      ceph::decode(invalidation_generation, bl);
+    }
+    ceph::decode(invalidation_reason, bl);
+    olh_epoch.reset();
+    if (3 <= struct_v) {
+      ceph::decode(olh_epoch.emplace(), bl);
+    }
+    DECODE_FINISH(bl);
+  }
+};
+WRITE_CLASS_ENCODER(rgw_cls_salad_source_work)
+
+enum struct rgw_cls_salad_current_action : uint8_t {
+  unchanged,
+  set,
+  clear
+};
+
+enum struct rgw_cls_salad_source_exact_action : uint8_t {
+  upsert,
+  remove
+};
+
+struct rgw_cls_salad_source_exact_change final {
+  cls_rgw_obj_key key;
+  rgw_bucket_entry_ver head_version;
+  std::string locator;
+  bool exists = false;
+  rgw_bucket_dir_entry_meta meta;
+  uint16_t flags = 0;
+  uint64_t versioned_epoch = 0;
+  rgw_cls_salad_source_exact_action action =
+    rgw_cls_salad_source_exact_action::upsert;
+
+  void encode(ceph::buffer::list& bl) const {
+    ENCODE_START(1, 1, bl);
+    key.encode(bl);
+    head_version.encode(bl);
+    ceph::encode(locator, bl);
+    ceph::encode(exists, bl);
+    meta.encode(bl);
+    ceph::encode(flags, bl);
+    ceph::encode(versioned_epoch, bl);
+    ceph::encode(static_cast<uint8_t>(action), bl);
+    ENCODE_FINISH(bl);
+  }
+
+  void decode(ceph::buffer::list::const_iterator& bl) {
+    DECODE_START(1, bl);
+    key.decode(bl);
+    head_version.decode(bl);
+    ceph::decode(locator, bl);
+    ceph::decode(exists, bl);
+    meta.decode(bl);
+    ceph::decode(flags, bl);
+    ceph::decode(versioned_epoch, bl);
+    uint8_t value;
+    ceph::decode(value, bl);
+    action = static_cast<rgw_cls_salad_source_exact_action>(value);
+    DECODE_FINISH(bl);
+  }
+};
+WRITE_CLASS_ENCODER(rgw_cls_salad_source_exact_change)
+
+struct rgw_cls_salad_outbox_entry final {
+  static constexpr uint16_t schema = 1;
+  static constexpr std::size_t maximum_token_bytes =
+    rgw_cls_salad_source_identity::maximum_token_bytes;
+  static constexpr std::size_t maximum_mutation_bytes = 6'500'000;
+  static constexpr std::size_t maximum_page_bytes = 7'000'000;
+  static constexpr uint32_t maximum_page_records = 1'000;
+  static constexpr std::size_t maximum_cursor_bytes = 4'096;
+  static constexpr std::size_t maximum_exact_changes = 4;
+
+  uint16_t schema_version = schema;
+  rgw_cls_salad_source_identity source;
+  ceph::buffer::list mutations;
+  std::vector<rgw_cls_salad_source_exact_change> exact_changes;
+  rgw_cls_salad_current_action current_action =
+    rgw_cls_salad_current_action::unchanged;
+  std::string current_instance;
+  bool current_delete_marker = false;
+  uint64_t current_epoch = 0;
+  bool resolve_exact_epoch = false;
+  uint64_t exact_epoch = 0;
+  bool apply_mutations = true;
+  bool defer_until_link = false;
+  std::string invalidation_reason;
+
+  void encode(ceph::buffer::list& bl) const {
+    ENCODE_START(3, 1, bl);
+    ceph::encode(schema_version, bl);
+    source.encode(bl);
+    ceph::encode(mutations, bl);
+    ceph::encode(static_cast<uint8_t>(current_action), bl);
+    ceph::encode(current_instance, bl);
+    ceph::encode(current_delete_marker, bl);
+    ceph::encode(current_epoch, bl);
+    ceph::encode(resolve_exact_epoch, bl);
+    ceph::encode(exact_epoch, bl);
+    ceph::encode(apply_mutations, bl);
+    ceph::encode(defer_until_link, bl);
+    ceph::encode(exact_changes, bl);
+    ceph::encode(invalidation_reason, bl);
+    ENCODE_FINISH(bl);
+  }
+
+  void decode(ceph::buffer::list::const_iterator& bl) {
+    DECODE_START(3, bl);
+    ceph::decode(schema_version, bl);
+    if (3 <= struct_v) {
+      source.decode(bl);
+    }
+    if (struct_v < 3) {
+      ceph::decode(source.token, bl);
+      ceph::decode(source.tenant, bl);
+      ceph::decode(source.bucket_name, bl);
+      ceph::decode(source.bucket_instance, bl);
+      ceph::decode(source.object_name, bl);
+      ceph::decode(source.object_namespace, bl);
+    }
+    ceph::decode(mutations, bl);
+    uint8_t action;
+    ceph::decode(action, bl);
+    current_action = static_cast<rgw_cls_salad_current_action>(action);
+    ceph::decode(current_instance, bl);
+    ceph::decode(current_delete_marker, bl);
+    ceph::decode(current_epoch, bl);
+    ceph::decode(resolve_exact_epoch, bl);
+    ceph::decode(exact_epoch, bl);
+    ceph::decode(apply_mutations, bl);
+    if (2 <= struct_v) {
+      ceph::decode(defer_until_link, bl);
+    } else {
+      defer_until_link = false;
+    }
+    exact_changes.clear();
+    invalidation_reason.clear();
+    if (3 <= struct_v) {
+      ceph::decode(exact_changes, bl);
+      ceph::decode(invalidation_reason, bl);
+    }
+    DECODE_FINISH(bl);
+  }
+};
+WRITE_CLASS_ENCODER(rgw_cls_salad_outbox_entry)
+
+struct rgw_cls_salad_outbox_record final {
+  std::string marker;
+  rgw_cls_salad_outbox_entry event;
+
+  void encode(ceph::buffer::list& bl) const {
+    ENCODE_START(1, 1, bl);
+    ceph::encode(marker, bl);
+    event.encode(bl);
+    ENCODE_FINISH(bl);
+  }
+
+  void decode(ceph::buffer::list::const_iterator& bl) {
+    DECODE_START(1, bl);
+    ceph::decode(marker, bl);
+    event.decode(bl);
+    DECODE_FINISH(bl);
+  }
+};
+WRITE_CLASS_ENCODER(rgw_cls_salad_outbox_record)
 
 struct rgw_bucket_category_stats;
 
@@ -857,12 +1406,13 @@ struct rgw_bucket_dir_header {
   cls_rgw_bucket_instance_entry new_instance;
   bool syncstopped;
   uint32_t reshardlog_entries;
+  bool multipart_ordered = false;
 
   rgw_bucket_dir_header() : tag_timeout(0), ver(0), master_ver(0), syncstopped(false),
                             reshardlog_entries(0) {}
 
   void encode(ceph::buffer::list &bl) const {
-    ENCODE_START(8, 2, bl);
+    ENCODE_START(multipart_ordered ? 9 : 8, multipart_ordered ? 9 : 2, bl);
     encode(stats, bl);
     encode(tag_timeout, bl);
     encode(ver, bl);
@@ -871,10 +1421,13 @@ struct rgw_bucket_dir_header {
     encode(new_instance, bl);
     encode(syncstopped,bl);
     encode(reshardlog_entries, bl);
+    if (multipart_ordered) {
+      encode(multipart_ordered, bl);
+    }
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator &bl) {
-    DECODE_START_LEGACY_COMPAT_LEN(8, 2, 2, bl);
+    DECODE_START_LEGACY_COMPAT_LEN(9, 2, 2, bl);
     decode(stats, bl);
     if (struct_v > 2) {
       decode(tag_timeout, bl);
@@ -902,6 +1455,15 @@ struct rgw_bucket_dir_header {
       decode(reshardlog_entries, bl);
     } else {
       reshardlog_entries = 0;
+    }
+    multipart_ordered = false;
+    if (struct_v >= 9) {
+      uint8_t flag;
+      decode(flag, bl);
+      if (flag != 1) {
+        throw ceph::buffer::malformed_input {"invalid ordered multipart header"};
+      }
+      multipart_ordered = true;
     }
     DECODE_FINISH(bl);
   }

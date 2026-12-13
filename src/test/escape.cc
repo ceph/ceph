@@ -30,11 +30,21 @@ static std::string escape_xml_stream(const char *str)
   return ss.str();
 }
 
+static std::string append_xml_escape(const std::string_view input)
+{
+  std::string output;
+  append_xml_escaped(output, input);
+
+  return output;
+}
+
 TEST(EscapeXml, PassThrough) {
   ASSERT_EQ(escape_xml_attrs("simplicity itself"), "simplicity itself");
   ASSERT_EQ(escape_xml_stream("simplicity itself"), "simplicity itself");
+  ASSERT_EQ(append_xml_escape("simplicity itself"), "simplicity itself");
   ASSERT_EQ(escape_xml_attrs(""), "");
   ASSERT_EQ(escape_xml_stream(""), "");
+  ASSERT_EQ(append_xml_escape(""), "");
   ASSERT_EQ(escape_xml_attrs("simple examples please!"), "simple examples please!");
   ASSERT_EQ(escape_xml_stream("simple examples please!"), "simple examples please!");
 }
@@ -48,6 +58,8 @@ TEST(EscapeXml, EntityRefs1) {
 	    "Some &apos;single&apos; &quot;quotes&quot; here");
   ASSERT_EQ(escape_xml_stream("Some 'single' \"quotes\" here"),
 	    "Some &apos;single&apos; &quot;quotes&quot; here");
+  ASSERT_EQ(append_xml_escape("Some 'single' \"quotes\" here"),
+	    "Some &apos;single&apos; &quot;quotes&quot; here");
 }
 
 TEST(EscapeXml, ControlChars) {
@@ -56,6 +68,8 @@ TEST(EscapeXml, ControlChars) {
 
   ASSERT_EQ(escape_xml_attrs("abc\x7f"), "abc&#x7f;");
   ASSERT_EQ(escape_xml_stream("abc\x7f"), "abc&#x7f;");
+  ASSERT_EQ(append_xml_escape(std::string_view {"\0\x01\x7f", 3}),
+            "&#x00;&#x01;&#x7f;");
 }
 
 TEST(EscapeXml, Utf8) {

@@ -104,6 +104,7 @@ struct rgw_pool {
   }
 
   rgw_pool& operator=(const rgw_pool&) = default;
+  rgw_pool& operator=(rgw_pool&&) = default;
 
   bool operator==(const rgw_pool& p) const {
     return (compare(p) == 0);
@@ -145,6 +146,7 @@ struct rgw_data_placement_target {
 
   rgw_data_placement_target&
   operator=(const rgw_data_placement_target&) = default;
+  rgw_data_placement_target& operator=(rgw_data_placement_target&&) = default;
 
   const rgw_pool& get_data_extra_pool() const {
     if (data_extra_pool.empty()) {

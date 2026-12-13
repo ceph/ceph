@@ -25,6 +25,7 @@
 class RGWSI_Zone;
 class RGWSI_SysObj;
 class RGWSI_SysObj_Cache;
+class RGWSI_BucketIndex_RADOS;
 class RGWSI_MDLog;
 class RGWSI_SyncModules;
 
@@ -36,7 +37,6 @@ class RGWChainedCacheImpl;
 class RGWSI_Bucket_SObj : public RGWSI_Bucket
 {
   const std::string& instance_oid_prefix() const;
-  std::string instance_meta_key_to_oid(const std::string& metadata_key) const;
   virtual const rgw_pool& get_entrypoint_pool() const;
   const rgw_pool& get_instance_pool() const;
   virtual int complete_entry(const DoutPrefixProvider* dpp, optional_yield y,
@@ -71,7 +71,7 @@ class RGWSI_Bucket_SObj : public RGWSI_Bucket
 public:
   struct Svc {
     RGWSI_Bucket_SObj *bucket{nullptr};
-    RGWSI_BucketIndex *bi{nullptr};
+    RGWSI_BucketIndex_RADOS *bi{nullptr};
     RGWSI_Zone *zone{nullptr};
     RGWSI_SysObj *sysobj{nullptr};
     RGWSI_SysObj_Cache *cache{nullptr};
@@ -84,10 +84,12 @@ public:
   ~RGWSI_Bucket_SObj() override;
 
   std::string instance_oid_to_meta_key(const std::string& oid) const;
+  rgw_raw_obj entrypoint_object(const std::string& metadata_key) const;
+  rgw_raw_obj instance_object(const std::string& metadata_key) const;
   void init(RGWSI_Zone *_zone_svc,
             RGWSI_SysObj *_sysobj_svc,
 	    RGWSI_SysObj_Cache *_cache_svc,
-            RGWSI_BucketIndex *_bi,
+            RGWSI_BucketIndex_RADOS *_bi,
             RGWSI_MDLog *mdlog_svc,
 	    RGWSI_SyncModules *_sync_modules_svc,
 	    RGWSI_Bucket_Sync *_bucket_sync_svc);
@@ -177,4 +179,3 @@ public:
   RGWSI_VectorBucket_SObj(CephContext *cct) : RGWSI_Bucket_SObj(cct) {}
   ~RGWSI_VectorBucket_SObj() override = default;
 };
-

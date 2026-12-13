@@ -8,6 +8,8 @@
 #include <list>
 #include <memory>
 #include <grp.h>
+#include <mutex>
+#include <optional>
 
 #include <boost/asio/bind_executor.hpp>
 #include <boost/asio/bind_cancellation_slot.hpp>
@@ -29,6 +31,7 @@
 #include "common/async/shared_mutex.h"
 #include "common/errno.h"
 #include "common/strtol.h"
+#include "include/random.h"
 
 #include "rgw_asio_client.h"
 #include "rgw_asio_frontend.h"
@@ -251,7 +254,7 @@ std::ostream& operator<<(std::ostream& out, const log_apache_time& a) {
 using SharedMutex = ceph::async::SharedMutex<boost::asio::any_io_executor>;
 
 template <typename Stream>
-void handle_connection(boost::asio::io_context& context,
+void handle_connection(CephContext *const cct, boost::asio::io_context& context,
                        RGWProcessEnv& env, Stream& stream,
                        timeout_timer& timeout, size_t header_limit,
                        parse_buffer& buffer, bool is_ssl,
@@ -264,8 +267,6 @@ void handle_connection(boost::asio::io_context& context,
   // don't impose a limit on the body, since we read it in pieces
   static constexpr size_t body_limit = std::numeric_limits<size_t>::max();
 
-  auto cct = env.driver->ctx();
-
   // read messages from the stream until eof
   for (;;) {
     // configure the parser
@@ -274,7 +275,7 @@ void handle_connection(boost::asio::io_context& context,
     parser.body_limit(body_limit);
     timeout.start();
     // parse the header
-    http::async_read_header(stream, buffer, parser, yield[ec]);
+    const auto header_bytes = http::async_read_header(stream, buffer, parser, yield[ec]);
     timeout.cancel();
     if (ec == boost::asio::error::connection_reset ||
         ec == boost::asio::error::bad_descriptor ||
@@ -313,7 +314,8 @@ void handle_connection(boost::asio::io_context& context,
       }
 
       // process the request
-      RGWRequest req{env.driver->get_new_req_id()};
+      RGWRequest req {env.native_requests
+        ? ceph::util::generate_random_number<uint64_t>() : env.driver->get_new_req_id()};
 
       auto& socket = stream.lowest_layer();
       const auto& remote_endpoint = socket.remote_endpoint(ec);
@@ -340,6 +342,10 @@ void handle_connection(boost::asio::io_context& context,
                                   rgw::io::add_conlen_controlling(
                                     &real_client))));
       RGWRestfulIO client(cct, &real_client_io);
+      if (header_bytes <= header_limit) {
+        client.get_env().set("RGW_REQUEST_TARGET_LIMIT",
+          std::to_string(header_limit - header_bytes + message.target().size()));
+      }
       // getting ssl_cipher and tls_version
       if(is_ssl) {
         ceph_assert(typeid(Stream) == typeid(boost::asio::ssl::stream<tcp::socket&>));
@@ -1224,7 +1230,7 @@ void AsioFrontend::on_accept(Listener& l, tcp::socket stream)
           return;
         }
         conn->buffer.consume(bytes);
-        handle_connection(context, env, stream, timeout, header_limit,
+        handle_connection(ctx(), context, env, stream, timeout, header_limit,
                           conn->buffer, true, pause_mutex, scheduler.get(),
                           uri_prefix, ec, yield);
 
@@ -1247,7 +1253,7 @@ void AsioFrontend::on_accept(Listener& l, tcp::socket stream)
         auto c = connections.add(*conn);
         auto timeout = timeout_timer{yield.get_executor(), request_timeout, conn};
         boost::system::error_code ec;
-        handle_connection(context, env, conn->socket, timeout, header_limit,
+        handle_connection(ctx(), context, env, conn->socket, timeout, header_limit,
                           conn->buffer, false, pause_mutex, scheduler.get(),
                           uri_prefix, ec, yield);
         conn->socket.shutdown(tcp::socket::shutdown_both, ec);

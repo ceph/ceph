@@ -6,6 +6,7 @@
 
 #include <errno.h>
 #include <array>
+#include <optional>
 #include <string.h>
 #include <string_view>
 
@@ -193,6 +194,7 @@ class RGWSelectObj_ObjStore_S3 : public RGWGetObj_ObjStore_S3
 private:
   s3selectEngine::s3select s3select_syntax;
   std::string m_s3select_query;
+  std::optional<int> params_result;
   std::string m_s3select_input;
   std::string m_s3select_output;
   s3selectEngine::csv_object m_s3_csv_object;
@@ -230,8 +232,6 @@ private:
 #ifdef _ARROW_EXIST
   s3selectEngine::rgw_s3select_api m_rgw_api;
 #endif
-  //a request for range may satisfy by several calls to send_response_date;
-  size_t m_request_range;
   std::string requested_buffer;
   std::string range_req_str;
   std::function<int(std::string&)> fp_result_header_format;
@@ -262,6 +262,8 @@ public:
   virtual void execute(optional_yield) override;
 
 private:
+
+  int parse_params(optional_yield y);
 
   int csv_processing(bufferlist& bl, off_t ofs, off_t len);
 

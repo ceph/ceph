@@ -34,11 +34,33 @@ struct rgw_cls_obj_prepare_op
   bool log_op{false}; // i'm useless, but i'm here for compatibility
   uint16_t bilog_flags{0}; // i'm useless, but i'm here for compatibility
   rgw_zone_set zones_trace; // i'm useless, but i'm here for compatibility
+  std::optional<rgw_cls_salad_source_identity> salad_source;
+  std::optional<::rgw::multipart::listing_descriptor> multipart;
+  int64_t source_pool = -1;
+  std::string source_namespace;
+  bool require_catalog_reply = false;
 
   rgw_cls_obj_prepare_op() : op(CLS_RGW_OP_UNKNOWN) {}
 
   void encode(ceph::buffer::list &bl) const {
-    ENCODE_START(7, 5, bl);
+    // A server that ignores prepare-time discovery must reject this request:
+    const bool observer = CLS_RGW_OP_OBSERVE == op;
+    const bool creation = CLS_RGW_OP_CREATE == op;
+    const bool retirement = CLS_RGW_OP_RETIRE == op;
+    const bool initialization = CLS_RGW_OP_INITIALIZE == op;
+    const bool scoped_retirement = retirement && 0 <= source_pool;
+    const bool scoped_observer = observer && 0 <= source_pool;
+    const bool olh_intent = require_catalog_reply &&
+      (CLS_RGW_OP_LINK_OLH == op || CLS_RGW_OP_LINK_OLH_DM == op ||
+       CLS_RGW_OP_UNLINK_INSTANCE == op);
+    const auto version = olh_intent ? 17 : require_catalog_reply ? 16 : scoped_observer ? 15 :
+        scoped_retirement ? 14 : initialization ? 13 :
+      retirement ? 12 : creation ? 11 : observer ? 10 :
+      multipart ? 9 : salad_source ? 8 : 7;
+    const auto compatibility = olh_intent ? 17 : require_catalog_reply ? 16 : scoped_observer ? 15 :
+        scoped_retirement ? 14 : initialization ? 13 :
+      retirement ? 12 : creation ? 11 : observer ? 10 : multipart ? 9 : 5;
+    ENCODE_START(version, compatibility, bl);
     uint8_t c = (uint8_t)op;
     encode(c, bl);
     encode(tag, bl);
@@ -47,10 +69,20 @@ struct rgw_cls_obj_prepare_op
     encode(key, bl);
     encode(bilog_flags, bl);
     encode(zones_trace, bl);
+    if (version >= 8) {
+      encode(salad_source, bl);
+    }
+    if (version >= 9) {
+      encode(multipart, bl);
+    }
+    if (version >= 13) {
+      encode(source_pool, bl);
+      encode(source_namespace, bl);
+    }
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator &bl) {
-    DECODE_START_LEGACY_COMPAT_LEN(7, 3, 3, bl);
+    DECODE_START_LEGACY_COMPAT_LEN(17, 3, 3, bl);
     uint8_t c;
     decode(c, bl);
     op = (RGWModifyOp)c;
@@ -73,6 +105,21 @@ struct rgw_cls_obj_prepare_op
     if (struct_v >= 7) {
       decode(zones_trace, bl);
     }
+    salad_source.reset();
+    if (struct_v >= 8) {
+      decode(salad_source, bl);
+    }
+    multipart.reset();
+    if (struct_v >= 9) {
+      decode(multipart, bl);
+    }
+    source_pool = -1;
+    source_namespace.clear();
+    if (struct_v >= 13) {
+      decode(source_pool, bl);
+      decode(source_namespace, bl);
+    }
+    require_catalog_reply = struct_v >= 16;
     DECODE_FINISH(bl);
   }
   void dump(ceph::Formatter *f) const;
@@ -99,11 +146,23 @@ struct rgw_cls_obj_complete_op : cls_rgw_bi_log_related_op
   rgw_bucket_entry_ver ver;
   rgw_bucket_dir_entry_meta meta;
   std::list<cls_rgw_obj_key> remove_objs;
+  std::optional<rgw_cls_salad_outbox_entry> salad_outbox;
+  std::optional<::rgw::multipart::listing_descriptor> multipart;
+  std::string creation_tag;
+  bool source_fenced = false;
+  std::optional<std::string> source_namespace;
+  bool catalog_reply = false;
 
   rgw_cls_obj_complete_op() { op = CLS_RGW_OP_ADD; }
 
   void encode(ceph::buffer::list &bl) const {
-    ENCODE_START(9, 7, bl);
+    const auto version = catalog_reply ? 15 : source_namespace ? 14 :
+        source_fenced ? 13 : !creation_tag.empty() ? 12 :
+        multipart ? 11 : salad_outbox ? 10 : 9;
+    const auto compatibility = catalog_reply ? 15 : source_namespace ? 14 :
+        source_fenced ? 13 : !creation_tag.empty() ? 12 :
+        multipart ? 11 : 7;
+    ENCODE_START(version, compatibility, bl);
     uint8_t c = (uint8_t)op;
     encode(c, bl);
     encode(ver.epoch, bl);
@@ -116,10 +175,28 @@ struct rgw_cls_obj_complete_op : cls_rgw_bi_log_related_op
     encode(key, bl);
     encode(bilog_flags, bl);
     encode(zones_trace, bl);
+    if (version >= 10) {
+      encode(salad_outbox, bl);
+    }
+    if (version >= 11) {
+      encode(multipart, bl);
+    }
+    if (version >= 12) {
+      encode(creation_tag, bl);
+    }
+    if (version >= 13) {
+      encode(source_fenced, bl);
+    }
+    if (version >= 14) {
+      encode(source_namespace, bl);
+    }
+    if (version >= 15) {
+      encode(catalog_reply, bl);
+    }
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator &bl) {
-    DECODE_START_LEGACY_COMPAT_LEN(9, 3, 3, bl);
+    DECODE_START_LEGACY_COMPAT_LEN(15, 3, 3, bl);
     uint8_t c;
     decode(c, bl);
     op = (RGWModifyOp)c;
@@ -162,12 +239,79 @@ struct rgw_cls_obj_complete_op : cls_rgw_bi_log_related_op
     if (struct_v >= 9) {
       decode(zones_trace, bl);
     }
+    if (struct_v >= 10) {
+      decode(salad_outbox, bl);
+    } else {
+      salad_outbox.reset();
+    }
+    multipart.reset();
+    if (struct_v >= 11) {
+      decode(multipart, bl);
+    }
+    creation_tag.clear();
+    if (struct_v >= 12) {
+      decode(creation_tag, bl);
+    }
+    source_fenced = false;
+    if (struct_v >= 13) {
+      decode(source_fenced, bl);
+    }
+    source_namespace.reset();
+    if (struct_v >= 14) {
+      decode(source_namespace, bl);
+    }
+    catalog_reply = false;
+    if (struct_v >= 15) {
+      decode(catalog_reply, bl);
+    }
     DECODE_FINISH(bl);
   }
   void dump(ceph::Formatter *f) const;
   static std::list<rgw_cls_obj_complete_op> generate_test_instances();
 };
 WRITE_CLASS_ENCODER(rgw_cls_obj_complete_op)
+
+// Returned only for descriptor-bearing completion, after the index mutation.
+struct rgw_cls_multipart_complete_ret
+{
+  rgw_bucket_entry_ver ver;
+  bool published = false;
+  bool exists = false;
+  bool pending = false;
+
+  void encode(ceph::buffer::list& bl) const
+  {
+    ENCODE_START(1, 1, bl);
+    encode(ver, bl);
+    encode(published, bl);
+    encode(exists, bl);
+    encode(pending, bl);
+    ENCODE_FINISH(bl);
+  }
+
+  void decode(ceph::buffer::list::const_iterator& bl)
+  {
+    DECODE_START(1, bl);
+    decode(ver, bl);
+    decode(published, bl);
+    decode(exists, bl);
+    decode(pending, bl);
+    if (0 > ver.pool || 0 == ver.epoch || (published && !exists)) {
+      throw ceph::buffer::malformed_input("invalid multipart completion acknowledgement");
+    }
+    DECODE_FINISH(bl);
+  }
+
+};
+WRITE_CLASS_ENCODER(rgw_cls_multipart_complete_ret)
+
+struct rgw_cls_multipart_publication final
+{
+  const ::rgw::multipart::listing_descriptor& descriptor;
+  ceph::buffer::list& reply;
+  std::string_view creation_tag {};
+  std::optional<std::string_view> source_namespace;
+};
 
 struct rgw_cls_link_olh_op : cls_rgw_bi_log_related_op {
   std::string olh_tag;
@@ -176,11 +320,14 @@ struct rgw_cls_link_olh_op : cls_rgw_bi_log_related_op {
   uint64_t olh_epoch{0};
   ceph::real_time unmod_since; /* only create delete marker if newer than this */
   bool high_precision_time{false};
+  std::optional<rgw_cls_salad_outbox_entry> salad_outbox;
+
+  bool catalog_reply = false;
 
   rgw_cls_link_olh_op() {}
 
   void encode(ceph::buffer::list& bl) const {
-    ENCODE_START(5, 1, bl);
+    ENCODE_START(catalog_reply ? 7 : salad_outbox ? 6 : 5, catalog_reply ? 7 : 1, bl);
     encode(key, bl);
     encode(olh_tag, bl);
     encode(delete_marker, bl);
@@ -194,11 +341,14 @@ struct rgw_cls_link_olh_op : cls_rgw_bi_log_related_op {
     encode(unmod_since, bl);
     encode(high_precision_time, bl);
     encode(zones_trace, bl);
+    if (catalog_reply || salad_outbox) {
+      encode(salad_outbox, bl);
+    }
     ENCODE_FINISH(bl);
   }
 
   void decode(ceph::buffer::list::const_iterator& bl) {
-    DECODE_START(5, bl);
+    DECODE_START(7, bl);
     decode(key, bl);
     decode(olh_tag, bl);
     decode(delete_marker, bl);
@@ -223,6 +373,12 @@ struct rgw_cls_link_olh_op : cls_rgw_bi_log_related_op {
     if (struct_v >= 5) {
       decode(zones_trace, bl);
     }
+    if (struct_v >= 6) {
+      decode(salad_outbox, bl);
+    } else {
+      salad_outbox.reset();
+    }
+    catalog_reply = 7 <= struct_v;
     DECODE_FINISH(bl);
   }
 
@@ -263,11 +419,14 @@ struct rgw_cls_unlink_instance_op : cls_rgw_bi_log_related_op {
   // writers carrying the old tag get refused instead of overwriting the new state. A concrete example of failures
   // tied to OLH attributes shows how wrong attributes/tags cause bad GET behavior, which is why the guard exists.
   std::string olh_tag;
+  std::optional<rgw_cls_salad_outbox_entry> salad_outbox;
+
+  bool catalog_reply = false;
 
   rgw_cls_unlink_instance_op() { op = CLS_RGW_OP_UNLINK_INSTANCE; }
 
   void encode(ceph::buffer::list& bl) const {
-    ENCODE_START(3, 1, bl);
+    ENCODE_START(catalog_reply ? 5 : salad_outbox ? 4 : 3, catalog_reply ? 5 : 1, bl);
     encode(key, bl);
     encode(op_tag, bl);
     encode(olh_epoch, bl);
@@ -275,11 +434,14 @@ struct rgw_cls_unlink_instance_op : cls_rgw_bi_log_related_op {
     encode(bilog_flags, bl);
     encode(olh_tag, bl);
     encode(zones_trace, bl);
+    if (catalog_reply || salad_outbox) {
+      encode(salad_outbox, bl);
+    }
     ENCODE_FINISH(bl);
   }
 
   void decode(ceph::buffer::list::const_iterator& bl) {
-    DECODE_START(3, bl);
+    DECODE_START(5, bl);
     decode(key, bl);
     decode(op_tag, bl);
     decode(olh_epoch, bl);
@@ -291,6 +453,12 @@ struct rgw_cls_unlink_instance_op : cls_rgw_bi_log_related_op {
     if (struct_v >= 3) {
       decode(zones_trace, bl);
     }
+    if (struct_v >= 4) {
+      decode(salad_outbox, bl);
+    } else {
+      salad_outbox.reset();
+    }
+    catalog_reply = 5 <= struct_v;
     DECODE_FINISH(bl);
   }
 
@@ -298,6 +466,362 @@ struct rgw_cls_unlink_instance_op : cls_rgw_bi_log_related_op {
   void dump(ceph::Formatter *f) const;
 };
 WRITE_CLASS_ENCODER(rgw_cls_unlink_instance_op)
+
+struct rgw_cls_salad_outbox_range_op final {
+  std::string marker;
+  uint32_t maximum = 0;
+
+  void encode(ceph::buffer::list& bl) const {
+    ENCODE_START(1, 1, bl);
+    ceph::encode(marker, bl);
+    ceph::encode(maximum, bl);
+    ENCODE_FINISH(bl);
+  }
+
+  void decode(ceph::buffer::list::const_iterator& bl) {
+    DECODE_START(1, bl);
+    ceph::decode(marker, bl);
+    ceph::decode(maximum, bl);
+    DECODE_FINISH(bl);
+  }
+};
+WRITE_CLASS_ENCODER(rgw_cls_salad_outbox_range_op)
+
+struct rgw_cls_salad_outbox_list_ret final {
+  std::vector<rgw_cls_salad_outbox_record> records;
+  bool truncated = false;
+
+  void encode(ceph::buffer::list& bl) const {
+    ENCODE_START(1, 1, bl);
+    ceph::encode(records, bl);
+    ceph::encode(truncated, bl);
+    ENCODE_FINISH(bl);
+  }
+
+  void decode(ceph::buffer::list::const_iterator& bl) {
+    DECODE_START(1, bl);
+    ceph::decode(records, bl);
+    ceph::decode(truncated, bl);
+    DECODE_FINISH(bl);
+  }
+};
+WRITE_CLASS_ENCODER(rgw_cls_salad_outbox_list_ret)
+
+struct rgw_cls_salad_outbox_ack_ret final {
+  bool truncated = false;
+
+  void encode(ceph::buffer::list& bl) const {
+    ENCODE_START(1, 1, bl);
+    ceph::encode(truncated, bl);
+    ENCODE_FINISH(bl);
+  }
+
+  void decode(ceph::buffer::list::const_iterator& bl) {
+    DECODE_START(1, bl);
+    ceph::decode(truncated, bl);
+    DECODE_FINISH(bl);
+  }
+};
+WRITE_CLASS_ENCODER(rgw_cls_salad_outbox_ack_ret)
+
+struct rgw_cls_salad_retention_op final {
+  std::string capture;
+
+  void encode(ceph::buffer::list& bl) const {
+    ENCODE_START(1, 1, bl);
+    ceph::encode(capture, bl);
+    ENCODE_FINISH(bl);
+  }
+
+  void decode(ceph::buffer::list::const_iterator& bl) {
+    DECODE_START(1, bl);
+    ceph::decode(capture, bl);
+    DECODE_FINISH(bl);
+  }
+};
+WRITE_CLASS_ENCODER(rgw_cls_salad_retention_op)
+
+// CLS write replies are deliberately fixed-size because OSD caps them at
+// osd_max_write_op_reply_len, which defaults to 64 bytes:
+struct rgw_cls_salad_retention_update_ret final {
+  uint64_t event_lower = 0;
+  rgw_cls_salad_retention_state state =
+    rgw_cls_salad_retention_state::active;
+
+  void encode(ceph::buffer::list& bl) const {
+    ENCODE_START(1, 1, bl);
+    ceph::encode(event_lower, bl);
+    ceph::encode(static_cast<uint8_t>(state), bl);
+    ENCODE_FINISH(bl);
+  }
+
+  void decode(ceph::buffer::list::const_iterator& bl) {
+    DECODE_START(1, bl);
+    ceph::decode(event_lower, bl);
+    uint8_t value;
+    ceph::decode(value, bl);
+    state = static_cast<rgw_cls_salad_retention_state>(value);
+    DECODE_FINISH(bl);
+  }
+};
+WRITE_CLASS_ENCODER(rgw_cls_salad_retention_update_ret)
+
+struct rgw_cls_salad_source_work_range_op final {
+  uint64_t after = 0;
+  uint32_t maximum = 0;
+
+  void encode(ceph::buffer::list& bl) const {
+    ENCODE_START(1, 1, bl);
+    ceph::encode(after, bl);
+    ceph::encode(maximum, bl);
+    ENCODE_FINISH(bl);
+  }
+
+  void decode(ceph::buffer::list::const_iterator& bl) {
+    DECODE_START(1, bl);
+    ceph::decode(after, bl);
+    ceph::decode(maximum, bl);
+    DECODE_FINISH(bl);
+  }
+};
+WRITE_CLASS_ENCODER(rgw_cls_salad_source_work_range_op)
+
+struct rgw_cls_salad_source_work_list_ret final {
+  rgw_cls_salad_source_partition partition;
+  std::vector<rgw_cls_salad_source_work> work;
+  bool truncated = false;
+
+  void encode(ceph::buffer::list& bl) const {
+    ENCODE_START(1, 1, bl);
+    partition.encode(bl);
+    ceph::encode(work, bl);
+    ceph::encode(truncated, bl);
+    ENCODE_FINISH(bl);
+  }
+
+  void decode(ceph::buffer::list::const_iterator& bl) {
+    DECODE_START(1, bl);
+    partition.decode(bl);
+    ceph::decode(work, bl);
+    ceph::decode(truncated, bl);
+    DECODE_FINISH(bl);
+  }
+};
+WRITE_CLASS_ENCODER(rgw_cls_salad_source_work_list_ret)
+
+struct rgw_cls_salad_source_work_get_op final {
+  std::string token;
+  bool include_staged = true;
+  bool include_event = false;
+
+  void encode(ceph::buffer::list& bl) const {
+    ENCODE_START(3, 1, bl);
+    ceph::encode(token, bl);
+    ceph::encode(include_staged, bl);
+    ceph::encode(include_event, bl);
+    ENCODE_FINISH(bl);
+  }
+
+  void decode(ceph::buffer::list::const_iterator& bl) {
+    DECODE_START(3, bl);
+    ceph::decode(token, bl);
+    if (2 <= struct_v) {
+      ceph::decode(include_staged, bl);
+    }
+    if (3 <= struct_v) {
+      ceph::decode(include_event, bl);
+    }
+    DECODE_FINISH(bl);
+  }
+};
+WRITE_CLASS_ENCODER(rgw_cls_salad_source_work_get_op)
+
+struct rgw_cls_salad_source_work_get_ret final {
+  rgw_cls_salad_source_partition partition;
+  std::optional<rgw_cls_salad_source_work> work;
+  std::optional<rgw_cls_salad_outbox_entry> staged;
+  std::optional<rgw_cls_salad_outbox_entry> event;
+
+  void encode(ceph::buffer::list& bl) const {
+    ENCODE_START(2, 1, bl);
+    partition.encode(bl);
+    ceph::encode(work, bl);
+    ceph::encode(staged, bl);
+    ceph::encode(event, bl);
+    ENCODE_FINISH(bl);
+  }
+
+  void decode(ceph::buffer::list::const_iterator& bl) {
+    DECODE_START(2, bl);
+    partition.decode(bl);
+    ceph::decode(work, bl);
+    ceph::decode(staged, bl);
+    if (2 <= struct_v) {
+      ceph::decode(event, bl);
+    }
+    DECODE_FINISH(bl);
+  }
+};
+WRITE_CLASS_ENCODER(rgw_cls_salad_source_work_get_ret)
+
+enum struct rgw_cls_salad_source_resolution : uint8_t {
+  publish,
+  defer,
+  invalidate
+};
+
+struct rgw_cls_salad_source_assertion final {
+  rgw_bucket_dir_entry entry;
+
+  void encode(ceph::buffer::list& bl) const {
+    ENCODE_START(1, 1, bl);
+    entry.encode(bl);
+    ENCODE_FINISH(bl);
+  }
+
+  void decode(ceph::buffer::list::const_iterator& bl) {
+    DECODE_START(1, bl);
+    entry.decode(bl);
+    DECODE_FINISH(bl);
+  }
+};
+WRITE_CLASS_ENCODER(rgw_cls_salad_source_assertion)
+
+struct rgw_cls_salad_source_resolve_op final {
+  std::string token;
+  uint32_t expected_attempts = 0;
+  rgw_cls_salad_source_resolution resolution =
+    rgw_cls_salad_source_resolution::defer;
+  uint64_t retry_after = 0;
+  std::string invalidation_reason;
+  std::optional<rgw_cls_salad_outbox_entry> event;
+  std::optional<rgw_cls_salad_source_assertion> assertion;
+  bool catalog_reply = false;
+
+  void encode(ceph::buffer::list& bl) const {
+    const uint8_t version = catalog_reply ? 2 : 1;
+    ENCODE_START(version, version, bl);
+    ceph::encode(token, bl);
+    ceph::encode(expected_attempts, bl);
+    ceph::encode(static_cast<uint8_t>(resolution), bl);
+    ceph::encode(retry_after, bl);
+    ceph::encode(invalidation_reason, bl);
+    ceph::encode(event, bl);
+    ceph::encode(assertion, bl);
+    if (catalog_reply) {
+      ceph::encode(catalog_reply, bl);
+    }
+    ENCODE_FINISH(bl);
+  }
+
+  void decode(ceph::buffer::list::const_iterator& bl) {
+    DECODE_START(2, bl);
+    ceph::decode(token, bl);
+    ceph::decode(expected_attempts, bl);
+    uint8_t value;
+    ceph::decode(value, bl);
+    resolution = static_cast<rgw_cls_salad_source_resolution>(value);
+    ceph::decode(retry_after, bl);
+    ceph::decode(invalidation_reason, bl);
+    ceph::decode(event, bl);
+    ceph::decode(assertion, bl);
+    catalog_reply = false;
+    if (2 <= struct_v) {
+      ceph::decode(catalog_reply, bl);
+    }
+    DECODE_FINISH(bl);
+  }
+};
+WRITE_CLASS_ENCODER(rgw_cls_salad_source_resolve_op)
+
+struct rgw_cls_salad_source_invalidate_op final {
+  std::string reason;
+
+  void encode(ceph::buffer::list& bl) const {
+    ENCODE_START(1, 1, bl);
+    ceph::encode(reason, bl);
+    ENCODE_FINISH(bl);
+  }
+
+  void decode(ceph::buffer::list::const_iterator& bl) {
+    DECODE_START(1, bl);
+    ceph::decode(reason, bl);
+    DECODE_FINISH(bl);
+  }
+};
+WRITE_CLASS_ENCODER(rgw_cls_salad_source_invalidate_op)
+
+struct rgw_cls_salad_source_bind_op final {
+  std::string previous_epoch;
+  std::string source_epoch;
+
+  void encode(ceph::buffer::list& bl) const {
+    ENCODE_START(1, 1, bl);
+    ceph::encode(previous_epoch, bl);
+    ceph::encode(source_epoch, bl);
+    ENCODE_FINISH(bl);
+  }
+
+  void decode(ceph::buffer::list::const_iterator& bl) {
+    DECODE_START(1, bl);
+    ceph::decode(previous_epoch, bl);
+    ceph::decode(source_epoch, bl);
+    DECODE_FINISH(bl);
+  }
+};
+WRITE_CLASS_ENCODER(rgw_cls_salad_source_bind_op)
+
+struct rgw_cls_salad_catalog_guard_op final {
+  uint64_t expected_generation = 0;
+
+  void encode(ceph::buffer::list& bl) const {
+    ENCODE_START(1, 1, bl);
+    ceph::encode(expected_generation, bl);
+    ENCODE_FINISH(bl);
+  }
+
+  void decode(ceph::buffer::list::const_iterator& bl) {
+    DECODE_START(1, bl);
+    ceph::decode(expected_generation, bl);
+    DECODE_FINISH(bl);
+  }
+};
+WRITE_CLASS_ENCODER(rgw_cls_salad_catalog_guard_op)
+
+struct rgw_cls_salad_catalog_transition_op final {
+  std::optional<uint64_t> expected_generation;
+  std::optional<uint64_t> desired_generation;
+  uint64_t execution_epoch = 0;
+  std::optional<rgw_cls_salad_catalog_preparation> preparation;
+  bool unconditional_disable = false;
+
+  void encode(ceph::buffer::list& bl) const {
+    ENCODE_START(4, 1, bl);
+    ceph::encode(expected_generation, bl);
+    ceph::encode(desired_generation, bl);
+    ceph::encode(execution_epoch, bl);
+    ceph::encode(preparation, bl);
+    ceph::encode(unconditional_disable, bl);
+    ENCODE_FINISH(bl);
+  }
+
+  void decode(ceph::buffer::list::const_iterator& bl) {
+    DECODE_START(4, bl);
+    ceph::decode(expected_generation, bl);
+    ceph::decode(desired_generation, bl);
+    if (2 <= struct_v) {
+      ceph::decode(execution_epoch, bl);
+    }
+    if (3 <= struct_v) {
+      ceph::decode(preparation, bl);
+    }
+    if (4 <= struct_v) {
+      ceph::decode(unconditional_disable, bl);
+    }
+    DECODE_FINISH(bl);
+  }
+};
+WRITE_CLASS_ENCODER(rgw_cls_salad_catalog_transition_op)
 
 struct rgw_cls_read_olh_log_op
 {
@@ -591,6 +1115,13 @@ struct rgw_cls_obj_store_pg_ver_op {
     DECODE_FINISH(bl);
   }
 
+  void decode(ceph::buffer::list::const_iterator& bl, bool& return_version) {
+    DECODE_START(2, bl);
+    return_version = struct_v >= 2;
+    decode(attr, bl);
+    DECODE_FINISH(bl);
+  }
+
   void dump(ceph::Formatter *f) const {
     f->dump_string("attr", attr);
   }
@@ -806,18 +1337,26 @@ WRITE_CLASS_ENCODER(rgw_cls_bi_put_op)
 struct rgw_cls_bi_put_entries_op {
   std::vector<rgw_cls_bi_entry> entries;
   bool check_existing = false;
+  bool multipart_replay = false;
 
   void encode(ceph::buffer::list& bl) const {
-    ENCODE_START(1, 1, bl);
+    ENCODE_START(multipart_replay ? 2 : 1, multipart_replay ? 2 : 1, bl);
     encode(entries, bl);
     encode(check_existing, bl);
+    if (multipart_replay) {
+      encode(multipart_replay, bl);
+    }
     ENCODE_FINISH(bl);
   }
 
   void decode(ceph::buffer::list::const_iterator& bl) {
-    DECODE_START(1, bl);
+    DECODE_START(2, bl);
     decode(entries, bl);
     decode(check_existing, bl);
+    multipart_replay = false;
+    if (struct_v >= 2) {
+      decode(multipart_replay, bl);
+    }
     DECODE_FINISH(bl);
   }
 
@@ -1836,7 +2375,12 @@ struct CLSRGWCompleteModifyOpBase : cls_rgw_bi_log_related_op {
                    const rgw_bucket_entry_ver& ver,
                    const rgw_bucket_dir_entry_meta& dir_meta,
                    const std::list<cls_rgw_obj_key>* remove_objs,
-                   const std::string& locator) const;
+                   const std::string& locator,
+                   const rgw_cls_salad_outbox_entry* salad_outbox =
+                     nullptr,
+                   std::optional<rgw_cls_multipart_publication> multipart =
+                     std::nullopt,
+                   ceph::buffer::list *salad_reply = nullptr) const;
 };
 
 // typed complete-op issuer.
@@ -1871,7 +2415,10 @@ struct CLSRGWLinkOLHBase : private cls_rgw_bi_log_related_op {
                 uint64_t olh_epoch,
                 ceph::real_time unmod_since,
                 bool high_precision_time,
-                ceph::bufferlist* epoch_out_bl = nullptr) const;
+                ceph::bufferlist* epoch_out_bl = nullptr,
+                const rgw_cls_salad_outbox_entry* salad_outbox =
+                  nullptr,
+                bool catalog_reply = false) const;
 };
 
 // typed OLH-link issuer. DeleteMarkerV selects LINK_OLH vs LINK_OLH_DM.
@@ -1901,7 +2448,10 @@ struct CLSRGWUnlinkInstance : cls_rgw_bi_log_related_op {
   void unlink_instance(librados::ObjectWriteOperation& o,
                        const std::string& olh_tag,
                        uint64_t olh_epoch,
-                       ceph::bufferlist* epoch_out_bl = nullptr) const;
+                       ceph::bufferlist* epoch_out_bl = nullptr,
+                       const rgw_cls_salad_outbox_entry* salad_outbox =
+                         nullptr,
+                       bool catalog_reply = false) const;
 };
 
 namespace cls::rgw {
@@ -1912,6 +2462,8 @@ namespace method {
 // Bucket Index
 constexpr auto bucket_init_index = ClsMethod<RdWrTag, ClassId>(RGW_BUCKET_INIT_INDEX);
 constexpr auto bucket_init_index2 = ClsMethod<RdWrTag, ClassId>(RGW_BUCKET_INIT_INDEX2);
+constexpr auto bucket_init_index_with_generation =
+  ClsMethod<RdWrTag, ClassId>(RGW_BUCKET_INIT_INDEX_WITH_GENERATION);
 constexpr auto bucket_set_tag_timeout = ClsMethod<RdWrTag, ClassId>(RGW_BUCKET_SET_TAG_TIMEOUT);
 constexpr auto bucket_list = ClsMethod<RdTag, ClassId>(RGW_BUCKET_LIST);
 constexpr auto bucket_check_index = ClsMethod<RdTag, ClassId>(RGW_BUCKET_CHECK_INDEX);
@@ -1919,12 +2471,50 @@ constexpr auto bucket_rebuild_index = ClsMethod<RdWrTag, ClassId>(RGW_BUCKET_REB
 constexpr auto bucket_update_stats = ClsMethod<RdWrTag, ClassId>(RGW_BUCKET_UPDATE_STATS);
 constexpr auto bucket_prepare_op = ClsMethod<RdWrTag, ClassId>(RGW_BUCKET_PREPARE_OP);
 constexpr auto bucket_complete_op = ClsMethod<RdWrTag, ClassId>(RGW_BUCKET_COMPLETE_OP);
+constexpr auto bucket_cancel_multipart_observer =
+  ClsMethod<RdWrTag, ClassId>(RGW_BUCKET_CANCEL_MULTIPART_OBSERVER);
+constexpr auto bucket_complete_multipart_initialize =
+  ClsMethod<RdWrTag, ClassId>("bucket_complete_multipart_initialize");
+constexpr auto bucket_complete_multipart_create =
+  ClsMethod<RdWrTag, ClassId>("bucket_complete_multipart_create");
+constexpr auto bucket_complete_multipart_retire =
+  ClsMethod<RdWrTag, ClassId>("bucket_complete_multipart_retire");
 constexpr auto bucket_link_olh = ClsMethod<RdWrTag, ClassId>(RGW_BUCKET_LINK_OLH);
 constexpr auto bucket_unlink_instance = ClsMethod<RdWrTag, ClassId>(RGW_BUCKET_UNLINK_INSTANCE);
 constexpr auto bucket_read_olh_log = ClsMethod<RdTag, ClassId>(RGW_BUCKET_READ_OLH_LOG);
 constexpr auto bucket_trim_olh_log = ClsMethod<RdWrTag, ClassId>(RGW_BUCKET_TRIM_OLH_LOG);
 constexpr auto bucket_clear_olh = ClsMethod<RdWrTag, ClassId>(RGW_BUCKET_CLEAR_OLH);
 constexpr auto bucket_refresh_instance = ClsMethod<RdWrTag, ClassId>(RGW_BUCKET_REFRESH_INSTANCE);
+constexpr auto bucket_salad_outbox_list =
+  ClsMethod<RdTag, ClassId>(RGW_BUCKET_SALAD_OUTBOX_LIST);
+constexpr auto bucket_salad_outbox_ack =
+  ClsMethod<RdWrTag, ClassId>(RGW_BUCKET_SALAD_OUTBOX_ACK);
+constexpr auto bucket_salad_retention_get =
+  ClsMethod<RdTag, ClassId>(RGW_BUCKET_SALAD_RETENTION_GET);
+constexpr auto bucket_salad_retention_pin =
+  ClsMethod<RdWrTag, ClassId>(RGW_BUCKET_SALAD_RETENTION_PIN);
+constexpr auto bucket_salad_retention_advance =
+  ClsMethod<RdWrTag, ClassId>(RGW_BUCKET_SALAD_RETENTION_ADVANCE);
+constexpr auto bucket_salad_retention_release =
+  ClsMethod<RdWrTag, ClassId>(RGW_BUCKET_SALAD_RETENTION_RELEASE);
+constexpr auto bucket_salad_source_get =
+  ClsMethod<RdTag, ClassId>(RGW_BUCKET_SALAD_SOURCE_GET);
+constexpr auto bucket_salad_source_retire =
+  ClsMethod<RdWrTag, ClassId>(RGW_BUCKET_SALAD_SOURCE_RETIRE);
+constexpr auto bucket_salad_source_work_list =
+  ClsMethod<RdTag, ClassId>(RGW_BUCKET_SALAD_SOURCE_WORK_LIST);
+constexpr auto bucket_salad_source_work_get =
+  ClsMethod<RdTag, ClassId>(RGW_BUCKET_SALAD_SOURCE_WORK_GET);
+constexpr auto bucket_salad_source_resolve =
+  ClsMethod<RdWrTag, ClassId>(RGW_BUCKET_SALAD_SOURCE_RESOLVE);
+constexpr auto bucket_salad_source_invalidate =
+  ClsMethod<RdWrTag, ClassId>(RGW_BUCKET_SALAD_SOURCE_INVALIDATE);
+constexpr auto bucket_salad_source_bind =
+  ClsMethod<RdWrTag, ClassId>(RGW_BUCKET_SALAD_SOURCE_BIND);
+constexpr auto bucket_salad_catalog_guard =
+  ClsMethod<RdTag, ClassId>(RGW_BUCKET_SALAD_CATALOG_GUARD);
+constexpr auto bucket_salad_catalog_transition =
+  ClsMethod<RdWrTag, ClassId>(RGW_BUCKET_SALAD_CATALOG_TRANSITION);
 
 // Object
 constexpr auto obj_remove = ClsMethod<RdWrTag, ClassId>(RGW_OBJ_REMOVE);
@@ -1981,4 +2571,3 @@ constexpr auto guard_bucket_resharding = ClsMethod<RdTag, ClassId>(RGW_GUARD_BUC
 constexpr auto get_bucket_resharding = ClsMethod<RdTag, ClassId>(RGW_GET_BUCKET_RESHARDING);
 }
 }
-

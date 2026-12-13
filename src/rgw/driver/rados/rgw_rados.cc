@@ -1,11 +1,21 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
 // vim: ts=8 sw=2 sts=2 expandtab ft=cpp
 
+#include "rgw_restore_types.h"
+#include "rgw_multipart_layout.h"
+#include "rgw_restore_events.h"
+#include "rgw_read_range.h"
 #include "include/compat.h"
+#include <algorithm>
+#include <array>
+#include <cstdint>
 #include <errno.h>
 #include <stdlib.h>
 #include <sys/types.h>
+#include <new>
+#include <ranges>
 #include <sstream>
+#include <fmt/format.h>
 
 #include <boost/algorithm/string.hpp>
 #include <boost/asio/steady_timer.hpp>
@@ -41,7 +51,7 @@
 #include "rgw_datalog.h"
 #include "rgw_op.h"
 #include "rgw_putobj_processor.h"
-#include "rgw_lc_tier.h"
+#include "rgw_cloud_tier.h"
 #include "rgw_restore.h"
 
 #include "cls/rgw/cls_rgw_ops.h"
@@ -63,6 +73,11 @@
 #include "rgw_bl_rados.h"
 #include "rgw_http_errors.h"
 #include "rgw_multipart_meta_filter.h"
+#include "driver/rados/rgw_multipart.h"
+#include "driver/rados/rgw_multipart_observation.h"
+#include "cls/rgw/cls_rgw_multipart_protocol.h"
+#include "cls/typed_client.h"
+#include "datum/compare.h"
 
 #undef fork // fails to compile RGWPeriod::fork() below
 
@@ -72,8 +87,10 @@
 #include <iostream>
 #include <vector>
 #include <atomic>
+#include <iterator>
 #include <list>
 #include <map>
+#include <utility>
 #include "include/random.h"
 
 #include "rgw_gc.h"
@@ -105,6 +122,11 @@
 
 #include "rgw_d3n_datacache.h"
 
+#include "salad/attachment/rados/metadata_projection_background.h"
+#include "salad/attachment/rados/rados_catalog_generation.h"
+#include "salad/attachment/rados/rgw_catalog_mutation.h"
+#include "salad/attachment/rados/rgw_metadata_outbox_hook.h"
+
 #ifdef WITH_LTTNG
 #define TRACEPOINT_DEFINE
 #define TRACEPOINT_PROBE_DYNAMIC_LINKAGE
@@ -114,6 +136,9 @@
 #else
 #define tracepoint(...)
 #endif
+
+namespace salad_op = rgw::salad::operation;
+namespace salad_attachment = rgw::salad::attachment;
 
 #define dout_context g_ceph_context
 #define dout_subsys ceph_subsys_rgw
@@ -131,6 +156,152 @@ static string default_storage_extra_pool_suffix = "rgw.buckets.non-ec";
 
 static RGWObjCategory main_category = RGWObjCategory::Main;
 #define RGW_USAGE_OBJ_PREFIX "usage."
+
+static int capture_salad_catalog_generation(
+  const DoutPrefixProvider *dpp,
+  const optional_yield y,
+  librados::Rados& rados,
+  RGWSI_Zone& zone,
+  const rgw_bucket& bucket,
+  const bool catalog_enrolled,
+  std::optional<std::uint64_t>& generation)
+{
+  const auto observed =
+    salad_attachment::rados_catalog_generation_for_bucket(
+      *dpp, y, rados, zone, bucket, catalog_enrolled);
+
+  if (!observed) {
+    return observed.error();
+  }
+
+  generation = *observed;
+
+  return 0;
+}
+
+static int ensure_salad_catalog_generation(
+  const DoutPrefixProvider *dpp,
+  const optional_yield y,
+  librados::Rados& rados,
+  RGWSI_Zone& zone,
+  const RGWBucketInfo& bucket,
+  bool& bound,
+  std::optional<std::uint64_t>& generation)
+{
+  if (bound) {
+    return 0;
+  }
+
+  const auto result = capture_salad_catalog_generation(
+    dpp, y, rados, zone, bucket.bucket,
+    bucket.salad_catalog_enrolled(), generation);
+
+  if (result < 0) {
+    return result;
+  }
+
+  bound = true;
+
+  return 0;
+}
+
+static int capture_salad_catalog_binding(
+  const DoutPrefixProvider *dpp,
+  const optional_yield y,
+  librados::Rados& rados,
+  RGWSI_Zone& zone,
+  const RGWBucketInfo& bucket,
+  const rgw_obj& object,
+  std::optional<salad_op::catalog_operation_binding>& binding,
+  rgw_rados_ref *observed_head)
+{
+  auto result = salad_attachment::catalog_binding_for_object(
+    *dpp, y, rados, zone, bucket, object, observed_head);
+
+  if (!result) {
+    return result.error();
+  }
+
+  binding = std::move(*result);
+
+  return 0;
+}
+
+static int ensure_salad_catalog_binding(
+  const DoutPrefixProvider *dpp,
+  const optional_yield y,
+  librados::Rados& rados,
+  RGWSI_Zone& zone,
+  const RGWBucketInfo& bucket,
+  const rgw_obj& object,
+  bool& bound,
+  std::optional<salad_op::catalog_operation_binding>& binding,
+  rgw_rados_ref *observed_head)
+{
+  if (bound) {
+    return 0;
+  }
+
+  const auto result = capture_salad_catalog_binding(
+    dpp, y, rados, zone, bucket, object, binding, observed_head);
+
+  if (result < 0) {
+    return result;
+  }
+
+  bound = true;
+  return 0;
+}
+
+static auto rados_generation_of(
+  const std::optional<
+    salad_op::catalog_operation_binding>& binding) noexcept
+  -> std::optional<std::uint64_t>
+{
+  using store_type = salad_op::rados_catalog_store;
+
+  if (!binding ||
+      !salad_op::names_catalog_store<store_type>(*binding)) {
+    return std::nullopt;
+  }
+
+  return binding->generation.value;
+}
+
+static bool foundationdb_catalog_selected(
+  const std::optional<
+    salad_op::catalog_operation_binding>& binding) noexcept
+{
+  using store_type = salad_op::foundationdb_catalog_store;
+
+  return binding && salad_op::names_catalog_store<store_type>(*binding);
+}
+
+template <typename ValueT, typename MakeValueT>
+static int prepare_salad_metadata(
+  const DoutPrefixProvider *dpp,
+  std::optional<ValueT>& value,
+  MakeValueT&& make_value) noexcept
+try
+{
+  value = std::forward<MakeValueT>(make_value)();
+
+  return 0;
+}
+catch (const std::exception& error)
+{
+  ldpp_dout(dpp, 0) << "ERROR: cannot prepare SALad metadata operation: "
+                    << error.what() << dendl;
+
+  return -EIO;
+}
+catch (...)
+{
+  ldpp_dout(dpp, 0) << "ERROR: cannot prepare SALad metadata operation"
+                    << dendl;
+
+  return -EIO;
+}
 
 // reads attribute as std::string
 static inline void read_attr(std::map<std::string, bufferlist>& attrs,
@@ -181,7 +352,7 @@ static void decode_restore_index_fields(
   }
   if (rs_bl.length()) {
     try {
-      rgw::sal::RGWRestoreStatus rs;
+      rgw::restore::RGWRestoreStatus rs;
       auto bl_iter = rs_bl.cbegin();
       decode(rs, bl_iter);
       restore_status = static_cast<uint8_t>(rs);
@@ -857,6 +1028,7 @@ int RGWRados::get_max_chunk_size(const rgw_placement_rule& placement_rule, const
 }
 
 class RGWIndexCompletionManager;
+static void obj_complete_cb(completion_t cb, void *arg) noexcept;
 
 struct complete_op_data {
   ceph::mutex lock = ceph::make_mutex("complete_op_data");
@@ -873,24 +1045,24 @@ struct complete_op_data {
   bool log_op;
   uint16_t bilog_op;
   rgw_zone_set zones_trace;
+  std::optional<rgw_cls_salad_outbox_entry> salad_outbox;
 
   bool stopped{false};
-
-  void stop() {
-    std::lock_guard l{lock};
-    stopped = true;
-  }
 };
 
 class RGWIndexCompletionManager {
+  friend class RGWRados;
+  friend void obj_complete_cb(completion_t cb, void *arg) noexcept;
+
   RGWRados* const store;
   const uint32_t num_shards;
   ceph::containers::tiny_vector<ceph::mutex> locks;
-  std::vector<set<complete_op_data*>> completions;
-  std::vector<complete_op_data*> retry_completions;
+  std::vector<set<complete_op_data *>> completions;
+  std::vector<complete_op_data *> retry_completions;
 
   std::condition_variable cond;
   std::mutex retry_completions_lock;
+  std::size_t pending_callbacks{0};
   bool _stop{false};
   std::thread retry_thread;
 
@@ -901,21 +1073,78 @@ class RGWIndexCompletionManager {
 
   void process();
   
-  void add_completion(complete_op_data *completion);
+  bool add_completion(complete_op_data *completion);
+
+  void discard_completion(complete_op_data *completion)
+  {
+    {
+      std::lock_guard completion_lock {completion->lock};
+      std::lock_guard shard_lock {locks[completion->manager_shard_id]};
+      completions[completion->manager_shard_id].erase(completion);
+    }
+
+    delete completion;
+    finish_completion_callback();
+  }
+
+  void finish_completion_callback() noexcept
+  {
+    {
+      std::lock_guard lock {retry_completions_lock};
+      ceph_assert(0 < pending_callbacks);
+      --pending_callbacks;
+    }
+
+    cond.notify_all();
+  }
   
-  void stop() {
+  void stop()
+  {
     if (retry_thread.joinable()) {
-      _stop = true;
+      {
+        std::lock_guard lock {retry_completions_lock};
+        _stop = true;
+      }
+
       cond.notify_all();
       retry_thread.join();
     }
 
     for (uint32_t i = 0; i < num_shards; ++i) {
-      std::lock_guard l{locks[i]};
-      for (auto c : completions[i]) {
-        c->stop();
+      for (;;) {
+        std::unique_lock shard_lock {locks[i]};
+
+        if (std::empty(completions[i])) {
+          break;
+        }
+
+        auto *const completion = *std::begin(completions[i]);
+        std::unique_lock completion_lock {
+          completion->lock, std::try_to_lock
+        };
+
+        if (!completion_lock.owns_lock()) {
+          shard_lock.unlock();
+          std::this_thread::yield();
+          continue;
+        }
+
+        completion->stopped = true;
+        completions[i].erase(completion);
       }
     }
+
+    std::vector<complete_op_data *> abandoned_retries;
+    {
+      std::unique_lock lock {retry_completions_lock};
+      cond.wait(lock, [this] { return 0 == pending_callbacks; });
+      retry_completions.swap(abandoned_retries);
+    }
+
+    for (auto *completion : abandoned_retries) {
+      delete completion;
+    }
+
     completions.clear();
   }
   
@@ -941,14 +1170,15 @@ public:
     stop();
   }
 
-  void create_completion(const rgw_obj& obj,
-                         RGWModifyOp op, string& tag,
+  bool create_completion(const rgw_obj& obj,
+                         RGWModifyOp op, const string& tag,
                          rgw_bucket_entry_ver& ver,
                          const cls_rgw_obj_key& key,
-                         rgw_bucket_dir_entry_meta& dir_meta,
+                         const rgw_bucket_dir_entry_meta& dir_meta,
                          list<cls_rgw_obj_key> *remove_objs, bool log_op,
                          uint16_t bilog_op,
                          rgw_zone_set *zones_trace,
+                         const rgw_cls_salad_outbox_entry* salad_outbox,
                          complete_op_data **result);
 
   bool handle_completion(completion_t cb, complete_op_data *arg);
@@ -958,27 +1188,33 @@ public:
   }
 };
 
-static void obj_complete_cb(completion_t cb, void *arg)
+static void obj_complete_cb(completion_t cb, void *arg) noexcept
 {
-  complete_op_data *completion = reinterpret_cast<complete_op_data*>(arg);
-  completion->lock.lock();
-  if (completion->stopped) {
-    completion->lock.unlock(); /* can drop lock, no one else is referencing us */
-    delete completion;
-    return;
-  }
-  bool need_delete = completion->manager->handle_completion(cb, completion);
-  completion->lock.unlock();
-  if (need_delete) {
-    delete completion;
+  auto *const raw_completion = static_cast<complete_op_data *>(arg);
+  auto *const manager = raw_completion->manager;
+  const auto finish_callback = make_scope_guard([manager] {
+    manager->finish_completion_callback();
+  });
+  auto completion = std::unique_ptr<complete_op_data> {raw_completion};
+
+  try {
+    std::lock_guard lock {completion->lock};
+
+    if (!completion->stopped &&
+        !manager->handle_completion(cb, completion.get())) {
+      std::ignore = completion.release();
+    }
+  } catch (...) {
+    // No exception may cross the C callback boundary. The ordinary failure
+    // points occur after handle_completion() relinquishes set ownership:
   }
 }
 
 void RGWIndexCompletionManager::process()
 {
   DoutPrefix dpp(store->ctx(), dout_subsys, "rgw index completion thread: ");
-  while(!_stop) {
-    std::vector<complete_op_data*> comps;
+  for (;;) {
+    std::vector<complete_op_data *> comps;
 
     {
       std::unique_lock l{retry_completions_lock};
@@ -991,6 +1227,10 @@ void RGWIndexCompletionManager::process()
 
     for (auto c : comps) {
       std::unique_ptr<complete_op_data> up{c};
+      // Wait until the callback has handed off sole ownership:
+      {
+        const std::scoped_lock callback_finished {c->lock};
+      }
 
       ldpp_dout(&dpp, 20) << __func__ << "(): handling completion for key=" << c->key << dendl;
 
@@ -1017,8 +1257,11 @@ void RGWIndexCompletionManager::process()
 			       librados::ObjectWriteOperation o;
 			       o.assert_exists();
 			       cls_rgw_guard_bucket_resharding(o, -ERR_BUSY_RESHARDING);
-			       cls_rgw_bucket_complete_op(o, c->op, c->tag, c->ver, c->key, c->dir_meta, &c->remove_objs,
-							  c->log_op, c->bilog_op, &c->zones_trace);
+			       cls_rgw_bucket_complete_op(
+				 o, c->op, c->tag, c->ver, c->key, c->dir_meta,
+				 &c->remove_objs, c->log_op, c->bilog_op,
+				 &c->zones_trace, c->obj.key.get_loc(),
+				 c->salad_outbox ? &*c->salad_outbox : nullptr);
 			       int ret = bs->bucket_obj.operate(&dpp, std::move(o), null_yield);
 			       ldout_bitx(bitx, &dpp, 10) <<
 				 "EXITING " << __func__ << ": ret=" << dendl_bitx;
@@ -1044,19 +1287,20 @@ void RGWIndexCompletionManager::process()
   }
 }
 
-void RGWIndexCompletionManager::create_completion(const rgw_obj& obj,
-                                                  RGWModifyOp op, string& tag,
+bool RGWIndexCompletionManager::create_completion(const rgw_obj& obj,
+                                                  RGWModifyOp op, const string& tag,
                                                   rgw_bucket_entry_ver& ver,
                                                   const cls_rgw_obj_key& key,
-                                                  rgw_bucket_dir_entry_meta& dir_meta,
+                                                  const rgw_bucket_dir_entry_meta& dir_meta,
                                                   list<cls_rgw_obj_key> *remove_objs, bool log_op,
                                                   uint16_t bilog_op,
                                                   rgw_zone_set *zones_trace,
+                                                  const rgw_cls_salad_outbox_entry* salad_outbox,
                                                   complete_op_data **result)
 {
-  complete_op_data *entry = new complete_op_data;
+  auto entry = std::make_unique<complete_op_data>();
 
-  int shard_id = next_shard();
+  const auto shard_id = next_shard();
 
   entry->manager_shard_id = shard_id;
   entry->manager = this;
@@ -1070,9 +1314,7 @@ void RGWIndexCompletionManager::create_completion(const rgw_obj& obj,
   entry->bilog_op = bilog_op;
 
   if (remove_objs) {
-    for (auto iter = remove_objs->begin(); iter != remove_objs->end(); ++iter) {
-      entry->remove_objs.push_back(*iter);
-    }
+    entry->remove_objs = *remove_objs;
   }
 
   if (zones_trace) {
@@ -1080,55 +1322,93 @@ void RGWIndexCompletionManager::create_completion(const rgw_obj& obj,
   } else {
     entry->zones_trace.insert(store->svc.zone->get_zone().id, obj.bucket.get_key());
   }
+  if (salad_outbox) {
+    entry->salad_outbox = *salad_outbox;
+  }
 
-  *result = entry;
+  entry->rados_completion = librados::Rados::aio_create_completion(
+    entry.get(), obj_complete_cb);
 
-  entry->rados_completion = librados::Rados::aio_create_completion(entry, obj_complete_cb);
+  {
+    std::lock_guard retry_lock {retry_completions_lock};
 
-  std::lock_guard l{locks[shard_id]};
-  const auto ok = completions[shard_id].insert(entry).second;
-  ceph_assert(ok);
+    if (_stop) {
+      entry->rados_completion->release();
+      return false;
+    }
+
+    std::lock_guard shard_lock {locks[shard_id]};
+    const auto inserted = completions[shard_id].insert(entry.get()).second;
+    ceph_assert(inserted);
+    ++pending_callbacks;
+  }
+
+  *result = entry.release();
+
+  return true;
 }
 
-void RGWIndexCompletionManager::add_completion(complete_op_data *completion) {
+bool RGWIndexCompletionManager::add_completion(complete_op_data *completion) {
   {
     std::lock_guard l{retry_completions_lock};
+
+    if (_stop) {
+      return false;
+    }
+
     retry_completions.push_back(completion);
   }
+
   cond.notify_all();
+
+  return true;
 }
 
 bool RGWIndexCompletionManager::handle_completion(completion_t cb, complete_op_data *arg)
 {
-  int shard_id = arg->manager_shard_id;
+  const auto shard_id = arg->manager_shard_id;
+  auto registered = false;
+
   {
     std::lock_guard l{locks[shard_id]};
-
     auto& comps = completions[shard_id];
+    const auto iter = comps.find(arg);
 
-    auto iter = comps.find(arg);
-    if (iter == comps.end()) {
-      ldout(arg->manager->ctx(), 0) << __func__ << "(): cannot find completion for obj=" << arg->key << dendl;
-      return true;
+    if (std::end(comps) != iter) {
+      comps.erase(iter);
+      registered = true;
     }
-
-    comps.erase(iter);
   }
 
-  int r = rados_aio_get_return_value(cb);
+  // Set ownership is relinquished before any operation which may throw:
+  if (!registered) {
+    ldout(arg->manager->ctx(), 0) << __func__
+      << "(): cannot find completion for obj=" << arg->key << dendl;
+
+    return true;
+  }
+
+  const auto r = rados_aio_get_return_value(cb);
   if (r != -ERR_BUSY_RESHARDING) {
     ldout(arg->manager->ctx(), 20) << __func__ << "(): completion " << 
       (r == 0 ? "ok" : "failed with " + to_string(r)) << 
       " for obj=" << arg->key << dendl;
+
     return true;
   }
-  add_completion(arg);
-  ldout(arg->manager->ctx(), 20) << __func__ << "(): async completion added for obj=" << arg->key << dendl;
+
+  if (!add_completion(arg)) {
+    return true;
+  }
+
   return false;
 }
 
 void RGWRados::finalize()
 {
+  // Replacing a jthread requests stop and joins before RADOS teardown:
+  salad_metadata_projection = std::jthread {};
+
   if (run_sync_thread) {
     std::lock_guard l{meta_sync_thread_lock};
     meta_sync_processor_thread->set_down_flag();
@@ -1205,6 +1485,13 @@ void RGWRados::finalize()
     cr_registry->put();
   }
 
+  if (run_bucket_logging_thread) {
+    rgw::bucketlogging::shutdown();
+  }
+
+  delete index_completion_manager;
+  index_completion_manager = nullptr;
+
   svc.shutdown();
 
   delete binfo_cache;
@@ -1228,11 +1515,6 @@ void RGWRados::finalize()
     v1_topic_migration.stop();
   }
 
-  if (run_bucket_logging_thread) {
-    rgw::bucketlogging::shutdown();
-  }
-
-  delete index_completion_manager;
 }
 
 /** 
@@ -1251,6 +1533,9 @@ int RGWRados::init_rados()
   if (ret < 0) {
     return ret;
   }
+
+  // Connecting may load monitor configuration; freeze the startup policy afterwards:
+  salad_metadata_journal = cct->_conf.get_val<bool>("rgw_salad_metadata_journal");
 
   auto crs = std::unique_ptr<RGWCoroutinesManagerRegistry>{
     new RGWCoroutinesManagerRegistry(cct)};
@@ -1315,7 +1600,9 @@ int RGWRados::update_service_map(const DoutPrefixProvider *dpp, std::map<std::st
  * Initialize the RADOS instance and prepare to do other ops
  * Returns 0 on success, -ERR# on failure.
  */
-int RGWRados::init_complete(const DoutPrefixProvider *dpp, optional_yield y, rgw::sal::ConfigStore* cfgstore)
+int RGWRados::init_complete(const DoutPrefixProvider *dpp, optional_yield y,
+                            rgw::sal::ConfigStore *cfgstore,
+                            const bool background_tasks)
 {
   int ret;
 
@@ -1375,7 +1662,7 @@ int RGWRados::init_complete(const DoutPrefixProvider *dpp, optional_yield y, rgw
     ldpp_dout(dpp, 5) << "note: GC not initialized" << dendl;
   }
 
-  obj_expirer = new RGWObjectExpirer(this->driver);
+  obj_expirer = new RGWObjectExpirer(*this);
 
   if (use_gc_thread && use_gc) {
     gc->start_processor();
@@ -1397,14 +1684,15 @@ int RGWRados::init_complete(const DoutPrefixProvider *dpp, optional_yield y, rgw
   lc->initialize(cct, this->driver);
 
   restore = make_unique<rgw::restore::Restore>();
-  ret = restore->initialize(cct, this->driver);
+  ret = restore->initialize(cct, this->driver, this);
 
   if (ret < 0) {
     ldpp_dout(dpp, 0) << "ERROR: failed to initialize restore thread" << dendl;
     return ret;
   }
 
-  quota_handler = RGWQuotaHandler::generate_handler(this->driver, quota_threads);
+  quota_handler = RGWQuotaHandler::generate_handler(
+      this->driver, quota_threads, rgw::salad::bind_owner_buckets(*this));
 
   bucket_index_max_shards = (cct->_conf->rgw_override_bucket_index_max_shards ? cct->_conf->rgw_override_bucket_index_max_shards :
                              zone.bucket_index_max_shards);
@@ -1542,6 +1830,13 @@ int RGWRados::init_complete(const DoutPrefixProvider *dpp, optional_yield y, rgw
       v1_topic_migration.start(1);
     }
   }
+
+  if (dpp) {
+    salad_metadata_projection =
+      salad_attachment::start_metadata_projection_background(
+        *this, *dpp, background_tasks, salad_metadata_projection_running);
+  }
+
   return ret;
 }
 
@@ -1999,10 +2294,8 @@ int RGWRados::Bucket::List::list_objects_ordered(
   bool *is_truncated,
   optional_yield y)
 {
-  RGWRados *store = target->get_store();
   CephContext *cct = store->ctx();
-  int shard_id = target->get_shard_id();
-  const auto& current_index = target->get_bucket_info().layout.current_index;
+  const auto& current_index = bucket_info.layout.current_index;
 
   int count = 0;
   bool truncated = true;
@@ -2032,14 +2325,36 @@ int RGWRados::Bucket::List::list_objects_ordered(
   prefix_obj.set_ns(params.ns);
   std::string cur_prefix = prefix_obj.get_index_key_name();
   std::string after_delim_s; /* needed in !params.delim.empty() AND later */
+  // Custom filters need real index rows before delimiter grouping. CLS
+  // common-prefix rows no longer carry the names/metadata they require.
+  const std::string no_delimiter;
+  const auto& cls_delimiter = params.access_list_filter ? no_delimiter : params.delim;
+
+  // Delimiter ranges refer to the accepted logical name. A multipart upload
+  // id/metadata suffix must not make a marker skip other uploads of that key.
+  const auto delimiter_index_name = [&](const rgw_obj_index_key& key) {
+    if (!params.access_list_filter || key.empty()) {
+      return key.name;
+    }
+    rgw_obj_key logical {key};
+    std::string filtered;
+    if (!params.access_list_filter(logical.name, filtered)) {
+      return std::string {};
+    }
+    logical.name = std::move(filtered);
+    return logical.get_index_key_name();
+  };
 
   if (!params.delim.empty()) {
     after_delim_s = cls_rgw_after_delim(params.delim);
     /* if marker points at a common prefix, fast forward it into its
      * upper bound string */
-    int delim_pos = cur_marker.name.find(params.delim, cur_prefix.size());
+    const auto marker_name = std::empty(params.after_key)
+      ? delimiter_index_name(cur_marker)
+      : rgw_obj_key {std::string {params.after_key}, {}, params.ns}.get_index_key_name();
+    int delim_pos = marker_name.find(params.delim, cur_prefix.size());
     if (delim_pos >= 0) {
-      string s = cur_marker.name.substr(0, delim_pos);
+      string s = marker_name.substr(0, delim_pos);
       s.append(after_delim_s);
       cur_marker = s;
     }
@@ -2066,14 +2381,13 @@ int RGWRados::Bucket::List::list_objects_ordered(
     prev_marker = cur_marker;
 
     ent_map_t ent_map;
-    ent_map.reserve(read_ahead);
     int r = store->cls_bucket_list_ordered(dpp,
-                                           target->get_bucket_info(),
+                                           bucket_info,
                                            current_index,
                                            shard_id,
 					   cur_marker,
 					   cur_prefix,
-					   params.delim,
+                                           cls_delimiter,
 					   read_ahead + 1 - count,
 					   params.list_versions,
 					   attempt,
@@ -2082,29 +2396,29 @@ int RGWRados::Bucket::List::list_objects_ordered(
 					   &cls_filtered,
 					   &cur_marker,
                                            y,
-					   params.force_check_filter);
+					   params.force_check_filter,
+                                           salad_catalog_generation);
     if (r < 0) {
       return r;
     }
 
+    if (params.access_list_filter) {
+      cls_filtered = false;
+    }
+
     for (auto eiter = ent_map.begin(); eiter != ent_map.end(); ++eiter) {
       rgw_bucket_dir_entry& entry = eiter->second;
-      rgw_obj_index_key index_key = entry.key;
-      rgw_obj_key obj(index_key);
+      const auto& index_key = entry.key;
+      rgw_obj_key obj;
 
       ldpp_dout(dpp, 20) << __func__ <<
 	": considering entry " << entry.key << dendl;
 
-      /* note that parse_raw_oid() here will not set the correct
-       * object's instance, as rgw_obj_index_key encodes that
-       * separately. We don't need to set the instance because it's
-       * not needed for the checks here and we end up using the raw
-       * entry for the return vector
-       */
-      bool valid = rgw_obj_key::parse_raw_oid(index_key.name, &obj);
-      if (!valid) {
+      // Unescaped names already are public names; decode only the native namespace/escape form:
+      const bool encoded_name = index_key.name.starts_with('_');
+      if (encoded_name && !rgw_obj_key::parse_raw_oid(index_key.name, &obj)) {
         ldpp_dout(dpp, 0) << "ERROR: " << __func__ <<
-	  " could not parse object name: " << obj.name << dendl;
+	  " could not parse object name: " << index_key.name << dendl;
         continue;
       }
 
@@ -2192,16 +2506,23 @@ int RGWRados::Bucket::List::list_objects_ordered(
 	next_marker = index_key;
       }
 
-      if (params.access_list_filter &&
-	  !params.access_list_filter(obj.name, index_key.name)) {
-	ldpp_dout(dpp, 20) << __func__ <<
-	  ": skipping past filtered out entry \"" << entry.key <<
-	  "\"" << dendl;
+      if (params.access_list_filter) {
+        std::string filtered_name = index_key.name;
+        if (!params.access_list_filter(encoded_name ? obj.name : index_key.name, filtered_name)) {
+          ldpp_dout(dpp, 20) << __func__ <<
+            ": skipping past filtered out entry \"" << entry.key << "\"" << dendl;
+          continue;
+        }
+        obj.name = std::move(filtered_name);
+      }
+      const auto& object_name = encoded_name || params.access_list_filter ? obj.name : index_key.name;
+
+      if (!std::empty(params.after_key) && object_name <= params.after_key) {
         continue;
       }
 
       if (params.prefix.size() &&
-	  0 != obj.name.compare(0, params.prefix.size(), params.prefix)) {
+	  0 != object_name.compare(0, params.prefix.size(), params.prefix)) {
 	ldpp_dout(dpp, 20) << __func__ <<
 	  ": skipping object \"" << entry.key <<
 	  "\" that doesn't match prefix \"" << params.prefix << "\"" << dendl;
@@ -2209,7 +2530,7 @@ int RGWRados::Bucket::List::list_objects_ordered(
       }
 
       if (!params.delim.empty()) {
-	const int delim_pos = obj.name.find(params.delim, params.prefix.size());
+	const int delim_pos = object_name.find(params.delim, params.prefix.size());
 	if (delim_pos >= 0) {
 	  // run either the code where delimiter filtering is done a)
 	  // in the OSD/CLS or b) here.
@@ -2219,10 +2540,10 @@ int RGWRados::Bucket::List::list_objects_ordered(
 	    // find one delimiter at the end if it finds any after the
 	    // prefix
 	    if (delim_pos !=
-		int(obj.name.length() - params.delim.length())) {
+		int(object_name.length() - params.delim.length())) {
 	      ldpp_dout(dpp, 0) << "WARNING: " << __func__ <<
 		" found delimiter in place other than the end of "
-		"the prefix; obj.name=" << obj.name <<
+		"the prefix; obj.name=" << object_name <<
 		", prefix=" << params.prefix << dendl;
 	    }
 	    if (common_prefixes) {
@@ -2235,7 +2556,7 @@ int RGWRados::Bucket::List::list_objects_ordered(
 		goto done;
 	      }
 
-	      (*common_prefixes)[obj.name] = true;
+	      (*common_prefixes)[object_name] = true;
 	      count++;
 	    }
 
@@ -2252,7 +2573,7 @@ int RGWRados::Bucket::List::list_objects_ordered(
 
 	    /* extract key -with trailing delimiter- for CommonPrefix */
 	    string prefix_key =
-	      obj.name.substr(0, delim_pos + params.delim.length());
+	      object_name.substr(0, delim_pos + params.delim.length());
 
 	    if (common_prefixes &&
 		common_prefixes->find(prefix_key) == common_prefixes->end()) {
@@ -2290,20 +2611,22 @@ int RGWRados::Bucket::List::list_objects_ordered(
       ldpp_dout(dpp, 20) << __func__ <<
 	": adding entry " << entry.key << " to result" << dendl;
 
+      // Reserve only when emitting a row, bounded by this batch and the remaining limit:
+      if (result->size() == result->capacity()) {
+        result->reserve(result->size() + std::min<std::size_t>(max - count, ent_map.end() - eiter));
+      }
       result->emplace_back(std::move(entry));
       count++;
     } // eiter for loop
 
-    // NOTE: the following conditional is needed by older versions of
-    // the OSD that don't do delimiter filtering on the CLS side; once
-    // we reach version 16 of ceph, the following conditional and the
-    // code within can be removed
+    // Older OSDs and custom name filters group delimiters in this reader.
     if (!cls_filtered && !params.delim.empty()) {
+      const auto marker_name = delimiter_index_name(cur_marker);
       int marker_delim_pos =
-	cur_marker.name.find(params.delim, cur_prefix.size());
+	marker_name.find(params.delim, cur_prefix.size());
       if (marker_delim_pos >= 0) {
 	std::string skip_after_delim =
-	  cur_marker.name.substr(0, marker_delim_pos);
+	  marker_name.substr(0, marker_delim_pos);
         skip_after_delim.append(after_delim_s);
 
         ldpp_dout(dpp, 20) << __func__ <<
@@ -2377,9 +2700,7 @@ int RGWRados::Bucket::List::list_objects_unordered(const DoutPrefixProvider *dpp
 						   bool* is_truncated,
                                                    optional_yield y)
 {
-  RGWRados *store = target->get_store();
-  int shard_id = target->get_shard_id();
-  const auto& current_index = target->get_bucket_info().layout.current_index;
+  const auto& current_index = bucket_info.layout.current_index;
 
   int count = 0;
   bool truncated = true;
@@ -2419,7 +2740,7 @@ int RGWRados::Bucket::List::list_objects_unordered(const DoutPrefixProvider *dpp
     ent_list.reserve(read_ahead);
 
     int r = store->cls_bucket_list_unordered(dpp,
-                                             target->get_bucket_info(),
+                                             bucket_info,
                                              current_index,
                                              shard_id,
 					     cur_marker,
@@ -2429,11 +2750,13 @@ int RGWRados::Bucket::List::list_objects_unordered(const DoutPrefixProvider *dpp
 					     ent_list,
 					     &truncated,
 					     &cur_marker,
-                                             y);
+                                             y,
+                                             params.force_check_filter,
+                                             salad_catalog_generation);
     if (r < 0) {
       ldpp_dout(dpp, 0) << "ERROR: " << __func__ <<
 	" cls_bucket_list_unordered returned " << r << " for " <<
-	target->get_bucket_info().bucket << dendl;
+	bucket_info.bucket << dendl;
       return r;
     }
 
@@ -2491,6 +2814,14 @@ int RGWRados::Bucket::List::list_objects_unordered(const DoutPrefixProvider *dpp
         ldpp_dout(dpp, 20) << __func__ <<
 	  ": skipping \"" << index_key <<
 	  "\" because doesn't match filter" << dendl;
+        continue;
+      }
+
+      if (params.access_list_filter) {
+        obj.name = std::move(index_key.name);
+      }
+
+      if (!std::empty(params.after_key) && obj.name <= params.after_key) {
         continue;
       }
 
@@ -3098,6 +3429,7 @@ int RGWRados::BucketShard::init(const rgw_bucket& _bucket,
   if (ret < 0) {
     return ret;
   }
+  salad_catalog_enrolled = bucket_info_p->salad_catalog_enrolled();
 
   string oid;
 
@@ -3115,6 +3447,7 @@ int RGWRados::BucketShard::init(const DoutPrefixProvider *dpp, const RGWBucketIn
                                 const rgw_obj& obj, optional_yield y)
 {
   bucket = bucket_info.bucket;
+  salad_catalog_enrolled = bucket_info.salad_catalog_enrolled();
 
   int ret = store->svc.bi_rados->open_bucket_index_shard(dpp, bucket_info,
 							 obj.get_hash_object(),
@@ -3136,6 +3469,7 @@ int RGWRados::BucketShard::init(const DoutPrefixProvider *dpp,
 {
   bucket = bucket_info.bucket;
   shard_id = sid;
+  salad_catalog_enrolled = bucket_info.salad_catalog_enrolled();
 
   int ret = store->svc.bi_rados->open_bucket_index_shard(dpp, bucket_info, index,
                                                          shard_id, &bucket_obj);
@@ -3290,7 +3624,7 @@ int RGWRados::swift_versioning_copy(RGWObjectCtx& obj_ctx,
                NULL, /* string *petag */
                NULL, /* void (*progress_cb)(off_t, void *) */
                NULL, /* void *progress_data */
-               NULL, /* rgw::sal::DataProcessorFactory *dp_factory */
+               NULL, /* rgw::DataProcessorFactory *dp_factory */
                dpp,
                y,
                no_trace);
@@ -3393,7 +3727,7 @@ int RGWRados::swift_versioning_restore(RGWObjectCtx& obj_ctx,
                        nullptr,       /* string *petag */
                        nullptr,       /* void (*progress_cb)(off_t, void *) */
                        nullptr,       /* void *progress_data */
-                       nullptr,       /* rgw::sal::DataProcessorFactory *dp_factory */
+                       nullptr,       /* rgw::DataProcessorFactory *dp_factory */
                        dpp,
                        y,
                        no_trace);
@@ -3422,6 +3756,12 @@ int RGWRados::swift_versioning_restore(RGWObjectCtx& obj_ctx,
                                   handler, y);
 }
 
+// RADOS version assertions report either mismatch direction; match an ID-tag failure:
+static int atomic_test_error(const int result)
+{
+  return -ERANGE == result || -EOVERFLOW == result ? -ECANCELED : result;
+}
+
 int RGWRados::Object::Write::_do_write_meta(uint64_t size, uint64_t accounted_size,
                                            map<string, bufferlist>& attrs,
                                            bool assume_noent, void *_index_op,
@@ -3430,6 +3770,11 @@ int RGWRados::Object::Write::_do_write_meta(uint64_t size, uint64_t accounted_si
 {
   RGWRados::Bucket::UpdateIndex *index_op = static_cast<RGWRados::Bucket::UpdateIndex *>(_index_op);
   RGWRados *store = target->get_store();
+  auto& mutation_state = result.mutation_state;
+  int post_commit_error = 0;
+  const bool accept_superseded = !meta.appendable && !meta.head_version;
+  // Capture the source predicate before any yielding state/index work.
+  auto initialization_version = meta.multipart_reservation;
 
   ObjectWriteOperation op;
 #ifdef WITH_LTTNG
@@ -3464,6 +3809,41 @@ int RGWRados::Object::Write::_do_write_meta(uint64_t size, uint64_t accounted_si
   bool is_olh = state->is_olh;
 
   bool reset_obj = (meta.flags & PUT_OBJ_CREATE) != 0;
+  const bool exclusive = (meta.flags & PUT_OBJ_EXCL) != 0;
+  const bool retained_head = rgw::restore::publication_tombstone(state->size, state->attrset);
+  // Only visible journal records consume a full acknowledged attribute snapshot:
+  const bool capture_metadata = store->salad_metadata_journal_enabled() && obj.key.ns.empty() &&
+    !target->get_bucket_info().is_indexless() &&
+    (RGWObjCategory::Main == meta.category || RGWObjCategory::CloudTiered == meta.category);
+  ceph::buffer::list stored_pg_version;
+  if (initialization_version && (!meta.multipart || meta.flags ||
+      !initialization_version->ver || initialization_version->tag.empty())) {
+    return -EINVAL;
+  }
+  if (meta.multipart && !exclusive && !initialization_version) {
+    return -EINVAL;
+  }
+  if (meta.multipart && (!state->is_atomic || meta.ptag || index_op->is_prepared() ||
+                         !index_op->get_optag()->empty() || attrs.contains(RGW_ATTR_ID_TAG) ||
+                         attrs.contains(::rgw::multipart::metadata_reservation_attribute) ||
+                         (meta.rmattrs && (meta.rmattrs->contains(RGW_ATTR_ID_TAG) ||
+                           meta.rmattrs->contains(::rgw::multipart::metadata_reservation_attribute))))) {
+    return -EINVAL; // Each creation binds one fresh atomic submission.
+  }
+  if (exclusive) {
+    if (retained_head) {
+      op.assert_version(state->epoch);
+    }
+    op.create(!retained_head);
+  }
+  if (initialization_version) {
+    op.assert_exists();
+    cls_version_check(op, *initialization_version, VER_COND_EQ);
+    bufferlist marker;
+    marker.append(::rgw::multipart::metadata_reservation_value);
+    op.cmpxattr(::rgw::multipart::metadata_reservation_attribute, LIBRADOS_CMPXATTR_OP_EQ, marker);
+    op.rmxattr(::rgw::multipart::metadata_reservation_attribute);
+  }
 
   const string *ptag = meta.ptag;
   if (!ptag && !index_op->get_optag()->empty()) {
@@ -3490,9 +3870,29 @@ int RGWRados::Object::Write::_do_write_meta(uint64_t size, uint64_t accounted_si
   }
   bool guard = ((target->manifest) || (target->state->obj_tag.length() != 0)) && (!target->state->fake_tag);
   bool set_attr_id_tag = guard && target->obj.key.instance.empty() && (meta.if_nomatch == nullptr || meta.if_nomatch != "*"sv);
-  r = target->prepare_atomic_modification(rctx.dpp, op, reset_obj, ptag, meta.modify_tail, set_attr_id_tag, rctx.y);
+  // Append supplies a version fallback; read-bound writes retain their explicit observation.
+  auto head_version = meta.head_version;
+  if (!head_version && meta.appendable && state->exists && !set_attr_id_tag) {
+    head_version = state->epoch;
+  }
+  if (head_version) {
+    if (0 == *head_version) {
+      return -EIO;
+    }
+    op.assert_exists();
+    op.assert_version(*head_version);
+  }
+
+  r = target->prepare_atomic_modification(rctx.dpp, op,
+        reset_obj && (!exclusive || retained_head), ptag, meta.modify_tail,
+        set_attr_id_tag, rctx.y);
   if (r < 0)
     return r;
+
+  if (meta.multipart) {
+    // Even a zero-part upload needs a version that abort can check.
+    cls_version_inc(op);
+  }
 
   if (real_clock::is_zero(meta.set_mtime)) {
     meta.set_mtime = real_clock::now();
@@ -3506,7 +3906,7 @@ int RGWRados::Object::Write::_do_write_meta(uint64_t size, uint64_t accounted_si
       RGWObjectRetention obj_retention(mode, lock_until_date);
       bufferlist bl;
       obj_retention.encode(bl);
-      op.setxattr(RGW_ATTR_OBJECT_RETENTION, bl);
+      attrs.emplace(RGW_ATTR_OBJECT_RETENTION, std::move(bl));
     }
   }
 
@@ -3535,6 +3935,9 @@ int RGWRados::Object::Write::_do_write_meta(uint64_t size, uint64_t accounted_si
   if (meta.rmattrs) {
     for (iter = meta.rmattrs->begin(); iter != meta.rmattrs->end(); ++iter) {
       const string& name = iter->first;
+      if (name.starts_with(rgw::restore::publication_prefix)) {
+        continue;
+      }
       op.rmxattr(name.c_str());
     }
   }
@@ -3549,7 +3952,7 @@ int RGWRados::Object::Write::_do_write_meta(uint64_t size, uint64_t accounted_si
 
     bufferlist bl;
     encode(*meta.manifest, bl);
-    op.setxattr(RGW_ATTR_MANIFEST, bl);
+    attrs.emplace(RGW_ATTR_MANIFEST, std::move(bl));
   }
 
   for (iter = attrs.begin(); iter != attrs.end(); ++iter) {
@@ -3559,6 +3962,23 @@ int RGWRados::Object::Write::_do_write_meta(uint64_t size, uint64_t accounted_si
     if (!bl.length())
       continue;
 
+    if (name.starts_with(rgw::restore::publication_prefix)) {
+      const auto proof = rgw::restore::decode_publication_proof(bl);
+      if (!proof) {
+        return proof.error();
+      }
+      // Preserve the destination's existing proofs through CLS removal; never
+      // import a source object's history as a newly committed publication.
+      if (proof->publication != state->write_tag) {
+        continue;
+      }
+      const auto attempt = std::string_view {name}.substr(
+        std::char_traits<char>::length(rgw::restore::publication_prefix));
+      const std::map<std::string, buffer::list> single {{name, bl}};
+      if (const auto valid = rgw::restore::retained_publication(ref.obj, attempt, single); !valid) {
+        return valid.error();
+      }
+    }
     op.setxattr(name.c_str(), bl);
 
     if (name.compare(RGW_ATTR_ETAG) == 0) {
@@ -3568,7 +3988,12 @@ int RGWRados::Object::Write::_do_write_meta(uint64_t size, uint64_t accounted_si
     }
   }
   if (attrs.find(RGW_ATTR_PG_VER) == attrs.end()) {
-    cls_rgw_obj_store_pg_ver(op, RGW_ATTR_PG_VER);
+    if (capture_metadata) {
+      cls_rgw_obj_store_pg_ver(op, RGW_ATTR_PG_VER, stored_pg_version);
+    }
+    if (!capture_metadata) {
+      cls_rgw_obj_store_pg_ver(op, RGW_ATTR_PG_VER);
+    }
   }
 
   if (attrs.find(RGW_ATTR_SOURCE_ZONE) == attrs.end()) {
@@ -3577,9 +4002,12 @@ int RGWRados::Object::Write::_do_write_meta(uint64_t size, uint64_t accounted_si
     op.setxattr(RGW_ATTR_SOURCE_ZONE, bl);
   }
 
-  if (!storage_class.empty()) {
+  // Restore may replace the index projection below, so retain the head value:
+  const auto stored_storage_class = storage_class;
+
+  if (!std::empty(stored_storage_class)) {
     bufferlist bl;
-    bl.append(storage_class);
+    bl.append(stored_storage_class);
     op.setxattr(RGW_ATTR_STORAGE_CLASS, bl);
   }
 
@@ -3592,12 +4020,12 @@ int RGWRados::Object::Write::_do_write_meta(uint64_t size, uint64_t accounted_si
    */
   auto attr_iter = attrs.find(RGW_ATTR_RESTORE_TYPE);
   if (attr_iter != attrs.end()) {
-    rgw::sal::RGWRestoreType rt;
+    rgw::restore::RGWRestoreType rt;
     bufferlist bl = attr_iter->second;
     auto iter = bl.cbegin();
     decode(rt, iter);
 
-    if (rt == rgw::sal::RGWRestoreType::Temporary) {
+    if (rt == rgw::restore::RGWRestoreType::Temporary) {
       // temporary restore; set storage-class to cloudtier storage class
       auto c_iter = attrs.find(RGW_ATTR_CLOUDTIER_STORAGE_CLASS);
 
@@ -3640,7 +4068,11 @@ int RGWRados::Object::Write::_do_write_meta(uint64_t size, uint64_t accounted_si
 
   if (!index_op->is_prepared()) {
     tracepoint(rgw_rados, prepare_enter, req_id.c_str());
-    r = index_op->prepare(rctx.dpp, CLS_RGW_OP_ADD, &state->write_tag, rctx.y);
+    r = index_op->prepare(rctx.dpp, initialization_version ? CLS_RGW_OP_INITIALIZE :
+                          meta.multipart ? CLS_RGW_OP_CREATE : CLS_RGW_OP_ADD,
+                          &state->write_tag, rctx.y, meta.multipart,
+                          initialization_version ? ref.ioctx.get_id() : -1,
+                          initialization_version ? ref.obj.pool.ns : string {});
     tracepoint(rgw_rados, prepare_exit, req_id.c_str());
     if (r < 0)
       return r;
@@ -3649,12 +4081,22 @@ int RGWRados::Object::Write::_do_write_meta(uint64_t size, uint64_t accounted_si
   auto& ioctx = ref.ioctx;
 
   tracepoint(rgw_rados, operate_enter, req_id.c_str());
-  r = rgw_rados_operate(rctx.dpp, ref.ioctx, ref.obj.oid, std::move(op), rctx.y, 0, &trace, &epoch);
+  mutation_state = MutationState::indeterminate;
+  const auto pg_version_reply = capture_metadata && !attrs.contains(RGW_ATTR_PG_VER);
+  r = rgw_rados_operate(rctx.dpp, ref.ioctx, ref.obj.oid, std::move(op), rctx.y,
+                       pg_version_reply ? librados::OPERATION_RETURNVEC : 0, &trace, &epoch);
+  if (head_version || (exclusive && retained_head)) {
+    r = atomic_test_error(r);
+  }
   tracepoint(rgw_rados, operate_exit, req_id.c_str());
   if (r < 0) { /* we can expect to get -ECANCELED if object was replaced under,
                 or -ENOENT if was removed, or -EEXIST if it did not exist
                 before and now it does */
-    if (r == -EEXIST && assume_noent) {
+    if (-ETIMEDOUT != r) {
+      mutation_state = MutationState::not_committed;
+    }
+
+    if (r == -EEXIST && assume_noent && !exclusive && !initialization_version && accept_superseded) {
       target->invalidate_state();
       return r;
     }
@@ -3666,6 +4108,11 @@ int RGWRados::Object::Write::_do_write_meta(uint64_t size, uint64_t accounted_si
   r = target->complete_atomic_modification(rctx.dpp, meta.keep_tail, rctx.y);
   if (r < 0) {
     ldpp_dout(rctx.dpp, 0) << "ERROR: complete_atomic_modification returned r=" << r << dendl;
+  }
+
+  // A missing scalar reply cannot turn a known head ACK into a cancelled write:
+  if (pg_version_reply && sizeof(uint64_t) != stored_pg_version.length()) {
+    return -EIO;
   }
 
   /**
@@ -3689,15 +4136,100 @@ int RGWRados::Object::Write::_do_write_meta(uint64_t size, uint64_t accounted_si
   }
 
   tracepoint(rgw_rados, complete_enter, req_id.c_str());
-  r = index_op->complete(rctx.dpp, poolid, epoch, index_size, index_accounted_size,
-                        meta.set_mtime, etag, content_type,
-                        storage_class, meta.owner,
-			 meta.category, meta.remove_objs, rctx.y,
-			 meta.user_data, meta.appendable, log_op,
-			 idx_restore_status, idx_restore_expiry_date);
+  {
+    auto committed_attrs = reset_obj || !capture_metadata
+      ? std::map<std::string, ceph::buffer::list> {}
+      : state->attrset;
+    uint64_t head_data_bytes = 0;
+
+    if (capture_metadata) {
+      if (reset_obj) {
+        for (const auto& [name, value] : state->attrset) {
+          if (name.starts_with(RGW_ATTR_OLH_PREFIX)) {
+            committed_attrs.emplace(name, value);
+          }
+        }
+      }
+
+      if (state->is_atomic) {
+        ceph::buffer::list tag;
+
+        tag.append(state->write_tag.c_str(), 1 + std::size(state->write_tag));
+        committed_attrs.insert_or_assign(RGW_ATTR_ID_TAG, tag);
+
+        if (meta.modify_tail) {
+          committed_attrs.insert_or_assign(RGW_ATTR_TAIL_TAG, std::move(tag));
+        }
+      }
+
+      if (state->is_olh) {
+        committed_attrs.insert_or_assign(RGW_ATTR_OLH_ID_TAG, state->olh_tag);
+      }
+
+      if (meta.rmattrs) {
+        for (const auto& attr : *meta.rmattrs) {
+          committed_attrs.erase(attr.first);
+        }
+      }
+
+      for (const auto& [name, value] : attrs) {
+        if (value.length()) {
+          committed_attrs.insert_or_assign(name, value);
+        }
+      }
+
+      if (!attrs.contains(RGW_ATTR_PG_VER)) {
+        committed_attrs.insert_or_assign(RGW_ATTR_PG_VER, std::move(stored_pg_version));
+      }
+
+      if (!attrs.contains(RGW_ATTR_SOURCE_ZONE)) {
+        ceph::buffer::list value;
+
+        encode(store->svc.zone->get_zone_short_id(), value);
+        committed_attrs.insert_or_assign(RGW_ATTR_SOURCE_ZONE, std::move(value));
+      }
+
+      if (!std::empty(stored_storage_class)) {
+        ceph::buffer::list value;
+
+        value.append(stored_storage_class);
+        committed_attrs.insert_or_assign(RGW_ATTR_STORAGE_CLASS, std::move(value));
+      }
+
+      head_data_bytes = reset_obj
+        ? std::uint64_t {0}
+        : manifest ? manifest->get_head_size() : state->size;
+
+      if (meta.manifest) {
+        head_data_bytes = meta.manifest->get_head_size();
+      }
+
+      if (meta.data) {
+        head_data_bytes = meta.data->length();
+      }
+    }
+
+    const RGWRados::Bucket::UpdateIndex::CommittedMetadata committed {
+      .attrs = committed_attrs,
+      .pool = poolid,
+      .epoch = epoch,
+      .head_data_bytes = head_data_bytes
+    };
+
+    r = index_op->complete(
+      rctx.dpp, committed, index_size, index_accounted_size, meta.set_mtime,
+      etag, content_type, storage_class, meta.owner, meta.category,
+      meta.remove_objs, rctx.y, meta.user_data, meta.appendable, log_op,
+      idx_restore_status, idx_restore_expiry_date,
+      versioned_op && meta.olh_epoch, &mutation_state);
+  }
   tracepoint(rgw_rados, complete_exit, req_id.c_str());
-  if (r < 0)
-    goto done_cancel;
+  if (r < 0 && !rgw::native_commit_known(mutation_state)) {
+    // The head committed; retain pending index work rather than cancel it as a no-op:
+    return r;
+  }
+
+  post_commit_error = r;
 
   if (meta.mtime) {
     *meta.mtime = meta.set_mtime;
@@ -3709,7 +4241,20 @@ int RGWRados::Object::Write::_do_write_meta(uint64_t size, uint64_t accounted_si
 
   if (versioned_op && meta.olh_epoch) {
     bool add_log = log_op && store->svc.zone->need_to_log_data();
-    r = store->set_olh(rctx.dpp, target->get_ctx(), target->get_bucket_info(), obj, false, NULL, *meta.olh_epoch, real_time(), false, rctx.y, meta.zones_trace, add_log);
+    auto olh_mutation = MutationState::not_committed;
+
+    // The exact version exists, but it is not current until OLH linking:
+    mutation_state = MutationState::indeterminate;
+
+    r = store->set_olh(
+      rctx.dpp, target->get_ctx(), target->get_bucket_info(), obj, false,
+      nullptr, *meta.olh_epoch, real_time(), false, rctx.y,
+      meta.zones_trace, add_log, false, &olh_mutation);
+
+    if (0 <= r || rgw::native_commit_known(olh_mutation)) {
+      mutation_state = 0 <= r ? MutationState::committed : olh_mutation;
+    }
+
     if (r < 0) {
       return r;
     }
@@ -3737,7 +4282,7 @@ int RGWRados::Object::Write::_do_write_meta(uint64_t size, uint64_t accounted_si
     store->quota_handler->update_stats(meta.bucket_owner, obj.bucket, (orig_exists ? 0 : 1),
                                      accounted_size, orig_size);
   }
-  return 0;
+  return post_commit_error;
 
 done_cancel:
   // if r == -ETIMEDOUT, rgw can't determine whether or not the rados op succeeded
@@ -3752,61 +4297,64 @@ done_cancel:
     meta.canceled = true;
   }
 
-  /* we lost in a race. There are a few options:
-   * - existing object was rewritten (ECANCELED)
-   * - nonexistent object was created (EEXIST)
-   * - object was removed (ENOENT)
-   * should treat it as a success
-   */
-  if (meta.if_match == NULL && meta.if_nomatch == NULL) {
-    if (r == -ECANCELED || r == -ENOENT || r == -EEXIST) {
-      if (meta.mtime) {
-        *meta.mtime = meta.set_mtime;
-      }
-      r = 0;
-    }
-  } else {
-    if (meta.if_match != NULL) {
-      // only overwrite existing object
-      if (strcmp(meta.if_match, "*") == 0) {
-        if (r == -ENOENT) {
-          r = -ERR_PRECONDITION_FAILED;
-        } else if (r == -ECANCELED) {
-          r = 0;
-        }
-      }
-    }
+  if (exclusive || initialization_version) {
+    return r;
+  }
 
-    if (meta.if_nomatch != NULL) {
-      // only create a new object
-      if (strcmp(meta.if_nomatch, "*") == 0) {
-        if (r == -EEXIST) {
-          r = -ERR_PRECONDITION_FAILED;
-        } else if (r == -ENOENT) {
-          r = 0;
-        }
-      }
+  // Plain PUT accepts superseded writes. Append and read-bound writes retain their
+  // observed generation; an index error after head ACK is not such a conflict.
+  const bool generation_conflict = r == -ECANCELED || r == -ENOENT || r == -EEXIST;
+  const bool append_conflict = meta.appendable && generation_conflict &&
+    mutation_state == MutationState::not_committed;
+  if (accept_superseded && !meta.if_match && !meta.if_nomatch && generation_conflict) {
+    if (meta.mtime) {
+      *meta.mtime = meta.set_mtime;
+    }
+    return 0;
+  }
+
+  if (meta.if_match && strcmp(meta.if_match, "*") == 0) {
+    if (r == -ENOENT) {
+      return -ERR_PRECONDITION_FAILED;
+    }
+    if (accept_superseded && r == -ECANCELED) {
+      return 0;
     }
   }
 
-  return r;
+  if (meta.if_nomatch && strcmp(meta.if_nomatch, "*") == 0) {
+    if (r == -EEXIST) {
+      return -ERR_PRECONDITION_FAILED;
+    }
+    if (accept_superseded && r == -ENOENT) {
+      return 0;
+    }
+  }
+
+  return append_conflict ? -ERR_OPERATION_ABORTED : r;
 }
 
 int RGWRados::Object::Write::write_meta(uint64_t size, uint64_t accounted_size,
                                         map<string, bufferlist>& attrs, const req_context& rctx,
                                         jspan_context& trace, bool log_op)
 {
+  result.mutation_state = MutationState::not_committed;
+
   RGWBucketInfo& bucket_info = target->get_bucket_info();
 
   RGWRados::Bucket bop(target->get_store(), bucket_info);
   RGWRados::Bucket::UpdateIndex index_op(&bop, target->get_obj());
   index_op.set_zones_trace(meta.zones_trace);
   
-  bool assume_noent = (meta.if_match == NULL && meta.if_nomatch == NULL);
+  const bool initialization = meta.multipart_reservation.has_value();
+  const bool accept_superseded = !meta.appendable && !meta.head_version;
+  // A read-bound write names an existing head, including distinct null/OLH cache aliases.
+  bool assume_noent = !meta.head_version && !meta.if_match && !meta.if_nomatch;
   int r = 0;
   if (assume_noent) {
     r = _do_write_meta(size, accounted_size, attrs, assume_noent, (void *)&index_op, rctx, trace, log_op);
-    if (r == -EEXIST) {
+    if (r == -EEXIST && MutationState::not_committed == result.mutation_state &&
+        !(meta.flags & PUT_OBJ_EXCL) && !initialization && accept_superseded) {
       assume_noent = false;
     }
   }
@@ -3820,13 +4368,12 @@ class RGWRadosPutObj : public RGWHTTPStreamRWRequest::ReceiveCB
 {
   const DoutPrefixProvider *dpp;
   CephContext* cct;
-  rgw::sal::DataProcessor *filter;
+  rgw::DataProcessor *filter;
   boost::optional<RGWPutObj_Compress>& compressor;
   bool try_etag_verify;
   rgw::putobj::etag_verifier_ptr etag_verifier;
   boost::optional<rgw::putobj::ChunkProcessor> buffering;
   CompressorRef& plugin;
-  rgw::sal::ObjectProcessor *processor;
   void (*progress_cb)(off_t, void *);
   void *progress_data;
   bufferlist extra_data_bl, manifest_bl;
@@ -3849,29 +4396,28 @@ class RGWRadosPutObj : public RGWHTTPStreamRWRequest::ReceiveCB
     @todo drop src_bucket_perms and src_obj in T+2 release.
   */
  const rgw_obj& src_obj;
- const std::optional<RGWUserPermHandler::Bucket>& src_bucket_perms;
+ const RGWUserPermHandler::Bucket* const src_bucket_perms;
 
 public:
   RGWRadosPutObj(const DoutPrefixProvider *dpp,
                  CephContext* cct,
                  CompressorRef& plugin,
                  boost::optional<RGWPutObj_Compress>& compressor,
-                 rgw::sal::ObjectProcessor *p,
+                 rgw::DataProcessor *p,
                  void (*_progress_cb)(off_t, void *),
                  void *_progress_data,
                  std::function<int(map<string, bufferlist>&)> _attrs_handler,
                  const rgw_obj& src_obj,
-                 const std::optional<RGWUserPermHandler::Bucket>& _src_bucket_perms = std::nullopt) :
+                 const RGWUserPermHandler::Bucket* _src_bucket_perms = nullptr) :
                        dpp(dpp),
                        cct(cct),
                        filter(p),
                        compressor(compressor),
                        try_etag_verify(cct->_conf->rgw_sync_obj_etag_verify),
                        plugin(plugin),
-                       processor(p),
                        progress_cb(_progress_cb),
                        progress_data(_progress_data),
-                       attrs_handler(_attrs_handler),
+                       attrs_handler(std::move(_attrs_handler)),
                        src_obj(src_obj),
                        src_bucket_perms(_src_bucket_perms) {}
 
@@ -4032,6 +4578,16 @@ public:
   }
 
   int flush() {
+    if (extra_data_left) {
+      return -EIO;
+    }
+    // Empty bodies still initialize the writer and its filters exactly once.
+    if (need_to_process_attrs) {
+      const int ret = process_attrs();
+      if (ret < 0) {
+        return ret;
+      }
+    }
     return filter->process({}, data_len);
   }
 
@@ -4393,9 +4949,17 @@ int RGWRados::reindex_obj(rgw::sal::Driver* driver,
 
   // note: we can skip calling prepare() since there's no transaction
   // and we don't specify a write tag (i.e., transaction tag)
+  const RGWRados::Bucket::UpdateIndex::CommittedMetadata committed {
+    .attrs = attr_set,
+    .pool = pool_id,
+    .epoch = head_state->epoch,
+    .head_data_bytes = head_manifest
+      ? head_manifest->get_head_size()
+      : head_state->size
+  };
+
   ret = update_idx.complete(dpp,
-			    pool_id,
-			    0, // bucket index epoch
+			    committed,
 			    head_state->size,
 			    head_state->accounted_size,
 			    head_state->mtime,
@@ -4852,7 +5416,7 @@ int RGWRados::fetch_remote_obj(RGWObjectCtx& dest_obj_ctx,
                         return ret;
                       }
                       return 0;
-                    }, src_obj, src_bucket_perms);
+                    }, src_obj, src_bucket_perms ? &*src_bucket_perms : nullptr);
 
   string etag;
   real_time set_mtime;
@@ -5085,7 +5649,7 @@ int RGWRados::fetch_remote_obj(RGWObjectCtx& dest_obj_ctx,
     ret = processor.complete(accounted_size, etag, mtime, set_mtime,
                              attrs, rgw::cksum::no_cksum, delete_at, dest_if_match, dest_if_nomatch,
 			     nullptr, zones_trace, &canceled, rctx,
-			     rgw::sal::FLAG_LOG_OP);
+			     true);
     if (ret < 0) {
       goto set_err_state;
     }
@@ -5239,11 +5803,16 @@ int RGWRados::copy_obj(RGWObjectCtx& src_obj_ctx,
                string *petag,
                void (*progress_cb)(off_t, void *),
                void *progress_data,
-               rgw::sal::DataProcessorFactory *dp_factory,
+               rgw::DataProcessorFactory *dp_factory,
                const DoutPrefixProvider *dpp,
                optional_yield y,
-               jspan_context& trace)
+               jspan_context& trace,
+               rgw::mutation_state *mutation_state)
 {
+  if (mutation_state) {
+    *mutation_state = rgw::mutation_state::not_committed;
+  }
+
   int ret;
   uint64_t obj_size;
   rgw_obj shadow_obj = dest_obj;
@@ -5272,6 +5841,11 @@ int RGWRados::copy_obj(RGWObjectCtx& src_obj_ctx,
   if (remote_dest && (dest_if_match || dest_if_nomatch)) {
     ldpp_dout(dpp, 10) << "destination If-Match/If-None-Match not supported when the dest bucket is remote" << dendl;
     return -ERR_NOT_IMPLEMENTED;
+  }
+
+  // Native remote-copy completion does not report a local commit state:
+  if (mutation_state && (remote_src || !source_zone.empty() || remote_dest)) {
+    return -ENOTSUP;
   }
 
   ldpp_dout(dpp, 5) << "Copy object " << src_obj.bucket << ":" << src_obj.get_oid() << " => " << dest_obj.bucket << ":" << dest_obj.get_oid() << dendl;
@@ -5477,10 +6051,11 @@ int RGWRados::copy_obj(RGWObjectCtx& src_obj_ctx,
     attrs.erase(RGW_ATTR_CRYPT_PARTS);
     attrs.erase(RGW_ATTR_CRYPT_PART_NUMS);
     attrs.erase(RGW_ATTR_CRYPT_PREFETCH_ALIGN);
-    return copy_obj_data(dest_obj_ctx, owner, dest_bucket_info, dest_placement, read_op, obj_size - 1, dest_obj,
-                         mtime, real_time(), attrs, olh_epoch, delete_at, petag,
-                         dest_if_match, dest_if_nomatch, dp_factory, dpp, y,
-                         astate->accounted_size);
+    return copy_obj_data(
+      dest_obj_ctx, owner, dest_bucket_info, dest_placement, read_op,
+      obj_size - 1, dest_obj, mtime, real_time(), attrs, olh_epoch,
+      delete_at, petag, dest_if_match, dest_if_nomatch, dp_factory, dpp, y, astate->accounted_size, true, nullptr,
+      mutation_state);
   }
 
   /* This has been in for 2 years, so we can safely assume amanifest is not NULL */
@@ -5589,9 +6164,26 @@ int RGWRados::copy_obj(RGWObjectCtx& src_obj_ctx,
   write_op.meta.if_nomatch = dest_if_nomatch;
   write_op.meta.modify_tail = !copy_itself;
   write_op.meta.keep_tail = copy_itself;
+  write_op.meta.report_mutation_state = nullptr != mutation_state;
 
-  ret = write_op.write_meta(obj_size, astate->accounted_size, attrs, rctx, trace);
+  {
+    auto conclude_copy = make_scope_guard([&] {
+      if (mutation_state) {
+        *mutation_state = write_op.result.mutation_state;
+      }
+    });
+
+    ret = write_op.write_meta(obj_size, astate->accounted_size, attrs, rctx, trace);
+  }
+
   if (ret < 0) {
+    // Once the mutation may have committed, dropping the acquired tail
+    // references can corrupt a live destination. A possible leak on an
+    // indeterminate outcome is recoverable; missing live data is not:
+    if (rgw::mutation_state::not_committed != write_op.result.mutation_state) {
+      return ret;
+    }
+
     goto done_ret;
   }
 
@@ -5655,12 +6247,13 @@ int RGWRados::copy_obj_data(RGWObjectCtx& obj_ctx,
                string *petag,
                const char *dest_if_match,
                const char *dest_if_nomatch,
-               rgw::sal::DataProcessorFactory *dp_factory,
+               rgw::DataProcessorFactory *dp_factory,
                const DoutPrefixProvider *dpp,
                optional_yield y,
                uint64_t src_accounted_size,
                bool log_op,
-               bool *pcanceled)
+               bool *pcanceled,
+               rgw::mutation_state *mutation_state)
 {
   string tag;
   append_rand_alpha(cct, tag, tag, 32);
@@ -5675,12 +6268,12 @@ int RGWRados::copy_obj_data(RGWObjectCtx& obj_ctx,
   DataProcessorFilter aoproc_filter(&aoproc);
   RGWGetObj_Filter *filter = &aoproc_filter;
   if (dp_factory) {
-    int ret = dp_factory->set_writer(&aoproc, attrs, dpp, y);
-    if (ret < 0) {
-      return ret;
+    const auto bound = dp_factory->set_writer(aoproc, attrs, dpp, y);
+    if (!bound) {
+      return bound.error();
     }
 
-    filter = dp_factory->get_filter();
+    filter = &bound->get();
   }
 
   int ret = aoproc.prepare(y);
@@ -5705,9 +6298,8 @@ int RGWRados::copy_obj_data(RGWObjectCtx& obj_ctx,
     return ret;
   }
 
-  if (dp_factory) {
-    dp_factory->finalize_attrs(attrs);
-  }
+  const auto transformed_size = dp_factory
+    ? dp_factory->finalize_attrs(attrs) : std::nullopt;
 
   string etag;
   auto iter = attrs.find(RGW_ATTR_ETAG);
@@ -5737,9 +6329,7 @@ int RGWRados::copy_obj_data(RGWObjectCtx& obj_ctx,
                                 : (src_accounted_size ? src_accounted_size : ofs);
   }
 
-  if (dp_factory) {
-    accounted_size = dp_factory->get_accounted_size(accounted_size);
-  }
+  accounted_size = transformed_size.value_or(accounted_size);
 
   // for testing: hold the copy after reading the source and before writing
   // the head, to reproduce a race with a concurrent overwrite
@@ -5762,7 +6352,7 @@ int RGWRados::copy_obj_data(RGWObjectCtx& obj_ctx,
   return aoproc.complete(accounted_size, etag, mtime, set_mtime, attrs,
 			    rgw::cksum::no_cksum, delete_at,
                             dest_if_match, dest_if_nomatch, nullptr, nullptr, pcanceled, rctx,
-                            log_op ? rgw::sal::FLAG_LOG_OP : 0);
+                            log_op, mutation_state);
 }
 
 int fixup_manifest_to_parts_len(const DoutPrefixProvider *dpp, rgw::sal::Attrs &src_attrs) {
@@ -5909,7 +6499,7 @@ int RGWRados::transition_obj(RGWObjectCtx& obj_ctx,
     (void) decode_policy(dpp, i->second, &owner);
   }
 
-  rgw::sal::DataProcessorFactory* dp_factory = nullptr;
+  rgw::DataProcessorFactory* dp_factory = nullptr;
   std::optional<RGWTransitionDPF> transition_dpf;
 
   const auto& compression_type =
@@ -5939,12 +6529,7 @@ int RGWRados::transition_obj(RGWObjectCtx& obj_ctx,
    * "random" never matches because the stored codec is concrete
    * (e.g. "zlib") while the config string stays "random".
    */
-  bool already_matches =
-      dest_compression != "random" &&
-      ((!src_compressed && dest_compression == "none") ||
-       (src_compressed && cs_info.compression_type == dest_compression));
-
-  bool need_recompress = !already_matches;
+  bool need_recompress = !rgw_compression_matches(cs_info.compression_type, dest_compression);
 
   /*
    * Retrieve the decryption key when the source is encrypted
@@ -6044,7 +6629,8 @@ int RGWRados::transition_obj(RGWObjectCtx& obj_ctx,
   return 0;
 }
 
-int RGWRados::restore_obj_from_cloud(RGWLCCloudTierCtx& tier_ctx,
+int RGWRados::restore_obj_from_cloud(const rgw::cloud_tier::object_source& source,
+                             const rgw_placement_rule& source_placement,
                              RGWObjectCtx& obj_ctx,
                              RGWBucketInfo& dest_bucket_info,
                              const rgw_obj& dest_obj,
@@ -6053,7 +6639,12 @@ int RGWRados::restore_obj_from_cloud(RGWLCCloudTierCtx& tier_ctx,
 			     bool& in_progress,
 			     uint64_t& size,
                              const DoutPrefixProvider *dpp,
-                             optional_yield y) {
+                             optional_yield y, const std::string_view restore_attempt,
+                             const rgw::restore::completion_delivery *completion) {
+
+  if (days && *days == 0) {
+    return -EINVAL;
+  }
 
   //XXX: read below from attrs .. check transition_obj()
   ACLOwner owner;
@@ -6063,7 +6654,12 @@ int RGWRados::restore_obj_from_cloud(RGWLCCloudTierCtx& tier_ctx,
   int ret = 0;
   bufferlist t, t_tier;
   string tag;
-  append_rand_alpha(cct, tag, tag, 32);
+  if (restore_attempt.empty()) {
+    append_rand_alpha(cct, tag, tag, 32);
+  }
+  if (!restore_attempt.empty()) {
+    tag = std::string {restore_attempt} + ".restored." + gen_rand_alphanumeric(cct, 32);
+  }
   auto aio = rgw::make_throttle(cct->_conf->rgw_put_obj_min_window_size, y);
   using namespace rgw::putobj;
   jspan_context no_trace{false, false};
@@ -6087,31 +6683,27 @@ int RGWRados::restore_obj_from_cloud(RGWLCCloudTierCtx& tier_ctx,
  
   void (*progress_cb)(off_t, void *) = NULL;
   void *progress_data = NULL;
-  bool cb_processed = false;
   boost::optional<RGWPutObj_Compress> compressor;
   CompressorRef plugin;
-  rgw_placement_rule dest_placement(dest_bucket_info.placement_rule, tier_ctx.restore_storage_class);
+  const auto& placement = tier_config.tier_placement;
+  rgw_placement_rule dest_placement(dest_bucket_info.placement_rule, placement.restore_storage_class);
 
   // check if the dest placement is still valid
-  if (!tier_ctx.driver->valid_placement(dest_placement)) {
+  if (!svc.zone->get_zone_params().valid_placement(dest_placement)) {
     ret = -EINVAL;
     ldpp_dout(dpp, 0) << "ERROR: non existent restore storage class:"
-	  	      << tier_ctx.restore_storage_class
+                      << placement.restore_storage_class
 		      << ". Restore of object(" << dest_obj << ") , failed, ret="
 		      << ret << dendl;
     return ret;
   }
 
+  uint64_t source_head_version = 0;
   RGWRadosPutObj cb(dpp, cct, plugin, compressor, &processor, progress_cb, progress_data,
-                    [&](map<string, bufferlist> obj_attrs) {
+                    [&](const auto&) {
                       processor.set_tail_placement(dest_placement);
 
-                      ret = processor.prepare(rctx.y);
-                      if (ret < 0) {
-                        return ret;
-                      }
-                      cb_processed = true;
-                      return 0;
+                      return processor.prepare(rctx.y, source_head_version);
                     }, dest_obj);
 
   // fetch mtime of the object and other attrs of the object
@@ -6120,11 +6712,41 @@ int RGWRados::restore_obj_from_cloud(RGWLCCloudTierCtx& tier_ctx,
   RGWRados::Object::Read read_op(&op_target);
   read_op.params.lastmod = &mtime;
   read_op.params.attrs = &attrs;
+  read_op.params.epoch = &source_head_version;
 
   ret = read_op.prepare(y, dpp);
   if (ret < 0) {
     ldpp_dout(dpp, 0) << "Restoring object(" << dest_obj << ") , read_op failed ret=" << ret << dendl;
     return ret;
+  }
+
+  if (source_head_version == 0) {
+    return -EIO;
+  }
+  if (!restore_attempt.empty()) {
+    const auto tag = attrs.find(RGW_ATTR_ID_TAG);
+    const auto status = rgw::restore::read_restore_status(attrs);
+    if (tag == attrs.end() || !rgw::restore::restore_attempt_tag_matches(
+          restore_attempt, rgw::restore::RGWRestoreStatus::RestoreAlreadyInProgress, tag->second) || !status ||
+        *status != rgw::restore::RGWRestoreStatus::RestoreAlreadyInProgress) {
+      // Read::prepare may select a different cache entry for an explicit null version.
+      // Recheck ownership before fetching; publication also asserts this head's version.
+      return -ECANCELED;
+    }
+  }
+  const auto acl = attrs.find(RGW_ATTR_ACL);
+  if (acl == attrs.end()) {
+    return -EIO;
+  }
+  ret = decode_policy(dpp, acl->second, &owner);
+  if (ret < 0) {
+    return -EIO;
+  }
+  processor.set_owner(std::move(owner));
+  // Retain the observed RGW identity across cloud header projection.
+  bufferlist source_etag;
+  if (const auto found = attrs.find(RGW_ATTR_ETAG); found != attrs.end()) {
+    source_etag = found->second;
   }
 
   // For Permanent restore, `log_op` depends on flag set on the bucket->get_info().flags
@@ -6134,19 +6756,19 @@ int RGWRados::restore_obj_from_cloud(RGWLCCloudTierCtx& tier_ctx,
   string etag;
   real_time set_mtime;
   std::map<std::string, std::string> headers;
+  const rgw::cloud_tier::object_response response {
+    headers, &set_mtime, etag, accounted_size, attrs, &cb
+  };
   ldpp_dout(dpp, 20) << "Fetching from cloud, object:" << dest_obj << dendl;
   if (tier_config.tier_placement.tier_type == "cloud-s3-glacier") {
     ldpp_dout(dpp, 20) << "Restoring  object:" << dest_obj << " from the cloud" << dendl;
     RGWZoneGroupTierS3Glacier& glacier_params = tier_config.tier_placement.s3_glacier;
-    ret = rgw_cloud_tier_restore_object(tier_ctx, headers,
-                                &set_mtime, etag, accounted_size,
-                                attrs, days, glacier_params, in_progress, &cb);
+    ret = rgw::cloud_tier::restore_object(
+      dpp, source, days, glacier_params, in_progress, response, y);
   } else {
     ldpp_dout(dpp, 20) << "Fetching  object:" << dest_obj << "from the cloud" <<  dendl;
-    ret = retry_on_transient_error(tier_ctx.y, dpp, cct, __func__, [&]() {
-      return rgw_cloud_tier_get_object(tier_ctx, false, headers,
-                                       &set_mtime, etag, accounted_size,
-                                       attrs, &cb);
+    ret = retry_on_transient_error(y, dpp, cct, __func__, [&]() {
+      return rgw::cloud_tier::read_object(dpp, source, false, response, y);
     });
     in_progress = false;
   }
@@ -6157,13 +6779,8 @@ int RGWRados::restore_obj_from_cloud(RGWLCCloudTierCtx& tier_ctx,
   }
 
   if (in_progress) {
-    ldpp_dout(tier_ctx.dpp, 20) << "Restoring object:" << dest_obj << " still in progress; returning " << dendl;
+    ldpp_dout(dpp, 20) << "Restoring object:" << dest_obj << " still in progress; returning " << dendl;
     return ret;
-  }
-
-  if (!cb_processed) { 
-    ldpp_dout(dpp, 20) << "Callback not processed, object:" << dest_obj << dendl;
-    return -EIO; 
   }
 
   ret = cb.flush();
@@ -6179,6 +6796,22 @@ int RGWRados::restore_obj_from_cloud(RGWLCCloudTierCtx& tier_ctx,
     return ret;
   }
 
+  if (source_etag.length()) {
+    etag = rgw_bl_str(source_etag);
+    attrs.insert_or_assign(RGW_ATTR_ETAG, std::move(source_etag));
+  }
+
+  const auto logical = rgw::multipart::read_layout(attrs);
+  if (!logical) {
+    return logical.error();
+  }
+  if (*logical) {
+    if (const int error = rgw::multipart::check_layout(**logical, attrs, accounted_size);
+        error < 0) {
+      return error;
+    }
+  }
+
   {
     if (!olh_epoch) {
       const auto aiter = attrs.find("x-amz-meta-rgwx-versioned-epoch");
@@ -6186,8 +6819,6 @@ int RGWRados::restore_obj_from_cloud(RGWLCCloudTierCtx& tier_ctx,
         std::optional<uint64_t> olh_ep = ceph::parse<uint64_t>(rgw_bl_str(aiter->second));
         if (olh_ep) {
           olh_epoch = *olh_ep;
-   	  // update in tier_ctx too
-	  tier_ctx.o.versioned_epoch = *olh_ep;
         }
         attrs.erase(aiter);
       }
@@ -6202,7 +6833,7 @@ int RGWRados::restore_obj_from_cloud(RGWLCCloudTierCtx& tier_ctx,
 
   {
     bufferlist bl;
-    encode(rgw::sal::RGWRestoreStatus::CloudRestored, bl);
+    encode(rgw::restore::RGWRestoreStatus::CloudRestored, bl);
     attrs[RGW_ATTR_RESTORE_STATUS] = std::move(bl);
   }
 
@@ -6215,8 +6846,12 @@ int RGWRados::restore_obj_from_cloud(RGWLCCloudTierCtx& tier_ctx,
 
   real_time delete_at = real_time();
   if (days) { //temp copy; do not change mtime and set expiry date
-    ceph::real_time expiration_date ;
-    (void)restore->get_expiration_date(dpp, days.value(), expiration_date);
+    const auto expiration = rgw::restore::restore_expiration(
+      restore_time, *days, cct->_conf->rgw_restore_debug_interval);
+    if (!expiration) {
+      return -EINVAL;
+    }
+    const auto expiration_date = *expiration;
 
     delete_at = expiration_date;
 
@@ -6231,21 +6866,21 @@ int RGWRados::restore_obj_from_cloud(RGWLCCloudTierCtx& tier_ctx,
       bufferlist bl;
       bl.clear();
       using ceph::encode;
-      encode(rgw::sal::RGWRestoreType::Temporary, bl);
+      encode(rgw::restore::RGWRestoreType::Temporary, bl);
       attrs[RGW_ATTR_RESTORE_TYPE] = std::move(bl);
       ldpp_dout(dpp, 20) << "Temporary restore, object:" << dest_obj << dendl;
     }
     {
-      string sc = tier_ctx.storage_class;
+      string sc = source_placement.get_storage_class();
       bufferlist bl;
       bl.append(sc.c_str(), sc.size());
       attrs[RGW_ATTR_CLOUDTIER_STORAGE_CLASS] = std::move(bl);
-      ldpp_dout(dpp, 20) << "Setting RGW_ATTR_CLOUDTIER_STORAGE_CLASS: " << tier_ctx.storage_class << dendl;
+      ldpp_dout(dpp, 20) << "Setting RGW_ATTR_CLOUDTIER_STORAGE_CLASS: " << sc << dendl;
     }
     // set tier-config only for temp restored objects, as
     // permanent copies will be treated as regular objects
     {
-      t.append(tier_ctx.tier_type);
+      t.append(placement.tier_type);
       encode(tier_config, t_tier);
       attrs[RGW_ATTR_CLOUD_TIER_TYPE] = t;
       attrs[RGW_ATTR_CLOUD_TIER_CONFIG] = t_tier;
@@ -6259,7 +6894,7 @@ int RGWRados::restore_obj_from_cloud(RGWLCCloudTierCtx& tier_ctx,
       bufferlist bl;
       bl.clear();
       using ceph::encode;
-      encode(rgw::sal::RGWRestoreType::Permanent, bl);
+      encode(rgw::restore::RGWRestoreType::Permanent, bl);
       attrs[RGW_ATTR_RESTORE_TYPE] = std::move(bl);
       ldpp_dout(dpp, 20) << "Permanent restore, object:" << dest_obj << dendl;
     }
@@ -6278,15 +6913,43 @@ int RGWRados::restore_obj_from_cloud(RGWLCCloudTierCtx& tier_ctx,
   for (auto& iter: attrs) {
     ldpp_dout(dpp, 30) << "Restore attrs set: " << iter.first << dendl;
   }
+  if (!restore_attempt.empty()) {
+    // Source attributes must not overwrite the writer's fresh operation tags.
+    attrs.erase(RGW_ATTR_ID_TAG);
+    attrs.erase(RGW_ATTR_TAIL_TAG);
+  }
   // XXX: handle COMPLETE_RETRY like in fetch_remote_obj
+  if (completion) {
+    ret = rgw::restore::prepare_completion(
+      *dpp, *this, *completion, tag, accounted_size, restore_time, etag,
+      dest_obj.key.instance, y);
+    if (ret < 0) {
+      return ret;
+    }
+    if (completion->entry.intent->source_epoch) {
+      const rgw::restore::publication_proof proof {
+        *completion->entry.intent->completion_head, tag
+      };
+      encode(proof, attrs[rgw::restore::publication_name(completion->entry.intent->attempt)]);
+    }
+  }
   bool canceled = false;
   rgw_zone_set zone_set{};
   ret = processor.complete(accounted_size, etag, &mtime, set_mtime,
                            attrs, rgw::cksum::no_cksum, delete_at , nullptr, nullptr, nullptr,
-                           (rgw_zone_set *)&zone_set, &canceled, rctx, log_op ? rgw::sal::FLAG_LOG_OP : 0);
+                           (rgw_zone_set *)&zone_set, &canceled, rctx, log_op);
   if (ret < 0) {
     return ret;
   }
+
+  if (canceled) {
+    // A superseded PUT is not an acknowledged Restore.
+    return -EIO;
+  }
+
+  // A failed journal ACK must not skip the existing post-publication index work.
+  const int confirmed = completion
+    ? rgw::restore::confirm_completion(*dpp, *this, completion->entry, tag, y) : 0;
 
   if (dest_obj.key.have_null_instance()) {
     /*
@@ -6320,7 +6983,7 @@ int RGWRados::restore_obj_from_cloud(RGWLCCloudTierCtx& tier_ctx,
 
   // set size to be used to send bucket notification
   size = accounted_size;
-  return 0;
+  return confirmed;
 }
 
 int RGWRados::check_bucket_empty(const DoutPrefixProvider *dpp, RGWBucketInfo& bucket_info, optional_yield y)
@@ -7031,6 +7694,7 @@ void RGWRados::remove_rgw_head_obj(ObjectWriteOperation& op)
 {
   list<string> prefixes;
   prefixes.push_back(RGW_ATTR_OLH_PREFIX);
+  prefixes.push_back(rgw::restore::publication_prefix);
   cls_rgw_remove_obj(op, prefixes);
 }
 
@@ -7072,6 +7736,11 @@ int RGWRados::Object::Delete::delete_obj(optional_yield y,
   const rgw_obj& src_obj = target->get_obj();
   const string& instance = src_obj.key.instance;
   rgw_obj obj = target->get_obj();
+  auto *const mutation_state = &result.mutation_state;
+
+  if (mutation_state) {
+    *mutation_state = Delete::MutationState::not_committed;
+  }
 
   if (instance == "null") {
     obj.key.instance.clear();
@@ -7133,7 +7802,8 @@ int RGWRados::Object::Delete::delete_obj(optional_yield y,
 
       r = store->set_olh(dpp, target->get_ctx(), target->get_bucket_info(), marker, true,
                              &meta, params.olh_epoch, params.unmod_since, params.high_precision_time,
-                             y, params.zones_trace, add_log, skip_olh_obj_update);
+                             y, params.zones_trace, add_log,
+                             skip_olh_obj_update, mutation_state);
       if (r < 0) {
         return r;
       }
@@ -7180,21 +7850,23 @@ int RGWRados::Object::Delete::delete_obj(optional_yield y,
       r = store->unlink_obj_instance(
 	dpp, target->get_ctx(), target->get_bucket_info(), obj,
 	params.olh_epoch, y, params.bilog_flags,
-	params.null_verid, params.zones_trace, add_log, force, skip_olh_obj_update);
+	params.null_verid, params.zones_trace, add_log, force,
+        skip_olh_obj_update, mutation_state);
       if (r < 0) {
         return r;
       }
       result.version_id = instance;
     }
 
-    BucketShard *bs = nullptr;
-    int r = target->get_bucket_shard(&bs, dpp, y);
-    if (r < 0) {
-      ldpp_dout(dpp, 5) << "failed to get BucketShard object: r=" << r << dendl;
-      return r;
-    }
-
     if (add_log) {
+      BucketShard *bs = nullptr;
+      int r = target->get_bucket_shard(&bs, dpp, y);
+      if (r < 0) {
+        ldpp_dout(dpp, 5) << "failed to get BucketShard object: r=" << r
+                          << dendl;
+        return r;
+      }
+
       r = add_datalog_entry(dpp, store->svc.datalog_rados,
 			    target->get_bucket_info(),
 			    target->get_obj().get_hash_object(),
@@ -7207,6 +7879,16 @@ int RGWRados::Object::Delete::delete_obj(optional_yield y,
 
     return 0;
   } // if versioned bucket
+
+  std::optional<RGWRados::Bucket> admitted_bucket;
+  std::optional<RGWRados::Bucket::UpdateIndex> admitted_index;
+  if (target->get_bucket_info().salad_catalog_enrolled()) {
+    admitted_index.emplace(&admitted_bucket.emplace(store, target->get_bucket_info()), obj);
+    // Establish authority before interpreting native head absence as a no-op:
+    if (const int admitted = admitted_index->bind_salad_catalog(dpp, y); admitted < 0) {
+      return admitted;
+    }
+  }
 
   rgw_rados_ref ref;
   int r = store->get_obj_head_ref(dpp, target->get_bucket_info(), obj, &ref);
@@ -7299,8 +7981,8 @@ int RGWRados::Object::Delete::delete_obj(optional_yield y,
 
   RGWBucketInfo& bucket_info = target->get_bucket_info();
 
-  RGWRados::Bucket bop(store, bucket_info);
-  RGWRados::Bucket::UpdateIndex index_op(&bop, obj);
+  auto& bop = admitted_bucket ? *admitted_bucket : admitted_bucket.emplace(store, bucket_info);
+  auto& index_op = admitted_index ? *admitted_index : admitted_index.emplace(&bop, obj);
 
   index_op.set_zones_trace(params.zones_trace);
   index_op.set_bilog_flags(params.bilog_flags);
@@ -7309,21 +7991,48 @@ int RGWRados::Object::Delete::delete_obj(optional_yield y,
     index_op.set_bilog_flags(params.bilog_flags | RGW_BILOG_NULL_VERSION);
   }
 
-  r = index_op.prepare(dpp, CLS_RGW_OP_DEL, &state->write_tag, y);
+  const bool fenced_retirement = RGW_OBJ_NS_MULTIPART == obj.key.ns &&
+    obj.key.name.ends_with(::rgw::multipart::metadata_suffix) &&
+    params.check_objv && params.check_objv->ver && !params.check_objv->tag.empty() &&
+    (!params.remove_objs || std::ranges::all_of(*params.remove_objs, [](const auto& key) {
+      return key.name.starts_with(::rgw::multipart::metadata_index_prefix) &&
+        !key.name.ends_with(::rgw::multipart::metadata_suffix);
+    }));
+  // Own the predicate before preparing; it must not advance across an observer barrier.
+  auto retirement_version = fenced_retirement ? std::optional {*params.check_objv} : std::nullopt;
+  // A different deletion submission must never adopt an earlier RETIRE tag with a newer predicate.
+  const auto retirement_tag = fenced_retirement ? gen_rand_alphanumeric(store->ctx(), 32) : string {};
+  r = index_op.prepare(dpp, fenced_retirement ? CLS_RGW_OP_RETIRE : CLS_RGW_OP_DEL,
+                       fenced_retirement ? &retirement_tag : &state->write_tag, y, std::nullopt,
+                       fenced_retirement ? ref.ioctx.get_id() : -1,
+                       fenced_retirement ? ref.obj.pool.ns : string {});
   if (r < 0) {
     return r;
   }
 
+  if (params.multipart_lock) {
+    params.multipart_lock->get().assert_locked(op);
+  }
   store->remove_rgw_head_obj(op);
 
-  if (params.check_objv != nullptr) {
+  if (retirement_version) {
+    cls_version_check(op, *retirement_version, VER_COND_EQ);
+  } else if (params.check_objv != nullptr) {
     cls_version_check(op, *params.check_objv, VER_COND_EQ);
   }
 
   auto& ioctx = ref.ioctx;
   ioctx.set_pool_full_try(); // allow deletion at pool quota limit
   version_t epoch = 0;
+  if (mutation_state) {
+    *mutation_state = Delete::MutationState::indeterminate;
+  }
+
   r = rgw_rados_operate(dpp, ioctx, ref.obj.oid, std::move(op), y, 0, nullptr, &epoch);
+
+  if (r < 0 && -ETIMEDOUT != r && mutation_state) {
+    *mutation_state = Delete::MutationState::not_committed;
+  }
 
   /* raced with another operation, object state is indeterminate */
   const bool need_invalidate = (r == -ECANCELED);
@@ -7334,12 +8043,18 @@ int RGWRados::Object::Delete::delete_obj(optional_yield y,
     // leaving that pending entry in the index so that bucket listing can recover with check_disk_state() and cls_rgw_suggest_changes()
     ldpp_dout(dpp, 0) << "ERROR: rgw_rados_operate returned r=" << r << dendl;
   } else if (r >= 0 || r == -ENOENT) {
+    if (mutation_state) {
+      *mutation_state = Delete::MutationState::indeterminate;
+    }
+
     tombstone_cache_t *obj_tombstone_cache = store->get_tombstone_cache();
     if (obj_tombstone_cache) {
       tombstone_entry entry{*state};
       obj_tombstone_cache->add(obj, entry);
     }
-    r = index_op.complete_del(dpp, poolid, epoch, state->mtime, params.remove_objs, y, log_op);
+    r = index_op.complete_del(
+      dpp, poolid, epoch, state->mtime, params.remove_objs, y, log_op,
+      std::nullopt, mutation_state);
 
     int ret = target->complete_atomic_modification(dpp, false, y);
     if (ret < 0) {
@@ -7357,14 +8072,14 @@ int RGWRados::Object::Delete::delete_obj(optional_yield y,
     target->invalidate_state();
   }
 
-  if (r < 0) {
+  if (r < 0 && !rgw::native_commit_known(*mutation_state)) {
     return r;
   }
 
   /* update quota cache */
   store->quota_handler->update_stats(params.bucket_owner, obj.bucket, -1, 0, obj_accounted_size);
 
-  return 0;
+  return r;
 }
 
 int RGWRados::delete_obj(const DoutPrefixProvider *dpp,
@@ -7412,7 +8127,8 @@ int RGWRados::delete_raw_obj(const DoutPrefixProvider *dpp, const rgw_raw_obj& o
 }
 
 int RGWRados::delete_obj_index(const rgw_obj& obj, ceph::real_time mtime,
-			       const DoutPrefixProvider *dpp, optional_yield y)
+			       const DoutPrefixProvider *dpp, optional_yield y,
+                               std::optional<uint64_t> salad_catalog_generation)
 {
   std::string oid, key;
   get_obj_bucket_and_oid_loc(obj, oid, key);
@@ -7427,7 +8143,9 @@ int RGWRados::delete_obj_index(const rgw_obj& obj, ceph::real_time mtime,
   RGWRados::Bucket bop(this, bucket_info);
   RGWRados::Bucket::UpdateIndex index_op(&bop, obj);
 
-  return index_op.complete_del(dpp, -1 /* pool */, 0, mtime, nullptr, y);
+  return index_op.complete_del(
+    dpp, -1 /* pool */, 0, mtime, nullptr, y, true /* log_op */,
+    salad_catalog_generation);
 }
 
 static void generate_fake_tag(const DoutPrefixProvider *dpp, RGWRados* store, map<string, bufferlist>& attrset, RGWObjManifest& manifest, bufferlist& manifest_bl, bufferlist& tag_bl)
@@ -7552,6 +8270,10 @@ int RGWRados::get_obj_state_impl(const DoutPrefixProvider *dpp, RGWObjectCtx *oc
   s->exists = true;
   s->has_attrs = true;
   s->accounted_size = s->size;
+  if (rgw::restore::publication_tombstone(s->size, s->attrset)) {
+    s->exists = false;
+    return 0;
+  }
 
   auto iter = s->attrset.find(RGW_ATTR_ETAG);
   if (iter != s->attrset.end()) {
@@ -7868,8 +8590,10 @@ int RGWRados::append_atomic_test(const DoutPrefixProvider *dpp,
 
   if (state->obj_tag.length() > 0 && !state->fake_tag) {// check for backward compatibility
     op.cmpxattr(RGW_ATTR_ID_TAG, LIBRADOS_CMPXATTR_OP_EQ, state->obj_tag);
+  } else if (state->epoch != 0) {
+    op.assert_version(state->epoch);
   } else {
-    ldpp_dout(dpp, 20) << "state->obj_tag is empty, not appending atomic test" << dendl;
+    ldpp_dout(dpp, 20) << "state has no observed generation, not appending atomic test" << dendl;
   }
   return 0;
 }
@@ -7945,7 +8669,7 @@ int RGWRados::Object::check_preconditions(const DoutPrefixProvider *dpp, std::op
         string if_match_str = rgw_string_unquote(if_match);
         string etag = string(bl.c_str(), bl.length());
         ldpp_dout(dpp, 10) << "RGWRados::Object::check_preconditions if_match: " << if_match_str << ", etag: " << etag << dendl;
-        if (if_match_str.compare(0, etag.length(), etag.c_str(), etag.length()) != 0) {
+        if (if_match_str != etag) {
           return -ERR_PRECONDITION_FAILED;
         }
       } else {
@@ -7967,7 +8691,7 @@ int RGWRados::Object::check_preconditions(const DoutPrefixProvider *dpp, std::op
         string if_nomatch_str = rgw_string_unquote(if_nomatch);
         string etag = string(bl.c_str(), bl.length());
         ldpp_dout(dpp, 10) << "RGWRados::Object::check_preconditions if_match: " << if_nomatch_str << ", etag: " << etag << dendl;
-        if (if_nomatch_str.compare(0, etag.length(), etag.c_str(), etag.length()) == 0) {
+        if (if_nomatch_str == etag) {
           return -ERR_PRECONDITION_FAILED;
         }
       }
@@ -7998,7 +8722,7 @@ int RGWRados::Object::prepare_atomic_modification(const DoutPrefixProvider *dpp,
   }
 
   if (reset_obj) {
-    if (state->exists) {
+    if (state->exists || rgw::restore::publication_tombstone(state->size, state->attrset)) {
       op.create(false);
       store->remove_rgw_head_obj(op);
     } else {
@@ -8043,17 +8767,41 @@ int RGWRados::set_attrs(const DoutPrefixProvider *dpp, RGWObjectCtx* octx, RGWBu
                         map<string, bufferlist>& attrs,
                         map<string, bufferlist>* rmattrs,
                         optional_yield y,
-                        bool log_op)
+                        bool log_op,
+                        ceph::real_time set_mtime)
+{
+  return set_attrs(dpp, octx, bucket_info, src_obj, attrs, rmattrs, y, log_op, set_mtime, {});
+}
+
+int RGWRados::set_attrs(const DoutPrefixProvider *dpp, RGWObjectCtx* octx,
+                        RGWBucketInfo& bucket_info, const rgw_obj& src_obj,
+                        map<string, bufferlist>& attrs, map<string, bufferlist>* rmattrs,
+                        optional_yield y, bool log_op, ceph::real_time set_mtime,
+                        const std::string_view write_tag)
+{
+  return set_attrs(dpp, octx, bucket_info, src_obj, attrs, rmattrs,
+                   y, log_op, set_mtime, write_tag, nullptr);
+}
+
+int RGWRados::set_attrs(const DoutPrefixProvider *dpp, RGWObjectCtx* octx,
+                        RGWBucketInfo& bucket_info, const rgw_obj& src_obj,
+                        map<string, bufferlist>& attrs, map<string, bufferlist>* rmattrs,
+                        optional_yield y, bool log_op, ceph::real_time set_mtime,
+                        const std::string_view write_tag, rgw_rados_ref* const observed_head)
 {
   rgw_obj obj = src_obj;
   if (obj.key.instance == "null") {
     obj.key.instance.clear();
   }
 
-  rgw_rados_ref ref;
-  int r = get_obj_head_ref(dpp, bucket_info, obj, &ref);
-  if (r < 0) {
-    return r;
+  std::optional<rgw_rados_ref> resolved_head;
+  auto& ref = observed_head ? *observed_head : resolved_head.emplace();
+  auto r = 0;
+  if (!observed_head) {
+    r = get_obj_head_ref(dpp, bucket_info, obj, &ref);
+    if (r < 0) {
+      return r;
+    }
   }
 
   ObjectWriteOperation op;
@@ -8064,6 +8812,14 @@ int RGWRados::set_attrs(const DoutPrefixProvider *dpp, RGWObjectCtx* octx, RGWBu
   if (r < 0)
     return r;
 
+  if (!write_tag.empty() && (!state || !state->exists || !state->is_atomic ||
+      state->fake_tag || state->obj_tag.length() == 0 || 0 == state->epoch)) {
+    return -EINVAL;
+  }
+  if (!write_tag.empty()) {
+    op.assert_version(state->epoch);
+  }
+
   // ensure null version object exist
   if (src_obj.key.instance == "null" && !manifest) {
     return -ENOENT;
@@ -8073,6 +8829,14 @@ int RGWRados::set_attrs(const DoutPrefixProvider *dpp, RGWObjectCtx* octx, RGWBu
   if (rmattrs) {
     for (iter = rmattrs->begin(); iter != rmattrs->end(); ++iter) {
       const string& name = iter->first;
+      if (name.starts_with(rgw::restore::publication_prefix)) {
+        if (write_tag.empty()) {
+          continue;
+        }
+        // Only an explicit physical-version-fenced native mutation can retire
+        // a proof, and it must compare the exact value it acknowledged.
+        op.cmpxattr(name.c_str(), LIBRADOS_CMPXATTR_OP_EQ, iter->second);
+      }
       op.rmxattr(name.c_str());
     }
   }
@@ -8083,6 +8847,9 @@ int RGWRados::set_attrs(const DoutPrefixProvider *dpp, RGWObjectCtx* octx, RGWBu
     const string& name = iter->first;
     bufferlist& bl = iter->second;
 
+    if (name.starts_with(rgw::restore::publication_prefix)) {
+      continue;
+    }
     if (!bl.length())
       continue;
 
@@ -8121,11 +8888,13 @@ int RGWRados::set_attrs(const DoutPrefixProvider *dpp, RGWObjectCtx* octx, RGWBu
   bl.clear();
 
   RGWRados::Bucket bop(this, bucket_info);
-  RGWRados::Bucket::UpdateIndex index_op(&bop, obj);
+  RGWRados::Bucket::UpdateIndex index_op(&bop, obj, observed_head);
 
   if (state) {
-    string tag;
-    append_rand_alpha(cct, tag, tag, 32);
+    string tag {write_tag};
+    if (tag.empty()) {
+      append_rand_alpha(cct, tag, tag, 32);
+    }
     state->write_tag = tag;
     r = index_op.prepare(dpp, CLS_RGW_OP_ADD, &state->write_tag, y);
 
@@ -8142,6 +8911,9 @@ int RGWRados::set_attrs(const DoutPrefixProvider *dpp, RGWObjectCtx* octx, RGWBu
    * set the metadata.
    * Hence do not update mtime for any other attr changes */
   real_time mtime = state->mtime;
+  if (set_mtime != ceph::real_clock::zero()) {
+    mtime = set_mtime;
+  }
   if (log_op) {
     // make a tiny adjustment to the existing mtime so that fetch_remote_obj()
     // won't return ERR_NOT_MODIFIED when syncing the modified object
@@ -8151,37 +8923,64 @@ int RGWRados::set_attrs(const DoutPrefixProvider *dpp, RGWObjectCtx* octx, RGWBu
   op.mtime2(&mtime_ts);
   auto& ioctx = ref.ioctx;
   version_t epoch = 0;
-  r = rgw_rados_operate(dpp, ioctx, ref.obj.oid, std::move(op), y, 0, nullptr, &epoch);
+  r = atomic_test_error(rgw_rados_operate(
+    dpp, ioctx, ref.obj.oid, std::move(op), y, 0, nullptr, &epoch));
   if (state) {
     if (r >= 0) {
+      auto committed_attrs = state->attrset;
+
+      if (rmattrs) {
+        for (const auto& attr : *rmattrs) {
+          if (write_tag.empty() && attr.first.starts_with(rgw::restore::publication_prefix)) {
+            continue;
+          }
+          committed_attrs.erase(attr.first);
+        }
+      }
+
+      for (const auto& [name, value] : attrs) {
+        if (name.starts_with(rgw::restore::publication_prefix)) {
+          continue;
+        }
+        if (value.length()) {
+          committed_attrs.insert_or_assign(name, value);
+        }
+      }
+
+      if (removed_attr) {
+        committed_attrs.erase(replication_trace);
+      }
+
+      committed_attrs.insert_or_assign(RGW_ATTR_ID_TAG, bl);
+
       ACLOwner owner;
-      if (iter = attrs.find(RGW_ATTR_ACL); iter != attrs.end()) {
-        (void) decode_policy(dpp, iter->second, &owner);
-      } else if (iter = state->attrset.find(RGW_ATTR_ACL);
-                 iter != state->attrset.end()) {
+
+      if (iter = committed_attrs.find(RGW_ATTR_ACL);
+          iter != std::end(committed_attrs)) {
         (void) decode_policy(dpp, iter->second, &owner);
       }
+
       std::string etag;
-      if (iter = attrs.find(RGW_ATTR_ETAG); iter != attrs.end()) {
-        etag = rgw_bl_str(iter->second);
-      } else if (iter = state->attrset.find(RGW_ATTR_ETAG);
-                 iter != state->attrset.end()) {
+
+      if (iter = committed_attrs.find(RGW_ATTR_ETAG);
+          iter != std::end(committed_attrs)) {
         etag = rgw_bl_str(iter->second);
       }
+
       std::string content_type;
-      if (iter = attrs.find(RGW_ATTR_CONTENT_TYPE); iter != attrs.end()) {
-        content_type = rgw_bl_str(iter->second);
-      } else if (iter = state->attrset.find(RGW_ATTR_CONTENT_TYPE);
-                 iter != state->attrset.end()) {
+
+      if (iter = committed_attrs.find(RGW_ATTR_CONTENT_TYPE);
+          iter != std::end(committed_attrs)) {
         content_type = rgw_bl_str(iter->second);
       }
+
       string storage_class;
-      if (iter = attrs.find(RGW_ATTR_STORAGE_CLASS); iter != attrs.end()) {
-        storage_class = rgw_bl_str(iter->second);
-      } else if (iter = state->attrset.find(RGW_ATTR_STORAGE_CLASS);
-                 iter != state->attrset.end()) {
+
+      if (iter = committed_attrs.find(RGW_ATTR_STORAGE_CLASS);
+          iter != std::end(committed_attrs)) {
         storage_class = rgw_bl_str(iter->second);
       }
+
       int64_t poolid = ioctx.get_id();
 
       /*
@@ -8191,43 +8990,43 @@ int RGWRados::set_attrs(const DoutPrefixProvider *dpp, RGWObjectCtx* octx, RGWBu
        */
       RGWObjCategory category = RGWObjCategory::Main;
       bufferlist rs_bl, rt_bl;
-      if (auto it = attrs.find(RGW_ATTR_RESTORE_STATUS); it != attrs.end()) {
+
+      if (auto it = committed_attrs.find(RGW_ATTR_RESTORE_STATUS);
+          it != std::end(committed_attrs)) {
         rs_bl = it->second;
-      } else if (auto it2 = state->attrset.find(RGW_ATTR_RESTORE_STATUS);
-                 it2 != state->attrset.end()) {
-        rs_bl = it2->second;
       }
+
       if (rs_bl.length()) {
         try {
           using ceph::decode;
-          rgw::sal::RGWRestoreStatus st = rgw::sal::RGWRestoreStatus::None;
+          rgw::restore::RGWRestoreStatus st = rgw::restore::RGWRestoreStatus::None;
           auto bl_iter = rs_bl.cbegin();
+
           decode(st, bl_iter);
 
-          if (st != rgw::sal::RGWRestoreStatus::CloudRestored) {
+          if (st != rgw::restore::RGWRestoreStatus::CloudRestored) {
             category = RGWObjCategory::CloudTiered;
           } else { // check if its temporary copy
-            if (auto it = attrs.find(RGW_ATTR_RESTORE_TYPE); it != attrs.end()) {
+            if (auto it = committed_attrs.find(RGW_ATTR_RESTORE_TYPE);
+                it != std::end(committed_attrs)) {
               rt_bl = it->second;
-            } else if (auto it2 = state->attrset.find(RGW_ATTR_RESTORE_TYPE);
-                       it2 != state->attrset.end()) {
-              rt_bl = it2->second;
             }
+
             if (rt_bl.length()) {
-              rgw::sal::RGWRestoreType rt;
+              rgw::restore::RGWRestoreType rt;
+
               decode(rt, rt_bl);
 
-              if (rt == rgw::sal::RGWRestoreType::Temporary) {
+              if (rt == rgw::restore::RGWRestoreType::Temporary) {
                 category = RGWObjCategory::CloudTiered;
                 // temporary restore; set storage-class to cloudtier storage class
                 bufferlist sc_bl;
-                if (auto it = attrs.find(RGW_ATTR_CLOUDTIER_STORAGE_CLASS);
-                    it != attrs.end()) {
+
+                if (auto it = committed_attrs.find(RGW_ATTR_CLOUDTIER_STORAGE_CLASS);
+                    it != std::end(committed_attrs)) {
                   sc_bl = it->second;
-                } else if (auto it2 = state->attrset.find(RGW_ATTR_CLOUDTIER_STORAGE_CLASS);
-                           it2 != state->attrset.end()) {
-                  sc_bl = it2->second;
                 }
+
                 if (sc_bl.length()) {
                   storage_class = rgw_bl_str(sc_bl);
                 }
@@ -8237,17 +9036,33 @@ int RGWRados::set_attrs(const DoutPrefixProvider *dpp, RGWObjectCtx* octx, RGWBu
         } catch (buffer::error& err) {
         }
       }
+
       // extract restore fields for index, with partial-update fallback
       uint8_t idx_restore_status = 0;
       ceph::real_time idx_restore_expiry_date;
-      decode_restore_index_fields(attrs, &state->attrset,
+      decode_restore_index_fields(committed_attrs, nullptr,
                                   idx_restore_status, idx_restore_expiry_date);
 
-	    ldpp_dout(dpp, 20) << "Setting obj category:" << category << ", storage_class:" << storage_class << dendl;
-      r = index_op.complete(dpp, poolid, epoch, state->size, state->accounted_size,
+      ldpp_dout(dpp, 20) << "Setting obj category:" << category << ", storage_class:" << storage_class << dendl;
+      const RGWRados::Bucket::UpdateIndex::CommittedMetadata committed {
+        .attrs = committed_attrs,
+        .pool = poolid,
+        .epoch = epoch,
+        .head_data_bytes = manifest ? manifest->get_head_size() : state->size
+      };
+
+      r = index_op.complete(dpp, committed, state->size, state->accounted_size,
                             mtime, etag, content_type, storage_class, owner,
                             category, nullptr, y, nullptr, false, log_op,
                             idx_restore_status, idx_restore_expiry_date);
+
+      if (r >= 0) {
+        state->obj_tag.swap(bl);
+        state->fake_tag = false;
+        state->epoch = epoch;
+        state->attrset = std::move(committed_attrs);
+        state->mtime = mtime;
+      }
     } else {
       int ret = index_op.cancel(dpp, nullptr, y, log_op);
       if (ret < 0) {
@@ -8257,30 +9072,6 @@ int RGWRados::set_attrs(const DoutPrefixProvider *dpp, RGWObjectCtx* octx, RGWBu
   }
   if (r < 0)
     return r;
-
-  if (state) {
-    state->obj_tag.swap(bl);
-    if (rmattrs) {
-      for (iter = rmattrs->begin(); iter != rmattrs->end(); ++iter) {
-        state->attrset.erase(iter->first);
-      }
-    }
-
-    if (removed_attr) {
-        state->attrset.erase(replication_trace);
-    }
-
-    for (iter = attrs.begin(); iter != attrs.end(); ++iter) {
-      state->attrset[iter->first] = iter->second;
-    }
-
-    auto iter = state->attrset.find(RGW_ATTR_ID_TAG);
-    if (iter != state->attrset.end()) {
-      iter->second = state->obj_tag;
-    }
-
-    state->mtime = mtime;
-  }
 
   return 0;
 } /* RGWRados::set_attrs() */
@@ -8369,17 +9160,23 @@ int RGWRados::get_part_obj_state(const DoutPrefixProvider* dpp, optional_yield y
     part_manifest.set_prefix(manifest->get_prefix());
   }
 
-  RGWObjManifest::generator gen;
-  gen.create_begin(store->ctx(), &part_manifest,
+  rgw::object_layout::mutator layout;
+  r = layout.start(*store->ctx(), part_manifest,
                    manifest->get_head_placement_rule(),
-                   &manifest->get_tail_placement().placement_rule,
+                   std::cref(manifest->get_tail_placement().placement_rule),
                    head_obj->bucket, *head_obj);
+  if (r < 0) {
+    return r;
+  }
 
   // copy each of the part's stripes into the new manifest. the final call to
-  // create_next() uses the starting offset of the next part
+  // advance() uses the starting offset of the next part
   do {
     ++iter;
-    gen.create_next(iter.get_ofs() - part_offset);
+    r = layout.advance(iter.get_ofs() - part_offset);
+    if (r < 0) {
+      return r;
+    }
   } while (iter != end && iter.get_cur_part_id() == part_num);
 
   // update the object size
@@ -8394,6 +9191,9 @@ int RGWRados::get_part_obj_state(const DoutPrefixProvider* dpp, optional_yield y
 
 int RGWRados::Object::Read::prepare(optional_yield y, const DoutPrefixProvider *dpp)
 {
+  state.logical_part.reset();
+  state.part_data_available = true;
+  params.parts_count.reset();
   RGWRados *store = source->get_store();
   CephContext *cct = store->ctx();
   RGWObjectCtx& obj_ctx = source->get_ctx();
@@ -8415,7 +9215,29 @@ int RGWRados::Object::Read::prepare(optional_yield y, const DoutPrefixProvider *
   if (r < 0)
     return r;
 
-  if (manifest /* params.parts_count */) {
+  const auto logical_layout = rgw::multipart::read_layout(astate->attrset);
+  if (!logical_layout) {
+    return logical_layout.error();
+  }
+  if (*logical_layout) {
+    const auto& layout = **logical_layout;
+    params.parts_count = layout.parts.size();
+    if (params.part_num) {
+      const bool cold = manifest && manifest->is_tier_type_s3() &&
+        0 == manifest->get_obj_size();
+      const auto size = cold ? std::optional<std::uint64_t>{} : astate->size;
+      if (const int ret = rgw::multipart::check_layout(layout, astate->attrset, size); ret < 0) {
+        return ret;
+      }
+      state.logical_part = layout.extent(*params.part_num);
+      if (!state.logical_part) {
+        return -ERR_INVALID_PART;
+      }
+      state.part_data_available = !cold;
+    }
+  }
+
+  if (!*logical_layout && manifest /* params.parts_count */) {
       RGWObjManifest::obj_iterator end = manifest->obj_end(dpp);
       auto cur_part_id = end.get_cur_part_id();
       if (cur_part_id != 0 ) {
@@ -8434,7 +9256,7 @@ int RGWRados::Object::Read::prepare(optional_yield y, const DoutPrefixProvider *
 
   RGWBucketInfo& bucket_info = source->get_bucket_info();
 
-  if (params.part_num) {
+  if (params.part_num && !state.logical_part) {
     map<string, bufferlist> src_attrset;
     for (auto& iter : astate->attrset) {
       if (boost::algorithm::starts_with(iter.first, RGW_ATTR_CRYPT_PREFIX)) {
@@ -8507,6 +9329,15 @@ int RGWRados::Object::Read::prepare(optional_yield y, const DoutPrefixProvider *
   }
   if (params.attrs) {
     *params.attrs = astate->attrset;
+    if (state.logical_part) {
+      params.attrs->erase(RGW_ATTR_CKSUM);
+      for (const auto& part : (**logical_layout).parts) {
+        if (std::cmp_equal(part.number, *params.part_num) && part.checksum) {
+          encode(*part.checksum, (*params.attrs)[RGW_ATTR_CKSUM]);
+          break;
+        }
+      }
+    }
     if (cct->_conf->subsys.should_gather<ceph_subsys_rgw, 20>()) {
       for (iter = params.attrs->begin(); iter != params.attrs->end(); ++iter) {
         ldpp_dout(dpp, 20) << "Read xattr rgw_rados: " << iter->first << dendl;
@@ -8553,7 +9384,7 @@ int RGWRados::Object::Read::prepare(optional_yield y, const DoutPrefixProvider *
       string if_match_str = rgw_string_unquote(conds.if_match);
       if (if_match_str.compare("*") != 0) {
         ldpp_dout(dpp, 10) << "ETag: " << string(etag.c_str(), etag.length()) << " " << " If-Match: " << if_match_str << dendl;
-        if (if_match_str.compare(0, etag.length(), etag.c_str(), etag.length()) != 0) {
+        if (if_match_str.compare(0, std::string::npos, etag.c_str(), etag.length()) != 0) {
           return -ERR_PRECONDITION_FAILED;
         }
       } else {
@@ -8568,14 +9399,14 @@ int RGWRados::Object::Read::prepare(optional_yield y, const DoutPrefixProvider *
         return -ERR_NOT_MODIFIED;
       }
       ldpp_dout(dpp, 10) << "ETag: " << string(etag.c_str(), etag.length()) << " " << " If-NoMatch: " << if_nomatch_str << dendl;
-      if (if_nomatch_str.compare(0, etag.length(), etag.c_str(), etag.length()) == 0) {
+      if (if_nomatch_str.compare(0, std::string::npos, etag.c_str(), etag.length()) == 0) {
         return -ERR_NOT_MODIFIED;
       }
     }
   }
 
   if (params.obj_size) {
-    *params.obj_size = astate->size;
+    *params.obj_size = state.logical_part ? state.logical_part->length : astate->size;
   }
   if (params.epoch) {
     *params.epoch = astate->epoch;
@@ -8586,24 +9417,7 @@ int RGWRados::Object::Read::prepare(optional_yield y, const DoutPrefixProvider *
 
 int RGWRados::Object::Read::range_to_ofs(uint64_t obj_size, int64_t &ofs, int64_t &end)
 {
-  if (ofs < 0) {
-    ofs += obj_size;
-    if (ofs < 0)
-      ofs = 0;
-    end = obj_size - 1;
-  } else if (end < 0) {
-    end = obj_size - 1;
-  }
-
-  if (obj_size > 0) {
-    if (ofs >= (off_t)obj_size) {
-      return -ERANGE;
-    }
-    if (end >= (off_t)obj_size) {
-      end = obj_size - 1;
-    }
-  }
-  return 0;
+  return ::rgw::range_to_ofs(obj_size, ofs, end);
 }
 
 int RGWRados::Bucket::UpdateIndex::guard_reshard(const DoutPrefixProvider *dpp, const rgw_obj& obj_instance, BucketShard **pbs, std::function<int(BucketShard *)> call, optional_yield y)
@@ -8671,13 +9485,38 @@ int RGWRados::Bucket::UpdateIndex::guard_reshard(const DoutPrefixProvider *dpp, 
   return 0;
 }
 
+int RGWRados::Bucket::UpdateIndex::bind_salad_catalog(
+  const DoutPrefixProvider *dpp,
+  const optional_yield y)
+{
+  auto *store = target->get_store();
+  return ensure_salad_catalog_binding(
+    dpp, y, *store->get_rados_handle(), *store->svc.zone,
+    target->bucket_info, obj, salad_catalog_bound,
+    salad_catalog_binding, observed_head);
+}
+
+auto RGWRados::Bucket::UpdateIndex::rados_catalog_generation() const noexcept
+  -> std::optional<uint64_t>
+{
+  return rados_generation_of(salad_catalog_binding);
+}
+
 int RGWRados::Bucket::UpdateIndex::prepare(const DoutPrefixProvider *dpp, RGWModifyOp op, const string *write_tag,
-                                           optional_yield y)
+                                           optional_yield y,
+                                           const std::optional<::rgw::multipart::listing_descriptor>& multipart,
+                                           const int64_t source_pool, const std::string& source_namespace)
 {
   if (blind) {
-    return 0;
+    return CLS_RGW_OP_OBSERVE == op ? -EOPNOTSUPP : 0;
   }
   RGWRados *store = target->get_store();
+
+  const auto binding = bind_salad_catalog(dpp, y);
+
+  if (binding < 0) {
+    return binding;
+  }
 
   if (write_tag && write_tag->length()) {
     optag = string(write_tag->c_str(), write_tag->length());
@@ -8687,18 +9526,112 @@ int RGWRados::Bucket::UpdateIndex::prepare(const DoutPrefixProvider *dpp, RGWMod
     }
   }
 
+  std::optional<rgw_cls_salad_source_identity> salad_source;
+  if (store->salad_metadata_journal_enabled() && obj.key.ns.empty()) {
+    const auto kind = CLS_RGW_OP_ADD == op
+      ? rgw_cls_salad_source_work_kind::write
+      : rgw_cls_salad_source_work_kind::remove;
+    const auto result = prepare_salad_metadata(dpp, salad_source, [&] {
+      return salad_attachment::metadata_source_identity_for(
+        optag, target->bucket_info.bucket, obj.key, kind);
+    });
+    if (result < 0) {
+      return result;
+    }
+  }
+
   int r = guard_reshard(dpp, obj, nullptr, [&](BucketShard *bs) -> int {
-				   return store->cls_obj_prepare_op(dpp, *bs, op, optag, obj, y);
+				   return store->cls_obj_prepare_op(
+				     dpp, *bs, op, optag, obj, y,
+				     salad_source,
+                                     rados_catalog_generation(), multipart, source_pool, source_namespace,
+                                     obj.key.ns.empty() &&
+                                       foundationdb_catalog_selected(salad_catalog_binding));
 				 }, y);
   if (r < 0) {
     return r;
   }
 
   prepared = true;
+  multipart_role = op;
   return 0;
 }
 
-int RGWRados::Bucket::UpdateIndex::complete(const DoutPrefixProvider *dpp, int64_t poolid, uint64_t epoch,
+auto RGWRados::Bucket::UpdateIndex::complete(
+  const DoutPrefixProvider *dpp,
+  const ::rgw::multipart::multipart_upload_observation& observation,
+  const optional_yield y) -> std::expected<::rgw::multipart::multipart_publication, int>
+try
+{
+  if (blind || !prepared || CLS_RGW_OP_OBSERVE != multipart_role) {
+    return std::unexpected {-EINVAL};
+  }
+  using publication = ::rgw::multipart::multipart_publication;
+  if (const auto *absent = std::get_if<
+        ::rgw::multipart::multipart_upload_observation::absent>(&observation.source)) {
+    ::cls::rgw::multipart_absence_request request;
+    obj.key.get_index_key(&request.key);
+    request.observer = optag;
+    request.pool = absent->pool;
+    request.source_namespace = absent->source_namespace;
+    ceph::buffer::list output;
+    const auto status = guard_reshard(dpp, obj, nullptr, [&](BucketShard *shard) {
+      output.clear(); // A reshard retry must decode only its own operation's reply.
+      librados::ObjectWriteOperation operation;
+      operation.assert_exists();
+      cls_rgw_guard_bucket_resharding(operation, -ERR_BUSY_RESHARDING);
+      cls_rgw_bucket_salad_catalog_guard(operation, rados_catalog_generation());
+      ::cls::append_raw(operation, ::cls::rgw::multipart_absence, request, &output, nullptr);
+      return shard->bucket_obj.operate(dpp, std::move(operation), y, librados::OPERATION_RETURNVEC);
+    }, y);
+    auto reply = ::cls::decode_reply<::cls::rgw::multipart_absence_protocol>(status, output);
+    if (!reply) {
+      return std::unexpected {reply.error()};
+    }
+    prepared = false;
+    return publication {.outcome = publication::absent {.pending = reply->pending}};
+  }
+  const auto& present = std::get<
+    ::rgw::multipart::multipart_upload_observation::present>(observation.source);
+  auto entry = present.index_entry(obj.key);
+  if (!entry) {
+    return std::unexpected {entry.error()};
+  }
+
+  rgw_cls_multipart_complete_ret reply;
+  const auto completed = guard_reshard(dpp, obj, nullptr, [&](BucketShard *shard) {
+    if (present.version_fenced) {
+      return target->get_store()->cls_obj_complete_op<CLSRGWCompleteModifyOp<CLS_RGW_OP_PUBLISH_FENCED>>(
+        dpp, target->bucket_info, *shard, obj, optag,
+        entry->ver.pool, entry->ver.epoch, *entry, RGWObjCategory::MultiMeta,
+        nullptr, bilog_flags, y, zones_trace, false, nullptr,
+        rados_catalog_generation(), true, std::ref(reply));
+    }
+    return target->get_store()->cls_obj_complete_add(
+      dpp, target->bucket_info, *shard, obj, optag,
+      entry->ver.pool, entry->ver.epoch, *entry, RGWObjCategory::MultiMeta,
+      nullptr, bilog_flags, y, zones_trace, false, nullptr,
+      rados_catalog_generation(), true, std::ref(reply));
+  }, y);
+  if (0 > completed) {
+    return std::unexpected {completed};
+  }
+  prepared = false;
+  return publication {.outcome = publication::present {
+    .completion = reply, .entry = std::move(*entry)
+  }};
+}
+catch (const std::bad_alloc&)
+{
+  return std::unexpected {-ENOMEM};
+}
+catch (...)
+{
+  return std::unexpected {-EIO};
+}
+
+int RGWRados::Bucket::UpdateIndex::complete(const DoutPrefixProvider *dpp,
+                                            const CommittedMetadata& committed,
                                             uint64_t size, uint64_t accounted_size,
                                             const ceph::real_time& ut, const string& etag,
                                             const string& content_type, const string& storage_class,
@@ -8710,22 +9643,39 @@ int RGWRados::Bucket::UpdateIndex::complete(const DoutPrefixProvider *dpp, int64
                                             bool appendable,
                                             bool log_op,
 					    uint8_t restore_status,
-					    ceph::real_time restore_expiry_date)
+					    ceph::real_time restore_expiry_date,
+                                            const bool defer_salad_outbox,
+                                            Object::MutationState *mutation_state)
 {
   if (blind) {
+    if (mutation_state) {
+      *mutation_state = Object::MutationState::committed;
+    }
+
     return 0;
   }
-  RGWRados *store = target->get_store();
-  BucketShard *bs = nullptr;
 
-  int ret = get_bucket_shard(&bs, dpp, y);
+  if (mutation_state) {
+    *mutation_state = Object::MutationState::indeterminate;
+  }
+
+  const auto poolid = committed.pool;
+  const auto epoch = committed.epoch;
+  RGWRados *store = target->get_store();
+
+  int ret = bind_salad_catalog(dpp, y);
+
   if (ret < 0) {
-    ldpp_dout(dpp, 5) << "failed to get BucketShard object: ret=" << ret << dendl;
     return ret;
   }
 
+  const auto catalog_generation = rados_catalog_generation();
+  // Multipart metadata is not published until its index completion is acknowledged.
+  const bool synchronous = salad_catalog_selected() || RGWObjCategory::MultiMeta == category;
+
   rgw_bucket_dir_entry ent;
   obj.key.get_index_key(&ent.key);
+  ent.meta.category = category;
   ent.meta.size = size;
   ent.meta.accounted_size = accounted_size;
   ent.meta.mtime = ut;
@@ -8742,18 +9692,115 @@ int RGWRados::Bucket::UpdateIndex::complete(const DoutPrefixProvider *dpp, int64
   ent.meta.restore_expiry_date = restore_expiry_date;
 
   const bool add_log = log_op && store->svc.zone->need_to_log_data();
+  std::optional<rgw_cls_salad_outbox_entry> salad_outbox;
 
-  ret = store->cls_obj_complete_add(dpp, target->bucket_info, *bs, obj, optag,
-                                    poolid, epoch, ent, category,
-                                    remove_objs, bilog_flags, y, zones_trace,
-                                    log_op);
-  if (add_log) {
-    ret = add_datalog_entry(dpp, store->svc.datalog_rados,
-			    target->bucket_info, obj.get_hash_object(),
-			    bs->shard_id, y);
+  if (store->salad_metadata_journal_enabled() && !optag.empty() &&
+      obj.key.ns.empty()) {
+    const auto visible_category = RGWObjCategory::Main == category ||
+      RGWObjCategory::CloudTiered == category;
+    if (!visible_category) {
+      ret = prepare_salad_metadata(dpp, salad_outbox, [&] {
+        return salad_attachment::metadata_no_op_outbox_for(
+          optag, target->bucket_info.bucket, obj.key,
+          rgw_cls_salad_source_work_kind::write);
+      });
+      if (ret < 0) {
+        return ret;
+      }
+    }
+
+    if (visible_category) {
+      if (0 == epoch) {
+        return -EIO;
+      }
+
+      const auto versioned = target->bucket_info.versioned() ||
+        0 != (bilog_flags & RGW_BILOG_FLAG_VERSIONED_OP);
+      ret = prepare_salad_metadata(dpp, salad_outbox, [&] {
+        return salad_attachment::metadata_upsert_outbox_for(
+          optag, target->bucket_info.bucket, obj.key, ent.meta,
+          committed.attrs, poolid, epoch, committed.head_data_bytes,
+          versioned && !defer_salad_outbox, defer_salad_outbox);
+      });
+      if (ret < 0) {
+        return ret;
+      }
+    }
   }
 
-  return ret;
+  if (foundationdb_catalog_selected(salad_catalog_binding) &&
+      std::empty(obj.key.ns) && !salad_outbox) {
+    return -EIO;
+  }
+
+  ceph::buffer::list completion;
+  auto *reply = foundationdb_catalog_selected(salad_catalog_binding) && salad_outbox
+    ? &completion : nullptr;
+
+  auto complete = [&](BucketShard *shard) {
+    if (CLS_RGW_OP_INITIALIZE == multipart_role) {
+      return store->cls_obj_complete_op<CLSRGWCompleteModifyOp<CLS_RGW_OP_INITIALIZE>>(
+        dpp, target->bucket_info, *shard, obj, optag, poolid, epoch, ent,
+        category, remove_objs, bilog_flags, y, zones_trace, log_op,
+        salad_outbox ? &*salad_outbox : nullptr, catalog_generation, true);
+    }
+    if (CLS_RGW_OP_CREATE == multipart_role) {
+      return store->cls_obj_complete_op<CLSRGWCompleteModifyOp<CLS_RGW_OP_CREATE>>(
+        dpp, target->bucket_info, *shard, obj, optag, poolid, epoch, ent,
+        category, remove_objs, bilog_flags, y, zones_trace, log_op,
+        salad_outbox ? &*salad_outbox : nullptr, catalog_generation, true);
+    }
+    return store->cls_obj_complete_add(
+      dpp, target->bucket_info, *shard, obj, optag, poolid, epoch, ent,
+      category, remove_objs, bilog_flags, y, zones_trace, log_op,
+      salad_outbox ? &*salad_outbox : nullptr, catalog_generation,
+      synchronous, std::nullopt, reply);
+  };
+
+  BucketShard *bs = nullptr;
+  ret = run_completion(dpp, synchronous, bs, complete, y);
+  if (ret < 0) {
+    return ret;
+  }
+
+  if (mutation_state) {
+    *mutation_state = foundationdb_catalog_selected(salad_catalog_binding) && salad_outbox
+      ? Object::MutationState::publication_pending : Object::MutationState::committed;
+  }
+
+  const auto datalog_result = add_log
+    ? add_datalog_entry(
+        dpp, store->svc.datalog_rados, target->bucket_info,
+        obj.get_hash_object(), bs->shard_id, y)
+    : 0;
+
+  if (salad_catalog_binding && salad_outbox) {
+    ret = salad_attachment::apply_catalog_mutation({
+      .dpp = *dpp,
+      .y = y,
+      .cluster = *store->get_rados_handle(),
+      .zone = *store->svc.zone,
+      .bucket = target->bucket_info.bucket,
+      .source = bs->bucket_obj.ioctx,
+      .source_object = bs->bucket_obj.obj.oid,
+      .source_partition = bs->shard_id,
+      .binding = *salad_catalog_binding,
+      .token = optag,
+      .completion = reply,
+      .allow_awaiting_join = defer_salad_outbox,
+      .defer_source_cleanup = store->salad_metadata_projection_running.load(std::memory_order_relaxed)
+    });
+
+    if (ret < 0) {
+      return ret;
+    }
+  }
+
+  if (mutation_state) {
+    *mutation_state = Object::MutationState::committed;
+  }
+
+  return datalog_result;
 }
 
 int RGWRados::Bucket::UpdateIndex::complete_del(const DoutPrefixProvider *dpp,
@@ -8761,33 +9808,132 @@ int RGWRados::Bucket::UpdateIndex::complete_del(const DoutPrefixProvider *dpp,
                                                 real_time& removed_mtime,
                                                 list<rgw_obj_index_key> *remove_objs,
                                                 optional_yield y,
-                                                bool log_op)
+                                                bool log_op,
+                                                std::optional<uint64_t>
+                                                  catalog_generation,
+                                                Object::MutationState
+                                                  *mutation_state)
 {
   if (blind) {
+    if (mutation_state) {
+      *mutation_state = Object::Delete::MutationState::committed;
+    }
+
     return 0;
   }
   RGWRados *store = target->get_store();
   BucketShard *bs = nullptr;
 
-  int ret = get_bucket_shard(&bs, dpp, y);
+  if (!catalog_generation) {
+    const auto binding = bind_salad_catalog(dpp, y);
+
+    if (binding < 0) {
+      return binding;
+    }
+
+    catalog_generation = rados_catalog_generation();
+  }
+
+  // Retire multipart metadata only after its index removal is acknowledged.
+  const bool synchronous = salad_catalog_selected() || catalog_generation.has_value() ||
+    (RGW_OBJ_NS_MULTIPART == obj.key.ns &&
+     obj.key.name.ends_with(::rgw::multipart::metadata_suffix));
+
+  int ret;
+  const bool add_log = log_op && store->svc.zone->need_to_log_data();
+  std::optional<rgw_cls_salad_outbox_entry> salad_outbox;
+
+  if (store->salad_metadata_journal_enabled() &&
+      !optag.empty() && obj.key.ns.empty()) {
+    ret = prepare_salad_metadata(dpp, salad_outbox, [&] {
+      if (!target->bucket_info.versioned() &&
+          0 == (bilog_flags & RGW_BILOG_FLAG_VERSIONED_OP)) {
+        return salad_attachment::metadata_remove_outbox_for(
+          optag, target->bucket_info.bucket, obj.key, true);
+      }
+
+      return salad_attachment::metadata_no_op_outbox_for(
+        optag, target->bucket_info.bucket, obj.key,
+        rgw_cls_salad_source_work_kind::remove);
+    });
+    if (ret < 0) {
+      return ret;
+    }
+  }
+
+  if (foundationdb_catalog_selected(salad_catalog_binding) &&
+      std::empty(obj.key.ns) && !salad_outbox) {
+    return -EIO;
+  }
+
+  ceph::buffer::list completion;
+  auto *reply = foundationdb_catalog_selected(salad_catalog_binding) && salad_outbox
+    ? &completion : nullptr;
+
+  auto complete = [&](BucketShard *shard) {
+    if (CLS_RGW_OP_RETIRE == multipart_role) {
+      rgw_bucket_dir_entry entry;
+      obj.key.get_index_key(&entry.key);
+      entry.meta.mtime = removed_mtime;
+      return store->cls_obj_complete_op<CLSRGWCompleteModifyOp<CLS_RGW_OP_RETIRE>>(
+        dpp, target->bucket_info, *shard, obj, optag, poolid, epoch, entry,
+        RGWObjCategory::None, remove_objs, bilog_flags, y, zones_trace, log_op,
+        salad_outbox ? &*salad_outbox : nullptr, catalog_generation, true);
+    }
+    return store->cls_obj_complete_del(
+      dpp, target->bucket_info, *shard, optag, poolid, epoch, obj,
+      removed_mtime, remove_objs, bilog_flags, y, zones_trace, log_op,
+      salad_outbox ? &*salad_outbox : nullptr, catalog_generation,
+      synchronous, reply);
+  };
+
+  ret = run_completion(dpp, synchronous, bs, complete, y);
   if (ret < 0) {
-    ldpp_dout(dpp, 5) << "failed to get BucketShard object: ret=" << ret << dendl;
+    if (-ETIMEDOUT == ret && mutation_state) {
+      *mutation_state = Object::Delete::MutationState::indeterminate;
+    }
+
     return ret;
   }
 
-  const bool add_log = log_op && store->svc.zone->need_to_log_data();
-
-  ret = store->cls_obj_complete_del(dpp, target->bucket_info, *bs, optag,
-                                    poolid, epoch, obj, removed_mtime,
-                                    remove_objs, bilog_flags, y, zones_trace,
-                                    log_op);
-  if (add_log) {
-    ret = add_datalog_entry(dpp, store->svc.datalog_rados,
-			    target->bucket_info, obj.get_hash_object(),
-			    bs->shard_id, y);
+  if (mutation_state) {
+    *mutation_state = foundationdb_catalog_selected(salad_catalog_binding) && salad_outbox
+      ? Object::Delete::MutationState::publication_pending
+      : Object::Delete::MutationState::committed;
   }
 
-  return ret;
+  const auto datalog_result = add_log
+    ? add_datalog_entry(
+        dpp, store->svc.datalog_rados, target->bucket_info,
+        obj.get_hash_object(), bs->shard_id, y)
+    : 0;
+
+  if (salad_catalog_binding && salad_outbox) {
+    ret = salad_attachment::apply_catalog_mutation({
+      .dpp = *dpp,
+      .y = y,
+      .cluster = *store->get_rados_handle(),
+      .zone = *store->svc.zone,
+      .bucket = target->bucket_info.bucket,
+      .source = bs->bucket_obj.ioctx,
+      .source_object = bs->bucket_obj.obj.oid,
+      .source_partition = bs->shard_id,
+      .binding = *salad_catalog_binding,
+      .token = optag,
+      .completion = reply,
+      .defer_source_cleanup = store->salad_metadata_projection_running.load(std::memory_order_relaxed)
+    });
+
+    if (ret < 0) {
+      return ret;
+    }
+  }
+
+  if (mutation_state) {
+    *mutation_state = Object::Delete::MutationState::committed;
+  }
+
+  return datalog_result;
 }
 
 
@@ -8796,33 +9942,88 @@ int RGWRados::Bucket::UpdateIndex::cancel(const DoutPrefixProvider *dpp,
                                           optional_yield y,
                                           bool log_op)
 {
-    if (blind) {
+  if (blind) {
     return 0;
   }
+  if (CLS_RGW_OP_OBSERVE == multipart_role) {
+    if (remove_objs && !remove_objs->empty()) {
+      return -EINVAL;
+    }
+    return cancel_observation(dpp, optag, y);
+  }
   RGWRados *store = target->get_store();
-  BucketShard *bs;
+  BucketShard *bs = nullptr;
+
+  int ret = bind_salad_catalog(dpp, y);
+
+  if (ret < 0) {
+    return ret;
+  }
 
   const bool add_log = log_op && store->svc.zone->need_to_log_data();
 
-  int ret = guard_reshard(dpp, obj, &bs, [&](BucketShard *bs) -> int {
-				 return store->cls_obj_complete_cancel(dpp, target->bucket_info,
-				                                       *bs, optag, obj, remove_objs,
-				                                       bilog_flags, y, zones_trace,
-				                                       log_op);
-			       }, y);
+  auto cancel = [&](BucketShard *shard) {
+    if (is_multipart_creation(multipart_role) || CLS_RGW_OP_RETIRE == multipart_role) {
+      if (is_multipart_creation(multipart_role) && remove_objs && !remove_objs->empty()) {
+        return -EINVAL;
+      }
+      rgw_bucket_dir_entry entry;
+      obj.key.get_index_key(&entry.key);
+      const auto cancel_source = [&]<RGWModifyOp role>() {
+        return store->cls_obj_complete_op<CLSRGWCompleteModifyOp<role>>(
+          dpp, target->bucket_info, *shard, obj, optag, -1, 0, entry,
+          RGWObjCategory::None, remove_objs, 0, y, nullptr, false,
+          nullptr, rados_catalog_generation(), true);
+      };
+      if (CLS_RGW_OP_INITIALIZE == multipart_role) {
+        return cancel_source.template operator()<CLS_RGW_OP_CANCEL_INITIALIZE>();
+      }
+      if (CLS_RGW_OP_CREATE == multipart_role) {
+        return cancel_source.template operator()<CLS_RGW_OP_CANCEL_CREATE>();
+      }
+      return cancel_source.template operator()<CLS_RGW_OP_CANCEL_RETIRE>();
+    }
+    return store->cls_obj_complete_cancel(
+      dpp, target->bucket_info, *shard, optag, obj, remove_objs,
+      bilog_flags, y, zones_trace, log_op, rados_catalog_generation(),
+      salad_catalog_selected());
+  };
 
-  if (add_log) {
+  ret = guard_reshard(dpp, obj, &bs, cancel, y);
+
+  if (add_log && bs) {
     /*
      * need to update data log anyhow, so that whoever follows needs to update its internal markers
      * for following the specific bucket shard log. Otherwise they end up staying behind, and users
      * have no way to tell that they're all caught up
      */
-    ret = add_datalog_entry(dpp, store->svc.datalog_rados,
-			    target->bucket_info, obj.get_hash_object(),
-			    bs->shard_id, y);
+    const auto log_result = add_datalog_entry(
+      dpp, store->svc.datalog_rados,
+      target->bucket_info, obj.get_hash_object(), bs->shard_id, y);
+    if (0 <= ret) {
+      ret = log_result;
+    }
   }
 
   return ret;
+}
+
+int RGWRados::Bucket::UpdateIndex::cancel_observation(
+  const DoutPrefixProvider *dpp, const std::string& tag, const optional_yield y)
+{
+  if (blind) {
+    return -EOPNOTSUPP;
+  }
+  if (tag.empty()) {
+    return -EINVAL;
+  }
+  if (const auto bound = bind_salad_catalog(dpp, y); 0 > bound) {
+    return bound;
+  }
+  return guard_reshard(dpp, obj, nullptr, [&](BucketShard *shard) {
+    return target->get_store()->cls_obj_cancel_multipart_observer(
+      dpp, target->bucket_info, *shard, tag, obj, y, rados_catalog_generation());
+  }, y);
 }
 
 /*
@@ -8833,6 +10034,17 @@ int RGWRados::Object::Read::read(int64_t ofs, int64_t end,
 				 bufferlist& bl, optional_yield y,
 				 const DoutPrefixProvider *dpp)
 {
+  if (state.logical_part) {
+    if (!state.part_data_available) {
+      return -ERR_INVALID_OBJECT_STATE;
+    }
+    if (0 == state.logical_part->length) {
+      return 0;
+    }
+    if (const int ret = rgw::multipart::map_part_range(*state.logical_part, ofs, end); ret < 0) {
+      return ret;
+    }
+  }
   RGWRados *store = source->get_store();
 
   rgw_raw_obj read_obj;
@@ -8936,7 +10148,8 @@ int RGWRados::Object::Read::read(int64_t ofs, int64_t end,
 
   state.cur_ioctx->locator_set_key(read_obj.loc);
 
-  r = rgw_rados_operate(dpp, *state.cur_ioctx, read_obj.oid, std::move(op), nullptr, y);
+  r = atomic_test_error(rgw_rados_operate(
+    dpp, *state.cur_ioctx, read_obj.oid, std::move(op), nullptr, y));
   ldpp_dout(dpp, 20) << "rados->read r=" << r << " bl.length=" << bl.length() << dendl;
 
   if (r < 0) {
@@ -8951,7 +10164,7 @@ int RGWRados::Object::Read::read(int64_t ofs, int64_t end,
 }
 
 int get_obj_data::flush(rgw::AioResultList&& results) {
-  int r = rgw::check_for_errors(results);
+  int r = atomic_test_error(rgw::check_for_errors(results));
   if (r < 0) {
     return r;
   }
@@ -9001,9 +10214,18 @@ int RGWRados::get_obj_iterate_cb(const DoutPrefixProvider *dpp,
                                  off_t read_ofs, off_t len, bool is_head_obj,
                                  RGWObjState *astate, void *arg)
 {
+  return RGWRados::get_obj_iterate_cb(
+    dpp, read_obj, obj_ofs, read_ofs, len, is_head_obj, astate, arg, nullptr);
+}
+
+int RGWRados::get_obj_iterate_cb(const DoutPrefixProvider *dpp,
+                                 const rgw_raw_obj& read_obj, off_t obj_ofs,
+                                 off_t read_ofs, off_t len, bool is_head_obj,
+                                 RGWObjState *astate, void *arg,
+                                 rgw_rados_ref *const observed_head)
+{
   ObjectReadOperation op;
   struct get_obj_data* d = static_cast<struct get_obj_data*>(arg);
-  string oid, key;
 
   if (is_head_obj) {
     /* only when reading from the head object do we need to do the atomic test */
@@ -9030,12 +10252,14 @@ int RGWRados::get_obj_iterate_cb(const DoutPrefixProvider *dpp,
     }
   }
 
-  rgw_rados_ref obj;
-  int r = rgw_get_rados_ref(dpp, d->rgwrados->get_rados_handle(), read_obj,
-			    &obj);
-  if (r < 0) {
-    ldpp_dout(dpp, 4) << "failed to open rados context for " << read_obj << dendl;
-    return r;
+  std::optional<rgw_rados_ref> resolved;
+  auto& obj = observed_head ? *observed_head : resolved.emplace();
+  if (!observed_head) {
+    const int r = rgw_get_rados_ref(dpp, d->rgwrados->get_rados_handle(), read_obj, &obj);
+    if (r < 0) {
+      ldpp_dout(dpp, 4) << "failed to open rados context for " << read_obj << dendl;
+      return r;
+    }
   }
 
   ldpp_dout(dpp, 20) << "rados->get_obj_iterate_cb oid=" << read_obj.oid << " obj-ofs=" << obj_ofs << " read_ofs=" << read_ofs << " len=" << len << dendl;
@@ -9052,6 +10276,17 @@ int RGWRados::get_obj_iterate_cb(const DoutPrefixProvider *dpp,
 int RGWRados::Object::Read::iterate(const DoutPrefixProvider *dpp, int64_t ofs, int64_t end, RGWGetDataCB *cb,
                                     optional_yield y)
 {
+  if (state.logical_part) {
+    if (!state.part_data_available) {
+      return -ERR_INVALID_OBJECT_STATE;
+    }
+    if (0 == state.logical_part->length) {
+      return 0;
+    }
+    if (const int ret = rgw::multipart::map_part_range(*state.logical_part, ofs, end); ret < 0) {
+      return ret;
+    }
+  }
   RGWRados *store = source->get_store();
   CephContext *cct = store->ctx();
   const uint64_t chunk_size = cct->_conf->rgw_get_obj_max_req_size;
@@ -9252,7 +10487,8 @@ void RGWRados::olh_cancel_modification(const DoutPrefixProvider *dpp, const RGWB
     bucket_index_guard_olh_op(dpp, state, rm_op);
     rm_op.cmpxattr(RGW_ATTR_OLH_INFO, CEPH_OSD_CMPXATTR_OP_EQ, bufferlist());
     cls_obj_check_prefix_exist(rm_op, RGW_ATTR_OLH_PENDING_PREFIX, true);
-    rm_op.remove();
+    list<string> retained {rgw::restore::publication_prefix};
+    cls_rgw_remove_obj(rm_op, retained);
     r = rgw_rados_operate(dpp, ref.ioctx, ref.obj.oid, std::move(rm_op), y);
   }
   if (r < 0 && (r != -ENOENT && r != -ECANCELED)) {
@@ -9260,8 +10496,102 @@ void RGWRados::olh_cancel_modification(const DoutPrefixProvider *dpp, const RGWB
   }
 }
 
-int RGWRados::olh_init_modification_impl(const DoutPrefixProvider *dpp, const RGWBucketInfo& bucket_info, RGWObjState& state, const rgw_obj& olh_obj, string *op_tag, optional_yield y)
+void RGWRados::generate_olh_modification(OLHModification& modification) const
 {
+  if (modification.intent) {
+    modification.tag = std::move(modification.intent->outbox.source.token);
+    modification.intent.reset();
+  }
+  modification.pending.time = real_clock::now();
+  const utime_t started {modification.pending.time};
+  modification.tag.resize(OLHModification::tag_size + 1);
+  // The fixed-width timestamp sorts pending attributes by operation start time:
+  fmt::format_to(modification.tag.data(), "{:016x}", static_cast<uint64_t>(started.sec()));
+  gen_rand_alphanumeric_lower(
+    cct, modification.tag.data() + 16, modification.tag.size() - 16);
+  modification.tag.pop_back();
+}
+
+int RGWRados::prepare_olh_modification(
+  const DoutPrefixProvider *dpp, const RGWBucketInfo& bucket_info, const rgw_obj& target,
+  OLHModification& modification, const RGWModifyOp operation,
+  const rgw_bucket_dir_entry_meta *meta, optional_yield y)
+{
+  if (!foundationdb_catalog_selected(modification.binding) || !target.key.ns.empty()) {
+    return 0;
+  }
+  generate_olh_modification(modification);
+
+  std::optional<rgw_cls_salad_outbox_entry> outbox;
+  auto result = prepare_salad_metadata(dpp, outbox, [&] {
+    if (CLS_RGW_OP_UNLINK_INSTANCE == operation) {
+      return salad_attachment::metadata_remove_outbox_for(
+        std::move(modification.tag), bucket_info.bucket, target.key, false);
+    }
+    return salad_attachment::metadata_link_outbox_for(
+      std::move(modification.tag), bucket_info.bucket, target.key,
+      meta ? std::optional {std::cref(*meta)} : std::nullopt,
+      CLS_RGW_OP_LINK_OLH_DM == operation);
+  });
+  if (result < 0) {
+    return result;
+  }
+
+  auto& intent = modification.intent.emplace(*this, std::move(*outbox));
+  result = intent.shard.init(dpp, bucket_info, target, y);
+  if (result < 0) {
+    return result;
+  }
+
+  librados::ObjectWriteOperation request;
+  request.assert_exists();
+  cls_rgw_guard_bucket_resharding(request, -ERR_BUSY_RESHARDING);
+  cls_rgw_bucket_salad_catalog_guard(request, rados_generation_of(modification.binding));
+  cls_rgw_bucket_prepare_op(
+    request, operation, modification.operation_tag(),
+    cls_rgw_obj_key {target.key.get_index_key_name(), target.key.instance},
+    target.key.get_loc(), intent.outbox.source, true);
+  return intent.shard.bucket_obj.operate(dpp, std::move(request), y);
+}
+
+int RGWRados::cancel_olh_intent(
+  const DoutPrefixProvider *dpp, const rgw_obj& target,
+  OLHModification& modification, optional_yield y)
+{
+  if (!modification.intent) {
+    return 0;
+  }
+
+  auto& shard = modification.intent->shard;
+  librados::ObjectWriteOperation request;
+  request.assert_exists();
+  cls_rgw_guard_bucket_resharding(request, -ERR_BUSY_RESHARDING);
+  cls_rgw_bucket_salad_catalog_guard(request, rados_generation_of(modification.binding));
+  cls_rgw_bucket_complete_op(
+    request, CLS_RGW_OP_CANCEL, modification.operation_tag(), {},
+    cls_rgw_obj_key {target.key.get_index_key_name(), target.key.instance}, {}, nullptr,
+    false, 0, nullptr, target.key.get_loc());
+  return rgw_rados_operate(dpp, shard.bucket_obj.ioctx, shard.bucket_obj.obj.oid,
+                           std::move(request), y);
+}
+
+int RGWRados::olh_init_modification_impl(
+  const DoutPrefixProvider *dpp, const RGWBucketInfo& bucket_info, RGWObjState& state,
+  const rgw_obj& olh_obj, std::string *op_tag, optional_yield y)
+{
+  OLHModification modification {.tag = std::move(*op_tag), .pending = {}};
+  generate_olh_modification(modification);
+  const auto result = olh_init_modification_impl(
+    dpp, bucket_info, state, olh_obj, modification, y);
+  *op_tag = std::move(modification.tag);
+  return result;
+}
+
+int RGWRados::olh_init_modification_impl(
+  const DoutPrefixProvider *dpp, const RGWBucketInfo& bucket_info, RGWObjState& state,
+  const rgw_obj& olh_obj, const OLHModification& modification, optional_yield y)
+{
+  constexpr auto tag_size = OLHModification::tag_size;
   ObjectWriteOperation op;
 
   ceph_assert(olh_obj.key.instance.empty());
@@ -9269,7 +10599,13 @@ int RGWRados::olh_init_modification_impl(const DoutPrefixProvider *dpp, const RG
   bool has_tag = (state.exists && has_olh_tag(state.attrset));
 
   if (!state.exists) {
-    op.create(true);
+    if (rgw::restore::publication_tombstone(state.size, state.attrset)) {
+      op.assert_version(state.epoch);
+      op.create(false);
+    }
+    if (!rgw::restore::publication_tombstone(state.size, state.attrset)) {
+      op.create(true);
+    }
   } else {
     op.assert_exists();
     struct timespec mtime_ts = real_clock::to_timespec(state.mtime);
@@ -9305,20 +10641,21 @@ int RGWRados::olh_init_modification_impl(const DoutPrefixProvider *dpp, const RG
 
   if (!has_tag) {
     /* obj tag */
-    string obj_tag = gen_rand_alphanumeric_lower(cct, 32);
+    std::array<char, tag_size + 1> random_tag;
+    gen_rand_alphanumeric_lower(cct, random_tag.data(), random_tag.size());
 
     bufferlist bl;
-    bl.append(obj_tag.c_str(), obj_tag.size());
+    bl.append(random_tag.data(), tag_size);
     op.setxattr(RGW_ATTR_ID_TAG, bl);
 
     state.attrset[RGW_ATTR_ID_TAG] = bl;
     state.obj_tag = bl;
 
     /* olh tag */
-    string olh_tag = gen_rand_alphanumeric_lower(cct, 32);
+    gen_rand_alphanumeric_lower(cct, random_tag.data(), random_tag.size());
 
     bufferlist olh_bl;
-    olh_bl.append(olh_tag.c_str(), olh_tag.size());
+    olh_bl.append(random_tag.data(), tag_size);
     op.setxattr(RGW_ATTR_OLH_ID_TAG, olh_bl);
 
     state.attrset[RGW_ATTR_OLH_ID_TAG] = olh_bl;
@@ -9330,23 +10667,8 @@ int RGWRados::olh_init_modification_impl(const DoutPrefixProvider *dpp, const RG
   }
 
   bufferlist bl;
-  RGWOLHPendingInfo pending_info;
-  pending_info.time = real_clock::now();
-  encode(pending_info, bl);
-
-#define OLH_PENDING_TAG_LEN 32
-  /* tag will start with current time epoch, this so that entries are sorted by time */
-  char buf[32];
-  utime_t ut(pending_info.time);
-  snprintf(buf, sizeof(buf), "%016llx", (unsigned long long)ut.sec());
-  *op_tag = buf;
-
-  string s = gen_rand_alphanumeric_lower(cct, OLH_PENDING_TAG_LEN - op_tag->size());
-
-  op_tag->append(s);
-
-  string attr_name = RGW_ATTR_OLH_PENDING_PREFIX;
-  attr_name.append(*op_tag);
+  encode(modification.pending, bl);
+  auto attr_name = fmt::format("{}{}", RGW_ATTR_OLH_PENDING_PREFIX, modification.operation_tag());
 
   ldpp_dout(dpp, 20) << __func__ << " adding olh pending attr: " << attr_name << dendl;
   op.setxattr(attr_name.c_str(), bl);
@@ -9362,16 +10684,24 @@ int RGWRados::olh_init_modification_impl(const DoutPrefixProvider *dpp, const RG
   return 0;
 }
 
-int RGWRados::olh_init_modification(const DoutPrefixProvider *dpp, const RGWBucketInfo& bucket_info, RGWObjState& state, const rgw_obj& obj, string *op_tag, optional_yield y)
+int RGWRados::olh_init_modification(
+  const DoutPrefixProvider *dpp, const RGWBucketInfo& bucket_info, RGWObjState& state,
+  const rgw_obj& obj, std::string *op_tag, optional_yield y)
 {
-  int ret;
+  OLHModification modification {.tag = std::move(*op_tag), .pending = {}};
+  generate_olh_modification(modification);
+  const auto result = olh_init_modification(dpp, bucket_info, state, obj, modification, y);
+  *op_tag = std::move(modification.tag);
+  return result;
+}
 
-  ret = olh_init_modification_impl(dpp, bucket_info, state, obj, op_tag, y);
-  if (ret == -EEXIST) {
-    ret = -ECANCELED;
-  }
-
-  return ret;
+int RGWRados::olh_init_modification(
+  const DoutPrefixProvider *dpp, const RGWBucketInfo& bucket_info, RGWObjState& state,
+  const rgw_obj& obj, const OLHModification& modification, optional_yield y)
+{
+  const auto result = olh_init_modification_impl(
+    dpp, bucket_info, state, obj, modification, y);
+  return -EEXIST == result ? -ECANCELED : atomic_test_error(result);
 }
 
 int RGWRados::guard_reshard(const DoutPrefixProvider *dpp,
@@ -9685,24 +11015,83 @@ int RGWRados::bucket_index_link_olh(const DoutPrefixProvider *dpp, RGWBucketInfo
                                     struct rgw_bucket_dir_entry_meta *meta,
                                     uint64_t olh_epoch,
                                     real_time unmod_since, bool high_precision_time,
-				    optional_yield y,
-                                    rgw_zone_set *_zones_trace, bool log_data_change)
+                                    optional_yield y,
+                                    rgw_zone_set *_zones_trace,
+                                    bool log_data_change,
+                                    Object::Delete::MutationState
+                                      *mutation_state)
 {
-  rgw_rados_ref ref;
-  int r = get_obj_head_ref(dpp, bucket_info, obj_instance, &ref);
-  if (r < 0) {
-    return r;
+  OLHModification modification;
+  const auto admission = capture_salad_catalog_binding(
+    dpp, y, *get_rados_handle(), *svc.zone, bucket_info, obj_instance,
+    modification.binding, nullptr);
+  if (admission < 0) {
+    return admission;
+  }
+
+  return bucket_index_link_olh(
+    modification, dpp, bucket_info, olh_state, obj_instance, delete_marker, op_tag, meta,
+    olh_epoch, unmod_since, high_precision_time, y, _zones_trace, log_data_change,
+    mutation_state);
+}
+
+int RGWRados::bucket_index_link_olh(
+  OLHModification& modification,
+  const DoutPrefixProvider *dpp, RGWBucketInfo& bucket_info, RGWObjState& olh_state,
+  const rgw_obj& obj_instance, bool delete_marker, const std::string& op_tag,
+  rgw_bucket_dir_entry_meta *meta, uint64_t olh_epoch, ceph::real_time unmod_since,
+  bool high_precision_time, optional_yield y, rgw_zone_set *_zones_trace,
+  bool log_data_change, Object::Delete::MutationState *mutation_state)
+{
+  const auto& salad_catalog_binding = modification.binding;
+  const auto salad_catalog_generation = rados_generation_of(salad_catalog_binding);
+
+  int r = 0;
+  // Direct index callers retain pool creation; owned head attempts already opened it:
+  if (modification.operation_tag().empty()) {
+    rgw_rados_ref ref;
+    r = get_obj_head_ref(dpp, bucket_info, obj_instance, &ref);
+    if (r < 0) {
+      return r;
+    }
   }
 
   rgw_zone_set zones_trace;
-  if (_zones_trace) {
-    zones_trace = *_zones_trace;
+  if (log_data_change && svc.zone->need_to_log_data()) {
+    if (_zones_trace) {
+      zones_trace = *_zones_trace;
+    }
+    zones_trace.insert(svc.zone->get_zone().id, bucket_info.bucket.get_key());
   }
-  zones_trace.insert(svc.zone->get_zone().id, bucket_info.bucket.get_key());
 
-  BucketShard bs(this);
+  BucketShard native_shard(this);
+  auto& bs = modification.intent ? modification.intent->shard : native_shard;
   cls_rgw_obj_key key(obj_instance.key.get_index_key_name(),
                       obj_instance.key.instance);
+
+  std::optional<rgw_cls_salad_outbox_entry> native_outbox;
+  const auto *salad_outbox = modification.intent ? &modification.intent->outbox : nullptr;
+  if (!salad_outbox && salad_metadata_journal_enabled() && !op_tag.empty() &&
+      obj_instance.key.ns.empty()) {
+    r = prepare_salad_metadata(dpp, native_outbox, [&] {
+      return salad_attachment::metadata_link_outbox_for(
+        op_tag, bucket_info.bucket, obj_instance.key,
+        meta ? std::optional {std::cref(*meta)} : std::nullopt,
+        delete_marker);
+    });
+    if (r < 0) {
+      return r;
+    }
+    salad_outbox = &*native_outbox;
+  }
+
+  if (foundationdb_catalog_selected(salad_catalog_binding) &&
+      std::empty(obj_instance.key.ns) && !salad_outbox) {
+    return -EIO;
+  }
+
+  buffer::list epoch_out_bl;
+  unsigned completion_prefix_bytes = 0;
 
   auto do_op = [&](auto& op_issuer, auto& bilog) -> int {
     // issue the cls op first. only push to the FIFO on success so that a
@@ -9711,44 +11100,68 @@ int RGWRados::bucket_index_link_olh(const DoutPrefixProvider *dpp, RGWBucketInfo
     //
     // CLS returns the epoch it committed in the output bufferlist. use that
     // to record the same epoch in the FIFO bilog entry
-    bufferlist epoch_out_bl;
-    int ret = guard_reshard(dpp, &bs, obj_instance, bucket_info,
-	              [&](BucketShard *bs) -> int {
-	                auto& ref = bs->bucket_obj;
-	                librados::ObjectWriteOperation op;
-	                op.assert_exists(); // bucket index shard must exist
-	                cls_rgw_guard_bucket_resharding(op, -ERR_BUSY_RESHARDING);
-	                epoch_out_bl.clear();
-	                op_issuer.link_olh(op, olh_state.olh_tag, delete_marker,
-	                                   meta, olh_epoch, unmod_since,
-	                                   high_precision_time, &epoch_out_bl);
-	                return rgw_rados_operate(dpp, ref.ioctx, ref.obj.oid,
-	                                        std::move(op), y,
-	                                        librados::OPERATION_RETURNVEC);
-	              }, y);
+    auto submit = [&](BucketShard *shard) -> int {
+      auto& ref = shard->bucket_obj;
+      librados::ObjectWriteOperation op;
+      op.assert_exists();
+      cls_rgw_guard_bucket_resharding(op, -ERR_BUSY_RESHARDING);
+      cls_rgw_bucket_salad_catalog_guard(op, salad_catalog_generation);
+      epoch_out_bl.clear();
+      op_issuer.link_olh(op, olh_state.olh_tag, delete_marker, meta, olh_epoch,
+                         unmod_since, high_precision_time, &epoch_out_bl,
+                         salad_outbox, modification.intent.has_value());
+      if (mutation_state) {
+        *mutation_state = Object::Delete::MutationState::indeterminate;
+      }
+      const auto result = rgw_rados_operate(
+        dpp, ref.ioctx, ref.obj.oid, std::move(op), y, librados::OPERATION_RETURNVEC);
+      if (result < 0 && -ETIMEDOUT != result && mutation_state) {
+        *mutation_state = Object::Delete::MutationState::not_committed;
+      }
+      return result;
+    };
+    const auto ret = modification.intent ? submit(&bs)
+      : guard_reshard(dpp, &bs, obj_instance, bucket_info, submit, y);
     if (ret < 0) {
       ldpp_dout(dpp, 20) << "link_olh() returned r=" << ret << dendl;
       return ret;
     }
 
-    uint64_t committed_epoch = olh_epoch;
-    try {
-      auto iter = epoch_out_bl.cbegin();
-      decode(committed_epoch, iter);
-    } catch (const ceph::buffer::error&) {
-      ldpp_dout(dpp, 0) << "WARNING: " << __func__
-                        << ": failed to decode committed epoch from link_olh response" << dendl;
+    if (mutation_state) {
+      *mutation_state = foundationdb_catalog_selected(salad_catalog_binding) && salad_outbox
+        ? Object::Delete::MutationState::publication_pending
+        : Object::Delete::MutationState::committed;
     }
-    ldpp_dout(dpp, 20) << __func__ << ": committed_epoch=" << committed_epoch
-                       << " olh_epoch=" << olh_epoch << " key=" << key << dendl;
-    bilog.add_maybe_flush(committed_epoch, key, op_tag, delete_marker,
-                          meta ? meta->mtime : ceph::real_clock::now(), zones_trace);
-    int r = bilog.flush(y);
-    if (r < 0) {
-      ldpp_dout(dpp, 0) << "ERROR: " << __func__
-                        << ": failed to flush bilog entry for " << key
-                        << ": " << cpp_strerror(r) << dendl;
-      return r;
+
+    std::optional<uint64_t> committed_epoch {olh_epoch};
+    try {
+      auto cursor = epoch_out_bl.cbegin();
+      if (modification.intent) {
+        decode(committed_epoch, cursor);
+        completion_prefix_bytes = epoch_out_bl.length() - cursor.get_remaining();
+      }
+      if (!modification.intent) {
+        decode(*committed_epoch, cursor);
+      }
+    } catch (const ceph::buffer::error&) {
+      if (modification.intent) {
+        return -EIO;
+      }
+      ldpp_dout(dpp, 0) << "WARNING: failed to decode committed epoch from link_olh" << dendl;
+    }
+    if (committed_epoch && 0 == *committed_epoch) {
+      return 0;
+    }
+    if constexpr (!std::is_same_v<std::remove_cvref_t<decltype(bilog)>, BILogNopHandler>) {
+      if (!committed_epoch) {
+        return -EIO;
+      }
+      bilog.add_maybe_flush(*committed_epoch, key, op_tag, delete_marker,
+                            meta ? meta->mtime : ceph::real_clock::now(), zones_trace);
+      const auto result = bilog.flush(y);
+      if (result < 0) {
+        return result;
+      }
     }
     return 0;
   };
@@ -9768,12 +11181,45 @@ int RGWRados::bucket_index_link_olh(const DoutPrefixProvider *dpp, RGWBucketInfo
     return r;
   }
 
-  if (log_data_change) {
-    r = add_datalog_entry(dpp, svc.datalog_rados, bucket_info,
-                          obj_instance.get_hash_object(), bs.shard_id, y);
+  if (mutation_state) {
+    *mutation_state = foundationdb_catalog_selected(salad_catalog_binding) && salad_outbox
+      ? Object::Delete::MutationState::publication_pending
+      : Object::Delete::MutationState::committed;
   }
 
-  return r;
+  const auto datalog_result = log_data_change
+    ? add_datalog_entry(
+        dpp, svc.datalog_rados, bucket_info,
+        obj_instance.get_hash_object(), bs.shard_id, y)
+    : 0;
+
+  if (salad_catalog_binding && salad_outbox) {
+    r = salad_attachment::apply_catalog_mutation({
+      .dpp = *dpp,
+      .y = y,
+      .cluster = *get_rados_handle(),
+      .zone = *svc.zone,
+      .bucket = bucket_info.bucket,
+      .source = bs.bucket_obj.ioctx,
+      .source_object = bs.bucket_obj.obj.oid,
+      .source_partition = bs.shard_id,
+      .binding = *salad_catalog_binding,
+      .token = op_tag,
+      .completion = modification.intent ? &epoch_out_bl : nullptr,
+      .completion_prefix_bytes = completion_prefix_bytes,
+      .defer_source_cleanup = salad_metadata_projection_running.load(std::memory_order_relaxed)
+    });
+
+    if (r < 0) {
+      return r;
+    }
+  }
+
+  if (mutation_state) {
+    *mutation_state = Object::Delete::MutationState::committed;
+  }
+
+  return datalog_result;
 }
 
 int RGWRados::bucket_index_refresh_instance(const DoutPrefixProvider *dpp,
@@ -9813,64 +11259,143 @@ int RGWRados::bucket_index_unlink_instance(const DoutPrefixProvider *dpp,
                                            const string& op_tag, const string& olh_tag,
                                            uint64_t olh_epoch, optional_yield y,
                                            uint16_t bilog_flags,
-                                           rgw_zone_set *_zones_trace, bool log_op)
+                                           rgw_zone_set *_zones_trace,
+                                           bool log_op,
+                                           Object::Delete::MutationState
+                                             *mutation_state)
 {
-  rgw_rados_ref ref;
-  int r = get_obj_head_ref(dpp, bucket_info, obj_instance, &ref);
-  if (r < 0) {
-    return r;
+  OLHModification modification;
+  const auto admission = capture_salad_catalog_binding(
+    dpp, y, *get_rados_handle(), *svc.zone, bucket_info, obj_instance,
+    modification.binding, nullptr);
+  if (admission < 0) {
+    return admission;
+  }
+
+  return bucket_index_unlink_instance(
+    modification, dpp, bucket_info, obj_instance, op_tag, olh_tag, olh_epoch, y,
+    bilog_flags, _zones_trace, log_op, mutation_state);
+}
+
+int RGWRados::bucket_index_unlink_instance(
+  OLHModification& modification,
+  const DoutPrefixProvider *dpp, RGWBucketInfo& bucket_info, const rgw_obj& obj_instance,
+  const std::string& op_tag, const std::string& olh_tag, uint64_t olh_epoch,
+  optional_yield y, uint16_t bilog_flags, rgw_zone_set *_zones_trace, bool log_op,
+  Object::Delete::MutationState *mutation_state)
+{
+  const auto& salad_catalog_binding = modification.binding;
+  const auto salad_catalog_generation = rados_generation_of(salad_catalog_binding);
+
+  int r = 0;
+  // Direct index callers retain pool creation; owned head attempts already opened it:
+  if (modification.operation_tag().empty()) {
+    rgw_rados_ref ref;
+    r = get_obj_head_ref(dpp, bucket_info, obj_instance, &ref);
+    if (r < 0) {
+      return r;
+    }
   }
 
   rgw_zone_set zones_trace;
-  if (_zones_trace) {
-    zones_trace = *_zones_trace;
+  if (log_op && svc.zone->need_to_log_data()) {
+    if (_zones_trace) {
+      zones_trace = *_zones_trace;
+    }
+    zones_trace.insert(svc.zone->get_zone().id, bucket_info.bucket.get_key());
   }
-  zones_trace.insert(svc.zone->get_zone().id, bucket_info.bucket.get_key());
 
-  BucketShard bs(this);
+  BucketShard native_shard(this);
+  auto& bs = modification.intent ? modification.intent->shard : native_shard;
+
+  std::optional<rgw_cls_salad_outbox_entry> native_outbox;
+  const auto *salad_outbox = modification.intent ? &modification.intent->outbox : nullptr;
+  if (!salad_outbox && salad_metadata_journal_enabled() && !op_tag.empty() &&
+      obj_instance.key.ns.empty()) {
+    r = prepare_salad_metadata(dpp, native_outbox, [&] {
+      return salad_attachment::metadata_remove_outbox_for(
+        op_tag, bucket_info.bucket, obj_instance.key, false);
+    });
+    if (r < 0) {
+      return r;
+    }
+    salad_outbox = &*native_outbox;
+  }
+
+  if (foundationdb_catalog_selected(salad_catalog_binding) &&
+      std::empty(obj_instance.key.ns) && !salad_outbox) {
+    return -EIO;
+  }
 
   cls_rgw_obj_key key(obj_instance.key.get_index_key_name(),
                         obj_instance.key.instance);
+  buffer::list epoch_out_bl;
+  unsigned completion_prefix_bytes = 0;
   r = with_bilog<CLSRGWUnlinkInstance>(dpp,
       [&](auto& op_issuer, auto& bilog) -> int {
         // cls op first, FIFO push on success only (same as
         // bucket_index_link_olh to avoid secondary OLH pointer divergence).
-        bufferlist epoch_out_bl;
-        int ret = guard_reshard(dpp, &bs, obj_instance, bucket_info,
-              [&](BucketShard *bs) -> int {
-                auto& ref = bs->bucket_obj;
-                librados::ObjectWriteOperation op;
-                op.assert_exists(); // bucket index shard must exist
-                cls_rgw_guard_bucket_resharding(op, -ERR_BUSY_RESHARDING);
-                epoch_out_bl.clear();
-                op_issuer.unlink_instance(op, olh_tag, olh_epoch, &epoch_out_bl);
-                return rgw_rados_operate(dpp, ref.ioctx, ref.obj.oid,
-                                        std::move(op), y,
-                                        librados::OPERATION_RETURNVEC);
-              }, y);
+        auto submit = [&](BucketShard *shard) -> int {
+          auto& ref = shard->bucket_obj;
+          librados::ObjectWriteOperation op;
+          op.assert_exists();
+          cls_rgw_guard_bucket_resharding(op, -ERR_BUSY_RESHARDING);
+          cls_rgw_bucket_salad_catalog_guard(op, salad_catalog_generation);
+          epoch_out_bl.clear();
+          op_issuer.unlink_instance(op, olh_tag, olh_epoch, &epoch_out_bl,
+                                    salad_outbox, modification.intent.has_value());
+          if (mutation_state) {
+            *mutation_state = Object::Delete::MutationState::indeterminate;
+          }
+          const auto result = rgw_rados_operate(
+            dpp, ref.ioctx, ref.obj.oid, std::move(op), y, librados::OPERATION_RETURNVEC);
+          if (result < 0 && -ETIMEDOUT != result && mutation_state) {
+            *mutation_state = Object::Delete::MutationState::not_committed;
+          }
+          return result;
+        };
+        const auto ret = modification.intent ? submit(&bs)
+          : guard_reshard(dpp, &bs, obj_instance, bucket_info, submit, y);
         if (ret < 0) {
           ldpp_dout(dpp, 20) << "unlink_instance() returned r=" << ret << dendl;
           return ret;
         }
 
-        uint64_t committed_epoch = olh_epoch;
+        if (mutation_state) {
+          *mutation_state = foundationdb_catalog_selected(salad_catalog_binding) && salad_outbox
+            ? Object::Delete::MutationState::publication_pending
+            : Object::Delete::MutationState::committed;
+        }
+
+        std::optional<uint64_t> committed_epoch {olh_epoch};
         try {
-          auto iter = epoch_out_bl.cbegin();
-          decode(committed_epoch, iter);
+          auto cursor = epoch_out_bl.cbegin();
+          if (modification.intent) {
+            decode(committed_epoch, cursor);
+            completion_prefix_bytes = epoch_out_bl.length() - cursor.get_remaining();
+          }
+          if (!modification.intent) {
+            decode(*committed_epoch, cursor);
+          }
         } catch (const ceph::buffer::error&) {
-          ldpp_dout(dpp, 0) << "WARNING: " << __func__
-                            << ": failed to decode committed epoch from unlink_instance response"
+          if (modification.intent) {
+            return -EIO;
+          }
+          ldpp_dout(dpp, 0) << "WARNING: failed to decode committed epoch from unlink_instance"
                             << dendl;
         }
-        ldpp_dout(dpp, 20) << __func__ << ": committed_epoch=" << committed_epoch
-                           << " olh_epoch=" << olh_epoch << " key=" << key << dendl;
-        bilog.add_maybe_flush(committed_epoch, ceph::real_clock::now(), op_issuer);
-        int r = bilog.flush(y);
-        if (r < 0) {
-          ldpp_dout(dpp, 0) << "ERROR: " << __func__
-                            << ": failed to flush bilog entry for " << key
-                            << ": " << cpp_strerror(r) << dendl;
-          return r;
+        if (committed_epoch && 0 == *committed_epoch) {
+          return 0;
+        }
+        if constexpr (!std::is_same_v<std::remove_cvref_t<decltype(bilog)>, BILogNopHandler>) {
+          if (!committed_epoch) {
+            return -EIO;
+          }
+          bilog.add_maybe_flush(*committed_epoch, ceph::real_clock::now(), op_issuer);
+          const auto result = bilog.flush(y);
+          if (result < 0) {
+            return result;
+          }
         }
         return 0;
       },
@@ -9880,6 +11405,38 @@ int RGWRados::bucket_index_unlink_instance(const DoutPrefixProvider *dpp,
   if (r < 0) {
     ldpp_dout(dpp, 20) << "rgw_rados_operate() after unlink_instance() returned r=" << r << dendl;
     return r;
+  }
+
+  if (mutation_state) {
+    *mutation_state = foundationdb_catalog_selected(salad_catalog_binding) && salad_outbox
+      ? Object::Delete::MutationState::publication_pending
+      : Object::Delete::MutationState::committed;
+  }
+
+  if (salad_catalog_binding && salad_outbox) {
+    r = salad_attachment::apply_catalog_mutation({
+      .dpp = *dpp,
+      .y = y,
+      .cluster = *get_rados_handle(),
+      .zone = *svc.zone,
+      .bucket = bucket_info.bucket,
+      .source = bs.bucket_obj.ioctx,
+      .source_object = bs.bucket_obj.obj.oid,
+      .source_partition = bs.shard_id,
+      .binding = *salad_catalog_binding,
+      .token = op_tag,
+      .completion = modification.intent ? &epoch_out_bl : nullptr,
+      .completion_prefix_bytes = completion_prefix_bytes,
+      .defer_source_cleanup = salad_metadata_projection_running.load(std::memory_order_relaxed)
+    });
+
+    if (r < 0) {
+      return r;
+    }
+  }
+
+  if (mutation_state) {
+    *mutation_state = Object::Delete::MutationState::committed;
   }
 
   return 0;
@@ -9991,6 +11548,19 @@ int RGWRados::bucket_index_trim_olh_log(const DoutPrefixProvider *dpp,
                                         RGWObjState& state,
                                         const rgw_obj& obj_instance, uint64_t ver, optional_yield y)
 {
+  std::optional<std::uint64_t> salad_catalog_generation;
+  std::optional<salad_op::catalog_operation_binding>
+    salad_catalog_binding;
+  const auto generation_result = capture_salad_catalog_binding(
+    dpp, y, *get_rados_handle(), *svc.zone, bucket_info, obj_instance,
+    salad_catalog_binding, nullptr);
+
+  if (generation_result < 0) {
+    return generation_result;
+  }
+
+  salad_catalog_generation = rados_generation_of(salad_catalog_binding);
+
   rgw_rados_ref ref;
   int r = get_obj_head_ref(dpp, bucket_info, obj_instance, &ref);
   if (r < 0) {
@@ -10014,6 +11584,8 @@ int RGWRados::bucket_index_trim_olh_log(const DoutPrefixProvider *dpp,
 			ObjectWriteOperation op;
 			op.assert_exists(); // bucket index shard must exist
 			cls_rgw_guard_bucket_resharding(op, -ERR_BUSY_RESHARDING);
+                        cls_rgw_bucket_salad_catalog_guard(
+                          op, salad_catalog_generation);
 			cls_rgw_trim_olh_log(op, key, ver, olh_tag);
                         return pbs->bucket_obj.operate(dpp, std::move(op), y);
                       }, y);
@@ -10030,6 +11602,19 @@ int RGWRados::bucket_index_clear_olh(const DoutPrefixProvider *dpp,
                                      const std::string& olh_tag,
                                      const rgw_obj& obj_instance, optional_yield y)
 {
+  std::optional<std::uint64_t> salad_catalog_generation;
+  std::optional<salad_op::catalog_operation_binding>
+    salad_catalog_binding;
+  const auto generation_result = capture_salad_catalog_binding(
+    dpp, y, *get_rados_handle(), *svc.zone, bucket_info, obj_instance,
+    salad_catalog_binding, nullptr);
+
+  if (generation_result < 0) {
+    return generation_result;
+  }
+
+  salad_catalog_generation = rados_generation_of(salad_catalog_binding);
+
   rgw_rados_ref ref;
   int r = get_obj_head_ref(dpp, bucket_info, obj_instance, &ref);
   if (r < 0) {
@@ -10046,6 +11631,8 @@ int RGWRados::bucket_index_clear_olh(const DoutPrefixProvider *dpp,
 			    op.assert_exists(); // bucket index shard must exist
 			    auto& ref = bs.bucket_obj;
 			    cls_rgw_guard_bucket_resharding(op, -ERR_BUSY_RESHARDING);
+                            cls_rgw_bucket_salad_catalog_guard(
+                              op, salad_catalog_generation);
 			    cls_rgw_clear_olh(op, key, olh_tag);
                             return rgw_rados_operate(dpp, ref.ioctx, ref.obj.oid, std::move(op), y);
                           }, y);
@@ -10308,7 +11895,8 @@ int RGWRados::clear_olh(const DoutPrefixProvider *dpp,
   rm_op.cmpxattr(RGW_ATTR_OLH_ID_TAG, CEPH_OSD_CMPXATTR_OP_EQ, tag_bl);
   rm_op.cmpxattr(RGW_ATTR_OLH_VER, CEPH_OSD_CMPXATTR_OP_EQ, ver);
   cls_obj_check_prefix_exist(rm_op, RGW_ATTR_OLH_PENDING_PREFIX, true); /* fail if found one of these, pending modification */
-  rm_op.remove();
+  list<string> retained {rgw::restore::publication_prefix};
+  cls_rgw_remove_obj(rm_op, retained);
 
   r = rgw_rados_operate(dpp, ref.ioctx, ref.obj.oid, std::move(rm_op), y);
   if (r == -ECANCELED) {
@@ -10367,9 +11955,19 @@ int RGWRados::set_olh(const DoutPrefixProvider *dpp, RGWObjectCtx& obj_ctx,
 		      rgw_bucket_dir_entry_meta *meta,
                       uint64_t olh_epoch, real_time unmod_since, bool high_precision_time,
                       optional_yield y, rgw_zone_set *zones_trace, bool log_data_change,
-		      bool skip_olh_obj_update)
+                      bool skip_olh_obj_update,
+                      Object::Delete::MutationState *mutation_state)
 {
-  string op_tag;
+  auto local_mutation = Object::Delete::MutationState::not_committed;
+  auto& olh_mutation = mutation_state ? *mutation_state : local_mutation;
+
+  OLHModification modification;
+  const auto admission = capture_salad_catalog_binding(
+    dpp, y, *get_rados_handle(), *svc.zone, bucket_info, target_obj,
+    modification.binding, nullptr);
+  if (admission < 0) {
+    return admission;
+  }
 
   rgw_obj olh_obj = target_obj;
   olh_obj.key.instance.clear();
@@ -10386,14 +11984,47 @@ int RGWRados::set_olh(const DoutPrefixProvider *dpp, RGWObjectCtx& obj_ctx,
       obj_ctx.invalidate(olh_obj);
     }
 
-    ret = get_obj_state(dpp, &obj_ctx, bucket_info, olh_obj, &state, &manifest, false, y); /* don't follow olh */
-    if (ret < 0) {
+    ret = prepare_olh_modification(
+      dpp, bucket_info, target_obj, modification,
+      delete_marker ? CLS_RGW_OP_LINK_OLH_DM : CLS_RGW_OP_LINK_OLH, meta, y);
+    if (ret < 0 && -EALREADY != ret) {
       return ret;
     }
+    const auto& op_tag = modification.operation_tag();
+    if (-EALREADY == ret) {
+      // Resume the original index outcome without submitting another physical head mutation:
+      olh_mutation = Object::Delete::MutationState::indeterminate;
+      RGWObjState replay_state;
+      const auto replayed = bucket_index_link_olh(
+        modification, dpp, bucket_info, replay_state, target_obj, delete_marker,
+        op_tag, meta, olh_epoch, unmod_since, high_precision_time, y, zones_trace,
+        log_data_change, &olh_mutation);
+      if (Object::Delete::MutationState::not_committed == olh_mutation) {
+        olh_mutation = Object::Delete::MutationState::indeterminate;
+      }
+      return replayed;
+    }
 
-    ret = olh_init_modification(dpp, bucket_info, *state, olh_obj, &op_tag, y);
+    ret = get_obj_state(dpp, &obj_ctx, bucket_info, olh_obj, &state, &manifest, false, y);
+    if (ret < 0) {
+      const auto cancelled = cancel_olh_intent(dpp, target_obj, modification, y);
+      return cancelled < 0 ? cancelled : ret;
+    }
+
+    if (!modification.intent) {
+      generate_olh_modification(modification);
+    }
+    ret = olh_init_modification(dpp, bucket_info, *state, olh_obj, modification, y);
     if (ret < 0) {
       ldpp_dout(dpp, 20) << "olh_init_modification() target_obj=" << target_obj << " delete_marker=" << (int)delete_marker << " returned " << ret << dendl;
+      if (modification.intent && -ETIMEDOUT == ret) {
+        olh_mutation = Object::Delete::MutationState::indeterminate;
+        return ret;
+      }
+      const auto cancelled = cancel_olh_intent(dpp, target_obj, modification, y);
+      if (cancelled < 0) {
+        return cancelled;
+      }
       if (ret == -ECANCELED) {
         continue;
       }
@@ -10403,22 +12034,37 @@ int RGWRados::set_olh(const DoutPrefixProvider *dpp, RGWObjectCtx& obj_ctx,
       // fail here to simulate the scenario of an unlinked object instance
       ret = -cct->_conf->rgw_debug_inject_set_olh_err;
     } else {
-      ret = bucket_index_link_olh(dpp, bucket_info, *state, target_obj,
-		                              delete_marker, op_tag, meta, olh_epoch, unmod_since,
-		                              high_precision_time, y, zones_trace, log_data_change);
+      ret = bucket_index_link_olh(
+        modification, dpp, bucket_info, *state, target_obj, delete_marker,
+        op_tag, meta, olh_epoch, unmod_since, high_precision_time, y, zones_trace,
+        log_data_change, &olh_mutation);
     }
     if (ret < 0) {
       ldpp_dout(dpp, 20) << "bucket_index_link_olh() target_obj=" << target_obj << " delete_marker=" << (int)delete_marker << " returned " << ret << dendl;
-      olh_cancel_modification(dpp, bucket_info, *state, olh_obj, op_tag, y);
-      if (ret == -ECANCELED) {
-        // the bucket index rejected the link_olh() due to olh tag mismatch;
-        // attempt to reconstruct olh head attributes based on the bucket index
-        int r2 = repair_olh(dpp, state, bucket_info, olh_obj, y);
-        if (r2 < 0 && r2 != -ECANCELED) {
-          return r2;
-        }
-        continue;
+      if (modification.intent &&
+          (Object::Delete::MutationState::not_committed == olh_mutation ||
+           Object::Delete::MutationState::indeterminate == olh_mutation)) {
+        // The head changed; retain both pending marker and intent for recovery:
+        olh_mutation = Object::Delete::MutationState::indeterminate;
+        return ret;
       }
+      const auto mutation_may_have_committed =
+        Object::Delete::MutationState::not_committed != olh_mutation;
+
+      if (!mutation_may_have_committed) {
+        olh_cancel_modification(
+          dpp, bucket_info, *state, olh_obj, op_tag, y);
+        if (ret == -ECANCELED) {
+          // the bucket index rejected the link_olh() due to olh tag mismatch;
+          // attempt to reconstruct olh head attributes based on the bucket index
+          int r2 = repair_olh(dpp, state, bucket_info, olh_obj, y);
+          if (r2 < 0 && r2 != -ECANCELED) {
+            return r2;
+          }
+          continue;
+        }
+      }
+
       // it's possible that the pending xattr from this op prevented the olh
       // object from being cleaned by another thread that was deleting the last
       // existing version. We invoke a best-effort update_olh here to handle this case.
@@ -10467,9 +12113,19 @@ int RGWRados::unlink_obj_instance(const DoutPrefixProvider* dpp,
 				  rgw_zone_set* zones_trace,
 				  bool log_op,
 				  const bool force,
-				  const bool skip_olh_obj_update)
+				  const bool skip_olh_obj_update,
+                                  Object::Delete::MutationState *mutation_state)
 {
-  string op_tag;
+  auto local_mutation = Object::Delete::MutationState::not_committed;
+  auto& olh_mutation = mutation_state ? *mutation_state : local_mutation;
+
+  OLHModification modification;
+  const auto admission = capture_salad_catalog_binding(
+    dpp, y, *get_rados_handle(), *svc.zone, bucket_info, target_obj,
+    modification.binding, nullptr);
+  if (admission < 0) {
+    return admission;
+  }
 
   rgw_obj olh_obj = target_obj;
   olh_obj.key.instance.clear();
@@ -10485,13 +12141,44 @@ int RGWRados::unlink_obj_instance(const DoutPrefixProvider* dpp,
       obj_ctx.invalidate(olh_obj);
     }
 
-    ret = get_obj_state(dpp, &obj_ctx, bucket_info, olh_obj, &state, &manifest, false, y); /* don't follow olh */
-    if (ret < 0)
+    ret = prepare_olh_modification(
+      dpp, bucket_info, target_obj, modification, CLS_RGW_OP_UNLINK_INSTANCE, nullptr, y);
+    if (ret < 0 && -EALREADY != ret) {
       return ret;
+    }
+    const auto& op_tag = modification.operation_tag();
+    if (-EALREADY == ret) {
+      // Resume the original index outcome without submitting another physical head mutation:
+      olh_mutation = Object::Delete::MutationState::indeterminate;
+      const auto replayed = bucket_index_unlink_instance(
+        modification, dpp, bucket_info, target_obj, op_tag, {}, olh_epoch, y,
+        bilog_flags, zones_trace, log_op, &olh_mutation);
+      if (Object::Delete::MutationState::not_committed == olh_mutation) {
+        olh_mutation = Object::Delete::MutationState::indeterminate;
+      }
+      return replayed;
+    }
 
-    ret = olh_init_modification(dpp, bucket_info, *state, olh_obj, &op_tag, y);
+    ret = get_obj_state(dpp, &obj_ctx, bucket_info, olh_obj, &state, &manifest, false, y);
+    if (ret < 0) {
+      const auto cancelled = cancel_olh_intent(dpp, target_obj, modification, y);
+      return cancelled < 0 ? cancelled : ret;
+    }
+
+    if (!modification.intent) {
+      generate_olh_modification(modification);
+    }
+    ret = olh_init_modification(dpp, bucket_info, *state, olh_obj, modification, y);
     if (ret < 0) {
       ldpp_dout(dpp, 20) << "olh_init_modification() target_obj=" << target_obj << " returned " << ret << dendl;
+      if (modification.intent && -ETIMEDOUT == ret) {
+        olh_mutation = Object::Delete::MutationState::indeterminate;
+        return ret;
+      }
+      const auto cancelled = cancel_olh_intent(dpp, target_obj, modification, y);
+      if (cancelled < 0) {
+        return cancelled;
+      }
       if (ret == -ECANCELED) {
         continue;
       }
@@ -10512,16 +12199,30 @@ int RGWRados::unlink_obj_instance(const DoutPrefixProvider* dpp,
       bilog_flags = bilog_flags | RGW_BILOG_FLAG_VERSIONED_OP;
     }
 
-    ret = bucket_index_unlink_instance(dpp, bucket_info, target_obj,
-				       op_tag, olh_tag, olh_epoch, y,
-				       bilog_flags, zones_trace, log_op);
+    ret = bucket_index_unlink_instance(
+      modification, dpp, bucket_info, target_obj, op_tag, olh_tag,
+      olh_epoch, y, bilog_flags, zones_trace, log_op, &olh_mutation);
     if (ret < 0) {
-      olh_cancel_modification(dpp, bucket_info, *state, olh_obj, op_tag, y);
       ldpp_dout(dpp, 20) << "bucket_index_unlink_instance() target_obj=" <<
 	target_obj << " returned " << ret << dendl;
-      if (ret == -ECANCELED) {
-        continue;
+      if (modification.intent &&
+          (Object::Delete::MutationState::not_committed == olh_mutation ||
+           Object::Delete::MutationState::indeterminate == olh_mutation)) {
+        // The head changed; retain both pending marker and intent for recovery:
+        olh_mutation = Object::Delete::MutationState::indeterminate;
+        return ret;
       }
+      const auto mutation_may_have_committed =
+        Object::Delete::MutationState::not_committed != olh_mutation;
+
+      if (!mutation_may_have_committed) {
+        olh_cancel_modification(
+          dpp, bucket_info, *state, olh_obj, op_tag, y);
+        if (ret == -ECANCELED) {
+          continue;
+        }
+      }
+
       // it's possible that the pending xattr from this op prevented the olh
       // object from being cleaned by another thread that was deleting the last
       // existing version. We invoke a best-effort update_olh here to handle this case.
@@ -10765,6 +12466,14 @@ int RGWRados::raw_obj_stat(const DoutPrefixProvider *dpp,
     return r;
   }
 
+  return raw_obj_stat(dpp, ref, psize, pmtime, epoch, attrs, first_chunk, objv_tracker, y);
+}
+
+int RGWRados::raw_obj_stat(const DoutPrefixProvider *dpp,
+                           rgw_rados_ref& ref, uint64_t *psize, real_time *pmtime, uint64_t *epoch,
+                           map<string, bufferlist> *attrs, bufferlist *first_chunk,
+                           RGWObjVersionTracker *objv_tracker, optional_yield y)
+{
   map<string, bufferlist> unfiltered_attrset;
   uint64_t size = 0;
   struct timespec mtime_ts;
@@ -10784,7 +12493,7 @@ int RGWRados::raw_obj_stat(const DoutPrefixProvider *dpp,
   }
 
   bufferlist outbl;
-  r = rgw_rados_operate(dpp, ref.ioctx, ref.obj.oid, std::move(op), &outbl, y, 0, nullptr, epoch);
+  const int r = rgw_rados_operate(dpp, ref.ioctx, ref.obj.oid, std::move(op), &outbl, y, 0, nullptr, epoch);
   if (r < 0)
     return r;
 
@@ -11243,17 +12952,37 @@ void RGWRados::bi_put(ObjectWriteOperation& op, BucketShard& bs, rgw_cls_bi_entr
   cls_rgw_bi_put(op, ref.obj.oid, entry);
 }
 
-int RGWRados::bi_put(BucketShard& bs, rgw_cls_bi_entry& entry, optional_yield y)
+int RGWRados::bi_put(const DoutPrefixProvider *dpp, BucketShard& bs,
+                     rgw_cls_bi_entry& entry, optional_yield y)
 {
   auto& ref = bs.bucket_obj;
-  int ret = cls_rgw_bi_put(ref.ioctx, ref.obj.oid, entry);
+  librados::ObjectWriteOperation op;
+  std::optional<std::uint64_t> catalog_generation;
+  const auto generation_result = capture_salad_catalog_generation(
+    dpp, y, *get_rados_handle(), *svc.zone,
+    bs.bucket, bs.salad_catalog_enrolled, catalog_generation);
+
+  if (generation_result < 0) {
+    return generation_result;
+  }
+
+  cls_rgw_bucket_salad_catalog_guard(op, catalog_generation);
+
+  if (salad_metadata_journal_enabled()) {
+    cls_rgw_bucket_salad_source_invalidate(
+      op, "direct bucket-index write");
+  }
+  cls_rgw_bi_put(op, ref.obj.oid, entry);
+  const auto ret = ref.ioctx.operate(ref.obj.oid, &op);
   if (ret < 0)
     return ret;
 
   return 0;
 }
 
-int RGWRados::bi_put(const DoutPrefixProvider *dpp, rgw_bucket& bucket, rgw_obj& obj, rgw_cls_bi_entry& entry, optional_yield y)
+int RGWRados::bi_put(const DoutPrefixProvider *dpp,
+                     const RGWBucketInfo& bucket_info,
+                     rgw_obj& obj, rgw_cls_bi_entry& entry, optional_yield y)
 {
   // make sure incomplete multipart uploads are hashed correctly
   if (obj.key.ns == RGW_OBJ_NS_MULTIPART) {
@@ -11263,13 +12992,13 @@ int RGWRados::bi_put(const DoutPrefixProvider *dpp, rgw_bucket& bucket, rgw_obj&
   }
   BucketShard bs(this);
 
-  int ret = bs.init(bucket, obj, nullptr /* no RGWBucketInfo */, dpp, y);
+  int ret = bs.init(dpp, bucket_info, obj, y);
   if (ret < 0) {
     ldpp_dout(dpp, 5) << "bs.init() returned ret=" << ret << dendl;
     return ret;
   }
 
-  return bi_put(bs, entry, y);
+  return bi_put(dpp, bs, entry, y);
 }
 
 int RGWRados::bi_list(const DoutPrefixProvider *dpp, rgw_bucket& bucket,
@@ -11323,10 +13052,33 @@ int RGWRados::bi_list(const DoutPrefixProvider *dpp,
   return bi_list(bs, obj_name_filter, marker, max, entries, is_truncated, reshardlog, y);
 }
 
-int RGWRados::bi_remove(const DoutPrefixProvider *dpp, BucketShard& bs)
+int RGWRados::bi_remove(const DoutPrefixProvider *dpp, BucketShard& bs,
+                        optional_yield y)
 {
   auto& ref = bs.bucket_obj;
-  int ret = ref.ioctx.remove(ref.obj.oid);
+  librados::ObjectWriteOperation op;
+  bool retain_source = false;
+  std::optional<std::uint64_t> catalog_generation;
+  const auto generation_result = capture_salad_catalog_generation(
+    dpp, y, *get_rados_handle(), *svc.zone,
+    bs.bucket, bs.salad_catalog_enrolled, catalog_generation);
+
+  if (generation_result < 0) {
+    return generation_result;
+  }
+
+  cls_rgw_bucket_salad_catalog_guard(op, catalog_generation);
+
+  if (salad_metadata_journal_enabled()) {
+    cls_rgw_bucket_salad_source_retire(op);
+    retain_source = true;
+  }
+
+  if (!retain_source) {
+    op.remove();
+  }
+
+  int ret = ref.ioctx.operate(ref.obj.oid, &op);
   if (ret == -ENOENT) {
     ret = 0;
   }
@@ -11379,8 +13131,14 @@ bool RGWRados::process_expired_objects(const DoutPrefixProvider *dpp, optional_y
   return obj_expirer->inspect_all_shards(dpp, utime_t(), ceph_clock_now(), y);
 }
 
-int RGWRados::cls_obj_prepare_op(const DoutPrefixProvider *dpp, BucketShard& bs, RGWModifyOp op, string& tag,
-                                 rgw_obj& obj, optional_yield y)
+int RGWRados::cls_obj_prepare_op(
+  const DoutPrefixProvider *dpp, BucketShard& bs, RGWModifyOp op,
+  string& tag, rgw_obj& obj, optional_yield y,
+  const std::optional<rgw_cls_salad_source_identity>& salad_source,
+  const std::optional<uint64_t> salad_catalog_generation,
+  const std::optional<::rgw::multipart::listing_descriptor>& multipart,
+  const int64_t source_pool, const std::string& source_namespace,
+  const bool require_catalog_reply)
 {
   const bool bitx = cct->_conf->rgw_bucket_index_transaction_instrumentation;
   ldout_bitx(bitx, dpp, 10) << "ENTERING " << __func__ << ": bucket-shard=" << bs << " obj=" << obj << " tag=" << tag << " op=" << op << dendl_bitx;
@@ -11391,7 +13149,11 @@ int RGWRados::cls_obj_prepare_op(const DoutPrefixProvider *dpp, BucketShard& bs,
 
   cls_rgw_obj_key key(obj.key.get_index_key_name(), obj.key.instance);
   cls_rgw_guard_bucket_resharding(o, -ERR_BUSY_RESHARDING);
-  cls_rgw_bucket_prepare_op(o, op, tag, key, obj.key.get_loc());
+  cls_rgw_bucket_salad_catalog_guard(o, salad_catalog_generation);
+
+  cls_rgw_bucket_prepare_op(
+    o, op, tag, key, obj.key.get_loc(), salad_source, multipart, source_pool, source_namespace,
+    require_catalog_reply);
   int ret = bs.bucket_obj.operate(dpp, std::move(o), y);
   ldout_bitx(bitx, dpp, 10) << "EXITING " << __func__ << ": ret=" << ret << dendl_bitx;
   return ret;
@@ -11449,12 +13211,22 @@ RGWBILogUpdateBatch RGWRados::get_or_create_fifo_bilog_batch(
 template <class CLSRGWBucketModifyOpT>
 int RGWRados::cls_obj_complete_op(const DoutPrefixProvider* dpp,
                                   const RGWBucketInfo& bucket_info,
-                                  BucketShard& bs, const rgw_obj& obj, string& tag,
+                                  BucketShard& bs, const rgw_obj& obj, const string& tag,
                                   int64_t pool, uint64_t epoch,
                                   rgw_bucket_dir_entry& ent, RGWObjCategory category,
                                   list<rgw_obj_index_key>* remove_objs, uint16_t bilog_flags,
-                                  optional_yield y, rgw_zone_set* _zones_trace, bool log_op)
+                                  optional_yield y, rgw_zone_set* _zones_trace,
+                                  bool log_op,
+                                  const rgw_cls_salad_outbox_entry* salad_outbox,
+                                  std::optional<uint64_t> salad_catalog_generation,
+                                  const bool wait_for_completion,
+                                  const std::optional<std::reference_wrapper<rgw_cls_multipart_complete_ret>> multipart_reply,
+                                  ceph::buffer::list *salad_reply)
 {
+  if (ent.multipart.has_value() != multipart_reply.has_value() ||
+      (salad_reply && (!salad_outbox || multipart_reply))) {
+    return -EINVAL;
+  }
   const bool bitx = cct->_conf->rgw_bucket_index_transaction_instrumentation;
   ldout_bitx_c(bitx, cct, 10) << "ENTERING " << __func__ << ": bucket-shard=" << bs <<
     " obj=" << obj << " tag=" << tag <<
@@ -11462,15 +13234,20 @@ int RGWRados::cls_obj_complete_op(const DoutPrefixProvider* dpp,
     ", log_op=" << log_op << dendl_bitx;
   ldout_bitx_c(bitx, cct, 25) << "BACKTRACE: " << __func__ << ": " << ClibBackTrace(0) << dendl_bitx;
 
-  rgw_bucket_dir_entry_meta dir_meta;
-  dir_meta = ent.meta;
-  dir_meta.category = category;
+  std::optional<rgw_bucket_dir_entry_meta> adjusted_meta;
+  if (category != ent.meta.category) {
+    adjusted_meta.emplace(ent.meta);
+    adjusted_meta->category = category;
+  }
+  const auto& dir_meta = adjusted_meta ? *adjusted_meta : ent.meta;
 
   rgw_zone_set zones_trace;
-  if (_zones_trace) {
-    zones_trace = *_zones_trace;
+  if (log_op && svc.zone->need_to_log_data()) {
+    if (_zones_trace) {
+      zones_trace = *_zones_trace;
+    }
+    zones_trace.insert(svc.zone->get_zone().id, bs.bucket.get_key());
   }
-  zones_trace.insert(svc.zone->get_zone().id, bs.bucket.get_key());
 
   rgw_bucket_entry_ver ver;
   ver.pool = pool;
@@ -11480,32 +13257,71 @@ int RGWRados::cls_obj_complete_op(const DoutPrefixProvider* dpp,
   return with_bilog<CLSRGWBucketModifyOpT>(
     dpp,
     [&](auto& op_issuer, auto& bilog_handler) {
-      // Record the bilog entry (into FIFO, or NOP for InIndex) before the CLS op.
-      rgw_bucket_dir_entry bilog_ent = ent;
-      bilog_ent.ver = ver;
-      bilog_handler.add_maybe_flush(
-        op_issuer.op, bilog_ent, zones_trace);
-      int flush_r = bilog_handler.flush(y);
-      if (flush_r < 0) {
-        ldout_bitx_c(bitx, cct, 0) << "ERROR: " << __func__
-            << ": failed to flush bilog entry: " << cpp_strerror(flush_r) << dendl_bitx;
-        return flush_r;
+      if constexpr (!std::is_same_v<std::remove_cvref_t<decltype(bilog_handler)>, BILogNopHandler>) {
+        // Record the FIFO entry before the CLS op:
+        rgw_bucket_dir_entry bilog_ent = ent;
+        bilog_ent.ver = ver;
+        bilog_handler.add_maybe_flush(complete_modify_op(op_issuer.op), bilog_ent, zones_trace);
+        int flush_r = bilog_handler.flush(y);
+        if (flush_r < 0) {
+          ldout_bitx_c(bitx, cct, 0) << "ERROR: " << __func__
+              << ": failed to flush bilog entry: " << cpp_strerror(flush_r) << dendl_bitx;
+          return flush_r;
+        }
       }
 
       ObjectWriteOperation o;
       o.assert_exists(); // bucket index shard must exist
       cls_rgw_guard_bucket_resharding(o, -ERR_BUSY_RESHARDING);
+      cls_rgw_bucket_salad_catalog_guard(o, salad_catalog_generation);
+
       // op_issuer.log_op is true for InIndex (writes in-index bilog),
       // false for FIFO (suppressed — FIFO batch handles it above).
-      op_issuer.complete_op(o, ver, dir_meta, remove_objs, obj.key.get_loc());
+      ceph::buffer::list publication_bytes;
+      const auto publication = multipart_reply
+        ? std::optional {rgw_cls_multipart_publication {
+            *ent.multipart, publication_bytes, ent.tag,
+            op_issuer.op == CLS_RGW_OP_PUBLISH_FENCED && ent.multipart_source_namespace
+              ? std::optional<std::string_view> {*ent.multipart_source_namespace} : std::nullopt}}
+        : std::nullopt;
+      op_issuer.complete_op(
+        o, ver, dir_meta, remove_objs, obj.key.get_loc(), salad_outbox, publication, salad_reply);
+
+      if (op_issuer.op != complete_modify_op(op_issuer.op) || multipart_reply || salad_reply ||
+          wait_for_completion || salad_catalog_generation.has_value()) {
+        const int ret = bs.bucket_obj.operate(
+          dpp, std::move(o), y, multipart_reply || salad_reply ? librados::OPERATION_RETURNVEC : 0);
+        ldout_bitx_c(bitx, cct, 10) << "EXITING " << __func__
+                                    << ": ret=" << ret << dendl_bitx;
+
+        // Decode catalog replies only after the caller records native acknowledgement:
+        if (0 > ret || !multipart_reply) {
+          return ret;
+        }
+        auto decoded = cls_rgw_decode_multipart_reply(ret, publication_bytes, ver);
+        if (!decoded) {
+          return decoded.error();
+        }
+        multipart_reply->get() = std::move(*decoded);
+        return ret;
+      }
 
       complete_op_data *arg;
-      index_completion_manager->create_completion(
-        obj, op_issuer.op, tag, ver, key, dir_meta, remove_objs,
-        op_issuer.log_op, bilog_flags, &zones_trace, &arg);
+      if (!index_completion_manager->create_completion(
+            obj, op_issuer.op, tag, ver, key, dir_meta, remove_objs,
+            op_issuer.log_op, bilog_flags, &zones_trace, salad_outbox,
+            &arg)) {
+        return -ESHUTDOWN;
+      }
+
       librados::AioCompletion *completion = arg->rados_completion;
       int ret = bs.bucket_obj.aio_operate(arg->rados_completion, &o);
-      completion->release(); /* can't reference arg here, as it might have already been released */
+      completion->release();
+
+      if (ret < 0) {
+        // A failed submission does not invoke the completion callback:
+        index_completion_manager->discard_completion(arg);
+      }
 
       ldout_bitx_c(bitx, cct, 10) << "EXITING " << __func__ << ": ret=" << ret << dendl_bitx;
       return ret;
@@ -11515,22 +13331,96 @@ int RGWRados::cls_obj_complete_op(const DoutPrefixProvider* dpp,
     key, tag, &zones_trace, bilog_flags);
 }
 
-// explicit instantiations for the three complete-op types
+// Explicit instantiations for native completion and role-bound multipart operations.
+template int RGWRados::cls_obj_complete_op<CLSRGWCompleteModifyOp<CLS_RGW_OP_RETIRE>>(
+    const DoutPrefixProvider*, const RGWBucketInfo&,
+    BucketShard&, const rgw_obj&, const string&, int64_t, uint64_t,
+    rgw_bucket_dir_entry&, RGWObjCategory, list<rgw_obj_index_key>*,
+    uint16_t, optional_yield, rgw_zone_set*, bool,
+    const rgw_cls_salad_outbox_entry*, std::optional<uint64_t>, bool,
+    std::optional<std::reference_wrapper<rgw_cls_multipart_complete_ret>>,
+    ceph::buffer::list*);
+template int RGWRados::cls_obj_complete_op<CLSRGWCompleteModifyOp<CLS_RGW_OP_CANCEL_RETIRE>>(
+    const DoutPrefixProvider*, const RGWBucketInfo&,
+    BucketShard&, const rgw_obj&, const string&, int64_t, uint64_t,
+    rgw_bucket_dir_entry&, RGWObjCategory, list<rgw_obj_index_key>*,
+    uint16_t, optional_yield, rgw_zone_set*, bool,
+    const rgw_cls_salad_outbox_entry*, std::optional<uint64_t>, bool,
+    std::optional<std::reference_wrapper<rgw_cls_multipart_complete_ret>>,
+    ceph::buffer::list*);
+template int RGWRados::cls_obj_complete_op<CLSRGWCompleteModifyOp<CLS_RGW_OP_PUBLISH_FENCED>>(
+    const DoutPrefixProvider*, const RGWBucketInfo&,
+    BucketShard&, const rgw_obj&, const string&, int64_t, uint64_t,
+    rgw_bucket_dir_entry&, RGWObjCategory, list<rgw_obj_index_key>*,
+    uint16_t, optional_yield, rgw_zone_set*, bool,
+    const rgw_cls_salad_outbox_entry*, std::optional<uint64_t>, bool,
+    std::optional<std::reference_wrapper<rgw_cls_multipart_complete_ret>>,
+    ceph::buffer::list*);
+template int RGWRados::cls_obj_complete_op<CLSRGWCompleteModifyOp<CLS_RGW_OP_INITIALIZE>>(
+    const DoutPrefixProvider*, const RGWBucketInfo&,
+    BucketShard&, const rgw_obj&, const string&, int64_t, uint64_t,
+    rgw_bucket_dir_entry&, RGWObjCategory, list<rgw_obj_index_key>*,
+    uint16_t, optional_yield, rgw_zone_set*, bool,
+    const rgw_cls_salad_outbox_entry*, std::optional<uint64_t>, bool,
+    std::optional<std::reference_wrapper<rgw_cls_multipart_complete_ret>>,
+    ceph::buffer::list*);
+template int RGWRados::cls_obj_complete_op<CLSRGWCompleteModifyOp<CLS_RGW_OP_CANCEL_INITIALIZE>>(
+    const DoutPrefixProvider*, const RGWBucketInfo&,
+    BucketShard&, const rgw_obj&, const string&, int64_t, uint64_t,
+    rgw_bucket_dir_entry&, RGWObjCategory, list<rgw_obj_index_key>*,
+    uint16_t, optional_yield, rgw_zone_set*, bool,
+    const rgw_cls_salad_outbox_entry*, std::optional<uint64_t>, bool,
+    std::optional<std::reference_wrapper<rgw_cls_multipart_complete_ret>>,
+    ceph::buffer::list*);
+template int RGWRados::cls_obj_complete_op<CLSRGWCompleteModifyOp<CLS_RGW_OP_CREATE>>(
+    const DoutPrefixProvider*, const RGWBucketInfo&,
+    BucketShard&, const rgw_obj&, const string&, int64_t, uint64_t,
+    rgw_bucket_dir_entry&, RGWObjCategory, list<rgw_obj_index_key>*,
+    uint16_t, optional_yield, rgw_zone_set*, bool,
+    const rgw_cls_salad_outbox_entry*, std::optional<uint64_t>, bool,
+    std::optional<std::reference_wrapper<rgw_cls_multipart_complete_ret>>,
+    ceph::buffer::list*);
+template int RGWRados::cls_obj_complete_op<CLSRGWCompleteModifyOp<CLS_RGW_OP_CANCEL_CREATE>>(
+    const DoutPrefixProvider*, const RGWBucketInfo&,
+    BucketShard&, const rgw_obj&, const string&, int64_t, uint64_t,
+    rgw_bucket_dir_entry&, RGWObjCategory, list<rgw_obj_index_key>*,
+    uint16_t, optional_yield, rgw_zone_set*, bool,
+    const rgw_cls_salad_outbox_entry*, std::optional<uint64_t>, bool,
+    std::optional<std::reference_wrapper<rgw_cls_multipart_complete_ret>>,
+    ceph::buffer::list*);
 template int RGWRados::cls_obj_complete_op<CLSRGWCompleteModifyOp<CLS_RGW_OP_ADD>>(
     const DoutPrefixProvider*, const RGWBucketInfo&,
-    BucketShard&, const rgw_obj&, string&, int64_t, uint64_t,
+    BucketShard&, const rgw_obj&, const string&, int64_t, uint64_t,
     rgw_bucket_dir_entry&, RGWObjCategory, list<rgw_obj_index_key>*,
-    uint16_t, optional_yield, rgw_zone_set*, bool);
+    uint16_t, optional_yield, rgw_zone_set*, bool,
+    const rgw_cls_salad_outbox_entry*, std::optional<uint64_t>, bool,
+    std::optional<std::reference_wrapper<rgw_cls_multipart_complete_ret>>,
+    ceph::buffer::list*);
 template int RGWRados::cls_obj_complete_op<CLSRGWCompleteModifyOp<CLS_RGW_OP_DEL>>(
     const DoutPrefixProvider*, const RGWBucketInfo&,
-    BucketShard&, const rgw_obj&, string&, int64_t, uint64_t,
+    BucketShard&, const rgw_obj&, const string&, int64_t, uint64_t,
     rgw_bucket_dir_entry&, RGWObjCategory, list<rgw_obj_index_key>*,
-    uint16_t, optional_yield, rgw_zone_set*, bool);
+    uint16_t, optional_yield, rgw_zone_set*, bool,
+    const rgw_cls_salad_outbox_entry*, std::optional<uint64_t>, bool,
+    std::optional<std::reference_wrapper<rgw_cls_multipart_complete_ret>>,
+    ceph::buffer::list*);
 template int RGWRados::cls_obj_complete_op<CLSRGWCompleteModifyOp<CLS_RGW_OP_CANCEL>>(
     const DoutPrefixProvider*, const RGWBucketInfo&,
-    BucketShard&, const rgw_obj&, string&, int64_t, uint64_t,
+    BucketShard&, const rgw_obj&, const string&, int64_t, uint64_t,
     rgw_bucket_dir_entry&, RGWObjCategory, list<rgw_obj_index_key>*,
-    uint16_t, optional_yield, rgw_zone_set*, bool);
+    uint16_t, optional_yield, rgw_zone_set*, bool,
+    const rgw_cls_salad_outbox_entry*, std::optional<uint64_t>, bool,
+    std::optional<std::reference_wrapper<rgw_cls_multipart_complete_ret>>,
+    ceph::buffer::list*);
+
+template int RGWRados::cls_obj_complete_op<CLSRGWCompleteModifyOp<CLS_RGW_OP_OBSERVE>>(
+    const DoutPrefixProvider*, const RGWBucketInfo&,
+    BucketShard&, const rgw_obj&, const string&, int64_t, uint64_t,
+    rgw_bucket_dir_entry&, RGWObjCategory, list<rgw_obj_index_key>*,
+    uint16_t, optional_yield, rgw_zone_set*, bool,
+    const rgw_cls_salad_outbox_entry*, std::optional<uint64_t>, bool,
+    std::optional<std::reference_wrapper<rgw_cls_multipart_complete_ret>>,
+    ceph::buffer::list*);
 
 int RGWRados::cls_obj_complete_add(const DoutPrefixProvider* dpp,
                                    const RGWBucketInfo& bucket_info,
@@ -11538,11 +13428,19 @@ int RGWRados::cls_obj_complete_add(const DoutPrefixProvider* dpp,
                                    int64_t pool, uint64_t epoch,
                                    rgw_bucket_dir_entry& ent, RGWObjCategory category,
                                    list<rgw_obj_index_key>* remove_objs, uint16_t bilog_flags,
-                                   optional_yield y, rgw_zone_set* zones_trace, bool log_op)
+                                   optional_yield y, rgw_zone_set* zones_trace,
+                                   bool log_op,
+                                   const rgw_cls_salad_outbox_entry* salad_outbox,
+                                   const std::optional<uint64_t>
+                                     salad_catalog_generation,
+                                   const bool wait_for_completion,
+                                   const std::optional<std::reference_wrapper<rgw_cls_multipart_complete_ret>> multipart_reply,
+                                   ceph::buffer::list *salad_reply)
 {
   return cls_obj_complete_op<CLSRGWCompleteModifyOp<CLS_RGW_OP_ADD>>(
     dpp, bucket_info, bs, obj, tag, pool, epoch,
-    ent, category, remove_objs, bilog_flags, y, zones_trace, log_op);
+    ent, category, remove_objs, bilog_flags, y, zones_trace, log_op,
+    salad_outbox, salad_catalog_generation, wait_for_completion, multipart_reply, salad_reply);
 }
 
 int RGWRados::cls_obj_complete_del(const DoutPrefixProvider* dpp,
@@ -11554,14 +13452,20 @@ int RGWRados::cls_obj_complete_del(const DoutPrefixProvider* dpp,
                                    list<rgw_obj_index_key>* remove_objs,
                                    uint16_t bilog_flags, optional_yield y,
                                    rgw_zone_set* zones_trace,
-                                   bool log_op)
+                                   bool log_op,
+                                   const rgw_cls_salad_outbox_entry* salad_outbox,
+                                   std::optional<uint64_t>
+                                     salad_catalog_generation,
+                                   const bool wait_for_completion,
+                                   ceph::buffer::list *salad_reply)
 {
   rgw_bucket_dir_entry ent;
   ent.meta.mtime = removed_mtime;
   obj.key.get_index_key(&ent.key);
   return cls_obj_complete_op<CLSRGWCompleteModifyOp<CLS_RGW_OP_DEL>>(
     dpp, bucket_info, bs, obj, tag, pool, epoch,
-    ent, RGWObjCategory::None, remove_objs, bilog_flags, y, zones_trace, log_op);
+    ent, RGWObjCategory::None, remove_objs, bilog_flags, y, zones_trace,
+    log_op, salad_outbox, salad_catalog_generation, wait_for_completion, std::nullopt, salad_reply);
 }
 
 int RGWRados::cls_obj_complete_cancel(const DoutPrefixProvider* dpp,
@@ -11569,16 +13473,33 @@ int RGWRados::cls_obj_complete_cancel(const DoutPrefixProvider* dpp,
                                       BucketShard& bs, string& tag, rgw_obj& obj,
                                       list<rgw_obj_index_key>* remove_objs,
                                       uint16_t bilog_flags, optional_yield y,
-                                      rgw_zone_set* zones_trace, bool log_op)
+                                      rgw_zone_set* zones_trace, bool log_op,
+                                      std::optional<uint64_t>
+                                        salad_catalog_generation,
+                                      const bool wait_for_completion)
 {
   rgw_bucket_dir_entry ent;
   obj.key.get_index_key(&ent.key);
   return cls_obj_complete_op<CLSRGWCompleteModifyOp<CLS_RGW_OP_CANCEL>>(
     dpp, bucket_info, bs, obj, tag,
     -1 /* pool id */, 0, ent,
-    RGWObjCategory::None, remove_objs, bilog_flags, y, zones_trace, log_op);
+    RGWObjCategory::None, remove_objs, bilog_flags, y, zones_trace, log_op,
+    nullptr, salad_catalog_generation, wait_for_completion);
 }
 
+
+int RGWRados::cls_obj_cancel_multipart_observer(
+  const DoutPrefixProvider *dpp, const RGWBucketInfo& bucket_info,
+  BucketShard& shard, const std::string& tag, const rgw_obj& obj,
+  const optional_yield y, const std::optional<uint64_t> salad_catalog_generation)
+{
+  rgw_bucket_dir_entry entry;
+  obj.key.get_index_key(&entry.key);
+  return cls_obj_complete_op<CLSRGWCompleteModifyOp<CLS_RGW_OP_OBSERVE>>(
+    dpp, bucket_info, shard, obj, tag, -1, 0, entry,
+    RGWObjCategory::None, nullptr, 0, y, nullptr, false,
+    nullptr, salad_catalog_generation, true);
+}
 
 // returns 0 if there is an error in calculation
 uint32_t RGWRados::calc_ordered_bucket_list_per_shard(uint32_t num_entries,
@@ -11632,9 +13553,11 @@ int RGWRados::cls_bucket_list_ordered(const DoutPrefixProvider *dpp,
 				      bool* cls_filtered,
 				      rgw_obj_index_key* last_entry,
                                       optional_yield y,
-				      RGWBucketListNameFilter force_check_filter)
+				      RGWBucketListNameFilter force_check_filter,
+                                      std::optional<uint64_t> salad_catalog_generation)
 {
   const bool bitx = cct->_conf->rgw_bucket_index_transaction_instrumentation;
+  bool salad_catalog_bound = salad_catalog_generation.has_value();
 
   /* expansion_factor allows the number of entries to read to grow
    * exponentially; this is used when earlier reads are producing too
@@ -11715,7 +13638,8 @@ int RGWRados::cls_bucket_list_ordered(const DoutPrefixProvider *dpp,
   cls_rgw_obj_key start_after_key(start_after.name, start_after.instance);
   r = svc.bi_rados->list_objects(dpp, y, ioctx, shard_oids, start_after_key,
                                  prefix, delimiter, num_entries_per_shard,
-                                 list_versions, shard_list_results);
+                                 list_versions, shard_list_results,
+                                 salad_catalog_generation);
   if (r < 0) {
     ldpp_dout(dpp, 0) << __func__ <<
       ": CLSRGWIssueBucketList for " << bucket_info.bucket <<
@@ -11763,21 +13687,13 @@ int RGWRados::cls_bucket_list_ordered(const DoutPrefixProvider *dpp,
     }
   }; // ShardTracker
 
-  // add the next unique candidate, or return false if we reach the end
-  auto next_candidate = [] (CephContext *cct, ShardTracker& t,
-                            std::multimap<std::string, size_t>& candidates,
-                            size_t tracker_idx) {
-    if (!t.at_end()) {
-      candidates.emplace(t.entry_name(), tracker_idx);
-    }
-    return;
-  };
-
   // one tracker per shard requested (may not be all shards)
   std::vector<ShardTracker> results_trackers;
   results_trackers.reserve(shard_list_results.size());
+  std::size_t available_entries = 0;
   for (auto& r : shard_list_results) {
     results_trackers.emplace_back(r.first, r.second, shard_oids[r.first]);
+    available_entries += std::min<std::size_t>(num_entries - available_entries, r.second.dir.m.size());
 
     // if any *one* shard's result is truncated, the entire result is
     // truncated
@@ -11787,22 +13703,35 @@ int RGWRados::cls_bucket_list_ordered(const DoutPrefixProvider *dpp,
     // not filtered
     *cls_filtered = *cls_filtered && r.second.cls_filtered;
   }
+  m.reserve(available_entries);
 
-  // create a map to track the next candidate entry from ShardTracker
-  // (key=candidate, value=index into results_trackers); as we consume
-  // entries from shards, we replace them with the next entries in the
-  // shards until we run out
-  std::multimap<std::string, size_t> candidates;
-  size_t tracker_idx = 0;
+  // Borrow immutable shard-map keys; mapped rows are moved during the merge.
+  // Tickets preserve the multimap's enqueue order for equal keys:
+  struct Candidate final
+  {
+    std::string_view name;
+
+    std::size_t tracker_idx;
+
+    std::uint64_t ticket;
+  };
+  namespace datum = ceph::salad::datum;
+  const auto later = datum::order_by(
+    datum::descending(&Candidate::name), datum::descending(&Candidate::ticket));
+  std::vector<Candidate> candidates;
+  if (0 != available_entries) {
+    candidates.reserve(results_trackers.size());
+  }
+  std::uint64_t next_ticket = 0;
+  for (const auto& [idx, tracker] : std::views::enumerate(results_trackers)) {
+    if (!tracker.at_end()) {
+      candidates.push_back({tracker.entry_name(), static_cast<std::size_t>(idx), next_ticket++});
+    }
+  }
+  std::ranges::make_heap(candidates, later);
+
   std::vector<size_t> vidx;
   vidx.reserve(shard_list_results.size());
-  for (auto& t : results_trackers) {
-    // it's important that the values in the map refer to the index
-    // into the results_trackers vector, which may not be the same
-    // as the shard number (i.e., when not all shards are requested)
-    next_candidate(cct, t, candidates, tracker_idx);
-    ++tracker_idx;
-  }
 
   rgw_bucket_dir_entry*
     last_entry_visited = nullptr; // to set last_entry (marker)
@@ -11810,11 +13739,8 @@ int RGWRados::cls_bucket_list_ordered(const DoutPrefixProvider *dpp,
   uint32_t count = 0;
   while (count < num_entries && !candidates.empty()) {
     r = 0;
-    // select the next entry in lexical order (first key in map);
-    // again tracker_idx is not necessarily shard number, but is index
-    // into results_trackers vector
-    tracker_idx = candidates.begin()->second;
-    auto& tracker = results_trackers.at(tracker_idx);
+    // Tracker positions need not match shard numbers in a partial shard request:
+    auto& tracker = results_trackers.at(candidates.front().tracker_idx);
 
     const std::string& name = tracker.entry_name();
     rgw_bucket_dir_entry& dirent = tracker.dir_entry();
@@ -11830,6 +13756,13 @@ int RGWRados::cls_bucket_list_ordered(const DoutPrefixProvider *dpp,
 	 !dirent.is_common_prefix()) ||
         !dirent.pending_map.empty() ||
         force_check) {
+      r = ensure_salad_catalog_generation(
+        dpp, y, *get_rados_handle(), *svc.zone, bucket_info,
+        salad_catalog_bound, salad_catalog_generation);
+      if (r < 0) {
+        return r;
+      }
+
       /* there are uncommitted ops. We need to check the current
        * state, and if the tags are old we need to do clean-up as
        * well. */
@@ -11837,7 +13770,8 @@ int RGWRados::cls_bucket_list_ordered(const DoutPrefixProvider *dpp,
 	" calling check_disk_state bucket=" << bucket_info.bucket <<
 	" entry=" << dirent.key << dendl_bitx;
       r = check_disk_state(dpp, bucket_info, index_ver, dirent, dirent,
-			   updates[tracker.oid_name], y);
+			   updates[tracker.oid_name], y, true,
+                           salad_catalog_generation);
       if (r < 0 && r != -ENOENT) {
 	ldpp_dout(dpp, 0) << __func__ <<
 	  ": check_disk_state for \"" << dirent.key <<
@@ -11848,12 +13782,10 @@ int RGWRados::cls_bucket_list_ordered(const DoutPrefixProvider *dpp,
       r = 0;
     }
 
-    const cls_rgw_obj_key dirent_key = dirent.key;
-
     // at this point either r >= 0 or r == -ENOENT
     if (r >= 0) { // i.e., if r != -ENOENT
       ldpp_dout(dpp, 10) << __func__ << ": got " <<
-	dirent_key << dendl;
+	dirent.key << dendl;
 
       auto [it, inserted] = m.insert_or_assign(name, std::move(dirent));
       last_entry_visited = &it->second;
@@ -11870,18 +13802,21 @@ int RGWRados::cls_bucket_list_ordered(const DoutPrefixProvider *dpp,
       last_entry_visited = &tracker.dir_entry();
     }
 
-    // refresh the candidates map
+    // Remove every equal head in enqueue order before advancing any shard:
     vidx.clear();
     bool need_to_stop = false;
-    auto range = candidates.equal_range(name);
-    for (auto i = range.first; i != range.second; ++i) {
-      vidx.push_back(i->second);
-    } 
-    candidates.erase(range.first, range.second);
+    while (!candidates.empty() && candidates.front().name == name) {
+      std::ranges::pop_heap(candidates, later);
+      vidx.push_back(candidates.back().tracker_idx);
+      candidates.pop_back();
+    }
     for (auto idx : vidx) {
       auto& tracker_match = results_trackers.at(idx);
       tracker_match.advance();
-      next_candidate(cct, tracker_match, candidates, idx);
+      if (!tracker_match.at_end()) {
+        candidates.push_back({tracker_match.entry_name(), idx, next_ticket++});
+        std::ranges::push_heap(candidates, later);
+      }
       if (tracker_match.at_end() && tracker_match.is_truncated()) {
         need_to_stop = true;
         break;
@@ -11894,7 +13829,7 @@ int RGWRados::cls_bucket_list_ordered(const DoutPrefixProvider *dpp,
       // fewer than what was requested
       ldpp_dout(dpp, 10) << __func__ <<
 	": stopped accumulating results at count=" << count <<
-	", dirent=\"" << dirent_key <<
+	", dirent=\"" << last_entry_visited->key <<
 	"\", because its shard is truncated and exhausted" << dendl;
       break;
     }
@@ -11906,6 +13841,12 @@ int RGWRados::cls_bucket_list_ordered(const DoutPrefixProvider *dpp,
       ObjectWriteOperation o;
       o.assert_exists();
       cls_rgw_guard_bucket_resharding(o, -ERR_BUSY_RESHARDING);
+      cls_rgw_bucket_salad_catalog_guard(o, salad_catalog_generation);
+
+      if (salad_metadata_journal_enabled()) {
+        cls_rgw_bucket_salad_source_invalidate(
+          o, "opportunistic bucket-index repair");
+      }
       cls_rgw_suggest_changes(o, miter.second);
       // we don't care if we lose suggested updates, send them off blindly
       AioCompletion *c =
@@ -11981,8 +13922,11 @@ int RGWRados::cls_bucket_list_unordered(const DoutPrefixProvider *dpp,
 					bool *is_truncated,
 					rgw_obj_index_key *last_entry,
                                         optional_yield y,
-					RGWBucketListNameFilter force_check_filter) {
+					RGWBucketListNameFilter force_check_filter,
+                                        std::optional<uint64_t>
+                                          salad_catalog_generation) {
   const bool bitx = cct->_conf->rgw_bucket_index_transaction_instrumentation;
+  bool salad_catalog_bound = salad_catalog_generation.has_value();
 
   ldout_bitx(bitx, dpp, 10) << "ENTERING " << __func__ << ": " << bucket_info.bucket <<
     " start_after=\"" << start_after <<
@@ -12125,12 +14069,21 @@ int RGWRados::cls_bucket_list_unordered(const DoutPrefixProvider *dpp,
       if ((!dirent.exists && !dirent.is_delete_marker()) ||
 	  !dirent.pending_map.empty() ||
 	  force_check) {
+	r = ensure_salad_catalog_generation(
+          dpp, y, *get_rados_handle(), *svc.zone, bucket_info,
+          salad_catalog_bound, salad_catalog_generation);
+	if (r < 0) {
+	  return r;
+	}
+
 	/* there are uncommitted ops. We need to check the current state,
 	 * and if the tags are old we need to do cleanup as well. */
 	ldout_bitx(bitx, dpp, 20) << "INFO: " << __func__ <<
 	  ": calling check_disk_state bucket=" << bucket_info.bucket <<
 	  " entry=" << dirent.key << dendl_bitx;
-	r = check_disk_state(dpp, bucket_info, index_ver, dirent, dirent, updates[oid], y);
+	r = check_disk_state(
+          dpp, bucket_info, index_ver, dirent, dirent, updates[oid], y,
+          true, salad_catalog_generation);
 	if (r < 0 && r != -ENOENT) {
 	  ldpp_dout(dpp, 0) << "ERROR: " << __func__ <<
 	    ": error in check_disk_state, r=" << r << dendl;
@@ -12179,6 +14132,12 @@ check_updates:
       ObjectWriteOperation o;
       o.assert_exists();
       cls_rgw_guard_bucket_resharding(o, -ERR_BUSY_RESHARDING);
+      cls_rgw_bucket_salad_catalog_guard(o, salad_catalog_generation);
+
+      if (salad_metadata_journal_enabled()) {
+        cls_rgw_bucket_salad_source_invalidate(
+          o, "opportunistic bucket-index repair");
+      }
       cls_rgw_suggest_changes(o, miter->second);
       // we don't care if we lose suggested updates, send them off blindly
       AioCompletion *c = librados::Rados::aio_create_completion(nullptr, nullptr);
@@ -12303,6 +14262,14 @@ int RGWRados::remove_objs_from_index(const DoutPrefixProvider *dpp,
   }
   const uint32_t num_shards = current_index.layout.normal.num_shards;
 
+  std::optional<std::uint64_t> catalog_generation;
+  const auto generation_result = capture_salad_catalog_generation(
+    dpp, null_yield, *get_rados_handle(), *svc.zone, bucket_info.bucket,
+    bucket_info.salad_catalog_enrolled(), catalog_generation);
+  if (generation_result < 0) {
+    return generation_result;
+  }
+
   librados::IoCtx index_pool;
   std::map<int, std::string> index_oids;
   int r = svc.bi_rados->open_bucket_index(dpp, bucket_info, std::nullopt,
@@ -12349,7 +14316,15 @@ int RGWRados::remove_objs_from_index(const DoutPrefixProvider *dpp,
       ", shard=" << shard << ", oid=" << oid << ", num_keys=" <<
       removals.second.size() << dendl_bitx;
 
-    r = index_pool.omap_rm_keys(oid, removals.second);
+    librados::ObjectWriteOperation operation;
+    cls_rgw_bucket_salad_catalog_guard(operation, catalog_generation);
+
+    if (salad_metadata_journal_enabled()) {
+      cls_rgw_bucket_salad_source_invalidate(
+        operation, "direct bucket-index key removal");
+    }
+    operation.omap_rm_keys(removals.second);
+    r = index_pool.operate(oid, &operation);
     if (r < 0) {
       ldout_bitx(bitx, dpp, 0) << "ERROR: " << __func__ <<
 	": omap_rm_keys returned ret=" << r <<
@@ -12371,7 +14346,9 @@ int RGWRados::check_disk_state(const DoutPrefixProvider *dpp,
                                rgw_bucket_dir_entry& object,
                                bufferlist& suggested_updates,
                                optional_yield y,
-                               bool log_op)
+                               bool log_op,
+                               std::optional<uint64_t>
+                                 salad_catalog_generation)
 {
   const bool bitx = cct->_conf->rgw_bucket_index_transaction_instrumentation;
   ldout_bitx(bitx, dpp, 10) << "ENTERING " << __func__ << ": bucket=" <<
@@ -12407,6 +14384,11 @@ int RGWRados::check_disk_state(const DoutPrefixProvider *dpp,
   int r = get_obj_state(dpp, &octx, bucket_info, obj, &astate, &manifest, false, y);
   if (r < 0)
     return r;
+
+  if (RGW_OBJ_NS_MULTIPART == obj.key.ns && obj.key.name.ends_with(".meta") &&
+      astate->attrset.contains(::rgw::multipart::metadata_reservation_attribute)) {
+    return astate->size ? -EIO : -ENOENT;
+  }
 
   list_state.pending_map.clear(); // we don't need this and it inflates size
   if (!list_state.is_delete_marker() && !astate->exists) {
@@ -12481,7 +14463,8 @@ int RGWRados::check_disk_state(const DoutPrefixProvider *dpp,
 
       if (loc.key.ns == RGW_OBJ_NS_MULTIPART) {
 	ldout_bitx(bitx, dpp, 10) << "INFO: " << __func__ << " removing manifest part from index loc=" << loc << dendl_bitx;
-	r = delete_obj_index(loc, astate->mtime, dpp, y);
+	r = delete_obj_index(loc, astate->mtime, dpp, y,
+                             salad_catalog_generation);
 	if (r < 0) {
 	  ldout_bitx(bitx, dpp, 0) <<
 	    "WARNING: " << __func__ << ": delete_obj_index returned r=" << r << dendl_bitx;
@@ -12802,6 +14785,7 @@ int RGWRados::delete_obj_aio(const DoutPrefixProvider *dpp, const rgw_obj& obj,
 
   ObjectWriteOperation op;
   list<string> prefixes;
+  prefixes.push_back(rgw::restore::publication_prefix);
   cls_rgw_remove_obj(op, prefixes);
 
   AioCompletion *c = librados::Rados::aio_create_completion(nullptr, nullptr);

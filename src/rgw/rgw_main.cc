@@ -16,8 +16,17 @@
 #include "rgw_lib.h"
 #include "rgw_log.h"
 
+#ifdef WITH_RADOSGW_RADOS
+#include "salad/attachment/fdb_metadata_runtime.h"
+#include "include/scope_guard.h"
+#endif
+
 #ifdef HAVE_SYS_PRCTL_H
 #include <sys/prctl.h>
+#endif
+
+#ifdef WITH_RADOSGW_RADOS
+namespace salad_api = rgw::salad;
 #endif
 
 using namespace std;
@@ -106,6 +115,11 @@ int main(int argc, char *argv[])
 			     CODE_ENVIRONMENT_DAEMON, flags);
 
   DoutPrefix dp(cct.get(), dout_subsys, "rgw main: ");
+#ifdef WITH_RADOSGW_RADOS
+  auto fdb_shutdown = make_scope_guard([&dp] {
+    salad_api::shutdown_fdb_process_runtime(dp);
+  });
+#endif
   rgw::AppMain main(&dp);
 
   main.init_frontends1(rgw::InstanceType::Daemon, rgw::ProtocolType::HTTP_S3);
@@ -154,7 +168,7 @@ int main(int argc, char *argv[])
   main.init_heap_release();
   main.init_http_clients();
 
-  r = main.init_storage();
+  r = main.init_storage(true);
   if (r < 0) {
     mutex.lock();
     init_timer.cancel_all_events();

@@ -84,6 +84,12 @@ int RGWObjFilter::execute(bufferlist& bl, off_t offset, const char* op_name) con
   try {
     open_standard_libs(L);
 
+#ifdef WITH_RADOSGW_RADOS
+    if (s->salad_native_bucket && s->penv.native_requests.lua) {
+      s->penv.native_requests.lua.configure_path(L);
+    }
+#endif
+
     create_debug_action(L, s->cct);  
 
     // create the "Data" table

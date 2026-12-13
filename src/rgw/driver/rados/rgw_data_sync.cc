@@ -2696,7 +2696,7 @@ int RGWUserPermHandler::Bucket::init(RGWUserPermHandler *handler,
                                      const map<string, bufferlist>& bucket_attrs)
 {
   dpp = handler->dpp;
-  cct = handler->cct;
+  auto *cct = handler->cct;
   info = handler->info;
 
   int r = RGWUserPermHandler::policy_from_attrs(cct, bucket_attrs, &bucket_acl);
@@ -2712,53 +2712,48 @@ int RGWUserPermHandler::Bucket::init(RGWUserPermHandler *handler,
     return -EACCES;
   }
 
-  ps.emplace(cct,
-             info->env,
-             info->identity.get(),
-             bucket_info,
-             rgw::s3::ObjectOwnership::ObjectWriter,
-             info->identity->get_perm_mask(),
-             false, /* defer to bucket acls */
-             nullptr, /* referer */
-             false); /* request_payer */
+  bucket = bucket_info.bucket;
+  ps.emplace(permission_context {.env = info->env, .identity = *info->identity,
+    .bucket_owner = bucket_info.owner, .perm_mask = static_cast<int>(info->identity->get_perm_mask()),
+    .requester_pays = bucket_info.requester_pays});
 
   return 0;
 }
 
 bool RGWUserPermHandler::Bucket::verify_bucket_permission(const rgw_obj_key& obj_key, const uint64_t op) const
 {
-  if (ps->identity->is_admin()) {
+  if (ps->identity.is_admin()) {
     ldpp_dout(dpp, 4) << "admin user, no need to check permissions" << dendl;
     return true;
   }
 
-  const rgw_obj obj(ps->bucket_info.bucket, obj_key);
+  const rgw_obj obj(bucket, obj_key);
   const auto arn = rgw::ARN(obj);
 
-  if (ps->identity->get_account()) {
-    const bool account_root = (ps->identity->get_identity_type() == TYPE_ROOT);
-    if (!ps->identity->is_owner_of(bucket_acl.get_owner().id)) {
+  if (ps->identity.get_account()) {
+    const bool account_root = (ps->identity.get_identity_type() == TYPE_ROOT);
+    if (!ps->identity.is_owner_of(bucket_acl.get_owner().id)) {
       ldpp_dout(dpp, 4) << "cross-account request for bucket owner "
-          << bucket_acl.get_owner().id << " != " << ps->identity->get_aclowner().id << dendl;
+          << bucket_acl.get_owner().id << " != " << ps->identity.get_aclowner().id << dendl;
       constexpr bool cross_account = true;
       // cross-account requests evaluate the identity-based policies separately
       // from the resource-based policies and require Allow from both
-      return ::verify_bucket_permission(dpp, &(*ps), arn, account_root, {}, {}, {},
+      return ::verify_bucket_permission(dpp, *ps, arn, account_root, {}, {}, {},
                                       info->user_policies, {}, op, cross_account)
-          && ::verify_bucket_permission(dpp, &(*ps), arn, false, info->user_acl,
+          && ::verify_bucket_permission(dpp, *ps, arn, false, info->user_acl,
                                       bucket_acl, bucket_policy, {}, {}, op, cross_account);
     } else {
       constexpr bool cross_account = false;
       // don't consult acls for same-account access. require an Allow from
       // either identity- or resource-based policy
-      return ::verify_bucket_permission(dpp, &(*ps), arn, account_root, {}, {},
+      return ::verify_bucket_permission(dpp, *ps, arn, account_root, {}, {},
                                       bucket_policy, info->user_policies,
                                       {}, op, cross_account);
     }
   }
   constexpr bool account_root = false;
   constexpr bool cross_account = false;
-  return ::verify_bucket_permission(dpp, &(*ps), arn, account_root,
+  return ::verify_bucket_permission(dpp, *ps, arn, account_root,
                                   info->user_acl, bucket_acl,
                                   bucket_policy, info->user_policies,
                                   {}, op, cross_account);
@@ -2766,19 +2761,19 @@ bool RGWUserPermHandler::Bucket::verify_bucket_permission(const rgw_obj_key& obj
 
 rgw::IAM::Effect RGWUserPermHandler::Bucket::evaluate_iam_policies(const rgw_obj_key& obj_key, const uint64_t op) const
 {
-  if (ps->identity->is_admin()) {
+  if (ps->identity.is_admin()) {
     ldpp_dout(dpp, 4) << "admin user, no need to check permissions" << dendl;
     return rgw::IAM::Effect::Allow;
   }
 
-  const rgw_obj obj(ps->bucket_info.bucket, obj_key);
+  const rgw_obj obj(bucket, obj_key);
   const auto arn = rgw::ARN(obj);
-  const bool account_root = (ps->identity->get_identity_type() == TYPE_ROOT);
+  const bool account_root = (ps->identity.get_identity_type() == TYPE_ROOT);
 
   constexpr bool cross_account = false;
   return ::evaluate_iam_policies(dpp,
                                  ps->env,
-                                 *ps->identity,
+                                 ps->identity,
                                  account_root,
                                  op, arn, arn,
                                  bucket_policy,

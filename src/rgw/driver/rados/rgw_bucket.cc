@@ -1,6 +1,7 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
 // vim: ts=8 sw=2 sts=2 expandtab ft=cpp
 
+#include "rgw_restore_types.h"
 #include "common/Clock.h" // for ceph_clock_now()
 #include "common/JSONFormatter.h"
 #include "common/errno.h"
@@ -9,6 +10,7 @@
 #include "rgw_tag_s3.h"
 
 #include "rgw_bucket.h"
+#include "salad/attachment/sal/owner_buckets.h"
 #include "rgw_op.h"
 #include "rgw_bucket_sync.h"
 
@@ -106,6 +108,7 @@ static void dump_multipart_index_results(std::list<rgw_obj_index_key>& objs,
 #endif
 
 void check_bad_owner_bucket_mapping(rgw::sal::Driver* driver,
+                                    const rgw::salad::owner_bucket_reader& owner_buckets,
                                     const rgw_owner& owner,
                                     const std::string& owner_name,
                                     const std::string& tenant,
@@ -114,17 +117,15 @@ void check_bad_owner_bucket_mapping(rgw::sal::Driver* driver,
 {
   size_t max_entries = dpp->get_cct()->_conf->rgw_list_buckets_max_chunk;
 
-  rgw::sal::BucketList listing;
-  do {
-    int ret = driver->list_buckets(dpp, owner, tenant, listing.next_marker,
-                                   string(), max_entries, false, listing, y);
-    if (ret < 0) {
+  for (auto page : rgw::salad::owner_bucket_pages(owner_buckets, *driver, dpp, y,
+      owner, tenant, max_entries, rgw::salad::owner_bucket_details::cached)) {
+    if (!page) {
       ldpp_dout(dpp, 0) << "failed to read user buckets: "
-          << cpp_strerror(-ret) << dendl;
+          << cpp_strerror(-page.error()) << dendl;
       return;
     }
 
-    for (const auto& ent : listing.buckets) {
+    for (const auto& ent : *page) {
       std::unique_ptr<rgw::sal::Bucket> bucket;
       int r = driver->load_bucket(dpp, rgw_bucket(tenant, ent.bucket.name),
                                   &bucket, y);
@@ -145,7 +146,7 @@ void check_bad_owner_bucket_mapping(rgw::sal::Driver* driver,
         }
       }
     }
-  } while (!listing.next_marker.empty());
+  }
 }
 
 // returns true if entry is in the empty namespace. note: function
@@ -1610,18 +1611,18 @@ static int bucket_restore_stats(rgw::sal::Driver* driver,
         for (map<string, bufferlist>::iterator getattriter = obj->get_attrs().begin(); getattriter != obj->get_attrs().end(); ++getattriter) {
           bufferlist& bl = getattriter->second;
           if (getattriter->first == RGW_ATTR_RESTORE_STATUS) {
-            rgw::sal::RGWRestoreStatus rs;
+            rgw::restore::RGWRestoreStatus rs;
             try {
               decode(rs, bl);
             } catch (const JSONDecoder::err& e) {
               cerr << "failed to decode JSON input: " << e.what() << std::endl;
               return -EINVAL;
             }
-            if (rs == rgw::sal::RGWRestoreStatus::RestoreAlreadyInProgress) {
+            if (rs == rgw::restore::RGWRestoreStatus::RestoreAlreadyInProgress) {
               restore_in_progress_count ++;
-            } else  if (rs == rgw::sal::RGWRestoreStatus::CloudRestored) {
+            } else  if (rs == rgw::restore::RGWRestoreStatus::CloudRestored) {
               restore_completed_count ++;
-            } else if (rs == rgw::sal::RGWRestoreStatus::RestoreFailed) {
+            } else if (rs == rgw::restore::RGWRestoreStatus::RestoreFailed) {
               restore_failed_count ++;
             }
           }
@@ -1750,7 +1751,8 @@ static int bucket_stats(rgw::sal::Driver* driver, const rgw::SiteConfig& site,
 }
 
 int RGWBucketAdminOp::limit_check(rgw::sal::Driver* driver,
-				  RGWBucketAdminOpState& op_state,
+                                  const rgw::salad::owner_bucket_reader& owner_buckets,
+                                  RGWBucketAdminOpState& op_state,
 				  const std::list<std::string>& user_ids,
 				  RGWFormatterFlusher& flusher, optional_yield y,
                                   const DoutPrefixProvider *dpp,
@@ -1780,14 +1782,13 @@ int RGWBucketAdminOp::limit_check(rgw::sal::Driver* driver,
     formatter->dump_string("user_id", user_id);
     formatter->open_array_section("buckets");
 
-    rgw::sal::BucketList listing;
-    do {
-      ret = driver->list_buckets(dpp, user, user.tenant, listing.next_marker,
-                                 string(), max_entries, false, listing, y);
-      if (ret < 0)
-        return ret;
+    for (auto page : rgw::salad::owner_bucket_pages(owner_buckets, *driver, dpp, y,
+        user, user.tenant, max_entries, rgw::salad::owner_bucket_details::cached)) {
+      if (!page) {
+        return page.error();
+      }
 
-      for (const auto& ent : listing.buckets) {
+      for (const auto& ent : *page) {
 	uint64_t num_objects = 0;
 
 	std::unique_ptr<rgw::sal::Bucket> bucket;
@@ -1843,7 +1844,7 @@ int RGWBucketAdminOp::limit_check(rgw::sal::Driver* driver,
 	}
       }
       formatter->flush(cout);
-    } while (!listing.next_marker.empty()); /* foreach: bucket */
+    }
 
     formatter->close_section();
     formatter->close_section();
@@ -1860,6 +1861,7 @@ int RGWBucketAdminOp::limit_check(rgw::sal::Driver* driver,
 static int list_owner_bucket_info(const DoutPrefixProvider* dpp,
                                   optional_yield y,
                                   rgw::sal::Driver* driver,
+                                  const rgw::salad::owner_bucket_reader& owner_buckets,
                                   const rgw::SiteConfig& site,
                                   const rgw_owner& owner,
                                   const std::string& tenant,
@@ -1872,12 +1874,13 @@ static int list_owner_bucket_info(const DoutPrefixProvider* dpp,
 
   const std::string empty_end_marker;
   const size_t list_buckets_max = dpp->get_cct()->_conf->rgw_list_buckets_max_chunk;
-  constexpr bool no_need_stats = false; // set need_stats to false
 
   uint32_t max_items = (uint32_t)list_buckets_max;
 
-  rgw::sal::BucketList listing;
-  listing.next_marker = marker;
+  const auto selected = rgw::salad::select_owner_buckets(owner_buckets, *driver, dpp);
+  std::vector<RGWBucketEnt> buckets;
+  std::string next_marker;
+  std::string page_marker = marker;
   bool truncated = true, done = false;
   uint64_t count = 0;
 
@@ -1894,14 +1897,17 @@ static int list_owner_bucket_info(const DoutPrefixProvider* dpp,
       max_items = (max_entries - count);
     }
 
-    int ret = driver->list_buckets(dpp, owner, tenant, listing.next_marker,
-                                   empty_end_marker, max_items, no_need_stats,
-                                   listing, y);
+    const rgw::salad::owner_bucket_request request {
+      owner, tenant, page_marker, empty_end_marker, max_items,
+      rgw::salad::owner_bucket_details::cached};
+    const int ret = rgw::salad::read_owner_buckets(
+      selected.read, dpp, y, request, buckets, next_marker);
     if (ret < 0) {
       return ret;
     }
+    page_marker = std::move(next_marker);
 
-    for (const auto& ent : listing.buckets) {
+    for (const auto& ent : buckets) {
       if (show_stats) {
         bucket_stats(driver, site, tenant, ent.bucket.name, false, formatter, dpp, y);
       } else {
@@ -1916,7 +1922,7 @@ static int list_owner_bucket_info(const DoutPrefixProvider* dpp,
 
     flusher.flush();
 
-    truncated = (!listing.next_marker.empty());
+    truncated = (!page_marker.empty());
   } while (truncated && !done);
 
   formatter->close_section(); // buckets
@@ -1925,7 +1931,7 @@ static int list_owner_bucket_info(const DoutPrefixProvider* dpp,
     encode_json("truncated", truncated, formatter);
     encode_json("count", count, formatter);
     if (truncated)
-      encode_json("marker", listing.next_marker, formatter);
+      encode_json("marker", page_marker, formatter);
     formatter->close_section(); // result
   }
 
@@ -1933,6 +1939,7 @@ static int list_owner_bucket_info(const DoutPrefixProvider* dpp,
 }
 
 int RGWBucketAdminOp::info(rgw::sal::Driver* driver,
+                           const rgw::salad::owner_bucket_reader& owner_buckets,
 			   const rgw::SiteConfig& site,
 			   RGWBucketAdminOpState& op_state,
 			   RGWFormatterFlusher& flusher,
@@ -1974,10 +1981,10 @@ int RGWBucketAdminOp::info(rgw::sal::Driver* driver,
     if (!info.account_id.empty()) {
       ldpp_dout(dpp, 1) << "Listing buckets in user account "
           << info.account_id << dendl;
-      ret = list_owner_bucket_info(dpp, y, driver, site, info.account_id, uid.tenant,
+      ret = list_owner_bucket_info(dpp, y, driver, owner_buckets, site, info.account_id, uid.tenant,
                                    op_state.marker, op_state.max_entries, show_stats, flusher);
     } else {
-      ret = list_owner_bucket_info(dpp, y, driver, site, uid, uid.tenant,
+      ret = list_owner_bucket_info(dpp, y, driver, owner_buckets, site, uid, uid.tenant,
                                    op_state.marker, op_state.max_entries, show_stats, flusher);
     }
     if (ret < 0) {
@@ -1996,7 +2003,7 @@ int RGWBucketAdminOp::info(rgw::sal::Driver* driver,
       return ret;
     }
 
-    ret = list_owner_bucket_info(dpp, y, driver, site, account_id, info.tenant,
+    ret = list_owner_bucket_info(dpp, y, driver, owner_buckets, site, account_id, info.tenant,
                                  op_state.marker, op_state.max_entries, show_stats, flusher);
     if (ret < 0) {
       return ret;
@@ -3711,6 +3718,7 @@ int RGWBucketCtl::link_bucket(librados::Rados& rados,
       if (ret < 0 && ret != -ENOENT) {
         ldpp_dout(dpp, 0) << "ERROR: read_bucket_entrypoint_info() returned: "
                       << cpp_strerror(-ret) << dendl;
+        return ret;
       }
       pattrs = &attrs;
     }
@@ -3756,6 +3764,26 @@ int RGWBucketCtl::unlink_bucket(librados::Rados& rados, const rgw_owner& owner,
                                 const rgw_bucket& bucket, optional_yield y,
                                 const DoutPrefixProvider *dpp, bool update_entrypoint)
 {
+  RGWBucketEntryPoint ep;
+  RGWObjVersionTracker ot;
+  map<string, bufferlist> attrs;
+  const auto meta_key = RGWSI_Bucket::get_entrypoint_meta_key(bucket);
+  auto entrypoint_status = 0;
+
+  // Observe authority before changing the owner directory:
+  if (update_entrypoint) {
+    entrypoint_status = svc.bucket->read_bucket_entrypoint_info(
+      meta_key, &ep, &ot, nullptr, &attrs, y, dpp);
+    if (entrypoint_status < 0 && -ENOENT != entrypoint_status) {
+      return entrypoint_status;
+    }
+    if (0 <= entrypoint_status && ep.linked && ep.owner != owner) {
+      ldpp_dout(dpp, 0) << "bucket entry point owner mismatch, can't unlink bucket: "
+                       << ep.owner << " != " << owner << dendl;
+      return -EINVAL;
+    }
+  }
+
   const auto& buckets_obj = get_owner_buckets_obj(svc.user, svc.zone, owner);
   int ret = rgwrados::buckets::remove(dpp, y, rados, buckets_obj, bucket);
   if (ret < 0) {
@@ -3763,25 +3791,8 @@ int RGWBucketCtl::unlink_bucket(librados::Rados& rados, const rgw_owner& owner,
         << cpp_strerror(-ret)<< dendl;
   }
 
-  if (!update_entrypoint)
-    return 0;
-
-  RGWBucketEntryPoint ep;
-  RGWObjVersionTracker ot;
-  map<string, bufferlist> attrs;
-  string meta_key = RGWSI_Bucket::get_entrypoint_meta_key(bucket);
-  ret = svc.bucket->read_bucket_entrypoint_info(meta_key, &ep, &ot, nullptr, &attrs, y, dpp);
-  if (ret == -ENOENT)
-    return 0;
-  if (ret < 0)
+  if (ret < 0 || !update_entrypoint || -ENOENT == entrypoint_status || !ep.linked) {
     return ret;
-
-  if (!ep.linked)
-    return 0;
-
-  if (ep.owner != owner) {
-    ldpp_dout(dpp, 0) << "bucket entry point owner mismatch, can't unlink bucket: " << ep.owner << " != " << owner << dendl;
-    return -EINVAL;
   }
 
   ep.linked = false;

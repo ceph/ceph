@@ -1,6 +1,14 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
 // vim: ts=8 sw=2 sts=2 expandtab ft=cpp
 
+#include "rgw_restore_types.h"
+#include "salad/attachment/s3/put_object_metadata.h"
+#include "salad/attachment/s3/put_object_acl.h"
+#include "salad/attachment/s3/bucket_configuration.h"
+#include "salad/implementation/policy.h"
+#include "salad/implementation/request_preparation.h"
+#include "salad/implementation/request_admission.h"
+
 #include <boost/algorithm/string/case_conv.hpp>
 #include <cstdint>
 #include <errno.h>
@@ -8,6 +16,8 @@
 #include <array>
 #include <string.h>
 #include <string_view>
+#include <system_error>
+#include <utility>
 
 #include "common/ceph_crypto.h"
 #include "common/dout.h"
@@ -37,6 +47,7 @@
 #include <liboath/oath.h>
 
 #include "rgw_rest.h"
+#include "rgw_process_env.h"
 #include "rgw_rest_s3.h"
 #include "rgw_rest_s3control.h"
 #include "rgw_rest_s3website.h"
@@ -51,8 +62,11 @@
 #include "rgw_cors.h"
 #include "rgw_cors_s3.h"
 #include "rgw_tag_s3.h"
+#include "rgw_restore.h"
 
 #include "rgw_client_io.h"
+#include "rgw_perf_counters.h"
+#include "include/scope_guard.h"
 
 #include "rgw_keystone.h"
 #include "rgw_auth_keystone.h"
@@ -80,6 +94,45 @@
 #include "rgw_cksum_pipe.h"
 #include "rgw_s3select.h"
 #include "rgw_cuobj.h"
+
+#include "salad/attachment/s3/rgw_list_buckets_response.h"
+#include "salad/attachment/s3/bucket_policy_status.h"
+#include "salad/attachment/s3/get_bucket_acl.h"
+#include "salad/attachment/s3/get_bucket_encryption.h"
+#include "salad/attachment/s3/get_bucket_location.h"
+#include "salad/attachment/s3/get_bucket_object_lock.h"
+#include "salad/attachment/s3/get_bucket_ownership_controls.h"
+#include "salad/attachment/s3/get_bucket_policy.h"
+#include "salad/attachment/s3/get_bucket_replication.h"
+#include "salad/attachment/s3/get_bucket_tagging.h"
+#include "salad/attachment/s3/get_bucket_versioning.h"
+#include "salad/attachment/s3/get_bucket_website.h"
+#include "salad/attachment/s3/get_public_access_block.h"
+#include "salad/attachment/s3/head_bucket.h"
+#include "salad/attachment/s3/get_bucket_logging.h"
+#include "salad/attachment/s3/get_object_metadata.h"
+#include "salad/attachment/s3/list_multipart_uploads.h"
+#include "salad/attachment/s3/delete_bucket_metadata.h"
+#include "salad/attachment/s3/delete_object_tagging.h"
+#include "salad/attachment/s3/put_bucket_metadata.h"
+#include "salad/attachment/s3/list_parts.h"
+#include "salad/attachment/s3/rgw_list_objects_response.h"
+#include "salad/implementation/bucket_replication.h"
+#include "salad/implementation/bucket_quota.h"
+#ifdef WITH_RADOSGW_RADOS
+#include "salad/attachment/serve.h"
+#include "salad/attachment/rados/rgw_multipart.h"
+#include "salad/include/operation/multipart.h"
+#include "salad/include/plumbing/rgw_bridge.h"
+#endif
+
+namespace salad_s3 = rgw::salad::attachment::s3;
+namespace salad_rgw = ceph::salad::domain::rgw;
+namespace salad_op = rgw::salad::operation;
+
+#ifdef WITH_RADOSGW_RADOS
+namespace salad_bridge = rgw::salad::plumbing::rgw_bridge;
+#endif
 
 #define dout_context g_ceph_context
 #define dout_subsys ceph_subsys_rgw
@@ -138,7 +191,7 @@ static inline bool get_s3_multipart_abort_header(
   ceph::real_time& date, std::string& rule_id)
 {
   return rgw::lc::s3_multipart_abort_header(
-          s, s->object->get_key(), mtime, s->bucket_attrs, date, rule_id);
+          s, s->object_key, mtime, s->bucket_attrs, date, rule_id);
 }
 
 struct response_attr_param {
@@ -723,7 +776,7 @@ int RGWGetObj_ObjStore_S3::send_response_data(bufferlist& bl, off_t bl_ofs,
       }
     } /* checksum_mode */
      
-    rgw::sal::RGWRestoreStatus restore_status;
+    rgw::restore::RGWRestoreStatus restore_status;
     auto r_iter = attrs.find(RGW_ATTR_RESTORE_STATUS);
     if (r_iter != attrs.end()) {
       bufferlist rbl = r_iter->second;
@@ -731,17 +784,17 @@ int RGWGetObj_ObjStore_S3::send_response_data(bufferlist& bl, off_t bl_ofs,
       decode(restore_status, iter);
 
       //restore status
-      if (restore_status == rgw::sal::RGWRestoreStatus::RestoreAlreadyInProgress) {
+      if (restore_status == rgw::restore::RGWRestoreStatus::RestoreAlreadyInProgress) {
         dump_header(s, "x-amz-restore", "ongoing-request=\"true\"");
       } else {
         auto attr_iter = attrs.find(RGW_ATTR_RESTORE_TYPE);
         if (attr_iter != attrs.end()) {
-          rgw::sal::RGWRestoreType rt;
+          rgw::restore::RGWRestoreType rt;
           bufferlist bl = attr_iter->second;
           auto iter = bl.cbegin();
 	   decode(rt, iter);
 
-          if (rt == rgw::sal::RGWRestoreType::Temporary) {
+          if (rt == rgw::restore::RGWRestoreType::Temporary) {
             auto expire_iter = attrs.find(RGW_ATTR_RESTORE_EXPIRY_DATE);
             ceph::real_time expiration_date;
 
@@ -972,205 +1025,12 @@ int RGWGetObj_ObjStore_S3::override_range_hdr(const rgw::auth::StrategyRegistry&
 }
 
 
-void RGWGetObjTags_ObjStore_S3::send_response_data(bufferlist& bl)
-{
-  if (op_ret)
-    set_req_state_err(s, op_ret);
-  dump_errno(s);
-  end_header(s, this, to_mime_type(s->format));
-  dump_start(s);
-
-  if (!op_ret){
-    s->formatter->open_object_section_in_ns("Tagging", XMLNS_AWS_S3);
-    s->formatter->open_object_section("TagSet");
-    if (has_tags){
-      RGWObjTagSet_S3 tagset;
-      auto iter = bl.cbegin();
-      try {
-        tagset.decode(iter);
-      } catch (buffer::error& err) {
-        ldpp_dout(this,0) << "ERROR: caught buffer::error, couldn't decode TagSet" << dendl;
-        op_ret= -EIO;
-        return;
-      }
-      tagset.dump_xml(s->formatter);
-    }
-    s->formatter->close_section();
-    s->formatter->close_section();
-    rgw_flush_formatter_and_reset(s, s->formatter);
-  }
-}
-
-int RGWPutObjTags_ObjStore_S3::get_params(optional_yield y)
-{
-  RGWXMLParser parser;
-
-  if (!parser.init()){
-    return -EINVAL;
-  }
-
-  const auto max_size = s->cct->_conf->rgw_max_put_param_size;
-
-  int r = 0;
-  bufferlist data;
-  std::tie(r, data) = read_all_input(s, max_size, false);
-
-  if (r < 0)
-    return r;
-
-  if (!parser.parse(data.c_str(), data.length(), 1)) {
-    return -ERR_MALFORMED_XML;
-  }
-
-  RGWObjTagging_S3 tagging;
-
-  try {
-    RGWXMLDecoder::decode_xml("Tagging", tagging, &parser);
-  } catch (RGWXMLDecoder::err& err) {
-    ldpp_dout(this, 5) << "Malformed tagging request: " << err << dendl;
-    return -ERR_MALFORMED_XML;
-  }
-
-  RGWObjTags obj_tags;
-  r = tagging.rebuild(obj_tags);
-  if (r < 0)
-    return r;
-
-  obj_tags.encode(tags_bl);
-  ldpp_dout(this, 20) << "Read " << obj_tags.count() << "tags" << dendl;
-
-  return 0;
-}
-
-void RGWPutObjTags_ObjStore_S3::send_response()
-{
-  if (op_ret)
-    set_req_state_err(s, op_ret);
-  dump_errno(s);
-  end_header(s, this, to_mime_type(s->format));
-  dump_start(s);
-
-}
-
-void RGWDeleteObjTags_ObjStore_S3::send_response()
-{
-  if (op_ret == 0){
-    op_ret = STATUS_NO_CONTENT;
-  }
-  if (op_ret)
-    set_req_state_err(s, op_ret);
-  dump_errno(s);
-  end_header(s, this, to_mime_type(s->format));
-  dump_start(s);
-}
-
-void RGWGetBucketTags_ObjStore_S3::send_response_data(bufferlist& bl)
-{
-  if (op_ret)
-    set_req_state_err(s, op_ret);
-  dump_errno(s);
-  end_header(s, this, to_mime_type(s->format));
-  dump_start(s);
-
-  if (!op_ret) {
-  s->formatter->open_object_section_in_ns("Tagging", XMLNS_AWS_S3);
-  s->formatter->open_object_section("TagSet");
-  if (has_tags){
-    RGWObjTagSet_S3 tagset;
-    auto iter = bl.cbegin();
-    try {
-      tagset.decode(iter);
-    } catch (buffer::error& err) {
-      ldpp_dout(this,0) << "ERROR: caught buffer::error, couldn't decode TagSet" << dendl;
-      op_ret= -EIO;
-      return;
-    }
-    tagset.dump_xml(s->formatter);
-  }
-  s->formatter->close_section();
-  s->formatter->close_section();
-  rgw_flush_formatter_and_reset(s, s->formatter);
-  }
-}
-
-int RGWPutBucketTags_ObjStore_S3::get_params(const DoutPrefixProvider *dpp, optional_yield y)
-{
-  RGWXMLParser parser;
-
-  if (!parser.init()){
-    return -EINVAL;
-  }
-
-  const auto max_size = s->cct->_conf->rgw_max_put_param_size;
-  int r = 0;
-  bufferlist data;
-
-  std::tie(r, data) = read_all_input(s, max_size, false);
-
-  if (r < 0)
-    return r;
-
-  if (!parser.parse(data.c_str(), data.length(), 1)) {
-    return -ERR_MALFORMED_XML;
-  }
-
-  RGWObjTagging_S3 tagging;
-  try {
-    RGWXMLDecoder::decode_xml("Tagging", tagging, &parser);
-  } catch (RGWXMLDecoder::err& err) {
-
-    ldpp_dout(dpp, 5) << "Malformed tagging request: " << err << dendl;
-    return -ERR_MALFORMED_XML;
-  }
-
-  RGWObjTags obj_tags(50); // A tag set can contain as many as 50 tags, or it can be empty.
-  r = tagging.rebuild(obj_tags);
-  if (r < 0)
-    return r;
-
-  obj_tags.encode(tags_bl);
-  ldpp_dout(dpp, 20) << "Read " << obj_tags.count() << "tags" << dendl;
-
-  // forward bucket tags requests to meta master zone
-  if (!driver->is_meta_master()) {
-    /* only need to keep this data around if we're not meta master */
-    in_data = std::move(data);
-  }
-
-  return 0;
-}
-
-void RGWPutBucketTags_ObjStore_S3::send_response()
-{
-  if (op_ret)
-    set_req_state_err(s, op_ret);
-  dump_errno(s);
-  end_header(s, this, to_mime_type(s->format));
-  dump_start(s);
-}
-
-void RGWDeleteBucketTags_ObjStore_S3::send_response()
-{
-  // A successful DeleteBucketTagging should
-  // return a 204 status code.
-  if (op_ret == 0)
-    op_ret = STATUS_NO_CONTENT;
-  if (op_ret)
-    set_req_state_err(s, op_ret);
-  dump_errno(s);
-  end_header(s, this, to_mime_type(s->format));
-  dump_start(s);
-}
-
 namespace {
 
 bool is_valid_status(const string& s) {
   return (s == "Enabled" ||
           s == "Disabled");
 }
-
-static string enabled_group_id = "s3-bucket-replication:enabled";
-static string disabled_group_id = "s3-bucket-replication:disabled";
 
 struct ReplicationConfiguration {
   string role;
@@ -1181,10 +1041,6 @@ struct ReplicationConfiguration {
 
       void decode_xml(XMLObj *obj) {
         RGWXMLDecoder::decode_xml("Status", status, obj);
-      }
-
-      void dump_xml(Formatter *f) const {
-        encode_xml("Status", status, f);
       }
 
       bool is_valid(CephContext *cct) const {
@@ -1203,9 +1059,6 @@ struct ReplicationConfiguration {
         RGWXMLDecoder::decode_xml("Zone", zone_names, obj);
       }
 
-      void dump_xml(Formatter *f) const {
-        encode_xml("Zone", zone_names, f);
-      }
     };
 
     struct Destination {
@@ -1214,9 +1067,6 @@ struct ReplicationConfiguration {
 
         void decode_xml(XMLObj *obj) {
           RGWXMLDecoder::decode_xml("Owner", owner, obj);
-        }
-        void dump_xml(Formatter *f) const {
-          encode_xml("Owner", owner, f);
         }
       };
 
@@ -1240,13 +1090,6 @@ struct ReplicationConfiguration {
         RGWXMLDecoder::decode_xml("Zone", zone_names, obj); /* rgw extension */
       }
 
-      void dump_xml(Formatter *f) const {
-        encode_xml("AccessControlTranslation", acl_translation, f);
-        encode_xml("Account", account, f);
-        encode_xml("Bucket", bucket, f);
-        encode_xml("StorageClass", storage_class, f);
-        encode_xml("Zone", zone_names, f);
-      }
     };
 
     struct Filter {
@@ -1263,10 +1106,6 @@ struct ReplicationConfiguration {
           RGWXMLDecoder::decode_xml("Value", value, obj);
         };
 
-        void dump_xml(Formatter *f) const {
-          encode_xml("Key", key, f);
-          encode_xml("Value", value, f);
-        }
       };
 
       struct AndElements {
@@ -1292,19 +1131,11 @@ struct ReplicationConfiguration {
           }
         };
 
-        void dump_xml(Formatter *f) const {
-          encode_xml("Prefix", prefix, f);
-          encode_xml("Tag", tags, f);
-        }
       };
 
       std::optional<string> prefix;
       std::optional<Tag> tag;
       std::optional<AndElements> and_elements;
-
-      bool empty() const {
-        return (!prefix && !tag && !and_elements);
-      }
 
       void decode_xml(XMLObj *obj) {
         RGWXMLDecoder::decode_xml("Prefix", prefix, obj);
@@ -1320,12 +1151,6 @@ struct ReplicationConfiguration {
           and_elements.reset();
         }
       };
-
-      void dump_xml(Formatter *f) const {
-        encode_xml("Prefix", prefix, f);
-        encode_xml("Tag", tag, f);
-        encode_xml("And", and_elements, f);
-      }
 
       bool is_valid(CephContext *cct) const {
         if (tag && prefix) {
@@ -1365,72 +1190,24 @@ struct ReplicationConfiguration {
         return 0;
       }
 
-      void from_sync_pipe_filter(const rgw_sync_pipe_filter& f) {
-        if (f.prefix && f.tags.empty()) {
-          prefix = f.prefix;
-          return;
-        }
-        if (f.prefix) {
-          and_elements.emplace();
-          and_elements->prefix = f.prefix;
-        } else if (f.tags.size() == 1) {
-          auto iter = f.tags.begin();
-          if (iter == f.tags.end()) {
-            /* should never happen */
-            return;
-          }
-          auto& t = *iter;
-          tag.emplace();
-          tag->key = t.key;
-          tag->value = t.value;
-          return;
-        }
-
-        if (f.tags.empty()) {
-          return;
-        }
-
-        if (!and_elements) {
-          and_elements.emplace();
-        }
-
-        for (auto& t : f.tags) {
-          auto& tag = and_elements->tags.emplace_back();
-          tag.key = t.key;
-          tag.value = t.value;
-        }
-      }
     };
 
-    set<rgw_zone_id> get_zone_ids_from_names(rgw::sal::Driver* driver,
-                                             const vector<string>& zone_names) const {
+    set<rgw_zone_id> get_zone_ids_from_names(
+      const RGWZoneGroup& zonegroup, const vector<string>& zone_names) const {
       set<rgw_zone_id> ids;
 
-      for (auto& name : zone_names) {
-	std::unique_ptr<rgw::sal::Zone> zone;
-	int ret = driver->get_zone()->get_zonegroup().get_zone_by_name(name, &zone);
-	if (ret >= 0) {
-	  rgw_zone_id id = zone->get_id();
-	  ids.insert(std::move(id));
+      for (const auto& name : zone_names) {
+        const auto zone = std::ranges::find_if(
+          zonegroup.zones, [&name](const auto& entry) {
+            return name == entry.second.name;
+          });
+
+        if (zone != std::end(zonegroup.zones)) {
+          ids.insert(zone->first);
         }
       }
 
       return ids;
-    }
-
-    vector<string> get_zone_names_from_ids(rgw::sal::Driver* driver,
-                                           const set<rgw_zone_id>& zone_ids) const {
-      vector<string> names;
-
-      for (auto& id : zone_ids) {
-	std::unique_ptr<rgw::sal::Zone> zone;
-	int ret = driver->get_zone()->get_zonegroup().get_zone_by_id(id.id, &zone);
-	if (ret >= 0) {
-	  names.emplace_back(zone->get_name());
-	}
-      }
-
-      return names;
     }
 
     std::optional<DeleteMarkerReplication> delete_marker_replication;
@@ -1467,16 +1244,6 @@ struct ReplicationConfiguration {
       RGWXMLDecoder::decode_xml("Status", status, obj);
     }
 
-    void dump_xml(Formatter *f) const {
-      encode_xml("DeleteMarkerReplication", delete_marker_replication, f);
-      encode_xml("Source", source, f);
-      encode_xml("Destination", destination, f);
-      encode_xml("Filter", filter, f);
-      encode_xml("ID", id, f);
-      encode_xml("Priority", priority, f);
-      encode_xml("Status", status, f);
-    }
-
     bool is_valid(CephContext *cct) const {
       if (!is_valid_status(status)) {
         ldout(cct, 5) << "NOTICE: bad status provided in rule (status=" << status << ")" << dendl;
@@ -1489,7 +1256,7 @@ struct ReplicationConfiguration {
       return true;
     }
 
-    int to_sync_policy_pipe(req_state *s, rgw::sal::Driver* driver,
+    int to_sync_policy_pipe(req_state *s, const RGWZoneGroup& zonegroup,
                             rgw_sync_bucket_pipes *pipe,
                             bool *enabled) const {
       if (!is_valid(s->cct)) {
@@ -1517,16 +1284,22 @@ struct ReplicationConfiguration {
       rgw_bucket_key dest_bk(tenant_owner,
                              dest_bk_arn->resource);
 
-      if (source && !source->zone_names.empty()) {
-        pipe->source.zones = get_zone_ids_from_names(driver, source->zone_names);
-      } else {
-        pipe->source.set_all_zones(true);
+      const bool source_has_zones = source && !source->zone_names.empty();
+      pipe->source.set_all_zones(!source_has_zones);
+
+      if (source_has_zones) {
+        pipe->source.zones = get_zone_ids_from_names(
+          zonegroup, source->zone_names);
       }
-      if (!destination.zone_names.empty()) {
-        pipe->dest.zones = get_zone_ids_from_names(driver, destination.zone_names);
-      } else {
-        pipe->dest.set_all_zones(true);
+
+      const bool destination_has_zones = !destination.zone_names.empty();
+      pipe->dest.set_all_zones(!destination_has_zones);
+
+      if (destination_has_zones) {
+        pipe->dest.zones = get_zone_ids_from_names(
+          zonegroup, destination.zone_names);
       }
+
       pipe->dest.bucket.emplace(dest_bk);
 
       if (filter) {
@@ -1553,55 +1326,6 @@ struct ReplicationConfiguration {
       return 0;
     }
 
-    void from_sync_policy_pipe(rgw::sal::Driver* driver,
-                              const rgw_sync_bucket_pipes& pipe,
-                              bool enabled) {
-      id = pipe.id;
-      status = (enabled ? "Enabled" : "Disabled");
-      priority = pipe.params.priority;
-
-      if (pipe.source.all_zones) {
-        source.reset();
-      } else if (pipe.source.zones) {
-        source.emplace();
-        source->zone_names = get_zone_names_from_ids(driver, *pipe.source.zones);
-      }
-
-      if (!pipe.dest.all_zones &&
-          pipe.dest.zones) {
-        destination.zone_names = get_zone_names_from_ids(driver, *pipe.dest.zones);
-      }
-
-      if (pipe.params.dest.acl_translation) {
-        destination.acl_translation.emplace();
-        destination.acl_translation->owner = pipe.params.dest.acl_translation->owner.to_str();
-      }
-
-      if (pipe.params.dest.storage_class) {
-        destination.storage_class = *pipe.params.dest.storage_class;
-      }
-
-      if (pipe.dest.bucket) {
-        // The bucket name may already contain the full ARN from data
-        // written before commit b8f89327e1a ("rgw: handle destination
-        // bucket as an ARN in ReplicationConfiguration").  Detect this
-        // to avoid producing a doubled ARN like
-        // "arn:aws:s3:::arn:aws:s3:::bucket".
-        auto existing = ARN::parse(pipe.dest.bucket->name);
-        if (existing && existing->service == rgw::Service::s3) {
-          destination.bucket = existing->to_string();
-        } else {
-          destination.bucket = ARN(*pipe.dest.bucket).to_string();
-        }
-      }
-
-      filter.emplace();
-      filter->from_sync_pipe_filter(pipe.params.source.filter);
-
-      if (filter->empty()) {
-        filter.reset();
-      }
-    }
   };
 
   std::vector<Rule> rules;
@@ -1611,21 +1335,16 @@ struct ReplicationConfiguration {
     RGWXMLDecoder::decode_xml("Rule", rules, obj);
   }
 
-  void dump_xml(Formatter *f) const {
-    encode_xml("Role", role, f);
-    encode_xml("Rule", rules, f);
-  }
-
-  int to_sync_policy_groups(req_state *s, rgw::sal::Driver* driver,
+  int to_sync_policy_groups(req_state *s, const RGWZoneGroup& zonegroup,
                             vector<rgw_sync_policy_group> *result) const {
     result->resize(2);
 
     rgw_sync_policy_group& enabled_group = (*result)[0];
     rgw_sync_policy_group& disabled_group = (*result)[1];
 
-    enabled_group.id = enabled_group_id;
+    enabled_group.id = ceph::salad::rgw::replication_enabled_group;
     enabled_group.status = rgw_sync_policy_group::Status::ENABLED;
-    disabled_group.id = disabled_group_id;
+    disabled_group.id = ceph::salad::rgw::replication_disabled_group;
     disabled_group.status = rgw_sync_policy_group::Status::ALLOWED; /* not enabled, not forbidden */
 
     std::unordered_set<int32_t> priorities; // used to check for duplicates
@@ -1637,7 +1356,7 @@ struct ReplicationConfiguration {
 
       rgw_sync_bucket_pipes pipe;
       bool enabled;
-      int r = rule.to_sync_policy_pipe(s, driver, &pipe, &enabled);
+      int r = rule.to_sync_policy_pipe(s, zonegroup, &pipe, &enabled);
       if (r < 0) {
         ldpp_dout(s, 5) << "NOTICE: failed to convert replication configuration into sync policy pipe (rule.id=" << rule.id << "): " << cpp_strerror(-r) << dendl;
         return r;
@@ -1652,49 +1371,8 @@ struct ReplicationConfiguration {
     return 0;
   }
 
-  void from_sync_policy_group(rgw::sal::Driver* driver,
-                              const rgw_sync_policy_group& group) {
-
-    bool enabled = (group.status == rgw_sync_policy_group::Status::ENABLED);
-
-    for (auto& pipe : group.pipes) {
-      auto& rule = rules.emplace_back();
-      rule.from_sync_policy_pipe(driver, pipe, enabled);
-    }
-  }
 };
 
-}
-
-void RGWGetBucketReplication_ObjStore_S3::send_response_data()
-{
-  if (op_ret)
-    set_req_state_err(s, op_ret);
-  dump_errno(s);
-  end_header(s, this, to_mime_type(s->format));
-  dump_start(s);
-
-  ReplicationConfiguration conf;
-
-  if (s->bucket->get_info().sync_policy) {
-    auto policy = s->bucket->get_info().sync_policy;
-
-    auto iter = policy->groups.find(enabled_group_id);
-    if (iter != policy->groups.end()) {
-      conf.from_sync_policy_group(driver, iter->second);
-    }
-    iter = policy->groups.find(disabled_group_id);
-    if (iter != policy->groups.end()) {
-      conf.from_sync_policy_group(driver, iter->second);
-    }
-  }
-
-  if (!op_ret) {
-  s->formatter->open_object_section_in_ns("ReplicationConfiguration", XMLNS_AWS_S3);
-  conf.dump_xml(s->formatter);
-  s->formatter->close_section();
-  rgw_flush_formatter_and_reset(s, s->formatter);
-  }
 }
 
 int RGWPutBucketReplication_ObjStore_S3::get_params(optional_yield y)
@@ -1727,7 +1405,8 @@ int RGWPutBucketReplication_ObjStore_S3::get_params(optional_yield y)
     return -ERR_MALFORMED_XML;
   }
 
-  r = conf.to_sync_policy_groups(s, driver, &sync_policy_groups);
+  r = conf.to_sync_policy_groups(
+    s, s->penv.site->get_zonegroup(), &sync_policy_groups);
   if (r < 0) {
     return r;
   }
@@ -1752,8 +1431,8 @@ void RGWPutBucketReplication_ObjStore_S3::send_response()
 
 void RGWDeleteBucketReplication_ObjStore_S3::update_sync_policy(rgw_sync_policy_info *policy)
 {
-  policy->groups.erase(enabled_group_id);
-  policy->groups.erase(disabled_group_id);
+  policy->groups.erase(ceph::salad::rgw::replication_enabled_group);
+  policy->groups.erase(ceph::salad::rgw::replication_disabled_group);
 }
 
 void RGWDeleteBucketReplication_ObjStore_S3::send_response()
@@ -1796,11 +1475,36 @@ int RGWListBuckets_ObjStore_S3::get_params(optional_yield y)
   return 0;
 }
 
-void RGWListBuckets_ObjStore_S3::send_response_begin(bool has_buckets)
+bool RGWListBuckets_ObjStore_S3::publishes_canonical_xml() const noexcept
 {
+  return native_owner_listing && RGWFormat::XML == s->format;
+}
+
+void RGWListBuckets_ObjStore_S3::send_response_begin(bool has_buckets)
+try
+ {
   if (op_ret)
     set_req_state_err(s, op_ret);
   dump_errno(s);
+
+  if (!op_ret && publishes_canonical_xml()) {
+    s->content_started = true;
+    end_header(s, this, to_mime_type(s->format), CHUNKED_TRANSFER_ENCODING);
+
+    canonical_xml.emplace(this, [](const void *context, const std::string_view fragment) {
+      auto *state = static_cast<const RGWListBuckets_ObjStore_S3 *>(context)->get_req_state();
+      if (const auto ret = dump_body(state, fragment.data(), std::size(fragment)); ret < 0) {
+        throw rgw::io::Exception(-ret, std::system_category());
+      }
+    }, 16 * 1024);
+
+    const auto owner_id = to_string(s->owner.id);
+    salad_s3::begin_list_buckets_xml(
+      *canonical_xml, owner_id, s->owner.display_name);
+    sent_data = true;
+    return;
+  }
+
   dump_start(s);
   // Explicitly use chunked transfer encoding so that we can stream the result
   // to the user without having to wait for the full length of it.
@@ -1808,34 +1512,61 @@ void RGWListBuckets_ObjStore_S3::send_response_begin(bool has_buckets)
 
   if (! op_ret) {
     list_all_buckets_start(s);
-    dump_owner(s, s->user->get_id(), s->user->get_display_name());
+    dump_owner(s, s->owner.id, s->owner.display_name);
     s->formatter->open_array_section("Buckets");
     sent_data = true;
   }
-}
+ }
+catch (const rgw::io::Exception& error)
+ {
+  op_ret = -error.code().value();
+ }
 
 void RGWListBuckets_ObjStore_S3::send_response_data(std::span<const RGWBucketEnt> buckets)
-{
-  if (!sent_data)
+try
+ {
+  if (!sent_data || op_ret < 0)
     return;
+
+  if (publishes_canonical_xml()) {
+    salad_s3::append_list_buckets_xml(*canonical_xml, buckets);
+    return;
+  }
 
   for (const auto& ent : buckets) {
     dump_bucket(s, ent);
   }
-  rgw_flush_formatter(s, s->formatter);
-}
+  op_ret = rgw_flush_formatter(s, s->formatter);
+ }
+catch (const rgw::io::Exception& error)
+ {
+  op_ret = -error.code().value();
+ }
 
 void RGWListBuckets_ObjStore_S3::send_response_end()
-{
-  if (sent_data) {
-    s->formatter->close_section(); // Buckets
-    if (!marker.empty()) {
-      s->formatter->dump_string("ContinuationToken", marker);
-    }
-    list_all_buckets_end(s);
-    rgw_flush_formatter_and_reset(s, s->formatter);
+try
+ {
+  if (!sent_data || op_ret < 0) {
+    return;
   }
-}
+
+  if (publishes_canonical_xml()) {
+    salad_s3::finish_list_buckets_xml(
+      *canonical_xml, marker);
+    return;
+  }
+
+  s->formatter->close_section(); // Buckets
+  if (!marker.empty()) {
+    s->formatter->dump_string("ContinuationToken", marker);
+  }
+  list_all_buckets_end(s);
+  op_ret = rgw_flush_formatter_and_reset(s, s->formatter);
+ }
+catch (const rgw::io::Exception& error)
+ {
+  op_ret = -error.code().value();
+ }
 
 int RGWGetUsage_ObjStore_S3::get_params(optional_yield y)
 {
@@ -2077,15 +1808,14 @@ return 0;
 static void dump_restore_status(req_state* s,
                                 const rgw_bucket_dir_entry_meta& meta)
 {
-  using RGWRestoreStatus = rgw::sal::RGWRestoreStatus;
-  auto status = static_cast<RGWRestoreStatus>(meta.restore_status);
+  auto status = static_cast<rgw::restore::RGWRestoreStatus>(meta.restore_status);
 
-  if (status != RGWRestoreStatus::RestoreAlreadyInProgress &&
-      status != RGWRestoreStatus::CloudRestored) {
+  if (status != rgw::restore::RGWRestoreStatus::RestoreAlreadyInProgress &&
+      status != rgw::restore::RGWRestoreStatus::CloudRestored) {
     return;
   }
 
-  bool in_progress = (status == RGWRestoreStatus::RestoreAlreadyInProgress);
+  bool in_progress = (status == rgw::restore::RGWRestoreStatus::RestoreAlreadyInProgress);
   s->formatter->open_object_section("RestoreStatus");
   s->formatter->dump_bool("IsRestoreInProgress", in_progress);
   if (!in_progress && meta.restore_expiry_date != ceph::real_time{}) {
@@ -2221,8 +1951,50 @@ void RGWListBucket_ObjStore_S3::send_common_response()
     }
   }
 
+void RGWListBucket_ObjStore_S3::send_salad_response(
+  const salad_s3::object_listing_response_options& options)
+{
+  dump_errno(s);
+  end_header(s, this, to_mime_type(s->format), CHUNKED_TRANSFER_ENCODING);
+  s->content_started = true;
+
+  try
+   {
+    salad_s3::write_object_listing_xml(
+      *salad_page, options, [this](const std::string_view fragment) {
+        if (const auto ret = dump_body(s, fragment.data(), std::size(fragment)); ret < 0) {
+          throw rgw::io::Exception(-ret, std::system_category());
+        }
+      });
+   }
+  catch (const rgw::io::Exception& error)
+   {
+    op_ret = -error.code().value();
+   }
+}
+
 void RGWListBucket_ObjStore_S3::send_response()
 {
+  if (salad_page) {
+    send_salad_response({
+      .prefix = prefix,
+      .delimiter = delimiter,
+      .marker = marker.name,
+      .version_marker = marker.instance,
+      .max = max,
+      .kind = list_versions
+                ? salad_s3::
+                    object_listing_response_kind::versions
+                : salad_s3::
+                    object_listing_response_kind::v1,
+      .url_encode = 0 == strcasecmp(encoding_type.c_str(), "url"),
+      .fetch_owner = true,
+      .fetch_restore_status = fetch_restore_status
+    });
+
+    return;
+  }
+
   if (op_ret < 0) {
     set_req_state_err(s, op_ret);
   }
@@ -2385,6 +2157,25 @@ void RGWListBucket_ObjStore_S3v2::send_versioned_response()
 
 void RGWListBucket_ObjStore_S3v2::send_response()
 {
+  if (salad_page) {
+    send_salad_response({
+      .prefix = prefix,
+      .delimiter = delimiter,
+      .continuation_token = continuation_token,
+      .start_after = startAfter,
+      .max = max,
+      .kind = salad_s3::
+                object_listing_response_kind::v2,
+      .url_encode = 0 == strcasecmp(encoding_type.c_str(), "url"),
+      .fetch_owner = fetchOwner,
+      .fetch_restore_status = fetch_restore_status,
+      .continuation_token_present = continuation_token_exist,
+      .start_after_present = start_after_exist
+    });
+
+    return;
+  }
+
   if (op_ret < 0) {
     set_req_state_err(s, op_ret);
   }
@@ -2452,256 +2243,6 @@ void RGWListBucket_ObjStore_S3v2::send_response()
 }
 
 
-void RGWGetBucketLocation_ObjStore_S3::send_response()
-{
-  dump_errno(s);
-  dump_header(s, "x-rgw-bucket-placement-target", 
-    s->bucket->get_info().placement_rule.name);
-  end_header(s, this, to_mime_type(s->format));
-  dump_start(s);
-
-  std::unique_ptr<rgw::sal::ZoneGroup> zonegroup;
-  string api_name;
-
-  int ret = driver->get_zonegroup(s->bucket->get_info().zonegroup, &zonegroup);
-  if (ret >= 0) {
-    api_name = zonegroup->get_api_name();
-  } else  {
-    if (s->bucket->get_info().zonegroup != "default") {
-      api_name = s->bucket->get_info().zonegroup;
-    }
-  }
-
-  s->formatter->dump_format_ns("LocationConstraint", XMLNS_AWS_S3,
-			       "%s", api_name.c_str());
-  rgw_flush_formatter_and_reset(s, s->formatter);
-}
-
-void RGWGetBucketVersioning_ObjStore_S3::send_response()
-{
-  if (op_ret)
-    set_req_state_err(s, op_ret);
-  dump_errno(s);
-  end_header(s, this, to_mime_type(s->format));
-  dump_start(s);
-
-  s->formatter->open_object_section_in_ns("VersioningConfiguration", XMLNS_AWS_S3);
-  if (versioned) {
-    const char *status = (versioning_enabled ? "Enabled" : "Suspended");
-    s->formatter->dump_string("Status", status);
-    const char *mfa_status = (mfa_enabled ? "Enabled" : "Disabled");
-    s->formatter->dump_string("MfaDelete", mfa_status);
-  }
-  s->formatter->close_section();
-  rgw_flush_formatter_and_reset(s, s->formatter);
-}
-
-struct ver_config_status {
-  int status{VersioningSuspended};
-
-  enum MFAStatus {
-    MFA_UNKNOWN,
-    MFA_DISABLED,
-    MFA_ENABLED,
-  } mfa_status{MFA_UNKNOWN};
-  int retcode{0};
-
-  void decode_xml(XMLObj *obj) {
-    string status_str;
-    string mfa_str;
-    RGWXMLDecoder::decode_xml("Status", status_str, obj);
-    if (status_str == "Enabled") {
-      status = VersioningEnabled;
-    } else if (status_str != "Suspended") {
-      status = VersioningStatusInvalid;
-    }
-
-
-    if (RGWXMLDecoder::decode_xml("MfaDelete", mfa_str, obj)) {
-      if (mfa_str == "Enabled") {
-        mfa_status = MFA_ENABLED;
-      } else if (mfa_str == "Disabled") {
-        mfa_status = MFA_DISABLED;
-      } else {
-        retcode = -EINVAL;
-      }
-    }
-  }
-};
-
-int RGWSetBucketVersioning_ObjStore_S3::get_params(optional_yield y)
-{
-  int r = 0;
-  bufferlist data;
-  std::tie(r, data) =
-    read_all_input(s, s->cct->_conf->rgw_max_put_param_size, false);
-  if (r < 0) {
-    return r;
-  }
-
-  RGWXMLDecoder::XMLParser parser;
-  if (!parser.init()) {
-    ldpp_dout(this, 0) << "ERROR: failed to initialize parser" << dendl;
-    return -EIO;
-  }
-
-  char* buf = data.c_str();
-  if (!parser.parse(buf, data.length(), 1)) {
-    ldpp_dout(this, 10) << "NOTICE: failed to parse data: " << buf << dendl;
-    r = -EINVAL;
-    return r;
-  }
-
-  ver_config_status status_conf;
-
-  if (!RGWXMLDecoder::decode_xml("VersioningConfiguration", status_conf, &parser)) {
-    ldpp_dout(this, 10) << "NOTICE: bad versioning config input" << dendl;
-    return -EINVAL;
-  }
-
-  if (!driver->is_meta_master()) {
-    /* only need to keep this data around if we're not meta master */
-    in_data.append(data);
-  }
-
-  versioning_status = status_conf.status;
-  if (versioning_status == VersioningStatusInvalid) {
-    r = -EINVAL;
-  }
-
-  if (status_conf.mfa_status != ver_config_status::MFA_UNKNOWN) {
-    mfa_set_status = true;
-    switch (status_conf.mfa_status) {
-      case ver_config_status::MFA_DISABLED:
-        mfa_status = false;
-        break;
-      case ver_config_status::MFA_ENABLED:
-        mfa_status = true;
-        break;
-      default:
-        ldpp_dout(this, 0) << "ERROR: RGWSetBucketVersioning_ObjStore_S3::get_params(optional_yield y): unexpected switch case mfa_status=" << status_conf.mfa_status << dendl;
-        r = -EIO;
-    }
-  } else if (status_conf.retcode < 0) {
-    r = status_conf.retcode;
-  }
-  return r;
-}
-
-void RGWSetBucketVersioning_ObjStore_S3::send_response()
-{
-  if (op_ret)
-    set_req_state_err(s, op_ret);
-  dump_errno(s);
-  end_header(s, this, to_mime_type(s->format));
-}
-
-int RGWSetBucketWebsite_ObjStore_S3::get_params(optional_yield y)
-{
-  const auto max_size = s->cct->_conf->rgw_max_put_param_size;
-
-  int r = 0;
-  bufferlist data;
-  std::tie(r, data) = read_all_input(s, max_size, false);
-
-  if (r < 0) {
-    return r;
-  }
-
-  in_data.append(data);
-
-  RGWXMLDecoder::XMLParser parser;
-  if (!parser.init()) {
-    ldpp_dout(this, 0) << "ERROR: failed to initialize parser" << dendl;
-    return -EIO;
-  }
-
-  char* buf = data.c_str();
-  if (!parser.parse(buf, data.length(), 1)) {
-    ldpp_dout(this, 5) << "failed to parse xml: " << buf << dendl;
-    return -EINVAL;
-  }
-
-  try {
-    RGWXMLDecoder::decode_xml("WebsiteConfiguration", website_conf, &parser, true);
-  } catch (RGWXMLDecoder::err& err) {
-    ldpp_dout(this, 5) << "unexpected xml: " << buf << dendl;
-    return -EINVAL;
-  }
-
-  if (website_conf.is_redirect_all && website_conf.redirect_all.hostname.empty()) {
-    s->err.message = "A host name must be provided to redirect all requests (e.g. \"example.com\").";
-    ldpp_dout(this, 5) << s->err.message << dendl;
-    return -EINVAL;
-  } else if (!website_conf.is_redirect_all && !website_conf.is_set_index_doc) {
-    s->err.message = "A value for IndexDocument Suffix must be provided if RedirectAllRequestsTo is empty";
-    ldpp_dout(this, 5) << s->err.message << dendl;
-    return -EINVAL;
-  } else if (!website_conf.is_redirect_all && website_conf.is_set_index_doc &&
-             website_conf.index_doc_suffix.empty()) {
-    s->err.message = "The IndexDocument Suffix is not well formed";
-    ldpp_dout(this, 5) << s->err.message << dendl;
-    return -EINVAL;
-  }
-
-#define WEBSITE_ROUTING_RULES_MAX_NUM      50
-  int max_num = s->cct->_conf->rgw_website_routing_rules_max_num;
-  if (max_num < 0) {
-    max_num = WEBSITE_ROUTING_RULES_MAX_NUM;
-  }
-  int routing_rules_num = website_conf.routing_rules.rules.size();
-  if (routing_rules_num > max_num) {
-    ldpp_dout(this, 4) << "An website routing config can have up to "
-                     << max_num
-                     << " rules, request website routing rules num: "
-                     << routing_rules_num << dendl;
-    s->err.message = std::to_string(routing_rules_num) +" routing rules provided, the number of routing rules in a website configuration is limited to "
-                     + std::to_string(max_num)
-                     + ".";
-    return -ERR_INVALID_WEBSITE_ROUTING_RULES_ERROR;
-  }
-
-  return 0;
-}
-
-void RGWSetBucketWebsite_ObjStore_S3::send_response()
-{
-  if (op_ret < 0)
-    set_req_state_err(s, op_ret);
-  dump_errno(s);
-  end_header(s, this, to_mime_type(s->format));
-}
-
-void RGWDeleteBucketWebsite_ObjStore_S3::send_response()
-{
-  if (op_ret == 0) {
-    op_ret = STATUS_NO_CONTENT;
-  }
-  set_req_state_err(s, op_ret);
-  dump_errno(s);
-  end_header(s, this, to_mime_type(s->format));
-}
-
-void RGWGetBucketWebsite_ObjStore_S3::send_response()
-{
-  if (op_ret)
-    set_req_state_err(s, op_ret);
-  dump_errno(s);
-  end_header(s, this, to_mime_type(s->format));
-  dump_start(s);
-
-  if (op_ret < 0) {
-    return;
-  }
-
-  RGWBucketWebsiteConf& conf = s->bucket->get_info().website_conf;
-
-  s->formatter->open_object_section_in_ns("WebsiteConfiguration", XMLNS_AWS_S3);
-  conf.dump_xml(s->formatter);
-  s->formatter->close_section(); // WebsiteConfiguration
-  rgw_flush_formatter_and_reset(s, s->formatter);
-}
-
 static void dump_bucket_metadata(req_state *s,
                                  RGWStorageStats& stats)
 {
@@ -2709,34 +2250,11 @@ static void dump_bucket_metadata(req_state *s,
   dump_header(s, "X-RGW-Bytes-Used", static_cast<long long>(stats.size));
 }
 
-int RGWStatBucket_ObjStore_S3::get_params(optional_yield y)
-{
-  report_stats = s->info.args.exists("read-stats");
-
-  return 0;
-}
-
 void RGWStatBucket_ObjStore_S3::send_response()
 {
   if (op_ret >= 0) {
-    if (report_stats) {
-      dump_bucket_metadata(s, stats);
-    }
-    // only bucket's owner is allowed to get the quota settings of the account
-    if (s->auth.identity->is_owner_of(s->bucket->get_owner())) {
-      const auto& user_info = s->user->get_info();
-      const auto& bucket_quota = s->bucket->get_info().quota; // bucket quota
-
-      dump_header(s, "X-RGW-Quota-Max-Buckets", static_cast<long long>(user_info.max_buckets));
-      if (user_info.quota.user_quota.enabled) {
-        dump_header(s, "X-RGW-Quota-User-Size", static_cast<long long>(user_info.quota.user_quota.max_size));
-        dump_header(s, "X-RGW-Quota-User-Objects", static_cast<long long>(user_info.quota.user_quota.max_objects));
-      }
-      if (bucket_quota.enabled) {
-        dump_header(s, "X-RGW-Quota-Bucket-Size", static_cast<long long>(bucket_quota.max_size));
-        dump_header(s, "X-RGW-Quota-Bucket-Objects", static_cast<long long>(bucket_quota.max_objects));
-      }
-    }
+    dump_bucket_metadata(s, stats);
+    ceph::salad::rgw::dump_bucket_quota_headers(*s, s->user->get_info());
   }
 
   set_req_state_err(s, op_ret);
@@ -2744,23 +2262,6 @@ void RGWStatBucket_ObjStore_S3::send_response()
 
   end_header(s, this);
   dump_start(s);
-}
-
-static int create_s3_policy(req_state *s, rgw::sal::Driver* driver,
-			    RGWAccessControlPolicy& policy,
-			    const ACLOwner& owner)
-{
-  if (s->has_acl_header) {
-    if (!s->canned_acl.empty())
-      return -ERR_INVALID_REQUEST;
-
-    return rgw::s3::create_policy_from_headers(s, s->yield, driver, owner,
-                                               *s->info.env, policy);
-  }
-
-  return rgw::s3::create_canned_acl(owner, s->bucket_owner,
-                                    s->bucket_object_ownership,
-                                    s->canned_acl, policy, s->err.message);
 }
 
 class RGWLocationConstraint : public XMLObj
@@ -2826,7 +2327,7 @@ int RGWCreateBucket_ObjStore_S3::get_params(optional_yield y)
     if (r) return r;
   }
 
-  r = create_s3_policy(s, driver, policy, s->owner);
+  r = salad_rgw::create_s3_acl(*s, driver, policy, s->owner);
   if (r < 0)
     return r;
 
@@ -2839,7 +2340,15 @@ int RGWCreateBucket_ObjStore_S3::get_params(optional_yield y)
   if ((op_ret < 0) && (op_ret != -ERR_LENGTH_REQUIRED))
     return op_ret;
 
-  if (!driver->is_meta_master()) {
+#ifdef WITH_RADOSGW_RADOS
+  const auto metadata_master = native_rados_create
+    ? s->penv.site->is_meta_master()
+    : driver->is_meta_master();
+#else
+  const auto metadata_master = driver->is_meta_master();
+#endif
+
+  if (!metadata_master) {
     in_data.append(data);
   }
 
@@ -3028,7 +2537,7 @@ int RGWPutObj_ObjStore_S3::get_params(optional_yield y)
     return ret;
   }
 
-  ret = create_s3_policy(s, driver, policy, s->owner);
+  ret = salad_rgw::create_s3_acl(*s, driver, policy, s->owner);
   if (ret < 0)
     return ret;
 
@@ -3079,7 +2588,8 @@ int RGWPutObj_ObjStore_S3::get_params(optional_yield y)
     }
     obj_legal_hold = new RGWObjectLegalHold(obj_legal_hold_str);
   }
-  if (!s->bucket->get_info().obj_lock_enabled() && (obj_retention || obj_legal_hold)) {
+  if (!s->get_bucket_info()->obj_lock_enabled() &&
+      (obj_retention || obj_legal_hold)) {
     ldpp_dout(this, 0) << "ERROR: object retention or legal hold can't be set if bucket object lock not configured" << dendl;
     ret = -ERR_INVALID_REQUEST;
     return ret;
@@ -3178,6 +2688,10 @@ void RGWPutObj_ObjStore_S3::send_response()
     } else {
       dump_errno(s);
       dump_header_if_nonempty(s, "x-amz-version-id", version_id);
+      if (s->resolved_source_object && source_bucket_info().versioned()) {
+        const std::string_view source_version = s->resolved_source_object->key.instance;
+        dump_header(s, "x-amz-copy-source-version-id", source_version.empty() ? "null" : source_version);
+      }
       dump_header_if_nonempty(s, "x-amz-expiration", expires);
       if (cksum && cksum->aws()) {
 	dump_header(s, "x-amz-checksum-type", "FULL_OBJECT");
@@ -3196,6 +2710,9 @@ void RGWPutObj_ObjStore_S3::send_response()
         s->formatter->dump_string("LastModified", buf);
       }
       s->formatter->dump_format("ETag", "\"%s\"", etag.c_str());
+      if (cksum && cksum->aws()) {
+        s->formatter->dump_string(cksum->element_name(), cksum->to_armor());
+      }
       s->formatter->close_section();
       rgw_flush_formatter_and_reset(s, s->formatter);
       return;
@@ -3233,7 +2750,9 @@ int RGWPutObj_ObjStore_S3::get_decrypt_filter(
     bufferlist* manifest_bl)
 {
   static constexpr bool copy_source = true;
-  rgw_crypt_src_identity src_identity{copy_source_bucket_info.bucket.marker, copy_source_bucket_name, copy_source_object_name};
+  rgw_crypt_src_identity src_identity{
+    source_bucket_info().bucket.marker, copy_source_bucket_name, copy_source_object_name
+  };
   // part_num=0 for copy source (full object read)
   return ::get_decrypt_filter(filter, cb, s, attrs, manifest_bl, nullptr, copy_source,
                               0, 0, &src_identity);
@@ -3245,19 +2764,29 @@ int RGWPutObj_ObjStore_S3::get_encrypt_filter(
 {
   int res = 0;
   if (!multipart_upload_id.empty()) {
-    std::unique_ptr<rgw::sal::MultipartUpload> upload =
-      s->bucket->get_multipart_upload(s->object->get_name(),
-				  multipart_upload_id);
-    std::unique_ptr<rgw::sal::Object> obj = upload->get_meta_obj();
-    obj->set_in_extra_data(true);
-    res = obj->get_obj_attrs(s->yield, this);
+    std::unique_ptr<rgw::sal::MultipartUpload> upload;
+    std::unique_ptr<rgw::sal::Object> obj;
+    rgw::sal::Attrs *upload_attrs = nullptr;
+#ifdef WITH_RADOSGW_RADOS
+    if (native_multipart_attrs) {
+      upload_attrs = &native_multipart_attrs->get();
+    } else
+#endif
+    {
+      upload = s->bucket->get_multipart_upload(
+        s->object->get_name(), multipart_upload_id);
+      obj = upload->get_meta_obj();
+      obj->set_in_extra_data(true);
+      res = obj->get_obj_attrs(s->yield, this);
+      upload_attrs = &obj->get_attrs();
+    }
     if (res == 0) {
       std::unique_ptr<BlockCrypt> block_crypt;
       /* We are adding to existing object.
        * We use crypto mode that configured as if we were decrypting. */
       static constexpr bool copy_source = false;
       // Pass part_number for AEAD IV derivation - ensures unique IVs across parts
-      res = rgw_s3_prepare_decrypt(s, s->yield, obj->get_attrs(),
+      res = rgw_s3_prepare_decrypt(s, s->yield, *upload_attrs,
                                    &block_crypt, &crypt_http_responses, copy_source,
                                    multipart_part_num);
       if (res == 0 && block_crypt != nullptr) {
@@ -3267,8 +2796,8 @@ int RGWPutObj_ObjStore_S3::get_encrypt_filter(
          * the backend can't persist per-part salts rather than silently falling
          * back to a deterministic part key.
          */
-        if (is_aead_mode(get_str_attribute(obj->get_attrs(), RGW_ATTR_CRYPT_MODE))) {
-          if (!upload->supports_crypt_part_salts()) {
+        if (is_aead_mode(get_str_attribute(*upload_attrs, RGW_ATTR_CRYPT_MODE))) {
+          if (upload && !upload->supports_crypt_part_salts()) {
             ldpp_dout(this, 0) << "ERROR: AEAD multipart upload requires a supported backend" << dendl;
             return -ERR_NOT_IMPLEMENTED;
           }
@@ -3297,24 +2826,9 @@ int RGWPutObj_ObjStore_S3::get_encrypt_filter(
   return res;
 }
 
-void RGWPostObj_ObjStore_S3::rebuild_key(rgw::sal::Object* obj)
-{
-  string key = obj->get_name();
-  static string var = "${filename}";
-  int pos = key.find(var);
-  if (pos < 0)
-    return;
-
-  string new_key = key.substr(0, pos);
-  new_key.append(filename);
-  new_key.append(key.substr(pos + var.size()));
-
-  obj->set_key(new_key);
-}
-
 std::string RGWPostObj_ObjStore_S3::get_current_filename() const
 {
-  return s->object->get_name();
+  return s->object_key.name;
 }
 
 std::string RGWPostObj_ObjStore_S3::get_current_content_type() const
@@ -3406,9 +2920,10 @@ int RGWPostObj_ObjStore_S3::get_params(optional_yield y)
     return r;
   }
 
-  ldpp_dout(this, 20) << "adding bucket to policy env: " << s->bucket->get_name()
+  const auto& bucket_name = s->get_bucket_info()->bucket.name;
+  ldpp_dout(this, 20) << "adding bucket to policy env: " << bucket_name
 		      << dendl;
-  env.add_var("bucket", s->bucket->get_name());
+  env.add_var("bucket", bucket_name);
 
   string object_str;
   if (!part_str(parts, "key", &object_str)) {
@@ -3416,17 +2931,22 @@ int RGWPostObj_ObjStore_S3::get_params(optional_yield y)
     return -EINVAL;
   }
 
-  s->object_key = object_str;
-  s->object = s->bucket->get_object(s->object_key);
+  const std::string_view variable = "${filename}";
+  if (const auto pos = object_str.find(variable); std::string::npos != pos) {
+    object_str.replace(pos, variable.size(), filename);
+  }
+  s->object_key = rgw_obj_key {};
+  s->object_key.name = std::move(object_str);
+  if (s->bucket) {
+    s->object = s->bucket->get_object(s->object_key);
+  }
 
-  rebuild_key(s->object.get());
-
-  if (rgw::sal::Object::empty(s->object.get())) {
+  if (s->object_key.empty()) {
     err_msg = "Empty object name";
     return -EINVAL;
   }
 
-  env.add_var("key", s->object->get_name());
+  env.add_var("key", s->object_key.name);
 
   part_str(parts, "Content-Type", &content_type);
 
@@ -3531,7 +3051,8 @@ int RGWPostObj_ObjStore_S3::get_tags()
     bufferlist tags_bl;
     obj_tags.encode(tags_bl);
     ldpp_dout(this, 20) << "Read " << obj_tags.count() << "tags" << dendl;
-    attrs[RGW_ATTR_TAGS] = tags_bl;
+    attrs[RGW_ATTR_TAGS] = std::move(tags_bl);
+    s->tagset = std::move(obj_tags);
   }
 
 
@@ -3660,7 +3181,7 @@ int RGWPostObj_ObjStore_S3::get_policy(optional_yield y)
     ldpp_dout(this, 0) << "No attached policy found!" << dendl;
   }
 
-  string canned_acl;
+  auto& canned_acl = s->canned_acl;
   part_str(parts, "acl", &canned_acl);
 
   ldpp_dout(this, 20) << "canned_acl=" << canned_acl << dendl;
@@ -3743,7 +3264,7 @@ void RGWPostObj_ObjStore_S3::send_response()
 
     url_encode(s->bucket_tenant, tenant); /* surely overkill, but cheap */
     url_encode(s->bucket_name, bucket);
-    url_encode(s->object->get_name(), key);
+    url_encode(s->object_key.name, key);
     url_encode(etag_str, etag_url);
 
     if (!s->bucket_tenant.empty()) {
@@ -3812,16 +3333,16 @@ done:
                                 base_uri.c_str(),
                                 url_encode(s->bucket_tenant).c_str(),
                                 url_encode(s->bucket_name).c_str(),
-                                url_encode(s->object->get_name()).c_str());
+                                url_encode(s->object_key.name).c_str());
       s->formatter->dump_string("Tenant", s->bucket_tenant);
     } else {
       s->formatter->dump_format("Location", "%s/%s/%s",
                                 base_uri.c_str(),
                                 url_encode(s->bucket_name).c_str(),
-                                url_encode(s->object->get_name()).c_str());
+                                url_encode(s->object_key.name).c_str());
     }
     s->formatter->dump_string("Bucket", s->bucket_name);
-    s->formatter->dump_string("Key", s->object->get_name());
+    s->formatter->dump_string("Key", s->object_key.name);
     s->formatter->dump_format("ETag", "\"%s\"", etag.c_str());
     s->formatter->close_section();
   }
@@ -3829,6 +3350,11 @@ done:
   set_req_state_err(s, op_ret);
   dump_errno(s);
   if (op_ret >= 0) {
+    if (s->get_bucket_info()->versioned()) {
+      const std::string_view version = s->resolved_object
+        ? s->resolved_object->key.instance : s->object->get_instance();
+      dump_header(s, "x-amz-version-id", version.empty() ? "null" : version);
+    }
     dump_content_length(s, s->formatter->get_len());
   }
   if (op_ret == STATUS_NO_CONTENT) {
@@ -3868,10 +3394,9 @@ struct RestoreObjectRequest {
 
 int RGWRestoreObj_ObjStore_S3::get_params(optional_yield y)
 { 
-  std::string expected_bucket_owner;
-
-  if (s->info.env->get("x-amz-expected-bucket-owner") != nullptr) {
-    expected_bucket_owner = s->info.env->get("x-amz-expected-bucket-owner");
+  if (const auto expected = s->info.env->get_optional("HTTP_X_AMZ_EXPECTED_BUCKET_OWNER");
+      expected && *expected != to_string(s->bucket_owner.id)) {
+    return -EACCES;
   }
 
   const auto max_size = s->cct->_conf->rgw_max_put_param_size;
@@ -3908,6 +3433,12 @@ int RGWRestoreObj_ObjStore_S3::get_params(optional_yield y)
       s->err.message = "Days must be a positive integer";
       return -EINVAL;
     }
+    if (!rgw::restore::restore_expiration(
+          ceph::real_clock::now(), static_cast<uint64_t>(*request.days),
+          s->cct->_conf->rgw_restore_debug_interval)) {
+      s->err.message = "Days exceeds the supported restore expiration range";
+      return -EINVAL;
+    }
     expiry_days = request.days.value();
     ldpp_dout(this, 10) << "expiry_days=" << expiry_days << dendl;
   } else {
@@ -3920,50 +3451,29 @@ int RGWRestoreObj_ObjStore_S3::get_params(optional_yield y)
 
 void RGWRestoreObj_ObjStore_S3::send_response()
 {
-  if (restore_ret < 0) {
-    set_req_state_err(s, restore_ret);
+  if (op_ret < 0) {
+    set_req_state_err(s, op_ret);
     dump_errno(s);
     end_header(s, this);
     dump_start(s);
     return;
   }
 
-  if (restore_ret == 0) {
+  if (op_ret == 0) {
     s->err.http_ret = 202; // OK
  } else {
-    rgw::sal::RGWRestoreStatus st = static_cast<rgw::sal::RGWRestoreStatus>(restore_ret);
+    const auto st = static_cast<rgw::restore::RGWRestoreStatus>(op_ret);
 
-    if (st == rgw::sal::RGWRestoreStatus::RestoreAlreadyInProgress) {
-      restore_ret = -ERR_RESTORE_ALREADY_IN_PROGRESS;
-      set_req_state_err(s, restore_ret);
+    if (st == rgw::restore::RGWRestoreStatus::RestoreAlreadyInProgress) {
+      op_ret = -ERR_RESTORE_ALREADY_IN_PROGRESS;
+      set_req_state_err(s, op_ret);
       dump_header(s, "x-amz-restore", "ongoing-request=\"true\"");
-    } else if (st == rgw::sal::RGWRestoreStatus::CloudRestored) {
-      rgw::sal::Attrs attrs;
-      ceph::real_time expiration_date;
-      rgw::sal::RGWRestoreType rt = rgw::sal::RGWRestoreType::None;
-      attrs = s->object->get_attrs();
-      auto expire_iter = attrs.find(RGW_ATTR_RESTORE_EXPIRY_DATE);
-      auto type_iter = attrs.find(RGW_ATTR_RESTORE_TYPE);
-
-      if (expire_iter != attrs.end()) {
-        bufferlist bl = expire_iter->second;
-        auto iter = bl.cbegin();
-        decode(expiration_date, iter);
-      }
-
-      if (type_iter != attrs.end()) {
-        bufferlist bl = type_iter->second;
-        auto iter = bl.cbegin();
-        decode(rt, iter);
-      }
-
-      if (rt == rgw::sal::RGWRestoreType::Temporary) {
-        s->err.http_ret = 200; // OK
-        dump_header(s, "x-amz-restore", "ongoing-request=\"false\", expiry-date=\""+ dump_time_to_str(expiration_date) +"\"");
-      } else {
-        s->err.http_ret = 200;
-        dump_header(s, "x-amz-restore", "ongoing-request=\"false\"");
-      }
+    } else if (st == rgw::restore::RGWRestoreStatus::CloudRestored) {
+      s->err.http_ret = 200;
+      dump_header(s, "x-amz-restore", restore_expiration
+        ? "ongoing-request=\"false\", expiry-date=\"" + dump_time_to_str(*restore_expiration) + "\""
+        : "ongoing-request=\"false\"");
+      op_ret = 0;
     }
   } 
 
@@ -4044,7 +3554,7 @@ void RGWDeleteObj_ObjStore_S3::send_response()
 int RGWCopyObj_ObjStore_S3::init_dest_policy()
 {
   /* build a policy for the target object */
-  return create_s3_policy(s, driver, dest_policy, s->owner);
+  return salad_rgw::create_s3_acl(*s, driver, dest_policy, s->owner);
 }
 
 int RGWCopyObj_ObjStore_S3::get_params(optional_yield y)
@@ -4139,9 +3649,9 @@ int RGWCopyObj_ObjStore_S3::get_params(optional_yield y)
   }
 
   if (source_zone.empty() &&
-      (s->bucket->get_tenant() == s->src_tenant_name) &&
-      (s->bucket->get_name() == s->src_bucket_name) &&
-      (s->object->get_name() == s->src_object->get_name()) &&
+      (s->get_bucket_info()->bucket.tenant == s->src_tenant_name) &&
+      (s->get_bucket_info()->bucket.name == s->src_bucket_name) &&
+      (s->object_key.name == s->src_object_key.name) &&
       s->src_object_key.instance.empty() &&
       (attrs_mod != rgw::sal::ATTRSMOD_REPLACE)) {
     need_to_check_storage_class = true;
@@ -4172,6 +3682,14 @@ void RGWCopyObj_ObjStore_S3::send_partial_response(off_t ofs)
 
     for (auto &it : crypt_http_responses)
       dump_header(s, it.first, it.second);
+
+    if (op_ret == 0) {
+      dump_header_if_nonempty(s, "x-amz-version-id", version_id);
+      if (s->resolved_source_object && source_bucket_info().versioned()) {
+        const std::string_view source_version = s->resolved_source_object->key.instance;
+        dump_header(s, "x-amz-copy-source-version-id", source_version.empty() ? "null" : source_version);
+      }
+    }
 
     // Explicitly use chunked transfer encoding so that we can stream the result
     // to the user without having to wait for the full length of it.
@@ -4205,64 +3723,10 @@ void RGWCopyObj_ObjStore_S3::send_response()
   }
 }
 
-void RGWGetACLs_ObjStore_S3::send_response()
-{
-  if (op_ret)
-    set_req_state_err(s, op_ret);
-  dump_errno(s);
-  end_header(s, this, to_mime_type(s->format));
-  dump_start(s);
-  rgw_flush_formatter(s, s->formatter);
-  dump_body(s, acls);
-}
-
-int RGWPutACLs_ObjStore_S3::get_params(optional_yield y)
-{
-  int ret =  RGWPutACLs_ObjStore::get_params(y);
-  if (ret >= 0) {
-    const int ret_auth = do_aws4_auth_completion();
-    if (ret_auth < 0) {
-      return ret_auth;
-    }
-  } else {
-    /* a request body is not required an S3 PutACLs request--n.b.,
-     * s->length is non-null iff a content length was parsed (the
-     * ACP or canned ACL could be in any of 3 headers, don't worry
-     * about that here) */
-    if ((ret == -ERR_LENGTH_REQUIRED) &&
-	!!(s->length)) {
-      return 0;
-    }
-  }
-  return ret;
-}
-
-int RGWPutACLs_ObjStore_S3::get_policy_from_state(const ACLOwner& owner,
-                                                  RGWAccessControlPolicy& policy)
-{
-  // bucket-* canned acls do not apply to bucket
-  if (rgw::sal::Object::empty(s->object.get())) {
-    if (s->canned_acl.find("bucket") != string::npos)
-      s->canned_acl.clear();
-  }
-
-  return create_s3_policy(s, driver, policy, owner);
-}
-
-void RGWPutACLs_ObjStore_S3::send_response()
-{
-  if (op_ret)
-    set_req_state_err(s, op_ret);
-  dump_errno(s);
-  end_header(s, this, to_mime_type(s->format));
-  dump_start(s);
-}
-
 int RGWGetObjAttrs_ObjStore_S3::get_params(optional_yield y)
 {
   string err;
   auto& env = s->info.env;
-  version_id = s->info.args.get("versionId");
 
   auto hdr = env->get_optional("HTTP_X_AMZ_EXPECTED_BUCKET_OWNER");
   if (hdr) {
@@ -4323,8 +3787,6 @@ void RGWGetObjAttrs_ObjStore_S3::send_response()
   dump_errno(s);
 
   if (op_ret == 0) {
-    version_id = s->object->get_instance();
-
     // x-amz-delete-marker: DeleteMarker // not sure we can plausibly do this?
     dump_last_modified(s, lastmod);
     dump_header_if_nonempty(s, "x-amz-version-id", version_id);
@@ -4378,15 +3840,6 @@ void RGWGetObjAttrs_ObjStore_S3::send_response()
 
     if (requested_attributes & as_flag(ReqAttributes::ObjectParts)) {
       if (multipart_parts_count && multipart_parts_count > 0) {
-
-	/* XXX the following was needed to see a manifest at list_parts()! */
-	op_ret = s->object->load_obj_state(s, s->yield);
-	if (op_ret < 0) {
-	  ldpp_dout_fmt(this, 0,
-			"ERROR: {} load_obj_state() failed ret={}", __func__,
-			op_ret);
-	}
-
 	ldpp_dout_fmt(this, 16,
 		      "{} attr flags={} parts_count={}",
 		      __func__, requested_attributes, *multipart_parts_count);
@@ -4394,12 +3847,41 @@ void RGWGetObjAttrs_ObjStore_S3::send_response()
         s->formatter->open_object_section("ObjectParts");
 
 	bool truncated = false;
-	int next_marker;
+	int next_marker = marker.value_or(0);
 
-	using namespace rgw::sal;
+#ifdef WITH_RADOSGW_RADOS
+	if (salad_object_parts) {
+	  truncated = salad_object_parts->truncated;
+	  next_marker = static_cast<int>(salad_object_parts->next_marker);
 
-	int ret =
-	  s->object->list_parts(
+	  for (const auto& part : salad_object_parts->parts) {
+	    s->formatter->open_object_section("Part");
+	    s->formatter->dump_int("PartNumber", part.number);
+	    s->formatter->dump_unsigned("Size", part.size);
+
+	    if (part.checksum) {
+	      s->formatter->dump_string(
+		part.checksum->element, part.checksum->value);
+	    }
+
+	    s->formatter->close_section(); /* Part */
+	  }
+	}
+
+	if (!salad_object_parts)
+#endif
+	{
+	  /* XXX the following was needed to see a manifest at list_parts()! */
+	  op_ret = s->object->load_obj_state(s, s->yield);
+	  if (op_ret < 0) {
+	    ldpp_dout_fmt(this, 0,
+			  "ERROR: {} load_obj_state() failed ret={}",
+			  __func__, op_ret);
+	  }
+
+	  using namespace rgw::sal;
+
+	  const auto ret = s->object->list_parts(
             this, s->cct,
 	    max_parts ? *max_parts : 1000,
 	    marker ? *marker : 0,
@@ -4416,10 +3898,11 @@ void RGWGetObjAttrs_ObjStore_S3::send_response()
 	      return 0;
 	    }, s->yield);
 
-	if (ret < 0) {
-	  ldpp_dout_fmt(this, 0,
-			"ERROR: {} list-parts failed for {}",
-			__func__, s->object->get_name());
+	  if (ret < 0) {
+	    ldpp_dout_fmt(this, 0,
+			  "ERROR: {} list-parts failed for {}",
+			  __func__, s->object->get_name());
+	  }
 	}
 	/* AWS docs disagree on the name of this element */
 	s->formatter->dump_int("PartsCount", *multipart_parts_count);
@@ -4645,113 +4128,6 @@ void RGWOptionsCORS_ObjStore_S3::send_response()
   end_header(s, NULL);
 }
 
-void RGWPutBucketEncryption_ObjStore_S3::send_response()
-{
-  if (op_ret) {
-    set_req_state_err(s, op_ret);
-  }
-  dump_errno(s);
-  end_header(s, this);
-}
-
-void RGWGetBucketEncryption_ObjStore_S3::send_response()
-{
-  if (op_ret) {
-    if (op_ret == -ENOENT)
-      set_req_state_err(s, ERR_NO_SUCH_BUCKET_ENCRYPTION_CONFIGURATION);
-    else
-      set_req_state_err(s, op_ret);
-  }
-
-  dump_errno(s);
-  end_header(s, this, to_mime_type(s->format));
-  dump_start(s);
-
-  if (!op_ret) {
-    encode_xml("ServerSideEncryptionConfiguration", XMLNS_AWS_S3,
-      bucket_encryption_conf, s->formatter);
-    rgw_flush_formatter_and_reset(s, s->formatter);
-  }
-}
-
-void RGWDeleteBucketEncryption_ObjStore_S3::send_response()
-{
-  if (op_ret == 0) {
-    op_ret = STATUS_NO_CONTENT;
-  }
-
-  set_req_state_err(s, op_ret);
-  dump_errno(s);
-  end_header(s,this);
-}
-
-int RGWPutBucketOwnershipControls_ObjStore_S3::get_params(optional_yield y)
-{
-  const auto max_size = s->cct->_conf->rgw_max_put_param_size;
-  int ret = 0;
-  std::tie(ret, data) = read_all_input(s, max_size, false);
-  if (ret < 0) {
-    return ret;
-  }
-
-  RGWXMLParser parser;
-  if (!parser.init()) {
-    return -EINVAL;
-  }
-  if (!parser.parse(data.c_str(), data.length(), 1)) {
-    ldpp_dout(this, 5) << "ERROR: malformed XML" << dendl;
-    return -ERR_MALFORMED_XML;
-  }
-  XMLObj* o = parser.find_first("OwnershipControls");
-  if (!o) {
-    s->err.message = "Missing required element OwnershipControls";
-    return -ERR_MALFORMED_XML;
-  }
-  if (!ownership.decode_xml(o, s->err.message)) {
-    return -ERR_MALFORMED_XML;
-  }
-  return 0;
-}
-
-void RGWPutBucketOwnershipControls_ObjStore_S3::send_response()
-{
-  if (op_ret) {
-    set_req_state_err(s, op_ret);
-  }
-  dump_errno(s);
-  end_header(s, this);
-}
-
-void RGWGetBucketOwnershipControls_ObjStore_S3::send_response()
-{
-  if (op_ret) {
-    if (op_ret == -ENOENT)
-      set_req_state_err(s, -ERR_NO_SUCH_OWNERSHIP_CONTROLS);
-    else
-      set_req_state_err(s, op_ret);
-  }
-
-  dump_errno(s);
-  end_header(s, this, to_mime_type(s->format));
-  dump_start(s);
-
-  if (!op_ret) {
-    encode_xml("OwnershipControls", XMLNS_AWS_S3, ownership, s->formatter);
-    rgw_flush_formatter_and_reset(s, s->formatter);
-  }
-}
-
-void RGWDeleteBucketOwnershipControls_ObjStore_S3::send_response()
-{
-  if (op_ret == 0) {
-    op_ret = STATUS_NO_CONTENT;
-  }
-
-  set_req_state_err(s, op_ret);
-  dump_errno(s);
-  end_header(s, this);
-}
-
 void RGWGetRequestPayment_ObjStore_S3::send_response()
 {
   dump_errno(s);
@@ -4844,7 +4220,7 @@ int RGWInitMultipart_ObjStore_S3::get_params(optional_yield y)
     return ret;
   }
 
-  ret = create_s3_policy(s, driver, policy, s->owner);
+  ret = salad_rgw::create_s3_acl(*s, driver, policy, s->owner);
   if (ret < 0)
     return ret;
 
@@ -4886,7 +4262,7 @@ int RGWInitMultipart_ObjStore_S3::get_params(optional_yield y)
     }
     obj_legal_hold = RGWObjectLegalHold(obj_legal_hold_str);
   }
-  if (!s->bucket->get_info().obj_lock_enabled() && (obj_retention || obj_legal_hold)) {
+  if (!s->get_bucket_info()->obj_lock_enabled() && (obj_retention || obj_legal_hold)) {
     ldpp_dout(this, 0) << "ERROR: object retention or legal hold can't be set if bucket object lock not configured" << dendl;
     return -ERR_INVALID_REQUEST;
   }
@@ -4934,7 +4310,7 @@ void RGWInitMultipart_ObjStore_S3::send_response()
     if (!s->bucket_tenant.empty())
       s->formatter->dump_string("Tenant", s->bucket_tenant);
     s->formatter->dump_string("Bucket", s->bucket_name);
-    s->formatter->dump_string("Key", s->object->get_name());
+    s->formatter->dump_string("Key", s->object_key.name);
     s->formatter->dump_string("UploadId", upload_id);
     s->formatter->close_section();
     rgw_flush_formatter_and_reset(s, s->formatter);
@@ -5006,18 +4382,18 @@ void RGWCompleteMultipart_ObjStore_S3::send_response()
 	  base_uri.c_str(),
 	  s->bucket_tenant.c_str(),
 	  s->bucket_name.c_str(),
-	  s->object->get_name().c_str()
+	  s->object_key.name.c_str()
           );
       s->formatter->dump_string("Tenant", s->bucket_tenant);
     } else {
       s->formatter->dump_format("Location", "%s/%s/%s",
 	  base_uri.c_str(),
 	  s->bucket_name.c_str(),
-	  s->object->get_name().c_str()
+	  s->object_key.name.c_str()
           );
     }
     s->formatter->dump_string("Bucket", s->bucket_name);
-    s->formatter->dump_string("Key", s->object->get_name());
+    s->formatter->dump_string("Key", s->object_key.name);
     s->formatter->dump_format("ETag", "\"%s\"", etag.c_str());
     if (armored_cksum) [[likely]] {
       auto cksum_type
@@ -5041,127 +4417,6 @@ void RGWAbortMultipart_ObjStore_S3::send_response()
   end_header(s, this);
 }
 
-void RGWListMultipart_ObjStore_S3::send_response()
-{
-  if (op_ret)
-    set_req_state_err(s, op_ret);
-  dump_errno(s);
-  // Explicitly use chunked transfer encoding so that we can stream the result
-  // to the user without having to wait for the full length of it.
-  end_header(s, this, to_mime_type(s->format), CHUNKED_TRANSFER_ENCODING);
-
-  if (op_ret == 0) {
-    dump_start(s);
-    s->formatter->open_object_section_in_ns("ListPartsResult", XMLNS_AWS_S3);
-    map<uint32_t, std::unique_ptr<rgw::sal::MultipartPart>>::iterator iter;
-    map<uint32_t, std::unique_ptr<rgw::sal::MultipartPart>>::reverse_iterator test_iter;
-    int cur_max = 0;
-
-    iter = upload->get_parts().begin();
-    test_iter = upload->get_parts().rbegin();
-    if (test_iter != upload->get_parts().rend()) {
-      cur_max = test_iter->first;
-    }
-    if (!s->bucket_tenant.empty())
-      s->formatter->dump_string("Tenant", s->bucket_tenant);
-    s->formatter->dump_string("Bucket", s->bucket_name);
-    s->formatter->dump_string("Key", s->object->get_name());
-    s->formatter->dump_string("UploadId", upload_id);
-    s->formatter->dump_string("StorageClass", placement->get_storage_class());
-    s->formatter->dump_int("PartNumberMarker", marker);
-    s->formatter->dump_int("NextPartNumberMarker", cur_max);
-    s->formatter->dump_int("MaxParts", max_parts);
-    s->formatter->dump_string("IsTruncated", (truncated ? "true" : "false"));
-
-    ACLOwner& owner = policy.get_owner();
-    dump_owner(s, owner.id, owner.display_name);
-
-    /* TODO: missing initiator:
-       Container element that identifies who initiated the multipart upload. If the initiator is an AWS account, this element provides the same information as the Owner element. If the initiator is an IAM User, this element provides the user ARN and display name, see https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListParts.html */
-
-    if (cksum && cksum->aws()) {
-      s->formatter->dump_string("ChecksumAlgorithm", cksum->uc_type_string());
-    }
-
-    for (; iter != upload->get_parts().end(); ++iter) {
-      rgw::sal::MultipartPart* part = iter->second.get();
-      s->formatter->open_object_section("Part");
-
-      dump_time_exact_seconds(s, "LastModified", part->get_mtime());
-
-      s->formatter->dump_unsigned("PartNumber", part->get_num());
-      s->formatter->dump_format("ETag", "\"%s\"", part->get_etag().c_str());
-      s->formatter->dump_unsigned("Size", part->get_size());
-      auto& part_cksum = part->get_cksum();
-      if (part_cksum && part_cksum->aws()) {
-	s->formatter->dump_string(part_cksum->element_name(),
-				  part_cksum->to_armor());
-      }
-      s->formatter->close_section();
-    }
-    s->formatter->close_section();
-    rgw_flush_formatter_and_reset(s, s->formatter);
-  }
-}
-
-void RGWListBucketMultiparts_ObjStore_S3::send_response()
-{
-  if (op_ret < 0)
-    set_req_state_err(s, op_ret);
-  dump_errno(s);
-
-  // Explicitly use chunked transfer encoding so that we can stream the result
-  // to the user without having to wait for the full length of it.
-  end_header(s, this, to_mime_type(s->format), CHUNKED_TRANSFER_ENCODING);
-  dump_start(s);
-  if (op_ret < 0)
-    return;
-
-  s->formatter->open_object_section_in_ns("ListMultipartUploadsResult", XMLNS_AWS_S3);
-  if (!s->bucket_tenant.empty())
-    s->formatter->dump_string("Tenant", s->bucket_tenant);
-  s->formatter->dump_string("Bucket", s->bucket_name);
-  if (!prefix.empty())
-    s->formatter->dump_string("Prefix", prefix);
-  if (!marker_key.empty())
-    s->formatter->dump_string("KeyMarker", marker_key);
-  if (!marker_upload_id.empty())
-    s->formatter->dump_string("UploadIdMarker", marker_upload_id);
-  if (!next_marker_key.empty())
-    s->formatter->dump_string("NextKeyMarker", next_marker_key);
-  if (!next_marker_upload_id.empty())
-    s->formatter->dump_string("NextUploadIdMarker", next_marker_upload_id);
-  s->formatter->dump_int("MaxUploads", max_uploads);
-  if (!delimiter.empty())
-    s->formatter->dump_string("Delimiter", delimiter);
-  s->formatter->dump_string("IsTruncated", (is_truncated ? "true" : "false"));
-
-  if (op_ret >= 0) {
-    vector<std::unique_ptr<rgw::sal::MultipartUpload>>::iterator iter;
-    for (iter = uploads.begin(); iter != uploads.end(); ++iter) {
-      rgw::sal::MultipartUpload* upload = iter->get();
-      s->formatter->open_array_section("Upload");
-      dump_urlsafe(s, encode_url, "Key", upload->get_key(), false);
-      s->formatter->dump_string("UploadId", upload->get_upload_id());
-      const ACLOwner& owner = upload->get_owner();
-      dump_owner(s, owner.id, owner.display_name, "Initiator");
-      dump_owner(s, owner.id, owner.display_name); // Owner
-      s->formatter->dump_string("StorageClass", "STANDARD");
-      dump_time(s, "Initiated", upload->get_mtime());
-      s->formatter->close_section();
-    }
-    if (!common_prefixes.empty()) {
-      s->formatter->open_array_section("CommonPrefixes");
-      for (const auto& kv : common_prefixes) {
-        dump_urlsafe(s, encode_url, "Prefix", kv.first, false);
-      }
-      s->formatter->close_section();
-    }
-  }
-  s->formatter->close_section();
-  rgw_flush_formatter_and_reset(s, s->formatter);
-}
-
 int RGWDeleteMultiObj_ObjStore_S3::get_params(optional_yield y)
 {
   int ret = RGWDeleteMultiObj_ObjStore::get_params(y);
@@ -5175,7 +4430,14 @@ int RGWDeleteMultiObj_ObjStore_S3::get_params(optional_yield y)
     bypass_governance_mode = boost::algorithm::iequals(bypass_gov_decoded, "true");
   }
 
-  return do_aws4_auth_completion();
+  if (const auto status = do_aws4_auth_completion(); status < 0) {
+    return status;
+  }
+  if (const auto supplied = s->info.env->get("HTTP_CONTENT_MD5")) {
+    return ceph::salad::domain::rgw::verify_content_md5(data, supplied);
+  }
+
+  return 0;
 }
 
 void RGWDeleteMultiObj_ObjStore_S3::send_status()
@@ -5388,136 +4650,6 @@ void RGWDelBucketMetaSearch_ObjStore_S3::send_response()
   end_header(s, this);
 }
 
-void RGWPutBucketObjectLock_ObjStore_S3::send_response()
-{
-  if (op_ret) {
-    set_req_state_err(s, op_ret);
-  }
-  dump_errno(s);
-  end_header(s, this);
-}
-
-void RGWGetBucketObjectLock_ObjStore_S3::send_response()
-{
-  if (op_ret) {
-    set_req_state_err(s, op_ret);
-  }
-  dump_errno(s);
-  end_header(s, this, to_mime_type(s->format));
-  dump_start(s);
-
-  if (op_ret) {
-    return;
-  }
-  encode_xml("ObjectLockConfiguration", s->bucket->get_info().obj_lock, s->formatter);
-  rgw_flush_formatter_and_reset(s, s->formatter);
-}
-
-
-int RGWPutObjRetention_ObjStore_S3::get_params(optional_yield y)
-{
-  const char *bypass_gov_header = s->info.env->get("HTTP_X_AMZ_BYPASS_GOVERNANCE_RETENTION");
-  if (bypass_gov_header) {
-    std::string bypass_gov_decoded = url_decode(bypass_gov_header);
-    bypass_governance_mode = boost::algorithm::iequals(bypass_gov_decoded, "true");
-  }
-
-  const auto max_size = s->cct->_conf->rgw_max_put_param_size;
-  std::tie(op_ret, data) = read_all_input(s, max_size, false);
-  return op_ret;
-}
-
-void RGWPutObjRetention_ObjStore_S3::send_response()
-{
-  if (op_ret) {
-    set_req_state_err(s, op_ret);
-  }
-  dump_errno(s);
-  end_header(s, this);
-}
-
-void RGWGetObjRetention_ObjStore_S3::send_response()
-{
-  if (op_ret) {
-    set_req_state_err(s, op_ret);
-  }
-  dump_errno(s);
-  end_header(s, this, to_mime_type(s->format));
-  dump_start(s);
-
-  if (op_ret) {
-    return;
-  }
-  encode_xml("Retention", obj_retention, s->formatter);
-  rgw_flush_formatter_and_reset(s, s->formatter);
-}
-
-void RGWPutObjLegalHold_ObjStore_S3::send_response()
-{
-  if (op_ret) {
-    set_req_state_err(s, op_ret);
-  }
-  dump_errno(s);
-  end_header(s, this);
-}
-
-void RGWGetObjLegalHold_ObjStore_S3::send_response()
-{
-  if (op_ret) {
-    set_req_state_err(s, op_ret);
-  }
-  dump_errno(s);
-  end_header(s, this, to_mime_type(s->format));
-  dump_start(s);
-
-  if (op_ret) {
-    return;
-  }
-  encode_xml("LegalHold", obj_legal_hold, s->formatter);
-  rgw_flush_formatter_and_reset(s, s->formatter);
-}
-
-void RGWGetBucketPolicyStatus_ObjStore_S3::send_response()
-{
-  if (op_ret) {
-    set_req_state_err(s, op_ret);
-  }
-  dump_errno(s);
-  end_header(s, this, to_mime_type(s->format));
-  dump_start(s);
-
-  s->formatter->open_object_section_in_ns("PolicyStatus", XMLNS_AWS_S3);
-  // https://docs.aws.amazon.com/AmazonS3/latest/API/RESTBucketGETPolicyStatus.html
-  // mentions TRUE and FALSE, but boto/aws official clients seem to want lower
-  // case which is returned by AWS as well; so let's be bug to bug compatible
-  // with the API
-  s->formatter->dump_bool("IsPublic", isPublic);
-  s->formatter->close_section();
-  rgw_flush_formatter_and_reset(s, s->formatter);
-
-}
-
-void RGWPutBucketPublicAccessBlock_ObjStore_S3::send_response()
-{
-  if (op_ret) {
-    set_req_state_err(s, op_ret);
-  }
-  dump_errno(s);
-  end_header(s, this);
-}
-
-void RGWGetBucketPublicAccessBlock_ObjStore_S3::send_response()
-{
-  if (op_ret) {
-    set_req_state_err(s, op_ret);
-  }
-  dump_errno(s);
-  end_header(s, this, to_mime_type(s->format));
-  dump_start(s);
-
-  access_conf.dump_xml(s->formatter);
-  rgw_flush_formatter_and_reset(s, s->formatter);
-}
 
 RGWOp *RGWHandler_REST_Service_S3::op_get()
 {
@@ -5554,7 +4686,10 @@ RGWOp *RGWHandler_REST_Bucket_S3::get_obj_op(bool get_data) const
         return new RGWListBucket_ObjStore_S3;
     }
   } else {
-    return new RGWStatBucket_ObjStore_S3;
+    if (s->info.args.exists("read-stats")) {
+      return new RGWStatBucket_ObjStore_S3;
+    }
+    return new salad_s3::head_bucket;
   }
 }
 
@@ -5565,19 +4700,19 @@ RGWOp *RGWHandler_REST_Bucket_S3::op_get()
     return nullptr;
 
   if (s->info.args.sub_resource_exists("logging"))
-    return RGWHandler_REST_BucketLogging_S3::create_get_op();
+    return new salad_s3::get_bucket_logging;
 
   if (s->info.args.sub_resource_exists("location"))
-    return new RGWGetBucketLocation_ObjStore_S3;
+    return new salad_s3::get_bucket_location;
 
   if (s->info.args.sub_resource_exists("versioning"))
-    return new RGWGetBucketVersioning_ObjStore_S3;
+    return new salad_s3::get_bucket_versioning;
 
   if (s->info.args.sub_resource_exists("website")) {
     if (!s->cct->_conf->rgw_enable_static_website) {
       return NULL;
     }
-    return new RGWGetBucketWebsite_ObjStore_S3;
+    return new salad_s3::get_bucket_website;
   }
 
   if (s->info.args.exists("mdsearch")) {
@@ -5588,33 +4723,33 @@ RGWOp *RGWHandler_REST_Bucket_S3::op_get()
   }
 
   if (is_acl_op()) {
-    return new RGWGetACLs_ObjStore_S3;
+    return new salad_s3::get_bucket_acl;
   } else if (is_cors_op()) {
     return new RGWGetCORS_ObjStore_S3;
   } else if (is_request_payment_op()) {
     return new RGWGetRequestPayment_ObjStore_S3;
   } else if (s->info.args.exists("uploads")) {
-    return new RGWListBucketMultiparts_ObjStore_S3;
+    return new salad_s3::list_multipart_uploads;
   } else if(is_lc_op()) {
     return new RGWGetLC_ObjStore_S3;
   } else if(is_policy_op()) {
-    return new RGWGetBucketPolicy;
+    return new salad_s3::get_bucket_policy;
   } else if (is_tagging_op()) {
-    return new RGWGetBucketTags_ObjStore_S3;
+    return new salad_s3::get_bucket_tagging;
   } else if (is_object_lock_op()) {
-    return new RGWGetBucketObjectLock_ObjStore_S3;
+    return new salad_s3::get_bucket_object_lock;
   } else if (is_notification_op()) {
     return RGWHandler_REST_PSNotifs_S3::create_get_op();
   } else if (is_replication_op()) {
-    return new RGWGetBucketReplication_ObjStore_S3;
+    return new salad_s3::get_bucket_replication;
   } else if (is_policy_status_op()) {
-    return new RGWGetBucketPolicyStatus_ObjStore_S3;
+    return new salad_s3::bucket_policy_status;
   } else if (is_block_public_access_op()) {
-    return new RGWGetBucketPublicAccessBlock_ObjStore_S3;
+    return new salad_s3::get_public_access_block;
   } else if (is_bucket_encryption_op()) {
-    return new RGWGetBucketEncryption_ObjStore_S3;
+    return new salad_s3::get_bucket_encryption;
   } else if (is_bucket_ownership_op()) {
-    return new RGWGetBucketOwnershipControls_ObjStore_S3;
+    return new salad_s3::get_bucket_ownership_controls;
   }
   return get_obj_op(true);
 }
@@ -5622,9 +4757,9 @@ RGWOp *RGWHandler_REST_Bucket_S3::op_get()
 RGWOp *RGWHandler_REST_Bucket_S3::op_head()
 {
   if (is_acl_op()) {
-    return new RGWGetACLs_ObjStore_S3;
+    return new salad_s3::get_bucket_acl;
   } else if (s->info.args.exists("uploads")) {
-    return new RGWListBucketMultiparts_ObjStore_S3;
+    return new salad_s3::list_multipart_uploads;
   }
   return get_obj_op(false);
 }
@@ -5636,17 +4771,17 @@ RGWOp *RGWHandler_REST_Bucket_S3::op_put()
   if (s->info.args.sub_resource_exists("logging"))
     return RGWHandler_REST_BucketLogging_S3::create_put_op();
   if (s->info.args.sub_resource_exists("versioning"))
-    return new RGWSetBucketVersioning_ObjStore_S3;
+    return new salad_s3::put_bucket_versioning;
   if (s->info.args.sub_resource_exists("website")) {
     if (!s->cct->_conf->rgw_enable_static_website) {
       return NULL;
     }
-    return new RGWSetBucketWebsite_ObjStore_S3;
+    return new salad_s3::put_bucket_website;
   }
   if (is_tagging_op()) {
-    return new RGWPutBucketTags_ObjStore_S3;
+    return new salad_s3::put_bucket_tagging;
   } else if (is_acl_op()) {
-    return new RGWPutACLs_ObjStore_S3;
+    return new salad_s3::put_bucket_acl;
   } else if (is_cors_op()) {
     return new RGWPutCORS_ObjStore_S3;
   } else if (is_request_payment_op()) {
@@ -5654,9 +4789,9 @@ RGWOp *RGWHandler_REST_Bucket_S3::op_put()
   } else if(is_lc_op()) {
     return new RGWPutLC_ObjStore_S3;
   } else if(is_policy_op()) {
-    return new RGWPutBucketPolicy;
+    return new salad_s3::put_bucket_policy;
   } else if (is_object_lock_op()) {
-    return new RGWPutBucketObjectLock_ObjStore_S3;
+    return new salad_s3::put_bucket_object_lock;
   } else if (is_notification_op()) {
     return RGWHandler_REST_PSNotifs_S3::create_put_op();
   } else if (is_replication_op()) {
@@ -5670,45 +4805,42 @@ RGWOp *RGWHandler_REST_Bucket_S3::op_put()
 
     return new RGWPutBucketReplication_ObjStore_S3;
   } else if (is_block_public_access_op()) {
-    return new RGWPutBucketPublicAccessBlock_ObjStore_S3;
+    return new salad_s3::put_public_access_block;
   } else if (is_bucket_encryption_op()) {
-    return new RGWPutBucketEncryption_ObjStore_S3;
+    return new salad_s3::put_bucket_encryption;
   } else if (is_bucket_ownership_op()) {
-    return new RGWPutBucketOwnershipControls_ObjStore_S3;
+    return new salad_s3::put_bucket_ownership;
   }
   return new RGWCreateBucket_ObjStore_S3;
 }
 
 RGWOp *RGWHandler_REST_Bucket_S3::op_delete()
 {
-  if (s->info.args.sub_resource_exists("encryption"))
-    return nullptr;
-
   if (is_tagging_op()) {
-    return new RGWDeleteBucketTags_ObjStore_S3;
+    return new salad_s3::delete_bucket_tagging;
   } else if (is_cors_op()) {
     return new RGWDeleteCORS_ObjStore_S3;
   } else if(is_lc_op()) {
     return new RGWDeleteLC_ObjStore_S3;
   } else if(is_policy_op()) {
-    return new RGWDeleteBucketPolicy;
+    return new salad_s3::delete_bucket_policy;
   } else if (is_notification_op()) {
     return RGWHandler_REST_PSNotifs_S3::create_delete_op();
   } else if (is_replication_op()) {
     return new RGWDeleteBucketReplication_ObjStore_S3;
   } else if (is_block_public_access_op()) {
-    return new RGWDeleteBucketPublicAccessBlock;
+    return new salad_s3::delete_public_access_block;
   } else if (is_bucket_encryption_op()) {
-    return new RGWDeleteBucketEncryption_ObjStore_S3;
+    return new salad_s3::delete_bucket_encryption;
   } else if (is_bucket_ownership_op()) {
-    return new RGWDeleteBucketOwnershipControls_ObjStore_S3;
+    return new salad_s3::delete_bucket_ownership;
   }
 
   if (s->info.args.sub_resource_exists("website")) {
     if (!s->cct->_conf->rgw_enable_static_website) {
       return NULL;
     }
-    return new RGWDeleteBucketWebsite_ObjStore_S3;
+    return new salad_s3::delete_bucket_website;
   }
 
   if (s->info.args.exists("mdsearch")) {
@@ -5756,19 +4888,19 @@ RGWOp *RGWHandler_REST_Obj_S3::get_obj_op(bool get_data)
 RGWOp *RGWHandler_REST_Obj_S3::op_get()
 {
   if (is_acl_op()) {
-    return new RGWGetACLs_ObjStore_S3;
+    return new salad_s3::get_object_acl;
   } else if (s->info.args.exists("uploadId")) {
-    return new RGWListMultipart_ObjStore_S3;
+    return new salad_s3::list_parts;
   } else if (s->info.args.exists("layout")) {
     return new RGWGetObjLayout_ObjStore_S3;
   } else if (is_tagging_op()) {
-    return new RGWGetObjTags_ObjStore_S3;
+    return new salad_s3::get_object_tagging;
   } else if (is_attributes_op()) {
     return new RGWGetObjAttrs_ObjStore_S3;
   } else if (is_obj_retention_op()) {
-    return new RGWGetObjRetention_ObjStore_S3;
+    return new salad_s3::get_object_retention;
   } else if (is_obj_legal_hold_op()) {
-    return new RGWGetObjLegalHold_ObjStore_S3;
+    return new salad_s3::get_object_legal_hold;
   }
   return get_obj_op(true);
 }
@@ -5776,9 +4908,9 @@ RGWOp *RGWHandler_REST_Obj_S3::op_get()
 RGWOp *RGWHandler_REST_Obj_S3::op_head()
 {
   if (is_acl_op()) {
-    return new RGWGetACLs_ObjStore_S3;
+    return new salad_s3::get_object_acl;
   } else if (s->info.args.exists("uploadId")) {
-    return new RGWListMultipart_ObjStore_S3;
+    return new salad_s3::list_parts;
   }
   return get_obj_op(false);
 }
@@ -5786,13 +4918,13 @@ RGWOp *RGWHandler_REST_Obj_S3::op_head()
 RGWOp *RGWHandler_REST_Obj_S3::op_put()
 {
   if (is_acl_op()) {
-    return new RGWPutACLs_ObjStore_S3;
+    return new salad_s3::put_object_acl;
   } else if (is_tagging_op()) {
-    return new RGWPutObjTags_ObjStore_S3;
+    return new salad_s3::put_object_tagging;
   } else if (is_obj_retention_op()) {
-    return new RGWPutObjRetention_ObjStore_S3;
+    return new salad_s3::put_object_retention;
   } else if (is_obj_legal_hold_op()) {
-    return new RGWPutObjLegalHold_ObjStore_S3;
+    return new salad_s3::put_object_legal_hold;
   }
 
   if (s->init_state.src_bucket.empty())
@@ -5804,7 +4936,7 @@ RGWOp *RGWHandler_REST_Obj_S3::op_put()
 RGWOp *RGWHandler_REST_Obj_S3::op_delete()
 {
   if (is_tagging_op()) {
-    return new RGWDeleteObjTags_ObjStore_S3;
+    return new salad_s3::delete_object_tagging;
   }
   string upload_id = s->info.args.get("uploadId");
 
@@ -5841,6 +4973,9 @@ int RGWHandler_REST_S3::init_from_header(rgw::sal::Driver* driver,
 					 RGWFormat default_formatter,
 					 bool configurable_format)
 {
+  if (s->salad_s3_initialized) {
+    return 0;
+  }
   string req;
   string first;
 
@@ -5855,6 +4990,17 @@ int RGWHandler_REST_S3::init_from_header(rgw::sal::Driver* driver,
 
   s->info.args.set(p);
   s->info.args.parse(s);
+
+  const bool defer_compatibility_object =
+    nullptr == driver || OP_GET == s->op || OP_HEAD == s->op || OP_DELETE == s->op ||
+    (OP_PUT == s->op &&
+     (s->penv.salad_rados || s->info.env->exists("HTTP_X_AMZ_COPY_SOURCE") ||
+      s->info.args.exists("tagging") ||
+      s->info.args.exists("retention") || s->info.args.exists("legal-hold") ||
+      s->info.args.exists("acl"))) ||
+    (OP_POST == s->op &&
+     (s->info.args.exists("uploads") ||
+      (s->penv.salad_rados && s->info.args.exists("uploadId"))));
 
   /* must be called after the args parsing */
   int ret = allocate_formatter(s, default_formatter, configurable_format);
@@ -5900,21 +5046,19 @@ int RGWHandler_REST_S3::init_from_header(rgw::sal::Driver* driver,
 
     /* dang: s->bucket is never set here, since it's created with permissions.
      * These calls will always create an object with no bucket. */
-    if (!encoded_obj_str.empty()) {
-      if (s->bucket) {
-	s->object = s->bucket->get_object(s->object_key);
-      } else {
-	s->object = driver->get_object(s->object_key);
-      }
+    if (!encoded_obj_str.empty() && !defer_compatibility_object) {
+      s->object = s->bucket
+        ? s->bucket->get_object(s->object_key)
+        : driver->get_object(s->object_key);
     }
   } else {
     s->object_key.name = req_name;
     s->object_key.instance = s->info.args.get("versionId");
 
-    if (s->bucket) {
-      s->object = s->bucket->get_object(s->object_key);
-    } else {
-      s->object = driver->get_object(s->object_key);
+    if (!defer_compatibility_object) {
+      s->object = s->bucket
+        ? s->bucket->get_object(s->object_key)
+        : driver->get_object(s->object_key);
     }
   }
   return 0;
@@ -5938,10 +5082,14 @@ int RGWHandler_REST_S3::postauth_init(optional_yield y)
   ret = rgw_validate_tenant_name(s->bucket_tenant);
   if (ret)
     return ret;
-  if (!s->bucket_name.empty() && !rgw::sal::Object::empty(s->object.get())) {
-    ret = validate_object_name(s->object->get_name());
+  if (!s->bucket_name.empty() && !s->object_key.empty()) {
+    ret = validate_object_name(s->object_key.name);
     if (ret)
       return ret;
+  }
+
+  if (!rgw::salad::integration::native_object_candidate(*s) && !s->object && !s->object_key.empty()) {
+    s->object = driver->get_object(s->object_key);
   }
 
   if (!t->src_bucket.empty()) {
@@ -5974,16 +5122,12 @@ int RGWHandler_REST_S3::init(rgw::sal::Driver* driver, req_state *s,
   if (ret)
     return ret;
   if (!s->bucket_name.empty()) {
-    ret = validate_object_name(s->object->get_name());
+    ret = validate_object_name(s->object_key.name);
     if (ret)
       return ret;
   }
 
-  const char *cacl = s->info.env->get("HTTP_X_AMZ_ACL");
-  if (cacl)
-    s->canned_acl = cacl;
-
-  s->has_acl_header = s->info.env->exists_prefix("HTTP_X_AMZ_GRANT");
+  rgw::salad::integration::prepare_s3_write_headers(*s);
 
   const char *copy_source = s->info.env->get("HTTP_X_AMZ_COPY_SOURCE");
   if (copy_source &&
@@ -6000,12 +5144,12 @@ int RGWHandler_REST_S3::init(rgw::sal::Driver* driver, req_state *s,
       return -EINVAL; // XXX why not -ERR_INVALID_BUCKET_NAME or -ERR_BAD_URL?
     }
     s->src_object_key = key;
-    s->src_object = driver->get_object(key);
-  }
-
-  const char *sc = s->info.env->get("HTTP_X_AMZ_STORAGE_CLASS");
-  if (sc) {
-    s->info.storage_class = sc;
+#ifdef WITH_RADOSGW_RADOS
+    if (!s->penv.salad_rados)
+#endif
+    {
+      s->src_object = driver->get_object(key);
+    }
   }
 
   return RGWHandler_REST::init(driver, s, cio);
@@ -6331,7 +5475,7 @@ RGWHandler_REST* RGWRESTMgr_S3::get_handler(rgw::sal::Driver* driver,
     // non-POST S3 service without a bucket
     return new RGWHandler_REST_Service_S3(auth_registry);
   }
-  if (!rgw::sal::Object::empty(s->object.get())) {
+  if (!s->object_key.empty()) {
     // has object
     return new RGWHandler_REST_Obj_S3(auth_registry);
   }
@@ -6363,7 +5507,7 @@ RGWHandler_REST* RGWRESTMgr_S3Website::get_handler(
   if (s->init_state.url_bucket.empty()) {
     return new RGWHandler_REST_Service_S3Website(auth_registry);
   }
-  if (rgw::sal::Object::empty(s->object)) {
+  if (s->object_key.empty()) {
     return new RGWHandler_REST_Bucket_S3Website(auth_registry);
   }
   return new RGWHandler_REST_Obj_S3Website(auth_registry);

@@ -8,6 +8,7 @@
 #include "common/errno.h"
 #include "rgw_common.h"
 #include "rgw_auth.h"
+#include "salad/attachment/sal/owner_buckets.h"
 #include "rgw_quota.h"
 #include "driver/rados/rgw_user.h"
 #include "rgw_http_client.h"
@@ -15,6 +16,13 @@
 #include "rgw_keystone.h"
 #include "rgw_sal.h"
 #include "rgw_log.h"
+
+#ifdef WITH_RADOSGW_RADOS
+ #include "driver/rados/account.h"
+ #include "driver/rados/group.h"
+ #include "driver/rados/rgw_rados.h"
+ #include "services/svc_zone.h"
+#endif
 
 #include "include/function2.hpp"
 #include "include/str_list.h"
@@ -123,45 +131,14 @@ static void load_managed_policy(CephContext* cct, const bufferlist& bl,
   }
 }
 
-static int load_group_policies(const DoutPrefixProvider* dpp,
-                               optional_yield y,
-                               rgw::sal::Driver* driver,
-                               const std::string* tenant,
-                               std::string_view group_id,
-                               std::vector<rgw::IAM::Policy>& policies)
-{
-  RGWGroupInfo info;
-  rgw::sal::Attrs attrs;
-  RGWObjVersionTracker objv;
-  int r = driver->load_group_by_id(dpp, y, group_id, info, attrs, objv);
-  if (r < 0) {
-    return r;
-  }
-
-  CephContext* cct = dpp->get_cct();
-  if (auto i = attrs.find(RGW_ATTR_IAM_POLICY); i != attrs.end()) {
-    load_inline_policy(cct, i->second, tenant, policies);
-  }
-  if (auto i = attrs.find(RGW_ATTR_MANAGED_POLICY); i != attrs.end()) {
-    load_managed_policy(cct, i->second, policies);
-  }
-  return 0;
-}
-
-int load_account_and_policies(const DoutPrefixProvider* dpp,
-                              optional_yield y,
-                              sal::Driver* driver,
-                              const RGWUserInfo& info,
-                              const sal::Attrs& attrs,
-                              std::optional<RGWAccountInfo>& account,
-                              std::vector<IAM::Policy>& policies)
+static int load_identity_policies(const DoutPrefixProvider *dpp,
+  const RGWUserInfo& info, const std::map<std::string, bufferlist>& attrs,
+  std::optional<RGWAccountInfo>& account, std::vector<IAM::Policy>& policies,
+  const auto& read_account, const auto& read_group)
 {
   if (!info.account_id.empty()) {
     account.emplace();
-    rgw::sal::Attrs attrs; // ignored
-    RGWObjVersionTracker objv; // ignored
-    int r = driver->load_account_by_id(dpp, y, info.account_id,
-                                       *account, attrs, objv);
+    const int r = read_account(info.account_id, *account);
     if (r < 0) {
       ldpp_dout(dpp, 1) << "ERROR: failed to load account "
           << info.account_id << " for user " << info.user_id
@@ -185,21 +162,207 @@ int load_account_and_policies(const DoutPrefixProvider* dpp,
 
   // load each group and its policies
   for (const auto& id : info.group_ids) {
-    int r = load_group_policies(dpp, y, driver, policy_tenant, id, policies);
+    std::map<std::string, bufferlist> group_attrs;
+    const int r = read_group(id, group_attrs);
     if (r == -ENOENT) {
       // in multisite, metadata sync may race to replicate the user before its
       // group. ignore ENOENT here so we don't reject all the user's requests
       // in the meantime
       ldpp_dout(dpp, 1) << "WARNING: skipping nonexistent group id " << id
           << " for user " << info.user_id << ": " << cpp_strerror(r) << dendl;
-    } else if (r < 0) {
+      continue;
+    }
+    if (r < 0) {
       ldpp_dout(dpp, 1) << "ERROR: failed to load group id " << id
           << " for user " << info.user_id << ": " << cpp_strerror(r) << dendl;
       return r;
     }
+
+    if (auto i = group_attrs.find(RGW_ATTR_IAM_POLICY); i != group_attrs.end()) {
+      load_inline_policy(cct, i->second, policy_tenant, policies);
+    }
+    if (auto i = group_attrs.find(RGW_ATTR_MANAGED_POLICY); i != group_attrs.end()) {
+      load_managed_policy(cct, i->second, policies);
+    }
   }
 
   return 0;
+}
+
+int load_account_and_policies(const DoutPrefixProvider *dpp, optional_yield y,
+  sal::Driver *driver, const RGWUserInfo& info, const sal::Attrs& attrs,
+  std::optional<RGWAccountInfo>& account, std::vector<IAM::Policy>& policies)
+{
+  return load_identity_policies(dpp, info, attrs, account, policies,
+    [&](std::string_view id, RGWAccountInfo& result) {
+      sal::Attrs ignored;
+      RGWObjVersionTracker version;
+      return driver->load_account_by_id(dpp, y, id, result, ignored, version);
+    },
+    [&](std::string_view id, sal::Attrs& result) {
+      RGWGroupInfo ignored;
+      RGWObjVersionTracker version;
+      return driver->load_group_by_id(dpp, y, id, ignored, result, version);
+    });
+}
+
+#ifdef WITH_RADOSGW_RADOS
+int load_account_and_policies(const DoutPrefixProvider *dpp, optional_yield y,
+  RGWRados& rados, const RGWUserInfo& info, const std::map<std::string, bufferlist>& attrs,
+  std::optional<RGWAccountInfo>& account, std::map<std::string, bufferlist>& account_attrs,
+  std::vector<IAM::Policy>& policies)
+{
+  return load_identity_policies(dpp, info, attrs, account, policies,
+    [&](std::string_view id, RGWAccountInfo& result) {
+      RGWObjVersionTracker version;
+      ceph::real_time modified;
+      return rgwrados::account::read(dpp, y, *rados.svc.sysobj,
+        rados.svc.zone->get_zone_params(), id, result, account_attrs, modified, version);
+    },
+    [&](std::string_view id, std::map<std::string, bufferlist>& result) {
+      RGWGroupInfo ignored;
+      RGWObjVersionTracker version;
+      ceph::real_time modified;
+      return rgwrados::group::read(dpp, y, *rados.svc.sysobj,
+        rados.svc.zone->get_zone_params(), id, ignored, result, modified, version);
+    });
+}
+#endif
+
+namespace {
+
+bool matches_local_principal(const RGWUserInfo& info,
+  const std::optional<RGWAccountInfo>& account, std::string_view subuser, const Principal& p)
+{
+  if (p.is_wildcard()) {
+    return true;
+  }
+  if (p.is_account()) {
+    return match_account_or_tenant(account, info.user_id.tenant, p.get_account());
+  }
+  if (!p.is_user()) {
+    return false;
+  }
+  if (account && p.get_account() == account->id) {
+    return match_principal(info.path, info.display_name, subuser, p.get_id());
+  }
+
+  return p.get_account() == info.user_id.tenant &&
+    match_principal(info.path, info.user_id.id, subuser, p.get_id());
+}
+
+class LocalIdentity final : public Identity
+{
+  const RGWUserInfo& info;
+
+  const std::optional<RGWAccountInfo>& account;
+
+  const std::string subuser;
+
+public:
+  LocalIdentity(const RGWUserInfo& info, const std::optional<RGWAccountInfo>& account,
+                std::string subuser)
+    : info(info),
+      account(account),
+      subuser(std::move(subuser))
+  {}
+
+public:
+  const RGWUserInfo& user_info() const noexcept { return info; }
+
+  ACLOwner get_aclowner() const override
+  {
+    if (account) {
+      return {account->id, account->name};
+    }
+
+    return {info.user_id, info.display_name};
+  }
+
+  uint32_t get_perms_from_aclspec(const DoutPrefixProvider *dpp,
+                                const aclspec_t& aclspec) const override
+  {
+    const auto mask = rgw_perms_from_aclspec_default_strategy(info.user_id.to_str(), aclspec, dpp);
+    return account ? mask | rgw_perms_from_aclspec_default_strategy(account->id, aclspec, dpp) : mask;
+  }
+
+  bool is_admin() const override { return info.admin || info.system; }
+
+  bool is_owner_of(const rgw_owner& owner) const override
+  {
+    return match_owner(owner, info.user_id, account);
+  }
+
+  bool is_root() const override
+  {
+    return account ? TYPE_ROOT == info.type : RGW_PERM_FULL_CONTROL == get_perm_mask();
+  }
+
+  uint32_t get_perm_mask() const override
+  {
+    if (subuser.empty() || LocalApplier::NO_SUBUSER == subuser) {
+      return RGW_PERM_FULL_CONTROL;
+    }
+    if (const auto i = info.subusers.find(subuser); info.subusers.end() != i) {
+      return i->second.perm_mask;
+    }
+
+    return RGW_PERM_NONE;
+  }
+
+  void to_str(std::ostream& out) const override { out << "local identity " << info.user_id; }
+
+  bool is_identity(const Principal& p) const override
+  {
+    return matches_local_principal(info, account, subuser, p);
+  }
+
+  uint32_t get_identity_type() const override { return info.type; }
+
+  std::optional<rgw::ARN> get_caller_identity() const override
+  {
+    const auto& account_id = info.account_id.empty() ? info.user_id.tenant : info.account_id;
+    if (TYPE_ROOT == info.type) {
+      return rgw::ARN("", "root", account_id, true);
+    }
+    const auto& name = info.account_id.empty() ? info.user_id.id : info.display_name;
+    const auto path = info.path.empty() ? "/" : info.path;
+    return rgw::ARN(string_cat_reserve(path, name), "user", account_id, true);
+  }
+
+  std::string get_acct_name() const override { return {}; }
+  std::string get_subuser() const override { return subuser; }
+  const std::string& get_tenant() const override { return info.user_id.tenant; }
+  const std::optional<RGWAccountInfo>& get_account() const override { return account; }
+
+};
+
+} // anonymous namespace
+
+std::unique_ptr<Identity> make_local_identity(const RGWUserInfo& info,
+  const std::optional<RGWAccountInfo>& account, std::string subuser)
+{
+  return std::make_unique<LocalIdentity>(info, account, std::move(subuser));
+}
+
+const rgw_user& request_user_id(const req_state& state)
+{
+  if (state.user) {
+    return state.user->get_id();
+  }
+
+  return request_user_info(state).user_id;
+}
+
+const RGWUserInfo& request_user_info(const req_state& state)
+{
+  if (state.user) {
+    return state.user->get_info();
+  }
+
+  const auto* local = dynamic_cast<const LocalIdentity*>(state.auth.identity.get());
+  ceph_assert(local);
+  return local->user_info();
 }
 
 static auto transform_old_authinfo(const RGWUserInfo& user,
@@ -696,12 +859,13 @@ auto rgw::auth::WebIdentityApplier::load_acct_info(const DoutPrefixProvider* dpp
 
   //Check if user_id.buckets already exists, may have been from the time, when shadow users didnt exist
   federated_user.ns = "";
-  constexpr bool need_stats = false;
   const std::string marker; // empty
   constexpr uint32_t max_items = 1;
   rgw::sal::BucketList buckets;
-  auto ret = driver->list_buckets(dpp, federated_user, federated_user.tenant, marker, marker,
-                             max_items, need_stats, buckets, null_yield);
+  auto ret = rgw::salad::read_owner_buckets(owner_buckets, *driver, dpp,
+                             federated_user, federated_user.tenant, marker, marker,
+                             max_items, rgw::salad::owner_bucket_details::cached,
+                             buckets, null_yield);
   if (ret < 0) {
     ldpp_dout(dpp, 0) << "ERROR: list buckets for the user returned error " << ret << dendl;
     return user;
@@ -1142,23 +1306,7 @@ bool rgw::auth::LocalApplier::is_root() const
 }
 
 bool rgw::auth::LocalApplier::is_identity(const Principal& p) const {
-  if (p.is_wildcard()) {
-    return true;
-  } else if (p.is_account()) {
-    return match_account_or_tenant(account, user_info.user_id.tenant,
-                                   p.get_account());
-  } else if (p.is_user()) {
-    // account users can match both account- and tenant-based arns
-    if (account && p.get_account() == account->id) {
-      return match_principal(user_info.path, user_info.display_name,
-                             subuser, p.get_id());
-    } else {
-      return p.get_account() == user_info.user_id.tenant
-          && match_principal(user_info.path, user_info.user_id.id,
-                             subuser, p.get_id());
-    }
-  }
-  return false;
+  return matches_local_principal(user_info, account, subuser, p);
 }
 
 void rgw::auth::LocalApplier::to_str(std::ostream& out) const {

@@ -339,6 +339,8 @@ int RGWBucketStatsCache::init_refresh(const rgw_owner& owner, const rgw_bucket& 
 }
 
 class RGWOwnerStatsCache : public RGWQuotaCache<rgw_owner> {
+  rgw::salad::owner_bucket_reader owner_buckets;
+
   std::atomic<bool> down_flag = { false };
   ceph::shared_mutex mutex = ceph::make_shared_mutex("RGWOwnerStatsCache");
   map<rgw_bucket, rgw_owner> modified_buckets;
@@ -501,8 +503,10 @@ protected:
   }
 
 public:
-  RGWOwnerStatsCache(rgw::sal::Driver* _driver, bool quota_threads)
-    : RGWQuotaCache<rgw_owner>(_driver, _driver->ctx()->_conf->rgw_bucket_quota_cache_size)
+  RGWOwnerStatsCache(rgw::sal::Driver* _driver, bool quota_threads,
+                    rgw::salad::owner_bucket_reader reader)
+    : RGWQuotaCache<rgw_owner>(_driver, _driver->ctx()->_conf->rgw_bucket_quota_cache_size),
+      owner_buckets(std::move(reader))
   {
     if (quota_threads) {
       buckets_sync_thread = new BucketsSyncThread(driver->ctx(), this);
@@ -673,7 +677,7 @@ int RGWOwnerStatsCache::sync_owner(const DoutPrefixProvider *dpp,
     return ret;
   }
 
-  ret = rgw_sync_all_stats(dpp, y, driver, owner, tenant);
+  ret = rgw_sync_all_stats(dpp, y, driver, owner_buckets, owner, tenant);
   if (ret < 0) {
     ldpp_dout(dpp, 0) << "ERROR: failed user stats sync, ret=" << ret << dendl;
     return ret;
@@ -925,9 +929,11 @@ class RGWQuotaHandlerImpl : public RGWQuotaHandler {
     return 0;
   }
 public:
-  RGWQuotaHandlerImpl(rgw::sal::Driver* _driver, bool quota_threads) : driver(_driver),
+  RGWQuotaHandlerImpl(rgw::sal::Driver* _driver, bool quota_threads,
+                      rgw::salad::owner_bucket_reader owner_buckets) : driver(_driver),
                                     bucket_stats_cache(_driver),
-                                    owner_stats_cache(_driver, quota_threads) {}
+                                    owner_stats_cache(_driver, quota_threads,
+                                                      std::move(owner_buckets)) {}
 
   int check_quota(const DoutPrefixProvider *dpp,
                   const rgw_owner& owner,
@@ -983,7 +989,13 @@ public:
 
 RGWQuotaHandler *RGWQuotaHandler::generate_handler(rgw::sal::Driver* driver, bool quota_threads)
 {
-  return new RGWQuotaHandlerImpl(driver, quota_threads);
+  return generate_handler(driver, quota_threads, {});
+}
+
+RGWQuotaHandler *RGWQuotaHandler::generate_handler(rgw::sal::Driver* driver, bool quota_threads,
+                                                 rgw::salad::owner_bucket_reader owner_buckets)
+{
+  return new RGWQuotaHandlerImpl(driver, quota_threads, std::move(owner_buckets));
 }
 
 void RGWQuotaHandler::free_handler(RGWQuotaHandler *handler)

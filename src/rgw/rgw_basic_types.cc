@@ -1,9 +1,12 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
 // vim: ts=8 sw=2 sts=2 expandtab ft=cpp
 
+#include <concepts>
 #include <iostream>
 #include <sstream>
 #include <string>
+#include <type_traits>
+#include <utility>
 
 #include "cls/user/cls_user_types.h"
 
@@ -38,15 +41,36 @@ void encode_xml(const char *name, const rgw_user& val, Formatter *f)
   encode_xml(name, val.to_str(), f);
 }
 
-rgw_bucket::rgw_bucket(const rgw_user& u, const cls_user_bucket& b) :
-    tenant(u.tenant),
-    name(b.name),
-    marker(b.marker),
-    bucket_id(b.bucket_id),
-    explicit_placement(b.explicit_placement.data_pool,
-                       b.explicit_placement.data_extra_pool,
-                       b.explicit_placement.index_pool)
+namespace {
+
+template<typename Bucket>
+  requires std::same_as<std::remove_cvref_t<Bucket>, cls_user_bucket>
+void assign_user_bucket(rgw_bucket& result, std::string_view tenant, Bucket&& bucket)
 {
+  result.tenant = tenant;
+  result.name = std::forward_like<Bucket>(bucket.name);
+  result.marker = std::forward_like<Bucket>(bucket.marker);
+  result.bucket_id = std::forward_like<Bucket>(bucket.bucket_id);
+  const auto& placement = bucket.explicit_placement;
+  if (placement.data_pool.empty() && placement.data_extra_pool.empty() &&
+      placement.index_pool.empty()) {
+    return;
+  }
+  result.explicit_placement = rgw_data_placement_target {
+    placement.data_pool, placement.data_extra_pool, placement.index_pool
+  };
+}
+
+} // namespace
+
+rgw_bucket::rgw_bucket(const rgw_user& user, const cls_user_bucket& bucket)
+{
+  assign_user_bucket(*this, user.tenant, bucket);
+}
+
+rgw_bucket::rgw_bucket(std::string_view tenant_name, cls_user_bucket&& bucket)
+{
+  assign_user_bucket(*this, tenant_name, std::move(bucket));
 }
 
 void rgw_bucket::convert(cls_user_bucket *b) const

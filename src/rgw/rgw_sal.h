@@ -16,18 +16,24 @@
 #pragma once
 
 #include <cstdint>
+#include <expected>
+#include <functional>
 #include <optional>
 #include <boost/intrusive_ptr.hpp>
 #include <boost/smart_ptr/intrusive_ref_counter.hpp>
 
 #include "common/tracer.h"
 #include "rgw_cksum.h"
+#include "rgw_data_processor.h"
 #include "rgw_sal_fwd.h"
 #include "rgw_lua.h"
+#include "rgw_multipart_types.h"
 #include "rgw_notify_event_type.h"
 #include "rgw_req_context.h"
 #include "include/random.h"
 #include "include/function2.hpp"
+#include "salad/integration/owner_buckets.h"
+#include "salad/integration/request_services.h"
 
 // FIXME: following subclass dependencies
 #include "driver/rados/rgw_user.h"
@@ -35,6 +41,7 @@
 
 struct RGWBucketEnt;
 class RGWRESTMgr;
+class RGWRados;
 class RGWLC;
 struct rgw_user_bucket;
 class RGWUsageBatch;
@@ -170,40 +177,6 @@ static constexpr uint32_t FLAG_PREVENT_VERSIONING = 0x0002;
 static constexpr uint32_t FLAG_FORCE_OP = 0x0004;
 static constexpr uint32_t FLAG_SKIP_UPDATE_OLH = 0x0008;
 
-enum class RGWRestoreStatus : uint8_t {
-  None  = 0,
-  RestoreAlreadyInProgress = 1,
-  CloudRestored = 2,
-  RestoreFailed = 3
-};
-
-std::string_view rgw_restore_status_dump(rgw::sal::RGWRestoreStatus status);
-
-enum class RGWRestoreType : uint8_t {
-  None = 0,
-  Temporary = 1,
-  Permanent = 2
-};
-
-std::string_view rgw_restore_type_dump(rgw::sal::RGWRestoreType type);
-
-// a simple streaming data processing abstraction
-/**
- * @brief A simple streaming data processing abstraction
- */
-class DataProcessor {
- public:
-  virtual ~DataProcessor() {}
-
-  /**
-   * @brief Consume a bufferlist in its entirety at the given object offset.
-   *
-   * An empty bufferlist is given to request that any buffered data be flushed, though this doesn't
-   * wait for completions
-   */
-  virtual int process(bufferlist&& data, uint64_t offset) = 0;
-};
-
 /**
  * @brief a data consumer that writes an object in a bucket
  */
@@ -267,39 +240,6 @@ struct TopicList {
   std::vector<std::string> topics;
   /// The next marker to resume listing, or empty
   std::string next_marker;
-};
-
-/**
- * @brief A factory for DataProcessor instances
- *
- * This factory is used to create DataProcessor instances that can process data
- * in a streaming fashion. It is used by the RGWGetDataCB interface to allow
- * data to be processed as it is read from the backing store.
- * The factory is responsible for passing the read data to the DataProcessor
- * passed through the set_writer() method.
- */
-class DataProcessorFactory {
- public:
-  DataProcessorFactory() {}
-  virtual ~DataProcessorFactory() {}
-
-  virtual int set_writer(DataProcessor* writer,
-                         Attrs& attrs,
-                         const DoutPrefixProvider *dpp,
-                         optional_yield y) = 0;
-  virtual RGWGetObj_Filter* get_filter() = 0;
-  virtual bool need_copy_data() = 0;
-  virtual void finalize_attrs(Attrs& attrs) { /* default implementation does nothing */ }
-
-  /*
-   * Override the accounted size for the bucket index.  Called after
-   * finalize_attrs().  Returns the logical object size when the
-   * factory knows better than the default heuristic, e.g. after
-   * decompressing data whose recompression was a no-op.
-   */
-  virtual uint64_t get_accounted_size(uint64_t default_size) {
-    return default_size;
-  }
 };
 
 /**
@@ -505,8 +445,6 @@ class Driver {
     virtual std::string zone_unique_id(uint64_t unique_num) = 0;
     /** Get a unique Swift transaction ID specific to this zone */
     virtual std::string zone_unique_trans_id(const uint64_t unique_num) = 0;
-    /** Lookup a zonegroup by ID */
-    virtual int get_zonegroup(const std::string& id, std::unique_ptr<ZoneGroup>* zonegroup) = 0;
     /** List all zones in all zone groups by ID */
     virtual int list_all_zones(const DoutPrefixProvider* dpp, std::list<std::string>& zone_ids) = 0;
     /** Get statistics about the cluster represented by this driver */
@@ -1363,7 +1301,7 @@ class Object {
     {
     public:
       int part_number;
-      uint32_t part_size;
+      uint64_t part_size;
       rgw::cksum::Cksum cksum;
     }; /* Part */
 
@@ -1549,6 +1487,8 @@ public:
   //object lock
   std::optional<RGWObjectRetention> obj_retention = std::nullopt;
   std::optional<RGWObjectLegalHold> obj_legal_hold = std::nullopt;
+
+  std::optional<rgw::multipart::initiator> initiator;
 
   rgw::cksum::Type cksum_type = rgw::cksum::Type::none;
 
@@ -2011,6 +1951,9 @@ public:
     std::string store_name;
     /** Name of filter to create or "none" */
     std::string filter_name;
+    rgw::salad::owner_bucket_reader *owner_buckets = nullptr;
+    rgw::salad::owner_user_reader *owner_user = nullptr;
+    rgw::salad::request_services *native_requests = nullptr;
   };
 
   DriverManager() {}

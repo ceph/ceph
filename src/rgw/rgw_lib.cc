@@ -98,6 +98,13 @@ namespace rgw {
 	   ++iter) {
 	RGWLibFS* fs = iter->first->ref();
 	uniq.unlock();
+
+        auto admission = owner_requests.enter();
+        if (!admission) {
+          fs->rele();
+          return;
+        }
+
 	fs->gc();
         const DoutPrefix dp(cct, dout_subsys, "librgw: ");
 	fs->update_user(&dp);
@@ -106,7 +113,7 @@ namespace rgw {
 	if (cur_gen != gen)
 	  goto restart; /* invalidated */
       }
-      cv.wait_for(uniq, std::chrono::seconds(delay_s));
+      cv.wait_for(uniq, std::chrono::seconds(delay_s), [this] { return shutdown.load(); });
       uniq.unlock();
     }
   }
@@ -512,7 +519,7 @@ namespace rgw {
     main.init_perfcounters();
     main.init_http_clients();
 
-    main.init_storage();
+    main.init_storage(false);
     if (! main.get_driver()) {
       mutex.lock();
       init_timer.cancel_all_events();
@@ -587,7 +594,7 @@ namespace rgw {
   int RGWLibRequest::read_permissions(RGWOp* op, optional_yield y) {
     /* bucket and object ops */
     int ret =
-      rgw_build_bucket_policies(op, g_rgwlib->get_driver(), get_state(), y);
+      rgw_build_bucket_policies(*op, g_rgwlib->get_driver(), get_state(), y);
     if (ret < 0) {
       ldpp_dout(op, 10) << "read_permissions (bucket policy) on "
 				  << get_state()->bucket << ":"

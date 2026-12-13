@@ -13,6 +13,10 @@
 #
 set -e
 
+# Optional FoundationDB dependencies:
+#   WITH_RADOSGW_FDB=1 installs the client package.
+#   WITH_FDB_TEST_SERVER=1 also installs a local server.
+
 if ! [ "${_SOURCED_LIB_BUILD}" = 1 ]; then
     SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
     CEPH_ROOT="${SCRIPT_DIR}"
@@ -354,6 +358,161 @@ gpgcheck=0
 EOF
 }
 
+foundationdb_version=7.3.79
+foundationdb_release_url=https://github.com/apple/foundationdb/releases/download
+
+function parse_boolean_flag {
+    local name=$1
+    local value=${!name}
+
+    case "${value,,}" in
+        ""|0|false|no|off)
+            echo false
+            ;;
+        1|true|yes|on)
+            echo true
+            ;;
+        *)
+            echo "error: unexpected ${name} value: ${value}" >&2
+            return 2
+            ;;
+    esac
+}
+
+function foundationdb_package_name {
+    local component=$1
+    local package_format=$2
+
+    case "${package_format}:${ARCH}" in
+        deb:x86_64)
+            echo "foundationdb-${component}_${foundationdb_version}-1_amd64.deb"
+            ;;
+        deb:aarch64|deb:arm64)
+            echo "foundationdb-${component}_${foundationdb_version}-1_aarch64.deb"
+            ;;
+        rpm:x86_64)
+            echo "foundationdb-${component}-${foundationdb_version}-1.el7.x86_64.rpm"
+            ;;
+        rpm:aarch64|rpm:arm64)
+            echo "foundationdb-${component}-${foundationdb_version}-1.el9.aarch64.rpm"
+            ;;
+        *)
+            echo "error: FoundationDB ${foundationdb_version} has no" \
+                "${package_format} package for ${ARCH}" >&2
+            return 1
+            ;;
+    esac
+}
+
+function foundationdb_component_is_current {
+    local component=$1
+    local package_format=$2
+    local installed_version
+
+    case "${package_format}" in
+        deb)
+            installed_version=$(dpkg-query --show --showformat='${Version}' \
+                "foundationdb-${component}" 2>/dev/null) || return 1
+            dpkg --compare-versions "${installed_version}" eq \
+                "${foundationdb_version}-1"
+            ;;
+        rpm)
+            installed_version=$(rpm --query --queryformat '%{VERSION}' \
+                "foundationdb-${component}" 2>/dev/null) || return 1
+            test "${installed_version}" = "${foundationdb_version}"
+            ;;
+        *)
+            echo "error: unexpected package format: ${package_format}" >&2
+            return 2
+            ;;
+    esac
+}
+
+function ensure_foundationdb_downloader {
+    local package_format=$1
+
+    if command -v curl >/dev/null; then
+        return
+    fi
+
+    case "${package_format}" in
+        deb)
+            ${SUDO} env DEBIAN_FRONTEND=noninteractive apt-get install \
+                --no-install-recommends -y curl
+            ;;
+        rpm)
+            ${SUDO} dnf install -y curl
+            ;;
+        *)
+            echo "error: unexpected package format: ${package_format}" >&2
+            return 2
+            ;;
+    esac
+}
+
+function download_foundationdb_package {
+    local package=$1
+    local url="${foundationdb_release_url}/${foundationdb_version}/${package}"
+
+    echo "Downloading ${package}"
+    curl --fail --location --retry 3 --silent --show-error \
+        --output "${DIR}/${package}" "${url}"
+    curl --fail --location --retry 3 --silent --show-error \
+        --output "${DIR}/${package}.sha256" "${url}.sha256"
+    (
+        cd "${DIR}"
+        sha256sum --check "${package}.sha256"
+    )
+}
+
+function install_foundationdb {
+    local package_format=$1
+    local components=(clients)
+    local package_names=()
+    local package_paths=()
+    local component
+    local package
+
+    if ${with_fdb_test_server}; then
+        components+=(server)
+    fi
+
+    for component in "${components[@]}"; do
+        if foundationdb_component_is_current "${component}" "${package_format}"; then
+            echo "FoundationDB ${component} ${foundationdb_version} is already installed"
+            continue
+        fi
+
+        package=$(foundationdb_package_name "${component}" "${package_format}")
+        package_names+=("${package}")
+    done
+
+    if test ${#package_names[@]} -eq 0; then
+        return
+    fi
+
+    ensure_foundationdb_downloader "${package_format}"
+
+    for package in "${package_names[@]}"; do
+        download_foundationdb_package "${package}"
+        package_paths+=("${DIR}/${package}")
+    done
+
+    case "${package_format}" in
+        deb)
+            ${SUDO} env DEBIAN_FRONTEND=noninteractive apt-get install \
+                --no-install-recommends -y "${package_paths[@]}"
+            ;;
+        rpm)
+            ${SUDO} dnf install --nogpgcheck -y "${package_paths[@]}"
+            ;;
+        *)
+            echo "error: unexpected package format: ${package_format}" >&2
+            return 2
+            ;;
+    esac
+}
+
 function populate_wheelhouse() {
     ci_debug "Running populate_wheelhouse() in install-deps.sh"
     local install=$1
@@ -431,7 +590,17 @@ elif tty -s; then
     for_make_check=true
 fi
 
+with_radosgw_fdb=$(parse_boolean_flag WITH_RADOSGW_FDB)
+with_fdb_test_server=$(parse_boolean_flag WITH_FDB_TEST_SERVER)
+if ${with_fdb_test_server}; then
+    with_radosgw_fdb=true
+fi
+
 if [ x$(uname)x = xFreeBSDx ]; then
+    if ${with_radosgw_fdb}; then
+        echo "FoundationDB dependency installation is not supported on FreeBSD" >&2
+        exit 1
+    fi
     if [ "$INSTALL_EXTRA_PACKAGES" ]; then
         echo "Installing extra packages not supported on FreeBSD" >&2
         exit 1
@@ -498,6 +667,17 @@ else
             ;;
     esac
     source /etc/os-release
+    if ${with_radosgw_fdb}; then
+        case "$ID" in
+            debian|ubuntu|devuan|elementary|softiron|\
+            almalinux|rocky|centos|rhel|ol|virtuozzo)
+                ;;
+            *)
+                echo "FoundationDB dependency installation is not supported on ${ID}" >&2
+                exit 1
+                ;;
+        esac
+    fi
     case "$ID" in
     debian|ubuntu|devuan|elementary|softiron)
         echo "Using apt-get to install dependencies"
@@ -591,6 +771,9 @@ else
               --install --remove \
               --tool="apt-get -y --no-install-recommends $backports" $control || exit 1
         if [ "$control" != "debian/control" ] ; then rm $control; fi
+        if ${with_radosgw_fdb}; then
+            install_foundationdb deb
+        fi
         ;;
     almalinux|rocky|centos|fedora|rhel|ol|virtuozzo|openruyi)
         builddepcmd="dnf -y builddep --allowerasing"
@@ -634,6 +817,9 @@ else
         fi
         IGNORE_YUM_BUILDEP_ERRORS="ValueError: SELinux policy is not managed or store cannot be accessed."
         sed "/$IGNORE_YUM_BUILDEP_ERRORS/d" $DIR/yum-builddep.out | grep -i "error:" && exit 1
+        if ${with_radosgw_fdb}; then
+            install_foundationdb rpm
+        fi
         ;;
     opensuse*|suse|sles)
         echo "Using zypper to install dependencies"

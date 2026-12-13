@@ -18,6 +18,7 @@
 #include "rgw_sal_rados.h"
 
 #include "rgw_datalog.h"
+#include "rgw_permissions.h"
 #include "rgw_sync.h"
 #include "rgw_sync_module.h"
 #include "rgw_sync_trace.h"
@@ -922,10 +923,12 @@ public:
 
   class Bucket {
     const DoutPrefixProvider *dpp;
-    CephContext *cct;
     std::shared_ptr<_info> info;
     RGWAccessControlPolicy bucket_acl;
-    std::optional<perm_state> ps;
+
+    rgw_bucket bucket;
+
+    std::optional<permission_context> ps;
     boost::optional<rgw::IAM::Policy> bucket_policy;
   public:
     Bucket() {}

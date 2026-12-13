@@ -1,95 +1,20 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
 // vim: ts=8 sw=2 sts=2 expandtab
 
-#include "cls/rgw/cls_rgw_client.h"
-#include "cls/rgw/cls_rgw_ops.h"
+#include "test/cls_rgw/test_cls_rgw_fixture.h"
 
-#include "gtest/gtest.h"
-#include "test/librados/test_cxx.h"
-#include "test/librados/test_pool_types.h"
-#include "include/common_fwd.h"
-
+#include <map>
+#include <set>
 #include <cerrno>
 #include <string>
 #include <vector>
-#include <map>
+#include <utility>
+#include <iterator>
 
 #include <fmt/format.h>
 
 using namespace std;
 using namespace librados;
-using ceph::test::PoolType;
-using ceph::test::pool_type_name;
-using ceph::test::create_pool_by_type;
-using ceph::test::destroy_pool_by_type;
-
-// creates a temporary pool and initializes an IoCtx for each test
-class TestClsRgw : public ceph::test::ClsTestFixture {
-  // Inherits: rados, ioctx, pool_name, pool_type, SetUp(), TearDown()
-};
-
-
-string str_int(string s, int i)
-{
-  char buf[32];
-  snprintf(buf, sizeof(buf), "-%d", i);
-  s.append(buf);
-
-  return s;
-}
-
-static int read_header(librados::IoCtx& ioctx, const string& oid,
-                       rgw_bucket_dir_header& header)
-{
-  bufferlist bl;
-  librados::ObjectReadOperation op;
-  op.omap_get_header(&bl, nullptr);
-  int r = ioctx.operate(oid, &op, nullptr);
-  if (r < 0) {
-    return r;
-  }
-  auto p = bl.cbegin();
-  decode(header, p);
-  return r;
-}
-
-void test_stats(librados::IoCtx& ioctx, const string& oid, RGWObjCategory category, uint64_t num_entries, uint64_t total_size)
-{
-  rgw_bucket_dir_header header;
-  ASSERT_EQ(0, read_header(ioctx, oid, header));
-  ASSERT_EQ(total_size, header.stats[category].total_size);
-  ASSERT_EQ(num_entries, header.stats[category].num_entries);
-}
-
-void index_prepare(librados::IoCtx& ioctx, const string& oid, RGWModifyOp index_op,
-                   const string& tag, const cls_rgw_obj_key& key, const string& loc)
-{
-  ObjectWriteOperation op;
-  cls_rgw_bucket_prepare_op(op, index_op, tag, key, loc);
-  ASSERT_EQ(0, ioctx.operate(oid, &op));
-}
-
-void index_complete(librados::IoCtx& ioctx, const string& oid, RGWModifyOp index_op,
-                    const string& tag, int epoch, const cls_rgw_obj_key& key,
-                    rgw_bucket_dir_entry_meta& meta, uint16_t bi_flags = 0,
-                    bool log_op = true)
-{
-  ObjectWriteOperation op;
-  rgw_bucket_entry_ver ver;
-  ver.pool = ioctx.get_id();
-  ver.epoch = epoch;
-  meta.accounted_size = meta.size;
-  cls_rgw_bucket_complete_op(op, index_op, tag, ver, key, meta, nullptr, log_op, bi_flags, nullptr);
-  ASSERT_EQ(0, ioctx.operate(oid, &op));
-  if (!key.instance.empty()) {
-    bufferlist olh_tag;
-    olh_tag.append(tag);
-    rgw_zone_set zone_set;
-    ASSERT_EQ(0, cls_rgw_bucket_link_olh(ioctx, oid, key, olh_tag,
-                                         false, tag, &meta, epoch,
-                                         ceph::real_time{}, true, true, zone_set));
-  }
-}
 
 TEST_P(TestClsRgw, index_basic)
 {
@@ -1874,10 +1799,77 @@ TEST_P(TestClsRgw, bi_put_entries)
   }
 }
 
-
-INSTANTIATE_TEST_SUITE_P(, TestClsRgw,
-  ::testing::Values(PoolType::REPLICATED, PoolType::FAST_EC),
-  [](const ::testing::TestParamInfo<PoolType>& info) {
-  return pool_type_name(info.param);
+TEST_P(TestClsRgw, object_pg_version_reply_matches_stored_value)
+{
+  const std::string attribute {"user.rgw.pg_ver"};
+  for (const bool report : {false, true}) {
+    const auto object = report ? "pg-version-reply" : "pg-version-legacy";
+    ceph::buffer::list body;
+    body.append("native head");
+    ceph::buffer::list reply;
+    librados::ObjectWriteOperation operation;
+    operation.write_full(body);
+    if (report) {
+      cls_rgw_obj_store_pg_ver(operation, attribute, reply);
+    }
+    if (!report) {
+      cls_rgw_obj_store_pg_ver(operation, attribute);
+    }
+    ASSERT_EQ(0, ioctx.operate(object, &operation, report ? librados::OPERATION_RETURNVEC : 0));
+    const auto head_version = ioctx.get_last_version();
+    ceph::buffer::list stored;
+    ASSERT_EQ(sizeof(uint64_t), ioctx.getxattr(object, attribute.c_str(), stored));
+    auto cursor = stored.cbegin();
+    uint64_t pg_version = 0;
+    decode(pg_version, cursor);
+    EXPECT_TRUE(cursor.end());
+    EXPECT_LT(pg_version, head_version);
+    if (report) {
+      EXPECT_TRUE(stored.contents_equal(reply));
+    }
+    if (!report) {
+      EXPECT_EQ(0u, reply.length());
+    }
   }
-);
+}
+
+TEST_P(TestClsRgw, object_pg_version_failed_write_keeps_previous_value)
+{
+  const std::string object {"pg-version-rollback"};
+  const std::string attribute {"user.rgw.pg_ver"};
+  ceph::buffer::list original;
+  original.append("original head");
+  librados::ObjectWriteOperation seed;
+  seed.write_full(original);
+  cls_rgw_obj_store_pg_ver(seed, attribute);
+  ASSERT_EQ(0, ioctx.operate(object, &seed));
+  const auto head_version = ioctx.get_last_version();
+  ceph::buffer::list original_version;
+  ASSERT_EQ(sizeof(uint64_t), ioctx.getxattr(object, attribute.c_str(), original_version));
+
+  ceph::buffer::list replacement;
+  replacement.append("replacement head");
+  ceph::buffer::list reply;
+  librados::ObjectWriteOperation operation;
+  operation.write_full(replacement);
+  cls_rgw_obj_store_pg_ver(operation, attribute, reply);
+  operation.assert_version(head_version + 1);
+  const auto rejected = ioctx.operate(object, &operation, librados::OPERATION_RETURNVEC);
+  // An insufficient reply budget rejects CLS; otherwise the final assertion rejects the write:
+  EXPECT_TRUE(-EOPNOTSUPP == rejected || -EOVERFLOW == rejected);
+  RecordProperty("rejected_status", rejected);
+  ceph::buffer::list stored;
+  ASSERT_EQ(sizeof(uint64_t), ioctx.getxattr(object, attribute.c_str(), stored));
+  EXPECT_TRUE(original_version.contents_equal(stored));
+  ceph::buffer::list actual;
+  ASSERT_EQ(original.length(), ioctx.read(object, actual, original.length(), 0));
+  EXPECT_TRUE(original.contents_equal(actual));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+  , TestClsRgw,
+  ::testing::Values(ceph::test::PoolType::REPLICATED,
+                    ceph::test::PoolType::FAST_EC),
+  [](const ::testing::TestParamInfo<ceph::test::PoolType>& info) {
+    return ceph::test::pool_type_name(info.param);
+  });

@@ -40,11 +40,11 @@ Basic Workflow
 S3 Select queries are sent to RGW via `AWS-CLI
 <https://docs.aws.amazon.com/cli/latest/reference/s3api/select-object-content.html>`_
 
-S3 Select passes the authentication and permission parameters as an incoming
-message (POST). ``RGWSelectObj_ObjStore_S3::send_response_data`` is the entry
-point and handles each fetched chunk according to the object key that was
-input.  ``send_response_data`` is the first to handle the input query: it
-extracts the query and other CLI parameters.
+S3 Select requests are authenticated and authorized like object reads.
+``RGWSelectObj_ObjStore_S3::get_params`` parses the query and serialization
+parameters once and retains the result. Execution rejects parameter errors
+before query processing begins. ``send_response_data`` passes each fetched chunk
+to the selected data reader.
    
 RGW executes an S3 Select query on each new fetched chunk (up to 4 MB). The
 current implementation supports CSV objects. CSV rows are sometimes "cut" in
@@ -523,6 +523,10 @@ Below is an example:
 Input Serialization
 ~~~~~~~~~~~~~~~~~~~
 
+**CompressionType** -> (string)
+Only ``NONE`` is supported. Requests declaring ``GZIP`` or ``BZIP2`` are rejected
+with ``InvalidRequest`` before object bytes are processed.
+
 **FileHeaderInfo** -> (string)
 Describes the first line of input. Valid values are:
  
@@ -609,6 +613,9 @@ CSV Parsing Behavior
 
 JSON
 --------------------
+
+Set ``InputSerialization.JSON.Type`` to ``DOCUMENT``. ``LINES`` is unsupported
+and is rejected with ``InvalidJsonType``.
 
 A JSON reader has been integrated with the ``s3select-engine``, which allows the client to use SQL statements to scan and extract information from JSON documents. 
 It should be noted that the data readers and parsers for CSV, Parquet, and JSON documents are separated from the SQL engine itself, so all of these readers use the same SQL engine.

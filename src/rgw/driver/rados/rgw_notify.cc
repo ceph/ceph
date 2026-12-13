@@ -2,6 +2,7 @@
 // vim: ts=8 sw=2 sts=2 expandtab
 
 #include "rgw_notify.h"
+#include "rgw_auth.h"
 #include "cls/2pc_queue/cls_2pc_queue_client.h"
 #include "cls/lock/cls_lock_client.h"
 #include <memory>
@@ -13,6 +14,7 @@
 #include <boost/context/protected_fixedsize_stack.hpp>
 #include "include/function2.hpp"
 #include "rgw_sal_rados.h"
+#include "rgw_pubsub_rados.h"
 #include "rgw_pubsub.h"
 #include "rgw_pubsub_push.h"
 #include "rgw_zone_features.h"
@@ -936,9 +938,13 @@ rgw::sal::Object* get_object_with_attributes(
   const reservation_t& res, rgw::sal::Object* obj) {
   // in case of copy obj, the tags and metadata are taken from source
   const auto src_obj = res.src_object ? res.src_object : obj;
-  if (src_obj->get_attrs().empty()) {
+  if (!src_obj) {
+    return nullptr;
+  }
+
+  if (!src_obj->has_attrs()) {
     if (!src_obj->get_bucket()) {
-      src_obj->set_bucket(res.bucket);
+      src_obj->set_bucket(res.sal_bucket);
     }
     const auto ret = src_obj->get_obj_attrs(res.yield, res.dpp);
     if (ret < 0) {
@@ -960,43 +966,86 @@ static inline void filter_amz_meta(meta_map_t& dest, const meta_map_t& src) {
 
 
 static inline void metadata_from_attributes(
-  reservation_t& res, rgw::sal::Object* obj) {
-  auto& metadata = res.x_meta_map;
-  const auto src_obj = get_object_with_attributes(res, obj);
-  if (!src_obj) {
-    return;
-  }
-  res.metadata_fetched_from_attributes = true;
-  for (auto& attr : src_obj->get_attrs()) {
-    if (boost::algorithm::starts_with(attr.first, RGW_ATTR_META_PREFIX)) {
-      std::string_view key(attr.first);
-      key.remove_prefix(sizeof(RGW_ATTR_PREFIX)-1);
-      // we want to pass a null terminated version
-      // of the bufferlist, hence "to_str().c_str()"
-      metadata.emplace(key, attr.second.to_str().c_str());
+  meta_map_t& metadata, const rgw::sal::Attrs& attrs)
+{
+  for (const auto& [name, value] : attrs) {
+    if (boost::algorithm::starts_with(name, RGW_ATTR_META_PREFIX)) {
+      std::string_view key {name};
+      key.remove_prefix(sizeof(RGW_ATTR_PREFIX) - 1);
+      auto text = value.to_str();
+      // Preserve the notification string's first-NUL boundary:
+      if (const auto end = text.find('\0'); std::string::npos != end) {
+        text.resize(end);
+      }
+      metadata.emplace(key, std::move(text));
     }
   }
 }
 
-static inline void tags_from_attributes(
-  const reservation_t& res, rgw::sal::Object* obj, KeyMultiValueMap& tags) {
+static inline void metadata_from_attributes(
+  reservation_t& res, rgw::sal::Object* obj)
+{
+  if (res.metadata_fetched_from_attributes) {
+    return;
+  }
+
   const auto src_obj = get_object_with_attributes(res, obj);
   if (!src_obj) {
     return;
   }
-  const auto& attrs = src_obj->get_attrs();
-  const auto attr_iter = attrs.find(RGW_ATTR_TAGS);
-  if (attr_iter != attrs.end()) {
-    auto bliter = attr_iter->second.cbegin();
-    RGWObjTags obj_tags;
-    try {
-      ::decode(obj_tags, bliter);
-    } catch(buffer::error&) {
-      // not able to decode tags
-      return;
-    }
-    tags = std::move(obj_tags.get_tags());
+
+  res.metadata_fetched_from_attributes = true;
+  metadata_from_attributes(res.x_meta_map, src_obj->get_attrs());
+}
+
+static inline void tags_from_attributes(
+  const rgw::sal::Attrs& attrs, KeyMultiValueMap& tags)
+{
+  const auto attr = attrs.find(RGW_ATTR_TAGS);
+  if (attr == std::end(attrs)) {
+    return;
   }
+
+  auto cursor = attr->second.cbegin();
+  RGWObjTags obj_tags;
+
+  try {
+    ::decode(obj_tags, cursor);
+  } catch (const buffer::error&) {
+    return;
+  }
+
+  tags = std::move(obj_tags.get_tags());
+}
+
+static inline const KeyMultiValueMap& tags_from_attributes(
+  reservation_t& res, rgw::sal::Object* obj)
+{
+  if (res.tags_fetched_from_attributes) {
+    return res.attribute_tags;
+  }
+
+  const auto src_obj = get_object_with_attributes(res, obj);
+  if (!src_obj) {
+    return res.attribute_tags;
+  }
+
+  res.tags_fetched_from_attributes = true;
+  tags_from_attributes(src_obj->get_attrs(), res.attribute_tags);
+
+  return res.attribute_tags;
+}
+
+void capture_object_attributes(
+  reservation_t& reservation,
+  const rgw::sal::Attrs& object_attrs)
+{
+  reservation.x_meta_map.clear();
+  reservation.attribute_tags.clear();
+  metadata_from_attributes(reservation.x_meta_map, object_attrs);
+  tags_from_attributes(object_attrs, reservation.attribute_tags);
+  reservation.metadata_fetched_from_attributes = true;
+  reservation.tags_fetched_from_attributes = true;
 }
 
 // populate event from request
@@ -1006,21 +1055,21 @@ static inline void populate_event(reservation_t& res,
         const ceph::real_time& mtime, 
         const std::string& etag, 
         const std::string& version, 
-        EventType event_type,
+        const reservation_t::topic_t& topic,
         rgw_pubsub_s3_event& event) {
   event.eventTime = mtime;
-  event.eventName = to_event_string(event_type);
+  event.eventName = to_event_string(topic.event_type);
   event.userIdentity = res.user_id;    // user that triggered the change
   event.x_amz_request_id = res.req_id; // request ID of the original change
-  event.x_amz_id_2 = res.store->getRados()->host_id; // RGW on which the change was made
-  // configurationId is filled from notification configuration
-  event.bucket_name = res.bucket->get_name();
-  event.bucket_ownerIdentity = to_string(res.bucket->get_owner());
-  const auto region = res.store->get_zone()->get_zonegroup().get_api_name();
-  rgw::ARN bucket_arn(res.bucket->get_key());
+  event.x_amz_id_2 = res.rados.host_id; // RGW on which the change was made
+  event.configurationId = topic.configurationId;
+  event.bucket_name = res.bucket_info.bucket.name;
+  event.bucket_ownerIdentity = to_string(res.bucket_info.owner);
+  const auto& region = res.rados.svc.site->get_zonegroup().api_name;
+  rgw::ARN bucket_arn(res.bucket_info.bucket);
   bucket_arn.region = region; 
   event.bucket_arn = to_string(bucket_arn);
-  event.object_key = res.object_name ? *res.object_name : obj->get_name();
+  event.object_key = res.object_name;
   event.object_size = size;
   event.object_etag = etag;
   event.object_versionId = version;
@@ -1030,7 +1079,7 @@ static inline void populate_event(reservation_t& res,
   boost::algorithm::hex((const char*)&ts, (const char*)&ts + sizeof(utime_t), 
           std::back_inserter(event.object_sequencer));
   set_event_id(event.id, etag, ts);
-  event.bucket_id = res.bucket->get_bucket_id();
+  event.bucket_id = res.bucket_info.bucket.bucket_id;
   // pass meta data
   if (!res.metadata_fetched_from_attributes) {
     // either no metadata exist or no metadata filter was used
@@ -1041,11 +1090,11 @@ static inline void populate_event(reservation_t& res,
   if (!res.tagset ||
       (*res.tagset).get_tags().empty()) {
     // try to fetch the tags from the attributes
-    tags_from_attributes(res, obj, event.tags);
+    event.tags = tags_from_attributes(res, obj);
   } else {
     event.tags = (*res.tagset).get_tags();
   }
-  // opaque data will be filled from topic configuration
+  event.opaque_data = topic.cfg.opaque_data;
 }
 
 static inline bool notification_match(reservation_t& res,
@@ -1055,18 +1104,17 @@ static inline bool notification_match(reservation_t& res,
   if (!match(filter.events, event)) { 
     return false;
   }
-  const auto obj = res.object;
   if (!match(filter.s3_filter.key_filter, 
-        res.object_name ? *res.object_name : obj->get_name())) {
+        res.object_name)) {
     return false;
   }
 
   if (!filter.s3_filter.metadata_filter.kv.empty()) {
     // metadata filter exists
-    if (res.s) {
+    if (res.s && !res.metadata_fetched_from_attributes) {
       filter_amz_meta(res.x_meta_map, res.s->info.x_meta_map);
     }
-    metadata_from_attributes(res, obj);
+    metadata_from_attributes(res, res.object);
     if (!match(filter.s3_filter.metadata_filter, res.x_meta_map)) {
       return false;
     }
@@ -1086,8 +1134,7 @@ static inline bool notification_match(reservation_t& res,
       }
     } else {
       // try to fetch tags from the attributes
-      KeyMultiValueMap tags;
-      tags_from_attributes(res, obj, tags);
+      const auto& tags = tags_from_attributes(res, res.object);
       if (!match(filter.s3_filter.tag_filter, tags)) {
         return false;
       }
@@ -1110,22 +1157,23 @@ static inline std::string get_shard_name(const std::string& topic_name, const ui
   return (shard_id == 0) ? topic_name : fmt::format("{}.{}", topic_name, shard_id);
 }
 
-int publish_reserve(const DoutPrefixProvider* dpp,
-                    const SiteConfig& site,
-                    const EventTypeList& event_types,
+static int select_topics(const DoutPrefixProvider *dpp,
+                    std::span<const EventType> event_types,
                     reservation_t& res,
-                    const RGWObjTags* req_tags) {
+                    const RGWObjTags *req_tags) {
   rgw_pubsub_bucket_topics bucket_topics;
-  if (all_zonegroups_support(site, zone_features::notification_v2) &&
-      res.store->stat_topics_v1(res.user_tenant, res.yield, res.dpp) == -ENOENT) {
-    auto ret = get_bucket_notifications(dpp, res.bucket, bucket_topics);
+  if (all_zonegroups_support(*res.rados.svc.site, zone_features::notification_v2) &&
+      -ENOENT == rgw::pubsub::rados::stat_account_topics(
+        res.rados, *res.dpp, res.user_tenant, res.yield)) {
+    auto ret = get_bucket_notifications(
+      dpp, res.bucket_attrs, res.bucket_info.bucket.name, bucket_topics);
     if (ret < 0) {
       return ret;
     }
   } else {
-    const RGWPubSub ps(res.store, res.user_tenant, site);
-    const RGWPubSub::Bucket ps_bucket(ps, res.bucket);
-    auto rc = ps_bucket.get_topics(res.dpp, bucket_topics, res.yield);
+    auto rc = rgw::pubsub::rados::read_bucket_topics(
+      res.rados, *res.dpp, res.bucket_info,
+      bucket_topics, nullptr, res.yield);
     if (rc < 0) {
       // failed to fetch bucket topics
       return rc;
@@ -1142,7 +1190,7 @@ int publish_reserve(const DoutPrefixProvider* dpp,
       ldpp_dout(res.dpp, 20)
           << "INFO: notification: '" << topic_filter.s3_id << "' on topic: '"
           << topic_cfg.dest.arn_topic << "' and bucket: '"
-          << res.bucket->get_name() << "' (unique topic: '" << topic_cfg.name
+          << res.bucket_info.bucket.name << "' (unique topic: '" << topic_cfg.name
           << "') apply to event of type: '" << to_string(event_type) << "'"
           << dendl;
 
@@ -1151,9 +1199,9 @@ int publish_reserve(const DoutPrefixProvider* dpp,
           [] (const rgw_user& u) -> std::string { return u.tenant; },
           [] (const rgw_account_id& a) -> std::string { return a; }
           ), topic_cfg.owner);
-      const RGWPubSub ps(res.store, topic_tenant, site);
-      int ret = ps.get_topic(res.dpp, topic_cfg.dest.arn_topic,
-                             topic_cfg, res.yield, nullptr);
+      int ret = rgw::pubsub::rados::read_topic(
+        res.rados, *res.dpp, topic_tenant, topic_cfg.dest.arn_topic,
+        topic_cfg, res.yield);
       if (ret < 0) {
         ldpp_dout(res.dpp, 1)
             << "INFO: failed to load topic: " << topic_cfg.dest.arn_topic
@@ -1170,46 +1218,131 @@ int publish_reserve(const DoutPrefixProvider* dpp,
             << dendl;
       }
 
-      cls_2pc_reservation::id_t res_id = cls_2pc_reservation::NO_ID;
-      uint64_t target_shard = 0; 
-      if (topic_cfg.dest.persistent) {
-        // TODO: take default reservation size from conf
-        constexpr auto DEFAULT_RESERVATION = 4 * 1024U;  // 4K
-        res.size = DEFAULT_RESERVATION;
-        librados::ObjectWriteOperation op;
-        bufferlist obl;
-        int rval;
-        const std::string bucket_name = res.bucket->get_name(); 
-        const std::string object_key = res.object_name ? *res.object_name : res.object->get_name();
-        const uint64_t num_shards = topic_cfg.dest.num_shards; 
-        target_shard = get_target_shard(
-            dpp, bucket_name, object_key, num_shards); 
-        const auto shard_name = get_shard_name(topic_cfg.dest.persistent_queue, target_shard);
-        ldpp_dout(res.dpp, 1) << "INFO: target_shard: " << shard_name << dendl;       
-        cls_2pc_queue_reserve(op, res.size, 1, &obl, &rval);
-        auto ret = rgw_rados_operate(
-            res.dpp, res.store->getRados()->get_notif_pool_ctx(), shard_name,
-            std::move(op), res.yield, librados::OPERATION_RETURNVEC);
-        if (ret < 0) {
-          ldpp_dout(res.dpp, 1)
-              << "ERROR: failed to reserve notification on queue: "
-              << shard_name << ". error: " << ret << dendl;
-          // if no space is left in queue we ask client to slow down
-          return (ret == -ENOSPC) ? -ERR_RATE_LIMITED : ret;
-        }
-        ret = cls_2pc_queue_reserve_result(obl, res_id);
-        if (ret < 0) {
-          ldpp_dout(res.dpp, 1)
-              << "ERROR: failed to parse reservation id. error: " << ret
-              << dendl;
-          return ret;
-        }
-      }
-
-      res.topics.emplace_back(topic_filter.s3_id, topic_cfg, res_id, event_type, target_shard);
+      const auto shard = topic_cfg.dest.persistent
+        ? get_target_shard(dpp, res.bucket_info.bucket.name, res.object_name, topic_cfg.dest.num_shards)
+        : 0;
+      res.topics.emplace_back(topic_filter.s3_id, topic_cfg, cls_2pc_reservation::NO_ID,
+                              event_type, shard);
     }
   }
   return 0;
+}
+
+int publish_reserve(const DoutPrefixProvider *dpp, std::span<const EventType> event_types,
+                    reservation_t& res, const RGWObjTags *req_tags)
+{
+  const int selected = select_topics(dpp, event_types, res, req_tags);
+  if (selected < 0) {
+    return selected;
+  }
+  for (auto& topic : res.topics) {
+    if (!topic.cfg.dest.persistent) {
+      continue;
+    }
+    constexpr auto reservation_size = 4 * 1024U;
+    res.size = reservation_size;
+    librados::ObjectWriteOperation op;
+    bufferlist output;
+    int result = 0;
+    cls_2pc_queue_reserve(op, res.size, 1, &output, &result);
+    const auto queue = get_shard_name(topic.cfg.dest.persistent_queue, topic.shard_id);
+    const int ret = rgw_rados_operate(
+      dpp, res.rados.get_notif_pool_ctx(), queue, std::move(op), res.yield,
+      librados::OPERATION_RETURNVEC);
+    if (ret < 0) {
+      return ret == -ENOSPC ? -ERR_RATE_LIMITED : ret;
+    }
+    if (const int decoded = cls_2pc_queue_reserve_result(output, topic.res_id); decoded < 0) {
+      return decoded;
+    }
+  }
+  return 0;
+}
+
+static void populate_delivery(event_entry_t& entry, const rgw_pubsub_topic& topic)
+{
+  entry.push_endpoint = topic.dest.push_endpoint;
+  entry.push_endpoint_args = topic.dest.push_endpoint_args;
+  entry.arn_topic = topic.dest.arn_topic;
+  entry.creation_time = ceph::coarse_real_clock::now();
+  entry.time_to_live = topic.dest.time_to_live;
+  entry.max_retries = topic.dest.max_retries;
+  entry.retry_sleep_duration = topic.dest.retry_sleep_duration;
+}
+
+auto prepare_events(reservation_t& res, const std::span<const EventType> event_types,
+                     const uint64_t size, const ceph::real_time& mtime,
+                     const std::string& etag, const std::string& version)
+  -> std::expected<std::vector<prepared_event>, int>
+{
+  if (!res.metadata_fetched_from_attributes || !res.tags_fetched_from_attributes) {
+    return std::unexpected(-EINVAL);
+  }
+  if (const int ret = select_topics(res.dpp, event_types, res, nullptr); ret < 0) {
+    return std::unexpected(ret);
+  }
+  std::vector<prepared_event> events;
+  events.reserve(res.topics.size());
+  for (const auto& topic : res.topics) {
+    auto& prepared = events.emplace_back();
+    populate_event(res, nullptr, size, mtime, etag, version, topic, prepared.entry.event);
+    populate_delivery(prepared.entry, topic.cfg);
+    if (topic.cfg.dest.persistent) {
+      prepared.queue = get_shard_name(topic.cfg.dest.persistent_queue, topic.shard_id);
+    }
+  }
+  return events;
+}
+
+int publish_commit(RGWRados& rados, const prepared_event& prepared,
+                    const DoutPrefixProvider& dpp, optional_yield y)
+{
+  if (prepared.queue.empty()) {
+    try
+     {
+      const auto endpoint = RGWPubSubEndpoint::create(
+        prepared.entry.push_endpoint, prepared.entry.arn_topic,
+        RGWHTTPArgs(prepared.entry.push_endpoint_args, &dpp), dpp.get_cct());
+      const int ret = endpoint->send(&dpp, prepared.entry.event, y);
+      if (perfcounter) {
+        perfcounter->inc(ret < 0 ? l_rgw_pubsub_push_failed : l_rgw_pubsub_push_ok);
+      }
+      return ret;
+     }
+    catch (const RGWPubSubEndpoint::configuration_error&)
+     {
+      if (perfcounter) {
+        perfcounter->inc(l_rgw_pubsub_push_failed);
+      }
+      return -EINVAL;
+     }
+  }
+
+  buffer::list bytes;
+  encode(prepared.entry, bytes);
+  librados::ObjectWriteOperation reserve;
+  buffer::list output;
+  int result = 0;
+  cls_2pc_queue_reserve(reserve, bytes.length(), 1, &output, &result);
+  int ret = rgw_rados_operate(&dpp, rados.get_notif_pool_ctx(), prepared.queue,
+    std::move(reserve), y, librados::OPERATION_RETURNVEC);
+  if (ret < 0) {
+    return ret == -ENOSPC ? -ERR_RATE_LIMITED : ret;
+  }
+  cls_2pc_reservation::id_t id = cls_2pc_reservation::NO_ID;
+  ret = cls_2pc_queue_reserve_result(output, id);
+  if (ret < 0) {
+    return ret;
+  }
+  librados::ObjectWriteOperation commit;
+  std::vector<buffer::list> data;
+  data.reserve(1);
+  data.emplace_back(std::move(bytes));
+  cls_2pc_queue_commit(commit, data, id);
+  // Wait for the storage result. A failed ACK retains the caller's durable intent;
+  // an uncertain reservation/commit can be reclaimed by the normal queue manager.
+  return rgw_rados_operate(
+    &dpp, rados.get_notif_pool_ctx(), prepared.queue, std::move(commit), y);
 }
 
 int publish_commit(rgw::sal::Object* obj,
@@ -1227,19 +1360,9 @@ int publish_commit(rgw::sal::Object* obj,
       continue;
     }
     event_entry_t event_entry;
-    populate_event(res, obj, size, mtime, etag, version, topic.event_type,
-                   event_entry.event);
-    event_entry.event.configurationId = topic.configurationId;
-    event_entry.event.opaque_data = topic.cfg.opaque_data;
-    if (topic.cfg.dest.persistent) { 
-      event_entry.push_endpoint = std::move(topic.cfg.dest.push_endpoint);
-      event_entry.push_endpoint_args =
-	std::move(topic.cfg.dest.push_endpoint_args);
-      event_entry.arn_topic = topic.cfg.dest.arn_topic;
-      event_entry.creation_time = ceph::coarse_real_clock::now();
-      event_entry.time_to_live = topic.cfg.dest.time_to_live;
-      event_entry.max_retries = topic.cfg.dest.max_retries;
-      event_entry.retry_sleep_duration = topic.cfg.dest.retry_sleep_duration;
+    populate_event(res, obj, size, mtime, etag, version, topic, event_entry.event);
+    if (topic.cfg.dest.persistent) {
+      populate_delivery(event_entry, topic.cfg);
       bufferlist bl;
       encode(event_entry, bl);
       uint64_t target_shard = topic.shard_id;
@@ -1256,7 +1379,7 @@ int publish_commit(rgw::sal::Object* obj,
         librados::ObjectWriteOperation op;
         cls_2pc_queue_abort(op, topic.res_id);
         auto ret = rgw_rados_operate(
-	  dpp, res.store->getRados()->get_notif_pool_ctx(),
+	  dpp, res.rados.get_notif_pool_ctx(),
 	  shard_name, std::move(op),
 	  res.yield);
         if (ret < 0) {
@@ -1272,7 +1395,7 @@ int publish_commit(rgw::sal::Object* obj,
         op = librados::ObjectWriteOperation();
         cls_2pc_queue_reserve(op, bl.length(), 1, &obl, &rval);
         ret = rgw_rados_operate(
-	  dpp, res.store->getRados()->get_notif_pool_ctx(),
+	  dpp, res.rados.get_notif_pool_ctx(),
           shard_name, std::move(op), res.yield, librados::OPERATION_RETURNVEC);
         if (ret < 0) {
           ldpp_dout(dpp, 1) << "ERROR: failed to reserve extra space on queue: "
@@ -1293,7 +1416,7 @@ int publish_commit(rgw::sal::Object* obj,
       topic.res_id = cls_2pc_reservation::NO_ID;
       auto pcc_arg = make_unique<PublishCommitCompleteArg>(shard_name, dpp->get_cct());
       aio_completion_ptr completion{librados::Rados::aio_create_completion(pcc_arg.get(), publish_commit_completion)};
-      auto& io_ctx = res.store->getRados()->get_notif_pool_ctx();
+      auto& io_ctx = res.rados.get_notif_pool_ctx();
       if (const int ret = io_ctx.aio_operate(shard_name, completion.get(), &op); ret < 0) {
         ldpp_dout(dpp, 1) << "ERROR: failed to commit reservation to queue: "
                           << shard_name << ". error: " << ret << dendl;
@@ -1345,7 +1468,7 @@ int publish_abort(reservation_t& res) {
     librados::ObjectWriteOperation op;
     cls_2pc_queue_abort(op, topic.res_id);
     const auto ret = rgw_rados_operate(
-      res.dpp, res.store->getRados()->get_notif_pool_ctx(),
+      res.dpp, res.rados.get_notif_pool_ctx(),
       shard_name, std::move(op), res.yield);
     if (ret < 0) {
       ldpp_dout(res.dpp, 1) << "ERROR: failed to abort reservation: "
@@ -1420,11 +1543,19 @@ reservation_t::reservation_t(const DoutPrefixProvider* _dpp,
 			     rgw::sal::Object* _src_object,
 			     const std::string* _object_name,
 			     optional_yield y) :
-  dpp(_s), store(_store), s(_s), size(0) /* XXX */,
-  object(_object), src_object(_src_object), bucket(_s->bucket.get()),
-  object_name(_object_name),
+  dpp(_s),
+  rados(*_store->getRados()),
+  bucket_info(_s->bucket->get_info()),
+  bucket_attrs(_s->bucket->get_attrs()),
+  s(_s),
+  size(0) /* XXX */,
+  object(_object),
+  src_object(_src_object),
+  sal_bucket(_s->bucket.get()),
+  object_name(_object_name ? *_object_name : _object->get_name()),
   tagset(_s->tagset),
   metadata_fetched_from_attributes(false),
+  tags_fetched_from_attributes(false),
   user_id(to_string(_s->owner.id)),
   user_tenant(_s->user->get_id().tenant),
   req_id(_s->trans_id),
@@ -1442,15 +1573,100 @@ reservation_t::reservation_t(const DoutPrefixProvider* _dpp,
 			     const std::string& _user_tenant,
 			     const std::string& _req_id,
 			     optional_yield y) :
-    dpp(_dpp), store(_store), s(nullptr), size(0) /* XXX */,
-    object(_object), src_object(_src_object), bucket(_bucket),
-    object_name(nullptr),
+    dpp(_dpp),
+    rados(*_store->getRados()),
+    bucket_info(_bucket->get_info()),
+    bucket_attrs(_bucket->get_attrs()),
+    s(nullptr),
+    size(0) /* XXX */,
+    object(_object),
+    src_object(_src_object),
+    sal_bucket(_bucket),
+    object_name(_object->get_name()),
     metadata_fetched_from_attributes(false),
+    tags_fetched_from_attributes(false),
     user_id(_user_id),
     user_tenant(_user_tenant),
     req_id(_req_id),
     yield(y)
 {}
+
+reservation_t::reservation_t(
+  const DoutPrefixProvider& dpp,
+  RGWRados& rados,
+  const RGWBucketInfo& bucket_info,
+  const sal::Attrs& bucket_attrs,
+  const rgw_obj_key& object,
+  const sal::Attrs& object_attrs,
+  const std::string_view user_id, const std::string_view user_tenant,
+  const std::string_view req_id, const optional_yield y)
+  : dpp(&dpp),
+    rados(rados),
+    bucket_info(bucket_info),
+    bucket_attrs(bucket_attrs),
+    s(nullptr),
+    size(0),
+    object(nullptr),
+    src_object(nullptr),
+    sal_bucket(nullptr),
+    object_name(object.name),
+    metadata_fetched_from_attributes(true),
+    tags_fetched_from_attributes(true),
+    user_id(user_id),
+    user_tenant(user_tenant),
+    req_id(req_id),
+    yield(y)
+{
+  capture_object_attributes(*this, object_attrs);
+}
+
+reservation_t::reservation_t(
+  const DoutPrefixProvider& dpp,
+  RGWRados& rados,
+  const req_state& s,
+  const RGWBucketInfo& bucket_info,
+  const rgw::sal::Attrs& bucket_attrs,
+  const rgw_obj_key& object,
+  const rgw::sal::Attrs& object_attrs,
+  optional_yield y)
+  : dpp(&dpp),
+    rados(rados),
+    bucket_info(bucket_info),
+    bucket_attrs(bucket_attrs),
+    s(&s),
+    size(0) /* XXX */,
+    object(nullptr),
+    src_object(nullptr),
+    sal_bucket(nullptr),
+    object_name(object.name),
+    tagset(s.tagset),
+    metadata_fetched_from_attributes(true),
+    tags_fetched_from_attributes(true),
+    user_id(to_string(s.owner.id)),
+    user_tenant(auth::request_user_id(s).tenant),
+    req_id(s.trans_id),
+    yield(y)
+{
+  capture_object_attributes(*this, object_attrs);
+}
+
+reservation_t::reservation_t(
+  const DoutPrefixProvider& dpp,
+  RGWRados& rados,
+  const req_state& s,
+  const RGWBucketInfo& bucket_info,
+  const rgw::sal::Attrs& bucket_attrs,
+  const rgw_obj_key& object,
+  const rgw::sal::Attrs& object_attrs,
+  const RGWObjTags& object_tags,
+  const optional_yield y)
+  : reservation_t(
+      dpp, rados, s, bucket_info, bucket_attrs, object, object_attrs, y)
+{
+  // PutObject reserves before request metadata is materialized as attributes.
+  filter_amz_meta(x_meta_map, s.info.x_meta_map);
+  tagset = object_tags;
+}
 
 reservation_t::~reservation_t() {
   publish_abort(*this);

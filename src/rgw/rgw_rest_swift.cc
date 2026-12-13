@@ -11,9 +11,13 @@
 
 #include "common/Formatter.h"
 #include "common/utf8.h"
+#include "common/strtol.h"
 #include "common/ceph_json.h"
 
 #include "rgw_rest_swift.h"
+#include "salad/attachment/s3/get_bucket_acl.h"
+#include "salad/attachment/s3/get_object_metadata.h"
+#include "salad/attachment/s3/put_object_acl.h"
 #include "rgw_acl_swift.h"
 #include "rgw_cors_swift.h"
 #include "rgw_formats.h"
@@ -33,9 +37,11 @@
 #include "services/svc_zone.h"
 
 #include <array>
+#include <iterator>
 #include <string_view>
 #include <sstream>
 #include <memory>
+#include <utility>
 
 #define dout_context g_ceph_context
 #define dout_subsys ceph_subsys_rgw
@@ -193,6 +199,7 @@ static void dump_account_metadata(req_state * const s,
                                   const RGWUsageStats& global_stats,
                                   const std::map<std::string, RGWUsageStats> &policies_stats,
                                   /* const */map<string, bufferlist>& attrs,
+                                  const std::map<int, std::string>& temp_url_keys,
                                   const RGWQuotaInfo& quota,
                                   int32_t max_buckets,
                                   const RGWAccessControlPolicy& policy)
@@ -221,13 +228,13 @@ static void dump_account_metadata(req_state * const s,
 
   /* Dump TempURL-related stuff */
   if (s->perm_mask == RGW_PERM_FULL_CONTROL) {
-    auto iter = s->user->get_info().temp_url_keys.find(0);
-    if (iter != std::end(s->user->get_info().temp_url_keys) && ! iter->second.empty()) {
+    auto iter = temp_url_keys.find(0);
+    if (iter != std::end(temp_url_keys) && ! iter->second.empty()) {
       dump_header(s, "X-Account-Meta-Temp-Url-Key", iter->second);
     }
 
-    iter = s->user->get_info().temp_url_keys.find(1);
-    if (iter != std::end(s->user->get_info().temp_url_keys) && ! iter->second.empty()) {
+    iter = temp_url_keys.find(1);
+    if (iter != std::end(temp_url_keys) && ! iter->second.empty()) {
       dump_header(s, "X-Account-Meta-Temp-Url-Key-2", iter->second);
     }
   }
@@ -274,12 +281,13 @@ static void dump_account_metadata(req_state * const s,
   }
 }
 
-void RGWListBuckets_ObjStore_SWIFT::send_response_begin(bool has_buckets)
+void RGWListBuckets_ObjStore_SWIFT::send_response_begin(bool)
 {
-  if (op_ret) {
-    set_req_state_err(s, op_ret);
-  } else if (!has_buckets && s->format == RGWFormat::PLAIN) {
+  if (!op_ret && std::empty(response_buffer) && s->format == RGWFormat::PLAIN) {
     op_ret = STATUS_NO_CONTENT;
+  }
+
+  if (op_ret) {
     set_req_state_err(s, op_ret);
   }
 
@@ -288,9 +296,10 @@ void RGWListBuckets_ObjStore_SWIFT::send_response_begin(bool has_buckets)
     dump_account_metadata(s,
             global_stats,
             policies_stats,
-            s->user->get_attrs(),
-            s->user->get_info().quota.user_quota,
-            s->user->get_max_buckets(),
+            account_attrs(),
+            account_info().temp_url_keys,
+            account_info().quota.user_quota,
+            account_max_buckets(),
             s->user_acl);
     dump_errno(s);
     dump_header(s, "Accept-Ranges", "bytes");
@@ -300,7 +309,7 @@ void RGWListBuckets_ObjStore_SWIFT::send_response_begin(bool has_buckets)
   if (! op_ret) {
     dump_start(s);
     s->formatter->open_array_section_with_attrs("account",
-            FormatterAttrs("name", s->user->get_display_name().c_str(), NULL));
+            FormatterAttrs("name", account_display_name().c_str(), NULL));
 
     sent_data = true;
   }
@@ -311,28 +320,34 @@ static bool bucket_prefix_less(const RGWBucketEnt& e, std::string_view p)
   return e.bucket.name < p;
 }
 
-void RGWListBuckets_ObjStore_SWIFT::handle_listing_chunk(std::span<RGWBucketEnt> buckets)
+bool RGWListBuckets_ObjStore_SWIFT::handle_listing_chunk(std::span<RGWBucketEnt> buckets)
 {
-  if (!wants_reversed) {
-    return send_response_data(buckets);
+  if (0 == limit) {
+    return true;
   }
 
-  /* Just store in the reversal buffer. Its content will be handled later,
-   * in send_response_end(). */
-  if (prefix.empty()) {
-    reverse_buffer.insert(reverse_buffer.begin(),
-                          std::make_move_iterator(buckets.rbegin()),
-                          std::make_move_iterator(buckets.rend()));
-    return;
-  }
-
-  // only keep the entries that match the prefix
+  // Retain only the bounded response; the common loop still totals every row:
   auto i = std::lower_bound(buckets.begin(), buckets.end(),
                             prefix, bucket_prefix_less);
   for (; i != buckets.end() && boost::algorithm::starts_with(i->bucket.name, prefix);
        ++i) {
-    reverse_buffer.push_front(std::move(*i));
+    if (i->bucket.name <= marker || (!end_marker.empty() && i->bucket.name >= end_marker)) {
+      continue;
+    }
+    if (!wants_reversed && std::cmp_greater_equal(std::size(response_buffer), limit)) {
+      continue;
+    }
+    if (wants_reversed) {
+      if (std::cmp_greater_equal(std::size(response_buffer), limit)) {
+        response_buffer.pop_back();
+      }
+      response_buffer.push_front(std::move(*i));
+      continue;
+    }
+    response_buffer.push_back(std::move(*i));
   }
+
+  return true;
 }
 
 void RGWListBuckets_ObjStore_SWIFT::send_response_data(std::span<const RGWBucketEnt> buckets)
@@ -373,13 +388,10 @@ void RGWListBuckets_ObjStore_SWIFT::dump_bucket_entry(const RGWBucketEnt& ent)
 
 void RGWListBuckets_ObjStore_SWIFT::send_response_end()
 {
-  if (wants_reversed) {
-    for (const auto& ent : reverse_buffer) {
+  if (sent_data) {
+    for (const auto& ent : response_buffer) {
       dump_bucket_entry(ent);
     }
-  }
-
-  if (sent_data) {
     s->formatter->close_section();
   }
 
@@ -388,9 +400,10 @@ void RGWListBuckets_ObjStore_SWIFT::send_response_end()
     dump_account_metadata(s,
             global_stats,
             policies_stats,
-            s->user->get_attrs(),
-            s->user->get_info().quota.user_quota,
-            s->user->get_max_buckets(),
+            account_attrs(),
+            account_info().temp_url_keys,
+            account_info().quota.user_quota,
+            account_max_buckets(),
             s->user_acl);
     dump_errno(s);
     end_header(s, this, nullptr, s->formatter->get_len(), true);
@@ -653,6 +666,10 @@ static void dump_container_metadata(req_state *s,
 void RGWStatAccount_ObjStore_SWIFT::execute(optional_yield y)
 {
   RGWStatAccount_ObjStore::execute(y);
+  if (0 > op_ret) {
+    return;
+  }
+
   op_ret = s->user->read_attrs(s, s->yield);
   attrs = s->user->get_attrs();
 }
@@ -665,6 +682,7 @@ void RGWStatAccount_ObjStore_SWIFT::send_response()
             global_stats,
             policies_stats,
             attrs,
+            s->user->get_info().temp_url_keys,
             s->user->get_info().quota.user_quota,
             s->user->get_max_buckets(),
             s->user_acl);
@@ -2089,23 +2107,6 @@ void RGWFormPost::init(rgw::sal::Driver* const driver,
   return RGWPostObj_ObjStore::init(driver, s, dialect_handler);
 }
 
-std::size_t RGWFormPost::get_max_file_size() /*const*/
-{
-  std::string max_str = get_part_str(ctrl_parts, "max_file_size", "0");
-
-  std::string err;
-  const std::size_t max_file_size =
-    static_cast<uint64_t>(strict_strtoll(max_str.c_str(), 10, &err));
-
-  if (! err.empty()) {
-    ldpp_dout(this, 5) << "failed to parse FormPost's max_file_size: " << err
-                     << dendl;
-    return 0;
-  }
-
-  return max_file_size;
-}
-
 bool RGWFormPost::is_non_expired()
 {
   std::string expires = get_part_str(ctrl_parts, "expires", "0");
@@ -2256,8 +2257,6 @@ int RGWFormPost::get_params(optional_yield y)
     return ret;
   }
 
-  policy.create_default(s->owner.id, s->owner.display_name);
-
   /* Let's start parsing the HTTP body by parsing each form part step-
    * by-step till encountering the first part with file data. */
   do {
@@ -2315,9 +2314,6 @@ int RGWFormPost::get_params(optional_yield y)
     }
   } while (! stream_done);
 
-  min_len = 0;
-  max_len = get_max_file_size();
-
   if (! current_data_part) {
     err_msg = "FormPost: no files to process";
     return -EINVAL;
@@ -2333,6 +2329,19 @@ int RGWFormPost::get_params(optional_yield y)
     return -EPERM;
   }
 
+  const auto size_limit = ceph::parse<off_t>(get_part_str(ctrl_parts, "max_file_size", "0"));
+  const auto count_limit = ceph::parse<std::uint64_t>(
+    get_part_str(ctrl_parts, "max_file_count", "0"));
+  if (!size_limit || *size_limit < 0 || !count_limit || *count_limit == 0) {
+    err_msg = "FormPost: Invalid file limits";
+    return -EINVAL;
+  }
+  min_len = 0;
+  max_len = *size_limit;
+  max_file_count = *count_limit;
+  files_seen = 1;
+  s->owner = s->auth.identity->get_aclowner();
+  policy.create_default(s->owner.id, s->owner.display_name);
   return 0;
 }
 
@@ -2371,6 +2380,7 @@ bool RGWFormPost::is_next_file_to_upload()
     struct post_form_part part;
     int r = read_form_part_header(&part, stream_done);
     if (r < 0) {
+      op_ret = r;
       return false;
     }
 
@@ -2380,6 +2390,12 @@ bool RGWFormPost::is_next_file_to_upload()
       const auto& filename_iter = params.find("filename");
 
       if (std::end(params) != filename_iter && ! filename_iter->second.empty()) {
+        if (files_seen == max_file_count) {
+          err_msg = "FormPost: Max file count exceeded";
+          op_ret = -EINVAL;
+          return false;
+        }
+        ++files_seen;
         current_data_part = std::move(part);
         return true;
       }
@@ -2823,7 +2839,7 @@ int RGWSwiftWebsiteHandler::retarget_object(RGWOp* op, RGWOp** new_op)
 RGWOp *RGWHandler_REST_Bucket_SWIFT::get_obj_op(bool get_data)
 {
   if (is_acl_op()) {
-    return new RGWGetACLs_ObjStore_SWIFT;
+    return new rgw::salad::attachment::s3::get_bucket_acl;
   }
 
   if (get_data)
@@ -2845,7 +2861,7 @@ RGWOp *RGWHandler_REST_Bucket_SWIFT::op_head()
 RGWOp *RGWHandler_REST_Bucket_SWIFT::op_put()
 {
   if (is_acl_op()) {
-    return new RGWPutACLs_ObjStore_SWIFT;
+    return new RGWPutBucketACLs_ObjStore_SWIFT;
   }
   if(s->info.args.exists("extract-archive")) {
     return new RGWBulkUploadOp_ObjStore_SWIFT;
@@ -2876,7 +2892,7 @@ RGWOp *RGWHandler_REST_Bucket_SWIFT::op_options()
 RGWOp *RGWHandler_REST_Obj_SWIFT::get_obj_op(bool get_data)
 {
   if (is_acl_op()) {
-    return new RGWGetACLs_ObjStore_SWIFT;
+    return new rgw::salad::attachment::s3::get_object_acl;
   }
 
   RGWGetObj_ObjStore_SWIFT *get_obj_op = new RGWGetObj_ObjStore_SWIFT;
@@ -2897,7 +2913,7 @@ RGWOp *RGWHandler_REST_Obj_SWIFT::op_head()
 RGWOp *RGWHandler_REST_Obj_SWIFT::op_put()
 {
   if (is_acl_op()) {
-    return new RGWPutACLs_ObjStore_SWIFT;
+    return new rgw::salad::attachment::s3::put_object_acl;
   }
   if(s->info.args.exists("extract-archive")) {
     return new RGWBulkUploadOp_ObjStore_SWIFT;

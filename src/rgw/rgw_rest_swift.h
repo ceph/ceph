@@ -2,8 +2,10 @@
 // vim: ts=8 sw=2 sts=2 expandtab ft=cpp
 
 #pragma once
+
 #define TIME_BUF_SIZE 128
 
+#include <cstdint>
 #include <string_view>
 
 #include <boost/optional.hpp>
@@ -39,7 +41,7 @@ class RGWListBuckets_ObjStore_SWIFT : public RGWListBuckets_ObjStore {
   bool need_stats{true};
   bool wants_reversed{false};
   std::string prefix;
-  std::deque<RGWBucketEnt> reverse_buffer;
+  std::deque<RGWBucketEnt> response_buffer;
 
   uint64_t get_default_max() const override {
     return 0;
@@ -47,7 +49,7 @@ class RGWListBuckets_ObjStore_SWIFT : public RGWListBuckets_ObjStore {
 
 public:
   int get_params(optional_yield y) override;
-  void handle_listing_chunk(std::span<RGWBucketEnt> buckets) override;
+  bool handle_listing_chunk(std::span<RGWBucketEnt> buckets) override;
   void send_response_begin(bool has_buckets) override;
   void send_response_data(std::span<const RGWBucketEnt> buckets) override;
   void dump_bucket_entry(const RGWBucketEnt& ent);
@@ -175,18 +177,11 @@ public:
   void send_partial_response(off_t ofs) override;
 };
 
-class RGWGetACLs_ObjStore_SWIFT : public RGWGetACLs_ObjStore {
+class RGWPutBucketACLs_ObjStore_SWIFT : public RGWPutBucketACLs_ObjStore
+{
 public:
-  RGWGetACLs_ObjStore_SWIFT() {}
-  ~RGWGetACLs_ObjStore_SWIFT() override {}
-
-  void send_response() override {}
-};
-
-class RGWPutACLs_ObjStore_SWIFT : public RGWPutACLs_ObjStore {
-public:
-  RGWPutACLs_ObjStore_SWIFT() : RGWPutACLs_ObjStore() {}
-  ~RGWPutACLs_ObjStore_SWIFT() override {}
+  RGWPutBucketACLs_ObjStore_SWIFT() : RGWPutBucketACLs_ObjStore() {}
+  ~RGWPutBucketACLs_ObjStore_SWIFT() override {}
 
   void send_response() override {}
 };
@@ -251,7 +246,6 @@ public:
 class RGWFormPost : public RGWPostObj_ObjStore {
   std::string get_current_filename() const override;
   std::string get_current_content_type() const override;
-  std::size_t get_max_file_size() /*const*/;
   bool is_next_file_to_upload() override;
   bool is_integral();
   bool is_non_expired();
@@ -261,6 +255,8 @@ class RGWFormPost : public RGWPostObj_ObjStore {
   boost::optional<post_form_part> current_data_part;
   std::string prefix;
   bool stream_done = false;
+  std::uint64_t max_file_count = 0;
+  std::uint64_t files_seen = 0;
 
   class SignatureHelper;
   using BadSignatureHelper = SignatureHelper;

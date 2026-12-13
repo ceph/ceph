@@ -3,11 +3,19 @@
 
 #include "include/types.h"
 
-#include <cerrno>
+#include <algorithm>
+#include <functional>
 #include <map>
+#include <ranges>
+#include <set>
+#include <cerrno>
+#include <limits>
 #include <string>
 #include <vector>
 #include <utility>
+#include <iterator>
+#include <string_view>
+#include <type_traits>
 
 #include <fmt/format.h>
 
@@ -16,6 +24,14 @@
 #include "objclass/objclass.h"
 #include "cls/rgw/cls_rgw_ops.h"
 #include "cls/rgw/cls_rgw_const.h"
+#include "cls/rgw/cls_rgw_datum.h"
+#include "cls/rgw/cls_rgw_protocol.h"
+#include "cls/rgw/cls_rgw_multipart_protocol.h"
+#include "cls/rgw/cls_rgw_salad_completion.h"
+#include "cls/rgw/cls_rgw_salad_source.h"
+#include "rgw/datum/adapters/cls/write.h"
+#include "driver/rados/rgw_multipart_index.h"
+#include "rgw_multipart_meta_filter.h"
 #include "common/strtol.h"
 #include "common/escape.h"
 #include "osd/osd_types.h"
@@ -58,17 +74,35 @@ constexpr unsigned char BI_PREFIX_CHAR = 0x80;
 #define BI_BUCKET_OBJ_INSTANCE_INDEX  2
 #define BI_BUCKET_OLH_DATA_INDEX      3
 #define BI_BUCKET_RESHARD_LOG_INDEX   4
+#define BI_BUCKET_SALAD_OUTBOX_EVENT_INDEX   5
+#define BI_BUCKET_SALAD_OUTBOX_RECEIPT_INDEX 6
+#define BI_BUCKET_SALAD_OUTBOX_STAGE_INDEX   7
+#define BI_BUCKET_SALAD_SOURCE_WORK_INDEX     8
+#define BI_BUCKET_SALAD_SOURCE_OPEN_INDEX     9
+#define BI_BUCKET_SALAD_SOURCE_STATE_INDEX   10
+#define BI_BUCKET_SALAD_RETENTION_INDEX      11
+#define BI_BUCKET_SALAD_CATALOG_GENERATION_INDEX 12
+#define BI_BUCKET_MULTIPART_ORDER_INDEX 13
 
-#define BI_BUCKET_LAST_INDEX          5
+#define BI_BUCKET_LAST_INDEX         14
 
 static std::string bucket_index_prefixes[] = { "", /* special handling for the objs list index */
 					       "0_",     /* bucket log index */
 					       "1000_",  /* obj instance index */
 					       "1001_",  /* olh data index */
 					       "2001_",   /* reshard log index */
+					       "3000_",   /* SALad outbox event */
+					       "3001_",   /* SALad outbox receipt */
+					       "3002_",   /* SALad staged outbox */
+					       "3003_",   /* SALad source work */
+					       "3004_",   /* SALad open-work index */
+					       "3005_",   /* SALad source state */
+					       "3006_",   /* SALad retention */
+					       "3007_",   /* SALad catalog generation */
+					       string(::rgw::multipart::ordered_upload_prefix.substr(1)),
 
 					       /* this must be the last index */
-					       "9999_",};
+					       "9999_" };
 
 // this string is greater than all ascii plain entries and less than
 // all special entries
@@ -136,6 +170,1481 @@ static void get_index_ver_key(cls_method_context_t hctx, uint64_t index_ver, str
            (unsigned long long)cls_current_version(hctx),
            cls_current_subop_num(hctx));
   *key = buf;
+}
+
+static const std::string SALAD_OUTBOX_EVENT_PREFIX =
+  std::string(1, static_cast<char>(BI_PREFIX_CHAR)) +
+  bucket_index_prefixes[BI_BUCKET_SALAD_OUTBOX_EVENT_INDEX];
+static const std::string SALAD_OUTBOX_STAGE_PREFIX =
+  std::string(1, static_cast<char>(BI_PREFIX_CHAR)) +
+  bucket_index_prefixes[BI_BUCKET_SALAD_OUTBOX_STAGE_INDEX];
+static const std::string SALAD_SOURCE_WORK_PREFIX =
+  std::string(1, static_cast<char>(BI_PREFIX_CHAR)) +
+  bucket_index_prefixes[BI_BUCKET_SALAD_SOURCE_WORK_INDEX];
+static const std::string SALAD_SOURCE_OPEN_PREFIX =
+  std::string(1, static_cast<char>(BI_PREFIX_CHAR)) +
+  bucket_index_prefixes[BI_BUCKET_SALAD_SOURCE_OPEN_INDEX];
+static const std::string SALAD_SOURCE_STATE_KEY =
+  std::string(1, static_cast<char>(BI_PREFIX_CHAR)) +
+  bucket_index_prefixes[BI_BUCKET_SALAD_SOURCE_STATE_INDEX];
+static const std::string SALAD_RETENTION_PREFIX =
+  std::string(1, static_cast<char>(BI_PREFIX_CHAR)) +
+  bucket_index_prefixes[BI_BUCKET_SALAD_RETENTION_INDEX];
+static const std::string SALAD_CATALOG_GENERATION_KEY =
+  std::string(1, static_cast<char>(BI_PREFIX_CHAR)) +
+  bucket_index_prefixes[BI_BUCKET_SALAD_CATALOG_GENERATION_INDEX];
+// Keep the administrative epoch out of the record read by every operation:
+static const std::string SALAD_CATALOG_EXECUTION_KEY =
+  SALAD_CATALOG_GENERATION_KEY + "execution";
+static const std::string SALAD_CATALOG_PREPARATION_KEY =
+  SALAD_CATALOG_GENERATION_KEY + "preparation";
+// Named records fence replays; ordered active rows expose the oldest pin in
+// one OMAP read:
+static const std::string SALAD_RETENTION_RECORD_PREFIX =
+  SALAD_RETENTION_PREFIX + "0_";
+static const std::string SALAD_RETENTION_ACTIVE_PREFIX =
+  SALAD_RETENTION_PREFIX + "1_";
+
+static bool valid_salad_source_text(
+  const std::string_view value,
+  const std::size_t maximum,
+  const bool empty = true)
+{
+  return (empty || !value.empty()) && value.size() <= maximum &&
+         std::string_view::npos == value.find('\0');
+}
+
+static int validate_salad_source_identity(
+  const rgw_cls_salad_source_identity& identity)
+{
+  if (rgw_cls_salad_source_identity::schema != identity.schema_version ||
+      !valid_salad_source_text(
+        identity.token,
+        rgw_cls_salad_source_identity::maximum_token_bytes, false) ||
+      !valid_salad_source_text(
+        identity.tenant,
+        rgw_cls_salad_source_identity::maximum_identity_bytes) ||
+      !valid_salad_source_text(
+        identity.bucket_name,
+        rgw_cls_salad_source_identity::maximum_identity_bytes, false) ||
+      !valid_salad_source_text(
+        identity.bucket_instance,
+        rgw_cls_salad_source_identity::maximum_identity_bytes, false) ||
+      !valid_salad_source_text(
+        identity.object_name,
+        rgw_cls_salad_source_identity::maximum_object_bytes, false) ||
+      !identity.object_namespace.empty() ||
+      !valid_salad_source_text(
+        identity.object_instance,
+        rgw_cls_salad_source_identity::maximum_identity_bytes) ||
+      !valid_salad_source_text(
+        identity.locator,
+        rgw_cls_salad_source_identity::maximum_locator_bytes)) {
+    return -EINVAL;
+  }
+
+  switch (identity.kind) {
+  default:
+    return -EINVAL;
+  case rgw_cls_salad_source_work_kind::write:
+  case rgw_cls_salad_source_work_kind::remove:
+  case rgw_cls_salad_source_work_kind::link:
+  case rgw_cls_salad_source_work_kind::unlink:
+  case rgw_cls_salad_source_work_kind::repair:
+    return 0;
+  }
+}
+
+static bool salad_source_identity_matches(
+  const rgw_cls_salad_source_identity& identity,
+  const cls_rgw_obj_key& key,
+  const std::string& locator)
+{
+  const auto object = rgw_obj_key {key};
+
+  return object.name == identity.object_name &&
+         object.ns == identity.object_namespace &&
+         key.instance == identity.object_instance &&
+         locator == identity.locator;
+}
+
+static bool same_salad_source_object(
+  const rgw_cls_salad_source_identity& left,
+  const rgw_cls_salad_source_identity& right)
+{
+  return left.tenant == right.tenant &&
+         left.bucket_name == right.bucket_name &&
+         left.bucket_instance == right.bucket_instance &&
+         left.object_name == right.object_name &&
+         left.object_namespace == right.object_namespace &&
+         left.object_instance == right.object_instance &&
+         left.locator == right.locator;
+}
+
+static bool salad_source_work_terminal(
+  const rgw_cls_salad_source_work& work)
+{
+  return rgw_cls_salad_source_work_state::published == work.state ||
+         rgw_cls_salad_source_work_state::no_op == work.state ||
+         rgw_cls_salad_source_work_state::invalidated == work.state;
+}
+
+static void suppress_salad_outbox(
+  std::optional<rgw_cls_salad_outbox_entry>& event);
+
+static void invalidate_salad_outbox(
+  std::optional<rgw_cls_salad_outbox_entry>& event,
+  std::string reason);
+
+static int validate_salad_source_work(
+  const rgw_cls_salad_source_work& work)
+{
+  if (rgw_cls_salad_source_work::schema != work.schema_version ||
+      0 == work.position || validate_salad_source_identity(work.identity) < 0 ||
+      rgw_cls_salad_source_work::maximum_repair_attempts < work.attempts ||
+      rgw_cls_salad_source_work::maximum_invalidation_bytes <
+        work.invalidation_reason.size() ||
+      std::string::npos != work.invalidation_reason.find('\0')) {
+    return -EINVAL;
+  }
+
+  switch (work.state) {
+  default:
+    return -EINVAL;
+  case rgw_cls_salad_source_work_state::open:
+  case rgw_cls_salad_source_work_state::awaiting_join:
+    return 0 == work.event_position &&
+           0 == work.invalidation_generation &&
+           work.invalidation_reason.empty()
+      ? 0
+      : -EINVAL;
+  case rgw_cls_salad_source_work_state::no_op:
+    return 0 == work.retry_after && 0 == work.event_position &&
+           0 == work.invalidation_generation &&
+           work.invalidation_reason.empty()
+      ? 0
+      : -EINVAL;
+  case rgw_cls_salad_source_work_state::published:
+    return 0 == work.retry_after && 0 != work.event_position &&
+           0 == work.invalidation_generation &&
+           work.invalidation_reason.empty()
+      ? 0
+      : -EINVAL;
+  case rgw_cls_salad_source_work_state::invalidated:
+    return 0 == work.retry_after && 0 == work.event_position &&
+           0 != work.invalidation_generation &&
+           !work.invalidation_reason.empty()
+      ? 0
+      : -EINVAL;
+  }
+}
+
+static bool salad_source_entry_admitted(
+  const rgw_bucket_dir_entry& entry)
+{
+  const auto object = rgw_obj_key {entry.key};
+  const auto delete_marker = entry.is_delete_marker();
+  const auto visible_category = RGWObjCategory::Main == entry.meta.category ||
+    RGWObjCategory::CloudTiered == entry.meta.category ||
+    (delete_marker && RGWObjCategory::None == entry.meta.category);
+  const auto valid_existence = delete_marker
+    ? !entry.exists
+    : entry.exists;
+
+  return object.ns.empty() && entry.is_valid() &&
+         !entry.is_common_prefix() && visible_category &&
+         valid_existence;
+}
+
+static bool salad_source_entry_current(
+  const rgw_bucket_dir_entry& entry)
+{
+  return entry.is_current() &&
+         (entry.key.instance.empty() ||
+          0 != (entry.flags & rgw_bucket_dir_entry::FLAG_VER));
+}
+
+static rgw_bucket_dir_entry salad_source_entry_for(
+  const rgw_cls_salad_source_exact_change& change)
+{
+  rgw_bucket_dir_entry entry;
+  entry.key = change.key;
+  entry.ver = change.head_version;
+  entry.locator = change.locator;
+  entry.exists = change.exists;
+  entry.meta = change.meta;
+  entry.flags = change.flags;
+  entry.versioned_epoch = change.versioned_epoch;
+
+  return entry;
+}
+
+static int append_salad_source_exact_change(
+  std::optional<rgw_cls_salad_outbox_entry>& event,
+  const rgw_bucket_dir_entry& entry,
+  const rgw_cls_salad_source_exact_action action)
+{
+  if (!event) {
+    return 0;
+  }
+
+  if (!event->apply_mutations) {
+    return 0;
+  }
+
+  if (!salad_source_entry_admitted(entry)) {
+    invalidate_salad_outbox(
+      event, "source mutation crossed the projection boundary");
+
+    return 0;
+  }
+
+  const auto object = rgw_obj_key {entry.key};
+
+  if (object.name != event->source.object_name ||
+      object.ns != event->source.object_namespace) {
+    return -EINVAL;
+  }
+
+  return cls::rgw::salad::record_exact_change(event->exact_changes, entry, action);
+}
+
+template <typename ValueT>
+static int read_salad_value(cls_method_context_t hctx,
+                            const std::string& key,
+                            std::optional<ValueT>& value)
+{
+  bufferlist encoded;
+  const auto result = cls_cxx_map_get_val(hctx, key, &encoded);
+  if (-ENOENT == result) {
+    value.reset();
+
+    return 0;
+  }
+
+  if (result < 0) {
+    return result;
+  }
+
+  auto input = std::cbegin(encoded);
+  try {
+    ValueT decoded;
+    decode(decoded, input);
+    value = std::move(decoded);
+  } catch (const ceph::buffer::error&) {
+    return -EIO;
+  }
+
+  return 0;
+}
+
+template <typename ValueT>
+static int write_salad_value(cls_method_context_t hctx,
+                             const std::string& key,
+                             const ValueT& value)
+{
+  bufferlist encoded;
+  encode(value, encoded);
+
+  return cls_cxx_map_set_val(hctx, key, &encoded);
+}
+
+static int read_salad_catalog_generation(
+  cls_method_context_t hctx,
+  std::optional<uint64_t>& active_generation)
+{
+  std::optional<rgw_cls_salad_catalog_generation> record;
+  const auto result = read_salad_value(
+    hctx, SALAD_CATALOG_GENERATION_KEY, record);
+
+  if (result < 0) {
+    return result;
+  }
+
+  // A legacy shard has no record and belongs to RADOS generation zero:
+  if (!record) {
+    active_generation = 0;
+
+    return 0;
+  }
+
+  if (rgw_cls_salad_catalog_generation::schema !=
+      record->schema_version) {
+    return -EIO;
+  }
+
+  active_generation = record->active_generation;
+
+  return 0;
+}
+
+static int write_salad_catalog_generation(
+  cls_method_context_t hctx,
+  std::optional<uint64_t> active_generation)
+{
+  return write_salad_value(
+    hctx, SALAD_CATALOG_GENERATION_KEY,
+    rgw_cls_salad_catalog_generation {
+      .active_generation = active_generation
+    });
+}
+
+static int read_salad_catalog_execution(
+  cls_method_context_t hctx,
+  uint64_t& execution_epoch)
+{
+  std::optional<uint64_t> stored;
+  const auto result = read_salad_value(
+    hctx, SALAD_CATALOG_EXECUTION_KEY, stored);
+
+  if (result < 0) {
+    return result;
+  }
+
+  execution_epoch = stored.value_or(0);
+
+  return 0;
+}
+
+static bool valid_salad_catalog_preparation(
+  const rgw_cls_salad_catalog_preparation& preparation)
+{
+  return rgw_cls_salad_catalog_preparation::schema ==
+           preparation.schema_version &&
+         0 != preparation.transition && 0 != preparation.generation &&
+         !std::empty(preparation.source_revision) &&
+         std::size(preparation.source_revision) <=
+           rgw_cls_salad_catalog_preparation::maximum_source_revision_bytes;
+}
+
+static int read_salad_catalog_preparation(
+  cls_method_context_t hctx,
+  std::optional<rgw_cls_salad_catalog_preparation>& preparation)
+{
+  const auto result = read_salad_value(
+    hctx, SALAD_CATALOG_PREPARATION_KEY, preparation);
+
+  if (result < 0) {
+    return result;
+  }
+
+  if (preparation && !valid_salad_catalog_preparation(*preparation)) {
+    return -EIO;
+  }
+
+  return 0;
+}
+
+static int write_salad_catalog_transition(
+  cls_method_context_t hctx,
+  const std::optional<uint64_t> active_generation,
+  const uint64_t execution_epoch,
+  const std::optional<rgw_cls_salad_catalog_preparation>& preparation)
+{
+  bufferlist generation;
+  encode(rgw_cls_salad_catalog_generation {
+    .active_generation = active_generation
+  }, generation);
+
+  bufferlist execution;
+  encode(execution_epoch, execution);
+
+  map<string, bufferlist> values;
+  values.emplace(SALAD_CATALOG_GENERATION_KEY, std::move(generation));
+  values.emplace(SALAD_CATALOG_EXECUTION_KEY, std::move(execution));
+
+  if (preparation) {
+    bufferlist encoded;
+    encode(*preparation, encoded);
+    values.emplace(SALAD_CATALOG_PREPARATION_KEY, std::move(encoded));
+  }
+
+  const auto result = cls_cxx_map_set_vals(hctx, &values);
+
+  if (result < 0 || preparation) {
+    return result;
+  }
+
+  return cls_cxx_map_remove_key(hctx, SALAD_CATALOG_PREPARATION_KEY);
+}
+
+static int require_salad_bucket_index(cls_method_context_t hctx)
+{
+  bufferlist encoded;
+  const auto result = cls_cxx_map_read_header(hctx, &encoded);
+
+  if (result < 0) {
+    return result;
+  }
+
+  if (0 == std::size(encoded)) {
+    return -EIO;
+  }
+
+  auto input = std::cbegin(encoded);
+  try {
+    rgw_bucket_dir_header header;
+    decode(header, input);
+  } catch (const ceph::buffer::error&) {
+    return -EIO;
+  }
+
+  return 0;
+}
+
+static std::string salad_source_work_key(const std::string& token)
+{
+  return SALAD_SOURCE_WORK_PREFIX + token;
+}
+
+static std::string salad_source_open_key(const uint64_t position)
+{
+  return SALAD_SOURCE_OPEN_PREFIX + fmt::format("{:016x}", position);
+}
+
+static bool valid_salad_source_partition(
+  const rgw_cls_salad_source_partition& partition)
+{
+  if (!valid_salad_source_text(
+        partition.invalidation_reason,
+        rgw_cls_salad_source_work::maximum_invalidation_bytes)) {
+    return false;
+  }
+
+  // Version 1 had no source binding and treated any nonzero generation as invalid:
+  if (1 == partition.schema_version) {
+    return std::empty(partition.source_epoch) &&
+           0 == partition.source_invalidation_generation &&
+           (0 == partition.invalidation_generation) ==
+             std::empty(partition.invalidation_reason);
+  }
+
+  if (rgw_cls_salad_source_partition::schema !=
+        partition.schema_version) {
+    return false;
+  }
+
+  if (std::empty(partition.source_epoch)) {
+    return 0 == partition.source_invalidation_generation &&
+           (0 == partition.invalidation_generation) ==
+             std::empty(partition.invalidation_reason);
+  }
+
+  return partition.source_invalidation_generation <=
+           partition.invalidation_generation &&
+         (partition.source_invalidation_generation ==
+            partition.invalidation_generation) ==
+           std::empty(partition.invalidation_reason) &&
+         valid_salad_source_text(
+           partition.source_epoch,
+           rgw_cls_salad_source_partition::maximum_epoch_bytes,
+           false);
+}
+
+static int read_salad_source_partition(
+  cls_method_context_t hctx,
+  rgw_cls_salad_source_partition& partition)
+{
+  std::optional<rgw_cls_salad_source_partition> stored;
+  const auto result = read_salad_value(
+    hctx, SALAD_SOURCE_STATE_KEY, stored);
+  if (result < 0) {
+    return result;
+  }
+
+  partition = stored.value_or(rgw_cls_salad_source_partition {});
+
+  return valid_salad_source_partition(partition) ? 0 : -EIO;
+}
+
+static int read_salad_source_work(
+  cls_method_context_t hctx,
+  const std::string& token,
+  std::optional<rgw_cls_salad_source_work>& work)
+{
+  const auto result = read_salad_value(
+    hctx, salad_source_work_key(token), work);
+  if (result < 0 || !work) {
+    return result;
+  }
+
+  return validate_salad_source_work(*work) < 0 ? -EIO : 0;
+}
+
+static int write_salad_source_work(
+  cls_method_context_t hctx,
+  const rgw_cls_salad_source_work& work)
+{
+  if (validate_salad_source_work(work) < 0) {
+    return -EINVAL;
+  }
+
+  return write_salad_value(
+    hctx, salad_source_work_key(work.identity.token), work);
+}
+
+struct salad_source_assignment final {
+  rgw_cls_salad_source_work work;
+  std::optional<rgw_cls_salad_source_partition> updated_partition;
+  bool replayed = false;
+};
+
+static int assign_salad_source_work(
+  cls_method_context_t hctx,
+  const rgw_cls_salad_source_identity& identity,
+  salad_source_assignment& assignment)
+{
+  if (validate_salad_source_identity(identity) < 0) {
+    return -EINVAL;
+  }
+
+  std::optional<rgw_cls_salad_source_work> stored;
+  int result = read_salad_source_work(hctx, identity.token, stored);
+  if (result < 0) {
+    return result;
+  }
+  if (stored) {
+    if (stored->identity != identity) {
+      return -EINVAL;
+    }
+
+    assignment.work = std::move(*stored);
+    assignment.replayed = true;
+
+    return 0;
+  }
+
+  rgw_cls_salad_source_partition partition;
+  result = read_salad_source_partition(hctx, partition);
+  if (result < 0) {
+    return result;
+  }
+
+  if (std::numeric_limits<uint64_t>::max() == partition.work_high_water) {
+    return -EOVERFLOW;
+  }
+
+  assignment.work = {
+    .position = ++partition.work_high_water,
+    .identity = identity
+  };
+  result = write_salad_source_work(hctx, assignment.work);
+  if (result < 0) {
+    return result;
+  }
+
+  bufferlist token;
+  encode(identity.token, token);
+  result = cls_cxx_map_set_val(
+    hctx, salad_source_open_key(assignment.work.position), &token);
+  if (result < 0) {
+    return result;
+  }
+
+  result = write_salad_value(hctx, SALAD_SOURCE_STATE_KEY, partition);
+  if (result < 0) {
+    return result;
+  }
+
+  assignment.updated_partition.emplace(std::move(partition));
+
+  return 0;
+}
+
+static int finish_salad_source_work(
+  cls_method_context_t hctx,
+  rgw_cls_salad_source_work work,
+  const rgw_cls_salad_source_work_state state,
+  const uint64_t event_position = 0,
+  const uint64_t invalidation_generation = 0,
+  std::string invalidation_reason = {})
+{
+  if (salad_source_work_terminal(work)) {
+    return work.state == state && work.event_position == event_position &&
+           work.invalidation_generation == invalidation_generation &&
+           work.invalidation_reason == invalidation_reason
+      ? 0
+      : -EINVAL;
+  }
+
+  if (rgw_cls_salad_source_work_state::published != state &&
+      rgw_cls_salad_source_work_state::no_op != state &&
+      rgw_cls_salad_source_work_state::invalidated != state) {
+    return -EINVAL;
+  }
+
+  if (rgw_cls_salad_source_work_state::no_op == state &&
+      rgw_cls_salad_source_work_state::open != work.state) {
+    return -EINVAL;
+  }
+
+  if ((rgw_cls_salad_source_work_state::published == state) !=
+        (0 != event_position) ||
+      (rgw_cls_salad_source_work_state::invalidated == state) !=
+        (0 != invalidation_generation) ||
+      (rgw_cls_salad_source_work_state::invalidated == state) !=
+        !invalidation_reason.empty()) {
+    return -EINVAL;
+  }
+
+  work.state = state;
+  work.retry_after = 0;
+  work.event_position = event_position;
+  work.invalidation_generation = invalidation_generation;
+  work.invalidation_reason = std::move(invalidation_reason);
+  int result = write_salad_source_work(hctx, work);
+  if (result < 0) {
+    return result;
+  }
+
+  return cls_cxx_map_remove_key(
+    hctx, salad_source_open_key(work.position));
+}
+
+static int invalidate_salad_source_partition(
+  cls_method_context_t hctx,
+  const std::string& reason,
+  rgw_cls_salad_source_partition& partition,
+  std::optional<rgw_cls_salad_source_partition> current = std::nullopt)
+{
+  if (!valid_salad_source_text(
+        reason, rgw_cls_salad_source_work::maximum_invalidation_bytes,
+        false)) {
+    return -EINVAL;
+  }
+
+  if (current) {
+    partition = std::move(*current);
+  }
+
+  if (!current) {
+    const auto result = read_salad_source_partition(hctx, partition);
+    if (result < 0) {
+      return result;
+    }
+  }
+
+  if (std::numeric_limits<uint64_t>::max() ==
+      partition.invalidation_generation) {
+    return -EOVERFLOW;
+  }
+
+  ++partition.invalidation_generation;
+  partition.invalidation_reason = reason;
+
+  return write_salad_value(hctx, SALAD_SOURCE_STATE_KEY, partition);
+}
+
+static int invalidate_salad_source_work(
+  cls_method_context_t hctx,
+  rgw_cls_salad_source_work work,
+  const std::string& reason,
+  rgw_cls_salad_source_partition& partition,
+  bool& replayed,
+  std::optional<rgw_cls_salad_source_partition> current_partition =
+    std::nullopt)
+{
+  replayed = false;
+  if (rgw_cls_salad_source_work_state::invalidated == work.state) {
+    if (work.invalidation_reason != reason) {
+      return -EINVAL;
+    }
+
+    replayed = true;
+    const auto result = read_salad_source_partition(hctx, partition);
+    if (result < 0) {
+      return result;
+    }
+
+    return partition.invalidation_generation <
+             work.invalidation_generation ||
+           (partition.invalidation_generation ==
+              work.invalidation_generation &&
+            partition.invalidation_reason != work.invalidation_reason)
+      ? -EIO
+      : 0;
+  }
+
+  if (salad_source_work_terminal(work)) {
+    return -EINVAL;
+  }
+
+  const auto result = invalidate_salad_source_partition(
+    hctx, reason, partition, std::move(current_partition));
+  if (result < 0) {
+    return result;
+  }
+
+  return finish_salad_source_work(
+    hctx, std::move(work), rgw_cls_salad_source_work_state::invalidated,
+    0, partition.invalidation_generation, reason);
+}
+
+enum struct salad_outbox_form {
+  request,
+  staged,
+  event
+};
+
+static int validate_salad_outbox_entry(
+  const rgw_cls_salad_outbox_entry& event,
+  const salad_outbox_form form)
+{
+  const auto request = salad_outbox_form::request == form;
+  const auto staged = salad_outbox_form::staged == form;
+
+  if (rgw_cls_salad_outbox_entry::schema != event.schema_version ||
+      validate_salad_source_identity(event.source) < 0 ||
+      rgw_cls_salad_outbox_entry::maximum_mutation_bytes <
+        event.mutations.length() ||
+      rgw_cls_salad_outbox_entry::maximum_exact_changes <
+        event.exact_changes.size() ||
+      (request && !event.exact_changes.empty()) ||
+      (!request && event.apply_mutations && event.exact_changes.empty()) ||
+      (event.apply_mutations && !event.invalidation_reason.empty()) ||
+      (event.apply_mutations && event.resolve_exact_epoch &&
+       (request ? 0 != event.exact_epoch : 0 == event.exact_epoch)) ||
+      (!event.apply_mutations &&
+       (0 != event.mutations.length() || event.resolve_exact_epoch ||
+        0 != event.exact_epoch || event.defer_until_link ||
+        !event.exact_changes.empty())) ||
+      (!event.resolve_exact_epoch && 0 != event.exact_epoch) ||
+      (event.defer_until_link && (!staged && !request)) ||
+      (event.defer_until_link && event.resolve_exact_epoch) ||
+      !valid_salad_source_text(
+        event.invalidation_reason,
+        rgw_cls_salad_source_work::maximum_invalidation_bytes)) {
+    return -EINVAL;
+  }
+
+  for (auto i = std::size_t {0}; i < event.exact_changes.size(); ++i) {
+    const auto& change = event.exact_changes[i];
+    switch (change.action) {
+    default:
+      return -EINVAL;
+    case rgw_cls_salad_source_exact_action::upsert:
+    case rgw_cls_salad_source_exact_action::remove:
+      break;
+    }
+
+    const auto entry = salad_source_entry_for(change);
+    const auto object = rgw_obj_key {entry.key};
+    if (!salad_source_entry_admitted(entry) ||
+        object.name != event.source.object_name ||
+        object.ns != event.source.object_namespace) {
+      return -EINVAL;
+    }
+
+    const auto repeated = std::ranges::find_if(
+      event.exact_changes.begin(), event.exact_changes.begin() + i,
+      [&change](const auto& previous) {
+        return previous.key == change.key &&
+               previous.versioned_epoch == change.versioned_epoch;
+      });
+    if (event.exact_changes.begin() + i != repeated) {
+      return -EINVAL;
+    }
+
+    if (rgw_cls_salad_source_exact_action::upsert == change.action) {
+      const auto retained = std::ranges::find_if(
+        event.exact_changes.begin(), event.exact_changes.begin() + i,
+        [&change](const auto& previous) {
+          return rgw_cls_salad_source_exact_action::upsert ==
+                   previous.action &&
+                 previous.key == change.key;
+        });
+      if (event.exact_changes.begin() + i != retained) {
+        return -EINVAL;
+      }
+    }
+  }
+
+  const auto changes_current = std::ranges::count_if(
+    event.exact_changes, [](const auto& change) {
+      return salad_source_entry_current(salad_source_entry_for(change));
+    });
+  const auto retained_current = std::ranges::count_if(
+    event.exact_changes, [](const auto& change) {
+      return rgw_cls_salad_source_exact_action::upsert == change.action &&
+             salad_source_entry_current(salad_source_entry_for(change));
+    });
+
+  switch (event.current_action) {
+  default:
+    return -EINVAL;
+  case rgw_cls_salad_current_action::unchanged:
+    if (!event.current_instance.empty() || event.current_delete_marker ||
+        0 != event.current_epoch || 0 != changes_current) {
+      return -EINVAL;
+    }
+    break;
+  case rgw_cls_salad_current_action::set:
+    if (!request && 1 != retained_current) {
+      return -EINVAL;
+    }
+    [[fallthrough]];
+  case rgw_cls_salad_current_action::clear:
+    if (request ||
+        (rgw_cls_salad_current_action::clear == event.current_action &&
+         (!event.current_instance.empty() || event.current_delete_marker ||
+          0 != event.current_epoch || 0 == changes_current ||
+          0 != retained_current))) {
+      return -EINVAL;
+    }
+    break;
+  }
+
+  if (!request && event.apply_mutations) {
+    const auto matches_current = [&event](const auto& change) {
+      const auto entry = salad_source_entry_for(change);
+
+      return rgw_cls_salad_source_exact_action::upsert == change.action &&
+             salad_source_entry_current(entry) &&
+             event.current_instance == entry.key.instance &&
+             event.current_delete_marker == entry.is_delete_marker() &&
+             event.current_epoch == entry.versioned_epoch;
+    };
+    const auto current = std::ranges::count_if(
+      event.exact_changes, matches_current);
+    if ((rgw_cls_salad_current_action::set == event.current_action &&
+         1 != current) ||
+        (rgw_cls_salad_current_action::clear == event.current_action &&
+         0 != current)) {
+      return -EINVAL;
+    }
+  }
+
+  return 0;
+}
+
+static void suppress_salad_outbox(
+  std::optional<rgw_cls_salad_outbox_entry>& event)
+{
+  if (!event) {
+    return;
+  }
+
+  event->mutations.clear();
+  event->exact_changes.clear();
+  event->current_action = rgw_cls_salad_current_action::unchanged;
+  event->current_instance.clear();
+  event->current_delete_marker = false;
+  event->current_epoch = 0;
+  event->resolve_exact_epoch = false;
+  event->exact_epoch = 0;
+  event->apply_mutations = false;
+  event->defer_until_link = false;
+  event->invalidation_reason.clear();
+}
+
+static void invalidate_salad_outbox(
+  std::optional<rgw_cls_salad_outbox_entry>& event,
+  std::string reason)
+{
+  if (event && !event->invalidation_reason.empty()) {
+    return;
+  }
+
+  suppress_salad_outbox(event);
+  if (event) {
+    event->invalidation_reason = std::move(reason);
+  }
+}
+
+static std::string salad_outbox_marker(const uint64_t event_position)
+{
+  return fmt::format("{:016x}", event_position);
+}
+
+static int read_salad_outbox_event(
+  cls_method_context_t hctx,
+  const uint64_t event_position,
+  std::optional<rgw_cls_salad_outbox_entry>& event)
+{
+  bufferlist encoded;
+  const auto result = cls_cxx_map_get_val(
+    hctx,
+    SALAD_OUTBOX_EVENT_PREFIX + salad_outbox_marker(event_position),
+    &encoded);
+
+  if (result < 0) {
+    return result;
+  }
+
+  event.emplace();
+  auto input = std::cbegin(encoded);
+
+  try {
+    decode(*event, input);
+  } catch (const ceph::buffer::error&) {
+    return -EIO;
+  }
+
+  if (validate_salad_outbox_entry(
+        *event, salad_outbox_form::event) < 0) {
+    return -EIO;
+  }
+
+  return 0;
+}
+
+static bool valid_salad_retention_capture(
+  const std::string_view capture) noexcept
+{
+  // This is an encoded SALad key and intentionally contains NUL separators:
+  return !capture.empty() &&
+         capture.size() <= rgw_cls_salad_retention::maximum_capture_bytes;
+}
+
+static int validate_salad_retention(
+  const rgw_cls_salad_retention& retention)
+{
+  if (rgw_cls_salad_retention::schema != retention.schema_version ||
+      !valid_salad_retention_capture(retention.capture)) {
+    return -EINVAL;
+  }
+
+  switch (retention.state) {
+  default:
+    return -EINVAL;
+  case rgw_cls_salad_retention_state::active:
+  case rgw_cls_salad_retention_state::released:
+    return 0;
+  }
+}
+
+static std::string salad_retention_record_key(
+  const std::string& capture)
+{
+  return SALAD_RETENTION_RECORD_PREFIX + capture;
+}
+
+static std::string salad_retention_active_key(
+  const rgw_cls_salad_retention& retention)
+{
+  return SALAD_RETENTION_ACTIVE_PREFIX +
+         salad_outbox_marker(retention.event_lower) + retention.capture;
+}
+
+static int read_salad_retention(
+  cls_method_context_t hctx,
+  const std::string& capture,
+  std::optional<rgw_cls_salad_retention>& retention)
+{
+  const auto result = read_salad_value(
+    hctx, salad_retention_record_key(capture), retention);
+  if (result < 0 || !retention) {
+    return result;
+  }
+
+  return validate_salad_retention(*retention) < 0 ||
+         capture != retention->capture
+    ? -EIO
+    : 0;
+}
+
+static int read_salad_active_retention(
+  cls_method_context_t hctx,
+  const rgw_cls_salad_retention& expected)
+{
+  std::optional<rgw_cls_salad_retention> retention;
+  const auto result = read_salad_value(
+    hctx, salad_retention_active_key(expected), retention);
+  if (result < 0 || !retention) {
+    return result < 0 ? result : -EIO;
+  }
+
+  return rgw_cls_salad_retention_state::active != retention->state ||
+         *retention != expected
+    ? -EIO
+    : 0;
+}
+
+static int read_oldest_salad_active_retention(
+  cls_method_context_t hctx,
+  const uint64_t event_high_water,
+  std::optional<rgw_cls_salad_retention>& retention)
+{
+  std::map<std::string, bufferlist> values;
+  bool more = false;
+  const auto result = cls_cxx_map_get_vals(
+    hctx, SALAD_RETENTION_ACTIVE_PREFIX, SALAD_RETENTION_ACTIVE_PREFIX,
+    1, &values, &more);
+  if (result < 0) {
+    return result;
+  }
+
+  if (values.empty()) {
+    retention.reset();
+
+    return 0;
+  }
+
+  const auto& [storage_key, encoded] = *values.begin();
+  auto input = encoded.cbegin();
+  try {
+    rgw_cls_salad_retention decoded;
+    decode(decoded, input);
+    retention = std::move(decoded);
+  } catch (const ceph::buffer::error&) {
+    return -EIO;
+  }
+
+  return validate_salad_retention(*retention) < 0 ||
+         rgw_cls_salad_retention_state::active != retention->state ||
+         salad_retention_active_key(*retention) != storage_key ||
+         event_high_water < retention->event_lower
+    ? -EIO
+    : 0;
+}
+
+static int write_salad_retention(
+  cls_method_context_t hctx,
+  const rgw_cls_salad_retention& retention)
+{
+  if (validate_salad_retention(retention) < 0) {
+    return -EINVAL;
+  }
+
+  return write_salad_value(
+    hctx, salad_retention_record_key(retention.capture), retention);
+}
+
+static int write_salad_active_retention(
+  cls_method_context_t hctx,
+  const rgw_cls_salad_retention& retention)
+{
+  if (rgw_cls_salad_retention_state::active != retention.state) {
+    return -EINVAL;
+  }
+
+  return write_salad_value(
+    hctx, salad_retention_active_key(retention), retention);
+}
+
+static void encode_salad_retention_update(
+  const rgw_cls_salad_retention& retention,
+  bufferlist& output)
+{
+  encode(rgw_cls_salad_retention_update_ret {
+    .event_lower = retention.event_lower,
+    .state = retention.state
+  }, output);
+}
+
+static std::string salad_outbox_stage_key(const std::string& token)
+{
+  return SALAD_OUTBOX_STAGE_PREFIX + token;
+}
+
+static int read_salad_source_stage(
+  cls_method_context_t hctx,
+  const std::string& token,
+  std::optional<rgw_cls_salad_outbox_entry>& event)
+{
+  bufferlist encoded;
+  const auto result = cls_cxx_map_get_val(
+    hctx, salad_outbox_stage_key(token), &encoded);
+  if (-ENOENT == result) {
+    event.reset();
+
+    return 0;
+  }
+
+  if (result < 0) {
+    return result;
+  }
+
+  auto input = encoded.cbegin();
+  try {
+    rgw_cls_salad_outbox_entry decoded;
+    decode(decoded, input);
+    event = std::move(decoded);
+  } catch (const ceph::buffer::error&) {
+    return -EIO;
+  }
+
+  return 0;
+}
+
+static int salad_metadata_prefix_pending(cls_method_context_t hctx,
+                                         const std::string& prefix,
+                                         bool& pending)
+{
+  std::map<std::string, bufferlist> values;
+  bool more = false;
+  const auto result = cls_cxx_map_get_vals(
+    hctx, prefix, prefix, 1, &values, &more);
+  if (result < 0) {
+    return result;
+  }
+
+  pending = !values.empty();
+
+  return 0;
+}
+
+static int salad_metadata_pending(cls_method_context_t hctx, bool& pending)
+{
+  int result = salad_metadata_prefix_pending(
+    hctx, SALAD_OUTBOX_EVENT_PREFIX, pending);
+  if (result < 0 || pending) {
+    return result;
+  }
+
+  result = salad_metadata_prefix_pending(
+    hctx, SALAD_OUTBOX_STAGE_PREFIX, pending);
+  if (result < 0 || pending) {
+    return result;
+  }
+
+  return salad_metadata_prefix_pending(
+    hctx, SALAD_SOURCE_OPEN_PREFIX, pending);
+}
+
+static bool same_salad_source_request(
+  const rgw_cls_salad_outbox_entry& left,
+  const rgw_cls_salad_outbox_entry& right)
+{
+  return left.schema_version == right.schema_version &&
+         left.source == right.source &&
+         left.mutations.contents_equal(right.mutations) &&
+         left.resolve_exact_epoch == right.resolve_exact_epoch &&
+         left.apply_mutations == right.apply_mutations &&
+         left.defer_until_link == right.defer_until_link &&
+         left.invalidation_reason == right.invalidation_reason;
+}
+
+static int salad_outbox_replayed(
+  cls_method_context_t hctx,
+  std::optional<rgw_cls_salad_outbox_entry>& event,
+  std::optional<salad_source_assignment>& source_assignment,
+  bool& replayed,
+  const bool require_preassigned_work = false)
+{
+  replayed = false;
+  if (!event) {
+    return 0;
+  }
+
+  const auto validation = validate_salad_outbox_entry(
+    *event, salad_outbox_form::request);
+  if (validation < 0) {
+    return validation;
+  }
+
+  source_assignment.emplace();
+  auto result = assign_salad_source_work(
+    hctx, event->source, *source_assignment);
+  if (result < 0) {
+    return result;
+  }
+
+  if (require_preassigned_work && !source_assignment->replayed) {
+    invalidate_salad_outbox(
+      event, "metadata source work was not assigned during prepare");
+  }
+
+  if (!source_assignment->replayed &&
+      rgw_cls_salad_source_work_state::open != source_assignment->work.state) {
+    return -EIO;
+  }
+
+  if (salad_source_work_terminal(source_assignment->work)) {
+    replayed = true;
+
+    return 0;
+  }
+
+  if (rgw_cls_salad_source_work_state::awaiting_join !=
+      source_assignment->work.state) {
+    return 0;
+  }
+
+  std::optional<rgw_cls_salad_outbox_entry> staged;
+  result = read_salad_source_stage(
+    hctx, event->source.token, staged);
+  if (result < 0 || !staged) {
+    return result < 0 ? result : -EIO;
+  }
+
+  if (validate_salad_outbox_entry(
+        *staged, salad_outbox_form::staged) < 0) {
+    return -EIO;
+  }
+
+  if (!same_salad_source_request(*event, *staged)) {
+    return -EINVAL;
+  }
+
+  replayed = true;
+  return 0;
+}
+
+static int stage_salad_source_event(
+  cls_method_context_t hctx,
+  const std::optional<rgw_cls_salad_outbox_entry>& event,
+  const bool awaiting_link,
+  std::optional<salad_source_assignment> assignment = std::nullopt,
+  bufferlist *completion = nullptr)
+{
+  if (!event || event->defer_until_link != awaiting_link ||
+      validate_salad_outbox_entry(*event, salad_outbox_form::staged) < 0 ||
+      (!awaiting_link && !event->apply_mutations)) {
+    return -EINVAL;
+  }
+
+  bufferlist encoded;
+  encode(*event, encoded);
+  int result = cls_cxx_map_set_val(
+    hctx, salad_outbox_stage_key(event->source.token), &encoded);
+  if (result < 0) {
+    return result;
+  }
+
+  rgw_cls_salad_source_work work;
+  if (assignment) {
+    work = std::move(assignment->work);
+  }
+
+  if (!assignment) {
+    std::optional<rgw_cls_salad_source_work> stored;
+    result = read_salad_source_work(hctx, event->source.token, stored);
+    if (result < 0 || !stored) {
+      return result < 0 ? result : -EIO;
+    }
+
+    work = std::move(*stored);
+  }
+
+  if (work.identity != event->source ||
+      rgw_cls_salad_source_work_state::open != work.state) {
+    return -EIO;
+  }
+
+  work.state = rgw_cls_salad_source_work_state::awaiting_join;
+
+  result = write_salad_source_work(hctx, work);
+  if (0 == result && completion) {
+    return cls::rgw::salad::encode_completion_reply(
+      rgw_cls_salad_source_work_state::awaiting_join, 0, {},
+      cls_get_config(hctx)->osd_max_write_op_reply_len, *completion);
+  }
+
+  return result;
+}
+
+static int read_staged_salad_outbox(
+  cls_method_context_t hctx,
+  const std::string& token,
+  const rgw_cls_salad_outbox_entry& link,
+  std::optional<rgw_cls_salad_outbox_entry>& staged)
+{
+  if (token.empty()) {
+    return 0;
+  }
+
+  std::optional<rgw_cls_salad_outbox_entry> event;
+  const auto result = read_salad_source_stage(hctx, token, event);
+  if (result < 0 || !event) {
+    return result;
+  }
+  if (validate_salad_outbox_entry(
+        *event, salad_outbox_form::staged) < 0 ||
+      !event->defer_until_link ||
+      event->source.token != token ||
+      !same_salad_source_object(event->source, link.source) ||
+      rgw_cls_salad_source_work_kind::write != event->source.kind ||
+      rgw_cls_salad_source_work_kind::link != link.source.kind) {
+    return -EIO;
+  }
+
+  staged = std::move(*event);
+
+  return 0;
+}
+
+static int finish_staged_salad_source_work(
+  cls_method_context_t hctx,
+  const std::optional<std::string>& staged_token,
+  const std::string& primary_token,
+  const rgw_cls_salad_source_work_state state,
+  const uint64_t event_position = 0,
+  const uint64_t invalidation_generation = 0,
+  const std::string& invalidation_reason = {})
+{
+  if (!staged_token) {
+    return 0;
+  }
+
+  if (*staged_token != primary_token) {
+    std::optional<rgw_cls_salad_source_work> staged_work;
+    const auto result = read_salad_source_work(
+      hctx, *staged_token, staged_work);
+    if (result < 0 || !staged_work) {
+      return result < 0 ? result : -EIO;
+    }
+
+    const auto finished = finish_salad_source_work(
+      hctx, std::move(*staged_work), state, event_position,
+      invalidation_generation, invalidation_reason);
+    if (finished < 0) {
+      return finished;
+    }
+  }
+
+  return cls_cxx_map_remove_key(
+    hctx, salad_outbox_stage_key(*staged_token));
+}
+
+static int write_salad_outbox(
+  cls_method_context_t hctx,
+  const std::optional<rgw_cls_salad_outbox_entry>& event,
+  std::optional<salad_source_assignment> assignment = std::nullopt,
+  const std::optional<std::string>& staged_token = std::nullopt,
+  bufferlist *completion = nullptr,
+  std::optional<std::reference_wrapper<cls::rgw::salad::publication_reply>> publication = std::nullopt)
+{
+  if (!event) {
+    return 0;
+  }
+
+  const auto validation = validate_salad_outbox_entry(
+    *event, salad_outbox_form::event);
+  if (validation < 0) {
+    return validation;
+  }
+
+  rgw_cls_salad_source_work work;
+  if (assignment) {
+    work = std::move(assignment->work);
+  }
+
+  if (!assignment) {
+    std::optional<rgw_cls_salad_source_work> stored;
+    const auto result = read_salad_source_work(
+      hctx, event->source.token, stored);
+    if (result < 0 || !stored) {
+      return result < 0 ? result : -EIO;
+    }
+
+    work = std::move(*stored);
+  }
+
+  if (work.identity != event->source) {
+    return -EIO;
+  }
+
+  int result;
+  if (!event->invalidation_reason.empty()) {
+    const auto receipt_generation =
+      rgw_cls_salad_source_work_state::invalidated == work.state
+        ? work.invalidation_generation
+        : 0;
+    rgw_cls_salad_source_partition partition;
+    bool replayed;
+    result = invalidate_salad_source_work(
+      hctx, std::move(work), event->invalidation_reason,
+      partition, replayed,
+      assignment ? std::move(assignment->updated_partition) : std::nullopt);
+    if (result < 0) {
+      return result;
+    }
+
+    const auto completed_generation = 0 == receipt_generation
+      ? partition.invalidation_generation
+      : receipt_generation;
+
+    result = finish_staged_salad_source_work(
+      hctx, staged_token, event->source.token,
+      rgw_cls_salad_source_work_state::invalidated, 0,
+      completed_generation,
+      event->invalidation_reason);
+    if (0 == result && completion) {
+      result = cls::rgw::salad::encode_completion_reply(
+        rgw_cls_salad_source_work_state::invalidated, 0, {},
+        cls_get_config(hctx)->osd_max_write_op_reply_len, *completion);
+    }
+
+    return result;
+  }
+
+  if (!event->apply_mutations) {
+    result = finish_salad_source_work(
+      hctx, std::move(work), rgw_cls_salad_source_work_state::no_op);
+    if (result < 0) {
+      return result;
+    }
+
+    result = finish_staged_salad_source_work(
+      hctx, staged_token, event->source.token,
+      rgw_cls_salad_source_work_state::no_op);
+    if (0 == result && completion) {
+      result = cls::rgw::salad::encode_completion_reply(
+        rgw_cls_salad_source_work_state::no_op, 0, {},
+        cls_get_config(hctx)->osd_max_write_op_reply_len, *completion);
+    }
+
+    return result;
+  }
+
+  rgw_cls_salad_source_partition partition;
+  if (assignment && assignment->updated_partition) {
+    partition = std::move(*assignment->updated_partition);
+  }
+
+  if (!assignment || !assignment->updated_partition) {
+    result = read_salad_source_partition(hctx, partition);
+    if (result < 0) {
+      return result;
+    }
+  }
+
+  if (std::numeric_limits<uint64_t>::max() == partition.event_high_water) {
+    return -EOVERFLOW;
+  }
+
+  const auto event_position = ++partition.event_high_water;
+  const auto marker = salad_outbox_marker(event_position);
+  const auto event_key = SALAD_OUTBOX_EVENT_PREFIX + marker;
+
+  bufferlist encoded_event;
+  encode(*event, encoded_event);
+  result = cls_cxx_map_set_val(hctx, event_key, &encoded_event);
+  if (result < 0) {
+    return result;
+  }
+
+  result = finish_salad_source_work(
+    hctx, std::move(work), rgw_cls_salad_source_work_state::published,
+    event_position);
+  if (result < 0) {
+    return result;
+  }
+
+  result = finish_staged_salad_source_work(
+    hctx, staged_token, event->source.token,
+    rgw_cls_salad_source_work_state::published, event_position);
+  if (result < 0) {
+    return result;
+  }
+
+  result = write_salad_value(hctx, SALAD_SOURCE_STATE_KEY, partition);
+  if (0 == result && publication) {
+    // CLS reads observe the pre-operation snapshot; return the counters this producer wrote:
+    auto& reply = publication->get();
+    reply.work_high_water = partition.work_high_water;
+    reply.event_high_water = partition.event_high_water;
+    reply.invalidation_generation = partition.invalidation_generation;
+    reply.event_position = event_position;
+  }
+  if (0 == result && completion) {
+    result = cls::rgw::salad::encode_completion_reply(
+      rgw_cls_salad_source_work_state::published,
+      event_position, encoded_event, cls_get_config(hctx)->osd_max_write_op_reply_len, *completion);
+  }
+
+  return result;
 }
 
 static void bi_reshard_log_prefix(string& key)
@@ -344,7 +1853,7 @@ static void decreasing_str(uint64_t num, string *str)
  * regular objects only map to the first index anyway
  */
 
-static void get_list_index_key(rgw_bucket_dir_entry& entry, string *index_key)
+static void get_list_index_key(const rgw_bucket_dir_entry& entry, string *index_key)
 {
   *index_key = entry.key.name;
 
@@ -550,22 +2059,12 @@ static int read_bucket_header(cls_method_context_t hctx,
   return 0;
 }
 
-int rgw_bucket_list(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
+static int list_bucket(cls_method_context_t hctx, const rgw_cls_list_op& op, bufferlist *out)
 {
   // maximum number of calls to get_obj_vals we'll try; compromise
   // between wanting to return the requested # of entries, but not
   // wanting to slow down this op with too many omap reads
   constexpr int max_attempts = 8;
-
-  auto iter = in->cbegin();
-
-  rgw_cls_list_op op;
-  try {
-    decode(op, iter);
-  } catch (ceph::buffer::error& err) {
-    CLS_LOG(1, "ERROR: %s: failed to decode request", __func__);
-    return -EINVAL;
-  }
 
   CLS_LOG(10, "entered %s start=%s count=%u prefix=%s delim=%s versioned=%d",
           __func__, op.start_obj.to_string().c_str(), op.num_entries,
@@ -707,7 +2206,7 @@ int rgw_bucket_list(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
 	    cls_rgw_obj_key proxy_key(prefix_key);
 	    proxy_entry.key = cls_rgw_obj_key(proxy_key);
 	    proxy_entry.flags = rgw_bucket_dir_entry::FLAG_COMMON_PREFIX;
-	    name_entry_map[prefix_key] = proxy_entry;
+	    name_entry_map.insert_or_assign(prefix_key, std::move(proxy_entry));
 
 	    CLS_LOG(20, "%s: got common prefix entry %s[%s] num entries=%lu",
 		    __func__, proxy_key.name.c_str(), proxy_key.instance.c_str(),
@@ -734,7 +2233,7 @@ int rgw_bucket_list(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
 
       if (name_entry_map.size() < op.num_entries &&
 	  kiter->first != prev_omap_key) {
-        name_entry_map[kiter->first] = entry;
+        name_entry_map.insert_or_assign(kiter->first, std::move(entry));
 	prev_omap_key = kiter->first;
 	CLS_LOG(20, "%s: got object entry %s[%s] num entries=%d",
 		__func__, key.name.c_str(), key.instance.c_str(),
@@ -757,7 +2256,43 @@ int rgw_bucket_list(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
   } else {
     return 0;
   }
-} // rgw_bucket_list
+}
+
+int rgw_bucket_list(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
+{
+  rgw_cls_list_op op;
+  try {
+    auto input = in->cbegin();
+    decode(op, input);
+  } catch (const ceph::buffer::error&) {
+    return -EINVAL;
+  }
+  return list_bucket(hctx, op, out);
+}
+
+static int rgw_bucket_list_guarded(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
+{
+  cls::rgw::guarded_bucket_list_request op;
+  try {
+    auto input = in->cbegin();
+    decode(op, input);
+    if (!input.end()) {
+      return -EINVAL;
+    }
+  } catch (const ceph::buffer::error&) {
+    return -EINVAL;
+  }
+
+  std::optional<uint64_t> active_generation;
+  const auto result = read_salad_catalog_generation(hctx, active_generation);
+  if (result < 0) {
+    return result;
+  }
+  if (active_generation != op.expected_generation) {
+    return -ESTALE;
+  }
+  return list_bucket(hctx, op.listing, out);
+}
 
 static int write_bucket_header(cls_method_context_t hctx, rgw_bucket_dir_header *header)
 {
@@ -768,10 +2303,166 @@ static int write_bucket_header(cls_method_context_t hctx, rgw_bucket_dir_header 
   return cls_cxx_map_write_header(hctx, &header_bl);
 }
 
+static auto read_multipart_admission(cls_method_context_t hctx)
+  -> std::expected<::cls::rgw::multipart_admission_record, int>;
+static bool multipart_metadata_key(std::string_view key);
+
+static auto multipart_order_key(const rgw_bucket_dir_entry& entry, const string& idx)
+  -> std::expected<std::optional<string>, int>
+{
+  if (!entry.multipart) {
+    return std::nullopt;
+  }
+  const auto name = ::rgw::multipart::parse_metadata_index_name(idx);
+  if (!name || name->key.empty() || name->upload_id.empty() ||
+      !entry.key.instance.empty() || entry.key.name != idx) {
+    return std::unexpected {-EIO};
+  }
+  auto encoded = ::rgw::multipart::encode_upload_order(
+    name->key, entry.multipart->creation.initiated.time_since_epoch().count(), name->upload_id);
+  if (!encoded) {
+    return std::unexpected {encoded.error()};
+  }
+  return std::optional {std::move(*encoded)};
+}
+
+static int read_multipart_primary(cls_method_context_t hctx, const string& idx,
+                                  rgw_bucket_dir_entry& entry)
+{
+  bufferlist encoded;
+  const auto result = cls_cxx_map_get_val(hctx, idx, &encoded);
+  if (result < 0) {
+    return result;
+  }
+  try {
+    auto position = encoded.cbegin();
+    decode(entry, position);
+  } catch (const ceph::buffer::error&) {
+    return -EIO;
+  }
+  return 0;
+}
+
+static int project_multipart_order(cls_method_context_t hctx, const string& idx,
+                                    const rgw_bucket_dir_entry& replacement)
+{
+  const auto identity = ::rgw::multipart::parse_metadata_index_name(idx);
+  if (!identity && !multipart_metadata_key(idx)) {
+    return 0;
+  }
+  rgw_bucket_dir_entry previous;
+  const auto result = read_multipart_primary(hctx, idx, previous);
+  if (result < 0 && -ENOENT != result) {
+    return result;
+  }
+  // Imports retain opaque bytes; reject a rewrite that would erase frozen facts.
+  if (0 == result && previous.multipart && previous.multipart != replacement.multipart) {
+    return -EINVAL;
+  }
+  const bool usable = identity && !identity->key.empty() && !identity->upload_id.empty() &&
+    replacement.key.name == idx && replacement.key.instance.empty() && replacement.multipart &&
+    replacement.is_valid() && replacement.is_visible() && !replacement.is_common_prefix() &&
+    !replacement.meta.owner.empty() && replacement.ver.pool >= 0 && replacement.ver.epoch;
+  const bool unsupported_intents = std::ranges::any_of(replacement.pending_map, [&](const auto& item) {
+    return item.second.op != CLS_RGW_OP_OBSERVE &&
+      ((item.second.op != CLS_RGW_OP_INITIALIZE && item.second.op != CLS_RGW_OP_RETIRE) ||
+       replacement.ver.pool < 0 || !replacement.multipart_source_namespace);
+  });
+  if ((replacement.exists && !usable) || unsupported_intents) {
+    const auto admission = read_multipart_admission(hctx);
+    if (!admission) {
+      return admission.error();
+    }
+    if (admission->source_protocol_required) {
+      return -EOPNOTSUPP;
+    }
+  }
+  if (!identity) {
+    return 0;
+  }
+  auto key = multipart_order_key(replacement, idx);
+  if (!key) {
+    return key.error();
+  }
+  if (!*key) {
+    return 0;
+  }
+  bufferlist reference;
+  reference.append(idx);
+  return cls_cxx_map_set_val(hctx, **key, &reference);
+}
+
+static int retire_multipart_order(cls_method_context_t hctx, const string& idx,
+                                   const bool terminal)
+{
+  if (!::rgw::multipart::parse_metadata_index_name(idx)) {
+    return 0;
+  }
+  rgw_bucket_dir_entry previous;
+  const auto result = read_multipart_primary(hctx, idx, previous);
+  if (-ENOENT == result) {
+    return 0;
+  }
+  if (result < 0) {
+    return result;
+  }
+  if (!terminal && !previous.pending_map.empty()) {
+    return -EBUSY;
+  }
+  const auto key = multipart_order_key(previous, idx);
+  if (!key) {
+    return key.error();
+  }
+  if (!*key) {
+    return 0;
+  }
+  const auto removed = cls_cxx_map_remove_key(hctx, **key);
+  return -ENOENT == removed ? 0 : removed;
+}
+
+static bool multipart_control_import(const rgw_cls_bi_entry& imported)
+{
+  return BIIndexType::MultipartOrder == imported.type ||
+    imported.idx.starts_with(::rgw::multipart::ordered_upload_prefix) ||
+    imported.idx.starts_with(::cls::rgw::multipart_admission_prefix);
+}
+
+static int project_imported_multipart(cls_method_context_t hctx,
+                                       const rgw_cls_bi_entry& imported,
+                                       const bool terminal_deletion)
+{
+  if (multipart_control_import(imported)) {
+    return -EINVAL; // Q is reconstructed, never imported as authority.
+  }
+  if (!::rgw::multipart::parse_metadata_index_name(imported.idx) && !multipart_metadata_key(imported.idx)) {
+    return 0;
+  }
+  if (BIIndexType::ReshardDeleted == imported.type) {
+    return retire_multipart_order(hctx, imported.idx, terminal_deletion);
+  }
+  if (BIIndexType::Plain != imported.type) {
+    return -EINVAL;
+  }
+  rgw_bucket_dir_entry entry;
+  try {
+    auto position = imported.data.cbegin();
+    decode(entry, position);
+  } catch (const ceph::buffer::error&) {
+    return -EIO;
+  }
+  return project_multipart_order(hctx, imported.idx, entry);
+}
+
 template <class T>
 static int write_entry(cls_method_context_t hctx, T& entry, const string& key,
                        rgw_bucket_dir_header& header, bool count_entry = true)
 {
+  if constexpr (std::is_same_v<T, rgw_bucket_dir_entry>) {
+    const auto projected = project_multipart_order(hctx, key, entry);
+    if (projected < 0) {
+      return projected;
+    }
+  }
   bufferlist bl;
   encode(entry, bl);
   int ret = cls_cxx_map_set_val(hctx, key, &bl);
@@ -787,8 +2478,13 @@ static int write_entry(cls_method_context_t hctx, T& entry, const string& key,
 
 static int remove_entry(cls_method_context_t hctx, const string& idx,
                         const cls_rgw_obj_key& key,
-                        rgw_bucket_dir_header& header)
+                        rgw_bucket_dir_header& header,
+                        const bool pending_outcome_known = false)
 {
+  const auto retired = retire_multipart_order(hctx, idx, pending_outcome_known);
+  if (retired < 0) {
+    return retired;
+  }
   int ret = cls_cxx_map_remove_key(hctx, idx);
   if (ret < 0) {
     CLS_LOG(0, "ERROR: cls_cxx_map_remove_key() idx=%s ret=%d", idx.c_str(), ret);
@@ -875,6 +2571,60 @@ int rgw_bucket_init_index(cls_method_context_t hctx, bufferlist *in, bufferlist 
   return write_bucket_header(hctx, &dir.header);
 }
 
+static int rgw_bucket_init_index_with_generation(
+  cls_method_context_t hctx,
+  bufferlist *in,
+  bufferlist *)
+{
+  uint64_t active_generation = 0;
+
+  try {
+    auto input = in->cbegin();
+    decode(active_generation, input);
+  } catch (const ceph::buffer::error&) {
+    return -EINVAL;
+  }
+
+  const auto exists = cls_cxx_stat(hctx, nullptr, nullptr);
+
+  if (-ENOENT == exists) {
+    const auto created = cls_cxx_create(hctx, true);
+
+    if (created < 0) {
+      return created;
+    }
+
+    rgw_bucket_dir dir;
+    const auto initialized = write_bucket_header(hctx, &dir.header);
+
+    if (initialized < 0) {
+      return initialized;
+    }
+
+    return write_salad_catalog_generation(hctx, active_generation);
+  }
+
+  if (exists < 0) {
+    return exists;
+  }
+
+  const auto initialized = require_salad_bucket_index(hctx);
+
+  if (initialized < 0) {
+    return initialized;
+  }
+
+  std::optional<uint64_t> current_generation;
+  const auto read_generation = read_salad_catalog_generation(
+    hctx, current_generation);
+
+  if (read_generation < 0) {
+    return read_generation;
+  }
+
+  return current_generation == active_generation ? 0 : -ESTALE;
+}
+
 int rgw_bucket_set_tag_timeout(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
 {
   CLS_LOG(10, "entered %s", __func__);
@@ -936,6 +2686,499 @@ static int guard_bucket_resharding(cls_method_context_t hctx,
   return 0;
 }
 
+static bool multipart_metadata_key(const std::string_view key)
+{
+  return key.starts_with(::rgw::multipart::metadata_index_prefix) &&
+    key.ends_with(::rgw::multipart::metadata_suffix);
+}
+
+static auto read_multipart_admission(cls_method_context_t hctx)
+  -> std::expected<::cls::rgw::multipart_admission_record, int>
+{
+  bufferlist bytes;
+  const auto result = cls_cxx_map_get_val(
+    hctx, string {::cls::rgw::multipart_admission_prefix} + "state", &bytes);
+  if (result == -ENOENT) {
+    return ::cls::rgw::multipart_admission_record {};
+  }
+  if (result < 0) {
+    return std::unexpected {result};
+  }
+  if (bytes.length() > ::cls::rgw::maximum_multipart_admission_owner_bytes + 64) {
+    return std::unexpected {-EIO};
+  }
+  ::cls::rgw::multipart_admission_record record;
+  try {
+    auto input = bytes.cbegin();
+    decode(record, input);
+    if (!input.end() || !record.revision ||
+        (record.owner.empty() && (record.closed || !record.source_protocol_required))) {
+      return std::unexpected {-EIO};
+    }
+  } catch (const ceph::buffer::error&) {
+    return std::unexpected {-EIO};
+  }
+  return record;
+}
+
+static auto open_multipart_admission(cls_method_context_t hctx)
+  -> std::expected<::cls::rgw::multipart_admission_record, int>
+{
+  auto record = read_multipart_admission(hctx);
+  if (record && record->closed) {
+    return std::unexpected {-EBUSY};
+  }
+  return record;
+}
+
+static int write_multipart_admission(
+  cls_method_context_t hctx, const ::cls::rgw::multipart_admission_record& record)
+{
+  bufferlist bytes;
+  encode(record, bytes);
+  return cls_cxx_map_set_val(hctx, string {::cls::rgw::multipart_admission_prefix} + "state", &bytes);
+}
+
+static int rgw_bucket_get_multipart_admission(
+  cls_method_context_t hctx, bufferlist *in, bufferlist *out)
+{
+  ::cls::rgw::multipart_admission_request request;
+  try {
+    auto input = in->cbegin();
+    decode(request, input);
+    if (!input.end() || request.owner.empty() != (request.revision == 0)) {
+      return -EINVAL;
+    }
+  } catch (const ceph::buffer::error&) {
+    return -EINVAL;
+  }
+  rgw_bucket_dir_header header;
+  if (const auto status = read_bucket_header(hctx, &header); status < 0) {
+    return status;
+  }
+  const auto record = read_multipart_admission(hctx);
+  if (!record) {
+    return record.error();
+  }
+  if (!request.owner.empty() && (!record->closed || record->owner != request.owner ||
+                                  record->revision != request.revision)) {
+    return -ESTALE;
+  }
+  encode(*record, *out);
+  return 0;
+}
+
+static int rgw_bucket_set_multipart_admission(
+  cls_method_context_t hctx, bufferlist *in, bufferlist *out)
+{
+  ::cls::rgw::multipart_admission_record request;
+  try {
+    auto input = in->cbegin();
+    decode(request, input);
+    if (!input.end() || request.owner.empty()) {
+      return -EINVAL;
+    }
+  } catch (const ceph::buffer::error&) {
+    return -EINVAL;
+  }
+  rgw_bucket_dir_header header;
+  if (const auto status = read_bucket_header(hctx, &header); status < 0) {
+    return status;
+  }
+  auto record = read_multipart_admission(hctx);
+  if (!record) {
+    return record.error();
+  }
+  if (record->owner == request.owner && record->closed == request.closed) {
+    encode(record->revision, *out); // Recover a committed transition with a lost reply.
+    return 0;
+  }
+  if (request.closed) {
+    if (record->closed) {
+      return -EBUSY;
+    }
+    if (record->owner == request.owner) {
+      return -ESTALE; // A released run cannot silently reacquire its barrier.
+    }
+    if (header.resharding()) {
+      return -CLS_RGW_ERR_BUSY_RESHARDING;
+    }
+  } else if (record->closed && record->owner != request.owner) {
+    return -ESTALE;
+  }
+  if (request.revision != record->revision) {
+    return -ESTALE;
+  }
+  if (record->revision == UINT64_MAX || (request.closed && record->revision == UINT64_MAX - 1)) {
+    // Every newly held barrier must retain a logical revision for its release.
+    return -EOVERFLOW;
+  }
+  request.source_protocol_required = record->source_protocol_required;
+  request.revision = record->revision + 1;
+  const auto status = write_multipart_admission(hctx, request);
+  if (status < 0) {
+    return status;
+  }
+  encode(request.revision, *out);
+  return 0;
+}
+
+static int rgw_bucket_seal_multipart_projection(
+  cls_method_context_t hctx, bufferlist *in, bufferlist *out)
+{
+  ::cls::rgw::multipart_projection_seal_request request;
+  try {
+    auto input = in->cbegin();
+    decode(request, input);
+    if (!input.end() || !request.expected_epoch || request.admission.owner.empty() ||
+        !request.admission.revision) {
+      return -EINVAL;
+    }
+  } catch (const ceph::buffer::error&) {
+    return -EINVAL;
+  }
+  rgw_bucket_dir_header header;
+  if (const auto status = read_bucket_header(hctx, &header); status < 0) {
+    return status;
+  }
+  if (header.resharding()) {
+    return -CLS_RGW_ERR_BUSY_RESHARDING;
+  }
+  auto record = read_multipart_admission(hctx);
+  if (!record) {
+    return record.error();
+  }
+  if (!record->closed || record->owner != request.admission.owner) {
+    return -ESTALE;
+  }
+  if (record->revision != request.admission.revision) {
+    if (record->source_protocol_required && header.multipart_ordered == request.ordered_listing &&
+        request.admission.revision != UINT64_MAX &&
+        record->revision == request.admission.revision + 1) {
+      encode(record->revision, *out); // Recover this owner's first installation after a lost reply.
+      return 0;
+    }
+    return -ESTALE;
+  }
+  if (cls_get_object_info(hctx).user_version != request.expected_epoch) {
+    return -ESTALE;
+  }
+  if (!record->source_protocol_required || (request.ordered_listing && !header.multipart_ordered)) {
+    if (record->revision >= UINT64_MAX - 1) {
+      // Installing the floor must not consume the revision needed to reopen.
+      return -EOVERFLOW;
+    }
+    ++record->revision;
+    record->source_protocol_required = true;
+    if (request.ordered_listing) {
+      header.multipart_ordered = true;
+      if (const auto status = write_bucket_header(hctx, &header); status < 0) {
+        return status;
+      }
+    }
+    if (const auto status = write_multipart_admission(hctx, *record); status < 0) {
+      return status;
+    }
+  }
+  encode(record->revision, *out);
+  return 0;
+}
+
+static int require_multipart_protocol_impl(
+  cls_method_context_t hctx, bufferlist *in, const bool ordered)
+{
+  if (in->length()) {
+    return -EINVAL;
+  }
+  rgw_bucket_dir_header header;
+  if (const auto status = read_bucket_header(hctx, &header); status < 0) {
+    return status;
+  }
+  auto record = read_multipart_admission(hctx);
+  if (!record) {
+    return record.error();
+  }
+  if (record->closed || header.resharding()) {
+    return -EBUSY;
+  }
+  if (record->source_protocol_required && (!ordered || header.multipart_ordered)) {
+    return 0;
+  }
+  std::map<string, bufferlist> rows;
+  bool more = false;
+  const string prefix {::rgw::multipart::metadata_index_prefix};
+  if (const auto status = cls_cxx_map_get_vals(hctx, {}, prefix, 1, &rows, &more); status < 0) {
+    return status;
+  }
+  if (!rows.empty() || more) {
+    return -EBUSY;
+  }
+  if (record->revision == UINT64_MAX) {
+    return -EOVERFLOW;
+  }
+  ++record->revision;
+  record->source_protocol_required = true;
+  if (ordered) {
+    header.multipart_ordered = true;
+    if (const auto status = write_bucket_header(hctx, &header); status < 0) {
+      return status;
+    }
+  }
+  return write_multipart_admission(hctx, *record);
+}
+
+static int rgw_bucket_require_multipart_protocol(cls_method_context_t hctx, bufferlist *in, bufferlist *)
+{
+  return require_multipart_protocol_impl(hctx, in, false);
+}
+
+static int rgw_bucket_require_multipart_listing(cls_method_context_t hctx, bufferlist *in, bufferlist *)
+{
+  return require_multipart_protocol_impl(hctx, in, true);
+}
+
+static int rgw_bucket_list_multipart_candidates(
+  cls_method_context_t hctx, bufferlist *in, bufferlist *out)
+{
+  ::cls::rgw::multipart_candidates_request request;
+  auto input = in->cbegin();
+  try {
+    decode(request, input);
+  } catch (const ceph::buffer::error&) {
+    return -EINVAL;
+  }
+  if (!input.end() || 0 == request.maximum ||
+      request.maximum_records < request.maximum ||
+      0 == request.byte_limit || request.maximum_bytes < request.byte_limit) {
+    return -EINVAL;
+  }
+  const auto scan = ::rgw::multipart::compile_upload_order_scan(
+    request.prefix, request.key_marker, std::move(request.after), request.inclusive,
+    request.skip_key_prefix);
+  if (!scan) {
+    return scan.error();
+  }
+  rgw_bucket_dir_header header;
+  int result = read_bucket_header(hctx, &header);
+  if (result < 0) {
+    return result;
+  }
+  result = guard_bucket_resharding(hctx, header);
+  if (result < 0) {
+    return result;
+  }
+  ::cls::rgw::multipart_candidates_reply reply;
+  reply.epoch = cls_get_object_info(hctx).user_version;
+  if (0 == reply.epoch) {
+    return -EIO;
+  }
+  if (request.expected_epoch && request.expected_epoch != reply.epoch) {
+    return -ESTALE;
+  }
+  std::map<string, bufferlist> candidates;
+  bool more = false;
+  result = cls_cxx_map_get_vals(
+    hctx, scan->after.empty() ? scan->prefix : scan->after, scan->prefix,
+    1 + request.maximum, &candidates, &more);
+  if (result < 0) {
+    return result;
+  }
+  if (candidates.empty() && more) {
+    return -EIO;
+  }
+  if (scan->inclusive && scan->after.starts_with(scan->prefix)) {
+    // OMAP range reads are exclusive. Read the included tuple in this same
+    // native operation; its absence is a valid continuation after deletion.
+    bufferlist value;
+    result = cls_cxx_map_get_val(hctx, scan->after, &value);
+    if (0 <= result) {
+      candidates.emplace(scan->after, std::move(value));
+    } else if (-ENOENT != result) {
+      return result;
+    }
+  }
+  std::set<string> primary_keys;
+  std::vector<std::pair<const string&, const string&>> selected;
+  selected.reserve(std::min<std::size_t>(request.maximum, candidates.size()));
+  for (const auto& [key, value] : candidates) {
+    if (request.maximum == selected.size()) {
+      more = true;
+      break;
+    }
+    if (!key.starts_with(scan->prefix) ||
+        (!scan->after.empty() &&
+         (key < scan->after || (!scan->inclusive && key == scan->after)))) {
+      return -EIO;
+    }
+    auto primary = value.to_str();
+    const auto identity = ::rgw::multipart::parse_metadata_index_name(primary);
+    if (!identity || identity->key.empty() || identity->upload_id.empty()) {
+      return -EIO;
+    }
+    const auto [stored, unique] = primary_keys.insert(std::move(primary));
+    if (!unique) {
+      return -EIO;
+    }
+    selected.emplace_back(key, *stored);
+  }
+  std::map<string, bufferlist> primary_rows;
+  if (!primary_keys.empty()) {
+    result = cls_cxx_map_get_vals_by_keys(hctx, primary_keys, &primary_rows);
+    if (result < 0) {
+      return result;
+    }
+  }
+  bufferlist envelope;
+  encode(reply, envelope);
+  std::size_t row_bytes = 0;
+  reply.candidates.reserve(selected.size());
+  for (const auto& [key, primary] : selected) {
+    const auto found = primary_rows.find(primary);
+    if (primary_rows.end() == found) {
+      return -EIO;
+    }
+    rgw_bucket_dir_entry entry;
+    auto position = found->second.cbegin();
+    try {
+      decode(entry, position);
+    } catch (const ceph::buffer::error&) {
+      return -EIO;
+    }
+    const auto projected = multipart_order_key(entry, primary);
+    if (!projected || !*projected || **projected != key) {
+      return projected ? -EIO : projected.error();
+    }
+    // Older nested records can grow on re-encoding; stored byte counts are insufficient.
+    bufferlist encoded;
+    encode(entry, encoded);
+    // Account for the final cursor as well as the versioned empty envelope.
+    if (request.byte_limit < envelope.length() + row_bytes + encoded.length() + key.size()) {
+      if (reply.candidates.empty()) {
+        return -E2BIG;
+      }
+      more = true;
+      break;
+    }
+    row_bytes += encoded.length();
+    reply.candidates.push_back(std::move(entry));
+  }
+  reply.truncated = more;
+  if (more) {
+    reply.next = selected[reply.candidates.size() - 1].first;
+  }
+  encode(reply, *out);
+  return 0;
+}
+
+static int rgw_bucket_check_multipart_projection(
+  cls_method_context_t hctx, bufferlist *in, bufferlist *out)
+{
+  ::cls::rgw::multipart_projection_request request;
+  auto input = in->cbegin();
+  try {
+    decode(request, input);
+  } catch (const ceph::buffer::error&) {
+    return -EINVAL;
+  }
+  const string prefix {::rgw::multipart::metadata_index_prefix};
+  if (!input.end() || !request.maximum || request.maximum_records < request.maximum ||
+      !request.byte_limit || request.maximum_bytes < request.byte_limit ||
+      (!request.after.empty() &&
+       (!request.after.starts_with(prefix) || !request.expected_epoch))) {
+    return -EINVAL;
+  }
+  rgw_bucket_dir_header header;
+  const auto read_header = read_bucket_header(hctx, &header);
+  if (0 > read_header) {
+    return read_header;
+  }
+  if (const auto guarded = guard_bucket_resharding(hctx, header); 0 > guarded) {
+    return guarded;
+  }
+  ::cls::rgw::multipart_projection_reply reply;
+  reply.epoch = cls_get_object_info(hctx).user_version;
+  if (!reply.epoch) {
+    return -EIO;
+  }
+  if (request.expected_epoch && request.expected_epoch != reply.epoch) {
+    return -ESTALE;
+  }
+  std::map<string, bufferlist> rows;
+  auto result = cls_cxx_map_get_vals(hctx, request.after.empty() ? prefix : request.after,
+                                    prefix, 1 + request.maximum, &rows, &reply.truncated);
+  if (0 > result) {
+    return result;
+  }
+  if (rows.empty() && reply.truncated) {
+    return -EIO;
+  }
+  std::size_t scanned_bytes = 0;
+  for (const auto& [key, bytes] : rows) {
+    if (!key.starts_with(prefix) || (!request.after.empty() && key <= request.after)) {
+      return -EIO;
+    }
+    if (reply.visited == request.maximum ||
+        request.byte_limit < scanned_bytes + key.size() + bytes.length()) {
+      if (!reply.visited) {
+        return -E2BIG;
+      }
+      reply.truncated = true;
+      break;
+    }
+    ++reply.visited;
+    scanned_bytes += key.size() + bytes.length();
+    reply.next = key;
+    if (!key.ends_with(::rgw::multipart::metadata_suffix)) {
+      continue;
+    }
+    const auto identity = ::rgw::multipart::parse_metadata_index_name(key);
+    if (!identity || identity->key.empty() || identity->upload_id.empty()) {
+      return -EIO;
+    }
+    rgw_bucket_dir_entry entry;
+    auto position = bytes.cbegin();
+    try {
+      decode(entry, position);
+    } catch (const ceph::buffer::error&) {
+      return -EIO;
+    }
+    if (entry.key.name != key || !entry.key.instance.empty()) {
+      return -EIO;
+    }
+    if (!entry.pending_map.empty()) {
+      return -EBUSY;
+    }
+    if (!entry.exists && !entry.multipart) {
+      continue;
+    }
+    if (!entry.exists || !entry.multipart) {
+      return -EAGAIN;
+    }
+    if (!entry.is_valid() || !entry.is_visible() || entry.is_common_prefix() ||
+        entry.meta.owner.empty() || 0 > entry.ver.pool || !entry.ver.epoch) {
+      return -EIO;
+    }
+    const auto projected = multipart_order_key(entry, key);
+    if (!projected || !*projected) {
+      return projected ? -EIO : projected.error();
+    }
+    bufferlist reference;
+    result = cls_cxx_map_get_val(hctx, **projected, &reference);
+    if (0 > result) {
+      return -ENOENT == result ? -EIO : result;
+    }
+    if (reference.to_str() != key) {
+      return -EIO;
+    }
+    ++reply.verified;
+  }
+  if (!reply.truncated) {
+    reply.next.clear();
+  }
+  encode(reply, *out);
+  return 0;
+}
+
 int rgw_bucket_prepare_op(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
 {
   const ConfigProxy& conf = cls_get_config(hctx);
@@ -949,7 +3192,7 @@ int rgw_bucket_prepare_op(cls_method_context_t hctx, bufferlist *in, bufferlist 
 	       __func__, oi.soid.oid.name.c_str(), oi.soid.get_key().c_str());
 
   // decode request
-  rgw_cls_obj_prepare_op op;
+  ::cls::rgw::write_datum::prepare_request op;
   auto iter = in->cbegin();
   try {
     decode(op, iter);
@@ -959,8 +3202,57 @@ int rgw_bucket_prepare_op(cls_method_context_t hctx, bufferlist *in, bufferlist 
     return -EINVAL;
   }
 
+  if (op.require_catalog_reply && !op.salad_source) {
+    return -EINVAL;
+  }
+
+  const bool olh_intent = op.require_catalog_reply &&
+    (CLS_RGW_OP_LINK_OLH == op.op || CLS_RGW_OP_LINK_OLH_DM == op.op ||
+     CLS_RGW_OP_UNLINK_INSTANCE == op.op);
+  const auto minimum_reply = olh_intent
+    ? cls::rgw::salad::minimum_olh_completion_reply_bytes
+    : cls::rgw::salad::minimum_completion_reply_bytes;
+  if (op.require_catalog_reply &&
+      conf->osd_max_write_op_reply_len < minimum_reply) {
+    return -EOPNOTSUPP;
+  }
+
   if (op.tag.empty()) {
     CLS_LOG_BITX(bitx_inst, 1, "ERROR: %s: tag is empty", __func__);
+    return -EINVAL;
+  }
+
+  if (CLS_RGW_OP_CANCEL_INITIALIZE == op.op || CLS_RGW_OP_CANCEL_CREATE == op.op || CLS_RGW_OP_CANCEL_RETIRE == op.op ||
+      CLS_RGW_OP_PUBLISH_FENCED == op.op) {
+    return -EINVAL;
+  }
+  const bool scoped_observer = CLS_RGW_OP_OBSERVE == op.op && 0 <= op.source_pool;
+  const bool source_role = CLS_RGW_OP_INITIALIZE == op.op || CLS_RGW_OP_RETIRE == op.op || scoped_observer;
+  if (op.source_pool < -1 || (0 <= op.source_pool && !source_role) ||
+      (CLS_RGW_OP_INITIALIZE == op.op && 0 > op.source_pool) ||
+      (0 > op.source_pool && !op.source_namespace.empty())) {
+    return -EINVAL;
+  }
+  if (is_multipart_creation(op.op)) {
+    const auto identity = ::rgw::multipart::parse_metadata_index_name(op.key.name);
+    if (!op.multipart || op.salad_source || !op.key.instance.empty() ||
+        !identity || identity->key.empty() || identity->upload_id.empty() ||
+        ::rgw::multipart::creation_origin::initiation != op.multipart->creation.origin) {
+      return -EINVAL;
+    }
+  }
+  if (CLS_RGW_OP_OBSERVE == op.op || CLS_RGW_OP_RETIRE == op.op) {
+    const auto identity = ::rgw::multipart::parse_metadata_index_name(op.key.name);
+    if (!identity || identity->key.empty() || identity->upload_id.empty() ||
+        !op.key.instance.empty() || op.multipart || op.salad_source) {
+      return -EINVAL;
+    }
+  }
+
+  if (op.multipart &&
+      ((CLS_RGW_OP_ADD != op.op && !is_multipart_creation(op.op)) || op.salad_source ||
+       !op.key.instance.empty() || !op.key.name.starts_with("_multipart_") ||
+       !op.key.name.ends_with(".meta"))) {
     return -EINVAL;
   }
 
@@ -978,6 +3270,47 @@ int rgw_bucket_prepare_op(cls_method_context_t hctx, bufferlist *in, bufferlist 
   rc = guard_bucket_resharding(hctx, header);
   if (rc < 0) {
     return rc;
+  }
+
+  if (CLS_RGW_OP_OBSERVE != op.op && multipart_metadata_key(op.key.name)) {
+    const auto admission = open_multipart_admission(hctx);
+    if (!admission) {
+      return admission.error();
+    }
+    if (admission->source_protocol_required &&
+        !(CLS_RGW_OP_INITIALIZE == op.op || (CLS_RGW_OP_RETIRE == op.op && op.source_pool >= 0))) {
+      return -EOPNOTSUPP;
+    }
+  }
+
+  if (op.salad_source) {
+    auto expected_kind = CLS_RGW_OP_ADD == op.op
+      ? rgw_cls_salad_source_work_kind::write
+      : rgw_cls_salad_source_work_kind::remove;
+    if (olh_intent) {
+      expected_kind = CLS_RGW_OP_UNLINK_INSTANCE == op.op
+        ? rgw_cls_salad_source_work_kind::unlink
+        : rgw_cls_salad_source_work_kind::link;
+    }
+    if ((!olh_intent && CLS_RGW_OP_ADD != op.op && CLS_RGW_OP_DEL != op.op) ||
+        op.tag != op.salad_source->token ||
+        !salad_source_identity_matches(
+          *op.salad_source, op.key, op.locator) ||
+        expected_kind != op.salad_source->kind) {
+      return -EINVAL;
+    }
+
+    salad_source_assignment assignment;
+    rc = assign_salad_source_work(hctx, *op.salad_source, assignment);
+    if (rc < 0) {
+      return rc;
+    }
+    if (olh_intent) {
+      return rgw_cls_salad_source_work_state::open == assignment.work.state ? 0 : -EALREADY;
+    }
+    if (assignment.replayed) {
+      return 0;
+    }
   }
 
   // get on-disk state
@@ -1001,6 +3334,79 @@ int rgw_bucket_prepare_op(cls_method_context_t hctx, bufferlist *in, bufferlist 
     entry.ver = rgw_bucket_entry_ver();
     entry.exists = false;
     entry.locator = op.locator;
+  }
+
+  // An inventory observation can bind a fresh row, but cannot adopt an unknown source.
+  if (scoped_observer && !noent &&
+      (entry.ver.pool != op.source_pool || entry.multipart_source_namespace != op.source_namespace)) {
+    return -ESTALE;
+  }
+
+  if (const auto pending = entry.pending_map.find(op.tag);
+      pending != entry.pending_map.end()) {
+    if (pending->second.op != op.op &&
+        (CLS_RGW_OP_OBSERVE == op.op || CLS_RGW_OP_OBSERVE == pending->second.op ||
+         is_multipart_creation(op.op) || is_multipart_creation(pending->second.op) ||
+         CLS_RGW_OP_RETIRE == op.op || CLS_RGW_OP_RETIRE == pending->second.op)) {
+      return -EINVAL;
+    }
+    if (is_multipart_creation(op.op) || CLS_RGW_OP_OBSERVE == op.op ||
+        CLS_RGW_OP_RETIRE == op.op) {
+      const auto same_tag = entry.pending_map.equal_range(op.tag);
+      if (std::any_of(same_tag.first, same_tag.second, [&](const auto& item) {
+            return item.second.op != op.op;
+          })) {
+        return -EINVAL;
+      }
+    }
+    if (is_multipart_creation(op.op)) {
+      return entry.multipart == op.multipart &&
+        (CLS_RGW_OP_INITIALIZE != op.op ||
+         (entry.ver.pool == op.source_pool &&
+          entry.multipart_source_namespace == op.source_namespace)) ? 0 : -EEXIST;
+    }
+    if (CLS_RGW_OP_RETIRE == op.op) {
+      return (0 > op.source_pool ? !entry.multipart_source_namespace :
+        entry.ver.pool == op.source_pool &&
+        entry.multipart_source_namespace == op.source_namespace) ? 0 : -ESTALE;
+    }
+    if (CLS_RGW_OP_OBSERVE == op.op) {
+      return 0;
+    }
+  }
+
+  if (is_multipart_creation(op.op) && !noent) {
+    return -EEXIST; // A new creation must not adopt an older identity or intent.
+  }
+  if (source_role) {
+    if (0 <= op.source_pool) {
+      if ((0 <= entry.ver.pool && entry.ver.pool != op.source_pool) ||
+          (entry.multipart_source_namespace &&
+           entry.multipart_source_namespace != op.source_namespace)) {
+        return -ESTALE;
+      }
+      entry.ver.pool = op.source_pool;
+      entry.multipart_source_namespace = op.source_namespace;
+    } else {
+      entry.multipart_source_namespace.reset(); // Older RETIRE did not bind its physical source.
+    }
+  }
+  if (CLS_RGW_OP_RETIRE == op.op && !entry.pending_map.empty()) {
+    return -EBUSY; // Observe first, and never adopt an older source mutation.
+  }
+  if (CLS_RGW_OP_OBSERVE != op.op && std::any_of(
+        entry.pending_map.begin(), entry.pending_map.end(), [](const auto& pending) {
+          return is_multipart_creation(pending.second.op) || CLS_RGW_OP_RETIRE == pending.second.op;
+        })) {
+    return -EBUSY; // Keep source predicates stable until a terminal outcome or version fence.
+  }
+
+  if (op.multipart) {
+    // A collision belongs to the existing attempt; never change its position.
+    if (!noent && entry.multipart != op.multipart) {
+      return -EEXIST;
+    }
+    entry.multipart = op.multipart;
   }
 
   // fill in proper state
@@ -1041,6 +3447,14 @@ static void unaccount_entry(rgw_bucket_dir_header& header,
       cls_rgw_get_rounded_size(entry.meta.accounted_size);
     stats.actual_size -= entry.meta.size;
   }
+}
+
+static void settle_multipart_intents(rgw_bucket_dir_entry& entry, const bool source_fenced)
+{
+  std::erase_if(entry.pending_map, [source_fenced](const auto& pending) {
+    return CLS_RGW_OP_OBSERVE == pending.second.op ||
+      (source_fenced && is_multipart_versioned_source(pending.second.op));
+  });
 }
 
 static void log_entry(const char *func, const char *str, rgw_bucket_dir_entry *entry)
@@ -1126,7 +3540,8 @@ static int read_key_entry(cls_method_context_t hctx, const cls_rgw_obj_key& key,
 // called by rgw_bucket_complete_op() for each item in op.remove_objs
 static int complete_remove_obj(cls_method_context_t hctx,
                                rgw_bucket_dir_header& header,
-                               const cls_rgw_obj_key& key)
+                               const cls_rgw_obj_key& key,
+                               bool& admitted)
 {
   rgw_bucket_dir_entry entry;
   string idx;
@@ -1139,6 +3554,11 @@ static int complete_remove_obj(cls_method_context_t hctx,
   CLS_LOG(10, "%s: read entry name=%s instance=%s category=%d", __func__,
           entry.key.name.c_str(), entry.key.instance.c_str(),
           int(entry.meta.category));
+  admitted = salad_source_entry_admitted(entry);
+  if (::rgw::multipart::parse_metadata_index_name(key.name) &&
+      !entry.pending_map.empty()) {
+    return -EBUSY;
+  }
   unaccount_entry(header, entry);
 
   ret = remove_entry(hctx, idx, key, header);
@@ -1149,7 +3569,9 @@ static int complete_remove_obj(cls_method_context_t hctx,
   return ret;
 }
 
-int rgw_bucket_complete_op(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
+static int complete_bucket_op(
+  cls_method_context_t hctx, ceph::buffer::list *in, ceph::buffer::list *out,
+  const std::optional<RGWModifyOp> required_role)
 {
   const ConfigProxy& conf = cls_get_config(hctx);
   const object_info_t& oi = cls_get_object_info(hctx);
@@ -1162,13 +3584,102 @@ int rgw_bucket_complete_op(cls_method_context_t hctx, bufferlist *in, bufferlist
 	       __func__, oi.soid.oid.name.c_str(), oi.soid.get_key().c_str());
 
   // decode request
-  rgw_cls_obj_complete_op op;
+  ::cls::rgw::write_datum::complete_request op;
   auto iter = in->cbegin();
   try {
     decode(op, iter);
   } catch (ceph::buffer::error& err) {
     CLS_LOG_BITX(bitx_inst, 1, "ERROR: %s: failed to decode request", __func__);
     return -EINVAL;
+  }
+
+  if (CLS_RGW_OP_OBSERVE == op.op || CLS_RGW_OP_CREATE == op.op ||
+      CLS_RGW_OP_INITIALIZE == op.op || CLS_RGW_OP_CANCEL_INITIALIZE == op.op ||
+      CLS_RGW_OP_CANCEL_CREATE == op.op || CLS_RGW_OP_RETIRE == op.op ||
+      CLS_RGW_OP_CANCEL_RETIRE == op.op || CLS_RGW_OP_PUBLISH_FENCED == op.op) {
+    return -EINVAL; // Role-bound requests carry ordinary business opcodes.
+  }
+
+  const bool creation = required_role && is_multipart_creation(*required_role);
+  if (required_role) {
+    const auto identity = ::rgw::multipart::parse_metadata_index_name(op.key.name);
+    const bool retirement = CLS_RGW_OP_RETIRE == *required_role;
+    if ((CLS_RGW_OP_CANCEL != op.op && !(creation && CLS_RGW_OP_ADD == op.op) &&
+         !(retirement && CLS_RGW_OP_DEL == op.op)) ||
+        (creation && CLS_RGW_OP_ADD == op.op &&
+         (0 > op.ver.pool || !op.ver.epoch || RGWObjCategory::MultiMeta != op.meta.category)) ||
+        (retirement && CLS_RGW_OP_DEL == op.op && (0 > op.ver.pool || !op.ver.epoch)) ||
+        op.op_tag.empty() ||
+        !op.key.instance.empty() || !identity || identity->key.empty() ||
+        identity->upload_id.empty() || op.multipart || op.salad_outbox ||
+        (!retirement && !op.remove_objs.empty()) || op.source_fenced) {
+      return -EINVAL;
+    }
+    if (retirement && std::any_of(op.remove_objs.begin(), op.remove_objs.end(), [](const auto& key) {
+          return !key.name.starts_with(::rgw::multipart::metadata_index_prefix) ||
+            key.name.ends_with(::rgw::multipart::metadata_suffix);
+        })) {
+      return -EINVAL; // Retirement retains native part cleanup, without other namespace authority.
+    }
+  }
+
+  if (!op.creation_tag.empty() && (!op.multipart ||
+      std::string::npos != op.creation_tag.find('\0'))) {
+    return -EINVAL;
+  }
+  if (op.source_namespace && !op.source_fenced) {
+    return -EINVAL;
+  }
+  if (op.source_fenced && (!op.multipart ||
+      RGWObjCategory::MultiMeta != op.meta.category)) {
+    return -EINVAL;
+  }
+  if (op.multipart) {
+    const auto identity = ::rgw::multipart::parse_metadata_index_name(op.key.name);
+    if (CLS_RGW_OP_ADD != op.op || op.op_tag.empty() ||
+        !op.key.instance.empty() || 0 > op.ver.pool || 0 == op.ver.epoch ||
+        !identity || identity->key.empty() || identity->upload_id.empty() ||
+        op.salad_outbox || !op.remove_objs.empty()) {
+      return -EINVAL;
+    }
+  }
+
+  if (op.salad_outbox) {
+    const auto expected_kind = CLS_RGW_OP_ADD == op.op
+      ? rgw_cls_salad_source_work_kind::write
+      : rgw_cls_salad_source_work_kind::remove;
+    if ((CLS_RGW_OP_ADD != op.op && CLS_RGW_OP_DEL != op.op) ||
+        expected_kind != op.salad_outbox->source.kind ||
+        !salad_source_identity_matches(
+          op.salad_outbox->source, op.key, op.locator)) {
+      return -EINVAL;
+    }
+  }
+
+  if (op.catalog_reply && !op.salad_outbox) {
+    return -EINVAL;
+  }
+
+  if (op.catalog_reply &&
+      conf->osd_max_write_op_reply_len < cls::rgw::salad::minimum_completion_reply_bytes) {
+    return -EOPNOTSUPP;
+  }
+
+  std::optional<salad_source_assignment> source_assignment;
+  bool outbox_replayed;
+  int rc = salad_outbox_replayed(
+    hctx, op.salad_outbox, source_assignment, outbox_replayed, true);
+  if (rc < 0) {
+    return rc;
+  }
+  if (outbox_replayed) {
+    if (op.catalog_reply) {
+      return cls::rgw::salad::encode_completion_reply(
+        source_assignment->work.state,
+        source_assignment->work.event_position, {}, conf->osd_max_write_op_reply_len, *out);
+    }
+
+    return 0;
   }
 
   CLS_LOG_BITX(bitx_inst, 1,
@@ -1179,7 +3690,7 @@ int rgw_bucket_complete_op(cls_method_context_t hctx, bufferlist *in, bufferlist
 	       op.op_tag.c_str());
 
   rgw_bucket_dir_header header;
-  int rc = read_bucket_header(hctx, &header);
+  rc = read_bucket_header(hctx, &header);
   if (rc < 0) {
     CLS_LOG_BITX(bitx_inst, 1, "ERROR: %s: failed to read header, rc=%d",
 		 __func__, rc);
@@ -1191,12 +3702,56 @@ int rgw_bucket_complete_op(cls_method_context_t hctx, bufferlist *in, bufferlist
     return rc;
   }
 
+  if (op.op_tag.empty() && (CLS_RGW_OP_ADD == op.op || CLS_RGW_OP_DEL == op.op) &&
+      multipart_metadata_key(op.key.name)) {
+    const auto admission = open_multipart_admission(hctx);
+    if (!admission) {
+      return admission.error();
+    }
+    if (admission->source_protocol_required) {
+      return -EOPNOTSUPP;
+    }
+  }
+
+  if (CLS_RGW_OP_CANCEL == op.op && !op.salad_outbox &&
+      !op.op_tag.empty() &&
+      !::rgw::multipart::parse_metadata_index_name(op.key.name)) {
+    std::optional<rgw_cls_salad_source_work> work;
+    rc = read_salad_source_work(hctx, op.op_tag, work);
+    if (rc < 0) {
+      return rc;
+    }
+
+    if (work && rgw_cls_salad_source_work_state::no_op == work->state) {
+      return salad_source_identity_matches(
+        work->identity, op.key, op.locator)
+        ? 0
+        : -EINVAL;
+    }
+
+    if (work && (rgw_cls_salad_source_work_kind::link == work->identity.kind ||
+                 rgw_cls_salad_source_work_kind::unlink == work->identity.kind)) {
+      if (rgw_cls_salad_source_work_state::open != work->state ||
+          !salad_source_identity_matches(work->identity, op.key, op.locator)) {
+        return -EINVAL;
+      }
+
+      // The caller has proved that no native OLH mutation was submitted or committed:
+      work->olh_epoch = 0;
+      return finish_salad_source_work(
+        hctx, std::move(*work), rgw_cls_salad_source_work_state::no_op);
+    }
+  }
+
   rgw_bucket_dir_entry entry;
   bool ondisk = true;
 
   std::string idx;
   rc = read_key_entry(hctx, op.key, &idx, &entry);
   if (rc == -ENOENT) {
+    if (required_role) {
+      return CLS_RGW_OP_CANCEL == op.op || CLS_RGW_OP_RETIRE == required_role ? 0 : -EINVAL;
+    }
     entry.key = op.key;
     entry.ver = op.ver;
     entry.meta = op.meta;
@@ -1209,6 +3764,36 @@ int rgw_bucket_complete_op(cls_method_context_t hctx, bufferlist *in, bufferlist
     return rc;
   }
 
+  const auto source_entry_before = op.salad_outbox && ondisk
+    ? std::optional {entry}
+    : std::nullopt;
+
+  if ((op.multipart || (CLS_RGW_OP_INITIALIZE == required_role && CLS_RGW_OP_ADD == op.op) ||
+       (CLS_RGW_OP_RETIRE == required_role && CLS_RGW_OP_DEL == op.op)) &&
+      0 <= entry.ver.pool && entry.ver.pool != op.ver.pool) {
+    return -ESTALE;
+  }
+
+  if (op.source_fenced && entry.multipart_source_namespace &&
+      op.source_namespace != entry.multipart_source_namespace) {
+    return -ESTALE;
+  }
+
+  if (CLS_RGW_OP_DEL == op.op && std::any_of(
+        entry.pending_map.begin(), entry.pending_map.end(), [required_role](const auto& pending) {
+          return is_multipart_creation(pending.second.op) ||
+            (CLS_RGW_OP_RETIRE != required_role && CLS_RGW_OP_RETIRE == pending.second.op);
+        })) {
+    return -EBUSY;
+  }
+  if (CLS_RGW_OP_DEL == op.op &&
+      (0 > op.ver.pool || 0 == op.ver.epoch) &&
+      !entry.pending_map.empty() &&
+      ::rgw::multipart::parse_metadata_index_name(op.key.name)) {
+    return -EBUSY; // Absence alone cannot fence a delayed metadata mutation.
+  }
+
+  bool observer_completion = false;
   entry.index_ver = header.ver;
   /* resetting entry flags, entry might have been previously a delete
    * marker */
@@ -1217,21 +3802,65 @@ int rgw_bucket_complete_op(cls_method_context_t hctx, bufferlist *in, bufferlist
   if (op.op_tag.size()) {
     auto pinter = entry.pending_map.find(op.op_tag);
     if (pinter == entry.pending_map.end()) {
+      if (required_role && (CLS_RGW_OP_CANCEL == op.op || CLS_RGW_OP_RETIRE == required_role)) {
+        return 0;
+      }
+      if (creation && entry.exists && entry.multipart &&
+          entry.tag == op.op_tag && entry.ver.pool == op.ver.pool &&
+          entry.ver.epoch >= op.ver.epoch) {
+        return 0; // This creation was already acknowledged at this or a newer version.
+      }
       CLS_LOG_BITX(bitx_inst, 1,
 		   "ERROR: %s: couldn't find tag for pending operation with tag %s",
 		   __func__, op.op_tag.c_str());
       return -EINVAL;
     }
+    observer_completion = CLS_RGW_OP_OBSERVE == pinter->second.op;
+    if ((!op.creation_tag.empty() || op.source_fenced) && !observer_completion) {
+      return -EINVAL;
+    }
+    if (is_multipart_creation(pinter->second.op) && pinter->second.op != required_role) {
+      return -EINVAL;
+    }
+    if (CLS_RGW_OP_RETIRE == pinter->second.op && CLS_RGW_OP_RETIRE != required_role) {
+      return -EINVAL;
+    }
+    if (creation && CLS_RGW_OP_ADD == op.op && !entry.multipart) {
+      return -EIO;
+    }
+    if ((op.multipart && CLS_RGW_OP_ADD != pinter->second.op && !observer_completion) ||
+        (observer_completion && ((!op.multipart && CLS_RGW_OP_CANCEL != op.op) ||
+                      op.salad_outbox || !op.remove_objs.empty()))) {
+      return -EINVAL;
+    }
     CLS_LOG_BITX(bitx_inst, 20,
 		 "INFO: %s: removing tag %s from pending map",
 		   __func__, op.op_tag.c_str());
-    entry.pending_map.erase(pinter);
+    if (required_role) {
+      const auto pending = entry.pending_map.equal_range(op.op_tag);
+      if (std::any_of(pending.first, pending.second,
+          [&](const auto& item) { return item.second.op != *required_role; })) {
+        return -EINVAL;
+      }
+      entry.pending_map.erase(pending.first, pending.second);
+    } else {
+      entry.pending_map.erase(pinter);
+    }
   }
 
+  if (CLS_RGW_OP_ADD == op.op && !observer_completion &&
+      std::any_of(entry.pending_map.begin(), entry.pending_map.end(), [creation](const auto& pending) {
+        return (!creation && is_multipart_creation(pending.second.op)) ||
+          CLS_RGW_OP_RETIRE == pending.second.op;
+      })) {
+    return -EBUSY;
+  }
   if (op.op_tag.size() && op.op == CLS_RGW_OP_CANCEL) {
+    suppress_salad_outbox(op.salad_outbox);
     CLS_LOG_BITX(bitx_inst, 20, "INFO: %s: op is cancel", __func__);
   } else if (op.ver.pool == entry.ver.pool &&
-             op.ver.epoch && op.ver.epoch <= entry.ver.epoch) {
+             op.ver.epoch && op.ver.epoch <= entry.ver.epoch &&
+             !(op.multipart && entry.exists && op.ver.epoch == entry.ver.epoch)) {
     CLS_LOG_BITX(bitx_inst, 20,
 		 "INFO: %s: skipping request, old epoch", __func__);
     op.op = CLS_RGW_OP_CANCEL;
@@ -1248,7 +3877,9 @@ int rgw_bucket_complete_op(cls_method_context_t hctx, bufferlist *in, bufferlist
   if (op.op != CLS_RGW_OP_CANCEL) {
     entry.ver = op.ver;
   }
+  bool source_version_unlinked = false;
   if (op.op == CLS_RGW_OP_CANCEL) {
+    suppress_salad_outbox(op.salad_outbox);
     log_op = false; // don't log cancelation
     if (op.op_tag.size()) {
       if (!entry.exists && entry.pending_map.empty()) {
@@ -1256,7 +3887,7 @@ int rgw_bucket_complete_op(cls_method_context_t hctx, bufferlist *in, bufferlist
         CLS_LOG_BITX(bitx_inst, 20,
                      "INFO: %s: removing map entry with key=%s",
                      __func__, escape_str(idx).c_str());
-        rc = remove_entry(hctx, idx, entry.key, header);
+        rc = remove_entry(hctx, idx, entry.key, header, true);
         if (rc < 0) {
           CLS_LOG_BITX(bitx_inst, 1,
                        "ERROR: %s: unable to remove map key, key=%s, rc=%d",
@@ -1288,6 +3919,7 @@ int rgw_bucket_complete_op(cls_method_context_t hctx, bufferlist *in, bufferlist
 		 __func__, escape_str(idx).c_str());
     entry.meta = op.meta;
     if (!ondisk) {
+      suppress_salad_outbox(op.salad_outbox);
       // no entry to erase
       CLS_LOG_BITX(bitx_inst, 20,
 		   "INFO: %s: key=%s not on disk, no action",
@@ -1297,7 +3929,7 @@ int rgw_bucket_complete_op(cls_method_context_t hctx, bufferlist *in, bufferlist
 	CLS_LOG_BITX(bitx_inst, 20,
 		     "INFO: %s: removing map entry with key=%s",
 		     __func__, escape_str(idx).c_str());
-      rc = remove_entry(hctx, idx, entry.key, header);
+      rc = remove_entry(hctx, idx, entry.key, header, true);
       if (rc < 0) {
 	  CLS_LOG_BITX(bitx_inst, 1,
 		       "ERROR: %s: unable to remove map key, key=%s, rc=%d",
@@ -1331,7 +3963,38 @@ int rgw_bucket_complete_op(cls_method_context_t hctx, bufferlist *in, bufferlist
     entry.meta = meta;
     entry.key = op.key;
     entry.exists = true;
-    entry.tag = op.op_tag;
+    entry.tag = op.creation_tag.empty() ? op.op_tag : op.creation_tag;
+    std::optional<std::string> source_list_index;
+    if (op.salad_outbox && op.salad_outbox->apply_mutations &&
+        op.salad_outbox->resolve_exact_epoch && source_entry_before &&
+        (source_entry_before->flags & rgw_bucket_dir_entry::FLAG_VER)) {
+      // The logical listing owns visibility; an unlinked instance can retain stale flags:
+      std::string list_index;
+      get_list_index_key(*source_entry_before, &list_index);
+      rgw_bucket_dir_entry listed;
+      rc = read_index_entry(hctx, list_index, &listed);
+      if (-ENOENT == rc) {
+        source_version_unlinked = true;
+        suppress_salad_outbox(op.salad_outbox);
+      }
+      if (rc < 0 && -ENOENT != rc) {
+        return rc;
+      }
+      if (0 == rc) {
+        entry.flags = listed.flags;
+        source_list_index = std::move(list_index);
+      }
+    }
+    if (op.multipart) {
+      entry.multipart = op.multipart;
+      if (observer_completion) {
+        // Verified frozen facts subsume derivative work, which cannot recreate metadata.
+        settle_multipart_intents(entry, op.source_fenced && entry.multipart_source_namespace &&
+          op.source_namespace == entry.multipart_source_namespace);
+        // Even an exact source tag cannot fence a resend after PG duplicate history trims.
+        // Only the source caller's terminal acknowledgement or actual drain resolves CREATE.
+      }
+    }
     // account for new entry
     stats.num_entries++;
     stats.total_size += meta.accounted_size;
@@ -1347,7 +4010,56 @@ int rgw_bucket_complete_op(cls_method_context_t hctx, bufferlist *in, bufferlist
 		   __func__, escape_str(idx).c_str(), rc);
       return rc;
     }
+    if (source_list_index && *source_list_index != idx) {
+      rc = write_entry(hctx, entry, *source_list_index, header);
+      if (rc < 0) {
+        return rc;
+      }
+    }
   } // CLS_RGW_OP_ADD
+
+  // The OLH owner already removed the logical version before retiring its data instance:
+  const bool versioned_cleanup = CLS_RGW_OP_DEL == op.op &&
+    (op.bilog_flags & RGW_BILOG_FLAG_VERSIONED_OP) && source_entry_before &&
+    (source_entry_before->flags & rgw_bucket_dir_entry::FLAG_VER);
+  if (op.salad_outbox && CLS_RGW_OP_CANCEL != op.op &&
+      !versioned_cleanup && !source_version_unlinked &&
+      !op.salad_outbox->apply_mutations &&
+      ((CLS_RGW_OP_ADD == op.op && salad_source_entry_admitted(entry)) ||
+       (source_entry_before &&
+        salad_source_entry_admitted(*source_entry_before)))) {
+    invalidate_salad_outbox(
+      op.salad_outbox, "no-op completion changed an admitted row");
+  }
+
+  if (op.salad_outbox && CLS_RGW_OP_ADD == op.op) {
+    rc = append_salad_source_exact_change(
+      op.salad_outbox, entry,
+      rgw_cls_salad_source_exact_action::upsert);
+    if (0 == rc && op.salad_outbox->apply_mutations &&
+        salad_source_entry_current(entry)) {
+      op.salad_outbox->current_action =
+        rgw_cls_salad_current_action::set;
+      op.salad_outbox->current_instance = entry.key.instance;
+      op.salad_outbox->current_delete_marker = entry.is_delete_marker();
+      op.salad_outbox->current_epoch = entry.versioned_epoch;
+    }
+  }
+
+  if (op.salad_outbox && CLS_RGW_OP_DEL == op.op &&
+      source_entry_before) {
+    rc = append_salad_source_exact_change(
+      op.salad_outbox, *source_entry_before,
+      rgw_cls_salad_source_exact_action::remove);
+    if (0 == rc && op.salad_outbox->apply_mutations &&
+        salad_source_entry_current(*source_entry_before)) {
+      op.salad_outbox->current_action =
+        rgw_cls_salad_current_action::clear;
+    }
+  }
+  if (rc < 0) {
+    return rc;
+  }
 
   if (log_op) {
     rc = log_index_operation(hctx, op.key, op.op, op.op_tag, entry.meta.mtime,
@@ -1364,19 +4076,94 @@ int rgw_bucket_complete_op(cls_method_context_t hctx, bufferlist *in, bufferlist
 
   CLS_LOG_BITX(bitx_inst, 20, "INFO: %s: remove_objs.size()=%d",
 	       __func__, (int)op.remove_objs.size());
+  bool removed_admitted_entry = false;
   for (const auto& remove_key : op.remove_objs) {
     CLS_LOG_BITX(bitx_inst, 20,
 		 "INFO: %s: completing object remove key=%s",
 		 __func__, escape_str(remove_key.to_string()).c_str());
-    rc = complete_remove_obj(hctx, header, remove_key);
+    bool admitted = false;
+    rc = complete_remove_obj(hctx, header, remove_key, admitted);
     if (rc < 0) {
       CLS_LOG_BITX(bitx_inst, 1,
 		   "WARNING: %s: complete_remove_obj, failed to remove entry, "
 		   "name=%s read_index_entry ret=%d, continuing",
 		   __func__, escape_str(remove_key.to_string()).c_str(), rc);
+      if (::rgw::multipart::parse_metadata_index_name(remove_key.name)) {
+        return rc;
+      }
       continue; // part cleanup errors are not fatal
     }
+    removed_admitted_entry = removed_admitted_entry || admitted;
   } // remove loop
+
+  if (removed_admitted_entry) {
+    const std::string reason = "completion removed another admitted row";
+
+    if (op.salad_outbox) {
+      invalidate_salad_outbox(op.salad_outbox, reason);
+    }
+
+    if (!op.salad_outbox) {
+      rgw_cls_salad_source_partition partition;
+      rc = invalidate_salad_source_partition(hctx, reason, partition);
+      if (rc < 0) {
+        return rc;
+      }
+    }
+  }
+
+  if (CLS_RGW_OP_CANCEL == op.op && !op.salad_outbox &&
+      !op.op_tag.empty() &&
+      !::rgw::multipart::parse_metadata_index_name(op.key.name)) {
+    std::optional<rgw_cls_salad_source_work> work;
+    rc = read_salad_source_work(hctx, op.op_tag, work);
+    if (rc < 0) {
+      return rc;
+    }
+    if (work) {
+      rc = finish_salad_source_work(
+        hctx, std::move(*work), rgw_cls_salad_source_work_state::no_op);
+      if (rc < 0) {
+        return rc;
+      }
+    }
+  }
+
+  rc = op.salad_outbox && op.salad_outbox->defer_until_link
+    ? stage_salad_source_event(
+        hctx, op.salad_outbox, true, std::move(source_assignment))
+    : 0;
+  if (rc < 0) {
+    CLS_LOG_BITX(bitx_inst, 0,
+                 "ERROR: %s: stage_salad_outbox failed with rc=%d",
+                 __func__, rc);
+    return rc;
+  }
+
+  if (op.salad_outbox && !op.salad_outbox->defer_until_link &&
+      op.salad_outbox->apply_mutations &&
+      op.salad_outbox->resolve_exact_epoch) {
+    if (0 == entry.versioned_epoch) {
+      return -EINVAL;
+    }
+    op.salad_outbox->exact_epoch = entry.versioned_epoch;
+  }
+  if (!op.salad_outbox || !op.salad_outbox->defer_until_link) {
+    rc = write_salad_outbox(
+      hctx, op.salad_outbox, std::move(source_assignment), std::nullopt,
+      op.catalog_reply ? out : nullptr);
+  }
+  if (0 == rc && op.catalog_reply && op.salad_outbox->defer_until_link) {
+    rc = cls::rgw::salad::encode_completion_reply(
+      rgw_cls_salad_source_work_state::awaiting_join, 0, {},
+      conf->osd_max_write_op_reply_len, *out);
+  }
+  if (rc < 0) {
+    CLS_LOG_BITX(bitx_inst, 0,
+                 "ERROR: %s: write_salad_outbox failed with rc=%d",
+                 __func__, rc);
+    return rc;
+  }
 
   CLS_LOG_BITX(bitx_inst, 20,
 	       "INFO: %s: writing bucket header", __func__);
@@ -1387,10 +4174,112 @@ int rgw_bucket_complete_op(cls_method_context_t hctx, bufferlist *in, bufferlist
 		 __func__, rc);
   }
 
+  if (0 == rc && op.multipart) {
+    encode(rgw_cls_multipart_complete_ret {
+      .ver = entry.ver,
+      .published = CLS_RGW_OP_ADD == op.op,
+      .exists = entry.exists,
+      .pending = !entry.pending_map.empty()
+    }, *out);
+  }
+
   CLS_LOG_BITX(bitx_inst, 10,
 	       "EXITING %s: returning %d", __func__, rc);
   return rc;
-} // rgw_bucket_complete_op
+} // complete_bucket_op
+
+// The caller confirmed source absence, or fenced and rechecked an unusable reservation.
+int rgw_bucket_complete_multipart_absence(
+  cls_method_context_t hctx, ceph::buffer::list *in, ceph::buffer::list *out)
+{
+  ::cls::rgw::multipart_absence_request request;
+  try {
+    auto cursor = in->cbegin();
+    decode(request, cursor);
+    if (!cursor.end()) {
+      return -EINVAL;
+    }
+  } catch (const ceph::buffer::error&) {
+    return -EINVAL;
+  }
+  const auto identity = ::rgw::multipart::parse_metadata_index_name(request.key.name);
+  if (!identity || identity->key.empty() || identity->upload_id.empty() ||
+      !request.key.instance.empty() || request.observer.empty() || 0 > request.pool) {
+    return -EINVAL;
+  }
+  rgw_bucket_dir_header header;
+  if (const auto status = read_bucket_header(hctx, &header); status < 0) {
+    return status;
+  }
+  if (const auto status = guard_bucket_resharding(hctx, header); status < 0) {
+    return status;
+  }
+  std::string key;
+  rgw_bucket_dir_entry entry;
+  if (const auto status = read_key_entry(hctx, request.key, &key, &entry); status < 0) {
+    return -ENOENT == status ? -ESTALE : status;
+  }
+  if (entry.key != request.key || !entry.is_visible() || !entry.is_valid() ||
+      entry.is_common_prefix()) {
+    return -EIO;
+  }
+  if (entry.ver.pool != request.pool || !entry.multipart_source_namespace ||
+      *entry.multipart_source_namespace != request.source_namespace) {
+    return -ESTALE;
+  }
+  const auto own = entry.pending_map.equal_range(request.observer);
+  if (own.first == own.second) {
+    return -ESTALE;
+  }
+  if (std::any_of(own.first, own.second, [](const auto& pending) {
+        return CLS_RGW_OP_OBSERVE != pending.second.op;
+      })) {
+    return -EINVAL;
+  }
+  unaccount_entry(header, entry);
+  entry.exists = false;
+  settle_multipart_intents(entry, true);
+  const bool pending = !entry.pending_map.empty();
+  const auto status = pending ? write_entry(hctx, entry, key, header) :
+    remove_entry(hctx, key, entry.key, header, true);
+  if (status < 0) {
+    return status;
+  }
+  if (const auto status = write_bucket_header(hctx, &header); status < 0) {
+    return status;
+  }
+  encode(::cls::rgw::multipart_absence_reply {.pending = pending}, *out);
+  return 0;
+}
+
+int rgw_bucket_complete_op(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
+{
+  return complete_bucket_op(hctx, in, out, std::nullopt);
+}
+
+int rgw_bucket_cancel_multipart_observer(
+  cls_method_context_t hctx, ceph::buffer::list *in, ceph::buffer::list *out)
+{
+  return complete_bucket_op(hctx, in, out, CLS_RGW_OP_OBSERVE);
+}
+
+int rgw_bucket_complete_multipart_initialize(
+  cls_method_context_t hctx, ceph::buffer::list *in, ceph::buffer::list *out)
+{
+  return complete_bucket_op(hctx, in, out, CLS_RGW_OP_INITIALIZE);
+}
+
+int rgw_bucket_complete_multipart_create(
+  cls_method_context_t hctx, ceph::buffer::list *in, ceph::buffer::list *out)
+{
+  return complete_bucket_op(hctx, in, out, CLS_RGW_OP_CREATE);
+}
+
+int rgw_bucket_complete_multipart_retire(
+  cls_method_context_t hctx, ceph::buffer::list *in, ceph::buffer::list *out)
+{
+  return complete_bucket_op(hctx, in, out, CLS_RGW_OP_RETIRE);
+}
 
 static int read_olh(cls_method_context_t hctx,cls_rgw_obj_key& obj_key, rgw_bucket_olh_entry *olh_data_entry, string *index_key, bool *found)
 {
@@ -1748,8 +4637,10 @@ static int convert_plain_entry_to_versioned(cls_method_context_t hctx,
                                             bool demote_current,
                                             bool instance_only,
                                             rgw_bucket_dir_header& header,
-                                            uint64_t& versioned_epoch)
+                                            uint64_t& versioned_epoch,
+                                            bool& converted)
 {
+  converted = false;
   if (!key.instance.empty()) {
     return -EINVAL;
   }
@@ -1764,6 +4655,7 @@ static int convert_plain_entry_to_versioned(cls_method_context_t hctx,
       return ret;
     }
 
+    converted = true;
     entry.versioned_epoch = versioned_epoch =
           duration_cast<std::chrono::nanoseconds>(entry.meta.mtime.time_since_epoch()).count();
     entry.flags |= rgw_bucket_dir_entry::FLAG_VER;
@@ -1827,11 +4719,51 @@ static int rgw_bucket_link_olh(cls_method_context_t hctx, bufferlist *in, buffer
     return -EINVAL;
   }
 
+  if (op.catalog_reply) {
+    if (!op.salad_outbox) {
+      return -EINVAL;
+    }
+    if (cls_get_config(hctx)->osd_max_write_op_reply_len <
+        cls::rgw::salad::minimum_olh_completion_reply_bytes) {
+      return -EOPNOTSUPP;
+    }
+  }
+
+  if (op.salad_outbox) {
+    const auto object = rgw_obj_key {op.key};
+    if (rgw_cls_salad_source_work_kind::link !=
+          op.salad_outbox->source.kind ||
+        !salad_source_identity_matches(
+          op.salad_outbox->source, op.key, object.get_loc())) {
+      return -EINVAL;
+    }
+  }
+
+  std::optional<salad_source_assignment> source_assignment;
+  bool outbox_replayed;
+  int rc = salad_outbox_replayed(
+    hctx, op.salad_outbox, source_assignment, outbox_replayed);
+  if (rc < 0) {
+    return rc;
+  }
+
+  if (outbox_replayed) {
+    cls::rgw::salad::encode_olh_epoch(
+      source_assignment->work.olh_epoch, op.catalog_reply, *out);
+    if (op.catalog_reply) {
+      return cls::rgw::salad::encode_completion_reply(
+        source_assignment->work.state, source_assignment->work.event_position, {},
+        cls_get_config(hctx)->osd_max_write_op_reply_len, *out);
+    }
+
+    return 0;
+  }
+
   CLS_LOG(20, "%s: op_tag=%s key=%s olh_epoch=%lu", __func__,
           op.op_tag.c_str(), op.key.to_string().c_str(), op.olh_epoch);
 
   struct rgw_bucket_dir_header header;
-  int rc = read_bucket_header(hctx, &header);
+  rc = read_bucket_header(hctx, &header);
   if (rc < 0) {
     CLS_LOG(1, "ERROR: %s(): failed to read header\n", __func__);
     return rc;
@@ -1857,11 +4789,31 @@ static int rgw_bucket_link_olh(cls_method_context_t hctx, bufferlist *in, buffer
    * should be audited and possibly cleaned up. */
 
   bool existed = (ret == 0);
+  const auto source_obj_before = op.salad_outbox && existed
+    ? std::optional {obj.get_dir_entry()}
+    : std::nullopt;
   if (ret == -ENOENT && op.delete_marker) {
     ret = 0;
   }
   if (ret < 0) {
     return ret;
+  }
+
+  std::optional<std::string> staged_outbox_token;
+  if (op.salad_outbox) {
+    std::optional<rgw_cls_salad_outbox_entry> staged;
+    ret = read_staged_salad_outbox(
+      hctx, obj.get_dir_entry().tag, *op.salad_outbox, staged);
+    if (ret < 0) {
+      return ret;
+    }
+    if (staged) {
+      staged_outbox_token = staged->source.token;
+      staged->source = std::move(op.salad_outbox->source);
+      staged->resolve_exact_epoch = true;
+      staged->defer_until_link = false;
+      op.salad_outbox = std::move(*staged);
+    }
   }
 
   /* read olh */
@@ -1888,6 +4840,45 @@ static int rgw_bucket_link_olh(cls_method_context_t hctx, bufferlist *in, buffer
         CLS_LOG(0, "ERROR: failed to update olh ret=%d", ret);
         return ret;
       }
+      if (!staged_outbox_token) {
+        suppress_salad_outbox(op.salad_outbox);
+      }
+
+      if (staged_outbox_token) {
+        if (0 == obj.get_dir_entry().versioned_epoch) {
+          return -EINVAL;
+        }
+
+        ret = append_salad_source_exact_change(
+          op.salad_outbox, obj.get_dir_entry(),
+          rgw_cls_salad_source_exact_action::upsert);
+        if (ret < 0) {
+          return ret;
+        }
+
+        op.salad_outbox->exact_epoch =
+          obj.get_dir_entry().versioned_epoch;
+      }
+
+      // An explicit zero suppresses FIFO logging, including on source replay:
+      if (source_assignment) {
+        source_assignment->work.olh_epoch = 0;
+      }
+
+      if (op.catalog_reply) {
+        cls::rgw::salad::encode_olh_epoch(uint64_t {0}, true, *out);
+      }
+
+      ret = write_salad_outbox(
+        hctx, op.salad_outbox, std::move(source_assignment),
+        staged_outbox_token, op.catalog_reply ? out : nullptr);
+      if (ret < 0) {
+        return ret;
+      }
+
+      if (!op.catalog_reply) {
+        cls::rgw::salad::encode_olh_epoch(uint64_t {0}, false, *out);
+      }
       return 0; /* no need to set error, we just return 0 and avoid
 		 * writing to the bi log */
     }
@@ -1913,6 +4904,13 @@ static int rgw_bucket_link_olh(cls_method_context_t hctx, bufferlist *in, buffer
       if (ret < 0) {
         return ret;
       }
+
+      ret = append_salad_source_exact_change(
+        op.salad_outbox, other_obj.get_dir_entry(),
+        rgw_cls_salad_source_exact_action::remove);
+      if (ret < 0) {
+        return ret;
+      }
     }
 
     removing = existed && op.delete_marker;
@@ -1932,11 +4930,16 @@ static int rgw_bucket_link_olh(cls_method_context_t hctx, bufferlist *in, buffer
   }
 
   const uint64_t prev_epoch = olh.get_epoch();
+  bool promoted = false;
 
   // op.olh_epoch is provided (> 0) in the case when a remote epoch is coming in as the result of multisite sync;
   uint64_t candidate_epoch = op.olh_epoch ? op.olh_epoch : now_epoch;
 
-  encode(candidate_epoch, *out);
+  if (source_assignment) {
+    source_assignment->work.olh_epoch = candidate_epoch;
+  }
+
+  cls::rgw::salad::encode_olh_epoch(candidate_epoch, op.catalog_reply, *out);
   CLS_LOG(20, "%s: key=%s olh_epoch=%lu candidate_epoch=%lu",
           __func__, op.key.to_string().c_str(), op.olh_epoch, candidate_epoch);
   if (olh.start_modify(candidate_epoch)) {
@@ -1945,6 +4948,7 @@ static int rgw_bucket_link_olh(cls_method_context_t hctx, bufferlist *in, buffer
     const bool promote = (olh.get_epoch() > prev_epoch) ||
         (olh.get_epoch() == prev_epoch &&
             olh.get_entry().key.instance >= op.key.instance);
+    promoted = promote;
     const bool epoch_collision = olh.get_epoch() == prev_epoch;
 
     if (olh_found) {
@@ -1972,6 +4976,13 @@ static int rgw_bucket_link_olh(cls_method_context_t hctx, bufferlist *in, buffer
             CLS_LOG(0, "ERROR: could not demote current on previous key ret=%d", ret);
             return ret;
           }
+
+          ret = append_salad_source_exact_change(
+            op.salad_outbox, old_obj.get_dir_entry(),
+            rgw_cls_salad_source_exact_action::upsert);
+          if (ret < 0) {
+            return ret;
+          }
         }
       }
       olh.set_pending_removal(false);
@@ -1979,10 +4990,18 @@ static int rgw_bucket_link_olh(cls_method_context_t hctx, bufferlist *in, buffer
       bool instance_only = (op.key.instance.empty() && op.delete_marker);
       cls_rgw_obj_key key(op.key.name);
       uint64_t versioned_epoch = candidate_epoch;
-      ret = convert_plain_entry_to_versioned(hctx, key, promote, instance_only, header, versioned_epoch);
+      bool converted;
+      ret = convert_plain_entry_to_versioned(
+        hctx, key, promote, instance_only, header, versioned_epoch,
+        converted);
       if (ret < 0) {
         CLS_LOG(0, "ERROR: convert_plain_entry_to_versioned ret=%d", ret);
         return ret;
+      }
+      if (converted) {
+        invalidate_salad_outbox(
+          op.salad_outbox,
+          "version transition converted a plain index entry");
       }
       olh.set_tag(op.olh_tag);
       if (op.key.instance.empty()) {
@@ -2027,6 +5046,51 @@ static int rgw_bucket_link_olh(cls_method_context_t hctx, bufferlist *in, buffer
 
   if (ret < 0) {
     CLS_LOG(0, "ERROR: failed to update olh ret=%d", ret);
+    return ret;
+  }
+
+  if (source_obj_before &&
+      salad_source_entry_admitted(*source_obj_before) &&
+      source_obj_before->versioned_epoch !=
+        obj.get_dir_entry().versioned_epoch) {
+    ret = append_salad_source_exact_change(
+      op.salad_outbox, *source_obj_before,
+      rgw_cls_salad_source_exact_action::remove);
+    if (ret < 0) {
+      return ret;
+    }
+  }
+
+  ret = append_salad_source_exact_change(
+    op.salad_outbox, obj.get_dir_entry(),
+    rgw_cls_salad_source_exact_action::upsert);
+  if (ret < 0) {
+    return ret;
+  }
+
+  if (promoted && op.salad_outbox &&
+      op.salad_outbox->apply_mutations) {
+    op.salad_outbox->current_action =
+      rgw_cls_salad_current_action::set;
+    op.salad_outbox->current_instance = op.key.instance;
+    op.salad_outbox->current_delete_marker = op.delete_marker;
+    op.salad_outbox->current_epoch =
+      obj.get_dir_entry().versioned_epoch;
+  }
+  if (op.salad_outbox && op.salad_outbox->apply_mutations &&
+      op.salad_outbox->resolve_exact_epoch) {
+    op.salad_outbox->exact_epoch = obj.get_dir_entry().versioned_epoch;
+  }
+  ret = promoted && op.salad_outbox &&
+        op.salad_outbox->apply_mutations &&
+        !op.delete_marker && !staged_outbox_token
+    ? stage_salad_source_event(
+        hctx, op.salad_outbox, false, std::move(source_assignment),
+        op.catalog_reply ? out : nullptr)
+    : write_salad_outbox(
+        hctx, op.salad_outbox, std::move(source_assignment),
+        staged_outbox_token, op.catalog_reply ? out : nullptr);
+  if (ret < 0) {
     return ret;
   }
 
@@ -2145,13 +5209,53 @@ static int rgw_bucket_unlink_instance(cls_method_context_t hctx, bufferlist *in,
     return -EINVAL;
   }
 
+  if (op.catalog_reply) {
+    if (!op.salad_outbox) {
+      return -EINVAL;
+    }
+    if (cls_get_config(hctx)->osd_max_write_op_reply_len <
+        cls::rgw::salad::minimum_olh_completion_reply_bytes) {
+      return -EOPNOTSUPP;
+    }
+  }
+
+  if (op.salad_outbox) {
+    const auto object = rgw_obj_key {op.key};
+    if (rgw_cls_salad_source_work_kind::unlink !=
+          op.salad_outbox->source.kind ||
+        !salad_source_identity_matches(
+          op.salad_outbox->source, op.key, object.get_loc())) {
+      return -EINVAL;
+    }
+  }
+
+  std::optional<salad_source_assignment> source_assignment;
+  bool outbox_replayed;
+  int ret = salad_outbox_replayed(
+    hctx, op.salad_outbox, source_assignment, outbox_replayed);
+  if (ret < 0) {
+    return ret;
+  }
+
+  if (outbox_replayed) {
+    cls::rgw::salad::encode_olh_epoch(
+      source_assignment->work.olh_epoch, op.catalog_reply, *out);
+    if (op.catalog_reply) {
+      return cls::rgw::salad::encode_completion_reply(
+        source_assignment->work.state, source_assignment->work.event_position, {},
+        cls_get_config(hctx)->osd_max_write_op_reply_len, *out);
+    }
+
+    return 0;
+  }
+
   CLS_LOG(20, "%s: op_tag=%s key=%s olh_epoch=%lu", __func__,
           op.op_tag.c_str(), op.key.to_string().c_str(), op.olh_epoch);
 
   cls_rgw_obj_key dest_key = op.key;
 
   struct rgw_bucket_dir_header header;
-  int ret = read_bucket_header(hctx, &header);
+  ret = read_bucket_header(hctx, &header);
   if (ret < 0) {
     CLS_LOG(1, "ERROR: rgw_bucket_unlink_instance(): failed to read header\n");
     return ret;
@@ -2173,6 +5277,13 @@ static int rgw_bucket_unlink_instance(cls_method_context_t hctx, bufferlist *in,
     return ret;
   }
 
+  ret = append_salad_source_exact_change(
+    op.salad_outbox, obj.get_dir_entry(),
+    rgw_cls_salad_source_exact_action::remove);
+  if (ret < 0) {
+    return ret;
+  }
+
   bool olh_found;
   ret = olh.init(&olh_found);
   if (ret < 0) {
@@ -2182,8 +5293,13 @@ static int rgw_bucket_unlink_instance(cls_method_context_t hctx, bufferlist *in,
 
   uint64_t now_epoch = duration_cast<std::chrono::nanoseconds>(real_clock::now().time_since_epoch()).count();
   uint64_t candidate_epoch = op.olh_epoch ? op.olh_epoch : now_epoch;
+  bool join_successor = false;
 
-  encode(candidate_epoch, *out);
+  if (source_assignment) {
+    source_assignment->work.olh_epoch = candidate_epoch;
+  }
+
+  cls::rgw::salad::encode_olh_epoch(candidate_epoch, op.catalog_reply, *out);
   CLS_LOG(20, "%s: key=%s olh_epoch=%lu candidate_epoch=%lu",
           __func__, op.key.to_string().c_str(), op.olh_epoch, candidate_epoch);
 
@@ -2191,10 +5307,17 @@ static int rgw_bucket_unlink_instance(cls_method_context_t hctx, bufferlist *in,
     bool instance_only = false;
     cls_rgw_obj_key key(dest_key.name);
     uint64_t versioned_epoch = candidate_epoch - 1;
-    ret = convert_plain_entry_to_versioned(hctx, key, true, instance_only, header, versioned_epoch);
+    bool converted;
+    ret = convert_plain_entry_to_versioned(
+      hctx, key, true, instance_only, header, versioned_epoch, converted);
     if (ret < 0) {
       CLS_LOG(0, "ERROR: convert_plain_entry_to_versioned ret=%d", ret);
       return ret;
+    }
+    if (converted) {
+      invalidate_salad_outbox(
+        op.salad_outbox,
+        "version transition converted a plain index entry");
     }
     olh.update(dest_key, false);
     olh.set_tag(op.olh_tag);
@@ -2234,6 +5357,13 @@ static int rgw_bucket_unlink_instance(cls_method_context_t hctx, bufferlist *in,
           return ret;
         }
 
+        ret = append_salad_source_exact_change(
+          op.salad_outbox, next.get_dir_entry(),
+          rgw_cls_salad_source_exact_action::upsert);
+        if (ret < 0) {
+          return ret;
+        }
+
         CLS_LOG(20, "%s: updating olh log: link olh -> %s[%s] (is_delete=%d)", __func__,
                 next_key.name.c_str(), next_key.instance.c_str(), (int) next.is_delete_marker());
 
@@ -2241,6 +5371,15 @@ static int rgw_bucket_unlink_instance(cls_method_context_t hctx, bufferlist *in,
         olh.update_log(CLS_RGW_OLH_OP_LINK_OLH, op.op_tag, next_key, next.is_delete_marker(), now_epoch);
         // use the next entry's versioned_epoch in the olh entry since it's the new head now
         olh.set_epoch(next_epoch);
+        join_successor = !next.is_delete_marker();
+        if (op.salad_outbox && op.salad_outbox->apply_mutations) {
+          op.salad_outbox->current_action =
+            rgw_cls_salad_current_action::set;
+          op.salad_outbox->current_instance = next_key.instance;
+          op.salad_outbox->current_delete_marker =
+            next.is_delete_marker();
+          op.salad_outbox->current_epoch = next_epoch;
+        }
       } else {
         // next_key is empty, but we need to preserve its name in case this entry
         // gets resharded, because this key is used for hash placement
@@ -2252,6 +5391,10 @@ static int rgw_bucket_unlink_instance(cls_method_context_t hctx, bufferlist *in,
         olh.update_log(CLS_RGW_OLH_OP_UNLINK_OLH, op.op_tag, next_key, false, now_epoch);
         olh.set_exists(false);
         olh.set_pending_removal(true);
+        if (op.salad_outbox && op.salad_outbox->apply_mutations) {
+          op.salad_outbox->current_action =
+            rgw_cls_salad_current_action::clear;
+        }
       }
     }
 
@@ -2285,15 +5428,37 @@ static int rgw_bucket_unlink_instance(cls_method_context_t hctx, bufferlist *in,
       ret = olh.write(header);
       if (ret < 0) {
         CLS_LOG(0, "ERROR: failed to update olh ret=%d", ret);
+        return ret;
       }
 
-      return ret;
+      // This stale marker omits the native bilog, so omit the FIFO entry too:
+      if (source_assignment) {
+        source_assignment->work.olh_epoch = 0;
+      }
+
+      out->clear();
+      cls::rgw::salad::encode_olh_epoch(uint64_t {0}, op.catalog_reply, *out);
+      return write_salad_outbox(
+        hctx, op.salad_outbox, std::move(source_assignment), std::nullopt,
+        op.catalog_reply ? out : nullptr);
     }
 
     olh.update_log(CLS_RGW_OLH_OP_REMOVE_INSTANCE, op.op_tag, op.key, false, now_epoch);
   }
 
   ret = olh.write(header);
+  if (ret < 0) {
+    return ret;
+  }
+
+  ret = join_successor && op.salad_outbox &&
+        op.salad_outbox->apply_mutations
+    ? stage_salad_source_event(
+        hctx, op.salad_outbox, false, std::move(source_assignment),
+        op.catalog_reply ? out : nullptr)
+    : write_salad_outbox(
+        hctx, op.salad_outbox, std::move(source_assignment), std::nullopt,
+        op.catalog_reply ? out : nullptr);
   if (ret < 0) {
     return ret;
   }
@@ -2578,6 +5743,7 @@ int rgw_dir_suggest_changes(cls_method_context_t hctx,
     __u8 op;
     rgw_bucket_dir_entry cur_change;
     rgw_bucket_dir_entry cur_disk;
+    std::vector<std::string> expired_source_work;
     try {
       decode(op, in_iter);
       decode(cur_change, in_iter);
@@ -2626,23 +5792,31 @@ int rgw_dir_suggest_changes(cls_method_context_t hctx,
         return -EINVAL;
       }
 
-      // remove any pending entries whose tag timeout has expired. until expiry,
-      // these pending entries will prevent us from applying suggested changes
-      real_time cur_time = real_clock::now();
-      auto iter = cur_disk.pending_map.begin();
-      while (iter != cur_disk.pending_map.end()) {
-        auto cur_iter = iter++; // IMPORTANT, cur_iter might be invalidated
-        if (cur_time > (cur_iter->second.timestamp + timespan(tag_timeout))) {
-	  CLS_LOG_BITX(bitx_inst, 0,
-		       "WARNING: %s: expired pending map entry for \"%s\" "
-		       "(pending_state=%d, op=%s) expired and was removed",
-		       __func__,
-		       cur_iter->first.c_str(),
-		       cur_iter->second.state,
-		       modify_op_str(iter->second.op).c_str());
-          cur_disk.pending_map.erase(cur_iter);
+      if (cur_disk.multipart) {
+        if (cur_change.multipart && cur_change.multipart != cur_disk.multipart) {
+          return -EINVAL;
         }
-      } // while
+        cur_change.multipart = cur_disk.multipart;
+      }
+
+      // Expiry does not fence a delayed metadata write or its completion.
+      if (!cur_disk.multipart &&
+          !::rgw::multipart::parse_metadata_index_name(cur_change_key)) {
+        const auto cur_time = real_clock::now();
+        auto iter = cur_disk.pending_map.begin();
+        while (iter != cur_disk.pending_map.end()) {
+          auto cur_iter = iter++; // IMPORTANT, cur_iter might be invalidated
+          if (cur_time > (cur_iter->second.timestamp + timespan(tag_timeout))) {
+            CLS_LOG_BITX(bitx_inst, 0,
+                         "WARNING: %s: expired pending map entry for \"%s\" "
+                         "(pending_state=%d, op=%s) expired and was removed",
+                         __func__, cur_iter->first.c_str(), cur_iter->second.state,
+                         modify_op_str(cur_iter->second.op).c_str());
+            expired_source_work.push_back(cur_iter->first);
+            cur_disk.pending_map.erase(cur_iter);
+          }
+        }
+      }
     } // if
 
     CLS_LOG_BITX(bitx_inst, 20,
@@ -2731,6 +5905,26 @@ int rgw_dir_suggest_changes(cls_method_context_t hctx,
         }
         break;
       } // switch(op)
+
+      for (const auto& token : expired_source_work) {
+        std::optional<rgw_cls_salad_source_work> work;
+        ret = read_salad_source_work(hctx, token, work);
+        if (ret < 0) {
+          return ret;
+        }
+        if (!work || salad_source_work_terminal(*work)) {
+          continue;
+        }
+
+        rgw_cls_salad_source_partition partition;
+        bool replayed;
+        ret = invalidate_salad_source_work(
+          hctx, std::move(*work), "pending bucket-index repair",
+          partition, replayed);
+        if (ret < 0) {
+          return ret;
+        }
+      }
     } // if (cur_disk.pending_map.empty())
   } // while (!in_iter.end())
 
@@ -2830,12 +6024,18 @@ static int rgw_obj_store_pg_ver(cls_method_context_t hctx, bufferlist *in, buffe
   CLS_LOG(10, "entered %s", __func__);
   // decode request
   rgw_cls_obj_store_pg_ver_op op;
+  bool return_version = false;
   auto iter = in->cbegin();
   try {
-    decode(op, iter);
+    op.decode(iter, return_version);
   } catch (ceph::buffer::error& err) {
     CLS_LOG(0, "ERROR: %s: failed to decode request", __func__);
     return -EINVAL;
+  }
+
+  if (return_version &&
+      cls_get_config(hctx)->osd_max_write_op_reply_len < sizeof(uint64_t)) {
+    return -EOPNOTSUPP;
   }
 
   bufferlist bl;
@@ -2845,6 +6045,10 @@ static int rgw_obj_store_pg_ver(cls_method_context_t hctx, bufferlist *in, buffe
   if (ret < 0) {
     CLS_LOG(0, "ERROR: %s: cls_cxx_setxattr (attr=%s) returned %d", __func__, op.attr.c_str(), ret);
     return ret;
+  }
+
+  if (return_version) {
+    out->claim_append(bl);
   }
 
   return 0;
@@ -3021,19 +6225,37 @@ static int rgw_bi_put_op(cls_method_context_t hctx, bufferlist *in, bufferlist *
   }
 
   rgw_cls_bi_entry& entry = op.entry;
+  if (multipart_metadata_key(entry.idx)) {
+    rgw_bucket_dir_header header;
+    const auto result = read_bucket_header(hctx, &header);
+    if (result < 0) {
+      return result;
+    }
+    // Raw imports do not enter the source reshard log.
+    if (header.resharding()) {
+      return -CLS_RGW_ERR_BUSY_RESHARDING;
+    }
+    if (const auto admission = open_multipart_admission(hctx); !admission) {
+      return admission.error();
+    }
+  }
+  const auto projected = project_imported_multipart(hctx, entry, false);
+  if (projected < 0) {
+    return projected;
+  }
   if (entry.type == BIIndexType::ReshardDeleted) {
     int r = cls_cxx_map_remove_key(hctx, entry.idx);
     if (r < 0) {
       CLS_LOG(0, "ERROR: %s: cls_cxx_map_remove_key() returned r=%d", __func__, r);
     }
+    return -ENOENT == r ? 0 : r;
   } else {
     int r = cls_cxx_map_set_val(hctx, entry.idx, &entry.data);
     if (r < 0) {
       CLS_LOG(0, "ERROR: %s: cls_cxx_map_set_val() returned r=%d", __func__, r);
     }
+    return r;
   }
-
-  return 0;
 }
 
 static int rgw_bi_put_entries(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
@@ -3054,6 +6276,18 @@ static int rgw_bi_put_entries(cls_method_context_t hctx, bufferlist *in, bufferl
             __func__, op.entries.size(), limit, r);
     return r;
   }
+  if (op.multipart_replay && !op.check_existing) {
+    return -EINVAL;
+  }
+  if (std::ranges::any_of(op.entries, multipart_control_import)) {
+    return -EINVAL; // Reject controls before interpreting existing accounting bytes.
+  }
+
+  // Stable ordering plus reverse uniqueness retains the last mutation per identity.
+  std::ranges::stable_sort(op.entries, {}, &rgw_cls_bi_entry::idx);
+  const auto duplicates = std::ranges::unique(
+    std::views::reverse(op.entries), {}, &rgw_cls_bi_entry::idx);
+  op.entries.erase(op.entries.begin(), duplicates.begin().base());
 
   rgw_bucket_dir_header header;
   int r = read_bucket_header(hctx, &header);
@@ -3065,6 +6299,17 @@ static int rgw_bi_put_entries(cls_method_context_t hctx, bufferlist *in, bufferl
   r = guard_bucket_resharding(hctx, header);
   if (r < 0) {
     return r;
+  }
+
+  if (std::ranges::any_of(op.entries, [](const auto& entry) {
+        return multipart_metadata_key(entry.idx);
+      })) {
+    if (header.resharding()) {
+      return -CLS_RGW_ERR_BUSY_RESHARDING;
+    }
+    if (const auto admission = open_multipart_admission(hctx); !admission) {
+      return admission.error();
+    }
   }
 
   if (op.check_existing) {
@@ -3085,7 +6330,6 @@ static int rgw_bi_put_entries(cls_method_context_t hctx, bufferlist *in, bufferl
     for (auto& [idx, data] : vals) {
       rgw_cls_bi_entry entry;
       entry.type = bi_type(idx);
-      entry.idx = std::move(idx);
       entry.data = std::move(data);
 
       cls_rgw_obj_key key;
@@ -3105,12 +6349,17 @@ static int rgw_bi_put_entries(cls_method_context_t hctx, bufferlist *in, bufferl
   std::map<std::string, ceph::buffer::list> new_vals;
 
   for (auto& entry : op.entries) {
+    r = project_imported_multipart(hctx, entry, op.multipart_replay);
+    if (r < 0) {
+      return r;
+    }
     if (entry.type == BIIndexType::ReshardDeleted) {
       r = cls_cxx_map_remove_key(hctx, entry.idx);
-      if (r < 0) {
-        CLS_LOG(0, "WARNING: %s: cls_cxx_map_remove_key(%s) returned r=%d",
+      if (r < 0 && -ENOENT != r) {
+        CLS_LOG(0, "ERROR: %s: cls_cxx_map_remove_key(%s) returned r=%d",
                 __func__, entry.idx.c_str(), r);
-      } // not fatal
+        return r;
+      }
       continue;
     }
 
@@ -3145,93 +6394,8 @@ static int rgw_bi_put_entries(cls_method_context_t hctx, bufferlist *in, bufferl
  * list_plain_entries(). It's convenient that "Both" be in between the
  * others so we can use "<= Both" or ">= Both" logic.
  */
-enum class PlainEntriesRegion {
-  Low, Both, High
-};
+using ::cls::rgw::datum_adapter::PlainEntriesRegion;
 
-
-/* Queries the omap for plain entries in the range of start_after_key
- * to end_key, non-inclusive. Both of those values must either be
- * before the "ugly namespace" or after it.
- *
- * Negative return values indicate errors. Non-negative return values
- * indicate number of entries retrieved. */
-static int list_plain_entries_help(cls_method_context_t hctx,
-				   const std::string& name_filter,
-				   const std::string& start_after_key, // exclusive
-				   const std::string& end_key, // exclusive
-				   uint32_t max,
-				   std::list<rgw_cls_bi_entry>* entries,
-				   bool& end_key_reached,
-				   bool& more)
-{
-  CLS_LOG(10, "Entered %s: name_filter=\"%s\", start_after_key=\"%s\", end_key=\"%s\", max=%d",
-	  __func__, escape_str(name_filter).c_str(), escape_str(start_after_key).c_str(),
-	  escape_str(end_key).c_str(), max);
-  int count = 0;
-  std::map<std::string, bufferlist> raw_entries;
-  int ret = cls_cxx_map_get_vals(hctx, start_after_key, name_filter, max,
-				 &raw_entries, &more);
-  CLS_LOG(20, "%s: cls_cxx_map_get_vals ret=%d, raw_entries.size()=%lu, more=%d",
-	  __func__, ret, raw_entries.size(), more);
-  if (ret < 0) {
-    return ret;
-  }
-
-  end_key_reached = false;
-  for (auto iter : raw_entries) {
-    if (!end_key.empty() && iter.first >= end_key) {
-      CLS_LOG(20, "%s: end key reached at \"%s\"",
-	      __func__, escape_str(iter.first).c_str());
-      end_key_reached = true;
-      more = false;
-      return count;
-    }
-
-    rgw_bucket_dir_entry e;
-    auto biter = iter.second.cbegin();
-    try {
-      decode(e, biter);
-    } catch (ceph::buffer::error& err) {
-      CLS_LOG(0, "ERROR: %s: failed to decode buffer for plain bucket index entry \"%s\"",
-	      __func__, escape_str(iter.first).c_str());
-      return -EIO;
-    }
-
-    if (!name_filter.empty() && e.key.name > name_filter) {
-      CLS_LOG(20, "%s: due to filter \"%s\", skipping entry.idx=\"%s\" e.key.name=\"%s\"",
-	      __func__,
-	      escape_str(name_filter).c_str(),
-	      escape_str(iter.first).c_str(),
-	      escape_str(e.key.name).c_str());
-      // skip the rest of the entries
-      more = false;
-      end_key_reached = true;
-      return count;
-    }
-
-    rgw_cls_bi_entry entry;
-    entry.type = BIIndexType::Plain;
-    entry.idx = iter.first;
-    entry.data = iter.second;
-
-    entries->push_back(entry);
-    count++;
-
-    CLS_LOG(20, "%s: adding entry %d entry.idx=\"%s\" e.key.name=\"%s\"",
-	    __func__,
-	    count,
-            escape_str(entry.idx).c_str(),
-	    escape_str(e.key.name).c_str());
-
-    if (count >= int(max)) {
-      // NB: this looks redundant, but leave in for time being
-      return count;
-    }
-  } // iter for loop
-
-  return count;
-} // list_plain_entries_help
 
 /*
  * Lists plain entries in either or both regions, the region of those
@@ -3254,263 +6418,41 @@ static int list_plain_entries(cls_method_context_t hctx,
 	  "region=%d",
 	  __func__, escape_str(name_filter).c_str(),
 	  escape_str(marker).c_str(), max, static_cast<int>(region));
-  int r = 0;
-  bool end_key_reached = false;
   bool more = false;
-  const size_t start_size = entries->size();
-
-  if (region <= PlainEntriesRegion::Both && marker < BI_PREFIX_BEGIN) {
-    // listing ascii plain namespace
-    int r = list_plain_entries_help(hctx, name_filter, marker,
-				    BI_PREFIX_BEGIN, max,
-				    entries, end_key_reached, more);
-    CLS_LOG(20, "%s: first list_plain_entries_help r=%d, end_key_reached=%d, more=%d",
-	    __func__, r, end_key_reached, more);
-    if (r < 0) {
-      return r;
-    }
-
-    // see if we're done for this call (there may be more for a later call)
-    if (r >= int(max) || !end_key_reached || (!more && region == PlainEntriesRegion::Low)) {
-      if (pmore) {
-	*pmore = more;
-      }
-
-      return int(entries->size() - start_size);
-    }
-
-    max = max - r;
-  }
-
-  if (region >= PlainEntriesRegion::Both) {
-    const std::string start_after_key = std::max(marker, BI_PREFIX_END);
-
-    // listing non-ascii plain namespace
-    r = list_plain_entries_help(hctx, name_filter, start_after_key, {}, max,
-				entries, end_key_reached, more);
-    CLS_LOG(20, "%s: second list_plain_entries_help r=%d, end_key_reached=%d, more=%d",
-	    __func__, r, end_key_reached, more);
-    if (r < 0) {
-      return r;
-    }
-  }
-
-  if (pmore) {
+  const int result = ::cls::rgw::datum_adapter::list_plain_entries(
+      hctx, name_filter, marker, BI_PREFIX_BEGIN, BI_PREFIX_END, region, max, *entries, more);
+  if (result >= 0 && pmore) {
     *pmore = more;
   }
-
-  return int(entries->size() - start_size);
+  return result;
 }
 
-static int list_instance_entries(cls_method_context_t hctx,
-				 const std::string& name, // filters entries for this obj
-				 const std::string& marker,
-				 uint32_t max,
-                                 std::list<rgw_cls_bi_entry>* entries,
-				 bool* pmore)
+// Native key construction stays here; listing and statistics share the prefix.
+template <BIIndexType Type>
+static std::string special_entries_prefix(const std::string& name)
 {
-  CLS_LOG(20, "%s: entry name=\"%s\" marker=\"%s\" max=%d",
-	  __func__, escape_str(name).c_str(),
-	  escape_str(marker).c_str(), (int)max);
-
-  // make first_instance_idx of the form \801000_[name]\00[instance]
-  cls_rgw_obj_key key(name); // includes name, instance, and namespace, latter two empty
-  string first_instance_idx;
-  encode_obj_versioned_data_key(key, &first_instance_idx);
-
-  std::string start_after_key; // where we start after
-  if (!name.empty()) {
-    start_after_key = first_instance_idx;
-  } else {
-    start_after_key = BI_PREFIX_CHAR;
-    start_after_key.append(bucket_index_prefixes[BI_BUCKET_OBJ_INSTANCE_INDEX]);
-  }
-
-  // if a name was provided then it will be used to filter index
-  // entries; otherwise will filter my the instance prefix
-  std::string filter = start_after_key;
-
-  // advance to marker if it's after our current start_after_key
-  start_after_key = std::max(start_after_key, marker);
-
-  int count = 0;
-  std::map<std::string, bufferlist> keys;
-  bufferlist k;
-  int ret = cls_cxx_map_get_val(hctx, start_after_key, &k);
-  if (ret < 0 && ret != -ENOENT) {
-    return ret;
-  }
-
-  // we need to include the exact match if a filter (name) is
-  // specified and the marker has not yet advanced (i.e., been set)
-  bool found_first = (ret == 0) && (start_after_key != marker);
-  if (found_first) {
-    --max;
-  }
-  if (max > 0) {
-    ret = cls_cxx_map_get_vals(hctx, start_after_key, string(), max,
-			       &keys, pmore);
-    CLS_LOG(20, "%s: start_after_key=\"%s\" first_instance_idx=\"%s\" "
-	    "keys.size()=%d",
-	    __func__, escape_str(start_after_key).c_str(),
-	    escape_str(first_instance_idx).c_str(), (int)keys.size());
-    if (ret < 0) {
-      return ret;
+    std::string prefix;
+    if constexpr (BIIndexType::Instance == Type) {
+        encode_obj_versioned_data_key(cls_rgw_obj_key {name}, &prefix);
+        if (name.empty()) {
+            prefix.resize(1 + bucket_index_prefixes[BI_BUCKET_OBJ_INSTANCE_INDEX].size());
+        }
+    } else {
+        encode_olh_data_key(cls_rgw_obj_key {name}, &prefix);
     }
-  }
-  if (found_first) {
-    keys[start_after_key] = std::move(k);
-  }
+    return prefix;
+}
 
-  for (auto iter = keys.begin(); iter != keys.end(); ++iter) {
-    rgw_cls_bi_entry entry;
-    entry.type = BIIndexType::Instance;
-    entry.idx = iter->first;
-    entry.data = iter->second;
-
-    // check if we're past the range of the prefix filter and if so,
-    // we're done
-    if (!filter.empty() && entry.idx.compare(0, filter.size(), filter) != 0) {
-      /* we are skipping the rest of the entries */
-      if (pmore) {
-	*pmore = false;
-      }
-      return count;
-    }
-
-    CLS_LOG(20, "%s: entry.idx=\"%s\"",
-	    __func__, escape_str(entry.idx).c_str());
-
-    auto biter = entry.data.cbegin();
-
-    rgw_bucket_dir_entry e;
-    try {
-      decode(e, biter);
-    } catch (ceph::buffer::error& err) {
-      CLS_LOG(0, "ERROR: %s: failed to decode buffer (size=%d)",
-	      __func__, entry.data.length());
-      return -EIO;
-    }
-
-    if (!name.empty() && e.key.name != name) {
-      /* we are skipping the rest of the entries */
-      if (pmore) {
-	*pmore = false;
-      }
-      return count;
-    }
-
-    entries->push_back(entry);
-    count++;
-    start_after_key = entry.idx;
-  }
-
-  return count;
-} // list_instance_entries
-
-static int list_olh_entries(cls_method_context_t hctx,
-			    const std::string& name, // filters entries for this obj
-			    const std::string& marker,
-			    uint32_t max,
-                            std::list<rgw_cls_bi_entry>* entries,
-			    bool* pmore)
+template <BIIndexType Type>
+static int list_special_entries(cls_method_context_t context,
+                                const std::string& name, const std::string& marker,
+                                const uint32_t maximum,
+                                std::list<rgw_cls_bi_entry>& entries, bool& more)
 {
-  CLS_LOG(20, "%s: entry name=\"%s\" marker=\"%s\" max=%d",
-	  __func__, escape_str(name).c_str(),
-	  escape_str(marker).c_str(), (int)max);
-
-  // make first_instance_idx of the form \801000_[name]\00[instance]
-  cls_rgw_obj_key key(name); // includes name, instance, and namespace, latter two empty
-  std::string first_instance_idx;
-  encode_olh_data_key(key, &first_instance_idx);
-
-  std::string start_after_key;
-  if (!name.empty()) {
-    start_after_key = first_instance_idx;
-  } else {
-    start_after_key = BI_PREFIX_CHAR;
-    start_after_key.append(bucket_index_prefixes[BI_BUCKET_OLH_DATA_INDEX]);
-  }
-
-  // if a name was provided then it will be used to filter index
-  // entries; otherwise will filter my the olh prefix
-  std::string filter = start_after_key;
-
-  start_after_key = std::max(start_after_key, marker);
-
-  int count = 0;
-  std::map<std::string, bufferlist> keys;
-  int ret;
-  bufferlist k;
-  ret = cls_cxx_map_get_val(hctx, start_after_key, &k);
-  if (ret < 0 && ret != -ENOENT) {
-    return ret;
-  }
-    // we need to include the exact match if a filter (name) is
-   // specified and the marker has not yet advanced (i.e., been set)
-  bool found_first = (ret == 0) && (start_after_key != marker);
-  if (found_first) {
-    --max;
-  }
-  if (max > 0) {
-    ret = cls_cxx_map_get_vals(hctx, start_after_key, string(), max,
-			       &keys, pmore);
-    CLS_LOG(20, "%s: start_after_key=\"%s\", first_instance_idx=\"%s\", "
-	    "keys.size()=%d",
-	    __func__, escape_str(start_after_key).c_str(),
-	    escape_str(first_instance_idx).c_str(), (int)keys.size());
-    if (ret < 0) {
-      return ret;
-    }
-  }
-  if (found_first) {
-    keys[start_after_key] = std::move(k);
-  }
-
-  for (auto iter = keys.begin(); iter != keys.end(); ++iter) {
-    rgw_cls_bi_entry entry;
-    entry.type = BIIndexType::OLH;
-    entry.idx = iter->first;
-    entry.data = iter->second;
-
-    // check if we're past the range of the prefix filter and if so,
-    // we're done
-    if (!filter.empty() && entry.idx.compare(0, filter.size(), filter) != 0) {
-      if (pmore) {
-	*pmore = false;
-      }
-      return count;
-    }
-
-    CLS_LOG(20, "%s: entry.idx=\"%s\"",
-	    __func__, escape_str(entry.idx).c_str());
-
-    auto biter = entry.data.cbegin();
-
-    rgw_bucket_olh_entry e;
-    try {
-      decode(e, biter);
-    } catch (ceph::buffer::error& err) {
-      CLS_LOG(0, "ERROR: %s: failed to decode buffer (size=%d)",
-	      __func__, entry.data.length());
-      return -EIO;
-    }
-
-    if (!name.empty() && e.key.name != name) {
-      /* we are skipping the rest of the entries */
-      if (pmore) {
-	*pmore = false;
-      }
-      return count;
-    }
-
-    entries->push_back(entry);
-    count++;
-    start_after_key = entry.idx;
-  }
-
-  return count;
-} // list_olh_entries
+    const auto prefix = special_entries_prefix<Type>(name);
+    return ::cls::rgw::datum_adapter::list_special_entries(context, Type, prefix,
+                                                          name, marker, maximum, entries, more);
+}
 
 static int reshard_log_list_entries(cls_method_context_t hctx, const string& marker,
                                     uint32_t max, list<rgw_cls_bi_entry>& entries, bool *truncated)
@@ -3567,75 +6509,9 @@ static int check_index(cls_method_context_t hctx,
 		       const rgw_bucket_dir_header& existing_header,
 		       rgw_bucket_dir_header *calc_header)
 {
-  calc_header->tag_timeout = existing_header.tag_timeout;
-  calc_header->ver = existing_header.ver;
-  calc_header->syncstopped = existing_header.syncstopped;
-
-  std::list<rgw_cls_bi_entry> entries;
-  string start_obj;
-  string filter_prefix;
-
-#define CHECK_CHUNK_SIZE 1000
-  bool more;
-
-  do {
-    int rc = list_plain_entries(hctx, filter_prefix, start_obj, CHECK_CHUNK_SIZE, &entries, &more);
-    if (rc < 0) {
-      return rc;
-    }
-
-    for (const auto & bientry : entries) {
-      rgw_bucket_dir_entry entry;
-      auto diter = bientry.data.cbegin();
-      try {
-        decode(entry, diter);
-      } catch (ceph::buffer::error& err) {
-        CLS_LOG(1, "ERROR:check_index(): failed to decode entry, key=%s", bientry.idx.c_str());
-        return -EIO;
-      }
-
-      if (entry.exists && entry.flags == 0) {
-        rgw_bucket_category_stats& stats = calc_header->stats[entry.meta.category];
-        stats.num_entries++;
-        stats.total_size += entry.meta.accounted_size;
-        stats.total_size_rounded += cls_rgw_get_rounded_size(entry.meta.accounted_size);
-        stats.actual_size += entry.meta.size;
-      }
-      start_obj = bientry.idx;
-    }
-    entries.clear();
-  } while (more);
-
-  start_obj = "";
-  do {
-    int rc = list_instance_entries(hctx, filter_prefix, start_obj, CHECK_CHUNK_SIZE, &entries, &more);
-    if (rc < 0) {
-      return rc;
-    }
-
-    for (const auto & bientry : entries) {
-      rgw_bucket_dir_entry entry;
-      auto diter = bientry.data.cbegin();
-      try {
-        decode(entry, diter);
-      } catch (ceph::buffer::error& err) {
-        CLS_LOG(1, "ERROR:check_index(): failed to decode entry, key=%s", bientry.idx.c_str());
-        return -EIO;
-      }
-
-      if (entry.exists) {
-        rgw_bucket_category_stats& stats = calc_header->stats[entry.meta.category];
-        stats.num_entries++;
-        stats.total_size += entry.meta.accounted_size;
-        stats.total_size_rounded += cls_rgw_get_rounded_size(entry.meta.accounted_size);
-        stats.actual_size += entry.meta.size;
-      }
-      start_obj = bientry.idx;
-    }
-    entries.clear();
-  } while (more);
-
-  return 0;
+  const auto prefix = special_entries_prefix<BIIndexType::Instance>({});
+  return ::cls::rgw::datum_adapter::calculate_index(
+      hctx, BI_PREFIX_BEGIN, BI_PREFIX_END, prefix, existing_header, *calc_header);
 }
 
 int rgw_bucket_rebuild_index(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
@@ -3686,21 +6562,20 @@ int rgw_bucket_check_index(cls_method_context_t hctx, bufferlist *in, bufferlist
 /* Lists all the entries that appear in a bucket index listing,
  * or list all the entries in reshardlog namespace.
  *
- * It may not be obvious why this function calls three other "segment"
- * functions (list_plain_entries (twice), list_instance_entries,
- * list_olh_entries) that each list segments of the index space rather
+ * It may not be obvious why this function calls four segment scans
+ * (plain-low, instance, OLH and plain-high) that list parts of the index rather
  * than just move a marker through the space from start to end. The
  * reason is that a name filter may be provided in the op, and in that
  * case most entries will be skipped over, and small segments within
  * each larger segment will be listed.
  *
- * Ideally, each of the three segment functions should be able to
+ * Ideally, each segment scan should be able to
  * handle a marker and filter, if either/both is provided,
  * efficiently. So, for example, if the marker is after the segment,
  * ideally return quickly rather than iterating through entries in the
  * segment.
  *
- * Additionally, each of the three segment functions, if successful,
+ * Additionally, each segment scan, if successful,
  * is expected to return the number of entries added to the output
  * list as a non-negative value. As per usual, negative return values
  * indicate error conditions.
@@ -3763,10 +6638,10 @@ static int rgw_bi_list_op(cls_method_context_t hctx,
 	  __func__, ret, count);
 
   if (!more) {
-    ret = list_instance_entries(hctx, op.name_filter, op.marker,
-				max - count, &op_ret.entries, &more);
+    ret = list_special_entries<BIIndexType::Instance>(hctx, op.name_filter, op.marker,
+                                                     max - count, op_ret.entries, more);
     if (ret < 0) {
-      CLS_LOG(0, "ERROR: %s: list_instance_entries returned ret=%d",
+      CLS_LOG(0, "ERROR: %s: instance scan returned ret=%d",
 	      __func__, ret);
       return ret;
     }
@@ -3777,10 +6652,10 @@ static int rgw_bi_list_op(cls_method_context_t hctx,
   }
 
   if (!more) {
-    ret = list_olh_entries(hctx, op.name_filter, op.marker, max - count,
-			   &op_ret.entries, &more);
+    ret = list_special_entries<BIIndexType::OLH>(hctx, op.name_filter, op.marker,
+                                                max - count, op_ret.entries, more);
     if (ret < 0) {
-      CLS_LOG(0, "ERROR: %s: list_olh_entries returned ret=%d",
+      CLS_LOG(0, "ERROR: %s: OLH scan returned ret=%d",
 	      __func__, ret);
       return ret;
     }
@@ -3819,6 +6694,1249 @@ static int rgw_bi_list_op(cls_method_context_t hctx,
   return 0;
 } // rgw_bi_list_op
 
+static int rgw_bucket_salad_outbox_list(cls_method_context_t hctx,
+                                        bufferlist *in,
+                                        bufferlist *out)
+{
+  rgw_cls_salad_outbox_range_op op;
+  auto input = in->cbegin();
+  try {
+    decode(op, input);
+  } catch (const ceph::buffer::error&) {
+    return -EINVAL;
+  }
+
+  if (0 == op.maximum ||
+      rgw_cls_salad_outbox_entry::maximum_page_records < op.maximum ||
+      rgw_cls_salad_outbox_entry::maximum_cursor_bytes < op.marker.size()) {
+    return -EINVAL;
+  }
+
+  std::map<std::string, bufferlist> values;
+  bool more = false;
+  const auto result = cls_cxx_map_get_vals(
+    hctx, SALAD_OUTBOX_EVENT_PREFIX + op.marker,
+    SALAD_OUTBOX_EVENT_PREFIX, 1 + op.maximum, &values, &more);
+  if (result < 0) {
+    return result;
+  }
+
+  rgw_cls_salad_outbox_list_ret response;
+  response.records.reserve(std::min<std::size_t>(op.maximum, values.size()));
+  auto response_bytes = std::size_t {0};
+  for (const auto& [storage_key, value] : values) {
+    if (!storage_key.starts_with(SALAD_OUTBOX_EVENT_PREFIX)) {
+      more = false;
+      break;
+    }
+
+    if (op.maximum == response.records.size()) {
+      response.truncated = true;
+      break;
+    }
+
+    if (!response.records.empty() &&
+        (rgw_cls_salad_outbox_entry::maximum_page_bytes < response_bytes ||
+         rgw_cls_salad_outbox_entry::maximum_page_bytes - response_bytes <
+           value.length())) {
+      response.truncated = true;
+      break;
+    }
+
+    rgw_cls_salad_outbox_entry event;
+    auto encoded = value.cbegin();
+    try {
+      decode(event, encoded);
+    } catch (const ceph::buffer::error&) {
+      return -EIO;
+    }
+
+    if (validate_salad_outbox_entry(
+          event, salad_outbox_form::event) < 0) {
+      return -EIO;
+    }
+
+    response_bytes += value.length();
+    response.records.push_back({
+      .marker = storage_key.substr(SALAD_OUTBOX_EVENT_PREFIX.size()),
+      .event = std::move(event)
+    });
+  }
+
+  response.truncated = response.truncated ||
+                       (more && op.maximum == response.records.size());
+  encode(response, *out);
+
+  return 0;
+}
+
+static bool valid_salad_outbox_ack(
+  const rgw_cls_salad_outbox_range_op& op)
+{
+  return !op.marker.empty() &&
+         op.marker.size() <=
+           rgw_cls_salad_outbox_entry::maximum_cursor_bytes &&
+         0 != op.maximum &&
+         op.maximum <= rgw_cls_salad_outbox_entry::maximum_page_records;
+}
+
+static int salad_outbox_eligible_marker(
+  cls_method_context_t hctx,
+  const std::string& requested_marker,
+  std::string& eligible_marker)
+{
+  rgw_cls_salad_source_partition partition;
+  auto result = read_salad_source_partition(hctx, partition);
+  if (result < 0) {
+    return result;
+  }
+
+  std::optional<rgw_cls_salad_retention> first_retention;
+  result = read_oldest_salad_active_retention(
+    hctx, partition.event_high_water, first_retention);
+  if (result < 0) {
+    return result;
+  }
+
+  eligible_marker = requested_marker;
+  if (first_retention) {
+    eligible_marker = std::min(
+      eligible_marker,
+      salad_outbox_marker(first_retention->event_lower));
+  }
+
+  return 0;
+}
+
+static int rgw_bucket_salad_outbox_ack(cls_method_context_t hctx,
+                                       bufferlist *in,
+                                       bufferlist *out)
+{
+  rgw_cls_salad_outbox_range_op op;
+  auto input = in->cbegin();
+  try {
+    decode(op, input);
+  } catch (const ceph::buffer::error&) {
+    return -EINVAL;
+  }
+
+  if (!valid_salad_outbox_ack(op)) {
+    return -EINVAL;
+  }
+
+  std::string eligible_marker;
+  auto result = salad_outbox_eligible_marker(
+    hctx, op.marker, eligible_marker);
+  if (result < 0) {
+    return result;
+  }
+
+  std::set<std::string> keys;
+  bool more;
+  result = cls_cxx_map_get_keys(
+    hctx, SALAD_OUTBOX_EVENT_PREFIX, 1 + op.maximum, &keys, &more);
+  if (result < 0) {
+    return result;
+  }
+
+  auto removal_end = std::cbegin(keys);
+  auto removed = std::size_t {0};
+  bool boundary_known = false;
+  bool eligible_remain = false;
+
+  for (; removal_end != std::cend(keys); ++removal_end) {
+    const auto& storage_key = *removal_end;
+    if (!storage_key.starts_with(SALAD_OUTBOX_EVENT_PREFIX)) {
+      boundary_known = true;
+
+      break;
+    }
+
+    const auto marker = std::string_view { storage_key }.substr(
+      std::size(SALAD_OUTBOX_EVENT_PREFIX));
+    if (eligible_marker < marker) {
+      boundary_known = true;
+
+      break;
+    }
+
+    if (op.maximum == removed) {
+      boundary_known = true;
+      eligible_remain = true;
+
+      break;
+    }
+
+    ++removed;
+  }
+
+  // OMAP may stop at its byte limit before returning the lookahead record
+  // Probe beyond the last sampled key before staging any removals in that case:
+  if (!boundary_known && more) {
+    const auto& start_after = std::empty(keys)
+      ? SALAD_OUTBOX_EVENT_PREFIX
+      : *std::crbegin(keys);
+    std::set<std::string> next;
+    result = cls_cxx_map_get_keys(hctx, start_after, 1, &next, &more);
+    if (result < 0) {
+      return result;
+    }
+
+    // An empty capped probe cannot establish whether eligible keys remain:
+    if (std::empty(next) && more) {
+      return -EAGAIN;
+    }
+
+    eligible_remain = !std::empty(next) &&
+      std::cbegin(next)->starts_with(SALAD_OUTBOX_EVENT_PREFIX) &&
+      std::string_view { *std::cbegin(next) }.substr(
+        std::size(SALAD_OUTBOX_EVENT_PREFIX)) <= eligible_marker;
+  }
+
+  for (auto key = std::cbegin(keys); key != removal_end; ++key) {
+    result = cls_cxx_map_remove_key(hctx, *key);
+    if (result < 0) {
+      return result;
+    }
+  }
+
+  encode(rgw_cls_salad_outbox_ack_ret {
+    .truncated = eligible_remain
+  }, *out);
+
+  return 0;
+}
+
+static int decode_salad_retention_op(
+  bufferlist *encoded,
+  rgw_cls_salad_retention_op& op)
+{
+  auto input = encoded->cbegin();
+  try {
+    decode(op, input);
+  } catch (const ceph::buffer::error&) {
+    return -EINVAL;
+  }
+
+  return valid_salad_retention_capture(op.capture)
+    ? 0
+    : -EINVAL;
+}
+
+static int rgw_bucket_salad_retention_pin(cls_method_context_t hctx,
+                                          bufferlist *in,
+                                          bufferlist *out)
+{
+  rgw_cls_salad_retention_op op;
+  auto result = decode_salad_retention_op(in, op);
+  if (result < 0) {
+    return result;
+  }
+
+  result = require_salad_bucket_index(hctx);
+  if (result < 0) {
+    return result;
+  }
+
+  std::optional<rgw_cls_salad_retention> stored;
+  result = read_salad_retention(hctx, op.capture, stored);
+  if (result < 0) {
+    return result;
+  }
+
+  if (stored) {
+    if (rgw_cls_salad_retention_state::active == stored->state) {
+      result = read_salad_active_retention(hctx, *stored);
+      if (result < 0) {
+        return result;
+      }
+    }
+
+    encode_salad_retention_update(*stored, *out);
+
+    return 0;
+  }
+
+  rgw_cls_salad_source_partition partition;
+  result = read_salad_source_partition(hctx, partition);
+  if (result < 0) {
+    return result;
+  }
+
+  rgw_cls_salad_retention retention {
+    .capture = std::move(op.capture),
+    .event_lower = partition.event_high_water
+  };
+  result = write_salad_retention(hctx, retention);
+  if (result < 0) {
+    return result;
+  }
+
+  result = write_salad_active_retention(hctx, retention);
+  if (result < 0) {
+    return result;
+  }
+
+  encode_salad_retention_update(retention, *out);
+
+  return 0;
+}
+
+static int rgw_bucket_salad_retention_release(cls_method_context_t hctx,
+                                              bufferlist *in,
+                                              bufferlist *)
+{
+  rgw_cls_salad_retention_op op;
+  auto result = decode_salad_retention_op(in, op);
+  if (result < 0) {
+    return result;
+  }
+
+  result = require_salad_bucket_index(hctx);
+  if (result < 0) {
+    return result;
+  }
+
+  std::optional<rgw_cls_salad_retention> stored;
+  result = read_salad_retention(hctx, op.capture, stored);
+  if (result < 0) {
+    return result;
+  }
+
+  if (stored &&
+      rgw_cls_salad_retention_state::released == stored->state) {
+    return 0;
+  }
+
+  rgw_cls_salad_retention retention {
+    .capture = std::move(op.capture),
+    .state = rgw_cls_salad_retention_state::released
+  };
+  if (stored) {
+    retention = std::move(*stored);
+    result = read_salad_active_retention(hctx, retention);
+    if (result < 0) {
+      return result;
+    }
+
+    result = cls_cxx_map_remove_key(
+      hctx, salad_retention_active_key(retention));
+    if (result < 0) {
+      return result;
+    }
+
+    retention.state = rgw_cls_salad_retention_state::released;
+  }
+
+  result = write_salad_retention(hctx, retention);
+  if (result < 0) {
+    return result;
+  }
+
+  return 0;
+}
+
+static int rgw_bucket_salad_retention_advance(cls_method_context_t hctx,
+                                              bufferlist *in,
+                                              bufferlist *out)
+{
+  rgw_cls_salad_retention_advance_op op;
+  auto input = in->cbegin();
+
+  try {
+    decode(op, input);
+  } catch (const ceph::buffer::error&) {
+    return -EINVAL;
+  }
+
+  if (rgw_cls_salad_retention_advance_op::schema != op.schema_version ||
+      !valid_salad_retention_capture(op.capture)) {
+    return -EINVAL;
+  }
+
+  auto result = require_salad_bucket_index(hctx);
+  if (result < 0) {
+    return result;
+  }
+
+  std::optional<rgw_cls_salad_retention> retention;
+  result = read_salad_retention(hctx, op.capture, retention);
+  if (result < 0 || !retention) {
+    return result < 0 ? result : -ENOENT;
+  }
+
+  if (rgw_cls_salad_retention_state::active != retention->state) {
+    return -ENOENT;
+  }
+
+  result = read_salad_active_retention(hctx, *retention);
+  if (result < 0) {
+    return result;
+  }
+
+  rgw_cls_salad_source_partition partition;
+  result = read_salad_source_partition(hctx, partition);
+  if (result < 0) {
+    return result;
+  }
+
+  if (!std::empty(partition.invalidation_reason)) {
+    return -ESTALE;
+  }
+
+  if (partition.event_high_water < op.event_lower) {
+    return -ERANGE;
+  }
+
+  if (op.event_lower <= retention->event_lower) {
+    encode_salad_retention_update(*retention, *out);
+
+    return 0;
+  }
+
+  result = cls_cxx_map_remove_key(
+    hctx, salad_retention_active_key(*retention));
+  if (result < 0) {
+    return result;
+  }
+
+  retention->event_lower = op.event_lower;
+  result = write_salad_retention(hctx, *retention);
+  if (result < 0) {
+    return result;
+  }
+
+  result = write_salad_active_retention(hctx, *retention);
+  if (result < 0) {
+    return result;
+  }
+
+  encode_salad_retention_update(*retention, *out);
+
+  return 0;
+}
+
+static int rgw_bucket_salad_retention_get(cls_method_context_t hctx,
+                                          bufferlist *in,
+                                          bufferlist *out)
+{
+  rgw_cls_salad_retention_op op;
+  auto result = decode_salad_retention_op(in, op);
+  if (result < 0) {
+    return result;
+  }
+
+  std::optional<rgw_cls_salad_retention> retention;
+  result = read_salad_retention(hctx, op.capture, retention);
+  if (result < 0 || !retention) {
+    return result < 0 ? result : -ENOENT;
+  }
+
+  if (rgw_cls_salad_retention_state::active == retention->state) {
+    result = read_salad_active_retention(hctx, *retention);
+    if (result < 0) {
+      return result;
+    }
+  }
+
+  encode(*retention, *out);
+
+  return 0;
+}
+
+static int rgw_bucket_salad_source_get(cls_method_context_t hctx,
+                                       bufferlist *in,
+                                       bufferlist *out)
+{
+  if (0 != in->length()) {
+    return -EINVAL;
+  }
+
+  auto result = require_salad_bucket_index(hctx);
+
+  if (result < 0) {
+    return result;
+  }
+
+  rgw_cls_salad_source_partition partition;
+  result = read_salad_source_partition(hctx, partition);
+
+  if (result < 0) {
+    return result;
+  }
+
+  encode(partition, *out);
+
+  return 0;
+}
+
+static int rgw_bucket_salad_source_retire(cls_method_context_t hctx,
+                                          bufferlist *in,
+                                          bufferlist *)
+{
+  if (0 != in->length()) {
+    return -EINVAL;
+  }
+
+  auto result = require_salad_bucket_index(hctx);
+  if (result < 0) {
+    return result;
+  }
+
+  bool metadata_pending;
+  result = salad_metadata_pending(hctx, metadata_pending);
+  if (result < 0) {
+    return result;
+  }
+
+  if (metadata_pending) {
+    return -EBUSY;
+  }
+
+  rgw_cls_salad_source_partition partition;
+  result = read_salad_source_partition(hctx, partition);
+  if (result < 0) {
+    return result;
+  }
+
+  std::optional<rgw_cls_salad_retention> first_retention;
+  result = read_oldest_salad_active_retention(
+    hctx, partition.event_high_water, first_retention);
+  if (result < 0) {
+    return result;
+  }
+
+  if (first_retention) {
+    return -EBUSY;
+  }
+
+  return cls_cxx_remove(hctx);
+}
+
+static int rgw_bucket_salad_source_work_list(cls_method_context_t hctx,
+                                             bufferlist *in,
+                                             bufferlist *out)
+{
+  rgw_cls_salad_source_work_range_op op;
+  auto input = in->cbegin();
+  try {
+    decode(op, input);
+  } catch (const ceph::buffer::error&) {
+    return -EINVAL;
+  }
+
+  if (0 == op.maximum ||
+      rgw_cls_salad_source_work::maximum_page_records < op.maximum) {
+    return -EINVAL;
+  }
+
+  rgw_cls_salad_source_work_list_ret response;
+  int result = read_salad_source_partition(hctx, response.partition);
+  if (result < 0) {
+    return result;
+  }
+
+  const auto marker = 0 == op.after
+    ? SALAD_SOURCE_OPEN_PREFIX
+    : salad_source_open_key(op.after);
+  std::map<std::string, bufferlist> values;
+  bool more = false;
+  result = cls_cxx_map_get_vals(
+    hctx, marker, SALAD_SOURCE_OPEN_PREFIX, 1 + op.maximum, &values, &more);
+  if (result < 0) {
+    return result;
+  }
+
+  response.work.reserve(std::min<std::size_t>(op.maximum, values.size()));
+  auto response_bytes = std::size_t {0};
+  for (const auto& [storage_key, value] : values) {
+    if (!storage_key.starts_with(SALAD_SOURCE_OPEN_PREFIX)) {
+      more = false;
+      break;
+    }
+
+    if (op.maximum == response.work.size()) {
+      response.truncated = true;
+      break;
+    }
+
+    std::string token;
+    auto encoded_token = value.cbegin();
+    try {
+      decode(token, encoded_token);
+    } catch (const ceph::buffer::error&) {
+      return -EIO;
+    }
+
+    std::optional<rgw_cls_salad_source_work> work;
+    result = read_salad_source_work(hctx, token, work);
+    if (result < 0 || !work || salad_source_work_terminal(*work) ||
+        salad_source_open_key(work->position) != storage_key) {
+      return result < 0 ? result : -EIO;
+    }
+
+    bufferlist encoded_work;
+    encode(*work, encoded_work);
+    if (!response.work.empty() &&
+        (rgw_cls_salad_source_work::maximum_page_bytes < response_bytes ||
+         rgw_cls_salad_source_work::maximum_page_bytes - response_bytes <
+           encoded_work.length())) {
+      response.truncated = true;
+      break;
+    }
+
+    response_bytes += encoded_work.length();
+    response.work.push_back(std::move(*work));
+  }
+  response.truncated = response.truncated ||
+                       (more && op.maximum == response.work.size());
+  encode(response, *out);
+
+  return 0;
+}
+
+static int rgw_bucket_salad_source_work_get(cls_method_context_t hctx,
+                                            bufferlist *in,
+                                            bufferlist *out)
+{
+  rgw_cls_salad_source_work_get_op op;
+  auto input = in->cbegin();
+  try {
+    decode(op, input);
+  } catch (const ceph::buffer::error&) {
+    return -EINVAL;
+  }
+
+  if (!valid_salad_source_text(
+        op.token, rgw_cls_salad_source_identity::maximum_token_bytes,
+        false)) {
+    return -EINVAL;
+  }
+
+  rgw_cls_salad_source_work_get_ret response;
+  int result = read_salad_source_partition(hctx, response.partition);
+  if (result < 0) {
+    return result;
+  }
+
+  result = read_salad_source_work(hctx, op.token, response.work);
+  if (result < 0) {
+    return result;
+  }
+
+  if (op.include_staged) {
+    result = read_salad_source_stage(hctx, op.token, response.staged);
+    if (result < 0) {
+      return result;
+    }
+
+    const auto awaiting = response.work &&
+      rgw_cls_salad_source_work_state::awaiting_join == response.work->state;
+    if (awaiting != response.staged.has_value() ||
+        (response.staged &&
+         (response.staged->source != response.work->identity ||
+          validate_salad_outbox_entry(
+            *response.staged, salad_outbox_form::staged) < 0))) {
+      return -EIO;
+    }
+  }
+
+  const auto published = response.work &&
+    rgw_cls_salad_source_work_state::published == response.work->state;
+
+  if (op.include_event && published) {
+    if (0 == response.work->event_position) {
+      return -EIO;
+    }
+
+    result = read_salad_outbox_event(
+      hctx, response.work->event_position, response.event);
+
+    if (-ENOENT == result) {
+      response.event.reset();
+      result = 0;
+    }
+
+    // Deferred version work is published by its later link event:
+    const auto joined = response.event &&
+      rgw_cls_salad_source_work_kind::write == response.work->identity.kind &&
+      rgw_cls_salad_source_work_kind::link == response.event->source.kind &&
+      same_salad_source_object(
+        response.work->identity, response.event->source);
+
+    if (result < 0 ||
+        (response.event &&
+         response.event->source != response.work->identity && !joined)) {
+      return result < 0 ? result : -EIO;
+    }
+  }
+
+  encode(response, *out);
+
+  return 0;
+}
+
+template <typename ValueT>
+static bool same_salad_source_encoding(const ValueT& left,
+                                       const ValueT& right)
+{
+  bufferlist encoded_left;
+  bufferlist encoded_right;
+  encode(left, encoded_left);
+  encode(right, encoded_right);
+
+  return encoded_left.contents_equal(encoded_right);
+}
+
+static std::string salad_source_storage_key(rgw_bucket_dir_entry entry)
+{
+  std::string key;
+
+  if (entry.flags & rgw_bucket_dir_entry::FLAG_VER) {
+    get_list_index_key(entry, &key);
+
+    return key;
+  }
+
+  encode_obj_index_key(entry.key, &key);
+
+  return key;
+}
+
+static int assert_salad_source_exact_changes(
+  cls_method_context_t hctx,
+  const rgw_cls_salad_outbox_entry& event)
+{
+  for (const auto& change : event.exact_changes) {
+    const auto storage_key = salad_source_storage_key(
+      salad_source_entry_for(change));
+
+    rgw_bucket_dir_entry actual;
+    const auto result = read_omap_entry(hctx, storage_key, &actual);
+    if (rgw_cls_salad_source_exact_action::remove == change.action) {
+      if (-ENOENT == result) {
+        continue;
+      }
+
+      return result < 0 ? result : -ECANCELED;
+    }
+
+    if (result < 0) {
+      return -ENOENT == result ? -ECANCELED : result;
+    }
+
+    const auto actual_change = cls::rgw::salad::exact_change_for(
+      actual, rgw_cls_salad_source_exact_action::upsert);
+    if (!same_salad_source_encoding(change, actual_change)) {
+      return -ECANCELED;
+    }
+  }
+
+  return 0;
+}
+
+static int validate_salad_source_resolution(
+  const rgw_cls_salad_source_resolve_op& op)
+{
+  if (!valid_salad_source_text(
+        op.token, rgw_cls_salad_source_identity::maximum_token_bytes,
+        false) ||
+      rgw_cls_salad_source_work::maximum_repair_attempts <
+        op.expected_attempts) {
+    return -EINVAL;
+  }
+
+  switch (op.resolution) {
+  default:
+    return -EINVAL;
+  case rgw_cls_salad_source_resolution::publish:
+    return 0 == op.retry_after && op.invalidation_reason.empty() &&
+           op.event && op.assertion
+      ? 0
+      : -EINVAL;
+  case rgw_cls_salad_source_resolution::defer:
+    return 0 != op.retry_after && op.invalidation_reason.empty() &&
+           !op.event && !op.assertion
+      ? 0
+      : -EINVAL;
+  case rgw_cls_salad_source_resolution::invalidate:
+    return 0 == op.retry_after && !op.invalidation_reason.empty() &&
+           !op.event && !op.assertion
+      ? 0
+      : -EINVAL;
+  }
+}
+
+static int assert_salad_source_event(
+  cls_method_context_t hctx,
+  const rgw_cls_salad_source_work& work,
+  const rgw_cls_salad_outbox_entry& staged,
+  const rgw_cls_salad_outbox_entry& event,
+  const rgw_cls_salad_source_assertion& assertion)
+{
+  if (staged.defer_until_link || event.defer_until_link ||
+      event.resolve_exact_epoch ||
+      staged.source != work.identity || event.source != work.identity ||
+      staged.current_action != event.current_action ||
+      staged.current_instance != event.current_instance ||
+      staged.current_delete_marker != event.current_delete_marker ||
+      staged.current_epoch != event.current_epoch ||
+      !event.apply_mutations ||
+      validate_salad_outbox_entry(
+        event, salad_outbox_form::event) < 0) {
+    return -EINVAL;
+  }
+
+  const auto exact_result = assert_salad_source_exact_changes(hctx, event);
+  if (exact_result < 0) {
+    return exact_result;
+  }
+
+  std::string selected_instance;
+  switch (event.current_action) {
+  default:
+    return -EINVAL;
+  case rgw_cls_salad_current_action::clear:
+    return -EINVAL;
+  case rgw_cls_salad_current_action::unchanged:
+    selected_instance = work.identity.object_instance;
+    break;
+  case rgw_cls_salad_current_action::set:
+    if (event.current_delete_marker) {
+      return -EINVAL;
+    }
+
+    selected_instance = event.current_instance;
+    break;
+  }
+
+  const rgw_obj_key selected {
+    work.identity.object_name,
+    selected_instance,
+    work.identity.object_namespace
+  };
+  const cls_rgw_obj_key selected_index {
+    selected.get_index_key_name(), selected_instance
+  };
+  if (assertion.entry.key != selected_index) {
+    return -EINVAL;
+  }
+
+  BIVerObjEntry actual(hctx, selected_index);
+  const auto result = actual.init(false);
+  if (result < 0) {
+    return result;
+  }
+
+  const auto& entry = actual.get_dir_entry();
+  const auto expected_entry = cls::rgw::salad::exact_change_for(
+    assertion.entry, rgw_cls_salad_source_exact_action::upsert);
+  const auto actual_entry = cls::rgw::salad::exact_change_for(
+    entry, rgw_cls_salad_source_exact_action::upsert);
+  if (!entry.exists || !entry.is_valid() || entry.is_delete_marker() ||
+      !same_salad_source_encoding(expected_entry, actual_entry)) {
+    return -ECANCELED;
+  }
+
+  if (rgw_cls_salad_current_action::set == event.current_action) {
+    return salad_source_entry_current(entry) &&
+           event.current_epoch == entry.versioned_epoch
+      ? 0
+      : -ECANCELED;
+  }
+
+  return salad_source_entry_current(entry) ? -ECANCELED : 0;
+}
+
+static int rgw_bucket_salad_source_resolve(cls_method_context_t hctx,
+                                           bufferlist *in,
+                                           bufferlist *out)
+{
+  rgw_cls_salad_source_resolve_op op;
+  auto input = in->cbegin();
+  try {
+    decode(op, input);
+  } catch (const ceph::buffer::error&) {
+    return -EINVAL;
+  }
+
+  int result = validate_salad_source_resolution(op);
+  if (result < 0) {
+    return result;
+  }
+
+  std::optional<rgw_cls_salad_source_partition> admitted_partition;
+  if (op.catalog_reply) {
+    if (rgw_cls_salad_source_resolution::publish != op.resolution) {
+      return -EINVAL;
+    }
+    if (cls_get_config(hctx)->osd_max_write_op_reply_len <
+        cls::rgw::salad::publication_reply_bytes) {
+      return -EOPNOTSUPP;
+    }
+    admitted_partition.emplace();
+    result = read_salad_source_partition(hctx, *admitted_partition);
+    if (result < 0) {
+      return result;
+    }
+    // An invalidated source cannot supply the healthy compact publication result:
+    if (!admitted_partition->invalidation_reason.empty()) {
+      return -ESTALE;
+    }
+  }
+
+  std::optional<rgw_cls_salad_source_work> work;
+  result = read_salad_source_work(hctx, op.token, work);
+  if (result < 0 || !work) {
+    return result < 0 ? result : -ENOENT;
+  }
+  std::optional<cls::rgw::salad::publication_reply> publication;
+  if (admitted_partition) {
+    publication.emplace(cls::rgw::salad::publication_reply {
+      .work_high_water = admitted_partition->work_high_water,
+      .event_high_water = admitted_partition->event_high_water,
+      .invalidation_generation = admitted_partition->invalidation_generation,
+      .work_position = work->position,
+      .event_position = work->event_position,
+      .attempts = work->attempts,
+      .replayed = rgw_cls_salad_source_work_state::published == work->state
+    });
+  }
+  const auto publication_output = publication ? std::optional {std::ref(*publication)} : std::nullopt;
+
+  switch (op.resolution) {
+  default:
+    return -EINVAL;
+  case rgw_cls_salad_source_resolution::defer:
+    if (salad_source_work_terminal(*work)) {
+      return -EINVAL;
+    }
+
+    if (1 + op.expected_attempts == work->attempts &&
+        op.retry_after == work->retry_after) {
+      break;
+    }
+
+    if (op.expected_attempts != work->attempts ||
+        rgw_cls_salad_source_work::maximum_repair_attempts <=
+          work->attempts) {
+      return -ECANCELED;
+    }
+
+    ++work->attempts;
+    work->retry_after = op.retry_after;
+    result = write_salad_source_work(hctx, *work);
+    if (result < 0) {
+      return result;
+    }
+    break;
+  case rgw_cls_salad_source_resolution::invalidate: {
+    if (op.expected_attempts != work->attempts) {
+      return -ECANCELED;
+    }
+
+    const auto staged =
+      rgw_cls_salad_source_work_state::awaiting_join == work->state;
+    rgw_cls_salad_source_partition partition;
+    bool replayed;
+    result = invalidate_salad_source_work(
+      hctx, *work, op.invalidation_reason,
+      partition, replayed);
+    if (result < 0) {
+      return result;
+    }
+
+    if (staged && !replayed) {
+      result = cls_cxx_map_remove_key(
+        hctx, salad_outbox_stage_key(op.token));
+      if (result < 0) {
+        return result;
+      }
+    }
+
+    break;
+  }
+  case rgw_cls_salad_source_resolution::publish: {
+    if (op.expected_attempts != work->attempts ||
+        op.event->source != work->identity) {
+      return -ECANCELED;
+    }
+
+    if (rgw_cls_salad_source_work_state::published == work->state) {
+      break;
+    }
+
+    if (rgw_cls_salad_source_work_state::awaiting_join != work->state) {
+      return -EINVAL;
+    }
+
+    std::optional<rgw_cls_salad_outbox_entry> staged;
+    result = read_salad_source_stage(hctx, op.token, staged);
+    if (result < 0 || !staged) {
+      return result < 0 ? result : -EIO;
+    }
+
+    auto& event = op.event;
+    auto expected_exact = std::move(event->exact_changes);
+    event->exact_changes = staged->exact_changes;
+    result = append_salad_source_exact_change(
+      event, op.assertion->entry,
+      rgw_cls_salad_source_exact_action::upsert);
+    if (result < 0) {
+      return result;
+    }
+
+    if (!same_salad_source_encoding(
+          expected_exact, event->exact_changes)) {
+      return -ECANCELED;
+    }
+
+    result = assert_salad_source_event(
+      hctx, *work, *staged, *event, *op.assertion);
+    if (result < 0) {
+      return result;
+    }
+
+    std::optional<salad_source_assignment> assignment;
+    if (admitted_partition) {
+      assignment.emplace(salad_source_assignment {
+        .work = std::move(*work),
+        .updated_partition = std::move(admitted_partition)
+      });
+    }
+    result = write_salad_outbox(
+      hctx, event, std::move(assignment), op.token, nullptr, publication_output);
+    if (result < 0) {
+      return result;
+    }
+
+    break;
+  }
+  }
+
+  if (publication) {
+    encode(*publication, *out);
+  }
+
+  return 0;
+}
+
+static int rgw_bucket_salad_source_invalidate(cls_method_context_t hctx,
+                                              bufferlist *in,
+                                              bufferlist *)
+{
+  rgw_cls_salad_source_invalidate_op op;
+  auto input = in->cbegin();
+  try {
+    decode(op, input);
+  } catch (const ceph::buffer::error&) {
+    return -EINVAL;
+  }
+
+  rgw_cls_salad_source_partition partition;
+
+  return invalidate_salad_source_partition(hctx, op.reason, partition);
+}
+
+static int rgw_bucket_salad_source_bind(cls_method_context_t hctx,
+                                        bufferlist *in,
+                                        bufferlist *)
+{
+  rgw_cls_salad_source_bind_op op;
+  auto input = in->cbegin();
+
+  try {
+    decode(op, input);
+  } catch (const ceph::buffer::error&) {
+    return -EINVAL;
+  }
+
+  if (!valid_salad_source_text(
+        op.source_epoch,
+        rgw_cls_salad_source_partition::maximum_epoch_bytes,
+        false) ||
+      (!std::empty(op.previous_epoch) &&
+       !valid_salad_source_text(
+         op.previous_epoch,
+         rgw_cls_salad_source_partition::maximum_epoch_bytes,
+         false))) {
+    return -EINVAL;
+  }
+
+  rgw_cls_salad_source_partition partition;
+  auto result = read_salad_source_partition(hctx, partition);
+  if (result < 0) {
+    return result;
+  }
+
+  if (partition.source_epoch == op.source_epoch) {
+    if (partition.source_invalidation_generation !=
+          partition.invalidation_generation ||
+        !std::empty(partition.invalidation_reason)) {
+      return -ECANCELED;
+    }
+
+    return 0;
+  }
+
+  const auto unbound = std::empty(partition.source_epoch);
+  const auto stable_migration =
+    unbound && op.previous_epoch == op.source_epoch;
+
+  // A new transition names the current binding. A stable version-1 migration
+  // repeats its target as the previous epoch and may not erase invalidation:
+  if ((!unbound && partition.source_epoch != op.previous_epoch) ||
+      (stable_migration &&
+       (0 != partition.invalidation_generation ||
+        !std::empty(partition.invalidation_reason)))) {
+    return -ECANCELED;
+  }
+
+  partition.schema_version = rgw_cls_salad_source_partition::schema;
+  partition.source_epoch = std::move(op.source_epoch);
+  partition.source_invalidation_generation =
+    partition.invalidation_generation;
+  partition.invalidation_reason.clear();
+
+  result = write_salad_value(
+    hctx, SALAD_SOURCE_STATE_KEY, partition);
+
+  if (result < 0) {
+    return result;
+  }
+
+  return 0;
+}
+
+static int rgw_bucket_salad_catalog_guard(cls_method_context_t hctx,
+                                          bufferlist *in,
+                                          bufferlist *)
+{
+  rgw_cls_salad_catalog_guard_op op;
+
+  try {
+    auto input = in->cbegin();
+    decode(op, input);
+  } catch (const ceph::buffer::error&) {
+    return -EINVAL;
+  }
+
+  std::optional<uint64_t> active_generation;
+  const auto result = read_salad_catalog_generation(
+    hctx, active_generation);
+
+  if (result < 0) {
+    return result;
+  }
+
+  return active_generation == op.expected_generation ? 0 : -ESTALE;
+}
+
+static int rgw_bucket_salad_catalog_transition(
+  cls_method_context_t hctx,
+  bufferlist *in,
+  bufferlist *)
+{
+  rgw_cls_salad_catalog_transition_op op;
+
+  try {
+    auto input = in->cbegin();
+    decode(op, input);
+  } catch (const ceph::buffer::error&) {
+    return -EINVAL;
+  }
+
+  if (0 == op.execution_epoch) {
+    return -EINVAL;
+  }
+
+  if (op.preparation &&
+      !valid_salad_catalog_preparation(*op.preparation)) {
+    return -EINVAL;
+  }
+
+  if (op.unconditional_disable &&
+      (op.expected_generation || op.desired_generation || op.preparation)) {
+    return -EINVAL;
+  }
+
+  const auto exists = cls_cxx_stat(hctx, nullptr, nullptr);
+
+  if (exists < 0) {
+    return exists;
+  }
+
+  const auto initialized = require_salad_bucket_index(hctx);
+
+  if (initialized < 0) {
+    return initialized;
+  }
+
+  std::optional<uint64_t> active_generation;
+  const auto result = read_salad_catalog_generation(
+    hctx, active_generation);
+
+  if (result < 0) {
+    return result;
+  }
+
+  uint64_t execution_epoch = 0;
+  const auto execution_result = read_salad_catalog_execution(
+    hctx, execution_epoch);
+
+  if (execution_result < 0) {
+    return execution_result;
+  }
+
+  if (op.execution_epoch < execution_epoch) {
+    return -ESTALE;
+  }
+
+  std::optional<rgw_cls_salad_catalog_preparation> prepared;
+
+  if (op.preparation) {
+    const auto preparation_result = read_salad_catalog_preparation(
+      hctx, prepared);
+
+    if (preparation_result < 0) {
+      return preparation_result;
+    }
+  }
+
+  if (op.preparation && op.desired_generation &&
+      active_generation != op.desired_generation &&
+      (op.preparation->generation != *op.desired_generation ||
+       prepared != op.preparation)) {
+    return -ESTALE;
+  }
+
+  if (op.preparation && !op.desired_generation && prepared &&
+      *prepared != *op.preparation &&
+      (op.execution_epoch == execution_epoch ||
+       op.preparation->transition <= prepared->transition)) {
+    return -ESTALE;
+  }
+
+  if (!op.unconditional_disable &&
+      active_generation != op.expected_generation &&
+      active_generation != op.desired_generation) {
+    return -ESTALE;
+  }
+
+  // The epoch update is also the takeover receipt when the generation already
+  // has its desired value:
+  if (!op.unconditional_disable &&
+      op.execution_epoch == execution_epoch &&
+      active_generation == op.desired_generation &&
+      (!op.preparation || op.desired_generation ||
+       prepared == op.preparation)) {
+    return 0;
+  }
+
+  return write_salad_catalog_transition(
+    hctx, op.desired_generation, op.execution_epoch,
+    op.desired_generation ? std::nullopt : op.preparation);
+}
 
 int bi_log_record_decode(bufferlist& bl, rgw_bi_log_entry& e)
 {
@@ -3921,7 +8039,7 @@ static int bi_log_iterate_entries(cls_method_context_t hctx,
 static int bi_log_list_cb(cls_method_context_t hctx, const string& key, rgw_bi_log_entry& info, void *param)
 {
   list<rgw_bi_log_entry> *l = (list<rgw_bi_log_entry> *)param;
-  l->push_back(info);
+  l->push_back(std::move(info));
   return 0;
 }
 
@@ -4822,7 +8940,7 @@ static int gc_iterate_entries(cls_method_context_t hctx,
 static int gc_list_cb(cls_method_context_t hctx, const string& key, cls_rgw_gc_obj_info& info, void *param)
 {
   list<cls_rgw_gc_obj_info> *l = (list<cls_rgw_gc_obj_info> *)param;
-  l->push_back(info);
+  l->push_back(std::move(info));
   return 0;
 }
 
@@ -5277,7 +9395,8 @@ static int rgw_reshard_remove(cls_method_context_t hctx, bufferlist *in, bufferl
   return ret;
 }
 
-static int rgw_set_bucket_resharding(cls_method_context_t hctx, bufferlist *in,  bufferlist *out)
+static int set_bucket_resharding_impl(cls_method_context_t hctx, bufferlist *in,
+                                const bool multipart_protocol_aware)
 {
   CLS_LOG(10, "entered %s", __func__);
   cls_rgw_set_bucket_resharding_op op;
@@ -5290,16 +9409,46 @@ static int rgw_set_bucket_resharding(cls_method_context_t hctx, bufferlist *in, 
     return -EINVAL;
   }
 
+  bool metadata_pending;
+  int rc = salad_metadata_pending(hctx, metadata_pending);
+  if (rc < 0) {
+    return rc;
+  }
+
+  if (metadata_pending) {
+    CLS_LOG(5, "SALad metadata work must drain before resharding");
+    return -EBUSY;
+  }
+
   rgw_bucket_dir_header header;
-  int rc = read_bucket_header(hctx, &header);
+  rc = read_bucket_header(hctx, &header);
   if (rc < 0) {
     CLS_LOG(1, "ERROR: %s: failed to read header", __func__);
     return rc;
   }
 
+  if (op.entry.reshard_status != cls_rgw_reshard_status::NOT_RESHARDING) {
+    const auto admission = open_multipart_admission(hctx);
+    if (!admission) {
+      return admission.error();
+    }
+    if (admission->source_protocol_required && !multipart_protocol_aware) {
+      return -EOPNOTSUPP;
+    }
+  }
   header.new_instance.set_status(op.entry.reshard_status);
 
   return write_bucket_header(hctx, &header);
+}
+
+static int rgw_set_bucket_resharding(cls_method_context_t hctx, bufferlist *in, bufferlist *)
+{
+  return set_bucket_resharding_impl(hctx, in, false);
+}
+
+static int rgw_set_bucket_multipart_resharding(cls_method_context_t hctx, bufferlist *in, bufferlist *)
+{
+  return set_bucket_resharding_impl(hctx, in, true);
 }
 
 static int rgw_clear_bucket_resharding(cls_method_context_t hctx, bufferlist *in,  bufferlist *out)
@@ -5378,31 +9527,68 @@ static int rgw_get_bucket_resharding(cls_method_context_t hctx,
   return 0;
 }
 
+namespace rgw::salad::index {
+void register_methods(cls_handle_t handle);
+}
+namespace rgw::salad::publication {
+void register_methods(cls_handle_t handle);
+}
+
 CLS_INIT(rgw)
 {
   CLS_LOG(1, "Loaded rgw class!");
 
   cls_handle_t h_class;
   cls_method_handle_t h_rgw_bucket_init_index;
+  cls_method_handle_t h_rgw_bucket_init_index_with_generation;
   cls_method_handle_t h_rgw_bucket_set_tag_timeout;
   cls_method_handle_t h_rgw_bucket_list;
+  cls_method_handle_t h_rgw_bucket_list_guarded;
+  cls_method_handle_t h_rgw_bucket_list_multipart_candidates;
+  cls_method_handle_t h_rgw_bucket_check_multipart_projection;
   cls_method_handle_t h_rgw_bucket_check_index;
   cls_method_handle_t h_rgw_bucket_rebuild_index;
   cls_method_handle_t h_rgw_bucket_update_stats;
   cls_method_handle_t h_rgw_bucket_prepare_op;
   cls_method_handle_t h_rgw_bucket_complete_op;
+  cls_method_handle_t h_rgw_bucket_cancel_multipart_observer;
+  cls_method_handle_t h_rgw_bucket_complete_multipart_initialize;
+  cls_method_handle_t h_rgw_bucket_complete_multipart_absence;
+  cls_method_handle_t h_rgw_bucket_complete_multipart_create;
+  cls_method_handle_t h_rgw_bucket_complete_multipart_retire;
   cls_method_handle_t h_rgw_bucket_link_olh;
   cls_method_handle_t h_rgw_bucket_unlink_instance_op;
   cls_method_handle_t h_rgw_bucket_read_olh_log;
   cls_method_handle_t h_rgw_bucket_trim_olh_log;
   cls_method_handle_t h_rgw_bucket_clear_olh;
   cls_method_handle_t h_rgw_bucket_refresh_instance;
+  cls_method_handle_t h_rgw_bucket_salad_outbox_list;
+  cls_method_handle_t h_rgw_bucket_salad_outbox_ack;
+  cls_method_handle_t h_rgw_bucket_salad_retention_get;
+  cls_method_handle_t h_rgw_bucket_salad_retention_pin;
+  cls_method_handle_t h_rgw_bucket_salad_retention_advance;
+  cls_method_handle_t h_rgw_bucket_salad_retention_release;
+  cls_method_handle_t h_rgw_bucket_salad_source_get;
+  cls_method_handle_t h_rgw_bucket_salad_source_retire;
+  cls_method_handle_t h_rgw_bucket_salad_source_work_list;
+  cls_method_handle_t h_rgw_bucket_salad_source_work_get;
+  cls_method_handle_t h_rgw_bucket_salad_source_resolve;
+  cls_method_handle_t h_rgw_bucket_salad_source_invalidate;
+  cls_method_handle_t h_rgw_bucket_salad_source_bind;
+  cls_method_handle_t h_rgw_bucket_salad_catalog_guard;
+  cls_method_handle_t h_rgw_bucket_salad_catalog_transition;
   cls_method_handle_t h_rgw_obj_remove;
   cls_method_handle_t h_rgw_obj_store_pg_ver;
   cls_method_handle_t h_rgw_obj_check_attrs_prefix;
   cls_method_handle_t h_rgw_obj_check_mtime;
   cls_method_handle_t h_rgw_bi_get_op;
   cls_method_handle_t h_rgw_bi_put_op;
+  cls_method_handle_t h_rgw_get_multipart_admission;
+  cls_method_handle_t h_rgw_set_multipart_admission;
+  cls_method_handle_t h_rgw_seal_multipart_projection;
+  cls_method_handle_t h_rgw_require_multipart_protocol;
+  cls_method_handle_t h_rgw_require_multipart_listing;
+  cls_method_handle_t h_rgw_set_multipart_resharding;
   cls_method_handle_t h_rgw_bi_put_entries_op;
   cls_method_handle_t h_rgw_bi_list_op;
   cls_method_handle_t h_rgw_reshard_log_trim_op;
@@ -5440,6 +9626,8 @@ CLS_INIT(rgw)
   using namespace cls::rgw;
 
   cls_register(ClassId::name, &h_class);
+  rgw::salad::index::register_methods(h_class);
+  rgw::salad::publication::register_methods(h_class);
 
   ClassRegistrar<ClassId> cls(h_class);
 
@@ -5448,19 +9636,89 @@ CLS_INIT(rgw)
   // Bucket Index
   cls.register_cxx_method(bucket_init_index, rgw_bucket_init_index, &h_rgw_bucket_init_index);
   cls.register_cxx_method(bucket_init_index2, rgw_bucket_init_index, &h_rgw_bucket_init_index);
+  cls.register_cxx_method(bucket_init_index_with_generation,
+                          rgw_bucket_init_index_with_generation,
+                          &h_rgw_bucket_init_index_with_generation);
   cls.register_cxx_method(bucket_set_tag_timeout, rgw_bucket_set_tag_timeout, &h_rgw_bucket_set_tag_timeout);
-  cls.register_cxx_method(bucket_list, rgw_bucket_list, &h_rgw_bucket_list);
+  cls.register_cxx_method(cls::rgw::method::bucket_list, rgw_bucket_list, &h_rgw_bucket_list);
+  cls.register_cxx_method(bucket_list_guarded, rgw_bucket_list_guarded, &h_rgw_bucket_list_guarded);
+  cls.register_cxx_method(bucket_list_multipart_candidates,
+                          rgw_bucket_list_multipart_candidates,
+                          &h_rgw_bucket_list_multipart_candidates);
+  cls.register_cxx_method(bucket_check_multipart_projection,
+                          rgw_bucket_check_multipart_projection,
+                          &h_rgw_bucket_check_multipart_projection);
   cls.register_cxx_method(bucket_check_index, rgw_bucket_check_index, &h_rgw_bucket_check_index);
   cls.register_cxx_method(bucket_rebuild_index, rgw_bucket_rebuild_index, &h_rgw_bucket_rebuild_index);
   cls.register_cxx_method(bucket_update_stats, rgw_bucket_update_stats, &h_rgw_bucket_update_stats);
   cls.register_cxx_method(bucket_prepare_op, rgw_bucket_prepare_op, &h_rgw_bucket_prepare_op);
   cls.register_cxx_method(bucket_complete_op, rgw_bucket_complete_op, &h_rgw_bucket_complete_op);
+  cls.register_cxx_method(bucket_cancel_multipart_observer,
+                          rgw_bucket_cancel_multipart_observer,
+                          &h_rgw_bucket_cancel_multipart_observer);
+  cls.register_cxx_method(bucket_complete_multipart_absence,
+                          rgw_bucket_complete_multipart_absence,
+                          &h_rgw_bucket_complete_multipart_absence);
+  cls.register_cxx_method(bucket_complete_multipart_initialize,
+                          rgw_bucket_complete_multipart_initialize,
+                          &h_rgw_bucket_complete_multipart_initialize);
+  cls.register_cxx_method(bucket_complete_multipart_create,
+                          rgw_bucket_complete_multipart_create,
+                          &h_rgw_bucket_complete_multipart_create);
+  cls.register_cxx_method(bucket_complete_multipart_retire,
+                          rgw_bucket_complete_multipart_retire,
+                          &h_rgw_bucket_complete_multipart_retire);
   cls.register_cxx_method(bucket_link_olh, rgw_bucket_link_olh, &h_rgw_bucket_link_olh);
   cls.register_cxx_method(bucket_unlink_instance, rgw_bucket_unlink_instance, &h_rgw_bucket_unlink_instance_op);
   cls.register_cxx_method(bucket_read_olh_log, rgw_bucket_read_olh_log, &h_rgw_bucket_read_olh_log);
   cls.register_cxx_method(bucket_trim_olh_log, rgw_bucket_trim_olh_log, &h_rgw_bucket_trim_olh_log);
   cls.register_cxx_method(bucket_clear_olh, rgw_bucket_clear_olh, &h_rgw_bucket_clear_olh);
   cls.register_cxx_method(bucket_refresh_instance, rgw_bucket_refresh_instance, &h_rgw_bucket_refresh_instance);
+  cls.register_cxx_method(bucket_salad_outbox_list,
+                          rgw_bucket_salad_outbox_list,
+                          &h_rgw_bucket_salad_outbox_list);
+  cls.register_cxx_method(bucket_salad_outbox_ack,
+                          rgw_bucket_salad_outbox_ack,
+                          &h_rgw_bucket_salad_outbox_ack);
+  cls.register_cxx_method(bucket_salad_retention_get,
+                          rgw_bucket_salad_retention_get,
+                          &h_rgw_bucket_salad_retention_get);
+  cls.register_cxx_method(bucket_salad_retention_pin,
+                          rgw_bucket_salad_retention_pin,
+                          &h_rgw_bucket_salad_retention_pin);
+  cls.register_cxx_method(bucket_salad_retention_advance,
+                          rgw_bucket_salad_retention_advance,
+                          &h_rgw_bucket_salad_retention_advance);
+  cls.register_cxx_method(bucket_salad_retention_release,
+                          rgw_bucket_salad_retention_release,
+                          &h_rgw_bucket_salad_retention_release);
+  cls.register_cxx_method(bucket_salad_source_get,
+                          rgw_bucket_salad_source_get,
+                          &h_rgw_bucket_salad_source_get);
+  cls.register_cxx_method(bucket_salad_source_retire,
+                          rgw_bucket_salad_source_retire,
+                          &h_rgw_bucket_salad_source_retire);
+  cls.register_cxx_method(bucket_salad_source_work_list,
+                          rgw_bucket_salad_source_work_list,
+                          &h_rgw_bucket_salad_source_work_list);
+  cls.register_cxx_method(bucket_salad_source_work_get,
+                          rgw_bucket_salad_source_work_get,
+                          &h_rgw_bucket_salad_source_work_get);
+  cls.register_cxx_method(bucket_salad_source_resolve,
+                          rgw_bucket_salad_source_resolve,
+                          &h_rgw_bucket_salad_source_resolve);
+  cls.register_cxx_method(bucket_salad_source_invalidate,
+                          rgw_bucket_salad_source_invalidate,
+                          &h_rgw_bucket_salad_source_invalidate);
+  cls.register_cxx_method(bucket_salad_source_bind,
+                          rgw_bucket_salad_source_bind,
+                          &h_rgw_bucket_salad_source_bind);
+  cls.register_cxx_method(bucket_salad_catalog_guard,
+                          rgw_bucket_salad_catalog_guard,
+                          &h_rgw_bucket_salad_catalog_guard);
+  cls.register_cxx_method(bucket_salad_catalog_transition,
+                          rgw_bucket_salad_catalog_transition,
+                          &h_rgw_bucket_salad_catalog_transition);
 
   // Object
   cls.register_cxx_method(obj_remove, rgw_obj_remove, &h_rgw_obj_remove);
@@ -5470,6 +9728,18 @@ CLS_INIT(rgw)
 
   // Bucket Index (BI) / Resharding
   cls.register_cxx_method(bi_get, rgw_bi_get_op, &h_rgw_bi_get_op);
+  cls.register_cxx_method(bucket_get_multipart_admission, rgw_bucket_get_multipart_admission,
+                          &h_rgw_get_multipart_admission);
+  cls.register_cxx_method(bucket_set_multipart_admission, rgw_bucket_set_multipart_admission,
+                          &h_rgw_set_multipart_admission);
+  cls.register_cxx_method(bucket_seal_multipart_projection, rgw_bucket_seal_multipart_projection,
+                          &h_rgw_seal_multipart_projection);
+  cls.register_cxx_method(bucket_require_multipart_protocol, rgw_bucket_require_multipart_protocol,
+                          &h_rgw_require_multipart_protocol);
+  cls.register_cxx_method(bucket_require_multipart_listing, rgw_bucket_require_multipart_listing,
+                          &h_rgw_require_multipart_listing);
+  cls.register_cxx_method(method::set_bucket_multipart_resharding, rgw_set_bucket_multipart_resharding,
+                          &h_rgw_set_multipart_resharding);
   cls.register_cxx_method(bi_put, rgw_bi_put_op, &h_rgw_bi_put_op);
   cls.register_cxx_method(bi_put_entries, rgw_bi_put_entries, &h_rgw_bi_put_entries_op);
   cls.register_cxx_method(bi_list, rgw_bi_list_op, &h_rgw_bi_list_op);

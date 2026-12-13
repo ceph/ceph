@@ -10,29 +10,12 @@
 #include "rgw_url.h"
 #include "rgw_bucket_logging.h"
 #include "rgw_rest_bucket_logging.h"
+#include "salad/implementation/bucket_logging.h"
 
 #define dout_context g_ceph_context
 #define dout_subsys ceph_subsys_rgw
 
 namespace {
-  int verify_bucket_logging_params(const DoutPrefixProvider* dpp,  const req_state* s) {
-    bool exists;
-    const auto no_value = s->info.args.get("logging", &exists);
-    if (!exists) {
-      ldpp_dout(dpp, 1) << "ERROR: missing required param 'logging'" << dendl;
-      return -EINVAL;
-    }
-    if (no_value.length() > 0) {
-      ldpp_dout(dpp, 1) << "ERROR: param 'logging' should not have any value" << dendl;
-      return -EINVAL;
-    }
-    if (s->bucket_name.empty()) {
-      ldpp_dout(dpp, 1) << "ERROR: logging request must be on a bucket" << dendl;
-      return -EINVAL;
-    }
-    return 0;
-  }
-
   void update_mtime_attribute(const DoutPrefixProvider* dpp, rgw::sal::Attrs& attrs) {
     bufferlist mtime_bl;
     const auto mtime = ceph::coarse_real_time::clock::now();
@@ -41,95 +24,6 @@ namespace {
     ldpp_dout(dpp, 20) << "INFO: logging config modified at: " << mtime << dendl;
   }
 }
-
-// GET /<bucket name>/?logging
-// reply is XML encoded
-class RGWGetBucketLoggingOp : public RGWOp {
-  rgw::bucketlogging::configuration configuration;
-  std::optional<ceph::real_time> mtime;
-
-public:
-  int verify_permission(optional_yield y) override {
-    auto [has_s3_existing_tag, has_s3_resource_tag] = rgw_check_policy_condition(this, s, false);
-    if (has_s3_resource_tag)
-      rgw_iam_add_buckettags(this, s);
-
-    if (!verify_bucket_permission(this, s, rgw::IAM::s3GetBucketLogging)) {
-      return -EACCES;
-    }
-
-    return 0;
-  }
-
-  void execute(optional_yield y) override {
-    op_ret = verify_bucket_logging_params(this, s);
-    if (op_ret < 0) {
-      return;
-    }
-
-    std::unique_ptr<rgw::sal::Bucket> src_bucket;
-    {
-      const rgw_bucket src_bucket_id(s->bucket_tenant, s->bucket_name);
-      op_ret = driver->load_bucket(this, src_bucket_id,
-                                 &src_bucket, y);
-      if (op_ret < 0) {
-        ldpp_dout(this, 1) << "ERROR: failed to get bucket '" << src_bucket_id << "', ret = " << op_ret << dendl;
-        return;
-      }
-    }
-    const auto src_bucket_id = src_bucket->get_key();
-    if (auto iter = src_bucket->get_attrs().find(RGW_ATTR_BUCKET_LOGGING); iter != src_bucket->get_attrs().end()) {
-      try {
-        configuration.enabled = true;
-        decode(configuration, iter->second);
-        if (auto mtime_it = src_bucket->get_attrs().find(RGW_ATTR_BUCKET_LOGGING_MTIME);
-            mtime_it != src_bucket->get_attrs().end()) {
-          try {
-            ceph::real_time tmp_mtime;
-            decode(tmp_mtime, mtime_it->second);
-            mtime = std::move(tmp_mtime);
-          } catch (buffer::error& err) {
-            ldpp_dout(this, 5) << "WARNING: failed to decode logging mtime attribute '" << RGW_ATTR_BUCKET_LOGGING_MTIME
-              << "' for bucket '" << src_bucket_id << "', error: " << err.what() << dendl;
-          }
-        } else {
-          ldpp_dout(this, 5) << "WARNING: no logging mtime attribute '" << RGW_ATTR_BUCKET_LOGGING_MTIME
-            << "' for bucket '" << src_bucket_id << "'" << dendl;
-        }
-      } catch (buffer::error& err) {
-        ldpp_dout(this, 1) << "WARNING: failed to decode logging attribute '" << RGW_ATTR_BUCKET_LOGGING
-          << "' for bucket '" << src_bucket_id << "', error: " << err.what() << dendl;
-        op_ret = -EIO;
-        return;
-      }
-    } else {
-      ldpp_dout(this, 5) << "WARNING: no logging configuration on bucket '" << src_bucket_id << "'" << dendl;
-      return;
-    }
-    ldpp_dout(this, 20) << "INFO: found logging configuration on bucket '" << src_bucket_id << "'"
-      << "'. configuration: " << configuration.to_json_str() << dendl;
-  }
-
-  void send_response() override {
-    set_req_state_err(s, op_ret);
-    dump_errno(s);
-    if (mtime) {
-      dump_last_modified(s, *mtime);
-    }
-    end_header(s, this, to_mime_type(s->format));
-    dump_start(s);
-
-    s->formatter->open_object_section_in_ns("BucketLoggingStatus", XMLNS_AWS_S3);
-    configuration.dump_xml(s->formatter);
-    s->formatter->close_section();
-    rgw_flush_formatter_and_reset(s, s->formatter);
-  }
-
-  const char* name() const override { return "get_bucket_logging"; }
-  std::string canonical_name() const override { return fmt::format("REST.{}.LOGGING", s->info.method); }
-  RGWOpType get_type() override { return RGW_OP_GET_BUCKET_LOGGING; }
-  uint32_t op_mask() override { return RGW_OP_TYPE_READ; }
-};
 
 // PUT /<bucket name>/?logging
 // actual configuration is XML encoded in the body of the message
@@ -141,7 +35,7 @@ class RGWPutBucketLoggingOp : public RGWDefaultResponseOp {
   std::string old_obj; // used when conf change triggers a rollover
 
   int init_processing(optional_yield y) override {
-    if (const auto ret = verify_bucket_logging_params(this, s); ret < 0) {
+    if (const auto ret = salad::rgw::check_bucket_logging_request(*s); ret < 0) {
       return ret;
     }
 
@@ -343,7 +237,7 @@ class RGWPutBucketLoggingOp : public RGWDefaultResponseOp {
               obj_name,
               this,
               region,
-              src_bucket,
+              src_bucket->get_info(),
               y,
               false, // rollover should happen even if commit failed
               &objv_tracker,
@@ -400,7 +294,7 @@ class RGWPostBucketLoggingOp : public RGWDefaultResponseOp {
   std::string old_obj;
 
   int init_processing(optional_yield y) override {
-    if (const auto ret = verify_bucket_logging_params(this, s); ret < 0) {
+    if (const auto ret = salad::rgw::check_bucket_logging_request(*s); ret < 0) {
       return ret;
     }
 
@@ -453,7 +347,9 @@ class RGWPostBucketLoggingOp : public RGWDefaultResponseOp {
       ldpp_dout(this, 5) << "INFO: no pending logging object in logging bucket '" << target_bucket_id << "'. new object should be created" << dendl;
     }
     const auto region = driver->get_zone()->get_zonegroup().get_api_name();
-    op_ret = rgw::bucketlogging::rollover_logging_object(configuration, target_bucket, obj_name, this, region, source_bucket.get(), y, true, &objv_tracker, false, &old_obj);
+    op_ret = rgw::bucketlogging::rollover_logging_object(
+      configuration, target_bucket, obj_name, this, region,
+      source_bucket->get_info(), y, true, &objv_tracker, false, &old_obj);
     if (op_ret < 0) {
       ldpp_dout(this, 1) << "ERROR: failed to flush pending logging object '" << obj_name << "'"
           << " to logging bucket '" << target_bucket_id << "'. "
@@ -483,8 +379,4 @@ RGWOp* RGWHandler_REST_BucketLogging_S3::create_post_op() {
 
 RGWOp* RGWHandler_REST_BucketLogging_S3::create_put_op() {
   return new RGWPutBucketLoggingOp();
-}
-
-RGWOp* RGWHandler_REST_BucketLogging_S3::create_get_op() {
-  return new RGWGetBucketLoggingOp();
 }

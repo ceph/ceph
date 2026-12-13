@@ -59,8 +59,8 @@ int rgw_opa_authorize(RGWOp *& op,
   if (s->user) {
     jf.dump_object("user_info", s->user->get_info());
   }
-  if (s->bucket) {
-    jf.dump_object("bucket_info", s->bucket->get_info());
+  if (const auto *bucket_info = s->get_bucket_info()) {
+    jf.dump_object("bucket_info", *bucket_info);
   }
   jf.close_section();
   jf.close_section();

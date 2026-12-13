@@ -18,6 +18,8 @@
 #include "rgw_common.h"
 #include "rgw_rados.h"
 #include "rgw_crypt.h"
+#include "rgw_b64.h"
+#include "rgw_process_env.h"
 #include <gtest/gtest.h>
 #include "include/ceph_assert.h"
 #define dout_subsys ceph_subsys_rgw
@@ -1581,6 +1583,157 @@ TEST(TestRGWCrypto, verify_transition_encrypt_decrypt_roundtrip)
     ASSERT_EQ(result.size(), test_size);
     ASSERT_EQ(memcmp(result.data(), plaintext.data(), test_size), 0);
   }
+}
+
+TEST(TestRGWCrypto, PartLengthsPreserveAttributePrecedenceAndEmptySentinel)
+{
+  const NoDoutPrefix dpp {g_ceph_context, dout_subsys};
+  std::map<std::string, bufferlist> attrs;
+  auto parts = rgw_crypt_read_part_lengths(&dpp, attrs, nullptr);
+  ASSERT_TRUE(parts);
+  EXPECT_TRUE(parts->empty());
+
+  RGWObjManifest manifest;
+  manifest.set_trivial_rule(0, 16);
+  manifest.set_obj_size(64);
+  bufferlist encoded_manifest;
+  encode(manifest, encoded_manifest);
+  parts = rgw_crypt_read_part_lengths(&dpp, attrs, &encoded_manifest);
+  ASSERT_TRUE(parts);
+  EXPECT_EQ((std::vector<size_t> {64}), *parts);
+
+  // The caller selects the manifest; an attribute in the map is not an implicit fallback.
+  attrs[RGW_ATTR_MANIFEST] = encoded_manifest;
+  parts = rgw_crypt_read_part_lengths(&dpp, attrs, nullptr);
+  ASSERT_TRUE(parts);
+  EXPECT_TRUE(parts->empty());
+
+  bufferlist invalid_manifest;
+  invalid_manifest.append("invalid");
+  for (const auto& lengths : {std::vector<size_t> {}, std::vector<size_t> {17, 29}}) {
+    attrs[RGW_ATTR_CRYPT_PARTS].clear();
+    encode(lengths, attrs[RGW_ATTR_CRYPT_PARTS]);
+    const auto encoded = attrs.at(RGW_ATTR_CRYPT_PARTS).to_str();
+    parts = rgw_crypt_read_part_lengths(&dpp, attrs, &invalid_manifest);
+    ASSERT_TRUE(parts);
+    EXPECT_EQ(lengths, *parts);
+    EXPECT_EQ(encoded, attrs.at(RGW_ATTR_CRYPT_PARTS).to_str());
+  }
+  attrs[RGW_ATTR_CRYPT_PARTS].clear();
+  parts = rgw_crypt_read_part_lengths(&dpp, attrs, &encoded_manifest);
+  ASSERT_FALSE(parts);
+  EXPECT_EQ(-EIO, parts.error());
+  attrs.erase(RGW_ATTR_CRYPT_PARTS);
+  parts = rgw_crypt_read_part_lengths(&dpp, attrs, &invalid_manifest);
+  ASSERT_FALSE(parts);
+  EXPECT_EQ(-EIO, parts.error());
+}
+
+TEST(TestRGWCrypto, PartKeysDecodeAtomicallyAndRetainNumbersAndSalts)
+{
+  const NoDoutPrefix dpp {g_ceph_context, dout_subsys};
+  std::map<std::string, bufferlist> attrs;
+  auto keys = rgw_crypt_read_part_keys(&dpp, attrs);
+  ASSERT_TRUE(keys);
+  EXPECT_TRUE(keys->empty());
+  const std::vector<std::pair<uint32_t, std::string>> original {{3, "salt-3"}, {7, "salt-7"}};
+  encode(original, attrs[RGW_ATTR_CRYPT_PART_NUMS]);
+  keys = rgw_crypt_read_part_keys(&dpp, attrs);
+  ASSERT_TRUE(keys);
+  EXPECT_EQ(original, *keys);
+
+  // One complete key followed by a truncated salt must not publish the decoded prefix.
+  auto& encoded = attrs[RGW_ATTR_CRYPT_PART_NUMS];
+  encoded.clear();
+  encode(uint32_t {2}, encoded);
+  encode(original.front(), encoded);
+  encode(uint32_t {7}, encoded);
+  keys = rgw_crypt_read_part_keys(&dpp, attrs);
+  ASSERT_FALSE(keys);
+  EXPECT_EQ(-EIO, keys.error());
+  encoded.clear();
+  keys = rgw_crypt_read_part_keys(nullptr, attrs);
+  ASSERT_FALSE(keys);
+  EXPECT_EQ(-EIO, keys.error());
+  encode(std::vector<std::pair<uint32_t, std::string>> {}, encoded);
+  keys = rgw_crypt_read_part_keys(&dpp, attrs);
+  ASSERT_TRUE(keys);
+  EXPECT_TRUE(keys->empty());
+}
+
+TEST(TestRGWCrypto, DecryptedSizeRetainsItsLenientFallback)
+{
+  std::map<std::string, bufferlist> attrs;
+  set_attr(attrs, RGW_ATTR_CRYPT_MODE, "SSE-C-AES256-GCM");
+  const std::vector<size_t> lengths {
+    aead_plaintext_to_encrypted_size(17), aead_plaintext_to_encrypted_size(29)
+  };
+  const uint64_t total = lengths[0] + lengths[1];
+  uint64_t size = 0;
+  encode(lengths, attrs[RGW_ATTR_CRYPT_PARTS]);
+  ASSERT_TRUE(rgw_get_aead_decrypted_size(nullptr, attrs, total, &size));
+  EXPECT_EQ(46, size);
+  for (const int form : {0, 1, 2}) {
+    auto& encoded = attrs[RGW_ATTR_CRYPT_PARTS];
+    encoded.clear();
+    if (form == 0) encode(std::vector<size_t> {}, encoded);
+    if (form == 1) {
+      encode(uint32_t {2}, encoded);
+      encode(lengths.front(), encoded);
+    }
+    if (form == 2) attrs.erase(RGW_ATTR_CRYPT_PARTS);
+    ASSERT_TRUE(rgw_get_aead_decrypted_size(nullptr, attrs, total, &size));
+    EXPECT_EQ(aead_encrypted_to_plaintext_size(total), size);
+  }
+  set_attr(attrs, RGW_ATTR_CRYPT_MODE, "SSE-C-AES256");
+  size = 101;
+  EXPECT_FALSE(rgw_get_aead_decrypted_size(nullptr, attrs, total, &size));
+  EXPECT_EQ(101, size);
+}
+
+TEST(TestRGWCrypto, GetFilterKeepsPartSelectionAndMalformedKeyFallback)
+{
+  RGWEnv environment;
+  environment.init(g_ceph_context);
+  environment.set("SERVER_PORT_SECURE", "true");
+  environment.set("HTTP_X_AMZ_SERVER_SIDE_ENCRYPTION_CUSTOMER_ALGORITHM", "AES256");
+  environment.set("HTTP_X_AMZ_SERVER_SIDE_ENCRYPTION_CUSTOMER_KEY",
+                  "eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHg=");
+  environment.set("HTTP_X_AMZ_SERVER_SIDE_ENCRYPTION_CUSTOMER_KEY_MD5",
+                  "3I/h1kl+vSP1l12NKhxegQ==");
+  RGWProcessEnv process;
+  req_state request {g_ceph_context, process, &environment, 1};
+  std::map<std::string, bufferlist> attrs;
+  set_attr(attrs, RGW_ATTR_CRYPT_MODE, "SSE-C-AES256");
+  set_attr(attrs, RGW_ATTR_CRYPT_KEYMD5, ::rgw::from_base64("3I/h1kl+vSP1l12NKhxegQ=="));
+  encode(std::vector<size_t> {}, attrs[RGW_ATTR_CRYPT_PARTS]);
+  const std::vector<std::pair<uint32_t, std::string>> keys {{3, "salt-3"}, {7, "salt-7"}};
+  encode(keys, attrs[RGW_ATTR_CRYPT_PART_NUMS]);
+  ut_get_sink sink;
+  for (const uint32_t part : {3, 7, 9}) {
+    std::unique_ptr<RGWGetObj_Filter> filter;
+    EXPECT_EQ(part == 9 ? -ERR_INVALID_PART : 0,
+              get_decrypt_filter(&filter, &sink, &request, attrs, nullptr, nullptr, false, part));
+    EXPECT_EQ(part != 9, bool(filter));
+  }
+  for (const bool truncated : {false, true}) {
+    attrs.erase(RGW_ATTR_CRYPT_PART_NUMS);
+    if (truncated) {
+      auto& encoded = attrs[RGW_ATTR_CRYPT_PART_NUMS];
+      encode(uint32_t {2}, encoded);
+      encode(keys.front(), encoded);
+      encode(uint32_t {7}, encoded);
+    }
+    std::unique_ptr<RGWGetObj_Filter> filter;
+    EXPECT_EQ(0, get_decrypt_filter(&filter, &sink, &request, attrs,
+                                    nullptr, nullptr, false, 9));
+    EXPECT_TRUE(filter);
+  }
+  attrs[RGW_ATTR_CRYPT_PARTS].clear();
+  std::unique_ptr<RGWGetObj_Filter> filter;
+  EXPECT_EQ(-EIO, get_decrypt_filter(&filter, &sink, &request, attrs,
+                                     nullptr, nullptr, false, 9));
+  EXPECT_FALSE(filter);
 }
 
 int main(int argc, char **argv) {

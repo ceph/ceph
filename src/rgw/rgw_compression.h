@@ -6,6 +6,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "compressor/Compressor.h"
@@ -20,6 +21,11 @@ int rgw_compression_info_from_attr(const bufferlist& attr,
 int rgw_compression_info_from_attrset(const std::map<std::string, bufferlist>& attrs,
                                       bool& need_decompress,
                                       RGWCompressionInfo& cs_info);
+
+inline bool rgw_compression_matches(const std::string_view source, const std::string_view destination)
+{
+  return "random" != destination && source == destination;
+}
 
 class RGWGetObj_Decompress : public RGWGetObj_Filter
 {
@@ -69,7 +75,7 @@ public:
  * Base class for data-processor factories that implement the
  * decrypt -> decompress -> recompress -> re-encrypt pipeline.
  */
-class RGWRecompressDPF : public rgw::sal::DataProcessorFactory {
+class RGWRecompressDPF : public rgw::DataProcessorFactory {
 protected:
   CephContext* cct;
   uint64_t& orig_size;
@@ -122,95 +128,46 @@ public:
 
   ~RGWRecompressDPF() override = default;
 
-  int set_writer(rgw::sal::DataProcessor* writer,
+  auto set_writer(rgw::DataProcessor& writer,
                  rgw::sal::Attrs& attrs,
                  const DoutPrefixProvider* dpp,
-                 optional_yield y) override
+                 optional_yield y)
+    -> std::expected<std::reference_wrapper<RGWGetObj_Filter>, int> override
   {
     bool src_compressed = false;
-    RGWCompressionInfo cs_info;
     int ret = rgw_compression_info_from_attrset(src_attrs, src_compressed,
-                                                cs_info);
-    if (ret < 0) return ret;
+                                                decompress_info);
+    if (ret < 0) return std::unexpected {ret};
 
     uint64_t on_disk_size = orig_size;
     bool src_encrypted = src_attrs.count(RGW_ATTR_CRYPT_MODE);
     const std::string src_mode = get_str_attribute(src_attrs, RGW_ATTR_CRYPT_MODE);
     const bool aead_src = src_encrypted && is_aead_mode(src_mode);
 
-    // capture codec before potential cs_info move
-    std::string src_comp_type;
-    if (src_compressed) {
-      src_comp_type = cs_info.compression_type;
-    }
-
     // determine decrypt availability first — needed for decompress decision
     std::unique_ptr<BlockCrypt> decrypt_crypt;
     ret = get_decrypt_crypt(dpp, y, src_attrs, &decrypt_crypt);
-    if (ret < 0) return ret;
+    if (ret < 0) return std::unexpected {ret};
 
-    /*
-     * Read multipart part lengths (shared logic — both DPFs need this).
-     * Hard-fail on decode errors to avoid misdecrypting multipart objects.
-     */
     std::vector<uint64_t> decrypt_parts;
     std::vector<std::pair<uint32_t, std::string>> decrypt_part_keys;
     if (decrypt_crypt) {
-      auto parts_iter = src_attrs.find(RGW_ATTR_CRYPT_PARTS);
-      if (parts_iter != src_attrs.end()) {
-        /*
-         * CRYPT_PARTS present — decode it. An empty vector is the
-         * sentinel for single-stream re-encrypted objects; do NOT
-         * fall back to the manifest in that case.
-         */
-        auto bl = parts_iter->second;
-        auto iter = bl.cbegin();
-        try {
-          decode(decrypt_parts, iter);
-        } catch (buffer::error&) {
-          ldpp_dout(dpp, 0) << "ERROR: malformed "
-              RGW_ATTR_CRYPT_PARTS << dendl;
-          return -EIO;
-        }
-      } else {
-        auto manifest_iter = src_attrs.find(RGW_ATTR_MANIFEST);
-        if (manifest_iter != src_attrs.end()) {
-          int r = RGWGetObj_BlockDecrypt::read_manifest_parts(
-              dpp, manifest_iter->second, decrypt_parts);
-          if (r < 0) {
-            ldpp_dout(dpp, 0) << "ERROR: failed to read "
-                "manifest parts" << dendl;
-            return r;
-          }
-        }
-      }
-
-      /*
-       * AEAD multipart objects also store the (part_num, salt) pairs
-       * for per-part IV/key derivation. Empty → single-part.
-       */
+      const auto manifest = src_attrs.find(RGW_ATTR_MANIFEST);
+      auto parts = rgw_crypt_read_part_lengths(
+        dpp, src_attrs, manifest == src_attrs.end() ? nullptr : &manifest->second);
+      if (!parts) return std::unexpected {parts.error()};
+      decrypt_parts = std::move(*parts);
       if (aead_src) {
-        if (auto it = src_attrs.find(RGW_ATTR_CRYPT_PART_NUMS);
-            it != src_attrs.end()) {
-          auto bl = it->second;
-          auto iter = bl.cbegin();
-          try {
-            decode(decrypt_part_keys, iter);
-          } catch (buffer::error&) {
-            ldpp_dout(dpp, 0) << "ERROR: malformed "
-                RGW_ATTR_CRYPT_PART_NUMS << dendl;
-            return -EIO;
-          }
-        }
+        auto keys = rgw_crypt_read_part_keys(dpp, src_attrs);
+        if (!keys) return std::unexpected {keys.error()};
+        decrypt_part_keys = std::move(*keys);
       }
     }
 
     // determine compression match — needed for decompress decision
-    std::string dest_comp = get_dest_compression();
-    bool compression_matches =
-        dest_comp != "random" &&
-        ((!src_compressed && dest_comp == "none") ||
-         (src_compressed && src_comp_type == dest_comp));
+    const auto& dest_comp = get_dest_compression();
+    const bool compression_matches = rgw_compression_matches(
+      decompress_info.compression_type, dest_comp);
 
     /*
      * Decompress decision — must happen after decrypt and
@@ -228,7 +185,6 @@ public:
         (!src_encrypted || decrypt_crypt);
 
     if (need_decompress) {
-      decompress_info = std::move(cs_info);
       decomp.emplace(cct, &decompress_info, false, filter);
       filter = &*decomp;
       orig_size = decompress_info.orig_size;
@@ -240,7 +196,7 @@ public:
        * orig_size to reflect the S3-logical (plaintext) size recorded
        * in the source's compression metadata.
        */
-      orig_size = cs_info.orig_size;
+      orig_size = decompress_info.orig_size;
       on_obj_size_changed(orig_size);
     } else if (aead_src && decrypt_crypt) {
       /*
@@ -292,11 +248,11 @@ public:
     }
 
     // write: encrypt (inner) then compress (outer)
-    rgw::sal::DataProcessor* processor = writer;
+    rgw::DataProcessor *processor = &writer;
 
     std::unique_ptr<BlockCrypt> encrypt_crypt;
     ret = get_encrypt_crypt(dpp, y, attrs, &encrypt_crypt);
-    if (ret < 0) return ret;
+    if (ret < 0) return std::unexpected {ret};
 
     if (encrypt_crypt) {
       encrypt_filter = std::make_unique<RGWPutObj_BlockEncrypt>(
@@ -343,7 +299,7 @@ public:
 
     // skip fixup for empty objects — size-1 underflows to max uint
     if (on_disk_size == 0) {
-      return 0;
+      return std::ref(*filter);
     }
 
     /*
@@ -368,10 +324,10 @@ public:
       decomp->fixup_range(ofs, end);
     }
 
-    return 0;
+    return std::ref(*filter);
   }
 
-  void finalize_attrs(rgw::sal::Attrs& attrs) override {
+  auto finalize_attrs(rgw::sal::Attrs& attrs) -> std::optional<uint64_t> override {
     if (compressor && compressor->is_compressed()) {
       bufferlist tmp;
       RGWCompressionInfo cs_info;
@@ -398,18 +354,11 @@ public:
       attrs[RGW_ATTR_CRYPT_ORIGINAL_SIZE] = std::move(sz_bl);
       attrs.erase(RGW_ATTR_CRYPT_PART_NUMS);
     }
-  }
-
-  uint64_t get_accounted_size(uint64_t default_size) override {
-    if (decomp)
-      return orig_size;
-    return default_size;
+    return decomp ? std::optional {orig_size} : std::nullopt;
   }
 
   // LC only constructs DPF when transformation is decided
   bool need_copy_data() override {
     return true;
   }
-
-  RGWGetObj_Filter* get_filter() override { return filter; }
 };

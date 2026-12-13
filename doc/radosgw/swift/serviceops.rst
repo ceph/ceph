@@ -55,6 +55,22 @@ Response Entities
 The response contains a list of containers, or returns with an HTTP
 204 response code
 
+Account usage headers describe the entire account. ``X-Account-Container-Count``,
+``X-Account-Object-Count``, ``X-Account-Bytes-Used``, and the per-storage-policy
+headers are independent of ``limit``, ``marker``, ``end_marker``, ``prefix``, and
+``reverse``. An empty plain-text listing returns HTTP 204; empty JSON and XML
+listings return HTTP 200 with an empty list.
+
+RGW collects account totals before sending headers and retains at most 10,000
+selected container rows for the response. A small response limit therefore does
+not bound the work needed to calculate account totals. The
+``rgw_swift_enforce_content_length`` option controls whether the response includes
+``Content-Length``; totals cover the whole account with either setting.
+
+When ``stats=false`` is allowed by ``rgw_swift_need_stats``, listing uses cached
+directory counters and omits per-container statistics from the body. This does
+not change the scope of the account headers.
+
 ``account``
 
 :Description: A list for account information.

@@ -604,6 +604,15 @@ option(WITH_RADOSGW_KAFKA_ENDPOINT "RADOS Gateway's pubsub support for Kafka pus
 option(WITH_SYSTEM_RDKAFKA "build against system librdkafka instead of the bundled submodule" OFF)
 option(WITH_RADOSGW_LUA_PACKAGES "RADOS Gateway's support for dynamically adding lua packagess" ON)
 option(WITH_RADOSGW_FDB "FoundationDB support for RADOS Gateway (experimental)" OFF)
+if(WITH_RADOSGW_FDB_EXECUTION)
+  message(FATAL_ERROR
+    "Replace WITH_RADOSGW_FDB_EXECUTION with LIBFDB_EXPERIMENTAL_CONCURRENCY=ASIO or NVIDIA_STDEXEC; clear the retired cache entry with -UWITH_RADOSGW_FDB_EXECUTION")
+endif()
+if(WITH_RADOSGW_FDB AND NOT DEFINED LIBFDB_EXPERIMENTAL_CONCURRENCY)
+  set(LIBFDB_EXPERIMENTAL_CONCURRENCY NVIDIA_STDEXEC CACHE STRING
+    "Experimental libfdb concurrency backend")
+endif()
+include(cmake/modules/LibfdbConcurrency.cmake)
 option(WITH_RADOSGW_DBSTORE "DBStore backend for RADOS Gateway" ON)
 option(WITH_RADOSGW_DAOS "DAOS backend for RADOS Gateway" OFF)
 if(WITH_RADOSGW_DAOS)
@@ -622,6 +631,7 @@ else()
   set(WITH_RADOSGW_LANCEDB_DEFAULT OFF)
 endif()
 option(WITH_RADOSGW_LANCEDB "Enable lancedb support in RADOS Gateway" ${WITH_RADOSGW_LANCEDB_DEFAULT})
+option(SALAD_ENABLE_RAPIDCHECK "Use RapidCheck for generated SALad tests" OFF)
 
 option(WITH_SYSTEM_ARROW "Use system-provided arrow" OFF)
 option(WITH_SYSTEM_UTF8PROC "Use system-provided utf8proc" OFF)
@@ -689,13 +699,48 @@ if(WITH_RADOSGW)
   endif(WITH_RADOSGW_LANCEDB)
 endif (WITH_RADOSGW)
 
+include(${CMAKE_MODULE_PATH}/CPM.cmake)
+
+CPMAddPackage("gh:eyalz800/zpp_bits@4.7.6")
+
+if(NOT TARGET zpp_bits)
+  add_library(zpp_bits INTERFACE)
+  target_include_directories(zpp_bits SYSTEM INTERFACE
+    "${zpp_bits_SOURCE_DIR}")
+endif()
+message(STATUS "Enabled zpp_bits")
+
 if(WITH_RADOSGW_FDB)
- find_package(FoundationDB REQUIRED)
- include(CPM)
+  find_package(FoundationDB-Client 7.3 CONFIG REQUIRED)
+  if(NOT TARGET FoundationDB::Client)
+    if(NOT TARGET fdb_c)
+      message(FATAL_ERROR
+        "FoundationDB-Client did not provide the fdb_c target")
+    endif()
 
- CPMAddPackage("gh:eyalz800/zpp_bits@4.5.1")
- message("-- enabled zpp_bits")
+    find_path(FoundationDB_INCLUDE_DIR foundationdb/fdb_c.h REQUIRED)
+    mark_as_advanced(FoundationDB_INCLUDE_DIR)
 
+    add_library(FoundationDB::Client INTERFACE IMPORTED)
+    target_link_libraries(FoundationDB::Client INTERFACE fdb_c)
+    target_include_directories(FoundationDB::Client SYSTEM INTERFACE
+      "${FoundationDB_INCLUDE_DIR}")
+  endif()
+
+endif()
+
+if(SALAD_ENABLE_RAPIDCHECK)
+  find_package(rapidcheck CONFIG QUIET)
+  if(NOT TARGET rapidcheck)
+    CPMAddPackage(
+      NAME rapidcheck
+      GITHUB_REPOSITORY emil-e/rapidcheck
+      GIT_TAG 6e8dadfdafa3a74eabb52ead87f8787f72eccd0b
+      OPTIONS
+        "RC_ENABLE_TESTS OFF"
+        "RC_ENABLE_EXAMPLES OFF")
+  endif()
+  message("-- enabled RapidCheck for SALad")
 endif()
 
 #option for CephFS

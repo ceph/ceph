@@ -14,13 +14,14 @@
 
 #include "include/rados/librados.hpp"
 #include "client.h"
-#include "ops.h"
+#include "protocol.h"
+#include "cls/typed_status_client.h"
 
 namespace cls::cmpomap {
 
 int cmp_vals(librados::ObjectOperation& op,
              Mode mode, Op comparison, ComparisonMap values,
-             std::optional<ceph::bufferlist> default_value)
+             std::optional<ceph::buffer::list> default_value)
 {
   if (values.size() > max_keys) {
     return -E2BIG;
@@ -31,15 +32,13 @@ int cmp_vals(librados::ObjectOperation& op,
   call.values = std::move(values);
   call.default_value = std::move(default_value);
 
-  bufferlist in;
-  encode(call, in);
-  op.exec(method::cmp_vals, in);
+  ::cls::append(op, compare_values, call);
   return 0;
 }
 
 int cmp_set_vals(librados::ObjectWriteOperation& op,
                  Mode mode, Op comparison, ComparisonMap values,
-                 std::optional<ceph::bufferlist> default_value)
+                 std::optional<ceph::buffer::list> default_value)
 {
   if (values.size() > max_keys) {
     return -E2BIG;
@@ -50,9 +49,7 @@ int cmp_set_vals(librados::ObjectWriteOperation& op,
   call.values = std::move(values);
   call.default_value = std::move(default_value);
 
-  bufferlist in;
-  encode(call, in);
-  op.exec(method::cmp_set_vals, in);
+  ::cls::append(op, compare_and_set, call);
   return 0;
 }
 
@@ -67,9 +64,7 @@ int cmp_rm_keys(librados::ObjectWriteOperation& op,
   call.comparison = comparison;
   call.values = std::move(values);
 
-  bufferlist in;
-  encode(call, in);
-  op.exec(method::cmp_rm_keys, in);
+  ::cls::append(op, compare_and_remove, call);
   return 0;
 }
 

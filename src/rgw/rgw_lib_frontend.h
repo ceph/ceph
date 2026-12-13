@@ -3,19 +3,26 @@
 
 #pragma once
 
+#include <atomic>
+
 #include <boost/container/flat_map.hpp>
 
 #include "rgw_lib.h"
 #include "rgw_file_int.h"
+#include "rgw_sync_request.h"
 
 namespace rgw {
 
   class RGWLibProcess : public RGWProcess {
+    friend class RGWLibFrontend;
+
+    sync_request_gate owner_requests;
+
     RGWAccessKey access_key;
     std::mutex mtx;
     std::condition_variable cv;
     int gen;
-    bool shutdown;
+    std::atomic<bool> shutdown;
 
     typedef flat_map<RGWLibFS*, RGWLibFS*> FSMAP;
     FSMAP mounted_fs;
@@ -33,6 +40,7 @@ namespace rgw {
     void checkpoint();
 
     void stop() {
+      lock_guard guard(mtx);
       shutdown = true;
       for (const auto& fs: mounted_fs) {
 	fs.second->stop();
@@ -84,8 +92,26 @@ namespace rgw {
     int init() override;
 
     void stop() override {
+      get_process()->owner_requests.stop();
       RGWProcessFrontend::stop();
       get_process()->stop();
+    }
+
+    void pause_for_new_config() override
+    {
+      RGWProcessFrontend::pause_for_new_config();
+      get_process()->owner_requests.pause();
+    }
+
+    void unpause_with_new_config() override
+    {
+      RGWProcessFrontend::unpause_with_new_config();
+      get_process()->owner_requests.resume();
+    }
+
+    [[nodiscard]] auto admit_owner_request()
+    {
+      return get_process()->owner_requests.enter();
     }
 
     RGWLibProcess* get_process() {

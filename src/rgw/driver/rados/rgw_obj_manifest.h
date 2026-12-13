@@ -57,6 +57,10 @@ public:
       obj = rhs.obj;
     }
   }
+  rgw_obj_select(rgw_obj_select&&) noexcept = default;
+
+  rgw_obj_select& operator=(const rgw_obj_select&) = default;
+  rgw_obj_select& operator=(rgw_obj_select&&) noexcept = default;
 
   std::optional<rgw_obj> get_head_obj() const {
     if (is_raw) {
@@ -64,6 +68,26 @@ public:
     } else {
       return obj;
     }
+  }
+
+  bool refers_to(const rgw_obj& object, const rgw_placement_rule& head_placement) const noexcept {
+    if (is_raw) {
+      return false;
+    }
+
+    const auto& source_pool = obj.in_extra_data
+      ? obj.bucket.explicit_placement.get_data_extra_pool()
+      : obj.bucket.explicit_placement.data_pool;
+    const auto& head_pool = object.in_extra_data
+      ? object.bucket.explicit_placement.get_data_extra_pool()
+      : object.bucket.explicit_placement.data_pool;
+    const auto same_instance = obj.key.instance == object.key.instance ||
+      (!obj.key.need_to_encode_instance() && !object.key.need_to_encode_instance());
+
+    return obj.bucket == object.bucket && obj.bucket.marker == object.bucket.marker &&
+           obj.key.name == object.key.name && obj.key.ns == object.key.ns && same_instance &&
+           obj.in_extra_data == object.in_extra_data && source_pool == head_pool &&
+           (placement_rule.empty() || placement_rule == head_placement);
   }
 
   rgw_raw_obj get_raw_obj(const RGWZoneGroup& zonegroup, const RGWZoneParams& zone_params) const;
@@ -246,15 +270,11 @@ public:
     return objs;
   }
 
-
   void set_explicit(uint64_t _size, std::map<uint64_t, RGWObjManifestPart>& _objs) {
     explicit_objs = true;
     objs.swap(_objs);
     set_obj_size(_size);
   }
-
-  void get_implicit_location(uint64_t cur_part_id, uint64_t cur_stripe, uint64_t ofs,
-                             const std::string *override_prefix, rgw_obj_select *location) const;
 
   const std::map<uint64_t, RGWObjManifestRule>& get_rules() const {
     return rules;
@@ -521,7 +541,6 @@ public:
   }
 
   class obj_iterator {
-    const DoutPrefixProvider *dpp;
     const RGWObjManifest *manifest = nullptr;
     uint64_t part_ofs = 0;   /* where current part starts */
     uint64_t stripe_ofs = 0; /* where current stripe starts */
@@ -530,9 +549,9 @@ public:
 
     int cur_part_id = 0;
     int cur_stripe = 0;
-    std::string cur_override_prefix;
 
-    rgw_obj_select location;
+    mutable rgw_obj_select location;
+    mutable bool location_current = false;
 
     std::map<uint64_t, RGWObjManifestRule>::const_iterator rule_iter;
     std::map<uint64_t, RGWObjManifestRule>::const_iterator next_rule_iter;
@@ -542,10 +561,13 @@ public:
 
   public:
     obj_iterator() = default;
-    explicit obj_iterator(const DoutPrefixProvider *_dpp, const RGWObjManifest *_m)
-      : obj_iterator(_dpp, _m, 0)
+    explicit obj_iterator(const DoutPrefixProvider *, const RGWObjManifest *_m)
+      : obj_iterator(nullptr, _m, 0)
     {}
-    obj_iterator(const DoutPrefixProvider *_dpp, const RGWObjManifest *_m, uint64_t _ofs) : dpp(_dpp), manifest(_m) {
+    obj_iterator(const DoutPrefixProvider *, const RGWObjManifest *_m,
+                 uint64_t _ofs)
+      : manifest(_m)
+    {
       seek(_ofs);
     }
     void seek(uint64_t ofs);
@@ -557,7 +579,11 @@ public:
     bool operator!=(const obj_iterator& rhs) const {
       return (ofs != rhs.ofs);
     }
-    const rgw_obj_select& get_location() {
+    const rgw_obj_select& get_location() const {
+      if (!location_current) {
+        update_location();
+      }
+
       return location;
     }
 
@@ -567,7 +593,7 @@ public:
     }
 
     /* start of current stripe */
-    uint64_t get_stripe_ofs() {
+    uint64_t get_stripe_ofs() const {
       if (manifest->explicit_objs) {
         return explicit_iter->first;
       }
@@ -579,9 +605,7 @@ public:
       return ofs;
     }
 
-    const std::string& get_cur_override_prefix() const {
-      return cur_override_prefix;
-    }
+    const std::string& get_cur_override_prefix() const;
 
     int get_cur_part_id() const {
       return cur_part_id;
@@ -593,7 +617,7 @@ public:
     }
 
     /* current stripe size */
-    uint64_t get_stripe_size() {
+    uint64_t get_stripe_size() const {
       if (manifest->explicit_objs) {
         return explicit_iter->second.size;
       }
@@ -601,14 +625,14 @@ public:
     }
 
     /* offset where data starts within current stripe */
-    uint64_t location_ofs() {
+    uint64_t location_ofs() const {
       if (manifest->explicit_objs) {
         return explicit_iter->second.loc_ofs;
       }
       return 0; /* all stripes start at zero offset */
     }
 
-    void update_location();
+    void update_location() const;
 
     void dump(Formatter *f) const;
   }; // class obj_iterator
@@ -621,42 +645,5 @@ public:
   // return an iterator to the beginning of the given part number
   obj_iterator obj_find_part(const DoutPrefixProvider *dpp, int part_num) const;
 
-  /*
-   * simple object generator. Using a simple single rule manifest.
-   */
-  class generator {
-    RGWObjManifest *manifest;
-    uint64_t last_ofs;
-    uint64_t cur_part_ofs;
-    int cur_part_id;
-    int cur_stripe;
-    uint64_t cur_stripe_size;
-    std::string cur_oid;
-    
-    std::string oid_prefix;
-
-    rgw_obj_select cur_obj;
-
-    RGWObjManifestRule rule;
-
-  public:
-    generator() : manifest(NULL), last_ofs(0), cur_part_ofs(0), cur_part_id(0), 
-		  cur_stripe(0), cur_stripe_size(0) {}
-    int create_begin(CephContext *cct, RGWObjManifest *manifest,
-                     const rgw_placement_rule& head_placement_rule,
-                     const rgw_placement_rule *tail_placement_rule,
-                     const rgw_bucket& bucket,
-                     const rgw_obj& obj);
-
-    int create_next(uint64_t ofs);
-
-    rgw_raw_obj get_cur_obj(RGWZoneGroup& zonegroup, RGWZoneParams& zone_params) { return cur_obj.get_raw_obj(zonegroup, zone_params); }
-    rgw_raw_obj get_cur_obj(RGWRados* store) const { return cur_obj.get_raw_obj(store); }
-
-    /* total max size of current stripe (including head obj) */
-    uint64_t cur_stripe_max_size() const {
-      return cur_stripe_size;
-    }
-  };
 };
 WRITE_CLASS_ENCODER(RGWObjManifest)

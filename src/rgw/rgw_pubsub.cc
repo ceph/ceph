@@ -566,7 +566,16 @@ int RGWPubSub::get_topic(const DoutPrefixProvider* dpp,
 int get_bucket_notifications(const DoutPrefixProvider* dpp,
                              rgw::sal::Bucket* bucket,
                              rgw_pubsub_bucket_topics& bucket_topics) {
-  const rgw::sal::Attrs& attrs = bucket->get_attrs();
+  return get_bucket_notifications(
+    dpp, bucket->get_attrs(), bucket->get_name(), bucket_topics);
+}
+
+int get_bucket_notifications(
+  const DoutPrefixProvider *dpp,
+  const rgw::sal::Attrs& attrs,
+  const std::string_view bucket_name,
+  rgw_pubsub_bucket_topics& bucket_topics)
+{
   auto iter = attrs.find(RGW_ATTR_BUCKET_NOTIFICATION);
   if (iter == attrs.end()) {
     return 0;
@@ -577,7 +586,7 @@ int get_bucket_notifications(const DoutPrefixProvider* dpp,
     bucket_topics.decode(biter);
   } catch (buffer::error& err) {
     ldpp_dout(dpp, 1) << "ERROR: failed to decode bucket topics for bucket: "
-                      << bucket->get_name() << dendl;
+                      << bucket_name << dendl;
     return -EIO;
   }
   return 0;

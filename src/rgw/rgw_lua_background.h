@@ -1,6 +1,8 @@
 #pragma once
 #include "common/dout.h"
 #include "rgw_common.h"
+#include <atomic>
+#include <functional>
 #include <iterator>
 #include <string>
 #include <string_view>
@@ -13,6 +15,16 @@
 #include "rgw_realm_reloader.h"
 
 namespace rgw::lua {
+
+// The background worker only needs raw scripts and scoped VM path setup:
+struct script_source final {
+  std::move_only_function<int(const DoutPrefixProvider *, const std::string&,
+    std::string&) const> read;
+
+  std::move_only_function<void(lua_State *) const> configure_path;
+
+  explicit operator bool() const noexcept { return read && configure_path; }
+};
 
 //Interval between each execution of the script is set to 5 seconds
 constexpr const int INIT_EXECUTE_INTERVAL = 5;
@@ -147,12 +159,18 @@ public:
 
 private:
   BackgroundMap rgw_map;
-  bool stopped = false;
+  std::atomic<bool> stopped = false;
+
+  // Only serialized lifecycle callers access this join/rebind state.
   bool started = false;
-  bool paused = false;
+
+  std::atomic<bool> paused = false;
+
   int execute_interval;
   const DoutPrefix dp;
-  rgw::sal::LuaManager* lua_manager; 
+
+  script_source scripts;
+
   CephContext* const cct;
   std::thread runner;
   mutable std::mutex table_mutex;
@@ -176,7 +194,7 @@ private:
 
  public:
   Background(CephContext* _cct,
-             rgw::sal::LuaManager* _lua_manager,
+             script_source source,
              int _execute_interval = INIT_EXECUTE_INTERVAL);
 
   ~Background() override = default;
@@ -190,15 +208,15 @@ private:
     rgw_map[key] = value;
   }
 
-  // update the manager after 
-  void set_manager(rgw::sal::LuaManager* _lua_manager);
+  // Stop/join first. Rebinding invalidates bytecode and pending compilation.
+  void set_script_source(script_source source);
   void pause() override;
   // Does not actually use `Driver` argument.
   void resume(rgw::sal::Driver*) override;
 
   // for lua bytecode caching
   void process_script_add(std::string script);
-  int get_script_bytecode(std::string key, std::vector<char>& lua_bytecode);
+  int get_script_bytecode(const std::string& key, std::vector<char>& lua_bytecode);
 };
 
 } //namespace rgw::lua

@@ -206,14 +206,14 @@ static void log_usage(req_state *s, const string& op_name)
 
   if (!bucket_name.empty()) {
     user = to_string(s->bucket_owner.id);
+    const auto *bucket_info = s->get_bucket_info();
 
     // As per https://docs.aws.amazon.com/AmazonS3/latest/userguide/RequesterPaysBuckets.html#ChargeDetails
     // If the bucket has requester pays enabled,
     // and the requerster includes x-amz-request-payer in the header (this is checked by verify_requester_payer_permission and results in 403 if not present),
     // and the status code isn't 403,
     // then the requester is the payer.
-    if (!rgw::sal::Bucket::empty(s->bucket.get()) &&
-        s->bucket->get_info().requester_pays &&
+    if (bucket_info && bucket_info->requester_pays &&
         s->err.http_ret != 403) {
       payer = s->user->get_id().to_str();
     }
@@ -570,15 +570,16 @@ int rgw_log_op(RGWREST* const rest, req_state *s, const RGWOp* op, OpsLogSink *o
   if (s->bucket_name.empty()) {
     /* this case is needed for, e.g., list_buckets */
   } else {
-    if (s->err.ret == -ERR_NO_SUCH_BUCKET ||
-	rgw::sal::Bucket::empty(s->bucket.get())) {
+    const auto *bucket_info = s->get_bucket_info();
+
+    if (s->err.ret == -ERR_NO_SUCH_BUCKET || !bucket_info) {
       if (!s->cct->_conf->rgw_log_nonexistent_bucket) {
 	ldout(s->cct, 5) << "bucket " << s->bucket_name << " doesn't exist, not logging" << dendl;
 	return 0;
       }
       bucket_id = "";
     } else {
-      bucket_id = s->bucket->get_bucket_id();
+      bucket_id = bucket_info->bucket.bucket_id;
     }
     entry.bucket = rgw_make_bucket_entry_name(s->bucket_tenant, s->bucket_name);
 
@@ -587,11 +588,17 @@ int rgw_log_op(RGWREST* const rest, req_state *s, const RGWOp* op, OpsLogSink *o
       return 0;
     }
 
-    if (!rgw::sal::Object::empty(s->object.get())) {
-      entry.obj = s->object->get_key();
-    } else {
-      entry.obj = rgw_obj_key("-");
-    }
+    entry.obj = [&] {
+      if (s->resolved_object) {
+        return s->resolved_object->key;
+      }
+
+      if (!rgw::sal::Object::empty(s->object.get())) {
+        return s->object->get_key();
+      }
+
+      return s->object_key.empty() ? rgw_obj_key {"-"} : s->object_key;
+    }();
 
     entry.obj_size = s->obj_size;
   } /* !bucket empty */

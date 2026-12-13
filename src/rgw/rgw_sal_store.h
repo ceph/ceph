@@ -319,7 +319,7 @@ class StoreObject : public Object {
     virtual const std::string &get_name() const override { return state.obj.key.name; }
     virtual Attrs& get_attrs(void) override { return state.attrset; }
     virtual const Attrs& get_attrs(void) const override { return state.attrset; }
-    virtual int set_attrs(Attrs a) override { state.attrset = a; state.has_attrs = true; return 0; }
+    virtual int set_attrs(Attrs a) override { state.attrset = std::move(a); state.has_attrs = true; return 0; }
     virtual bool has_attrs(void) override { return state.has_attrs; }
     virtual bool get_attr(const std::string& name, bufferlist &dest) override {
       if (!has_attrs())

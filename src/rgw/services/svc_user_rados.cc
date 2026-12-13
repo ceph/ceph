@@ -1,6 +1,8 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
 // vim: ts=8 sw=2 sts=2 expandtab ft=cpp
 
+#include <utility>
+
 #include <boost/algorithm/string.hpp>
 
 #include "svc_user.h"
@@ -670,11 +672,11 @@ int RGWSI_User_RADOS::get_user_info_from_index(const string& key,
   string cache_key = pool.to_str() + "/" + key;
 
   if (auto e = uinfo_cache->find(cache_key)) {
-    *info = e->info;
+    *info = std::move(e->info);
     if (objv_tracker)
-      *objv_tracker = e->objv_tracker;
+      *objv_tracker = std::move(e->objv_tracker);
     if (pattrs)
-      *pattrs = e->attrs;
+      *pattrs = std::move(e->attrs);
     if (pmtime)
       *pmtime = e->mtime;
     return 0;
@@ -702,9 +704,9 @@ int RGWSI_User_RADOS::get_user_info_from_index(const string& key,
 
   uinfo_cache->put(dpp, svc.cache, cache_key, &e, { &cache_info });
 
-  *info = e.info;
+  *info = std::move(e.info);
   if (objv_tracker)
-    *objv_tracker = e.objv_tracker;
+    *objv_tracker = std::move(e.objv_tracker);
   if (pmtime)
     *pmtime = e.mtime;
   ldpp_dout(dpp, 20) << "get_user_info_from_index found " << e.attrs.size() << " xattrs" << dendl;

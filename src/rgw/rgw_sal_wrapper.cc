@@ -34,6 +34,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fmt/format.h>
+#include <expected>
 #include <iterator>
 #include <limits>
 #include <map>

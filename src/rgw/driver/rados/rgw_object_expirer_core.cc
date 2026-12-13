@@ -1,6 +1,7 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
 // vim: ts=8 sw=2 sts=2 expandtab ft=cpp
 
+#include <array>
 #include <errno.h>
 #include <iostream>
 #include <sstream>
@@ -31,7 +32,8 @@
 #include "rgw_usage.h"
 #include "rgw_object_expirer_core.h"
 #include "rgw_zone.h"
-#include "rgw_sal_rados.h"
+#include "rgw_notify.h"
+#include "rgw_restore_types.h"
 
 #include "services/svc_zone.h"
 #include "services/svc_sys_obj.h"
@@ -77,12 +79,19 @@ static void objexp_get_shard(int shard_num,
 static int objexp_hint_parse(const DoutPrefixProvider *dpp, CephContext *cct, cls_timeindex_entry &ti_entry,
                              objexp_hint_entry *hint_entry)
 {
-  try {
+  try
+   {
     auto iter = ti_entry.value.cbegin();
     decode(*hint_entry, iter);
-  } catch (buffer::error& err) {
-    ldpp_dout(dpp, 0) << "ERROR: couldn't decode avail_pools" << dendl;
-  }
+    if (!iter.end()) {
+      return -EIO;
+    }
+   }
+  catch (const buffer::error&)
+   {
+    ldpp_dout(dpp, 0) << "ERROR: couldn't decode object expiration hint" << dendl;
+    return -EIO;
+   }
 
   return 0;
 }
@@ -109,8 +118,8 @@ int RGWObjExpStore::objexp_hint_add(const DoutPrefixProvider *dpp,
 
   string shard_name = objexp_hint_get_shardname(objexp_key_shard(obj_key, cct->_conf->rgw_objexp_hints_num_shards));
   rgw_rados_ref obj;
-  int r = rgw_get_rados_ref(dpp, driver->getRados()->get_rados_handle(),
-			    { driver->svc()->zone->get_zone_params().log_pool,
+  int r = rgw_get_rados_ref(dpp, store.get_rados_handle(),
+			    { store.svc.zone->get_zone_params().log_pool,
 			      shard_name },
 			    &obj);
   if (r < 0) {
@@ -135,8 +144,8 @@ int RGWObjExpStore::objexp_hint_list(const DoutPrefixProvider *dpp,
         out_marker, truncated);
 
   rgw_rados_ref obj;
-  int r = rgw_get_rados_ref(dpp, driver->getRados()->get_rados_handle(),
-			    { driver->svc()->zone->get_zone_params().log_pool,
+  int r = rgw_get_rados_ref(dpp, store.get_rados_handle(),
+			    { store.svc.zone->get_zone_params().log_pool,
 			      oid }, &obj);
   if (r < 0) {
     ldpp_dout(dpp, 0) << "ERROR: " << __func__ << "(): failed to open obj=" << obj << " (r=" << r << ")" << dendl;
@@ -186,8 +195,8 @@ int RGWObjExpStore::objexp_hint_trim(const DoutPrefixProvider *dpp,
                                const string& to_marker, optional_yield y)
 {
   rgw_rados_ref ref;
-  auto ret = rgw_get_rados_ref(dpp, driver->getRados()->get_rados_handle(),
-			       {driver->svc()->zone->get_zone_params().log_pool, oid},
+  auto ret = rgw_get_rados_ref(dpp, store.get_rados_handle(),
+			       {store.svc.zone->get_zone_params().log_pool, oid},
 			       &ref);
   if (ret < 0) {
     ldpp_dout(dpp, 0) << "ERROR: " << __func__ << "(): failed to open oid="
@@ -205,26 +214,168 @@ int RGWObjExpStore::objexp_hint_trim(const DoutPrefixProvider *dpp,
 
 int RGWObjectExpirer::garbage_single_object(const DoutPrefixProvider *dpp, objexp_hint_entry& hint)
 {
-  RGWBucketInfo bucket_info;
-  std::unique_ptr<rgw::sal::Bucket> bucket;
-
-  int ret = driver->load_bucket(dpp, rgw_bucket(hint.tenant, hint.bucket_name, hint.bucket_id), &bucket, null_yield);
-  if (-ENOENT == ret) {
-    ldpp_dout(dpp, 15) << "NOTICE: cannot find bucket = " \
-        << hint.bucket_name << ". The object must be already removed" << dendl;
-    return -ERR_PRECONDITION_FAILED;
-  } else if (ret < 0) {
-    ldpp_dout(dpp, 1) << "ERROR: could not init bucket = " \
-        << hint.bucket_name << "due to ret = " << ret << dendl;
-    return ret;
+  RGWBucketInfo bucket;
+  map<string, bufferlist> bucket_attrs;
+  const rgw_bucket identity {hint.tenant, hint.bucket_name, hint.bucket_id};
+  const auto params = RGWBucketCtl::BucketInstance::GetParams().set_attrs(&bucket_attrs);
+  const int loaded = hint.bucket_id.empty()
+    ? store.ctl.bucket->read_bucket_info(identity, &bucket, null_yield, dpp, params)
+    : store.ctl.bucket->read_bucket_instance_info(identity, &bucket, null_yield, dpp, params);
+  if (loaded < 0) {
+    return loaded == -ENOENT ? -ERR_PRECONDITION_FAILED : loaded;
   }
 
   rgw_obj_key key = hint.obj_key;
+  if (key.instance.empty() && bucket.versioned()) {
+    key.instance = "null";
+  }
+  rgw_obj object {bucket.bucket, key};
+  if (key.have_null_instance()) {
+    object.key.instance.clear();
+  }
+  RGWObjectCtx context {nullptr};
+  context.set_atomic(object, true);
+  RGWObjState *state = nullptr;
+  RGWObjManifest *manifest = nullptr;
+  const int observed = store.get_obj_state(
+    dpp, &context, bucket, object, &state, &manifest, false, null_yield);
+  if (observed < 0) {
+    return observed;
+  }
+  if (!state->exists) {
+    return -ERR_PRECONDITION_FAILED;
+  }
+  const auto deadline = state->attrset.find(RGW_ATTR_DELETE_AT);
+  if (deadline == state->attrset.end()) {
+    return -ERR_PRECONDITION_FAILED;
+  }
 
-  std::unique_ptr<rgw::sal::Object> obj = bucket->get_object(key);
-  ret = static_cast<rgw::sal::RadosObject*>(obj.get())->handle_obj_expiry(dpp, null_yield);
+  try
+   {
+    utime_t delete_at;
+    auto input = deadline->second.cbegin();
+    decode(delete_at, input);
+    if (!input.end()) {
+      return -EIO;
+    }
+    if (delete_at.is_zero() || delete_at > ceph_clock_now() ||
+        delete_at.to_real_time() != hint.exp_time) {
+      return -ERR_PRECONDITION_FAILED;
+    }
 
-  return ret;
+    auto restore_type = rgw::restore::RGWRestoreType::None;
+    if (const auto found = state->attrset.find(RGW_ATTR_RESTORE_TYPE);
+        found != state->attrset.end()) {
+      auto input = found->second.cbegin();
+      decode(restore_type, input);
+      if (!input.end() || rgw::restore::rgw_restore_type_dump(restore_type).empty()) {
+        return -EIO;
+      }
+    }
+    if (restore_type != rgw::restore::RGWRestoreType::Temporary) {
+      // Keep the explicit null identity: an empty instance would create a delete marker.
+      RGWRados::Object target {&store, bucket, context, rgw_obj {bucket.bucket, key}};
+      RGWRados::Object::Delete deletion {&target};
+      deletion.params.bucket_owner = bucket.owner;
+      deletion.params.versioning_status = bucket.versioning_status();
+      deletion.params.null_verid = key.have_null_instance();
+      deletion.params.expiration_time = hint.exp_time;
+      ldpp_dout(dpp, 20) << "Object expiration native: delete " << key << dendl;
+      return deletion.delete_obj(null_yield, dpp, true, false, false);
+    }
+
+    if (!manifest || !manifest->is_tier_type_s3()) {
+      return -EIO;
+    }
+    const auto acl = state->attrset.find(RGW_ATTR_ACL);
+    if (acl == state->attrset.end()) {
+      return -EIO;
+    }
+    RGWAccessControlPolicy policy;
+    auto owner_input = acl->second.cbegin();
+    policy.decode_owner(owner_input);
+
+    RGWObjTier tier;
+    manifest->get_tier_config(&tier);
+    const rgw_placement_rule placement {manifest->get_head_placement_rule(), tier.name};
+    RGWObjManifest stub;
+    stub.set_tier_type(manifest->get_tier_type());
+    stub.set_tier_config(tier);
+    stub.set_head(placement, object, 0);
+    stub.set_tail_placement(placement, object.bucket);
+    stub.set_obj_size(0);
+
+    auto attrs = state->attrset;
+    RGWRados::Object target {&store, bucket, context, object};
+    target.set_versioning_disabled(!bucket.versioning_enabled());
+    RGWRados::Object::Write publication {&target};
+    bufferlist empty;
+    publication.meta.modify_tail = true;
+    publication.meta.flags = PUT_OBJ_CREATE;
+    publication.meta.category = RGWObjCategory::CloudTiered;
+    publication.meta.data = &empty;
+    publication.meta.manifest = &stub;
+    publication.meta.set_mtime = state->mtime;
+    publication.meta.owner = policy.get_owner();
+    publication.meta.bucket_owner = bucket.owner;
+    publication.meta.head_version = state->epoch;
+    if (const auto found = attrs.find(RGW_ATTR_RESTORE_VERSIONED_EPOCH); found != attrs.end()) {
+      uint64_t epoch;
+      auto input = found->second.cbegin();
+      decode(epoch, input);
+      if (!input.end()) {
+        return -EIO;
+      }
+      publication.meta.olh_epoch = epoch;
+    }
+
+    string etag;
+    if (const auto found = attrs.find(RGW_ATTR_ETAG); found != attrs.end()) {
+      etag = rgw_bl_str(found->second);
+    }
+    rgw::notify::reservation_t notification {
+      *dpp, store, bucket, bucket_attrs, key, attrs,
+      "rgw restore", bucket.bucket.tenant, "0", null_yield
+    };
+    attrs.erase(RGW_ATTR_RESTORE_STATUS);
+    attrs.erase(RGW_ATTR_RESTORE_TYPE);
+    attrs.erase(RGW_ATTR_RESTORE_TIME);
+    attrs.erase(RGW_ATTR_RESTORE_EXPIRY_DATE);
+    attrs.erase(RGW_ATTR_CLOUDTIER_STORAGE_CLASS);
+    attrs.erase(RGW_ATTR_RESTORE_VERSIONED_EPOCH);
+    attrs.erase(RGW_ATTR_DELETE_AT);
+    bufferlist storage_class;
+    storage_class.append(tier.name);
+    attrs[RGW_ATTR_STORAGE_CLASS] = std::move(storage_class);
+    bufferlist internal_mtime;
+    const auto now = ceph::real_clock::now();
+    encode(now, internal_mtime);
+    attrs[RGW_ATTR_INTERNAL_MTIME] = std::move(internal_mtime);
+
+    ldpp_dout(dpp, 20) << "Object expiration native: temporary Restore " << key << dendl;
+    jspan_context trace {false, false};
+    const req_context rctx {dpp, null_yield, nullptr};
+    const int published = publication.write_meta(0, 0, attrs, rctx, trace, false);
+    if (published < 0) {
+      return published;
+    }
+    const std::array events {rgw::notify::ObjectRestoreExpired};
+    int delivered = rgw::notify::publish_reserve(dpp, events, notification, nullptr);
+    if (delivered >= 0) {
+      delivered = rgw::notify::publish_commit(nullptr, 0, now, etag, key.instance, notification, dpp);
+    }
+    if (delivered < 0) {
+      // Preserve the existing best-effort event policy; durable intent remains separate work.
+      ldpp_dout(dpp, -1) << "Object expiration notification failed: " << key
+                         << ", ret=" << delivered << dendl;
+    }
+    return 0;
+   }
+  catch (const buffer::error&)
+   {
+    ldpp_dout(dpp, 0) << "ERROR: invalid expiration metadata for " << key << dendl;
+    return -EIO;
+   }
 }
 
 void RGWObjectExpirer::garbage_chunk(const DoutPrefixProvider *dpp, 
@@ -241,10 +392,10 @@ void RGWObjectExpirer::garbage_chunk(const DoutPrefixProvider *dpp,
     ldpp_dout(dpp, 15) << "got removal hint for: " << iter->key_ts.sec() \
         << " - " << iter->key_ext << dendl;
 
-    int ret = objexp_hint_parse(dpp, driver->ctx(), *iter, &hint);
+    int ret = objexp_hint_parse(dpp, store.ctx(), *iter, &hint);
     if (ret < 0) {
       ldpp_dout(dpp, 1) << "cannot parse removal hint for " << hint.obj_key << dendl;
-      continue;
+      return;
     }
 
     /* PRECOND_FAILED simply means that our hint is not valid.
@@ -252,17 +403,18 @@ void RGWObjectExpirer::garbage_chunk(const DoutPrefixProvider *dpp,
     ret = garbage_single_object(dpp, hint);
     if (ret == -ERR_PRECONDITION_FAILED) {
       ldpp_dout(dpp, 15) << "not actual hint for object: " << hint.obj_key << dendl;
-    } else if (ret < 0) {
-      ldpp_dout(dpp, 1) << "cannot remove expired object: " << hint.obj_key << dendl;
     }
-
-    need_trim = true;
+    if (ret < 0 && ret != -ERR_PRECONDITION_FAILED) {
+      ldpp_dout(dpp, 1) << "cannot remove expired object: " << hint.obj_key << dendl;
+      need_trim = false;
+      return;
+    }
   }
 
-  return;
+  need_trim = !entries.empty();
 }
 
-void RGWObjectExpirer::trim_chunk(const DoutPrefixProvider *dpp, 
+int RGWObjectExpirer::trim_chunk(const DoutPrefixProvider *dpp,
                                   const string& shard,
                                   const utime_t& from,
                                   const utime_t& to,
@@ -281,7 +433,7 @@ void RGWObjectExpirer::trim_chunk(const DoutPrefixProvider *dpp,
     ldpp_dout(dpp, 0) << "ERROR during trim: " << ret << dendl;
   }
 
-  return;
+  return ret;
 }
 
 bool RGWObjectExpirer::process_single_shard(const DoutPrefixProvider *dpp, 
@@ -294,10 +446,13 @@ bool RGWObjectExpirer::process_single_shard(const DoutPrefixProvider *dpp,
   bool truncated = false;
   bool done = true;
 
-  CephContext *cct = driver->ctx();
+  CephContext *cct = store.ctx();
   int num_entries = cct->_conf->rgw_objexp_chunk_size;
 
   int max_secs = cct->_conf->rgw_objexp_gc_interval;
+  if (max_secs <= 0 || num_entries <= 0) {
+    return false;
+  }
   utime_t end = ceph_clock_now();
   end += max_secs;
 
@@ -306,8 +461,8 @@ bool RGWObjectExpirer::process_single_shard(const DoutPrefixProvider *dpp,
   utime_t time(max_secs, 0);
   l.set_duration(time);
 
-  int ret = l.lock_exclusive(&static_cast<rgw::sal::RadosStore*>(driver)->getRados()->objexp_pool_ctx, shard);
-  if (ret == -EBUSY) { /* already locked by another processor */
+  int ret = l.lock_exclusive(&store.objexp_pool_ctx, shard);
+  if (ret < 0) {
     ldpp_dout(dpp, 5) << __func__ << "(): failed to acquire lock on " << shard << dendl;
     return false;
   }
@@ -323,14 +478,20 @@ bool RGWObjectExpirer::process_single_shard(const DoutPrefixProvider *dpp,
     if (ret < 0) {
       ldpp_dout(dpp, 10) << "cannot get removal hints from shard: " << shard
                      << dendl;
-      continue;
+      done = false;
+      break;
     }
 
     bool need_trim;
     garbage_chunk(dpp, entries, need_trim);
 
-    if (need_trim) {
-      trim_chunk(dpp, shard, last_run, round_start, marker, out_marker, y);
+    if (!entries.empty() && !need_trim) {
+      done = false;
+      break;
+    }
+    if (need_trim && trim_chunk(dpp, shard, last_run, round_start, marker, out_marker, y) < 0) {
+      done = false;
+      break;
     }
 
     utime_t now = ceph_clock_now();
@@ -342,8 +503,8 @@ bool RGWObjectExpirer::process_single_shard(const DoutPrefixProvider *dpp,
     marker = out_marker;
   } while (truncated);
 
-  l.unlock(&static_cast<rgw::sal::RadosStore*>(driver)->getRados()->objexp_pool_ctx, shard);
-  return done;
+  const int unlocked = l.unlock(&store.objexp_pool_ctx, shard);
+  return done && unlocked >= 0;
 }
 
 /* Returns true if all shards have been processed successfully. */
@@ -351,7 +512,7 @@ bool RGWObjectExpirer::inspect_all_shards(const DoutPrefixProvider *dpp,
                                           const utime_t& last_run,
                                           const utime_t& round_start, optional_yield y)
 {
-  CephContext * const cct = driver->ctx();
+  CephContext * const cct = store.ctx();
   int num_shards = cct->_conf->rgw_objexp_hints_num_shards;
   bool all_done = true;
 
@@ -376,7 +537,7 @@ bool RGWObjectExpirer::going_down()
 
 void RGWObjectExpirer::start_processor()
 {
-  worker = new OEWorker(driver->ctx(), this);
+  worker = new OEWorker(store.ctx(), this);
   worker->create("rgw_obj_expirer");
 }
 

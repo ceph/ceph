@@ -104,6 +104,14 @@ std::string_view to_string(RGWModifyOp op)
     case CLS_RGW_OP_UNLINK_INSTANCE: return "unlink_instance";
     case CLS_RGW_OP_SYNCSTOP: return "syncstop";
     case CLS_RGW_OP_RESYNC: return "resync";
+    case CLS_RGW_OP_OBSERVE: return "observe";
+    case CLS_RGW_OP_CREATE: return "create";
+    case CLS_RGW_OP_CANCEL_CREATE: return "cancel_create";
+    case CLS_RGW_OP_RETIRE: return "retire";
+    case CLS_RGW_OP_CANCEL_RETIRE: return "cancel_retire";
+    case CLS_RGW_OP_PUBLISH_FENCED: return "publish_fenced";
+    case CLS_RGW_OP_INITIALIZE: return "initialize";
+    case CLS_RGW_OP_CANCEL_INITIALIZE: return "cancel_initialize";
     default:
     case CLS_RGW_OP_UNKNOWN: return "unknown";
   }
@@ -127,6 +135,22 @@ RGWModifyOp parse_modify_op(std::string_view name)
     return CLS_RGW_OP_SYNCSTOP;
   } else if (name == "resync") {
     return CLS_RGW_OP_RESYNC;
+  } else if (name == "observe") {
+    return CLS_RGW_OP_OBSERVE;
+  } else if (name == "create") {
+    return CLS_RGW_OP_CREATE;
+  } else if (name == "cancel_create") {
+    return CLS_RGW_OP_CANCEL_CREATE;
+  } else if (name == "retire") {
+    return CLS_RGW_OP_RETIRE;
+  } else if (name == "cancel_retire") {
+    return CLS_RGW_OP_CANCEL_RETIRE;
+  } else if (name == "initialize") {
+    return CLS_RGW_OP_INITIALIZE;
+  } else if (name == "cancel_initialize") {
+    return CLS_RGW_OP_CANCEL_INITIALIZE;
+  } else if (name == "publish_fenced") {
+    return CLS_RGW_OP_PUBLISH_FENCED;
   } else {
     return CLS_RGW_OP_UNKNOWN;
   }
@@ -292,6 +316,26 @@ void rgw_bucket_dir_entry::dump(Formatter *f) const
   encode_json("flags", (int)flags , f);
   encode_json("pending_map", pending_map, f);
   encode_json("versioned_epoch", versioned_epoch , f);
+  if (multipart_source_namespace) {
+    f->dump_string("multipart_source_namespace", *multipart_source_namespace);
+  }
+  if (multipart) {
+    f->open_object_section("multipart");
+    const auto& creation = multipart->creation;
+    f->dump_unsigned("initiated_ns", creation.initiated.time_since_epoch().count());
+    f->dump_unsigned("observed_ns", creation.observed.time_since_epoch().count());
+    f->dump_unsigned("origin", static_cast<uint8_t>(creation.origin));
+    if (creation.actor) {
+      f->open_object_section("actor");
+      encode_json("id", creation.actor->id, f);
+      encode_json("display_name", creation.actor->display_name, f);
+      f->close_section();
+    }
+    encode_json("storage_class", multipart->storage_class, f);
+    f->dump_unsigned("checksum_type", static_cast<uint16_t>(multipart->checksum_type));
+    f->dump_unsigned("checksum_flags", multipart->checksum_flags);
+    f->close_section();
+  }
 }
 
 void rgw_bucket_dir_entry::decode_json(JSONObj *obj) {
@@ -307,6 +351,39 @@ void rgw_bucket_dir_entry::decode_json(JSONObj *obj) {
   flags = (uint16_t)val;
   JSONDecoder::decode_json("pending_map", pending_map, obj);
   JSONDecoder::decode_json("versioned_epoch", versioned_epoch, obj);
+  multipart_source_namespace.reset();
+  if (obj->find_obj("multipart_source_namespace")) {
+    multipart_source_namespace.emplace();
+    JSONDecoder::decode_json("multipart_source_namespace", *multipart_source_namespace, obj, true);
+  }
+  multipart.reset();
+  if (auto *stored = obj->find_obj("multipart")) {
+    ::rgw::multipart::listing_descriptor descriptor;
+    uint64_t initiated_ns, observed_ns;
+    unsigned origin, algorithm, checksum_flags;
+    JSONDecoder::decode_json("initiated_ns", initiated_ns, stored, true);
+    JSONDecoder::decode_json("observed_ns", observed_ns, stored, true);
+    JSONDecoder::decode_json("origin", origin, stored, true);
+    JSONDecoder::decode_json("storage_class", descriptor.storage_class, stored, true);
+    JSONDecoder::decode_json("checksum_type", algorithm, stored, true);
+    JSONDecoder::decode_json("checksum_flags", checksum_flags, stored, true);
+    if (static_cast<uint8_t>(::rgw::multipart::creation_origin::metadata_observation) < origin ||
+        static_cast<uint16_t>(::rgw::cksum::Type::COUNT) <= algorithm ||
+        UINT16_MAX < checksum_flags) {
+      throw JSONDecoder::err("invalid multipart listing descriptor");
+    }
+    descriptor.creation.initiated = ceph::real_time {ceph::real_clock::duration {initiated_ns}};
+    descriptor.creation.observed = ceph::real_time {ceph::real_clock::duration {observed_ns}};
+    descriptor.creation.origin = static_cast<::rgw::multipart::creation_origin>(origin);
+    descriptor.checksum_type = static_cast<::rgw::cksum::Type>(algorithm);
+    descriptor.checksum_flags = checksum_flags;
+    if (auto *actor = stored->find_obj("actor")) {
+      descriptor.creation.actor.emplace();
+      JSONDecoder::decode_json("id", descriptor.creation.actor->id, actor, true);
+      JSONDecoder::decode_json("display_name", descriptor.creation.actor->display_name, actor, true);
+    }
+    multipart = std::move(descriptor);
+  }
 }
 
 static void dump_bi_entry(bufferlist bl, BIIndexType index_type, Formatter *formatter)

@@ -3,7 +3,7 @@
 
 #include <errno.h>
 
-#include "cls/timeindex/cls_timeindex_ops.h"
+#include "cls/timeindex/cls_timeindex_protocol.h"
 #include "cls/timeindex/cls_timeindex_client.h"
 #include "include/compat.h"
 
@@ -13,11 +13,8 @@ void cls_timeindex_add(
   librados::ObjectWriteOperation& op,
   const std::list<cls_timeindex_entry>& entries)
 {
-  librados::bufferlist in;
-  cls_timeindex_add_op call;
-  call.entries = entries;
-
-  encode(call, in);
+  ::ceph::buffer::list in;
+  ::cls::timeindex::encode_add(entries, in);
   op.exec(method::add, in);
 }
 
@@ -25,11 +22,8 @@ void cls_timeindex_add(
   librados::ObjectWriteOperation& op,
   const cls_timeindex_entry& entry)
 {
-  librados::bufferlist in;
-  cls_timeindex_add_op call;
-  call.entries.push_back(entry);
-
-  encode(call, in);
+  ::ceph::buffer::list in;
+  ::cls::timeindex::encode_add(entry, in);
   op.exec(method::add, in);
 }
 
@@ -37,7 +31,7 @@ void cls_timeindex_add_prepare_entry(
   cls_timeindex_entry& entry,
   const utime_t& key_timestamp,
   const std::string& key_ext,
-  const librados::bufferlist& bl)
+  const ::ceph::buffer::list& bl)
 {
   entry.key_ts = key_timestamp;
   entry.key_ext = key_ext;
@@ -48,11 +42,27 @@ void cls_timeindex_add(
   librados::ObjectWriteOperation& op,
   const utime_t& key_timestamp,
   const std::string& key_ext,
-  const librados::bufferlist& bl)
+  const ::ceph::buffer::list& bl)
 {
-  cls_timeindex_entry entry;
-  cls_timeindex_add_prepare_entry(entry, key_timestamp, key_ext, bl);
-  cls_timeindex_add(op, entry);
+  ::ceph::buffer::list in;
+  ::cls::timeindex::encode_add(key_timestamp, key_ext, bl, in);
+  op.exec(method::add, in);
+}
+
+// Keep the originally exported mutable forms as forwarding compatibility symbols.
+void cls_timeindex_add(librados::ObjectWriteOperation& op,
+                      std::list<cls_timeindex_entry>& entries) {
+  cls_timeindex_add(op, std::as_const(entries));
+}
+
+void cls_timeindex_add(librados::ObjectWriteOperation& op, cls_timeindex_entry& entry) {
+  cls_timeindex_add(op, std::as_const(entry));
+}
+
+void cls_timeindex_add_prepare_entry(cls_timeindex_entry& entry,
+                                    const utime_t& timestamp, const std::string& name,
+                                    ::ceph::buffer::list& value) {
+  cls_timeindex_add_prepare_entry(entry, timestamp, name, std::as_const(value));
 }
 
 void cls_timeindex_trim(
@@ -62,7 +72,7 @@ void cls_timeindex_trim(
   const std::string& from_marker,
   const std::string& to_marker)
 {
-  librados::bufferlist in;
+  ::ceph::buffer::list in;
   cls_timeindex_trim_op call;
   call.from_time = from_time;
   call.to_time = to_time;
@@ -108,15 +118,10 @@ void cls_timeindex_list(
   std::string *out_marker,
   bool *truncated)
 {
-  librados::bufferlist in;
   cls_timeindex_list_op call;
   call.from_time = from;
   call.to_time = to;
   call.marker = in_marker;
   call.max_entries = max_entries;
-
-  encode(call, in);
-
-  op.exec(method::list, in,
-          new TimeindexListCtx(&entries, out_marker, truncated));
+  ::cls::timeindex::append_list(op, call, entries, out_marker, truncated);
 }

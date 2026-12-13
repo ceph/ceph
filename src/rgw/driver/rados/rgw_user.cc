@@ -2,6 +2,9 @@
 // vim: ts=8 sw=2 sts=2 expandtab ft=cpp
 
 #include "rgw_user.h"
+#include "salad/attachment/sal/owner_buckets.h"
+
+#include <ranges>
 #include "common/errno.h"
 
 
@@ -1506,7 +1509,9 @@ static void rename_swift_keys(const rgw_user& user,
   }
 }
 
-int RGWUser::execute_rename(const DoutPrefixProvider *dpp, RGWUserAdminOpState& op_state, std::string *err_msg, optional_yield y)
+int RGWUser::execute_rename(const DoutPrefixProvider *dpp,
+                           const rgw::salad::owner_bucket_reader& owner_buckets,
+                           RGWUserAdminOpState& op_state, std::string *err_msg, optional_yield y)
 {
   int ret;
   bool populated = op_state.is_populated();
@@ -1554,21 +1559,19 @@ int RGWUser::execute_rename(const DoutPrefixProvider *dpp, RGWUserAdminOpState& 
   //unlink and link buckets to new user
   size_t max_entries = dpp->get_cct()->_conf->rgw_list_buckets_max_chunk;
 
-  rgw::sal::BucketList listing;
-  do {
-    ret = driver->list_buckets(dpp, old_user->get_id(), old_user->get_tenant(),
-                               listing.next_marker, "", max_entries, false,
-                               listing, y);
-    if (ret < 0) {
+  for (auto page : rgw::salad::owner_bucket_pages(owner_buckets, *driver, dpp, y,
+      old_user->get_id(), old_user->get_tenant(), max_entries,
+      rgw::salad::owner_bucket_details::cached)) {
+    if (!page) {
       set_err_msg(err_msg, "unable to list user buckets");
-      return ret;
+      return page.error();
     }
 
-    for (const auto& ent : listing.buckets) {
+    for (const auto& ent : *page) {
       std::unique_ptr<rgw::sal::Bucket> bucket;
       ret = driver->load_bucket(dpp, ent.bucket, &bucket, y);
       if (ret < 0) {
-        set_err_msg(err_msg, "failed to fetch bucket info for bucket=" + bucket->get_name());
+        set_err_msg(err_msg, "failed to fetch bucket info for bucket=" + ent.bucket.name);
         return ret;
       }
 
@@ -1588,7 +1591,7 @@ int RGWUser::execute_rename(const DoutPrefixProvider *dpp, RGWUserAdminOpState& 
       }
     }
 
-  } while (!listing.next_marker.empty());
+  }
 
   // update the 'stub user' with all of the other fields and rewrite all of the
   // associated index objects
@@ -1660,31 +1663,30 @@ static int adopt_user_bucket(const DoutPrefixProvider* dpp,
 }
 
 static int adopt_user_buckets(const DoutPrefixProvider* dpp, optional_yield y,
-                              rgw::sal::Driver* driver, const rgw_user& user,
+                              rgw::sal::Driver* driver,
+                              const rgw::salad::owner_bucket_reader& owner_buckets,
+                              const rgw_user& user,
                               const rgw_account_id& account_id,
                               const std::string& account_name) {
   const size_t max_chunk = dpp->get_cct()->_conf->rgw_list_buckets_max_chunk;
-  constexpr bool need_stats = false;
 
   ldpp_dout(dpp, 1) << "adopting all buckets owned by " << user
       << " into account " << account_id << dendl;
 
-  rgw::sal::BucketList listing;
-  do {
-    int r = driver->list_buckets(dpp, user, user.tenant, listing.next_marker,
-                                 "", max_chunk, need_stats, listing, y);
-    if (r < 0) {
-      return r;
+  for (auto page : rgw::salad::owner_bucket_pages(owner_buckets, *driver, dpp, y,
+      user, user.tenant, max_chunk, rgw::salad::owner_bucket_details::cached)) {
+    if (!page) {
+      return page.error();
     }
 
-    for (const auto& ent : listing.buckets) {
-      r = adopt_user_bucket(dpp, y, driver, ent.bucket, account_id,
+    for (const auto& ent : *page) {
+      const int r = adopt_user_bucket(dpp, y, driver, ent.bucket, account_id,
                             account_name);
       if (r < 0 && r != -ENOENT) {
         return r;
       }
     }
-  } while (!listing.next_marker.empty());
+  }
 
   return 0;
 }
@@ -1865,7 +1867,8 @@ int RGWUser::add(const DoutPrefixProvider *dpp, RGWUserAdminOpState& op_state, o
   return 0;
 }
 
-int RGWUser::rename(RGWUserAdminOpState& op_state, optional_yield y, const DoutPrefixProvider *dpp, std::string *err_msg)
+int RGWUser::rename(RGWUserAdminOpState& op_state, optional_yield y, const DoutPrefixProvider *dpp,
+                    const rgw::salad::owner_bucket_reader& owner_buckets, std::string *err_msg)
 {
   std::string subprocess_msg;
   int ret;
@@ -1876,7 +1879,7 @@ int RGWUser::rename(RGWUserAdminOpState& op_state, optional_yield y, const DoutP
     return ret;
   }
 
-  ret = execute_rename(dpp, op_state, &subprocess_msg, y);
+  ret = execute_rename(dpp, owner_buckets, op_state, &subprocess_msg, y);
   if (ret < 0) {
     set_err_msg(err_msg, "unable to rename user, " + subprocess_msg);
     return ret;
@@ -1885,7 +1888,9 @@ int RGWUser::rename(RGWUserAdminOpState& op_state, optional_yield y, const DoutP
   return 0;
 }
 
-int RGWUser::execute_remove(const DoutPrefixProvider *dpp, RGWUserAdminOpState& op_state, std::string *err_msg, optional_yield y)
+int RGWUser::execute_remove(const DoutPrefixProvider *dpp,
+                           const rgw::salad::owner_bucket_reader& owner_buckets,
+                           RGWUserAdminOpState& op_state, std::string *err_msg, optional_yield y)
 {
   int ret;
 
@@ -1934,22 +1939,20 @@ int RGWUser::execute_remove(const DoutPrefixProvider *dpp, RGWUserAdminOpState& 
     }
   } while (!vector_listing.next_marker.empty());
 
-  rgw::sal::BucketList listing;
-  do {
-    ret = driver->list_buckets(dpp, user->get_id(), user->get_tenant(),
-                               listing.next_marker, string(),
-                               max_buckets, false, listing, y);
-    if (ret < 0) {
+  for (auto page : rgw::salad::owner_bucket_pages(owner_buckets, *driver, dpp, y,
+      user->get_id(), user->get_tenant(), max_buckets,
+      rgw::salad::owner_bucket_details::cached)) {
+    if (!page) {
       set_err_msg(err_msg, "unable to list user buckets");
-      return ret;
+      return page.error();
     }
 
-    if (!listing.buckets.empty() && !purge_data) {
+    if (!page->empty() && !purge_data) {
       set_err_msg(err_msg, "must specify purge data to remove user with buckets");
       return -EEXIST; // change to code that maps to 409: conflict
     }
 
-    for (const auto& ent : listing.buckets) {
+    for (const auto& ent : *page) {
       std::unique_ptr<rgw::sal::Bucket> bucket;
       ret = driver->load_bucket(dpp, ent.bucket, &bucket, y);
       if (ret < 0) {
@@ -1963,7 +1966,7 @@ int RGWUser::execute_remove(const DoutPrefixProvider *dpp, RGWUserAdminOpState& 
         return ret;
       }
     }
-  } while (!listing.next_marker.empty());
+  }
 
   ret = user->remove_user(dpp, y);
   if (ret < 0) {
@@ -1977,7 +1980,9 @@ int RGWUser::execute_remove(const DoutPrefixProvider *dpp, RGWUserAdminOpState& 
   return 0;
 }
 
-int RGWUser::remove(const DoutPrefixProvider *dpp, RGWUserAdminOpState& op_state, optional_yield y, std::string *err_msg)
+int RGWUser::remove(const DoutPrefixProvider *dpp,
+                    const rgw::salad::owner_bucket_reader& owner_buckets,
+                    RGWUserAdminOpState& op_state, optional_yield y, std::string *err_msg)
 {
   std::string subprocess_msg;
   int ret;
@@ -1988,7 +1993,7 @@ int RGWUser::remove(const DoutPrefixProvider *dpp, RGWUserAdminOpState& op_state
     return ret;
   }
 
-  ret = execute_remove(dpp, op_state, &subprocess_msg, y);
+  ret = execute_remove(dpp, owner_buckets, op_state, &subprocess_msg, y);
   if (ret < 0) {
     set_err_msg(err_msg, "unable to remove user, " + subprocess_msg);
     return ret;
@@ -1997,7 +2002,9 @@ int RGWUser::remove(const DoutPrefixProvider *dpp, RGWUserAdminOpState& op_state
   return 0;
 }
 
-int RGWUser::execute_modify(const DoutPrefixProvider *dpp, RGWUserAdminOpState& op_state, std::string *err_msg, optional_yield y)
+int RGWUser::execute_modify(const DoutPrefixProvider *dpp,
+                           const rgw::salad::owner_bucket_reader& owner_buckets,
+                           RGWUserAdminOpState& op_state, std::string *err_msg, optional_yield y)
 {
   bool populated = op_state.is_populated();
   int ret = 0;
@@ -2091,20 +2098,17 @@ int RGWUser::execute_modify(const DoutPrefixProvider *dpp, RGWUserAdminOpState& 
 
     size_t max_buckets = dpp->get_cct()->_conf->rgw_list_buckets_max_chunk;
 
-    rgw::sal::BucketList listing;
-    do {
-      ret = driver->list_buckets(dpp, user->get_id(), user->get_tenant(),
-                                 listing.next_marker, string(),
-                                 max_buckets, false, listing, y);
-      if (ret < 0) {
+    std::vector<rgw_bucket> bucket_names;
+    for (auto page : rgw::salad::owner_bucket_pages(owner_buckets, *driver, dpp, y,
+        user->get_id(), user->get_tenant(), max_buckets,
+        rgw::salad::owner_bucket_details::cached)) {
+      if (!page) {
         set_err_msg(err_msg, "could not get buckets for uid:  " + user_id.to_str());
-        return ret;
+        return page.error();
       }
 
-      std::vector<rgw_bucket> bucket_names;
-      for (auto& ent : listing.buckets) {
-        bucket_names.push_back(std::move(ent.bucket));
-      }
+      bucket_names.assign_range(*page | std::views::as_rvalue
+          | std::views::transform(&RGWBucketEnt::bucket));
 
       ret = driver->set_buckets_enabled(dpp, bucket_names, !suspended, y);
       if (ret < 0) {
@@ -2112,7 +2116,7 @@ int RGWUser::execute_modify(const DoutPrefixProvider *dpp, RGWUserAdminOpState& 
         return ret;
       }
 
-    } while (!listing.next_marker.empty());
+    }
   }
 
   if (op_state.mfa_ids_specified) {
@@ -2158,7 +2162,7 @@ int RGWUser::execute_modify(const DoutPrefixProvider *dpp, RGWUserAdminOpState& 
         return r;
       }
       // change account on user's buckets
-      ret = adopt_user_buckets(dpp, y, driver, user_info.user_id,
+      ret = adopt_user_buckets(dpp, y, driver, owner_buckets, user_info.user_id,
                                user_info.account_id, account_info.name);
       if (ret < 0) {
         set_err_msg(err_msg, "failed to change ownership of user's buckets");
@@ -2210,7 +2214,9 @@ int RGWUser::execute_modify(const DoutPrefixProvider *dpp, RGWUserAdminOpState& 
   return 0;
 }
 
-int RGWUser::modify(const DoutPrefixProvider *dpp, RGWUserAdminOpState& op_state, optional_yield y, std::string *err_msg)
+int RGWUser::modify(const DoutPrefixProvider *dpp,
+                    const rgw::salad::owner_bucket_reader& owner_buckets,
+                    RGWUserAdminOpState& op_state, optional_yield y, std::string *err_msg)
 {
   std::string subprocess_msg;
   int ret;
@@ -2221,7 +2227,7 @@ int RGWUser::modify(const DoutPrefixProvider *dpp, RGWUserAdminOpState& op_state
     return ret;
   }
 
-  ret = execute_modify(dpp, op_state, &subprocess_msg, y);
+  ret = execute_modify(dpp, owner_buckets, op_state, &subprocess_msg, y);
   if (ret < 0) {
     set_err_msg(err_msg, "unable to modify user, " + subprocess_msg);
     return ret;
@@ -2328,7 +2334,9 @@ int RGWUserAdminOp_User::list(const DoutPrefixProvider *dpp, rgw::sal::Driver* d
 }
 
 int RGWUserAdminOp_User::info(const DoutPrefixProvider *dpp,
-			      rgw::sal::Driver* driver, RGWUserAdminOpState& op_state,
+			      rgw::sal::Driver* driver,
+                              const rgw::salad::owner_bucket_reader& owner_buckets,
+                              RGWUserAdminOpState& op_state,
 			      RGWFormatterFlusher& flusher,
                               bool dump_keys,
 			      optional_yield y)
@@ -2360,7 +2368,7 @@ int RGWUserAdminOp_User::info(const DoutPrefixProvider *dpp,
   }
 
   if (op_state.sync_stats) {
-    ret = rgw_sync_all_stats(dpp, y, driver, owner, ruser->get_tenant());
+    ret = rgw_sync_all_stats(dpp, y, driver, owner_buckets, owner, ruser->get_tenant());
     if (ret < 0) {
       return ret;
     }
@@ -2426,6 +2434,7 @@ int RGWUserAdminOp_User::create(const DoutPrefixProvider *dpp,
 
 int RGWUserAdminOp_User::modify(const DoutPrefixProvider *dpp,
 				rgw::sal::Driver* driver,
+                                const rgw::salad::owner_bucket_reader& owner_buckets,
 				RGWUserAdminOpState& op_state,
 				RGWFormatterFlusher& flusher, optional_yield y)
 {
@@ -2436,7 +2445,7 @@ int RGWUserAdminOp_User::modify(const DoutPrefixProvider *dpp,
     return ret;
   Formatter *formatter = flusher.get_formatter();
 
-  ret = user.modify(dpp, op_state, y, NULL);
+  ret = user.modify(dpp, owner_buckets, op_state, y, NULL);
   if (ret < 0) {
     if (ret == -ENOENT)
       ret = -ERR_NO_SUCH_USER;
@@ -2458,7 +2467,9 @@ int RGWUserAdminOp_User::modify(const DoutPrefixProvider *dpp,
 }
 
 int RGWUserAdminOp_User::remove(const DoutPrefixProvider *dpp,
-				rgw::sal::Driver* driver, RGWUserAdminOpState& op_state,
+				rgw::sal::Driver* driver,
+                                const rgw::salad::owner_bucket_reader& owner_buckets,
+                                RGWUserAdminOpState& op_state,
 				RGWFormatterFlusher& flusher, optional_yield y)
 {
   RGWUserInfo info;
@@ -2468,7 +2479,7 @@ int RGWUserAdminOp_User::remove(const DoutPrefixProvider *dpp,
     return ret;
 
 
-  ret = user.remove(dpp, op_state, y, NULL);
+  ret = user.remove(dpp, owner_buckets, op_state, y, NULL);
 
   if (ret == -ENOENT)
     ret = -ERR_NO_SUCH_USER;

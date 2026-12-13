@@ -23,6 +23,91 @@ the `S3 GetObject <https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject
 API can be used to restore the object temporarily.
 
 
+Experimental durable admission
+-------------------------------
+
+Native RADOS deployments can opt in to ``rgw_restore_durable_admission`` (default
+``false``, requires restart). This saves a private request record before changing
+the object's status to Pending. The record retains the selected bucket instance,
+object version, source generation, requested days, originating zone, and complete
+tier policy, remote bucket, and remote object identity. Workers can recover an acknowledged request after a frontend crash,
+or an append that committed despite a lost acknowledgement, without adopting a
+later tier configuration. A replaced source generation cannot inherit the request.
+An error response does not establish whether a queued request was committed.
+
+New records use version 4 in ``restore.intent.v4.<shard>`` in the Restore pool.
+Existing ``restore.<shard>``, ``restore.intent.v2.<shard>``, and
+``restore.intent.v3.<shard>`` records retain their wire formats and processing
+policies. Before enabling admission, quiesce new Restore submissions, upgrade every
+frontend, native head mutator, and Restore worker to support version 4, and drain all three
+older namespaces. This includes gateways that do not themselves submit Restore
+requests, because ordinary replacement and deletion must preserve publication
+proofs, and readers must recognize logically absent proof-only heads. The new
+writer refuses admission while older work remains. Resume submissions after this
+coordinated activation; mixed old and
+new writers are unsupported. Keep ``rgw_restore_max_objs`` unchanged while any
+queue contains work. This protocol cannot reconstruct policy missing from a
+version-1 Pending object that has no queue record.
+
+Disabling new admission preserves recovery of accepted version-2, version-3, and version-4
+requests. Drain every namespace before removing this capability or downgrading.
+Private request records contain cloud credentials; completion candidates can also
+contain endpoint credentials. Maintain service-only access to the Restore pool.
+Credential rotation does not rewrite accepted requests or prepared deliveries.
+
+Version-3 and version-4 workers persist native completion notification payloads and destination
+policy before publishing restored data. They confirm the exact publication before
+sending events. Confirmed delivery survives replacement or deletion of the local
+object and changes to notification configuration. Success requires a synchronous
+endpoint acknowledgement or a persistent notification queue commit acknowledgement;
+it does not require the persistent queue's eventual endpoint delivery. A delivery
+error requeues the request without blocking later entries in the shard. Retries
+preserve event IDs and may deliver duplicates,
+including after an acknowledgement is lost or only some destinations succeed.
+Read-through waiters can use published data while event delivery is pending.
+For version 4, a retained native publication proof also establishes data readiness
+while journal reads or confirmation acknowledgements are unavailable; delivery
+continues retrying independently.
+
+Version 4 writes an attempt-bound publication proof in the same native atomic
+operation as the restored head. Ordinary replacement and deletion retain that
+proof until notification delivery is acknowledged. Recovery can therefore confirm
+publication after replacement or deletion without fetching again or adopting the
+current object's metadata. A retained proof alone does not make a deleted object
+visible. Source admission also checks the frozen physical head version, so a late
+worker cannot admit an older source generation after a completed receipt is removed.
+
+After all destinations acknowledge, version-4 workers clear candidate payloads,
+remove the exact head proof with a version check, and remove the receipt. A bounded
+background scan retries interrupted cleanup and reclaims stale unpublished
+candidates. Live-head cleanup uses the native attribute/index mutation path to
+advance the metadata-source witness and preserves the object's modification time.
+It waits while a newer Restore attempt owns Pending status. Version-3
+receipts remain retained indefinitely: an unconfirmed older candidate whose head
+was replaced or deleted remains ambiguous and cannot safely be upgraded or
+discarded. Resolve and drain older work before activating the new protocol.
+
+
+Experimental multipart layout preservation
+-----------------------------------------
+
+Native RADOS deployments can enable ``rgw_preserve_multipart_layout`` (default
+``false``, requires restart) to capture original multipart boundaries before cloud
+transition retires the local parts. A separate versioned native object attribute
+records each actual part number, logical byte size, and optional native checksum.
+Restore retains that record while rebuilding the physical data layout. Part GET,
+HEAD, and ObjectParts enumeration use the saved logical boundaries, independently
+of the cloud service's upload chunks or the restored RADOS stripe sizes.
+
+Upgrade every frontend and reader before enabling capture. Captured records remain
+readable when capture is disabled; do not downgrade readers while these records
+exist. The initial implementation supports plain multipart objects. Encrypted or
+compressed multipart transition fails before retiring the local source when capture
+is enabled. Objects already transitioned without a record cannot recover their
+original boundaries from their multipart ETag. This setting is independent of
+durable Restore admission.
+
+
 Cloud Storage Class Tier Configuration
 --------------------------------------
 
