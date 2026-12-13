@@ -1183,6 +1183,38 @@ def test_topic_with_secret():
 
 
 @pytest.mark.basic_test
+def test_topic_credential_pair():
+    """ test that topic user-name and password must be provided together """
+    conn = connection()
+    zonegroup = get_config_zonegroup()
+    topic_name = gen_bucket_name() + TOPIC_SUFFIX
+    host = '127.0.0.1:9092'
+
+    def assert_invalid(func, *args):
+        with pytest.raises(ClientError) as e:
+            func(*args)
+        assert e.value.response['Error']['Code'] == 'InvalidArgument'
+
+    try:
+        for endpoint_args in [
+                'push-endpoint=kafka://'+host+'&user-name=alice',
+                'push-endpoint=kafka://'+host+'&password=alice-secret',
+                'push-endpoint=kafka://alice@'+host,
+                'push-endpoint=kafka://alice:alice-secret@'+host+'&password=']:
+            topic_conf = PSTopicS3(conn, topic_name, zonegroup, endpoint_args=endpoint_args)
+            assert_invalid(topic_conf.set_config)
+
+        # a url with only a user is rejected when set on an existing topic
+        topic_conf = PSTopicS3(conn, topic_name, zonegroup,
+                               endpoint_args='push-endpoint=kafka://'+host)
+        topic_conf.set_config()
+        assert_invalid(topic_conf.set_attributes, 'push-endpoint', 'kafka://alice@'+host)
+    finally:
+        if topic_conf.topic_arn:
+            topic_conf.del_config()
+
+
+@pytest.mark.basic_test
 def test_notification_configuration():
     """ test notification set/get/deleter """
     notification_configuration(False)
