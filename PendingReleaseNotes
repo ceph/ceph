@@ -10,6 +10,8 @@
   already were.
 * ceph-volume: ``ceph-volume activate`` exits with an error when nothing is
   activated and the OSD has no usable ``block`` link.
+* ceph-volume: ``raw prepare --dmcrypt`` rejects a ``CEPH_VOLUME_DMCRYPT_SECRET``
+  that is not valid UTF-8. Invalid bytes used to be dropped from the key.
 
 * CephFS: The new ``client_reconnect_stale_interval`` option sets how often a
   client with ``client_reconnect_stale`` may reconnect by itself after being

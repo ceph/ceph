@@ -83,6 +83,16 @@ class TestPrepare(object):
         stdout, stderr = capsys.readouterr()
         assert '--no-mon-dmcrypt-key requires --dmcrypt' in stderr
 
+    @patch.dict('os.environ', {'CEPH_VOLUME_DMCRYPT_SECRET': 'ab\udcffcd'})
+    @patch('ceph_volume.util.arg_validators.set_dmcrypt_no_workqueue', Mock())
+    @patch('ceph_volume.util.arg_validators.ValidRawDevice.__call__', Mock(return_value='/dev/foo'))
+    @patch('ceph_volume.objectstore.raw.Raw.safe_prepare')
+    def test_prepare_rejects_secret_that_is_not_utf8(self, m_prepare, m_create_key, capsys):
+        with pytest.raises(SystemExit):
+            raw.prepare.Prepare(argv=['--data', '/dev/foo', '--dmcrypt']).main()
+        m_prepare.assert_not_called()
+        assert 'must be valid UTF-8' in capsys.readouterr().err
+
     @patch.dict('os.environ', {'CEPH_VOLUME_DMCRYPT_SECRET': 'dmcrypt-key'})
     @patch('ceph_volume.util.arg_validators.set_dmcrypt_no_workqueue', Mock())
     @patch('ceph_volume.util.arg_validators.ValidRawDevice.__call__', Mock(return_value='/dev/foo'))

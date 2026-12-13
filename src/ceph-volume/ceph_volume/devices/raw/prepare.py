@@ -66,6 +66,12 @@ class Prepare(object):
                                'this variable to provide a dmcrypt secret or use --with-tpm ' \
                                'in order to enroll a tpm2 token.')
                 raise SystemExit(1)
+            if not self.args.with_tpm:
+                try:
+                    os.getenv('CEPH_VOLUME_DMCRYPT_SECRET', '').encode('utf-8')
+                except UnicodeEncodeError:
+                    terminal.error('CEPH_VOLUME_DMCRYPT_SECRET must be valid UTF-8')
+                    raise SystemExit(1)
 
         self.objectstore = objectstore.mapping['RAW'][self.args.objectstore](args=self.args)
         self.objectstore.safe_prepare(self.args)
