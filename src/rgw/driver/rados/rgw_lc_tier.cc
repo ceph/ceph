@@ -36,12 +36,12 @@ int retry_on_transient_error(optional_yield y, const DoutPrefixProvider *dpp,
                   CephContext *cct, const char *op_name,
                   std::function<int()> op)
 {
-  const int max_attempts = cct->_conf.get_val<int64_t>("rgw_cloud_tier_retry_limit");
+  const int64_t max_attempts = cct->_conf.get_val<int64_t>("rgw_cloud_tier_retry_limit");
   const int64_t initial_ms = cct->_conf.get_val<int64_t>("rgw_cloud_tier_retry_delay_ms");
   const int64_t max_ms = cct->_conf.get_val<int64_t>("rgw_cloud_tier_retry_max_ms");
 
   int ret = 0;
-  for (int i = 0; i < max_attempts; i++) {
+  for (int64_t i = 0; i < max_attempts; i++) {
     ret = op();
     // 503 -> -EBUSY and 500 -> -ERR_INTERNAL_ERROR are transient on S3 backends
     if (ret != -EBUSY && ret != -ERR_INTERNAL_ERROR) return ret;
@@ -51,7 +51,7 @@ int retry_on_transient_error(optional_yield y, const DoutPrefixProvider *dpp,
       return ret;
     }
 
-    int64_t base = std::min(initial_ms << std::min(i, 30), max_ms);
+    int64_t base = std::min(initial_ms << std::min<int64_t>(i, 30), max_ms);
     int delay_ms = base - ceph::util::generate_random_number<int>(0, base / 10);
 
     ldpp_dout(dpp, 1) << op_name << ": transient error (ret=" << ret << "), attempt "
