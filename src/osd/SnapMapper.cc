@@ -15,6 +15,7 @@
 
 #include "SnapMapper.h"
 
+#include <algorithm>
 #include <fmt/ranges.h>
 
 #include "common/ceph_context.h"
@@ -550,19 +551,87 @@ void SnapMapper::set_snaps(
   backend.set_keys(to_set, t);
 }
 
+std::set<std::string> SnapMapper::make_object_prefixes(
+  uint32_t bits,
+  uint32_t match,
+  int64_t pool,
+  shard_id_t shard)
+{
+  const auto shard_prefix = make_shard_prefix(shard);
+  std::set<std::string> prefixes;
+  for (const auto& hash_prefix : hobject_t::get_prefixes(bits, match, pool)) {
+    prefixes.insert(shard_prefix + hash_prefix);
+  }
+  return prefixes;
+}
+
+/*
+ * Does this snap mapper key belong to an object of a specific PG? The
+ * PG is identified by the key prefixes of its objects (see
+ * make_object_prefixes()). The answer is based on the text of the key
+ * alone: the value is not decoded, and is not checked against the key.
+ *
+ * The keys of both mappings end with the same text - the (optional)
+ * shard, followed by the object (hobject_t::to_str()):
+ *
+ *  object -> its snaps:
+ *    "OBJ_" + [shard] + object
+ *    e.g. OBJ_.1_0000000000000014.76543210.14.test%uobject..
+ *
+ *  snap -> object:
+ *    "SNA_" + pool + "_" + snap (16 hex digits) + "_" + [shard] + object
+ *    e.g. SNA_20_0000000000000019_.1_0000000000000014.76543210.14.test%uobject..
+ *
+ * The text of an object starts with its pool (16 hex digits), a dot, and
+ * the object's hash with its nibbles reversed. As the hash is reversed,
+ * all the objects of a PG start with one of a small set of strings: the
+ * PG's prefixes. There are up to 8 of them, as split bits that do not end
+ * on a nibble boundary require multiple hex prefixes.
+ *
+ * For example: the hash of the object above is 0x01234567. With 5 split
+ * bits, its low bits are 0x07. Thus, the key is under the prefixes of the
+ * PG with seed 0x07, and is not under those of the PG with seed 0x17
+ * (which is the child of PG 0x07, when splitting from 4 to 5 bits).
+ *
+ * Keys that are of neither mapping (e.g. the "PSN_" purged snaps
+ * records), and malformed keys, are under no prefix.
+ */
+bool SnapMapper::is_key_under_prefixes(
+  std::string_view key,
+  const std::set<std::string>& prefixes)
+{
+  // step 1: skip the fixed part of the key. What is left is the
+  // (optional) shard and the object.
+  if (key.starts_with(OBJECT_PREFIX)) {
+    key.remove_prefix(OBJECT_PREFIX.size());
+  } else if (key.starts_with(MAPPING_PREFIX)) {
+    // skip the pool (a decimal number of any length, up to the next '_'),
+    // then the snap (always 16 hex digits) and the '_' that follows it
+    constexpr std::size_t snap_part_len = 16 + 1;
+    const auto pool_end = key.find('_', MAPPING_PREFIX.size());
+    if (pool_end == std::string_view::npos ||
+        key.size() < pool_end + 1 + snap_part_len ||
+        key[pool_end + snap_part_len] != '_') {
+      // too short, or the separator is not where it should be
+      return false;
+    }
+    key.remove_prefix(pool_end + 1 + snap_part_len);
+  } else {
+    return false;
+  }
+
+  // step 2: is what is left under one of the prefixes?
+  return std::ranges::any_of(prefixes, [key](const auto& prefix) {
+    return key.starts_with(prefix);
+  });
+}
+
 void SnapMapper::update_bits(
   uint32_t new_bits)  ///< [in] new split bits
 {
     dout(20) << *this << __func__ << " new_bits: " << new_bits << dendl;
     mask_bits = new_bits;
-    std::set<std::string> _prefixes = hobject_t::get_prefixes(
-      mask_bits,
-      match,
-      pool);
-    prefixes.clear();
-    for (auto i = _prefixes.begin(); i != _prefixes.end(); ++i) {
-      prefixes.insert(shard_prefix + *i);
-    }
+    prefixes = make_object_prefixes(mask_bits, match, pool, shard);
     dout(20) << *this <<__func__ << " prefix updated" << dendl;
 
     reset_prefix_itr(CEPH_NOSNAP, "update_bits");
