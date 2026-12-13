@@ -269,6 +269,7 @@ def test_only_the_elected_daemon_posts():
     first.name.return_value = 'rgw-gap-list.host1.abc'
     gap_list = _prepare(svc).final_config['gap_list']
     assert gap_list['pushgateway_url'] == 'https://192.168.100.101:9091'
+    assert gap_list['service_name'] == 'rgw-gap-list'
     assert gap_list['client_cert'] == 'CERT'
     assert 'metrics_poster:rgw-gap-list.host1.abc' in svc._get_service_dependencies(
         mgr, _spec())

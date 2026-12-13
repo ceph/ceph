@@ -71,6 +71,7 @@ class RgwGapListService(CephService):
         gap_list_config['pool'] = data_pool
         gap_list_config['sync_pool'] = sync_pool
         gap_list_config['namespace'] = ns
+        gap_list_config['service_name'] = spec.service_name()
         gap_list_config['inflight'] = spec.inflight or D.DEFAULT_INFLIGHT
         if spec.bucket_list:
             gap_list_config['bucket_list'] = spec.bucket_list

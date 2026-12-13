@@ -1493,16 +1493,34 @@ def _deploy_gap_list_timer(
     # flags and reads its identity from CEPH_ARGS instead.
     ceph_args = f'-n {shlex.quote(client_name)} -k {shlex.quote(keyring_path)}'
 
-    # Empty URL: scan only. sync_pool keeps two services from sharing a group.
+    # The group names the service, namespace, data pool, and sync pool.
+    # Two scanners that share a sync pool then keep separate groups.
     from urllib.parse import quote
     pushgateway_url = str(gap_list.get('pushgateway_url') or '').rstrip('/')
-    pushgateway_endpoint = ''
-    pushgateway_args = ''
-    if pushgateway_url:
-        pushgateway_endpoint = (
-            f'{pushgateway_url}/metrics/job/rgw-gap-list/sync_pool/'
-            f'{quote(sync_pool, safe="")}'
+    service_name = str(gap_list.get('service_name') or ident.daemon_type)
+    group_namespace = str(gap_list.get('namespace') or 'rgw-gap-list')
+
+    def _group_endpoint(url: str) -> str:
+        if not url:
+            return ''
+        def q(value: str) -> str:
+            return quote(value, safe='')
+        return (
+            f'{url}/metrics/job/rgw-gap-list'
+            f'/service/{q(service_name)}'
+            f'/namespace/{q(group_namespace)}'
+            f'/pool/{q(str(pool))}'
+            f'/sync_pool/{q(str(sync_pool))}'
         )
+
+    pushgateway_endpoint = _group_endpoint(pushgateway_url)
+    pushgateway_args = ''
+    # Reading every result object can outlast a short fixed limit. Take
+    # a slice of the scan budget, and give systemd time for that read.
+    export_timeout = max(300, timeout // 10)
+    export_kill_after = 30
+    if pushgateway_url:
+        host_deadline += export_timeout + export_kill_after + 15
         root_cert = gap_list.get('root_cert', '')
         client_cert = gap_list.get('client_cert', '')
         client_key = gap_list.get('client_key', '')
@@ -1533,6 +1551,8 @@ def _deploy_gap_list_timer(
         opts=opts,
         timeout=timeout,
         kill_after=kill_after,
+        export_timeout=export_timeout,
+        export_kill_after=export_kill_after,
         pushgateway_endpoint=pushgateway_endpoint,
         pushgateway_args=pushgateway_args,
     )

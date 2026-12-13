@@ -4449,10 +4449,12 @@ class TestGapListTimer:
         assert 'metrics/job' not in script
 
     def test_promexport_posts_with_tls_material(self, tmp_path):
-        script, _ = self._deploy(
+        script, timer = self._deploy(
             tmp_path,
             {
                 'pushgateway_url': 'https://push.example:9091/',
+                'service_name': 'rgw-gap-list.zone1',
+                'namespace': 'ns-a',
                 'root_cert': 'CA',
                 'client_cert': 'CERT',
                 'client_key': 'KEY',
@@ -4461,10 +4463,15 @@ class TestGapListTimer:
         assert '--promexport' in script
         assert '-X PUT' in script
         assert '--max-time 15' in script
+        assert 'timeout --kill-after=30s 8640s' in script
         assert (
-            'https://push.example:9091/metrics/job/rgw-gap-list/sync_pool/index'
+            'https://push.example:9091/metrics/job/rgw-gap-list'
+            '/service/rgw-gap-list.zone1/namespace/ns-a'
+            '/pool/data/sync_pool/index'
             in script
         )
+        # 86400 scan + 300 grace + 60 slack + 8640 export + 30 + 15 curl
+        assert timer.call_args.kwargs['timeout_sec'] == 95445
         cdata = '/var/lib/ceph/rgw-gap-list/ceph-host.abc'
         assert f'--cacert {cdata}/gap-list-push-ca.pem' in script
         data = tmp_path / 'fsid' / 'rgw-gap-list.host.abc'
