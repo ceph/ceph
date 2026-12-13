@@ -103,7 +103,8 @@ public:
                         const std::vector<std::string> &, std::vector<Field> &);
   bool filter_func(const std::string &);
   bool filter_cu(const std::string &);
-  bool translate_expr(Dwarf_Attribute *, Dwarf_Op *, Dwarf_Addr, VarLocation &);
+  bool translate_expr(Dwarf_Attribute *, const Dwarf_Op *, size_t, Dwarf_Addr,
+                      VarLocation &);
   Dwfl *create_dwfl(const char *);
   Dwarf_Die * dwarf_attr_die(Dwarf_Die*, unsigned int, Dwarf_Die*);
 
