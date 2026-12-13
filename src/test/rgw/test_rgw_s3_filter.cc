@@ -38,3 +38,32 @@ TEST(TestS3KeyFilter, LongRegex)
   // a stored rule over the limit is still matched
   EXPECT_TRUE(match(filter, filter.regex_rule));
 }
+
+TEST(TestS3KeyFilter, ExpensiveRegex)
+{
+  rgw_s3_key_filter filter;
+  filter.regex_rule = "(a+)+b";
+  EXPECT_TRUE(filter.has_valid_regex());
+  EXPECT_TRUE(match(filter, "aab"));
+  // a rule that takes too long to match matches nothing
+  EXPECT_FALSE(match(filter, std::string(30, 'a')));
+}
+
+TEST(TestS3KeyFilter, DotNewline)
+{
+  rgw_s3_key_filter filter;
+  filter.regex_rule = "a.b";
+  EXPECT_TRUE(filter.has_valid_regex());
+  EXPECT_TRUE(match(filter, "a/b"));
+  EXPECT_FALSE(match(filter, "a\nb"));
+}
+
+TEST(TestS3KeyFilter, AnchorNewline)
+{
+  rgw_s3_key_filter filter;
+  filter.regex_rule = "foo$\\nbar";
+  EXPECT_TRUE(filter.has_valid_regex());
+  EXPECT_FALSE(match(filter, "foo\nbar"));
+  filter.regex_rule = "^foo\\nbar$";
+  EXPECT_TRUE(match(filter, "foo\nbar"));
+}
