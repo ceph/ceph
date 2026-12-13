@@ -358,6 +358,31 @@ private:
     return prefixes;
   }
 
+  /**
+   * The key prefixes of the objects of a PG (or of a shard of it).
+   * In the keys of both mappings, one of these prefixes follows the
+   * fixed part of the key (see is_key_under_prefixes()).
+   */
+  static std::set<std::string> make_object_prefixes(
+    uint32_t bits,    ///< [in] the split bits of the PG
+    uint32_t match,   ///< [in] the PG's seed
+    int64_t pool,     ///< [in] pool
+    shard_id_t shard  ///< [in] shard
+    );
+
+  /**
+   * Is 'key' a key - of either the object-to-snaps or the snap-to-object
+   * mapping - of an object under one of 'prefixes'?
+   *
+   * Used when a PG that has a snap-mapper object of its own (Crimson) is
+   * split: the keys of the objects that move to the child PG must move
+   * to the child's snap-mapper object.
+   */
+  static bool is_key_under_prefixes(
+    std::string_view key,
+    const std::set<std::string>& prefixes  ///< [in] see make_object_prefixes()
+    );
+
   const std::set<std::string>::iterator get_prefix_itr() {
     return prefix_itr;
   }
