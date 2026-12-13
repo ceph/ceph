@@ -17,6 +17,7 @@
 
 #define BOOST_SPIRIT_THREADSAFE  // uncomment for multithreaded use, requires linking to boost.thread
 
+#include <stdexcept>
 #include <boost/bind/bind.hpp>
 #include <boost/function.hpp>
 #include <boost/version.hpp>
@@ -46,6 +47,14 @@ namespace json_spirit
         }
 
         return true;
+    }
+
+    template< class Char_type >
+    bool is_hex_digit( const Char_type c )
+    {
+        return ( ( c >= '0' ) && ( c <= '9' ) )
+            || ( ( c >= 'a' ) && ( c <= 'f' ) )
+            || ( ( c >= 'A' ) && ( c <= 'F' ) );
     }
 
     template< class Char_type >
@@ -111,22 +120,22 @@ namespace json_spirit
             case '\\': s += '\\'; break;
             case '/':  s += '/';  break;
             case '"':  s += '"';  break;
-            case 'x':  
-            {
-                if( end - begin >= 3 )  //  expecting "xHH..."
-                {
-                    s += hex_str_to_char< Char_type >( begin );  
-                }
-                break;
-            }
             case 'u':  
             {
-                if( end - begin >= 5 )  //  expecting "uHHHH..."
-                {
-                    s += unicode_str_to_utf8< String_type >( begin );
+                // RFC 8259: \u must be followed by exactly four hex digits
+                if( end - begin < 5 ) {
+                    throw std::runtime_error( "invalid unicode escape in JSON string" );
                 }
+                if( !is_hex_digit( *(begin + 1) ) || !is_hex_digit( *(begin + 2) )
+                    || !is_hex_digit( *(begin + 3) ) || !is_hex_digit( *(begin + 4) ) ) {
+                    throw std::runtime_error( "invalid unicode escape in JSON string" );
+                }
+                s += unicode_str_to_utf8< String_type >( begin );
                 break;
             }
+            default:
+                // Reject C-style escapes (\x, octal, \', \a, ...) and unknown escapes.
+                throw std::runtime_error( "invalid escape sequence in JSON string" );
         }
     }
 
@@ -136,6 +145,8 @@ namespace json_spirit
     {
         typedef typename String_type::const_iterator Iter_type;
 
+        // Invalid escapes throw; callers of read_range() catch and fail the parse.
+        // RFC 8259 escapes only (no \x / octal / unknown).
         // Check for empty or single-character strings before processing
         // 1. begin >= end: prevents invalid/reversed iterator ranges
         // 2. end - begin < 2: handles empty strings and single-char strings
