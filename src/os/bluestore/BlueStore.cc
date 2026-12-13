@@ -4131,6 +4131,7 @@ int BlueStore::_open_bluefs(bool create, bool read_only)
   r = bluefs->mount();
   if (r < 0) {
     derr << __func__ << " failed bluefs mount: " << cpp_strerror(r) << dendl;
+    return r;
   }
   ceph_assert_always(bluefs->maybe_verify_layout(bluefs_layout) == 0);
   return r;
@@ -5443,7 +5444,9 @@ int BlueStore::expand_devices(ostream& out)
     // Opening in R/W mode might cause extra space allocation
     // which is effectively a show stopper for volume expansion.
     r = _open_db_and_around(true);
-    ceph_assert(r == 0);
+    if (r < 0) {
+      return r;
+    }
     need_to_close = true;
   }
 
