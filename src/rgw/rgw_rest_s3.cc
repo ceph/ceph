@@ -2620,14 +2620,14 @@ int RGWSetBucketWebsite_ObjStore_S3::get_params(optional_yield y)
   char* buf = data.c_str();
   if (!parser.parse(buf, data.length(), 1)) {
     ldpp_dout(this, 5) << "failed to parse xml: " << buf << dendl;
-    return -EINVAL;
+    return -ERR_MALFORMED_XML;
   }
 
   try {
     RGWXMLDecoder::decode_xml("WebsiteConfiguration", website_conf, &parser, true);
   } catch (RGWXMLDecoder::err& err) {
     ldpp_dout(this, 5) << "unexpected xml: " << buf << dendl;
-    return -EINVAL;
+    return -ERR_MALFORMED_XML;
   }
 
   if (website_conf.is_redirect_all && website_conf.redirect_all.hostname.empty()) {
