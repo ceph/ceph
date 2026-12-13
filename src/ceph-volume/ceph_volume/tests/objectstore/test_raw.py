@@ -149,10 +149,10 @@ class TestRaw:
             assert sent['dmcrypt_key'] == 'dmcrypt-key'
         assert raw_bs.dmcrypt_key == 'dmcrypt-key'
 
-    def _activate_encrypted(self, m_mappers):
+    def _activate_encrypted(self, m_mappers, block='/dev/sda'):
         self.raw_bs.args = Mock(no_tmpfs=False)
         self.raw_bs.osd_id = '1'
-        self.raw_bs.block_device_path = '/dev/sda'
+        self.raw_bs.block_device_path = block
         m_mappers.return_value.applies.return_value = True
         m_mappers.return_value.mapper_paths.return_value = ('/dev/mapper/block', '', '')
         self.raw_bs._activate()
@@ -192,6 +192,16 @@ class TestRaw:
         self._activate_encrypted(m_mappers)
         m_mappers.return_value.refresh.assert_called_once_with()
 
+    @patch('os.path.exists', lambda path: path == '/dev/mapper/pvc-block-dmcrypt')
+    @patch('ceph_volume.objectstore.raw.system.path_is_mounted', Mock(return_value=True))
+    @patch('ceph_volume.objectstore.raw.system.chown', Mock())
+    @patch('ceph_volume.objectstore.raw.prepare_utils.link_block')
+    @patch('ceph_volume.objectstore.raw.process.run')
+    @patch('ceph_volume.objectstore.raw.RawOsdCryptMappers')
+    def test__activate_keeps_a_mapper_with_another_name(self, m_mappers, m_run, m_link_block):
+        self._activate_encrypted(m_mappers, '/dev/mapper/pvc-block-dmcrypt')
+        m_link_block.assert_called_once_with('/dev/mapper/pvc-block-dmcrypt', '1')
+
     @patch.dict('os.environ', {}, clear=True)
     @patch('os.path.exists', Mock(return_value=True))
     @patch('ceph_volume.objectstore.raw.system.path_is_mounted', Mock(return_value=True))
@@ -213,6 +223,17 @@ class TestRaw:
         with patch('os.path.exists', lambda path: path != f'/dev/mapper/{missing}'):
             with pytest.raises(RuntimeError, match=f'/dev/mapper/{missing} is not open'):
                 self.raw_bs._check_mappers_open()
+
+    @patch.dict('os.environ', {}, clear=True)
+    @patch('os.path.exists', Mock(return_value=True))
+    @patch('ceph_volume.objectstore.raw.system.path_is_mounted', Mock(return_value=True))
+    @patch('ceph_volume.objectstore.raw.system.chown', Mock())
+    @patch('ceph_volume.objectstore.raw.prepare_utils.link_block')
+    @patch('ceph_volume.objectstore.raw.process.run', Mock())
+    @patch('ceph_volume.objectstore.raw.RawOsdCryptMappers')
+    def test__activate_prefers_the_ceph_mapper_name(self, m_mappers, m_link_block):
+        self._activate_encrypted(m_mappers, '/dev/mapper/other')
+        m_link_block.assert_called_once_with('/dev/mapper/block', '1')
 
     @patch('ceph_volume.objectstore.raw.nvme_utils.preformat', return_value=False)
     @patch('ceph_volume.objectstore.raw.prepare_utils.create_id')
@@ -364,6 +385,7 @@ class TestRaw:
     @patch('ceph_volume.util.disk.get_bluestore_header')
     @patch('ceph_volume.objectstore.raw.encryption_utils.luks_close', Mock(return_value=MagicMock()))
     @patch('ceph_volume.objectstore.raw.encryption_utils.luks_open', Mock(return_value=MagicMock()))
+    @patch('ceph_volume.objectstore.raw.disk.has_holders', Mock(return_value=True))
     def test_activate_dmcrypt_tpm(self, m_bs_header, rawbluestore, fake_lsblk_all, mock_raw_direct_report, is_root) -> None:
         m_bs_header.return_value = {
             "/dev/mapper/activating-sdb": {
@@ -420,3 +442,54 @@ class TestRaw:
             rawbluestore._activate.assert_called_once_with()
             assert rawbluestore.block_device_path == '/dev/mapper/ceph-db32a338-b640-4cbc-af17-f63808b1c36e-sdb-block-dmcrypt'
             assert rawbluestore.db_device_path == '/dev/mapper/ceph-db32a338-b640-4cbc-af17-f63808b1c36e-sdc-db-dmcrypt'
+
+    def _activate_report(self, monkeypatch, found, devices=(), osd_fsid='fsid-a'):
+        monkeypatch.setattr('ceph_volume.objectstore.raw.direct_report', lambda x: found)
+        monkeypatch.setattr('ceph_volume.objectstore.raw.disk.lsblk_all',
+                            lambda abspath=True: [{'NAME': d} for d in devices])
+        monkeypatch.setattr('ceph_volume.objectstore.raw.lvm_api.ceph_volume_lvm_prepare_lv_paths',
+                            lambda: set())
+        self.raw_bs.devices = []
+        self.raw_bs.osd_id = None
+        self.raw_bs.osd_fsid = osd_fsid
+        self.raw_bs.devices = list(devices)
+        self.raw_bs._activate = MagicMock()
+        self.raw_bs.activate()
+
+    @patch('ceph_volume.objectstore.raw.disk.has_holders', Mock(return_value=False))
+    @patch('ceph_volume.objectstore.raw.encryption_utils.CephLuks2',
+           Mock(return_value=Mock(is_ceph_encrypted=True, is_tpm2_enrolled=False,
+                                  osd_fsid='fsid-a')))
+    def test_activate_fails_if_a_luks_device_is_closed(self, monkeypatch, is_root):
+        found = {'fsid-a': {'osd_id': 1, 'device': '/dev/mapper/block', 'ceph_fsid': 'c'}}
+        with pytest.raises(RuntimeError, match='/dev/db belongs to osd.1 but is not open'):
+            self._activate_report(monkeypatch, found, devices=['/dev/db'])
+        self.raw_bs._activate.assert_not_called()
+
+    @patch('ceph_volume.objectstore.raw.disk.has_holders', Mock(return_value=False))
+    @patch('ceph_volume.objectstore.raw.encryption_utils.CephLuks2',
+           Mock(return_value=Mock(is_ceph_encrypted=True, is_tpm2_enrolled=False,
+                                  osd_fsid='fsid-a')))
+    def test_activate_closed_luks_device_does_not_stop_other_osds(self, monkeypatch, is_root):
+        found = {'fsid-a': {'osd_id': 1, 'device': '/dev/mapper/a', 'ceph_fsid': 'c'},
+                 'fsid-b': {'osd_id': 2, 'device': '/dev/sdb', 'ceph_fsid': 'c'}}
+        with pytest.raises(RuntimeError, match='/dev/db belongs to osd.1'):
+            self._activate_report(monkeypatch, found, devices=['/dev/db'], osd_fsid=None)
+        self.raw_bs._activate.assert_called_once_with()
+
+    def test_activate_one_luks_device_with_two_nodes_is_open(self, monkeypatch, is_root):
+        luks = Mock(is_ceph_encrypted=True, is_tpm2_enrolled=False, osd_fsid='fsid-a')
+        luks.get_uuid.return_value = 'luks-uuid'
+        monkeypatch.setattr('ceph_volume.objectstore.raw.encryption_utils.CephLuks2',
+                            Mock(return_value=luks))
+        monkeypatch.setattr('ceph_volume.objectstore.raw.disk.has_holders',
+                            lambda device: device == '/dev/sda')
+        found = {'fsid-a': {'osd_id': 1, 'device': '/dev/mapper/a', 'ceph_fsid': 'c'}}
+        self._activate_report(monkeypatch, found, devices=['/dev/sda', '/dev/sdb'])
+        self.raw_bs._activate.assert_called_once_with()
+
+    def test_activate_skips_osd_without_block_device(self, monkeypatch, is_root):
+        found = {'fsid-b': {'device_db': '/dev/mapper/db'},
+                 'fsid-a': {'osd_id': 1, 'device': '/dev/sda', 'ceph_fsid': 'c'}}
+        self._activate_report(monkeypatch, found)
+        self.raw_bs._activate.assert_called_once_with()

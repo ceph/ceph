@@ -262,6 +262,16 @@ def luks_open(key: str,
                  show_command=True)
 
 
+def luks_test_key(key: str, device: str) -> bool:
+    """
+    Check that ``key`` opens the LUKS ``device``, without opening it.
+    """
+    command: List[str] = ['cryptsetup', 'open', '--test-passphrase',
+                          '--key-file', '-', device]
+    _, _, returncode = process.call(command, stdin=key, verbose_on_failure=False)
+    return returncode == 0
+
+
 def dmcrypt_close(mapping, skip_path_check=False):
     """
     Encrypt (close) a device, previously decrypted with cryptsetup
@@ -533,6 +543,17 @@ class CephLuks2:
         except Exception:
             raise RuntimeError(f"Can't get luks2 label from {self.device}")
         return result
+
+    def get_uuid(self) -> str:
+        """Get the UUID of a LUKS2 device
+
+        Returns:
+            str: The LUKS2 UUID of the device.
+        """
+        try:
+            return _dd_read(self.device, 40, 168)
+        except Exception as e:
+            raise RuntimeError(f"Can't get luks2 uuid from {self.device}:\n{e}")
 
     def get_osd_fsid(self) -> str:
         """Get the osd fsid.

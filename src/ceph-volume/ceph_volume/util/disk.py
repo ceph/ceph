@@ -1231,10 +1231,17 @@ def get_block_device_holders(sys_block: str = '/sys/block') -> Dict[str, Any]:
     """
     result: Dict[str, Any] = {}
     for b in os.listdir(sys_block):
-        path: str = os.path.join(sys_block, b, 'holders')
-        if os.path.exists(path):
-            for h in os.listdir(path):
-                result[f'/dev/{h}'] = f'/dev/{b}'
+        device_dir: str = os.path.join(sys_block, b)
+        try:
+            # partitions are subdirectories of their disk, named after it
+            for name in [''] + [p for p in os.listdir(device_dir) if p.startswith(b)]:
+                path: str = os.path.join(device_dir, name, 'holders')
+                if os.path.exists(path):
+                    for h in os.listdir(path):
+                        result[f'/dev/{h}'] = f'/dev/{name or b}'
+        except FileNotFoundError:
+            # the device was removed while it was being read
+            continue
 
     return result
 

@@ -105,7 +105,7 @@ OSDs that do not use TPM2, open the block device, and the DB and WAL devices if
 present, before you activate, for example after a reboot. If
 ``CEPH_VOLUME_DMCRYPT_SECRET`` is not set, ``raw activate`` tries to retrieve the
 key from the Monitors, which have none for an OSD created with this flag.
-Each mapper name must have the form
+``ceph-volume`` names these mappers
 ``ceph-<osd-fsid>-<device-name>-<block|db|wal>-dmcrypt``. To find the OSD fsid,
 run ``cryptsetup luksDump`` on a device prepared by ``ceph-volume``: the
 ``Subsystem`` field reads ``ceph_fsid=<osd-fsid>``. Despite its name, this is the
@@ -116,8 +116,7 @@ fsid of the OSD, not of the cluster. Rook replaces it with the cluster fsid.
    printf '%s' "$CEPH_VOLUME_DMCRYPT_SECRET" | cryptsetup open --allow-discards --key-file - /dev/sdb ceph-<osd-fsid>-sdb-block-dmcrypt
    ceph-volume raw activate --osd-uuid <osd-fsid>
 
-If ``raw activate`` gets a key, from the variable or from the Monitors, it
-closes and reopens the devices with it. Otherwise it uses the devices as they
-are and prints a warning. With an encrypted block device on a partition, the
-devices are used as they are. With the block device on a whole disk, an
-encrypted DB or WAL on a partition is not linked.
+If ``raw activate`` gets a key that opens the devices, from the variable or from
+the Monitors, it closes and reopens them with it. Otherwise it uses the devices
+as they are and prints a warning. Activation fails if one of the LUKS devices of
+the OSD is not open.

@@ -131,6 +131,12 @@ class RawOsdCryptMappers:
             self._luks_open_for_role(role, device)
 
     def refresh(self) -> None:
+        key = self.credentials.resolve_secret(self.lockbox_secret)
+        if not self.credentials.with_tpm:
+            # fail before closing anything that could not be reopened
+            for _, device in self._role_devices():
+                if not encryption_utils.luks_test_key(key, device):
+                    raise RuntimeError(f'the dmcrypt secret does not open {device}')
         self.close()
         self.open()
 

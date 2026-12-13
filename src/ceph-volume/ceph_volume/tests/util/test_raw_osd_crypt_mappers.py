@@ -1,3 +1,4 @@
+import pytest
 from unittest.mock import MagicMock, patch
 
 from ceph_volume.util.raw_osd_crypt_mappers import RawOsdCryptMappers
@@ -124,9 +125,45 @@ class TestRefresh:
         mappers = RawOsdCryptMappers(
             '0', 'fsid', '/dev/sda1', cluster_name='ceph',
         )
-        mappers.refresh()
+        with patch('ceph_volume.util.raw_osd_crypt_mappers.encryption_utils.luks_test_key',
+                   return_value=True):
+            mappers.refresh()
         m_dmsetup_remove.assert_called_once_with(
             'ceph-fsid-sda1-block-dmcrypt',
             terminal_logging=False,
         )
         assert m_luks_open.called
+
+    @patch(
+        'ceph_volume.util.raw_osd_crypt_mappers.OsdLuksCredentials.apply_cluster_context'
+    )
+    @patch('ceph_volume.util.raw_osd_crypt_mappers.encryption_utils.luks_test_key',
+           return_value=False)
+    @patch('ceph_volume.util.raw_osd_crypt_mappers.encryption_utils.dmsetup_remove')
+    def test_refresh_with_wrong_key_closes_nothing(
+        self,
+        m_dmsetup_remove: MagicMock,
+        m_test_key: MagicMock,
+        m_cluster: MagicMock,
+    ) -> None:
+        mappers = RawOsdCryptMappers(
+            '0', 'fsid', '/dev/sda1', cluster_name='ceph', dmcrypt_secret='wrong',
+        )
+        with pytest.raises(RuntimeError, match='does not open /dev/sda1'):
+            mappers.refresh()
+        m_test_key.assert_called_once_with('wrong', '/dev/sda1')
+        m_dmsetup_remove.assert_not_called()
+
+    @patch(
+        'ceph_volume.util.raw_osd_crypt_mappers.OsdLuksCredentials.apply_cluster_context'
+    )
+    @patch('ceph_volume.util.raw_osd_crypt_mappers.encryption_utils.luks_test_key')
+    @patch('ceph_volume.util.raw_osd_crypt_mappers.encryption_utils.dmsetup_remove', MagicMock())
+    @patch('ceph_volume.util.raw_osd_crypt_mappers.encryption_utils.luks_open', MagicMock())
+    def test_refresh_with_tpm_has_no_key_to_test(
+        self, m_test_key: MagicMock, m_cluster: MagicMock,
+    ) -> None:
+        RawOsdCryptMappers(
+            '0', 'fsid', '/dev/sda1', cluster_name='ceph', with_tpm=True,
+        ).refresh()
+        m_test_key.assert_not_called()

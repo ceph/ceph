@@ -1,4 +1,5 @@
 import errno
+import os
 import pytest
 import stat
 from typing import Any, Callable, ClassVar, Optional
@@ -62,6 +63,27 @@ class TestFunctions:
     @patch('os.path.realpath', MagicMock(return_value='/dev/foobar'))
     def test_has_holders_device_does_not_exist(self):
         assert not disk.has_holders('/dev/foobar')
+
+class TestGetBlockDeviceHolders(object):
+
+    def test_partition_holders(self, fake_filesystem):
+        fake_filesystem.create_dir('/sys/block/nvme0n1/holders')
+        fake_filesystem.create_dir('/sys/block/nvme0n1/nvme0n1p1/holders/dm-0')
+        assert disk.get_block_device_holders() == {'/dev/dm-0': '/dev/nvme0n1p1'}
+
+    def test_device_removed_while_reading(self, fake_filesystem):
+        fake_filesystem.create_dir('/sys/block/sda/holders/dm-0')
+        fake_filesystem.create_dir('/sys/block/dm-9')
+        listdir = os.listdir
+
+        def vanish(path):
+            if path == '/sys/block/dm-9':
+                raise FileNotFoundError(path)
+            return listdir(path)
+
+        with patch('ceph_volume.util.disk.os.listdir', vanish):
+            assert disk.get_block_device_holders() == {'/dev/dm-0': '/dev/sda'}
+
 
 class TestLsblkParser(object):
 
