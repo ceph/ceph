@@ -2599,6 +2599,9 @@ void RGWSetBucketVersioning_ObjStore_S3::send_response()
 
 int RGWSetBucketWebsite_ObjStore_S3::get_params(optional_yield y)
 {
+  // Malformed or unexpected website XML must surface as MalformedXML (S3),
+  // not InvalidArgument from a bare -EINVAL.
+
   const auto max_size = s->cct->_conf->rgw_max_put_param_size;
 
   int r = 0;
