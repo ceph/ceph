@@ -593,7 +593,11 @@ int RGWSI_User_RADOS::remove_user_info(const RGWUserInfo& info,
     const RGWZoneParams& zone = svc.zone->get_zone_params();
     const auto& users = rgwrados::account::get_users_obj(zone, info.account_id);
     ret = rgwrados::users::remove(dpp, y, *rados, users, info.display_name);
-    if (ret < 0) {
+    // ENOENT: the entry is already gone, from a retried removal or from one
+    // that stopped after this unlink. The group unlinks below treat that as
+    // success. Failing here is reported as NoSuchUser, so the user object is
+    // never deleted.
+    if (ret < 0 && ret != -ENOENT) {
       ldpp_dout(dpp, 0) << "ERROR: could not unlink from account "
           << info.account_id << ": " << cpp_strerror(ret) << dendl;
       return ret;
