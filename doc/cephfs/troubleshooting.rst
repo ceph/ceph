@@ -26,7 +26,7 @@ nature of the problem. Run the following command to dump the MDS cache:
 .. note:: MDS services that are not controlled by systemd dump the file 
    ``dump.txt`` to the machine that runs the MDS. MDS services that are
    controlled by systemd dump the file ``dump.txt`` to a tmpfs in the MDS
-   container. Use `nsenter(1)` to locate ``dump.txt`` or specify another
+   container. Use ``nsenter(1)`` to locate ``dump.txt`` or specify another
    system-wide path.
 
 If high logging levels have been set on the MDS, ``dump.txt`` can be expected
@@ -117,7 +117,7 @@ replay. Examine the journal replay status:
 Replay completes when the ``journal_read_pos`` reaches the
 ``journal_write_pos``. The write position does not change during replay. Track
 the progression of the read position to compute the expected time to complete.
-The MDS emits an `MDS_ESTIMATED_REPLAY_TIME` warning when the act of replaying
+The MDS emits an ``MDS_ESTIMATED_REPLAY_TIME`` warning when the act of replaying
 the journal takes more than 30 seconds. The warning message includes an
 estimated time to the completion of journal replay::
 
@@ -366,7 +366,7 @@ Find the relevant kernel state. Look for the following:
   faults in execution.
 * evidence of the kernel locking up. Deadlock.
 
-It is possible that there is a stacktrace in the ring buffer that is a long-blocked user-space process. For example::
+It is possible that there is a stacktrace in the ring buffer that is a stack trace of a long-blocked user-space process. For example::
 
 [Sat Aug 23 01:36:20 2025] INFO: task proc1:123456 blocked for more than 122 seconds.
 [Sat Aug 23 01:36:20 2025]       Tainted: G               X  -------  ---  5.14.0-427.68.1.el9_4.x86_64 #1
@@ -449,7 +449,7 @@ You are in this situation if the output of ``dmesg`` contains something like
 the following::
 
 [Fri Aug 15 02:38:10 2025] ceph: mds0 caps stale
-[Fri Aug 15 02:38:28 2025] libceph: mds0 (2)XXX.XX.XX.XX :6800 socket closed (con state OPEN)
+[Fri Aug 15 02:38:28 2025] libceph: mds0 (2)XXX.XX.XX.XX:6800 socket closed (con state OPEN)
 [Fri Aug 15 02:38:28 2025] libceph: mds0 (2)XXX.XX.XX.XX:6800 session reset
 [Fri Aug 15 02:38:28 2025] ceph: mds0 closed our session
 [Fri Aug 15 02:38:28 2025] ceph: mds0 reconnect start
