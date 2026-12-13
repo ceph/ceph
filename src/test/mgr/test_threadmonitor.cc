@@ -23,6 +23,15 @@ TEST(ThreadMonitor, StartStop)
   EXPECT_FALSE(m.monitor_thread->joinable());
 }
 
+TEST(ThreadMonitor, ZeroIntervalDoesNotStartThread)
+{
+  g_ceph_context->_conf.set_val_or_die("mgr_module_monitor_interval", "0");
+  TestThreadMonitor m(g_ceph_context);
+  g_ceph_context->_conf.set_val_or_die("mgr_module_monitor_interval", "1");
+  m.start_monitoring();
+  EXPECT_FALSE(m.monitor_thread);
+}
+
 TEST(ThreadMonitor, SysconfFailureDoesNotStartThread)
 {
   for (int i = 0; i < 2; ++i) {

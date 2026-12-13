@@ -28,6 +28,11 @@ void ThreadMonitor::start_monitoring() {
     return;
   }
 
+  if (monitoring_interval == ceph::mono_clock::duration::zero()) {
+    dout(20) << "Monitoring disabled (mgr_module_monitor_interval=0)." << dendl;
+    return;
+  }
+
   if (running.exchange(true)) {
     return;
   }
