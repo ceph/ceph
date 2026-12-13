@@ -3815,7 +3815,8 @@ int RGWRados::Object::Write::write_meta(uint64_t size, uint64_t accounted_size,
   index_op.set_zones_trace(meta.zones_trace);
   
   // a guarded write expects the head it names; an exclusive create would
-  // recreate it if it was deleted meanwhile
+  // recreate it if it was deleted meanwhile. Unconditional puts still must
+  // not report success when the final cmpxattr fails with ENOENT.
   bool assume_noent = (meta.if_match == NULL && meta.if_nomatch == NULL &&
                        meta.id_tag_guard == nullptr);
   int r = 0;
