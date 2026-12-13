@@ -3764,10 +3764,14 @@ done_cancel:
    * - existing object was rewritten (ECANCELED)
    * - nonexistent object was created (EEXIST)
    * - object was removed (ENOENT)
-   * should treat it as a success
+   *
+   * ECANCELED/EEXIST mean another writer left an object in place, so an
+   * unconditional PUT can treat the race as success. ENOENT means the head
+   * vanished (e.g. a concurrent conditional DeleteObject won) and our write
+   * did not land — returning success would claim a 200 with no object.
    */
   if (meta.if_match == NULL && meta.if_nomatch == NULL) {
-    if (r == -ECANCELED || r == -ENOENT || r == -EEXIST) {
+    if (r == -ECANCELED || r == -EEXIST) {
       if (meta.mtime) {
         *meta.mtime = meta.set_mtime;
       }
