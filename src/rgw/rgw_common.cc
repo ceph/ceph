@@ -131,6 +131,7 @@ rgw_http_errors rgw_http_s3_errors({
     { ERR_SERVICE_UNAVAILABLE, {503, "ServiceUnavailable"}},
     { EBUSY, {503, "ServiceUnavailable"}},
     { ERR_RATE_LIMITED, {503, "SlowDown"}},
+    { ERR_TOO_MANY_REQUESTS, {429, "TooManyRequests"}},
     { ERR_ZERO_IN_URL, {400, "InvalidRequest" }},
     { ERR_NO_SUCH_TAG_SET, {404, "NoSuchTagSet"}},
     { ERR_NO_SUCH_BUCKET_ENCRYPTION_CONFIGURATION, {404, "ServerSideEncryptionConfigurationNotFoundError"}},
@@ -163,6 +164,7 @@ rgw_http_errors rgw_http_swift_errors({
      * is performed very early, even before setting the req_state::proto_flags. */
     { ERR_ZERO_IN_URL, {412, "Invalid UTF8 or contains NULL"}},
     { ERR_RATE_LIMITED, {498, "Rate Limited"}},
+    { ERR_TOO_MANY_REQUESTS, {429, "Too Many Requests"}},
 });
 
 rgw_http_errors rgw_http_sts_errors({

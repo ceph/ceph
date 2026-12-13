@@ -170,6 +170,11 @@ int Service::issue_admin_token_request(const DoutPrefixProvider *dpp,
           RGWGetKeystoneAdminToken::HTTP_STATUS_UNAUTHORIZED) {
     return -EACCES;
   }
+  if (int rl = rate_limit_errno(token_req.get_http_status()); rl < 0) {
+    ldpp_dout(dpp, 2) << "keystone rate limit (HTTP 429) while requesting "
+                      << "admin token: " << token_bl.c_str() << dendl;
+    return rl;
+  }
 
   // throw any other http or connection errors
   if (ret < 0) {
@@ -227,6 +232,11 @@ int Service::get_keystone_barbican_token(const DoutPrefixProvider *dpp,
 
   ldpp_dout(dpp, 20) << "Requesting secret from barbican url=" << token_url << dendl;
   int ret = token_req.process(dpp, y);
+  if (int rl = rate_limit_errno(token_req.get_http_status()); rl < 0) {
+    ldpp_dout(dpp, 2) << "keystone rate limit (HTTP 429) while requesting "
+                      << "barbican token: " << token_bl.c_str() << dendl;
+    return rl;
+  }
   if (ret < 0) {
     ldpp_dout(dpp, 20) << "Barbican process error:" << token_bl.c_str() << dendl;
     return ret;
