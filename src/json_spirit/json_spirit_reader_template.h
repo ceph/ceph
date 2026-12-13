@@ -145,7 +145,7 @@ namespace json_spirit
     {
         typedef typename String_type::const_iterator Iter_type;
 
-        // Invalid escapes throw; callers of read_range() catch and fail the parse.
+        // Invalid escapes throw std::runtime_error; read_range() catches and fails the parse.
         // RFC 8259 escapes only (no \x / octal / unknown).
         // Check for empty or single-character strings before processing
         // 1. begin >= end: prevents invalid/reversed iterator ranges
