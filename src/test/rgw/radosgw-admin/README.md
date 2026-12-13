@@ -10,6 +10,7 @@ where those flags can appear, and which inputs it rejects.
 | `test-bucket-exit-codes.sh` | the `bucket` commands |
 | `test-script-exit-codes.sh` | the `script` and `script-package` commands |
 | `test-globals.sh` | the ceph global flags, which are stripped before radosgw-admin reads its own |
+| `test-user-check-ghost.sh` | `user check` and `--fix` for ghost buckets, stale omap, and owner mismatch |
 
 ## Running them
 

@@ -38,6 +38,9 @@
 * RGW: The "Bytes Sent" field is always set to "-" when bucket-logging is enabled
   in Standard mode.
 
+* RGW: ``radosgw-admin user check --fix`` removes ghost bucket names from a
+  user's bucket list when the bucket entrypoint metadata is missing.
+
 * RGW: Changing ``rgw_dynamic_resharding`` used to turn queuing buckets
   for reshard on or off while not affecting resharding itself until the
   next realm reload. Now changes to ``rgw_dynamic_resharding`` require a
