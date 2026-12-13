@@ -1952,6 +1952,15 @@ int RGWUser::execute_remove(const DoutPrefixProvider *dpp, RGWUserAdminOpState& 
     for (const auto& ent : listing.buckets) {
       std::unique_ptr<rgw::sal::Bucket> bucket;
       ret = driver->load_bucket(dpp, ent.bucket, &bucket, y);
+      if (ret == -ENOENT) {
+        // Bucket removal deletes the bucket before unlinking it from the
+        // owner's list. An interrupted removal leaves an entry for a bucket
+        // that is already gone. The list object itself is removed with the
+        // user below, so this entry does not need to be loaded or deleted.
+        ldpp_dout(dpp, 0) << "WARNING: skipping listed bucket " << ent.bucket
+                          << " that no longer exists" << dendl;
+        continue;
+      }
       if (ret < 0) {
         set_err_msg(err_msg, "unable to load bucket " + ent.bucket.name);
         return ret;
