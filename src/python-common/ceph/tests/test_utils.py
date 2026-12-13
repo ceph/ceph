@@ -55,6 +55,8 @@ class Address(NamedTuple):
 
 
 @pytest.mark.parametrize('addr_object', [
+    Address('', False, 'Missing host'),
+    Address(':9090', False, 'Missing host'),
     Address('www.ibm.com', True, 'Name'),
     Address('www.google.com:162', True, 'Name:Port'),
     Address('my.big.domain.name.for.big.people', False, 'DNS lookup failed'),
