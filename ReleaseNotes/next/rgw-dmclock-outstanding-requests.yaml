@@ -1,0 +1,9 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          With `rgw_scheduler_type` set to `dmclock`, each rejected or cancelled
+          request let one more request run past `rgw_max_concurrent_requests`.
+          The limit is now enforced. See
+          [issue 84401](https://tracker.ceph.com/issues/84401).
