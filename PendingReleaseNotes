@@ -30,6 +30,11 @@
   ``lockers`` field rather than the truth value of the returned object
   to determine whether any clients hold the lock.
 
+* RGW: Added support for the S3 ``GetPart`` API, allowing clients to
+  retrieve individual parts of in-progress and completed multipart
+  uploads. Reading parts of an in-progress multipart upload requires
+  the additional ``s3:GetIncompleteUpload`` permission.
+
 * RGW: The "Bytes Sent" field is always set to "-" when bucket-logging is enabled
   in Standard mode.
 
