@@ -148,6 +148,9 @@ Object Related Operations
 |s3:GetObject &               |s3:ExistingObjectTag/<tag-key>                     |                   |
 |s3:GetObjectVersion          |                                                   |                   |
 +-----------------------------+---------------------------------------------------+-------------------+
+|s3:GetIncompleteUpload       |s3:ExistingObjectTag/<tag-key>                     |GetPart during an  |
+|                             |                                                   |in-progress upload |
++-----------------------------+---------------------------------------------------+-------------------+
 |s3:GetObjectAcl &            |s3:ExistingObjectTag/<tag-key>                     |                   |
 |s3:GetObjectVersionAcl       |                                                   |                   |
 +-----------------------------+---------------------------------------------------+-------------------+

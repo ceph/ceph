@@ -134,6 +134,8 @@ Internally, S3 operations are mapped to ACL permissions thus:
 +=======================================+===============+
 | ``s3:GetObject``                      | ``READ``      |
 +---------------------------------------+---------------+
+| ``s3:GetIncompleteUpload``            | ``READ``      |
++---------------------------------------+---------------+
 | ``s3:GetObjectTorrent``               | ``READ``      |
 +---------------------------------------+---------------+
 | ``s3:GetObjectVersion``               | ``READ``      |
