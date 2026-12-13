@@ -10,12 +10,17 @@ from typing import (
     NamedTuple,
     Optional,
     Protocol,
+    Set,
     Tuple,
     TypeVar,
 )
 
 import orchestrator
-from ceph.deployment.service_spec import ServiceSpec, HostPlacementSpec
+from ceph.deployment.service_spec import (
+    HostPlacementSpec,
+    PlacementSpec,
+    ServiceSpec,
+)
 from orchestrator._interface import DaemonDescription
 from orchestrator import OrchestratorValidationError
 from .utils import RESCHEDULE_FROM_OFFLINE_HOSTS_TYPES
@@ -70,6 +75,55 @@ def get_placement_hosts(
         raise OrchestratorValidationError(
             "placement spec is empty: no hosts, no label, no pattern, no count")
     return host_specs
+
+
+def placement_scheduling_hosts(
+    placement: PlacementSpec,
+    hosts: List[orchestrator.HostSpec],
+) -> Optional[Set[str]]:
+    """Hosts this placement may schedule onto.
+
+    ``None`` means the placement names no hosts, label, or host pattern, so
+    a daemon may land on any host. An explicit host list is limited to hosts
+    that are present when the inventory is non-empty.
+    """
+    known = {h.hostname for h in hosts}
+    if placement.hosts:
+        declared = {h.hostname for h in placement.hosts}
+        if known:
+            return declared & known
+        return declared
+    matched: Optional[Set[str]] = None
+    if placement.label:
+        matched = {h.hostname for h in hosts if placement.label in h.labels}
+    if placement.host_pattern:
+        patterned = set(placement.filter_matching_hostspecs(hosts))
+        matched = patterned if matched is None else matched & patterned
+    return matched
+
+
+def placements_share_scheduling_host(
+    a: PlacementSpec,
+    b: PlacementSpec,
+    hosts: List[orchestrator.HostSpec],
+) -> Tuple[bool, List[str]]:
+    """Return whether ``a`` and ``b`` can be scheduled onto one host.
+
+    The host list is the overlap. Two unrestricted placements share every
+    known host.
+    """
+    left = placement_scheduling_hosts(a, hosts)
+    right = placement_scheduling_hosts(b, hosts)
+    if left is None and right is None:
+        return True, sorted(h.hostname for h in hosts)
+    if left is None:
+        names = sorted(right or [])
+        return bool(names), names
+    if right is None:
+        names = sorted(left)
+        return bool(names), names
+    shared = sorted(left & right)
+    return bool(shared), shared
 
 
 class DaemonPlacement(NamedTuple):

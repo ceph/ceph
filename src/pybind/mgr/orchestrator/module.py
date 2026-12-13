@@ -1967,11 +1967,12 @@ Usage:
                    unmanaged: bool = False,
                    no_overwrite: bool = False,
                    continue_on_error: bool = False,
+                   force: bool = False,
                    inbuf: Optional[str] = None) -> HandleCommandResult:
         """Update the size or placement for a service or apply a large yaml spec"""
         usage = """Usage:
-  ceph orch apply -i <yaml spec> [--dry-run]
-  ceph orch apply <service_type> [--placement=<placement_string>] [--unmanaged]
+  ceph orch apply -i <yaml spec> [--dry-run] [--force]
+  ceph orch apply <service_type> [--placement=<placement_string>] [--unmanaged] [--force]
         """
         errs: List[str] = []
         if inbuf:
@@ -2047,7 +2048,8 @@ Usage:
                 raise OrchestratorValidationError(usage)
             specs = [ServiceSpec(service_type.value, placement=placementspec,
                                  unmanaged=unmanaged, preview_only=dry_run)]
-        cmd_result = self._apply_misc(specs, dry_run, format, no_overwrite, continue_on_error)
+        cmd_result = self._apply_misc(
+            specs, dry_run, format, no_overwrite, continue_on_error, force)
         if errs:
             # HandleCommandResult is a named tuple, so use
             # _replace to modify it.
@@ -2060,9 +2062,10 @@ Usage:
         dry_run: bool,
         format: Format,
         no_overwrite: bool = False,
-        continue_on_error: bool = False
+        continue_on_error: bool = False,
+        force: bool = False,
     ) -> HandleCommandResult:
-        completion = self.apply(specs, no_overwrite, continue_on_error)
+        completion = self.apply(specs, no_overwrite, continue_on_error, force)
         raise_if_exception(completion)
         out = completion.result_str()
         if dry_run:
@@ -2237,6 +2240,7 @@ Usage:
                    dry_run: bool = False,
                    unmanaged: bool = False,
                    no_overwrite: bool = False,
+                   force: bool = False,
                    inbuf: Optional[str] = None) -> HandleCommandResult:
         """Scale an NFS service"""
         if inbuf:
@@ -2252,7 +2256,7 @@ Usage:
 
         spec.validate()  # force any validation exceptions to be caught correctly
 
-        return self._apply_misc([spec], dry_run, format, no_overwrite)
+        return self._apply_misc([spec], dry_run, format, no_overwrite, False, force)
 
     @OrchestratorCLICommand.Write('orch apply iscsi')
     def _apply_iscsi(self,
