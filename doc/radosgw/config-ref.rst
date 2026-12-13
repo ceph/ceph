@@ -434,18 +434,11 @@ The following options apply only when :confval:`rgw_d4n_io_backend_type` is set 
 Bucket Notification Settings
 ============================
 
-HTTP, Kafka, persistency, security, and related notification confvals are
-documented under Configuration Options in `Bucket Notifications`_. AMQP
-endpoints are configured per topic; there are no AMQP-specific central
-confvals.
-
-Topic persistency defaults (``rgw_topic_persistency_time_to_live``,
-``rgw_topic_persistency_max_retries``,
-``rgw_topic_persistency_sleep_duration``) use ``0`` for indefinite retention /
-retries / no delay between retries unless overridden per topic.
+HTTP, Kafka, persistency, security, and related notification options are
+documented under Configuration Options in `Bucket Notifications`_.
 
 .. _Bucket Notifications: ../notifications
-   
+
 Cloud Restore Settings
 ======================
 
