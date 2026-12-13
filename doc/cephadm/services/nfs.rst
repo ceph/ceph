@@ -791,7 +791,7 @@ To use this mode, you'll either want to set up the service using the nfs module
 extra parameter ``enable_haproxy_protocol`` set to true. Both NFS Service and
 Ingress service must have ``enable_haproxy_protocol`` set to the same value.
 
-Keep the ingress placement disjoint from the NFS-Ganesha daemons. HAProxy
+Enforce anti-affinity when placing. HAProxy
 sends the client address with the PROXY protocol. When the ingress virtual
 IP lands on the Ganesha host, that connection is presented as the proxy
 host itself and per-IP export access rules do not match. Which clients are
