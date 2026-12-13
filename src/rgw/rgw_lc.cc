@@ -1675,6 +1675,24 @@ public:
       etag = rgw_bl_str(iter->second);
     }
 
+    // a rule that ran after the listing may have left a cloud stub here
+    iter = attrset.find(RGW_ATTR_MANIFEST);
+    if (iter != attrset.end() &&
+        (obj->get_size() == 0 || attrset.count(RGW_ATTR_DELETE_AT))) {
+      RGWObjManifest m;
+      try {
+        decode(m, iter->second);
+      } catch (const buffer::error&) {
+        return -EIO;
+      }
+      if (m.is_tier_type_s3()) {
+        ldpp_dout(oc.dpp, 10) << "Object(key:" << o.key << ") is cloud tiered "
+            "but was not listed as such. Skipping transition to "
+            << transition.storage_class << dendl;
+        return 0;
+      }
+    }
+
     rgw::notify::EventTypeList event_types;
     event_types.insert(event_types.end(), {rgw::notify::LifecycleTransition});
     if ((!bucket->versioned()) ||
