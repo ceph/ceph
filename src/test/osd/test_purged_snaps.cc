@@ -140,6 +140,30 @@ TEST(PurgedSnapsKeys, MappingKeyRejectsBadInput)
   EXPECT_FALSE(parse_mapping_key("SNA_5_00000000000000ZE_x"));
 }
 
+TEST(PurgedSnapsKeys, MappingKeyObject)
+{
+  // the object part is whatever follows the pool and the snap
+  const std::string object{"0000000000000005.A0000000.1e.obj.."};
+  EXPECT_EQ(
+    object,
+    mapping_key_object(make_mapping_prefix(5, snapid_t{0x1e}) + object));
+  // with a shard
+  EXPECT_EQ(
+    ".2_" + object,
+    mapping_key_object(
+      make_mapping_prefix(123456, snapid_t{0x1e}) + ".2_" + object));
+  // underscores in the object's name are not separators
+  EXPECT_EQ(
+    "a_b_c",
+    mapping_key_object(make_mapping_prefix(5, snapid_t{1}) + "a_b_c"));
+
+  // not mapping keys
+  EXPECT_TRUE(mapping_key_object("").empty());
+  EXPECT_TRUE(mapping_key_object("SNA_5").empty());
+  EXPECT_TRUE(mapping_key_object("OBJ_5_000000000000001E_x").empty());
+  EXPECT_TRUE(mapping_key_object("SNA_5_00000000000001E_x").empty());
+}
+
 // --- normalize() and flatten()
 
 TEST(PurgedSnapsNormalize, MergesOverlappingAndAdjacent)
