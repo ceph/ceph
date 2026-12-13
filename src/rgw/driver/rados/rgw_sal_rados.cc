@@ -410,9 +410,11 @@ int RadosBucket::remove(const DoutPrefixProvider* dpp,
   params.allow_unordered = true;
 
   const bool own_bucket = store->get_zone()->get_zonegroup().get_id() == info.zonegroup;
+  // an indexless bucket has no index objects to list objects or uploads from
+  const bool has_index = own_bucket && !info.is_indexless();
 
   ListResults results;
-  results.is_truncated = own_bucket; // if we don't have the index, we're done
+  results.is_truncated = has_index; // if we don't have the index, we're done
 
   while (results.is_truncated) {
     results.objs.clear();
@@ -438,7 +440,7 @@ int RadosBucket::remove(const DoutPrefixProvider* dpp,
     }
   }
 
-  if (own_bucket) {
+  if (has_index) {
     ret = abort_multiparts(dpp, store->ctx(), y);
     if (ret < 0) {
       return ret;
