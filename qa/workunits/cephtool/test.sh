@@ -930,7 +930,13 @@ function test_mon_misc()
   # Misordered args must not silently inject text via `ceph log`
   expect_false ceph log 100 last
   expect_false ceph log 100 last cephadm
+  expect_false ceph log warn last
+  expect_false ceph log cephadm last
   ceph log 'contains last as one token' >/dev/null
+  # Correct order still works with optional filters
+  ceph log last 1 >/dev/null
+  ceph log last info >/dev/null
+  ceph log last cluster >/dev/null
   ceph_watch_wait "$mymsg"
 
   ceph mgr stat
