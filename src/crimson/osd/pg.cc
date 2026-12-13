@@ -815,7 +815,18 @@ seastar::future<std::vector<snapid_t>> PG::find_purged_strays(
   // transactions short (and less likely to conflict with snap trimming
   // or with clones being created).
   constexpr std::size_t keys_per_chunk = 1024;
-  std::optional<snapid_t> prev_snap;
+  // The snap-mapper object may hold keys of clones that are not in this
+  // PG: a PG split leaves the keys of the clones that moved to the child
+  // in the parent's object. Snap trimming never sees such keys (it only
+  // looks under the PG's hash prefixes), so they must not be reported.
+  // Hence, a snap is a stray only if one of its keys is under one of the
+  // PG's prefixes.
+  struct snap_state_t {
+    std::optional<snapid_t> snap;  ///< the snap of the last key seen
+    bool purged{false};            ///< is that snap a purged one?
+    bool recorded{false};          ///< was it already added to 'strays'?
+  };
+  snap_state_t prev;
   std::string last_key{purged_snaps::mapping_prefix};
   std::size_t total_keys = 0;
   // the OSD stops the store before stopping the PGs: also check the
@@ -823,7 +834,12 @@ seastar::future<std::vector<snapid_t>> PG::find_purged_strays(
   for (bool more = true; more && !stopping && !shard_services.is_stopping();) {
     // the state at the start of the chunk, for restarting it on a conflict
     const auto strays_at_start = strays.size();
-    const auto prev_snap_at_start = prev_snap;
+    const auto prev_at_start = prev;
+    // a copy, as the callback may run outside of the reactor thread, and
+    // a split might update the prefixes between the chunks
+    const auto& own_prefixes = snap_mapper.get_object_prefixes();
+    const std::vector<std::string> prefixes(
+      own_prefixes.begin(), own_prefixes.end());
     std::string chunk_last_key = last_key;
     std::size_t keys = 0;
     // the callbacks may run on the store's core or thread: they only
@@ -841,10 +857,20 @@ seastar::future<std::vector<snapid_t>> PG::find_purged_strays(
         if (malformed++ == 0) {
           first_malformed = key;
         }
-      } else if (mapping->snap != prev_snap) {
-        prev_snap = mapping->snap;
-        if (purged.find(mapping->pool, mapping->snap)) {
-          strays.push_back(mapping->snap);
+      } else {
+        if (mapping->snap != prev.snap) {
+          prev = snap_state_t{
+            mapping->snap,
+            purged.find(mapping->pool, mapping->snap).has_value()};
+        }
+        if (prev.purged && !prev.recorded) {
+          const auto object = purged_snaps::mapping_key_object(key);
+          if (std::ranges::any_of(prefixes, [object](const auto& prefix) {
+                return object.starts_with(prefix);
+              })) {
+            strays.push_back(mapping->snap);
+            prev.recorded = true;
+          }
         }
       }
       return ++keys < keys_per_chunk ? omap_iter_ret_t::NEXT
@@ -852,7 +878,7 @@ seastar::future<std::vector<snapid_t>> PG::find_purged_strays(
     };
     auto restart = [&] {
       strays.resize(strays_at_start);
-      prev_snap = prev_snap_at_start;
+      prev = prev_at_start;
       chunk_last_key = last_key;
       keys = 0;
       malformed = 0;
