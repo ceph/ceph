@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <set>
 #include <vector>
 #include <boost/core/demangle.hpp>
@@ -384,6 +385,9 @@ using OperationRef = boost::intrusive_ptr<Operation>;
 
 std::ostream &operator<<(std::ostream &, const Operation &op);
 
+/// logs the dump of an operation that a shutdown is waiting for
+void log_pending_operation(const Operation &op);
+
 /**
  * Maintains a set of lists of all active ops.
  */
@@ -398,10 +402,18 @@ class OperationRegistryI {
   seastar::timer<seastar::lowres_clock> shutdown_timer;
   seastar::promise<> shutdown;
 
+  /// a stop() still waiting names the operations it waits for after
+  /// this long...
+  static constexpr std::chrono::seconds first_pending_report{5};
+  /// ...and again at this interval
+  static constexpr std::chrono::seconds pending_report_interval{30};
+
 protected:
   virtual void do_register(Operation *op) = 0;
   virtual bool registries_empty() const = 0;
   virtual void do_stop() = 0;
+  /// logs the operations still registered (up to a limit)
+  virtual void log_pending_ops() const = 0;
 
 public:
   using op_list = boost::intrusive::list<
@@ -419,10 +431,19 @@ public:
   seastar::future<> stop() {
     crimson::get_logger(ceph_subsys_osd).info("OperationRegistryI::{}", __func__);
     do_stop();
-    shutdown_timer.set_callback([this] {
+    shutdown_timer.set_callback(
+      [this,
+       next_report = seastar::lowres_clock::now() + first_pending_report]()
+      mutable {
       if (registries_empty()) {
 	shutdown.set_value();
 	shutdown_timer.cancel();
+	return;
+      }
+      // still waiting: name the operations it is waiting for
+      if (const auto now = seastar::lowres_clock::now(); now >= next_report) {
+        log_pending_ops();
+        next_report = now + pending_report_interval;
       }
     });
     shutdown_timer.arm_periodic(
@@ -453,6 +474,25 @@ protected:
 		       [](auto& opl) {
 			 return opl.empty();
 		       });
+  }
+
+  void log_pending_ops() const final {
+    LOG_PREFIX(OperationRegistryI::stop);
+    constexpr size_t max_logged = 32;
+    size_t total = 0;
+    for (const auto& opl : registries) {
+      total += std::distance(opl.begin(), opl.end());
+    }
+    SUBWARN(osd, "still waiting for {} operations", total);
+    size_t logged = 0;
+    for (const auto& opl : registries) {
+      for (const auto& op : opl) {
+        if (logged++ == max_logged) {
+          return;
+        }
+        log_pending_operation(op);
+      }
+    }
   }
 
 protected:
