@@ -1042,6 +1042,19 @@ bool LogMonitor::prepare_command(MonOpRequestRef op)
   if (prefix == "log") {
     vector<string> logtext;
     cmd_getval(cmdmap, "logtext", logtext);
+    // Misordered `ceph log last ...` (e.g. `ceph log 1 last cephadm`) matches
+    // this inject-text command instead of `log last`. Reject that so users get
+    // a clear error rather than a silent write to the cluster log.
+    for (const auto& tok : logtext) {
+      if (tok == "last") {
+        ss << "invalid arguments for 'log'; did you mean "
+           << "'ceph log last [num] [level] [channel]'? "
+           << "To write a message that includes the word 'last', pass it as "
+           << "one quoted argument (for example: ceph log 'hello last night')";
+        mon.reply_command(op, -EINVAL, ss.str(), get_last_committed());
+        return true;
+      }
+    }
     LogEntry le;
     le.rank = m->get_orig_source();
     le.addrs.v.push_back(m->get_orig_source_addr());
