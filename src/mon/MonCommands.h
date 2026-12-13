@@ -257,7 +257,8 @@ COMMAND("log last "
         "name=num,type=CephInt,range=1,req=false "
         "name=level,type=CephChoices,strings=debug|info|sec|warn|error,req=false "
         "name=channel,type=CephChoices,strings=*|cluster|audit|cephadm,req=false",
-	"print last few lines of the cluster log",
+	"print last few lines of the cluster log "
+	"(order: num, then level, then channel; e.g. 'log last 100 warn cephadm')",
 	"mon", "r")
 
 COMMAND("status", "show cluster status", "mon", "r")
