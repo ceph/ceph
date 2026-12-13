@@ -4124,6 +4124,9 @@ static void set_copy_attrs(map<string, bufferlist>& src_attrs,
     }
     break;
   }
+  // Both local and remote CopyObject merge source metadata here.
+  attrs.erase(RGW_ATTR_MP_UPLOAD_ID);
+  attrs.erase(RGW_ATTR_MP_EMPTY_PART);
 }
 
 int RGWRados::rewrite_obj(RGWBucketInfo& dest_bucket_info, const rgw_obj& obj, const DoutPrefixProvider *dpp, optional_yield y)

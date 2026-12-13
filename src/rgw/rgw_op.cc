@@ -515,6 +515,12 @@ static int read_obj_policy(const DoutPrefixProvider *dpp,
     return -ERR_BUCKET_SUSPENDED;
   }
 
+  policy = get_iam_policy_from_attr(s->cct, bucket_attrs, s->bucket_tenant);
+  // GetPart resolves the upload or completed version before loading its ACL.
+  if (!copy_src && s->op_type == RGW_OP_GET_PART) {
+    return 0;
+  }
+
   // when getting policy info for copy-source obj, upload_id makes no sense.
   // 'copy_src' is used to make this function backward compatible.
   if (!upload_id.empty() && !copy_src) {
@@ -525,7 +531,6 @@ static int read_obj_policy(const DoutPrefixProvider *dpp,
     mpobj->set_in_extra_data(true);
     object = mpobj.get();
   }
-  policy = get_iam_policy_from_attr(s->cct, bucket_attrs, s->bucket_tenant);
 
   int ret = get_obj_policy_from_attr(dpp, s->cct, driver, s->bucket_owner,
 				     acl, storage_class, object, s->yield);
@@ -6880,6 +6885,9 @@ void RGWCopyObj::execute(optional_yield y)
     dest_compression = "none";
   }
 
+  // Upload identity belongs only to the original completed object.
+  attrs.erase(RGW_ATTR_MP_UPLOAD_ID);
+  attrs.erase(RGW_ATTR_MP_EMPTY_PART);
   RGWCopyObjDPF copy_obj_dpf(s, obj_size, s->src_object->get_attrs(),
                               dest_compression, crypt_http_responses);
 
@@ -8325,6 +8333,287 @@ void RGWListMultipart::execute(optional_yield y)
     return;
 
   op_ret = upload->list_parts(this, s->cct, max_parts, marker, NULL, &truncated, y);
+}
+
+void RGWGetPart::pre_exec() { rgw_bucket_object_pre_exec(s); }
+
+int RGWGetPart::parse_range()
+{
+  int ret = rgw::get_part::parse_range(range_str, part_size, ofs, end);
+  partial_content = ret == 0;
+  return ret;
+}
+
+// Prefer the current head. An older version can still match after an
+// overwrite or a delete marker. Never authorize using a nonmatching ACL.
+int RGWGetPart::find_completed_upload(optional_yield y)
+{
+  auto matches = [this](const rgw::sal::Object& obj) {
+    const auto& a = obj.get_attrs();
+    auto id = a.find(RGW_ATTR_MP_UPLOAD_ID);
+    return id != a.end() &&
+           id->second.contents_equal(completed_upload_id(*s->bucket, obj,
+                                                         upload_id));
+  };
+
+  int ret = s->object->get_obj_attrs(y, this);
+  if (ret == 0 && matches(*s->object)) {
+    return 0;
+  }
+  if (ret < 0 && ret != -ENOENT) {
+    return ret;
+  }
+  if (!s->bucket->versioned()) {
+    return -ERR_NO_SUCH_UPLOAD;
+  }
+
+  rgw::sal::Bucket::ListParams params;
+  params.prefix = s->object->get_name();
+  params.list_versions = true;
+  for (;;) {
+    rgw::sal::Bucket::ListResults results;
+    ret = s->bucket->list(this, params, 1000, results, y);
+    if (ret < 0) {
+      return ret;
+    }
+    for (const auto& entry : results.objs) {
+      // Ordered listing puts longer keys after all versions of this key.
+      if (entry.key.name != params.prefix) {
+        return -ERR_NO_SUCH_UPLOAD;
+      }
+      if (entry.is_delete_marker()) {
+        continue;
+      }
+      rgw_obj_key key(entry.key);
+      if (key.instance.empty()) {
+        key.instance = "null"; // explicitly address the null version
+      }
+      auto candidate = s->bucket->get_object(key);
+      candidate->set_atomic(true);
+      ret = candidate->get_obj_attrs(y, this);
+      if (ret == -ENOENT) {
+        continue; // deleted since listing
+      }
+      if (ret < 0) {
+        return ret;
+      }
+      if (matches(*candidate)) {
+        s->object = std::move(candidate);
+        return 0;
+      }
+    }
+    if (!results.is_truncated) {
+      return -ERR_NO_SUCH_UPLOAD;
+    }
+    params.marker = results.next_marker;
+  }
+}
+
+int RGWGetPart::verify_permission(optional_yield y)
+{
+  int ret = get_params(y);
+  if (ret < 0) {
+    return ret;
+  }
+  if (upload_id.empty() || part_number == 0 || part_number > 10000) {
+    return -EINVAL;
+  }
+
+  upload = s->bucket->get_multipart_upload(s->object->get_name(), upload_id);
+  rgw_placement_rule* placement = nullptr;
+  ret = upload->get_info(this, y, &placement, &attrs);
+  if (ret == 0) {
+    storage_class = placement ? placement->get_storage_class()
+                              : RGW_STORAGE_CLASS_STANDARD;
+    upload_status = UploadStatus::IN_PROGRESS;
+  } else if (ret == -ERR_NO_SUCH_UPLOAD) {
+    attrs.clear();
+    ret = find_completed_upload(y);
+    if (ret == 0) {
+      upload_status = UploadStatus::COMPLETED;
+      version_id = s->object->get_instance();
+      if (version_id.empty() && s->bucket->versioned()) {
+        version_id = "null";
+      }
+      s->object->set_instance(version_id);
+      s->object_key.instance = version_id;
+      attrs = s->object->get_attrs();
+      storage_class = rgw_placement_rule::get_canonical_storage_class(
+          get_str_attribute(attrs, RGW_ATTR_STORAGE_CLASS));
+    } else if (ret != -ERR_NO_SUCH_UPLOAD) {
+      return ret;
+    }
+  } else {
+    return ret;
+  }
+
+  const bool upload_not_found = !upload_status;
+  if (!upload_not_found) {
+    auto acl = attrs.find(RGW_ATTR_ACL);
+    if (acl == attrs.end()) {
+      s->object_acl.create_default(s->bucket_owner.id,
+                                   s->bucket_owner.display_name);
+    } else {
+      ret = decode_policy(this, s->cct, acl->second, s->object_acl);
+      if (ret < 0) {
+        return ret;
+      }
+    }
+
+    auto [existing, resource] = rgw_check_policy_condition(this, s);
+    auto tags = attrs.find(RGW_ATTR_TAGS);
+    if ((existing || resource) && tags != attrs.end()) {
+      ret = rgw_iam_add_tags_from_bl(s, tags->second, existing, resource);
+      if (ret < 0) {
+        return ret;
+      }
+    }
+  }
+
+  const auto action = s->bucket->versioned() ||
+                              !s->object->get_instance().empty()
+                          ? rgw::IAM::s3GetObjectVersion
+                          : rgw::IAM::s3GetObject;
+  if (!verify_object_permission(this, s, action) ||
+      (upload_status == UploadStatus::IN_PROGRESS &&
+       !verify_object_permission(this, s, rgw::IAM::s3GetIncompleteUpload))) {
+    // The request processor overrides access denials for admins. Don't let
+    // that override send an unresolved upload into execute().
+    if (!upload_not_found || !s->auth.identity->is_admin()) {
+      return -EACCES;
+    }
+  }
+  return upload_not_found ? -ERR_NO_SUCH_UPLOAD : 0;
+}
+
+void RGWGetPart::execute(optional_yield y) { op_ret = read_part(y); }
+
+int RGWGetPart::read_part(optional_yield y)
+{
+  if (!upload_status) {
+    return -ERR_NO_SUCH_UPLOAD;
+  }
+  const auto mode = get_str_attribute(attrs, RGW_ATTR_CRYPT_MODE);
+  const auto* env = s->info.env;
+  int ret = rgw::get_part::validate_request(
+      *upload_status, storage_class, mode,
+      env->exists_prefix("HTTP_X_AMZ_SERVER_SIDE_ENCRYPTION_CUSTOMER_"),
+      env->exists_prefix("HTTP_X_AMZ_SERVER_SIDE_ENCRYPTION"));
+  if (ret < 0) {
+    return ret;
+  }
+
+  const RGWUploadPartInfo* active = nullptr;
+  if (*upload_status == UploadStatus::IN_PROGRESS) {
+    bool truncated = false;
+    int marker = 0;
+    ret = upload->list_parts(this, s->cct, 1, part_number - 1, &marker,
+                             &truncated, y);
+    if (ret < 0) {
+      return ret == -ENOENT ? -ERR_NO_SUCH_UPLOAD : ret;
+    }
+    auto& parts = upload->get_parts();
+    auto it = parts.find(part_number);
+    if (it == parts.end() || it->second->get_num() != part_number) {
+      return -ERR_NO_SUCH_PART;
+    }
+    auto& part = *it->second;
+    active = part.get_read_info();
+    if (!active) {
+      return -ERR_NOT_IMPLEMENTED;
+    }
+    part_etag = part.get_etag();
+    part_cksum = part.get_cksum();
+  }
+
+  auto read_op = s->object->get_read_op();
+  uint64_t raw_size = 0;
+  ret = read_op->prepare_part(this, y, part_number, active, attrs, raw_size);
+  if (ret < 0) {
+    return ret == -ENOTSUP ? -ERR_NOT_IMPLEMENTED : ret;
+  }
+  if (!active) {
+    part_etag = get_str_attribute(attrs, RGW_ATTR_ETAG);
+    if (auto i = attrs.find(RGW_ATTR_CKSUM); i != attrs.end()) {
+      try {
+        auto p = i->second.cbegin();
+        part_cksum.emplace().decode(p);
+      } catch (const buffer::error&) {
+        return -EIO;
+      }
+    }
+  }
+  if (part_etag.empty()) {
+    return -EIO;
+  }
+
+  bool compressed = false;
+  RGWCompressionInfo compression;
+  ret = rgw_compression_info_from_attrset(attrs, compressed, compression);
+  if (ret < 0) {
+    return ret;
+  }
+  encrypted_part_size = raw_size;
+  part_size = raw_size;
+  if (compressed) {
+    part_size = compression.orig_size;
+  } else if (!mode.empty()) {
+    rgw_calc_aead_obj_size(this, attrs, raw_size, false, &part_size);
+  }
+  s->obj_size = part_size;
+  end = static_cast<off_t>(part_size) - 1;
+  if (range_str) {
+    ret = parse_range();
+    if (ret < 0) {
+      return ret;
+    }
+  }
+  total_len = end + 1 - ofs;
+
+  struct Sink final : RGWGetObj_Filter {
+    RGWGetPart& op;
+
+    explicit Sink(RGWGetPart& op) : op(op) {}
+
+    int handle_data(bufferlist& bl, off_t offset, off_t len) override
+    {
+      return op.send_response_data(bl, offset, len);
+    }
+  } sink(*this);
+
+  RGWGetObj_Filter* filter = &sink;
+  std::optional<RGWGetObj_Decompress> decompress;
+  if (compressed) {
+    decompress.emplace(s->cct, &compression, partial_content, filter);
+    filter = &*decompress;
+  }
+  std::unique_ptr<RGWGetObj_Filter> decrypt;
+  if (!mode.empty()) {
+    // The read is already scoped to one part. The full object manifest
+    // would supply incorrect encryption boundaries here.
+    ret = get_decrypt_filter(&decrypt, filter, nullptr);
+    if (ret < 0) {
+      return ret;
+    }
+    if (!decrypt) {
+      return -ERR_NOT_IMPLEMENTED;
+    }
+    filter = decrypt.get();
+  }
+  if (!total_len) {
+    return 0;
+  }
+
+  off_t first = ofs, last = end;
+  ret = filter->fixup_range(first, last);
+  if (ret < 0) {
+    return ret;
+  }
+  ret = read_op->iterate(this, first, last, filter, y);
+  if (ret < 0) {
+    return ret;
+  }
+  return filter->flush();
 }
 
 int RGWListBucketMultiparts::verify_permission(optional_yield y)

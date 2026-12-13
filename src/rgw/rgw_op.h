@@ -37,6 +37,7 @@
 
 #include "rgw_cksum.h"
 #include "rgw_common.h"
+#include "rgw_get_part.h"
 #include "rgw_dmclock.h"
 
 struct rgw_crypt_src_identity;
@@ -2198,6 +2199,61 @@ public:
   std::string canonical_name() const override { return fmt::format("REST.{}.UPLOAD", s->info.method); }
   RGWOpType get_type() override { return RGW_OP_LIST_MULTIPART; }
   uint32_t op_mask() override { return RGW_OP_TYPE_READ; }
+};
+
+class RGWGetPart : public RGWOp {
+protected:
+  std::string upload_id;
+  std::unique_ptr<rgw::sal::MultipartUpload> upload;
+  uint32_t part_number{0}; // should accept only 1-10,000
+  std::string part_etag;
+  using UploadStatus = rgw::get_part::UploadStatus;
+  std::string storage_class;
+  std::optional<UploadStatus> upload_status;
+  std::optional<rgw::cksum::Cksum> part_cksum;
+
+  const char* range_str{nullptr};
+  off_t ofs{0};
+  off_t end{-1};
+  uint64_t part_size{0}; // Full plaintext part size for Content-Range.
+  uint64_t total_len{0}; // Number of bytes returned in the response.
+
+  rgw::sal::Attrs attrs;
+  bool partial_content{false};
+  std::string version_id;
+
+  // On-disk part size used to clamp ranges in the AEAD decrypt filter.
+  off_t encrypted_part_size{0};
+
+  virtual int get_params(optional_yield y) = 0;
+  virtual int send_response_data(bufferlist& bl, off_t ofs, off_t len) = 0;
+  virtual int get_decrypt_filter(std::unique_ptr<RGWGetObj_Filter>* filter,
+                                 RGWGetObj_Filter* cb,
+                                 bufferlist* manifest_bl) = 0;
+
+private:
+  int parse_range();
+  int find_completed_upload(optional_yield y);
+  int read_part(optional_yield y);
+
+public:
+  int verify_permission(optional_yield y) override;
+  void pre_exec() override;
+  void execute(optional_yield y) override;
+  void send_response() override = 0;
+
+  const char* name() const override { return "get_part"; }
+
+  std::string canonical_name() const override
+  {
+    return fmt::format("REST.{}.PART", s->info.method);
+  }
+
+  RGWOpType get_type() override { return RGW_OP_GET_PART; }
+
+  uint32_t op_mask() override { return RGW_OP_TYPE_READ; }
+
+  dmc::client_id dmclock_client() override { return dmc::client_id::data; }
 };
 
 class RGWListBucketMultiparts : public RGWOp {

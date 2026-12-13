@@ -755,6 +755,13 @@ public:
     FilterReadOp(std::unique_ptr<ReadOp> _next) : next(std::move(_next)) {}
     virtual ~FilterReadOp() = default;
 
+    int prepare_part(const DoutPrefixProvider* dpp, optional_yield y,
+                     uint32_t number, const RGWUploadPartInfo* active,
+                     Attrs& attrs, uint64_t& size) override
+    {
+      return next->prepare_part(dpp, y, number, active, attrs, size);
+    }
+
     virtual int prepare(optional_yield y, const DoutPrefixProvider* dpp) override;
     virtual int read(int64_t ofs, int64_t end, bufferlist& bl, optional_yield y,
 		     const DoutPrefixProvider* dpp) override;
@@ -957,6 +964,11 @@ protected:
 public:
   FilterMultipartPart(std::unique_ptr<MultipartPart> _next) : next(std::move(_next)) {}
   virtual ~FilterMultipartPart() = default;
+
+  const RGWUploadPartInfo* get_read_info() const override
+  {
+    return next->get_read_info();
+  }
 
   virtual uint32_t get_num() override { return next->get_num(); }
   virtual uint64_t get_size() override { return next->get_size(); }

@@ -280,6 +280,10 @@ target_link_libraries(unittest_rgw_crypto
   ${CRYPTO_LIBS}
   )
 
+add_executable(unittest_rgw_get_part test_rgw_get_part.cc)
+add_ceph_unittest(unittest_rgw_get_part)
+target_link_libraries(unittest_rgw_get_part ${rgw_libs} ${UNITTEST_LIBS})
+
 add_executable(unittest_rgw_range_projection test_rgw_range_projection.cc)
 add_ceph_unittest(unittest_rgw_range_projection)
 target_link_libraries(unittest_rgw_range_projection

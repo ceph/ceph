@@ -546,6 +546,22 @@ public:
   void send_response() override;
 };
 
+class RGWGetPart_ObjStore_S3 : public RGWGetPart_ObjStore {
+protected:
+  bool sent_header{false};
+  bool checksum_mode{false};
+  std::map<std::string, std::string> crypt_http_responses;
+
+public:
+  int get_params(optional_yield y) override;
+  void send_response() override;
+  int send_response_data(bufferlist& bl, off_t ofs, off_t len) override;
+
+  int get_decrypt_filter(std::unique_ptr<RGWGetObj_Filter>* filter,
+                         RGWGetObj_Filter* cb,
+                         bufferlist* manifest_bl) override;
+};
+
 class RGWListBucketMultiparts_ObjStore_S3 : public RGWListBucketMultiparts_ObjStore {
 public:
   RGWListBucketMultiparts_ObjStore_S3() {

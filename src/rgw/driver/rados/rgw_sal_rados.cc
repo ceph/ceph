@@ -4008,6 +4008,94 @@ int RadosObject::RadosReadOp::prepare(optional_yield y, const DoutPrefixProvider
   return ret;
 }
 
+int RadosObject::RadosReadOp::prepare_part(const DoutPrefixProvider* dpp,
+                                           optional_yield y, uint32_t number,
+                                           const RGWUploadPartInfo* active,
+                                           Attrs& attrs, uint64_t& size)
+{
+  // The authorized upload supplies the encryption context. Lengths,
+  // compression blocks, ETag and checksum must describe only this part.
+  attrs.erase(RGW_ATTR_CRYPT_ORIGINAL_SIZE);
+  attrs.erase(RGW_ATTR_CRYPT_PARTS);
+  attrs.erase(RGW_ATTR_COMPRESSION);
+  attrs.erase(RGW_ATTR_ETAG);
+  attrs.erase(RGW_ATTR_CKSUM);
+
+  RGWObjManifest manifest;
+  if (active) {
+    manifest = active->manifest;
+    if (!active->crypt_salt.empty()) {
+      std::vector<std::pair<uint32_t, std::string>> keys{
+          {number, active->crypt_salt}};
+      bufferlist bl;
+      ceph::encode(keys, bl);
+      attrs[RGW_ATTR_CRYPT_PART_NUMS] = std::move(bl);
+    }
+    if (!active->size) {
+      size = 0;
+      return 0;
+    }
+  } else {
+    try {
+      if (auto i = attrs.find(RGW_ATTR_MP_EMPTY_PART); i != attrs.end()) {
+        auto p = i->second.cbegin();
+        uint32_t empty_number;
+        ceph::decode(empty_number, p);
+        if (number == empty_number) {
+          std::string etag;
+          std::optional<rgw::cksum::Cksum> checksum;
+          ceph::decode(etag, p);
+          ceph::decode(checksum, p);
+          attrs[RGW_ATTR_ETAG].append(etag);
+          if (checksum) {
+            checksum->encode(attrs[RGW_ATTR_CKSUM]);
+          }
+          size = 0;
+          return 0;
+        }
+      }
+      auto i = attrs.find(RGW_ATTR_MANIFEST);
+      if (i == attrs.end()) {
+        return -ERR_NO_SUCH_PART;
+      }
+      auto p = i->second.cbegin();
+      manifest.decode(p);
+    } catch (const buffer::error&) {
+      return -EIO;
+    }
+  }
+
+  // Resolve the exact stripe interval and the part head, including any
+  // randomized prefix from a retried UploadPart. Unlike GetObject, never
+  // fall back to the full object and never replace the part's ETag.
+  RGWObjState* state = nullptr;
+  RGWObjManifest* part_manifest = nullptr;
+  int ret = RGWRados::get_part_obj_state(dpp, y, source->store->getRados(),
+                                         source->get_bucket()->get_info(), octx,
+                                         &manifest, number, nullptr, false,
+                                         &state, &part_manifest);
+  if (ret == -ERR_INVALID_PART || ret == -ENOENT) {
+    return -ERR_NO_SUCH_PART;
+  }
+  if (ret < 0) {
+    return ret;
+  }
+  if (!state->exists) {
+    return -ERR_NO_SUCH_PART;
+  }
+
+  // iterate() uses this cached single-part manifest with part-relative offsets.
+  parent_op.state.obj = state->obj;
+  size = state->size;
+  for (const auto* name : {RGW_ATTR_ETAG, RGW_ATTR_CKSUM, RGW_ATTR_COMPRESSION,
+                           RGW_ATTR_CRYPT_ORIGINAL_SIZE}) {
+    if (auto i = state->attrset.find(name); i != state->attrset.end()) {
+      attrs[name] = i->second;
+    }
+  }
+  return 0;
+}
+
 int RadosObject::RadosReadOp::read(int64_t ofs, int64_t end, bufferlist& bl, optional_yield y, const DoutPrefixProvider* dpp)
 {
   return parent_op.read(ofs, end, bl, y, dpp);
@@ -4612,6 +4700,7 @@ int RadosMultipartUpload::complete(const DoutPrefixProvider *dpp,
   uint64_t min_part_size = cct->_conf->rgw_multipart_min_part_size;
   auto etags_iter = part_etags.begin();
   rgw::sal::Attrs& attrs = target_obj->get_attrs();
+  attrs.erase(RGW_ATTR_MP_EMPTY_PART);
 
   // Check if this is AEAD encryption to track plaintext size
   bool is_aead = false;
@@ -4670,6 +4759,16 @@ int RadosMultipartUpload::complete(const DoutPrefixProvider *dpp,
       hash.Update((const unsigned char *)petag, sizeof(petag));
 
       RGWUploadPartInfo& obj_part = part->info;
+
+      // An empty last part has no stripe for obj_find_part() to visit.
+      if (obj_part.size == 0) {
+        bufferlist empty;
+        using ceph::encode;
+        encode(obj_part.num, empty);
+        encode(obj_part.etag, empty);
+        encode(obj_part.cksum, empty);
+        attrs[RGW_ATTR_MP_EMPTY_PART] = std::move(empty);
+      }
 
       /* update manifest for part */
       string oid = mp_obj.get_part(part->info.num);
@@ -4826,6 +4925,15 @@ int RadosMultipartUpload::complete(const DoutPrefixProvider *dpp,
   obj_op.meta.if_nomatch = if_nomatch;
 
   const req_context rctx{dpp, y, nullptr};
+  // Commit the upload identity with the manifest. For a sorted map of
+  // unique keys, endpoints 1 and size imply consecutive part numbers.
+  if (!part_etags.empty() && part_etags.begin()->first == 1 &&
+      part_etags.rbegin()->first == static_cast<int>(part_etags.size())) {
+    attrs[RGW_ATTR_MP_UPLOAD_ID] = completed_upload_id(*bucket, *target_obj,
+                                                       get_upload_id());
+  } else {
+    attrs.erase(RGW_ATTR_MP_UPLOAD_ID);
+  }
   ret = obj_op.write_meta(ofs, accounted_size, attrs, rctx, get_trace());
   if (ret < 0)
     return ret;

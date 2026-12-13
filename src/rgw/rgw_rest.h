@@ -466,6 +466,15 @@ public:
   int get_params(optional_yield y) override;
 };
 
+class RGWGetPart_ObjStore : public RGWGetPart {
+public:
+  RGWGetPart_ObjStore() {}
+
+  ~RGWGetPart_ObjStore() override {}
+
+  int get_params(optional_yield y) override;
+};
+
 class RGWListBucketMultiparts_ObjStore : public RGWListBucketMultiparts {
 public:
   RGWListBucketMultiparts_ObjStore() {}

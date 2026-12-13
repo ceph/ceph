@@ -52,6 +52,7 @@ struct rgw_pubsub_topic;
 struct RGWOIDCProviderInfo;
 struct RGWRoleInfo;
 class RGWGetObj_Filter;
+struct RGWUploadPartInfo;
 
 using RGWBucketListNameFilter = std::function<bool (const std::string&)>;
 
@@ -1191,6 +1192,15 @@ class Object {
       /** Prepare the Read op.  Must be called first */
       virtual int prepare(optional_yield y, const DoutPrefixProvider* dpp) = 0;
 
+      // Prepare iterate() on a single part, preserving its own ETag. Use the
+      // uploaded part record or the authorized completed object's attributes.
+      virtual int prepare_part(const DoutPrefixProvider* dpp, optional_yield y,
+                               uint32_t number, const RGWUploadPartInfo* active,
+                               Attrs& attrs, uint64_t& size)
+      {
+        return -ENOTSUP;
+      }
+
       /** Synchronous read. Read from @a ofs to @a end (inclusive)
        * into @a bl. Length is `end - ofs + 1`. */
       virtual int read(int64_t ofs, int64_t end, bufferlist& bl,
@@ -1515,6 +1525,21 @@ class Object {
     }
 };
 
+// Bind the ID to its destination so copied attributes cannot identify a
+// different key or version as the original upload. Normalize null versions.
+inline bufferlist completed_upload_id(const rgw::sal::Bucket& bucket,
+                                      const rgw::sal::Object& obj,
+                                      const std::string& upload_id)
+{
+  bufferlist bl;
+  using ceph::encode;
+  encode(bucket.get_bucket_id(), bl);
+  encode(obj.get_name(), bl);
+  encode(obj.get_instance() == "null" ? std::string{} : obj.get_instance(), bl);
+  encode(upload_id, bl);
+  return bl;
+}
+
 /**
  * @brief Abstraction of a single part of a multipart upload
  */
@@ -1523,6 +1548,8 @@ public:
   MultipartPart() = default;
   virtual ~MultipartPart() = default;
 
+  // Drivers without part reads must not fall back to reading the entire key.
+  virtual const RGWUploadPartInfo* get_read_info() const { return nullptr; }
   /** Get the part number of this part */
   virtual uint32_t get_num() = 0;
   /** Get the size of this part */
