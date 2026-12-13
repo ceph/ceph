@@ -714,6 +714,18 @@ class TestApplyOAuth2ProxyYaml:
         mock_apply_misc.assert_not_called()
 
 
+@mock.patch("orchestrator.module.OrchestratorCli._apply_misc")
+def test_apply_forwards_force(mock_apply_misc):
+    mock_apply_misc.return_value = HandleCommandResult(stdout="ok")
+    cli = OrchestratorCli('orchestrator', 0, 0)
+    res = cli.apply_misc(
+        force=True,
+        inbuf="service_type: crash\nplacement:\n  count: 1\n",
+    )
+    assert res.retval == 0
+    assert mock_apply_misc.call_args.args[5] is True
+
+
 @mock.patch("orchestrator.module.OrchestratorCli.cert_store_set_pair")
 class TestCertStoreCertKeySet:
 
