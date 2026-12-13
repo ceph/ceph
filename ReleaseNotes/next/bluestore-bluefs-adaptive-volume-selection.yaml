@@ -1,0 +1,9 @@
+release-notes:
+  section:
+    bluestore:
+      notes:
+        - |
+          With `bluestore_volume_selection_policy` set to `adaptive`, BlueFS
+          prefers the dedicated DB device for SSTs at every RocksDB level
+          while reserving space for the RocksDB WAL. The spillover cleaner
+          honors the same reservation.

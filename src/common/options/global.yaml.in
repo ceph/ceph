@@ -4827,9 +4827,8 @@ options:
   level: advanced
   desc: Idle time in seconds before the BlueFS spillover cleaner wakes
     up for the next scan cycle.
-  long_desc: When no spillover files remain to migrate, the cleaner enters an idle
-    sleep state for this duration. Once the idle period expires, it wakes up, scans
-    for spillover files, and resumes migration if needed.
+  long_desc: When a scan does not migrate any files, the cleaner waits this long
+    before scanning again.
   default: 1200
   min: 0
   see_also:
@@ -6576,13 +6575,16 @@ options:
     overriding RocksDB level granularity and placing a high levels' data on a faster device
     even when the level doesn't completely fit there. The 'fit_to_fast' policy enables
     using 100% of faster device capacity and allows the user to enable the 'level_compaction_dynamic_level_bytes'
-    RocksDB option.
+    RocksDB option. The 'adaptive' policy prefers the DB device for all RocksDB
+    levels and shares a WAL reservation with the spillover cleaner. The policy
+    is selected when BlueStore opens.
   default: use_some_extra
   enum_values:
   - rocksdb_original
   - use_some_extra
   - use_some_extra_enforced
   - fit_to_fast
+  - adaptive
   with_legacy: true
 - name: bluestore_volume_selection_reserved_factor
   type: float
