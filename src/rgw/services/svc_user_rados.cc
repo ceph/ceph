@@ -631,7 +631,36 @@ int RGWSI_User_RADOS::remove_uid_index(const RGWUserInfo& user_info, RGWObjVersi
   const rgw_pool& pool = svc.zone->get_zone_params().user_uid_pool;
   const std::string key = get_meta_key(user_info.user_id);
   int ret = rgw_delete_system_obj(dpp, svc.sysobj, pool, key, objv_tracker, y);
-  if (ret == -ENOENT || ret  == -ECANCELED) {
+  if (ret == -ECANCELED) {
+    // cls_version reads a missing object as version 0, so a guarded delete of
+    // a user that is already gone also returns -ECANCELED. Only that case is
+    // success. An object that still exists was modified after it was read,
+    // and this removal must not report success over it. Stat in RADOS: the
+    // sysobj cache can still hold the user after it has been removed.
+    rgw_raw_obj obj(pool, key);
+    rgw_rados_ref ref;
+    int r = rgw_get_rados_ref(dpp, rados, obj, &ref);
+    if (r < 0) {
+      return r;
+    }
+    uint64_t size = 0;
+    struct timespec mtime_ts;
+    librados::ObjectReadOperation op;
+    op.stat2(&size, &mtime_ts, nullptr);
+    r = ref.operate(dpp, std::move(op), nullptr, y);
+    if (r == -ENOENT) {
+      return 0; // success but no mdlog entry
+    }
+    if (r < 0) {
+      ldpp_dout(dpp, 0) << "ERROR: could not remove " << user_info.user_id
+          << ": " << cpp_strerror(r) << dendl;
+      return r;
+    }
+    ldpp_dout(dpp, 0) << "ERROR: could not remove " << user_info.user_id
+        << ": the user was modified during its removal" << dendl;
+    return -ERR_CONCURRENT_MODIFICATION;
+  }
+  if (ret == -ENOENT) {
     return 0; // success but no mdlog entry
   }
   if (ret < 0) {
