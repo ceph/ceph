@@ -411,6 +411,7 @@ class CephadmUpgrade:
         'UPGRADE_OSD_NO_VERSION',
         'UPGRADE_KEY_ROTATION',
         'UPGRADE_INCOMPATIBLE_HOST_CPU',
+        # size==min_size (or similar) makes ok-to-stop structurally impossible
         'UPGRADE_OSD_OK_TO_STOP_UNSATISFIABLE',
     ]
 
