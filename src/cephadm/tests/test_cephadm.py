@@ -4288,6 +4288,66 @@ class TestZapOsds(object):
         )
         assert zapped == []
 
+    def test_zaps_lvm_with_legacy_ceph_device_field(self):
+        # Squid 19.2.3 cephadm required ceph_device_lvm while ceph-volume
+        # still emitted ceph_device, so a matching LV was ignored.
+        zapped = self._run(
+            inventory=[
+                {
+                    'path': '/dev/vdb',
+                    'ceph_device': True,
+                    'lvs': [{'name': 'osd-block-1', 'cluster_fsid': self.FSID}],
+                },
+            ],
+            raw_list={},
+        )
+        assert zapped == ['/dev/vdb']
+
+    def test_zaps_lvm_when_device_flag_is_false(self):
+        zapped = self._run(
+            inventory=[
+                {
+                    'path': '/dev/vdb',
+                    'ceph_device_lvm': False,
+                    'lvs': [{'name': 'osd-block-1', 'cluster_fsid': self.FSID}],
+                },
+            ],
+            raw_list={},
+        )
+        assert zapped == ['/dev/vdb']
+
+    def test_does_not_zap_lvm_from_another_cluster(self):
+        zapped = self._run(
+            inventory=[
+                {
+                    'path': '/dev/vdb',
+                    'ceph_device_lvm': True,
+                    'lvs': [{
+                        'name': 'osd-block-1',
+                        'cluster_fsid': self.OTHER_FSID,
+                    }],
+                },
+            ],
+            raw_list={},
+        )
+        assert zapped == []
+
+    def test_does_not_zap_disk_shared_with_non_ceph_lv(self):
+        zapped = self._run(
+            inventory=[
+                {
+                    'path': '/dev/vdb',
+                    'ceph_device_lvm': True,
+                    'lvs': [
+                        {'name': 'osd-block-1', 'cluster_fsid': self.FSID},
+                        {'name': 'data', 'comment': 'not used by ceph'},
+                    ],
+                },
+            ],
+            raw_list={},
+        )
+        assert zapped == []
+
 
 class TestGapListTimer:
     def _deploy(self, tmp_path, gap_list):

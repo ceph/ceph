@@ -4997,6 +4997,20 @@ def command_rm_daemon(ctx):
 ##################################
 
 
+def _lv_belongs_to_fsid(lv: Any, fsid: str) -> bool:
+    """True when an inventory LV is an OSD for this cluster.
+
+    ``cluster_fsid`` is the tag ceph-volume stores on the LV. The separate
+    ``ceph_device`` / ``ceph_device_lvm`` boolean is not required: it was
+    renamed, and a cephadm that looks up only the new name matches nothing
+    against a ceph-volume that still emits the old one.
+    """
+    if not isinstance(lv, dict):
+        return False
+    lv_fsid = lv.get('cluster_fsid')
+    return isinstance(lv_fsid, str) and lv_fsid == fsid
+
+
 def _zap(ctx: CephadmContext, what: str) -> None:
     mounts = get_container_mounts_for_type(
         ctx, ctx.fsid, 'clusterless-ceph-volume'
@@ -5028,16 +5042,26 @@ def _zap_osds(ctx: CephadmContext) -> None:
         ls = json.loads(out)
     except ValueError as e:
         raise Error(f'Invalid JSON in ceph-volume inventory: {e}')
+    if not isinstance(ls, list):
+        raise Error('Invalid JSON in ceph-volume inventory: expected list')
 
     for i in ls:
-        matches = [lv.get('cluster_fsid') == ctx.fsid and i.get('ceph_device_lvm') for lv in i.get('lvs', [])]
-        if any(matches) and all(matches):
-            _zap(ctx, i.get('path'))
-        elif any(matches):
-            lv_names = [lv['name'] for lv in i.get('lvs', [])]
-            # TODO: we need to map the lv_names back to device paths (the vg
-            # id isn't part of the output here!)
-            logger.warning(f'Not zapping LVs (not implemented): {lv_names}')
+        if not isinstance(i, dict):
+            continue
+        lvs = i.get('lvs') or []
+        if not isinstance(lvs, list) or not lvs:
+            continue
+        owned = [_lv_belongs_to_fsid(lv, ctx.fsid) for lv in lvs]
+        # Every LV on the disk belongs to this cluster: zap the disk.
+        # A disk that also holds another cluster's LV, or a non-Ceph LV,
+        # is not wiped as a whole.
+        if all(owned):
+            path = i.get('path')
+            if path:
+                _zap(ctx, path)
+        elif any(owned):
+            lv_names = [lv.get('name') for lv in lvs if isinstance(lv, dict)]
+            logger.warning(f'Not zapping whole device; LVs are mixed: {lv_names}')
 
     c = get_ceph_volume_container(ctx,
                                   args=['raw', 'list', '--format', 'json'],
