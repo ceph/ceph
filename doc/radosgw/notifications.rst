@@ -79,8 +79,14 @@ which tells the client that it may retry later.
 
 .. note:: If the notification fails with an error, cannot be delivered, or
    times out, it is retried until it is successfully acknowledged.
-   You can control its retry with ``time_to_live``/``max_retries`` to have a time/retry limit and
-   control the retry frequency with ``retry_sleep_duration``.
+   Control retry and retention with the topic attributes ``time_to_live``,
+   ``max_retries``, and ``retry_sleep_duration`` (see `Create a Topic`_).
+   Those attributes default to these global settings (``0`` means indefinite
+   retention / retries / no delay between retries):
+
+   .. confval:: rgw_topic_persistency_time_to_live
+   .. confval:: rgw_topic_persistency_max_retries
+   .. confval:: rgw_topic_persistency_sleep_duration
 
 .. tip:: To minimize the latency added by asynchronous notification, we
    recommend placing the "log" pool on fast media.
@@ -174,25 +180,12 @@ Notification Performance Statistics
 Configuration Options
 ---------------------
 
-The following are the main global configuration options for bucket
-notifications (Kafka, HTTP, and persistent delivery). AMQP endpoints are
-configured per topic (exchange, ack level, and so on); there are no
-AMQP-specific central ``rgw_*`` confvals.
-
-Persistent delivery
-~~~~~~~~~~~~~~~~~~~
-
-Defaults for persistent (asynchronous) topic retry/retention. A value of
-``0`` means indefinite retention / retries / no delay, as noted in each
-option's description. Per-topic ``CreateTopic`` attributes override these
-globals. Queue sharding and ownership refresh are listed under
-`Persistent bucket notifications`_ above
+The following are the main global settings for bucket notifications
+(Kafka, HTTP, and persistent delivery). Persistency retry defaults are
+documented in the note above. Queue sharding and ownership refresh are
+listed under `Persistent bucket notifications`_
 (``rgw_bucket_persistent_notif_num_shards``,
 ``rgw_topic_ownership_update_period``).
-
-.. confval:: rgw_topic_persistency_time_to_live
-.. confval:: rgw_topic_persistency_max_retries
-.. confval:: rgw_topic_persistency_sleep_duration
 
 HTTP
 ~~~~
@@ -237,8 +230,7 @@ HTTPS, or use this only on a trusted private network:
 .. confval:: rgw_allow_notification_secrets_in_cleartext
 
 Topic naming and publish-policy options used by the REST API are documented
-with Create a Topic (``rgw_relaxed_topic_names``,
-``rgw_topic_require_publish_policy``).
+under `Create a Topic`_.
 
 Bucket Notification REST API
 ----------------------------
