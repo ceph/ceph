@@ -1,6 +1,10 @@
 roles:
-- [mon.a,        mds.a, mgr.x, osd.0, osd.1, osd.2, osd.3, osd.4]
-- [mon.b, mon.c, mds.b, mgr.y, osd.5, osd.6, osd.7, osd.8, osd.9]
+# Four OSDs per host, matching the four scratch LVs on gibba-class
+# machines. A fifth OSD has no device, so its 100GiB bluestore file lands
+# on the root filesystem. radosbench then fills the root disk and the mon
+# on that host aborts with ENOSPC.
+- [mon.a,        mds.a, mgr.x, osd.0, osd.1, osd.2, osd.3]
+- [mon.b, mon.c, mds.b, mgr.y, osd.4, osd.5, osd.6, osd.7]
 - [client.0]
 # need to handle pruning if we want a client with older binaries
 #- [client.1]
