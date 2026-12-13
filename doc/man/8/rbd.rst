@@ -755,6 +755,21 @@ The *journal-name* is *image-id*.
 You may specify each name individually, using --pool, --namespace, --image, and
 --snap options, but this is discouraged in favor of the above spec syntax.
 
+For commands that offer ``--literal-image-name``, pass it to use an existing
+image whose name contains a spec separator such as ``@``. The positional image
+argument is then treated as the entire image name. Specify the pool,
+namespace, and snapshot separately with ``--pool``, ``--namespace``, and
+``--snap`` where applicable. Do not combine this option with ``--image``.
+For commands that take both a source image and a destination image, the option
+applies only to the source image. For ``import-diff``, it applies to the existing
+image that receives the diff.
+
+For example, to inspect the image named ``foo@bar`` and then its snapshot
+named ``daily``::
+
+  rbd info --pool rbd --literal-image-name 'foo@bar'
+  rbd info --pool rbd --literal-image-name --snap daily 'foo@bar'
+
 Striping
 ========
 

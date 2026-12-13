@@ -30,7 +30,8 @@ _rbd()
 			# treat help request as a special case
 			help_request="true"
 			continue
-		elif [[ $(echo ${_rbd_global_options} | grep "|${word}|") ]]; then
+		elif [[ "${word}" == "--literal-image-name" ||
+		        $(echo ${_rbd_global_options} | grep "|${word}|") ]]; then
 			# skip flag option
 			continue
 		elif [[ "x${word:0:1}" == "x-" ]]; then

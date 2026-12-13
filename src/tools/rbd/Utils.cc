@@ -367,6 +367,15 @@ int get_pool_generic_snapshot_names(const po::variables_map &vm,
   std::string snap_key = (mod == at::ARGUMENT_MODIFIER_DEST ?
     at::DEST_SNAPSHOT_NAME : at::SNAPSHOT_NAME);
 
+  bool literal_image_name = generic_key == at::IMAGE_NAME &&
+                            vm.count(at::LITERAL_IMAGE_NAME) &&
+                            vm[at::LITERAL_IMAGE_NAME].as<bool>();
+  if (literal_image_name && vm.count(generic_key)) {
+    std::cerr << "rbd: --literal-image-name cannot be used with --image"
+              << std::endl;
+    return -EINVAL;
+  }
+
   if (vm.count(pool_key) && pool_name != nullptr) {
     *pool_name = vm[pool_key].as<std::string>();
   }
@@ -396,7 +405,9 @@ int get_pool_generic_snapshot_names(const po::variables_map &vm,
   if (generic_name != nullptr && spec_arg_index != nullptr &&
       generic_name->empty()) {
     std::string spec = get_positional_argument(vm, (*spec_arg_index)++);
-    if (!spec.empty()) {
+    if (literal_image_name) {
+      *generic_name = std::move(spec);
+    } else if (!spec.empty()) {
       r = extract_spec(spec, pool_name, namespace_name, generic_name, snap_name,
                        spec_validation);
       if (r < 0) {
@@ -405,7 +416,7 @@ int get_pool_generic_snapshot_names(const po::variables_map &vm,
     }
   }
 
-  if (generic_name != nullptr && generic_name_required &&
+  if (generic_name != nullptr && (generic_name_required || literal_image_name) &&
       generic_name->empty()) {
     std::string prefix = at::get_description_prefix(mod);
     std::cerr << "rbd: "

@@ -176,36 +176,38 @@
   $ rbd help | grep '^    [a-z]' | sed 's/^    \([a-z -]*[a-z]\).*/\1/g' | while read -r line; do echo rbd help $line ; rbd help $line; done
   rbd help bench
   usage: rbd bench [--pool <pool>] [--namespace <namespace>] [--image <image>] 
-                   [--io-size <io-size>] [--io-threads <io-threads>] 
-                   [--io-total <io-total>] [--io-pattern <io-pattern>] 
-                   [--rw-mix-read <rw-mix-read>] 
+                   [--literal-image-name] [--io-size <io-size>] 
+                   [--io-threads <io-threads>] [--io-total <io-total>] 
+                   [--io-pattern <io-pattern>] [--rw-mix-read <rw-mix-read>] 
                    [--pattern-byte <pattern-byte>] --io-type <io-type> 
                    <image-spec> 
   
   Simple benchmark.
   
   Positional arguments
-    <image-spec>         image specification
-                         (example: [<pool-name>/[<namespace>/]]<image-name>)
+    <image-spec>          image specification
+                          (example: [<pool-name>/[<namespace>/]]<image-name>)
   
   Optional arguments
-    -p [ --pool ] arg    pool name
-    --namespace arg      namespace name
-    --image arg          image name
-    --io-size arg        IO size (in B/K/M/G) (< 4G) [default: 4K]
-    --io-threads arg     ios in flight [default: 16]
-    --io-total arg       total size for IO (in B/K/M/G/T) [default: 1G]
-    --io-pattern arg     IO pattern (rand, seq, or full-seq) [default: seq]
-    --rw-mix-read arg    read proportion in readwrite (<= 100) [default: 50]
-    --pattern-byte arg   which byte value to write (integer between 0-255, rand
-                         or rand-str [default: rand]
-    --io-type arg        IO type (read, write, or readwrite(rw))
+    -p [ --pool ] arg     pool name
+    --namespace arg       namespace name
+    --image arg           image name
+    --literal-image-name  treat the positional image name literally (use separate
+                          options for pool, namespace, and snapshot)
+    --io-size arg         IO size (in B/K/M/G) (< 4G) [default: 4K]
+    --io-threads arg      ios in flight [default: 16]
+    --io-total arg        total size for IO (in B/K/M/G/T) [default: 1G]
+    --io-pattern arg      IO pattern (rand, seq, or full-seq) [default: seq]
+    --rw-mix-read arg     read proportion in readwrite (<= 100) [default: 50]
+    --pattern-byte arg    which byte value to write (integer between 0-255, rand
+                          or rand-str [default: rand]
+    --io-type arg         IO type (read, write, or readwrite(rw))
   
   rbd help children
   usage: rbd children [--pool <pool>] [--namespace <namespace>] 
-                      [--image <image>] [--snap <snap>] [--image-id <image-id>] 
-                      [--snap-id <snap-id>] [--all] [--descendants] 
-                      [--format <format>] [--pretty-format] 
+                      [--image <image>] [--literal-image-name] [--snap <snap>] 
+                      [--image-id <image-id>] [--snap-id <snap-id>] [--all] 
+                      [--descendants] [--format <format>] [--pretty-format] 
                       <image-or-snap-spec> 
   
   Display children of an image or its snapshot.
@@ -219,6 +221,8 @@
     -p [ --pool ] arg     pool name
     --namespace arg       namespace name
     --image arg           image name
+    --literal-image-name  treat the positional image name literally (use separate
+                          options for pool, namespace, and snapshot)
     --snap arg            snapshot name
     --image-id arg        image id
     --snap-id arg         snapshot id
@@ -229,7 +233,7 @@
   
   rbd help clone
   usage: rbd clone [--pool <pool>] [--namespace <namespace>] [--image <image>] 
-                   [--snap <snap>] [--snap-id <snap-id>] 
+                   [--literal-image-name] [--snap <snap>] [--snap-id <snap-id>] 
                    [--dest-pool <dest-pool>] [--dest-namespace <dest-namespace>] 
                    [--dest <dest>] [--order <order>] 
                    [--object-size <object-size>] 
@@ -256,6 +260,8 @@
     -p [ --pool ] arg         source pool name
     --namespace arg           source namespace name
     --image arg               source image name
+    --literal-image-name      treat the positional image name literally (use
+                              separate options for pool, namespace, and snapshot)
     --snap arg                source snapshot name
     --snap-id arg             source snapshot id
     --dest-pool arg           destination pool name
@@ -322,74 +328,82 @@
   
   rbd help config image get
   usage: rbd config image get [--pool <pool>] [--namespace <namespace>] 
-                              [--image <image>] 
+                              [--image <image>] [--literal-image-name] 
                               <image-spec> <key> 
   
   Get an image-level configuration override.
   
   Positional arguments
-    <image-spec>         image specification
-                         (example: [<pool-name>/[<namespace>/]]<image-name>)
-    <key>                config key
+    <image-spec>          image specification
+                          (example: [<pool-name>/[<namespace>/]]<image-name>)
+    <key>                 config key
   
   Optional arguments
-    -p [ --pool ] arg    pool name
-    --namespace arg      namespace name
-    --image arg          image name
+    -p [ --pool ] arg     pool name
+    --namespace arg       namespace name
+    --image arg           image name
+    --literal-image-name  treat the positional image name literally (use separate
+                          options for pool, namespace, and snapshot)
   
   rbd help config image list
   usage: rbd config image list [--pool <pool>] [--namespace <namespace>] 
-                               [--image <image>] [--format <format>] 
-                               [--pretty-format] 
+                               [--image <image>] [--literal-image-name] 
+                               [--format <format>] [--pretty-format] 
                                <image-spec> 
   
   List image-level configuration overrides.
   
   Positional arguments
-    <image-spec>         image specification
-                         (example: [<pool-name>/[<namespace>/]]<image-name>)
+    <image-spec>          image specification
+                          (example: [<pool-name>/[<namespace>/]]<image-name>)
   
   Optional arguments
-    -p [ --pool ] arg    pool name
-    --namespace arg      namespace name
-    --image arg          image name
-    --format arg         output format (plain, json, or xml) [default: plain]
-    --pretty-format      pretty formatting (json and xml)
+    -p [ --pool ] arg     pool name
+    --namespace arg       namespace name
+    --image arg           image name
+    --literal-image-name  treat the positional image name literally (use separate
+                          options for pool, namespace, and snapshot)
+    --format arg          output format (plain, json, or xml) [default: plain]
+    --pretty-format       pretty formatting (json and xml)
   
   rbd help config image remove
   usage: rbd config image remove [--pool <pool>] [--namespace <namespace>] 
-                                 [--image <image>] 
+                                 [--image <image>] [--literal-image-name] 
                                  <image-spec> <key> 
   
   Remove an image-level configuration override.
   
   Positional arguments
-    <image-spec>         image specification
-                         (example: [<pool-name>/[<namespace>/]]<image-name>)
-    <key>                config key
+    <image-spec>          image specification
+                          (example: [<pool-name>/[<namespace>/]]<image-name>)
+    <key>                 config key
   
   Optional arguments
-    -p [ --pool ] arg    pool name
-    --namespace arg      namespace name
-    --image arg          image name
+    -p [ --pool ] arg     pool name
+    --namespace arg       namespace name
+    --image arg           image name
+    --literal-image-name  treat the positional image name literally (use separate
+                          options for pool, namespace, and snapshot)
   
   rbd help config image set
   usage: rbd config image set [--pool <pool>] [--namespace <namespace>] 
-                              [--image <image>] 
+                              [--image <image>] [--literal-image-name] 
                               <image-spec> <key> <value> 
   
   Set an image-level configuration override.
   
   Positional arguments
-    <image-spec>         image specification
-                         (example: [<pool-name>/[<namespace>/]]<image-name>)
-    <key>                config key
-    <value>              config value
+    <image-spec>          image specification
+                          (example: [<pool-name>/[<namespace>/]]<image-name>)
+    <key>                 config key
+    <value>               config value
   
   Optional arguments
-    -p [ --pool ] arg    pool name
-    --namespace arg      namespace name
-    --image arg          image name
+    -p [ --pool ] arg     pool name
+    --namespace arg       namespace name
+    --image arg           image name
+    --literal-image-name  treat the positional image name literally (use separate
+                          options for pool, namespace, and snapshot)
   
   rbd help config pool get
   usage: rbd config pool get <pool-name> <key> 
@@ -434,9 +448,10 @@
   
   rbd help copy
   usage: rbd copy [--pool <pool>] [--namespace <namespace>] [--image <image>] 
-                  [--snap <snap>] [--dest-pool <dest-pool>] 
-                  [--dest-namespace <dest-namespace>] [--dest <dest>] 
-                  [--order <order>] [--object-size <object-size>] 
+                  [--literal-image-name] [--snap <snap>] 
+                  [--dest-pool <dest-pool>] [--dest-namespace <dest-namespace>] 
+                  [--dest <dest>] [--order <order>] 
+                  [--object-size <object-size>] 
                   [--image-feature <image-feature>] [--image-shared] 
                   [--stripe-unit <stripe-unit>] [--stripe-count <stripe-count>] 
                   [--data-pool <data-pool>] 
@@ -462,6 +477,9 @@
     -p [ --pool ] arg            source pool name
     --namespace arg              source namespace name
     --image arg                  source image name
+    --literal-image-name         treat the positional image name literally (use
+                                 separate options for pool, namespace, and
+                                 snapshot)
     --snap arg                   source snapshot name
     --dest-pool arg              destination pool name
     --dest-namespace arg         destination namespace name
@@ -534,7 +552,7 @@
   
   rbd help deep copy
   usage: rbd deep copy [--pool <pool>] [--namespace <namespace>] 
-                       [--image <image>] [--snap <snap>] 
+                       [--image <image>] [--literal-image-name] [--snap <snap>] 
                        [--dest-pool <dest-pool>] 
                        [--dest-namespace <dest-namespace>] [--dest <dest>] 
                        [--order <order>] [--object-size <object-size>] 
@@ -563,6 +581,9 @@
     -p [ --pool ] arg            source pool name
     --namespace arg              source namespace name
     --image arg                  source image name
+    --literal-image-name         treat the positional image name literally (use
+                                 separate options for pool, namespace, and
+                                 snapshot)
     --snap arg                   source snapshot name
     --dest-pool arg              destination pool name
     --dest-namespace arg         destination namespace name
@@ -713,8 +734,9 @@
   
   rbd help diff
   usage: rbd diff [--pool <pool>] [--namespace <namespace>] [--image <image>] 
-                  [--snap <snap>] [--from-snap <from-snap>] [--whole-object] 
-                  [--format <format>] [--pretty-format] 
+                  [--literal-image-name] [--snap <snap>] 
+                  [--from-snap <from-snap>] [--whole-object] [--format <format>] 
+                  [--pretty-format] 
                   <image-or-snap-spec> 
   
   Print extents that differ since a previous snap, or image creation.
@@ -728,6 +750,8 @@
     -p [ --pool ] arg     pool name
     --namespace arg       namespace name
     --image arg           image name
+    --literal-image-name  treat the positional image name literally (use separate
+                          options for pool, namespace, and snapshot)
     --snap arg            snapshot name
     --from-snap arg       snapshot starting point
     --whole-object        compare whole object
@@ -736,9 +760,9 @@
   
   rbd help disk-usage
   usage: rbd disk-usage [--pool <pool>] [--namespace <namespace>] 
-                        [--image <image>] [--snap <snap>] [--format <format>] 
-                        [--pretty-format] [--from-snap <from-snap>] [--exact] 
-                        [--merge-snapshots] 
+                        [--image <image>] [--literal-image-name] [--snap <snap>] 
+                        [--format <format>] [--pretty-format] 
+                        [--from-snap <from-snap>] [--exact] [--merge-snapshots] 
                         <image-or-snap-spec> 
   
   Show disk usage stats for pool, image or snapshot.
@@ -752,6 +776,8 @@
     -p [ --pool ] arg     pool name
     --namespace arg       namespace name
     --image arg           image name
+    --literal-image-name  treat the positional image name literally (use separate
+                          options for pool, namespace, and snapshot)
     --snap arg            snapshot name
     --format arg          output format (plain, json, or xml) [default: plain]
     --pretty-format       pretty formatting (json and xml)
@@ -761,29 +787,32 @@
   
   rbd help encryption format
   usage: rbd encryption format [--pool <pool>] [--namespace <namespace>] 
-                               [--image <image>] [--cipher-alg <cipher-alg>] 
+                               [--image <image>] [--literal-image-name] 
+                               [--cipher-alg <cipher-alg>] 
                                <image-spec> <format> <passphrase-file> 
   
   Format image to an encrypted format.
   
   Positional arguments
-    <image-spec>         image specification
-                         (example: [<pool-name>/[<namespace>/]]<image-name>)
-    <format>             encryption format [possible values: luks1, luks2]
-    <passphrase-file>    path of file containing passphrase for unlocking the
-                         image
+    <image-spec>          image specification
+                          (example: [<pool-name>/[<namespace>/]]<image-name>)
+    <format>              encryption format [possible values: luks1, luks2]
+    <passphrase-file>     path of file containing passphrase for unlocking the
+                          image
   
   Optional arguments
-    -p [ --pool ] arg    pool name
-    --namespace arg      namespace name
-    --image arg          image name
-    --cipher-alg arg     encryption algorithm [possible values: aes-128, aes-256
-                         (default)]
+    -p [ --pool ] arg     pool name
+    --namespace arg       namespace name
+    --image arg           image name
+    --literal-image-name  treat the positional image name literally (use separate
+                          options for pool, namespace, and snapshot)
+    --cipher-alg arg      encryption algorithm [possible values: aes-128, aes-256
+                          (default)]
   
   rbd help export
   usage: rbd export [--pool <pool>] [--namespace <namespace>] [--image <image>] 
-                    [--snap <snap>] [--path <path>] [--no-progress] 
-                    [--export-format <export-format>] 
+                    [--literal-image-name] [--snap <snap>] [--path <path>] 
+                    [--no-progress] [--export-format <export-format>] 
                     <source-image-or-snap-spec> <path-name> 
   
   Export image to file.
@@ -799,6 +828,9 @@
     -p [ --pool ] arg            source pool name
     --namespace arg              source namespace name
     --image arg                  source image name
+    --literal-image-name         treat the positional image name literally (use
+                                 separate options for pool, namespace, and
+                                 snapshot)
     --snap arg                   source snapshot name
     --path arg                   export file (or '-' for stdout)
     --no-progress                disable progress output
@@ -806,7 +838,8 @@
   
   rbd help export-diff
   usage: rbd export-diff [--pool <pool>] [--namespace <namespace>] 
-                         [--image <image>] [--snap <snap>] [--path <path>] 
+                         [--image <image>] [--literal-image-name] 
+                         [--snap <snap>] [--path <path>] 
                          [--from-snap <from-snap>] [--whole-object] 
                          [--no-progress] 
                          <source-image-or-snap-spec> <path-name> 
@@ -824,6 +857,9 @@
     -p [ --pool ] arg            source pool name
     --namespace arg              source namespace name
     --image arg                  source image name
+    --literal-image-name         treat the positional image name literally (use
+                                 separate options for pool, namespace, and
+                                 snapshot)
     --snap arg                   source snapshot name
     --path arg                   export file (or '-' for stdout)
     --from-snap arg              snapshot starting point
@@ -832,25 +868,27 @@
   
   rbd help feature disable
   usage: rbd feature disable [--pool <pool>] [--namespace <namespace>] 
-                             [--image <image>] 
+                             [--image <image>] [--literal-image-name] 
                              <image-spec> <features> [<features> ...] 
   
   Disable the specified image feature.
   
   Positional arguments
-    <image-spec>         image specification
-                         (example: [<pool-name>/[<namespace>/]]<image-name>)
-    <features>           image features
-                         [exclusive-lock, object-map, journaling]
+    <image-spec>          image specification
+                          (example: [<pool-name>/[<namespace>/]]<image-name>)
+    <features>            image features
+                          [exclusive-lock, object-map, journaling]
   
   Optional arguments
-    -p [ --pool ] arg    pool name
-    --namespace arg      namespace name
-    --image arg          image name
+    -p [ --pool ] arg     pool name
+    --namespace arg       namespace name
+    --image arg           image name
+    --literal-image-name  treat the positional image name literally (use separate
+                          options for pool, namespace, and snapshot)
   
   rbd help feature enable
   usage: rbd feature enable [--pool <pool>] [--namespace <namespace>] 
-                            [--image <image>] 
+                            [--image <image>] [--literal-image-name] 
                             [--journal-splay-width <journal-splay-width>] 
                             [--journal-object-size <journal-object-size>] 
                             [--journal-pool <journal-pool>] 
@@ -868,13 +906,16 @@
     -p [ --pool ] arg         pool name
     --namespace arg           namespace name
     --image arg               image name
+    --literal-image-name      treat the positional image name literally (use
+                              separate options for pool, namespace, and snapshot)
     --journal-splay-width arg number of active journal objects
     --journal-object-size arg size of journal objects [4K <= size <= 64M]
     --journal-pool arg        pool for journal objects
   
   rbd help flatten
   usage: rbd flatten [--pool <pool>] [--namespace <namespace>] [--image <image>] 
-                     [--no-progress] [--encryption-format <encryption-format>] 
+                     [--literal-image-name] [--no-progress] 
+                     [--encryption-format <encryption-format>] 
                      [--encryption-passphrase-file <encryption-passphrase-file>] 
                      <image-spec> 
   
@@ -889,6 +930,9 @@
     -p [ --pool ] arg                pool name
     --namespace arg                  namespace name
     --image arg                      image name
+    --literal-image-name             treat the positional image name literally
+                                     (use separate options for pool, namespace,
+                                     and snapshot)
     --no-progress                    disable progress output
     --encryption-format arg          encryption format (luks, luks1, luks2)
                                      [default: luks]
@@ -1176,74 +1220,82 @@
   
   rbd help image-meta get
   usage: rbd image-meta get [--pool <pool>] [--namespace <namespace>] 
-                            [--image <image>] 
+                            [--image <image>] [--literal-image-name] 
                             <image-spec> <key> 
   
   Image metadata get the value associated with the key.
   
   Positional arguments
-    <image-spec>         image specification
-                         (example: [<pool-name>/[<namespace>/]]<image-name>)
-    <key>                image meta key
+    <image-spec>          image specification
+                          (example: [<pool-name>/[<namespace>/]]<image-name>)
+    <key>                 image meta key
   
   Optional arguments
-    -p [ --pool ] arg    pool name
-    --namespace arg      namespace name
-    --image arg          image name
+    -p [ --pool ] arg     pool name
+    --namespace arg       namespace name
+    --image arg           image name
+    --literal-image-name  treat the positional image name literally (use separate
+                          options for pool, namespace, and snapshot)
   
   rbd help image-meta list
   usage: rbd image-meta list [--pool <pool>] [--namespace <namespace>] 
-                             [--image <image>] [--format <format>] 
-                             [--pretty-format] 
+                             [--image <image>] [--literal-image-name] 
+                             [--format <format>] [--pretty-format] 
                              <image-spec> 
   
   Image metadata list keys with values.
   
   Positional arguments
-    <image-spec>         image specification
-                         (example: [<pool-name>/[<namespace>/]]<image-name>)
+    <image-spec>          image specification
+                          (example: [<pool-name>/[<namespace>/]]<image-name>)
   
   Optional arguments
-    -p [ --pool ] arg    pool name
-    --namespace arg      namespace name
-    --image arg          image name
-    --format arg         output format (plain, json, or xml) [default: plain]
-    --pretty-format      pretty formatting (json and xml)
+    -p [ --pool ] arg     pool name
+    --namespace arg       namespace name
+    --image arg           image name
+    --literal-image-name  treat the positional image name literally (use separate
+                          options for pool, namespace, and snapshot)
+    --format arg          output format (plain, json, or xml) [default: plain]
+    --pretty-format       pretty formatting (json and xml)
   
   rbd help image-meta remove
   usage: rbd image-meta remove [--pool <pool>] [--namespace <namespace>] 
-                               [--image <image>] 
+                               [--image <image>] [--literal-image-name] 
                                <image-spec> <key> 
   
   Image metadata remove the key and value associated.
   
   Positional arguments
-    <image-spec>         image specification
-                         (example: [<pool-name>/[<namespace>/]]<image-name>)
-    <key>                image meta key
+    <image-spec>          image specification
+                          (example: [<pool-name>/[<namespace>/]]<image-name>)
+    <key>                 image meta key
   
   Optional arguments
-    -p [ --pool ] arg    pool name
-    --namespace arg      namespace name
-    --image arg          image name
+    -p [ --pool ] arg     pool name
+    --namespace arg       namespace name
+    --image arg           image name
+    --literal-image-name  treat the positional image name literally (use separate
+                          options for pool, namespace, and snapshot)
   
   rbd help image-meta set
   usage: rbd image-meta set [--pool <pool>] [--namespace <namespace>] 
-                            [--image <image>] 
+                            [--image <image>] [--literal-image-name] 
                             <image-spec> <key> <value> 
   
   Image metadata set key with value.
   
   Positional arguments
-    <image-spec>         image specification
-                         (example: [<pool-name>/[<namespace>/]]<image-name>)
-    <key>                image meta key
-    <value>              image meta value
+    <image-spec>          image specification
+                          (example: [<pool-name>/[<namespace>/]]<image-name>)
+    <key>                 image meta key
+    <value>               image meta value
   
   Optional arguments
-    -p [ --pool ] arg    pool name
-    --namespace arg      namespace name
-    --image arg          image name
+    -p [ --pool ] arg     pool name
+    --namespace arg       namespace name
+    --image arg           image name
+    --literal-image-name  treat the positional image name literally (use separate
+                          options for pool, namespace, and snapshot)
   
   rbd help import
   usage: rbd import [--path <path>] [--dest-pool <dest-pool>] 
@@ -1302,28 +1354,31 @@
   rbd help import-diff
   usage: rbd import-diff [--path <path>] [--pool <pool>] 
                          [--namespace <namespace>] [--image <image>] 
-                         [--sparse-size <sparse-size>] [--no-progress] 
+                         [--literal-image-name] [--sparse-size <sparse-size>] 
+                         [--no-progress] 
                          <path-name> <image-spec> 
   
   Apply an incremental diff to image HEAD, then create a snapshot.
   
   Positional arguments
-    <path-name>          import file (or '-' for stdin)
-    <image-spec>         image specification
-                         (example: [<pool-name>/[<namespace>/]]<image-name>)
+    <path-name>           import file (or '-' for stdin)
+    <image-spec>          image specification
+                          (example: [<pool-name>/[<namespace>/]]<image-name>)
   
   Optional arguments
-    --path arg           import file (or '-' for stdin)
-    -p [ --pool ] arg    pool name
-    --namespace arg      namespace name
-    --image arg          image name
-    --sparse-size arg    sparse size in B/K/M [default: 4K]
-    --no-progress        disable progress output
+    --path arg            import file (or '-' for stdin)
+    -p [ --pool ] arg     pool name
+    --namespace arg       namespace name
+    --image arg           image name
+    --literal-image-name  treat the positional image name literally (use separate
+                          options for pool, namespace, and snapshot)
+    --sparse-size arg     sparse size in B/K/M [default: 4K]
+    --no-progress         disable progress output
   
   rbd help info
   usage: rbd info [--pool <pool>] [--namespace <namespace>] [--image <image>] 
-                  [--snap <snap>] [--image-id <image-id>] [--format <format>] 
-                  [--pretty-format] 
+                  [--literal-image-name] [--snap <snap>] [--image-id <image-id>] 
+                  [--format <format>] [--pretty-format] 
                   <image-or-snap-spec> 
   
   Show information about image size, striping, etc.
@@ -1337,6 +1392,8 @@
     -p [ --pool ] arg     pool name
     --namespace arg       namespace name
     --image arg           image name
+    --literal-image-name  treat the positional image name literally (use separate
+                          options for pool, namespace, and snapshot)
     --snap arg            snapshot name
     --image-id arg        image id
     --format arg          output format (plain, json, or xml) [default: plain]
@@ -1501,57 +1558,65 @@
   
   rbd help lock add
   usage: rbd lock add [--pool <pool>] [--namespace <namespace>] 
-                      [--image <image>] [--shared <shared>] 
+                      [--image <image>] [--literal-image-name] 
+                      [--shared <shared>] 
                       <image-spec> <lock-id> 
   
   Take a lock on an image.
   
   Positional arguments
-    <image-spec>         image specification
-                         (example: [<pool-name>/[<namespace>/]]<image-name>)
-    <lock-id>            unique lock id
+    <image-spec>          image specification
+                          (example: [<pool-name>/[<namespace>/]]<image-name>)
+    <lock-id>             unique lock id
   
   Optional arguments
-    -p [ --pool ] arg    pool name
-    --namespace arg      namespace name
-    --image arg          image name
-    --shared arg         shared lock tag
+    -p [ --pool ] arg     pool name
+    --namespace arg       namespace name
+    --image arg           image name
+    --literal-image-name  treat the positional image name literally (use separate
+                          options for pool, namespace, and snapshot)
+    --shared arg          shared lock tag
   
   rbd help lock list
   usage: rbd lock list [--pool <pool>] [--namespace <namespace>] 
-                       [--image <image>] [--format <format>] [--pretty-format] 
+                       [--image <image>] [--literal-image-name] 
+                       [--format <format>] [--pretty-format] 
                        <image-spec> 
   
   Show locks held on an image.
   
   Positional arguments
-    <image-spec>         image specification
-                         (example: [<pool-name>/[<namespace>/]]<image-name>)
+    <image-spec>          image specification
+                          (example: [<pool-name>/[<namespace>/]]<image-name>)
   
   Optional arguments
-    -p [ --pool ] arg    pool name
-    --namespace arg      namespace name
-    --image arg          image name
-    --format arg         output format (plain, json, or xml) [default: plain]
-    --pretty-format      pretty formatting (json and xml)
+    -p [ --pool ] arg     pool name
+    --namespace arg       namespace name
+    --image arg           image name
+    --literal-image-name  treat the positional image name literally (use separate
+                          options for pool, namespace, and snapshot)
+    --format arg          output format (plain, json, or xml) [default: plain]
+    --pretty-format       pretty formatting (json and xml)
   
   rbd help lock remove
   usage: rbd lock remove [--pool <pool>] [--namespace <namespace>] 
-                         [--image <image>] 
+                         [--image <image>] [--literal-image-name] 
                          <image-spec> <lock-id> <locker> 
   
   Release a lock on an image.
   
   Positional arguments
-    <image-spec>         image specification
-                         (example: [<pool-name>/[<namespace>/]]<image-name>)
-    <lock-id>            unique lock id
-    <locker>             locker client
+    <image-spec>          image specification
+                          (example: [<pool-name>/[<namespace>/]]<image-name>)
+    <lock-id>             unique lock id
+    <locker>              locker client
   
   Optional arguments
-    -p [ --pool ] arg    pool name
-    --namespace arg      namespace name
-    --image arg          image name
+    -p [ --pool ] arg     pool name
+    --namespace arg       namespace name
+    --image arg           image name
+    --literal-image-name  treat the positional image name literally (use separate
+                          options for pool, namespace, and snapshot)
   
   rbd help merge-diff
   usage: rbd merge-diff [--path <path>] [--no-progress] 
@@ -1570,55 +1635,64 @@
   
   rbd help migration abort
   usage: rbd migration abort [--pool <pool>] [--namespace <namespace>] 
-                             [--image <image>] [--no-progress] 
+                             [--image <image>] [--literal-image-name] 
+                             [--no-progress] 
                              <image-spec> 
   
   Cancel interrupted image migration.
   
   Positional arguments
-    <image-spec>         image specification
-                         (example: [<pool-name>/[<namespace>/]]<image-name>)
+    <image-spec>          image specification
+                          (example: [<pool-name>/[<namespace>/]]<image-name>)
   
   Optional arguments
-    -p [ --pool ] arg    pool name
-    --namespace arg      namespace name
-    --image arg          image name
-    --no-progress        disable progress output
+    -p [ --pool ] arg     pool name
+    --namespace arg       namespace name
+    --image arg           image name
+    --literal-image-name  treat the positional image name literally (use separate
+                          options for pool, namespace, and snapshot)
+    --no-progress         disable progress output
   
   rbd help migration commit
   usage: rbd migration commit [--pool <pool>] [--namespace <namespace>] 
-                              [--image <image>] [--no-progress] [--force] 
+                              [--image <image>] [--literal-image-name] 
+                              [--no-progress] [--force] 
                               <image-spec> 
   
   Commit image migration.
   
   Positional arguments
-    <image-spec>         image specification
-                         (example: [<pool-name>/[<namespace>/]]<image-name>)
+    <image-spec>          image specification
+                          (example: [<pool-name>/[<namespace>/]]<image-name>)
   
   Optional arguments
-    -p [ --pool ] arg    pool name
-    --namespace arg      namespace name
-    --image arg          image name
-    --no-progress        disable progress output
-    --force              proceed even if the image has children
+    -p [ --pool ] arg     pool name
+    --namespace arg       namespace name
+    --image arg           image name
+    --literal-image-name  treat the positional image name literally (use separate
+                          options for pool, namespace, and snapshot)
+    --no-progress         disable progress output
+    --force               proceed even if the image has children
   
   rbd help migration execute
   usage: rbd migration execute [--pool <pool>] [--namespace <namespace>] 
-                               [--image <image>] [--no-progress] 
+                               [--image <image>] [--literal-image-name] 
+                               [--no-progress] 
                                <image-spec> 
   
   Execute image migration.
   
   Positional arguments
-    <image-spec>         image specification
-                         (example: [<pool-name>/[<namespace>/]]<image-name>)
+    <image-spec>          image specification
+                          (example: [<pool-name>/[<namespace>/]]<image-name>)
   
   Optional arguments
-    -p [ --pool ] arg    pool name
-    --namespace arg      namespace name
-    --image arg          image name
-    --no-progress        disable progress output
+    -p [ --pool ] arg     pool name
+    --namespace arg       namespace name
+    --image arg           image name
+    --literal-image-name  treat the positional image name literally (use separate
+                          options for pool, namespace, and snapshot)
+    --no-progress         disable progress output
   
   rbd help migration prepare
   usage: rbd migration prepare [--import-only] 
@@ -1684,92 +1758,104 @@
   
   rbd help mirror image demote
   usage: rbd mirror image demote [--pool <pool>] [--namespace <namespace>] 
-                                 [--image <image>] 
+                                 [--image <image>] [--literal-image-name] 
                                  <image-spec> 
   
   Demote an image to non-primary for RBD mirroring.
   
   Positional arguments
-    <image-spec>         image specification
-                         (example: [<pool-name>/[<namespace>/]]<image-name>)
+    <image-spec>          image specification
+                          (example: [<pool-name>/[<namespace>/]]<image-name>)
   
   Optional arguments
-    -p [ --pool ] arg    pool name
-    --namespace arg      namespace name
-    --image arg          image name
+    -p [ --pool ] arg     pool name
+    --namespace arg       namespace name
+    --image arg           image name
+    --literal-image-name  treat the positional image name literally (use separate
+                          options for pool, namespace, and snapshot)
   
   rbd help mirror image disable
   usage: rbd mirror image disable [--force] [--pool <pool>] 
                                   [--namespace <namespace>] [--image <image>] 
+                                  [--literal-image-name] 
                                   <image-spec> 
   
   Disable RBD mirroring for an image.
   
   Positional arguments
-    <image-spec>         image specification
-                         (example: [<pool-name>/[<namespace>/]]<image-name>)
+    <image-spec>          image specification
+                          (example: [<pool-name>/[<namespace>/]]<image-name>)
   
   Optional arguments
-    --force              disable even if not primary
-    -p [ --pool ] arg    pool name
-    --namespace arg      namespace name
-    --image arg          image name
+    --force               disable even if not primary
+    -p [ --pool ] arg     pool name
+    --namespace arg       namespace name
+    --image arg           image name
+    --literal-image-name  treat the positional image name literally (use separate
+                          options for pool, namespace, and snapshot)
   
   rbd help mirror image enable
   usage: rbd mirror image enable [--pool <pool>] [--namespace <namespace>] 
-                                 [--image <image>] 
+                                 [--image <image>] [--literal-image-name] 
                                  <image-spec> [<mode>] 
   
   Enable RBD mirroring for an image.
   
   Positional arguments
-    <image-spec>         image specification
-                         (example: [<pool-name>/[<namespace>/]]<image-name>)
-    <mode>               mirror image mode (journal or snapshot) [default:
-                         journal]
+    <image-spec>          image specification
+                          (example: [<pool-name>/[<namespace>/]]<image-name>)
+    <mode>                mirror image mode (journal or snapshot) [default:
+                          journal]
   
   Optional arguments
-    -p [ --pool ] arg    pool name
-    --namespace arg      namespace name
-    --image arg          image name
+    -p [ --pool ] arg     pool name
+    --namespace arg       namespace name
+    --image arg           image name
+    --literal-image-name  treat the positional image name literally (use separate
+                          options for pool, namespace, and snapshot)
   
   rbd help mirror image promote
   usage: rbd mirror image promote [--force] [--pool <pool>] 
                                   [--namespace <namespace>] [--image <image>] 
+                                  [--literal-image-name] 
                                   <image-spec> 
   
   Promote an image to primary for RBD mirroring.
   
   Positional arguments
-    <image-spec>         image specification
-                         (example: [<pool-name>/[<namespace>/]]<image-name>)
+    <image-spec>          image specification
+                          (example: [<pool-name>/[<namespace>/]]<image-name>)
   
   Optional arguments
-    --force              promote even if not cleanly demoted by remote cluster
-    -p [ --pool ] arg    pool name
-    --namespace arg      namespace name
-    --image arg          image name
+    --force               promote even if not cleanly demoted by remote cluster
+    -p [ --pool ] arg     pool name
+    --namespace arg       namespace name
+    --image arg           image name
+    --literal-image-name  treat the positional image name literally (use separate
+                          options for pool, namespace, and snapshot)
   
   rbd help mirror image resync
   usage: rbd mirror image resync [--pool <pool>] [--namespace <namespace>] 
-                                 [--image <image>] 
+                                 [--image <image>] [--literal-image-name] 
                                  <image-spec> 
   
   Force resync to primary image for RBD mirroring.
   
   Positional arguments
-    <image-spec>         image specification
-                         (example: [<pool-name>/[<namespace>/]]<image-name>)
+    <image-spec>          image specification
+                          (example: [<pool-name>/[<namespace>/]]<image-name>)
   
   Optional arguments
-    -p [ --pool ] arg    pool name
-    --namespace arg      namespace name
-    --image arg          image name
+    -p [ --pool ] arg     pool name
+    --namespace arg       namespace name
+    --image arg           image name
+    --literal-image-name  treat the positional image name literally (use separate
+                          options for pool, namespace, and snapshot)
   
   rbd help mirror image snapshot
   usage: rbd mirror image snapshot [--pool <pool>] [--namespace <namespace>] 
-                                   [--image <image>] [--skip-quiesce] 
-                                   [--ignore-quiesce-error] 
+                                   [--image <image>] [--literal-image-name] 
+                                   [--skip-quiesce] [--ignore-quiesce-error] 
                                    <image-spec> 
   
   Create RBD mirroring image snapshot.
@@ -1782,27 +1868,31 @@
     -p [ --pool ] arg       pool name
     --namespace arg         namespace name
     --image arg             image name
+    --literal-image-name    treat the positional image name literally (use
+                            separate options for pool, namespace, and snapshot)
     --skip-quiesce          do not run quiesce hooks
     --ignore-quiesce-error  ignore quiesce hook error
   
   rbd help mirror image status
   usage: rbd mirror image status [--pool <pool>] [--namespace <namespace>] 
-                                 [--image <image>] [--format <format>] 
-                                 [--pretty-format] 
+                                 [--image <image>] [--literal-image-name] 
+                                 [--format <format>] [--pretty-format] 
                                  <image-spec> 
   
   Show RBD mirroring status for an image.
   
   Positional arguments
-    <image-spec>         image specification
-                         (example: [<pool-name>/[<namespace>/]]<image-name>)
+    <image-spec>          image specification
+                          (example: [<pool-name>/[<namespace>/]]<image-name>)
   
   Optional arguments
-    -p [ --pool ] arg    pool name
-    --namespace arg      namespace name
-    --image arg          image name
-    --format arg         output format (plain, json, or xml) [default: plain]
-    --pretty-format      pretty formatting (json and xml)
+    -p [ --pool ] arg     pool name
+    --namespace arg       namespace name
+    --image arg           image name
+    --literal-image-name  treat the positional image name literally (use separate
+                          options for pool, namespace, and snapshot)
+    --format arg          output format (plain, json, or xml) [default: plain]
+    --pretty-format       pretty formatting (json and xml)
   
   rbd help mirror pool demote
   usage: rbd mirror pool demote [--pool <pool>] [--namespace <namespace>] 
@@ -2106,7 +2196,8 @@
   
   rbd help object-map check
   usage: rbd object-map check [--pool <pool>] [--namespace <namespace>] 
-                              [--image <image>] [--snap <snap>] [--no-progress] 
+                              [--image <image>] [--literal-image-name] 
+                              [--snap <snap>] [--no-progress] 
                               <image-or-snap-spec> 
   
   Verify the object map is correct.
@@ -2120,12 +2211,15 @@
     -p [ --pool ] arg     pool name
     --namespace arg       namespace name
     --image arg           image name
+    --literal-image-name  treat the positional image name literally (use separate
+                          options for pool, namespace, and snapshot)
     --snap arg            snapshot name
     --no-progress         disable progress output
   
   rbd help object-map rebuild
   usage: rbd object-map rebuild [--pool <pool>] [--namespace <namespace>] 
-                                [--image <image>] [--snap <snap>] [--no-progress] 
+                                [--image <image>] [--literal-image-name] 
+                                [--snap <snap>] [--no-progress] 
                                 <image-or-snap-spec> 
   
   Rebuild an invalid object map.
@@ -2139,6 +2233,8 @@
     -p [ --pool ] arg     pool name
     --namespace arg       namespace name
     --image arg           image name
+    --literal-image-name  treat the positional image name literally (use separate
+                          options for pool, namespace, and snapshot)
     --snap arg            snapshot name
     --no-progress         disable progress output
   
@@ -2189,39 +2285,45 @@
   
   rbd help persistent-cache flush
   usage: rbd persistent-cache flush [--pool <pool>] [--namespace <namespace>] 
-                                    [--image <image>] [--image-id <image-id>] 
+                                    [--image <image>] [--literal-image-name] 
+                                    [--image-id <image-id>] 
                                     <image-spec> 
   
   Flush persistent cache.
   
   Positional arguments
-    <image-spec>         image specification
-                         (example: [<pool-name>/[<namespace>/]]<image-name>)
+    <image-spec>          image specification
+                          (example: [<pool-name>/[<namespace>/]]<image-name>)
   
   Optional arguments
-    -p [ --pool ] arg    pool name
-    --namespace arg      namespace name
-    --image arg          image name
-    --image-id arg       image id
+    -p [ --pool ] arg     pool name
+    --namespace arg       namespace name
+    --image arg           image name
+    --literal-image-name  treat the positional image name literally (use separate
+                          options for pool, namespace, and snapshot)
+    --image-id arg        image id
   
   rbd help persistent-cache invalidate
   usage: rbd persistent-cache invalidate
                                         [--pool <pool>] 
                                         [--namespace <namespace>] 
-                                        [--image <image>] [--image-id <image-id>] 
+                                        [--image <image>] [--literal-image-name] 
+                                        [--image-id <image-id>] 
                                         <image-spec> 
   
   Invalidate (discard) existing / dirty persistent cache.
   
   Positional arguments
-    <image-spec>         image specification
-                         (example: [<pool-name>/[<namespace>/]]<image-name>)
+    <image-spec>          image specification
+                          (example: [<pool-name>/[<namespace>/]]<image-name>)
   
   Optional arguments
-    -p [ --pool ] arg    pool name
-    --namespace arg      namespace name
-    --image arg          image name
-    --image-id arg       image id
+    -p [ --pool ] arg     pool name
+    --namespace arg       namespace name
+    --image arg           image name
+    --literal-image-name  treat the positional image name literally (use separate
+                          options for pool, namespace, and snapshot)
+    --image-id arg        image id
   
   rbd help pool init
   usage: rbd pool init [--pool <pool>] [--force] 
@@ -2257,46 +2359,50 @@
   Note: legacy v1 images are not included in stats
   rbd help remove
   usage: rbd remove [--pool <pool>] [--namespace <namespace>] [--image <image>] 
-                    [--no-progress] 
+                    [--literal-image-name] [--no-progress] 
                     <image-spec> 
   
   Delete an image.
   
   Positional arguments
-    <image-spec>         image specification
-                         (example: [<pool-name>/[<namespace>/]]<image-name>)
+    <image-spec>          image specification
+                          (example: [<pool-name>/[<namespace>/]]<image-name>)
   
   Optional arguments
-    -p [ --pool ] arg    pool name
-    --namespace arg      namespace name
-    --image arg          image name
-    --no-progress        disable progress output
+    -p [ --pool ] arg     pool name
+    --namespace arg       namespace name
+    --image arg           image name
+    --literal-image-name  treat the positional image name literally (use separate
+                          options for pool, namespace, and snapshot)
+    --no-progress         disable progress output
   
   rbd help rename
   usage: rbd rename [--pool <pool>] [--namespace <namespace>] [--image <image>] 
-                    [--dest-pool <dest-pool>] 
+                    [--literal-image-name] [--dest-pool <dest-pool>] 
                     [--dest-namespace <dest-namespace>] [--dest <dest>] 
                     <source-image-spec> <dest-image-spec> 
   
   Rename an image within its pool or namespace.
   
   Positional arguments
-    <source-image-spec>  source image specification
-                         (example: [<pool-name>/[<namespace>/]]<image-name>)
-    <dest-image-spec>    destination image specification
-                         (example: [<pool-name>/[<namespace>/]]<image-name>)
+    <source-image-spec>   source image specification
+                          (example: [<pool-name>/[<namespace>/]]<image-name>)
+    <dest-image-spec>     destination image specification
+                          (example: [<pool-name>/[<namespace>/]]<image-name>)
   
   Optional arguments
-    -p [ --pool ] arg    source pool name
-    --namespace arg      source namespace name
-    --image arg          source image name
-    --dest-pool arg      destination pool name
-    --dest-namespace arg destination namespace name
-    --dest arg           destination image name
+    -p [ --pool ] arg     source pool name
+    --namespace arg       source namespace name
+    --image arg           source image name
+    --literal-image-name  treat the positional image name literally (use separate
+                          options for pool, namespace, and snapshot)
+    --dest-pool arg       destination pool name
+    --dest-namespace arg  destination namespace name
+    --dest arg            destination image name
   
   rbd help resize
-  usage: rbd resize [--pool <pool>] [--namespace <namespace>] 
-                    [--image <image>] --size <size> [--allow-shrink] 
+  usage: rbd resize [--pool <pool>] [--namespace <namespace>] [--image <image>] 
+                    [--literal-image-name] --size <size> [--allow-shrink] 
                     [--no-progress] [--encryption-format <encryption-format>] 
                     [--encryption-passphrase-file <encryption-passphrase-file>] 
                     <image-spec> 
@@ -2312,6 +2418,9 @@
     -p [ --pool ] arg                pool name
     --namespace arg                  namespace name
     --image arg                      image name
+    --literal-image-name             treat the positional image name literally
+                                     (use separate options for pool, namespace,
+                                     and snapshot)
     -s [ --size ] arg                image size (in M/G/T) [default: M]
     --allow-shrink                   permit shrinking
     --no-progress                    disable progress output
@@ -2322,7 +2431,8 @@
   
   rbd help snap create
   usage: rbd snap create [--pool <pool>] [--namespace <namespace>] 
-                         [--image <image>] [--snap <snap>] [--skip-quiesce] 
+                         [--image <image>] [--literal-image-name] 
+                         [--snap <snap>] [--skip-quiesce] 
                          [--ignore-quiesce-error] [--no-progress] 
                          <snap-spec> 
   
@@ -2337,6 +2447,8 @@
     -p [ --pool ] arg       pool name
     --namespace arg         namespace name
     --image arg             image name
+    --literal-image-name    treat the positional image name literally (use
+                            separate options for pool, namespace, and snapshot)
     --snap arg              snapshot name
     --skip-quiesce          do not run quiesce hooks
     --ignore-quiesce-error  ignore quiesce hook error
@@ -2344,117 +2456,133 @@
   
   rbd help snap limit clear
   usage: rbd snap limit clear [--pool <pool>] [--namespace <namespace>] 
-                              [--image <image>] 
+                              [--image <image>] [--literal-image-name] 
                               <image-spec> 
   
   Remove snapshot limit.
   
   Positional arguments
-    <image-spec>         image specification
-                         (example: [<pool-name>/[<namespace>/]]<image-name>)
+    <image-spec>          image specification
+                          (example: [<pool-name>/[<namespace>/]]<image-name>)
   
   Optional arguments
-    -p [ --pool ] arg    pool name
-    --namespace arg      namespace name
-    --image arg          image name
+    -p [ --pool ] arg     pool name
+    --namespace arg       namespace name
+    --image arg           image name
+    --literal-image-name  treat the positional image name literally (use separate
+                          options for pool, namespace, and snapshot)
   
   rbd help snap limit set
   usage: rbd snap limit set [--pool <pool>] [--namespace <namespace>] 
-                            [--image <image>] [--limit <limit>] 
+                            [--image <image>] [--literal-image-name] 
+                            [--limit <limit>] 
                             <image-spec> 
   
   Limit the number of snapshots.
   
   Positional arguments
-    <image-spec>         image specification
-                         (example: [<pool-name>/[<namespace>/]]<image-name>)
+    <image-spec>          image specification
+                          (example: [<pool-name>/[<namespace>/]]<image-name>)
   
   Optional arguments
-    -p [ --pool ] arg    pool name
-    --namespace arg      namespace name
-    --image arg          image name
-    --limit arg          maximum allowed snapshot count
+    -p [ --pool ] arg     pool name
+    --namespace arg       namespace name
+    --image arg           image name
+    --literal-image-name  treat the positional image name literally (use separate
+                          options for pool, namespace, and snapshot)
+    --limit arg           maximum allowed snapshot count
   
   rbd help snap list
   usage: rbd snap list [--pool <pool>] [--namespace <namespace>] 
-                       [--image <image>] [--image-id <image-id>] 
-                       [--format <format>] [--pretty-format] [--all] 
+                       [--image <image>] [--literal-image-name] 
+                       [--image-id <image-id>] [--format <format>] 
+                       [--pretty-format] [--all] 
                        <image-spec> 
   
   Dump list of image snapshots.
   
   Positional arguments
-    <image-spec>         image specification
-                         (example: [<pool-name>/[<namespace>/]]<image-name>)
+    <image-spec>          image specification
+                          (example: [<pool-name>/[<namespace>/]]<image-name>)
   
   Optional arguments
-    -p [ --pool ] arg    pool name
-    --namespace arg      namespace name
-    --image arg          image name
-    --image-id arg       image id
-    --format arg         output format (plain, json, or xml) [default: plain]
-    --pretty-format      pretty formatting (json and xml)
-    -a [ --all ]         list snapshots from all namespaces
+    -p [ --pool ] arg     pool name
+    --namespace arg       namespace name
+    --image arg           image name
+    --literal-image-name  treat the positional image name literally (use separate
+                          options for pool, namespace, and snapshot)
+    --image-id arg        image id
+    --format arg          output format (plain, json, or xml) [default: plain]
+    --pretty-format       pretty formatting (json and xml)
+    -a [ --all ]          list snapshots from all namespaces
   
   rbd help snap protect
   usage: rbd snap protect [--pool <pool>] [--namespace <namespace>] 
-                          [--image <image>] [--snap <snap>] 
+                          [--image <image>] [--literal-image-name] 
+                          [--snap <snap>] 
                           <snap-spec> 
   
   Prevent a snapshot from being deleted.
   
   Positional arguments
-    <snap-spec>          snapshot specification
-                         (example:
-                         [<pool-name>/[<namespace>/]]<image-name>@<snap-name>)
+    <snap-spec>           snapshot specification
+                          (example:
+                          [<pool-name>/[<namespace>/]]<image-name>@<snap-name>)
   
   Optional arguments
-    -p [ --pool ] arg    pool name
-    --namespace arg      namespace name
-    --image arg          image name
-    --snap arg           snapshot name
+    -p [ --pool ] arg     pool name
+    --namespace arg       namespace name
+    --image arg           image name
+    --literal-image-name  treat the positional image name literally (use separate
+                          options for pool, namespace, and snapshot)
+    --snap arg            snapshot name
   
   rbd help snap purge
   usage: rbd snap purge [--pool <pool>] [--namespace <namespace>] 
-                        [--image <image>] [--image-id <image-id>] [--no-progress] 
+                        [--image <image>] [--literal-image-name] 
+                        [--image-id <image-id>] [--no-progress] 
                         <image-spec> 
   
   Delete all unprotected snapshots.
   
   Positional arguments
-    <image-spec>         image specification
-                         (example: [<pool-name>/[<namespace>/]]<image-name>)
+    <image-spec>          image specification
+                          (example: [<pool-name>/[<namespace>/]]<image-name>)
   
   Optional arguments
-    -p [ --pool ] arg    pool name
-    --namespace arg      namespace name
-    --image arg          image name
-    --image-id arg       image id
-    --no-progress        disable progress output
+    -p [ --pool ] arg     pool name
+    --namespace arg       namespace name
+    --image arg           image name
+    --literal-image-name  treat the positional image name literally (use separate
+                          options for pool, namespace, and snapshot)
+    --image-id arg        image id
+    --no-progress         disable progress output
   
   rbd help snap remove
   usage: rbd snap remove [--pool <pool>] [--namespace <namespace>] 
-                         [--image <image>] [--snap <snap>] 
-                         [--image-id <image-id>] [--snap-id <snap-id>] 
-                         [--no-progress] [--force] 
+                         [--image <image>] [--literal-image-name] 
+                         [--snap <snap>] [--image-id <image-id>] 
+                         [--snap-id <snap-id>] [--no-progress] [--force] 
                          <snap-spec> 
   
   Delete a snapshot.
   
   Positional arguments
-    <snap-spec>          snapshot specification
-                         (example:
-                         [<pool-name>/[<namespace>/]]<image-name>@<snap-name>)
+    <snap-spec>           snapshot specification
+                          (example:
+                          [<pool-name>/[<namespace>/]]<image-name>@<snap-name>)
   
   Optional arguments
-    -p [ --pool ] arg    pool name
-    --namespace arg      namespace name
-    --image arg          image name
-    --snap arg           snapshot name
-    --image-id arg       image id
-    --snap-id arg        snapshot id
-    --no-progress        disable progress output
-    --force              flatten children and unprotect snapshot if needed.
+    -p [ --pool ] arg     pool name
+    --namespace arg       namespace name
+    --image arg           image name
+    --literal-image-name  treat the positional image name literally (use separate
+                          options for pool, namespace, and snapshot)
+    --snap arg            snapshot name
+    --image-id arg        image id
+    --snap-id arg         snapshot id
+    --no-progress         disable progress output
+    --force               flatten children and unprotect snapshot if needed.
   
   rbd help snap rename
   usage: rbd snap rename [--pool <pool>] [--namespace <namespace>] 
@@ -2486,79 +2614,88 @@
   
   rbd help snap rollback
   usage: rbd snap rollback [--pool <pool>] [--namespace <namespace>] 
-                           [--image <image>] [--snap <snap>] [--no-progress] 
+                           [--image <image>] [--literal-image-name] 
+                           [--snap <snap>] [--no-progress] 
                            <snap-spec> 
   
   Rollback image to snapshot.
   
   Positional arguments
-    <snap-spec>          snapshot specification
-                         (example:
-                         [<pool-name>/[<namespace>/]]<image-name>@<snap-name>)
+    <snap-spec>           snapshot specification
+                          (example:
+                          [<pool-name>/[<namespace>/]]<image-name>@<snap-name>)
   
   Optional arguments
-    -p [ --pool ] arg    pool name
-    --namespace arg      namespace name
-    --image arg          image name
-    --snap arg           snapshot name
-    --no-progress        disable progress output
+    -p [ --pool ] arg     pool name
+    --namespace arg       namespace name
+    --image arg           image name
+    --literal-image-name  treat the positional image name literally (use separate
+                          options for pool, namespace, and snapshot)
+    --snap arg            snapshot name
+    --no-progress         disable progress output
   
   rbd help snap unprotect
   usage: rbd snap unprotect [--pool <pool>] [--namespace <namespace>] 
-                            [--image <image>] [--snap <snap>] 
-                            [--image-id <image-id>] 
+                            [--image <image>] [--literal-image-name] 
+                            [--snap <snap>] [--image-id <image-id>] 
                             <snap-spec> 
   
   Allow a snapshot to be deleted.
   
   Positional arguments
-    <snap-spec>          snapshot specification
-                         (example:
-                         [<pool-name>/[<namespace>/]]<image-name>@<snap-name>)
+    <snap-spec>           snapshot specification
+                          (example:
+                          [<pool-name>/[<namespace>/]]<image-name>@<snap-name>)
   
   Optional arguments
-    -p [ --pool ] arg    pool name
-    --namespace arg      namespace name
-    --image arg          image name
-    --snap arg           snapshot name
-    --image-id arg       image id
+    -p [ --pool ] arg     pool name
+    --namespace arg       namespace name
+    --image arg           image name
+    --literal-image-name  treat the positional image name literally (use separate
+                          options for pool, namespace, and snapshot)
+    --snap arg            snapshot name
+    --image-id arg        image id
   
   rbd help sparsify
   usage: rbd sparsify [--pool <pool>] [--namespace <namespace>] 
-                      [--image <image>] [--no-progress] 
+                      [--image <image>] [--literal-image-name] [--no-progress] 
                       [--sparse-size <sparse-size>] 
                       <image-spec> 
   
   Reclaim space for zeroed image extents.
   
   Positional arguments
-    <image-spec>         image specification
-                         (example: [<pool-name>/[<namespace>/]]<image-name>)
+    <image-spec>          image specification
+                          (example: [<pool-name>/[<namespace>/]]<image-name>)
   
   Optional arguments
-    -p [ --pool ] arg    pool name
-    --namespace arg      namespace name
-    --image arg          image name
-    --no-progress        disable progress output
-    --sparse-size arg    sparse size in B/K/M [default: 4K]
+    -p [ --pool ] arg     pool name
+    --namespace arg       namespace name
+    --image arg           image name
+    --literal-image-name  treat the positional image name literally (use separate
+                          options for pool, namespace, and snapshot)
+    --no-progress         disable progress output
+    --sparse-size arg     sparse size in B/K/M [default: 4K]
   
   rbd help status
   usage: rbd status [--pool <pool>] [--namespace <namespace>] [--image <image>] 
-                    [--format <format>] [--pretty-format] 
+                    [--literal-image-name] [--format <format>] [--pretty-format] 
                     <image-spec> 
   
   Show the status of this image.
   
   Positional arguments
-    <image-spec>         image specification
-                         (example: [<pool-name>/[<namespace>/]]<image-name>)
+    <image-spec>          image specification
+                          (example: [<pool-name>/[<namespace>/]]<image-name>)
   
   Optional arguments
-    -p [ --pool ] arg    pool name
-    --namespace arg      namespace name
-    --image arg          image name
-    --format arg         output format (plain, json, or xml) [default: plain]
-    --pretty-format      pretty formatting (json and xml)
+    -p [ --pool ] arg     pool name
+    --namespace arg       namespace name
+    --image arg           image name
+    --literal-image-name  treat the positional image name literally (use separate
+                          options for pool, namespace, and snapshot)
+    --format arg          output format (plain, json, or xml) [default: plain]
+    --pretty-format       pretty formatting (json and xml)
   
   rbd help trash list
   usage: rbd trash list [--pool <pool>] [--namespace <namespace>] [--all] 
@@ -2581,7 +2718,8 @@
   
   rbd help trash move
   usage: rbd trash move [--pool <pool>] [--namespace <namespace>] 
-                        [--image <image>] [--expires-at <expires-at>] 
+                        [--image <image>] [--literal-image-name] 
+                        [--expires-at <expires-at>] 
                         <image-spec> 
   
   Move an image to the trash.
@@ -2594,6 +2732,8 @@
     -p [ --pool ] arg       pool name
     --namespace arg         namespace name
     --image arg             image name
+    --literal-image-name    treat the positional image name literally (use
+                            separate options for pool, namespace, and snapshot)
     --expires-at arg (=now) set the expiration time of an image so it can be
                             purged when it is stale
   
@@ -2711,18 +2851,21 @@
   
   rbd help watch
   usage: rbd watch [--pool <pool>] [--namespace <namespace>] [--image <image>] 
+                   [--literal-image-name] 
                    <image-spec> 
   
   Watch events on image.
   
   Positional arguments
-    <image-spec>         image specification
-                         (example: [<pool-name>/[<namespace>/]]<image-name>)
+    <image-spec>          image specification
+                          (example: [<pool-name>/[<namespace>/]]<image-name>)
   
   Optional arguments
-    -p [ --pool ] arg    pool name
-    --namespace arg      namespace name
-    --image arg          image name
+    -p [ --pool ] arg     pool name
+    --namespace arg       namespace name
+    --image arg           image name
+    --literal-image-name  treat the positional image name literally (use separate
+                          options for pool, namespace, and snapshot)
   
 
 

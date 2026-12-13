@@ -6,6 +6,9 @@
   librbd discard coalescing or concurrent CephFS write/truncate) could cause the
   last stripe unit of an object to be improperly overwritten with zeros. Fast EC
   pools, Replicated pools, krbd, and RGW were not affected.
+* RBD: The ``rbd`` CLI supports ``--literal-image-name`` on commands such as
+  ``info``, ``rm``, and ``rename`` to address existing images with ``@`` in
+  their names. Specify any pool, namespace, or snapshot with separate options.
 
 * CephFS: The new ``client_reconnect_stale_interval`` option sets how often a
   client with ``client_reconnect_stale`` may reconnect by itself after being
