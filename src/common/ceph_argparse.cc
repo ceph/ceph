@@ -567,6 +567,7 @@ static void generic_usage(bool is_server)
     "  --id/-i ID        set ID portion of my name" :
     "  --id ID           set ID portion of my name") << std::endl <<
     "  --name/-n TYPE.ID set name" << std::endl <<
+    "  CEPH_ID           env var alternative to --id for clients" << std::endl <<
     "  --cluster NAME    set cluster name (default: ceph)" << std::endl <<
     "  --setuser USER    set uid to user or uid (and gid to user's gid)" << std::endl <<
     "  --setgroup GROUP  set gid to group or gid" << std::endl <<
