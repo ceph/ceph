@@ -549,6 +549,13 @@ CephInitParameters ceph_argparse_early_args
       ++i;
     }
   }
+  // CEPH_ID selects the client id without requiring CEPH_ARGS='--id=...'.
+  // Explicit --id/--name/-i (including via CEPH_ARGS) wins over CEPH_ID.
+  if (module_type == CEPH_ENTITY_TYPE_CLIENT && iparams.name.has_default_id()) {
+    if (const char *ceph_id = getenv("CEPH_ID"); ceph_id && *ceph_id) {
+      iparams.name.set_id(ceph_id);
+    }
+  }
   return iparams;
 }
 
