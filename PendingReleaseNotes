@@ -1,5 +1,10 @@
 >=22.0.0
 
+* RGW: Data sync follows the data log into the next generation after
+  ``radosgw-admin datalog type`` changes the backing store. A secondary zone
+  no longer reports "data is caught up with source" and stops applying new
+  objects when the master's listing moves from one generation to the next.
+
 * CephFS: The new ``client_reconnect_stale_interval`` option sets how often a
   client with ``client_reconnect_stale`` may reconnect by itself after being
   blocklisted: it used to be a fixed 30 minutes, which stays the default, and 0
