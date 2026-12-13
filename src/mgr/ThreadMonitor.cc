@@ -22,6 +22,12 @@
 #define dout_prefix *_dout << "mgr[ThreadMonitor] " << __func__ << " "
 
 void ThreadMonitor::start_monitoring() {
+  if (m_clock_ticks_per_sec <= 0 || m_page_size <= 0) {
+    derr << "Failed to retrieve system configuration "
+         << "(clock ticks per second or page size). Monitoring will not start." << dendl;
+    return;
+  }
+
   if (running.exchange(true)) {
     return;
   }
@@ -79,13 +85,6 @@ void ThreadMonitor::handle_conf_change(
 }
 
 void ThreadMonitor::monitoring_loop() {
-  if (m_clock_ticks_per_sec <= 0 || m_page_size <= 0) {
-    derr << "Failed to retrieve system configuration "
-         << "(clock ticks per second or page size). Monitoring will not start." << dendl;
-    running = false;
-    return;
-  }
-
   while (running) {
     // Phase 1: under lock — update RSS counters and copy all state needed for CPU computation.
     long long process_rss_pages = 0;
