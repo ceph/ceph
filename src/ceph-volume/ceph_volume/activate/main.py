@@ -1,8 +1,9 @@
 # -*- coding: utf-8 -*-
 
 import argparse
+import os
 
-from ceph_volume import terminal
+from ceph_volume import conf, terminal
 from ceph_volume.objectstore.lvm import Lvm as LVMActivate
 from ceph_volume.objectstore.raw import Raw as RAWActivate
 from ceph_volume.devices.simple.activate import Activate as SimpleActivate
@@ -93,3 +94,9 @@ class Activate(object):
             terminal.info(f'Failed to activate via simple: {e}')
 
         terminal.error('Failed to activate any OSD(s)')
+        # cephadm runs this before it starts the OSD, which can still start if
+        # an earlier activation left a usable block link
+        block = '/var/lib/ceph/osd/%s-%s/block' % (conf.cluster or 'ceph',
+                                                  self.args.osd_id)
+        if not os.path.exists(block):
+            raise SystemExit(1)

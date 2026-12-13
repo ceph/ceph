@@ -1,3 +1,7 @@
+from unittest.mock import patch
+
+import pytest
+
 from ceph_volume.activate.main import Activate
 from ceph_volume.api.lvm import Volume
 from ceph_volume.util.lvm_osd_mappers import OsdLvmMappers
@@ -69,3 +73,20 @@ def test_db_or_wal_lv_without_block_keeps_raw_scan(monkeypatch):
 
     assert calls.raw == 1
     assert calls.lvm == []
+
+
+@pytest.mark.parametrize('block_exists', [True, False])
+def test_exit_status_when_nothing_is_activated(monkeypatch, block_exists):
+    def fail(*args, **kwargs):
+        raise RuntimeError('no')
+
+    patch_activation(monkeypatch, [])
+    for name in ('RAWActivate', 'LVMActivate', 'SimpleActivate'):
+        monkeypatch.setattr('ceph_volume.activate.main.' + name, fail)
+    activate = Activate(['--osd-id', '1', '--osd-uuid', 'fsid'])
+    with patch('os.path.exists', return_value=block_exists):
+        if block_exists:
+            activate.main()
+        else:
+            with pytest.raises(SystemExit):
+                activate.main()
