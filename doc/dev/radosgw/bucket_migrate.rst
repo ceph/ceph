@@ -1012,3 +1012,124 @@ Key scenarios not already covered above:
 +---------------------------+-------------------------------------------------+
 
 Each scenario gets a functional test.
+
+CLI
+===
+
+::
+
+   radosgw-admin bucket migrate init     --bucket B [--tenant T]
+                                         --source-endpoint <url> --source-cred-file <path>
+                                         [--placement-policy <file>]
+                                         [--drop-unresolved-grants]
+                                         [--source-ceph-conf <path> --source-keyring <path>]
+   radosgw-admin bucket migrate run      --bucket B [--max-concurrent-shards W]
+                                         [--max-concurrent-fetch F]
+                                         [--bandwidth-limit BYTES/S]
+                                         [--no-verify-etag]
+   radosgw-admin bucket migrate freeze   --bucket B
+   radosgw-admin bucket migrate unfreeze --bucket B
+   radosgw-admin bucket migrate realign  --bucket B
+   radosgw-admin bucket migrate final    --bucket B --source-caches-cleared
+                                         [--discard-pending-uploads]
+   radosgw-admin bucket migrate verify   --bucket B [--repair] [--attrs] [--sample N]
+                                         [--checksum]
+   radosgw-admin bucket migrate status   --bucket B [--format json]
+   radosgw-admin bucket migrate abort    --bucket B [--yes-i-really-mean-it] [--force]
+
+Credentials come only from credential files with mode 0600 and are never
+stored. Every verb except ``status`` also takes ``--source-cred-file``,
+omitted above. ``init`` stores the endpoint, so later verbs don't repeat
+``--source-endpoint``.
+
+Configuration options
+=====================
+
+All prefixed ``rgw_bucket_migrate_``:
+
++--------------------------+----------+---------------------------------------+
+| Option                   | Default  | Meaning                               |
++==========================+==========+=======================================+
+| ``list_concurrency``     | 16       | Shards listed at once (*W*)           |
++--------------------------+----------+---------------------------------------+
+| ``fetch_concurrency``    | 32       | Fetch workers (*F*)                   |
++--------------------------+----------+---------------------------------------+
+| ``queue_depth``          | 2000     | Queue between listers and fetchers    |
++--------------------------+----------+---------------------------------------+
+| ``checkpoint_keys``      | 1000     | Keys between checkpoints              |
++--------------------------+----------+---------------------------------------+
+| ``retries``              | 5        | Retries per remote call               |
++--------------------------+----------+---------------------------------------+
+| ``lock_duration``        | 60 s     | Lease length                          |
++--------------------------+----------+---------------------------------------+
+| ``drain_seconds``        | 900      | Wait after the freeze (≥ longest      |
+|                          |          | expected upload)                      |
++--------------------------+----------+---------------------------------------+
+| ``max_failed_tracked``   | 10000    | Failed objects kept by name           |
++--------------------------+----------+---------------------------------------+
+| ``max_delete_pct``       | 5        | Delete guard, per shard and pass      |
++--------------------------+----------+---------------------------------------+
+| ``breaker_errors``       | 50       | Consecutive same-class errors that    |
+|                          |          | stop the run                          |
++--------------------------+----------+---------------------------------------+
+| ``max_key_pending``      | 10000    | Most delete candidates held in memory |
+|                          |          | for one key. above this, each         |
+|                          |          | candidate is checked on S directly    |
++--------------------------+----------+---------------------------------------+
+
+
+
+Testing
+=======
+
+- **Unit:** state encode/decode, placement thresholds, table-driven
+  ``reconcile``, listers against a mocked server for the paging rules.
+- **Shared code:** fetch without a trace entry writes no replication
+  attributes. defaults leave multisite unchanged.
+- **Functional:** two independent clusters (``mstart.sh``), boto3 tests in
+  ``src/test/rgw/bucket_migrate/``, teuthology suite under ``qa/suites/rgw/``
+  covering versioning states, multipart, appendable, SSE-S3/KMS/C, object
+  lock, compression, tier thresholds.
+- **Failure:** a fault-injecting proxy (drops, truncation, 5xx, delays) and
+  ``kill -9`` at random points.
+- **D multisite:** D's second zone matches the first after ``final``.
+- **Scale:** ≥ 10 M versions, 512 shards, one key with 1 M versions.
+
+Acceptance: with a client writing and deleting throughout, D equals S after
+the freeze. random kills and reruns reach the same end state. D's second
+zone matches the first.
+
+Questions for upstream
+======================
+
+- **Q-U1** Besides ``admin``/``system`` users, Swift metadata POST and bulk
+  ops, and librgw/NFS attribute ops, can anything else change a bucket that
+  bucket policy doesn't stop?
+- **Q-U2** Resharding one bucket is blocked by holding its internal
+  ``reshard_process`` lock (see `Blocking resharding per bucket`_). Would
+  upstream accept a supported per-bucket flag instead
+  (``BUCKET_RESHARD_DISABLED``), or treat the lock as a stable interface?
+
+Plan
+====
+
++-----------+-----------------------------------------+-----------------------+
+| Milestone | Content                                 | Depends on            |
++===========+=========================================+=======================+
+| M1        | Shared-code changes                     |                       |
++-----------+-----------------------------------------+-----------------------+
+| M2        | State, lease, preflight, bootstrap      |                       |
++-----------+-----------------------------------------+-----------------------+
+| M3        | Placement                               | Open placement items  |
++-----------+-----------------------------------------+-----------------------+
+| M4        | Fill, delta passes, change detection,   |                       |
+|           | delete guards                           |                       |
++-----------+-----------------------------------------+-----------------------+
+| M5        | Freeze, ``final``, ``unfreeze``,        |                       |
+|           | ``abort``                               |                       |
++-----------+-----------------------------------------+-----------------------+
+| M6        | Post-cutover verification and repair.   |                       |
+|           | user docs                               |                       |
++-----------+-----------------------------------------+-----------------------+
+
+Target: main, with a backport to Tentacle.
