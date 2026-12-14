@@ -5334,11 +5334,9 @@ int RGWRados::copy_obj(RGWObjectCtx& src_obj_ctx,
   if (lh != attrs.end())
     src_attrs[RGW_ATTR_OBJECT_LEGAL_HOLD] = lh->second;
 
-  if (!dest_bucket_info.versioning_enabled()) {
-    src_attrs.erase(RGW_ATTR_OLH_ID_TAG);
-    src_attrs.erase(RGW_ATTR_OLH_INFO);
-    src_attrs.erase(RGW_ATTR_OLH_VER);
-  }
+  // the source head may be an olh; the destination's olh xattrs belong to
+  // the olh ops, and a head reset keeps them
+  erase_olh_attrs(src_attrs);
 
   src_attrs.erase(RGW_ATTR_STORAGE_CLASS);
 
