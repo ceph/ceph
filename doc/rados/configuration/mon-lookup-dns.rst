@@ -72,7 +72,7 @@ kernel clients connect with one protocol only: a kernel CephFS mount with
 ``ms_mode=legacy`` needs v1 records (port 6789), and one with any other
 ``ms_mode`` value needs v2 records (port 3300). ``rbd device map`` makes first
 contact in user space and then gives the kernel the Monitor addresses from the
-monitor map, so it works with records on either port.
+Monitor map, so it works with records on either port.
 
 Monitor clients choose a Monitor by referencing the SRV records. They first try
 the Monitors with the lowest priority value: they open connections to up to
