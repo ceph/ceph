@@ -26,6 +26,24 @@ LOGS_SCHEMA = {
         "channel": (str, ""),
         "priority": (str, ""),
         "message": (str, ""),
+        "payload": ({
+            "type": (str, "Kind of payload, which sets the fields of data, "
+                     "e.g. mon_command"),
+            "data": ({
+                "name": (str, "mon_command: client name", True),
+                "addrs": (str, "mon_command: client addresses", True),
+                "entity_name": (str, "mon_command: client entity name", True),
+                "cmd": ({
+                    "prefix": (str, "Command prefix", True),
+                }, "mon_command: the command and its arguments", True),
+                "cmd_state": (str, "mon_command: dispatch, access denied or "
+                              "finished", True),
+                "cmd_retval": (int, "mon_command: result of the command, once "
+                               "it has one", True),
+                "event_id": (str, "mon_command: same for all entries of a "
+                             "command", True),
+            }, "Fields of the payload; which ones depends on its type"),
+        }, "Machine-readable form of the message, if the entry has one", True),
     }], "Audit log")
 }
 
