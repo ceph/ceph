@@ -674,6 +674,14 @@ ECBackend::handle_rep_read_reply(ECSubReadReply& mop)
     for (auto &&[offset, buffer_list]: offset_buffer_map) {
       buffers_read.insert_in_shard(from.shard, offset, buffer_list);
     }
+    // As the classic ECBackend::handle_sub_read_reply(): a shard that holds
+    // no data for the range returns empty buffers, which insert_in_shard()
+    // drops. Recovery that does not know the object size yet needs to know
+    // which shards these were, to decode them as zeros
+    // (update_object_size_after_read()).
+    if (!buffers_read.contains_shard(from.shard)) {
+      rop.complete.at(obj).zero_length_reads.insert(from.shard);
+    }
   }
   for (auto &&[hoid, req]: rop.to_read) {
     if (!rop.complete.contains(hoid)) {
