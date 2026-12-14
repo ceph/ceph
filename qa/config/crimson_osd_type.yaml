@@ -71,3 +71,9 @@ teuthology:
     - ceph-objectstore-tool
     # the 'injectfull' admin socket command
     - injectfull
+    # the 'set_recovery_delay' admin socket command and
+    # osd_recovery_delay_start
+    - recovery-delay
+    # a pg_autoscale_mode other than off when a pool is created: the
+    # monitor refuses it for a crimson pool (OSDMonitor::prepare_new_pool())
+    - pg-autoscale-at-create
