@@ -63,7 +63,7 @@ Migration behavior
 ==================
 
 The cleaner skips files open for writing and files that still have extents
-on the WAL device. It allocates space for an entire file on the DB device
+in the WAL. It allocates space for an entire file on the DB device
 before copying in bounded chunks. For ordinary files it copies only through
 the last block containing file data. It keeps the old extents until the new
 mapping has been committed to the BlueFS log.
@@ -74,7 +74,7 @@ Adaptive volume selection
 Set :confval:`bluestore_volume_selection_policy` to ``adaptive`` and restart
 the OSD to prefer the dedicated DB device for SSTs at every RocksDB level,
 including files in ``db.slow``. If an allocation would leave too little DB
-space for RocksDB WALs, BlueFS uses the slow device. The cleaner uses the same
+space for the RocksDB WAL, BlueFS uses the slow device. The cleaner uses the same
 test when it allocates DB space for a file it is moving back. If enabled, it
 can return spillover files to DB as space becomes available.
 
