@@ -170,6 +170,10 @@ int cls_get_manifest_ref_count(cls_method_context_t hctx, std::string fp_oid);
 
 extern uint64_t cls_get_osd_min_alloc_size(cls_method_context_t hctx);
 extern uint64_t cls_get_pool_stripe_width(cls_method_context_t hctx);
+extern void cls_get_pg_interval(cls_method_context_t hctx,
+                                int64_t *pool,
+                                uint32_t *pg_seed,
+                                uint32_t *same_interval_since);
 
 #endif
 

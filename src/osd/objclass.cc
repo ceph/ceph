@@ -715,6 +715,24 @@ uint64_t cls_get_pool_stripe_width(cls_method_context_t hctx)
   return ctx->pg->get_pool().stripe_width;
 }
 
+void cls_get_pg_interval(cls_method_context_t hctx,
+                         int64_t *pool,
+                         uint32_t *pg_seed,
+                         uint32_t *same_interval_since)
+{
+  PrimaryLogPG::OpContext *ctx = *(PrimaryLogPG::OpContext **)hctx;
+  const pg_info_t& info = ctx->pg->get_info();
+  if (pool) {
+    *pool = info.pgid.pgid.m_pool;
+  }
+  if (pg_seed) {
+    *pg_seed = info.pgid.pgid.m_seed;
+  }
+  if (same_interval_since) {
+    *same_interval_since = info.history.same_interval_since;
+  }
+}
+
 struct GatherFinisher : public PrimaryLogPG::OpFinisher {
   std::map<std::string, bufferlist> src_obj_buffs;
   OSDOp *osd_op;

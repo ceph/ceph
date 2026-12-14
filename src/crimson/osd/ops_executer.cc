@@ -128,21 +128,10 @@ OpsExecuter::call_ierrorator::future<> OpsExecuter::do_op_call(OSDOp& osd_op)
         osd_op.rval = -EIO;
         return crimson::ct_error::input_output_error::make();
       }
-      // ceph-osd has this implemented in `PrimaryLogPG::execute_ctx`,
-      // grep for `ignore_out_data`.
-      using crimson::common::local_conf;
-      if (op_info.allows_returnvec() &&
-          op_info.may_write() &&
-          ret >= 0 &&
-          outdata.length() > local_conf()->osd_max_write_op_reply_len) {
-        // the justification of this limit it to not inflate the pg log.
-        // that's the reason why we don't worry about pure reads.
-        logger().error("outdata overflow due to .length()={}, limit={}",
-                       outdata.length(),
-                       local_conf()->osd_max_write_op_reply_len);
-        osd_op.rval = -EOVERFLOW;
-        return crimson::ct_error::value_too_large::make();
-      }
+      // Note: osd_max_write_op_reply_len is enforced post-execution across all
+      // subops in PG::run_executer() whenever `!txn.empty()` (matching Classic
+      // OSD PrimaryLogPG::execute_ctx), so compound ops cannot bypass the limit
+      // while unmutated RdWrTag replies remain uncapped.
       // for write calls we never return data expect errors or RETURNVEC.
       // please refer cls/cls_hello.cc to details.
       if (!op_info.may_write() || op_info.allows_returnvec() || ret < 0) {
@@ -1053,6 +1042,21 @@ pg_log_entry_t OpsExecuter::prepare_head_update(
 // Defined here because there is a circular dependency between OpsExecuter and PG
 uint32_t OpsExecuter::get_pool_stripe_width() const {
   return pg->get_pgpool().info.get_stripe_width();
+}
+
+void OpsExecuter::get_pg_interval(int64_t *pool,
+                                  uint32_t *pg_seed,
+                                  uint32_t *same_interval_since) const {
+  const pg_info_t& info = pg->get_info();
+  if (pool) {
+    *pool = info.pgid.pgid.m_pool;
+  }
+  if (pg_seed) {
+    *pg_seed = info.pgid.pgid.m_seed;
+  }
+  if (same_interval_since) {
+    *same_interval_since = info.history.same_interval_since;
+  }
 }
 
 // Defined here because there is a circular dependency between OpsExecuter and PG
