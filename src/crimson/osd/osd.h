@@ -101,8 +101,21 @@ class OSD final : public crimson::net::Dispatcher,
   std::optional<seastar::future<>> ms_dispatch(crimson::net::ConnectionRef, MessageRef) final;
   void ms_handle_reset(crimson::net::ConnectionRef conn, bool is_replace) final;
   void ms_handle_remote_reset(crimson::net::ConnectionRef conn) final;
+  void ms_handle_shard_change(
+    crimson::net::ConnectionRef conn,
+    seastar::shard_id new_shard,
+    bool is_accept_or_connect) final;
 
   std::optional<seastar::future<>> do_ms_dispatch(crimson::net::ConnectionRef, MessageRef);
+  seastar::future<> dispatch_on_home_core(
+    core_id_t home_core,
+    OSDConnectionPriv::dispatch_ordering_t::seq_t seq,
+    crimson::net::ConnectionRef conn,
+    MessageRef m);
+  seastar::future<> dispatch_in_order(
+    OSDConnectionPriv::dispatch_ordering_t::seq_t seq,
+    crimson::net::ConnectionRef conn,
+    MessageRef m);
 
   // mgr::WithStats methods
   // pg statistics including osd ones
