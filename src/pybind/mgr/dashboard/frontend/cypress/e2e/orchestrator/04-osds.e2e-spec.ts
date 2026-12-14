@@ -30,14 +30,8 @@ describe('OSDs page', () => {
           // landing page is easier to check OSD status
           overview.navigateTo();
           overview.clickSystemsTab();
-          cy.get(`[data-test-id="OSD-value"]`).should(
-            'contain.text',
-            `${expectedCount} / ${expectedCount} up`
-          );
-          cy.get(`[data-test-id="OSD-state-value"]`).should(
-            'contain.text',
-            `${expectedCount} / ${expectedCount} in`
-          );
+          overview.osdValue(0).should('contain.text', `${expectedCount} / ${expectedCount} up`);
+          overview.osdValue(1).should('contain.text', `${expectedCount} / ${expectedCount} in`);
 
           cy.wait(30000);
           expect(Number(newCount)).to.be.gte(2);

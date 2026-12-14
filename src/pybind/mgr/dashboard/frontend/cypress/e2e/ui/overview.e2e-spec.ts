@@ -14,8 +14,8 @@ describe('Overview page - OSD status', () => {
 
     cy.wait('@snapshot').then(({ response }) => {
       const { num_osds: total, up, in: osdIn } = response.body.osdmap;
-      cy.get('[data-test-id="OSD-value"]').should('contain.text', `${up} / ${total} up`);
-      cy.get('[data-test-id="OSD-state-value"]').should('contain.text', `${osdIn} / ${total} in`);
+      overview.osdValue(0).should('contain.text', `${up} / ${total} up`);
+      overview.osdValue(1).should('contain.text', `${osdIn} / ${total} in`);
     });
   });
 
@@ -28,7 +28,7 @@ describe('Overview page - OSD status', () => {
     overview.navigateTo();
     overview.clickSystemsTab();
 
-    cy.get('[data-test-id="OSD-value"]').should('contain.text', '8 / 10 up');
-    cy.get('[data-test-id="OSD-state-value"]').should('contain.text', '7 / 10 in');
+    overview.osdValue(0).should('contain.text', '8 / 10 up');
+    overview.osdValue(1).should('contain.text', '7 / 10 in');
   });
 });

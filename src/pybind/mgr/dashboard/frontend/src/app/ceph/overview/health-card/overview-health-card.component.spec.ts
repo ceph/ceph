@@ -110,16 +110,16 @@ describe('OverviewHealthCardComponent', () => {
       overallSystemSev: 'success',
       incidents: 0,
       checks: [],
-      mon: { value: 'Quorum: 3/3', severity: 'success' },
-      mgr: { value: '1 active, 1 standby', severity: 'success' },
-      osd: { severity: 'error', total: 10, up: 8, down: 2, in: 7, out: 3 },
-      hosts: { value: '1 / 1 available', severity: 'success' }
+      mon: { value: ['Quorum: 3/3'], severity: 'success' },
+      mgr: { value: ['1 active, 1 standby'], severity: 'success' },
+      osd: { value: ['8 / 10 up', '7 / 10 in'], severity: 'error' },
+      hosts: { value: ['1 / 1 available'], severity: 'success' }
     });
     fixture.detectChanges();
 
     const el: HTMLElement = fixture.nativeElement;
-    expect(el.querySelector('[data-test-id="OSD-value"]').textContent).toContain('8 / 10 up');
-    expect(el.querySelector('[data-test-id="OSD-state-value"]').textContent).toContain('7 / 10 in');
+    expect(el.querySelector('[data-test-id="OSD-value-0"]').textContent).toContain('8 / 10 up');
+    expect(el.querySelector('[data-test-id="OSD-value-1"]').textContent).toContain('7 / 10 in');
   });
 
   describe('hardware data', () => {

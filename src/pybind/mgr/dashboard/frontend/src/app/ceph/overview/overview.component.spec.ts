@@ -193,27 +193,23 @@ describe('OverviewComponent', () => {
 
       expect(vm.mon).toEqual(
         expect.objectContaining({
-          value: 'Quorum: 3/3',
+          value: ['Quorum: 3/3'],
           severity: expect.any(String)
         })
       );
       expect(vm.mgr).toEqual(
         expect.objectContaining({
-          value: '1 active, 1 standby',
+          value: ['1 active, 1 standby'],
           severity: expect.any(String)
         })
       );
       expect(vm.osd).toEqual({
-        severity: expect.any(String),
-        total: 2,
-        up: 2,
-        down: 0,
-        in: 2,
-        out: 0
+        value: ['2 / 2 up', '2 / 2 in'],
+        severity: expect.any(String)
       });
       expect(vm.hosts).toEqual(
         expect.objectContaining({
-          value: '0 / 5 available',
+          value: ['0 / 5 available'],
           severity: expect.any(String)
         })
       );
@@ -284,12 +280,8 @@ describe('OverviewComponent', () => {
 
     const sub = component.healthCardVm$.subscribe((vm) => {
       expect(vm.osd).toEqual({
-        severity: SeverityIconMap[2],
-        total: 10,
-        up: 8,
-        down: 2,
-        in: 7,
-        out: 3
+        value: ['8 / 10 up', '7 / 10 in'],
+        severity: SeverityIconMap[2]
       });
       sub.unsubscribe();
       done();
@@ -322,12 +314,8 @@ describe('OverviewComponent', () => {
 
     const sub = component.healthCardVm$.subscribe((vm) => {
       expect(vm.osd).toEqual({
-        severity: SeverityIconMap[0],
-        total: 0,
-        up: 0,
-        down: 0,
-        in: 0,
-        out: 0
+        value: ['0 / 0 up', '0 / 0 in'],
+        severity: SeverityIconMap[0]
       });
       sub.unsubscribe();
       done();

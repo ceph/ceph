@@ -279,32 +279,18 @@
                   <cd-icon [type]="vm?.[item.key]?.severity"></cd-icon>
                   <span
                     class="cds--type-body-compact-01"
-                    [data-test-id]="item.label"
+                    [attr.data-test-id]="item.label"
                   >
                     {{ item.label }}
                   </span>
                 </span>
-                @if (item.key === 'osd') {
-                  <p
-                    class="cds--type-label-01 cds-mt-3 cds-mb-0 overview-health-card-secondary-text"
-                    [attr.data-test-id]="item.label + '-value'"
-                    i18n
-                  >
-                    {{ vm?.osd?.up }} / {{ vm?.osd?.total }} up
-                  </p>
+                @for (line of vm?.[item.key]?.value; track $index) {
                   <p
                     class="cds--type-label-01 cds-mb-0 overview-health-card-secondary-text"
-                    [attr.data-test-id]="item.label + '-state-value'"
-                    i18n
+                    [class.cds-mt-3]="$first"
+                    [attr.data-test-id]="item.label + '-value-' + $index"
                   >
-                    {{ vm?.osd?.in }} / {{ vm?.osd?.total }} in
-                  </p>
-                } @else {
-                  <p
-                    class="cds--type-label-01 cds-mt-3 cds-mb-0 overview-health-card-secondary-text"
-                    [data-test-id]="item.label + '-value'"
-                  >
-                    {{ vm?.[item.key]?.value }}
+                    {{ line }}
                   </p>
                 }
               </div>
