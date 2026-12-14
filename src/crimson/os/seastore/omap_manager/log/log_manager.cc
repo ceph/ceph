@@ -638,7 +638,7 @@ LogManager::remove_kv(Transaction &t, laddr_t dst, const std::string &key, LogNo
   if (extent->has_multi_block_kv(key)) {
     auto mut = tm.get_mutable_extent(t, extent)->template cast<LogNode>();
     mut->remove_entry(key);
-    assert(mut->is_removable());
+    // The node of the last chunk can hold more entries, appended after it.
     if (mut->is_removable()) {
       co_await remove_node(t, mut, next);
       if (next != nullptr && mut->get_prev_addr() != L_ADDR_NULL) {
@@ -689,27 +689,25 @@ LogManager::remove_kv_set(
     }
     laddr_t prev_addr = extent->get_prev_addr();
 
-    if (extent->has_multi_block_kv()) {
-      // The value spans a run of LogNodes; hand the whole key over to
-      // remove_kv() instead of unlinking the chunks here.
-      auto key = extent->get_first_key();
-      if (keys.take(key)) {
-	multi_block_keys.emplace_back(key);
-      }
-      next = extent;
-      dst = prev_addr;
-      continue;
-    }
-
     // One pass over the node answers the lookup for every key still pending.
     // found holds views into the node's buffer, which extent keeps alive;
     // removing an entry only flips bits in the deletion bitmap, so they stay
     // valid while we act on them below.
+    //
+    // A node that starts with a chunk of a multi block value can also hold
+    // plain entries appended after its last chunk, such as the _fastinfo
+    // that follows a large log entry, so scan every node. A chunk hands its
+    // key over to remove_kv(), which unlinks the whole run of chunks; a
+    // plain entry is removed here.
     found.clear();
     extent->for_each_live_entry([&](const auto &ent, uint32_t index) -> bool {
       auto key = ent.get_key_view();
       if (keys.take(key)) {
-	found.push_back(key);
+	if (ent.get_chunk_idx() >= 1) {
+	  multi_block_keys.emplace_back(key);
+	} else {
+	  found.push_back(key);
+	}
       }
       return keys.empty();
     });
