@@ -86,11 +86,11 @@ bool DwarfParser::func_entrypc(Dwarf_Die *func, Dwarf_Addr *addr) {
     return true;
   }
 
-  Dwarf_Addr start = 0, end;
-  if (dwarf_ranges(func, 0, addr, &start, &end) >= 0) {
-    if (*addr == 0) *addr = start;
-
-    return *addr != 0;
+  Dwarf_Addr base = 0, start = 0, end = 0;
+  if (dwarf_ranges(func, 0, &base, &start, &end) > 0 && start != 0 &&
+      dwarf_haspc(func, start) == 1) {
+    *addr = start;
+    return true;
   }
 
   return false;
