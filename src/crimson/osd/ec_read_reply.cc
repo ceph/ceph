@@ -16,7 +16,6 @@ void merge_ec_sub_read_reply(
   ECSubReadReply &mop,
   std::map<hobject_t, ECCommon::read_request_t> &to_read,
   std::map<hobject_t, ECCommon::read_result_t> &complete_map,
-  bool do_redundant_reads,
   const DoutPrefixProvider &dpp)
 {
   LOG_PREFIX(merge_ec_sub_read_reply);
@@ -43,6 +42,11 @@ void merge_ec_sub_read_reply(
     auto &buffers_read = complete_map.at(obj).buffers_read;
     for (auto &&[offset, buffer_list]: offset_buffer_map) {
       buffers_read.insert_in_shard(from_rel_shard, offset, buffer_list);
+    }
+    // zero length reads may need to be zero padded during recovery
+    // (RecoveryBackend::update_object_size_after_read())
+    if (!buffers_read.contains_shard(from_rel_shard)) {
+      complete_map.at(obj).zero_length_reads.insert(from_rel_shard);
     }
   }
   // Only the replying shard's reads are done: the other shards' replies
@@ -84,14 +88,11 @@ void merge_ec_sub_read_reply(
     auto &complete = complete_map.at(hoid);
     complete.errors.emplace(from, err);
     complete.buffers_read.erase_shard(from_rel_shard);
-    // If we are doing redundant reads, then we must take care that any failed
-    // reads are not replaced with a zero buffer. When fast_reads are disabled,
-    // the send_all_remaining_reads() call will replace the zeros_for_decode
-    // based on the recovery read.
-    if (do_redundant_reads) {
-      to_read.at(hoid).zeros_for_decode.erase(from_rel_shard);
-    }
     complete.processed_read_requests.erase(from_rel_shard);
+    // If there was an error for non-zero data on this shard, then we must also
+    // ignore all zeros, or minimum_to_decode may conclude that it has enough
+    // shards available.
+    to_read.at(hoid).zeros_for_decode.erase(from_rel_shard);
     DEBUGDPP("tid={} hoid={} shard={} error={}", dpp, mop.tid, hoid, from, err);
   }
 }
