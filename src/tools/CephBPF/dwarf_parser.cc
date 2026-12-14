@@ -23,6 +23,7 @@
 #include <map>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #include <queue>
 #include <fstream>
@@ -328,60 +329,103 @@ Dwarf_Die * DwarfParser::dwarf_attr_die(Dwarf_Die *die, unsigned int attr_flag, 
 }
 
 bool DwarfParser::find_class_member(Dwarf_Die *vardie, Dwarf_Die *typedie,
-                                    const string &member, Dwarf_Attribute *attr) {
-  // TODO deal with inheritance later
-
-  std::queue<Dwarf_Die> die_queue;
-  die_queue.push(*typedie);
-  bool found = false;
-  while (!die_queue.empty()) {
-    Dwarf_Die die;
-    int r = dwarf_child(&die_queue.front(), &die);
-    if (r != 0) {
-      cerr << "the class " << (dwarf_diename(typedie) ?: "<anonymous>")
-           << " has no children, unexpected and exit" << endl;
+                                    const string &member, int &offset) {
+  auto eval_member_location = [&](Dwarf_Die *d, int &out_off) -> bool {
+    Dwarf_Attribute attr;
+    if (dwarf_attr_integrate(d, DW_AT_data_member_location, &attr) == nullptr) {
       return false;
     }
+    Dwarf_Op *expr = nullptr;
+    size_t len = 0;
+    VarLocation varloc{};
+    if (dwarf_getlocation(&attr, &expr, &len) != 0 ||
+        expr == nullptr || len == 0 ||
+        !translate_expr(nullptr, expr, len, 0, varloc)) {
+      return false;
+    }
+    out_off = varloc.offset;
+    return true;
+  };
+
+  std::queue<std::pair<Dwarf_Die, int>> die_queue;
+  std::unordered_set<const void *> visited;
+  die_queue.push({*typedie, 0});
+
+  while (!die_queue.empty()) {
+    auto [cur_die, base_off] = die_queue.front();
+    die_queue.pop();
+
+    if (dwarf_peel_type(&cur_die, &cur_die) != 0) {
+      continue;
+    }
+
+    if (dwarf_hasattr(&cur_die, DW_AT_declaration)) {
+      Dwarf_Die *resolved = resolve_typedecl(&cur_die);
+      if (resolved == nullptr) {
+        continue;
+      }
+      cur_die = *resolved;
+    }
+    int cur_tag = dwarf_tag(&cur_die);
+
+    if (!visited.insert(cur_die.addr).second) {
+      continue;
+    }
+
+    Dwarf_Die die;
+    if (dwarf_child(&cur_die, &die) != 0) {
+      // Empty class/base has no child DIEs; continue searching remaining bases.
+      continue;
+    }
+
     do {
       int tag = dwarf_tag(&die);
-      if (tag != DW_TAG_member && tag != DW_TAG_inheritance &&
-          tag != DW_TAG_enumeration_type)
-        continue;
-
-      const char *name = dwarf_diename(&die);
       if (tag == DW_TAG_inheritance) {
         Dwarf_Die inheritee;
-        if (dwarf_attr_die (&die, DW_AT_type, &inheritee))
-          die_queue.push(inheritee);
-      } else if (tag == DW_TAG_enumeration_type) {
-        // TODO
-      } else if (name == nullptr) {
-        // TODO
-      } else if (name == member) {
+        if (!dwarf_attr_die(&die, DW_AT_type, &inheritee)) {
+          continue;
+        }
+        int inh_off = 0;
+        if (dwarf_hasattr_integrate(&die, DW_AT_data_member_location)) {
+          if (!eval_member_location(&die, inh_off)) {
+            continue;
+          }
+        } else if (dwarf_hasattr_integrate(&die, DW_AT_virtuality)) {
+          continue;
+        }
+        die_queue.push({inheritee, base_off + inh_off});
+      } else if (tag == DW_TAG_member) {
+        const char *name = dwarf_diename(&die);
+        if (name == nullptr || name != member) {
+          continue;
+        }
         *vardie = die;
-        found = true;
-        break;
+        if (dwarf_hasattr_integrate(vardie, DW_AT_data_member_location)) {
+          int mem_off = 0;
+          if (!eval_member_location(vardie, mem_off)) {
+            cerr << "Error: failed to get location of attr for field " << member << endl;
+            return false;
+          }
+          offset = base_off + mem_off;
+          return true;
+        } else if (cur_tag == DW_TAG_union_type &&
+                   !dwarf_hasattr(vardie, DW_AT_declaration)) {
+          offset = base_off;
+          return true;
+        } else if (dwarf_hasattr_integrate(vardie, DW_AT_data_bit_offset)) {
+          cerr << "Error: unsupported bitfield member " << member << endl;
+          return false;
+        }
+        return false;
       }
-
     } while (dwarf_siblingof(&die, &die) == 0);
-    die_queue.pop();
-    if (found) {
-      break;
-    }
   }
 
-  if (!found) return false;
-
-  if (dwarf_hasattr_integrate(vardie, DW_AT_data_member_location)) {
-    return dwarf_attr_integrate(vardie, DW_AT_data_member_location, attr) != nullptr;
-  } else if (dwarf_hasattr_integrate(vardie, DW_AT_data_bit_offset)) {
-    // TODO deal with bit member
-  }
   return false;
 }
 
 bool DwarfParser::translate_fields(Dwarf_Die *vardie, Dwarf_Die *typedie,
-                                   Dwarf_Addr pc, const vector<string> &fields,
+                                   const vector<string> &fields,
                                    vector<Field> &res) {
   int i = 1;
   for (auto &x : res) {
@@ -433,23 +477,12 @@ bool DwarfParser::translate_fields(Dwarf_Die *vardie, Dwarf_Die *typedie,
 
           *typedie = *tmpdie;
         }
-        Dwarf_Attribute attr;
-        if (!find_class_member(vardie, typedie, fields[i], &attr)) {
+        int member_offset = 0;
+        if (!find_class_member(vardie, typedie, fields[i], member_offset)) {
           cerr << "Error: failed to find class member " << fields[i] << endl;
           return false;
         }
-        Dwarf_Op *expr = nullptr;
-        size_t len = 0;
-        if (dwarf_getlocation_addr(&attr, pc, &expr, &len, 1) != 1 ||
-            expr == nullptr || len == 0) {
-          cerr << "Error: failed to get location of attr for field " << fields[i] << endl;
-          return false;
-        }
-        VarLocation varloc{};
-        if (!translate_expr(nullptr, expr, len, pc, varloc)) {
-          return false;
-        }
-        res[i].offset = varloc.offset;
+        res[i].offset = member_offset;
 
         ++i;
         if (i < (int)fields.size() && !dwarf_die_type(vardie, typedie)) {
@@ -621,7 +654,7 @@ int handle_function(Dwarf_Die *die, void *data) {
              << " in " << fullname << endl;
         return DWARF_CB_ABORT;
       }
-      if (!dp->translate_fields(&vardie, &typedie, pc, arr[i], vf[i].fields)) {
+      if (!dp->translate_fields(&vardie, &typedie, arr[i], vf[i].fields)) {
         return DWARF_CB_ABORT;
       }
     }

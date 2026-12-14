@@ -97,9 +97,8 @@ public:
   bool find_prologue(Dwarf_Die *func, Dwarf_Addr &pc);
   bool vaddr_to_file_offset(Dwarf_Addr pc, Dwarf_Addr &offset) const;
   bool dwarf_die_type(Dwarf_Die *, Dwarf_Die *) const;
-  bool find_class_member(Dwarf_Die *, Dwarf_Die *, const std::string &,
-                         Dwarf_Attribute *);
-  bool translate_fields(Dwarf_Die *, Dwarf_Die *, Dwarf_Addr,
+  bool find_class_member(Dwarf_Die *, Dwarf_Die *, const std::string &, int &);
+  bool translate_fields(Dwarf_Die *, Dwarf_Die *,
                         const std::vector<std::string> &, std::vector<Field> &);
   bool filter_func(const std::string &);
   bool filter_cu(const std::string &);
