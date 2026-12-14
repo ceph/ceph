@@ -90,7 +90,7 @@ IDs are referenced throughout the document.
   zonegroup are rewritten for D or dropped.
 - **B8** Quotas SHOULD be preserved.
 - **B9** Resharding of B, dynamic and live, MUST be blocked on S and D while
-  migrating (see Blocking resharding per bucket). A reshard that happens
+  migrating (see `Blocking resharding per bucket`_). A reshard that happens
   anyway MUST be detected before any shard result is used, and MUST stop the
   run.
 
@@ -287,8 +287,8 @@ This has three consequences:
    as shard *i* on D, so comparing them would treat moved keys as D-only and
    delete them.
 
-That is why resharding is blocked during migration (see Blocking
-resharding per bucket), and why a reshard that happens anyway stops the
+That is why resharding is blocked during migration (see `Blocking
+resharding per bucket`_), and why a reshard that happens anyway stops the
 run.
 
 Bootstrap
@@ -308,8 +308,8 @@ Bootstrap
    resets the layout, so bootstrap then sets D's shard count to S's.
 6. Link to the owner and record the instance version, to detect outside
    edits (``DEST_CHANGED``).
-7. Take the reshard lock on D's bucket and record its cookie (see Blocking
-   resharding per bucket).
+7. Take the reshard lock on D's bucket and record its cookie (see `Blocking
+   resharding per bucket`_).
 
 Listing and reconciliation
 ==========================
@@ -334,7 +334,7 @@ listing too. One page of 1000 entries replaces 1000 HEAD requests.
    ID → ``SOURCE_CHANGED``.
 2. If S's ``reshard_status`` isn't ``None``, or its shard count or layout
    generation differs from the saved ones, stop the run with
-   ``SOURCE_RESHARDED`` (see Detecting a reshard).
+   ``SOURCE_RESHARDED`` (see `Detecting a reshard`_).
 3. Re-sync bucket-level metadata to D before any object work.
 4. Read counters, mark shards Clean or Dirty.
 
@@ -567,3 +567,125 @@ start of a key with notes; after a crash the tool re-reads that key.
    have deleted with one). COMPLIANCE retention or legal hold → not deleted,
    added to the failed list, ``final`` blocked. D is suspended, so nothing
    races the check.
+
+Blocking resharding per bucket
+==============================
+
+``rgw_dynamic_resharding`` is cluster-wide; there is no per-bucket switch.
+But every reshard, dynamic or manual, goes through
+``RGWBucketReshard::execute()``, which first takes an exclusive RADOS lock on
+the bucket and skips the reshard if someone else holds it. Holding that lock
+blocks resharding of one bucket, with no code change. It is the same on Reef,
+Squid, Tentacle and main:
+
++----------------------+------------------------------------------------------+
+| Pool / namespace     | The zone's ``reshard_pool`` (default                 |
+|                      | ``<zone>.rgw.log``, namespace ``reshard``)           |
++----------------------+------------------------------------------------------+
+| Object               | ``[<tenant>:]<bucket>:<bucket_id>``                  |
++----------------------+------------------------------------------------------+
+| Lock name            | ``reshard_process``                                  |
++----------------------+------------------------------------------------------+
+
+Live resharding (20.x and later) is blocked too: the lock is taken before
+the bucket enters ``InLogrecord``. A reshard that is already running holds
+the lock, so ``lock get`` fails with EBUSY.
+
+**Check first.** ``reshard_status`` must be ``none``. A stuck live reshard is
+cleaned up only by a later reshard or ``reshard cancel``, which both need the
+lock; finish or cancel it before taking the lock.
+
+**With radosgw-admin (new).** New ``radosgw-admin`` commands could wrap the lock,
+so operators don't need the raw ``rados`` calls::
+
+   radosgw-admin bucket reshard block   --bucket B [--tenant T]
+   radosgw-admin bucket reshard unblock --bucket B [--tenant T]
+   radosgw-admin bucket reshard block status --bucket B [--tenant T]
+
+- ``block`` refuses unless ``reshard_status`` is ``none``, then takes the
+  lock with no expiry and the fixed cookie ``reshard-block``. Running it
+  again is a no-op.
+- ``unblock`` finds the locker holding the ``reshard-block`` cookie with
+  ``lock info`` and breaks it; the locker name differs per process, so a
+  plain ``unlock`` from a new process wouldn't work.
+- ``block status`` and ``bucket stats`` (new field ``"reshard_blocked"``)
+  report whether the lock is held, which removes the "invisible lock"
+  caveat below.
+
+The commands use the same lock as older gateways, so they also protect a
+bucket on a cluster whose gateways run an older release: only the
+``radosgw-admin`` binary used must have them. The migration tool uses the
+same code on D, with its own cookie.
+
+**On S (operator, before** ``init`` **), in every zone of S's zonegroup.**
+With a ``radosgw-admin`` that has the commands above, run ``bucket reshard
+block``. Otherwise use ``rados`` directly::
+
+   ID=$(radosgw-admin bucket stats --bucket B | jq -r .id)
+   rados -p <zone>.rgw.log -N reshard lock get "B:$ID" reshard_process \
+         --lock-type exclusive --lock-cookie bucket-migrate   # never expires
+   rados -p <zone>.rgw.log -N reshard lock info "B:$ID" reshard_process
+   # release when done (locker client.NNNN from 'lock info'):
+   rados -p <zone>.rgw.log -N reshard lock break "B:$ID" reshard_process \
+         client.NNNN --lock-cookie bucket-migrate
+
+The tool reaches S only over REST and RGW has no REST call for this lock, so
+``init`` can only check ``reshard_status`` and remind the operator.
+Optionally, ``init --source-ceph-conf --source-keyring`` gives the tool
+RADOS access to S's log pool, and it then handles the lock on S as on D.
+This needs network access from D to S's monitors and OSDs.
+
+**On D (tool).** The tool takes the lock at bootstrap with the cookie
+``bucket-migrate-<state id>``, records it in the state, and releases it in
+``final`` and ``abort``.
+
+**Caveats.**
+
+- The lock never expires. A forgotten lock means the bucket never reshards
+  again; the runbook must release it on S, and the tool releases it on D.
+  Without the new commands, nothing in ``bucket stats`` shows it.
+- The reshard thread logs the "skipping" message for B on every cycle
+  (``rgw_reshard_thread_interval``) while the lock is held.
+- The lock name and object format are internal, not a supported interface.
+  They are stable from Reef to main, but could change.
+
+Detecting a reshard
+===================
+
+Blocking makes a reshard during migration rare, not impossible: the
+operator may forget the lock on S, take it in only one zone, or break it,
+and S may be upgraded to a release that changed the lock. An undetected
+reshard would make the tool delete keys that only moved to another shard,
+so detection is always on. It can be read from ``bucket stats`` where the counters returns ``num_shards``, ``index_generation`` and ``reshard_status``.
+
+The state stores S's shard count and layout generation, and every saved
+shard counter is stored with its generation. The tool compares them with S's
+bucket stats:
+
+- at the start of every pass;
+- before each batch of deletes in a shard;
+- after finishing each shard.
+
+If ``reshard_status`` isn't ``none``, or the shard count or generation
+differs, the tool drops the shard's pending deletes, saves its state and
+stops with ``SOURCE_RESHARDED``. Nothing that relied on the old layout is
+applied.
+
+**Realigning.** Recovery is an explicit operator step:
+
+1. Wait until S's reshard has finished (``reshard_status`` = ``none``), and
+   take the lock on S again.
+2. Run ``radosgw-admin bucket migrate realign --bucket B``. The tool
+   reshards D's bucket in-process to S's new shard count
+   (``RGWBucketReshard::execute()``, the code behind ``bucket reshard``,
+   after releasing and re-taking its own lock on D), records the new layout
+   in the state, and marks every shard Dirty with unknown counters.
+3. Continue with ``run``. The first pass lists all of S once, because S's
+   new shards have counters the tool hasn't seen.
+
+D's bucket is suspended and the tool is its only writer, so D's reshard
+needs no live mode. A multi-zone D needs the zonegroup ``resharding``
+feature, and ``realign`` is refused while
+``RGWBucketReshard::should_zone_reshard_now()`` refuses, because D's peers
+haven't synced earlier log generations. ``realign`` is refused after
+``final``.
