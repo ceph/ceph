@@ -1279,6 +1279,10 @@ class CephadmUpgrade:
                             (d.daemon_type, d.daemon_id))
 
         for d_entry in to_upgrade:
+            if self.upgrade_state.remaining_count is not None and self.upgrade_state.remaining_count <= 0 and not d_entry[1]:
+                self.mgr.log.info(
+                    f'Hit upgrade limit of {self.upgrade_state.total_count}. Stopping upgrade')
+                return
             daemon_spec = CephadmDaemonDeploySpec.from_daemon_description(d_entry[0])
 
             action = 'Upgrading' if not d_entry[1] else 'Redeploying'
