@@ -1578,8 +1578,9 @@ void ECCommon::RecoveryBackend::handle_recovery_read_complete(
 
   if (res.attrs) {
     op.xattrs.swap(*(res.attrs));
-    const auto empty_obc = !op.obc;
+    const auto empty_obc = !op.obc_current;
     maybe_load_obc(op.xattrs, op);
+    op.obc_current = true;
 #ifdef WITH_CRIMSON
     ceph_assert(hoid == op.hoid);
 #endif
@@ -1750,7 +1751,7 @@ void ECCommon::RecoveryBackend::continue_recovery_op(
        */
       uint64_t available = get_recovery_chunk_size();
       uint64_t read_size = available;
-      if (op.obc) {
+      if (op.obc_current) {
         uint64_t aligned_size = ECUtil::align_next(op.obc->obs.oi.size);
         uint64_t read_to_end = 0;
 
@@ -1775,7 +1776,7 @@ void ECCommon::RecoveryBackend::continue_recovery_op(
         want.erase(shard);
       }
 
-      if (op.recovery_progress.first && op.obc) {
+      if (op.recovery_progress.first && op.obc_current) {
         op.xattrs = op.obc->attr_cache;
       }
 
@@ -1783,7 +1784,7 @@ void ECCommon::RecoveryBackend::continue_recovery_op(
 #ifdef WITH_CRIMSON
         op.recovery_progress.first && op.xattrs.count(OI_ATTR) == 0
 #else
-        op.recovery_progress.first && !op.obc
+        op.recovery_progress.first && !op.obc_current
 #endif
       ) ? WantAttrs::Yes : WantAttrs::No;
       const auto want_omap_header = (op.recovery_progress.first && !op.recovery_progress.omap_complete)
@@ -1798,7 +1799,7 @@ void ECCommon::RecoveryBackend::continue_recovery_op(
       if (want_omap_keys == WantOmapKeys::Yes) {
         ceph_assert(get_parent()->get_pool().supports_omap());
       }
-      const auto chunk_size = op.obc ? op.obc->obs.oi.size : get_recovery_chunk_size();
+      const auto chunk_size = op.obc_current ? op.obc->obs.oi.size : get_recovery_chunk_size();
       read_request_t read_request(
         std::move(want),
         want_attrs,
@@ -1996,9 +1997,14 @@ ECCommon::RecoveryBackend::recover_object(
   op.v = v;
   op.hoid = hoid;
   op.obc = obc;
+  // The classic OSD passes no obc when the primary is missing the object.
+  // crimson always passes the primary's own obc, which then describes an
+  // older version of the object or none at all: the object info, the attrs
+  // and the size must then come from the shards, as without an obc.
+  op.obc_current = obc && !get_parent()->is_missing_object(hoid);
   op.recovery_info.soid = hoid;
   op.recovery_info.version = v;
-  if (obc) {
+  if (op.obc_current) {
     op.recovery_info.size = obc->obs.oi.size;
     op.recovery_info.oi = obc->obs.oi;
   }
@@ -2038,7 +2044,7 @@ ECCommon::RecoveryBackend::recover_object(
   if (!get_parent()->get_pool().supports_omap()) {
     op.recovery_progress.omap_complete = true;
   } else {
-    if (!obc) {
+    if (!op.obc_current) {
       op.recovery_progress.omap_complete = false;
     } else {
       op.recovery_progress.omap_complete = !(
