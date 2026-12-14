@@ -22,5 +22,6 @@ Ceph, your own interface to Ceph, etc.).
    librados (C++) <libradospp>
    librados (Python) <python>
    librados-tso (Timestamp Oracle) <librados-tso>
+   librados-percolator (Transactions) <librados-percolator>
    libcephsqlite (SQLite) <libcephsqlite>
    object class <objclass-sdk>

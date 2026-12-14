@@ -103,6 +103,7 @@ RADOS and Object Store
    blkin
    libs
    tso
+   percolator
    osd-class-path
 
 OSD
