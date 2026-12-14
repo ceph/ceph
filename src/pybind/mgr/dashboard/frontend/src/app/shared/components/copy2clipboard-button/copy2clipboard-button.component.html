@@ -4,8 +4,7 @@
   [ngClass]="{ 'clipboard-btn-with-text': text }"
   [size]="size"
   [disabled]="disabled"
-  description="Copy to Clipboard"
-  i18n-description
+  [attr.description]="copyLabel"
   [attr.aria-label]="text ? null : copyLabel"
   type="button"
   (click)="onClick()"

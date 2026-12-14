@@ -5,6 +5,23 @@ describe('Copy to clipboard button accessibility', { retries: 0 }, () => {
 
   beforeEach(() => {
     cy.login();
+    const entry = {
+      name: 'accessibility-test',
+      rank: '0',
+      addrs: { addrvec: [] },
+      stamp: new Date().toISOString(),
+      seq: 1,
+      channel: 'cluster',
+      priority: '[INF]',
+      message: 'Clipboard accessibility test'
+    };
+    cy.intercept('GET', '**/api/logs/all', {
+      statusCode: 200,
+      body: {
+        clog: [entry],
+        audit_log: [{ ...entry, channel: 'audit' }]
+      }
+    });
     logs.navigateTo();
   });
 
