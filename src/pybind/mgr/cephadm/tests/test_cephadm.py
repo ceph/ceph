@@ -9,6 +9,7 @@ import pytest
 
 from ceph.deployment.drive_group import DriveGroupSpec, DeviceSelection
 from cephadm.serve import CephadmServe
+from cephadm.services.cephadmservice import CephadmDaemonDeploySpec
 from cephadm.inventory import (
     HostCacheStatus,
     ClientKeyringSpec,
@@ -985,6 +986,186 @@ class TestCephadm(object):
                 mock_ok_to_stop.assert_not_called()
                 # the daemon action must still have run
                 mock_daemon_action.assert_called_once()
+
+    @staticmethod
+    def _ok_to_stop_result(retval: int):
+        from mgr_module import HandleCommandResult
+        return HandleCommandResult(
+            retval=retval, stdout='',
+            stderr='' if retval == 0 else 'unsafe to stop osd(s)',
+        )
+
+    @contextmanager
+    def _osd_reconfig_pending(self, cephadm_module, _run_cephadm, now: float):
+        """One OSD that needs an autonomous reconfig, with the mgr's OSD
+        restart clock frozen at `now`."""
+        _run_cephadm.side_effect = async_side_effect(('{}', '', 0))
+        with with_host(cephadm_module, 'test'):
+            with with_osd_daemon(cephadm_module, _run_cephadm, 'test', 1) as dd:
+                cephadm_module._set_extra_ceph_conf('[osd]\ndebug_osd=5')
+                with mock.patch.object(cephadm_module, '_osd_clock', return_value=now):
+                    yield dd
+
+    @mock.patch("cephadm.serve.CephadmServe._run_cephadm")
+    def test_osd_check_daemons_defers_right_after_another_osd_restart(
+        self, _run_cephadm, cephadm_module: CephadmOrchestrator
+    ):
+        """Right after an OSD restart, the PG stats may still count it as up,
+        so ok-to-stop could pass for the next OSD. The next autonomous OSD
+        action must wait, without asking ok-to-stop."""
+        cephadm_module.osd_restart_settle_time = 30
+        with self._osd_reconfig_pending(cephadm_module, _run_cephadm, 1000.0):
+            cephadm_module.last_osd_restart = 1000.0 - 29
+            with mock.patch.object(
+                cephadm_module.osd_service, 'ok_to_stop',
+                return_value=self._ok_to_stop_result(0),
+            ) as mock_ok_to_stop:
+                with mock.patch.object(
+                    cephadm_module, '_run_daemon_action'
+                ) as mock_run_action:
+                    serve = CephadmServe(cephadm_module)
+                    serve._check_daemons()
+
+        mock_ok_to_stop.assert_not_called()
+        mock_run_action.assert_not_called()
+        assert serve.osd_action_deferred is True
+        assert cephadm_module.last_osd_restart == 1000.0 - 29
+
+    @mock.patch("cephadm.serve.CephadmServe._run_cephadm")
+    def test_osd_check_daemons_proceeds_once_restart_settled(
+        self, _run_cephadm, cephadm_module: CephadmOrchestrator
+    ):
+        """Once the settle time has passed, the OSD action goes ahead after
+        ok-to-stop, and its own restart time is recorded."""
+        cephadm_module.osd_restart_settle_time = 30
+        with self._osd_reconfig_pending(cephadm_module, _run_cephadm, 1000.0):
+            cephadm_module.last_osd_restart = 1000.0 - 30
+            with mock.patch.object(
+                cephadm_module.osd_service, 'ok_to_stop',
+                return_value=self._ok_to_stop_result(0),
+            ) as mock_ok_to_stop:
+                with mock.patch.object(
+                    cephadm_module, '_run_daemon_action', return_value=''
+                ) as mock_run_action:
+                    serve = CephadmServe(cephadm_module)
+                    serve._check_daemons()
+
+        mock_ok_to_stop.assert_called_once_with(['1'])
+        mock_run_action.assert_called_once()
+        assert cephadm_module.last_osd_restart == 1000.0
+        assert serve.osd_action_deferred is False
+
+    @mock.patch("cephadm.serve.CephadmServe._run_cephadm")
+    def test_osd_check_daemons_settle_time_zero_disables_wait(
+        self, _run_cephadm, cephadm_module: CephadmOrchestrator
+    ):
+        cephadm_module.osd_restart_settle_time = 0
+        with self._osd_reconfig_pending(cephadm_module, _run_cephadm, 1000.0):
+            cephadm_module.last_osd_restart = 1000.0
+            with mock.patch.object(
+                cephadm_module.osd_service, 'ok_to_stop',
+                return_value=self._ok_to_stop_result(0),
+            ) as mock_ok_to_stop:
+                with mock.patch.object(
+                    cephadm_module, '_run_daemon_action', return_value=''
+                ) as mock_run_action:
+                    CephadmServe(cephadm_module)._check_daemons()
+
+        mock_ok_to_stop.assert_called_once_with(['1'])
+        mock_run_action.assert_called_once()
+
+    def test_osd_restart_time_taken_after_slow_action(
+        self, cephadm_module: CephadmOrchestrator
+    ):
+        """A redeploy can take longer than the settle time. The clock must
+        start when it finishes, or the next OSD would not wait at all."""
+        clock = [1000.0]
+
+        def slow_redeploy(*args, **kwargs):
+            clock[0] += 45.0
+            return ''
+
+        spec = CephadmDaemonDeploySpec(host='test', daemon_id='1', service_name='osd',
+                                       daemon_type='osd')
+        with mock.patch.object(cephadm_module, '_osd_clock', side_effect=lambda: clock[0]):
+            with mock.patch.object(cephadm_module, '_run_daemon_action',
+                                   side_effect=slow_redeploy):
+                cephadm_module._daemon_action(spec, action='redeploy')
+            assert cephadm_module.last_osd_restart == 1045.0
+            assert cephadm_module.seconds_since_osd_restart() == 0.0
+
+    @pytest.mark.parametrize(
+        'daemon_type, action, skip_restart, recorded',
+        [
+            ('osd', 'redeploy', False, True),
+            ('osd', 'restart', False, True),
+            ('osd', 'stop', False, True),
+            ('osd', 'reconfig', False, True),
+            ('osd', 'reconfig', True, False),  # reconfig without restart
+            ('mon', 'redeploy', False, False),
+        ],
+    )
+    def test_osd_restart_time_recorded_for_all_osd_actions(
+        self, daemon_type, action, skip_restart, recorded,
+        cephadm_module: CephadmOrchestrator,
+    ):
+        """Upgrades and CLI restarts also go through _daemon_action, so the
+        next autonomous OSD action waits after them too, even on failure."""
+        spec = CephadmDaemonDeploySpec(host='test', daemon_id='1',
+                                       service_name=daemon_type, daemon_type=daemon_type)
+        with mock.patch.object(cephadm_module, '_osd_clock', return_value=7.0):
+            with mock.patch.object(cephadm_module, '_run_daemon_action',
+                                   side_effect=OrchestratorError('deploy failed')):
+                with pytest.raises(OrchestratorError):
+                    cephadm_module._daemon_action(
+                        spec, action=action, skip_restart_for_reconfig=skip_restart)
+        assert cephadm_module.last_osd_restart == (7.0 if recorded else None)
+
+    @pytest.mark.parametrize(
+        'last_restart_age, retry_soon',
+        [
+            (None, False),    # no restart by cephadm: wait the full interval
+            (60.0, True),     # refused soon after our own restart: retry soon
+            (3600.0, False),  # restart long ago: wait the full interval
+        ],
+    )
+    @mock.patch("cephadm.serve.CephadmServe._run_cephadm")
+    def test_osd_check_daemons_not_ok_to_stop_retry(
+        self, _run_cephadm, last_restart_age, retry_soon,
+        cephadm_module: CephadmOrchestrator,
+    ):
+        cephadm_module.osd_restart_settle_time = 30
+        with self._osd_reconfig_pending(cephadm_module, _run_cephadm, 10000.0):
+            if last_restart_age is not None:
+                cephadm_module.last_osd_restart = 10000.0 - last_restart_age
+            with mock.patch.object(
+                cephadm_module.osd_service, 'ok_to_stop',
+                return_value=self._ok_to_stop_result(-1),
+            ):
+                with mock.patch.object(
+                    cephadm_module, '_run_daemon_action'
+                ) as mock_run_action:
+                    serve = CephadmServe(cephadm_module)
+                    serve._check_daemons()
+
+        mock_run_action.assert_not_called()
+        assert serve.osd_action_deferred is retry_soon
+
+    def test_serve_sleep_short_after_deferred_osd_action(
+        self, cephadm_module: CephadmOrchestrator
+    ):
+        cephadm_module.osd_restart_settle_time = 45
+        serve = CephadmServe(cephadm_module)
+        with mock.patch.object(cephadm_module, 'event') as event:
+            serve.osd_action_deferred = True
+            serve._serve_sleep()
+            event.wait.assert_called_once_with(45)
+            assert serve.osd_action_deferred is False
+
+            event.reset_mock()
+            serve._serve_sleep()
+            (interval,), _ = event.wait.call_args
+            assert interval > 45
 
     @mock.patch("cephadm.serve.CephadmServe._run_cephadm")
     def test_daemon_check_extra_config(self, _run_cephadm, cephadm_module: CephadmOrchestrator):
