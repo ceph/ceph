@@ -160,7 +160,7 @@ class Module(MgrModule):
                 self.log.exception('Failed to send data to InfluxDB')
             except queue.Empty:
                 continue
-            except:
+            except Exception:
                 self.log.exception('Unhandled Exception while sending to Influx')
             finally:
                 self.queue.task_done()
