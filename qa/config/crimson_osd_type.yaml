@@ -32,3 +32,16 @@ overrides:
         err to stderr: true
         log flush on exit: true
         log to file: false
+# Some of the classic suites' facets exercise features crimson does not
+# have. Such a facet names the feature in its teuthology.requires list, and
+# the lists below drop the crimson variant of its jobs. This fragment is
+# merged only into the crimson leg of the osd_type facet, so the classic
+# twin still runs.
+#
+# teuthology compares the feature names and nothing more: a name used in a
+# requires list must be spelled as it is here.
+teuthology:
+  # what crimson lacks by design
+  unsupported:
+    # the crimson messenger implements only the msgr2 protocol
+    - msgr-v1
