@@ -1,4 +1,9 @@
 # Clay plugin with k=4, m=2
+# a profile that a crimson EC pool (always optimized) cannot have
+# (see qa/config/crimson_osd_type.yaml)
+teuthology:
+  requires:
+    - ec-unoptimized-pool
 overrides:
   ceph:
     log-ignorelist:
