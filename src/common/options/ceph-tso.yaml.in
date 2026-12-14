@@ -1,0 +1,101 @@
+# -*- mode: YAML -*-
+---
+
+options:
+- name: tso_domain
+  type: str
+  level: advanced
+  desc: TSO election domain name managed by ceph-mon TSOMonitor
+  long_desc: >-
+    Logical Timestamp Oracle (TSO) domain for leader election and disjoint
+    timestamp/sequence window allocation. Independent workloads or zones may
+    specify distinct domains to shard TSO load across separate active daemons.
+  default: default
+  services:
+  - ceph-tso
+- name: tso_bind_addr
+  type: str
+  level: advanced
+  desc: Host:port address on which ceph-tso listens for UDP and TCP TSO RPCs
+  long_desc: >-
+    Dual-stack IPv4 or IPv6 bind address in host:port or [ipv6]:port form
+    (port 0 requests an ephemeral OS-assigned port). Both TCP and N
+    SO_REUSEPORT UDP sockets bind to the same resolved port.
+  default: 0.0.0.0:9280
+  services:
+  - ceph-tso
+- name: tso_advertise_addr
+  type: str
+  level: advanced
+  desc: Optional host:port advertised to ceph-mon and clients when binding a wildcard address
+  default:
+  services:
+  - ceph-tso
+- name: tso_eligible
+  type: bool
+  level: advanced
+  desc: Whether this ceph-tso daemon is eligible to be elected active leader
+  default: true
+  services:
+  - ceph-tso
+- name: tso_lease_ttl_ms
+  type: uint
+  level: advanced
+  desc: MON lease TTL in milliseconds for the active TSO leader
+  long_desc: >-
+    Duration before ceph-mon fails over an unresponsive active TSO leader to a
+    live standby. The default (25000 ms, giving a 20000 ms local safe_ttl)
+    exceeds measured 3-MON leader crash election latency (~15 s) so a live MON
+    leader failure causes zero data-plane TSO stall while staying below the
+    30000 ms default client failover timeout (planned SIGTERM yields and admin
+    drain rotations hand off in ~120-230 ms). Operators who prefer faster hard
+    crash-restart recovery over zero-stall MON elections may lower this value.
+  default: 25000
+  min: 500
+  max: 120000
+  services:
+  - ceph-tso
+- name: tso_window_ms
+  type: uint
+  level: advanced
+  desc: Disjoint hybrid TSO window span in milliseconds granted per MON 2PC commit
+  default: 30000
+  min: 1000
+  max: 600000
+  services:
+  - ceph-tso
+- name: tso_seq_window
+  type: uint
+  level: advanced
+  desc: Disjoint monotonic sequence window size granted per MON 2PC commit
+  long_desc: >-
+    Number of contiguous unsigned 64-bit sequence tokens granted to the active
+    leader per MON 2PC window commit. The default (10,000,000,000) matches the
+    7.86B hybrid timestamp span of tso_window_ms=30000 so even saturated
+    hundreds-of-millions/s alloc_seq workloads commit to ceph-mon only once
+    every ~20-30 s while leaving >1.8 billion failovers in 64-bit space.
+    Low-QPS domains that prefer smaller failover gaps may lower this value via
+    `ceph tso config <domain> --seq-window <N>`.
+  default: 10000000000
+  min: 1000
+  max: 1000000000000
+  services:
+  - ceph-tso
+- name: tso_heartbeat_ms
+  type: uint
+  level: advanced
+  desc: Keepalive beacon interval in milliseconds from ceph-tso to ceph-mon
+  default: 500
+  min: 100
+  max: 30000
+  services:
+  - ceph-tso
+- name: tso_udp_threads
+  type: uint
+  level: advanced
+  desc: Number of SO_REUSEPORT UDP recvmmsg/sendmmsg reactor threads
+  default: 4
+  min: 1
+  max: 32
+  services:
+  - ceph-tso

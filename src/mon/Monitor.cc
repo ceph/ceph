@@ -96,6 +96,7 @@
 #include "ConfigMonitor.h"
 #include "KVMonitor.h"
 #include "NVMeofGwMon.h"
+#include "TSOMonitor.h"
 #include "mon/HealthMonitor.h"
 #include "common/config.h"
 #include "common/cmdparse.h"
@@ -299,6 +300,7 @@ Monitor::Monitor(CephContext* cct_, string nm, MonitorDBStore *s,
   paxos_service[PAXOS_CONFIG].reset(new ConfigMonitor(*this, *paxos, "config"));
   paxos_service[PAXOS_KV].reset(new KVMonitor(*this, *paxos, "kv"));
   paxos_service[PAXOS_NVMEGW].reset(new NVMeofGwMon(*this, *paxos, "nvmeofgw"));
+  paxos_service[PAXOS_TSO].reset(new TSOMonitor(*this, *paxos, "tso"));
 
   bool r = mon_caps.parse("allow *", NULL);
   ceph_assert(r);
@@ -649,6 +651,7 @@ CompatSet Monitor::get_supported_features()
   // Release-independent features
   compat.incompat.insert(CEPH_MON_FEATURE_INCOMPAT_CEPHX_AUTH_AES256K);
   compat.incompat.insert(CEPH_MON_FEATURE_INCOMPAT_NVMEOF_BEACON_DIFF);
+  compat.incompat.insert(CEPH_MON_FEATURE_INCOMPAT_TSO);
   return compat;
 }
 
@@ -2773,6 +2776,12 @@ void Monitor::apply_monmap_to_compatset_features()
     // this feature should only ever be set if the quorum supports it.
     new_features.incompat.insert(CEPH_MON_FEATURE_INCOMPAT_CEPHX_AUTH_AES256K);
   }
+  if (monmap_features.contains_all(ceph::features::mon::FEATURE_TSO)) {
+    ceph_assert(ceph::features::mon::get_persistent().contains_all(
+           ceph::features::mon::FEATURE_TSO));
+    // this feature should only ever be set if the quorum supports it.
+    new_features.incompat.insert(CEPH_MON_FEATURE_INCOMPAT_TSO);
+  }
 
   dout(5) << __func__ << dendl;
   _apply_compatset_features(new_features);
@@ -3761,8 +3770,10 @@ void Monitor::handle_command(MonOpRequestRef op)
     return;
   }
 
+  bool cmd_audit_info =
+    cmd_is_rw && !mon_cmd->has_flag(MonCommand::FLAG_NOAUDIT);
   if (prefix != "config set" && prefix != "config-key set")
-    (cmd_is_rw ? audit_clog->info() : audit_clog->debug())
+    (cmd_audit_info ? audit_clog->info() : audit_clog->debug())
         << "from='" << session->name << " " << session->addrs << "' "
         << "entity='" << session->entity_name << "' "
         << "cmd=" << m->cmd << ": dispatch";
@@ -3879,6 +3890,15 @@ void Monitor::handle_command(MonOpRequestRef op)
   if (module == "nvme-gw"){
       nvmegwmon()->dispatch(op);
       return;
+  }
+  if (module == "tso") {
+    if (!get_quorum_mon_features().contains_all(ceph::features::mon::FEATURE_TSO)) {
+      reply_command(op, -EOPNOTSUPP,
+                    "TSO monitor service requires all quorum monitors to support FEATURE_TSO", 0);
+      return;
+    }
+    tsomon()->dispatch(op);
+    return;
   }
   if (prefix == "fsid") {
     if (f) {
