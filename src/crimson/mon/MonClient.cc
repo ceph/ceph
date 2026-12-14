@@ -907,14 +907,24 @@ seastar::future<> Client::handle_subscribe_ack(Ref<MMonSubscribeAck> m)
 
 Client::get_version_t Client::get_version(const std::string& map)
 {
-  auto m = crimson::make_message<MMonGetVersion>();
   auto tid = ++last_version_req_id;
-  m->handle = tid;
-  m->what = map;
   auto& req = version_reqs[tid];
-  return send_message(std::move(m)).then([&req] {
-    return req.get_future();
-  });
+  req.what = map;
+  auto result = req.result.get_future();
+  // with no session yet, on_session_opened() sends it
+  if (active_con && ready_to_send) {
+    send_version_req(tid, map);
+  }
+  return result;
+}
+
+void Client::send_version_req(ceph_tid_t tid, const std::string& what)
+{
+  auto m = crimson::make_message<MMonGetVersion>();
+  m->handle = tid;
+  m->what = what;
+  // a request lost with the session is sent again by on_session_opened()
+  std::ignore = active_con->get_conn()->send(std::move(m));
 }
 
 seastar::future<>
@@ -922,7 +932,7 @@ Client::handle_get_version_reply(Ref<MMonGetVersionReply> m)
 {
   if (auto found = version_reqs.find(m->handle);
       found != version_reqs.end()) {
-    auto& result = found->second;
+    auto& result = found->second.result;
     logger().trace("{}: {} returns {}",
                  __func__, m->handle, m->version);
     result.set_value(std::make_tuple(m->version, m->oldest_version));
@@ -1203,6 +1213,14 @@ seastar::future<> Client::on_session_opened()
   }
   pending_messages.clear();
   ready_to_send = true;
+  // The mon answers on the session the request came on: send the
+  // unanswered ones again, as their callers wait for the reply.
+  // See: https://tracker.ceph.com/issues/84451
+  for (const auto& [tid, req] : version_reqs) {
+    logger().info("{}: sending the {} version request {} again",
+                  __func__, req.what, tid);
+    send_version_req(tid, req.what);
+  }
   if (sub.reload()) {
     co_await renew_subs();
   }

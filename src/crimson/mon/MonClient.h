@@ -5,6 +5,7 @@
 
 #include <memory>
 #include <optional>
+#include <string>
 #include <vector>
 
 #include <seastar/core/future.hh>
@@ -81,8 +82,15 @@ class Client : public crimson::net::Dispatcher,
   // commands
   using get_version_t = seastar::future<std::tuple<version_t, version_t>>;
 
+  struct version_req_t {
+    std::string what;
+    typename get_version_t::promise_type result;
+  };
   ceph_tid_t last_version_req_id = 0;
-  std::map<ceph_tid_t, typename get_version_t::promise_type> version_reqs;
+  // each is sent again on every new session until it is answered, see
+  // on_session_opened()
+  std::map<ceph_tid_t, version_req_t> version_reqs;
+  void send_version_req(ceph_tid_t tid, const std::string& what);
 
   ceph_tid_t last_mon_command_id = 0;
   using command_result_t =
