@@ -953,6 +953,15 @@ public:
         set_sleeping(true);
         yield;
       }
+      // another gateway may have built the maps since run_sync()'s read
+      yield call(new RGWReadSyncStatusCoroutine(sync_env, &sync_status));
+      if (retcode < 0 || sync_status.sync_info.state != rgw_meta_sync_info::StateBuildingFullSyncMaps) {
+        ret_status = retcode < 0 ? -EIO : -EBUSY;
+        tn->log(1, SSTR("not building full sync maps (r=" << retcode << " state=" << sync_status.sync_info.state << ")"));
+        yield lease_cr->go_down();
+        drain_all();
+        return set_cr_error(ret_status);
+      }
       entries_index.reset(new RGWShardedOmapCRManager(sync_env->async_rados, sync_env->store, this, num_shards,
                                                       sync_env->store->svc()->zone->get_zone_params().log_pool,
                                                       mdlog_sync_full_sync_index_prefix));
