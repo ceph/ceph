@@ -76,6 +76,21 @@ void MirrorWatcher::handle_notify(uint64_t notify_id, uint64_t handle,
                                   uint64_t notifier_id, bufferlist& bl) {
   dout(20) << dendl;
 
+  // heartbeats from the mirroring module carry no payload
+  if (bl.length() > 0) {
+    std::string type;
+    try {
+      JSONDecoder jd(bl);
+      JSONDecoder::decode_json("type", type, &jd.parser, false);
+    } catch (const JSONDecoder::err &e) {
+      derr << ": failed to decode notify json: " << e.what() << dendl;
+    }
+    if (type == "peers_changed") {
+      dout(10) << ": per-share peers changed" << dendl;
+      m_fs_mirror->share_peers_changed();
+    }
+  }
+
   JSONFormatter f;
   f.open_object_section("info");
   encode_json("addr", m_fs_mirror->get_instance_addr(), &f);
@@ -104,6 +119,9 @@ void MirrorWatcher::handle_rewatch_complete(int r) {
     derr << ": rewatch error: " << cpp_strerror(r) << dendl;
     m_failed = true;
     m_elistener.set_failed_ts();
+  } else {
+    // a peers_changed notify sent while the watch was lost is not redelivered
+    m_fs_mirror->share_peers_changed();
   }
 }
 

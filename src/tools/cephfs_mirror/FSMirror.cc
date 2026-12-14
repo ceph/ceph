@@ -1,9 +1,12 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
 // vim: ts=8 sw=2 sts=2 expandtab
 
+#include <algorithm>
+
 #include "common/admin_socket.h"
 #include "common/ceph_argparse.h"
 #include "common/ceph_context.h"
+#include "common/ceph_json.h"
 #include "common/common_init.h"
 #include "common/debug.h"
 #include "common/errno.h"
@@ -386,18 +389,22 @@ void FSMirror::handle_shutdown_instance_watcher(int r) {
   }
 }
 
-void FSMirror::handle_acquire_directory(string_view dir_path) {
-  dout(5) << ": dir_path=" << dir_path << dendl;
+void FSMirror::handle_acquire_directory(string_view dir_path, string_view peer_uuid) {
+  dout(5) << ": dir_path=" << dir_path << ", peer_uuid=" << peer_uuid << dendl;
 
   {
     std::scoped_lock locker(m_lock);
-    m_directories.emplace(dir_path);
+    m_directories.insert_or_assign(std::string(dir_path), std::string(peer_uuid));
     m_service_daemon->add_or_update_fs_attribute(m_filesystem.fscid, SERVICE_DAEMON_DIR_COUNT_KEY,
                                                  m_directories.size());
 
+    // a directory mapped to a per-share peer that is not loaded yet waits;
+    // the peer's replayer picks it up when it starts
     for (auto &[peer, peer_replayer] : m_peer_replayers) {
-      dout(10) << ": peer=" << peer << dendl;
-      peer_replayer->add_directory(dir_path);
+      if (routes_to(peer, peer_uuid)) {
+        dout(10) << ": peer=" << peer << dendl;
+        peer_replayer->add_directory(dir_path);
+      }
     }
   }
   if (m_perf_counters) {
@@ -412,12 +419,15 @@ void FSMirror::handle_release_directory(string_view dir_path, bool purging) {
     std::scoped_lock locker(m_lock);
     auto it = m_directories.find(dir_path);
     if (it != m_directories.end()) {
+      auto peer_uuid = std::move(it->second);
       m_directories.erase(it);
       m_service_daemon->add_or_update_fs_attribute(m_filesystem.fscid, SERVICE_DAEMON_DIR_COUNT_KEY,
                                                    m_directories.size());
       for (auto &[peer, peer_replayer] : m_peer_replayers) {
-        dout(10) << ": peer=" << peer << dendl;
-        peer_replayer->remove_directory(dir_path, purging);
+        if (routes_to(peer, peer_uuid)) {
+          dout(10) << ": peer=" << peer << dendl;
+          peer_replayer->remove_directory(dir_path, purging);
+        }
       }
     }
     if (m_perf_counters) {
@@ -482,21 +492,43 @@ void FSMirror::add_peer(const Peer &peer) {
     return;
   }
 
+  if (!start_replayer(peer)) {
+    return;
+  }
+  // per-share peers come from the mirror object; support only a single
+  // legacy peer
+  auto nr_legacy = std::count_if(m_peer_replayers.begin(), m_peer_replayers.end(),
+                                 [this](auto &entry) {
+                                   return m_all_peers.count(entry.first) > 0;
+                                 });
+  ceph_assert(nr_legacy == 1);
+}
+
+bool FSMirror::start_replayer(const Peer &peer) {
+  ceph_assert(ceph_mutex_is_locked(m_lock));
+
+  std::set<std::string, std::less<>> directories;
+  for (auto &[dir_path, peer_uuid] : m_directories) {
+    if (routes_to(peer, peer_uuid)) {
+      directories.emplace(dir_path);
+    }
+  }
+
   auto replayer = std::make_unique<PeerReplayer>(
-    m_cct, this, m_cluster, m_filesystem, peer, m_directories,
+    m_cct, this, m_cluster, m_filesystem, peer, directories,
     std::make_shared<librados::IoCtx>(m_ioctx), m_mount, m_service_daemon);
   int r = init_replayer(replayer.get());
   if (r < 0) {
     m_service_daemon->add_or_update_peer_attribute(m_filesystem.fscid, peer,
                                                    SERVICE_DAEMON_PEER_INIT_FAILED_KEY,
                                                    true);
-    return;
+    return false;
   }
   m_peer_replayers.emplace(peer, std::move(replayer));
-  ceph_assert(m_peer_replayers.size() == 1); // support only a single peer
   if (m_perf_counters) {
     m_perf_counters->inc(l_cephfs_mirror_fs_mirror_peers);
   }
+  return true;
 }
 
 void FSMirror::remove_peer(const Peer &peer) {
@@ -520,6 +552,106 @@ void FSMirror::remove_peer(const Peer &peer) {
   remove_persisted_sync_stats_by_prefix(PeerReplayer::sync_stat_omap_prefix(m_filesystem, peer));
   if (m_perf_counters) {
     m_perf_counters->dec(l_cephfs_mirror_fs_mirror_peers);
+  }
+}
+
+int FSMirror::load_share_peers(Peers *peers) {
+  constexpr uint64_t max_return = 256;
+  std::string start_after;
+  bool more = true;
+
+  while (more) {
+    std::map<std::string, bufferlist> vals;
+    int r = m_ioctx.omap_get_vals2(CEPHFS_MIRROR_OBJECT, start_after,
+                                   CEPHFS_MIRROR_PEER_OMAP_PREFIX, max_return,
+                                   &vals, &more);
+    if (r < 0) {
+      return r;
+    }
+    for (auto &[key, val] : vals) {
+      start_after = key;
+      auto uuid = key.substr(CEPHFS_MIRROR_PEER_OMAP_PREFIX.size());
+      std::string client_name;
+      std::string site_name;
+      std::string remote_fs_name;
+      std::string credential;
+      try {
+        JSONDecoder jd(val);
+        JSONDecoder::decode_json("client_name", client_name, &jd.parser, true);
+        JSONDecoder::decode_json("site_name", site_name, &jd.parser, true);
+        JSONDecoder::decode_json("remote_fs_name", remote_fs_name, &jd.parser, true);
+        JSONDecoder::decode_json("credential", credential, &jd.parser, true);
+      } catch (const JSONDecoder::err &e) {
+        derr << ": skipping per-share peer " << uuid << ": " << e.what() << dendl;
+        continue;
+      }
+      if (credential != "fs_key") {
+        // a super-key needs per-share keys, which nothing mints yet
+        derr << ": skipping per-share peer " << uuid << ": unsupported credential "
+             << credential << dendl;
+        continue;
+      }
+      // the secret is in config-key, where PeerReplayer::init() reads it, as
+      // for a bootstrapped legacy peer
+      peers->emplace(uuid, ClusterInfo(client_name, site_name, remote_fs_name));
+    }
+  }
+  return 0;
+}
+
+void FSMirror::reload_share_peers() {
+  dout(20) << dendl;
+
+  // clear first, so that a change notified during the read sets it again
+  m_reload_share_peers = false;
+
+  Peers share_peers;
+  int r = load_share_peers(&share_peers);
+  if (r < 0) {
+    derr << ": failed to load per-share peers: " << cpp_strerror(r) << dendl;
+    m_reload_share_peers = true; // tried again by the next update task
+    return;
+  }
+
+  std::vector<std::pair<Peer, std::unique_ptr<PeerReplayer>>> removed;
+  {
+    std::scoped_lock locker(m_lock);
+    if (m_stopping) {
+      return;
+    }
+
+    for (auto it = m_share_peers.begin(); it != m_share_peers.end();) {
+      if (share_peers.count(*it) > 0) {
+        ++it;
+        continue;
+      }
+      auto replayer_it = m_peer_replayers.find(*it);
+      if (replayer_it != m_peer_replayers.end()) {
+        removed.emplace_back(replayer_it->first, std::move(replayer_it->second));
+        m_peer_replayers.erase(replayer_it);
+      }
+      it = m_share_peers.erase(it);
+    }
+
+    for (auto &peer : share_peers) {
+      if (m_share_peers.count(peer) > 0) {
+        continue;
+      }
+      dout(10) << ": adding per-share peer=" << peer << dendl;
+      // a peer that fails to start is tried again at the next reload
+      if (start_replayer(peer)) {
+        m_share_peers.emplace(peer);
+      }
+    }
+  }
+
+  for (auto &[peer, replayer] : removed) {
+    dout(5) << ": shutting down replayer for per-share peer=" << peer << dendl;
+    shutdown_replayer(replayer.get());
+    remove_persisted_sync_stats_by_prefix(PeerReplayer::sync_stat_omap_prefix(m_filesystem, peer));
+    if (m_perf_counters) {
+      m_perf_counters->dec(l_cephfs_mirror_fs_mirror_peers);
+    }
   }
 }
 

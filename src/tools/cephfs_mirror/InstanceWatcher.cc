@@ -87,21 +87,28 @@ void InstanceWatcher::handle_notify(uint64_t notify_id, uint64_t handle,
 
   std::string dir_path;
   std::string mode;
+  std::string peer_uuid;
   bool purging = false;
   try {
     JSONDecoder jd(bl);
     JSONDecoder::decode_json("dir_path", dir_path, &jd.parser, true);
     JSONDecoder::decode_json("mode", mode, &jd.parser, true);
     JSONDecoder::decode_json("purging", purging, &jd.parser, false);
+    // a version 2 acquire message names the per-share peer of a mapped
+    // directory. shortcut: its snap_dirs is not read, since the mgr lists
+    // only the directory itself; read it once subvolume incarnations are
+    // mirrored (tracker 78584)
+    JSONDecoder::decode_json("peer_uuid", peer_uuid, &jd.parser, false);
   } catch (const JSONDecoder::err &e) {
     derr << ": failed to decode notify json: " << e.what() << dendl;
   }
 
   dout(20) << ": notifier_id=" << notifier_id << ", dir_path=" << dir_path
-           << ", mode=" << mode << ", purging=" << purging << dendl;
+           << ", mode=" << mode << ", purging=" << purging
+           << ", peer_uuid=" << peer_uuid << dendl;
 
   if (mode == "acquire") {
-    m_listener.acquire_directory(dir_path);
+    m_listener.acquire_directory(dir_path, peer_uuid);
   } else if (mode == "release") {
     m_listener.release_directory(dir_path, purging);
   } else {

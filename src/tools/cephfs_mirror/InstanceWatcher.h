@@ -26,7 +26,9 @@ public:
     virtual ~Listener() {
     }
 
-    virtual void acquire_directory(std::string_view dir_path) = 0;
+    // peer_uuid is the per-share peer the directory is mapped to; it is
+    // empty for a directory that goes to the legacy peer
+    virtual void acquire_directory(std::string_view dir_path, std::string_view peer_uuid) = 0;
     virtual void release_directory(std::string_view dir_path, bool purging) = 0;
   };
 

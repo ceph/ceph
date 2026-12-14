@@ -20,6 +20,8 @@ namespace mirror {
 
 static const std::string CEPHFS_MIRROR_OBJECT("cephfs_mirror");
 static const std::string CEPHFS_MIRROR_SYNC_STAT_OMAP_PREFIX("sync_stat");
+// per-share peers, stored by the mirroring module as peer_<uuid> omap keys
+static const std::string CEPHFS_MIRROR_PEER_OMAP_PREFIX("peer_");
 
 typedef std::variant<bool, uint64_t, std::string> AttributeValue;
 typedef std::map<std::string, AttributeValue> Attributes;
