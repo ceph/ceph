@@ -68,3 +68,7 @@ teuthology:
     - ceph-objectstore-tool
     # the 'injectfull' admin socket command
     - injectfull
+    # 'set_recovery_delay' asok command and osd_recovery_delay_start
+    - recovery-delay
+    # pg_autoscale_mode other than off at pool create: refused for crimson
+    - pg-autoscale-at-create
