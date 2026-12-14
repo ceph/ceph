@@ -1023,7 +1023,11 @@ public:
           failed = true;
         }
       }
-      if (!failed) {
+      if (!lease_cr->is_locked()) {
+        tn->log(1, "lease is lost, not writing the full sync markers");
+        lost_lock = true;
+      }
+      if (!failed && !lost_lock) {
         for (auto iter = sync_status.sync_markers.begin(); iter != sync_status.sync_markers.end(); ++iter) {
           int shard_id = (int)iter->first;
           rgw_meta_sync_marker& marker = iter->second;
