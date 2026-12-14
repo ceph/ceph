@@ -151,9 +151,13 @@ void BackfillState::Enqueuing::maybe_update_range()
 		versions[shard] = version;
 	      }
 	      // Update entries in map that are modified by log entry
+	      // backfill_targets and versions are keyed by absolute shard id,
+	      // but written_shards holds relative ids (as in classic
+	      // PrimaryLogPG::update_range()).
 	      bool uses_default = false;
+	      const pg_pool_t &pool = peering_state().get_pool();
 	      for (const auto & shard : peering_state().get_backfill_targets()) {
-		if (e.is_written_shard(shard.shard)) {
+		if (e.is_written_shard(pool.get_relative_shard(shard.shard))) {
 		  versions.erase(shard.shard);
 		  uses_default = true;
 		} else {
