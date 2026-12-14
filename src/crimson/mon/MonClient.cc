@@ -484,11 +484,17 @@ seastar::future<> Client::start() {
   entity_name = crimson::common::local_conf()->name;
   auth_registry.refresh_config();
   sub.want("config", 0, 0);
-  return load_keyring().then([this] {
-    return monmap.build_initial(crimson::common::local_conf(), false);
-  }).then([this] {
-    return authenticate();
-  }).then([this] {
+  std::exception_ptr ep;
+  try {
+    co_await load_keyring();
+    co_await monmap.build_initial(crimson::common::local_conf(), false);
+    if (stopped) {
+      // stop() was called while we loaded the keyring or the monmap
+      co_return;
+    }
+    // Tick before the first hunt ends, as the classic MonClient::init()
+    // does: tick() starts a new hunt while there is no session, which
+    // closes the connections of a hunt stuck on monitors that are down.
     auto interval =
       std::chrono::duration_cast<seastar::lowres_clock::duration>(
         std::chrono::duration<double>(
@@ -496,7 +502,17 @@ seastar::future<> Client::start() {
     timer.arm_periodic(interval);
     // TODO: register rotate-key and wipe-rotating-secrets
     //       asock commands
-  });
+    co_await authenticate();
+  } catch (...) {
+    ep = std::current_exception();
+  }
+  if (ep) {
+    // A tick may have started a hunt in the background, which uses this
+    // client: stop() waits for it. The caller may destroy us without
+    // calling stop() when start() fails.
+    co_await stop();
+    std::rethrow_exception(ep);
+  }
 }
 
 seastar::future<> Client::load_keyring()
@@ -1039,6 +1055,15 @@ seastar::future<> Client::_wipe_secrets_and_tickets()
 
 seastar::future<> Client::stop()
 {
+  // start() calls it when it fails, and the caller may call it again
+  if (!stopped) {
+    stopped.emplace(do_stop());
+  }
+  return stopped->get_future();
+}
+
+seastar::future<> Client::do_stop()
+{
   logger().info("{}", __func__);
   auto fut = gates.close_all();
   timer.cancel();
@@ -1059,6 +1084,7 @@ seastar::future<bool> Client::reopen_session(int rank)
   if (active_con) {
     active_con->close();
     active_con = nullptr;
+    session_to_open = false;
     ceph_assert(pending_conns.empty());
   } else {
     for (auto& pending_con : pending_conns) {
@@ -1098,12 +1124,15 @@ seastar::future<bool> Client::reopen_session(int rank)
       return seastar::make_exception_future(ep);
     });
   }).then([this] {
-    if (active_con) {
-      return true;
-    } else {
+    if (!active_con) {
       logger().warn("cannot establish the active_con with any mon");
       return false;
     }
+    // Hunts overlap: tick() starts one while an earlier one still waits for
+    // its monitors, and the earlier one ends when the new one closes its
+    // connections. Only the first to end after a connection was made active
+    // opens its session, so on_session_opened() runs once.
+    return std::exchange(session_to_open, false);
   });
 }
 
@@ -1132,6 +1161,7 @@ void Client::_finish_auth(const seastar::shared_ptr<Connection>& mc)
   // the `pending_messages` queue.
   active_con = std::move(*found);
   *found = nullptr;
+  session_to_open = true;
   for (auto& conn : pending_conns) {
     if (conn) {
       conn->close();
