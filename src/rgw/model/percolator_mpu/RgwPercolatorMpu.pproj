@@ -1,0 +1,13 @@
+<Project>
+  <ProjectName>RgwPercolatorMpu</ProjectName>
+  <InputFiles>
+    <PFile>./PSrc/Types.p</PFile>
+    <PFile>./PSrc/PercolatorStore.p</PFile>
+    <PFile>./PSrc/RadosCluster.p</PFile>
+    <PFile>./PSrc/Workers.p</PFile>
+    <PFile>./PSpec/SafetySpecs.p</PFile>
+    <PFile>./PTst/TestDriver.p</PFile>
+    <PFile>./PTst/TestCases.p</PFile>
+  </InputFiles>
+  <OutputDir>./PGenerated/</OutputDir>
+</Project>
