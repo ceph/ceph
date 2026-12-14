@@ -65,6 +65,7 @@ struct RGWZoneParams;
 class RGWReshard;
 class RGWReshardWait;
 namespace rgw { class SiteConfig; }
+namespace rgw::percolator { class MpuCoordinator; }
 
 struct get_obj_data;
 
@@ -491,6 +492,9 @@ protected:
 
   RGWIndexCompletionManager *index_completion_manager{nullptr};
 
+  std::mutex percolator_mpu_mutex;
+  std::shared_ptr<rgw::percolator::MpuCoordinator> percolator_mpu;
+
   bool use_cache{false};
   bool use_gc{true};
   bool use_datacache{false};
@@ -884,6 +888,7 @@ public:
         std::optional<uint64_t> olh_epoch;
         ceph::real_time delete_at;
         bool canceled;
+        bool head_written_or_ambiguous;
         const std::string *user_data;
         rgw_zone_set *zones_trace;
         bool modify_tail;
@@ -893,7 +898,9 @@ public:
 
         MetaParams() : mtime(NULL), rmattrs(NULL), data(NULL), manifest(NULL), ptag(NULL),
                  remove_objs(NULL), category(RGWObjCategory::Main), flags(0),
-                 if_match(NULL), if_nomatch(NULL), canceled(false), user_data(nullptr), zones_trace(nullptr),
+                 if_match(NULL), if_nomatch(NULL), canceled(false),
+                 head_written_or_ambiguous(false),
+                 user_data(nullptr), zones_trace(nullptr),
                  modify_tail(false), keep_tail(false), completeMultipart(false), appendable(false) {}
       } meta;
 
@@ -1841,6 +1848,12 @@ public:
   uint64_t instance_id();
 
   librados::Rados* get_rados_handle();
+
+  // Returns the Percolator MPU coordinator when rgw_percolator_mpu_guard is
+  // enabled. Sets out_coord to nullptr and returns 0 when disabled; fails
+  // closed (returns < 0) if enabled but pool/coordinator initialization fails.
+  int get_percolator_mpu(const DoutPrefixProvider* dpp,
+                         std::shared_ptr<rgw::percolator::MpuCoordinator>& out_coord);
 
   int delete_tail_obj_aio(const DoutPrefixProvider *dpp, const rgw_raw_obj& obj,
                           const std::string& tag, std::list<librados::AioCompletion *>& handles);

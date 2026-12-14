@@ -1019,6 +1019,9 @@ public:
   virtual int get_info(const DoutPrefixProvider *dpp, optional_yield y,
 		       rgw_placement_rule** rule,
 		       rgw::sal::Attrs* attrs = nullptr) override;
+  virtual int check_completion_status(const DoutPrefixProvider* dpp,
+                                      optional_yield y,
+                                      CompletionStatus& out_status) override;
 
   virtual std::unique_ptr<Writer> get_writer(const DoutPrefixProvider *dpp,
 			  optional_yield y,

@@ -1385,6 +1385,14 @@ int FilterMultipartUpload::get_info(const DoutPrefixProvider *dpp,
   return 0;
 }
 
+int FilterMultipartUpload::check_completion_status(
+    const DoutPrefixProvider* dpp,
+    optional_yield y,
+    CompletionStatus& out_status)
+{
+  return next->check_completion_status(dpp, y, out_status);
+}
+
 std::unique_ptr<Writer> FilterMultipartUpload::get_writer(
 				  const DoutPrefixProvider *dpp,
 				  optional_yield y,

@@ -30,6 +30,7 @@
 #include "rgw_sal.h"
 #include "rgw_zone.h"
 #include "rgw_cache.h"
+#include "rgw_percolator_mpu.h"
 #include "rgw_acl.h"
 #include "rgw_acl_s3.h" /* for dumping s3policy in debug log */
 #include "rgw_aio_throttle.h"
@@ -1233,6 +1234,11 @@ void RGWRados::finalize()
   }
 
   delete index_completion_manager;
+
+  {
+    std::lock_guard lk(percolator_mpu_mutex);
+    percolator_mpu.reset();
+  }
 }
 
 /** 
@@ -1386,6 +1392,15 @@ int RGWRados::init_complete(const DoutPrefixProvider *dpp, optional_yield y, rgw
   auto& zonegroup = svc.zone->get_zonegroup();
   auto& zone_params = svc.zone->get_zone_params();
   auto& zone = svc.zone->get_zone();
+
+  if (cct->_conf.get_val<bool>("rgw_percolator_mpu_guard")) {
+    std::shared_ptr<rgw::percolator::MpuCoordinator> perc;
+    int pr = get_percolator_mpu(dpp, perc);
+    if (pr < 0) {
+      ldpp_dout(dpp, 0) << "ERROR: failed to initialize Percolator MPU guard at startup ret="
+                        << pr << dendl;
+    }
+  }
 
   binfo_cache = new RGWChainedCacheImpl<bucket_info_entry>;
   binfo_cache->init(svc.cache);
@@ -3659,6 +3674,9 @@ int RGWRados::Object::Write::_do_write_meta(uint64_t size, uint64_t accounted_si
   tracepoint(rgw_rados, operate_enter, req_id.c_str());
   r = rgw_rados_operate(rctx.dpp, ref.ioctx, ref.obj.oid, std::move(op), rctx.y, 0, &trace, &epoch);
   tracepoint(rgw_rados, operate_exit, req_id.c_str());
+  if (r == 0 || (r != -ECANCELED && r != -EEXIST && r != -ENOENT)) {
+    meta.head_written_or_ambiguous = true;
+  }
   if (r < 0) { /* we can expect to get -ECANCELED if object was replaced under,
                 or -ENOENT if was removed, or -EEXIST if it did not exist
                 before and now it does */
@@ -3805,6 +3823,7 @@ int RGWRados::Object::Write::write_meta(uint64_t size, uint64_t accounted_size,
                                         jspan_context& trace, bool log_op)
 {
   RGWBucketInfo& bucket_info = target->get_bucket_info();
+  meta.head_written_or_ambiguous = false;
 
   RGWRados::Bucket bop(target->get_store(), bucket_info);
   RGWRados::Bucket::UpdateIndex index_op(&bop, target->get_obj());
@@ -12814,6 +12833,79 @@ uint64_t RGWRados::next_bucket_id()
 librados::Rados* RGWRados::get_rados_handle()
 {
   return &rados;
+}
+
+int RGWRados::get_percolator_mpu(
+    const DoutPrefixProvider* dpp,
+    std::shared_ptr<rgw::percolator::MpuCoordinator>& out_coord)
+{
+  out_coord.reset();
+  if (!cct || !cct->_conf.get_val<bool>("rgw_percolator_mpu_guard")) {
+    return 0;
+  }
+
+  std::string pool_name = cct->_conf.get_val<std::string>("rgw_percolator_pool");
+  rgw_pool target_pool;
+  if (!pool_name.empty()) {
+    target_pool = rgw_pool(pool_name);
+  } else if (svc.zone) {
+    target_pool = svc.zone->get_zone_params().control_pool;
+    pool_name = target_pool.name;
+  }
+  if (pool_name.empty()) {
+    ldpp_dout(dpp, 0) << "ERROR: rgw_percolator_mpu_guard enabled but no "
+                         "rgw_percolator_pool or zone control_pool configured" << dendl;
+    return -ERR_SERVICE_UNAVAILABLE;
+  }
+
+  rados::percolator::ClientConfig cfg;
+  cfg.tso_domain = cct->_conf.get_val<std::string>("rgw_percolator_tso_domain");
+  if (cfg.tso_domain.empty()) {
+    cfg.tso_domain = "default";
+  }
+  const std::string transport =
+      cct->_conf.get_val<std::string>("rgw_percolator_tso_transport");
+  cfg.tso_transport = (transport == "tcp")
+      ? rados::tso::Transport::TCP
+      : rados::tso::Transport::UDP;
+  cfg.default_ttl_ms =
+      cct->_conf.get_val<uint64_t>("rgw_percolator_lock_ttl_ms");
+  cfg.tso_failover_timeout_ms =
+      cct->_conf.get_val<uint64_t>("rgw_percolator_tso_failover_timeout_ms");
+
+  {
+    std::lock_guard lk(percolator_mpu_mutex);
+    if (percolator_mpu &&
+        percolator_mpu->pool() == pool_name &&
+        percolator_mpu->config().tso_domain == cfg.tso_domain &&
+        percolator_mpu->config().tso_transport == cfg.tso_transport &&
+        percolator_mpu->config().default_ttl_ms == cfg.default_ttl_ms &&
+        percolator_mpu->config().tso_failover_timeout_ms == cfg.tso_failover_timeout_ms) {
+      out_coord = percolator_mpu;
+      return 0;
+    }
+  }
+
+  librados::IoCtx ioctx;
+  int r = open_pool_ctx(dpp, target_pool, ioctx, true, false);
+  if (r < 0) {
+    ldpp_dout(dpp, 0) << "ERROR: failed to open Percolator MPU pool "
+                      << pool_name << " ret=" << r << dendl;
+    return -ERR_SERVICE_UNAVAILABLE;
+  }
+
+  std::lock_guard lk(percolator_mpu_mutex);
+  if (!percolator_mpu ||
+      percolator_mpu->pool() != pool_name ||
+      percolator_mpu->config().tso_domain != cfg.tso_domain ||
+      percolator_mpu->config().tso_transport != cfg.tso_transport ||
+      percolator_mpu->config().default_ttl_ms != cfg.default_ttl_ms ||
+      percolator_mpu->config().tso_failover_timeout_ms != cfg.tso_failover_timeout_ms) {
+    percolator_mpu = std::make_shared<rgw::percolator::MpuCoordinator>(
+        &rados, pool_name, cfg);
+  }
+  out_coord = percolator_mpu;
+  return 0;
 }
 
 int RGWRados::delete_tail_obj_aio(const DoutPrefixProvider *dpp,
