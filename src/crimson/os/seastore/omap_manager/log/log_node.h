@@ -879,24 +879,22 @@ struct LogNode
     return (capacity() - get_entry_size(ksize, 0));
   }
 
-  // Only valid on a non-empty node, as with has_multi_block_kv().
-  std::string_view get_first_key() const {
-    return iter_begin()->get_key_view();
-  }
-
   bool is_first_multi_block(const std::string &key) const {
     auto iter = iter_begin();
     return (iter->get_chunk_idx() == 1 && iter->get_key_view() == key);
   }
 
+  // True if the first entry is a live chunk. A node whose chunk was removed
+  // can stay for the plain entries after it.
   bool has_multi_block_kv() const {
-    auto iter = iter_begin();
-    return (iter->get_chunk_idx() >= 1);
+    if (get_size() == 0 || get_d_bitmap().is_set(0)) {
+      return false;
+    }
+    return iter_begin()->get_chunk_idx() >= 1;
   }
 
   bool has_multi_block_kv(const std::string &key) const {
-    auto iter = iter_begin();
-    return (iter->get_chunk_idx() >= 1 && iter->get_key_view() == key);
+    return has_multi_block_kv() && iter_begin()->get_key_view() == key;
   }
 
   void prepare_commit(Transaction &t) final {
