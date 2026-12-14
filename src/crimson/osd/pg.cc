@@ -404,9 +404,10 @@ unsigned PG::get_target_pg_log_entries() const
     // will work out.
     const unsigned max_pg_log_entries =
       local_conf()->osd_max_pg_log_entries;
-    return std::clamp(local_target / local_num_pgs,
-		      min_pg_log_entries,
-		      max_pg_log_entries);
+    // See: https://tracker.ceph.com/issues/84436
+    return PGLog::bound_target_log_entries(local_target / local_num_pgs,
+					   min_pg_log_entries,
+					   max_pg_log_entries);
   } else {
     // fall back to a per-pg value.
     return min_pg_log_entries;
