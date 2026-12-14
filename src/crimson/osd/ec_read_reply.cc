@@ -21,6 +21,13 @@ void merge_ec_sub_read_reply(
 {
   LOG_PREFIX(merge_ec_sub_read_reply);
   const auto& from = mop.from;
+  // In a pool over several zones, absolute shard s is relative shard
+  // s % (k + m) of zone s / (k + m). The read pipeline plans and gathers
+  // reads by relative shard (shard_reads, buffers_read,
+  // processed_read_requests and zeros_for_decode are sized k + m); only
+  // errors keep the absolute pg_shard_t. As the classic
+  // ECBackend::handle_sub_read_reply().
+  const shard_id_t from_rel_shard = sinfo.get_rel_shard(from.shard);
   // 1. data
   for (auto& [obj, offset_buffer_map] : mop.buffers_read) {
     // if attribute error we better not have sent a buffer
@@ -35,7 +42,7 @@ void merge_ec_sub_read_reply(
     }
     auto &buffers_read = complete_map.at(obj).buffers_read;
     for (auto &&[offset, buffer_list]: offset_buffer_map) {
-      buffers_read.insert_in_shard(from.shard, offset, buffer_list);
+      buffers_read.insert_in_shard(from_rel_shard, offset, buffer_list);
     }
   }
   // Only the replying shard's reads are done: the other shards' replies
@@ -46,12 +53,12 @@ void merge_ec_sub_read_reply(
       complete_map.emplace(hoid, &sinfo);
     }
     auto &complete = complete_map.at(hoid);
-    if (!req.shard_reads.contains(from.shard)) {
+    if (!req.shard_reads.contains(from_rel_shard)) {
       continue;
     }
-    const auto &read = req.shard_reads.at(from.shard);
+    const auto &read = req.shard_reads.at(from_rel_shard);
     if (!complete.errors.contains(from)) {
-      complete.processed_read_requests[from.shard].union_of(read.extents);
+      complete.processed_read_requests[from_rel_shard].union_of(read.extents);
     }
   }
   // 2. attrs
@@ -76,15 +83,15 @@ void merge_ec_sub_read_reply(
     }
     auto &complete = complete_map.at(hoid);
     complete.errors.emplace(from, err);
-    complete.buffers_read.erase_shard(from.shard);
+    complete.buffers_read.erase_shard(from_rel_shard);
     // If we are doing redundant reads, then we must take care that any failed
     // reads are not replaced with a zero buffer. When fast_reads are disabled,
     // the send_all_remaining_reads() call will replace the zeros_for_decode
     // based on the recovery read.
     if (do_redundant_reads) {
-      to_read.at(hoid).zeros_for_decode.erase(from.shard);
+      to_read.at(hoid).zeros_for_decode.erase(from_rel_shard);
     }
-    complete.processed_read_requests.erase(from.shard);
+    complete.processed_read_requests.erase(from_rel_shard);
     DEBUGDPP("tid={} hoid={} shard={} error={}", dpp, mop.tid, hoid, from, err);
   }
 }
