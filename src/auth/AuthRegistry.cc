@@ -156,7 +156,9 @@ void AuthRegistry::_refresh_config()
 		<< dendl;
 
   // if we have no keyring, filter out cephx
-  _no_keyring_disabled_cephx = false;
+  _no_keyring_disabled_cephx_cluster = false;
+  _no_keyring_disabled_cephx_service = false;
+  _no_keyring_disabled_cephx_client = false;
   bool any_cephx = false;
   for (auto *p : {&cluster_methods, &service_methods, &client_methods}) {
     auto q = std::find(p->begin(), p->end(), CEPH_AUTH_CEPHX);
@@ -172,11 +174,14 @@ void AuthRegistry::_refresh_config()
     int r = k.from_ceph_context(cct, css.get());
     if (r < 0) {
       ldout(cct, 5) << "removing any cephx auth method as loading cephx key failed: " << css->strv() << dendl;
-      for (auto *p : {&cluster_methods, &service_methods, &client_methods}) {
+      for (auto [p, dropped] : {
+             std::pair{&cluster_methods, &_no_keyring_disabled_cephx_cluster},
+             std::pair{&service_methods, &_no_keyring_disabled_cephx_service},
+             std::pair{&client_methods, &_no_keyring_disabled_cephx_client}}) {
 	auto q = std::find(p->begin(), p->end(), CEPH_AUTH_CEPHX);
 	if (q != p->end()) {
 	  p->erase(q);
-	  _no_keyring_disabled_cephx = true;
+          *dropped = true;
 	}
       }
     }
@@ -268,6 +273,33 @@ void AuthRegistry::get_supported_methods(
 	*modes = service_modes;
       }
       break;
+    }
+  }
+}
+
+bool AuthRegistry::no_keyring_disabled_cephx(int peer_type) const
+{
+  std::scoped_lock l(lock);
+  // the same choice of list as get_supported_methods()
+  switch (cct->get_module_type()) {
+  case CEPH_ENTITY_TYPE_CLIENT:
+    return _no_keyring_disabled_cephx_client;
+  case CEPH_ENTITY_TYPE_MON:
+  case CEPH_ENTITY_TYPE_MGR:
+    if (peer_type == CEPH_ENTITY_TYPE_MON ||
+        peer_type == CEPH_ENTITY_TYPE_MGR) {
+      return _no_keyring_disabled_cephx_cluster;
+    }
+    return _no_keyring_disabled_cephx_service;
+  default:
+    switch (peer_type) {
+    case CEPH_ENTITY_TYPE_MON:
+    case CEPH_ENTITY_TYPE_MGR:
+    case CEPH_ENTITY_TYPE_MDS:
+    case CEPH_ENTITY_TYPE_OSD:
+      return _no_keyring_disabled_cephx_cluster;
+    default:
+      return _no_keyring_disabled_cephx_service;
     }
   }
 }

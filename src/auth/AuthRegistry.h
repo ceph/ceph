@@ -19,7 +19,11 @@ class AuthRegistry : public md_config_obs_t {
 
   std::map<int,AuthAuthorizeHandler*> authorize_handlers;
 
-  bool _no_keyring_disabled_cephx = false;
+  // refresh_config() dropped cephx from these method lists because no key
+  // loaded
+  bool _no_keyring_disabled_cephx_cluster = false;
+  bool _no_keyring_disabled_cephx_service = false;
+  bool _no_keyring_disabled_cephx_client = false;
 
   // CEPH_AUTH_*
   std::vector<uint32_t> cluster_methods;
@@ -77,6 +81,10 @@ public:
 
   bool no_keyring_disabled_cephx() {
     std::scoped_lock l(lock);
-    return _no_keyring_disabled_cephx;
+    return _no_keyring_disabled_cephx_cluster ||
+      _no_keyring_disabled_cephx_service ||
+      _no_keyring_disabled_cephx_client;
   }
+  // only the methods get_supported_methods() gives for peer_type
+  bool no_keyring_disabled_cephx(int peer_type) const;
 };
