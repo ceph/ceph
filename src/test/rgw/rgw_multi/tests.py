@@ -7086,6 +7086,71 @@ def test_null_version_metadata_sync_via_relay():
         zonegroup_meta_checkpoint(zonegroup)
 
 
+def test_noncurrent_null_version_cloud_transition_sync():
+    """A transition must replicate the null version's cloud stub, not the current data."""
+    zonegroup = realm.master_zonegroup()
+    conns = ZonegroupConns(zonegroup)
+    source = conns.master_zone
+    peers = [z for z in conns.rw_zones if z != source and z.zone.has_buckets()
+             and z.zone.syncs_from(source.name)]
+    if not peers:
+        raise SkipTest('requires a writable peer syncing from the master zone')
+
+    data, _ = source.zone.cluster.admin(
+        ['zonegroup', 'get'] + source.zone.zone_args(), read_only=True)
+    group = json.loads(data)
+    tiers = [t['key'] for p in group['placement_targets']
+             if p['name'] == group['default_placement']
+             for t in p.get('tier_targets', [])
+             if t['val'].get('tier_type') == 'cloud-s3' and t['val'].get('retain_head_object')]
+    if not tiers:
+        raise SkipTest('requires a cloud-s3 tier that retains the object head')
+
+    peer = peers[0]
+    bucket = gen_bucket_name()
+    obj = dict(Bucket=bucket, Key='legacy')
+    client = source.s3_client
+    client.create_bucket(Bucket=bucket)
+    zonegroup_meta_checkpoint(zonegroup)
+    client.put_object(**obj, Body=b'old')
+    zone_bucket_checkpoint(peer.zone, source.zone, bucket)
+    client.put_bucket_versioning(Bucket=bucket, VersioningConfiguration={'Status': 'Enabled'})
+    zonegroup_meta_checkpoint(zonegroup)
+    current = client.put_object(**obj, Body=b'new')['VersionId']
+    zone_bucket_checkpoint(peer.zone, source.zone, bucket)
+    with contextlib.closing(peer.s3_client.get_object(**obj, VersionId='null')['Body']) as body:
+        eq(body.read(), b'old')
+
+    rule = {'ID': 'transition-old', 'Status': 'Enabled', 'Filter': {'Prefix': 'legacy'},
+            'NoncurrentVersionTransitions': [{'NoncurrentDays': 1, 'StorageClass': tiers[0]}]}
+    client.put_bucket_lifecycle_configuration(Bucket=bucket, LifecycleConfiguration={'Rules': [rule]})
+    try:
+        time.sleep(2)  # one simulated lifecycle day is one second
+        args = ['--rgw-lc-debug-interval=1']
+        if config.tenant:
+            args += ['--tenant', config.tenant]
+        bucket_lc_process(source.zone, bucket, args)
+        eq(client.head_object(**obj, VersionId='null').get('StorageClass'), tiers[0])
+    finally:
+        client.delete_bucket_lifecycle(Bucket=bucket)
+
+    zone_bucket_checkpoint(peer.zone, source.zone, bucket)
+    for zone in (source, peer):
+        s3 = zone.s3_client
+        eq(s3.head_object(**obj, VersionId='null').get('StorageClass'), tiers[0])
+        try:
+            response = s3.get_object(**obj, VersionId='null')
+        except ClientError as error:
+            eq(error.response['Error']['Code'], 'InvalidObjectState')
+        else:
+            response['Body'].close()
+            raise AssertionError('transitioned null version is readable before restore')
+        response = s3.get_object(**obj)
+        with contextlib.closing(response['Body']) as body:
+            eq(response['VersionId'], current)
+            eq(body.read(), b'new')
+
+
 def test_object_lock_sync():
     lock_config = {
         'ObjectLockEnabled': 'Enabled',
