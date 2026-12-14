@@ -2755,7 +2755,7 @@ def test_zap_init_bucket_sync_run():
 
     zonegroup_bucket_checkpoint(zonegroup_conns, bucket.name)
 
-def get_bucket_sync_state(zone, source_zone, bucket_name):
+def get_bucket_sync_status(zone, source_zone, bucket_name):
     cmd = ['bucket', 'sync', 'status'] + zone.zone_args()
     cmd += ['--bucket', bucket_name]
     cmd += ['--source-zone', source_zone.name]
@@ -2763,7 +2763,12 @@ def get_bucket_sync_state(zone, source_zone, bucket_name):
     status_json, retcode = zone.cluster.admin(cmd, check_retcode=False, read_only=True)
     if retcode != 0:
         return None
-    status = json.loads(status_json)
+    return json.loads(status_json)
+
+def get_bucket_sync_state(zone, source_zone, bucket_name):
+    status = get_bucket_sync_status(zone, source_zone, bucket_name)
+    if status is None:
+        return None
     sources = status.get('sources', [])
     if not sources:
         return None
@@ -2823,6 +2828,26 @@ def test_bucket_sync_run_during_full_sync():
         f'Expected incremental-sync after bucket sync run, got: {state}'
 
     zonegroup_bucket_checkpoint(zonegroup_conns, bucket.name)
+
+    # 8. A caught-up bucket reports the query time as its oldest applied
+    # marker timestamp.
+    status = get_bucket_sync_status(secondary.zone, primary.zone, bucket.name)
+    assert status, 'bucket sync status failed'
+    assert status.get('sources'), f'no source in bucket sync status: {status}'
+    source = status['sources'][0]
+    assert source.get('sync_state') == 'incremental-sync', \
+        f'bucket is not in incremental sync: {source}'
+    assert not source['behind_shards'], f'bucket is behind: {source}'
+    timestamp = source.get('oldest_applied_marker_timestamp')
+    assert timestamp, \
+        f'missing oldest_applied_marker_timestamp in bucket sync status: {source}'
+    # both come from the radosgw-admin host's clock; current_time is taken
+    # just after the timestamp and truncated to seconds
+    applied = dateutil.parser.isoparse(timestamp).timestamp()
+    now = dateutil.parser.isoparse(status['current_time']).timestamp()
+    assert now - 2 <= applied < now + 1, \
+        f'oldest_applied_marker_timestamp {timestamp} is not the query time ' \
+        f'{status["current_time"]}'
 
 def test_list_bucket_key_marker_encoding():
     zonegroup = realm.master_zonegroup()
