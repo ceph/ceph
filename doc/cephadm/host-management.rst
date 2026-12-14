@@ -90,10 +90,15 @@ To add each new host to the cluster, perform two steps:
       ceph orch host add host4 10.10.0.104 --labels _admin
       ceph orch host add host4 10.10.0.104 --labels _admin,prometheus,mon,ethelmerman
 
-   When a host is added, cephadm sends a don't-fragment ping from the
-   active manager host to the new host, sized to the manager's NIC MTU,
-   to detect possible MTU mismatches. If the ping fails, the host is
-   still added and a warning is printed.
+   Cephadm can also check for an MTU mismatch when a host is added: it
+   sends a don't-fragment ping from the active manager host to the new
+   host, sized to the manager's NIC MTU. If the ping fails, the host is
+   still added and a warning is printed. The check takes a few seconds
+   per host, so it is disabled by default. To enable it:
+
+   .. prompt:: bash #
+
+      ceph config set mgr mgr/cephadm/check_mtu_on_host_add true
 
 
 .. _cephadm-removing-hosts:
