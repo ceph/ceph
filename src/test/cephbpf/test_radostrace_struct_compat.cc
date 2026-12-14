@@ -74,12 +74,18 @@ struct BufferRawLayoutProbe : ceph::buffer::raw {
   }
 };
 
-struct PtrNodeLayoutProbe : ceph::buffer::ptr_node {
+struct PtrNodeLayoutProbe : ceph::buffer::ptr {
   static void check() {
+    constexpr auto raw_member = &PtrNodeLayoutProbe::_raw;
+    static_assert(
+        std::is_same_v<decltype(&PtrNodeLayoutProbe::_raw),
+                       ceph::buffer::raw* ceph::buffer::ptr::*>,
+        "ceph::buffer::ptr::_raw type changed - update radostrace.cc");
     auto node = ceph::buffer::ptr_node::create(ceph::buffer::create(1));
+    const ceph::buffer::ptr* ptr_subobj = node.get();
     const auto base = reinterpret_cast<uintptr_t>(node.get());
-    const auto* probe = static_cast<const PtrNodeLayoutProbe*>(node.get());
-    const auto raw_off = reinterpret_cast<uintptr_t>(&probe->_raw) - base;
+    const auto raw_off =
+        reinterpret_cast<uintptr_t>(&(ptr_subobj->*raw_member)) - base;
     EXPECT_EQ(raw_off, sizeof(ceph::buffer::ptr_hook));
   }
 };
@@ -104,10 +110,11 @@ TEST(RadostraceStructCompat, ObjecterOpFields)
   static_assert(std::is_same_v<decltype(Objecter::Op::target), Objecter::op_target_t>,
                 "Objecter::Op::target type changed - update radostrace.cc");
 
-  // Verify Op::ops exists (osdc_opvec which is boost::container::small_vector)
-  // We use a pointer-to-member to verify it exists without checking exact type
-  // (the type is a complex boost template)
-  [[maybe_unused]] auto ops_check = &Objecter::Op::ops;
+  // Verify Op::ops is boost::container::small_vector<OSDOp, ...>
+  static_assert(
+      std::is_same_v<decltype(Objecter::Op::ops),
+                     boost::container::small_vector<OSDOp, osdc_opvec_len>>,
+      "Objecter::Op::ops type changed - update radostrace.cc");
 }
 
 /**
@@ -189,6 +196,20 @@ TEST(RadostraceStructCompat, PgFields)
  */
 TEST(RadostraceStructCompat, CephOsdOpFields)
 {
+  // radostrace.bpf.c reads val->ops[i] directly at m_start (offset 0)
+  static_assert(offsetof(struct ceph_osd_op, op) == 0,
+                "ceph_osd_op::op must remain at offset 0 - update radostrace.bpf.c");
+  static_assert(sizeof(ceph_osd_op::op) == sizeof(uint16_t),
+                "ceph_osd_op::op size changed - update radostrace.bpf.c");
+  static_assert(sizeof(ceph_osd_op::extent.offset) == sizeof(uint64_t),
+                "ceph_osd_op::extent.offset size changed - update radostrace.bpf.c");
+  static_assert(sizeof(ceph_osd_op::extent.length) == sizeof(uint64_t),
+                "ceph_osd_op::extent.length size changed - update radostrace.bpf.c");
+  static_assert(sizeof(ceph_osd_op::cls.class_len) == sizeof(uint8_t),
+                "ceph_osd_op::cls.class_len size changed - update radostrace.bpf.c");
+  static_assert(sizeof(ceph_osd_op::cls.method_len) == sizeof(uint8_t),
+                "ceph_osd_op::cls.method_len size changed - update radostrace.bpf.c");
+
   // These offsetof calls will fail to compile if the fields don't exist
   [[maybe_unused]] size_t extent_offset = offsetof(struct ceph_osd_op, extent.offset);
   [[maybe_unused]] size_t extent_length = offsetof(struct ceph_osd_op, extent.length);
@@ -218,6 +239,10 @@ TEST(RadostraceStructCompat, ObjecterMonClientFields)
  */
 TEST(RadostraceStructCompat, OsdOpAndBufferLayout)
 {
+  static_assert(std::is_same_v<decltype(OSDOp::op), ceph_osd_op>,
+                "OSDOp::op type changed - update radostrace.bpf.c");
+  static_assert(offsetof(OSDOp, op) == 0,
+                "OSDOp::op must remain at offset 0 - update radostrace.bpf.c");
   static_assert(std::is_same_v<decltype(OSDOp::indata), ceph::buffer::list>,
                 "OSDOp::indata type changed - update radostrace.cc");
 
