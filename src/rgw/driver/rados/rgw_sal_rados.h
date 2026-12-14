@@ -945,22 +945,21 @@ protected:
 };
 
 class MPRadosSerializer : public StoreMPSerializer {
-  const DoutPrefixProvider* dpp;
   optional_yield y; // context of request coroutine/thread
   librados::IoCtx ioctx;
   ::rados::cls::lock::Lock lock_state;
 
-  // lock renewal state
+  // lock renewal state (shared_ptr-owned so the async renewal coroutine,
+  // its completion handler, and posted cancellation callbacks cannot UAF `this`)
   boost::asio::any_io_executor ex; // strand executor for renewal
   using Timer = boost::asio::basic_waitable_timer<ceph::coarse_mono_clock>;
-  Timer timer;
-  boost::asio::cancellation_signal signal;
-  std::mutex mutex;
-  ceph::async::async_cond<> cond;
-  bool renew_started = false;
-  bool renew_canceled = false;
-  void start_renewal(ceph::timespan dur);
-  void stop_renewal();
+  struct RenewalState;
+  std::shared_ptr<RenewalState> renewal_state;
+  static void renewal(std::shared_ptr<RenewalState> state,
+                      ceph::timespan dur,
+                      boost::asio::yield_context yield);
+  void start_renewal(const DoutPrefixProvider* call_dpp, ceph::timespan dur);
+  void stop_renewal(optional_yield call_y);
 
 public:
   MPRadosSerializer(const DoutPrefixProvider *dpp, optional_yield y,

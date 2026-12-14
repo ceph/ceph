@@ -4947,19 +4947,46 @@ std::unique_ptr<Writer> RadosMultipartUpload::get_writer(
 				 ptail_placement_rule, part_num, part_num_str, obj->get_trace());
 }
 
+struct MPRadosSerializer::RenewalState {
+  DoutPrefix dp;
+  librados::IoCtx ioctx;
+  std::string oid;
+  ::rados::cls::lock::Lock lock;
+  boost::asio::any_io_executor ex;
+  Timer timer;
+  boost::asio::cancellation_signal signal;
+  std::mutex mutex;
+  ceph::async::async_cond<> cond;
+  rgw::sal::MPSerializer* owner = nullptr; // protected by mutex; cleared before stop_renewal returns
+  bool done = false;                       // protected by mutex
+
+  RenewalState(CephContext* cct,
+               librados::IoCtx ioctx,
+               std::string oid,
+               ::rados::cls::lock::Lock lock,
+               boost::asio::any_io_executor ex,
+               rgw::sal::MPSerializer* owner)
+    : dp(cct, ceph_subsys_rgw, "mp serializer: "),
+      ioctx(std::move(ioctx)),
+      oid(std::move(oid)),
+      lock(std::move(lock)),
+      ex(std::move(ex)),
+      timer(this->ex),
+      cond(this->ex),
+      owner(owner) {}
+};
+
 MPRadosSerializer::MPRadosSerializer(const DoutPrefixProvider *dpp, optional_yield y,
                                      RadosStore* store, RadosObject* obj,
                                      const std::string& lock_name)
-  : dpp(dpp),
-    y(y),
+  : y(y),
     lock_state(lock_name),
-    ex(boost::asio::make_strand(store->get_io_context())),
-    timer(ex),
-    cond(ex)
+    ex(boost::asio::make_strand(store->get_io_context()))
 {
   rgw_pool meta_pool;
   rgw_raw_obj raw_obj;
 
+  lock_state.set_cookie(gen_rand_alphanumeric(store->ctx(), 16));
   obj->get_raw_obj(&raw_obj);
   oid = raw_obj.oid;
   store->getRados()->get_obj_data_pool(obj->get_bucket()->get_placement_rule(),
@@ -4970,116 +4997,152 @@ MPRadosSerializer::MPRadosSerializer(const DoutPrefixProvider *dpp, optional_yie
 MPRadosSerializer::~MPRadosSerializer()
 {
   // stop the renewal coroutine if unlock() wasn't called
-  stop_renewal();
+  stop_renewal(y);
 }
 
-static void renewal(const DoutPrefixProvider* dpp,
-                    rgw::sal::MPSerializer& serializer,
-                    librados::IoCtx& ioctx,
-                    const std::string& oid,
-                    rados::cls::lock::Lock lock,
-                    auto& timer,
-                    ceph::timespan dur,
-                    boost::asio::yield_context yield)
+void MPRadosSerializer::renewal(std::shared_ptr<RenewalState> state,
+                                ceph::timespan dur,
+                                boost::asio::yield_context yield)
 {
   const ceph::timespan renew_every = dur / 2;
-  lock.set_duration(dur);
-  lock.set_must_renew(true);
+  state->lock.set_duration(dur);
+  state->lock.set_must_renew(true);
 
   // run the renewal loop until canceled
   while (yield.get_cancellation_state().cancelled() == boost::asio::cancellation_type::none) {
     boost::system::error_code ec;
-    timer.expires_after(renew_every);
-    timer.async_wait(yield[ec]);
+    state->timer.expires_after(renew_every);
+    state->timer.async_wait(yield[ec]);
     if (ec) {
       break;
     }
 
+    {
+      auto lk = std::lock_guard{state->mutex};
+      if (!state->owner) {
+        break;
+      }
+    }
+
     // for renewal testing, inject an error from lock renewal
-    ceph_assert(dpp->get_cct());
-    int ret = dpp->get_cct()->_conf.get_val<int64_t>("rgw_mp_lock_inject_renewal_error");
+    ceph_assert(state->dp.get_cct());
+    int ret = state->dp.get_cct()->_conf.get_val<int64_t>("rgw_mp_lock_inject_renewal_error");
     if (ret < 0) {
-      ldpp_dout(dpp, 0) << "MPSerializer lock renewal on "
-          << oid << " failed with injected error " << ret << dendl;
-      serializer.clear_locked();
+      ldpp_dout(&state->dp, 0) << "MPSerializer lock renewal on "
+          << state->oid << " failed with injected error " << ret << dendl;
+      auto lk = std::lock_guard{state->mutex};
+      if (state->owner) {
+        state->owner->clear_locked();
+      }
       return;
     }
 
     librados::ObjectWriteOperation op;
     op.assert_exists();
-    lock.lock_exclusive(&op);
-    ret = rgw_rados_operate(dpp, ioctx, oid, std::move(op), yield);
+    state->lock.lock_exclusive(&op);
+    ret = rgw_rados_operate(&state->dp, state->ioctx, state->oid, std::move(op), yield);
     if (ret < 0) {
-      ldpp_dout(dpp, 0) << "ERROR: MPSerializer lock renewal on "
-          << oid << " failed with " << ret << ". If this upload completes, "
+      ldpp_dout(&state->dp, 0) << "ERROR: MPSerializer lock renewal on "
+          << state->oid << " failed with " << ret << ". If this upload completes, "
           "a racing request may overwrite and corrupt it." << dendl;
-      serializer.clear_locked();
+      auto lk = std::lock_guard{state->mutex};
+      if (state->owner) {
+        state->owner->clear_locked();
+      }
       return;
     }
   }
-  ldpp_dout(dpp, 20) << "MPSerializer lock renewal canceled" << dendl;
+  ldpp_dout(&state->dp, 20) << "MPSerializer lock renewal canceled" << dendl;
 }
 
-void MPRadosSerializer::start_renewal(ceph::timespan dur)
+void MPRadosSerializer::start_renewal(const DoutPrefixProvider* call_dpp, ceph::timespan dur)
 {
-  auto lock = std::lock_guard{mutex};
-  renew_started = true;
+  ceph_assert(call_dpp && call_dpp->get_cct());
+  auto state = std::make_shared<RenewalState>(
+      call_dpp->get_cct(), ioctx, oid, lock_state, ex, this);
+  renewal_state = state;
 
-  // spawn a cancellable lock renewal coroutine that notifies a condition
-  // variable on completion
+  // spawn a cancellable lock renewal coroutine owning a shared_ptr<RenewalState>
+  // so neither the coroutine, its completion handler, nor posted cancellation
+  // callbacks can use-after-free `this`.
   struct renewal_completion {
-    std::mutex& mutex;
-    ceph::async::async_cond<>& cond;
-    bool& done;
+    std::shared_ptr<RenewalState> state;
 
     void operator()(std::exception_ptr) {
-      auto lock = std::unique_lock{mutex};
-      done = true;
-      cond.notify(lock);
+      auto lock = std::unique_lock{state->mutex};
+      state->done = true;
+      state->cond.notify(lock);
     }
   };
-  auto completion = renewal_completion{mutex, cond, renew_canceled};
+  auto completion = renewal_completion{state};
 
   using namespace boost::asio;
-  spawn(ex,
-      [this, dur] (yield_context yield) {
-        renewal(this->dpp, *this, ioctx, oid, lock_state, timer, dur, yield);
-      }, bind_cancellation_slot(signal.slot(),
-                                bind_executor(ex, std::move(completion))));
+  spawn(state->ex,
+      [state, dur] (yield_context yield) {
+        MPRadosSerializer::renewal(state, dur, yield);
+      }, bind_cancellation_slot(state->signal.slot(),
+                                bind_executor(state->ex, std::move(completion))));
 }
 
-void MPRadosSerializer::stop_renewal()
+void MPRadosSerializer::stop_renewal(optional_yield call_y)
 {
-  auto lock = std::unique_lock{mutex};
-  if (!renew_started || // never started
-      renew_canceled) { // already done
+  auto state = std::move(renewal_state);
+  if (!state) {
     return;
   }
 
-  // signal cancellation
-  boost::asio::post(ex, [this] {
-      signal.emit(boost::asio::cancellation_type::terminal); });
+  auto lock = std::unique_lock{state->mutex};
+  // Detach owner immediately so the coroutine can never dereference `this`
+  // even if async_wait is interrupted before completion.
+  state->owner = nullptr;
+  if (state->done) {
+    return;
+  }
+
+  // signal cancellation via shared_ptr<RenewalState> (no raw [this] capture!)
+  boost::asio::post(state->ex, [state] {
+      bool already_done = false;
+      {
+        auto lk = std::lock_guard{state->mutex};
+        already_done = state->done;
+      }
+      if (!already_done) {
+        state->signal.emit(boost::asio::cancellation_type::terminal);
+      }
+    });
 
   // wait for notification of completion
-  boost::system::error_code ec_ignored;
-  cond.async_wait(lock, rgw::maybe_yield(dpp, y, ec_ignored));
+  while (!state->done) {
+    boost::system::error_code ec;
+    state->cond.async_wait(lock, rgw::maybe_yield(&state->dp, call_y, ec));
+    if (ec) {
+      break;
+    }
+  }
 }
 
 int MPRadosSerializer::try_lock(const DoutPrefixProvider *dpp, ceph::timespan dur, optional_yield y)
 {
-  librados::ObjectWriteOperation op;
-  op.assert_exists();
+  stop_renewal(y);
+
+  ceph_assert(dpp->get_cct());
+  // Use a unique cookie per lock acquisition so concurrent requests in the same
+  // RGW process cannot collide on (entity_name, "") during renewal or unlock.
+  lock_state.set_cookie(gen_rand_alphanumeric(dpp->get_cct(), 16));
   lock_state.set_duration(dur);
   lock_state.set_may_renew(false);
+  lock_state.set_must_renew(false);
+
+  librados::ObjectWriteOperation op;
+  op.assert_exists();
   lock_state.lock_exclusive(&op);
   int ret = rgw_rados_operate(dpp, ioctx, oid, std::move(op), y);
   if (! ret) {
     locked = true;
 
-    start_renewal(dur);
+    start_renewal(dpp, dur);
 
     // for renewal testing, inject a delay after lock acquisition
-    ceph_assert(dpp->get_cct());
     const auto inject_delay = dpp->get_cct()->_conf.get_val<int64_t>("rgw_mp_lock_inject_delay");
     if (inject_delay) {
       ldpp_dout(dpp, 10) << "MPSerializer injecting delay after lock..." << dendl;
@@ -5098,12 +5161,14 @@ int MPRadosSerializer::try_lock(const DoutPrefixProvider *dpp, ceph::timespan du
 int MPRadosSerializer::unlock(const DoutPrefixProvider *dpp, optional_yield y)
 {
   // wait for the renewal coroutine to finish so it doesn't race with unlock
-  stop_renewal();
+  stop_renewal(y);
 
   librados::ObjectWriteOperation op;
   op.assert_exists();
   lock_state.unlock(&op);
-  return rgw_rados_operate(dpp, ioctx, oid, std::move(op), y);
+  int ret = rgw_rados_operate(dpp, ioctx, oid, std::move(op), y);
+  clear_locked();
+  return ret;
 }
 
 LCRadosSerializer::LCRadosSerializer(RadosStore* store, const std::string& _oid, const std::string& lock_name, const std::string& cookie) :
