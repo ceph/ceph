@@ -718,7 +718,8 @@ bool DwarfParser::translate_expr(Dwarf_Attribute *fb_attr,
       // Try .debug_frame first
       Dwarf_Frame *frame = nullptr;
       if (cfi_debug != nullptr) {
-        if (dwarf_cfi_addrframe(cfi_debug, pc, &frame) == 0) {
+        Dwarf_Addr cfi_pc = pc + cur_mod_bias - cfi_debug_bias;
+        if (dwarf_cfi_addrframe(cfi_debug, cfi_pc, &frame) == 0) {
           if (dwarf_frame_cfa(frame, &cfa_ops, &cfa_nops) != 0) {
             cfa_ops = nullptr;
             cfa_nops = 0;
@@ -731,7 +732,8 @@ bool DwarfParser::translate_expr(Dwarf_Attribute *fb_attr,
       if ((cfa_ops == nullptr || cfa_nops == 0) && cfi_eh != nullptr) {
         free(frame);
         frame = nullptr;
-        if (dwarf_cfi_addrframe(cfi_eh, pc, &frame) == 0) {
+        Dwarf_Addr cfi_pc = pc + cur_mod_bias - cfi_eh_bias;
+        if (dwarf_cfi_addrframe(cfi_eh, cfi_pc, &frame) == 0) {
           if (dwarf_frame_cfa(frame, &cfa_ops, &cfa_nops) != 0) {
             cfa_ops = nullptr;
             cfa_nops = 0;
@@ -839,6 +841,8 @@ int handle_module(Dwfl_Module *dwflmod, void **userdata,
     return DWARF_CB_ABORT;
   }
   dp->cur_mod_bias = modbias;
+  dp->cfi_debug = dwfl_module_dwarf_cfi(dwflmod, &dp->cfi_debug_bias);
+  dp->cfi_eh = dwfl_module_eh_cfi(dwflmod, &dp->cfi_eh_bias);
 
   int start_time = clock();
 
@@ -850,10 +854,6 @@ int handle_module(Dwfl_Module *dwflmod, void **userdata,
   while (dwarf_nextcu(dwarf, offset, &next_offset, &header_size, nullptr,
                       nullptr, nullptr) == 0) {
     if (dwarf_offdie(dwarf, offset + header_size, &cu_die) != nullptr) {
-      dp->cfi_debug = dwfl_module_dwarf_cfi(dwflmod, &dp->cfi_debug_bias);
-      dp->cfi_eh = dwfl_module_eh_cfi(dwflmod, &dp->cfi_eh_bias);
-      assert(dp->cfi_debug == nullptr || dp->cfi_debug_bias == 0);
-
       string cu_name = dwarf_diename(&cu_die) ?: "<unknown>";
       if (dp->filter_cu(cu_name) || cu_name == "<artificial>") {
         dp->cur_cu = &cu_die;

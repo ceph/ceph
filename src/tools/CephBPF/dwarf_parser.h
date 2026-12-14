@@ -70,8 +70,8 @@ private:
   Dwarf_Die *cur_cu = nullptr;
   Dwarf_CFI *cfi_debug = nullptr;
   Dwarf_CFI *cfi_eh = nullptr;
-  Dwarf_Addr cfi_debug_bias;
-  Dwarf_Addr cfi_eh_bias;
+  Dwarf_Addr cfi_debug_bias = 0;
+  Dwarf_Addr cfi_eh_bias = 0;
 
 public:
   bool parse();
