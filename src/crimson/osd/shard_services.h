@@ -74,6 +74,17 @@ class PerShardState {
   crimson::os::BackendStore b_store;
   crimson::common::CephContext cct;
 
+  // This is an extent cache for the erasure coding. Specifically, this acts as
+  // a least-recently-used cache invalidator, allowing for cache shards to last
+  // longer than the most recent IO in each object.
+  //
+  // Every EC PG's ECExtentCache keeps a reference to it, and ~ECExtentCache()
+  // clears it (the lines of every PG on this reactor). The last reference to
+  // a PG may be dropped by a member declared below (pg_map, an operation in
+  // registry), when PerShardState is destroyed, so it is declared before
+  // them: members are destroyed in the reverse order.
+  ECExtentCache::LRU ec_extent_cache_lru;
+
   OSDState &osd_state;
   OSD_OSDMapGate osdmap_gate;
 
@@ -210,11 +221,6 @@ class PerShardState {
   OSDSuperblock per_shard_superblock;
   std::list<OSDPerfMetricQuery> m_perf_queries;
   std::map<OSDPerfMetricQuery, OSDPerfMetricLimits> m_perf_limits;
-
-  // This is an extent cache for the erasure coding. Specifically, this acts as
-  // a least-recently-used cache invalidator, allowing for cache shards to last
-  // longer than the most recent IO in each object.
-  ECExtentCache::LRU ec_extent_cache_lru;
 
 public:
   PerShardState(
