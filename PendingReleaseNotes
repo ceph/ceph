@@ -6,6 +6,9 @@
   librbd discard coalescing or concurrent CephFS write/truncate) could cause the
   last stripe unit of an object to be improperly overwritten with zeros. Fast EC
   pools, Replicated pools, krbd, and RGW were not affected.
+* mon: A monitor command whose JSON parameter has the wrong type, such as
+  ``{"prefix":"df","detail":1}``, is rejected with EINVAL. The same command
+  used to abort the monitor.
 
 * CephFS: The new ``client_reconnect_stale_interval`` option sets how often a
   client with ``client_reconnect_stale`` may reconnect by itself after being
