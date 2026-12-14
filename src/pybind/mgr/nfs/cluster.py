@@ -486,6 +486,8 @@ class NFSCluster:
                 if ceph_users and ceph_users.users:
                     export_mgr._remove_pool_users(ceph_users.users)
                 self.delete_config_obj(cluster_id)
+            if export_mgr._exports is not None:
+                export_mgr.exports.pop(cluster_id, None)
             # The lock _ceph_users_locked() made for this cluster stays in
             # its registry. Dropping it would race: a caller that resolved
             # the lock but has not taken it yet would hold one the registry
