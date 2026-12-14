@@ -93,7 +93,10 @@ public:
   handle_auth_done(uint64_t new_global_id,
                    const ceph::buffer::list& bl);
   void close();
-  bool is_my_peer(const entity_addr_t& addr) const;
+  bool is_closed() const {
+    return closed;
+  }
+  bool is_conn(const crimson::net::Connection& c) const;
   AuthAuthorizer* get_authorizer(entity_type_t peer) const;
   KeyStore& get_keys();
   void _wipe_secrets_and_tickets();
@@ -238,6 +241,13 @@ Connection::create_auth(crimson::auth::method_t protocol,
 seastar::future<std::optional<Connection::auth_result_t>>
 Connection::do_auth_single(Connection::request_t what)
 {
+  if (!auth) {
+    // the handshake of this connection did not go through
+    // get_auth_request(), see Client::find_pending_conn()
+    logger().error("do_auth_single: no auth handler on {}", *conn);
+    return seastar::make_ready_future<std::optional<auth_result_t>>(
+      auth_result_t::failure);
+  }
   auto m = crimson::make_message<MAuth>();
   m->protocol = auth->get_protocol();
   auth->prepare_build_request();
@@ -301,6 +311,11 @@ seastar::future<Connection::auth_result_t> Connection::authenticate_v2()
 {
   auth_start = seastar::lowres_system_clock::now();
   return conn->send(crimson::make_message<MMonGetMap>()).then([this] {
+    if (closed) {
+      // close() came first and had no auth_done to cancel
+      return seastar::make_ready_future<auth_result_t>(
+        auth_result_t::canceled);
+    }
     auth_done.emplace();
     return auth_done->get_future();
   });
@@ -347,6 +362,10 @@ Connection::handle_auth_reply_more(const ceph::buffer::list& payload)
   CryptoKey session_key;
   secret_t connection_secret;
   bufferlist reply;
+  if (!auth) {
+    // see do_auth_single()
+    throw crimson::auth::error("no auth handler on this connection");
+  }
   auto p = payload.cbegin();
   int r = auth->handle_response(0, p, &session_key,	&connection_secret);
   if (r == -EAGAIN) {
@@ -367,6 +386,15 @@ tuple<CryptoKey, Connection::secret_t, int>
 Connection::handle_auth_done(uint64_t new_global_id,
                              const ceph::buffer::list& payload)
 {
+  if (!auth) {
+    // see do_auth_single()
+    logger().error("handle_auth_done: no auth handler on {}", *conn);
+    if (auth_done) {
+      auth_done->set_value(auth_result_t::failure);
+      auth_done.reset();
+    }
+    return {CryptoKey{}, secret_t{}, -ENOENT};
+  }
   global_id = new_global_id;
   auth->set_global_id(global_id);
   auto p = payload.begin();
@@ -422,10 +450,10 @@ void Connection::close()
   }
 }
 
-bool Connection::is_my_peer(const entity_addr_t& addr) const
+bool Connection::is_conn(const crimson::net::Connection& c) const
 {
   ceph_assert(conn);
-  return conn->get_peer_addr() == addr;
+  return conn.get() == &c;
 }
 
 crimson::net::ConnectionRef Connection::get_conn() {
@@ -568,19 +596,30 @@ Client::ms_dispatch(crimson::net::ConnectionRef conn, MessageRef m)
   return (dispatched ? std::make_optional(seastar::now()) : std::nullopt);
 }
 
+std::vector<seastar::shared_ptr<Connection>>::iterator
+Client::find_pending_conn(const crimson::net::Connection& conn)
+{
+  // By the net connection, not by its peer address, as the classic
+  // MonClient does with MonConnection::is_con(): a hunt can close a
+  // connection to a monitor and open another one to the same address while
+  // the first one still has an auth frame in flight, which must not reach
+  // the second one.
+  return std::find_if(pending_conns.begin(), pending_conns.end(),
+                      [&conn](auto& mc) {
+                        return mc->is_conn(conn);
+                      });
+}
+
 void Client::ms_handle_reset(crimson::net::ConnectionRef conn, bool /* is_replace */)
 {
   gates.dispatch_in_background(__func__, *this, [this, conn] {
-    auto found = std::find_if(pending_conns.begin(), pending_conns.end(),
-			      [peer_addr = conn->get_peer_addr()](auto& mc) {
-				return mc->is_my_peer(peer_addr);
-			      });
+    auto found = find_pending_conn(*conn);
     if (found != pending_conns.end()) {
       logger().warn("pending conn reset by {}", conn->get_peer_addr());
       (*found)->close();
       pending_conns.erase(found);
       return seastar::now();
-    } else if (active_con && active_con->is_my_peer(conn->get_peer_addr())) {
+    } else if (active_con && active_con->is_conn(*conn)) {
       logger().warn("active conn reset {}", conn->get_peer_addr());
       return reopen_session(-1).then([this](bool opened) {
         if (opened) {
@@ -695,10 +734,7 @@ Client::get_auth_request(crimson::net::Connection &conn,
                 conn, auth_meta.auth_method);
   // connection to mon?
   if (conn.get_peer_type() == CEPH_ENTITY_TYPE_MON) {
-    auto found = std::find_if(pending_conns.begin(), pending_conns.end(),
-                              [peer_addr = conn.get_peer_addr()](auto& mc) {
-                                return mc->is_my_peer(peer_addr);
-                              });
+    auto found = find_pending_conn(conn);
     if (found == pending_conns.end()) {
       throw crimson::auth::error{"unknown connection"};
     }
@@ -730,10 +766,7 @@ ceph::bufferlist Client::handle_auth_reply_more(crimson::net::Connection &conn,
                                                 const bufferlist& bl)
 {
   if (conn.get_peer_type() == CEPH_ENTITY_TYPE_MON) {
-    auto found = std::find_if(pending_conns.begin(), pending_conns.end(),
-                              [peer_addr = conn.get_peer_addr()](auto& mc) {
-                                return mc->is_my_peer(peer_addr);
-                              });
+    auto found = find_pending_conn(conn);
     if (found == pending_conns.end()) {
       throw crimson::auth::error{"unknown connection"};
     }
@@ -759,10 +792,7 @@ int Client::handle_auth_done(crimson::net::Connection &conn,
                              const bufferlist& bl)
 {
   if (conn.get_peer_type() == CEPH_ENTITY_TYPE_MON) {
-    auto found = std::find_if(pending_conns.begin(), pending_conns.end(),
-                              [peer_addr = conn.get_peer_addr()](auto& mc) {
-                                return mc->is_my_peer(peer_addr);
-                              });
+    auto found = find_pending_conn(conn);
     if (found == pending_conns.end()) {
       return -ENOENT;
     }
@@ -791,10 +821,7 @@ int Client::handle_auth_bad_method(crimson::net::Connection &conn,
                                    const std::vector<uint32_t>& allowed_modes)
 {
   if (conn.get_peer_type() == CEPH_ENTITY_TYPE_MON) {
-    auto found = std::find_if(pending_conns.begin(), pending_conns.end(),
-                              [peer_addr = conn.get_peer_addr()](auto& mc) {
-                                return mc->is_my_peer(peer_addr);
-                              });
+    auto found = find_pending_conn(conn);
     if (found != pending_conns.end()) {
       return (*found)->handle_auth_bad_method(
 	old_auth_method, result,
@@ -848,13 +875,10 @@ seastar::future<> Client::handle_auth_reply(crimson::net::Connection &conn,
 {
   logger().info("handle_auth_reply {} returns {}: {}",
                 conn, *m, (int)m->result);
-  auto found = std::find_if(pending_conns.begin(), pending_conns.end(),
-                            [peer_addr = conn.get_peer_addr()](auto& mc) {
-                              return mc->is_my_peer(peer_addr);
-                            });
+  auto found = find_pending_conn(conn);
   if (found != pending_conns.end()) {
     return (*found)->handle_auth_reply(m);
-  } else if (active_con) {
+  } else if (active_con && active_con->is_conn(conn)) {
     return active_con->handle_auth_reply(m).then([this] {
       return _check_auth_tickets();
     });
@@ -1053,9 +1077,9 @@ seastar::future<bool> Client::reopen_session(int rank)
     auto& mc = pending_conns.emplace_back(
       seastar::make_shared<Connection>(auth_registry, conn, &keyring));
     assert(conn->get_peer_addr().is_msgr2());
-    return mc->authenticate_v2().then([peer, this](auto result) {
+    return mc->authenticate_v2().then([mc, this](auto result) {
       if (result == Connection::auth_result_t::success) {
-        _finish_auth(peer);
+        _finish_auth(mc);
       }
       logger().debug("reopen_session mon connection attempts complete");
     }).handle_exception([](auto ep) {
@@ -1072,25 +1096,24 @@ seastar::future<bool> Client::reopen_session(int rank)
   });
 }
 
-void Client::_finish_auth(const entity_addr_t& peer)
+void Client::_finish_auth(const seastar::shared_ptr<Connection>& mc)
 {
   if (!is_hunting()) {
+    // another connection has won the race
+    return;
+  }
+  const auto peer = mc->get_conn()->get_peer_addr();
+  // Promote mc itself, never another pending connection to the same
+  // address: a newer hunt may have closed mc and connected again to the
+  // same monitor, and that connection has not authenticated yet.
+  auto found = std::find(pending_conns.begin(), pending_conns.end(), mc);
+  if (found == pending_conns.end() || mc->is_closed()) {
+    // stop() closes the pending connections and leaves them in the list
+    logger().info("mon.{} at {} is no longer pending, a newer hunt or stop() "
+                  "closed it", monmap.get_name(peer), peer);
     return;
   }
   logger().info("found mon.{}", monmap.get_name(peer));
-
-  auto found = std::find_if(
-    pending_conns.begin(), pending_conns.end(),
-    [peer](auto& conn) {
-      return conn->is_my_peer(peer);
-  });
-  if (found == pending_conns.end()) {
-    // Happens if another connection has won the race
-    ceph_assert(active_con && pending_conns.empty());
-    logger().info("no pending connection for mon.{}, peer {}",
-      monmap.get_name(peer), peer);
-    return;
-  }
 
   ceph_assert(!active_con && !pending_conns.empty());
   // It's too early to toggle the `ready_to_send` flag. It will
