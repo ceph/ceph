@@ -2572,9 +2572,18 @@ struct bucket_source_sync_info {
 #ifdef WITH_RADOSGW_RADOS
 static void populate_bucket_source_incremental_progress(
     bucket_source_sync_info& info,
-    const std::vector<rgw_bucket_shard_sync_info>& shard_status)
+    const std::vector<rgw_bucket_shard_sync_info>& shard_status,
+    uint64_t gen,
+    const rgw_bucket_index_marker_info& remote_info)
 {
   info.sync_state = BucketSyncState::Incremental;
+
+  // The source's max markers come from its latest log generation, so they
+  // can't be compared with positions in an older generation, e.g. after a
+  // reshard. Progress is also unknown while sync is stopped on the source.
+  if (remote_info.latest_gen != gen || remote_info.syncstopped) {
+    return;
+  }
 
   if (info.shards_behind.empty()) {
     info.oldest_applied_marker_timestamp = ceph::real_clock::now();
@@ -2723,7 +2732,8 @@ static int bucket_source_sync_status(const DoutPrefixProvider *dpp, rgw::sal::Ra
 
   source_sync_info.shards_behind = std::move(shards_behind);
 
-  populate_bucket_source_incremental_progress(source_sync_info, shard_status);
+  populate_bucket_source_incremental_progress(source_sync_info, shard_status,
+                                              gen, remote_info);
 
   return 0;
 }
