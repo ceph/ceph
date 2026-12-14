@@ -54,9 +54,11 @@ bool DwarfParser::die_has_loclist(Dwarf_Die *begin_die) const {
     switch (dwarf_tag(&die)) {
     case DW_TAG_formal_parameter:
     case DW_TAG_variable:
-        if (dwarf_attr_integrate(&die, DW_AT_location, &loc) &&
-            dwarf_whatform(&loc) == DW_FORM_sec_offset)
-          return true;
+        if (dwarf_attr_integrate(&die, DW_AT_location, &loc)) {
+          unsigned int form = dwarf_whatform(&loc);
+          if (form == DW_FORM_sec_offset || form == DW_FORM_loclistx)
+            return true;
+        }
         break;
     default:
         if (dwarf_haschildren(&die))
