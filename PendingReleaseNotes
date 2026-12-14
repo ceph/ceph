@@ -35,6 +35,16 @@
   ``lockers`` field rather than the truth value of the returned object
   to determine whether any clients hold the lock.
 
+* RGW: ``radosgw-admin bucket sync status`` reports, per source,
+  ``oldest_applied_marker_timestamp`` during incremental sync, and its JSON
+  output adds ``sync_state`` (``init``, ``full-sync``, ``incremental-sync`` or
+  ``stopped``). The timestamp is the oldest timestamp of the last applied bilog
+  entry across the bucket index shards that are behind, or the query time when
+  no shard is behind. A bilog entry's timestamp is the object's modification
+  time; for a delete it is the deleted object's, so the value can be older than
+  the last applied change. It is a lower bound on replication progress, not a
+  lag, and is omitted when it can't be determined.
+
 * RGW: The "Bytes Sent" field is always set to "-" when bucket-logging is enabled
   in Standard mode.
 
