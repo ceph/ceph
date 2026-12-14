@@ -72,7 +72,8 @@ Unsupported Fields in the Event Record
 
 The records sent for bucket notification follows the format described in:
 `Event Message Structure`_.
-However, the ``requestParameters.sourceIPAddress`` field will be sent empty.
+However, the ``requestParameters.sourceIPAddress`` field is sent empty for events
+not triggered by a client request (e.g. lifecycle).
 
 
 Event Types
