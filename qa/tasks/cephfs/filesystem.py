@@ -1765,7 +1765,9 @@ class FilesystemBase(MDSClusterBase):
         # the objecter log level (unlikely to be interesting here)
         # and does not set the mds log level (very interesting here)
         if quiet:
-            base_args = [os.path.join(self._prefix, tool), '--debug-mds=1', '--debug-objecter=1']
+            # debug ms has to be turned off explicitly, the [client] section
+            # usually has it at 1 and the tool then logs every osd op.
+            base_args = [os.path.join(self._prefix, tool), '--debug-mds=1', '--debug-ms=0', '--debug-objecter=1']
         else:
             base_args = [os.path.join(self._prefix, tool), '--debug-mds=20', '--debug-ms=1', '--debug-objecter=1']
 
