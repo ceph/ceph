@@ -1,6 +1,38 @@
-==================
-Cephadm Operations
-==================
+.. _cephadm-operations:
+
+====================
+ Cephadm Operations
+====================
+
+.. meta::
+   :description: Run day-two cephadm tasks: watch logs, control daemons, shut down and start a cluster, clear health checks, manage keyrings, replace devices and purge.
+   :ceph-page-type: procedure
+
+These tasks cover the day-to-day running of a cluster that :term:`cephadm`
+deployed: reading logs, controlling daemons, shutting down and starting the
+whole cluster, answering cephadm health checks, distributing
+:term:`keyrings <Keyring>` and ``ceph.conf``, limiting ``sudo`` and replacing
+a device, and, at the end of its life, purging the cluster. They are for
+cluster administrators.
+
+Prerequisites
+=============
+
+- A cluster deployed with cephadm, with the ``cephadm`` Manager module
+  enabled.
+- For the ``ceph`` commands, a host that has ``/etc/ceph/ceph.conf`` and the
+  ``client.admin`` keyring, such as a host with the ``_admin`` label (see
+  :ref:`cephadm-special-host-labels`). Run the commands on that host as
+  ``root``.
+- For the ``cephadm`` subcommands ``cluster-shutdown``, ``cluster-start``,
+  ``cluster-status`` and ``rm-cluster``, the ``cephadm`` binary on the host
+  where you run them, and for ``rm-cluster`` on every host of the cluster
+  (see :ref:`get-cephadm`).
+- For ``cluster-shutdown``, ``cluster-start`` and ``cluster-status``, the
+  admin host, which holds the admin keyring at
+  ``/var/lib/ceph/<fsid>/config/ceph.client.admin.keyring`` or
+  ``/etc/ceph/ceph.client.admin.keyring``. Cephadm looks in those two places.
+- The fsid of the cluster, which ``ceph fsid`` prints.
 
 .. _watching_cephadm_logs:
 
@@ -8,14 +40,13 @@ Watching Cephadm Log Messages
 =============================
 
 The cephadm orchestrator module writes logs to the ``cephadm`` cluster log
-channel. You can monitor Ceph's activity in real time by reading the logs as
-they fill up. Run the following command to see the logs in real time:
+channel. To watch the log in real time, run the following command:
 
 .. prompt:: bash #
 
   ceph -W cephadm
 
-By default, this command shows info-level events and above.  To see
+By default, this command shows info-level events and above. To see
 debug-level messages as well as info-level events, run the following
 commands:
 
@@ -59,205 +90,224 @@ You can stop, start, or restart a daemon with:
 A daemon name has the form ``<type>.<id>``, for example ``osd.0``.
 ``ceph orch ps`` lists the names.
 
-You can also do the same for all daemons for a service with:
+For each daemon, the command prints
+``Scheduled to <action> <daemon-name> on host '<host>'``.
 
-.. prompt:: bash #
+To stop, start or restart all daemons of a service at once, use the service
+commands. A service name is the name that ``ceph orch ls`` shows, for example
+``mds.fs1701``.
 
-   ceph orch stop <service-name>
-   ceph orch start <service-name>
-   ceph orch restart <service-name>
+.. warning:: It is usually not safe to run ``ceph orch restart osd.spec1701``
+   on a running cluster. Cephadm pays no attention to :term:`CRUSH` failure
+   domains, and parallel :term:`OSD` restarts might lead to temporary data
+   unavailability or, in rare cases, even data loss.
 
-A service name is the name that ``ceph orch ls`` shows, for example
-``mds.myfs``.
+- To stop all daemons of a service, run a command of the following form:
 
+  .. prompt:: bash #
+
+     ceph orch stop <service-name>
+
+- To start all daemons of a service, run a command of the following form:
+
+  .. prompt:: bash #
+
+     ceph orch start <service-name>
+
+- To restart all daemons of a service, run a command of the following form:
+
+  .. prompt:: bash #
+
+     ceph orch restart <service-name>
+
+For each daemon of the service, the command prints one ``Scheduled to`` line.
 Cephadm refuses to stop the whole ``mgr``, ``mon`` or ``osd`` service.
 
-.. note::
-    It is usually not safe to run ``ceph orch restart osd.myosdservice`` on a
-    running cluster, as attention is not paid to CRUSH failure domains, and
-    parallel OSD restarts may lead to temporary data unavailability or in rare
-    cases even data loss.
-
-
-Cluster-wide shutdown and startup
-----------------------------------
-
-Cephadm provides commands to gracefully shut down and start up an entire Ceph
-cluster. This is useful for planned maintenance such as datacenter power-downs,
-hardware upgrades, or disaster recovery scenarios.
-
-.. warning::
-
-   These commands will stop **all** Ceph services across **all** hosts in the
-   cluster. Ensure all clients have unmounted CephFS filesystems and disconnected
-   from RBD images and RGW before proceeding.
-
-Shutting down the cluster
-~~~~~~~~~~~~~~~~~~~~~~~~~
-
-To shut down the entire cluster, run the following command from the admin host:
-
-.. prompt:: bash #
-
-   cephadm cluster-shutdown --fsid <fsid> --yes-i-really-mean-it
-
-The ``--yes-i-really-mean-it`` flag is required to confirm the operation.
-
-You can preview what would happen without making changes by using the dry-run mode:
-
-.. prompt:: bash #
-
-   cephadm cluster-shutdown --fsid <fsid> --dry-run
-
-The shutdown process performs the following steps in order:
-
-1. Checks cluster health. The command stops with an error unless the cluster
-   reports ``HEALTH_OK`` and all placement groups are ``active+clean``. With
-   ``--force`` it logs a warning and continues.
-2. Pauses the cephadm orchestrator to prevent daemon restarts
-3. Sets the OSD ``noout`` flag to prevent rebalancing on startup
-4. Fails all CephFS filesystems to prevent client I/O
-5. Stops client-facing daemons (NVMe-oF, iSCSI, NFS, SMB, RGW, MDS)
-6. Saves cluster state to a local file for later startup
-7. Stops all hosts sequentially (admin host last)
-
-The cluster state is saved to ``/var/lib/ceph/<fsid>/cluster-shutdown-state.json``
-on the admin host. This file is required for the startup process.
-
-.. note::
-
-   During shutdown, the cephadm SSH private key is retrieved from the cluster
-   and cached locally on the admin host. This is necessary because the cluster
-   (and its key store) will be unavailable during startup. The cached key is
-   stored with restricted permissions (0600) and is automatically removed after
-   a successful cluster startup.
-
-If the cluster health check fails but you still want to proceed, you can use
-the ``--force`` flag:
-
-.. prompt:: bash #
-
-   cephadm cluster-shutdown --fsid <fsid> --yes-i-really-mean-it --force
-
-.. danger::
-
-   Using ``--force`` to shut down an unhealthy cluster is **dangerous** and may
-   result in data loss. The cluster may not be able to recover properly on
-   startup if there are degraded or undersized placement groups. Only use this
-   option in emergency situations when you fully understand the risks and have
-   verified that your data is safely replicated or backed up.
-
-Starting the cluster
-~~~~~~~~~~~~~~~~~~~~
-
-To start a previously shut-down cluster, run the following command from the
-admin host:
-
-.. prompt:: bash #
-
-   cephadm cluster-start --fsid <fsid>
-
-You can preview what would happen without making changes:
-
-.. prompt:: bash #
-
-   cephadm cluster-start --fsid <fsid> --dry-run
-
-The startup process performs the following steps:
-
-1. Loads the saved cluster state from the shutdown state file
-2. Starts the admin host first, then the other hosts in parallel (configurable)
-3. Waits for the cluster to become accessible
-4. Waits up to five minutes for all placement groups to become ``active+clean``,
-   then continues even if they are not
-5. Unsets the OSD ``noout`` flag
-6. Sets CephFS filesystems back to joinable
-7. Resumes the cephadm orchestrator
-8. Cleans up the state file
-
-By default, up to 5 hosts are started in parallel. You can adjust this with
-the ``--parallel`` option:
-
-.. prompt:: bash #
-
-   cephadm cluster-start --fsid <fsid> --parallel 10
-
-Checking cluster status
-~~~~~~~~~~~~~~~~~~~~~~~
-
-To check whether a cluster is in a shutdown state or running normally:
-
-.. prompt:: bash #
-
-   cephadm cluster-status --fsid <fsid>
-
-This command displays:
-
-- Whether a shutdown state file exists and when the shutdown occurred
-- The list of hosts and their status
-- Current cluster health (if the cluster is running)
-
-Troubleshooting
-~~~~~~~~~~~~~~~
-
-**Stale state file**: If you believe the cluster is actually running but a
-state file exists from a previous incomplete operation, you can rename or
-remove the state file and retry:
-
-.. prompt:: bash #
-
-   mv /var/lib/ceph/<fsid>/cluster-shutdown-state.json /var/lib/ceph/<fsid>/cluster-shutdown-state.json.bak
-
-**Hosts fail to start**: If some hosts fail to start, check:
-
-- SSH connectivity from the admin host to the failed hosts
-- That the ``ceph-<fsid>.target`` systemd unit exists on those hosts
-- System logs on the failed hosts (``journalctl -u ceph-<fsid>.target``)
-
-**Cluster not becoming healthy after startup**: After startup, if PGs don't
-become ``active+clean``, check:
-
-- That all OSDs have started (``ceph osd tree``)
-- OSD logs for errors (``journalctl -u ceph-<fsid>@osd.*``)
-- That the ``noout`` flag has been cleared (``ceph osd dump | grep flags``)
-
-Redeploying or reconfiguring a daemon
+Redeploying or Reconfiguring a Daemon
 -------------------------------------
 
-The container for a daemon can be stopped, recreated, and restarted with
-the ``redeploy`` command:
+.. list-table::
+   :header-rows: 1
+   :widths: 20 80
+
+   * - Choice
+     - Effect
+   * - ``redeploy``
+     - Stops, recreates and restarts the daemon's container. With
+       ``--image <image>``, cephadm uses that container image instead of the
+       image that the ``container_image`` option names.
+   * - ``reconfig``
+     - Rewrites the daemon's configuration files. It does not restart
+       ``mon``, ``mgr``, ``osd``, ``mds``, ``rgw``, ``rbd-mirror``,
+       ``cephfs-mirror``, ``crash`` and ``ceph-exporter`` daemons. For other
+       daemon types, cephadm normally restarts the daemon after it rewrites
+       the files.
+
+To redeploy a daemon, run a command of the following form:
 
 .. prompt:: bash #
 
    ceph orch daemon redeploy <name> [--image <image>]
 
-A container image name can optionally be provided to force a
-particular image to be used (instead of the image specified by the
-``container_image`` config value).
-
-If only the configuration needs to be regenerated, you can also
-issue a ``reconfig`` command, which rewrites the daemon's configuration
-files. For ``mon``, ``mgr``, ``osd``, ``mds``, ``rgw``, ``rbd-mirror``,
-``cephfs-mirror``, ``crash`` and ``ceph-exporter`` daemons this does not
-restart the daemon. For other daemon types, cephadm normally restarts the
-daemon after it rewrites the files.
+To regenerate only the configuration, run a command of the following form:
 
 .. prompt:: bash #
 
    ceph orch daemon reconfig <name>
 
+Each command prints ``Scheduled to <action> <name> on host '<host>'``, with
+``redeploy`` or ``reconfig`` as the action.
 
 Rotating a Daemon's Authentication Key
 --------------------------------------
 
-All Ceph and gateway daemons in the cluster have a secret key that is used to connect
-to and authenticate with the cluster. The
+All Ceph and gateway daemons in the cluster have a secret key that is used to
+connect to and authenticate with the cluster. The
 ``ceph orch daemon rotate-key <daemon-name>`` and
 ``ceph orch rotate-key <service-name>`` commands are disabled in releases
 beginning with Squid 19.2.6 and Tentacle 20.2.4. In earlier releases, these
 commands do not work for some daemon types that have client keys (for
 example, NFS and NVMe-oF) and can take those daemons down.
 
+Cluster-Wide Shutdown and Startup
+=================================
+
+Cephadm can shut down and start a whole Ceph cluster gracefully. Use this for
+planned maintenance such as data center power-downs, hardware upgrades, or
+disaster recovery. These commands are available in Umbrella and later.
+
+.. warning::
+
+   These commands stop **all** Ceph services on **all** hosts in the
+   cluster. Make sure that all clients have unmounted CephFS file systems
+   and disconnected from RBD images and RGW before you proceed.
+
+If a step fails, see `Troubleshooting`_.
+
+Shutting Down the Cluster
+-------------------------
+
+Run the following commands from the admin host.
+
+#. Preview the shutdown without making changes:
+
+   .. prompt:: bash #
+
+      cephadm cluster-shutdown --fsid <fsid> --dry-run
+
+   The output includes ``DRY-RUN COMPLETE - No changes were made``. The dry
+   run checks the state file, the admin keyring and the cluster health as
+   the real run does, but it does not retrieve the cephadm SSH key from the
+   cluster, so a real run can still fail where the dry run passed.
+
+#. Shut down the cluster. The ``--yes-i-really-mean-it`` flag is required to
+   confirm the operation:
+
+   .. prompt:: bash #
+
+      cephadm cluster-shutdown --fsid <fsid> --yes-i-really-mean-it
+
+   The output includes ``CLUSTER SHUTDOWN COMPLETE`` and
+   ``All <N> hosts have been stopped.``
+
+The shutdown command runs these stages in order:
+
+#. Checks cluster health. The command stops with an error unless the cluster
+   reports ``HEALTH_OK`` and all placement groups are ``active+clean``. With
+   ``--force`` it logs a warning and continues.
+#. Pauses the cephadm orchestrator to prevent daemon restarts.
+#. Sets the OSD ``noout`` flag to prevent rebalancing on startup.
+#. Fails all CephFS file systems to prevent client I/O.
+#. Stops client-facing daemons (NVMe-oF, iSCSI, NFS, SMB, RGW, MDS).
+#. Saves cluster state to
+   ``/var/lib/ceph/<fsid>/cluster-shutdown-state.json`` on the admin host.
+   The startup needs this file.
+#. Stops all hosts sequentially (admin host last).
+
+.. note::
+
+   During shutdown, the cephadm SSH private key is retrieved from the cluster
+   and cached locally on the admin host. This is necessary because the
+   cluster (and its key store) is unavailable during startup. The cached key
+   is stored with restricted permissions (0600) and is automatically removed
+   after a successful cluster startup.
+
+If the cluster health check fails but you still want to proceed, add the
+``--force`` flag.
+
+.. danger::
+
+   Using ``--force`` to shut down an unhealthy cluster is **dangerous** and
+   might result in data loss. The cluster might not be able to recover
+   properly on startup if there are degraded or undersized placement groups.
+   Only use this option in emergency situations when you fully understand the
+   risks and have verified that your data is safely replicated or backed up.
+
+.. prompt:: bash #
+
+   cephadm cluster-shutdown --fsid <fsid> --yes-i-really-mean-it --force
+
+Starting the Cluster
+--------------------
+
+To start a cluster that you shut down with ``cephadm cluster-shutdown``, run
+the following commands from the admin host.
+
+#. Preview the startup without making changes:
+
+   .. prompt:: bash #
+
+      cephadm cluster-start --fsid <fsid> --dry-run
+
+   The output shows the header ``CLUSTER STARTUP DRY-RUN``, the admin host,
+   the hosts to start, and the flags to unset (``Flags to unset:``). Nothing
+   changes.
+
+#. Start the cluster:
+
+   .. prompt:: bash #
+
+      cephadm cluster-start --fsid <fsid>
+
+   The output includes ``CLUSTER STARTUP COMPLETE`` and
+   ``Monitor cluster health with: ceph -s``.
+
+The startup command runs these stages in order:
+
+#. Loads the saved cluster state from the shutdown state file.
+#. Starts the admin host first, then the other hosts in parallel
+   (configurable).
+#. Waits for the cluster to become accessible.
+#. Waits up to five minutes for all placement groups to become
+   ``active+clean``, then continues even if they are not.
+#. Unsets the OSD ``noout`` flag.
+#. Sets CephFS file systems back to joinable.
+#. Resumes the cephadm orchestrator.
+#. Cleans up the state file.
+
+By default, up to 5 hosts start in parallel. To change this, use the
+``--parallel`` option. For example:
+
+.. prompt:: bash #
+
+   cephadm cluster-start --fsid <fsid> --parallel 10
+
+Checking Cluster Status
+-----------------------
+
+To check whether a cluster is shut down or running normally, run a command of
+the following form:
+
+.. prompt:: bash #
+
+   cephadm cluster-status --fsid <fsid>
+
+The output shows ``Cluster state: SHUTDOWN`` or
+``Cluster state: RUNNING (no shutdown state file found)``, and:
+
+- whether a shutdown state file exists, and when the shutdown occurred
+- the list of hosts and their status
+- the current cluster health (if the cluster is running)
 
 .. _cephadm-logs:
 
@@ -267,40 +317,41 @@ Ceph Daemon Logs
 Logging to Journald
 -------------------
 
-Ceph daemons traditionally write logs to ``/var/log/ceph``. Ceph daemons log to
-journald by default and Ceph logs are captured by the container runtime
-environment. They are accessible via ``journalctl``.
+Where Ceph daemons log by default depends on the container engine:
 
-.. note:: When the container engine is Docker, or a Podman version older
-   than 2.1.0, Ceph daemons log to stderr and the container runtime
-   captures the output.
+.. list-table::
+   :header-rows: 1
+   :widths: 45 55
 
+   * - Container engine
+     - Where daemon logs go by default
+   * - Podman 2.1.0 or later
+     - journald
+   * - Docker, or Podman older than 2.1.0
+     - stderr, captured by the container runtime
+
+Read journald logs with ``journalctl``.
 
 Example of Logging to Journald
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-For example, to view the logs for the daemon ``mon.foo`` for a cluster
-with ID ``5c5a50ae-272a-455d-99e9-32c6a013e694``, the command would be
-something like:
+To view the logs of one daemon, run a command of the following form. This
+example shows the logs of the daemon ``mon.host1701`` in the cluster with the
+fsid ``5c5a50ae-272a-455d-99e9-32c6a013e694``:
 
 .. prompt:: bash #
 
-  journalctl -u ceph-5c5a50ae-272a-455d-99e9-32c6a013e694@mon.foo
+  journalctl -u ceph-5c5a50ae-272a-455d-99e9-32c6a013e694@mon.host1701
 
 This works well for normal operations when logging levels are low.
-
 
 Logging to Files
 ----------------
 
-You can also configure Ceph daemons to log to files instead of
-journald if you prefer logs to appear in files (as they do in clusters
-that are not deployed with cephadm). When Ceph logs to files,
-the logs appear in ``/var/log/ceph/<cluster-fsid>``. If you choose to
-configure Ceph to log to files instead of journald, remember to
-configure Ceph so that it will not log to journald (the commands for
-this are covered below).
-
+Ceph daemons can log to files instead of journald, as daemons in clusters
+that are not deployed with cephadm do. The files appear in
+``/var/log/ceph/<cluster-fsid>``. If you log to files, also disable logging
+to journald.
 
 Enabling Logging to Files
 ~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -312,13 +363,14 @@ To enable logging to files, run the following commands:
   ceph config set global log_to_file true
   ceph config set global mon_cluster_log_to_file true
 
+To make a new cluster log to files from the start, pass ``--log-to-file`` to
+``cephadm bootstrap``.
 
 Disabling Logging to Journald
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-If you choose to log to files, we recommend disabling logging to journald or else
-everything will be logged twice. Run the following commands to disable logging
-to stderr and to journald:
+If you log to files, disable logging to stderr and to journald, or every
+message is logged twice. Run the following commands:
 
 .. prompt:: bash #
 
@@ -327,19 +379,14 @@ to stderr and to journald:
   ceph config set global log_to_journald false
   ceph config set global mon_cluster_log_to_journald false
 
-.. note:: You can change the default by passing ``--log-to-file`` during
-   bootstrapping a new cluster.
-
-
 Modifying the Log Retention Schedule
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-By default, cephadm sets up log rotation on each host to rotate these
-files.  You can configure the logging retention schedule by modifying
+By default, cephadm sets up log rotation on each host to rotate these files.
+To change the log retention schedule, edit
 ``/etc/logrotate.d/ceph-<cluster-fsid>``.
 
-
-Per-node Cephadm Logs
+Per-Node Cephadm Logs
 =====================
 
 The cephadm executable, either run directly by a user or by the cephadm
@@ -361,19 +408,36 @@ specified for the ``cephadm bootstrap`` command the system will automatically
 record these settings for future invocations of ``cephadm`` by the cephadm
 orchestration module.
 
+Each destination has a ``cephadm`` option and a value of
+:confval:`mgr/cephadm/cephadm_log_destination`:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 30 35 35
+
+   * - Value of ``mgr/cephadm/cephadm_log_destination``
+     - ``cephadm`` option
+     - Where cephadm writes its logs
+   * - ``file``
+     - ``--log-dest=file``
+     - ``/var/log/ceph/cephadm.log``
+   * - ``syslog``
+     - ``--log-dest=syslog``
+     - The syslog or journal
+   * - ``file,syslog``
+     - Both options (``--log-dest`` can be given twice)
+     - Both
+
 For example:
 
 .. prompt:: bash #
 
   cephadm --log-dest=syslog bootstrap # ... other bootstrap arguments ...
 
-If you want to manually specify exactly what log destination to use
-during bootstrap, independent from the ``--log-dest`` options, you may add
-a configuration key ``mgr/cephadm/cephadm_log_destination`` to the
-initial configuration file, under the ``[mgr]`` section. Valid values for
-the key are: ``file``, ``syslog``, and ``file,syslog``.
-
-For example:
+To set the destination during bootstrap independently of the ``--log-dest``
+options, add ``mgr/cephadm/cephadm_log_destination`` to the initial
+configuration file, under the ``[mgr]`` section, with a value from the table
+above. For example:
 
 .. prompt:: bash # auto
 
@@ -383,72 +447,66 @@ For example:
   EOF
   # cephadm bootstrap --config /tmp/bootstrap.conf # ... other bootstrap arguments ...
 
-
 Setting a Cephadm Log Destination on an Existing Cluster
 --------------------------------------------------------
 
-An existing Ceph cluster can be configured to use a specific cephadm log
-destination by setting the ``mgr/cephadm/cephadm_log_destination``
-configuration value to one of ``file``, ``syslog``, or ``file,syslog``. This
-will cause the cephadm orchestration module to run ``cephadm`` so that logs go
-to ``/var/log/ceph/cephadm.log``, the syslog/journal, or both, respectively.
+To set the cephadm log destination of an existing cluster, set
+``mgr/cephadm/cephadm_log_destination`` to a value from the table in
+`Setting a Cephadm Log Destination During Bootstrap`_. The cephadm
+orchestration module then runs ``cephadm`` with that destination.
 
-To log to syslog:
+To log to syslog, run the following command:
 
 .. prompt:: bash #
 
   ceph config set mgr mgr/cephadm/cephadm_log_destination syslog
 
-To log to both the log file and syslog:
+To log to both the log file and syslog, run the following command:
 
 .. prompt:: bash #
 
   ceph config set mgr mgr/cephadm/cephadm_log_destination file,syslog
 
-To log to the log file only:
+To log to the log file only, run the following command:
 
 .. prompt:: bash #
 
   ceph config set mgr mgr/cephadm/cephadm_log_destination file
 
-.. note:: If you execute ``cephadm`` commands directly, such as ``cephadm shell``,
-   this option will not apply. To have cephadm log to locations other than
-   the default log file when running cephadm commands directly use the
-   ``--log-dest`` options described in the bootstrap section above.
-
+.. note:: If you run ``cephadm`` commands directly, such as
+   ``cephadm shell``, this option does not apply. To have cephadm log to
+   locations other than the default log file when you run it directly, use
+   the ``--log-dest`` options described in
+   `Setting a Cephadm Log Destination During Bootstrap`_.
 
 Setting Cephadm Log Verbosity
 -----------------------------
 
-The verbosity of cephadm's persistent logging (``/var/log/ceph/cephadm.log``
-and syslog, when enabled) can be controlled separately from its terminal
-output. Valid levels are ``info``, ``debug``, ``error``, and ``warning``.
+You can set the verbosity of cephadm's persistent logging
+(``/var/log/ceph/cephadm.log`` and syslog, when enabled) separately from its
+terminal output. Console output during bootstrap and other interactive use is
+unchanged. Valid levels are ``info``, ``debug``, ``error``, and ``warning``.
 The default is ``debug``.
 
 When the cephadm orchestration module runs ``cephadm`` on cluster hosts, it
-uses the ``mgr/cephadm/cephadm_binary_logging_level`` configuration
-value:
+uses :confval:`mgr/cephadm/cephadm_binary_logging_level`. To log at ``info``
+level, run the following command:
 
 .. prompt:: bash #
 
   ceph config set mgr mgr/cephadm/cephadm_binary_logging_level info
 
-For manual invocations, pass ``--logging-level`` on the command line:
+When you run ``cephadm`` directly, the Manager setting does not apply. Pass
+``--logging-level`` on the command line instead, for example:
 
 .. prompt:: bash #
 
   cephadm --logging-level info check-host
 
-.. note:: The logging level applies only to persistent log destinations
-   (the log file and syslog). Console output during bootstrap and other
-   interactive use is unchanged. When you run ``cephadm`` directly, the
-   mgr configuration does not apply; use ``--logging-level`` as shown above.
-
-
 .. _cephadm-asyncssh-log-verbosity:
 
 Controlling asyncssh Log Verbosity
------------------------------------
+----------------------------------
 
 The cephadm orchestration module uses the ``asyncssh`` library to establish
 SSH connections to managed hosts. If the connection fails, the captured output
@@ -457,73 +515,90 @@ succeeds, the captured output is discarded.
 
 Two module options control how verbose that captured output is:
 
-:confval:`mgr/cephadm/asyncssh_log_level`
-  Controls the asyncssh library log level. Valid values are ``DEBUG``,
-  ``INFO`` (default), ``WARNING``, and ``ERROR``. Use ``WARNING`` or 
-  ``ERROR`` to reduce the captured output. Set to ``DEBUG`` cautiously 
-  only when actively diagnosing SSH connectivity failures.
+.. list-table::
+   :header-rows: 1
+   :widths: 30 20 15 35
 
-  .. prompt:: bash #
+   * - Option
+     - Values
+     - Default
+     - Effect
+   * - :confval:`mgr/cephadm/asyncssh_log_level`
+     - ``DEBUG``, ``INFO``, ``WARNING`` or ``ERROR``
+     - ``INFO``
+     - The asyncssh library log level. ``WARNING`` or ``ERROR`` reduce the
+       captured output. Set ``DEBUG`` cautiously, only while you diagnose SSH
+       connectivity failures.
+   * - :confval:`mgr/cephadm/asyncssh_debug_level`
+     - ``0`` to ``3``
+     - ``0``, which maps to asyncssh's minimum level (``1``)
+     - The asyncssh internal debug detail, produced only when
+       ``asyncssh_log_level`` is ``DEBUG``: ``1`` is minimal, ``2`` is full
+       debug, and ``3`` is full debug with packet dumps.
 
-     ceph config set mgr mgr/cephadm/asyncssh_log_level DEBUG
+.. warning:: Level ``3`` of ``asyncssh_debug_level`` might expose passwords
+   in clear text.
 
-:confval:`mgr/cephadm/asyncssh_debug_level`
-  Controls the asyncssh internal debug verbosity (``0``–``3``). The default
-  is ``0``, which maps to asyncssh's minimum level (``1``). Debug output is
-  produced only when ``asyncssh_log_level`` is ``DEBUG``. Values ``1``–``3``
-  produce increasing detail: ``1`` = minimal, ``2`` = full debug,
-  ``3`` = full debug with packet dumps (may expose passwords in clear text).
+To set the asyncssh library log level to ``DEBUG``, run the following
+command:
 
-  .. prompt:: bash #
+.. prompt:: bash #
 
-     ceph config set mgr mgr/cephadm/asyncssh_debug_level 2
+   ceph config set mgr mgr/cephadm/asyncssh_log_level DEBUG
+
+To set the asyncssh internal debug level to ``2``, run the following command:
+
+.. prompt:: bash #
+
+   ceph config set mgr mgr/cephadm/asyncssh_debug_level 2
 
 Both options are applied each time cephadm opens a new SSH connection to a
 host. A connection that is already open and healthy is reused, so a change
 takes effect on the next new connection and does not require restarting the
-mgr.
+Manager.
 
-To restore the defaults after debugging:
+To restore the defaults after debugging, run the following commands:
 
 .. prompt:: bash #
 
    ceph config rm mgr mgr/cephadm/asyncssh_log_level
    ceph config rm mgr mgr/cephadm/asyncssh_debug_level
 
-
 Data Location
 =============
 
-Cephadm stores daemon data and logs in different locations than
-clusters that are not deployed with cephadm:
+Cephadm stores daemon data and logs in the following locations:
 
-* ``/var/log/ceph/<cluster-fsid>`` contains all cluster logs. By
-  default, Ceph daemons log to journald (to stderr when the container
-  engine is Docker or a Podman version older than 2.1.0), so these logs
-  will not exist unless you have enabled logging to files as described
-  in :ref:`cephadm-logs`.
-* ``/var/lib/ceph/<cluster-fsid>`` contains all cluster daemon data
-  (besides logs).
-* ``/var/lib/ceph/<cluster-fsid>/<daemon-name>`` contains all data for
-  an individual daemon.
-* ``/var/lib/ceph/<cluster-fsid>/crash`` contains crash reports for
-  the cluster.
-* ``/var/lib/ceph/<cluster-fsid>/removed`` contains old daemon
-  data directories for stateful daemons (e.g., Monitor, Prometheus)
-  that have been removed by cephadm.
+.. list-table::
+   :header-rows: 1
+   :widths: 45 55
 
+   * - Path
+     - What it holds
+   * - ``/var/log/ceph/<cluster-fsid>``
+     - All cluster logs. The logs are there only when logging to files is
+       enabled (see :ref:`cephadm-logs`).
+   * - ``/var/lib/ceph/<cluster-fsid>``
+     - All cluster daemon data, except logs.
+   * - ``/var/lib/ceph/<cluster-fsid>/<daemon-name>``
+     - All data of one daemon.
+   * - ``/var/lib/ceph/<cluster-fsid>/crash``
+     - Crash reports for the cluster.
+   * - ``/var/lib/ceph/<cluster-fsid>/removed``
+     - Old daemon data directories of stateful daemons (for example,
+       Monitor and Prometheus) that cephadm removed.
 
 Disk Usage
 ----------
 
-Because a few Ceph daemons (notably, the Monitors and Prometheus) store a
-large amount of data in ``/var/lib/ceph`` , we recommend moving this
-directory to its own disk, partition, or logical volume so that it does not
-fill up the root file system.
-
+A few Ceph daemons, notably the Monitors and Prometheus, store a large amount
+of data in ``/var/lib/ceph``. Move this directory to its own device,
+partition, or logical volume, so that it does not fill up the root file
+system.
 
 Health Checks
 =============
+
 The cephadm module provides additional health checks to supplement the
 default health checks provided by the cluster. These additional health
 checks fall into two categories:
@@ -532,7 +607,6 @@ checks fall into two categories:
   executed when the cephadm module is active.
 - **cluster configuration**: These health checks are *optional*, and
   focus on the configuration of the hosts in the cluster.
-
 
 Cephadm Operation Checks
 ------------------------
@@ -554,18 +628,19 @@ Resume cephadm work by running the following command:
 
   ceph orch resume
 
+To pause cephadm, see :ref:`cephadm-pause`.
 
 .. _cephadm-stray-host:
 
 ``CEPHADM_STRAY_HOST``
 ~~~~~~~~~~~~~~~~~~~~~~
 
-This indicates that one or more hosts have Ceph daemons that are
-running, but are not registered as hosts managed by *cephadm*.  This
-means that those services cannot currently be managed by cephadm
-(e.g., restarted, upgraded, included in ``ceph orch ps``).
+This indicates that one or more hosts have Ceph daemons that are running,
+but are not registered as hosts managed by *cephadm*. This means that those
+services cannot currently be managed by cephadm (for example, restarted,
+upgraded, or included in ``ceph orch ps``).
 
-* You can manage the host(s) by running the following command:
+* To manage the hosts, run a command of the following form:
 
   .. prompt:: bash #
 
@@ -574,7 +649,7 @@ means that those services cannot currently be managed by cephadm
   .. note::
 
     You might need to configure SSH access to the remote host
-    before this will work.
+    before this works.
 
   See :ref:`cephadm-adding-hosts` for more information.
 
@@ -585,68 +660,59 @@ means that those services cannot currently be managed by cephadm
   services on that host are removed or migrated to a host that is
   managed by *cephadm*.
 
-* This warning can be disabled entirely by running the following
-  command:
+* To disable this warning entirely, set
+  :confval:`mgr/cephadm/warn_on_stray_hosts` to ``false`` by running the
+  following command:
 
   .. prompt:: bash #
 
     ceph config set mgr mgr/cephadm/warn_on_stray_hosts false
 
-
 ``CEPHADM_STRAY_DAEMON``
 ~~~~~~~~~~~~~~~~~~~~~~~~
 
-One or more Ceph daemons are running but are not managed by
-*cephadm*.  This may be because they were deployed using a different
-tool, or because they were started manually.  Those
-services cannot currently be managed by cephadm (e.g., restarted,
-upgraded, or included in ``ceph orch ps``).
+One or more Ceph daemons are running but are not managed by *cephadm*. This
+might be because they were deployed using a different tool, or because they
+were started manually. Those services cannot currently be managed by cephadm
+(for example, restarted, upgraded, or included in ``ceph orch ps``).
 
 * If the daemon is a stateful one (Monitor or OSD), it should be adopted
-  by cephadm; see :ref:`cephadm-adoption`.  For stateless daemons, it is
+  by cephadm; see :ref:`cephadm-adoption`. For stateless daemons, it is
   usually easiest to provision a new daemon with the ``ceph orch apply``
   command and then stop the unmanaged daemon.
 
-* If the stray daemon(s) are running on hosts not managed by cephadm, you can
-  manage the host(s) by running the following command:
+* If the stray daemons run on hosts that cephadm does not manage, add those
+  hosts as described under :ref:`cephadm-stray-host`.
 
-  .. prompt:: bash #
-
-    ceph orch host add <hostname>
-
-  .. note::
-
-    You might need to configure SSH access to the remote host
-    before this will work.
-
-  See :ref:`cephadm-adding-hosts` for more information.
-
-* See :ref:`cephadm-fqdn` for more information about host names and
-  domain names.
-
-* This warning can be disabled entirely by running the following command:
+* To disable this warning entirely, set
+  :confval:`mgr/cephadm/warn_on_stray_daemons` to ``false`` by running the
+  following command:
 
   .. prompt:: bash #
 
     ceph config set mgr mgr/cephadm/warn_on_stray_daemons false
 
-
 ``CEPHADM_HOST_CHECK_FAILED``
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 One or more hosts have failed the basic cephadm host check, which verifies
-that (1) the host is reachable and cephadm can be executed there, and (2)
-that the host satisfies basic prerequisites, like a working container
-runtime (Podman or Docker) and working time synchronization.
-If this test fails, cephadm will not be able to manage services on that host.
+that:
 
-You can manually run this check by running the following command:
+- the host is reachable and cephadm can be executed there
+- the host satisfies basic prerequisites, like a working container runtime
+  (Podman or Docker) and working time synchronization
+
+If this check fails, cephadm cannot manage services on that host.
+
+To see which part of the check fails, run the check by hand with a command of
+the following form:
 
 .. prompt:: bash #
 
   ceph cephadm check-host <hostname>
 
-You can remove a broken host from management by running the following command:
+To stop managing a host that cannot be fixed, remove it with a command of the
+following form:
 
 .. prompt:: bash #
 
@@ -669,17 +735,16 @@ to understand the state of the OS, disks, network interfaces etc. This informati
 then be analyzed for consistency across the hosts in the cluster to
 identify any configuration anomalies.
 
-
 Enabling Cluster Configuration Checks
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-These configuration checks are an **optional** feature, and are enabled
-by running the following command:
+These configuration checks are an **optional** feature. To enable them, set
+:confval:`mgr/cephadm/config_checks_enabled` by running the following
+command:
 
 .. prompt:: bash #
 
   ceph config set mgr mgr/cephadm/config_checks_enabled true
-
 
 States Returned by Cluster Configuration Checks
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -688,28 +753,27 @@ Configuration checks are run after each host scan. Their outcome is
 reported through the ``CEPHADM_CHECK_*`` health checks described below, which
 you can see with ``ceph health detail``.
 
-
 Managing Configuration Checks (Subcommands)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-The configuration checks themselves are managed through several cephadm subcommands.
-
-To determine whether the configuration checks are enabled, run the following command:
+To determine whether the configuration checks are enabled, run the following
+command:
 
 .. prompt:: bash #
 
   ceph cephadm config-check status
 
-This command returns the status of the configuration checker as either "Enabled" or "Disabled".
+This command returns the status of the configuration checker as either
+"Enabled" or "Disabled".
 
-
-To list all the configuration checks and their current states, run the following command:
+To list all the configuration checks and their current states, run the
+following command:
 
 .. prompt:: bash #
 
   ceph cephadm config-check ls
 
-.. code-block:: console
+.. code-block:: none
 
   NAME             HEALTHCHECK                      STATUS   DESCRIPTION
   kernel_security  CEPHADM_CHECK_KERNEL_LSM         enabled  checks SELINUX/Apparmor profiles are consistent across cluster hosts
@@ -721,7 +785,8 @@ To list all the configuration checks and their current states, run the following
   ceph_release     CEPHADM_CHECK_CEPH_RELEASE       enabled  check for Ceph version consistency - ceph daemons should be on the same release (unless upgrade is active)
   kernel_version   CEPHADM_CHECK_KERNEL_VERSION     enabled  checks that the MAJ.MIN of the kernel on Ceph hosts is consistent
 
-The name of each configuration check can be used to enable or disable a specific check by running a command of the following form:
+The name of each configuration check can be used to enable or disable a
+specific check. To do so, run a command of the following form:
 
 .. prompt:: bash #
 
@@ -733,6 +798,9 @@ For example:
 
   ceph cephadm config-check disable kernel_security
 
+Each of the following checks raises a health warning when it finds an
+anomaly. To clear a warning, correct the configuration that the check
+describes, or disable the check by its name as shown above.
 
 ``CEPHADM_CHECK_KERNEL_LSM``
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -742,7 +810,6 @@ Security Module (LSM) state. For example, if the majority of the hosts are
 running with SELinux in enforcing mode, any host not running in this mode is
 flagged as an anomaly and a health check warning is raised.
 
-
 ``CEPHADM_CHECK_SUBSCRIPTION``
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -751,50 +818,44 @@ performed only for hosts using RHEL and helps to confirm that all hosts are
 covered by an active subscription, which ensures that patches and updates are
 available.
 
-
 ``CEPHADM_CHECK_PUBLIC_MEMBERSHIP``
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-All members of the cluster should have a network interface configured on at least one of the
-public network subnets. Hosts that are not on the public network will rely on
-routing, which may affect performance.
-
+All members of the cluster should have a network interface configured on at
+least one of the public network subnets. Hosts that are not on the public
+network rely on routing, which might affect performance.
 
 ``CEPHADM_CHECK_MTU``
 ~~~~~~~~~~~~~~~~~~~~~
 
-The MTU of the network interfaces on OSD hosts can be a key factor in consistent performance. This
-check examines hosts that are running OSD services to ensure that the MTU is
-configured consistently within the cluster. This is determined by determining
-the MTU setting that the majority of hosts is using. Any anomalies result in a
-health check warning.
-
+The MTU of the network interfaces on OSD hosts can be a key factor in
+consistent performance. This check examines hosts that are running OSD
+services to ensure that the MTU is configured consistently within the
+cluster. This is determined by determining the MTU setting that the majority
+of hosts is using. Any anomalies result in a health check warning.
 
 ``CEPHADM_CHECK_LINKSPEED``
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-This check is similar to the MTU check. Link speed consistency is a factor in
-consistent cluster performance, as is the MTU of the OSD node network interfaces.
-This check determines the link speed shared by the majority of OSD hosts, and a
-health check warning is raised for any hosts that are set at a lower link speed rate.
-
+Link speed consistency is a factor in consistent cluster performance. This
+check determines the link speed shared by the majority of OSD hosts, and a
+health check warning is raised for any hosts that are set at a lower link
+speed rate.
 
 ``CEPHADM_CHECK_NETWORK_MISSING``
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-The :confval:`public_network` and :confval:`cluster_network` settings support subnet definitions
-for IPv4 and IPv6. If these settings are not found on any host in the cluster,
-a health check warning is raised.
-
+The :confval:`public_network` and :confval:`cluster_network` settings support
+subnet definitions for IPv4 and IPv6. If these settings are not found on any
+host in the cluster, a health check warning is raised.
 
 ``CEPHADM_CHECK_CEPH_RELEASE``
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Under normal operations, the Ceph cluster runs daemons that are of the same Ceph
-release (for example, Tentacle).  This check determines the active release for each daemon, and
-reports any anomalies as a health check warning. *This check is bypassed if an upgrade
-is in process.*
-
+Under normal operations, the Ceph cluster runs daemons that are of the same
+Ceph release (for example, Tentacle). This check determines the active
+release for each daemon, and reports any anomalies as a health check warning.
+*This check is bypassed if an upgrade is in process.*
 
 ``CEPHADM_CHECK_KERNEL_VERSION``
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -803,19 +864,18 @@ The OS kernel version (maj.min) is checked for consistency across hosts.
 The kernel version of the majority of the hosts is used as the basis for
 identifying anomalies.
 
-
 .. _client_keyrings_and_configs:
 
 Management of Client Keyrings and Configs
 =========================================
 
 Cephadm can distribute copies of the ``ceph.conf`` file and client keyring
-files to hosts. In addition to the default location ``/etc/ceph``, cephadm also
-stores config and keyring files in the ``/var/lib/ceph/<fsid>/config``
-directory. It is usually
-a good idea to store a copy of the config and ``client.admin`` keyring on any host
-used to administer the cluster via the CLI. By default, cephadm does this for any
-nodes that have the ``_admin`` label (which normally includes the bootstrap host).
+files to hosts. In addition to the default location ``/etc/ceph``, cephadm
+also stores config and keyring files in the ``/var/lib/ceph/<fsid>/config``
+directory. It is usually a good idea to store a copy of the config and
+``client.admin`` keyring on any host used to administer the cluster through
+the CLI. By default, cephadm does this for any hosts that have the ``_admin``
+label (which normally includes the bootstrap host).
 
 .. note:: Clients such as the ``ceph`` command still read the files in
    ``/etc/ceph``. Ceph daemons that cephadm deploys do not: each daemon's
@@ -825,37 +885,18 @@ nodes that have the ``_admin`` label (which normally includes the bootstrap host
    used by cephadm only. Having this config directory under the fsid helps
    cephadm to load the configuration associated with the cluster.
 
-
-When a client keyring is placed under management, cephadm will:
-
-  - build a list of target hosts based on the specified placement spec (see
-    :ref:`orchestrator-cli-placement-spec`)
-  - store a copy of the ``/etc/ceph/ceph.conf`` file on the specified host(s)
-  - store a copy of the ``ceph.conf`` file at ``/var/lib/ceph/<fsid>/config/ceph.conf``
-    on the specified host(s)
-  - store a copy of the keyring file at ``/etc/ceph/ceph.<entity>.keyring``
-    on the specified host(s)
-  - store a copy of the keyring file at
-    ``/var/lib/ceph/<fsid>/config/ceph.<entity>.keyring`` on the specified
-    host(s)
-  - update the ``ceph.conf`` file as needed (e.g., due to a change in the cluster Monitors)
-  - update the keyring file if the entity's key is changed (e.g., via ``ceph
-    auth ...`` commands)
-  - ensure that the keyring file has the specified ownership and specified mode
-  - remove the keyring file when client keyring management is disabled
-  - remove the keyring file from old hosts if the keyring placement spec is
-    updated (as needed)
-
-
 Listing Client Keyrings
 -----------------------
 
-To see the list of client keyrings that are currently under management, run the following command:
+To see the list of client keyrings that are currently under management, run
+the following command:
 
 .. prompt:: bash #
 
   ceph orch client-keyring ls
 
+The output has the columns ``ENTITY``, ``PLACEMENT``, ``MODE``, ``OWNER``,
+``PATH`` and ``INCLUDE_CEPH_CONF``.
 
 Enabling Management of a Keyring File
 -------------------------------------
@@ -866,12 +907,32 @@ To enable management of a keyring file, run a command of the following form:
 
   ceph orch client-keyring set <entity> <placement> [--mode=<mode>] [--owner=<uid>:<gid>] [--no-ceph-conf]
 
-- The keyring is written to ``/etc/ceph/ceph.<entity>.keyring`` (for example,
-  ``/etc/ceph/ceph.client.rbd.keyring``), which is where Ceph looks by default.
-  The path cannot be changed. An existing file at that path is replaced.
-- The entity name must start with ``client.``.
-- A placement of ``*`` (all hosts) is common.
-- The mode defaults to ``0600`` and ownership to ``0:0`` (user root, group root).
+.. list-table::
+   :header-rows: 1
+   :widths: 25 30 45
+
+   * - Argument
+     - Default
+     - Notes
+   * - ``<entity>``
+     - None
+     - Must start with ``client.``.
+   * - ``<placement>``
+     - None
+     - A placement of ``*`` (all hosts) is common.
+   * - ``--mode``
+     - ``0600``
+     - An octal mode, for example ``640``.
+   * - ``--owner <uid>:<gid>``
+     - ``0:0`` (user root, group root)
+     - A numeric user ID and group ID, for example ``107:107``.
+   * - ``--no-ceph-conf``
+     - Off, so cephadm also manages ``/etc/ceph/ceph.conf`` on those hosts
+     - Pass it to stop cephadm from managing ``ceph.conf`` there.
+
+The keyring is written to ``/etc/ceph/ceph.<entity>.keyring`` (for example,
+``/etc/ceph/ceph.client.rbd.keyring``), which is where Ceph looks by default.
+The path cannot be changed. An existing file at that path is replaced.
 
 For example, to create a ``client.rbd`` key and deploy it to hosts with the
 ``rbd-client`` label and make it group readable by uid/gid 107 (qemu), run the
@@ -879,51 +940,77 @@ following commands:
 
 .. prompt:: bash #
 
-  ceph auth get-or-create-key client.rbd mon 'profile rbd' mgr 'profile rbd' osd 'profile rbd pool=my_rbd_pool'
+  ceph auth get-or-create-key client.rbd mon 'profile rbd' mgr 'profile rbd' osd 'profile rbd pool=pool1701'
   ceph orch client-keyring set client.rbd label:rbd-client --owner 107:107 --mode 640
 
-The resulting keyring file is:
+The ``ceph orch client-keyring set`` command prints nothing on success. The
+resulting keyring file is:
 
-.. code-block:: console
+.. code-block:: none
 
   -rw-r-----. 1 qemu qemu 156 Apr 21 08:47 /etc/ceph/ceph.client.rbd.keyring
 
-By default, cephadm will also manage ``/etc/ceph/ceph.conf`` on hosts where it writes the keyrings.
-This feature can be suppressed by passing ``--no-ceph-conf`` when setting the keyring.
+To stop cephadm from managing ``/etc/ceph/ceph.conf`` on the hosts where it
+writes a keyring, pass ``--no-ceph-conf``, for example:
 
 .. prompt:: bash #
 
-  ceph orch client-keyring set client.foo label:foo 0:0 --no-ceph-conf
+  ceph orch client-keyring set client.user1701 label:label1701 0:0 --no-ceph-conf
 
+When a client keyring is under management, cephadm writes these files to each
+host in the placement:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 35 65
+
+   * - File
+     - Paths
+   * - ``ceph.conf`` (unless ``--no-ceph-conf`` was passed)
+     - ``/etc/ceph/ceph.conf`` and ``/var/lib/ceph/<fsid>/config/ceph.conf``
+   * - The keyring
+     - ``/etc/ceph/ceph.<entity>.keyring`` and
+       ``/var/lib/ceph/<fsid>/config/ceph.<entity>.keyring``
+
+Cephadm also:
+
+- builds the list of target hosts from the placement (see
+  :ref:`orchestrator-cli-placement-spec`)
+- updates the ``ceph.conf`` file as needed, for example when the cluster
+  Monitors change
+- updates the keyring file when the entity's key changes, for example through
+  ``ceph auth ...`` commands
+- ensures that the keyring file has the specified ownership and mode
+- removes the keyring file when client keyring management is disabled
+- removes the keyring file from old hosts when the keyring placement changes
 
 Disabling Management of a Keyring File
 --------------------------------------
 
-To disable management of a keyring file, run a command of the following form:
+To disable management of a keyring file, run a command of the following form.
+
+.. warning:: This deletes any keyring files for this entity that cephadm
+   previously wrote to cluster hosts.
 
 .. prompt:: bash #
 
   ceph orch client-keyring rm <entity>
 
-.. note::
-
-  This deletes any keyring files for this entity that were previously written
-  to cluster nodes.
-
+The command prints nothing on success.
 
 .. _etc_ceph_conf_distribution:
 
 Management of ``/etc/ceph/ceph.conf``
 =====================================
 
-Distributing ``ceph.conf`` to Hosts that Have no Keyrings
+Distributing ``ceph.conf`` to Hosts That Have No Keyrings
 ---------------------------------------------------------
 
-It might be useful to distribute ``ceph.conf`` files to hosts without an
-associated client keyring file.  By default, cephadm deploys only a
-``ceph.conf`` file to hosts where a client keyring is also distributed (see
-:ref:`client_keyrings_and_configs` above).  To write config files to hosts
-without client keyrings, run the following command:
+By default, cephadm deploys a ``ceph.conf`` file only to hosts where a client
+keyring is also distributed (see :ref:`client_keyrings_and_configs`). To
+write config files to hosts without client keyrings, set
+:confval:`mgr/cephadm/manage_etc_ceph_ceph_conf` by running the following
+command:
 
 .. prompt:: bash #
 
@@ -931,12 +1018,13 @@ without client keyrings, run the following command:
 
 .. _ceph_conf_distribution_label:
 
-Using Placement Specs to Specify which Hosts Get ``ceph.conf``
+Using Placement Specs to Specify Which Hosts Get ``ceph.conf``
 --------------------------------------------------------------
 
-By default, the configs are written to all hosts (i.e., those listed by ``ceph
-orch host ls``).  To specify which hosts get a ``ceph.conf``, run a command of
-the following form:
+By default, the configs are written to all hosts (those that
+``ceph orch host ls`` lists). To specify which hosts get a ``ceph.conf``, set
+:confval:`mgr/cephadm/manage_etc_ceph_ceph_conf_hosts` with a command of the
+following form:
 
 .. prompt:: bash #
 
@@ -949,42 +1037,37 @@ the following command:
 
   ceph config set mgr mgr/cephadm/manage_etc_ceph_ceph_conf_hosts label:bare_config
 
-See :ref:`orchestrator-cli-placement-spec` for more information about placement specs.
+See :ref:`orchestrator-cli-placement-spec` for more information about
+placement specs.
 
+.. _cephadm-limiting-passwordless-sudo:
 
 Limiting Passwordless Sudo Access
 =================================
 
-By default, the cephadm install guide recommends enabling passwordless
-``sudo`` for the cephadm user. This option is the most flexible and
-future-proof but may not be preferred in all environments. An administrator can
-restrict ``sudo`` to only running an exact list of commands without password
-access.  Note that this list may change between Ceph versions and
-administrators choosing this option should read the release notes and review
-this list in the destination version of the Ceph documentation. If the list
-differs one must extend the list of passwordless ``sudo`` commands prior to
-upgrade.
+By default, the cephadm install guide (see
+:ref:`cephadm_deploying_new_cluster`) recommends enabling passwordless
+``sudo`` for the cephadm user. An administrator can instead restrict ``sudo``
+to only running an exact list of commands without password access.
 
-Commands requiring passwordless sudo support:
+.. warning:: This list might change between Ceph releases. Before an
+   upgrade, read the release notes and review this list in the documentation
+   of the target release. If the list differs, extend the list of
+   passwordless ``sudo`` commands before you upgrade.
 
-  - ``chmod``
-  - ``chown``
-  - ``ls``
-  - ``mkdir``
-  - ``mv``
-  - ``rm``
-  - ``sysctl``
-  - ``touch``
-  - ``true``
-  - ``which`` (see note)
-  - ``/usr/bin/cephadm`` or python executable (see note)
+Commands requiring passwordless ``sudo`` support:
 
-.. note:: Typically cephadm will execute ``which`` to determine which ``python3``
-   command is available and then use the command returned by ``which`` in
-   subsequent commands.
-   Before configuring ``sudo`` run ``which python3`` to determine what
-   python command to add to the ``sudo`` configuration.
-   In some rare configurations ``/usr/bin/cephadm`` will be used instead.
+- ``chmod``
+- ``chown``
+- ``ls``
+- ``mkdir``
+- ``mv``
+- ``rm``
+- ``sysctl``
+- ``touch``
+- ``true``
+- ``which``
+- ``/usr/bin/cephadm`` or python executable
 
 .. note:: This list is correct for Umbrella and earlier releases. In later
    releases, the Manager no longer runs ``which``, ``python3``, ``rm``,
@@ -995,114 +1078,318 @@ Commands requiring passwordless sudo support:
    To restrict ``sudo`` in those releases, use sudo hardening instead (see
    :ref:`cephadm-sudo-hardening`).
 
+#. Find the ``python3`` command to add to the ``sudo`` configuration. Run
+   the following command, and note the path that it prints:
 
-Configuring the ``sudoers`` file can be performed using a tool like ``visudo``
-and adding or replacing a user configuration line such as the following:
+   .. prompt:: bash #
 
-.. code-block:: none
+      which python3
 
-  # assuming the cephadm user is named "ceph"
-  ceph ALL=(ALL) NOPASSWD:/usr/bin/chmod,/usr/bin/chown,/usr/bin/ls,/usr/bin/mkdir,/usr/bin/mv,/usr/bin/rm,/usr/sbin/sysctl,/usr/bin/touch,/usr/bin/true,/usr/bin/which,/usr/bin/cephadm,/usr/bin/python3
+   Typically, cephadm runs ``which`` to determine which ``python3`` command
+   is available, and then uses the path that ``which`` returns in later
+   commands. In some rare configurations, cephadm uses ``/usr/bin/cephadm``
+   instead.
 
+#. Configure the ``sudoers`` file with a tool such as ``visudo``, and add or
+   replace the cephadm user's configuration line, as in the following
+   example:
 
-Purging a cluster
-=================
+   .. code-block:: none
 
-.. danger:: THIS OPERATION WILL DESTROY ALL DATA STORED IN THIS CLUSTER!
+     # assuming the cephadm user is named "ceph"
+     ceph ALL=(ALL) NOPASSWD:/usr/bin/chmod,/usr/bin/chown,/usr/bin/ls,/usr/bin/mkdir,/usr/bin/mv,/usr/bin/rm,/usr/sbin/sysctl,/usr/bin/touch,/usr/bin/true,/usr/bin/which,/usr/bin/cephadm,/usr/bin/python3
 
-In order to destroy a cluster and delete all data stored in this cluster, disable
-cephadm to stop all orchestration operations (so we avoid deploying new daemons):
+For other ways to run cephadm without root, see :ref:`cephadm-ssh-user` and
+:ref:`cephadm-sudo-hardening`.
 
-.. prompt:: bash #
-
-  ceph mgr module disable cephadm
-
-Then verify the FSID of the cluster:
-
-.. prompt:: bash #
-
-  ceph fsid
-
-Purge Ceph daemons from all hosts in the cluster by running the following
-command on each host:
-
-.. prompt:: bash #
-
-  cephadm rm-cluster --force --zap-osds --fsid <fsid>
-
+.. _cephadm-replacing-a-device:
 
 Replacing a Device
 ==================
 
-The ``ceph orch device replace`` command automates the process of replacing the
-underlying device of an OSD. It performs all the necessary operations, which
-would otherwise need manual intervention at several stages.
+The ``ceph orch device replace`` command automates the process of replacing
+the underlying device of an OSD.
 
-.. note:: This supports only LVM-based deployed OSD(s).
+.. note:: The command supports only OSDs deployed on LVM.
+
+#. Replace the device by running a command of the following form:
+
+   .. warning:: The command destroys the OSDs on the device and zaps the
+      device. Cephadm runs ``ceph-volume`` to zap and destroy all related
+      devices, and marks the corresponding OSDs ``destroyed`` so that their
+      IDs are preserved.
+
+   .. prompt:: bash #
+
+      ceph orch device replace <host> <device-path>
+
+   On success, the command prints a ``Scheduled to destroy osds:`` line, as
+   in the next step.
+
+#. If the device being replaced is shared by multiple OSDs (for example, a
+   DB or WAL device shared by multiple OSDs), the command refuses and names
+   the OSDs that it would destroy. For example,
+   ``ceph orch device replace osd-1 /dev/vdd`` reports:
+
+   .. code-block:: none
+
+      Error EINVAL: /dev/vdd is a shared device.
+      Replacing /dev/vdd implies destroying OSD(s): ['0', '1'].
+      Please, *be very careful*, this can be a very dangerous operation.
+      If you know what you are doing, pass --yes-i-really-mean-it
+
+   If you know what you are doing, run the command again with
+   ``--yes-i-really-mean-it``:
+
+   .. warning:: Replacing a shared device, such as a DB or WAL device,
+      destroys every OSD that uses it.
+
+   .. prompt:: bash #
+
+      ceph orch device replace osd-1 /dev/vdd --yes-i-really-mean-it
+
+   .. code-block:: none
+
+      Scheduled to destroy osds: ['0', '1'] and mark /dev/vdd as being replaced.
+
+#. Check that the OSDs are marked ``destroyed``:
+
+   .. prompt:: bash #
+
+      ceph osd tree
+
+   .. code-block:: none
+
+      ID  CLASS  WEIGHT   TYPE NAME         STATUS     REWEIGHT  PRI-AFF
+      -1         0.97659  root default
+      -3         0.97659      host osd-1
+       0    hdd  0.29300          osd.0     destroyed   1.00000  1.00000
+       1    hdd  0.29300          osd.1     destroyed   1.00000  1.00000
+       2    hdd  0.19530          osd.2            up   1.00000  1.00000
+       3    hdd  0.19530          osd.3            up   1.00000  1.00000
+
+#. Check that the device is marked as being replaced:
+
+   .. prompt:: bash #
+
+      ceph orch device ls
+
+   .. code-block:: none
+
+      HOST     PATH      TYPE  DEVICE ID   SIZE  AVAILABLE  REFRESHED  REJECT REASONS
+      osd-1  /dev/vdb  hdd               200G  Yes        13s ago
+      osd-1  /dev/vdc  hdd               200G  Yes        13s ago
+      osd-1  /dev/vdd  hdd               200G  No         13s ago    Is being replaced
+      osd-1  /dev/vde  hdd               200G  No         13s ago    Has a FileSystem, Insufficient space (<10 extents) on vgs, LVM detected
+      osd-1  /dev/vdf  hdd               200G  No         13s ago    Has a FileSystem, Insufficient space (<10 extents) on vgs, LVM detected
+
+   The device shows ``Is being replaced``, which prevents cephadm from
+   redeploying the OSDs too soon.
+
+To clear the 'device replace header' on a device, run a command of the
+following form:
 
 .. prompt:: bash #
 
-  ceph orch device replace <host> <device-path>
-
-If the device being replaced is shared by multiple OSDs (e.g., DB/WAL
-device shared by multiple OSDs), the orchestrator will warn you:
-
-.. prompt:: bash # auto
-
-  # ceph orch device replace osd-1 /dev/vdd
-  Error EINVAL: /dev/vdd is a shared device.
-  Replacing /dev/vdd implies destroying OSD(s): ['0', '1'].
-  Please, *be very careful*, this can be a very dangerous operation.
-  If you know what you are doing, pass --yes-i-really-mean-it
-
-If you know what you are doing, you can go ahead and pass ``--yes-i-really-mean-it``:
-
-.. prompt:: bash # auto
-
-  # ceph orch device replace osd-1 /dev/vdd --yes-i-really-mean-it
-  Scheduled to destroy osds: ['0', '1'] and mark /dev/vdd as being replaced.
-
-``cephadm`` will execute ``ceph-volume`` to zap and destroy all related devices
-and mark the corresponding OSD as ``destroyed`` so the different OSD(s) ID(s)
-will be preserved:
-
-.. prompt:: bash # auto
-
-  # ceph osd tree
-  ID  CLASS  WEIGHT   TYPE NAME         STATUS     REWEIGHT  PRI-AFF
-  -1         0.97659  root default
-  -3         0.97659      host osd-1
-   0    hdd  0.29300          osd.0     destroyed   1.00000  1.00000
-   1    hdd  0.29300          osd.1     destroyed   1.00000  1.00000
-   2    hdd  0.19530          osd.2            up   1.00000  1.00000
-   3    hdd  0.19530          osd.3            up   1.00000  1.00000
-
-The device being replaced is finally seen as ``being replaced``
-preventing ``cephadm`` from redeploying the OSDs too fast:
-
-.. prompt:: bash # auto
-
-  # ceph orch device ls
-  HOST     PATH      TYPE  DEVICE ID   SIZE  AVAILABLE  REFRESHED  REJECT REASONS
-  osd-1  /dev/vdb  hdd               200G  Yes        13s ago
-  osd-1  /dev/vdc  hdd               200G  Yes        13s ago
-  osd-1  /dev/vdd  hdd               200G  No         13s ago    Is being replaced
-  osd-1  /dev/vde  hdd               200G  No         13s ago    Has a FileSystem, Insufficient space (<10 extents) on vgs, LVM detected
-  osd-1  /dev/vdf  hdd               200G  No         13s ago    Has a FileSystem, Insufficient space (<10 extents) on vgs, LVM detected
-
-If for any reason you need to clear the 'device replace header' on a device,
-run a command of the following form:
-
-.. prompt:: bash # auto
-
-  # ceph orch device replace <host> <device> --clear
+  ceph orch device replace <host> <device> --clear
 
 For example:
 
-.. prompt:: bash # auto
+.. prompt:: bash #
 
-  # ceph orch device replace osd-1 /dev/vdd --clear
+  ceph orch device replace osd-1 /dev/vdd --clear
+
+.. code-block:: none
+
   Replacement header cleared on /dev/vdd
 
-Cephadm will then redeploy the OSD service spec within a few minutes
-(unless the service is set to ``unmanaged``).
+Cephadm then redeploys the OSD service spec within a few minutes (unless the
+service is set to ``unmanaged``).
+
+To replace an OSD with ``ceph orch osd rm --replace`` instead, see
+:ref:`cephadm-replacing-an-osd`.
+
+Purging a Cluster
+=================
+
+.. danger:: This operation destroys all data stored in the cluster.
+
+.. note:: If ``cephadm bootstrap`` fails, cephadm deletes the files of the
+   new cluster itself, unless ``--no-cleanup-on-failure`` was passed. With
+   that flag, cephadm keeps the files and prints a ``cephadm rm-cluster``
+   command that removes them, with the fsid of the cluster filled in. Run
+   that command. To remove an earlier broken installation, use the last step
+   below.
+
+#. Disable cephadm, so that it stops all orchestration operations and
+   deploys no new daemons:
+
+   .. prompt:: bash #
+
+      ceph mgr module disable cephadm
+
+#. Verify the fsid of the cluster:
+
+   .. prompt:: bash #
+
+      ceph fsid
+
+   The command prints the fsid.
+
+#. Purge the Ceph daemons from all hosts in the cluster by running the
+   following command on each host:
+
+   .. prompt:: bash #
+
+      cephadm rm-cluster --force --zap-osds --fsid <fsid>
+
+   The command logs ``Deleting cluster with fsid: <fsid>``. Afterwards,
+   ``/var/lib/ceph/<fsid>`` and ``/var/log/ceph/<fsid>`` no longer exist on
+   that host.
+
+Verification
+============
+
+- Check the daemons that you started, restarted or redeployed:
+
+  .. prompt:: bash #
+
+     ceph orch ps
+
+  The ``STATUS`` of each of those daemons starts with ``running``.
+
+- After you resume cephadm or start the cluster, check that cephadm is not
+  paused:
+
+  .. prompt:: bash #
+
+     ceph orch status
+
+  The output shows ``Paused: No``.
+
+- After you start the cluster, check its state:
+
+  .. prompt:: bash #
+
+     cephadm cluster-status --fsid <fsid>
+
+  The output shows ``Cluster state: RUNNING (no shutdown state file found)``.
+
+- Check the client keyrings under management:
+
+  .. prompt:: bash #
+
+     ceph orch client-keyring ls
+
+  The entity that you set is listed with its placement, mode and owner.
+
+- Check the health checks:
+
+  .. prompt:: bash #
+
+     ceph health detail
+
+  The output no longer lists a ``CEPHADM_`` code that you resolved.
+
+Troubleshooting
+===============
+
+- **"A shutdown state file already exists." from "cephadm
+  cluster-shutdown".** A state file from an earlier shutdown exists, and
+  cephadm exits without changes. If the cluster was shut down, run
+  ``cephadm cluster-start``. If you believe that the cluster is running and
+  that the state file is left over from an earlier operation that did not
+  finish, rename or remove the state file and retry:
+
+  .. prompt:: bash #
+
+     mv /var/lib/ceph/<fsid>/cluster-shutdown-state.json /var/lib/ceph/<fsid>/cluster-shutdown-state.json.bak
+
+- **"Admin keyring not found." from "cephadm cluster-shutdown" or "cephadm
+  cluster-status".** This host has no admin keyring in either of the two
+  paths that `Prerequisites`_ names. Run the command on the admin host.
+- **"This will shut down the entire cluster! Pass --yes-i-really-mean-it to
+  proceed." from "cephadm cluster-shutdown".** The confirmation flag is
+  missing. Add ``--yes-i-really-mean-it``, or use ``--dry-run`` to preview.
+- **"Cluster health check failed:" followed by "Cluster is not healthy:
+  <status>" or "Not all PGs are active+clean: <n>/<m>", from "cephadm
+  cluster-shutdown".** The cluster is not ``HEALTH_OK``, or not all placement
+  groups are ``active+clean``. Fix the health of the cluster first. Use
+  ``--force`` only in the cases that the danger notice in
+  `Shutting Down the Cluster`_ describes.
+- **"No shutdown state file found - nothing to start." from "cephadm
+  cluster-start".** No shutdown is recorded for this fsid on this host. Run
+  ``cephadm cluster-status --fsid <fsid>`` to see the state of the cluster.
+- **"Failed to start hosts:" from "cephadm cluster-start".** Some hosts
+  failed to start. Check:
+
+  - SSH connectivity from the admin host to the failed hosts
+  - that the ``ceph-<fsid>.target`` systemd unit exists on those hosts
+  - system logs on the failed hosts (``journalctl -u ceph-<fsid>.target``)
+
+- **"Cluster is not responding. Cannot proceed with startup." from "cephadm
+  cluster-start".** ``ceph status`` did not answer before the timeout. Check
+  the hosts as in the previous entry, and check that the admin keyring is
+  present on the admin host.
+- **"PGs did not become clean within timeout." from "cephadm
+  cluster-start".** After startup, the placement groups did not become
+  ``active+clean``. Cephadm continues and removes the flags anyway. Check:
+
+  - that all OSDs have started (``ceph osd tree``)
+  - OSD logs for errors (``journalctl -u ceph-<fsid>@osd.*``)
+  - that the ``noout`` flag has been cleared (``ceph osd dump | grep flags``)
+
+- **"Stopping entire <service-name> service is prohibited." from "ceph orch
+  stop".** Cephadm refuses to stop the whole ``mgr``, ``mon`` or ``osd``
+  service. Stop single daemons with ``ceph orch daemon stop`` instead.
+- **"Invalid service name "<name>". View currently running services using
+  "ceph orch ls"" from "ceph orch stop", "start" or "restart".** No service
+  has that name. Use a name that ``ceph orch ls`` shows.
+- **"Unable to <action> daemon <name>: <reason>" followed by "Note: Warnings
+  can be bypassed with the --force flag", from "ceph orch daemon stop" or
+  "ceph orch daemon restart".** The daemon type's ok-to-stop check failed for
+  the reason given. Resolve that reason, or pass ``--force`` only if you
+  accept the risk.
+- **"Unable to schedule redeploy for <name>: No standby MGRs" from "ceph orch
+  daemon restart" or "ceph orch daemon redeploy".** You tried to restart or
+  redeploy the active Manager, and no standby Manager is running. Deploy a
+  standby Manager first.
+- **Debug messages keep appearing in the cephadm log channel after
+  debugging.** ``mgr/cephadm/log_to_cluster_level`` is still ``debug``.
+  Restore the default (``info``) with
+  ``ceph config rm mgr mgr/cephadm/log_to_cluster_level``.
+- **"entity must start with client." from "ceph orch client-keyring
+  set".** The entity name has no ``client.`` prefix. Give the full name, for
+  example ``client.user1701``.
+- **"owner must look like "<uid>:<gid>", e.g., "0:0"" from "ceph orch
+  client-keyring set".** The owner is not two numbers separated by a colon.
+  Give a numeric user ID and group ID, for example ``107:107``.
+- **"<device> doesn't appear to be used for an OSD, not a valid device in
+  <host>." from "ceph orch device replace".** The path is not an LVM device
+  of an OSD on that host. Check the path with ``ceph orch device ls``.
+- **"Destroying OSD(s) [...] would cause some PGs to be
+  undersized/degraded." then "Refusing to proceed." from "ceph orch device
+  replace".** ``ceph osd safe-to-destroy`` does not yet report those OSDs as
+  safe to destroy. If the OSDs are still ``in``, mark them out with
+  ``ceph osd out <osd-id>``. Let recovery finish, then run the command
+  again.
+- **"must pass --force to proceed: this command may destroy precious data!"
+  from "cephadm rm-cluster".** Add ``--force``, as in the last step of
+  `Purging a Cluster`_.
+
+Next Steps
+==========
+
+- Upgrade the cluster with cephadm. See :doc:`/cephadm/upgrade`.
+- Add, remove or label hosts. See :ref:`orchestrator-cli-host-management`.
+- Diagnose other cephadm problems. See
+  :doc:`Troubleshooting cephadm <troubleshooting>`.
+
+Additional Resources
+====================
+
+- :ref:`cephadm-config-options`
+- :doc:`/man/8/cephadm`
+- :ref:`orchestrator-cli-service-spec`
+- :ref:`health-checks`
+- :ref:`cephadm-client-setup`
