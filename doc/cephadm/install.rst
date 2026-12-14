@@ -38,12 +38,12 @@ You also need root access on every host: run ``cephadm`` as ``root``.
 
 If the bootstrap host has no container engine, LVM2, or time
 synchronization, ``cephadm bootstrap`` tries to install Podman, LVM2, or
-chrony with the package manager of the distribution, and stops with an error
-where it cannot. On Ubuntu, it first adds a third-party repository for Podman
-(see `Troubleshooting`_), and installs ``docker.io`` if Podman fails to
-install. Pass ``--skip-prepare-host`` to keep it from checking the host and
-from installing anything. Hosts that you add later are checked, not
-prepared. Any modern Linux distribution should be sufficient. For the
+chrony (respectively) with the package manager of the distribution, and
+stops with an error where it cannot. On Ubuntu, it first adds a third-party
+repository for Podman (see `Troubleshooting`_), and installs ``docker.io`` if
+Podman fails to install. Pass ``--skip-prepare-host`` to keep it from checking
+the host and from installing anything. Hosts that you add later are checked,
+not prepared. Any modern Linux distribution should be sufficient. For the
 distributions on which Ceph is tested as a container host, see
 :ref:`start-platforms`.
 
