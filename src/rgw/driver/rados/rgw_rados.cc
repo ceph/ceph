@@ -337,6 +337,32 @@ void RGWObjectCtx::invalidate(const rgw_obj& obj) {
   }
 }
 
+// a null version is read under instance "null" but written under "", and
+// both name the same head object. without the state that was read, the write
+// would re-read the head and check its current tag. copy it (assign the whole
+// RGWObjState, the copy constructor drops attrs), so an overwrite or removal
+// of the null version since the read cancels the write. the write is atomic
+// if either key was marked so, and keeps its own compressed hint, as
+// invalidate() does. if nothing was read under 'from', 'to' is left alone and
+// the write reads the head itself
+void RGWObjectCtx::copy_state(const rgw_obj& from, const rgw_obj& to)
+{
+  std::unique_lock wl{lock};
+  assert(!from.empty() && !to.empty());
+  auto src = objs_state.find(from);
+  if (src == objs_state.end() || !src->second.state.has_attrs) {
+    return;
+  }
+  auto& dst = objs_state[to];
+  const bool is_atomic = dst.state.is_atomic || src->second.state.is_atomic;
+  const bool compressed = dst.state.compressed;
+  dst.state = src->second.state;
+  dst.state.obj = to;
+  dst.state.is_atomic = is_atomic;
+  dst.state.compressed = compressed;
+  dst.manifest = src->second.manifest;
+}
+
 class RGWMetaNotifierManager : public RGWCoroutinesManager {
   RGWRados* store;
   RGWHTTPManager http_manager;
@@ -5899,16 +5925,7 @@ int RGWRados::transition_obj(RGWObjectCtx& obj_ctx,
   if (obj.key.instance == "null") {
     const rgw_obj null_obj = obj;
     obj.key.instance.clear();
-    // "null" and "" name the same head object, but obj_ctx caches state per
-    // key. without the state that was read, the write would re-read the head
-    // and check its current tag. copy it (assign the whole RGWObjState, the
-    // copy constructor drops attrs), so an overwrite or removal of the null
-    // version since the read cancels the transition
-    RGWObjStateManifest* read_sm = obj_ctx.get_state(null_obj);
-    RGWObjStateManifest* write_sm = obj_ctx.get_state(obj);
-    write_sm->state = read_sm->state;
-    write_sm->state.obj = obj;
-    write_sm->manifest = read_sm->manifest;
+    obj_ctx.copy_state(null_obj, obj);
   }
   attrs.erase(RGW_ATTR_ID_TAG);
   attrs.erase(RGW_ATTR_TAIL_TAG);
@@ -6137,6 +6154,10 @@ int RGWRados::restore_obj_from_cloud(RGWLCCloudTierCtx& tier_ctx,
     ldpp_dout(dpp, 0) << "Restoring object(" << dest_obj << ") , read_op failed ret=" << ret << dendl;
     return ret;
   }
+  if (dest_obj.key.instance == "null") {
+    // the processor writes under dest_obj_bi; guard it with this read
+    obj_ctx.copy_state(dest_obj, dest_obj_bi);
+  }
 
   // For Permanent restore, `log_op` depends on flag set on the bucket->get_info().flags
   bool log_op = (dest_bucket_info.flags & rgw::sal::FLAG_LOG_OP);
@@ -6297,6 +6318,19 @@ int RGWRados::restore_obj_from_cloud(RGWLCCloudTierCtx& tier_ctx,
                            (rgw_zone_set *)&zone_set, &canceled, rctx, log_op ? rgw::sal::FLAG_LOG_OP : 0);
   if (ret < 0) {
     return ret;
+  }
+  if (canceled) {
+    // the head changed since it was read (overwrite, delete or attribute
+    // update); leave it alone
+    obj_ctx.invalidate(dest_obj_bi);
+    ldpp_dout(dpp, 5) << "Restoring object(" << dest_obj
+                      << ") canceled (object changed concurrently)" << dendl;
+    return -ECANCELED;
+  }
+  if (dest_obj.key.instance == "null") {
+    // the state read under "null" predates this write; drop it so a later
+    // write of the null version reads the restored head
+    obj_ctx.invalidate(dest_obj);
   }
 
   if (dest_obj.key.have_null_instance()) {

@@ -3558,6 +3558,11 @@ int RadosObject::restore_obj_from_cloud(Bucket* bucket,
                                 bucket->get_info(), get_obj(),
                                 tier_config, days, in_progress, size, dpp, y);
 
+  if (ret == -ECANCELED) {
+    // the head changed since it was read (overwrite, delete or attribute
+    // update); leave it alone
+    return ret;
+  }
   if (ret < 0) { //failed to restore
     ldpp_dout(dpp, 0) << "Restoring object(" << get_key() << ") from the cloud endpoint(" << endpoint << ") failed, ret=" << ret << dendl;
 
@@ -3637,19 +3642,25 @@ int RadosObject::transition_to_cloud(Bucket* bucket,
   if (update_object) {
     real_time read_mtime;
 
-    std::unique_ptr<rgw::sal::Object::ReadOp> read_op(get_read_op());
-    read_op->params.lastmod = &read_mtime;
+    // the state cached before the upload can't show a change made during it,
+    // so re-read the head. use a separate ctx: the write below must still be
+    // guarded by the tag read before the upload
+    RGWObjectCtx fresh_ctx(store);
+    RGWRados::Object op_target(store->getRados(), bucket->get_info(), fresh_ctx,
+                               get_obj());
+    RGWRados::Object::Read read_op(&op_target);
+    read_op.params.lastmod = &read_mtime;
 
-    ret = read_op->prepare(y, dpp);
+    ret = read_op.prepare(y, dpp);
+    if (ret == -ENOENT || (ret == 0 && read_mtime != tier_ctx.o.meta.mtime)) {
+      /* raced */
+      ldpp_dout(dpp, 5) << "Updating tier object(" << o.key
+                        << ") canceled (object changed concurrently)" << dendl;
+      return -ECANCELED;
+    }
     if (ret < 0) {
       ldpp_dout(dpp, 0) << "ERROR: Updating tier object(" << o.key << ") failed ret=" << ret << dendl;
       return ret;
-    }
-
-    if (read_mtime != tier_ctx.o.meta.mtime) {
-      /* raced */
-      ldpp_dout(dpp, 0) << "ERROR: Updating tier object(" << o.key << ") failed ret=" << -ECANCELED << dendl;
-      return -ECANCELED;
     }
 
     rgw_placement_rule target_placement;
@@ -3690,6 +3701,7 @@ int RadosObject::handle_obj_expiry(const DoutPrefixProvider* dpp, optional_yield
     return ret;
   }
 
+  const rgw_obj read_obj = get_obj();
   if (obj_key.instance == "null") {
     obj_key.instance.clear();
   }
@@ -3713,6 +3725,9 @@ int RadosObject::handle_obj_expiry(const DoutPrefixProvider* dpp, optional_yield
     decode(restore_type, attr_iter->second);
     if (restore_type == rgw::sal::RGWRestoreType::Temporary) {
       ldpp_dout(dpp, 10) << "Expiring temporary restored Obj:" << get_key() << dendl;
+      if (read_obj.key.instance == "null") {
+        rados_ctx->copy_state(read_obj, get_obj());
+      }
 
       attr_iter = attrs.find(RGW_ATTR_MANIFEST);
       if (attr_iter != attrs.end()) {
@@ -3774,6 +3789,11 @@ int RadosObject::handle_obj_expiry(const DoutPrefixProvider* dpp, optional_yield
 	  }
           const req_context rctx{dpp, y, nullptr};
           ret = obj_op.write_meta(0, 0, attrs, rctx, head_obj->get_trace(), false);
+          if (ret == 0 && obj_op.meta.canceled) {
+            // the head changed since it was read (overwrite, delete or
+            // attribute update)
+            ret = -ECANCELED;
+          }
 
           // send notification in case the temporary copy of restored obj is expired
           if (!ret) { //send notification
@@ -3812,17 +3832,20 @@ int RadosObject::write_cloud_tier(const DoutPrefixProvider* dpp,
 {
   rgw::sal::RadosPlacementTier* rtier = static_cast<rgw::sal::RadosPlacementTier*>(tier);
   map<string, bufferlist> attrs = get_attrs();
-  rgw_obj_key& obj_key = get_key();
   // bi expects empty instance for the entries created when bucket versioning
-  // is not enabled or suspended.
-  if (obj_key.instance == "null") {
-      obj_key.instance.clear();
+  // is not enabled or suspended. clear it in a copy: callers keep using this
+  // object's key
+  rgw_obj obj = get_obj();
+  if (obj.key.instance == "null") {
+    obj.key.instance.clear();
+    rados_ctx->copy_state(get_obj(), obj);
   }
 
-  RGWRados::Object op_target(store->getRados(), bucket->get_info(), *rados_ctx, get_obj());
+  RGWRados::Object op_target(store->getRados(), bucket->get_info(), *rados_ctx, obj);
   RGWRados::Object::Write obj_op(&op_target);
 
-  set_atomic(true);
+  rados_ctx->set_atomic(obj, true);
+  StoreObject::set_atomic(true);
   obj_op.meta.modify_tail = true;
   obj_op.meta.flags = PUT_OBJ_CREATE;
   obj_op.meta.category = RGWObjCategory::CloudTiered;
@@ -3849,8 +3872,8 @@ int RadosObject::write_cloud_tier(const DoutPrefixProvider* dpp,
   pmanifest->set_tier_config(tier_config);
 
   /* check if its necessary */
-  pmanifest->set_head(target_placement, head_obj->get_obj(), 0);
-  pmanifest->set_tail_placement(target_placement, head_obj->get_obj().bucket);
+  pmanifest->set_head(target_placement, obj, 0);
+  pmanifest->set_tail_placement(target_placement, obj.bucket);
   pmanifest->set_obj_size(0);
   obj_op.meta.manifest = pmanifest;
 
@@ -3877,7 +3900,13 @@ int RadosObject::write_cloud_tier(const DoutPrefixProvider* dpp,
   attrs.erase(RGW_ATTR_CLOUDTIER_STORAGE_CLASS);
 
   const req_context rctx{dpp, y, nullptr};
-  return obj_op.write_meta(0, 0, attrs, rctx, head_obj->get_trace());
+  int r = obj_op.write_meta(0, 0, attrs, rctx, head_obj->get_trace());
+  if (r < 0) {
+    return r;
+  }
+  // canceled: the head changed since it was read (overwrite, delete or
+  // attribute update)
+  return obj_op.meta.canceled ? -ECANCELED : 0;
 }
 
 int RadosObject::get_max_chunk_size(const DoutPrefixProvider* dpp, rgw_placement_rule placement_rule, uint64_t* max_chunk_size, uint64_t* alignment)

@@ -1720,6 +1720,12 @@ public:
       }
 
       r = transition_obj_to_cloud(oc, y);
+      if (r == -ECANCELED) {
+        ldpp_dout(oc.dpp, 5) << "transition of obj(key:" << oc.o.key
+                             << ") to cloud canceled (object changed concurrently)"
+                             << dendl;
+        return r;
+      }
       if (r < 0) {
         ldpp_dout(oc.dpp, 0) << "ERROR: failed to transition obj(key:" << oc.o.key << ") to cloud (r=" << r << ")"
                              << dendl;
@@ -1911,6 +1917,13 @@ int LCOpRule::execute(LCOpAction& action,
   ctx.skip_update_olh = skip_update_olh;
 
   int r = action.process(ctx, y);
+  if (r == -ECANCELED) {
+    ldpp_dout(dpp, 5) << "lifecycle action canceled on "
+		      << env.bucket << ":" << o.key
+		      << " rule_id=" << env.op.id
+		      << " (object changed concurrently)" << dendl;
+    return r;
+  }
   if (r < 0) {
     ldpp_dout(dpp, 0) << "ERROR: lifecycle action failed on "
 		      << env.bucket << ":" << o.key
