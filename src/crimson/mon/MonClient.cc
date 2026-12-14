@@ -965,6 +965,22 @@ seastar::future<> Client::handle_config(Ref<MConfig> m)
   });
 }
 
+static entity_addr_t choose_client_addr(
+  const entity_addrvec_t& my_addrs,
+  const entity_addrvec_t& client_addrs)
+{
+  // here is where we decide which of the addrs to connect to.  always prefer
+  // the first one, if we support it.
+  for (const auto& a : client_addrs.v) {
+    if (a.is_msgr2()) {
+      // FIXME: for ipv4 vs ipv6, check whether local host can handle ipv6 before
+      // trying it?  for now, just pick whichever is listed first.
+      return a;
+    }
+  }
+  return entity_addr_t{};
+}
+
 std::vector<unsigned> Client::get_random_mons(unsigned n) const
 {
   uint16_t min_priority = std::numeric_limits<uint16_t>::max();
@@ -1023,22 +1039,6 @@ seastar::future<> Client::stop()
     active_con->close();
   }
   return fut;
-}
-
-static entity_addr_t choose_client_addr(
-  const entity_addrvec_t& my_addrs,
-  const entity_addrvec_t& client_addrs)
-{
-  // here is where we decide which of the addrs to connect to.  always prefer
-  // the first one, if we support it.
-  for (const auto& a : client_addrs.v) {
-    if (a.is_msgr2()) {
-      // FIXME: for ipv4 vs ipv6, check whether local host can handle ipv6 before
-      // trying it?  for now, just pick whichever is listed first.
-      return a;
-    }
-  }
-  return entity_addr_t{};
 }
 
 seastar::future<bool> Client::reopen_session(int rank)
