@@ -7006,15 +7006,84 @@ def test_object_lock_null_version_metadata_sync():
                     for zone in zones:
                         delete_denied(zone, bucket, bypass=True)
 
+            # Check the peer's outgoing ADD even in a two-zone test. Ignore
+            # earlier writes, including the original unversioned PUT.
+            def peer_writes():
+                entries = bilog_list(peer.zone, bucket, peer.zone.zone_args())
+                return {e['op_id']: e for e in entries
+                        if e['object'] == 'legacy' and e['op'] == 'write'
+                        and e['state'] == 'complete' and not e['instance']}
+
+            before = peer_writes()
             origin.s3_client.put_object_tagging(
                 **args, Tagging={'TagSet': [{'Key': 'version', 'Value': 'null'}]})
             verify(origin)
+            after = peer_writes()
+            new_ids = after.keys() - before.keys()
+            assert new_ids, 'missing replicated null-version ADD on ' + peer.name
+            for op_id in new_ids:
+                assert after[op_id]['versioned']
+                assert after[op_id]['bilog_flags'] & 0x2  # RGW_BILOG_NULL_VERSION
+
             peer.s3_client.delete_object_tagging(**args)
             verify(peer)
             peer.s3_client.put_object_acl(**args, ACL='public-read')
             verify(peer)
             origin.s3_client.put_object_acl(**args, ACL='private')
             verify(origin)
+
+
+@attr('sync_policy')
+def test_null_version_metadata_sync_via_relay():
+    """A third zone must fetch the older null version from the relay."""
+    zonegroup = realm.master_zonegroup()
+    conns = ZonegroupConns(zonegroup)
+    zones = [z for z in conns.rw_zones if z.zone.has_buckets()]
+    if len(zones) < 3:
+        raise SkipTest('requires three writable zones')
+
+    source, relay, dest = zones[:3]
+    bucket = gen_bucket_name()
+    conns.master_zone.s3_client.create_bucket(Bucket=bucket)
+    cluster = conns.master_zone.zone.cluster
+    group = 'no-direct-sync'
+
+    def checkpoint():
+        zone_bucket_checkpoint(relay.zone, source.zone, bucket)
+        zone_bucket_checkpoint(dest.zone, relay.zone, bucket)
+
+    # Restrict only this bucket. The destination must sync through the relay.
+    blocked = ','.join(z.name for z in zones if z not in (relay, dest))
+    create_sync_policy_group(cluster, group, 'forbidden', bucket)
+    try:
+        create_sync_group_pipe(cluster, group, 'bypass', blocked, dest.name, bucket)
+        zonegroup_meta_checkpoint(zonegroup)
+        client = source.s3_client
+        obj = dict(Bucket=bucket, Key='legacy')
+        client.put_object(**obj, Body=b'old')
+        checkpoint()
+        conns.master_zone.s3_client.put_bucket_versioning(
+            Bucket=bucket, VersioningConfiguration={'Status': 'Enabled'})
+        zonegroup_meta_checkpoint(zonegroup)
+        sibling = client.put_object(**obj, Body=b'new')['VersionId']
+        checkpoint()
+        eq(dest.s3_client.head_object(**obj)['VersionId'], sibling)
+
+        tags = [{'Key': 'version', 'Value': 'old'}]
+        client.put_object_tagging(**obj, VersionId='null', Tagging={'TagSet': tags})
+        checkpoint()
+        for zone in (relay, dest):
+            get_tags = zone.s3_client.get_object_tagging
+            eq(get_tags(**obj, VersionId='null')['TagSet'], tags)
+            eq(get_tags(**obj, VersionId=sibling)['TagSet'], [])
+            eq(zone.s3_client.head_object(**obj)['VersionId'], sibling)
+
+        head = dest.s3_client.head_object(**obj, VersionId='null')
+        trace = head['ResponseMetadata']['HTTPHeaders']['x-rgw-replicated-from']
+        assert relay.zone.id + ':' in trace, trace
+    finally:
+        remove_sync_policy_group(cluster, group, bucket)
+        zonegroup_meta_checkpoint(zonegroup)
 
 
 def test_object_lock_sync():
