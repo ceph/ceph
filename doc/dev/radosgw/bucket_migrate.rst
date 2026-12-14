@@ -147,3 +147,146 @@ IDs are referenced throughout the document.
 - **N5** No changes to S beyond the freeze. multisite in either realm
   undisturbed.
 - **N6** ≥ 100 M versions and 512 shards, memory bounded by shard count.
+
+Design overview
+===============
+
+The tool runs in ``radosgw-admin`` on D. It reads S **only via S3 and admin
+REST** as a system user and writes D **directly through RADOS**, reusing the
+multisite fetch path.
+
+::
+
+   init -> bootstrap -> fill -> delta* -> freeze -> drain+cache -> final
+        -> [operator repoints clients] -> verify -> done
+
+   abort:    from any step before final completes
+   unfreeze: from freeze back to delta passes (rollback before cutover)
+
+- **init**: preflight of identities, keys, grantees, KMS keys, storage
+  classes, quota, pending uploads, and clock skew (S's ``Date`` header vs.
+  D's clock, fixed limit 30 s). Reports every problem at once.
+- **bootstrap**: import bucket metadata into D, **suspended**.
+- **fill / delta**: bulk copy, then reconcile only shards changed since the
+  last pass.
+- **freeze**: make S read-only for B, drain, clear the bucket from every S
+  gateway's cache (operator).
+- **final**: last delta pass until stable, apply held-back config, open D.
+- **verify**: full comparison after cutover against the still-frozen S.
+  Deleting the source is left to the operator.
+
+Two ideas keep this cheap and safe: change detection from index shard
+counters, and per-shard listing.
+
+Bucket stats
+============
+
+``radosgw-admin bucket stats``, and its REST form
+``GET /admin/bucket?bucket=B&stats=true`` (system user), report a bucket's
+instance metadata and index statistics. They read only the bucket instance
+and each index shard's omap header, never the entries, so the cost depends
+on the shard count, not the object count. The fields the tool uses:
+
++--------------------------+--------------------------------------------------+
+| Field                    | Use                                              |
++==========================+==================================================+
+| ``id``, ``marker``       | Bucket identity; checked every pass (B2).        |
++--------------------------+--------------------------------------------------+
+| ``num_shards``,          | Index layout; a change means S resharded and     |
+| ``index_generation``,    | stops the run (``SOURCE_RESHARDED``).            |
+| ``reshard_status``       |                                                  |
++--------------------------+--------------------------------------------------+
+| ``ver``                  | Per-shard header counters,                       |
+|                          | ``"<shard>#<ver>,..."``; the basis of change     |
+|                          | detection below.                                 |
++--------------------------+--------------------------------------------------+
+| ``usage``                | Bucket-wide totals per category (``rgw.main``,   |
+|                          | ``rgw.multimeta``, ...): object count and size,  |
+|                          | used for progress and quota checks.              |
+|                          | ``rgw.multimeta`` counts pending multipart       |
+|                          | uploads (O9).                                    |
++--------------------------+--------------------------------------------------+
+| ``versioning``,          | Cross-checked against the metadata read in       |
+| ``object_lock_enabled``, | bootstrap.                                       |
+| ``mfa_enabled``,         |                                                  |
+| ``owner``                |                                                  |
++--------------------------+--------------------------------------------------+
+
+``master_ver`` and ``max_marker`` relate to the bucket index log and are not
+used.
+
+Change detection
+================
+
+Each index shard's omap header (``rgw_bucket_dir_header``) has a ``ver``
+field that ``write_bucket_header()`` in ``cls_rgw.cc`` increments on every
+write. Every cls op that changes what a listing shows calls it **in the same
+OSD op** as the entry change: ``rgw_bucket_complete_op`` (put, overwrite,
+delete, multipart complete, lifecycle expiry, ``set_attrs``),
+``rgw_bucket_link_olh``, ``rgw_bucket_unlink_instance``,
+``rgw_dir_suggest_changes``, and the rebuild/reshard/bilog admin ops. So an
+entry can't change without the counter moving.
+
+- ``prepare_op`` doesn't move it, but prepared writes aren't listed until
+  ``complete_op``, which does.
+- Some ops move it without a visible change (multipart init/part/abort,
+  cancels, ``bucket check --fix``). each costs one extra listing.
+- Ops that don't move it don't change listings: ``clear_olh`` (hidden
+  entries, always after ``unlink_instance``), ``suggest_changes`` removing an
+  ``exists=false`` entry, ``trim_olh_log``, and ``bi_put`` (resharding is
+  caught by the layout check).
+- A gateway crash before ``complete_op`` leaves a pending entry. the next
+  listing repairs it via ``suggest_changes``, so it is picked up one pass
+  late.
+- Attribute-only changes go through ``set_attrs()`` → prepare/complete, so
+  they move the counter and bump mtime by 1 ns.
+
+**Reading.** One bucket stats request returns every shard's counter
+(``"ver": "0#1043,1#988,..."``).
+
+**Algorithm.** Read shard *i*'s counter **before** listing it. save it once
+the listing completes, together with any failed objects (see "Failed
+objects are never lost" under Fill). Next pass, shards whose counter is
+unchanged are Clean and skipped, after their failed objects are retried.
+others are Dirty and relisted.
+A write behind the cursor still shows as Dirty next pass. Passes compare
+current state on both sides (level-triggered), so anything missed is found
+later.
+
+**Counters after a reshard.** A reshard doesn't renumber the existing
+shards. It creates a **new set of index objects** under a new layout
+generation, fills them from scratch, and then switches the bucket to them.
+For example, resharding from 4 to 8 shards:
+
+::
+
+   before (generation 0, 4 shards)
+     index objects:  .dir.<marker>.0  ...  .dir.<marker>.3
+     bucket stats:   "num_shards": 4, "index_generation": 0,
+                     "ver": "0#1043,1#988,2#1201,3#1017"
+
+   after (generation 1, 8 shards)
+     index objects:  .dir.<marker>.1.0  ...  .dir.<marker>.1.7
+     bucket stats:   "num_shards": 8, "index_generation": 1,
+                     "ver": "0#196,1#203,2#188,3#201,4#199,5#192,6#205,7#190"
+
+(Values are illustrative.) A new shard's counter starts at 1 and adds 1 per
+copy batch of ``rgw_reshard_batch_size`` (64) entries, so a shard holding
+12,500 entries starts at about 1 + 12,500 / 64 ≈ 196. The old generation's
+shards are no longer reported, and in a single-zone setup they are deleted.
+This has three consequences:
+
+1. **Old and new counters mean different things.** Shard *i* holds different
+   keys after the reshard, and its counter starts from scratch.
+2. **A false Clean is possible.** A new shard's counter could happen to equal
+   the saved counter of the old shard with the same number. Comparing
+   numbers alone would skip that shard and miss its changes. So every saved
+   counter is stored **with its layout generation**, and a generation change
+   makes every counter unknown.
+3. **The shard count changes.** Shard *i* on S no longer holds the same keys
+   as shard *i* on D, so comparing them would treat moved keys as D-only and
+   delete them.
+
+That is why resharding is blocked during migration (see Blocking
+resharding per bucket), and why a reshard that happens anyway stops the
+run.
