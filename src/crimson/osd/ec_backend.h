@@ -51,6 +51,7 @@ public:
   ll_read_ierrorator::future<ECSubReadReply> handle_rep_read_op(Ref<MOSDECSubOpRead>);
   ll_read_ierrorator::future<> handle_rep_read_reply(ECSubReadReply& mop);
   ll_read_ierrorator::future<> handle_rep_read_reply(Ref<MOSDECSubOpReadReply>);
+  ll_read_ierrorator::future<> local_sub_read(ECSubRead op);
 
   PGBackend::get_attr_ierrorator::future<ceph::bufferlist> getxattr(
     const hobject_t& soid,

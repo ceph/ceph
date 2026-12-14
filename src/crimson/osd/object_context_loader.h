@@ -250,6 +250,8 @@ public:
       obc->set_clone_ssc(SnapSetContextRef(ssc));
     }
     obc->attr_cache = attrs;
+    // the OSD does not know the omap header of the pushed object
+    obc->omap_header.reset();
     return obc;
   }
 

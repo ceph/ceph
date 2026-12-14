@@ -7,6 +7,7 @@ import yaml
 import pytest
 
 from ceph.deployment.service_spec import (
+    AgentSpec,
     AlertManagerSpec,
     ArgumentSpec,
     CustomContainerSpec,
@@ -25,6 +26,7 @@ from ceph.deployment.service_spec import (
     YamlLiteralString,
     TunedProfileSpec,
     MgmtGatewaySpec,
+    TracingSpec,
 )
 from ceph.deployment.drive_group import DriveGroupSpec
 from ceph.deployment.hostspec import SpecValidationError
@@ -378,6 +380,44 @@ def test_rgw_frontend_ssl_certificate_parser_error_is_left_unchanged():
     assert spec.ssl_key is None
 
 
+@pytest.mark.parametrize(
+    "enabled, interval, timeout, raise_exception, msg",
+    [
+        (False, 3600, 300, False, ''),
+        (True, 3600, 300, False, ''),
+        (True, 60, 30, False, ''),
+        (True, 30, 300, True, 'metrics_push_interval must be at least 60 seconds'),
+        (True, 3600, 10, True, 'metrics_push_timeout must be at least 30 seconds'),
+    ])
+def test_rgw_metrics_push_validation(enabled, interval, timeout, raise_exception, msg):
+    spec = RGWSpec(service_id='foo',
+                   rgw_realm='realm',
+                   rgw_zone='zone',
+                   metrics_push_enabled=enabled,
+                   metrics_push_interval=interval,
+                   metrics_push_timeout=timeout)
+    if raise_exception:
+        with pytest.raises(SpecValidationError, match=msg):
+            spec.validate()
+    else:
+        spec.validate()
+
+
+def test_rgw_metrics_push_json_roundtrip():
+    spec = RGWSpec(service_id='foo',
+                   rgw_realm='realm',
+                   rgw_zone='zone',
+                   metrics_push_enabled=True,
+                   metrics_push_interval=1800,
+                   metrics_push_timeout=120)
+    spec_json = spec.to_json()
+    restored = ServiceSpec.from_json(spec_json)
+    assert isinstance(restored, RGWSpec)
+    assert restored.metrics_push_enabled is True
+    assert restored.metrics_push_interval == 1800
+    assert restored.metrics_push_timeout == 120
+
+
 def test_osd_unmanaged():
     osd_spec = {"placement": {"host_pattern": "*"},
                 "service_id": "all-available-devices",
@@ -642,6 +682,20 @@ def test_alertmanager_spec_1():
     assert isinstance(spec.user_data, dict)
     assert len(spec.user_data.keys()) == 0
     assert spec.get_port_start() == [9093, 9094]
+
+
+@pytest.mark.parametrize("spec_args,expected", [
+    ({}, [443]),                              # ssl defaults to True
+    ({'ssl': True}, [443]),
+    ({'ssl': False}, [80]),
+    ({'ssl': True, 'port': 9876}, [9876]),
+    ({'ssl': False, 'port': 8080}, [8080]),
+])
+def test_mgmt_gateway_default_port(spec_args, expected):
+    # the port cephadm records, checks and opens must be the one nginx
+    # listens on: 80 without TLS, 443 with it, unless a port is given
+    spec = MgmtGatewaySpec(**spec_args)
+    assert spec.get_port_start() == expected
 
 
 def test_alertmanager_spec_2():
@@ -2199,3 +2253,102 @@ def test_rgw_ssl_related_extra_args_without_ssl_still_validate(extra_args):
     spec.validate()
     loaded = ServiceSpec.from_json(spec.to_json())
     assert loaded.rgw_frontend_extra_args == extra_args
+
+@pytest.mark.parametrize("spec_json", [
+    # hand-written spec (QE agent.yaml) and specs stored by tentacle
+    {'service_type': 'agent', 'placement': {'host_pattern': '*'}},
+    {'service_type': 'agent', 'placement': {'host_pattern': '*'}, 'spec': {}},
+    # spec stored by cephadm's own _apply_agent()
+    {'service_type': 'agent', 'placement': {'host_pattern': '*'},
+     'spec': {'ssl': True, 'certificate_source': 'cephadm-signed'}},
+    {'service_type': 'agent', 'spec': {'ssl': None}},
+])
+def test_agent_spec_always_uses_cephadm_signed_tls(spec_json):
+    spec = ServiceSpec.from_json(spec_json)
+    assert isinstance(spec, AgentSpec)
+    assert spec.ssl is True
+    assert spec.certificate_source == CertificateSource.CEPHADM_SIGNED.value
+    assert spec.is_using_certificates_source(CertificateSource.CEPHADM_SIGNED)
+    spec.validate()
+    # persisted and exported form carries the TLS settings explicitly
+    out = spec.to_json()
+    assert out['spec']['ssl'] is True
+    assert out['spec']['certificate_source'] == 'cephadm-signed'
+    assert ServiceSpec.from_json(out) == spec
+    assert 'ssl: true' in yaml.dump(spec)
+
+
+def test_agent_spec_constructors():
+    # what cephadm's _apply_agent() and the unit tests build
+    for spec in [ServiceSpec('agent'),
+                 ServiceSpec(service_type='agent',
+                             placement=PlacementSpec(host_pattern='*')),
+                 ServiceSpec(service_type='agent',
+                             placement=PlacementSpec(host_pattern='*'),
+                             ssl=True,
+                             certificate_source='cephadm-signed'),
+                 AgentSpec()]:
+        assert isinstance(spec, AgentSpec)
+        assert spec.ssl is True
+        assert spec.certificate_source == 'cephadm-signed'
+        spec.validate()
+
+
+@pytest.mark.parametrize("spec_json, error_match", [
+    ({'service_type': 'agent', 'spec': {'ssl': False}},
+     'agent service always uses TLS'),
+    ({'service_type': 'agent', 'spec': {'certificate_source': 'inline',
+                                        'ssl_cert': 'c', 'ssl_key': 'k'}},
+     'only supports cephadm-signed'),
+    ({'service_type': 'agent', 'spec': {'certificate_source': 'reference'}},
+     'only supports cephadm-signed'),
+    ({'service_type': 'agent', 'spec': {'ssl_cert': 'c', 'ssl_key': 'k'}},
+     'ssl_cert or ssl_key must not be provided'),
+])
+def test_agent_spec_rejects_other_tls_settings(spec_json, error_match):
+    with pytest.raises(SpecValidationError, match=error_match):
+        ServiceSpec.from_json(spec_json)
+        
+@pytest.mark.parametrize(
+    "yaml_str, expected_types, es_nodes",
+    [
+        (
+            """
+service_type: jaeger-tracing
+service_id: tracing
+placement:
+  count: 1
+""",
+            ['elasticsearch', 'jaeger'],
+            None,
+        ),
+        (
+            """
+service_type: jaeger-tracing
+service_id: tracing
+placement:
+  count: 1
+spec:
+  es_nodes: 10.0.0.1:9200
+""",
+            ['jaeger'],
+            '10.0.0.1:9200',
+        ),
+    ],
+)
+
+def test_jaeger_tracing_yaml_expands_to_tracing_specs(yaml_str, expected_types, es_nodes):
+    spec = ServiceSpec.from_json(yaml.safe_load(yaml_str))
+
+    assert isinstance(spec, TracingSpec)
+    assert spec.service_type == 'jaeger-tracing'
+    assert spec.es_nodes == es_nodes
+
+    specs = spec.get_tracing_specs()
+    assert [s.service_type for s in specs] == expected_types
+    assert all(isinstance(s, TracingSpec) for s in specs)
+    # placement from the parent must be propagated to every sub-service so
+    # that it survives serialisation between the orchestrator and cephadm
+    # modules (in-place mutations done inside cephadm are not visible to the
+    # orchestrator caller).
+    assert all(s.placement == spec.placement for s in specs)

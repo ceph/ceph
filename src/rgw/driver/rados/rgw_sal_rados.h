@@ -588,6 +588,7 @@ class RadosObject : public StoreObject {
                const ceph::real_time* mod_ptr, const ceph::real_time* unmod_ptr,
                bool high_precision_time,
                const char* if_match, const char* if_nomatch,
+               const char* dest_if_match, const char* dest_if_nomatch,
                AttrsMod attrs_mod, bool copy_if_newer, Attrs& attrs,
                RGWObjCategory category, uint64_t olh_epoch,
 	       boost::optional<ceph::real_time> delete_at,
@@ -695,7 +696,7 @@ class RadosObject : public StoreObject {
     void raw_obj_to_obj(const rgw_raw_obj& raw_obj);
     int write_cloud_tier(const DoutPrefixProvider* dpp,
 			   optional_yield y,
-			   uint64_t olh_epoch,
+			   std::optional<uint64_t> olh_epoch,
 			   rgw::sal::PlacementTier* tier,
 			   bool is_multipart_upload,
 			   rgw_placement_rule& target_placement,

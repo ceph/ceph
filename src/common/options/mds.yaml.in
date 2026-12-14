@@ -624,6 +624,66 @@ options:
   min: 1
   services:
   - mds
+- name: mds_log_safe_batch
+  type: bool
+  level: dev
+  desc: complete journal-safe events in batches under one mds_lock acquisition
+  long_desc: When enabled, the MDS keeps the completions of journaled events
+    in a queue of its own and, when a journal flush commits, completes the
+    events it made safe in batches, each under a single acquisition of
+    mds_lock, bounded by mds_log_safe_batch_max and mds_log_safe_batch_max_us.
+    When disabled, each event's completion is registered with the journaler
+    and takes mds_lock on its own, as before batching was added.  This is a
+    fallback and is read only at startup, so that every completion of the
+    process takes the same path.
+  default: true
+  services:
+  - mds
+  flags:
+  - startup
+  see_also:
+  - mds_log_safe_batch_max
+  - mds_log_safe_batch_max_us
+- name: mds_log_safe_batch_max
+  type: uint
+  level: dev
+  desc: maximum number of journal-safe events completed under one mds_lock
+    acquisition
+  long_desc: When a journal flush commits, the MDS completes the events it
+    made safe in batches, each under a single acquisition of mds_lock rather
+    than one each.  A client request that arrives meanwhile waits for the
+    batch to finish, so this bounds that wait.  A value of 1 completes one
+    event per mds_lock acquisition but still goes through the batching
+    queue, run from the journaler's finisher; it is not the completion path
+    used before batching was added, which drops mds_lock before advancing
+    the log's safe position.  mds_log_safe_batch_max_us can only cut a batch
+    short.  To go back to the old path, set mds_log_safe_batch to false and
+    restart the MDS.
+  default: 8
+  min: 1
+  services:
+  - mds
+  flags:
+  - runtime
+  see_also:
+  - mds_log_safe_batch
+  - mds_log_safe_batch_max_us
+- name: mds_log_safe_batch_max_us
+  type: uint
+  level: dev
+  desc: maximum time in microseconds one batch of journal-safe event
+    completions may hold mds_lock, 0 for no limit
+  long_desc: A batch stops early, and lets other threads take mds_lock,
+    once it has held the lock this long, however few events it has
+    completed.
+  default: 0
+  services:
+  - mds
+  flags:
+  - runtime
+  see_also:
+  - mds_log_safe_batch
+  - mds_log_safe_batch_max
 # segment size for mds log, default to default file_layout_t
 - name: mds_log_segment_size
   type: size
@@ -1596,6 +1656,27 @@ options:
   default: false
   services:
   - mds
+- name: mds_inject_session_open_reply_delay
+  type: float
+  level: dev
+  desc: delay (in seconds) the reply to a client session open request
+  long_desc: Testing only. The session is marked open on the MDS but the
+    client is not told so until after this delay.
+  default: 0
+  services:
+  - mds
+- name: mds_inject_rename_forward
+  type: bool
+  level: dev
+  desc: forward stray renames sent by an MDS instead of handling them
+  long_desc: Testing only. A rename that an MDS sends to reintegrate or migrate
+    a stray, including one this MDS sends to itself, is forwarded as if this MDS
+    were not auth for the destination, so the sender gets -EAGAIN.
+  default: false
+  services:
+  - mds
+  flags:
+  - runtime
 - name: mds_request_load_average_decay_rate
   type: float
   level: advanced
@@ -1837,6 +1918,16 @@ options:
   default: 0
   flags:
   - runtime
+- name: mds_defer_rejoin_send_for_testing
+  type: bool
+  level: dev
+  desc: Defer cache rejoin messages until this option is cleared
+  long_desc: While set, rejoin_send_rejoins() records rejoins_pending and returns without sending. Clearing it retries the send from a rank that is still in rejoin. Used to reproduce https://tracker.ceph.com/issues/54840.
+  default: false
+  services:
+  - mds
+  flags:
+  - runtime
 - name: mds_server_dispatch_killpoint_random
   type: float
   level: dev
@@ -1916,3 +2007,16 @@ options:
   - mds
   flags:
   - runtime
+- name: mds_debug_rejoin_ack_delay
+  type: float
+  level: dev
+  desc: Test-only delay (seconds) inserted before a recovering MDS sends its
+    cache rejoin acks, after undef dirfrags have been fetched. Lets a surviving
+    peer trim and send a cache expire while the recovering rank is still
+    processing expires, widening the race in tracker 80407. Developers only.
+  default: 0
+  services:
+  - mds
+  flags:
+  - runtime
+  with_legacy: true

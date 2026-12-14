@@ -259,7 +259,9 @@ options:
 	--nolockdep disable lockdep
 	--multimds <count> allow multimds with maximum active count
 	--without-dashboard: do not run using mgr dashboard
-	--bluestore-spdk: enable SPDK and with a comma-delimited list of PCI-IDs of NVME device (e.g, 0000:81:00.0)
+	--bluestore-spdk: enable SPDK with a comma-delimited list of NVMe PCI IDs
+	                 (e.g. 0000:81:00.0) or NVMe-oF transport IDs
+	                 (e.g. "trtype:tcp adrfam:IPv4 traddr:127.0.0.1 trsvcid:4420 subnqn:nqn.2019-02.io.spdk:cnode0")
 	--msgr1: use msgr1 only
 	--msgr2: use msgr2 only
 	--msgr21: use msgr2 and msgr1
@@ -885,7 +887,7 @@ prepare_conf() {
 EOF
     if [ "$with_jaeger" -eq 1 ] ; then
         wconf <<EOF
-        jaeger_agent_port = 6831
+        jaeger_agent = localhost:4317
 EOF
     fi
     if [ "$lockdep" -eq 1 ] ; then
@@ -2155,14 +2157,10 @@ echo ""
 if [ $with_jaeger -eq 1 ]; then
     debug echo "Enabling jaegertracing..."
     docker_service run -d --name jaeger \
-  -p 5775:5775/udp \
-  -p 6831:6831/udp \
-  -p 6832:6832/udp \
-  -p 5778:5778 \
-  -p 16686:16686 \
-  -p 14268:14268 \
-  -p 14250:14250 \
-  quay.io/jaegertracing/all-in-one
+    -p 16686:16686 \
+    -p 4317:4317 \
+    -p 4318:4318 \
+  quay.io/jaegertracing/jaeger:2.17.0
 fi
 
 debug echo "vstart cluster complete. Use stop.sh to stop. See out/* (e.g. 'tail -f out/????') for debug output."

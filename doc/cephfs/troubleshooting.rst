@@ -94,7 +94,7 @@ used to determine why fatal errors occurred. If you can calculate when
 ``up:replay`` will complete, restore these configurations just prior to
 entering the next state:
 
-.. code:: bash
+.. prompt:: bash #
 
    ceph config rm mds debug_mds
    ceph config rm mds debug_ms
@@ -161,16 +161,23 @@ Do the following when restoring your file system:
      not beaten) in one hour. In the past, this was achieved with the
      ``mds_beacon_grace`` Monitor setting.
 
-* **Disable open-file-table prefetch.** Under normal circumstances, the MDS
-  prefetches directory contents during recovery as a way of heating up its
-  cache. During a long recovery, the cache is probably already hot **and
-  large**. If the cache is already hot and large, this prefetching is
-  unnecessary and can be undesirable. Disable open-file-table prefetching by
-  running the following command:
+* **Disable dirfrag prefetch.** During rejoin, the MDS warms its cache by
+  loading the inodes recorded in its open file table: first the directory
+  inodes, then the file inodes. If ``mds_oft_prefetch_dirfrags`` is enabled,
+  the MDS also fetches the contents (dirfrags) of those directories between
+  these two steps. During a long recovery, the cache is probably already hot
+  **and large**, and fetching directory contents adds load without benefit.
+  This setting defaults to ``false``. Make sure that it is disabled by running
+  the following command:
 
   .. prompt:: bash #
 
      ceph config set mds mds_oft_prefetch_dirfrags false
+
+  .. note:: This setting disables only the dirfrag fetch. The MDS still loads
+     the directory and file inodes recorded in the open file table, and no
+     setting disables that step. Disabling ``mds_oft_prefetch_dirfrags`` does
+     not avoid a problem that occurs while the MDS loads those inodes.
 
 * **Turn off clients.** Clients that reconnect to the newly ``up:active`` MDS
   can create new load on the file system just as it is becoming operational.
@@ -293,39 +300,51 @@ The following list details potential causes of hung operations:
 Otherwise, you have probably discovered a new bug and should report it to
 the developers!
 
-.. _ceph_fuse_debugging:
 
+.. _ceph_fuse_debugging:
+  
 ceph-fuse debugging
 ===================
 
-ceph-fuse is an alternative to the CephFS kernel driver that mounts CephFS file
-systems in user space. ceph-fuse supports ``dump_ops_in_flight``. Use the following command to dump in-flight ceph-fuse operations for examination:  
+.. BEGIN COMMENTED-OUT CEPH-FUSE SECTION - 2025 Sep 02
 
-..
-  .. prompt:: bash #
+   The following section, down to the text reading "END COMMENTED-OUT CEPH-FUSE
+   SECTION", discusses a feature ("dump_ops_in_flight") that is, as of the
+   Umbrella release, not yet a part of the Ceph ecosystem. At some future time,
+   this feature is expected to be added to Ceph. At that time, this section
+   should be uncommented and updated so that it accurately describes the
+   behavior of "dump_ops_in_flight".
 
-  the command goes here - 10 Aug 2025
+   See https://github.com/ceph/ceph/pull/65129/files#r2312866526
 
-See the :ref:`Mount CephFS using FUSE<cephfs_mount_using_fuse>` documentation.
+   See https://tracker.ceph.com/issues/72793
 
+..  
+  ceph-fuse is an alternative to the CephFS kernel driver that mounts CephFS file
+  systems in user space. ceph-fuse supports ``dump_ops_in_flight``. Use the
+  following command to dump in-flight ceph-fuse operations for examination:  
+  
+  ..
+    .. prompt:: bash #
+  
+    the command goes here - 10 Aug 2025
+  
+  See the :ref:`Mount CephFS using FUSE<cephfs_mount_using_fuse>` documentation.
+
+  END COMMENTED-OUT CEPH-FUSE SECTION - 2025 Sep 02
+
+ 
 Debug output
 ------------
 
-To get more debugging information from ceph-fuse, list current operations in
-the foreground while logging to the console (``-d``), enabling client debug
+To get more debugging information from ceph-fuse, try running in the foreground
+while logging to the console (``-d``), enabling client debug
 (``--debug-client=20``), and enabling prints for each message sent
 (``--debug-ms=1``).
 
-.. prompt:: bash #
-
-   ceph daemon -d mds.<name> dump_ops_in_flight --debug-client=20 --debug-ms=1
-
 If you suspect a potential Monitor issue, enable Monitor debugging as well
-(``--debug-monc=20``) by running a command of the following form:
+(``--debug-monc=20``).
 
-.. prompt:: bash #
-
-   ceph daemon -d mds.<name> dump_ops_in_flight --debug-client=20 --debug-ms=1 --debug-monc=20
 
 .. _kernel_mount_debugging:
 
@@ -628,8 +647,7 @@ information as possible. Especially important information:
 * Any backtraces in the ceph logs from crashes
 
 If you are satisfied that you have found a bug, please file it on `the bug
-tracker`. For more general queries, please write to the `ceph-users mailing
-list`.
+tracker`_. For more general queries, write to the ceph-users mailing list or
+use one of the other channels listed in :ref:`get-involved`.
 
 .. _the bug tracker: https://tracker.ceph.com
-.. _ceph-users mailing list:  https://lists.ceph.io/hyperkitty/list/ceph-users@ceph.io/

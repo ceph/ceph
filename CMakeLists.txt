@@ -75,20 +75,24 @@ if(MINGW)
   link_directories(${MINGW_LINK_DIRECTORIES})
 endif()
 
-option(WITH_MOLD "Use the Mold linker" OFF)
-if(WITH_MOLD)
-  find_program(_mold_path mold REQUIRED)
-  message(STATUS "Mold linker: ${_mold_path}")
-  set(CMAKE_LINKER ${_mold_path} CACHE FILEPATH "Linker" FORCE)
-  set(MOLD_FUSE_LD_FLAG "-fuse-ld=mold" CACHE INTERNAL "")
+# Select the linker with -DCMAKE_LINKER_TYPE=BFD|LLD|MOLD.
+# CMake 3.29+ handles it directly, older versions use -fuse-ld.
+if(CMAKE_VERSION VERSION_LESS 3.29
+   AND CMAKE_LINKER_TYPE
+   AND NOT CMAKE_LINKER_TYPE MATCHES "^(DEFAULT|SYSTEM)$")
+  string(TOLOWER "${CMAKE_LINKER_TYPE}" CEPH_LINKER)
+  include(CheckLinkerFlag)
+  check_linker_flag(CXX -fuse-ld=${CEPH_LINKER} HAVE_LINKER_${CEPH_LINKER})
+  if(NOT HAVE_LINKER_${CEPH_LINKER})
+    # Re-check on the next run, e.g. after installing the linker.
+    unset(HAVE_LINKER_${CEPH_LINKER} CACHE)
+    message(FATAL_ERROR "Linker ${CEPH_LINKER} not usable: "
+      "${CMAKE_CXX_COMPILER} rejects -fuse-ld=${CEPH_LINKER}")
+  endif()
   foreach(_flags CMAKE_EXE_LINKER_FLAGS CMAKE_SHARED_LINKER_FLAGS CMAKE_MODULE_LINKER_FLAGS)
-    if(NOT "${${_flags}}" MATCHES "fuse-ld=")
-      string(APPEND ${_flags} " ${MOLD_FUSE_LD_FLAG}")
-    endif()
+    string(APPEND ${_flags} " -fuse-ld=${CEPH_LINKER}")
   endforeach()
-  set(USING_MOLD_LINKER TRUE CACHE INTERNAL "")
-else()
-  set(USING_MOLD_LINKER FALSE CACHE INTERNAL "")
+  unset(CEPH_LINKER)
 endif()
 
 option(WITH_CCACHE "Build with ccache.")
@@ -178,7 +182,6 @@ if(FREEBSD)
   list(APPEND CMAKE_REQUIRED_INCLUDES /usr/local/include)
 endif(FREEBSD)
 
-
 #put all the libs and binaries in one place
 set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
 set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
@@ -216,6 +219,50 @@ if(NOT HAVE_CXX11_ATOMIC)
   string(APPEND CMAKE_CXX_STANDARD_LIBRARIES
     " ${LIBATOMIC_LINK_FLAGS}")
 endif()
+
+set(CPM_DONT_UPDATE_MODULE_PATH ON)
+include(CPM)
+
+# Read the version and checksum shared with source-tarball packaging:
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+  "${CMAKE_SOURCE_DIR}/cmake/modules/Glaze.release")
+file(STRINGS "${CMAKE_SOURCE_DIR}/cmake/modules/Glaze.release" glaze_release)
+separate_arguments(glaze_release UNIX_COMMAND "${glaze_release}")
+list(GET glaze_release 0 glaze_version)
+list(GET glaze_release 1 glaze_sha256)
+unset(glaze_release)
+
+# Use Glaze bundled in release tarballs, or fetch the pinned archive:
+set(glaze_source_args
+  URL "https://github.com/stephenberry/glaze/archive/refs/tags/v${glaze_version}.tar.gz"
+  URL_HASH SHA256=${glaze_sha256})
+if(EXISTS "${CMAKE_SOURCE_DIR}/src/glaze/CMakeLists.txt")
+  set(glaze_source_args SOURCE_DIR "${CMAKE_SOURCE_DIR}/src/glaze")
+endif()
+# Acquire sources before applying compatibility fixes and configuring Glaze:
+CPMAddPackage(
+  NAME glaze
+  VERSION ${glaze_version}
+  ${glaze_source_args}
+  DOWNLOAD_ONLY YES
+  FIND_PACKAGE_ARGUMENTS EXACT)
+unset(glaze_source_args)
+
+# Configure upstream targets unless CPM found an installed Glaze package:
+if(NOT TARGET glaze::glaze AND EXISTS "${glaze_SOURCE_DIR}/CMakeLists.txt")
+  set(GLAZE_PATCH_SOURCE_DIR "${glaze_SOURCE_DIR}")
+  include(PatchGlaze)
+  unset(GLAZE_PATCH_SOURCE_DIR)
+  add_subdirectory("${glaze_SOURCE_DIR}" "${glaze_BINARY_DIR}" EXCLUDE_FROM_ALL)
+endif()
+
+# Set Ceph's formatting policy on the real target behind the alias, or the imported target:
+get_target_property(glaze_target glaze::glaze ALIASED_TARGET)
+if(NOT glaze_target)
+  set(glaze_target glaze::glaze)
+endif()
+target_compile_definitions(${glaze_target} INTERFACE GLZ_USE_STD_FORMAT_FLOAT=0)
+unset(glaze_target)
 
 option(WITH_RDMA "Enable RDMA in async messenger" ON)
 if(WITH_RDMA)
@@ -340,19 +387,26 @@ endif()
 
 CMAKE_DEPENDENT_OPTION(WITH_SPDK "Enable SPDK" OFF
   "CMAKE_SYSTEM_PROCESSOR MATCHES i386|i686|amd64|x86_64|AMD64|aarch64|riscv64" OFF)
+CMAKE_DEPENDENT_OPTION(WITH_CRIMSON_SPDK "Enable SPDK for crimson SeaStore" ON
+  "WITH_CRIMSON;CMAKE_SYSTEM_PROCESSOR MATCHES amd64|x86_64|AMD64|aarch64" OFF)
 option(WITH_SYSTEM_SPDK "Require a system SPDK instead of building bundled src/spdk" OFF)
-if(WITH_SPDK)
-  if(NOT WITH_BLUESTORE AND NOT WITH_CRIMSON)
-    message(SEND_ERROR "Please enable WITH_BLUESTORE or WITH_CRIMSON for using SPDK")
-  endif()
+if(WITH_SPDK AND NOT WITH_BLUESTORE)
+  message(SEND_ERROR "Please enable WITH_BLUESTORE for using WITH_SPDK")
+endif()
+if(WITH_SPDK OR WITH_CRIMSON_SPDK)
   if(WITH_SYSTEM_SPDK)
     find_package(spdk REQUIRED)
   else()
     include(BuildSPDK)
     build_spdk()
   endif()
+endif()
+if(WITH_SPDK)
   set(HAVE_SPDK TRUE)
-endif(WITH_SPDK)
+endif()
+if(WITH_CRIMSON_SPDK)
+  set(HAVE_CRIMSON_SPDK TRUE)
+endif()
 
 if(WITH_BLUESTORE)
   if(NOT AIO_FOUND AND NOT HAVE_POSIXAIO AND NOT WITH_SPDK)
@@ -534,11 +588,7 @@ set(CRYPTO_LIBS OpenSSL::Crypto)
 
 option(WITH_DPDK "Enable DPDK messaging" OFF)
 if(WITH_DPDK)
-  find_package(DPDK)
-  if(NOT DPDK_FOUND)
-    include(BuildDPDK)
-    build_dpdk(${CMAKE_BINARY_DIR}/src/dpdk)
-  endif()
+  find_package(DPDK REQUIRED)
   set(HAVE_DPDK TRUE)
 endif()
 
@@ -561,17 +611,16 @@ option(WITH_SYSTEM_CATCH2 "Enable Catch2 unit tests (require system packages)" O
 
 if(WITH_CATCH2)
   # Save pre-existing definitions (if any):
-  set(ORIG_CPM_LOCAL_PACKAGES_ONLY ${CPM_USE_LOCAL_PACKAGES_ONLY})
+  set(ORIG_CPM_LOCAL_PACKAGES_ONLY ${CPM_LOCAL_PACKAGES_ONLY})
 
-    if(WITH_SYSTEM_CATCH2)
-   set(CPM_LOCAL_PACKAGES_ONLY ON)
+  if(WITH_SYSTEM_CATCH2)
+    set(CPM_LOCAL_PACKAGES_ONLY ON)
   endif()
 
-  include(${CMAKE_MODULE_PATH}/CPM.cmake)
   CPMAddPackage("gh:catchorg/Catch2@3.8.1")
 
   # Restore the original CPM settings in case someone else wants to use the module:
-  set(CPM_USE_LOCAL_PACKAGES_ONLY, ${ORIG_CPM_USE_LOCAL_PACKAGES_ONLY})
+  set(CPM_LOCAL_PACKAGES_ONLY ${ORIG_CPM_LOCAL_PACKAGES_ONLY})
 
   # CPM skips the fetch silently if downloads are disabled,
   # e.g. with FETCHCONTENT_FULLY_DISCONNECTED=ON on deb builds
@@ -579,7 +628,7 @@ if(WITH_CATCH2)
     message(WARNING "Catch2 unavailable, disabling Catch2 tests")
     set(WITH_CATCH2 OFF)
   else()
-    message("-- Enabled Catch2 support")
+    message(STATUS "Enabled Catch2 support")
   endif()
 endif()
 
@@ -686,19 +735,11 @@ if(WITH_RADOSGW)
 endif (WITH_RADOSGW)
 
 if(WITH_RADOSGW_FDB)
- include(${CMAKE_MODULE_PATH}/CPM.cmake)
+ find_package(FoundationDB REQUIRED)
+ include(CPM)
 
  CPMAddPackage("gh:eyalz800/zpp_bits@4.5.1")
  message("-- enabled zpp_bits")
-
-# JFW: sadly, I'm having trouble getting FoundationDB to build, but this is VERY close
-# to "just working". But, how would we install the RPMs, etc.? This will need looking at
-# before this can be non-experimental:
-# CPMAddPackage("gh:apple/foundationdb@7.3.63")
- message("FoundationDB support is EXPERIMENTAL and requires manual setup:")
- message(" wget https://github.com/apple/foundationdb/releases/download/7.3.63/foundationdb-clients-7.3.63-1.el7.x86_64.rpm")
- message(" wget https://github.com/apple/foundationdb/releases/download/7.3.63/foundationdb-server-7.3.63-1.el7.x86_64.rpm")
- message("-- enabled FoundationDB (whether its there or not)")
 
 endif()
 
@@ -802,6 +843,9 @@ endif()
 
 option(WITH_TSAN "build with TSAN" OFF)
 if(WITH_TSAN)
+  if(WITH_ASAN OR WITH_ASAN_LEAK)
+    message(FATAL_ERROR "WITH_TSAN cannot be combined with WITH_ASAN or WITH_ASAN_LEAK")
+  endif()
   list(APPEND sanitizers "thread")
 endif()
 
@@ -813,6 +857,9 @@ endif()
 if(sanitizers)
   find_package(Sanitizers REQUIRED ${sanitizers})
   add_compile_options(${Sanitizers_COMPILE_OPTIONS})
+  # UBSan has no compiler macro like __SANITIZE_THREAD__, so tell the code
+  # ourselves that a sanitizer is enabled.
+  add_compile_definitions(CEPH_SANITIZED)
   string(REPLACE ";" " " sanitiers_compile_flags "${Sanitizers_COMPILE_OPTIONS}")
   string(APPEND CMAKE_EXE_LINKER_FLAGS " ${sanitiers_compile_flags}")
   string(APPEND CMAKE_SHARED_LINKER_FLAGS " ${sanitiers_compile_flags}")
@@ -917,12 +964,6 @@ else()
   include(BuildBoost)
   build_boost(1.87
     COMPONENTS ${BOOST_COMPONENTS} ${BOOST_HEADER_COMPONENTS})
-  if(WITH_ASAN)
-    # Boost.Context is built ucontext-only here (context-impl=ucontext); define
-    # the matching backend tree-wide so every Boost.Context/Coroutine2 consumer
-    # agrees on it, instead of relying on per-target propagation that is easy to miss.
-    add_compile_definitions(BOOST_USE_ASAN BOOST_USE_UCONTEXT)
-  endif()
 endif()
 # Set tree-wide: the macro changes the type of bp::filesystem::path in inline
 # code, so a binary mixing both settings would be an ODR violation.

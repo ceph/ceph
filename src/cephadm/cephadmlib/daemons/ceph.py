@@ -40,6 +40,63 @@ from ..net_utils import get_hostname, get_ip_addresses
 logger = logging.getLogger()
 
 
+def _auth_entity_from_keyring(keyring: Optional[str]) -> Optional[str]:
+    """Return the first [entity] section in a keyring, if one is present."""
+    if not isinstance(keyring, str):
+        return None
+    for line in keyring.splitlines():
+        line = line.strip()
+        if len(line) > 2 and line.startswith('[') and line.endswith(']'):
+            return line[1:-1].strip()
+    return None
+
+
+def _auth_entity_from_keyring_file(keyring_path: str) -> Optional[str]:
+    """Return the first [entity] section in a keyring file, if readable."""
+    try:
+        with open(keyring_path, 'r') as f:
+            return _auth_entity_from_keyring(f.read())
+    except OSError:
+        return None
+
+
+def _valid_crash_entity(entity: str) -> bool:
+    if not entity.startswith('client.crash.') or entity == 'client.crash.':
+        return False
+    if any(char in entity for char in '/\n\r\t '):
+        return False
+    if '..' in entity:
+        return False
+    return True
+
+
+def crash_client_name(ctx: CephadmContext, ident: DaemonIdentity) -> str:
+    """Return the cephx entity ceph-crash must authenticate as.
+
+    ``get_unique_name()`` strips a domain suffix from the daemon id, but the
+    mgr creates the key as ``client.crash.<inventory host>``. On a host
+    registered by FQDN those names differ, and passing the short daemon id to
+    ``ceph-crash -n`` makes every post fail. Prefer the auth entity the mgr
+    passes in the deploy payload, then the deployed keyring (from the deploy
+    payload, or already on disk), so ``-n`` and the keyring filename match
+    the key.
+    """
+    candidates = (
+        # auth entity explicitly passed by the mgr in the deploy payload
+        getattr(ctx, 'auth_entity', None),
+        # keyring blob passed in the deploy payload
+        _auth_entity_from_keyring((fetch_configs(ctx) or {}).get('keyring')),
+        # keyring already deployed at <data_dir>/keyring
+        _auth_entity_from_keyring_file(
+            os.path.join(ident.data_dir(ctx.data_dir), 'keyring')
+        ),
+    )
+    for entity in candidates:
+        if entity and _valid_crash_entity(entity):
+            return entity
+    return 'client.crash.%s' % ident.daemon_id
+
+
 @register_daemon_form
 class Ceph(ContainerDaemonForm):
     _daemons = (
@@ -51,6 +108,7 @@ class Ceph(ContainerDaemonForm):
         'rbd-mirror',
         'crash',
         'cephfs-mirror',
+        'rgw-gap-list',
     )
 
     @classmethod
@@ -59,6 +117,7 @@ class Ceph(ContainerDaemonForm):
         return daemon_type in cls._daemons and daemon_type not in (
             'osd',
             'crash',
+            'rgw-gap-list',
         )
 
     def __init__(self, ctx: CephadmContext, ident: DaemonIdentity) -> None:
@@ -126,6 +185,8 @@ class Ceph(ContainerDaemonForm):
     def get_daemon_args(self) -> List[str]:
         if self.identity.daemon_type == 'crash':
             return []
+        if self.identity.daemon_type == 'rgw-gap-list':
+            return ['infinity']
         r = [
             '--setuser',
             'ceph',
@@ -185,12 +246,19 @@ class Ceph(ContainerDaemonForm):
             'crash',
             'ceph-exporter',
         ]:
-            # these do not search for their keyrings in a data directory
-            mounts[
-                data_dir + '/keyring'
-            ] = '/etc/ceph/ceph.client.%s.%s.keyring' % (
-                ident.daemon_type,
-                ident.daemon_id,
+            # these do not search for their keyrings in a data directory.
+            # Ceph opens /etc/ceph/$cluster.$name.keyring, where $name is the
+            # entity passed to -n. Crash keys use the inventory hostname,
+            # which is not always the daemon id.
+            if ident.daemon_type == 'crash':
+                client_name = crash_client_name(ctx, ident)
+            else:
+                client_name = 'client.%s.%s' % (
+                    ident.daemon_type,
+                    ident.daemon_id,
+                )
+            mounts[data_dir + '/keyring'] = (
+                '/etc/ceph/ceph.%s.keyring' % client_name
             )
         return mounts
 
@@ -284,6 +352,10 @@ class Ceph(ContainerDaemonForm):
         self, ctx: CephadmContext, args: List[str]
     ) -> None:
         ident = self.identity
+        if ident.daemon_type == 'rgw-gap-list':
+            # The container runs 'sleep infinity'; no ceph flags needed.
+            args.extend(self.get_daemon_args())
+            return
         if ident.daemon_type == 'rgw':
             name = 'client.rgw.%s' % ident.daemon_id
         elif ident.daemon_type == 'rbd-mirror':
@@ -291,7 +363,7 @@ class Ceph(ContainerDaemonForm):
         elif ident.daemon_type == 'cephfs-mirror':
             name = 'client.cephfs-mirror.%s' % ident.daemon_id
         elif ident.daemon_type == 'crash':
-            name = 'client.crash.%s' % ident.daemon_id
+            name = crash_client_name(ctx, ident)
         elif ident.daemon_type in ['mon', 'mgr', 'mds', 'osd']:
             name = ident.daemon_name
         else:
@@ -311,6 +383,9 @@ class Ceph(ContainerDaemonForm):
             'rgw': '/usr/bin/radosgw',
             'rbd-mirror': '/usr/bin/rbd-mirror',
             'cephfs-mirror': '/usr/bin/cephfs-mirror',
+            # rgw-gap-list: the container idles; the systemd timer
+            # does 'podman exec' to run scans.
+            'rgw-gap-list': '/usr/bin/sleep',
         }
         daemon_type = self.identity.daemon_type
         return ep.get(daemon_type) or f'/usr/bin/ceph-{daemon_type}'
@@ -503,11 +578,14 @@ echo "$DM_CRYPT_KEY" | cryptsetup luksOpen $LV_PATH $DEV_NAME
             )
             with write_new(helper_script_path, perms=0o700) as f:
                 f.write(cryptsetup_action)
+            # run the helper with bash instead of executing it, since the
+            # host's /tmp may be mounted noexec
             cryptsetup_open_container = CephContainer(
                 ctx,
                 image=ctx.image,
                 privileged=True,
-                entrypoint='/tmp/cryptsetup_action.sh',
+                entrypoint='/bin/bash',
+                args=['/tmp/cryptsetup_action.sh'],
                 volume_mounts={
                     '/dev': '/dev',
                     helper_script_path: '/tmp/cryptsetup_action.sh',
@@ -639,6 +717,28 @@ class Crash(Ceph):
             gid,
             DATA_DIR_MODE,
         )
+        return cls(ctx, ident)
+
+
+@register_daemon_form
+class RgwGapList(Ceph):
+    """Daemon form for rgw-gap-list.  The container stays running
+    via 'sleep infinity' and a systemd timer periodically execs
+    the scan script into it."""
+
+    @classmethod
+    def for_daemon_type(cls, daemon_type: str) -> bool:
+        return daemon_type == 'rgw-gap-list'
+
+    def __init__(
+        self,
+        ctx: CephadmContext,
+        ident: DaemonIdentity,
+    ) -> None:
+        super().__init__(ctx, ident)
+
+    @classmethod
+    def create(cls, ctx: CephadmContext, ident: DaemonIdentity) -> 'Ceph':
         return cls(ctx, ident)
 
 

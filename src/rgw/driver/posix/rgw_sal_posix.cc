@@ -82,7 +82,7 @@ std::string get_key_fname(rgw_obj_key& key, bool use_version)
   } else {
     oid = key.get_index_key_name();
   }
-  std::string fname = url_encode(oid, true);
+  std::string fname = path_encode(oid);
 
   if (!key.get_ns().empty()) {
     /* Namespaced objects are hidden */
@@ -113,9 +113,9 @@ static inline std::string bucket_fname(std::string name, std::optional<std::stri
   std::string bname;
 
   if (ns)
-    bname = "." + *ns + "_" + url_encode(name, true);
+    bname = "." + *ns + "_" + path_encode(name);
   else
-    bname = url_encode(name, true);
+    bname = path_encode(name);
 
   return bname;
 }
@@ -150,7 +150,7 @@ static bool decode_attr(Attrs &attrs, const char *name, F &f) {
 static inline rgw_obj_key decode_obj_key(const char* fname)
 {
   std::string dname, oname, ns; // XXX ns is unused?
-  dname = url_decode(fname);
+  dname = path_decode(fname);
   rgw_obj_key key;
   rgw_obj_key::parse_raw_oid(dname, &key);
   return key;
@@ -2080,7 +2080,7 @@ int POSIXDriver::initialize(CephContext *cct, const DoutPrefixProvider *dpp)
   lc->initialize(cct, this);
 
   if (use_lc_thread) { 
-    ret = userDB->createLCTables(dpp);
+    ret = db->createLCTables(dpp);
     if (ret < 0) {
       ldpp_dout(dpp, 0) << "Failed to create LC tables, ret=" << ret << dendl;
       return ret;
@@ -2111,7 +2111,7 @@ int POSIXDriver::get_user_by_access_key(const DoutPrefixProvider* dpp, const std
   rgw::sal::Attrs attrs;
   RGWObjVersionTracker objv_tracker;
 
-  int ret = userDB->get_user(dpp, std::string("access_key"), key, uinfo, &attrs,
+  int ret = db->get_user(dpp, std::string("access_key"), key, uinfo, &attrs,
       &objv_tracker);
 
   if (ret < 0)
@@ -2135,7 +2135,7 @@ int POSIXDriver::get_user_by_email(const DoutPrefixProvider* dpp, const std::str
   rgw::sal::Attrs attrs;
   RGWObjVersionTracker objv_tracker;
 
-  int ret = userDB->get_user(dpp, std::string("email"), email, uinfo, &attrs,
+  int ret = db->get_user(dpp, std::string("email"), email, uinfo, &attrs,
       &objv_tracker);
 
   if (ret < 0)
@@ -2167,7 +2167,7 @@ int POSIXDriver::load_account_by_id(const DoutPrefixProvider* dpp,
 {
   RGWObjVersionTracker objv_tracker;
 
-  int ret = accountDB->get_account(dpp, std::string("account_id"), std::string(id), info, &attrs,
+  int ret = db->get_account(dpp, std::string("account_id"), std::string(id), info, &attrs,
       &objv_tracker);
 
   if (ret < 0)
@@ -2187,7 +2187,7 @@ int POSIXDriver::load_account_by_name(const DoutPrefixProvider* dpp,
 {
   RGWObjVersionTracker objv_tracker;
 
-  int ret = accountDB->get_account(dpp, std::string("name"), std::string(name), info, &attrs,
+  int ret = db->get_account(dpp, std::string("name"), std::string(name), info, &attrs,
       &objv_tracker);
 
   if (ret < 0)
@@ -2206,7 +2206,7 @@ int POSIXDriver::load_account_by_email(const DoutPrefixProvider* dpp,
 {
   RGWObjVersionTracker objv_tracker;
 
-  int ret = accountDB->get_account(dpp, std::string("email"), std::string(email), info, &attrs,
+  int ret = db->get_account(dpp, std::string("email"), std::string(email), info, &attrs,
       &objv_tracker);
 
   if (ret < 0)
@@ -2223,7 +2223,7 @@ int POSIXDriver::store_account(const DoutPrefixProvider* dpp,
 			  const Attrs& attrs,
 			  RGWObjVersionTracker& objv)
 {
-  int ret = accountDB->store_account(dpp, info, exclusive, &attrs, &objv);
+  int ret = db->store_account(dpp, info, exclusive, &attrs, &objv);
 
   if (ret < 0)
     return ret;
@@ -2236,7 +2236,7 @@ int POSIXDriver::delete_account(const DoutPrefixProvider* dpp,
 			     const RGWAccountInfo& info,
 			     RGWObjVersionTracker& objv)
 {
-  int ret = accountDB->remove_account(dpp, info, &objv);
+  int ret = db->remove_account(dpp, info, &objv);
 
   if (ret < 0)
     return ret;
@@ -2252,7 +2252,7 @@ int POSIXDriver::load_owner_by_email(const DoutPrefixProvider* dpp,
 				    rgw_owner& owner)
 {
   RGWUserInfo uinfo;
-  int ret = get_user_db()->get_user(dpp, "email", std::string{email},
+  int ret = get_db()->get_user(dpp, "email", std::string{email},
 				   uinfo, nullptr, nullptr);
   if (ret < 0) {
     return ret;
@@ -2440,7 +2440,7 @@ int POSIXDriver::list_buckets(const DoutPrefixProvider* dpp, const rgw_owner& ow
       continue;
     }
     RGWBucketEnt ent;
-    ent.bucket.name = url_decode(entry->d_name);
+    ent.bucket.name = path_decode(entry->d_name);
     ent.creation_time = ceph::real_clock::from_time_t(stx.stx_btime.tv_sec);
     // TODO: ent.size and ent.count
 
@@ -2505,7 +2505,7 @@ int POSIXBucket::create(const DoutPrefixProvider* dpp,
 
 int POSIXUser::read_attrs(const DoutPrefixProvider* dpp, optional_yield y)
 {
-  return driver->get_user_db()->get_user(dpp, std::string("user_id"), this->get_id().id, this->get_info(), &(this->get_attrs()),
+  return driver->get_db()->get_user(dpp, std::string("user_id"), this->get_id().id, this->get_info(), &(this->get_attrs()),
         &(this->get_version_tracker()));
 }
 
@@ -2522,18 +2522,18 @@ int POSIXUser::merge_and_store_attrs(const DoutPrefixProvider* dpp,
 
 int POSIXUser::load_user(const DoutPrefixProvider* dpp, optional_yield y)
 {
-  return driver->get_user_db()->get_user(dpp, std::string("user_id"), this->get_id().id, this->get_info(), &(this->get_attrs()),
+  return driver->get_db()->get_user(dpp, std::string("user_id"), this->get_id().id, this->get_info(), &(this->get_attrs()),
            &(this->get_version_tracker()));
 }
 
 int POSIXUser::store_user(const DoutPrefixProvider* dpp, optional_yield y, bool exclusive, RGWUserInfo* old_info)
 {
-  return driver->get_user_db()->store_user(dpp, this->get_info(), exclusive, &(this->get_attrs()), &(this->get_version_tracker()), old_info);
+  return driver->get_db()->store_user(dpp, this->get_info(), exclusive, &(this->get_attrs()), &(this->get_version_tracker()), old_info);
 }
 
 int POSIXUser::remove_user(const DoutPrefixProvider* dpp, optional_yield y)
 {
-  return driver->get_user_db()->remove_user(dpp, this->get_info(), &(this->get_version_tracker()));
+  return driver->get_db()->remove_user(dpp, this->get_info(), &(this->get_version_tracker()));
 }
 
 int POSIXUser::verify_mfa(const std::string& mfa_str, bool* verified, const DoutPrefixProvider *dpp, optional_yield y)
@@ -2665,7 +2665,7 @@ int POSIXDriver::meta_list_keys_next(const DoutPrefixProvider *dpp, void* handle
   int ret;
   keys.clear();
   if (h->section == "user") {
-    ret = get_user_db()->list_users(dpp, h->marker, max, keys, truncated);
+    ret = get_db()->list_users(dpp, h->marker, max, keys, truncated);
     if (ret < 0) {
       return ret;
     }
@@ -3302,6 +3302,8 @@ int POSIXObject::copy_object(const ACLOwner& owner,
                               bool high_precision_time,
                               const char* if_match,
                               const char* if_nomatch,
+                              const char* dest_if_match,
+                              const char* dest_if_nomatch,
                               AttrsMod attrs_mod,
                               bool copy_if_newer,
                               Attrs& attrs,
@@ -3317,6 +3319,13 @@ int POSIXObject::copy_object(const ACLOwner& owner,
                               const DoutPrefixProvider* dpp,
                               optional_yield y)
 {
+  // the bytes are copied as they are, so they cannot be decrypted or encrypted
+  if (dp_factory && dp_factory->need_crypt()) {
+    ldpp_dout(dpp, 0) << "ERROR: cannot copy " << get_name()
+                      << ": decrypting or encrypting the data is not supported" << dendl;
+    return -ERR_NOT_IMPLEMENTED;
+  }
+
   int ret;
   POSIXBucket *db = static_cast<POSIXBucket*>(dest_bucket);
   POSIXBucket *sb = static_cast<POSIXBucket*>(src_bucket);
@@ -3326,6 +3335,11 @@ int POSIXObject::copy_object(const ACLOwner& owner,
     ldpp_dout(dpp, 0) << "ERROR: could not get bucket to copy " << get_name()
                       << dendl;
     return -EINVAL;
+  }
+  // XXX: destination conditionals are not checked by the POSIX driver yet
+  if (dest_if_match || dest_if_nomatch) {
+    ldpp_dout(dpp, 10) << "destination If-Match/If-None-Match not supported on the POSIX driver" << dendl;
+    return -ERR_NOT_IMPLEMENTED;
   }
   bool has_instance = !get_key().instance.empty();
 
@@ -4562,7 +4576,7 @@ std::string POSIXMultipartUpload::get_fname()
 {
   std::string name;
 
-  name = "." + mp_ns + "_" + url_encode(get_meta(), true);
+  name = "." + mp_ns + "_" + path_encode(get_meta());
 
   return name;
 }
@@ -4775,45 +4789,45 @@ int POSIXLifecycle::get_entry(const DoutPrefixProvider* dpp, optional_yield y,
                               const std::string& oid, const std::string& marker,
                               LCEntry& entry)
 {
-  return driver->get_user_db()->get_entry(oid, marker, entry);
+  return driver->get_db()->get_entry(oid, marker, entry);
 }
 
 int POSIXLifecycle::get_next_entry(const DoutPrefixProvider* dpp, optional_yield y,
 				   const std::string& oid, const std::string& marker,
                                    LCEntry& entry)
 {
-  return driver->get_user_db()->get_next_entry(oid, marker, entry);
+  return driver->get_db()->get_next_entry(oid, marker, entry);
 }
 
 int POSIXLifecycle::set_entry(const DoutPrefixProvider* dpp, optional_yield y,
                               const std::string& oid, const LCEntry& entry)
 {
-  return driver->get_user_db()->set_entry(oid, entry);
+  return driver->get_db()->set_entry(oid, entry);
 }
 
 int POSIXLifecycle::list_entries(const DoutPrefixProvider* dpp, optional_yield y,
 				const std::string& oid, const std::string& marker,
                                 uint32_t max_entries, std::vector<LCEntry>& entries)
 {
-  return driver->get_user_db()->list_entries(oid, marker, max_entries, entries);
+  return driver->get_db()->list_entries(oid, marker, max_entries, entries);
 }
 
 int POSIXLifecycle::rm_entry(const DoutPrefixProvider* dpp, optional_yield y,
                              const std::string& oid, const LCEntry& entry)
 {
-  return driver->get_user_db()->rm_entry(oid, entry);
+  return driver->get_db()->rm_entry(oid, entry);
 }
 
 int POSIXLifecycle::get_head(const DoutPrefixProvider* dpp, optional_yield y,
                              const std::string& oid, LCHead& head)
 {
-  return driver->get_user_db()->get_head(oid, head);
+  return driver->get_db()->get_head(oid, head);
 }
 
 int POSIXLifecycle::put_head(const DoutPrefixProvider* dpp, optional_yield y,
                              const std::string& oid, const LCHead& head)
 {
-  return driver->get_user_db()->put_head(oid, head);
+  return driver->get_db()->put_head(oid, head);
 }
 
 std::unique_ptr<LCSerializer> POSIXLifecycle::get_serializer(const std::string& lock_name,
@@ -4833,7 +4847,7 @@ rgw::sal::Driver* newPOSIXDriver(CephContext *cct)
 
   int ret = -1;
   const static std::string tenant = "default_ns";
-  if ((ret = driver->get_user_db()->Initialize("", -1)) < 0) {
+  if ((ret = driver->get_db()->Initialize("", -1)) < 0) {
     ldout(cct, 0) << "User DB initialization failed for tenant("<<tenant<<")" << dendl;
     return nullptr;
   }

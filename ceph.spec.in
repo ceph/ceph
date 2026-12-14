@@ -23,6 +23,7 @@
 %bcond_with make_check
 %bcond_with cmake_verbose_logging
 %bcond_without ceph_test_package
+%bcond_with radosgw_fdb
 %ifarch s390
 %bcond_with tcmalloc
 %else
@@ -235,6 +236,9 @@ BuildRequires:	selinux-policy-devel
 %endif
 BuildRequires:	gperf
 BuildRequires:  cmake > 3.5
+%if %{with radosgw_fdb}
+BuildRequires:  foundationdb-clients >= 7.3
+%endif
 BuildRequires:	pkgconfig(fuse3)
 BuildRequires:	git
 BuildRequires:	pkgconfig(grpc++)
@@ -422,6 +426,12 @@ BuildRequires:	python3-devel
 %endif
 %if 0%{?openruyi}
 BuildRequires:	ninja
+%endif
+%if 0%{with crimson}
+BuildRequires:	meson
+BuildRequires:	python3dist(jinja2)
+BuildRequires:	python3dist(pyelftools)
+BuildRequires:	python3dist(tabulate)
 %endif
 # distro-conditional make check dependencies
 %if 0%{with make_check}
@@ -626,6 +636,7 @@ Requires:	    libcephsqlite = %{_epoch_prefix}%{version}-%{release}
 %if 0%{?weak_deps}
 Recommends:	ceph-mgr-alerts = %{_epoch_prefix}%{version}-%{release}
 Recommends:	ceph-mgr-cephadm = %{_epoch_prefix}%{version}-%{release}
+Recommends:	ceph-mgr-ceph-secrets = %{_epoch_prefix}%{version}-%{release}
 Recommends:	ceph-mgr-cli-api = %{_epoch_prefix}%{version}-%{release}
 Recommends:	ceph-mgr-dashboard = %{_epoch_prefix}%{version}-%{release}
 Recommends:	ceph-mgr-diskprediction-local = %{_epoch_prefix}%{version}-%{release}
@@ -803,6 +814,16 @@ Requires:       openssh-clients
 %description mgr-cephadm
 ceph-mgr-cephadm is a ceph-mgr module for orchestration functions using
 the integrated cephadm deployment tool management operations.
+
+%package mgr-ceph-secrets
+BuildArch:         noarch
+Summary:           Ceph Manager module for managing secrets
+%if 0%{?suse_version}
+Group:             System/Filesystems
+%endif
+Requires:          ceph-mgr = %{_epoch_prefix}%{version}-%{release}
+%description mgr-ceph-secrets
+ceph-mgr-ceph-secrets is a ceph-mgr module providing secret management.
 
 %package mgr-cli-api
 BuildArch:      noarch
@@ -1699,7 +1720,14 @@ gRPC API as a client.
 # common
 #################################################################################
 %prep
+%if "%{getenv:CEPH_BUILD_NORMALIZE_PATHS}" == "true"
+# CI builds unpack into a version-free directory so compiler-cache keys do not
+# change with every sha (see make-debs.sh for the deb equivalent).
+%setup -q -c -T -n ceph
+tar --strip-components=1 -xof %{SOURCE0}
+%else
 %autosetup -p1 -n @TARBALL_BASENAME@
+%endif
 
 %build
 
@@ -1792,6 +1820,7 @@ cmake .. \
 %else
     -DWITH_RADOSGW_AMQP_ENDPOINT:BOOL=OFF \
 %endif
+    -DWITH_RADOSGW_FDB:BOOL=%{with radosgw_fdb} \
 %if 0%{with kafka_endpoint}
     -DWITH_RADOSGW_KAFKA_ENDPOINT:BOOL=ON \
 %else
@@ -2108,7 +2137,6 @@ exit 0
 %{_bindir}/rbd-replay-many
 %{_bindir}/rbdmap
 %{_bindir}/rgw-gap-list
-%{_bindir}/rgw-gap-list-comparator
 %{_bindir}/rgw-orphan-list
 %{_bindir}/rgw-policy-check
 %{_bindir}/rgw-policy-test
@@ -2369,6 +2397,9 @@ fi
 
 %files mgr-cephadm
 %{_datadir}/ceph/mgr/cephadm
+
+%files mgr-ceph-secrets
+%{_datadir}/ceph/mgr/ceph_secrets
 
 %files mgr-cli-api
 %{_datadir}/ceph/mgr/cli_api

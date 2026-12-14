@@ -59,6 +59,46 @@ class CephadmHttpServer(threading.Thread):
     def restart(self) -> None:
         self.cherrypy_restart_event.set()
 
+    def _read_agent_pool(self) -> Optional[Tuple[int, int]]:
+        """Return (idle workers, queued connections) of the shared /data +
+        /node-proxy Cheroot worker pool, or None if it cannot be read."""
+        adapter = self.agent_adapter
+        if not adapter:
+            return None
+        try:
+            httpserver = getattr(adapter, 'httpserver', None)
+            requests = getattr(httpserver, 'requests', None)
+            if requests is None:
+                return None
+            idle = getattr(requests, 'idle', None)
+            queued = getattr(requests, 'qsize', None)
+            if callable(idle):
+                idle = idle()
+            if callable(queued):
+                queued = queued()
+            if isinstance(idle, int) and isinstance(queued, int):
+                return idle, queued
+        except Exception as e:
+            # Must never interfere with the HTTP server lifecycle.
+            self.mgr.log.debug(f'Unable to read cephadm-agent HTTP worker pool: {e}')
+        return None
+
+    def agent_requests_queued(self) -> bool:
+        """True if connections are waiting for a free agent endpoint worker.
+        False if the queue is empty or its state is unknown."""
+        pool = self._read_agent_pool()
+        return pool is not None and pool[1] > 0
+
+    def _sample_agent_pool(self) -> Optional[Tuple[int, int]]:
+        """Sample the shared /data + /node-proxy Cheroot worker pool."""
+        stats = getattr(self.mgr, 'agent_metadata_stats', None)
+        if not stats:
+            return None
+        pool = self._read_agent_pool()
+        if pool is not None:
+            stats.record_pool(*pool)
+        return pool
+
     def _stop_adapters(self) -> None:
         adapters_to_stop = {
             'service-discovery': getattr(self, 'sd_adapter', None),
@@ -85,7 +125,8 @@ class CephadmHttpServer(threading.Thread):
             main_config: dict,
             ssl_info: Optional[dict] = None,
             extra_mounts: Optional[Any] = None,
-            logger: Optional[Any] = None
+            logger: Optional[Any] = None,
+            server_options: Optional[dict] = None,
         ) -> ServerAdapter:
             if logger:
                 logger.info(f'Starting {name} server on {bind_addr[0]}:{bind_addr[1]}...')
@@ -100,7 +141,8 @@ class CephadmHttpServer(threading.Thread):
                 tree,
                 name,
                 bind_addr,
-                ssl_info=ssl_info
+                ssl_info=ssl_info,
+                server_options=server_options,
             )
             return adapter
 
@@ -133,7 +175,8 @@ class CephadmHttpServer(threading.Thread):
                 main_config=agent_config,
                 ssl_info=agent_ssl_info,
                 extra_mounts=agent_mounts,
-                logger=self.mgr.log
+                logger=self.mgr.log,
+                server_options=self.agent.get_server_options(),
             )
 
         try:
@@ -145,7 +188,9 @@ class CephadmHttpServer(threading.Thread):
             return
 
         while not self.cherrypy_shutdown_event.is_set():
-            if self.cherrypy_restart_event.wait(timeout=0.5):
+            restart_requested = self.cherrypy_restart_event.wait(timeout=0.5)
+            self._sample_agent_pool()
+            if restart_requested:
                 self.cherrypy_restart_event.clear()
                 self.mgr.log.debug('Restarting cherrypy server...')
                 self._stop_adapters()

@@ -2,6 +2,8 @@
 Upgrading Ceph
 ==============
 
+.. _cephadm-upgrade:
+
 Cephadm can safely upgrade Ceph from one point release to the next.  For
 example, you can upgrade from v15.2.0 (the first Octopus release) to the next
 point release, v15.2.1.
@@ -64,6 +66,66 @@ The automated upgrade process follows Ceph best practices.  For example:
    cephadm to leave the autoscaler as it is. It does not turn autoscaling on.
 
 
+Upgrade image pre-pull
+======================
+
+On clusters with many hosts and large container images, pulling the target
+image from a registry on each host during the upgrade can add significant
+time. This is especially noticeable during MDS upgrades when CephFS may
+already be offline while a host still downloads the image.
+
+When enabled, cephadm pre-pulls the target image to in-scope hosts
+**before any daemon is upgraded**. Configure this with
+``mgr/cephadm/upgrade_prepull_image`` (default ``false``).
+
+The image is pulled in parallel batches on each in-scope host from the
+cluster registry (Harbor, Quay, etc.). Use this when every node already
+has registry connectivity. The existing first pull on one host still
+learns the target digest and Ceph version (and rejects a bad target)
+before the cluster-wide pre-pull; ``ceph orch upgrade start`` keeps the
+normal command timeout for that validation, and the long-timeout pull
+runs in the background on the mgr. Hosts already completed are skipped
+after a pause or mgr failover. Offline hosts and hosts in maintenance
+mode are skipped; their daemons pull the image on demand when they are
+upgraded. If pre-pull fails on any host, the
+upgrade is paused before any daemon is upgraded. Staggered upgrades
+pre-pull only on hosts in the current upgrade scope.
+
+Pulls never block the mgr's serve loop: each batch runs as a background
+task on the cephadm event loop and the serve loop polls for results (it
+sleeps between polls and is woken as soon as a pull finishes), so
+orchestration (host refresh, service deployment, health checks) keeps
+running and ``ceph orch upgrade pause`` keeps working while pulls are
+in flight. ``ceph orch upgrade stop`` cancels in-flight pulls. A batch
+whose upgrade was replaced or paused in the meantime discards its
+results; after a resume the affected hosts are pulled again, which is
+cheap for images that are already present.
+
+Enable pre-pull:
+
+.. prompt:: bash #
+
+   ceph config set mgr mgr/cephadm/upgrade_prepull_image true
+
+Disable again:
+
+.. prompt:: bash #
+
+   ceph config set mgr mgr/cephadm/upgrade_prepull_image false
+
+Optional tuning (hosts pulled per serve iteration):
+
+.. prompt:: bash #
+
+   ceph config set mgr mgr/cephadm/upgrade_prepull_max_parallel 8
+
+Optional tuning (per-host pull timeout in seconds, default 7200):
+
+.. prompt:: bash #
+
+   ceph config set mgr mgr/cephadm/upgrade_prepull_timeout 7200
+
+
 Starting the Upgrade
 ====================
 
@@ -112,6 +174,11 @@ For example, to upgrade to v20.2.3, run the following command:
 
 .. note::
 
+   Upgrade to the latest point release of the target major release, and read
+   its `release notes <https://docs.ceph.com/en/latest/releases/>`_ first.
+
+.. note::
+
     Since version v16.2.6 the Docker Hub registry is no longer used, so if you
     use Docker you have to point it to the image in the quay.io registry:
 
@@ -132,20 +199,32 @@ This process uses the ceph ``osd ok-to-upgrade`` command.
 
 Requirements:
 
-* For OSD-only upgrades, pass both ``--crush_bucket_type`` and ``--crush_bucket_name``
-  and ``--daemon-types osd`` only. Supported types today are ``host``, ``rack``,
-  and ``chassis``.
+* For OSD-only upgrades, pass ``--crush_bucket_type`` and ``--daemon-types osd``.
+  Supported bucket types today are ``host``, ``rack``, and ``chassis``.
+* ``--crush_bucket_name`` is **optional**:
+
+  * **Type and name both given:** cephadm upgrades OSDs in that one named
+    bucket only.
+  * **Type given, name omitted:** cephadm discovers every CRUSH bucket of
+    that type (via ``osd crush tree``), then upgrades them one at a time, in
+    CRUSH tree order, automatically advancing to the next bucket once the
+    current one finishes. No further operator action is needed between
+    buckets; see `Auto-iterating across all buckets of a type`_ below.
+
 * The Monitor's ``osd ok-to-upgrade`` expects the target **short** Ceph version
   (same shape as ``ceph_version_short`` in ``ceph osd metadata``).
-* If the Monitors indicate to cephadm that no OSDs in the selected CRUSH bucket
-  are okay to upgrade, cephadm will log details and then retry the operation.
+* If the Monitors indicate to cephadm that no OSDs in the current CRUSH bucket
+  are okay to upgrade, cephadm will log details and then retry the operation
+  on that same bucket; it does not skip ahead to the next bucket.
 * If the bucket parameters for a ceph ``osd ok-to-upgrade`` upgrade are not provided,
   cephadm will fall back to the default ceph osd ok-to-stop gate for OSD upgrades.
 * Bucket-scope upgrades apply only to OSDs. CRUSH buckets do not influence upgrades
   of other daemon types, for example Monitors, Managers, and MDSes.
+* The set of buckets (and their membership) is fixed when the upgrade starts.
+  Do not add, remove, or rename CRUSH buckets of the type being upgraded while
+  an upgrade is in progress.
 
-Example
--------
+Single-bucket example (type and name):
 
 .. prompt:: bash #
 
@@ -156,6 +235,43 @@ Example
 When performing OSD upgrades within this failure domain, cephadm calls
 ceph ``osd ok-to-upgrade`` with the specified bucket name, and max set to
 :confval:`mgr/cephadm/max_parallel_osd_upgrades`
+
+.. _Auto-iterating across all buckets of a type:
+
+Auto-iterating across all buckets of a type
+--------------------------------------------
+
+If an operator provides ``--crush_bucket_type`` without
+``--crush_bucket_name``, cephadm looks up every bucket of that type
+(for example every ``rack``, or every ``host``) from the current CRUSH map
+and upgrades them one at a time instead of requiring a separate
+``ceph orch upgrade start`` invocation per bucket:
+
+.. prompt:: bash #
+
+  ceph orch upgrade start --image quay.io/ceph/ceph:v21.2.1 \
+    --daemon-types osd \
+    --crush_bucket_type rack
+
+For each bucket in turn, cephadm:
+
+#. Calls ``osd ok-to-upgrade`` for the current bucket and upgrades the OSDs
+   that the Monitors report as safe to move, the same way as the
+   single-bucket case above.
+#. Once every OSD in the current bucket is on the target image, advances to
+   the next bucket in the (frozen) list and repeats.
+#. After the last bucket finishes, completes the upgrade the same way a
+   normal OSD upgrade does (for example setting ``require_osd_release`` once
+   every OSD in the cluster is on the target version).
+
+The list of buckets is captured once, when the upgrade starts, so later
+changes to the CRUSH map are not picked up mid-upgrade. This also means 
+the upgrade resumes against the same bucket list after a Manager failover, 
+continuing from the bucket that was in progress rather than restarting.
+
+``ceph orch upgrade status`` reports which bucket is currently being
+upgraded along with how many buckets in the list are already complete and
+how many remain, for example:
 
 .. warning:: Do not change the cluster's topology during an OSD upgrade phase.
    This includes the name or type of any CRUSH bucket.
@@ -237,6 +353,34 @@ You can stop the upgrade process at any time by running the following command:
 .. prompt:: bash #
 
   ceph orch upgrade stop
+
+
+.. _cephadm-downgrading:
+
+Downgrading
+===========
+
+Ceph does not support downgrading a cluster to an earlier major release.
+Cephadm refuses to start such a downgrade, and it also refuses to move a
+cluster from a stable release to a release candidate or a development release.
+When cephadm has upgraded every OSD to a new major release, it raises the
+``require_osd_release`` flag in the OSD map to that release, so no manual step
+is needed. This is a one-way step: the flag can't be lowered again, and OSDs
+from an earlier release can no longer start.
+
+Cephadm does not prevent a downgrade to an earlier point release of the same
+major release, for example from 20.2.1 to 20.2.0, but such downgrades are not
+supported. They may work in some situations and fail in others. They are not
+recommended, and they are done only at the administrator's risk. If you are
+tempted to downgrade to an earlier point release, consider instead a
+configuration workaround, or an upgrade to a later point release or a later
+major release. You can also build a local custom container image of the
+release you are running with the code fixes you need, for example by
+cherry-picking commits from a later release, and upgrade to that image as
+described in `Using Customized Container Images`_.
+
+To return to an earlier major release, deploy a new cluster at that release
+and migrate or restore the data into it.
 
 
 Post-upgrade Actions
@@ -430,6 +574,8 @@ Example: specifying services and using limit:
    * ``nfs``
    * ``nvmeof``
    * ``smb``
+   * ``haproxy``
+   * ``keepalived``
    * ``node-exporter``
    * ``prometheus``
    * ``alertmanager``

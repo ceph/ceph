@@ -4,6 +4,10 @@
  Adding/Removing OSDs
 ======================
 
+.. meta::
+   :description: Add, replace, and remove OSDs by hand on a cluster not managed by cephadm, and watch the data migrate as placement groups move.
+   :ceph-page-type: procedure
+
 .. note:: The procedures on this page are for clusters that are not
    managed by cephadm. In a cephadm-managed cluster, OSDs are added
    and removed through the orchestrator: see
@@ -210,9 +214,10 @@ Replacing an OSD
    instead: see :ref:`cephadm-replacing-an-osd`.
 
 Sometimes OSDs need to be replaced: for example, when a disk fails, or when an
-administrator wants to reprovision OSDs with a new back end (perhaps when
-switching from Filestore to BlueStore). Replacing an OSD differs from `Removing
-the OSD`_ in that the replaced OSD's ID and CRUSH map entry must be kept intact
+administrator wants to reprovision an OSD in a way that cannot be done in
+place (for example, to encrypt it, because encryption can be enabled only when
+an OSD is created). Replacing an OSD differs from `Removing the
+OSD`_ in that the replaced OSD's ID and CRUSH map entry must be kept intact
 after the OSD is destroyed for replacement.
 
 
@@ -363,6 +368,21 @@ The PG states change from ``active+clean`` to states such as
 ``ceph status`` reports misplaced objects while the data moves. The PGs return
 to ``active+clean`` when migration completes. When you are finished observing,
 press Ctrl-C to exit.
+
+To follow the drain of the OSD that you took ``out``, list the PGs that are
+still mapped to it by running a command of the following form:
+
+.. prompt:: bash $
+
+   ceph pg ls-by-osd osd.{osd-num}
+
+A PG drops off this list when its data has finished moving to other OSDs, and
+the drain is complete when the command lists no PGs. The ``PGS`` column of
+``ceph osd df`` counts the same PGs, but its usage columns, such as ``SIZE``,
+``RAW USE``, and ``%USE``, show zeros for an OSD that is ``out``, so they
+cannot show how much data remains. If you use ``ceph orch osd rm`` to remove
+OSDs, run ``ceph orch osd rm status`` instead, as described in
+:ref:`cephadm-osd-removal`.
 
 .. note:: Under certain conditions, the action of taking ``out`` an OSD
    might lead CRUSH to encounter a corner case in which some PGs remain stuck

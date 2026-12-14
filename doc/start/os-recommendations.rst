@@ -19,9 +19,11 @@ Platforms
 Ceph runs on any Linux distribution with a supported kernel and
 ``systemd``; only the distributions below get packages and testing.
 
+Container-based installs are encouraged, see :ref:`start-containers` below.
+
 +----------------+-------------------------+----------------+-------------------+-----------------+----------------+----------------+----------------+
 | Distribution   | Distribution EOL        | Squid (19.2.z) | Tentacle (20.2.z) | Umbrella (21.x) | Vampire (22.x) | W (23.x)       | X (24.x)       |
-|                |                         | EOL: Oct 2026  | EOL: Jun 2027     | EOL: May 2028   | EOL: May 2029  | EOL: May 2030  | EOL: May 2031  |
+|                |                         | EOL: Dec 2026  | EOL: Jun 2027     | EOL: Jun 2028   | EOL: Jun 2029  | EOL: Jun 2030  | EOL: Jun 2031  |
 +================+=========================+================+===================+=================+================+================+================+
 | CentOS 9       | `May 2027 <CentOS_>`_   | A              | A                 | Ae              |                |                |                |
 +----------------+-------------------------+----------------+-------------------+-----------------+----------------+----------------+----------------+
@@ -55,12 +57,14 @@ Ceph runs on any Linux distribution with a supported kernel and
 
 .. warning:: Starting with CentOS 10 Stream and onwards, CentOS will no longer be built for or tested on by the upstream Ceph project.
 
+.. _start-containers:
+
 Container Hosts
 ---------------
 
 +----------------+-------------------------+----------------+-------------------+-----------------+----------------+----------------+----------------+
 | Distribution   | Distribution EOL        | Squid (19.2.z) | Tentacle (20.2.z) | Umbrella (21.x) | Vampire (22.x) | W (23.x)       | X (24.x)       |
-|                |                         | EOL: Oct 2026  | EOL: Jun 2027     | EOL: May 2028   | EOL: May 2029  | EOL: May 2030  | EOL: May 2031  |
+|                |                         | EOL: Dec 2026  | EOL: Jun 2027     | EOL: Jun 2028   | EOL: Jun 2029  | EOL: Jun 2030  | EOL: Jun 2031  |
 +================+=========================+================+===================+=================+================+================+================+
 | CentOS 9       | `May 2027 <CentOS_>`_   | H              | H                 | H               |                |                |                |
 +----------------+-------------------------+----------------+-------------------+-----------------+----------------+----------------+----------------+
@@ -113,9 +117,12 @@ Kernel Version for Clients
      - Minimum kernel
      - Note
    * - RBD
-     - 5.3, or Enterprise Linux 8.2 (4.19 long-term at the very least)
+     - 5.3, or Enterprise Linux 9 (4.19 long-term at the very least).
+       From Tentacle, 5.11, or a distribution kernel that accepts the
+       ``ms_mode`` map option.
      - Older kernels need :ref:`CRUSH tunables <crush-map-tunables>` and
-       image features disabled on the cluster.
+       image features disabled on the cluster. From Tentacle,
+       ``rbd device map`` always passes ``ms_mode`` to the kernel.
    * - CephFS
      - See :ref:`kernel versions for CephFS <cephfs_which_kernel_version>`
      -

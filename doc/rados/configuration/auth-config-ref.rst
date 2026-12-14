@@ -326,11 +326,21 @@ this upgrade, it's necessary to do the upgrade in several steps.
 
 #. **Rotate the keys for all service daemon credentials.** These include **mon**, **mgr**, **osd**, and **mds**.
 
-   .. warning:: Changing the key will make the existing daemon unable to reauthenticate.
+   .. warning:: ``auth rotate-pending`` stores the new key as *pending*. The old
+      key keeps working until the new key is first used to authenticate, or until
+      ``auth commit-pending`` is run, whichever comes first. After that only the
+      new key is accepted. ``auth rotate-pending`` is idempotent, so re-running it
+      (for example after a mistake) returns the same pending key instead of
+      minting a new one.
+
+   .. note:: ``auth rotate-pending`` reports the current key as ``key`` and the
+      new one as ``pending key``. A daemon or client only reads ``key`` from its
+      keyring file, so the commands below build a keyring that holds the new key.
 
    .. note:: The ``mon.`` historically has not been managed by the Monitor auth database; it exists soley in each Monitor's keyring inside its data directory. This suggested rotation procedure now puts the authoritative copy in the auth database alongside other keys. The Monitor keyring persists as a fallback or emergency key.
 
-   Begin with the ``mon.`` key:
+   Begin with the ``mon.`` key. Monitors do not use a pending key to
+   authenticate with each other, so rotate this key in one step:
 
    .. code:: bash
 
@@ -365,11 +375,13 @@ this upgrade, it's necessary to do the upgrade in several steps.
 
    .. code:: bash
 
-       ceph auth rotate --key-type=aes256k $TYPE.$ID | tee keyring
+       NEW_KEY=$(ceph auth rotate-pending --key-type=aes256k --format=json $TYPE.$ID | jq -r '.[0].pending_key')
+       ceph-authtool -C keyring -n $TYPE.$ID --add-key "$NEW_KEY"
 
    .. note:: If you have updated ``auth_preferred_cipher`` then you can omit ``--key-type``.
 
-   Copy the ``keyring`` file to the machine running the daemon, then execute:
+   Copy the ``keyring`` file to the machine running the daemon. In the commands
+   below, ``$COPIED_KEYRING`` is the path of that copy. Then execute:
 
    .. code:: bash
 
@@ -377,32 +389,61 @@ this upgrade, it's necessary to do the upgrade in several steps.
 
    Adjust the above script based on where the data directory for your daemons are located.
 
-   If the daemon is an OSD created using ceph-volume the ``osd_key`` bluestore label may also
-   need to be updated. To find the device that must be passed to the bluestore tool:
+   If the daemon is an OSD created by ``ceph-volume``, you must also update the
+   ``osd_key`` BlueStore label. ``ceph-volume`` activates the OSD each time its
+   host boots, and activation rewrites the OSD's keyring file from this label.
+   If the label is wrong, the restart below still works, because the keyring
+   file has the new key, but the OSD fails to authenticate after its host next
+   boots. To find the device that must be passed to ``ceph-bluestore-tool``,
+   run:
 
    .. code:: bash
 
-       ceph-volume lvm list $OSD_ID --format json
+       ceph-volume lvm list $ID --format json
 
-   and find the ``lv_path`` field. Or, for a raw OSD:
+   and find the ``lv_path`` field of the entry whose ``type`` is ``block``.
+   If the OSD is encrypted (``ceph.encrypted`` is ``1`` in that entry's
+   ``tags``), use ``/dev/mapper/`` followed by the entry's ``lv_uuid``
+   instead, because the label is inside the encrypted volume.
+   Or, for a raw OSD:
 
    .. code:: bash
 
        ceph-volume raw list --format json
 
-   and find the ``device`` field for the OSD who's key you wish to rotate.
+   and find the ``device`` field for the OSD whose key you are rotating.
 
-   Once the device path is acquired the bluestore label can be rotated by executing:
+   Once you have the device path, write the new key to the BlueStore label. The
+   label must hold the key itself, not the path of a keyring file, so extract
+   the key from the keyring with ``ceph-authtool``:
 
    .. code:: bash
 
-       ceph-bluestore-tool --dev $DEV_PATH set-label-key --key osd_key -v $COPIED_KEYRING
+       ceph-bluestore-tool --dev $DEV_PATH set-label-key --key osd_key \
+           -v "$(ceph-authtool $COPIED_KEYRING -n osd.$ID --print-key)"
+
+   Check the label before you restart the OSD:
+
+   .. code:: bash
+
+       ceph-bluestore-tool --dev $DEV_PATH show-label | grep osd_key
+
+   The value of ``osd_key`` must be the same string as the ``key =`` line in
+   ``$COPIED_KEYRING``. If it shows anything else, such as a file path, run the
+   ``set-label-key`` command again before you go on.
 
    Finally, restart the daemon:
 
    .. code:: bash
 
        systemctl restart ceph-$TYPE@$ID
+
+   The Monitor commits the pending key once the daemon authenticates with it.
+   Run the commit anyway to make sure the old key is retired:
+
+   .. code:: bash
+
+       ceph auth commit-pending $TYPE.$ID
 
 #. **Confirm the** :ref:`auth-insecure-service-key-type` **is cleared.**
 
@@ -513,11 +554,14 @@ this upgrade, it's necessary to do the upgrade in several steps.
 
    .. code:: bash
 
-       ceph auth rotate --key-type=aes256k client.admin | tee ./client.admin.keyring
+       NEW_KEY=$(ceph auth rotate-pending --key-type=aes256k --format=json client.admin | jq -r '.[0].pending_key')
+       ceph-authtool -C ./client.admin.keyring -n client.admin --add-key "$NEW_KEY"
 
    .. note:: If you have updated ``auth_preferred_cipher`` then you can omit ``--key-type``.
 
-   .. warning:: The client.admin key is now changed. You cannot execute new Ceph commands as ``client.admin`` until you import the new key into your keyring.
+   .. note:: The old ``client.admin`` key keeps working until the new key is
+      first used or the rotation is committed. Copy the new key to every node
+      that needs it before you use it anywhere.
 
    Import the new ``client.admin`` key into your system's keyring file:
 
@@ -527,11 +571,18 @@ this upgrade, it's necessary to do the upgrade in several steps.
 
    .. warning:: Your system's keyring file may be in a different location! Check ``/etc/ceph`` and your local Ceph configuration.
 
-   Verify the key works:
+   Once the new key is on every node, verify it works. This first use commits
+   the rotation and retires the old key:
 
    .. code:: bash
 
        ceph -n client.admin -k /etc/ceph/ceph.client.admin.keyring auth ls
+
+   Commit explicitly to make sure the old key is retired:
+
+   .. code:: bash
+
+       ceph auth commit-pending client.admin
 
    If everything looks good, remove the backup key:
 
@@ -566,11 +617,21 @@ this upgrade, it's necessary to do the upgrade in several steps.
 
    .. code:: bash
 
-       ceph auth rotate --key-type=aes256k client.$ID | tee ./client.$ID.keyring
+       NEW_KEY=$(ceph auth rotate-pending --key-type=aes256k --format=json client.$ID | jq -r '.[0].pending_key')
+       ceph-authtool -C ./client.$ID.keyring -n client.$ID --add-key "$NEW_KEY"
 
    .. note:: If you have updated ``auth_preferred_cipher`` then you can omit ``--key-type``.
 
-   Then copy and import the key to each machine using that ``client.$ID`` credential.
+   Then copy and import the key to each machine using that ``client.$ID``
+   credential. The old key keeps working until the first client authenticates
+   with the new key, so finish copying the key to all machines before you
+   restart or remount any client.
+
+   Then commit the rotation to retire the old key:
+
+   .. code:: bash
+
+       ceph auth commit-pending client.$ID
 
    Once all client credentials have been upgraded, you should see the ``AUTH_INSECURE_CLIENT_KEY_TYPE`` health warning clear.
 
@@ -651,6 +712,38 @@ This can be imported into a new keyring using ``ceph-authtool``:
 
 
 .. note:: The key must be distributed to all locations where the key is in use.
+
+.. important:: ``auth rotate`` replaces the old key immediately. A client that
+   loses the reply is left without a valid key. To keep the old key valid
+   while you distribute the new one, use ``auth rotate-pending`` instead:
+
+   .. code:: bash
+
+       ceph auth rotate-pending $TYPE.$ID
+
+   This stores the new key as a *pending* key, and running the command again
+   returns the same pending key. Both keys are accepted until the new key is
+   first used to authenticate or the rotation is committed. From then on only
+   the new key is accepted. The output reports the new key as ``pending key``;
+   put that key in the keyring files that use this credential, then finish the
+   rotation with:
+
+   .. code:: bash
+
+       ceph auth commit-pending $TYPE.$ID
+
+   or discard the pending key and keep the old one with:
+
+   .. code:: bash
+
+       ceph auth clear-pending $TYPE.$ID
+
+   If a pending key is left uncommitted for longer than
+   :confval:`mon_auth_pending_key_ttl`, the
+   :ref:`auth-pending-key-not-committed` health warning is raised as a
+   reminder to finish or abandon the rotation.
+
+.. confval:: mon_auth_pending_key_ttl
 
 
 .. _cephx-older-kernel-clients:

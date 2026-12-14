@@ -342,6 +342,9 @@ struct BILogNopHandler {
   int flush() { return 0; }
 };
 
+rgw_obj_index_key rgw_list_resume_marker(const rgw_bucket_dir_entry& dirent,
+                                         bool list_versions);
+
 class RGWRados
 {
   friend class RGWGC;
@@ -876,6 +879,8 @@ public:
         int flags;
         const char *if_match{nullptr};
         const char *if_nomatch{nullptr};
+        // write only over the head whose ID tag this is, if set
+        const bufferlist *id_tag_guard{nullptr};
         std::optional<uint64_t> olh_epoch;
         ceph::real_time delete_at;
         bool canceled;
@@ -1240,6 +1245,8 @@ public:
                        bool high_precision_time,
                        const char *if_match,
                        const char *if_nomatch,
+                       const char *dest_if_match,
+                       const char *dest_if_nomatch,
                        AttrsMod attrs_mod,
                        bool copy_if_newer,
                        rgw::sal::Attrs& attrs,
@@ -1290,6 +1297,8 @@ public:
                bool high_precision_time,
                const char *if_match,
                const char *if_nomatch,
+               const char *dest_if_match,
+               const char *dest_if_nomatch,
                AttrsMod attrs_mod,
                bool copy_if_newer,
                std::map<std::string, bufferlist>& attrs,
@@ -1304,7 +1313,8 @@ public:
                rgw::sal::DataProcessorFactory *dp_factory,
                const DoutPrefixProvider *dpp,
                optional_yield y,
-               jspan_context& trace);
+               jspan_context& trace,
+               int copy_self_attempt = 0);
 
   int copy_obj_data(RGWObjectCtx& obj_ctx,
                const ACLOwner& owner,
@@ -1318,6 +1328,8 @@ public:
                uint64_t olh_epoch,
 	       ceph::real_time delete_at,
                std::string *petag,
+               const char *dest_if_match,
+               const char *dest_if_nomatch,
                rgw::sal::DataProcessorFactory *dp_factory,
                const DoutPrefixProvider *dpp,
                optional_yield y,
@@ -1403,8 +1415,7 @@ int restore_obj_from_cloud(RGWLCCloudTierCtx& tier_ctx,
                         std::map<std::string, bufferlist>& attrs,
                         std::map<std::string, bufferlist>* rmattrs,
                         optional_yield y,
-                        bool log_op,
-                        ceph::real_time set_mtime = ceph::real_clock::zero());
+                        bool log_op);
 
   int get_obj_state(const DoutPrefixProvider *dpp, RGWObjectCtx *rctx,
                     RGWBucketInfo& bucket_info, const rgw_obj& obj,

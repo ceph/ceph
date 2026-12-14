@@ -1,8 +1,10 @@
 import errno
+import json
 import logging
 import signal
 from textwrap import dedent
 from tasks.cephfs.cephfs_test_case import CephFSTestCase
+from tasks.cephfs.fuse_mount import FuseMount
 from teuthology.orchestra.run import Raw
 from teuthology.exceptions import CommandFailedError
 
@@ -423,6 +425,152 @@ class TestSnapshots(CephFSTestCase):
         self.mount_a.run_shell(["rmdir", "d0/.snap/s1"])
         self.mount_a.run_shell(["rm", "-rf", "d0"])
 
+    def _test_cap_flush_before_snap_update(self, snap_rank, nsnaps):
+        """
+        Take snaps on a dir whose inode rank <snap_rank> is auth for (so that
+        rank handles the mksnap), and right after each snap grow files in a
+        subdir pinned to rank 1, with messages between MDSs delayed on rank 1.
+        Check that no rank aborted, and from a fresh mount that every file in
+        every snap has the size it had when the snap was taken.
+        """
+        nfiles = 32
+        chunk = 4096
+        max_mds = max(2, snap_rank + 1)
+
+        # The delay queue is set up when a connection is established, so
+        # ms_inject_delay_type has to be in place before rank 1 talks to the
+        # other ranks. Messages are only delayed once the probability is
+        # raised.
+        for mds_id in self.mds_cluster.mds_ids:
+            self.fs.mds_asok(['config', 'set', 'ms_inject_delay_type', 'mds'],
+                             mds_id=mds_id)
+            self.fs.mds_asok(['config', 'set', 'ms_inject_delay_max', '6'],
+                             mds_id=mds_id)
+
+        self.fs.set_allow_new_snaps(True)
+        self.fs.set_max_mds(max_mds)
+        status = self.fs.wait_for_daemons()
+
+        # The inode of the snapped dir d0/d1 lives in d0's dirfrag, so pinning
+        # d0 makes <snap_rank> its auth. An empty directory is never
+        # exported, so create the files first.
+        snapdir = "d0/d1"
+        self.mount_a.run_shell(["mkdir", "-p", f"{snapdir}/d2"])
+        self.mount_a.run_shell_payload(f"touch {snapdir}/d2/f{{0..{nfiles - 1}}}")
+
+        # The first snap on the dir splits a new realm off the root realm. A
+        # rank sends the split only for the inodes it has caps for, so the
+        # client moves an inode into the new realm only once the rank holding
+        # its caps has handled the snap update. Until then its writes still
+        # go into the snap (snapshots are asynchronous), and the sizes checked
+        # below would not hold. Take this snap before anything is pinned,
+        # while rank 0 holds all the caps: the client then has the split
+        # before the mkdir returns, and the realm moves with the inodes when
+        # they are exported.
+        self.mount_a.run_shell(["mkdir", f"{snapdir}/.snap/s0"])
+
+        self.mount_a.setfattr("d0", "ceph.dir.pin", str(snap_rank))
+        self.mount_a.setfattr(f"{snapdir}/d2", "ceph.dir.pin", "1")
+        self._wait_subtrees([("/d0", snap_rank), (f"/{snapdir}/d2", 1)],
+                            rank="all", status=status, path="/d0")
+
+        gids = {r: self.fs.get_rank(rank=r, status=status)['gid']
+                for r in range(max_mds)}
+        rank1 = self.fs.get_rank(rank=1, status=status)
+
+        # Keep the files open throughout: the writes and fsyncs after a snap
+        # then need nothing from another rank. Anything that did (an open,
+        # say) would be queued behind the snap update on rank 1, and rank 1
+        # would learn about the snap before the cap flush.
+        #
+        # Each file is s*chunk bytes long when snap s<s> is taken. After the
+        # writes, sleep past ms_inject_delay_max so the delayed messages to
+        # rank 1 drain before the next round.
+        self.fs.mds_asok(['config', 'set', 'ms_inject_delay_probability', '1'],
+                         mds_id=rank1['name'])
+        try:
+            self.mount_a.run_python(dedent(f"""
+                import os, time
+                root = "{self.mount_a.mountpoint}"
+                fds = [os.open(os.path.join(root, "{snapdir}/d2/f%d" % i), os.O_RDWR)
+                       for i in range({nfiles})]
+                for s in range(1, {nsnaps} + 1):
+                    size = s * {chunk}
+                    for fd in fds:
+                        os.pwrite(fd, b"A" * size, 0)
+                        os.fsync(fd)
+                    t0 = time.time()
+                    os.mkdir(os.path.join(root, "{snapdir}/.snap/s%d" % s))
+                    t1 = time.time()
+                    for fd in fds:
+                        os.pwrite(fd, b"B" * ({chunk} // 2), size)
+                        os.fsync(fd)
+                    print("s%d: mksnap %.1fs, flushes %.1fs" %
+                          (s, t1 - t0, time.time() - t1), flush=True)
+                    time.sleep(8)
+                for fd in fds:
+                    os.close(fd)
+                """), timeout=900)
+        finally:
+            self.fs.mds_asok(['config', 'set', 'ms_inject_delay_probability', '0'],
+                             mds_id=rank1['name'])
+
+        # no rank may have aborted on a newly corrupt dentry
+        status = self.fs.status()
+        for r, gid in gids.items():
+            self.assertEqual(self.fs.get_rank(rank=r, status=status)['gid'], gid,
+                             f"rank {r} was replaced")
+
+        # check the snaps from a fresh client, not from cached snap inodes
+        expected = {f"{snapdir}/.snap/s{s}/d2/f{i}": s * chunk
+                    for s in range(1, nsnaps + 1) for i in range(nfiles)}
+        self.mount_a.umount_wait()
+        self.mount_a.mount_wait()
+        out = self.mount_a.run_python(dedent(f"""
+            import json, os
+            root = "{self.mount_a.mountpoint}"
+            sizes = {{}}
+            for p in {sorted(expected)!r}:
+                try:
+                    sizes[p] = os.stat(os.path.join(root, p)).st_size
+                except FileNotFoundError:
+                    sizes[p] = -1
+            print(json.dumps(sizes))
+            """))
+        sizes = json.loads(out)
+        bad = {p: sz for p, sz in sizes.items() if sz != expected[p]}
+        self.assertEqual(bad, {}, "snapshot files missing (-1) or with wrong size")
+
+        for s in range(0, nsnaps + 1):
+            self.mount_a.run_shell(["rmdir", f"{snapdir}/.snap/s{s}"])
+        self.mount_a.run_shell(["rm", "-rf", "d0"])
+
+    def test_multimds_mksnap_cap_flush_before_snap_update(self):
+        """
+        check that a cap flush following a new snap is COWed into the snap on
+        a rank that has not yet handled the snap update for it
+
+        The rank taking the snap notifies the client and sends the snap update
+        to the other ranks at the same time. Delay messages between MDSs on
+        rank 1 so that the client flushes caps (follows=<new snap>) to rank 1
+        before rank 1 learns about the snap. Rank 0 takes the snaps here.
+        """
+        self._test_cap_flush_before_snap_update(snap_rank=0, nsnaps=5)
+
+    def test_multimds_mksnap_cap_flush_before_snap_update_non_tableserver(self):
+        """
+        same as test_multimds_mksnap_cap_flush_before_snap_update, with the
+        snaps taken by a rank other than the snap tableserver (rank 0)
+
+        Rank 1 holds the cap flush and queries the snap table on rank 0. When
+        rank 2 takes the snap, the query reply (from rank 0) can reach rank 1
+        before the snap update (from rank 2) does, and already shows the snap
+        as committed. Rank 1 must keep holding the flush until it has handled
+        the snap update. Both messages are delayed by a random amount, so this
+        happens in about half of the rounds; take more snaps to hit it.
+        """
+        self._test_cap_flush_before_snap_update(snap_rank=2, nsnaps=8)
+
     def test_multimds_past_parents(self):
         """
         check if past parents are properly recorded during across authority rename
@@ -576,6 +724,81 @@ class TestSnapshots(CephFSTestCase):
             # after reducing limit we expect the new snapshot creation to fail
             pass
         self.delete_dir_and_snaps("accounts", new_limit + 1)
+
+
+class TestSnapUpdateSessionOpenRace(CephFSTestCase):
+    MDSS_REQUIRED = 2
+    CLIENTS_REQUIRED = 2
+
+    def _client_session_state(self, mount, rank):
+        sessions = mount.admin_socket(['mds_sessions'])['sessions']
+        for s in sessions:
+            if s['mds'] == rank:
+                return s['state']
+        return None
+
+    def _mds_session_state(self, client_id, rank, status=None):
+        sessions = self.fs.rank_asok(['session', 'ls'], rank=rank, status=status)
+        for s in sessions:
+            if s['id'] == client_id:
+                return s['state']
+        return None
+
+    def test_snap_update_before_session_open(self):
+        """
+        Check that the client handles a snap trace pushed on a session that
+        is open on the MDS but which the client has not seen open yet.
+        See https://tracker.ceph.com/issues/81585
+        """
+        if not isinstance(self.mount_a, FuseMount):
+            self.skipTest("Requires the userspace client")
+
+        self.fs.set_allow_new_snaps(True)
+        self.fs.set_max_mds(2)
+        status = self.fs.wait_for_daemons()
+
+        # an empty directory is not exported, so give d1 an entry
+        self.mount_b.run_shell(["mkdir", "-p", "d0", "d1/d2"])
+        self.mount_b.setfattr("d1", "ceph.dir.pin", "1")
+        self._wait_subtrees([("/d1", 1)], rank=1, path="/d1")
+
+        # mount_a was mounted while max_mds was 1 and has not touched d1
+        # since, so it has no session with rank 1 yet. (remounting with the
+        # delay set is no good: the mount's first request goes to a random
+        # rank and stalls if that is rank 1.)
+        client_id = self.mount_a.get_global_id()
+        self.assertIsNone(self._client_session_state(self.mount_a, 1))
+
+        # rank 1 opens client sessions but sits on the open reply
+        delay = 60
+        self.fs.rank_asok(['config', 'set', 'mds_inject_session_open_reply_delay',
+                           str(delay)], rank=1, status=status)
+
+        # make mount_a open a session with rank 1
+        proc = self.mount_a.run_shell(["ls", "d1"], wait=False)
+        self.wait_until_true(
+            lambda: self._mds_session_state(client_id, 1, status=status) == "open",
+            timeout=delay // 2)
+        self.assertEqual(self._client_session_state(self.mount_a, 1), "opening")
+
+        # a new snapshot makes rank 1 push the global snaprealm update to
+        # every session it has open, including mount_a's. rank 1 does so
+        # right after its snapclient learns of the commit.
+        def last_created(rank):
+            return int(self.fs.rank_asok(["dump", "snaps"], rank=rank,
+                                         status=status)["last_created"])
+        snapid = last_created(1)
+        self.mount_b.run_shell(["mkdir", "d0/.snap/s0"])
+        self.wait_until_true(lambda: last_created(1) > snapid, timeout=30)
+        self.assertEqual(self._client_session_state(self.mount_a, 1), "opening")
+
+        proc.wait()
+        self.assertEqual(self._client_session_state(self.mount_a, 1), "open")
+        self.assertIn("s0", self.mount_a.ls("d0/.snap"))
+
+        self.fs.rank_asok(['config', 'set', 'mds_inject_session_open_reply_delay',
+                           '0'], rank=1, status=status)
+        self.mount_b.run_shell(["rmdir", "d0/.snap/s0"])
 
 
 class TestMonSnapsAndFsPools(CephFSTestCase):

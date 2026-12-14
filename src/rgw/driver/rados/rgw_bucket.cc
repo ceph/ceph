@@ -873,7 +873,7 @@ static int is_versioned_instance_listable(const DoutPrefixProvider *dpp,
         listable = true;
         return 0;
       }
-      marker = entry.second.key;
+      marker = rgw_list_resume_marker(entry.second, true);
     }
   } while (result.is_truncated);
   return 0;
@@ -984,6 +984,138 @@ static int check_index_unlinked(rgw::sal::RadosStore* const rados_store,
 }
 
 /**
+ * Check for orphaned list entries in a bucket shard - list entries that
+ * don't have a corresponding instance entry. This can happen due to
+ * incomplete cleanup or data corruption. These orphaned entries cause
+ * lifecycle operations to fail with ENOENT when they try to access the
+ * instance data. If op_state.fix_index is true, we remove the orphaned
+ * plain entries from the bucket index, one operation per listing page.
+ */
+static int check_index_orphan(rgw::sal::RadosStore* const rados_store,
+                              rgw::sal::Bucket* const bucket,
+                              const DoutPrefixProvider *dpp,
+                              RGWBucketAdminOpState& op_state,
+                              RGWFormatterFlusher& flusher,
+                              const int shard,
+                              uint64_t* const count_out,
+                              optional_yield y)
+{
+  const std::string empty_delim;
+  cls_rgw_obj_key marker;
+  rgw_cls_list_ret result;
+
+  RGWRados* store = rados_store->getRados();
+  RGWRados::BucketShard bs(store);
+
+  int ret = bs.init(dpp, bucket->get_info(), bucket->get_info().layout.current_index, shard, y);
+  if (ret < 0) {
+    ldpp_dout(dpp, -1) << "ERROR bs.init(bucket=" << bucket << "): " << cpp_strerror(-ret) << dendl;
+    return ret;
+  }
+
+  *count_out = 0;
+  do {
+    librados::ObjectReadOperation op;
+    cls_rgw_bucket_list_op(op, marker, "", empty_delim, listing_max_entries,
+                           true /* list_versions */, &result);
+    bufferlist ibl;
+    ret = bs.bucket_obj.operate(dpp, std::move(op), &ibl, y);
+    if (ret < 0) {
+      ldpp_dout(dpp, -1) << "ERROR cls_rgw_bucket_list_op(): " << cpp_strerror(-ret) << dendl;
+      return ret;
+    }
+
+    // orphaned plain entries found on this listing page
+    std::set<std::string> keys_to_remove;
+    std::vector<rgw_bucket_dir_entry> orphans;
+
+    for (auto const& entry : result.dir.m) {
+      const rgw_bucket_dir_entry& dir_entry = entry.second;
+      marker = rgw_list_resume_marker(dir_entry, true);
+
+      // Skip entries without instance (non-versioned objects)
+      if (dir_entry.key.instance.empty()) {
+        continue;
+      }
+
+      // Check if the instance entry exists
+      rgw_obj obj(bucket->get_key(), dir_entry.key);
+      rgw_bucket_dir_entry instance_entry;
+      ret = store->bi_get_instance(dpp, bucket->get_info(), obj, &instance_entry, y);
+      if (ret == 0) {
+        // Instance entry exists, not an orphan
+        continue;
+      }
+      if (ret != -ENOENT) {
+        ldpp_dout(dpp, -1) << "ERROR bi_get_instance(key='" << dir_entry.key << "'): "
+                          << cpp_strerror(-ret) << dendl;
+        continue;
+      }
+
+      // Instance entry doesn't exist - this is an orphan
+      // Only process delete markers (exists=false) to avoid data loss.
+      // Data-carrying objects (exists=true) would leave RADOS data orphaned.
+      if (dir_entry.exists) {
+        ldpp_dout(dpp, 0) << "WARNING: skipping orphaned data object '" << dir_entry.key
+                         << "' (exists=true). Removing would orphan RADOS data." << dendl;
+        // Report skipped data objects in JSON output
+        if (op_state.dump_keys) {
+          Formatter* const formatter = flusher.get_formatter();
+          formatter->open_object_section("object_instance");
+          formatter->dump_string("name", dir_entry.key.name);
+          formatter->dump_string("instance", dir_entry.key.instance);
+          formatter->dump_bool("delete_marker", false);
+          formatter->dump_string("action", "skipped");
+          formatter->dump_string("reason", "data object - removing would orphan RADOS data");
+          formatter->close_section();
+          if (formatter->get_len() > FORMATTER_LEN_FLUSH_THRESHOLD) {
+            flusher.flush();
+          }
+        }
+        continue;
+      }
+
+      keys_to_remove.insert(entry.first);
+      orphans.push_back(dir_entry);
+    }
+
+    if (orphans.empty()) {
+      continue;
+    }
+
+    if (op_state.will_fix_index()) {
+      // Remove this page's orphaned plain entries from omap in one operation
+      librados::ObjectWriteOperation wop;
+      wop.omap_rm_keys(keys_to_remove);
+      ret = bs.bucket_obj.operate(dpp, std::move(wop), y);
+      if (ret < 0) {
+        ldpp_dout(dpp, -1) << "ERROR removing " << keys_to_remove.size()
+                           << " orphan plain entries: " << cpp_strerror(-ret) << dendl;
+        continue;
+      }
+    }
+
+    for (const auto& dir_entry : orphans) {
+      if (op_state.dump_keys) {
+        Formatter* const formatter = flusher.get_formatter();
+        formatter->open_object_section("object_instance");
+        formatter->dump_string("name", dir_entry.key.name);
+        formatter->dump_string("instance", dir_entry.key.instance);
+        formatter->dump_bool("delete_marker", dir_entry.is_delete_marker());
+        formatter->dump_string("action", op_state.will_fix_index() ? "removed" : "would be removed with fix option");
+        formatter->close_section();
+        if (formatter->get_len() > FORMATTER_LEN_FLUSH_THRESHOLD) {
+          flusher.flush();
+        }
+      }
+      *count_out += 1;
+    }
+  } while (result.is_truncated);
+  flusher.flush();
+  return 0;
+}
+
+/**
  * Spawns separate coroutines to check each bucket shard for unlinked
  * instance entries (and remove them if op_state.fix_index is true).
  */
@@ -1028,6 +1160,81 @@ int RGWBucket::check_index_unlinked(rgw::sal::RadosStore* const rados_store,
         if (!op_state.hide_progress) {
           ldpp_dout(dpp, 1) << "NOTICE: finished shard " << shard << " (" << shard_count <<
             " entries " << verb << ")" << dendl;
+        }
+      }
+    }, [] (std::exception_ptr eptr) {
+      if (eptr) std::rethrow_exception(eptr);
+    });
+  }
+  try {
+    context.run();
+  } catch (const std::system_error& e) {
+    return -e.code().value();
+  }
+
+  if (!op_state.hide_progress) {
+    ldpp_dout(dpp, 1) << "NOTICE: finished all shards (" << count_out <<
+      " entries " << verb << ")" << dendl;
+  }
+  if (op_state.dump_keys) {
+    formatter->close_section();
+    flusher.flush();
+  }
+  return 0;
+}
+
+/**
+ * Spawns separate coroutines to check each bucket shard for orphaned
+ * list entries (and remove them if op_state.fix_index is true).
+ */
+int RGWBucket::check_index_orphan(rgw::sal::RadosStore* const rados_store,
+                                  const DoutPrefixProvider *dpp,
+                                  RGWBucketAdminOpState& op_state,
+                                  RGWFormatterFlusher& flusher)
+{
+  const RGWBucketInfo& bucket_info = get_bucket_info();
+  if ((bucket_info.versioning_status() & BUCKET_VERSIONED) == 0) {
+    ldpp_dout(dpp, 0) << "WARNING: this command is only applicable to versioned buckets" << dendl;
+    if (op_state.dump_keys) {
+      // emit an empty JSON array so --dump-keys output is always valid JSON
+      Formatter* formatter = flusher.get_formatter();
+      formatter->open_array_section("");
+      formatter->close_section();
+      flusher.flush();
+    }
+    return 0;
+  }
+
+  Formatter* formatter = flusher.get_formatter();
+  if (op_state.dump_keys) {
+    formatter->open_array_section("");
+  }
+
+  const int max_shards = rgw::num_shards(bucket_info.layout.current_index);
+  std::string verb = op_state.will_fix_index() ? "removed" : "found";
+  uint64_t count_out = 0;
+
+  int max_aio = std::max(1, op_state.get_max_aio());
+  int next_shard = 0;
+  boost::asio::io_context context;
+  for (int i=0; i<max_aio; i++) {
+    boost::asio::spawn(context, [&](boost::asio::yield_context yield) {
+      while (true) {
+        int shard = next_shard;
+        next_shard += 1;
+        if (shard >= max_shards) {
+          return;
+        }
+        uint64_t shard_count = 0;
+        int r = ::check_index_orphan(rados_store, &*bucket, dpp, op_state, flusher, shard, &shard_count, yield);
+        if (r < 0) {
+          ldpp_dout(dpp, -1) << "ERROR: error processing shard " << shard <<
+            " check_index_orphan(): " << r << dendl;
+        }
+        count_out += shard_count;
+        if (!op_state.hide_progress) {
+          ldpp_dout(dpp, 1) << "NOTICE: finished shard " << shard << " (" << shard_count <<
+                " entries " << verb << ")" << dendl;
         }
       }
     }, [] (std::exception_ptr eptr) {
@@ -1448,6 +1655,27 @@ int RGWBucketAdminOp::check_index_unlinked(rgw::sal::RadosStore* store,
   return 0;
 }
 
+int RGWBucketAdminOp::check_index_orphan(rgw::sal::RadosStore* store,
+                                         RGWBucketAdminOpState& op_state,
+                                         RGWFormatterFlusher& flusher,
+                                         const DoutPrefixProvider *dpp)
+{
+  flusher.start(0);
+  RGWBucket bucket;
+  int ret = bucket.init(store, op_state, null_yield, dpp);
+  if (ret < 0) {
+    ldpp_dout(dpp, -1) << "bucket.init(): " << ret << dendl;
+    return ret;
+  }
+  ret = bucket.check_index_orphan(store, dpp, op_state, flusher);
+  if (ret < 0) {
+    ldpp_dout(dpp, -1) << "check_index_orphan(): " << ret << dendl;
+    return ret;
+  }
+  flusher.flush();
+  return 0;
+}
+
 int RGWBucketAdminOp::check_index(rgw::sal::Driver* driver,
 				  RGWBucketAdminOpState& op_state,
 				  RGWFormatterFlusher& flusher,
@@ -1749,6 +1977,101 @@ static int bucket_stats(rgw::sal::Driver* driver, const rgw::SiteConfig& site,
   return 0;
 }
 
+static bool format_bucket_limit_entry(const DoutPrefixProvider *dpp,
+                                      optional_yield y,
+                                      rgw::sal::Bucket& bucket,
+                                      Formatter *formatter,
+                                      size_t safe_max_objs_per_shard,
+                                      uint16_t shard_warn_pct,
+                                      bool warnings_only)
+{
+  const auto& index = bucket.get_info().get_current_index();
+  if (is_layout_indexless(index)) {
+    return false;
+  }
+
+  string bucket_ver, master_ver;
+  std::map<RGWObjCategory, RGWStorageStats> stats;
+  int ret = bucket.read_stats(dpp, y, index, RGW_NO_SHARD, &bucket_ver,
+                              &master_ver, stats, nullptr);
+  if (ret < 0) {
+    return false;
+  }
+
+  uint64_t num_objects = 0;
+  for (const auto& s : stats) {
+    num_objects += s.second.num_objects;
+  }
+
+  const uint32_t num_shards = rgw::num_shards(index.layout.normal);
+  const uint64_t objs_per_shard =
+    (num_shards) ? num_objects / num_shards : num_objects;
+
+  bool warn;
+  stringstream ss;
+  const uint64_t fill_pct = safe_max_objs_per_shard
+    ? objs_per_shard * 100 / safe_max_objs_per_shard
+    : 0;
+  if (fill_pct > 100) {
+    ss << "OVER " << fill_pct << "%";
+    warn = true;
+  } else if (fill_pct >= shard_warn_pct) {
+    ss << "WARN " << fill_pct << "%";
+    warn = true;
+  } else {
+    ss << "OK";
+    warn = false;
+  }
+
+  if (!warn && warnings_only) {
+    return false;
+  }
+
+  formatter->open_object_section("bucket");
+  formatter->dump_string("bucket", bucket.get_name());
+  formatter->dump_string("tenant", bucket.get_tenant());
+  formatter->dump_int("num_objects", num_objects);
+  formatter->dump_int("num_shards", num_shards);
+  formatter->dump_int("objects_per_shard", objs_per_shard);
+  formatter->dump_string("fill_status", ss.str());
+  formatter->close_section();
+  return true;
+}
+
+int RGWBucketAdminOp::limit_check(rgw::sal::Driver* driver,
+				  rgw::sal::Bucket& bucket,
+				  RGWFormatterFlusher& flusher, optional_yield y,
+                                  const DoutPrefixProvider *dpp,
+				  bool warnings_only)
+{
+  const size_t safe_max_objs_per_shard =
+    driver->ctx()->_conf->rgw_safe_max_objects_per_shard;
+
+  uint16_t shard_warn_pct =
+    driver->ctx()->_conf->rgw_shard_warning_threshold;
+  if (shard_warn_pct > 100) {
+    shard_warn_pct = 90;
+  }
+
+  Formatter *formatter = flusher.get_formatter();
+  flusher.start(0);
+
+  formatter->open_array_section("users");
+  formatter->open_object_section("user");
+  formatter->dump_string("user_id", to_string(bucket.get_info().owner));
+  formatter->open_array_section("buckets");
+
+  format_bucket_limit_entry(dpp, y, bucket, formatter, safe_max_objs_per_shard,
+                            shard_warn_pct, warnings_only);
+
+  formatter->close_section();
+  formatter->close_section();
+  formatter->close_section();
+  formatter->flush(cout);
+
+  return 0;
+}
+
 int RGWBucketAdminOp::limit_check(rgw::sal::Driver* driver,
 				  RGWBucketAdminOpState& op_state,
 				  const std::list<std::string>& user_ids,
@@ -1788,59 +2111,14 @@ int RGWBucketAdminOp::limit_check(rgw::sal::Driver* driver,
         return ret;
 
       for (const auto& ent : listing.buckets) {
-	uint64_t num_objects = 0;
-
 	std::unique_ptr<rgw::sal::Bucket> bucket;
 	ret = driver->load_bucket(dpp, ent.bucket, &bucket, y);
 	if (ret < 0)
 	  continue;
 
-	const auto& index = bucket->get_info().get_current_index();
-	if (is_layout_indexless(index)) {
-	  continue; // indexless buckets don't have stats
-	}
-
-	/* need stats for num_entries */
-	string bucket_ver, master_ver;
-	std::map<RGWObjCategory, RGWStorageStats> stats;
-	ret = bucket->read_stats(dpp, y, index, RGW_NO_SHARD, &bucket_ver, &master_ver, stats, nullptr);
-
-	if (ret < 0)
-	  continue;
-
-	for (const auto& s : stats) {
-	  num_objects += s.second.num_objects;
-	}
-
-	const uint32_t num_shards = rgw::num_shards(index.layout.normal);
-	uint64_t objs_per_shard =
-	  (num_shards) ? num_objects/num_shards : num_objects;
-	{
-	  bool warn;
-	  stringstream ss;
-	  uint64_t fill_pct = objs_per_shard * 100 / safe_max_objs_per_shard;
-	  if (fill_pct > 100) {
-	    ss << "OVER " << fill_pct << "%";
-	    warn = true;
-	  } else if (fill_pct >= shard_warn_pct) {
-	    ss << "WARN " << fill_pct << "%";
-	    warn = true;
-	  } else {
-	    ss << "OK";
-	    warn = false;
-	  }
-
-	  if (warn || !warnings_only) {
-	    formatter->open_object_section("bucket");
-	    formatter->dump_string("bucket", bucket->get_name());
-	    formatter->dump_string("tenant", bucket->get_tenant());
-	    formatter->dump_int("num_objects", num_objects);
-	    formatter->dump_int("num_shards", num_shards);
-	    formatter->dump_int("objects_per_shard", objs_per_shard);
-	    formatter->dump_string("fill_status", ss.str());
-	    formatter->close_section();
-	  }
-	}
+	format_bucket_limit_entry(dpp, y, *bucket, formatter,
+                                  safe_max_objs_per_shard, shard_warn_pct,
+                                  warnings_only);
       }
       formatter->flush(cout);
     } while (!listing.next_marker.empty()); /* foreach: bucket */
@@ -3173,9 +3451,16 @@ int RGWBucketInstanceMetadataHandler::put_prepare(
     bci.info.bucket.explicit_placement = old_bci->info.bucket.explicit_placement;
     bci.info.placement_rule = old_bci->info.placement_rule;
 
-    // reject metadata with empty logs, since logs not being empty is
-    // an invariant assumed broadly in codebase
+    /* keep existing layout logs */
     if (bci.info.layout.logs.empty()) {
+      bci.info.layout.logs = old_bci->info.layout.logs;
+    }
+
+    // reject metadata with empty logs, since logs not being empty is
+    // an invariant assumed broadly in codebase. indexless buckets are
+    // created without logs (see init_default_bucket_layout()), so the
+    // invariant does not apply to them
+    if (!bci.info.is_indexless() && bci.info.layout.logs.empty()) {
       ldpp_dout(dpp, 0) << "ERROR: " << __func__ <<
         "(): bucket info's layout logs may not be empty" << dendl;
       return -EINVAL;

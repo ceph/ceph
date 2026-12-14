@@ -338,7 +338,9 @@ void Server::dispatch(const cref_t<Message> &m)
   // handle_peer_request()/handle_client_session() will wait if necessary
   if (m->get_type() == CEPH_MSG_CLIENT_REQUEST && !mds->is_active()) {
     const auto &req = ref_cast<MClientRequest>(m);
-    if (mds->is_reconnect() || mds->get_want_state() == CEPH_MDS_STATE_RECONNECT) {
+    // requests from another mds have no session, they wait for active below
+    if (!req->get_source().is_mds() &&
+	(mds->is_reconnect() || mds->get_want_state() == CEPH_MDS_STATE_RECONNECT)) {
       Session *session = mds->get_session(req);
       if (!session || (!session->is_open() && !sessionclosed_isok)) {
 	dout(5) << "session is closed, dropping " << req->get_reqid() << dendl;
@@ -973,7 +975,24 @@ void Server::_session_logged(Session *session, uint64_t state_seq, bool open, ve
       reply->metric_spec = supported_metric_spec;
     }
     session->auth_caps.get_cap_auths(&reply->cap_auths);
-    mds->send_message_client(reply, session);
+    auto delay = g_conf().get_val<double>("mds_inject_session_open_reply_delay");
+    if (unlikely(delay > 0)) {
+      // the session is open here, but the client is not told so until the
+      // reply goes out; pushes to the session meanwhile race the reply.
+      dout(0) << __func__ << " delaying session open reply to "
+	      << session->info.inst << " by " << delay << "s (injected)" << dendl;
+      int64_t session_id = session->get_client().v;
+      mds->timer.add_event_after(delay, new LambdaContext([this, session_id, reply](int r) {
+	    ceph_assert(ceph_mutex_is_locked_by_me(mds->mds_lock));
+	    Session *session = mds->sessionmap.get_session(entity_name_t::CLIENT(session_id));
+	    if (!session || !session->is_open()) {
+	      return;
+	    }
+	    mds->send_message_client(reply, session);
+	  }));
+    } else {
+      mds->send_message_client(reply, session);
+    }
     if (mdcache->is_readonly()) {
       auto m = make_message<MClientSession>(CEPH_SESSION_FORCE_RO);
       mds->send_message_client(m, session);
@@ -2734,7 +2753,8 @@ void Server::handle_client_reply(const cref_t<MClientReply> &reply)
   ceph_assert(reply->is_safe());
   ceph_tid_t tid = reply->get_tid();
 
-  if (mds->internal_client_requests.count(tid) == 0) {
+  auto it = mds->internal_client_requests.find(tid);
+  if (it == mds->internal_client_requests.end()) {
     dout(1) << " no pending request on tid " << tid << dendl;
     return;
   }
@@ -2746,7 +2766,28 @@ void Server::handle_client_reply(const cref_t<MClientReply> &reply)
     dout(5) << " unknown client op " << reply->get_op() << dendl;
   }
 
-  mds->internal_client_requests.erase(tid);
+  // a stopping mds waits for each stray it migrates, see
+  // MDCache::shutdown_export_strays(). -EAGAIN comes from
+  // MDCache::request_forward(): the rename was not done, so migrate
+  // the stray again.
+  inodeno_t again;
+  bool retry = false;
+  if (reply->get_result() == -EAGAIN && mds->is_stopping()) {
+    auto req = dynamic_cast<StrayManager::StrayEvalRequest*>(it->second.get());
+    if (req) {
+      auto dnl = req->dentry->get_projected_linkage();
+      if (dnl->is_primary()) {
+	again = dnl->get_inode()->ino();
+	retry = true;
+      }
+    }
+  }
+
+  // releases the dentry
+  mds->internal_client_requests.erase(it);
+
+  if (retry)
+    mdcache->shutdown_export_stray_finish(again);
 }
 
 void Server::handle_osd_map()
@@ -3604,8 +3645,20 @@ CDentry* Server::prepare_stray_dentry(const MDRequestRef& mdr, CInode *in)
 
   CDentry *straydn = mdr->straydn;
   if (straydn) {
-    ceph_assert(straydn->get_name() == straydname);
-    return straydn;
+    if (straydn->get_name() == straydname)
+      return straydn;
+
+    /*
+     * The victim inode changed since the stray dentry was prepared
+     * (e.g. a concurrent rename replaced the target inode while this
+     * request was deferred with its locks dropped), so the cached
+     * stray dentry no longer matches this request.  Drop it and
+     * prepare a fresh one for the current victim.
+     */
+    dout(10) << __func__ << ": cached stray dentry " << *straydn
+             << " no longer matches " << *in << dendl;
+    mdr->unpin(straydn);
+    mdr->straydn = nullptr;
   }
   CDir *straydir = mdcache->get_stray_dir(in);
 
@@ -3668,6 +3721,16 @@ CInode* Server::prepare_new_inode(const MDRequestRef& mdr, CDir *dir, inodeno_t 
                  << dendl;
       }
     } else {
+      if (_useino && !mds->inotable->is_projected_free(_useino)) {
+        // The ino is not in the session's prealloc_inos any more, e.g. the
+        // session was closed in reconnect or evicted before its replayed
+        // create runs (mds_replay_unsafe_with_closed_session), and the
+        // closed session's delegated inos are not free in the inotable.
+        // Allocate a new one.
+        dout(10) << "prepare_new_inode " << _useino
+                 << " is not free, allocating a new ino" << dendl;
+        _useino = 0;
+      }
       mdr->alloc_ino =
        _inode->ino = mds->inotable->project_alloc_id(_useino);
       if (mdcache->test_and_clear_taken_inos(_inode->ino)) {
@@ -5342,6 +5405,26 @@ void Server::handle_client_readdir(const MDRequestRef& mdr)
 // INODE UPDATES
 
 
+/*
+ * alternate_name on a remote dentry does not touch the inode. The
+ * inode's auth may be another MDS, and journal_dirty_inode would cow
+ * the primary link there.
+ */
+class C_MDS_remote_dentry_update_finish : public ServerLogContext {
+  CDentry *dn;
+  version_t pv;
+public:
+  C_MDS_remote_dentry_update_finish(Server *s, const MDRequestRef& r,
+                                    CDentry *d, version_t v) :
+    ServerLogContext(s, r), dn(d), pv(v) {}
+  void finish(int r) override {
+    ceph_assert(r == 0);
+    dn->mark_dirty(pv, mdr->ls);
+    mdr->apply();
+    server->respond_to_request(mdr, 0);
+  }
+};
+
 /* 
  * finisher for basic inode updates
  */
@@ -5919,6 +6002,10 @@ void Server::handle_client_setlayout(const MDRequestRef& mdr)
   // add the old pool to the inode
   pi.inode->add_old_pool(old_layout.pool_id);
   pi.inode->version = cur->pre_dirty();
+  // a new pool needs the backtrace, and the old pools need the new pool id
+  if (layout.pool_id != old_layout.pool_id) {
+    pi.inode->update_backtrace();
+  }
   pi.inode->ctime = mdr->get_op_stamp();
   if (mdr->get_op_stamp() > pi.inode->rstat.rctime)
     pi.inode->rstat.rctime = mdr->get_op_stamp();
@@ -5963,7 +6050,15 @@ bool Server::xlock_policylock(const MDRequestRef& mdr, CInode *in, bool want_lay
 CInode* Server::try_get_auth_inode(const MDRequestRef& mdr, inodeno_t ino)
 {
   CInode *in = mdcache->get_inode(ino);
-  if (!in || in->state_test(CInode::STATE_PURGING)) {
+  if (!in) {
+    // A request that waited for an export to finish runs again after the
+    // inode has left the cache with its subtree. Look for the rank that has
+    // it now, as rdlock_path_pin_ref() does, rather than answer ESTALE.
+    dout(10) << __func__ << " " << ino << " is not in cache, looking for it" << dendl;
+    mdcache->find_ino_peers(ino, new C_MDS_TryFindInode(this, mdr, mdcache, ino));
+    return nullptr;
+  }
+  if (in->state_test(CInode::STATE_PURGING)) {
     respond_to_request(mdr, -ESTALE);
     return nullptr;
   }
@@ -6360,6 +6455,7 @@ void Server::handle_client_setvxattr(const MDRequestRef& mdr, CInode *cur)
            << " bytes on " << *cur
            << dendl;
 
+  CDentry *dn = 0;
   CInode::mempool_inode *pip = nullptr;
   string rest;
 
@@ -6946,6 +7042,63 @@ void Server::handle_client_setvxattr(const MDRequestRef& mdr, CInode *cur)
       c.set_encoding(c.get_default_encoding());
     }
     dout(20) << "set encoding: " << c << dendl;
+  } else if (name == "ceph.alternate_name"sv) {
+    if (value == ""sv) {
+      respond_to_request(mdr, -EINVAL);
+      return;
+    }
+    if (!mdr->dn[0].empty()) {
+      dn = mdr->dn[0].back();
+    } else {
+      dn = cur->get_projected_parent_dn();
+    }
+
+    if (!dn) {
+      respond_to_request(mdr, -EINVAL);
+      return;
+    }
+
+    if (value.size() > alternate_name_max) {
+      dout(10) << " alternate_name longer than " << alternate_name_max << dendl;
+      respond_to_request(mdr, -ENAMETOOLONG);
+      return;
+    }
+
+    if (dn->get_alternate_name() == value) {
+      // name is already set with same value, this is a noop.
+      respond_to_request(mdr, 0);
+      return;
+    }
+
+    if (dn->get_alternate_name().size()) {
+      respond_to_request(mdr, -EPERM);
+      return;
+    }
+
+    if (dn->get_projected_linkage()->is_remote()) {
+      // The named link is not the inode's primary. Journal this dentry
+      // only; cowing the primary would target a different link.
+      mdr->ls = mdlog->get_current_segment();
+      EUpdate *le = new EUpdate(mdlog, "set vxattr alternate_name");
+      le->metablob.add_client_req(req->get_reqid(), req->get_oldest_client_tid());
+
+      CDir *dir = dn->get_dir();
+      auto pf = dir->project_fnode(mdr);
+      mdcache->journal_cow_dentry(mdr.get(), &le->metablob, dn);
+      dn->set_alternate_name(value);
+      version_t pv = dn->pre_dirty();
+      pf->version = pv;
+      le->metablob.add_dir_context(dir);
+      le->metablob.add_dir(dir, true);
+      le->metablob.add_remote_dentry(dn, true);
+
+      journal_and_reply(mdr, cur, dn, le,
+                        new C_MDS_remote_dentry_update_finish(this, mdr, dn, pv));
+      return;
+    }
+
+    auto pi = cur->project_inode(mdr);
+    pip = pi.inode.get();
   } else {
     dout(10) << " unknown vxattr " << name << dendl;
     respond_to_request(mdr, -EINVAL);
@@ -6964,11 +7117,19 @@ void Server::handle_client_setvxattr(const MDRequestRef& mdr, CInode *cur)
   mdr->ls = mdlog->get_current_segment();
   EUpdate *le = new EUpdate(mdlog, "set vxattr layout");
   le->metablob.add_client_req(req->get_reqid(), req->get_oldest_client_tid());
-  mdcache->predirty_journal_parents(mdr, &le->metablob, cur, 0, PREDIRTY_PRIMARY);
-  mdcache->journal_dirty_inode(mdr.get(), &le->metablob, cur);
 
+  CDir *dn_dir = 0;
+  if (dn)
+    dn_dir = dn->get_dir();
+
+  mdcache->predirty_journal_parents(mdr, &le->metablob, cur, dn_dir, PREDIRTY_PRIMARY);
+  if (dn && name == "ceph.alternate_name"sv) {
+    mdcache->journal_cow_dentry(mdr.get(), &le->metablob, dn);
+    dn->set_alternate_name(value);
+  }
+  mdcache->journal_dirty_inode(mdr.get(), &le->metablob, cur);
   auto* c = new C_MDS_inode_update_finish(this, mdr, cur, false, false, adjust_realm);
-  journal_and_reply(mdr, cur, 0, le, c);
+  journal_and_reply(mdr, cur, dn, le, c);
   return;
 }
 
@@ -7162,6 +7323,21 @@ void Server::handle_client_setxattr(const MDRequestRef& mdr)
 
   // is a ceph virtual xattr?
   if (is_ceph_vxattr(name)) {
+    if (name == "ceph.alternate_name"sv) {
+      // Per-dentry field. Lock the link the client named.
+      CDentry *dn = rdlock_path_xlock_dentry(mdr, false, true, false);
+      if (!dn)
+        return;
+
+      CInode *cur = dn->get_projected_linkage()->get_inode();
+      if (!cur) {
+        respond_to_request(mdr, -ESTALE);
+        return;
+      }
+      handle_client_setvxattr(mdr, cur);
+      return;
+    }
+
     // can't use rdlock_path_pin_ref because we need to xlock snaplock/policylock
     CInode *cur = try_get_auth_inode(mdr, req->get_filepath().get_ino());
     if (!cur)
@@ -9354,6 +9530,17 @@ void Server::handle_client_rename(const MDRequestRef& mdr)
 {
   const auto& req = mdr->client_request;
   dout(7) << "handle_client_rename " << *req << dendl;
+
+  // a real forward happens while traversing the paths, before they are locked.
+  // A request from an mds is dropped, not sent on, so the target rank is only
+  // logged.
+  if (req->get_source().is_mds() &&
+      !(mdr->locking_state & MutationImpl::PATH_LOCKED) &&
+      g_conf().get_val<bool>("mds_inject_rename_forward")) {
+    dout(5) << " injecting a forward of a rename from mds" << dendl;
+    mdcache->request_forward(mdr, req->get_source().num());
+    return;
+  }
 
   filepath destpath = req->get_filepath();
   filepath srcpath = req->get_filepath2();
@@ -12230,16 +12417,33 @@ void Server::handle_client_file_blockdiff(const MDRequestRef& mdr)
 
   dout(10) << __func__ << dendl;
 
-  // no real need to rdlock_path_pin_ref() since the caller holds an
-  // open ref, but we need the snapped inode.
   const filepath& refpath1 = mdr->get_filepath();
+  const filepath& refpath2 = mdr->get_filepath2();
+  if (!refpath1.is_last_snap() || !refpath2.is_last_snap()) {
+    dout(10) << __func__ << ": not a snapshot path: " << refpath1
+	     << " vs " << refpath2 << " req=" << req << dendl;
+    respond_to_request(mdr, -EINVAL);
+    return;
+  }
+  // Only in2 decides where the request runs. The two snapshot versions can
+  // have different auth ranks (e.g. a snapped inode left in the file's old
+  // parent directory), so requiring auth for both could forward the request
+  // back and forth. MDCache::file_blockdiff() handles a non-auth in1.
   CInode* in1 = rdlock_path_pin_ref(mdr, refpath1, false, true);
   if (!in1) {
     return;
   }
-  const filepath& refpath2 = mdr->get_filepath2();
-  CInode* in2 = rdlock_path_pin_ref(mdr, refpath2, false, true);
+  snapid_t snapid1 = mdr->snapid;
+  CInode* in2 = rdlock_path_pin_ref(mdr, refpath2, true, false);
   if (!in2) {
+    return;
+  }
+  snapid_t snapid2 = mdr->snapid;
+
+  if (in1->is_ambiguous_auth()) {
+    dout(10) << __func__ << ": waiting for single auth on " << *in1 << dendl;
+    CF_MDS_RetryRequestFactory cf(mdcache, mdr, true);
+    in1->add_waiter(CInode::WAIT_SINGLEAUTH, cf.build());
     return;
   }
 
@@ -12249,24 +12453,33 @@ void Server::handle_client_file_blockdiff(const MDRequestRef& mdr)
     return;
   }
 
-  dout(20) << __func__ << ": in1=" << *in1 << dendl;
-  dout(20) << __func__ << ": in2=" << *in2 << dendl;
+  // Snapshots must be supplied oldest first. The paths come from the
+  // client, so reject the request rather than trip the assertion in
+  // MDCache::file_blockdiff().
+  if (snapid1 > snapid2) {
+    dout(10) << __func__ << ": snapshots out of order: snapid1=" << snapid1
+	     << " snapid2=" << snapid2 << " req=" << req << dendl;
+    respond_to_request(mdr, -EINVAL);
+    return;
+  }
+
+  dout(20) << __func__ << ": snapid1=" << snapid1 << " in1=" << *in1
+           << " snapid2=" << snapid2 << " in2=" << *in2 << dendl;
 
   auto scan_idx = (uint64_t)req->head.args.blockdiff.scan_idx;
   auto max_objects = (uint32_t)req->head.args.blockdiff.max_objects;
 
   C_MDS_file_blockdiff_finish *ctx = new C_MDS_file_blockdiff_finish(this, mdr, in2, scan_idx);
 
-  if (in1 == in2) {
-    // does not matter if the inodes are snapped or refer to the head
-    // version -- both snaps are same.
+  if (in1 == in2 && snapid1 == snapid2) {
     dout(10) << __func__ << ": no diffs between snaps" << dendl;
     handle_file_blockdiff_finish(mdr, in2, ctx->block_diff, 0);
     delete ctx;
     return;
   }
 
-  mdcache->file_blockdiff(in1, in2, &(ctx->block_diff), max_objects, ctx);
+  mdcache->file_blockdiff(in1, snapid1, in2, snapid2,
+                          &(ctx->block_diff), max_objects, ctx);
 }
 
 void Server::handle_file_blockdiff_finish(const MDRequestRef& mdr, CInode *in, const BlockDiff &block_diff,
@@ -12507,9 +12720,15 @@ void Server::_readdir_diff(
   // fragments - there is no way to identify specific snapshot for the last entry.
   // The following vars denote the potential rollback position for such a case.
   // Fixes: https://tracker.ceph.com/issues/72518
+  //
+  // The budget never rolls back the group at the start of the reply,
+  // since an empty reply would leave the client nowhere to resume from.
+  // That group is sent whole; if it exceeds the budget, the reply ends
+  // after it.
   string last_name;
   size_t rollback_pos = 0;
   size_t rollback_num = 0;
+  bool over_budget = false;
 
   bool waiting = false;
   bool end = build_snap_diff(
@@ -12527,7 +12746,16 @@ void Server::_readdir_diff(
       // provide the first snapid for removed entries and
       // the last one for existent ones
       effective_snapid = exists ? snapid : snapid_prev;
-      if ((int)(dnbl.length() + name.length() + sizeof(__u32) + sizeof(LeaseStat)) > bytes_left) {
+      // in the group at the start of the reply?
+      const bool first_group =
+        numfiles == 0 || (name == last_name && rollback_num == 0);
+      if (over_budget && !first_group) {
+	dout(10) << " over budget, stopping at " << dnbl.length()
+		 << " > " << bytes_left << dendl;
+	return false;
+      }
+      if (!first_group &&
+          (int)(dnbl.length() + name.length() + sizeof(__u32) + sizeof(LeaseStat)) > bytes_left) {
 	dout(10) << " ran out of room for name, stopping at " << dnbl.length() << " < " << bytes_left << dendl;
         if (name == last_name) {
 	  bufferlist keep;
@@ -12552,20 +12780,25 @@ void Server::_readdir_diff(
 
       // inode
       dout(10) << "inc inode " << *in << " snap "	<< effective_snapid << dendl;
-      int r = in->encode_inodestat(dnbl, mdr->session, realm, effective_snapid, bytes_left - (int)dnbl.length());
+      // 0: no limit
+      int r = in->encode_inodestat(dnbl, mdr->session, realm, effective_snapid,
+        first_group ? 0 : bytes_left - (int)dnbl.length());
       if (r < 0) {
 	// chop off dn->name, lease
 	dout(10) << " ran out of room, stopping at "
 	         << start_len << " < " << bytes_left << dendl;
 	bufferlist keep;
 
-	keep.substr_of(dnbl, 0,
-          name == last_name ? rollback_pos : start_len);
+	if (name == last_name) {
+	  keep.substr_of(dnbl, 0, rollback_pos);
+	  numfiles = rollback_num;
+	} else {
+	  keep.substr_of(dnbl, 0, start_len);
+	}
 	dnbl.swap(keep);
 
         last_name.clear();
         rollback_pos = 0;
-        numfiles = rollback_num;
         rollback_num = 0;
 	return false;
       }
@@ -12576,10 +12809,35 @@ void Server::_readdir_diff(
         rollback_pos = start_len;
         rollback_num = numfiles;
       }
+      if (first_group && (int)dnbl.length() > bytes_left) {
+	dout(10) << " sending " << name << " beyond the budget, "
+		 << dnbl.length() << " > " << bytes_left << dendl;
+	over_budget = true;
+      }
       // touch dn
       mdcache->lru.lru_touch(dn);
       ++numfiles;
       return true;
+    },
+    [&](CDentry* dn) {
+      // build_snap_diff() ends the reply before dn without encoding it.
+      // If the reply ends with entries of the same name, drop them as
+      // well, or the next request would resume after that name and skip
+      // dn. Only the encoding needs undoing: entries of a snapshot get
+      // null leases and no caps. If the reply is left empty, the request
+      // waits for dn's inode instead.
+      if (dn->get_name() != last_name)
+        return;
+      dout(10) << " dropping entries for " << last_name
+               << " before stopping, " << dnbl.length() << " -> "
+               << rollback_pos << dendl;
+      bufferlist keep;
+      keep.substr_of(dnbl, 0, rollback_pos);
+      dnbl.swap(keep);
+      last_name.clear();
+      rollback_pos = 0;
+      numfiles = rollback_num;
+      rollback_num = 0;
     },
     &waiting);
 
@@ -12607,6 +12865,7 @@ bool Server::build_snap_diff(
   unsigned diff_mask,
   const bufferlist& dnbl,
   std::function<bool (CDentry*, CInode*, bool)> add_result_cb,
+  std::function<void (CDentry*)> stop_before_cb,
   bool *waiting)
 {
   struct EntryInfo {
@@ -12722,7 +12981,127 @@ bool Server::build_snap_diff(
   auto it = !skip_key ? dir->begin() : dir->upper_bound(*skip_key);
 
   diff_mask = diff_mask != 0 ? diff_mask : CEPH_SNAPDIFF_MTIME; // to preserve backward compatibility with the original impl.
+
+  // Batch pending snapflushes from the current entry to the end of the
+  // fragment when the scan encounters an unreadable filelock. Replies that
+  // need no snapflush can then stop at their page boundary without walking
+  // the rest of the fragment again.
+  auto await_pending_snapflushes = [&](auto start) -> bool {
+    auto file_rdlock_target = [&](CInode *in) -> SimpleLock* {
+      SimpleLock *lock = &in->filelock;
+      // A snap inode's filelock in LOCK_SNAP_SYNC does not gather client caps.
+      // Kick the head filelock while it still holds them.
+      if (!in->is_head() && in->is_auth() &&
+	  lock->get_state() == LOCK_SNAP_SYNC) {
+	CInode *head = mdcache->get_inode(in->ino());
+	if (head) {
+	  SimpleLock *hlock = &head->filelock;
+	  if (hlock->get_state() != LOCK_SYNC) {
+	    lock = hlock;
+	  }
+	}
+      }
+      return lock;
+    };
+
+    std::set<SimpleLock*> seen;
+    std::vector<SimpleLock*> pending_locks;
+    int visited = 0;
+    const int hb_grace = mds->heartbeat_reset_grace();
+    for (auto jit = start; jit != dir->end(); ++jit) {
+      if (hb_grace > 0 && (++visited % hb_grace) == 0) {
+	mds->heartbeat_reset();
+      }
+
+      CDentry *dn = jit->second;
+      if (dn->state_test(CDentry::STATE_PURGING)) {
+	continue;
+      }
+      if (dn->last < snapid_prev || dn->first > snapid ||
+	  (snapid_prev < dn->first && dn->last < snapid)) {
+	continue;
+      }
+
+      bool dnp = dn->use_projected(client, mdr);
+      CDentry::linkage_t *dnl =
+	dnp ? dn->get_projected_linkage() : dn->get_linkage();
+      if (dnl->is_null()) {
+	continue;
+      }
+
+      CInode *in = dnl->get_inode();
+      if (!in && dnl->is_remote()) {
+	in = mdcache->get_inode(dnl->get_remote_ino());
+      }
+      if (!in || in->is_dir() || in->ino() == CEPH_INO_CEPH) {
+	continue;
+      }
+      if (!snapflush_pending(in)) {
+	continue;
+      }
+
+      SimpleLock *lock = file_rdlock_target(in);
+      if (!seen.insert(lock).second) {
+	continue;
+      }
+      pending_locks.push_back(lock);
+    }
+
+    if (pending_locks.empty()) {
+      return true;
+    }
+
+    MDSGatherBuilder gather(g_ceph_context);
+    visited = 0;
+    for (SimpleLock *lock : pending_locks) {
+      if (hb_grace > 0 && (++visited % hb_grace) == 0) {
+	mds->heartbeat_reset();
+      }
+
+      const client_t anon = -1;
+      if (lock->can_rdlock(anon)) {
+	continue;
+      }
+      mds->locker->_rdlock_kick(lock, true);
+      if (lock->can_rdlock(anon)) {
+	continue;
+      }
+
+      const int wait_on =
+	(lock->get_parent()->is_auth() && lock->is_stable()) ?
+	SimpleLock::WAIT_RD :
+	SimpleLock::WAIT_STABLE;
+      lock->add_waiter(wait_on, gather.new_sub());
+      // A lock already unstable and held for a journal flush makes no
+      // progress until the log is flushed. rdlock_start does the same.
+      mds->locker->nudge_log(lock);
+    }
+
+    if (!gather.has_subs()) {
+      return true;
+    }
+
+    if (gather.num_subs_remaining() == 0) {
+      gather.set_finisher(new C_MDSInternalNoop);
+      gather.activate();
+      return true;
+    }
+
+    dout(10) << __func__ << " waiting for " << gather.num_subs_remaining()
+	     << " snapflushes on " << *dir
+	     << " snap " << snapid_prev << " vs. " << snapid << dendl;
+    mds->locker->drop_locks(mdr.get());
+    mdr->drop_local_auth_pins();
+
+    gather.set_finisher(new C_MDS_RetryRequest(mdcache, mdr));
+    gather.activate();
+    if (waiting)
+      *waiting = true;
+    return false;
+  };
+
   while(it != dir->end()) {
+    auto current = it;
     CDentry* dn = it->second;
     dout(20) << __func__ << " " << it->first << "->" << *dn << dendl;
     ++it;
@@ -12750,8 +13129,8 @@ bool Server::build_snap_diff(
     // better for the MDS to do the work, if we think the client will stat any of these files.
     if (dnl->is_remote() && !in) {
       in = mdcache->get_inode(dnl->get_remote_ino());
-      dout(20) << __func__ << " remote in: " << *in << " ino " << std::hex << dnl->get_remote_ino() << std::dec << dendl;
       if (in) {
+	dout(20) << __func__ << " remote in: " << *in << dendl;
 	dn->link_remote(dnl, in);
       } else if (dn->state_test(CDentry::STATE_BADREMOTEINO)) {
 	dout(10) << "skipping bad remote ino on " << *dn << dendl;
@@ -12763,6 +13142,9 @@ bool Server::build_snap_diff(
 	    mdcache->lru.lru_touch(p.second);
 	}
 
+	// don't split the entries with dn's name between two replies
+	stop_before_cb(dn);
+
 	// already issued caps and leases, reply immediately.
 	if (dnbl.length() > 0) {
 	  mdcache->open_remote_dentry(dn, dnp, new C_MDSInternalNoop);
@@ -12771,6 +13153,8 @@ bool Server::build_snap_diff(
 	} else {
 	  mds->locker->drop_locks(mdr.get());
 	  mdr->drop_local_auth_pins();
+	  if (waiting)
+	    *waiting = true;
 	  mdcache->open_remote_dentry(dn, dnp, new C_MDS_RetryRequest(mdcache, mdr));
 	}
 	return false;
@@ -12784,7 +13168,7 @@ bool Server::build_snap_diff(
       // hence need to insert the previous entry if any immediately.
       if (before.dn) {
 	if (!insert_deleted(before)) {
-	  break;
+	  return false;
 	}
       }
 
@@ -12801,9 +13185,20 @@ bool Server::build_snap_diff(
       }
       bool r = add_result_cb(dn, in, exists);
       if (!r) {
-	break;
+	return false;
       }
     } else {
+      if (snapid_prev < dn->first && snapid > dn->last) {
+	dout(20) << __func__ << " skipping inner modification " << dn->get_name() << " "
+	  << dn->first << "/" << dn->last << dendl;
+	continue;
+      }
+
+      if (snapflush_pending(in) && !in->filelock.can_rdlock(-1) &&
+	  !await_pending_snapflushes(current)) {
+	return false;
+      }
+
       if (snapid_prev >= dn->first && snapid <= dn->last) {
         // A multiversion inode can be COWed without COWing its dentry.
         // Do not infer that the inode is unchanged solely because this
@@ -12813,7 +13208,7 @@ bool Server::build_snap_diff(
         bool locked = false;
         if (snapflush_pending(in)) {
           if (before.valid() && !insert_deleted(before))
-            break;
+            return false;
           if (!rdlock_file_start(in))
             return false;
           locked = true;
@@ -12862,7 +13257,7 @@ bool Server::build_snap_diff(
 
         // Preserve hash/name ordering if a deleted entry is pending.
         if (before.valid() && !insert_deleted(before))
-          break;
+          return false;
 
         if (attrs_known) {
           dout(20) << __func__
@@ -12880,16 +13275,12 @@ bool Server::build_snap_diff(
         }
 
         if (!add_result_cb(dn, in, true))
-          break;
+          return false;
         continue;
-      } else if (snapid_prev < dn->first && snapid > dn->last) {
-	dout(20) << __func__ << " skipping inner modification " << dn->get_name() << " "
-	  << dn->first << "/" << dn->last << dendl;
-	continue;
       }
       if (before.valid() && before.dn->get_name() != dn->get_name()) {
         if (!insert_deleted(before)) {
-          break;
+          return false;
         }
         before.reset();
       }
@@ -12905,7 +13296,7 @@ bool Server::build_snap_diff(
 		     << dn->first << "/" << dn->last
 		     << dendl;
 	    if (!insert_deleted(before)) {
-	      break;
+	      return false;
 	    }
 	    before.reset();
 	  } else {
@@ -12954,12 +13345,12 @@ bool Server::build_snap_diff(
 	ceph_assert(snapid >= dn->first && snapid <= dn->last);
       }
       if (!add_result_cb(dn, in, true)) {
-	break;
+	return false;
       }
     }
   }
-  if (before.dn) {
-    insert_deleted(before);
+  if (before.dn && !insert_deleted(before)) {
+    return false;
   }
-  return it == dir->end();
+  return true;
 }

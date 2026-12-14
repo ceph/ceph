@@ -46,9 +46,9 @@ export class HostService extends ApiClient {
     super();
   }
 
-  list(params: any, facts: string): Observable<object[]> {
+  list(params: any, facts: string, includeServiceInstances: boolean = false): Observable<object[]> {
     params = params.set('facts', facts);
-    params = params.set('include_service_instances', false);
+    params = params.set('include_service_instances', includeServiceInstances);
     return this.http
       .get<object[]>(this.baseURL, {
         headers: { Accept: this.getVersionHeaderValue(1, 2) },
@@ -196,6 +196,17 @@ export class HostService extends ApiClient {
       return undefined;
     }
     return memoryKb * 1024;
+  }
+
+  /**
+   * Sums host memory in raw bytes (sum-then-format). Skips hosts without
+   * usable memory_total_kb. Returns undefined when no host contributes.
+   */
+  getHostsTotalMemoryBytes(hosts: HostFactsCapacitySource[] = []): number | undefined {
+    return hosts.reduce<number | undefined>((total, host) => {
+      const memoryBytes = this.getTotalMemoryBytes(host);
+      return memoryBytes === undefined ? total : (total ?? 0) + memoryBytes;
+    }, undefined);
   }
 
   /**

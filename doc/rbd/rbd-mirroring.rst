@@ -26,9 +26,6 @@ capability is available in two modes:
   scenario. Any partially applied set of deltas will be rolled back at the 
   moment of failover.
 
-.. note:: journal-based mirroring requires the Ceph Jewel release or later;
-   snapshot-based mirroring requires the Ceph Octopus release or later.
-
 .. note:: All instances of the term "namespace" in this document refer to RBD
    namespaces.
 
@@ -72,9 +69,11 @@ Pool<rados_renaming_a_pool>` for instructions on renaming pools.
 See the `rbd`_ manpage for additional details of how to connect to different
 Ceph clusters.
 
+.. _rbd-mirroring-cluster-names:
+
 .. note:: The cluster name in the following examples corresponds to a Ceph
-   configuration file of the same name (e.g. /etc/ceph/site-b.conf).  See the
-   `ceph-conf`_ documentation for how to configure multiple clusters.  Note
+   configuration file of the same name (e.g. /etc/ceph/site-b.conf).  See
+   :ref:`ceph-runtime-config` for how to configure multiple clusters.  Note
    that ``rbd-mirror`` does **not** require the source and destination clusters
    to have unique internal names; both can and should call themselves ``ceph``.
    The config `files` that ``rbd-mirror`` needs for local and remote clusters
@@ -125,9 +124,10 @@ command and the pool name::
 
         rbd mirror pool disable {pool-name}
 
-When mirroring is disabled on a pool in this way, mirroring will also be
-disabled on any images (within the pool) for which mirroring was enabled
-explicitly.
+Before mirroring can be disabled on a pool, its peers must be removed with the
+``mirror pool peer remove`` command. In ``image`` mode, mirroring must also be
+disabled on each image for which it was enabled explicitly. In ``pool`` mode,
+disabling mirroring on the pool also disables it on the images.
 
 For example::
 
@@ -156,6 +156,12 @@ on site-a::
         $ rbd --cluster site-a mirror pool peer bootstrap create --site-name site-a image-pool
         eyJmc2lkIjoiOWY1MjgyZGItYjg5OS00NTk2LTgwOTgtMzIwYzFmYzM5NmYzIiwiY2xpZW50X2lkIjoicmJkLW1pcnJvci1wZWVyIiwia2V5IjoiQVFBUnczOWQwdkhvQmhBQVlMM1I4RmR5dHNJQU50bkFTZ0lOTVE9PSIsIm1vbl9ob3N0IjoiW3YyOjE5Mi4xNjguMS4zOjY4MjAsdjE6MTkyLjE2OC4xLjM6NjgyMV0ifQ==
 
+.. warning:: The token holds the CephX key of the ``client.rbd-mirror-peer``
+   user, which can read and write every pool of the cluster that created the
+   token. Treat it as a secret: copy it to the peer cluster over a secure
+   channel, keep any file that holds it readable only by its owner, and
+   delete it after the import.
+
 To manually import the bootstrap token created by another cluster with ``rbd``,
 specify the ``mirror pool peer bootstrap import`` command, the pool name, a file
 path to the created token (or '-' to read from standard input), along with an
@@ -167,20 +173,22 @@ to rx-only for unidirectional mirroring)::
 
 For example, on site-b::
 
+        $ touch token && chmod 600 token
         $ cat <<EOF > token
         eyJmc2lkIjoiOWY1MjgyZGItYjg5OS00NTk2LTgwOTgtMzIwYzFmYzM5NmYzIiwiY2xpZW50X2lkIjoicmJkLW1pcnJvci1wZWVyIiwia2V5IjoiQVFBUnczOWQwdkhvQmhBQVlMM1I4RmR5dHNJQU50bkFTZ0lOTVE9PSIsIm1vbl9ob3N0IjoiW3YyOjE5Mi4xNjguMS4zOjY4MjAsdjE6MTkyLjE2OC4xLjM6NjgyMV0ifQ==
         EOF
         $ rbd --cluster site-b mirror pool peer bootstrap import --site-name site-b image-pool token
+        $ rm token
 
 Add Cluster Peer Manually
 -------------------------
 
-Cluster peers can be specified manually if desired or if the above bootstrap
-commands are not available with the currently installed Ceph release.
+Cluster peers can be specified manually if desired.
 
 The remote ``rbd-mirror`` daemon will need access to the local cluster to
 perform mirroring. A new local Ceph user should be created for the remote
-daemon to use. To `create a Ceph user`_, with ``ceph`` specify the
+daemon to use. To :ref:`create a Ceph user <rados_ops_adding_a_user>`,
+with ``ceph`` specify the
 ``auth get-or-create`` command, user name, monitor caps, and OSD caps::
 
         $ ceph auth get-or-create client.rbd-mirror-peer mon 'profile rbd-mirror-peer' osd 'profile rbd'
@@ -204,20 +212,39 @@ the addresses of the peer cluster's monitors, in addition to a keyring for
 ``{client-name}`` located in the default or configured keyring search paths
 (e.g. ``/etc/ceph/{cluster-name}.{client-name}.keyring``).
 
+The ``{cluster-name}`` in a peer specification (``site-b`` in the example
+above) is the peer's site name. The ``rbd-mirror`` daemon also uses it to find
+the peer's configuration file and keyring on the local host, but it is not the
+remote cluster's internal name. Do not give either cluster a vanity name for
+mirroring. Cluster vanity names are deprecated (see :ref:`ceph-metavariables`),
+so both clusters should keep the default name ``ceph``, and existing clusters
+with vanity names should be retrofitted to the default name. See :ref:`the note
+about cluster names <rbd-mirroring-cluster-names>` above.
+
 Alternatively, the peer cluster's monitor and/or client key can be securely
 stored within the local Ceph monitor ``config-key`` store. To specify the
 peer cluster connection attributes when adding a mirroring peer, use the
 ``--remote-mon-host`` and ``--remote-key-file`` optionals. For example::
 
         $ cat <<EOF > remote-key-file
-        AQAeuZdbMMoBChAAcj++/XUxNOLFaWdtTREEsw==
+        AQAeuZdbMMoBChAA1701burm45h4v3dtTREEsw==
         EOF
         $ rbd --cluster site-a mirror pool peer add image-pool client.rbd-mirror-peer@site-b --remote-mon-host 192.168.1.1,192.168.1.2 --remote-key-file remote-key-file
         $ rbd --cluster site-a mirror pool info image-pool --all
-        Mode: pool
-        Peers: 
-          UUID                                 NAME   CLIENT                 MON_HOST                KEY                                      
-          587b08db-3d33-4f32-8af8-421e77abb081 site-b client.rbd-mirror-peer 192.168.1.1,192.168.1.2 AQAeuZdbMMoBChAAcj++/XUxNOLFaWdtTREEsw== 
+        Mode: image
+        Site Name: site-a
+        Mirror UUID: 7c51df2a-c4e8-4b2a-9e43-5d4fd5a1b0e1
+        Remote Namespace:
+
+        Peer Sites:
+
+        UUID: 587b08db-3d33-4f32-8af8-421e77abb081
+        Name: site-b
+        Mirror UUID:
+        Direction: rx-tx
+        Client: client.rbd-mirror-peer
+        Mon Host: 192.168.1.1,192.168.1.2
+        Key: AQAeuZdbMMoBChAA1701burm45h4v3dtTREEsw==
 
 Remove Cluster Peer
 -------------------
@@ -409,11 +436,55 @@ For example::
 
         $ rbd --cluster site-a mirror image snapshot image-pool/image-1
 
-By default up to ``5`` mirror-snapshots will be created per-image. The most
-recent mirror-snapshot is automatically pruned if the limit is reached.
-The limit can be overridden via the ``rbd_mirroring_max_mirroring_snapshots``
-configuration option if required. Additionally, mirror-snapshots are
-automatically deleted when the image is removed or when mirroring is disabled.
+Mirror-snapshots are system snapshots that RBD manages for mirroring, not a
+snapshot history. The secondary cluster has a single non-primary image, not
+one copy per mirror-snapshot: the ``rbd-mirror`` daemon brings that image up
+to the state of each mirror-snapshot in turn, whether it was created manually
+or by a schedule. A mirror-snapshot is removed after it is no longer needed,
+and all of them are removed when the image is removed or when mirroring is
+disabled.
+
+User snapshots of the primary image are mirrored too. Each mirror-snapshot
+records the user snapshots that exist when it is created, and when the
+``rbd-mirror`` daemon syncs it, the daemon creates those user snapshots on the
+non-primary image and removes the ones that were removed from the primary
+image. Changes to user snapshots therefore reach the secondary cluster with
+the next mirror-snapshot.
+
+The ``rbd_mirroring_max_mirroring_snapshots`` configuration option (default
+``5``, minimum ``3``) limits only the number of mirror-snapshots on the
+primary image that a peer's ``rbd-mirror`` daemon has not yet finished with.
+It does not limit user snapshots, and it is not a retention setting. The limit
+is reached only when the daemon falls behind, for example while it is stopped
+or when mirror-snapshots are created faster than they can be synced. If
+creating a mirror-snapshot puts that number over the limit, the newest of the
+older mirror-snapshots is unlinked from that peer and is removed if no other
+peer needs it. The others are kept because the daemon might still be syncing
+from them, and the changes in the removed mirror-snapshot are synced as part
+of the next one.
+
+``rbd snap ls`` does not list mirror-snapshots. To see them, for example when
+troubleshooting, add ``--all`` and run the command on both clusters. In the
+``NAMESPACE`` column, a mirror-snapshot of the primary image lists the UUIDs
+of the peers that still need it, and a mirror-snapshot of the non-primary
+image shows the mirror UUID of the primary pool, the ID of the matching
+primary mirror-snapshot, and whether it is fully copied. For example::
+
+        $ rbd --cluster site-a snap ls --all image-pool/image-1
+        SNAPID  NAME                                                                                       SIZE    PROTECTED  TIMESTAMP                 NAMESPACE
+             4  before-upgrade                                                                             10 GiB             Wed Nov 25 09:12:41 2026  user
+             5  .mirror.primary.c8a3a7f4-2b1e-4d39-9b5e-6f0d2e7a1c44.0f3b9d62-8c47-4a1e-b2d5-7e94c1a6f830  10 GiB             Wed Nov 25 09:13:05 2026  mirror (primary peer_uuids:[587b08db-3d33-4f32-8af8-421e77abb081])
+        $ rbd --cluster site-b snap ls --all image-pool/image-1
+        SNAPID  NAME                                                                                           SIZE    PROTECTED  TIMESTAMP                 NAMESPACE
+             3  before-upgrade                                                                                 10 GiB             Wed Nov 25 09:13:19 2026  user
+             4  .mirror.non_primary.c8a3a7f4-2b1e-4d39-9b5e-6f0d2e7a1c44.9e2c51d7-3a86-4f0b-a4c9-1d58e6b7f203  10 GiB             Wed Nov 25 09:13:19 2026  mirror (non-primary peer_uuids:[] 7c51df2a-c4e8-4b2a-9e43-5d4fd5a1b0e1:5 copied)
+
+.. warning:: Do not remove mirror-snapshots by hand. ``rbd snap purge`` and
+   ``rbd snap rm`` with a snapshot name act only on user snapshots, but
+   ``rbd snap rm --snap-id`` also removes a mirror-snapshot of the primary
+   image. If the mirror-snapshot that the non-primary image was last synced to
+   is removed, the ``rbd-mirror`` daemon reports a split-brain and stops
+   mirroring the image until a `force resync command`_ is issued.
 
 Mirror-snapshots can also be automatically created on a periodic basis if
 mirror-snapshot schedules are defined. The mirror-snapshot can be scheduled
@@ -528,7 +599,7 @@ the ``mirror pool promote`` command along with the pool name::
 
 For example::
 
-        $ rbd --cluster site-a mirror pool promote image-pool
+        $ rbd --cluster site-b mirror pool promote image-pool
 
 .. tip:: Since the primary / non-primary status is per-image, it is possible to
    have two clusters split the I/O load and stage failover / failback.
@@ -593,22 +664,21 @@ For example::
 rbd-mirror Daemon
 =================
 
-The two ``rbd-mirror`` daemons are responsible for watching image journals on
-the remote, peer cluster and replaying the journal events against the local
-cluster. The RBD image journaling feature records all modifications to the
-image in the order they occur. This ensures that a crash-consistent mirror of
-the remote image is available locally.
+Each ``rbd-mirror`` daemon is responsible for watching image journals or
+mirror-snapshots on the remote, peer cluster and applying the journal events or
+snapshot deltas to the local cluster. The RBD image journaling feature records
+all modifications to the image in the order they occur. This ensures that a
+crash-consistent mirror of the remote image is available locally.
 
 The ``rbd-mirror`` daemon is available within the optional ``rbd-mirror``
 distribution package.
 
 .. important:: Each ``rbd-mirror`` daemon requires the ability to connect
    to both clusters simultaneously.
-.. warning:: Pre-Luminous releases: only run a single ``rbd-mirror`` daemon per
-   Ceph cluster.
 
 Each ``rbd-mirror`` daemon should use a unique Ceph user ID. To
-`create a Ceph user`_, with ``ceph`` specify the ``auth get-or-create``
+:ref:`create a Ceph user <rados_ops_adding_a_user>`,
+with ``ceph`` specify the ``auth get-or-create``
 command, user name, monitor caps, and OSD caps::
 
   ceph auth get-or-create client.rbd-mirror.{unique id} mon 'profile rbd-mirror' osd 'profile rbd'
@@ -622,12 +692,84 @@ The ``rbd-mirror`` can also be run in foreground by ``rbd-mirror`` command::
 
   rbd-mirror -f --log-file={log_path}
 
+Containerized and cephadm Deployments
+-------------------------------------
+
+An ``rbd-mirror`` daemon that runs in a container, including one that cephadm
+deploys, can read only the files that are mounted in its container. Cephadm
+mounts the local cluster's configuration file and the daemon's own keyring,
+but no configuration file or keyring for the peer cluster.
+
+The simplest way to give such a daemon what it needs to connect to the peer
+cluster is to store the peer's monitor addresses and CephX key in the local
+cluster's monitor ``config-key`` store. The
+``mirror pool peer bootstrap import`` command does this automatically (see
+`Bootstrap Peers`_), as do the ``--remote-mon-host`` and ``--remote-key-file``
+options of ``mirror pool peer add`` (see `Add Cluster Peer Manually`_). The
+``rbd-mirror`` daemon reads these values from the local cluster, so it does
+not need a configuration file or keyring for the peer cluster. To check that
+they are stored, run ``rbd mirror pool info {pool-name} --all`` and look for
+the ``Mon Host`` and ``Key`` fields.
+
+Cephadm creates a CephX user for each ``rbd-mirror`` daemon that it deploys,
+so the ``ceph auth get-or-create`` and ``systemctl`` steps above are not
+needed. To deploy ``rbd-mirror`` daemons on a cluster that cephadm manages,
+run a command of the following form on that cluster::
+
+        ceph orch apply rbd-mirror --placement={placement-spec}
+
+For example, to deploy one ``rbd-mirror`` daemon on each of two hosts::
+
+        $ ceph orch apply rbd-mirror --placement="host1 host2"
+
+See :ref:`orchestrator-cli-placement-spec` for the placement syntax and
+:ref:`orchestrator-cli-service-spec` for service specifications.
+
+If you prefer to give the daemons a configuration file and keyring for the
+peer cluster instead, add them to the ``rbd-mirror`` service specification
+with ``custom_configs`` (see :ref:`cephadm-custom-config-files`). Name the
+files after the peer's site name. The daemon looks for
+``/etc/ceph/{cluster-name}.conf`` and
+``/etc/ceph/{cluster-name}.{client-name}.keyring``, as described in
+`Add Cluster Peer Manually`_, so files with these names need no other
+settings. Cephadm mounts the local cluster's ``ceph.conf`` and the daemon's
+keyring as individual files, not the whole ``/etc/ceph`` directory, so those
+mounts do not hide the files. For example, for the peer added with
+``client.rbd-mirror-peer@site-b``:
+
+.. code-block:: yaml
+
+    service_type: rbd-mirror
+    placement:
+      hosts:
+        - host1
+        - host2
+    custom_configs:
+      - mount_path: /etc/ceph/site-b.conf
+        content: |
+          [global]
+          mon_host = 192.168.1.1,192.168.1.2
+      - mount_path: /etc/ceph/site-b.client.rbd-mirror-peer.keyring
+        content: |
+          [client.rbd-mirror-peer]
+              key = AQAeuZdbMMoBChAA1701burm45h4v3dtTREEsw==
+
+Apply the specification, and then redeploy the daemons so that cephadm mounts
+the files::
+
+        $ ceph orch apply -i rbd-mirror.yaml
+        $ ceph orch redeploy rbd-mirror
+
+.. note:: With ``custom_configs``, the peer's CephX key is stored in the
+   cephadm service specification and appears in the output of
+   ``ceph orch ls --export``. With the ``config-key`` method, the key is kept
+   in the monitor ``config-key`` store and is not part of the service
+   specification.
+
 .. _rbd: ../../man/8/rbd
-.. _ceph-conf: ../../rados/configuration/ceph-conf/#running-multiple-clusters
 .. _explicitly enabled: #enable-image-mirroring
 .. _configured separately: #namespace-configuration
 .. _bootstrap token: #bootstrap-peers
 .. _force resync command: #force-image-resync
 .. _demote the image: #image-promotion-and-demotion
-.. _create a Ceph user: ../../rados/operations/user-management#add-a-user
 .. _mirror-snapshots: #create-image-mirror-snapshots

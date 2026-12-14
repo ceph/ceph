@@ -19,6 +19,7 @@ pages hold the numbers you need while you plan.
    ceph-cluster-components
    quick-start-cephadm
    quick-rbd
+   quick-rgw
    Hardware Recommendations <hardware-recommendations>
    minimum-hardware
    hardware-cpu-memory
@@ -44,6 +45,8 @@ Read these before you install anything.
   cluster on one machine, for learning and testing.
 - :ref:`Creating and Mounting a Block Device <quick-rbd>`: a first block
   device on the new cluster.
+- :ref:`Storing Objects with the Ceph Object Gateway <quick-rgw>`: a first S3
+  bucket on the new cluster.
 
 .. rubric:: Look Up
 

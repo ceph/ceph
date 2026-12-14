@@ -192,6 +192,45 @@ When *not* using a mix of fast and slow devices, there is no requirement to
 create separate logical volumes for ``block.db`` or ``block.wal``. BlueStore
 will automatically colocate these devices within the space of ``block``.
 
+Checking DB Usage
+=================
+
+To see how much of an OSD's ``block.db`` device is in use, and whether BlueFS
+has spilled RocksDB data over to the slow ``block`` device, run the following
+command:
+
+.. prompt:: bash #
+
+   ceph tell osd.N bluestore bluefs device info
+
+For each device, the output gives its ``total`` size, its ``free`` space, and
+the space that BlueFS uses on it (``bluefs_used``). On an OSD with a separate
+DB device, BlueFS space in use on the slow device is spillover.
+
+For a breakdown, run ``ceph tell osd.N bluefs stats``. Its table shows how much
+space each kind of BlueFS file (``log``, ``db.wal``, ``db``, and ``db.slow``)
+uses on each device (``WAL``, ``DB``, and ``SLOW``). The ``bluefs`` performance
+counters ``db_total_bytes``, ``db_used_bytes``, and ``slow_used_bytes`` give
+the same totals:
+
+.. prompt:: bash #
+
+   ceph tell osd.N perf dump bluefs
+
+With ``ceph-exporter`` running, Prometheus has these counters for every OSD as
+``ceph_bluefs_db_total_bytes``, ``ceph_bluefs_db_used_bytes``, and
+``ceph_bluefs_slow_used_bytes``, labeled with ``ceph_daemon``. On OSDs with a
+separate DB device, ``ceph_bluefs_slow_used_bytes > 0`` shows the ones that have
+spilled over.
+
+To see the size of each RocksDB level, set ``rocksdb_perf`` and
+``rocksdb_collect_compaction_stats`` to ``true`` for the OSD, run ``ceph tell
+osd.N dump_objectstore_kv_stats``, and then set both back to ``false``.
+
+When an OSD spills over, the cluster raises the ``BLUEFS_SPILLOVER`` health
+check: see :doc:`/rados/operations/health-checks` and
+:doc:`/rados/bluestore/bluefs-spillover-cleaner`.
+
 Automatic Cache Sizing
 ======================
 
@@ -214,6 +253,16 @@ the values specified in the ``bluestore_cache_meta_ratio`` and
 .. confval:: osd_memory_expected_fragmentation
 .. confval:: osd_memory_cache_min
 .. confval:: osd_memory_cache_resize_interval
+
+A placement group always uses the same data cache shard, so the shards fill
+unevenly. By default, shards that hold more data get a larger part of the data
+cache budget, so the whole budget can be used. The data cache asks the memory
+autotuner for the bytes beyond an even split at the lowest priority, so it
+grows into memory no other cache claims and never takes another cache's recent
+content. Disable ``bluestore_cache_data_shard_weighted`` to split evenly. The
+split by bytes held also applies when ``bluestore_cache_autotune`` is disabled.
+
+.. confval:: bluestore_cache_data_shard_weighted
 
 
 Manual Cache Sizing
@@ -379,6 +428,112 @@ Throttling
 .. confval:: bluestore_throttle_cost_per_io_hdd
 .. confval:: bluestore_throttle_cost_per_io_ssd
 
+.. _bluestore-discard:
+
+Discard (TRIM)
+==============
+
+Flash storage cannot overwrite data in place. An SSD must erase a block of
+flash before it can write to that block again, and the drive's firmware
+reclaims space in the background through garbage collection. When BlueStore
+frees space, for example after an object is deleted or overwritten, it can send
+the device a *discard* request for that range: TRIM on SATA SSDs, UNMAP on SAS
+SSDs, and Deallocate on NVMe SSDs. A discard tells the drive that it no longer
+needs to preserve the data in that range, which can make its garbage collection
+more efficient and help it sustain write performance.
+
+Discards are disabled by default. Discard requests are costly for many drives
+and can increase the latency of client operations. A single thread that sends
+discards might not keep up with the rate at which an OSD writes to its devices.
+How well a drive handles discards depends heavily on its model, vendor, and
+firmware, and many drives perform well without discards.
+
+Consider enabling discards for drives whose performance degrades without them,
+especially under workloads that often create and delete data, such as CI
+systems that create and delete many RBD volumes. Updating such a drive to the
+latest available firmware can also help, because newer firmware often improves
+the drive's garbage collection and its handling of discards.
+
+Some drives, especially older ones, do not implement discard properly. Before
+you enable discards for many OSDs, update one drive of each SKU to the latest
+available firmware and enable discards only on the OSD that uses that drive.
+Use that OSD as a canary: watch its latency (for example, with
+``ceph osd perf``) and the cluster's health before you enable discards on other
+OSDs that use drives of the same SKU.
+
+BlueStore sends discards only to devices that report support for them. To check
+whether the devices of an OSD support discards, run a command of the following
+form:
+
+.. prompt:: bash $
+
+   ceph osd metadata osd.<id> | grep support_discard
+
+A value of ``1`` means that the device supports discards.
+
+:confval:`bdev_enable_discard` can be changed at runtime, without restarting
+OSDs. To enable discards on a single OSD, such as a canary, run a command of
+the following form:
+
+.. prompt:: bash $
+
+   ceph config set osd.<id> bdev_enable_discard true
+
+To enable discards on all OSDs, run the following command:
+
+.. prompt:: bash $
+
+   ceph config set osd bdev_enable_discard true
+
+To disable discards, set the option to ``false``.
+
+Unless :confval:`bdev_async_discard_threads` is set, discards are synchronous:
+BlueStore sends each discard as the space is freed and waits for the discard to
+complete before it returns that space to the allocator. A slow discard can
+therefore delay client operations.
+
+To send discards asynchronously, set :confval:`bdev_async_discard_threads` to
+the number of threads that will send them. BlueStore then queues freed space
+for those threads and returns the space to the allocator after it has been
+discarded. To set the number of threads, run a command of the following form:
+
+.. prompt:: bash $
+
+   ceph config set osd.<id> bdev_async_discard_threads <threads>
+
+The queue of asynchronous discards is limited by
+:confval:`bdev_async_discard_max_pending`, which counts queued discards, and by
+:confval:`bdev_discard_max_bytes`, which counts their total size. Space in the
+queue cannot be allocated until it has been discarded. When the queue reaches
+either limit, BlueStore returns newly freed space to the allocator without
+discarding it. As the queue nears either limit, the OSD raises a
+``BLOCK_DEVICE_DISCARD_QUEUE`` health warning (``DB_DEVICE_DISCARD_QUEUE`` or
+``WAL_DEVICE_DISCARD_QUEUE`` for a separate DB or WAL device). This warning
+means that discards are not keeping up with the OSD's writes. Adding discard
+threads might help.
+
+:confval:`bdev_async_discard` is deprecated and remains only for OSDs upgraded
+from releases that used it. When it is ``true`` and
+:confval:`bdev_async_discard_threads` is ``0``, BlueStore uses one discard
+thread. Use :confval:`bdev_async_discard_threads` instead.
+
+When BlueStore creates an OSD, it can discard the entire device, including any
+separate DB and WAL devices. The Umbrella release added
+:confval:`bluestore_discard_on_mkfs` to control this: when it is ``true``, which
+is the default, BlueStore discards the devices whether or not
+:confval:`bdev_enable_discard` is set. In earlier releases, BlueStore discards
+the devices only when :confval:`bdev_enable_discard` is ``true``. A change to
+:confval:`bluestore_discard_on_mkfs` affects only OSDs that are created after
+the change. If a drive does not handle discards properly, set the option to
+``false`` before you create OSDs on that drive.
+
+.. confval:: bdev_enable_discard
+.. confval:: bdev_async_discard_threads
+.. confval:: bdev_async_discard_max_pending
+.. confval:: bdev_discard_max_bytes
+.. confval:: bdev_async_discard
+.. confval:: bluestore_discard_on_mkfs
+
 SPDK Usage
 ==========
 
@@ -416,7 +571,7 @@ the following command::
 You may also specify a remote NVMeoF target over the TCP transport, as in the
 following example::
 
-  bluestore_block_path = "spdk:trtype:TCP traddr:10.67.110.197 trsvcid:4420 subnqn:nqn.2019-02.io.spdk:cnode1"
+  bluestore_block_path = "spdk:trtype:TCP adrfam:IPv4 traddr:10.67.110.197 trsvcid:4420 subnqn:nqn.2019-02.io.spdk:cnode1"
 
 To run multiple SPDK instances per node, you must make sure each instance uses
 its own DPDK memory by specifying for each instance the amount of DPDK memory

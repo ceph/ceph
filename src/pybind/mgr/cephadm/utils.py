@@ -35,7 +35,8 @@ class CephadmNoImage(Enum):
 # ceph daemon types that use the ceph container image.
 # NOTE: order important here as these are used for upgrade order
 CEPH_TYPES = ['mgr', 'mon', 'crash', 'osd', 'mds', 'rgw',
-              'rbd-mirror', 'cephfs-mirror', 'ceph-exporter']
+              'rbd-mirror', 'cephfs-mirror', 'ceph-exporter',
+              'rgw-gap-list']
 GATEWAY_TYPES = ['iscsi', 'nfs', 'nvmeof', 'smb']
 # rgw is a gateway too, but it uses the ceph container image and is therefore
 # listed in CEPH_TYPES, which also places it in the upgrade order. Use this
@@ -62,6 +63,11 @@ CEPH_IMAGE_TYPES = CEPH_TYPES + ['iscsi', 'nfs', 'node-proxy']
 # that also don't use the ceph image, but we only care about those
 # that are part of the upgrade order here
 NON_CEPH_IMAGE_TYPES = MONITORING_STACK_TYPES + ['nvmeof', 'smb'] + MGMT_GATEWAY_STACK_TYPES + INGRESS_TYPES
+
+# daemon types that can be passed to --daemon-types for targeted upgrades.
+# Named explicitly to avoid confusion with CEPH_UPGRADE_ORDER (all types
+# in the upgrade loop) or CEPH_IMAGE_TYPES (types sharing the ceph image).
+SUPPORTED_UPGRADE_DAEMON_TYPE_FILTER_TYPES = CEPH_IMAGE_TYPES + ['nvmeof']
 
 # Used for _run_cephadm used for check-host etc that don't require an --image parameter
 cephadmNoImage = CephadmNoImage.token
@@ -177,7 +183,7 @@ def name_to_config_section(name: str) -> ConfEntity:
     Map from daemon names to ceph entity names (as seen in config)
     """
     daemon_type = name.split('.', 1)[0]
-    if daemon_type in ['rgw', 'rbd-mirror', 'nfs', 'crash', 'iscsi', 'ceph-exporter', 'nvmeof', 'smb']:
+    if daemon_type in ['rgw', 'rbd-mirror', 'nfs', 'crash', 'iscsi', 'ceph-exporter', 'nvmeof', 'smb', 'rgw-gap-list']:
         return ConfEntity('client.' + name)
     elif daemon_type in ['mon', 'osd', 'mds', 'mgr', 'client']:
         return ConfEntity(name)

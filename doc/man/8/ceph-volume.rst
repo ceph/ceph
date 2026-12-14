@@ -15,7 +15,8 @@ Synopsis
 **ceph-volume** **inventory**
 
 **ceph-volume** **lvm** [ *trigger* | *create* | *activate* | *prepare*
-| *zap* | *list* | *batch* | *new-wal* | *new-db* | *migrate* ]
+| *zap* | *list* | *batch* | *new-wal* | *new-db* | *migrate*
+| *set-lockbox-secret* ]
 
 **ceph-volume** **simple** [ *trigger* | *scan* | *activate* ]
 
@@ -27,9 +28,16 @@ Description
 volumes as OSDs. It maintains an API similar to that of the older ``ceph-disk``
 tool when preparing, activating, and creating OSDs.
 
-Unlike ``ceph-disk``, it does not interact with or rely on udev rules. Those
-rules allowed automatic detection of previously set up devices, which were in
-turn fed into ``ceph-disk`` to activate them.
+Unlike legacy ``ceph-disk``, it does not interact with or rely on udev
+rules. Those rules allowed automatic detection of previously set up
+devices, which were in turn fed into ``ceph-disk`` to activate them.
+
+To identify block devices (for example in ``inventory`` or ``raw list``),
+``ceph-volume`` reads device metadata from ``/run/udev/data/``, a cache
+maintained by ``systemd-udevd`` on the host. This avoids spawning
+``udevadm`` subprocesses for each device. ``/run/udev`` must be visible to
+``ceph-volume`` (for example when run inside a container), and block devices
+must already have been processed by udev before these commands are invoked.
 
 
 Commands
@@ -445,6 +453,31 @@ Required arguments:
 .. option:: --target
 
    logical volume to move data to
+
+set-lockbox-secret
+^^^^^^^^^^^^^^^^^^
+
+.. program:: ceph-volume lvm set-lockbox-secret
+
+Replace the lockbox cephx secret stored in the ``ceph.cephx_lockbox_secret``
+tag of every logical volume for one encrypted OSD. When ``lockbox.keyring``
+already exists in the OSD directory, it is rewritten too. A missing keyring is
+left absent. The new secret is read from stdin. This command does not contact
+the Monitors.
+
+Usage::
+
+    ceph-volume lvm set-lockbox-secret --osd-id OSD_ID --osd-fsid OSD_FSID
+
+Required arguments:
+
+.. option:: --osd-id
+
+   the OSD id
+
+.. option:: --osd-fsid
+
+   the OSD fsid
 
 simple
 ------

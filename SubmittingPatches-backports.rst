@@ -116,6 +116,14 @@ the tracker issue. For example, if the PR number is 99999::
 
     Pull request ID: 99999
 
+If a commit message in the PR has a ``Fixes:`` line for the tracker issue, the
+``redmine-upkeep`` GitHub workflow sets this field when you open the PR. See
+the "Fixes line(s)" section of ``SubmittingPatches.rst``. For a backport PR, the
+workflow uses only ``Fixes:`` lines that refer to a Backport tracker issue. The
+``Release`` field of that issue must agree with the target branch of the PR.
+The workflow ignores the ``Fixes:`` lines that refer to the ``main`` branch
+tracker issue, because that issue refers to the ``main`` PR.
+
 In general, you should stop here with manually managing the state of the
 tracker tickets. If the ``Pull request ID`` field of the ``main`` tracker is
 up-to-date, the ``redmine-upkeep`` Github CI will automatically detect a merge

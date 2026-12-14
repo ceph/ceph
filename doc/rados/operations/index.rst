@@ -4,13 +4,17 @@
  Cluster Operations
 ====================
 
+.. meta::
+   :description: Check the cluster's health, monitor it, manage pools and data placement, and add or replace hardware.
+   :ceph-page-type: assembly
+
 .. raw:: html
 
 	<table><colgroup><col width="50%"><col width="50%"></colgroup><tbody valign="top"><tr><td><h3>High-level Operations</h3>
 
 High-level cluster operations consist primarily of starting and stopping the
-Ceph daemons on a host with ``systemctl``, checking the cluster's health, and
-monitoring an operating cluster.
+Ceph daemons, checking the cluster's health, and monitoring an operating
+cluster.
 
 .. toctree::
 	:maxdepth: 1
@@ -21,6 +25,7 @@ monitoring an operating cluster.
 	monitoring-osd-pg
 	user-management
         pgcalc/index
+        fdcalc/index
 
 .. raw:: html
 
@@ -49,6 +54,7 @@ CRUSH algorithm.
 	crush-map
 	crush-map-edits
 	stretch-mode
+        individual-stretch-pools
 	change-mon-elections
 
 

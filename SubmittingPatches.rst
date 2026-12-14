@@ -81,6 +81,14 @@ following config options::
 Then just remember to use ``git commit -s``. Git will add the ``Signed-off-by``
 line automatically.
 
+AI Assistance Disclosure
+^^^^^^^^^^^^^^^^^^^^^^^^
+
+If your contribution was produced with the assistance of an AI coding tool,
+your ``Signed-off-by`` also certifies that you have disclosed this. See
+:doc:`/dev/developer_guide/ai-coding-assistants` for the full policy,
+including the required ``Assisted-by`` attribution tag format.
+
 
 Separate your changes
 ---------------------
@@ -186,6 +194,37 @@ If a commit fixes a regression introduced by a different commit, please also
 introduced the regression. For example::
 
      Fixes: 9dbe7a003989f8bb45fe14aaa587e9d60a392727
+
+When you open a pull request or push commits to it, the ``redmine-upkeep``
+GitHub workflow reads the ``Fixes:`` lines in the commit messages. For each
+ticket, the workflow sets the ``Pull Request ID`` field of the ticket to the
+pull request number. The workflow changes a ticket only if all of these
+conditions are true:
+
+* The ticket is in the Ceph project or in one of its subprojects.
+* The ticket is open.
+* The ``Pull Request ID`` field of the ticket is empty.
+
+A pull request can have ``Fixes:`` lines for more than one ticket. The workflow
+examines each ticket separately. A ticket that the workflow cannot update does
+not prevent the update of the other tickets.
+
+A ticket refers to only one pull request. If two pull requests have a
+``Fixes:`` line for the same ticket, the workflow links the ticket to the pull
+request that it examines first. On the other pull request, the workflow adds a
+comment that names the linked pull request. If the other pull request replaces
+the linked pull request, change the ``Pull Request ID`` field by hand.
+
+If the workflow cannot update a ticket, it adds a comment to the pull request.
+The comment gives the cause, for example a ``Pull Request ID`` that refers to a
+different pull request. Correct the ticket or the commit message. If the
+tracker has a temporary error, the workflow run fails and adds no comment. The
+workflow tries the ticket again at the next push to the pull request.
+
+A ticket URL in the pull request description does not update the ticket. A
+ticket URL in a commit message without ``Fixes:`` also does not update the
+ticket. For such a ticket, the workflow adds a warning to the pull request one
+time.
 
 
 PR best practices

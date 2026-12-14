@@ -35,6 +35,7 @@ from tasks.daemonwatchdog import DaemonWatchdog
 
 CEPH_ROLE_TYPES = ['mon', 'mgr', 'osd', 'mds', 'rgw']
 DATA_PATH = '/var/lib/ceph/{type_}/{cluster}-{id_}'
+CRIMSON_OSD_BIN = '/usr/bin/ceph-osd-crimson'
 
 log = logging.getLogger(__name__)
 
@@ -365,6 +366,200 @@ def crush_setup(ctx, config):
               'osd', 'crush', 'tunables', profile])
     yield
 
+def _apply_crush_zones(mon_remote, cluster_name, crush_config):
+    """
+    Apply CRUSH zone configuration to the cluster.
+    
+
+    :param mon_remote: Remote connection to monitor
+    :param cluster_name: Name of the cluster
+    :param crush_config: CRUSH configuration dict with zones
+    """
+    zones = crush_config.get('zones', [])
+    failure_domain = crush_config.get('failure_domain', 'osd')
+    zone_type = crush_config.get('zone_type', 'datacenter')
+    if failure_domain not in ('osd', 'host'):
+        raise ValueError(f"crush_map_config failure_domain {failure_domain} "
+                         "is not supported: use osd or host")
+    
+    log.info(f"Applying CRUSH zone configuration with {len(zones)} zones, "
+             f"failure_domain={failure_domain}, zone_type={zone_type}")
+    if 'zone_type' in crush_config:
+        # pools over zones take their zone type from it
+        mon_remote.run(
+            args=['sudo', 'ceph', '--cluster', cluster_name,
+                  'config', 'set', 'global',
+                  'osd_pool_default_zone_failure_domain', zone_type]
+        )
+
+    for zone in zones:
+        zone_name = zone['name']
+        log.info(f"Creating {zone_type} bucket: {zone_name}")
+        mon_remote.run(
+            args=['sudo', 'ceph', '--cluster', cluster_name,
+                  'osd', 'crush', 'add-bucket', zone_name, zone_type]
+        )
+        
+        log.info(f"Moving {zone_name} to root=default")
+        mon_remote.run(
+            args=['sudo', 'ceph', '--cluster', cluster_name,
+                  'osd', 'crush', 'move', zone_name, 'root=default']
+        )
+    
+    if failure_domain == 'osd':
+        for zone in zones:
+            zone_name = zone['name']
+            for osd_id in zone['osds']:
+                log.info(f"Assigning osd.{osd_id} to {zone_name}")
+                mon_remote.run(
+                    args=['sudo', 'ceph', '--cluster', cluster_name,
+                          'osd', 'crush', 'set', f'osd.{osd_id}', '1.0',
+                          'root=default', f'{zone_type}={zone_name}']
+                )
+                
+                # Set crush_location config so OSD maintains this location on restart
+                log.info(f"Setting crush_location config for osd.{osd_id}")
+                mon_remote.run(
+                    args=['sudo', 'ceph', '--cluster', cluster_name,
+                          'config', 'set', f'osd.{osd_id}',
+                          'crush_location', f'{zone_type}={zone_name} root=default']
+                )
+    
+    elif failure_domain == 'host':
+        for zone in zones:
+            zone_name = zone['name']
+            hosts = zone.get('hosts', [])
+            
+            for host in hosts:
+                host_name = host['name']
+                host_osds = host['osds']
+                
+                log.info(f"Creating host bucket: {host_name} in {zone_name}")
+                mon_remote.run(
+                    args=['sudo', 'ceph', '--cluster', cluster_name,
+                          'osd', 'crush', 'add-bucket', host_name, 'host']
+                )
+                
+                log.info(f"Moving {host_name} to {zone_type}={zone_name}")
+                mon_remote.run(
+                    args=['sudo', 'ceph', '--cluster', cluster_name,
+                          'osd', 'crush', 'move', host_name, f'{zone_type}={zone_name}']
+                )
+                
+                for osd_id in host_osds:
+                    log.info(f"Assigning osd.{osd_id} to host={host_name}")
+                    mon_remote.run(
+                        args=['sudo', 'ceph', '--cluster', cluster_name,
+                              'osd', 'crush', 'set', f'osd.{osd_id}', '1.0',
+                              f'host={host_name}']
+                    )
+                    
+                    # Set crush_location config so OSD maintains this location on restart
+                    log.info(f"Setting crush_location config for osd.{osd_id}")
+                    mon_remote.run(
+                        args=['sudo', 'ceph', '--cluster', cluster_name,
+                              'config', 'set', f'osd.{osd_id}',
+                              'crush_location', f'host={host_name}']
+                    )
+    
+    for zone in zones:
+        zone_name = zone['name']
+        for mon_id in zone.get('monitors', []):
+            log.info(f"Setting mon.{mon_id} location to {zone_type}={zone_name}")
+            mon_remote.run(
+                args=['sudo', 'ceph', '--cluster', cluster_name,
+                      'mon', 'set_location', mon_id, f'{zone_type}={zone_name}']
+            )
+    
+    tiebreak_monitor = crush_config.get('tiebreak_monitor')
+    if tiebreak_monitor:
+        log.info(f"Setting mon.{tiebreak_monitor} location to {zone_type}=tiebreak")
+        mon_remote.run(
+            args=['sudo', 'ceph', '--cluster', cluster_name,
+                  'mon', 'set_location', tiebreak_monitor, f'{zone_type}=tiebreak']
+        )
+
+
+@contextlib.contextmanager
+def crush_zone_setup(ctx, config):
+    """
+    Configure CRUSH map with zones for stretch EC pools.
+    
+    Reads CRUSH configuration from overrides/ceph/pool-config/crush_map_config
+    and applies it to the cluster. This is required for stretch erasure-coded pools
+    (num_zones > 1).
+    
+    Example configuration for OSD failure domain:
+        overrides:
+          ceph:
+            pool-config:
+              num_zones: 2
+              crush_map_config:
+                failure_domain: osd
+                # the bucket type of the zones; datacenter if not given
+                zone_type: datacenter
+                zones:
+                  - name: zone1
+                    osds: [0, 1, 2]
+                    monitors: [a]
+                  - name: zone2
+                    osds: [3, 4, 5]
+                    monitors: [b]
+                tiebreak_monitor: c
+    
+    Example configuration for host failure domain:
+        overrides:
+          ceph:
+            pool-config:
+              num_zones: 2
+              crush_map_config:
+                failure_domain: host
+                zones:
+                  - name: zone1
+                    monitors: [a]
+                    hosts:
+                      - name: host0
+                        osds: [0, 4, 8]
+                      - name: host1
+                        osds: [1, 5, 9]
+                  - name: zone2
+                    monitors: [b]
+                    hosts:
+                      - name: host2
+                        osds: [2, 6, 10]
+                      - name: host3
+                        osds: [3, 7, 11]
+                tiebreak_monitor: c
+    
+
+    :param ctx: Test context
+    :param config: Ceph configuration
+    """
+    cluster_name = config['cluster']
+    first_mon = teuthology.get_first_mon(ctx, config, cluster_name)
+    (mon_remote,) = ctx.cluster.only(first_mon).remotes.keys()
+    
+    pool_config = config.get('pool-config', {})
+    crush_config = pool_config.get('crush_map_config')
+    
+    if not crush_config:
+        log.info('No crush_map_config found in pool-config, skipping CRUSH zone setup')
+        yield
+        return
+    
+    log.info('Setting up CRUSH zones from explicit configuration')
+    
+    try:
+        _apply_crush_zones(mon_remote, cluster_name, crush_config)
+        log.info('CRUSH zone setup complete')
+        
+    except Exception as e:
+        log.error('Failed to setup CRUSH zones: %s', e)
+        raise
+    
+    yield
+
+
 @contextlib.contextmanager
 def module_setup(ctx, config):
     cluster_name = config['cluster']
@@ -589,11 +784,24 @@ def ceph_clients(ctx, config):
 
 @contextlib.contextmanager
 def watchdog_setup(ctx, config):
-    ctx.ceph[config['cluster']].thrashers = []
-    ctx.ceph[config['cluster']].watched_processes = []
-    ctx.ceph[config['cluster']].watchdog = DaemonWatchdog(ctx, config)
-    ctx.ceph[config['cluster']].watchdog.start()
-    yield
+    cluster = config['cluster']
+    thrashers = []
+    ctx.ceph[cluster].thrashers = thrashers
+    ctx.ceph[cluster].watched_processes = []
+    watchdog = DaemonWatchdog(ctx, config)
+    ctx.ceph[cluster].watchdog = watchdog
+    watchdog.start()
+    try:
+        yield
+    finally:
+        log.info("Tearing down thrashers...")
+        for thrasher in thrashers:
+            thrasher.stop()
+        for thrasher in thrashers:
+            thrasher.join()
+        log.info("Tearing down watchdog...")
+        watchdog.stop()
+        watchdog.join()
 
 def get_mons(roles, ips, cluster_name,
              mon_bind_msgr2=False,
@@ -732,6 +940,35 @@ def create_simple_monmap(ctx, remote, conf, mons, monmaptool_extra_args,
 def is_crimson(config):
     return config.get('crimson_compat', False)
 
+@contextlib.contextmanager
+def select_osd_binary(ctx, config):
+    """
+    Point the ceph-osd alternative at crimson-osd on every OSD host when
+    crimson_compat is set, so any suite can run crimson through an
+    overrides-only fragment (qa/osd_type/crimson/) instead of an extra
+    install/pexec task. Restore the automatic choice on teardown.
+    """
+    if not is_crimson(config):
+        yield
+        return
+    cluster_name = config['cluster']
+    osds = ctx.cluster.only(teuthology.is_type('osd', cluster_name))
+    log.info('select_osd_binary: switching ceph-osd to %s', CRIMSON_OSD_BIN)
+    for remote in osds.remotes.keys():
+        if remote.run(args=['test', '-x', CRIMSON_OSD_BIN],
+                      check_status=False).exitstatus != 0:
+            raise RuntimeError(
+                f'{CRIMSON_OSD_BIN} not found on {remote.shortname}: '
+                'crimson_compat is set but ceph-osd-crimson is not installed')
+    osds.run(args=['sudo', 'update-alternatives', '--set', 'ceph-osd',
+                   CRIMSON_OSD_BIN])
+    try:
+        yield
+    finally:
+        log.info('select_osd_binary: restoring ceph-osd alternative')
+        osds.run(args=['sudo', 'update-alternatives', '--auto', 'ceph-osd'],
+                 check_status=False)
+
 def maybe_redirect_stderr(config, type_, args, log_path):
     if type_ == 'osd' and is_crimson(config):
         # teuthworker uses ubuntu:ubuntu to access the test nodes
@@ -840,6 +1077,16 @@ def cluster(ctx, config):
             if section not in conf:
                 conf[section] = {}
             conf[section][key] = value
+    # a value in ceph.conf would override the one cluster-conf sets in the
+    # configuration database
+    for section, keys in config.get('cluster_conf', {}).items():
+        section = str(section)
+        names = {str(k).replace(' ', '_') for k in keys}
+        for key in list(conf.get(section) or {}):
+            if key.replace(' ', '_') in names:
+                log.info("[%s] %s moves to the configuration database",
+                         section, key)
+                del conf[section][key]
 
     if not hasattr(ctx, 'ceph'):
         ctx.ceph = {}
@@ -1760,6 +2007,36 @@ def key_prune(ctx, config):
 
     yield
 
+def _rotate_key(manager, entity, key_type, rotate_cmd):
+    """
+    Rotate the key of entity and return a plaintext keyring holding the new
+    key, ready for ceph-authtool --import-keyring.
+    """
+    if rotate_cmd == 'rotate':
+        p = manager.ceph(f"auth rotate --key-type={key_type} {entity}")
+        return p.stdout.getvalue()
+
+    p = manager.ceph(f"auth rotate-pending --key-type={key_type} --format=json {entity}")
+    (rotated,) = json.loads(p.stdout.getvalue())
+    p = manager.ceph(f"auth get --format=json {entity}")
+    (current,) = json.loads(p.stdout.getvalue())
+    # a keyring file only uses "key", so put the pending key there
+    lines = [f"[{entity}]", f"\tkey = {rotated['pending_key']}"]
+    lines += [f'\tcaps {svc} = "{cap}"' for svc, cap in current['caps'].items()]
+    return '\n'.join(lines) + '\n'
+
+def _wait_for_pending_key_commit(manager, entity):
+    """
+    Wait until the pending key of entity has been committed.
+    """
+    with contextutil.safe_while(sleep=5, tries=24,
+                                action=f"{entity} pending key commit") as proceed:
+        while proceed():
+            p = manager.ceph(f"auth get --format=json {entity}")
+            (auth,) = json.loads(p.stdout.getvalue())
+            if 'pending_key' not in auth:
+                return
+
 @contextlib.contextmanager
 def key_rotate(ctx, config):
     """
@@ -1775,6 +2052,17 @@ def key_rotate(ctx, config):
           clients: [client.admin, ...]
           daemons: [mon.*, mds.*, osd.0]
           key_type: recommended
+          rotate_cmd: rotate
+
+    rotate_cmd is "rotate" (default) or "rotate-pending". With rotate-pending,
+    daemons commit the new key when they first authenticate with it, and
+    clients commit it with "auth commit-pending". The "mon." key is always
+    rotated with "auth rotate", since monitors do not use a pending key.
+    rotate_cmd can be set for all key_rotate tasks with::
+
+      overrides:
+        ceph.key_rotate:
+          rotate_cmd: rotate-pending
 
     :param ctx: Context
     :param config: Configuration
@@ -1784,10 +2072,17 @@ def key_rotate(ctx, config):
     elif isinstance(config, list):
         config = {'daemons': config}
 
+    overrides = ctx.config.get('overrides', {})
+    teuthology.deep_merge(config, overrides.get('ceph.key_rotate', {}))
+
     testdir = teuthology.get_testdir(ctx)
 
     key_type = config.setdefault('key_type', 'recommended')
     log.info("key_type is %s", key_type)
+    rotate_cmd = config.setdefault('rotate_cmd', 'rotate')
+    if rotate_cmd not in ('rotate', 'rotate-pending'):
+        raise ValueError(f"invalid rotate_cmd: {rotate_cmd}")
+    log.info("rotate_cmd is %s", rotate_cmd)
     coverage_dir = f'{testdir}/archive/coverage'
 
     cluster_name = config.setdefault('cluster', 'ceph')
@@ -1804,6 +2099,7 @@ def key_rotate(ctx, config):
     daemons = ctx.daemons.resolve_role_list(config.get('daemons', None), CEPH_ROLE_TYPES, True)
 
     new_mon_key = None
+    pending_entities = []
     for role in daemons:
         log.debug("daemon role is: %s", role)
         cluster, type_, id_ = teuthology.split_role(role)
@@ -1821,8 +2117,10 @@ def key_rotate(ctx, config):
             else:
                 new_key = new_mon_key
         else:
-            p = manager.ceph(f"auth rotate --key-type={key_type} {type_}.{id_}")
-            new_key = p.stdout.getvalue()
+            entity = f"{type_}.{id_}"
+            new_key = _rotate_key(manager, entity, key_type, rotate_cmd)
+            if rotate_cmd == 'rotate-pending':
+                pending_entities.append(entity)
 
         importme = '/tmp/importme'
         log.info("generated new daemon key %s", new_key)
@@ -1841,6 +2139,10 @@ def key_rotate(ctx, config):
         daemon.remote.run(args=['sudo', 'cat', os.path.join(daemon_dir, 'keyring')])
 
         daemon.restart()
+
+    # the restarted daemons authenticate with the pending key, which commits it
+    for entity in pending_entities:
+        _wait_for_pending_key_commit(manager, entity)
 
     clients = config.get('clients', [])
     keyring = ctx.ceph[cluster_name].keyring
@@ -1862,8 +2164,7 @@ def key_rotate(ctx, config):
 
             log.info("rotating %s on %s", role, remote)
 
-            p = manager.ceph(f"auth rotate --key-type={key_type} {role}")
-            new_key = p.stdout.getvalue()
+            new_key = _rotate_key(manager, role, key_type, rotate_cmd)
 
             importme = '/tmp/importme'
             log.info("generated new client key %s", new_key)
@@ -1887,6 +2188,10 @@ def key_rotate(ctx, config):
                 remote.run(args=args)
                 out = remote.read_file(keyring, sudo=True)
                 log.info("keyring after:\n%s", out)
+
+            if rotate_cmd == 'rotate-pending':
+                manager.ceph(f"auth commit-pending {role}")
+                _wait_for_pending_key_commit(manager, role)
 
     yield
 
@@ -2233,8 +2538,10 @@ def task(ctx, config):
         ]
 
     subtasks += [
+        lambda: select_osd_binary(ctx=ctx, config=config),
         lambda: cluster(ctx=ctx, config=dict(
             conf=config.get('conf', {}),
+            cluster_conf=config.get('cluster-conf', {}),
             fs=config.get('fs', 'xfs'),
             mkfs_options=config.get('mkfs_options', None),
             mount_options=config.get('mount_options', None),
@@ -2258,6 +2565,7 @@ def task(ctx, config):
         lambda: setup_manager(ctx=ctx, config=config),
         lambda: create_rbd_pool(ctx=ctx, config=config),
         lambda: run_daemon(ctx=ctx, config=config, type_='mds'),
+        lambda: crush_zone_setup(ctx=ctx, config=config),
         lambda: cephfs_setup(ctx=ctx, config=config),
         lambda: ceph_clients(ctx=ctx, config=config),
         lambda: watchdog_setup(ctx=ctx, config=config),

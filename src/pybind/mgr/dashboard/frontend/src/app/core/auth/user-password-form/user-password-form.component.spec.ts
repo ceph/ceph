@@ -68,7 +68,33 @@ describe('UserPasswordFormComponent', () => {
   it('should validate password match', () => {
     formHelper.setValue('newpassword', 'aaa');
     formHelper.expectErrorChange('confirmnewpassword', 'bbb', 'match');
+    expect(form.hasError('match')).toBe(true);
     formHelper.expectValidChange('confirmnewpassword', 'aaa');
+    expect(form.hasError('match')).toBe(false);
+  });
+
+  it('should not submit when passwords do not match on repeated submit', () => {
+    spyOn(authStorageService, 'getUsername').and.returnValue('xyz');
+    // markAsDirty so the pristine guard does not short-circuit this test.
+    formHelper.setMultipleValues(
+      {
+        oldpassword: 'foo',
+        newpassword: 'bar',
+        confirmnewpassword: 'baz'
+      },
+      true
+    );
+
+    // Assert match errors before submit; onSubmit replaces group errors with cdSubmitButton.
+    expect(form.hasError('match')).toBe(true);
+    formHelper.expectError('confirmnewpassword', 'match');
+
+    component.onSubmit();
+    component.onSubmit();
+
+    httpTesting.expectNone('api/user/xyz/change_password');
+    expect(form.invalid).toBe(true);
+    formHelper.expectError('confirmnewpassword', 'match');
   });
 
   it('should submit', () => {

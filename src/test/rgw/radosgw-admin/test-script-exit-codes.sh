@@ -504,20 +504,20 @@ check_cluster "script-package rm: --package script" 0 -- script-package rm --pac
 check_cluster "script-package rm: --package banana" 0 -- script-package rm --package banana
 
 # the same shape on a command outside the script family
-check_cluster "user info: --access-key script" 22 -- user info --access-key script
-check_cluster "user info: --access-key banana" 22 -- user info --access-key banana
+check_cluster "user info: --access-key script" 2 -- user info --access-key script
+check_cluster "user info: --access-key banana" 2 -- user info --access-key banana
 
 # 'script' as a flag's value on the script commands themselves, before and
 # after the command words
-check_cluster "script get: --access-key bucket" 22 -- script get --access-key bucket
-check_cluster "script get: --access-key script" 22 -- script get --access-key script
-check_cluster "script get: --access-key banana" 22 -- script get --access-key banana
+check_cluster "script get: --access-key bucket" 2 -- script get --access-key bucket
+check_cluster "script get: --access-key script" 2 -- script get --access-key script
+check_cluster "script get: --access-key banana" 2 -- script get --access-key banana
 check "script: --access-key script, no subcommand" 1 script --access-key script
-check_cluster "script-package list: --access-key script" 22 -- script-package list --access-key script
-check_cluster "script-package list: --access-key banana" 22 -- script-package list --access-key banana
-check_cluster "script get: --access-key script before the command words" 22 -- --access-key script script get
-check_cluster "script-package list: --access-key script before the command words" 22 -- --access-key script script-package list
-check_cluster "metadata list user: --access-key script before the command words" 22 -- --access-key script metadata list user
+check_cluster "script-package list: --access-key script" 2 -- script-package list --access-key script
+check_cluster "script-package list: --access-key banana" 2 -- script-package list --access-key banana
+check_cluster "script get: --access-key script before the command words" 2 -- --access-key script script get
+check_cluster "script-package list: --access-key script before the command words" 2 -- --access-key script script-package list
+check_cluster "metadata list user: --access-key script before the command words" 2 -- --access-key script metadata list user
 
 # a flag the loop does know takes the word as its value first
 check_cluster "user info: --uid script" 22 -- user info --uid script

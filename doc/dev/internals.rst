@@ -51,12 +51,14 @@ Development Processes
 
    quick_guide
    dev_cluster_deployment
+   vstart_chaos
    development-workflow
    testing
    sepia
    continuous-integration
    release-process
    release-checklists
+   crm
 
 Documentation Processes
 -----------------------
@@ -93,7 +95,7 @@ RADOS and Object Store
    :maxdepth: 1
 
    object-store
-   bluestore
+   bluestore/index
    balancer-design
    deduplication
    zoned-storage
@@ -136,6 +138,7 @@ CephFS and MDS
    mds_internals/index
    cephfs-snapshots
    cephfs-mirroring
+   cephfs-mirroring-multi-tenant-credential-exchange
    cephfs-reclaim
    cephfs-fscrypt
    file-striping

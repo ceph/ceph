@@ -1,4 +1,6 @@
 import os
+import subprocess
+import sys
 try:
     from cStringIO import StringIO
 except ImportError: # pragma: no cover
@@ -93,6 +95,22 @@ class TestLoad(object):
             conf.write(tabbed_conf)
         result = configuration.load(conf_path)
         assert result.get('global', 'other_h') == '1'
+
+    def test_load_non_ascii_comment_with_ascii_locale(self, tmpdir):
+        # The default encoding of open() follows the locale, so load the file
+        # in a child interpreter forced to an ASCII locale (no UTF-8 mode).
+        conf_path = os.path.join(str(tmpdir), 'ceph.conf')
+        with open(conf_path, 'w', encoding='utf-8') as conf:
+            conf.write('[global]\n# caf\u00e9 \u00e4\nfsid = abc\n')
+        src_root = os.path.dirname(os.path.dirname(configuration.__file__))
+        env = dict(os.environ, LC_ALL='C', PYTHONPATH=src_root)
+        env.pop('PYTHONUTF8', None)
+        code = ('from ceph_volume import configuration; '
+                'print(configuration.load(%r).get("global", "fsid"))' % conf_path)
+        result = subprocess.run([sys.executable, '-X', 'utf8=0', '-c', code],
+                                env=env, capture_output=True, text=True)
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.strip() == 'abc'
 
     def test_path_does_not_exist(self):
         with pytest.raises(exceptions.ConfigurationError):

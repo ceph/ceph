@@ -1,7 +1,7 @@
 :orphan:
 
 =============================================================================
- rgw-gap-list -- List bucket index entries with damaged RADOS backing objects
+ rgw-gap-list -- List bucket entries with missing RADOS backing objects
 =============================================================================
 
 .. program:: rgw-gap-list
@@ -14,58 +14,147 @@ Synopsis
 Description
 ===========
 
-:program:`rgw-gap-list` is an *EXPERIMENTAL* RADOS gateway user
-administration utility. It produces a listing of bucket index entries
-that have missing backing RADOS objects. It places the results and
-intermediate files on the local filesystem rather than on the Ceph
-cluster itself, and therefore will not itself consume additional
-cluster storage.
+:program:`rgw-gap-list` tool is designed to identify gaps in Ceph 
+RADOS Gateway (RGW) bucket data, perform consistency checks across buckets, 
+and generate reports on bucket scrub meta‐data. It supports multi-run / 
+multi-host environments for large-scale deployments.
 
-In theory these gaps should not exist. However because Ceph evolves
-rapidly, bugs do crop up, and they may result in bucket index entries
-that have missing RADOS objects, such as when a delete operation does
-not fully complete.
-
-Behind the scenes it runs `rados ls` and `radosgw-admin bucket
-radoslist ...` and produces a list of those entries that appear in the
-latter but not the former. Those entries are presumed to be the
-gaps.
-
-Note: Depending on the size of the pool(s) involved, this tool may be
-quite slow to produce its results.
-
-Warnings
-========
-
-This utility is considered *EXPERIMENTAL*.
+This tool helps maintain data integrity in Ceph RGW deployments by detecting 
+missing or inconsistent objects across buckets. It can operate on all buckets 
+or specific buckets, with options to exclude certain buckets from processing.
 
 Options
 =======
+.. option:: -h, --help
 
-.. option:: -p pool
+   Show help message and exit.
 
-   The RGW bucket data pool name. If option omitted the pool name will
-   be prompted during execution. Multiple pools can be supplied as a
-   space-separated double quoted list.
+.. option:: -a MAXAGE, --maxage MAXAGE
 
-.. option:: -t temp_directory
+   Maximum age (in seconds) of last scan before rescan occurs. Default 7 days.
 
-   The tool can produce large intermediate files. By default ``/tmp``
-   is used, but if the filesystem housing ``/tmp`` doesn't have
-   sufficient free space, a different directory (on a filesystem with
-   sufficient free space) can be specified.
+.. option:: -b BUCKETLIST, --bucketlist BUCKETLIST
 
-.. option:: -m
+   Optional: Bucket(s) to operate on, default is all buckets, quoted space 
+   separated list is supported. Supercedes -l.
 
-   Use two (multiple) threads to speed up the run.
+.. option:: -e EXCLUDELIST, --excludelist EXCLUDELIST
 
+   Optional: Bucket(s) to skip, default is process all buckets, quoted space 
+   separated list is supported. Supercedes -f.
+
+.. option:: -f EXCLUDEFILE, --excludefile EXCLUDEFILE
+
+   Optional: File with list of bucket(s) to skip, should be one bucket name
+   per line.
+
+.. option:: -c CONF, --conf CONF
+
+   Ceph conf file to use, default '/etc/ceph/ceph.conf'.
+
+.. option:: --ceph_client_name CLIENT_NAME
+
+   Ceph Client Name to use, default 'client.admin'.
+
+.. option:: --ceph_client_keyring CLIENT_KEYRING
+
+   Ceph Client Keyring file to use, 
+   default '/etc/ceph/ceph.client.admin.keyring'.
+
+.. option:: -d, --delete
+
+   Remove all sync and results objects then Exit. Used to clear all tool 
+   generated data.
+
+.. option:: -g, --gaps
+
+   Dump the gap results from RADOS object contents. All other options are 
+   ignore ( except -j ).
+
+.. option:: -i INFLIGHT, --inflight INFLIGHT
+
+   Maximum number of in-flight ops to allow without a response. 
+   Default: 15000.
+
+.. option:: -l LISTFILE, --listfile LISTFILE
+
+   Optional: Bucket list file, should be one bucket name per line.
+
+.. option:: -m MATCH, --match MATCH
+
+   Specify a prefix match for the object names. Only objects matching this 
+   prefix will be checked for gaps.
+
+.. option:: -n, --norandom
+
+   By default, the script randomizes the list of buckets before processing. 
+   On large bucket count environments, this may cause significant delay 
+   before start of processing due to the way the randomizing occurs. Set 
+   '-n' to Not Randomize the list to remove this delay.
+
+.. option:: --namespace NAMESPACE
+
+   What namespace to use for sync / results objects. Default: rgw-gap-list.
+
+.. option:: -p POOL, --pool POOL
+
+   Bucket Data Pool(s) as a quoted space separated list, default 
+   'default.rgw.buckets.data default.rgw.buckets.non-ec'
+
+.. option:: --promexport
+
+   Prometheus Export.  All other processing and output options are ignored if
+   this flag is specified.
+
+.. option:: -s SYNCPOOL, --syncpool SYNCPOOL
+
+   Synchronization / Queuing pool for the script ot use, 
+   default 'default.rgw.buckets.index'.
+
+.. option:: -r, --report
+
+   Generate bucket scrub metadata report.
+
+.. option:: -j, --json
+
+   Use JSON format for bucket scrub metadata report. Only considered with -g,
+   -r and -x.
+
+.. option:: -v, --verbosity
+
+   Optional: Verbosity level, multiple -v's are supported for higher 
+   verbosity, example: -vvv.
+
+.. option:: -x, --verify
+
+   Used to verify the results from a prior run.
 
 Examples
 ========
 
-Launch the tool::
+Check all buckets with default settings::
 
-        $ rgw-gap-list -p default.rgw.buckets.data -t /home/super_admin/temp_files
+         $ rgw-gap-list
+
+Check specific buckets with verbosity::
+
+         $ rgw-gap-list -b "bucket1 bucket2" -v -v
+
+Exclude certain buckets from processing::
+
+         $ rgw-gap-list -e "bucket3 bucket4"
+
+Generate a JSON report for all buckets::
+
+         $ rgw-gap-list -r -j
+
+Check gaps in RADOS object contents::
+
+         $ rgw-gap-list -g
+
+Clear all synchronized bucket status data::
+
+         $ rgw-gap-list -d
 
 Availability
 ============
@@ -74,8 +163,10 @@ Availability
 distributed storage system.  Please refer to the Ceph documentation at
 https://docs.ceph.com for more information.
 
+
 See also
 ========
 
 :doc:`radosgw-admin <radosgw-admin>`\(8)
 :doc:`rgw-orphan-list <rgw-orphan-list>`\(8)
+:doc:`rgw-gap-list <rgw-gap-list>`\(8)

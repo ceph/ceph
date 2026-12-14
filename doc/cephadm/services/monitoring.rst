@@ -17,8 +17,8 @@ metrics on cluster utilization and performance.  Ceph users have three options:
    not be available.
 
 The monitoring stack consists of `Prometheus <https://prometheus.io/>`_,
-Prometheus exporters (:ref:`mgr-prometheus`, `Node exporter
-<https://prometheus.io/docs/guides/node-exporter/>`_), `Prometheus
+Prometheus exporters (:ref:`mgr-prometheus`, the ``ceph-exporter`` daemon and
+`Node exporter <https://prometheus.io/docs/guides/node-exporter/>`_), `Prometheus
 Alertmanager <https://prometheus.io/docs/alerting/alertmanager/>`_ and `Grafana
 <https://grafana.com/>`_.
 
@@ -52,6 +52,13 @@ cluster (which had no monitoring stack) to cephadm management.)
 To set up monitoring on a Ceph cluster that has no monitoring, follow the
 steps below:
 
+#. Deploy a ceph-exporter service on every host. It exports the performance
+   counters of the Ceph daemons on each host:
+
+   .. prompt:: bash #
+
+     ceph orch apply ceph-exporter
+
 #. Deploy a node-exporter service on every node of the cluster.  The node-exporter provides host-level metrics like CPU and memory utilization:
 
    .. prompt:: bash #
@@ -82,6 +89,18 @@ steps below:
    .. prompt:: bash #
 
      ceph orch apply grafana
+
+There will be a delay before the services are deployed. After they
+have been deployed, ``ceph orch ls`` lists them:
+
+.. prompt:: bash #
+
+   ceph orch ls
+
+The columns are ``NAME``, ``PORTS``, ``RUNNING``, ``REFRESHED``, ``AGE`` and
+``PLACEMENT``.
+
+.. _cephadm-monitoring-stack-security:
 
 Enabling Security for the Monitoring Stack
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -202,8 +221,8 @@ Default Images
 ~~~~~~~~~~~~~~
 
 *The information in this section was developed by Eugen Block in a thread on
-the [ceph-users] mailing list in April of 2024. The thread can be viewed here:
-https://lists.ceph.io/hyperkitty/list/ceph-users@ceph.io/thread/QGC66QIFBKRTPZAQMQEYFXOGZJ7RLWBN/*
+the [ceph-users] mailing list in April of 2024.* See the `mailing list thread
+<https://lists.ceph.io/hyperkitty/list/ceph-users@ceph.io/thread/QGC66QIFBKRTPZAQMQEYFXOGZJ7RLWBN/>`_.
 
 The cephadm Manager module copies the ``cephadm`` binary to each managed host
 as ``/var/lib/ceph/{FSID}/cephadm.{DIGEST}``. ``{DIGEST}`` is the SHA-256 hash
@@ -238,14 +257,14 @@ configuration. The following configuration options are available:
 - ``container_image_alertmanager``
 - ``container_image_node_exporter``
 - ``container_image_loki``
+- ``container_image_alloy`` (Umbrella and later releases)
 - ``container_image_promtail``
 - ``container_image_haproxy``
 - ``container_image_keepalived``
+- ``container_image_pushgateway``
 - ``container_image_snmp_gateway``
 - ``container_image_elasticsearch``
-- ``container_image_jaeger_agent``
-- ``container_image_jaeger_collector``
-- ``container_image_jaeger_query``
+- ``container_image_jaeger``
 
 Custom images can be set with the ``ceph config`` command. To set custom images, run a command of the following form:
  
@@ -348,6 +367,7 @@ overridden. These are the names to be used when storing with ``ceph config-key s
 
 - ``services/alertmanager/alertmanager.yml``
 - ``services/alertmanager/web.yml``
+- ``services/alloy``
 - ``services/grafana/ceph-dashboard.yml``
 - ``services/grafana/grafana.ini``
 - ``services/ingress/haproxy.cfg``
@@ -362,6 +382,7 @@ overridden. These are the names to be used when storing with ``ceph config-key s
 - ``services/oauth2-proxy/oauth2-proxy.conf``
 - ``services/prometheus/prometheus.yml``
 - ``services/prometheus/web.yml``
+- ``services/pushgateway/web.yml``
 - ``services/loki.yml``
 - ``services/promtail.yml``
 
@@ -370,6 +391,7 @@ You can look up the file templates that are currently used by cephadm in
 
 - ``services/alertmanager/alertmanager.yml.j2``
 - ``services/alertmanager/web.yml.j2``
+- ``services/alloy.j2``
 - ``services/grafana/ceph-dashboard.yml.j2``
 - ``services/grafana/grafana.ini.j2``
 - ``services/ingress/haproxy.cfg.j2``
@@ -384,6 +406,7 @@ You can look up the file templates that are currently used by cephadm in
 - ``services/oauth2-proxy/oauth2-proxy.conf.j2``
 - ``services/prometheus/prometheus.yml.j2``
 - ``services/prometheus/web.yml.j2``
+- ``services/pushgateway/web.yml.j2``
 - ``services/loki.yml.j2``
 - ``services/promtail.yml.j2``
 
@@ -439,14 +462,15 @@ If you have an existing Prometheus monitoring infrastructure, or would like
 to manage it yourself, you need to configure it to integrate with your Ceph
 cluster.
 
-* Enable the ``prometheus`` module in the ceph-mgr daemon
+* Enable the ``prometheus`` module in the Manager daemon
 
   .. prompt:: bash #
 
      ceph mgr module enable prometheus
 
-  By default, ceph-mgr presents Prometheus metrics on port 9283 on each host
-  running a ceph-mgr daemon.  Configure Prometheus to scrape these.
+  By default, the active Manager daemon serves Prometheus metrics on port 9283.
+  Standby Manager daemons listen on the same port but return no metrics, so
+  configure Prometheus to scrape every host that runs a Manager daemon.
 
 To make this integration easier, cephadm provides a service discovery endpoint at
 ``http://<mgr-ip>:8765/sd/``. This endpoint can be used by an external
@@ -499,6 +523,7 @@ To disable monitoring and remove the software that supports it, run the followin
   ceph orch rm prometheus
   ceph orch rm node-exporter
   ceph orch rm alertmanager
+  ceph orch rm ceph-exporter
   ceph mgr module disable prometheus
 
 By default, cephadm moves Prometheus data aside under ``<fsid>/removed/`` on the
@@ -567,16 +592,6 @@ issue the following command:
 
      ceph dashboard set-grafana-frontend-api-url <grafana-server-api>
 
-It might take a minute or two for services to be deployed. After the
-services have been deployed, ``ceph orch ls`` lists them:
-
-.. prompt:: bash #
-
-  ceph orch ls
-
-The columns are ``NAME``, ``PORTS``, ``RUNNING``, ``REFRESHED``, ``AGE`` and
-``PLACEMENT``.
-
 Configuring SSL/TLS for Grafana
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -603,16 +618,17 @@ A Grafana service spec with a user-provided certificate looks like:
      certificate_source: reference
 
 To register a custom certificate and key with certmgr, put the private key and
-the certificate in one PEM file and pass the fully qualified domain name (FQDN)
-of the host with ``--hostname``:
+the certificate in one PEM file and pass the host name, as shown by
+``ceph orch host ls``, with ``--hostname``:
 
 .. prompt:: bash #
 
-   ceph orch certmgr cert-key set grafana --hostname <host-fqdn> -i $PWD/key-and-certificate.pem
+   ceph orch certmgr cert-key set grafana --hostname <host> -i $PWD/key-and-certificate.pem
 
-Cephadm looks up a per-host certificate under the FQDN that the host reports.
-That name can differ from the host name shown by ``ceph orch host ls``. To see
-it, run ``cephadm gather-facts`` on the host and read the ``fqdn`` value.
+Grafana certificates are per host: repeat the command for every host Grafana
+is placed on. Certificates registered under the fully qualified domain name
+(FQDN) that the host reports are also used. If a host has a certificate and key
+registered under both names, the ones registered under the host name are used.
 
 If Grafana is already deployed, run ``reconfig`` on the service to
 apply the updated certificate:
@@ -670,6 +686,32 @@ Since deploying Grafana with anonymous access set to false without an initial
 admin password set would make the dashboard inaccessible, cephadm requires
 setting the ``initial_admin_password`` when ``anonymous_access`` is set to false.
 
+
+Setting up Pushgateway
+----------------------
+
+Prometheus `Pushgateway <https://prometheus.io/docs/instrumenting/pushing/>`_
+acts as a metric cache for batch jobs. Short-lived or periodic jobs push their
+metrics to the Pushgateway, and Prometheus scrapes them from there. Pushgateway
+is **not** auto-deployed during bootstrap. To deploy it:
+
+.. prompt:: bash #
+
+  ceph orch apply pushgateway
+
+The default port is ``9091``.  Pushed metrics persist across container restarts.
+Prometheus automatically discovers pushgateway via the HTTP service discovery
+endpoint, so no manual Prometheus configuration is needed.
+
+Pushgateway uses TLS when ``secure_monitoring_stack`` is enabled or a
+``mgmt-gateway`` service is deployed. Mutual TLS (client-certificate
+authentication) is required only when ``mgmt-gateway`` is deployed.
+
+To remove the service:
+
+.. prompt:: bash #
+
+  ceph orch rm pushgateway
 
 Setting up Alertmanager
 -----------------------

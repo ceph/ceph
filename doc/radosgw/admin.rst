@@ -663,7 +663,7 @@ The default value is 60 seconds.
 (Note: S3 Multi-Object Delete operation are currently not supported by rate limiting)
 
 The configured limits should be divided by the number of active object gateways. For example,
-if "user A" is to be be limited to 10 ops per minute and there are two object gateways in the cluster,
+if "user A" is to be limited to 10 ops per minute and there are two object gateways in the cluster,
 then the limit on "user A" should be 5 (10 ops per minute / 2 RGWs).
 If the requests are not balanced between RGWs, the rate limit might be underutilized.
 For example: if the ops limit is 5 and there are two RGWs,
@@ -680,7 +680,7 @@ How Metrics Work
 Each object gateway tracks per-user metrics separately from bucket metrics.
 These metrics are not shared with other gateways. The configured limits should
 be divided by the number of active object gateways. For example, if "user A" is
-to be be limited to 10 ops per accumulation interval and there are two object gateways in the
+to be limited to 10 ops per accumulation interval and there are two object gateways in the
 cluster, then the limit on "user A" should be ``5`` (10 ops per accumulation interval / 2
 RGWs). If the requests are **not** balanced between RGWs, the rate limit might
 be underutilized. For example: if the ops limit is ``5`` and there are two
@@ -928,10 +928,15 @@ Usage
 The Ceph Object Gateway logs the usage of each user. You can track the usage of
 each user within a specified date range.
 
-- Add ``rgw_enable_usage_log = true`` in the ``[client.rgw]`` section of
-  ``ceph.conf`` and restart the ``radosgw`` service. 
+- Set ``rgw_enable_usage_log`` to ``true`` for the gateways in the central
+  configuration database, and restart them. For example, for every gateway
+  named ``client.rgw.*``, which includes every gateway deployed by cephadm:
 
-  .. note:: Until Ceph has a linkable macro that handles all the many ways that options can be set, we advise that you set ``rgw_enable_usage_log = true`` in central config or in ``ceph.conf`` and restart all RGWs.
+  .. prompt:: bash #
+
+     ceph config set client.rgw rgw_enable_usage_log true
+
+  See :ref:`radosgw-config-ref` for how a gateway finds its settings.
 
 
 Options include: 
@@ -978,6 +983,8 @@ ID, as in the following example command:
    a consistent value. Alternatively, ``radosgw-admin`` supports the
    ``--rgw-usage-max-shards`` command-line parameter.
 
+
+.. _rgw-trim-usage:
 
 Trim Usage
 ----------

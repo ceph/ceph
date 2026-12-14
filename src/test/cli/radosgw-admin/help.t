@@ -35,7 +35,7 @@
     account rm                       remove an account
     account list                     list all account ids
     bucket list                      list buckets (specify --allow-unordered for faster, unsorted listing)
-    bucket limit check               show bucket sharding stats
+    bucket limit check               show bucket sharding stats (optional --uid or --bucket)
     bucket link                      link bucket to specified user
     bucket unlink                    unlink bucket from specified user
     bucket stats                     returns bucket statistics
@@ -45,6 +45,7 @@
     bucket check                     check bucket index by verifying size and object count stats
     bucket check olh                 check for olh index entries and objects that are pending removal
     bucket check unlinked            check for object versions that are not visible in a bucket listing 
+    bucket check orphan              check versioned buckets for list entries without corresponding instance entries
     bucket chown                     link bucket to specified user and update its object ACLs
     bucket reshard                   reshard bucket
     bucket set-min-shards            set the minimum number of shards that dynamic resharding will consider for a bucket

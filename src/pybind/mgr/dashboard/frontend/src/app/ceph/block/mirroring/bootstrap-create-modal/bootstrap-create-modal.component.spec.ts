@@ -77,6 +77,11 @@ describe('BootstrapCreateModalComponent', () => {
     });
 
     it('should generate a bootstrap token', () => {
+      const copyBtn = fixture.debugElement.nativeElement.querySelector(
+        'cd-copy-2-clipboard-button button'
+      );
+      expect(copyBtn.disabled).toBe(true);
+
       spyOn(rbdMirroringService, 'setSiteName').and.callFake(() => of({ site_name: 'new-site-A' }));
       spyOn(rbdMirroringService, 'updatePool').and.callFake(() => of({}));
       spyOn(rbdMirroringService, 'createBootstrapToken').and.callFake(() => of({ token: 'token' }));
@@ -95,6 +100,9 @@ describe('BootstrapCreateModalComponent', () => {
       });
       expect(rbdMirroringService.createBootstrapToken).toHaveBeenCalledWith('pool3');
       expect(component.createBootstrapForm.getValue('token')).toBe('token');
+
+      fixture.detectChanges();
+      expect(copyBtn.disabled).toBe(false);
     });
   });
 

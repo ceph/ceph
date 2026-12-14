@@ -85,6 +85,7 @@ target_link_libraries(unittest_str_map ceph-common)
 # unittest_json_formattable
 add_executable(unittest_json_formattable
   test_json_formattable.cc
+  test_json_formattable_helpers.cc
   )
 add_ceph_unittest(unittest_json_formattable ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/unittest_json_formattable)
 # add_dependencies(unittest_json_formattable ceph-common)
@@ -388,6 +389,9 @@ add_ceph_unittest(unittest_split)
 
 add_executable(unittest_static_ptr test_static_ptr.cc)
 add_ceph_unittest(unittest_static_ptr)
+
+add_executable(unittest_scope_guard test_scope_guard.cc)
+add_ceph_unittest(unittest_scope_guard)
 
 add_executable(unittest_hobject test_hobject.cc
   $<TARGET_OBJECTS:unit-main>)

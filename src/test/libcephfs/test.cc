@@ -36,6 +36,7 @@
 #endif
 
 #include "common/Clock.h"
+#include "common/ceph_json.h"
 
 #ifdef __linux__
 #include <limits.h>
@@ -1243,6 +1244,74 @@ TEST(LibCephFS, LoopSyms) {
   ASSERT_EQ(ceph_symlink(cmount, b, c), 0);
   ASSERT_EQ(ceph_symlink(cmount, c, a), 0);
   ASSERT_EQ(ceph_open(cmount, a, O_RDWR, 0), -ELOOP);
+
+  ceph_shutdown(cmount);
+}
+
+TEST(LibCephFS, CreateOverSymlink) {
+  struct ceph_mount_info *cmount;
+  ASSERT_EQ(ceph_create(&cmount, NULL), 0);
+  ASSERT_EQ(ceph_conf_read_file(cmount, NULL), 0);
+  ASSERT_EQ(0, ceph_conf_parse_env(cmount, NULL));
+  ASSERT_EQ(do_ceph_mount(cmount, NULL), 0);
+
+  char dir[256];
+  sprintf(dir, "/create_over_symlink_%d", getpid());
+  ASSERT_EQ(ceph_mkdir(cmount, dir, 0755), 0);
+
+  char file[300], realdir[300];
+  sprintf(file, "%s/file", dir);
+  sprintf(realdir, "%s/realdir", dir);
+  int fd = ceph_open(cmount, file, O_CREAT|O_RDWR, 0644);
+  ASSERT_GT(fd, 0);
+  ceph_close(cmount, fd);
+  ASSERT_EQ(ceph_mkdir(cmount, realdir, 0755), 0);
+
+  // the name being created is a symlink whose target: exists, is missing
+  // (with its parent present), or has a missing parent
+  const char *targets[] = {"file", "missing", "nodir/missing"};
+  for (const char *target : targets) {
+    char link[300], path[300];
+    sprintf(link, "%s/link", dir);
+    ASSERT_EQ(ceph_symlink(cmount, target, link), 0);
+
+    ASSERT_EQ(ceph_symlink(cmount, "x", link), -EEXIST) << target;
+    ASSERT_EQ(ceph_mkdir(cmount, link, 0755), -EEXIST) << target;
+    ASSERT_EQ(ceph_mknod(cmount, link, S_IFREG|0644, 0), -EEXIST) << target;
+    ASSERT_EQ(ceph_link(cmount, file, link), -EEXIST) << target;
+
+    // the symlink is untouched and nothing was created at its target
+    struct ceph_statx stx;
+    ASSERT_EQ(ceph_statx(cmount, link, &stx, CEPH_STATX_MODE, AT_SYMLINK_NOFOLLOW), 0);
+    ASSERT_TRUE(S_ISLNK(stx.stx_mode));
+    sprintf(path, "%s/missing", dir);
+    ASSERT_EQ(ceph_statx(cmount, path, &stx, CEPH_STATX_MODE, AT_SYMLINK_NOFOLLOW), -ENOENT);
+
+    ASSERT_EQ(ceph_unlink(cmount, link), 0);
+  }
+
+  // same through the ll_ interface (as used by nfs-ganesha)
+  Inode *diri, *out;
+  struct ceph_statx stx;
+  UserPerm *perms = ceph_mount_perms(cmount);
+  char link[300];
+  sprintf(link, "%s/link", dir);
+  ASSERT_EQ(ceph_symlink(cmount, "missing", link), 0);
+  ASSERT_EQ(ceph_ll_walk(cmount, dir, &diri, &stx, 0, 0, perms), 0);
+  ASSERT_EQ(ceph_ll_symlink(cmount, diri, "link", "x", &out, &stx, 0, 0, perms), -EEXIST);
+  ASSERT_EQ(ceph_ll_mkdir(cmount, diri, "link", 0755, &out, &stx, 0, 0, perms), -EEXIST);
+  ASSERT_EQ(ceph_ll_lookup(cmount, diri, "missing", &out, &stx, 0, 0, perms), -ENOENT);
+  ceph_ll_put(cmount, diri);
+
+  // a symlink in an intermediate component is still followed
+  char dirlink[300], newdir[320];
+  sprintf(dirlink, "%s/dirlink", dir);
+  sprintf(newdir, "%s/new", dirlink);
+  ASSERT_EQ(ceph_symlink(cmount, "realdir", dirlink), 0);
+  ASSERT_EQ(ceph_mkdir(cmount, newdir, 0755), 0);
+  sprintf(newdir, "%s/new", realdir);
+  ASSERT_EQ(ceph_statx(cmount, newdir, &stx, CEPH_STATX_MODE, 0), 0);
+  ASSERT_TRUE(S_ISDIR(stx.stx_mode));
 
   ceph_shutdown(cmount);
 }
@@ -2935,6 +3004,44 @@ TEST(LibCephFS, SnapMdCreateUpdates) {
   ceph_shutdown(cmount);
 }
 
+// Test UPDATE-only snap metadata op: update existing key, reject missing key.
+TEST(LibCephFS, SnapMdOpUpdateOnly) {
+  struct ceph_mount_info *cmount;
+  ASSERT_EQ(ceph_create(&cmount, NULL), 0);
+  ASSERT_EQ(ceph_conf_read_file(cmount, NULL), 0);
+  ASSERT_EQ(ceph_conf_parse_env(cmount, NULL), 0);
+  ASSERT_EQ(do_ceph_mount(cmount, NULL), 0);
+
+  char dir_path[64];
+  char snap_name[64];
+  char snap_path[PATH_MAX];
+  sprintf(dir_path, "/dir0_%d-update", getpid());
+  sprintf(snap_name, "snap_%d_update", getpid());
+  sprintf(snap_path, "%s/.snap/%s", dir_path, snap_name);
+
+  ASSERT_EQ(0, ceph_mkdir(cmount, dir_path, 0755));
+  struct snap_metadata snap_meta[] = {{"foo", "bar"}};
+  ASSERT_EQ(0, ceph_mksnap(cmount, dir_path, snap_name, 0755, snap_meta,
+                           std::size(snap_meta)));
+
+  ASSERT_EQ(0, ceph_do_snap_md_op(cmount, snap_path, "foo", "bar2",
+                                  CEPH_SNAP_MD_OP_UPDATE));
+
+  struct snap_info info;
+  ASSERT_EQ(0, ceph_get_snap_info(cmount, snap_path, &info));
+  ASSERT_EQ(info.nr_snap_metadata, 1);
+  ASSERT_STREQ(info.snap_metadata[0].key, "foo");
+  ASSERT_STREQ(info.snap_metadata[0].value, "bar2");
+  ceph_free_snap_info_buffer(&info);
+
+  ASSERT_EQ(-EINVAL, ceph_do_snap_md_op(cmount, snap_path, "missing", "val",
+                                        CEPH_SNAP_MD_OP_UPDATE));
+
+  ASSERT_EQ(0, ceph_rmsnap(cmount, dir_path, snap_name));
+  ASSERT_EQ(0, ceph_rmdir(cmount, dir_path));
+  ceph_shutdown(cmount);
+}
+
 
 // Test that k-v pair is added successfully by ceph_do_snap_md_op() in
 // EXCL mode.
@@ -4489,6 +4596,86 @@ TEST(LibCephFS, SnapDirLookup) {
   ceph_shutdown(cmount);
 }
 
+static uint64_t get_client_mdops(struct ceph_mount_info *cmount) {
+  char *perf_dump = nullptr;
+  int len = ceph_get_perf_counters(cmount, &perf_dump);
+  ceph_assert(len > 0);
+
+  JSONParser jp;
+  ceph_assert(jp.parse(perf_dump, len));
+  uint64_t mdops = 0;
+  JSONDecoder::decode_json("mdops", mdops, jp.find_obj("client"));
+  free(perf_dump);
+  return mdops;
+}
+
+static void readdir_all(struct ceph_mount_info *cmount, const char *path) {
+  struct ceph_dir_result *cdr = nullptr;
+  ASSERT_EQ(0, ceph_opendir(cmount, path, &cdr));
+  while (ceph_readdir(cmount, cdr)) {
+    continue;
+  }
+  ASSERT_EQ(0, ceph_closedir(cmount, cdr));
+}
+
+/*
+ * A full readdir marks a directory I_COMPLETE.  In a head directory the
+ * client may then answer a lookup of a missing name with ENOENT without
+ * asking the MDS, but in a snapped directory it must still send the
+ * lookup to the MDS (https://tracker.ceph.com/issues/78555).
+ */
+TEST(LibCephFS, SnapDirLookupMissingNameAfterReaddir) {
+  struct ceph_mount_info *cmount;
+  ASSERT_EQ(ceph_create(&cmount, NULL), 0);
+  ASSERT_EQ(ceph_conf_read_file(cmount, NULL), 0);
+  ASSERT_EQ(0, ceph_conf_parse_env(cmount, NULL));
+  ASSERT_EQ(0, ceph_mount(cmount, NULL));
+
+  auto top = generate_random_string();
+  ASSERT_EQ(ceph_mkdir(cmount, top.c_str(), 0777), 0);
+  ASSERT_EQ(0, ceph_chdir(cmount, top.c_str()));
+
+  ASSERT_EQ(ceph_mkdir(cmount, "foo", 0777), 0);
+  int fd = ceph_open(cmount, "foo/bar", O_CREAT|O_WRONLY, 0644);
+  ASSERT_LE(0, fd);
+  ASSERT_EQ(0, ceph_close(cmount, fd));
+  ASSERT_EQ(ceph_mkdir(cmount, "foo/.snap/snap", 0777), 0);
+
+  // start from an empty cache
+  ASSERT_EQ(0, ceph_unmount(cmount));
+  ASSERT_EQ(0, ceph_mount(cmount, NULL));
+  ASSERT_EQ(0, ceph_chdir(cmount, top.c_str()));
+
+  struct stat buf;
+  uint64_t mdops;
+
+  // head directory: ENOENT is concluded locally
+  ASSERT_EQ(0, ceph_chdir(cmount, "foo"));
+  readdir_all(cmount, ".");
+  mdops = get_client_mdops(cmount);
+  ASSERT_EQ(-ENOENT, ceph_stat(cmount, "missing", &buf));
+  ASSERT_EQ(mdops, get_client_mdops(cmount));
+
+  // snapped directory: the lookup goes to the MDS
+  ASSERT_EQ(0, ceph_chdir(cmount, ".snap/snap"));
+  readdir_all(cmount, ".");
+  mdops = get_client_mdops(cmount);
+  ASSERT_EQ(-ENOENT, ceph_stat(cmount, "missing", &buf));
+  ASSERT_LT(mdops, get_client_mdops(cmount));
+  ASSERT_EQ(0, ceph_stat(cmount, "bar", &buf));
+
+  ASSERT_EQ(0, ceph_chdir(cmount, "/"));
+  ASSERT_EQ(0, ceph_chdir(cmount, top.c_str()));
+  ASSERT_EQ(ceph_rmdir(cmount, "foo/.snap/snap"), 0);
+  ASSERT_EQ(ceph_unlink(cmount, "foo/bar"), 0);
+  ASSERT_EQ(ceph_rmdir(cmount, "foo"), 0);
+  ASSERT_EQ(0, ceph_chdir(cmount, "/"));
+  ASSERT_EQ(ceph_rmdir(cmount, top.c_str()), 0);
+
+  ASSERT_EQ(0, ceph_unmount(cmount));
+  ceph_shutdown(cmount);
+}
+
 TEST(LibCephFS, SnapdirAttrsOnSnapCreate) {
   struct ceph_mount_info *cmount;
   ASSERT_EQ(ceph_create(&cmount, NULL), 0);
@@ -4761,7 +4948,7 @@ TEST(LibCephFS, AsyncReadAndWriteMultiClient) {
   UserPerm *w_perms, *r_perms = NULL;
   Inode *w_parent, *w_inode, *r_parent, *r_inode = NULL;
   struct ceph_statx stx = {0};
-  struct ceph_ll_io_info io_info;
+  struct ceph_ll_io_info io_info = {};
   struct iovec iov;
   struct Fh *w_fh, *r_fh;
   uint8_t buf[131072];
@@ -4834,6 +5021,317 @@ TEST(LibCephFS, AsyncReadAndWriteMultiClient) {
   }
   std::cout << ": read finished" << std::endl;
   ASSERT_EQ(io_info.result, sizeof(buf));
+
+  ASSERT_EQ(0, ceph_unmount(w_cmount));
+  ASSERT_EQ(0, ceph_unmount(r_cmount));
+  ceph_shutdown(w_cmount);
+  ceph_shutdown(r_cmount);
+}
+
+// A non-blocking read that comes back short while another client has the
+// file open for write: the reader holds neither Fc nor Fs, so the read goes
+// to the OSDs and its completion asks the MDS for the file size. With one
+// messenger worker thread, that thread reads both the OSD's and the MDS's
+// replies, so the completion must not wait for the MDS on it. (If the read
+// does not complete, the test fails and leaves both mounts behind, the
+// reader's hung.)
+TEST(LibCephFS, AsyncShortReadWithoutSizeCap) {
+  pid_t mypid = getpid();
+  struct ceph_mount_info *w_cmount, *r_cmount;
+  UserPerm *w_perms, *r_perms = NULL;
+  Inode *w_parent, *w_inode, *r_parent, *r_inode = NULL;
+  struct ceph_statx stx = {0};
+  struct ceph_ll_io_info io_info;
+  struct iovec iov;
+  struct Fh *w_fh, *r_fh;
+  char out_buf[4096];
+  char in_buf[2 * sizeof(out_buf)];
+  char filename[PATH_MAX];
+
+  sprintf(filename, "/nonblock_short_read_%d", mypid);
+  memset(out_buf, 'x', sizeof(out_buf));
+
+  ASSERT_EQ(ceph_create(&w_cmount, NULL), 0);
+  ASSERT_EQ(ceph_conf_read_file(w_cmount, NULL), 0);
+  ASSERT_EQ(0, ceph_conf_parse_env(w_cmount, NULL));
+  ASSERT_EQ(0, ceph_mount(w_cmount, NULL));
+
+  ASSERT_EQ(ceph_create(&r_cmount, NULL), 0);
+  ASSERT_EQ(ceph_conf_read_file(r_cmount, NULL), 0);
+  ASSERT_EQ(0, ceph_conf_parse_env(r_cmount, NULL));
+  ASSERT_EQ(0, ceph_conf_set(r_cmount, "ms_async_op_threads", "1"));
+  ASSERT_EQ(0, ceph_mount(r_cmount, NULL));
+
+  w_perms = ceph_mount_perms(w_cmount);
+  ASSERT_EQ(ceph_ll_lookup_root(w_cmount, &w_parent), 0);
+
+  r_perms = ceph_mount_perms(r_cmount);
+  ASSERT_EQ(ceph_ll_lookup_root(r_cmount, &r_parent), 0);
+
+  ASSERT_EQ(ceph_ll_create(w_cmount, w_parent, filename, 0744,
+			   O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW,
+			   &w_inode, &w_fh, &stx, CEPH_STATX_INO, 0, w_perms), 0);
+  ASSERT_EQ(ceph_ll_write(w_cmount, w_fh, 0, sizeof(out_buf), out_buf),
+	    (int)sizeof(out_buf));
+  ASSERT_EQ(ceph_ll_fsync(w_cmount, w_fh, 0), 0);
+
+  // the writer keeps the file open
+  ASSERT_EQ(ceph_ll_lookup(r_cmount, r_parent, filename, &r_inode,
+			   &stx, CEPH_STATX_INO, 0, r_perms), 0);
+  ASSERT_EQ(ceph_ll_open(r_cmount, r_inode, O_RDONLY | O_NOFOLLOW,
+			 &r_fh, r_perms), 0);
+
+  // read past the end of the file
+  iov.iov_base = in_buf;
+  iov.iov_len = sizeof(in_buf);
+
+  io_info.callback = io_callback;
+  io_info.iov = &iov;
+  io_info.iovcnt = 1;
+  io_info.off = 0;
+  io_info.result = 0;
+  io_info.fh = r_fh;
+  io_info.write = false;
+  io_info.fsync = false;
+  io_info.syncdataonly = false;
+
+  read_done = false;
+  ASSERT_EQ(ceph_ll_nonblocking_readv_writev(r_cmount, &io_info), 0);
+
+  std::cout << ": waiting for read to finish" << std::endl;
+  {
+    std::unique_lock lock(mtx);
+    ASSERT_TRUE(cond.wait_for(lock, std::chrono::seconds(60), []{
+      return read_done;
+    })) << "the non-blocking read did not complete";
+  }
+  std::cout << ": read finished" << std::endl;
+  ASSERT_EQ(io_info.result, (int64_t)sizeof(out_buf));
+  ASSERT_EQ(0, memcmp(in_buf, out_buf, sizeof(out_buf)));
+
+  ASSERT_EQ(0, ceph_ll_close(r_cmount, r_fh));
+  ASSERT_EQ(0, ceph_ll_close(w_cmount, w_fh));
+  ASSERT_EQ(0, ceph_ll_unlink(w_cmount, w_parent, filename, w_perms));
+
+  ASSERT_EQ(0, ceph_unmount(w_cmount));
+  ASSERT_EQ(0, ceph_unmount(r_cmount));
+  ceph_shutdown(w_cmount);
+  ceph_shutdown(r_cmount);
+}
+
+// A non-blocking read that comes back short because the reader's idea of
+// the file size is stale: another client, which holds the file open for
+// write, has extended it. The completion asks the MDS for the size and,
+// as the blocking read does, reads on up to the new size.
+TEST(LibCephFS, AsyncShortReadSizeGrown) {
+  pid_t mypid = getpid();
+  struct ceph_mount_info *w_cmount, *r_cmount;
+  UserPerm *w_perms, *r_perms = NULL;
+  Inode *w_parent, *w_inode, *r_parent, *r_inode = NULL;
+  struct ceph_statx stx = {0};
+  struct ceph_ll_io_info io_info;
+  struct iovec iov;
+  struct Fh *w_fh, *r_fh;
+  char out_buf[4096];
+  char in_buf[2 * sizeof(out_buf)];
+  char zeros[sizeof(out_buf)] = {0};
+  char filename[PATH_MAX];
+
+  sprintf(filename, "/nonblock_short_read_grown_%d", mypid);
+  memset(out_buf, 'x', sizeof(out_buf));
+  memset(in_buf, 'y', sizeof(in_buf));
+
+  ASSERT_EQ(ceph_create(&w_cmount, NULL), 0);
+  ASSERT_EQ(ceph_conf_read_file(w_cmount, NULL), 0);
+  ASSERT_EQ(0, ceph_conf_parse_env(w_cmount, NULL));
+  ASSERT_EQ(0, ceph_mount(w_cmount, NULL));
+
+  ASSERT_EQ(ceph_create(&r_cmount, NULL), 0);
+  ASSERT_EQ(ceph_conf_read_file(r_cmount, NULL), 0);
+  ASSERT_EQ(0, ceph_conf_parse_env(r_cmount, NULL));
+  ASSERT_EQ(0, ceph_mount(r_cmount, NULL));
+
+  w_perms = ceph_mount_perms(w_cmount);
+  ASSERT_EQ(ceph_ll_lookup_root(w_cmount, &w_parent), 0);
+  r_perms = ceph_mount_perms(r_cmount);
+  ASSERT_EQ(ceph_ll_lookup_root(r_cmount, &r_parent), 0);
+
+  ASSERT_EQ(ceph_ll_create(w_cmount, w_parent, filename, 0744,
+			   O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW,
+			   &w_inode, &w_fh, &stx, CEPH_STATX_INO, 0, w_perms), 0);
+  ASSERT_EQ(ceph_ll_write(w_cmount, w_fh, 0, sizeof(out_buf), out_buf),
+	    (int)sizeof(out_buf));
+  ASSERT_EQ(ceph_ll_fsync(w_cmount, w_fh, 0), 0);
+
+  // the reader learns the size (4096) and opens the file
+  ASSERT_EQ(ceph_ll_lookup(r_cmount, r_parent, filename, &r_inode,
+			   &stx, CEPH_STATX_INO | CEPH_STATX_SIZE, 0, r_perms), 0);
+  ASSERT_EQ(ceph_ll_open(r_cmount, r_inode, O_RDONLY | O_NOFOLLOW,
+			 &r_fh, r_perms), 0);
+
+  // the writer extends the file, in another object
+  ASSERT_EQ(ceph_ll_write(w_cmount, w_fh, 8 << 20, sizeof(out_buf), out_buf),
+	    (int)sizeof(out_buf));
+  ASSERT_EQ(ceph_ll_fsync(w_cmount, w_fh, 0), 0);
+
+  // read across the old end of the file
+  iov.iov_base = in_buf;
+  iov.iov_len = sizeof(in_buf);
+
+  io_info.callback = io_callback;
+  io_info.iov = &iov;
+  io_info.iovcnt = 1;
+  io_info.off = 0;
+  io_info.result = 0;
+  io_info.fh = r_fh;
+  io_info.write = false;
+  io_info.fsync = false;
+  io_info.syncdataonly = false;
+
+  read_done = false;
+  ASSERT_EQ(ceph_ll_nonblocking_readv_writev(r_cmount, &io_info), 0);
+  {
+    std::unique_lock lock(mtx);
+    ASSERT_TRUE(cond.wait_for(lock, std::chrono::seconds(60), []{
+      return read_done;
+    })) << "the non-blocking read did not complete";
+  }
+  // the data, then the hole up to the end of the request
+  ASSERT_EQ(io_info.result, (int64_t)sizeof(in_buf));
+  ASSERT_EQ(0, memcmp(in_buf, out_buf, sizeof(out_buf)));
+  ASSERT_EQ(0, memcmp(in_buf + sizeof(out_buf), zeros, sizeof(zeros)));
+
+  ASSERT_EQ(0, ceph_ll_close(r_cmount, r_fh));
+  ASSERT_EQ(0, ceph_ll_close(w_cmount, w_fh));
+  ASSERT_EQ(0, ceph_ll_unlink(w_cmount, w_parent, filename, w_perms));
+
+  ASSERT_EQ(0, ceph_unmount(w_cmount));
+  ASSERT_EQ(0, ceph_unmount(r_cmount));
+  ceph_shutdown(w_cmount);
+  ceph_shutdown(r_cmount);
+}
+
+static int reads_done = 0;
+static bool truncate_done = false;
+static int truncate_result = 0;
+
+static void count_read_callback(struct ceph_ll_io_info *io_info) {
+  std::unique_lock lock(mtx);
+  std::cout << "read at " << io_info->off << "=" << io_info->result
+	    << std::endl;
+  reads_done++;
+  cond.notify_one();
+}
+
+// Two non-blocking reads in flight on a file, one of them short, while
+// another client changes the size: the MDS revokes Fr from the reader
+// before it answers the short read's getattr, so no read may keep its Fr
+// reference while it waits for the getattr or for its turn to complete.
+TEST(LibCephFS, AsyncReadsWithSizeChange) {
+  pid_t mypid = getpid();
+  struct ceph_mount_info *w_cmount, *r_cmount;
+  UserPerm *w_perms, *r_perms = NULL;
+  Inode *w_parent, *w_inode, *r_parent, *r_inode = NULL;
+  struct ceph_statx stx = {0};
+  struct ceph_ll_io_info io_info[2];
+  struct iovec iov[2];
+  struct Fh *w_fh, *r_fh;
+  char out_buf[8192];
+  char short_buf[8192];
+  char full_buf[4096];
+  char filename[PATH_MAX];
+
+  sprintf(filename, "/nonblock_reads_size_change_%d", mypid);
+  memset(out_buf, 'x', sizeof(out_buf));
+
+  ASSERT_EQ(ceph_create(&w_cmount, NULL), 0);
+  ASSERT_EQ(ceph_conf_read_file(w_cmount, NULL), 0);
+  ASSERT_EQ(0, ceph_conf_parse_env(w_cmount, NULL));
+  ASSERT_EQ(0, ceph_mount(w_cmount, NULL));
+
+  // The reader gets its OSD replies late (and in order), so that the size
+  // change arrives while both reads are in flight.
+  ASSERT_EQ(ceph_create(&r_cmount, NULL), 0);
+  ASSERT_EQ(ceph_conf_read_file(r_cmount, NULL), 0);
+  ASSERT_EQ(0, ceph_conf_parse_env(r_cmount, NULL));
+  ASSERT_EQ(0, ceph_conf_set(r_cmount, "ms_inject_delay_type", "osd"));
+  ASSERT_EQ(0, ceph_conf_set(r_cmount, "ms_inject_delay_probability", "1"));
+  ASSERT_EQ(0, ceph_conf_set(r_cmount, "ms_inject_delay_max", "2"));
+  ASSERT_EQ(0, ceph_mount(r_cmount, NULL));
+
+  w_perms = ceph_mount_perms(w_cmount);
+  ASSERT_EQ(ceph_ll_lookup_root(w_cmount, &w_parent), 0);
+
+  r_perms = ceph_mount_perms(r_cmount);
+  ASSERT_EQ(ceph_ll_lookup_root(r_cmount, &r_parent), 0);
+
+  ASSERT_EQ(ceph_ll_create(w_cmount, w_parent, filename, 0744,
+			   O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW,
+			   &w_inode, &w_fh, &stx, CEPH_STATX_INO, 0, w_perms), 0);
+  ASSERT_EQ(ceph_ll_write(w_cmount, w_fh, 0, sizeof(out_buf), out_buf),
+	    (int)sizeof(out_buf));
+  ASSERT_EQ(ceph_ll_fsync(w_cmount, w_fh, 0), 0);
+
+  // the writer keeps the file open
+  ASSERT_EQ(ceph_ll_lookup(r_cmount, r_parent, filename, &r_inode,
+			   &stx, CEPH_STATX_INO, 0, r_perms), 0);
+  ASSERT_EQ(ceph_ll_open(r_cmount, r_inode, O_RDONLY | O_NOFOLLOW,
+			 &r_fh, r_perms), 0);
+
+  // the first read goes past the end of the file, the second does not
+  iov[0].iov_base = short_buf;
+  iov[0].iov_len = sizeof(short_buf);
+  iov[1].iov_base = full_buf;
+  iov[1].iov_len = sizeof(full_buf);
+  for (int i = 0; i < 2; i++) {
+    io_info[i].callback = count_read_callback;
+    io_info[i].iov = &iov[i];
+    io_info[i].iovcnt = 1;
+    io_info[i].off = i == 0 ? 4096 : 0;
+    io_info[i].result = 0;
+    io_info[i].fh = r_fh;
+    io_info[i].write = false;
+    io_info[i].fsync = false;
+    io_info[i].syncdataonly = false;
+  }
+
+  reads_done = 0;
+  truncate_done = false;
+  ASSERT_EQ(ceph_ll_nonblocking_readv_writev(r_cmount, &io_info[0]), 0);
+  ASSERT_EQ(ceph_ll_nonblocking_readv_writev(r_cmount, &io_info[1]), 0);
+
+  // Waits for the reader to give back Fr. Detached: if the reads never
+  // finish, neither does this.
+  std::thread([w_cmount, w_inode, w_perms] {
+    struct ceph_statx size_stx = {0};
+    size_stx.stx_size = 16384;
+    int r = ceph_ll_setattr(w_cmount, w_inode, &size_stx, CEPH_SETATTR_SIZE,
+			    w_perms);
+    std::unique_lock lock(mtx);
+    truncate_result = r;
+    truncate_done = true;
+    cond.notify_one();
+  }).detach();
+
+  std::cout << ": waiting for the reads and the size change" << std::endl;
+  {
+    std::unique_lock lock(mtx);
+    ASSERT_TRUE(cond.wait_for(lock, std::chrono::seconds(60), []{
+      return reads_done == 2 && truncate_done;
+    })) << reads_done << " of 2 non-blocking reads completed, the size change "
+	<< (truncate_done ? "completed" : "did not complete");
+  }
+  ASSERT_EQ(truncate_result, 0);
+  // The short read saw the old end of the file or the new one.
+  ASSERT_GE(io_info[0].result, 4096);
+  ASSERT_LE(io_info[0].result, (int64_t)sizeof(short_buf));
+  ASSERT_EQ(0, memcmp(short_buf, out_buf, 4096));
+  ASSERT_EQ(io_info[1].result, (int64_t)sizeof(full_buf));
+  ASSERT_EQ(0, memcmp(full_buf, out_buf, sizeof(full_buf)));
+
+  ASSERT_EQ(0, ceph_ll_close(r_cmount, r_fh));
+  ASSERT_EQ(0, ceph_ll_close(w_cmount, w_fh));
+  ASSERT_EQ(0, ceph_ll_unlink(w_cmount, w_parent, filename, w_perms));
 
   ASSERT_EQ(0, ceph_unmount(w_cmount));
   ASSERT_EQ(0, ceph_unmount(r_cmount));
@@ -4936,13 +5434,16 @@ void write_fsync_io_callback(struct ceph_ll_io_info *io_info) {
     std::cout << "fsync" << std::endl;
     fsync_done = true;
   }
-  cond.notify_one();
+  // the writer and the fsync threads wait on the same condition
+  // variable; notify_one() could wake the thread whose operation is
+  // still in flight, losing the wakeup for the other one.
+  cond.notify_all();
 }
 
 static void writer_func(struct ceph_mount_info *cmount, Fh *fh) {
   int iterations = 2;
   uint8_t buf[131072];
-  struct ceph_ll_io_info io_info;
+  struct ceph_ll_io_info io_info = {};
   struct iovec iov;
 
   io_info.callback = write_fsync_io_callback;
@@ -4957,7 +5458,10 @@ static void writer_func(struct ceph_mount_info *cmount, Fh *fh) {
     iov.iov_base = buf;
     iov.iov_len = sizeof(buf);
     io_info.result = 0;
-    write_done = false;
+    {
+      std::scoped_lock lock(mtx);
+      write_done = false;
+    }
     ASSERT_EQ(ceph_ll_nonblocking_readv_writev(cmount, &io_info), 0);
     std::cout << ": waiting for write to finish" << std::endl;
     {
@@ -4973,9 +5477,13 @@ static void writer_func(struct ceph_mount_info *cmount, Fh *fh) {
 
 static void fsync_func(struct ceph_mount_info *cmount, Inode *in) {
   int iterations = 1000;
-  struct ceph_ll_io_info io_info;
+  struct ceph_ll_io_info io_info = {};
 
   io_info.callback = write_fsync_io_callback;
+  // write_fsync_io_callback() uses this to tell a fsync completion
+  // from a write completion.
+  io_info.write = false;
+  io_info.syncdataonly = false;
 
   std::cout << ": fsync thread sleeping" << std::endl;
   sleep(3);
@@ -4983,7 +5491,10 @@ static void fsync_func(struct ceph_mount_info *cmount, Inode *in) {
 
   while (--iterations > 0) {
     io_info.result = 0;
-    fsync_done = false;
+    {
+      std::scoped_lock lock(mtx);
+      fsync_done = false;
+    }
     ASSERT_EQ(ceph_ll_nonblocking_fsync(cmount, in, &io_info), 0);
     std::cout << ": waiting for fsync to finish" << std::endl;
     {
@@ -5085,7 +5596,7 @@ TEST(LibCephFS, ZeroSizeBufferAsyncReadFsync) {
   // using a 128MiB buffer and construct the write io_info struct
   auto out_buf = std::make_unique<uint64_t[]>(BUFSIZE);
   std::fill(out_buf.get(), out_buf.get() + BUFSIZE, 65);
-  struct ceph_ll_io_info w_io_info;
+  struct ceph_ll_io_info w_io_info = {};
   struct iovec w_iov;
   w_io_info.callback = io_callback;
   w_io_info.iov = &w_iov;
@@ -5100,7 +5611,7 @@ TEST(LibCephFS, ZeroSizeBufferAsyncReadFsync) {
 
   // using a zero-sized buffer and contruct read in_info struct
   auto in_buf = std::make_unique<uint64_t[]>(0);
-  struct ceph_ll_io_info r_io_info;
+  struct ceph_ll_io_info r_io_info = {};
   struct iovec r_iov;
   r_io_info.callback = io_callback;
   r_io_info.iov = &r_iov;

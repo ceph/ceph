@@ -1,3 +1,4 @@
+#include "crimson/common/coroutine.h"
 #include "crimson/common/log.h"
 #include "crimson/osd/pg.h"
 #include "crimson/osd/shard_services.h"
@@ -105,6 +106,11 @@ ECBackend::_read(const hobject_t& hoid,
 struct ECCrimsonOp : ECCommon::RMWPipeline::Op {
   PGTransactionUPtr t;
   const PGLog &pg_log;
+
+  std::optional<hobject_t> consider_updating_migration_watermark(ECListener *parent) override {
+    // TODO: Implement migration watermark logic
+    return std::nullopt;  // For now, return empty (no migration)
+  }
 
   static PGTransactionUPtr translate_transaction(
     ceph::os::Transaction&& t,
@@ -388,7 +394,8 @@ ECBackend::handle_sub_write(
   if (!op.temp_added.empty()) {
     add_temp_obj(std::begin(op.temp_added), std::end(op.temp_added));
   }
-  ceph::os::Transaction txn;
+  // txn.append(op.t) below requires matching data_features
+  ceph::os::Transaction txn{op.t.get_data_features()};
   if (op.backfill_or_async_recovery) {
     for (const auto& obj : op.temp_removed) {
       INFODPP("tid={} hoid={} removing object since we won't get the transaction",
@@ -429,10 +436,31 @@ ECBackend::handle_sub_write(
   }
   DEBUGDPP("line={}", dpp, __LINE__);
   return crimson::os::with_store_do_transaction(
-      store, coll, std::move(txn)).then([FNAME, tid=op.tid, &dpp=this->dpp] {
+      store, coll, std::move(txn)).then(
+      [FNAME, tid=op.tid, at_version=op.at_version, &dpp=this->dpp, &pg] {
     DEBUGDPP("tid={} transaction commited!", dpp, tid);
+    // Only now is the write (including backfill/async-recovery sub-writes)
+    // actually durable in the local object store; let a waiting scrub
+    // chunk scan on this shard proceed against it.
+    if (at_version != eversion_t()) {
+      pg.on_sub_write_applied(at_version);
+    }
     return write_iertr::now();
   });
+}
+
+ECBackend::ll_read_ierrorator::future<>
+ECBackend::local_sub_read(ECSubRead op)
+{
+  auto read = handle_rep_read_op(op);
+  const bool ready = read.available();
+  auto reply = co_await std::move(read);
+  if (ready) {
+    // Don't reply on the caller's stack: ECExtentCache may still be
+    // iterating its ops.
+    co_await interruptor::make_interruptible(seastar::yield());
+  }
+  co_await handle_rep_read_reply(reply);
 }
 
 void ECBackend::handle_sub_read_n_reply(
@@ -440,11 +468,7 @@ void ECBackend::handle_sub_read_n_reply(
   ECSubRead &op,
   const ZTracer::Trace &)
 {
-  std::ignore = seastar::do_with(std::move(op), [this](auto&& op) {
-    return handle_rep_read_op(op).si_then([this](auto&& reply) {
-      return this->handle_rep_read_reply(reply);
-    });
-  });
+  std::ignore = local_sub_read(std::move(op));
 }
 
 void ECBackend::handle_sub_write(

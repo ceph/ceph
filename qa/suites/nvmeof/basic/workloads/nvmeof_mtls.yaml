@@ -1,3 +1,10 @@
+overrides:
+  ceph:
+    log-ignorelist:
+      # gateways go down one at a time during ceph orch redeploy
+      - NVMEOF_GATEWAY_DOWN
+      - unavailable state
+
 tasks:
 - nvmeof:
     installer: host.a

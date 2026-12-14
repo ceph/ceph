@@ -5,7 +5,9 @@
 #include <openssl/x509.h>
 #include <openssl/pem.h>
 #include <openssl/bio.h>
+#include <netdb.h>
 
+#include <cerrno>
 #include <vector>
 #include <string>
 #include <array>
@@ -23,6 +25,7 @@
 
 
 #include "ceph_ver.h"
+#include "common/errno.h"
 #include "common/Formatter.h"
 #include "common/utf8.h"
 #include "common/ceph_json.h"
@@ -33,6 +36,7 @@
 #include "rgw_auth_registry.h"
 #include "jwt-cpp/jwt.h"
 #include "rgw_rest_sts.h"
+#include "rgw_sts_jwks.h"
 
 #include "rgw_formats.h"
 #include "rgw_client_io.h"
@@ -44,6 +48,7 @@
 
 #include "rgw_sts.h"
 #include "rgw_rest_oidc_provider.h"
+#include "rgw_url.h"
 #include "rgw_asio_thread.h"
 
 
@@ -340,7 +345,7 @@ WebTokenEngine::get_cert_url(const string& iss, const DoutPrefixProvider *dpp, o
   ldpp_dout(dpp, 20) << "JSON Response is: " << openidc_resp.c_str() << dendl;
 
   JSONParser parser;
-  if (parser.parse(openidc_resp.c_str(), openidc_resp.length())) {
+  if (parser.parse(openidc_resp)) {
     JSONObj::data_val val;
     if (parser.get_data("jwks_uri", &val)) {
       cert_url = val.str.c_str();
@@ -352,63 +357,37 @@ WebTokenEngine::get_cert_url(const string& iss, const DoutPrefixProvider *dpp, o
   return cert_url;
 }
 
-std::string
-WebTokenEngine::get_top_level_domain_from_host(const DoutPrefixProvider* dpp, const std::string& hostname) const
-{
-  std::string host = hostname;
-  //get top level domain only, removing https etc
-  auto pos = host.find("http://");
-  if (pos == std::string::npos) {
-    pos = host.find("https://");
-    if (pos != std::string::npos) {
-      host.erase(pos, 8);
-    } else {
-      pos = host.find("www.");
-      if (pos != std::string::npos) {
-        host.erase(pos, 4);
-      }
-    }
-  } else {
-    host.erase(pos, 7);
-  }
-
-  pos = host.find("/");
-  if (pos != std::string::npos) {
-    host.erase(pos, (host.length() - 1));
-  }
-
-  ldpp_dout(dpp, 20) << "Top level domain name of the host is: " << host << dendl;
-  return host;
-}
-
 int
 WebTokenEngine::create_connection(const DoutPrefixProvider* dpp, const std::string& hostname, int port) const
 {
-  struct hostent* host = gethostbyname(hostname.c_str());
-  if (!host) {
-    ldpp_dout(dpp, 0) << "gethostbyname failed for host: " << hostname << dendl;
-    return -1;
-  }
-
-  struct sockaddr_in addr;
-  memset(&addr, 0, sizeof(addr));
-  addr.sin_family = AF_INET;
-  addr.sin_port = htons(port);
-  memcpy(&addr.sin_addr, host->h_addr, host->h_length);
-
-  int sock = socket(AF_INET, SOCK_STREAM, 0);
-  if (sock < 0) {
-    ldpp_dout(dpp, 10) << "creation of socket failed: " << sock << dendl;
-    return -1;
-  }
-
-  int ret = connect(sock, (struct sockaddr*)&addr, sizeof(addr));
+  struct addrinfo hints = {};
+  hints.ai_family = AF_UNSPEC;
+  hints.ai_socktype = SOCK_STREAM;
+  struct addrinfo* addrs = nullptr;
+  const auto service = std::to_string(port);
+  int ret = getaddrinfo(hostname.c_str(), service.c_str(), &hints, &addrs);
   if (ret != 0) {
-    ldpp_dout(dpp, 10) << "connection to socket failed: " << ret << dendl;
-    close(sock);
+    ldpp_dout(dpp, 0) << "getaddrinfo failed for host: " << hostname
+                    << ": " << gai_strerror(ret) << dendl;
     return -1;
   }
 
+  int sock = -1;
+  for (auto ai = addrs; ai != nullptr; ai = ai->ai_next) {
+    sock = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+    if (sock < 0) {
+      ldpp_dout(dpp, 10) << "creation of socket failed: " << sock << dendl;
+      continue;
+    }
+    if (connect(sock, ai->ai_addr, ai->ai_addrlen) == 0) {
+      break;
+    }
+    ldpp_dout(dpp, 10) << "connection to " << hostname << ":" << port
+                      << " failed: " << cpp_strerror(errno) << dendl;
+    close(sock);
+    sock = -1;
+  }
+  freeaddrinfo(addrs);
   return sock;
 }
 
@@ -606,9 +585,14 @@ bool WebTokenEngine::verify_oidc_thumbprint(const DoutPrefixProvider* dpp, const
   }
 
   // Fetch and verify cert according to https://docs.aws.amazon.com/IAM/latest/UserGuide/id_roles_providers_create_oidc_verify-thumbprint.html
-  const auto hostname = get_top_level_domain_from_host(dpp, cert_url);
-  ldpp_dout(dpp, 20) << "Validating hostname: " << hostname << dendl;
-  const auto cert_chain = connect_to_host_get_cert_chain(dpp, hostname, 443);
+  std::string hostname;
+  uint16_t port = 0;
+  if (!rgw::parse_url_host_port(cert_url, hostname, port, 443)) {
+    ldpp_dout(dpp, 5) << "Failed to parse JWKS url: " << cert_url << dendl;
+    return false;
+  }
+  ldpp_dout(dpp, 20) << "Validating hostname: " << hostname << " port: " << port << dendl;
+  const auto cert_chain = connect_to_host_get_cert_chain(dpp, hostname, port);
   std::string cert;
   try {
     cert = extract_last_certificate(dpp, cert_chain);
@@ -627,164 +611,161 @@ bool WebTokenEngine::verify_oidc_thumbprint(const DoutPrefixProvider* dpp, const
 }
 
 void
-WebTokenEngine::validate_signature(const DoutPrefixProvider* dpp, const jwt::decoded_jwt& decoded, const string& algorithm, const string& iss, const vector<string>& thumbprints, optional_yield y) const
+WebTokenEngine::validate_signature(
+    const DoutPrefixProvider *dpp,
+    const jwt::decoded_jwt& decoded,
+    const string& algorithm,
+    const string& iss,
+    const vector<string>& thumbprints,
+    optional_yield y) const
 {
-  if (algorithm != "HS256" && algorithm != "HS384" && algorithm != "HS512") {
-    const auto cert_url = get_cert_url(iss, dpp, y);
-    if (cert_url.empty() || !verify_oidc_thumbprint(dpp, cert_url, thumbprints)) {
-      ldpp_dout(dpp, 5) << "Not able to validate JWKS url with registered thumbprints" << dendl;
-      throw std::system_error(EINVAL, std::system_category());
+  if ("HS256" == algorithm || "HS384" == algorithm || "HS512" == algorithm) {
+    ldpp_dout(dpp, 0) << "JWT signed by HMAC algos are currently not supported"
+                      << dendl;
+    throw std::system_error(EINVAL, std::system_category());
+  }
+
+  const auto cert_url = get_cert_url(iss, dpp, y);
+  if (cert_url.empty() || !verify_oidc_thumbprint(dpp, cert_url, thumbprints)) {
+    ldpp_dout(dpp, 5)
+        << "Not able to validate JWKS url with registered thumbprints" << dendl;
+    throw std::system_error(EINVAL, std::system_category());
+  }
+
+  // Get certificate
+  bufferlist cert_resp;
+  RGWHTTPTransceiver cert_req(cct, "GET", cert_url, &cert_resp);
+
+  const int res = cert_req.process(dpp, y);
+  if (res < 0) {
+    ldpp_dout(dpp, 10) << "HTTP request res: " << res << dendl;
+    throw std::system_error(EINVAL, std::system_category());
+  }
+  //Debug only
+  ldpp_dout(dpp, 20) << "HTTP status: " << cert_req.get_http_status() << dendl;
+  ldpp_dout(dpp, 20) << "JSON Response is: " << cert_resp.c_str() << dendl;
+
+  ceph_json::value cert_json;
+  if (!ceph_json::parse(cert_resp, cert_json)) {
+    ldpp_dout(dpp, 0) << "Malformed json returned while fetching cert" << dendl;
+    throw std::system_error(EINVAL, std::system_category());
+  }
+
+  try {
+    std::optional<std::string> token_kid;
+    if (decoded.has_key_id()) {
+      token_kid = decoded.get_key_id();
     }
-
-    // Get certificate
-    bufferlist cert_resp;
-    RGWHTTPTransceiver cert_req(cct, "GET", cert_url, &cert_resp);
-
-    int res = cert_req.process(dpp, y);
-    if (res < 0) {
-      ldpp_dout(dpp, 10) << "HTTP request res: " << res << dendl;
-      throw std::system_error(EINVAL, std::system_category());
-    }
-    //Debug only
-    ldpp_dout(dpp, 20) << "HTTP status: " << cert_req.get_http_status() << dendl;
-    ldpp_dout(dpp, 20) << "JSON Response is: " << cert_resp.c_str() << dendl;
-
-    JSONParser parser;
-    if (parser.parse(cert_resp.c_str(), cert_resp.length())) {
-      JSONObj* val = parser.find_obj("keys");
-      if (val && val->is_array()) {
-        vector<string> keys = val->get_array_elements();
-        for (auto &key : keys) {
-          JSONParser k_parser;
-          vector<string> x5c;
-          std::string use, kid;
-          if (k_parser.parse(key.c_str(), key.size())) {
-            if (JSONDecoder::decode_json("kid", kid, &k_parser)) {
-              ldpp_dout(dpp, 20) << "Checking key id: " << kid << dendl;
-            }
-            if (JSONDecoder::decode_json("use", use, &k_parser) && use != "sig") {
-                continue;
-            }
-
-            if (JSONDecoder::decode_json("x5c", x5c, &k_parser)) {
-              string cert;
-              bool found_valid_cert = false;
-              bool skip_thumbprint_verification = cct->_conf.get_val<bool>(
-                  "rgw_enable_jwks_url_verification");
-              if (!skip_thumbprint_verification && thumbprints.empty()) {
-                ldpp_dout(dpp, 0) << "x5c cert validation requires registered "
-                                     "thumbprints, but thumbprint list is empty"
-                                  << dendl;
-                throw std::system_error(EINVAL, std::system_category());
-              }
-              for (auto& it : x5c) {
-                cert = "-----BEGIN CERTIFICATE-----\n" + it + "\n-----END CERTIFICATE-----";
-                ldpp_dout(dpp, 20) << "Certificate is: " << cert.c_str() << dendl;
-                if (skip_thumbprint_verification || is_cert_valid(thumbprints, cert)) {
-                  found_valid_cert = true;
-                  break;
-                }
-              }
-              if (!found_valid_cert) {
-                ldpp_dout(dpp, 10) << "Cert doesn't match that with the thumbprints registered with oidc provider: " << cert.c_str() << dendl;
-                continue;
-              }
-              try {
-                //verify method takes care of expired tokens also
-                if (algorithm == "RS256") {
-                  auto verifier = jwt::verify()
-                              .allow_algorithm(jwt::algorithm::rs256{cert});
-
-                  verifier.verify(decoded);
-                  return;
-                } else if (algorithm == "RS384") {
-                  auto verifier = jwt::verify()
-                              .allow_algorithm(jwt::algorithm::rs384{cert});
-
-                  verifier.verify(decoded);
-                  return;
-                } else if (algorithm == "RS512") {
-                  auto verifier = jwt::verify()
-                              .allow_algorithm(jwt::algorithm::rs512{cert});
-
-                  verifier.verify(decoded);
-                  return;
-                } else if (algorithm == "ES256") {
-                  auto verifier = jwt::verify()
-                              .allow_algorithm(jwt::algorithm::es256{cert});
-
-                  verifier.verify(decoded);
-                  return;
-                } else if (algorithm == "ES384") {
-                  auto verifier = jwt::verify()
-                              .allow_algorithm(jwt::algorithm::es384{cert});
-
-                  verifier.verify(decoded);
-                  return;
-                } else if (algorithm == "ES512") {
-                  auto verifier = jwt::verify()
-                                .allow_algorithm(jwt::algorithm::es512{cert});
-
-                  verifier.verify(decoded);
-                  return;
-                } else if (algorithm == "PS256") {
-                  auto verifier = jwt::verify()
-                                .allow_algorithm(jwt::algorithm::ps256{cert});
-
-                  verifier.verify(decoded);
-                  return;
-                } else if (algorithm == "PS384") {
-                  auto verifier = jwt::verify()
-                                .allow_algorithm(jwt::algorithm::ps384{cert});
-
-                  verifier.verify(decoded);
-                  return;
-                } else if (algorithm == "PS512") {
-                  auto verifier = jwt::verify()
-                                .allow_algorithm(jwt::algorithm::ps512{cert});
-
-                  verifier.verify(decoded);
-                  return;
-                } else {
-                  ldpp_dout(dpp, 5) << "Unsupported algorithm: " << algorithm << dendl;
-                }
-              }
-              catch (const std::exception& e) {
-                ldpp_dout(dpp, 10) << "Signature validation using x5c failed" << e.what() << dendl;
-              }
-            } else {
-              // Try bare key validation
-              ldpp_dout(dpp, 20) << "Trying bare key validation" << dendl;
-              std::string kty;
-              if (JSONDecoder::decode_json("kty", kty, &k_parser) && kty != "RSA") {
-                ldpp_dout(dpp, 10) << "Only RSA bare key validation is currently supported" << dendl;
-                continue;
-              }
-
-              if (algorithm == "RS256" || algorithm == "RS384" || algorithm == "RS512") {
-                std::string n, e; //modulus and exponent
-                if (JSONDecoder::decode_json("n", n, &k_parser) && JSONDecoder::decode_json("e", e, &k_parser)) {
-                  if (validate_signature_using_n_e(dpp, decoded, algorithm, n, e)) {
-                    return;
-                  }
-                }
-                ldpp_dout(dpp, 10) << "Bare key parameters (n&e) are not present for key" << dendl;
-              }
-            }
-          } //end k_parser.parse
-        } //end for iterate through keys
-        ldpp_dout(dpp, 0) << "Signature can not be validated with the JWKS present." << dendl;
-        throw std::system_error(EINVAL, std::system_category());
-      } else { //end val->is_array
-        ldpp_dout(dpp, 0) << "keys not present in JSON" << dendl;
-        throw std::system_error(EINVAL, std::system_category());
+    auto keys = detail::select_jwks_keys(
+        ceph_json::require_array(cert_json, "keys"), token_kid);
+    for (const auto* selected_key : keys) {
+      const auto& key = *selected_key;
+      if (const auto kid = ceph_json::field<std::string>(key, "kid"); kid) {
+        ldpp_dout(dpp, 20) << "Checking key id: " << *kid << dendl;
       }
-    } else {
-      ldpp_dout(dpp, 0) << "Malformed json returned while fetching cert" << dendl;
-      throw std::system_error(EINVAL, std::system_category());
-    } //if-else get-data
-  } else {
-    ldpp_dout(dpp, 0) << "JWT signed by HMAC algos are currently not supported" << dendl;
+
+      if (const auto use = ceph_json::field<std::string>(key, "use");
+          use && "sig" != *use) {
+        continue;
+      }
+
+      if (const auto x5c =
+              ceph_json::field<std::vector<std::string>>(key, "x5c");
+          x5c) {
+        string cert;
+        bool found_valid_cert = false;
+        const bool skip_thumbprint_verification =
+            cct->_conf.get_val<bool>("rgw_enable_jwks_url_verification");
+        if (!skip_thumbprint_verification && thumbprints.empty()) {
+          ldpp_dout(dpp, 0) << "x5c cert validation requires registered "
+                               "thumbprints, but thumbprint list is empty"
+                            << dendl;
+          throw std::system_error(EINVAL, std::system_category());
+        }
+        for (const auto& encoded_cert : *x5c) {
+          cert = "-----BEGIN CERTIFICATE-----\n" + encoded_cert +
+                 "\n-----END CERTIFICATE-----";
+          ldpp_dout(dpp, 20) << "Certificate is: " << cert.c_str() << dendl;
+          if (skip_thumbprint_verification || is_cert_valid(thumbprints, cert)) {
+            found_valid_cert = true;
+            break;
+          }
+        }
+        if (!found_valid_cert) {
+          ldpp_dout(dpp, 10) << "Cert doesn't match that with the "
+                                "thumbprints registered with oidc provider: "
+                             << cert.c_str() << dendl;
+          continue;
+        }
+        try {
+          //verify method takes care of expired tokens also
+          const auto verify_with = [&decoded](auto allowed_algorithm) {
+            jwt::verify()
+                .allow_algorithm(std::move(allowed_algorithm))
+                .verify(decoded);
+          };
+
+          if ("RS256" == algorithm) {
+            return verify_with(jwt::algorithm::rs256 {cert});
+          }
+          if ("RS384" == algorithm) {
+            return verify_with(jwt::algorithm::rs384 {cert});
+          }
+          if ("RS512" == algorithm) {
+            return verify_with(jwt::algorithm::rs512 {cert});
+          }
+          if ("ES256" == algorithm) {
+            return verify_with(jwt::algorithm::es256 {cert});
+          }
+          if ("ES384" == algorithm) {
+            return verify_with(jwt::algorithm::es384 {cert});
+          }
+          if ("ES512" == algorithm) {
+            return verify_with(jwt::algorithm::es512 {cert});
+          }
+          if ("PS256" == algorithm) {
+            return verify_with(jwt::algorithm::ps256 {cert});
+          }
+          if ("PS384" == algorithm) {
+            return verify_with(jwt::algorithm::ps384 {cert});
+          }
+          if ("PS512" == algorithm) {
+            return verify_with(jwt::algorithm::ps512 {cert});
+          }
+
+          ldpp_dout(dpp, 5) << "Unsupported algorithm: " << algorithm << dendl;
+        } catch (const std::exception& e) {
+          ldpp_dout(dpp, 10)
+              << "Signature validation using x5c failed" << e.what() << dendl;
+        }
+        continue;
+      }
+
+      // Try bare key validation
+      ldpp_dout(dpp, 20) << "Trying bare key validation" << dendl;
+      if (const auto kty = ceph_json::field<std::string>(key, "kty");
+          kty && "RSA" != *kty) {
+        ldpp_dout(dpp, 10)
+            << "Only RSA bare key validation is currently supported" << dendl;
+        continue;
+      }
+
+      if ("RS256" == algorithm || "RS384" == algorithm || "RS512" == algorithm) {
+        const auto n = ceph_json::field<std::string>(key, "n"); // modulus
+        const auto e = ceph_json::field<std::string>(key, "e"); // exponent
+        if (n && e &&
+            validate_signature_using_n_e(dpp, decoded, algorithm, *n, *e)) {
+          return;
+        }
+        ldpp_dout(dpp, 10)
+            << "Bare key parameters (n&e) are not present for key" << dendl;
+      }
+    }
+    ldpp_dout(dpp, 0) << "Signature can not be validated with the JWKS present."
+                      << dendl;
+    throw std::system_error(EINVAL, std::system_category());
+  } catch (const JSONDecoder::err&) {
+    ldpp_dout(dpp, 0) << "keys not present in JSON" << dendl;
     throw std::system_error(EINVAL, std::system_category());
   }
 }
@@ -1011,7 +992,7 @@ int RGWSTSAssumeRoleWithWebIdentity::verify_permission(optional_yield y)
                                       op, *arn, boost::none, owner, p,
                                       s->iam_identity_policies,
                                       s->session_policies)) {
-        ldout(s->cct, 0) << "evaluating policy for stsTagSession returned deny/pass" << dendl;
+        ldpp_dout(this, 0) << "evaluating policy for stsTagSession returned deny/pass" << dendl;
         return -EPERM;
       }
     }
@@ -1020,7 +1001,7 @@ int RGWSTSAssumeRoleWithWebIdentity::verify_permission(optional_yield y)
                                     op, *arn, boost::none, owner, p,
                                     s->iam_identity_policies,
                                     s->session_policies)) {
-      ldout(s->cct, 0) << "evaluating policy for op: " << op << " returned deny/pass" << dendl;
+      ldpp_dout(this, 0) << "evaluating policy for op: " << op << " returned deny/pass" << dendl;
       return -EPERM;
     }
   } catch (rgw::IAM::PolicyParseException& e) {
@@ -1148,7 +1129,7 @@ int RGWSTSAssumeRole::verify_permission(optional_yield y)
                                       op, *arn, boost::none, owner, p,
                                       s->iam_identity_policies,
                                       s->session_policies)) {
-        ldout(s->cct, 0) << "evaluating policy for stsTagSession returned deny/pass" << dendl;
+        ldpp_dout(this, 0) << "evaluating policy for stsTagSession returned deny/pass" << dendl;
         return -EPERM;
       }
     }
@@ -1157,7 +1138,7 @@ int RGWSTSAssumeRole::verify_permission(optional_yield y)
                                     op, *arn, boost::none, owner, p,
                                     s->iam_identity_policies,
                                     s->session_policies)) {
-      ldout(s->cct, 0) << "evaluating policy for op: " << op << " returned deny/pass" << dendl;
+      ldpp_dout(this, 0) << "evaluating policy for op: " << op << " returned deny/pass" << dendl;
       return -EPERM;
     }
   } catch (rgw::IAM::PolicyParseException& e) {

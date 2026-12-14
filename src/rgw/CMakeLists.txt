@@ -25,6 +25,12 @@ if(WITH_RADOSGW_ARROW_FLIGHT)
   message("-- arrow flight is installed")
 endif(WITH_RADOSGW_ARROW_FLIGHT)
 
+if(WITH_RADOSGW_LANCEDB AND NOT ARROW_LIBRARIES AND NOT ARROW_FLIGHT_LIBRARIES)
+  # rgw_s3vector.cc uses the Arrow C++ API; Arrow::Arrow is provided by
+  # find_package(Arrow) or build_arrow() in src/CMakeLists.txt
+  set(S3VECTOR_ARROW_LIBRARIES Arrow::Arrow)
+endif()
+
 if(CEPH_HAVE_ISAL)
   message("-- building RGW with ISA-L support")
   add_definitions(-DSPDK_CONFIG_ISAL)
@@ -66,6 +72,8 @@ set(librgw_common_srcs
   rgw_compression.cc
   rgw_cors.cc
   rgw_cors_s3.cc
+  rgw_cuobj.cc
+  rgw_cuobj_dl.cc
   rgw_env.cc
   rgw_es_query.cc
   rgw_formats.cc
@@ -168,6 +176,7 @@ if(WITH_RADOSGW_LANCEDB)
   list(APPEND librgw_common_srcs
     rgw_sal_wrapper.cc
     rgw_rest_s3vector.cc
+    rgw_rest_vector_bucket.cc
     rgw_s3vector.cc
     rgw_s3vector_filter.cc
     rgw_s3vector_background.cc)
@@ -311,7 +320,7 @@ list(APPEND librgw_d4n_srcs
   driver/d4n/d4n_policy.cc
   driver/d4n/rgw_sal_d4n.cc)
 
-set(rgw_common_libs)
+set(rgw_common_libs ${CMAKE_DL_LIBS})
 
 if(WITH_RADOSGW_RADOS)
   list(APPEND librgw_driver_srcs ${librgw_rados_srcs})
@@ -377,8 +386,10 @@ target_link_libraries(rgw_common
     ${EXPAT_LIBRARIES}
     ${ARROW_LIBRARIES}
     ${ARROW_FLIGHT_LIBRARIES}
+    ${S3VECTOR_ARROW_LIBRARIES}
     ${LMDB_LIBRARIES}
   PUBLIC
+    ceph-json-headers
     ${LUA_LIBRARIES}
     RapidJSON::RapidJSON
     Boost::context
@@ -490,8 +501,10 @@ if(WITH_RADOSGW_STANDALONE)
     ${EXPAT_LIBRARIES}
     ${ARROW_LIBRARIES}
     ${ARROW_FLIGHT_LIBRARIES}
+    ${S3VECTOR_ARROW_LIBRARIES}
     ${LMDB_LIBRARIES}
     PUBLIC
+    ceph-json-headers
     ${LUA_LIBRARIES}
     RapidJSON::RapidJSON
     Boost::context
@@ -687,7 +700,14 @@ gperf_generate(${CMAKE_SOURCE_DIR}/src/rgw/rgw_iam_policy_keywords.gperf
 set_source_files_properties(rgw_iam_policy.cc PROPERTIES
   OBJECT_DEPENDS ${CMAKE_BINARY_DIR}/src/rgw/rgw_iam_policy_keywords.frag.cc
   COMPILE_FLAGS -I${CMAKE_BINARY_DIR}/src/rgw)
-
+# Own target: Ninja runs gperf without waiting for rgw_common's dependencies,
+# and Make runs it once.
+add_custom_target(rgw_iam_policy_keywords
+  DEPENDS rgw_iam_policy_keywords.frag.cc)
+add_dependencies(rgw_common rgw_iam_policy_keywords)
+if(WITH_RADOSGW_STANDALONE)
+  add_dependencies(rgw_common_standalone rgw_iam_policy_keywords)
+endif()
 
 add_library(rgw_a STATIC
     ${rgw_a_srcs}
@@ -745,13 +765,12 @@ target_link_libraries(rgw_a
   PRIVATE
     rgw_schedulers
     kmip
-    heap_profiler
     legacy-option-headers
     common_utf8 global
-    heap_profiler
     ${CRYPTO_LIBS}
     ${ARROW_LIBRARIES}
     ${ARROW_FLIGHT_LIBRARIES}
+    ${S3VECTOR_ARROW_LIBRARIES}
     OATH::OATH
   PUBLIC
     rgw_common
@@ -785,12 +804,12 @@ if(WITH_RADOSGW_STANDALONE)
     PRIVATE
     rgw_schedulers
     kmip
-    heap_profiler
     legacy-option-headers
     common_utf8 global
     ${CRYPTO_LIBS}
     ${ARROW_LIBRARIES}
     ${ARROW_FLIGHT_LIBRARIES}
+    ${S3VECTOR_ARROW_LIBRARIES}
     OATH::OATH
     PUBLIC
     rgw_common_standalone
@@ -815,8 +834,11 @@ if(COMPILER_SUPPORTS_VLA_ERROR)
     $<$<COMPILE_LANGUAGE:CXX>:-Werror=vla>)
 endif()
 
+# rgw_heap_profiler.cc uses heap_profiler, which links tcmalloc. Keep both
+# out of rgw_a so that librgw does not depend on tcmalloc.
 set(radosgw_srcs
-  rgw_main.cc)
+  rgw_main.cc
+  rgw_heap_profiler.cc)
 
 add_executable(radosgw ${radosgw_srcs})
 
@@ -848,6 +870,7 @@ target_include_directories(radosgw
 target_link_libraries(radosgw PRIVATE
   legacy-option-headers
   ${rgw_libs}
+  heap_profiler
   ${ALLOC_LIBS})
 
 if(WITH_RADOSGW_FDB)
@@ -856,7 +879,7 @@ if(WITH_RADOSGW_FDB)
  add_library(rgw_fdb INTERFACE)
 
  target_link_libraries(rgw_fdb INTERFACE
-  -lfdb_c
+  FoundationDB::FoundationDB
   -lm
   -lrt
  )
@@ -864,21 +887,8 @@ if(WITH_RADOSGW_FDB)
  target_compile_options(rgw_fdb INTERFACE
    -pthread)
 
-#JFW: this is where the FDB client library packages install
-#fdb_c headers-- we need to find a smarter way to handle this
-#end of it before libfdb can be non-experimental:
- target_include_directories(rgw_fdb INTERFACE
-  /usr/include/foundationdb)
-
- target_include_directories(rgw_common PRIVATE
-  /usr/include/foundationdb
-  "${CMAKE_SOURCE_DIR}/src/rgw")
-
- target_link_libraries(rgw_common PRIVATE
+ target_link_libraries(rgw_common PUBLIC
   rgw_fdb)
-
- target_include_directories(radosgw PRIVATE
-  /usr/include/foundationdb)
 
  # Use the zpp_bits back-end for serialization:
  add_library(zpp_bits INTERFACE)
@@ -912,6 +922,7 @@ if(WITH_RADOSGW_STANDALONE)
   target_link_libraries(rgw-standalone PRIVATE
     legacy-option-headers
     rgw_a_standalone
+    heap_profiler
     ${ALLOC_LIBS})
 
   install(TARGETS rgw-standalone DESTINATION bin)
@@ -1125,7 +1136,6 @@ endif(WITH_TESTS)
 
 install(PROGRAMS
   rgw-gap-list
-  rgw-gap-list-comparator
   rgw-orphan-list
   rgw-restore-bucket-index
   DESTINATION bin)

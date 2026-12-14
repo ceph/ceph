@@ -901,12 +901,16 @@ bool ECCommonL::RMWPipeline::try_reads_to_commit()
     ceph_assert(op->pending_read.empty());
   }
 
+  // Construct each shard's transaction with the peer feature set so that
+  // Transaction::write() can route page-aligned data into the aligned
+  // bufferlist and ECSubWrite ships it first in the data segment; a
+  // default-constructed transaction never takes the aligned format.
   map<shard_id_t, ObjectStore::Transaction> trans;
   for (set<pg_shard_t>::const_iterator i =
 	 get_parent()->get_acting_recovery_backfill_shards().begin();
        i != get_parent()->get_acting_recovery_backfill_shards().end();
        ++i) {
-    trans[i->shard];
+    trans.try_emplace(i->shard, get_parent()->min_peer_features());
   }
 
   op->trace.event("start ec write");
@@ -957,6 +961,8 @@ bool ECCommonL::RMWPipeline::try_reads_to_commit()
   std::vector<std::pair<int, Message*>> messages;
   messages.reserve(get_parent()->get_acting_recovery_backfill_shards().size());
   set<pg_shard_t> backfill_shards = get_parent()->get_backfill_shards();
+  std::optional<hobject_t> migration_watermark =
+    op->consider_updating_migration_watermark(get_parent());
   for (set<pg_shard_t>::const_iterator i =
 	 get_parent()->get_acting_recovery_backfill_shards().begin();
        i != get_parent()->get_acting_recovery_backfill_shards().end();
@@ -986,6 +992,7 @@ bool ECCommonL::RMWPipeline::try_reads_to_commit()
       op->updated_hit_set_history,
       op->temp_added,
       op->temp_cleared,
+      migration_watermark,
       !should_send);
 
     ZTracer::Trace trace;
@@ -1046,6 +1053,10 @@ struct ECDummyOp : ECCommonL::RMWPipeline::Op {
   {
     // NOP, as -- in constrast to ECClassicalOp -- there is no
     // transaction involved
+  }
+
+  std::optional<hobject_t> consider_updating_migration_watermark(ECListener *parent) final {
+    return {};
   }
 };
 

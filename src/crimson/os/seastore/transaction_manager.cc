@@ -13,6 +13,7 @@
 #include "crimson/os/seastore/random_block_manager/rbm_device.h"
 #include "crimson/os/seastore/object_data_handler.h"
 #include "crimson/os/seastore/omap_manager/btree/omap_btree_node_impl.h"
+#include "crimson/os/seastore/omap_manager/log/log_node.h"
 
 /*
  * TransactionManager logs
@@ -722,8 +723,10 @@ TransactionManager::update_lba_mappings(
       }
       if (extent->is_logical()) {
         assert(is_logical_type(extent->get_type()));
-        // for rewritten extents, last_committed_crc should have been set
-        // because the crc of the original extent may be reused.
+        // last_committed_crc should have been set if the extents are purely
+        // rewritten and not supposed to be modified, like in TRIM_DIRTY and
+        // CLEANER trnasactions, because the crc of the original extent may
+        // be reused.
         // also see rewrite_logical_extent()
 	if (!extent->get_last_committed_crc()) {
 	  if (get_checksum_needed(extent->get_paddr())) {
@@ -999,7 +1002,7 @@ TransactionManager::rewrite_logical_extent(
       }
     }
     assert(nextent->get_write_policy() != write_policy_t::WRITE_THROUGH);
-    nextent->rewrite(t, *extent, 0);
+    nextent->rewrite(t, *extent, 0, false);
 
     DEBUGT("rewriting meta -- {} to {}", t, *extent, *nextent);
 
@@ -1075,7 +1078,7 @@ TransactionManager::rewrite_logical_extent(
       assert(nextent->get_write_policy() != write_policy_t::WRITE_THROUGH);
       bool first_extent = (off == 0);
       ceph_assert(left >= nextent->get_length());
-      nextent->rewrite(t, *extent, off);
+      nextent->rewrite(t, *extent, off, false);
       DEBUGT("rewriting data -- {} to {}", t, *extent, *nextent);
 
       /* This update_mapping is, strictly speaking, unnecessary for delayed_alloc
@@ -1318,6 +1321,7 @@ TransactionManager::move_region(
       }
       if (loaded_extent && loaded_extent->is_stable_dirty()) {
         using namespace crimson::os::seastore::omap_manager;
+        using namespace crimson::os::seastore::log_manager;
         ceph_assert(!src.has_shadow_val());
         auto this_dst_key = calc_dst_key();
         auto category = get_extent_category(src.get_extent_type());
@@ -1346,6 +1350,11 @@ TransactionManager::move_region(
           co_await alloc_and_copy_non_data_extent<OMapInnerNode>(
             t, this_dst_key, src.get_length(),
             *loaded_extent->cast<OMapInnerNode>());
+          break;
+        case extent_types_t::LOG_NODE:
+          co_await alloc_and_copy_non_data_extent<LogNode>(
+            t, this_dst_key, src.get_length(),
+            *loaded_extent->cast<LogNode>());
           break;
         default:
           ceph_abort("unexpected extent type");
@@ -1450,7 +1459,7 @@ TransactionManager::promote_extent(
     for (auto &extent : promoted_raw_extents) {
       auto slice_laddr = (orig_laddr + offset).checked_to_laddr();
       auto slice_length = extent->get_length();
-      extent->rewrite(t, *orig_ext, offset);
+      extent->rewrite(t, *orig_ext, offset, false);
       if (extent->get_paddr().is_absolute()) {
         assert(!cache->is_on_cold_tier(extent->get_paddr()));
       }
@@ -1499,7 +1508,7 @@ TransactionManager::promote_extent(
     }
     auto lext = promoted_extent->cast<LogicalChildNode>();
     lext->set_laddr(orig_ext->get_laddr());
-    lext->rewrite(t, *orig_ext, 0);
+    lext->rewrite(t, *orig_ext, 0, false);
     if (lext->get_paddr().is_absolute()) {
       assert(!cache->is_on_cold_tier(lext->get_paddr()));
     }
@@ -1611,9 +1620,16 @@ TransactionManager::rewrite_extents_ret TransactionManager::rewrite_extents(
           return rewrite_extent_iertr::now();
         }
         extent = updated;
-        ceph_assert(!extent->is_pending_io());
       }
-
+      // the extent may be concurrently being loaded/written by another
+      // transaction, wait for that IO to complete before rewriting it
+      // to avoid racing with it
+      return trans_intr::make_interruptible(
+        extent->wait_io()
+      ).then_interruptible(
+        [this, &t, target_generation, modify_time, FNAME,
+        &paddr_hint, &next_laddr, hint, &extent]() mutable
+        -> rewrite_extent_iertr::future<> {
       assert(extent->is_valid() && !extent->is_initial_pending());
       if (extent->is_stable_dirty()) {
         if (epm->can_inplace_rewrite(t, extent)) {
@@ -1662,6 +1678,7 @@ TransactionManager::rewrite_extents_ret TransactionManager::rewrite_extents(
         DEBUGT("rewriting physical extent -- {}", t, *extent);
         return lba_manager->rewrite_extent(t, extent);
       }
+      });
     });
   });
 }
@@ -1707,6 +1724,7 @@ TransactionManager::demote_region(
       auto extent = co_await relocate_shadow_extent(t, it);
       if (!extent) {
         DEBUGT("{} can't be demoted", t, it);
+        it = co_await it.next();
         continue;
       }
       ret.demoted_size += extent->get_length();
@@ -2074,6 +2092,109 @@ TransactionManagerRef make_transaction_manager(
     std::move(epm),
     std::move(backref_manager),
     shard_stats);
+}
+
+TransactionManager::clone_ret TransactionManager::clone_range(
+  Transaction &t,
+  laddr_t src_base,
+  laddr_t dst_base,
+  extent_len_t offset,
+  extent_len_t len,
+  LBAMapping pos,
+  LBAMapping mapping,
+  bool updateref)
+{
+  LOG_PREFIX(TransactionManager::clone_range);
+  co_await pos.co_refresh();
+  mapping = co_await mapping.refresh();
+  SUBDEBUGT(seastore_tm,
+    "src_base={}, dst_base={}, {}~{}, mapping={}, pos={}, updateref={}",
+    t, src_base, dst_base, offset, len, mapping, pos, updateref);
+  auto left = len;
+  bool shared_direct = false;
+  auto cloned_to = offset;
+  while (left != 0) {
+    auto src_offset = src_base.template get_byte_distance<
+      extent_len_t>(mapping.get_key());
+    ceph_assert(cloned_to >= src_offset);
+    extent_len_t clone_offset = cloned_to - src_offset;
+    extent_len_t clone_len = mapping.get_length() - clone_offset;
+    clone_len = std::min(clone_len, left);
+    left -= clone_len;
+    if (!mapping.is_indirect() && mapping.get_val().is_zero()) {
+      auto r = co_await reserve_region(
+ t,
+ std::move(pos),
+ (dst_base + cloned_to).checked_to_laddr(),
+ clone_len,
+ mapping.get_extent_type()
+      ).handle_error_interruptible(
+ clone_iertr::pass_further{},
+ crimson::ct_error::assert_all("unexpected error")
+      );
+      assert((dst_base + cloned_to).checked_to_laddr() == r.get_key());
+      cloned_to += clone_len;
+      pos = co_await r.next();
+      mapping = co_await mapping.next();
+      continue;
+    }
+    if (mapping.is_real()) {
+      shared_direct = true;
+    }
+    auto ret = co_await clone_pin(
+      t, std::move(pos), std::move(mapping),
+      (dst_base + cloned_to).checked_to_laddr(),
+      clone_offset, clone_len, updateref);
+    cloned_to += clone_len;
+    pos = co_await ret.cloned_mapping.next();
+    mapping = co_await ret.orig_mapping.next();
+  }
+  co_return clone_range_ret_t{shared_direct, std::move(pos)};
+}
+
+TransactionManager::punch_mappings_ret TransactionManager::remove_mappings_in_range(
+  Transaction &t,
+  laddr_t start,
+  objaddr_t unaligned_len,
+  LBAMapping first_mapping,
+  remove_mappings_param_t params)
+{
+  LOG_PREFIX(TransactionManager::remove_mappings_in_range);
+  auto mapping = co_await first_mapping.refresh();
+  SUBDEBUGT(seastore_tm, "{}~{}, first_mapping: {}",
+    t, start, unaligned_len, mapping);
+  while (!mapping.is_end()) {
+    assert(mapping.get_key() >= start);
+    auto mapping_end = (mapping.get_key() + mapping.get_length()
+      ).checked_to_laddr();
+    if (mapping_end > start + unaligned_len) {
+      break;
+    }
+    if (params.skip_direct_mapping && mapping.is_real()) {
+      mapping = co_await mapping.next();
+      continue;
+    }
+    if (params.cascade_remove_on_indirect ||
+ mapping.is_zero_reserved()) {
+      mapping = co_await remove(t, std::move(mapping)
+      ).handle_error_interruptible(
+ punch_mappings_iertr::pass_further{},
+ crimson::ct_error::assert_all(
+   "remove_mappings_in_range hit invalid error"
+ )
+      );
+    } else {
+      mapping = co_await _remove_indirect_mapping_only(
+ t, std::move(mapping)
+      ).handle_error_interruptible(
+ punch_mappings_iertr::pass_further{},
+ crimson::ct_error::assert_all(
+   "remove_mappings_in_range hit invalid error"
+ )
+      );
+    }
+  }
+  co_return mapping;
 }
 
 }

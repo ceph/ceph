@@ -2,6 +2,7 @@
 
 
 source /etc/ceph/nvmeof.env
+source "$(dirname "$0")/nvmeof_helpers.sh"
 
 RBD_POOL="${RBD_POOL:-mypool}"
 NEW_IMAGE_SIZE="${NEW_IMAGE_SIZE:-8192}" # 1024*8 MB / 8 GB
@@ -94,19 +95,6 @@ assert_listener_exists() {
     done
 }
 
-# runs a command expected to fail
-assert_command_fails() {
-    set +e
-    "$@"
-    rc=$?
-    set -e
-    if [ "$rc" -eq 0 ]; then
-        echo "[nvmeof.add_delete] ERROR: command unexpectedly succeeded (exit code 0): $*"
-        exit 1
-    fi
-    echo "[nvmeof.add_delete] Command expectedly failed (with exit code $rc): $*"
-}
-
 echo "[nvmeof.add_delete] Namespace add/delete testing.."
 
 # add rbd images
@@ -148,7 +136,7 @@ for i in $(seq 1 $NVMEOF_SUBSYSTEMS_COUNT); do
     for nsid in $NSIDs; do
         ceph nvmeof namespace del --nqn $subsystem_nqn --nsid $nsid --server-address $NVMEOF_DEFAULT_GATEWAY_IP_ADDRESS
     done
-    assert_command_fails ceph nvmeof namespace del --nqn $subsystem_nqn --nsid 99999 --server-address $NVMEOF_DEFAULT_GATEWAY_IP_ADDRESS
+    assert_fails ceph nvmeof namespace del --nqn $subsystem_nqn --nsid 99999 --server-address $NVMEOF_DEFAULT_GATEWAY_IP_ADDRESS
 done
 
 # verify namespaces deleted
@@ -182,8 +170,8 @@ assert_subsystems_count $(( $NVMEOF_SUBSYSTEMS_COUNT + $NEW_SUBSYSTEMS_COUNT ))
 # delete new subsystems (force, since they have a namespace)
 for i in $(seq 1 $NEW_SUBSYSTEMS_COUNT); do
     new_subsystem_nqn="${NVMEOF_SUBSYSTEMS_PREFIX}test${i}"
-    assert_command_fails ceph nvmeof subsystem del --nqn $new_subsystem_nqn --server-address $NVMEOF_DEFAULT_GATEWAY_IP_ADDRESS
-    ceph nvmeof subsystem del --nqn $new_subsystem_nqn --force true --server-address $NVMEOF_DEFAULT_GATEWAY_IP_ADDRESS
+    assert_fails ceph nvmeof subsystem del --nqn $new_subsystem_nqn --server-address $NVMEOF_DEFAULT_GATEWAY_IP_ADDRESS
+    ceph nvmeof subsystem del --nqn $new_subsystem_nqn --force=true --server-address $NVMEOF_DEFAULT_GATEWAY_IP_ADDRESS
 done
 
 # verify subsystems deleted
@@ -289,7 +277,7 @@ assert_host_connected $dummy_subsystem_nqn $LOCAL_HOST_NQN "false"
 
 # cleanup
 sudo nvme disconnect -n $dummy_subsystem_nqn || true
-ceph nvmeof subsystem del --nqn $dummy_subsystem_nqn --force true --server-address $NVMEOF_DEFAULT_GATEWAY_IP_ADDRESS
+ceph nvmeof subsystem del --nqn $dummy_subsystem_nqn --force=true --server-address $NVMEOF_DEFAULT_GATEWAY_IP_ADDRESS
 assert_subsystems_count $NVMEOF_SUBSYSTEMS_COUNT
 
 echo "[nvmeof.add_delete] Connected host deletion testing passed!"
@@ -313,7 +301,7 @@ sleep 5
 assert_listener_exists $listener_dummy_subsystem_nqn $NVMEOF_DEFAULT_GATEWAY_IP_ADDRESS $NVMEOF_PORT "true"
 
 # delete without --force should fail (active connection)
-assert_command_fails ceph nvmeof listener del \
+assert_fails ceph nvmeof listener del \
     --nqn $listener_dummy_subsystem_nqn --host-name $NVMEOF_DEFAULT_GATEWAY_HOSTNAME \
     --traddr $NVMEOF_DEFAULT_GATEWAY_IP_ADDRESS --trsvcid $NVMEOF_PORT \
     --server-address $NVMEOF_DEFAULT_GATEWAY_IP_ADDRESS
@@ -328,7 +316,7 @@ assert_listener_exists $listener_dummy_subsystem_nqn $NVMEOF_DEFAULT_GATEWAY_IP_
 
 # cleanup
 sudo nvme disconnect -n $listener_dummy_subsystem_nqn || true
-ceph nvmeof subsystem del --nqn $listener_dummy_subsystem_nqn --force true --server-address $NVMEOF_DEFAULT_GATEWAY_IP_ADDRESS
+ceph nvmeof subsystem del --nqn $listener_dummy_subsystem_nqn --force=true --server-address $NVMEOF_DEFAULT_GATEWAY_IP_ADDRESS
 assert_subsystems_count $NVMEOF_SUBSYSTEMS_COUNT
 
 echo "[nvmeof.add_delete] Connected listener deletion testing passed!"

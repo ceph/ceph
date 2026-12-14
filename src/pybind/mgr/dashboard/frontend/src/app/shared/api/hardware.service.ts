@@ -40,9 +40,7 @@ export class HardwareService {
   }
 
   getCompression(): Observable<CompressionStats> {
-    return this.http.get<CompressionStats>(`${this.baseURL}/compression`, {
-      headers: { Accept: 'application/vnd.ceph.api.v0.1+json' }
-    });
+    return this.http.get<CompressionStats>(`${this.baseURL}/compression`);
   }
 
   /* Hardware report of one host */

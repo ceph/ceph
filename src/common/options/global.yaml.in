@@ -1333,6 +1333,20 @@ options:
   desc: Time before an idle connection is closed (seconds)
   default: 900
   with_legacy: true
+- name: ms_connection_stall_timeout
+  type: uint
+  level: advanced
+  desc: Reset a lossless connection when no message has been acknowledged for
+    this long while messages are outstanding (seconds, 0 to disable)
+  long_desc: A TCP connection can stop delivering data while both ends still
+    consider it open. Each end checks its own messages against its own setting,
+    so either end can reset the connection. After a reset, a client or a peer
+    daemon (OSD to OSD, MDS to MDS, mon to mon) reconnects and resends the
+    unacknowledged messages, while a server end, such as an MDS's connection to
+    a client, closes it and waits for the peer to reconnect. Only msgr2
+    connections are checked.
+  default: 0
+  with_legacy: true
 - name: ms_pq_max_tokens_per_priority
   type: uint
   level: dev
@@ -1373,6 +1387,15 @@ options:
   level: dev
   desc: Inject various internal delays to induce races (seconds)
   default: 0
+  with_legacy: true
+- name: ms_inject_blackhole_lossless
+  type: bool
+  level: dev
+  desc: Stop all I/O on the next lossless connection to an OSD, without closing
+    it (testing only)
+  default: false
+  flags:
+  - runtime
   with_legacy: true
 - name: ms_inject_network_congestion
   type: uint
@@ -1457,78 +1480,175 @@ options:
 - name: ms_async_rdma_device_name
   type: str
   level: advanced
+  desc: Name of the RDMA device to use
+  fmt_desc: The name of the RDMA device to use, as listed by ``ibv_devices``, for
+    example ``mlx5_0``. If this is empty, Ceph uses the first RDMA device that it
+    finds. If no device has this name, the daemon aborts.
   with_legacy: true
 - name: ms_async_rdma_enable_hugepage
   type: bool
   level: advanced
+  desc: Allocate RDMA buffers from the reserved huge page pool
+  fmt_desc: Allocate the RDMA send and receive buffers from the kernel's pool of
+    reserved huge pages (``mmap()`` with ``MAP_HUGETLB``), and set
+    ``RDMAV_HUGEPAGES_SAFE`` for libibverbs. This doesn't use transparent huge
+    pages, which Ceph daemons disable for themselves unless ``thp`` is set.
+    Reserve huge pages first, for example with the ``vm.nr_hugepages`` sysctl.
+    When an allocation can't get huge pages, Ceph uses ordinary memory for it
+    without logging a message.
   default: false
   with_legacy: true
 - name: ms_async_rdma_buffer_size
   type: size
   level: advanced
+  desc: Size of each RDMA send and receive buffer
+  fmt_desc: The size of each RDMA send and receive buffer. A message larger than
+    one buffer is sent in several buffers. The send buffers are registered as one
+    memory region, and a daemon aborts when it sets up RDMA if this size times the
+    number of send buffers exceeds the device's maximum memory region size.
   default: 128_K
+  see_also:
+  - ms_async_rdma_send_buffers
   with_legacy: true
 - name: ms_async_rdma_send_buffers
   type: uint
   level: advanced
+  desc: Number of RDMA send buffers
+  fmt_desc: The number of RDMA send buffers, which a daemon registers when it sets
+    up RDMA and shares among all of its RDMA connections. The value also sets the
+    send queue length of each queue pair. If the device allows fewer work requests
+    per queue pair, Ceph lowers the value to fit the device.
   default: 1_K
+  see_also:
+  - ms_async_rdma_buffer_size
   with_legacy: true
-# size of the receive buffer pool, 0 is unlimited
 - name: ms_async_rdma_receive_buffers
   type: uint
   level: advanced
+  desc: Maximum number of RDMA receive buffers, or 0 for no limit
+  fmt_desc: The maximum number of RDMA receive buffers, or ``0`` for no limit.
+    Ceph allocates receive buffers as needed. When a daemon reaches the limit, it
+    logs ``OUT OF RX BUFFERS`` and cannot post more receive buffers until some are
+    freed. A nonzero value smaller than the receive queue length makes a daemon
+    abort when it sets up RDMA.
   default: 32_K
+  see_also:
+  - ms_async_rdma_receive_queue_len
   with_legacy: true
-# max number of wr in srq
 - name: ms_async_rdma_receive_queue_len
   type: uint
   level: advanced
+  desc: Length of the RDMA receive queue
+  fmt_desc: The number of receive buffers that Ceph keeps posted to a receive
+    queue. With :confval:`ms_async_rdma_support_srq`, all connections share one
+    receive queue of this length. Without it, each queue pair has its own receive
+    queue of this length, so receive buffer use grows with the number of
+    connections. If the device allows fewer work requests, Ceph lowers the value
+    to fit the device.
   default: 4_K
+  see_also:
+  - ms_async_rdma_support_srq
+  - ms_async_rdma_receive_buffers
   with_legacy: true
-# support srq
 - name: ms_async_rdma_support_srq
   type: bool
   level: advanced
+  desc: Use one shared receive queue for all RDMA connections
+  fmt_desc: Use one shared receive queue (SRQ) for all RDMA connections. If the
+    device doesn't support shared receive queues, set this to ``false``, or the
+    daemon aborts when it sets up RDMA.
   default: true
   with_legacy: true
 - name: ms_async_rdma_port_num
   type: uint
   level: advanced
+  desc: Port of the RDMA device to use, counting from 1
+  fmt_desc: The port of the RDMA device to use, counting from 1. The port must be
+    active (``PORT_ACTIVE`` in the output of ``ibv_devinfo``), or the daemon
+    aborts when it sets up RDMA.
   default: 1
   with_legacy: true
 - name: ms_async_rdma_polling_us
   type: uint
   level: advanced
+  desc: Microseconds that the RDMA polling thread busy-polls before it sleeps
+  fmt_desc: How long, in microseconds, the RDMA polling thread keeps polling the
+    completion queues after it wakes before it sleeps again to wait for a
+    completion event. A higher value uses more CPU time.
   default: 1000
   with_legacy: true
 - name: ms_async_rdma_gid_idx
   type: int
   level: advanced
-  desc: use gid_idx to select GID for choosing RoCEv1 or RoCEv2
+  desc: Index of the local GID in the port's GID table
+  fmt_desc: The index of the local GID to use in the port's GID table. On a RoCE
+    port, the table has an entry for each IP address and RoCE version, so the
+    index selects both, for example RoCE v1 or RoCE v2. The files
+    ``/sys/class/infiniband/<device>/ports/<port>/gids/<index>`` show each GID,
+    and the files ``/sys/class/infiniband/<device>/ports/<port>/gid_attrs/types/<index>``
+    show its RoCE version. Builds that use the legacy experimental verbs API
+    ignore this option and select the GID by :confval:`ms_async_rdma_local_gid`
+    and :confval:`ms_async_rdma_roce_ver`. An index past the end of the GID table
+    makes the daemon abort. When :confval:`ms_async_rdma_cm` is ``true``, the RDMA
+    connection manager sets up each connection, and connections do not use this
+    index.
   default: 0
+  see_also:
+  - ms_async_rdma_local_gid
+  - ms_async_rdma_roce_ver
+  - ms_async_rdma_cm
   with_legacy: true
-# GID format: "fe80:0000:0000:0000:7efe:90ff:fe72:6efe", no zero folding
 - name: ms_async_rdma_local_gid
   type: str
   level: advanced
+  desc: Local GID to use, in builds with the legacy experimental verbs API
+  fmt_desc: The local GID to use, in builds against a libibverbs that provides the
+    legacy experimental verbs API (``ibv_exp_query_gid_attr()``). Write all 16
+    bytes as eight groups of four hexadecimal digits without omitting zeros, for
+    example ``fe80:0000:0000:0000:7efe:90ff:fe72:6efe``. If this is empty or
+    malformed, Ceph uses GID index 0. If no GID in the table matches it with the
+    RoCE version :confval:`ms_async_rdma_roce_ver`, the daemon aborts. Other
+    builds, including builds against rdma-core, ignore this option and use
+    :confval:`ms_async_rdma_gid_idx`.
+  see_also:
+  - ms_async_rdma_roce_ver
+  - ms_async_rdma_gid_idx
   with_legacy: true
-# 0=RoCEv1, 1=RoCEv2, 2=RoCEv1.5
 - name: ms_async_rdma_roce_ver
   type: int
   level: advanced
+  desc: RoCE version of ms_async_rdma_local_gid (0 = v1, 1 = v2, 2 = v1.5)
+  fmt_desc: The RoCE version of :confval:`ms_async_rdma_local_gid`. ``0`` is RoCE
+    v1, ``1`` is RoCE v2, and ``2`` is RoCE v1.5. Only builds that use the legacy
+    experimental verbs API read this option.
   default: 1
+  see_also:
+  - ms_async_rdma_local_gid
   with_legacy: true
-# in RoCE, this means PCP
 - name: ms_async_rdma_sl
   type: int
   level: advanced
+  desc: Service level of RDMA connections
+  fmt_desc: The service level (SL) of RDMA connections. On RoCE, it sets the
+    priority code point (PCP) of the VLAN tag. This option has no effect when
+    :confval:`ms_async_rdma_cm` is ``true``, because the RDMA connection manager
+    then sets up each connection.
   default: 3
+  see_also:
+  - ms_async_rdma_cm
   with_legacy: true
-# in RoCE, this means DSCP
 - name: ms_async_rdma_dscp
   type: int
   level: advanced
+  desc: Traffic class of RDMA connections
+  fmt_desc: The traffic class that Ceph sets in the global route header of RDMA
+    connections. On RoCE v2, its upper six bits are the IP DSCP, so to mark traffic
+    with DSCP *n*, set this option to 4 times *n*. The default, ``96``, is DSCP 24
+    (CS3). This option has no effect when :confval:`ms_async_rdma_cm` is ``true``,
+    because the RDMA connection manager then sets up each connection.
   default: 96
+  see_also:
+  - ms_async_rdma_cm
   with_legacy: true
 # when there are enough accept failures, indicating there are unrecoverable failures,
 # just do ceph_abort() . Here we make it configurable.
@@ -1539,16 +1659,30 @@ options:
     the daemon is misconfigured and abort it.
   default: 4
   with_legacy: true
-# rdma connection management
 - name: ms_async_rdma_cm
   type: bool
   level: advanced
+  desc: Use the RDMA connection manager (librdmacm) to set up connections
+  fmt_desc: Use the RDMA connection manager (librdmacm) to set up connections. Only
+    the iWARP transport uses the connection manager, so set this to ``true`` when
+    :confval:`ms_async_rdma_type` is ``iwarp`` and leave it ``false`` otherwise.
+    Any other combination makes RDMA connections fail with ``EOPNOTSUPP``. Without
+    the connection manager, peers exchange queue pair details over a TCP
+    connection to the messenger address.
   default: false
+  see_also:
+  - ms_async_rdma_type
   with_legacy: true
 - name: ms_async_rdma_type
   type: str
   level: advanced
+  desc: RDMA transport, ib (InfiniBand and RoCE) or iwarp
+  fmt_desc: The RDMA transport. ``ib``, the default, covers InfiniBand and RoCE.
+    ``iwarp`` requires :confval:`ms_async_rdma_cm`. Ceph treats any value other
+    than ``iwarp`` as ``ib``.
   default: ib
+  see_also:
+  - ms_async_rdma_cm
   with_legacy: true
 - name: ms_dpdk_port_id
   type: int
@@ -2621,15 +2755,23 @@ options:
 - name: osd_pool_default_size
   type: uint
   level: advanced
-  desc: the number of copies of an object for new replicated pools
-  fmt_desc: Sets the number of replicas for objects in the pool. The default
-    value is the same as
-    ``ceph osd pool set {pool-name} size {size}``.
+  desc: the number of copies in each zone of an object for new replicated pools
+  long_desc: A replicated pool over num_zones zones gets num_zones times this many copies,
+    so this option is the default replica of a pool, not its size. It keeps the name size
+    for backward compatibility; for a pool of one zone, replica and size are the same.
+  fmt_desc: Sets the number of replicas in each zone for objects in new replicated
+    pools, the ``replica`` of the pool. A pool over ``num_zones`` zones gets
+    ``num_zones`` times this many copies. The option keeps the name ``size`` for
+    backward compatibility; for a pool of one zone, ``replica`` and ``size`` are the
+    same. The default value is the same as
+    ``ceph osd pool set {pool-name} replica {replica}``.
   default: 3
   services:
   - mon
   min: 0
   max: 10
+  see_also:
+  - osd_pool_default_num_zones
   flags:
   - runtime
 - name: osd_pool_default_min_size
@@ -2641,14 +2783,16 @@ options:
     order to acknowledge an I/O operation to the client. If minimum is not met, Ceph
     will not acknowledge the I/O to the client, which may result in data loss. This
     setting ensures a minimum number of replicas when operating in degraded mode. The
-    default value is 0 which means no particular minimum. If 0, minimum is size - (size
-    / 2).
+    default value is 0 which means no particular minimum. If 0, minimum is replica -
+    (replica / 2), where replica is the number of copies in each zone (the size of a
+    pool in one zone).
   fmt_desc: Sets the minimum number of written replicas for objects in the pool in
     order to acknowledge an I/O operation to the client.  If minimum is not met, Ceph
     will not acknowledge the I/O to the client, **which may result in data loss**.
     This setting ensures a minimum number of replicas when operating in ``degraded``
     mode. The default value is ``0`` which means no particular minimum. If ``0``, minimum
-    is ``size - (size / 2)``.
+    is ``replica - (replica / 2)``, where ``replica`` is the number of copies in each
+    zone (the ``size`` of a pool in one zone).
   default: 0
   services:
   - mon
@@ -2874,6 +3018,81 @@ options:
   flags:
   - runtime
   with_legacy: true
+- name: osd_pool_default_num_zones
+  type: int
+  level: advanced
+  desc: Default number of zones for new pools
+  long_desc: Sets the default number of zones used when creating a new pool, 1 or 2. A
+    value of 1 (the default) means no zone-based stretch layout. A pool with 2 zones
+    keeps a full copy in each of two CRUSH buckets of the zone failure domain type, gets
+    a CRUSH rule generated for it unless it is given one, and puts the cluster in
+    stretch mode. This value can be overridden at pool creation time by passing the
+    ``num_zones`` argument explicitly.
+  default: 1
+  services:
+  - mon
+  see_also:
+  - osd_pool_default_zone_failure_domain
+  min: 1
+  flags:
+  - runtime
+- name: osd_pool_default_zone_failure_domain
+  type: str
+  level: advanced
+  desc: Default CRUSH zone failure domain for pools over zones
+  long_desc: Sets the default CRUSH failure domain type (such as datacenter) used to separate
+    zones when a pool gets more than one zone (num_zones > 1) and no explicit zone failure
+    domain is provided. Erasure coded pools are created with the one in their erasure code
+    profile; the default profile gets it from this option when the profile is created, and ceph
+    osd pool default set writes it there while the default pool type is erasure.
+  default: datacenter
+  services:
+  - mon
+  see_also:
+  - osd_pool_default_num_zones
+  flags:
+  - runtime
+- name: osd_pool_default_osd_failure_domain
+  type: str
+  level: advanced
+  desc: Default CRUSH failure domain within a zone for new pools
+  long_desc: The CRUSH bucket type (for example, host or rack) that the copies of a replicated
+    pool are spread over, within each zone. It is used for the CRUSH rules generated for new
+    replicated pools. Erasure coded pools take it from their erasure code profile; the default
+    profile gets it from this option when the profile is created, and ceph osd pool default
+    set writes it there while the default pool type is erasure.
+  default: host
+  services:
+  - mon
+  see_also:
+  - osd_pool_default_zone_failure_domain
+  flags:
+  - runtime
+- name: osd_pool_default_root
+  type: str
+  level: advanced
+  desc: Default CRUSH root for new pools
+  long_desc: The CRUSH root of the rules generated for new replicated pools. Erasure coded pools
+    take it from their erasure code profile; the default profile gets it from this option when
+    the profile is created, and ceph osd pool default set writes it there while the default pool
+    type is erasure.
+  default: default
+  services:
+  - mon
+  flags:
+  - runtime
+- name: osd_pool_default_class
+  type: str
+  level: advanced
+  desc: Default device class for new pools; empty means any class
+  long_desc: The device class of the rules generated for new replicated pools; empty means any
+    class. Erasure coded pools take it from their erasure code profile; the default
+    profile gets it from this option when the profile is created, and ceph osd pool default
+    set writes it there while the default pool type is erasure.
+  services:
+  - mon
+  flags:
+  - runtime
 # min target size for a HitSet
 - name: osd_hit_set_min_size
   type: int
@@ -3407,6 +3626,11 @@ options:
   level: dev
   default: false
   with_legacy: true
+# inject a single copyfrom failure with a specific errno then self-clear
+- name: osd_debug_inject_copyfrom_single_error
+  type: int
+  level: dev
+  default: 0
 - name: osd_debug_misdirected_ops
   type: bool
   level: dev
@@ -4252,7 +4476,15 @@ options:
   default: false
   with_legacy: true
 - name: bdev_enable_discard
-  desc: Enable OSD devices trimming during in runtime
+  desc: Discard (TRIM) space on OSD devices as it is freed
+  long_desc: When enabled, BlueStore sends a discard (TRIM) request to the
+    device for space that it frees, which can help an SSD sustain write
+    performance. Discards are costly for many drives and can increase client
+    latency, and many drives perform well without them. Some drives,
+    especially older ones, do not implement discard properly. Before enabling
+    this option for many OSDs, update one drive of each model to the latest
+    available firmware, and enable this option first on the OSD that uses
+    that drive, as a canary.
   type: bool
   level: advanced
   default: false
@@ -4275,9 +4507,9 @@ options:
   - bdev_enable_discard
   - bdev_async_discard_max_pending
 - name: bdev_async_discard
-  long_desc: When set this works like an alias for 'bdev_async_discard_threads = 1"
+  long_desc: When set this works like an alias for 'bdev_async_discard_threads = 1'
     mode to avoid implicit async discard mode disablement after upgrade.
-    Ignored if 'dev_asunc_discard_threads' is greater than zero.
+    Ignored if 'bdev_async_discard_threads' is greater than zero.
     This parameter is DEPRECATED and provided for backward compatibility for
     Squid minor releases only.
     PLEASE SWITCH TO 'bdev_async_discard_threads' USE.
@@ -5251,6 +5483,24 @@ options:
   default: 0.04
   see_also:
   - bluestore_cache_size
+- name: bluestore_cache_data_shard_weighted
+  type: bool
+  level: advanced
+  desc: Size data cache shards by the bytes they hold
+  long_desc: A placement group always uses the same data cache shard, so the
+    shards fill unevenly. When true, each shard keeps 1/8 of an even split of
+    the data cache budget and the rest goes by the bytes each shard holds, so
+    the whole budget can be used. The bytes beyond an even split are asked of
+    the memory autotuner at the lowest priority, so the data cache grows into
+    unclaimed memory and never takes another cache's recent content. When
+    false, every shard gets an even split.
+  default: true
+  see_also:
+  - bluestore_cache_autotune
+  - bluestore_cache_meta_ratio
+  - bluestore_cache_kv_ratio
+  flags:
+  - runtime
 - name: bluestore_cache_meta_evict_limit
   type: int
   level: advanced
@@ -7254,11 +7504,11 @@ options:
   - rgw
   - osd
   with_legacy: true
-- name: jaeger_agent_port
-  type: int
+- name: jaeger_agent
+  type: str
   level: advanced
-  desc: TCP port number of the Jaeger agent
-  default: 6799
+  desc: Address and port of the OpenTelemetry collector (OTLP gRPC endpoint)
+  default: localhost:4317
   services:
   - rgw
   - osd

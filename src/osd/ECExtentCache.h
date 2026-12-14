@@ -61,7 +61,10 @@
  * The client must provide a mechanism for the extent cache to read. It does
  * this by extending the ECExtentCache::BackendRead class.
  *
- * Once a read is complete, the client must call cache.read_done().
+ * Once a read is complete, the client must call cache.read_done(). The client
+ * must not call read_done() from inside backend_read(): the read must complete
+ * later. The cache issues reads while it iterates its op lists (for example in
+ * Object::invalidate()), and read_done() can complete and remove those ops.
  *
  * When the cache is ready, it will call back the lambda passed to execute.
  * The client is expected to populate the write data, including any parity
@@ -198,7 +201,7 @@ class ECExtentCache {
     }
 
     void write_done(ECUtil::shard_extent_map_t const &update) const {
-      object.write_done(update, projected_size);
+      object.write_done(update, projected_size, did_invalidate_cache);
       for (auto &cb: on_write) {
         cb();
       }
@@ -227,6 +230,7 @@ private:
     uint64_t line_size = 0;
     bool reading = false;
     bool cache_invalidate_expected = false;
+    bool invalidate_write_pending = false;
 
     void request(OpRef &op);
     void send_reads();
@@ -249,7 +253,8 @@ private:
     }
 
     void insert(ECUtil::shard_extent_map_t const &buffers) const;
-    void write_done(ECUtil::shard_extent_map_t const &buffers, uint64_t new_size);
+    void write_done(ECUtil::shard_extent_map_t const &buffers, uint64_t new_size,
+                    bool did_invalidate);
     void read_done(ECUtil::shard_extent_map_t const &result);
     [[nodiscard]] uint64_t get_projected_size() const { return projected_size; }
     ECUtil::shard_extent_map_t get_cache(

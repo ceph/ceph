@@ -179,6 +179,9 @@ public:
   void init_numa();
   int init_storage();
   void init_perfcounters();
+  // defined in rgw_heap_profiler.cc, which only the radosgw executable
+  // builds: librgw must not call these, or it would need libtcmalloc
+  void init_heap_profiler();
   void init_heap_release();
   void init_http_clients();
   void cond_init_apis();

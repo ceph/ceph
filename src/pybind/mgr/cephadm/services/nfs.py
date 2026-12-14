@@ -188,6 +188,24 @@ class NFSService(CephService):
         # choose_next_action() ignores False/None in the symmetric diff, so
         # False <-> None transitions do not trigger reconfig or redeploy.
 
+        # Placement-derived ceph_nodes: sorted hostnames of all placement hosts.
+        # When placement changes the hostname list changes, deps diverge, and
+        # choose_next_action() triggers a SIGHUP-based reconfig so every
+        # existing NFS daemon receives an updated CEPH_NODES_LIST without
+        # a full redeploy.
+        try:
+            hosts = get_placement_hosts(
+                spec,
+                mgr.cache.get_schedulable_hosts(),
+                mgr.cache.get_draining_hosts(),
+            )
+        except OrchestratorError:
+            hosts = []
+        ceph_node_hostnames = sorted(
+            h.hostname for h in hosts
+        )
+        deps.append(f'ceph_nodes:{",".join(ceph_node_hostnames)}')
+
         # Metrics related
         if nfs_spec.enable_nfs_metrics:
             deps.append(f'enable_nfs_metrics: {nfs_spec.enable_nfs_metrics}')
@@ -207,6 +225,11 @@ class NFSService(CephService):
             deps.append(f'enable_cephfs_client_log: {nfs_spec.enable_cephfs_client_log}')
             if nfs_spec.cephfs_client_log_level is not None:
                 deps.append(f'cephfs_client_log_level: {nfs_spec.cephfs_client_log_level}')
+            # cephfs_client_log_dir controls the bind-mount source as well
+            # as the ceph.conf log path.  When log_to_file is also True the
+            # per-daemon directory is used for the mount, but ceph.conf still
+            # references cephfs_client_log_dir, so changing it must trigger a
+            # redeploy regardless of log_to_file.
             if nfs_spec.cephfs_client_log_dir is not None:
                 deps.append(f'cephfs_client_log_dir: {nfs_spec.cephfs_client_log_dir}')
         # TLS related
@@ -236,6 +259,9 @@ class NFSService(CephService):
         # so a pool that is enabled or grown has to reconfigure the daemons.
         if nfs_spec.clients_per_pool is not None:
             deps.append(f'clients_per_pool: {nfs_spec.clients_per_pool}')
+        # NFS-Ganesha server file logging (opt-in via spec)
+        if nfs_spec.log_to_file:
+            deps.append('log_to_file: True')
 
         return sorted(deps)
 
@@ -470,6 +496,7 @@ class NFSService(CephService):
                 ),
                 "mem_stats_disable": nfs_spec.mem_stats_disable,
                 "clients_per_pool": nfs_spec.clients_per_pool,
+                "ceph_nodeid": daemon_id
             }
             if nfs_spec.enable_haproxy_protocol:
                 context["haproxy_hosts"] = self._haproxy_hosts()
@@ -541,6 +568,7 @@ class NFSService(CephService):
                 'keyring': rgw_keyring,
             }
             config['enable_rdma'] = nfs_spec.enable_rdma
+            config['log_to_file'] = nfs_spec.log_to_file
             logger.debug('Generated cephadm config-json: %s' % config)
             return config
 
@@ -900,6 +928,22 @@ class NFSService(CephService):
             curr_deps,
             sym_diff,
         )
+        # Placement-only change (ceph_nodes): push updated ganesha.conf
+        # and signal ganesha.nfsd to reload via SIGHUP instead of a full
+        # container restart or redeploy.
+        only_ceph_nodes_updated = all(
+            s.startswith('ceph_nodes:') for s in sym_diff
+        )
+        if only_ceph_nodes_updated:
+            logger.info(
+                'Reconfigure NFS with SIGHUP due to ceph_nodes change (%s)',
+                spec.service_name() if spec else daemon_type,
+            )
+            return utils.NextDaemonStep(
+                utils.Action.RECONFIG,
+                skip_restart_for_reconfig=True,
+                send_signal_to_daemon='SIGHUP',
+            )
         action = utils.Action.RECONFIG
         # check what has changed, based on that decide action
         only_kmip_updated = all(s.startswith('kmip') for s in sym_diff)

@@ -44,6 +44,8 @@
 #include "PyModuleRegistry.h"
 #include "PyUtil.h"
 
+#include "json_spirit/json_spirit.h"
+
 #define dout_context g_ceph_context
 #define dout_subsys ceph_subsys_mgr
 #undef dout_prefix
@@ -212,14 +214,14 @@ int ActivePyModules::ceph_cache_map_erase(std::string_view what)
   return 0;
 }
 
-PyObject *ActivePyModules::cacheable_get_python(std::string_view what, const bool get_mutable)
+PyObjectRef ActivePyModules::cacheable_get_python(std::string_view what, bool get_mutable)
 {
   const bool use_cache =
     !get_mutable &&
     api_cache.is_enabled() &&
     api_cache.is_cacheable(what);
   if (use_cache) {
-    PyObject* cached = api_cache.get(what);
+    auto cached = api_cache.get(what);
     if (cached) {
       dout(20) << ": api cache hit for " << what << " hit/miss "
                << api_cache.get_hits() << "/" << api_cache.get_misses()
@@ -228,21 +230,18 @@ PyObject *ActivePyModules::cacheable_get_python(std::string_view what, const boo
     }
   }
 
-  PyObject *obj = get_python(what, get_mutable);
+  const auto generation = use_cache ? api_cache.generation(what) : 0;
+
+  auto obj = PyObjectRef::adopt_new_reference(
+    get_python(what, use_cache));
   if (use_cache && obj) {
-    api_cache.insert(what, obj);
+    api_cache.insert_if_generation(what, obj.clone(), generation);
   }
   return obj;
 }
 
-PyObject *ActivePyModules::get_python(std::string_view what, const bool get_mutable)
+PyObject *ActivePyModules::get_python(std::string_view what, bool use_cache)
 {
-  const bool use_cache =
-    !get_mutable &&
-    api_cache.is_enabled() &&
-    api_cache.is_cacheable(what) &&
-    PyGILState_Check();
-
   PyFormatter py_formatter;
   PyFormatterRO py_formatter_ro;
   PyFormatter &f = use_cache ? (PyFormatter&)py_formatter_ro :
@@ -262,12 +261,26 @@ PyObject *ActivePyModules::get_python(std::string_view what, const bool get_muta
     std::string crush_text = rdata.to_str();
     no_gil.acquire_gil();
     return PyUnicode_FromString(crush_text.c_str());
+  } else if (what == "osd_map_pools") {
+    // a list of the pools in osd_map, without the read balance scores,
+    // which map every PG of each replicated pool
+    PyFormatter pools_f(false, true);
+    without_gil_t no_gil;
+    cluster_state.with_osdmap([&](const OSDMap &osd_map){
+      no_gil.acquire_gil();
+      for (const auto &[pid, pdata] : osd_map.get_pools()) {
+        osd_map.dump_pool(nullptr, pid, pdata, &pools_f, false);
+      }
+    });
+    return pools_f.get();
   } else if (what.substr(0, 7) == "osd_map") {
     without_gil_t no_gil;
     cluster_state.with_osdmap([&](const OSDMap &osd_map){
       no_gil.acquire_gil();
       if (what == "osd_map") {
-        osd_map.dump(&f, g_ceph_context);
+        // without read balance scores, which map every PG of each
+        // replicated pool; the balancer gets them from get_osdmap()
+        osd_map.dump(&f, nullptr, false);
       } else if (what == "osd_map_tree") {
         osd_map.print_tree(&f, nullptr);
       } else if (what == "osd_map_crush") {

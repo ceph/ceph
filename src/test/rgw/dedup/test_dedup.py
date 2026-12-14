@@ -25,6 +25,7 @@ from botocore.awsrequest import AWSRequest
 
 from . import(
     configfile,
+    setup as _load_config,
     get_config_zonegroup,
     get_config_zone,
     get_config_cluster,
@@ -1008,9 +1009,19 @@ def _s3_credentials(conn):
     return creds.access_key, creds.secret_key
 
 
+def _transfer_config_kwargs(config):
+    """TransferConfig doesn't survive pickling into spawned workers."""
+    # Add any other TransferConfig field the tests start setting here.
+    return {'multipart_threshold': config.multipart_threshold,
+            'multipart_chunksize': config.multipart_chunksize}
+
+
 #---------------------------------------------------------------------------
 def proc_upload(proc_id, num_procs, files, access_key, secret_key,
-                bucket_name, indices, config):
+                bucket_name, indices, config_kwargs):
+    # Reload config: spawned workers (py3.14 default) don't inherit it.
+    _load_config()
+    config = TransferConfig(**config_kwargs)
     conn = _make_s3_client(access_key, secret_key)
     count=0
     for (f, idx) in zip(files, indices):
@@ -1037,7 +1048,8 @@ def procs_upload_objects(files, conns, bucket_names, indices, config, check_obj_
         access_key, secret_key = _s3_credentials(conns[idx])
         p=Process(target=proc_upload,
                   args=(idx, num_procs, files, access_key, secret_key,
-                        bucket_names[idx], indices, config))
+                        bucket_names[idx], indices,
+                        _transfer_config_kwargs(config)))
         proc_list.append(p)
         proc_list[idx].start()
 
@@ -1948,6 +1960,63 @@ def print_bucket_versioning(conn, bucket_name):
         log.info("%s: versioning not configured", bucket_name)
     else:
         log.info("%s: Status=%s, MFADelete=%s", bucket_name, status, mfadelete)
+
+@pytest.mark.basic_test
+@pytest.mark.parametrize('newer_versions', [0, 999])
+def test_dedup_null_version_resume(tmp_path, newer_versions):
+    """An estimate must count each version once across a null-version boundary."""
+    conn = get_single_connection()
+    bucket_name = gen_bucket_name()
+    conn.create_bucket(Bucket=bucket_name)
+    versions = []
+    started = False
+    try:
+        for status, count in [('Enabled', 1), ('Suspended', 1),
+                              ('Enabled', newer_versions)]:
+            conn.put_bucket_versioning(
+                Bucket=bucket_name, VersioningConfiguration={'Status': status})
+            for _ in range(count):
+                response = conn.put_object(
+                    Bucket=bucket_name, Key='key', Body=b'data')
+                version = ('null' if status == 'Suspended'
+                           else response['VersionId'])
+                versions.append({'Key': 'key', 'VersionId': version})
+        result = admin(['bucket', 'reshard', '--bucket', bucket_name,
+                        '--num-shards', '1', '--yes-i-really-mean-it'])
+        assert result[1] == 0, result
+
+        # With 999 newer versions, a full CLS page ends on the null version.
+        allowlist = tmp_path / 'buckets'
+        allowlist.write_text(bucket_name + '\n')
+        result = dedup_admin_cli('estimate', '--allow-bucket-list', str(allowlist))
+        assert result[1] == 0, result
+        started = True
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            result = dedup_admin_cli('stats')
+            assert result[1] == 0, result
+            stats = json.loads(result[0])
+            worker_stats = stats['worker_stats']['main']
+            # The empty startup epoch reports completed before workers exist.
+            if stats['completed'] and 'Num Work-Shards' in worker_stats:
+                count = worker_stats['Ingress Objs count']
+                assert count == len(versions), (
+                    f'estimate counted {count} versions, expected {len(versions)}')
+                break
+            time.sleep(3)
+        else:
+            pytest.fail('dedup estimate did not complete within 60 seconds')
+    finally:
+        if started:
+            result = dedup_admin_cli('abort')
+            assert result[1] == 0, result
+        for offset in range(0, len(versions), 1000):
+            response = conn.delete_objects(
+                Bucket=bucket_name,
+                Delete={'Objects': versions[offset:offset + 1000]})
+            check_delete_objects_response(response)
+        conn.delete_bucket(Bucket=bucket_name)
+
 
 #-------------------------------------------------------------------------------
 # generate @num_files objects with @ver_count versions each of @obj_size
@@ -3935,7 +4004,10 @@ def test_cleanup():
 
 #---------------------------------------------------------------------------
 def proc_upload_identical(proc_id, num_procs, filename, access_key, secret_key,
-                          bucket_name, num_copies, config):
+                          bucket_name, num_copies, config_kwargs):
+    # See proc_upload(): reload config in case we were spawned, not forked.
+    _load_config()
+    config = TransferConfig(**config_kwargs)
     conn = _make_s3_client(access_key, secret_key)
     log.debug("Proc_ID=%d/%d::num_copies=%d", proc_id, num_procs, num_copies)
     for idx in range(num_copies):
@@ -3958,7 +4030,8 @@ def proc_parallel_upload_identical(files, conns, bucket_name, config):
         access_key, secret_key = _s3_credentials(conns[idx])
         p=Process(target=proc_upload_identical,
                   args=(idx, num_procs, filename, access_key, secret_key,
-                        bucket_name, num_copies, config))
+                        bucket_name, num_copies,
+                        _transfer_config_kwargs(config)))
         proc_list.append(p)
         proc_list[idx].start()
 
@@ -5476,7 +5549,8 @@ def test_dedup_many_buckets():
 
     orig_max_buckets = info['max_buckets']
     log.info("orig_max_buckets=%d, setting unlimited max-buckets", orig_max_buckets)
-    result = admin(['user', 'modify', '--uid', uid, '--max-buckets', '0'])
+    # max_buckets < 0 means unlimited; 0 means disabled (see #82622 / PR #73449)
+    result = admin(['user', 'modify', '--uid', uid, '--max-buckets', '-1'])
     assert result[1] == 0, "failed to set unlimited max-buckets"
     try:
         conn = get_single_connection()

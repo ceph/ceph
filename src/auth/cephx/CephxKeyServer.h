@@ -24,6 +24,7 @@
 #include <boost/intrusive_ptr.hpp>
 
 #include "auth/KeyRing.h"
+#include "common/ceph_context.h" // for intrusive_ptr_release(CephContext*)
 #include "CephxProtocol.h"
 #include "common/ceph_mutex.h"
 #include "include/common_fwd.h"
@@ -196,7 +197,6 @@ public:
   bool get_active_rotating_secret(const EntityName& name, CryptoKey& secret) const;
 
   void note_used_pending_key(const EntityName& name, const CryptoKey& key);
-  void clear_used_pending_keys();
   std::map<EntityName,CryptoKey> get_used_pending_keys();
 
   int start_server();

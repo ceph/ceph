@@ -1,0 +1,7 @@
+overrides:
+  # Let the daemon watchdog stop a workunit that is still running when it
+  # barks, instead of leaving it blocked on the hard NFS mount of a cluster
+  # it has just killed until the workunit's own timeout. See
+  # WorkunitProcess in qa/tasks/workunit.py.
+  workunit:
+    watchdog: true

@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <string_view>
 #include <boost/algorithm/string/trim.hpp>
@@ -225,9 +226,12 @@ AlienStore::list_objects(CollectionRef ch,
     return tp->submit(ch->get_cid().hash_to_shard(tp->size()),
       [=, this, &objects, &next] {
       auto c = static_cast<AlienCollection*>(ch.get());
+      // honour the caller's limit: a caller that asks for a whole range
+      // (i.e. passes "no limit") does not continue from 'next'.
+      const int max = static_cast<int>(std::min<uint64_t>(
+        limit, std::numeric_limits<int>::max()));
       return store->collection_list(c->collection, start, end,
-                                    store->get_ideal_list_max(),
-                                    &objects, &next);
+                                    max, &objects, &next);
     }).then([&objects, &next] (int r) {
       assert(r == 0);
       return seastar::make_ready_future<
@@ -582,7 +586,14 @@ unsigned AlienStore::get_max_attr_name_length() const
   return 256;
 }
 
-seastar::future<struct stat> AlienStore::stat(
+uint64_t AlienStore::get_min_alloc_size() const
+{
+  // set when the store is mounted, and constant from then on: no need
+  // to go through the thread pool
+  return store->get_min_alloc_size();
+}
+
+AlienStore::stat_ertr::future<struct stat> AlienStore::stat(
   CollectionRef ch,
   const ghobject_t& oid,
   uint32_t op_flags)
@@ -591,8 +602,12 @@ seastar::future<struct stat> AlienStore::stat(
   return do_with_op_gate((struct stat){}, [this, ch, oid](auto& st) {
     return tp->submit(ch->get_cid().hash_to_shard(tp->size()), [this, ch, oid, &st] {
       auto c = static_cast<AlienCollection*>(ch.get());
-      store->stat(c->collection, oid, &st);
-      return st;
+      return store->stat(c->collection, oid, &st);
+    }).then([&st](int r) -> stat_ertr::future<struct stat> {
+      if (r == -ENOENT) {
+        return crimson::ct_error::enoent::make();
+      }
+      return stat_ertr::make_ready_future<struct stat>(st);
     });
   });
 }

@@ -12,9 +12,11 @@ for details on individual services:
     mgr
     osd
     rgw
+    rgw-gap-list
     mds
     nfs
     iscsi
+    nvmeof
     custom-container
     monitoring
     snmp-gateway
@@ -22,6 +24,7 @@ for details on individual services:
     smb
     mgmt-gateway
     oauth2-proxy
+    agent
 
 
 Service Status
@@ -763,6 +766,8 @@ false. Examples:
       # Splitting implicitly disabled, one single argument
       - argument: "--title=Imported Documents"
 
+
+.. _cephadm-custom-config-files:
 
 Custom Config Files
 ===================

@@ -12,8 +12,8 @@
 #include "include/scope_guard.h"
 #include "test/librados/test_cxx.h"
 #include "test/librados/testcase_cxx.h"
-
 #include "crimson_utils.h"
+
 #include "cls/version/cls_version_ops.h"
 #include "cls/fifo/cls_fifo_ops.h"
 
@@ -510,7 +510,6 @@ TEST_P(LibRadosIoPP, CrcZeroWrite) {
 }
 
 TEST_P(LibRadosIoECPP, SimpleWritePP) {
-  SKIP_IF_CRIMSON();
   char buf[128];
   memset(buf, 0xcc, sizeof(buf));
   bufferlist bl;
@@ -524,7 +523,6 @@ TEST_P(LibRadosIoECPP, SimpleWritePP) {
 }
 
 TEST_P(LibRadosIoECPP, ReadOpPP) {
-  SKIP_IF_CRIMSON();
   char buf[128];
   memset(buf, 0xcc, sizeof(buf));
   bufferlist bl;
@@ -672,7 +670,6 @@ TEST_P(LibRadosIoECPP, ReadOpPP) {
 }
 
 TEST_P(LibRadosIoECPP, SparseReadOpPP) {
-  SKIP_IF_CRIMSON();
   char buf[128];
   memset(buf, 0xcc, sizeof(buf));
   bufferlist bl;
@@ -692,7 +689,6 @@ TEST_P(LibRadosIoECPP, SparseReadOpPP) {
 }
 
 TEST_P(LibRadosIoECPP, RoundTripPP) {
-  SKIP_IF_CRIMSON();
   char buf[128];
   Rados cluster;
   memset(buf, 0xcc, sizeof(buf));
@@ -706,7 +702,6 @@ TEST_P(LibRadosIoECPP, RoundTripPP) {
 
 TEST_P(LibRadosIoECPP, RoundTripPP2)
 {
-  SKIP_IF_CRIMSON();
   bufferlist bl;
   bl.append("ceph");
   ObjectWriteOperation write;
@@ -722,7 +717,6 @@ TEST_P(LibRadosIoECPP, RoundTripPP2)
 }
 
 TEST_P(LibRadosIoECPP, OverlappingWriteRoundTripPP) {
-  SKIP_IF_CRIMSON();
   int bsize = alignment;
   int dbsize = bsize * 2;
   char *buf = (char *)new char[dbsize];
@@ -739,15 +733,22 @@ TEST_P(LibRadosIoECPP, OverlappingWriteRoundTripPP) {
   memset(buf2, 0xdd, bsize);
   bufferlist bl2;
   bl2.append(buf2, bsize);
-  ASSERT_EQ(-EOPNOTSUPP, ioctx.write("foo", bl2, bsize, 0));
   bufferlist bl3;
-  ASSERT_EQ(dbsize, ioctx.read("foo", bl3, dbsize, 0));
-  // Read the same as first write
-  ASSERT_EQ(0, memcmp(bl3.c_str(), buf, dbsize));
+  if (is_crimson_cluster()) {
+    // crimson EC pools always allow overwrites.
+    ASSERT_EQ(0, ioctx.write("foo", bl2, bsize, 0));
+    ASSERT_EQ(dbsize, ioctx.read("foo", bl3, dbsize, 0));
+    ASSERT_EQ(0, memcmp(bl3.c_str(), buf2, bsize));
+    ASSERT_EQ(0, memcmp(bl3.c_str() + bsize, buf + bsize, bsize));
+  } else {
+    ASSERT_EQ(-EOPNOTSUPP, ioctx.write("foo", bl2, bsize, 0));
+    ASSERT_EQ(dbsize, ioctx.read("foo", bl3, dbsize, 0));
+    // Read the same as first write
+    ASSERT_EQ(0, memcmp(bl3.c_str(), buf, dbsize));
+  }
 }
 
 TEST_P(LibRadosIoECPP, WriteFullRoundTripPP) {
-  SKIP_IF_CRIMSON();
   char buf[128];
   char buf2[64];
   memset(buf, 0xcc, sizeof(buf));
@@ -765,7 +766,6 @@ TEST_P(LibRadosIoECPP, WriteFullRoundTripPP) {
 
 TEST_P(LibRadosIoECPP, WriteFullRoundTripPP2)
 {
-  SKIP_IF_CRIMSON();
   bufferlist bl;
   bl.append("ceph");
   ObjectWriteOperation write;
@@ -781,7 +781,6 @@ TEST_P(LibRadosIoECPP, WriteFullRoundTripPP2)
 }
 
 TEST_P(LibRadosIoECPP, AppendRoundTripPP) {
-  SKIP_IF_CRIMSON();
   char *buf = (char *)new char[alignment];
   char *buf2 = (char *)new char[alignment];
   auto cleanup = [&] {
@@ -806,22 +805,28 @@ TEST_P(LibRadosIoECPP, AppendRoundTripPP) {
 }
 
 TEST_P(LibRadosIoECPP, TruncTestPP) {
-  SKIP_IF_CRIMSON();
   char buf[128];
   memset(buf, 0xaa, sizeof(buf));
   bufferlist bl;
   bl.append(buf, sizeof(buf));
   ASSERT_EQ(0, ioctx.append("foo", bl, sizeof(buf)));
-  ASSERT_EQ(-EOPNOTSUPP, ioctx.trunc("foo", sizeof(buf) / 2));
   bufferlist bl2;
-  // Same size
-  ASSERT_EQ((int)sizeof(buf), ioctx.read("foo", bl2, sizeof(buf), 0));
-  // No change
-  ASSERT_EQ(0, memcmp(bl2.c_str(), buf, sizeof(buf)));
+  if (is_crimson_cluster()) {
+    // crimson EC pools always allow overwrites.
+    ASSERT_EQ(0, ioctx.trunc("foo", sizeof(buf) / 2));
+    // Half size
+    ASSERT_EQ((int)sizeof(buf) / 2, ioctx.read("foo", bl2, sizeof(buf), 0));
+    ASSERT_EQ(0, memcmp(bl2.c_str(), buf, sizeof(buf) / 2));
+  } else {
+    ASSERT_EQ(-EOPNOTSUPP, ioctx.trunc("foo", sizeof(buf) / 2));
+    // Same size
+    ASSERT_EQ((int)sizeof(buf), ioctx.read("foo", bl2, sizeof(buf), 0));
+    // No change
+    ASSERT_EQ(0, memcmp(bl2.c_str(), buf, sizeof(buf)));
+  }
 }
 
 TEST_P(LibRadosIoECPP, RemoveTestPP) {
-  SKIP_IF_CRIMSON();
   char buf[128];
   memset(buf, 0xaa, sizeof(buf));
   bufferlist bl1;
@@ -833,7 +838,6 @@ TEST_P(LibRadosIoECPP, RemoveTestPP) {
 }
 
 TEST_P(LibRadosIoECPP, XattrsRoundTripPP) {
-  SKIP_IF_CRIMSON();
   char buf[128];
   char attr1[] = "attr1";
   char attr1_buf[] = "foo bar baz";
@@ -853,7 +857,6 @@ TEST_P(LibRadosIoECPP, XattrsRoundTripPP) {
 }
 
 TEST_P(LibRadosIoECPP, RmXattrPP) {
-  SKIP_IF_CRIMSON();
   char buf[128];
   char attr1[] = "attr1";
   char attr1_buf[] = "foo bar baz";
@@ -884,7 +887,6 @@ TEST_P(LibRadosIoECPP, RmXattrPP) {
 }
 
 TEST_P(LibRadosIoECPP, CrcZeroWrite) {
-  SKIP_IF_CRIMSON();
   set_allow_ec_overwrites();
   char buf[128];
   memset(buf, 0xcc, sizeof(buf));
@@ -900,7 +902,6 @@ TEST_P(LibRadosIoECPP, CrcZeroWrite) {
 }
 
 TEST_P(LibRadosIoECPP, XattrListPP) {
-  SKIP_IF_CRIMSON();
   char buf[128];
   char attr1[] = "attr1";
   char attr1_buf[] = "foo bar baz";
@@ -1111,7 +1112,6 @@ TEST_P(LibRadosIoPP, ZeroAndTruncateSameRequest) {
 }
 
 TEST_P(LibRadosIoECPP, CmpExtPP) {
-  SKIP_IF_CRIMSON();
   bufferlist bl;
   bl.append("ceph");
   ObjectWriteOperation write1;
@@ -1132,7 +1132,6 @@ TEST_P(LibRadosIoECPP, CmpExtPP) {
 }
 
 TEST_P(LibRadosIoECPP, CmpExtDNEPP) {
-  SKIP_IF_CRIMSON();
   bufferlist bl;
   bl.append(std::string(4, '\0'));
 
@@ -1150,7 +1149,6 @@ TEST_P(LibRadosIoECPP, CmpExtDNEPP) {
 }
 
 TEST_P(LibRadosIoECPP, CmpExtMismatchPP) {
-  SKIP_IF_CRIMSON();
   bufferlist bl;
   bl.append("ceph");
   ObjectWriteOperation write1;
@@ -1171,7 +1169,6 @@ TEST_P(LibRadosIoECPP, CmpExtMismatchPP) {
 }
 
 TEST_P(LibRadosIoECPP, ZeroAndTruncateSameRequest) {
-  SKIP_IF_CRIMSON();
   set_allow_ec_overwrites();
 
   constexpr size_t chunk_size = 4096;

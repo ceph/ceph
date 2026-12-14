@@ -2,6 +2,7 @@ import fnmatch
 import os
 import re
 import enum
+import shlex
 from enum import Enum
 from collections import OrderedDict
 from contextlib import contextmanager
@@ -210,8 +211,17 @@ class HostPlacementSpec(NamedTuple):
                 else:
                     ip_address(unwrap_ipv6(network))
             except ValueError as e:
-                # logging?
+                try:
+                    port_val = int(host_spec.network)
+                except ValueError:
+                    port_val = None
+                if port_val not in (None, 0):
+                    validate_port(port_val, 'rgw_frontend_port')
                 raise e
+
+        if not require_network:
+            return host_spec
+
         host_spec.validate()
         return host_spec
 
@@ -863,9 +873,7 @@ class ServiceSpec(object):
         'mgmt-gateway',
         'oauth2-proxy',
         'iscsi',
-        'jaeger-agent',
-        'jaeger-collector',
-        'jaeger-query',
+        'jaeger',
         'jaeger-tracing',
         'loki',
         'mds',
@@ -882,6 +890,7 @@ class ServiceSpec(object):
         'alloy',
         'rbd-mirror',
         'rgw',
+        'rgw-gap-list',
         'smb',
         'snmp-gateway',
     ]
@@ -956,13 +965,13 @@ class ServiceSpec(object):
             'promtail': MonitoringSpec,
             'alloy': MonitoringSpec,
             'pushgateway': MonitoringSpec,
+            'rgw-gap-list': RGWGapListSpec,
             'snmp-gateway': SNMPGatewaySpec,
             'elasticsearch': TracingSpec,
-            'jaeger-agent': TracingSpec,
-            'jaeger-collector': TracingSpec,
-            'jaeger-query': TracingSpec,
+            'jaeger': TracingSpec,
             'jaeger-tracing': TracingSpec,
             'node-proxy': NodeProxySpec,
+            'agent': AgentSpec,
             SMBSpec.service_type: SMBSpec,
         }.get(service_type, cls)
         if ret == ServiceSpec and not service_type:
@@ -1447,6 +1456,7 @@ class NFSServiceSpec(ServiceSpec):
                  cephfs_client_log_dir: Optional[str] = None,
                  mem_stats_disable: bool = False,
                  clients_per_pool: Optional[int] = None,
+                 log_to_file: bool = False,
                  ):
         assert service_type == 'nfs'
         super(NFSServiceSpec, self).__init__(
@@ -1492,6 +1502,8 @@ class NFSServiceSpec(ServiceSpec):
         # Disables per-component memory-statistics capture in NFS_CORE_PARAM.
         # Applied at daemon startup only; requires daemon restart to take effect.
         self.mem_stats_disable = mem_stats_disable
+        # When True, NFS-Ganesha writes server logs to a file instead of STDERR.
+        self.log_to_file = log_to_file
 
         # Max independent CephFS client handles Ganesha may use per filesystem.
         self.clients_per_pool = clients_per_pool
@@ -1800,6 +1812,9 @@ class RGWSpec(ServiceSpec):
                  rgw_exit_timeout_secs: int = 120,
                  qat: Optional[Dict[str, str]] = None,
                  d3n_cache: Optional[Dict[str, Any]] = None,
+                 metrics_push_enabled: Optional[bool] = None,
+                 metrics_push_interval: Optional[int] = None,
+                 metrics_push_timeout: Optional[int] = None,
                  ):
         assert service_type == 'rgw', service_type
 
@@ -1871,6 +1886,13 @@ class RGWSpec(ServiceSpec):
 
         self.qat = qat or {}
         self.d3n_cache = d3n_cache or {}
+
+        # Enable periodic push of per-bucket/per-user usage metrics to pushgateway
+        self.metrics_push_enabled = metrics_push_enabled
+        # How often (in seconds) the metrics push job runs (default: 3600 = 1 hour)
+        self.metrics_push_interval = metrics_push_interval
+        # Max time (in seconds) the job can run before being killed (default: 300)
+        self.metrics_push_timeout = metrics_push_timeout
 
     def get_port_start(self) -> List[int]:
         ports = self.get_port()
@@ -2055,6 +2077,14 @@ class RGWSpec(ServiceSpec):
         if self.rgw_zone and not self.rgw_realm:
             raise SpecValidationError('Cannot add RGW: Zone specified but no realm specified')
 
+        if self.rgw_frontend_port is not None:
+            try:
+                port_val = int(self.rgw_frontend_port)
+            except (TypeError, ValueError):
+                port_val = None
+            if port_val not in (None, 0):
+                validate_port(port_val, 'rgw_frontend_port')
+
         if self.rgw_frontend_type is not None:
             if self.rgw_frontend_type not in ['beast', 'civetweb']:
                 raise SpecValidationError(
@@ -2096,8 +2126,185 @@ class RGWSpec(ServiceSpec):
             except D3NCacheError as e:
                 raise SpecValidationError(str(e))
 
+        verify_boolean(self.metrics_push_enabled, 'metrics_push_enabled')
+        verify_int(self.metrics_push_interval, 'metrics_push_interval')
+        verify_int(self.metrics_push_timeout, 'metrics_push_timeout')
+        if self.metrics_push_enabled:
+            if self.metrics_push_interval is not None and self.metrics_push_interval < 60:
+                raise SpecValidationError(
+                    'metrics_push_interval must be at least 60 seconds')
+            if self.metrics_push_timeout is not None and self.metrics_push_timeout < 30:
+                raise SpecValidationError(
+                    'metrics_push_timeout must be at least 30 seconds')
+
 
 yaml.add_representer(RGWSpec, ServiceSpec.yaml_representer)
+
+
+class RGWGapListSpec(ServiceSpec):
+    """
+    Settings for the rgw-gap-list bucket integrity scanner.
+
+    This service periodically runs rgw-gap-list to detect missing
+    RADOS objects referenced by RGW bucket indices.
+    """
+
+    # Canonical defaults - referenced by mgr and cephadm to avoid duplication.
+    DEFAULT_SCAN_INTERVAL = 1296000   # 15 days
+    DEFAULT_SCAN_TIMEOUT = 86400      # 24 hours
+    DEFAULT_MAX_AGE = 604800          # 7 days
+    DEFAULT_NAMESPACE = 'rgw-gap-list'
+    DEFAULT_INFLIGHT = 15000
+
+    def __init__(self,
+                 service_type: str = 'rgw-gap-list',
+                 service_id: Optional[str] = None,
+                 placement: Optional[PlacementSpec] = None,
+                 unmanaged: bool = False,
+                 preview_only: bool = False,
+                 networks: Optional[List[str]] = None,
+                 extra_container_args: Optional[GeneralArgList] = None,
+                 extra_entrypoint_args: Optional[GeneralArgList] = None,
+                 custom_configs: Optional[List[CustomConfig]] = None,
+                 scan_interval: Optional[int] = None,
+                 scan_timeout: Optional[int] = None,
+                 max_age: Optional[int] = None,
+                 pool: Optional[str] = None,
+                 sync_pool: Optional[str] = None,
+                 namespace: Optional[str] = None,
+                 bucket_list: Optional[str] = None,
+                 exclude_list: Optional[str] = None,
+                 inflight: Optional[int] = None,
+                 extra_opts: Optional[str] = None,
+                 ):
+        super(RGWGapListSpec, self).__init__(
+            'rgw-gap-list',
+            service_id=service_id,
+            placement=placement,
+            unmanaged=unmanaged,
+            preview_only=preview_only,
+            networks=networks,
+            extra_container_args=extra_container_args,
+            extra_entrypoint_args=extra_entrypoint_args,
+            custom_configs=custom_configs,
+        )
+
+        # How often the scan runs (default: 15 days = 1296000s)
+        self.scan_interval = scan_interval
+        # Max time the scan can run before being killed (default: 24h)
+        self.scan_timeout = scan_timeout
+        # Seconds before a bucket is eligible for rescan (default: 7 days)
+        self.max_age = max_age
+        # Data pool(s) to scan. Required: names follow the zone
+        # (<zone>.rgw.buckets.data), so there is no safe default.
+        self.pool = pool
+        # Pool for sync/state coordination objects. Required, same reason.
+        self.sync_pool = sync_pool
+        # RADOS namespace for sync objects
+        self.namespace = namespace
+        # Specific bucket(s) to scan
+        self.bucket_list = bucket_list
+        # Bucket(s) to skip
+        self.exclude_list = exclude_list
+        # Max async RADOS stat operations in-flight
+        self.inflight = inflight
+        # Additional CLI flags passed through to rgw-gap-list
+        self.extra_opts = extra_opts
+
+    def validate(self) -> None:
+        super(RGWGapListSpec, self).validate()
+
+        # The container entrypoint is sleep infinity. These args are
+        # appended to that command, so sleep exits and the daemon dies.
+        # Scanner flags belong in extra_opts.
+        if self.extra_entrypoint_args:
+            raise SpecValidationError(
+                'extra_entrypoint_args is not supported for rgw-gap-list')
+
+        verify_int(self.scan_interval, 'scan_interval')
+        verify_int(self.scan_timeout, 'scan_timeout')
+        verify_int(self.max_age, 'max_age')
+        verify_int(self.inflight, 'inflight')
+
+        # These have to be strings. A YAML list like pool: [pool1, pool2]
+        # would get stored and then fail later when we call .split().
+        for field_name in ('pool', 'sync_pool', 'namespace', 'bucket_list',
+                           'exclude_list', 'extra_opts'):
+            value = getattr(self, field_name)
+            if value is not None and not isinstance(value, str):
+                raise SpecValidationError(f'{field_name} must be a string')
+
+        # Pool names include the zone name. Filling in default.rgw.*
+        # would scan pools that do not exist on any other zone.
+        if not isinstance(self.pool, str) or not self.pool.strip():
+            raise SpecValidationError('pool is required')
+        if not isinstance(self.sync_pool, str) or not self.sync_pool.strip():
+            raise SpecValidationError('sync_pool is required')
+
+        # Written unquoted into the OSD cap. The parser only accepts this
+        # set; a ':' or similar makes auth reject the key after the spec
+        # is already saved.
+        if (self.namespace
+                and not re.fullmatch(r'[a-zA-Z0-9_./-]+', self.namespace)):
+            raise SpecValidationError(
+                'namespace may contain only ASCII letters, digits, '
+                '_, ., / and -')
+
+        if self.scan_interval is not None and self.scan_interval < 300:
+            raise SpecValidationError(
+                'scan_interval must be at least 300 seconds')
+        if self.scan_timeout is not None and self.scan_timeout < 60:
+            raise SpecValidationError(
+                'scan_timeout must be at least 60 seconds')
+        if self.max_age is not None and self.max_age < 0:
+            raise SpecValidationError(
+                'max_age must be non-negative')
+        if self.inflight is not None and self.inflight < 1:
+            raise SpecValidationError(
+                'inflight must be at least 1')
+
+        # Compare the *effective* values (fall back to the canonical
+        # defaults when a field is unset), otherwise a spec that sets only
+        # a small scan_interval would silently inherit the much larger
+        # default scan_timeout and violate this invariant unnoticed.
+        effective_interval = (
+            self.scan_interval if self.scan_interval is not None
+            else self.DEFAULT_SCAN_INTERVAL)
+        effective_timeout = (
+            self.scan_timeout if self.scan_timeout is not None
+            else self.DEFAULT_SCAN_TIMEOUT)
+        if effective_timeout >= effective_interval:
+            raise SpecValidationError(
+                'scan_timeout must be less than scan_interval '
+                f'(effective timeout={effective_timeout}, '
+                f'interval={effective_interval})')
+
+        if self.extra_opts is not None:
+            # Reject shell metacharacters to prevent injection.
+            # Only simple flags like '-vv' or '--debug' are allowed.
+            bad = set(self.extra_opts) & set(';|&$`\\(){}!<>\n\r')
+            if bad:
+                raise SpecValidationError(
+                    f'extra_opts contains disallowed characters: '
+                    f'{" ".join(sorted(bad))}')
+            # Catch bad quoting here. Deploy uses the same split, and a
+            # broken value would make the run script fail on every scan.
+            try:
+                shlex.split(self.extra_opts)
+            except ValueError as e:
+                raise SpecValidationError(
+                    f'extra_opts has invalid quoting: {e}')
+
+    def to_json(self) -> "OrderedDict[str, Any]":
+        # ServiceSpec.to_json() drops falsy values, which would discard
+        # max_age=0 (rescan every bucket) on save and reload.
+        ret = super(RGWGapListSpec, self).to_json()
+        if self.max_age == 0:
+            ret.setdefault('spec', {})['max_age'] = 0
+        return ret
+
+
+yaml.add_representer(RGWGapListSpec, ServiceSpec.yaml_representer)
 
 
 class NvmeofServiceSpec(ServiceSpec):
@@ -3031,7 +3238,9 @@ class MgmtGatewaySpec(ServiceSpec):
         if self.port is not None:
             ports.append(cast(int, self.port))
         else:
-            ports.append(443)  # default HTTPS port
+            # same default as the nginx template (external_server.conf.j2),
+            # which listens on 80 when ssl is off and 443 otherwise
+            ports.append(443 if self.ssl else 80)
         return ports
 
     def validate(self) -> None:
@@ -3948,18 +4157,18 @@ yaml.add_representer(MONSpec, ServiceSpec.yaml_representer)
 
 
 class TracingSpec(ServiceSpec):
-    SERVICE_TYPES = ['elasticsearch', 'jaeger-collector', 'jaeger-query', 'jaeger-agent']
+    SERVICE_TYPES = ['elasticsearch', 'jaeger']
 
     def __init__(self,
                  service_type: str,
                  es_nodes: Optional[str] = None,
-                 without_query: bool = False,
                  service_id: Optional[str] = None,
                  config: Optional[Dict[str, str]] = None,
                  networks: Optional[List[str]] = None,
                  placement: Optional[PlacementSpec] = None,
                  unmanaged: bool = False,
-                 preview_only: bool = False
+                 preview_only: bool = False,
+                 otlp_port: Optional[int] = None,
                  ):
         assert service_type in TracingSpec.SERVICE_TYPES + ['jaeger-tracing']
 
@@ -3968,17 +4177,17 @@ class TracingSpec(ServiceSpec):
             placement=placement, unmanaged=unmanaged,
             preview_only=preview_only, config=config,
             networks=networks)
-        self.without_query = without_query
         self.es_nodes = es_nodes
+        self.otlp_port = otlp_port
 
+    # Only the otlp port is configurable at the moment
+    # Future PR to improve to make query UI and ES ports configurable
     def get_port_start(self) -> List[int]:
-        return [self.get_port()]
-
-    def get_port(self) -> int:
-        return {'elasticsearch': 9200,
-                'jaeger-agent': 6799,
-                'jaeger-collector': 14250,
-                'jaeger-query': 16686}[self.service_type]
+        if self.service_type == 'elasticsearch':
+            return [9200]
+        # jaeger: OTLP/gRPC receiver + query UI
+        otlp = self.otlp_port if self.otlp_port else 4317
+        return [otlp, 16686]
 
     def get_tracing_specs(self) -> List[ServiceSpec]:
         assert self.service_type == 'jaeger-tracing'
@@ -3988,10 +4197,8 @@ class TracingSpec(ServiceSpec):
 
         if self.es_nodes:
             del daemons['elasticsearch']
-        if self.without_query:
-            del daemons['jaeger-query']
         if self.placement:
-            daemons.update({'jaeger-collector': self.placement})
+            daemons.update({daemon: self.placement for daemon in daemons})
 
         for daemon, daemon_placement in daemons.items():
             specs.append(TracingSpec(service_type=daemon,
@@ -4000,7 +4207,8 @@ class TracingSpec(ServiceSpec):
                                      unmanaged=self.unmanaged,
                                      config=self.config,
                                      networks=self.networks,
-                                     preview_only=self.preview_only
+                                     preview_only=self.preview_only,
+                                     otlp_port=self.otlp_port,
                                      ))
         return specs
 
@@ -4750,6 +4958,46 @@ class SMBSpec(ServiceSpec):
                 k: v.to_json() for k, v in self.ssl_certificates.items()
             }
         return obj
+
+
+class AgentSpec(ServiceSpec):
+    """
+    Spec of the cephadm agent service.
+
+    The agent listener always serves TLS with a cephadm-signed certificate:
+    without one the agent cannot be reached by the mgr. ``ssl`` and
+    ``certificate_source`` therefore default to ``true`` and
+    ``cephadm-signed`` when they are not set (as in specs written by hand or
+    stored by older releases), and any other value is rejected.
+    """
+
+    def __init__(self,
+                 service_type: str = 'agent',
+                 ssl: Optional[bool] = True,
+                 certificate_source: Optional[str] = None,
+                 **kwargs: Any) -> None:
+        assert service_type == 'agent'
+        super(AgentSpec, self).__init__(
+            'agent',
+            ssl=True if ssl is None else ssl,
+            certificate_source=(certificate_source
+                                or CertificateSource.CEPHADM_SIGNED.value),
+            **kwargs
+        )
+
+    def validate(self) -> None:
+        if self.ssl is not True:
+            raise SpecValidationError(
+                'The agent service always uses TLS: "ssl" must be true or unset')
+        if self.certificate_source != CertificateSource.CEPHADM_SIGNED.value:
+            raise SpecValidationError(
+                'The agent service only supports cephadm-signed certificates: '
+                f'"certificate_source" must be "{CertificateSource.CEPHADM_SIGNED.value}" '
+                f'or unset, got "{self.certificate_source}"')
+        super(AgentSpec, self).validate()
+
+
+yaml.add_representer(AgentSpec, ServiceSpec.yaml_representer)
 
 
 class NodeProxySpec(ServiceSpec):

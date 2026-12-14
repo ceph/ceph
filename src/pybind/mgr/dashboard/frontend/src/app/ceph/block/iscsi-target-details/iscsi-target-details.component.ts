@@ -1,4 +1,12 @@
-import { Component, Input, OnChanges, OnInit, TemplateRef, ViewChild } from '@angular/core';
+import {
+  ChangeDetectorRef,
+  Component,
+  Input,
+  OnChanges,
+  OnInit,
+  TemplateRef,
+  ViewChild
+} from '@angular/core';
 
 import { Node } from '~/app/shared/models/carbon-tree-node';
 import _ from 'lodash';
@@ -32,9 +40,6 @@ export class IscsiTargetDetailsComponent implements OnChanges, OnInit {
   @ViewChild('detailTable')
   set content(content: TableComponent) {
     this.detailTable = content;
-    if (content) {
-      content.updateColumns();
-    }
   }
 
   @ViewChild('treeNodeTemplate', { static: true }) labelTpl: TemplateRef<any>;
@@ -51,7 +56,8 @@ export class IscsiTargetDetailsComponent implements OnChanges, OnInit {
   constructor(
     private iscsiBackstorePipe: IscsiBackstorePipe,
     private booleanTextPipe: BooleanTextPipe,
-    public treeViewService: TreeViewService
+    public treeViewService: TreeViewService,
+    private cdRef: ChangeDetectorRef
   ) {}
 
   ngOnInit() {
@@ -372,6 +378,9 @@ export class IscsiTargetDetailsComponent implements OnChanges, OnInit {
       this.data = undefined;
     }
 
+    // Render the table (if newly created by @if (data)) before refreshing its columns, so this
+    // does not have to happen from inside a change detection pass.
+    this.cdRef.detectChanges();
     this.detailTable?.updateColumns();
   }
 }

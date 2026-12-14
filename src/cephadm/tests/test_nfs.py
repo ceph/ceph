@@ -38,6 +38,8 @@ def nfs_json(**kwargs):
         result["enable_cephfs_client_log"] = True
     if kwargs.get("cephfs_client_log_dir"):
         result["cephfs_client_log_dir"] = kwargs["cephfs_client_log_dir"]
+    if kwargs.get("log_to_file"):
+        result["log_to_file"] = True
     return result
 
 
@@ -53,24 +55,6 @@ def nfs_json(**kwargs):
         (
             [SAMPLE_UUID, "fred", good_nfs_json()],
             {"image": ""},
-        ),
-        # fail due to: no files in config_json
-        (
-            [
-                SAMPLE_UUID,
-                "fred",
-                nfs_json(pool=True),
-            ],
-            {},
-        ),
-        # fail due to: no pool in config_json
-        (
-            [
-                SAMPLE_UUID,
-                "fred",
-                nfs_json(files=True),
-            ],
-            {},
         ),
         # fail due to: bad rgw content
         (
@@ -98,6 +82,79 @@ def test_nfsganesha_validation_errors(args, kwargs):
     with pytest.raises(_cephadm.Error):
         with with_cephadm_ctx([]) as ctx:
             _cephadm.NFSGanesha(ctx, *args, **kwargs)
+
+
+@pytest.mark.parametrize(
+    "config_json,match",
+    [
+        # no config-json at all (e.g. cephadm shell)
+        ({}, "pool missing"),
+        # fail due to: no files in config_json
+        (nfs_json(pool=True), "required file missing"),
+        # fail due to: no pool in config_json
+        (nfs_json(files=True), "pool missing"),
+    ],
+)
+@mock.patch("cephadm.logger")
+def test_nfsganesha_deploy_requires_config(
+    _logger, cephadm_fs, config_json, match
+):
+    with with_cephadm_ctx([]) as ctx:
+        # constructing the object without deployment config is allowed so
+        # that `cephadm shell --name nfs.<id>` can compute container mounts
+        nfsg = _cephadm.NFSGanesha(ctx, SAMPLE_UUID, "fred", config_json)
+        with pytest.raises(_cephadm.Error, match=match):
+            nfsg.validate_deployment_config()
+        # ... but deploying it must still fail
+        with pytest.raises(_cephadm.Error, match=match):
+            nfsg.container(ctx)
+
+
+@pytest.mark.parametrize(
+    "deployment_type",
+    [
+        _cephadm.DeploymentType.DEFAULT,
+        _cephadm.DeploymentType.REDEPLOY,
+        _cephadm.DeploymentType.RECONFIG,
+    ],
+)
+@mock.patch("cephadm.logger")
+def test_nfsganesha_bad_config_rejected_before_writes(
+    _logger, cephadm_fs, deployment_type
+):
+    # an incomplete config-json must be refused before deploy_daemon()
+    # overwrites the daemon's config/keyring
+    data_dir = f"/var/lib/ceph/{SAMPLE_UUID}/nfs.fred"
+    cephadm_fs.create_file(f"{data_dir}/config", contents="old-config")
+    cephadm_fs.create_file(f"{data_dir}/keyring", contents="old-keyring")
+    with with_cephadm_ctx([]) as ctx:
+        ctx.image = "test_image"
+        ctx.config_blobs = {
+            "config": "new-config",
+            "keyring": "new-keyring",
+            "files": {"ganesha.conf": "", "idmap.conf": ""},
+        }
+        ident = _cephadm.DaemonIdentity(SAMPLE_UUID, "nfs", "fred")
+        with mock.patch("cephadm.deploy_daemon") as _deploy:
+            with pytest.raises(_cephadm.Error, match="pool missing"):
+                _cephadm._deploy_daemon_container(
+                    ctx, ident, [], deployment_type
+                )
+            _deploy.assert_not_called()
+    with open(f"{data_dir}/config") as f:
+        assert f.read() == "old-config"
+    with open(f"{data_dir}/keyring") as f:
+        assert f.read() == "old-keyring"
+
+
+def test_nfsganesha_shell_container_mounts_without_config():
+    with with_cephadm_ctx([]) as ctx:
+        ctx.image = "test_image"
+        ident = _cephadm.DaemonIdentity(SAMPLE_UUID, "nfs", "fred")
+        mounts = _cephadm.get_container_mounts(ctx, ident)
+    data_dir = f"/var/lib/ceph/{SAMPLE_UUID}/nfs.fred"
+    assert mounts[f"{data_dir}/config"] == "/etc/ceph/ceph.conf:z"
+    assert mounts[f"{data_dir}/etc/ganesha"] == "/etc/ganesha:z"
 
 
 def test_nfsganesha_init():
@@ -148,6 +205,21 @@ def test_nfsganesha_container_mounts():
             cmounts["/var/tmp/keyring.rgw"]
             == "/var/lib/ceph/radosgw/ceph-jsmith/keyring:z"
         )
+
+
+def test_nfsganesha_container_mounts_log_to_file():
+    with with_cephadm_ctx([]) as ctx:
+        ctx.log_dir = "/var/log/ceph"
+        nfsg = _cephadm.NFSGanesha(
+            ctx,
+            SAMPLE_UUID,
+            "fred",
+            nfs_json(pool=True, files=True, log_to_file=True),
+        )
+        mounts = {}
+        nfsg.customize_container_mounts(ctx, mounts)
+        expected_log_dir = f"/var/log/ceph/{SAMPLE_UUID}/nfs.fred"
+        assert mounts[expected_log_dir] == "/var/log/ceph:z"
 
 
 def test_nfsganesha_container_mounts_cephfs_client_log():
@@ -292,6 +364,20 @@ def test_nfsganesha_get_daemon_args():
         )
         args = nfsg.get_daemon_args()
         assert args == ["-F", "-L", "STDERR"]
+
+
+def test_nfsganesha_get_daemon_args_log_to_file():
+    config = good_nfs_json()
+    config['log_to_file'] = True
+    with with_cephadm_ctx([]) as ctx:
+        nfsg = _cephadm.NFSGanesha(
+            ctx,
+            SAMPLE_UUID,
+            "fred",
+            config,
+        )
+        args = nfsg.get_daemon_args()
+        assert args == ["-F", "-L", "/var/log/ceph/ganesha.log"]
 
 
 @pytest.mark.parametrize(

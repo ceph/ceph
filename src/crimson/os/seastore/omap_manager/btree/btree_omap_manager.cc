@@ -25,24 +25,38 @@ BtreeOMapManager::initialize_omap(
 {
   LOG_PREFIX(BtreeOMapManager::initialize_omap);
   DEBUGT("hint: {}", t, hint);
-  return tm.alloc_non_data_extent<OMapLeafNode>(t, hint, get_leaf_size(type))
-    .si_then([hint, &t, type](auto&& root_extent) {
-      root_extent->set_size(0);
-      root_extent->init_range(BEGIN_KEY, END_KEY);
-      omap_node_meta_t meta{1};
-      root_extent->set_meta(meta);
-      omap_root_t omap_root;
-      laddr_t root_laddr = root_extent->get_laddr();
-      auto new_hint = laddr_hint_t::create_object_md_hint(
-	root_laddr.get_clone_prefix(), hint.block_size);
-      omap_root.update(root_laddr, 1, new_hint, type);
-      t.get_omap_tree_stats().depth = 1u;
-      t.get_omap_tree_stats().extents_num_delta++;
-      return initialize_omap_iertr::make_ready_future<omap_root_t>(omap_root);
-  }).handle_error_interruptible(
-    crimson::ct_error::enospc::assert_failure{"unexpected enospc"},
+  auto root_extent = co_await tm.alloc_non_data_extent<OMapLeafNode>(
+    t, hint, get_leaf_size(type)
+  ).handle_error_interruptible(
+    crimson::ct_error::enospc::assert_failure("unexpected enospc"),
     TransactionManager::alloc_extent_iertr::pass_further{}
   );
+  root_extent->set_size(0);
+  root_extent->init_range(BEGIN_KEY, END_KEY);
+  omap_node_meta_t meta{1};
+  root_extent->set_meta(meta);
+  omap_root_t omap_root;
+  laddr_t root_laddr = root_extent->get_laddr();
+  auto new_hint = laddr_hint_t::create_object_md_hint(
+    root_laddr.get_clone_prefix(), hint.block_size);
+  omap_root.update(root_laddr, 1, new_hint, type);
+  t.set_omap_root(root_laddr, root_extent);
+  t.get_omap_tree_stats().depth = 1u;
+  t.get_omap_tree_stats().extents_num_delta++;
+  co_return omap_root;
+}
+
+OMapNodeRef
+BtreeOMapManager::find_txn_root(omap_context_t oc, const omap_root_t &omap_root)
+{
+  auto view = oc.t.get_omap_root_view(omap_root.get_location());
+  if (!view) {
+    return OMapNodeRef();
+  }
+  auto node = view->cast<OMapNode>();
+  ceph_assert(node->get_node_meta().depth == omap_root.get_depth());
+  oc.tm.get_cache()->account_omap_root_txn_hit(oc.t, view->get_type());
+  return node;
 }
 
 BtreeOMapManager::get_root_ret
@@ -50,19 +64,31 @@ BtreeOMapManager::get_omap_root(omap_context_t oc, const omap_root_t &omap_root)
 {
   assert(omap_root.get_location() != L_ADDR_NULL);
   laddr_t laddr = omap_root.get_location();
-  if (omap_root.get_depth() > 1) {
-    return omap_load_extent<OMapInnerNode>(
-      oc, laddr, omap_root.get_depth(), BEGIN_KEY, END_KEY
-    ).si_then([](auto extent) {
-      return extent->template cast<OMapNode>();
-    });
-  } else {
-    return omap_load_extent<OMapLeafNode>(
-      oc, laddr, omap_root.get_depth(), BEGIN_KEY, END_KEY
-    ).si_then([](auto extent) {
-      return extent->template cast<OMapNode>();
-    });
+  if (auto node = find_txn_root(oc, omap_root)) {
+#ifndef NDEBUG
+    // the LBA walk must reach the same extent
+    auto walked = co_await load_omap_root(oc, omap_root);
+    assert(walked == node);
+#endif
+    co_return node;
   }
+  auto node = co_await load_omap_root(oc, omap_root);
+  oc.t.set_omap_root(laddr, node);
+  co_return node;
+}
+
+BtreeOMapManager::get_root_ret
+BtreeOMapManager::load_omap_root(omap_context_t oc, const omap_root_t &omap_root)
+{
+  laddr_t laddr = omap_root.get_location();
+  if (omap_root.get_depth() > 1) {
+    auto extent = co_await omap_load_extent<OMapInnerNode>(
+      oc, laddr, omap_root.get_depth(), BEGIN_KEY, END_KEY);
+    co_return extent->cast<OMapNode>();
+  }
+  auto extent = co_await omap_load_extent<OMapLeafNode>(
+    oc, laddr, omap_root.get_depth(), BEGIN_KEY, END_KEY);
+  co_return extent->cast<OMapNode>();
 }
 
 BtreeOMapManager::handle_root_split_ret
@@ -73,34 +99,33 @@ BtreeOMapManager::handle_root_split(
 {
   LOG_PREFIX(BtreeOMapManager::handle_root_split);
   DEBUGT("{}", oc.t, omap_root);
-  return oc.tm.alloc_non_data_extent<OMapInnerNode>(oc.t, omap_root.hint,
-                                           OMAP_INNER_BLOCK_SIZE)
-    .si_then([&omap_root, mresult, oc, FNAME]
-	      (auto&& nroot) -> handle_root_split_ret {
-    auto [left, right, pivot] = *(mresult.split_tuple);
-    omap_node_meta_t meta{omap_root.depth + 1};
-    nroot->init_range(BEGIN_KEY, END_KEY);
-    nroot->set_meta(meta);
-    nroot->insert_child_ptr(
-      nroot->iter_begin().get_offset(),
-      dynamic_cast<BaseChildNode<OMapInnerNode, std::string>*>(left.get()));
-    nroot->journal_inner_insert(nroot->iter_begin(), left->get_laddr().get_offset_blocks(),
-                                BEGIN_KEY, nroot->maybe_get_delta_buffer());
-    nroot->insert_child_ptr(
-      (nroot->iter_begin() + 1).get_offset(),
-      dynamic_cast<BaseChildNode<OMapInnerNode, std::string>*>(right.get()));
-    nroot->journal_inner_insert(nroot->iter_begin() + 1, right->get_laddr().get_offset_blocks(),
-                                pivot, nroot->maybe_get_delta_buffer());
-    omap_root.update(nroot->get_laddr(), omap_root.get_depth() + 1, omap_root.hint,
-      omap_root.get_type());
-    oc.t.get_omap_tree_stats().depth = omap_root.depth;
-    ++(oc.t.get_omap_tree_stats().extents_num_delta);
-    DEBUGT("l {}, r {}", oc.t, *left, *right);
-    return seastar::now();
-  }).handle_error_interruptible(
-    crimson::ct_error::enospc::assert_failure{"unexpected enospc"},
+  oc.t.drop_omap_root(omap_root.get_location());
+  auto nroot = co_await oc.tm.alloc_non_data_extent<OMapInnerNode>(
+    oc.t, omap_root.hint, OMAP_INNER_BLOCK_SIZE
+  ).handle_error_interruptible(
+    crimson::ct_error::enospc::assert_failure("unexpected enospc"),
     TransactionManager::alloc_extent_iertr::pass_further{}
   );
+  auto [left, right, pivot] = *(mresult.split_tuple);
+  omap_node_meta_t meta{omap_root.depth + 1};
+  nroot->init_range(BEGIN_KEY, END_KEY);
+  nroot->set_meta(meta);
+  nroot->insert_child_ptr(
+    nroot->iter_begin().get_offset(),
+    dynamic_cast<BaseChildNode<OMapInnerNode, std::string>*>(left.get()));
+  nroot->journal_inner_insert(nroot->iter_begin(), left->get_laddr().get_offset_blocks(),
+                              BEGIN_KEY, nroot->maybe_get_delta_buffer());
+  nroot->insert_child_ptr(
+    (nroot->iter_begin() + 1).get_offset(),
+    dynamic_cast<BaseChildNode<OMapInnerNode, std::string>*>(right.get()));
+  nroot->journal_inner_insert(nroot->iter_begin() + 1, right->get_laddr().get_offset_blocks(),
+                              pivot, nroot->maybe_get_delta_buffer());
+  omap_root.update(nroot->get_laddr(), omap_root.get_depth() + 1, omap_root.hint,
+    omap_root.get_type());
+  oc.t.set_omap_root(nroot->get_laddr(), nroot);
+  oc.t.get_omap_tree_stats().depth = omap_root.depth;
+  ++(oc.t.get_omap_tree_stats().extents_num_delta);
+  DEBUGT("l {}, r {}", oc.t, *left, *right);
 }
 
 BtreeOMapManager::handle_root_merge_ret
@@ -112,6 +137,7 @@ BtreeOMapManager::handle_root_merge(
   LOG_PREFIX(BtreeOMapManager::handle_root_merge);
   DEBUGT("{}", oc.t, omap_root);
   auto old_root = *(mresult.need_merge);
+  oc.t.drop_omap_root(omap_root.get_location());
   auto iter = old_root->cast<OMapInnerNode>()->iter_begin();
   omap_root.update(
     omap_root.addr.with_offset_by_blocks(iter->get_val()),
@@ -120,10 +146,8 @@ BtreeOMapManager::handle_root_merge(
     omap_root.get_type());
   oc.t.get_omap_tree_stats().depth = omap_root.depth;
   oc.t.get_omap_tree_stats().extents_num_delta--;
-  return oc.tm.remove(oc.t, old_root->get_laddr()
-  ).si_then([](auto &&ret) -> handle_root_merge_ret {
-    return seastar::now();
-  }).handle_error_interruptible(
+  co_await oc.tm.remove(oc.t, old_root->get_laddr()
+  ).handle_error_interruptible(
     handle_root_merge_iertr::pass_further{},
     crimson::ct_error::assert_all(
       "Invalid error in handle_root_merge"
@@ -298,26 +322,19 @@ BtreeOMapManager::omap_clear(
 {
   LOG_PREFIX(BtreeOMapManager::omap_clear);
   DEBUGT("{}", t, omap_root);
-  return get_omap_root(
-    get_omap_context(t, omap_root),
-    omap_root
-  ).si_then([this, &t, &omap_root](auto extent) {
-    return extent->clear(get_omap_context(t, omap_root));
-  }).si_then([this, &omap_root, &t] {
-    return tm.remove(
-      t, omap_root.get_location()
-    ).si_then([&omap_root] (auto ret) {
-      omap_root.update(
-	L_ADDR_NULL,
-	0, LADDR_HINT_NULL, omap_root.get_type());
-      return omap_clear_iertr::now();
-    });
-  }).handle_error_interruptible(
+  auto extent = co_await get_omap_root(get_omap_context(t, omap_root), omap_root);
+  co_await extent->clear(get_omap_context(t, omap_root));
+  t.drop_omap_root(omap_root.get_location());
+  co_await tm.remove(t, omap_root.get_location()
+  ).handle_error_interruptible(
     omap_clear_iertr::pass_further{},
     crimson::ct_error::assert_all(
       "Invalid error in BtreeOMapManager::omap_clear"
     )
   );
+  omap_root.update(
+    L_ADDR_NULL,
+    0, LADDR_HINT_NULL, omap_root.get_type());
 }
 
 }

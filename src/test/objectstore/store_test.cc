@@ -20,6 +20,7 @@
 #include <string.h>
 #include <iostream>
 #include <memory>
+#include <semaphore>
 #include <time.h>
 #include <sys/mount.h>
 #include <boost/random/mersenne_twister.hpp>
@@ -4245,6 +4246,49 @@ TEST_P(StoreTest, SimpleCloneRangeTest) {
   }
 }
 
+/* Cloning the whole of a smaller object to the start of a larger one must
+ * leave the rest of the larger one alone. */
+TEST_P(StoreTest, CloneRangeOfSmallerObject) {
+  int r;
+  coll_t cid;
+  auto ch = store->create_new_collection(cid);
+  {
+    ObjectStore::Transaction t;
+    t.create_collection(cid, 0);
+    r = queue_transaction(store, ch, std::move(t));
+    ASSERT_EQ(r, 0);
+  }
+  ghobject_t src(hobject_t(sobject_t("src", CEPH_NOSNAP)));
+  src.hobj.pool = -1;
+  ghobject_t dst(hobject_t(sobject_t("dst", CEPH_NOSNAP)));
+  dst.hobj.pool = -1;
+  bufferlist a, b;
+  a.append(std::string(3 * 4096, 'a'));
+  b.append(std::string(4096, 'b'));
+  {
+    ObjectStore::Transaction t;
+    t.write(cid, dst, 0, a.length(), a);
+    t.write(cid, src, 0, b.length(), b);
+    t.clone_range(cid, src, dst, 0, b.length(), 0);
+    r = queue_transaction(store, ch, std::move(t));
+    ASSERT_EQ(r, 0);
+  }
+  bufferlist expected, got;
+  expected.append(b);
+  expected.append(std::string(2 * 4096, 'a'));
+  r = store->read(ch, dst, 0, a.length(), got);
+  ASSERT_EQ(r, (int)a.length());
+  ASSERT_TRUE(bl_eq(expected, got));
+  {
+    ObjectStore::Transaction t;
+    t.remove(cid, src);
+    t.remove(cid, dst);
+    t.remove_collection(cid);
+    r = queue_transaction(store, ch, std::move(t));
+    ASSERT_EQ(r, 0);
+  }
+}
+
 #if defined(WITH_BLUESTORE)
 TEST_P(StoreTestSpecificAUSize, BlueStoreReconstructAllocationsTest)
 {
@@ -8291,6 +8335,72 @@ void get_mempool_stats(uint64_t* total_bytes, uint64_t* total_items)
   *total_items = onode_items;
 }
 
+// https://tracker.ceph.com/issues/82940
+// With bluestore_cache_type = lru, trimming the buffer cache subtracted an
+// evicted buffer from its cache age bin twice, and the first unmount (which
+// trims every shard to zero) failed ceph_assert(*(b->cache_age_bin) >= b->length).
+TEST_P(StoreTestSpecificAUSize, LruBufferCacheTrimAndUnmount) {
+  if (string(GetParam()) != "bluestore")
+    return;
+
+  SetVal(g_conf(), "bluestore_cache_type", "lru");
+  SetVal(g_conf(), "bluestore_default_buffered_read", "true");
+  SetVal(g_conf(), "bluestore_cache_size", "4194304");
+  g_conf().apply_changes(nullptr);
+  StartDeferred(4096);
+
+  int r;
+  coll_t cid;
+  auto ch = store->create_new_collection(cid);
+  {
+    ObjectStore::Transaction t;
+    t.create_collection(cid, 0);
+    r = queue_transaction(store, ch, std::move(t));
+    ASSERT_EQ(r, 0);
+  }
+  // 8 MiB in 64 KiB objects, twice the cache: reading it back trims the cache
+  const unsigned num_objects = 128;
+  const unsigned object_size = 64 * 1024;
+  auto hoid = [](unsigned i) {
+    return ghobject_t(hobject_t(sobject_t("obj" + stringify(i), CEPH_NOSNAP)));
+  };
+  bufferlist data;
+  data.append(std::string(object_size, 'x'));
+  for (unsigned i = 0; i < num_objects; ++i) {
+    ObjectStore::Transaction t;
+    t.write(cid, hoid(i), 0, object_size, data);
+    r = queue_transaction(store, ch, std::move(t));
+    ASSERT_EQ(r, 0);
+  }
+  // two passes: the first fills and trims the cache, the second hits it
+  for (int pass = 0; pass < 2; ++pass) {
+    for (unsigned i = 0; i < num_objects; ++i) {
+      bufferlist bl;
+      r = store->read(ch, hoid(i), 0, object_size, bl);
+      ASSERT_EQ(r, (int)object_size);
+      ASSERT_TRUE(bl_eq(data, bl));
+    }
+  }
+  // unmount trims every shard to zero
+  ch.reset();
+  r = store->umount();
+  ASSERT_EQ(r, 0);
+  r = store->mount();
+  ASSERT_EQ(r, 0);
+
+  ch = store->open_collection(cid);
+  ASSERT_TRUE(ch);
+  {
+    ObjectStore::Transaction t;
+    for (unsigned i = 0; i < num_objects; ++i) {
+      t.remove(cid, hoid(i));
+    }
+    t.remove_collection(cid);
+    r = queue_transaction(store, ch, std::move(t));
+    ASSERT_EQ(r, 0);
+  }
+}
+
 TEST_P(StoreTestSpecificAUSize, OnodeSizeTracking) {
 
   if (string(GetParam()) != "bluestore")
@@ -10299,6 +10409,69 @@ TEST_P(StoreTestSpecificAUSize, SmallWriteOnShardedExtents) {
   }
 }
 
+TEST_P(StoreTestSpecificAUSize, SmallWriteNear4GiBShardedOnode) {
+  if (string(GetParam()) != "bluestore")
+    GTEST_SKIP();
+  SetVal(g_conf(), "bluestore_write_v2", "false");
+  StartDeferred(4096);
+
+  int r;
+  coll_t cid;
+  ghobject_t hoid(hobject_t(sobject_t("Near4G", CEPH_NOSNAP)));
+  hoid.hobj.pool = -1;
+  auto ch = store->create_new_collection(cid);
+  {
+    ObjectStore::Transaction t;
+    t.create_collection(cid, 0);
+    r = queue_transaction(store, ch, std::move(t));
+    ASSERT_EQ(r, 0);
+  }
+  // Build an extent map large enough to be sharded (> shard_max_size bytes),
+  // placed well above 0 so that shard 0 covers [0, ~1MiB) and the shard that
+  // covers the top of the object is not shard 0.
+  bufferlist bl4k;
+  bl4k.append(std::string(0x1000, 'x'));
+  for (unsigned batch = 0; batch < 6; ++batch) {
+    ObjectStore::Transaction t;
+    for (unsigned i = 0; i < 100; ++i) {
+      uint64_t off = 0x100000 + (batch * 100 + i) * 0x2000;
+      t.write(cid, hoid, off, bl4k.length(), bl4k);
+    }
+    r = queue_transaction(store, ch, std::move(t));
+    ASSERT_EQ(r, 0);
+  }
+  // force the onode to be reloaded from disk so shards are really used
+  ch.reset();
+  ASSERT_EQ(0, store->umount());
+  ASSERT_EQ(0, store->mount());
+  ch = store->open_collection(cid);
+
+  // small (< min_alloc_size) write near the 4GiB limit; legal for _write()
+  const uint64_t off = 0xffffe000;
+  bufferlist small;
+  small.append(std::string(0x800, 'y'));
+  ASSERT_LT(off + small.length(), 0xffffffffull);
+  {
+    ObjectStore::Transaction t;
+    t.write(cid, hoid, off, small.length(), small);
+    r = queue_transaction(store, ch, std::move(t));
+    ASSERT_EQ(r, 0);
+  }
+  {
+    bufferlist got;
+    r = store->read(ch, hoid, off, small.length(), got);
+    ASSERT_EQ((int)small.length(), r);
+    ASSERT_TRUE(bl_eq(small, got));
+  }
+  {
+    ObjectStore::Transaction t;
+    t.remove(cid, hoid);
+    t.remove_collection(cid);
+    r = queue_transaction(store, ch, std::move(t));
+    ASSERT_EQ(r, 0);
+  }
+}
+
 TEST_P(StoreTestSpecificAUSize, ReproBug56488Test) {
 
   if (string(GetParam()) != "bluestore")
@@ -11033,6 +11206,107 @@ TEST_P(StoreTestSpecificAUSize, BluestoreRepairSharedBlobTest) {
   ASSERT_EQ(bstore->fsck(false), 0);
 
   cerr << "Completing" << std::endl;
+  bstore->mount();
+}
+
+// Repair of a broken shared blob must rebuild references for every pextent
+// of the blobs sharing it, not only the first one, and the repaired record
+// must allow the extents to be released again.
+TEST_P(StoreTestSpecificAUSize, BluestoreRepairSharedBlobMultiPextent) {
+  if (string(GetParam()) != "bluestore")
+    return;
+
+  SetVal(g_conf(), "bluestore_fsck_on_mount", "false");
+  SetVal(g_conf(), "bluestore_fsck_on_umount", "false");
+  SetVal(g_conf(), "bluestore_allocator", "avl");
+
+  const size_t block_size = 0x1000;
+  StartDeferred(block_size);
+
+  BlueStore* bstore = dynamic_cast<BlueStore*> (store.get());
+
+  const uint64_t pool = 555;
+  coll_t cid(spg_t(pg_t(0, pool), shard_id_t::NO_SHARD));
+  auto ch = store->create_new_collection(cid);
+
+  ghobject_t hoid = make_object("Object 1", pool);
+  ghobject_t hoid_cloned = hoid;
+  hoid_cloned.hobj.snap = 1;
+  ghobject_t hoid2 = make_object("Object 2", pool);
+
+  bufferlist bl;
+  bl.append(string(block_size, 'x'));
+  int r;
+  {
+    ObjectStore::Transaction t;
+    t.create_collection(cid, 0);
+    r = queue_transaction(store, ch, std::move(t));
+    ASSERT_EQ(r, 0);
+  }
+  {
+    // the write to hoid2 in between leaves hoid's blob with two pextents
+    ObjectStore::Transaction t;
+    t.write(cid, hoid, 0, bl.length(), bl);
+    t.write(cid, hoid2, 0, bl.length(), bl);
+    t.write(cid, hoid, block_size * 2, bl.length(), bl);
+    t.clone(cid, hoid, hoid_cloned);
+    r = queue_transaction(store, ch, std::move(t));
+    ASSERT_EQ(r, 0);
+  }
+  ch.reset(nullptr);
+  bstore->umount();
+  ASSERT_EQ(bstore->fsck(false), 0);
+  bstore->mount();
+
+  string key;
+  _key_encode_u64(1, &key);
+  bluestore_extent_ref_map_t original;
+  {
+    bufferlist bl;
+    bluestore_shared_blob_t sb(1);
+    ASSERT_EQ(bstore->get_shared_blob(key, bl), 0);
+    decode(sb, bl);
+    ASSERT_EQ(sb.ref_map.ref_map.size(), 2u);
+    original = sb.ref_map;
+    // break it: an extra reference on the second pextent
+    auto it = std::next(sb.ref_map.ref_map.begin());
+    sb.ref_map.get(it->first, block_size);
+    bl.clear();
+    encode(sb, bl);
+    bstore->inject_broken_shared_blob_key(key, bl);
+  }
+  bstore->umount();
+  ASSERT_GT(bstore->fsck(false), 0);
+  ASSERT_EQ(bstore->repair(false), 0);
+  bstore->mount();
+  {
+    bufferlist bl;
+    bluestore_shared_blob_t sb(1);
+    ASSERT_EQ(bstore->get_shared_blob(key, bl), 0);
+    decode(sb, bl);
+    EXPECT_EQ(original, sb.ref_map);
+  }
+  bstore->umount();
+  EXPECT_EQ(bstore->fsck(false), 0);
+  bstore->mount();
+
+  // releasing the shared extents must work with the repaired record
+  ch = store->open_collection(cid);
+  {
+    ObjectStore::Transaction t;
+    t.remove(cid, hoid_cloned);
+    r = queue_transaction(store, ch, std::move(t));
+    ASSERT_EQ(r, 0);
+  }
+  {
+    ObjectStore::Transaction t;
+    t.remove(cid, hoid);
+    r = queue_transaction(store, ch, std::move(t));
+    ASSERT_EQ(r, 0);
+  }
+  ch.reset(nullptr);
+  bstore->umount();
+  EXPECT_EQ(bstore->fsck(false), 0);
   bstore->mount();
 }
 

@@ -10,8 +10,6 @@ Currently the only way to send statistics to Telegraf from this module is to
 use the socket listener. The module can send statistics over UDP, TCP or
 a UNIX socket.
 
-The Telegraf module was introduced in the 13.x *Mimic* release.
-
 --------
 Enabling 
 --------
@@ -49,7 +47,7 @@ For example, a typical configuration might look like this:
 
 .. prompt:: bash #
 
-   ceph telegraf config-set address udp://:8094
+   ceph telegraf config-set address udp://telegraf.example.com:8094
    ceph telegraf config-set interval 10
     
 The default values for these configuration keys are:
@@ -80,12 +78,44 @@ A typical Telegraf configuration might be
     # service_address = "unixgram:///tmp/telegraf.sock"
     data_format = "influx"
 
-In this case the `address` configuration option for the module would need to be set
-to:
+In this case, set the ``address`` option of the module to the host and port
+where Telegraf listens, for example ``udp://telegraf.example.com:8094``. A UDP
+or TCP address must include a host name or an IP address.
+``ceph telegraf config-set`` accepts ``udp://:8094``, but the module then
+fails the next time it sends data, and the cluster reports
+``MGR_MODULE_ERROR``.
+
+
+See the `Telegraf socket_listener input plugin
+<https://github.com/influxdata/telegraf/blob/master/plugins/inputs/socket_listener/README.md>`_
+for more configuration options.
+
+-----------
+Value Types
+-----------
+The module sends every value as an integer, written with the ``i`` suffix of
+the Influx line protocol (for example ``value=42i``).
+
+Releases that ran the Manager on Python 2, as most releases before Octopus
+did, sent the ``value`` field of the ``ceph_pool_stats`` and
+``ceph_daemon_stats`` measurements as a float. InfluxDB fixes the type of a
+field when the field is first written and rejects later points of a different
+type, so after an upgrade from such a release, or when an older and a newer
+cluster write to the same database, Telegraf logs errors like the following and
+drops these points::
+
+    partial write: field type conflict: input field "value" on measurement
+    "ceph_daemon_stats" is type integer, already exists as type float
+
+To keep writing these measurements to an existing database that stores them as
+floats, convert the field in Telegraf with the ``converter`` processor:
 
 ::
 
-  udp://:8094
+    [[processors.converter]]
+      namepass = ["ceph_daemon_stats", "ceph_pool_stats"]
+      [processors.converter.fields]
+        float = ["value"]
 
-
-Refer to the Telegraf documentation for more configuration options.
+The ``ceph_cluster_stats`` measurement has always been sent as integers and
+needs no conversion.

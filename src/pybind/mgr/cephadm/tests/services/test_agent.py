@@ -1,12 +1,15 @@
 import json
 from unittest.mock import patch
 
-from ceph.deployment.service_spec import (
-    PlacementSpec,
-    ServiceSpec,
-)
-from cephadm.tlsobject_types import TLSCredentials
+import pytest
+
+from ceph.deployment.service_spec import ServiceSpec
+from cephadm.agent import CephadmAgentHelpers
+from cephadm.services.cephadmservice import CephadmDaemonDeploySpec, DaemonDeployContext
+from cephadm.services.service_registry import service_registry
+from cephadm.tlsobject_types import TLSCredentials, EMPTY_TLS_CREDENTIALS
 from cephadm.module import CephadmOrchestrator
+from orchestrator import OrchestratorError
 from cephadm.tests.fixtures import with_host, with_service, async_side_effect
 
 
@@ -28,24 +31,32 @@ class TestAgent:
     @patch("cephadm.serve.CephadmServe._run_cephadm")
     def test_deploy_cephadm_agent(self, _run_cephadm, _get_ceph_volume_image, cephadm_module: CephadmOrchestrator):
         _run_cephadm.side_effect = async_side_effect(('{}', '', 0))
-        agent_spec = ServiceSpec(service_type="agent", placement=PlacementSpec(count=1))
+        # the agent service is owned by use_agent: 'orch apply' accepts only
+        # the default spec, and 'orch rm' is refused while use_agent is true
+        cephadm_module.use_agent = True
+        agent_spec = CephadmAgentHelpers.agent_spec()
         agent_config = {
-            "agent.json": (
-                "{\"target_ip\": \"::1\", "
-                "\"target_port\": 7150, "
-                "\"refresh_period\": 20, "
-                "\"listener_port\": 4721, "
-                "\"host\": \"test\", "
-                "\"container_image\": \"quay.io/ceph/ceph:test\", "
-                "\"device_enhanced_scan\": \"False\"}"
-            ),
+            "agent.json": json.dumps({
+                "target_ip": "::1",
+                "target_port": 7150,
+                "listener_port": 4721,
+                "host": "test",
+                "container_image": "quay.io/ceph/ceph:test",
+                "device_enhanced_scan": "False",
+                "metadata_compresion_enabled": False,
+                "refresh_period": 20,
+                "initial_startup_delay_max": 10,
+                "jitter_seconds": 10,
+                "report_timeout": 20,
+            }),
             "keyring": "[client.agent.test]\nkey = None\n",
             "root_cert.pem": f"{cephadm_root_ca}",
             "listener.crt": f"{ceph_generated_cert}",
             "listener.key": f"{ceph_generated_key}",
         }
 
-        with with_host(cephadm_module, 'test'):
+        with with_host(cephadm_module, 'test'), \
+                patch('cephadm.agent.CephadmAgentHelpers.check_agent_service_remove'):
             with with_service(cephadm_module, agent_spec):
                 _run_cephadm.assert_called_with(
                     "test",
@@ -77,6 +88,54 @@ class TestAgent:
                 )
         _get_ceph_volume_image.assert_called_with(cephadm_module)
 
+    @patch(
+        "cephadm.services.agent.CephadmAgent._get_ceph_volume_image",
+        return_value="quay.io/ceph/ceph:test"
+    )
+    @patch("cephadm.serve.CephadmServe._run_cephadm")
+    def test_agent_spec_without_ssl_gets_listener_credentials(
+            self, _run_cephadm, _get_ceph_volume_image, cephadm_module: CephadmOrchestrator):
+        # A hand-written agent spec (or one stored by tentacle) has no
+        # 'ssl'. The agent must still be deployed with a cephadm-signed
+        # listener certificate and key.
+        _run_cephadm.side_effect = async_side_effect(('{}', '', 0))
+        agent_spec = ServiceSpec.from_json({'service_type': 'agent',
+                                            'placement': {'host_pattern': '*'}})
+        # the agent service is owned by use_agent: 'orch apply' is refused
+        # while it is false, and 'orch rm' while it is true
+        cephadm_module.use_agent = True
+        with with_host(cephadm_module, 'test'), \
+                patch('cephadm.agent.CephadmAgentHelpers.check_agent_service_remove'):
+            with with_service(cephadm_module, agent_spec):
+                deploys = [c for c in _run_cephadm.call_args_list
+                           if c.args[1] == 'agent.test' and c.args[2] == ['_orch', 'deploy']]
+                assert deploys
+                config = json.loads(deploys[-1].kwargs['stdin'])['config_blobs']
+                assert config['listener.crt'].startswith('-----BEGIN CERTIFICATE-----')
+                assert 'PRIVATE KEY-----' in config['listener.key']
+                tls_creds = cephadm_module.cert_mgr.get_self_signed_tls_credentials('agent', 'test')
+                assert tls_creds.cert == config['listener.crt']
+                assert tls_creds.key == config['listener.key']
+
+    @patch('cephadm.cert_mgr.CertMgr.get_root_ca', lambda instance: cephadm_root_ca)
+    @patch("cephadm.services.cephadmservice.CephadmService.get_certificates",
+           lambda instance, dspec, ips=None, fqdns=None: EMPTY_TLS_CREDENTIALS)
+    @patch(
+        "cephadm.services.agent.CephadmAgent._get_ceph_volume_image",
+        return_value="quay.io/ceph/ceph:test"
+    )
+    @patch("cephadm.serve.CephadmServe._run_cephadm")
+    def test_agent_config_refused_without_listener_credentials(
+            self, _run_cephadm, _get_ceph_volume_image, cephadm_module: CephadmOrchestrator):
+        _run_cephadm.side_effect = async_side_effect(('{}', '', 0))
+        with with_host(cephadm_module, 'test'):
+            daemon_spec = CephadmDaemonDeploySpec(
+                host='test', daemon_id='test', service_name='agent', daemon_type='agent')
+            daemon_spec.keyring = 'keyring'
+            svc = service_registry.get_service('agent')
+            with pytest.raises(OrchestratorError, match='no TLS certificate/key for the agent listener'):
+                svc.generate_config(DaemonDeployContext(daemon_spec, ServiceSpec('agent')))
+
 
 def test_agent_get_dependencies():
     from unittest.mock import MagicMock
@@ -86,13 +145,47 @@ def test_agent_get_dependencies():
     mgr.http_server.agent.server_port = 7150
     mgr.get_mgr_ip.return_value = '10.0.0.1'
     mgr.cert_mgr.get_root_ca.return_value = 'ROOT-CA'
-    mgr.get_module_option.return_value = True
     mgr.get_container_image.return_value = 'quay.io/ceph/ceph:test'
 
-    assert CephadmAgent.get_dependencies(mgr) == sorted([
+    options = {
+        'device_enhanced_scan': True,
+        'agent_metadata_compresion_enabled': True,
+        'agent_starting_port': 4721,
+        'agent_refresh_rate': -1,
+        'agent_avg_concurrency': -1,
+        'agent_initial_startup_delay_max': -1,
+        'agent_jitter_seconds': -1,
+    }
+    mgr.get_module_option.side_effect = lambda opt: options[opt]
+
+    expected = sorted([
         '10.0.0.1',
         '7150',
         'ROOT-CA',
         'True',
         'quay.io/ceph/ceph:test',
+        'device_enhanced_scan: True',
+        'agent_metadata_compresion_enabled: True',
+        'agent_starting_port: 4721',
+        'agent_refresh_rate: -1',
+        'agent_avg_concurrency: -1',
+        'agent_initial_startup_delay_max: -1',
+        'agent_jitter_seconds: -1',
     ])
+
+    deps = CephadmAgent.get_dependencies(mgr)
+    assert deps == expected
+    mgr.http_server.agent.compute_agents_refrsh_rate.assert_not_called()
+    mgr.http_server.agent.get_initial_delay.assert_not_called()
+    mgr.http_server.agent.get_jitter.assert_not_called()
+
+    # Auto-computed pacing values depend on host count, but host count itself
+    # must not invalidate agent dependencies and trigger a config fan-out.
+    mgr.cache.get_hosts.return_value = ['host1']
+    assert CephadmAgent.get_dependencies(mgr) == deps
+    mgr.cache.get_hosts.return_value = [f'host{i}' for i in range(300)]
+    assert CephadmAgent.get_dependencies(mgr) == deps
+
+    # An explicit user option change is a real configuration dependency.
+    options['agent_refresh_rate'] = 60
+    assert CephadmAgent.get_dependencies(mgr) != deps

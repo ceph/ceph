@@ -2,6 +2,10 @@
 BlueFS Spillover Cleaner
 =========================
 
+.. meta::
+   :description: The BlueFS spillover cleaner, which migrates spillover files from the slow device back to the DB device: its phases, options, stats command, and output fields.
+   :ceph-page-type: reference
+
 Overview
 ========
 

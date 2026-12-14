@@ -4,11 +4,13 @@
 Configuring the iSCSI Initiators
 --------------------------------
 
-- `iSCSI Initiator for Linux <../iscsi-initiator-linux>`_
+.. include:: iscsi-deprecation.inc.rst
 
-- `iSCSI Initiator for Microsoft Windows <../iscsi-initiator-win>`_
+- :doc:`iscsi-initiator-linux`
 
-- `iSCSI Initiator for VMware ESX <../iscsi-initiator-esx>`_
+- :doc:`iscsi-initiator-win`
+
+- :doc:`iscsi-initiator-esx`
 
     .. warning::
 

@@ -83,7 +83,9 @@ which tells the client that it may retry later.
    control the retry frequency with ``retry_sleep_duration``.
 
 .. tip:: To minimize the latency added by asynchronous notification, we
-   recommend placing the "log" pool on fast media.
+   recommend placing the "log" pool on fast media. To move only the
+   notification queues to a pool on fast media, see
+   :ref:`radosgw-notif-pool-move`.
 
 Persistent bucket notifications are managed by the following central configuration options:
 
@@ -97,6 +99,126 @@ Persistent bucket notifications are managed by the following central configurati
 
 .. tip:: It is also recommended that you avoid modifying or deleting topics created during 
    upgrades, as this might result in orphan RADOS objects that will not be deleted when the topic is deleted.
+
+
+.. _radosgw-notif-pool-move:
+
+Moving the Persistent Notification Queues to Another Pool
+---------------------------------------------------------
+
+The queues of persistent topics are stored in the zone's ``notif_pool``. By
+default, this is the ``notif`` namespace of the zone's log pool, for example
+``default.rgw.log:notif``. To move the queues to another pool, for example a
+pool on faster media, copy the objects in this namespace to the new pool and
+then set ``notif_pool`` to the new pool.
+
+Every RGW in the zone must be stopped for the whole move, so the zone serves no
+S3 requests until the move is done:
+
+- An RGW opens ``notif_pool`` when it starts and, if the zone is part of a
+  realm, again when a period commit makes it reload its configuration. A
+  running RGW therefore keeps using the old pool until it restarts or, in a
+  realm, switches to the new pool at the next period commit, whether or not
+  the queues have been copied.
+- A running RGW changes the queue objects whenever an S3 request triggers a
+  notification, and also when it sends queued notifications, even if no client
+  sends requests. A change made while the objects are being copied is lost, so
+  notifications can be lost or sent twice.
+
+Notifications that are already in the queues when the RGWs stop are copied
+with the queues and are sent after the RGWs start.
+
+The new pool must be a replicated pool, because the list of queues is stored in
+omap, which erasure-coded pools do not support.
+
+The following example moves the queues of the zone ``default`` from
+``default.rgw.log:notif`` to the ``notif`` namespace of the pool ``mypool``:
+
+#. Create ``mypool`` as a replicated pool if it does not already exist, and
+   enable the ``rgw`` application on it:
+
+   .. prompt:: bash #
+
+      ceph osd pool create mypool
+      ceph osd pool application enable mypool rgw
+
+#. Stop every RGW in the zone. If cephadm manages the RGWs, stop each RGW
+   service of the zone:
+
+   .. prompt:: bash #
+
+      ceph orch stop <service-name>
+
+   ``ceph orch ls rgw`` lists the RGW service names, for example
+   ``rgw.myzone``. Run ``ceph orch ps --daemon-type rgw`` and make sure that
+   every RGW in the zone is stopped.
+
+#. List the objects in the old namespace, and copy each of them to the new
+   pool:
+
+   .. code-block:: bash
+
+      rados -p default.rgw.log -N notif ls | sort > notif-objects.txt
+      while IFS= read -r obj; do
+          rados -p default.rgw.log -N notif cp "$obj" \
+              --target-pool mypool --target-nspace notif || echo "FAILED: $obj"
+      done < notif-objects.txt
+
+   ``rados cp`` copies each object's data, extended attributes, and omap. Do
+   not use ``rados export`` and ``rados import`` for this: ``rados export``
+   ignores ``-N`` and exports every namespace in the pool.
+
+#. Verify the copy. The ``diff`` command prints nothing if every object was
+   copied, and the two lists of queues must be the same:
+
+   .. prompt:: bash #
+
+      rados -p mypool -N notif ls | sort | diff notif-objects.txt -
+      rados -p default.rgw.log -N notif listomapkeys queues_list_object
+      rados -p mypool -N notif listomapkeys queues_list_object
+
+#. Set ``notif_pool`` to the new pool. ``radosgw-admin zone modify`` has no
+   option for it, so get the zone's configuration:
+
+   .. prompt:: bash #
+
+      radosgw-admin zone get --rgw-zone=default > zone.json
+
+   In ``zone.json``, change ``"notif_pool": "default.rgw.log:notif"`` to
+   ``"notif_pool": "mypool:notif"``, and then load the file:
+
+   .. prompt:: bash #
+
+      radosgw-admin zone set --rgw-zone=default --infile=zone.json
+
+   If the zone is part of a realm, also commit the change to the period:
+
+   .. prompt:: bash #
+
+      radosgw-admin period update --commit
+
+#. Start the RGWs. If cephadm manages them, start each RGW service of the
+   zone:
+
+   .. prompt:: bash #
+
+      ceph orch start <service-name>
+
+#. For each persistent topic (``radosgw-admin topic list`` lists the topics),
+   make sure that ``radosgw-admin topic stats`` reports its queue, and that new
+   notifications reach the topic's endpoint:
+
+   .. prompt:: bash #
+
+      radosgw-admin topic stats --topic={topic-name} [--tenant={tenant}]
+
+#. When the RGWs are using the new pool, remove the old copies:
+
+   .. code-block:: bash
+
+      while IFS= read -r obj; do
+          rados -p default.rgw.log -N notif rm "$obj"
+      done < notif-objects.txt
 
 
 Topic Management via CLI
@@ -134,12 +256,18 @@ The command also reports, for each queue shard of the topic, the radosgw that
 currently owns it and the time at which that ownership expires. A shard that is
 not owned by any radosgw is reported without an owner.
 
-Dump (in JSON format) all pending bucket notifications of a persistent topic
+Dump (in JSON format) the pending bucket notifications of a persistent topic
 by running the following command:
 
 .. prompt:: bash #
 
-   radosgw-admin topic dump --topic={topic-name} [--tenant={tenant}] [--max-entries={max-entries}]
+   radosgw-admin topic dump --topic={topic-name} [--tenant={tenant}] [--max-entries={max-entries}] [--marker={marker}]
+
+At most ``max-entries`` notifications are returned. If more are pending, the
+result has ``truncated`` set to ``true`` and holds the ``marker`` from which the
+next command should continue. The ``marker`` is the one reported by the previous
+dump, and is rejected if it does not refer to a position in the queue. If
+``max-entries`` is not given, all pending notifications are dumped.
 
 
 Notification Performance Statistics
@@ -190,6 +318,14 @@ configuration, we should send smaller batches using:
 Default Kerberos service name to be used for Kafka SASL/GSSAPI:
 
 .. confval:: rgw_kafka_sasl_kerberos_service_name
+
+The following options set how long RGW tries to deliver each message, when it
+closes an idle connection to a broker, and how long it waits for replies from
+brokers:
+
+.. confval:: rgw_kafka_message_timeout
+.. confval:: rgw_kafka_connection_idle
+.. confval:: rgw_kafka_sleep_timeout
 
 Bucket Notification REST API
 ----------------------------
@@ -294,6 +430,14 @@ Request parameters:
   - ``sns:SetTopicAttributes``:  To set attributes for the existing topic
   - ``sns:DeleteTopic``:         To delete the existing topic
   - ``sns:Publish``:             To be able to create/subscribe notification on existing topic
+  - ``sns:CreateTopic``:         To update the existing topic with CreateTopic
+
+  For backward compatibility, if a topic has no policy, then users other than
+  its owner can still create notifications that publish to it, unless they are
+  :ref:`account users <radosgw-account>`. To require that ``sns:Publish`` be
+  granted to them by a policy, enable:
+
+  .. confval:: rgw_topic_require_publish_policy
 
 - HTTP endpoint
 

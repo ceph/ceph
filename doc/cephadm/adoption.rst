@@ -159,6 +159,24 @@ Adoption Process
       cephadm adopt --style legacy --name osd.1
       cephadm adopt --style legacy --name osd.2
 
+   .. warning::
+
+      ``cephadm --image`` only affects daemons that can be *adopted* (for
+      example monitors, managers, and OSDs). MDS, RGW, and similar daemons
+      cannot be adopted; after the orchestrator is enabled they are
+      *redeployed* as new services and therefore take the cluster's
+      ``container_image`` setting. That setting is unchanged by adoption and
+      commonly remains the hard-coded default
+      (``docker.io/ceph/daemon-base:latest-master-devel``), so skipping an
+      override always risks a version mismatch with the adopted daemons.
+      Before redeploying MDS or RGW, set the image the cluster should use,
+      for example::
+
+         ceph config set global container_image quay.io/ceph/ceph:v19.2.3
+
+      Once ``global container_image`` is set, subsequently deployed daemons
+      (MDS, RGW, and others) use that image.
+
 #. Redeploy CephFS MDS daemons (if deployed) by telling cephadm how many daemons to run for
    each file system. List CephFS file systems by name with the command ``ceph fs
    ls``. Run a command of the following form on the master nodes to redeploy the MDS

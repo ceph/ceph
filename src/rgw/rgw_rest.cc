@@ -824,6 +824,8 @@ int RGWGetObj_ObjStore::get_params(optional_yield y)
 int RESTArgs::get_string(req_state *s, const string& name,
 			 const string& def_val, string *val, bool *existed)
 {
+  // RGWHTTPArgs::parse() has already url-decoded the value. decoding it
+  // again would turn an encoded '+' into a space and '%25XX' into a byte
   bool exists;
   *val = s->info.args.get(name, &exists);
 
@@ -835,8 +837,6 @@ int RESTArgs::get_string(req_state *s, const string& name,
     return 0;
   }
 
-  constexpr bool in_query = true; // url-decode query params
-  *val = url_decode(*val, in_query);
   return 0;
 }
 
@@ -1910,6 +1910,13 @@ int RGWHandler_REST::read_permissions(RGWOp* op_obj, optional_yield y)
       (void) s->object->load_obj_state(s, s->yield, true /* follow_olh */);
       auto tf = s->object->is_delete_marker() ? "true" : "false";
       dump_header(s, "x-amz-delete-marker", tf);
+      /* for a specific version delete marker, return 405 MethodNotAllowed
+       * as required by the S3 API */
+      if (s->object->is_delete_marker() &&
+          !s->object_key.instance.empty()) {
+        dump_header(s, "x-amz-version-id", s->object_key.instance);
+        ret = -ERR_METHOD_NOT_ALLOWED;
+      }
     }
   default:
     break;

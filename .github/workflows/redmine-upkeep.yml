@@ -25,7 +25,9 @@ on:
     - cron: '*/5 * * * *'
     - cron: '0 */12 * * *'
   pull_request_target:
-    types: [closed]
+    # closed: update the tickets of a merged PR.
+    # Other types: link the tickets in "Fixes:" lines to the open PR.
+    types: [closed, opened, synchronize, reopened, edited]
     branches:
       - main
       - squid
@@ -43,7 +45,9 @@ on:
 jobs:
   redmine-upkeep:
     runs-on: ubuntu-latest
-    if: github.repository == 'ceph/ceph'
+    if: >
+        github.repository == 'ceph/ceph' &&
+        (github.event_name != 'pull_request_target' || github.event.action == 'closed')
     steps:
       - name: Checkout main branch for pull_request_target
         if: github.event_name == 'pull_request_target'
@@ -126,6 +130,58 @@ jobs:
              --git-dir=./ceph/
              --pull-request=${{ github.event.pull_request.number }}
              --merge-commit=${{ github.event.pull_request.merge_commit_sha }}
+        env:
+          REDMINE_API_KEY: ${{ secrets.REDMINE_API_KEY_BACKPORT_BOT }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  redmine-upkeep-pr-sync:
+    runs-on: ubuntu-latest
+    if: >
+        github.repository == 'ceph/ceph' &&
+        github.event_name == 'pull_request_target' &&
+        github.event.action != 'closed'
+    # The job holds the concurrency group below. Do not let a stalled network
+    # request hold it for the default limit of 6 hours.
+    timeout-minutes: 10
+    # Run one job at a time for each PR, so that two quick pushes do not post
+    # the same comment two times.
+    concurrency:
+      group: redmine-upkeep-pr-sync-${{ github.event.pull_request.number }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+    steps:
+      # Do not check out the PR. The script reads the PR through the GitHub API.
+      # This job runs on each push to a PR. Do not do a full clone. Get only
+      # the last commit of main, its trees, and the files in src/script.
+      - name: Checkout main branch for pull_request_target
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: 'refs/heads/main'
+          path: 'ceph'
+          fetch-depth: 1
+          filter: 'blob:none'
+          sparse-checkout: |
+            src/script
+
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.14'
+          cache: 'pip'
+          cache-dependency-path: ceph/src/script/requirements.redmine-upkeep.txt
+
+      - name: Install dependencies
+        run: pip install -r ceph/src/script/requirements.redmine-upkeep.txt
+
+      - name: Link tracker tickets to the pull request
+        run: >
+             python3 ceph/src/script/redmine-upkeep.py
+             --github-action
+             --git-dir=./ceph/
+             --sync-pull-request=${{ github.event.pull_request.number }}
         env:
           REDMINE_API_KEY: ${{ secrets.REDMINE_API_KEY_BACKPORT_BOT }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -3,6 +3,7 @@
 
 #include <cstdarg>
 #include <cstring>
+#include <limits>
 #include <boost/container/small_vector.hpp>
 #include "common/ceph_context.h"
 #include "common/ceph_releases.h"
@@ -27,6 +28,9 @@ using std::string;
 
 static constexpr int dout_subsys = ceph_subsys_objclass;
 
+using interruptor =
+  ::crimson::interruptible::interruptor<crimson::osd::IOInterruptCondition>;
+
 static inline int execute_osd_op(cls_method_context_t hctx, OSDOp& op)
 {
   // we can expect the memory under `ret` will be still fine after
@@ -41,6 +45,11 @@ static inline int execute_osd_op(cls_method_context_t hctx, OSDOp& op)
       ret = -err.value();
       return seastar::now();
     })).get(); // we're blocking here which requires `seastar::thread`.
+  // get() does not yield when the result is already there. A method
+  // that loops over such calls would hold the reactor for as long as it
+  // runs, so give way here once the task quota is used up. As with
+  // get(), an interval change during the yield is thrown from here.
+  interruptor::maybe_yield();
   return ret;
 }
 
@@ -285,7 +294,24 @@ int cls_cxx_map_get_all_vals(cls_method_context_t hctx,
                              map<string, bufferlist>* vals,
                              bool *more)
 {
-  return 0;
+  // as in the classic OSD: no start key, no prefix, and no limit of our
+  // own. The OSD still applies its limits to the request, so 'more' can
+  // be set.
+  OSDOp op{CEPH_OSD_OP_OMAPGETVALS};
+  encode(std::string{}, op.indata);
+  encode(std::numeric_limits<uint64_t>::max(), op.indata);
+  encode(std::string{}, op.indata);
+  if (const auto ret = execute_osd_op(hctx, op); ret < 0) {
+    return ret;
+  }
+  try {
+    auto iter = op.outdata.cbegin();
+    decode(*vals, iter);
+    decode(*more, iter);
+  } catch (buffer::error&) {
+    return -EIO;
+  }
+  return vals->size();
 }
 
 int cls_cxx_map_get_keys(cls_method_context_t hctx,
@@ -477,7 +503,8 @@ int cls_current_subop_num(cls_method_context_t hctx)
 
 uint64_t cls_get_features(cls_method_context_t hctx)
 {
-  return 0;
+  auto* ox = reinterpret_cast<crimson::osd::OpsExecuter*>(hctx);
+  return ox->get_up_osd_features();
 }
 
 uint64_t cls_get_client_features(cls_method_context_t hctx)
@@ -499,14 +526,14 @@ uint64_t cls_get_pool_stripe_width(cls_method_context_t hctx)
 
 ceph_release_t cls_get_required_osd_release(cls_method_context_t hctx)
 {
-  // FIXME
-  return ceph_release_t::nautilus;
+  auto* ox = reinterpret_cast<crimson::osd::OpsExecuter*>(hctx);
+  return ox->get_require_osd_release();
 }
 
 ceph_release_t cls_get_min_compatible_client(cls_method_context_t hctx)
 {
-  // FIXME
-  return ceph_release_t::nautilus;
+  auto* ox = reinterpret_cast<crimson::osd::OpsExecuter*>(hctx);
+  return ox->get_require_min_compat_client();
 }
 
 const ConfigProxy& cls_get_config(cls_method_context_t hctx)
@@ -549,14 +576,21 @@ int cls_get_manifest_ref_count(cls_method_context_t hctx, string fp_oid)
 }
 
 uint64_t cls_get_osd_min_alloc_size(cls_method_context_t hctx) {
-  // FIXME
-  return 4096;
+  auto* ox = reinterpret_cast<crimson::osd::OpsExecuter*>(hctx);
+  // the first call on a PG may have to ask the store, possibly on
+  // another core. We are in a `seastar::thread`, so we can wait.
+  return interruptor::green_get(ox->get_store_min_alloc_size());
 }
 
 // although at first glance the implementation looks the same as in
 // the classical OSD, it's different b/c of how the dout macro expands.
 int cls_log(int level, const char *format, ...)
 {
+   // Do not format a message that dout() would drop. This is the same
+   // check that the crimson dout_impl does.
+   if (!crimson::common::local_conf()->subsys.should_gather(dout_subsys, level)) {
+     return 0;
+   }
    size_t size = 256;
    va_list ap;
    while (1) {

@@ -1,9 +1,11 @@
 
+# pylint: disable=too-many-lines
 import json
 from unittest.mock import Mock, call, patch
 
 from .. import mgr
 from ..controllers.rgw import Rgw, RgwBucket, RgwBucketUi, RgwDaemon, RgwTopic, RgwUser
+from ..exceptions import DashboardException
 from ..rest_client import RequestException
 from ..services.rgw_client import RgwClient, RgwMultisite
 from ..tests import ControllerTestCase, RgwStub
@@ -539,7 +541,9 @@ class RgwUserControllerTestCase(ControllerTestCase):
             {
                 "user_ratelimit": {
                     "max_read_ops": 100,
-                    "max_write_ops": 50
+                    "max_write_ops": 50,
+                    "max_list_ops": 30,
+                    "max_delete_ops": 20
                 }
             },
             ""   # empty error msg
@@ -548,6 +552,8 @@ class RgwUserControllerTestCase(ControllerTestCase):
         self._get('/test/api/rgw/user/testuser/ratelimit')
         self.assertStatus(200)
         self.assertInJsonBody('user_ratelimit')
+        self.assertEqual(self.json_body()['user_ratelimit']['max_list_ops'], 30)
+        self.assertEqual(self.json_body()['user_ratelimit']['max_delete_ops'], 20)
 
     @patch('dashboard.services.rgw_client.mgr.send_rgwadmin_command')
     @patch('dashboard.controllers.rgw.RgwRESTController.proxy')
@@ -913,6 +919,32 @@ class RgwBucketControllerTestCase(ControllerTestCase):
 
         self.assertStatus(200)
         mock_get_locking.assert_called_once_with('testuser', None, 'kenny:test-bucket')
+
+    @patch('dashboard.services.rgw_client.RgwClient.admin_instance')
+    def test_lifecycle_progress_uses_selected_daemon(self, mock_admin_instance):
+        progress = [{'bucket': ':b1:id1', 'status': 'COMPLETE', 'started': 'x'}]
+        mock_admin_instance.return_value.get_lifecycle_progress.return_value = progress
+
+        # pylint: disable=protected-access
+        result = RgwBucket()._get_lifecycle_progress('realm2.zone2.host.abc')
+
+        mock_admin_instance.assert_called_once_with(daemon_name='realm2.zone2.host.abc')
+        self.assertEqual(result, progress)
+
+    @patch('dashboard.services.rgw_client.RgwClient.admin_instance')
+    def test_lifecycle_progress_failure_returns_empty_list(self, mock_admin_instance):
+        mock_admin_instance.return_value.get_lifecycle_progress.side_effect = \
+            DashboardException(msg='boom', component='rgw')
+
+        # pylint: disable=protected-access
+        self.assertEqual(RgwBucket()._get_lifecycle_progress('d'), [])
+
+    @patch('dashboard.services.rgw_client.RgwClient.admin_instance')
+    def test_lifecycle_progress_non_list_returns_empty_list(self, mock_admin_instance):
+        mock_admin_instance.return_value.get_lifecycle_progress.return_value = None
+
+        # pylint: disable=protected-access
+        self.assertEqual(RgwBucket()._get_lifecycle_progress('d'), [])
 
 
 class RgwBucketUiControllerTestCase(ControllerTestCase):

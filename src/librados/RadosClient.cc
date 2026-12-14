@@ -265,6 +265,8 @@ int librados::RadosClient::connect()
   if (!objecter)
     goto out;
   objecter->set_balanced_budget();
+  // Clients must direct ops to the source of a pool migration
+  objecter->set_honor_pool_migration();
 
   monclient.set_messenger(messenger);
   mgrclient.set_messenger(messenger);
@@ -609,8 +611,13 @@ int librados::RadosClient::pool_list(std::list<std::pair<int64_t, string> >& v)
     return r;
 
   objecter->with_osdmap([&](const OSDMap& o) {
-      for (auto p : o.get_pools())
-	v.push_back(std::make_pair(p.first, o.get_pool_name(p.first)));
+      for (auto p : o.get_pools()) {
+        // Skip migration source pools — only show the leaf (latest target)
+        // pool in a migration cascade, consistent with "osd pool ls".
+        if (p.second.is_migration_src())
+          continue;
+ v.push_back(std::make_pair(p.first, o.get_pool_name(p.first)));
+      }
     });
   return 0;
 }
@@ -1142,7 +1149,7 @@ int librados::RadosClient::get_inconsistent_pgs(int64_t pool_id,
     return 0;
   }
   JSONParser parser;
-  if (!parser.parse(outbl.c_str(), outbl.length())) {
+  if (!parser.parse(outbl)) {
     return -EINVAL;
   }
   vector<string> v;
@@ -1152,7 +1159,7 @@ int librados::RadosClient::get_inconsistent_pgs(int64_t pool_id,
       return 0;
     auto s = pgstat_obj->get_data();
     JSONParser pg_stats;
-    if (!pg_stats.parse(s.c_str(), s.length())) {
+    if (!pg_stats.parse(s)) {
       return -EINVAL;
     }
     v = pg_stats.get_array_elements();
@@ -1161,7 +1168,7 @@ int librados::RadosClient::get_inconsistent_pgs(int64_t pool_id,
   }
   for (auto i : v) {
     JSONParser pg_json;
-    if (!pg_json.parse(i.c_str(), i.length())) {
+    if (!pg_json.parse(i)) {
       return -EINVAL;
     }
     string pgid;

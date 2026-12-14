@@ -11,6 +11,13 @@ tasks:
         run_monitoring_list:
         - collectl
         time: 60
+        # The write phase that precedes the reads stops, in each process,
+        # after max_objects writes or after 'time', whichever comes first:
+        # at most 2 x 2500 x 4 MiB, about 20 GiB of data. Fast nodes
+        # otherwise fill the OSDs during the write phase, and the writes
+        # paused on the full pool never complete. The read phase is not
+        # capped: it reads back the objects the write phase wrote.
+        max_objects: 2500
         write_only: false
     cluster:
       user: 'ubuntu'

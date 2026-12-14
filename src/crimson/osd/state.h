@@ -69,8 +69,16 @@ public:
     return state == State::ACTIVE;
   }
   seastar::future<> when_active() const {
-    return is_active() ? seastar::now()
-                       : wait_for_active.get_shared_future();
+    if (is_active()) {
+      return seastar::now();
+    }
+    if (is_stopping()) {
+      // never active again: as the waiters failed by _set_stopping()
+      // (wait_for_active is a fresh promise by now, never resolved)
+      return seastar::make_exception_future<>(
+        crimson::common::system_shutdown_exception{});
+    }
+    return wait_for_active.get_shared_future();
   };
   bool is_prestop() const {
     ceph_assert(seastar::this_shard_id() == PRIMARY_CORE);

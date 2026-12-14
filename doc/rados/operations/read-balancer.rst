@@ -4,6 +4,10 @@
 Operating the Read (Primary) Balancer
 =======================================
 
+.. meta::
+   :description: Balance the primary PGs of replicated pools across OSDs with the read balancer, online through the balancer module or offline with osdmaptool, and remove pg-upmap-primary mappings.
+   :ceph-page-type: procedure
+
 You might be wondering: How can I improve performance in my Ceph cluster?
 One important data point you can check is the ``read_balance_score`` on each
 of your replicated pools.

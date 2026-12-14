@@ -2,7 +2,7 @@ from typing import TYPE_CHECKING
 import json
 from typing import List, Optional, Dict, Any, Tuple
 from ceph.deployment.service_spec import ServiceSpec
-from orchestrator import OrchestratorError
+from orchestrator import DaemonDescription, OrchestratorError
 from .service_registry import register_cephadm_service
 from .cephadmservice import CephService, CephadmDaemonDeploySpec, DaemonDeployContext
 
@@ -33,15 +33,31 @@ class CephadmAgent(CephService):
         ``get_dependencies()``, which is the public entry point and computes the
         complete dependency set.
         """
-        agent = mgr.http_server.agent
         container_image = cls._get_ceph_volume_image(mgr)
+
+        agent_options = [
+            'device_enhanced_scan',
+            'agent_metadata_compresion_enabled',
+            'agent_starting_port',
+            'agent_refresh_rate',
+            'agent_avg_concurrency',
+            'agent_initial_startup_delay_max',
+            'agent_jitter_seconds',
+        ]
+        # Dependencies must reflect user configuration, not auto-computed
+        # values derived from the current host count. Otherwise routine host
+        # additions/removals invalidate every agent's deps and trigger a
+        # cluster-wide config push.
+        agent_static_cfg_opts = [f"{opt}: {mgr.get_module_option(opt)}" for opt in agent_options]
+
         return sorted(
             [
                 str(mgr.get_mgr_ip()),
-                str(agent.server_port),
+                str(mgr.http_server.agent.server_port),
                 mgr.cert_mgr.get_root_ca(),
                 str(mgr.get_module_option("device_enhanced_scan")),
                 container_image,
+                *agent_static_cfg_opts,
             ]
         )
 
@@ -83,13 +99,25 @@ class CephadmAgent(CephService):
         container_image = self._get_ceph_volume_image(self.mgr)
         cfg = {'target_ip': self.mgr.get_mgr_ip(),
                'target_port': agent.server_port,
-               'refresh_period': self.mgr.agent_refresh_rate,
                'listener_port': self.mgr.agent_starting_port,
                'host': daemon_spec.host,
                'container_image': container_image,
-               'device_enhanced_scan': str(self.mgr.device_enhanced_scan)}
+               'device_enhanced_scan': str(self.mgr.device_enhanced_scan),
+               'metadata_compresion_enabled': self.mgr.agent_metadata_compresion_enabled,
+               'refresh_period': agent.compute_agents_refrsh_rate(),
+               'initial_startup_delay_max': agent.get_initial_delay(),
+               'jitter_seconds': agent.get_jitter(),
+               'report_timeout': agent.get_report_timeout()}
 
         tls_creds = self.get_certificates(daemon_spec)
+        if not tls_creds.cert or not tls_creds.key:
+            # An agent without listener credentials keeps reporting but
+            # can't be reached by the mgr, so don't deploy one.
+            raise OrchestratorError(
+                f'Cannot generate the agent config for host {daemon_spec.host}: '
+                'no TLS certificate/key for the agent listener. Check that the '
+                'agent spec uses ssl: true and certificate_source: cephadm-signed '
+                "('ceph orch ls agent --export')")
         config = {
             'agent.json': json.dumps(cfg),
             'keyring': daemon_spec.keyring,
@@ -100,3 +128,12 @@ class CephadmAgent(CephService):
 
         return config, self.get_dependencies(
             self.mgr, spec, daemon_spec.daemon_type)
+
+    def post_remove(self, daemon: DaemonDescription, is_failed_deploy: bool) -> None:
+        super().post_remove(daemon, is_failed_deploy=is_failed_deploy)
+        # Drop the agent's keyring, counter and listener port. Otherwise a
+        # report still in flight from the removed agent is accepted, and a
+        # later agent on this host starts with the old counter and port: the
+        # mgr then sees every report as out of date and keeps messaging it.
+        assert daemon.hostname is not None
+        self.mgr.agent_cache.rm_agent(daemon.hostname)

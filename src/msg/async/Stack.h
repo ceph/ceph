@@ -233,6 +233,7 @@ enum {
 
   l_msgr_connection_ready_timeouts,
   l_msgr_connection_idle_timeouts,
+  l_msgr_connection_stall_timeouts,
 
   l_msgr_labeled_last,
 };
@@ -243,7 +244,9 @@ class Worker {
   bool init = false;
 
  public:
-  bool done = false;
+  // set by NetworkStack::stop(), polled by the worker loop; relaxed is
+  // enough: it guards no other data, and stop() joins the worker
+  std::atomic<bool> done = false;
 
   CephContext *cct;
   PerfCounters *perf_logger;
@@ -301,6 +304,10 @@ class Worker {
         l_msgr_connection_idle_timeouts, "msgr_connection_idle_timeouts",
         "Number of connections closed due to idleness", NULL,
         PerfCountersBuilder::PRIO_USEFUL);
+    plb_labeled.add_u64_counter(
+        l_msgr_connection_stall_timeouts, "msgr_connection_stall_timeouts",
+        "Number of connections reset because no message was acknowledged",
+        NULL, PerfCountersBuilder::PRIO_USEFUL);
 
     perf_labeled_logger = plb_labeled.create_perf_counters();
     cct->get_perfcounters_collection()->add(perf_labeled_logger);
@@ -349,7 +356,7 @@ class Worker {
     init = false;
     init_cond.notify_all();
     init_lock.unlock();
-    done = false;
+    done.store(false, std::memory_order_relaxed);
   }
 };
 

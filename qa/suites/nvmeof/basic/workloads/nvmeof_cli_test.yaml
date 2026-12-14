@@ -1,3 +1,10 @@
+overrides:
+  ceph:
+    log-ignorelist:
+      # gateways go down one at a time during ceph orch redeploy
+      - NVMEOF_GATEWAY_DOWN
+      - unavailable state
+
 tasks:
 - nvmeof:
     installer: host.a
@@ -26,11 +33,9 @@ tasks:
       - cat /tmp/nvmeof-cnc.yaml
       - ceph orch ls
       - ceph orch apply -i /tmp/nvmeof-cnc.yaml
-      - ceph orch redeploy nvmeof.mypool.mygroup0
 
-- cephadm.wait_for_service:
+- nvmeof.redeploy_and_wait:
     service: nvmeof.mypool.mygroup0
-    refresh: True
 
 - workunit:
     no_coverage_and_limits: true
@@ -45,7 +50,7 @@ tasks:
 
 - workunit:
     no_coverage_and_limits: true
-    timeout: 30m
+    timeout: 60m
     clients:
       client.0:
         - nvmeof/fio_test.sh --rbd_iostat
@@ -53,6 +58,7 @@ tasks:
         - nvmeof/basic_tests.sh
         - nvmeof/add_delete_test.sh
         - nvmeof/cross_namespace_copy_test.sh
+        - nvmeof/controller_get_io_statistics_test.sh
     env:
       NVMEOF_POOL: mypool
       RBD_POOL: mypool
