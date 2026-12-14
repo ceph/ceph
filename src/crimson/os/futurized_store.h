@@ -323,6 +323,16 @@ public:
 
   virtual seastar::future<std::string> get_default_device_class() = 0;
 
+  /// The OSD metadata that describes the devices the store runs on
+  /// (devices, device_ids, device_paths), as get_device_metadata() in
+  /// common/blkdev.h gives it. The OSD sends it with MOSDBoot; the mgr
+  /// maps daemons to devices with it. Empty for a store that does not
+  /// know its devices.
+  virtual seastar::future<std::map<std::string, std::string>>
+  get_device_metadata() {
+    return seastar::make_ready_future<std::map<std::string, std::string>>();
+  }
+
   virtual seastar::future<std::string> get_data_backend_type_name() {
     return seastar::make_ready_future<std::string>();
   }
