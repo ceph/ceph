@@ -192,3 +192,23 @@ teuthology:
       if crimson.has_frag("rados/basic/tasks/scrub_test.yaml") then
         crimson.drop("scrub_test needs the objectstore FUSE mount")
       end
+    - |
+      -- divergent_priors delays recovery with the 'set_recovery_delay'
+      -- admin socket command and osd_recovery_delay_start, which crimson
+      -- does not have
+      if crimson.has_frag("rados/singleton/all/divergent_priors.yaml") then
+        crimson.drop("divergent_priors needs set_recovery_delay")
+      end
+    - |
+      -- the monitor creates a crimson pool with pg autoscale off and
+      -- refuses any other mode at create time (OSDMonitor::prepare_new_pool(),
+      -- check_pool_params())
+      for _, frag in ipairs({
+          "rados/singleton/all/pg-autoscaler-exceed-mon-max-pg-create.yaml",
+          "rados/singleton/all/pg-autoscaler-exceed-mon-max-pg-size.yaml",
+          "rados/singleton/all/test-noautoscale-flag.yaml",
+        }) do
+        if crimson.has_frag(frag) then
+          crimson.drop("pool create with autoscale on in " .. frag)
+        end
+      end
