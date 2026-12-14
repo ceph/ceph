@@ -35,6 +35,12 @@ overrides:
         err to stderr: true
         log flush on exit: true
         log to file: false
+  # no copy-from on crimson: ceph_test_rados aborts on its -EOPNOTSUPP.
+  # --include-unsupported-yet does not undo this; remove it to try copy_from.
+  # See: https://tracker.ceph.com/issues/72512
+  rados:
+    op_weights:
+      copy_from: 0
 # Some of the classic suites' facets exercise features crimson does not
 # have. Such a facet names the feature in its teuthology.requires list, and
 # the lists below drop the crimson variant of its jobs. This fragment is
@@ -72,3 +78,6 @@ teuthology:
     - recovery-delay
     # pg_autoscale_mode other than off at pool create: refused for crimson
     - pg-autoscale-at-create
+    # the copy-from op ('rados cppool' sends it)
+    # See: https://tracker.ceph.com/issues/72512
+    - copy-from
