@@ -1506,7 +1506,9 @@ class MgrModule(ceph_module.BaseMgrModule, MgrModuleLoggingMixin):
         :param notify_id:  string (may be empty) that optionally specifies
                             which entity is being notified about.  With
                             "command" notifications this is set to the tag
-                            ``from send_command``.
+                            ``from send_command``.  With "clog"
+                            notifications it is not a string but the log
+                            entry itself, as a dict.
         """
         pass
 
