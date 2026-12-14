@@ -7,6 +7,7 @@ tasks:
         ceph orch ps
         ceph orch device ls
         DEVID=$(ceph device ls | grep osd.1 | awk '{print $1}')
+        [ -n "$DEVID" ] || { echo "osd.1 has no device in ceph device ls"; exit 1; }
         HOST=$(ceph orch device ls | grep "$DEVID" | awk '{print $1}')
         DEV=$(ceph orch device ls | grep "$DEVID" | awk '{print $2}')
         echo "host $HOST, dev $DEV, devid $DEVID"
