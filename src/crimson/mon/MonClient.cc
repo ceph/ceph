@@ -983,16 +983,27 @@ static entity_addr_t choose_client_addr(
 
 std::vector<unsigned> Client::get_random_mons(unsigned n) const
 {
-  uint16_t min_priority = std::numeric_limits<uint16_t>::max();
-  for (const auto& m : monmap.mon_info) {
-    if (m.second.priority < min_priority) {
-      min_priority = m.second.priority;
+  // Only the monitors we can connect to: for a bare IP in mon_host the
+  // monmap also has a v1-only "-legacy" entry, which must not take one of
+  // the n places.
+  std::vector<std::pair<unsigned, uint16_t>> usable; // rank, priority
+  for (const auto& [name, info] : monmap.mon_info) {
+    if (choose_client_addr(msgr.get_myaddrs(), info.public_addrs) !=
+        entity_addr_t{}) {
+      usable.emplace_back(monmap.get_rank(name), info.priority);
     }
   }
+  if (usable.empty()) {
+    logger().warn("{}: no monitor in the monmap has a msgr2 address", __func__);
+  }
+  uint16_t min_priority = std::numeric_limits<uint16_t>::max();
+  for (const auto& [rank, priority] : usable) {
+    min_priority = std::min(min_priority, priority);
+  }
   vector<unsigned> ranks;
-  for (auto [name, info] : monmap.mon_info) {
-    if (info.priority == min_priority) {
-      ranks.push_back(monmap.get_rank(name));
+  for (const auto& [rank, priority] : usable) {
+    if (priority == min_priority) {
+      ranks.push_back(rank);
     }
   }
   std::random_device rd;
