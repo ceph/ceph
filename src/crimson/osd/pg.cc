@@ -1531,18 +1531,37 @@ PG::handle_rep_op_fut PG::handle_rep_op(Ref<MOSDRepOp> req)
   const eversion_t last_log_version =
     log_entries.empty() ? eversion_t{} : log_entries.rbegin()->version;
 
-  co_await update_snap_map(
-    log_entries,
-    txn);
+  // A non-empty txn means the primary considers us at/before last_backfill
+  // and not async-missing this object (see should_send_op()). Otherwise we
+  // only get the log entries; the object (and its snap mappings) arrive
+  // later via push. Must be computed before update_snap_map() appends to txn.
+  const bool transaction_applied = !txn.empty();
+
+  // flag set to true during async recovery
+  bool async = false;
+  if (is_missing_object(req->poid)) {
+    async = true;
+    DEBUGDPP("{} is missing locally, async recovery target", *this, req->poid);
+    for (const auto &e : log_entries) {
+      DEBUGDPP("add_next_event entry {} is_delete {}", *this, e, e.is_delete());
+      add_local_next_event(e);
+    }
+  }
+
+  if (transaction_applied) {
+    co_await update_snap_map(
+      log_entries,
+      txn);
+  }
 
   log_operation(std::move(log_entries),
-                std::nullopt,
+                req->updated_hit_set_history,
                 req->pg_trim_to,
                 req->version,
                 req->pg_committed_to,
-                !txn.empty(),
+                transaction_applied,
                 txn,
-                false);
+                async);
   DEBUGDPP("{} do_transaction", *this, *req);
 
   // Notify the scrubber that this transaction is in-flight before
@@ -1635,8 +1654,8 @@ void PG::log_operation(
                            roll_forward_to,
                            pg_committed_to,
                            txn,
-                           !txn.empty(),
-                           false);
+                           transaction_applied,
+                           async);
 }
 
 void PG::clear_repop_obc(
@@ -1980,7 +1999,10 @@ bool PG::is_degraded_or_backfilling_object(const hobject_t& soid) const {
     // This will not block the op and the object is async recovered later.
     if (peer_missing_entry != peering_state.get_peer_missing().end() &&
 	peer_missing_entry->second.get_items().count(soid)) {
-	return true;
+      if (peering_state.is_async_recovery_target(peer)) {
+	continue;
+      }
+      return true;
     }
     // Object is degraded if after last_backfill AND
     // we are backfilling it
