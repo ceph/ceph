@@ -94,6 +94,10 @@ void MirrorWatcher::handle_notify(uint64_t notify_id, uint64_t handle,
   JSONFormatter f;
   f.open_object_section("info");
   encode_json("addr", m_fs_mirror->get_instance_addr(), &f);
+  // the mirroring module assigns directories mapped to a per-share peer only
+  // to daemons advertising this: they route each directory to the peer named
+  // in its version 2 acquire message
+  encode_json("features", std::vector<std::string>{"per_share"}, &f);
   f.close_section();
 
   bufferlist outbl;
