@@ -675,7 +675,9 @@ For example:
   Compatibility`_. Note that eventName values do not start with the `s3:`
   prefix.
 - userIdentity.principalId: The user that triggered the change.
-- requestParameters.sourceIPAddress: not supported
+- requestParameters.sourceIPAddress: The IP address the request came from, as
+  determined by ``rgw_remote_addr_param``. Empty for events not triggered by a
+  client request (e.g. lifecycle).
 - responseElements.x-amz-request-id: The request ID of the original change.
 - responseElements.x_amz_id_2: The RGW on which the change was made.
 - s3.configurationId: The notification ID that created the event.
