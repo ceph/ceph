@@ -38,6 +38,15 @@ overrides:
         err to stderr: true
         log flush on exit: true
         log to file: false
+  # crimson does not implement copy-from: an OSD drops the op without a
+  # reply today, so the client waits for ever
+  # (https://tracker.ceph.com/issues/72512). Leave it out of
+  # ceph_test_rados' ops, as the crimson-rados workloads do. rados.py
+  # merges this into each rados task and skips an op of weight 0; a task
+  # without op_weights keeps its default ops.
+  rados:
+    op_weights:
+      copy_from: 0
 # Some of the classic suites' facets can't work with crimson OSDs. The
 # postmerge checks below drop the crimson variant of such jobs. This
 # fragment is merged only into the crimson leg of the osd_type facet, so a
@@ -211,4 +220,16 @@ teuthology:
         if crimson.has_frag(frag) then
           crimson.drop("pool create with autoscale on in " .. frag)
         end
+      end
+    - |
+      -- radostool: test_rados_tool.sh creates an EC pool with a 2K
+      -- stripe_unit, which a crimson EC pool (always optimized) refuses,
+      -- and copies a pool with 'rados cppool', which needs copy-from.
+      -- rbd-vs-unmanaged-snaps: rbd_snaps_ops.sh runs 'rados cppool' too.
+      -- See overrides.rados above for copy-from.
+      if crimson.has_frag("rados/singleton/all/radostool.yaml") then
+        crimson.drop("radostool needs a 2K EC stripe_unit and copy-from")
+      end
+      if crimson.has_frag("rbd/singleton/all/rbd-vs-unmanaged-snaps.yaml") then
+        crimson.drop("rbd-vs-unmanaged-snaps needs copy-from for rados cppool")
       end
