@@ -1640,6 +1640,86 @@ TEST_P(log_manager_fastinfo_test_t, rewrite_key_held_twice_in_node)
   });
 }
 
+// A log entry larger than a node goes to a run of chunk nodes, and the
+// _fastinfo of the same write is appended to the node of the last chunk. A
+// later write with more keys than the log entry and _fastinfo (a trim adds
+// dup entries) must still find that _fastinfo and remove it.
+TEST_P(log_manager_fastinfo_test_t, fastinfo_after_multi_block_entry)
+{
+  run_async([this] {
+    auto root = init_root();
+    write_one(root, LOG_VAL);
+    {
+      auto t = create_mutate_transaction();
+      auto node = read_node(*t, root.addr);
+      // two chunks, the second one small, so the _fastinfo fits after it
+      write(*t, root, node->get_max_val_length(log_key(0).size()) + 100);
+      submit_transaction(std::move(t));
+    }
+    {
+      auto t = create_read_transaction();
+      auto node = read_node(*t, root.addr);
+      ASSERT_TRUE(node->has_multi_block_kv());
+      ASSERT_TRUE(node->can_ow());
+    }
+    std::map<std::string, bufferlist> kvs;
+    kvs[log_key(++head)] = rand_buffer(LOG_VAL);
+    kvs[log_manager::get_ow_key()] = rand_buffer(FASTINFO_VAL);
+    kvs["dup_" + log_key(1)] = rand_buffer(60);
+    auto t = create_mutate_transaction();
+    with_trans_intr(*t, [&](auto &t) {
+      return get_lm().omap_set_keys(root, t, kvs);
+    }).unsafe_get();
+    submit_transaction(std::move(t));
+    check_live_fastinfo_count(root);
+    replay_log();
+    check_live_fastinfo_count(root);
+  });
+}
+
+// A removal that is not a range goes key by key; a log entry larger than a
+// node is unlinked chunk by chunk, also when newer entries follow its last
+// chunk in the same node.
+TEST_P(log_manager_fastinfo_test_t, rm_multi_block_entry_before_newer_entries)
+{
+  run_async([this] {
+    auto root = init_root();
+    write_one(root, LOG_VAL);
+    const auto large = head + 1;
+    {
+      auto t = create_mutate_transaction();
+      auto node = read_node(*t, root.addr);
+      write(*t, root, node->get_max_val_length(log_key(0).size()) + 100);
+      submit_transaction(std::move(t));
+    }
+    // goes over the _fastinfo after the last chunk
+    write_one(root, LOG_VAL);
+    const auto newer = head;
+    {
+      auto t = create_read_transaction();
+      ASSERT_TRUE(read_node(*t, root.addr)->has_multi_block_kv());
+    }
+    // with a key that does not exist, the set is not a range
+    const std::set<std::string> keys = {log_key(large), log_key(large + 10)};
+    auto t = create_mutate_transaction();
+    with_trans_intr(*t, [&](auto &t) {
+      return get_lm().omap_rm_keys(root, t, keys);
+    }).unsafe_get();
+    submit_transaction(std::move(t));
+    replay_log();
+    auto rt = create_read_transaction();
+    auto get = [&](uint64_t v) {
+      return with_trans_intr(*rt, [&](auto &t) {
+        return get_lm().omap_get_value(root, t, log_key(v));
+      }).unsafe_get();
+    };
+    EXPECT_TRUE(get(1).has_value());
+    EXPECT_FALSE(get(large).has_value());
+    EXPECT_TRUE(get(newer).has_value());
+    check_live_fastinfo_count(root);
+  });
+}
+
 // On crimson, PGLog::merge_log rewrites the whole pg log: it removes all log
 // keys and writes the log entries again in the same transaction. The removed
 // copies stay in their nodes, so a node can start with removed log keys that
