@@ -1,4 +1,5 @@
 usr/lib/ceph/libceph-common.so.*
 usr/lib/librados.so.*
 usr/lib/librados-tso.so.*
+usr/lib/librados-percolator.so.*
 usr/lib/librados_tp.so.*

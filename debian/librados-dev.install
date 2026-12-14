@@ -1,8 +1,10 @@
 usr/bin/librados-config
 usr/include/rados/librados.h
 usr/include/rados/librados_tso.h
+usr/include/rados/librados_percolator.h
 usr/include/rados/rados_types.h
 usr/lib/librados.so
 usr/lib/librados-tso.so
+usr/lib/librados-percolator.so
 usr/lib/librados_tp.so
 usr/share/man/man8/librados-config.8

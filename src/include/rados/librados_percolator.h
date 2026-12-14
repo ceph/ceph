@@ -1,0 +1,188 @@
+// -*- mode:C; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab
+
+/*
+ * Ceph - scalable distributed file system
+ *
+ * This is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License version 2.1, as published by the Free Software
+ * Foundation.  See file COPYING.
+ */
+
+#ifndef CEPH_LIBRADOS_PERCOLATOR_H
+#define CEPH_LIBRADOS_PERCOLATOR_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "rados/librados.h"
+#include "rados/librados_tso.h"
+
+#ifndef CEPH_RADOS_PERCOLATOR_API
+#if defined(__GNUC__) && __GNUC__ >= 4
+#define CEPH_RADOS_PERCOLATOR_API __attribute__((visibility("default")))
+#else
+#define CEPH_RADOS_PERCOLATOR_API
+#endif
+#endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef void *rados_percolator_client_t;
+typedef void *rados_percolator_txn_t;
+
+#define RADOS_PERCOLATOR_ASSERT_NONE       0
+#define RADOS_PERCOLATOR_ASSERT_NOT_EXISTS 1
+#define RADOS_PERCOLATOR_ASSERT_EXISTS     2
+
+#define RADOS_PERCOLATOR_OUTCOME_COMMITTED 0
+#define RADOS_PERCOLATOR_OUTCOME_ABORTED   1
+#define RADOS_PERCOLATOR_OUTCOME_UNKNOWN   2
+
+typedef struct rados_percolator_client_options {
+  uint32_t struct_size;               /* 0 or sizeof(rados_percolator_client_options_t) */
+  const char *tso_domain;             /* NULL defaults to "default" */
+  uint8_t tso_transport;              /* RADOS_TSO_TRANSPORT_UDP or _TCP */
+  uint64_t tso_failover_timeout_ms;   /* 0 defaults to 30000 */
+  uint64_t tso_rpc_timeout_ms;        /* 0 defaults to 100 */
+  uint64_t default_ttl_ms;            /* 0 defaults to 3000 */
+  uint32_t max_lock_resolve_attempts; /* 0 defaults to 400 */
+  uint32_t max_commit_ts_batch;       /* 0 defaults to 16 */
+  uint8_t disable_async_commit;       /* 0 => enabled (default), 1 => disabled */
+  uint8_t disable_one_pc;             /* 0 => enabled (default), 1 => disabled */
+} rados_percolator_client_options_t;
+
+typedef struct rados_percolator_txn_options {
+  uint32_t struct_size;               /* 0 or sizeof(rados_percolator_txn_options_t) */
+  uint8_t disable_async_commit;       /* 0 => inherit client default, 1 => force 2PC */
+  uint8_t disable_one_pc;             /* 0 => inherit client default, 1 => disable 1PC */
+  uint8_t read_only;                  /* 1 => read-only snapshot using alloc_read_ts() */
+  uint64_t ttl_ms;                    /* 0 => client default */
+  uint64_t explicit_start_ts;         /* 0 => allocate from librados-tso */
+} rados_percolator_txn_options_t;
+
+typedef struct rados_percolator_txn_stats {
+  uint32_t struct_size;               /* populated by rados_percolator_txn_get_stats() */
+  uint64_t start_ts;
+  uint64_t commit_ts;
+  uint8_t used_one_pc;
+  uint8_t used_async_commit;
+  uint8_t fell_back_2pc;
+  uint8_t read_only;
+  uint8_t outcome;                    /* RADOS_PERCOLATOR_OUTCOME_* */
+  uint32_t locks_resolved;
+} rados_percolator_txn_stats_t;
+
+CEPH_RADOS_PERCOLATOR_API void rados_percolator_client_options_init(
+    rados_percolator_client_options_t *opts);
+
+CEPH_RADOS_PERCOLATOR_API void rados_percolator_txn_options_init(
+    rados_percolator_txn_options_t *opts);
+
+CEPH_RADOS_PERCOLATOR_API int rados_percolator_client_create(
+    rados_t cluster,
+    const rados_percolator_client_options_t *opts,
+    rados_percolator_client_t *out_client);
+
+CEPH_RADOS_PERCOLATOR_API void rados_percolator_client_destroy(
+    rados_percolator_client_t client);
+
+/*
+ * One-shot linearizable Snapshot Isolation read using alloc_read_ts().
+ * When *out_found == 1, caller must release *out_val with rados_percolator_free_buf().
+ */
+CEPH_RADOS_PERCOLATOR_API int rados_percolator_snapshot_get(
+    rados_percolator_client_t client,
+    const char *pool,
+    const char *oid,
+    const char *key,
+    char **out_val,
+    size_t *out_val_len,
+    int *out_found,
+    uint64_t *out_read_ts);
+
+CEPH_RADOS_PERCOLATOR_API int rados_percolator_gc(
+    rados_percolator_client_t client,
+    const char *pool,
+    const char *oid,
+    const char *key,
+    uint64_t safe_point,
+    uint32_t *out_removed_writes,
+    uint32_t *out_removed_data);
+
+CEPH_RADOS_PERCOLATOR_API int rados_percolator_sync_object_max_ts(
+    rados_percolator_client_t client,
+    const char *pool,
+    const char *oid);
+
+CEPH_RADOS_PERCOLATOR_API int rados_percolator_txn_begin(
+    rados_percolator_client_t client,
+    const rados_percolator_txn_options_t *opts,
+    rados_percolator_txn_t *out_txn);
+
+CEPH_RADOS_PERCOLATOR_API void rados_percolator_txn_destroy(
+    rados_percolator_txn_t txn);
+
+CEPH_RADOS_PERCOLATOR_API uint64_t rados_percolator_txn_start_ts(
+    rados_percolator_txn_t txn);
+
+/*
+ * Snapshot Isolation point read within a transaction (reads own buffered writes).
+ * When *out_found == 1, caller must release *out_val with rados_percolator_free_buf().
+ */
+CEPH_RADOS_PERCOLATOR_API int rados_percolator_txn_get(
+    rados_percolator_txn_t txn,
+    const char *pool,
+    const char *oid,
+    const char *key,
+    char **out_val,
+    size_t *out_val_len,
+    int *out_found);
+
+CEPH_RADOS_PERCOLATOR_API int rados_percolator_txn_put(
+    rados_percolator_txn_t txn,
+    const char *pool,
+    const char *oid,
+    const char *key,
+    const char *val,
+    size_t val_len,
+    uint8_t assert_mode);
+
+CEPH_RADOS_PERCOLATOR_API int rados_percolator_txn_del(
+    rados_percolator_txn_t txn,
+    const char *pool,
+    const char *oid,
+    const char *key,
+    uint8_t assert_mode);
+
+CEPH_RADOS_PERCOLATOR_API int rados_percolator_txn_lock_key(
+    rados_percolator_txn_t txn,
+    const char *pool,
+    const char *oid,
+    const char *key);
+
+CEPH_RADOS_PERCOLATOR_API int rados_percolator_txn_commit(
+    rados_percolator_txn_t txn);
+
+CEPH_RADOS_PERCOLATOR_API void rados_percolator_txn_abort(
+    rados_percolator_txn_t txn);
+
+/*
+ * Retrieve transaction execution statistics. Callers should zero-initialize
+ * *out_stats and set out_stats->struct_size = sizeof(*out_stats) (0 is treated
+ * as the full current struct size).
+ */
+CEPH_RADOS_PERCOLATOR_API int rados_percolator_txn_get_stats(
+    rados_percolator_txn_t txn,
+    rados_percolator_txn_stats_t *out_stats);
+
+CEPH_RADOS_PERCOLATOR_API void rados_percolator_free_buf(char *buf);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* CEPH_LIBRADOS_PERCOLATOR_H */

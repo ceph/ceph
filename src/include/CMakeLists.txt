@@ -10,6 +10,8 @@ install(FILES
   rados/librados.hpp
   rados/librados_tso.h
   rados/librados_tso.hpp
+  rados/librados_percolator.h
+  rados/librados_percolator.hpp
   buffer.h
   buffer_fwd.h
   inline_memory.h
