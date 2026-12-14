@@ -1222,8 +1222,12 @@ TransactionManager::alloc_and_copy_data_extents(
   extent_len_t off = 0;
   for (auto &extent : extents) {
     auto &ext = *extent;
-    assert(off + ext.get_length() <= length);
+    // iter.copy() below writes ext_len bytes into the extent's buffer and
+    // reads them out of bl; if the allocated extents total more than length
+    // the copy runs off the end of one or both, so keep this live.
+    ceph_assert_always(off + ext.get_length() <= length);
     auto ext_len = ext.get_length();
+    ceph_assert_always(iter.get_remaining() >= ext_len);
     iter.copy(ext_len, ext.get_mutable_bptr().c_str());
     off += ext_len;
   }

@@ -90,7 +90,7 @@ SegmentedOolWriter::do_write(
   std::size_t extent_idx)
 {
   LOG_PREFIX(SegmentedOolWriter::do_write);
-  assert(extent_idx < extents.size());
+  ceph_assert_always(extent_idx < extents.size());
   if (!record_submitter.is_available()) {
     DEBUGT("{} extents={} wait ...",
            t, segment_allocator.get_name(),
@@ -582,7 +582,14 @@ ExtentPlacementManager::dispatch_delayed_extents(Transaction &t)
         extent->get_user_hint(),
         get_extent_category(extent->get_type()),
         extent->get_rewrite_generation());
-      assert(writer_ptr != nullptr);
+      // alloc_map is a small_vector indexed by writer id, and operator[] is
+      // unchecked: a stale or out-of-range id writes past the end of an
+      // inline buffer and corrupts whatever follows it, which surfaces much
+      // later as an unrelated bad pointer. The id is assigned as the writer's
+      // index in writer_refs (see set_writer_id() in open_for_write()), so
+      // this should always hold -- check it where being wrong is cheap.
+      ceph_assert_always(writer_ptr != nullptr);
+      ceph_assert_always(writer_ptr->get_writer_id() < res.alloc_map.size());
       res.alloc_map[writer_ptr->get_writer_id()].extents.emplace_back(extent);
     }
   });
@@ -635,11 +642,14 @@ ExtentPlacementManager::write_preallocated_ool_extents(
         extent->get_user_hint(),
         get_extent_category(extent->get_type()),
         extent->get_rewrite_generation());
+    // see dispatch_delayed_extents(): unchecked small_vector indexing
+    ceph_assert_always(writer_ptr != nullptr);
+    ceph_assert_always(writer_ptr->get_writer_id() < alloc_map.size());
     alloc_map[writer_ptr->get_writer_id()].extents.emplace_back(extent);
   }
   for (auto& p : alloc_map) {
     if (!p.extents.empty()) {
-      assert(p.writer->get_type() == backend_type_t::RANDOM_BLOCK);
+      ceph_assert_always(p.writer->get_type() == backend_type_t::RANDOM_BLOCK);
       co_await p.writer->alloc_write_ool_extents(t, p.extents);
     }
   }
@@ -883,14 +893,14 @@ ExtentPlacementManager::BackgroundProcess::reserve_projected_usage(
       // release_projected_usage() is also a no-op once halted, so the
       // caller's deferred release stays balanced against our not reserving.
       DEBUG("halted while blocked, usage={}", usage);
-      assert(stats.io_blocking_num == 1);
+      ceph_assert_always(stats.io_blocking_num == 1);
       --stats.io_blocking_num;
       co_return;
     }
     auto res = try_reserve_io(usage);
     if (res.is_successful()) {
       DEBUG("unblocked");
-      assert(stats.io_blocking_num == 1);
+      ceph_assert_always(stats.io_blocking_num == 1);
       --stats.io_blocking_num;
       auto end_time = seastar::lowres_system_clock::now();
       auto duration = end_time - begin_time;

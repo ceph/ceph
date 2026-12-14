@@ -588,11 +588,11 @@ public:
       if (gen == INLINE_GENERATION) {
         addr = make_record_relative_paddr(0);
       } else {
-        assert(category == data_category_t::METADATA);
+        ceph_assert_always(category == data_category_t::METADATA);
         addr = get_writer(opt.hint, category, gen)->alloc_paddr(length);
       }
     }
-    assert(!(category == data_category_t::DATA));
+    ceph_assert_always(category != data_category_t::DATA);
 
     if (addr.is_null()) {
       return std::nullopt;
@@ -619,14 +619,16 @@ public:
            opt.hint == placement_hint_t::COLD);
 
     data_category_t category = get_extent_category(type);
-    assert(category == data_category_t::DATA);
+    // Routing an extent to the wrong writer is a buffer-ownership bug, not
+    // just a placement one, so these stay live under -DNDEBUG.
+    ceph_assert_always(category == data_category_t::DATA);
 
     // adjust_generation() is the single source of truth for placement and
     // carries its own fast path; get_writer() is two array lookups, so
     // there is nothing left worth memoizing per transaction here.
     rewrite_gen_t gen = adjust_generation(
       category, type, opt.hint, opt.gen, opt.write_policy, opt.is_tracked);
-    assert(gen != INLINE_GENERATION);
+    ceph_assert_always(gen != INLINE_GENERATION);
     ExtentOolWriter* writer = get_writer(opt.hint, category, gen);
 
     // XXX: bp might be extended to point to different memory (e.g. PMem)
@@ -891,10 +893,10 @@ private:
         if (get_main_backend_type() == backend_type_t::SEGMENTED) {
           return INLINE_GENERATION;
         }
-        assert(get_main_backend_type() == backend_type_t::RANDOM_BLOCK);
+        ceph_assert_always(get_main_backend_type() == backend_type_t::RANDOM_BLOCK);
         return OOL_GENERATION;
       }
-      assert(category == data_category_t::DATA);
+      ceph_assert_always(category == data_category_t::DATA);
       if (!background_process.has_cold_tier() ||
           policy != write_policy_t::WRITE_THROUGH) {
         return OOL_GENERATION;

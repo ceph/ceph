@@ -46,8 +46,12 @@ void intrusive_ptr_release(CachedExtent *);
 // Note: BufferSpace::to_full_ptr() also creates extent ptr.
 
 inline ceph::bufferptr create_extent_ptr_uninit(extent_len_t len) {
-  assert(is_aligned(len, CEPH_PAGE_SIZE));
-  assert(len > 0);
+  // ceph_assert_always, not assert: the teuthology builds that exercise this
+  // are RelWithDebInfo with -DNDEBUG, so a plain assert() is compiled out and
+  // a violation here becomes a silently misaligned or zero-length extent
+  // buffer instead of a diagnosable abort.
+  ceph_assert_always(is_aligned(len, CEPH_PAGE_SIZE));
+  ceph_assert_always(len > 0);
   return ceph::bufferptr(alloc_dma_or_page_aligned(len));
 }
 
@@ -77,7 +81,7 @@ inline ceph::bufferptr create_extent_ptr_zero(extent_len_t len) {
  * invalidates the raw's cached crc and memsets nothing.
  */
 inline void invalidate_bptr_crc(ceph::bufferptr &bp) {
-  assert(bp.length() > 0);
+  ceph_assert_always(bp.length() > 0);
   bp.zero(0, 0, true /* crc_reset */);
 }
 
@@ -1237,12 +1241,12 @@ protected:
 
   /// rewrite() around installing the data
   void rewrite_init(CachedExtent &e) {
-    assert(is_initial_pending());
-    assert(e.is_valid());
+    ceph_assert_always(is_initial_pending());
+    ceph_assert_always(e.is_valid());
     if (e.is_stable()) {
       set_prior_instance(&e);
     } else {
-      assert(e.has_mutation());
+      ceph_assert_always(e.has_mutation());
       set_prior_instance(e.prior_instance);
     }
   }
@@ -1311,6 +1315,20 @@ protected:
     }
     const int known_holders = prior ? 2 : 1;
     if (bp.raw_nref() > known_holders) {
+      // Copying installs a new buffer via set_bptr(), which calls
+      // on_set_bptr().  For a btree/omap/log node that re-points the layout
+      // pointers its accessors and any live iterator are built on, so taking
+      // this branch for a non-data extent corrupts whoever is mid-traversal.
+      //
+      // No non-data extent should get here: a fresh one comes from
+      // create_extent_ptr_zero() with nref == 1, and a mutation pending one
+      // shares its raw only with its prior instance, which is counted above.
+      // That is an argument, not a guarantee, and the failure mode if it is
+      // wrong is silent corruption surfacing much later in unrelated code --
+      // so check it for real rather than with an assert() that -DNDEBUG
+      // deletes from exactly the builds where this has bitten us.
+      ceph_assert_always(
+        get_extent_category(get_type()) == data_category_t::DATA);
       auto nbp = create_extent_ptr_uninit(bp.length());
       bp.copy_out(0, bp.length(), nbp.c_str());
       if (prior) {
