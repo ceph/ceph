@@ -3547,10 +3547,14 @@ void Monitor::handle_tell_command(MonOpRequestRef op)
     return reply_tell_command(op, -EINVAL, ss.str());
   }
   map<string,string> param_str_map;
-  _generate_command_map(cmdmap, param_str_map);
   string prefix;
-  if (!cmd_getval(cmdmap, "prefix", prefix)) {
-    return reply_tell_command(op, -EINVAL, "no prefix");
+  try {
+    _generate_command_map(cmdmap, param_str_map);
+    if (!cmd_getval(cmdmap, "prefix", prefix)) {
+      return reply_tell_command(op, -EINVAL, "no prefix");
+    }
+  } catch (const bad_cmd_get& e) {
+    return reply_tell_command(op, -EINVAL, e.what());
   }
   if (auto cmd = _get_moncommand(prefix,
 				 get_local_commands(quorum_mon_features));
