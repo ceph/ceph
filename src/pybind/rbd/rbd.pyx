@@ -1266,7 +1266,7 @@ class RBD(object):
             'source_pool_namespace' : decode_cstr(c_status.source_pool_namespace),
             'source_image_name'     : decode_cstr(c_status.source_image_name),
             'source_image_id'       : decode_cstr(c_status.source_image_id),
-            'dest_pool_id'          : c_status.source_pool_id,
+            'dest_pool_id'          : c_status.dest_pool_id,
             'dest_pool_namespace'   : decode_cstr(c_status.dest_pool_namespace),
             'dest_image_name'       : decode_cstr(c_status.dest_image_name),
             'dest_image_id'         : decode_cstr(c_status.dest_image_id),
