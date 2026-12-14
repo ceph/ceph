@@ -16211,7 +16211,12 @@ TEST_F(NooBaaStoreTest, SettingsThatDifferFromTheGatewayAreReported)
   EXPECT_TRUE(has(d.option_differs, "NSFS_CALCULATE_MD5"))
       << "NooBaa's synthetic ETags against this gateway's MD5 ones";
   EXPECT_FALSE(has(d.option_differs, "NSFS_UMASK"));
-  EXPECT_TRUE(has(d.not_carried, "S3_CORS_DEFAULTS_ENABLED"));
+  /* rgw_nsfs_cors_defaults carries it, and its default is NooBaa's,
+   * so at both defaults there is nothing to report */
+  EXPECT_FALSE(has(d.not_carried, "S3_CORS_DEFAULTS_ENABLED"));
+  EXPECT_FALSE(has(d.option_differs, "S3_CORS_DEFAULTS_ENABLED"));
+  EXPECT_FALSE(has(d.option_differs, "S3_CORS_ALLOW_HEADERS"));
+  /* no option carries it:  RGW cannot send the header at all */
   EXPECT_TRUE(has(d.not_carried, "S3_MAX_KEY_LENGTH"));
   EXPECT_TRUE(has(d.not_carried, "WORM_ENABLED"));
   EXPECT_FALSE(has(d.not_carried, "NSFS_TRIGGER_FSYNC"));
@@ -16232,6 +16237,8 @@ TEST_F(NooBaaStoreTest, SettingsThatDifferFromTheGatewayAreReported)
     }
   }
   EXPECT_FALSE(has(d.option_differs, "NSFS_CALCULATE_MD5"));
+  /* NooBaa wrote no default rule, this gateway still would */
+  EXPECT_TRUE(has(d.option_differs, "S3_CORS_DEFAULTS_ENABLED"));
   EXPECT_FALSE(has(d.not_carried, "S3_CORS_DEFAULTS_ENABLED"));
   EXPECT_TRUE(has(d.not_carried, "NSFS_TRIGGER_FSYNC"));
 
@@ -21013,6 +21020,100 @@ TEST_F(NSFSPlacedBucketTest, ACreatedBucketRecordsItsDirectory)
   EXPECT_TRUE(row.default_location)
       << "a bucket made at the base path for an owner with no path is not "
 	 "recorded as made in the default location";
+}
+
+TEST_F(NSFSPlacedBucketTest, RGWCreatedBucketCarriesNooBaasDefaultCORS)
+{
+  auto read_cors = [&](const std::string& name,
+		       RGWCORSConfiguration& out) -> bool {
+    std::unique_ptr<rgw::sal::Bucket> loaded;
+    EXPECT_EQ(driver->load_bucket(env->dpp, rgw_bucket{"", name}, &loaded,
+				  null_yield), 0);
+    if (!loaded) {
+      return false;
+    }
+    auto i = loaded->get_attrs().find(RGW_ATTR_CORS);
+    if (i == loaded->get_attrs().end()) {
+      return false;
+    }
+    auto p = i->second.cbegin();
+    out.decode(p);
+    return true;
+  };
+
+  RGWCORSConfiguration cors;
+  ASSERT_TRUE(read_cors(make_bucket("corsed")->get_name(), cors))
+      << "a bucket created here carries no CORS rule";
+
+  /* NooBaa's origins and methods */
+  RGWCORSRule* rule = cors.match_rule("https://console.example", "GET", nullptr);
+  ASSERT_NE(rule, nullptr) << "the default rule matches no origin";
+  EXPECT_NE(cors.match_rule("https://console.example", "DELETE", nullptr),
+	    nullptr);
+  EXPECT_EQ(cors.match_rule("https://console.example", "HEAD", nullptr),
+	    nullptr)
+      << "HEAD is not in NooBaa's S3_CORS_ALLOW_METHODS";
+
+  /* NooBaa's headers */
+  EXPECT_TRUE(rule->is_header_allowed("x-amz-date", strlen("x-amz-date")))
+      << "a header NooBaa allows is not allowed here";
+  EXPECT_FALSE(rule->is_header_allowed("x-requested-with",
+				       strlen("x-requested-with")))
+      << "the default rule allows a header NooBaa's does not";
+
+  std::string exposed;
+  rule->format_exp_headers(exposed);
+  EXPECT_NE(exposed.find("ETag"), std::string::npos) << exposed;
+  EXPECT_NE(exposed.find("X-Amz-Version-Id"), std::string::npos) << exposed;
+
+  /* NooBaa's rule carries no max age. */
+  EXPECT_EQ(rule->get_max_age(), CORS_MAX_AGE_INVALID);
+
+  /* Switched off, a bucket is created bare, as RGW creates one. */
+  auto& conf = g_conf();
+  const bool saved = conf.get_val<bool>("rgw_nsfs_cors_defaults");
+  conf.set_val_or_die("rgw_nsfs_cors_defaults", "false");
+  RGWCORSConfiguration none;
+  EXPECT_FALSE(read_cors(make_bucket("bare")->get_name(), none));
+  conf.set_val_or_die("rgw_nsfs_cors_defaults",
+		      saved ? "true" : "false");
+}
+
+/* An RGW bucket created with a CORS rule of its own keeps it.
+ * the default is for an RGW bucket that is created without a CORS,
+ * a modified bucket's CORS is the one its NooBaa record carries. */
+TEST_F(NSFSPlacedBucketTest, RGWCreatedBucketKeepsTheCORSRuleItWasGiven)
+{
+  std::optional<RGWCORSRule> theirs;
+  ASSERT_EQ(RGWCORSRule::create_rule("https://only.example", "Authorization",
+				     "", "GET", theirs, nullptr), 0);
+  ASSERT_TRUE(theirs.has_value());
+  RGWCORSConfiguration given;
+  given.stack_rule(*theirs);
+
+  RGWBucketInfo info;
+  info.bucket.name = "kept";
+  info.owner = owner;
+  info.creation_time = ceph::real_clock::now();
+  auto b = driver->get_bucket(info);
+  ASSERT_NE(b.get(), nullptr);
+  rgw::sal::Bucket::CreateParams cp;
+  cp.owner = owner;
+  given.encode(cp.attrs[RGW_ATTR_CORS]);
+  ASSERT_EQ(b->create(env->dpp, cp, null_yield,
+		      rgw::sal::no_authenticated_user), 0);
+
+  std::unique_ptr<rgw::sal::Bucket> loaded;
+  ASSERT_EQ(driver->load_bucket(env->dpp, rgw_bucket{"", "kept"}, &loaded,
+				null_yield), 0);
+  auto i = loaded->get_attrs().find(RGW_ATTR_CORS);
+  ASSERT_NE(i, loaded->get_attrs().end());
+  RGWCORSConfiguration cors;
+  auto p = i->second.cbegin();
+  cors.decode(p);
+  EXPECT_NE(cors.match_rule("https://only.example", "GET", nullptr), nullptr);
+  EXPECT_EQ(cors.match_rule("https://anywhere.example", "GET", nullptr), nullptr)
+      << "the default rule overwrote the one the bucket was created with";
 }
 
 /* An owner with a new_buckets_path gets its buckets there.
