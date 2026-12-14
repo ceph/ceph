@@ -4,11 +4,13 @@
 #pragma once
 
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include <seastar/core/future.hh>
 #include <seastar/core/gate.hh>
 #include <seastar/core/lowres_clock.hh>
+#include <seastar/core/shared_future.hh>
 #include <seastar/core/shared_ptr.hh>
 #include <seastar/core/timer.hh>
 
@@ -62,6 +64,9 @@ class Client : public crimson::net::Dispatcher,
   bool ready_to_send = false;
   seastar::shared_ptr<Connection> active_con;
   std::vector<seastar::shared_ptr<Connection>> pending_conns;
+  // set when _finish_auth() makes a pending connection the active one, and
+  // taken by the one reopen_session() that then opens its session
+  bool session_to_open = false;
   seastar::timer<seastar::lowres_clock> timer;
 
   crimson::net::Messenger& msgr;
@@ -203,6 +208,9 @@ private:
   std::vector<seastar::shared_ptr<Connection>>::iterator
   find_pending_conn(const crimson::net::Connection& conn);
   crimson::common::gate_per_shard gates;
+  // set by the first stop(), which every later one waits for
+  std::optional<seastar::shared_future<>> stopped;
+  seastar::future<> do_stop();
 
   // messages that are waiting for the active_con to be available
   struct pending_msg_t {

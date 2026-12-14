@@ -68,13 +68,14 @@ seastar::future<> populate_config_from_mon()
       msgr->stop();
       msgr->shutdown().get();
     });
+    // also when start() fails: it may have started work in the background
+    auto stop_monc = seastar::defer([&] {
+      monc.stop().get();
+    });
     monc.start().handle_exception([] (auto ep) {
       fmt::print(std::cerr, "FATAL: unable to connect to cluster: {}\n", ep);
       return seastar::make_exception_future<>(ep);
     }).get();
-    auto stop_monc = seastar::defer([&] {
-      monc.stop().get();
-    });
     monc.sub_want("config", 0, 0);
     monc.renew_subs().get();
     // wait for monmap and config
