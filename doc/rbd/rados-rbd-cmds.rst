@@ -5,7 +5,7 @@
 ===========================================
 
 .. meta::
-   :description: Create a pool and a CephX user for Ceph block devices, then create, list, inspect, resize, remove, and restore block device images with the rbd command.
+   :description: Create a pool and a CephX user for Ceph block devices (RBD), then create, list, inspect, resize, remove, and restore block device images with the rbd command.
    :ceph-page-type: procedure
 
 .. index:: Ceph Block Device; image management
