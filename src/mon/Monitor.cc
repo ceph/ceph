@@ -3622,8 +3622,14 @@ void Monitor::handle_command(MonOpRequestRef op)
 
   // check return value. If no prefix parameter provided,
   // return value will be false, then return error info.
-  if (!cmd_getval(cmdmap, "prefix", prefix)) {
-    reply_command(op, -EINVAL, "command prefix not found", 0);
+  // A prefix of the wrong JSON type throws bad_cmd_get.
+  try {
+    if (!cmd_getval(cmdmap, "prefix", prefix)) {
+      reply_command(op, -EINVAL, "command prefix not found", 0);
+      return;
+    }
+  } catch (const bad_cmd_get& e) {
+    reply_command(op, -EINVAL, e.what(), 0);
     return;
   }
 
@@ -3653,7 +3659,13 @@ void Monitor::handle_command(MonOpRequestRef op)
 
   dout(0) << "handle_command " << *m << dendl;
 
-  string format = cmd_getval_or<string>(cmdmap, "format", "plain");
+  string format;
+  try {
+    format = cmd_getval_or<string>(cmdmap, "format", "plain");
+  } catch (const bad_cmd_get& e) {
+    reply_command(op, -EINVAL, e.what(), 0);
+    return;
+  }
   boost::scoped_ptr<Formatter> f(Formatter::create(format));
 
   get_str_vec(prefix, fullcmd);
@@ -3911,6 +3923,10 @@ void Monitor::handle_command(MonOpRequestRef op)
     return;
   }
 
+  // cmd_getval throws bad_cmd_get when a parameter is present with the
+  // wrong JSON type. {"prefix":"df","detail":1} used to abort the
+  // monitor. Reply EINVAL instead.
+  try {
   if (prefix == "time-sync-status") {
     if (!f)
       f.reset(Formatter::create("json-pretty"));
@@ -4307,6 +4323,12 @@ void Monitor::handle_command(MonOpRequestRef op)
     f->flush(rdata);
     rs = "";
     r = 0;
+  }
+  } catch (const bad_cmd_get& e) {
+    dout(1) << __func__ << " invalid command argument: " << e.what() << dendl;
+    r = -EINVAL;
+    rs = e.what();
+    rdata.clear();
   }
 
  out:
