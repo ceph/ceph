@@ -61,3 +61,5 @@ teuthology:
     # superblock (https://tracker.ceph.com/issues/84441), and
     # crimson-objectstore-tool has no PG export or import
     - ceph-objectstore-tool
+    # the 'injectfull' admin socket command
+    - injectfull
