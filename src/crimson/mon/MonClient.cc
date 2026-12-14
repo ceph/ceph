@@ -1235,6 +1235,9 @@ seastar::future<> Client::on_session_opened()
                   __func__, req.what, tid);
     send_version_req(tid, req.what);
   }
+  if (session_opened_handler) {
+    session_opened_handler();
+  }
   if (sub.reload()) {
     co_await renew_subs();
   }
