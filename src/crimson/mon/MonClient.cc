@@ -487,8 +487,13 @@ seastar::future<> Client::start() {
   return load_keyring().then([this] {
     return monmap.build_initial(crimson::common::local_conf(), false);
   }).then([this] {
-    return authenticate();
-  }).then([this] {
+    // Tick before the first hunt ends, as the classic MonClient::init()
+    // does: tick() starts a new hunt while there is no session, which
+    // closes the connections of a hunt stuck on monitors that are down.
+    if (gates.is_closed()) {
+      // stop() was called while we loaded the keyring or the monmap
+      return seastar::now();
+    }
     auto interval =
       std::chrono::duration_cast<seastar::lowres_clock::duration>(
         std::chrono::duration<double>(
@@ -496,6 +501,11 @@ seastar::future<> Client::start() {
     timer.arm_periodic(interval);
     // TODO: register rotate-key and wipe-rotating-secrets
     //       asock commands
+    return authenticate();
+  }).handle_exception([this](auto ep) {
+    // the caller may destroy us without stop() when start() fails
+    timer.cancel();
+    return seastar::make_exception_future<>(ep);
   });
 }
 
@@ -965,18 +975,45 @@ seastar::future<> Client::handle_config(Ref<MConfig> m)
   });
 }
 
-std::vector<unsigned> Client::get_random_mons(unsigned n) const
+static entity_addr_t choose_client_addr(
+  const entity_addrvec_t& my_addrs,
+  const entity_addrvec_t& client_addrs)
 {
-  uint16_t min_priority = std::numeric_limits<uint16_t>::max();
-  for (const auto& m : monmap.mon_info) {
-    if (m.second.priority < min_priority) {
-      min_priority = m.second.priority;
+  // here is where we decide which of the addrs to connect to.  always prefer
+  // the first one, if we support it.
+  for (const auto& a : client_addrs.v) {
+    if (a.is_msgr2()) {
+      // FIXME: for ipv4 vs ipv6, check whether local host can handle ipv6 before
+      // trying it?  for now, just pick whichever is listed first.
+      return a;
     }
   }
+  return entity_addr_t{};
+}
+
+std::vector<unsigned> Client::get_random_mons(unsigned n) const
+{
+  // Only the monitors we can connect to: for a bare IP in mon_host the
+  // monmap also has a v1-only "-legacy" entry, which must not take one of
+  // the n places.
+  std::vector<std::pair<unsigned, uint16_t>> usable; // rank, priority
+  for (const auto& [name, info] : monmap.mon_info) {
+    if (choose_client_addr(msgr.get_myaddrs(), info.public_addrs) !=
+        entity_addr_t{}) {
+      usable.emplace_back(monmap.get_rank(name), info.priority);
+    }
+  }
+  if (usable.empty()) {
+    logger().warn("{}: no monitor in the monmap has a msgr2 address", __func__);
+  }
+  uint16_t min_priority = std::numeric_limits<uint16_t>::max();
+  for (const auto& [rank, priority] : usable) {
+    min_priority = std::min(min_priority, priority);
+  }
   vector<unsigned> ranks;
-  for (auto [name, info] : monmap.mon_info) {
-    if (info.priority == min_priority) {
-      ranks.push_back(monmap.get_rank(name));
+  for (const auto& [rank, priority] : usable) {
+    if (priority == min_priority) {
+      ranks.push_back(rank);
     }
   }
   std::random_device rd;
@@ -1025,22 +1062,6 @@ seastar::future<> Client::stop()
   return fut;
 }
 
-static entity_addr_t choose_client_addr(
-  const entity_addrvec_t& my_addrs,
-  const entity_addrvec_t& client_addrs)
-{
-  // here is where we decide which of the addrs to connect to.  always prefer
-  // the first one, if we support it.
-  for (const auto& a : client_addrs.v) {
-    if (a.is_msgr2()) {
-      // FIXME: for ipv4 vs ipv6, check whether local host can handle ipv6 before
-      // trying it?  for now, just pick whichever is listed first.
-      return a;
-    }
-  }
-  return entity_addr_t{};
-}
-
 seastar::future<bool> Client::reopen_session(int rank)
 {
   logger().info("{} to mon.{}", __func__, rank);
@@ -1048,6 +1069,7 @@ seastar::future<bool> Client::reopen_session(int rank)
   if (active_con) {
     active_con->close();
     active_con = nullptr;
+    session_to_open = false;
     ceph_assert(pending_conns.empty());
   } else {
     for (auto& pending_con : pending_conns) {
@@ -1087,12 +1109,15 @@ seastar::future<bool> Client::reopen_session(int rank)
       return seastar::make_exception_future(ep);
     });
   }).then([this] {
-    if (active_con) {
-      return true;
-    } else {
+    if (!active_con) {
       logger().warn("cannot establish the active_con with any mon");
       return false;
     }
+    // Hunts overlap: tick() starts one while an earlier one still waits for
+    // its monitors, and the earlier one ends when the new one closes its
+    // connections. Only the first to end after a connection was made active
+    // opens its session, so on_session_opened() runs once.
+    return std::exchange(session_to_open, false);
   });
 }
 
@@ -1121,6 +1146,7 @@ void Client::_finish_auth(const seastar::shared_ptr<Connection>& mc)
   // the `pending_messages` queue.
   active_con = std::move(*found);
   *found = nullptr;
+  session_to_open = true;
   for (auto& conn : pending_conns) {
     if (conn) {
       conn->close();

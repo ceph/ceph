@@ -62,6 +62,9 @@ class Client : public crimson::net::Dispatcher,
   bool ready_to_send = false;
   seastar::shared_ptr<Connection> active_con;
   std::vector<seastar::shared_ptr<Connection>> pending_conns;
+  // set when _finish_auth() makes a pending connection the active one, and
+  // taken by the one reopen_session() that then opens its session
+  bool session_to_open = false;
   seastar::timer<seastar::lowres_clock> timer;
 
   crimson::net::Messenger& msgr;
