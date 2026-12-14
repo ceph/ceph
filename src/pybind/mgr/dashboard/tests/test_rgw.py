@@ -4,6 +4,7 @@ import json
 from unittest.mock import Mock, call, patch
 
 from .. import mgr
+from ..controllers._version import APIVersion
 from ..controllers.rgw import Rgw, RgwBucket, RgwBucketUi, RgwDaemon, RgwTopic, RgwUser
 from ..exceptions import DashboardException
 from ..rest_client import RequestException
@@ -855,6 +856,61 @@ class RgwBucketControllerTestCase(ControllerTestCase):
     @classmethod
     def setup_server(cls):
         cls.setup_controllers([RgwBucket], '/test')
+
+    @patch('dashboard.controllers.rgw.RgwAccounts.get_accounts', return_value=[])
+    @patch.object(RgwClient, 'admin_instance')
+    def test_list_skips_account_lookups_for_user_buckets(self, admin_instance, get_accounts):
+        proxy = admin_instance.return_value.proxy
+        for owners in ([], ['alice', 'tenant$bob', 'RGW123', 'RGW12345678901234567x']):
+            with self.subTest(owners=owners):
+                buckets = [{'bucket': str(i), 'tenant': '', 'owner': owner}
+                           for i, owner in enumerate(owners)]
+                proxy.return_value = json.dumps(buckets)
+                self._get('/test/api/rgw/bucket?stats=true', version=APIVersion(1, 1))
+                self.assertStatus(200)
+                self.assertEqual([b['owner'] for b in self.json_body()], owners)
+                proxy.assert_called_once_with('GET', 'bucket?stats=True', None, None)
+                proxy.reset_mock()
+        get_accounts.assert_not_called()
+
+    @patch('dashboard.controllers.rgw.RgwAccounts.get_accounts')
+    @patch.object(RgwClient, 'admin_instance')
+    def test_list_resolves_each_account_once(self, admin_instance, get_accounts):
+        account_id = 'RGW12345678901234567'
+        get_accounts.return_value = [account_id]
+        buckets = [{'bucket': str(i), 'tenant': '', 'owner': owner}
+                   for i, owner in enumerate([account_id, 'alice', account_id])]
+        proxy = admin_instance.return_value.proxy
+        proxy.side_effect = [json.dumps(buckets), '{"name": "marketing"}']
+        self._get('/test/api/rgw/bucket?stats=true&daemon_name=rgw1', version=APIVersion(1, 1))
+        self.assertStatus(200)
+        self.assertEqual([b['owner'] for b in self.json_body()],
+                         ['marketing', 'alice', 'marketing'])
+        get_accounts.assert_not_called()
+        admin_instance.assert_called_with(daemon_name='rgw1')
+        self.assertEqual(proxy.call_args_list, [
+            call('GET', 'bucket?stats=True', None, None),
+            call('GET', 'account', {'id': account_id}, None)])
+
+    @patch('dashboard.controllers.rgw.RgwAccounts.get_accounts',
+           return_value=['RGW12345678901234567'])
+    @patch.object(RgwClient, 'admin_instance')
+    def test_list_keeps_stats_when_account_lookup_times_out(self, admin_instance, get_accounts):
+        bucket = {'bucket': 'photos', 'tenant': '', 'owner': 'RGW12345678901234567',
+                  'usage': {'rgw.main': {'num_objects': 3}}}
+        admin_instance.return_value.proxy.side_effect = [
+            json.dumps([bucket]), RequestException('RGW REST API GET timed out')]
+        self._get('/test/api/rgw/bucket?stats=true', version=APIVersion(1, 1))
+        self.assertStatus(200)
+        self.assertJsonBody([dict(bucket, bid='photos')])
+        get_accounts.assert_not_called()
+        self.assertEqual(admin_instance.return_value.proxy.call_count, 2)
+
+    @patch.object(RgwClient, 'admin_instance')
+    def test_list_propagates_bucket_request_failure(self, admin_instance):
+        admin_instance.return_value.proxy.side_effect = RequestException('Unavailable', 503)
+        self._get('/test/api/rgw/bucket?stats=true', version=APIVersion(1, 1))
+        self.assertStatus(503)
 
     @patch('dashboard.services.rgw_client.RgwClient.admin_instance')
     def test_get_bucket_not_found(self, mock_admin_instance):
