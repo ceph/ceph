@@ -776,8 +776,14 @@ int Group<I>::image_add(librados::IoCtx& group_ioctx, const char *group_name,
 
   r = cls_client::image_group_add(&image_ioctx, image_header_oid, group_spec);
   if (r < 0) {
-    lderr(cct) << "error adding group reference to image: "
-	       << cpp_strerror(r) << dendl;
+    if (r == -EEXIST) {
+      lderr(cct) << "cannot add image '" << image_name << "' to group '"
+                 << group_name << "': image already belongs to another group"
+                 << dendl;
+    } else {
+      lderr(cct) << "error adding group reference to image: "
+                 << cpp_strerror(r) << dendl;
+    }
     goto cleanup_group_image_ref;
   }
   ImageWatcher<>::notify_header_update(image_ioctx, image_header_oid);
