@@ -19,6 +19,12 @@
   specify the schedule interval in weeks (e.g. ``2w``), in addition to the
   existing ``d``, ``h``, and ``m`` suffixes.
 
+* Cephadm: ``ceph orch ls --export --last-success`` shows the last
+  specification of each service that cephadm applied successfully. Plain
+  ``ceph orch ls --export`` shows the most recently submitted specification,
+  even if applying it failed. See "Last successfully applied specification"
+  in the cephadm service documentation for what counts as success.
+
 * Cephadm: ``ceph orch upgrade start`` and ``ceph orch upgrade check`` now
   verify that every host's CPU supports the x86-64 microarchitecture level
   required by the target release (official builds of 21.x and later require

@@ -1,4 +1,5 @@
 
+import errno
 import json
 import textwrap
 
@@ -239,6 +240,42 @@ def test_orch_ls_empty(_describe_service):
 
     r = m._handle_command(None, {'prefix': 'orch ls', 'export': True})
     assert yaml.safe_load(r.stdout) is None
+
+
+@mock.patch("orchestrator.OrchestratorCli.describe_service", return_value=r)
+def test_orch_ls_export_last_success(_describe_service):
+    m = OrchestratorCli('orchestrator', 0, 0)
+    last = ServiceSpec(service_type='osd', service_id='last')
+    cmd = {'prefix': 'orch ls', 'export': True, 'last_success': True}
+
+    with mock.patch("orchestrator.OrchestratorCli.get_last_success_specs",
+                    return_value=OrchResult({'osd': last})):
+        out = m._handle_command(None, cmd)
+        assert out.retval == 0
+        assert yaml.safe_load(out.stdout)['service_id'] == 'last'
+
+    with mock.patch("orchestrator.OrchestratorCli.get_last_success_specs",
+                    return_value=OrchResult({})):
+        # nothing recorded: an empty list, or ENOENT for a named service
+        assert yaml.safe_load(m._handle_command(None, cmd).stdout) is None
+        out = m._handle_command(None, dict(cmd, service_name='osd'))
+        assert out.retval == -errno.ENOENT
+        assert out.stderr == "No successful apply recorded yet for 'osd'"
+
+    # --last-success needs --export
+    out = m._handle_command(None, {'prefix': 'orch ls', 'last_success': True})
+    assert out.retval == -errno.EINVAL
+
+
+@mock.patch("orchestrator.OrchestratorCli.describe_service", return_value=OrchResult([]))
+def test_orch_ls_export_last_success_unknown_service(_describe_service):
+    m = OrchestratorCli('orchestrator', 0, 0)
+    with mock.patch("orchestrator.OrchestratorCli.get_last_success_specs",
+                    return_value=OrchResult({})):
+        out = m._handle_command(None, {'prefix': 'orch ls', 'export': True, 'last_success': True,
+                                       'service_name': 'nope'})
+    assert out.retval == -errno.ENOENT
+    assert out.stderr == "Unknown service 'nope'"
 
 
 dlist = OrchResult([DaemonDescription(daemon_type="osd", daemon_id="1"), DaemonDescription(
