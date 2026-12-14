@@ -1,11 +1,11 @@
 .. _rbd-ko:
 
-===============================================
- Mapping a Block Device with the Kernel Module
-===============================================
+=============================================
+ Mapping an RBD Image with the Kernel Module
+=============================================
 
 .. meta::
-   :description: Map a Ceph block device image to a device such as /dev/rbd0 on a Linux host with the RBD kernel module, check the mapping, unmap it, and fix a map that fails.
+   :description: Map a Ceph RBD image to a device such as /dev/rbd0 on a Linux host with the RBD kernel module, check the mapping, unmap it, and fix a map that fails.
    :ceph-page-type: procedure
 
 .. index:: Ceph Block Device; kernel module
@@ -29,9 +29,10 @@ Prerequisites
   that maps the image. The examples use ``client.admin``. See
   :ref:`cephadm-client-setup`. To create a user for block devices instead, see
   :doc:`rados-rbd-cmds`.
-- A client host that is not also a host of the Ceph cluster. A virtual machine
-  that runs on a host of the cluster can be the client host. Mapping an image
-  with the kernel module on a host that runs Ceph daemons can cause a deadlock.
+- The client host can also be a host of the Ceph cluster. On a host that runs
+  Ceph daemons, an image mapped with the kernel module might deadlock because
+  of a Linux kernel issue. To avoid the risk, use a virtual machine on that
+  host as the client host.
 - A client kernel that accepts the ``ms_mode`` map option: Linux 5.11 or
   later, or a distribution kernel that has the option. See
   :ref:`linux-kernel`.
