@@ -634,11 +634,16 @@ class Orchestrator(object):
         self,
         specs: Sequence["GenericSpec"],
         no_overwrite: bool = False,
-        continue_on_error: bool = False
+        continue_on_error: bool = False,
+        force: bool = False,
     ) -> List[str]:
         """
-        Applies any spec
+        Applies any spec.
+
+        ``force`` bypasses placement safety checks implemented by a backend.
         """
+        if force:
+            logger.debug('apply(force=True): base orchestrator has no placement safety check')
         fns: Dict[str, Callable[..., OrchResult[str]]] = {
             'alertmanager': self.apply_alertmanager,
             'crash': self.apply_crash,

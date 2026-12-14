@@ -790,6 +790,17 @@ To use this mode, you'll either want to set up the service using the nfs module
 (see :ref:`nfs-module-cluster-create`) or manually create services with the
 extra parameter ``enable_haproxy_protocol`` set to true. Both NFS Service and
 Ingress service must have ``enable_haproxy_protocol`` set to the same value.
+
+Enforce anti-affinity when placing. HAProxy
+sends the client address with the PROXY protocol. When the ingress virtual
+IP lands on the Ganesha host, that connection is presented as the proxy
+host itself and per-IP export access rules do not match. Which clients are
+affected follows the virtual IP, so a failover can change the result without
+an error. ``ceph orch apply`` refuses this placement. Pass ``--force`` to
+apply it anyway; the command still prints a warning. With ``ceph nfs cluster
+create`` in ``haproxy-protocol`` mode, pass an ``--ingress-placement`` whose
+hosts are disjoint from the NFS daemons.
+
 For example:
 
 .. code-block:: yaml
@@ -801,7 +812,6 @@ For example:
       hosts:
       - host1
       - host2
-      - host3
     spec:
       backend_service: nfs.foo
       monitor_port: 9049
@@ -815,8 +825,6 @@ For example:
     placement:
       count: 1
       hosts:
-      - host1
-      - host2
       - host3
     spec:
       port: 2049

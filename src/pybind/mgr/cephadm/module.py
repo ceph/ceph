@@ -97,7 +97,7 @@ from .services.monitoring import AlertmanagerService, PrometheusService
 from .services.node_proxy import NodeProxy
 from .services.smb import SMBService
 from .services.nvmeof import NvmeofService
-from .schedule import HostAssignment
+from .schedule import HostAssignment, placements_share_scheduling_host
 from .inventory import (
     Inventory,
     SpecStore,
@@ -5329,12 +5329,112 @@ Then run the following:
             )
         return msg
 
+    def _hosts_for_placement_check(self) -> List[HostSpec]:
+        """Hosts a new daemon may be scheduled onto."""
+        return [
+            h for h in self.inventory.all_specs()
+            if SpecialHostLabels.DRAIN_DAEMONS not in h.labels
+        ]
+
+    def _nfs_and_ingress_specs(
+        self,
+        batch: Sequence[GenericSpec],
+    ) -> Dict[str, ServiceSpec]:
+        """Active NFS and ingress specs, with this apply batch overlaid."""
+        merged: Dict[str, ServiceSpec] = {}
+        for name, stored in self.spec_store.active_specs.items():
+            if stored.service_type in ('nfs', 'ingress'):
+                merged[name] = stored
+        for item in batch:
+            if getattr(item, 'service_type', None) in ('nfs', 'ingress'):
+                spec = cast(ServiceSpec, item)
+                merged[spec.service_name()] = spec
+        return merged
+
+    def _haproxy_protocol_nfs_pairs(
+        self,
+        spec: ServiceSpec,
+        merged: Dict[str, ServiceSpec],
+    ) -> List[Tuple[ServiceSpec, ServiceSpec]]:
+        """Ingress/NFS pairs touched by ``spec`` that use HAProxy protocol."""
+        pairs: List[Tuple[ServiceSpec, ServiceSpec]] = []
+        if spec.service_type == 'ingress':
+            if not getattr(spec, 'enable_haproxy_protocol', False):
+                return []
+            backend = getattr(spec, 'backend_service', None)
+            nfs = merged.get(backend) if isinstance(backend, str) else None
+            if nfs is not None and nfs.service_type == 'nfs':
+                pairs.append((spec, nfs))
+            return pairs
+        if spec.service_type != 'nfs':
+            return []
+        nfs_name = spec.service_name()
+        for other in merged.values():
+            if other.service_type != 'ingress':
+                continue
+            if not getattr(other, 'enable_haproxy_protocol', False):
+                continue
+            if getattr(other, 'backend_service', None) != nfs_name:
+                continue
+            pairs.append((other, spec))
+        return pairs
+
+    def _haproxy_colocation_detail(
+        self,
+        ingress: ServiceSpec,
+        nfs: ServiceSpec,
+        hosts: List[HostSpec],
+    ) -> Optional[str]:
+        shares, shared = placements_share_scheduling_host(
+            ingress.placement, nfs.placement, hosts)
+        if not shares:
+            return None
+        known = {h.hostname for h in hosts}
+        if shared and set(shared) != known:
+            shown = shared[:8]
+            names = ', '.join(shown)
+            if len(shared) > len(shown):
+                names += ' (+%d more)' % (len(shared) - len(shown))
+            where = 'on %s' % names
+        else:
+            where = (
+                'on the same host (the placements do not pin them '
+                'to disjoint hosts)'
+            )
+        return (
+            f'{ingress.service_name()} has enable_haproxy_protocol set and '
+            f'can be scheduled {where} together with {nfs.service_name()}. '
+            f'When the ingress VIP is on the NFS-Ganesha host, clients that '
+            f'connect through that proxy are seen as the proxy itself, so '
+            f'per-IP export access rules do not match. Place the ingress '
+            f'and NFS daemons on disjoint hosts.'
+        )
+
+    def _nfs_ingress_haproxy_colocation(
+        self,
+        spec: GenericSpec,
+        batch: Sequence[GenericSpec],
+    ) -> List[str]:
+        """Reasons this spec would colocate HAProxy-protocol ingress with NFS."""
+        if getattr(spec, 'service_type', None) not in ('nfs', 'ingress'):
+            return []
+        service = cast(ServiceSpec, spec)
+        merged = self._nfs_and_ingress_specs(batch)
+        hosts = self._hosts_for_placement_check()
+        details = []
+        for ingress, nfs in self._haproxy_protocol_nfs_pairs(service, merged):
+            detail = self._haproxy_colocation_detail(ingress, nfs, hosts)
+            if detail:
+                details.append(detail)
+        return details
+
     @handle_orch_error
     def apply(
         self,
         specs: Sequence[GenericSpec],
         no_overwrite: bool = False,
-        continue_on_error: bool = True
+        continue_on_error: bool = True,
+        force: bool = False,
     ) -> List[str]:
         results = []
         for spec in specs:
@@ -5348,7 +5448,19 @@ Then run the following:
                                    % (cast(ServiceSpec, spec).service_name(), cast(ServiceSpec, spec).service_name()))
                     continue
             try:
+                colo = self._nfs_ingress_haproxy_colocation(spec, specs)
+                if colo and not force:
+                    msg = '\n'.join(
+                        d + ' Pass --force to ceph orch apply to keep this placement.'
+                        for d in colo
+                    )
+                    self.log.warning(msg)
+                    raise OrchestratorError(msg)
                 res = self._apply(spec)
+                if colo:
+                    warning = '\n'.join('WARNING: ' + d for d in colo)
+                    self.log.warning(warning)
+                    res += '\n' + warning
                 results.append(res)
             except Exception as e:
                 if continue_on_error:
