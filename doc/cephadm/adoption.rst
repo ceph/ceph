@@ -5,16 +5,29 @@
 ===========================================
 
 .. meta::
-   :description: Convert a Ceph cluster that was deployed with ceph-ansible, DeepSea, or ceph-deploy so that cephadm manages it.
+   :description: Convert a Ceph cluster that was deployed from packages, with ceph-deploy, ceph-ansible, DeepSea, or your own scripts, so that cephadm manages it.
    :ceph-page-type: procedure
 
-Convert a cluster that was deployed with ``ceph-deploy`` (a legacy deployment
-tool), ``ceph-ansible``, or DeepSea so that :term:`cephadm` manages it.
+Convert a cluster that was deployed from packages so that :term:`cephadm`
+manages it, whichever tool deployed it: ``ceph-deploy`` (a legacy deployment
+tool), ``ceph-ansible``, DeepSea, or your own scripts.
 Cephadm adopts the :term:`Monitors <Ceph Monitor>`,
 :term:`Managers <Ceph Manager>`, and :term:`OSDs <Ceph OSD>` in place, and
 deploys new Metadata Server (:term:`MDS`) and
 :term:`RADOS Gateway (RGW) <RGW>` daemons to replace the legacy ones. Only
 some clusters can be converted: check the `Prerequisites`_ first.
+
+.. note:: This procedure converts only the Monitors, Managers, OSDs, MDS
+   daemons, and RGW daemons. It leaves the other daemons that cephadm did not
+   deploy, such as Prometheus, Grafana, Alertmanager, node-exporter, iSCSI
+   gateways, and NVMe-oF gateways, and ``cephadm adopt`` cannot adopt
+   node-exporter, iSCSI, or NVMe-oF daemons. To have cephadm manage such a
+   service, stop and disable its legacy daemons, then deploy the service with
+   a service specification (see :doc:`/cephadm/services/index`). Cephadm
+   does not start a daemon on a port that is already in use. Its default
+   ports include 3000 for Grafana, 9093 and 9094 for Alertmanager, and 9100
+   for node-exporter, and a specification cannot move 9094 or 9100. See
+   :ref:`cephadm-ports`.
 
 Prerequisites
 =============
@@ -23,28 +36,22 @@ Prerequisites
   BlueStore OSDs.
 - The data of each Monitor, Manager, and OSD is in its default directory,
   ``/var/lib/ceph/<type>/ceph-<id>``, for example
-  ``/var/lib/ceph/mon/ceph-host1701``. ``cephadm adopt`` looks for it there.
+  ``/var/lib/ceph/mon/ceph-host1701``, and the daemon runs under the systemd
+  unit that the Ceph packages install, ``ceph-<type>@<id>``, for example
+  ``ceph-mon@host1701``. ``cephadm adopt`` looks for the data there, and
+  stops the legacy daemon only through that unit.
 - Every Monitor is in :term:`quorum <Quorum>`, and every
   :term:`placement group <Placement Groups (PGs)>` is ``active+clean``. The
   steps check for this state again after daemons restart.
-- The container image of the Ceph :term:`release <Ceph Release>` that the
-  cluster is to run. The steps call it ``<image>`` and pass it to
-  ``cephadm`` with ``--image``:
+- The container image of the Ceph :term:`release <Ceph Release>` and
+  version that the cluster runs now, as ``ceph versions`` shows. The steps
+  call it ``<image>`` and pass it to ``cephadm`` with ``--image``:
 
-  - The release must be Octopus (15.2.z) or later, and no more than two
-    releases newer than the releases that the cluster has recorded. These
-    are ``min_mon_release`` in the output of ``ceph mon dump`` and
-    ``require_osd_release`` in the output of ``ceph osd dump``. A Monitor
-    does not start from an image that is more than two releases newer than
-    ``min_mon_release``, and the Monitors keep an OSD ``down`` when its image
-    is more than two releases newer than ``require_osd_release``. By then
-    ``cephadm adopt`` has already moved the data of the daemon, so check both
-    values before you adopt the first daemon. If ``require_osd_release`` names
-    an older release than the OSDs run, first set it to their release with
-    ``ceph osd require-osd-release <release>``. Each adopted daemon runs this
-    image, so an image of a newer release than the cluster runs today also
-    upgrades the daemon. In that case, also follow the upgrade instructions
-    in the `release notes`_ of the new release.
+  - The release must be Octopus (15.2.z) or later. Adopt every daemon, the
+    OSDs included, with this same image, so that each newly adopted daemon
+    runs the same version as the rest of the cluster. To move to a newer
+    release, convert the cluster first, then upgrade it with cephadm (see
+    `Next Steps`_).
   - Use an explicit version tag, in the form ``quay.io/ceph/ceph:v<x.y.z>``,
     so that every :term:`host <Host>` gets the same image (see
     :ref:`containers`). If you leave out ``--image``, ``cephadm`` uses the
@@ -615,7 +622,3 @@ Additional Resources
 - :doc:`/cephadm/services/index`
 - :doc:`/cephadm/operations`
 - :doc:`Cephadm Troubleshooting </cephadm/troubleshooting>`
-
-.. Needs to be an external link because doc/releases/index.rst is not in
-   stable branches and we want to always use the main branch version
-.. _release notes: https://docs.ceph.com/en/latest/releases/
