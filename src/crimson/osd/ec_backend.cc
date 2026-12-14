@@ -830,18 +830,25 @@ ECBackend::handle_rep_read_op(ECSubRead& op)
         ).safe_then([&reply, obj, off=off, size=size, FNAME,
 		     &dpp=this->dpp] (auto&& result_bl) {
 	  DEBUGDPP("tid={} hoid={} requested={} len={}", dpp, reply.tid, obj, size, result_bl.length());
+	  if (reply.errors.contains(obj)) {
+	    // another extent failed: send only the error, as classic
+	    return read_ertr::now();
+	  }
 	  reply.buffers_read[obj].emplace_back(off, std::move(result_bl));
 	  return read_ertr::now();
 	}).handle_error(read_ertr::all_same_way([&reply, obj, FNAME, this] (const auto& e) {
           assert(e.value() > 0);
 	  if (e.value() == ENOENT && fast_read) {
+	    // a fast read asks every shard, and one being recovered may not
+	    // have the object yet
 	    INFODPP("tid={} hoid={} ENOENT reading, fast read, probably ok", dpp, reply.tid, obj);
 	  } else {
 	    ERRORDPP("tid={} hoid={} error={} reading", dpp, reply.tid, obj, e.value());
 	    // TODO: clog error logging
-            reply.buffers_read.erase(obj);
-            reply.errors[obj] = -e.value();
 	  }
+	  // send the first error and no data, as classic
+	  reply.buffers_read.erase(obj);
+	  reply.errors.emplace(obj, -e.value());
           return read_ertr::now();
         }));
       });
