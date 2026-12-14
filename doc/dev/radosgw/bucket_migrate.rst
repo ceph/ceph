@@ -290,3 +290,280 @@ This has three consequences:
 That is why resharding is blocked during migration (see Blocking
 resharding per bucket), and why a reshard that happens anyway stops the
 run.
+
+Bootstrap
+=========
+
+1. Record D's bucket in the state **before** creating anything, so a crash
+   resumes or cleans up exactly that bucket.
+2. Read S's ``bucket`` and ``bucket.instance`` metadata and attributes.
+3. Rewrite ``RGWBucketInfo``: D's zonegroup and placement. clear
+   ``BUCKET_DATASYNC_DISABLED``, set ``BUCKET_SUSPENDED``. drop sync policy
+   and replication config. keep versioning, object lock, MFA.
+4. Move lifecycle, notifications and logging into the state (B5). strip the
+   freeze statement. drop unresolvable grants.
+5. Store with remote-import semantics under S's bucket ID and marker (index
+   objects are named by ID, data by marker). D-generated IDs start with D's
+   zone ID, so no collision. preflight refuses if it exists. First import
+   resets the layout, so bootstrap then sets D's shard count to S's.
+6. Link to the owner and record the instance version, to detect outside
+   edits (``DEST_CHANGED``).
+7. Take the reshard lock on D's bucket and record its cookie (see Blocking
+   resharding per bucket).
+
+Listing and reconciliation
+==========================
+
+**Per-shard listing.** D is created with S's shard count, so shard *i* holds
+the same keys on both sides. S is listed one shard per request with the
+system header ``rgwx-shard-id`` (512× fewer index reads per page on a
+512-shard bucket, and parallelisable). D is listed locally through cls.
+
+**Comparing without HEAD or GET.** Each entry of a system listing already
+carries what is needed to compare one version on both sides: version ID,
+``VersionedEpoch``, ``IsLatest``, ETag, size, the delete-marker flag and
+``RgwxMtime`` (ns). D's index entries hold the same values. So the tool
+compares S's shard listing with D's shard entry by entry, and sends a GET
+(the fetch) only for versions that differ. Attribute-only changes (ACL,
+tags, retention, legal hold) move the mtime by 1 ns, so they show up in the
+listing too. One page of 1000 entries replaces 1000 HEAD requests.
+
+**Start of every pass:**
+
+1. Re-read S's entrypoint and instance: ENOENT → ``SOURCE_GONE``, new bucket
+   ID → ``SOURCE_CHANGED``.
+2. If S's ``reshard_status`` isn't ``None``, or its shard count or layout
+   generation differs from the saved ones, stop the run with
+   ``SOURCE_RESHARDED`` (see Detecting a reshard).
+3. Re-sync bucket-level metadata to D before any object work.
+4. Read counters, mark shards Clean or Dirty.
+
+**Fill (first pass).** Copy everything. no comparison, no deletes. Listing
+and fetching overlap through a bounded queue. *W* shards are listed at once
+feeding *F* shared fetch workers. A failure only skips an object, never
+deletes one.
+
+**Failed objects are never lost.** Delta passes relist only Dirty shards, so
+a shard saved as Clean would never be looked at again, and a failed object
+in it would stay missing. Listing a whole shard again just to find one
+failed object would be expensive, so the tool retries failed objects
+directly and relists only when it must. This applies to every pass, not
+only the fill.
+
+When a shard's listing completes, the tool saves the counter it read before
+the listing, **and** whether any fetch or delete in the shard failed. Each
+failure is put on the failed list with its key and version ID. At the start
+of the next pass:
+
++--------------------+-----------------------+-------------------------------+
+| S's counter        | Failed objects        | What the tool does            |
++====================+=======================+===============================+
+| Unchanged          | None                  | Clean: skip.                  |
++--------------------+-----------------------+-------------------------------+
+| Unchanged          | All on the failed     | Retry just those objects      |
+|                    | list                  | (fetch or delete by key and   |
+|                    |                       | version ID). No listing. If   |
+|                    |                       | all succeed, the shard is     |
+|                    |                       | Clean.                        |
++--------------------+-----------------------+-------------------------------+
+| Unchanged          | Some didn't fit on    | List the shard: the tool      |
+|                    | the failed list (cap  | doesn't know which objects    |
+|                    | ``max_failed_tracked``| failed.                       |
+|                    | reached)              |                               |
++--------------------+-----------------------+-------------------------------+
+| Changed            | Any                   | Dirty: list the shard.        |
++--------------------+-----------------------+-------------------------------+
+
+Example: in pass N, S's shard 7 counter is 1050 (last saved value 1043). The
+shard is listed, object X is missing on D, and its fetch fails. The tool
+saves 1050 with "X failed". In pass N+1, S's counter is still 1050, so S
+hasn't changed; the tool fetches X again and marks the shard Clean, without
+listing it.
+
+After a crash, the shard's listing didn't complete, so nothing new was
+saved. The rerun resumes from the shard's frontier, which never moves past
+an unfinished entry, and lists only the rest of the shard.
+
+**A fetch that fails part-way on D.** ``fetch_remote_obj`` writes an object
+on D in four steps, and the object becomes visible only at the last one:
+
+1. **Data:** the body is streamed from S into tail objects. Nothing points
+   to them yet.
+2. **Index prepare:** a *pending* entry is added to the bucket index;
+   listings don't show it.
+3. **Head:** the head object is written in one atomic operation, with
+   metadata, attributes and the manifest pointing to the tail.
+4. **Index complete:** the entry becomes visible. For a versioned object,
+   the current-version pointer (OLH) is then updated as a separate step.
+
+What happens if the write stops at each step:
+
++-----------------+-----------------------------+-----------------------------+
+| Stops           | With an error (D OSD error, | Process killed (SIGKILL,    |
+|                 | ENOSPC, S connection        | node crash)                 |
+|                 | dropped mid-body)           |                             |
++=================+=============================+=============================+
+| During data (1) | The writer's destructor     | The tail objects are        |
+|                 | (``~RadosWriter()``)        | **orphaned**: they use      |
+|                 | deletes the tail objects    | space but are invisible.    |
+|                 | written so far. The object  | The rerun re-fetches the    |
+|                 | goes on the failed list.    | object under new tail       |
+|                 |                             | names.                      |
++-----------------+-----------------------------+-----------------------------+
+| After index     | The index operation is      | A pending entry with no     |
+| prepare, before | cancelled and the tail      | head remains. The next      |
+| head (2-3)      | deleted.                    | listing of the shard        |
+|                 |                             | removes it                  |
+|                 |                             | (``dir_suggest_changes``),  |
+|                 |                             | so the object counts as     |
+|                 |                             | missing and is fetched      |
+|                 |                             | again.                      |
++-----------------+-----------------------------+-----------------------------+
+| After head,     | The head is written, so the | The pending entry has a     |
+| before index    | object is complete.         | complete head. The next     |
+| complete (3-4)  |                             | listing makes it visible.   |
++-----------------+-----------------------------+-----------------------------+
+| Versioned:      | The version exists, but D's | Same. The end-of-key        |
+| after the       | current version may be      | current-version check in    |
+| version, before | wrong.                      | the next pass re-fetches    |
+| the OLH update  |                             | S's current version.        |
++-----------------+-----------------------------+-----------------------------+
+| After the       |                             | The rerun re-fetches from   |
+| write, before   |                             | the last frontier. Writing  |
+| the checkpoint  |                             | the same version ID again   |
+|                 |                             | replaces it; the old data   |
+|                 |                             | goes to garbage collection. |
++-----------------+-----------------------------+-----------------------------+
+
+So an object on D is either complete or missing and fetched again; it is
+never half-written and visible. Two cases need more than this:
+
+- **Orphaned tail objects** after a hard kill are in no index, so neither
+  ``abort`` nor garbage collection removes them. This is the same leak as a
+  gateway crash mid-upload; ``rgw-orphan-list`` finds them. Run it on D after
+  a migration that was killed.
+- **Corrupted data.** A body that ends early is caught by the size check. A
+  body of the right size with wrong bytes is not. The tool enables
+  ``rgw_sync_obj_etag_verify`` in its own process (``--no-verify-etag`` to
+  turn it off): D computes the MD5 while writing and compares it with S's
+  ETag, rebuilding multipart ETags from the source manifest. Encrypted
+  objects are skipped because D never sees their plaintext. For those,
+  ``verify --checksum`` (V3) is the check.
+
+**Merge (delta passes).** The tool can't load a whole shard into memory, so
+for each Dirty shard it reads S's and D's listings a page at a time and
+compares them as it goes. The unit of comparison is one entry,
+``(key, epoch, version ID)``, in index order. Within a key,
+``get_list_index_key()`` sorts versions by epoch, newest first, then by
+version ID, and D has the same order because fetches keep S's epoch.
+
+1. **Read** one page from S and one page from D, starting at the saved
+   frontier.
+2. **Compare** entries in index order, but only as far as **both** pages
+   reach: ``f = min(src.last_entry, dst.last_entry)``. Beyond ``f`` the tool
+   hasn't seen the other side yet, so it can't tell whether an entry is
+   missing there or just on the next page.
+3. **Save** ``f`` as the shard's frontier. After a crash, the tool continues
+   from there.
+4. **Read the next page** on the side whose page is used up. The other
+   side's remaining entries stay in memory and are compared next round.
+5. **Repeat** until both listings have ended.
+
+Example, with pages of three entries::
+
+   Round 1   S page: a, b, c          D page: a, c, d
+             both reach up to c  ->  compare a, b, c   (b is missing on D: fetch it)
+             S is used up; d stays in memory
+   Round 2   S page: d, e             D: d (left over), then D ends
+             compare d, e            (e is missing on D: fetch it)
+             both listings ended  ->  shard done
+
+**Memory.** At any moment the tool holds at most the current page from each
+side. A key with a million versions simply spans many pages and is handled
+page by page, so memory doesn't depend on how many versions a key has.
+
+**Layout check.** All of this assumes shard *i* holds the same keys on S and
+D. If S resharded while the shard was being listed, shard *i* now contains
+different keys, and the comparison may flag objects as missing that are only
+in another shard. The tool therefore reads S's layout again **before each
+batch of deletes** and after finishing the shard. If it changed, the shard's
+pending deletes are dropped and the run stops with ``SOURCE_RESHARDED``.
+
+**Reconciling entries** (versions matched by ID. null version is ``null``):
+
+- Only on S → fetch at once with ``fetch_remote_obj`` (``copy_if_newer =
+  false``, ``olh_epoch`` from ``VersionedEpoch``, no trace entry). Delete
+  markers via ``RGWRemoveObjCR`` with ID, epoch and mtime.
+- On both, ETag/size/``RgwxMtime``/delete-marker differ → fetch again. An
+  empty ETag on S means unknown: HEAD and compare.
+- On both, equal → skip.
+- Only on D → **don't delete yet**: note it as a delete candidate (see
+  below).
+
+**Deletes wait until the key is finished.** RGW gives each version an
+*epoch*, and within one key the listing shows versions sorted by epoch,
+newest first. Normally a version has the same epoch on S and D, so both
+lists are in the same order. But the epoch can change on S: in a bucket with
+versioning suspended, overwriting an object replaces its ``null`` version and
+gives it a new, higher epoch. After a client overwrites ``photo`` on S, the
+``null`` version moves to the top of S's list, while on D it is still at its
+old place::
+
+   S:  photo null (5),  photo v2 (2),  photo v1 (1)
+   D:  photo v2 (2),    photo v1 (1),  photo null (0)    <- still at the old place
+
+Walking both lists from the top:
+
+1. ``null`` is at the top of S but not at the top of D → copy it to D
+   (correct: it has new content).
+2. ``v2`` and ``v1`` are on both → nothing to do.
+3. D still shows its old ``null`` entry and S has nothing left → it looks
+   like "only on D".
+
+Deleting at step 3 would delete the ``null`` version just copied in step 1,
+and ``photo`` would lose its current content on D. So while going through a
+key, the tool only **notes** delete candidates. When the key is finished on
+both sides, it deletes a candidate only if that version ID **never appeared
+on S** for this key, subject to the delete guards.
+
+**Current version.** Also at the end of the key, the tool checks that the
+same version is marked current (``IsLatest``) on S and D, and re-fetches S's
+current version with its epoch if not. This needs only one entry per side,
+not the key's versions.
+
+**Limits.** The notes are almost always empty or tiny. If they grow past
+``rgw_bucket_migrate_max_key_pending``, the tool stops noting and asks S
+about each candidate directly (``HEAD ?versionId=``), deleting only on 404.
+The notes live only in memory, so the saved frontier never moves past the
+start of a key with notes; after a crash the tool re-reads that key.
+
+**Paging rules** (each prevents skipping or wrongly deleting keys):
+
+1. A shard ends only when ``IsTruncated`` is false.
+2. Resume from ``NextKeyMarker``/``NextVersionIdMarker`` exactly. the null
+   version's marker is literally ``null``.
+3. Use ``encoding-type=url``. decode on receipt, encode on send.
+4. A key has ended only when the next page starts with another key or the
+   listing ends. Only the latest-version check and the pending deletes wait
+   for this.
+5. Compare entries in index order (key with the index comparator, then
+   epoch descending, then version ID). Entries must strictly increase or the
+   shard fails.
+6. Errors and parse failures never mean end-of-listing: retry, then fail the
+   shard.
+7. Normalise: strip ETag quotes, use ``RgwxMtime`` (ns) not ``LastModified``,
+   ignore ``StorageClass``.
+8. A marker that doesn't move for two pages fails the shard (``NO_PROGRESS``).
+
+**Delete guards:**
+
+1. Delete only keys that have ended on both sides, at or below the
+   frontier, where both sides are fully listed.
+2. Stop a shard whose deletes in one pass exceed
+   ``rgw_bucket_migrate_max_delete_pct``.
+3. ENOENT on delete is success.
+4. The internal delete path skips object lock checks, so the tool calls
+   ``verify_object_lock()`` first (governance bypass allowed, as S could only
+   have deleted with one). COMPLIANCE retention or legal hold → not deleted,
+   added to the failed list, ``final`` blocked. D is suspended, so nothing
+   races the check.
