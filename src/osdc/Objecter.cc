@@ -1467,6 +1467,7 @@ void Objecter::_scan_requests(
     if (pool_full_map)
       force_resend_writes = force_resend_writes ||
 	(*pool_full_map)[op->target.base_oloc.pool];
+    const bool was_migration_src = op->target.is_migration_src;
     int r = _calc_target(&op->target, op->snapid);
     switch (r) {
     case RECALC_OP_TARGET_NO_ACTION:
@@ -1474,6 +1475,8 @@ void Objecter::_scan_requests(
 	break;
       // -- fall-thru --
     case RECALC_OP_TARGET_NEED_RESEND:
+      if (was_migration_src)
+	op->sent_to_migration_src = true;
       _session_op_remove(op->session, op);
       need_resend[op->tid] = op;
       _op_cancel_map_check(op);
@@ -2915,6 +2918,8 @@ void Objecter::_kick_requests(OSDSession *session,
     Op *op = p->second;
     ++p;
     if (op->should_resend) {
+      if (op->target.is_migration_src)
+	op->sent_to_migration_src = true;
       if (!op->target.paused)
 	resend[op->tid] = op;
     } else {
@@ -4098,7 +4103,7 @@ int Objecter::_calc_target(op_target_t *t, snapid_t snap, bool any_change)
       bool migrated = false;
       if (!tpi->is_migration_target()) {
         // pool migration has finished
-        migrated = !force_resend;
+        migrated = true;
       } else {
         if (*tpi->migration_src != t->target_oloc.pool) {
           // cascaded pool migration, redirect to latest source pool
@@ -4128,9 +4133,8 @@ int Objecter::_calc_target(op_target_t *t, snapid_t snap, bool any_change)
           actual_pgid = pg_t(actual_ps, pgid.pool());
         }
         if (pi->has_pg_migrated(actual_pgid)) {
-          // PG has finished migration; route forced resends to the source PG
-          // so it can answer idempotently from pg_log/dups or redirect
-          migrated = !force_resend;
+          // PG has finished migration
+          migrated = true;
         } else if (pi->is_pg_migrating(actual_pgid)) {
           // PG is migrating - check watermark
           const auto& iter = pool_migration_watermarks.find(actual_pgid);
@@ -4172,6 +4176,7 @@ int Objecter::_calc_target(op_target_t *t, snapid_t snap, bool any_change)
   ldout(cct,30) << __func__ << "  target pi " << pi
 		<< " pg_num " << pi->get_pg_num() << dendl;
   t->pool_ever_existed = true;
+  t->is_migration_src = pi->is_migration_src();
 
   int size = pi->size;
   int min_size = pi->min_size;
@@ -4633,6 +4638,7 @@ Objecter::MOSDOp *Objecter::_prepare_osd_op(Op *op)
   m->ops = op->ops;
   m->set_mtime(op->mtime);
   m->set_retry_attempt(op->attempts++);
+  m->set_sent_to_migration_src(op->sent_to_migration_src);
 
   if (!op->trace.valid() && cct->_conf->osdc_blkin_trace_all) {
     op->trace.init("op", &trace_endpoint);

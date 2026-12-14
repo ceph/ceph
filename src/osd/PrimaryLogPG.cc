@@ -1882,6 +1882,51 @@ void PrimaryLogPG::do_pg_op(OpRequestRef op, ThreadPool::TPHandle *handle)
       }
       break;
 
+    case CEPH_OSD_OP_PG_POOL_MIGRATION_QUERY:
+      {
+        if (!sent_by_osd(op)) {
+          dout(10) << __func__ << " rejecting PG_POOL_MIGRATION_QUERY from "
+                   << m->get_source() << dendl;
+          result = -EPERM;
+          break;
+        }
+
+        osd_reqid_t reqid;
+        try {
+          decode(reqid, bp);
+        }
+        catch (const ceph::buffer::error& e) {
+          result = -EINVAL;
+          break;
+        }
+
+        pool_migration_dup_t dup;
+        if (!check_in_progress_op(reqid, &dup.version, &dup.user_version,
+                                  &dup.return_code, &dup.op_returns)) {
+          // -ENOENT is final: the target executes the op. That is safe only
+          // because the target queries for objects below a watermark this
+          // PG has published, and the original op can no longer execute
+          // here: every client write either re-runs do_op_impl's migration
+          // redirect check before executing (all pre-lock waits requeue
+          // through do_op), or holds the object's write lock, which stops
+          // the migration copy and source delete from passing the object.
+          // The published (committed) watermark never moves backwards.
+          // A new path that executes a client write without one of these
+          // would let the op run on both pools.
+          result = -ENOENT;
+          break;
+        }
+        if (!already_complete(dup.version)) {
+          dout(10) << __func__ << " " << reqid << " waiting for "
+                   << dup.version << " to commit" << dendl;
+          waiting_for_pool_migration_query[dup.version].push_back(op);
+          op->mark_delayed("waiting for ondisk");
+          return;
+        }
+        encode(dup, osd_op.outdata);
+      }
+      break;
+
     default:
       result = -EINVAL;
       break;
@@ -2612,6 +2657,22 @@ void PrimaryLogPG::do_op_impl(OpRequestRef op, ThreadPool::TPHandle *handle)
 						 op_returns);
 	op->mark_delayed("waiting for ondisk");
       }
+      return;
+    }
+  }
+
+  // A resend the migration source may have applied before the PG moved: ask it
+  // first, as our own log cannot know. Ops behind the query wait for it.
+  if (auto q = pool_migration_queries.find(head);
+      q != pool_migration_queries.end()) {
+    q->second.ops.push_back(op);
+    op->mark_delayed("waiting for pool migration query");
+    return;
+  }
+  if (op->may_write() && m->is_sent_to_migration_src() &&
+      pool_migration_queried.erase(m->get_reqid()) == 0) {
+    if (auto src = pool_migration_source_pool()) {
+      pool_migration_query_source(op, head, *src);
       return;
     }
   }
@@ -12483,6 +12544,11 @@ void PrimaryLogPG::eval_repop(RepGather *repop)
       }
       waiting_for_ondisk.erase(it);
     }
+    auto it_q = waiting_for_pool_migration_query.find(repop->v);
+    if (it_q != waiting_for_pool_migration_query.end()) {
+      requeue_ops(it_q->second, OpWaitingList::POOL_MIGRATION_COMMIT);
+      waiting_for_pool_migration_query.erase(it_q);
+    }
 
     publish_stats_to_osd();
 
@@ -13971,6 +14037,12 @@ void PrimaryLogPG::apply_and_flush_repops(bool requeue)
 	}
 	waiting_for_ondisk.erase(p);
       }
+      auto q = waiting_for_pool_migration_query.find(repop->v);
+      if (q != waiting_for_pool_migration_query.end()) {
+	dout(10) << " also requeuing pool migration queries " << q->second << dendl;
+	rq.splice(rq.end(), q->second);
+	waiting_for_pool_migration_query.erase(q);
+      }
     }
 
     remove_repop(repop);
@@ -13989,9 +14061,19 @@ void PrimaryLogPG::apply_and_flush_repops(bool requeue)
       }
       ceph_assert(waiting_for_ondisk.empty());
     }
+    if (!waiting_for_pool_migration_query.empty()) {
+      for (auto& i : waiting_for_pool_migration_query) {
+        for (auto& j : i.second) {
+          derr << __func__ << ": pool migration query " << *(j->get_req())
+               << " waiting on " << i.first << dendl;
+        }
+      }
+      ceph_assert(waiting_for_pool_migration_query.empty());
+    }
   }
 
   waiting_for_ondisk.clear();
+  waiting_for_pool_migration_query.clear();
 }
 
 void PrimaryLogPG::on_flushed()
@@ -14061,6 +14143,7 @@ void PrimaryLogPG::on_shutdown()
   osd->objecter->op_cancel(tids, -ECANCELED);
 
   cancel_pool_migration_reservation_op();
+  cancel_pool_migration_queries(false);
 
   apply_and_flush_repops(false);
   cancel_log_updates();
@@ -14473,6 +14556,7 @@ void PrimaryLogPG::on_change(ObjectStore::Transaction &t)
     else
       p->second.clear();
   }
+  cancel_pool_migration_queries(is_primary());
   for (auto i = callbacks_for_degraded_object.begin();
        i != callbacks_for_degraded_object.end();
     ) {
@@ -17574,6 +17658,150 @@ void PrimaryLogPG::pool_migration_request_target_reservation() {
         pgref->queue_recovery();
       })));
   }
+}
+
+struct C_PoolMigrationQuery : public Context {
+  PrimaryLogPGRef pg;
+  epoch_t last_peering_reset;
+  uint64_t gen;
+  hobject_t head;
+  ceph::buffer::list bl;
+
+  C_PoolMigrationQuery(PrimaryLogPG *p, uint64_t g, const hobject_t& h)
+    : pg(p), last_peering_reset(p->get_last_peering_reset()), gen(g), head(h)
+  {}
+
+  void finish(int r) override {
+    std::scoped_lock lock(*pg);
+    if (last_peering_reset != pg->get_last_peering_reset() ||
+        gen != pg->pool_migration_query_gen) {
+      return;
+    }
+    pg->pool_migration_query_finish(head, r, bl);
+  }
+};
+
+// The most recent pool whose objects moved here, if it is still in the map.
+// A resend lands within seconds of a routing change, so older sources in a
+// chain are not worth asking.
+std::optional<int64_t> PrimaryLogPG::pool_migration_source_pool() const
+{
+  std::optional<int64_t> src = pool.info.migration_src;
+  if (!src) {
+    for (const auto& [id, pi] : get_osdmap()->get_pools()) {
+      if (pi.migration_target == pool.id) {
+        src = id;  // ascending ids: the last match is the newest
+      }
+    }
+  }
+  if (src && !get_osdmap()->have_pg_pool(*src)) {
+    return std::nullopt;
+  }
+  return src;
+}
+
+void PrimaryLogPG::pool_migration_query_source(
+  OpRequestRef op, const hobject_t& head, int64_t src_pool)
+{
+  const MOSDOp *m = op->get_req<MOSDOp>();
+  auto& q = pool_migration_queries[head];
+  q.ops.push_back(op);
+  op->mark_delayed("waiting for pool migration query");
+
+  ObjectOperation o;
+  o.pg_pool_migration_query(m->get_reqid());
+  auto fin = new C_PoolMigrationQuery(this, pool_migration_query_gen, head);
+  // Addressed by PG id: an object-addressed op to a migrated source PG would
+  // be rerouted by the Objecter to this pool. FAIL_ON_EAGAIN as the Objecter
+  // would otherwise resubmit "not committed yet" for ever.
+  q.tid = osd->objecter->pg_read(
+    m->get_hobj().get_hash(), object_locator_t(src_pool), o, &fin->bl,
+    CEPH_OSD_FLAG_FAIL_ON_EAGAIN,
+    new C_OnFinisher(fin, osd->get_objecter_finisher(get_pg_shard())),
+    nullptr, nullptr);
+  dout(10) << __func__ << " " << m->get_reqid() << " on " << head
+           << " asking pool " << src_pool << " tid " << q.tid << dendl;
+}
+
+void PrimaryLogPG::pool_migration_query_release(const hobject_t& head)
+{
+  auto it = pool_migration_queries.find(head);
+  ceph_assert(it != pool_migration_queries.end());
+  auto ops = std::move(it->second.ops);
+  pool_migration_queries.erase(it);
+  requeue_ops(ops, OpWaitingList::BLOCKED_OBJECT);
+}
+
+void PrimaryLogPG::pool_migration_query_finish(
+  const hobject_t& head, int r, ceph::buffer::list& bl)
+{
+  auto it = pool_migration_queries.find(head);
+  ceph_assert(it != pool_migration_queries.end());
+  it->second.tid = 0;
+  OpRequestRef op = it->second.ops.front();
+  const MOSDOp *m = op->get_req<MOSDOp>();
+  dout(10) << __func__ << " " << m->get_reqid() << " r=" << r << dendl;
+
+  if (r == -EAGAIN || r == -EBUSY || r == -ECANCELED) {
+    // The op stays queued; releasing it later asks again.
+    PrimaryLogPGRef pgref = this;
+    const uint64_t my_gen = pool_migration_query_gen;
+    const double retry =
+      cct->_conf.get_val<double>("osd_pool_migration_retry_interval");
+    std::lock_guard timer_lock(osd->recovery_request_lock);
+    osd->recovery_request_timer.add_event_after(
+      retry,
+      bless_context(new LambdaContext([pgref, my_gen, head](int) {
+        if (my_gen == pgref->pool_migration_query_gen) {
+          pgref->pool_migration_query_release(head);
+        }
+      })));
+    return;
+  }
+
+  if (r == 0) {
+    pool_migration_dup_t dup;
+    try {
+      auto p = bl.cbegin();
+      decode(dup, p);
+    } catch (const ceph::buffer::error&) {
+      r = -EIO;
+    }
+    if (r == 0) {
+      auto ops = std::move(it->second.ops);
+      pool_migration_queries.erase(it);
+      op = ops.front();
+      ops.pop_front();
+      osd->reply_op_error(op, dup.return_code, dup.version, dup.user_version,
+                          dup.op_returns);
+      requeue_ops(ops, OpWaitingList::BLOCKED_OBJECT);
+      return;
+    }
+  }
+
+  // -ENOENT also covers a source pool the Objecter no longer finds.
+  if (r != -ENOENT) {
+    osd->clog->warn() << info.pgid << " pool migration query for "
+                      << m->get_reqid() << " failed: " << cpp_strerror(r)
+                      << "; executing the op";
+  }
+  pool_migration_queried.insert(m->get_reqid());
+  pool_migration_query_release(head);
+}
+
+void PrimaryLogPG::cancel_pool_migration_queries(bool requeue)
+{
+  ++pool_migration_query_gen;
+  for (auto& [head, q] : pool_migration_queries) {
+    if (q.tid) {
+      osd->objecter->op_cancel(q.tid, -ECANCELED);
+    }
+    if (requeue) {
+      requeue_ops(q.ops, OpWaitingList::BLOCKED_OBJECT);
+    }
+  }
+  pool_migration_queries.clear();
+  pool_migration_queried.clear();
 }
 
 void PrimaryLogPG::cancel_pool_migration_reservation_op()

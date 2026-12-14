@@ -341,6 +341,13 @@ struct ObjectOperation {
     encode(source_pg, osd_op.indata);
   }
 
+  // Asks a pool migration source PG whether it has applied a client op.
+  void add_pg_pool_migration_query(int op, const osd_reqid_t& reqid) {
+    using ceph::encode;
+    OSDOp& osd_op = add_op(op);
+    encode(reqid, osd_op.indata);
+  }
+
   // ------
 
   // pg
@@ -376,6 +383,11 @@ struct ObjectOperation {
   void pg_pool_migration_release(const pg_t& source_pg) {
     add_pg_pool_migration_release(CEPH_OSD_OP_PG_POOL_MIGRATION_RELEASE,
                                   source_pg);
+    flags |= CEPH_OSD_FLAG_PGOP;
+  }
+
+  void pg_pool_migration_query(const osd_reqid_t& reqid) {
+    add_pg_pool_migration_query(CEPH_OSD_OP_PG_POOL_MIGRATION_QUERY, reqid);
     flags |= CEPH_OSD_FLAG_PGOP;
   }
 
@@ -1965,6 +1977,8 @@ public:
 
     int osd = -1;      ///< the final target osd, or -1
 
+    bool is_migration_src = false; ///< target pool is a migration source
+
     epoch_t last_force_resend = 0;
 
     op_target_t(const object_t& oid, const object_locator_t& oloc, int flags)
@@ -2143,6 +2157,9 @@ public:
     /// _send_op_account() or add_op_to_splitop_session()); an op retired
     /// before that point must not be un-counted
     bool inflight_accounted = false;
+
+    /// true if an earlier attempt was sent to a migration source and unconfirmed
+    bool sent_to_migration_src = false;
 
     /// true if we should resend this message on failure
     bool should_resend = true;

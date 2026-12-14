@@ -4322,8 +4322,8 @@ void PeeringState::merge_from(
 
   info.last_complete = info.last_update;  // to fake out trim()
   pg_log.reset_recovery_pointers();
-  const bool migration_src = pool.info.is_migration_src();
-  pg_log.trim(info.last_update, info, true, false, migration_src);
+  pg_log.trim(info.last_update, info, true, false,
+	      pool.info.is_migration_src());
 
   vector<PGLog*> log_from;
   for (auto& i : sources) {
@@ -4361,7 +4361,8 @@ void PeeringState::merge_from(
     source->pg_log.roll_forward(&info, handler.get());
     source->info.last_complete = source->info.last_update;  // to fake out trim()
     source->pg_log.reset_recovery_pointers();
-    source->pg_log.trim(source->info.last_update, source->info, true, false, migration_src);
+    source->pg_log.trim(source->info.last_update, source->info, true, false,
+			source->pool.info.is_migration_src());
     log_from.push_back(&source->pg_log);
 
     // combine stats
@@ -5421,7 +5422,8 @@ void PeeringState::append_log(
     // write can result in trim_to being ahead of crt
     trim_to = pg_log.get_can_rollback_to();
   }
-  pg_log.trim(trim_to, info, transaction_applied, async, pool.info.is_migration_src());
+  pg_log.trim(trim_to, info, transaction_applied, async,
+	      pool.info.is_migration_src());
 
   // update the local pg, pg log
   dirty_info = true;
@@ -8575,7 +8577,8 @@ boost::statechart::result PeeringState::ReplicaActive::react(const MTrim& trim)
     // write can result in trim_to being ahead of crt
     trim_to = ps->pg_log.get_can_rollback_to();
   }
-  ps->pg_log.trim(trim.trim_to, ps->info, true, false, ps->pool.info.is_migration_src());
+  ps->pg_log.trim(trim.trim_to, ps->info, true, false,
+		  ps->pool.info.is_migration_src());
   ps->dirty_info = true;
   return discard_event();
 }
