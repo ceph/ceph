@@ -85,13 +85,14 @@ void ECRecoveryBackend::commit_txn_send_replies(
       std::ignore = handle_push_reply(Ref<MOSDPGPushReply>{msgit->second});
       replies.erase(msgit);
     }
-    return seastar::do_for_each(replies, [this] (auto&& kv) {
-      auto [osd, msg] = kv;
-      return pg.get_shard_services().send_to_osd(
+    // A plain loop: replies dies with this lambda, and do_for_each() may
+    // continue after a preemption.
+    for (auto& [osd, msg] : replies) {
+      std::ignore = pg.get_shard_services().send_to_osd(
         osd,
         MessageURef{msg},
         pg.get_osdmap_epoch());
-    });
+    }
   });
 }
 
