@@ -513,7 +513,8 @@ def check_buckets_sync_disabled(zonegroup, buckets):
     given buckets from any other zone, ie that bucket sync is disabled.
     this polls because it can take a few seconds for the disabled state to
     propagate via metadata sync """
-    active_states = ('full-sync', 'incremental-sync')
+    # retry on 'error': a source error can be transient
+    active_states = ('full-sync', 'incremental-sync', 'error')
     zones = zonegroup.zones
     for _ in range(config.checkpoint_retries):
         still_syncing = False
@@ -2767,6 +2768,8 @@ def get_bucket_sync_state(zone, source_zone, bucket_name):
     if not sources:
         return None
     source = sources[0]
+    if 'error' in source:
+        return 'error'
     assert 'sync_state' in source, \
         'missing sync_state in bucket sync status: %r' % source
     return source['sync_state']
