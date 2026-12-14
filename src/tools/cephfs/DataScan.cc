@@ -87,21 +87,23 @@ bool DataScan::parse_kwarg(
     return true;
   } else if (arg == std::string("--worker_n")) {
     std::string err;
-    worker_n = strict_strtoll(val.c_str(), 10, &err);
-    if (!err.empty()) {
+    long long n = strict_strtoll(val.c_str(), 10, &err);
+    if (!err.empty() || n < 0) {
       std::cerr << "Invalid worker number '" << val << "'" << std::endl;
       *r = -EINVAL;
       return false;
     }
+    worker_n = n;
     return true;
   } else if (arg == std::string("--worker_m")) {
     std::string err;
-    worker_m = strict_strtoll(val.c_str(), 10, &err);
-    if (!err.empty()) {
+    long long m = strict_strtoll(val.c_str(), 10, &err);
+    if (!err.empty() || m <= 0) {
       std::cerr << "Invalid worker count '" << val << "'" << std::endl;
       *r = -EINVAL;
       return false;
     }
+    worker_m = m;
     return true;
   } else if (arg == std::string("--filter-tag")) {
     filter_tag = val;
@@ -230,6 +232,16 @@ int DataScan::main(const std::vector<const char*> &args)
 
     // Fall through: unhandled
     std::cerr << "Unknown argument '" << *i << "'" << std::endl;
+    return -EINVAL;
+  }
+
+  // object_list_slice() divides by worker_m; n must be in [0, m).
+  if (worker_m == 0) {
+    std::cerr << "--worker_m must be greater than 0" << std::endl;
+    return -EINVAL;
+  }
+  if (worker_n >= worker_m) {
+    std::cerr << "--worker_n must be in range 0-(worker_m-1)" << std::endl;
     return -EINVAL;
   }
 
