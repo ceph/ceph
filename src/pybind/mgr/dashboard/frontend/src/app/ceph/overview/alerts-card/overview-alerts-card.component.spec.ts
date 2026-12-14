@@ -148,4 +148,38 @@ describe('OverviewAlertsCardComponent', () => {
     expect(svgs.length).toBe(2);
     svgs.forEach((svg) => expect(svg.getAttribute('aria-hidden')).toBe('true'));
   });
+
+  it('should keep badge icon accessibility in sync when compact is toggled', async () => {
+    component.compact = false;
+    mockSvc.emitCounts(3, 1, 2);
+    fixture.detectChanges();
+    await fixture.whenStable();
+    fixture.detectChanges();
+
+    const getSvgs = () =>
+      Array.from(
+        fixture.nativeElement.querySelectorAll('.overview-alerts-card-badge a svg')
+      ) as SVGElement[];
+
+    // Expanded: icons are decorative.
+    getSvgs().forEach((svg) => expect(svg.getAttribute('aria-hidden')).toBe('true'));
+
+    // Collapse: icons must become labelled.
+    fixture.componentRef.setInput('compact', true);
+    fixture.detectChanges();
+    expect(getSvgs().map((svg) => svg.getAttribute('aria-label'))).toEqual(['Critical', 'Warning']);
+    getSvgs().forEach((svg) => {
+      expect(svg.getAttribute('role')).toBe('img');
+      expect(svg.getAttribute('aria-hidden')).toBeNull();
+    });
+
+    // Expand again: icons must be hidden and the stale label removed.
+    fixture.componentRef.setInput('compact', false);
+    fixture.detectChanges();
+    getSvgs().forEach((svg) => {
+      expect(svg.getAttribute('aria-hidden')).toBe('true');
+      expect(svg.getAttribute('aria-label')).toBeNull();
+      expect(svg.getAttribute('role')).toBeNull();
+    });
+  });
 });

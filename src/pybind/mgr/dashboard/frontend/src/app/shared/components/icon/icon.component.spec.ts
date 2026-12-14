@@ -50,4 +50,29 @@ describe('IconComponent', () => {
     expect(svg.getAttribute('aria-label')).toBe('Healthy');
     expect(svg.getAttribute('aria-hidden')).toBeNull();
   });
+
+  it('should update accessibility attributes when the label changes', () => {
+    const svg = renderIcon();
+
+    // Initially decorative.
+    expect(svg.getAttribute('aria-hidden')).toBe('true');
+    expect(svg.getAttribute('aria-label')).toBeNull();
+    expect(svg.getAttribute('role')).toBeNull();
+
+    // Change to an informative icon.
+    component.ariaLabel = 'Healthy';
+    fixture.detectChanges();
+
+    expect(svg.getAttribute('aria-label')).toBe('Healthy');
+    expect(svg.getAttribute('role')).toBe('img');
+    expect(svg.getAttribute('aria-hidden')).toBeNull();
+
+    // Change back to a decorative icon.
+    component.ariaLabel = '';
+    fixture.detectChanges();
+
+    expect(svg.getAttribute('aria-hidden')).toBe('true');
+    expect(svg.getAttribute('aria-label')).toBeNull();
+    expect(svg.getAttribute('role')).toBeNull();
+  });
 });
