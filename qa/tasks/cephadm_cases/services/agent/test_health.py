@@ -87,19 +87,25 @@ class TestAgentHealth(AgentTestCase):
         host = self.host_names[-1]
         unit = self.agent_unit(host)
         remote = self.remote_for(host)
+        name = self.agents()[host]['daemon_name']
         since = remote.sh(['date', '+%Y-%m-%d %H:%M:%S']).strip()
         remote.run(args=['sudo', 'truncate', '-s', '0', f'{self.agent_dir(host)}/listener.crt'])
-        self.systemctl(host, 'restart', unit, check=False)
+        try:
+            self.systemctl(host, 'restart', unit, check=False)
 
-        def restarts() -> int:
-            out = self.systemctl(host, 'show', '-p', 'NRestarts', '--value', unit,
-                                 check=False).stdout.getvalue().strip()
-            return int(out or 0)
-        self.poll(f'agent on {host} exits and is restarted', lambda: restarts() >= 1,
-                  timeout=120, period=5)
-        journal = remote.sh(['sudo', 'journalctl', '-u', unit, '--since', since, '--no-pager'])
-        self.assertIn('Failed to start agent listener', journal, journal[-3000:])
-        self.orch('daemon', 'redeploy', self.agents()[host]['daemon_name'])
+            def restarts() -> int:
+                out = self.systemctl(host, 'show', '-p', 'NRestarts', '--value', unit,
+                                     check=False).stdout.getvalue().strip()
+                return int(out or 0)
+            self.poll(f'agent on {host} exits and is restarted', lambda: restarts() >= 1,
+                      timeout=120, period=5)
+            journal = remote.sh(['sudo', 'journalctl', '-u', unit, '--since', since,
+                                 '--no-pager'])
+            self.assertIn('Failed to start agent listener', journal, journal[-3000:])
+        finally:
+            # whatever failed above: only a redeploy writes the certificate
+            # again (starting the agent, as tearDown does, would not)
+            self.orch('daemon', 'redeploy', name)
         self.poll(f'listener certificate written again on {host}',
                   lambda: bool(self.agent_file(host, 'listener.crt').strip()),
                   timeout=300, period=10)
