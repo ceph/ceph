@@ -69,12 +69,23 @@ class TestAgentOwnership(AgentTestCase):
         self.hold_checks('an agent on every host', self.agents_checks, seconds=90)
 
     def test_use_agent_back_on_while_removal_pending(self) -> None:
-        """Turning use_agent back on right after turning it off, while the
-        agent spec is still pending removal, keeps (or brings back) the
-        agents on every host. Before the fix the spec stayed deleted: the
-        agents went away and never came back."""
+        """Turning use_agent back on while the agent spec is pending removal
+        (marked deleted, its agents being removed one host at a time)
+        brings the agents back on every host. Before the fix the spec
+        stayed deleted: the agents went away and never came back.
+
+        use_agent is only turned back on once cephadm has removed at least
+        one agent, and while some are left: flipping it straight back
+        usually happens before the serve loop sees it off at all, and then
+        nothing is tested."""
+        n = len(self.host_names)
         self.use_agent(False)
+        self.poll('agent removal under way', lambda: len(self.daemons_of_type(AGENT)) < n,
+                  timeout=300, period=2, kick=False)
+        left = len(self.daemons_of_type(AGENT))
         self.use_agent(True)
+        self.assertGreater(left, 0, 'every agent was already removed when use_agent was turned '
+                                    'back on: the pending-removal window was missed')
         self.wait_agents()
         self.assert_default_spec()
         self.hold_checks('an agent on every host', self.agents_checks, seconds=120)
