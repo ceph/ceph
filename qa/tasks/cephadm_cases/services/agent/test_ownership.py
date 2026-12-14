@@ -10,9 +10,15 @@ Run by the orch/cephadm/services/agent suite (ownership facet); shared
 helpers live in common.py.
 """
 
+import logging
+
 from tasks.cephadm_cases.services.agent.common import AGENT, AgentTestCase
 
+log = logging.getLogger(__name__)
+
 MANAGED_BY = 'managed by the mgr/cephadm/use_agent setting'
+# tries to catch the agent spec pending removal (see the test)
+WINDOW_ATTEMPTS = 3
 
 
 class TestAgentOwnership(AgentTestCase):
@@ -77,15 +83,23 @@ class TestAgentOwnership(AgentTestCase):
         use_agent is only turned back on once cephadm has removed at least
         one agent, and while some are left: flipping it straight back
         usually happens before the serve loop sees it off at all, and then
-        nothing is tested."""
+        nothing is tested. If every agent is gone before the poll sees one
+        go (a missed window, not a cephadm bug), the cluster is put back and
+        it is tried again, up to WINDOW_ATTEMPTS times."""
         n = len(self.host_names)
-        self.use_agent(False)
-        self.poll('agent removal under way', lambda: len(self.daemons_of_type(AGENT)) < n,
-                  timeout=300, period=2, kick=False)
-        left = len(self.daemons_of_type(AGENT))
-        self.use_agent(True)
-        self.assertGreater(left, 0, 'every agent was already removed when use_agent was turned '
-                                    'back on: the pending-removal window was missed')
+        for attempt in range(1, WINDOW_ATTEMPTS + 1):
+            self.use_agent(False)
+            self.poll('agent removal under way', lambda: len(self.daemons_of_type(AGENT)) < n,
+                      timeout=300, period=2, kick=False)
+            left = len(self.daemons_of_type(AGENT))
+            self.use_agent(True)
+            if left > 0:
+                break
+            log.info('attempt %d: every agent was removed before use_agent was turned back '
+                     'on (pending-removal window missed), retrying', attempt)
+            self.wait_agents()
+            self.wait_reports()
+        self.assertGreater(left, 0, f'pending-removal window missed {WINDOW_ATTEMPTS} times')
         self.wait_agents()
         self.assert_default_spec()
         self.hold_checks('an agent on every host', self.agents_checks, seconds=120)
