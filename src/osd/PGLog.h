@@ -25,6 +25,7 @@
 #include "osd_types.h"
 #include "os/ObjectStore.h"
 
+#include <algorithm>
 #include <iosfwd>
 #include <map>
 #include <memory>
@@ -132,6 +133,20 @@ struct PGLog : DoutPrefixProvider {
   }
   CephContext *get_cct() const override {
     return cct;
+  }
+
+  /// The number of log entries a PG keeps, given its share of the OSD's
+  /// osd_target_pg_log_entries_per_osd: at most osd_max_pg_log_entries,
+  /// then at least osd_min_pg_log_entries. The minimum wins when it is set
+  /// above the maximum, as qa/tasks/lost_unfound.py does to keep a long log.
+  /// Used by the classic and the crimson OSD. (std::clamp() would require
+  /// min <= max.) The values are narrowed to unsigned before they are
+  /// compared, as OSDService::get_target_pg_log_entries() always did.
+  static unsigned bound_target_log_entries(uint64_t per_pg,
+                                           uint64_t min_entries,
+                                           uint64_t max_entries) {
+    return std::max<unsigned>(std::min<unsigned>(per_pg, max_entries),
+                              min_entries);
   }
 
   enum NonPrimary : bool {

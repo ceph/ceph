@@ -401,9 +401,11 @@ unsigned PG::get_target_pg_log_entries() const
     // will work out.
     const unsigned max_pg_log_entries =
       local_conf().get_val<uint64_t>("osd_max_pg_log_entries");
-    return std::clamp(local_target / local_num_pgs,
-		      min_pg_log_entries,
-		      max_pg_log_entries);
+    // not std::clamp(): osd_min_pg_log_entries may be set above
+    // osd_max_pg_log_entries, and then it wins, as in the classic OSD
+    return PGLog::bound_target_log_entries(local_target / local_num_pgs,
+					   min_pg_log_entries,
+					   max_pg_log_entries);
   } else {
     // fall back to a per-pg value.
     return min_pg_log_entries;

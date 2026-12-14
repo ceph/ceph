@@ -9889,10 +9889,10 @@ unsigned OSDService::get_target_pg_log_entries() const
     // for primary PGs, we'll normally be responsible for a mix of
     // primary and replica PGs (for the same pool(s) even), so this
     // will work out.
-    return std::max<unsigned>(
-      std::min<unsigned>(target / num_pgs,
-			 cct->_conf->osd_max_pg_log_entries),
-      cct->_conf->osd_min_pg_log_entries);
+    return PGLog::bound_target_log_entries(
+      target / num_pgs,
+      cct->_conf->osd_min_pg_log_entries,
+      cct->_conf->osd_max_pg_log_entries);
   } else {
     // fall back to a per-pg value.
     return cct->_conf->osd_min_pg_log_entries;
