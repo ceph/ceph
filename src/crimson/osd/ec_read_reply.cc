@@ -38,25 +38,20 @@ void merge_ec_sub_read_reply(
       buffers_read.insert_in_shard(from.shard, offset, buffer_list);
     }
   }
+  // Only the replying shard's reads are done: the other shards' replies
+  // may still be on their way. A fast read checks after each reply whether
+  // the shards it has are enough to decode.
   for (auto &&[hoid, req]: to_read) {
     if (!complete_map.contains(hoid)) {
       complete_map.emplace(hoid, &sinfo);
     }
     auto &complete = complete_map.at(hoid);
-    for (auto &&[shard, read]: std::as_const(req.shard_reads)) {
-      if (complete.errors.contains(read.pg_shard)) continue;
-
-      complete.processed_read_requests[shard].union_of(read.extents);
-
-      if (!complete_map.contains(hoid) ||
-        !complete.buffers_read.contains(shard)) {
-        if (!read.extents.empty()) continue; // Complete the actual read first.
-
-        // If we are first here, populate the completion.
-        if (!complete_map.contains(hoid)) {
-          complete_map.emplace(hoid, ECCommon::read_result_t(&sinfo));
-        }
-      }
+    if (!req.shard_reads.contains(from.shard)) {
+      continue;
+    }
+    const auto &read = req.shard_reads.at(from.shard);
+    if (!complete.errors.contains(from)) {
+      complete.processed_read_requests[from.shard].union_of(read.extents);
     }
   }
   // 2. attrs
