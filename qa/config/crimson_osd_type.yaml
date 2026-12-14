@@ -47,3 +47,10 @@ teuthology:
     - msgr-v1
     # crimson-osd is not run under valgrind
     - osd-valgrind
+    # the monitor refuses 'osd tier add' for a crimson pool
+    - cache-tiering
+  # what crimson lacks for now. teuthology-suite --include-unsupported-yet
+  # schedules these jobs too, to find out what has since become available.
+  unsupported_yet:
+    # set-redirect, set-chunk, tier-promote/flush/evict: "op not supported"
+    - manifest-ops
