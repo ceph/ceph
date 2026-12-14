@@ -4,6 +4,10 @@
  Librbd (Python)
 ================
 
+.. meta::
+   :description: Use the rbd Python module to connect to a cluster and create, open, write to and inspect RBD images, with the reference for the RBD, Image and SnapIterator classes.
+   :ceph-page-type: reference
+
 .. highlight:: python
 
 The ``rbd`` python module provides file-like access to RBD images.

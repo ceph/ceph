@@ -2,6 +2,10 @@
  QEMU and Block Devices
 ========================
 
+.. meta::
+   :description: Create images and attach them to virtual machines that run on QEMU with KVM (Kernel-based Virtual Machine).
+   :ceph-page-type: procedure
+
 .. index:: Ceph Block Device; QEMU KVM
 
 The most frequent Ceph Block Device use case involves providing block device

@@ -2,6 +2,10 @@
 Configuring the iSCSI Target using Ansible
 ==========================================
 
+.. meta::
+   :description: Install the Ceph iSCSI gateway with ceph-ansible: list the gateway nodes in the inventory, set the pool and API variables in iscsigws.yml, run the playbook, and manage or purge the configuration.
+   :ceph-page-type: procedure
+
 .. include:: iscsi-deprecation.inc.rst
 
 The Ceph iSCSI gateway is the iSCSI target node and also a Ceph client

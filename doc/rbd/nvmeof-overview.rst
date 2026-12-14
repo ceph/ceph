@@ -4,6 +4,10 @@
  Ceph NVMe-oF Gateway
 ======================
 
+.. meta::
+   :description: How Ceph NVMe-oF gateways export RBD images over NVMe/TCP to Linux and VMware hosts, and how a gateway group provides high availability, scales out and supports discovery.
+   :ceph-page-type: concept
+
 Storage administrators can install and configure NVMe over Fabrics (NVMe-oF)
 gateways for a Ceph cluster. With Ceph NVMe-oF gateways, you can run a fully
 integrated block storage infrastructure with all features and benefits of a

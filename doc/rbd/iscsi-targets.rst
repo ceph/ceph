@@ -2,6 +2,10 @@
 iSCSI Targets
 =============
 
+.. meta::
+   :description: The requirements for a Ceph iSCSI gateway deployment, and the choice between Ansible and the command-line interface to install and configure the gateway.
+   :ceph-page-type: assembly
+
 .. include:: iscsi-deprecation.inc.rst
 
 Traditionally, block-level access to a Ceph storage cluster has been

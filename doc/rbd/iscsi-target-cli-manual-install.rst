@@ -2,6 +2,10 @@
 Manual ceph-iscsi Installation
 ==============================
 
+.. meta::
+   :description: Install tcmu-runner and ceph-iscsi from their Git repositories, and rtslib-fb, configshell-fb and targetcli-fb from distribution packages, on each iSCSI gateway node with a compatible kernel.
+   :ceph-page-type: procedure
+
 .. include:: iscsi-deprecation.inc.rst
 
 **Requirements**
