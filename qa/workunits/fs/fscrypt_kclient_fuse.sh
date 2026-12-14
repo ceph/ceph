@@ -44,7 +44,7 @@ unlock_dir() {
 generate_tree() {
 	DIR=$1
 	cd $DIR
-	wget -O linux.tar.xz http://download.ceph.com/qa/linux-6.5.11.tar.xz
+	wget -O linux.tar.xz https://download.ceph.com/qa/linux-6.19.6.tar.xz
 	mkdir linux
 	cd linux
 	tar xJf ../linux.tar.xz
