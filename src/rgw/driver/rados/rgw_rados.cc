@@ -8137,12 +8137,6 @@ int RGWRados::set_attrs(const DoutPrefixProvider *dpp, RGWObjectCtx* octx, RGWBu
   RGWRados::Bucket bop(this, bucket_info);
   RGWRados::Bucket::UpdateIndex index_op(&bop, obj);
 
-  if (bucket_info.versioned() && obj.key.instance.empty()) {
-    // The data key is normalized, but replication must explicitly fetch the
-    // null version instead of following the source's current-version OLH.
-    index_op.set_bilog_flags(RGW_BILOG_FLAG_VERSIONED_OP | RGW_BILOG_NULL_VERSION);
-  }
-
   if (state) {
     string tag;
     append_rand_alpha(cct, tag, tag, 32);
@@ -8763,9 +8757,17 @@ int RGWRados::Bucket::UpdateIndex::complete(const DoutPrefixProvider *dpp, int64
 
   const bool add_log = log_op && store->svc.zone->need_to_log_data();
 
+  // Both set_attrs() and replicated writes reach this ADD with an empty
+  // instance for the null version. The next zone must not follow the OLH.
+  uint16_t flags = bilog_flags;
+  if (log_op && obj.key.instance.empty() && obj.key.ns.empty() &&
+      target->bucket_info.versioned()) {
+    flags |= RGW_BILOG_FLAG_VERSIONED_OP | RGW_BILOG_NULL_VERSION;
+  }
+
   ret = store->cls_obj_complete_add(dpp, target->bucket_info, *bs, obj, optag,
                                     poolid, epoch, ent, category,
-                                    remove_objs, bilog_flags, y, zones_trace,
+                                    remove_objs, flags, y, zones_trace,
                                     log_op);
   if (add_log) {
     ret = add_datalog_entry(dpp, store->svc.datalog_rados,
@@ -11504,7 +11506,7 @@ int RGWRados::cls_obj_complete_op(const DoutPrefixProvider* dpp,
       rgw_bucket_dir_entry bilog_ent = ent;
       bilog_ent.ver = ver;
       bilog_handler.add_maybe_flush(
-        op_issuer.op, bilog_ent, zones_trace, bilog_flags);
+        op_issuer.op, bilog_ent, zones_trace, op_issuer.bilog_flags);
       int flush_r = bilog_handler.flush(y);
       if (flush_r < 0) {
         ldout_bitx_c(bitx, cct, 0) << "ERROR: " << __func__
