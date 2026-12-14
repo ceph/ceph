@@ -15,10 +15,13 @@ Run by the orch/cephadm/services/agent suite (open-issues facet); shared
 helpers live in common.py.
 """
 
+import logging
 import time
 import unittest
 
 from tasks.cephadm_cases.services.agent.common import AgentTestCase
+
+log = logging.getLogger(__name__)
 
 # well under the unit's TimeoutStopSec (30s), well over a clean exit
 STOP_WITHIN = 10
@@ -41,6 +44,9 @@ class TestAgentOpenIssues(AgentTestCase):
             self.systemctl(host, 'start', unit, check=False)
         journal = self.remote_for(host).sh(
             ['sudo', 'journalctl', '-u', unit, '--since', since, '--no-pager'])
+        # an expected failure hides its reason: say what was measured, so a
+        # failure for another reason (a broken step) can be told apart
+        log.info('agent stop took %.1fs; SIGKILL in journal: %s', took, 'SIGKILL' in journal)
         self.assertNotIn('SIGKILL', journal, journal[-2000:])
         self.assertNotIn('State \'stop-sigterm\' timed out', journal, journal[-2000:])
         self.assertLess(took, STOP_WITHIN, f'stopping the agent took {took:.0f}s')
