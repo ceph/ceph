@@ -886,17 +886,17 @@ class RGWFetchAllMetaCR : public RGWCoroutine {
 
   string marker;
 
-  map<uint32_t, rgw_meta_sync_marker>& markers;
+  rgw_meta_sync_status& sync_status;
 
   RGWSyncTraceNodeRef tn;
 
 public:
   RGWFetchAllMetaCR(RGWMetaSyncEnv *_sync_env, int _num_shards,
-                    map<uint32_t, rgw_meta_sync_marker>& _markers,
+                    rgw_meta_sync_status& _sync_status,
                     RGWSyncTraceNodeRef& _tn_parent) : RGWCoroutine(_sync_env->cct), sync_env(_sync_env),
 						      num_shards(_num_shards),
 						      ret_status(0), lease_cr(nullptr), lease_stack(nullptr),
-                                                      lost_lock(false), failed(false), markers(_markers) {
+                                                      lost_lock(false), failed(false), sync_status(_sync_status) {
     tn = sync_env->sync_tracer->add_node(_tn_parent, "fetch_all_meta");
   }
 
@@ -1024,7 +1024,7 @@ public:
         }
       }
       if (!failed) {
-        for (map<uint32_t, rgw_meta_sync_marker>::iterator iter = markers.begin(); iter != markers.end(); ++iter) {
+        for (auto iter = sync_status.sync_markers.begin(); iter != sync_status.sync_markers.end(); ++iter) {
           int shard_id = (int)iter->first;
           rgw_meta_sync_marker& marker = iter->second;
           marker.total_entries = entries_index->get_total_entries(shard_id);
@@ -2427,7 +2427,7 @@ int RGWRemoteMetaLog::run_sync(const DoutPrefixProvider *dpp, optional_yield y, 
     switch ((rgw_meta_sync_info::SyncState)sync_status.sync_info.state) {
       case rgw_meta_sync_info::StateBuildingFullSyncMaps:
         tn->log(20, "building full sync maps");
-        r = run(dpp, new RGWFetchAllMetaCR(&sync_env, num_shards, sync_status.sync_markers, tn));
+        r = run(dpp, new RGWFetchAllMetaCR(&sync_env, num_shards, sync_status, tn));
         if (r == -EBUSY || r == -EIO) {
           backoff.backoff_sleep();
           continue;
