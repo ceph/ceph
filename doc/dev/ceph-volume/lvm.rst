@@ -85,6 +85,10 @@ Example::
 
 ``encrypted``
 -------------
+Whether this logical volume is opened with LUKS. The tag is stored on each
+LV. ``lvm activate`` reads it from the LV being opened and, when the tag is
+absent, follows the block LV.
+
 Example for enabled encryption with ``luks``::
 
     ceph.encrypted=1

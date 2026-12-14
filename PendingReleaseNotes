@@ -301,6 +301,12 @@
   skips the slower BlueStore discard phase, reducing mkfs time on
   very large namespaces.
 
+* ceph-volume: ``lvm activate`` now uses each logical volume's own
+  ``ceph.encrypted`` tag. An encrypted data LV activates with a cleartext db
+  or wal LV instead of linking ``block.db`` or ``block.wal`` at a missing
+  ``/dev/mapper`` path. A db or wal LV with no ``ceph.encrypted`` tag still
+  follows the data LV.
+
 * RGW: Omap backing for the RGW Datalog is deprecated and support will be removed in a future version.
 
   * The ``rgw default data log backing`` option is removed and it is no longer
