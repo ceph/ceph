@@ -24,3 +24,34 @@ set_target_properties(rados-percolator PROPERTIES
 
 install(TARGETS rados-percolator DESTINATION ${CMAKE_INSTALL_LIBDIR})
 
+if(WITH_TESTS)
+  add_executable(ceph_test_rados_percolator
+    test_rados_percolator.cc)
+  target_include_directories(ceph_test_rados_percolator
+    PRIVATE
+      ${CMAKE_SOURCE_DIR}/src)
+  target_link_libraries(ceph_test_rados_percolator
+    rados-percolator
+    rados-tso
+    librados
+    Threads::Threads)
+
+  add_executable(ceph_test_rados_percolator_bank
+    test_rados_percolator_bank.cc)
+  target_link_libraries(ceph_test_rados_percolator_bank
+    rados-percolator
+    rados-tso
+    librados
+    Threads::Threads)
+
+  install(TARGETS
+    ceph_test_rados_percolator
+    ceph_test_rados_percolator_bank
+    DESTINATION ${CMAKE_INSTALL_BINDIR})
+
+  if(TARGET tests)
+    add_dependencies(tests
+      ceph_test_rados_percolator
+      ceph_test_rados_percolator_bank)
+  endif()
+endif()
