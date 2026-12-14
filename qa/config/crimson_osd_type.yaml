@@ -45,3 +45,5 @@ teuthology:
   unsupported:
     # the crimson messenger implements only the msgr2 protocol
     - msgr-v1
+    # crimson-osd is not run under valgrind
+    - osd-valgrind
