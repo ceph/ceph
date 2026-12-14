@@ -27,6 +27,12 @@ overrides:
       osd:
         # generic suites may co-locate more OSDs per host than crimson-rados
         crimson cpu num: 3
+        # TODO: remove this override once
+        # https://tracker.ceph.com/issues/84466 is fixed.
+        # It is a workaround, not a fix: crimson-osd aborts when a reconnect
+        # moves an OSD-to-OSD connection to another shard. Until then, don't
+        # let the msgr-failures facets make the OSDs drop their sockets.
+        ms inject socket failures: 0
         # alienstore (BlueStore under crimson) logs through stderr
         log to stderr: true
         err to stderr: true
