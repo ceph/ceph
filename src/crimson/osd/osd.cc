@@ -1095,11 +1095,85 @@ bool is_osd_message_type(int type)
 }
 } // anonymous namespace
 
+namespace {
+using dispatch_ordering_t = OSDConnectionPriv::dispatch_ordering_t;
+
+// Takes seq's turn on the home core. Only for a message that does not run:
+// co_await can yield after the turn is taken.
+seastar::future<> wait_for_turn(
+  const crimson::net::Connection &conn,
+  dispatch_ordering_t &ordering,
+  dispatch_ordering_t::seq_t seq)
+{
+  LOG_PREFIX(OSD::wait_for_turn);
+  while (!ordering.proceed_or_wait(seq)) {
+    DEBUG("{} message {} waits for {}", conn, seq, ordering.get_in_seq());
+    co_await ordering.wait(seq);
+  }
+}
+
+// Takes seq's turn without running its message, so that the connection's
+// later messages do not wait for it for ever.
+seastar::future<> skip_on_home_core(
+  core_id_t home_core,
+  dispatch_ordering_t::seq_t seq,
+  crimson::net::ConnectionRef conn)
+{
+  LOG_PREFIX(OSD::skip_on_home_core);
+  // conn keeps the connection and its OSDConnectionPriv alive
+  const crimson::net::Connection &c = *conn;
+  auto &ordering = get_osd_priv(&*conn).dispatch_ordering;
+  std::exception_ptr eptr;
+  try {
+    co_await seastar::smp::submit_to(home_core, [&c, &ordering, seq] {
+      return wait_for_turn(c, ordering, seq);
+    });
+    WARN("{} skipped message {}", c, seq);
+    co_return;
+  } catch (...) {
+    eptr = std::current_exception();
+  }
+  // every later message of the connection would wait for this one
+  ceph_abort_msg(fmt::format(
+    "{} cannot skip message {} on core {}: {}", c, seq, home_core, eptr));
+}
+} // anonymous namespace
+
 std::optional<seastar::future<>>
 OSD::ms_dispatch(crimson::net::ConnectionRef conn, MessageRef m)
 {
+  LOG_PREFIX(OSD::ms_dispatch);
   if (pg_shard_manager.is_stopping()) {
     return seastar::now();
+  }
+  if (conn->has_user_private() && is_osd_message_type(m->get_type())) {
+    auto &priv = get_osd_priv(&*conn);
+    auto seq = priv.dispatch_ordering.prepare_submit();
+    if (priv.home_core != seastar::this_shard_id() ||
+        !priv.dispatch_ordering.proceed_or_wait(seq)) {
+      // Run on home_core, after earlier messages. From here on seq must
+      // take its turn there, whether its message runs or not.
+      if (priv.home_core != seastar::this_shard_id() &&
+          !priv.forwarding_logged) {
+        priv.forwarding_logged = true;
+        INFO("{} runs its messages from core {} on its home core {}",
+             *conn, seastar::this_shard_id(), priv.home_core);
+      }
+      if (gate.is_closed()) {
+        // Not expected: stop() closes the gates after set_stopping()
+        WARN("{} the OSD gate is closed, skipping message {}",
+             *conn, seq);
+        std::ignore = skip_on_home_core(priv.home_core, seq, conn);
+        return seastar::now();
+      }
+      gate.dispatch_in_background(
+          "dispatch_on_home_core", *this,
+          [this, home_core=priv.home_core, seq, conn, m=std::move(m)]() mutable {
+        return dispatch_on_home_core(
+          home_core, seq, std::move(conn), std::move(m));
+      });
+      return seastar::now();
+    }
   }
   auto maybe_ret = do_ms_dispatch(conn, std::move(m));
   if (!maybe_ret.has_value()) {
@@ -1111,6 +1185,71 @@ OSD::ms_dispatch(crimson::net::ConnectionRef conn, MessageRef m)
     return std::move(ret);
   });
   return seastar::now();
+}
+
+seastar::future<> OSD::dispatch_on_home_core(
+  core_id_t home_core,
+  OSDConnectionPriv::dispatch_ordering_t::seq_t seq,
+  crimson::net::ConnectionRef conn,
+  MessageRef m)
+{
+  LOG_PREFIX(OSD::dispatch_on_home_core);
+  std::exception_ptr eptr;
+  try {
+    if (home_core == seastar::this_shard_id()) {
+      co_await dispatch_in_order(seq, conn, std::move(m));
+    } else {
+      DEBUG("{} running {} on the connection's home core {}",
+            *conn, *m, home_core);
+      auto f_conn = co_await conn.get_foreign();
+      co_await seastar::smp::submit_to(home_core,
+          [this, seq, f_conn=std::move(f_conn), m=std::move(m)]() mutable {
+        return dispatch_in_order(
+          seq, make_local_shared_foreign(std::move(f_conn)), std::move(m));
+      });
+    }
+    co_return;
+  } catch (...) {
+    eptr = std::current_exception();
+  }
+  // dispatch_in_order() fails only before seq takes its turn
+  ERROR("{} cannot run message {} on core {}: {}",
+        *conn, seq, home_core, eptr);
+  co_await skip_on_home_core(home_core, seq, std::move(conn));
+}
+
+seastar::future<> OSD::dispatch_in_order(
+  OSDConnectionPriv::dispatch_ordering_t::seq_t seq,
+  crimson::net::ConnectionRef conn,
+  MessageRef m)
+{
+  auto &priv = get_osd_priv(&*conn);
+  ceph_assert(priv.home_core == seastar::this_shard_id());
+  // Not co_await wait_for_turn(): co_await on a ready future can yield on
+  // need_preempt(), and a later message could then run first.
+  auto &ordering = priv.dispatch_ordering;
+  while (!ordering.proceed_or_wait(seq)) {
+    LOG_PREFIX(OSD::dispatch_in_order);
+    DEBUG("{} message {} waits for {}", *conn, seq, ordering.get_in_seq());
+    co_await ordering.wait(seq);
+  }
+  // seq has its turn: nothing below may throw or wait, or the next
+  // message could run first.
+  if (pg_shard_manager.is_stopping()) {
+    co_return;
+  }
+  std::optional<seastar::future<>> ret;
+  try {
+    ret = do_ms_dispatch(conn, std::move(m));
+  } catch (...) {
+    ret = seastar::make_exception_future<>(std::current_exception());
+  }
+  // ms_dispatch() sends only is_osd_message_type() messages here
+  ceph_assert(ret.has_value());
+  gate.dispatch_in_background(
+      __func__, *this, [fut=std::move(*ret)]() mutable {
+    return std::move(fut);
+  });
 }
 
 std::optional<seastar::future<>>
@@ -1248,7 +1387,8 @@ OSD::do_ms_dispatch(
 
 void OSD::ms_handle_reset(crimson::net::ConnectionRef conn, bool is_replace)
 {
-  // Runs on the connection's home core. Disconnect every watch reachable over
+  // Runs on the connection's I/O core; watches are only on lossy client
+  // connections, which do not move. Disconnect every watch reachable over
   // this connection so notifies buffer (and are replayed on reconnect) and the
   // watch timeout can eventually reap it -- mirrors classic
   // WatchConState::reset() driven from OSD::ms_handle_reset(). Fire-and-forget:
@@ -1266,6 +1406,22 @@ void OSD::ms_handle_reset(crimson::net::ConnectionRef conn, bool is_replace)
     return;
   }
   std::ignore = priv.watch_conn_state->reset(&*conn).finally([conn] {});
+}
+
+void OSD::ms_handle_shard_change(
+  crimson::net::ConnectionRef conn,
+  seastar::shard_id new_shard,
+  bool is_accept_or_connect)
+{
+  LOG_PREFIX(OSD::ms_handle_shard_change);
+  if (!conn->has_user_private()) {
+    return;
+  }
+  // nothing to move: ms_dispatch() runs the messages on home_core
+  get_osd_priv(&*conn).forwarding_logged = false;
+  INFO("{} moves from core {} to core {}, its messages run on core {}",
+       *conn, seastar::this_shard_id(), new_shard,
+       get_osd_priv(&*conn).home_core);
 }
 
 void OSD::ms_handle_remote_reset(crimson::net::ConnectionRef conn)
