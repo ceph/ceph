@@ -28,3 +28,12 @@ target_link_libraries(ceph-tso
   ceph-common)
 
 install(TARGETS ceph-tso DESTINATION bin)
+
+if(WITH_TESTS)
+  add_executable(ceph_test_radostso
+    test_radostso.cc)
+  target_link_libraries(ceph_test_radostso
+    rados-tso
+    librados
+    Threads::Threads)
+endif()
