@@ -476,6 +476,18 @@ int execute_remove_image(const po::variables_map &vm,
                                      image_io_ctx, image_id.c_str());
   }
   if (r < 0) {
+    if (r == -ENOLINK) {
+      std::cerr << "rbd: cannot remove image " << image_pool_name << "/"
+                << (image_namespace_name.empty() ? "" :
+                    image_namespace_name + "/")
+                << (image_id.empty() ? image_name : image_id)
+                << " from group " << group_pool_name << "/"
+                << (group_namespace_name.empty() ? "" :
+                    group_namespace_name + "/")
+                << group_name << ": image is not a member of the group"
+                << std::endl;
+      return r;
+    }
     std::cerr << "rbd: remove image error: " << cpp_strerror(r) << std::endl;
     return r;
   }

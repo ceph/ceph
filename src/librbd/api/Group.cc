@@ -19,6 +19,7 @@
 #include "librbd/internal.h"
 #include "librbd/io/AioCompletion.h"
 
+#include <algorithm>
 #include <shared_mutex> // for std::shared_lock
 
 #define dout_subsys ceph_subsys_rbd
@@ -1652,7 +1653,35 @@ int Group<I>::group_image_remove(librados::IoCtx& group_ioctx,
 
   cls::rbd::GroupImageSpec spec(image_id, image_ioctx.get_id());
 
-  int r = cls_client::group_image_set(&group_ioctx, group_header_oid,
+  // Check membership first, so removing an image from the wrong group
+  // does not add an entry to that group.
+  cls::rbd::GroupImageSpec start_last;
+  bool member = false;
+  const uint64_t max_read = 1024;
+  int r;
+  do {
+    std::vector<cls::rbd::GroupImageStatus> images;
+    r = cls_client::group_image_list(&group_ioctx, group_header_oid,
+                                     start_last, max_read, &images);
+    if (r < 0) {
+      return r;
+    }
+    member = std::any_of(images.begin(), images.end(),
+                         [&spec](const auto& image) {
+                           return image.spec == spec;
+                         });
+    if (member || images.size() < max_read) {
+      break;
+    }
+    start_last = images.back().spec;
+  } while (true);
+  if (!member) {
+    lderr(cct) << "cannot remove image: image is not a member of the group"
+               << dendl;
+    return -ENOLINK;
+  }
+
+  r = cls_client::group_image_set(&group_ioctx, group_header_oid,
                                       incomplete_st);
 
   if (r < 0) {
@@ -1663,6 +1692,14 @@ int Group<I>::group_image_remove(librados::IoCtx& group_ioctx,
 
   r = cls_client::image_group_remove(&image_ioctx, image_header_oid,
 				     group_spec);
+  if (r == -EBADF) {
+    // Older clients could leave an incomplete entry in the wrong group.
+    // The group list check above cannot catch this, so report a membership
+    // error when the image belongs to another group. Keep the old entry.
+    lderr(cct) << "cannot remove image: image is not a member of the group"
+               << dendl;
+    return -ENOLINK;
+  }
   if ((r < 0) && (r != -ENOENT)) {
     lderr(cct) << "couldn't remove group reference from image"
 	       << cpp_strerror(r) << dendl;
