@@ -869,6 +869,7 @@ int librados::IoCtxImpl::aio_read(const object_t oid, AioCompletionImpl *c,
   c->bl.push_back(buffer::create_static(len, buf));
   c->blp = &c->bl;
   c->out_buf = buf;
+  c->out_len = len;
 
   ZTracer::Trace trace;
   if (info)
@@ -1386,6 +1387,7 @@ int librados::IoCtxImpl::aio_exec(const object_t& oid, AioCompletionImpl *c,
   c->bl.push_back(buffer::create_static(out_len, buf));
   c->blp = &c->bl;
   c->out_buf = buf;
+  c->out_len = out_len;
 
   ::ObjectOperation rd;
   prepare_assert_ops(&rd);
@@ -2044,9 +2046,12 @@ void librados::IoCtxImpl::C_aio_Complete::finish(int r)
   c->cond.notify_all();
 
   if (r == 0 && c->blp && c->blp->length() > 0) {
-    if (c->out_buf && !c->blp->is_contiguous()) {
+    if (c->out_buf && c->blp->length() > c->out_len) {
+      // the reply does not fit in the caller's buffer
       c->rval = -ERANGE;
     } else {
+      // the reply may come in several buffers (e.g. decrypted in a
+      // secure mode); the iterator copies them all
       if (c->out_buf && !c->blp->is_provided_buffer(c->out_buf))
         c->blp->begin().copy(c->blp->length(), c->out_buf);
 
