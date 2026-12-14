@@ -39,11 +39,9 @@ class TestAgentLifecycle(AgentTestCase):
 
     def test_redeploy(self) -> None:
         """'orch redeploy agent' redeploys every agent; all report afterwards."""
-        before = self.deployed_marks()
+        before = self.started_marks()
         self.orch('redeploy', AGENT)
-        self.wait_checks('every agent redeployed', lambda: [
-            (f'agent on {h} redeployed', self.deployed_marks().get(h, before[h]) != before[h])
-            for h in self.host_names], timeout=600, period=15)
+        self.wait_started_again(before)
         self.wait_agents()
         self.assert_reports_clean(self.wait_reports())
 
@@ -52,12 +50,10 @@ class TestAgentLifecycle(AgentTestCase):
         reports are accepted: the old keyring, counter and port were
         dropped with it, in memory and in the mon store."""
         host = self.host_names[-1]
-        before = self.deployed_marks()[host]
+        before = {host: self.started_marks()[host]}
         name = self.agents()[host]['daemon_name']
         self.orch('daemon', 'rm', name, '--force')
-        self.poll(f'agent on {host} redeployed',
-                  lambda: self.deployed_marks().get(host, before) != before,
-                  timeout=600, period=15, kick=True)
+        self.wait_started_again(before)
         self.wait_agents()
         self.assert_reports_clean(self.wait_reports())
         self.poll(f'agent state for {host} stored again',

@@ -96,9 +96,9 @@ class TestAgentTLS(AgentTestCase):
 
     def test_certificates_survive_failover(self) -> None:
         """A mgr failover keeps every agent's certificate, reloaded from the
-        per-host entries, and redeploys no agent."""
+        per-host entries, and restarts no agent."""
         before = self.served()
-        deployed = self.deployed_marks()
+        started = self.started_marks()
         failed_at = self.fail_over_mgr()
         # reports to the new mgr since it started, none rejected
         self.assert_reports_clean(self.wait_reports(reset=False))
@@ -106,7 +106,7 @@ class TestAgentTLS(AgentTestCase):
         self.assertEqual(self.served(), before)
         for host in self.host_names:
             self.assertEqual(self.fingerprint(self.stored_agent_cert(host)), before[host], host)
-        self.assertEqual(self.deployed_marks(), deployed)
+        self.assertEqual(self.started_marks(), started, 'agents were restarted')
         self.poll('agents pointed at the new mgr',
                   lambda: self.endpoint()[0] == self.active_mgr_ip(),
                   timeout=self.report_window())

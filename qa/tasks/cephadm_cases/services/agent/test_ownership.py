@@ -49,13 +49,13 @@ class TestAgentOwnership(AgentTestCase):
     def test_apply_default_spec_is_a_noop(self) -> None:
         """Applying the spec that is already stored changes nothing: the
         output says so and no agent is redeployed."""
-        before = self.deployed_marks()
+        before = self.started_marks()
         res = self.apply_agent({'service_type': AGENT,
                                 'placement': {'host_pattern': '*'},
                                 'spec': {'ssl': True,
                                          'certificate_source': 'cephadm-signed'}})
         self.assertIn('already up to date; nothing to do', res.err + res.out, res)
-        self.hold('no agent redeployed', lambda: self.deployed_marks() == before, seconds=90)
+        self.hold('no agent redeployed', lambda: self.started_marks() == before, seconds=90)
 
     def test_rm_refused_while_use_agent_on(self) -> None:
         """With use_agent on, 'orch rm agent' is refused with the command

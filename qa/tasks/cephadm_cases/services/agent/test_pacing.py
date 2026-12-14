@@ -54,9 +54,6 @@ class TestAgentPacing(AgentTestCase):
     def config_pushes(self) -> int:
         return int(self.stats()['ack_fanout']['config_push_events'])
 
-    def configured_marks(self) -> Dict[str, str]:
-        return {h: str(d.get('last_configured', '')) for h, d in self.agents().items()}
-
     def test_automatic_values(self) -> None:
         """The automatic values for this cluster, as the code documents
         them, and every agent runs with them."""
@@ -79,10 +76,10 @@ class TestAgentPacing(AgentTestCase):
 
     def test_explicit_values_reach_agents_once(self) -> None:
         """Values a user sets are shown, reach every agent's agent.json, and
-        each agent gets the new config once: no agent is redeployed, and
-        the mgr neither keeps pushing configs nor reconfigures the agents
-        over SSH afterwards."""
-        deployed = self.deployed_marks()
+        each agent gets the new config once: no agent is restarted, and the
+        mgr neither keeps pushing configs nor rewrites the agents' config
+        files (over HTTP or SSH) afterwards."""
+        started = self.started_marks()
         for opt, value in EXPLICIT.items():
             self.set_opt(opt, value)
         cfg = self.show_config()
@@ -91,13 +88,13 @@ class TestAgentPacing(AgentTestCase):
         self.assertEqual(cfg['agent_report_timeout'], EXPLICIT['agent_refresh_rate'], cfg)
         self.wait_checks('agent.json has the new values',
                          lambda: self.agent_json_checks(cfg), timeout=self.report_window())
-        self.assertEqual(self.deployed_marks(), deployed, 'agents were redeployed')
+        self.assertEqual(self.started_marks(), started, 'agents were restarted')
         self.wait_reports()
         pushes = self.config_pushes()
-        configured = self.configured_marks()
+        configured = self.config_marks()
         self.hold('no further config push or reconfig',
                   lambda: self.config_pushes() == pushes
-                  and self.configured_marks() == configured,
+                  and self.config_marks() == configured,
                   seconds=3 * (cfg['agent_refresh_rate'] + cfg['agent_jitter_seconds']),
                   period=15, kick=False)
         # and back to automatic

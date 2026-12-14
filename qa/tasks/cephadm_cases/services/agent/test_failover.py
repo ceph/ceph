@@ -44,10 +44,10 @@ class TestAgentFailover(AgentTestCase):
 
     def test_failover(self) -> None:
         """After a failover every agent reports to the new mgr, which knows
-        every one of them, and none is redeployed or reported down."""
-        deployed = self.deployed_marks()
+        every one of them, and none is restarted or reported down."""
+        started = self.started_marks()
         self.assert_agents_known(self.fail_over())
-        self.assertEqual(self.deployed_marks(), deployed)
+        self.assertEqual(self.started_marks(), started, 'agents were restarted')
         threshold = self.down_threshold(self.show_config())
         self.hold('no agent reported down',
                   lambda: 'CEPHADM_AGENT_DOWN' not in self.health_checks(),
@@ -68,15 +68,13 @@ class TestAgentFailover(AgentTestCase):
         next active mgr: its reports are accepted and it is not redeployed
         again because the mgr had no keyring for it."""
         host = self.host_names[-1]
-        before = self.deployed_marks()[host]
+        before = {host: self.started_marks()[host]}
         self.orch('daemon', 'rm', self.agents()[host]['daemon_name'], '--force')
-        self.poll(f'agent on {host} redeployed',
-                  lambda: self.deployed_marks().get(host, before) != before,
-                  timeout=600, period=15, kick=True)
+        self.wait_started_again(before)
         self.wait_agents()
         self.wait_reports()
-        redeployed = self.deployed_marks()[host]
+        redeployed = self.started_marks()[host]
         self.assert_agents_known(self.fail_over())
         self.hold(f'agent on {host} not redeployed again',
-                  lambda: self.deployed_marks().get(host) == redeployed, seconds=120)
+                  lambda: self.started_marks().get(host) == redeployed, seconds=120)
         self.assert_agents_known(self.reports())

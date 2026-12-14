@@ -127,13 +127,41 @@ class AgentTestCase(CephadmTestCase):
                   lambda: not self.daemons_of_type(AGENT) and not self.orch_ls(AGENT),
                   timeout=timeout, period=15, kick=True)
 
-    @staticmethod
-    def deployed_at(daemon: Dict[str, Any]) -> str:
-        """When the daemon was last (re)deployed; changes on redeploy only."""
-        return str(daemon.get('last_deployed') or daemon.get('started') or '')
+    def started_marks(self) -> Dict[str, str]:
+        """Per host with an agent, the systemd invocation ID of its unit,
+        which changes every time the agent process is started (deploy,
+        redeploy, restart). 'orch ps' cannot tell: for agents, which do not
+        run in a container, last_deployed, last_configured and started are
+        empty, and 'created' only changes when the agent's directory is
+        created again."""
+        marks: Dict[str, str] = {}
+        for host, agent in self.agents().items():
+            unit = f'ceph-{self.fsid}@{agent["daemon_name"]}.service'
+            marks[host] = self.systemctl(host, 'show', '-p', 'InvocationID', '--value', unit,
+                                         check=False).stdout.getvalue().strip()
+        return marks
 
-    def deployed_marks(self) -> Dict[str, str]:
-        return {h: self.deployed_at(d) for h, d in self.agents().items()}
+    def wait_started_again(self, before: Dict[str, str], timeout: int = 600) -> None:
+        """Wait until the agent on each host of before runs in a new
+        process (a new invocation of its unit, not just a removed one)."""
+        def checks() -> List[Check]:
+            now = self.started_marks()
+            return [(f'agent on {h} started again', now.get(h, '') not in ('', mark))
+                    for h, mark in before.items()]
+        self.wait_checks('agents started again', checks, timeout=timeout, period=15)
+
+    def config_marks(self) -> Dict[str, str]:
+        """Per host, the mtimes of the files cephadm rewrites when it gives
+        an agent a new config, over HTTP (agent.json) or over SSH
+        (unit.configured as well)."""
+        marks: Dict[str, str] = {}
+        for host in self.agents():
+            res = self.remote_for(host).run(
+                args=['sudo', 'stat', '-c', '%n %Y', f'{self.agent_dir(host)}/agent.json',
+                      f'{self.agent_dir(host)}/unit.configured'],
+                check_status=False, stdout=StringIO(), stderr=StringIO())
+            marks[host] = res.stdout.getvalue().strip()
+        return marks
 
     def use_agent(self, enabled: bool) -> None:
         self.set_opt('use_agent', enabled)
