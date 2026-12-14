@@ -1652,36 +1652,39 @@ void ReplicatedBackend::prepare_pull(
     get_parent()->get_missing_loc_shards());
   const map<pg_shard_t, pg_missing_t > &peer_missing(
     get_parent()->get_shard_missing());
-  map<hobject_t, set<pg_shard_t>>::const_iterator q = missing_loc.find(soid);
-  ceph_assert(q != missing_loc.end());
-  ceph_assert(!q->second.empty());
+  // Only a fallback pull may bypass MissingLoc. The first push must match
+  // the exact requested version, just as for an ordinary recovery source.
+  pg_shard_t fromshard;
+  if (auto probe = get_parent()->get_backfill_probe(soid)) {
+    ceph_assert(v != eversion_t());
+    fromshard = *probe;
+    dout(7) << "probing backfill target osd." << fromshard
+            << " for " << soid << " v " << v << dendl;
+  } else {
+    map<hobject_t, set<pg_shard_t>>::const_iterator q = missing_loc.find(soid);
+    ceph_assert(q != missing_loc.end());
+    ceph_assert(!q->second.empty());
 
-  // pick a pullee
-  auto p = q->second.end();
-  if (cct->_conf->osd_debug_feed_pullee >= 0) {
-    for (auto it = q->second.begin(); it != q->second.end(); it++) {
-      if (it->osd == cct->_conf->osd_debug_feed_pullee) {
-        p = it;
-        break;
+    // pick a pullee
+    auto p = q->second.end();
+    if (cct->_conf->osd_debug_feed_pullee >= 0) {
+      for (auto it = q->second.begin(); it != q->second.end(); it++) {
+        if (it->osd == cct->_conf->osd_debug_feed_pullee) {
+          p = it;
+          break;
+        }
       }
     }
+    if (p == q->second.end()) {
+      p = q->second.begin();
+      std::advance(p, ceph::util::generate_random_number<int>(
+        0, q->second.size() - 1));
+    }
+    fromshard = *p;
+    dout(7) << "pull " << soid << " v " << v << " on osds " << q->second
+            << " from osd." << fromshard << dendl;
   }
-  if (p == q->second.end()) {
-    // probably because user feed a wrong pullee
-    p = q->second.begin();
-    std::advance(p,
-                 ceph::util::generate_random_number<int>(0,
-							 q->second.size() - 1));
-  }
-  ceph_assert(get_osdmap()->is_up(p->osd));
-  pg_shard_t fromshard = *p;
-
-  dout(7) << "pull " << soid
-	  << " v " << v
-	  << " on osds " << q->second
-	  << " from osd." << fromshard
-	  << dendl;
-
+  ceph_assert(get_osdmap()->is_up(fromshard.osd));
   ceph_assert(peer_missing.count(fromshard));
   const pg_missing_t &pmissing = peer_missing.find(fromshard)->second;
   if (pmissing.is_missing(soid, v)) {

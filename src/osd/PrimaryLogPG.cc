@@ -461,6 +461,8 @@ void PrimaryLogPG::on_local_recover(
   // keep track of active pushes for scrub
   ++active_pushes;
 
+  active_probes.erase(hoid);
+  failed_probes.erase(hoid);
   recovery_state.recover_got(
     recovery_info.soid,
     recovery_info.version,
@@ -1183,6 +1185,20 @@ void PrimaryLogPG::do_command(
       goto out;  // make command idempotent
     }
 
+    // A speculative pull intentionally leaves the object unfound until
+    // recover_got(). Do not race a lost decision with that pull or retry.
+    if (pool.info.is_replicated() && !get_backfill_targets().empty()) {
+      for (const auto& [oid, item] : recovery_state.get_pg_log().get_missing().get_items()) {
+        if (active_probes.count(oid) ||
+            (state_test(PG_STATE_RECOVERING) &&
+             recovery_state.get_missing_loc().is_unfound(oid) &&
+             pick_backfill_probe(oid, item.need))) {
+          ss << "backfill source probe pending for " << oid;
+          ret = -EAGAIN;
+          goto out;
+        }
+      }
+    }
     if (!recovery_state.all_unfound_are_queried_or_lost(get_osdmap())) {
       ss << "pg has " << unfound
 	 << " unfound objects but we haven't probed all sources, not marking lost";
@@ -13274,6 +13290,47 @@ void PrimaryLogPG::put_snapset_context(SnapSetContext *ssc)
  */
 enum { PULL_NONE, PULL_HEAD, PULL_YES };
 
+// Never advertise an unverified backfill target as a recovery source.
+// Try one peer per pull, only when ordinary recovery has no location.
+std::optional<pg_shard_t> PrimaryLogPG::pick_backfill_probe(
+  const hobject_t& oid, eversion_t need) const
+{
+  if (!pool.info.is_replicated() || need == eversion_t() ||
+      !is_missing_object(oid) || recovery_state.get_backfill_targets().empty()) {
+    return std::nullopt;
+  }
+  const auto& objects = recovery_state.get_pg_log().get_log().objects;
+  auto latest = objects.find(oid);
+  if (latest != objects.end() &&
+      latest->second->op == pg_log_entry_t::LOST_REVERT) {
+    return std::nullopt; // revert has its own alternate-version selection
+  }
+
+  const auto failed = failed_probes.find(oid);
+  std::optional<pg_shard_t> candidate;
+  for (const auto& peer : recovery_state.get_backfill_targets()) {
+    if (!get_osdmap()->is_up(peer.osd) ||
+        !recovery_state.has_peer_info(peer) ||
+        !recovery_state.get_peer_missing().count(peer)) {
+      continue;
+    }
+    const auto& pi = recovery_state.get_peer_info(peer);
+    if (oid <= pi.last_backfill || pi.last_update < need ||
+        recovery_state.get_peer_missing(peer).is_missing(oid) ||
+        (failed != failed_probes.end() && failed->second.need == need &&
+         failed->second.peers.count(peer))) {
+      continue;
+    }
+    if (peer.osd == cct->_conf->osd_debug_feed_pullee) {
+      return peer;
+    }
+    if (!candidate) {
+      candidate = peer;
+    }
+  }
+  return candidate;
+}
+
 int PrimaryLogPG::recover_missing(
   const hobject_t &soid, eversion_t v,
   int priority,
@@ -13284,11 +13341,14 @@ int PrimaryLogPG::recover_missing(
 		  m_scrubber->is_after_repair_required())
 	   << dendl;
 
+  std::optional<pg_shard_t> probe;
   if (recovery_state.get_missing_loc().is_unfound(soid)) {
-    dout(7) << __func__ << " " << soid
-	    << " v " << v
-	    << " but it is unfound" << dendl;
-    return PULL_NONE;
+    probe = pick_backfill_probe(soid, v);
+    if (!probe) {
+      dout(7) << __func__ << " " << soid << " v " << v
+              << " but it is unfound" << dendl;
+      return PULL_NONE;
+    }
   }
 
   if (recovery_state.get_missing_loc().is_deleted(soid)) {
@@ -13354,6 +13414,9 @@ int PrimaryLogPG::recover_missing(
   start_recovery_op(soid);
   ceph_assert(!recovering.count(soid));
   recovering.insert(make_pair(soid, obc));
+  if (probe) {
+    active_probes.insert_or_assign(soid, *probe);
+  }
   int r = pgbackend->recover_object(
     soid,
     v,
@@ -13485,9 +13548,36 @@ void PrimaryLogPG::on_failed_pull(
     requeue_ops(blocked_ops, OpWaitingList::OBJECT_LOCK);
   }
   recovering.erase(soid);
+  const auto probe = get_backfill_probe(soid);
+  active_probes.erase(soid);
   for (auto&& i : from) {
+    if (probe && i == *probe) {
+      // A negative probe is expected outside last_backfill. Recording it
+      // in peer_missing would incorrectly schedule ordinary replica repair.
+      auto& failed = failed_probes[soid];
+      if (failed.need != v) {
+        failed.need = v;
+        failed.peers.clear();
+      }
+      failed.peers.insert(i);
+      dout(10) << "rejected backfill probe " << soid << " v " << v
+               << " from osd." << i << dendl;
+      continue;
+    }
     if (i != pg_whoami) { // we'll get it below in primary_error
       recovery_state.force_object_missing(i, soid, v);
+    }
+  }
+
+  // finish_recovery_op queues the next pass. Revisit this need even if
+  // other pulls have already moved last_requested past it.
+  if (pool.info.is_replicated() && !get_backfill_targets().empty()) {
+    const auto& log = recovery_state.get_pg_log();
+    const auto& items = log.get_missing().get_items();
+    auto item = items.find(soid);
+    if (item != items.end() &&
+        log.get_log().last_requested > item->second.need.version) {
+      recovery_state.set_last_requested(item->second.need.version);
     }
   }
 
@@ -14411,6 +14501,8 @@ void PrimaryLogPG::plpg_on_pool_change()
 // clear state.  called on recovery completion AND cancellation.
 void PrimaryLogPG::_clear_recovery_state()
 {
+  active_probes.clear();
+  failed_probes.clear();
 #ifdef DEBUG_RECOVERY_OIDS
   recovering_oids.clear();
 #endif
@@ -14472,6 +14564,7 @@ void PrimaryLogPG::_clear_recovery_state()
 
 void PrimaryLogPG::cancel_pull(const hobject_t &soid)
 {
+  active_probes.erase(soid);
   dout(20) << __func__ << ": " << soid << dendl;
   ceph_assert(recovering.count(soid));
   ObjectContextRef obc = recovering[soid];
@@ -14598,7 +14691,7 @@ bool PrimaryLogPG::start_recovery_ops(
 
   if (!recovering.empty() ||
       work_in_progress || recovery_ops_active > 0 || deferred_backfill)
-    return !work_in_progress && have_unfound();
+    return !work_in_progress && active_probes.empty() && have_unfound();
 
   ceph_assert(recovering.empty());
   ceph_assert(recovery_ops_active == 0);
@@ -14756,6 +14849,7 @@ uint64_t PrimaryLogPG::recover_primary(uint64_t max, ThreadPool::TPHandle &handl
 
       case pg_log_entry_t::LOST_REVERT:
 	{
+	  failed_probes.erase(soid);
 	  if (item.have == latest->reverting_to) {
 	    ObjectContextRef obc = get_object_context(soid, true);
 

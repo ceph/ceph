@@ -1136,6 +1136,25 @@ protected:
 
   std::map<hobject_t, ObjectContextRef> recovering;
 
+  // PG-local, reset with recovery state. Failed probes are not peer_missing:
+  // objects beyond last_backfill are still owned by the backfill process.
+  struct FailedProbes {
+    eversion_t need;
+    std::set<pg_shard_t> peers;
+  };
+  std::map<hobject_t, FailedProbes> failed_probes;
+  std::map<hobject_t, pg_shard_t> active_probes;
+  std::optional<pg_shard_t> pick_backfill_probe(
+    const hobject_t& oid, eversion_t need) const;
+  std::optional<pg_shard_t> get_backfill_probe(
+    const hobject_t& oid) const override {
+    auto it = active_probes.find(oid);
+    if (it == active_probes.end()) {
+      return std::nullopt;
+    }
+    return it->second;
+  }
+
   /*
    * Backfill
    *
