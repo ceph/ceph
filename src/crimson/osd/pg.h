@@ -206,10 +206,7 @@ public:
     ObjectContextRef obc,
     bool is_delete,
     ceph::os::Transaction *t
-    ) final {
-    std::ignore = get_recovery_handler()->on_local_recover(
-      oid, recovery_info, is_delete, *t);
-  }
+    ) final;
   void on_global_recover(
     const hobject_t &oid,
     const object_stat_sum_t &stat_diff,
