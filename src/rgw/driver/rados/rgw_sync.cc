@@ -1055,6 +1055,27 @@ public:
                                }
                              });
 
+      // store StateSync under the lease so no other gateway rebuilds the maps
+      if (!failed && !lost_lock && ret_status >= 0) {
+        if (!lease_cr->is_locked()) {
+          tn->log(1, "lease is lost, not storing StateSync");
+          lost_lock = true;
+        } else {
+          tn->log(20, "store sync info");
+          sync_status.sync_info.state = rgw_meta_sync_info::StateSync;
+          yield call(new RGWSimpleRadosWriteCR<rgw_meta_sync_info>(
+              dpp, sync_env->store,
+              rgw_raw_obj(
+                  sync_env->store->svc()->zone->get_zone_params().log_pool,
+                  sync_env->status_oid()),
+              sync_status.sync_info));
+          if (retcode < 0) {
+            tn->log(0, SSTR("ERROR: failed to update sync status (r=" << retcode << ")"));
+            ret_status = retcode;
+          }
+        }
+      }
+
       yield lease_cr->go_down();
 
       int ret;
@@ -2282,14 +2303,6 @@ int RGWRemoteMetaLog::init_sync_status(const DoutPrefixProvider *dpp)
   return run(dpp, new RGWInitSyncStatusCoroutine(&sync_env, sync_info));
 }
 
-int RGWRemoteMetaLog::store_sync_info(const DoutPrefixProvider *dpp, const rgw_meta_sync_info& sync_info)
-{
-  tn->log(20, "store sync info");
-  return run(dpp, new RGWSimpleRadosWriteCR<rgw_meta_sync_info>(dpp, store,
-                                                           rgw_raw_obj(store->svc()->zone->get_zone_params().log_pool, sync_env.status_oid()),
-                                                           sync_info));
-}
-
 // return a cursor to the period at our sync position
 static RGWPeriodHistory::Cursor get_period_at(const DoutPrefixProvider *dpp,
                                               rgw::sal::RadosStore* store,
@@ -2454,13 +2467,6 @@ int RGWRemoteMetaLog::run_sync(const DoutPrefixProvider *dpp, optional_yield y, 
         backoff.reset();
         if (r < 0) {
           tn->log(0, SSTR("ERROR: failed to fetch all metadata keys (r=" << r << ")"));
-          return r;
-        }
-
-        sync_status.sync_info.state = rgw_meta_sync_info::StateSync;
-        r = store_sync_info(dpp, sync_status.sync_info);
-        if (r < 0) {
-          tn->log(0, SSTR("ERROR: failed to update sync status (r=" << r << ")"));
           return r;
         }
         /* fall through */
