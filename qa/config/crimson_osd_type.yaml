@@ -185,3 +185,10 @@ teuthology:
                        " cannot be optimized")
         end
       end
+    - |
+      -- scrub_test corrupts objects through the classic OSD's FUSE mount
+      -- of its store (osd_objectstore_fuse), which crimson does not have;
+      -- crimson-rados runs crimson_scrub_test instead
+      if crimson.has_frag("rados/basic/tasks/scrub_test.yaml") then
+        crimson.drop("scrub_test needs the objectstore FUSE mount")
+      end
