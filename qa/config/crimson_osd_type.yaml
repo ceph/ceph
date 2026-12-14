@@ -20,6 +20,9 @@ overrides:
   # thrashers shrink pools on crimson.
   thrashosds:
     chance_pgnum_shrink: 0
+    # the thrasher runs the classic ceph-objectstore-tool on killed OSDs;
+    # crimson has its own crimson-objectstore-tool
+    ceph_objectstore_tool: false
   cephadm:
     osd_type: crimson
   ceph:
@@ -54,3 +57,7 @@ teuthology:
   unsupported_yet:
     # set-redirect, set-chunk, tier-promote/flush/evict: "op not supported"
     - manifest-ops
+    # the classic ceph-objectstore-tool cannot read a crimson OSD's
+    # superblock (https://tracker.ceph.com/issues/84441), and
+    # crimson-objectstore-tool has no PG export or import
+    - ceph-objectstore-tool
