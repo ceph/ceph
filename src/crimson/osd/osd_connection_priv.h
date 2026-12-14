@@ -21,6 +21,25 @@ class WatchConState;
 
 struct OSDConnectionPriv : public crimson::net::Connection::user_private_t {
   using crosscore_ordering_t = smp_crosscore_ordering_t<crosscore_type_t::ONE_N>;
+  using dispatch_ordering_t = smp_crosscore_ordering_t<crosscore_type_t::ONE>;
+
+  // The core this state was created on, by the first message whose handler
+  // starts a PG operation on the connection. The pipelines and
+  // crosscore_ordering below may only be used here: each pipeline stage
+  // belongs to the core that built it. A lossless connection moves to
+  // another core when it is reconnected: to the core that accepted the new
+  // socket when the peer reconnects, or to the messenger's core when this
+  // OSD does (Dispatcher::ms_handle_shard_change()). So OSD::ms_dispatch()
+  // runs the connection's messages on home_core.
+  const core_id_t home_core = seastar::this_shard_id();
+
+  // Runs the connection's messages on home_core in the order the messenger
+  // dispatched them, whichever core it dispatched them on.
+  // prepare_submit() is called on the dispatching core. That is safe: the
+  // messenger dispatches a connection's messages one at a time, and moves
+  // the connection to another core only after its I/O handler has stopped
+  // dispatching on the old one.
+  dispatch_ordering_t dispatch_ordering;
 
   ConnectionPipeline client_request_conn_pipeline;
   ConnectionPipeline peering_request_conn_pipeline;
