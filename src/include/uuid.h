@@ -9,6 +9,7 @@
 #include "encoding.h"
 
 #include <ostream>
+#include <string_view>
 
 #include <boost/uuid/uuid.hpp>
 #include <boost/uuid/nil_generator.hpp>
@@ -31,7 +32,10 @@ struct uuid_d {
   }
 
   void generate_random();
-  
+  /// Name-based (version 5, SHA-1) uuid: the same name in the same
+  /// namespace always gives the same uuid.
+  void generate_name_based(const uuid_d& ns, std::string_view name);
+
   bool parse(const char *s);
   void print(char *s) const;
 

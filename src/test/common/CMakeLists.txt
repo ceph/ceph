@@ -161,6 +161,13 @@ add_executable(unittest_random
 add_ceph_unittest(unittest_random)
 target_link_libraries(unittest_random Boost::random)
 
+# unittest_uuid
+add_executable(unittest_uuid
+  test_uuid.cc
+  )
+add_ceph_unittest(unittest_uuid)
+target_link_libraries(unittest_uuid ceph-common)
+
 # unittest_throttle
 add_executable(unittest_throttle
   Throttle.cc
