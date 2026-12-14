@@ -880,6 +880,8 @@ struct ECCommon {
       std::optional<std::map<std::string, ceph::buffer::list>> omap_entries;
       
       ObjectContextRef obc;
+      // obc holds the object info of the version being recovered
+      bool obc_current = false;
       std::set<pg_shard_t> waiting_on_pushes;
 
       // Dispatch time per cross-zone shard push, recorded at send for latency tracking
@@ -902,6 +904,7 @@ struct ECCommon {
 #else
             << " obc refcount=" << obc->get_use_count()
 #endif
+            << " obc_current=" << obc_current
             << " state=" << ECCommon::RecoveryBackend::RecoveryOp::tostr(state)
             << " waiting_on_pushes=" << waiting_on_pushes
             << ")";
