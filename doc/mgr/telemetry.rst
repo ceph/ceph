@@ -3,6 +3,10 @@
 Telemetry Module
 ================
 
+.. meta::
+   :description: Turn on telemetry to share cluster data with the Ceph developers: choose channels, enroll in new collections, preview reports, set the interval and proxy, and join the leaderboard.
+   :ceph-page-type: procedure
+
 The telemetry module sends data about the cluster back to the
 developers to report how Ceph is used and to report problems experienced by
 users. 

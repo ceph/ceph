@@ -1,6 +1,10 @@
 Alerts module
 =============
 
+.. meta::
+   :description: Send cluster health alerts by email with the Manager alerts module: enable it, set the SMTP server, sender, recipients and credentials, change the check interval, and send an alert at once.
+   :ceph-page-type: procedure
+
 The alerts module can send simple alert messages about cluster health
 via e-mail. In the future, it will support other notification methods
 as well.
