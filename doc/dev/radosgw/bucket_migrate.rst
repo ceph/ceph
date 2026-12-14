@@ -689,3 +689,91 @@ feature, and ``realign`` is refused while
 ``RGWBucketReshard::should_zone_reshard_now()`` refuses, because D's peers
 haven't synced earlier log generations. ``realign`` is refused after
 ``final``.
+
+Freeze, drain and cache
+=======================
+
+1. **Policy.** Save S's bucket policy and add, with the system credential and
+   ``x-amz-confirm-remove-self-bucket-access``:
+
+   .. code-block:: json
+
+      { "Sid": "rgw-bucket-migrate-freeze", "Effect": "Deny", "Principal": "*",
+        "Action": [ "s3:Put*", "s3:Delete*", "s3:AbortMultipartUpload" ],
+        "Resource": [ "arn:aws:s3:::B", "arn:aws:s3:::B/*" ] }
+
+2. **Lifecycle.** Save and remove S's lifecycle so S doesn't expire objects
+   after the final pass.
+3. **Inbound sync.** If S's zonegroup has several zones, the operator runs
+   ``bucket sync disable`` on S first. the tool checks it.
+4. **Drain.** Wait ``rgw_bucket_migrate_drain_seconds`` (≥ the longest
+   expected upload), so requests that passed the policy check before the
+   freeze have finished.
+5. **Cache (operator).** The policy is stored in the bucket instance, which
+   every S gateway caches. Writing the policy notifies all gateways of the
+   zone to drop their copy, but a gateway that missed the notification keeps
+   the old policy until ``rgw_cache_expiry_interval``. The tool doesn't send
+   test writes to S to find out, since an accepted write would change the
+   bucket. Instead, ``freeze`` prints the cache key, and the operator clears
+   it on **every** S gateway through its admin socket::
+
+      KEY=<zone>.rgw.meta+root+.bucket.meta.[<tenant>:]B:<bucket_id>
+      ceph daemon <rgw.asok> cache list .bucket.meta.B:     # check: cached?
+      ceph daemon <rgw.asok> cache erase "$KEY"             # drop it
+
+   ``cache erase`` also drops the bucket-info entries derived from it, so
+   the next request on that gateway reads the bucket, and the freeze
+   policy, from RADOS. "Unable to find entry" means the gateway had no
+   cached copy, which is fine. ``cache zap`` clears a gateway's whole cache
+   instead. These commands exist on Reef and later.
+
+   The operator confirms with ``final --source-caches-cleared``; ``final``
+   refuses without it.
+
+``unfreeze`` restores S's policy and lifecycle and returns to delta passes.
+
+An explicit Deny is evaluated before ownership and ACLs, and ``*`` matches
+every authenticated identity, so the freeze stops every S3 write **including
+the owner's**, and the owner can't remove it (``s3:PutBucketPolicy`` and
+``s3:DeleteBucketPolicy`` are covered). Writes that bypass bucket policy:
+``admin``/``system`` users (operator responsibility. the tool needs this),
+Swift metadata POST and bulk ops, and librgw/NFS attribute ops. The latter
+still move the counters, so ``final`` won't finish until they stop.
+
+Final, cutover and verification
+===============================
+
+``final`` runs from the frozen state:
+
+1. Refuse unless the drain period has passed and ``--source-caches-cleared``
+   is given.
+2. Refuse if multipart uploads are pending, unless
+   ``--discard-pending-uploads`` (they can't complete on S anyway).
+3. Delta pass over Dirty shards. repeat until two consecutive counter reads
+   match with no work between. A counter moving after the freeze means a write
+   got through: report it and stop, so the operator can check the gateways
+   again.
+4. Refuse while any object or shard is Failed (V5).
+5. Apply held-back config to D. check notification topics exist.
+6. Clear ``BUCKET_SUSPENDED`` with a version-checked write. record
+   ``cutover_at``. print repoint instructions. **S stays frozen.**
+7. Release the reshard lock on D's bucket, so D can reshard freely. Remind
+   the operator to release the lock on S once the source is no longer
+   needed.
+
+``verify --repair`` runs while clients use D, against the frozen S: V1, V2
+(HEAD on S vs. D's attributes), V4, and optionally V3. If D's mismatched
+version has an mtime after ``cutover_at``, a client wrote it: it is reported
+as a conflict and **never overwritten**. Otherwise it is repaired from S.
+
+Allowed differences: replication trace/status/timestamp (O8).
+``source_zone``, ``pg_ver``. manifest, tail placement, storage class (B6).
+``idtag``, ``tail_tag``. compression attributes (S sends decompressed data,
+D recompresses per its placement).
+
+**Rollback and abort.** Before repointing, ``unfreeze`` returns S to service.
+D can be kept or removed with ``abort``. ``abort`` unfreezes S if needed,
+records ``Aborting``, purges D's versions, index, instance and entrypoint,
+releases D's reshard lock, then removes the state. it resumes after a crash
+and is refused after cutover. After repointing there is no automatic
+rollback. a reverse migration uses the same tool.
