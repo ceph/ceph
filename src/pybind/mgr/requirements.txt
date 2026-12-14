@@ -1,5 +1,8 @@
 -rrequirements-required.txt
-asyncssh==2.9
+asyncssh==2.9; python_version < '3.14'
+# 2.9 builds its record types from the class __annotations__, which
+# Python 3.14 no longer puts in the class namespace (PEP 649)
+asyncssh==2.24.2; python_version >= '3.14'
 kubernetes
 urllib3==1.26.15
 pytest<10.0
