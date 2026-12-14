@@ -25,9 +25,12 @@ helpers live in common.py.
 """
 
 import json
+import logging
 from io import StringIO
 
 from tasks.cephadm_cases.services.agent.common import AgentTestCase, TLS_PROBE
+
+log = logging.getLogger(__name__)
 
 # fewer than the endpoint's 30 worker threads: the workers left serve the agents
 STALLED = 20
@@ -67,7 +70,16 @@ class TestAgentHandshake(AgentTestCase):
         finally:
             proc.wait()
         res = json.loads(out.getvalue())
+        log.info('stalled connections: %s', res)
+        # the pressure was there the whole time, not just at the start: the
+        # endpoint timed stalled clients out (replaced > 0), and after each
+        # replacement round all STALLED were held again
         self.assertEqual(res['opened'], STALLED, f'not every stalled connection was opened: {res}')
+        self.assertGreater(res['samples'], 0, res)
+        self.assertGreater(res['replaced'], 0, f'no stalled connection timed out: {res}')
+        self.assertEqual(res['failed'], 0, f'stalled connections could not be reopened: {res}')
+        self.assertEqual(res['short'], 0, f'fewer than {STALLED} stalled at times: {res}')
+        self.assertEqual(res['min_held'], STALLED, res)
 
     def test_idle_connections(self) -> None:
         """Connections that never start a TLS handshake."""

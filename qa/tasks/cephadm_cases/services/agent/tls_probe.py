@@ -27,8 +27,11 @@ Sub-commands (each prints a single JSON document on stdout):
       first bytes of a ClientHello are sent and the rest never comes. With
       --sustain, a connection the server closes (handshake timeout) is
       replaced at once, so N stalled clients are there for the whole time.
-      Prints how many connections were opened, how many were replaced, and
-      how many the server still had open at the end.
+      Prints how many connections were opened, how many were replaced, how
+      many the server still had open at the end, and (with --sustain) how
+      steadily N were held: once a second, after replacing the closed ones,
+      the number held is sampled ("samples", "short": samples below N,
+      "min_held"), and failed connection attempts are counted.
 
   stale HOST PORT --cacert FILE --age S --stalled N [--timeout T]
       POST an empty agent report stamped as sent S seconds ago to
@@ -137,7 +140,8 @@ def _still_open(s: socket.socket) -> bool:
 
 
 def _stall(host: str, port: int, count: int, partial: bool) -> List[socket.socket]:
-    """Open up to count connections that stall the server's TLS handshake."""
+    """Open up to count connections that stall the server's TLS handshake
+    (fewer if a connection attempt fails)."""
     socks: List[socket.socket] = []
     for _ in range(count):
         try:
@@ -154,7 +158,8 @@ def cmd_hold(args: argparse.Namespace) -> Dict[str, Any]:
     deadline = time.monotonic() + args.seconds
     socks = _stall(args.host, args.port, args.count, args.partial)
     opened = len(socks)
-    replaced = 0
+    replaced = failed = samples = short = 0
+    min_held = len(socks)
     while time.monotonic() < deadline:
         time.sleep(1)
         if not args.sustain:
@@ -165,13 +170,19 @@ def cmd_hold(args: argparse.Namespace) -> Dict[str, Any]:
                 alive.append(s)
             else:
                 s.close()
-        new = _stall(args.host, args.port, args.count - len(alive), args.partial)
+        want = args.count - len(alive)
+        new = _stall(args.host, args.port, want, args.partial)
         replaced += len(new)
+        failed += want - len(new)
         socks = alive + new
+        samples += 1
+        short += len(socks) < args.count
+        min_held = min(min_held, len(socks))
     still = sum(1 for s in socks if _still_open(s))
     for s in socks:
         s.close()
-    return {'opened': opened, 'replaced': replaced, 'still_open': still}
+    return {'opened': opened, 'replaced': replaced, 'still_open': still,
+            'samples': samples, 'short': short, 'min_held': min_held, 'failed': failed}
 
 
 def cmd_stale(args: argparse.Namespace) -> Dict[str, Any]:
