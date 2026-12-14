@@ -11,7 +11,7 @@
    :ceph-page-type: assembly
 
 The developer guide and the internals pages are the two tracks for people
-who work on Ceph itself. This page links their hubs, and the contributor
+who work on Ceph's code. This page links their hubs, and the contributor
 pages that sit outside them, by what you want to do.
 
 .. rubric:: Contribute Code
