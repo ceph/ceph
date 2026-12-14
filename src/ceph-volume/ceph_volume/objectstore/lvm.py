@@ -323,7 +323,11 @@ class Lvm(BaseObjectStore):
                 device_lv = lv
                 break
         if device_lv:
-            if is_encrypted:
+            # db/wal can be cleartext when the data LV is encrypted. A missing
+            # tag still follows the block LV.
+            device_is_encrypted = encryption_utils.lv_tag_is_encrypted(
+                device_lv.tags, is_encrypted)
+            if device_is_encrypted:
                 encryption_utils.luks_open(dmcrypt_secret,
                                            device_lv.__dict__['lv_path'],
                                            device_uuid,

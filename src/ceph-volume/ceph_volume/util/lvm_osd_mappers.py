@@ -46,9 +46,8 @@ class OsdLvmMappers:
         ]
         if paths:
             process.call(['lvchange', '-ay'] + paths, run_on_host=True)
-        if self.encrypted:
-            for role in ('block', 'db', 'wal'):
-                self._luks_open_role(role)
+        for role in ('block', 'db', 'wal'):
+            self._luks_open_role(role)
 
     def refresh(self) -> None:
         self.close()
@@ -86,6 +85,26 @@ class OsdLvmMappers:
         self.encrypted = self.block_volume.tags.get('ceph.encrypted', '0') == '1'
         self.with_tpm = self.block_volume.tags.get('ceph.with_tpm') == '1'
 
+    def _role_volume(self, role: str) -> Optional[Volume]:
+        if role == 'db':
+            return self.db_volume
+        if role == 'wal':
+            return self.wal_volume
+        if role == 'block':
+            return self.block_volume
+        return None
+
+    def _role_is_encrypted(self, role: str) -> bool:
+        """Encryption is per LV. A missing tag follows the block LV.
+
+        A db or wal that is not an LV (a partition) has no tag of its own and
+        still follows the block device.
+        """
+        volume = self._role_volume(role)
+        if volume is None:
+            return self.encrypted
+        return encryption_utils.lv_tag_is_encrypted(volume.tags, self.encrypted)
+
     def _device_uuid_for_role(self, role: str) -> Optional[str]:
         if self.block_volume is None:
             return None
@@ -104,17 +123,17 @@ class OsdLvmMappers:
         return '/dev/mapper/%s' % uuid_value
 
     def _block_crypt_path(self) -> Optional[str]:
-        if not self.encrypted:
+        if not self._role_is_encrypted('block'):
             return None
         return self._crypt_mapper_device_path(self._device_uuid_for_role('block'))
 
     def _db_crypt_path(self) -> Optional[str]:
-        if not self.encrypted:
+        if not self._role_is_encrypted('db'):
             return None
         return self._crypt_mapper_device_path(self._device_uuid_for_role('db'))
 
     def _wal_crypt_path(self) -> Optional[str]:
-        if not self.encrypted:
+        if not self._role_is_encrypted('wal'):
             return None
         return self._crypt_mapper_device_path(self._device_uuid_for_role('wal'))
 
@@ -138,7 +157,7 @@ class OsdLvmMappers:
         return self.block_volume.tags.get('ceph.cephx_lockbox_secret')
 
     def _luks_open_role(self, role: str) -> None:
-        if not self.encrypted or self.block_volume is None:
+        if not self._role_is_encrypted(role) or self.block_volume is None:
             return
         uuid_value = self._device_uuid_for_role(role)
         if not uuid_value:
