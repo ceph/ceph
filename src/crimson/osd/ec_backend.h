@@ -53,6 +53,13 @@ public:
   ll_read_ierrorator::future<> handle_rep_read_reply(Ref<MOSDECSubOpReadReply>);
   ll_read_ierrorator::future<> local_sub_read(ECSubRead op);
 
+  IsPGRecoverablePredicate *get_is_recoverable_predicate() const final {
+    return new ECRecPred(&sinfo, ec_impl);
+  }
+  IsPGReadablePredicate *get_is_readable_predicate() const final {
+    return new ECReadPred(whoami, &sinfo, ec_impl);
+  }
+
   PGBackend::get_attr_ierrorator::future<ceph::bufferlist> getxattr(
     const hobject_t& soid,
     std::string&& key) const final;
