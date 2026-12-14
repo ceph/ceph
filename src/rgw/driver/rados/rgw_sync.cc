@@ -1034,7 +1034,13 @@ public:
         }
       }
 
-      drain_all_but_stack(lease_stack.get()); /* the lease cr still needs to run */
+      /* the lease cr still needs to run */
+      drain_all_but_stack_cb(lease_stack.get(),
+                             [this](uint64_t stack_id, int ret) {
+                               if (ret < 0) {
+                                 failed = true;
+                               }
+                             });
 
       yield lease_cr->go_down();
 
