@@ -141,6 +141,7 @@ Changelog
 * build-with-container: cached CI build images reused with stale or incomplete contents (`pr#72985 <https://github.com/ceph/ceph/pull/72985>`_, David Galloway, Christopher Smith, Kefu Chai, Sun Yuechi, John Mulligan, Dan Mick)
 * ceph-rbdnamer: do not emit a name when the device is gone (`pr#73059 <https://github.com/ceph/ceph/pull/73059>`_, Stefan Nesiu Bedreag)
 * ceph-volume: fix inventory without /dev/vg/lv (slashed paths) (`pr#68590 <https://github.com/ceph/ceph/pull/68590>`_, Guillaume Abrioux)
+* ceph.spec.in: drop rhel 8 support and use pkgconfig() when possible (`pr#75346 <https://github.com/ceph/ceph/pull/75346>`_, Kefu Chai, David Galloway)
 * cephadm/tests: pre-import tracemalloc to avoid pyfakefs setup race (`pr#71188 <https://github.com/ceph/ceph/pull/71188>`_, David Galloway)
 * cephfs: session tracker accounts for killing sessions (`pr#65293 <https://github.com/ceph/ceph/pull/65293>`_, Abhishek Lekshmanan)
 * client: adjust `Fb` cap ref count check during synchronous fsync() (`pr#66127 <https://github.com/ceph/ceph/pull/66127>`_, Venky Shankar)
