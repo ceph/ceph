@@ -275,8 +275,11 @@ RecoveryBackend::scan_for_backfill_primary(
       } else {
 	bool added_default = false;
 	for (auto & shard: backfill_targets) {
-	  if (shard_versions.contains(shard.shard)) {
-	    auto shard_version = shard_versions.at(shard.shard);
+	  // shard_versions holds relative shard ids
+	  const shard_id_t rel_shard =
+	    pg.get_pool().get_relative_shard(shard.shard);
+	  if (shard_versions.contains(rel_shard)) {
+	    auto shard_version = shard_versions.at(rel_shard);
 	    version_map->emplace(object, std::make_pair(shard.shard,
 							shard_version));
 	  } else if (!added_default) {

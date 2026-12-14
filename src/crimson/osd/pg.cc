@@ -2565,8 +2565,9 @@ void PG::PGLogEntryHandler::partial_write(pg_info_t *info,
                  previous_version);
   const pg_pool_t &pool = pg->get_pool();
   for (shard_id_t shard : pool.nonprimary_shards) {
+    // written_shards holds relative shard ids
     auto pwlc_iter = info->partial_writes_last_complete.find(shard);
-    if (!entry.is_written_shard(shard)) {
+    if (!entry.is_written_shard(pool.get_relative_shard(shard))) {
       if (pwlc_iter == info->partial_writes_last_complete.end()) {
 	// 1st partial write since all logs were updated
 	info->partial_writes_last_complete[shard] =
