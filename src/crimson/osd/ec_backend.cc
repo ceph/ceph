@@ -586,7 +586,10 @@ ECBackend::handle_rep_read_op(ECSubRead& op)
     reply.tid = op.tid;
     using read_ertr = crimson::os::FuturizedStore::Shard::read_errorator;
     DEBUGDPP("tid={} to_read={}", dpp, op.tid, op.to_read);
-    return interruptor::do_for_each(op.to_read, [FNAME, &op, &reply, this] (auto read_item) {
+    // By reference: the inner do_for_each() keeps iterators into op_list
+    // across the reads, which suspend (AlienStore completes them on its
+    // own threads), so op_list must outlive the loop. op does.
+    return interruptor::do_for_each(op.to_read, [FNAME, &op, &reply, this] (auto& read_item) {
       const auto& [obj, op_list] = read_item;
       // `obj=obj` is workaround for Clang's bug:
       // https://www.reddit.com/r/LLVM/comments/s0ykcj/why_does_clang_fail_with_error_reference_to_local/?rdt=36162
