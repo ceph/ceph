@@ -658,8 +658,7 @@ ECBackend::handle_rep_read_reply(ECSubReadReply& mop)
     return ll_read_ierrorator::now();
   }
   auto& rop = read_pipeline.tid_to_read_map.at(mop.tid);
-  merge_ec_sub_read_reply(sinfo, mop, rop.to_read, rop.complete,
-                          rop.do_redundant_reads, dpp);
+  merge_ec_sub_read_reply(sinfo, mop, rop.to_read, rop.complete, dpp);
   {
     auto it = read_pipeline.shard_to_read_map.find(from);
     assert(it != std::end(read_pipeline.shard_to_read_map));
