@@ -777,3 +777,127 @@ records ``Aborting``, purges D's versions, index, instance and entrypoint,
 releases D's reshard lock, then removes the state. it resumes after a crash
 and is refused after cutover. After repointing there is no automatic
 rollback. a reverse migration uses the same tool.
+
+Placement
+=========
+
+A migrated object lands where a native upload to D would. An
+``RGWFetchObjFilter`` subclass chooses D's placement target and storage class
+from the object's size, whether it was multipart, and D's tier thresholds.
+The head goes to the bucket's placement target. data in a different pool
+goes to the tail, as with native uploads. If D selects tiers in Lua by
+``Content-Length``, the thresholds must come from the same configuration. a
+test compares the tool's choice with native uploads around each threshold.
+
+State, locking and resume
+=========================
+
+The state is a status object, not a log entry: RGW's bilog, mdlog and
+datalog serve replication and are trimmed. It follows the pattern of
+multisite's ``bucket.sync-status.*`` objects.
+
+**Key.** One object per bucket in D's zone log pool
+(``zone_params.log_pool``), named ``bucket.migrate.<tenant>:<bucket>`` (via
+``rgw_make_bucket_entry_name()``). It is keyed by tenant and name, not
+bucket ID, because every later verb only gets ``--bucket`` and
+``--tenant``.
+
+**Layout.** Its size is bounded by the shard count (N6):
+
++-----------------------------+-----------------------------------------------+
+| Part                        | Contents                                      |
++=============================+===============================================+
+| Object data (one encoded    | Phase (``Init``, ``Bootstrapping``,           |
+| header)                     | ``Bootstrapped``, ``Filling``, ``Syncing``,   |
+|                             | ``Frozen``, ``Finalizing``, ``CutoverReady``, |
+|                             | ``Verifying``, ``Done``, ``Aborting``). S's   |
+|                             | and D's bucket identity (tenant, name, ID,    |
+|                             | marker). source endpoint. D's last written    |
+|                             | instance version. S's shard count, layout     |
+|                             | generation. lock cookies on D (and on S, if   |
+|                             | the tool has RADOS access there).             |
+|                             | held-back configuration (D's lifecycle,       |
+|                             | notifications, logging. S's original policy   |
+|                             | and lifecycle). statistics and timestamps.    |
++-----------------------------+-----------------------------------------------+
+| omap ``shard.NNNNN``        | Per shard: counter seen, resume frontier,     |
+|                             | status (Clean, Dirty, InProgress, Failed),    |
+|                             | failed-object count and whether the failed    |
+|                             | list overflowed for this shard. A checkpoint  |
+|                             | updates one key without rewriting the header. |
++-----------------------------+-----------------------------------------------+
+| omap                        | Failed objects, capped at                     |
+| ``failed.<key>\0<version>`` | ``max_failed_tracked``. the total is kept in  |
+|                             | the header.                                   |
++-----------------------------+-----------------------------------------------+
+| ``cls_version`` xattr       | Object version for checked writes.            |
++-----------------------------+-----------------------------------------------+
+
+Each struct uses ``ENCODE_START``/``DECODE_FINISH`` and has ``dump()``, which
+produces ``status --format json``.
+
+**Creation by** ``init``. After preflight passes, ``init`` writes the state
+in a single RADOS operation: an exclusive ``create`` (a second ``init`` on the
+same bucket fails with ``-EEXIST``), ``cls_version_inc``, ``write_full`` of
+the header with phase ``Init``, and ``omap_set`` of an initial entry per
+shard (no counter seen, empty frontier). It goes through ``rgw_get_rados_ref()`` and
+``rgw_rados_operate()``. Every later write adds ``cls_version_check`` (equal)
+and ``cls_version_inc`` to the same operation.
+
+**Credentials are never stored.** Anyone who can read the log pool could
+read them. Only the endpoint is saved. every verb that contacts S (all
+except ``status``) takes ``--source-cred-file`` again on each invocation.
+Keeping the secret in the mon ``config-key`` store, with only a reference in
+the state, is a possible alternative.
+
+Operators can inspect the state directly::
+
+   rados -p <zone>.rgw.log stat         bucket.migrate.<tenant>:<bucket>
+   rados -p <zone>.rgw.log listomapkeys bucket.migrate.<tenant>:<bucket>
+
+**Locking.** An exclusive ``cls_lock`` lease renewed by
+``RGWContinuousLeaseCR``. every state write is ``cls_version``-checked, so a
+runner paused past its lease fails and exits. **Checkpoints** every
+``rgw_bucket_migrate_checkpoint_keys`` keys and at each shard end, using a
+lowest-unfinished-key tracker like ``RGWBucketFullSyncMarkerTrack``. Re-fetches
+rewrite the same version ID, so they are idempotent. Per-shard state is kept
+separable so multiple runners per bucket can be added later if needed.
+
+**Idempotency.** Every verb can be rerun after an error, a kill or a crash.
+It reads the phase from the state and continues from there:
+
+- ``init`` only reads until it creates the state in one operation. A rerun
+  after success fails with ``-EEXIST`` and points to ``status`` or
+  ``abort``.
+- ``bootstrap`` records D's bucket in the state before creating it, so a
+  rerun finishes that bucket instead of creating another.
+- ``run`` resumes each shard from its saved frontier. Deleting a version
+  that is already gone counts as done. A pass with no changes only reads
+  the counters.
+- ``freeze`` saves S's policy and lifecycle once and adds the Deny statement
+  only if its ``Sid`` is missing. ``unfreeze`` restores what was saved.
+- ``final`` clears ``BUCKET_SUSPENDED`` with a version-checked write. A
+  rerun after cutover sees the phase and only reports.
+- ``abort`` records ``Aborting`` first and continues after a crash.
+
+**No version is copied twice.** A normal PUT to a versioned bucket gets a
+new version ID, so two PUTs make two versions. The tool doesn't use that
+path:
+
+- ``fetch_remote_obj`` writes under **S's version ID**, as multisite does.
+  Fetching ``photo`` version ``v2`` again rewrites ``photo``/``v2`` (same
+  index entry, same head). no new version appears. Delete markers keep S's
+  version ID too.
+- The current version is chosen by S's epoch (``VersionedEpoch``). Linking
+  a version again with the same or an older epoch doesn't change which
+  version is current.
+- In unversioned and suspended buckets the key's ``null`` version is
+  overwritten in place.
+- Versions that already match on D (version ID, ETag, size, mtime,
+  delete-marker flag) are skipped, so a rerun fetches only what is missing
+  or different.
+- One runner per bucket, each shard listed once per pass, and each key in
+  exactly one shard, so no two workers fetch the same version at once.
+
+A repeated fetch only costs the transfer. the replaced data goes to D's
+garbage collector.
