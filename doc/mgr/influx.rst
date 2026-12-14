@@ -57,6 +57,17 @@ For example, a typical configuration might look like this:
    ceph config set mgr mgr/influx/username admin123
    ceph config set mgr mgr/influx/password p4ssw0rd
 
+If InfluxDB is reached through a reverse proxy that serves it under a URL path
+instead of at the root of the host, set :confval:`mgr/influx/path`. For example,
+for an InfluxDB server at ``https://example.com/metrics``:
+
+.. prompt:: bash #
+
+   ceph config set mgr mgr/influx/hostname example.com
+   ceph config set mgr mgr/influx/port 443
+   ceph config set mgr mgr/influx/ssl true
+   ceph config set mgr mgr/influx/path metrics
+
 The module reads its settings when it starts. Set them before you enable the
 module, or disable and enable the module after you change them:
 
@@ -73,6 +84,7 @@ Following is the list of all configuration settings:
 .. confval:: interval
 .. confval:: database
 .. confval:: port
+.. confval:: path
 .. confval:: ssl
 .. confval:: verify_ssl
 .. confval:: threads
