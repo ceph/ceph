@@ -260,6 +260,7 @@ private:
   seastar::future<> start_cluster_lanes(uint64_t osd_required);
   seastar::future<> _preboot(version_t oldest_osdmap, version_t newest_osdmap);
   seastar::future<> _send_boot();
+  void on_mon_session_opened();
   seastar::future<> _add_me_to_crush();
   seastar::future<> _add_device_class();
 

@@ -671,6 +671,7 @@ seastar::future<> OSD::start()
       }))
   ).then_unpack([this, FNAME] {
     DEBUG("starting mon and mgr clients");
+    monc->set_session_opened_handler([this] { on_mon_session_opened(); });
     return seastar::when_all_succeed(monc->start(),
                                      mgrc->start());
   }).then_unpack([this, FNAME] {    
@@ -762,6 +763,22 @@ seastar::future<> OSD::_preboot(version_t oldest, version_t newest)
   }
 }
 
+void OSD::on_mon_session_opened()
+{
+  LOG_PREFIX(OSD::on_mon_session_opened);
+  // MonClient runs on the primary core, as the OSD state does
+  ceph_assert(seastar::this_shard_id() == PRIMARY_CORE);
+  // As the classic OSD::ms_handle_connect(): the MOSDBoot may have been lost
+  // with the previous session, and the mon ignores a duplicate. In preboot,
+  // MonClient sends the version request of start_boot() again itself.
+  if (pg_shard_manager.is_booting()) {
+    INFO("new mon session while booting, sending the boot again");
+    gate.dispatch_in_background("resend_boot", *this, [this] {
+      return _send_boot();
+    });
+  }
+}
+
 seastar::future<> OSD::_send_boot()
 {
   LOG_PREFIX(OSD::_send_boot);
@@ -808,6 +825,11 @@ seastar::future<> OSD::_send_boot()
   auto cache_backend = co_await store.get_cache_backend_type_name();
   if (!cache_backend.empty()) {
     m->metadata["seastore_cache_backend"] = cache_backend;
+  }
+  if (!pg_shard_manager.is_booting()) {
+    // a boot sent before this one was answered, or we are stopping
+    INFO("no longer booting, not sending the boot");
+    co_return;
   }
   co_await monc->send_message(std::move(m));
 }
