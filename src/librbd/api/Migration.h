@@ -54,6 +54,7 @@ private:
 
   cls::rbd::MigrationSpec m_src_migration_spec;
   cls::rbd::MigrationSpec m_dst_migration_spec;
+  bool m_dst_migration_set = true;
 
   Migration(ImageCtx* src_image_ctx, ImageCtx* dst_image_ctx,
             const cls::rbd::MigrationSpec& dst_migration_spec,

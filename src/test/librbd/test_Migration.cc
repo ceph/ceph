@@ -5,6 +5,7 @@
 #include "test/librbd/test_fixture.h"
 #include "test/librbd/test_support.h"
 #include "test/librados/crimson_utils.h"
+#include "cls/rbd/cls_rbd_client.h"
 #include "librbd/ImageState.h"
 #include "librbd/Operations.h"
 #include "librbd/api/Group.h"
@@ -788,6 +789,53 @@ TEST_F(TestMigration, GroupAbort)
   ASSERT_EQ(0, librbd::api::Group<>::remove(m_ioctx, "123"));
 }
 
+TEST_F(TestMigration, RollbackFailedGroupUpdate)
+{
+  REQUIRE_FORMAT_V2();
+
+  write(0, 10, 'A');
+  snap_create("snap1");
+  write(0, 10, 'B');
+
+  ASSERT_EQ(0, librbd::api::Group<>::create(m_ioctx, "123"));
+  ASSERT_EQ(0, librbd::api::Group<>::image_add(m_ioctx, "123", m_ioctx,
+                                               m_image_name.c_str()));
+
+  // corrupt the group's directory entry so that prepare fails to move the
+  // image to the group, which is after the destination image was created
+  std::string group_id;
+  ASSERT_EQ(0, librbd::cls_client::dir_get_id(&m_ioctx, RBD_GROUP_DIRECTORY,
+                                              "123", &group_id));
+  std::string key = "id_" + group_id;
+  std::map<std::string, bufferlist> vals;
+  ASSERT_EQ(0, m_ioctx.omap_get_vals_by_keys(RBD_GROUP_DIRECTORY, {key},
+                                             &vals));
+  ASSERT_EQ(1U, vals.count(key));
+  std::map<std::string, bufferlist> bad_vals;
+  bad_vals[key].append("X");
+  ASSERT_EQ(0, m_ioctx.omap_set(RBD_GROUP_DIRECTORY, bad_vals));
+
+  std::string name = get_temp_image_name();
+  migration_prepare(m_ioctx, name, -EIO);
+
+  ASSERT_EQ(0, m_ioctx.omap_set(RBD_GROUP_DIRECTORY, vals));
+
+  // the source is back, writable and still in its group
+  write(0, 10, 'C');
+  compare("after rollback");
+  librbd::group_info_t info;
+  ASSERT_EQ(0, librbd::api::Group<>::image_get_group(m_ictx, &info));
+  ASSERT_EQ(info.name, "123");
+
+  // the destination is gone
+  auto dst_ictx = new librbd::ImageCtx(name, "", nullptr, m_ioctx, false);
+  ASSERT_EQ(-ENOENT, dst_ictx->state->open(0));
+
+  ASSERT_EQ(0, librbd::api::Group<>::image_remove(m_ioctx, "123", m_ioctx,
+                                                  m_image_name.c_str()));
+  ASSERT_EQ(0, librbd::api::Group<>::remove(m_ioctx, "123"));
+}
+
 TEST_F(TestMigration, NoSnaps)
 {
   test_no_snaps();
@@ -1367,6 +1415,40 @@ TEST_F(TestMigration, CloneV2ParentAbortRelinkNotNeeded)
            ASSERT_EQ(0, cond1.wait());
            close_image(src_ictx);
            migration_abort(m_ioctx, m_image_name);
+         });
+}
+
+TEST_F(TestMigration, CloneV2ParentAbortAfterFailedRelink)
+{
+  const uint32_t CLONE_FORMAT = 2;
+  test_migrate_parent(
+      CLONE_FORMAT, [this](librbd::ImageCtx *child_ictx) {
+           auto parent_spec = child_ictx->parent_md.spec;
+           auto parent_overlap = child_ictx->parent_md.overlap;
+           // Point the child to a wrong parent snapshot, so that neither
+           // prepare nor its rollback is able to relink it
+           auto bad_parent_spec = parent_spec;
+           bad_parent_spec.snap_id += 1000;
+           C_SaferCond cond;
+           auto req = librbd::image::AttachParentRequest<>::create(
+               *child_ictx, bad_parent_spec, parent_overlap, true, &cond);
+           req->send();
+           ASSERT_EQ(0, cond.wait());
+           close_image(m_ictx);
+           m_ictx = nullptr;
+           ASSERT_EQ(-ESTALE, librbd::api::Migration<>::prepare(
+               m_ioctx, m_image_name, m_ioctx, m_image_name, m_opts));
+           // Once the child is fixed the migration can be aborted
+           C_SaferCond cond1;
+           auto req1 = librbd::image::AttachParentRequest<>::create(
+               *child_ictx, parent_spec, parent_overlap, true, &cond1);
+           req1->send();
+           ASSERT_EQ(0, cond1.wait());
+           librbd::NoOpProgressContext no_op;
+           ASSERT_EQ(0, librbd::api::Migration<>::abort(m_ioctx, m_image_name,
+                                                        no_op));
+           open_image(m_ioctx, m_image_name, &m_ictx);
+           compare("after abort");
          });
 }
 
