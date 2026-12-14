@@ -901,3 +901,114 @@ path:
 
 A repeated fetch only costs the transfer. the replaced data goes to D's
 garbage collector.
+
+Changes to existing code
+========================
+
+All additive. defaults keep the multisite path unchanged.
+
+1. **Optional trace entry.** ``source_trace_entry`` in
+   ``RGWFetchRemoteObjCR``/``RGWAsyncFetchRemoteObj`` becomes
+   ``std::optional<rgw_zone_set_entry>``. ``std::nullopt`` takes the existing
+   branch that strips replication attributes (O8).
+2. **Fetch options** passed to ``fetch_remote_obj``:
+
+   .. code-block:: cpp
+
+      struct rgw_fetch_obj_opts {
+        bool send_dst_zone_trace = true.    // false: omit rgwx-if-not-replicated-to
+        bool keep_append_part_num = false.  // true: keep RGW_ATTR_APPEND_PART_NUM
+      }.
+
+   The first stops S from answering ``ERR_NOT_MODIFIED`` ("already
+   replicated"). the second keeps appendable objects appendable.
+3. **Ad hoc connections**, looked up by zone ID ``migrate-<uuid>``, existing
+   only in the ``radosgw-admin`` process, never in the period.
+   ``-EEXIST`` if the ID matches a real zone:
+
+   .. code-block:: cpp
+
+      int  RGWSI_Zone::add_adhoc_conn(const rgw_zone_id& id,
+                                      std::unique_ptr<RGWRESTConn> conn).
+      void RGWSI_Zone::remove_adhoc_conn(const rgw_zone_id& id).
+
+4. **Configuration options** ``rgw_bucket_migrate_*``, each overridable by a
+   CLI flag.
+5. **Reshard block commands.** ``radosgw-admin bucket reshard
+   block|unblock|block status``, and a ``reshard_blocked`` field in ``bucket
+   stats``, built on the existing ``RGWBucketReshardLock`` (non-ephemeral, no
+   expiry). Gateways are unchanged: they already skip a bucket whose reshard
+   lock is held.
+
+The reused write paths trust the source zone. the tool compensates:
+
+- **Object lock** isn't checked on ``fetch_remote_obj``/``RGWRemoveObjCR`` →
+  ``verify_object_lock()`` before every delete (delete guard 4).
+- **Quota** isn't checked (usage is counted) → checked in preflight and
+  before each fetch.
+- **Sync-policy match** (main): ``RGWAsyncRemoveObj`` returns
+  ``-ERR_PRECONDITION_FAILED`` unless the pipe matches → the tool builds a
+  pipe matching every key.
+
+Failure handling
+================
+
+Key scenarios not already covered above:
+
++---------------------------+-------------------------------------------------+
+| Scenario                  | Handling                                        |
++===========================+=================================================+
+| Listing fails, times out, | Retry, then mark Failed. nothing past the       |
+| truncates or is malformed | frontier is decided. ``final`` refuses.         |
+| mid-shard (would look     |                                                 |
+| like D-only keys → **mass |                                                 |
+| delete**)                 |                                                 |
++---------------------------+-------------------------------------------------+
+| S bucket deleted, or      | ``SOURCE_GONE`` / ``SOURCE_CHANGED`` (ID        |
+| recreated under the same  | checked every pass).                            |
+| name                      |                                                 |
++---------------------------+-------------------------------------------------+
+| S reshards (shard *i*     | Blocked by the reshard lock. If it happens      |
+| holds other keys → **mass | anyway: layout checked at pass start, before    |
+| delete**)                 | each batch of deletes and after each shard;     |
+|                           | pending deletes dropped; stop with              |
+|                           | ``SOURCE_RESHARDED``; operator runs ``realign``.|
++---------------------------+-------------------------------------------------+
+| Live reshard on S         | Blocked by the same lock. If it happens anyway, |
+| (``InLogrecord``)         | ``reshard_status`` other than ``none`` stops    |
+| completes mid-listing,    | the run with ``SOURCE_RESHARDED``.              |
+| with no client-visible    |                                                 |
+| pause                     |                                                 |
++---------------------------+-------------------------------------------------+
+| New shard counter equals  | Counters saved with their layout generation;    |
+| an old saved counter      | a generation change makes all counters unknown. |
+| after a reshard (**false  |                                                 |
+| Clean**)                  |                                                 |
++---------------------------+-------------------------------------------------+
+| DeleteObjectTagging on    | Still detected: the mtime differs from D's, so  |
+| 18.2.8 resets the mtime   | the version is fetched again. D gets the same   |
+| to the epoch (no read     | mtime as S, so the copy stays exact.            |
+| before the write)         |                                                 |
++---------------------------+-------------------------------------------------+
+| ``ERR_NOT_MODIFIED`` on   | Prevented by fetch options. treated as failure  |
+| fetch (**silent skip**)   | if seen.                                        |
++---------------------------+-------------------------------------------------+
+| Fetch or delete fails in  | Failed objects saved with the shard and retried |
+| a shard that S doesn't    | directly at the start of the next pass. the     |
+| change again (shard would | shard is listed again only if the failed list   |
+| be marked Clean →         | overflowed.                                     |
+| **object never copied**)  |                                                 |
++---------------------------+-------------------------------------------------+
+| D pool full or S          | Circuit breakers stop with ``DEST_FULL`` /      |
+| credential revoked        | ``AUTH``.                                       |
++---------------------------+-------------------------------------------------+
+| Long upload or stale      | Drain, cache cleared on every S gateway by the  |
+| cached policy across the  | operator, two stable counter reads.             |
+| freeze                    |                                                 |
++---------------------------+-------------------------------------------------+
+| Listing S repairs stale   | Accepted exception to N5: one extra listing.    |
+| entries                   |                                                 |
+| (``dir_suggest_changes``) |                                                 |
++---------------------------+-------------------------------------------------+
+
+Each scenario gets a functional test.
