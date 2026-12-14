@@ -375,6 +375,11 @@ add_executable(unittest_iso_8601
 add_ceph_unittest(unittest_iso_8601)
 target_link_libraries(unittest_iso_8601 ceph-common)
 
+add_executable(unittest_cmdparse
+    test_cmdparse.cc)
+add_ceph_unittest(unittest_cmdparse)
+target_link_libraries(unittest_cmdparse ceph-common)
+
 add_executable(unittest_convenience test_convenience.cc)
 add_ceph_unittest(unittest_convenience)
 
