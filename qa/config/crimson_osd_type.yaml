@@ -166,3 +166,22 @@ teuthology:
       if crimson.has_frag("rados/singleton/all/thrash-backfill-full.yaml") then
         crimson.drop("thrash-backfill-full needs injectfull")
       end
+    - |
+      -- crimson EC pools are always optimized, and the monitor refuses to
+      -- create one whose plugin cannot be: shec, lrc, clay, and jerasure
+      -- with a technique other than reed_sol_van, its default, which an
+      -- empty technique also selects
+      -- (OSDMonitor::enable_pool_ec_optimizations())
+      do
+        local profile = crimson.get(yaml, "overrides", "ceph", "pool-config",
+                                    "erasure_code_profile")
+        local plugin = crimson.get(profile, "plugin")
+        local technique = crimson.get(profile, "technique")
+        if plugin == "shec" or plugin == "lrc" or plugin == "clay" then
+          crimson.drop("EC plugin " .. plugin .. " cannot be optimized")
+        elseif plugin == "jerasure" and technique ~= nil and
+               technique ~= "" and technique ~= "reed_sol_van" then
+          crimson.drop("EC plugin jerasure with technique " .. technique ..
+                       " cannot be optimized")
+        end
+      end
