@@ -74,7 +74,7 @@ class TestAgentLifecycle(AgentTestCase):
                       lambda: self.remote_for(host).run(
                           args=['sudo', 'test', '-e', path], check_status=False
                       ).exitstatus != 0, timeout=300)
-        self.fail_mgr_and_wait()
+        self.fail_over_mgr()
         self.hold('still no agent after a mgr failover',
                   lambda: not self.daemons_of_type(AGENT) and not self.orch_ls(AGENT)
                   and not self.store_keys(AGENT_STORE_PREFIX), seconds=90)

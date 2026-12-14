@@ -98,7 +98,7 @@ class AgentTestCase(CephadmTestCase):
         if self.mgr_option('cephadm', 'use_agent') != 'true':
             self.set_opt('use_agent', True)
         self.wait_agents()
-        self.wait_reports()
+        self.wait_reports(check=False)
         self.wait_health('CEPHADM_AGENT_DOWN', present=False,
                          timeout=self.report_window())
 
@@ -206,7 +206,14 @@ class AgentTestCase(CephadmTestCase):
     def stats(self) -> Dict[str, Any]:
         return self.ceph_json('cephadm', 'agent-stats') or {}
 
-    def reset_stats(self) -> None:
+    def reset_stats(self, check: bool = True) -> None:
+        """Reset the agent stats on the active mgr. By default, first check
+        that no report was rejected and no handler failed since the last
+        reset: a reset must not hide errors from the tearDown() check. Only
+        the baseline wait in setUp() skips it (what happens between tests
+        is not any test's)."""
+        if check:
+            self.assert_reports_clean()
         self.ceph('cephadm', 'agent-stats', 'reset')
 
     def reports(self) -> Dict[str, Any]:
@@ -218,7 +225,8 @@ class AgentTestCase(CephadmTestCase):
         self.assertEqual(reports.get('bad_metadata'), 0, f'rejected agent reports: {reports}')
         self.assertEqual(reports.get('handler_errors'), 0, f'agent handler errors: {reports}')
 
-    def wait_reports(self, timeout: Optional[int] = None, reset: bool = True) -> Dict[str, Any]:
+    def wait_reports(self, timeout: Optional[int] = None, reset: bool = True,
+                     check: bool = True) -> Dict[str, Any]:
         """Wait until every host's agent has reported to the active mgr.
         Returns the report counters.
 
@@ -227,9 +235,9 @@ class AgentTestCase(CephadmTestCase):
         start with its cephadm module, and resetting them would throw away
         what happened in the first seconds (first contacts, rejected
         reports), which is what a failover test looks at. See
-        assert_new_mgr_stats()."""
+        assert_new_mgr_stats(). check is passed to reset_stats()."""
         if reset:
-            self.reset_stats()
+            self.reset_stats(check=check)
         want = len(self.host_names)
         seen: Dict[str, Any] = {}
 
@@ -254,7 +262,9 @@ class AgentTestCase(CephadmTestCase):
 
     def fail_over_mgr(self) -> float:
         """Fail the active mgr and wait for the next one. Returns the time
-        of the failover, for assert_new_mgr_stats()."""
+        of the failover, for assert_new_mgr_stats(). The failed mgr's stats
+        are lost with it, so they are checked first."""
+        self.assert_reports_clean()
         failed_at = time.time()
         self.fail_mgr_and_wait()
         return failed_at
