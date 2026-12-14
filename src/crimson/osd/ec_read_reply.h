@@ -24,7 +24,6 @@ void merge_ec_sub_read_reply(
   ECSubReadReply &mop,
   std::map<hobject_t, ECCommon::read_request_t> &to_read,
   std::map<hobject_t, ECCommon::read_result_t> &complete_map,
-  bool do_redundant_reads,
   const DoutPrefixProvider &dpp);
 
 } // namespace crimson::osd
