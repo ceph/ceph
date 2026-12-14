@@ -592,11 +592,12 @@ int parse_oid(const std::string &oid, uint64_t *inode_no, uint64_t *obj_id)
 std::string
 DataScan::get_progress_operation_name(std::string_view op_name) const
 {
+  const auto fs_name =
+      fsmap->get_filesystem(fscid).get_mds_map().get_fs_name();
   if (worker_m > 1) {
-        return fmt::format("{} {}/{}", op_name, worker_n, worker_m);
-  } else {
-    return std::string(op_name);
+    return fmt::format("{} {} {}/{}", op_name, fs_name, worker_n, worker_m);
   }
+  return fmt::format("{} {}", op_name, fs_name);
 }
 
 int DataScan::scan_extents()
