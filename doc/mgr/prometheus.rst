@@ -4,6 +4,10 @@
 Prometheus Module
 =================
 
+.. meta::
+   :description: The Manager prometheus module that exports Ceph cluster metrics: its options, TLS, cache, health check and RBD metrics, metric names and labels, and Prometheus server settings.
+   :ceph-page-type: reference
+
 The Manager ``prometheus`` module is a Prometheus exporter. The active
 Manager serves cluster metrics at the path ``/metrics`` in the Prometheus
 text exposition format (see the Prometheus `documentation

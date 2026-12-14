@@ -4,6 +4,10 @@
 MGR Service
 ===========
 
+.. meta::
+   :description: The networks setting of the cephadm Manager service specification, and why cephadm needs two Manager daemons, even on a single host, for automated upgrades.
+   :ceph-page-type: reference
+
 The cephadm MGR service hosts multiple modules. These include the
 :ref:`mgr-dashboard` and the cephadm manager module.
 

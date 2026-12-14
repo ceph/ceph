@@ -4,6 +4,10 @@
 Diskprediction Module
 =====================
 
+.. meta::
+   :description: Enable the diskprediction_local Manager module to predict device failure from device health metrics, and query the life expectancy of a device.
+   :ceph-page-type: procedure
+
 The ``diskprediction`` module leverages Ceph device health checks to collect
 disk health metrics and uses the internal predictor module to produce disk
 failure predictions and returns them back to Ceph. It requires no external

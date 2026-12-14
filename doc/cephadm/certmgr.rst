@@ -4,6 +4,10 @@
 Certificate Management
 =======================
 
+.. meta::
+   :description: The cephadm certmgr options for certificate renewal, its health checks, SSL spec fields and scopes, and the ceph orch certmgr commands that manage certificates and keys.
+   :ceph-page-type: reference
+
 Introduction
 ============
 
