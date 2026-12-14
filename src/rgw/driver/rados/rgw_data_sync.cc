@@ -4497,7 +4497,10 @@ public:
                             << " err=" << retcode));
           } else if (op == CLS_RGW_OP_ADD ||
                      op == CLS_RGW_OP_LINK_OLH) {
-            if (null_verid && key.instance.empty() && !null_fetch_key) {
+            // A LINK_OLH can supersede the ADD in incremental sync. An empty
+            // link target names the null version even on logs without its flag.
+            if (key.instance.empty() && !null_fetch_key &&
+                (null_verid || op == CLS_RGW_OP_LINK_OLH)) {
               null_fetch_key.emplace(key);
               null_fetch_key->instance = "null";
             }
