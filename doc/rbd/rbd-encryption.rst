@@ -5,7 +5,7 @@
 ================================
 
 .. meta::
-   :description: Encrypt a Ceph block device image with LUKS on the client, map it with rbd-nbd, create encrypted clones, and look up the rules that apply to encrypted images.
+   :description: Encrypt a Ceph RBD image with LUKS on the client, map it with rbd-nbd, create encrypted clones, and look up the rules that apply to encrypted images.
    :ceph-page-type: procedure
 
 .. index:: Ceph Block Device; encryption
