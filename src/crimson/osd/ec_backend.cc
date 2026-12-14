@@ -890,8 +890,7 @@ ECBackend::handle_rep_read_reply(ECSubReadReply& mop)
   auto& rop = read_pipeline.tid_to_read_map.at(mop.tid);
   merge_ec_sub_read_reply(sinfo,
                           read_pipeline.get_parent()->get_pool().supports_omap(),
-                          mop, rop.to_read, rop.complete,
-                          rop.do_redundant_reads, dpp);
+                          mop, rop.to_read, rop.complete, dpp);
   {
     auto it = read_pipeline.shard_to_read_map.find(from);
     assert(it != std::end(read_pipeline.shard_to_read_map));
