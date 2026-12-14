@@ -3,6 +3,7 @@
 #include "crimson/osd/pg.h"
 #include "crimson/osd/shard_services.h"
 #include "ec_backend.h"
+#include "ec_read_reply.h"
 #include "include/Context.h"
 
 #include "osd/PGTransaction.h"
@@ -657,78 +658,8 @@ ECBackend::handle_rep_read_reply(ECSubReadReply& mop)
     return ll_read_ierrorator::now();
   }
   auto& rop = read_pipeline.tid_to_read_map.at(mop.tid);
-
-  // 1. data
-  for (auto& [obj, offset_buffer_map] : mop.buffers_read) {
-    // if attribute error we better not have sent a buffer
-    assert(!mop.errors.contains(obj));
-    if (!rop.to_read.contains(obj)) {
-      // We canceled this read! @see filter_read_op
-      DEBUGDPP("tid={} hoid={} to_read skipping", dpp, mop.tid, obj);
-      continue;
-    }
-    if (!rop.complete.contains(obj)) {
-      rop.complete.emplace(obj, &sinfo);
-    }
-    auto &buffers_read = rop.complete.at(obj).buffers_read;
-    for (auto &&[offset, buffer_list]: offset_buffer_map) {
-      buffers_read.insert_in_shard(from.shard, offset, buffer_list);
-    }
-  }
-  for (auto &&[hoid, req]: rop.to_read) {
-    if (!rop.complete.contains(hoid)) {
-      rop.complete.emplace(hoid, &sinfo);
-    }
-    auto &complete = rop.complete.at(hoid);
-    for (auto &&[shard, read]: std::as_const(req.shard_reads)) {
-      if (complete.errors.contains(read.pg_shard)) continue;
-
-      complete.processed_read_requests[shard].union_of(read.extents);
-
-      if (!rop.complete.contains(hoid) ||
-        !complete.buffers_read.contains(shard)) {
-        if (!read.extents.empty()) continue; // Complete the actual read first.
-
-        // If we are first here, populate the completion.
-        if (!rop.complete.contains(hoid)) {
-          rop.complete.emplace(hoid, read_result_t(&sinfo));
-        }
-      }
-    }
-  }
-  // 2. attrs
-  for (auto &&[hoid, attr]: mop.attrs_read) {
-    assert(!mop.errors.count(hoid));
-    // if read error better not have sent an attribute
-    if (!rop.to_read.count(hoid)) {
-      // we canceled this read! @see filter_read_op
-      DEBUGDPP("tid={} hoid={} to_read skipping", dpp, mop.tid, hoid);
-      continue;
-    }
-    if (!rop.complete.contains(hoid)) {
-      rop.complete.emplace(hoid, &sinfo);
-    }
-    rop.complete.at(hoid).attrs.emplace();
-    (*(rop.complete.at(hoid).attrs)).swap(attr);
-  }
-  // 3. errors
-  for (auto &&[hoid, err]: mop.errors) {
-    if (!rop.complete.contains(hoid)) {
-      rop.complete.emplace(hoid, &sinfo);
-    }
-    auto &complete = rop.complete.at(hoid);
-    complete.errors.emplace(from, err);
-    complete.buffers_read.erase_shard(from.shard);
-    // If we are doing redundant reads, then we must take care that any failed
-    // reads are not replaced with a zero buffer. When fast_reads are disabled,
-    // the send_all_remaining_reads() call will replace the zeros_for_decode
-    // based on the recovery read.
-    if (rop.do_redundant_reads) {
-      rop.to_read.at(hoid).zeros_for_decode.erase(from.shard);
-    }
-    complete.processed_read_requests.erase(from.shard);
-    DEBUGDPP("tid={} hoid={} shard={} error={}", dpp, mop.tid, hoid, from, err);
-  }
+  merge_ec_sub_read_reply(sinfo, mop, rop.to_read, rop.complete,
+                          rop.do_redundant_reads, dpp);
   {
     auto it = read_pipeline.shard_to_read_map.find(from);
     assert(it != std::end(read_pipeline.shard_to_read_map));
