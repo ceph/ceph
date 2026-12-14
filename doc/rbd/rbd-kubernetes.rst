@@ -5,7 +5,7 @@
 ==============================
 
 .. meta::
-   :description: Find the Ceph-CSI pages that deploy the drivers and prepare the pool, CephX user and StorageClass for Ceph block device images used as Kubernetes volumes.
+   :description: Use Ceph block device images as Kubernetes volumes through Ceph-CSI: deploy the drivers, and prepare a pool, a CephX user, and a StorageClass.
    :ceph-page-type: assembly
 
 `Ceph-CSI`_ dynamically creates :term:`Ceph Block Device` (RBD) images to back
