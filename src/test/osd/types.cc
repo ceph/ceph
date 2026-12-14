@@ -3465,6 +3465,71 @@ TEST(MOSDOpReply, v9_read_as_v8)
   EXPECT_FALSE(out->get_core_hint().has_value());
 }
 
+// Helper: encode and decode a MOSDOp through a payload round-trip.
+static ceph::ref_t<MOSDOp> mosdop_roundtrip(
+  const ceph::ref_t<MOSDOp>& in,
+  uint64_t features)
+{
+  in->encode_payload(features);
+  auto out = ceph::make_message<MOSDOp>();
+  out->set_header(in->get_header());
+  ceph::buffer::list payload = in->get_payload();
+  out->set_payload(payload);
+  out->set_data(in->get_data());
+  out->decode_payload();
+  out->finish_decode();
+  return out;
+}
+
+// sent_to_migration_src encodes in v10 (POOL_MIGRATION) and round-trips.
+TEST(MOSDOp, SentToMigrationSrcV10RoundTrip)
+{
+  hobject_t hobj;
+  hobj.pool = 1;
+  spg_t pgid(pg_t(0, 1));
+  auto m = ceph::make_message<MOSDOp>(0, 1, hobj, pgid, 1, 0, 0);
+  m->set_sent_to_migration_src(true);
+
+  auto decoded = mosdop_roundtrip(m, CEPH_FEATURES_ALL);
+  EXPECT_EQ(decoded->get_header().version, 10);
+  EXPECT_TRUE(decoded->is_sent_to_migration_src());
+}
+
+// Without POOL_MIGRATION the message encodes as v9; sent_to_migration_src
+// defaults to false on decode (field absent).
+TEST(MOSDOp, SentToMigrationSrcV9Absent)
+{
+  hobject_t hobj;
+  hobj.pool = 1;
+  spg_t pgid(pg_t(0, 1));
+  auto m = ceph::make_message<MOSDOp>(0, 1, hobj, pgid, 1, 0, 0);
+  m->set_sent_to_migration_src(true);
+
+  uint64_t no_pool_migration = CEPH_FEATURES_ALL & ~CEPH_FEATURE_POOL_MIGRATION;
+  auto decoded = mosdop_roundtrip(m, no_pool_migration);
+  EXPECT_EQ(decoded->get_header().version, 9);
+  EXPECT_FALSE(decoded->is_sent_to_migration_src());
+}
+
+TEST(pool_migration_dup_t, encode_decode)
+{
+  pool_migration_dup_t in;
+  in.version = eversion_t(5, 17);
+  in.user_version = 17;
+  in.return_code = -ENOENT;
+  in.op_returns.resize(1);
+  in.op_returns[0].rval = -EINVAL;
+
+  ceph::buffer::list bl;
+  encode(in, bl);
+  pool_migration_dup_t out;
+  auto p = bl.cbegin();
+  decode(out, p);
+  EXPECT_TRUE(p.end());
+  EXPECT_EQ(in, out);
+  EXPECT_EQ(-ENOENT, out.return_code);
+}
+
 /*
  * Local Variables:
  * compile-command: "cd ../.. ;

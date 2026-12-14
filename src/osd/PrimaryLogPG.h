@@ -1213,13 +1213,18 @@ protected:
   std::set<hobject_t> pool_migrations_in_flight;
   /// new writes blocked by pool migration
   std::set<hobject_t> pool_migration_blocked_writes;
-  /// Deletes that advanced the watermark but have not committed on every
-  /// shard yet: version of the delete -> the watermark it moved past. Until
-  /// they commit the advance can be rolled back by peering, so do_op must not
-  /// redirect ops for objects at or above the oldest entry.
+  /// Watermark advances that peering could still undo. A delete that moves
+  /// the watermark forward adds an entry, keyed by the delete's version,
+  /// holding where the watermark was before the move. The entry is removed
+  /// when the delete commits on every shard; an interval change empties the
+  /// map. The first entry is therefore the last watermark known to be
+  /// durable: do_op doesn't redirect ops for objects at or above it, and
+  /// doesn't give clients a higher watermark.
   std::map<eversion_t, hobject_t> pool_migration_uncommitted_watermarks;
   /// ops waiting for an entry in pool_migration_uncommitted_watermarks to commit
   std::list<OpRequestRef> waiting_for_pool_migration_commit;
+  /// query ops waiting for an in-progress dup version to commit
+  std::map<eversion_t, std::list<OpRequestRef>> waiting_for_pool_migration_query;
   /// count of snaps being migrated per head object
   std::map<hobject_t,int> pool_migration_clones_in_flight;
   /// Heads with a live C_Migrate callback. Distinct from a head whose own copy
@@ -1270,6 +1275,26 @@ protected:
   std::optional<pg_t> pool_migration_target_pg;
   /// pending reservation requests for target to reply to
   std::vector<OpRequestRef> pending_pool_migration_reservation_ops;
+
+  /// A head object whose resent write is waiting for the migration source PG
+  /// to say whether it applied it. ops.front() is the write being queried;
+  /// later ops on the object queue behind it so they cannot overtake it.
+  struct PoolMigrationQuery {
+    ceph_tid_t tid = 0;
+    std::list<OpRequestRef> ops;
+  };
+  std::map<hobject_t, PoolMigrationQuery> pool_migration_queries;
+  /// reqids the source has already been asked about, so the requeued op runs
+  std::set<osd_reqid_t> pool_migration_queried;
+  /// bumped to invalidate outstanding query completions and retry timers
+  uint64_t pool_migration_query_gen = 0;
+  std::optional<int64_t> pool_migration_source_pool() const;
+  void pool_migration_query_source(
+    OpRequestRef op, const hobject_t& head, int64_t src_pool);
+  void pool_migration_query_finish(
+    const hobject_t& head, int r, ceph::buffer::list& bl);
+  void pool_migration_query_release(const hobject_t& head);
+  void cancel_pool_migration_queries(bool requeue);
 
   hobject_t next_pool_migration(std::optional<hobject_t> start);
   hobject_t earliest_pool_migration()
@@ -1678,6 +1703,7 @@ protected:
   friend struct SetManifestFinisher;
   friend struct C_Migrate;
   friend struct C_PoolMigrationReservationCallback;
+  friend struct C_PoolMigrationQuery;
 
 public:
   PrimaryLogPG(OSDService *o, OSDMapRef curmap,

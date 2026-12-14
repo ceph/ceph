@@ -39,10 +39,6 @@ static ostream& _prefix(std::ostream *_dout, const PGLog *pglog)
   return pglog->gen_prefix(*_dout);
 }
 
-// Multiple of osd_pg_log_dups_tracked used for the dup-detection horizon while
-// a PG is a pool-migration source (see IndexedLog::trim).
-static constexpr uint64_t PG_LOG_DUPS_MIGRATION_SRC_FACTOR = 10;
-
 //////////////////// PGLog::IndexedLog ////////////////////
 
 void PGLog::IndexedLog::split_out_child(
@@ -71,23 +67,14 @@ void PGLog::IndexedLog::trim(
   if (complete_to != log.end())
     lgeneric_subdout(cct, osd, 20) << " complete_to " << complete_to->version << dendl;
 
-  // osd_pg_log_dups_tracked is the dup-detection horizon (in versions) over
-  // which a resent op is still answered idempotently. While this PG is a
-  // pool-migration source that horizon must be longer: an op dropped by the
-  // last_force_op_resend bump is not resent until the client refreshes its
-  // OSDMap and the PG has finished migrating, so the resend can lag normal
-  // latency by roughly an order of magnitude. Scale the same quantity up rather
-  // than introduce an independent window, so operator tuning of
-  // osd_pg_log_dups_tracked carries over; still bounded (~10x) to avoid the
-  // unbounded dup growth of https://tracker.ceph.com/issues/53729.
-  const uint64_t dups_tracked =
-    migration_src ? cct->_conf->osd_pg_log_dups_tracked * PG_LOG_DUPS_MIGRATION_SRC_FACTOR
-                  : cct->_conf->osd_pg_log_dups_tracked;
-
+  // On a migration source, skip the version-span cutoff: a burst of internal
+  // source-delete entries must not push client dups out before the client
+  // resends.  The count-based trim below still bounds total dups.
   auto earliest_dup_version =
-    log.rbegin()->version.version < dups_tracked
-    ? 0u
-    : log.rbegin()->version.version - dups_tracked + 1;
+    (!migration_src &&
+     log.rbegin()->version.version >= cct->_conf->osd_pg_log_dups_tracked)
+    ? log.rbegin()->version.version - cct->_conf->osd_pg_log_dups_tracked + 1
+    : 0u;
 
   lgeneric_subdout(cct, osd, 20) << "earliest_dup_version = " << earliest_dup_version << dendl;
   while (!log.empty()) {
@@ -100,8 +87,10 @@ void PGLog::IndexedLog::trim(
 
     unindex(e);         // remove from index,
 
-    // add to dup list
-    if (e.version.version >= earliest_dup_version) {
+    // add to dup list; on a migration source, skip OSD-internal entries
+    // (source-deletes) so they don't consume space and displace client dups.
+    bool is_internal_osd_op = migration_src && e.reqid.name.is_osd();
+    if (!is_internal_osd_op && e.version.version >= earliest_dup_version) {
       if (write_from_dups != nullptr && *write_from_dups > e.version) {
 	lgeneric_subdout(cct, osd, 20) << "updating write_from_dups from " << *write_from_dups << " to " << e.version << dendl;
 	*write_from_dups = e.version;
@@ -158,7 +147,7 @@ void PGLog::IndexedLog::trim(
   // large amount of tombstones in BlueStore's RocksDB.
   // if trimming immediately is a must, then the ceph-objectstore-tool is
   // the way to go.
-  const size_t max_dups = dups_tracked;
+  const size_t max_dups = cct->_conf->osd_pg_log_dups_tracked;
   for (size_t max_dups_to_trim = cct->_conf->osd_pg_log_trim_max;
        max_dups_to_trim > 0 && dups.size() > max_dups;
        max_dups_to_trim--) {
