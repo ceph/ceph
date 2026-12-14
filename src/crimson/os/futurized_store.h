@@ -323,6 +323,13 @@ public:
 
   virtual seastar::future<std::string> get_default_device_class() = 0;
 
+  /// devices, device_ids and device_paths, for the MOSDBoot metadata.
+  /// Empty for a store that does not know its devices.
+  virtual seastar::future<std::map<std::string, std::string>>
+  get_device_metadata() {
+    return seastar::make_ready_future<std::map<std::string, std::string>>();
+  }
+
   virtual seastar::future<std::string> get_data_backend_type_name() {
     return seastar::make_ready_future<std::string>();
   }
