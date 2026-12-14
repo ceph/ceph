@@ -80,22 +80,6 @@ namespace crimson::osd {
 
 using crimson::common::local_conf;
 
-class RecoverablePredicate : public IsPGRecoverablePredicate {
-public:
-  bool operator()(const set<pg_shard_t> &have) const override {
-    return !have.empty();
-  }
-};
-
-class ReadablePredicate: public IsPGReadablePredicate {
-  pg_shard_t whoami;
-public:
-  explicit ReadablePredicate(pg_shard_t whoami) : whoami(whoami) {}
-  bool operator()(const set<pg_shard_t> &have) const override {
-    return have.count(whoami);
-  }
-};
-
 PG::PG(
   spg_t pgid,
   pg_shard_t pg_shard,
@@ -168,9 +152,10 @@ PG::PG(
     wait_for_active_blocker(this)
 {
   scrubber.initiate();
+  // MissingLoc takes ownership of the predicates.
   peering_state.set_backend_predicates(
-    new ReadablePredicate(pg_whoami),
-    new RecoverablePredicate());
+    backend->get_is_readable_predicate(),
+    backend->get_is_recoverable_predicate());
   osdmap_gate.got_map(osdmap->get_epoch());
 }
 

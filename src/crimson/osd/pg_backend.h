@@ -82,6 +82,10 @@ public:
 					   const ec_profile_t& ec_profile,
 					   DoutPrefixProvider &dpp,
 					   ECListener &eclistener);
+  // The predicates MissingLoc uses to decide whether an object is
+  // recoverable and readable from a set of shards. The caller owns them.
+  virtual IsPGRecoverablePredicate *get_is_recoverable_predicate() const;
+  virtual IsPGReadablePredicate *get_is_readable_predicate() const;
   using attrs_t =
     std::map<std::string, ceph::bufferptr, std::less<>>;
   using read_errorator = ll_read_errorator::extend<
