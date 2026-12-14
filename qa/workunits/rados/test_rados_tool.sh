@@ -65,6 +65,13 @@ KEEP_TEMP_FILES=0
 POOL=trs_pool
 POOL_CP_TARGET=trs_pool.2
 POOL_EC=trs_pool_ec
+# A crimson EC pool always has EC optimizations, which need a stripe_unit
+# that is a multiple of 4K. CRIMSON_COMPAT comes from
+# qa/config/crimson_qa_overrides.yaml.
+EC_STRIPE_UNIT=2K
+if [ -n "$CRIMSON_COMPAT" ]; then
+    EC_STRIPE_UNIT=4K
+fi
 
 [ -x "$RADOS_TOOL" ] || die "couldn't find $RADOS_TOOL binary to test"
 [ -x "$CEPH_TOOL" ] || die "couldn't find $CEPH_TOOL binary to test"
@@ -89,7 +96,7 @@ run_expect_nosignal "$RADOS_TOOL" --object-locator "asdf" ls
 run_expect_nosignal "$RADOS_TOOL" --namespace "asdf" ls
 
 run_expect_succ "$CEPH_TOOL" osd pool create "$POOL" 8
-run_expect_succ "$CEPH_TOOL" osd erasure-code-profile set myprofile k=2 m=1 stripe_unit=2K crush-failure-domain=osd --force --yes-i-really-mean-it
+run_expect_succ "$CEPH_TOOL" osd erasure-code-profile set myprofile k=2 m=1 stripe_unit=$EC_STRIPE_UNIT crush-failure-domain=osd --force --yes-i-really-mean-it
 run_expect_succ "$CEPH_TOOL" osd pool create "$POOL_EC" 100 100 erasure myprofile --yes-i-really-mean-it
 
 
@@ -185,6 +192,10 @@ for i in `seq 1 5`; do
   run_expect_succ --tee "$fname.omap.vals" "$RADOS_TOOL" -p "$POOL" listomapvals $objname
 done
 
+# cppool copies each object with copy-from, which crimson does not
+# implement: a crimson OSD replies -EOPNOTSUPP
+# (https://tracker.ceph.com/issues/72512)
+if [ -z "$CRIMSON_COMPAT" ]; then
 run_expect_succ "$RADOS_TOOL" cppool "$POOL" "$POOL_CP_TARGET"
 
 mkdir -p "$TDIR/dir_cp_dst"
@@ -204,6 +215,9 @@ done
 
 diff -q -r "$TDIR/dir_cp_src" "$TDIR/dir_cp_dst" \
     || die "copy pool validation failed!"
+else
+    echo "crimson: not testing cppool"
+fi
 
 for opt in \
     block-size \
@@ -782,7 +796,7 @@ function test_stat()
   ############ rados df test (EC pool): ##############
   $RADOS_TOOL purge $POOL_EC --yes-i-really-really-mean-it
   $CEPH_TOOL osd pool rm $POOL_EC $POOL_EC --yes-i-really-really-mean-it
-  $CEPH_TOOL osd erasure-code-profile set myprofile k=2 m=1 stripe_unit=2K crush-failure-domain=osd --force --yes-i-really-mean-it
+  $CEPH_TOOL osd erasure-code-profile set myprofile k=2 m=1 stripe_unit=$EC_STRIPE_UNIT crush-failure-domain=osd --force --yes-i-really-mean-it
   $CEPH_TOOL osd pool create $POOL_EC 8 8 erasure
 
   # put object
