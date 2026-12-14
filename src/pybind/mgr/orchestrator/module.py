@@ -827,19 +827,29 @@ class OrchestratorCli(OrchestratorClientMixin, MgrModule):
         return completion_to_result(completion)
 
     @OrchestratorCLICommand.Write('orch host maintenance enter')
-    def _host_maintenance_enter(self, hostname: str, force: bool = False, yes_i_really_mean_it: bool = False) -> HandleCommandResult:
+    def _host_maintenance_enter(self, hostnames: List[str], force: bool = False,
+                                yes_i_really_mean_it: bool = False) -> HandleCommandResult:
         """
-        Prepare a host for maintenance by shutting down and disabling all Ceph daemons (cephadm only)
+        Prepare host(s) for maintenance by shutting down and disabling all Ceph daemons (cephadm only)
         """
-        completion = self.enter_host_maintenance(hostname, force=force, yes_i_really_mean_it=yes_i_really_mean_it)
+        if len(hostnames) == 1:
+            completion = self.enter_host_maintenance(
+                hostnames[0], force=force, yes_i_really_mean_it=yes_i_really_mean_it)
+        else:
+            completion = self.enter_hosts_maintenance(
+                hostnames, force=force, yes_i_really_mean_it=yes_i_really_mean_it)
         return completion_to_result(completion)
 
     @OrchestratorCLICommand.Write('orch host maintenance exit')
-    def _host_maintenance_exit(self, hostname: str, force: bool = False, offline: bool = False) -> HandleCommandResult:
+    def _host_maintenance_exit(self, hostnames: List[str], force: bool = False,
+                               offline: bool = False) -> HandleCommandResult:
         """
-        Return a host from maintenance, restarting all Ceph daemons (cephadm only)
+        Return host(s) from maintenance, restarting all Ceph daemons (cephadm only)
         """
-        completion = self.exit_host_maintenance(hostname, force, offline)
+        if len(hostnames) == 1:
+            completion = self.exit_host_maintenance(hostnames[0], force, offline)
+        else:
+            completion = self.exit_hosts_maintenance(hostnames, force=force, offline=offline)
         return completion_to_result(completion)
 
     @OrchestratorCLICommand.Write('orch host rescan')

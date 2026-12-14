@@ -2829,15 +2829,17 @@ Then run the following:
         self._kick_serve_loop()
         return msg
 
-    def _host_ok_to_stop(self, hostname: str, force: bool = False) -> Tuple[int, str]:
-        self.log.debug("running host-ok-to-stop checks")
+    def _hosts_ok_to_stop(self, hostnames: Sequence[str], force: bool = False) -> Tuple[int, str]:
+        """Check whether daemons on the given host set may be stopped together."""
+        self.log.debug("running host-ok-to-stop checks for %s", ','.join(hostnames))
+        host_set = set(hostnames)
         daemons = self.cache.get_daemons()
         daemon_map: Dict[str, List[str]] = defaultdict(lambda: [])
         for dd in daemons:
             assert dd.hostname is not None
             assert dd.daemon_type is not None
             assert dd.daemon_id is not None
-            if dd.hostname == hostname:
+            if dd.hostname in host_set:
                 daemon_map[dd.daemon_type].append(dd.daemon_id)
 
         notifications: List[str] = []
@@ -2856,14 +2858,18 @@ Then run the following:
                 # if extra notifications to print for user, add them to notifications list
                 notifications.append(r.stdout)
 
+        hosts_label = ', '.join(hostnames)
         if initial_rc:
             # at least one daemon is not okay to stop
             return initial_rc, '\n'.join(error_notifications)
 
         if notifications:
-            return 0, (f'It is presumed safe to stop host {hostname}. '
+            return 0, (f'It is presumed safe to stop host(s) {hosts_label}. '
                        + 'Note the following:\n\n' + '\n'.join(notifications))
-        return 0, f'It is presumed safe to stop host {hostname}'
+        return 0, f'It is presumed safe to stop host(s) {hosts_label}'
+
+    def _host_ok_to_stop(self, hostname: str, force: bool = False) -> Tuple[int, str]:
+        return self._hosts_ok_to_stop([hostname], force)
 
     @handle_orch_error
     def host_ok_to_stop(self, hostname: str) -> str:
@@ -2932,22 +2938,11 @@ Then run the following:
             self.set_health_warning("HOST_IN_MAINTENANCE", f"{len(in_maintenance)} {s} in maintenance mode", 1, [
                                     f"{h} is in maintenance" for h in in_maintenance])
 
-    @handle_orch_error
-    @host_exists()
-    def enter_host_maintenance(self, hostname: str, force: bool = False, yes_i_really_mean_it: bool = False) -> str:
-        """ Attempt to place a cluster host in maintenance
-
-        Placing a host into maintenance disables the cluster's ceph target in systemd
-        and stops all ceph daemons. NVMe-oF gateways on the host are administratively
-        disabled before daemons are stopped. If the host is an osd host we apply the
-        noout flag for the host subtree in crush to prevent data movement during a
-        host maintenance window.
-
-        :param hostname: (str) name of the host (must match an inventory hostname)
-
-        :raises OrchestratorError: Hostname is invalid, host is already in maintenance
-        """
-
+    def _enter_host_maintenance(self, hostname: str, force: bool = False,
+                                yes_i_really_mean_it: bool = False,
+                                check_ok_to_stop: bool = True) -> str:
+        """Place one host into maintenance. Optionally skip the ok-to-stop check
+        when a caller has already validated a multi-host set collectively."""
         if yes_i_really_mean_it and not force:
             raise OrchestratorError("force must be passed with --yes-i-really-mean-it", errno=errno.EINVAL)
 
@@ -2965,12 +2960,13 @@ Then run the following:
         host_daemons = self.cache.get_daemon_types(hostname)
         self.log.debug("daemons on host {}".format(','.join(host_daemons)))
         if host_daemons:
-            # daemons on this host, so check the daemons can be stopped
-            # and if so, place the host into maintenance by disabling the target
-            rc, msg = self._host_ok_to_stop(hostname, force)
-            if rc and not yes_i_really_mean_it:
-                raise OrchestratorError(
-                    msg + '\nNote: Warnings can be bypassed with the --force flag', errno=rc)
+            if check_ok_to_stop:
+                # daemons on this host, so check the daemons can be stopped
+                # and if so, place the host into maintenance by disabling the target
+                rc, msg = self._host_ok_to_stop(hostname, force)
+                if rc and not yes_i_really_mean_it:
+                    raise OrchestratorError(
+                        msg + '\nNote: Warnings can be bypassed with the --force flag', errno=rc)
 
             if 'nvmeof' in host_daemons:
                 _updated, nvmeof_err = self._set_nvmeof_gateways_admin_state(
@@ -3019,6 +3015,66 @@ Then run the following:
 
         self.update_maintenance_healthcheck()
         return f'Daemons for Ceph cluster {self._cluster_fsid} stopped on host {hostname}. Host {hostname} moved to maintenance mode'
+
+    @handle_orch_error
+    @host_exists()
+    def enter_host_maintenance(self, hostname: str, force: bool = False, yes_i_really_mean_it: bool = False) -> str:
+        """ Attempt to place a cluster host in maintenance
+
+        Placing a host into maintenance disables the cluster's ceph target in systemd
+        and stops all ceph daemons. NVMe-oF gateways on the host are administratively
+        disabled before daemons are stopped. If the host is an osd host we apply the
+        noout flag for the host subtree in crush to prevent data movement during a
+        host maintenance window.
+
+        :param hostname: (str) name of the host (must match an inventory hostname)
+
+        :raises OrchestratorError: Hostname is invalid, host is already in maintenance
+        """
+        return self._enter_host_maintenance(hostname, force=force,
+                                            yes_i_really_mean_it=yes_i_really_mean_it)
+
+    @handle_orch_error
+    def enter_hosts_maintenance(self, hostnames: List[str], force: bool = False,
+                                yes_i_really_mean_it: bool = False) -> str:
+        """Place multiple hosts into maintenance after a collective ok-to-stop check."""
+        if not hostnames:
+            raise OrchestratorError("at least one hostname is required", errno=errno.EINVAL)
+
+        normalized: List[str] = []
+        for hostname in hostnames:
+            hostname = normalize_hostname(hostname)
+            if hostname not in self.cache.get_hosts():
+                candidates = ','.join([h for h in self.cache.get_hosts() if h.startswith(hostname)])
+                help_msg = f"Did you mean {candidates}?" if candidates else ""
+                raise OrchestratorError(
+                    f"Cannot find host '{hostname}' in the inventory. {help_msg}",
+                    errno=errno.EINVAL)
+            if hostname not in normalized:
+                normalized.append(hostname)
+
+        if yes_i_really_mean_it and not force:
+            raise OrchestratorError("force must be passed with --yes-i-really-mean-it", errno=errno.EINVAL)
+
+        if len(self.cache.get_hosts()) == 1 and not yes_i_really_mean_it:
+            raise OrchestratorError("Maintenance feature is not supported on single node clusters", errno=errno.ENOTSUP)
+
+        if self.upgrade.upgrade_state and not yes_i_really_mean_it:
+            raise OrchestratorError(
+                f"Unabe to place {', '.join(normalized)} in maintenance with upgrade active/paused",
+                errno=errno.EAGAIN)
+
+        rc, msg = self._hosts_ok_to_stop(normalized, force)
+        if rc and not yes_i_really_mean_it:
+            raise OrchestratorError(
+                msg + '\nNote: Warnings can be bypassed with the --force flag', errno=rc)
+
+        outs: List[str] = []
+        for hostname in normalized:
+            outs.append(self._enter_host_maintenance(
+                hostname, force=force, yes_i_really_mean_it=yes_i_really_mean_it,
+                check_ok_to_stop=False))
+        return '\n'.join(outs)
 
     @handle_orch_error
     @host_exists()
