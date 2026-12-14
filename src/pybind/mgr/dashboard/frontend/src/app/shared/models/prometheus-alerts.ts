@@ -2,9 +2,10 @@ type AlertState = 'active' | 'suppressed' | 'resolved' | 'unprocessed';
 
 export class PrometheusAlertLabels {
   alertname: string;
-  instance: string;
-  job: string;
-  severity: string;
+  instance?: string;
+  job?: string;
+  severity?: string;
+  [key: string]: any;
 }
 
 class Annotations {

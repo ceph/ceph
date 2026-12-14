@@ -11,6 +11,58 @@
     then ' on cluster {{ $labels.cluster }}'
     else '',
 
+  // Health checks that already have a dedicated alert rule. They are excluded
+  // from the generic fallback rule (CephHealthCheckGeneric) to avoid firing
+  // two alerts for the same event. Add new entries here when adding a
+  // dedicated rule that matches on ceph_health_detail{name=...}.
+  dedicatedHealthChecks:: [
+    'BLUESTORE_DISK_SIZE_MISMATCH',
+    'BLUESTORE_FREE_FRAGMENTATION',
+    'BLUESTORE_SPURIOUS_READ_ERRORS',
+    'CEPHADM_CERT_ERROR',
+    'CEPHADM_CERT_WARNING',
+    'CEPHADM_FAILED_DAEMON',
+    'CEPHADM_PAUSED',
+    'DEVICE_HEALTH',
+    'DEVICE_HEALTH_IN_USE',
+    'DEVICE_HEALTH_TOOMANY',
+    'FS_DEGRADED',
+    'FS_WITH_FAILED_MDS',
+    'MDS_ALL_DOWN',
+    'MDS_DAMAGE',
+    'MDS_HEALTH_READ_ONLY',
+    'MDS_INSUFFICIENT_STANDBY',
+    'MDS_UP_LESS_THAN_MAX',
+    'MON_CLOCK_SKEW',
+    'MON_DISK_CRIT',
+    'MON_DISK_LOW',
+    'MON_DOWN',
+    'OBJECT_UNFOUND',
+    'OSD_BACKFILLFULL',
+    'OSD_DOWN',
+    'OSD_FULL',
+    'OSD_HOST_DOWN',
+    'OSD_NEARFULL',
+    'OSD_SCRUB_ERRORS',
+    'OSD_SLOW_PING_TIME_BACK',
+    'OSD_SLOW_PING_TIME_FRONT',
+    'OSD_TOO_MANY_REPAIRS',
+    'PG_AVAILABILITY',
+    'PG_BACKFILL_FULL',
+    'PG_DAMAGED',
+    'PG_NOT_DEEP_SCRUBBED',
+    'PG_NOT_SCRUBBED',
+    'PG_RECOVERY_FULL',
+    'POOL_BACKFILLFULL',
+    'POOL_FULL',
+    'POOL_NEAR_FULL',
+    'RECENT_CRASH',
+    'RECENT_MGR_MODULE_CRASH',
+    'SLOW_OPS',
+    'TOO_MANY_PGS',
+    'UPGRADE_EXCEPTION',
+  ],
+
   groups+: [
     {
       name: 'cluster health',
@@ -78,7 +130,7 @@
           annotations: {
             documentation: 'https://docs.ceph.com/en/latest/rados/operations/health-checks#mon-disk-crit',
             summary: 'Filesystem space on at least one monitor is critically low%(cluster)s' % $.MultiClusterSummary(),
-            description: "The free space available to a monitor's store is critically low. You should increase the space available to the monitor(s). The default directory is /var/lib/ceph/mon-*/data/store.db on traditional deployments, and /var/lib/rook/mon-*/data/store.db on the mon pod's worker node for Rook. Look for old, rotated versions of *.log and MANIFEST*. Do NOT touch any *.sst files. Also check any other directories under /var/lib/rook and other directories on the same filesystem, often /var/log and /var/tmp are culprits. Your monitor hosts are; {{- range query \"ceph_mon_metadata\"}} - {{ .Labels.hostname }} {{- end }}",
+            description: "{{ if $labels.message }}{{ $labels.message }}. {{ end }}The free space available to a monitor's store is critically low. You should increase the space available to the monitor(s). The default directory is /var/lib/ceph/mon-*/data/store.db on traditional deployments, and /var/lib/rook/mon-*/data/store.db on the mon pod's worker node for Rook. Look for old, rotated versions of *.log and MANIFEST*. Do NOT touch any *.sst files. Also check any other directories under /var/lib/rook and other directories on the same filesystem, often /var/log and /var/tmp are culprits. Your monitor hosts are; {{- range query \"ceph_mon_metadata\"}} - {{ .Labels.hostname }} {{- end }}",
           },
         },
         {
@@ -89,7 +141,7 @@
           annotations: {
             documentation: 'https://docs.ceph.com/en/latest/rados/operations/health-checks#mon-disk-low',
             summary: 'Drive space on at least one monitor is approaching full%(cluster)s' % $.MultiClusterSummary(),
-            description: "The space available to a monitor's store is approaching full (>70% is the default). You should increase the space available to the monitor(s). The default directory is /var/lib/ceph/mon-*/data/store.db on traditional deployments, and /var/lib/rook/mon-*/data/store.db on the mon pod's worker node for Rook. Look for old, rotated versions of *.log and MANIFEST*.  Do NOT touch any *.sst files. Also check any other directories under /var/lib/rook and other directories on the same filesystem, often /var/log and /var/tmp are culprits. Your monitor hosts are; {{- range query \"ceph_mon_metadata\"}} - {{ .Labels.hostname }} {{- end }}",
+            description: "{{ if $labels.message }}{{ $labels.message }}. {{ end }}The space available to a monitor's store is approaching full (>70% is the default). You should increase the space available to the monitor(s). The default directory is /var/lib/ceph/mon-*/data/store.db on traditional deployments, and /var/lib/rook/mon-*/data/store.db on the mon pod's worker node for Rook. Look for old, rotated versions of *.log and MANIFEST*.  Do NOT touch any *.sst files. Also check any other directories under /var/lib/rook and other directories on the same filesystem, often /var/log and /var/tmp are culprits. Your monitor hosts are; {{- range query \"ceph_mon_metadata\"}} - {{ .Labels.hostname }} {{- end }}",
           },
         },
         {
@@ -100,7 +152,7 @@
           annotations: {
             documentation: 'https://docs.ceph.com/en/latest/rados/operations/health-checks#mon-clock-skew',
             summary: 'Clock skew detected among monitors%(cluster)s' % $.MultiClusterSummary(),
-            description: "Ceph monitors rely on closely synchronized time to maintain quorum and cluster consistency. This event indicates that the time on at least one mon has drifted too far from the lead mon. Review cluster status with ceph -s. This will show which monitors are affected. Check the time sync status on each monitor host with 'ceph time-sync-status' and the state and peers of your ntpd or chrony daemon.",
+            description: "{{ if $labels.message }}{{ $labels.message }}. {{ end }}Ceph monitors rely on closely synchronized time to maintain quorum and cluster consistency. This event indicates that the time on at least one mon has drifted too far from the lead mon. Review cluster status with ceph -s. This will show which monitors are affected. Check the time sync status on each monitor host with 'ceph time-sync-status' and the state and peers of your ntpd or chrony daemon.",
           },
         },
       ],
@@ -124,7 +176,7 @@
           labels: { severity: 'warning', type: 'ceph_default', oid: '1.3.6.1.4.1.50495.1.2.1.4.8' },
           annotations: {
             summary: 'An OSD host is offline%(cluster)s' % $.MultiClusterSummary(),
-            description: 'The following OSDs are down: {{- range printf "(ceph_osd_up{cluster=\'%s\'} * on(cluster,ceph_daemon) group_left(hostname) ceph_osd_metadata) == 0" .Labels.cluster | query }} - {{ .Labels.hostname }} : {{ .Labels.ceph_daemon }} {{- end }}',
+            description: '{{ if $labels.message }}{{ $labels.message }}. {{ end }}The following OSDs are down: {{- range printf "(ceph_osd_up{cluster=\'%s\'} * on(cluster,ceph_daemon) group_left(hostname) ceph_osd_metadata) == 0" .Labels.cluster | query }} - {{ .Labels.hostname }} : {{ .Labels.ceph_daemon }} {{- end }}',
           },
         },
         {
@@ -135,7 +187,7 @@
           annotations: {
             documentation: 'https://docs.ceph.com/en/latest/rados/operations/health-checks#osd-down',
             summary: 'An OSD has been marked down%(cluster)s' % $.MultiClusterSummary(),
-            description: '{{ $num := printf "count(ceph_osd_up{cluster=\'%s\'} == 0) " .Labels.cluster | query | first | value }}{{ $s := "" }}{{ if gt $num 1.0 }}{{ $s = "s" }}{{ end }}{{ $num }} OSD{{ $s }} down for over 5mins. The following OSD{{ $s }} {{ if eq $s "" }}is{{ else }}are{{ end }} down: {{- range printf "(ceph_osd_up{cluster=\'%s\'} * on(cluster,ceph_daemon) group_left(hostname) ceph_osd_metadata) == 0" .Labels.cluster | query }} - {{ .Labels.ceph_daemon }} on {{ .Labels.hostname }} {{- end }}',
+            description: '{{ if $labels.message }}{{ $labels.message }}. {{ end }}{{ $num := printf "count(ceph_osd_up{cluster=\'%s\'} == 0) " .Labels.cluster | query | first | value }}{{ $s := "" }}{{ if gt $num 1.0 }}{{ $s = "s" }}{{ end }}{{ $num }} OSD{{ $s }} down for over 5mins. The following OSD{{ $s }} {{ if eq $s "" }}is{{ else }}are{{ end }} down: {{- range printf "(ceph_osd_up{cluster=\'%s\'} * on(cluster,ceph_daemon) group_left(hostname) ceph_osd_metadata) == 0" .Labels.cluster | query }} - {{ .Labels.ceph_daemon }} on {{ .Labels.hostname }} {{- end }}',
           },
         },
         {
@@ -146,7 +198,7 @@
           annotations: {
             documentation: 'https://docs.ceph.com/en/latest/rados/operations/health-checks#osd-nearfull',
             summary: 'OSD(s) running low on free space (NEARFULL)%(cluster)s' % $.MultiClusterSummary(),
-            description: "One or more OSDs have reached the NEARFULL threshold. Use 'ceph health detail' and 'ceph osd df' to identify the problem. To resolve, add capacity to the affected OSD's failure domain, restore down/out OSDs, or delete unwanted data.",
+            description: "{{ if $labels.message }}{{ $labels.message }}. {{ end }}One or more OSDs have reached the NEARFULL threshold. Use 'ceph health detail' and 'ceph osd df' to identify the problem. To resolve, add capacity to the affected OSD's failure domain, restore down/out OSDs, or delete unwanted data.",
           },
         },
         {
@@ -157,7 +209,7 @@
           annotations: {
             documentation: 'https://docs.ceph.com/en/latest/rados/operations/health-checks#osd-full',
             summary: 'OSD full, writes blocked%(cluster)s' % $.MultiClusterSummary(),
-            description: "An OSD has reached the FULL threshold. Writes to pools that share the affected OSD will be blocked. Use 'ceph health detail' and 'ceph osd df' to identify the problem. To resolve, add capacity to the affected OSD's failure domain, restore down/out OSDs, or delete unwanted data.",
+            description: "{{ if $labels.message }}{{ $labels.message }}. {{ end }}An OSD has reached the FULL threshold. Writes to pools that share the affected OSD will be blocked. Use 'ceph health detail' and 'ceph osd df' to identify the problem. To resolve, add capacity to the affected OSD's failure domain, restore down/out OSDs, or delete unwanted data.",
           },
         },
         {
@@ -168,7 +220,7 @@
           annotations: {
             documentation: 'https://docs.ceph.com/en/latest/rados/operations/health-checks#osd-backfillfull',
             summary: 'OSD(s) too full for backfill operations%(cluster)s' % $.MultiClusterSummary(),
-            description: "An OSD has reached the BACKFILL FULL threshold. This will prevent rebalance operations from completing. Use 'ceph health detail' and 'ceph osd df' to identify the problem. To resolve, add capacity to the affected OSD's failure domain, restore down/out OSDs, or delete unwanted data.",
+            description: "{{ if $labels.message }}{{ $labels.message }}. {{ end }}An OSD has reached the BACKFILL FULL threshold. This will prevent rebalance operations from completing. Use 'ceph health detail' and 'ceph osd df' to identify the problem. To resolve, add capacity to the affected OSD's failure domain, restore down/out OSDs, or delete unwanted data.",
           },
         },
         {
@@ -179,7 +231,7 @@
           annotations: {
             documentation: 'https://docs.ceph.com/en/latest/rados/operations/health-checks#osd-too-many-repairs',
             summary: 'OSD reports a high number of read errors%(cluster)s' % $.MultiClusterSummary(),
-            description: 'Reads from an OSD have used a secondary PG to return data to the client, indicating a potential failing drive.',
+            description: '{{ if $labels.message }}{{ $labels.message }}. {{ end }}Reads from an OSD have used a secondary PG to return data to the client, indicating a potential failing drive.',
           },
         },
         {
@@ -189,7 +241,7 @@
           labels: { severity: 'warning', type: 'ceph_default' },
           annotations: {
             summary: 'Network issues delaying OSD heartbeats (public network)%(cluster)s' % $.MultiClusterSummary(),
-            description: "OSD heartbeats on the cluster's 'public' network (frontend) are running slow. Investigate the network for latency or loss issues. Use 'ceph health detail' to show the affected OSDs.",
+            description: "{{ if $labels.message }}{{ $labels.message }}. {{ end }}OSD heartbeats on the cluster's 'public' network (frontend) are running slow. Investigate the network for latency or loss issues. Use 'ceph health detail' to show the affected OSDs.",
           },
         },
         {
@@ -199,7 +251,7 @@
           labels: { severity: 'warning', type: 'ceph_default' },
           annotations: {
             summary: 'Network issues delaying OSD heartbeats (cluster network)%(cluster)s' % $.MultiClusterSummary(),
-            description: "OSD heartbeats on the cluster's 'cluster' network (backend) are slow. Investigate the network for latency issues on this subnet. Use 'ceph health detail' to show the affected OSDs.",
+            description: "{{ if $labels.message }}{{ $labels.message }}. {{ end }}OSD heartbeats on the cluster's 'cluster' network (backend) are slow. Investigate the network for latency issues on this subnet. Use 'ceph health detail' to show the affected OSDs.",
           },
         },
         {
@@ -210,7 +262,7 @@
           annotations: {
             documentation: 'https://docs.ceph.com/en/latest/rados/operations/health-checks#bluestore-disk-size-mismatch',
             summary: 'OSD size inconsistency error%(cluster)s' % $.MultiClusterSummary(),
-            description: 'One or more OSDs have an internal inconsistency between metadata and the size of the device. This could lead to the OSD(s) crashing in future. You should redeploy the affected OSDs.',
+            description: '{{ if $labels.message }}{{ $labels.message }}. {{ end }}One or more OSDs have an internal inconsistency between metadata and the size of the device. This could lead to the OSD(s) crashing in future. You should redeploy the affected OSDs.',
           },
         },
         {
@@ -221,7 +273,7 @@
           annotations: {
             documentation: 'https://docs.ceph.com/en/latest/rados/operations/health-checks#id2',
             summary: 'Device(s) predicted to fail soon%(cluster)s' % $.MultiClusterSummary(),
-            description: "The device health module has determined that one or more devices will fail soon. To review device status use 'ceph device ls'. To show a specific device use 'ceph device info <dev id>'. Mark the OSD out so that data may migrate to other OSDs. Once the OSD has drained, destroy the OSD, replace the device, and redeploy the OSD.",
+            description: "{{ if $labels.message }}{{ $labels.message }}. {{ end }}The device health module has determined that one or more devices will fail soon. To review device status use 'ceph device ls'. To show a specific device use 'ceph device info <dev id>'. Mark the OSD out so that data may migrate to other OSDs. Once the OSD has drained, destroy the OSD, replace the device, and redeploy the OSD.",
           },
         },
         {
@@ -232,7 +284,7 @@
           annotations: {
             documentation: 'https://docs.ceph.com/en/latest/rados/operations/health-checks#device-health-toomany',
             summary: 'Too many devices are predicted to fail%(cluster)s, unable to resolve' % $.MultiClusterSummary(),
-            description: 'The device health module has determined that devices predicted to fail can not be remediated automatically, since too many OSDs would be removed from the cluster to ensure performance and availability. Prevent data integrity issues by adding new OSDs so that data may be relocated.',
+            description: '{{ if $labels.message }}{{ $labels.message }}. {{ end }}The device health module has determined that devices predicted to fail can not be remediated automatically, since too many OSDs would be removed from the cluster to ensure performance and availability. Prevent data integrity issues by adding new OSDs so that data may be relocated.',
           },
         },
         {
@@ -243,7 +295,7 @@
           annotations: {
             documentation: 'https://docs.ceph.com/en/latest/rados/operations/health-checks#device-health-in-use',
             summary: 'Device failure is predicted, but unable to relocate data%(cluster)s' % $.MultiClusterSummary(),
-            description: 'The device health module has determined that one or more devices will fail soon, but the normal process of relocating the data on the device to other OSDs in the cluster is blocked. \nEnsure that the cluster has available free space. It may be necessary to add capacity to the cluster to allow data from the failing device to successfully migrate, or to enable the balancer.',
+            description: '{{ if $labels.message }}{{ $labels.message }}. {{ end }}The device health module has determined that one or more devices will fail soon, but the normal process of relocating the data on the device to other OSDs in the cluster is blocked. \nEnsure that the cluster has available free space. It may be necessary to add capacity to the cluster to allow data from the failing device to successfully migrate, or to enable the balancer.',
           },
         },
         {
@@ -264,7 +316,7 @@
           annotations: {
             documentation: 'https://docs.ceph.com/en/latest/rados/operations/health-checks#bluestore-spurious-read-errors',
             summary: 'Device read errors detected%(cluster)s' % $.MultiClusterSummary(),
-            description: 'An OSD has encountered read errors, but the OSD has recovered by retrying the reads. This may indicate an issue with hardware or the kernel.',
+            description: '{{ if $labels.message }}{{ $labels.message }}. {{ end }}An OSD has encountered read errors, but the OSD has recovered by retrying the reads. This may indicate an issue with hardware or the kernel.',
           },
         },
         {
@@ -306,7 +358,7 @@
           annotations: {
             documentation: 'https://docs.ceph.com/en/latest/cephfs/health-messages#cephfs-health-messages',
             summary: 'CephFS filesystem is damaged%(cluster)s' % $.MultiClusterSummary(),
-            description: 'Filesystem metadata has been corrupted. Data may be inaccessible. Analyze metrics from the MDS daemon admin socket, or escalate to support.',
+            description: '{{ if $labels.message }}{{ $labels.message }}. {{ end }}Filesystem metadata has been corrupted. Data may be inaccessible. Analyze metrics from the MDS daemon admin socket, or escalate to support.',
           },
         },
         {
@@ -317,7 +369,7 @@
           annotations: {
             documentation: 'https://docs.ceph.com/en/latest/cephfs/health-messages/#mds-all-down',
             summary: 'CephFS filesystem is offline%(cluster)s' % $.MultiClusterSummary(),
-            description: 'All MDS ranks are unavailable. The MDS daemons managing metadata are down, rendering the filesystem offline.',
+            description: '{{ if $labels.message }}{{ $labels.message }}. {{ end }}All MDS ranks are unavailable. The MDS daemons managing metadata are down, rendering the filesystem offline.',
           },
         },
         {
@@ -328,7 +380,7 @@
           annotations: {
             documentation: 'https://docs.ceph.com/en/latest/cephfs/health-messages/#fs-degraded',
             summary: 'CephFS filesystem is degraded%(cluster)s' % $.MultiClusterSummary(),
-            description: 'One or more metadata daemons (MDS ranks) are failed or in a damaged state. At best the filesystem is partially available, at worst the filesystem is completely unusable.',
+            description: '{{ if $labels.message }}{{ $labels.message }}. {{ end }}One or more metadata daemons (MDS ranks) are failed or in a damaged state. At best the filesystem is partially available, at worst the filesystem is completely unusable.',
           },
         },
         {
@@ -339,7 +391,7 @@
           annotations: {
             documentation: 'https://docs.ceph.com/en/latest/cephfs/health-messages/#mds-up-less-than-max',
             summary: 'Ceph MDS daemon count is lower than configured%(cluster)s' % $.MultiClusterSummary(),
-            description: "The filesystem's 'max_mds' setting defines the number of MDS ranks in the filesystem. The current number of active MDS daemons is less than this value.",
+            description: "{{ if $labels.message }}{{ $labels.message }}. {{ end }}The filesystem's 'max_mds' setting defines the number of MDS ranks in the filesystem. The current number of active MDS daemons is less than this value.",
           },
         },
         {
@@ -350,7 +402,7 @@
           annotations: {
             documentation: 'https://docs.ceph.com/en/latest/cephfs/health-messages/#mds-insufficient-standby',
             summary: 'Ceph filesystem standby daemons too few%(cluster)s' % $.MultiClusterSummary(),
-            description: 'The minimum number of standby daemons required by standby_count_wanted is less than the current number of standby daemons. Adjust the standby count or increase the number of MDS daemons.',
+            description: '{{ if $labels.message }}{{ $labels.message }}. {{ end }}The minimum number of standby daemons required by standby_count_wanted is less than the current number of standby daemons. Adjust the standby count or increase the number of MDS daemons.',
           },
         },
         {
@@ -361,7 +413,7 @@
           annotations: {
             documentation: 'https://docs.ceph.com/en/latest/cephfs/health-messages/#fs-with-failed-mds',
             summary: 'MDS daemon failed, no further standby available%(cluster)s' % $.MultiClusterSummary(),
-            description: 'An MDS daemon has failed, leaving only one active rank and no available standby. Investigate the cause of the failure or add a standby MDS.',
+            description: '{{ if $labels.message }}{{ $labels.message }}. {{ end }}An MDS daemon has failed, leaving only one active rank and no available standby. Investigate the cause of the failure or add a standby MDS.',
           },
         },
         {
@@ -372,7 +424,7 @@
           annotations: {
             documentation: 'https://docs.ceph.com/en/latest/cephfs/health-messages#cephfs-health-messages',
             summary: 'CephFS filesystem in read only mode due to write error(s)%(cluster)s' % $.MultiClusterSummary(),
-            description: 'The filesystem has switched to READ ONLY due to an unexpected error when writing to the metadata pool. Either analyze the output from the MDS daemon admin socket, or escalate to support.',
+            description: '{{ if $labels.message }}{{ $labels.message }}. {{ end }}The filesystem has switched to READ ONLY due to an unexpected error when writing to the metadata pool. Either analyze the output from the MDS daemon admin socket, or escalate to support.',
           },
         },
       ],
@@ -388,7 +440,7 @@
           annotations: {
             documentation: 'https://docs.ceph.com/en/latest/rados/operations/health-checks#recent-mgr-module-crash',
             summary: 'A manager module has recently crashed%(cluster)s' % $.MultiClusterSummary(),
-            description: "One or more mgr modules have crashed and have yet to be acknowledged by an administrator. A crashed module may impact functionality within the cluster. Use the 'ceph crash' command to determine which module has failed, and archive it to acknowledge the failure.",
+            description: "{{ if $labels.message }}{{ $labels.message }}. {{ end }}One or more mgr modules have crashed and have yet to be acknowledged by an administrator. A crashed module may impact functionality within the cluster. Use the 'ceph crash' command to determine which module has failed, and archive it to acknowledge the failure.",
           },
         },
         {
@@ -434,7 +486,7 @@
           annotations: {
             documentation: 'https://docs.ceph.com/en/latest/rados/operations/health-checks#pg-damaged',
             summary: 'Placement group damaged, manual intervention needed%(cluster)s' % $.MultiClusterSummary(),
-            description: "During data consistency checks (scrub), at least one PG has been flagged as being damaged or inconsistent. Check to see which PG is affected, and attempt a manual repair if necessary. To list problematic placement groups, use 'rados list-inconsistent-pg <pool>'. To repair PGs use the 'ceph pg repair <pg_num>' command.",
+            description: "{{ if $labels.message }}{{ $labels.message }}. {{ end }}During data consistency checks (scrub), at least one PG has been flagged as being damaged or inconsistent. Check to see which PG is affected, and attempt a manual repair if necessary. To list problematic placement groups, use 'rados list-inconsistent-pg <pool>'. To repair PGs use the 'ceph pg repair <pg_num>' command.",
           },
         },
         {
@@ -445,7 +497,7 @@
           annotations: {
             documentation: 'https://docs.ceph.com/en/latest/rados/operations/health-checks#pg-recovery-full',
             summary: 'OSDs are too full for recovery%(cluster)s' % $.MultiClusterSummary(),
-            description: "Data redundancy is at risk since one or more OSDs are at or above the 'full' threshold. Add more capacity to the cluster, restore down/out OSDs, or delete unwanted data.",
+            description: "{{ if $labels.message }}{{ $labels.message }}. {{ end }}Data redundancy is at risk since one or more OSDs are at or above the 'full' threshold. Add more capacity to the cluster, restore down/out OSDs, or delete unwanted data.",
           },
         },
         {
@@ -456,7 +508,7 @@
           annotations: {
             documentation: 'https://docs.ceph.com/en/latest/rados/operations/health-checks#pg-availability',
             summary: 'PG is unavailable%(cluster)s, blocking I/O' % $.MultiClusterSummary(),
-            description: "Data availability is reduced, impacting the cluster's ability to service I/O. One or more placement groups (PGs) are in a state that blocks I/O.",
+            description: "{{ if $labels.message }}{{ $labels.message }}. {{ end }}Data availability is reduced, impacting the cluster's ability to service I/O. One or more placement groups (PGs) are in a state that blocks I/O.",
           },
         },
         {
@@ -467,7 +519,7 @@
           annotations: {
             documentation: 'https://docs.ceph.com/en/latest/rados/operations/health-checks#pg-backfill-full',
             summary: 'Backfill operations are blocked due to lack of free space%(cluster)s' % $.MultiClusterSummary(),
-            description: "Data redundancy may be at risk due to lack of free space within the cluster. One or more OSDs have reached the 'backfillfull' threshold. Add more capacity, or delete unwanted data.",
+            description: "{{ if $labels.message }}{{ $labels.message }}. {{ end }}Data redundancy may be at risk due to lack of free space within the cluster. One or more OSDs have reached the 'backfillfull' threshold. Add more capacity, or delete unwanted data.",
           },
         },
         {
@@ -478,7 +530,7 @@
           annotations: {
             documentation: 'https://docs.ceph.com/en/latest/rados/operations/health-checks#pg-not-scrubbed',
             summary: 'Placement group(s) have not been scrubbed%(cluster)s' % $.MultiClusterSummary(),
-            description: "One or more PGs have not been scrubbed recently. Scrubs check metadata integrity, protecting against bit-rot. They check that metadata is consistent across data replicas. When PGs miss their scrub interval, it may indicate that the scrub window is too small, or PGs were not in a 'clean' state during the scrub window. You can manually initiate a scrub with: ceph pg scrub <pgid>",
+            description: "{{ if $labels.message }}{{ $labels.message }}. {{ end }}One or more PGs have not been scrubbed recently. Scrubs check metadata integrity, protecting against bit-rot. They check that metadata is consistent across data replicas. When PGs miss their scrub interval, it may indicate that the scrub window is too small, or PGs were not in a 'clean' state during the scrub window. You can manually initiate a scrub with: ceph pg scrub <pgid>",
           },
         },
         {
@@ -489,7 +541,7 @@
           annotations: {
             documentation: 'https://docs.ceph.com/en/latest/rados/operations/health-checks/#too-many-pgs',
             summary: 'Placement groups per OSD is too high%(cluster)s' % $.MultiClusterSummary(),
-            description: "The number of placement groups per OSD is too high (exceeds the mon_max_pg_per_osd setting).\n Check that the pg_autoscaler has not been disabled for any pools with 'ceph osd pool autoscale-status', and that the profile selected is appropriate. You may also adjust the target_size_ratio of a pool to guide the autoscaler based on the expected relative size of the pool ('ceph osd pool set cephfs.cephfs.meta target_size_ratio .1') or set the pg_autoscaler mode to 'warn' and adjust pg_num appropriately for one or more pools.",
+            description: "{{ if $labels.message }}{{ $labels.message }}. {{ end }}The number of placement groups per OSD is too high (exceeds the mon_max_pg_per_osd setting).\n Check that the pg_autoscaler has not been disabled for any pools with 'ceph osd pool autoscale-status', and that the profile selected is appropriate. You may also adjust the target_size_ratio of a pool to guide the autoscaler based on the expected relative size of the pool ('ceph osd pool set cephfs.cephfs.meta target_size_ratio .1') or set the pg_autoscaler mode to 'warn' and adjust pg_num appropriately for one or more pools.",
           },
         },
         {
@@ -500,7 +552,7 @@
           annotations: {
             documentation: 'https://docs.ceph.com/en/latest/rados/operations/health-checks#pg-not-deep-scrubbed',
             summary: 'Placement group(s) have not been deep scrubbed%(cluster)s' % $.MultiClusterSummary(),
-            description: "One or more PGs have not been deep scrubbed recently. Deep scrubs protect against bit-rot. They compare data replicas to ensure consistency. When PGs miss their deep scrub interval, it may indicate that the window is too small or PGs were not in a 'clean' state during the deep-scrub window.",
+            description: "{{ if $labels.message }}{{ $labels.message }}. {{ end }}One or more PGs have not been deep scrubbed recently. Deep scrubs protect against bit-rot. They compare data replicas to ensure consistency. When PGs miss their deep scrub interval, it may indicate that the window is too small or PGs were not in a 'clean' state during the deep-scrub window.",
           },
         },
       ],
@@ -607,7 +659,7 @@
           labels: { severity: 'warning', type: 'ceph_default' },
           annotations: {
             summary: 'Free space in a pool is too low for recovery/backfill%(cluster)s' % $.MultiClusterSummary(),
-            description: 'A pool is approaching the near full threshold, which will prevent recovery/backfill operations from completing. Consider adding more capacity.',
+            description: '{{ if $labels.message }}{{ $labels.message }}. {{ end }}A pool is approaching the near full threshold, which will prevent recovery/backfill operations from completing. Consider adding more capacity.',
           },
         },
         {
@@ -618,7 +670,7 @@
           annotations: {
             documentation: 'https://docs.ceph.com/en/latest/rados/operations/health-checks#pool-full',
             summary: 'Pool is full - writes are blocked%(cluster)s' % $.MultiClusterSummary(),
-            description: "A pool has reached its MAX quota, or OSDs supporting the pool have reached the FULL threshold. Until this is resolved, writes to the pool will be blocked. Pool Breakdown (top 5) {{- range printf \"topk(5, sort_desc(ceph_pool_percent_used{cluster='%s'} * on(cluster,pool_id) group_right ceph_pool_metadata))\" .Labels.cluster | query }} - {{ .Labels.name }} at {{ .Value }}% {{- end }} Increase the pool's quota, or add capacity to the cluster first then increase the pool's quota (e.g. ceph osd pool set quota <pool_name> max_bytes <bytes>)",
+            description: "{{ if $labels.message }}{{ $labels.message }}. {{ end }}A pool has reached its MAX quota, or OSDs supporting the pool have reached the FULL threshold. Until this is resolved, writes to the pool will be blocked. Pool Breakdown (top 5) {{- range printf \"topk(5, sort_desc(ceph_pool_percent_used{cluster='%s'} * on(cluster,pool_id) group_right ceph_pool_metadata))\" .Labels.cluster | query }} - {{ .Labels.name }} at {{ .Value }}% {{- end }} Increase the pool's quota, or add capacity to the cluster first then increase the pool's quota (e.g. ceph osd pool set quota <pool_name> max_bytes <bytes>)",
           },
         },
         {
@@ -628,7 +680,7 @@
           labels: { severity: 'warning', type: 'ceph_default' },
           annotations: {
             summary: 'One or more Ceph pools are nearly full%(cluster)s' % $.MultiClusterSummary(),
-            description: "A pool has exceeded the warning (percent full) threshold, or OSDs supporting the pool have reached the NEARFULL threshold. Writes may continue, but you are at risk of the pool going read-only if more capacity isn't made available. Determine the affected pool with 'ceph df detail', looking at QUOTA BYTES and STORED. Increase the pool's quota, or add capacity to the cluster first then increase the pool's quota (e.g. ceph osd pool set quota <pool_name> max_bytes <bytes>). Also ensure that the balancer is active.",
+            description: "{{ if $labels.message }}{{ $labels.message }}. {{ end }}A pool has exceeded the warning (percent full) threshold, or OSDs supporting the pool have reached the NEARFULL threshold. Writes may continue, but you are at risk of the pool going read-only if more capacity isn't made available. Determine the affected pool with 'ceph df detail', looking at QUOTA BYTES and STORED. Increase the pool's quota, or add capacity to the cluster first then increase the pool's quota (e.g. ceph osd pool set quota <pool_name> max_bytes <bytes>). Also ensure that the balancer is active.",
           },
         },
       ],
@@ -670,7 +722,7 @@
           labels: { severity: 'critical', type: 'ceph_default', oid: '1.3.6.1.4.1.50495.1.2.1.11.2' },
           annotations: {
             summary: 'Ceph version upgrade has failed%(cluster)s' % $.MultiClusterSummary(),
-            description: 'The cephadm cluster upgrade process has failed. The cluster remains in an undetermined state. Please review the cephadm logs, to understand the nature of the issue',
+            description: '{{ if $labels.message }}{{ $labels.message }}. {{ end }}The cephadm cluster upgrade process has failed. The cluster remains in an undetermined state. Please review the cephadm logs, to understand the nature of the issue',
           },
         },
         {
@@ -680,7 +732,7 @@
           labels: { severity: 'critical', type: 'ceph_default', oid: '1.3.6.1.4.1.50495.1.2.1.11.1' },
           annotations: {
             summary: 'A ceph daemon managed by cephadm is down%(cluster)s' % $.MultiClusterSummary(),
-            description: "A daemon managed by cephadm is no longer active. Determine, which daemon is down with 'ceph health detail'. you may start daemons with the 'ceph orch daemon start <daemon_id>'",
+            description: "{{ if $labels.message }}{{ $labels.message }}. {{ end }}A daemon managed by cephadm is no longer active. Determine, which daemon is down with 'ceph health detail'. you may start daemons with the 'ceph orch daemon start <daemon_id>'",
           },
         },
         {
@@ -691,7 +743,7 @@
           annotations: {
             documentation: 'https://docs.ceph.com/en/latest/cephadm/operations#cephadm-paused',
             summary: 'Orchestration tasks via cephadm are PAUSED%(cluster)s' % $.MultiClusterSummary(),
-            description: "Cluster management has been paused manually. This will prevent the orchestrator from service management and reconciliation. If this is not intentional, resume cephadm operations with 'ceph orch resume'",
+            description: "{{ if $labels.message }}{{ $labels.message }}. {{ end }}Cluster management has been paused manually. This will prevent the orchestrator from service management and reconciliation. If this is not intentional, resume cephadm operations with 'ceph orch resume'",
           },
         },
       ],
@@ -973,7 +1025,18 @@
           annotations: {
             documentation: 'https://docs.ceph.com/en/latest/rados/operations/health-checks/#recent-crash',
             summary: 'One or more Ceph daemons have crashed, and are pending acknowledgement%(cluster)s' % $.MultiClusterSummary(),
-            description: "One or more daemons have crashed recently, and need to be acknowledged. This notification ensures that software crashes do not go unseen. To acknowledge a crash, use the 'ceph crash archive <id>' command.",
+            description: "{{ if $labels.message }}{{ $labels.message }}. {{ end }}One or more daemons have crashed recently, and need to be acknowledged. This notification ensures that software crashes do not go unseen. To acknowledge a crash, use the 'ceph crash archive <id>' command.",
+          },
+        },
+        {
+          alert: 'CephHealthCheckGeneric',
+          'for': '1m',
+          expr: 'ceph_health_detail{name!~"%s"} > 0' % std.join('|', $.dedicatedHealthChecks),
+          labels: { severity: 'warning', type: 'ceph_default' },
+          annotations: {
+            documentation: 'https://docs.ceph.com/en/latest/rados/operations/health-checks/',
+            summary: 'Ceph health check {{ $labels.name }} is active%(cluster)s' % $.MultiClusterSummary(),
+            description: "{{ if $labels.message }}{{ $labels.message }}{{ else }}Health check {{ $labels.name }} is active{{ end }}. Please check 'ceph health detail' for more information.",
           },
         },
       ],
