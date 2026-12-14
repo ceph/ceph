@@ -636,6 +636,12 @@ private:
   int get_erasure_code(const std::string &erasure_code_profile,
 		       ceph::ErasureCodeInterfaceRef *erasure_code,
 		       std::ostream *ss) const;
+  // reads the profile from m, which may be osdmap with pending_inc
+  // applied, so a profile pending in pending_inc is no -EAGAIN
+  int get_erasure_code(const OSDMap& m,
+		       const std::string &erasure_code_profile,
+		       ceph::ErasureCodeInterfaceRef *erasure_code,
+		       std::ostream *ss) const;
   int prepare_pool_crush_rule(const unsigned pool_type,
                               const std::string &pool_name,
                               const std::string &erasure_code_profile,
@@ -916,8 +922,8 @@ public:
   tl::expected<void, ErrorNMessage>
    enable_pool_ec_optimizations(pg_pool_t &pool, bool enable,
                                 bool yes_i_really_mean_it);
-  void maybe_enable_pool_split_ops(pg_pool_t& p,
-                                   ceph_release_t require_osd_release);
+  // m gives the release and the erasure code profiles to use
+  void maybe_enable_pool_split_ops(pg_pool_t& p, const OSDMap& m);
   int prepare_command_pool_set(const cmdmap_t& cmdmap,
                                std::stringstream& ss);
   int prepare_command_pool_set_num_zones(const cmdmap_t& cmdmap,

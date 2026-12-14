@@ -2011,7 +2011,10 @@ void OSDMonitor::encode_pending(MonitorDBStore::TransactionRef t)
             !pool.ec_coding_shard_count) {
           ErasureCodeInterfaceRef erasure_code;
           stringstream err_str;
-          int err = get_erasure_code(pool.erasure_code_profile, &erasure_code, &err_str);
+          // tmp has the profiles pending in this update, such as the
+          // copies of 'default' made when the release is raised
+          int err = get_erasure_code(tmp, pool.erasure_code_profile,
+                                     &erasure_code, &err_str);
           if (err == 0) {
             pool.ec_data_shard_count = erasure_code->get_data_chunk_count();
             pool.ec_coding_shard_count = erasure_code->get_coding_chunk_count();
@@ -2030,8 +2033,7 @@ void OSDMonitor::encode_pending(MonitorDBStore::TransactionRef t)
           if (pending_inc.new_pools.count(id) == 0) {
             pending_inc.new_pools[id] = pool;
           }
-          maybe_enable_pool_split_ops(pending_inc.new_pools[id],
-                                      tmp.require_osd_release);
+          maybe_enable_pool_split_ops(pending_inc.new_pools[id], tmp);
         }
       }
 
@@ -8424,8 +8426,16 @@ int OSDMonitor::get_erasure_code(const string &erasure_code_profile,
 {
   if (pending_inc.has_erasure_code_profile(erasure_code_profile))
     return -EAGAIN;
+  return get_erasure_code(osdmap, erasure_code_profile, erasure_code, ss);
+}
+
+int OSDMonitor::get_erasure_code(const OSDMap& m,
+				 const string &erasure_code_profile,
+				 ErasureCodeInterfaceRef *erasure_code,
+				 ostream *ss) const
+{
   ErasureCodeProfile profile =
-    osdmap.get_erasure_code_profile(erasure_code_profile);
+    m.get_erasure_code_profile(erasure_code_profile);
   ErasureCodeProfile::const_iterator plugin =
     profile.find("plugin");
   if (plugin == profile.end()) {
@@ -9819,7 +9829,7 @@ int OSDMonitor::prepare_new_pool(string& name,
     }
   }
 
-  maybe_enable_pool_split_ops(*pi, osdmap.require_osd_release);
+  maybe_enable_pool_split_ops(*pi, osdmap);
 
   // Auto-enable omap support for replicated and fast EC pools
   // Omap is not supported by EC pools in crimson
@@ -10109,13 +10119,13 @@ OSDMonitor::enable_pool_ec_optimizations(pg_pool_t &p, bool enable,
   return {};
 }
 
-void OSDMonitor::maybe_enable_pool_split_ops(pg_pool_t& p,
-                                             ceph_release_t require_osd_release)
+void OSDMonitor::maybe_enable_pool_split_ops(pg_pool_t& p, const OSDMap& m)
 {
   if (p.is_erasure()) {
     ErasureCodeInterfaceRef erasure_code;
     stringstream tmp;
-    int err = get_erasure_code(p.erasure_code_profile, &erasure_code, &tmp);
+    int err = get_erasure_code(m, p.erasure_code_profile, &erasure_code,
+                               &tmp);
     if (err != 0 || !p.allows_ecoptimizations() ||
         ((erasure_code->get_supported_optimizations() &
          ErasureCodeInterface::FLAG_EC_PLUGIN_DIRECT_READS) == 0)) {
@@ -10140,7 +10150,7 @@ void OSDMonitor::maybe_enable_pool_split_ops(pg_pool_t& p,
     }
   }
 
-  if (require_osd_release >= ceph_release_t::umbrella &&
+  if (m.require_osd_release >= ceph_release_t::umbrella &&
       !p.has_flag(pg_pool_t::FLAG_CRIMSON)) {
     p.flags |= pg_pool_t::FLAG_CLIENT_SPLIT_READS;
   }
@@ -11487,7 +11497,7 @@ int OSDMonitor::prepare_command_pool_set(const cmdmap_t& cmdmap,
       ss << r.error().message;
       return r.error().error;
     }
-    maybe_enable_pool_split_ops(p, osdmap.require_osd_release);
+    maybe_enable_pool_split_ops(p, osdmap);
     if (!was_enabled && p.allows_ecoptimizations()) {
       // Pools with allow_ec_optimizations set store pg_temp in a different
       // order to change the primary selection algorithm without breaking
