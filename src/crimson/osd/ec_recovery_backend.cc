@@ -6,6 +6,7 @@
 #include <seastar/core/future.hh>
 #include <seastar/core/do_with.hh>
 
+#include "crimson/common/coroutine.h"
 #include "crimson/osd/ec_backend.h"
 #include "crimson/osd/ec_recovery_backend.h"
 #include "crimson/osd/pg.h"
@@ -161,10 +162,17 @@ ECRecoveryBackend::handle_push(
   logger().debug("{}: {}", __func__, *m);
   RecoveryMessages rm;
   for (const auto& push_op : m->pushes) {
+    ceph_assert(!local_recover);
     handle_recovery_push(push_op, &rm, m->is_repair);
+    // on_local_recover() uses push_op and rm.t: finish it before rm.t is
+    // committed. See: https://tracker.ceph.com/issues/84440
+    if (local_recover) {
+      auto pending = std::move(*local_recover);
+      local_recover.reset();
+      co_await std::move(pending);
+    }
   }
   dispatch_recovery_messages(rm, m->get_priority());
-  return seastar::now();
 }
 
 RecoveryBackend::interruptible_future<>
