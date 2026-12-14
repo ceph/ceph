@@ -57,6 +57,9 @@ teuthology:
     # jerasure other than reed_sol_van) or a stripe_unit that is not a
     # multiple of 4K (OSDMonitor::enable_pool_ec_optimizations())
     - ec-unoptimized-pool
+    # the FUSE mount of the OSD's store (osd_objectstore_fuse): only the
+    # classic OSD has it
+    - objectstore-fuse
   # what crimson lacks for now. teuthology-suite --include-unsupported-yet
   # schedules these jobs too, to find out what has since become available.
   unsupported_yet:
