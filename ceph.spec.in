@@ -2012,6 +2012,7 @@ rm -rf %{_vpath_builddir}
 %{_bindir}/monmaptool
 %{_bindir}/osdmaptool
 %{_bindir}/ceph-kvstore-tool
+%{_bindir}/ceph-tso
 %{_bindir}/ceph-run
 %{_presetdir}/50-ceph.preset
 %{_sbindir}/ceph-create-keys
@@ -2780,6 +2781,7 @@ fi
 
 %files -n librados2
 %{_libdir}/librados.so.*
+%{_libdir}/librados-tso.so.*
 %dir %{_libdir}/ceph
 %{_libdir}/ceph/libceph-common.so.*
 %if %{with lttng}
@@ -2794,8 +2796,10 @@ fi
 %files -n librados-devel
 %dir %{_includedir}/rados
 %{_includedir}/rados/librados.h
+%{_includedir}/rados/librados_tso.h
 %{_includedir}/rados/rados_types.h
 %{_libdir}/librados.so
+%{_libdir}/librados-tso.so
 %if %{with lttng}
 %{_libdir}/librados_tp.so
 %endif
@@ -2809,6 +2813,7 @@ fi
 %{_includedir}/rados/crc32c.h
 %{_includedir}/rados/inline_memory.h
 %{_includedir}/rados/librados.hpp
+%{_includedir}/rados/librados_tso.hpp
 %{_includedir}/rados/librados_fwd.hpp
 %{_includedir}/rados/page.h
 %{_includedir}/rados/rados_types.hpp
