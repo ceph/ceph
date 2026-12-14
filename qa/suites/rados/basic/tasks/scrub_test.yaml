@@ -1,3 +1,7 @@
+# uses the OSD's FUSE mount, see qa/config/crimson_osd_type.yaml
+teuthology:
+  requires:
+    - objectstore-fuse
 overrides:
   ceph:
     wait-for-scrub: false

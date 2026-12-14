@@ -55,6 +55,8 @@ teuthology:
     # a crimson EC pool is always optimized; the monitor refuses a profile
     # that cannot be (OSDMonitor::enable_pool_ec_optimizations())
     - ec-unoptimized-pool
+    # osd_objectstore_fuse: only the classic OSD has it
+    - objectstore-fuse
   # what crimson lacks for now. teuthology-suite --include-unsupported-yet
   # schedules these jobs too, to find out what has since become available.
   unsupported_yet:
