@@ -2498,6 +2498,10 @@ bool Objecter::_drop_core_con(OSDSession *s,
   for (auto& [tid, op] : resend) {
     _send_op(op);
   }
+  // the OSD drops the backoffs it sent on that connection, and will not
+  // lift them: forget them too, sending again the ops they held (an op
+  // resent above, if held by one of them, is sent now, once)
+  _backoff_reset_con(s, dropped->con.get());
 
   // the OSD drops the watches (notifies) registered on that connection,
   // wherever their PGs' ops go now
@@ -5169,19 +5173,10 @@ void Objecter::handle_osd_backoff(cref_t<MOSDBackoff> m)
     put_session(s);
     return;
   }
-  if (con != s->con) {
-    // On a core connection (objecter_use_osd_core_hints). The OSD keeps a
-    // backoff in the session of the connection it came on, numbering it
-    // per session. Here, the backoffs of all of an OSD's connections share
-    // the OSDSession's maps (backoffs_by_id is keyed by id alone), and a
-    // core connection's reset would not forget its backoffs. Not
-    // supported: no OSD that hints cores sends backoffs (Crimson does not
-    // implement them).
-    lderr(cct) << __func__ << " osd." << s->osd
-               << " sent a backoff on a core connection: " << *m << dendl;
-    ceph_abort_msg("OSD backoffs on core connections are not implemented");
-  }
-
+  // on the main connection, or on one of the session's core connections
+  // (objecter_use_osd_core_hints): the backoffs are kept by the connection
+  // they came on, as the OSD keeps them, and are forgotten when it resets
+  // or is closed (_backoff_reset_con())
   switch (m->op) {
   case CEPH_OSD_BACKOFF_OP_BLOCK:
     _backoff_block(s, con, *m);
@@ -6378,6 +6373,9 @@ void Objecter::_close_unused_core_cons(
     dropped->con->mark_down();
     logger->dec(l_osdc_core_cons);
     logger->inc(l_osdc_core_con_close);
+    // the PGs it backed off have moved to another connection: the OSD
+    // drops the backoffs of this one, and will not lift them
+    _backoff_reset_con(s, dropped->con.get());
   }
 }
 

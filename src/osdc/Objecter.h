@@ -2859,9 +2859,11 @@ private:
   /// send the ops in its range again
   void _backoff_unblock(OSDSession *s, const Connection *con,
                         const MOSDBackoff& m);
-  /// con reset: the OSD dropped the backoffs that came on it, and will not
-  /// lift them. Forget them, and send the ops they held again. Returns
-  /// their number
+  /// a core connection reset, or closed: the OSD dropped the backoffs that
+  /// came on it, and will not lift them. Forget them, and send the ops they
+  /// held again. Returns their number. (A reset of the main connection
+  /// resets the whole session, forgetting all its backoffs: see
+  /// _kick_requests())
   size_t _backoff_reset_con(OSDSession *s, const Connection *con);
   /// the backoff holding the ops on hoid of pgid, if any: any of s's
   /// backoffs covering it, whatever connection it came on. s->lock is

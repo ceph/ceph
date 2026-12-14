@@ -75,6 +75,13 @@ public:
     return keepalives_sent;
   }
 
+  /// the backoffs acked on it (MOSDBackoff ACK_BLOCK)
+  unsigned backoff_acks() const
+  {
+    std::lock_guard l(lock);
+    return backoff_acks_sent;
+  }
+
   void send_keepalive() override
   {
     std::lock_guard l(lock);
@@ -91,6 +98,11 @@ protected:
       if (!ops.empty() && ops[0].op.op == CEPH_OSD_OP_WATCH) {
         sent_watch_ops.push_back(ops[0].op.watch.op);
       }
+    } else if (m->get_type() == CEPH_MSG_OSD_BACKOFF &&
+               static_cast<const MOSDBackoff*>(m.get())->op ==
+                 CEPH_OSD_BACKOFF_OP_ACK_BLOCK) {
+      std::lock_guard l(lock);
+      ++backoff_acks_sent;
     }
     return 0;
   }
@@ -100,6 +112,7 @@ private:
   std::vector<ceph_tid_t> sent_tids;
   std::vector<uint8_t> sent_watch_ops;
   unsigned keepalives_sent = 0;
+  unsigned backoff_acks_sent = 0;
 };
 
 using tids_t = std::vector<ceph_tid_t>;
@@ -426,18 +439,92 @@ TEST_F(TestObjecterCoreRoutes, BackoffOnMainConHoldsCoreRoutedPg)
   EXPECT_TRUE(session->backoffs.empty());
 }
 
-// backoffs on core connections are not implemented: the OSD would number
-// them per connection, while the session's maps of backoffs are shared by
-// all of its connections
-TEST_F(TestObjecterCoreRoutes, BackoffOnCoreConIsNotImplemented)
+// a backoff on the PG's core connection holds its ops; it is acked on that
+// connection, and once lifted (there), the ops are sent on it
+TEST_F(TestObjecterCoreRoutes, BackoffOnCoreConHoldsPg)
 {
-  GTEST_FLAG_SET(death_test_style, "threadsafe");
   no_holds();
   auto a = submit();
   reply(main_con, a);
   auto b = submit();
   ASSERT_EQ((tids_t{b}), core_con->tids());
-  EXPECT_DEATH(backoff(core_con), "not implemented");
+  reply(core_con, b);
+  backoff(core_con);
+  EXPECT_EQ(1u, core_con->backoff_acks());
+  EXPECT_EQ(0u, main_con->backoff_acks());
+  // held by the backoff: not sent
+  auto c = submit();
+  EXPECT_EQ((tids_t{b}), core_con->tids());
+  EXPECT_EQ((tids_t{a}), main_con->tids());
+
+  backoff(core_con, CEPH_OSD_BACKOFF_OP_UNBLOCK);
+  EXPECT_EQ((tids_t{b, c}), core_con->tids());
+  EXPECT_EQ((tids_t{a}), main_con->tids());
+  std::shared_lock l(session->lock);
+  EXPECT_TRUE(session->backoffs.empty());
+  EXPECT_TRUE(session->backoffs_by_id.empty());
+}
+
+// the OSD numbers backoffs per connection: backoffs with the same id, on the
+// main connection and on a core connection, are told apart. Each is lifted
+// by an UNBLOCK on its own connection; the ops are held while either holds
+TEST_F(TestObjecterCoreRoutes, SameBackoffIdOnTwoConnections)
+{
+  no_holds();
+  auto a = submit();
+  reply(main_con, a);
+  auto b = submit();
+  ASSERT_EQ((tids_t{b}), core_con->tids());
+  reply(core_con, b);
+  backoff(main_con);
+  backoff(core_con);
+  auto c = submit();
+  {
+    std::shared_lock l(session->lock);
+    EXPECT_EQ(2u, session->backoffs_by_id.size());
+  }
+
+  backoff(core_con, CEPH_OSD_BACKOFF_OP_UNBLOCK);
+  // still held by the main connection's backoff
+  EXPECT_EQ((tids_t{b}), core_con->tids());
+  {
+    std::shared_lock l(session->lock);
+    EXPECT_EQ(1u, session->backoffs_by_id.size());
+  }
+
+  backoff(main_con, CEPH_OSD_BACKOFF_OP_UNBLOCK);
+  EXPECT_EQ((tids_t{b, c}), core_con->tids());
+  EXPECT_EQ((tids_t{a}), main_con->tids());
+  std::shared_lock l(session->lock);
+  EXPECT_TRUE(session->backoffs.empty());
+  EXPECT_TRUE(session->backoffs_by_id.empty());
+}
+
+// a core connection resets: the OSD dropped the backoffs it sent on it, and
+// will not lift them. They are forgotten, and the ops they held are sent
+// (on the main connection, as the PG's route is dropped with the
+// connection) - each once, including one that was in flight on it
+TEST_F(TestObjecterCoreRoutes, CoreConResetForgetsItsBackoffs)
+{
+  no_holds();
+  auto a = submit();
+  reply(main_con, a);
+  // b is in flight on the core connection, as the OSD backs off the PG
+  // (dropping b)
+  auto b = submit();
+  ASSERT_EQ((tids_t{b}), core_con->tids());
+  backoff(core_con);
+  auto c = submit();
+  EXPECT_EQ((tids_t{b}), core_con->tids());
+  EXPECT_EQ((tids_t{a}), main_con->tids());
+
+  objecter->ms_handle_reset(core_con.get());
+  poll();
+  EXPECT_EQ((tids_t{a, b, c}), main_con->tids());
+  EXPECT_EQ((tids_t{b}), core_con->tids());
+  std::shared_lock l(session->lock);
+  EXPECT_TRUE(session->backoffs.empty());
+  EXPECT_TRUE(session->backoffs_by_id.empty());
 }
 
 // The OSD ties a watch to the connection its registration came on. When a
@@ -872,6 +959,48 @@ TEST_F(TestObjecterCoreRoutesTick, TurningHintsOff)
   EXPECT_EQ(1u, counter("core_con_close"));
   EXPECT_EQ(0u, counter("core_con_reset"));
   EXPECT_EQ(0u, counter("core_con_dead"));
+}
+
+// hints turned off while a backoff on the core connection holds an op. The
+// held op is not in flight: the PG's route goes idle, and is forgotten
+// (route_idle_ttl), and the then unused core connection is closed (on
+// tick). The OSD drops that connection's backoffs, never to lift them: they
+// are forgotten too, and the op they held is sent on the main connection
+TEST_F(TestObjecterCoreRoutesTick, ClosedCoreConForgetsItsBackoffs)
+{
+  no_holds();
+  // as if each keepalive were answered at once: not given up on
+  core_con->set_last_keepalive_ack(ceph_clock_now() + utime_t(3600, 0));
+  auto a = submit();
+  reply(main_con, a);
+  auto b = submit();
+  ASSERT_EQ((tids_t{b}), core_con->tids());
+  reply(core_con, b);
+  backoff(core_con);
+  auto c = submit();
+  EXPECT_EQ((tids_t{b}), core_con->tids());
+
+  auto& conf = g_ceph_context->_conf;
+  conf.set_val_or_die("objecter_use_osd_core_hints", "false");
+  conf.apply_changes(nullptr);
+  {
+    // as tick() would, route_idle_ttl later: the PG's route is forgotten
+    // (and that of the PG open_core_con() routed)
+    std::unique_lock l(session->lock);
+    const auto checked = session->core_routes.periodic_timeouts_check(
+      ceph::coarse_mono_clock::now() + std::chrono::hours(1), ceph_clock_now(),
+      {}, osdc::core_route::config_t{.enabled = false});
+    ASSERT_EQ(2u, checked.routes_pruned);
+  }
+  EXPECT_TRUE(wait_resent_on_main(c));
+  EXPECT_EQ((tids_t{a, c}), main_con->tids());
+  EXPECT_EQ((tids_t{b}), core_con->tids());
+  EXPECT_EQ(1u, counter("core_con_close"));
+  EXPECT_EQ(0u, counter("core_con_reset"));
+  std::shared_lock l(session->lock);
+  EXPECT_EQ(0u, session->core_routes.num_core_cons());
+  EXPECT_TRUE(session->backoffs.empty());
+  EXPECT_TRUE(session->backoffs_by_id.empty());
 }
 
 // hints turned off: a watch registered on a core connection is registered
