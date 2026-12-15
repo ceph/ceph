@@ -1476,9 +1476,10 @@ PG::interruptible_future<eversion_t> PG::submit_error_log(
   // are atomic
   co_await interruptor::make_interruptible(submit_lock.lock());
   // On EC pools the primary's own sub-write of an earlier op can still be
-  // waiting: keep this entry after its entries. Hold the units until t is
-  // submitted to the store below, or a later sub-write could reach the
-  // store first, and a crash would leave a hole in the log.
+  // waiting for update_snap_map(): keep this entry after its entries.
+  // Hold the units until t is submitted to the store below, or a later
+  // sub-write could reach the store first, and a crash would leave a hole
+  // in the log.
   std::optional<seastar::semaphore_units<>> ec_log_order;
   if (auto *ec_backend = dynamic_cast<crimson::osd::ECBackend*>(&get_backend())) {
     ec_log_order = co_await ec_backend->order_local_log();
