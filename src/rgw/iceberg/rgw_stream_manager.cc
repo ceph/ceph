@@ -442,7 +442,6 @@ int StreamManager::read_segment_bytes(const std::string& seg_oid,
 
   uint64_t size = 0;
   r = ioctx.stat(seg_oid, &size, nullptr);
-  if (r == -ENOENT) return 0;
   if (r < 0) return r;
   if (byte_limit > 0 && byte_limit < size) {
     size = byte_limit;
@@ -1894,6 +1893,408 @@ StreamError StreamManager::close_read_session(
   if (perf_ && perf_->get(l_rgw_stream_read_sessions) > 0) {
     perf_->dec(l_rgw_stream_read_sessions);
   }
+  return StreamError::success();
+}
+
+// ============================================================================
+// Phase S4: Change Feed with Resolved Timestamps
+// ============================================================================
+
+StreamError StreamManager::init_change_feed(
+    const DoutPrefixProvider* dpp,
+    const CallerContext& caller,
+    const TableRefInput& table_ref,
+    uint64_t start_ts,
+    ChangeFeedInitState& out_init) {
+  TableBucketRecord tb;
+  EntityRecord ent;
+  std::vector<std::string> ns_levels;
+  std::string table_name;
+  auto aerr = resolve_and_authorize_table(
+      dpp, caller, table_ref, rgw::IAM::s3tablesGetTableData, tb, ent, ns_levels, table_name);
+  if (!aerr.ok()) {
+    return aerr;
+  }
+
+  // Retention check #1: reject start_ts below catalog GC safe point.
+  if (start_ts > 0 && catalog_->gc_worker()) {
+    catalog_->gc_worker()->refresh_safe_point();
+    const uint64_t gc_sp = catalog_->gc_worker()->safe_point_ts();
+    if (gc_sp > 0 && start_ts < gc_sp) {
+      return StreamError::out_of_range(fmt::format(
+          "start_ts {} is below catalog GC safe point {}; bootstrap again with a read session",
+          start_ts, gc_sp));
+    }
+  }
+
+  uint32_t num_shards = 0;
+  int sr = get_table_num_shards(ent.table_uuid, num_shards);
+  if (sr == -ENOENT) {
+    num_shards = 0; // No write streams have been created on this table yet.
+  } else if (sr < 0) {
+    return StreamError::internal(fmt::format("Failed to load shard count: {}", cpp_strerror(-sr)));
+  }
+
+  // Retention check #2: verify start_ts does not precede the oldest retained
+  // segment of any stream on this table.
+  uint64_t now_ts = 0;
+  int tr = catalog_->percolator()->tso_client()->alloc_read_ts(now_ts);
+  if (tr < 0) {
+    return StreamError::internal(fmt::format("TSO alloc_read_ts failed: {}", cpp_strerror(-tr)));
+  }
+  if (start_ts > 0 && num_shards > 0) {
+    const uint64_t log_ret_ms = static_cast<uint64_t>(
+        cct_->_conf.get_val<std::chrono::seconds>("rgw_stream_log_retention").count()) * 1000ULL;
+    const uint64_t now_ms = now_ts >> 18;
+    const uint64_t start_ms = start_ts >> 18;
+    if (now_ms > log_ret_ms && start_ms < (now_ms - log_ret_ms)) {
+      return StreamError::out_of_range(fmt::format(
+          "start_ts {} is older than rgw_stream_log_retention ({}s); "
+          "bootstrap again with a read session",
+          start_ts, log_ret_ms / 1000ULL));
+    }
+
+    // Check every existing stream on this table for pruned segments covering rows after start_ts.
+    std::unique_ptr<rados::percolator::Txn> rtxn;
+    int br = catalog_->percolator()->begin_read_only(rtxn, now_ts);
+    if (br < 0) {
+      return StreamError::internal(fmt::format("begin_read_only failed: {}", cpp_strerror(-br)));
+    }
+    std::unique_ptr<rados::percolator::Txn> stxn;
+    br = catalog_->percolator()->begin_read_only(stxn, start_ts);
+    if (br < 0) {
+      return StreamError::internal(fmt::format("begin_read_only(start_ts) failed: {}", cpp_strerror(-br)));
+    }
+    for (uint32_t s = 0; s < num_shards; ++s) {
+      const std::string soid = stream_shard_oid(ent.table_uuid, s);
+      std::string cursor;
+      while (true) {
+        std::map<std::string, ceph::buffer::list> spage;
+        rados::percolator::ScanOptions sopts;
+        sopts.start_after = cursor;
+        sopts.max_items = 500;
+        rados::percolator::ScanResult sres;
+        int rr = rtxn->scan_page(catalog_pool_spec(), soid, "s/", spage, sopts, &sres);
+        if (rr == -ENOENT) break;
+        if (rr < 0) {
+          return StreamError::internal(fmt::format("scan s/ failed: {}", cpp_strerror(-rr)));
+        }
+        for (const auto& [sk, sbl] : spage) {
+          StreamRecord srec;
+          if (!decode_rec(sbl, srec)) continue;
+          if (srec.state == StreamState::ABORTED) continue;
+          if (!srec.segments.empty() && srec.segments.front().first_row > 0) {
+            ceph::buffer::list vbl;
+            bool vfound = false;
+            int vr = stxn->get(catalog_pool_spec(), soid, visible_key(srec.stream_id), vbl, vfound);
+            if (vr == -ESTALE) {
+              return StreamError::out_of_range(
+                  "start_ts is below Percolator GC retention; bootstrap again with a read session");
+            }
+            uint64_t vis_at_start = 0;
+            if (vr == 0 && vfound) {
+              VisibleRecord vrec;
+              if (decode_rec(vbl, vrec)) vis_at_start = vrec.rows;
+            }
+            if (vis_at_start < srec.segments.front().first_row) {
+              return StreamError::out_of_range(fmt::format(
+                  "start_ts {} precedes oldest retained segment (row {}) of stream {}; "
+                  "bootstrap again with a read session",
+                  start_ts, srec.segments.front().first_row, srec.stream_id));
+            }
+          }
+        }
+        if (!sres.truncated || sres.next_start_after.empty() || sres.next_start_after == cursor) {
+          break;
+        }
+        cursor = std::move(sres.next_start_after);
+      }
+    }
+  }
+
+  // Load current metadata JSON for result Arrow schema derivation.
+  std::string meta_json;
+  if (!ent.metadata_location.empty()) {
+    std::string mb, mk;
+    if (!parse_s3_uri(ent.metadata_location, mb, mk)) {
+      return StreamError::internal("Invalid table metadata_location URI");
+    }
+    int lr = catalog_->obj_store()->read_metadata_json(
+        dpp, tb.tenant, mb, mk, meta_json, null_yield);
+    if (lr < 0) {
+      return StreamError::internal(fmt::format("Failed to load table metadata: {}", cpp_strerror(-lr)));
+    }
+  }
+
+  out_init.table_uuid = ent.table_uuid;
+  out_init.num_shards = num_shards;
+  out_init.start_ts = start_ts;
+  out_init.metadata_json = std::move(meta_json);
+  return StreamError::success();
+}
+
+StreamError StreamManager::poll_change_feed(
+    const std::string& table_uuid,
+    uint32_t num_shards,
+    uint64_t prev_resolved_ts,
+    const std::map<std::string, uint64_t>& known_stream_rows,
+    ChangeFeedPollState& out_poll) {
+  out_poll = ChangeFeedPollState{};
+  out_poll.stream_prev_rows = known_stream_rows;
+  out_poll.resolved_ts = prev_resolved_ts;
+
+  auto* perc = catalog_->percolator();
+  if (!perc || !perc->tso_client()) {
+    return StreamError::internal("Percolator client unavailable");
+  }
+
+  // Step 1: Allocate fresh read timestamp T.
+  uint64_t read_ts = 0;
+  int r = perc->tso_client()->alloc_read_ts(read_ts);
+  if (r < 0) {
+    return StreamError::internal(fmt::format("TSO alloc_read_ts failed: {}", cpp_strerror(-r)));
+  }
+
+  // If the table had no streams when the feed started, check FlushState `f`
+  // at `read_ts` (raising st.0's max_ts if present). If absent at `read_ts`,
+  // no stream can have committed <= read_ts yet.
+  uint32_t eff_shards = num_shards;
+  if (eff_shards == 0) {
+    std::unique_ptr<rados::percolator::Txn> ftxn;
+    r = perc->begin_read_only(ftxn, read_ts);
+    if (r < 0) {
+      return StreamError::internal(fmt::format("begin_read_only(f) failed: {}", cpp_strerror(-r)));
+    }
+    ceph::buffer::list fval;
+    bool ffound = false;
+    int fr = ftxn->get(catalog_pool_spec(), stream_shard_oid(table_uuid, 0),
+                       flush_state_key(), fval, ffound);
+    if (fr == -ENOENT || (fr == 0 && !ffound)) {
+      out_poll.resolved_ts = std::max(read_ts, prev_resolved_ts);
+      if (perf_) {
+        perf_->set(l_rgw_stream_feed_resolved_lag_ms, 0);
+      }
+      return StreamError::success();
+    }
+    if (fr < 0) {
+      return StreamError::internal(fmt::format("get(f) failed: {}", cpp_strerror(-fr)));
+    }
+    FlushStateRecord fstate;
+    if (!decode_rec(fval, fstate)) {
+      return StreamError::internal("Corrupt FlushStateRecord");
+    }
+    eff_shards = std::max<uint32_t>(1, fstate.num_shards);
+  }
+
+  // Step 2: scan_locks("v/") on every shard object st.<table_uuid>.<shard>.
+  // CRITICAL: scan_locks raises each shard's Concurrency Manager max_ts to
+  // read_ts in the SAME OSD op before scanning L: keys, so no 1PC append can
+  // commit at or below the resolved timestamp R we compute below.
+  const uint64_t now_ms = now_epoch_ms();
+  uint64_t min_lock_start_ts = 0;
+  for (uint32_t s = 0; s < eff_shards; ++s) {
+    const std::string soid = stream_shard_oid(table_uuid, s);
+    std::vector<rados::percolator::LockInfo> locks;
+    int lr = perc->scan_locks(catalog_pool_spec(), soid, read_ts, locks, "v/", 4096);
+    if (lr < 0) {
+      return StreamError::internal(fmt::format("scan_locks({}) failed: {}", soid, cpp_strerror(-lr)));
+    }
+    for (const auto& lk : locks) {
+      if (lk.start_ts <= read_ts && lk.start_ts > 0) {
+        if (min_lock_start_ts == 0 || lk.start_ts < min_lock_start_ts) {
+          min_lock_start_ts = lk.start_ts;
+        }
+        // Proactively resolve expired locks so a crashed 2PC/async writer
+        // cannot permanently freeze the change feed's resolved timestamp.
+        if (lk.created_ms > 0 && (lk.created_ms + lk.ttl_ms + 1000ULL) < now_ms) {
+          rados::percolator::TxnOutcome outcome = rados::percolator::TxnOutcome::UNKNOWN;
+          (void)perc->resolve_txn_status(lk.primary_pool, lk.primary_oid, lk.primary_key,
+                                         lk.start_ts, outcome);
+          (void)perc->resolve_locks(catalog_pool_spec(), soid, lk.start_ts);
+        }
+      }
+    }
+  }
+
+  // Step 3: Compute monotonic resolved timestamp R.
+  uint64_t new_resolved = read_ts;
+  if (min_lock_start_ts > 0 && min_lock_start_ts <= read_ts) {
+    new_resolved = (min_lock_start_ts > 1) ? (min_lock_start_ts - 1) : 0;
+  }
+  if (new_resolved < prev_resolved_ts) {
+    new_resolved = prev_resolved_ts;
+  }
+
+  if (perf_) {
+    const uint64_t t_ms = read_ts >> 18;
+    const uint64_t r_ms = new_resolved >> 18;
+    perf_->set(l_rgw_stream_feed_resolved_lag_ms, (t_ms > r_ms) ? (t_ms - r_ms) : 0);
+  }
+
+  out_poll.resolved_ts = new_resolved;
+  if (new_resolved <= prev_resolved_ts) {
+    return StreamError::success();
+  }
+
+  // Step 4: Rescan s/ keys across all shards at `new_resolved` to pick up all
+  // existing and newly created streams, then enumerate v/<stream_id> versions
+  // strictly in (prev_resolved_ts, new_resolved] via get_versions().
+  std::unique_ptr<rados::percolator::Txn> rtxn;
+  r = perc->begin_read_only(rtxn, new_resolved);
+  if (r < 0) {
+    return StreamError::internal(fmt::format("begin_read_only(R) failed: {}", cpp_strerror(-r)));
+  }
+
+  std::unique_ptr<rados::percolator::Txn> prev_txn;
+  if (prev_resolved_ts > 0) {
+    r = perc->begin_read_only(prev_txn, prev_resolved_ts);
+    if (r < 0) {
+      return StreamError::internal(fmt::format("begin_read_only(prev_R) failed: {}", cpp_strerror(-r)));
+    }
+  }
+
+  uint64_t capped_resolved = new_resolved;
+  constexpr uint32_t kMaxVersionsPerStreamPoll = 2048;
+
+  for (uint32_t s = 0; s < eff_shards; ++s) {
+    const std::string soid = stream_shard_oid(table_uuid, s);
+    std::string cursor;
+    while (true) {
+      std::map<std::string, ceph::buffer::list> spage;
+      rados::percolator::ScanOptions sopts;
+      sopts.start_after = cursor;
+      sopts.max_items = 500;
+      rados::percolator::ScanResult sres;
+      int sr = rtxn->scan_page(catalog_pool_spec(), soid, "s/", spage, sopts, &sres);
+      if (sr == -ENOENT) break;
+      if (sr == -ESTALE) {
+        return StreamError::out_of_range(
+            "Stream metadata history pruned by MVCC GC; bootstrap again with a read session");
+      }
+      if (sr < 0) {
+        return StreamError::internal(fmt::format("scan_page(s/) failed: {}", cpp_strerror(-sr)));
+      }
+
+      for (const auto& [sk, sbl] : spage) {
+        StreamRecord srec;
+        if (!decode_rec(sbl, srec)) continue;
+        if (srec.state == StreamState::ABORTED) continue;
+
+        std::vector<rados::percolator::KeyVersion> versions;
+        bool has_more = false;
+        int gr = perc->get_versions(catalog_pool_spec(), soid, visible_key(srec.stream_id),
+                                    prev_resolved_ts, new_resolved,
+                                    kMaxVersionsPerStreamPoll, versions, &has_more);
+        if (gr == -ESTALE) {
+          return StreamError::out_of_range(
+              "Visibility history pruned by MVCC GC; bootstrap again with a read session");
+        }
+        if (gr < 0) {
+          return StreamError::internal(
+              fmt::format("get_versions({}) failed: {}", srec.stream_id, cpp_strerror(-gr)));
+        }
+        if (versions.empty()) continue;
+
+        if (has_more) {
+          // Bound this poll's resolved_ts so no versions are skipped across streams.
+          capped_resolved = std::min(capped_resolved, versions.back().commit_ts);
+        }
+
+        // Determine the stream's visible row count as of prev_resolved_ts.
+        uint64_t prev_rows = 0;
+        auto it_prev = out_poll.stream_prev_rows.find(srec.stream_id);
+        if (it_prev != out_poll.stream_prev_rows.end()) {
+          prev_rows = it_prev->second;
+        } else if (prev_txn) {
+          ceph::buffer::list pvbl;
+          bool pvfound = false;
+          int pvr = prev_txn->get(catalog_pool_spec(), soid, visible_key(srec.stream_id),
+                                  pvbl, pvfound);
+          if (pvr == -ESTALE) {
+            return StreamError::out_of_range(
+                "Visibility baseline pruned by MVCC GC; bootstrap again with a read session");
+          }
+          if (pvr < 0) {
+            return StreamError::internal(
+                fmt::format("get(prev v/{}) failed: {}", srec.stream_id, cpp_strerror(-pvr)));
+          }
+          if (pvfound) {
+            VisibleRecord pvr_rec;
+            if (decode_rec(pvbl, pvr_rec)) {
+              prev_rows = pvr_rec.rows;
+            }
+          }
+        }
+
+        for (const auto& kv : versions) {
+          if (kv.is_delete) continue;
+          VisibleRecord vr;
+          if (!decode_rec(kv.value, vr)) continue;
+          if (vr.rows <= prev_rows) continue;
+
+          if (srec.segments.empty() || srec.segments.front().first_row > prev_rows) {
+            return StreamError::out_of_range(fmt::format(
+                "Segment covering row {} of stream {} was reclaimed by retention GC; "
+                "bootstrap again with a read session",
+                prev_rows, srec.stream_id));
+          }
+
+          ChangeFeedEvent ev;
+          ev.commit_ts = kv.commit_ts;
+          ev.stream_id = srec.stream_id;
+          ev.arrow_schema_ipc = srec.arrow_schema;
+          ev.first_row = prev_rows;
+          ev.end_row = vr.rows;
+
+          for (size_t i = 0; i < srec.segments.size(); ++i) {
+            const auto& seg = srec.segments[i];
+            if (seg.segno > vr.segno) break;
+            const uint64_t seg_end_row =
+                (i + 1 < srec.segments.size()) ? srec.segments[i + 1].first_row : vr.rows;
+            if (seg_end_row <= prev_rows) continue;
+            if (seg.first_row >= vr.rows) break;
+            ev.segment_oids.push_back(stream_segment_oid(table_uuid, srec.stream_id, seg.segno));
+            ev.segment_byte_limits.push_back((seg.segno == vr.segno) ? vr.seg_bytes : seg.bytes);
+          }
+
+          out_poll.events.push_back(std::move(ev));
+          prev_rows = vr.rows;
+        }
+        out_poll.stream_prev_rows[srec.stream_id] = prev_rows;
+      }
+
+      if (!sres.truncated || sres.next_start_after.empty() || sres.next_start_after == cursor) {
+        break;
+      }
+      cursor = std::move(sres.next_start_after);
+    }
+  }
+
+  // If any stream hit kMaxVersionsPerStreamPoll, trim events > capped_resolved
+  // and recompute stream_prev_rows strictly up to capped_resolved so the next
+  // poll resumes cleanly at capped_resolved without losing or duplicating rows.
+  if (capped_resolved < new_resolved) {
+    out_poll.resolved_ts = capped_resolved;
+    out_poll.stream_prev_rows = known_stream_rows;
+    std::vector<ChangeFeedEvent> kept;
+    kept.reserve(out_poll.events.size());
+    for (auto& ev : out_poll.events) {
+      if (ev.commit_ts <= capped_resolved) {
+        out_poll.stream_prev_rows[ev.stream_id] =
+            std::max(out_poll.stream_prev_rows[ev.stream_id], ev.end_row);
+        kept.push_back(std::move(ev));
+      }
+    }
+    out_poll.events = std::move(kept);
+  }
+
+  // Order strictly by (commit_ts, stream_id, first_row) per spec.
+  std::sort(out_poll.events.begin(), out_poll.events.end(),
+            [](const ChangeFeedEvent& a, const ChangeFeedEvent& b) {
+              return std::tie(a.commit_ts, a.stream_id, a.first_row) <
+                     std::tie(b.commit_ts, b.stream_id, b.first_row);
+            });
+
   return StreamError::success();
 }
 

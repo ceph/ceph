@@ -117,6 +117,29 @@ struct ReadSessionPlanState {
   std::vector<StreamTailSlice> tail_slices;
 };
 
+struct ChangeFeedInitState {
+  std::string table_uuid;
+  uint32_t num_shards = 8;
+  uint64_t start_ts = 0;
+  std::string metadata_json;
+};
+
+struct ChangeFeedEvent {
+  uint64_t commit_ts = 0;
+  std::string stream_id;
+  std::string arrow_schema_ipc;
+  uint64_t first_row = 0;
+  uint64_t end_row = 0;
+  std::vector<std::string> segment_oids;
+  std::vector<uint64_t> segment_byte_limits;
+};
+
+struct ChangeFeedPollState {
+  uint64_t resolved_ts = 0;
+  std::vector<ChangeFeedEvent> events;
+  std::map<std::string, uint64_t> stream_prev_rows;
+};
+
 struct TableRefInput {
   std::string table_arn;
   std::string table_bucket_arn;
@@ -240,6 +263,19 @@ public:
 
   StreamError close_read_session(const CallerContext& caller,
                                  const std::string& session_id);
+
+  // ---- Change Feed Operations (S4) ----
+  StreamError init_change_feed(const DoutPrefixProvider* dpp,
+                               const CallerContext& caller,
+                               const TableRefInput& table_ref,
+                               uint64_t start_ts,
+                               ChangeFeedInitState& out_init);
+
+  StreamError poll_change_feed(const std::string& table_uuid,
+                               uint32_t num_shards,
+                               uint64_t prev_resolved_ts,
+                               const std::map<std::string, uint64_t>& known_stream_rows,
+                               ChangeFeedPollState& out_poll);
 
   // Parse self-describing stream_id (`s1.<table_uuid>.<hex>`) or session_id (`rs1.<table_uuid>.<hex>`).
   static bool parse_stream_id(std::string_view stream_id, std::string& out_table_uuid);

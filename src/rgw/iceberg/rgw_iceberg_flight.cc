@@ -860,6 +860,10 @@ int32_t FlightServerHost::handle_stream_call(std::string_view caller_json,
     (void)JSONDecoder::decode_json("seg_oid", seg_oid, &jp);
     (void)JSONDecoder::decode_json("byte_limit", byte_limit, &jp);
     int r = stream_mgr_->read_segment_bytes(seg_oid, byte_limit, out_resp_bin);
+    if (r == -ENOENT) {
+      out_err = fmt::format("Segment {} not found", seg_oid);
+      return 5; // NOT_FOUND
+    }
     if (r < 0) {
       out_err = fmt::format("read_segment_bytes({}) failed: {}", seg_oid, cpp_strerror(-r));
       return 13;
@@ -1173,6 +1177,100 @@ int32_t FlightServerHost::handle_stream_call(std::string_view caller_json,
         sum.snapshot_id,
         sum.commit_ts,
         sum.segments_deleted);
+    return 0;
+  }
+
+  if (action == "feed_init") {
+    TableRefInput ref = decode_table_ref(&jp);
+    uint64_t start_ts = 0;
+    (void)JSONDecoder::decode_json("start_ts", start_ts, &jp);
+    ChangeFeedInitState init_st;
+    auto err = stream_mgr_->init_change_feed(dpp_, caller, ref, start_ts, init_st);
+    if (!err.ok()) {
+      out_err = err.message;
+      return err.grpc_code;
+    }
+    out_resp_json = fmt::format(
+        "{{\"table_uuid\":{},\"num_shards\":{},\"start_ts\":{},\"metadata_json\":{}}}",
+        json_quote(init_st.table_uuid),
+        init_st.num_shards,
+        init_st.start_ts,
+        json_quote(init_st.metadata_json));
+    return 0;
+  }
+
+  if (action == "feed_poll") {
+    std::string table_uuid;
+    uint32_t num_shards = 8;
+    uint64_t prev_resolved_ts = 0;
+    std::map<std::string, uint64_t> known_rows;
+    (void)JSONDecoder::decode_json("table_uuid", table_uuid, &jp);
+    (void)JSONDecoder::decode_json("num_shards", num_shards, &jp);
+    (void)JSONDecoder::decode_json("prev_resolved_ts", prev_resolved_ts, &jp);
+    if (JSONObj* kr = jp.find_obj("stream_prev_rows")) {
+      if (kr->is_object()) {
+        for (auto it = kr->find_first(); !it.end(); ++it) {
+          JSONObj* child = *it;
+          if (!child) continue;
+          uint64_t v = 0;
+          try {
+            v = std::stoull(child->get_data());
+          } catch (...) {
+            continue;
+          }
+          known_rows[child->get_name()] = v;
+        }
+      }
+    }
+    ChangeFeedPollState poll_st;
+    auto err = stream_mgr_->poll_change_feed(
+        table_uuid, num_shards, prev_resolved_ts, known_rows, poll_st);
+    if (!err.ok()) {
+      out_err = err.message;
+      return err.grpc_code;
+    }
+
+    std::string evs_json = "[";
+    for (size_t i = 0; i < poll_st.events.size(); ++i) {
+      if (i > 0) evs_json.push_back(',');
+      const auto& ev = poll_st.events[i];
+      std::string oids_json = "[";
+      for (size_t j = 0; j < ev.segment_oids.size(); ++j) {
+        if (j > 0) oids_json.push_back(',');
+        oids_json += json_quote(ev.segment_oids[j]);
+      }
+      oids_json.push_back(']');
+      std::string lims_json = "[";
+      for (size_t j = 0; j < ev.segment_byte_limits.size(); ++j) {
+        if (j > 0) lims_json.push_back(',');
+        lims_json += std::to_string(ev.segment_byte_limits[j]);
+      }
+      lims_json.push_back(']');
+      evs_json += fmt::format(
+          "{{\"commit_ts\":{},\"stream_id\":{},\"arrow_schema_b64\":{},"
+          "\"first_row\":{},\"end_row\":{},\"segment_oids\":{},\"segment_byte_limits\":{}}}",
+          ev.commit_ts,
+          json_quote(ev.stream_id),
+          json_quote(rgw::to_base64(ev.arrow_schema_ipc)),
+          ev.first_row,
+          ev.end_row,
+          oids_json,
+          lims_json);
+    }
+    evs_json.push_back(']');
+
+    std::string prev_json = "{";
+    bool first_p = true;
+    for (const auto& [sid, rows] : poll_st.stream_prev_rows) {
+      if (!first_p) prev_json.push_back(',');
+      first_p = false;
+      prev_json += fmt::format("{}:{}", json_quote(sid), rows);
+    }
+    prev_json.push_back('}');
+
+    out_resp_json = fmt::format(
+        "{{\"resolved_ts\":{},\"events\":{},\"stream_prev_rows\":{}}}",
+        poll_st.resolved_ts, evs_json, prev_json);
     return 0;
   }
 

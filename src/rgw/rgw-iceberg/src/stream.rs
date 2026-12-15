@@ -5,8 +5,9 @@ use arrow_array::{Array, RecordBatch};
 use arrow_flight::encode::FlightDataEncoderBuilder;
 use arrow_flight::utils::flight_data_to_arrow_batch;
 use arrow_flight::{
-    Action, FlightData, FlightEndpoint, PutResult, Result as FlightResult, Ticket,
+    Action, FlightData, FlightEndpoint, PutResult, Result as FlightResult, SchemaAsIpc, Ticket,
 };
+use arrow_ipc::writer::{CompressionContext, DictionaryTracker, IpcDataGenerator, IpcWriteOptions};
 use arrow_schema::{Schema, SchemaRef};
 use base64::Engine as _;
 use bytes::Bytes;
@@ -1117,20 +1118,379 @@ impl StreamFlightHandler {
         Ok(Response::new(Box::pin(mapped)))
     }
 
-    /// Placeholder for Phase S4 Change Feed (`ReadChanges`) — implemented in Step 7!
+    /// Phase S4 Change Feed (`ReadChanges`) over Arrow Flight `DoGet`.
+    /// Streams committed stream rows strictly ordered by `(commit_ts, stream_id, offset)`
+    /// interleaved with monotonic `{"type":"resolved","ts":R}` markers and heartbeats.
     async fn do_get_read_changes(
         &self,
         caller: CallerInfo,
         cmd: serde_json::Value,
     ) -> Result<Response<BoxStream<'static, Result<FlightData, Status>>>, Status> {
-        let _ = (caller, cmd);
-        Err(Status::unimplemented("ReadChanges change feed lands in Phase S4"))
+        let start_ts = cmd.get("start_ts").and_then(|v| v.as_u64()).unwrap_or(0);
+        let columns: Vec<String> = cmd
+            .get("columns")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let filter = cmd
+            .get("filter")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+
+        // Step 1: Authorize & check retention via C++ `feed_init`.
+        let init_req = cmd.to_string();
+        let backend = self.backend.clone();
+        let c_init = caller.clone();
+        let (init_json, _) = tokio::task::spawn_blocking(move || {
+            backend.stream_call_sync(&c_init, "feed_init", &init_req, &[])
+        })
+        .await
+        .map_err(|e| Status::internal(format!("feed_init panicked: {e}")))??;
+
+        let init_v: serde_json::Value = serde_json::from_str(&init_json)
+            .map_err(|e| Status::internal(format!("Invalid feed_init response: {e}")))?;
+        let table_uuid = init_v["table_uuid"]
+            .as_str()
+            .ok_or_else(|| Status::internal("feed_init missing table_uuid"))?
+            .to_string();
+        let num_shards = init_v["num_shards"].as_u64().unwrap_or(8) as u32;
+        let metadata_json = init_v["metadata_json"].as_str().unwrap_or("");
+
+        // Derive projected Arrow result schema from current Iceberg table metadata.
+        let result_schema: SchemaRef = if !metadata_json.is_empty() {
+            let meta: TableMetadata = serde_json::from_str(metadata_json)
+                .map_err(|e| Status::internal(format!("Invalid Iceberg metadata JSON: {e}")))?;
+            let full_arrow = Arc::new(
+                schema_to_arrow_schema(meta.current_schema())
+                    .map_err(|e| Status::internal(format!("Iceberg->Arrow schema failed: {e}")))?,
+            );
+            if columns.is_empty() {
+                full_arrow
+            } else {
+                let wanted: HashSet<&str> = columns.iter().map(|s| s.as_str()).collect();
+                let fields: Vec<_> = full_arrow
+                    .fields()
+                    .iter()
+                    .filter(|f| wanted.contains(f.name().as_str()))
+                    .cloned()
+                    .collect();
+                if fields.is_empty() {
+                    return Err(Status::invalid_argument(
+                        "None of the requested columns exist in table schema",
+                    ));
+                }
+                Arc::new(Schema::new_with_metadata(
+                    fields,
+                    full_arrow.metadata().clone(),
+                ))
+            }
+        } else {
+            Arc::new(Schema::empty())
+        };
+
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<FlightData, Status>>(64);
+        let backend_bg = self.backend.clone();
+        let cfg_bg = self.cfg.clone();
+        let schema_bg = result_schema.clone();
+        let caller_bg = caller;
+
+        tokio::spawn(async move {
+            let ipc_opts = IpcWriteOptions::default();
+            let schema_msg: FlightData = SchemaAsIpc::new(&schema_bg, &ipc_opts).into();
+            if tx.send(Ok(schema_msg)).await.is_err() {
+                return;
+            }
+
+            let poll_dur = std::time::Duration::from_millis(cfg_bg.feed_poll_ms.max(10) as u64);
+            let hb_dur = std::time::Duration::from_secs(cfg_bg.feed_heartbeat_secs.max(1) as u64);
+            let mut prev_resolved_ts: u64 = start_ts;
+            let mut last_emitted_resolved: u64 = 0;
+            let mut stream_prev_rows: HashMap<String, u64> = HashMap::new();
+            let mut last_hb = tokio::time::Instant::now()
+                .checked_sub(hb_dur)
+                .unwrap_or_else(tokio::time::Instant::now);
+
+            let ipc_gen = IpcDataGenerator::default();
+            let mut dict_tracker = DictionaryTracker::new(false);
+            let mut comp_ctx = CompressionContext::default();
+
+            loop {
+                if tx.is_closed() {
+                    break;
+                }
+
+                let poll_req = serde_json::json!({
+                    "table_uuid": table_uuid,
+                    "num_shards": num_shards,
+                    "prev_resolved_ts": prev_resolved_ts,
+                    "stream_prev_rows": stream_prev_rows,
+                })
+                .to_string();
+
+                let b_clone = backend_bg.clone();
+                let c_clone = caller_bg.clone();
+                let poll_res = tokio::task::spawn_blocking(move || {
+                    b_clone.stream_call_sync(&c_clone, "feed_poll", &poll_req, &[])
+                })
+                .await;
+
+                let (poll_json, _) = match poll_res {
+                    Ok(Ok(pair)) => pair,
+                    Ok(Err(st)) => {
+                        let _ = tx.send(Err(st)).await;
+                        break;
+                    }
+                    Err(e) => {
+                        let _ = tx
+                            .send(Err(Status::internal(format!("feed_poll panicked: {e}"))))
+                            .await;
+                        break;
+                    }
+                };
+
+                let poll_v: serde_json::Value = match serde_json::from_str(&poll_json) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let _ = tx
+                            .send(Err(Status::internal(format!(
+                                "Invalid feed_poll response: {e}"
+                            ))))
+                            .await;
+                        break;
+                    }
+                };
+
+                let new_resolved = poll_v["resolved_ts"].as_u64().unwrap_or(prev_resolved_ts);
+                if let Some(obj) = poll_v.get("stream_prev_rows").and_then(|v| v.as_object()) {
+                    for (k, v) in obj {
+                        if let Some(r) = v.as_u64() {
+                            stream_prev_rows.insert(k.clone(), r);
+                        }
+                    }
+                }
+
+                let mut emitted_rows = false;
+                if let Some(events) = poll_v.get("events").and_then(|v| v.as_array()) {
+                    for ev in events {
+                        let commit_ts = ev["commit_ts"].as_u64().unwrap_or(0);
+                        let stream_id = ev["stream_id"].as_str().unwrap_or("").to_string();
+                        let schema_b64 = ev["arrow_schema_b64"].as_str().unwrap_or("");
+                        let first_row = ev["first_row"].as_u64().unwrap_or(0);
+                        let end_row = ev["end_row"].as_u64().unwrap_or(0);
+                        let seg_oids: Vec<String> = ev["segment_oids"]
+                            .as_array()
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let seg_lims: Vec<u64> = ev["segment_byte_limits"]
+                            .as_array()
+                            .map(|a| a.iter().filter_map(|x| x.as_u64()).collect())
+                            .unwrap_or_default();
+
+                        let s_bytes = match base64::engine::general_purpose::STANDARD
+                            .decode(schema_b64)
+                        {
+                            Ok(b) => b,
+                            Err(e) => {
+                                let _ = tx
+                                    .send(Err(Status::internal(format!(
+                                        "Invalid stream schema b64: {e}"
+                                    ))))
+                                    .await;
+                                return;
+                            }
+                        };
+                        let stream_schema = match decode_ipc_schema(&s_bytes) {
+                            Ok(s) => s,
+                            Err(e) => {
+                                let _ = tx
+                                    .send(Err(Status::internal(format!(
+                                        "Invalid stream Arrow schema: {e}"
+                                    ))))
+                                    .await;
+                                return;
+                            }
+                        };
+
+                        let b_seg = backend_bg.clone();
+                        let c_seg = caller_bg.clone();
+                        let s_schema = stream_schema.clone();
+                        let rs_clone = schema_bg.clone();
+                        let sliced_res = tokio::task::spawn_blocking(move || {
+                            let mut out: Vec<(u64, RecordBatch)> = Vec::new();
+                            for (idx, seg_oid) in seg_oids.iter().enumerate() {
+                                let lim = *seg_lims.get(idx).unwrap_or(&0);
+                                let req = serde_json::json!({
+                                    "seg_oid": seg_oid,
+                                    "byte_limit": lim,
+                                });
+                                let (_, blob) = match b_seg.stream_call_sync(
+                                    &c_seg,
+                                    "read_segment_bytes",
+                                    &req.to_string(),
+                                    &[],
+                                ) {
+                                    Ok(p) => p,
+                                    Err(st) if st.code() == Code::NotFound => {
+                                        return Err(Status::out_of_range(
+                                            "Segment reclaimed by retention GC during change feed; \
+                                             bootstrap again with a read session",
+                                        ));
+                                    }
+                                    Err(st) => return Err(st),
+                                };
+                                if blob.is_empty() {
+                                    continue;
+                                }
+                                let frames = decode_frames(&blob, s_schema.clone())
+                                    .map_err(Status::internal)?;
+                                for (frame_first, batch) in
+                                    slice_frames_to_range(&frames, first_row, end_row)
+                                {
+                                    if batch.num_rows() > 0 {
+                                        let proj = project_batch_to_schema(&batch, rs_clone.clone())
+                                            .map_err(Status::internal)?;
+                                        out.push((frame_first, proj));
+                                    }
+                                }
+                            }
+                            Ok::<Vec<(u64, RecordBatch)>, Status>(out)
+                        })
+                        .await;
+
+                        let batches = match sliced_res {
+                            Ok(Ok(v)) => v,
+                            Ok(Err(st)) => {
+                                let _ = tx.send(Err(st)).await;
+                                return;
+                            }
+                            Err(e) => {
+                                let _ = tx
+                                    .send(Err(Status::internal(format!(
+                                        "Segment read task panicked: {e}"
+                                    ))))
+                                    .await;
+                                return;
+                            }
+                        };
+
+                        for (frame_first, batch) in batches {
+                            let filtered = if filter.is_empty() {
+                                vec![batch]
+                            } else {
+                                match apply_sql_filter(vec![batch], schema_bg.clone(), &filter).await
+                                {
+                                    Ok(v) => v,
+                                    Err(st) => {
+                                        let _ = tx.send(Err(st)).await;
+                                        return;
+                                    }
+                                }
+                            };
+                            for fb in filtered {
+                                if fb.num_rows() == 0 {
+                                    continue;
+                                }
+                                let (dicts, data) = match ipc_gen.encode(
+                                    &fb,
+                                    &mut dict_tracker,
+                                    &ipc_opts,
+                                    &mut comp_ctx,
+                                ) {
+                                    Ok(p) => p,
+                                    Err(e) => {
+                                        let _ = tx
+                                            .send(Err(Status::internal(format!(
+                                                "Arrow IPC encode failed: {e}"
+                                            ))))
+                                            .await;
+                                        return;
+                                    }
+                                };
+                                for d in dicts {
+                                    let fd: FlightData = d.into();
+                                    if tx.send(Ok(fd)).await.is_err() {
+                                        return;
+                                    }
+                                }
+                                let mut fd: FlightData = data.into();
+                                fd.app_metadata = serde_json::json!({
+                                    "type": "rows",
+                                    "commit_ts": commit_ts,
+                                    "stream_id": stream_id,
+                                    "first_row": frame_first,
+                                })
+                                .to_string()
+                                .into_bytes()
+                                .into();
+                                if tx.send(Ok(fd)).await.is_err() {
+                                    return;
+                                }
+                                emitted_rows = true;
+                            }
+                        }
+                    }
+                }
+
+                let monotonic_resolved = new_resolved.max(prev_resolved_ts);
+                prev_resolved_ts = monotonic_resolved;
+
+                // Emit resolved timestamp marker after emitting rows, or on heartbeat interval.
+                if emitted_rows
+                    || last_hb.elapsed() >= hb_dur
+                    || (monotonic_resolved > last_emitted_resolved && last_emitted_resolved == 0)
+                {
+                    let mut rfd = FlightData::default();
+                    rfd.app_metadata = serde_json::json!({
+                        "type": "resolved",
+                        "ts": monotonic_resolved,
+                    })
+                    .to_string()
+                    .into_bytes()
+                    .into();
+                    if tx.send(Ok(rfd)).await.is_err() {
+                        return;
+                    }
+                    last_emitted_resolved = monotonic_resolved;
+                    last_hb = tokio::time::Instant::now();
+                }
+
+                tokio::select! {
+                    _ = tokio::time::sleep(poll_dur) => {},
+                    _ = tx.closed() => break,
+                }
+            }
+        });
+
+        let out_stream = tokio_stream::wrappers::ReceiverStream::new(rx);
+        Ok(Response::new(Box::pin(out_stream)))
     }
 }
 
-// Keep unused FlightEndpoint import clean when building engine/server tickets
+/// Pure helper computing a monotonic resolved timestamp from a read timestamp `T`,
+/// the previous resolved timestamp, and active lock `start_ts` values observed on
+/// the shard objects.
+pub fn compute_resolved_ts(read_ts: u64, prev_resolved_ts: u64, lock_start_tss: &[u64]) -> u64 {
+    let mut candidate = read_ts;
+    for &sts in lock_start_tss {
+        if sts > 0 && sts <= read_ts {
+            candidate = candidate.min(sts.saturating_sub(1));
+        }
+    }
+    candidate.max(prev_resolved_ts)
+}
+
+// Keep unused imports clean
 #[allow(dead_code)]
-fn _endpoint_helper(ticket: Vec<u8>) -> FlightEndpoint {
+fn _keep_flight_imports(ticket: Vec<u8>) -> FlightEndpoint {
     FlightEndpoint::new().with_ticket(Ticket::new(ticket))
 }
 
@@ -1199,5 +1559,19 @@ mod tests {
             .downcast_ref::<Int64Array>()
             .unwrap();
         assert_eq!(ids.value(0), 3);
+    }
+
+    #[test]
+    fn test_compute_resolved_ts_from_synthetic_locks() {
+        // No locks: advances to read_ts.
+        assert_eq!(compute_resolved_ts(1000, 500, &[]), 1000);
+        // Lock strictly above read_ts does not hold back R.
+        assert_eq!(compute_resolved_ts(1000, 500, &[1001, 2000]), 1000);
+        // Active locks <= read_ts hold R to min(start_ts) - 1.
+        assert_eq!(compute_resolved_ts(1000, 500, &[900, 750, 1200]), 749);
+        // Monotonicity: never regresses below prev_resolved_ts.
+        assert_eq!(compute_resolved_ts(1000, 800, &[750]), 800);
+        // Boundary: lock at start_ts == read_ts holds R at read_ts - 1.
+        assert_eq!(compute_resolved_ts(1000, 500, &[1000]), 999);
     }
 }
