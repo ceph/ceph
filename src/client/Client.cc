@@ -16345,6 +16345,16 @@ size_t Client::_vxattrcb_client_id(Inode *in, char *val, size_t size)
   return snprintf(val, size, "%s%" PRId64, name.type_str(), name.num());
 }
 
+size_t Client::_vxattrcb_auth_mds(Inode *in, char *val, size_t size)
+{
+  // rank of the MDS that issued our auth cap, or -1 if we hold none
+  mds_rank_t mds = MDS_RANK_NONE;
+  if (in->auth_cap) {
+    mds = in->auth_cap->session->mds_num;
+  }
+  return snprintf(val, size, "%d", (int)mds);
+}
+
 #define CEPH_XATTR_NAME(_type, _name) "ceph." #_type "." #_name
 #define CEPH_XATTR_NAME2(_type, _name, _name2) "ceph." #_type "." #_name "." #_name2
 
@@ -16480,6 +16490,13 @@ const Client::VXattr Client::_common_vxattrs[] = {
   {
     name: "ceph.client_id",
     getxattr_cb: &Client::_vxattrcb_client_id,
+    readonly: true,
+    exists_cb: nullptr,
+    flags: 0,
+  },
+  {
+    name: "ceph.auth_mds",
+    getxattr_cb: &Client::_vxattrcb_auth_mds,
     readonly: true,
     exists_cb: nullptr,
     flags: 0,
