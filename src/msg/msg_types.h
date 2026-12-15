@@ -141,8 +141,8 @@ namespace std {
 
 // define a wire format for sockaddr that matches Linux's.
 struct ceph_sockaddr_storage {
-  ceph_le16 ss_family;
-  __u8 __ss_padding[128 - sizeof(ceph_le16)];
+  uint16_t ss_family;
+  __u8 __ss_padding[128 - sizeof(uint16_t)];
 
   void encode(ceph::buffer::list& bl) const {
     struct ceph_sockaddr_storage ss = *this;
