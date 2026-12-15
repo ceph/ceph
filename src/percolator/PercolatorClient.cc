@@ -218,8 +218,15 @@ struct Client::Impl {
     return 0;
   }
 
-  // NOTE: Snapshot reads MUST target the PG primary (never BALANCE_READS / LOCALIZE_READS)
-  // so that the primary OSD's Concurrency Manager updates max_ts before returning.
+  // Snapshot reads MUST execute on the PG primary: a read has to raise max_ts in
+  // the Concurrency Manager that later prewrites consult, and prewrites only ever
+  // run on the primary.  A plain read op does not guarantee that -- librados adds
+  // BALANCE_READS or LOCALIZE_READS to every read when the application sets
+  // rados_replica_read_policy, and a replica would then bump its own, unrelated,
+  // max_ts.  Ops that are ordered with respect to writes are always sent to the
+  // primary (the Objecter strips both flags from them), whatever the policy.
+  static constexpr int kPrimaryReadFlags = librados::OPERATION_ORDER_READS_WRITES;
+
   int rpc_get(const std::string& pool,
               const std::string& oid,
               const GetOp& req,
@@ -233,13 +240,37 @@ struct Client::Impl {
     int rval = 0;
     rop.exec(method::get, in, &out, &rval);
     ceph::bufferlist dummy;
-    r = ioctx.operate(oid, &rop, &dummy);
+    r = ioctx.operate(oid, &rop, &dummy, kPrimaryReadFlags);
     if (r == -ENOENT) {
       reply.status = STATUS_NOT_FOUND;
       reply.commit_ts = 0;
       reply.value.clear();
       return 0;
     }
+    if (r < 0) return r;
+    if (rval < 0) return rval;
+    if (!wire::decode_full(out, reply)) return -EIO;
+    return 0;
+  }
+
+  // Read-only class call, executed on the primary. -ENOENT (no such object) is
+  // returned as is.
+  template <typename Method, typename Req, typename Rep>
+  int exec_read_rpc(const std::string& pool,
+                    const std::string& oid,
+                    const Method& m,
+                    const Req& req,
+                    Rep& reply) {
+    librados::IoCtx ioctx;
+    int r = get_ioctx(pool, ioctx);
+    if (r < 0) return r;
+    ceph::bufferlist in, out;
+    req.encode(in);
+    librados::ObjectReadOperation rop;
+    int rval = 0;
+    rop.exec(m, in, &out, &rval);
+    ceph::bufferlist dummy;
+    r = ioctx.operate(oid, &rop, &dummy, kPrimaryReadFlags);
     if (r < 0) return r;
     if (rval < 0) return rval;
     if (!wire::decode_full(out, reply)) return -EIO;
@@ -259,7 +290,7 @@ struct Client::Impl {
     int rval = 0;
     rop.exec(method::scan, in, &out, &rval);
     ceph::bufferlist dummy;
-    r = ioctx.operate(oid, &rop, &dummy);
+    r = ioctx.operate(oid, &rop, &dummy, kPrimaryReadFlags);
     if (r == -ENOENT) {
       reply.status = STATUS_OK;
       reply.items.clear();
@@ -370,6 +401,13 @@ struct Client::Impl {
       int r = exec_write_rpc(lk.primary.pool, lk.primary.oid,
                              method::check_txn_status, cts_op, cts_rep);
       if (r < 0) return r;
+      if (cts_rep.status == STATUS_TXN_PRUNED) {
+        // The primary has neither a lock nor a record of this transaction, and
+        // GC has already collected that part of its history: the transaction
+        // may have committed. Rolling the blocked lock back could undo half of
+        // it, so leave it alone and say so.
+        return -ENOTRECOVERABLE;
+      }
 
       uint64_t resolved_commit_ts = 0; // 0 => rollback
       if (cts_rep.status == STATUS_COMMITTED) {
@@ -377,14 +415,27 @@ struct Client::Impl {
       } else if (cts_rep.status == STATUS_ROLLED_BACK) {
         resolved_commit_ts = 0;
       } else if (cts_rep.status == STATUS_LOCKED) {
-        if (!fallback_2pc && cts_rep.has_lock && cts_rep.lock.use_async_commit &&
-            cts_rep.lock_ttl_ms == 0) {
-          // TiKV Async Commit recovery: inspect ALL secondaries!
-          uint64_t max_min_ts = cts_rep.lock.min_commit_ts;
+        if (!fallback_2pc && cts_rep.async_lock && cts_rep.lock_ttl_ms == 0) {
+          // TiKV Async Commit recovery: inspect ALL secondaries! Only the
+          // primary's lock record lists them, and check_txn_status (a write-class
+          // op whose reply is kept in the PG log) does not return it.
+          GetLockOp gl_op;
+          gl_op.key = lk.primary.key;
+          gl_op.start_ts = lk.start_ts;
+          GetLockReply gl_rep;
+          r = exec_read_rpc(lk.primary.pool, lk.primary.oid, method::get_lock, gl_op, gl_rep);
+          if (r == -ENOENT) return -EAGAIN;
+          if (r < 0) return r;
+          if (gl_rep.status != STATUS_FOUND || !gl_rep.lock.use_async_commit) {
+            // Resolved, or turned into a 2PC lock, since check_txn_status: look again.
+            return -EAGAIN;
+          }
+          const LockRecord& plk = gl_rep.lock;
+          uint64_t max_min_ts = plk.min_commit_ts;
           bool all_present = true;
           bool saw_non_async = false;
           uint64_t already_committed_ts = 0;
-          for (const auto& sec : cts_rep.lock.secondaries) {
+          for (const auto& sec : plk.secondaries) {
             CheckSecondaryLocksOp csl;
             csl.key = sec.key;
             csl.start_ts = lk.start_ts;
@@ -401,6 +452,10 @@ struct Client::Impl {
               break;
             } else if (csl_rep.status == STATUS_LOCKED) {
               max_min_ts = std::max(max_min_ts, csl_rep.min_commit_ts);
+            } else if (csl_rep.status == STATUS_TXN_PRUNED) {
+              // GC may have collected this secondary's commit record: "missing"
+              // proves nothing, so do not roll the transaction back.
+              return -ENOTRECOVERABLE;
             } else {
               // MISSING or ROLLED_BACK => Async Commit failed, MUST roll back all.
               all_present = false;
@@ -441,7 +496,7 @@ struct Client::Impl {
           } else {
             return -EIO;
           }
-          std::vector<KeyRef> secs_to_resolve = cts_rep.lock.secondaries;
+          std::vector<KeyRef> secs_to_resolve = plk.secondaries;
           const bool blocked_is_primary =
               (blocked_key.pool == lk.primary.pool &&
                blocked_key.oid == lk.primary.oid &&
@@ -502,6 +557,58 @@ struct Client::Impl {
       return -EIO;
     }
     return -EAGAIN;
+  }
+
+  // Resolve every lock on `oid` whose start_ts <= safe_point (phase one of GC).
+  int resolve_locks(const std::string& pool,
+                    const std::string& oid,
+                    uint64_t safe_point,
+                    uint64_t* out_resolved) {
+    if (out_resolved) *out_resolved = 0;
+    if (pool.empty() || oid.empty() || safe_point == 0 || safe_point >= kMaxSafeTs) {
+      return -EINVAL;
+    }
+    uint64_t resolved = 0;
+    const uint32_t max_attempts = cfg_.max_lock_resolve_attempts;
+    for (uint32_t attempt = 0; attempt < max_attempts; ++attempt) {
+      // One pass over all lock entries of the object. Resolving a lock removes
+      // it, so the scan is simply repeated until a pass finds none.
+      bool saw_lock = false;
+      std::string cursor;
+      for (;;) {
+        ScanLocksOp op;
+        op.max_start_ts = safe_point;
+        op.cursor = cursor;
+        ScanLocksReply rep;
+        int r = exec_read_rpc(pool, oid, method::scan_locks, op, rep);
+        if (r == -ENOENT) {
+          if (out_resolved) *out_resolved = resolved;
+          return 0; // no such object: nothing is locked
+        }
+        if (r < 0) return r;
+        for (const auto& [key, lk] : rep.locks) {
+          saw_lock = true;
+          // caller_start_ts = safe_point pushes the min_commit_ts of a live 2PC
+          // primary above the safe point, like a reader at that timestamp.
+          int rr = resolve_blocking_lock(KeyRef{pool, oid, key}, lk, safe_point, attempt);
+          if (rr == 0) {
+            resolved++;
+          } else if (rr != -EAGAIN) {
+            if (out_resolved) *out_resolved = resolved;
+            return rr;
+          }
+        }
+        if (!rep.truncated) break;
+        if (rep.cursor.empty() || rep.cursor == cursor) return -EIO;
+        cursor = rep.cursor;
+      }
+      if (!saw_lock) {
+        if (out_resolved) *out_resolved = resolved;
+        return 0;
+      }
+    }
+    if (out_resolved) *out_resolved = resolved;
+    return -ETIMEDOUT;
   }
 };
 
@@ -603,59 +710,104 @@ struct Txn::Impl {
            const std::string& oid,
            const std::string& prefix,
            std::map<std::string, ceph::bufferlist>& out_items,
-           uint32_t max_items) {
+           uint32_t max_items,
+           const std::string& start_after,
+           bool* out_more) {
     if (finalized_ || pool.empty() || oid.empty()) return -EINVAL;
     out_items.clear();
-    const uint32_t bounded_max =
-        std::max<uint32_t>(1, std::min<uint32_t>(max_items, kMaxScanItems));
-    uint32_t buffered_deletes = 0;
+    if (out_more) *out_more = false;
+    const uint64_t want = std::max<uint32_t>(1, max_items);
+
+    // Our own buffered deletes hide committed keys, so ask the OSD for that
+    // many more to still be able to return `want` of them.
+    uint64_t buffered_deletes = 0;
     for (const auto& [fk, mut] : writes_) {
-      if (fk.pool == pool && fk.oid == oid &&
+      if (fk.pool == pool && fk.oid == oid && fk.key > start_after &&
           fk.key.rfind(prefix, 0) == 0 && mut.lock_type == LOCK_DELETE) {
         buffered_deletes++;
       }
     }
-    const uint32_t req_max = std::min<uint32_t>(kMaxScanItems, bounded_max + buffered_deletes);
+    const uint64_t target = want + buffered_deletes;
+
+    // One OSD call returns a bounded page (see ScanOp), so collect pages until
+    // there are enough keys or the prefix is exhausted.
+    std::map<std::string, ceph::bufferlist> committed;
+    std::string dir_cursor = start_after;
+    std::string lock_cursor;
+    bool locks_checked = false;
+    bool eof = false;
+    uint32_t lock_attempts = 0;
     const uint32_t max_attempts = client_->cfg_.max_lock_resolve_attempts;
-    for (uint32_t attempt = 0; attempt < max_attempts; ++attempt) {
+    while (committed.size() < target) {
       ScanOp op;
       op.prefix = prefix;
       op.read_ts = start_ts_;
-      op.max_items = req_max;
+      op.max_items = static_cast<uint32_t>(
+          std::min<uint64_t>(kMaxScanItems, target - committed.size()));
+      op.start_after = dir_cursor;
+      op.lock_cursor = lock_cursor;
+      op.locks_checked = locks_checked;
       ScanReply rep;
       int r = client_->rpc_scan(pool, oid, op, rep);
       if (r < 0) return r;
       if (rep.status == STATUS_LOCKED) {
+        if (lock_attempts >= max_attempts) return -ETIMEDOUT;
         int rr = client_->resolve_blocking_lock(KeyRef{pool, oid, rep.locked_key},
-                                                rep.blocking_lock, start_ts_, attempt);
+                                                rep.blocking_lock, start_ts_, lock_attempts++);
         if (rr == 0) stats_.locks_resolved++;
         if (rr < 0 && rr != -EAGAIN) return rr;
-        continue;
+        continue; // same cursors: the lock pre-pass looks at that lock again
       }
       if (rep.status != STATUS_OK) {
         return -EIO;
       }
-      const bool reached_eof = !rep.truncated && (rep.items.size() < req_max);
-      const std::string last_osd_key =
-          (!reached_eof && !rep.items.empty()) ? rep.items.rbegin()->first : std::string{};
-      out_items = std::move(rep.items);
-      for (const auto& [fk, mut] : writes_) {
-        if (fk.pool == pool && fk.oid == oid && fk.key.rfind(prefix, 0) == 0) {
-          if (mut.lock_type == LOCK_DELETE) {
-            out_items.erase(fk.key);
-          } else if (mut.lock_type == LOCK_PUT) {
-            if (reached_eof || fk.key <= last_osd_key) {
-              out_items[fk.key] = mut.value;
-            }
-          }
+      if (!rep.lock_cursor.empty()) {
+        if (rep.lock_cursor == lock_cursor) return -EIO;
+        lock_cursor = rep.lock_cursor; // lock pre-pass not finished yet
+        continue;
+      }
+      // The pre-pass is complete. A lock written from now on cannot commit at
+      // or below start_ts_ (the OSD has seen our read timestamp), so the
+      // remaining pages need not repeat it.
+      locks_checked = true;
+      lock_cursor.clear();
+      for (auto& [k, v] : rep.items) {
+        committed[k] = std::move(v);
+      }
+      if (!rep.truncated) {
+        eof = true;
+        break;
+      }
+      if (rep.resume_after.empty() || rep.resume_after <= dir_cursor) {
+        return -EIO; // the OSD must make progress
+      }
+      dir_cursor = rep.resume_after;
+    }
+
+    // Merge our own buffered writes. Committed keys are known up to dir_cursor
+    // (or to the end of the prefix); a buffered PUT beyond that belongs to a
+    // later page.
+    out_items = std::move(committed);
+    for (const auto& [fk, mut] : writes_) {
+      if (fk.pool != pool || fk.oid != oid || !(fk.key > start_after) ||
+          fk.key.rfind(prefix, 0) != 0) {
+        continue;
+      }
+      if (mut.lock_type == LOCK_DELETE) {
+        out_items.erase(fk.key);
+      } else if (mut.lock_type == LOCK_PUT) {
+        if (eof || fk.key <= dir_cursor) {
+          out_items[fk.key] = mut.value;
         }
       }
-      while (out_items.size() > bounded_max) {
-        out_items.erase(std::prev(out_items.end()));
-      }
-      return 0;
     }
-    return -ETIMEDOUT;
+    bool trimmed = false;
+    while (out_items.size() > want) {
+      out_items.erase(std::prev(out_items.end()));
+      trimmed = true;
+    }
+    if (out_more) *out_more = trimmed || !eof;
+    return 0;
   }
 
   int buffer_write(const std::string& pool,
@@ -1177,9 +1329,11 @@ int Txn::scan(const std::string& pool,
               const std::string& oid,
               const std::string& prefix,
               std::map<std::string, ceph::bufferlist>& out_items,
-              uint32_t max_items) {
+              uint32_t max_items,
+              const std::string& start_after,
+              bool* out_more) {
   if (!impl_) return -EINVAL;
-  return impl_->scan(pool, oid, prefix, out_items, max_items);
+  return impl_->scan(pool, oid, prefix, out_items, max_items, start_after, out_more);
 }
 
 int Txn::put(const std::string& pool,
@@ -1274,12 +1428,20 @@ int Client::snapshot_scan(const std::string& pool,
                           const std::string& prefix,
                           std::map<std::string, ceph::bufferlist>& out_items,
                           uint32_t max_items,
-                          uint64_t* out_read_ts) {
+                          uint64_t* out_read_ts,
+                          bool* out_more) {
   std::unique_ptr<Txn> txn;
   int r = begin_read_only(txn);
   if (r < 0) return r;
   if (out_read_ts) *out_read_ts = txn->start_ts();
-  return txn->scan(pool, oid, prefix, out_items, max_items);
+  return txn->scan(pool, oid, prefix, out_items, max_items, std::string(), out_more);
+}
+
+int Client::resolve_locks(const std::string& pool,
+                          const std::string& oid,
+                          uint64_t safe_point,
+                          uint64_t* out_resolved) {
+  return impl_->resolve_locks(pool, oid, safe_point, out_resolved);
 }
 
 int Client::gc(const std::string& pool,

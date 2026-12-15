@@ -16,7 +16,8 @@
  * Implements Percolator 2PC, TiKV Async Commit (with peering-interval-tagged,
  * bounded-LRU Concurrency Manager max_ts and max_commit_ts TSO bounding), 1PC,
  * Overlapped Rollback protection, crash recovery (CheckTxnStatus /
- * CheckSecondaryLocks / ResolveLock), O(1) descending MVCC reads, and
+ * CheckSecondaryLocks / ResolveLock / GetLock / ScanLocks), descending MVCC
+ * reads (a point lookup at or above a key's newest data version), and
  * resurrection-proof MVCC GC. Timestamps are supplied exclusively by the
  * external MON-coordinated librados-tso service (no OSD-object TSO).
  */
@@ -53,6 +54,8 @@ constexpr size_t kShortValueLimit = 256;
 constexpr size_t kGcBatchLimit = 1024;
 constexpr size_t kCmNumStripes = 64;
 constexpr size_t kCmMaxPerStripe = 1024; // 65,536 total bounded LRU entries per OSD
+// Per-object high-water mark of the safe points MVCC GC has collected at.
+const std::string kGcSafePointKey = "G:safe_point";
 
 // Per-OSD sharded bounded-LRU Concurrency Manager tracking (pg_seed, synced_interval, max_ts)
 // per (pool, oid).
@@ -64,8 +67,12 @@ constexpr size_t kCmMaxPerStripe = 1024; // 65,536 total bounded LRU entries per
 //     synced_interval. Thus stale readers, in-flight 2PC commits, A->B->A primary transfers
 //     with stale RAM, PG splits/merges, and newly created objects after -ENOENT reads all
 //     safely fall back to 2PC until an explicit post-interval sync_max_ts succeeds.
-//   - LRU eviction under memory pressure is strictly safe: evicting an entry clears
-//     synced_interval so the next prewrite on that object falls back to 2PC and re-syncs.
+//   - LRU eviction forgets an entry's synced bit, so the next prewrite on that object
+//     falls back to 2PC and re-syncs. It must not forget the entry's max_ts as well:
+//     sync_max_ts only raises max_ts to the timestamp the client allocated before
+//     sending it, and a snapshot read with a later read_ts may have been served (and
+//     its entry evicted) in between. The evicted max_ts is therefore folded into a
+//     per-stripe high-water mark that every entry of the stripe starts from.
 struct CmEntry {
   uint32_t pg_seed = 0;
   uint32_t synced_interval = 0;
@@ -76,6 +83,9 @@ struct CmStripe {
   std::mutex mu;
   std::list<std::pair<std::string, CmEntry>> lru;
   std::unordered_map<std::string, std::list<std::pair<std::string, CmEntry>>::iterator> idx;
+  // Highest max_ts of any entry evicted from this stripe: a lower bound for the
+  // max_ts of every object that has no entry (any more).
+  uint64_t evicted_max_ts = 0;
 
   CmEntry* find_touch(const std::string& key) {
     auto it = idx.find(key);
@@ -91,10 +101,13 @@ struct CmStripe {
       return *existing;
     }
     while (idx.size() >= kCmMaxPerStripe && !lru.empty()) {
+      evicted_max_ts = std::max(evicted_max_ts, lru.back().second.max_ts);
       idx.erase(lru.back().first);
       lru.pop_back();
     }
-    lru.emplace_front(key, CmEntry{});
+    CmEntry fresh;
+    fresh.max_ts = evicted_max_ts;
+    lru.emplace_front(key, fresh);
     idx.emplace(lru.front().first, lru.begin());
     return lru.front().second;
   }
@@ -158,7 +171,7 @@ void cm_invalidate(cls_method_context_t hctx) {
   CmEntry* e = st.find_touch(key);
   if (e) {
     e->synced_interval = 0;
-    e->max_ts = 0;
+    e->max_ts = st.evicted_max_ts;
   }
 }
 
@@ -178,7 +191,7 @@ bool cm_check_synced(cls_method_context_t hctx, uint32_t& cur_seed,
   std::lock_guard<std::mutex> lk(st.mu);
   CmEntry* e = st.find_touch(key);
   if (!e) {
-    out_max_ts = 0;
+    out_max_ts = st.evicted_max_ts;
     return false;
   }
   if (e->pg_seed == cur_seed && e->synced_interval == cur_interval && cur_interval > 0) {
@@ -186,7 +199,8 @@ bool cm_check_synced(cls_method_context_t hctx, uint32_t& cur_seed,
     return true;
   }
   // Unsynced in the current PG interval (restart, A->B->A failover, PG split, or fresh obj)
-  out_max_ts = (e->pg_seed == cur_seed && e->synced_interval == 0) ? e->max_ts : 0;
+  out_max_ts = (e->pg_seed == cur_seed && e->synced_interval == 0) ? e->max_ts
+                                                                    : st.evicted_max_ts;
   return false;
 }
 
@@ -202,7 +216,7 @@ uint64_t cm_update_max_ts(cls_method_context_t hctx, uint64_t ts) {
       (e.pg_seed != cur_seed || e.synced_interval != cur_interval)) {
     e.pg_seed = cur_seed;
     e.synced_interval = 0;
-    e.max_ts = 0;
+    e.max_ts = st.evicted_max_ts;
   } else if (e.synced_interval == 0) {
     e.pg_seed = cur_seed;
   }
@@ -308,15 +322,92 @@ int read_write_at(cls_method_context_t hctx, const std::string& key,
   return 0;
 }
 
+inline bool is_data_write(uint8_t write_type) {
+  return write_type == WRITE_PUT || write_type == WRITE_DELETE;
+}
+
+// Value of the K:<key> directory entry. Besides listing the key for prefix
+// scans and GC, it names the newest committed data version (PUT or DELETE) of
+// the key, so that a read at or above that version is a point lookup however
+// many ROLLBACK / LOCK records have accumulated above it.
+//
+// Entries written before this field existed hold the single byte "1". Those,
+// and anything else that does not decode, mean "unknown": readers then walk
+// the write records.
+struct DirMarker {
+  bool known = false;            // not stored
+  uint64_t latest_data_cts = 0;  // 0: the key has no PUT/DELETE version
+
+  void encode(bufferlist& bl) const {
+    wire::encode_envelope(bl, 1, 1, [&](bufferlist& b) {
+      wire::put_u64(b, latest_data_cts);
+    });
+  }
+};
+
+DirMarker decode_dir_marker(const bufferlist& bl) {
+  DirMarker dm;
+  auto it = bl.cbegin();
+  dm.known = wire::decode_envelope(it, 1, [&](uint8_t, bufferlist::const_iterator& b) {
+    return wire::get_u64(b, dm.latest_data_cts);
+  });
+  if (!dm.known) {
+    dm.latest_data_cts = 0;
+  }
+  return dm;
+}
+
+int read_dir_marker(cls_method_context_t hctx, const std::string& key,
+                    DirMarker& out, bool& listed) {
+  bufferlist bl;
+  int r = cls_cxx_map_get_val(hctx, dir_omap_key(key), &bl);
+  if (r == -ENOENT || r == -ENODATA) {
+    listed = false;
+    out = DirMarker{};
+    return 0;
+  }
+  if (r < 0) return r;
+  listed = true;
+  out = decode_dir_marker(bl);
+  return 0;
+}
+
+int write_dir_marker(cls_method_context_t hctx, const std::string& key,
+                     uint64_t latest_data_cts) {
+  DirMarker dm;
+  dm.latest_data_cts = latest_data_cts;
+  bufferlist bl;
+  dm.encode(bl);
+  return cls_cxx_map_set_val(hctx, dir_omap_key(key), &bl);
+}
+
+// Stores the write record of `key` at `ts` and keeps the key's directory entry
+// current. `in_place` rewrites a record that already exists, which leaves the
+// directory entry as it is.
+//
+// OMAP reads in a class method do not see writes staged earlier by the same
+// op, so this relies on an op storing at most one new record per key (every
+// method rejects duplicate keys).
 int put_write_at(cls_method_context_t hctx, const std::string& key,
-                 uint64_t ts, const WriteRecord& w) {
+                 uint64_t ts, const WriteRecord& w, bool in_place = false) {
   bufferlist bl;
   w.encode(bl);
   int r = cls_cxx_map_set_val(hctx, write_omap_key(key, ts), &bl);
-  if (r < 0) return r;
-  bufferlist mark;
-  mark.append("1", 1);
-  return cls_cxx_map_set_val(hctx, dir_omap_key(key), &mark);
+  if (r < 0 || in_place) return r;
+  if (is_data_write(w.write_type)) {
+    // The data versions of a key are committed in increasing commit_ts order:
+    // each one held the key's lock or, for 1PC, passed the write-conflict
+    // check against all earlier ones. So this one is now the newest.
+    return write_dir_marker(hctx, key, ts);
+  }
+  // ROLLBACK and LOCK records do not change which data version is the newest;
+  // only make sure the key is listed.
+  bufferlist cur;
+  r = cls_cxx_map_get_val(hctx, dir_omap_key(key), &cur);
+  if (r == -ENOENT || r == -ENODATA) {
+    return write_dir_marker(hctx, key, 0);
+  }
+  return (r < 0) ? r : 0;
 }
 
 // Stream writes in descending commit_ts order starting strictly after `start_after`.
@@ -385,37 +476,82 @@ int find_txn_write_record(cls_method_context_t hctx, const std::string& key,
   });
 }
 
-// O(1) Snapshot Isolation read at `read_ts`: seeks directly to `write_omap_key(key, read_ts)`.
+// Loads data version `w` of `key`, committed at `cts`.
+int load_data_version(cls_method_context_t hctx, const std::string& key, uint64_t cts,
+                      const WriteRecord& w, bool& found, uint64_t& out_commit_ts,
+                      bufferlist& out_val) {
+  out_commit_ts = cts;
+  if (w.write_type == WRITE_DELETE) {
+    found = false;
+    return 0;
+  }
+  found = true;
+  if (w.has_short_value) {
+    out_val = w.short_value;
+    return 0;
+  }
+  int r = cls_cxx_map_get_val(hctx, data_omap_key(key, w.start_ts), &out_val);
+  if (r == -ENOENT || r == -ENODATA) {
+    return -EIO;
+  }
+  return r;
+}
+
+// Snapshot Isolation read of `key` at `read_ts`: its newest PUT / DELETE
+// version with commit_ts <= read_ts.
+//
+// The key's directory entry names its newest data version, so a read at or
+// above that version -- every reader that started after the last committed
+// change of the key -- is a point lookup of that record, however many
+// ROLLBACK / LOCK records sit above it. Only a read below the newest data
+// version walks the write records downwards from read_ts; that walk is linear
+// in the ROLLBACK / LOCK records it has to skip and gives up with -E2BIG after
+// kMaxWriteChainScan of them.
+//
+// `dir_marker` is the value of K:<key> when the caller already has it (scan).
 int resolve_visible_value(cls_method_context_t hctx, const std::string& key,
                           uint64_t read_ts, bool& found, uint64_t& out_commit_ts,
-                          bufferlist& out_val) {
+                          bufferlist& out_val, const bufferlist* dir_marker = nullptr) {
   found = false;
   out_commit_ts = 0;
   out_val.clear();
+
+  DirMarker dm;
+  if (dir_marker) {
+    dm = decode_dir_marker(*dir_marker);
+  } else {
+    bool listed = false;
+    int mr = read_dir_marker(hctx, key, dm, listed);
+    if (mr < 0) return mr;
+    if (!listed) {
+      return 0; // the key has no write record at all
+    }
+  }
+  if (dm.known) {
+    if (dm.latest_data_cts == 0) {
+      return 0; // only ROLLBACK / LOCK records
+    }
+    if (dm.latest_data_cts <= read_ts) {
+      WriteRecord latest;
+      bool has_latest = false;
+      int lr = read_write_at(hctx, key, dm.latest_data_cts, latest, has_latest);
+      if (lr < 0) return lr;
+      if (has_latest && is_data_write(latest.write_type)) {
+        return load_data_version(hctx, key, dm.latest_data_cts, latest,
+                                 found, out_commit_ts, out_val);
+      }
+      // The directory entry and the write records disagree; the walk below is
+      // authoritative.
+    }
+  }
 
   // Exact check at cts == read_ts (map_get_vals start_after is strictly greater)
   WriteRecord exact;
   bool has_exact = false;
   int r = read_write_at(hctx, key, read_ts, exact, has_exact);
   if (r < 0) return r;
-  if (has_exact && exact.write_type != WRITE_ROLLBACK && exact.write_type != WRITE_LOCK) {
-    out_commit_ts = read_ts;
-    if (exact.write_type == WRITE_DELETE) {
-      found = false;
-      return 0;
-    }
-    if (exact.write_type == WRITE_PUT) {
-      found = true;
-      if (exact.has_short_value) {
-        out_val = exact.short_value;
-        return 0;
-      }
-      int dr = cls_cxx_map_get_val(hctx, data_omap_key(key, exact.start_ts), &out_val);
-      if (dr == -ENOENT || dr == -ENODATA) {
-        return -EIO;
-      }
-      return dr;
-    }
+  if (has_exact && is_data_write(exact.write_type)) {
+    return load_data_version(hctx, key, read_ts, exact, found, out_commit_ts, out_val);
   }
 
   int data_err = 0;
@@ -423,31 +559,43 @@ int resolve_visible_value(cls_method_context_t hctx, const std::string& key,
       hctx, key, write_omap_key(key, read_ts),
       [&](uint64_t cts, const WriteRecord& w) -> bool {
         if (cts > read_ts) return true;
-        if (w.write_type == WRITE_ROLLBACK || w.write_type == WRITE_LOCK) return true;
-        out_commit_ts = cts;
-        if (w.write_type == WRITE_DELETE) {
-          found = false;
-          return false;
-        }
-        if (w.write_type == WRITE_PUT) {
-          found = true;
-          if (w.has_short_value) {
-            out_val = w.short_value;
-            return false;
-          }
-          int dr = cls_cxx_map_get_val(hctx, data_omap_key(key, w.start_ts), &out_val);
-          if (dr == -ENOENT || dr == -ENODATA) {
-            data_err = -EIO;
-          } else if (dr < 0) {
-            data_err = dr;
-          }
-          return false;
-        }
-        return true;
+        if (!is_data_write(w.write_type)) return true;
+        data_err = load_data_version(hctx, key, cts, w, found, out_commit_ts, out_val);
+        return false;
       },
       16);
   if (r < 0) return r;
   return data_err;
+}
+
+// MVCC GC removes commit and rollback records, and from then on "no lock and
+// no record" for a transaction no longer proves that it never committed here.
+// Each object therefore remembers the highest safe point GC has collected at,
+// and lock resolution refuses to conclude anything from a missing record at or
+// below it (STATUS_TXN_PRUNED) instead of fabricating a rollback. This can only
+// happen when gc ran while a lock at or below its safe point was still
+// unresolved on some object -- which callers of gc have to rule out first
+// (scan_locks) -- and it turns that mistake from a silently half-applied
+// transaction into an error.
+int read_gc_safe_point(cls_method_context_t hctx, uint64_t& out_safe_point) {
+  out_safe_point = 0;
+  bufferlist bl;
+  int r = cls_cxx_map_get_val(hctx, kGcSafePointKey, &bl);
+  if (r == -ENOENT || r == -ENODATA) return 0;
+  if (r < 0) return r;
+  auto it = bl.cbegin();
+  const bool ok = wire::decode_envelope(it, 1, [&](uint8_t, bufferlist::const_iterator& b) {
+    return wire::get_u64(b, out_safe_point);
+  });
+  return ok ? 0 : -EIO;
+}
+
+int write_gc_safe_point(cls_method_context_t hctx, uint64_t safe_point) {
+  bufferlist bl;
+  wire::encode_envelope(bl, 1, 1, [&](bufferlist& b) {
+    wire::put_u64(b, safe_point);
+  });
+  return cls_cxx_map_set_val(hctx, kGcSafePointKey, &bl);
 }
 
 bool lock_blocks_read(const LockRecord& lk, uint64_t read_ts) {
@@ -504,7 +652,7 @@ int do_rollback_key(cls_method_context_t hctx, const std::string& key,
     if (at_ts.write_type != WRITE_ROLLBACK) {
       if (!at_ts.overlapped_rollback) {
         at_ts.overlapped_rollback = true;
-        return put_write_at(hctx, key, start_ts, at_ts);
+        return put_write_at(hctx, key, start_ts, at_ts, /*in_place=*/true);
       }
       return 0;
     }
@@ -625,7 +773,7 @@ int cls_percolator_sync_max_ts(cls_method_context_t hctx, bufferlist* in, buffer
     CmEntry& e = st.get_or_insert(key);
     if (e.synced_interval != 0 &&
         (e.pg_seed != cur_seed || e.synced_interval != cur_interval)) {
-      e.max_ts = 0;
+      e.max_ts = st.evicted_max_ts;
     }
     e.pg_seed = cur_seed;
     e.synced_interval = cur_interval;
@@ -771,6 +919,18 @@ int cls_percolator_prewrite(cls_method_context_t hctx, bufferlist* in, bufferlis
     bool latest_exists = false;
     bool latest_resolved = false;
 
+    // An existence assertion is decided by the newest data version below
+    // start_ts. The key's directory entry names it, which avoids walking down
+    // through whatever ROLLBACK / LOCK records lie above it.
+    DirMarker dm;
+    bool listed = false;
+    if (mut.assert_mode != ASSERT_NONE) {
+      r = read_dir_marker(hctx, mut.key, dm, listed);
+      if (r < 0) return r;
+    }
+    const bool assert_by_marker =
+        (mut.assert_mode != ASSERT_NONE) && (!listed || dm.known);
+
     r = visit_writes_desc(
         hctx, mut.key, "",
         [&](uint64_t cts, const WriteRecord& w) -> bool {
@@ -795,7 +955,7 @@ int cls_percolator_prewrite(cls_method_context_t hctx, bufferlist* in, bufferlis
             }
             return true;
           }
-          if (found_ww_conflict || mut.assert_mode == ASSERT_NONE) {
+          if (found_ww_conflict || mut.assert_mode == ASSERT_NONE || assert_by_marker) {
             return false;
           }
           if (w.write_type != WRITE_ROLLBACK && w.write_type != WRITE_LOCK) {
@@ -807,6 +967,33 @@ int cls_percolator_prewrite(cls_method_context_t hctx, bufferlist* in, bufferlis
         },
         32);
     if (r < 0) return r;
+
+    if (assert_by_marker && listed && dm.latest_data_cts != 0 &&
+        !found_rollback && !found_own_commit && !found_ww_conflict) {
+      // No conflict was found, so every data version is below start_ts and the
+      // newest of them decides.
+      WriteRecord latest;
+      bool has_latest = false;
+      r = read_write_at(hctx, mut.key, dm.latest_data_cts, latest, has_latest);
+      if (r < 0) return r;
+      if (has_latest && is_data_write(latest.write_type)) {
+        latest_exists = (latest.write_type == WRITE_PUT);
+        latest_resolved = true;
+      } else {
+        // The directory entry and the write records disagree; the records are
+        // authoritative.
+        r = visit_writes_desc(
+            hctx, mut.key, write_omap_key(mut.key, op.start_ts),
+            [&](uint64_t, const WriteRecord& w) -> bool {
+              if (!is_data_write(w.write_type)) return true;
+              latest_exists = (w.write_type == WRITE_PUT);
+              latest_resolved = true;
+              return false;
+            },
+            32);
+        if (r < 0) return r;
+      }
+    }
 
     if (found_rollback) {
       reply.status = STATUS_ROLLBACK_EXISTS;
@@ -1145,7 +1332,9 @@ int cls_percolator_scan(cls_method_context_t hctx, bufferlist* in, bufferlist* o
   if (!wire::decode_full(*in, op)) {
     return -EINVAL;
   }
-  if (!is_valid_ts(op.read_ts) || op.prefix.size() > kMaxKeyLen) {
+  if (!is_valid_ts(op.read_ts) || op.prefix.size() > kMaxKeyLen ||
+      op.start_after.size() > kMaxKeyLen ||
+      (!op.lock_cursor.empty() && op.lock_cursor.rfind("L:", 0) != 0)) {
     return -EINVAL;
   }
   const uint32_t max_items = std::max<uint32_t>(1, std::min<uint32_t>(op.max_items, kMaxScanItems));
@@ -1155,9 +1344,12 @@ int cls_percolator_scan(cls_method_context_t hctx, bufferlist* in, bufferlist* o
   ScanReply reply;
   reply.status = STATUS_OK;
 
-  // Check active locks matching prefix (bounded OMAP steps to prevent OSD op-thread starvation).
-  {
-    std::string start_after;
+  // Pass 1: no lock that can still commit at or below read_ts may exist on a
+  // key with this prefix. Lock entries are ordered by key length before key,
+  // so this has to look at all of them; the work is bounded per call and
+  // resumed through reply.lock_cursor.
+  if (!op.locks_checked) {
+    std::string start_after = op.lock_cursor;
     bool more = true;
     uint32_t steps = 0;
     while (more) {
@@ -1167,10 +1359,15 @@ int cls_percolator_scan(cls_method_context_t hctx, bufferlist* in, bufferlist* o
       if (r < 0) return r;
       if (lvals.empty()) break;
       for (const auto& [lk_key, bl] : lvals) {
-        start_after = lk_key;
-        if (++steps > kMaxScanOmapSteps) {
-          return -E2BIG;
+        if (steps >= kMaxScanOmapSteps) {
+          reply.lock_cursor = start_after;
+          reply.truncated = true;
+          reply.resume_after = op.start_after;
+          reply.encode(*out);
+          return 0;
         }
+        ++steps;
+        start_after = lk_key;
         if (lk_key.size() < 11 || lk_key[10] != ':') continue;
         std::string raw_k = lk_key.substr(11);
         if (raw_k.rfind(op.prefix, 0) != 0) continue;
@@ -1189,46 +1386,51 @@ int cls_percolator_scan(cls_method_context_t hctx, bufferlist* in, bufferlist* o
     }
   }
 
+  // Pass 2: the keys of the directory after op.start_after, until the item,
+  // byte or step budget of this call is used up. `last_done` is the key up to
+  // which the result is complete; the caller resumes after it.
   const std::string dpfx = dir_omap_key(op.prefix);
-  std::string start_after;
+  std::string start_after = op.start_after.empty() ? std::string() : dir_omap_key(op.start_after);
+  std::string last_done = op.start_after;
   bool more = true;
+  bool stopped = false;
   uint32_t dir_steps = 0;
   uint64_t total_bytes = 0;
-  while (more && reply.items.size() < max_items && total_bytes < kMaxScanBytes) {
+  while (more && !stopped) {
     std::map<std::string, bufferlist> dvals;
     int r = cls_cxx_map_get_vals(hctx, start_after, dpfx, 256, &dvals, &more);
     if (r == -ENOENT || r == -ENODATA) break;
     if (r < 0) return r;
     if (dvals.empty()) break;
-    for (const auto& [dk, _] : dvals) {
-      start_after = dk;
-      if (++dir_steps > kMaxScanOmapSteps) {
-        reply.truncated = true;
-        more = false;
+    for (const auto& [dk, marker] : dvals) {
+      if (dk.size() < 2) continue;
+      if (dir_steps >= kMaxScanOmapSteps || reply.items.size() >= max_items) {
+        stopped = true;
         break;
       }
-      if (dk.size() < 2) continue;
+      ++dir_steps;
       std::string raw_k = dk.substr(2);
       bool found = false;
       uint64_t cts = 0;
       bufferlist val;
-      r = resolve_visible_value(hctx, raw_k, op.read_ts, found, cts, val);
+      r = resolve_visible_value(hctx, raw_k, op.read_ts, found, cts, val, &marker);
       if (r < 0) return r;
       if (found) {
         const uint64_t item_bytes = raw_k.size() + val.length();
         if (!reply.items.empty() && total_bytes + item_bytes > kMaxScanBytes) {
-          reply.truncated = true;
-          more = false;
+          stopped = true; // does not fit any more: the next call starts with this key
           break;
         }
         total_bytes += item_bytes;
         reply.items[raw_k] = std::move(val);
-        if (reply.items.size() >= max_items) break;
       }
+      start_after = dk;
+      last_done = std::move(raw_k);
     }
   }
-  if (more && total_bytes >= kMaxScanBytes && reply.items.size() < max_items) {
+  if (stopped) {
     reply.truncated = true;
+    reply.resume_after = last_done;
   }
 
   reply.encode(*out);
@@ -1254,13 +1456,28 @@ int cls_percolator_check_txn_status(cls_method_context_t hctx, bufferlist* in, b
   if (r < 0) return r;
 
   if (has_lk && lk.start_ts == op.start_ts) {
-    // Measure lock age from prewrite time using BOTH local OSD wall clock and
-    // TSO physical ms (`current_ts` vs `created_tso_ms`), taking min(tso, wall)
-    // when both are available so:
-    //  - long pre-commit read phases do not pre-expire locks,
-    //  - TSO failover (+window_ms) jumps do not cause cluster-wide abort storms,
-    //  - attacker-supplied high `current_ts` cannot force-expire live locks, and
-    //  - forward OSD wall-clock skew across PG failovers cannot cause premature rollbacks.
+    // The age of a lock is measured from prewrite time (not from start_ts, so
+    // a long read phase does not pre-expire it), preferably in TSO time: the
+    // physical part of `current_ts` against the one sampled at prewrite. TSO
+    // time is no wall clock, though. It jumps ahead by up to a window when the
+    // TSO leader changes and then stands still until real time has caught up,
+    // and the same happens around allocation bursts; `current_ts` is also
+    // whatever the caller sends. Taken alone it would expire live locks early
+    // (jump) and keep the locks of dead clients alive for as long as the TSO
+    // timeline leads the wall clock (stall).
+    //
+    // So the TSO age is only trusted where the OSD wall clock finds it
+    // plausible: it is clamped into [wall_age - kLockTtlClockSkewMs, wall_age].
+    //  - Never more than the wall-clock age: neither a TSO failover jump nor a
+    //    caller-supplied future `current_ts` can expire a live lock early.
+    //  - Never less than the wall-clock age minus the allowance: a dead lock is
+    //    rolled back at most kLockTtlClockSkewMs late, however far ahead of the
+    //    wall clock the TSO timeline is.
+    // The allowance is what remains of the protection against the OSD that
+    // wrote the lock and the one evaluating it (after a PG failover)
+    // disagreeing about the time. Expiring a lock early is always safe -- its
+    // owner then fails to commit and retries -- so this trades a bounded number
+    // of spurious aborts under clock skew for a bounded lock lifetime.
     const uint64_t now_ms = now_epoch_ms();
     const uint64_t wall_elapsed_ms = (now_ms >= lk.created_ms) ? (now_ms - lk.created_ms) : 0;
     uint64_t elapsed_ms = wall_elapsed_ms;
@@ -1270,7 +1487,9 @@ int cls_percolator_check_txn_status(cls_method_context_t hctx, bufferlist* in, b
     if (origin_tso_ms > 0 && cur_phys_ms > 0) {
       const uint64_t tso_elapsed_ms =
           (cur_phys_ms >= origin_tso_ms) ? (cur_phys_ms - origin_tso_ms) : 0;
-      elapsed_ms = std::min(tso_elapsed_ms, wall_elapsed_ms);
+      const uint64_t wall_floor_ms =
+          (wall_elapsed_ms > kLockTtlClockSkewMs) ? (wall_elapsed_ms - kLockTtlClockSkewMs) : 0;
+      elapsed_ms = std::clamp(tso_elapsed_ms, wall_floor_ms, wall_elapsed_ms);
     }
     const bool expired = (lk.ttl_ms == 0) || (elapsed_ms >= lk.ttl_ms);
     const bool treat_as_2pc = (!lk.use_async_commit) || op.fallback_2pc;
@@ -1306,12 +1525,9 @@ int cls_percolator_check_txn_status(cls_method_context_t hctx, bufferlist* in, b
     reply.status = STATUS_LOCKED;
     reply.lock_ttl_ms = expired ? 0 : (lk.ttl_ms - elapsed_ms);
     reply.min_commit_ts = lk.min_commit_ts;
-    if (!treat_as_2pc) {
-      // Unmutated Async Commit lock: safe to include full secondaries list
-      // without hitting osd_max_write_op_reply_len because op_t is empty.
-      reply.has_lock = true;
-      reply.lock = lk.without_value();
-    }
+    // An Async Commit lock is recovered from its secondaries. The caller reads
+    // them with get_lock: this reply ends up in the PG log and stays small.
+    reply.async_lock = !treat_as_2pc;
     reply.encode(*out);
     return 0;
   }
@@ -1328,6 +1544,17 @@ int cls_percolator_check_txn_status(cls_method_context_t hctx, bufferlist* in, b
   }
   if (kind == TxnRecordKind::ROLLED_BACK) {
     reply.status = STATUS_ROLLED_BACK;
+    reply.encode(*out);
+    return 0;
+  }
+
+  // No lock and no record. That means "not committed" only while GC has not
+  // collected this far (see read_gc_safe_point).
+  uint64_t gc_safe_point = 0;
+  r = read_gc_safe_point(hctx, gc_safe_point);
+  if (r < 0) return r;
+  if (op.start_ts <= gc_safe_point) {
+    reply.status = STATUS_TXN_PRUNED;
     reply.encode(*out);
     return 0;
   }
@@ -1387,6 +1614,18 @@ int cls_percolator_check_secondary_locks(cls_method_context_t hctx, bufferlist* 
   }
   if (kind == TxnRecordKind::ROLLED_BACK) {
     reply.status = STATUS_ROLLED_BACK;
+    reply.encode(*out);
+    return 0;
+  }
+
+  // No lock and no record: the secondary was never prewritten, unless GC has
+  // collected this far and may have removed its commit record (see
+  // read_gc_safe_point).
+  uint64_t gc_safe_point = 0;
+  r = read_gc_safe_point(hctx, gc_safe_point);
+  if (r < 0) return r;
+  if (op.start_ts <= gc_safe_point) {
+    reply.status = STATUS_TXN_PRUNED;
     reply.encode(*out);
     return 0;
   }
@@ -1520,9 +1759,23 @@ int cls_percolator_gc(cls_method_context_t hctx, bufferlist* in, bufferlist* out
   if (r < 0) return r;
 
   // Only remove the terminal DELETE once every older record below it is in this batch!
+  uint64_t removed_delete_cts = 0;
   if (has_terminal_delete && !hit_limit) {
+    removed_delete_cts = terminal_delete.first;
     to_remove.push_back(std::move(terminal_delete));
     has_terminal_delete = false;
+  }
+
+  if (!to_remove.empty()) {
+    // From here on a transaction with start_ts <= safe_point may have lost its
+    // commit or rollback record on this object.
+    uint64_t prev_safe_point = 0;
+    r = read_gc_safe_point(hctx, prev_safe_point);
+    if (r < 0) return r;
+    if (op.safe_point > prev_safe_point) {
+      r = write_gc_safe_point(hctx, op.safe_point);
+      if (r < 0) return r;
+    }
   }
 
   for (const auto& [cts, w] : to_remove) {
@@ -1540,9 +1793,98 @@ int cls_percolator_gc(cls_method_context_t hctx, bufferlist* in, bufferlist* out
   if (reply.removed_writes > 0 && !hit_limit && !has_write_above_safe &&
       !kept_live_put && !has_terminal_delete && !has_lk) {
     (void)cls_cxx_map_remove_key(hctx, dir_omap_key(op.key));
+  } else if (removed_delete_cts != 0) {
+    // The key stays listed (newer records or a lock remain). If the DELETE that
+    // was just collected was its newest data version, it has none left.
+    DirMarker dm;
+    bool listed = false;
+    r = read_dir_marker(hctx, op.key, dm, listed);
+    if (r < 0) return r;
+    if (listed && dm.known && dm.latest_data_cts == removed_delete_cts) {
+      r = write_dir_marker(hctx, op.key, 0);
+      if (r < 0) return r;
+    }
   }
 
   reply.has_more = hit_limit;
+  reply.encode(*out);
+  return 0;
+}
+
+int cls_percolator_get_lock(cls_method_context_t hctx, bufferlist* in, bufferlist* out) {
+  GetLockOp op;
+  if (!wire::decode_full(*in, op)) {
+    return -EINVAL;
+  }
+  if (!is_valid_ts(op.start_ts) || op.key.empty() || op.key.size() > kMaxKeyLen) {
+    return -EINVAL;
+  }
+
+  GetLockReply reply;
+  LockRecord lk;
+  bool has_lk = false;
+  int r = read_lock(hctx, op.key, lk, has_lk);
+  if (r < 0) return r;
+  if (has_lk && lk.start_ts == op.start_ts) {
+    reply.status = STATUS_FOUND;
+    reply.lock = lk.without_value();
+  }
+  reply.encode(*out);
+  return 0;
+}
+
+int cls_percolator_scan_locks(cls_method_context_t hctx, bufferlist* in, bufferlist* out) {
+  ScanLocksOp op;
+  if (!wire::decode_full(*in, op)) {
+    return -EINVAL;
+  }
+  if (!is_valid_ts(op.max_start_ts) ||
+      (!op.cursor.empty() && op.cursor.rfind("L:", 0) != 0)) {
+    return -EINVAL;
+  }
+  const uint32_t max_items = std::max<uint32_t>(1, std::min<uint32_t>(op.max_items, kMaxScanItems));
+
+  // Like a snapshot read at max_start_ts: once this has run, no Async Commit or
+  // 1PC transaction can commit on this object at or below it, so a lock that
+  // shows up later cannot belong to a transaction committed below the safe
+  // point the caller is about to collect at.
+  cm_update_max_ts(hctx, op.max_start_ts);
+
+  ScanLocksReply reply;
+  std::string start_after = op.cursor;
+  bool more = true;
+  bool stopped = false;
+  uint32_t steps = 0;
+  uint64_t total_bytes = 0;
+  while (more && !stopped) {
+    std::map<std::string, bufferlist> lvals;
+    int r = cls_cxx_map_get_vals(hctx, start_after, "L:", 256, &lvals, &more);
+    if (r == -ENOENT || r == -ENODATA) break;
+    if (r < 0) return r;
+    if (lvals.empty()) break;
+    for (const auto& [lk_key, bl] : lvals) {
+      if (steps >= kMaxScanOmapSteps || reply.locks.size() >= max_items ||
+          total_bytes >= kMaxScanBytes) {
+        stopped = true;
+        break;
+      }
+      ++steps;
+      start_after = lk_key;
+      if (lk_key.size() < 11 || lk_key[10] != ':') continue;
+      LockRecord lk;
+      if (!wire::decode_full(bl, lk)) {
+        return -EIO;
+      }
+      if (lk.start_ts > op.max_start_ts) continue;
+      std::string raw_k = lk_key.substr(11);
+      total_bytes += raw_k.size() + bl.length();
+      reply.locks.emplace_back(std::move(raw_k), lk.for_conflict_reply());
+    }
+  }
+  if (stopped) {
+    reply.truncated = true;
+    reply.cursor = start_after;
+  }
   reply.encode(*out);
   return 0;
 }
@@ -1564,6 +1906,8 @@ CLS_INIT(percolator)
   cls_method_handle_t h_check_secondary_locks;
   cls_method_handle_t h_resolve_lock;
   cls_method_handle_t h_gc;
+  cls_method_handle_t h_get_lock;
+  cls_method_handle_t h_scan_locks;
 
   cls_register(ClassId::name, &h_class);
   ClassRegistrar<ClassId> cls(h_class);
@@ -1578,4 +1922,6 @@ CLS_INIT(percolator)
   cls.register_cxx_method(method::check_secondary_locks, cls_percolator_check_secondary_locks, &h_check_secondary_locks);
   cls.register_cxx_method(method::resolve_lock, cls_percolator_resolve_lock, &h_resolve_lock);
   cls.register_cxx_method(method::gc, cls_percolator_gc, &h_gc);
+  cls.register_cxx_method(method::get_lock, cls_percolator_get_lock, &h_get_lock);
+  cls.register_cxx_method(method::scan_locks, cls_percolator_scan_locks, &h_scan_locks);
 }

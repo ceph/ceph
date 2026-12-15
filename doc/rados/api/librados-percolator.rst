@@ -196,6 +196,31 @@ readers do not consume unique write timestamps:
      }
    }
 
+``Txn::scan()`` lists the keys of one object that start with a prefix, in key
+order, at the transaction's snapshot. It returns at most ``max_items`` keys
+(default 1,000) and reports through ``out_more`` whether the listing goes on;
+continue with ``start_after`` set to the last key returned. A scan is never
+shortened silently, whatever the number of keys, deleted keys or bytes
+involved:
+
+.. code-block:: cpp
+
+   std::string after;
+   bool more = true;
+   while (more) {
+     std::map<std::string, ceph::bufferlist> page;
+     r = rtxn->scan(pool, oid, "acct/", page, 500, after, &more);
+     if (r < 0) break;
+     for (const auto& [key, val] : page) {
+       // ...
+       after = key;
+     }
+   }
+
+``Client::snapshot_scan()`` is the one-shot form: it returns the first
+``max_items`` keys and sets ``out_more``; to page through a larger listing at
+a single snapshot, use ``begin_read_only()`` and ``Txn::scan()`` as above.
+
 Explicit Mode Control & Sharing an External TSO Client
 ------------------------------------------------------
 
@@ -212,22 +237,54 @@ MVCC Garbage Collection
 -----------------------
 
 Because ``cls_percolator`` retains historical MVCC versions in OMAP to serve
-concurrent snapshots, applications with high key churn should periodically run
-``Client::gc()`` or ``Client::gc_all()`` with a ``safe_point`` strictly older
-than **all** active transactions' ``start_ts`` (both read-only and read-write)
-and all unresolved locks across all objects (so rollback/delete/lock records
-needed for conflict detection or recovery are never reclaimed prematurely):
+concurrent snapshots, applications with high key churn should periodically
+collect them. A collection at ``safe_point`` has two phases, and the order is
+part of the protocol:
+
+1. **Resolve locks.** Call ``Client::resolve_locks(pool, oid, safe_point)`` on
+   **every** object that transactions may have written. It commits or rolls
+   back, as each transaction's primary key decides, every lock with
+   ``start_ts <= safe_point``.
+2. **Collect.** Only when phase 1 has succeeded everywhere, call
+   ``Client::gc()`` or ``Client::gc_all()`` with the same ``safe_point``.
+
+The commit record on a transaction's primary key is the only durable evidence
+that the transaction committed, and ``gc()`` removes commit records. A lock
+that a crashed coordinator left on another object can only be resolved while
+that record exists, which is what phase 1 does.
+
+``safe_point`` must be older than the ``start_ts`` of every transaction that
+is still running, read-only or read-write. ``resolve_locks()`` returns
+``-ETIMEDOUT`` when it keeps finding locks of live transactions at or below
+the safe point: choose an older safe point, or wait, and do not collect.
 
 .. code-block:: cpp
 
    uint64_t now_ts = 0;
    cli.tso_client()->alloc_read_ts(now_ts);
-   // Keep 60 seconds of snapshot history (18-bit logical shift):
-   const uint64_t retention = 60000ULL << 18;
+   // Keep about 10 minutes of history. The upper bits of a timestamp follow
+   // the wall clock only loosely (each ceph-tso failover can move them ahead by
+   // up to window_ms), so keep the horizon well above the longest transaction
+   // plus a few failovers.
+   const uint64_t retention = 600000ULL << 18;
    const uint64_t safe_point = (now_ts > retention) ? (now_ts - retention) : 0;
 
+   // Phase 1: every transactional object, not only the ones collected below.
+   for (const auto& oid : all_transactional_oids) {
+     int r = cli.resolve_locks(pool, oid, safe_point);
+     if (r < 0) return r;  // -ETIMEDOUT: safe point too recent; do not collect
+   }
+
+   // Phase 2
    GcStats gc_stats;
    cli.gc_all(pool, oid, "balance", safe_point, &gc_stats);
+
+If the order is not kept, nothing is silently lost: each object remembers the
+highest safe point it has been collected at, and a lock whose transaction can
+no longer be traced (its primary key has neither a lock nor a record, at or
+below that mark) is left in place. Reads and writes that meet such a lock fail
+with ``-ENOTRECOVERABLE`` until an operator who knows the transaction's outcome
+applies it (the ``resolve_lock`` class method).
 
 ``gc()`` caps each OSD op at 1,024 versions (returning ``has_more = true`` if
 additional batches remain) and holds any terminal ``DELETE`` tombstone until
@@ -279,6 +336,10 @@ connected and usable:
      return r;
    }
 
+Garbage collection through the C ABI follows the same two phases as in C++:
+``rados_percolator_resolve_locks()`` on every transactional object, then
+``rados_percolator_gc()``.
+
 Error Codes
 ===========
 
@@ -294,3 +355,11 @@ Error Codes
   unconnected handle, moved-from or already-finalized transaction).
 * ``-ETIMEDOUT`` — lock resolution exceeded ``max_lock_resolve_attempts`` or
   ``librados-tso`` could not reach a leader within ``tso_failover_timeout_ms``.
+  From ``resolve_locks()``: transactions at or below the safe point are still
+  running.
+* ``-ENOTRECOVERABLE`` — a lock belongs to a transaction whose outcome was
+  garbage-collected before the lock was resolved (see *MVCC Garbage
+  Collection*). The lock stays until an operator resolves it.
+* ``-E2BIG`` — a read below a key's newest version had to pass more than
+  65,536 rollback or lock records; read at a newer snapshot or collect the
+  key's history.

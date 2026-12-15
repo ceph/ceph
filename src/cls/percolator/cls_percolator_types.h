@@ -32,8 +32,13 @@ inline constexpr uint64_t kMaxScanBytes = 16ULL * 1024ULL * 1024ULL; // 16 MiB
 inline constexpr uint32_t kMaxScanOmapSteps = 4096;
 inline constexpr uint32_t kMaxWriteChainScan = 65536;
 inline constexpr uint32_t kMaxKeyLen = 65536;
+// A lock cursor is the OMAP key of a lock entry: "L:" + 8 hex digits + ":" + key.
+inline constexpr uint32_t kMaxLockCursorLen = kMaxKeyLen + 16;
 inline constexpr uint32_t kMaxValueLen = 16U * 1024U * 1024U; // 16 MiB
 inline constexpr uint64_t kMaxLockTtlMs = 3600000ULL;         // 1 hour
+// How far the OSD wall clock may disagree with TSO time about the age of a lock:
+// a lock whose owner died is rolled back at most this long after its TTL.
+inline constexpr uint64_t kLockTtlClockSkewMs = 1000;
 // Upper bound for valid timestamps (leaves headroom for +1 arithmetic and matches
 // librados-tso's signed-64-bit-safe hybrid timestamp range).
 inline constexpr uint64_t kMaxSafeTs = (1ULL << 62);
@@ -77,6 +82,11 @@ enum Status : uint8_t {
   STATUS_NON_ASYNC_LOCK = 14,
   STATUS_EPOCH_MISMATCH = 15,
   STATUS_COMMIT_TS_EXPIRED = 16,
+  // Neither a lock nor a commit/rollback record exists for the transaction,
+  // and MVCC GC has already collected records at or above its start_ts on
+  // this object, so whether it committed can no longer be told from here.
+  // The caller must not treat this as "rolled back".
+  STATUS_TXN_PRUNED = 17,
 };
 
 // Self-contained, versioned, explicit little-endian wire codec using only public
@@ -266,8 +276,8 @@ struct LockRecord {
   bool has_short_value = false;
   ceph::bufferlist short_value;
 
-  // Preserve secondaries for unmutated CheckTxnStatus Async Commit recovery,
-  // while never leaking uncommitted short_value payload.
+  // For get_lock: keeps the secondaries (needed for Async Commit recovery)
+  // but never leaks the uncommitted short_value payload.
   LockRecord without_value() const {
     LockRecord out;
     out.primary = primary;
@@ -679,23 +689,51 @@ struct GetReply {
 };
 
 // ---- RPC 6: scan (Snapshot Isolation prefix scan) ----
+//
+// One call returns at most kMaxScanItems keys / kMaxScanBytes and examines at
+// most kMaxScanOmapSteps OMAP entries in each of its two passes, so a scan is
+// a sequence of calls at the same read_ts:
+//  - while ScanReply::lock_cursor is non-empty the lock pre-pass has not
+//    finished (no items are returned); call again with that lock_cursor;
+//  - once a reply carries no lock_cursor, set locks_checked on later calls:
+//    locks that appear after the first call cannot commit at or below read_ts,
+//    so the pre-pass need not be repeated for every page;
+//  - while ScanReply::truncated is set, call again with
+//    start_after = ScanReply::resume_after.
 struct ScanOp {
   std::string prefix;
   uint64_t read_ts = 0;
   uint32_t max_items = 1000;
+  std::string start_after;     // v2: only return keys greater than this one
+  std::string lock_cursor;     // v2: opaque, from ScanReply::lock_cursor
+  bool locks_checked = false;  // v2: skip the lock pre-pass
 
   void encode(ceph::bufferlist& bl) const {
-    wire::encode_envelope(bl, 1, 1, [&](ceph::bufferlist& b) {
+    wire::encode_envelope(bl, 2, 1, [&](ceph::bufferlist& b) {
       wire::put_str(b, prefix);
       wire::put_u64(b, read_ts);
       wire::put_u32(b, max_items);
+      wire::put_str(b, start_after);
+      wire::put_str(b, lock_cursor);
+      wire::put_bool(b, locks_checked);
     });
   }
   bool decode(ceph::bufferlist::const_iterator& it) {
-    return wire::decode_envelope(it, 1, [&](uint8_t, ceph::bufferlist::const_iterator& b) {
-      return wire::get_str(b, prefix) &&
-             wire::get_u64(b, read_ts) &&
-             wire::get_u32(b, max_items);
+    return wire::decode_envelope(it, 2, [&](uint8_t v, ceph::bufferlist::const_iterator& b) {
+      if (!wire::get_str(b, prefix) ||
+          !wire::get_u64(b, read_ts) ||
+          !wire::get_u32(b, max_items)) {
+        return false;
+      }
+      if (v < 2) {
+        start_after.clear();
+        lock_cursor.clear();
+        locks_checked = false;
+        return true;
+      }
+      return wire::get_str(b, start_after) &&
+             wire::get_str(b, lock_cursor, kMaxLockCursorLen) &&
+             wire::get_bool(b, locks_checked);
     });
   }
 };
@@ -705,10 +743,14 @@ struct ScanReply {
   std::map<std::string, ceph::bufferlist> items;
   std::string locked_key;
   LockRecord blocking_lock;
+  // The scan stopped before the end of the prefix (item, byte or step limit):
+  // keys greater than resume_after have not been examined yet.
   bool truncated = false;
+  std::string resume_after;  // v2: valid when truncated
+  std::string lock_cursor;   // v2: non-empty => lock pre-pass unfinished, no items
 
   void encode(ceph::bufferlist& bl) const {
-    wire::encode_envelope(bl, 1, 1, [&](ceph::bufferlist& b) {
+    wire::encode_envelope(bl, 2, 1, [&](ceph::bufferlist& b) {
       wire::put_u8(b, status);
       wire::put_u32(b, static_cast<uint32_t>(items.size()));
       for (const auto& [k, v] : items) {
@@ -718,10 +760,12 @@ struct ScanReply {
       wire::put_str(b, locked_key);
       blocking_lock.encode(b);
       wire::put_bool(b, truncated);
+      wire::put_str(b, resume_after);
+      wire::put_str(b, lock_cursor);
     });
   }
   bool decode(ceph::bufferlist::const_iterator& it) {
-    return wire::decode_envelope(it, 1, [&](uint8_t, ceph::bufferlist::const_iterator& b) {
+    return wire::decode_envelope(it, 2, [&](uint8_t v, ceph::bufferlist::const_iterator& b) {
       uint32_t n = 0;
       if (!wire::get_u8(b, status) || !wire::get_u32(b, n) || n > kMaxScanItems) {
         return false;
@@ -733,9 +777,18 @@ struct ScanReply {
         if (!wire::get_str(b, k) || !wire::get_bl(b, v)) return false;
         items.emplace(std::move(k), std::move(v));
       }
-      return wire::get_str(b, locked_key) &&
-             blocking_lock.decode(b) &&
-             wire::get_bool(b, truncated);
+      if (!wire::get_str(b, locked_key) ||
+          !blocking_lock.decode(b) ||
+          !wire::get_bool(b, truncated)) {
+        return false;
+      }
+      if (v < 2) {
+        resume_after.clear();
+        lock_cursor.clear();
+        return true;
+      }
+      return wire::get_str(b, resume_after) &&
+             wire::get_str(b, lock_cursor, kMaxLockCursorLen);
     });
   }
 };
@@ -779,39 +832,32 @@ struct CheckTxnStatusReply {
   uint64_t commit_ts = 0;
   uint64_t lock_ttl_ms = 0;
   uint64_t min_commit_ts = 0;
-  bool has_lock = false;
-  LockRecord lock;
+  // STATUS_LOCKED on a live Async Commit lock: the caller recovers the
+  // transaction from its secondaries, which it reads with get_lock.
+  bool async_lock = false;
 
-  // When CheckTxnStatus mutates OMAP (rollback tombstone or 2PC min_commit_ts
-  // bump), has_lock is false so the reply is 32 bytes (<= 64-byte default
-  // osd_max_write_op_reply_len). When has_lock is true (unmutated Async Commit
-  // lock), the op transaction is empty so PrimaryLogPG does not cap outdata.
+  // Always 32 bytes. check_txn_status is a write-class method, and the OSD
+  // keeps the reply of a write-class op in the PG log entry it records for the
+  // request -- also when the op changed nothing, where
+  // osd_max_write_op_reply_len is not enforced. The reply must therefore never
+  // carry the lock itself: an Async Commit primary lists up to
+  // kMaxSecondariesPerTxn secondaries.
   void encode(ceph::bufferlist& bl) const {
     wire::encode_envelope(bl, 1, 1, [&](ceph::bufferlist& b) {
       wire::put_u8(b, status);
       wire::put_u64(b, commit_ts);
       wire::put_u64(b, lock_ttl_ms);
       wire::put_u64(b, min_commit_ts);
-      wire::put_bool(b, has_lock);
-      if (has_lock) {
-        lock.encode(b);
-      }
+      wire::put_bool(b, async_lock);
     });
   }
   bool decode(ceph::bufferlist::const_iterator& it) {
     return wire::decode_envelope(it, 1, [&](uint8_t, ceph::bufferlist::const_iterator& b) {
-      if (!wire::get_u8(b, status) ||
-          !wire::get_u64(b, commit_ts) ||
-          !wire::get_u64(b, lock_ttl_ms) ||
-          !wire::get_u64(b, min_commit_ts) ||
-          !wire::get_bool(b, has_lock)) {
-        return false;
-      }
-      if (has_lock) {
-        return lock.decode(b);
-      }
-      lock = LockRecord{};
-      return true;
+      return wire::get_u8(b, status) &&
+             wire::get_u64(b, commit_ts) &&
+             wire::get_u64(b, lock_ttl_ms) &&
+             wire::get_u64(b, min_commit_ts) &&
+             wire::get_bool(b, async_lock);
     });
   }
 };
@@ -933,6 +979,105 @@ struct GcReply {
   }
 };
 
+// ---- RPC 11: get_lock (read-only) ----
+// Returns the lock transaction `start_ts` holds on `key`, including the
+// secondaries of an Async Commit primary but never the uncommitted value.
+struct GetLockOp {
+  std::string key;
+  uint64_t start_ts = 0;
+
+  void encode(ceph::bufferlist& bl) const {
+    wire::encode_envelope(bl, 1, 1, [&](ceph::bufferlist& b) {
+      wire::put_str(b, key);
+      wire::put_u64(b, start_ts);
+    });
+  }
+  bool decode(ceph::bufferlist::const_iterator& it) {
+    return wire::decode_envelope(it, 1, [&](uint8_t, ceph::bufferlist::const_iterator& b) {
+      return wire::get_str(b, key) && wire::get_u64(b, start_ts);
+    });
+  }
+};
+
+struct GetLockReply {
+  uint8_t status = STATUS_NOT_FOUND; // STATUS_FOUND or STATUS_NOT_FOUND
+  LockRecord lock;
+
+  void encode(ceph::bufferlist& bl) const {
+    wire::encode_envelope(bl, 1, 1, [&](ceph::bufferlist& b) {
+      wire::put_u8(b, status);
+      lock.encode(b);
+    });
+  }
+  bool decode(ceph::bufferlist::const_iterator& it) {
+    return wire::decode_envelope(it, 1, [&](uint8_t, ceph::bufferlist::const_iterator& b) {
+      return wire::get_u8(b, status) && lock.decode(b);
+    });
+  }
+};
+
+// ---- RPC 12: scan_locks (read-only) ----
+// Lists the locks of this object whose start_ts <= max_start_ts, of every lock
+// type, so that they can be resolved before MVCC GC runs at that safe point.
+// Like a snapshot read at max_start_ts it raises the Concurrency Manager's
+// max_ts, so no Async Commit or 1PC transaction can commit at or below it
+// afterwards.
+struct ScanLocksOp {
+  uint64_t max_start_ts = 0;
+  std::string cursor;       // opaque, from ScanLocksReply::cursor
+  uint32_t max_items = 256;
+
+  void encode(ceph::bufferlist& bl) const {
+    wire::encode_envelope(bl, 1, 1, [&](ceph::bufferlist& b) {
+      wire::put_u64(b, max_start_ts);
+      wire::put_str(b, cursor);
+      wire::put_u32(b, max_items);
+    });
+  }
+  bool decode(ceph::bufferlist::const_iterator& it) {
+    return wire::decode_envelope(it, 1, [&](uint8_t, ceph::bufferlist::const_iterator& b) {
+      return wire::get_u64(b, max_start_ts) &&
+             wire::get_str(b, cursor, kMaxLockCursorLen) &&
+             wire::get_u32(b, max_items);
+    });
+  }
+};
+
+struct ScanLocksReply {
+  // (key, lock without its value and secondaries)
+  std::vector<std::pair<std::string, LockRecord>> locks;
+  bool truncated = false;   // more lock entries follow `cursor`
+  std::string cursor;
+
+  void encode(ceph::bufferlist& bl) const {
+    wire::encode_envelope(bl, 1, 1, [&](ceph::bufferlist& b) {
+      wire::put_u32(b, static_cast<uint32_t>(locks.size()));
+      for (const auto& [k, lk] : locks) {
+        wire::put_str(b, k);
+        lk.encode(b);
+      }
+      wire::put_bool(b, truncated);
+      wire::put_str(b, cursor);
+    });
+  }
+  bool decode(ceph::bufferlist::const_iterator& it) {
+    return wire::decode_envelope(it, 1, [&](uint8_t, ceph::bufferlist::const_iterator& b) {
+      uint32_t n = 0;
+      if (!wire::get_u32(b, n) || n > kMaxScanItems) return false;
+      locks.clear();
+      locks.reserve(n);
+      for (uint32_t i = 0; i < n; ++i) {
+        std::string k;
+        LockRecord lk;
+        if (!wire::get_str(b, k) || !lk.decode(b)) return false;
+        locks.emplace_back(std::move(k), std::move(lk));
+      }
+      return wire::get_bool(b, truncated) &&
+             wire::get_str(b, cursor, kMaxLockCursorLen);
+    });
+  }
+};
+
 struct ClassId {
   static constexpr auto name = "percolator";
 };
@@ -948,6 +1093,8 @@ constexpr auto check_txn_status      = ClsMethod<RdWrTag, ClassId>("check_txn_st
 constexpr auto check_secondary_locks = ClsMethod<RdWrTag, ClassId>("check_secondary_locks");
 constexpr auto resolve_lock          = ClsMethod<RdWrTag, ClassId>("resolve_lock");
 constexpr auto gc                    = ClsMethod<RdWrTag, ClassId>("gc");
+constexpr auto get_lock              = ClsMethod<RdTag,   ClassId>("get_lock");
+constexpr auto scan_locks            = ClsMethod<RdTag,   ClassId>("scan_locks");
 } // namespace method
 
 } // namespace cls::percolator

@@ -127,11 +127,19 @@ class CEPH_RADOS_PERCOLATOR_API Txn {
           bool& out_found,
           uint64_t* out_commit_ts = nullptr);
 
+  // Snapshot Isolation prefix scan of one object, merged with this
+  // transaction's own buffered writes. Returns the first `max_items` keys
+  // greater than `start_after` in key order. `*out_more` tells whether further
+  // keys with the prefix exist beyond the last one returned; to continue, call
+  // again with `start_after` set to that key. A scan is never cut short
+  // silently: without `out_more`, ask for more than you expect and compare.
   int scan(const std::string& pool,
            const std::string& oid,
            const std::string& prefix,
            std::map<std::string, ceph::bufferlist>& out_items,
-           uint32_t max_items = 1000);
+           uint32_t max_items = 1000,
+           const std::string& start_after = std::string(),
+           bool* out_more = nullptr);
 
   int put(const std::string& pool,
           const std::string& oid,
@@ -201,14 +209,38 @@ class CEPH_RADOS_PERCOLATOR_API Client {
                    uint64_t* out_commit_ts = nullptr);
 
   // One-shot linearizable Snapshot Isolation prefix scan using shared alloc_read_ts().
+  // Returns the first `max_items` keys; `*out_more` tells whether more exist. To
+  // page through a larger result at one snapshot, use begin_read_only() and
+  // Txn::scan() with `start_after`.
   int snapshot_scan(const std::string& pool,
                     const std::string& oid,
                     const std::string& prefix,
                     std::map<std::string, ceph::bufferlist>& out_items,
                     uint32_t max_items = 1000,
-                    uint64_t* out_read_ts = nullptr);
+                    uint64_t* out_read_ts = nullptr,
+                    bool* out_more = nullptr);
+
+  // Resolve (commit or roll back, as their transaction's primary decides)
+  // every lock on `oid` whose start_ts <= `safe_point`.
+  //
+  // This is the mandatory first phase of garbage collection: before gc() runs
+  // at `safe_point` on ANY object, resolve_locks() must have succeeded at that
+  // safe point on EVERY object transactions may have written. gc() removes the
+  // commit records that say what became of a transaction; a lock left behind
+  // on another object by a transaction whose record is gone can no longer be
+  // resolved, and reads and writes of that key then fail with
+  // -ENOTRECOVERABLE.
+  //
+  // Returns -ETIMEDOUT while transactions with start_ts <= `safe_point` are
+  // still running (the safe point is too recent); gc() must not be run then.
+  int resolve_locks(const std::string& pool,
+                    const std::string& oid,
+                    uint64_t safe_point,
+                    uint64_t* out_resolved = nullptr);
 
   // Garbage-collect obsolete MVCC write/data versions at or below `safe_point`.
+  // `safe_point` must be older than the start_ts of every transaction that is
+  // still running, and resolve_locks() must have been run first (see there).
   int gc(const std::string& pool,
          const std::string& oid,
          const std::string& key,

@@ -104,6 +104,25 @@ CEPH_RADOS_PERCOLATOR_API int rados_percolator_snapshot_get(
     int *out_found,
     uint64_t *out_read_ts);
 
+/*
+ * Resolve every lock on `oid` whose start_ts <= safe_point. This must succeed
+ * on EVERY object transactions may have written before rados_percolator_gc()
+ * is run at that safe point on any object; see Client::resolve_locks() in
+ * librados_percolator.hpp. Returns -ETIMEDOUT while transactions at or below
+ * the safe point are still running. out_resolved may be NULL.
+ */
+CEPH_RADOS_PERCOLATOR_API int rados_percolator_resolve_locks(
+    rados_percolator_client_t client,
+    const char *pool,
+    const char *oid,
+    uint64_t safe_point,
+    uint64_t *out_resolved);
+
+/*
+ * Collect the versions of `key` at or below safe_point. safe_point must be
+ * older than every running transaction, and rados_percolator_resolve_locks()
+ * must have been run first.
+ */
 CEPH_RADOS_PERCOLATOR_API int rados_percolator_gc(
     rados_percolator_client_t client,
     const char *pool,

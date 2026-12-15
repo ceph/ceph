@@ -193,6 +193,23 @@ int rados_percolator_snapshot_get(
   }
 }
 
+int rados_percolator_resolve_locks(
+    rados_percolator_client_t client,
+    const char* pool,
+    const char* oid,
+    uint64_t safe_point,
+    uint64_t* out_resolved) {
+  if (!client || !pool || !oid || safe_point == 0) return -EINVAL;
+  try {
+    auto* h = static_cast<CClientHandle*>(client);
+    return h->client->resolve_locks(pool, oid, safe_point, out_resolved);
+  } catch (const std::bad_alloc&) {
+    return -ENOMEM;
+  } catch (...) {
+    return -EIO;
+  }
+}
+
 int rados_percolator_gc(
     rados_percolator_client_t client,
     const char* pool,

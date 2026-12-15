@@ -1,0 +1,17 @@
+# Protocol-level tests of cls_percolator / librados-percolator on a replicated
+# and a 2+1 EC pool.  They assert which commit path (1PC, Async Commit, 2PC
+# fallback) each step takes, so they need stable PG intervals and must not run
+# under thrashosds; the thrash suites run the bank workload instead.  The
+# balance_reads facet of this suite also covers snapshot reads under
+# rados_replica_read_policy=balance.
+overrides:
+  ceph:
+    log-ignorelist:
+    - \(POOL_APP_NOT_ENABLED\)
+    - \(PG_AVAILABILITY\)
+    - \(PG_DEGRADED\)
+tasks:
+- workunit:
+    clients:
+      client.0:
+        - percolator/test_rados_percolator.sh

@@ -42,18 +42,36 @@ EC pools with ``allow_ec_overwrites=true`` and ``allow_ec_optimizations=true``):
 
 .. code-block:: text
 
-   K:<key>                                 -> 1-byte marker ("1") (directory index for prefix scan & GC)
+   K:<key>                                 -> directory entry for prefix scan & GC; its value names the key's
+                                              newest data version (commit_ts of the latest PUT / DELETE, 0 = none)
    L:<8-hex-keylen>:<key>                  -> LockRecord (active transaction lock + optional short value <= 256 B)
    W:<8-hex-keylen>:<key>:<16-hex-~cts>    -> WriteRecord (PUT / DELETE / ROLLBACK / LOCK + start_ts + overlapped_rollback)
    D:<8-hex-keylen>:<key>:<16-hex-~sts>    -> raw value bytes (only when value.length() > 256 bytes)
+   G:safe_point                            -> highest safe point at which GC has removed records from this object
 
 Key design properties:
 
-* **O(1) Newest-First Seek:**
+* **Newest-First Seek:**
   ``~ts`` (bitwise complement formatted as 16 lowercase hex digits) orders
-  timestamps descending in RocksDB / OMAP lexicographic order. Point reads
-  (``get``) seek directly to ``W:<len>:<key>:<~read_ts>`` in a single OMAP
-  prefix lookup regardless of how many thousands of historical versions exist.
+  timestamps descending in RocksDB / OMAP lexicographic order, so a seek to
+  ``W:<len>:<key>:<~read_ts>`` lands on the newest record at or below
+  ``read_ts`` however many versions exist.
+* **Reads Do Not Walk Rollback Records:**
+  The record a seek lands on need not be a version: every rolled-back
+  transaction and every ``LOCK_ONLY`` commit leaves a ``W:`` record that
+  carries no data, and a key that is contended or that keeps being locked can
+  collect any number of them above its newest value. The ``K:`` entry therefore
+  records the ``commit_ts`` of the key's newest ``PUT`` or ``DELETE``. Data
+  versions of a key are committed in increasing ``commit_ts`` order (its lock,
+  or the 1PC write-conflict check, serializes them), so the entry is simply
+  overwritten by each of them; rollback and lock records only create it, with
+  ``0``, when the key has none. ``get``, ``scan`` and the prewrite existence
+  assertions read at or above the newest data version in the common case and
+  fetch that version directly. Only a read *below* the newest data version (an
+  old snapshot) walks records downwards, and gives up with ``-E2BIG`` after
+  65,536 of them. A ``K:`` value written before this scheme (the single byte
+  ``"1"``) means "unknown" and selects the walk; the next data commit of the
+  key replaces it.
 * **Prefix-Collision Freedom:**
   Encoding ``<8-hex-keylen>:`` before ``<key>`` guarantees that keys containing
   colons or prefixes of other keys can never alias each other's lock, write, or
@@ -99,8 +117,24 @@ peering (including A -> B -> A primary flaps) via three invariants:
    ``entry.synced_interval != cur_interval`` detects the peering immediately
    and forces ``prewrite`` to fall back to classic 2PC until the client runs
    ``sync_max_ts`` with a fresh TSO timestamp. Evicting an entry under LRU
-   pressure safely drops its synced bit and falls back to 2PC with zero safety
-   loss.
+   pressure drops its synced bit, so the object falls back to 2PC until it is
+   synced again. The entry's ``max_ts`` must survive the eviction, though:
+   ``sync_max_ts`` only raises ``max_ts`` to the timestamp its client
+   allocated *before* sending it, and a snapshot read with a later ``read_ts``
+   may have been served, and its entry evicted, in the meantime. Each stripe
+   therefore keeps the highest ``max_ts`` it has evicted
+   (``CmStripe::evicted_max_ts``), and every entry created in that stripe
+   starts from it. The floor is deliberately coarse: after an eviction, a
+   read at an unusually high timestamp can hold the objects of its stripe
+   (1/64 of the OSD's) on 2PC, by making ``calc_min_ts`` exceed
+   ``max_commit_ts``, until the timeline has passed that timestamp.
+
+   All of this presumes that snapshot reads run on the PG primary, where
+   prewrites run. ``PercolatorClient`` sends ``get``, ``scan``, ``get_lock`` and
+   ``scan_locks`` with ``OPERATION_ORDER_READS_WRITES``: the Objecter never
+   redirects such an op to a replica, whereas a plain read follows the
+   application's ``rados_replica_read_policy`` (balance / localize) and would
+   raise ``max_ts`` on an OSD that no prewrite consults.
 3. **Bounded ``max_commit_ts`` via ``alloc_ts_batch``:**
    Before sending 1PC or Async Commit prewrites, ``PercolatorClient`` reserves
    a contiguous window ``[base, base + N - 1]`` (default ``N = 16``) via a
@@ -150,6 +184,43 @@ Recovery Safety Mechanisms
   are gone), then deletes both the tombstone and the ``K:<key>`` directory
   entry. Active locks with ``lock.start_ts <= safe_point`` abort GC for that
   key to protect uncommitted writers.
+* **GC Never Turns a Commit into a Rollback:**
+  A lock resolver decides a transaction's fate from its primary key:
+  ``check_txn_status`` and ``check_secondary_locks`` read "no lock and no
+  write record for ``start_ts``" as "never committed", write a rollback
+  record and have the transaction's other locks rolled back. GC removes
+  commit records, so after GC the same picture can also mean "committed, and
+  the record has been collected"; a secondary lock left behind by a
+  coordinator that crashed between committing the primary and its secondaries
+  would then be rolled back, undoing half of a committed transaction. Two
+  things prevent that:
+
+  * *Order.* Before collecting at ``safe_point``, resolve every lock with
+    ``start_ts <= safe_point`` on every object that takes part in
+    transactions (``Client::resolve_locks()``: the read-only ``scan_locks``
+    method lists them, and each goes through the normal resolution path while
+    the primary's record still exists). This is TiKV's GC procedure.
+  * *Mark.* ``gc`` stores the highest safe point it has collected at in
+    ``G:safe_point``. "No lock and no record" proves a rollback only for
+    ``start_ts > G:safe_point``, because GC at safe point ``S`` removes only
+    records with ``commit_ts <= S`` and every commit has
+    ``commit_ts > start_ts``. At or below the mark both methods answer
+    ``STATUS_TXN_PRUNED`` and write nothing; the client reports
+    ``-ENOTRECOVERABLE`` and leaves the lock in place. That only happens when
+    the order above was not followed (or a transaction older than the safe
+    point was still running); an operator who knows the transaction's outcome
+    can apply it with ``resolve_lock``.
+* **Lock Age Is Bounded by the OSD's Own Clock:**
+  ``check_txn_status`` compares a lock's TTL with the time since the lock was
+  written. The caller's ``current_ts`` gives one estimate
+  (``(current_ts >> 18) - (lock.start_ts >> 18)``), but the TSO timeline is not
+  a clock: a failover moves it up to ``window_ms`` ahead of wall-clock time,
+  and it then advances by one tick per allocation until the wall clock has
+  caught up. The OSD therefore also measures the lock's age on its own clock
+  and uses ``clamp(tso_elapsed, wall_elapsed - 1 s, wall_elapsed)``: a dead
+  transaction's lock is released at most one second
+  (``kLockTtlClockSkewMs``) after its TTL, and a jump of the timeline cannot
+  expire a live transaction's lock early.
 
 Wire Protocol & Stock 64-Byte Returnvec Compatibility
 =====================================================
@@ -166,8 +237,14 @@ OSD configuration override:
   ``LockRecord``) leave ``ctx->op_t`` empty, so ``PrimaryLogPG`` does not cap
   their reply length.
 * Every mutating reply omits optional conflict/lock payloads
-  (``has_blocking_lock = false``, ``has_lock = false``), keeping all mutating
-  reply sizes strictly ``<= 37`` bytes:
+  (``has_blocking_lock = false``), keeping all mutating reply sizes strictly
+  ``<= 37`` bytes. ``check_txn_status`` is a write-class method even when it
+  changes nothing, and a write-class op that returns data is recorded in the
+  PG log together with its reply, so its reply never carries the lock: an
+  Async Commit lock is announced by the one-byte ``async_lock`` flag, and the
+  resolver then fetches the lock's secondary list with the read-only
+  ``get_lock`` method. (Returned inline, the lock would put a copy of up to
+  4,096 secondary keys into the PG log with every status check.)
 
   * ``PrewriteReply`` (``STATUS_OK``): 37 bytes
   * ``CheckTxnStatusReply`` (rollback or 2PC bump): 32 bytes
@@ -175,6 +252,16 @@ OSD configuration override:
   * ``CheckSecondaryLocksReply``: 23 bytes
   * ``CommitReply`` (``STATUS_OK``): 19 bytes
   * ``RollbackReply`` / ``ResolveLockReply`` / ``GcReply``: 15 bytes
+* ``scan`` is resumable instead of all-or-nothing. One call returns at most
+  4,096 keys and 16 MiB and examines at most 4,096 OMAP entries in each of its
+  two passes (the check of the range for blocking locks, then the items);
+  when it stops early it sets ``truncated`` and returns a cursor
+  (``lock_cursor`` while the first pass is unfinished, ``resume_after`` once
+  it is returning items). ``Txn::scan`` and ``Client::snapshot_scan`` follow the
+  cursors, so a prefix with more live keys than one reply can hold, or with a
+  long run of deleted keys, is still listed completely, and the caller's
+  ``max_items`` limit is reported through ``out_more`` rather than by silently
+  cutting the listing short.
 * ``LockRecord::for_conflict_reply()`` strips both ``short_value`` and
   ``secondaries`` from ``get``/``scan``/``prewrite`` conflict replies so
   uncommitted payloads are never leaked and conflict replies never amplify
@@ -223,8 +310,11 @@ Live Integration & Teuthology Suites
 ------------------------------------
 
 * ``ceph_test_rados_percolator`` (``src/percolator/test_rados_percolator.cc``):
-  11-test live protocol, crash recovery, overlapped rollback, deep-history GC,
-  C ABI, wire-hardening, and adversarial regression suite.
+  17-test live protocol, crash recovery, overlapped rollback, deep-history GC,
+  C ABI, wire-hardening, and adversarial regression suite, including paged
+  scans, lock resolution before GC, lock TTLs under a stalled or jumping
+  timeline, the size of status replies, reads above 65,536 rollback records,
+  and Concurrency Manager eviction.
 * ``ceph_test_rados_percolator_bank`` (``src/percolator/test_rados_percolator_bank.cc``):
   256-account multi-PG bank workload mixing 1PC, Async Commit, and 2PC writers
   with ``alloc_read_ts()`` snapshot sum readers, JSONL operation logging, and

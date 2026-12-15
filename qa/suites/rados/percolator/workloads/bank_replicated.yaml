@@ -2,5 +2,6 @@ tasks:
 - workunit:
     clients:
       client.0:
-        - percolator/test_rados_percolator.sh
+        # The path-asserting protocol test (test_rados_percolator.sh) is not
+        # thrash-safe and runs in rados/basic/tasks/percolator_protocol.yaml.
         - percolator/test_rados_percolator_bank.sh --pool-type replicated --accounts 256 --writers 8 --readers 4 --duration 300

@@ -13,6 +13,7 @@
 // Live End-to-End Protocol & C++/C ABI Test Suite for cls_percolator + librados-percolator
 // using MON-coordinated librados-tso (ceph-tso) and live Ceph OSDs.
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -20,6 +21,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <errno.h>
+#include <functional>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -91,6 +93,51 @@ int raw_cls_write(librados::IoCtx& ioctx, const std::string& oid,
   if (rval < 0) return rval;
   if (!wire_cls::wire::decode_full(out, rep)) return -EIO;
   return 0;
+}
+
+// Read-only class call, sent to the primary like the client library does.
+template <typename Method, typename Req, typename Rep>
+int raw_cls_read(librados::IoCtx& ioctx, const std::string& oid,
+                 const Method& m, const Req& req, Rep& rep) {
+  ceph::bufferlist in, out;
+  req.encode(in);
+  librados::ObjectReadOperation rop;
+  int rval = 0;
+  rop.exec(m, in, &out, &rval);
+  ceph::bufferlist dummy;
+  int r = ioctx.operate(oid, &rop, &dummy, librados::OPERATION_ORDER_READS_WRITES);
+  if (r < 0) return r;
+  if (rval < 0) return rval;
+  if (!wire_cls::wire::decode_full(out, rep)) return -EIO;
+  return 0;
+}
+
+// The 2PC lock of transaction `start_ts` on `oid`/"k" (primary: `prim`/"k"), as
+// a coordinator that dies afterwards leaves it behind.
+int raw_lock_k(librados::IoCtx& ioctx, const std::string& pool, const std::string& oid,
+               const std::string& prim, uint64_t start_ts, uint64_t ttl_ms,
+               const std::string& value) {
+  wire_cls::PrewriteOp p;
+  wire_cls::PrewriteMutation m;
+  m.key = "k";
+  m.lock_type = wire_cls::LOCK_PUT;
+  m.value.append(value);
+  p.mutations = {m};
+  p.primary = wire_cls::KeyRef{pool, prim, "k"};
+  p.start_ts = start_ts;
+  p.ttl_ms = ttl_ms;
+  wire_cls::PrewriteReply r;
+  int rc = raw_cls_write(ioctx, oid, wire_cls::method::prewrite, p, r);
+  if (rc < 0) return rc;
+  return (r.status == wire_cls::STATUS_OK) ? 0 : -EIO;
+}
+
+int raw_rollback_k(librados::IoCtx& ioctx, const std::string& oid, uint64_t start_ts) {
+  wire_cls::RollbackOp rb;
+  rb.keys = {"k"};
+  rb.start_ts = start_ts;
+  wire_cls::RollbackReply r;
+  return raw_cls_write(ioctx, oid, wire_cls::method::rollback, rb, r);
 }
 
 // T1: Multi-object 2PC commit, Snapshot Isolation, and read-only alloc_read_ts()
@@ -684,6 +731,11 @@ int test_c_abi(const Args& args) {
         "c snapshot_get");
   ::rados_percolator_free_buf(out_val);
 
+  uint64_t c_resolved = 99;
+  CHECK(::rados_percolator_resolve_locks(pcli, args.pool.c_str(), "t9.c.o1", rts,
+                                         &c_resolved) == 0 && c_resolved == 0,
+        "c resolve_locks");
+
   // Destroy C Percolator client and verify caller's rados_t handle is STILL LIVE!
   ::rados_percolator_client_destroy(pcli);
   rados_ioctx_t io = nullptr;
@@ -692,7 +744,8 @@ int test_c_abi(const Args& args) {
   ::rados_ioctx_destroy(io);
   ::rados_shutdown(cluster);
 
-  std::cout << "  PASS T9: C ABI (client/txn/snapshot_get/stats/destroy preserves rados_t)\n";
+  std::cout << "  PASS T9: C ABI (client/txn/snapshot_get/resolve_locks/stats/destroy "
+               "preserves rados_t)\n";
   return 0;
 }
 
@@ -1083,6 +1136,602 @@ int test_adversarial_regressions(Client& cli, librados::IoCtx& ioctx, const Args
   return 0;
 }
 
+// T12: A prefix scan is complete: one OSD call returns a bounded page, and the
+// client has to follow up until it has what was asked for.
+int test_scan_pagination(Client& cli, const std::string& pool) {
+  const std::string oid = "t12.scan.obj";
+  constexpr int kKeys = 5000;   // more than one OSD call returns (kMaxScanItems)
+  constexpr int kPerTxn = 500;
+  auto key_of = [](int i) {
+    char b[16];
+    std::snprintf(b, sizeof(b), "p:%05d", i);
+    return std::string(b);
+  };
+  for (int base = 0; base < kKeys; base += kPerTxn) {
+    std::unique_ptr<Txn> t;
+    CHECK(cli.begin(t) == 0, "begin fill");
+    for (int i = base; i < base + kPerTxn; ++i) {
+      CHECK(t->put_str(pool, oid, key_of(i), "v" + std::to_string(i)) == 0, "put fill");
+    }
+    CHECK(t->commit() == 0, "commit fill");
+  }
+
+  std::map<std::string, ceph::bufferlist> items;
+  bool more = true;
+  CHECK(cli.snapshot_scan(pool, oid, "p:", items, kKeys + 1000, nullptr, &more) == 0, "scan all");
+  CHECK(items.size() == static_cast<size_t>(kKeys) && !more,
+        "a scan must return every key: got " << items.size() << " of " << kKeys
+        << ", more=" << more);
+  CHECK(items.begin()->first == key_of(0) && items.rbegin()->first == key_of(kKeys - 1),
+        "scan bounds");
+
+  CHECK(cli.snapshot_scan(pool, oid, "p:", items, 1000, nullptr, &more) == 0, "scan limited");
+  CHECK(items.size() == 1000 && more && items.rbegin()->first == key_of(999),
+        "a limited scan must return the first keys and report that there are more");
+
+  // Paging at one snapshot.
+  {
+    std::unique_ptr<Txn> r;
+    CHECK(cli.begin_read_only(r) == 0, "begin_read_only");
+    std::string after;
+    int seen = 0;
+    bool page_more = true;
+    while (page_more) {
+      std::map<std::string, ceph::bufferlist> page;
+      CHECK(r->scan(pool, oid, "p:", page, 1500, after, &page_more) == 0, "scan page");
+      CHECK(!page.empty(), "empty page after " << after);
+      for (const auto& [k, v] : page) {
+        CHECK(k == key_of(seen) && v.to_str() == "v" + std::to_string(seen),
+              "page content at " << seen << ": " << k);
+        ++seen;
+      }
+      after = page.rbegin()->first;
+    }
+    CHECK(seen == kKeys, "paged scan returned " << seen << " keys");
+  }
+
+  // A long run of deleted keys in front of the live ones: more directory
+  // entries than one OSD call examines (kMaxScanOmapSteps).
+  constexpr int kDeleted = 4200;
+  for (int base = 0; base < kDeleted; base += kPerTxn) {
+    std::unique_ptr<Txn> t;
+    CHECK(cli.begin(t) == 0, "begin del");
+    for (int i = base; i < std::min(base + kPerTxn, kDeleted); ++i) {
+      CHECK(t->del(pool, oid, key_of(i)) == 0, "del");
+    }
+    CHECK(t->commit() == 0, "commit del");
+  }
+  CHECK(cli.snapshot_scan(pool, oid, "p:", items, 100, nullptr, &more) == 0, "scan past deletes");
+  CHECK(items.size() == 100 && more && items.begin()->first == key_of(kDeleted),
+        "scan must skip deleted keys: got " << items.size() << " items");
+  CHECK(cli.snapshot_scan(pool, oid, "p:", items, kKeys, nullptr, &more) == 0, "scan the rest");
+  CHECK(items.size() == static_cast<size_t>(kKeys - kDeleted) && !more,
+        "expected " << (kKeys - kDeleted) << " live keys, got " << items.size());
+
+  // The transaction's own buffered writes are merged page by page.
+  {
+    std::unique_ptr<Txn> t;
+    CHECK(cli.begin(t) == 0, "begin merge");
+    CHECK(t->del(pool, oid, key_of(kDeleted)) == 0, "buffered del");
+    CHECK(t->put_str(pool, oid, "p:zzzzz", "own") == 0, "buffered put");
+    std::map<std::string, ceph::bufferlist> page;
+    bool m = false;
+    CHECK(t->scan(pool, oid, "p:", page, 10, std::string(), &m) == 0, "merge scan, first page");
+    CHECK(page.size() == 10 && m && page.begin()->first == key_of(kDeleted + 1) &&
+          page.count("p:zzzzz") == 0,
+          "first page must hide the buffered delete and not contain a later own write");
+    CHECK(t->scan(pool, oid, "p:", page, kKeys, std::string(), &m) == 0, "merge scan, all");
+    CHECK(page.size() == static_cast<size_t>(kKeys - kDeleted) && !m &&
+          page.count(key_of(kDeleted)) == 0 && page["p:zzzzz"].to_str() == "own",
+          "merged scan content");
+    t->abort();
+  }
+
+  std::cout << "  PASS T12: complete prefix scans (" << kKeys << " keys, " << kDeleted
+            << " deleted keys skipped, paging, own-write merge)\n";
+  return 0;
+}
+
+// Leaves behind what a coordinator leaves when it dies between committing its
+// primary and its secondary: `prim`/k committed, `sec`/k still locked. Then
+// overwrites `prim`/k, so that the version just committed is garbage.
+int make_half_committed_txn(Client& cli, librados::IoCtx& ioctx, const std::string& pool,
+                            const std::string& prim, const std::string& sec,
+                            uint64_t& out_start_ts, uint64_t& out_commit_ts) {
+  {
+    std::unique_ptr<Txn> t;
+    CHECK(cli.begin(t) == 0, "begin seed");
+    CHECK(t->put_str(pool, prim, "k", "p0") == 0 && t->put_str(pool, sec, "k", "s0") == 0,
+          "seed puts");
+    CHECK(t->commit() == 0, "commit seed");
+  }
+  uint64_t sts = 0, cts = 0;
+  CHECK(cli.tso_client()->alloc_ts(sts) == 0, "alloc start_ts");
+  CHECK(raw_lock_k(ioctx, pool, prim, prim, sts, 5, "p1") == 0, "prewrite primary");
+  CHECK(raw_lock_k(ioctx, pool, sec, prim, sts, 5, "s1") == 0, "prewrite secondary");
+  CHECK(cli.tso_client()->alloc_ts(cts) == 0, "alloc commit_ts");
+  wire_cls::CommitOp cop;
+  cop.keys = {"k"};
+  cop.start_ts = sts;
+  cop.commit_ts = cts;
+  wire_cls::CommitReply crep;
+  CHECK(raw_cls_write(ioctx, prim, wire_cls::method::commit, cop, crep) == 0 &&
+        crep.status == wire_cls::STATUS_OK, "commit primary only");
+  {
+    std::unique_ptr<Txn> t;
+    CHECK(cli.begin(t) == 0 && t->put_str(pool, prim, "k", "p2") == 0 && t->commit() == 0,
+          "overwrite primary");
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(20)); // let the lock TTL pass
+  out_start_ts = sts;
+  out_commit_ts = cts;
+  return 0;
+}
+
+// T13: GC and unresolved locks. GC removes the commit records lock resolution
+// depends on, so the locks at or below the safe point have to be resolved first.
+int test_gc_lock_resolution(librados::Rados& rados, Client& cli, librados::IoCtx& ioctx,
+                            const Args& args) {
+  const std::string& pool = args.pool;
+
+  // A) GC without lock resolution: the primary's commit record is gone while
+  //    the secondary is still locked. That lock must not be rolled back -- it
+  //    belongs to a committed transaction -- and the condition is reported.
+  {
+    const std::string prim = "t13.gc.a.prim", sec = "t13.gc.a.sec";
+    uint64_t sts = 0, cts = 0;
+    if (make_half_committed_txn(cli, ioctx, pool, prim, sec, sts, cts)) return 1;
+    uint64_t safe_point = 0;
+    CHECK(cli.tso_client()->alloc_ts(safe_point) == 0, "alloc safe point");
+    GcStats st;
+    CHECK(cli.gc_all(pool, prim, "k", safe_point, &st) == 0 && st.removed_writes >= 1,
+          "gc primary");
+
+    ceph::bufferlist v;
+    bool found = false;
+    int r = cli.snapshot_get(pool, sec, "k", v, found);
+    CHECK(r == -ENOTRECOVERABLE,
+          "reading a key whose lock cannot be resolved any more must fail with "
+          "-ENOTRECOVERABLE, got " << r << (found ? " and value " + v.to_str() : ""));
+    wire_cls::GetLockOp gl;
+    gl.key = "k";
+    gl.start_ts = sts;
+    wire_cls::GetLockReply glr;
+    CHECK(raw_cls_read(ioctx, sec, wire_cls::method::get_lock, gl, glr) == 0 &&
+          glr.status == wire_cls::STATUS_FOUND,
+          "the lock of a committed transaction must not be rolled back");
+    CHECK(cli.resolve_locks(pool, sec, safe_point) == -ENOTRECOVERABLE,
+          "resolve_locks after the fact must report the same");
+
+    // Whoever knows the outcome can still apply it.
+    wire_cls::ResolveLockOp rl;
+    rl.key = "k";
+    rl.start_ts = sts;
+    rl.commit_ts = cts;
+    wire_cls::ResolveLockReply rlr;
+    CHECK(raw_cls_write(ioctx, sec, wire_cls::method::resolve_lock, rl, rlr) == 0 &&
+          rlr.status == wire_cls::STATUS_OK, "manual resolve_lock");
+    CHECK(cli.snapshot_get(pool, sec, "k", v, found) == 0 && found && v.to_str() == "s1",
+          "value after manual resolve");
+  }
+
+  // B) The required order: resolve the locks at the safe point on every
+  //    object, then collect.
+  {
+    const std::string prim = "t13.gc.b.prim", sec = "t13.gc.b.sec";
+    uint64_t sts = 0, cts = 0;
+    if (make_half_committed_txn(cli, ioctx, pool, prim, sec, sts, cts)) return 1;
+    uint64_t safe_point = 0;
+    CHECK(cli.tso_client()->alloc_ts(safe_point) == 0, "alloc safe point");
+    uint64_t resolved = 0, none = 99;
+    CHECK(cli.resolve_locks(pool, sec, safe_point, &resolved) == 0 && resolved == 1,
+          "resolve_locks on the secondary's object, resolved=" << resolved);
+    CHECK(cli.resolve_locks(pool, prim, safe_point, &none) == 0 && none == 0,
+          "resolve_locks on the primary's object");
+    none = 99;
+    CHECK(cli.resolve_locks(pool, "t13.gc.b.missing", safe_point, &none) == 0 && none == 0,
+          "resolve_locks on a missing object");
+    GcStats st;
+    CHECK(cli.gc_all(pool, prim, "k", safe_point, &st) == 0 && st.removed_writes >= 1,
+          "gc primary");
+    CHECK(cli.gc_all(pool, sec, "k", safe_point, &st) == 0, "gc secondary");
+    ceph::bufferlist v;
+    bool found = false;
+    CHECK(cli.snapshot_get(pool, sec, "k", v, found) == 0 && found && v.to_str() == "s1",
+          "the secondary must keep the value its transaction committed");
+    CHECK(cli.snapshot_get(pool, prim, "k", v, found) == 0 && found && v.to_str() == "p2",
+          "primary value");
+  }
+
+  // C) A transaction at or below the safe point that is still running: its
+  //    lock cannot be resolved, GC has to wait, and the transaction is pushed
+  //    to commit above the safe point.
+  {
+    const std::string oid = "t13.gc.c.live";
+    uint64_t sts = 0, safe_point = 0;
+    CHECK(cli.tso_client()->alloc_ts(sts) == 0, "alloc start_ts");
+    CHECK(raw_lock_k(ioctx, pool, oid, oid, sts, 60000, "live") == 0, "live lock");
+    CHECK(cli.tso_client()->alloc_ts(safe_point) == 0, "alloc safe point");
+    ClientConfig impatient;
+    impatient.tso_domain = args.tso_domain;
+    impatient.max_lock_resolve_attempts = 3;
+    Client cli2(&rados, impatient);
+    CHECK(cli2.resolve_locks(pool, oid, safe_point) == -ETIMEDOUT,
+          "resolve_locks must not finish while a transaction below the safe point is live");
+    wire_cls::GetLockOp gl;
+    gl.key = "k";
+    gl.start_ts = sts;
+    wire_cls::GetLockReply glr;
+    CHECK(raw_cls_read(ioctx, oid, wire_cls::method::get_lock, gl, glr) == 0 &&
+          glr.status == wire_cls::STATUS_FOUND && glr.lock.min_commit_ts > safe_point,
+          "the live transaction must be pushed above the safe point");
+    CHECK(raw_rollback_k(ioctx, oid, sts) == 0, "cleanup live lock");
+  }
+
+  std::cout << "  PASS T13: GC lock resolution (unresolvable lock reported, not rolled back; "
+               "resolve_locks then gc keeps a half-committed transaction whole)\n";
+  return 0;
+}
+
+// T14: The lifetime of a lock is bounded in wall-clock time. TSO time may stand
+// still (it does while the timeline is ahead of the clock, e.g. after TSO
+// leader changes) or be far ahead; neither may keep a dead lock alive
+// indefinitely nor expire a live one.
+int test_lock_ttl_clocks(Client& cli, librados::IoCtx& ioctx, const std::string& pool) {
+  auto status = [&](const std::string& oid, uint64_t sts, uint64_t current_ts,
+                    wire_cls::CheckTxnStatusReply& rep) {
+    wire_cls::CheckTxnStatusOp op;
+    op.key = "k";
+    op.start_ts = sts;
+    op.current_ts = current_ts;
+    op.force_rollback_if_expired = true;
+    op.rollback_if_not_exist = false;
+    return raw_cls_write(ioctx, oid, wire_cls::method::check_txn_status, op, rep);
+  };
+
+  // A) TSO time does not advance at all.
+  {
+    const std::string oid = "t14.ttl.stalled";
+    constexpr uint64_t kTtlMs = 300;
+    uint64_t sts = 0;
+    CHECK(cli.tso_client()->alloc_ts(sts) == 0, "alloc start_ts");
+    CHECK(raw_lock_k(ioctx, pool, oid, oid, sts, kTtlMs, "x") == 0, "lock");
+    wire_cls::CheckTxnStatusReply rep;
+    CHECK(status(oid, sts, sts, rep) == 0 && rep.status == wire_cls::STATUS_LOCKED &&
+          rep.lock_ttl_ms > 0, "a fresh lock is live");
+    std::this_thread::sleep_for(
+        std::chrono::milliseconds(kTtlMs + wire_cls::kLockTtlClockSkewMs + 400));
+    CHECK(status(oid, sts, sts, rep) == 0, "check_txn_status");
+    CHECK(rep.status == wire_cls::STATUS_ROLLED_BACK,
+          "a lock must expire by the wall clock although TSO time stands still, status="
+          << static_cast<int>(rep.status) << " ttl_left=" << rep.lock_ttl_ms);
+  }
+
+  // B) TSO time is two minutes ahead of a lock that was just written.
+  {
+    const std::string oid = "t14.ttl.jump";
+    constexpr uint64_t kTtlMs = 30000;
+    uint64_t sts = 0;
+    CHECK(cli.tso_client()->alloc_ts(sts) == 0, "alloc start_ts");
+    CHECK(raw_lock_k(ioctx, pool, oid, oid, sts, kTtlMs, "x") == 0, "lock");
+    const uint64_t jumped = sts + (static_cast<uint64_t>(120000) << 18);
+    wire_cls::CheckTxnStatusReply rep;
+    CHECK(status(oid, sts, jumped, rep) == 0, "check_txn_status");
+    CHECK(rep.status == wire_cls::STATUS_LOCKED && rep.lock_ttl_ms > kTtlMs / 2,
+          "a TSO jump must not expire a live lock, status=" << static_cast<int>(rep.status)
+          << " ttl_left=" << rep.lock_ttl_ms);
+    CHECK(raw_rollback_k(ioctx, oid, sts) == 0, "cleanup");
+  }
+
+  std::cout << "  PASS T14: lock TTL is bounded by the wall clock (stalled and jumping TSO time)\n";
+  return 0;
+}
+
+// T15: check_txn_status is a write-class call, so its reply is stored in the PG
+// log. It must stay small however many secondaries an Async Commit lock lists;
+// those are read with get_lock.
+int test_async_status_reply_size(Client& cli, librados::IoCtx& ioctx, const std::string& pool) {
+  const std::string oid = "t15.async.prim";
+  constexpr size_t kSecondaries = 1000;
+  {
+    std::unique_ptr<Txn> t;
+    CHECK(cli.begin(t) == 0 && t->put_str(pool, oid, "k", "seed") == 0 && t->commit() == 0,
+          "seed");
+  }
+  uint64_t sts = 0, max_ts = 0;
+  uint32_t cnt = 0;
+  CHECK(cli.tso_client()->alloc_ts(sts) == 0, "alloc start_ts");
+  CHECK(cli.tso_client()->alloc_ts_batch(16, max_ts, cnt) == 0, "alloc max_commit_ts");
+  max_ts += cnt - 1;
+
+  wire_cls::PrewriteOp p;
+  wire_cls::PrewriteMutation m;
+  m.key = "k";
+  m.lock_type = wire_cls::LOCK_PUT;
+  m.value.append("never_committed");
+  p.mutations = {m};
+  p.primary = wire_cls::KeyRef{pool, oid, "k"};
+  for (size_t i = 0; i < kSecondaries; ++i) {
+    p.secondaries.push_back(wire_cls::KeyRef{pool, "t15.async.sec", "k" + std::to_string(i)});
+  }
+  p.start_ts = sts;
+  p.ttl_ms = 5;
+  p.use_async_commit = true;
+  p.min_commit_ts = sts + 1;
+  p.max_commit_ts = max_ts;
+  wire_cls::PrewriteReply pr;
+  CHECK(raw_cls_write(ioctx, oid, wire_cls::method::prewrite, p, pr) == 0 &&
+        pr.status == wire_cls::STATUS_OK && !pr.fell_back_2pc, "async primary prewrite");
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+
+  uint64_t now_ts = 0;
+  CHECK(cli.tso_client()->alloc_ts(now_ts) == 0, "alloc current_ts");
+  wire_cls::CheckTxnStatusOp op;
+  op.key = "k";
+  op.start_ts = sts;
+  op.caller_start_ts = now_ts;
+  op.current_ts = now_ts;
+  ceph::bufferlist in, out;
+  op.encode(in);
+  librados::ObjectWriteOperation wop;
+  int rval = 0;
+  wop.exec(wire_cls::method::check_txn_status, in, &out, &rval);
+  CHECK(ioctx.operate(oid, &wop, librados::OPERATION_RETURNVEC) == 0 && rval == 0,
+        "check_txn_status");
+  CHECK(out.length() <= 64,
+        "the check_txn_status reply is kept in the PG log and must stay small: "
+        << out.length() << " bytes for " << kSecondaries << " secondaries");
+  wire_cls::CheckTxnStatusReply rep;
+  CHECK(wire_cls::wire::decode_full(out, rep) && rep.status == wire_cls::STATUS_LOCKED &&
+        rep.async_lock && rep.lock_ttl_ms == 0, "expired Async Commit lock reported");
+
+  wire_cls::GetLockOp gl;
+  gl.key = "k";
+  gl.start_ts = sts;
+  wire_cls::GetLockReply glr;
+  CHECK(raw_cls_read(ioctx, oid, wire_cls::method::get_lock, gl, glr) == 0 &&
+        glr.status == wire_cls::STATUS_FOUND && glr.lock.use_async_commit &&
+        glr.lock.secondaries.size() == kSecondaries && !glr.lock.has_short_value,
+        "get_lock must return the secondaries (and no value)");
+  gl.start_ts = sts + 1;
+  CHECK(raw_cls_read(ioctx, oid, wire_cls::method::get_lock, gl, glr) == 0 &&
+        glr.status == wire_cls::STATUS_NOT_FOUND, "get_lock of another transaction");
+
+  // Recovery through the client: no secondary was prewritten, so roll back.
+  ceph::bufferlist v;
+  bool found = false;
+  CHECK(cli.snapshot_get(pool, oid, "k", v, found) == 0 && found && v.to_str() == "seed",
+        "Async Commit recovery via get_lock");
+
+  std::cout << "  PASS T15: check_txn_status reply stays " << out.length()
+            << " bytes with " << kSecondaries << " secondaries; get_lock returns them\n";
+  return 0;
+}
+
+// T16: Reads at or above a key's newest value do not depend on how many
+// ROLLBACK / LOCK records have piled up above it.
+int test_reads_above_long_record_chain(Client& cli, librados::IoCtx& ioctx,
+                                       const std::string& pool) {
+  const std::string oid = "t16.chain.obj";
+  {
+    std::unique_ptr<Txn> t;
+    CHECK(cli.begin(t) == 0 && t->put_str(pool, oid, "k", "v0") == 0 && t->commit() == 0,
+          "seed");
+  }
+  // More rollback records than a walk over the write records skips.
+  const size_t kRecords = wire_cls::kMaxWriteChainScan + 500;
+  std::vector<uint64_t> starts;
+  starts.reserve(kRecords);
+  while (starts.size() < kRecords) {
+    uint64_t base = 0;
+    uint32_t cnt = 0;
+    const uint32_t want = static_cast<uint32_t>(
+        std::min<size_t>(kRecords - starts.size(), rados::tso::kMaxAllocBatch));
+    CHECK(cli.tso_client()->alloc_ts_batch(want, base, cnt) == 0 && cnt > 0, "alloc batch");
+    for (uint32_t i = 0; i < cnt && starts.size() < kRecords; ++i) {
+      starts.push_back(base + i);
+    }
+  }
+  // A class call that reads and writes holds its object until it has committed
+  // on every replica, so one call per OSD op would cost one replicated commit
+  // per record. Pack many calls into each op; each of them writes its own
+  // record, as it would alone (the GC count below checks that).
+  constexpr size_t kCallsPerOp = 256;
+  constexpr size_t kOpsInFlight = 8;
+  struct PendingOp {
+    librados::ObjectWriteOperation wop;
+    librados::AioCompletion* comp = nullptr;
+  };
+  for (size_t off = 0; off < starts.size();) {
+    std::vector<std::unique_ptr<PendingOp>> ops;
+    int failed = 0;
+    for (size_t n = 0; n < kOpsInFlight && off < starts.size(); ++n) {
+      auto o = std::make_unique<PendingOp>();
+      const size_t end = std::min(starts.size(), off + kCallsPerOp);
+      for (; off < end; ++off) {
+        wire_cls::RollbackOp rb;
+        rb.keys = {"k"};
+        rb.start_ts = starts[off];
+        ceph::bufferlist in;
+        rb.encode(in);
+        o->wop.exec(wire_cls::method::rollback, in);
+      }
+      o->comp = librados::Rados::aio_create_completion();
+      if (ioctx.aio_operate(oid, o->comp, &o->wop) < 0) {
+        o->comp->release();
+        o->comp = nullptr;
+        failed++;
+      }
+      ops.push_back(std::move(o));
+    }
+    for (auto& o : ops) {
+      if (!o->comp) continue;
+      o->comp->wait_for_complete();
+      if (o->comp->get_return_value() < 0) failed++;
+      o->comp->release();
+    }
+    CHECK(failed == 0, failed << " batches of rollback records could not be written");
+  }
+
+  ceph::bufferlist v;
+  bool found = false;
+  int r = cli.snapshot_get(pool, oid, "k", v, found);
+  CHECK(r == 0 && found && v.to_str() == "v0",
+        "read above " << kRecords << " rollback records failed: r=" << r);
+  std::map<std::string, ceph::bufferlist> items;
+  bool more = true;
+  r = cli.snapshot_scan(pool, oid, "", items, 10, nullptr, &more);
+  CHECK(r == 0 && items.size() == 1 && items["k"].to_str() == "v0" && !more,
+        "scan above the rollback records failed: r=" << r);
+  {
+    std::unique_ptr<Txn> t;
+    CHECK(cli.begin(t) == 0 && t->put_str(pool, oid, "k", "dup", AssertMode::NOT_EXISTS) == 0,
+          "begin insert");
+    r = t->commit();
+    CHECK(r == -EEXIST, "existence check above the rollback records: r=" << r);
+  }
+
+  // GC collects the records and keeps the value.
+  uint64_t safe_point = 0;
+  CHECK(cli.tso_client()->alloc_ts(safe_point) == 0, "alloc safe point");
+  CHECK(cli.resolve_locks(pool, oid, safe_point) == 0, "resolve_locks");
+  GcStats st;
+  CHECK(cli.gc_all(pool, oid, "k", safe_point, &st) == 0 && st.removed_writes >= kRecords,
+        "gc of the rollback records, removed " << st.removed_writes);
+  CHECK(cli.snapshot_get(pool, oid, "k", v, found) == 0 && found && v.to_str() == "v0",
+        "value after gc");
+  {
+    std::unique_ptr<Txn> t;
+    CHECK(cli.begin(t) == 0 && t->put_str(pool, oid, "k", "v1", AssertMode::EXISTS) == 0 &&
+          t->commit() == 0, "update after gc");
+  }
+  CHECK(cli.snapshot_get(pool, oid, "k", v, found) == 0 && found && v.to_str() == "v1",
+        "value after update");
+
+  std::cout << "  PASS T16: get / scan / existence check above " << kRecords
+            << " rollback records, then GC of all of them\n";
+  return 0;
+}
+
+// The stripe of the OSD Concurrency Manager that an object's entry lives in.
+// Mirrors obj_cm_key() and stripe_for() in cls_percolator.cc.
+size_t cm_stripe_of(int64_t pool_id, const std::string& oid) {
+  std::string k = std::to_string(pool_id);
+  k.push_back('\0');
+  k.push_back('\0'); // empty namespace
+  k.append(oid);
+  k.push_back('\0');
+  k.append(std::to_string(static_cast<uint64_t>(LIBRADOS_SNAP_HEAD)));
+  return std::hash<std::string>{}(k) % 64;
+}
+
+// T17: Evicting an object's Concurrency Manager entry must not forget the
+// timestamps that were read on the object: a 1PC / Async Commit transaction
+// may never commit at or below one of them.
+int test_cm_eviction_keeps_max_ts(Client& cli, librados::IoCtx& ioctx, const std::string& pool) {
+  // Everything here shares a locator key, hence a PG and a primary OSD.
+  librados::IoCtx lctx;
+  lctx.dup(ioctx);
+  lctx.locator_set_key("t17.cm");
+  const std::string oid = "t17.cm.victim";
+  int r = lctx.create(oid, false); // prewrite insists on 2PC for a missing object
+  CHECK(r == 0, "create victim: " << r);
+
+  auto cm_query = [&](wire_cls::SyncMaxTsReply& rep) {
+    wire_cls::SyncMaxTsOp q; // new_max_ts == 0: query only
+    return raw_cls_write(lctx, oid, wire_cls::method::sync_max_ts, q, rep);
+  };
+  auto cm_sync = [&](uint64_t ts, const wire_cls::SyncMaxTsReply& cur,
+                     wire_cls::SyncMaxTsReply& rep) {
+    wire_cls::SyncMaxTsOp s;
+    s.new_max_ts = ts;
+    s.expected_pg_seed = cur.pg_seed;
+    s.expected_interval = cur.interval;
+    return raw_cls_write(lctx, oid, wire_cls::method::sync_max_ts, s, rep);
+  };
+
+  wire_cls::SyncMaxTsReply before, after, rep;
+  uint64_t t0 = 0, old_start = 0, stale_sync_ts = 0, read_ts = 0;
+  CHECK(cm_query(before) == 0, "query the Concurrency Manager");
+  CHECK(cli.tso_client()->alloc_ts(t0) == 0, "alloc");
+  CHECK(cm_sync(t0, before, rep) == 0 && rep.status == wire_cls::STATUS_OK && rep.synced,
+        "initial sync");
+  // An old transaction and a sync timestamp that is still in flight...
+  CHECK(cli.tso_client()->alloc_ts(old_start) == 0, "alloc");
+  CHECK(cli.tso_client()->alloc_ts(stale_sync_ts) == 0, "alloc");
+  // ...and a later snapshot read. From here on nothing may commit on this
+  // object at or below read_ts.
+  CHECK(cli.tso_client()->alloc_ts(read_ts) == 0, "alloc");
+  wire_cls::GetOp g;
+  g.key = "k";
+  g.read_ts = read_ts;
+  wire_cls::GetReply gr;
+  CHECK(raw_cls_read(lctx, oid, wire_cls::method::get, g, gr) == 0 &&
+        gr.status == wire_cls::STATUS_NOT_FOUND, "read at read_ts");
+
+  // Push the entry out of its LRU stripe (1,024 entries) by touching that many
+  // other objects of the same stripe on the same OSD.
+  const size_t stripe = cm_stripe_of(lctx.get_id(), oid);
+  size_t touched = 0;
+  for (uint64_t n = 0; touched < 1024 + 64 && n < 10000000; ++n) {
+    const std::string filler = "t17.cm.filler." + std::to_string(n);
+    if (cm_stripe_of(lctx.get_id(), filler) != stripe) continue;
+    wire_cls::SyncMaxTsOp s;
+    s.new_max_ts = old_start;
+    CHECK(raw_cls_write(lctx, filler, wire_cls::method::sync_max_ts, s, rep) == 0,
+          "touch filler " << filler);
+    ++touched;
+  }
+  CHECK(cm_query(after) == 0, "query the Concurrency Manager after the fillers");
+  if (after.synced || after.pg_seed != before.pg_seed || after.interval != before.interval) {
+    // Not evicted (another hash or stripe layout), or the PG changed interval,
+    // which resets the entry anyway: nothing to observe.
+    std::cout << "  SKIP T17: the Concurrency Manager entry was not evicted\n";
+    return 0;
+  }
+
+  // The delayed sync arrives and re-creates the entry.
+  CHECK(cm_sync(stale_sync_ts, after, rep) == 0 && rep.status == wire_cls::STATUS_OK &&
+        rep.synced, "delayed sync");
+  CHECK(rep.current_max_ts >= read_ts,
+        "eviction forgot a read: max_ts " << rep.current_max_ts << " < read_ts " << read_ts);
+
+  // The old transaction commits with 1PC: it must land above the read.
+  uint64_t max_commit = 0;
+  uint32_t cnt = 0;
+  CHECK(cli.tso_client()->alloc_ts_batch(16, max_commit, cnt) == 0, "alloc max_commit_ts");
+  max_commit += cnt - 1;
+  wire_cls::PrewriteOp p;
+  wire_cls::PrewriteMutation m;
+  m.key = "k";
+  m.lock_type = wire_cls::LOCK_PUT;
+  m.value.append("late");
+  p.mutations = {m};
+  p.primary = wire_cls::KeyRef{pool, oid, "k"};
+  p.start_ts = old_start;
+  p.ttl_ms = 3000;
+  p.try_one_pc = true;
+  p.min_commit_ts = old_start + 1;
+  p.max_commit_ts = max_commit;
+  wire_cls::PrewriteReply pr;
+  CHECK(raw_cls_write(lctx, oid, wire_cls::method::prewrite, p, pr) == 0, "1PC prewrite");
+  if (pr.status != wire_cls::STATUS_ONE_PC_COMMITTED) {
+    (void)raw_rollback_k(lctx, oid, old_start);
+    std::cout << "  SKIP T17: the PG changed interval during the test\n";
+    return 0;
+  }
+  CHECK(pr.one_pc_commit_ts > read_ts,
+        "1PC committed at " << pr.one_pc_commit_ts << ", not above the earlier read at "
+        << read_ts);
+  CHECK(raw_cls_read(lctx, oid, wire_cls::method::get, g, gr) == 0 &&
+        gr.status == wire_cls::STATUS_NOT_FOUND,
+        "the read at read_ts is not repeatable");
+
+  std::cout << "  PASS T17: Concurrency Manager eviction keeps max_ts (1PC commit_ts "
+            << pr.one_pc_commit_ts << " > earlier read_ts " << read_ts << ")\n";
+  return 0;
+}
+
 } // anonymous namespace
 
 int main(int argc, char** argv) {
@@ -1132,9 +1781,15 @@ int main(int argc, char** argv) {
   if (!rc) rc = test_c_abi(args);
   if (!rc) rc = test_wire_validation(ioctx, args.pool);
   if (!rc) rc = test_adversarial_regressions(cli, ioctx, args);
+  if (!rc) rc = test_scan_pagination(cli, args.pool);
+  if (!rc) rc = test_gc_lock_resolution(rados, cli, ioctx, args);
+  if (!rc) rc = test_lock_ttl_clocks(cli, ioctx, args.pool);
+  if (!rc) rc = test_async_status_reply_size(cli, ioctx, args.pool);
+  if (!rc) rc = test_reads_above_long_record_chain(cli, ioctx, args.pool);
+  if (!rc) rc = test_cm_eviction_keeps_max_ts(cli, ioctx, args.pool);
 
   if (rc == 0) {
-    std::cout << "{\"mode\":\"unit\",\"status\":\"PASS\",\"tests_passed\":11,\"pool\":\""
+    std::cout << "{\"mode\":\"unit\",\"status\":\"PASS\",\"tests_passed\":17,\"pool\":\""
               << args.pool << "\",\"tso_domain\":\"" << args.tso_domain << "\"}\n";
   }
   return rc;
