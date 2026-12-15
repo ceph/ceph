@@ -8,6 +8,12 @@ function(build_libbpf)
   set(libbpf_INSTALL_DIR "${libbpf_BINARY_DIR}/install")
   set(libbpf_LIBRARY "${libbpf_INSTALL_DIR}/libbpf.a")
 
+  if(NOT EXISTS "${libbpf_SOURCE_DIR}/src/Makefile")
+    message(FATAL_ERROR
+      "libbpf submodule not initialized (${libbpf_SOURCE_DIR}/src/Makefile missing). "
+      "Run 'git submodule update --init src/tools/CephBPF/libbpf' or disable WITH_EBPF_TRACE.")
+  endif()
+
   if(CMAKE_MAKE_PROGRAM MATCHES "make")
     set(make_cmd $(MAKE))
   else()
@@ -33,9 +39,8 @@ function(build_libbpf)
     LOG_MERGED_STDOUTERR ON
     LOG_OUTPUT_ON_FAILURE ON)
 
-  # Create include directory before defining imported target
+  # Create build install include directory before defining imported target
   file(MAKE_DIRECTORY "${libbpf_INSTALL_DIR}/bpf")
-  file(MAKE_DIRECTORY "${libbpf_SOURCE_DIR}/include/uapi")
 
   add_library(libbpf::libbpf STATIC IMPORTED GLOBAL)
   add_dependencies(libbpf::libbpf libbpf_ext)
