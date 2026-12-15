@@ -1564,6 +1564,9 @@ options:
 - name: osd_ec_partial_reads
   type: bool
   level: advanced
+  desc: Read only the parts of the EC shards that hold the data asked for
+  long_desc: Ignored by EC pools with allow_ec_optimizations, which always
+    read this way.
   default: true
   with_legacy: true
 - name: osd_recovery_delay_start
