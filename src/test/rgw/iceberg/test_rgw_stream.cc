@@ -4,6 +4,7 @@
 #include <gtest/gtest.h>
 
 #include "common/Formatter.h"
+#include "rgw/iceberg/rgw_iceberg_gc.h"
 #include "rgw/iceberg/rgw_stream_types.h"
 
 using namespace rgw::iceberg;
@@ -87,4 +88,21 @@ TEST(RgwStreamTypes, StreamTypeParsing) {
   EXPECT_TRUE(stream_type_from_str("BUFFERED", t));
   EXPECT_EQ(t, StreamType::BUFFERED);
   EXPECT_FALSE(stream_type_from_str("INVALID", t));
+}
+
+TEST(RgwStreamGc, SafePointClampedByLiveReadSessions) {
+  // No live read session: advances to retention safe point.
+  EXPECT_EQ(CatalogGcWorker::compute_clamped_safe_point(100, 500, 0), 500U);
+
+  // Live read session older than retention safe point holds safe point at read_ts - 1.
+  EXPECT_EQ(CatalogGcWorker::compute_clamped_safe_point(100, 500, 300), 299U);
+
+  // Live read session newer than retention safe point does not pull safe point ahead.
+  EXPECT_EQ(CatalogGcWorker::compute_clamped_safe_point(100, 500, 800), 500U);
+
+  // Monotonicity: safe point never regresses below prev_safe_point.
+  EXPECT_EQ(CatalogGcWorker::compute_clamped_safe_point(400, 500, 300), 400U);
+
+  // Boundary: oldest_live_read_ts == 1 clamps candidate to 0.
+  EXPECT_EQ(CatalogGcWorker::compute_clamped_safe_point(0, 500, 1), 0U);
 }

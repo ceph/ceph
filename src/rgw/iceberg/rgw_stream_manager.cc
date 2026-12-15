@@ -1630,6 +1630,11 @@ StreamError StreamManager::create_read_session(
   ceph::buffer::list ebl;
   bool efound = false;
   r = ptxn->get(catalog_pool_spec(), tb_oid, ekey, ebl, efound);
+  if (r == -ESTALE) {
+    (void)close_read_session(caller, session_id);
+    return StreamError::failed_precondition(
+        fmt::format("Requested read_ts {} is older than Percolator GC/history window", read_ts));
+  }
   if (r < 0) {
     (void)close_read_session(caller, session_id);
     return StreamError::internal(fmt::format("Failed to read table pointer at {}: {}", read_ts, cpp_strerror(-r)));

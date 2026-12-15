@@ -48,10 +48,20 @@ public:
   uint64_t safe_point_ts();
   void refresh_safe_point();
 
+  // Compute monotonic GC safe point clamped strictly below the oldest live
+  // read session's read_ts (0 means no live read sessions).
+  static uint64_t compute_clamped_safe_point(uint64_t prev_safe_point,
+                                             uint64_t retention_safe_point,
+                                             uint64_t oldest_live_read_ts);
+
 private:
   int open_ioctx(librados::IoCtx& ioctx) const;
   int read_gc_state(librados::IoCtx& ioctx, GcState& out) const;
   int write_gc_state(librados::IoCtx& ioctx, const GcState& state) const;
+  int scan_live_read_sessions(librados::IoCtx& ioctx,
+                              uint64_t now_ms,
+                              uint64_t& out_oldest_read_ts,
+                              bool purge_expired) const;
   void worker_loop();
 
   CephContext* cct_;

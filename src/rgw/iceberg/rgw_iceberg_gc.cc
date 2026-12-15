@@ -2,9 +2,11 @@
 // vim: ts=8 sw=2 sts=2 expandtab ft=cpp
 
 #include "rgw_iceberg_gc.h"
+#include "rgw_stream_types.h"
 
 #include <algorithm>
 #include <chrono>
+#include <vector>
 
 #include "cls/lock/cls_lock_client.h"
 #include "common/dout.h"
@@ -139,6 +141,107 @@ uint64_t CatalogGcWorker::safe_point_ts() {
   return cached_safe_point_.load(std::memory_order_relaxed);
 }
 
+uint64_t CatalogGcWorker::compute_clamped_safe_point(uint64_t prev_safe_point,
+                                                     uint64_t retention_safe_point,
+                                                     uint64_t oldest_live_read_ts) {
+  uint64_t candidate = retention_safe_point;
+  if (oldest_live_read_ts > 0) {
+    const uint64_t hold = (oldest_live_read_ts > 1) ? (oldest_live_read_ts - 1) : 0;
+    candidate = std::min(candidate, hold);
+  }
+  return std::max(prev_safe_point, candidate);
+}
+
+int CatalogGcWorker::scan_live_read_sessions(librados::IoCtx& ioctx,
+                                             uint64_t now_ms,
+                                             uint64_t& out_oldest_read_ts,
+                                             bool purge_expired) const {
+  out_oldest_read_ts = 0;
+  std::unique_ptr<rados::percolator::Txn> rtxn;
+  int r = client_->begin_read_only(rtxn);
+  if (r < 0) {
+    return r;
+  }
+
+  for (auto it = ioctx.nobjects_begin(); it != ioctx.nobjects_end(); ++it) {
+    const std::string oid = it->get_oid();
+    if (!oid.starts_with("rs.")) {
+      continue;
+    }
+
+    std::vector<std::string> expired_keys;
+    std::string cursor;
+    while (true) {
+      std::map<std::string, ceph::buffer::list> page;
+      rados::percolator::ScanOptions sopts;
+      sopts.start_after = cursor;
+      sopts.max_items = 500;
+      rados::percolator::ScanResult sres;
+      int sr = rtxn->scan_page(pool_spec_, oid, "r/", page, sopts, &sres);
+      if (sr == -ENOENT) {
+        break;
+      }
+      if (sr < 0) {
+        ldout(cct_, 4) << "iceberg-gc: failed scanning read sessions in " << oid
+                       << ": " << cpp_strerror(-sr) << dendl;
+        return sr;
+      }
+      for (const auto& [k, bl] : page) {
+        ReadSessionRecord rec;
+        try {
+          auto bit = bl.cbegin();
+          rec.decode(bit);
+        } catch (const ceph::buffer::error&) {
+          ldout(cct_, 2) << "iceberg-gc: corrupt ReadSessionRecord in " << oid
+                         << " key=" << k << " — holding back safe point" << dendl;
+          return -EIO;
+        }
+        if (rec.expires_ms > now_ms) {
+          if (rec.read_ts > 0 &&
+              (out_oldest_read_ts == 0 || rec.read_ts < out_oldest_read_ts)) {
+            out_oldest_read_ts = rec.read_ts;
+          }
+        } else if (purge_expired) {
+          expired_keys.push_back(k);
+        }
+      }
+      if (!sres.truncated || sres.next_start_after.empty() ||
+          sres.next_start_after == cursor) {
+        break;
+      }
+      cursor = std::move(sres.next_start_after);
+    }
+
+    if (purge_expired && !expired_keys.empty()) {
+      // Best-effort cleanup of expired ReadSessionRecord keys (re-verify expiry inside txn).
+      (void)client_->run([&](rados::percolator::Txn& dtxn) -> int {
+        bool any = false;
+        for (const auto& ek : expired_keys) {
+          ceph::buffer::list cur_bl;
+          bool found = false;
+          int gr = dtxn.get(pool_spec_, oid, ek, cur_bl, found);
+          if (gr < 0) return gr;
+          if (!found) continue;
+          ReadSessionRecord cur_rec;
+          try {
+            auto bit = cur_bl.cbegin();
+            cur_rec.decode(bit);
+          } catch (const ceph::buffer::error&) {
+            continue;
+          }
+          if (cur_rec.expires_ms <= now_ms) {
+            int dr = dtxn.del(pool_spec_, oid, ek);
+            if (dr < 0) return dr;
+            any = true;
+          }
+        }
+        return any ? 0 : 0;
+      });
+    }
+  }
+  return 0;
+}
+
 int CatalogGcWorker::run_once(uint64_t* out_removed) {
   if (out_removed) *out_removed = 0;
   if (!rados_ || !client_) {
@@ -201,7 +304,19 @@ int CatalogGcWorker::run_once(uint64_t* out_removed) {
     unlock_guard();
     return 0;
   }
-  const uint64_t candidate_safe_point = (wall_ms - retention_ms) << 18;
+  const uint64_t retention_safe_point = (wall_ms - retention_ms) << 18;
+
+  // Hold back the GC safe point strictly below the oldest live read session's
+  // read_ts across all rs.<table_uuid> objects (fail closed on scan error).
+  uint64_t oldest_live_read_ts = 0;
+  r = scan_live_read_sessions(ioctx, now_epoch_ms(), oldest_live_read_ts,
+                              /*purge_expired=*/true);
+  if (r < 0) {
+    ldout(cct_, 4) << "iceberg-gc: aborting sweep because rs.* scan failed: "
+                   << cpp_strerror(-r) << dendl;
+    unlock_guard();
+    return r;
+  }
 
   GcState st;
   r = read_gc_state(ioctx, st);
@@ -210,11 +325,13 @@ int CatalogGcWorker::run_once(uint64_t* out_removed) {
     return r;
   }
 
-  const uint64_t safe_point = std::max(st.safe_point_ts, candidate_safe_point);
+  const uint64_t safe_point =
+      compute_clamped_safe_point(st.safe_point_ts, retention_safe_point, oldest_live_read_ts);
   st.safe_point_ts = safe_point;
 
   // CRITICAL: persist monotonic safe_point BEFORE sweeping MVCC versions so
-  // concurrent paged listings with read_ts <= safe_point are safely rejected.
+  // concurrent paged listings & new read sessions with read_ts <= safe_point
+  // are safely rejected.
   r = write_gc_state(ioctx, st);
   if (r < 0) {
     ldout(cct_, 2) << "iceberg-gc: failed to persist safe_point: "
@@ -225,10 +342,30 @@ int CatalogGcWorker::run_once(uint64_t* out_removed) {
   cached_safe_point_.store(safe_point, std::memory_order_relaxed);
   last_refresh_ms_.store(now_epoch_ms(), std::memory_order_relaxed);
 
-  // Enumerate catalog objects in pool_spec_ and GC all MVCC keys (incl. tombstones).
+  // Re-check rs.* AFTER persisting catalog.gc to close the race where a
+  // CreateReadSession with an explicit historical read_ts committed its r/
+  // record and passed its post-write check right before catalog.gc was updated.
+  uint64_t post_persist_oldest_read_ts = 0;
+  r = scan_live_read_sessions(ioctx, now_epoch_ms(), post_persist_oldest_read_ts,
+                              /*purge_expired=*/false);
+  if (r < 0) {
+    ldout(cct_, 4) << "iceberg-gc: skipping sweep after post-persist rs.* scan failure: "
+                   << cpp_strerror(-r) << dendl;
+    unlock_guard();
+    return r;
+  }
+  uint64_t sweep_safe_point = safe_point;
+  if (post_persist_oldest_read_ts > 0) {
+    const uint64_t hold =
+        (post_persist_oldest_read_ts > 1) ? (post_persist_oldest_read_ts - 1) : 0;
+    sweep_safe_point = std::min(sweep_safe_point, hold);
+  }
+
+  // Enumerate catalog & stream objects in pool_spec_ and GC all MVCC keys (incl. tombstones).
   uint64_t total_removed = 0;
   uint64_t objects_scanned = 0;
-  for (auto it = ioctx.nobjects_begin(); it != ioctx.nobjects_end(); ++it) {
+  for (auto it = ioctx.nobjects_begin();
+       sweep_safe_point > 0 && it != ioctx.nobjects_end(); ++it) {
     {
       std::lock_guard lk(mu_);
       if (stopping_) break;
@@ -237,10 +374,22 @@ int CatalogGcWorker::run_once(uint64_t* out_removed) {
     if (oid == GC_STATE_OID) {
       continue;
     }
-    if (!oid.starts_with("tb.") && !oid.starts_with("tbdir.")) {
+    if (!oid.starts_with("tb.") && !oid.starts_with("tbdir.") &&
+        !oid.starts_with("st.") && !oid.starts_with("rs.")) {
       continue;
     }
     ++objects_scanned;
+
+    // Resolve locks at or below sweep_safe_point before sweeping MVCC records.
+    int rlr = client_->resolve_locks(pool_spec_, oid, sweep_safe_point);
+    if (rlr == -ENOENT) {
+      continue;
+    }
+    if (rlr < 0) {
+      ldout(cct_, 4) << "iceberg-gc: resolve_locks skipped " << oid << ": "
+                     << cpp_strerror(-rlr) << dendl;
+      continue;
+    }
 
     std::string start_after;
     while (true) {
@@ -263,9 +412,13 @@ int CatalogGcWorker::run_once(uint64_t* out_removed) {
       }
       for (const auto& k : keys) {
         rados::percolator::GcStats gs;
-        int gr = client_->gc_all(pool_spec_, oid, k, safe_point, &gs);
+        int gr = client_->gc_all(pool_spec_, oid, k, sweep_safe_point, &gs);
         if (gr == 0) {
           total_removed += gs.removed_writes + gs.removed_data;
+        } else if (gr == -ERANGE) {
+          // Safe point is younger than osd_percolator_max_txn_age + safety_margin;
+          // nothing to collect on this object yet.
+          break;
         }
       }
       if (!truncated || next_cursor.empty() || next_cursor == start_after) {
