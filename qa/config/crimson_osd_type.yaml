@@ -20,6 +20,12 @@ overrides:
   # thrashers shrink pools on crimson.
   thrashosds:
     chance_pgnum_shrink: 0
+    # the thrasher runs the classic ceph-objectstore-tool on killed OSDs;
+    # crimson has its own crimson-objectstore-tool
+    ceph_objectstore_tool: false
+    # test_backfill_full needs the 'injectfull' admin socket command, which
+    # crimson does not have
+    chance_test_backfill_full: 0
   cephadm:
     osd_type: crimson
   ceph:
@@ -32,3 +38,198 @@ overrides:
         err to stderr: true
         log flush on exit: true
         log to file: false
+  # crimson does not implement copy-from: an OSD drops the op without a
+  # reply today, so the client waits for ever
+  # (https://tracker.ceph.com/issues/72512). Leave it out of
+  # ceph_test_rados' ops, as the crimson-rados workloads do. rados.py
+  # merges this into each rados task and skips an op of weight 0; a task
+  # without op_weights keeps its default ops.
+  rados:
+    op_weights:
+      copy_from: 0
+# Some of the classic suites' facets can't work with crimson OSDs. The
+# postmerge checks below drop the crimson variant of such jobs. This
+# fragment is merged only into the crimson leg of the osd_type facet, so a
+# reject() here drops just the crimson job, and its classic twin still runs.
+teuthology:
+  postmerge:
+    - |
+      local crimson = {}
+      -- d[k1][k2]...: nil if any level is missing
+      function crimson.get(d, ...)
+        for _, k in ipairs({...}) do
+          if d == nil then
+            return nil
+          end
+          d = py_attrgetter(d).get(k)
+        end
+        return d
+      end
+      -- true if the job is built from a fragment whose path (relative to
+      -- qa/suites/) is 'frag'
+      function crimson.has_frag(frag)
+        for _, p in py_enumerate(base_frag_paths) do
+          if p == frag then
+            return true
+          end
+        end
+        return false
+      end
+      -- call fn(name, config) for each top-level task of the job
+      function crimson.each_task(fn)
+        local tasks = crimson.get(yaml, "tasks")
+        if tasks == nil then
+          return
+        end
+        for _, task in py_enumerate(tasks) do
+          for name, cfg in py_iterex(py_attrgetter(task).items()) do
+            fn(name, cfg)
+          end
+        end
+      end
+      function crimson.drop(why)
+        log:debug("dropping crimson job: %s", why)
+        reject()
+      end
+    - |
+      -- the crimson messenger implements only the msgr2 protocol
+      local ceph_ov = crimson.get(yaml, "overrides", "ceph")
+      if crimson.get(ceph_ov, "mon_bind_msgr2") == false then
+        crimson.drop("msgr v1 only")
+      end
+      for _, sect in ipairs({"global", "osd"}) do
+        if crimson.get(ceph_ov, "conf", sect, "ms bind msgr2") == false then
+          crimson.drop("msgr v1 only")
+        end
+      end
+    - |
+      -- crimson-osd (a seastar reactor) is not run under valgrind
+      local function valgrinds_osd(vg)
+        if vg == nil then
+          return false
+        end
+        for daemon, _ in py_iterex(py_attrgetter(vg).items()) do
+          if string.sub(daemon, 1, 3) == "osd" then
+            return true
+          end
+        end
+        return false
+      end
+      if valgrinds_osd(crimson.get(yaml, "overrides", "ceph", "valgrind")) then
+        crimson.drop("OSDs under valgrind")
+      end
+      crimson.each_task(function(name, cfg)
+        if name == "ceph" and valgrinds_osd(crimson.get(cfg, "valgrind")) then
+          crimson.drop("OSDs under valgrind")
+        end
+      end)
+    - |
+      -- crimson has no cache tiering (the monitor refuses 'osd tier add'
+      -- for a crimson pool), and does not implement the manifest ops
+      -- (set-redirect, set-chunk, tier-promote/flush/evict)
+      local tiering_workunits = {
+        ["cephtool"] = true,
+        ["rados/test_dedup_tool.sh"] = true,
+      }
+      crimson.each_task(function(name, cfg)
+        if name == "rados" and
+           (crimson.get(cfg, "low_tier_pool") ~= nil or
+            crimson.get(cfg, "set_redirect") or
+            crimson.get(cfg, "set_chunk")) then
+          crimson.drop("manifest ops")
+        end
+        if name == "workunit" then
+          local clients = crimson.get(cfg, "clients")
+          if clients ~= nil then
+            for _, units in py_iterex(py_attrgetter(clients).items()) do
+              for _, unit in py_enumerate(units) do
+                if tiering_workunits[unit] then
+                  crimson.drop("tiering in workunit " .. unit)
+                end
+              end
+            end
+          end
+        end
+      end)
+    - |
+      -- tests built around the classic ceph-objectstore-tool, which is not
+      -- the tool for a crimson OSD's store (crimson-objectstore-tool is)
+      for _, frag in ipairs({
+          "rados/singleton/all/divergent_priors2.yaml",
+          "rados/singleton/all/ec-inconsistent-hinfo.yaml",
+          "rados/singleton/all/rebuild-mondb.yaml",
+        }) do
+        if crimson.has_frag(frag) then
+          crimson.drop("ceph-objectstore-tool in " .. frag)
+        end
+      end
+      crimson.each_task(function(name, cfg)
+        if name == "ceph_objectstore_tool" and
+           not crimson.get(cfg, "crimson_objectstore_tool") then
+          crimson.drop("ceph-objectstore-tool task")
+        end
+      end)
+    - |
+      -- this test is about the thrasher's test_backfill_full, which the
+      -- overrides above turn off for crimson
+      if crimson.has_frag("rados/singleton/all/thrash-backfill-full.yaml") then
+        crimson.drop("thrash-backfill-full needs injectfull")
+      end
+    - |
+      -- crimson EC pools are always optimized, and the monitor refuses to
+      -- create one whose plugin cannot be: shec, lrc, clay, and jerasure
+      -- with a technique other than reed_sol_van, its default, which an
+      -- empty technique also selects
+      -- (OSDMonitor::enable_pool_ec_optimizations())
+      do
+        local profile = crimson.get(yaml, "overrides", "ceph", "pool-config",
+                                    "erasure_code_profile")
+        local plugin = crimson.get(profile, "plugin")
+        local technique = crimson.get(profile, "technique")
+        if plugin == "shec" or plugin == "lrc" or plugin == "clay" then
+          crimson.drop("EC plugin " .. plugin .. " cannot be optimized")
+        elseif plugin == "jerasure" and technique ~= nil and
+               technique ~= "" and technique ~= "reed_sol_van" then
+          crimson.drop("EC plugin jerasure with technique " .. technique ..
+                       " cannot be optimized")
+        end
+      end
+    - |
+      -- scrub_test corrupts objects through the classic OSD's FUSE mount
+      -- of its store (osd_objectstore_fuse), which crimson does not have;
+      -- crimson-rados runs crimson_scrub_test instead
+      if crimson.has_frag("rados/basic/tasks/scrub_test.yaml") then
+        crimson.drop("scrub_test needs the objectstore FUSE mount")
+      end
+    - |
+      -- divergent_priors delays recovery with the 'set_recovery_delay'
+      -- admin socket command and osd_recovery_delay_start, which crimson
+      -- does not have
+      if crimson.has_frag("rados/singleton/all/divergent_priors.yaml") then
+        crimson.drop("divergent_priors needs set_recovery_delay")
+      end
+    - |
+      -- the monitor creates a crimson pool with pg autoscale off and
+      -- refuses any other mode at create time (OSDMonitor::prepare_new_pool(),
+      -- check_pool_params())
+      for _, frag in ipairs({
+          "rados/singleton/all/pg-autoscaler-exceed-mon-max-pg-create.yaml",
+          "rados/singleton/all/pg-autoscaler-exceed-mon-max-pg-size.yaml",
+          "rados/singleton/all/test-noautoscale-flag.yaml",
+        }) do
+        if crimson.has_frag(frag) then
+          crimson.drop("pool create with autoscale on in " .. frag)
+        end
+      end
+    - |
+      -- radostool: test_rados_tool.sh creates an EC pool with a 2K
+      -- stripe_unit, which a crimson EC pool (always optimized) refuses,
+      -- and copies a pool with 'rados cppool', which needs copy-from.
+      -- rbd-vs-unmanaged-snaps: rbd_snaps_ops.sh runs 'rados cppool' too.
+      -- See overrides.rados above for copy-from.
+      if crimson.has_frag("rados/singleton/all/radostool.yaml") then
+        crimson.drop("radostool needs a 2K EC stripe_unit and copy-from")
+      end
+      if crimson.has_frag("rbd/singleton/all/rbd-vs-unmanaged-snaps.yaml") then
+        crimson.drop("rbd-vs-unmanaged-snaps needs copy-from for rados cppool")
+      end
