@@ -253,9 +253,9 @@ Error Handling and Fallbacks
   fast after ~100 ms across 3 status polls so callers can fall back cleanly,
   e.g., to an OSD-hosted fallback or abort).
 * ``-ETIMEDOUT``: A leader failover or network partition lasted longer than
-  ``failover_timeout_ms`` (default ``30000`` ms, exceeding the ``25000`` ms
-  default MON lease TTL so hard daemon crashes recover cleanly without
-  ``-ETIMEDOUT``). Retry or surface a transient timeout to the caller.
+  ``failover_timeout_ms`` (default ``30000`` ms, far above the about 6 s,
+  two lease TTLs of the default 3000 ms, that replacing a crashed daemon
+  takes, so hard daemon crashes recover without ``-ETIMEDOUT``). Retry or surface a transient timeout to the caller.
 * ``-EINVAL``: Invalid handle, null output pointer, or invalid arguments
   (including an ``alloc_seq`` batch above ``65,536`` and a ``min_ts`` that the
   leader refuses: see *Causal Handoffs with min_ts*).
@@ -421,8 +421,8 @@ at once. Log files are ``/var/log/ceph/ceph-client.tso.<id>.log``.
    ceph tso status
    ceph tso status default
 
-   # Safely tune domain lease TTL / windows (never shrinks active epoch lease)
-   ceph tso config default --lease-ttl-ms 25000 --window-ms 30000 --seq-window 10000000000
+   # Safely tune domain lease TTL / windows (a lower TTL applies from the next epoch)
+   ceph tso config default --lease-ttl-ms 3000 --window-ms 30000 --seq-window 10000000000
 
    # Administratively rotate leadership (unconditionally lease-safe two-phase drain->yield)
    ceph tso fail default
@@ -477,13 +477,18 @@ key takes **two** rotations. Keys of daemons (``profile tso``) can obtain the
 domain key and must be protected accordingly. Details are in the
 developer documentation (``doc/dev/tso.rst``).
 
-**After a monitor election** the new MON leader does not replace an active
-daemon that has stopped sending beacons until ``mon_lease`` (5 s by default)
-plus that daemon's lease TTL have passed since the election, because the
-previous MON leader may have renewed the daemon's lease in the meantime. A
-failover that coincides with a monitor election can therefore take up to 5 s
-longer, and ``ceph tso fail`` answers ``EAGAIN`` during those 5 s: repeat it
-afterwards.
+**The lease and the monitors.** The active daemon renews its lease with
+every monitor, every 500 ms, and needs YES answers from a majority of them
+(2 of 3, 3 of 5): place it where it reaches a majority. A monitor election
+does nothing to a healthy active while its timestamp window lasts (at least
+half of ``tso_window_ms``, 15 s by default). A daemon that dies is replaced
+about two lease TTLs later (6 s with the default 3 s TTL): the leader waits
+for the TTL before it promotes a standby, and the standby waits another TTL
+before it serves. ``systemctl stop`` and ``ceph tso fail`` hand over in well
+under a second. A change of ``--lease-ttl-ms`` applies from the next epoch, so
+the first failover after lowering it still takes the old TTL; ``ceph tso
+fail`` starts the next epoch at once. A command that keeps a monitor busy
+(holding its lock) delays that monitor's keepalive answers for as long.
 
 Monitoring
 ==========
@@ -495,7 +500,7 @@ Monitoring
   so its clients get no timestamps or sequence numbers and every transaction
   that uses the domain stops. It is raised when the monitors give up on the
   active daemon, that is when its lease TTL has run out (``lease_ttl_ms``,
-  25 s by default) and no live standby could be promoted, or at once when the
+  3 s by default) and no live standby could be promoted, or at once when the
   last daemon shuts down gracefully. A domain that was created with
   ``ceph tso config`` and that no daemon has joined yet does not raise it.
 * ``TSO_INSUFFICIENT_STANDBY`` (``HEALTH_WARN``): a domain's active daemon has

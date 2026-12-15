@@ -187,6 +187,9 @@ void MonCapGrant::expand_profile(const EntityName& name) const
   if (profile == "tso") {
     profile_grants.push_back(MonCapGrant("mon", MON_CAP_R));
     profile_grants.push_back(MonCapGrant("tso", MON_CAP_R | MON_CAP_W));
+    // `tso keepalive` is a tell command: handle_tell_command() asks for rwx
+    // on service "mon" for its prefix, which only a command grant gives.
+    profile_grants.push_back(MonCapGrant("tso keepalive"));
   }
   if (profile == "osd") {
     profile_grants.push_back(MonCapGrant("osd", MON_CAP_ALL));

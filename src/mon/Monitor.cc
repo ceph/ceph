@@ -19,6 +19,7 @@
 #include <iterator>
 #include <sstream>
 #include <tuple>
+#include <thread>
 #include <stdlib.h>
 #include <signal.h>
 #include <limits.h>
@@ -362,7 +363,21 @@ int Monitor::do_admin_command(
   std::ostream& err,
   std::ostream& out)
 {
+  if (command == "tso keepalive") {
+    // For tests: a slow tell command holding this monitor's admin-socket
+    // thread (the monitor lock is not held while it waits).
+    if (const auto d = g_conf().get_val<uint64_t>("mon_tso_debug_keepalive_delay_ms"); d > 0) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(d));
+    }
+  }
   std::lock_guard l(lock);
+
+  // A ceph-tso daemon's lease renewal, several times a second from every
+  // active daemon (NOAUDIT): answered from this monitor's applied state,
+  // under the monitor lock, and never written to the audit log.
+  if (command == "tso keepalive") {
+    return tsomon()->handle_keepalive(cmdmap, f, err);
+  }
 
   int r = 0;
   string args;
@@ -3790,6 +3805,28 @@ void Monitor::handle_command(MonOpRequestRef op)
         << "from='" << session->name << " " << session->addrs << "' "
         << "entity='" << session->entity_name << "' "
         << "cmd=" << m->cmd << ": dispatch";
+
+  // `tso keepalive` over a client's own monitor session (ceph-tso keeps one
+  // authenticated session per monitor): answered by this monitor alone, from
+  // its applied state, in or out of quorum and never forwarded, exactly as
+  // the tell command is (see do_admin_command()).
+  if (prefix == "tso keepalive") {
+    auto answer = [this, op, cmdmap]() {
+      std::unique_ptr<Formatter> jf(Formatter::create("json"));
+      std::stringstream ss;
+      int r = tsomon()->handle_keepalive(cmdmap, jf.get(), ss);
+      bufferlist rdata;
+      jf->flush(rdata);
+      reply_command(op, r, ss.str(), rdata, 0);
+    };
+    // For tests: a monitor slow to answer (as a long tell command would make it).
+    if (const auto d = g_conf().get_val<uint64_t>("mon_tso_debug_keepalive_delay_ms"); d > 0) {
+      timer.add_event_after(d / 1000.0, new LambdaContext([answer](int) { answer(); }));
+    } else {
+      answer();
+    }
+    return;
+  }
 
   // compat kludge for legacy clients trying to tell commands that are
   // new.  see bottom of MonCommands.h.  we need to handle both (1)

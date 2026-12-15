@@ -1702,14 +1702,28 @@ COMMAND_WITH_FLAG("tso beacon"
 	" name=member_id,type=CephString"
 	" name=addr,type=CephString"
 	" name=instance_id,type=CephInt,range=1"
-	" name=action,type=CephChoices,strings=heartbeat|extend|extend_ts|extend_seq|yield,req=false"
+	" name=action,type=CephChoices,strings=heartbeat|extend|extend_ts|extend_seq|yield|quarantine_done,req=false"
 	" name=epoch,type=CephInt,range=0,req=false"
+	" name=done,type=CephBool,req=false"
+	" name=lease_valid,type=CephBool,req=false"
 	" name=eligible,type=CephBool,req=false"
 	" name=lease_ttl_ms,type=CephInt,range=500|120000,req=false"
 	" name=window_ms,type=CephInt,range=1000|600000,req=false"
 	" name=seq_window,type=CephInt,range=1000|1000000000000,req=false",
 	"register, renew, extend, or yield a TSO sequencer lease with ceph-mon",
 	"tso", "rw", FLAG(HIDDEN) | FLAG(NOAUDIT))
+// Sent by the active ceph-tso daemon to every monitor, several times a
+// second: answered by the monitor it is sent to (tell), from its applied
+// state, in or out of quorum, without Paxos. Not audited.
+COMMAND_WITH_FLAG("tso keepalive"
+	" name=domain,type=CephString"
+	" name=member_id,type=CephString"
+	" name=instance_id,type=CephInt,range=1"
+	" name=epoch,type=CephInt,range=0"
+	" name=monmap_epoch,type=CephInt,range=0"
+	" name=lease_valid,type=CephBool,req=false",
+	"renew a TSO majority lease with this monitor (used by ceph-tso)",
+	"mon", "rw", FLAG(TELL) | FLAG(NOAUDIT))
 COMMAND_WITH_FLAG("tso client-key"
 	" name=domain,type=CephString",
 	"the caller's own TSO client key for a domain (used by librados-tso)",

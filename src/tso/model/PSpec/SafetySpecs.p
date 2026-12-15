@@ -105,3 +105,27 @@ spec ExternalConsistencySpec observes eSpecClientInvoke, eSpecClientComplete {
     }
   }
 }
+
+/*
+ * 5. EpochServingOrderSpec (majority-lease model only): the goal of the lease
+ *    itself. Once any timestamp of epoch e' has been issued, no daemon issues a
+ *    timestamp of an epoch e < e' (real-time order = schedule order). This is
+ *    stronger than ExternalConsistencySpec, which needs a client to complete on
+ *    the new epoch and another to invoke afterwards before it can notice.
+ */
+spec EpochServingOrderSpec observes eSpecTsIssued {
+  var maxEpoch: int;
+  var maxEpochMember: int;
+
+  start state Monitoring {
+    on eSpecTsIssued do (ev: (clientId: int, memberId: int, epoch: int, ts: int)) {
+      assert ev.epoch >= maxEpoch,
+        format("Lease overlap: member={0} issued ts={1} in epoch {2} after member={3} served epoch {4}",
+               ev.memberId, ev.ts, ev.epoch, maxEpochMember, maxEpoch);
+      if (ev.epoch > maxEpoch) {
+        maxEpoch = ev.epoch;
+        maxEpochMember = ev.memberId;
+      }
+    }
+  }
+}

@@ -140,7 +140,7 @@ void usage() {
             << "  --advertise-addr <addr>   Address advertised to ceph-mon and clients\n"
             << "  --member-id <id>          Unique TSO member id (default: <entity>-<host>-<pid>)\n"
             << "  --eligible <true|false>   Leader election eligibility (default: true)\n"
-            << "  --lease-ttl-ms <ms>       MON leader lease TTL in ms (default: 25000)\n"
+            << "  --lease-ttl-ms <ms>       lease TTL in ms (default: 3000)\n"
             << "  --window-ms <ms>          Disjoint TSO window span in ms (default: 30000)\n"
             << "  --seq-window <N>          Disjoint monotonic sequence window (default: 10000000000)\n"
             << "  --heartbeat-ms <ms>       MON keepalive beacon interval in ms (default: 500)\n"
@@ -231,6 +231,7 @@ int main(int argc, char** argv) {
   cfg.seq_window = g_conf().get_val<uint64_t>("tso_seq_window");
   cfg.heartbeat_ms = g_conf().get_val<uint64_t>("tso_heartbeat_ms");
   cfg.udp_threads = static_cast<uint32_t>(g_conf().get_val<uint64_t>("tso_udp_threads"));
+  cfg.step_down = g_conf().get_val<bool>("tso_step_down");
 
   if (cfg.advertise_addr.empty() && is_wildcard_bind(cfg.bind_addr)) {
     derr << "warning: binding wildcard address " << cfg.bind_addr
@@ -241,7 +242,8 @@ int main(int argc, char** argv) {
   rados::tso::Server server(&rados, cfg);
   r = server.start();
   if (r < 0) {
-    derr << "rados::tso::Server::start failed: " << r << dendl;
+    derr << "rados::tso::Server::start failed: " << r << " (" << server.start_error() << ")"
+         << dendl;
     rados.shutdown();
     return 1;
   }

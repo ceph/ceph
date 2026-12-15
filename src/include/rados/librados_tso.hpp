@@ -16,6 +16,8 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "rados/librados.hpp"
 
@@ -56,6 +58,18 @@ struct DomainSnapshot {
   // of the domain's state as `tso status` shows it.
   bool auth_required = false;
   uint64_t auth_key_id = 0;
+  // Majority lease: the quarantine of the epoch's active, and whether it has
+  // reported it over.
+  uint64_t qwait_ms = 0;
+  bool quarantine_done = false;
+  // Only in an answer to `tso keepalive`: the answering monitor, whether it
+  // said YES, its applied monmap (epoch and comma-separated member names),
+  // and whether it has the domain at all.
+  bool keepalive_yes = false;
+  std::string mon_name;
+  uint64_t monmap_epoch = 0;
+  std::string mon_members;
+  bool domain_present = true;
   bool valid = false;
 };
 
@@ -65,11 +79,14 @@ struct ServerConfig {
   std::string bind_addr = "0.0.0.0:9280";
   std::string advertise_addr;
   bool eligible = true;
-  uint64_t lease_ttl_ms = 25000;
+  uint64_t lease_ttl_ms = 3000;
   uint64_t window_ms = 30000;
   uint64_t seq_window = 10000000000ULL;
   uint64_t heartbeat_ms = 500;
   uint32_t udp_threads = 4;
+  // Stop serving at once on learning of a newer epoch. Off (tests only), an
+  // active that is replaced serves until its own lease deadline.
+  bool step_down = true;
 };
 
 struct ServerStats {
@@ -142,6 +159,24 @@ struct ServerStats {
   uint64_t auth_unknown_key = 0;
   uint64_t auth_v1_refused = 0;
   uint64_t auth_v2_refused = 0;
+  // Majority lease (`tso keepalive` to every monitor). The monmap epoch this
+  // member counts YESes for; YESes held against the majority needed; for
+  // each monitor of that monmap, how long ago it last said YES (-1: not in
+  // this epoch and monmap); the quarantine of the epoch, what is left of it,
+  // and whether it is over; and the keepalives themselves.
+  uint64_t lease_monmap_epoch = 0;
+  uint64_t lease_yes = 0;
+  uint64_t lease_yes_needed = 0;
+  std::vector<std::pair<std::string, int64_t>> lease_yes_age_ms;
+  uint64_t qwait_ms = 0;
+  uint64_t quarantine_remaining_ms = 0;
+  bool quarantine_done = false;
+  bool step_down = true;
+  uint64_t keepalives_sent = 0;
+  uint64_t keepalives_failed = 0;
+  uint64_t keepalives_answered = 0;
+  uint64_t keepalive_rtt_sum_us = 0;
+  uint64_t keepalive_rtt_last_us = 0;
 };
 
 /*
@@ -161,8 +196,10 @@ class CEPH_RADOS_API Server {
   Server(const Server&) = delete;
   Server& operator=(const Server&) = delete;
 
+  // < 0 on failure; start_error() then says why.
   int start();
   void stop();
+  std::string start_error() const;
 
   std::string advertise_addr() const;
   std::string domain() const;

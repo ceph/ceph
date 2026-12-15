@@ -60,6 +60,14 @@ enum {
   l_tso_auth_unknown_key,
   l_tso_auth_v1_refused,
   l_tso_auth_v2_refused,
+  l_tso_keepalives_sent,
+  l_tso_keepalives_failed,
+  l_tso_keepalive_rtt,
+  l_tso_lease_yes,
+  l_tso_lease_yes_needed,
+  l_tso_lease_monmap_epoch,
+  l_tso_qwait_ms,
+  l_tso_quarantine_remaining_ms,
   l_tso_last,
 };
 
@@ -135,6 +143,20 @@ void TsoDaemonMetrics::start() {
   b.add_u64_counter(l_tso_auth_v2_refused, "auth_v2_refused",
                     "Version 2 requests refused because the domain does not require "
                     "authentication");
+  b.add_u64_counter(l_tso_keepalives_sent, "keepalives_sent",
+                    "Lease keepalives sent (one per monitor per round, while active)");
+  b.add_u64_counter(l_tso_keepalives_failed, "keepalives_failed",
+                    "Lease keepalives that got no answer or an error");
+  b.add_time_avg(l_tso_keepalive_rtt, "keepalive_rtt", "Round trip of answered keepalives");
+  b.add_u64(l_tso_lease_yes, "lease_yes",
+            "Monitors whose YES this member holds for its epoch and monmap");
+  b.add_u64(l_tso_lease_yes_needed, "lease_yes_needed",
+            "YESes needed for the lease (a majority of the monmap)");
+  b.add_u64(l_tso_lease_monmap_epoch, "lease_monmap_epoch",
+            "Monmap epoch the lease is counted against");
+  b.add_u64(l_tso_qwait_ms, "qwait_ms", "Quarantine of this member's epoch");
+  b.add_u64(l_tso_quarantine_remaining_ms, "quarantine_remaining_ms",
+            "What is left of the quarantine before this member may serve");
   logger_ = b.create_perf_counters();
   cct_->get_perfcounters_collection()->add(logger_);
 
@@ -249,6 +271,23 @@ void TsoDaemonMetrics::publish() {
   logger_->set(l_tso_auth_unknown_key, st.auth_unknown_key);
   logger_->set(l_tso_auth_v1_refused, st.auth_v1_refused);
   logger_->set(l_tso_auth_v2_refused, st.auth_v2_refused);
+  logger_->set(l_tso_keepalives_sent, st.keepalives_sent);
+  logger_->set(l_tso_keepalives_failed, st.keepalives_failed);
+  logger_->set(l_tso_lease_yes, st.lease_yes);
+  logger_->set(l_tso_lease_yes_needed, st.lease_yes_needed);
+  logger_->set(l_tso_lease_monmap_epoch, st.lease_monmap_epoch);
+  logger_->set(l_tso_qwait_ms, st.qwait_ms);
+  logger_->set(l_tso_quarantine_remaining_ms, st.quarantine_remaining_ms);
+  if (st.keepalives_answered > ka_rtt_count_ && st.keepalive_rtt_sum_us >= ka_rtt_sum_us_) {
+    const uint64_t n = st.keepalives_answered - ka_rtt_count_;
+    const uint64_t sum = st.keepalive_rtt_sum_us - ka_rtt_sum_us_;
+    for (uint64_t i = 0; i < n; ++i) {
+      const uint64_t us = sum / n + (i == 0 ? sum % n : 0);
+      logger_->tinc(l_tso_keepalive_rtt, ceph::make_timespan(us / 1e6));
+    }
+    ka_rtt_count_ = st.keepalives_answered;
+    ka_rtt_sum_us_ = st.keepalive_rtt_sum_us;
+  }
 
   update_service_status(st);
   log_beacon_errors(st);
@@ -359,6 +398,26 @@ void TsoDaemonMetrics::dump_beacon_status(const rados::tso::ServerStats& st,
     f->dump_unsigned("age_ms", st.last_beacon_error_age_ms);
   }
   f->close_section();
+  // the majority lease
+  f->dump_bool("step_down", st.step_down);
+  f->dump_unsigned("lease_monmap_epoch", st.lease_monmap_epoch);
+  f->dump_unsigned("lease_yes", st.lease_yes);
+  f->dump_unsigned("lease_yes_needed", st.lease_yes_needed);
+  f->dump_unsigned("lease_remaining_ms", st.lease_remaining_ms);
+  f->open_object_section("lease_yes_age_ms");
+  for (const auto& [mon, age] : st.lease_yes_age_ms) {
+    f->dump_int(mon.c_str(), age);
+  }
+  f->close_section();
+  f->dump_unsigned("qwait_ms", st.qwait_ms);
+  f->dump_unsigned("quarantine_remaining_ms", st.quarantine_remaining_ms);
+  f->dump_bool("quarantine_done", st.quarantine_done);
+  f->dump_unsigned("keepalives_sent", st.keepalives_sent);
+  f->dump_unsigned("keepalives_failed", st.keepalives_failed);
+  f->dump_unsigned("keepalives_answered", st.keepalives_answered);
+  f->dump_unsigned("keepalive_rtt_last_us", st.keepalive_rtt_last_us);
+  f->dump_unsigned("keepalive_rtt_avg_us",
+                   st.keepalives_answered ? st.keepalive_rtt_sum_us / st.keepalives_answered : 0);
 }
 
 void TsoDaemonMetrics::update_service_status(const rados::tso::ServerStats& st) {

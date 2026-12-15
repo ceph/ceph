@@ -82,11 +82,11 @@ struct TSODomainState {
   uint64_t seq_upper = 0;
   uint64_t saved_seq_upper = 1;
 
-  // Default (25000 ms -> 20000 ms local safe_ttl) exceeds measured 3-MON leader
-  // crash election + MonClient reconnect (~15 s) so a live MON leader kill causes
-  // zero data-plane TSO stall, while remaining below the 30000 ms client default
-  // failover_timeout_ms so hard daemon crashes recover without -ETIMEDOUT.
-  uint64_t lease_ttl_ms = 25000;
+  // Default 3000 ms (2400 ms local safe_ttl): a dead active is replaced after
+  // about two TTLs (grace + quarantine). A monitor election does not interrupt
+  // a healthy active (every monitor answers keepalives from its applied map),
+  // so the TTL need not cover one.
+  uint64_t lease_ttl_ms = 3000;
   // Lease TTL granted to the currently active epoch; effective expiry fence never shrinks
   // below this value while active_id remains leader for this epoch.
   uint64_t active_lease_ttl_ms = 0;
@@ -114,12 +114,20 @@ struct TSODomainState {
   uint64_t auth_prev_key_id = 0;
   std::string auth_prev_key;
 
+  // Majority lease (see doc/dev/tso.rst and src/tso/lease.h). qwait_ms: how
+  // long the active of this epoch waits, after its first YES majority,
+  // before it serves (committed with each promotion: the leases of earlier
+  // epochs may not have run out). quarantine_done: the active reported that
+  // its quarantine is over (a successor then waits only this epoch's TTL).
+  uint64_t qwait_ms = 0;
+  bool quarantine_done = false;
+
   uint64_t effective_active_lease_ttl_ms() const {
     return std::max(lease_ttl_ms, active_lease_ttl_ms);
   }
 
   void encode(ceph::buffer::list& bl) const {
-    ENCODE_START(2, 1, bl);
+    ENCODE_START(3, 1, bl);
     encode(epoch, bl);
     encode(active_id, bl);
     encode(active_instance_id, bl);
@@ -144,11 +152,14 @@ struct TSODomainState {
     encode(auth_key, bl);
     encode(auth_prev_key_id, bl);
     encode(auth_prev_key, bl);
+    // v3
+    encode(qwait_ms, bl);
+    encode(quarantine_done, bl);
     ENCODE_FINISH(bl);
   }
 
   void decode(ceph::buffer::list::const_iterator& p) {
-    DECODE_START(2, p);
+    DECODE_START(3, p);
     decode(epoch, p);
     decode(active_id, p);
     decode(active_instance_id, p);
@@ -181,6 +192,15 @@ struct TSODomainState {
       auth_prev_key_id = 0;
       auth_prev_key.clear();
     }
+    if (struct_v >= 3) {
+      decode(qwait_ms, p);
+      decode(quarantine_done, p);
+    } else {
+      // From the leader-held lease: the active may hold its lease for one
+      // TTL, and nothing says that it waited for an older one.
+      qwait_ms = effective_active_lease_ttl_ms();
+      quarantine_done = false;
+    }
     DECODE_FINISH(p);
   }
 
@@ -209,6 +229,8 @@ struct TSODomainState {
     f->dump_bool("draining", draining_epoch > 0 && draining_epoch == epoch);
     f->dump_bool("auth_required", auth_required);
     f->dump_unsigned("auth_key_id", auth_key_id);
+    f->dump_unsigned("qwait_ms", qwait_ms);
+    f->dump_bool("quarantine_done", quarantine_done);
     f->open_array_section("standbys");
     for (const auto& [id, m] : members) {
       if (id == active_id) {
@@ -260,22 +282,35 @@ struct TSORemovedDomain {
   uint64_t saved_upper_ts = 0;
   uint64_t saved_seq_upper = 1;
   uint64_t removed_ms = 0;  // wall clock at removal, for the operator only
+  // The quarantine the first active of a domain created again under this
+  // name has to wait: the last active of the removed one may still hold its
+  // lease (successor_qwait() of its last epoch).
+  uint64_t qwait_ms = 0;
+
+  // Unknown for marks kept before the majority lease: the largest TTL.
+  static constexpr uint64_t kUnknownQwaitMs = 120000;
 
   void encode(ceph::buffer::list& bl) const {
-    ENCODE_START(1, 1, bl);
+    ENCODE_START(2, 1, bl);
     encode(epoch, bl);
     encode(saved_upper_ts, bl);
     encode(saved_seq_upper, bl);
     encode(removed_ms, bl);
+    encode(qwait_ms, bl);
     ENCODE_FINISH(bl);
   }
 
   void decode(ceph::buffer::list::const_iterator& p) {
-    DECODE_START(1, p);
+    DECODE_START(2, p);
     decode(epoch, p);
     decode(saved_upper_ts, p);
     decode(saved_seq_upper, p);
     decode(removed_ms, p);
+    if (struct_v >= 2) {
+      decode(qwait_ms, p);
+    } else {
+      qwait_ms = kUnknownQwaitMs;
+    }
     DECODE_FINISH(p);
   }
 
@@ -284,6 +319,7 @@ struct TSORemovedDomain {
     f->dump_unsigned("saved_upper_ts", saved_upper_ts);
     f->dump_unsigned("saved_seq_upper", saved_seq_upper);
     f->dump_unsigned("removed_ms", removed_ms);
+    f->dump_unsigned("qwait_ms", qwait_ms);
   }
 };
 WRITE_CLASS_ENCODER(TSORemovedDomain)

@@ -27,6 +27,9 @@
 #include "mon/Paxos.h"
 #include "mon/Session.h"
 #include "tso/auth.h"
+#include "tso/lease.h"
+
+namespace lease = rados::tso::lease;
 
 #define dout_subsys ceph_subsys_mon
 #undef dout_prefix
@@ -133,9 +136,38 @@ uint64_t TSOMonitor::now_wall_ms() {
       duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count());
 }
 
+uint64_t TSOMonitor::mono_ms(ceph::coarse_mono_clock::time_point t) {
+  return static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::milliseconds>(t.time_since_epoch()).count());
+}
+
+// The part of a domain's state that the majority lease looks at. The TTL of
+// the epoch is the one its active uses (it only grows within the epoch).
+lease::DomainView TSOMonitor::view_of(const TSODomainState* d) {
+  lease::DomainView v;
+  if (!d) {
+    return v;
+  }
+  v.present = true;
+  v.epoch = d->epoch;
+  v.active_id = d->active_id;
+  v.active_instance_id = d->active_instance_id;
+  v.ttl_ms = d->effective_active_lease_ttl_ms();
+  v.qwait_ms = d->qwait_ms;
+  v.quarantine_done = d->quarantine_done;
+  v.draining = d->draining_epoch > 0 && d->draining_epoch == d->epoch;
+  return v;
+}
+
+uint64_t TSOMonitor::keepalive_grace_ms(const TSODomainState& d) const {
+  const uint64_t g = g_conf().get_val<uint64_t>("mon_tso_keepalive_grace_ms");
+  return g > 0 ? g : d.effective_active_lease_ttl_ms();
+}
+
 void TSOMonitor::init() {
   dout(10) << __func__ << dendl;
   last_beacon_check = ceph::coarse_mono_clock::now();
+  last_stall_check = last_beacon_check;
 }
 
 bool TSOMonitor::should_create_initial() const {
@@ -143,12 +175,22 @@ bool TSOMonitor::should_create_initial() const {
 }
 
 void TSOMonitor::on_active() {
+  // R2 / B6: from now on this monitor's applied state is at least what a
+  // quorum committed while it was in it.
+  been_in_quorum = true;
+  if (mon.is_leader() && leader_election_epoch != mon.get_epoch()) {
+    leader_election_epoch = mon.get_epoch();
+    leader_since = ceph::coarse_mono_clock::now();
+    dout(10) << __func__ << " leader in election epoch " << leader_election_epoch
+             << ": waits before it declares an active dead" << dendl;
+  }
   if (mon.is_leader() && is_writeable() && get_last_committed() == 0 &&
       should_create_initial()) {
     dout(5) << __func__ << " FEATURE_TSO enabled across quorum; initializing version 1" << dendl;
     create_initial();
     propose_pending();
   }
+  schedule_lease_check();
 }
 
 void TSOMonitor::get_store_prefixes(std::set<std::string>& s) const {
@@ -160,6 +202,90 @@ void TSOMonitor::get_store_prefixes(std::set<std::string>& s) const {
 
 void TSOMonitor::on_shutdown() {
   dout(10) << __func__ << dendl;
+  if (lease_check_event) {
+    mon.timer.cancel_event(lease_check_event);
+    lease_check_event = nullptr;
+  }
+}
+
+bool TSOMonitor::any_active() const {
+  for (const auto& [name, d] : map.domains) {
+    if (!d.active_id.empty()) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// The leader checks the actives' silence (check_all_timeouts()) a few times
+// per grace period: tick() runs only every mon_tick_interval (5 s), longer
+// than a short lease TTL. Only while some domain has an active: armed again
+// from on_active() (after the commit of a promotion) and tick().
+void TSOMonitor::schedule_lease_check() {
+  if (lease_check_event || !mon.is_leader() || !any_active()) {
+    return;
+  }
+  uint64_t grace = 0;
+  for (const auto& [name, d] : map.domains) {
+    if (!d.active_id.empty()) {
+      const uint64_t g = keepalive_grace_ms(d);
+      grace = grace == 0 ? g : std::min(grace, g);
+    }
+  }
+  const uint64_t every_ms = std::clamp<uint64_t>(grace / 8, 50, 1000);
+  lease_check_due = ceph::coarse_mono_clock::now() + std::chrono::milliseconds(every_ms);
+  lease_check_event = mon.timer.add_event_after(
+      static_cast<double>(every_ms) / 1000.0,
+      new C_MonContext{&mon, [this](int r) {
+        lease_check_event = nullptr;
+        if (r == -ECANCELED) {
+          return;
+        }
+        lease_check();
+        schedule_lease_check();
+      }});
+}
+
+void TSOMonitor::lease_check() {
+  const auto now = ceph::coarse_mono_clock::now();
+  // The timer and the keepalive handler both wait for the monitor lock: a
+  // check that runs late may have keepalives queued behind it, which were
+  // sent while we could not listen. That time is not the active's silence.
+  // A check can also run late for other reasons; discounting the time then
+  // only delays a promotion, which safety never depends on.
+  if (lease_check_due != ceph::coarse_mono_clock::zero() && now > lease_check_due) {
+    const uint64_t late_ms = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(now - lease_check_due).count());
+    if (late_ms >= 50) {
+      dout(4) << __func__ << " ran " << late_ms << " ms late; not counted as silence" << dendl;
+      for (auto& [domain, lv] : active_heard) {
+        lv.not_listening(late_ms);
+      }
+    }
+  }
+  lease_check_due = ceph::coarse_mono_clock::zero();
+  if (!is_active() || !mon.is_leader() || !is_writeable()) {
+    return;
+  }
+  check_monitor_stall(now);
+  if (check_all_timeouts(now, /*check_active=*/true)) {
+    force_immediate_propose();
+    propose_pending();
+  }
+}
+
+// What a monitor does not hear while it is itself stalled (a long pause of
+// the process) says nothing about the active: start its silence over.
+void TSOMonitor::check_monitor_stall(ceph::coarse_mono_clock::time_point now) {
+  const std::chrono::duration<double> mon_tick_interval(g_conf()->mon_tick_interval);
+  if (last_stall_check != ceph::coarse_mono_clock::zero() &&
+      (now - last_stall_check) > (2 * mon_tick_interval)) {
+    dout(4) << __func__ << " monitor was stalled; restarting the actives' keepalive grace" << dendl;
+    for (auto& [domain, lv] : active_heard) {
+      lv.restart_from(mono_ms(now));
+    }
+  }
+  last_stall_check = now;
 }
 
 void TSOMonitor::on_restart() {
@@ -167,58 +293,11 @@ void TSOMonitor::on_restart() {
   last_beacon.clear();
   last_beacon_check = ceph::coarse_mono_clock::now();
   synchronize_last_beacon();
-
-  // This runs every time the election epoch moves: when this monitor starts
-  // or joins an election and, last, when it declares victory
-  // (ElectionLogic::declare_victory() bumps the epoch, which resets every
-  // service through Monitor::join_election(), just before win_election()).
-  // So for a new leader the period below starts when it wins.
-  //
-  // The monitor that led the previous quorum may not know yet that it has been
-  // replaced: leader_quorum_confirmed() lets it answer keepalives from memory
-  // until the last lease or value that its whole quorum answered is mon_lease
-  // old. Any quorum that elects a new leader contains a member of that quorum,
-  // which sent its last answer before it joined the election; so the old
-  // leader answers no keepalive that was sent mon_lease or more after we won.
-  // A daemon serves for up to its lease TTL after sending the last keepalive
-  // that was answered. So an active member cannot be declared dead as soon as
-  // the new leader has not heard from it for one TTL: check_domain_timeouts()
-  // counts the TTL from the end of this grace period at the earliest, and
-  // `tso fail` is refused until then. mon_clock_drift_allowed stands in for
-  // the difference in rate between the old leader's clock and ours.
-  if (mon.monmap->size() > 1) {
-    const double grace = g_conf()->mon_lease + g_conf()->mon_clock_drift_allowed;
-    takeover_grace_until = last_beacon_check + ceph::make_timespan(grace);
-    dout(10) << __func__ << " active members keep their lease for " << grace
-             << "s (takeover grace) plus their TTL" << dendl;
-  } else {
-    takeover_grace_until = ceph::coarse_mono_clock::zero();
-  }
+  // active_heard is kept: whichever monitor wins, it knows when it last
+  // heard from each active. The leader no longer renews any lease, so a new
+  // leader needs no takeover grace: a standby it promotes waits out the old
+  // lease (its quarantine) before serving.
 }
-
-// Whether this leader may renew a lease on its own word, without a commit.
-//
-// Paxos lets a leader go on reading its own state after it has lost its peers:
-// it renews its own lease and only steps down when a lease_ack or accept
-// timeout fires, 10 s and more after the last contact with default settings.
-// A keepalive answered in that state lets the daemon serve for another lease
-// TTL, while the other monitors may already have elected a leader that is
-// about to promote a standby. So answer from memory only while the whole
-// quorum is known to have followed us within the last mon_lease (each member
-// acknowledged, by name, a lease sent since then, or accepted a value sent
-// since then). Otherwise the caller sends the keepalive through Paxos, which
-// completes only if every quorum member still accepts our proposals.
-bool TSOMonitor::leader_quorum_confirmed(ceph::coarse_mono_clock::time_point now) const {
-  if (mon.get_quorum().size() <= 1) {
-    return true;
-  }
-  const auto acked = paxos.get_quorum_acked_stamp();
-  if (acked == ceph::coarse_mono_clock::zero()) {
-    return false;
-  }
-  return (now - acked) < ceph::make_timespan(g_conf()->mon_lease);
-}
-
 // A new domain key from the monitor's cryptographic random source: the
 // current one becomes the previous one, and the key id moves up by one. Run on
 // the leader; the key reaches the other monitors in the committed map.
@@ -249,6 +328,11 @@ TSODomainState& TSOMonitor::get_or_create_domain(const std::string& domain) {
       d.epoch = rit->second.epoch;
       d.saved_upper_ts = rit->second.saved_upper_ts;
       d.saved_seq_upper = std::max<uint64_t>(1, rit->second.saved_seq_upper);
+      // The last active of the removed domain may still hold its lease: the
+      // first active of this one waits for it.
+      d.active_lease_ttl_ms = rit->second.qwait_ms;
+      d.qwait_ms = rit->second.qwait_ms;
+      d.quarantine_done = false;
       dout(2) << __func__ << " domain=" << domain << " is created again; continuing after"
               << " epoch=" << d.epoch
               << " saved_upper_ts=" << d.saved_upper_ts
@@ -376,6 +460,17 @@ void TSOMonitor::update_from_paxos(bool* need_bootstrap) {
   if (version == 0 || version == map.map_epoch) {
     return;
   }
+  // The applied map never goes back: keepalives are answered from it, and a
+  // YES given from an older map could make a deposed active's lease look
+  // valid again (model variant B6). A version below the applied one cannot
+  // come out of Paxos (a store sync only brings newer versions, and a
+  // monitor restarted during a sync starts from an empty store and so
+  // answers NO until it has synced); refuse it loudly if it ever does.
+  if (!lease::applied_version_may_advance(map.map_epoch, version)) {
+    derr << __func__ << " refusing to go back from tso map version " << map.map_epoch
+         << " to " << version << dendl;
+    return;
+  }
   dout(10) << __func__ << " loading version=" << version
            << " (was " << map.map_epoch << ")" << dendl;
   ceph::buffer::list bl;
@@ -383,6 +478,10 @@ void TSOMonitor::update_from_paxos(bool* need_bootstrap) {
   ceph_assert(err == 0);
   auto p = bl.cbegin();
   map.decode(p);
+  // Nothing to remember about the actives of removed domains.
+  lease::prune_absent(active_heard, [this](const std::string& domain) {
+    return map.domains.count(domain) > 0;
+  });
 }
 
 version_t TSOMonitor::get_trim_to() const {
@@ -408,7 +507,8 @@ bool TSOMonitor::is_member_live(const std::string& domain,
 
 bool TSOMonitor::grant_fresh_window(TSODomainState& d,
                                     const TSOMember& winner,
-                                    bool count_failover) {
+                                    bool count_failover,
+                                    uint64_t qwait_ms) {
   const uint64_t phys_base = now_wall_ms() << 18;
   uint64_t floor_ts = std::max(d.saved_upper_ts, phys_base);
   if (floor_ts == 0) {
@@ -432,6 +532,10 @@ bool TSOMonitor::grant_fresh_window(TSODomainState& d,
   d.active_instance_id = winner.instance_id;
   d.active_addr = winner.addr;
   d.active_lease_ttl_ms = d.lease_ttl_ms;
+  // R5: computed by the caller from the epoch being replaced, before any of
+  // it was overwritten here.
+  d.qwait_ms = qwait_ms;
+  d.quarantine_done = false;
 
   d.base_ts = floor_ts;
   d.upper_ts = d.base_ts + span;
@@ -451,6 +555,7 @@ bool TSOMonitor::grant_fresh_window(TSODomainState& d,
           << " addr=" << d.active_addr
           << " epoch=" << d.epoch
           << " active_ttl_ms=" << d.active_lease_ttl_ms
+          << " qwait_ms=" << d.qwait_ms
           << " ts=[" << d.base_ts << "," << d.upper_ts << ")"
           << " seq=[" << d.seq_base << "," << d.seq_upper << ")"
           << " failovers=" << d.failover_count << dendl;
@@ -514,7 +619,8 @@ bool TSOMonitor::elect_standby(const std::string& domain,
                                TSODomainState& d,
                                const std::string& exclude_member_id,
                                ceph::coarse_mono_clock::time_point now,
-                               bool count_failover) {
+                               bool count_failover,
+                               uint64_t qwait_ms) {
   const TSOMember* picked = nullptr;
   for (const auto& [id, m] : d.members) {
     if (id == exclude_member_id || !m.eligible) {
@@ -526,7 +632,7 @@ bool TSOMonitor::elect_standby(const std::string& domain,
     }
   }
   if (picked) {
-    return grant_fresh_window(d, *picked, count_failover);
+    return grant_fresh_window(d, *picked, count_failover, qwait_ms);
   }
   if (!d.active_id.empty()) {
     dout(5) << __func__ << " domain=" << domain
@@ -535,7 +641,9 @@ bool TSOMonitor::elect_standby(const std::string& domain,
     d.active_id.clear();
     d.active_instance_id = 0;
     d.active_addr.clear();
-    d.active_lease_ttl_ms = 0;
+    // active_lease_ttl_ms, qwait_ms and quarantine_done stay: the cleared
+    // active may still hold its lease, and the next promotion's qwait is
+    // computed from them.
     d.draining_epoch = 0;
     if (count_failover) {
       d.failover_count += 1;
@@ -546,7 +654,8 @@ bool TSOMonitor::elect_standby(const std::string& domain,
 }
 
 bool TSOMonitor::check_domain_timeouts(const std::string& domain,
-                                       ceph::coarse_mono_clock::time_point now) {
+                                       ceph::coarse_mono_clock::time_point now,
+                                       bool check_active) {
   auto dit = pending_map.domains.find(domain);
   if (dit == pending_map.domains.end()) {
     return false;
@@ -579,43 +688,54 @@ bool TSOMonitor::check_domain_timeouts(const std::string& domain,
     }
   }
 
-  // Check active leader lease expiry using effective_active_lease_ttl_ms() so
-  // the current epoch's fence can never shrink below the TTL granted to active_id.
-  if (!d.active_id.empty()) {
-    const uint64_t eff_ttl = d.effective_active_lease_ttl_ms();
-    BeaconKey active_key{domain, d.active_id, d.active_instance_id};
-    auto lbit = last_beacon.find(active_key);
-    if (lbit == last_beacon.end()) {
-      last_beacon[active_key] = now;
-    } else {
-      // Negative while the takeover grace runs: see on_restart().
-      const auto heard = std::max(lbit->second, takeover_grace_until);
-      auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - heard);
-      if (elapsed.count() >= static_cast<int64_t>(eff_ttl)) {
-        dout(2) << __func__ << " active leader lease expired: domain=" << domain
-                << " member=" << d.active_id
-                << " inst=" << d.active_instance_id
-                << " elapsed_ms=" << elapsed.count()
-                << " eff_ttl_ms=" << eff_ttl << dendl;
-        const std::string dead_id = d.active_id;
-        const uint64_t dead_inst = d.active_instance_id;
-        last_beacon.erase(lbit);
-        auto mit = d.members.find(dead_id);
-        if (mit != d.members.end() && mit->second.instance_id == dead_inst) {
-          d.members.erase(mit);
-        }
-        elect_standby(domain, d, dead_id, now, /*count_failover=*/true);
-        changed = true;
+  // The active is declared dead once this monitor (the leader) has not
+  // answered YES to a keepalive of it that reported a valid lease for the
+  // grace period. Safety does not depend on this: the successor waits out
+  // the old lease (qwait) before it serves. Only lease_check() decides this:
+  // it discounts the time this monitor could not listen (F6), which a
+  // tick() or a beacon queued behind a stall cannot know.
+  if (check_active && !d.active_id.empty()) {
+    const uint64_t grace = keepalive_grace_ms(d);
+    auto& lv = active_heard[domain];
+    const uint64_t silence = lv.silence_ms(d.epoch, d.active_id, d.active_instance_id, mono_ms(now));
+    // A monitor that has just become leader may simply not have been
+    // reachable by the active before: it waits min(grace, ttl / 2) first.
+    const uint64_t leading_for =
+        (leader_election_epoch == mon.get_epoch() && now > leader_since)
+            ? static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                  now - leader_since).count())
+            : 0;
+    if (lease::leader_declares_dead(silence, grace, d.effective_active_lease_ttl_ms(),
+                                    leading_for)) {
+      const lease::DomainView cur = view_of(&d);
+      const uint64_t qwait = lease::successor_qwait(cur);
+      dout(2) << __func__ << " active member silent: domain=" << domain
+              << " member=" << d.active_id
+              << " inst=" << d.active_instance_id
+              << " epoch=" << d.epoch
+              << " silence_ms=" << silence
+              << " grace_ms=" << grace
+              << " leading_for_ms=" << leading_for
+              << " successor qwait_ms=" << qwait << dendl;
+      const std::string dead_id = d.active_id;
+      const uint64_t dead_inst = d.active_instance_id;
+      last_beacon.erase({domain, dead_id, dead_inst});
+      auto mit = d.members.find(dead_id);
+      if (mit != d.members.end() && mit->second.instance_id == dead_inst) {
+        d.members.erase(mit);
       }
+      elect_standby(domain, d, dead_id, now, /*count_failover=*/true, qwait);
+      changed = true;
     }
   }
   return changed;
 }
 
-bool TSOMonitor::check_all_timeouts(ceph::coarse_mono_clock::time_point now) {
+bool TSOMonitor::check_all_timeouts(ceph::coarse_mono_clock::time_point now,
+                                    bool check_active) {
   bool changed = false;
   for (auto& [domain, _] : pending_map.domains) {
-    if (check_domain_timeouts(domain, now)) {
+    if (check_domain_timeouts(domain, now, check_active)) {
       changed = true;
     }
   }
@@ -624,9 +744,14 @@ bool TSOMonitor::check_all_timeouts(ceph::coarse_mono_clock::time_point now) {
 }
 
 void TSOMonitor::tick() {
-  if (!is_active() || !mon.is_leader() || !is_writeable()) {
+  if (!is_active()) {
     return;
   }
+  check_monitor_stall(ceph::coarse_mono_clock::now());
+  if (!mon.is_leader() || !is_writeable()) {
+    return;
+  }
+  schedule_lease_check();
   const auto now = ceph::coarse_mono_clock::now();
   const std::chrono::duration<double> mon_tick_interval(g_conf()->mon_tick_interval);
   if (last_beacon_check != ceph::coarse_mono_clock::zero() &&
@@ -683,6 +808,19 @@ void TSOMonitor::format_domain_reply(const std::string& domain,
       if (with_keys) {
         it->second.dump_keys(f.get());
       }
+      // When this monitor last answered YES to a keepalive of the active
+      // that reported a valid lease (-1: not since it started or since the
+      // epoch began).
+      const TSODomainState& d = it->second;
+      int64_t age = -1;
+      if (auto hit = active_heard.find(domain); hit != active_heard.end()) {
+        if (auto t = hit->second.last_heard(d.epoch, d.active_id, d.active_instance_id)) {
+          const uint64_t now = mono_ms(ceph::coarse_mono_clock::now());
+          age = now > *t ? static_cast<int64_t>(now - *t) : 0;
+        }
+      }
+      f->dump_int("keepalive_heard_age_ms", age);
+      f->dump_string("keepalive_heard_by", mon.name);
     } else {
       TSODomainState empty_domain;
       empty_domain.dump(f.get(), domain);
@@ -694,6 +832,92 @@ void TSOMonitor::format_domain_reply(const std::string& domain,
     f->close_section();
   }
   f->flush(out);
+}
+
+// `tso keepalive` from a ceph-tso daemon (R2). Every answer carries this
+// monitor's applied domain state (without key material: dump(), never
+// dump_keys()) and its applied monmap; YES iff both name the requester's
+// epoch, instance and monmap epoch. Map and monmap come from one snapshot:
+// we run under the monitor lock (Monitor::do_admin_command()).
+int TSOMonitor::handle_keepalive(const cmdmap_t& cmdmap, ceph::Formatter* f,
+                                 std::ostream& err) {
+  std::string domain;
+  std::string member_id;
+  int64_t instance_raw = 0;
+  int64_t epoch_raw = 0;
+  int64_t monmap_raw = 0;
+  cmd_getval(cmdmap, "domain", domain);
+  cmd_getval(cmdmap, "member_id", member_id);
+  cmd_getval(cmdmap, "instance_id", instance_raw);
+  cmd_getval(cmdmap, "epoch", epoch_raw);
+  cmd_getval(cmdmap, "monmap_epoch", monmap_raw);
+  const bool lease_valid = cmd_getval_or<bool>(cmdmap, "lease_valid", false);
+  if (domain.empty() || member_id.empty() || instance_raw <= 0 || epoch_raw < 0 ||
+      monmap_raw < 0) {
+    err << "domain, member_id, instance_id, epoch and monmap_epoch are required";
+    return -EINVAL;
+  }
+  const std::string drop = g_conf().get_val<std::string>("mon_tso_debug_drop_keepalive_from");
+  if (!drop.empty() && drop == member_id) {
+    err << "keepalive dropped (mon_tso_debug_drop_keepalive_from)";
+    return -EAGAIN;
+  }
+
+  const TSODomainState* d = nullptr;
+  if (!mon.is_synchronizing()) {  // a store being synced answers NO
+    if (auto it = map.domains.find(domain); it != map.domains.end()) {
+      d = &it->second;
+    }
+  }
+  const lease::DomainView v = view_of(d);
+  const uint64_t mm = mon.monmap->get_epoch();
+  const lease::KeepaliveRequest req{member_id, static_cast<uint64_t>(instance_raw),
+                                    static_cast<uint64_t>(epoch_raw),
+                                    static_cast<uint64_t>(monmap_raw)};
+  const char* no_reason = lease::keepalive_no_reason(v, mm, req, been_in_quorum);
+  const bool yes = no_reason == nullptr;
+  if (yes && lease_valid) {
+    note_active_heard(domain, member_id, req.instance_id, v.epoch);
+  }
+  dout(20) << __func__ << " domain=" << domain << " member=" << member_id
+           << " inst=" << req.instance_id << " epoch=" << req.epoch
+           << " monmap_epoch=" << req.monmap_epoch << " lease_valid=" << lease_valid
+           << " -> " << (yes ? "YES" : no_reason) << " (applied epoch=" << v.epoch
+           << " monmap_epoch=" << mm << ")" << dendl;
+
+  std::string members;
+  for (unsigned i = 0; i < mon.monmap->size(); ++i) {
+    if (i) {
+      members += ",";
+    }
+    members += mon.monmap->get_name(i);
+  }
+  f->open_object_section("tso_keepalive");
+  f->dump_bool("keepalive_yes", yes);
+  // Why the answer is NO ("not_in_quorum_yet", "no_domain", "epoch",
+  // "not_active", "monmap_epoch"); empty for YES.
+  f->dump_string("keepalive_no_reason", no_reason ? no_reason : "");
+  f->dump_string("mon_name", mon.name);
+  // Diagnostics: whether this monitor runs the leader's silence check now.
+  f->dump_bool("lease_check_armed", lease_check_event != nullptr);
+  f->dump_unsigned("monmap_epoch", mm);
+  f->dump_string("mon_members", members);
+  f->dump_unsigned("map_epoch", map.map_epoch);
+  f->dump_bool("domain_present", d != nullptr);
+  if (d) {
+    d->dump(f, domain);
+  } else {
+    TSODomainState empty_domain;
+    empty_domain.dump(f, domain);
+  }
+  f->close_section();
+  return 0;
+}
+
+void TSOMonitor::note_active_heard(const std::string& domain, const std::string& member_id,
+                                   uint64_t instance_id, uint64_t epoch) {
+  active_heard[domain].heard(epoch, member_id, instance_id,
+                             mono_ms(ceph::coarse_mono_clock::now()));
 }
 
 bool TSOMonitor::preprocess_query(MonOpRequestRef op) {
@@ -740,6 +964,27 @@ bool TSOMonitor::preprocess_command(MonOpRequestRef op) {
 
   if (prefix == "tso client-key") {
     return preprocess_client_key(op, cmdmap);
+  }
+
+  if (prefix == "tso beacon" && cmd_getval_or<bool>(cmdmap, "lease_valid", false)) {
+    // A second way to hear the active: its beacon carries the same "I hold
+    // a valid lease" flag as its keepalives. Recorded here, as early as this
+    // monitor sees it (also on a monitor that forwards it to the leader), so
+    // that one slow keepalive to the leader, or a slow tell command holding
+    // the leader's admin-socket thread, does not look like a dead daemon.
+    std::string domain;
+    std::string member_id;
+    cmd_getval(cmdmap, "domain", domain);
+    cmd_getval(cmdmap, "member_id", member_id);
+    const int64_t inst = cmd_getval_or<int64_t>(cmdmap, "instance_id", 0);
+    const int64_t ep = cmd_getval_or<int64_t>(cmdmap, "epoch", 0);
+    const std::string drop = g_conf().get_val<std::string>("mon_tso_debug_drop_keepalive_from");
+    auto it = map.domains.find(domain);
+    if ((drop.empty() || drop != member_id) && inst > 0 && ep > 0 && it != map.domains.end() &&
+        lease::report_is_current(view_of(&it->second), member_id, static_cast<uint64_t>(inst),
+                                 static_cast<uint64_t>(ep))) {
+      note_active_heard(domain, member_id, static_cast<uint64_t>(inst), static_cast<uint64_t>(ep));
+    }
   }
 
   // Mutating commands (tso beacon, tso fail, tso config, tso rm, tso
@@ -799,6 +1044,7 @@ bool TSOMonitor::prepare_command(MonOpRequestRef op) {
     const int64_t req_epoch_raw = cmd_getval_or<int64_t>(cmdmap, "epoch", 0);
     const uint64_t req_epoch = req_epoch_raw > 0 ? static_cast<uint64_t>(req_epoch_raw) : 0;
     const bool eligible = cmd_getval_or<bool>(cmdmap, "eligible", true);
+    const bool yield_done = cmd_getval_or<bool>(cmdmap, "done", false);
     const int64_t lease_ttl_raw = cmd_getval_or<int64_t>(cmdmap, "lease_ttl_ms", 0);
     const int64_t window_ms_raw = cmd_getval_or<int64_t>(cmdmap, "window_ms", 0);
     const int64_t seq_window_raw = cmd_getval_or<int64_t>(cmdmap, "seq_window", 0);
@@ -945,9 +1191,15 @@ bool TSOMonitor::prepare_command(MonOpRequestRef op) {
     }
 
     if (action == "yield") {
-      // Require EXACT active_instance_id match (never accept epoch-only spoofed yield).
-      const bool matches_active =
-          (d.active_id == member_id && d.active_instance_id == instance_id);
+      // R6: only a yield for the current epoch and its active instance; the
+      // yielder has fenced itself before sending it.
+      // A yield from the active instance always ends its term (it has
+      // fenced itself, or never served: one that is stopped before it
+      // learned its epoch names none). Its `done` counts only for the
+      // current epoch (R6): a stale one would let the successor skip a
+      // quarantine that is still owed.
+      const lease::DomainView cur = view_of(&d);
+      const bool matches_active = (d.active_id == member_id && d.active_instance_id == instance_id);
       const bool was_draining = (matches_active && d.epoch > 0 && d.draining_epoch == d.epoch);
       if (was_draining) {
         // Two-phase admin drain yield: leader fenced local RAM and remains alive as standby.
@@ -965,7 +1217,15 @@ bool TSOMonitor::prepare_command(MonOpRequestRef op) {
                 << " from active member=" << member_id
                 << " inst=" << instance_id
                 << " domain=" << domain << " epoch=" << d.epoch << dendl;
-        elect_standby(domain, d, member_id, now, /*count_failover=*/true);
+        // R6: the quarantine is skipped only for a yield that names the
+        // current epoch (a stale yield delivered again ends the term with
+        // the full qwait).
+        const uint64_t qwait =
+            lease::successor_qwait_after_yield(cur, member_id, instance_id, req_epoch, yield_done);
+        dout(2) << __func__ << " yield epoch=" << req_epoch << " done=" << yield_done
+                << " (current epoch=" << cur.epoch << " qwait_ms=" << cur.qwait_ms
+                << ") -> successor qwait_ms=" << qwait << dendl;
+        elect_standby(domain, d, member_id, now, /*count_failover=*/true, qwait);
         need_commit = true;
       }
     } else {
@@ -991,7 +1251,10 @@ bool TSOMonitor::prepare_command(MonOpRequestRef op) {
 
       if (d.active_id.empty()) {
         if (eligible) {
-          if (!grant_fresh_window(d, self_member, /*count_failover=*/false)) {
+          // A cleared active (no standby was left when it failed) may still
+          // hold its lease: the same qwait as for any successor.
+          const uint64_t qwait = lease::successor_qwait(view_of(&d));
+          if (!grant_fresh_window(d, self_member, /*count_failover=*/false, qwait)) {
             mon.reply_command(op, -ERANGE, "TSO timestamp or sequence space exhausted",
                               get_last_committed());
             return false;
@@ -1009,6 +1272,16 @@ bool TSOMonitor::prepare_command(MonOpRequestRef op) {
           // Active epoch is draining: withhold window extensions and reply with draining=true.
           dout(5) << __func__ << " draining active member=" << member_id
                   << " domain=" << domain << " epoch=" << d.epoch << dendl;
+        } else if (action == "quarantine_done") {
+          // R5: the active's quarantine is over, so only its own epoch can
+          // still hold a lease when it is replaced. Current epoch only.
+          if (lease::report_is_current(view_of(&d), member_id, instance_id, req_epoch) &&
+              !d.quarantine_done) {
+            dout(5) << __func__ << " quarantine done: member=" << member_id
+                    << " domain=" << domain << " epoch=" << d.epoch << dendl;
+            d.quarantine_done = true;
+            need_commit = true;
+          }
         } else if (action == "extend" || action == "extend_ts" || action == "extend_seq") {
           // Strict epoch + instance_id guard (verified by PChecker tcBuggyStaleExtend).
           // Hybrid TS and monotonic sequence windows extend independently so high-rate
@@ -1031,15 +1304,10 @@ bool TSOMonitor::prepare_command(MonOpRequestRef op) {
       }
     }
 
-    if (!need_commit && !leader_quorum_confirmed(now)) {
-      // We cannot tell whether we still lead the quorum, so the answer has to
-      // come out of a commit. One commit is enough to go back to the fast
-      // path: it shows that every quorum member accepted our proposal.
-      dout(5) << __func__ << " quorum not heard from within mon_lease; answering member="
-              << member_id << " domain=" << domain << " through paxos" << dendl;
-      need_commit = true;
-    }
-
+    // No lease comes from this reply (the daemon's lease comes from the
+    // keepalive answers of a majority of monitors), so an answer from the
+    // committed map in memory is fine even from a leader that may already
+    // have been replaced.
     if (!need_commit) {
       // Fast keepalive reply: zero MON 2PC quorum commit!
       ceph::buffer::list odata;
@@ -1084,9 +1352,10 @@ bool TSOMonitor::prepare_command(MonOpRequestRef op) {
       d.lease_ttl_ms = static_cast<uint64_t>(lease_ttl_raw);
       // Never shrink active_lease_ttl_ms for the currently active epoch; new TTL takes
       // effect on the next epoch grant while preserving safety for the active lease.
-      if (d.active_id.empty()) {
-        d.active_lease_ttl_ms = 0;
-      } else if (d.lease_ttl_ms > d.active_lease_ttl_ms) {
+      // An epoch's TTL only grows. With no active, active_lease_ttl_ms is
+      // the TTL of the last epoch (its active may still hold a lease) and
+      // is kept for the next promotion's qwait.
+      if (!d.active_id.empty() && d.lease_ttl_ms > d.active_lease_ttl_ms) {
         d.active_lease_ttl_ms = d.lease_ttl_ms;
       }
       need_commit = true;
@@ -1150,22 +1419,10 @@ bool TSOMonitor::prepare_command(MonOpRequestRef op) {
       return false;
     }
 
-    // A drained member gives up its lease early, on our word, and stays alive.
-    // Shortly after an election the leader we replaced may still be confirming
-    // that member's lease (see on_restart()), and it knows nothing of this
-    // drain: asked after the yield, it would tell the member to serve its old
-    // epoch again, next to the standby we promoted. Lease expiry waits that
-    // period out in check_domain_timeouts(); a drain has to be asked for again.
-    if (const auto now = ceph::coarse_mono_clock::now(); now < takeover_grace_until) {
-      const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
-          takeover_grace_until - now).count();
-      mon.reply_command(op, -EAGAIN,
-                        "a monitor election has just completed; retry in " +
-                        std::to_string(left / 1000 + 1) + "s",
-                        get_last_committed());
-      return false;
-    }
-
+    // The active fences itself and yields (its successor then needs no
+    // quarantine if the active's own was over); if it does not, it stops
+    // reporting a valid lease and the leader promotes a standby once the
+    // keepalive grace has passed, with the quarantine.
     // Unconditionally lease-safe two-phase failover (verified by ExternalConsistencySpec):
     // Mark current epoch draining so the active leader fences RAM and yields immediately
     // (~140-230 ms), or falls over automatically once effective_active_lease_ttl_ms expires.
@@ -1282,6 +1539,7 @@ bool TSOMonitor::prepare_command(MonOpRequestRef op) {
       r.saved_upper_ts = std::max({r.saved_upper_ts, d.saved_upper_ts, d.upper_ts});
       r.saved_seq_upper = std::max({r.saved_seq_upper, d.saved_seq_upper, d.seq_upper});
       r.removed_ms = now_wall_ms();
+      r.qwait_ms = std::max(r.qwait_ms, lease::successor_qwait(view_of(&d)));
       reply_msg += " (epoch, timestamp and sequence marks kept; --purge forgets them)";
     }
     pending_map.domains.erase(dit);

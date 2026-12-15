@@ -1650,3 +1650,39 @@ options:
   flags:
   - runtime
   min: 0
+- name: mon_tso_keepalive_grace_ms
+  type: uint
+  level: advanced
+  desc: How long the monitor leader waits for a keepalive from the active ceph-tso
+    daemon before it promotes a standby (0 = the lease TTL of the active's epoch)
+  long_desc: The active ceph-tso daemon renews its lease with every monitor (`tso
+    keepalive`), and every monitor remembers when it last heard from it that its
+    lease is valid. The leader promotes a standby once it has not heard so for this
+    long. Safety does not depend on it (a new active waits out the old lease before
+    it serves); a shorter grace replaces a dead daemon sooner, and a healthy one
+    that the leader cannot reach sooner too.
+  default: 0
+  services:
+  - mon
+  flags:
+  - runtime
+- name: mon_tso_debug_drop_keepalive_from
+  type: str
+  level: dev
+  desc: For tests, this monitor neither answers nor records `tso keepalive`
+    from the ceph-tso daemon with this member id
+  default:
+  services:
+  - mon
+  flags:
+  - runtime
+- name: mon_tso_debug_keepalive_delay_ms
+  type: uint
+  level: dev
+  desc: For tests, this monitor waits this long before it handles each `tso keepalive`
+    (as a slow tell command would hold its admin-socket thread)
+  default: 0
+  services:
+  - mon
+  flags:
+  - runtime

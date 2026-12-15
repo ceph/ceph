@@ -39,6 +39,8 @@
 #include <sstream>
 #include <string>
 #include <sys/random.h>
+#include <time.h>
+#include <vector>
 
 namespace rados::tso::detail {
 
@@ -391,6 +393,16 @@ inline uint64_t now_mono_ms() {
       duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
 }
 
+// CLOCK_BOOTTIME: monotonic, and keeps counting while the machine is
+// suspended (steady_clock does not), so a lease deadline taken from it never
+// outlives the lease across a suspend. The daemon's lease clock.
+inline uint64_t now_boot_ms() {
+  struct timespec ts;
+  ::clock_gettime(CLOCK_BOOTTIME, &ts);
+  return static_cast<uint64_t>(ts.tv_sec) * 1000ULL +
+         static_cast<uint64_t>(ts.tv_nsec) / 1000000ULL;
+}
+
 inline uint64_t now_mono_ns() {
   using namespace std::chrono;
   return static_cast<uint64_t>(
@@ -578,6 +590,8 @@ inline bool parse_domain_json(const std::string& json, DomainSnapshot& out,
             if (tok == "domain") { out.domain = val; recognized = true; }
             else if (tok == "active_id") { out.active_id = val; recognized = true; }
             else if (tok == "active_addr") { out.active_addr = val; recognized = true; }
+            else if (tok == "mon_name") { out.mon_name = val; }
+            else if (tok == "mon_members") { out.mon_members = val; }
             else if (tok == "auth_key" || tok == "auth_prev_key" || tok == "client_key") {
               if (auth) {
                 uint8_t* dst = tok == "auth_key" ? auth->key
@@ -620,6 +634,8 @@ inline bool parse_domain_json(const std::string& json, DomainSnapshot& out,
             else if (tok == "failover_count") { out.failover_count = num; recognized = true; }
             else if (tok == "mon_grants") { out.mon_grants = num; recognized = true; }
             else if (tok == "draining_epoch") { out.draining_epoch = num; recognized = true; }
+            else if (tok == "qwait_ms") { out.qwait_ms = num; }
+            else if (tok == "monmap_epoch") { out.monmap_epoch = num; }
             else if (tok == "auth_key_id") {
               out.auth_key_id = num;
               if (auth) auth->key_id = num;
@@ -631,10 +647,16 @@ inline bool parse_domain_json(const std::string& json, DomainSnapshot& out,
             i += 4;
             if (tok == "draining") { out.draining = true; recognized = true; }
             else if (tok == "auth_required") { out.auth_required = true; recognized = true; }
+            else if (tok == "quarantine_done") { out.quarantine_done = true; }
+            else if (tok == "keepalive_yes") { out.keepalive_yes = true; }
+            else if (tok == "domain_present") { out.domain_present = true; }
           } else if (i + 5 <= n && json.compare(i, 5, "false") == 0) {
             i += 5;
             if (tok == "draining") { out.draining = false; recognized = true; }
             else if (tok == "auth_required") { out.auth_required = false; recognized = true; }
+            else if (tok == "quarantine_done") { out.quarantine_done = false; }
+            else if (tok == "keepalive_yes") { out.keepalive_yes = false; }
+            else if (tok == "domain_present") { out.domain_present = false; }
           }
         }
       }
@@ -644,6 +666,40 @@ inline bool parse_domain_json(const std::string& json, DomainSnapshot& out,
   }
   out.valid = recognized;
   return out.valid;
+}
+
+// `mon dump -f json`: the monmap epoch and the monitors' names.
+inline bool parse_mon_dump(const std::string& json, uint64_t& epoch,
+                           std::vector<std::string>& names) {
+  epoch = 0;
+  names.clear();
+  const size_t e = json.find("\"epoch\":");
+  if (e == std::string::npos) return false;
+  epoch = std::strtoull(json.c_str() + e + 8, nullptr, 10);
+  const size_t mons = json.find("\"mons\":");
+  if (mons == std::string::npos) return false;
+  size_t i = mons;
+  const std::string key = "\"name\":\"";
+  while ((i = json.find(key, i)) != std::string::npos) {
+    i += key.size();
+    const size_t end = json.find('"', i);
+    if (end == std::string::npos) return false;
+    names.push_back(json.substr(i, end - i));
+    i = end;
+  }
+  return epoch > 0 && !names.empty();
+}
+
+inline std::vector<std::string> split_commas(const std::string& s) {
+  std::vector<std::string> out;
+  size_t i = 0;
+  while (i <= s.size() && !s.empty()) {
+    const size_t c = s.find(',', i);
+    out.push_back(s.substr(i, c == std::string::npos ? std::string::npos : c - i));
+    if (c == std::string::npos) break;
+    i = c + 1;
+  }
+  return out;
 }
 
 inline int mon_query_status(const MonChannel& mon,

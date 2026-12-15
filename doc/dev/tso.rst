@@ -28,15 +28,17 @@ Instead, Ceph separates the **control plane** from the **data plane**:
 
    Routine 500 ms keepalive beacons (``tso beacon action=heartbeat``) carry
    ``FLAG_NOAUDIT | FLAG_HIDDEN`` and update leader-only monotonic timestamps
-   (``last_beacon``) in MON RAM with **zero** MON 2PC quorum commits and
+   in MON RAM with **zero** MON 2PC quorum commits and
    **zero** ``LogMonitor`` audit-log entries. ``Monitor::handle_command()``
    writes no audit entry for a ``FLAG_NOAUDIT`` command at any level and logs
    the command at debug level 20 instead of 0: an audit entry is a cluster-log
    entry that the ``LogMonitor`` commits through Paxos, so auditing the
    beacons would put a commit behind every keepalive after all. (A beacon that
-   is refused for lack of capabilities is still audited.) The MON leader
-   answers a keepalive from RAM only while it has recent proof that its quorum
-   still follows it; see *MON Leader Changes* below.
+   is refused for lack of capabilities is still audited.) The lease itself
+   comes from ``tso keepalive``, which the active sends to every monitor and
+   which each monitor answers alone, from its applied map, without a commit;
+   no monitor vouches for a lease on its own, the leader included. See *The
+   Majority Lease* below.
 
 2. **Data Plane (``rados::tso::Server`` / ``ceph-tso``):**
    The MON-elected active leader serves hot-path allocations strictly from
@@ -86,9 +88,9 @@ Every safety property enforced in ``TSOMonitor.cc``, ``TsoServer.cc``, and
   ``now_mono_ms() >= lease_deadline_ms_`` (re-checked after ``fetch_add``/CAS),
   or whenever ``req.expected_epoch > active_epoch_`` (rejecting with
   ``TSO_NOT_LEADER`` across UDP, TCP, and local allocation paths).
-  ``lease_deadline_ms_`` is computed from the monotonic timestamp sampled
-  *before* sending the MON beacon RPC so network RTT can never inflate a
-  leader's local lease window.
+  ``lease_deadline_ms_`` is computed from the ``CLOCK_BOOTTIME`` time sampled
+  *before* sending each keepalive (rule R3 below), so network RTT can never
+  inflate a leader's local lease window.
 
 * **Lease-Fenced Instance-ID Isolation on Same-ID Restart / Duplicate:**
   Each ``Server`` instance generates a unique 62-bit ``instance_id`` at boot,
@@ -111,11 +113,12 @@ Every safety property enforced in ``TSOMonitor.cc``, ``TsoServer.cc``, and
   ``ceph tso fail [domain]`` never promotes a standby while the previous leader
   still holds a live local lease. Instead, ``TSOMonitor`` commits
   ``draining_epoch = epoch``, stops renewing the active leader's lease, and
-  sets ``draining: true`` in beacon replies. A healthy active leader immediately
-  fences its local RAM and responds with ``action=yield``, promoting a standby
-  in ~150--250 ms with **zero** dual-leader overlap; a partitioned/hung leader
-  falls over automatically once ``effective_active_lease_ttl_ms`` elapses
-  (strictly after its shorter local ``safe_ttl`` has expired).
+  sets ``draining: true`` in beacon and keepalive answers. A healthy active
+  leader fences its lease and its serving threads and only then responds with
+  ``action=yield``, promoting a standby in ~150--400 ms with **zero**
+  dual-leader overlap; a partitioned/hung leader stops reporting a valid lease
+  and is replaced after the keepalive grace, its successor waiting out the
+  quarantine (rule R5 below).
 
 * **Settings Belong to the Operator Once a Domain Exists:**
   The ``lease_ttl_ms``, ``window_ms`` and ``seq_window`` that a beacon carries
@@ -136,69 +139,144 @@ Every safety property enforced in ``TSOMonitor.cc``, ``TsoServer.cc``, and
   they are purged, and ``ceph tso status`` lists them under ``removed``.
 
 * **Graceful ``SIGTERM`` Yield:**
-  On ``stop()``, ``Server`` clears ``active_epoch_``, ``upper_ts_``, and
-  ``lease_deadline_ms_`` in RAM *before* sending ``tso beacon action=yield`` so
-  a live standby takes over in ~110--140 ms with zero overlap.
+  On ``stop()``, ``Server`` shuts its lease down for good (no answer
+  arriving later can arm it again) and clears ``active_epoch_``,
+  ``upper_ts_``, and ``lease_deadline_ms_`` in RAM *before* sending ``tso
+  beacon action=yield`` so a live standby takes over in ~0.3--0.4 s with zero
+  overlap, and without a quarantine when the yield qualifies (rule R6
+  below).
 
-* **MON Leader Changes:**
-  A Paxos leader renews its own read lease without waiting for its peons, so a
-  leader that has lost them keeps answering reads until its ``lease_ack`` or
-  ``accept`` timeout fires, 10 s and more after the last contact with default
-  settings. A keepalive answered in that state lets a daemon serve for another
-  lease TTL while the remaining monitors elect a leader that is about to
-  promote a standby. Two rules close that window, and neither depends on
-  other Paxos traffic happening to be in flight:
+* **The Majority Lease (``src/tso/lease.h``):**
+  The active daemon holds its lease from a majority of monitors, not from the
+  leader. It sends ``tso keepalive`` (a ``FLAG_NOAUDIT`` command, answered by
+  the monitor it is sent to, under the monitor lock, from its applied map, in
+  or out of quorum, never forwarded and without Paxos) to every monitor of the
+  monmap it holds, one thread per monitor, every
+  ``min(tso_heartbeat_ms, ttl / 4)``. Each thread has a cluster handle of its
+  own whose monitor session is pinned to its monitor
+  (``mon_client_target_rank``), and sends the command over that
+  authenticated session (``Monitor::handle_command()`` answers it before any
+  forwarding or Paxos dispatch). It is not sent as a tell command: a tell
+  command opens a new connection and authenticates for every call, which
+  takes a new ``global_id``, and a monitor assigns none while it is in an
+  election (and none while its preallocated range is exhausted), so the
+  keepalives would go unanswered by every monitor for the length of each
+  election. (``ceph tell mon.X tso keepalive ...`` and the admin socket
+  still answer it, for tests and diagnostics.) The rules, as checked in the P model
+  (``src/tso/model/README.md``, "Majority-lease proposal"):
 
-  * The leader answers a keepalive from RAM only while
-    ``Paxos::get_quorum_acked_stamp()`` is less than ``mon_lease`` (5 s) old,
-    that is, while every quorum member has acknowledged a lease or accepted a
-    value that was sent within the last ``mon_lease``. Otherwise the keepalive
-    is answered through a commit, which completes only if every quorum member
-    still accepts this leader's proposals, and which renews the stamp.
-    For this purpose a Peon's lease ack names the lease it acknowledges (it
-    returns the lease's ``lease_timestamp``, a field of the ack that nothing
-    read before), and only an ack that names the lease in force counts: Paxos'
-    own ``acked_lease`` accepts an ack for whatever lease is current when it
-    arrives, which says nothing about when a delayed ack was sent.
-  * A monitor that wins an election observes a takeover grace of
-    ``mon_lease + mon_clock_drift_allowed`` (``TSOMonitor::on_restart()``).
-    Every quorum that elects a new leader contains a member of the previous
-    leader's quorum, and that member sent its last ack or accept before it
-    joined the election; so ``mon_lease`` is how long after the new leader's
-    victory, at most, the previous leader can go on answering keepalives from
-    RAM, and ``mon_clock_drift_allowed`` covers the error between the two
-    monitors' clocks. During the grace the new leader
+  * **R2, the monitor's answer.** YES iff the monitor's *applied* map has
+    ``epoch > 0`` and exactly the request's epoch, member and instance as the
+    active, its applied monmap epoch equals the request's, and the monitor
+    process has been in a quorum with Paxos active at least once since it
+    started. Until then it answers NO with ``keepalive_no_reason``
+    ``not_in_quorum_yet``: a monitor whose store was emptied and synced from
+    a lagging peer, or that restarted while the others were down, may hold an
+    older state than one it answered from before (model variant B6). Every
+    answer carries the applied domain state (``dump()``, never the keys) and
+    the applied monmap (epoch and member names).
+  * **R3, the deadline.** Per monitor the daemon keeps the latest *send* time
+    of a keepalive answered YES for exactly its (epoch, instance, monmap
+    epoch). Deadline = the m-th most recent of those (m = majority of its
+    monmap) + ``safe_ttl`` (the TTL less ``max(200 ms, ttl / 5)``). Adopting a
+    newer monmap clears that set and keeps the deadline as a floor; a newer
+    epoch clears everything. YESes of two monmaps never count together. The
+    clock is ``CLOCK_BOOTTIME``, which keeps counting through a suspend, and
+    the check stays atomic with issuing, as before.
+  * **R5, the quarantine.** The active of epoch E serves only from (the latest
+    receive time among the YES answers that first formed a majority) +
+    ``qwait(E)``. The leader commits ``qwait`` with the epoch:
+    ``qwait(E+1) = quarantine_done(E) ? ttl(E) : max(ttl(E), qwait(E))``, 0
+    for a domain's first epoch. ``quarantine_done`` is committed once the
+    active reports (``tso beacon action=quarantine_done``) that its own
+    quarantine is over. While it waits, the new active answers clients
+    ``TSO_LEASE_EXPIRED`` (tagged in version 2), which they retry.
+  * **R6, yield.** ``stop()`` and a drain fence the lease and the serving
+    threads, and only then ask for ``tso beacon action=yield`` with ``done``
+    (the yielder's own quarantine was over). The successor skips the
+    quarantine iff the yield names the current epoch and instance and (it
+    carries ``done`` or the epoch's ``qwait`` is 0). Any other yield of the
+    active instance (one delivered again after the same instance was made
+    active in a later epoch) ends the term with the full ``qwait``.
+  * **The leader's part.** It no longer vouches for any lease, so it no longer
+    waits for one before promoting: safety comes from the successor's
+    quarantine. Every monitor records when it last heard the active report a
+    valid lease, from the active's keepalives and from its beacons (both carry
+    ``lease_valid``; a beacon is recorded in ``preprocess_command()``, also by
+    a monitor that forwards it), so a newly elected leader already knows. The
+    leader promotes a standby once the active has not been heard for
+    ``mon_tso_keepalive_grace_ms`` (0: the TTL of the active's epoch), on
+    ``tso fail``, or on a yield. Its silence check runs every
+    ``clamp(grace / 8, 50 ms, 1 s)``, only while some domain has an active; a
+    check that runs late (the timer and the keepalive handler both wait for
+    the monitor lock) does not count the time it was late by as silence; and
+    a monitor that has just become leader waits ``min(grace, ttl / 2)`` before
+    it declares an active dead, however long its own record says the active
+    has been silent.
+  * **Monitor guarantees the argument needs.** A Paxos version commits only
+    after every quorum member accepted it, and a peon accepts v+1 only after
+    it applied v (see the NOTE in ``Paxos::handle_accept()``), so a majority
+    has applied a promotion before anything later commits. A monitor's
+    applied TSO map never moves back (``update_from_paxos()`` refuses an older
+    version). Monmap changes are one member at a time.
 
-    * counts an active member's lease TTL from the end of the grace at the
-      earliest (``check_domain_timeouts()``), and
-    * refuses ``ceph tso fail`` with ``-EAGAIN``. A drained daemon gives up its
-      lease on the new leader's word and stays alive; the previous leader
-      knows nothing of the drain and, asked afterwards, would tell the daemon
-      to serve its old epoch again, next to the promoted standby.
+  The safety argument: the successor's majority intersects every majority
+  that vouched for an older epoch; each monitor of the intersection applied
+  the promotion before it answered the successor, so every YES it gave the
+  older active was sent before the successor's majority was received, and the
+  older active's deadline (one ``safe_ttl`` after a send it counts) has
+  passed ``ttl`` after that receive time. ``qwait`` carries this over chains
+  of promotions in which an active died inside its own quarantine.
 
-    A daemon that yields because it is shutting down is not delayed: it does
-    not come back.
+* **Monitor Elections and Failover Times:**
+  A monitor election does nothing to a healthy active: the monitors answer
+  keepalives from their applied maps in or out of quorum, so while a
+  majority of them runs, the active keeps its lease through the election.
+  What it cannot get without a leader is a window extension, which is a
+  commit; it asks for one when half of ``tso_window_ms`` is left, so it
+  serves through a leaderless time of up to ``tso_window_ms / 2`` (15 s by
+  default) at the least. The new leader starts with what it recorded itself
+  of the active's keepalives and beacons, and waits ``min(grace, ttl / 2)``
+  before it trusts that record.
 
-  A keepalive that the previous leader still answers was therefore sent less
-  than ``mon_lease`` after the new leader won, the daemon stops serving
-  ``safe_ttl`` after sending it, and the new leader promotes nobody before
-  the grace + TTL. Neither bound depends on how long a message takes or on
-  the monitors' wall clocks. The price is that an active daemon which dies
-  shortly before a MON election, or in the 5 s after it, is replaced up to 5 s
-  later than it otherwise would be.
+  With ``tso_lease_ttl_ms`` = 3000 (the default) and the grace at its
+  default (the TTL), a daemon is replaced about ``grace + qwait`` = 2 x TTL
+  after it dies: the leader promotes a standby once the active has not been
+  heard for 3 s, and the standby serves 3 s after a majority answered it
+  (measured: 5.9 to 6.1 s from ``SIGKILL`` to the first timestamp the
+  successor serves on three monitors). A graceful stop or ``ceph tso fail``
+  hands over without a quarantine (about 0.4 s measured). The daemon sends
+  a keepalive to every monitor every ``min(tso_heartbeat_ms, ttl / 4)``
+  (500 ms) and holds its lease for ``safe_ttl`` = 2.4 s after the send time
+  of the m-th most recent YES, so it keeps serving through three keepalive
+  rounds that no majority answers, and stops on the fourth.
 
-* **MON Leader Failover Continuity:**
-  Default ``tso_lease_ttl_ms = 25000`` (local ``safe_ttl = 20000`` ms) and
-  ``tso_window_ms = 30000`` exceed measured 3-MON ``Elector`` + Paxos Phase 1
-  recovery (~15 s) while staying below the ``30000`` ms default client
-  ``failover_timeout_ms`` (so hard daemon crashes also recover without
-  ``-ETIMEDOUT``). Operators who prefer faster hard crash-restart recovery over
-  zero-stall MON elections may tune ``tso_lease_ttl_ms`` lower (for example
-  5--10 s) alongside ``failover_timeout_ms``. In ``TSOMonitor::on_restart()``,
-  ``synchronize_last_beacon()`` resets leader-RAM liveness timers to ``now`` so
-  a newly elected MON leader does not falsely expire healthy TSO daemons;
-  active TSO daemons continue serving out of their committed RAM windows with
-  zero data-plane stall.
+* **Operator Notes:**
+
+  * The active must reach a majority of the monitors (2 of 3, 3 of 5). An
+    active that reaches only a minority stops serving within its TTL, even
+    when the monitor it reaches is the leader, and is replaced.
+  * A change of a domain's ``lease_ttl_ms`` applies from the next epoch (an
+    increase also raises the current epoch's TTL at once; a decrease never
+    shortens it). The first failover after lowering the TTL therefore still
+    waits the old TTL (grace and quarantine both use the TTL of the epoch
+    being replaced). ``ceph tso fail`` starts the next epoch through a yield,
+    without a quarantine, and so applies the new TTL at once.
+  * A monitor answers ``tso keepalive`` under its monitor lock. A
+    long-running command on a monitor (a large ``ceph tell mon.X ...`` or an
+    admin socket command that holds the lock) delays that monitor's answers
+    by as long; the active does not mind one slow monitor while the others
+    form a majority, but two slow monitors of three stop it after
+    ``safe_ttl``.
+  * The daemon keeps one authenticated session per monitor for its
+    keepalives (one more cluster handle per monitor, with its own messenger
+    threads), with every monitor of ``mon dump`` as its ``mon_host``; while
+    it cannot open one, it falls back to tell commands, which authenticate for every
+    call and so go unanswered during monitor elections (and while the
+    monitors' range of global ids is exhausted, 3 to 4.6 s at a time when
+    measured under a storm of new connections). With the default 3 s TTL the
+    active then stops serving through every election that lasts longer than
+    2.4 s.
 
 Multi-Core ``SO_REUSEPORT`` Linearizability
 ===========================================
@@ -372,13 +450,13 @@ Observability
 * **Health checks** (``TSO_DOWN``, ``TSO_INSUFFICIENT_STANDBY``; see
   :ref:`health-checks`) are computed by ``TSOMonitor::get_tso_health()`` from
   the TSO map alone and written by ``encode_pending()`` into the same
-  transaction as the map. They do not use the leader's ``last_beacon`` RAM,
-  which a new leader starts without and treats as fresh during the takeover
-  grace: the map already turns liveness into facts once that is safe (lease
-  expiry clears ``active_id`` or promotes a standby; standbys are pruned after
-  three TTLs). So the checks are the same on every monitor and across leader
-  changes, need no grace of their own, and never cause a commit in the
-  keepalive path. ``tick()`` proposes on its own only when the committed checks
+  transaction as the map. They do not use what a monitor records in RAM of the
+  active's keepalives, which differs between monitors and which a new leader
+  trusts only after a wait: the map already turns liveness into facts (the
+  leader's silence check promotes a standby or clears ``active_id``; standbys
+  are pruned after three TTLs). So the checks are the same on every monitor
+  and across leader changes, need no grace of their own, and never cause a
+  commit in the keepalive path. ``tick()`` proposes on its own only when the committed checks
   differ from those of the map, which happens after a change of
   ``mon_tso_standby_count_wanted``. The summaries carry no count: the monitor
   logs every summary change to the cluster log, which the LogMonitor commits,
@@ -400,6 +478,17 @@ Observability
   marks the beacon in flight, and once it is older than the lease TTL the
   daemon holds, ``beacon_state`` is ``waiting`` and the wait is logged. This is
   reporting only: leases, timeouts and failover are unchanged.
+* **Keepalives:** every answer to ``tso keepalive`` carries
+  ``keepalive_yes``, ``keepalive_no_reason`` (``not_in_quorum_yet``,
+  ``no_domain``, ``epoch``, ``not_active``, ``monmap_epoch``; empty for YES),
+  the monitor's name, monmap epoch and members, ``lease_check_armed``
+  (whether this monitor runs the leader's silence check now) and the applied
+  domain state without keys. ``tso status`` on the daemon's admin socket
+  shows the lease: the monmap epoch it holds, the YES count and the majority
+  it needs, the per-monitor send time of the latest YES, ``qwait_ms``,
+  ``quarantine_done`` and ``quarantine_remaining_ms``. The leader logs, at
+  level 2, every active it declares dead, with the silence it measured and
+  how long it had been leader.
 * **Service map:** ``TsoDaemonMetrics`` registers the daemon as
   ``tso.<librados instance id>`` with ``service_daemon_register()`` and sends
   ``service_daemon_update_status()`` when its state (active/standby, epoch)
@@ -434,13 +523,24 @@ Formal Verification and Testing
   hardening regressions (capabilities, spoofed and duplicate beacons, an audit
   log free of beacons, operator settings surviving a daemon restart, and
   ``tso rm`` keeping a domain's marks). With ``--test-mon-crash`` on three or
-  more monitors it first splits the monitors with ``SIGSTOP`` (T0a, T0b): a
-  leader that has lost its peons must let every lease run out within
-  ``mon_lease`` + TTL, the leader elected in place of a stopped one must not
-  promote a standby before ``mon_lease`` + TTL, and the stopped monitor and
-  daemon must not serve again when they wake up; T0c checks that the TSO
-  health checks do not change across such a leader change and the failover
-  the new leader completes. T11 covers the health checks (raise, clear,
+  more monitors it first splits the monitors with ``SIGSTOP``: T0a cuts the
+  leader off from its peons, and the active, which then hears YES from a
+  minority only, must stop serving within its safe TTL and serve again in the
+  same epoch once a majority answers; T0b stops the leader and the active
+  together, and the new leader must promote the standby within the grace
+  after its election, the standby must wait out its quarantine, and the old
+  active, resumed, must not serve a single request; T0c checks that the TSO
+  health checks do not change across a leader change and the failover the
+  new leader completes. R1 to R9 are one case per review fix of the
+  majority lease that lives in monitor or daemon glue, and L1 to L8 cover
+  the lease itself on three monitors (leader monitor killed, active killed,
+  both, active stopped and resumed, a wrong promotion, an active that reaches
+  only the leader, graceful yields inside and outside a quarantine, and a
+  monmap change). The lease cases that are about safety run the daemons with
+  ``--tso_step_down=false``, so a daemon that learns of a newer epoch does not
+  stop early and hide a lease bug; a UDP probe then checks that no answer of
+  an older epoch was sent after the first answer of a newer one.
+  ``unittest_tso_lease`` checks the rules of ``src/tso/lease.h`` one by one. T11 covers the health checks (raise, clear,
   ``mon_tso_standby_count_wanted``, failovers without a change, ``tso rm``,
   no TSO commit in steady state), T12 the ``ceph-tso`` perf counters and T13
   the reporting of refused beacons (``EACCES``, ``EEXIST``).

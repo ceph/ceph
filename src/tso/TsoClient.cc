@@ -580,9 +580,11 @@ struct ClientCore {
     }
 
     const uint64_t now_m = now_mono_ms();
-    if (force_mon_refresh && last_mon_refresh_ms_ > 0 && now_m - last_mon_refresh_ms_ < 25) {
-      // Rate-limit repeated MON refreshes (e.g. instant ECONNREFUSED during SIGKILL failover)
-      // so a client cannot storm ceph-mon while waiting for leader lease expiry.
+    if (force_mon_refresh && last_mon_refresh_ms_ > 0 &&
+        now_m - last_mon_refresh_ms_ < mon_refresh_interval_ms_) {
+      // Rate-limit repeated MON refreshes (e.g. instant ECONNREFUSED during SIGKILL failover,
+      // or TSO_LEASE_EXPIRED from a new active in its quarantine) so a client cannot storm
+      // ceph-mon while it waits: see the back-off below.
       addr_out = leader_addr_;
       gen_out = cur_gen;
       return !leader_addr_.empty();
@@ -598,6 +600,19 @@ struct ClientCore {
     }
     if (snap.epoch > 0) {
       atomic_fetch_max(max_seen_epoch_, snap.epoch);
+    }
+    // While the monitors' answer stays the same (the active has died and is
+    // not replaced yet, or a new active waits out its quarantine, up to two
+    // lease TTLs), ask them half as often each time, down to once per 200 ms;
+    // as often as every 25 ms again once the answer changes. A daemon in its
+    // quarantine is retried by the request loops on their own (every 50 ms),
+    // without asking the monitors.
+    if (snap.epoch == last_refresh_epoch_ && snap.active_addr == last_refresh_addr_) {
+      mon_refresh_interval_ms_ = std::min<uint64_t>(mon_refresh_interval_ms_ * 2, kMonRefreshMaxMs);
+    } else {
+      mon_refresh_interval_ms_ = kMonRefreshMinMs;
+      last_refresh_epoch_ = snap.epoch;
+      last_refresh_addr_ = snap.active_addr;
     }
     apply_auth_snapshot_locked(snap, refetch_key);
     if (snap.active_addr != leader_addr_) {
@@ -1219,6 +1234,12 @@ struct ClientCore {
   mutable std::mutex leader_mu_;
   std::string leader_addr_;
   uint64_t last_mon_refresh_ms_ = 0;
+  // Back-off of the forced refreshes (leader_mu_): see ensure_leader_or_refresh().
+  static constexpr uint64_t kMonRefreshMinMs = 25;
+  static constexpr uint64_t kMonRefreshMaxMs = 200;
+  uint64_t mon_refresh_interval_ms_ = kMonRefreshMinMs;
+  uint64_t last_refresh_epoch_ = 0;
+  std::string last_refresh_addr_;
   std::atomic<uint64_t> leader_gen_{0};
 
   std::mutex tcp_mu_;

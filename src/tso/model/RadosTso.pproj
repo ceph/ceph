@@ -5,9 +5,14 @@
     <PFile>./PSrc/TSOMonitor.p</PFile>
     <PFile>./PSrc/TSOServer.p</PFile>
     <PFile>./PSrc/TSOClient.p</PFile>
+    <PFile>./PSrc/LeaseTypes.p</PFile>
+    <PFile>./PSrc/LeaseMon.p</PFile>
+    <PFile>./PSrc/LeaseHost.p</PFile>
+    <PFile>./PSrc/LeaseClient.p</PFile>
     <PFile>./PSpec/SafetySpecs.p</PFile>
     <PFile>./PTst/TestDriver.p</PFile>
     <PFile>./PTst/TestCases.p</PFile>
+    <PFile>./PTst/LeaseTestCases.p</PFile>
   </InputFiles>
   <OutputDir>./PGenerated/</OutputDir>
 </Project>

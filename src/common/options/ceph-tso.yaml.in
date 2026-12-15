@@ -53,16 +53,23 @@ options:
 - name: tso_lease_ttl_ms
   type: uint
   level: advanced
-  desc: MON lease TTL in milliseconds for the active TSO leader
+  desc: Lease TTL in milliseconds of the active TSO daemon (applied when the domain is created)
   long_desc: >-
-    Duration before ceph-mon fails over an unresponsive active TSO leader to a
-    live standby. The default (25000 ms, giving a 20000 ms local safe_ttl)
-    exceeds measured 3-MON leader crash election latency (~15 s) so a live MON
-    leader failure causes zero data-plane TSO stall while staying below the
-    30000 ms default client failover timeout (planned SIGTERM yields and admin
-    drain rotations hand off in ~120-230 ms). Operators who prefer faster hard
-    crash-restart recovery over zero-stall MON elections may lower this value.
-  default: 25000
+    The active daemon renews its lease with every monitor (tso keepalive,
+    every min(tso_heartbeat_ms, TTL / 4)) and serves for safe_ttl = TTL -
+    max(200 ms, TTL / 5) after the send time of the keepalive that completed
+    its latest majority of YES answers. The monitor leader promotes a standby
+    once it has not heard the active for mon_tso_keepalive_grace_ms (0: the
+    TTL), and the standby waits the TTL again (its quarantine) before it
+    serves, so a dead daemon is replaced about two TTLs after it died; a
+    graceful stop or `ceph tso fail` hands over in well under a second. With
+    the default (3000 ms) a daemon is replaced in about 6 s and keeps serving
+    through three keepalive rounds that no majority answers. A monitor
+    election does not interrupt a healthy active (the monitors answer
+    keepalives out of quorum too), so the TTL need not cover one. Used when
+    the daemon creates its domain; afterwards `ceph tso config` sets it, and a
+    lower value applies from the next epoch.
+  default: 3000
   min: 500
   max: 120000
   services:
@@ -71,6 +78,11 @@ options:
   type: uint
   level: advanced
   desc: Disjoint hybrid TSO window span in milliseconds granted per MON 2PC commit
+  long_desc: >-
+    The active asks for an extension (a commit) when half of the window is
+    left, so it keeps serving through a time without a monitor leader of at
+    least half the window. After a failover, timestamps may run ahead of the
+    wall clock by up to the window.
   default: 30000
   min: 1000
   max: 600000
@@ -96,7 +108,12 @@ options:
 - name: tso_heartbeat_ms
   type: uint
   level: advanced
-  desc: Keepalive beacon interval in milliseconds from ceph-tso to ceph-mon
+  desc: Interval in milliseconds of ceph-tso's beacons to the monitors, and the longest interval of its keepalives
+  long_desc: >-
+    The beacon (tso beacon, through the monitor session) registers the daemon
+    and carries extensions, yields and reports; the keepalives (tso keepalive,
+    to every monitor) renew the lease and are sent every min(this, TTL / 4).
+    A value above half the lease TTL is replaced by min(500, TTL / 4).
   default: 500
   min: 100
   max: 30000
@@ -109,5 +126,53 @@ options:
   default: 4
   min: 1
   max: 32
+  services:
+  - ceph-tso
+- name: tso_step_down
+  type: bool
+  level: dev
+  desc: Stop serving at once on learning that another daemon holds a newer epoch
+  long_desc: >-
+    On (the default), an active ceph-tso daemon that learns of a newer epoch of
+    its domain stops serving at once. Off, it keeps serving its epoch until its
+    own lease deadline: safety then rests on the majority lease alone, which is
+    what the lease tests want (step-down hides lease bugs). For tests only.
+  default: true
+  services:
+  - ceph-tso
+- name: tso_debug_tell_keepalives
+  type: bool
+  level: dev
+  desc: Send keepalives as tell commands (a new connection and authentication per call)
+  long_desc: >-
+    For measurements only. By default every keepalive poller keeps an
+    authenticated session with its monitor; a tell command authenticates for
+    every call, which a monitor cannot do during an election or while its
+    range of global ids is exhausted.
+  default: false
+  services:
+  - ceph-tso
+- name: tso_debug_drain_pause_ms
+  type: uint
+  level: dev
+  desc: For tests, pause this long between fencing the active and asking the
+    monitors for the yield during a drain (`tso fail`)
+  default: 0
+  services:
+  - ceph-tso
+- name: tso_debug_fail_mon_dump
+  type: uint
+  level: dev
+  desc: For tests, fail this many of the daemon's first `mon dump` requests (the
+    monmap it sends its first keepalives to)
+  default: 0
+  services:
+  - ceph-tso
+- name: tso_debug_fail_keepalive_handle
+  type: bool
+  level: dev
+  desc: For tests, fail to open the cluster handle the keepalives use (start-up
+    then fails)
+  default: false
   services:
   - ceph-tso

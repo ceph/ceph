@@ -4,14 +4,14 @@ End-to-end live integration, failover, linearizability, and performance suite
 for Ceph MON TSOMonitor (PAXOS_TSO), librados-tso, and standalone ceph-tso daemons.
 
 Tests:
-  T0a: MON leader cut off from its peons (SIGSTOP) stops renewing ceph-tso leases within mon_lease
-  T0b: MON leader + active daemon stopped: the new MON leader waits mon_lease + TTL before it
-       promotes a standby and refuses `tso fail` meanwhile; the old pair does not serve again
-       when it wakes up
-  T0c: TSO health checks unchanged across a MON leader change, its takeover grace, the
-       failover the new leader completes, and the old leader's return
-       (T0a/T0b/T0c need --test-mon-crash and >= 3 MONs, and run first: T0a/T0b need a
-       Paxos that nothing else is proposing to)
+  T0a: MON leader cut off from its peons (SIGSTOP): the active, hearing YES from a minority only,
+       stops serving within its safe TTL and serves again in the same epoch once a majority answers
+  T0b: MON leader + active daemon stopped: the new leader promotes the standby within the grace
+       after its election, the standby waits out its quarantine, and the old active, resumed,
+       does not serve a single request
+  T0c: TSO health checks unchanged across a MON leader change, the failover the new leader
+       completes, and the old leader's return
+       (T0a/T0b/T0c need --test-mon-crash and >= 3 MONs, and run first)
   T1: 3-daemon ceph-tso election + AdminSocket `tso status` + C++ & C ABI unit checks
   T2: Multi-domain independent sharding (domain-a & domain-b elect independent leaders/windows)
   T3: Dual-stack IPv6 loopback ([::1]:0) UDP + TCP server/client validation
@@ -50,7 +50,18 @@ Tests:
        under load (--mode auth-rotate); no key material in `tso status`, the map dump, the
        daemons' admin sockets and perf counters, or the daemon and monitor logs at debug 20;
        a `mon 'allow r'` key gets its own client key but no beacon reply; keys kept across a
-       monitor restart (and leader change with 3 monitors), new for a re-created domain
+       monitor restart (and leader change with 3 monitors), new for a re-created domain;
+       the keepalive answers of every monitor are in the sweep too
+  R1..R9 (--test-mon-crash, 3 MONs): one case per review fix of the majority lease in monitor or
+       daemon glue: a stale yield keeps the quarantine (R1), a drain fences before it yields (R2),
+       beacons count as heard (R3), every monitor hears a valid lease at once (R4), the silence
+       check runs only with an active (R5), start-up failures are reported and retried (R6), a
+       late check is not silence (R7), a restarted monitor answers NO until it was in a quorum
+       (R8), a new leader waits before it declares an active dead (R9)
+  L1..L8 (--test-mon-crash, 3 MONs): the majority lease: leader monitor killed (no stall), active
+       killed, both, active stopped and resumed, a wrong promotion (quarantine, no overlap), an
+       active that reaches only the leader, graceful yields inside and outside a quarantine, and
+       a monmap change (L8 runs last)
 """
 
 import argparse
@@ -277,281 +288,165 @@ def find_mon_pid(name):
 
 
 def run_mon_split_tests(h, results):
-    """T0a / T0b: a MON leader that has lost its quorum and the leader elected
-    in its place must never both stand behind an active ceph-tso daemon.
+    """T0a / T0b / T0c: monitor elections and splits under the majority lease.
 
-    A Paxos leader renews its own read lease, so after losing its peons it
-    goes on believing that it leads until a lease_ack or accept timeout fires
-    (10 s and more). A keepalive it answers in that state extends a daemon's
-    lease by one TTL. Both tests stop processes with SIGSTOP: to everybody
-    else that looks like a network split, and the stopped side wakes up later
-    with its old beliefs intact.
+    The active ceph-tso daemon renews its lease with every monitor (`tso
+    keepalive`, answered from each monitor's applied map), so no monitor,
+    and the leader no more than any other, vouches for a lease on its own.
+    SIGSTOP looks like a network split to everybody else, and the stopped side
+    wakes up later with its old beliefs intact.
     """
+    mons = Mons(h)
     ttl_ms = 2000
     ttl_s = ttl_ms / 1000.0
-    mon_lease = float(h.ceph_cmd(["config", "get", "mon", "mon_lease"]).stdout.strip())
-
-    def quorum(timeout=10):
-        cmd = [h.ceph_bin, "-c", h.conf, "--connect-timeout", str(timeout)]
-        if h.keyring:
-            cmd += ["-k", h.keyring]
-        cmd += ["quorum_status", "-f", "json"]
-        try:
-            p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout + 5)
-        except subprocess.TimeoutExpired:
-            return None
-        return json.loads(p.stdout) if p.returncode == 0 else None
-
-    def wait_full_quorum(timeout=120):
-        deadline = time.monotonic() + timeout
-        qs = None
-        while time.monotonic() < deadline:
-            qs = quorum()
-            if qs and len(qs["quorum_names"]) == h.mon_count:
-                return qs
-            time.sleep(1.0)
-        raise RuntimeError(f"monitors did not form a quorum of {h.mon_count} again: {qs}")
-
-    qs = wait_full_quorum()
-    mon_pid = {m: find_mon_pid(m) for m in qs["quorum_names"]}
-    mon_asok = {
-        m: json.loads(h.ceph_cmd(["tell", f"mon.{m}", "config", "get", "admin_socket"]).stdout)["admin_socket"]
-        for m in qs["quorum_names"]
-    }
-    mon_addr = {
-        m["name"]: "[" + ",".join(f"{a['type']}:{a['addr']}" for a in m["public_addrs"]["addrvec"]) + "]"
-        for m in qs["monmap"]["mons"]
-    }
-
-    def paxos_counter(mon_name, key):
-        return asok_request(mon_asok[mon_name], "perf dump")["paxos"][key]
+    safe_s = ttl_s - max(0.2, ttl_s / 5)  # what a daemon allows itself of its TTL
 
     # ------------------------------------------------------------------
-    # T0a: every peon stops. The leader may answer keepalives on its own word
-    # only while its whole quorum has answered it within mon_lease; after that
-    # it sends them through Paxos, where they wait. So no keepalive sent later
-    # than mon_lease after the last commit is answered, and every lease has run
-    # out one safe TTL after that. Without the rule the leader answers for as
-    # long as its own Paxos lease is valid, and it renews that by itself.
-    #
-    # Three things can make a run prove nothing; the test avoids or checks each:
-    #   * A daemon talks to whichever monitor its MonClient picked. One that
-    #     talks to a peon loses its lease within one TTL whatever the leader
-    #     does, so several daemons run and at least one must have been
-    #     renewed by the cut-off leader.
-    #   * A proposal that the leader starts after the split can never commit,
-    #     and a stuck proposal ends the leader's lease renewals: the leader
-    #     then goes quiet by accident. (An audit-log entry per keepalive used
-    #     to have exactly that effect.) So the split follows immediately on a
-    #     commit, which fixes the times of the leader's next renewals, and the
-    #     leader must not have started a proposal by the time the rule makes
-    #     it start one, mon_lease after that commit.
-    #   * The leader itself proposes when it declares a daemon dead. The
-    #     daemons' TTL is therefore longer than the split lasts.
+    # T0a: the leader is cut off from its peons (both SIGSTOPped). The active
+    # then hears YES from a minority only (the leader) and stops serving
+    # within its TTL; when the peons come back it serves again, in the same
+    # epoch, as soon as a majority answers. (No promotion here: the grace is
+    # set long, the subject is the daemon's lease.)
     # ------------------------------------------------------------------
-    print("[T0a] MON leader cut off from its peons must stop renewing ceph-tso leases...")
-    n_iso = 6
-    iso_ttl_ms = 12000
-    iso_ttl_s = iso_ttl_ms / 1000.0
-    # what a daemon allows itself of its TTL (TsoServer: ttl - max(200 ms, ttl / 5))
-    iso_safe_s = iso_ttl_s - max(0.2, iso_ttl_s / 5)
-    bound_s = mon_lease + iso_safe_s + 1.2
-    renewed = 0
-    quiet = False
-    lapsed = {}
-    for attempt in range(1, 5):
-        qs = wait_full_quorum()
-        leader = qs["quorum_leader_name"]
-        peons = [m for m in qs["quorum_names"] if m != leader]
-        asoks = {}
-
-        def start_iso(i):
-            _, asoks[i] = h.start_daemon(f"iso-{attempt}-{i}", domain=f"t0a{attempt}-{i}",
-                                         lease_ttl_ms=iso_ttl_ms, window_ms=120000,
-                                         heartbeat_ms=250, udp_threads=1)
-
-        for i in range(n_iso - 1):
-            start_iso(i)
-        for i in range(n_iso - 1):
-            h.wait_leader(f"t0a{attempt}-{i}")
-        deadline = time.monotonic() + 10
-        while not all(asok_request(a, "tso status")["is_active_leader"] for a in asoks.values()):
-            assert time.monotonic() < deadline, "T0a: daemons did not start serving"
-            time.sleep(0.1)
-        # Every ceph command above left an audit entry, which the LogMonitor
-        # commits about a second later: let those pass.
-        time.sleep(3.0)
-
-        # The last commit before the split, started without a ceph command:
-        # the first beacon of one more daemon creates its domain.
-        commits = paxos_counter(leader, "commit")
-        start_iso(n_iso - 1)
-        deadline = time.monotonic() + 10
-        synced = None
-        while True:
-            now = time.monotonic()
-            assert now < deadline, "T0a: the last daemon did not register"
-            cur = paxos_counter(leader, "commit")
-            if cur != commits:
-                commits, synced = cur, now
-            elif (synced is not None and now - synced >= 0.3 and
-                  asok_request(asoks[n_iso - 1], "tso status")["is_active_leader"]):
-                break
-            time.sleep(0.02)
-        begins = paxos_counter(leader, "begin")
-
-        lapsed = {}
-        quiet = None
+    print("[T0a] leader cut off from its peons: the active stops within its TTL, then serves again...")
+    h.ceph_cmd(["config", "set", "mon", "mon_tso_keepalive_grace_ms", "600000"])
+    try:
+        _, a_asok = h.start_daemon("t0a-a", domain="t0a", lease_ttl_ms=ttl_ms, window_ms=600000,
+                                   udp_threads=1, extra_args=NSD)
+        st = h.wait_leader("t0a")
+        wait_serving(a_asok)
+        e = int(st["epoch"])
+        leader = mons.leader()
+        peons = [m for m in mons.names if m != leader]
+        time.sleep(1.0)
         for m in peons:
-            os.kill(mon_pid[m], signal.SIGSTOP)
+            mons.signal(m, signal.SIGSTOP)
         t0 = time.monotonic()
         try:
-            while len(lapsed) < n_iso and time.monotonic() - synced < bound_s + 3.0:
-                for i, a in asoks.items():
-                    if i not in lapsed and not asok_request(a, "tso status")["is_active_leader"]:
-                        lapsed[i] = time.monotonic()
-                if quiet is None and time.monotonic() - synced >= mon_lease - 0.2:
-                    quiet = paxos_counter(leader, "begin") == begins
-                time.sleep(0.05)
+            t_off = wait_serving(a_asok, timeout=10, want=False) - t0
+            time.sleep(3.0)
+            off_still = not daemon_status(a_asok)["is_active_leader"]
         finally:
             for m in peons:
-                os.kill(mon_pid[m], signal.SIGCONT)
-        ends = sorted(round(v - synced, 2) for v in lapsed.values())
-        assert len(lapsed) == n_iso and max(lapsed.values()) - synced <= bound_s, (
-            f"T0a: mon.{leader} went on renewing leases after it lost its peons {t0 - synced:.2f}s after "
-            f"its last commit: {n_iso - len(lapsed)} of {n_iso} leases were still valid "
-            f"{bound_s + 3.0:.1f}s after that commit and the others ended {ends}s after it; "
-            f"bound: mon_lease + safe ttl + 1.2 = {bound_s:.1f}s")
-        renewed = sum(1 for v in lapsed.values() if v - t0 > iso_safe_s + 0.5)
-        wait_full_quorum()
-        for i in range(n_iso):
-            h.stop_daemon(f"iso-{attempt}-{i}", sig=signal.SIGTERM)
-        if renewed and quiet:
-            break
-        why = (f"no daemon happened to talk to mon.{leader}" if not renewed
-               else f"mon.{leader} started a proposal of its own after the split")
-        print(f"  (attempt {attempt} proves nothing: {why}; trying again)")
-    assert renewed and quiet, (
-        f"T0a: no conclusive run in 4 attempts (daemons renewed by the cut-off leader: {renewed}, "
-        f"leader started no proposal of its own: {quiet})")
-    results["T0a_mon_leader_isolation"] = {
-        "renewed_by_cut_off_leader": renewed, "lease_end_after_commit_s": ends,
-        "split_after_commit_s": round(t0 - synced, 2), "bound_after_commit_s": round(bound_s, 1),
-    }
-    print(f"  PASS T0a: mon.{leader} without peons renewed {renewed} of {n_iso} leases after the split and "
-          f"proposed nothing of its own; the last lease ended {max(lapsed.values()) - synced:.2f}s "
-          f"after the last commit (bound {bound_s:.1f}s = mon_lease + safe ttl + 1.2)")
-
-    # ------------------------------------------------------------------
-    # T0b: the leader and the active daemon stop at t0 and the other monitors
-    # elect a new leader. The old leader may still be renewing the daemon's
-    # lease for all the new one knows, for up to mon_lease after the election
-    # (see T0a), so the standby must not be promoted before the election
-    # + mon_lease + TTL. For the same reason it must refuse `tso fail` at
-    # first: a drained daemon gives up its lease early and stays alive, and
-    # the old leader, which knows nothing of the drain, would hand it back.
-    # Then both wake up, still believing they lead: until that monitor has
-    # learnt of the election it must not confirm the lease.
-    # ------------------------------------------------------------------
-    print("[T0b] a new MON leader must wait out the leases its predecessor may still be renewing...")
-    qs = wait_full_quorum()
-    leader = qs["quorum_leader_name"]
-    others = [m for m in qs["quorum_names"] if m != leader]
-    act_proc, act_asok = h.start_daemon("tko-a", domain="t0b", lease_ttl_ms=ttl_ms, window_ms=120000,
-                                        heartbeat_ms=250, udp_threads=1)
-    st = h.wait_leader("t0b")
-    assert st["active_id"] == "tko-a", f"T0b: unexpected active member: {st}"
-    sb_asoks = []
-    for i in range(3):
-        # Three standbys: one that talks to the stopped monitor is of no use
-        # until its MonClient gives up on it.
-        _, a = h.start_daemon(f"tko-s{i}", domain="t0b", lease_ttl_ms=ttl_ms, window_ms=120000,
-                              heartbeat_ms=250, udp_threads=1)
-        sb_asoks.append(a)
-    deadline = time.monotonic() + 10
-    while len(h.tso_status("t0b")["members"]) < 4:
-        assert time.monotonic() < deadline, "T0b: standbys did not register"
-        time.sleep(0.2)
-    epoch0 = int(h.tso_status("t0b")["epoch"])
-    time.sleep(1.0)
-
-    won = promoted = new_leader = None
-    fail_proc = fail_took = None
-    os.kill(mon_pid[leader], signal.SIGSTOP)
-    act_proc.send_signal(signal.SIGSTOP)
-    t0 = time.monotonic()
-    try:
-        while promoted is None and time.monotonic() - t0 < 90:
-            if won is None:
-                for m in others:
-                    asked = time.monotonic()
-                    try:
-                        if asok_request(mon_asok[m], "mon_status")["state"] == "leader":
-                            won, new_leader = asked - t0, m
-                    except OSError:
-                        pass
-                if won is not None:
-                    cmd = [h.ceph_bin, "-c", h.conf, "-m", mon_addr[new_leader], "--connect-timeout", "20"]
-                    if h.keyring:
-                        cmd += ["-k", h.keyring]
-                    fail_proc = subprocess.Popen(cmd + ["tso", "fail", "t0b"], stdout=subprocess.PIPE,
-                                                 stderr=subprocess.PIPE, text=True)
-            elif fail_took is None and fail_proc.poll() is not None:
-                fail_took = time.monotonic() - t0 - won
-            for a in sb_asoks:
-                if asok_request(a, "tso status")["is_active_leader"]:
-                    promoted = time.monotonic() - t0
-                    break
-            time.sleep(0.05)
+                mons.signal(m, signal.SIGCONT)
+        t1 = time.monotonic()
+        t_on = wait_serving(a_asok, timeout=15) - t1
+        ds = daemon_status(a_asok)
+        h.stop_daemon("t0a-a", sig=signal.SIGTERM)
     finally:
-        os.kill(mon_pid[leader], signal.SIGCONT)
-        act_proc.send_signal(signal.SIGCONT)
-    assert promoted is not None, "T0b: no standby was promoted within 90s"
-    assert won is not None, "T0b: a standby was promoted although no monitor reported winning an election"
-    _, fail_err = fail_proc.communicate(timeout=60)
-    if fail_proc.returncode == 0:
-        # Accepted. That is only right if the command got through late.
-        assert fail_took is None or fail_took > mon_lease - 1.0, (
-            f"T0b: mon.{new_leader} accepted `tso fail` {fail_took:.2f}s after it was elected; for "
-            f"mon_lease={mon_lease}s the stopped mon.{leader} may hand the drained daemon its lease back")
-        fail_note = "`tso fail` got through too late to be refused"
-    else:
-        assert "EAGAIN" in fail_err, f"T0b: unexpected `tso fail` error: {fail_err}"
-        fail_note = "refused `tso fail` meanwhile (EAGAIN)"
-    assert promoted - won >= mon_lease + ttl_s - 1.0, (
-        f"T0b: mon.{new_leader} promoted a standby {promoted - won:.2f}s after it was elected, but for "
-        f"mon_lease={mon_lease}s after that the stopped mon.{leader} may renew the old active's lease, "
-        f"which then lasts lease_ttl={ttl_s}s more")
-    woke = time.monotonic()
-    while time.monotonic() - woke < 15.0:
-        st = asok_request(act_asok, "tso status")
-        assert not st["is_active_leader"], (
-            f"T0b: tko-a serves again after waking up although a standby has been promoted: {st}")
-        time.sleep(0.05)
-    wait_full_quorum()
-    st = h.tso_status("t0b")
-    assert st["active_id"] != "tko-a" and int(st["epoch"]) > epoch0, f"T0b: bad state after takeover: {st}"
-    for mid in ["tko-a"] + [f"tko-s{i}" for i in range(3)]:
-        h.stop_daemon(mid, sig=signal.SIGTERM)
-    results["T0b_mon_takeover_grace"] = {
-        "stopped_mon": leader, "new_leader": new_leader, "elected_s": round(won, 2),
-        "promoted_s": round(promoted, 2), "min_gap_s": mon_lease + ttl_s, "tso_fail": fail_note,
-    }
-    print(f"  PASS T0b: mon.{new_leader} was elected {won:.2f}s after mon.{leader} and tko-a stopped, "
-          f"{fail_note}, and promoted {st['active_id']} {promoted - won:.2f}s after its election "
-          f"(mon_lease + ttl = {mon_lease + ttl_s}s); tko-a did not serve again after waking up")
+        h.ceph_cmd(["config", "rm", "mon", "mon_tso_keepalive_grace_ms"])
+    assert t_off <= safe_s + 0.3, f"T0a: served {t_off:.2f}s with YES from a minority (safe TTL {safe_s}s)"
+    assert off_still, "T0a: served again while only the leader answered"
+    assert int(ds["active_epoch"]) == e, f"T0a: should serve again in epoch {e}: {ds}"
+    results["T0a_leader_cut_off"] = {"stopped_after_s": round(t_off, 2), "serving_again_after_s": round(t_on, 2)}
+    print(f"  PASS T0a: mon.{leader} alone: the active stopped {t_off:.2f}s after the split (safe TTL {safe_s}s) "
+          f"and served again in epoch {e} {t_on:.2f}s after the peons came back")
 
     # ------------------------------------------------------------------
-    # T0c: health across monitor leader changes. The leader's knowledge of
-    # who is alive is RAM that a new leader starts without (and, for the
-    # takeover grace, fills in as "everybody is alive"); the health checks
-    # are in Paxos. So neither the election, nor the grace, nor a failover
-    # the new leader completes may change them, and a check that was raised
-    # stays raised. Domain t0c has an active member and two standbys, whose
+    # T0b: the leader and the active are stopped together. The new leader
+    # promotes a standby within election + grace (+ 1.5 s), the standby serves
+    # after its quarantine, and the old active, resumed, serves nothing.
+    # ------------------------------------------------------------------
+    print("[T0b] leader and active stopped together: promotion, quarantine, old active silent...")
+    leader = mons.leader()
+    a_proc, a_asok = h.start_daemon("t0b-a", domain="t0b", lease_ttl_ms=ttl_ms, window_ms=120000,
+                                    udp_threads=1, extra_args=NSD)
+    st = h.wait_leader("t0b")
+    assert st["active_id"] == "t0b-a", st
+    sb = {}
+    for i in range(2):
+        _, sb[f"t0b-s{i}"] = h.start_daemon(f"t0b-s{i}", domain="t0b", lease_ttl_ms=ttl_ms, window_ms=120000,
+                                            udp_threads=1, extra_args=NSD)
+    wait_members(h, "t0b", 3)
+    wait_serving(a_asok)
+    e = int(st["epoch"])
+    a_addr = daemon_addr(a_asok)
+    time.sleep(1.0)
+    mons.signal(leader, signal.SIGSTOP)
+    a_proc.send_signal(signal.SIGSTOP)
+    t0 = time.monotonic()
+    won = promoted = served = None
+    t_old = 0.0
+    new_id = None
+    try:
+        while served is None and time.monotonic() - t0 < 90:
+            now = time.monotonic() - t0
+            if won is None:
+                for m in mons.names:
+                    if m != leader and mons.state(m) == "leader":
+                        won = now
+            elif promoted is None:
+                # From the standbys (they hear of the new epoch in a keepalive
+                # answer, within one period): a `ceph` command may first try
+                # the stopped monitor.
+                t_ask = time.monotonic() - t0
+                for n, asok in sb.items():
+                    try:
+                        if int(daemon_status(asok)["known_epoch"]) > e:
+                            promoted = time.monotonic() - t0
+                            break
+                    except (OSError, ValueError, KeyError):
+                        pass
+                if promoted is None and won is not None:
+                    # the new leader's monitors may have committed the epoch
+                    # already; only a read that saw no newer epoch is "before"
+                    t_old = t_ask
+            else:
+                for n, asok in sb.items():
+                    try:
+                        ds = daemon_status(asok)
+                        if ds["is_active_leader"]:
+                            served, new_id, qw = time.monotonic() - t0, n, int(ds["qwait_ms"])
+                            break
+                    except (OSError, ValueError, KeyError):
+                        pass
+            time.sleep(0.02)
+    finally:
+        mons.signal(leader, signal.SIGCONT)
+    assert won is not None and promoted is not None and served is not None, (won, promoted, served)
+    probe = OverlapProbe({"new": daemon_addr(sb[new_id]), "old": a_addr}, h, "t0b").start()
+    a_proc.send_signal(signal.SIGCONT)
+    t_resume = time.monotonic()
+    old_served = []
+    while time.monotonic() - t_resume < 5.0:
+        try:
+            ds = daemon_status(a_asok)
+            if ds["is_active_leader"]:
+                old_served.append(round(time.monotonic() - t_resume, 3))
+        except (OSError, ValueError):
+            pass
+        time.sleep(0.02)
+    probe.stop()
+    mons.wait_full_quorum()
+    for n in ["t0b-a"] + list(sb):
+        h.stop_daemon(n, sig=signal.SIGTERM)
+    assert promoted - won <= ttl_s + 1.5, (
+        f"T0b: promoted {promoted - won:.2f}s after the election (bound grace + 1.5 = {ttl_s + 1.5}s)")
+    # The standbys learn of the new epoch within a keepalive period: the
+    # promotion committed after the last read that showed none (t_old).
+    assert qw == ttl_ms and served - t_old >= qw / 1000.0 - 0.1, (
+        f"T0b: the standby served {served - t_old:.2f}s after the last read without the new epoch, "
+        f"qwait {qw} ms")
+    assert not old_served and not probe.ok("old"), (
+        f"T0b: the old active served after resuming: asok {old_served[:5]}, probe {probe.summary()}")
+    results["T0b_leader_and_active_stopped"] = {"elected_s": round(won, 2), "promoted_s": round(promoted, 2),
+                                                "serving_s": round(served, 2), "qwait_ms": qw}
+    print(f"  PASS T0b: elected {won:.2f}s, promoted {promoted:.2f}s, standby serving {served:.2f}s "
+          f"(qwait {qw} ms) after mon.{leader} and the active stopped; the old active served nothing after "
+          f"resuming")
+
+    # ------------------------------------------------------------------
+    # T0c: health across monitor leader changes. What the leader knows of who
+    # is alive is RAM (each monitor records when it last heard the active,
+    # and a new leader waits min(grace, TTL / 2) before it trusts its own
+    # record); the health checks are in Paxos. So neither the election, nor
+    # the new leader's wait, nor a failover it completes may change them, and
+    # a check that was raised stays raised. (There is no takeover grace any
+    # more: the old leader-held lease is gone.) Domain t0c has an active member and two standbys, whose
     # active is killed together with the leader monitor; t0c-down has lost
     # its only member before.
     # ------------------------------------------------------------------
-    print("[T0c] TSO health across monitor leader changes (takeover grace, failover, old leader back)...")
+    print("[T0c] TSO health across monitor leader changes (election, failover, old leader back)...")
     # A TTL long enough for a daemon whose MonClient talked to the stopped
     # monitor to find another one: the leader drops a standby it has not heard
     # from for 3 TTLs, counted from its election (and that would be a true
@@ -578,18 +473,18 @@ def run_mon_split_tests(h, results):
         return {d: health.get(d, {}) for d in ("t0c", "t0c-down")}
 
     expected = {"t0c": {}, "t0c-down": {"TSO_DOWN": "HEALTH_ERR"}}
-    qs = wait_full_quorum()
+    qs = mons.wait_full_quorum()
     leader = qs["quorum_leader_name"]
     others = [m for m in qs["quorum_names"] if m != leader]
     polls = []  # (seconds after t0, mon that answered was not the stopped one, health)
     wrong = []
     promoted = None
-    os.kill(mon_pid[leader], signal.SIGSTOP)
+    mons.signal(leader, signal.SIGSTOP)
     h.stop_daemon("c-a", sig=signal.SIGKILL)
     t0 = time.monotonic()
     try:
-        # Until a standby has been promoted (after the election, the grace and
-        # the TTL) and some seconds more.
+        # Until a standby has been promoted (after the election, the new
+        # leader's wait and the grace) and some seconds more.
         while time.monotonic() - t0 < 90 and (promoted is None or time.monotonic() - t0 < promoted + 5):
             got = h.tso_health(timeout=10)
             if got is not None:
@@ -597,15 +492,15 @@ def run_mon_split_tests(h, results):
                 if ours(got) != expected:
                     wrong.append((round(time.monotonic() - t0, 1), ours(got)))
             if promoted is None:
-                st = quorum(timeout=10) and h.tso_status("t0c")
+                st = mons.quorum(timeout=10) and h.tso_status("t0c")
                 if st and st["active_id"] not in ("", "c-a") and int(st["epoch"]) > epoch0:
                     promoted = time.monotonic() - t0
             time.sleep(0.3)
     finally:
-        os.kill(mon_pid[leader], signal.SIGCONT)
+        mons.signal(leader, signal.SIGCONT)
     assert promoted is not None, "T0c: no standby was promoted within 90s"
     # The stopped monitor comes back; with the lowest rank it usually leads again.
-    wait_full_quorum()
+    mons.wait_full_quorum()
     back = time.monotonic()
     while time.monotonic() - back < 8.0:
         got = h.tso_health(timeout=10)
@@ -1124,6 +1019,19 @@ def run_auth_tests(h, results):
             looked[f"{m} asok {cmd}"] = json.dumps(asok_request(asok, cmd, timeout=5.0))
         with open(os.path.join(h.work_dir, f"{m}.log"), "rb") as f:
             looked[f"{m} log (debug 20)"] = f.read()
+    # The keepalive answers carry each monitor's applied domain state: never
+    # its keys. Asked as the active of the domain (a YES answer).
+    ds_ka = asok_request(asok_a, "tso status", timeout=5.0)
+    if not ds_ka["is_active_leader"]:
+        ds_ka = asok_request(asok_b, "tso status", timeout=5.0)
+    ka_yes = 0
+    for m in mon_names:
+        out = h.ceph_cmd(["tell", f"mon.{m}", "tso", "keepalive", dom, ds_ka["member_id"],
+                          str(ds_ka["instance_id"]), str(ds_ka["known_epoch"]),
+                          str(ds_ka["lease_monmap_epoch"]), "-f", "json"]).stdout
+        ka_yes += bool(json.loads(out)["keepalive_yes"])
+        looked[f"mon.{m} tso keepalive answer"] = out
+    assert ka_yes == len(mon_names), f"T15 G4: expected YES keepalive answers to search ({ka_yes})"
     for m, (lf, off) in mon_logs.items():
         with open(lf, "rb") as f:
             f.seek(off)
@@ -1223,10 +1131,1106 @@ def run_auth_tests(h, results):
           f"keys kept across monitor restart, new on re-creation")
 
 
+def asok_json(path, cmd, timeout=5.0):
+    """One admin-socket command with arguments (a dict with "prefix")."""
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    try:
+        s.connect(path)
+        s.sendall(json.dumps(cmd).encode() + b"\0")
+
+        def read(n):
+            buf = b""
+            while len(buf) < n:
+                chunk = s.recv(n - len(buf))
+                if not chunk:
+                    raise OSError(f"short admin socket reply from {path}")
+                buf += chunk
+            return buf
+
+        return json.loads(read(struct.unpack(">I", read(4))[0]))
+    finally:
+        s.close()
+
+
+class Mons:
+    """The monitors of a vstart cluster: quorum, leader, admin sockets, stop / kill / restart."""
+
+    def __init__(self, h):
+        self.h = h
+        qs = self.wait_full_quorum()
+        self.names = list(qs["quorum_names"])
+        self.asok = {
+            m: json.loads(h.ceph_cmd(["tell", f"mon.{m}", "config", "get", "admin_socket"]).stdout)["admin_socket"]
+            for m in self.names
+        }
+        self.addr = {
+            m["name"]: "[" + ",".join(f"{a['type']}:{a['addr']}" for a in m["public_addrs"]["addrvec"]) + "]"
+            for m in qs["monmap"]["mons"]
+        }
+        self.argv = {}
+        for m in self.names:
+            pid = find_mon_pid(m)
+            self.argv[m] = [x.decode() for x in open(f"/proc/{pid}/cmdline", "rb").read().split(b"\0") if x]
+
+    def quorum(self, timeout=10, via=None):
+        cmd = [self.h.ceph_bin, "-c", self.h.conf, "--connect-timeout", str(timeout)]
+        if via:
+            cmd += ["-m", self.addr[via]]
+        if self.h.keyring:
+            cmd += ["-k", self.h.keyring]
+        cmd += ["quorum_status", "-f", "json"]
+        try:
+            p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout + 5)
+        except subprocess.TimeoutExpired:
+            return None
+        return json.loads(p.stdout) if p.returncode == 0 else None
+
+    def wait_full_quorum(self, timeout=120):
+        deadline = time.monotonic() + timeout
+        qs = None
+        while time.monotonic() < deadline:
+            qs = self.quorum()
+            if qs and len(qs["quorum_names"]) == self.h.mon_count:
+                return qs
+            time.sleep(0.5)
+        raise RuntimeError(f"monitors did not form a quorum of {self.h.mon_count}: {qs}")
+
+    def leader(self):
+        return self.wait_full_quorum()["quorum_leader_name"]
+
+    def state(self, m):
+        try:
+            return asok_json(self.asok[m], {"prefix": "mon_status"}, timeout=2)["state"]
+        except OSError:
+            return None
+
+    def keepalive(self, m, domain, member, inst, epoch, mm, timeout=5.0):
+        return asok_json(self.asok[m], {"prefix": "tso keepalive", "domain": domain, "member_id": member,
+                                        "instance_id": inst, "epoch": epoch, "monmap_epoch": mm,
+                                        "format": "json"}, timeout=timeout)
+
+    def set(self, m, key, val):
+        asok_json(self.asok[m], {"prefix": "config set", "var": key, "val": [str(val)]})
+
+    def signal(self, m, sig):
+        os.kill(find_mon_pid(m), sig)
+
+    def kill(self, m):
+        pid = find_mon_pid(m)
+        os.kill(pid, signal.SIGKILL)
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            try:
+                with open(f"/proc/{pid}/stat") as f:
+                    if f.read().split(")")[-1].split()[0] == "Z":
+                        break
+            except OSError:
+                break
+            time.sleep(0.05)
+        self.h.killed_mons[m] = self.argv[m]
+
+    def start(self, m, extra=()):
+        subprocess.run(self.argv[m] + list(extra), cwd=os.path.dirname(os.path.abspath(self.h.conf)),
+                       check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.h.killed_mons.pop(m, None)
+
+
+def daemon_status(asok):
+    return asok_request(asok, "tso status")
+
+
+def wait_serving(asok, timeout=15.0, want=True):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            if bool(daemon_status(asok)["is_active_leader"]) == want:
+                return time.monotonic()
+        except (OSError, ValueError, KeyError):
+            pass  # not up yet
+        time.sleep(0.01)
+    raise AssertionError(f"{asok}: is_active_leader did not become {want} within {timeout}s")
+
+
+class OverlapProbe:
+    """Asks each daemon directly (UDP ALLOC_TS, no epoch fence; version 2 with
+    the CLI's own client key if the domain requires authentication, else
+    version 1) about every millisecond from a thread of its own, and keeps
+    every answer.
+
+    violations(): an answer TSO_OK of epoch e to a request sent after an answer
+    TSO_OK of a newer epoch had been received (by any thread): the old epoch was
+    still served after the new one had served. This is the model's
+    EpochServingOrderSpec seen from outside, independent of the clients' rules.
+    """
+
+    REQ = struct.Struct("<IBBHIIQQQ")
+    REQ2 = struct.Struct("<IBBHIIQQQQ")
+    RESP = struct.Struct("<IBBHIIQQQQ")
+
+    def __init__(self, addrs, h=None, domain=None, period=0.001):
+        self.addrs = dict(addrs)  # name -> "ip:port"
+        self.key = None
+        if h is not None and domain:
+            ck = json.loads(h.ceph_cmd(["tso", "client-key", domain, "-f", "json"]).stdout)
+            if ck.get("auth_required"):
+                self.key = (bytes.fromhex(ck["client_key"]), int(ck["client_id"]), int(ck["auth_key_id"]))
+        self.period = period
+        self.answers = {n: [] for n in self.addrs}  # (t_send, t_recv, status, epoch, base)
+        self.stop_flag = False
+        self.threads = []
+
+    def _run(self, name):
+        import threading  # noqa: F401
+        host, port = self.addrs[name].rsplit(":", 1)
+        host = host.strip("[]")
+        fam = socket.AF_INET6 if ":" in host else socket.AF_INET
+        s = socket.socket(fam, socket.SOCK_DGRAM)
+        s.settimeout(0.2)
+        rid = 0
+        out = self.answers[name]
+        while not self.stop_flag:
+            rid += 1
+            t_send = time.monotonic()
+            if self.key:
+                import hashlib
+                import hmac
+                kc, cid, kid = self.key
+                wire = self.REQ2.pack(0x54534F31, 2, 1, 0, 1, kid, 0, 0, rid, cid)
+                pkt = wire + hmac.new(kc, b"Q" + wire, hashlib.sha256).digest()[:16]
+            else:
+                pkt = self.REQ.pack(0x54534F31, 1, 1, 0, 1, 0, 0, 0, rid)
+            try:
+                s.sendto(pkt, (host, int(port)))
+                while True:
+                    data = s.recv(4096)
+                    if len(data) >= self.RESP.size:
+                        r = self.RESP.unpack_from(data)
+                        if r[9] == rid:
+                            out.append((t_send, time.monotonic(), r[2], r[6], r[7]))
+                            break
+            except (socket.timeout, OSError):
+                pass
+            time.sleep(self.period)
+        s.close()
+
+    def start(self):
+        import threading
+        for n in self.addrs:
+            t = threading.Thread(target=self._run, args=(n,), daemon=True)
+            t.start()
+            self.threads.append(t)
+        return self
+
+    def stop(self):
+        self.stop_flag = True
+        for t in self.threads:
+            t.join(timeout=5)
+
+    def ok(self, name=None):
+        names = [name] if name else list(self.answers)
+        return sorted((a for n in names for a in self.answers[n] if a[2] == 0), key=lambda a: a[1])
+
+    def first_ok(self, name, after=0.0):
+        for a in self.ok(name):
+            if a[1] >= after:
+                return a
+        return None
+
+    def violations(self):
+        oks = self.ok()
+        first_recv = {}  # epoch -> first receive time of an OK of that epoch
+        for a in oks:
+            first_recv[a[3]] = min(first_recv.get(a[3], a[1]), a[1])
+        bad = []
+        for a in oks:
+            newer = [t for e, t in first_recv.items() if e > a[3]]
+            if newer and a[0] > min(newer):
+                bad.append({"epoch": a[3], "sent_after_newer_served_s": round(a[0] - min(newer), 4)})
+        return bad
+
+    def summary(self):
+        return {n: {"ok": sum(1 for a in v if a[2] == 0), "answers": len(v),
+                    "epochs": sorted({a[3] for a in v if a[2] == 0})} for n, v in self.answers.items()}
+
+
+NSD = ["--tso_step_down=false"]  # safety cases: step-down hides lease bugs
+
+
+def daemon_addr(asok):
+    return daemon_status(asok)["advertise_addr"]
+
+
+def wait_members(h, domain, n, timeout=15.0):
+    deadline = time.monotonic() + timeout
+    while len(h.tso_status(domain).get("members", [])) < n:
+        assert time.monotonic() < deadline, f"{domain}: fewer than {n} members registered"
+        time.sleep(0.1)
+
+
+def wait_epoch(h, domain, above, timeout=30.0):
+    deadline = time.monotonic() + timeout
+    while True:
+        st = h.tso_status(domain)
+        if int(st.get("epoch", 0)) > above and st.get("active_id"):
+            return st
+        assert time.monotonic() < deadline, f"{domain}: no epoch above {above} within {timeout}s: {st}"
+        time.sleep(0.05)
+
+
+def run_lease_review_tests(h, results, cases=None):
+    """R1..R9: the review fixes of the majority lease that live in glue code
+    (monitor and daemon), each a case that fails without its fix. Three
+    monitors. The fixes in pure logic have unit tests (unittest_tso_lease)."""
+    mons = Mons(h)
+    ttl = 2000
+
+    def sel(name):
+        return not cases or name in cases
+
+    if sel("R1"):
+        # ------------------------------------------------------------------
+        # R1 (F1): a stale yield, delivered again after the same instance was
+        # made active in a later epoch with qwait 0, must not let the successor
+        # skip its quarantine. a: epoch 1 (qwait 0); `tso fail` -> b (qwait 0);
+        # `tso fail` -> a again (qwait 0); then a's yield of epoch 1 with done.
+        # a (step-down off, not fenced: it never sent that yield) serves until its
+        # own deadline; b must wait the full qwait.
+        # ------------------------------------------------------------------
+        print("[R1] stale yield (F1): successor keeps the quarantine...")
+        dom = "r1"
+        _, a_asok = h.start_daemon("r1-a", domain=dom, lease_ttl_ms=ttl, window_ms=60000, udp_threads=1,
+                                   extra_args=NSD)
+        st = h.wait_leader(dom)
+        assert st["active_id"] == "r1-a", st
+        _, b_asok = h.start_daemon("r1-b", domain=dom, lease_ttl_ms=ttl, window_ms=60000, udp_threads=1,
+                                   extra_args=NSD)
+        wait_members(h, dom, 2)
+        wait_serving(a_asok)
+        e1 = int(st["epoch"])
+        inst_a = int(daemon_status(a_asok)["instance_id"])
+        for want in ("r1-b", "r1-a"):
+            cur = int(h.tso_status(dom)["epoch"])
+            h.ceph_cmd(["tso", "fail", dom])
+            st = wait_epoch(h, dom, cur)
+            assert st["active_id"] == want and int(st["qwait_ms"]) == 0, f"R1: graceful hand-over expected: {st}"
+            wait_serving(a_asok if want == "r1-a" else b_asok, timeout=10)
+        e3 = int(st["epoch"])
+        probe = OverlapProbe({"a": daemon_addr(a_asok), "b": daemon_addr(b_asok)}, h, dom).start()
+        time.sleep(0.5)
+        h.ceph_cmd(["tso", "beacon", dom, "r1-a", "127.0.0.1:1", str(inst_a), "--action=yield",
+                    f"--epoch={e1}", "--done=true"])
+        st = wait_epoch(h, dom, e3)
+        t_b = wait_serving(b_asok, timeout=15)
+        time.sleep(2.5)
+        probe.stop()
+        bad = probe.violations()
+        assert probe.first_ok("a") and probe.first_ok("b"), f"R1: the probe saw no service: {probe.summary()}"
+        assert st["active_id"] == "r1-b" and int(st["qwait_ms"]) == ttl, (
+            f"R1: a stale yield (epoch {e1}, current {e3}) let the successor skip its quarantine: {st}")
+        assert not bad, f"R1: epoch {e3} served after epoch {st['epoch']}: {bad[:5]} ({len(bad)}) {probe.summary()}"
+        h.stop_daemon("r1-a", sig=signal.SIGKILL)
+        h.stop_daemon("r1-b", sig=signal.SIGTERM)
+        results["R1_stale_yield"] = {"stale_epoch": e1, "current_epoch": e3, "successor_qwait_ms": st["qwait_ms"],
+                                     "probe": probe.summary()}
+        print(f"  PASS R1: stale yield of epoch {e1} in epoch {e3} -> successor qwait {st['qwait_ms']} ms, no overlap")
+
+    if sel("R2"):
+        # ------------------------------------------------------------------
+        # R2 (F2): drain fences the serving threads before the yield is asked
+        # for. The active pauses 1.5 s between the two steps of its drain
+        # (tso_debug_drain_pause_ms): asked first, it would keep serving for
+        # 1.5 s after a yield that lets its successor serve at once.
+        # ------------------------------------------------------------------
+        print("[R2] drain: fence before the yield (F2)...")
+        # Both daemons pause 1.5 s between the two steps of a drain
+        # (tso_debug_drain_pause_ms). Asked first, the drained active would
+        # keep serving for 1.5 s after a yield that lets its successor serve
+        # at once. The drain must be noticed by a keepalive poller, not by the
+        # beacon thread (which sends the yield itself, so its own pause would
+        # hold the yield back): beacons every 5 s, keepalives every 0.5 s.
+        # Two drains (a -> b, b -> a).
+        dom = "r2"
+        args2 = NSD + ["--tso_debug_drain_pause_ms=1500"]
+        _, a_asok = h.start_daemon("r2-a", domain=dom, lease_ttl_ms=ttl, window_ms=60000, heartbeat_ms=5000,
+                                   udp_threads=1, extra_args=args2)
+        st = h.wait_leader(dom)
+        _, b_asok = h.start_daemon("r2-b", domain=dom, lease_ttl_ms=ttl, window_ms=60000, heartbeat_ms=5000,
+                                   udp_threads=1, extra_args=args2)
+        wait_members(h, dom, 2, timeout=20)
+        wait_serving(a_asok)
+        probe = OverlapProbe({"a": daemon_addr(a_asok), "b": daemon_addr(b_asok)}, h, dom).start()
+        drains = []
+        for want, w_asok in (("r2-b", b_asok), ("r2-a", a_asok)):
+            e = int(h.tso_status(dom)["epoch"])
+            time.sleep(1.0)
+            t0 = time.monotonic()
+            h.ceph_cmd(["tso", "fail", dom])
+            st = wait_epoch(h, dom, e)
+            assert st["active_id"] == want and int(st["qwait_ms"]) == 0, f"R2: graceful hand-over expected: {st}"
+            drains.append(round(wait_serving(w_asok, timeout=10) - t0, 2))
+        time.sleep(1.0)
+        probe.stop()
+        bad = probe.violations()
+        assert probe.first_ok("a") and probe.first_ok("b"), f"R2: the probe saw no service: {probe.summary()}"
+        assert not bad, f"R2: drained active served after its successor: {bad[:5]} ({len(bad)}) {probe.summary()}"
+        h.stop_daemon("r2-a", sig=signal.SIGTERM)
+        h.stop_daemon("r2-b", sig=signal.SIGTERM)
+        results["R2_drain_fence_first"] = {"successor_serving_s": drains, "probe": probe.summary()}
+        print(f"  PASS R2: two drains (successor serving after {drains}s); the drained active served "
+              f"nothing after its yield (1.5 s pause between fence and yield)")
+
+    if sel("R3"):
+        # ------------------------------------------------------------------
+        # R3 (F8): a second way to hear the active. Every `tso keepalive` the
+        # leader handles waits 3 s (mon_tso_debug_keepalive_delay_ms, as a slow
+        # tell command holding its admin-socket thread), longer than the grace
+        # (2 s). The beacons that carry "lease valid" keep the active alive.
+        # ------------------------------------------------------------------
+        print("[R3] leader's keepalives delayed 3 s: beacons keep a healthy active (F8)...")
+        dom = "r3"
+        _, a_asok = h.start_daemon("r3-a", domain=dom, lease_ttl_ms=ttl, window_ms=60000, udp_threads=1)
+        st = h.wait_leader(dom)
+        h.start_daemon("r3-b", domain=dom, lease_ttl_ms=ttl, window_ms=60000, udp_threads=1)
+        wait_members(h, dom, 2)
+        wait_serving(a_asok)
+        e = int(st["epoch"])
+        leader = mons.leader()
+        mons.set(leader, "mon_tso_debug_keepalive_delay_ms", 3000)
+        try:
+            t0 = time.monotonic()
+            while time.monotonic() - t0 < 15:
+                st = h.tso_status(dom)
+                assert int(st["epoch"]) == e and st["active_id"] == "r3-a", (
+                    f"R3: a healthy active was replaced {time.monotonic() - t0:.1f}s after mon.{leader}'s "
+                    f"keepalives slowed to 3 s: {st}")
+                time.sleep(0.5)
+        finally:
+            mons.set(leader, "mon_tso_debug_keepalive_delay_ms", 0)
+        h.stop_daemon("r3-a", sig=signal.SIGTERM)
+        h.stop_daemon("r3-b", sig=signal.SIGTERM)
+        results["R3_beacon_heard"] = {"leader": leader, "epoch_kept": e}
+        print(f"  PASS R3: mon.{leader} answered keepalives 3 s late for 15 s; active kept (epoch {e})")
+
+    if sel("R4"):
+        # ------------------------------------------------------------------
+        # R4 (F9): the monitors hear "valid" as soon as the first majority is
+        # complete. Keepalive period 5 s (heartbeat 5000, TTL 20 s); the daemons
+        # beacon through the leader only (-m), so the peon asked here hears
+        # the new active through keepalives alone. The standby has had time
+        # to open its keepalive sessions; it becomes active through the
+        # active's graceful yield (no quarantine).
+        # ------------------------------------------------------------------
+        print("[R4] first majority reported at once (F9)...")
+        dom = f"r4-{os.getpid()}"
+        leader = mons.leader()
+        peon = [m for m in mons.names if m != leader][0]
+        r4args = dict(domain=dom, lease_ttl_ms=20000, window_ms=60000, heartbeat_ms=5000, udp_threads=1,
+                      extra_args=["-m", mons.addr[leader]])
+        _, a4 = h.start_daemon("r4-a", **r4args)
+        h.wait_leader(dom)
+        h.start_daemon("r4-b", **r4args)
+        wait_members(h, dom, 2)
+        wait_serving(a4)
+        e = int(h.tso_status(dom)["epoch"])
+        time.sleep(3.0)
+        h.stop_daemon("r4-a", sig=signal.SIGTERM)
+        t_start = time.monotonic()
+        t_epoch = t_heard = None
+        while time.monotonic() - t_start < 20 and t_heard is None:
+            st = json.loads(h.ceph_cmd(["-m", mons.addr[peon], "tso", "status", dom, "-f", "json"]).stdout)
+            now = time.monotonic()
+            if t_epoch is None and int(st.get("epoch", 0)) > e and st.get("active_id") == "r4-b":
+                t_epoch = now
+            if t_epoch is not None and int(st.get("keepalive_heard_age_ms", -1)) >= 0:
+                t_heard = now
+            time.sleep(0.02)
+        h.stop_daemon("r4-b", sig=signal.SIGTERM)
+        assert t_epoch is not None and t_heard is not None, "R4: never heard"
+        assert t_heard - t_epoch < 2.5, (  # the status polls take 0.3-0.7 s each
+            f"R4: mon.{peon} heard the valid lease {t_heard - t_epoch:.2f}s after the epoch; with a 5 s "
+            f"keepalive period that is one period late")
+        results["R4_majority_poke"] = {"heard_after_epoch_s": round(t_heard - t_epoch, 2)}
+        print(f"  PASS R4: mon.{peon} heard the valid lease {t_heard - t_epoch:.2f}s after it saw the epoch")
+
+    if sel("R5"):
+        # ------------------------------------------------------------------
+        # R5 (F10): no lease-check timer while no domain has an active.
+        # ------------------------------------------------------------------
+        print("[R5] lease-check timer only while some domain has an active (F10)...")
+
+        def armed():
+            ld = mons.leader()
+            return bool(mons.keepalive(ld, "r5-none", "x", 1, 0, 0)["lease_check_armed"])
+
+        def wait_armed(want, timeout):
+            deadline = time.monotonic() + timeout
+            while armed() != want:
+                assert time.monotonic() < deadline, f"R5: lease_check_armed did not become {want}"
+                time.sleep(0.1)
+
+        actives = [d for d, s in h.tso_status(None)["domains"].items() if s.get("active_id")]
+        if actives:
+            print(f"  (domains with an active left by earlier cases: {actives}; waiting for them to clear)")
+        wait_armed(False, 30)
+        _, a_asok = h.start_daemon("r5-a", domain="r5", lease_ttl_ms=ttl, window_ms=60000, udp_threads=1)
+        h.wait_leader("r5")
+        wait_armed(True, 5)
+        h.stop_daemon("r5-a", sig=signal.SIGTERM)  # yield with no standby: the active is cleared
+        wait_armed(False, 5)
+        results["R5_lease_check_timer"] = "armed only with an active"
+        print("  PASS R5: lease check disarmed with no active, armed with one, disarmed after it left")
+
+    if sel("R6"):
+        # ------------------------------------------------------------------
+        # R6 (F11): start-up fails with the reason when the keepalive handle
+        # cannot be opened; a failed initial `mon dump` is retried.
+        # ------------------------------------------------------------------
+        print("[R6] start-up: keepalive handle failure, mon dump retried (F11)...")
+        proc, _ = h.start_daemon("r6-x", domain="r6", lease_ttl_ms=ttl, udp_threads=1,
+                                 extra_args=["--tso_debug_fail_keepalive_handle=true"])
+        rc = proc.wait(timeout=30)
+        logtxt = open(os.path.join(h.work_dir, "r6-x.log")).read() + open(os.path.join(h.work_dir, "r6-x.stderr")).read()
+        assert rc != 0 and "cannot open the cluster handle for keepalives" in logtxt, (
+            f"R6: expected start-up to fail with the reason, rc={rc}, log tail={logtxt[-400:]}")
+        h.stop_daemon("r6-x")
+        _, y_asok = h.start_daemon("r6-y", domain="r6", lease_ttl_ms=ttl, udp_threads=1,
+                                   extra_args=["--tso_debug_fail_mon_dump=3"])
+        wait_serving(y_asok, timeout=15)
+        h.stop_daemon("r6-y", sig=signal.SIGTERM)
+        results["R6_startup"] = {"handle_failure_rc": rc}
+        print(f"  PASS R6: start-up refused (rc={rc}) with the reason; 3 failed `mon dump` retried, then served")
+
+    if sel("R7"):
+        # ------------------------------------------------------------------
+        # R7 (F6): the leader stalls (SIGSTOP) for 3 s, longer than the grace.
+        # Its check runs late, with the active's keepalives queued: no promotion.
+        # ------------------------------------------------------------------
+        print("[R7] leader stalled longer than the grace: healthy active kept (F6)...")
+        dom = "r7"
+        _, a_asok = h.start_daemon("r7-a", domain=dom, lease_ttl_ms=ttl, window_ms=60000, udp_threads=1)
+        st = h.wait_leader(dom)
+        h.start_daemon("r7-b", domain=dom, lease_ttl_ms=ttl, window_ms=60000, udp_threads=1)
+        wait_members(h, dom, 2)
+        wait_serving(a_asok)
+        e = int(st["epoch"])
+        kept = 0
+        for _ in range(3):
+            leader = mons.leader()
+            time.sleep(1.0)
+            mons.signal(leader, signal.SIGSTOP)
+            time.sleep(3.0)
+            mons.signal(leader, signal.SIGCONT)
+            time.sleep(3.0)
+            st = h.tso_status(dom)
+            assert int(st["epoch"]) == e and st["active_id"] == "r7-a", (
+                f"R7: mon.{leader} stalled 3 s and then replaced a healthy active: {st}")
+            kept += 1
+        h.stop_daemon("r7-a", sig=signal.SIGTERM)
+        h.stop_daemon("r7-b", sig=signal.SIGTERM)
+        results["R7_leader_stall"] = {"stalls": kept}
+        print(f"  PASS R7: {kept} leader stalls of 3 s (grace 2 s), active kept")
+
+    if sel("R8"):
+        # ------------------------------------------------------------------
+        # R8 (F5, case 9 of the lease brief): a monitor says YES only after it
+        # has been in a quorum with Paxos active since its process started.
+        # (b) restarted with its store while the two others are stopped: its map
+        # names the epoch, it answers NO ("not_in_quorum_yet"); YES once a quorum
+        # has formed. (a) restarted with an empty store: NO until it has synced
+        # and joined the quorum, then YES.
+        # ------------------------------------------------------------------
+        print("[R8] monitor answers NO until it has been in a quorum (F5; emptied store, restart alone)...")
+        dom = "r8"
+        h.ceph_cmd(["config", "set", "mon", "mon_tso_keepalive_grace_ms", "600000"])  # no promotion here
+        try:
+            _, a_asok = h.start_daemon("r8-a", domain=dom, lease_ttl_ms=ttl, window_ms=600000, udp_threads=1)
+            h.wait_leader(dom)
+            wait_serving(a_asok)
+            ds = daemon_status(a_asok)
+            ident = ("r8-a", int(ds["instance_id"]), int(ds["active_epoch"]), int(ds["lease_monmap_epoch"]))
+            leader = mons.leader()
+            victim = [m for m in mons.names if m != leader][-1]
+            others = [m for m in mons.names if m != victim]
+
+            def ka(m):
+                try:
+                    return mons.keepalive(m, dom, *ident, timeout=2)
+                except (OSError, ValueError):
+                    return None
+
+            def answers_until_yes(m, timeout):
+                seen = []
+                deadline = time.monotonic() + timeout
+                while time.monotonic() < deadline:
+                    r = ka(m)
+                    if r is not None:
+                        seen.append((r["keepalive_yes"], r["keepalive_no_reason"], int(r.get("epoch", 0))))
+                        if r["keepalive_yes"]:
+                            return seen
+                    time.sleep(0.05)
+                raise AssertionError(f"R8: mon.{m} never said YES: last answers {seen[-5:]}")
+
+            # (b)
+            for m in others:
+                mons.signal(m, signal.SIGSTOP)
+            try:
+                mons.kill(victim)
+                mons.start(victim)
+                alone = []
+                t0 = time.monotonic()
+                while time.monotonic() - t0 < 6.0:
+                    r = ka(victim)
+                    if r is not None:
+                        alone.append((r["keepalive_yes"], r["keepalive_no_reason"], int(r.get("epoch", 0))))
+                    time.sleep(0.05)
+            finally:
+                for m in others:
+                    mons.signal(m, signal.SIGCONT)
+            assert alone, f"R8: mon.{victim} did not answer on its admin socket"
+            assert all(not y and why == "not_in_quorum_yet" for y, why, _ in alone), (
+                f"R8: mon.{victim}, restarted without a quorum, answered {sorted(set(alone))}")
+            assert any(e == ident[2] for _, _, e in alone), (
+                f"R8: mon.{victim}'s map should name epoch {ident[2]} (store kept): {sorted(set(alone))}")
+            mons.wait_full_quorum()
+            after_b = answers_until_yes(victim, 30)
+
+            # (a)
+            work = h.work_dir
+            mm = os.path.join(work, "r8.monmap")
+            h.ceph_cmd(["mon", "getmap", "-o", mm])
+            fresh = os.path.join(work, f"mon.{victim}.fresh")
+            kr = h.keyring or os.path.join(os.path.dirname(os.path.abspath(h.conf)), "keyring")
+            mons.kill(victim)
+            subprocess.run([mons.argv[victim][0], "-c", h.conf, "-i", victim, "--mkfs", "--monmap", mm,
+                            "--keyring", kr, "--mon-data", fresh], check=True,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            mons.start(victim, extra=["--mon-data", fresh])
+            after_a = answers_until_yes(victim, 90)
+            nos_a = sorted({why for y, why, _ in after_a if not y})
+            assert after_a[-1][0] and all(not y for y, _, _ in after_a[:-1]), after_a
+            assert len(after_a) > 1 and "not_in_quorum_yet" in nos_a, (
+                f"R8: mon.{victim} with an empty store said YES before it had been in a quorum: {after_a[:5]}")
+            mons.wait_full_quorum()
+            # back to its own (older) store: it syncs, and says NO until it is in the quorum again
+            mons.kill(victim)
+            mons.start(victim)
+            mons.wait_full_quorum()
+            h.stop_daemon("r8-a", sig=signal.SIGTERM)
+        finally:
+            h.ceph_cmd(["config", "rm", "mon", "mon_tso_keepalive_grace_ms"])
+        results["R8_no_until_quorum"] = {"victim": victim, "alone_answers": len(alone),
+                                         "empty_store_no_reasons": nos_a,
+                                         "empty_store_answers_before_yes": len(after_a) - 1}
+        print(f"  PASS R8: mon.{victim} alone: {len(alone)} answers, all NO (not_in_quorum_yet) though its map "
+              f"names epoch {ident[2]}; YES after the quorum formed; with an empty store "
+              f"{len(after_a) - 1} NO answers ({', '.join(nos_a)}) before YES")
+
+    if sel("R9"):
+        # ------------------------------------------------------------------
+        # R9 (F7): a monitor that has just become leader waits min(grace,
+        # ttl / 2) before it declares an active dead, whatever its record says.
+        # TTL 4 s here (grace 4 s, wait 2 s, a check every 500 ms, keepalive
+        # period 500 ms), so the margin on both sides is wide. mon X drops the
+        # active's keepalives (and beacons) for 4.5 s, longer than the grace;
+        # the leader dies, X wins the election, arms its check, and hears the
+        # active again 0.7 s later (after its first check, before its wait
+        # ends): the active must be kept. Without the wait the first check
+        # declares it dead.
+        # ------------------------------------------------------------------
+        print("[R9] new leader waits before it declares an active dead (F7)...")
+        dom = f"r9-{os.getpid()}"  # a fresh domain: a TTL applies from the next epoch
+        r9_ttl = 4000
+        _, a_asok = h.start_daemon("r9-a", domain=dom, lease_ttl_ms=r9_ttl, window_ms=60000, udp_threads=1)
+        st = h.wait_leader(dom)
+        h.start_daemon("r9-b", domain=dom, lease_ttl_ms=r9_ttl, window_ms=60000, udp_threads=1)
+        wait_members(h, dom, 2)
+        wait_serving(a_asok)
+        e = int(st["epoch"])
+        qs = mons.wait_full_quorum()
+        leader = qs["quorum_leader_name"]
+        rank = {m["name"]: m["rank"] for m in qs["monmap"]["mons"]}
+        heir = min((m for m in mons.names if m != leader), key=lambda m: rank[m])
+        mons.set(heir, "mon_tso_debug_drop_keepalive_from", "r9-a")
+        try:
+            time.sleep(4.5)
+            mons.kill(leader)
+            t0 = time.monotonic()
+            while mons.state(heir) != "leader":
+                assert time.monotonic() - t0 < 60, f"R9: mon.{heir} did not become leader"
+                time.sleep(0.01)
+            won = time.monotonic() - t0
+            # its silence check is armed once its Paxos is active (on_active()):
+            # the first check runs 500 ms later; keep the drop for 0.7 s
+            while not mons.keepalive(heir, "r9-none", "x", 1, 0, 0)["lease_check_armed"]:
+                assert time.monotonic() - t0 < 60, f"R9: mon.{heir} never armed its lease check"
+                time.sleep(0.01)
+            armed = time.monotonic() - t0
+            time.sleep(0.7)
+        finally:
+            mons.set(heir, "mon_tso_debug_drop_keepalive_from", "")
+        time.sleep(6.0)
+        st = h.tso_status(dom)
+        mons.start(leader)
+        mons.wait_full_quorum()
+        h.stop_daemon("r9-a", sig=signal.SIGTERM)
+        h.stop_daemon("r9-b", sig=signal.SIGTERM)
+        assert int(st["epoch"]) == e and st["active_id"] == "r9-a", (
+            f"R9: mon.{heir}, leader for 0.7 s, declared the active dead from its own old record: {st}")
+        results["R9_new_leader_waits"] = {"new_leader": heir, "elected_s": round(won, 2),
+                                          "check_armed_s": round(armed, 2)}
+        print(f"  PASS R9: mon.{heir} (had not heard the active for 4.5 s) became leader after {won:.2f}s and "
+              f"kept the active it heard again 0.7 s after arming its check")
+
+
+
+def stress_bg(h, dom, seconds, threads=4):
+    return h.start_test_bin_bg(["--mode", "stress", "--domain", dom, "--transport", "udp", "--threads",
+                                str(threads), "--seconds", str(seconds), "--failover-timeout-ms", "40000"])
+
+
+def stress_result(p, timeout=120):
+    out, err = p.communicate(timeout=timeout)
+    lines = out.strip().splitlines()
+    assert lines, f"stress client printed nothing: rc={p.returncode} {err[-500:]}"
+    return p.returncode, json.loads(lines[-1])
+
+
+def lin_bg(h, dom, seconds):
+    return h.start_test_bin_bg(["--mode", "linearizability", "--domain", dom, "--transport", "udp",
+                                "--seconds", str(seconds), "--failover-timeout-ms", "40000"])
+
+
+def run_lease_tests(h, results, cases=None):
+    """L1..L8: the majority lease on three monitors (case 9 is R8). Step-down
+    is disabled (tso_step_down=false) where safety is the subject: an old
+    active then serves until its own deadline, and only the lease keeps it
+    from overlapping its successor. Every bound below is stated for TTL 2 s,
+    grace = TTL (mon_tso_keepalive_grace_ms 0), so qwait = 2 s after a
+    failure of an epoch whose quarantine was done."""
+    mons = Mons(h)
+    ttl = 2000
+    ttl_s = ttl / 1000.0
+    grace_s = ttl_s
+    qwait_s = ttl_s
+
+    def sel(name):
+        return not cases or name in cases
+
+    def stop(*names, sig=signal.SIGTERM):
+        for n in names:
+            h.stop_daemon(n, sig=sig)
+
+    # ------------------------------------------------------------------
+    # L1: TTL 2 s; the leader monitor is killed under load. The active keeps
+    # serving through the election (two of three monitors still answer YES
+    # from their applied state) with no gap beyond a few milliseconds. (T8
+    # does the same with the default TTL.)
+    # ------------------------------------------------------------------
+    if sel("L1"):
+        print("[L1] TTL 2 s: leader monitor killed under load, no gap...")
+        dom = "l1"
+        _, a_asok = h.start_daemon("l1-a", domain=dom, lease_ttl_ms=ttl, window_ms=120000, udp_threads=4)
+        st = h.wait_leader(dom)
+        h.start_daemon("l1-b", domain=dom, lease_ttl_ms=ttl, window_ms=120000, udp_threads=1)
+        wait_members(h, dom, 2)
+        wait_serving(a_asok)
+        e = int(st["epoch"])
+        leader = mons.leader()
+        bg = stress_bg(h, dom, 25)
+        time.sleep(3.0)
+        mons.kill(leader)
+        t0 = time.monotonic()
+        won = None
+        while won is None and time.monotonic() - t0 < 60:
+            for m in mons.names:
+                if m != leader and mons.state(m) == "leader":
+                    won = time.monotonic() - t0
+            time.sleep(0.05)
+        rc, res = stress_result(bg)
+        st = h.tso_status(dom)
+        mons.start(leader)
+        mons.wait_full_quorum()
+        stop("l1-a", "l1-b")
+        assert rc == 0 and res["errors"] == 0 and res["duplicates"] == 0 and res["mono_violations"] == 0, res
+        assert res["max_stall_ms"] < 50.0, f"L1: a gap of {res['max_stall_ms']} ms during the election: {res}"
+        assert int(st["epoch"]) == e and st["active_id"] == "l1-a", f"L1: the active changed: {st}"
+        assert won is not None, "L1: no new leader within 60 s"
+        results["L1_leader_kill_short_ttl"] = {"killed": leader, "elected_s": round(won, 2), "stress": res}
+        print(f"  PASS L1: mon.{leader} killed, new leader after {won:.2f}s, {res['total_allocs']} allocs, "
+              f"max stall {res['max_stall_ms']:.2f} ms, 0 errors, same epoch")
+
+    # ------------------------------------------------------------------
+    # L2: TTL 2 s; the active is killed. A standby serves within grace +
+    # qwait + 1.5 s, and not before the quarantine (qwait after the
+    # promotion); clients see no duplicate, no step back, and two clients
+    # handing a timestamp to each other see it grow.
+    # ------------------------------------------------------------------
+    if sel("L2"):
+        print("[L2] TTL 2 s: active killed, standby serves after grace + qwait...")
+        dom = "l2"
+        _, a_asok = h.start_daemon("l2-a", domain=dom, lease_ttl_ms=ttl, window_ms=60000, udp_threads=2)
+        st = h.wait_leader(dom)
+        _, b_asok = h.start_daemon("l2-b", domain=dom, lease_ttl_ms=ttl, window_ms=60000, udp_threads=2)
+        wait_members(h, dom, 2)
+        wait_serving(a_asok)
+        e = int(st["epoch"])
+        bg = stress_bg(h, dom, 14)
+        lin = lin_bg(h, dom, 14)
+        time.sleep(3.0)
+        h.stop_daemon("l2-a", sig=signal.SIGKILL)
+        t0 = time.monotonic()
+        t_prom = None
+        t_old = t0  # the promotion committed after this: a status read before it saw the old epoch
+        while t_prom is None and time.monotonic() - t0 < 20:
+            t_ask = time.monotonic()
+            st = h.tso_status(dom)
+            if int(st["epoch"]) > e:
+                t_prom = time.monotonic()
+            else:
+                t_old = t_ask
+            time.sleep(0.02)
+        t_serve = wait_serving(b_asok, timeout=20)
+        rc, res = stress_result(bg)
+        lout, lerr = lin.communicate(timeout=120)
+        lres = json.loads(lout.strip().splitlines()[-1]) if lout.strip() else {"raw": lerr[-300:]}
+        stop("l2-b")
+        assert t_prom is not None, "L2: no promotion"
+        assert int(st["qwait_ms"]) == ttl, f"L2: successor qwait should be the TTL: {st}"
+        assert t_serve - t0 <= grace_s + qwait_s + 1.5, (
+            f"L2: standby served {t_serve - t0:.2f}s after the kill (bound grace + qwait + 1.5 = "
+            f"{grace_s + qwait_s + 1.5}s)")
+        assert t_serve - t_old >= qwait_s - 0.1, (
+            f"L2: standby served {t_serve - t_old:.2f}s after the last status that showed the old epoch, "
+            f"inside its quarantine")
+        assert rc == 0 and res["errors"] == 0 and res["duplicates"] == 0 and res["mono_violations"] == 0, res
+        assert lin.returncode == 0 and lres.get("violations", 1) == 0, f"L2: linearizability: {lres}"
+        results["L2_active_kill"] = {"promoted_s": round(t_prom - t0, 2), "serving_s": round(t_serve - t0, 2),
+                                     "stress": res, "linearizability": lres}
+        print(f"  PASS L2: promoted {t_prom - t0:.2f}s, serving {t_serve - t0:.2f}s after SIGKILL "
+              f"(grace {grace_s}s + qwait {qwait_s}s); stress max stall {res['max_stall_ms']:.0f} ms, "
+              f"0 errors; linearizability {lres.get('handoffs', '?')} handoffs, 0 violations")
+
+    # ------------------------------------------------------------------
+    # L3: the active and the leader monitor are killed together. Bound:
+    # election + grace + qwait + 1.5 s.
+    # ------------------------------------------------------------------
+    if sel("L3"):
+        print("[L3] active and leader monitor killed together...")
+        dom = "l3"
+        _, a_asok = h.start_daemon("l3-a", domain=dom, lease_ttl_ms=ttl, window_ms=60000, udp_threads=1)
+        st = h.wait_leader(dom)
+        _, b_asok = h.start_daemon("l3-b", domain=dom, lease_ttl_ms=ttl, window_ms=60000, udp_threads=1)
+        wait_members(h, dom, 2)
+        wait_serving(a_asok)
+        leader = mons.leader()
+        time.sleep(1.0)
+        mons.kill(leader)
+        h.stop_daemon("l3-a", sig=signal.SIGKILL)
+        t0 = time.monotonic()
+        won = None
+        t_serve = None
+        while t_serve is None and time.monotonic() - t0 < 90:
+            if won is None:
+                for m in mons.names:
+                    if m != leader and mons.state(m) == "leader":
+                        won = time.monotonic() - t0
+            try:
+                if daemon_status(b_asok)["is_active_leader"]:
+                    t_serve = time.monotonic() - t0
+            except (OSError, ValueError):
+                pass
+            time.sleep(0.02)
+        mons.start(leader)
+        mons.wait_full_quorum()
+        stop("l3-b")
+        assert won is not None and t_serve is not None, f"L3: elected={won} serving={t_serve}"
+        bound = won + grace_s + qwait_s + 1.5
+        assert t_serve <= bound, (
+            f"L3: standby served {t_serve:.2f}s after the kills; bound election {won:.2f} + grace + qwait + 1.5 "
+            f"= {bound:.2f}s")
+        results["L3_active_and_leader_kill"] = {"elected_s": round(won, 2), "serving_s": round(t_serve, 2),
+                                                "bound_s": round(bound, 2)}
+        print(f"  PASS L3: new leader after {won:.2f}s, standby serving after {t_serve:.2f}s (bound {bound:.2f}s)")
+
+    # ------------------------------------------------------------------
+    # L4: the active is stopped (SIGSTOP) for longer than the TTL, a standby
+    # takes over, the old active resumes: it must not serve a single request.
+    # ------------------------------------------------------------------
+    if sel("L4"):
+        print("[L4] active stopped beyond its TTL, standby takes over, old active resumes...")
+        dom = "l4"
+        a_proc, a_asok = h.start_daemon("l4-a", domain=dom, lease_ttl_ms=ttl, window_ms=60000, udp_threads=1,
+                                        extra_args=NSD)
+        h.wait_leader(dom)
+        _, b_asok = h.start_daemon("l4-b", domain=dom, lease_ttl_ms=ttl, window_ms=60000, udp_threads=1,
+                                   extra_args=NSD)
+        wait_members(h, dom, 2)
+        wait_serving(a_asok)
+        probe = OverlapProbe({"a": daemon_addr(a_asok), "b": daemon_addr(b_asok)}, h, dom).start()
+        time.sleep(0.5)
+        a_proc.send_signal(signal.SIGSTOP)
+        t_stop = time.monotonic()
+        try:
+            wait_serving(b_asok, timeout=20)
+            time.sleep(1.0)
+        finally:
+            a_proc.send_signal(signal.SIGCONT)
+        t_resume = time.monotonic()
+        served_after = []
+        while time.monotonic() - t_resume < 5.0:
+            try:
+                if daemon_status(a_asok)["is_active_leader"]:
+                    served_after.append(round(time.monotonic() - t_resume, 3))
+            except (OSError, ValueError):
+                pass
+            time.sleep(0.02)
+        probe.stop()
+        stop("l4-a", "l4-b")
+        late = [x for x in probe.ok("a") if x[0] > t_resume]
+        bad = probe.violations()
+        assert probe.first_ok("a") and probe.first_ok("b", after=t_stop), f"L4: probe: {probe.summary()}"
+        assert not late and not served_after, (
+            f"L4: the resumed old active served {len(late)} requests (asok active at {served_after[:5]})")
+        assert not bad, f"L4: overlap: {bad[:5]}"
+        results["L4_sigstop_resume"] = {"stopped_s": round(t_resume - t_stop, 2), "probe": probe.summary()}
+        print(f"  PASS L4: stopped {t_resume - t_stop:.1f}s; after resuming, the old active served nothing")
+
+    # ------------------------------------------------------------------
+    # L5: wrong promotion. The leader drops the healthy active's keepalives
+    # and beacons (mon_tso_debug_drop_keepalive_from) and promotes a standby
+    # after the grace; the old active (step-down off) keeps its majority from
+    # the other two monitors until they apply the promotion, then serves out
+    # its lease. The standby serves only after its quarantine: no overlap.
+    # ------------------------------------------------------------------
+    if sel("L5"):
+        print("[L5] wrong promotion of a healthy active: quarantine, no overlap...")
+        dom = "l5"
+        _, a_asok = h.start_daemon("l5-a", domain=dom, lease_ttl_ms=ttl, window_ms=60000, udp_threads=1,
+                                   extra_args=NSD)
+        st = h.wait_leader(dom)
+        _, b_asok = h.start_daemon("l5-b", domain=dom, lease_ttl_ms=ttl, window_ms=60000, udp_threads=1,
+                                   extra_args=NSD)
+        wait_members(h, dom, 2)
+        wait_serving(a_asok)
+        e = int(st["epoch"])
+        leader = mons.leader()
+        probe = OverlapProbe({"a": daemon_addr(a_asok), "b": daemon_addr(b_asok)}, h, dom).start()
+        time.sleep(0.5)
+        mons.set(leader, "mon_tso_debug_drop_keepalive_from", "l5-a")
+        try:
+            st = wait_epoch(h, dom, e, timeout=20)
+            t_prom = time.monotonic()
+            t_b = wait_serving(b_asok, timeout=15)
+            time.sleep(2.0)
+        finally:
+            mons.set(leader, "mon_tso_debug_drop_keepalive_from", "")
+        probe.stop()
+        stop("l5-a", "l5-b")
+        bad = probe.violations()
+        a_last = max((x[1] for x in probe.ok("a")), default=None)
+        b_first = probe.first_ok("b")
+        assert st["active_id"] == "l5-b" and int(st["qwait_ms"]) == ttl, f"L5: {st}"
+        assert a_last and b_first and a_last > t_prom - 0.5, f"L5: probe: {probe.summary()}"
+        assert not bad, f"L5: epoch {e} served after epoch {st['epoch']}: {bad[:5]} ({len(bad)})"
+        results["L5_wrong_promotion"] = {"old_last_ok_after_promotion_s": round(a_last - t_prom, 3),
+                                         "new_first_ok_after_promotion_s": round(b_first[1] - t_prom, 3),
+                                         "probe": probe.summary()}
+        print(f"  PASS L5: old active served until {a_last - t_prom:.2f}s after the promotion, the new one "
+              f"from {b_first[1] - t_prom:.2f}s (qwait {ttl} ms); no overlap")
+
+    # ------------------------------------------------------------------
+    # L6: an active that reaches the leader but no majority (both peons drop
+    # its keepalives) holds no lease, reports none, and is replaced.
+    # ------------------------------------------------------------------
+    if sel("L6"):
+        print("[L6] active that reaches only the leader is replaced...")
+        dom = "l6"
+        _, a_asok = h.start_daemon("l6-a", domain=dom, lease_ttl_ms=ttl, window_ms=60000, udp_threads=1)
+        st = h.wait_leader(dom)
+        _, b_asok = h.start_daemon("l6-b", domain=dom, lease_ttl_ms=ttl, window_ms=60000, udp_threads=1)
+        wait_members(h, dom, 2)
+        wait_serving(a_asok)
+        e = int(st["epoch"])
+        leader = mons.leader()
+        peons = [m for m in mons.names if m != leader]
+        for m in peons:
+            mons.set(m, "mon_tso_debug_drop_keepalive_from", "l6-a")
+        t0 = time.monotonic()
+        try:
+            t_off = wait_serving(a_asok, timeout=10, want=False) - t0
+            st = wait_epoch(h, dom, e, timeout=20)
+            t_prom = time.monotonic() - t0
+            t_b = wait_serving(b_asok, timeout=15) - t0
+        finally:
+            for m in peons:
+                mons.set(m, "mon_tso_debug_drop_keepalive_from", "")
+        stop("l6-a", "l6-b")
+        assert st["active_id"] == "l6-b", f"L6: {st}"
+        assert t_off <= ttl_s, f"L6: the active without a majority served {t_off:.2f}s more"
+        results["L6_leader_only"] = {"stopped_serving_s": round(t_off, 2), "promoted_s": round(t_prom, 2),
+                                     "successor_serving_s": round(t_b, 2)}
+        print(f"  PASS L6: with YES from mon.{leader} only, the active stopped after {t_off:.2f}s and was "
+              f"replaced after {t_prom:.2f}s; the successor served at {t_b:.2f}s")
+
+    # ------------------------------------------------------------------
+    # L7: graceful yield (SIGTERM and `tso fail`) hands over without a
+    # quarantine; a yield sent inside the yielder's own quarantine does not
+    # let its successor skip one.
+    # ------------------------------------------------------------------
+    if sel("L7"):
+        print("[L7] graceful yields: no quarantine; a yield inside a quarantine keeps it...")
+        dom = "l7"
+        names = ["l7-a", "l7-b", "l7-c", "l7-d"]
+        asoks = {}
+        _, asoks["l7-a"] = h.start_daemon("l7-a", domain=dom, lease_ttl_ms=ttl, window_ms=60000, udp_threads=1)
+        st = h.wait_leader(dom)
+        for n in names[1:]:
+            _, asoks[n] = h.start_daemon(n, domain=dom, lease_ttl_ms=ttl, window_ms=60000, udp_threads=1)
+        wait_members(h, dom, 4)
+        wait_serving(asoks["l7-a"])
+        handovers = []
+        for how in ("SIGTERM", "tso fail"):
+            cur = h.tso_status(dom)
+            e, act = int(cur["epoch"]), cur["active_id"]
+            t0 = time.monotonic()
+            if how == "SIGTERM":
+                h.stop_daemon(act, sig=signal.SIGTERM, wait=False)
+            else:
+                h.ceph_cmd(["tso", "fail", dom])
+            st = wait_epoch(h, dom, e)
+            t_s = wait_serving(asoks[st["active_id"]], timeout=10) - t0
+            assert int(st["qwait_ms"]) == 0 and t_s < 1.5, (
+                f"L7: {how} hand-over: qwait {st['qwait_ms']}, serving after {t_s:.2f}s: {st}")
+            handovers.append({"how": how, "from": act, "to": st["active_id"], "serving_s": round(t_s, 3)})
+        # a failure, then a yield inside the successor's quarantine
+        cur = h.tso_status(dom)
+        e, act = int(cur["epoch"]), cur["active_id"]
+        h.stop_daemon(act, sig=signal.SIGKILL)
+        st = wait_epoch(h, dom, e, timeout=20)
+        s_id = st["active_id"]
+        assert int(st["qwait_ms"]) == ttl, f"L7: successor of a failure: {st}"
+        inside = None
+        deadline = time.monotonic() + 5
+        while inside is None and time.monotonic() < deadline:
+            try:
+                ds = daemon_status(asoks[s_id])
+                if int(ds.get("qwait_ms", 0)) == ttl:
+                    inside = (not ds["quarantine_done"]) and int(ds["quarantine_remaining_ms"]) > 200
+            except (OSError, ValueError):
+                pass
+            time.sleep(0.01)
+        assert inside, f"L7: could not catch {s_id} inside its quarantine"
+        h.stop_daemon(s_id, sig=signal.SIGTERM, wait=False)
+        st2 = wait_epoch(h, dom, int(st["epoch"]))
+        for n in names:
+            h.stop_daemon(n, sig=signal.SIGTERM)
+        assert int(st2["qwait_ms"]) >= ttl, (
+            f"L7: {s_id} yielded inside its quarantine and its successor skipped one: {st2}")
+        results["L7_graceful"] = {"handovers": handovers, "yield_in_quarantine_successor_qwait_ms":
+                                  int(st2["qwait_ms"])}
+        print(f"  PASS L7: {', '.join(f'{x['how']} -> serving after {x['serving_s']}s' for x in handovers)} "
+              f"(qwait 0); a yield inside a quarantine left the successor qwait {st2['qwait_ms']} ms")
+
+    # ------------------------------------------------------------------
+    # L8: a monitor is removed and another added while the active serves
+    # under load: no gap, no error; the daemon follows the monmap. A
+    # keepalive naming the previous monmap epoch is answered NO. Changes the
+    # cluster's monitors (runs last).
+    # ------------------------------------------------------------------
+    if sel("L8"):
+        print("[L8] monitor removed and another added under load...")
+        dom = "l8"
+        _, a_asok = h.start_daemon("l8-a", domain=dom, lease_ttl_ms=ttl, window_ms=120000, udp_threads=4)
+        st = h.wait_leader(dom)
+        h.start_daemon("l8-b", domain=dom, lease_ttl_ms=ttl, window_ms=120000, udp_threads=1)
+        wait_members(h, dom, 2)
+        wait_serving(a_asok)
+        e = int(st["epoch"])
+        mm0 = int(daemon_status(a_asok)["lease_monmap_epoch"])
+        leader = mons.leader()
+        gone = [m for m in mons.names if m != leader][-1]
+        new = "x" + gone
+
+        def wait_monmap(above, timeout=60):
+            deadline = time.monotonic() + timeout
+            while True:
+                ds = daemon_status(a_asok)
+                if int(ds["lease_monmap_epoch"]) > above:
+                    return ds
+                assert time.monotonic() < deadline, f"L8: daemon still on monmap {above}: {ds}"
+                time.sleep(0.1)
+
+        bg = stress_bg(h, dom, 70)
+        time.sleep(2.0)
+        h.ceph_cmd(["mon", "rm", gone])
+        ds1 = wait_monmap(mm0)
+        try:
+            mons.kill(gone)
+        except AssertionError:
+            pass  # it may have shut itself down
+        h.killed_mons.pop(gone, None)
+        # the previous monmap epoch is refused by a monitor that applied the new one
+        ident = ("l8-a", int(ds1["instance_id"]), int(ds1["active_epoch"]))
+        old_ans = mons.keepalive(leader, dom, *ident, mm0)
+        new_ans = mons.keepalive(leader, dom, *ident, int(ds1["lease_monmap_epoch"]))
+        # add a monitor on a free port
+        s = socket.socket()
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+        s.close()
+        h.ceph_cmd(["mon", "add", new, f"127.0.0.1:{port}"])  # a v2 address on a non-default port
+        mmf = os.path.join(h.work_dir, "l8.monmap")
+        h.ceph_cmd(["mon", "getmap", "-o", mmf])
+        data = os.path.join(h.work_dir, f"mon.{new}")
+        kr = h.keyring or os.path.join(os.path.dirname(os.path.abspath(h.conf)), "keyring")
+        mon_bin = mons.argv[leader][0]
+        subprocess.run([mon_bin, "-c", h.conf, "-i", new, "--mkfs", "--monmap", mmf, "--keyring", kr,
+                        "--mon-data", data], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run([mon_bin, "-c", h.conf, "-i", new, "--mon-data", data,
+                        "--public-addrv", f"[v2:127.0.0.1:{port}]"], check=True,
+                       cwd=os.path.dirname(os.path.abspath(h.conf)),
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        ds2 = wait_monmap(int(ds1["lease_monmap_epoch"]), timeout=120)
+        deadline = time.monotonic() + 60
+        while len((mons.quorum() or {}).get("quorum_names", [])) < 3:
+            assert time.monotonic() < deadline, "L8: the new monitor did not join"
+            time.sleep(0.5)
+        time.sleep(3.0)
+        ds3 = daemon_status(a_asok)
+        rc, res = stress_result(bg, timeout=150)
+        st = h.tso_status(dom)
+        stop("l8-a", "l8-b")
+        assert not old_ans["keepalive_yes"] and old_ans["keepalive_no_reason"] == "monmap_epoch", old_ans
+        assert new_ans["keepalive_yes"], new_ans
+        assert rc == 0 and res["errors"] == 0 and res["duplicates"] == 0 and res["mono_violations"] == 0, res
+        assert res["max_stall_ms"] < 50.0, f"L8: a gap of {res['max_stall_ms']} ms: {res}"
+        assert int(st["epoch"]) == e, f"L8: the active changed: {st}"
+        assert ds3["lease_yes_needed"] == 2 and ds3["lease_yes"] >= 2, ds3
+        results["L8_monmap_change"] = {"removed": gone, "added": new,
+                                       "monmap_epochs": [mm0, ds1["lease_monmap_epoch"], ds2["lease_monmap_epoch"]],
+                                       "stress": res}
+        print(f"  PASS L8: mon.{gone} removed, mon.{new} added; daemon followed monmaps "
+              f"{mm0} -> {ds1['lease_monmap_epoch']} -> {ds2['lease_monmap_epoch']}; max stall "
+              f"{res['max_stall_ms']:.2f} ms, 0 errors; a keepalive for monmap {mm0} answered NO")
+
+
 def run_suite(args):
     h = TsoHarness(args)
     results = {}
     try:
+        if args.only:
+            # A subset of the cases (development): split, review, lease
+            groups = args.only.split(",")
+            cases = set(args.cases.split(",")) if args.cases else None
+            if "split" in groups:
+                run_mon_split_tests(h, results)
+            if "review" in groups:
+                run_lease_review_tests(h, results, cases)
+            if "lease" in groups:
+                run_lease_tests(h, results, cases)
+            print(json.dumps(results, indent=2))
+            return
         # ------------------------------------------------------------------
         # T0a / T0b: MON quorum splits. First, while no other daemon of this
         # suite is asking the monitors for window extensions.
@@ -1431,41 +2435,56 @@ def run_suite(args):
         # T8: Live 3-MON quorum leader crash resilience (default lease_ttl_ms=25000)
         # ------------------------------------------------------------------
         if args.test_mon_crash and args.mon_count >= 3:
-            print("[T8] Live 3-MON leader SIGKILL with default lease_ttl_ms=25000 (0 stall)...")
-            h.start_daemon("tso-mon-a", domain="t8-mon", lease_ttl_ms=25000, window_ms=30000, heartbeat_ms=500, udp_threads=4)
-            h.start_daemon("tso-mon-b", domain="t8-mon", lease_ttl_ms=25000, window_ms=30000, heartbeat_ms=500, udp_threads=4)
-            st8 = h.wait_leader("t8-mon")
-            qs = json.loads(h.ceph_cmd(["quorum_status", "-f", "json"]).stdout)
-            leader_mon = qs["quorum_leader_name"]
-
-            mon_pids = [find_mon_pid(leader_mon)]
-            bg8 = h.start_test_bin_bg([
-                "--mode", "stress", "--domain", "t8-mon", "--transport", "udp",
-                "--threads", "8", "--seconds", "18", "--failover-timeout-ms", "30000"
-            ])
-            time.sleep(1.5)
-            # T15 restarts it (T9-T14 run on the two that are left, as before)
-            h.killed_mons[leader_mon] = [
-                x.decode() for x in open(f"/proc/{mon_pids[0]}/cmdline", "rb").read().split(b"\0") if x]
-            os.kill(mon_pids[0], signal.SIGKILL)
-            out8, err8 = bg8.communicate(timeout=35)
-            assert bg8.returncode == 0, f"T8 MON crash stress failed: {out8} {err8}"
-            st8_res = json.loads(out8.strip().splitlines()[-1])
-            assert st8_res["duplicates"] == 0 and st8_res["errors"] == 0
-            assert st8_res["max_stall_ms"] < 500.0, f"Unexpected stall during MON crash: {st8_res}"
-            qs_after = json.loads(h.ceph_cmd(["quorum_status", "-f", "json"]).stdout)
-            assert leader_mon not in qs_after["quorum_names"], (
-                f"Expected killed mon.{leader_mon} to be absent from quorum: {qs_after['quorum_names']}"
-            )
-            results["T8_mon_leader_kill"] = {
-                "killed_mon": leader_mon, "new_quorum": qs_after["quorum_names"],
-                "leader_kept": st8["active_id"], "stress": st8_res
-            }
-            print(f"  PASS T8: killed mon.{leader_mon} (new quorum={qs_after['quorum_names']}), "
-                  f"TSO kept serving {st8_res['total_allocs']} allocs with "
-                  f"max_stall={st8_res['max_stall_ms']:.2f}ms, errors=0!")
-            h.stop_daemon("tso-mon-a", sig=signal.SIGTERM)
-            h.stop_daemon("tso-mon-b", sig=signal.SIGTERM)
+            # Twice: with a long TTL and with a 2 s one. Under the majority
+            # lease the active needs no leader to keep its lease (two of three
+            # monitors answer its keepalives from their applied maps), so the
+            # TTL makes no difference to the stall. The second round's monitor
+            # stays down for T9-T14 (T15 restarts it).
+            t8 = {}
+            for t8_ttl in (25000, 2000):
+                for m, argv in list(h.killed_mons.items()):
+                    subprocess.run(argv, cwd=os.path.dirname(os.path.abspath(h.conf)), check=True,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    del h.killed_mons[m]
+                Mons(h)  # waits for the full quorum
+                dom8 = f"t8-{t8_ttl}"
+                print(f"[T8] Live 3-MON leader SIGKILL under load, lease_ttl_ms={t8_ttl} (0 stall)...")
+                h.start_daemon(f"{dom8}-a", domain=dom8, lease_ttl_ms=t8_ttl, window_ms=60000, heartbeat_ms=500,
+                               udp_threads=4)
+                st8 = h.wait_leader(dom8)
+                h.start_daemon(f"{dom8}-b", domain=dom8, lease_ttl_ms=t8_ttl, window_ms=60000, heartbeat_ms=500,
+                               udp_threads=4)
+                qs = json.loads(h.ceph_cmd(["quorum_status", "-f", "json"]).stdout)
+                leader_mon = qs["quorum_leader_name"]
+                mon_pid = find_mon_pid(leader_mon)
+                bg8 = h.start_test_bin_bg([
+                    "--mode", "stress", "--domain", dom8, "--transport", "udp",
+                    "--threads", "8", "--seconds", "18", "--failover-timeout-ms", "30000"
+                ])
+                time.sleep(1.5)
+                h.killed_mons[leader_mon] = [
+                    x.decode() for x in open(f"/proc/{mon_pid}/cmdline", "rb").read().split(b"\0") if x]
+                os.kill(mon_pid, signal.SIGKILL)
+                out8, err8 = bg8.communicate(timeout=35)
+                assert bg8.returncode == 0, f"T8 MON crash stress failed: {out8} {err8}"
+                st8_res = json.loads(out8.strip().splitlines()[-1])
+                assert st8_res["duplicates"] == 0 and st8_res["errors"] == 0
+                assert st8_res["max_stall_ms"] < 500.0, f"Unexpected stall during MON crash: {st8_res}"
+                qs_after = json.loads(h.ceph_cmd(["quorum_status", "-f", "json"]).stdout)
+                assert leader_mon not in qs_after["quorum_names"], (
+                    f"Expected killed mon.{leader_mon} to be absent from quorum: {qs_after['quorum_names']}"
+                )
+                st8_after = h.tso_status(dom8)
+                assert st8_after["epoch"] == st8["epoch"] and st8_after["active_id"] == st8["active_id"], (
+                    f"T8: the active changed across the election: {st8} -> {st8_after}")
+                t8[t8_ttl] = {"killed_mon": leader_mon, "new_quorum": qs_after["quorum_names"],
+                              "leader_kept": st8["active_id"], "stress": st8_res}
+                print(f"  PASS T8 (ttl {t8_ttl}): killed mon.{leader_mon} (new quorum={qs_after['quorum_names']}), "
+                      f"TSO kept serving {st8_res['total_allocs']} allocs with "
+                      f"max_stall={st8_res['max_stall_ms']:.2f}ms, errors=0, same epoch")
+                h.stop_daemon(f"{dom8}-a", sig=signal.SIGTERM)
+                h.stop_daemon(f"{dom8}-b", sig=signal.SIGTERM)
+            results["T8_mon_leader_kill"] = t8
         else:
             results["T8_mon_leader_kill"] = "SKIPPED (enable with --test-mon-crash on >=3 MONs)"
 
@@ -1787,9 +2806,28 @@ def run_suite(args):
         run_beacon_wait_tests(h, results)
 
         # ------------------------------------------------------------------
-        # T15: authenticated wire protocol (restarts a monitor: runs last)
+        # R1..R9 and L1..L7: the majority lease (three monitors; they kill,
+        # stop and restart monitors, so only with --test-mon-crash)
+        # ------------------------------------------------------------------
+        mon_cases = args.test_mon_crash and args.mon_count >= 3
+        if mon_cases:
+            for m, argv in list(h.killed_mons.items()):  # T8's monitor
+                subprocess.run(argv, cwd=os.path.dirname(os.path.abspath(h.conf)), check=True,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                del h.killed_mons[m]
+            run_lease_review_tests(h, results)
+            run_lease_tests(h, results, {f"L{i}" for i in range(1, 8)})
+
+        # ------------------------------------------------------------------
+        # T15: authenticated wire protocol (restarts a monitor)
         # ------------------------------------------------------------------
         run_auth_tests(h, results)
+
+        # ------------------------------------------------------------------
+        # L8: monmap change (removes a monitor and adds a new one: runs last)
+        # ------------------------------------------------------------------
+        if mon_cases:
+            run_lease_tests(h, results, {"L8"})
 
         print("\n=== ALL TESTS PASSED ===")
         print(json.dumps(results, indent=2))
@@ -1810,6 +2848,8 @@ def main():
     ap.add_argument("--mon-count", type=int, default=3)
     ap.add_argument("--test-mon-crash", action="store_true")
     ap.add_argument("--out-json", default="")
+    ap.add_argument("--only", default="", help="run only these groups (comma-separated: split, review, lease)")
+    ap.add_argument("--cases", default="", help="with --only: only these cases (comma-separated, e.g. R1,L5)")
     run_suite(ap.parse_args())
 
 

@@ -842,7 +842,9 @@ void MonClient::_reopen_session(int rank)
     rank = cct->_conf.get_val<int64_t>("mon_client_target_rank");
   }
 
-  if (rank >= 0) {
+  // mon_client_target_rank may name a rank that a smaller monmap no longer
+  // has (a monitor was removed): hunt among the others instead of asserting.
+  if (rank >= 0 && rank < (int)monmap.size()) {
     _add_conn(rank);
   } else {
     _add_conns();

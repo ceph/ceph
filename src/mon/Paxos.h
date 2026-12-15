@@ -406,33 +406,6 @@ private:
    */
   ceph::real_clock::time_point lease_expire;
   /**
-   * Leader only: the last instant at which the whole quorum is known to have
-   * been following us.
-   *
-   * The Leader extends lease_expire on its own (see extend_lease()), so it
-   * stays readable for some time after losing its Peons, until its lease_ack
-   * or accept timeout fires. This stamp only moves when every quorum member
-   * has answered: it is the time we sent the latest lease all of them
-   * acknowledged by name (see lease_echoed), or the latest value all of them
-   * accepted.
-   *
-   * @see get_quorum_acked_stamp()
-   */
-  ceph::coarse_mono_clock::time_point quorum_acked_stamp;
-  /**
-   * When the lease now in force, and the value now being proposed, were sent.
-   */
-  ceph::coarse_mono_clock::time_point lease_sent_stamp;
-  ceph::coarse_mono_clock::time_point begin_sent_stamp;
-  /**
-   * Leader only: the quorum members whose ack names the lease now in force.
-   *
-   * acked_lease cannot serve here. It counts an ack for whatever lease is
-   * current when the ack arrives, and an ack that was held up on its way may
-   * have been sent for an earlier lease, by a Peon that has left us since.
-   */
-  std::set<int> lease_echoed;
-  /**
    * List of callbacks waiting for our state to change into STATE_ACTIVE.
    */
   std::list<Context*> waiting_for_active;
@@ -1327,22 +1300,6 @@ public:
    * @returns true if the lease is still valid; false otherwise.
    */
   bool is_lease_valid();
-  /**
-   * Leader only: the last instant at which every quorum member is known to
-   * have been following us (the send time of the latest lease they all
-   * acknowledged by name or of the latest value they all accepted).
-   *
-   * is_lease_valid() cannot answer that question for a Leader, which renews
-   * its own lease without waiting for anybody. A caller that hands out a
-   * promise on the Leader's authority alone, without a commit, should check
-   * how old this stamp is.
-   *
-   * @returns the stamp, or coarse_mono_clock::zero() if the quorum has not
-   *          answered since we became Leader.
-   */
-  ceph::coarse_mono_clock::time_point get_quorum_acked_stamp() const {
-    return quorum_acked_stamp;
-  }
   // write
   /**
    * @defgroup Paxos_h_write_funcs Write-related functions

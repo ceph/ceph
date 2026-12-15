@@ -42,4 +42,12 @@ if(WITH_TESTS)
     librados
     OpenSSL::Crypto
     Threads::Threads)
+
+  # The majority lease as pure logic (tso/lease.h), no cluster needed.
+  add_executable(unittest_tso_lease
+    test_lease.cc)
+  add_ceph_unittest(unittest_tso_lease)
+  # UNITTEST_LIBS is set in src/test, which is added after this directory.
+  target_link_libraries(unittest_tso_lease
+    GMock::Main GMock::GMock GTest::GTest Threads::Threads)
 endif()

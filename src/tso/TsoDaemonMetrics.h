@@ -64,6 +64,8 @@ class TsoDaemonMetrics {
   std::map<std::string, std::string> last_status_;
   uint64_t rtt_count_ = 0;   // answered beacons already folded into beacon_rtt
   uint64_t rtt_sum_us_ = 0;
+  uint64_t ka_rtt_count_ = 0;
+  uint64_t ka_rtt_sum_us_ = 0;
   // beacon error logging
   bool beacon_failing_ = false;
   int logged_error_ = 0;

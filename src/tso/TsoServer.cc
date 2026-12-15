@@ -12,6 +12,7 @@
 
 #include "rados/librados_tso.hpp"
 #include "tso/protocol.h"
+#include "tso/lease.h"
 
 #include <algorithm>
 #include <atomic>
@@ -19,7 +20,10 @@
 #include <condition_variable>
 #include <cstring>
 #include <limits>
+#include <map>
 #include <memory>
+#include <optional>
+#include <set>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -118,6 +122,7 @@ struct Server::Impl {
       cfg_.heartbeat_ms = std::max<uint64_t>(100, std::min<uint64_t>(500, cfg_.lease_ttl_ms / 4));
     }
     held_lease_ttl_ms_.store(cfg_.lease_ttl_ms, std::memory_order_relaxed);
+    lease_.emplace(cfg_.member_id, instance_id_, cfg_.step_down);
   }
 
   ~Impl() {
@@ -129,6 +134,18 @@ struct Server::Impl {
       return 0;
     }
     stopping_.store(false, std::memory_order_release);
+    read_debug_options();
+
+    // The keepalives go to one monitor each (`tso keepalive` is a tell
+    // command): through a cluster handle of their own, on the same context.
+    // Without it this daemon could never hold a lease: refuse to start.
+    if (!ka_cluster_) {
+      int r = open_keepalive_handle();
+      if (r < 0) {
+        running_.store(false);
+        return r;
+      }
+    }
 
     if (::pipe(wake_pipe_) != 0) {
       running_.store(false);
@@ -159,9 +176,15 @@ struct Server::Impl {
       udp_threads_.emplace_back([this, ufd, i]() { udp_io_loop(ufd, i); });
     }
 
+    // The monmap to send the first keepalives to; later ones come with the
+    // answers. Retried by the lease thread until one is known: without it
+    // there are no pollers, so no keepalive and no lease.
+    try_initial_monmap();
+
     // Synchronous initial beacon so election settles immediately on start()
     send_mon_beacon("heartbeat");
 
+    lease_thread_ = std::thread([this]() { lease_loop(); });
     beacon_thread_ = std::thread([this]() { beacon_loop(); });
     return 0;
   }
@@ -170,12 +193,26 @@ struct Server::Impl {
     if (!running_.exchange(false)) {
       return;
     }
-    // Fence serving IMMEDIATELY before sending graceful YIELD to MON
-    stopping_.store(true, std::memory_order_release);
-    lease_deadline_ms_.store(0, std::memory_order_release);
+    // Fence serving IMMEDIATELY before sending graceful YIELD to MON. The
+    // yield says whether our quarantine was over (R6), so it is decided
+    // here, before the fence.
+    uint64_t lease_ep = 0;
+    {
+      std::lock_guard<std::mutex> lk(lease_mu_);
+      yield_done_.store(lease_->quarantine_done(now_boot_ms()), std::memory_order_release);
+      if (lease_->active()) {
+        lease_ep = lease_->epoch();  // also when not armed yet (no window seen)
+      }
+      // Fenced for good, and stopping_ set under the same lock: an answer
+      // handled after this block can neither adopt an epoch that unfences
+      // the lease nor arm the deadline (sync_hot_state() checks stopping_).
+      lease_->shutdown();
+      stopping_.store(true, std::memory_order_release);
+      lease_deadline_ms_.store(0, std::memory_order_release);
+    }
     const uint64_t prev_ep = active_epoch_.exchange(0, std::memory_order_acq_rel);
-    if (prev_ep > 0) {
-      yield_epoch_.store(prev_ep, std::memory_order_release);
+    if (prev_ep > 0 || lease_ep > 0) {
+      yield_epoch_.store(std::max(prev_ep, lease_ep), std::memory_order_release);
       left_active_.fetch_add(1, std::memory_order_relaxed);
     }
     upper_ts_.store(0, std::memory_order_release);
@@ -185,7 +222,20 @@ struct Server::Impl {
     wake_io();
 
     if (beacon_thread_.joinable()) {
-      beacon_thread_.join();
+      beacon_thread_.join();  // sends the yield
+    }
+    {
+      std::lock_guard<std::mutex> lk(lease_wait_mu_);
+      lease_wake_ = true;
+    }
+    lease_cv_.notify_all();
+    if (lease_thread_.joinable()) {
+      lease_thread_.join();
+    }
+    stop_pollers();
+    if (ka_cluster_) {
+      ::rados_shutdown(ka_cluster_);
+      ka_cluster_ = nullptr;
     }
     if (tcp_thread_.joinable()) {
       tcp_thread_.join();
@@ -215,10 +265,15 @@ struct Server::Impl {
     return advertise_addr_;
   }
 
+  std::string start_error() const {
+    std::lock_guard<std::mutex> lk(meta_mu_);
+    return start_error_;
+  }
+
   bool is_active_leader() const {
     uint64_t ep = active_epoch_.load(std::memory_order_acquire);
     uint64_t dl = lease_deadline_ms_.load(std::memory_order_acquire);
-    return !stopping_.load(std::memory_order_acquire) && ep > 0 && dl > 0 && now_mono_ms() < dl;
+    return !stopping_.load(std::memory_order_acquire) && ep > 0 && dl > 0 && now_boot_ms() < dl;
   }
 
   ServerStats stats() const {
@@ -252,7 +307,7 @@ struct Server::Impl {
     s.beacons_failed = beacons_failed_.load(std::memory_order_relaxed);
     s.beacon_rtt_sum_us = beacon_rtt_sum_us_.load(std::memory_order_relaxed);
     s.beacon_rtt_last_us = beacon_rtt_last_us_.load(std::memory_order_relaxed);
-    const uint64_t stats_now_m = now_mono_ms();
+    const uint64_t stats_now_m = now_boot_ms();
     const uint64_t ok_m = last_beacon_ok_mono_ms_.load(std::memory_order_relaxed);
     s.beacon_ever_ok = ok_m > 0;
     s.last_beacon_ok_age_ms = ok_m > 0 && stats_now_m > ok_m ? stats_now_m - ok_m : 0;
@@ -265,8 +320,38 @@ struct Server::Impl {
     s.seq_window_extensions = seq_window_extensions_.load(std::memory_order_relaxed);
     s.became_active = became_active_.load(std::memory_order_relaxed);
     s.left_active = left_active_.load(std::memory_order_relaxed);
+    s.step_down = cfg_.step_down;
+    s.keepalives_sent = keepalives_sent_.load(std::memory_order_relaxed);
+    s.keepalives_failed = keepalives_failed_.load(std::memory_order_relaxed);
+    s.keepalives_answered = keepalives_answered_.load(std::memory_order_relaxed);
+    s.keepalive_rtt_sum_us = keepalive_rtt_sum_us_.load(std::memory_order_relaxed);
+    s.keepalive_rtt_last_us = keepalive_rtt_last_us_.load(std::memory_order_relaxed);
+    {
+      std::lock_guard<std::mutex> lk(lease_mu_);
+      const uint64_t now_b = now_boot_ms();
+      s.lease_monmap_epoch = lease_->monmap_epoch();
+      s.lease_yes = lease_->yes_count();
+      s.lease_yes_needed = lease_->need();
+      for (const auto& m : lease_->members()) {
+        auto it = lease_->yes_send().find(m);
+        int64_t age = -1;
+        if (it != lease_->yes_send().end()) {
+          age = now_b > it->second ? static_cast<int64_t>(now_b - it->second) : 0;
+        }
+        s.lease_yes_age_ms.emplace_back(m, age);
+      }
+      if (lease_->active()) {
+        s.qwait_ms = lease_->qwait_ms();
+        s.quarantine_done = lease_->quarantine_done(now_b);
+        if (auto q = lease_->quarantine_end(); q && *q > now_b) {
+          s.quarantine_remaining_ms = *q - now_b;
+        } else if (!q) {
+          s.quarantine_remaining_ms = lease_->qwait_ms();  // no majority yet
+        }
+      }
+    }
     if (s.active_epoch > 0) {
-      const uint64_t now_m = now_mono_ms();
+      const uint64_t now_m = now_boot_ms();
       const uint64_t dl = lease_deadline_ms_.load(std::memory_order_acquire);
       s.lease_remaining_ms = dl > now_m ? dl - now_m : 0;
       const uint64_t cur = std::max(s.next_ts, now_wall_ms() << 18);
@@ -319,7 +404,7 @@ struct Server::Impl {
 
     const uint64_t ep = active_epoch_.load(std::memory_order_acquire);
     const uint64_t dl = lease_deadline_ms_.load(std::memory_order_acquire);
-    const uint64_t now_m = now_m_override ? now_m_override : now_mono_ms();
+    const uint64_t now_m = now_m_override ? now_m_override : now_boot_ms();
 
     // Hard server-side epoch fence: if client already observed a strictly newer epoch
     // than this server holds, reject immediately with TSO_NOT_LEADER (and wake beacon).
@@ -355,7 +440,9 @@ struct Server::Impl {
     }
 
     if (dl == 0 || now_m >= dl) {
-      wake_beacon();
+      // Also during the quarantine of a new active: retryable. Rate-limited:
+      // every client request would otherwise ask for a beacon.
+      maybe_wake_beacon_on_epoch(now_m);
       resp.status = TSO_LEASE_EXPIRED;
       resp.epoch = ep;
       set_redirect(resp, redirect_out);
@@ -408,8 +495,8 @@ struct Server::Impl {
       }
 
       const uint64_t cur_dl = lease_deadline_ms_.load(std::memory_order_acquire);
-      if (cur_dl == 0 || now_mono_ms() >= cur_dl) {
-        wake_beacon();
+      if (cur_dl == 0 || now_boot_ms() >= cur_dl) {
+        maybe_wake_beacon_on_epoch(now_m);
         resp.status = TSO_LEASE_EXPIRED;
         resp.epoch = ep;
         set_redirect(resp, redirect_out);
@@ -447,8 +534,8 @@ struct Server::Impl {
         return;
       }
       const uint64_t cur_dl = lease_deadline_ms_.load(std::memory_order_acquire);
-      if (cur_dl == 0 || now_mono_ms() >= cur_dl) {
-        wake_beacon();
+      if (cur_dl == 0 || now_boot_ms() >= cur_dl) {
+        maybe_wake_beacon_on_epoch(now_m);
         resp.status = TSO_LEASE_EXPIRED;
         resp.epoch = ep;
         set_redirect(resp, redirect_out);
@@ -878,7 +965,7 @@ struct Server::Impl {
       const uint64_t dl = lease_deadline_ms_.load(std::memory_order_acquire);
       if (next_val >= start && next_val <= upper &&
           active_epoch_.load(std::memory_order_acquire) == ep &&
-          dl > 0 && now_mono_ms() < dl) {
+          dl > 0 && now_boot_ms() < dl) {
         if (upper - next_val <= half_win) {
           if (need_extend_ts_upper_.load(std::memory_order_relaxed) < upper) {
             atomic_fetch_max(need_extend_ts_upper_, upper);
@@ -914,7 +1001,7 @@ struct Server::Impl {
               cur, next_val, std::memory_order_acq_rel, std::memory_order_acquire)) {
         const uint64_t dl = lease_deadline_ms_.load(std::memory_order_acquire);
         if (active_epoch_.load(std::memory_order_acquire) != ep ||
-            dl == 0 || now_mono_ms() >= dl) {
+            dl == 0 || now_boot_ms() >= dl) {
           return false;
         }
         if (cur_upper - next_val <= half_win) {
@@ -957,7 +1044,7 @@ struct Server::Impl {
       const uint64_t dl = lease_deadline_ms_.load(std::memory_order_acquire);
       if (next_val >= start && next_val <= upper &&
           active_epoch_.load(std::memory_order_acquire) == ep &&
-          dl > 0 && now_mono_ms() < dl) {
+          dl > 0 && now_boot_ms() < dl) {
         if (upper - next_val <= seq_extend_thresh) {
           if (need_extend_seq_upper_.load(std::memory_order_relaxed) < upper) {
             atomic_fetch_max(need_extend_seq_upper_, upper);
@@ -986,7 +1073,7 @@ struct Server::Impl {
               cur, next_val, std::memory_order_acq_rel, std::memory_order_acquire)) {
         const uint64_t dl = lease_deadline_ms_.load(std::memory_order_acquire);
         if (active_epoch_.load(std::memory_order_acquire) != ep ||
-            dl == 0 || now_mono_ms() >= dl) {
+            dl == 0 || now_boot_ms() >= dl) {
           return false;
         }
         if (cur_upper - next_val <= seq_extend_thresh) {
@@ -1007,7 +1094,7 @@ struct Server::Impl {
     if (!mon_.valid()) return;
 
     // Sample monotonic clock BEFORE RPC so MON RTT can never inflate lease_deadline_ms_.
-    const uint64_t send_start_ms = now_mono_ms();
+    const uint64_t send_start_ms = now_boot_ms();
     uint64_t req_ep = active_epoch_.load(std::memory_order_acquire);
     uint64_t pending_yep = 0;
     if (action == "yield") {
@@ -1015,6 +1102,18 @@ struct Server::Impl {
       if (pending_yep > req_ep) {
         req_ep = pending_yep;
       }
+    } else if (action == "quarantine_done") {
+      std::lock_guard<std::mutex> lk(lease_mu_);
+      req_ep = lease_->epoch();
+    }
+    // The same "I hold a valid lease" flag as the keepalives: a second way
+    // for the monitors to hear this active (they record it as early as they
+    // see the beacon, also on a monitor that forwards it to the leader).
+    bool lease_valid = false;
+    if (action != "yield") {
+      std::lock_guard<std::mutex> lk(lease_mu_);
+      lease_valid = req_ep > 0 && lease_->active() && lease_->epoch() == req_ep &&
+                    lease_->holds_majority(now_boot_ms());
     }
     std::ostringstream cmd;
     cmd << "{\"prefix\": \"tso beacon\""
@@ -1024,6 +1123,8 @@ struct Server::Impl {
         << ", \"instance_id\": " << instance_id_
         << ", \"action\": \"" << action << "\""
         << ", \"epoch\": " << req_ep
+        << ", \"done\": " << (yield_done_.load(std::memory_order_acquire) ? "true" : "false")
+        << ", \"lease_valid\": " << (lease_valid ? "true" : "false")
         << ", \"eligible\": " << (cfg_.eligible ? "true" : "false")
         << ", \"lease_ttl_ms\": " << cfg_.lease_ttl_ms
         << ", \"window_ms\": " << cfg_.window_ms
@@ -1034,7 +1135,7 @@ struct Server::Impl {
     beacons_sent_.fetch_add(1, std::memory_order_relaxed);
     const auto rtt_start = std::chrono::steady_clock::now();
     std::string status;
-    beacon_sent_mono_ms_.store(now_mono_ms(), std::memory_order_relaxed);
+    beacon_sent_mono_ms_.store(now_boot_ms(), std::memory_order_relaxed);
     int r = mon_.mon_command(cmd.str(), json, &status);
     beacon_sent_mono_ms_.store(0, std::memory_order_relaxed);
     if (r < 0) {
@@ -1043,10 +1144,10 @@ struct Server::Impl {
       std::lock_guard<std::mutex> lk(meta_mu_);
       last_beacon_error_ = r;
       last_beacon_error_str_ = std::move(status);
-      last_beacon_error_mono_ms_ = now_mono_ms();
+      last_beacon_error_mono_ms_ = now_boot_ms();
     } else {
       beacon_failures_in_row_.store(0, std::memory_order_relaxed);
-      last_beacon_ok_mono_ms_.store(now_mono_ms(), std::memory_order_relaxed);
+      last_beacon_ok_mono_ms_.store(now_boot_ms(), std::memory_order_relaxed);
       const uint64_t rtt_us = static_cast<uint64_t>(
           std::chrono::duration_cast<std::chrono::microseconds>(
               std::chrono::steady_clock::now() - rtt_start).count());
@@ -1079,92 +1180,641 @@ struct Server::Impl {
     apply_snapshot(snap, send_start_ms);
   }
 
+  // A beacon reply (through the leader): the domain keys, the window, and a
+  // monitor's applied state, which may bring a newer epoch. No lease: that
+  // comes only from keepalive answers.
   void apply_snapshot(const DomainSnapshot& snap, uint64_t send_start_ms) {
     if (stopping_.load(std::memory_order_acquire)) {
       return;
     }
-    {
-      std::lock_guard<std::mutex> lk(meta_mu_);
-      known_active_addr_ = snap.active_addr;
-    }
-    known_epoch_.store(snap.epoch, std::memory_order_release);
-    if (snap.window_ms >= 1000) {
-      active_window_ms_.store(snap.window_ms, std::memory_order_release);
-    }
-    if (snap.seq_window >= 1000) {
-      active_seq_window_.store(snap.seq_window, std::memory_order_release);
-    }
+    handle_answer(std::string(), lease::KeepaliveRequest{}, send_start_ms, now_boot_ms(), snap,
+                  /*keepalive=*/false);
+  }
 
-    const uint64_t ttl = snap.lease_ttl_ms > 0 ? snap.lease_ttl_ms : cfg_.lease_ttl_ms;
-    held_lease_ttl_ms_.store(ttl, std::memory_order_relaxed);
-    const uint64_t margin = std::max<uint64_t>(200, ttl / 5);
-    const uint64_t safe_ttl = (ttl > margin) ? (ttl - margin) : (ttl / 2);
-    const uint64_t new_deadline = send_start_ms + safe_ttl;
+  static lease::DomainView view_of(const DomainSnapshot& snap) {
+    lease::DomainView v;
+    v.present = snap.valid && snap.domain_present;
+    v.epoch = snap.epoch;
+    v.active_id = snap.active_id;
+    v.active_instance_id = snap.active_instance_id;
+    // the TTL of the epoch: active_lease_ttl_ms only grows within it
+    v.ttl_ms = std::max(snap.lease_ttl_ms, snap.active_lease_ttl_ms);
+    v.qwait_ms = snap.qwait_ms;
+    v.quarantine_done = snap.quarantine_done;
+    v.draining = snap.draining || (snap.draining_epoch > 0 && snap.draining_epoch == snap.epoch);
+    return v;
+  }
 
-    if (snap.active_id == cfg_.member_id &&
-        snap.active_instance_id == instance_id_ &&
-        snap.epoch > 0) {
-      if (snap.draining || (snap.draining_epoch > 0 && snap.draining_epoch == snap.epoch)) {
-        // Two-phase lease-safe admin drain: fence local serving IMMEDIATELY before sending YIELD
-        // so the newly elected standby cannot overlap this leader's lease!
-        lease_deadline_ms_.store(0, std::memory_order_release);
-        if (active_epoch_.exchange(0, std::memory_order_acq_rel) > 0) {
-          left_active_.fetch_add(1, std::memory_order_relaxed);
-        }
-        upper_ts_.store(0, std::memory_order_release);
-        seq_upper_.store(0, std::memory_order_release);
-        need_extend_ts_upper_.store(0, std::memory_order_release);
-        need_extend_seq_upper_.store(0, std::memory_order_release);
-        yield_epoch_.store(snap.epoch, std::memory_order_release);
-        need_yield_.store(true, std::memory_order_release);
-        wake_beacon();
-        return;
+  // One answer from monitor `mon` (empty: a beacon reply) to a request that
+  // carried `req` and left at `send_ms`.
+  void handle_answer(const std::string& mon, const lease::KeepaliveRequest& req,
+                     uint64_t send_ms, uint64_t recv_ms, const DomainSnapshot& snap,
+                     bool keepalive) {
+    if (!snap.valid) {
+      return;
+    }
+    lease::Answer a;
+    a.keepalive = keepalive;
+    a.mon = mon;
+    a.send_ms = send_ms;
+    a.recv_ms = recv_ms;
+    a.req = req;
+    a.yes = keepalive && snap.keepalive_yes;
+    a.monmap_epoch = keepalive ? snap.monmap_epoch : 0;
+    if (keepalive) {
+      a.mon_members = split_commas(snap.mon_members);
+    }
+    a.st = view_of(snap);
+
+    std::lock_guard<std::mutex> lk(lease_mu_);
+    // What the answer says about the domain counts only if it comes from the
+    // newest TSO map version seen: a lagging monitor's answer of the same
+    // epoch could turn the authentication requirement off again, and let
+    // an active without the key serve.
+    if (newest_map_.advance(snap.map_epoch)) {
+      if (snap.epoch >= known_epoch_.load(std::memory_order_acquire)) {
+        known_epoch_.store(snap.epoch, std::memory_order_release);
       }
-      const uint64_t cur_ep = active_epoch_.load(std::memory_order_acquire);
-      if (snap.epoch > cur_ep) {
-        // Brand-new leader epoch grant: fence active_epoch & bounds BEFORE updating counters.
-        lease_deadline_ms_.store(0, std::memory_order_release);
-        active_epoch_.store(0, std::memory_order_release);
-        upper_ts_.store(0, std::memory_order_release);
-        seq_upper_.store(0, std::memory_order_release);
-
-        atomic_fetch_max(next_ts_, snap.base_ts);
-        atomic_fetch_max(next_seq_, snap.seq_base);
-
-        active_epoch_.store(snap.epoch, std::memory_order_release);
-        upper_ts_.store(snap.upper_ts, std::memory_order_release);
-        seq_upper_.store(snap.seq_upper, std::memory_order_release);
-        lease_deadline_ms_.store(new_deadline, std::memory_order_release);
-        need_extend_ts_upper_.store(0, std::memory_order_release);
-        need_extend_seq_upper_.store(0, std::memory_order_release);
-        if (cur_ep > 0) {
-          left_active_.fetch_add(1, std::memory_order_relaxed);
-        }
-        became_active_.fetch_add(1, std::memory_order_relaxed);
-      } else if (snap.epoch == cur_ep) {
-        // In-place heartbeat or window extension: NEVER reset next_ts_ / next_seq_.
-        // Stale worker wakeups tagged with an older upper bound (< snap.upper_ts /
-        // snap.seq_upper) are automatically ignored by beacon_loop().
-        if (snap.upper_ts > upper_ts_.load(std::memory_order_acquire)) {
-          upper_ts_.store(snap.upper_ts, std::memory_order_release);
-          ts_window_extensions_.fetch_add(1, std::memory_order_relaxed);
-        }
-        if (snap.seq_upper > seq_upper_.load(std::memory_order_acquire)) {
-          seq_upper_.store(snap.seq_upper, std::memory_order_release);
-          seq_window_extensions_.fetch_add(1, std::memory_order_relaxed);
-        }
-        lease_deadline_ms_.store(new_deadline, std::memory_order_release);
+      {
+        std::lock_guard<std::mutex> mlk(meta_mu_);
+        known_active_addr_ = snap.active_addr;
       }
-    } else {
-      // Standby or demoted: immediately stop serving.
+      last_auth_required_ = snap.auth_required;
+    }
+    const lease::Effect e = lease_->on_answer(a);
+    if (snap.epoch == lease_->epoch()) {
+      if (snap.window_ms >= 1000) {
+        active_window_ms_.store(snap.window_ms, std::memory_order_release);
+      }
+      if (snap.seq_window >= 1000) {
+        active_seq_window_.store(snap.seq_window, std::memory_order_release);
+      }
+      if (!epoch_snap_ || epoch_snap_->epoch != snap.epoch ||
+          snap.map_epoch >= epoch_snap_->map_epoch) {
+        epoch_snap_ = snap;
+      }
+    }
+    after_effects(e, recv_ms);
+  }
+
+  // lease_mu_ held.
+  void after_effects(const lease::Effect& e, uint64_t now) {
+    if (e.monmap_adopted) {
+      ensure_pollers();
+      poke_pollers();  // R3: ask the new monmap at once
+    }
+    if (e.drain) {
+      // Two-phase drain: fence the lease, fence the serving threads' state,
+      // and only then ask the beacon thread for the yield (R6): once the
+      // yield is out the successor may serve at once.
+      //
+      // No barrier is needed for requests already being served: every
+      // timestamp is issued after a validity check that follows the
+      // request's arrival, so a request this daemon still serves after the
+      // fence arrived before it, hence was sent before the yield and before
+      // any reply of the successor; it cannot be ordered after a completed
+      // request of the successor.
+      yield_done_.store(lease_->quarantine_done(now), std::memory_order_release);
+      lease_->fence();
+      fence_hot();
+      if (debug_drain_pause_ms_ > 0) {  // tests: widen the window between the two steps
+        std::this_thread::sleep_for(std::chrono::milliseconds(debug_drain_pause_ms_));
+      }
+      yield_epoch_.store(lease_->epoch(), std::memory_order_release);
+      need_yield_.store(true, std::memory_order_release);
+      wake_beacon();
+    }
+    if (e.epoch_adopted) {
+      epoch_snap_.reset();
+    }
+    sync_hot_state(now);
+    if (e.became_active || e.majority_completed) {
+      // became_active: ask for YESes at once. majority_completed: tell the
+      // monitors at once that we hold a valid lease (the leader would hear
+      // it only one keepalive period later otherwise).
+      poke_pollers();
+    }
+    if (e.majority_completed || e.became_active || e.deferred_epoch) {
+      wake_lease_thread();
+    }
+  }
+
+  // Under authentication the active serves only with the domain key in hand
+  // (from a beacon reply): fail closed otherwise. lease_mu_ held.
+  bool auth_ready() const {
+    if (!last_auth_required_) {
+      return true;
+    }
+    const AuthState* st = auth_.load(std::memory_order_acquire);
+    return st && st->required && st->has_cur;
+  }
+
+  void fence_hot() {
+    lease_deadline_ms_.store(0, std::memory_order_release);
+    if (active_epoch_.exchange(0, std::memory_order_acq_rel) > 0) {
+      left_active_.fetch_add(1, std::memory_order_relaxed);
+    }
+    upper_ts_.store(0, std::memory_order_release);
+    seq_upper_.store(0, std::memory_order_release);
+    need_extend_ts_upper_.store(0, std::memory_order_release);
+    need_extend_seq_upper_.store(0, std::memory_order_release);
+  }
+
+  // Makes the serving threads' atomics follow the lease. lease_mu_ held.
+  void sync_hot_state(uint64_t now) {
+    if (stopping_.load(std::memory_order_acquire)) {
+      return;
+    }
+    const uint64_t E = lease_->epoch();
+    if (!lease_->active() || lease_->fenced()) {
+      if (active_epoch_.load(std::memory_order_acquire) != 0 ||
+          lease_deadline_ms_.load(std::memory_order_acquire) != 0) {
+        fence_hot();
+      }
+      return;
+    }
+    const uint64_t cur = active_epoch_.load(std::memory_order_acquire);
+    if (cur != E) {
+      if (cur != 0) {
+        fence_hot();
+      }
+      if (!epoch_snap_ || epoch_snap_->epoch != E) {
+        return;  // armed with the first answer that carries our epoch's windows
+      }
+      // New epoch: fence, then the windows, then (below) the deadline.
       lease_deadline_ms_.store(0, std::memory_order_release);
-      if (active_epoch_.exchange(0, std::memory_order_acq_rel) > 0) {
-        left_active_.fetch_add(1, std::memory_order_relaxed);
-      }
-      upper_ts_.store(0, std::memory_order_release);
-      seq_upper_.store(0, std::memory_order_release);
+      atomic_fetch_max(next_ts_, epoch_snap_->base_ts);
+      atomic_fetch_max(next_seq_, epoch_snap_->seq_base);
+      upper_ts_.store(epoch_snap_->upper_ts, std::memory_order_release);
+      seq_upper_.store(epoch_snap_->seq_upper, std::memory_order_release);
       need_extend_ts_upper_.store(0, std::memory_order_release);
       need_extend_seq_upper_.store(0, std::memory_order_release);
+      active_epoch_.store(E, std::memory_order_release);
+      became_active_.fetch_add(1, std::memory_order_relaxed);
+    } else if (epoch_snap_ && epoch_snap_->epoch == E) {
+      // Window extensions: never reset next_ts_ / next_seq_.
+      if (epoch_snap_->upper_ts > upper_ts_.load(std::memory_order_acquire)) {
+        upper_ts_.store(epoch_snap_->upper_ts, std::memory_order_release);
+        ts_window_extensions_.fetch_add(1, std::memory_order_relaxed);
+      }
+      if (epoch_snap_->seq_upper > seq_upper_.load(std::memory_order_acquire)) {
+        seq_upper_.store(epoch_snap_->seq_upper, std::memory_order_release);
+        seq_window_extensions_.fetch_add(1, std::memory_order_relaxed);
+      }
+    }
+    held_lease_ttl_ms_.store(lease_->ttl_ms(), std::memory_order_relaxed);
+    uint64_t dl = 0;
+    if (lease_->lease_valid(now) && auth_ready()) {
+      dl = *lease_->deadline();  // only moves forward within the epoch
+    }
+    lease_deadline_ms_.store(dl, std::memory_order_release);
+  }
+
+  // ---- keepalives (R1): one thread per monitor, so that a dead monitor
+  // never delays the others.
+  struct Poller {
+    std::string mon;
+    std::thread th;
+    std::mutex mu;
+    std::condition_variable cv;
+    bool poke = false;
+    // A cluster handle of its own whose monitor session is pinned to this
+    // monitor: its keepalives go over that authenticated session.
+    // (A tell command opens a connection and authenticates for every call,
+    // and a monitor cannot authenticate anybody during an election or while
+    // its range of global ids is exhausted: see open_session().) Only the
+    // poller thread touches these.
+    rados_t h = nullptr;
+    uint64_t next_open_ms = 0;
+    unsigned failures = 0;
+  };
+
+  // Every monitor of the lease's monmap has a poller (those of removed
+  // monitors stay, idle, until stop()). lease_mu_ held.
+  void ensure_pollers() {
+    std::lock_guard<std::mutex> lk(pollers_mu_);
+    if (pollers_stop_flag()) {
+      return;
+    }
+    for (const auto& m : lease_->members()) {
+      if (!pollers_.count(m)) {
+        auto p = std::make_unique<Poller>();
+        p->mon = m;
+        Poller* raw = p.get();
+        p->th = std::thread([this, raw]() { poller_loop(raw); });
+        pollers_.emplace(m, std::move(p));
+      }
+    }
+  }
+
+  void poke_pollers() {
+    std::lock_guard<std::mutex> lk(pollers_mu_);
+    for (auto& [m, p] : pollers_) {
+      {
+        std::lock_guard<std::mutex> plk(p->mu);
+        p->poke = true;
+      }
+      p->cv.notify_one();
+    }
+  }
+
+  void stop_pollers() {
+    {
+      std::lock_guard<std::mutex> lk(pollers_mu_);
+      pollers_stop_.store(true, std::memory_order_release);
+    }
+    poke_pollers();
+    for (auto& [m, p] : pollers_) {
+      if (p->th.joinable()) {
+        p->th.join();
+      }
+      if (p->h) {
+        ::rados_shutdown(p->h);
+        p->h = nullptr;
+      }
+    }
+  }
+
+  uint64_t keepalive_period_ms() const {
+    const uint64_t ttl = held_lease_ttl_ms_.load(std::memory_order_relaxed);
+    uint64_t period = cfg_.heartbeat_ms;
+    if (ttl > 0) {
+      period = std::min<uint64_t>(period, ttl / 4);
+    }
+    return std::max<uint64_t>(50, period);
+  }
+
+  // All monitors' addresses from `mon dump`, as a mon_host value
+  // ("[v2:ip:port,v1:ip:port],[...]").
+  static std::string parse_mon_host(const std::string& json) {
+    std::string host;
+    size_t i = json.find("\"mons\":");
+    const std::string ak = "\"addrvec\":[";
+    while (i != std::string::npos && (i = json.find(ak, i)) != std::string::npos) {
+      const size_t ae = json.find(']', i);
+      if (ae == std::string::npos) break;
+      std::string vec;
+      size_t j = i;
+      while ((j = json.find("\"type\":\"", j)) != std::string::npos && j < ae) {
+        j += 8;
+        const size_t te = json.find('"', j);
+        const size_t a = json.find("\"addr\":\"", te);
+        if (te == std::string::npos || a == std::string::npos || a > ae) break;
+        const size_t aend = json.find('"', a + 8);
+        vec += (vec.empty() ? "" : ",") + json.substr(j, te - j) + ":" + json.substr(a + 8, aend - a - 8);
+        j = aend;
+      }
+      if (!vec.empty()) {
+        host += (host.empty() ? "[" : ",[") + vec + "]";
+      }
+      i = ae;
+    }
+    return host;
+  }
+
+  // Monitor name -> rank, from `mon dump`.
+  static std::map<std::string, int> parse_mon_ranks(const std::string& json) {
+    std::map<std::string, int> out;
+    size_t i = json.find("\"mons\":");
+    const std::string rk = "\"rank\":";
+    const std::string nk = "\"name\":\"";
+    while (i != std::string::npos && (i = json.find(rk, i)) != std::string::npos) {
+      i += rk.size();
+      const int rank = std::atoi(json.c_str() + i);
+      const size_t n = json.find(nk, i);
+      if (n == std::string::npos) break;
+      const size_t ns = n + nk.size();
+      const size_t ne = json.find('"', ns);
+      if (ne == std::string::npos) break;
+      out[json.substr(ns, ne - ns)] = rank;
+      i = ne;
+    }
+    return out;
+  }
+
+  // Opens p->h: a cluster handle on a context of its own, with the main
+  // handle's identity, monitors and messenger settings, whose monitor
+  // session is pinned to this monitor (mon_client_target_rank: it never
+  // hunts for another one). Poller thread only.
+  int open_session(Poller* p) {
+    // The rank now (ranks move when a monitor is removed): ask every time.
+    std::string json;
+    if (mon_.mon_command("{\"prefix\": \"mon dump\", \"format\": \"json\"}", json) != 0) {
+      return -ENOENT;
+    }
+    const auto ranks = parse_mon_ranks(json);
+    const auto it = ranks.find(p->mon);
+    if (it == ranks.end()) {
+      return -ENOENT;
+    }
+    const std::string rank = std::to_string(it->second);
+    // Every monitor of the monmap, so that the initial monmap has the same
+    // ranks as the real one (both are ordered by address): the daemon's own
+    // mon_host may name fewer.
+    const std::string mon_host = parse_mon_host(json);
+    if (mon_host.empty()) {
+      return -ENOENT;
+    }
+    const std::string cluster = conf_str("cluster");
+    const std::string name = conf_str("name");
+    rados_t c = nullptr;
+    int r = ::rados_create2(&c, cluster.empty() ? "ceph" : cluster.c_str(),
+                            name.empty() ? "client.admin" : name.c_str(), 0);
+    if (r < 0) {
+      return r;
+    }
+    for (const char* o : {"keyring", "key", "keyfile", "auth_client_required",
+                          "auth_supported",
+                          "ms_client_mode", "ms_mon_client_mode", "ms_bind_ipv4", "ms_bind_ipv6",
+                          "ms_bind_prefer_ipv4", "ms_type", "fsid"}) {
+      const std::string v = conf_str(o);
+      if (!v.empty()) {
+        ::rados_conf_set(c, o, v.c_str());
+      }
+    }
+    ::rados_conf_set(c, "mon_host", mon_host.c_str());
+    ::rados_conf_set(c, "mon_client_target_rank", rank.c_str());
+    ::rados_conf_set(c, "admin_socket", "");
+    ::rados_conf_set(c, "log_to_file", "false");
+    ::rados_conf_set(c, "log_to_stderr", "false");
+    ::rados_conf_set(c, "err_to_stderr", "false");
+    ::rados_conf_set(c, "client_mount_timeout", "5");
+    // An answer older than the lease is of no use: never wait longer.
+    ::rados_conf_set(c, "rados_mon_op_timeout", "5");
+    if ((r = ::rados_connect(c)) < 0) {
+      ::rados_shutdown(c);
+      return r;
+    }
+    p->h = c;
+    keepalive_sessions_opened_.fetch_add(1, std::memory_order_relaxed);
+    return 0;
+  }
+
+  void close_session(Poller* p, uint64_t retry_after_ms) {
+    if (p->h) {
+      ::rados_shutdown(p->h);
+      p->h = nullptr;
+    }
+    p->failures = 0;
+    p->next_open_ms = now_boot_ms() + retry_after_ms;
+  }
+
+  void maybe_open_session(Poller* p) {
+    if (!p->h && now_boot_ms() >= p->next_open_ms && !debug_tell_keepalives_) {
+      if (open_session(p) < 0) {
+        p->next_open_ms = now_boot_ms() + 1000;
+      }
+    }
+  }
+
+  int ka_command(Poller* p, const std::string& cmd, std::string& out) {
+    maybe_open_session(p);
+    const char* cmds[1] = {cmd.c_str()};
+    char* outbuf = nullptr;
+    size_t outlen = 0;
+    char* outs = nullptr;
+    size_t outslen = 0;
+    int r = 0;
+    if (p->h) {
+      r = ::rados_mon_command(p->h, cmds, 1, nullptr, 0, &outbuf, &outlen, &outs, &outslen);
+      if (r < 0 && ++p->failures >= 3) {
+        close_session(p, 0);  // e.g. a monitor that refuses: start over
+      } else if (r >= 0) {
+        p->failures = 0;
+      }
+    } else if (ka_cluster_) {
+      // No session (yet): a tell command, which authenticates anew.
+      r = ::rados_mon_command_target(ka_cluster_, p->mon.c_str(), cmds, 1, nullptr, 0,
+                                     &outbuf, &outlen, &outs, &outslen);
+    } else {
+      return -ENOTCONN;
+    }
+    if (outbuf && outlen > 0) {
+      out.assign(outbuf, outlen);
+    }
+    if (outbuf) ::rados_buffer_free(outbuf);
+    if (outs) ::rados_buffer_free(outs);
+    return r;
+  }
+
+  void poller_loop(Poller* p) {
+    while (true) {
+      {
+        std::unique_lock<std::mutex> lk(p->mu);
+        p->cv.wait_for(lk, std::chrono::milliseconds(keepalive_period_ms()),
+                       [this, p]() { return p->poke || pollers_stop_flag(); });
+        p->poke = false;
+      }
+      if (pollers_stop_flag() || stopping_.load(std::memory_order_acquire)) {
+        return;
+      }
+      lease::KeepaliveRequest req;
+      bool valid = false;
+      bool member = false;
+      {
+        std::lock_guard<std::mutex> lk(lease_mu_);
+        member = lease_->members().count(p->mon) > 0;
+      }
+      if (member) {
+        maybe_open_session(p);  // also as a standby: ready when it is promoted
+      }
+      {
+        std::lock_guard<std::mutex> lk(lease_mu_);
+        if (!lease_->wants_keepalives() || !lease_->members().count(p->mon)) {
+          if (p->h && !lease_->members().count(p->mon)) {
+            close_session(p, 0);  // a removed monitor
+          }
+          continue;
+        }
+        req = lease_->request();
+        valid = lease_->holds_majority(now_boot_ms());
+      }
+      std::ostringstream cmd;
+      cmd << "{\"prefix\": \"tso keepalive\""
+          << ", \"domain\": \"" << json_escape(cfg_.domain) << "\""
+          << ", \"member_id\": \"" << json_escape(cfg_.member_id) << "\""
+          << ", \"instance_id\": " << req.instance_id
+          << ", \"epoch\": " << req.epoch
+          << ", \"monmap_epoch\": " << req.monmap_epoch
+          << ", \"lease_valid\": " << (valid ? "true" : "false")
+          << ", \"format\": \"json\"}";
+      std::string out;
+      keepalives_sent_.fetch_add(1, std::memory_order_relaxed);
+      const uint64_t send_ms = now_boot_ms();  // R3: before the keepalive leaves
+      const auto t0 = std::chrono::steady_clock::now();
+      const int r = ka_command(p, cmd.str(), out);
+      const uint64_t recv_ms = now_boot_ms();
+      if (r < 0) {
+        keepalives_failed_.fetch_add(1, std::memory_order_relaxed);
+        continue;
+      }
+      const uint64_t rtt_us = static_cast<uint64_t>(
+          std::chrono::duration_cast<std::chrono::microseconds>(
+              std::chrono::steady_clock::now() - t0).count());
+      keepalives_answered_.fetch_add(1, std::memory_order_relaxed);
+      keepalive_rtt_sum_us_.fetch_add(rtt_us, std::memory_order_relaxed);
+      keepalive_rtt_last_us_.store(rtt_us, std::memory_order_relaxed);
+      DomainSnapshot snap;
+      if (!parse_domain_json(out, snap)) {
+        continue;
+      }
+      if (!lease::answer_names_monitor(p->mon, snap.mon_name)) {
+        // Not (or not provably) the monitor we asked: the session's monitor
+        // died and its handle found another one. Start over, pinned again.
+        if (p->h) {
+          close_session(p, 1000);
+        }
+        continue;
+      }
+      handle_answer(p->mon, req, send_ms, recv_ms, snap, /*keepalive=*/true);
+    }
+  }
+
+  bool pollers_stop_flag() const { return pollers_stop_.load(std::memory_order_acquire); }
+
+  // ---- start-up
+
+  std::string conf_str(const char* name) const {
+    std::string v;
+    if (mon_.cxx) {
+      mon_.cxx->conf_get(name, v);
+    } else if (mon_.c) {
+      char buf[256] = {0};
+      if (::rados_conf_get(mon_.c, name, buf, sizeof(buf) - 1) == 0) {
+        v = buf;
+      }
+    }
+    return v;
+  }
+
+  uint64_t conf_u64(const char* name) const {
+    const std::string v = conf_str(name);
+    return v.empty() ? 0 : std::strtoull(v.c_str(), nullptr, 10);
+  }
+
+  // Fault injection for the tests (dev options of ceph-tso).
+  void read_debug_options() {
+    debug_drain_pause_ms_ = conf_u64("tso_debug_drain_pause_ms");
+    debug_fail_mon_dump_.store(conf_u64("tso_debug_fail_mon_dump"), std::memory_order_relaxed);
+    const std::string f = conf_str("tso_debug_fail_keepalive_handle");
+    debug_fail_ka_handle_ = (f == "true" || f == "1");
+    const std::string tk = conf_str("tso_debug_tell_keepalives");
+    debug_tell_keepalives_ = (tk == "true" || tk == "1");
+  }
+
+  int open_keepalive_handle() {
+    int r = 0;
+    std::string why;
+    rados_config_t cct = nullptr;
+    if (mon_.cxx) {
+      cct = mon_.cxx->cct();
+    } else if (mon_.c) {
+      cct = ::rados_cct(mon_.c);
+    }
+    if (debug_fail_ka_handle_) {
+      r = -ENOTCONN;
+      why = "tso_debug_fail_keepalive_handle";
+    } else if (!cct) {
+      r = -EINVAL;
+      why = "no cluster handle";
+    } else {
+      rados_t c = nullptr;
+      r = ::rados_create_with_context(&c, cct);
+      if (r < 0) {
+        why = "rados_create_with_context";
+      } else if ((r = ::rados_connect(c)) < 0) {
+        why = "rados_connect";
+        ::rados_shutdown(c);
+      } else {
+        ka_cluster_ = c;
+      }
+    }
+    if (r < 0) {
+      std::lock_guard<std::mutex> lk(meta_mu_);
+      start_error_ = "cannot open the cluster handle for keepalives (" + why +
+                     "): " + std::string(::strerror(-r));
+    }
+    return r;
+  }
+
+  // The monmap to send the first keepalives to (`mon dump`); true once one
+  // is known. Called by start() and, until it succeeds, by the lease thread.
+  bool try_initial_monmap() {
+    if (have_monmap_.load(std::memory_order_acquire)) {
+      return true;
+    }
+    std::string json;
+    uint64_t mm = 0;
+    std::vector<std::string> names;
+    int r = 0;
+    if (debug_fail_mon_dump_.load(std::memory_order_relaxed) > 0) {
+      debug_fail_mon_dump_.fetch_sub(1, std::memory_order_relaxed);
+      r = -EIO;
+    } else {
+      r = mon_.mon_command("{\"prefix\": \"mon dump\", \"format\": \"json\"}", json);
+    }
+    if (r != 0 || !parse_mon_dump(json, mm, names)) {
+      monmap_dump_failures_.fetch_add(1, std::memory_order_relaxed);
+      return false;
+    }
+
+    std::lock_guard<std::mutex> lk(lease_mu_);
+    lease_->observe_monmap(mm, names);
+    have_monmap_.store(true, std::memory_order_release);
+    ensure_pollers();
+    poke_pollers();
+    return true;
+  }
+
+  void wake_lease_thread() {
+    {
+      std::lock_guard<std::mutex> lk(lease_wait_mu_);
+      lease_wake_ = true;
+    }
+    lease_cv_.notify_one();
+  }
+
+  // The lease's clock: arms the deadline when the quarantine ends, adopts an
+  // epoch deferred while the lease was valid, and asks for the one-time
+  // "quarantine done" report.
+  void lease_loop() {
+    uint64_t next_monmap_try_ms = 0;
+    while (!stopping_.load(std::memory_order_acquire)) {
+      if (!have_monmap_.load(std::memory_order_acquire) && now_boot_ms() >= next_monmap_try_ms) {
+        if (!try_initial_monmap()) {
+          next_monmap_try_ms = now_boot_ms() + 500;
+        }
+      }
+      uint64_t wait_ms = 50;
+      {
+        std::lock_guard<std::mutex> lk(lease_mu_);
+        const uint64_t now = now_boot_ms();
+        if (auto q = lease_->quarantine_end(); q && *q > now) {
+          wait_ms = std::min<uint64_t>(wait_ms, *q - now);
+        }
+      }
+      {
+        std::unique_lock<std::mutex> lk(lease_wait_mu_);
+        lease_cv_.wait_for(lk, std::chrono::milliseconds(wait_ms), [this]() {
+          return lease_wake_ || stopping_.load(std::memory_order_acquire);
+        });
+        lease_wake_ = false;
+      }
+      if (stopping_.load(std::memory_order_acquire)) {
+        break;
+      }
+      std::lock_guard<std::mutex> lk(lease_mu_);
+      const uint64_t now = now_boot_ms();
+      const lease::Effect e = lease_->tick(now);
+      after_effects(e, now);
+      if (lease_->active() && !lease_->fenced() && lease_->quarantine_done(now) &&
+          epoch_snap_ && epoch_snap_->epoch == lease_->epoch() &&
+          !epoch_snap_->quarantine_done &&
+          now >= last_qdone_req_ms_ + cfg_.heartbeat_ms) {
+        last_qdone_req_ms_ = now;
+        need_qdone_.store(lease_->epoch(), std::memory_order_release);
+        wake_beacon();
+      }
     }
   }
 
@@ -1184,6 +1834,8 @@ struct Server::Impl {
       std::string action = "heartbeat";
       if (need_yield_.exchange(false, std::memory_order_acq_rel)) {
         action = "yield";
+      } else if (need_qdone_.exchange(0, std::memory_order_acq_rel) > 0) {
+        action = "quarantine_done";
       } else if (active_epoch_.load(std::memory_order_acquire) > 0) {
         const uint64_t upper = upper_ts_.load(std::memory_order_acquire);
         const uint64_t cur = std::max(next_ts_.load(std::memory_order_acquire),
@@ -1222,7 +1874,7 @@ struct Server::Impl {
     alignas(8) uint8_t wire_resp[kTsoV2WireSize + kMaxRedirectLen];
     std::unordered_map<int, ConnState> conns;
     std::vector<struct pollfd> pfds;
-    uint64_t last_idle_sweep_ms = now_mono_ms();
+    uint64_t last_idle_sweep_ms = now_boot_ms();
 
     while (!stopping_.load(std::memory_order_acquire)) {
       pfds.clear();
@@ -1242,7 +1894,7 @@ struct Server::Impl {
         break;
       }
 
-      const uint64_t now_m = now_mono_ms();
+      const uint64_t now_m = now_boot_ms();
       if (pr == 0) {
         if (now_m - last_idle_sweep_ms >= 1000) {
           last_idle_sweep_ms = now_m;
@@ -1529,7 +2181,7 @@ struct Server::Impl {
           udp_pkts_.fetch_add(static_cast<uint64_t>(n), std::memory_order_relaxed);
 
           // Sample monotonic & wall clocks ONCE per recvmmsg batch of up to 64 packets.
-          const uint64_t batch_now_m = now_mono_ms();
+          const uint64_t batch_now_m = now_boot_ms();
           const uint64_t batch_phys = now_wall_ms() << 18;
           const uint64_t ep = active_epoch_.load(std::memory_order_acquire);
           const uint64_t dl = lease_deadline_ms_.load(std::memory_order_acquire);
@@ -1796,6 +2448,39 @@ struct Server::Impl {
   std::condition_variable beacon_cv_;
   bool beacon_wake_ = false;
 
+  // The majority lease (lease_mu_ guards lease_, epoch_snap_,
+  // last_auth_required_, last_qdone_req_ms_). Lock order: lease_mu_, then
+  // pollers_mu_, then a Poller's mu, then meta_mu_ / beacon_mu_.
+  mutable std::mutex lease_mu_;
+  std::optional<lease::DaemonLease> lease_;
+  std::optional<DomainSnapshot> epoch_snap_;   // newest state of the lease's epoch
+  bool last_auth_required_ = false;
+  uint64_t last_qdone_req_ms_ = 0;
+  std::atomic<uint64_t> need_qdone_{0};       // epoch whose quarantine end to report
+  lease::NewestMap newest_map_;                // newest TSO map version seen (lease_mu_)
+  std::atomic<bool> have_monmap_{false};
+  std::atomic<uint64_t> monmap_dump_failures_{0};
+  std::string start_error_;                    // meta_mu_
+  uint64_t debug_drain_pause_ms_ = 0;
+  std::atomic<uint64_t> debug_fail_mon_dump_{0};
+  bool debug_fail_ka_handle_ = false;
+  std::atomic<bool> yield_done_{false};       // the yield's `done` (R6)
+  rados_t ka_cluster_ = nullptr;
+  std::atomic<uint64_t> keepalive_sessions_opened_{0};
+  bool debug_tell_keepalives_ = false;  // keepalives as tell commands (the old way)
+  std::mutex pollers_mu_;
+  std::map<std::string, std::unique_ptr<Poller>> pollers_;
+  std::atomic<bool> pollers_stop_{false};
+  std::thread lease_thread_;
+  std::mutex lease_wait_mu_;
+  std::condition_variable lease_cv_;
+  bool lease_wake_ = false;
+  std::atomic<uint64_t> keepalives_sent_{0};
+  std::atomic<uint64_t> keepalives_failed_{0};
+  std::atomic<uint64_t> keepalives_answered_{0};
+  std::atomic<uint64_t> keepalive_rtt_sum_us_{0};
+  std::atomic<uint64_t> keepalive_rtt_last_us_{0};
+
   std::atomic<const AuthState*> auth_{nullptr};
   std::mutex auth_mu_;  // auth_history_
   std::vector<std::unique_ptr<AuthState>> auth_history_;
@@ -1869,6 +2554,7 @@ Server::~Server() = default;
 
 int Server::start() { return impl_->start(); }
 void Server::stop() { impl_->stop(); }
+std::string Server::start_error() const { return impl_->start_error(); }
 std::string Server::advertise_addr() const { return impl_->advertise_addr(); }
 std::string Server::domain() const { return impl_->cfg_.domain; }
 std::string Server::member_id() const { return impl_->cfg_.member_id; }
