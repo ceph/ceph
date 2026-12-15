@@ -58,15 +58,18 @@ ECBackend::ll_read_ierrorator::future<ceph::bufferlist>
 ECBackend::_read(const hobject_t& hoid,
                  const uint64_t object_size,
                  const uint64_t off,
-                 const uint64_t len,
+                 const uint64_t req_len,
                  const uint32_t flags)
 {
   LOG_PREFIX(ECBackend::_read);
-  const auto [aligned_off, aligned_len] =
-    sinfo.ro_offset_len_to_stripe_ro_offset_len(off, len);
+  // As a store read: nothing past the end of the object.
+  const uint64_t len =
+    off < object_size ? std::min(req_len, object_size - off) : 0;
+  if (len == 0) {
+    return ll_read_ierrorator::make_ready_future<ceph::bufferlist>();
+  }
   std::map<hobject_t, std::list<ec_align_t>> reads;
-  reads[hoid].emplace_back(
-    ec_align_t{aligned_off, aligned_len, flags});
+  reads[hoid].emplace_back(ec_align_t{off, len, flags});
   seastar::promise<ceph::bufferlist> promise;
   auto ret = promise.get_future();
   objects_read_and_reconstruct(
