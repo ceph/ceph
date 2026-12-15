@@ -185,6 +185,7 @@ endif()
 if(WITH_RADOSGW_ICEBERG AND WITH_RADOSGW_RADOS)
   list(APPEND librgw_rados_srcs
     iceberg/rgw_iceberg_types.cc
+    iceberg/rgw_stream_types.cc
     iceberg/rgw_iceberg_io.cc
     iceberg/rgw_iceberg_auth.cc
     iceberg/rgw_iceberg_gc.cc

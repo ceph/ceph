@@ -668,4 +668,11 @@ if(WITH_RADOSGW_ICEBERG AND WITH_RADOSGW_RADOS)
   add_ceph_unittest(unittest_rgw_iceberg --no-config-file)
   target_link_libraries(unittest_rgw_iceberg
     rgw_common ${rgw_libs} global ${UNITTEST_LIBS})
+
+  add_executable(unittest_rgw_stream
+    iceberg/test_rgw_stream.cc
+    $<TARGET_OBJECTS:unit-main>)
+  add_ceph_unittest(unittest_rgw_stream --no-config-file)
+  target_link_libraries(unittest_rgw_stream
+    rgw_common ${rgw_libs} global ${UNITTEST_LIBS})
 endif()

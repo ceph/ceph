@@ -261,4 +261,14 @@ TYPE(rgwrados::roles::resource_metadata)
 #include "driver/rados/users.h"
 TYPE(rgwrados::users::resource_metadata)
 
+#ifdef WITH_RADOSGW_ICEBERG
+#include "iceberg/rgw_stream_types.h"
+TYPE(rgw::iceberg::SegmentRef)
+TYPE(rgw::iceberg::StreamRecord)
+TYPE(rgw::iceberg::VisibleRecord)
+TYPE(rgw::iceberg::WatermarkRecord)
+TYPE(rgw::iceberg::FlushStateRecord)
+TYPE(rgw::iceberg::ReadSessionRecord)
+#endif
+
 #endif
