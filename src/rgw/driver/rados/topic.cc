@@ -389,16 +389,20 @@ class MetadataHandler : public RGWMetadataHandler {
     }
 
     const rgw_pubsub_dest& dest = info.dest;
-    if (!dest.push_endpoint.empty() && dest.persistent &&
-        !dest.persistent_queue.empty()) {
-      // delete persistent topic queue
+    if (topic_owns_queue(tenant, name, dest)) {
+      // delete persistent topic queues
       librados::IoCtx ioctx;
       r = rgw_init_ioctx(dpp, &rados, zone.notif_pool, ioctx, true, false);
       if (r >= 0) {
-        r = rgw::notify::remove_persistent_topic(dpp, ioctx, dest.persistent_queue, y);
+        for (const auto& q : dest.get_shard_names()) {
+          const int ret = rgw::notify::remove_persistent_topic(dpp, ioctx, q, y);
+          if (ret < 0) {
+            r = ret;
+          }
+        }
       }
       if (r < 0 && r != -ENOENT) {
-        ldpp_dout(dpp, 1) << "Failed to delete queue for persistent topic: "
+        ldpp_dout(dpp, 1) << "Failed to delete queues for persistent topic: "
                           << name << " with error: " << r << dendl;
       } // not fatal
     }

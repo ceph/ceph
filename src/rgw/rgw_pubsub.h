@@ -515,6 +515,11 @@ class RGWPubSub
   int write_topics_v1(const DoutPrefixProvider *dpp, const rgw_pubsub_topics& topics,
                       RGWObjVersionTracker* objv_tracker, optional_yield y) const;
 
+  // remove the persistent queues that belong to the topic, if it has any
+  int remove_topic_queues(const DoutPrefixProvider* dpp,
+                          const std::string& name,
+                          const rgw_pubsub_dest& dest,
+                          optional_yield y) const;
   // remove a topic according to its name
   // if the topic does not exists it is a no-op (considered success)
   // return 0 on success, error code otherwise
@@ -691,6 +696,10 @@ int get_bucket_notifications(const DoutPrefixProvider* dpp,
 std::string get_topic_metadata_key(std::string_view tenant,
                                    std::string_view topic_name);
 std::string get_topic_metadata_key(const rgw_pubsub_topic& topic);
+// true if the persistent queue is the topic's own. auto-generated topics are
+// copied from another topic, along with the name of its queue
+bool topic_owns_queue(std::string_view tenant, std::string_view name,
+                      const rgw_pubsub_dest& dest);
 void parse_topic_metadata_key(const std::string& key,
                               std::string& tenant_name,
                               std::string& topic_name);

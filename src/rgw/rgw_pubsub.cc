@@ -38,6 +38,15 @@ std::string get_topic_metadata_key(const rgw_pubsub_topic& topic)
   return get_topic_metadata_key(tenant, topic.name);
 }
 
+bool topic_owns_queue(std::string_view tenant, std::string_view name,
+                      const rgw_pubsub_dest& dest)
+{
+  // topics created before tenant namespacing use the bare name
+  return !dest.persistent_queue.empty() &&
+      (dest.persistent_queue == get_topic_metadata_key(tenant, name) ||
+       dest.persistent_queue == name);
+}
+
 void parse_topic_metadata_key(const std::string& key,
                               std::string& tenant,
                               std::string& name)
@@ -895,6 +904,27 @@ int RGWPubSub::create_topic(const DoutPrefixProvider* dpp,
   return 0;
 }
 
+int RGWPubSub::remove_topic_queues(const DoutPrefixProvider* dpp,
+                                   const std::string& name,
+                                   const rgw_pubsub_dest& dest,
+                                   optional_yield y) const
+{
+  if (!topic_owns_queue(tenant, name, dest)) {
+    return 0;
+  }
+  for (const auto& q : dest.get_shard_names()) {
+    const int ret = driver->remove_persistent_topic(dpp, y, q);
+    if (ret < 0 && ret != -ENOENT) {
+      ldpp_dout(dpp, 1) << "ERROR: failed to remove shards for "
+          "persistent topic: " << cpp_strerror(ret) << dendl;
+      return ret;
+    }
+  }
+  ldpp_dout(dpp, 20) << "Successfully removed " << dest.num_shards
+      << " shards for topic: " << name << dendl;
+  return 0;
+}
+
 int RGWPubSub::remove_topic_v2(const DoutPrefixProvider* dpp,
                                const std::string& name,
                                optional_yield y) const {
@@ -911,19 +941,9 @@ int RGWPubSub::remove_topic_v2(const DoutPrefixProvider* dpp,
     return 0;
   }
 
-  const rgw_pubsub_dest& dest = topic.dest;
-  if (!dest.push_endpoint.empty() && dest.persistent &&
-      !dest.persistent_queue.empty()) {
-
-    for(const auto& q: dest.get_shard_names()) {
-      ret = driver->remove_persistent_topic(dpp, y, q);
-      if (ret < 0 && ret != -ENOENT) {
-        ldpp_dout(dpp, 1) << "ERROR: failed to remove shards for "
-            "persistent topic: " << cpp_strerror(ret) << dendl;
-        return ret;
-      }
-    }
-    ldpp_dout(dpp, 20) << "Successfully removed " << dest.num_shards << " shards for topic: " + name << dendl;
+  ret = remove_topic_queues(dpp, name, topic.dest, y);
+  if (ret < 0) {
+    return ret;
   }
 
   ret = driver->remove_topic_v2(name, tenant, objv_tracker, y, dpp);
@@ -962,17 +982,9 @@ int RGWPubSub::remove_topic(const DoutPrefixProvider *dpp, const std::string& na
   if (t == topics.topics.end()) {
     return -ENOENT;
   }
-  if (!t->second.dest.push_endpoint.empty() && t->second.dest.persistent &&
-      !t->second.dest.persistent_queue.empty()) {
-      for(const auto& q: t->second.dest.get_shard_names()) {
-        ret = driver->remove_persistent_topic(dpp, y, q);
-        if (ret < 0 && ret != -ENOENT) {
-          ldpp_dout(dpp, 1) << "ERROR: failed to remove shards for "
-              "persistent topic: " << cpp_strerror(ret) << dendl;
-          return ret;
-        }
-      }
-      ldpp_dout(dpp, 20) << "Successfully removed " << t->second.dest.num_shards << " shards for topic: " + name << dendl;
+  ret = remove_topic_queues(dpp, name, t->second.dest, y);
+  if (ret < 0) {
+    return ret;
   }
   topics.topics.erase(t);
 
