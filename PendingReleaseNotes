@@ -51,6 +51,10 @@
   ``lockers`` field rather than the truth value of the returned object
   to determine whether any clients hold the lock.
 
+* RGW: ``radosgw-admin bucket sync status --format=json`` now returns a single
+  parseable JSON object instead of flushing a partial document for each sync
+  source.
+
 * RGW: The "Bytes Sent" field is always set to "-" when bucket-logging is enabled
   in Standard mode.
 
