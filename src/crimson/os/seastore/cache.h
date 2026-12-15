@@ -819,14 +819,17 @@ public:
     // retired (laddr_index_erase), both of which run before the extent is
     // invalidated. So a linked extent is always valid.
     assert(extent.is_valid());
-    assert(extent.get_type() == type);
     // Pending extents are transaction-local and must never be in the shared
     // index; insert/replace only link stable (CLEAN/DIRTY) extents.
     assert(extent.is_stable());
     if (!extent.maybe_get_transactional_view(t)) {
-      // t retired it
+      // t retired it. The retired extent stays linked until t commits, and
+      // t may already have a new extent of another type at this laddr: an
+      // omap root merge can allocate the new root at the laddr of a node
+      // that it removed. So check the type only for an extent t can see.
       return get_extent_iertr::make_ready_future<CachedExtentRef>();
     }
+    assert(extent.get_type() == type);
     ++get_by_ext(get_by_src(stats.laddr_index_hits_by_src_ext, t.get_src()), type);
     return get_extent_viewable_by_trans(t, CachedExtentRef(&extent));
   }
