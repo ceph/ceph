@@ -1204,7 +1204,9 @@ class Module(orchestrator.OrchestratorClientMixin, MgrModule):
 
     # remote method
     def subvolume_ls(self, vol_name, group_name):
-        return self.vc.list_subvolumes(vol_name=vol_name, group_name=group_name)
+        return self.vc.list_subvolumes(vol_name=vol_name,
+                                       group_name=group_name,
+                                       filter=None)
 
     # remote method
     def subvolume_info(self, vol_name, subvol, group_name):
