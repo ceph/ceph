@@ -125,9 +125,9 @@ specified.
 Examples::
 
   ceph fs snap-schedule add / 1h
-  ceph fs snap-schedule add / 1h 11:55
-  ceph fs snap-schedule add / 2h 11:55
-  ceph fs snap-schedule remove / 1h 11:55 # removes one single schedule
+  ceph fs snap-schedule add / 1h 2022-08-08T11:55:00
+  ceph fs snap-schedule add / 2h 2022-08-08T11:55:00
+  ceph fs snap-schedule remove / 1h 2022-08-08T11:55:00 # removes one single schedule
   ceph fs snap-schedule remove / 1h # removes all schedules with --repeat=1h
   ceph fs snap-schedule remove / # removes all schedules on path /
 
