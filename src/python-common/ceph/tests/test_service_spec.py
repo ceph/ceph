@@ -2087,6 +2087,80 @@ def test_mgmt_gateway_virtual_ip_validation(virtual_ip, valid):
             spec.validate()
 
 
+@pytest.mark.parametrize(
+    "virtual_ip, valid",
+    [
+        ("10.128.8.255", True),
+        ("2001:db8::1", True),
+        ("[2001:db8::1]", True),
+        ("ceph.example.com", False),
+        ("10.128.8.255/22", False),
+        ("192.168.14.3/20", False),
+        ("invalid", False),
+    ],
+)
+def test_nfs_virtual_ip_validation(virtual_ip, valid):
+    spec = NFSServiceSpec(service_id='nfs-vip', virtual_ip=virtual_ip)
+
+    if valid:
+        spec.validate()
+    else:
+        with pytest.raises(
+            SpecValidationError,
+            match=r"Invalid virtual_ip: .*\. Must be a valid IP address\.",
+        ):
+            spec.validate()
+
+
+@pytest.mark.parametrize(
+    "ip, valid",
+    [
+        ("10.128.8.255", True),
+        ("2001:db8::1", True),
+        ("10.128.8.255/22", False),
+        ("192.168.14.3/20", False),
+        ("invalid", False),
+    ],
+)
+def test_service_spec_ip_addrs_validation(ip, valid):
+    # ip_addrs is validated on ServiceSpec (applies to all services)
+    spec = ServiceSpec(service_type='crash', ip_addrs={'host1': ip})
+
+    if valid:
+        spec.validate()
+    else:
+        with pytest.raises(
+            SpecValidationError,
+            match=r"Invalid ip_addrs\[host1\]: .*\. Must be a valid IP address\.",
+        ):
+            spec.validate()
+
+
+@pytest.mark.parametrize(
+    "ip, valid",
+    [
+        ("10.128.8.255", True),
+        ("127.0.0.1", True),
+        ("10.128.8.255/22", False),
+        ("invalid", False),
+    ],
+)
+def test_nfs_monitoring_ip_addrs_validation(ip, valid):
+    spec = NFSServiceSpec(
+        service_id='nfs-mon-ip',
+        monitoring_ip_addrs={'host1': ip},
+    )
+
+    if valid:
+        spec.validate()
+    else:
+        with pytest.raises(
+            SpecValidationError,
+            match=r"Invalid monitoring_ip_addrs\[host1\]: .*\. Must be a valid IP address\.",
+        ):
+            spec.validate()
+
+
 @pytest.mark.parametrize("extra_args, ssl", [
     (['port=8080+8443s'], True),
     (['port=10.0.0.1:8080'], False),
