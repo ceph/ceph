@@ -38,32 +38,20 @@ set(EBPF_INCLUDES
   -I${LIBBPF_UAPI_INCLUDE_DIR}
   -I${LIBBPF_SRC_DIR})
 
-# Add architecture-specific system includes for BPF compilation
-# When clang targets BPF, it doesn't automatically search host arch-specific paths
-# like /usr/include/x86_64-linux-gnu where asm/types.h resides
-if(CMAKE_LIBRARY_ARCHITECTURE)
-  set(ARCH_SYSINCLUDE "-isystem/usr/include/${CMAKE_LIBRARY_ARCHITECTURE}")
-elseif(CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64")
-  set(ARCH_SYSINCLUDE "-isystem/usr/include/x86_64-linux-gnu")
-elseif(CMAKE_SYSTEM_PROCESSOR STREQUAL "aarch64")
-  set(ARCH_SYSINCLUDE "-isystem/usr/include/aarch64-linux-gnu")
-else()
-  set(ARCH_SYSINCLUDE "")
-endif()
-
-# Get clang BPF system includes
+# Discover host system include paths (including multiarch dirs like
+# /usr/include/<arch>-linux-gnu) for -target bpf compilation
 execute_process(
-  COMMAND ${CLANG_EXECUTABLE} -v -E -
+  COMMAND ${CLANG_EXECUTABLE} -v -E -x c -
   INPUT_FILE /dev/null
   ERROR_VARIABLE CLANG_STDERR
   OUTPUT_QUIET
 )
-string(REGEX MATCHALL "[ \t]([^\n]+)" CLANG_INCLUDE_DIRS "${CLANG_STDERR}")
+string(REGEX MATCHALL "[^\n]+" CLANG_INCLUDE_DIRS "${CLANG_STDERR}")
 set(CLANG_BPF_SYS_INCLUDES "")
 set(IN_SEARCH_LIST FALSE)
-foreach(LINE ${CLANG_INCLUDE_DIRS})
+foreach(LINE IN LISTS CLANG_INCLUDE_DIRS)
   string(STRIP "${LINE}" LINE)
-  if(LINE MATCHES "^#include <...> search starts here:")
+  if(LINE MATCHES "^#include <\\.\\.\\.> search starts here:")
     set(IN_SEARCH_LIST TRUE)
   elseif(LINE MATCHES "^End of search list")
     set(IN_SEARCH_LIST FALSE)
@@ -94,7 +82,6 @@ add_custom_command(
   COMMAND ${CLANG_EXECUTABLE} -g -O2 -target bpf
     -D__TARGET_ARCH_${ARCH}
     ${EBPF_INCLUDES}
-    ${ARCH_SYSINCLUDE}
     ${CLANG_BPF_SYS_INCLUDES}
     -c ${EBPF_SOURCE_DIR}/radostrace.bpf.c
     -o ${EBPF_BINARY_DIR}/radostrace.tmp.bpf.o
