@@ -1937,7 +1937,8 @@ void PG::handle_rep_op_reply(const MOSDRepOpReply& m)
   }
 }
 
-PG::interruptible_future<> PG::handle_rep_write_op(Ref<MOSDECSubOpWrite> m)
+PG::interruptible_future<PG::handle_rep_write_op_ret>
+PG::handle_rep_write_op(Ref<MOSDECSubOpWrite> m)
 {
   logger().debug("{}", __func__);
   if (!is_primary()) {
@@ -1949,24 +1950,26 @@ PG::interruptible_future<> PG::handle_rep_write_op(Ref<MOSDECSubOpWrite> m)
   auto* ec_backend=dynamic_cast<crimson::osd::ECBackend*>(&get_backend());
   assert(ec_backend);
   const auto tid = m->op.tid;
-  return ec_backend->handle_rep_write_op(
+  auto [committed] = co_await ec_backend->handle_rep_write_op(
     std::move(m),
-    *this
-  ).si_then([this, then_lcod=peering_state.get_info().last_complete, tid] {
-    logger().debug("{} sending response", "handle_rep_write_op");
-    peering_state.update_last_complete_ondisk(then_lcod);
-    auto r = crimson::make_message<MOSDECSubOpWriteReply>();
-    r->pgid = spg_t(peering_state.get_info().pgid.pgid, get_primary().shard);
-    r->map_epoch = get_osdmap_epoch();
-    r->min_epoch = peering_state.get_info().history.same_interval_since;
-    r->op.tid = tid;
-    r->op.last_complete = then_lcod;
-    r->op.committed = true;
-    r->op.applied = true;
-    r->op.from = pg_whoami;
-    r->set_priority(CEPH_MSG_PRIO_HIGH);
-    return shard_services.send_to_osd(get_primary().osd, std::move(r), get_osdmap_epoch());
-  }).handle_error_interruptible(crimson::ct_error::assert_all("unexpected error"));
+    *this);
+  // as handle_rep_op() does, once this sub-write is in the log
+  const auto then_lcod = peering_state.get_info().last_complete;
+  auto r = crimson::make_message<MOSDECSubOpWriteReply>();
+  r->pgid = spg_t(peering_state.get_info().pgid.pgid, get_primary().shard);
+  r->map_epoch = get_osdmap_epoch();
+  r->min_epoch = peering_state.get_info().history.same_interval_since;
+  r->op.tid = tid;
+  r->op.last_complete = then_lcod;
+  r->op.committed = true;
+  r->op.applied = true;
+  r->op.from = pg_whoami;
+  r->set_priority(CEPH_MSG_PRIO_HIGH);
+  co_return handle_rep_write_op_ret(
+    std::move(committed).then_interruptible([this, then_lcod] {
+      peering_state.update_last_complete_ondisk(then_lcod);
+    }),
+    std::move(r));
 }
 
 PG::interruptible_future<> PG::handle_rep_write_reply(Ref<MOSDECSubOpWriteReply> m)
