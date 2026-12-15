@@ -71,7 +71,6 @@ import signal
 import socket
 import struct
 import subprocess
-import sys
 import tempfile
 import time
 
@@ -475,8 +474,7 @@ def run_mon_split_tests(h, results):
     expected = {"t0c": {}, "t0c-down": {"TSO_DOWN": "HEALTH_ERR"}}
     qs = mons.wait_full_quorum()
     leader = qs["quorum_leader_name"]
-    others = [m for m in qs["quorum_names"] if m != leader]
-    polls = []  # (seconds after t0, mon that answered was not the stopped one, health)
+    polls = []  # seconds after t0 of each health answer
     wrong = []
     promoted = None
     mons.signal(leader, signal.SIGSTOP)
@@ -1421,7 +1419,7 @@ def run_lease_review_tests(h, results, cases=None):
         h.ceph_cmd(["tso", "beacon", dom, "r1-a", "127.0.0.1:1", str(inst_a), "--action=yield",
                     f"--epoch={e1}", "--done=true"])
         st = wait_epoch(h, dom, e3)
-        t_b = wait_serving(b_asok, timeout=15)
+        wait_serving(b_asok, timeout=15)
         time.sleep(2.5)
         probe.stop()
         bad = probe.violations()
@@ -1693,7 +1691,7 @@ def run_lease_review_tests(h, results, cases=None):
             assert any(e == ident[2] for _, _, e in alone), (
                 f"R8: mon.{victim}'s map should name epoch {ident[2]} (store kept): {sorted(set(alone))}")
             mons.wait_full_quorum()
-            after_b = answers_until_yes(victim, 30)
+            answers_until_yes(victim, 30)
 
             # (a)
             work = h.work_dir
@@ -1765,7 +1763,7 @@ def run_lease_review_tests(h, results, cases=None):
             while not mons.keepalive(heir, "r9-none", "x", 1, 0, 0)["lease_check_armed"]:
                 assert time.monotonic() - t0 < 60, f"R9: mon.{heir} never armed its lease check"
                 time.sleep(0.01)
-            armed = time.monotonic() - t0
+            armed_s = time.monotonic() - t0
             time.sleep(0.7)
         finally:
             mons.set(heir, "mon_tso_debug_drop_keepalive_from", "")
@@ -1778,7 +1776,7 @@ def run_lease_review_tests(h, results, cases=None):
         assert int(st["epoch"]) == e and st["active_id"] == "r9-a", (
             f"R9: mon.{heir}, leader for 0.7 s, declared the active dead from its own old record: {st}")
         results["R9_new_leader_waits"] = {"new_leader": heir, "elected_s": round(won, 2),
-                                          "check_armed_s": round(armed, 2)}
+                                          "check_armed_s": round(armed_s, 2)}
         print(f"  PASS R9: mon.{heir} (had not heard the active for 4.5 s) became leader after {won:.2f}s and "
               f"kept the active it heard again 0.7 s after arming its check")
 
