@@ -5685,6 +5685,21 @@ public:
     ceph_assert(last == calc_newest_map());
   }
 
+  epoch_t get_prev_map(epoch_t e) const {
+    std::lock_guard lock(map_lock);
+    epoch_t prev = 0;
+    for (auto it = maps.begin(); it != maps.end(); ++it) {
+      if (it.get_start() >= e) {
+        break;
+      }
+      if (it.get_end() >= e) {
+        return e - 1;
+      }
+      prev = it.get_end() - 1;
+    }
+    return prev;
+  }
+
   void encode(ceph::buffer::list &bl) const;
   void decode(ceph::buffer::list::const_iterator &bl);
 
@@ -5722,6 +5737,10 @@ public:
 
   void insert_osdmap_epochs(epoch_t first, epoch_t last) {
     mapc.insert_osdmap_epochs(first, last);
+  }
+
+  epoch_t get_prev_map(epoch_t e) const {
+    return mapc.get_prev_map(e);
   }
 
   double weight = 0.0;

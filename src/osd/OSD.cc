@@ -11105,11 +11105,15 @@ void OSDShard::prime_merges(const OSDMapRef& as_of_osdmap,
       dout(20) << __func__ << "  pending split on merge participant pg " << pgid
 	       << " " << slot->waiting_for_split << dendl;
     } else {
+      epoch_t prev_epoch = osd->superblock.get_prev_map(epoch);
+      ceph_assert(prev_epoch > 0);
+      ceph_assert(prev_epoch < epoch);
       dout(20) << __func__ << "  creating empty merge participant " << pgid
+	       << " at " << prev_epoch
 	       << " for merge in " << epoch << dendl;
       // leave history zeroed; PG::merge_from() will fill it in.
       pg_history_t history;
-      PGCreateInfo cinfo(pgid, epoch - 1,
+      PGCreateInfo cinfo(pgid, prev_epoch,
 			 history, PastIntervals(), false);
       PGRef pg = osd->handle_pg_create_info(shard_osdmap, &cinfo);
       _attach_pg(r.first->second.get(), pg.get());
