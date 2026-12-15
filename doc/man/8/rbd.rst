@@ -959,6 +959,10 @@ Per mapping (block device) `rbd device map` options:
   driver will wait for running requests to complete and then unmap; requests
   sent to the driver after initiating the unmap will be failed.
 
+* full-force - Force the unmapping of a block device even if it is open or
+  already being unmapped, aborting any in-flight OSD/MON requests and watch
+  operations instead of waiting for them to complete.
+
 * udev - Wait for udev device manager to finish executing all matching
   "remove" rules and clean up after the device before exiting (default).
   This option is not passed to the kernel.
