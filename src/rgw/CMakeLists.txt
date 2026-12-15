@@ -655,6 +655,66 @@ if(WITH_RADOSGW_LANCEDB)
   endif()
 endif()
 
+if(WITH_RADOSGW_ICEBERG AND WITH_RADOSGW_RADOS)
+  include(ExternalProject)
+
+  set(RGW_ICEBERG_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/rgw-iceberg")
+  set(RGW_ICEBERG_BUILD_DIR "${CMAKE_CURRENT_BINARY_DIR}/rgw-iceberg-prefix/src/rgw-iceberg-build")
+  set(RGW_ICEBERG_CARGO_TARGET_DIR "${CMAKE_BINARY_DIR}/rgw-iceberg-target")
+  if(CMAKE_BUILD_TYPE STREQUAL "Debug")
+    set(RGW_ICEBERG_TARGET_DIR "${RGW_ICEBERG_CARGO_TARGET_DIR}/debug")
+    set(RGW_ICEBERG_CARGO_FLAG "")
+  else()
+    set(RGW_ICEBERG_TARGET_DIR "${RGW_ICEBERG_CARGO_TARGET_DIR}/release")
+    set(RGW_ICEBERG_CARGO_FLAG "--release")
+  endif()
+  set(RGW_ICEBERG_SONAME "librgw_iceberg.so.1")
+  set(RGW_ICEBERG_SHARED_LIB "${CMAKE_LIBRARY_OUTPUT_DIRECTORY}/${RGW_ICEBERG_SONAME}")
+
+  ExternalProject_Add(rgw-iceberg
+    SOURCE_DIR ${RGW_ICEBERG_SOURCE_DIR}
+    BINARY_DIR ${RGW_ICEBERG_BUILD_DIR}
+    CONFIGURE_COMMAND ""
+    BUILD_COMMAND ${CMAKE_COMMAND} -E env
+          CARGO_TARGET_DIR=${RGW_ICEBERG_CARGO_TARGET_DIR}
+          RGW_ICEBERG_SONAME=${RGW_ICEBERG_SONAME}
+          ${CARGO_EXECUTABLE} build ${RGW_ICEBERG_CARGO_FLAG}
+          --manifest-path ${RGW_ICEBERG_SOURCE_DIR}/Cargo.toml
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different
+          ${RGW_ICEBERG_TARGET_DIR}/librgw_iceberg.so
+          ${RGW_ICEBERG_SHARED_LIB}
+    BUILD_ALWAYS OFF
+    BUILD_BYPRODUCTS ${RGW_ICEBERG_SHARED_LIB}
+    INSTALL_COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    ${RGW_ICEBERG_SOURCE_DIR}/include/rgw_iceberg_ffi.h
+                    ${CMAKE_BINARY_DIR}/src/include/rgw_iceberg_ffi.h
+  )
+
+  file(GLOB_RECURSE RGW_ICEBERG_RUST_SOURCES
+    ${RGW_ICEBERG_SOURCE_DIR}/src/*.rs)
+  ExternalProject_Add_StepDependencies(rgw-iceberg build
+    ${RGW_ICEBERG_RUST_SOURCES}
+    ${RGW_ICEBERG_SOURCE_DIR}/build.rs
+    ${RGW_ICEBERG_SOURCE_DIR}/Cargo.toml
+    ${RGW_ICEBERG_SOURCE_DIR}/Cargo.lock)
+
+  add_library(rgw_iceberg SHARED IMPORTED)
+  set_target_properties(rgw_iceberg PROPERTIES
+    IMPORTED_LOCATION ${RGW_ICEBERG_SHARED_LIB}
+    IMPORTED_SONAME ${RGW_ICEBERG_SONAME}
+  )
+  install(IMPORTED_RUNTIME_ARTIFACTS rgw_iceberg
+    LIBRARY DESTINATION ${CEPH_INSTALL_PKGLIBDIR})
+
+  target_link_libraries(rgw_common
+    PUBLIC rgw_iceberg
+    PRIVATE rados-percolator rados-tso)
+  target_include_directories(rgw_common
+    PUBLIC ${RGW_ICEBERG_SOURCE_DIR}/include
+    PUBLIC ${CMAKE_SOURCE_DIR}/src/rgw/iceberg)
+  add_dependencies(rgw_common rgw-iceberg)
+endif()
+
 set(rgw_a_srcs
   rgw_appmain.cc
   rgw_asio_client.cc
@@ -857,6 +917,10 @@ endif(WITH_RADOSGW_ARROW_FLIGHT)
 
 if(WITH_RADOSGW_LANCEDB)
   target_compile_definitions(rgw_common PUBLIC WITH_RADOSGW_LANCEDB)
+endif()
+
+if(WITH_RADOSGW_ICEBERG AND WITH_RADOSGW_RADOS)
+  target_compile_definitions(rgw_common PUBLIC WITH_RADOSGW_ICEBERG)
 endif()
 
 target_compile_definitions(radosgw PUBLIC "-DCLS_CLIENT_HIDE_IOCTX")
@@ -1107,6 +1171,10 @@ endif()
 # the same definition or its view of the class layout will not match.
 if(WITH_RADOSGW_LANCEDB)
   target_compile_definitions(rgw PUBLIC WITH_RADOSGW_LANCEDB)
+endif()
+
+if(WITH_RADOSGW_ICEBERG AND WITH_RADOSGW_RADOS)
+  target_compile_definitions(rgw PUBLIC WITH_RADOSGW_ICEBERG)
 endif()
 
 if(WITH_TESTS)

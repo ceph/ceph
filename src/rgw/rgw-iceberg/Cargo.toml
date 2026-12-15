@@ -1,0 +1,43 @@
+[package]
+name = "rgw-iceberg"
+version = "0.1.0"
+edition = "2021"
+license = "LGPL-2.1-only"
+description = "Apache Iceberg metadata engine and SQL-first Flight SQL server for Ceph RGW S3 Tables"
+
+[workspace]
+
+[lib]
+name = "rgw_iceberg"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# Core Apache Iceberg spec, metadata builder, requirements, updates, and Arrow schema conversion
+iceberg = { version = "0.8.0", default-features = false }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+uuid = { version = "1", features = ["v4", "serde"] }
+# Pin pure-Rust blake3 so symbols never collide with Ceph's bundled libblake3.a
+blake3 = { version = "1", features = ["pure"] }
+
+# Phase B: SQL-first ADBC / Arrow Flight SQL server (aligned on arrow 57 with iceberg 0.8)
+arrow = { version = "57.1", default-features = false, features = ["ipc", "ffi"] }
+arrow-array = "57.1"
+arrow-schema = "57.1"
+arrow-flight = { version = "57.3", features = ["flight-sql", "tls-ring"] }
+datafusion = { version = "52.0", default-features = false, features = ["sql", "datetime_expressions", "string_expressions", "unicode_expressions", "regex_expressions"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net"] }
+tonic = { version = "0.14", features = ["transport", "tls-ring"] }
+prost = "0.14"
+futures = "0.3"
+async-trait = "0.1"
+bytes = "1"
+chrono = "0.4"
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
