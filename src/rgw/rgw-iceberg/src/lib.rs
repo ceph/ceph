@@ -1,3 +1,4 @@
+pub mod cls;
 pub mod flight;
 pub mod flush;
 pub mod metadata;

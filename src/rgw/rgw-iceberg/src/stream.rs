@@ -23,6 +23,10 @@ use ring::hmac;
 use serde::{Deserialize, Serialize};
 use tonic::{Code, Response, Status, Streaming};
 
+use crate::cls::{
+    apply_column_masks, reject_denied_columns_in_filter, resolve_effective_cls, CallerClsContext,
+    MaskingPolicyDef, ResolvedMask, TableClsPolicy,
+};
 use crate::flight::{CallerInfo, FfiCatalogBackend};
 use crate::flush::s3_uri_to_rel_key;
 use crate::segment::{
@@ -131,7 +135,24 @@ pub struct SignedReadTicket {
     pub result_schema_b64: String,
     pub columns: Vec<String>,
     pub filter: String,
+    #[serde(default)]
+    pub masks: Vec<ResolvedMask>,
+    #[serde(default)]
+    pub caller_ctx: CallerClsContext,
     pub task: ReadTaskSpec,
+}
+
+pub fn caller_to_cls_ctx(caller: &CallerInfo, owner_account_id: &str) -> CallerClsContext {
+    CallerClsContext {
+        principal: caller.principal.clone(),
+        account_id: caller.account_id.clone(),
+        user_id: caller.user_id.clone(),
+        tenant: caller.tenant.clone(),
+        is_root: caller.is_root,
+        is_admin: caller.is_admin,
+        has_account: caller.has_account,
+        owner_account_id: owner_account_id.to_string(),
+    }
 }
 
 pub fn sign_ticket(ticket: &SignedReadTicket, key: &[u8]) -> Result<Vec<u8>, String> {
@@ -653,31 +674,115 @@ impl StreamFlightHandler {
 
         let session_id = plan["session_id"].as_str().unwrap_or("").to_string();
         let table_uuid = plan["table_uuid"].as_str().unwrap_or("").to_string();
+        let owner_account_id = plan["owner_account_id"].as_str().unwrap_or("").to_string();
         let tenant = plan["tenant"].as_str().unwrap_or("").to_string();
         let bucket = plan["backing_bucket_name"].as_str().unwrap_or("").to_string();
         let read_ts = plan["read_ts"].as_u64().unwrap_or(0);
         let expires_ms = plan["expires_ms"].as_u64().unwrap_or(0);
         let principal = plan["principal"].as_str().unwrap_or("").to_string();
         let metadata_json = plan["metadata_json"].as_str().unwrap_or("");
+        let cls_policy_json = plan["cls_policy_json"].as_str().unwrap_or("");
+        let masking_policies: Vec<MaskingPolicyDef> = plan
+            .get("masking_policies")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+
+        let close_session_on_err = |sid: String, caller: CallerInfo, backend: Arc<FfiCatalogBackend>| {
+            tokio::spawn(async move {
+                let req = serde_json::json!({"session_id": sid}).to_string();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = backend.stream_call_sync(&caller, "CloseReadSession", &req, &[]);
+                })
+                .await;
+            });
+        };
 
         let meta: TableMetadata = serde_json::from_str(metadata_json)
             .map_err(|e| Status::internal(format!("Invalid table metadata JSON: {e}")))?;
         let full_arrow_schema = schema_to_arrow_schema(meta.current_schema().as_ref())
             .map_err(|e| Status::internal(format!("Schema conversion failed: {e}")))?;
 
-        // Build projected result schema (preserving PARQUET:field_id metadata!).
-        let result_schema: SchemaRef = if columns.is_empty() {
-            Arc::new(full_arrow_schema)
+        let cls_policy = match TableClsPolicy::from_json_str(cls_policy_json) {
+            Ok(p) => p,
+            Err(e) => {
+                close_session_on_err(session_id, caller, self.backend.clone());
+                return Err(Status::internal(format!("Fail-closed CLS error: {e}")));
+            }
+        };
+        let caller_ctx = caller_to_cls_ctx(&caller, &owner_account_id);
+        let eff = match resolve_effective_cls(
+            &caller_ctx,
+            meta.current_schema(),
+            &cls_policy,
+            &masking_policies,
+        ) {
+            Ok(e) => e,
+            Err(st) => {
+                close_session_on_err(session_id, caller, self.backend.clone());
+                return Err(st);
+            }
+        };
+
+        if mode == "engine" && eff.is_restricted_for_vending {
+            close_session_on_err(session_id, caller, self.backend.clone());
+            return Err(Status::permission_denied(
+                "Direct engine read mode is disabled when column-level security or masking \
+                 is active for this principal; use mode='server'",
+            ));
+        }
+
+        // Enforce CLS on requested columns (prune on wildcard, PERMISSION_DENIED on explicit).
+        let effective_columns: Vec<String> = if columns.is_empty() {
+            if eff.allowed_column_names.is_empty() {
+                let p = caller.principal.clone();
+                close_session_on_err(session_id, caller, self.backend.clone());
+                return Err(Status::permission_denied(format!(
+                    "Principal '{p}' has no permitted columns on this table"
+                )));
+            }
+            eff.allowed_column_names.clone()
         } else {
-            let mut fields = Vec::with_capacity(columns.len());
             for cname in &columns {
-                let f = full_arrow_schema
-                    .field_with_name(cname)
-                    .map_err(|_| Status::invalid_argument(format!("Unknown column '{cname}'")))?;
+                if full_arrow_schema.field_with_name(cname).is_err() {
+                    close_session_on_err(session_id, caller, self.backend.clone());
+                    return Err(Status::invalid_argument(format!("Unknown column '{cname}'")));
+                }
+                if eff.is_column_denied(cname) {
+                    let p = caller.principal.clone();
+                    close_session_on_err(session_id, caller, self.backend.clone());
+                    return Err(Status::permission_denied(format!(
+                        "Column '{cname}' is not accessible to principal '{p}'"
+                    )));
+                }
+            }
+            columns.clone()
+        };
+
+        // Prevent filter side-channel probing on denied columns.
+        if let Err(st) = reject_denied_columns_in_filter(&filter, &eff, &caller.principal) {
+            close_session_on_err(session_id, caller, self.backend.clone());
+            return Err(st);
+        }
+
+        let active_masks = eff.masks_for_columns(&effective_columns);
+
+        // Build projected result schema (preserving PARQUET:field_id metadata;
+        // masked columns are nullable because a masking expression may return NULL).
+        let mut fields = Vec::with_capacity(effective_columns.len());
+        for cname in &effective_columns {
+            let f = full_arrow_schema
+                .field_with_name(cname)
+                .map_err(|_| Status::invalid_argument(format!("Unknown column '{cname}'")))?;
+            if eff.masks_by_column.contains_key(cname) {
+                fields.push(f.clone().with_nullable(true));
+            } else {
                 fields.push(f.clone());
             }
-            Arc::new(Schema::new(fields))
-        };
+        }
+        let result_schema: SchemaRef = Arc::new(Schema::new_with_metadata(
+            fields,
+            full_arrow_schema.metadata().clone(),
+        ));
         let result_schema_ipc = encode_ipc_schema(&result_schema)
             .map_err(|e| Status::internal(format!("Encode result schema failed: {e}")))?;
         let result_schema_b64 = base64::engine::general_purpose::STANDARD.encode(&result_schema_ipc);
@@ -837,8 +942,10 @@ impl StreamFlightHandler {
                         table_uuid: table_uuid.clone(),
                         read_ts,
                         result_schema_b64: result_schema_b64.clone(),
-                        columns: columns.clone(),
+                        columns: effective_columns.clone(),
                         filter: filter.clone(),
+                        masks: active_masks.clone(),
+                        caller_ctx: caller_ctx.clone(),
                         task: ReadTaskSpec::File {
                             tenant: tenant.clone(),
                             bucket: bucket.clone(),
@@ -888,8 +995,10 @@ impl StreamFlightHandler {
                     table_uuid: table_uuid.clone(),
                     read_ts,
                     result_schema_b64: result_schema_b64.clone(),
-                    columns: columns.clone(),
+                    columns: effective_columns.clone(),
                     filter: filter.clone(),
+                    masks: active_masks.clone(),
+                    caller_ctx: caller_ctx.clone(),
                     task: ReadTaskSpec::Tail {
                         stream_id: sid.clone(),
                         arrow_schema_b64: schema_b64,
@@ -943,27 +1052,27 @@ impl StreamFlightHandler {
         Err(Status::invalid_argument("Unsupported streaming DoGet ticket"))
     }
 
-    async fn do_get_read_task(
+    async fn execute_signed_read_ticket(
         &self,
-        caller: CallerInfo,
-        raw_ticket: &[u8],
-    ) -> Result<Response<BoxStream<'static, Result<FlightData, Status>>>, Status> {
-        let signed = verify_ticket(raw_ticket, &self.cfg.ticket_hmac_key)
-            .map_err(|e| Status::permission_denied(format!("Invalid read ticket: {e}")))?;
-
-        // Verify session still exists, is unexpired, and belongs to this principal!
-        let val_req = serde_json::json!({
-            "session_id": signed.session_id,
-            "ticket_principal": signed.principal,
-        })
-        .to_string();
-        let backend = self.backend.clone();
-        let c_clone = caller.clone();
-        tokio::task::spawn_blocking(move || {
-            backend.stream_call_sync(&c_clone, "validate_read_session", &val_req, &[])
-        })
-        .await
-        .map_err(|e| Status::internal(format!("Blocking validate_read_session failed: {e}")))??;
+        caller: &CallerInfo,
+        signed: SignedReadTicket,
+        validate_session: bool,
+    ) -> Result<(SchemaRef, Vec<RecordBatch>), Status> {
+        if validate_session {
+            // Verify session still exists, is unexpired, and belongs to this principal!
+            let val_req = serde_json::json!({
+                "session_id": signed.session_id,
+                "ticket_principal": signed.principal,
+            })
+            .to_string();
+            let backend = self.backend.clone();
+            let c_clone = caller.clone();
+            tokio::task::spawn_blocking(move || {
+                backend.stream_call_sync(&c_clone, "validate_read_session", &val_req, &[])
+            })
+            .await
+            .map_err(|e| Status::internal(format!("Blocking validate_read_session failed: {e}")))??;
+        }
 
         let result_schema_bytes = base64::engine::general_purpose::STANDARD
             .decode(&signed.result_schema_b64)
@@ -1109,7 +1218,111 @@ impl StreamFlightHandler {
             }
         };
 
-        let filtered = apply_sql_filter(raw_batches, result_schema.clone(), &signed.filter).await?;
+        // CRITICAL SECURITY ORDER: Apply column masks FIRST so user predicates/filters
+        // NEVER see raw unmasked values (closes WHERE/ORDER BY inference side-channels)!
+        let (masked_schema, masked_batches) =
+            apply_column_masks(raw_batches, result_schema, &signed.masks, &signed.caller_ctx)
+                .await?;
+        let filtered =
+            apply_sql_filter(masked_batches, masked_schema.clone(), &signed.filter).await?;
+        Ok((masked_schema, filtered))
+    }
+
+    /// Scan an entire table (flushed Parquet + live CSEG tail) at a single MVCC timestamp
+    /// with full CLS pruning and pre-query column masking for ADBC Flight SQL `SELECT`.
+    pub async fn scan_table_for_sql(
+        &self,
+        caller: &CallerInfo,
+        tb_arn: &str,
+        ns_levels: &[String],
+        table_name: &str,
+    ) -> Result<(SchemaRef, Vec<RecordBatch>), Status> {
+        let req = serde_json::json!({
+            "table_bucket_arn": tb_arn,
+            "namespace": ns_levels,
+            "name": table_name,
+            "mode": "server",
+        })
+        .to_string();
+        let resp_json = self
+            .handle_create_read_session(caller.clone(), &req)
+            .await?;
+        let resp: serde_json::Value = serde_json::from_str(&resp_json)
+            .map_err(|e| Status::internal(format!("Invalid internal ReadSession JSON: {e}")))?;
+
+        let session_id = resp["session_id"].as_str().unwrap_or("").to_string();
+        let schema_b64 = resp["arrow_schema_b64"].as_str().unwrap_or("");
+        let schema_bytes = base64::engine::general_purpose::STANDARD
+            .decode(schema_b64)
+            .map_err(|e| Status::internal(format!("Invalid ReadSession schema b64: {e}")))?;
+        let mut out_schema = decode_ipc_schema(&schema_bytes)
+            .map_err(|e| Status::internal(format!("Invalid ReadSession Arrow schema: {e}")))?;
+
+        let mut all_batches = Vec::new();
+        let mut exec_err: Option<Status> = None;
+        if let Some(eps) = resp["endpoints"].as_array() {
+            for ep in eps {
+                let tb64 = ep["ticket_b64"].as_str().unwrap_or("");
+                if tb64.is_empty() {
+                    continue;
+                }
+                let raw_t = match base64::engine::general_purpose::STANDARD.decode(tb64) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        exec_err = Some(Status::internal(format!("Ticket b64 decode failed: {e}")));
+                        break;
+                    }
+                };
+                let signed = match verify_ticket(&raw_t, &self.cfg.ticket_hmac_key) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        exec_err = Some(Status::internal(format!("Internal ticket verify failed: {e}")));
+                        break;
+                    }
+                };
+                match self
+                    .execute_signed_read_ticket(caller, signed, false)
+                    .await
+                {
+                    Ok((s, mut bs)) => {
+                        out_schema = s;
+                        all_batches.append(&mut bs);
+                    }
+                    Err(st) => {
+                        exec_err = Some(st);
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Always close the transient ReadSession so GC safe point is released immediately.
+        if !session_id.is_empty() {
+            let b_close = self.backend.clone();
+            let c_close = caller.clone();
+            let close_req = serde_json::json!({"session_id": session_id}).to_string();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = b_close.stream_call_sync(&c_close, "CloseReadSession", &close_req, &[]);
+            })
+            .await;
+        }
+
+        if let Some(st) = exec_err {
+            return Err(st);
+        }
+        Ok((out_schema, all_batches))
+    }
+
+    async fn do_get_read_task(
+        &self,
+        caller: CallerInfo,
+        raw_ticket: &[u8],
+    ) -> Result<Response<BoxStream<'static, Result<FlightData, Status>>>, Status> {
+        let signed = verify_ticket(raw_ticket, &self.cfg.ticket_hmac_key)
+            .map_err(|e| Status::permission_denied(format!("Invalid read ticket: {e}")))?;
+        let (result_schema, filtered) = self
+            .execute_signed_read_ticket(&caller, signed, true)
+            .await?;
 
         let encoder = FlightDataEncoderBuilder::new()
             .with_schema(result_schema)
@@ -1158,39 +1371,80 @@ impl StreamFlightHandler {
             .as_str()
             .ok_or_else(|| Status::internal("feed_init missing table_uuid"))?
             .to_string();
+        let owner_account_id = init_v["owner_account_id"].as_str().unwrap_or("").to_string();
         let num_shards = init_v["num_shards"].as_u64().unwrap_or(8) as u32;
         let metadata_json = init_v["metadata_json"].as_str().unwrap_or("");
+        let cls_policy_json = init_v["cls_policy_json"].as_str().unwrap_or("");
+        let masking_policies: Vec<MaskingPolicyDef> = init_v
+            .get("masking_policies")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
 
-        // Derive projected Arrow result schema from current Iceberg table metadata.
-        let result_schema: SchemaRef = if !metadata_json.is_empty() {
+        let cls_policy = TableClsPolicy::from_json_str(cls_policy_json)
+            .map_err(|e| Status::internal(format!("Fail-closed CLS error: {e}")))?;
+        let caller_ctx = caller_to_cls_ctx(&caller, &owner_account_id);
+
+        // Derive CLS-enforced projected Arrow result schema from current Iceberg table metadata.
+        let (result_schema, active_masks): (SchemaRef, Vec<ResolvedMask>) = if !metadata_json.is_empty() {
             let meta: TableMetadata = serde_json::from_str(metadata_json)
                 .map_err(|e| Status::internal(format!("Invalid Iceberg metadata JSON: {e}")))?;
+            let eff = resolve_effective_cls(
+                &caller_ctx,
+                meta.current_schema(),
+                &cls_policy,
+                &masking_policies,
+            )?;
             let full_arrow = Arc::new(
                 schema_to_arrow_schema(meta.current_schema())
                     .map_err(|e| Status::internal(format!("Iceberg->Arrow schema failed: {e}")))?,
             );
-            if columns.is_empty() {
-                full_arrow
-            } else {
-                let wanted: HashSet<&str> = columns.iter().map(|s| s.as_str()).collect();
-                let fields: Vec<_> = full_arrow
-                    .fields()
-                    .iter()
-                    .filter(|f| wanted.contains(f.name().as_str()))
-                    .cloned()
-                    .collect();
-                if fields.is_empty() {
-                    return Err(Status::invalid_argument(
-                        "None of the requested columns exist in table schema",
-                    ));
+
+            let effective_cols: Vec<String> = if columns.is_empty() {
+                if eff.allowed_column_names.is_empty() {
+                    return Err(Status::permission_denied(format!(
+                        "Principal '{}' has no permitted columns on this table",
+                        caller.principal
+                    )));
                 }
+                eff.allowed_column_names.clone()
+            } else {
+                for cname in &columns {
+                    if full_arrow.field_with_name(cname).is_err() {
+                        return Err(Status::invalid_argument(format!("Unknown column '{cname}'")));
+                    }
+                    if eff.is_column_denied(cname) {
+                        return Err(Status::permission_denied(format!(
+                            "Column '{cname}' is not accessible to principal '{}'",
+                            caller.principal
+                        )));
+                    }
+                }
+                columns.clone()
+            };
+
+            reject_denied_columns_in_filter(&filter, &eff, &caller.principal)?;
+
+            let masks = eff.masks_for_columns(&effective_cols);
+            let mut fields = Vec::with_capacity(effective_cols.len());
+            for cname in &effective_cols {
+                let f = full_arrow
+                    .field_with_name(cname)
+                    .map_err(|_| Status::invalid_argument(format!("Unknown column '{cname}'")))?;
+                if eff.masks_by_column.contains_key(cname) {
+                    fields.push(f.clone().with_nullable(true));
+                } else {
+                    fields.push(f.clone());
+                }
+            }
+            (
                 Arc::new(Schema::new_with_metadata(
                     fields,
                     full_arrow.metadata().clone(),
-                ))
-            }
+                )),
+                masks,
+            )
         } else {
-            Arc::new(Schema::empty())
+            (Arc::new(Schema::empty()), Vec::new())
         };
 
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<FlightData, Status>>(64);
@@ -1198,6 +1452,8 @@ impl StreamFlightHandler {
         let cfg_bg = self.cfg.clone();
         let schema_bg = result_schema.clone();
         let caller_bg = caller;
+        let masks_bg = active_masks;
+        let caller_ctx_bg = caller_ctx;
 
         tokio::spawn(async move {
             let ipc_opts = IpcWriteOptions::default();
@@ -1383,11 +1639,25 @@ impl StreamFlightHandler {
                         };
 
                         for (frame_first, batch) in batches {
+                            // Apply column masks BEFORE filter evaluation to prevent predicate side-channels!
+                            let (eff_schema, masked_vec) = match apply_column_masks(
+                                vec![batch],
+                                schema_bg.clone(),
+                                &masks_bg,
+                                &caller_ctx_bg,
+                            )
+                            .await
+                            {
+                                Ok(pair) => pair,
+                                Err(st) => {
+                                    let _ = tx.send(Err(st)).await;
+                                    return;
+                                }
+                            };
                             let filtered = if filter.is_empty() {
-                                vec![batch]
+                                masked_vec
                             } else {
-                                match apply_sql_filter(vec![batch], schema_bg.clone(), &filter).await
-                                {
+                                match apply_sql_filter(masked_vec, eff_schema, &filter).await {
                                     Ok(v) => v,
                                     Err(st) => {
                                         let _ = tx.send(Err(st)).await;
@@ -1511,6 +1781,8 @@ mod tests {
             result_schema_b64: "AAAA".to_string(),
             columns: vec!["id".to_string()],
             filter: "id > 10".to_string(),
+            masks: Vec::new(),
+            caller_ctx: CallerClsContext::default(),
             task: ReadTaskSpec::Tail {
                 stream_id: "s1.tbl-1.xyz".to_string(),
                 arrow_schema_b64: "AAAA".to_string(),

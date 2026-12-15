@@ -46,6 +46,13 @@ use tonic::transport::{Identity, Server, ServerTlsConfig};
 use tonic::{Request, Response, Status, Streaming};
 use uuid::Uuid;
 
+use crate::cls::{
+    principal_matches, reject_denied_columns_in_query, resolve_effective_cls,
+    types_compatible_for_mask, validate_masking_policy_expr, GrantEffect, MaskingPolicyDef,
+    TableClsPolicy,
+};
+use crate::stream::{caller_to_cls_ctx, StreamFlightHandler, StreamRuntimeConfig};
+
 // ============================================================================
 // FFI Structs matching rgw_iceberg_ffi.h
 // ============================================================================
@@ -124,13 +131,21 @@ pub struct AuthHeaders {
     pub grpc_path: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CallerInfo {
     pub raw_json: String,
     pub account_id: String,
     pub principal: String,
     #[serde(default)]
     pub tenant: String,
+    #[serde(default)]
+    pub user_id: String,
+    #[serde(default)]
+    pub is_root: bool,
+    #[serde(default)]
+    pub is_admin: bool,
+    #[serde(default)]
+    pub has_account: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -174,6 +189,12 @@ pub struct LoadedTable {
     pub table_arn: String,
     #[serde(default)]
     pub warehouse_location: String,
+    #[serde(default)]
+    pub owner_account_id: String,
+    #[serde(default)]
+    pub cls_policy_json: String,
+    #[serde(default)]
+    pub masking_policies: Vec<MaskingPolicyDef>,
 }
 
 #[async_trait::async_trait]
@@ -181,6 +202,7 @@ pub trait CatalogBackend: Send + Sync + 'static {
     async fn authenticate(&self, hdrs: AuthHeaders) -> Result<CallerInfo, Status>;
     async fn mint_flight_token(&self, caller: &CallerInfo) -> Result<String, Status>;
     async fn list_table_buckets(&self, caller: &CallerInfo) -> Result<Vec<TbEntry>, Status>;
+    async fn get_table_bucket(&self, caller: &CallerInfo, tb_ref: &str) -> Result<TbEntry, Status>;
     async fn list_namespaces(
         &self,
         caller: &CallerInfo,
@@ -249,6 +271,61 @@ pub trait CatalogBackend: Send + Sync + 'static {
         dst_ns: &[String],
         dst_name: &str,
     ) -> Result<(), Status>;
+
+    // Column-Level Security (CLS) & Masking Policy operations
+    async fn put_table_cls(
+        &self,
+        caller: &CallerInfo,
+        tb_ref: &str,
+        ns_levels: &[String],
+        name: &str,
+        cls_policy_json: &str,
+        required_masking_policy_keys: &[String],
+    ) -> Result<(), Status>;
+
+    async fn create_masking_policy(
+        &self,
+        caller: &CallerInfo,
+        tb_ref: &str,
+        def: &MaskingPolicyDef,
+        or_replace: bool,
+        if_not_exists: bool,
+    ) -> Result<(), Status>;
+
+    async fn alter_masking_policy(
+        &self,
+        caller: &CallerInfo,
+        tb_ref: &str,
+        ns_levels: &[String],
+        name: &str,
+        body_expr: &str,
+    ) -> Result<(), Status>;
+
+    async fn drop_masking_policy(
+        &self,
+        caller: &CallerInfo,
+        tb_ref: &str,
+        ns_levels: &[String],
+        name: &str,
+        if_exists: bool,
+    ) -> Result<(), Status>;
+
+    async fn list_masking_policies(
+        &self,
+        caller: &CallerInfo,
+        tb_ref: &str,
+        ns_levels: Option<&[String]>,
+    ) -> Result<Vec<MaskingPolicyDef>, Status>;
+
+    /// Scan table rows (Parquet + unflushed tail) with CLS pruning & column masking
+    /// already applied for ADBC Flight SQL `SELECT` queries.
+    async fn scan_table(
+        &self,
+        caller: &CallerInfo,
+        tb_ref: &str,
+        ns_levels: &[String],
+        name: &str,
+    ) -> Result<(SchemaRef, Vec<RecordBatch>), Status>;
 }
 
 // ============================================================================
@@ -257,6 +334,7 @@ pub trait CatalogBackend: Send + Sync + 'static {
 
 pub struct FfiCatalogBackend {
     pub cbs: RgwIcebergCatalogCallbacks,
+    pub stream_cfg: StreamRuntimeConfig,
 }
 
 impl FfiCatalogBackend {
@@ -431,6 +509,10 @@ impl CatalogBackend for FfiCatalogBackend {
             account_id: val["account_id"].as_str().unwrap_or_default().to_string(),
             principal: val["principal"].as_str().unwrap_or_default().to_string(),
             tenant: val["tenant"].as_str().unwrap_or_default().to_string(),
+            user_id: val["user_id"].as_str().unwrap_or_default().to_string(),
+            is_root: val["is_root"].as_bool().unwrap_or(false),
+            is_admin: val["is_admin"].as_bool().unwrap_or(false),
+            has_account: val["has_account"].as_bool().unwrap_or(false),
             raw_json: caller_str,
         })
     }
@@ -454,6 +536,12 @@ impl CatalogBackend for FfiCatalogBackend {
         }
         let w: Wrap = serde_json::from_str(&resp).map_err(|e| Status::internal(e.to_string()))?;
         Ok(w.table_buckets)
+    }
+
+    async fn get_table_bucket(&self, caller: &CallerInfo, tb_ref: &str) -> Result<TbEntry, Status> {
+        let req = serde_json::json!({"table_bucket": tb_ref}).to_string();
+        let resp = self.call_sync(&caller.raw_json, "get_table_bucket", &req)?;
+        serde_json::from_str(&resp).map_err(|e| Status::internal(e.to_string()))
     }
 
     async fn list_namespaces(
@@ -629,6 +717,129 @@ impl CatalogBackend for FfiCatalogBackend {
         .to_string();
         let _ = self.call_sync(&caller.raw_json, "rename_table", &req)?;
         Ok(())
+    }
+
+    async fn put_table_cls(
+        &self,
+        caller: &CallerInfo,
+        tb_ref: &str,
+        ns_levels: &[String],
+        name: &str,
+        cls_policy_json: &str,
+        required_masking_policy_keys: &[String],
+    ) -> Result<(), Status> {
+        let req = serde_json::json!({
+            "table_bucket": tb_ref,
+            "namespace": ns_levels,
+            "name": name,
+            "cls_policy_json": cls_policy_json,
+            "required_masking_policy_keys": required_masking_policy_keys,
+        })
+        .to_string();
+        let _ = self.call_sync(&caller.raw_json, "put_table_cls", &req)?;
+        Ok(())
+    }
+
+    async fn create_masking_policy(
+        &self,
+        caller: &CallerInfo,
+        tb_ref: &str,
+        def: &MaskingPolicyDef,
+        or_replace: bool,
+        if_not_exists: bool,
+    ) -> Result<(), Status> {
+        let req = serde_json::json!({
+            "table_bucket": tb_ref,
+            "ns_levels": def.ns_levels,
+            "name": def.name,
+            "param_name": def.param_name,
+            "param_type": def.param_type,
+            "return_type": def.return_type,
+            "body_expr": def.body_expr,
+            "or_replace": or_replace,
+            "if_not_exists": if_not_exists,
+        })
+        .to_string();
+        let _ = self.call_sync(&caller.raw_json, "create_masking_policy", &req)?;
+        Ok(())
+    }
+
+    async fn alter_masking_policy(
+        &self,
+        caller: &CallerInfo,
+        tb_ref: &str,
+        ns_levels: &[String],
+        name: &str,
+        body_expr: &str,
+    ) -> Result<(), Status> {
+        let req = serde_json::json!({
+            "table_bucket": tb_ref,
+            "ns_levels": ns_levels,
+            "name": name,
+            "body_expr": body_expr,
+        })
+        .to_string();
+        let _ = self.call_sync(&caller.raw_json, "alter_masking_policy", &req)?;
+        Ok(())
+    }
+
+    async fn drop_masking_policy(
+        &self,
+        caller: &CallerInfo,
+        tb_ref: &str,
+        ns_levels: &[String],
+        name: &str,
+        if_exists: bool,
+    ) -> Result<(), Status> {
+        let req = serde_json::json!({
+            "table_bucket": tb_ref,
+            "ns_levels": ns_levels,
+            "name": name,
+            "if_exists": if_exists,
+        })
+        .to_string();
+        let _ = self.call_sync(&caller.raw_json, "drop_masking_policy", &req)?;
+        Ok(())
+    }
+
+    async fn list_masking_policies(
+        &self,
+        caller: &CallerInfo,
+        tb_ref: &str,
+        ns_levels: Option<&[String]>,
+    ) -> Result<Vec<MaskingPolicyDef>, Status> {
+        let req = serde_json::json!({
+            "table_bucket": tb_ref,
+            "ns_levels": ns_levels,
+        })
+        .to_string();
+        let resp = self.call_sync(&caller.raw_json, "list_masking_policies", &req)?;
+        #[derive(Deserialize)]
+        struct Wrap {
+            #[serde(default)]
+            masking_policies: Vec<MaskingPolicyDef>,
+        }
+        let w: Wrap = serde_json::from_str(&resp).map_err(|e| Status::internal(e.to_string()))?;
+        Ok(w.masking_policies)
+    }
+
+    async fn scan_table(
+        &self,
+        caller: &CallerInfo,
+        tb_ref: &str,
+        ns_levels: &[String],
+        name: &str,
+    ) -> Result<(SchemaRef, Vec<RecordBatch>), Status> {
+        let handler = StreamFlightHandler::new(
+            Arc::new(FfiCatalogBackend {
+                cbs: self.cbs,
+                stream_cfg: self.stream_cfg.clone(),
+            }),
+            self.stream_cfg.clone(),
+        );
+        handler
+            .scan_table_for_sql(caller, tb_ref, ns_levels, name)
+            .await
     }
 }
 
@@ -812,16 +1023,22 @@ impl<B: CatalogBackend> FlightSqlCatalogService<B> {
         caller: &CallerInfo,
         hint: Option<&str>,
     ) -> Result<TbEntry, Status> {
-        let buckets = self.backend.list_table_buckets(caller).await?;
         if let Some(h) = hint {
-            if let Some(found) = buckets.iter().find(|b| b.name == h || b.arn == h) {
-                return Ok(found.clone());
+            match self.backend.list_table_buckets(caller).await {
+                Ok(buckets) => {
+                    if let Some(found) = buckets.iter().find(|b| b.name == h || b.arn == h) {
+                        return Ok(found.clone());
+                    }
+                    // Fallback to direct GetTableBucket (e.g. delegated bucket resource policy).
+                    return self.backend.get_table_bucket(caller, h).await;
+                }
+                Err(st) if st.code() == tonic::Code::PermissionDenied => {
+                    return self.backend.get_table_bucket(caller, h).await;
+                }
+                Err(st) => return Err(st),
             }
-            return Err(Status::not_found(format!("Table bucket '{h}' not found")));
         }
-        if buckets.len() == 1 {
-            return Ok(buckets[0].clone());
-        }
+        let buckets = self.backend.list_table_buckets(caller).await?;
         if buckets.is_empty() {
             return Err(Status::not_found(
                 "No table buckets exist; create a table bucket first or specify catalog name",
@@ -922,8 +1139,17 @@ impl<B: CatalogBackend> FlightSqlCatalogService<B> {
 
         match &stmts[0] {
             Statement::Query(_) => {
-                self.execute_information_schema_query(caller, trimmed, &stmts[0], catalog_hint)
-                    .await
+                let mut refs = Vec::new();
+                collect_query_table_refs(&stmts[0], &mut refs);
+                let all_info = !refs.is_empty()
+                    && refs.iter().all(|p| classify_info_schema_ref(p).is_some());
+                if all_info || refs.is_empty() {
+                    self.execute_information_schema_query(caller, trimmed, &stmts[0], catalog_hint)
+                        .await
+                } else {
+                    self.execute_user_table_query(caller, trimmed, &stmts[0], catalog_hint)
+                        .await
+                }
             }
             Statement::CreateSchema { .. }
             | Statement::CreateTable(_)
@@ -1060,9 +1286,25 @@ impl<B: CatalogBackend> FlightSqlCatalogService<B> {
                 .map_err(|e| Status::internal(e.to_string()))?;
                 return Ok(Some((schema, vec![batch])));
             }
+            if kw1 == "GRANTS" {
+                return Ok(Some(
+                    self.execute_show_grants(caller, sql, catalog_hint).await?,
+                ));
+            }
+            if kw1 == "MASKING"
+                && tokens
+                    .get(2)
+                    .map(|s| s.eq_ignore_ascii_case("POLICIES"))
+                    == Some(true)
+            {
+                return Ok(Some(
+                    self.execute_show_masking_policies(caller, sql, catalog_hint)
+                        .await?,
+                ));
+            }
         }
 
-        // DESCRIBE [TABLE] <ns>.<table>
+        // DESCRIBE [TABLE] <ns>.<table>  (CLS-aware: omits denied columns, shows masking_policy)
         if (kw0 == "DESCRIBE" || kw0 == "DESC") && tokens.len() >= 2 {
             let ident_tok = if tokens[1].eq_ignore_ascii_case("TABLE") {
                 tokens
@@ -1081,17 +1323,38 @@ impl<B: CatalogBackend> FlightSqlCatalogService<B> {
                 .await?;
             let meta: TableMetadata = serde_json::from_str(&loaded.metadata_json)
                 .map_err(|e| Status::internal(format!("Invalid TableMetadata: {e}")))?;
+            let cls_policy = TableClsPolicy::from_json_str(&loaded.cls_policy_json)
+                .map_err(|e| Status::internal(format!("Fail-closed CLS error: {e}")))?;
+            let caller_ctx = caller_to_cls_ctx(caller, &loaded.owner_account_id);
+            let eff = resolve_effective_cls(
+                &caller_ctx,
+                meta.current_schema(),
+                &cls_policy,
+                &loaded.masking_policies,
+            )?;
+
             let schema = Arc::new(ArrowSchema::new(vec![
                 Field::new("col_name", DataType::Utf8, false),
                 Field::new("data_type", DataType::Utf8, false),
                 Field::new("nullable", DataType::Boolean, false),
                 Field::new("comment", DataType::Utf8, true),
+                Field::new("masking_policy", DataType::Utf8, true),
             ]));
-            let fields = meta.current_schema().as_struct().fields();
+            let fields: Vec<_> = meta
+                .current_schema()
+                .as_struct()
+                .fields()
+                .iter()
+                .filter(|f| eff.allowed_field_ids.contains(&f.id))
+                .collect();
             let col_names: Vec<String> = fields.iter().map(|f| f.name.clone()).collect();
             let data_types: Vec<String> = fields.iter().map(|f| f.field_type.to_string()).collect();
             let nullables: Vec<bool> = fields.iter().map(|f| !f.required).collect();
             let comments: Vec<Option<String>> = fields.iter().map(|f| f.doc.clone()).collect();
+            let masks: Vec<Option<String>> = fields
+                .iter()
+                .map(|f| eff.masks_by_field_id.get(&f.id).map(|m| m.policy_name.clone()))
+                .collect();
             let batch = RecordBatch::try_new(
                 schema.clone(),
                 vec![
@@ -1099,10 +1362,48 @@ impl<B: CatalogBackend> FlightSqlCatalogService<B> {
                     Arc::new(StringArray::from(data_types)) as ArrayRef,
                     Arc::new(BooleanArray::from(nullables)) as ArrayRef,
                     Arc::new(StringArray::from(comments)) as ArrayRef,
+                    Arc::new(StringArray::from(masks)) as ArrayRef,
                 ],
             )
             .map_err(|e| Status::internal(e.to_string()))?;
             return Ok(Some((schema, vec![batch])));
+        }
+
+        // GRANT / DENY / REVOKE column-level privileges
+        if kw0 == "GRANT" || kw0 == "DENY" || kw0 == "REVOKE" {
+            self.execute_cls_grant_deny_revoke(caller, sql, catalog_hint)
+                .await?;
+            return Ok(Some(zero_affected_result()?));
+        }
+
+        // CREATE [OR REPLACE] MASKING POLICY ...
+        if kw0 == "CREATE" {
+            let up = sql.to_ascii_uppercase();
+            if up.contains("MASKING POLICY") {
+                self.execute_create_masking_policy(caller, sql, catalog_hint)
+                    .await?;
+                return Ok(Some(zero_affected_result()?));
+            }
+        }
+
+        // ALTER MASKING POLICY ... SET BODY ...
+        if kw0 == "ALTER"
+            && tokens.get(1).map(|s| s.eq_ignore_ascii_case("MASKING")) == Some(true)
+            && tokens.get(2).map(|s| s.eq_ignore_ascii_case("POLICY")) == Some(true)
+        {
+            self.execute_alter_masking_policy(caller, sql, catalog_hint)
+                .await?;
+            return Ok(Some(zero_affected_result()?));
+        }
+
+        // DROP MASKING POLICY [IF EXISTS] ...
+        if kw0 == "DROP"
+            && tokens.get(1).map(|s| s.eq_ignore_ascii_case("MASKING")) == Some(true)
+            && tokens.get(2).map(|s| s.eq_ignore_ascii_case("POLICY")) == Some(true)
+        {
+            self.execute_drop_masking_policy(caller, sql, catalog_hint)
+                .await?;
+            return Ok(Some(zero_affected_result()?));
         }
 
         // CREATE NAMESPACE [IF NOT EXISTS] [<cat>.]<ns>
@@ -1154,11 +1455,16 @@ impl<B: CatalogBackend> FlightSqlCatalogService<B> {
             return Ok(Some(zero_affected_result()?));
         }
 
-        // ALTER TABLE <t> SET TBLPROPERTIES ('k'='v', ...) | UNSET TBLPROPERTIES ('k', ...)
+        // ALTER TABLE <t> SET/UNSET TBLPROPERTIES or ALTER/MODIFY COLUMN SET/UNSET MASKING POLICY
         if kw0 == "ALTER" && tokens.get(1).map(|s| s.eq_ignore_ascii_case("TABLE")) == Some(true) {
             let upper = sql.to_ascii_uppercase();
             if upper.contains(" SET TBLPROPERTIES") || upper.contains(" UNSET TBLPROPERTIES") {
                 self.execute_alter_tblproperties(caller, sql, catalog_hint, txn_id)
+                    .await?;
+                return Ok(Some(zero_affected_result()?));
+            }
+            if upper.contains(" SET MASKING POLICY") || upper.contains(" UNSET MASKING POLICY") {
+                self.execute_alter_table_column_mask(caller, sql, catalog_hint)
                     .await?;
                 return Ok(Some(zero_affected_result()?));
             }
@@ -1723,6 +2029,632 @@ impl<B: CatalogBackend> FlightSqlCatalogService<B> {
     }
 
     // ========================================================================
+    // Column-Level Security (CLS) & Masking Policy DDL Executors
+    // ========================================================================
+
+    async fn resolve_masking_policy_target(
+        &self,
+        caller: &CallerInfo,
+        parts: &[String],
+        catalog_hint: Option<&str>,
+    ) -> Result<(TbEntry, Vec<String>, String), Status> {
+        match parts.len() {
+            1 => {
+                let tb = self.resolve_default_tb(caller, catalog_hint).await?;
+                Ok((tb, Vec::new(), parts[0].clone()))
+            }
+            2 => {
+                let buckets = self.backend.list_table_buckets(caller).await?;
+                if let Some(b) = buckets.iter().find(|b| b.name == parts[0] || b.arn == parts[0]) {
+                    Ok((b.clone(), Vec::new(), parts[1].clone()))
+                } else {
+                    let tb = self.resolve_default_tb(caller, catalog_hint).await?;
+                    Ok((tb, vec![parts[0].clone()], parts[1].clone()))
+                }
+            }
+            n if n >= 3 => {
+                let tb = self.resolve_default_tb(caller, Some(&parts[0])).await?;
+                Ok((tb, parts[1..n - 1].to_vec(), parts[n - 1].clone()))
+            }
+            _ => Err(Status::invalid_argument("Masking policy name must not be empty")),
+        }
+    }
+
+    /// Execute:
+    /// - `GRANT SELECT [(col1, col2, ...)] ON [TABLE] <tbl> TO <principal>`
+    /// - `DENY SELECT [(col1, col2, ...)] ON [TABLE] <tbl> TO <principal>`
+    /// - `REVOKE [SELECT | DENY | ALL [PRIVILEGES]] [(col1, col2, ...)] ON [TABLE] <tbl> FROM <principal>`
+    async fn execute_cls_grant_deny_revoke(
+        &self,
+        caller: &CallerInfo,
+        sql: &str,
+        catalog_hint: Option<&str>,
+    ) -> Result<(), Status> {
+        let parsed = parse_grant_deny_revoke_sql(sql)?;
+        let tbl_parts = split_dotted_ident(&parsed.table_ident);
+        let (tb, ns_levels, tname) = self
+            .resolve_table_target(caller, &tbl_parts, catalog_hint)
+            .await?;
+
+        let loaded = self
+            .backend
+            .load_table(caller, &tb.arn, &ns_levels, &tname)
+            .await?;
+        let meta: TableMetadata = serde_json::from_str(&loaded.metadata_json)
+            .map_err(|e| Status::internal(format!("Invalid TableMetadata: {e}")))?;
+        let schema_fields = meta.current_schema().as_struct().fields();
+        let all_field_ids: Vec<i32> = schema_fields.iter().map(|f| f.id).collect();
+
+        let mut field_ids = Vec::new();
+        for cname in &parsed.columns {
+            let f = schema_fields
+                .iter()
+                .find(|f| f.name == *cname)
+                .or_else(|| {
+                    schema_fields
+                        .iter()
+                        .find(|f| f.name.eq_ignore_ascii_case(cname))
+                })
+                .ok_or_else(|| {
+                    Status::invalid_argument(format!(
+                        "Column '{cname}' does not exist in table '{tname}'"
+                    ))
+                })?;
+            field_ids.push(f.id);
+        }
+
+        let mut policy = TableClsPolicy::from_json_str(&loaded.cls_policy_json)
+            .map_err(|e| Status::internal(format!("Corrupt cls_policy_json: {e}")))?;
+
+        match parsed.verb {
+            ClsVerb::Grant => {
+                policy.apply_grant_or_deny(
+                    &parsed.principal,
+                    GrantEffect::Allow,
+                    parsed.all_columns,
+                    &field_ids,
+                );
+            }
+            ClsVerb::Deny => {
+                policy.apply_grant_or_deny(
+                    &parsed.principal,
+                    GrantEffect::Deny,
+                    parsed.all_columns,
+                    &field_ids,
+                );
+            }
+            ClsVerb::Revoke(target_eff) => {
+                policy.apply_revoke(
+                    &parsed.principal,
+                    target_eff,
+                    parsed.all_columns,
+                    &field_ids,
+                    &all_field_ids,
+                );
+            }
+        }
+
+        let req_keys = policy.required_masking_policy_keys();
+        self.backend
+            .put_table_cls(
+                caller,
+                &tb.arn,
+                &ns_levels,
+                &tname,
+                &policy.to_json_string(),
+                &req_keys,
+            )
+            .await
+    }
+
+    /// Execute `CREATE [OR REPLACE] MASKING POLICY [IF NOT EXISTS] <name> AS (<param> <type>) RETURNS <ret_type> [-> | BODY] <expr>`
+    async fn execute_create_masking_policy(
+        &self,
+        caller: &CallerInfo,
+        sql: &str,
+        catalog_hint: Option<&str>,
+    ) -> Result<(), Status> {
+        let parsed = parse_create_masking_policy_sql(sql)?;
+        validate_masking_policy_expr(
+            &parsed.param_name,
+            &parsed.param_type,
+            &parsed.return_type,
+            &parsed.body_expr,
+        )
+        .await?;
+
+        let parts = split_dotted_ident(&parsed.policy_ident);
+        let (tb, ns_levels, pname) = self
+            .resolve_masking_policy_target(caller, &parts, catalog_hint)
+            .await?;
+
+        let def = MaskingPolicyDef {
+            ns_levels,
+            name: pname,
+            param_name: parsed.param_name,
+            param_type: parsed.param_type,
+            return_type: parsed.return_type,
+            body_expr: parsed.body_expr,
+            created_by: caller.principal.clone(),
+        };
+        self.backend
+            .create_masking_policy(caller, &tb.arn, &def, parsed.or_replace, parsed.if_not_exists)
+            .await
+    }
+
+    /// Execute `ALTER MASKING POLICY <name> SET BODY [-> | =] <expr>`
+    async fn execute_alter_masking_policy(
+        &self,
+        caller: &CallerInfo,
+        sql: &str,
+        catalog_hint: Option<&str>,
+    ) -> Result<(), Status> {
+        let (policy_ident, new_body) = parse_alter_masking_policy_sql(sql)?;
+        let parts = split_dotted_ident(&policy_ident);
+        let (tb, ns_levels, pname) = self
+            .resolve_masking_policy_target(caller, &parts, catalog_hint)
+            .await?;
+
+        let all = self.backend.list_masking_policies(caller, &tb.arn, None).await?;
+        let existing = all
+            .iter()
+            .find(|p| p.name == pname && p.ns_levels == ns_levels)
+            .ok_or_else(|| {
+                Status::not_found(format!("Masking policy '{policy_ident}' does not exist"))
+            })?;
+
+        validate_masking_policy_expr(
+            &existing.param_name,
+            &existing.param_type,
+            &existing.return_type,
+            &new_body,
+        )
+        .await?;
+
+        self.backend
+            .alter_masking_policy(caller, &tb.arn, &ns_levels, &pname, &new_body)
+            .await
+    }
+
+    /// Execute `DROP MASKING POLICY [IF EXISTS] <name>`
+    async fn execute_drop_masking_policy(
+        &self,
+        caller: &CallerInfo,
+        sql: &str,
+        catalog_hint: Option<&str>,
+    ) -> Result<(), Status> {
+        let tokens: Vec<&str> = sql.split_whitespace().collect();
+        let mut idx = 3; // DROP MASKING POLICY
+        let mut if_exists = false;
+        if tokens.len() >= idx + 2
+            && tokens[idx].eq_ignore_ascii_case("IF")
+            && tokens[idx + 1].eq_ignore_ascii_case("EXISTS")
+        {
+            if_exists = true;
+            idx += 2;
+        }
+        let ident = tokens
+            .get(idx)
+            .ok_or_else(|| Status::invalid_argument("DROP MASKING POLICY missing policy name"))?;
+        let parts = split_dotted_ident(ident);
+        let (tb, ns_levels, pname) = self
+            .resolve_masking_policy_target(caller, &parts, catalog_hint)
+            .await?;
+        self.backend
+            .drop_masking_policy(caller, &tb.arn, &ns_levels, &pname, if_exists)
+            .await
+    }
+
+    /// Execute:
+    /// - `ALTER TABLE <tbl> ALTER|MODIFY [COLUMN] <col> SET MASKING POLICY <policy>`
+    /// - `ALTER TABLE <tbl> ALTER|MODIFY [COLUMN] <col> UNSET MASKING POLICY`
+    async fn execute_alter_table_column_mask(
+        &self,
+        caller: &CallerInfo,
+        sql: &str,
+        catalog_hint: Option<&str>,
+    ) -> Result<(), Status> {
+        let parsed = parse_alter_column_mask_sql(sql)?;
+        let tbl_parts = split_dotted_ident(&parsed.table_ident);
+        let (tb, ns_levels, tname) = self
+            .resolve_table_target(caller, &tbl_parts, catalog_hint)
+            .await?;
+
+        let loaded = self
+            .backend
+            .load_table(caller, &tb.arn, &ns_levels, &tname)
+            .await?;
+        let meta: TableMetadata = serde_json::from_str(&loaded.metadata_json)
+            .map_err(|e| Status::internal(format!("Invalid TableMetadata: {e}")))?;
+        let full_arrow = schema_to_arrow_schema(meta.current_schema())
+            .map_err(|e| Status::internal(format!("Schema conversion failed: {e}")))?;
+
+        let field = meta
+            .current_schema()
+            .as_struct()
+            .fields()
+            .iter()
+            .find(|f| f.name == parsed.column_name)
+            .or_else(|| {
+                meta.current_schema()
+                    .as_struct()
+                    .fields()
+                    .iter()
+                    .find(|f| f.name.eq_ignore_ascii_case(&parsed.column_name))
+            })
+            .ok_or_else(|| {
+                Status::not_found(format!(
+                    "Column '{}' not found in table '{tname}'",
+                    parsed.column_name
+                ))
+            })?;
+
+        let mut policy = TableClsPolicy::from_json_str(&loaded.cls_policy_json)
+            .map_err(|e| Status::internal(format!("Corrupt cls_policy_json: {e}")))?;
+
+        if let Some(pol_ident) = parsed.policy_ident {
+            let pol_parts = split_dotted_ident(&pol_ident);
+            let all_mps = self.backend.list_masking_policies(caller, &tb.arn, None).await?;
+            let found_mp = if pol_parts.len() == 1 {
+                let pname = &pol_parts[0];
+                // Prefer policy in the table's namespace, then bucket-wide policy.
+                all_mps
+                    .iter()
+                    .find(|p| p.name == *pname && p.ns_levels == ns_levels)
+                    .or_else(|| all_mps.iter().find(|p| p.name == *pname && p.ns_levels.is_empty()))
+            } else {
+                let (mp_tb, mp_ns, mp_name) = self
+                    .resolve_masking_policy_target(caller, &pol_parts, Some(&tb.arn))
+                    .await?;
+                if mp_tb.arn != tb.arn {
+                    return Err(Status::invalid_argument(
+                        "Masking policy must reside in the same Table Bucket as the target table",
+                    ));
+                }
+                all_mps
+                    .iter()
+                    .find(|p| p.name == mp_name && p.ns_levels == mp_ns)
+            };
+            let mp = found_mp.ok_or_else(|| {
+                Status::not_found(format!("Masking policy '{pol_ident}' does not exist"))
+            })?;
+
+            // Validate column Arrow data type matches masking policy signature.
+            let arrow_field = full_arrow
+                .field_with_name(&field.name)
+                .map_err(|e| Status::internal(e.to_string()))?;
+            if !types_compatible_for_mask(arrow_field.data_type(), &mp.param_type)
+                || !types_compatible_for_mask(arrow_field.data_type(), &mp.return_type)
+            {
+                return Err(Status::invalid_argument(format!(
+                    "Masking policy '{}' ({} -> {}) is incompatible with column '{}' type {:?}",
+                    mp.name,
+                    mp.param_type,
+                    mp.return_type,
+                    field.name,
+                    arrow_field.data_type()
+                )));
+            }
+
+            policy.set_column_mask(field.id, mp.ns_levels.clone(), mp.name.clone());
+        } else {
+            policy.unset_column_mask(field.id);
+        }
+
+        let req_keys = policy.required_masking_policy_keys();
+        self.backend
+            .put_table_cls(
+                caller,
+                &tb.arn,
+                &ns_levels,
+                &tname,
+                &policy.to_json_string(),
+                &req_keys,
+            )
+            .await
+    }
+
+    async fn execute_show_grants(
+        &self,
+        caller: &CallerInfo,
+        sql: &str,
+        catalog_hint: Option<&str>,
+    ) -> Result<(SchemaRef, Vec<RecordBatch>), Status> {
+        let tokens: Vec<&str> = sql.split_whitespace().collect();
+        // SHOW GRANTS ON [TABLE] <tbl>
+        let mut idx = 2;
+        if tokens.get(idx).map(|s| s.eq_ignore_ascii_case("ON")) == Some(true) {
+            idx += 1;
+        }
+        if tokens.get(idx).map(|s| s.eq_ignore_ascii_case("TABLE")) == Some(true) {
+            idx += 1;
+        }
+        let tbl_tok = tokens
+            .get(idx)
+            .ok_or_else(|| Status::invalid_argument("SHOW GRANTS ON [TABLE] missing table name"))?;
+        let parts = split_dotted_ident(tbl_tok);
+        let (tb, ns_levels, tname) = self
+            .resolve_table_target(caller, &parts, catalog_hint)
+            .await?;
+        let loaded = self
+            .backend
+            .load_table(caller, &tb.arn, &ns_levels, &tname)
+            .await?;
+        let meta: TableMetadata = serde_json::from_str(&loaded.metadata_json)
+            .map_err(|e| Status::internal(format!("Invalid TableMetadata: {e}")))?;
+        let policy = TableClsPolicy::from_json_str(&loaded.cls_policy_json)
+            .map_err(|e| Status::internal(e))?;
+        let caller_ctx = caller_to_cls_ctx(caller, &loaded.owner_account_id);
+        let show_all = caller_ctx.is_owner_or_admin();
+
+        let id_to_name: HashMap<i32, String> = meta
+            .current_schema()
+            .as_struct()
+            .fields()
+            .iter()
+            .map(|f| (f.id, f.name.clone()))
+            .collect();
+        let ns_str = ns_levels.join(".");
+
+        let mut cats = Vec::new();
+        let mut nss = Vec::new();
+        let mut tbls = Vec::new();
+        let mut princs = Vec::new();
+        let mut privs = Vec::new();
+        let mut cols = Vec::new();
+        let mut fids = Vec::new();
+
+        for g in &policy.grants {
+            if !show_all && !principal_matches(&g.principal, &caller_ctx) {
+                continue;
+            }
+            let ptype = match g.effect {
+                GrantEffect::Allow => "SELECT",
+                GrantEffect::Deny => "DENY",
+            };
+            if g.all_columns {
+                cats.push(tb.name.clone());
+                nss.push(ns_str.clone());
+                tbls.push(tname.clone());
+                princs.push(g.principal.clone());
+                privs.push(ptype.to_string());
+                cols.push("*".to_string());
+                fids.push(0i32);
+            } else {
+                for &fid in &g.field_ids {
+                    cats.push(tb.name.clone());
+                    nss.push(ns_str.clone());
+                    tbls.push(tname.clone());
+                    princs.push(g.principal.clone());
+                    privs.push(ptype.to_string());
+                    cols.push(
+                        id_to_name
+                            .get(&fid)
+                            .cloned()
+                            .unwrap_or_else(|| format!("<dropped:{fid}>")),
+                    );
+                    fids.push(fid);
+                }
+            }
+        }
+
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("table_catalog", DataType::Utf8, false),
+            Field::new("table_schema", DataType::Utf8, false),
+            Field::new("table_name", DataType::Utf8, false),
+            Field::new("principal", DataType::Utf8, false),
+            Field::new("privilege_type", DataType::Utf8, false),
+            Field::new("column_name", DataType::Utf8, false),
+            Field::new("field_id", DataType::Int32, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(StringArray::from(cats)) as ArrayRef,
+                Arc::new(StringArray::from(nss)) as ArrayRef,
+                Arc::new(StringArray::from(tbls)) as ArrayRef,
+                Arc::new(StringArray::from(princs)) as ArrayRef,
+                Arc::new(StringArray::from(privs)) as ArrayRef,
+                Arc::new(StringArray::from(cols)) as ArrayRef,
+                Arc::new(Int32Array::from(fids)) as ArrayRef,
+            ],
+        )
+        .map_err(|e| Status::internal(e.to_string()))?;
+        Ok((schema, vec![batch]))
+    }
+
+    async fn execute_show_masking_policies(
+        &self,
+        caller: &CallerInfo,
+        sql: &str,
+        catalog_hint: Option<&str>,
+    ) -> Result<(SchemaRef, Vec<RecordBatch>), Status> {
+        let tokens: Vec<&str> = sql.split_whitespace().collect();
+        let (tb, ns_opt) = if tokens.len() >= 5 && tokens[3].eq_ignore_ascii_case("IN") {
+            if tokens[4].eq_ignore_ascii_case("CATALOG") && tokens.len() >= 6 {
+                let tb = self
+                    .resolve_default_tb(caller, Some(&unquote_ident(tokens[5])))
+                    .await?;
+                (tb, None)
+            } else {
+                let parts = split_dotted_ident(tokens[4]);
+                let (tb, ns) = self
+                    .resolve_namespace_target(caller, &parts, catalog_hint)
+                    .await?;
+                (tb, Some(ns))
+            }
+        } else {
+            let tb = self.resolve_default_tb(caller, catalog_hint).await?;
+            (tb, None)
+        };
+
+        let policies = self
+            .backend
+            .list_masking_policies(caller, &tb.arn, ns_opt.as_deref())
+            .await?;
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("policy_catalog", DataType::Utf8, false),
+            Field::new("policy_schema", DataType::Utf8, false),
+            Field::new("policy_name", DataType::Utf8, false),
+            Field::new("param_name", DataType::Utf8, false),
+            Field::new("param_type", DataType::Utf8, false),
+            Field::new("return_type", DataType::Utf8, false),
+            Field::new("body", DataType::Utf8, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(StringArray::from(vec![tb.name.clone(); policies.len()])) as ArrayRef,
+                Arc::new(StringArray::from(
+                    policies.iter().map(|p| p.ns_levels.join(".")).collect::<Vec<_>>(),
+                )) as ArrayRef,
+                Arc::new(StringArray::from(
+                    policies.iter().map(|p| p.name.clone()).collect::<Vec<_>>(),
+                )) as ArrayRef,
+                Arc::new(StringArray::from(
+                    policies.iter().map(|p| p.param_name.clone()).collect::<Vec<_>>(),
+                )) as ArrayRef,
+                Arc::new(StringArray::from(
+                    policies.iter().map(|p| p.param_type.clone()).collect::<Vec<_>>(),
+                )) as ArrayRef,
+                Arc::new(StringArray::from(
+                    policies.iter().map(|p| p.return_type.clone()).collect::<Vec<_>>(),
+                )) as ArrayRef,
+                Arc::new(StringArray::from(
+                    policies.iter().map(|p| p.body_expr.clone()).collect::<Vec<_>>(),
+                )) as ArrayRef,
+            ],
+        )
+        .map_err(|e| Status::internal(e.to_string()))?;
+        Ok((schema, vec![batch]))
+    }
+
+    // ========================================================================
+    // ADBC User-Table SELECT Execution via DataFusion (CLS + Masking Enforced)
+    // ========================================================================
+
+    async fn execute_user_table_query(
+        &self,
+        caller: &CallerInfo,
+        raw_sql: &str,
+        stmt: &Statement,
+        catalog_hint: Option<&str>,
+    ) -> Result<(SchemaRef, Vec<RecordBatch>), Status> {
+        let mut refs = Vec::new();
+        collect_query_table_refs(stmt, &mut refs);
+        if refs.is_empty() {
+            return Err(Status::invalid_argument("Query references no tables"));
+        }
+
+        let ctx = SessionContext::new();
+        let mut catalogs: HashMap<String, Arc<MemoryCatalogProvider>> = HashMap::new();
+        let mut schemas: HashMap<(String, String), Arc<MemorySchemaProvider>> = HashMap::new();
+        let mut seen_tables: HashSet<Vec<String>> = HashSet::new();
+
+        for parts in &refs {
+            if classify_info_schema_ref(parts).is_some() {
+                return Err(Status::unimplemented(
+                    "Mixing INFORMATION_SCHEMA and user tables in a single SELECT is not supported",
+                ));
+            }
+            if !seen_tables.insert(parts.clone()) {
+                continue;
+            }
+
+            let (tb, ns_levels, tname) = self
+                .resolve_table_target(caller, parts, catalog_hint)
+                .await?;
+            let loaded = self
+                .backend
+                .load_table(caller, &tb.arn, &ns_levels, &tname)
+                .await?;
+            let meta: TableMetadata = serde_json::from_str(&loaded.metadata_json)
+                .map_err(|e| Status::internal(format!("Invalid TableMetadata: {e}")))?;
+            let cls_policy = TableClsPolicy::from_json_str(&loaded.cls_policy_json)
+                .map_err(|e| Status::internal(format!("Fail-closed CLS error: {e}")))?;
+            let caller_ctx = caller_to_cls_ctx(caller, &loaded.owner_account_id);
+            let eff = resolve_effective_cls(
+                &caller_ctx,
+                meta.current_schema(),
+                &cls_policy,
+                &loaded.masking_policies,
+            )?;
+
+            if eff.allowed_column_names.is_empty() {
+                return Err(Status::permission_denied(format!(
+                    "Principal '{}' has no permitted columns on table '{tname}'",
+                    caller.principal
+                )));
+            }
+
+            // Reject explicit projections OR WHERE/ORDER BY/GROUP BY/HAVING references
+            // to any denied column BEFORE executing DataFusion!
+            reject_denied_columns_in_query(stmt, &eff.denied_column_names, &caller.principal)?;
+
+            // Scan table data (Parquet + unflushed CSEG tail) with denied columns already
+            // pruned and column masks ALREADY applied (prevents WHERE inference side-channels).
+            let (masked_schema, batches) = self
+                .backend
+                .scan_table(caller, &tb.arn, &ns_levels, &tname)
+                .await?;
+
+            let partitions = if batches.is_empty() {
+                vec![vec![]]
+            } else {
+                vec![batches]
+            };
+            let mt = MemTable::try_new(masked_schema, partitions)
+                .map_err(|e| Status::internal(format!("DataFusion MemTable failed: {e}")))?;
+
+            // Register under exact catalog/schema/table names referenced in SQL.
+            let (cat_key, sch_key, tbl_key) = match parts.as_slice() {
+                [ns, tbl] => (
+                    "datafusion".to_string(),
+                    ns.to_ascii_lowercase(),
+                    tbl.to_ascii_lowercase(),
+                ),
+                [cat, ns, tbl] => (
+                    cat.to_ascii_lowercase(),
+                    ns.to_ascii_lowercase(),
+                    tbl.to_ascii_lowercase(),
+                ),
+                _ => (
+                    "datafusion".to_string(),
+                    ns_levels.join(".").to_ascii_lowercase(),
+                    tname.to_ascii_lowercase(),
+                ),
+            };
+
+            let sp = schemas
+                .entry((cat_key.clone(), sch_key.clone()))
+                .or_insert_with(|| Arc::new(MemorySchemaProvider::new()))
+                .clone();
+            let _ = sp.register_table(tbl_key, Arc::new(mt));
+
+            let cp = catalogs
+                .entry(cat_key.clone())
+                .or_insert_with(|| Arc::new(MemoryCatalogProvider::new()))
+                .clone();
+            let _ = cp.register_schema(&sch_key, sp);
+        }
+
+        for (cat_key, cp) in catalogs {
+            ctx.register_catalog(cat_key, cp);
+        }
+
+        let df = ctx
+            .sql(raw_sql)
+            .await
+            .map_err(|e| Status::invalid_argument(format!("SQL query error: {e}")))?;
+        let schema: SchemaRef = Arc::new(df.schema().as_arrow().clone());
+        let batches = df
+            .collect()
+            .await
+            .map_err(|e| Status::internal(format!("SQL execution error: {e}")))?;
+        Ok((schema, batches))
+    }
+
+    // ========================================================================
     // INFORMATION_SCHEMA Virtual Tables via DataFusion (zero data-file scans)
     // ========================================================================
 
@@ -1736,29 +2668,52 @@ impl<B: CatalogBackend> FlightSqlCatalogService<B> {
         let mut refs = Vec::new();
         collect_query_table_refs(stmt, &mut refs);
 
-        // Verify EVERY referenced table is an INFORMATION_SCHEMA virtual table.
-        // Reject user-table data scans cleanly with UNIMPLEMENTED.
         let mut need_detailed_meta = false;
+        let mut need_masking_policies = false;
         for parts in &refs {
             let Some(info_tbl) = classify_info_schema_ref(parts) else {
                 return Err(Status::unimplemented(format!(
-                    "Data queries on user table '{}' are not supported by the RGW Iceberg metadata catalog; query INFORMATION_SCHEMA metadata or read table data via S3 FileIO",
+                    "Unsupported INFORMATION_SCHEMA reference '{}'",
                     parts.join(".")
                 )));
             };
             if matches!(
                 info_tbl.as_str(),
-                "columns" | "snapshots" | "refs" | "history" | "table_properties"
+                "columns"
+                    | "column_privileges"
+                    | "policy_references"
+                    | "snapshots"
+                    | "refs"
+                    | "history"
+                    | "table_properties"
             ) {
                 need_detailed_meta = true;
+            }
+            if matches!(info_tbl.as_str(), "masking_policies" | "policy_references") {
+                need_masking_policies = true;
             }
         }
 
         // Gather live catalog snapshot for the authenticated caller.
-        let buckets = self.backend.list_table_buckets(caller).await?;
+        // If caller lacks account-wide ListTableBuckets (e.g. delegated Table Bucket policy),
+        // fall back cleanly to the explicit catalog_hint via GetTableBucket.
+        let buckets = match self.backend.list_table_buckets(caller).await {
+            Ok(b) => b,
+            Err(st) if st.code() == tonic::Code::PermissionDenied => {
+                if let Some(h) = catalog_hint {
+                    vec![self.backend.get_table_bucket(caller, h).await?]
+                } else {
+                    return Err(st);
+                }
+            }
+            Err(st) => return Err(st),
+        };
         let mut all_schemata = Vec::new();
         let mut all_tables = Vec::new();
         let mut all_columns = Vec::new();
+        let mut all_col_privs = Vec::new();
+        let mut all_masking_policies = Vec::new();
+        let mut all_policy_refs = Vec::new();
         let mut all_snapshots = Vec::new();
         let mut all_refs = Vec::new();
         let mut all_history = Vec::new();
@@ -1768,6 +2723,21 @@ impl<B: CatalogBackend> FlightSqlCatalogService<B> {
             if let Some(hint) = catalog_hint {
                 if tb.name != hint && tb.arn != hint && refs.iter().all(|r| r.len() <= 3) {
                     // Still allow explicit catalog qualification if requested
+                }
+            }
+            if need_masking_policies {
+                if let Ok(mps) = self.backend.list_masking_policies(caller, &tb.arn, None).await {
+                    for mp in mps {
+                        all_masking_policies.push((
+                            tb.name.clone(),
+                            mp.ns_levels.join("."),
+                            mp.name,
+                            mp.param_name,
+                            mp.param_type,
+                            mp.return_type,
+                            mp.body_expr,
+                        ));
+                    }
                 }
             }
             let nss = match self.backend.list_namespaces(caller, &tb.arn).await {
@@ -1802,17 +2772,113 @@ impl<B: CatalogBackend> FlightSqlCatalogService<B> {
                     {
                         if let Ok(meta) = serde_json::from_str::<TableMetadata>(&loaded.metadata_json)
                         {
-                            for (idx, f) in meta.current_schema().as_struct().fields().iter().enumerate() {
+                            let cls_policy = TableClsPolicy::from_json_str(&loaded.cls_policy_json)
+                                .unwrap_or_default();
+                            let caller_ctx = caller_to_cls_ctx(caller, &loaded.owner_account_id);
+                            let eff_opt = resolve_effective_cls(
+                                &caller_ctx,
+                                meta.current_schema(),
+                                &cls_policy,
+                                &loaded.masking_policies,
+                            )
+                            .ok();
+                            let id_to_name: HashMap<i32, String> = meta
+                                .current_schema()
+                                .as_struct()
+                                .fields()
+                                .iter()
+                                .map(|f| (f.id, f.name.clone()))
+                                .collect();
+
+                            let mut ord = 0i32;
+                            for f in meta.current_schema().as_struct().fields() {
+                                if let Some(ref eff) = eff_opt {
+                                    if !eff.allowed_field_ids.contains(&f.id) {
+                                        continue;
+                                    }
+                                }
+                                ord += 1;
+                                let mask_name = eff_opt
+                                    .as_ref()
+                                    .and_then(|e| e.masks_by_field_id.get(&f.id))
+                                    .map(|m| m.policy_name.clone())
+                                    .unwrap_or_default();
                                 all_columns.push((
                                     tb.name.clone(),
                                     ns_str.clone(),
                                     t.name.clone(),
                                     f.name.clone(),
-                                    (idx + 1) as i32,
+                                    ord,
                                     f.id,
                                     if f.required { "NO".to_string() } else { "YES".to_string() },
                                     f.field_type.to_string(),
                                     f.doc.clone().unwrap_or_default(),
+                                    mask_name,
+                                ));
+                            }
+
+                            // Populate COLUMN_PRIVILEGES (admins see all; non-admins see matching grants)
+                            let is_admin = caller_ctx.is_owner_or_admin();
+                            for g in &cls_policy.grants {
+                                if !is_admin && !principal_matches(&g.principal, &caller_ctx) {
+                                    continue;
+                                }
+                                let ptype = match g.effect {
+                                    GrantEffect::Allow => "SELECT",
+                                    GrantEffect::Deny => "DENY",
+                                };
+                                if g.all_columns {
+                                    all_col_privs.push((
+                                        g.principal.clone(),
+                                        tb.name.clone(),
+                                        ns_str.clone(),
+                                        t.name.clone(),
+                                        "*".to_string(),
+                                        0i32,
+                                        ptype.to_string(),
+                                    ));
+                                } else {
+                                    for &fid in &g.field_ids {
+                                        let cname = id_to_name
+                                            .get(&fid)
+                                            .cloned()
+                                            .unwrap_or_else(|| format!("<dropped:{fid}>"));
+                                        all_col_privs.push((
+                                            g.principal.clone(),
+                                            tb.name.clone(),
+                                            ns_str.clone(),
+                                            t.name.clone(),
+                                            cname,
+                                            fid,
+                                            ptype.to_string(),
+                                        ));
+                                    }
+                                }
+                            }
+
+                            // Populate POLICY_REFERENCES
+                            for (fid_str, binding) in &cls_policy.column_masks {
+                                let fid = fid_str.parse::<i32>().unwrap_or(0);
+                                if !is_admin {
+                                    if let Some(ref eff) = eff_opt {
+                                        if !eff.allowed_field_ids.contains(&fid) {
+                                            continue;
+                                        }
+                                    }
+                                }
+                                let cname = id_to_name
+                                    .get(&fid)
+                                    .cloned()
+                                    .unwrap_or_else(|| format!("<dropped:{fid}>"));
+                                all_policy_refs.push((
+                                    tb.name.clone(),
+                                    binding.namespace.join("."),
+                                    binding.policy_name.clone(),
+                                    tb.name.clone(),
+                                    ns_str.clone(),
+                                    t.name.clone(),
+                                    cname,
+                                    fid,
                                 ));
                             }
                             for (k, v) in meta.properties() {
@@ -2021,6 +3087,7 @@ impl<B: CatalogBackend> FlightSqlCatalogService<B> {
                     Field::new("is_nullable", DataType::Utf8, false),
                     Field::new("data_type", DataType::Utf8, false),
                     Field::new("comment", DataType::Utf8, false),
+                    Field::new("masking_policy", DataType::Utf8, false),
                 ]));
                 let batch = RecordBatch::try_new(
                     schema.clone(),
@@ -2052,12 +3119,174 @@ impl<B: CatalogBackend> FlightSqlCatalogService<B> {
                         Arc::new(StringArray::from(
                             rows.iter().map(|r| r.8.clone()).collect::<Vec<_>>(),
                         )) as ArrayRef,
+                        Arc::new(StringArray::from(
+                            rows.iter().map(|r| r.9.clone()).collect::<Vec<_>>(),
+                        )) as ArrayRef,
                     ],
                 )
                 .map_err(|e| Status::internal(e.to_string()))?;
                 let mt = MemTable::try_new(schema, vec![vec![batch]])
                     .map_err(|e| Status::internal(e.to_string()))?;
                 sp.register_table("columns".to_string(), Arc::new(mt))
+                    .map_err(|e| Status::internal(e.to_string()))?;
+            }
+
+            // column_privileges
+            {
+                let rows: Vec<_> = all_col_privs
+                    .iter()
+                    .filter(|r| {
+                        cat_filter.map(|cf| r.1 == cf).unwrap_or(true)
+                            && ns_filter.map(|nf| r.2 == nf).unwrap_or(true)
+                    })
+                    .collect();
+                let schema = Arc::new(ArrowSchema::new(vec![
+                    Field::new("grantee", DataType::Utf8, false),
+                    Field::new("table_catalog", DataType::Utf8, false),
+                    Field::new("table_schema", DataType::Utf8, false),
+                    Field::new("table_name", DataType::Utf8, false),
+                    Field::new("column_name", DataType::Utf8, false),
+                    Field::new("field_id", DataType::Int32, false),
+                    Field::new("privilege_type", DataType::Utf8, false),
+                ]));
+                let batch = RecordBatch::try_new(
+                    schema.clone(),
+                    vec![
+                        Arc::new(StringArray::from(
+                            rows.iter().map(|r| r.0.clone()).collect::<Vec<_>>(),
+                        )) as ArrayRef,
+                        Arc::new(StringArray::from(
+                            rows.iter().map(|r| r.1.clone()).collect::<Vec<_>>(),
+                        )) as ArrayRef,
+                        Arc::new(StringArray::from(
+                            rows.iter().map(|r| r.2.clone()).collect::<Vec<_>>(),
+                        )) as ArrayRef,
+                        Arc::new(StringArray::from(
+                            rows.iter().map(|r| r.3.clone()).collect::<Vec<_>>(),
+                        )) as ArrayRef,
+                        Arc::new(StringArray::from(
+                            rows.iter().map(|r| r.4.clone()).collect::<Vec<_>>(),
+                        )) as ArrayRef,
+                        Arc::new(Int32Array::from(
+                            rows.iter().map(|r| r.5).collect::<Vec<_>>(),
+                        )) as ArrayRef,
+                        Arc::new(StringArray::from(
+                            rows.iter().map(|r| r.6.clone()).collect::<Vec<_>>(),
+                        )) as ArrayRef,
+                    ],
+                )
+                .map_err(|e| Status::internal(e.to_string()))?;
+                let mt = MemTable::try_new(schema, vec![vec![batch]])
+                    .map_err(|e| Status::internal(e.to_string()))?;
+                sp.register_table("column_privileges".to_string(), Arc::new(mt))
+                    .map_err(|e| Status::internal(e.to_string()))?;
+            }
+
+            // masking_policies
+            {
+                let rows: Vec<_> = all_masking_policies
+                    .iter()
+                    .filter(|r| {
+                        cat_filter.map(|cf| r.0 == cf).unwrap_or(true)
+                            && ns_filter
+                                .map(|nf| r.1.is_empty() || r.1 == nf)
+                                .unwrap_or(true)
+                    })
+                    .collect();
+                let schema = Arc::new(ArrowSchema::new(vec![
+                    Field::new("policy_catalog", DataType::Utf8, false),
+                    Field::new("policy_schema", DataType::Utf8, false),
+                    Field::new("policy_name", DataType::Utf8, false),
+                    Field::new("param_name", DataType::Utf8, false),
+                    Field::new("param_type", DataType::Utf8, false),
+                    Field::new("return_type", DataType::Utf8, false),
+                    Field::new("body", DataType::Utf8, false),
+                ]));
+                let batch = RecordBatch::try_new(
+                    schema.clone(),
+                    vec![
+                        Arc::new(StringArray::from(
+                            rows.iter().map(|r| r.0.clone()).collect::<Vec<_>>(),
+                        )) as ArrayRef,
+                        Arc::new(StringArray::from(
+                            rows.iter().map(|r| r.1.clone()).collect::<Vec<_>>(),
+                        )) as ArrayRef,
+                        Arc::new(StringArray::from(
+                            rows.iter().map(|r| r.2.clone()).collect::<Vec<_>>(),
+                        )) as ArrayRef,
+                        Arc::new(StringArray::from(
+                            rows.iter().map(|r| r.3.clone()).collect::<Vec<_>>(),
+                        )) as ArrayRef,
+                        Arc::new(StringArray::from(
+                            rows.iter().map(|r| r.4.clone()).collect::<Vec<_>>(),
+                        )) as ArrayRef,
+                        Arc::new(StringArray::from(
+                            rows.iter().map(|r| r.5.clone()).collect::<Vec<_>>(),
+                        )) as ArrayRef,
+                        Arc::new(StringArray::from(
+                            rows.iter().map(|r| r.6.clone()).collect::<Vec<_>>(),
+                        )) as ArrayRef,
+                    ],
+                )
+                .map_err(|e| Status::internal(e.to_string()))?;
+                let mt = MemTable::try_new(schema, vec![vec![batch]])
+                    .map_err(|e| Status::internal(e.to_string()))?;
+                sp.register_table("masking_policies".to_string(), Arc::new(mt))
+                    .map_err(|e| Status::internal(e.to_string()))?;
+            }
+
+            // policy_references
+            {
+                let rows: Vec<_> = all_policy_refs
+                    .iter()
+                    .filter(|r| {
+                        cat_filter.map(|cf| r.3 == cf).unwrap_or(true)
+                            && ns_filter.map(|nf| r.4 == nf).unwrap_or(true)
+                    })
+                    .collect();
+                let schema = Arc::new(ArrowSchema::new(vec![
+                    Field::new("policy_catalog", DataType::Utf8, false),
+                    Field::new("policy_schema", DataType::Utf8, false),
+                    Field::new("policy_name", DataType::Utf8, false),
+                    Field::new("table_catalog", DataType::Utf8, false),
+                    Field::new("table_schema", DataType::Utf8, false),
+                    Field::new("table_name", DataType::Utf8, false),
+                    Field::new("column_name", DataType::Utf8, false),
+                    Field::new("field_id", DataType::Int32, false),
+                ]));
+                let batch = RecordBatch::try_new(
+                    schema.clone(),
+                    vec![
+                        Arc::new(StringArray::from(
+                            rows.iter().map(|r| r.0.clone()).collect::<Vec<_>>(),
+                        )) as ArrayRef,
+                        Arc::new(StringArray::from(
+                            rows.iter().map(|r| r.1.clone()).collect::<Vec<_>>(),
+                        )) as ArrayRef,
+                        Arc::new(StringArray::from(
+                            rows.iter().map(|r| r.2.clone()).collect::<Vec<_>>(),
+                        )) as ArrayRef,
+                        Arc::new(StringArray::from(
+                            rows.iter().map(|r| r.3.clone()).collect::<Vec<_>>(),
+                        )) as ArrayRef,
+                        Arc::new(StringArray::from(
+                            rows.iter().map(|r| r.4.clone()).collect::<Vec<_>>(),
+                        )) as ArrayRef,
+                        Arc::new(StringArray::from(
+                            rows.iter().map(|r| r.5.clone()).collect::<Vec<_>>(),
+                        )) as ArrayRef,
+                        Arc::new(StringArray::from(
+                            rows.iter().map(|r| r.6.clone()).collect::<Vec<_>>(),
+                        )) as ArrayRef,
+                        Arc::new(Int32Array::from(
+                            rows.iter().map(|r| r.7).collect::<Vec<_>>(),
+                        )) as ArrayRef,
+                    ],
+                )
+                .map_err(|e| Status::internal(e.to_string()))?;
+                let mt = MemTable::try_new(schema, vec![vec![batch]])
+                    .map_err(|e| Status::internal(e.to_string()))?;
+                sp.register_table("policy_references".to_string(), Arc::new(mt))
                     .map_err(|e| Status::internal(e.to_string()))?;
             }
 
@@ -3015,12 +4244,15 @@ impl RgwIcebergFlightServer {
             .build()
             .map_err(|e| format!("Failed to create Tokio runtime: {e}"))?;
 
-        let backend = Arc::new(FfiCatalogBackend { cbs: callbacks });
+        let backend = Arc::new(FfiCatalogBackend {
+            cbs: callbacks,
+            stream_cfg: stream_cfg.clone(),
+        });
         let sql_service = FlightSqlCatalogService::new(backend.clone());
         let txns_ref = sql_service.txns.clone();
         let unified = UnifiedFlightService {
             sql: sql_service,
-            stream: crate::stream::StreamFlightHandler::new(backend, stream_cfg),
+            stream: StreamFlightHandler::new(backend, stream_cfg),
         };
         let idle_timeout = Duration::from_secs(txn_idle_timeout_secs.max(10));
 
@@ -3147,47 +4379,496 @@ fn object_name_parts(name: &ObjectName) -> Vec<String> {
         .collect()
 }
 
-fn collect_query_table_refs(stmt: &Statement, out: &mut Vec<Vec<String>>) {
-    if let Statement::Query(q) = stmt {
-        collect_set_expr_refs(&q.body, out);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClsVerb {
+    Grant,
+    Deny,
+    Revoke(Option<GrantEffect>),
+}
+
+#[derive(Debug, Clone)]
+struct ParsedGrantDenyRevoke {
+    verb: ClsVerb,
+    all_columns: bool,
+    columns: Vec<String>,
+    table_ident: String,
+    principal: String,
+}
+
+/// Find keyword (whole word, case-insensitive, outside quotes/parens) in `s`, returning byte start/end.
+fn find_keyword_outside_quotes(s: &str, kw: &str) -> Option<(usize, usize)> {
+    let bytes = s.as_bytes();
+    let klen = kw.len();
+    let mut in_sq = false;
+    let mut in_dq = false;
+    let mut paren_depth: usize = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_sq {
+            if b == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_sq = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_dq {
+            if b == b'"' {
+                in_dq = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' => {
+                in_sq = true;
+                i += 1;
+                continue;
+            }
+            b'"' => {
+                in_dq = true;
+                i += 1;
+                continue;
+            }
+            b'(' => {
+                paren_depth += 1;
+                i += 1;
+                continue;
+            }
+            b')' => {
+                paren_depth = paren_depth.saturating_sub(1);
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+        if paren_depth == 0 && i + klen <= bytes.len() {
+            let prev_ok = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            let next_ok = i + klen == bytes.len()
+                || !(bytes[i + klen].is_ascii_alphanumeric() || bytes[i + klen] == b'_');
+            if prev_ok && next_ok && s[i..i + klen].eq_ignore_ascii_case(kw) {
+                return Some((i, i + klen));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_grant_deny_revoke_sql(sql: &str) -> Result<ParsedGrantDenyRevoke, Status> {
+    let trimmed = sql.trim().trim_end_matches(';').trim();
+    let (on_start, on_end) = find_keyword_outside_quotes(trimmed, "ON").ok_or_else(|| {
+        Status::invalid_argument("GRANT/DENY/REVOKE statement missing ON <table> clause")
+    })?;
+    let lhs = trimmed[..on_start].trim();
+    let rhs = trimmed[on_end..].trim();
+
+    let lhs_words: Vec<&str> = lhs.split_whitespace().collect();
+    if lhs_words.is_empty() {
+        return Err(Status::invalid_argument("Empty GRANT/DENY/REVOKE clause"));
+    }
+    let kw0 = lhs_words[0].to_ascii_uppercase();
+    let (verb, after_verb) = match kw0.as_str() {
+        "GRANT" => {
+            let rest = lhs[lhs_words[0].len()..].trim();
+            if !rest.to_ascii_uppercase().starts_with("SELECT") {
+                return Err(Status::invalid_argument(
+                    "Only GRANT SELECT [(columns)] ON <table> TO <principal> is supported",
+                ));
+            }
+            (ClsVerb::Grant, rest["SELECT".len()..].trim())
+        }
+        "DENY" => {
+            let rest = lhs[lhs_words[0].len()..].trim();
+            if !rest.to_ascii_uppercase().starts_with("SELECT") {
+                return Err(Status::invalid_argument(
+                    "Only DENY SELECT [(columns)] ON <table> TO <principal> is supported",
+                ));
+            }
+            (ClsVerb::Deny, rest["SELECT".len()..].trim())
+        }
+        "REVOKE" => {
+            let rest = lhs[lhs_words[0].len()..].trim();
+            let up = rest.to_ascii_uppercase();
+            if up.starts_with("SELECT") {
+                (ClsVerb::Revoke(Some(GrantEffect::Allow)), rest["SELECT".len()..].trim())
+            } else if up.starts_with("DENY") {
+                let mut r = rest["DENY".len()..].trim();
+                if r.to_ascii_uppercase().starts_with("SELECT") {
+                    r = r["SELECT".len()..].trim();
+                }
+                (ClsVerb::Revoke(Some(GrantEffect::Deny)), r)
+            } else if up.starts_with("ALL") {
+                let mut r = rest["ALL".len()..].trim();
+                if r.to_ascii_uppercase().starts_with("PRIVILEGES") {
+                    r = r["PRIVILEGES".len()..].trim();
+                }
+                (ClsVerb::Revoke(None), r)
+            } else {
+                return Err(Status::invalid_argument(
+                    "REVOKE requires SELECT, DENY, or ALL [PRIVILEGES]",
+                ));
+            }
+        }
+        _ => return Err(Status::invalid_argument("Expected GRANT, DENY, or REVOKE")),
+    };
+
+    // Parse optional `(col1, col2, ...)` column list.
+    let (all_columns, columns) = if after_verb.is_empty() {
+        (true, Vec::new())
+    } else if after_verb.starts_with('(') && after_verb.ends_with(')') {
+        let inner = &after_verb[1..after_verb.len() - 1];
+        let cols: Vec<String> = inner
+            .split(',')
+            .map(unquote_ident)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if cols.is_empty() {
+            return Err(Status::invalid_argument("Column list in GRANT/DENY/REVOKE cannot be empty"));
+        }
+        (false, cols)
+    } else {
+        return Err(Status::invalid_argument(format!(
+            "Unexpected clause '{after_verb}' before ON; expected optional (col1, col2, ...)"
+        )));
+    };
+
+    // Parse `[TABLE] <tbl> (TO|FROM) <principal>`
+    let target_kw = match verb {
+        ClsVerb::Grant | ClsVerb::Deny => "TO",
+        ClsVerb::Revoke(_) => "FROM",
+    };
+    let (p_start, p_end) = find_keyword_outside_quotes(rhs, target_kw).ok_or_else(|| {
+        Status::invalid_argument(format!("Missing '{target_kw} <principal>' clause"))
+    })?;
+    let mut tbl_part = rhs[..p_start].trim();
+    if tbl_part.len() >= 5 && tbl_part[..5].eq_ignore_ascii_case("TABLE") {
+        let after_tbl = &tbl_part[5..];
+        if after_tbl.starts_with(char::is_whitespace) {
+            tbl_part = after_tbl.trim();
+        }
+    }
+    if tbl_part.is_empty() {
+        return Err(Status::invalid_argument("Missing table identifier after ON"));
+    }
+    let mut principal_part = rhs[p_end..].trim();
+    // Optional `USER` / `ROLE` keyword before principal
+    for prefix_kw in ["USER", "ROLE"] {
+        if principal_part.len() > prefix_kw.len()
+            && principal_part[..prefix_kw.len()].eq_ignore_ascii_case(prefix_kw)
+            && principal_part[prefix_kw.len()..].starts_with(char::is_whitespace)
+        {
+            principal_part = principal_part[prefix_kw.len()..].trim();
+            break;
+        }
+    }
+    let principal = unquote_sql_str(principal_part);
+    if principal.is_empty() {
+        return Err(Status::invalid_argument("Missing principal in GRANT/DENY/REVOKE"));
+    }
+
+    Ok(ParsedGrantDenyRevoke {
+        verb,
+        all_columns,
+        columns,
+        table_ident: tbl_part.to_string(),
+        principal,
+    })
+}
+
+#[derive(Debug, Clone)]
+struct ParsedCreateMaskingPolicy {
+    or_replace: bool,
+    if_not_exists: bool,
+    policy_ident: String,
+    param_name: String,
+    param_type: String,
+    return_type: String,
+    body_expr: String,
+}
+
+fn parse_create_masking_policy_sql(sql: &str) -> Result<ParsedCreateMaskingPolicy, Status> {
+    let trimmed = sql.trim().trim_end_matches(';').trim();
+    // Locate `AS (` outside quotes.
+    let (as_start, as_end) = find_keyword_outside_quotes(trimmed, "AS").ok_or_else(|| {
+        Status::invalid_argument(
+            "CREATE MASKING POLICY syntax: CREATE [OR REPLACE] MASKING POLICY [IF NOT EXISTS] <name> AS (<param> <type>) RETURNS <ret_type> -> <expr>",
+        )
+    })?;
+    let header = trimmed[..as_start].trim();
+    let rest = trimmed[as_end..].trim();
+
+    let htoks: Vec<&str> = header.split_whitespace().collect();
+    let mut idx = 0;
+    if htoks.get(idx).map(|s| s.eq_ignore_ascii_case("CREATE")) != Some(true) {
+        return Err(Status::invalid_argument("Expected CREATE"));
+    }
+    idx += 1;
+    let mut or_replace = false;
+    if htoks.get(idx).map(|s| s.eq_ignore_ascii_case("OR")) == Some(true)
+        && htoks.get(idx + 1).map(|s| s.eq_ignore_ascii_case("REPLACE")) == Some(true)
+    {
+        or_replace = true;
+        idx += 2;
+    }
+    if htoks.get(idx).map(|s| s.eq_ignore_ascii_case("MASKING")) != Some(true)
+        || htoks.get(idx + 1).map(|s| s.eq_ignore_ascii_case("POLICY")) != Some(true)
+    {
+        return Err(Status::invalid_argument("Expected MASKING POLICY"));
+    }
+    idx += 2;
+    let mut if_not_exists = false;
+    if htoks.get(idx).map(|s| s.eq_ignore_ascii_case("IF")) == Some(true)
+        && htoks.get(idx + 1).map(|s| s.eq_ignore_ascii_case("NOT")) == Some(true)
+        && htoks.get(idx + 2).map(|s| s.eq_ignore_ascii_case("EXISTS")) == Some(true)
+    {
+        if_not_exists = true;
+        idx += 3;
+    }
+    let policy_ident = htoks
+        .get(idx)
+        .ok_or_else(|| Status::invalid_argument("Missing masking policy name"))?
+        .to_string();
+
+    // Parse `(<param_name> <param_type>)`
+    if !rest.starts_with('(') {
+        return Err(Status::invalid_argument("Expected (<param_name> <param_type>) after AS"));
+    }
+    let close_paren = rest
+        .find(')')
+        .ok_or_else(|| Status::invalid_argument("Unclosed parameter list '(' in MASKING POLICY"))?;
+    let param_inner = rest[1..close_paren].trim();
+    let mut param_parts = param_inner.splitn(2, char::is_whitespace);
+    let param_name = unquote_ident(
+        param_parts
+            .next()
+            .ok_or_else(|| Status::invalid_argument("Missing parameter name"))?,
+    );
+    let param_type = param_parts
+        .next()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| Status::invalid_argument("Missing parameter type"))?;
+
+    let after_param = rest[close_paren + 1..].trim();
+    let (ret_start, ret_end) =
+        find_keyword_outside_quotes(after_param, "RETURNS").ok_or_else(|| {
+            Status::invalid_argument("Missing RETURNS <type> clause in CREATE MASKING POLICY")
+        })?;
+    if ret_start != 0 {
+        return Err(Status::invalid_argument(
+            "Expected RETURNS immediately after parameter list",
+        ));
+    }
+    let after_ret = after_param[ret_end..].trim();
+
+    // Split `<return_type>` and `<body_expr>` on `->` or `BODY`.
+    let (return_type, body_expr) = if let Some(arrow_pos) = after_ret.find("->") {
+        (
+            after_ret[..arrow_pos].trim().to_string(),
+            after_ret[arrow_pos + 2..].trim().to_string(),
+        )
+    } else if let Some((b_start, b_end)) = find_keyword_outside_quotes(after_ret, "BODY") {
+        (
+            after_ret[..b_start].trim().to_string(),
+            after_ret[b_end..].trim().to_string(),
+        )
+    } else {
+        return Err(Status::invalid_argument(
+            "Missing '->' or 'BODY' before masking policy expression",
+        ));
+    };
+
+    if return_type.is_empty() || body_expr.is_empty() {
+        return Err(Status::invalid_argument(
+            "Masking policy return type and body expression must not be empty",
+        ));
+    }
+
+    Ok(ParsedCreateMaskingPolicy {
+        or_replace,
+        if_not_exists,
+        policy_ident,
+        param_name,
+        param_type,
+        return_type,
+        body_expr,
+    })
+}
+
+fn parse_alter_masking_policy_sql(sql: &str) -> Result<(String, String), Status> {
+    let trimmed = sql.trim().trim_end_matches(';').trim();
+    let (set_start, set_end) = find_keyword_outside_quotes(trimmed, "SET").ok_or_else(|| {
+        Status::invalid_argument("ALTER MASKING POLICY syntax: ALTER MASKING POLICY <name> SET BODY -> <expr>")
+    })?;
+    let header = trimmed[..set_start].trim();
+    let htoks: Vec<&str> = header.split_whitespace().collect();
+    if htoks.len() < 4 {
+        return Err(Status::invalid_argument("ALTER MASKING POLICY missing policy name"));
+    }
+    let policy_ident = htoks[3].to_string();
+
+    let mut rhs = trimmed[set_end..].trim();
+    if rhs.len() >= 4 && rhs[..4].eq_ignore_ascii_case("BODY") {
+        rhs = rhs[4..].trim();
+    } else {
+        return Err(Status::invalid_argument("Expected SET BODY -> <expr>"));
+    }
+    if let Some(rest) = rhs.strip_prefix("->") {
+        rhs = rest.trim();
+    } else if let Some(rest) = rhs.strip_prefix('=') {
+        rhs = rest.trim();
+    }
+    if rhs.is_empty() {
+        return Err(Status::invalid_argument("Masking policy body expression cannot be empty"));
+    }
+    Ok((policy_ident, rhs.to_string()))
+}
+
+#[derive(Debug, Clone)]
+struct ParsedAlterColumnMask {
+    table_ident: String,
+    column_name: String,
+    policy_ident: Option<String>, // Some => SET, None => UNSET
+}
+
+fn parse_alter_column_mask_sql(sql: &str) -> Result<ParsedAlterColumnMask, Status> {
+    let trimmed = sql.trim().trim_end_matches(';').trim();
+    let toks: Vec<&str> = trimmed.split_whitespace().collect();
+    // ALTER TABLE <tbl> (ALTER|MODIFY) [COLUMN] <col> (SET MASKING POLICY <pol> | UNSET MASKING POLICY)
+    if toks.len() < 7
+        || !toks[0].eq_ignore_ascii_case("ALTER")
+        || !toks[1].eq_ignore_ascii_case("TABLE")
+    {
+        return Err(Status::invalid_argument(
+            "Invalid ALTER TABLE ... MASKING POLICY syntax",
+        ));
+    }
+    let table_ident = toks[2].to_string();
+    let mut idx = 3;
+    if !(toks[idx].eq_ignore_ascii_case("ALTER") || toks[idx].eq_ignore_ascii_case("MODIFY")) {
+        return Err(Status::invalid_argument("Expected ALTER COLUMN or MODIFY COLUMN"));
+    }
+    idx += 1;
+    if toks.get(idx).map(|s| s.eq_ignore_ascii_case("COLUMN")) == Some(true) {
+        idx += 1;
+    }
+    let column_name = unquote_ident(
+        toks.get(idx)
+            .ok_or_else(|| Status::invalid_argument("Missing column name"))?,
+    );
+    idx += 1;
+
+    let action = toks
+        .get(idx)
+        .ok_or_else(|| Status::invalid_argument("Expected SET or UNSET MASKING POLICY"))?;
+    if action.eq_ignore_ascii_case("SET") {
+        if toks.get(idx + 1).map(|s| s.eq_ignore_ascii_case("MASKING")) != Some(true)
+            || toks.get(idx + 2).map(|s| s.eq_ignore_ascii_case("POLICY")) != Some(true)
+        {
+            return Err(Status::invalid_argument("Expected SET MASKING POLICY <policy_name>"));
+        }
+        let pol = toks
+            .get(idx + 3)
+            .ok_or_else(|| Status::invalid_argument("Missing masking policy name"))?;
+        Ok(ParsedAlterColumnMask {
+            table_ident,
+            column_name,
+            policy_ident: Some(pol.to_string()),
+        })
+    } else if action.eq_ignore_ascii_case("UNSET") {
+        if toks.get(idx + 1).map(|s| s.eq_ignore_ascii_case("MASKING")) != Some(true)
+            || toks.get(idx + 2).map(|s| s.eq_ignore_ascii_case("POLICY")) != Some(true)
+        {
+            return Err(Status::invalid_argument("Expected UNSET MASKING POLICY"));
+        }
+        Ok(ParsedAlterColumnMask {
+            table_ident,
+            column_name,
+            policy_ident: None,
+        })
+    } else {
+        Err(Status::invalid_argument("Expected SET or UNSET MASKING POLICY"))
     }
 }
 
-fn collect_set_expr_refs(expr: &SetExpr, out: &mut Vec<Vec<String>>) {
+fn collect_query_table_refs(stmt: &Statement, out: &mut Vec<Vec<String>>) {
+    if let Statement::Query(q) = stmt {
+        let mut cte_names: HashSet<String> = HashSet::new();
+        if let Some(with) = &q.with {
+            for cte in &with.cte_tables {
+                collect_set_expr_refs(&cte.query.body, out, &cte_names);
+                cte_names.insert(cte.alias.name.value.to_ascii_lowercase());
+            }
+        }
+        collect_set_expr_refs(&q.body, out, &cte_names);
+    }
+}
+
+fn collect_set_expr_refs(
+    expr: &SetExpr,
+    out: &mut Vec<Vec<String>>,
+    cte_names: &HashSet<String>,
+) {
     match expr {
         SetExpr::Select(sel) => {
             for twj in &sel.from {
-                collect_table_with_joins(twj, out);
+                collect_table_with_joins(twj, out, cte_names);
             }
         }
-        SetExpr::Query(q) => collect_set_expr_refs(&q.body, out),
+        SetExpr::Query(q) => {
+            let mut inner_ctes = cte_names.clone();
+            if let Some(with) = &q.with {
+                for cte in &with.cte_tables {
+                    collect_set_expr_refs(&cte.query.body, out, &inner_ctes);
+                    inner_ctes.insert(cte.alias.name.value.to_ascii_lowercase());
+                }
+            }
+            collect_set_expr_refs(&q.body, out, &inner_ctes);
+        }
         SetExpr::SetOperation { left, right, .. } => {
-            collect_set_expr_refs(left, out);
-            collect_set_expr_refs(right, out);
+            collect_set_expr_refs(left, out, cte_names);
+            collect_set_expr_refs(right, out, cte_names);
         }
         _ => {}
     }
 }
 
-fn collect_table_with_joins(twj: &TableWithJoins, out: &mut Vec<Vec<String>>) {
-    collect_table_factor(&twj.relation, out);
+fn collect_table_with_joins(
+    twj: &TableWithJoins,
+    out: &mut Vec<Vec<String>>,
+    cte_names: &HashSet<String>,
+) {
+    collect_table_factor(&twj.relation, out, cte_names);
     for j in &twj.joins {
-        collect_table_factor(&j.relation, out);
+        collect_table_factor(&j.relation, out, cte_names);
     }
 }
 
-fn collect_table_factor(tf: &TableFactor, out: &mut Vec<Vec<String>>) {
+fn collect_table_factor(
+    tf: &TableFactor,
+    out: &mut Vec<Vec<String>>,
+    cte_names: &HashSet<String>,
+) {
     match tf {
         TableFactor::Table { name, .. } => {
-            out.push(object_name_parts(name));
+            let parts = object_name_parts(name);
+            if parts.len() == 1 && cte_names.contains(&parts[0].to_ascii_lowercase()) {
+                return;
+            }
+            out.push(parts);
         }
         TableFactor::Derived { subquery, .. } => {
-            collect_set_expr_refs(&subquery.body, out);
+            collect_set_expr_refs(&subquery.body, out, cte_names);
         }
         TableFactor::NestedJoin {
             table_with_joins, ..
         } => {
-            collect_table_with_joins(table_with_joins, out);
+            collect_table_with_joins(table_with_joins, out, cte_names);
         }
         _ => {}
     }
@@ -3203,6 +4884,9 @@ fn classify_info_schema_ref(parts: &[String]) -> Option<String> {
         "tables",
         "views",
         "columns",
+        "column_privileges",
+        "masking_policies",
+        "policy_references",
         "snapshots",
         "refs",
         "history",
@@ -3310,6 +4994,8 @@ mod tests {
         buckets: Vec<TbEntry>,
         namespaces: HashMap<String, Vec<NsEntry>>,
         tables: HashMap<(String, Vec<String>, String), LoadedTable>,
+        masking_policies: HashMap<String, Vec<MaskingPolicyDef>>,
+        table_data: HashMap<(String, Vec<String>, String), Vec<RecordBatch>>,
     }
 
     struct MockBackend {
@@ -3330,6 +5016,17 @@ mod tests {
                 state: Mutex::new(st),
             }
         }
+
+        fn insert_mock_rows(&self, ns: &[&str], table: &str, batch: RecordBatch) {
+            let mut st = self.state.lock().unwrap();
+            let arn = st.buckets[0].arn.clone();
+            let key = (
+                arn,
+                ns.iter().map(|s| s.to_string()).collect(),
+                table.to_string(),
+            );
+            st.table_data.entry(key).or_default().push(batch);
+        }
     }
 
     #[async_trait::async_trait]
@@ -3339,11 +5036,39 @@ mod tests {
                 || hdrs.authorization.starts_with("AWS4-HMAC-SHA256")
             {
                 Ok(CallerInfo {
-                    raw_json: r#"{"account_id":"123456789012","principal":"root","tenant":""}"#
+                    raw_json: r#"{"account_id":"123456789012","principal":"arn:aws:iam::123456789012:root","tenant":"","user_id":"root","is_root":true,"is_admin":true,"has_account":true}"#
                         .to_string(),
                     account_id: "123456789012".to_string(),
-                    principal: "root".to_string(),
+                    principal: "arn:aws:iam::123456789012:root".to_string(),
                     tenant: String::new(),
+                    user_id: "root".to_string(),
+                    is_root: true,
+                    is_admin: true,
+                    has_account: true,
+                })
+            } else if hdrs.authorization == "Bearer analyst-token" {
+                Ok(CallerInfo {
+                    raw_json: r#"{"account_id":"123456789012","principal":"arn:aws:iam::123456789012:user/analyst","tenant":"","user_id":"analyst","is_root":false,"is_admin":false,"has_account":true}"#
+                        .to_string(),
+                    account_id: "123456789012".to_string(),
+                    principal: "arn:aws:iam::123456789012:user/analyst".to_string(),
+                    tenant: String::new(),
+                    user_id: "analyst".to_string(),
+                    is_root: false,
+                    is_admin: false,
+                    has_account: true,
+                })
+            } else if hdrs.authorization == "Bearer stranger-token" {
+                Ok(CallerInfo {
+                    raw_json: r#"{"account_id":"123456789012","principal":"arn:aws:iam::123456789012:user/stranger","tenant":"","user_id":"stranger","is_root":false,"is_admin":false,"has_account":true}"#
+                        .to_string(),
+                    account_id: "123456789012".to_string(),
+                    principal: "arn:aws:iam::123456789012:user/stranger".to_string(),
+                    tenant: String::new(),
+                    user_id: "stranger".to_string(),
+                    is_root: false,
+                    is_admin: false,
+                    has_account: true,
                 })
             } else {
                 Err(Status::unauthenticated("missing or invalid credentials"))
@@ -3356,6 +5081,15 @@ mod tests {
 
         async fn list_table_buckets(&self, _caller: &CallerInfo) -> Result<Vec<TbEntry>, Status> {
             Ok(self.state.lock().unwrap().buckets.clone())
+        }
+
+        async fn get_table_bucket(&self, _caller: &CallerInfo, tb_ref: &str) -> Result<TbEntry, Status> {
+            let st = self.state.lock().unwrap();
+            st.buckets
+                .iter()
+                .find(|b| b.name == tb_ref || b.arn == tb_ref)
+                .cloned()
+                .ok_or_else(|| Status::not_found(format!("table bucket '{tb_ref}' not found")))
         }
 
         async fn list_namespaces(
@@ -3449,10 +5183,17 @@ mod tests {
             name: &str,
         ) -> Result<LoadedTable, Status> {
             let st = self.state.lock().unwrap();
-            st.tables
+            let mut lt = st
+                .tables
                 .get(&(tb_ref.to_string(), ns_levels.to_vec(), name.to_string()))
                 .cloned()
-                .ok_or_else(|| Status::not_found("table not found"))
+                .ok_or_else(|| Status::not_found("table not found"))?;
+            lt.masking_policies = st
+                .masking_policies
+                .get(tb_ref)
+                .cloned()
+                .unwrap_or_default();
+            Ok(lt)
         }
 
         async fn create_table(
@@ -3481,6 +5222,9 @@ mod tests {
                     metadata_json: meta.metadata_json,
                     table_arn: format!("{tb_ref}/table/{uuid}"),
                     warehouse_location: loc,
+                    owner_account_id: "123456789012".to_string(),
+                    cls_policy_json: String::new(),
+                    masking_policies: Vec::new(),
                 },
             );
             Ok(())
@@ -3519,6 +5263,9 @@ mod tests {
                     metadata_json: out.metadata_json,
                     table_arn: cur.table_arn,
                     warehouse_location: cur.warehouse_location,
+                    owner_account_id: cur.owner_account_id,
+                    cls_policy_json: cur.cls_policy_json,
+                    masking_policies: Vec::new(),
                 },
             );
             Ok(())
@@ -3582,6 +5329,207 @@ mod tests {
                 .ok_or_else(|| Status::not_found("source not found"))?;
             st.tables.insert(dkey, tbl);
             Ok(())
+        }
+
+        async fn put_table_cls(
+            &self,
+            caller: &CallerInfo,
+            tb_ref: &str,
+            ns_levels: &[String],
+            name: &str,
+            cls_policy_json: &str,
+            required_masking_policy_keys: &[String],
+        ) -> Result<(), Status> {
+            if !caller.is_admin && !caller.is_root {
+                return Err(Status::permission_denied("Not authorized to perform s3tables:PutTablePolicy"));
+            }
+            let mut st = self.state.lock().unwrap();
+            let mps = st.masking_policies.get(tb_ref).cloned().unwrap_or_default();
+            for req_k in required_masking_policy_keys {
+                let exists = mps
+                    .iter()
+                    .any(|p| crate::cls::masking_policy_percolator_key(&p.ns_levels, &p.name) == *req_k);
+                if !exists {
+                    return Err(Status::not_found(format!("Masking policy '{req_k}' does not exist")));
+                }
+            }
+            let key = (tb_ref.to_string(), ns_levels.to_vec(), name.to_string());
+            let tbl = st
+                .tables
+                .get_mut(&key)
+                .ok_or_else(|| Status::not_found("table not found"))?;
+            tbl.cls_policy_json = cls_policy_json.to_string();
+            Ok(())
+        }
+
+        async fn create_masking_policy(
+            &self,
+            caller: &CallerInfo,
+            tb_ref: &str,
+            def: &MaskingPolicyDef,
+            or_replace: bool,
+            if_not_exists: bool,
+        ) -> Result<(), Status> {
+            if !caller.is_admin && !caller.is_root {
+                return Err(Status::permission_denied(
+                    "Not authorized to perform s3tables:PutTableBucketPolicy",
+                ));
+            }
+            let mut st = self.state.lock().unwrap();
+            let list = st.masking_policies.entry(tb_ref.to_string()).or_default();
+            if let Some(pos) = list
+                .iter()
+                .position(|p| p.name == def.name && p.ns_levels == def.ns_levels)
+            {
+                if or_replace {
+                    list[pos] = def.clone();
+                    return Ok(());
+                }
+                if if_not_exists {
+                    return Ok(());
+                }
+                return Err(Status::already_exists("masking policy already exists"));
+            }
+            list.push(def.clone());
+            Ok(())
+        }
+
+        async fn alter_masking_policy(
+            &self,
+            caller: &CallerInfo,
+            tb_ref: &str,
+            ns_levels: &[String],
+            name: &str,
+            body_expr: &str,
+        ) -> Result<(), Status> {
+            if !caller.is_admin && !caller.is_root {
+                return Err(Status::permission_denied(
+                    "Not authorized to perform s3tables:PutTableBucketPolicy",
+                ));
+            }
+            let mut st = self.state.lock().unwrap();
+            let list = st.masking_policies.entry(tb_ref.to_string()).or_default();
+            let mp = list
+                .iter_mut()
+                .find(|p| p.name == name && p.ns_levels == ns_levels)
+                .ok_or_else(|| Status::not_found("masking policy not found"))?;
+            mp.body_expr = body_expr.to_string();
+            Ok(())
+        }
+
+        async fn drop_masking_policy(
+            &self,
+            caller: &CallerInfo,
+            tb_ref: &str,
+            ns_levels: &[String],
+            name: &str,
+            if_exists: bool,
+        ) -> Result<(), Status> {
+            if !caller.is_admin && !caller.is_root {
+                return Err(Status::permission_denied(
+                    "Not authorized to perform s3tables:PutTableBucketPolicy",
+                ));
+            }
+            let mut st = self.state.lock().unwrap();
+            // Refuse drop if attached to any table column
+            for ((tb, _, tname), lt) in &st.tables {
+                if tb != tb_ref || lt.cls_policy_json.is_empty() {
+                    continue;
+                }
+                if let Ok(pol) = TableClsPolicy::from_json_str(&lt.cls_policy_json) {
+                    if pol
+                        .column_masks
+                        .values()
+                        .any(|b| b.policy_name == name && b.namespace == ns_levels)
+                    {
+                        return Err(Status::already_exists(format!(
+                            "Masking policy '{name}' is still attached to table '{tname}'"
+                        )));
+                    }
+                }
+            }
+            let list = st.masking_policies.entry(tb_ref.to_string()).or_default();
+            let before = list.len();
+            list.retain(|p| !(p.name == name && p.ns_levels == ns_levels));
+            if list.len() == before && !if_exists {
+                return Err(Status::not_found("masking policy not found"));
+            }
+            Ok(())
+        }
+
+        async fn list_masking_policies(
+            &self,
+            _caller: &CallerInfo,
+            tb_ref: &str,
+            ns_levels: Option<&[String]>,
+        ) -> Result<Vec<MaskingPolicyDef>, Status> {
+            let st = self.state.lock().unwrap();
+            let all = st.masking_policies.get(tb_ref).cloned().unwrap_or_default();
+            Ok(match ns_levels {
+                Some(ns) => all.into_iter().filter(|p| p.ns_levels == ns).collect(),
+                None => all,
+            })
+        }
+
+        async fn scan_table(
+            &self,
+            caller: &CallerInfo,
+            tb_ref: &str,
+            ns_levels: &[String],
+            name: &str,
+        ) -> Result<(SchemaRef, Vec<RecordBatch>), Status> {
+            let (loaded, raw_batches) = {
+                let st = self.state.lock().unwrap();
+                let key = (tb_ref.to_string(), ns_levels.to_vec(), name.to_string());
+                let mut lt = st
+                    .tables
+                    .get(&key)
+                    .cloned()
+                    .ok_or_else(|| Status::not_found("table not found"))?;
+                lt.masking_policies = st
+                    .masking_policies
+                    .get(tb_ref)
+                    .cloned()
+                    .unwrap_or_default();
+                let data = st.table_data.get(&key).cloned().unwrap_or_default();
+                (lt, data)
+            };
+            let meta: TableMetadata = serde_json::from_str(&loaded.metadata_json)
+                .map_err(|e| Status::internal(e.to_string()))?;
+            let cls_policy = TableClsPolicy::from_json_str(&loaded.cls_policy_json)
+                .map_err(Status::internal)?;
+            let caller_ctx = caller_to_cls_ctx(caller, &loaded.owner_account_id);
+            let eff = resolve_effective_cls(
+                &caller_ctx,
+                meta.current_schema(),
+                &cls_policy,
+                &loaded.masking_policies,
+            )?;
+            let full_arrow = Arc::new(
+                schema_to_arrow_schema(meta.current_schema())
+                    .map_err(|e| Status::internal(e.to_string()))?,
+            );
+            let mut fields = Vec::new();
+            for cname in &eff.allowed_column_names {
+                let f = full_arrow.field_with_name(cname).unwrap();
+                if eff.masks_by_column.contains_key(cname) {
+                    fields.push(f.clone().with_nullable(true));
+                } else {
+                    fields.push(f.clone());
+                }
+            }
+            let result_schema = Arc::new(ArrowSchema::new_with_metadata(
+                fields,
+                full_arrow.metadata().clone(),
+            ));
+            let mut proj_batches = Vec::new();
+            for rb in raw_batches {
+                let p = crate::segment::project_batch_to_schema(&rb, result_schema.clone())
+                    .map_err(Status::internal)?;
+                proj_batches.push(p);
+            }
+            let masks = eff.masks_for_columns(&eff.allowed_column_names);
+            crate::cls::apply_column_masks(proj_batches, result_schema, &masks, &caller_ctx).await
         }
     }
 
@@ -3720,12 +5668,14 @@ mod tests {
         let desc_batches = fetch_all_batches(&mut client, desc_info).await;
         assert_eq!(desc_batches[0].num_rows(), 4);
 
-        // 8. Verify user-table SELECT & DML return UNIMPLEMENTED
-        let err_sel = client
+        // 8. Verify user-table SELECT works (empty table -> 0 rows) while DML remains UNIMPLEMENTED
+        let sel_info = client
             .execute("SELECT * FROM sales.orders".to_string(), None)
             .await
-            .unwrap_err();
-        assert!(err_sel.to_string().contains("not supported"));
+            .unwrap();
+        let sel_batches = fetch_all_batches(&mut client, sel_info).await;
+        let sel_rows: usize = sel_batches.iter().map(|b| b.num_rows()).sum();
+        assert_eq!(sel_rows, 0);
 
         let err_ins = client
             .execute_update(
@@ -3747,6 +5697,296 @@ mod tests {
             .unwrap();
         client
             .execute_update("DROP NAMESPACE sales".to_string(), None)
+            .await
+            .unwrap();
+
+        let _ = tx.send(());
+        srv_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_flight_sql_cls_ddl_masking_and_select() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+
+        let backend = Arc::new(MockBackend::with_default_bucket());
+        let svc = FlightSqlCatalogService::new(backend.clone());
+        let (tx, rx) = oneshot::channel::<()>();
+
+        let srv_task = tokio::spawn(async move {
+            Server::builder()
+                .add_service(FlightServiceServer::new(svc))
+                .serve_with_incoming_shutdown(incoming, async move {
+                    let _ = rx.await;
+                })
+                .await
+                .unwrap();
+        });
+
+        let channel = Endpoint::from_shared(format!("http://{addr}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let mut admin = FlightSqlServiceClient::new(channel.clone());
+        admin.set_token("valid-token".to_string());
+
+        let mut analyst = FlightSqlServiceClient::new(channel.clone());
+        analyst.set_token("analyst-token".to_string());
+
+        let mut stranger = FlightSqlServiceClient::new(channel);
+        stranger.set_token("stranger-token".to_string());
+
+        // 1. Setup namespace + table + sample rows
+        admin
+            .execute_update("CREATE NAMESPACE hr".to_string(), None)
+            .await
+            .unwrap();
+        admin
+            .execute_update(
+                "CREATE TABLE hr.employees (id BIGINT NOT NULL, name STRING, salary BIGINT, ssn STRING)"
+                    .to_string(),
+                None,
+            )
+            .await
+            .unwrap();
+
+        let data_schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("name", DataType::Utf8, true),
+            Field::new("salary", DataType::Int64, true),
+            Field::new("ssn", DataType::Utf8, true),
+        ]));
+        let sample_batch = RecordBatch::try_new(
+            data_schema,
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2])),
+                Arc::new(StringArray::from(vec![Some("Alice"), Some("Bob")])),
+                Arc::new(Int64Array::from(vec![Some(150000), Some(120000)])),
+                Arc::new(StringArray::from(vec![
+                    Some("123-45-6789"),
+                    Some("987-65-4321"),
+                ])),
+            ],
+        )
+        .unwrap();
+        backend.insert_mock_rows(&["hr"], "employees", sample_batch);
+
+        // 2. Non-admin cannot execute CLS DDL (must fail PERMISSION_DENIED)
+        let denied_ddl = analyst
+            .execute_update(
+                "GRANT SELECT (id) ON hr.employees TO 'arn:aws:iam::123456789012:user/analyst'"
+                    .to_string(),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(denied_ddl.to_string().contains("Not authorized"), "err={denied_ddl}");
+
+        // 3. Admin grants analyst (id, name, ssn) — withholding salary!
+        admin
+            .execute_update(
+                "GRANT SELECT (id, name, ssn) ON hr.employees TO 'arn:aws:iam::123456789012:user/analyst'"
+                    .to_string(),
+                None,
+            )
+            .await
+            .unwrap();
+
+        // 4. Admin creates masking policy on ssn and attaches it
+        admin
+            .execute_update(
+                "CREATE MASKING POLICY hr.mask_ssn AS (val STRING) RETURNS STRING -> \
+                 CASE WHEN IS_ADMIN() THEN val ELSE CONCAT('***-**-', RIGHT(val, 4)) END"
+                    .to_string(),
+                None,
+            )
+            .await
+            .unwrap();
+        admin
+            .execute_update(
+                "ALTER TABLE hr.employees ALTER COLUMN ssn SET MASKING POLICY hr.mask_ssn"
+                    .to_string(),
+                None,
+            )
+            .await
+            .unwrap();
+
+        // 5. DROP MASKING POLICY while attached MUST fail!
+        assert!(admin
+            .execute_update("DROP MASKING POLICY hr.mask_ssn".to_string(), None)
+            .await
+            .is_err());
+
+        // 6. Analyst SELECT * -> sees ONLY (id, name, ssn) with masked ssn (salary pruned!)
+        let a_info = analyst
+            .execute("SELECT * FROM hr.employees ORDER BY id".to_string(), None)
+            .await
+            .unwrap();
+        let a_batches = fetch_all_batches(&mut analyst, a_info).await;
+        let a_schema = a_batches[0].schema();
+        let col_names: Vec<&str> = a_schema
+            .fields()
+            .iter()
+            .map(|f| f.name().as_str())
+            .collect();
+        assert_eq!(col_names, vec!["id", "name", "ssn"]);
+        let a_ssn = a_batches[0]
+            .column(2)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        assert_eq!(a_ssn.value(0), "***-**-6789");
+        assert_eq!(a_ssn.value(1), "***-**-4321");
+
+        // 7. Admin SELECT * -> sees ALL 4 columns + unmasked ssn (IS_ADMIN() = true)
+        let r_info = admin
+            .execute("SELECT * FROM hr.employees ORDER BY id".to_string(), None)
+            .await
+            .unwrap();
+        let r_batches = fetch_all_batches(&mut admin, r_info).await;
+        assert_eq!(r_batches[0].num_columns(), 4);
+        let r_ssn = r_batches[0]
+            .column(3)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        assert_eq!(r_ssn.value(0), "123-45-6789");
+
+        // 8. Analyst explicit projection OR WHERE probe on denied `salary` -> PERMISSION_DENIED!
+        let err_proj = analyst
+            .execute("SELECT salary FROM hr.employees".to_string(), None)
+            .await
+            .unwrap_err();
+        assert!(err_proj.to_string().contains("not accessible"), "err={err_proj}");
+
+        let err_where = analyst
+            .execute("SELECT id FROM hr.employees WHERE salary > 100000".to_string(), None)
+            .await
+            .unwrap_err();
+        assert!(err_where.to_string().contains("not accessible"), "err={err_where}");
+
+        // 9. Side-channel check on MASKED column: WHERE ssn = '123-45-6789' returns 0 rows!
+        let probe_info = analyst
+            .execute(
+                "SELECT id FROM hr.employees WHERE ssn = '123-45-6789'".to_string(),
+                None,
+            )
+            .await
+            .unwrap();
+        let probe_batches = fetch_all_batches(&mut analyst, probe_info).await;
+        let probe_rows: usize = probe_batches.iter().map(|b| b.num_rows()).sum();
+        assert_eq!(probe_rows, 0);
+
+        // 10. Ungranted stranger fails closed under allowlist mode!
+        assert!(stranger
+            .execute("SELECT * FROM hr.employees".to_string(), None)
+            .await
+            .is_err());
+
+        // 11. Introspection: INFORMATION_SCHEMA.COLUMNS, COLUMN_PRIVILEGES, MASKING_POLICIES, POLICY_REFERENCES, SHOW GRANTS
+        let info_cols = analyst
+            .execute(
+                "SELECT column_name, masking_policy FROM hr.INFORMATION_SCHEMA.COLUMNS WHERE table_name = 'employees' ORDER BY ordinal_position"
+                    .to_string(),
+                None,
+            )
+            .await
+            .unwrap();
+        let ic_batches = fetch_all_batches(&mut analyst, info_cols).await;
+        assert_eq!(ic_batches[0].num_rows(), 3); // salary omitted!
+
+        let info_privs = admin
+            .execute(
+                "SELECT grantee, column_name, privilege_type FROM hr.INFORMATION_SCHEMA.COLUMN_PRIVILEGES"
+                    .to_string(),
+                None,
+            )
+            .await
+            .unwrap();
+        let ip_batches = fetch_all_batches(&mut admin, info_privs).await;
+        assert_eq!(ip_batches[0].num_rows(), 3);
+
+        let info_refs = admin
+            .execute(
+                "SELECT policy_name, column_name FROM hr.INFORMATION_SCHEMA.POLICY_REFERENCES"
+                    .to_string(),
+                None,
+            )
+            .await
+            .unwrap();
+        let ir_batches = fetch_all_batches(&mut admin, info_refs).await;
+        assert_eq!(ir_batches[0].num_rows(), 1);
+
+        // 12. ALTER TABLE RENAME COLUMN ssn TO tax_id -> field_id=4 stays masked!
+        admin
+            .execute_update(
+                "ALTER TABLE hr.employees RENAME COLUMN ssn TO tax_id".to_string(),
+                None,
+            )
+            .await
+            .unwrap();
+        // Update mock data column name to match schema rename
+        {
+            let mut st = backend.state.lock().unwrap();
+            let key = (
+                st.buckets[0].arn.clone(),
+                vec!["hr".to_string()],
+                "employees".to_string(),
+            );
+            let renamed_schema = Arc::new(ArrowSchema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("name", DataType::Utf8, true),
+                Field::new("salary", DataType::Int64, true),
+                Field::new("tax_id", DataType::Utf8, true),
+            ]));
+            let old = st.table_data.get(&key).unwrap()[0].clone();
+            let new_rb = RecordBatch::try_new(renamed_schema, old.columns().to_vec()).unwrap();
+            st.table_data.insert(key, vec![new_rb]);
+        }
+        let ren_info = analyst
+            .execute("SELECT id, tax_id FROM hr.employees ORDER BY id".to_string(), None)
+            .await
+            .unwrap();
+        let ren_batches = fetch_all_batches(&mut analyst, ren_info).await;
+        let ren_tax = ren_batches[0]
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        assert_eq!(ren_tax.value(0), "***-**-6789");
+
+        // 13. ALTER MASKING POLICY -> immediately takes effect without re-attaching!
+        admin
+            .execute_update(
+                "ALTER MASKING POLICY hr.mask_ssn SET BODY -> 'REDACTED'".to_string(),
+                None,
+            )
+            .await
+            .unwrap();
+        let alt_info = analyst
+            .execute("SELECT tax_id FROM hr.employees ORDER BY id".to_string(), None)
+            .await
+            .unwrap();
+        let alt_batches = fetch_all_batches(&mut analyst, alt_info).await;
+        let alt_tax = alt_batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        assert_eq!(alt_tax.value(0), "REDACTED");
+
+        // 14. UNSET MASKING POLICY -> DROP MASKING POLICY succeeds!
+        admin
+            .execute_update(
+                "ALTER TABLE hr.employees ALTER COLUMN tax_id UNSET MASKING POLICY".to_string(),
+                None,
+            )
+            .await
+            .unwrap();
+        admin
+            .execute_update("DROP MASKING POLICY hr.mask_ssn".to_string(), None)
             .await
             .unwrap();
 
