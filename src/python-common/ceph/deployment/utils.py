@@ -200,14 +200,14 @@ def verify_non_empty_string(field: Any, field_name: str) -> None:
         raise SpecValidationError(f"Invalid {field_name}: Must be a non-empty string.")
 
 
-def validate_ip(ip_addr: Optional[str]) -> None:
+def validate_ip(ip_addr: Optional[str], field_name: str = 'virtual_ip') -> None:
     if ip_addr is None:
         return
     try:
         ipaddress.ip_address(unwrap_ipv6(ip_addr))
     except ValueError:
         raise SpecValidationError(
-            f"Invalid virtual_ip: {ip_addr}. Must be a valid IP address."
+            f"Invalid {field_name}: {ip_addr}. Must be a valid IP address."
         )
 
 
