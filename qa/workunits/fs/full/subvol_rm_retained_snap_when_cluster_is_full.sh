@@ -52,7 +52,9 @@ ceph fs subvolume info cephfs sub_0
 sudo grep "GLOBAL" $CEPH_MNT/volumes/_nogroup/sub_0/.meta
 
 # Hard cleanup
-sudo rmdir $CEPH_MNT/volumes/_nogroup/sub_0/.snap/snap_0
+# snaps are taken at subvol root, which for v3 is incar dir, the parent of
+# the path that getpath returns
+sudo rmdir $CEPH_MNT$(dirname $subvol_path)/.snap/snap_0
 sudo rm -rf $CEPH_MNT/volumes/_nogroup/sub_0
 
 #Reset the ratios to original values for the sake of rest of tests

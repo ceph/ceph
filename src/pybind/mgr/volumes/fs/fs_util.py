@@ -76,6 +76,8 @@ def listdir(fs, dirpath, filter_entries=None, filter_files=True):
     """
     Get the directory entries for a given path. List only dirs if 'filter_files' is True.
     Don't list the entries passed in 'filter_entries'
+
+    :rtype: list of bytes
     """
     entries = []
     if filter_entries is None:
@@ -95,6 +97,10 @@ def listdir(fs, dirpath, filter_entries=None, filter_files=True):
     except cephfs.Error as e:
         raise VolumeException(-e.args[0], e.args[1])
     return entries
+
+
+def list_files(fs, path):
+    return listdir(fs, path, filter_files=False)
 
 
 def has_subdir(fs, dirpath, filter_entries=None):
@@ -124,11 +130,15 @@ def is_inherited_snap(snapname):
     """
     return snapname.startswith("_")
 
-def listsnaps(fs, volspec, snapdirpath, filter_inherited_snaps=False):
+
+def listsnaps(fs, volspec, snapdirpath, filter_inherited_snaps=True):
     """
     Get the snap names from a given snap directory path
+
+    :returns: list of snap names
+    :rtype: list of utf8 encoded bytes
     """
-    if os.path.basename(snapdirpath) != volspec.snapshot_prefix.encode('utf-8'):
+    if os.path.basename(snapdirpath) != volspec.SNAP_BASE_DIR.encode('utf-8'):
         raise VolumeException(-errno.EINVAL, "Not a snap directory: {0}".format(snapdirpath))
     snaps = []
     try:
@@ -145,6 +155,26 @@ def listsnaps(fs, volspec, snapdirpath, filter_inherited_snaps=False):
     except cephfs.Error as e:
         raise VolumeException(-e.args[0], e.args[1])
     return snaps
+
+def has_snaps(fs, volspec, snapdirpath):
+    """
+    Return True if the given snap directory path has at least one snap,
+    inherited snaps are not counted.
+    """
+    if os.path.basename(snapdirpath) != volspec.SNAP_BASE_DIR.encode('utf-8'):
+        raise VolumeException(-errno.EINVAL,
+                              "Not a snap directory: {0}".format(snapdirpath))
+    try:
+        with fs.opendir(snapdirpath) as dir_handle:
+            d = fs.readdir(dir_handle)
+            while d:
+                if (d.d_name not in (b".", b"..")) and d.is_dir():
+                    if not is_inherited_snap(d.d_name.decode('utf-8')):
+                        return True
+                d = fs.readdir(dir_handle)
+    except cephfs.Error as e:
+        raise VolumeException(-e.args[0], e.args[1])
+    return False
 
 def list_one_entry_at_a_time(fs, dirpath):
     """
@@ -206,6 +236,7 @@ def get_ancestor_xattr(fs, path, attr):
         else:
             return get_ancestor_xattr(fs, os.path.split(path)[0], attr)
 
+
 def create_base_dir(fs, path, mode):
     """
     Create volspec base/group directory if it doesn't exist
@@ -217,3 +248,55 @@ def create_base_dir(fs, path, mode):
             fs.mkdirs(path, mode)
         else:
             raise VolumeException(-e.args[0], e.args[1])
+
+
+def statx(fs, path, fields=None, follow_symlink=True):
+    '''
+    Convenient wrapper around libcephfs's statx().
+
+    :param path: path to be statx'ed
+    :param fields: stat buffer fields to be fetched
+    :returns: bool or list. list if fields were passed, otherwise bool
+    '''
+    mask = 0
+    if fields:
+        if 'uid' in fields:
+            mask = cephfs.CEPH_STATX_UID
+        if 'gid' in fields:
+            mask = mask | cephfs.CEPH_STATX_GID
+        if 'mode' in fields:
+            mask = mask | cephfs.CEPH_STATX_MODE
+
+    flags = 0
+    flags = flags | cephfs.AT_STATX_SYNC_AS_STAT
+    if not follow_symlink:
+        flags = flags | cephfs.AT_SYMLINK_NOFOLLOW
+
+    # sxb = statx buffer
+    sxb = fs.statx(path, mask, flags)
+
+    if mask == 0:
+        # no fields were fetched, only presence was checked
+        return True
+
+    sxb_fields = []
+    if 'uid' in fields:
+        sxb_fields.append(int(sxb['uid']))
+    if 'gid' in fields:
+        sxb_fields.append(int(sxb['gid']))
+    if 'mode' in fields:
+        sxb_fields.append(int(sxb['mode']))
+
+    return sxb_fields
+
+
+def path_exists(fs, path, follow_symlink=True):
+    try:
+        # prefer statx over stat has it passes much lesser data on n/w
+        statx(fs, path, None, follow_symlink)
+    except cephfs.PermissionError:
+        raise
+    except:
+        return False
+    else:
+        return True

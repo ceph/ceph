@@ -1,0 +1,20 @@
+tasks:
+- cephadm.shell:
+    mon.a:
+      - ceph fs dump
+      - ceph --format=json fs dump | jq -e ".filesystems | length == 1"
+      - while ! ceph --format=json mds versions | jq -e ". | add == 4";
+        do sleep 1; done
+      # wait till max_mds ranks are active on MDSs that have affinity for
+      # cephfs. MDSs deployed by cephadm get mds_join_fs; one that became
+      # active before getting it is replaced by a standby that has it,
+      # which leaves the fs briefly without an active rank and makes
+      # ceph-fuse fail with "probably no MDS server is up?". Give up after
+      # 300s.
+      - >-
+        end=$((SECONDS + 300));
+        while ! ceph --format=json fs dump | jq -e '.filesystems[0] |
+        .id as $id | .mdsmap | ([.info[] | select(.state == "up:active"
+        and .join_fscid == $id)] | length) == .max_mds'; do
+        [ $SECONDS -lt $end ] || { echo "no active MDS with affinity
+        for cephfs after 300s" >&2; exit 1; }; sleep 1; done

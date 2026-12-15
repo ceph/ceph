@@ -8197,7 +8197,13 @@ relookup:
       // dir shared caps?
       if (dir->caps_issued_mask(CEPH_CAP_FILE_SHARED, true)) {
         ldout(cct, 25) << __func__ << " dir has Fs" << dendl;
-	if (dn->cap_shared_gen == dir->shared_gen) {
+	// In a snapped directory, a negative dentry isn't proof that the
+	// name doesn't exist in the snapshot: a snapped dir inode is linked
+	// under one dentry only, so it gets unlinked from here when it's
+	// seen under another name (e.g. as "_<snap>_<ino>" in a child
+	// snaprealm's .snap). Ask the MDS instead.
+	if (dn->cap_shared_gen == dir->shared_gen &&
+	    (dn->inode || dir->snapid == CEPH_NOSNAP)) {
           ldout(cct, 25) << __func__ << " valid shared_gen match" << dendl;
 	  goto hit_dn;
         }
@@ -16766,7 +16772,7 @@ int Client::_create(const walk_dentry_result& wdr, int flags, mode_t mode,
  reply_error:
   trim_cache();
 
-  ldout(cct, 8) << "create(" << wdr.getpath() << ", 0" << oct << mode << dec
+  ldout(cct, 8) << "_create(" << wdr.getpath() << ", 0" << oct << mode << dec
 		<< " layout " << stripe_unit
 		<< ' ' << stripe_count
 		<< ' ' << object_size

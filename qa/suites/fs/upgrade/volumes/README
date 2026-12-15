@@ -1,0 +1,18 @@
+Each job installs tentacle or umbrella, creates one CephFS volume with one
+or two active MDS ranks, and mounts the clients. On that release, setup
+creates both v1 and v2 subvolumes: some with a client writing for the rest
+of the job, some idle, some with clones held pending, and some removed
+while purge is paused, including removals that keep snapshots.
+
+The cluster is then upgraded, either every daemon at once or ceph-mgr
+first. Mgr-first checks that those subvolumes still work as v1/v2 while
+the MDS is old, then upgrades the remaining daemons. After the cluster is
+fully upgraded, the job checks that subvolumes are v3, that the writers
+kept going, and that clones, purges, and retained snapshots finish.
+
+8 jobs: tentacle|umbrella x max_mds 1|2 x full|mgr-first. Four writers,
+one each for v1 and v2 with ATTR_ALL and ATTR_GROUP. ceph-fuse on
+client.v2_attr_all and client.v1_attr_group; kernel on client.v1_attr_all
+and client.v2_attr_group. client.fsadmin is the admin mount.
+
+qa/tasks/cephfs_volumes_upgrade.py

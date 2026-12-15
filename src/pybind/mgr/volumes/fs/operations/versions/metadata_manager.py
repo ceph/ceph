@@ -7,6 +7,7 @@ import re
 
 import cephfs
 
+from ...utils import to_str
 from ...exception import MetadataMgrException
 
 log = logging.getLogger(__name__)
@@ -14,6 +15,10 @@ log = logging.getLogger(__name__)
 # _lock needs to be shared across all instances of MetadataManager.
 # that is why we have a file level instance
 _lock = threading.Lock()
+
+# default for def_val params, means "no default: raise if missing". a
+# sentinel instead of '' so that '' and None can be real defaults.
+_MISSING = object()
 
 
 def _conf_reader(fs, fd, offset=0, length=4096):
@@ -63,6 +68,11 @@ class MetadataManager(object):
     CLONE_FAILURE_SECTION = "CLONE_FAILURE"
     CLONE_FAILURE_META_KEY_ERRNO = "errno"
     CLONE_FAILURE_META_KEY_ERROR_MSG = "error_msg"
+
+    PRE_V3_INCAR_SEC = 'PRE_V3_INCAR'
+    PRE_V3_VERSION_KEY = 'pre_v3_version'
+    PRE_V3_UUID_KEY = 'pre_v3_uuid'
+    PRE_V3_PATH_KEY = 'pre_v3_path'
 
     def __init__(self, fs, config_path, mode):
         self.fs = fs
@@ -120,7 +130,7 @@ class MetadataManager(object):
         self.update_section_multi(
             MetadataManager.GLOBAL_SECTION, {MetadataManager.GLOBAL_META_KEY_VERSION : str(version),
                                              MetadataManager.GLOBAL_META_KEY_TYPE    : str(typ),
-                                             MetadataManager.GLOBAL_META_KEY_PATH    : str(path),
+                                             MetadataManager.GLOBAL_META_KEY_PATH    : to_str(path),
                                              MetadataManager.GLOBAL_META_KEY_STATE   : str(state)
             })
 
@@ -152,17 +162,32 @@ class MetadataManager(object):
             self.config.set(section, key, str(value))
 
     def update_global_section(self, key, value):
-        self.update_section(MetadataManager.GLOBAL_SECTION, key, str(value))
+        key, value = to_str(key, value)
+        self.update_section(MetadataManager.GLOBAL_SECTION, key, value)
 
-    def get_option(self, section, key):
-        if not self.config.has_section(section):
-            raise MetadataMgrException(-errno.ENOENT, "section '{0}' does not exist".format(section))
-        if not self.config.has_option(section, key):
-            raise MetadataMgrException(-errno.ENOENT, "no config '{0}' in section '{1}'".format(key, section))
-        return self.config.get(section, key)
+    def remove_global_option(self, key):
+        key = to_str(key)
+        self.remove_option(self.GLOBAL_SECTION, key)
 
-    def get_global_option(self, key):
-        return self.get_option(MetadataManager.GLOBAL_SECTION, key)
+    def get_option(self, sec, key, def_val=_MISSING):
+        if not self.config.has_section(sec):
+            if def_val is _MISSING:
+                raise MetadataMgrException(-errno.ENOENT,
+                                           f"section '{sec}' does not exist")
+            else:
+                return def_val
+
+        if self.config.has_option(sec, key):
+            return self.config.get(sec, key)
+        else:
+            if def_val is _MISSING:
+                raise MetadataMgrException(-errno.ENOENT, f'no conf opt {key} '
+                                           f'in section {sec}')
+            else:
+                return def_val
+
+    def get_global_option(self, key, def_val=_MISSING):
+        return self.get_option(MetadataManager.GLOBAL_SECTION, key, def_val)
 
     def list_all_options_from_section(self, section):
         metadata_dict = {}
@@ -198,3 +223,24 @@ class MetadataManager(object):
         sections = self.config.sections()
         r = re.compile('SNAP_METADATA_.*')
         return [section[len("SNAP_METADATA_"):] for section in sections if r.match(section)]
+
+    def add_pre_v3_incar_sec(self, version, uuid, path):
+        version, uuid, path = to_str(version, uuid, path)
+
+        self.add_section(self.PRE_V3_INCAR_SEC)
+
+        self.update_section(self.PRE_V3_INCAR_SEC, self.PRE_V3_VERSION_KEY,
+                            version)
+        self.update_section(self.PRE_V3_INCAR_SEC, self.PRE_V3_UUID_KEY, uuid)
+        self.update_section(self.PRE_V3_INCAR_SEC, self.PRE_V3_PATH_KEY, path)
+
+    def rm_pre_v3_incar_sec(self):
+        self.remove_section(self.PRE_V3_INCAR_SEC)
+
+    def get_pre_v3_uuid(self, def_val=_MISSING):
+        return self.get_option(self.PRE_V3_INCAR_SEC, self.PRE_V3_UUID_KEY,
+                               def_val)
+
+    def get_pre_v3_version(self, def_val=_MISSING):
+        return self.get_option(self.PRE_V3_INCAR_SEC, self.PRE_V3_VERSION_KEY,
+                               def_val)
