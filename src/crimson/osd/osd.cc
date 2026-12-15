@@ -792,7 +792,26 @@ void OSD::on_mon_session_opened()
     gate.dispatch_in_background("resend_boot", *this, [this] {
       return _send_boot();
     });
+  } else if (pg_shard_manager.is_active()) {
+    // As the classic OSD::ms_handle_connect(): the reports that are sent only
+    // once (up_thru, pg_temp, pg_created, ready to merge, failures) may have
+    // been lost with the previous session, and the mon never asks for them.
+    // The classic OSD also sends them in waiting_for_healthy, which the
+    // crimson OSD does not have.
+    gate.dispatch_in_background("resend_mon_reports", *this, [this] {
+      return send_mon_reports_again();
+    });
   }
+}
+
+seastar::future<> OSD::send_mon_reports_again()
+{
+  // send_reports_again() is forwarded to the singleton (not queued with an
+  // orderer): it is one call that sends in its own order, and the failures
+  // and the beacon below wait for it.
+  co_await get_shard_services().send_reports_again();
+  co_await heartbeat->send_failures_again();
+  co_await send_beacon();
 }
 
 seastar::future<> OSD::_send_boot()
@@ -1926,6 +1945,9 @@ seastar::future<> OSD::committed_osd_maps(
   // Drop merge-ready bookkeeping for PGs removed by the map we just
   // consumed, mirroring classic OSD::consume_map().
   co_await get_shard_services().prune_sent_ready_to_merge();
+  // Forget the created PGs of pools that are no longer creating, as classic
+  // OSD::consume_map() does: a new mon session sends the rest again.
+  co_await get_shard_services().prune_pg_created();
 
   if (osdmap->is_up(whoami)) {
     const auto up_from = osdmap->get_up_from(whoami);
