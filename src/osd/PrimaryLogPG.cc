@@ -2208,6 +2208,15 @@ void PrimaryLogPG::do_op_impl(OpRequestRef op, ThreadPool::TPHandle *handle)
     }
     // This means "is in acting set"
     if (is_primary() || is_nonprimary()) {
+      if (pool.info.is_erasure() && !is_primary()) {
+        for (const auto& osd_op : m->ops) {
+          if (osd_op.op.op == CEPH_OSD_OP_CHECKSUM) {
+            osd->reply_op_error(op, -EAGAIN);
+            return;
+          }
+        }
+      }
+
       op->set_ec_direct_read();
     } else {
       osd->handle_misdirected_op(this, op);
