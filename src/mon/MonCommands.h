@@ -1710,6 +1710,10 @@ COMMAND_WITH_FLAG("tso beacon"
 	" name=seq_window,type=CephInt,range=1000|1000000000000,req=false",
 	"register, renew, extend, or yield a TSO sequencer lease with ceph-mon",
 	"tso", "rw", FLAG(HIDDEN) | FLAG(NOAUDIT))
+COMMAND_WITH_FLAG("tso client-key"
+	" name=domain,type=CephString",
+	"the caller's own TSO client key for a domain (used by librados-tso)",
+	"mon", "r", FLAG(HIDDEN) | FLAG(NOAUDIT))
 COMMAND("tso fail"
 	" name=domain,type=CephString,req=false"
 	" name=member_id,type=CephString,req=false",
@@ -1719,8 +1723,14 @@ COMMAND("tso config"
 	" name=domain,type=CephString"
 	" name=lease_ttl_ms,type=CephInt,range=500|120000,req=false"
 	" name=window_ms,type=CephInt,range=1000|600000,req=false"
-	" name=seq_window,type=CephInt,range=1000|1000000000000,req=false",
-	"configure TSO domain lease TTL and window parameters safely without shrinking an active epoch lease",
+	" name=seq_window,type=CephInt,range=1000|1000000000000,req=false"
+	" name=auth_required,type=CephBool,req=false",
+	"configure TSO domain lease TTL and window parameters safely without shrinking an active epoch lease, "
+	"and whether clients must authenticate",
+	"tso", "rwx")
+COMMAND("tso rotate-key"
+	" name=domain,type=CephString",
+	"replace a TSO domain's key; daemons accept the previous one until the next rotation",
 	"tso", "rwx")
 COMMAND("tso rm"
 	" name=domain,type=CephString"

@@ -247,17 +247,124 @@ Status codes: ``TSO_OK (0)``, ``TSO_NOT_LEADER (1)``,
 ``TSO_LEASE_EXPIRED (2)``, ``TSO_WINDOW_EXHAUSTED (3)``,
 ``TSO_ERR_BAD_REQ (4)``, ``TSO_ERR_UNSUPPORTED_VERSION (5)``.
 
-Per-packet HMAC is intentionally omitted on the internal cluster data plane
-(matching Ceph's cluster-network trust boundary and TiKV/PD TSO) so reply
-construction remains zero-copy; control-plane ``tso beacon``, ``tso config``,
-``tso fail``, ``tso rm``, and ``tso status`` RPCs remain authenticated via CephX
-on ``ceph-mon`` (with dedicated ``profile tso`` least-privilege daemon caps,
-capability-based member ownership, ``FLAG_NOAUDIT`` on routine beacons, bounded
-domain counts, and ``FEATURE_TSO`` rolling-upgrade quorum gating).
+Version 1 carries no authentication. A domain with ``auth_required`` (the
+default for new domains) speaks version 2 instead; see *Wire Authentication*
+below. Control-plane ``tso beacon``, ``tso config``, ``tso fail``, ``tso rm``,
+``tso rotate-key``, ``tso client-key`` and ``tso status`` RPCs are
+authenticated via CephX on ``ceph-mon`` (with dedicated ``profile tso``
+least-privilege daemon caps, capability-based member ownership,
+``FLAG_NOAUDIT`` on routine beacons, bounded domain counts, and
+``FEATURE_TSO`` rolling-upgrade quorum gating).
 ``TsoServer`` rejects a ``req.min_ts`` that is at or above ``upper_ts_`` or
 noticeably ahead of the timeline (see *Strictly Disjoint Windows* above) and
 any ``req.expected_epoch > active_epoch_``, and TCP connections enforce strict
 connection, buffer, and idle-timeout bounds.
+
+Wire Authentication (version 2)
+===============================
+
+**Keys.** Each domain has a 32-byte domain key ``K_d`` taken from the
+monitor's random source when the domain is created (or when
+``auth_required`` is first set on a domain without a key) and on every
+``tso rotate-key``. ``TSODomainState`` (encoding version 2; version 1 decodes
+as "not required, no key") stores the current key and its id (starting at 1)
+and the previous key and id. Only beacon replies carry ``K_d``
+(``auth_key``, ``auth_prev_key``, hex); ``tso status``, the map dump and the
+health and report output show only ``auth_required`` and ``auth_key_id``.
+Every daemon of the domain gets ``K_d`` in its next beacon reply.
+
+A client's key is ``K_c = HMAC-SHA256(K_d, "ceph-tso client key v1" || 0x00
+|| le64(client_id))``, where ``client_id`` is the CephX global id of the
+client's monitor session. ``tso client-key <domain>`` (``mon r``, hidden, not
+audited, answered from the committed map by any monitor) derives ``K_c`` for
+the global id of the session that asks, never for an id the caller names,
+and returns ``client_id``, ``auth_key_id`` and ``client_key``. It refuses
+(``EACCES``) a session without a global id, a forwarded session (the
+forwarding monitor does not pass the id on), and sessions whose
+``global_id_status`` is ``NONE`` (``auth_none`` and Kerberos, where the
+client chooses its own id) or ``RECLAIM_INSECURE``. Daemons derive ``K_c``
+from ``K_d`` and the ``client_id`` in the request; each UDP and TCP thread
+caches derived keys (512 entries, direct-mapped, no lock, no allocation).
+
+**Requests** (64 bytes, UDP and TCP): the 32-byte version 1 request with
+``version = 2`` and ``reserved`` = key id, then ``req_id(8) | client_id(8) |
+tag(16)``; ``tag`` = first 16 bytes of ``HMAC-SHA256(K_c, 'Q' || bytes 0..47)``.
+The first ``req_id`` of every UDP socket and TCP connection is random, the
+rest count up.
+
+**Replies** (64 bytes + redirect): the 40-byte version 1 reply with
+``version = 2`` and ``reserved`` = the daemon's *current* key id, then
+``req_id(8) | tag(16)``, then ``redirect_len`` bytes; ``tag`` = first 16
+bytes of ``HMAC-SHA256(K_c, 'R' || request op || bytes 0..47 || redirect)``
+under the key the request used. Tags are compared in constant time. The
+request op and ``req_id`` bind a reply to its request; the client id (through
+``K_c``) binds it to the client.
+
+**Daemon.** With ``auth_required``: a version 2 request under the current or
+the previous key id with a valid tag is served; a bad tag (or a short or
+malformed packet) is dropped on UDP and closes the connection on TCP
+(``auth_bad_tag``); an unknown key id gets a reply with status
+``TSO_ERR_KEY_UNKNOWN (6)``, tagged with ``K_c`` under the current key
+(``auth_unknown_key``); a version 1 request gets
+``TSO_ERR_UNSUPPORTED_VERSION`` in version 1 format (``auth_v1_refused``).
+Without ``auth_required`` a version 2 request is refused the same way
+(``auth_v2_refused``). Counters are per-thread slots with plain stores, like
+``not_active_replies``. ``local_alloc_*`` calls are in-process and need no
+authentication.
+
+**Client.** The client learns ``auth_required`` and the key id from
+``tso status`` and its key from ``tso client-key``; it never sends version 1
+to a domain it knows requires authentication, and fails with ``-EACCES`` (or
+the monitor's error) when it cannot get a key, retrying the monitor at most
+once a second. It acts only on a verified version 2 reply that carries the
+request id it expects. On UDP anything else is counted
+(``auth_rejected_replies``) and ignored until the attempt times out; on TCP
+the connection is closed. An unverified reply (a version 1 refusal, a
+``KEY_UNKNOWN`` reply, which it cannot verify when its key is not the
+daemon's, or a reply that fails the check) only prompts a re-read of the
+domain state and key from the monitor, at most once a second. A verified
+reply whose key id is newer than the client's makes it fetch the new key.
+
+While the domain does not require authentication, the client also re-reads
+the domain state from the monitor at least every
+``ClientConfig::auth_off_recheck_ms`` (default 30 s, never more often than
+once a second). A client that is already running when
+``tso config <domain> --auth-required=true`` is committed therefore stops
+accepting version 1 replies within that interval (plus one monitor round
+trip), even if something between it and the daemon suppresses the daemon's
+refusals and answers it in version 1. The C API uses the default.
+
+That bound holds only for a client that can reach a monitor. The re-read is
+an ordinary ``tso status`` command, which the monitors answer only while they
+have a quorum: until it is answered, the one caller making it waits (without
+limit unless ``rados_mon_op_timeout`` is set) and every other caller keeps
+using version 1. A client whose monitor connection is blocked by whoever
+forges the version 1 replies therefore stays on version 1 until the
+connection returns. Where that matters, restart the clients that were running
+before the switch.
+
+**Rotation.** ``tso rotate-key <domain>`` (``tso rwx``, like ``tso fail``)
+makes the current key the previous one and installs a new key. Daemons accept
+both, so clients move to the new key without errors. Revoking a leaked key
+takes **two** rotations: after one, the leaked key is still the previous key
+and still accepted.
+
+**Limits.** A holder of ``mon 'allow profile tso'`` can send a beacon and so
+obtain ``K_d`` of any domain, and with it every client's ``K_c``: daemon keys
+must be guarded like the daemons. A client's key authenticates its global
+id, not its CephX entity: two sessions with the same global id share a key.
+``K_d`` is in the monitor store (as the rest of the map) and in daemon memory.
+``K_d`` (in beacon replies) and ``K_c`` (in ``tso client-key`` replies) travel
+over the monitor connection and are confidential only if that connection is
+encrypted: that is the default for monitor connections over msgr2
+(``ms_mon_client_mode`` and ``ms_mon_service_mode`` prefer ``secure``), and
+it is not the case over msgr1. The HMAC uses OpenSSL's low-level SHA-256
+calls (deprecated in OpenSSL 3 and not routed through a FIPS provider),
+chosen to avoid an allocation per packet.
+
+**No feature bit.** No released monitor has ``FEATURE_TSO`` without this
+change, so the map encoding change and the new commands need no new monitor
+feature bit; the map still decodes encoding version 1.
 
 Observability
 =============

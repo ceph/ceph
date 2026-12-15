@@ -11,7 +11,11 @@ target_include_directories(rados-tso
 target_link_libraries(rados-tso
   PUBLIC
     librados
-    Threads::Threads)
+    Threads::Threads
+  PRIVATE
+    # SHA-256 for the packet tags (tso/auth.h): librados does not export
+    # ceph-common's crypto, so the library uses libcrypto directly.
+    OpenSSL::Crypto)
 set_target_properties(rados-tso PROPERTIES
   OUTPUT_NAME rados-tso
   VERSION 1.0.0
@@ -36,5 +40,6 @@ if(WITH_TESTS)
   target_link_libraries(ceph_test_radostso
     rados-tso
     librados
+    OpenSSL::Crypto
     Threads::Threads)
 endif()

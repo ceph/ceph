@@ -102,12 +102,24 @@ struct TSODomainState {
 
   std::map<std::string, TSOMember> members;
 
+  // Authentication of the wire protocol (see doc/dev/tso.rst). auth_key is the
+  // domain key K_d (32 random bytes, empty if the domain has none: a domain
+  // decoded from an encoding without it); auth_prev_key the one it replaced
+  // (empty at first), which daemons keep accepting until the next rotation.
+  // The keys are never dumped: dump() shows auth_required and auth_key_id, and
+  // only the reply to `tso beacon` carries the keys (dump_keys()).
+  bool auth_required = false;
+  uint64_t auth_key_id = 0;
+  std::string auth_key;
+  uint64_t auth_prev_key_id = 0;
+  std::string auth_prev_key;
+
   uint64_t effective_active_lease_ttl_ms() const {
     return std::max(lease_ttl_ms, active_lease_ttl_ms);
   }
 
   void encode(ceph::buffer::list& bl) const {
-    ENCODE_START(1, 1, bl);
+    ENCODE_START(2, 1, bl);
     encode(epoch, bl);
     encode(active_id, bl);
     encode(active_instance_id, bl);
@@ -126,11 +138,17 @@ struct TSODomainState {
     encode(mon_grants, bl);
     encode(draining_epoch, bl);
     encode(members, bl);
+    // v2
+    encode(auth_required, bl);
+    encode(auth_key_id, bl);
+    encode(auth_key, bl);
+    encode(auth_prev_key_id, bl);
+    encode(auth_prev_key, bl);
     ENCODE_FINISH(bl);
   }
 
   void decode(ceph::buffer::list::const_iterator& p) {
-    DECODE_START(1, p);
+    DECODE_START(2, p);
     decode(epoch, p);
     decode(active_id, p);
     decode(active_instance_id, p);
@@ -149,8 +167,25 @@ struct TSODomainState {
     decode(mon_grants, p);
     decode(draining_epoch, p);
     decode(members, p);
+    if (struct_v >= 2) {
+      decode(auth_required, p);
+      decode(auth_key_id, p);
+      decode(auth_key, p);
+      decode(auth_prev_key_id, p);
+      decode(auth_prev_key, p);
+    } else {
+      // Domains from before authentication: no key, not required.
+      auth_required = false;
+      auth_key_id = 0;
+      auth_key.clear();
+      auth_prev_key_id = 0;
+      auth_prev_key.clear();
+    }
     DECODE_FINISH(p);
   }
+
+  // The domain keys, in hex: for the reply to `tso beacon` only.
+  void dump_keys(ceph::Formatter* f) const;
 
   void dump(ceph::Formatter* f, const std::string& domain_name) const {
     f->dump_string("domain", domain_name);
@@ -172,6 +207,8 @@ struct TSODomainState {
     f->dump_unsigned("mon_grants", mon_grants);
     f->dump_unsigned("draining_epoch", draining_epoch);
     f->dump_bool("draining", draining_epoch > 0 && draining_epoch == epoch);
+    f->dump_bool("auth_required", auth_required);
+    f->dump_unsigned("auth_key_id", auth_key_id);
     f->open_array_section("standbys");
     for (const auto& [id, m] : members) {
       if (id == active_id) {
@@ -192,6 +229,26 @@ struct TSODomainState {
   }
 };
 WRITE_CLASS_ENCODER(TSODomainState)
+
+inline void TSODomainState::dump_keys(ceph::Formatter* f) const {
+  static const char digits[] = "0123456789abcdef";
+  auto hex = [](const std::string& k) {
+    std::string s(k.size() * 2, '0');
+    for (size_t i = 0; i < k.size(); ++i) {
+      const auto b = static_cast<unsigned char>(k[i]);
+      s[2 * i] = digits[b >> 4];
+      s[2 * i + 1] = digits[b & 0xF];
+    }
+    return s;
+  };
+  if (!auth_key.empty()) {
+    f->dump_string("auth_key", hex(auth_key));
+  }
+  if (!auth_prev_key.empty()) {
+    f->dump_unsigned("auth_prev_key_id", auth_prev_key_id);
+    f->dump_string("auth_prev_key", hex(auth_prev_key));
+  }
+}
 
 // What `ceph tso rm` keeps of a domain: the marks that a later domain of the
 // same name has to start above. Timestamps and sequence numbers that were

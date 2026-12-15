@@ -15,6 +15,7 @@
 
 #include "rados/librados.h"
 #include "rados/librados_tso.hpp"
+#include "tso/auth.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -37,11 +38,15 @@
 #include <limits>
 #include <sstream>
 #include <string>
+#include <sys/random.h>
 
 namespace rados::tso::detail {
 
 constexpr uint32_t TSO_MAGIC = 0x54534F31U; // "TSO1"
 constexpr uint8_t TSO_PROTO_VERSION = 1;
+// Authenticated protocol (domains with auth_required): one format for UDP and
+// TCP, see TsoV2Request / TsoV2Response.
+constexpr uint8_t TSO_PROTO_VERSION_AUTH = 2;
 
 // Explicit little-endian wire sizes (cross-architecture & strict-alignment safe)
 constexpr size_t kTsoReqWireSize = 32;
@@ -49,6 +54,11 @@ constexpr size_t kTsoRespWireSize = 40;
 constexpr size_t kTsoUdpReqWireSize = 40;
 constexpr size_t kTsoUdpRespWireSize = 48;
 constexpr size_t kMaxRedirectLen = 256;
+// Version 2: request and reply are 64 bytes (the reply then carries the
+// redirect string); the tag is the last 16 of them and covers the 48 before.
+constexpr size_t kTsoV2WireSize = 64;
+constexpr size_t kTsoV2TagOffset = 48;
+static_assert(kTsoV2TagOffset + kTsoTagLen == kTsoV2WireSize);
 
 // Hard sanity ceiling below bit 62 so signed 64-bit parsing and shifts never overflow.
 // In addition, TsoServer strictly rejects any req.min_ts >= upper_ts_ so clients can
@@ -69,6 +79,11 @@ enum TsoStatus : uint8_t {
   TSO_WINDOW_EXHAUSTED = 3,
   TSO_ERR_BAD_REQ = 4,
   TSO_ERR_UNSUPPORTED_VERSION = 5,
+  // Version 2 only: the request's key id is neither the daemon's current nor
+  // its previous one. Tagged under the current key; the client cannot check
+  // that tag unless it already has that key, so it only takes this as a hint
+  // to fetch its key from the monitor again.
+  TSO_ERR_KEY_UNKNOWN = 6,
 };
 
 // Naturally aligned in-memory protocol structs; always serialized/deserialized
@@ -103,6 +118,25 @@ struct TsoUdpRequest {
 
 struct TsoUdpResponse {
   TsoResponse resp;
+  uint64_t req_id = 0;
+};
+
+// Version 2 request (64 bytes): the 32 bytes of TsoRequest with version 2 and
+// `reserved` holding the key id, then req_id, client_id and the tag over
+// 'Q' || bytes 0..47.
+struct TsoV2Request {
+  TsoRequest req;      // req.reserved = key id
+  uint64_t req_id = 0;
+  uint64_t client_id = 0;
+};
+
+// Version 2 reply (64 bytes + redirect): the 40 bytes of TsoResponse with
+// version 2 and `reserved` holding the daemon's current key id, then the
+// echoed req_id and the tag over 'R' || op of the request || bytes 0..47 ||
+// redirect, made with the key of the request (or, for TSO_ERR_KEY_UNKNOWN,
+// the current one).
+struct TsoV2Response {
+  TsoResponse resp;    // resp.reserved = daemon's current key id
   uint64_t req_id = 0;
 };
 
@@ -209,6 +243,142 @@ inline void decode_udp_response(const uint8_t in[kTsoUdpRespWireSize], TsoUdpRes
   u.req_id = get_le64(in + kTsoRespWireSize);
 }
 
+inline void encode_v2_request(const TsoV2Request& r, uint8_t out[kTsoV2WireSize]) {
+  encode_request(r.req, out);
+  put_le64(out + 32, r.req_id);
+  put_le64(out + 40, r.client_id);
+  std::memset(out + kTsoV2TagOffset, 0, kTsoTagLen);
+}
+
+inline void decode_v2_request(const uint8_t in[kTsoV2WireSize], TsoV2Request& r) {
+  decode_request(in, r.req);
+  r.req_id = get_le64(in + 32);
+  r.client_id = get_le64(in + 40);
+}
+
+inline void encode_v2_response(const TsoV2Response& r, uint8_t out[kTsoV2WireSize]) {
+  encode_response(r.resp, out);
+  put_le64(out + kTsoRespWireSize, r.req_id);
+  std::memset(out + kTsoV2TagOffset, 0, kTsoTagLen);
+}
+
+inline void decode_v2_response(const uint8_t in[kTsoV2WireSize], TsoV2Response& r) {
+  decode_response(in, r.resp);
+  r.req_id = get_le64(in + kTsoRespWireSize);
+}
+
+inline void request_tag(const HmacKey& kc, const uint8_t wire[kTsoV2WireSize],
+                        uint8_t tag[kTsoTagLen]) {
+  static const uint8_t ctx = 'Q';
+  uint8_t mac[32];
+  hmac_sha256(kc, &ctx, 1, wire, kTsoV2TagOffset, nullptr, 0, mac);
+  std::memcpy(tag, mac, kTsoTagLen);
+}
+
+inline void sign_request(const HmacKey& kc, uint8_t wire[kTsoV2WireSize]) {
+  request_tag(kc, wire, wire + kTsoV2TagOffset);
+}
+
+inline bool verify_request(const HmacKey& kc, const uint8_t wire[kTsoV2WireSize]) {
+  uint8_t tag[kTsoTagLen];
+  request_tag(kc, wire, tag);
+  return tag_equal(tag, wire + kTsoV2TagOffset);
+}
+
+inline void reply_tag(const HmacKey& kc, uint8_t req_op, const uint8_t wire[kTsoV2WireSize],
+                      const void* redir, size_t redir_len, uint8_t tag[kTsoTagLen]) {
+  const uint8_t ctx[2] = {'R', req_op};
+  uint8_t mac[32];
+  hmac_sha256(kc, ctx, 2, wire, kTsoV2TagOffset, redir, redir_len, mac);
+  std::memcpy(tag, mac, kTsoTagLen);
+}
+
+inline void sign_reply(const HmacKey& kc, uint8_t req_op, uint8_t* wire,
+                       const void* redir, size_t redir_len) {
+  reply_tag(kc, req_op, wire, redir, redir_len, wire + kTsoV2TagOffset);
+}
+
+inline bool verify_reply(const HmacKey& kc, uint8_t req_op, const uint8_t* wire,
+                         const void* redir, size_t redir_len) {
+  uint8_t tag[kTsoTagLen];
+  reply_tag(kc, req_op, wire, redir, redir_len, tag);
+  return tag_equal(tag, wire + kTsoV2TagOffset);
+}
+
+// Whether `buf` (len bytes: a whole datagram, or on TCP the 64 bytes and the
+// redirect) is the version 2 reply to request `req_id` of type `op`, tagged
+// with `kc`. Fills resp / redir only then.
+inline bool check_v2_reply(const HmacKey& kc, uint8_t op, uint64_t req_id,
+                           const uint8_t* buf, size_t len,
+                           TsoResponse& resp, std::string& redir) {
+  if (len < kTsoV2WireSize) return false;
+  TsoV2Response v;
+  decode_v2_response(buf, v);
+  if (v.resp.magic != TSO_MAGIC || v.resp.version != TSO_PROTO_VERSION_AUTH ||
+      v.req_id != req_id || v.resp.redirect_len > kMaxRedirectLen ||
+      len != kTsoV2WireSize + v.resp.redirect_len) {
+    return false;
+  }
+  if (!verify_reply(kc, op, buf, buf + kTsoV2WireSize, v.resp.redirect_len)) {
+    return false;
+  }
+  resp = v.resp;
+  redir.assign(reinterpret_cast<const char*>(buf + kTsoV2WireSize), v.resp.redirect_len);
+  return true;
+}
+
+// 64 bits from the kernel's random source (request id seeds). Falls back to
+// the clock only if getrandom() is unavailable.
+inline uint64_t random_u64() {
+  uint64_t v = 0;
+  size_t got = 0;
+  while (got < sizeof(v)) {
+    ssize_t n = ::getrandom(reinterpret_cast<uint8_t*>(&v) + got, sizeof(v) - got, 0);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      using namespace std::chrono;
+      return v ^ static_cast<uint64_t>(steady_clock::now().time_since_epoch().count()) ^
+             (static_cast<uint64_t>(::getpid()) << 40);
+    }
+    got += static_cast<size_t>(n);
+  }
+  return v;
+}
+
+// Key material that comes with a domain's state from the monitor: the domain
+// keys (in a `tso beacon` reply only) or a client key (`tso client-key`).
+// Never part of DomainSnapshot, which is public.
+struct DomainAuth {
+  bool have_key = false;
+  uint8_t key[kTsoKeyLen] = {};
+  uint64_t key_id = 0;
+  bool have_prev_key = false;
+  uint8_t prev_key[kTsoKeyLen] = {};
+  uint64_t prev_key_id = 0;
+  bool have_client_key = false;
+  uint8_t client_key[kTsoKeyLen] = {};
+  uint64_t client_id = 0;
+
+  DomainAuth() = default;
+  DomainAuth(const DomainAuth&) = delete;
+  DomainAuth& operator=(const DomainAuth&) = delete;
+  ~DomainAuth() { clear(); }
+  void clear() {
+    OPENSSL_cleanse(key, sizeof(key));
+    OPENSSL_cleanse(prev_key, sizeof(prev_key));
+    OPENSSL_cleanse(client_key, sizeof(client_key));
+    have_key = have_prev_key = have_client_key = false;
+    key_id = prev_key_id = client_id = 0;
+  }
+};
+
+inline void cleanse_string(std::string& s) {
+  if (!s.empty()) {
+    OPENSSL_cleanse(s.data(), s.size());
+  }
+  s.clear();
+}
+
 inline uint64_t now_wall_ms() {
   using namespace std::chrono;
   return static_cast<uint64_t>(
@@ -266,9 +436,15 @@ struct MonChannel {
       std::string outs;
       int r = cxx->mon_command(std::string(cmd), std::move(inbl), &outbl, &outs);
       if (out_status) *out_status = std::move(outs);
-      if (r < 0) return r;
-      out_json.assign(outbl.c_str(), outbl.length());
-      return 0;
+      if (r >= 0) {
+        out_json.assign(outbl.c_str(), outbl.length());
+      }
+      // The reply may carry key material (tso beacon, tso client-key): do not
+      // leave it behind in freed memory.
+      if (outbl.length() > 0) {
+        OPENSSL_cleanse(outbl.c_str(), outbl.length());
+      }
+      return r < 0 ? r : 0;
     }
     if (c) {
       const char* cmds[1] = {cmd.c_str()};
@@ -284,7 +460,10 @@ struct MonChannel {
       if (out_status && outs && outslen > 0) {
         out_status->assign(outs, outslen);
       }
-      if (outbuf) ::rados_buffer_free(outbuf);
+      if (outbuf) {
+        if (outlen > 0) OPENSSL_cleanse(outbuf, outlen);
+        ::rados_buffer_free(outbuf);
+      }
       if (outs) ::rados_buffer_free(outs);
       return r;
     }
@@ -321,8 +500,10 @@ inline std::string json_escape(const std::string& in) {
 
 // Depth-aware flat JSON field extractor for TSODomainState replies
 // (reads depth-1 keys only, skipping nested "standbys"/"members" arrays).
-inline bool parse_domain_json(const std::string& json, DomainSnapshot& out) {
+inline bool parse_domain_json(const std::string& json, DomainSnapshot& out,
+                              DomainAuth* auth = nullptr) {
   out = DomainSnapshot{};
+  if (auth) auth->clear();
   int brace_depth = 0;
   int bracket_depth = 0;
   size_t i = 0;
@@ -397,6 +578,17 @@ inline bool parse_domain_json(const std::string& json, DomainSnapshot& out) {
             if (tok == "domain") { out.domain = val; recognized = true; }
             else if (tok == "active_id") { out.active_id = val; recognized = true; }
             else if (tok == "active_addr") { out.active_addr = val; recognized = true; }
+            else if (tok == "auth_key" || tok == "auth_prev_key" || tok == "client_key") {
+              if (auth) {
+                uint8_t* dst = tok == "auth_key" ? auth->key
+                               : tok == "auth_prev_key" ? auth->prev_key : auth->client_key;
+                bool& have = tok == "auth_key" ? auth->have_key
+                             : tok == "auth_prev_key" ? auth->have_prev_key
+                                                      : auth->have_client_key;
+                have = from_hex(val, dst, kTsoKeyLen);
+              }
+              cleanse_string(val);
+            }
           } else if (i < n && (json[i] >= '0' && json[i] <= '9')) {
             uint64_t num = 0;
             bool overflow = false;
@@ -428,12 +620,21 @@ inline bool parse_domain_json(const std::string& json, DomainSnapshot& out) {
             else if (tok == "failover_count") { out.failover_count = num; recognized = true; }
             else if (tok == "mon_grants") { out.mon_grants = num; recognized = true; }
             else if (tok == "draining_epoch") { out.draining_epoch = num; recognized = true; }
+            else if (tok == "auth_key_id") {
+              out.auth_key_id = num;
+              if (auth) auth->key_id = num;
+              recognized = true;
+            }
+            else if (tok == "auth_prev_key_id") { if (auth) auth->prev_key_id = num; }
+            else if (tok == "client_id") { if (auth) auth->client_id = num; }
           } else if (i + 4 <= n && json.compare(i, 4, "true") == 0) {
             i += 4;
             if (tok == "draining") { out.draining = true; recognized = true; }
+            else if (tok == "auth_required") { out.auth_required = true; recognized = true; }
           } else if (i + 5 <= n && json.compare(i, 5, "false") == 0) {
             i += 5;
             if (tok == "draining") { out.draining = false; recognized = true; }
+            else if (tok == "auth_required") { out.auth_required = false; recognized = true; }
           }
         }
       }
@@ -456,6 +657,35 @@ inline int mon_query_status(const MonChannel& mon,
   int r = mon.mon_command(cmd.str(), json);
   if (r < 0) return r;
   if (!parse_domain_json(json, out)) {
+    return -EIO;
+  }
+  return 0;
+}
+
+// The caller's own client key for `domain` (`tso client-key`): the monitor
+// derives it for the global id of the session the command arrives on, and says
+// which id that is (auth.client_id) and under which domain key (auth.key_id).
+// out_status receives the monitor's message on failure.
+inline int mon_fetch_client_key(const MonChannel& mon,
+                                const std::string& domain,
+                                DomainAuth& auth,
+                                std::string* out_status = nullptr) {
+  auth.clear();
+  if (!mon.valid()) return -EINVAL;
+  std::ostringstream cmd;
+  cmd << "{\"prefix\": \"tso client-key\", \"domain\": \"" << json_escape(domain)
+      << "\", \"format\": \"json\"}";
+  std::string json;
+  int r = mon.mon_command(cmd.str(), json, out_status);
+  if (r < 0) {
+    cleanse_string(json);
+    return r;
+  }
+  DomainSnapshot snap;
+  const bool ok = parse_domain_json(json, snap, &auth);
+  cleanse_string(json);
+  if (!ok || !auth.have_client_key || auth.client_id == 0 || auth.key_id == 0) {
+    auth.clear();
     return -EIO;
   }
   return 0;

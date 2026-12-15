@@ -53,6 +53,13 @@ enum {
   l_tso_lease_remaining_ms,
   l_tso_ts_window_remaining_ms,
   l_tso_seq_window_remaining,
+  l_tso_auth_required,
+  l_tso_auth_key_id,
+  l_tso_auth_requests,
+  l_tso_auth_bad_tag,
+  l_tso_auth_unknown_key,
+  l_tso_auth_v1_refused,
+  l_tso_auth_v2_refused,
   l_tso_last,
 };
 
@@ -111,6 +118,23 @@ void TsoDaemonMetrics::start() {
             "Milliseconds of timestamps left in the current window (0 if not active)");
   b.add_u64(l_tso_seq_window_remaining, "seq_window_remaining",
             "Sequence numbers left in the current window (0 if not active)");
+  b.add_u64(l_tso_auth_required, "auth_required",
+            "1 if the domain requires authenticated (version 2) requests, else 0");
+  b.add_u64(l_tso_auth_key_id, "auth_key_id", "Id of the domain's current key (0: none)");
+  b.add_u64_counter(l_tso_auth_requests, "auth_requests",
+                    "Authenticated (version 2) requests with a valid tag");
+  b.add_u64_counter(l_tso_auth_bad_tag, "auth_bad_tag",
+                    "Version 2 requests dropped for a wrong tag (UDP: no answer; "
+                    "TCP: connection closed)");
+  b.add_u64_counter(l_tso_auth_unknown_key, "auth_unknown_key",
+                    "Version 2 requests under a key id this daemon does not have "
+                    "(answered: fetch a new key)");
+  b.add_u64_counter(l_tso_auth_v1_refused, "auth_v1_refused",
+                    "Unauthenticated (version 1) requests refused because the domain "
+                    "requires authentication");
+  b.add_u64_counter(l_tso_auth_v2_refused, "auth_v2_refused",
+                    "Version 2 requests refused because the domain does not require "
+                    "authentication");
   logger_ = b.create_perf_counters();
   cct_->get_perfcounters_collection()->add(logger_);
 
@@ -218,6 +242,13 @@ void TsoDaemonMetrics::publish() {
   logger_->set(l_tso_lease_remaining_ms, st.lease_remaining_ms);
   logger_->set(l_tso_ts_window_remaining_ms, st.ts_window_remaining_ms);
   logger_->set(l_tso_seq_window_remaining, st.seq_window_remaining);
+  logger_->set(l_tso_auth_required, st.auth_required ? 1 : 0);
+  logger_->set(l_tso_auth_key_id, st.auth_key_id);
+  logger_->set(l_tso_auth_requests, st.auth_requests);
+  logger_->set(l_tso_auth_bad_tag, st.auth_bad_tag);
+  logger_->set(l_tso_auth_unknown_key, st.auth_unknown_key);
+  logger_->set(l_tso_auth_v1_refused, st.auth_v1_refused);
+  logger_->set(l_tso_auth_v2_refused, st.auth_v2_refused);
 
   update_service_status(st);
   log_beacon_errors(st);

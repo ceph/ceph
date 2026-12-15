@@ -408,9 +408,9 @@ at once. Log files are ``/var/log/ceph/ceph-client.tso.<id>.log``.
   ``mon r`` and ``tso rw`` for ``tso beacon`` / ``tso status``, without
   granting cluster-wide ``mon rw`` or ``tso fail`` privileges).
 * ``librados-tso`` clients require only ``mon 'allow r'`` (to issue
-  ``tso status``).
-* Administrative operations (``ceph tso fail``, ``ceph tso config``, and
-  ``ceph tso rm``) require ``tso rwx`` (included in ``client.admin`` /
+  ``tso status`` and ``tso client-key``).
+* Administrative operations (``ceph tso fail``, ``ceph tso config``,
+  ``ceph tso rotate-key`` and ``ceph tso rm``) require ``tso rwx`` (included in ``client.admin`` /
   ``mon 'allow *'`` or an explicit ``allow service tso rwx`` grant).
 
 **Administrative commands:**
@@ -426,6 +426,12 @@ at once. Log files are ``/var/log/ceph/ceph-client.tso.<id>.log``.
 
    # Administratively rotate leadership (unconditionally lease-safe two-phase drain->yield)
    ceph tso fail default
+
+   # Require authenticated requests (the default for new domains), or not
+   ceph tso config default --auth-required=true
+
+   # Replace the domain key; run it twice to revoke a leaked key
+   ceph tso rotate-key default
 
    # Delete an idle domain (requires no active leader or live members)
    ceph tso rm my-retired-domain
@@ -450,6 +456,26 @@ handed out are never issued a second time and clients that are still running
 are not confused by an epoch that starts over. Add ``--purge`` only when
 nothing stamped by the old domain is left. Removed names count towards the
 limit of 256 domains until they are purged.
+
+**Authentication.** In a domain with ``auth_required`` (the default for new
+domains; ``ceph tso status`` shows it with the current ``auth_key_id``),
+every request and reply carries a 16-byte HMAC-SHA256 tag under a key that
+the monitors derive for the client's CephX global id (``tso client-key``,
+which the library calls; it needs only ``mon 'allow r'``). Daemons get the
+domain key in their beacon replies. Clients therefore need CephX (not
+``auth_none`` or Kerberos); with anything else, allocation fails with
+``-EACCES``. A domain with ``auth_required=false`` speaks the unauthenticated
+version 1 protocol, and clients follow a change of the setting by themselves:
+a running client re-reads the setting at least every 30 s
+(``ClientConfig::auth_off_recheck_ms``), so after
+``ceph tso config <domain> --auth-required=true`` it is protected within that
+interval, provided it can reach a monitor (restart clients that were running
+before the switch to be certain).
+``ceph tso rotate-key`` replaces the domain key without interrupting clients;
+the previous key stays valid until the next rotation, so revoking a leaked
+key takes **two** rotations. Keys of daemons (``profile tso``) can obtain the
+domain key and must be protected accordingly. Details are in the
+developer documentation (``doc/dev/tso.rst``).
 
 **After a monitor election** the new MON leader does not replace an active
 daemon that has stopped sending beacons until ``mon_lease`` (5 s by default)
@@ -525,6 +551,15 @@ counters once a second, so they may be up to a second old:
 ``lease_remaining_ms``        gauges, 0 when not active: what is left of the
 ``ts_window_remaining_ms``    lease, of the timestamp window (in ms of time) and
 ``seq_window_remaining``      of the sequence window
+``auth_required``,            gauges: 1 if the domain requires authentication,
+``auth_key_id``               current domain key id known to the daemon
+``auth_requests``             authenticated requests accepted
+``auth_bad_tag``              requests dropped (UDP) or connections closed (TCP)
+                              for a bad tag or malformed version 2 request
+``auth_unknown_key``          requests under a key id the daemon does not have
+``auth_v1_refused``,          version 1 requests refused in a domain that
+``auth_v2_refused``           requires authentication, and version 2 requests
+                              refused in one that does not
 ============================  =====================================================
 
 **Refused beacons.** A daemon whose beacons the monitor refuses can neither

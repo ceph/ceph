@@ -113,6 +113,13 @@ class TsoAdminSocketHook : public AdminSocketHook {
       f->dump_unsigned("udp_batches", st.udp_batches);
       f->dump_unsigned("udp_packets", st.udp_packets);
       f->dump_unsigned("udp_threads", st.udp_threads);
+      f->dump_bool("auth_required", st.auth_required);
+      f->dump_unsigned("auth_key_id", st.auth_key_id);
+      f->dump_unsigned("auth_requests", st.auth_requests);
+      f->dump_unsigned("auth_bad_tag", st.auth_bad_tag);
+      f->dump_unsigned("auth_unknown_key", st.auth_unknown_key);
+      f->dump_unsigned("auth_v1_refused", st.auth_v1_refused);
+      f->dump_unsigned("auth_v2_refused", st.auth_v2_refused);
       TsoDaemonMetrics::dump_beacon_status(st, f);
       f->close_section();
       return 0;

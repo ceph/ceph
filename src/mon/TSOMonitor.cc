@@ -17,6 +17,7 @@
 #include <limits>
 #include <sstream>
 
+#include "auth/Crypto.h"
 #include "common/Formatter.h"
 #include "common/cmdparse.h"
 #include "common/debug.h"
@@ -24,6 +25,8 @@
 #include "mon/MonMap.h"
 #include "mon/Monitor.h"
 #include "mon/Paxos.h"
+#include "mon/Session.h"
+#include "tso/auth.h"
 
 #define dout_subsys ceph_subsys_mon
 #undef dout_prefix
@@ -70,6 +73,7 @@ class C_TSOReply : public Context {
   std::string msg;
   uint64_t fail_target_epoch;
   bool include_data;
+  bool include_keys;
 
 public:
   C_TSOReply(TSOMonitor* t,
@@ -78,14 +82,16 @@ public:
              std::string f,
              std::string m,
              uint64_t fail_ep = 0,
-             bool data = true)
+             bool data = true,
+             bool keys = false)
       : tmon(t),
         op(std::move(o)),
         domain(std::move(d)),
         format(std::move(f)),
         msg(std::move(m)),
         fail_target_epoch(fail_ep),
-        include_data(data) {}
+        include_data(data),
+        include_keys(keys) {}
 
   void finish(int r) override {
     if (r == -ECANCELED) {
@@ -101,7 +107,8 @@ public:
              dit->second.active_id.empty())) {
           ceph::buffer::list odata;
           if (include_data) {
-            tmon->format_domain_reply(domain, format, /*mon_committed=*/true, odata);
+            tmon->format_domain_reply(domain, format, /*mon_committed=*/true, odata,
+                                      include_keys);
           }
           tmon->mon.reply_command(op, 0, msg, odata, tmon->get_last_committed());
           return;
@@ -112,7 +119,7 @@ public:
     }
     ceph::buffer::list odata;
     if (r == 0 && include_data) {
-      tmon->format_domain_reply(domain, format, /*mon_committed=*/true, odata);
+      tmon->format_domain_reply(domain, format, /*mon_committed=*/true, odata, include_keys);
     }
     tmon->mon.reply_command(op, r, msg, odata, tmon->get_last_committed());
   }
@@ -212,11 +219,30 @@ bool TSOMonitor::leader_quorum_confirmed(ceph::coarse_mono_clock::time_point now
   return (now - acked) < ceph::make_timespan(g_conf()->mon_lease);
 }
 
+// A new domain key from the monitor's cryptographic random source: the
+// current one becomes the previous one, and the key id moves up by one. Run on
+// the leader; the key reaches the other monitors in the committed map.
+void TSOMonitor::rotate_domain_key(TSODomainState& d) {
+  char buf[rados::tso::detail::kTsoKeyLen];
+  g_ceph_context->random()->get_bytes(buf, sizeof(buf));
+  if (!d.auth_key.empty()) {
+    d.auth_prev_key = std::move(d.auth_key);
+    d.auth_prev_key_id = d.auth_key_id;
+  }
+  d.auth_key.assign(buf, sizeof(buf));
+  OPENSSL_cleanse(buf, sizeof(buf));
+  d.auth_key_id += 1;
+}
+
 // The domain's entry in pending_map, created if missing. A domain that takes
 // the name of a removed one continues above the marks `tso rm` kept for it.
+// A new domain requires authentication and gets its first key (id 1): a
+// domain created again gets new keys, never those of the old one.
 TSODomainState& TSOMonitor::get_or_create_domain(const std::string& domain) {
   auto [it, inserted] = pending_map.domains.try_emplace(domain);
   if (inserted) {
+    it->second.auth_required = true;
+    rotate_domain_key(it->second);
     auto rit = pending_map.removed.find(domain);
     if (rit != pending_map.removed.end()) {
       TSODomainState& d = it->second;
@@ -643,7 +669,8 @@ void TSOMonitor::tick() {
 void TSOMonitor::format_domain_reply(const std::string& domain,
                                      const std::string& format,
                                      bool mon_committed,
-                                     ceph::buffer::list& out) const {
+                                     ceph::buffer::list& out,
+                                     bool with_keys) const {
   std::unique_ptr<ceph::Formatter> f(
       ceph::Formatter::create(format, "json-pretty", "json-pretty"));
   if (!domain.empty()) {
@@ -653,6 +680,9 @@ void TSOMonitor::format_domain_reply(const std::string& domain,
     auto it = map.domains.find(domain);
     if (it != map.domains.end()) {
       it->second.dump(f.get(), domain);
+      if (with_keys) {
+        it->second.dump_keys(f.get());
+      }
     } else {
       TSODomainState empty_domain;
       empty_domain.dump(f.get(), domain);
@@ -708,7 +738,12 @@ bool TSOMonitor::preprocess_command(MonOpRequestRef op) {
     return true;
   }
 
-  // Mutating commands (tso beacon, tso fail, tso config, tso rm) route to leader prepare_command
+  if (prefix == "tso client-key") {
+    return preprocess_client_key(op, cmdmap);
+  }
+
+  // Mutating commands (tso beacon, tso fail, tso config, tso rm, tso
+  // rotate-key) route to leader prepare_command
   return false;
 }
 
@@ -1008,13 +1043,14 @@ bool TSOMonitor::prepare_command(MonOpRequestRef op) {
     if (!need_commit) {
       // Fast keepalive reply: zero MON 2PC quorum commit!
       ceph::buffer::list odata;
-      format_domain_reply(domain, "json", /*mon_committed=*/false, odata);
+      format_domain_reply(domain, "json", /*mon_committed=*/false, odata, /*with_keys=*/true);
       mon.reply_command(op, 0, "", odata, get_last_committed());
       return false;
     }
 
     force_immediate_propose();
-    wait_for_commit(op, new C_TSOReply(this, op, domain, "json", ""));
+    wait_for_commit(op, new C_TSOReply(this, op, domain, "json", "", /*fail_ep=*/0,
+                                       /*data=*/true, /*keys=*/true));
     return true;
   }
 
@@ -1024,6 +1060,8 @@ bool TSOMonitor::prepare_command(MonOpRequestRef op) {
     const int64_t lease_ttl_raw = cmd_getval_or<int64_t>(cmdmap, "lease_ttl_ms", 0);
     const int64_t window_ms_raw = cmd_getval_or<int64_t>(cmdmap, "window_ms", 0);
     const int64_t seq_window_raw = cmd_getval_or<int64_t>(cmdmap, "seq_window", 0);
+    bool auth_required_arg = false;
+    const bool set_auth_required = cmd_getval(cmdmap, "auth_required", auth_required_arg);
     std::string format = cmd_getval_or<std::string>(cmdmap, "format", "json-pretty");
     if (format == "plain") {
       format = "json-pretty";
@@ -1061,6 +1099,16 @@ bool TSOMonitor::prepare_command(MonOpRequestRef op) {
     if (seq_window_raw >= 1000 && seq_window_raw <= kMaxSeqWindow &&
         static_cast<uint64_t>(seq_window_raw) != d.seq_window) {
       d.seq_window = static_cast<uint64_t>(seq_window_raw);
+      need_commit = true;
+    }
+    if (set_auth_required && auth_required_arg != d.auth_required) {
+      d.auth_required = auth_required_arg;
+      // A domain from before authentication has no key yet.
+      if (d.auth_required && d.auth_key.empty()) {
+        rotate_domain_key(d);
+      }
+      dout(2) << __func__ << " domain=" << domain << " auth_required=" << d.auth_required
+              << " key_id=" << d.auth_key_id << dendl;
       need_commit = true;
     }
 
@@ -1131,6 +1179,29 @@ bool TSOMonitor::prepare_command(MonOpRequestRef op) {
 
     force_immediate_propose();
     wait_for_commit(op, new C_TSOReply(this, op, domain, format, reply_msg, target_epoch));
+    return true;
+  }
+
+  if (prefix == "tso rotate-key") {
+    std::string domain;
+    cmd_getval(cmdmap, "domain", domain);
+    std::string format = cmd_getval_or<std::string>(cmdmap, "format", "json-pretty");
+    if (format == "plain") {
+      format = "json-pretty";
+    }
+    auto dit = pending_map.domains.find(domain);
+    if (dit == pending_map.domains.end()) {
+      mon.reply_command(op, -ENOENT, "unknown tso domain: " + domain, get_last_committed());
+      return false;
+    }
+    TSODomainState& d = dit->second;
+    rotate_domain_key(d);
+    dout(2) << __func__ << " rotated the key of tso domain=" << domain
+            << " key_id=" << d.auth_key_id << " (previous " << d.auth_prev_key_id << ")" << dendl;
+    force_immediate_propose();
+    wait_for_commit(op, new C_TSOReply(this, op, domain, format,
+                                       "rotated the key of tso domain " + domain + " to key id " +
+                                           std::to_string(d.auth_key_id)));
     return true;
   }
 
@@ -1225,4 +1296,59 @@ bool TSOMonitor::prepare_command(MonOpRequestRef op) {
 
   mon.reply_command(op, -EINVAL, "unknown tso command: " + prefix, get_last_committed());
   return false;
+}
+
+// `tso client-key <domain>`: the caller's own client key K_c, derived from the
+// committed domain key for the global id of the session the command came in
+// on, never for an id the caller names. Read-only, answered by any monitor.
+//
+// That global id is the one the monitor's authentication assigned (or let the
+// client reclaim with proof of its ticket) and copied into the session in
+// Monitor::dispatch_op(); librados reports the same id as its instance id.
+// Sessions whose id is not established that way get no key: a forwarded
+// request (no global id), and sessions in global_id_status NONE (auth_none,
+// krb: the id is whatever the client claims) or RECLAIM_INSECURE (reclaimed
+// without proof).
+bool TSOMonitor::preprocess_client_key(MonOpRequestRef op, const cmdmap_t& cmdmap) {
+  std::string domain;
+  cmd_getval(cmdmap, "domain", domain);
+  MonSession* session = op->get_session();
+  if (!session || session->global_id == 0 || session->proxy_con) {
+    mon.reply_command(op, -EACCES, "tso client-key: this session has no global id of its own",
+                      get_last_committed());
+    return true;
+  }
+  if (session->global_id_status == global_id_status_t::NONE ||
+      session->global_id_status == global_id_status_t::RECLAIM_INSECURE) {
+    mon.reply_command(op, -EACCES,
+                      "tso client-key: this session's global id is not established by cephx",
+                      get_last_committed());
+    return true;
+  }
+  auto it = map.domains.find(domain);
+  if (it == map.domains.end()) {
+    mon.reply_command(op, -ENOENT, "unknown tso domain: " + domain, get_last_committed());
+    return true;
+  }
+  const TSODomainState& d = it->second;
+  if (d.auth_key.empty()) {
+    mon.reply_command(op, -ENOENT, "tso domain " + domain + " has no key", get_last_committed());
+    return true;
+  }
+  uint8_t kc[rados::tso::detail::kTsoKeyLen];
+  rados::tso::detail::derive_client_key(reinterpret_cast<const uint8_t*>(d.auth_key.data()),
+                                        d.auth_key.size(), session->global_id, kc);
+  std::unique_ptr<ceph::Formatter> f(ceph::Formatter::create("json"));
+  f->open_object_section("tso_client_key");
+  f->dump_string("domain", domain);
+  f->dump_bool("auth_required", d.auth_required);
+  f->dump_unsigned("auth_key_id", d.auth_key_id);
+  f->dump_unsigned("client_id", session->global_id);
+  f->dump_string("client_key", rados::tso::detail::to_hex(kc, sizeof(kc)));
+  f->close_section();
+  OPENSSL_cleanse(kc, sizeof(kc));
+  ceph::buffer::list odata;
+  f->flush(odata);
+  mon.reply_command(op, 0, "", odata, get_last_committed());
+  return true;
 }

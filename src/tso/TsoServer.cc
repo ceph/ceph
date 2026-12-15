@@ -19,6 +19,7 @@
 #include <condition_variable>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -43,6 +44,36 @@ constexpr size_t kMaxTcpConns = 4096;
 constexpr size_t kMaxTcpInBuf = 256 * 1024;
 constexpr size_t kMaxTcpOutBuf = 1024 * 1024;
 constexpr uint64_t kTcpIdleTimeoutMs = 60000;
+
+// Per-thread cache of derived client keys K_c (one HMAC each to derive, and
+// two more SHA-256 blocks to precompute), direct-mapped and bounded: no lock,
+// no allocation once the thread has made it. `serial` names the domain key a
+// K_c was derived from (unique within this Server, never 0).
+struct ClientKeyCache {
+  static constexpr size_t kSize = 512;
+  struct Entry {
+    uint64_t serial = 0;
+    uint64_t client_id = 0;
+    HmacKey kc;
+  };
+  Entry entries[kSize];
+
+  ~ClientKeyCache() { OPENSSL_cleanse(entries, sizeof(entries)); }
+
+  const HmacKey& get(const HmacKey& kd, uint64_t serial, uint64_t client_id) {
+    uint64_t h = (client_id ^ (serial << 40)) * 0x9E3779B97F4A7C15ULL;
+    Entry& e = entries[(h >> 32) & (kSize - 1)];
+    if (e.serial != serial || e.client_id != client_id) {
+      uint8_t raw[kTsoKeyLen];
+      derive_client_key(kd, client_id, raw);
+      hmac_key_init(e.kc, raw, sizeof(raw));
+      OPENSSL_cleanse(raw, sizeof(raw));
+      e.serial = serial;
+      e.client_id = client_id;
+    }
+    return e.kc;
+  }
+};
 
 std::string default_member_id() {
   char hbuf[128] = {};
@@ -207,6 +238,15 @@ struct Server::Impl {
     s.udp_threads = static_cast<uint32_t>(udp_fds_.size());
     for (const auto& slot : reply_slots_) {
       s.not_active_replies += slot.not_active.load(std::memory_order_relaxed);
+      s.auth_requests += slot.auth_ok.load(std::memory_order_relaxed);
+      s.auth_bad_tag += slot.auth_bad_tag.load(std::memory_order_relaxed);
+      s.auth_unknown_key += slot.auth_unknown_key.load(std::memory_order_relaxed);
+      s.auth_v1_refused += slot.auth_v1_refused.load(std::memory_order_relaxed);
+      s.auth_v2_refused += slot.auth_v2_refused.load(std::memory_order_relaxed);
+    }
+    if (const AuthState* ast = auth_.load(std::memory_order_acquire)) {
+      s.auth_required = ast->required;
+      s.auth_key_id = ast->has_cur ? ast->cur_id : 0;
     }
     s.beacons_sent = beacons_sent_.load(std::memory_order_relaxed);
     s.beacons_failed = beacons_failed_.load(std::memory_order_relaxed);
@@ -270,12 +310,10 @@ struct Server::Impl {
     resp.version = TSO_PROTO_VERSION;
     redirect_out.clear();
 
+    // The protocol version (and, for version 2, the tag) has been checked by
+    // gate_request(); the in-process local_alloc_*() calls need neither.
     if (req.magic != TSO_MAGIC) {
       resp.status = TSO_ERR_BAD_REQ;
-      return;
-    }
-    if (req.version != TSO_PROTO_VERSION) {
-      resp.status = TSO_ERR_UNSUPPORTED_VERSION;
       return;
     }
 
@@ -428,6 +466,187 @@ struct Server::Impl {
     }
 
     resp.status = TSO_ERR_BAD_REQ;
+  }
+
+  // What the monitor's last beacon reply said about authentication: whether
+  // the domain requires it and its current and previous key. Immutable once
+  // published; the beacon thread publishes a new one when anything changes
+  // and keeps every one it published until the Server goes away (they change
+  // only with a rotation or `tso config`), so readers need no lock.
+  struct AuthState {
+    bool required = false;
+    bool has_cur = false;
+    uint64_t cur_id = 0;
+    uint64_t cur_serial = 0;
+    uint8_t cur_raw[kTsoKeyLen] = {};
+    HmacKey cur;
+    bool has_prev = false;
+    uint64_t prev_id = 0;
+    uint64_t prev_serial = 0;
+    uint8_t prev_raw[kTsoKeyLen] = {};
+    HmacKey prev;
+    ~AuthState() { OPENSSL_cleanse(this, sizeof(*this)); }
+  };
+
+  // What to do with a request, see gate_request().
+  enum Gate : uint8_t {
+    GATE_DROP = 0,        // no answer (UDP); close the connection (TCP)
+    GATE_SERVE_V1 = 1,
+    GATE_SERVE_V2 = 2,    // tag valid
+    GATE_REFUSE = 3,      // TSO_ERR_UNSUPPORTED_VERSION, in version 1
+    GATE_KEY_UNKNOWN = 4, // TSO_ERR_KEY_UNKNOWN, in version 2
+  };
+
+  // Per-thread tallies of the gate, added to the thread's ReplySlot.
+  struct GateCounts {
+    uint64_t ok = 0, bad_tag = 0, unknown_key = 0, v1_refused = 0, v2_refused = 0;
+  };
+
+  // Classifies one request of `len` bytes, decodes it into req / req_id and,
+  // for version 2, leaves the client key to answer with in `kc`.
+  //
+  // Domain requires authentication: version 2 with a valid tag under the
+  // current or the previous key is served; with a wrong tag (or a bad magic)
+  // dropped; under another key id answered TSO_ERR_KEY_UNKNOWN; any other
+  // version refused. Otherwise version 1 is served as before authentication
+  // and anything else refused.
+  static Gate gate_request(const AuthState* st, const uint8_t* wire, size_t len,
+                           ClientKeyCache& cache, TsoRequest& req, uint64_t& req_id,
+                           HmacKey& kc, GateCounts& gc) {
+    if (len < kTsoReqWireSize) {
+      return GATE_DROP;
+    }
+    decode_request(wire, req);
+    req_id = len >= kTsoUdpReqWireSize ? get_le64(wire + kTsoReqWireSize) : 0;
+    const bool required = st && st->required;
+    if (!required) {
+      if (req.version == TSO_PROTO_VERSION || req.magic != TSO_MAGIC) {
+        return GATE_SERVE_V1;  // a bad magic is answered TSO_ERR_BAD_REQ, as before
+      }
+      if (req.version == TSO_PROTO_VERSION_AUTH) {
+        ++gc.v2_refused;
+      }
+      return GATE_REFUSE;
+    }
+    if (req.magic != TSO_MAGIC) {
+      ++gc.bad_tag;
+      return GATE_DROP;
+    }
+    if (req.version != TSO_PROTO_VERSION_AUTH) {
+      ++gc.v1_refused;
+      return GATE_REFUSE;
+    }
+    if (len < kTsoV2WireSize) {
+      ++gc.bad_tag;
+      return GATE_DROP;
+    }
+    const uint64_t client_id = get_le64(wire + 40);
+    const uint32_t key_id = req.reserved;
+    const HmacKey* kd = nullptr;
+    uint64_t serial = 0;
+    if (st->has_cur && key_id == st->cur_id) {
+      kd = &st->cur;
+      serial = st->cur_serial;
+    } else if (st->has_prev && key_id == st->prev_id) {
+      kd = &st->prev;
+      serial = st->prev_serial;
+    }
+    if (!kd) {
+      ++gc.unknown_key;
+      if (!st->has_cur) {
+        return GATE_DROP;
+      }
+      kc = cache.get(st->cur, st->cur_serial, client_id);
+      return GATE_KEY_UNKNOWN;
+    }
+    const HmacKey& k = cache.get(*kd, serial, client_id);
+    if (!verify_request(k, wire)) {
+      ++gc.bad_tag;
+      return GATE_DROP;
+    }
+    kc = k;
+    ++gc.ok;
+    return GATE_SERVE_V2;
+  }
+
+  // Encodes the answer to a request the gate let through into `out` (room for
+  // kTsoV2WireSize + kMaxRedirectLen bytes); returns its length. `udp`: the
+  // version 1 reply carries the request id (TCP's does not).
+  static size_t encode_reply(Gate g, bool udp, const AuthState* st, const TsoRequest& req,
+                             uint64_t req_id, const HmacKey& kc, const TsoResponse& resp,
+                             const std::string& redir, uint8_t* out) {
+    const size_t rlen = redir.size() <= kMaxRedirectLen ? redir.size() : 0;
+    if (g == GATE_SERVE_V2 || g == GATE_KEY_UNKNOWN) {
+      TsoV2Response r;
+      r.resp = resp;
+      r.resp.version = TSO_PROTO_VERSION_AUTH;
+      r.resp.redirect_len = static_cast<uint16_t>(rlen);
+      r.resp.reserved = static_cast<uint32_t>(st->cur_id);
+      r.req_id = req_id;
+      encode_v2_response(r, out);
+      if (rlen) std::memcpy(out + kTsoV2WireSize, redir.data(), rlen);
+      sign_reply(kc, req.op, out, out + kTsoV2WireSize, rlen);
+      return kTsoV2WireSize + rlen;
+    }
+    TsoResponse r = resp;
+    r.version = TSO_PROTO_VERSION;
+    r.redirect_len = static_cast<uint16_t>(rlen);
+    size_t hdr = kTsoRespWireSize;
+    if (udp) {
+      TsoUdpResponse u;
+      u.resp = r;
+      u.req_id = req_id;
+      encode_udp_response(u, out);
+      hdr = kTsoUdpRespWireSize;
+    } else {
+      encode_response(r, out);
+    }
+    if (rlen) std::memcpy(out + hdr, redir.data(), rlen);
+    return hdr + rlen;
+  }
+
+  // Applies the authentication part of a beacon reply (beacon thread only).
+  void apply_auth(const DomainSnapshot& snap, const DomainAuth& a) {
+    const AuthState* old = auth_.load(std::memory_order_acquire);
+    auto same_key = [](bool has, const uint8_t* raw, bool has2, const uint8_t* raw2) {
+      return has == has2 && (!has || std::memcmp(raw, raw2, kTsoKeyLen) == 0);
+    };
+    if (old && old->required == snap.auth_required &&
+        old->cur_id == a.key_id && same_key(old->has_cur, old->cur_raw, a.have_key, a.key) &&
+        old->prev_id == a.prev_key_id &&
+        same_key(old->has_prev, old->prev_raw, a.have_prev_key, a.prev_key)) {
+      return;
+    }
+    auto st = std::make_unique<AuthState>();
+    st->required = snap.auth_required;
+    // A key keeps its serial (and its cached client keys) when it moves from
+    // current to previous.
+    auto serial_of = [&](const uint8_t* raw) -> uint64_t {
+      if (old && old->has_cur && std::memcmp(old->cur_raw, raw, kTsoKeyLen) == 0) {
+        return old->cur_serial;
+      }
+      if (old && old->has_prev && std::memcmp(old->prev_raw, raw, kTsoKeyLen) == 0) {
+        return old->prev_serial;
+      }
+      return ++key_serial_;
+    };
+    if (a.have_key) {
+      st->has_cur = true;
+      st->cur_id = a.key_id;
+      std::memcpy(st->cur_raw, a.key, kTsoKeyLen);
+      hmac_key_init(st->cur, a.key, kTsoKeyLen);
+      st->cur_serial = serial_of(a.key);
+    }
+    if (a.have_prev_key) {
+      st->has_prev = true;
+      st->prev_id = a.prev_key_id;
+      std::memcpy(st->prev_raw, a.prev_key, kTsoKeyLen);
+      hmac_key_init(st->prev, a.prev_key, kTsoKeyLen);
+      st->prev_serial = serial_of(a.prev_key);
+    }
+    std::lock_guard<std::mutex> lk(auth_mu_);
+    auth_.store(st.get(), std::memory_order_release);
+    auth_history_.push_back(std::move(st));
   }
 
   MonChannel mon_;
@@ -850,9 +1069,13 @@ struct Server::Impl {
     }
 
     DomainSnapshot snap;
-    if (!parse_domain_json(json, snap)) {
+    DomainAuth auth;
+    const bool parsed = parse_domain_json(json, snap, &auth);
+    cleanse_string(json);
+    if (!parsed) {
       return;
     }
+    apply_auth(snap, auth);
     apply_snapshot(snap, send_start_ms);
   }
 
@@ -994,6 +1217,9 @@ struct Server::Impl {
   }
 
   void tcp_io_loop() {
+    auto key_cache = std::make_unique<ClientKeyCache>();
+    HmacKey kc;
+    alignas(8) uint8_t wire_resp[kTsoV2WireSize + kMaxRedirectLen];
     std::unordered_map<int, ConnState> conns;
     std::vector<struct pollfd> pfds;
     uint64_t last_idle_sweep_ms = now_mono_ms();
@@ -1091,36 +1317,52 @@ struct Server::Impl {
             }
           }
 
+          const AuthState* st = auth_.load(std::memory_order_acquire);
+          GateCounts gc;
           while (!dead && !cs.close_after_flush &&
                  (cs.in_buf.size() - cs.in_off) >= kTsoReqWireSize) {
+            const uint8_t* in = reinterpret_cast<const uint8_t*>(cs.in_buf.data() + cs.in_off);
+            // Version 2 requests are 64 bytes on TCP too, version 1 ones 32.
+            const size_t need = (in[4] == TSO_PROTO_VERSION_AUTH) ? kTsoV2WireSize : kTsoReqWireSize;
+            if (cs.in_buf.size() - cs.in_off < need) {
+              break;
+            }
             TsoRequest req;
-            decode_request(reinterpret_cast<const uint8_t*>(cs.in_buf.data() + cs.in_off), req);
-            cs.in_off += kTsoReqWireSize;
+            uint64_t req_id = 0;
+            const Gate g = gate_request(st, in, need, *key_cache, req, req_id, kc, gc);
+            cs.in_off += need;
+            if (g == GATE_DROP) {
+              // A wrong tag: no answer, and the stream is not to be trusted.
+              dead = true;
+              break;
+            }
 
             TsoResponse resp;
             std::string redir;
-            handle_request(req, resp, redir, now_m);
+            if (g == GATE_SERVE_V1 || g == GATE_SERVE_V2) {
+              handle_request(req, resp, redir, now_m);
+            } else {
+              resp.status = (g == GATE_KEY_UNKNOWN) ? TSO_ERR_KEY_UNKNOWN
+                                                    : TSO_ERR_UNSUPPORTED_VERSION;
+            }
             if (is_not_active_reply(resp)) {
               count_not_active(kTcpReplySlot, 1);
             }
-            uint8_t wire_resp[kTsoRespWireSize];
-            encode_response(resp, wire_resp);
-
-            const size_t add_len = kTsoRespWireSize + redir.size();
+            const size_t add_len =
+                encode_reply(g, /*udp=*/false, st, req, req_id, kc, resp, redir, wire_resp);
             if ((cs.out_buf.size() - cs.out_off) + add_len > kMaxTcpOutBuf) {
               dead = true;
               break;
             }
-            cs.out_buf.append(reinterpret_cast<const char*>(wire_resp), kTsoRespWireSize);
-            if (!redir.empty()) {
-              cs.out_buf.append(redir);
-            }
-            if (resp.status == TSO_ERR_BAD_REQ || resp.status == TSO_ERR_UNSUPPORTED_VERSION) {
+            cs.out_buf.append(reinterpret_cast<const char*>(wire_resp), add_len);
+            if (resp.status == TSO_ERR_BAD_REQ || resp.status == TSO_ERR_UNSUPPORTED_VERSION ||
+                resp.status == TSO_ERR_KEY_UNKNOWN) {
               // Close TCP connection after flushing error to prevent stream desync.
               cs.close_after_flush = true;
               break;
             }
           }
+          count_gate(kTcpReplySlot, gc);
 
           if (cs.in_off == cs.in_buf.size()) {
             cs.in_buf.clear();
@@ -1189,13 +1431,18 @@ struct Server::Impl {
   // std::atomic::fetch_add(sum) (uses recvmmsg/sendmmsg on Linux, portable fallback elsewhere).
   void udp_io_loop(int ufd, size_t slot) {
     constexpr int VLEN = 64;
-    alignas(8) uint8_t rx_wire[VLEN][kTsoUdpReqWireSize];
-    TsoUdpRequest rx_reqs[VLEN];
+    // Room for a version 2 request; a version 1 request is the first 40 bytes.
+    alignas(8) uint8_t rx_wire[VLEN][kTsoV2WireSize];
+    TsoRequest rx_reqs[VLEN];
+    uint64_t rx_req_ids[VLEN];
+    Gate rx_gate[VLEN];
+    HmacKey rx_kc[VLEN];  // version 2: the client key to answer with
     size_t rx_lens[VLEN];
     struct sockaddr_storage rx_addrs[VLEN];
     socklen_t rx_addrlens[VLEN];
+    auto key_cache = std::make_unique<ClientKeyCache>();
 
-    alignas(8) uint8_t tx_wire[VLEN][kTsoUdpRespWireSize + kMaxRedirectLen];
+    alignas(8) uint8_t tx_wire[VLEN][kTsoV2WireSize + kMaxRedirectLen];
     size_t tx_lens[VLEN];
     int tx_src_idx[VLEN];
 
@@ -1208,7 +1455,7 @@ struct Server::Impl {
     std::memset(tx_msgs, 0, sizeof(tx_msgs));
     for (int i = 0; i < VLEN; ++i) {
       rx_iovs[i].iov_base = rx_wire[i];
-      rx_iovs[i].iov_len = kTsoUdpReqWireSize;
+      rx_iovs[i].iov_len = kTsoV2WireSize;
       rx_msgs[i].msg_hdr.msg_iov = &rx_iovs[i];
       rx_msgs[i].msg_hdr.msg_iovlen = 1;
       rx_msgs[i].msg_hdr.msg_name = &rx_addrs[i];
@@ -1266,7 +1513,7 @@ struct Server::Impl {
 #else
           while (n < VLEN) {
             rx_addrlens[n] = sizeof(rx_addrs[n]);
-            ssize_t rn = ::recvfrom(ufd, rx_wire[n], kTsoUdpReqWireSize, MSG_DONTWAIT,
+            ssize_t rn = ::recvfrom(ufd, rx_wire[n], kTsoV2WireSize, MSG_DONTWAIT,
                                     reinterpret_cast<struct sockaddr*>(&rx_addrs[n]),
                                     &rx_addrlens[n]);
             if (rn <= 0) break;
@@ -1290,20 +1537,24 @@ struct Server::Impl {
           const bool leader_ok = (!stopping_.load(std::memory_order_acquire) &&
                                   ep > 0 && dl > 0 && batch_now_m < dl);
 
+          // Authentication gate: one look at the auth state per batch; a
+          // packet that fails it is dropped here (or answered by the fallback
+          // path below with the refusal) and never reaches an allocation.
+          const AuthState* st = auth_.load(std::memory_order_acquire);
+          GateCounts gc;
           for (int i = 0; i < n; ++i) {
-            if (rx_lens[i] >= kTsoUdpReqWireSize) {
-              decode_udp_request(rx_wire[i], rx_reqs[i]);
-            }
+            rx_gate[i] = rx_lens[i] >= kTsoUdpReqWireSize
+                             ? gate_request(st, rx_wire[i], rx_lens[i], *key_cache, rx_reqs[i],
+                                            rx_req_ids[i], rx_kc[i], gc)
+                             : GATE_DROP;
           }
+          count_gate(slot, gc);
 
           int tx_cnt = 0;
-          auto push_tx = [&](int src_i, const TsoUdpResponse& uresp, const std::string& rd) {
-            encode_udp_response(uresp, tx_wire[tx_cnt]);
-            size_t len = kTsoUdpRespWireSize;
-            if (!rd.empty() && rd.size() <= kMaxRedirectLen) {
-              std::memcpy(tx_wire[tx_cnt] + kTsoUdpRespWireSize, rd.data(), rd.size());
-              len += rd.size();
-            }
+          auto push_tx = [&](int src_i, const TsoResponse& resp, const std::string& rd) {
+            const size_t len = encode_reply(rx_gate[src_i], /*udp=*/true, st, rx_reqs[src_i],
+                                            rx_req_ids[src_i], rx_kc[src_i], resp, rd,
+                                            tx_wire[tx_cnt]);
             tx_lens[tx_cnt] = len;
             tx_src_idx[tx_cnt] = src_i;
 #ifdef __linux__
@@ -1321,11 +1572,17 @@ struct Server::Impl {
           // thread's own slot.
           uint64_t not_active = 0;
           auto emit_fallback = [&](int i) {
-            TsoUdpResponse uresp{};
-            uresp.req_id = rx_reqs[i].req_id;
-            handle_request(rx_reqs[i].req, uresp.resp, redir, batch_now_m, batch_phys);
-            not_active += is_not_active_reply(uresp.resp);
-            push_tx(i, uresp, redir);
+            TsoResponse resp{};
+            if (rx_gate[i] == GATE_SERVE_V1 || rx_gate[i] == GATE_SERVE_V2) {
+              handle_request(rx_reqs[i], resp, redir, batch_now_m, batch_phys);
+            } else {
+              redir.clear();
+              resp.magic = TSO_MAGIC;
+              resp.status = (rx_gate[i] == GATE_KEY_UNKNOWN) ? TSO_ERR_KEY_UNKNOWN
+                                                             : TSO_ERR_UNSUPPORTED_VERSION;
+            }
+            not_active += is_not_active_reply(resp);
+            push_tx(i, resp, redir);
           };
 
           if (leader_ok) {
@@ -1339,11 +1596,13 @@ struct Server::Impl {
             int n_other = 0;
 
             for (int i = 0; i < n; ++i) {
-              if (rx_lens[i] < kTsoUdpReqWireSize) {
+              if (rx_gate[i] == GATE_DROP) {
                 continue;
               }
-              const TsoRequest& rq = rx_reqs[i].req;
-              if (rq.magic == TSO_MAGIC && rq.version == TSO_PROTO_VERSION &&
+              const TsoRequest& rq = rx_reqs[i];
+              const bool servable = (rx_gate[i] == GATE_SERVE_V1 || rx_gate[i] == GATE_SERVE_V2) &&
+                                    rq.magic == TSO_MAGIC;
+              if (servable &&
                   rq.expected_epoch <= ep &&
                   rq.op == TSO_OP_ALLOC_TS &&
                   min_ts_acceptable(rq.min_ts, batch_upper, batch_phys)) {
@@ -1355,7 +1614,7 @@ struct Server::Impl {
                   tso_max_floor = rq.min_ts + 1;
                 }
                 ++n_tso;
-              } else if (rq.magic == TSO_MAGIC && rq.version == TSO_PROTO_VERSION &&
+              } else if (servable &&
                          rq.expected_epoch <= ep &&
                          rq.op == TSO_OP_ALLOC_READ_TS &&
                          min_ts_acceptable(rq.min_ts, batch_upper, batch_phys)) {
@@ -1363,7 +1622,7 @@ struct Server::Impl {
                 if (rq.min_ts > 0 && rq.min_ts + 1 > read_max_floor) {
                   read_max_floor = rq.min_ts + 1;
                 }
-              } else if (rq.magic == TSO_MAGIC && rq.version == TSO_PROTO_VERSION &&
+              } else if (servable &&
                          rq.expected_epoch <= ep &&
                          rq.op == TSO_OP_ALLOC_SEQ) {
                 uint32_t b = std::max<uint32_t>(1, std::min<uint32_t>(rq.batch_size, 65536));
@@ -1386,17 +1645,12 @@ struct Server::Impl {
                 for (int k = 0; k < n_tso; ++k) {
                   const int i = tso_idx[k];
                   const uint32_t b = tso_cnts[k];
-                  TsoUdpResponse ur{};
-                  ur.resp.magic = TSO_MAGIC;
-                  ur.resp.version = TSO_PROTO_VERSION;
-                  ur.resp.status = TSO_OK;
-                  ur.resp.redirect_len = 0;
-                  ur.resp.count = b;
-                  ur.resp.reserved = 0;
-                  ur.resp.epoch = ep;
-                  ur.resp.base_val = cursor;
-                  ur.resp.upper_val = upper;
-                  ur.req_id = rx_reqs[i].req_id;
+                  TsoResponse ur{};
+                  ur.status = TSO_OK;
+                  ur.count = b;
+                  ur.epoch = ep;
+                  ur.base_val = cursor;
+                  ur.upper_val = upper;
                   cursor += b;
                   push_tx(i, ur, kEmptyRedir);
                 }
@@ -1414,17 +1668,12 @@ struct Server::Impl {
                                       /*is_read=*/true, static_cast<uint64_t>(n_read))) {
                 for (int k = 0; k < n_read; ++k) {
                   const int i = read_idx[k];
-                  TsoUdpResponse ur{};
-                  ur.resp.magic = TSO_MAGIC;
-                  ur.resp.version = TSO_PROTO_VERSION;
-                  ur.resp.status = TSO_OK;
-                  ur.resp.redirect_len = 0;
-                  ur.resp.count = 1;
-                  ur.resp.reserved = 0;
-                  ur.resp.epoch = ep;
-                  ur.resp.base_val = read_ts;
-                  ur.resp.upper_val = upper;
-                  ur.req_id = rx_reqs[i].req_id;
+                  TsoResponse ur{};
+                  ur.status = TSO_OK;
+                  ur.count = 1;
+                  ur.epoch = ep;
+                  ur.base_val = read_ts;
+                  ur.upper_val = upper;
                   push_tx(i, ur, kEmptyRedir);
                 }
               } else {
@@ -1442,17 +1691,12 @@ struct Server::Impl {
                 for (int k = 0; k < n_seq; ++k) {
                   const int i = seq_idx[k];
                   const uint32_t b = seq_cnts[k];
-                  TsoUdpResponse ur{};
-                  ur.resp.magic = TSO_MAGIC;
-                  ur.resp.version = TSO_PROTO_VERSION;
-                  ur.resp.status = TSO_OK;
-                  ur.resp.redirect_len = 0;
-                  ur.resp.count = b;
-                  ur.resp.reserved = 0;
-                  ur.resp.epoch = ep;
-                  ur.resp.base_val = cursor;
-                  ur.resp.upper_val = upper;
-                  ur.req_id = rx_reqs[i].req_id;
+                  TsoResponse ur{};
+                  ur.status = TSO_OK;
+                  ur.count = b;
+                  ur.epoch = ep;
+                  ur.base_val = cursor;
+                  ur.upper_val = upper;
                   cursor += b;
                   push_tx(i, ur, kEmptyRedir);
                 }
@@ -1468,7 +1712,7 @@ struct Server::Impl {
             }
           } else {
             for (int i = 0; i < n; ++i) {
-              if (rx_lens[i] < kTsoUdpReqWireSize) continue;
+              if (rx_gate[i] == GATE_DROP) continue;
               emit_fallback(i);
             }
           }
@@ -1552,6 +1796,11 @@ struct Server::Impl {
   std::condition_variable beacon_cv_;
   bool beacon_wake_ = false;
 
+  std::atomic<const AuthState*> auth_{nullptr};
+  std::mutex auth_mu_;  // auth_history_
+  std::vector<std::unique_ptr<AuthState>> auth_history_;
+  uint64_t key_serial_ = 0;  // beacon thread
+
  public:
   // Counters for ceph-tso's perf counters, kept off the allocation path:
   // requests that are refused are counted by the thread that answers them,
@@ -1561,11 +1810,28 @@ struct Server::Impl {
   static constexpr size_t kLocalReplySlot = 33;
   struct alignas(64) ReplySlot {
     std::atomic<uint64_t> not_active{0};
+    std::atomic<uint64_t> auth_ok{0};
+    std::atomic<uint64_t> auth_bad_tag{0};
+    std::atomic<uint64_t> auth_unknown_key{0};
+    std::atomic<uint64_t> auth_v1_refused{0};
+    std::atomic<uint64_t> auth_v2_refused{0};
   };
   ReplySlot reply_slots_[34];
 
   static bool is_not_active_reply(const TsoResponse& r) {
     return r.status == TSO_NOT_LEADER || r.status == TSO_LEASE_EXPIRED;
+  }
+  // One writer per slot (UDP thread, TCP thread): plain stores.
+  void count_gate(size_t slot, const GateCounts& gc) {
+    auto add = [](std::atomic<uint64_t>& c, uint64_t n) {
+      if (n) c.store(c.load(std::memory_order_relaxed) + n, std::memory_order_relaxed);
+    };
+    ReplySlot& r = reply_slots_[slot];
+    add(r.auth_ok, gc.ok);
+    add(r.auth_bad_tag, gc.bad_tag);
+    add(r.auth_unknown_key, gc.unknown_key);
+    add(r.auth_v1_refused, gc.v1_refused);
+    add(r.auth_v2_refused, gc.v2_refused);
   }
   void count_not_active(size_t slot, uint64_t n) {
     auto& c = reply_slots_[slot].not_active;

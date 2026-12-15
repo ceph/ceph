@@ -20,6 +20,7 @@
 #include <cstring>
 #include <deque>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <new>
 #include <string>
@@ -80,10 +81,6 @@ struct ThreadUdpCache {
     }
     CachedUdpSock fresh;
     fresh.last_used = use_clock;
-    fresh.req_seq = (now_mono_ns() ^
-                     (client_id * 0x9E3779B97F4A7C15ULL) ^
-                     (static_cast<uint64_t>(::getpid()) << 32)) |
-                    1ULL;
     return entries.emplace(client_id, fresh).first->second;
   }
 
@@ -118,6 +115,9 @@ struct ClientCore {
     }
     if (cfg_.failover_timeout_ms == 0) {
       cfg_.failover_timeout_ms = 30000;
+    }
+    if (cfg_.auth_off_recheck_ms < kAuthRefreshIntervalMs) {
+      cfg_.auth_off_recheck_ms = kAuthRefreshIntervalMs;
     }
     if (cfg_.rpc_timeout_ms == 0) {
       cfg_.rpc_timeout_ms = 100;
@@ -256,8 +256,21 @@ struct ClientCore {
     s.redirects = redirects_.load(std::memory_order_relaxed);
     s.mon_refreshes = mon_refreshes_.load(std::memory_order_relaxed);
     s.last_epoch = max_seen_epoch_.load(std::memory_order_relaxed);
+    s.auth_required = auth_mode_.load(std::memory_order_acquire) == AUTH_ON;
+    if (const ClientAuthKey* k = auth_key_.load(std::memory_order_acquire)) {
+      s.auth_key_id = k->key_id;
+      s.auth_client_id = k->client_id;
+    }
+    s.auth_rpcs = auth_rpcs_.load(std::memory_order_relaxed);
+    s.auth_rejected_replies = auth_rejected_.load(std::memory_order_relaxed);
+    s.auth_hint_refreshes = auth_hint_refreshes_.load(std::memory_order_relaxed);
+    s.auth_mode_rechecks = auth_mode_rechecks_.load(std::memory_order_relaxed);
+    s.auth_key_fetches = auth_key_fetches_.load(std::memory_order_relaxed);
+    s.auth_key_fetch_failures = auth_key_fetch_failures_.load(std::memory_order_relaxed);
     std::lock_guard<std::mutex> lk(leader_mu_);
     s.leader_addr = leader_addr_;
+    s.auth_last_error = auth_last_error_;
+    s.auth_last_error_str = auth_last_error_str_;
     return s;
   }
 
@@ -330,6 +343,209 @@ struct ClientCore {
     return true;
   }
 
+  // ---- Authentication (protocol version 2) ----------------------------------
+  //
+  // The domain's mode comes with every domain state read from the monitor;
+  // the client key K_c from `tso client-key`. Both are published for the
+  // lock-free hot path: auth_mode_ as an atomic, the key as a pointer to an
+  // immutable ClientAuthKey that is kept until the client goes away (a new
+  // one is made only when the key really changes, i.e. per rotation).
+  enum AuthMode : int { AUTH_UNKNOWN = 0, AUTH_OFF = 1, AUTH_ON = 2 };
+  static constexpr uint64_t kAuthRefreshIntervalMs = 1000;
+
+  struct ClientAuthKey {
+    uint64_t key_id = 0;
+    uint64_t client_id = 0;
+    uint8_t raw[kTsoKeyLen] = {};
+    HmacKey kc;
+    ~ClientAuthKey() { OPENSSL_cleanse(this, sizeof(*this)); }
+  };
+
+  void record_auth_error_locked(int r, std::string msg) {
+    auth_last_error_ = r;
+    auth_last_error_str_ = std::move(msg);
+    auth_key_fetch_failures_.fetch_add(1, std::memory_order_relaxed);
+  }
+
+  // Fetches this client's key from the monitor (under leader_mu_).
+  int fetch_key_locked() {
+    last_key_fetch_ms_ = now_mono_ms();
+    DomainAuth a;
+    std::string status;
+    int r = mon_fetch_client_key(mon_, cfg_.domain, a, &status);
+    if (r < 0) {
+      record_auth_error_locked(r, status.empty() ? "tso client-key failed" : status);
+      return r;
+    }
+    auth_key_fetches_.fetch_add(1, std::memory_order_relaxed);
+    auth_last_error_ = 0;
+    auth_last_error_str_.clear();
+    const ClientAuthKey* cur = auth_key_.load(std::memory_order_acquire);
+    if (cur && cur->key_id == a.key_id && cur->client_id == a.client_id &&
+        std::memcmp(cur->raw, a.client_key, kTsoKeyLen) == 0) {
+      return 0;
+    }
+    auto k = std::make_unique<ClientAuthKey>();
+    k->key_id = a.key_id;
+    k->client_id = a.client_id;
+    std::memcpy(k->raw, a.client_key, kTsoKeyLen);
+    hmac_key_init(k->kc, a.client_key, kTsoKeyLen);
+    auth_key_.store(k.get(), std::memory_order_release);
+    auth_keys_.push_back(std::move(k));
+    return 0;
+  }
+
+  // The authentication part of a domain state read from the monitor (under
+  // leader_mu_). refetch_key: fetch the key even if its id did not change (at
+  // most once per kAuthRefreshIntervalMs): a domain removed and created again
+  // starts its key ids over.
+  void apply_auth_snapshot_locked(const DomainSnapshot& snap, bool refetch_key) {
+    last_mode_read_ms_.store(now_mono_ms(), std::memory_order_release);
+    if (!snap.auth_required) {
+      auth_mode_.store(AUTH_OFF, std::memory_order_release);
+      return;
+    }
+    auth_mode_.store(AUTH_ON, std::memory_order_release);
+    const ClientAuthKey* k = auth_key_.load(std::memory_order_acquire);
+    const uint64_t now_m = now_mono_ms();
+    const bool stale = !k || k->key_id != snap.auth_key_id;
+    if (stale || (refetch_key && now_m - last_key_fetch_ms_ >= kAuthRefreshIntervalMs)) {
+      fetch_key_locked();
+    }
+  }
+
+  // The key to tag requests with in AUTH_ON mode; fetched if there is none.
+  // A client that cannot get one fails with the monitor's error (asking the
+  // monitor again at most once per kAuthRefreshIntervalMs).
+  int get_client_key(const ClientAuthKey*& out) {
+    out = auth_key_.load(std::memory_order_acquire);
+    if (out) return 0;
+    std::lock_guard<std::mutex> lk(leader_mu_);
+    out = auth_key_.load(std::memory_order_acquire);
+    if (out) return 0;
+    if (auth_last_error_ != 0 && now_mono_ms() - last_key_fetch_ms_ < kAuthRefreshIntervalMs) {
+      return auth_last_error_;
+    }
+    int r = fetch_key_locked();
+    out = auth_key_.load(std::memory_order_acquire);
+    return out ? 0 : (r < 0 ? r : -EIO);
+  }
+
+  // A verified reply says the daemon's current key id is newer than ours.
+  void maybe_rekey(uint64_t daemon_key_id) {
+    std::lock_guard<std::mutex> lk(leader_mu_);
+    const ClientAuthKey* k = auth_key_.load(std::memory_order_acquire);
+    if (k && k->key_id >= daemon_key_id) return;
+    if (now_mono_ms() - last_key_fetch_ms_ < kAuthRefreshIntervalMs) return;
+    fetch_key_locked();
+  }
+
+  // A reply that was not acted upon (not authenticated, or refusing our
+  // protocol version). Its only use: re-read the domain state and the key
+  // from the monitor, at most once per kAuthRefreshIntervalMs.
+  void auth_hint() {
+    const uint64_t now_m = now_mono_ms();
+    uint64_t last = last_hint_ms_.load(std::memory_order_relaxed);
+    if (last != 0 && now_m - last < kAuthRefreshIntervalMs) return;
+    if (!last_hint_ms_.compare_exchange_strong(last, now_m, std::memory_order_acq_rel)) return;
+    auth_hint_refreshes_.fetch_add(1, std::memory_order_relaxed);
+    std::string addr;
+    uint64_t gen = 0;
+    ensure_leader_or_refresh(leader_gen_.load(std::memory_order_acquire), "",
+                             /*force_mon_refresh=*/true, addr, gen, /*refetch_key=*/true);
+  }
+
+  // In AUTH_OFF mode: whether the domain state was last read from the
+  // monitor more than cfg_.auth_off_recheck_ms ago; if so, one caller (at
+  // most once per kAuthRefreshIntervalMs) re-reads it and returns true. This
+  // is what bounds how long a running client keeps speaking version 1 after
+  // `tso config <domain> auth_required=true` when something between it and
+  // the daemon suppresses the daemon's refusals. waited_ms receives how long
+  // the re-read took, when one was made.
+  bool recheck_auth_off(uint64_t* waited_ms = nullptr) {
+    const uint64_t now_m = now_mono_ms();
+    const uint64_t last = last_mode_read_ms_.load(std::memory_order_acquire);
+    if (now_m < last || now_m - last < cfg_.auth_off_recheck_ms) {
+      return false;
+    }
+    // One re-read at a time. The monitors answer `tso status` only while they
+    // have a quorum, so during an election (or for as long as the quorum is
+    // lost, with rados_mon_op_timeout unset) the caller that makes the
+    // re-read waits. Callers that find it in flight go on in version 1
+    // instead of queueing up behind it, one more every second.
+    if (mode_recheck_busy_.load(std::memory_order_acquire)) return false;
+    uint64_t claim = mode_recheck_claim_ms_.load(std::memory_order_relaxed);
+    if (claim != 0 && (now_m < claim || now_m - claim < kAuthRefreshIntervalMs)) return false;
+    if (mode_recheck_busy_.exchange(true, std::memory_order_acq_rel)) return false;
+    struct Release {
+      std::atomic<bool>& busy;
+      ~Release() { busy.store(false, std::memory_order_release); }
+    } release{mode_recheck_busy_};
+    if (!mode_recheck_claim_ms_.compare_exchange_strong(claim, now_m, std::memory_order_acq_rel)) {
+      return false;
+    }
+    auth_mode_rechecks_.fetch_add(1, std::memory_order_relaxed);
+    std::string addr;
+    uint64_t gen = 0;
+    ensure_leader_or_refresh(leader_gen_.load(std::memory_order_acquire), "",
+                             /*force_mon_refresh=*/true, addr, gen);
+    if (waited_ms) *waited_ms = now_mono_ms() - now_m;
+    return true;
+  }
+
+  // A reply refusing the protocol version we spoke (TSO_ERR_UNSUPPORTED_VERSION:
+  // the domain's mode changed) or our key (TSO_ERR_KEY_UNKNOWN: it was
+  // rotated twice): re-read both from the monitor and retry. Returns 1 if the
+  // caller should retry.
+  int on_refused_version(const TsoResponse& resp) {
+    if (resp.status != TSO_ERR_UNSUPPORTED_VERSION && resp.status != TSO_ERR_KEY_UNKNOWN) {
+      return 0;
+    }
+    auth_hint();
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    return 1;
+  }
+
+  // Request bytes for one attempt: version 2 (64 bytes, tagged) with a key,
+  // else version 1 (UDP: 40 bytes with the request id; TCP: 32 without).
+  static size_t build_request(TsoOp op, uint32_t batch_size, uint64_t expected_epoch,
+                              uint64_t min_ts, uint64_t req_id, bool udp,
+                              const ClientAuthKey* ak, uint8_t out[kTsoV2WireSize]) {
+    TsoRequest req{};
+    req.magic = TSO_MAGIC;
+    req.version = TSO_PROTO_VERSION;
+    req.op = static_cast<uint8_t>(op);
+    req.batch_size = batch_size;
+    req.expected_epoch = expected_epoch;
+    req.min_ts = min_ts;
+    if (ak) {
+      TsoV2Request v;
+      v.req = req;
+      v.req.version = TSO_PROTO_VERSION_AUTH;
+      v.req.reserved = static_cast<uint32_t>(ak->key_id);
+      v.req_id = req_id;
+      v.client_id = ak->client_id;
+      encode_v2_request(v, out);
+      sign_request(ak->kc, out);
+      return kTsoV2WireSize;
+    }
+    if (udp) {
+      TsoUdpRequest u;
+      u.req = req;
+      u.req_id = req_id;
+      encode_udp_request(u, out);
+      return kTsoUdpReqWireSize;
+    }
+    encode_request(req, out);
+    return kTsoReqWireSize;
+  }
+
+  static bool accept_v2_reply(const ClientAuthKey& ak, TsoOp op, uint64_t req_id,
+                              const uint8_t* buf, size_t len,
+                              TsoResponse& resp, std::string& redir) {
+    return check_v2_reply(ak.kc, static_cast<uint8_t>(op), req_id, buf, len, resp, redir);
+  }
+
   void get_leader_snapshot(std::string& addr_out, uint64_t& gen_out) const {
     std::lock_guard<std::mutex> lk(leader_mu_);
     addr_out = leader_addr_;
@@ -341,7 +557,8 @@ struct ClientCore {
                                 const std::string& redirect_hint,
                                 bool force_mon_refresh,
                                 std::string& addr_out,
-                                uint64_t& gen_out) {
+                                uint64_t& gen_out,
+                                bool refetch_key = false) {
     std::lock_guard<std::mutex> lk(leader_mu_);
     uint64_t cur_gen = leader_gen_.load(std::memory_order_acquire);
     if (!force_mon_refresh && cur_gen != seen_gen && !leader_addr_.empty()) {
@@ -382,6 +599,7 @@ struct ClientCore {
     if (snap.epoch > 0) {
       atomic_fetch_max(max_seen_epoch_, snap.epoch);
     }
+    apply_auth_snapshot_locked(snap, refetch_key);
     if (snap.active_addr != leader_addr_) {
       leader_addr_ = snap.active_addr;
       cur_gen = leader_gen_.fetch_add(1, std::memory_order_acq_rel) + 1;
@@ -401,7 +619,7 @@ struct ClientCore {
                  uint64_t& out_base,
                  uint32_t& out_count,
                  uint64_t* out_epoch) {
-    const uint64_t deadline = now_mono_ms() + cfg_.failover_timeout_ms;
+    uint64_t deadline = now_mono_ms() + cfg_.failover_timeout_ms;
     int empty_mon_polls = 0;
     int consecutive_redirects = 0;
     int consecutive_udp_timeouts = 0;
@@ -451,23 +669,45 @@ struct ClientCore {
           continue;
         }
         sock.leader_gen = gen;
+        // Every socket starts its request ids at a random point.
+        sock.req_seq = random_u64();
+      }
+
+      // Authentication mode of the domain: learnt with its state from the
+      // monitor, before the first request. AUTH_ON never sends version 1.
+      const int mode = auth_mode_.load(std::memory_order_acquire);
+      if (mode == AUTH_UNKNOWN) {
+        std::string addr;
+        uint64_t gen = 0;
+        ensure_leader_or_refresh(sock.leader_gen, "", /*force_mon_refresh=*/true, addr, gen);
+        if (auth_mode_.load(std::memory_order_acquire) == AUTH_UNKNOWN) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        }
+        continue;
+      }
+      uint64_t recheck_waited_ms = 0;
+      if (mode == AUTH_OFF && recheck_auth_off(&recheck_waited_ms)) {
+        // The re-read waits for as long as the monitors have no quorum; that
+        // wait does not come out of this request's failover budget.
+        deadline += recheck_waited_ms;
+        continue;  // the mode (and the leader) may have changed
+      }
+      const ClientAuthKey* ak = nullptr;
+      if (mode == AUTH_ON) {
+        int kr = get_client_key(ak);
+        if (kr < 0) {
+          return kr;
+        }
       }
 
       const uint64_t my_req_id = ++sock.req_seq;
-      TsoUdpRequest ureq{};
-      ureq.req.magic = TSO_MAGIC;
-      ureq.req.version = TSO_PROTO_VERSION;
-      ureq.req.op = static_cast<uint8_t>(op);
-      ureq.req.batch_size = batch_size;
-      ureq.req.expected_epoch = max_seen_epoch_.load(std::memory_order_relaxed);
-      ureq.req.min_ts = (op == TSO_OP_ALLOC_SEQ) ? 0ULL : call_floor;
-      ureq.req_id = my_req_id;
+      uint8_t wire_req[kTsoV2WireSize];
+      const size_t req_len = build_request(
+          op, batch_size, max_seen_epoch_.load(std::memory_order_relaxed),
+          (op == TSO_OP_ALLOC_SEQ) ? 0ULL : call_floor, my_req_id, /*udp=*/true, ak, wire_req);
 
-      uint8_t wire_req[kTsoUdpReqWireSize];
-      encode_udp_request(ureq, wire_req);
-
-      ssize_t sn = ::send(sock.fd, wire_req, kTsoUdpReqWireSize, MSG_NOSIGNAL);
-      if (sn != static_cast<ssize_t>(kTsoUdpReqWireSize)) {
+      ssize_t sn = ::send(sock.fd, wire_req, req_len, MSG_NOSIGNAL);
+      if (sn != static_cast<ssize_t>(req_len)) {
         ::close(sock.fd);
         sock.fd = -1;
         std::string addr;
@@ -476,24 +716,59 @@ struct ClientCore {
         continue;
       }
 
-      uint8_t rbuf[kTsoUdpRespWireSize + kMaxRedirectLen];
+      // Wait for the reply to this request until the attempt times out.
+      // Anything else that arrives meanwhile is ignored (and, in AUTH_ON mode,
+      // counted): a forged or replayed datagram can neither end the wait
+      // early nor extend it.
+      uint8_t rbuf[kTsoV2WireSize + kMaxRedirectLen];
       TsoResponse resp{};
       std::string redir;
       bool got_match = false;
+      bool rejected_any = false;
       int last_recv_err = 0;
-
-      for (int tries = 0; tries < 4; ++tries) {
-        ssize_t rn = ::recv(sock.fd, rbuf, sizeof(rbuf), 0);
+      const uint64_t attempt_deadline_ns = now_mono_ns() + cfg_.rpc_timeout_ms * 1000000ULL;
+      for (bool first = true;; first = false) {
+        ssize_t rn;
+        if (first) {
+          rn = ::recv(sock.fd, rbuf, sizeof(rbuf), 0);  // SO_RCVTIMEO: rpc_timeout_ms
+        } else {
+          const uint64_t now_ns = now_mono_ns();
+          if (now_ns >= attempt_deadline_ns) {
+            last_recv_err = EAGAIN;
+            break;
+          }
+          struct pollfd pfd {sock.fd, POLLIN, 0};
+          const int wait_ms = static_cast<int>((attempt_deadline_ns - now_ns + 999999ULL) / 1000000ULL);
+          int pr = ::poll(&pfd, 1, wait_ms);
+          if (pr < 0 && errno == EINTR) continue;
+          if (pr <= 0) {
+            last_recv_err = EAGAIN;
+            break;
+          }
+          rn = ::recv(sock.fd, rbuf, sizeof(rbuf), MSG_DONTWAIT);
+          if (rn < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) continue;
+        }
         if (rn < 0) {
           last_recv_err = errno;
           break;
         }
+        if (ak) {
+          if (accept_v2_reply(*ak, op, my_req_id, rbuf, static_cast<size_t>(rn), resp, redir)) {
+            got_match = true;
+            break;
+          }
+          auth_rejected_.fetch_add(1, std::memory_order_relaxed);
+          rejected_any = true;
+          continue;
+        }
         if (rn < static_cast<ssize_t>(kTsoUdpRespWireSize)) {
-          break;
+          continue;
         }
         TsoUdpResponse uresp{};
         decode_udp_response(rbuf, uresp);
         if (uresp.resp.magic != TSO_MAGIC || uresp.resp.version != TSO_PROTO_VERSION) {
+          // e.g. a version 2 reply: the domain's mode may have changed
+          rejected_any = true;
           continue;
         }
         if (uresp.req_id != my_req_id) {
@@ -512,6 +787,9 @@ struct ClientCore {
       }
 
       if (!got_match) {
+        if (rejected_any) {
+          auth_hint();
+        }
         // On transient UDP packet loss (timeout without ECONNREFUSED), retry directly
         // against the same leader once before querying ceph-mon so random drops never
         // amplify into MON control-plane load.
@@ -524,7 +802,8 @@ struct ClientCore {
         std::string addr;
         uint64_t gen = 0;
         const uint64_t prev_gen = sock.leader_gen;
-        ensure_leader_or_refresh(prev_gen, "", /*force_mon_refresh=*/true, addr, gen);
+        ensure_leader_or_refresh(prev_gen, "", /*force_mon_refresh=*/true, addr, gen,
+                                 /*refetch_key=*/ak != nullptr);
         if (gen == prev_gen) {
           // Leader has not changed yet (e.g. dead leader returning instant ECONNREFUSED);
           // back off briefly so we don't spin waiting for MON lease expiry.
@@ -533,6 +812,15 @@ struct ClientCore {
         continue;
       }
       consecutive_udp_timeouts = 0;
+      if (ak) {
+        auth_rpcs_.fetch_add(1, std::memory_order_relaxed);
+        if (resp.reserved > ak->key_id) {
+          maybe_rekey(resp.reserved);  // the daemon has a newer key: switch to it
+        }
+      }
+      if (int ar = on_refused_version(resp); ar > 0) {
+        continue;
+      }
 
       if (resp.status == TSO_OK && resp.count > 0) {
         // P1-1 & L-3: Strict > call_floor for ALL ops (incl. alloc_read_ts) + count/overflow bounds
@@ -699,7 +987,7 @@ struct ClientCore {
                         uint64_t& out_base,
                         uint32_t& out_count,
                         uint64_t* out_epoch) {
-    const uint64_t deadline = now_mono_ms() + cfg_.failover_timeout_ms;
+    uint64_t deadline = now_mono_ms() + cfg_.failover_timeout_ms;
     const int tcp_to_ms = static_cast<int>(std::max<uint64_t>(600, cfg_.rpc_timeout_ms));
     int empty_mon_polls = 0;
     int consecutive_redirects = 0;
@@ -744,67 +1032,104 @@ struct ClientCore {
           continue;
         }
         tcp_leader_gen_ = gen;
+        tcp_req_seq_ = random_u64();  // every connection starts at a random request id
       }
 
-      TsoRequest req{};
-      req.magic = TSO_MAGIC;
-      req.version = TSO_PROTO_VERSION;
-      req.op = static_cast<uint8_t>(op);
-      req.batch_size = batch_size;
-      req.expected_epoch = max_seen_epoch_.load(std::memory_order_acquire);
-      req.min_ts = (op == TSO_OP_ALLOC_SEQ) ? 0ULL : call_floor;
+      const int mode = auth_mode_.load(std::memory_order_acquire);
+      if (mode == AUTH_UNKNOWN) {
+        std::string addr;
+        uint64_t gen = 0;
+        ensure_leader_or_refresh(tcp_leader_gen_, "", /*force_mon_refresh=*/true, addr, gen);
+        if (auth_mode_.load(std::memory_order_acquire) == AUTH_UNKNOWN) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        }
+        continue;
+      }
+      uint64_t recheck_waited_ms = 0;
+      if (mode == AUTH_OFF && recheck_auth_off(&recheck_waited_ms)) {
+        // The re-read waits for as long as the monitors have no quorum; that
+        // wait does not come out of this request's failover budget.
+        deadline += recheck_waited_ms;
+        continue;  // the mode (and the leader) may have changed
+      }
+      const ClientAuthKey* ak = nullptr;
+      if (mode == AUTH_ON) {
+        int kr = get_client_key(ak);
+        if (kr < 0) {
+          return kr;
+        }
+      }
 
-      uint8_t wire_req[kTsoReqWireSize];
-      encode_request(req, wire_req);
+      const uint64_t my_req_id = ++tcp_req_seq_;
+      uint8_t wire_req[kTsoV2WireSize];
+      const size_t req_len = build_request(
+          op, batch_size, max_seen_epoch_.load(std::memory_order_acquire),
+          (op == TSO_OP_ALLOC_SEQ) ? 0ULL : call_floor, my_req_id, /*udp=*/false, ak, wire_req);
 
-      if (!send_all(tcp_fd_, wire_req, kTsoReqWireSize)) {
+      auto drop_connection = [&](bool refetch_key) {
         uint64_t failed_gen = tcp_leader_gen_;
         close_tcp_sock_locked();
         std::string addr;
         uint64_t gen = 0;
-        ensure_leader_or_refresh(failed_gen, "", /*force_mon_refresh=*/true, addr, gen);
+        ensure_leader_or_refresh(failed_gen, "", /*force_mon_refresh=*/true, addr, gen,
+                                 refetch_key);
+      };
+
+      // A reply not acted upon: close the connection, take it as a hint
+      // (rate-limited) and reconnect to the same address.
+      auto reject_connection = [&]() {
+        close_tcp_sock_locked();
+        auth_hint();
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      };
+
+      if (!send_all(tcp_fd_, wire_req, req_len)) {
+        drop_connection(false);
         continue;
       }
 
-      uint8_t wire_resp[kTsoRespWireSize];
+      // Version 2: a 64-byte reply, then the redirect, all under the tag;
+      // anything else closes the connection (counted, and a hint to re-read
+      // the domain's state and key from the monitor).
+      uint8_t wire_resp[kTsoV2WireSize + kMaxRedirectLen];
       TsoResponse resp{};
-      if (!recv_all(tcp_fd_, wire_resp, kTsoRespWireSize)) {
-        uint64_t failed_gen = tcp_leader_gen_;
-        close_tcp_sock_locked();
-        std::string addr;
-        uint64_t gen = 0;
-        ensure_leader_or_refresh(failed_gen, "", /*force_mon_refresh=*/true, addr, gen);
+      std::string redir;
+      const size_t hdr_len = ak ? kTsoV2WireSize : kTsoRespWireSize;
+      if (!recv_all(tcp_fd_, wire_resp, hdr_len)) {
+        drop_connection(ak != nullptr);
         continue;
       }
       decode_response(wire_resp, resp);
-      if (resp.magic != TSO_MAGIC || resp.version != TSO_PROTO_VERSION) {
-        uint64_t failed_gen = tcp_leader_gen_;
-        close_tcp_sock_locked();
-        std::string addr;
-        uint64_t gen = 0;
-        ensure_leader_or_refresh(failed_gen, "", /*force_mon_refresh=*/true, addr, gen);
+      const uint8_t want_version = ak ? TSO_PROTO_VERSION_AUTH : TSO_PROTO_VERSION;
+      if (resp.magic != TSO_MAGIC || resp.version != want_version ||
+          resp.redirect_len > kMaxRedirectLen) {
+        if (ak) auth_rejected_.fetch_add(1, std::memory_order_relaxed);
+        reject_connection();
         continue;
       }
-
-      std::string redir;
-      if (resp.redirect_len > 0) {
-        if (resp.redirect_len > kMaxRedirectLen) {
-          uint64_t failed_gen = tcp_leader_gen_;
-          close_tcp_sock_locked();
-          std::string addr;
-          uint64_t gen = 0;
-          ensure_leader_or_refresh(failed_gen, "", /*force_mon_refresh=*/true, addr, gen);
+      if (resp.redirect_len > 0 &&
+          !recv_all(tcp_fd_, wire_resp + hdr_len, resp.redirect_len)) {
+        drop_connection(ak != nullptr);
+        continue;
+      }
+      if (ak) {
+        TsoResponse vresp;
+        if (!accept_v2_reply(*ak, op, my_req_id, wire_resp, hdr_len + resp.redirect_len,
+                             vresp, redir)) {
+          auth_rejected_.fetch_add(1, std::memory_order_relaxed);
+          reject_connection();
           continue;
         }
-        redir.resize(resp.redirect_len);
-        if (!recv_all(tcp_fd_, redir.data(), resp.redirect_len)) {
-          uint64_t failed_gen = tcp_leader_gen_;
-          close_tcp_sock_locked();
-          std::string addr;
-          uint64_t gen = 0;
-          ensure_leader_or_refresh(failed_gen, "", /*force_mon_refresh=*/true, addr, gen);
-          continue;
+        auth_rpcs_.fetch_add(1, std::memory_order_relaxed);
+        if (resp.reserved > ak->key_id) {
+          maybe_rekey(resp.reserved);
         }
+      } else {
+        redir.assign(reinterpret_cast<const char*>(wire_resp + hdr_len), resp.redirect_len);
+      }
+      if (on_refused_version(resp) > 0) {
+        close_tcp_sock_locked();
+        continue;
       }
 
       if (resp.status == TSO_OK && resp.count > 0) {
@@ -899,6 +1224,23 @@ struct ClientCore {
   std::mutex tcp_mu_;
   int tcp_fd_ = -1;
   uint64_t tcp_leader_gen_ = 0;
+  uint64_t tcp_req_seq_ = 0;
+
+  // Authentication (see ClientAuthKey). auth_keys_, last_key_fetch_ms_ and
+  // auth_last_error* are under leader_mu_.
+  std::atomic<int> auth_mode_{AUTH_UNKNOWN};
+  std::atomic<const ClientAuthKey*> auth_key_{nullptr};
+  std::vector<std::unique_ptr<ClientAuthKey>> auth_keys_;
+  uint64_t last_key_fetch_ms_ = 0;
+  int auth_last_error_ = 0;
+  std::string auth_last_error_str_;
+  std::atomic<uint64_t> last_hint_ms_{0};
+  // When the domain state was last read from the monitor, and when a caller
+  // last claimed the periodic re-read of AUTH_OFF mode (recheck_auth_off()).
+  std::atomic<uint64_t> last_mode_read_ms_{0};
+  std::atomic<uint64_t> mode_recheck_claim_ms_{0};
+  // True while one caller is inside that re-read (it can wait on the monitors).
+  std::atomic<bool> mode_recheck_busy_{false};
 
   std::mutex batch_mu_;
   std::condition_variable batch_cv_;
@@ -917,6 +1259,12 @@ struct ClientCore {
   std::atomic<uint64_t> read_ts_allocs_{0};
   std::atomic<uint64_t> redirects_{0};
   std::atomic<uint64_t> mon_refreshes_{0};
+  std::atomic<uint64_t> auth_rpcs_{0};
+  std::atomic<uint64_t> auth_rejected_{0};
+  std::atomic<uint64_t> auth_hint_refreshes_{0};
+  std::atomic<uint64_t> auth_mode_rechecks_{0};
+  std::atomic<uint64_t> auth_key_fetches_{0};
+  std::atomic<uint64_t> auth_key_fetch_failures_{0};
 };
 
 } // namespace detail

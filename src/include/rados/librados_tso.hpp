@@ -51,6 +51,11 @@ struct DomainSnapshot {
   uint64_t mon_grants = 0;
   uint64_t draining_epoch = 0;
   bool draining = false;
+  // Whether clients must use the authenticated protocol (version 2) with this
+  // domain, and the id of its current key. The keys themselves are never part
+  // of the domain's state as `tso status` shows it.
+  bool auth_required = false;
+  uint64_t auth_key_id = 0;
   bool valid = false;
 };
 
@@ -122,6 +127,21 @@ struct ServerStats {
   uint64_t lease_remaining_ms = 0;
   uint64_t ts_window_remaining_ms = 0;
   uint64_t seq_window_remaining = 0;
+  // Authentication (version 2 protocol), from the monitor's last answer:
+  // whether the domain requires it and the id of the current key (0: none).
+  bool auth_required = false;
+  uint64_t auth_key_id = 0;
+  // Version 2 requests served (tag valid).
+  uint64_t auth_requests = 0;
+  // Requests refused: version 2 with a wrong tag (dropped without an answer
+  // on UDP, connection closed on TCP); version 2 under a key id this member
+  // does not have (answered TSO_ERR_KEY_UNKNOWN); version 1 while the domain
+  // requires authentication, and version 2 while it does not (both answered
+  // TSO_ERR_UNSUPPORTED_VERSION in version 1).
+  uint64_t auth_bad_tag = 0;
+  uint64_t auth_unknown_key = 0;
+  uint64_t auth_v1_refused = 0;
+  uint64_t auth_v2_refused = 0;
 };
 
 /*
@@ -184,6 +204,11 @@ struct ClientConfig {
   uint64_t rpc_timeout_ms = 100;
   Server* local_server = nullptr;
   bool coalesce_tcp = true;
+  // While the domain does not require authentication, re-read its state from
+  // the monitor at least this often (ms; values under 1000 count as 1000), so
+  // that a switch to auth_required=true protects a running client within
+  // this interval even if every refusal from the daemon is suppressed.
+  uint64_t auth_off_recheck_ms = 30000;
 };
 
 struct ClientStats {
@@ -195,6 +220,28 @@ struct ClientStats {
   uint64_t mon_refreshes = 0;
   uint64_t last_epoch = 0;
   std::string leader_addr;
+  // Authentication: whether this client uses the authenticated protocol
+  // (version 2) for its domain, the id of its key (0: none) and the client id
+  // the key belongs to (the cephx global id the monitor knows this client by).
+  bool auth_required = false;
+  uint64_t auth_key_id = 0;
+  uint64_t auth_client_id = 0;
+  // RPCs answered by a reply whose tag checked out.
+  uint64_t auth_rpcs = 0;
+  // Replies not acted upon because they were not a version 2 reply with a
+  // valid tag for the request sent (forged, replayed, cross-wired, version 1,
+  // tampered); and how many times one of them made the client re-read the
+  // domain state and its key from the monitor (at most about once a second).
+  uint64_t auth_rejected_replies = 0;
+  uint64_t auth_hint_refreshes = 0;
+  // Periodic re-reads of the domain state while authentication was off.
+  uint64_t auth_mode_rechecks = 0;
+  // Client keys fetched from the monitor, failed fetches, and the last
+  // failure (negative errno and the monitor's message).
+  uint64_t auth_key_fetches = 0;
+  uint64_t auth_key_fetch_failures = 0;
+  int auth_last_error = 0;
+  std::string auth_last_error_str;
 };
 
 /*

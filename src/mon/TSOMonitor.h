@@ -88,16 +88,20 @@ public:
 
   const TSOMap& get_map() const { return map; }
 
+  // with_keys: also the domain keys (the reply to `tso beacon` only).
   void format_domain_reply(const std::string& domain,
                            const std::string& format,
                            bool mon_committed,
-                           ceph::buffer::list& out) const;
+                           ceph::buffer::list& out,
+                           bool with_keys = false) const;
 
 private:
   static uint64_t now_wall_ms();
   void synchronize_last_beacon();
   bool leader_quorum_confirmed(ceph::coarse_mono_clock::time_point now) const;
   TSODomainState& get_or_create_domain(const std::string& domain);
+  static void rotate_domain_key(TSODomainState& d);
+  bool preprocess_client_key(MonOpRequestRef op, const cmdmap_t& cmdmap);
   bool is_member_live(const std::string& domain,
                       const std::string& member_id,
                       uint64_t instance_id,

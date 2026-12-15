@@ -40,6 +40,17 @@ Tests:
        admin socket's `tso status` (beacon_state, last_beacon_error) and counted
   T14: all monitors stopped (SIGSTOP) for longer than the lease TTL: `tso status` shows
        beacon_state "waiting", logged once; "ok" and serving again after they resume
+  T15: authenticated wire protocol (version 2): UDP and TCP allocation in version 2 with
+       counters on both sides; a rogue responder on the daemon's own UDP port, replayed,
+       tampered (every field, every bit), cross-wired and forged-redirect replies, requests
+       under another client's key or a made-up id (ceph_test_radostso --mode auth); a domain
+       without authentication in version 1 and switching modes under load; a client of such a
+       domain behind a responder that forges version 1 replies and hides every refusal stops
+       accepting them within its re-read interval after the switch to required; two key rotations
+       under load (--mode auth-rotate); no key material in `tso status`, the map dump, the
+       daemons' admin sockets and perf counters, or the daemon and monitor logs at debug 20;
+       a `mon 'allow r'` key gets its own client key but no beacon reply; keys kept across a
+       monitor restart (and leader change with 3 monitors), new for a re-created domain
 """
 
 import argparse
@@ -65,6 +76,7 @@ class TsoHarness:
         self.work_dir = tempfile.mkdtemp(prefix="ceph_tso_test_",
                                          dir=os.path.dirname(os.path.abspath(self.conf)))
         self.procs = {}
+        self.killed_mons = {}  # name -> argv of monitors a test killed and did not restart
 
     def asok_cmd(self, asok_path, cmd_args, check=True):
         cmd = [self.ceph_bin, "--admin-daemon", asok_path] + cmd_args
@@ -94,7 +106,7 @@ class TsoHarness:
     def start_daemon(self, member_id, domain="default", bind_addr="127.0.0.1:0",
                      lease_ttl_ms=2000, window_ms=10000, heartbeat_ms=250,
                      udp_threads=4, eligible=True, proc_key=None,
-                     ceph_id="admin", keyring_override=None, seq_window=None):
+                     ceph_id="admin", keyring_override=None, seq_window=None, extra_args=None):
         key = proc_key or member_id
         asok = os.path.join(self.work_dir, f"{key}.asok")
         logf = os.path.join(self.work_dir, f"{key}.log")
@@ -116,6 +128,8 @@ class TsoHarness:
         ]
         if seq_window is not None:
             cmd += ["--seq-window", str(seq_window)]
+        if extra_args:
+            cmd += list(extra_args)
         kr = keyring_override if keyring_override is not None else self.keyring
         if kr:
             cmd += ["-k", kr]
@@ -765,7 +779,8 @@ TSO_COUNTERS = (
     "not_active_replies", "ts_window_extensions", "seq_window_extensions", "beacons_sent",
     "beacons_failed", "beacon_failures_in_row", "beacon_ok_age_ms", "beacon_rtt", "beacon_rtt_last", "became_active", "left_active",
     "active", "epoch", "known_epoch", "lease_remaining_ms", "ts_window_remaining_ms",
-    "seq_window_remaining",
+    "seq_window_remaining", "auth_required", "auth_key_id", "auth_requests", "auth_bad_tag",
+    "auth_unknown_key", "auth_v1_refused", "auth_v2_refused",
 )
 
 
@@ -990,6 +1005,224 @@ def run_beacon_wait_tests(h, results):
           f"ok and serving again {back_s}s after the monitors resumed, recovery logged once")
 
 
+def run_auth_tests(h, results):
+    """T15: authentication of the wire protocol (version 2).
+
+    The wire-level cases run in ceph_test_radostso --mode auth / auth-rotate /
+    auth-basic (see there); this drives them on a domain served by ceph-tso
+    daemons and adds what needs the cluster: key material in no output (G4),
+    caps, monitor restart / leader change, removal and re-creation.
+    """
+    print("[T15] Authenticated TSO wire protocol (version 2)...")
+    dom = "t15-auth"
+    h.ceph_cmd(["tso", "rm", dom, "--purge"], check=False)
+    dbg = ["--debug-ceph-tso", "20", "--debug-monc", "20", "--debug-ms", "20",
+           "--debug-auth", "20", "--debug-rados", "20", "--debug-objecter", "20"]
+    kw = dict(domain=dom, lease_ttl_ms=3000, window_ms=10000, heartbeat_ms=250, udp_threads=4)
+
+    def wait_full_quorum(timeout):
+        deadline = time.monotonic() + timeout
+        while True:
+            p = h.ceph_cmd(["quorum_status", "-f", "json", "--connect-timeout", "5"], check=False)
+            if p.returncode == 0 and len(json.loads(p.stdout)["quorum_names"]) == h.mon_count:
+                return json.loads(p.stdout)
+            assert time.monotonic() < deadline, f"T15: no quorum of {h.mon_count} monitors"
+            time.sleep(0.5)
+
+    for m, argv in list(h.killed_mons.items()):  # e.g. by T8
+        subprocess.run(argv, cwd=os.path.dirname(os.path.abspath(h.conf)), check=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        del h.killed_mons[m]
+    wait_full_quorum(120)
+
+    # Monitor logs at debug level 20 while keys are created, rotated, fetched
+    # and handed to daemons. Only what they write from now on is searched.
+    mon_names = [m["name"] for m in json.loads(h.ceph_cmd(["mon", "dump", "-f", "json"]).stdout)["mons"]]
+    mon_logs = {}
+    saved = {}
+    for m in mon_names:
+        lf = h.ceph_cmd(["tell", f"mon.{m}", "config", "get", "log_file", "-f", "json"]).stdout
+        lf = json.loads(lf)["log_file"]
+        mon_logs[m] = (lf, os.path.getsize(lf) if os.path.exists(lf) else 0)
+        saved[m] = {}
+        for opt in ("debug_mon", "debug_paxos", "debug_ms", "debug_auth"):
+            saved[m][opt] = json.loads(h.ceph_cmd(["tell", f"mon.{m}", "config", "get", opt, "-f", "json"]).stdout)[opt]
+            h.ceph_cmd(["tell", f"mon.{m}", "config", "set", opt, "20"])
+
+    _, asok_a = h.start_daemon("auth-a", extra_args=dbg, **kw)
+    st0 = h.wait_leader(dom)
+    _, asok_b = h.start_daemon("auth-b", extra_args=dbg, **kw)
+    assert st0["auth_required"] is True and st0["auth_key_id"] == 1, f"T15: new domain: {st0}"
+
+    # Test 1 (version 2 end to end, UDP and TCP; counters on both sides).
+    b1 = h.run_test_bin(["--mode", "auth-basic", "--domain", dom])
+    assert b1["status"] == "PASS", f"T15 auth-basic: {b1}"
+    rot = h.ceph_cmd(["tso", "rotate-key", dom, "-f", "json"])
+    assert json.loads(rot.stdout)["auth_key_id"] == 2, rot.stdout
+    time.sleep(1.5)
+    b2 = h.run_test_bin(["--mode", "auth-basic", "--domain", dom])
+    assert b2["status"] == "PASS" and b2["key_id"] == 2, f"T15 auth-basic after rotation: {b2}"
+    time.sleep(1.5)
+    perf = {}
+    for m, asok in (("auth-a", asok_a), ("auth-b", asok_b)):
+        perf[m] = asok_request(asok, "perf dump")["tso"]
+        assert perf[m]["auth_required"] == 1 and perf[m]["auth_key_id"] == 2, f"T15: {m}: {perf[m]}"
+    act = h.tso_status(dom)["active_id"]
+    pa = perf[act]
+    assert pa["auth_requests"] >= 2 * 406 and pa["auth_bad_tag"] == 0, f"T15: active counters: {pa}"
+
+    # The keys: K_d (current and previous) from a beacon reply, a K_c of this
+    # CLI session and of the test client, derived here from K_d and compared
+    # with what the monitor hands out.
+    import base64
+    import hashlib
+    import hmac
+    probe = json.loads(h.ceph_cmd(["tso", "beacon", dom, "t15-probe", "127.0.0.1:1", "4242",
+                                   "--eligible=false", "-f", "json"]).stdout)
+    h.ceph_cmd(["tso", "beacon", dom, "t15-probe", "127.0.0.1:1", "4242", "--action", "yield"])
+    kd = bytes.fromhex(probe["auth_key"])
+    kd_prev = bytes.fromhex(probe["auth_prev_key"])
+    assert probe["auth_key_id"] == 2 and probe["auth_prev_key_id"] == 1 and len(kd) == 32
+
+    def kc_of(k, client_id):
+        return hmac.new(k, b"ceph-tso client key v1\x00" + struct.pack("<Q", client_id),
+                        hashlib.sha256).digest()
+
+    ck = json.loads(h.ceph_cmd(["tso", "client-key", dom, "-f", "json"]).stdout)
+    assert bytes.fromhex(ck["client_key"]) == kc_of(kd, ck["client_id"]), "T15: K_c derivation differs"
+    secrets = {"K_d": kd, "K_d(previous)": kd_prev, "K_c(cli)": bytes.fromhex(ck["client_key"]),
+               "K_c(test client)": kc_of(kd, b2["client_id"]),
+               "K_c(test client, key 1)": kc_of(kd_prev, b1["client_id"])}
+
+    def forms(raw):
+        out = {raw.hex(), raw.hex().upper()}
+        for enc in (base64.b64encode, base64.urlsafe_b64encode):
+            s = enc(raw).decode()
+            out |= {s, s.rstrip("=")}
+        return out
+
+    def leaks(text):
+        if isinstance(text, bytes):
+            text = text.decode("latin-1")
+        return [name for name, raw in secrets.items()
+                if raw.decode("latin-1") in text or any(f in text for f in forms(raw))]
+
+    assert leaks(json.dumps(probe)) == ["K_d", "K_d(previous)"], "T15: the leak search does not work"
+    for m in mon_names:
+        for opt, val in saved[m].items():
+            h.ceph_cmd(["tell", f"mon.{m}", "config", "set", opt, str(val)])
+    looked = {
+        "tso status <domain>": h.ceph_cmd(["tso", "status", dom, "-f", "json"]).stdout,
+        "tso status (map dump)": h.ceph_cmd(["tso", "status", "-f", "json"]).stdout,
+        "tso status plain": h.ceph_cmd(["tso", "status"]).stdout,
+        "tso rotate-key output": rot.stdout,
+        "ceph report": h.ceph_cmd(["report"]).stdout + h.ceph_cmd(["report"]).stderr,
+        "health detail": h.ceph_cmd(["health", "detail", "-f", "json"]).stdout,
+    }
+    for m, asok in (("auth-a", asok_a), ("auth-b", asok_b)):
+        for cmd in ("tso status", "perf dump", "config show", "perf schema"):
+            looked[f"{m} asok {cmd}"] = json.dumps(asok_request(asok, cmd, timeout=5.0))
+        with open(os.path.join(h.work_dir, f"{m}.log"), "rb") as f:
+            looked[f"{m} log (debug 20)"] = f.read()
+    for m, (lf, off) in mon_logs.items():
+        with open(lf, "rb") as f:
+            f.seek(off)
+            looked[f"mon.{m} log (debug 20)"] = f.read()
+    log_bytes = sum(len(looked[k]) for k in looked if k.endswith("(debug 20)"))
+    found = {k: leaks(v) for k, v in looked.items() if leaks(v)}
+    assert not found, f"T15 G4: key material found in {found}"
+    assert log_bytes > 100000, f"T15 G4: suspiciously little log at debug 20 ({log_bytes} bytes)"
+
+    # Test 10: a key with only `mon 'allow r'` gets its own client key and
+    # allocates; it cannot obtain the domain key.
+    rk = os.path.join(h.work_dir, "client.t15r.keyring")
+    with open(rk, "w") as f:
+        f.write(h.ceph_cmd(["auth", "get-or-create", "client.t15r", "mon", "allow r"]).stdout)
+    r_basic = h.run_test_bin(["--id", "t15r", "-k", rk, "--mode", "auth-basic", "--domain", dom])
+    assert r_basic["status"] == "PASS" and r_basic["client_id"] == r_basic["instance_id"], r_basic
+    p_b = subprocess.run([h.ceph_bin, "-c", h.conf, "--id", "t15r", "-k", rk, "tso", "beacon", dom,
+                          "t15-r", "127.0.0.1:1", "4243", "--eligible=false", "-f", "json"],
+                         capture_output=True, text=True)
+    assert p_b.returncode != 0 and "auth_key" not in p_b.stdout and not leaks(p_b.stdout + p_b.stderr), (
+        f"T15: `mon allow r` obtained a beacon reply: rc={p_b.returncode} {p_b.stderr}")
+
+    # Tests 2-6 and 8 (wire level, rogue responder, proxy), test 7 (rotation
+    # under load, twice).
+    au = h.run_test_bin(["--mode", "auth", "--domain", dom], timeout=180)
+    assert au["status"] == "PASS", f"T15 auth: {au}"
+    ar = h.run_test_bin(["--mode", "auth-rotate", "--domain", dom], timeout=120)
+    assert ar["status"] == "PASS" and ar["errors"] == 0, f"T15 auth-rotate: {ar}"
+
+    # Test 11: keys are in the map. A monitor restart (one monitor) or a leader
+    # change (three) keeps them; a removed and re-created domain gets new ones.
+    def domain_keys():
+        p = json.loads(h.ceph_cmd(["tso", "beacon", dom, "t15-probe", "127.0.0.1:1", "4244",
+                                   "--eligible=false", "-f", "json"]).stdout)
+        h.ceph_cmd(["tso", "beacon", dom, "t15-probe", "127.0.0.1:1", "4244", "--action", "yield"])
+        return p["auth_key_id"], p["auth_key"]
+
+    keys_before = domain_keys()
+    qs = json.loads(h.ceph_cmd(["quorum_status", "-f", "json"]).stdout)
+    leader = qs["quorum_leader_name"]
+    pid = find_mon_pid(leader)
+    argv = [x.decode() for x in open(f"/proc/{pid}/cmdline", "rb").read().split(b"\0") if x]
+    os.kill(pid, signal.SIGKILL)
+    deadline = time.monotonic() + 60
+
+    def gone(p):  # exited, or a zombie nobody reaps (as in containers)
+        try:
+            return open(f"/proc/{p}/stat").read().rsplit(")", 1)[1].split()[0] == "Z"
+        except OSError:
+            return True
+
+    while not gone(pid):
+        assert time.monotonic() < deadline, "T15: the monitor did not exit"
+        time.sleep(0.1)
+    if h.mon_count >= 3:
+        while True:  # a quorum without the old leader
+            assert time.monotonic() < deadline, "T15: no new monitor leader"
+            p = h.ceph_cmd(["quorum_status", "-f", "json", "--connect-timeout", "5"], check=False)
+            if p.returncode == 0 and json.loads(p.stdout)["quorum_leader_name"] != leader:
+                break
+            time.sleep(0.5)
+        keys_new_leader = domain_keys()
+        assert keys_new_leader == keys_before, "T15: a new monitor leader changed the domain key"
+    subprocess.run(argv, cwd=os.path.dirname(os.path.abspath(h.conf)), check=True,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    wait_full_quorum(120)
+    keys_after = domain_keys()
+    assert keys_after == keys_before, "T15: a monitor restart changed the domain key"
+    b3 = h.run_test_bin(["--mode", "auth-basic", "--domain", dom])
+    assert b3["status"] == "PASS" and b3["key_id"] == keys_before[0], f"T15 after restart: {b3}"
+
+    h.stop_daemon("auth-a", sig=signal.SIGTERM)
+    h.stop_daemon("auth-b", sig=signal.SIGTERM)
+    time.sleep(0.5)
+    h.ceph_cmd(["tso", "rm", dom])
+    h.start_daemon("auth-c", **kw)
+    st_new = h.wait_leader(dom)
+    keys_recreated = domain_keys()
+    assert st_new["auth_required"] and keys_recreated[0] == 1 and keys_recreated[1] != keys_before[1], (
+        f"T15: a re-created domain must get a new key: {keys_recreated[0]}")
+    b4 = h.run_test_bin(["--mode", "auth-basic", "--domain", dom])
+    assert b4["status"] == "PASS" and b4["key_id"] == 1, f"T15 re-created: {b4}"
+    h.stop_daemon("auth-c", sig=signal.SIGTERM)
+    time.sleep(0.5)
+    h.ceph_cmd(["tso", "rm", dom, "--purge"])
+
+    results["T15_auth"] = {
+        "active_auth_requests": pa["auth_requests"], "g4_places_searched": len(looked),
+        "g4_log_bytes_searched": log_bytes, "allow_r": r_basic, "wire": au, "rotate": ar,
+        "mon_restart": "leader change and restart" if h.mon_count >= 3 else "restart",
+    }
+    print(f"  PASS T15: version 2 UDP+TCP; G4: no key in {len(looked)} outputs/logs "
+          f"({log_bytes} bytes of debug-20 log); `mon allow r` allocates, beacon refused; "
+          f"rogue: {au['rogue']['allocs']} allocs, 0 bogus, {au['rogue']['rejected_replies']} rejected, "
+          f"max stall {au['rogue']['max_stall_ms']:.0f} ms; tamper/replay/cross-wire rejected; "
+          f"rotation x2: {ar['allocs']} allocs, 0 errors, max stall {ar['max_stall_ms']:.1f} ms; "
+          f"keys kept across monitor restart, new on re-creation")
+
+
 def run_suite(args):
     h = TsoHarness(args)
     results = {}
@@ -1211,6 +1444,9 @@ def run_suite(args):
                 "--threads", "8", "--seconds", "18", "--failover-timeout-ms", "30000"
             ])
             time.sleep(1.5)
+            # T15 restarts it (T9-T14 run on the two that are left, as before)
+            h.killed_mons[leader_mon] = [
+                x.decode() for x in open(f"/proc/{mon_pids[0]}/cmdline", "rb").read().split(b"\0") if x]
             os.kill(mon_pids[0], signal.SIGKILL)
             out8, err8 = bg8.communicate(timeout=35)
             assert bg8.returncode == 0, f"T8 MON crash stress failed: {out8} {err8}"
@@ -1549,6 +1785,11 @@ def run_suite(args):
         # T14: a beacon waiting for monitors that do not answer is visible
         # ------------------------------------------------------------------
         run_beacon_wait_tests(h, results)
+
+        # ------------------------------------------------------------------
+        # T15: authenticated wire protocol (restarts a monitor: runs last)
+        # ------------------------------------------------------------------
+        run_auth_tests(h, results)
 
         print("\n=== ALL TESTS PASSED ===")
         print(json.dumps(results, indent=2))

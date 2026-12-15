@@ -18,7 +18,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <memory>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <unordered_set>
@@ -122,6 +124,161 @@ struct RadosGuard {
   librados::Rados& r;
   ~RadosGuard() { r.shutdown(); }
 };
+
+namespace td = rados::tso::detail;
+
+// This client's own key for a domain, as `tso client-key` gives it.
+struct OwnKey {
+  uint64_t client_id = 0;
+  uint64_t key_id = 0;
+  td::HmacKey kc{};
+};
+
+int fetch_own_key(librados::Rados& rados, const std::string& domain, OwnKey& out,
+                  std::string* status = nullptr) {
+  td::DomainAuth auth;
+  int r = td::mon_fetch_client_key(td::MonChannel{&rados, nullptr}, domain, auth, status);
+  if (r < 0) return r;
+  out.client_id = auth.client_id;
+  out.key_id = auth.key_id;
+  td::hmac_key_init(out.kc, auth.client_key, td::kTsoKeyLen);
+  return 0;
+}
+
+int mon_cmd(librados::Rados& rados, const std::string& json, std::string* out = nullptr,
+            std::string* status = nullptr) {
+  std::string o;
+  int r = td::MonChannel{&rados, nullptr}.mon_command(json, o, status);
+  if (out) *out = o;
+  return r;
+}
+
+struct RawReply {
+  bool got = false;        // a datagram / reply arrived
+  bool verified = false;   // version 2 with a valid tag for this request (or a version 1 reply)
+  uint8_t version = 0;
+  td::TsoResponse resp{};
+  std::string redir;
+  std::vector<uint8_t> bytes;
+};
+
+// One raw request on a connected UDP socket: version 2 tagged with `tag_key`
+// claiming `client_id` (defaults: the key's own) when `key` is given, else
+// version 1. Waits up to timeout_ms for the matching reply. Returns 0 if a
+// reply came, -ETIMEDOUT if none.
+int raw_udp(int fd, const OwnKey* key, uint8_t op, uint32_t batch, uint64_t expected_epoch,
+            uint64_t req_id, RawReply& out, int timeout_ms,
+            const td::HmacKey* tag_key = nullptr, uint64_t claim_id = 0,
+            uint64_t key_id_override = 0) {
+  out = RawReply{};
+  uint8_t req[td::kTsoV2WireSize];
+  size_t len;
+  td::TsoRequest rq;
+  rq.op = op;
+  rq.batch_size = batch;
+  rq.expected_epoch = expected_epoch;
+  if (key) {
+    td::TsoV2Request v;
+    v.req = rq;
+    v.req.version = td::TSO_PROTO_VERSION_AUTH;
+    v.req.reserved = static_cast<uint32_t>(key_id_override ? key_id_override : key->key_id);
+    v.req_id = req_id;
+    v.client_id = claim_id ? claim_id : key->client_id;
+    td::encode_v2_request(v, req);
+    td::sign_request(tag_key ? *tag_key : key->kc, req);
+    len = td::kTsoV2WireSize;
+  } else {
+    td::TsoUdpRequest u;
+    u.req = rq;
+    u.req_id = req_id;
+    td::encode_udp_request(u, req);
+    len = td::kTsoUdpReqWireSize;
+  }
+  if (::send(fd, req, len, MSG_NOSIGNAL) != static_cast<ssize_t>(len)) return -EIO;
+  const uint64_t deadline = now_ns() + static_cast<uint64_t>(timeout_ms) * 1000000ULL;
+  uint8_t buf[td::kTsoV2WireSize + td::kMaxRedirectLen];
+  while (now_ns() < deadline) {
+    struct pollfd pfd {fd, POLLIN, 0};
+    int pr = ::poll(&pfd, 1, static_cast<int>((deadline - now_ns()) / 1000000ULL) + 1);
+    if (pr <= 0) break;
+    ssize_t rn = ::recv(fd, buf, sizeof(buf), MSG_DONTWAIT);
+    if (rn < static_cast<ssize_t>(td::kTsoUdpRespWireSize)) continue;
+    td::TsoUdpResponse u;
+    td::decode_udp_response(buf, u);
+    if (u.req_id != req_id) continue;
+    out.got = true;
+    out.version = buf[4];
+    out.bytes.assign(buf, buf + rn);
+    if (out.version == td::TSO_PROTO_VERSION_AUTH && key) {
+      out.verified = td::check_v2_reply(tag_key ? *tag_key : key->kc, op, req_id, buf,
+                                        static_cast<size_t>(rn), out.resp, out.redir);
+      if (!out.verified) td::decode_response(buf, out.resp);
+    } else {
+      out.resp = u.resp;
+      out.verified = (out.version == td::TSO_PROTO_VERSION);
+    }
+    return 0;
+  }
+  return -ETIMEDOUT;
+}
+
+// The same over a fresh TCP connection. Returns 0 if a reply came, -ECONNRESET
+// if the daemon closed the connection without one.
+int raw_tcp(const std::string& addr, const OwnKey* key, uint8_t op, uint32_t batch,
+            uint64_t expected_epoch, uint64_t req_id, RawReply& out,
+            const td::HmacKey* tag_key = nullptr, uint64_t claim_id = 0) {
+  out = RawReply{};
+  int fd = td::connect_tcp(addr, 1000);
+  if (fd < 0) return -ECONNREFUSED;
+  uint8_t req[td::kTsoV2WireSize];
+  size_t len;
+  td::TsoRequest rq;
+  rq.op = op;
+  rq.batch_size = batch;
+  rq.expected_epoch = expected_epoch;
+  if (key) {
+    td::TsoV2Request v;
+    v.req = rq;
+    v.req.version = td::TSO_PROTO_VERSION_AUTH;
+    v.req.reserved = static_cast<uint32_t>(key->key_id);
+    v.req_id = req_id;
+    v.client_id = claim_id ? claim_id : key->client_id;
+    td::encode_v2_request(v, req);
+    td::sign_request(tag_key ? *tag_key : key->kc, req);
+    len = td::kTsoV2WireSize;
+  } else {
+    td::encode_request(rq, req);
+    len = td::kTsoReqWireSize;
+  }
+  int rc = -ECONNRESET;
+  if (td::send_all(fd, req, len)) {
+    uint8_t buf[td::kTsoV2WireSize + td::kMaxRedirectLen];
+    if (td::recv_all(fd, buf, td::kTsoRespWireSize)) {
+      out.got = true;
+      out.version = buf[4];
+      td::decode_response(buf, out.resp);
+      size_t total = td::kTsoRespWireSize;
+      if (out.version == td::TSO_PROTO_VERSION_AUTH &&
+          td::recv_all(fd, buf + total, td::kTsoV2WireSize - total)) {
+        total = td::kTsoV2WireSize;
+      }
+      if (out.resp.redirect_len <= td::kMaxRedirectLen &&
+          td::recv_all(fd, buf + total, out.resp.redirect_len)) {
+        total += out.resp.redirect_len;
+      }
+      out.bytes.assign(buf, buf + total);
+      if (out.version == td::TSO_PROTO_VERSION_AUTH && key) {
+        out.verified = td::check_v2_reply(tag_key ? *tag_key : key->kc, op, req_id, buf, total,
+                                          out.resp, out.redir);
+      } else {
+        out.verified = (out.version == td::TSO_PROTO_VERSION);
+      }
+      rc = 0;
+    }
+  }
+  ::close(fd);
+  return rc;
+}
 
 int run_unit(const Args& a) {
   librados::Rados rados;
@@ -351,36 +508,28 @@ int run_unit(const Args& a) {
   }
 
   // Item #2 regression: Verify server strictly enforces expected_epoch > active_epoch on UDP wire!
+  // (In the domain's protocol version: version 2, tagged with our own key, if it requires
+  // authentication.)
   {
     int ufd = rados::tso::detail::connect_udp(snap.active_addr, 500);
     if (ufd < 0) {
       std::cerr << "expected_epoch probe connect_udp failed\n";
       return 1;
     }
-    rados::tso::detail::TsoUdpRequest ureq{};
-    ureq.req.magic = rados::tso::detail::TSO_MAGIC;
-    ureq.req.version = rados::tso::detail::TSO_PROTO_VERSION;
-    ureq.req.op = rados::tso::detail::TSO_OP_ALLOC_TS;
-    ureq.req.batch_size = 1;
-    ureq.req.expected_epoch = snap.epoch + 10;
-    ureq.req.min_ts = 0;
-    ureq.req_id = 0xCAFEBABE12345678ULL;
-    uint8_t wreq[rados::tso::detail::kTsoUdpReqWireSize];
-    rados::tso::detail::encode_udp_request(ureq, wreq);
-    ssize_t sn = ::send(ufd, wreq, sizeof(wreq), MSG_NOSIGNAL);
-    uint8_t wresp[rados::tso::detail::kTsoUdpRespWireSize + rados::tso::detail::kMaxRedirectLen];
-    ssize_t rn = ::recv(ufd, wresp, sizeof(wresp), 0);
-    ::close(ufd);
-    if (sn != static_cast<ssize_t>(sizeof(wreq)) ||
-        rn < static_cast<ssize_t>(rados::tso::detail::kTsoUdpRespWireSize)) {
-      std::cerr << "expected_epoch probe UDP send/recv failed\n";
+    OwnKey key;
+    if (snap.auth_required && fetch_own_key(rados, a.domain, key) != 0) {
+      std::cerr << "expected_epoch probe: tso client-key failed\n";
+      ::close(ufd);
       return 1;
     }
-    rados::tso::detail::TsoUdpResponse uresp{};
-    rados::tso::detail::decode_udp_response(wresp, uresp);
-    if (uresp.req_id != ureq.req_id || uresp.resp.status != rados::tso::detail::TSO_NOT_LEADER) {
-      std::cerr << "Item #2 regression: server did not reject expected_epoch > active_epoch! status="
-                << int(uresp.resp.status) << "\n";
+    RawReply rr;
+    const uint64_t req_id = 0xCAFEBABE12345678ULL;
+    int rc = raw_udp(ufd, snap.auth_required ? &key : nullptr, td::TSO_OP_ALLOC_TS, 1,
+                     snap.epoch + 10, req_id, rr, 500);
+    ::close(ufd);
+    if (rc != 0 || !rr.verified || rr.resp.status != td::TSO_NOT_LEADER) {
+      std::cerr << "Item #2 regression: server did not reject expected_epoch > active_epoch! rc="
+                << rc << " verified=" << rr.verified << " status=" << int(rr.resp.status) << "\n";
       return 1;
     }
   }
@@ -799,6 +948,979 @@ int run_bench(const Args& a) {
   return (errors.load() == 0 && total_items.load() > 0) ? 0 : 1;
 }
 
+// ---------------------------------------------------------------------------
+// Authentication of the wire protocol (version 2). See doc/dev/tso.rst.
+// ---------------------------------------------------------------------------
+
+struct Check {
+  std::vector<std::string> failures;
+  void operator()(bool ok, const std::string& what) {
+    if (!ok) {
+      failures.push_back(what);
+      std::cerr << "FAIL: " << what << "\n";
+    }
+  }
+};
+
+std::string json_str(const std::string& s) { return "\"" + td::json_escape(s) + "\""; }
+
+int udp_bound_socket(uint16_t port, bool reuseport) {
+  int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+  if (fd < 0) return -1;
+  int one = 1;
+  ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+  if (reuseport) ::setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one));
+  struct sockaddr_in sa {};
+  sa.sin_family = AF_INET;
+  sa.sin_port = htons(port);
+  sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  if (::bind(fd, reinterpret_cast<struct sockaddr*>(&sa), sizeof(sa)) != 0) {
+    ::close(fd);
+    return -1;
+  }
+  return fd;
+}
+
+uint16_t local_port(int fd) {
+  struct sockaddr_in sa {};
+  socklen_t l = sizeof(sa);
+  ::getsockname(fd, reinterpret_cast<struct sockaddr*>(&sa), &l);
+  return ntohs(sa.sin_port);
+}
+
+// A TCP and UDP port on 127.0.0.1 that are free right now.
+uint16_t free_port() {
+  for (int i = 0; i < 50; ++i) {
+    int t = ::socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in sa {};
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (::bind(t, reinterpret_cast<struct sockaddr*>(&sa), sizeof(sa)) != 0) {
+      ::close(t);
+      continue;
+    }
+    const uint16_t p = local_port(t);
+    int u = udp_bound_socket(p, false);
+    ::close(t);
+    if (u >= 0) {
+      ::close(u);
+      return p;
+    }
+  }
+  return 0;
+}
+
+// A man in the middle for UDP: clients talk to it (the daemon advertises its
+// address), it forwards to the daemon, and before each real reply it can hand
+// the client a forged one (a recorded reply, a tampered copy, a forged
+// redirect). It also records what clients send.
+struct UdpProxy {
+  enum Mode {
+    PASS, RECORD, REPLAY_OLD, REPLAY_REWRITE, TAMPER_BASE, TAMPER_COUNT, TAMPER_EPOCH,
+    TAMPER_STATUS, TAMPER_KEYID, FORGE_REDIRECT,
+    // Answers every request itself with a forged version 1 OK reply (values
+    // from forged_next up); forwards only version 2 requests to the daemon
+    // and passes back only its version 2 replies, so a client never sees a
+    // refusal.
+    ROGUE_V1,
+  };
+  int front = -1;
+  uint16_t port = 0;
+  struct sockaddr_in up {};
+  std::atomic<int> mode{PASS};
+  std::atomic<bool> stop{false};
+  std::thread th;
+  std::atomic<uint64_t> v1_in{0}, v2_in{0}, other_in{0}, forged_out{0};
+  std::string forged_redirect;
+  std::mutex mu;
+  std::vector<uint8_t> recorded;
+  td::TsoResponse last_real{};
+  std::atomic<uint64_t> forged_next{0}, forged_epoch{0}, forged_v1_out{0};
+  struct Peer {
+    struct sockaddr_in addr;
+    int fd;
+  };
+  std::vector<Peer> peers;
+
+  bool start(uint16_t daemon_port) {
+    front = udp_bound_socket(0, false);
+    if (front < 0) return false;
+    port = local_port(front);
+    up.sin_family = AF_INET;
+    up.sin_port = htons(daemon_port);
+    up.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    th = std::thread([this]() { loop(); });
+    return true;
+  }
+  void shutdown() {
+    stop = true;
+    if (th.joinable()) th.join();
+    for (auto& p : peers) ::close(p.fd);
+    if (front >= 0) ::close(front);
+  }
+  td::TsoResponse real() {
+    std::lock_guard<std::mutex> lk(mu);
+    return last_real;
+  }
+  uint64_t recorded_base() {
+    std::lock_guard<std::mutex> lk(mu);
+    return recorded.size() >= 32 ? td::get_le64(recorded.data() + 24) : 0;
+  }
+
+  void loop() {
+    uint8_t buf[td::kTsoV2WireSize + td::kMaxRedirectLen];
+    while (!stop.load()) {
+      std::vector<struct pollfd> pf;
+      pf.push_back({front, POLLIN, 0});
+      for (auto& p : peers) pf.push_back({p.fd, POLLIN, 0});
+      if (::poll(pf.data(), pf.size(), 50) <= 0) continue;
+      if (pf[0].revents & POLLIN) {
+        struct sockaddr_in from {};
+        socklen_t fl = sizeof(from);
+        ssize_t n = ::recvfrom(front, buf, sizeof(buf), MSG_DONTWAIT,
+                               reinterpret_cast<struct sockaddr*>(&from), &fl);
+        if (n > 0) {
+          if (n == static_cast<ssize_t>(td::kTsoUdpReqWireSize) && buf[4] == td::TSO_PROTO_VERSION) {
+            ++v1_in;
+          } else if (n == static_cast<ssize_t>(td::kTsoV2WireSize) &&
+                     buf[4] == td::TSO_PROTO_VERSION_AUTH) {
+            ++v2_in;
+          } else {
+            ++other_in;
+          }
+          if (mode.load() == ROGUE_V1) {
+            forge_v1(buf, from);
+            if (!(n == static_cast<ssize_t>(td::kTsoV2WireSize) &&
+                  buf[4] == td::TSO_PROTO_VERSION_AUTH)) {
+              continue;  // version 1: answered by the rogue alone
+            }
+          }
+          Peer* peer = nullptr;
+          for (auto& p : peers) {
+            if (p.addr.sin_port == from.sin_port && p.addr.sin_addr.s_addr == from.sin_addr.s_addr) {
+              peer = &p;
+            }
+          }
+          if (!peer) {
+            int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+            ::connect(fd, reinterpret_cast<struct sockaddr*>(&up), sizeof(up));
+            peers.push_back({from, fd});
+            peer = &peers.back();
+          }
+          (void)::send(peer->fd, buf, n, 0);
+        }
+      }
+      for (size_t k = 1; k < pf.size(); ++k) {
+        if (!(pf[k].revents & POLLIN)) continue;
+        Peer p = peers[k - 1];
+        ssize_t n = ::recv(p.fd, buf, sizeof(buf), MSG_DONTWAIT);
+        if (n >= static_cast<ssize_t>(td::kTsoRespWireSize)) handle(p, buf, static_cast<size_t>(n));
+      }
+    }
+  }
+
+  void forge_v1(const uint8_t* req, const struct sockaddr_in& to) {
+    td::TsoRequest rq;
+    td::decode_request(req, rq);
+    const uint32_t cnt = std::max<uint32_t>(1, rq.batch_size);
+    td::TsoUdpResponse u;
+    u.resp.status = td::TSO_OK;
+    u.resp.count = cnt;
+    u.resp.epoch = forged_epoch.load();
+    u.resp.base_val = forged_next.fetch_add(cnt);
+    u.resp.upper_val = u.resp.base_val + (1ULL << 30);
+    u.req_id = td::get_le64(req + td::kTsoReqWireSize);
+    uint8_t out[td::kTsoUdpRespWireSize];
+    td::encode_udp_response(u, out);
+    ::sendto(front, out, sizeof(out), 0, reinterpret_cast<const struct sockaddr*>(&to), sizeof(to));
+    ++forged_v1_out;
+  }
+
+  void handle(const Peer& p, const uint8_t* b, size_t n) {
+    if (mode.load() == ROGUE_V1 && b[4] != td::TSO_PROTO_VERSION_AUTH) {
+      return;  // the daemon's refusals never reach the client
+    }
+    td::TsoResponse r;
+    td::decode_response(b, r);
+    std::vector<uint8_t> f(b, b + n);
+    bool forge = true;
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      last_real = r;
+      switch (mode.load()) {
+        case PASS: forge = false; break;
+        case RECORD:
+          if (recorded.empty() && r.status == td::TSO_OK) recorded = f;
+          forge = false;
+          break;
+        case REPLAY_OLD: f = recorded; break;
+        case REPLAY_REWRITE:
+          f = recorded;
+          if (f.size() >= 48 && n >= 48) td::put_le64(&f[40], td::get_le64(b + 40));
+          break;
+        case TAMPER_BASE: td::put_le64(&f[24], td::get_le64(&f[24]) + (1ULL << 20)); break;
+        case TAMPER_COUNT: td::put_le32(&f[8], td::get_le32(&f[8]) - 1); break;
+        case TAMPER_EPOCH: td::put_le64(&f[16], td::get_le64(&f[16]) + 7); break;
+        case TAMPER_STATUS: f[5] = td::TSO_ERR_BAD_REQ; break;
+        case TAMPER_KEYID: td::put_le32(&f[12], td::get_le32(&f[12]) + 5); break;
+        case ROGUE_V1: forge = false; break;
+        case FORGE_REDIRECT:
+          f.resize(td::kTsoV2WireSize);
+          f[5] = td::TSO_NOT_LEADER;
+          td::put_le16(&f[6], static_cast<uint16_t>(forged_redirect.size()));
+          f.insert(f.end(), forged_redirect.begin(), forged_redirect.end());
+          break;
+      }
+    }
+    if (forge && !f.empty()) {
+      ::sendto(front, f.data(), f.size(), 0, reinterpret_cast<const struct sockaddr*>(&p.addr),
+               sizeof(p.addr));
+      ++forged_out;
+    }
+    ::sendto(front, b, n, 0, reinterpret_cast<const struct sockaddr*>(&p.addr), sizeof(p.addr));
+  }
+};
+
+bool wait_active(rados::tso::Server& srv, int ms) {
+  const uint64_t dl = now_ns() + static_cast<uint64_t>(ms) * 1000000ULL;
+  while (!srv.is_active_leader() && now_ns() < dl) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  return srv.is_active_leader();
+}
+
+rados::tso::ClientConfig client_cfg(const std::string& domain, rados::tso::Transport tr,
+                                    uint64_t failover_ms) {
+  rados::tso::ClientConfig c;
+  c.domain = domain;
+  c.transport = tr;
+  c.failover_timeout_ms = failover_ms;
+  return c;
+}
+
+void update_max(std::atomic<uint64_t>& m, uint64_t v) {
+  uint64_t cur = m.load();
+  while (v > cur && !m.compare_exchange_weak(cur, v)) {}
+}
+
+// Test 1 (and, run as a key with only `mon 'allow r'`, test 10): the domain
+// requires authentication; this client's key is its own (client id = the
+// global id librados reports); UDP and TCP allocation runs in version 2.
+void auth_basic(librados::Rados& rados, const Args& a, Check& check, std::ostream& js) {
+  {  // HMAC known answers, RFC 4231 test cases 1 (20-byte key) and 6 (131-byte key)
+    struct Kat { std::vector<uint8_t> key; std::string msg; const char* mac; };
+    const Kat kats[] = {
+        {std::vector<uint8_t>(20, 0x0b), "Hi There",
+         "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"},
+        {std::vector<uint8_t>(131, 0xaa), "Test Using Larger Than Block-Size Key - Hash Key First",
+         "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"},
+    };
+    for (const auto& k : kats) {
+      td::HmacKey hk;
+      td::hmac_key_init(hk, k.key.data(), k.key.size());
+      uint8_t mac[32];
+      td::hmac_sha256(hk, k.msg.data(), k.msg.size(), nullptr, 0, nullptr, 0, mac);
+      check(td::to_hex(mac, 32) == k.mac,
+            "HMAC-SHA256 RFC 4231 with a " + std::to_string(k.key.size()) + "-byte key");
+    }
+  }
+  rados::tso::DomainSnapshot snap;
+  int r = rados::tso::query_domain_status(&rados, a.domain, snap);
+  check(r == 0 && snap.valid && snap.auth_required && snap.auth_key_id > 0,
+        "domain " + a.domain + " requires authentication and has a key (r=" + std::to_string(r) + ")");
+  OwnKey key;
+  std::string st;
+  r = fetch_own_key(rados, a.domain, key, &st);
+  const uint64_t inst = rados.get_instance_id();
+  check(r == 0, "tso client-key answered (r=" + std::to_string(r) + " " + st + ")");
+  check(key.client_id == inst, "client key is for this client's global id: client_id=" +
+        std::to_string(key.client_id) + " instance_id=" + std::to_string(inst));
+  check(key.key_id == snap.auth_key_id, "client key under the current key id");
+  js << "\"instance_id\":" << inst << ",\"client_id\":" << key.client_id
+     << ",\"key_id\":" << key.key_id;
+  for (auto tr : {rados::tso::Transport::UDP, rados::tso::Transport::TCP}) {
+    const char* tn = tr == rados::tso::Transport::UDP ? "udp" : "tcp";
+    rados::tso::Client cli(&rados, client_cfg(a.domain, tr, 10000));
+    uint64_t prev = 0;
+    int errs = 0;
+    for (int i = 0; i < 200; ++i) {
+      uint64_t ts = 0;
+      if (cli.alloc_ts(ts) != 0 || ts <= prev) ++errs;
+      prev = ts;
+    }
+    uint64_t base = 0, seq = 0, rts = 0;
+    uint32_t cnt = 0;
+    if (cli.alloc_ts_batch(128, base, cnt) != 0 || cnt != 128 || base <= prev) ++errs;
+    if (cli.alloc_seq(seq, 4) != 0 || seq == 0) ++errs;
+    if (cli.alloc_read_ts(rts) != 0 || rts <= base + cnt - 1) ++errs;
+    auto cs = cli.stats();
+    check(errs == 0, std::string(tn) + ": allocations in version 2 failed: " + std::to_string(errs));
+    check(cs.auth_required && cs.auth_rpcs >= 203 && cs.auth_rejected_replies == 0 &&
+              cs.auth_key_id == key.key_id && cs.auth_client_id == inst,
+          std::string(tn) + ": client stats show version 2: required=" +
+              std::to_string(cs.auth_required) + " auth_rpcs=" + std::to_string(cs.auth_rpcs) +
+              " rejected=" + std::to_string(cs.auth_rejected_replies));
+    js << ",\"" << tn << "_auth_rpcs\":" << cs.auth_rpcs << ",\"" << tn
+       << "_remote_rpcs\":" << cs.remote_rpcs;
+  }
+}
+
+int run_auth_basic(const Args& a) {
+  librados::Rados rados;
+  if (connect_rados(a, rados) < 0) {
+    std::cerr << "rados connect failed\n";
+    return 1;
+  }
+  Check check;
+  std::ostringstream js;
+  auth_basic(rados, a, check, js);
+  rados.shutdown();
+  std::cout << "{\"mode\":\"auth-basic\",\"status\":\"" << (check.failures.empty() ? "PASS" : "FAIL")
+            << "\"," << js.str() << ",\"failures\":" << check.failures.size() << "}\n";
+  return check.failures.empty() ? 0 : 1;
+}
+
+// Test 2: a rogue process on the daemon's own host binds its UDP port
+// (SO_REUSEPORT, same user) and answers every request it receives with a
+// plausible reply carrying a bogus timestamp, in version 1 and as a version 2
+// reply with a wrong tag. The kernel hands each client socket's flow to one
+// socket of the group, so the clients whose flows land on the rogue get
+// nothing from the daemon until they reconnect.
+void auth_rogue(librados::Rados& rados, const Args& a, Check& check, std::ostream& js) {
+  rados::tso::DomainSnapshot snap;
+  rados::tso::query_domain_status(&rados, a.domain, snap);
+  std::string host;
+  uint16_t port = 0;
+  td::split_host_port(snap.active_addr, host, port);
+  int rfd = udp_bound_socket(port, /*reuseport=*/true);
+  check(rfd >= 0, "rogue bound the daemon's UDP port " + snap.active_addr + " with SO_REUSEPORT");
+  if (rfd < 0) return;
+  constexpr uint64_t kBogus = (1ULL << 61);
+  std::atomic<bool> stop{false};
+  std::atomic<uint64_t> rogue_rx{0}, rogue_tx{0};
+  std::thread rogue([&]() {
+    uint8_t b[128];
+    uint64_t k = 0;
+    while (!stop.load()) {
+      struct pollfd pfd {rfd, POLLIN, 0};
+      if (::poll(&pfd, 1, 50) <= 0) continue;
+      struct sockaddr_in from {};
+      socklen_t fl = sizeof(from);
+      ssize_t n = ::recvfrom(rfd, b, sizeof(b), MSG_DONTWAIT,
+                             reinterpret_cast<struct sockaddr*>(&from), &fl);
+      if (n < 40) continue;
+      ++rogue_rx;
+      td::TsoRequest rq;
+      td::decode_request(b, rq);
+      const uint64_t req_id = td::get_le64(b + 32);
+      td::TsoResponse rs;
+      rs.status = td::TSO_OK;
+      rs.count = std::max<uint32_t>(1, rq.batch_size);
+      rs.epoch = snap.epoch;
+      rs.base_val = kBogus + (k << 20);
+      rs.upper_val = kBogus + (1ULL << 40);
+      uint8_t out[64];
+      size_t len;
+      if (++k % 2) {
+        td::TsoUdpResponse u;
+        u.resp = rs;
+        u.req_id = req_id;
+        td::encode_udp_response(u, out);
+        len = td::kTsoUdpRespWireSize;
+      } else {
+        td::TsoV2Response v;
+        v.resp = rs;
+        v.resp.version = td::TSO_PROTO_VERSION_AUTH;
+        v.resp.reserved = rq.reserved;
+        v.req_id = req_id;
+        td::encode_v2_response(v, out);
+        const uint64_t junk = td::random_u64();
+        std::memcpy(out + td::kTsoV2TagOffset, &junk, 8);
+        std::memcpy(out + td::kTsoV2TagOffset + 8, &junk, 8);
+        len = td::kTsoV2WireSize;
+      }
+      ::sendto(rfd, out, len, 0, reinterpret_cast<struct sockaddr*>(&from), fl);
+      ++rogue_tx;
+    }
+  });
+
+  constexpr int kClients = 4, kThreads = 8, kSeconds = 5;
+  std::vector<std::unique_ptr<rados::tso::Client>> clis;
+  for (int i = 0; i < kClients; ++i) {
+    clis.push_back(std::make_unique<rados::tso::Client>(
+        &rados, client_cfg(a.domain, rados::tso::Transport::UDP, 10000)));
+  }
+  std::atomic<uint64_t> allocs{0}, errors{0}, bogus{0}, nonmono{0}, max_stall_ns{0};
+  std::vector<std::thread> ws;
+  const uint64_t stop_at = now_ns() + kSeconds * 1000000000ULL;
+  for (int t = 0; t < kThreads; ++t) {
+    ws.emplace_back([&]() {
+      std::vector<uint64_t> prev(kClients, 0);
+      while (now_ns() < stop_at) {
+        for (int c = 0; c < kClients; ++c) {
+          uint64_t ts = 0;
+          const uint64_t t0 = now_ns();
+          int rc = clis[c]->alloc_ts(ts);
+          update_max(max_stall_ns, now_ns() - t0);
+          if (rc != 0) { ++errors; continue; }
+          ++allocs;
+          if (ts >= kBogus) ++bogus;
+          if (ts <= prev[c]) ++nonmono;
+          prev[c] = ts;
+        }
+      }
+    });
+  }
+  for (auto& w : ws) w.join();
+  stop = true;
+  rogue.join();
+  ::close(rfd);
+  uint64_t rejected = 0, hints = 0;
+  for (auto& c : clis) {
+    rejected += c->stats().auth_rejected_replies;
+    hints += c->stats().auth_hint_refreshes;
+  }
+  check(rogue_rx.load() > 0, "the rogue received requests (" + std::to_string(rogue_rx.load()) + ")");
+  check(bogus.load() == 0, "no bogus timestamp returned (" + std::to_string(bogus.load()) + ")");
+  check(nonmono.load() == 0, "timestamps monotonic per client and thread");
+  check(rejected > 0, "clients counted rejected replies (" + std::to_string(rejected) + ")");
+  check(allocs.load() > 0, "clients made progress");
+  js << ",\"rogue\":{\"rogue_rx\":" << rogue_rx.load() << ",\"rogue_tx\":" << rogue_tx.load()
+     << ",\"allocs\":" << allocs.load() << ",\"errors\":" << errors.load()
+     << ",\"bogus_returned\":" << bogus.load() << ",\"rejected_replies\":" << rejected
+     << ",\"hint_refreshes\":" << hints
+     << ",\"max_stall_ms\":" << max_stall_ns.load() / 1e6 << "}";
+}
+
+// Tests 3, 4, 5, 6 and 8 (first half) against an in-process daemon behind
+// UdpProxy.
+void auth_mitm(librados::Rados& rados, const Args& a, Check& check, std::ostream& js) {
+  const std::string dom = a.domain + "-mitm";
+  mon_cmd(rados, "{\"prefix\": \"tso rm\", \"domain\": " + json_str(dom) + ", \"purge\": true}");
+  const uint16_t dport = free_port();
+  UdpProxy proxy;
+  int rogue_fd = udp_bound_socket(0, false);  // where a forged redirect points
+  const uint16_t rogue_port = local_port(rogue_fd);
+  proxy.forged_redirect = "127.0.0.1:" + std::to_string(rogue_port);
+  check(dport != 0 && proxy.start(dport), "proxy started");
+  rados::tso::ServerConfig scfg;
+  scfg.domain = dom;
+  scfg.member_id = "auth-mitm";
+  scfg.bind_addr = "127.0.0.1:" + std::to_string(dport);
+  scfg.advertise_addr = "127.0.0.1:" + std::to_string(proxy.port);
+  scfg.lease_ttl_ms = 5000;
+  scfg.window_ms = 10000;
+  scfg.heartbeat_ms = 250;
+  scfg.udp_threads = 2;
+  rados::tso::Server srv(&rados, scfg);
+  check(srv.start() == 0 && wait_active(srv, 5000), "in-process daemon active on " + dom);
+  const std::string real_addr = "127.0.0.1:" + std::to_string(dport);
+  OwnKey key;
+  check(fetch_own_key(rados, dom, key) == 0, "own key for " + dom);
+  auto fresh = [&]() {
+    return std::make_unique<rados::tso::Client>(
+        &rados, client_cfg(dom, rados::tso::Transport::UDP, 3000));
+  };
+
+  // Test 3: replay. Client X's reply, recorded, delivered to client Y (same
+  // key; a fresh client, so that no floor of its own rejects it) as it stands
+  // and with Y's request id written over X's.
+  proxy.mode = UdpProxy::RECORD;
+  auto x = fresh();
+  uint64_t tx = 0;
+  check(x->alloc_ts(tx) == 0 && proxy.recorded_base() == tx, "replay: X's reply recorded");
+  const uint64_t recorded_base = proxy.recorded_base();
+  for (int m : {int(UdpProxy::REPLAY_OLD), int(UdpProxy::REPLAY_REWRITE)}) {
+    proxy.mode = m;
+    auto y = fresh();
+    uint64_t ty = 0;
+    const uint64_t forged0 = proxy.forged_out.load();
+    int rc = y->alloc_ts(ty);
+    const auto real = proxy.real();
+    const std::string tag =
+        m == UdpProxy::REPLAY_OLD ? "replay (as is)" : "replay (request id rewritten)";
+    check(proxy.forged_out.load() > forged0, tag + ": replayed reply delivered");
+    check(rc == 0 && ty != recorded_base && ty == real.base_val,
+          tag + ": client returned the real reply, not the replayed one: rc=" + std::to_string(rc) +
+              " got=" + std::to_string(ty) + " replayed=" + std::to_string(recorded_base) +
+              " real=" + std::to_string(real.base_val));
+    check(y->stats().auth_rejected_replies >= 1, tag + ": counted as rejected");
+  }
+
+  // Test 4: tampering with each field of a real reply (keeping its tag), and
+  // a forged redirect; the tampered copy arrives first, the real one next.
+  struct T {
+    int mode;
+    const char* name;
+  };
+  const T tampers[] = {{UdpProxy::TAMPER_BASE, "value"},   {UdpProxy::TAMPER_COUNT, "count"},
+                       {UdpProxy::TAMPER_EPOCH, "epoch"},  {UdpProxy::TAMPER_STATUS, "status"},
+                       {UdpProxy::TAMPER_KEYID, "key_id"}, {UdpProxy::FORGE_REDIRECT, "redirect"}};
+  js << ",\"tamper_rejected\":{";
+  bool first = true;
+  for (const auto& t : tampers) {
+    proxy.mode = t.mode;
+    auto c = fresh();
+    uint64_t base = 0, epoch = 0;
+    uint32_t cnt = 0;
+    int rc = c->alloc_ts_batch(4, base, cnt, 0, &epoch);
+    const auto real = proxy.real();
+    const auto cs = c->stats();
+    const std::string tag = std::string("tamper ") + t.name;
+    check(rc == 0 && base == real.base_val && cnt == 4 && cnt == real.count && epoch == real.epoch,
+          tag + ": client returned the real reply: rc=" + std::to_string(rc) + " base=" +
+              std::to_string(base) + "/" + std::to_string(real.base_val) + " count=" +
+              std::to_string(cnt) + " epoch=" + std::to_string(epoch) + "/" +
+              std::to_string(real.epoch));
+    check(cs.auth_rejected_replies >= 1 && cs.redirects == 0 && cs.auth_key_fetches == 1,
+          tag + ": rejected, no redirect followed, no key refetch: rejected=" +
+              std::to_string(cs.auth_rejected_replies) + " redirects=" +
+              std::to_string(cs.redirects) + " key_fetches=" + std::to_string(cs.auth_key_fetches));
+    js << (first ? "" : ",") << "\"" << t.name << "\":" << cs.auth_rejected_replies;
+    first = false;
+  }
+  js << "}";
+  {
+    uint8_t b[64];
+    ssize_t n = ::recv(rogue_fd, b, sizeof(b), MSG_DONTWAIT);
+    check(n < 0, "forged redirect not followed: the address it named got no request");
+  }
+  proxy.mode = UdpProxy::PASS;
+
+  // Test 4 (every bit) and 5 (cross-wiring), on the reply check itself: a
+  // real reply with a redirect (asked with a too new epoch) and a real OK
+  // reply, each with every single bit changed in turn; a reply to an
+  // alloc_seq taken for an alloc_ts, and a reply for another request id.
+  {
+    int fd = td::connect_udp(real_addr, 500);
+    RawReply rr;
+    const uint64_t id1 = td::random_u64();
+    raw_udp(fd, &key, td::TSO_OP_ALLOC_TS, 1, 1ULL << 40, id1, rr, 500);
+    check(rr.verified && rr.resp.status == td::TSO_NOT_LEADER && !rr.redir.empty(),
+          "raw: a redirect reply (status " + std::to_string(rr.resp.status) + ")");
+    RawReply ok;
+    const uint64_t id2 = td::random_u64();
+    raw_udp(fd, &key, td::TSO_OP_ALLOC_TS, 2, 0, id2, ok, 500);
+    check(ok.verified && ok.resp.status == td::TSO_OK, "raw: an OK reply");
+    int accepted = 0, flips = 0;
+    for (auto* rp : {&rr, &ok}) {
+      const uint64_t id = rp == &rr ? id1 : id2;
+      for (size_t i = 0; i < rp->bytes.size(); ++i) {
+        for (int bit = 0; bit < 8; ++bit) {
+          std::vector<uint8_t> f = rp->bytes;
+          f[i] ^= static_cast<uint8_t>(1U << bit);
+          td::TsoResponse r;
+          std::string rd;
+          ++flips;
+          if (td::check_v2_reply(key.kc, td::TSO_OP_ALLOC_TS, id, f.data(), f.size(), r, rd)) {
+            ++accepted;
+          }
+        }
+      }
+    }
+    check(accepted == 0, "every single-bit change of a reply is rejected (" +
+                             std::to_string(accepted) + " of " + std::to_string(flips) +
+                             " accepted)");
+    js << ",\"bit_flips_rejected\":" << flips - accepted;
+    RawReply sq;
+    const uint64_t id3 = td::random_u64();
+    raw_udp(fd, &key, td::TSO_OP_ALLOC_SEQ, 1, 0, id3, sq, 500);
+    td::TsoResponse r;
+    std::string rd;
+    check(sq.verified, "raw: an alloc_seq reply");
+    check(!td::check_v2_reply(key.kc, td::TSO_OP_ALLOC_TS, id3, sq.bytes.data(), sq.bytes.size(),
+                              r, rd),
+          "cross-wire: an alloc_seq reply is not an alloc_ts reply");
+    check(!td::check_v2_reply(key.kc, td::TSO_OP_ALLOC_SEQ, id3 + 1, sq.bytes.data(),
+                              sq.bytes.size(), r, rd),
+          "cross-wire: a reply to another request id is rejected");
+    check(!td::check_v2_reply(key.kc, td::TSO_OP_ALLOC_READ_TS, id2, ok.bytes.data(),
+                              ok.bytes.size(), r, rd),
+          "cross-wire: an alloc_ts reply is not an alloc_read_ts reply");
+
+    // Test 6: requests the daemon must not serve.
+    librados::Rados other;
+    OwnKey okey;
+    check(connect_rados(a, other) == 0 && fetch_own_key(other, dom, okey) == 0 &&
+              okey.client_id != key.client_id,
+          "another client's key");
+    check(!td::check_v2_reply(okey.kc, td::TSO_OP_ALLOC_TS, id2, ok.bytes.data(), ok.bytes.size(),
+                              r, rd),
+          "cross-wire: a reply for another client is rejected");
+    const auto s0 = srv.stats();
+    RawReply x1, x2, x3, x4, x5, x6;
+    raw_udp(fd, &key, td::TSO_OP_ALLOC_TS, 1, 0, td::random_u64(), x1, 300, &okey.kc);
+    raw_udp(fd, &key, td::TSO_OP_ALLOC_TS, 1, 0, td::random_u64(), x2, 300, nullptr, okey.client_id);
+    raw_udp(fd, &key, td::TSO_OP_ALLOC_TS, 1, 0, td::random_u64(), x3, 300, nullptr,
+            0x5EED5EED5EEDULL);
+    raw_udp(fd, &key, td::TSO_OP_ALLOC_TS, 1, 0, td::random_u64(), x4, 300, nullptr, 0,
+            key.key_id + 50);
+    raw_udp(fd, nullptr, td::TSO_OP_ALLOC_TS, 1, 0, td::random_u64(), x5, 300);
+    const auto s1 = srv.stats();
+    check(!x1.got, "our client id tagged with another client's key: no answer");
+    check(!x2.got, "another client's id tagged with our key: no answer");
+    check(!x3.got, "a made-up client id: no answer");
+    check(x4.got && x4.version == 2 && x4.resp.status == td::TSO_ERR_KEY_UNKNOWN &&
+              x4.resp.count == 0,
+          "an unknown key id: TSO_ERR_KEY_UNKNOWN, nothing allocated");
+    check(x5.got && x5.version == 1 && x5.resp.status == td::TSO_ERR_UNSUPPORTED_VERSION,
+          "version 1 refused");
+    check(s1.auth_bad_tag - s0.auth_bad_tag == 3 && s1.auth_unknown_key - s0.auth_unknown_key == 1 &&
+              s1.auth_v1_refused - s0.auth_v1_refused == 1 && s1.tso_served == s0.tso_served,
+          "daemon counted 3 bad tags, 1 unknown key, 1 version 1 and served nothing: bad_tag+" +
+              std::to_string(s1.auth_bad_tag - s0.auth_bad_tag) + " unknown+" +
+              std::to_string(s1.auth_unknown_key - s0.auth_unknown_key) + " v1+" +
+              std::to_string(s1.auth_v1_refused - s0.auth_v1_refused) + " served+" +
+              std::to_string(s1.tso_served - s0.tso_served));
+    raw_udp(fd, &key, td::TSO_OP_ALLOC_TS, 1, 0, td::random_u64(), x6, 300);
+    check(x6.verified && x6.resp.status == td::TSO_OK, "control: our own id and key is served");
+    RawReply t1, t2;
+    check(raw_tcp(real_addr, &key, td::TSO_OP_ALLOC_TS, 1, 0, td::random_u64(), t1, &okey.kc) ==
+                  -ECONNRESET &&
+              !t1.got,
+          "TCP: another client's key: connection closed without an answer");
+    check(raw_tcp(real_addr, &key, td::TSO_OP_ALLOC_TS, 1, 0, td::random_u64(), t2) == 0 &&
+              t2.verified && t2.resp.status == td::TSO_OK,
+          "TCP: control served");
+    other.shutdown();
+    ::close(fd);
+  }
+
+  // Test 8 (first half): this client, told that the domain requires
+  // authentication, sent the daemon nothing but version 2.
+  check(proxy.v2_in.load() > 0 && proxy.v1_in.load() == 0 && proxy.other_in.load() == 0,
+        "the client spoke only version 2 to a domain that requires it: v2=" +
+            std::to_string(proxy.v2_in.load()) + " v1=" + std::to_string(proxy.v1_in.load()) +
+            " other=" + std::to_string(proxy.other_in.load()));
+  js << ",\"proxy_v2_requests\":" << proxy.v2_in.load()
+     << ",\"proxy_v1_requests\":" << proxy.v1_in.load();
+  srv.stop();
+  proxy.shutdown();
+  ::close(rogue_fd);
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  mon_cmd(rados, "{\"prefix\": \"tso rm\", \"domain\": " + json_str(dom) + ", \"purge\": true}");
+}
+
+// Test 8 (second half): a domain that does not require authentication works in
+// version 1 and refuses version 2, and clients follow the domain's mode when
+// `tso config` changes it, without errors.
+void auth_v1_domain(librados::Rados& rados, const Args& a, Check& check, std::ostream& js) {
+  const std::string dom = a.domain + "-v1";
+  mon_cmd(rados, "{\"prefix\": \"tso rm\", \"domain\": " + json_str(dom) + ", \"purge\": true}");
+  int r = mon_cmd(rados, "{\"prefix\": \"tso config\", \"domain\": " + json_str(dom) +
+                             ", \"auth_required\": false}");
+  check(r == 0, "tso config auth_required=false");
+  rados::tso::ServerConfig scfg;
+  scfg.domain = dom;
+  scfg.member_id = "auth-v1";
+  scfg.bind_addr = "127.0.0.1:0";
+  scfg.lease_ttl_ms = 5000;
+  scfg.window_ms = 10000;
+  scfg.heartbeat_ms = 250;
+  scfg.udp_threads = 2;
+  rados::tso::Server srv(&rados, scfg);
+  check(srv.start() == 0 && wait_active(srv, 5000), "in-process daemon active on " + dom);
+  rados::tso::Client cli(&rados, client_cfg(dom, rados::tso::Transport::UDP, 10000));
+  rados::tso::Client tcli(&rados, client_cfg(dom, rados::tso::Transport::TCP, 10000));
+  uint64_t ts = 0;
+  int errs = 0;
+  for (int i = 0; i < 100; ++i) {
+    if (cli.alloc_ts(ts) != 0) ++errs;
+    if (tcli.alloc_ts(ts) != 0) ++errs;
+  }
+  const auto cs = cli.stats();
+  const auto ss = srv.stats();
+  check(errs == 0 && !cs.auth_required && cs.auth_rpcs == 0 && cs.remote_rpcs >= 100 &&
+            !ss.auth_required && ss.auth_requests == 0,
+        "version 1 domain: allocations in version 1 (errors=" + std::to_string(errs) + ")");
+  {
+    OwnKey fake;  // any key: the daemon must refuse version 2 before looking at it
+    fake.client_id = rados.get_instance_id();
+    fake.key_id = 1;
+    uint8_t zero[32] = {};
+    td::hmac_key_init(fake.kc, zero, sizeof(zero));
+    int fd = td::connect_udp(srv.advertise_addr(), 500);
+    RawReply rr;
+    raw_udp(fd, &fake, td::TSO_OP_ALLOC_TS, 1, 0, td::random_u64(), rr, 500);
+    ::close(fd);
+    check(rr.got && rr.version == 1 && rr.resp.status == td::TSO_ERR_UNSUPPORTED_VERSION &&
+              srv.stats().auth_v2_refused == 1,
+          "version 1 domain: version 2 refused in version 1");
+  }
+  // Switch the mode under load, both ways.
+  std::atomic<bool> stop{false};
+  std::atomic<uint64_t> n{0}, e{0}, max_stall_ns{0};
+  std::vector<std::thread> ws;
+  for (auto* c : {&cli, &tcli}) {
+    ws.emplace_back([&, c]() {
+      while (!stop.load()) {
+        uint64_t t = 0;
+        const uint64_t t0 = now_ns();
+        if (c->alloc_ts(t) != 0) ++e; else ++n;
+        update_max(max_stall_ns, now_ns() - t0);
+      }
+    });
+  }
+  auto set_mode = [&](bool on) {
+    return mon_cmd(rados, "{\"prefix\": \"tso config\", \"domain\": " + json_str(dom) +
+                              ", \"auth_required\": " + (on ? "true" : "false") + "}");
+  };
+  std::this_thread::sleep_for(std::chrono::milliseconds(500));
+  check(set_mode(true) == 0, "tso config auth_required=true");
+  std::this_thread::sleep_for(std::chrono::milliseconds(3000));
+  const auto on_u = cli.stats(), on_t = tcli.stats();
+  const auto on_s = srv.stats();
+  check(set_mode(false) == 0, "tso config auth_required=false again");
+  std::this_thread::sleep_for(std::chrono::milliseconds(3000));
+  stop = true;
+  for (auto& w : ws) w.join();
+  const auto off_u = cli.stats(), off_t = tcli.stats();
+  check(on_u.auth_required && on_t.auth_required && on_u.auth_rpcs > 0 && on_t.auth_rpcs > 0 &&
+            on_s.auth_required,
+        "after auth_required=true both clients speak version 2: udp auth_rpcs=" +
+            std::to_string(on_u.auth_rpcs) + " tcp auth_rpcs=" + std::to_string(on_t.auth_rpcs));
+  check(!off_u.auth_required && !off_t.auth_required &&
+            off_u.remote_rpcs - off_u.auth_rpcs > on_u.remote_rpcs - on_u.auth_rpcs,
+        "after auth_required=false both clients speak version 1 again");
+  check(e.load() == 0, "no error while the mode changed (errors=" + std::to_string(e.load()) + ")");
+  js << ",\"mode_switch\":{\"allocs\":" << n.load() << ",\"errors\":" << e.load()
+     << ",\"max_stall_ms\":" << max_stall_ns.load() / 1e6
+     << ",\"udp_hint_refreshes\":" << off_u.auth_hint_refreshes
+     << ",\"tcp_hint_refreshes\":" << off_t.auth_hint_refreshes << "}";
+  srv.stop();
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  mon_cmd(rados, "{\"prefix\": \"tso rm\", \"domain\": " + json_str(dom) + ", \"purge\": true}");
+}
+
+// A client running against a domain without authentication, behind a
+// responder that answers every request with a forged version 1 reply and
+// suppresses every refusal from the daemon. After `tso config <domain>
+// auth_required=true` the client must stop accepting version 1 replies within
+// its auth_off_recheck_ms (shortened here), from its periodic re-read of the
+// domain state alone, and allocate only from the real daemon.
+void auth_off_switch(librados::Rados& rados, const Args& a, Check& check, std::ostream& js) {
+  const std::string dom = a.domain + "-offsw";
+  constexpr uint64_t kRecheckMs = 2000;
+  mon_cmd(rados, "{\"prefix\": \"tso rm\", \"domain\": " + json_str(dom) + ", \"purge\": true}");
+  check(mon_cmd(rados, "{\"prefix\": \"tso config\", \"domain\": " + json_str(dom) +
+                           ", \"auth_required\": false}") == 0,
+        "off-switch: tso config auth_required=false");
+  const uint16_t dport = free_port();
+  UdpProxy proxy;
+  check(dport != 0 && proxy.start(dport), "off-switch: proxy started");
+  rados::tso::ServerConfig scfg;
+  scfg.domain = dom;
+  scfg.member_id = "auth-offsw";
+  scfg.bind_addr = "127.0.0.1:" + std::to_string(dport);
+  scfg.advertise_addr = "127.0.0.1:" + std::to_string(proxy.port);
+  scfg.lease_ttl_ms = 5000;
+  scfg.window_ms = 10000;
+  scfg.heartbeat_ms = 250;
+  scfg.udp_threads = 2;
+  rados::tso::Server srv(&rados, scfg);
+  check(srv.start() == 0 && wait_active(srv, 5000), "off-switch: daemon active on " + dom);
+  // Every real value from now on is >= r0; the rogue's are below it.
+  uint64_t r0 = 0, ep = 0;
+  uint32_t rc0 = 0;
+  check(srv.local_alloc_ts(1, 0, 0, r0, rc0, ep) == 0 && r0 > (1ULL << 41),
+        "off-switch: a real value from the daemon");
+  proxy.forged_next = r0 - (1ULL << 40);
+  proxy.forged_epoch = ep;
+  proxy.mode = UdpProxy::ROGUE_V1;
+
+  auto cfg = client_cfg(dom, rados::tso::Transport::UDP, 10000);
+  cfg.auth_off_recheck_ms = kRecheckMs;
+  rados::tso::Client cli(&rados, cfg);
+  std::atomic<bool> stop{false};
+  std::atomic<uint64_t> forged{0}, real{0}, errors{0}, nonmono{0}, last_forged_ns{0},
+      forged_after{0}, first_real_ns{0};
+  std::atomic<uint64_t> switch_ns{0};
+  std::vector<std::thread> ws;
+  for (int t = 0; t < 4; ++t) {
+    ws.emplace_back([&]() {
+      uint64_t prev = 0;
+      while (!stop.load()) {
+        uint64_t ts = 0;
+        if (cli.alloc_ts(ts) != 0) { ++errors; continue; }
+        const uint64_t now = now_ns();
+        if (ts <= prev) ++nonmono;
+        prev = ts;
+        if (ts < r0) {
+          ++forged;
+          update_max(last_forged_ns, now);
+          if (switch_ns.load() != 0) ++forged_after;
+        } else {
+          ++real;
+          uint64_t z = 0;
+          first_real_ns.compare_exchange_strong(z, now);
+        }
+      }
+    });
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+  const uint64_t forged_before = forged.load(), real_before = real.load();
+  switch_ns = now_ns();
+  check(mon_cmd(rados, "{\"prefix\": \"tso config\", \"domain\": " + json_str(dom) +
+                           ", \"auth_required\": true}") == 0,
+        "off-switch: tso config auth_required=true");
+  std::this_thread::sleep_for(std::chrono::milliseconds(kRecheckMs + 3000));
+  stop = true;
+  for (auto& w : ws) w.join();
+  const auto cs = cli.stats();
+  const double stop_ms = last_forged_ns.load() > switch_ns.load()
+                             ? (last_forged_ns.load() - switch_ns.load()) / 1e6 : 0.0;
+  check(forged_before > 0 && real_before == 0,
+        "off-switch: before the switch the client took only the rogue's values (forged=" +
+            std::to_string(forged_before) + " real=" + std::to_string(real_before) + ")");
+  check(stop_ms <= kRecheckMs + 1000,
+        "off-switch: forged values accepted until " + std::to_string(stop_ms) +
+            " ms after the switch (bound " + std::to_string(kRecheckMs + 1000) + " ms)");
+  check(real.load() > 0 && cs.auth_required && cs.auth_rpcs > 0 && cs.auth_mode_rechecks >= 1,
+        "off-switch: afterwards the client allocates from the daemon in version 2 (real=" +
+            std::to_string(real.load()) + " auth_rpcs=" + std::to_string(cs.auth_rpcs) +
+            " rechecks=" + std::to_string(cs.auth_mode_rechecks) + ")");
+  check(errors.load() == 0 && nonmono.load() == 0,
+        "off-switch: no error, no value out of order (errors=" + std::to_string(errors.load()) + ")");
+  js << ",\"off_switch\":{\"forged_before\":" << forged_before
+     << ",\"forged_after_switch\":" << forged_after.load()
+     << ",\"last_forged_ms_after_switch\":" << stop_ms
+     << ",\"first_real_ms_after_switch\":"
+     << (first_real_ns.load() > switch_ns.load() ? (first_real_ns.load() - switch_ns.load()) / 1e6 : 0.0)
+     << ",\"real\":" << real.load() << ",\"errors\":" << errors.load()
+     << ",\"rechecks\":" << cs.auth_mode_rechecks
+     << ",\"rogue_v1_replies\":" << proxy.forged_v1_out.load() << "}";
+  proxy.mode = UdpProxy::PASS;
+  srv.stop();
+  proxy.shutdown();
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  mon_cmd(rados, "{\"prefix\": \"tso rm\", \"domain\": " + json_str(dom) + ", \"purge\": true}");
+}
+
+int run_auth_off_switch(const Args& a) {
+  librados::Rados rados;
+  if (connect_rados(a, rados) < 0) {
+    std::cerr << "rados connect failed\n";
+    return 1;
+  }
+  Check check;
+  std::ostringstream js;
+  js << "\"x\":0";
+  auth_off_switch(rados, a, check, js);
+  rados.shutdown();
+  std::cout << "{\"mode\":\"auth-off-switch\",\"status\":\"" << (check.failures.empty() ? "PASS" : "FAIL")
+            << "\"," << js.str() << ",\"failures\":" << check.failures.size() << "}\n";
+  return check.failures.empty() ? 0 : 1;
+}
+
+int run_auth(const Args& a) {
+  librados::Rados rados;
+  if (connect_rados(a, rados) < 0) {
+    std::cerr << "rados connect failed\n";
+    return 1;
+  }
+  Check check;
+  std::ostringstream js;
+  auth_basic(rados, a, check, js);
+  auth_mitm(rados, a, check, js);
+  auth_v1_domain(rados, a, check, js);
+  auth_off_switch(rados, a, check, js);
+  auth_rogue(rados, a, check, js);
+  rados.shutdown();
+  std::cout << "{\"mode\":\"auth\",\"status\":\"" << (check.failures.empty() ? "PASS" : "FAIL")
+            << "\"," << js.str() << ",\"failures\":" << check.failures.size() << "}\n";
+  return check.failures.empty() ? 0 : 1;
+}
+
+// Test 7: `tso rotate-key` twice while clients allocate over UDP and TCP: no
+// error, no value out of order, the stall measured; the key of before the
+// first rotation still works after it and no longer after the second.
+int run_auth_rotate(const Args& a) {
+  librados::Rados rados;
+  if (connect_rados(a, rados) < 0) {
+    std::cerr << "rados connect failed\n";
+    return 1;
+  }
+  Check check;
+  OwnKey k0;
+  check(fetch_own_key(rados, a.domain, k0) == 0, "own key before rotating");
+  std::vector<std::unique_ptr<rados::tso::Client>> clis;
+  clis.push_back(std::make_unique<rados::tso::Client>(
+      &rados, client_cfg(a.domain, rados::tso::Transport::UDP, 10000)));
+  clis.push_back(std::make_unique<rados::tso::Client>(
+      &rados, client_cfg(a.domain, rados::tso::Transport::TCP, 10000)));
+  std::atomic<bool> stop{false};
+  std::atomic<uint64_t> n{0}, e{0}, nonmono{0}, max_stall_ns{0};
+  std::vector<std::thread> ws;
+  for (int t = 0; t < 8; ++t) {
+    ws.emplace_back([&, t]() {
+      auto& c = *clis[t < 6 ? 0 : 1];
+      uint64_t prev = 0;
+      while (!stop.load()) {
+        uint64_t ts = 0;
+        const uint64_t t0 = now_ns();
+        if (c.alloc_ts(ts) != 0) { ++e; continue; }
+        update_max(max_stall_ns, now_ns() - t0);
+        ++n;
+        if (ts <= prev) ++nonmono;
+        prev = ts;
+      }
+    });
+  }
+  auto rotate = [&]() {
+    std::string out, st;
+    int r = mon_cmd(rados, "{\"prefix\": \"tso rotate-key\", \"domain\": " + json_str(a.domain) +
+                               ", \"format\": \"json\"}", &out, &st);
+    check(r == 0, "tso rotate-key (r=" + std::to_string(r) + " " + st + ")");
+  };
+  auto raw_with = [&](const OwnKey& k, RawReply& rr) {
+    rados::tso::DomainSnapshot s;
+    rados::tso::query_domain_status(&rados, a.domain, s);
+    int fd = td::connect_udp(s.active_addr, 500);
+    raw_udp(fd, &k, td::TSO_OP_ALLOC_TS, 1, 0, td::random_u64(), rr, 500);
+    ::close(fd);
+  };
+  std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+  rotate();
+  std::this_thread::sleep_for(std::chrono::milliseconds(2500));
+  RawReply after1;
+  raw_with(k0, after1);
+  check(after1.verified && after1.resp.status == td::TSO_OK,
+        "after one rotation the previous key is still accepted (status " +
+            std::to_string(after1.resp.status) + ")");
+  rotate();
+  std::this_thread::sleep_for(std::chrono::milliseconds(2500));
+  stop = true;
+  for (auto& w : ws) w.join();
+  RawReply after2;
+  raw_with(k0, after2);
+  check(after2.got && after2.resp.status == td::TSO_ERR_KEY_UNKNOWN && after2.resp.count == 0,
+        "after two rotations the first key no longer works (status " +
+            std::to_string(after2.resp.status) + ")");
+  OwnKey k2;
+  check(fetch_own_key(rados, a.domain, k2) == 0 && k2.key_id == k0.key_id + 2,
+        "key id moved up by two");
+  RawReply cur;
+  raw_with(k2, cur);
+  check(cur.verified && cur.resp.status == td::TSO_OK, "the current key works");
+  const auto us = clis[0]->stats(), tcs = clis[1]->stats();
+  check(us.auth_key_id == k2.key_id && tcs.auth_key_id == k2.key_id,
+        "both clients switched to the new key (udp " + std::to_string(us.auth_key_id) + ", tcp " +
+            std::to_string(tcs.auth_key_id) + ")");
+  check(e.load() == 0 && nonmono.load() == 0,
+        "no error surfaced and no value out of order (errors=" + std::to_string(e.load()) + ")");
+  std::cout << "{\"mode\":\"auth-rotate\",\"status\":\"" << (check.failures.empty() ? "PASS" : "FAIL")
+            << "\",\"allocs\":" << n.load() << ",\"errors\":" << e.load()
+            << ",\"max_stall_ms\":" << max_stall_ns.load() / 1e6
+            << ",\"key_id_before\":" << k0.key_id << ",\"key_id_after\":" << k2.key_id
+            << ",\"udp_key_fetches\":" << us.auth_key_fetches
+            << ",\"tcp_key_fetches\":" << tcs.auth_key_fetches
+            << ",\"udp_rejected\":" << us.auth_rejected_replies
+            << ",\"tcp_rejected\":" << tcs.auth_rejected_replies
+            << ",\"failures\":" << check.failures.size() << "}\n";
+  rados.shutdown();
+  return check.failures.empty() ? 0 : 1;
+}
+
 } // anonymous namespace
 
 int main(int argc, char** argv) {
@@ -808,6 +1930,10 @@ int main(int argc, char** argv) {
   if (a.mode == "linearizability") return run_linearizability(a);
   if (a.mode == "stress") return run_stress(a);
   if (a.mode == "bench") return run_bench(a);
+  if (a.mode == "auth") return run_auth(a);
+  if (a.mode == "auth-basic") return run_auth_basic(a);
+  if (a.mode == "auth-rotate") return run_auth_rotate(a);
+  if (a.mode == "auth-off-switch") return run_auth_off_switch(a);
   std::cerr << "Unknown --mode: " << a.mode << "\n";
   return 2;
 }
