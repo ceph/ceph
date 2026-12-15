@@ -20,6 +20,9 @@ overrides:
   # thrashers shrink pools on crimson.
   thrashosds:
     chance_pgnum_shrink: 0
+    # the thrasher runs the classic ceph-objectstore-tool on killed OSDs;
+    # crimson has its own crimson-objectstore-tool
+    ceph_objectstore_tool: false
   cephadm:
     osd_type: crimson
   ceph:
@@ -32,3 +35,31 @@ overrides:
         err to stderr: true
         log flush on exit: true
         log to file: false
+# Some of the classic suites' facets exercise features crimson does not
+# have. Such a facet names the feature in its teuthology.requires list, and
+# the lists below drop the crimson variant of its jobs. This fragment is
+# merged only into the crimson leg of the osd_type facet, so the classic
+# twin still runs.
+#
+# teuthology compares the feature names and nothing more: a name used in a
+# requires list must be spelled as it is here.
+teuthology:
+  # what crimson lacks by design
+  unsupported:
+    # the crimson messenger implements only the msgr2 protocol
+    - msgr-v1
+    # crimson-osd is not run under valgrind
+    - osd-valgrind
+    # the monitor refuses 'osd tier add' for a crimson pool
+    - cache-tiering
+  # what crimson lacks for now. teuthology-suite --include-unsupported-yet
+  # schedules these jobs too, to find out what has since become available.
+  unsupported_yet:
+    # set-redirect, set-chunk, tier-promote/flush/evict: "op not supported"
+    - manifest-ops
+    # the classic ceph-objectstore-tool cannot read a crimson OSD's
+    # superblock (https://tracker.ceph.com/issues/84441), and
+    # crimson-objectstore-tool has no PG export or import
+    - ceph-objectstore-tool
+    # the 'injectfull' admin socket command
+    - injectfull

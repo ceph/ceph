@@ -1,3 +1,8 @@
+# built around the classic ceph-objectstore-tool
+# (see qa/config/crimson_osd_type.yaml)
+teuthology:
+  requires:
+    - ceph-objectstore-tool
 roles:
 - - mon.a
   - mon.b
