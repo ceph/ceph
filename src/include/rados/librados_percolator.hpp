@@ -135,6 +135,12 @@ struct ScanResult {
   std::string next_start_after;
 };
 
+struct KeyVersion {
+  uint64_t commit_ts = 0;
+  bool is_delete = false;
+  ceph::bufferlist value;
+};
+
 struct GcStats {
   uint32_t removed_writes = 0;
   uint32_t removed_data = 0;
@@ -577,6 +583,20 @@ class CEPH_RADOS_PERCOLATOR_API Client {
                          uint64_t start_ts,
                          TxnOutcome& out_outcome,
                          uint64_t* out_commit_ts = nullptr);
+
+  // Return committed PUT/DELETE versions of `key` with commit_ts in
+  // (after_ts, until_ts] in ascending commit_ts order, resolving any blocking
+  // locks with start_ts <= until_ts first and raising the object's max_ts to
+  // until_ts. Returns -ESTALE if MVCC GC has pruned versions at or above
+  // after_ts + 1.
+  int get_versions(const std::string& pool,
+                   const std::string& oid,
+                   const std::string& key,
+                   uint64_t after_ts,
+                   uint64_t until_ts,
+                   uint32_t max_versions,
+                   std::vector<KeyVersion>& out_versions,
+                   bool* out_has_more = nullptr);
 
   // Garbage-collect obsolete MVCC write/data versions at or below `safe_point`.
   // `safe_point` must be older than the start_ts of every transaction that is

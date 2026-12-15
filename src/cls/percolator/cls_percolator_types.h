@@ -1725,6 +1725,93 @@ struct ListKeysReply {
   }
 };
 
+// ---- get_versions (read-only committed MVCC history in (after_ts, until_ts]) ----
+// Raises the Concurrency Manager's max_ts to until_ts and checks for any
+// blocking lock on `key` at until_ts before enumerating committed PUT/DELETE
+// versions in descending commit_ts order (OMAP native order).
+struct VersionEntry {
+  uint64_t commit_ts = 0;
+  uint8_t write_type = WRITE_NONE; // WRITE_PUT or WRITE_DELETE
+  ceph::bufferlist value;
+
+  void encode(ceph::bufferlist& bl) const {
+    wire::encode_envelope(bl, 1, 1, [&](ceph::bufferlist& b) {
+      wire::put_u64(b, commit_ts);
+      wire::put_u8(b, write_type);
+      wire::put_bl(b, value);
+    });
+  }
+  bool decode(ceph::bufferlist::const_iterator& it) {
+    return wire::decode_envelope(it, 1, [&](uint8_t, ceph::bufferlist::const_iterator& b) {
+      return wire::get_u64(b, commit_ts) &&
+             wire::get_u8(b, write_type) &&
+             wire::get_bl(b, value);
+    });
+  }
+};
+
+struct GetVersionsOp {
+  std::string key;
+  uint64_t after_ts = 0;       // exclusive lower bound (commit_ts > after_ts)
+  uint64_t until_ts = 0;       // inclusive upper bound (commit_ts <= until_ts)
+  uint32_t max_versions = 256;
+
+  void encode(ceph::bufferlist& bl) const {
+    wire::encode_envelope(bl, 1, 1, [&](ceph::bufferlist& b) {
+      wire::put_str(b, key);
+      wire::put_u64(b, after_ts);
+      wire::put_u64(b, until_ts);
+      wire::put_u32(b, max_versions);
+    });
+  }
+  bool decode(ceph::bufferlist::const_iterator& it) {
+    return wire::decode_envelope(it, 1, [&](uint8_t, ceph::bufferlist::const_iterator& b) {
+      return wire::get_str(b, key) &&
+             wire::get_u64(b, after_ts) &&
+             wire::get_u64(b, until_ts) &&
+             wire::get_u32(b, max_versions);
+    });
+  }
+};
+
+struct GetVersionsReply {
+  uint8_t status = STATUS_OK; // OK, LOCKED, BELOW_GC_SAFE_POINT
+  LockRecord blocking_lock;
+  std::vector<VersionEntry> versions; // descending commit_ts order
+  bool truncated = false;
+  uint64_t next_until_ts = 0;
+
+  void encode(ceph::bufferlist& bl) const {
+    wire::encode_envelope(bl, 1, 1, [&](ceph::bufferlist& b) {
+      wire::put_u8(b, status);
+      if (status == STATUS_LOCKED) {
+        blocking_lock.encode(b);
+      }
+      wire::put_u32(b, static_cast<uint32_t>(versions.size()));
+      for (const auto& v : versions) v.encode(b);
+      wire::put_bool(b, truncated);
+      wire::put_u64(b, next_until_ts);
+    });
+  }
+  bool decode(ceph::bufferlist::const_iterator& it) {
+    return wire::decode_envelope(it, 1, [&](uint8_t, ceph::bufferlist::const_iterator& b) {
+      uint32_t n = 0;
+      if (!wire::get_u8(b, status)) return false;
+      if (status == STATUS_LOCKED) {
+        if (!blocking_lock.decode(b)) return false;
+      } else {
+        blocking_lock = LockRecord{};
+      }
+      if (!wire::get_u32(b, n) || n > kMaxScanItems) return false;
+      versions.resize(n);
+      for (uint32_t i = 0; i < n; ++i) {
+        if (!versions[i].decode(b)) return false;
+      }
+      return wire::get_bool(b, truncated) && wire::get_u64(b, next_until_ts);
+    });
+  }
+};
+
 struct ClassId {
   static constexpr auto name = "percolator";
 };
@@ -1748,6 +1835,7 @@ constexpr auto remove_if_empty       = ClsMethod<RdWrTag, ClassId>("remove_if_em
 constexpr auto txn_values            = ClsMethod<RdTag,   ClassId>("txn_values");
 constexpr auto log_read              = ClsMethod<RdTag,   ClassId>("log_read");
 constexpr auto list_keys             = ClsMethod<RdTag,   ClassId>("list_keys");
+constexpr auto get_versions          = ClsMethod<RdTag,   ClassId>("get_versions");
 } // namespace method
 
 } // namespace cls::percolator

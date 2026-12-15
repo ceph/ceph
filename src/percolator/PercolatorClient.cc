@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
+#include <deque>
 #include <errno.h>
 #include <map>
 #include <memory>
@@ -794,6 +795,91 @@ struct Client::Impl {
     }
     if (out_resolved) *out_resolved = resolved;
     return -ETIMEDOUT;
+  }
+
+  int get_versions(const std::string& pool,
+                   const std::string& oid,
+                   const std::string& key,
+                   uint64_t after_ts,
+                   uint64_t until_ts,
+                   uint32_t max_versions,
+                   std::vector<KeyVersion>& out_versions,
+                   bool* out_has_more) {
+    out_versions.clear();
+    if (out_has_more) *out_has_more = false;
+    if (pool.empty() || oid.empty() || key.empty() || key.size() > kMaxKeyLen ||
+        until_ts == 0 || until_ts >= kMaxSafeTs || after_ts >= kMaxSafeTs) {
+      return -EINVAL;
+    }
+    if (after_ts >= until_ts) {
+      return 0;
+    }
+    const size_t limit = std::max<uint32_t>(1, max_versions);
+    const uint32_t max_attempts = cfg_.max_lock_resolve_attempts;
+
+    // The OSD stores write records in descending commit_ts order. Page
+    // downward from `until_ts` to `after_ts`, retaining the earliest `limit`
+    // versions in ascending order so callers can stream forward by setting
+    // `after_ts = out_versions.back().commit_ts`.
+    std::deque<KeyVersion> earliest;
+    bool has_more = false;
+    uint64_t cur_until = until_ts;
+    uint32_t lock_attempts = 0;
+
+    while (cur_until > after_ts) {
+      GetVersionsOp op;
+      op.key = key;
+      op.after_ts = after_ts;
+      op.until_ts = cur_until;
+      op.max_versions = kMaxScanItems;
+
+      GetVersionsReply rep;
+      int r = exec_read_rpc(pool, oid, method::get_versions, op, rep);
+      if (r == -ENOENT) {
+        break;
+      }
+      if (r < 0) return r;
+      if (rep.status == STATUS_BELOW_GC_SAFE_POINT) {
+        return -ESTALE;
+      }
+      if (rep.status == STATUS_LOCKED) {
+        if (lock_attempts >= max_attempts) return -ETIMEDOUT;
+        int rr = resolve_blocking_lock(KeyRef{pool, oid, key},
+                                       rep.blocking_lock, until_ts, lock_attempts++);
+        if (rr < 0 && rr != -EAGAIN) return rr;
+        continue;
+      }
+      if (rep.status != STATUS_OK) {
+        return -EIO;
+      }
+
+      for (auto& ve : rep.versions) {
+        KeyVersion kv;
+        kv.commit_ts = ve.commit_ts;
+        kv.is_delete = (ve.write_type == WRITE_DELETE);
+        kv.value = std::move(ve.value);
+        earliest.push_front(std::move(kv));
+        if (earliest.size() > limit) {
+          earliest.pop_back();
+          has_more = true;
+        }
+      }
+
+      if (!rep.truncated) {
+        break;
+      }
+      if (rep.next_until_ts >= cur_until) {
+        return -EIO;
+      }
+      cur_until = rep.next_until_ts;
+    }
+
+    out_versions.reserve(earliest.size());
+    for (auto& kv : earliest) {
+      out_versions.push_back(std::move(kv));
+    }
+    if (out_has_more) *out_has_more = has_more;
+    return 0;
   }
 
   // A whole-second option of this client's configuration, in milliseconds.
@@ -2279,6 +2365,18 @@ int Client::resolve_txn_status(const std::string& pool,
                                TxnOutcome& out_outcome,
                                uint64_t* out_commit_ts) {
   return impl_->resolve_txn_status(pool, oid, primary_key, start_ts, out_outcome, out_commit_ts);
+}
+
+int Client::get_versions(const std::string& pool,
+                         const std::string& oid,
+                         const std::string& key,
+                         uint64_t after_ts,
+                         uint64_t until_ts,
+                         uint32_t max_versions,
+                         std::vector<KeyVersion>& out_versions,
+                         bool* out_has_more) {
+  return impl_->get_versions(pool, oid, key, after_ts, until_ts, max_versions,
+                             out_versions, out_has_more);
 }
 
 int Client::gc(const std::string& pool,

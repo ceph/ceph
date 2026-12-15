@@ -816,6 +816,67 @@ int rados_percolator_resolve_txn_status(
   }
 }
 
+void rados_percolator_free_versions(
+    rados_percolator_version_t* versions,
+    size_t count) {
+  if (!versions) return;
+  for (size_t i = 0; i < count; ++i) {
+    std::free(versions[i].val);
+  }
+  std::free(versions);
+}
+
+int rados_percolator_get_versions(
+    rados_percolator_client_t client,
+    const char* pool,
+    const char* oid,
+    const char* key,
+    uint64_t after_ts,
+    uint64_t until_ts,
+    uint32_t max_versions,
+    rados_percolator_version_t** out_versions,
+    size_t* out_count,
+    int* out_has_more) {
+  if (!client || !pool || !oid || !key || !out_versions || !out_count) {
+    return -EINVAL;
+  }
+  *out_versions = nullptr;
+  *out_count = 0;
+  if (out_has_more) *out_has_more = 0;
+  try {
+    auto* h = static_cast<CClientHandle*>(client);
+    std::vector<rados::percolator::KeyVersion> vers;
+    bool has_more = false;
+    int r = h->client->get_versions(pool, oid, key, after_ts, until_ts,
+                                    max_versions, vers, &has_more);
+    if (r < 0) return r;
+    if (!vers.empty()) {
+      auto* arr = static_cast<rados_percolator_version_t*>(
+          std::calloc(vers.size(), sizeof(rados_percolator_version_t)));
+      if (!arr) return -ENOMEM;
+      for (size_t i = 0; i < vers.size(); ++i) {
+        arr[i].commit_ts = vers[i].commit_ts;
+        arr[i].is_delete = vers[i].is_delete ? 1 : 0;
+        if (!vers[i].is_delete) {
+          int cr = copy_bl_to_malloc(vers[i].value, &arr[i].val, &arr[i].val_len);
+          if (cr < 0) {
+            rados_percolator_free_versions(arr, i);
+            return cr;
+          }
+        }
+      }
+      *out_versions = arr;
+      *out_count = vers.size();
+    }
+    if (out_has_more) *out_has_more = has_more ? 1 : 0;
+    return 0;
+  } catch (const std::bad_alloc&) {
+    return -ENOMEM;
+  } catch (...) {
+    return -EIO;
+  }
+}
+
 void rados_percolator_free_buf(char* buf) {
   std::free(buf);
 }

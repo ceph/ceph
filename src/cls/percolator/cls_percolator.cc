@@ -3277,6 +3277,122 @@ int cls_percolator_list_keys(cls_method_context_t hctx, bufferlist* in, bufferli
   return 0;
 }
 
+int cls_percolator_get_versions(cls_method_context_t hctx, bufferlist* in, bufferlist* out) {
+  GetVersionsOp op;
+  if (!wire::decode_full(*in, op)) {
+    return -EINVAL;
+  }
+  if (op.key.empty() || op.key.size() > kMaxKeyLen ||
+      !is_valid_ts(op.until_ts) || op.after_ts >= kMaxSafeTs) {
+    return -EINVAL;
+  }
+
+  GetVersionsReply reply;
+
+  // Check if MVCC GC has already pruned history overlapping (after_ts, until_ts].
+  uint64_t gc_safe_point = 0;
+  int r = read_gc_safe_point(hctx, gc_safe_point);
+  if (r < 0) return r;
+  if (gc_safe_point > 0 && op.after_ts < gc_safe_point) {
+    reply.status = STATUS_BELOW_GC_SAFE_POINT;
+    reply.encode(*out);
+    return 0;
+  }
+
+  // Raise Concurrency Manager max_ts to until_ts before inspecting locks/writes,
+  // ensuring no subsequent 1PC/Async Commit transaction can commit at <= until_ts.
+  cm_update_max_ts(hctx, op.until_ts);
+
+  if (op.after_ts >= op.until_ts) {
+    reply.status = STATUS_OK;
+    reply.encode(*out);
+    return 0;
+  }
+
+  LockRecord lk;
+  bool has_lk = false;
+  r = read_lock(hctx, op.key, lk, has_lk);
+  if (r < 0) return r;
+  if (has_lk && lock_blocks_read(lk, op.until_ts)) {
+    reply.status = STATUS_LOCKED;
+    reply.blocking_lock = lk.for_conflict_reply();
+    reply.encode(*out);
+    return 0;
+  }
+
+  const uint32_t max_items =
+      std::max<uint32_t>(1, std::min<uint32_t>(op.max_versions, kMaxScanItems));
+  const std::string wpfx = write_prefix(op.key);
+  // write_omap_key uses inverted timestamps (~ts); sat_inc(until_ts) has ~ts
+  // strictly less than ~until_ts, so start_after begins at until_ts inclusive.
+  std::string start_after = write_omap_key(op.key, sat_inc(op.until_ts));
+  bool more = true;
+  bool stopped = false;
+  uint32_t steps = 0;
+  uint64_t total_bytes = 0;
+  uint64_t last_seen_cts = op.until_ts;
+
+  while (more && !stopped) {
+    std::map<std::string, bufferlist> wvals;
+    r = cls_cxx_map_get_vals(hctx, start_after, wpfx, 256, &wvals, &more);
+    if (r == -ENOENT || r == -ENODATA) break;
+    if (r < 0) return r;
+    if (wvals.empty()) break;
+    for (const auto& [wk, bl] : wvals) {
+      if (wk.size() != wpfx.size() + 16) continue;
+      uint64_t cts = 0;
+      if (!parse_inv_ts(wk.substr(wpfx.size()), cts)) continue;
+      if (cts > op.until_ts) {
+        start_after = wk;
+        continue;
+      }
+      if (cts <= op.after_ts) {
+        more = false;
+        break;
+      }
+      if (steps >= kMaxScanOmapSteps || reply.versions.size() >= max_items) {
+        stopped = true;
+        break;
+      }
+      ++steps;
+      WriteRecord w;
+      if (!wire::decode_full(bl, w)) {
+        return -EIO;
+      }
+      if (!is_data_write(w.write_type)) {
+        start_after = wk;
+        last_seen_cts = cts;
+        continue;
+      }
+      bool dummy_found = false;
+      uint64_t dummy_cts = 0;
+      bufferlist val;
+      r = load_data_version(hctx, op.key, cts, w, dummy_found, dummy_cts, val);
+      if (r < 0) return r;
+      const uint64_t item_bytes = 16 + val.length();
+      if (!reply.versions.empty() && total_bytes + item_bytes > kMaxScanBytes) {
+        stopped = true;
+        break;
+      }
+      total_bytes += item_bytes;
+      VersionEntry ve;
+      ve.commit_ts = cts;
+      ve.write_type = w.write_type;
+      ve.value = std::move(val);
+      reply.versions.push_back(std::move(ve));
+      start_after = wk;
+      last_seen_cts = cts;
+    }
+  }
+  if (stopped) {
+    reply.truncated = true;
+    reply.next_until_ts = (last_seen_cts > 0) ? (last_seen_cts - 1) : 0;
+  }
+  reply.status = STATUS_OK;
+  reply.encode(*out);
+  return 0;
+}
+
 } // anonymous namespace
 
 CLS_INIT(percolator)
@@ -3302,6 +3418,7 @@ CLS_INIT(percolator)
   cls_method_handle_t h_gc_object_check;
   cls_method_handle_t h_remove_if_empty;
   cls_method_handle_t h_list_keys;
+  cls_method_handle_t h_get_versions;
 
   cls_register(ClassId::name, &h_class);
   ClassRegistrar<ClassId> cls(h_class);
@@ -3325,4 +3442,5 @@ CLS_INIT(percolator)
                           &h_gc_object_check);
   cls.register_cxx_method(method::remove_if_empty, cls_percolator_remove_if_empty, &h_remove_if_empty);
   cls.register_cxx_method(method::list_keys, cls_percolator_list_keys, &h_list_keys);
+  cls.register_cxx_method(method::get_versions, cls_percolator_get_versions, &h_get_versions);
 }

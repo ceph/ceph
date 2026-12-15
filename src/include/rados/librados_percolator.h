@@ -369,6 +369,34 @@ CEPH_RADOS_PERCOLATOR_API int rados_percolator_resolve_txn_status(
     uint8_t *out_outcome,
     uint64_t *out_commit_ts);
 
+typedef struct rados_percolator_version {
+  uint64_t commit_ts;
+  uint8_t is_delete;
+  char *val;
+  size_t val_len;
+} rados_percolator_version_t;
+
+/*
+ * Return committed PUT/DELETE versions of `key` with commit_ts in
+ * (after_ts, until_ts] in ascending commit_ts order. Release with
+ * rados_percolator_free_versions().
+ */
+CEPH_RADOS_PERCOLATOR_API int rados_percolator_get_versions(
+    rados_percolator_client_t client,
+    const char *pool,
+    const char *oid,
+    const char *key,
+    uint64_t after_ts,
+    uint64_t until_ts,
+    uint32_t max_versions,
+    rados_percolator_version_t **out_versions,
+    size_t *out_count,
+    int *out_has_more);
+
+CEPH_RADOS_PERCOLATOR_API void rados_percolator_free_versions(
+    rados_percolator_version_t *versions,
+    size_t count);
+
 CEPH_RADOS_PERCOLATOR_API void rados_percolator_free_buf(char *buf);
 
 #ifdef __cplusplus

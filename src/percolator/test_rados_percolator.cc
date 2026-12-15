@@ -5280,6 +5280,176 @@ int test_paged_scan_list_keys_resolve_and_ns(Client& cli, const std::string& poo
   return 0;
 }
 
+// T44: get_versions (committed MVCC history in (after_ts, until_ts], tombstones,
+//      rollback skip, lock resolution, pagination, GC safe-point -ESTALE, C ABI)
+int test_get_versions(Client& cli, librados::IoCtx& ioctx, const Args& args) {
+  const std::string& pool = args.pool;
+  const std::string oid = "t44.versions";
+  const std::string key = "v/s1";
+
+  // 1. Write 3 PUTs (including one large non-short value > 256B), 1 DELETE, 1 final PUT,
+  //    and interleave an explicit rollback record on `key` to ensure rollbacks are skipped.
+  const std::string big_val(600, 'B');
+  std::vector<std::pair<uint64_t, std::pair<bool, std::string>>> expected;
+  auto do_put = [&](const std::string& v) -> int {
+    std::unique_ptr<Txn> t;
+    CHECK(cli.begin(t) == 0, "begin put");
+    CHECK(t->put_str(pool, oid, key, v) == 0, "put");
+    CHECK(t->commit() == 0, "commit put");
+    expected.push_back({t->stats().commit_ts, {false, v}});
+    return 0;
+  };
+  if (do_put("r1")) return 1;
+  if (do_put("r2")) return 1;
+  if (do_put(big_val)) return 1;
+  {
+    std::unique_ptr<Txn> t;
+    CHECK(cli.begin(t) == 0, "begin del");
+    CHECK(t->del(pool, oid, key) == 0, "del");
+    CHECK(t->commit() == 0, "commit del");
+    expected.push_back({t->stats().commit_ts, {true, ""}});
+  }
+  // Inject a rolled-back prewrite directly on `key` — must NOT appear in get_versions!
+  {
+    uint64_t rb_ts = 0;
+    CHECK(cli.tso_client()->alloc_ts(rb_ts) == 0, "alloc rb_ts");
+    wire_cls::PrewriteOp pop;
+    pop.primary = {pool, oid, key};
+    pop.start_ts = rb_ts;
+    pop.ttl_ms = 5;
+    wire_cls::PrewriteMutation m;
+    m.key = key;
+    m.lock_type = wire_cls::LOCK_PUT;
+    m.value.append("ghost");
+    pop.mutations.push_back(m);
+    wire_cls::PrewriteReply prep;
+    CHECK(raw_cls_write(ioctx, oid, wire_cls::method::prewrite, pop, prep) == 0 &&
+          prep.status == wire_cls::STATUS_OK, "prewrite rb");
+    wire_cls::RollbackOp rop;
+    rop.keys = {key};
+    rop.start_ts = rb_ts;
+    wire_cls::RollbackReply rrep;
+    CHECK(raw_cls_write(ioctx, oid, wire_cls::method::rollback, rop, rrep) == 0, "rollback");
+  }
+  if (do_put("r5")) return 1;
+
+  uint64_t until_ts = 0;
+  CHECK(cli.tso_client()->alloc_read_ts(until_ts) == 0, "alloc until_ts");
+
+  // 2. Full range read in ascending commit_ts order
+  std::vector<KeyVersion> vers;
+  bool has_more = true;
+  CHECK(cli.get_versions(pool, oid, key, 0, until_ts, 100, vers, &has_more) == 0,
+        "get_versions full");
+  CHECK(!has_more && vers.size() == expected.size(),
+        "expected " << expected.size() << " versions, got " << vers.size());
+  for (size_t i = 0; i < expected.size(); ++i) {
+    CHECK(vers[i].commit_ts == expected[i].first, "commit_ts mismatch at " << i);
+    CHECK(vers[i].is_delete == expected[i].second.first, "is_delete mismatch at " << i);
+    if (!vers[i].is_delete) {
+      CHECK(vers[i].value.to_str() == expected[i].second.second, "value mismatch at " << i);
+    }
+  }
+
+  // 3. Forward pagination with max_versions = 2
+  std::vector<uint64_t> paged_cts;
+  uint64_t cursor = 0;
+  int pages = 0;
+  while (true) {
+    std::vector<KeyVersion> page;
+    bool more = false;
+    CHECK(cli.get_versions(pool, oid, key, cursor, until_ts, 2, page, &more) == 0,
+          "get_versions page");
+    for (const auto& kv : page) paged_cts.push_back(kv.commit_ts);
+    ++pages;
+    CHECK(pages <= 10, "too many pages");
+    if (!more) break;
+    CHECK(!page.empty() && page.back().commit_ts > cursor, "cursor must advance");
+    cursor = page.back().commit_ts;
+  }
+  CHECK(paged_cts.size() == expected.size(), "paged count mismatch");
+  for (size_t i = 0; i < expected.size(); ++i) {
+    CHECK(paged_cts[i] == expected[i].first, "paged commit_ts mismatch at " << i);
+  }
+
+  // 4. Blocking expired lock with start_ts <= until_ts must be resolved before returning!
+  {
+    uint64_t lk_ts = 0;
+    CHECK(cli.tso_client()->alloc_ts(lk_ts) == 0, "alloc lk_ts");
+    wire_cls::PrewriteOp pop;
+    pop.primary = {pool, oid, key};
+    pop.start_ts = lk_ts;
+    pop.ttl_ms = 5;
+    wire_cls::PrewriteMutation m;
+    m.key = key;
+    m.lock_type = wire_cls::LOCK_PUT;
+    m.value.append("uncommitted_crashed");
+    pop.mutations.push_back(m);
+    wire_cls::PrewriteReply prep;
+    CHECK(raw_cls_write(ioctx, oid, wire_cls::method::prewrite, pop, prep) == 0 &&
+          prep.status == wire_cls::STATUS_OK, "raw prewrite blocking lock");
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    uint64_t after_lock_ts = 0;
+    CHECK(cli.tso_client()->alloc_read_ts(after_lock_ts) == 0, "alloc after_lock_ts");
+    std::vector<KeyVersion> post_vers;
+    CHECK(cli.get_versions(pool, oid, key, 0, after_lock_ts, 100, post_vers) == 0,
+          "get_versions must resolve blocking expired lock");
+    CHECK(post_vers.size() == expected.size(),
+          "rolled-back lock must not add a version");
+  }
+
+  // 5. C ABI rados_percolator_get_versions round-trip
+  {
+    rados_t cluster = nullptr;
+    CHECK(::rados_create(&cluster, "admin") == 0, "c rados_create");
+    CHECK(::rados_conf_read_file(cluster, args.conf.empty() ? nullptr : args.conf.c_str()) == 0,
+          "c conf_read_file");
+    if (!args.keyring.empty()) {
+      (void)::rados_conf_set(cluster, "keyring", args.keyring.c_str());
+    }
+    CHECK(::rados_connect(cluster) == 0, "c rados_connect");
+    rados_percolator_client_options_t copts;
+    ::rados_percolator_client_options_init(&copts);
+    copts.tso_domain = args.tso_domain.c_str();
+    rados_percolator_client_t ccli = nullptr;
+    CHECK(::rados_percolator_client_create(cluster, &copts, &ccli) == 0, "c client_create");
+
+    rados_percolator_version_t* cvers = nullptr;
+    size_t ccount = 0;
+    int cmore = 0;
+    CHECK(::rados_percolator_get_versions(
+              ccli, pool.c_str(), oid.c_str(), key.c_str(),
+              expected[0].first, until_ts, 2, &cvers, &ccount, &cmore) == 0,
+          "c get_versions");
+    CHECK(ccount == 2 && cmore == 1 && cvers[0].commit_ts == expected[1].first &&
+          cvers[1].commit_ts == expected[2].first,
+          "c get_versions page mismatch");
+    ::rados_percolator_free_versions(cvers, ccount);
+    ::rados_percolator_client_destroy(ccli);
+    ::rados_shutdown(cluster);
+  }
+
+  // 6. GC advancing G:safe_point causes get_versions(after_ts < gc_sp) to fail with -ESTALE
+  {
+    const uint64_t sp = expected[2].first;
+    wait_collectable(sp);
+    GcStats gst;
+    CHECK(cli.gc_all(pool, oid, key, sp, &gst) == 0 && gst.removed_writes > 0, "gc_all");
+    std::vector<KeyVersion> stale_vers;
+    int sr = cli.get_versions(pool, oid, key, expected[0].first, until_ts, 100, stale_vers);
+    CHECK(sr == -ESTALE, "get_versions below gc_safe_point must return -ESTALE, got " << sr);
+    // Reading strictly after sp still succeeds!
+    std::vector<KeyVersion> fresh_vers;
+    CHECK(cli.get_versions(pool, oid, key, sp, until_ts, 100, fresh_vers) == 0 &&
+          fresh_vers.size() == 2,
+          "get_versions above gc_safe_point must succeed");
+  }
+
+  std::cout << "  PASS T44: get_versions (ascending history, large values, tombstones, rollback skip, "
+               "pagination, lock resolution, C ABI, GC -ESTALE)\n";
+  return 0;
+}
+
 } // anonymous namespace
 
 int main(int argc, char** argv) {
@@ -5373,9 +5543,10 @@ int main(int argc, char** argv) {
   if (!rc && sel(41)) rc = test_seq_trim_gc(cli, ioctx, args.pool);
   if (!rc && sel(42)) rc = test_seq_layouts(cli, ioctx, args.pool);
   if (!rc && sel(43)) rc = test_paged_scan_list_keys_resolve_and_ns(cli, args.pool);
+  if (!rc && sel(44)) rc = test_get_versions(cli, ioctx, args);
 
   if (rc == 0 && args.only.empty()) {
-    std::cout << "{\"mode\":\"unit\",\"status\":\"PASS\",\"tests_passed\":43,\"pool\":\""
+    std::cout << "{\"mode\":\"unit\",\"status\":\"PASS\",\"tests_passed\":44,\"pool\":\""
               << args.pool << "\",\"tso_domain\":\"" << args.tso_domain << "\"}\n";
   }
   return rc;
