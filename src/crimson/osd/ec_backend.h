@@ -43,7 +43,10 @@ public:
   }
   void on_actingset_changed(bool same_primary) final {}
 
-  write_iertr::future<> handle_rep_write_op(
+  // the outer future resolves once the sub-write is in the log and
+  // submitted to the store, the inner one once it is committed
+  using rep_write_ret_t = std::tuple<interruptible_future<>>;
+  interruptible_future<rep_write_ret_t> handle_rep_write_op(
     Ref<MOSDECSubOpWrite>,
     crimson::osd::PG& pg);
   write_iertr::future<> handle_rep_write_reply(ECSubWriteReply&& op);
