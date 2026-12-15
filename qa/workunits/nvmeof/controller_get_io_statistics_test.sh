@@ -40,6 +40,7 @@
 # part 3.
 
 source /etc/ceph/nvmeof.env
+source "$(dirname "$0")/nvmeof_helpers.sh"
 
 SPDK_CONTROLLER="Ceph bdev Controller"
 # `connection get_io_statistics` prints one block per connection: either an
@@ -473,6 +474,7 @@ if [ -z "$nqns" ]; then
     exit 1
 fi
 
+ensure_hostnqn_file
 host_nqn=$(cat /etc/nvme/hostnqn)
 
 # The per-connection IO statistics commands used below require a gateway and a
