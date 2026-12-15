@@ -4,111 +4,100 @@
  CRUSH Maps
 ============
 
+.. meta::
+   :description: Place OSDs and buckets in the CRUSH hierarchy, set device classes, create and delete rules, and manage weight sets, tunables and primary affinity.
+   :ceph-page-type: procedure
+
 The :abbr:`CRUSH (Controlled Replication Under Scalable Hashing)` algorithm
-computes storage locations in order to determine how to store and retrieve
-data.  CRUSH allows Ceph clients to communicate with OSDs directly rather than
-through a centralized server or broker. By using an algorithmically-determined
-method of storing and retrieving data, Ceph avoids a single point of failure, a
-performance bottleneck, and a physical limit to its scalability.
+computes where Ceph stores and retrieves data. The :term:`CRUSH` map is a
+hierarchy of buckets with :term:`OSDs <Ceph OSD>` at the leaves, plus
+:term:`CRUSH rules <CRUSH rule>` that spread object replicas or shards across
+failure domains. The tasks on this page change the hierarchy, device classes,
+rules, weight sets and tunables of a running cluster.
 
-CRUSH uses a map of the cluster (the CRUSH map) to map data to OSDs,
-distributing the data across the cluster in accordance with configured
-replication policy and failure domains. For a detailed discussion of CRUSH, see
-`CRUSH - Controlled, Scalable, Decentralized Placement of Replicated Data`_
+Prerequisites
+=============
 
-CRUSH maps contain a list of :abbr:`OSDs (Object Storage Devices)` and a
-hierarchy of "buckets" (``host``\s, ``rack``\s) and rules that govern how CRUSH
-replicates data within the cluster's pools. By reflecting the underlying
-physical organization of the installation, CRUSH can model (and thereby
-address) the potential for correlated device failures.  Some factors relevant
-to the CRUSH hierarchy include chassis, racks, physical proximity, a shared
-power source, shared networking, and failure domains. By encoding this
-information into the CRUSH map, CRUSH placement policies distribute object
-replicas across failure domains while maintaining the desired distribution. For
-example, to address the possibility of concurrent failures, it might be
-desirable to ensure that data replicas are on devices that reside in or rely
-upon different shelves, racks, power supplies, controllers, or physical
-locations.
-
-When OSDs are deployed, they are automatically added to the CRUSH map under a
-``host`` bucket that is named for the node on which the OSDs run. This
-behavior, combined with the configured CRUSH failure domain, ensures that
-replicas or erasure-code shards are distributed across hosts and that the
-failure of a single host or other kinds of failures will not affect
-availability. For larger clusters, administrators must carefully consider their
-choice of failure domain. For example, distributing replicas across racks is
-typical for mid- to large-sized clusters.
-
+- A running Ceph cluster.
+- A host where the ``ceph`` command reaches the cluster with a
+  :term:`keyring <Keyring>` whose Monitor capabilities allow write access to
+  ``osd`` commands, such as the ``client.admin`` keyring. Every
+  ``ceph osd crush`` command that changes the CRUSH map needs this access. See
+  :ref:`user-management`.
+- For a change of tunables and for MSR rules, the release of every client
+  that connects to the cluster. The ``ceph features`` command reports it.
+- For a rule written by hand, such as the rules in `Custom CRUSH Rules`_, the
+  ``crushtool`` command. See :ref:`rados-crush-map-edits`.
 
 CRUSH Location
 ==============
 
 The location of an OSD within the CRUSH map's hierarchy is referred to as its
-``CRUSH location``. The specification of a CRUSH location takes the form of a
-list of key-value pairs. For example, if an OSD is in a particular row, rack,
-chassis, and host, and is also part of the `default` CRUSH root (which is the
-case for most clusters), its CRUSH location can be specified as follows::
+``CRUSH location``. A CRUSH location is a list of key-value pairs. For example,
+an OSD in a particular row, rack, chassis and host, under the ``default`` CRUSH
+root (as on most clusters), has the following CRUSH location::
 
-  root=default row=a rack=a2 chassis=a2a host=a2a1
+  root=default row=row1701 rack=rack1701 chassis=chassis1701 host=host1701
 
 .. note::
 
    #. The order of the keys does not matter.
-   #. The key name (left of ``=``) must be a valid CRUSH ``type``. By default,
-      valid CRUSH types include ``root``, ``datacenter``, ``room``, ``row``,
-      ``pod``, ``pdu``, ``rack``, ``chassis``, and ``host``. These defined
-      types suffice for nearly all clusters, but can be customized by
+   #. The key name (left of ``=``) must be a valid CRUSH ``type``. See
+      :ref:`crush_map_default_types`. The types can be customized by
       modifying the CRUSH map.
 
-The CRUSH location for an OSD can be set by adding the ``crush_location``
-option in ``ceph.conf``, example:
+To set the CRUSH location of an OSD, add the ``crush_location`` option to
+``ceph.conf``, for example::
 
-   crush_location = root=default row=a rack=a2 chassis=a2a host=a2a1
+   crush_location = root=default row=row1701 rack=rack1701 chassis=chassis1701 host=host1701
 
-When this option has been added, every time the OSD
-starts it verifies that it is in the correct location in the CRUSH map and
-moves itself if it is not. To disable this automatic CRUSH map management, add
-the following to the ``ceph.conf`` configuration file in the ``[osd]``
-section::
+.. note:: If you set ``crush_location``, include ``root=default``, because
+   existing CRUSH rules refer to it.
+
+When this option has been added, every time the OSD starts it verifies that it
+is in the correct location in the CRUSH map and moves itself if it is not. To
+disable this automatic CRUSH map management, add the following to the
+``[osd]`` section of ``ceph.conf``::
 
    osd_crush_update_on_start = false
 
-Note that this action is unnecessary in most cases.
+This is unnecessary in most cases.
 
-If the ``crush_location`` is not set explicitly,
-a default of ``root=default host=HOSTNAME`` is used for OSDs,
-where the hostname is determined by the output of the ``hostname -s`` command.
-
-.. note:: If you switch from this default to an explicitly set ``crush_location``,
-   do not forget to include ``root=default`` because existing CRUSH rules refer to it.
+If ``crush_location`` is not set explicitly, OSDs use a default of
+``root=default host=HOSTNAME``, where the host name is the output of the
+``hostname -s`` command.
 
 Custom location hooks
 ---------------------
 
-A custom location hook can be used to generate a more complete CRUSH location,
-on startup.
+A custom location hook generates a more complete CRUSH location when a daemon
+starts. This is useful when some location fields are not known at the time
+``ceph.conf`` is written (for example, the fields ``rack`` or ``datacenter``
+when a single configuration is deployed across multiple data centers).
 
-This is useful when some location fields are not known at the time
-``ceph.conf`` is written (for example, fields ``rack`` or ``datacenter``
-when deploying a single configuration across multiple datacenters).
+The hook runs when the daemon starts, and only when ``crush_location`` is not
+set. If ``crush_location`` is set, it is used and the hook does not run.
+Client programs that read the same configuration, such as ``radosgw``,
+``rbd-mirror``, ``ceph-fuse`` and ``rados``, also run the hook when they
+start. If the hook cannot be read or run, fails, times out or prints a
+location that does not parse, the daemon or program exits at start.
 
-If configured, executed, and parsed successfully, the hook's output replaces
-any previously set CRUSH location.
-
-The hook can be enabled in the central configuration store or in the legacy ``ceph.conf`` by providing a path to an
-executable file (often a script), example::
+To enable the hook, set ``crush_location_hook`` to the path of an executable
+file (often a script), in the central configuration store or in the legacy
+``ceph.conf`` file, for example::
 
    crush_location_hook = /path/to/customized-ceph-crush-location
 
-This hook is passed several arguments (see below). The hook outputs a single
-line to ``stdout`` that contains the CRUSH location description. The arguments
-resemble the following:::
+Ceph runs the hook with the following arguments::
 
-  --id ID --type TYPE
+  --cluster CLUSTER --id ID --type TYPE
 
-Here the ``id`` is the daemon
-identifier or (in the case of OSDs) the OSD number, and the daemon type is
-``osd``, ``mds``, ``mgr``, or ``mon``.
+Here ``CLUSTER`` is the cluster name, ``ID`` is the daemon identifier or (in
+the case of OSDs) the OSD number, and ``TYPE`` is the daemon type: ``osd``,
+``mds``, ``mgr``, ``mon``, or ``client`` for a client program. The hook
+outputs a single line to ``stdout`` that contains the CRUSH location
+description. ``crush_location_hook_timeout`` (default 10 seconds) limits how
+long the hook can run.
 
 For example, a simple hook that specifies a rack location via a value in the
 file ``/etc/rack`` (assuming it contains no spaces) might be as follows::
@@ -127,6 +116,29 @@ other physical features or groupings: hosts, racks, rows, data centers, and so
 on. The rules determine how replicas are placed in terms of that hierarchy (for
 example, 'three replicas in different racks').
 
+Because CRUSH computes storage locations algorithmically, Ceph clients
+communicate with OSDs directly rather than through a centralized server or
+broker. Ceph therefore avoids a single point of failure, a performance
+bottleneck, and a physical limit to its scalability. For a detailed discussion
+of CRUSH, see
+`CRUSH - Controlled, Scalable, Decentralized Placement of Replicated Data`_.
+
+By reflecting the physical organization of the installation, the hierarchy
+lets CRUSH model (and thereby address) the potential for correlated device
+failures. Factors relevant to the hierarchy include chassis, racks, physical
+proximity, a shared power source, shared networking, and failure domains.
+CRUSH placement policies then distribute object replicas or shards across
+failure domains while maintaining the desired distribution. For example, to
+address the possibility of concurrent failures, it might be desirable to ensure
+that data replicas are on devices that reside in or rely upon different
+shelves, racks, power supplies, controllers, or physical locations.
+
+With the default CRUSH location of each OSD (see `CRUSH Location`_) and the
+configured CRUSH failure domain, replicas or erasure-code shards are
+distributed across hosts, so that the failure of a single host or other kinds
+of failures do not affect availability. For larger clusters, choose the
+failure domain carefully: see `Creating a rule for a replicated pool`_.
+
 Devices
 -------
 
@@ -134,10 +146,9 @@ Devices are individual OSDs that store data (usually one device for each
 storage drive).  Devices are identified by an ``id`` (a non-negative integer)
 and a ``name`` (usually ``osd.N``, where ``N`` is the device's ``id``).
 
-In Luminous and later releases, OSDs can have a *device class* assigned (for
-example, ``hdd`` or ``ssd`` or ``nvme``), allowing them to be targeted by CRUSH
-rules. Device classes are especially useful when mixing device types within
-hosts.
+An OSD can have a *device class* (for example, ``hdd``, ``ssd`` or ``nvme``)
+that CRUSH rules can target. Device classes are especially useful when mixing
+device types within hosts. See `Device classes`_.
 
 .. _crush_map_default_types:
 
@@ -148,7 +159,7 @@ Types and Buckets
 the hierarchy: hosts, racks, rows, and so on. The CRUSH map defines a series of
 *types* that are used to identify these nodes. Default types include:
 
-- ``osd`` (or ``device``)
+- ``osd``
 - ``host``
 - ``chassis``
 - ``rack``
@@ -238,9 +249,13 @@ To view the contents of the rules, run the following command:
 Device classes
 --------------
 
-Each device can optionally have a *class* assigned. By default, OSDs
-automatically set their class at startup to `hdd`, `ssd`, or `nvme` in
-accordance with the type of device they are backed by.
+Each device can optionally have a *class* assigned. When an OSD starts, it
+sets its own class, unless the CRUSH map already gives it one. It uses the
+class stored on the OSD, if there is one. Otherwise it uses the type of its
+device: ``hdd`` if the kernel reports the device as rotational, and ``ssd`` if
+it does not. NVMe devices also get ``ssd``: only the SPDK NVMe driver or an
+administrator sets the ``nvme`` class. To stop OSDs from setting their class
+at start, set ``osd_class_update_on_start`` (default ``true``) to ``false``.
 
 To explicitly set the device class of one or more OSDs, run a command of the
 following form:
@@ -266,6 +281,12 @@ of the following form:
 .. prompt:: bash $
 
    ceph osd crush rule create-replicated <rule-name> <root> <failure-domain> <class>
+
+For the parameters of this command, see `Creating a rule for a replicated
+pool`_.
+
+.. warning:: Changing the CRUSH rule of a pool can move the pool's data to the
+   devices that the new rule selects.
 
 To apply the new placement rule to a specific pool, run a command of the
 following form:
@@ -306,53 +327,67 @@ pools) to achieve a balanced distribution.
 
 Ceph supports two types of weight sets:
 
-#. A **compat** weight set is a single alternative set of weights for each
-   device and each node in the cluster. Compat weight sets cannot be expected
-   to correct all anomalies (for example, PGs for different pools might be of
-   different sizes and have different load levels, but are mostly treated alike
-   by the balancer).  However, they have the major advantage of being *backward
-   compatible* with previous versions of Ceph. This means that even though
-   weight sets were first introduced in Luminous v12.2.z, older clients (for
-   example, Firefly) can still connect to the cluster when a compat weight set
-   is being used to balance data.
+.. list-table::
+   :header-rows: 1
+   :widths: 12 30 28 30
 
-#. A **per-pool** weight set is more flexible in that it allows placement to
-   be optimized for each data pool. Additionally, weights can be adjusted
-   for each position of placement, allowing the optimizer to correct for a
-   skew of data toward devices and buckets with small weights relative to
-   their peers.
+   * - Weight set
+     - What it holds
+     - Clients
+     - What it can correct
+   * - **compat**
+     - A single alternative set of weights for each device and each node in
+       the cluster.
+     - Backward compatible with previous versions of Ceph: older clients can
+       still connect to the cluster when a compat weight set is being used to
+       balance data.
+     - Not all anomalies. For example, PGs for different pools might be of
+       different sizes and have different load levels, but are mostly treated
+       alike by the balancer.
+   * - **per-pool**
+     - A weight set for each data pool. Weights can be adjusted for each
+       position of placement.
+     - Every client, server and daemon must support per-pool weight sets.
+       See `Creating per-pool weight sets`_.
+     - Placement can be optimized for each data pool, and the optimizer can
+       correct for a skew of data toward devices and buckets with small weights
+       relative to their peers.
 
-   This skew does not depend on the size of the cluster. It arises whenever
-   a rule places the replicas or shards of a PG on items of unequal weight,
-   for example hosts or racks: when a draw lands on an item that the PG
-   already uses, CRUSH draws again, and because larger items are more likely
-   to have been chosen already, the extra draws favor the smaller items. The
-   skew is greater when the items differ more in weight and when there are
-   few items relative to the number of replicas or shards. For example, if an
-   erasure-coded pool with six shards per PG uses a ``rack`` failure domain
-   with eight racks, three of which have half the weight of the other five,
-   then each of the three smaller racks receives about 30% more data than its
-   weight calls for.
+The skew toward items with small weights does not depend on the size of the
+cluster. It arises whenever a
+rule places the replicas or shards of a PG on items of unequal weight, for
+example hosts or racks: when a draw lands on an item that the PG already uses,
+CRUSH draws again, and because larger items are more likely to have been
+chosen already, the extra draws favor the smaller items. The skew is greater
+when the items differ more in weight and when there are few items relative to
+the number of replicas or shards. For example, if an erasure-coded pool with
+six shards per PG uses a ``rack`` failure domain with eight racks, three of
+which have half the weight of the other five, then each of the three smaller
+racks receives about 30% more data than its weight calls for.
 
-When weight sets are in use, the weights associated with each node in the
-hierarchy are visible in a separate column (labeled either as ``(compat)`` or
-as the pool name) in the output of the following command:
-
-.. prompt:: bash #
-
-   ceph osd tree
+When weight sets are in use, the output of ``ceph osd crush tree`` shows the
+weights associated with each node in the hierarchy in a separate column,
+labeled either as ``(compat)`` or as the pool name.
 
 If both *compat* and *per-pool* weight sets are in use, data placement for a
 particular pool will use its own per-pool weight set if present. If only
 *compat* weight sets are in use, data placement will use the compat weight set.
 If neither are in use, data placement will use the normal CRUSH weights.
 
-Although weight sets can be set up and adjusted manually, we recommend enabling
-the ``ceph-mgr`` *balancer* module to perform these tasks automatically if the
-cluster is running Luminous or a later release.
+Weight sets can be set up and adjusted manually. The ``ceph-mgr`` *balancer*
+module can also create and adjust the compat weight set automatically, but
+only in its ``crush-compat`` mode. Its default ``upmap`` mode does not create
+or adjust weight sets, and no mode manages per-pool weight sets. See
+:ref:`balancer`.
 
 Modifying the CRUSH map
 =======================
+
+.. warning:: Commands that change where an OSD or a bucket sits in the
+   hierarchy, a CRUSH weight or a weight set can move data. On a cluster that
+   already stores a great deal of data, they can move much of it. Watch
+   ``ceph -s`` until backfill has finished, and consider throttling recovery
+   and backfill for large changes.
 
 .. _addosd:
 
@@ -360,52 +395,66 @@ Adding/Moving an OSD
 --------------------
 
 .. note:: Under normal conditions, OSDs automatically add themselves to the
-   CRUSH map when they are created. The command in this section is rarely
+   CRUSH map when they are created. The commands in this section are rarely
    needed.
 
+To add an OSD that is not yet in the CRUSH map of a running cluster, run a
+command of the following form:
 
-To add or move an OSD in the CRUSH map of a running cluster, run a command of
+.. prompt:: bash #
+
+   ceph osd crush add {name} {weight} root={root} [{bucket-type}={bucket-name} ...]
+
+To move or reweight an OSD that is already in the CRUSH map, run a command of
 the following form:
 
 .. prompt:: bash $
 
    ceph osd crush set {name} {weight} root={root} [{bucket-type}={bucket-name} ...]
 
-For details on this command's parameters, see the following:
+``ceph osd crush set`` fails for an OSD that is not yet in the CRUSH map. Both
+commands fail for an OSD that does not exist in the OSD map. Their parameters
+are as follows:
 
-``name``
-   :Description: The full name of the OSD.
-   :Type: String
-   :Required: Yes
-   :Example: ``osd.0``
+.. list-table::
+   :header-rows: 1
+   :widths: 15 40 15 10 20
 
+   * - Parameter
+     - Description
+     - Type
+     - Required
+     - Example
+   * - ``name``
+     - The full name of the OSD.
+     - String
+     - Yes
+     - ``osd.1701``
+   * - ``weight``
+     - The CRUSH weight of the OSD. Normally, this is its size, as measured in
+       tebibytes (TiB). See :confval:`osd_crush_initial_weight`.
+     - Double
+     - Yes
+     - ``2.0``
+   * - ``root``
+     - The root node of the CRUSH hierarchy in which the OSD resides (normally
+       ``default``).
+     - Key-value pair
+     - Yes
+     - ``root=default``
+   * - ``bucket-type``
+     - The OSD's location in the CRUSH hierarchy.
+     - Key-value pairs
+     - No
+     - ``datacenter=dc1701 room=room1701 row=row1701 rack=rack1701
+       host=host1701``
 
-``weight``
-   :Description: The CRUSH weight of the OSD. Normally, this is its size, as measured in terabytes (TB).
-   :Type: Double
-   :Required: Yes
-   :Example: ``2.0``
-
-
-``root``
-   :Description: The root node of the CRUSH hierarchy in which the OSD resides (normally ``default``).
-   :Type: Key-value pair.
-   :Required: Yes
-   :Example: ``root=default``
-
-
-``bucket-type``
-   :Description: The OSD's location in the CRUSH hierarchy.
-   :Type: Key-value pairs.
-   :Required: No
-   :Example: ``datacenter=dc1 room=room1 row=foo rack=bar host=foo-bar-1``
-
-In the following example, the command adds ``osd.0`` to the hierarchy, or moves
-``osd.0`` from a previous location:
+In the following example, the command moves ``osd.1701``, which is already in
+the CRUSH map, to a new location and sets its CRUSH weight to ``1.0``:
 
 .. prompt:: bash $
 
-   ceph osd crush set osd.0 1.0 root=default datacenter=dc1 room=room1 row=foo rack=bar host=foo-bar-1
+   ceph osd crush set osd.1701 1.0 root=default datacenter=dc1701 room=room1701 row=row1701 rack=rack1701 host=host1701
 
 
 Adjusting OSD weight
@@ -422,20 +471,27 @@ following form:
 
    ceph osd crush reweight {name} {weight}
 
-For details on this command's parameters, see the following:
+Its parameters are as follows:
 
-``name``
-   :Description: The full name of the OSD.
-   :Type: String
-   :Required: Yes
-   :Example: ``osd.0``
+.. list-table::
+   :header-rows: 1
+   :widths: 15 40 15 10 20
 
-
-``weight``
-   :Description: The CRUSH weight of the OSD.
-   :Type: Double
-   :Required: Yes
-   :Example: ``2.0``
+   * - Parameter
+     - Description
+     - Type
+     - Required
+     - Example
+   * - ``name``
+     - The full name of the OSD.
+     - String
+     - Yes
+     - ``osd.1701``
+   * - ``weight``
+     - The CRUSH weight of the OSD.
+     - Double
+     - Yes
+     - ``2.0``
 
 
 .. _removeosd:
@@ -451,15 +507,25 @@ following form:
 
 .. prompt:: bash $
 
-   ceph osd crush remove {name}
+   ceph osd crush rm {name}
 
-For details on the ``name`` parameter, see the following:
+``ceph osd crush remove`` is a deprecated name for the same command. Its
+parameter is as follows:
 
-``name``
-   :Description: The full name of the OSD.
-   :Type: String
-   :Required: Yes
-   :Example: ``osd.0``
+.. list-table::
+   :header-rows: 1
+   :widths: 15 40 15 10 20
+
+   * - Parameter
+     - Description
+     - Type
+     - Required
+     - Example
+   * - ``name``
+     - The full name of the OSD.
+     - String
+     - Yes
+     - ``osd.1701``
 
 
 Adding a CRUSH Bucket
@@ -481,28 +547,46 @@ following form:
 
 .. prompt:: bash $
 
-   ceph osd crush add-bucket {bucket-name} {bucket-type}
+   ceph osd crush add-bucket {bucket-name} {bucket-type} [{bucket-type}={bucket-name} ...]
 
-For details on this command's parameters, see the following:
+With the optional location, the command also places the new bucket in the
+hierarchy. Without it, the new bucket has no parent. The parameters are as
+follows:
 
-``bucket-name``
-   :Description: The full name of the bucket.
-   :Type: String
-   :Required: Yes
-   :Example: ``rack12``
+.. list-table::
+   :header-rows: 1
+   :widths: 15 40 15 10 20
 
+   * - Parameter
+     - Description
+     - Type
+     - Required
+     - Example
+   * - ``bucket-name``
+     - The full name of the bucket.
+     - String
+     - Yes
+     - ``rack1701``
+   * - ``bucket-type``
+     - The type of the bucket. This type must already exist in the CRUSH
+       hierarchy.
+     - String
+     - Yes
+     - ``rack``
+   * - Location
+     - The bucket's location in the CRUSH hierarchy.
+     - Key-value pairs
+     - No
+     - ``root=default row=row1701``
 
-``bucket-type``
-   :Description: The type of the bucket. This type must already exist in the CRUSH hierarchy.
-   :Type: String
-   :Required: Yes
-   :Example: ``rack``
-
-In the following example, the command adds the ``rack12`` bucket to the hierarchy:
+In the following example, the command adds the ``rack1701`` bucket to the
+CRUSH map with no parent:
 
 .. prompt:: bash $
 
-   ceph osd crush add-bucket rack12 rack
+   ceph osd crush add-bucket rack1701 rack
+
+The command prints ``added bucket rack1701 type rack to crush map``.
 
 Moving a Bucket
 ---------------
@@ -512,21 +596,29 @@ hierarchy, run a command of the following form:
 
 .. prompt:: bash $
 
-   ceph osd crush move {bucket-name} {bucket-type}={bucket-name}, [...]
+   ceph osd crush move {bucket-name} {bucket-type}={bucket-name} [...]
 
-For details on this command's parameters, see the following:
+Its parameters are as follows:
 
-``bucket-name``
-   :Description: The name of the bucket that you are moving.
-   :Type: String
-   :Required: Yes
-   :Example: ``foo-bar-1``
+.. list-table::
+   :header-rows: 1
+   :widths: 15 40 15 10 20
 
-``bucket-type``
-   :Description: The bucket's new location in the CRUSH hierarchy.
-   :Type: Key-value pairs.
-   :Required: No
-   :Example: ``datacenter=dc1 room=room1 row=foo rack=bar host=foo-bar-1``
+   * - Parameter
+     - Description
+     - Type
+     - Required
+     - Example
+   * - ``bucket-name``
+     - The name of the bucket that you are moving.
+     - String
+     - Yes
+     - ``host1701``
+   * - ``bucket-type``
+     - The bucket's new location in the CRUSH hierarchy.
+     - Key-value pairs
+     - Yes
+     - ``datacenter=dc1701 room=room1701 row=row1701 rack=rack1701``
 
 Renaming a bucket
 -----------------
@@ -554,72 +646,112 @@ change. Because the swap is a single CRUSH map update, data moves once, from
 the OSDs that were under ``{dest-bucket}`` to the OSDs that were under
 ``{source-bucket}``.
 
-The usual use is to replace a set of OSDs with new ones without draining the
-old OSDs to the rest of the cluster first. Add the new host (or rack) as a
-bucket that is not attached to the hierarchy, provision its OSDs, and then
-swap it with the bucket that it replaces. The new OSDs take over the old
-bucket's position, and the old OSDs are left in an unattached bucket from which
-they can be removed once the data has migrated:
-
-.. prompt:: bash $
-
-   ceph osd crush add-bucket newhost host
-   ceph osd crush swap-bucket newhost oldhost
-
 By default, the Monitor refuses the swap unless ``{source-bucket}`` is an
 orphan (that is, it has no parent in the hierarchy) and both buckets use the
 same bucket algorithm. Pass ``--yes-i-really-mean-it`` to override either
-check. Neither bucket may be an ancestor of the other, and both arguments must
+check. Neither bucket can be an ancestor of the other, and both arguments must
 be buckets, not OSDs.
 
-For details on this command's parameters, see the following:
+The usual use is to replace a set of OSDs with new ones without draining the
+old OSDs to the rest of the cluster first. The same steps replace a rack, with
+buckets of type ``rack``. For example, to replace the OSDs of ``host1701``
+with the OSDs of a new host, ``host1702``:
 
-``source-bucket``
-   :Description: The bucket whose contents take over the position of ``dest-bucket``. Normally an orphan bucket.
-   :Type: String
-   :Required: Yes
-   :Example: ``newhost``
+#. Add the new host as a bucket that is not attached to the hierarchy:
 
-``dest-bucket``
-   :Description: The bucket that ``source-bucket`` replaces in the hierarchy.
-   :Type: String
-   :Required: Yes
-   :Example: ``oldhost``
+   .. prompt:: bash $
+
+      ceph osd crush add-bucket host1702 host
+
+   The command prints ``added bucket host1702 type host to crush map``.
+
+#. Provision the OSDs of the new host.
+
+#. Swap the new bucket with the bucket that it replaces:
+
+   .. prompt:: bash $
+
+      ceph osd crush swap-bucket host1702 host1701
+
+   The command prints ``swapped bucket of host1702 to host1701``. The new OSDs
+   take over the old bucket's position, and the old OSDs are left
+   in an unattached bucket from which they can be removed once the data has
+   migrated.
+
+The parameters of ``ceph osd crush swap-bucket`` are as follows:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 15 40 15 10 20
+
+   * - Parameter
+     - Description
+     - Type
+     - Required
+     - Example
+   * - ``source-bucket``
+     - The bucket whose contents take over the position of ``dest-bucket``.
+       Normally an orphan bucket.
+     - String
+     - Yes
+     - ``host1702``
+   * - ``dest-bucket``
+     - The bucket that ``source-bucket`` replaces in the hierarchy.
+     - String
+     - Yes
+     - ``host1701``
 
 Removing a Bucket
 -----------------
+
+.. note:: A bucket must already be empty before it is removed from the CRUSH
+   hierarchy. In other words, there must not be OSDs or any other CRUSH buckets
+   within it. A bucket that a CRUSH rule takes (in a ``take`` step) cannot be
+   removed either.
 
 To remove a bucket from the CRUSH hierarchy, run a command of the following
 form:
 
 .. prompt:: bash $
 
-   ceph osd crush remove {bucket-name}
+   ceph osd crush rm {bucket-name}
 
-.. note:: A bucket must already be empty before it is removed from the CRUSH
-   hierarchy. In other words, there must not be OSDs or any other CRUSH buckets
-   within it.
+Its parameter is as follows:
 
-For details on the ``bucket-name`` parameter, see the following:
+.. list-table::
+   :header-rows: 1
+   :widths: 15 40 15 10 20
 
-``bucket-name``
-   :Description: The name of the bucket that is being removed.
-   :Type: String
-   :Required: Yes
-   :Example: ``rack12``
+   * - Parameter
+     - Description
+     - Type
+     - Required
+     - Example
+   * - ``bucket-name``
+     - The name of the bucket that is being removed.
+     - String
+     - Yes
+     - ``rack1701``
 
-In the following example, the command removes the ``rack12`` bucket from the
+In the following example, the command removes the ``rack1701`` bucket from the
 hierarchy:
 
 .. prompt:: bash $
 
-   ceph osd crush remove rack12
+   ceph osd crush rm rack1701
 
 Creating a compat weight set
 ----------------------------
 
-.. note:: Normally this action is done automatically if needed by the
-   ``balancer`` module (provided that the module is enabled).
+.. note:: The ``balancer`` module creates the compat weight set when its mode
+   is set to ``crush-compat``, and adjusts it when it balances in that mode.
+   Its default mode, ``upmap``, does not use a compat weight set. See
+   :ref:`balancer`.
+
+Weight sets can be created only when every bucket in the CRUSH map uses the
+``straw2`` algorithm. Otherwise the commands that create a weight set fail
+with "crush map contains one or more bucket(s) that are not straw2". See
+`hammer (CRUSH_V4)`_ to convert the buckets.
 
 To create a *compat* weight set, run the following command:
 
@@ -643,6 +775,11 @@ To destroy the compat weight set, run the following command:
 Creating per-pool weight sets
 -----------------------------
 
+.. note:: ``ceph osd crush weight-set create`` fails if
+   ``require_min_compat_client`` is set to a release older than ``luminous``.
+   New clusters start with ``luminous``. To check the setting, run
+   ``ceph osd get-require-min-compat-client``.
+
 To create a weight set for a specific pool, run a command of the following
 form:
 
@@ -650,28 +787,32 @@ form:
 
    ceph osd crush weight-set create {pool-name} {mode}
 
-.. note:: Per-pool weight sets can be used only if all servers and daemons are
-   running Luminous v12.2.z or a later release.
+Its parameters are as follows:
 
-For details on this command's parameters, see the following:
+.. list-table::
+   :header-rows: 1
+   :widths: 15 40 15 10 20
 
-``pool-name``
-   :Description: The name of a RADOS pool.
-   :Type: String
-   :Required: Yes
-   :Example: ``rbd``
-
-``mode``
-   :Description: Either ``flat`` or ``positional``. A *flat* weight set 
-                 assigns a single weight to all devices or buckets. A 
-                 *positional* weight set has a potentially different 
-                 weight for each position in the resulting placement 
-                 mapping. For example: if a pool has a replica count of 
-                 ``3``, then a positional weight set will have three
-                 weights for each device and bucket.
-   :Type: String
-   :Required: Yes
-   :Example: ``flat``
+   * - Parameter
+     - Description
+     - Type
+     - Required
+     - Example
+   * - ``pool-name``
+     - The name of a RADOS pool.
+     - String
+     - Yes
+     - ``pool1701``
+   * - ``mode``
+     - Either ``flat`` or ``positional``. A *flat* weight set has a single
+       weight for each device or bucket. A *positional* weight set has a
+       potentially different weight for each position in the resulting
+       placement mapping. For example: if a pool has a replica count of ``3``,
+       then a positional weight set will have three weights for each device
+       and bucket.
+     - String
+     - Yes
+     - ``flat``
 
 To adjust the weight of an item in a weight set, run a command of the following
 form:
@@ -696,14 +837,15 @@ To remove a weight set, run a command of the following form:
 Creating a rule for a replicated pool
 -------------------------------------
 
-When you create a CRUSH rule for a replicated pool, there is an important
-decision to make: selecting a failure domain. For example, if you select a
+When you create a CRUSH rule for a replicated pool, you must choose a
+failure domain. For example, if you select a
 failure domain of ``host``, then CRUSH will ensure that each replica of the
 data is stored on a unique host.  Alternatively, if you select a failure domain
 of ``rack``, then each replica of the data will be stored in a different rack.
-Your selection of failure domain should be guided by the size and its CRUSH
-topology. :ref:`fdcalc` shows how the CRUSH weights of the failure domains
-limit the raw capacity that a pool can use.
+Choose the failure domain according to the size of the cluster and its CRUSH
+topology. For example, distributing replicas across racks is typical for mid-
+to large-sized clusters. :ref:`fdcalc` shows how the CRUSH weights of the
+failure domains limit the raw capacity that a pool can use.
 
 The entire cluster hierarchy is typically nested beneath a root node that is
 named ``default``. If you have customized your hierarchy, you might want to
@@ -712,13 +854,12 @@ this rule for the customized hierarchy, the node type doesn't matter, and in
 particular the rule does not have to be nested beneath a ``root`` node.
 
 It is possible to create a rule that restricts data placement to a specific
-*class* of device. By default, Ceph OSDs automatically classify themselves as
-either ``hdd`` or ``ssd`` in accordance with the underlying type of device
-being used. These device classes can be customized. One might set the ``device
-class`` of OSDs to ``nvme`` to distinguish them from SATA SSDs, or one might set
-them to something arbitrary like ``ssd-testing`` or ``ssd-ethel`` so that rules
-and pools may be flexibly constrained to use (or avoid using) specific subsets
-of OSDs based on specific requirements. 
+*class* of device. OSDs set their own class (see `Device classes`_), and these
+device classes can be customized. One might set the ``device class`` of OSDs
+to ``nvme`` to distinguish them from SATA SSDs, or one might set them to
+something arbitrary like ``ssd-testing`` or ``ssd-ethel`` so that rules and
+pools can be flexibly constrained to use (or avoid using) specific subsets of
+OSDs based on specific requirements.
 
 To create a rule for a replicated pool, run a command of the following form:
 
@@ -726,31 +867,37 @@ To create a rule for a replicated pool, run a command of the following form:
 
    ceph osd crush rule create-replicated {name} {root} {failure-domain-type} [{class}]
 
-For details on this command's parameters, see the following:
+Its parameters are as follows:
 
-``name``
-   :Description: The name of the rule.
-   :Type: String
-   :Required: Yes
-   :Example: ``rbd-rule``
+.. list-table::
+   :header-rows: 1
+   :widths: 20 40 15 10 15
 
-``root``
-   :Description: The name of the CRUSH hierarchy node under which data is to be placed.
-   :Type: String
-   :Required: Yes
-   :Example: ``default``
-
-``failure-domain-type``
-   :Description: The type of CRUSH nodes used for the replicas of the failure domain.
-   :Type: String
-   :Required: Yes
-   :Example: ``rack``
-
-``class``
-   :Description: The device class on which data is to be placed.
-   :Type: String
-   :Required: No
-   :Example: ``ssd``
+   * - Parameter
+     - Description
+     - Type
+     - Required
+     - Example
+   * - ``name``
+     - The name of the rule.
+     - String
+     - Yes
+     - ``rule1701``
+   * - ``root``
+     - The name of the CRUSH hierarchy node under which data is to be placed.
+     - String
+     - Yes
+     - ``default``
+   * - ``failure-domain-type``
+     - The type of CRUSH nodes used for the replicas of the failure domain.
+     - String
+     - Yes
+     - ``rack``
+   * - ``class``
+     - The device class on which data is to be placed.
+     - String
+     - No
+     - ``ssd``
 
 Creating a rule for an erasure-coded pool
 -----------------------------------------
@@ -787,31 +934,49 @@ rule that is created.
 
 The relevant erasure-code profile properties are as follows:
 
- * **crush-root**: the name of the CRUSH node under which to place data
-   [default: ``default``].
- * **crush-failure-domain**: the CRUSH bucket type used in the distribution of
-   erasure-coded shards [default: ``host``].
- * **crush-osds-per-failure-domain**: Maximum number of OSDs to place in each
-   failure domain -- defaults to 1.  Using a value greater than one will
-   cause a CRUSH MSR rule to be created, see below.  Must be specified if
-   ``crush-num-failure-domains`` is specified.
- * **crush-num-failure-domains**: Number of failure domains to map.  Must be
-   specified if ``crush-osds-per-failure-domain`` is specified.  Results in
-   a CRUSH MSR rule being created.
- * **crush-device-class**: the device class on which to place data [default:
-   none, which means that all devices are used].
- * **crush-zone-failure-domain**: the CRUSH bucket type of the zones of a pool
-   or rule over more than one zone [default:
-   :confval:`osd_pool_default_zone_failure_domain`].
- * **k** and **m** (and, for the ``lrc`` plugin, **l**): these determine the
-   number of erasure-code shards, affecting the resulting CRUSH rule.
+.. list-table::
+   :header-rows: 1
+   :widths: 30 50 20
 
- After a profile is defined, you can create a CRUSH rule by running a command
- of the following form:
+   * - Profile key
+     - What it sets
+     - Default
+   * - ``crush-root``
+     - The name of the CRUSH node under which to place data.
+     - ``default``
+   * - ``crush-failure-domain``
+     - The CRUSH bucket type used in the distribution of erasure-coded shards.
+     - ``host``
+   * - ``crush-osds-per-failure-domain``
+     - The maximum number of OSDs to place in each failure domain. Using a
+       value greater than one will cause a CRUSH MSR rule to be created (see
+       `CRUSH MSR Rules`_), and then ``crush-num-failure-domains`` must also
+       be specified.
+     - ``0``, which places one OSD in each failure domain, as ``1`` does
+   * - ``crush-num-failure-domains``
+     - The number of failure domains to map. Must be specified if
+       ``crush-osds-per-failure-domain`` is greater than one. With ``0``, the
+       rule maps as many failure domains as the pool has shards.
+     - ``0``
+   * - ``crush-device-class``
+     - The device class on which to place data.
+     - None, which means that all devices are used.
+   * - ``crush-zone-failure-domain``
+     - The CRUSH bucket type of the zones of a pool or rule over more than one
+       zone. Tentacle and Umbrella do not have this key.
+     - :confval:`osd_pool_default_zone_failure_domain`
+   * - ``k`` and ``m`` (and, for the ``lrc`` plugin, ``l``)
+     - The number of erasure-code shards, which affects the resulting CRUSH
+       rule.
+     -
+
+After a profile is defined, you can create a CRUSH rule by running a command of
+the following form (Tentacle and Umbrella do not accept ``{num_zones}``). If
+you omit ``{profile-name}``, the rule uses the profile named ``default``:
 
 .. prompt:: bash $
 
-   ceph osd crush rule create-erasure {name} {profile-name} [{num_zones}]
+   ceph osd crush rule create-erasure {name} [{profile-name}] [{num_zones}]
 
 ``num_zones`` (default ``1``) is the number of zones that the rule spans. A
 rule over more than one zone places the ``k+m`` shards in each of
@@ -887,19 +1052,220 @@ Tunables
 ========
 
 The CRUSH algorithm that is used to calculate the placement of data has been
-improved over time. In order to support changes in behavior, we have provided
-users with sets of tunables that determine which legacy or optimal version of
-CRUSH is to be used. 
+improved over time. To support changes in behavior, Ceph provides sets of
+tunables that determine which legacy or optimal version of CRUSH is used.
 
-In order to use newer tunables, all Ceph clients and daemons must support the
-new major release of CRUSH. Because of this requirement, we have created
-``profiles`` that are named after the Ceph version in which they were
-introduced. For example, the ``firefly`` tunables were first supported by the
-Firefly release and do not work with older clients (for example, clients
-running Dumpling).  After a cluster's tunables profile is changed from a legacy
-set to a newer or ``optimal`` set, the ``ceph-mon`` and ``ceph-osd`` options
-will prevent older clients that do not support the new CRUSH features from
-connecting to the cluster.
+To use newer tunables, all Ceph clients and daemons must support the new
+major release of CRUSH. For this reason, the tunables come in ``profiles``
+that are named after the Ceph version in which they were introduced. For
+example, the ``firefly`` tunables were first supported by the Firefly release
+and do not work with older clients (for example, clients running Dumpling).
+After a cluster's tunables profile is changed from a legacy set to a newer or
+``optimal`` set, the ``ceph-mon`` and ``ceph-osd`` daemons refuse connections
+from older clients that do not support the new CRUSH features.
+
+.. _non-optimal-tunables-warning:
+
+Clearing the Legacy Tunables Warning
+------------------------------------
+
+Ceph raises the ``OLD_CRUSH_TUNABLES`` health warning,
+``crush map has legacy tunables (require {release}, min is {minimum})``, when
+the oldest release that the CRUSH map requires is older than
+:confval:`mon_crush_min_required_version` (default ``hammer``) and
+:confval:`mon_warn_on_legacy_crush_tunables` is ``true``.
+
+Ceph also raises the ``OLD_CRUSH_STRAW_CALC_VERSION`` health warning,
+``crush map has straw_calc_version=0``, unless
+:confval:`mon_warn_on_crush_straw_calc_version_zero` is ``false``. To clear
+it, run the following command (see `straw_calc_version tunable`_ for its
+migration impact):
+
+.. prompt:: bash #
+
+   ceph osd crush set-tunable straw_calc_version 1
+
+There are two different ways to clear ``OLD_CRUSH_TUNABLES``:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 30 70
+
+   * - Choice
+     - Effect
+   * - Apply the optimal tunables, the values of the
+       :ref:`default profile <rados_operations_crush_map_default_profile_definition>`
+     - Data moves, possibly a great deal (see the migration impact of each
+       profile below). Clients that do not support the new values cannot
+       connect: for example, CephFS or RBD kernel clients older than Linux
+       kernel v4.5, or ``librados`` clients older than Jewel.
+   * - Silence the warning
+     - CRUSH does not change, and no data moves.
+
+Applying the optimal tunables is generally preferred, but take special care
+where data movement might affect performance: for example, in production
+clusters.
+
+To apply the optimal tunables:
+
+#. Record the current values of the tunables:
+
+   .. prompt:: bash #
+
+      ceph osd crush show-tunables
+
+   The output includes the ``profile``, ``straw_calc_version``,
+   ``optimal_tunables``, ``legacy_tunables`` and ``minimum_required_version``
+   fields. Note the values of ``profile`` and ``straw_calc_version``.
+
+#. Apply the optimal tunables:
+
+   .. warning:: This command moves data and stops clients that do not support
+      the new values from connecting. See the table above.
+
+   .. prompt:: bash #
+
+      ceph osd crush tunables optimal
+
+   Run ``ceph osd crush show-tunables`` again: ``optimal_tunables`` is now
+   ``1``, and ``profile`` is ``jewel``.
+
+#. If the new values generate too much load for the cluster to handle,
+   unacceptably slow the operation of the cluster, or cause a
+   client-compatibility problem, go back to the profile that you recorded in
+   the first step:
+
+   .. prompt:: bash #
+
+      ceph osd crush tunables {PROFILE}
+
+   The ``argonaut`` and ``legacy`` profiles are the same: both set the
+   argonaut values and set ``straw_calc_version`` to ``0``. The ``bobtail``,
+   ``firefly``, ``hammer`` and ``jewel`` profiles do not change
+   ``straw_calc_version``. If it now differs from the value that you recorded,
+   restore it with ``ceph osd crush set-tunable straw_calc_version {VALUE}``.
+   If ``show-tunables`` reported the profile ``unknown``, no single profile
+   restores the previous values.
+
+To silence the warning without making any changes to CRUSH, set the option
+for the Monitors in the configuration database:
+
+.. prompt:: bash #
+
+   ceph config set mon mon_warn_on_legacy_crush_tunables false
+
+On a cluster that cephadm did not deploy, you can instead add the option to
+the ``[mon]`` section of ``ceph.conf`` on every Monitor host::
+
+   mon_warn_on_legacy_crush_tunables = false
+
+Then restart the Monitors, or apply the option to the running Monitors with
+the following command:
+
+.. prompt:: bash #
+
+   ceph tell mon.\* config set mon_warn_on_legacy_crush_tunables false
+
+Tuning CRUSH
+------------
+
+- Adjusting the values of CRUSH tunables will result in the shift of one or
+  more PGs from one storage node to another. If the Ceph cluster is already
+  storing a great deal of data, be prepared for significant data movement.
+- When the ``ceph-osd`` and ``ceph-mon`` daemons get the updated map, they
+  immediately begin rejecting new connections from clients that do not support
+  the new feature. However, already-connected clients are effectively
+  grandfathered in, and any of these clients that do not support the new
+  feature will malfunction.
+- If the CRUSH tunables are set to newer (non-legacy) values and subsequently
+  reverted to the legacy values, ``ceph-osd`` daemons will not be required to
+  support any of the newer CRUSH features associated with the newer
+  (non-legacy) values. However, the OSD peering process requires the
+  examination and understanding of old maps, which is why the warning below
+  applies.
+
+The simplest way to adjust CRUSH tunables is to apply them in matched sets
+known as *profiles*. Ceph supports the following profiles:
+
+.. _rados_operations_crush_map_default_profile_definition:
+
+.. _client-versions-that-support-crush-tunables2:
+
+.. _client-versions-that-support-crush-tunables3:
+
+.. _client-versions-that-support-crush-v4:
+
+.. _client-versions-that-support-crush-tunables5:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 14 38 16 16 16
+
+   * - Profile
+     - Values
+     - CRUSH feature
+     - Ceph clients
+     - Kernel clients (CephFS and RBD)
+   * - ``legacy`` and ``argonaut``: the legacy behavior from
+       `argonaut (legacy)`_ and earlier
+     - ``choose_local_tries`` 2, ``choose_local_fallback_tries`` 5,
+       ``choose_total_tries`` 19, ``chooseleaf_descend_once`` 0,
+       ``chooseleaf_vary_r`` 0, ``chooseleaf_stable`` 0; ``straw2`` buckets
+       not allowed; ``straw_calc_version`` 0. Both names set the same values.
+     - None
+     - All
+     - All
+   * - ``bobtail``: the values supported by the
+       `bobtail (CRUSH_TUNABLES2)`_ release
+     - ``choose_local_tries`` 0, ``choose_local_fallback_tries`` 0,
+       ``choose_total_tries`` 50, ``chooseleaf_descend_once`` 1,
+       ``chooseleaf_vary_r`` 0, ``chooseleaf_stable`` 0; ``straw2`` buckets
+       not allowed; ``straw_calc_version`` unchanged.
+     - CRUSH_TUNABLES2
+     - v0.55 and later, including Bobtail (v0.56.x)
+     - Linux kernel v3.9 and later
+   * - ``firefly``: the values supported by the
+       `firefly (CRUSH_TUNABLES3)`_ release
+     - As ``bobtail``, with ``chooseleaf_vary_r`` 1.
+     - CRUSH_TUNABLES3
+     - v0.78 (Firefly) and later
+     - Linux kernel v3.15 and later
+   * - ``hammer``: the values supported by the `hammer (CRUSH_V4)`_ release
+     - As ``firefly``, with ``straw2`` buckets allowed.
+     - CRUSH_V4
+     - v0.94 (Hammer) and later
+     - Linux kernel v4.1 and later
+   * - ``jewel``: the values supported by the `jewel (CRUSH_TUNABLES5)`_
+       release
+     - As ``hammer``, with ``chooseleaf_stable`` 1.
+     - CRUSH_TUNABLES5
+     - v10.2.0 (Jewel) and later
+     - Linux kernel v4.5 and later
+   * - ``optimal``: the best values for the current version of Ceph
+     - The ``jewel`` values, with ``straw_calc_version`` 1.
+     - CRUSH_TUNABLES5
+     - v10.2.0 (Jewel) and later
+     - Linux kernel v4.5 and later
+   * - ``default``: the default values of a new cluster that has been
+       installed from scratch
+     - The same values as ``optimal``.
+     - CRUSH_TUNABLES5
+     - v10.2.0 (Jewel) and later
+     - Linux kernel v4.5 and later
+
+.. warning:: Applying a profile might trigger a great deal of data movement.
+   Consult release notes and documentation before changing the profile on a
+   running cluster. Consider throttling recovery and backfill parameters in
+   order to limit the backfill resulting from a specific change. If the
+   cluster has previously used non-legacy CRUSH values, do not run old
+   versions of the ``ceph-osd`` daemon, even if the latest version of the map
+   has been reverted so as to use the legacy defaults.
+
+To apply a profile to a running cluster, run a command of the following form:
+
+.. prompt:: bash $
+
+   ceph osd crush tunables {PROFILE}
 
 argonaut (legacy)
 -----------------
@@ -912,42 +1278,54 @@ bobtail (CRUSH_TUNABLES2)
 
 The ``bobtail`` tunable profile provides the following improvements:
 
- * For hierarchies with a small number of devices in leaf buckets, some PGs
-   might map to fewer than the desired number of replicas, resulting in
-   ``undersized`` PGs.  This is known to happen in the case of hierarchies with
-   ``host`` nodes that have a small number of OSDs (1 to 3) nested beneath each
-   host.
+- For hierarchies with a small number of devices in leaf buckets, some PGs
+  might map to fewer than the desired number of replicas, resulting in
+  ``undersized`` PGs.  This is known to happen in the case of hierarchies with
+  ``host`` nodes that have a small number of OSDs (1 to 3) nested beneath each
+  host.
 
- * For large clusters, a small percentage of PGs might map to fewer than the
-   desired number of OSDs. This is known to happen when there are multiple
-   hierarchy layers in use (for example, ``row``, ``rack``, ``host``,
-   ``osd``).
+- For large clusters, a small percentage of PGs might map to fewer than the
+  desired number of OSDs. This is known to happen when there are multiple
+  hierarchy layers in use (for example, ``row``, ``rack``, ``host``,
+  ``osd``).
 
- * When one or more OSDs are marked ``out``, data tends to be redistributed
-   to nearby OSDs instead of across the entire hierarchy.
+- When one or more OSDs are marked ``out``, data tends to be redistributed
+  to nearby OSDs instead of across the entire hierarchy.
 
 The tunables introduced in the Bobtail release are as follows:
 
- * ``choose_local_tries``: Number of local retries. The legacy value is ``2``,
-   and the optimal value is ``0``.
+.. list-table::
+   :header-rows: 1
+   :widths: 30 12 12 46
 
- * ``choose_local_fallback_tries``: The legacy value is ``5``, and the optimal
-   value is 0.
+   * - Tunable
+     - Legacy
+     - Optimal
+     - What it does
+   * - ``choose_local_tries``
+     - ``2``
+     - ``0``
+     - Number of local retries.
+   * - ``choose_local_fallback_tries``
+     - ``5``
+     - ``0``
+     - Number of local retries that fall back to an exhaustive search of the
+       bucket.
+   * - ``choose_total_tries``
+     - ``19``
+     - ``50``
+     - Total number of attempts to choose an item. Subsequent testing
+       indicates that ``50`` is more appropriate for typical clusters. For
+       extremely large clusters, an even larger value might be necessary.
+   * - ``chooseleaf_descend_once``
+     - ``0``
+     - ``1``
+     - Whether a recursive ``chooseleaf`` attempt will retry, or try only once
+       and allow the original placement to retry.
 
- * ``choose_total_tries``: Total number of attempts to choose an item.  The
-   legacy value is ``19``, but subsequent testing indicates that a value of
-   ``50`` is more appropriate for typical clusters. For extremely large
-   clusters, an even larger value might be necessary.
-
- * ``chooseleaf_descend_once``: Whether a recursive ``chooseleaf`` attempt will
-   retry, or try only once and allow the original placement to retry. The
-   legacy default is ``0``, and the optimal value is ``1``.
-
-Migration impact:
-
- * Moving from the ``argonaut`` tunables to the ``bobtail`` tunables triggers a
-   moderate amount of data movement. Use caution on a cluster that is already
-   populated with data.
+Migration impact: moving from the ``argonaut`` tunables to the ``bobtail``
+tunables triggers a moderate amount of data movement. Use caution on a cluster
+that is already populated with data.
 
 firefly (CRUSH_TUNABLES3)
 -------------------------
@@ -956,22 +1334,22 @@ chooseleaf_vary_r
 ~~~~~~~~~~~~~~~~~
 
 This ``firefly`` tunable profile fixes a problem with ``chooseleaf`` CRUSH step
-behavior. This problem arose when a large fraction of OSDs were marked ``out``, which resulted in PG mappings with too few OSDs.
+behavior. This problem arose when a large fraction of OSDs were marked
+``out``, which resulted in PG mappings with too few OSDs.
 
-This profile was introduced in the Firefly release, and adds a new tunable as follows:
+This profile was introduced in the Firefly release, and adds a new tunable as
+follows:
 
- * ``chooseleaf_vary_r``: Whether a recursive chooseleaf attempt will start
-   with a non-zero value of ``r``, as determined by the number of attempts the
-   parent has already made. The legacy default value is ``0``, but with this
-   value CRUSH is sometimes unable to find a mapping. The optimal value (in
-   terms of computational cost and correctness) is ``1``.
+- ``chooseleaf_vary_r``: Whether a recursive chooseleaf attempt will start
+  with a non-zero value of ``r``, as determined by the number of attempts the
+  parent has already made. The legacy default value is ``0``, but with this
+  value CRUSH is sometimes unable to find a mapping. The optimal value (in
+  terms of computational cost and correctness) is ``1``.
 
-Migration impact:
-
- * For existing clusters that store a great deal of data, changing this tunable
-   from ``0`` to ``1`` will trigger a large amount of data migration; a value
-   of ``4`` or ``5`` will allow CRUSH to still find a valid mapping and will
-   cause less data to move.
+Migration impact: for existing clusters that store a great deal of data,
+changing this tunable from ``0`` to ``1`` will trigger a large amount of data
+migration; a value of ``4`` or ``5`` will allow CRUSH to still find a valid
+mapping and will cause less data to move.
 
 straw_calc_version tunable
 ~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -983,19 +1361,17 @@ distribute data incorrectly (that is, not in proportion to the weights).
 
 This tunable, introduced in the Firefly release, is as follows:
 
- * ``straw_calc_version``: A value of ``0`` preserves the old, broken
-   internal-weight calculation; a value of ``1`` fixes the problem.
+- ``straw_calc_version``: A value of ``0`` preserves the old, broken
+  internal-weight calculation; a value of ``1`` fixes the problem.
 
-Migration impact:
+Migration impact: changing this tunable to a value of ``1`` and then adjusting
+a straw bucket (either by adding, removing, or reweighting an item or by using
+the reweight-all command) can trigger a small to moderate amount of data
+movement provided that the cluster has hit one of the problematic conditions.
 
- * Changing this tunable to a value of ``1`` and then adjusting a straw bucket
-   (either by adding, removing, or reweighting an item or by using the
-   reweight-all command) can trigger a small to moderate amount of data
-   movement provided that the cluster has hit one of the problematic
-   conditions.
-
-This tunable option is notable in that it has absolutely no impact on the
-required kernel version in the client side.
+Changing this tunable does not change the kernel version that clients need.
+``ceph osd crush set-tunable straw_calc_version 1`` sets it alone, without
+changing the other tunables (see `Clearing the Legacy Tunables Warning`_).
 
 hammer (CRUSH_V4)
 -----------------
@@ -1003,22 +1379,31 @@ hammer (CRUSH_V4)
 The ``hammer`` tunable profile does not affect the mapping of existing CRUSH
 maps simply by changing the profile. However:
 
- * There is a new bucket algorithm supported: ``straw2``. This new algorithm
-   fixes several limitations in the original ``straw``. More specifically, the
-   old ``straw`` buckets would change some mappings that should not have
-   changed when a weight was adjusted, while ``straw2`` achieves the original
-   goal of changing mappings only to or from the bucket item whose weight has
-   changed.
+- There is a new bucket algorithm supported: ``straw2``. This new algorithm
+  fixes several limitations in the original ``straw``. More specifically, the
+  old ``straw`` buckets would change some mappings that should not have
+  changed when a weight was adjusted, while ``straw2`` achieves the original
+  goal of changing mappings only to or from the bucket item whose weight has
+  changed.
 
- * The ``straw2`` type is the default type for any newly created buckets.
+- The ``straw2`` type is the default type for any newly created buckets.
 
-Migration impact:
+- A CRUSH map that has a ``straw2`` bucket requires the ``hammer`` release.
+  This does not raise ``OLD_CRUSH_TUNABLES``, because the default
+  :confval:`mon_crush_min_required_version` is ``hammer``.
 
- * Changing a bucket type from ``straw`` to ``straw2`` will trigger a small
-   amount of data movement, depending on how much the bucket items' weights
-   vary from each other. When the weights are all the same no data will move,
-   and the more variance there is in the weights the more movement there will
-   be.
+Migration impact: changing a bucket type from ``straw`` to ``straw2`` will
+trigger a small amount of data movement, depending on how much the bucket
+items' weights vary from each other. When the weights are all the same no data
+will move, and the more variance there is in the weights the more movement
+there will be.
+
+To convert every ``straw`` bucket in the CRUSH map to ``straw2``, run the
+following command:
+
+.. prompt:: bash #
+
+   ceph osd crush set-all-straw-buckets-to-straw2
 
 jewel (CRUSH_TUNABLES5)
 -----------------------
@@ -1029,142 +1414,14 @@ the cluster. This improvement results in significantly less data movement.
 
 The new tunable introduced in the Jewel release is as follows:
 
- * ``chooseleaf_stable``: Determines whether a recursive chooseleaf attempt
-   will use a better value for an inner loop that greatly reduces the number of
-   mapping changes when an OSD is marked ``out``. The legacy value is ``0``,
-   and the new value of ``1`` uses the new approach.
+- ``chooseleaf_stable``: Determines whether a recursive chooseleaf attempt
+  will use a better value for an inner loop that greatly reduces the number of
+  mapping changes when an OSD is marked ``out``. The legacy value is ``0``,
+  and the new value of ``1`` uses the new approach.
 
-Migration impact:
-
- * Changing this value on an existing cluster will result in a very large
-   amount of data movement because nearly every PG mapping is likely to change.
-
-Client versions that support CRUSH_TUNABLES2
---------------------------------------------
-
- * v0.55 and later, including Bobtail (v0.56.x)
- * Linux kernel version v3.9 and later (for the CephFS and RBD kernel clients)
-
-Client versions that support CRUSH_TUNABLES3
---------------------------------------------
-
- * v0.78 (Firefly) and later
- * Linux kernel version v3.15 and later (for the CephFS and RBD kernel clients)
-
-Client versions that support CRUSH_V4
--------------------------------------
-
- * v0.94 (Hammer) and later
- * Linux kernel version v4.1 and later (for the CephFS and RBD kernel clients)
-
-Client versions that support CRUSH_TUNABLES5
---------------------------------------------
-
- * v10.0.2 (Jewel) and later
- * Linux kernel version v4.5 and later (for the CephFS and RBD kernel clients)
-
-"Non-optimal tunables" warning
-------------------------------
-
-In v0.74 and later versions, Ceph will raise a health check ("HEALTH_WARN crush
-map has non-optimal tunables") if any of the current CRUSH tunables have
-non-optimal values: that is, if any fail to have the optimal values from the
-:ref:` ``default`` profile
-<rados_operations_crush_map_default_profile_definition>`.  There are two
-different ways to silence the alert:
-
-1. Adjust the CRUSH tunables on the existing cluster so as to render them
-   optimal. Making this adjustment will trigger some data movement
-   (possibly as much as 10%). This approach is generally preferred to the
-   other approach, but special care must be taken in situations where
-   data movement might affect performance: for example, in production clusters.
-   To enable optimal tunables, run the following command:
-
-   .. prompt:: bash $
-
-      ceph osd crush tunables optimal
-
-   There are several potential problems that might make it preferable to revert
-   to the previous values of the tunables. The new values might generate too
-   much load for the cluster to handle, the new values might unacceptably slow
-   the operation of the cluster, or there might be a client-compatibility
-   problem. Such client-compatibility problems can arise when using old-kernel
-   CephFS or RBD clients, or pre-Bobtail ``librados`` clients.  To revert to
-   the previous values of the tunables, run the following command:
-
-   .. prompt:: bash $
-
-      ceph osd crush tunables legacy
-
-2. To silence the alert without making any changes to CRUSH,
-   add the following option to the ``[mon]`` section of your ceph.conf file::
-
-      mon_warn_on_legacy_crush_tunables = false
-
-   In order for this change to take effect, you will need to either restart
-   the monitors or run the following command to apply the option to the
-   monitors while they are still running:
-
-   .. prompt:: bash $
-
-      ceph tell mon.\* config set mon_warn_on_legacy_crush_tunables false
-
-
-Tuning CRUSH
-------------
-
-When making adjustments to CRUSH tunables, keep the following considerations in
-mind:
-
- * Adjusting the values of CRUSH tunables will result in the shift of one or
-   more PGs from one storage node to another. If the Ceph cluster is already
-   storing a great deal of data, be prepared for significant data movement.
- * When the ``ceph-osd`` and ``ceph-mon`` daemons get the updated map, they
-   immediately begin rejecting new connections from clients that do not support
-   the new feature. However, already-connected clients are effectively
-   grandfathered in, and any of these clients that do not support the new
-   feature will malfunction.
- * If the CRUSH tunables are set to newer (non-legacy) values and subsequently
-   reverted to the legacy values, ``ceph-osd`` daemons will not be required to
-   support any of the newer CRUSH features associated with the newer
-   (non-legacy) values. However, the OSD peering process requires the
-   examination and understanding of old maps. For this reason, **if the cluster
-   has previously used non-legacy CRUSH values, do not run old versions of
-   the** ``ceph-osd`` **daemon** -- even if the latest version of the map has
-   been reverted so as to use the legacy defaults.
-
-The simplest way to adjust CRUSH tunables is to apply them in matched sets
-known as *profiles*. As of the Octopus release, Ceph supports the following
-profiles:
-
- * ``legacy``: The legacy behavior from argonaut and earlier.
- * ``argonaut``: The legacy values supported by the argonaut release.
- * ``bobtail``: The values supported by the bobtail release.
- * ``firefly``: The values supported by the firefly release.
- * ``hammer``: The values supported by the hammer release.
- * ``jewel``: The values supported by the jewel release.
- * ``optimal``: The best values for the current version of Ceph.
-   .. _rados_operations_crush_map_default_profile_definition:
- * ``default``: The default values of a new cluster that has been installed
-   from scratch. These values, which depend on the current version of Ceph, are
-   hardcoded and are typically a mix of optimal and legacy values.  These
-   values often correspond to the ``optimal`` profile of either the previous
-   LTS (long-term service) release or the most recent release for which most
-   users are expected to have up-to-date clients.
-
-To apply a profile to a running cluster, run a command of the following form:
-
-.. prompt:: bash $
-
-   ceph osd crush tunables {PROFILE}
-
-This action might trigger a great deal of data movement. Consult release notes
-and documentation before changing the profile on a running cluster. Consider
-throttling recovery and backfill parameters in order to limit the backfill
-resulting from a specific change.
-
-.. _CRUSH - Controlled, Scalable, Decentralized Placement of Replicated Data: https://ceph.io/assets/pdfs/weil-crush-sc06.pdf
-
+Migration impact: changing this value on an existing cluster will result in a
+very large amount of data movement because nearly every PG mapping is likely
+to change.
 
 Tuning Primary OSD Selection
 ============================
@@ -1186,7 +1443,7 @@ cluster performance, pool redundancy strategy must be taken into account. For
 replicated pools, this tuning can be especially useful, because by default read
 operations are served from the primary OSD of each PG. For erasure-coded pools,
 however, the speed of read operations can be increased by enabling **fast
-read** (see :ref:`pool-settings`).
+read** (see :ref:`pool-settings` and :ref:`fast_read <fast_read>`).
 
 .. _rados_ops_primary_affinity:
 
@@ -1194,23 +1451,18 @@ Primary Affinity
 ----------------
 
 **Primary affinity** is a characteristic of an OSD that governs the likelihood
-that a given OSD will be selected as the primary OSD (or "lead OSD") in a given
-acting set. A primary affinity value can be any real number in the range ``0``
-to ``1``, inclusive.
+that a given OSD will be selected as the primary OSD in a given acting set.
 
-As an example of a common scenario in which it can be useful to adjust primary
-affinity values, let us suppose that a cluster contains a mix of drive sizes:
-for example, suppose it contains some older racks with 1.9 TB SATA SSDs and
-some newer racks with 3.84 TB SATA SSDs. The latter will on average be assigned
+A common case for adjusting primary affinity is a cluster with a mix of drive
+sizes: for example, some older racks with 1.9 TB SATA SSDs and some newer
+racks with 3.84 TB SATA SSDs. The latter will on average be assigned
 twice the number of PGs and will thus serve twice the number of write and read
-operations -- they will be busier than the former. In such a scenario, you
+operations, so they will be busier than the former. In such a scenario, you
 might make a rough assignment of primary affinity as inversely proportional to
 OSD size. Such an assignment will not be 100% optimal, but it can readily
 achieve a 15% improvement in overall read throughput by means of a more even
-utilization of SATA interface bandwidth and CPU cycles. This example is not
-merely a thought experiment meant to illustrate the theoretical benefits of
-adjusting primary affinity values; this fifteen percent improvement was
-achieved on an actual Ceph cluster.
+utilization of SATA interface bandwidth and CPU cycles. This 15% improvement
+was achieved on an actual Ceph cluster.
 
 By default, every Ceph OSD has a primary affinity value of ``1``. In a cluster
 in which every OSD has this default value, all OSDs are equally likely to act
@@ -1226,9 +1478,10 @@ following form:
    ceph osd primary-affinity <osd-id> <weight>
 
 The primary affinity of an OSD can be set to any real number in the range
-``[0-1]`` inclusive, where ``0`` indicates that the OSD may not be used as
-primary and ``1`` indicates that the OSD is maximally likely to be used as a
-primary. When the weight is between these extremes, its value indicates roughly
+``[0-1]`` inclusive, where ``0`` indicates that the OSD is used as primary only
+if no other OSD in the acting set is selected, and ``1`` indicates that the OSD
+is maximally likely to be used as a primary. When the weight is between these
+extremes, its value indicates roughly
 how likely it is that CRUSH will select the OSD associated with it as a
 primary.
 
@@ -1247,10 +1500,12 @@ operations will be directed to an SSD OSD in each acting set. Alternatively,
 you can define a CRUSH rule that always selects an SSD OSD as the primary OSD
 and then selects HDDs for the remaining OSDs. Given this rule, each PG's acting
 set will contain an SSD OSD as the primary and have the remaining OSDs on HDDs.
+Such rules are added by editing the CRUSH map, with an ``id`` that no other
+rule uses. See :ref:`rados-crush-map-edits`.
 
 For example, see the following CRUSH rule::
 
-    rule mixed_replicated_rule {
+    rule rule1701 {
             id 11
             type replicated
             step take default class ssd
@@ -1262,19 +1517,20 @@ For example, see the following CRUSH rule::
     }
 
 This rule chooses an SSD as the first OSD. For an ``N``-times replicated pool,
-this rule selects ``N+1`` OSDs in order to guarantee that ``N`` copies are on
-different hosts, because the first SSD OSD might be colocated with any of the
-``N`` HDD OSDs.
+this rule maps each PG to the SSD OSD and to the first ``N-1`` HDD OSDs that
+the second step chooses. The two steps choose hosts independently, so the SSD
+OSD might be on the same host as one of the HDD OSDs.
 
-To avoid this extra storage requirement, you might place SSDs and HDDs in
+To keep every replica on a different host, you might place SSDs and HDDs in
 different hosts. However, taking this approach means that all client requests
 will be received by hosts with SSDs. For this reason, it might be advisable to
 have faster CPUs for SSD OSDs and more modest CPUs for HDD OSDs, since the
-latter will under normal circumstances perform only recovery operations. Here
+latter will under normal circumstances serve only replica writes and recovery
+operations. Here
 the CRUSH roots ``ssd_hosts`` and ``hdd_hosts`` are under a strict requirement
 not to contain any of the same servers, as seen in the following CRUSH rule::
 
-        rule mixed_replicated_rule_two {
+        rule rule1702 {
                id 1
                type replicated
                step take ssd_hosts class ssd
@@ -1289,4 +1545,156 @@ not to contain any of the same servers, as seen in the following CRUSH rule::
    be temporarily served from a slower HDD OSD until the PG's data has been
    replicated onto the replacement primary SSD OSD.
 
+Verification
+============
 
+- Check the location and CRUSH weight of an OSD:
+
+  .. prompt:: bash #
+
+     ceph osd tree
+
+  The OSD is listed under the buckets of its CRUSH location, with its CRUSH
+  weight.
+
+- Check the device class of an OSD:
+
+  .. prompt:: bash #
+
+     ceph osd crush get-device-class osd.1701
+
+  The command prints the class. ``ceph osd crush tree --show-shadow`` also
+  shows the shadow hierarchy of each device class in use.
+
+- Check a rule and the pool that uses it:
+
+  .. prompt:: bash #
+
+     ceph osd crush rule dump rule1701
+
+  .. prompt:: bash #
+
+     ceph osd pool get pool1701 crush_rule
+
+  The first command prints the steps of the rule, and the second prints the
+  name of the rule that the pool uses.
+
+- List the weight sets:
+
+  .. prompt:: bash #
+
+     ceph osd crush weight-set ls
+
+  The output lists ``(compat)`` for the compat weight set and the name of
+  each pool that has a per-pool weight set, one on each line.
+
+- Check the tunables after a change:
+
+  .. prompt:: bash #
+
+     ceph osd crush show-tunables
+
+  The ``profile`` and ``minimum_required_version`` fields show the new
+  values.
+
+- Check that the legacy tunables warnings are gone:
+
+  .. prompt:: bash #
+
+     ceph health detail
+
+  The output shows neither ``OLD_CRUSH_TUNABLES`` nor
+  ``OLD_CRUSH_STRAW_CALC_VERSION``.
+
+- After a change that moves data, watch the cluster until backfill has
+  finished:
+
+  .. prompt:: bash #
+
+     ceph -s
+
+  No PGs are in the ``backfilling`` or ``backfill_wait`` state.
+
+Troubleshooting
+===============
+
+- **"osd.<id> has already bound to class '<old-class>', can not reset class to
+  '<new-class>'; use 'ceph osd crush rm-device-class <id>' to remove old class
+  first"**, from ``ceph osd crush set-device-class``. The OSD already has a
+  device class. Remove it with ``ceph osd crush rm-device-class``, then set the
+  new class. See `Device classes`_.
+- **"<name> does not exist. Create it before updating the crush map"**, from
+  ``ceph osd crush add`` or ``ceph osd crush set``. The OSD does not exist in
+  the OSD map. Create the OSD first. See :ref:`adding-and-removing-osds`.
+- **"unable to set item id <id> name '<name>' weight <weight> at location
+  <location>: does not exist"**, from ``ceph osd crush set``. The OSD is not
+  yet in the CRUSH map. Add it with ``ceph osd crush add``. See
+  :ref:`addosd`.
+- **"source item <name> is not an orphan bucket; pass --yes-i-really-mean-it
+  to proceed anyway" or "source bucket alg <alg> != dest bucket alg <alg>;
+  pass --yes-i-really-mean-it to proceed anyway"**, from
+  ``ceph osd crush swap-bucket``. The source bucket has a parent in the
+  hierarchy, or the two buckets use different bucket algorithms. Swap from an
+  orphan bucket that uses the same algorithm, or pass
+  ``--yes-i-really-mean-it``. See `Swapping Buckets`_.
+- **"crush rule <name> (<id>) is in use"**, from ``ceph osd crush rule rm``. A
+  pool still uses the rule. Give each such pool another rule with
+  ``ceph osd pool set {pool-name} crush_rule {rule-name}``, which can move its
+  data.
+- **ceph osd crush rm fails with ENOTEMPTY or EBUSY for a bucket.** The
+  Monitor gives no message text. ``ENOTEMPTY`` means that the bucket still
+  holds OSDs or other buckets, and ``EBUSY`` means that a CRUSH rule takes it.
+  Move or remove what the bucket holds, or change the rules that take it, then
+  remove the bucket. See `Removing a Bucket`_.
+- **"new crush map requires client version <release> but
+  require_min_compat_client is <release>"**, from ``ceph osd crush tunables``.
+  The profile needs a newer client release than the cluster's
+  ``require_min_compat_client`` setting. Check the releases of the connected
+  clients with ``ceph features`` and the setting with
+  ``ceph osd get-require-min-compat-client``. Choose a profile that the
+  clients support, or upgrade the clients and raise the setting with
+  ``ceph osd set-require-min-compat-client``.
+- **"Could not change CRUSH: features <features> unsupported by:"** followed
+  by ``the monitor cluster`` or a list of OSDs, from
+  ``ceph osd crush tunables``. The Monitors or the listed OSDs do not support
+  the features that the profile needs. Upgrade them, then apply the profile
+  again. If nothing follows ``Could not change CRUSH:``, an OSD that changes
+  state in the next OSD map, such as one that is starting, lacks the
+  features. Wait a moment and run the command again. If that OSD is up, the
+  message then names it.
+- **An OSD returns to its old place in the hierarchy after a restart.** At
+  every start, the OSD moves itself to its CRUSH location: the value of
+  ``crush_location``, the output of the location hook, or the default
+  ``root=default host=HOSTNAME``. Set ``crush_location`` to the new location,
+  or set ``osd_crush_update_on_start`` to ``false``. See `CRUSH Location`_.
+- **OLD_CRUSH_TUNABLES or OLD_CRUSH_STRAW_CALC_VERSION in ceph health
+  detail.** See `Clearing the Legacy Tunables Warning`_.
+
+Next Steps
+==========
+
+- Use a rule for a pool. See :ref:`rados_pools`.
+- Balance data across OSDs. See :ref:`balancer`.
+- Edit the CRUSH map by hand. See :ref:`rados-crush-map-edits`.
+- Add or remove OSDs. See :ref:`adding-and-removing-osds`.
+
+Additional Resources
+====================
+
+- :ref:`rados-crush-map-edits`
+- :ref:`balancer`
+- :ref:`upmap`
+- :ref:`read_balancer`
+- :ref:`erasure-code-profiles`
+- :ref:`fdcalc`
+- :ref:`individual_stretch_pools`
+- :ref:`stretch_mode`
+- :ref:`health-checks`
+- :ref:`monitor-config-reference`
+- :ref:`rados_config_pool_pg_crush_ref`
+- :doc:`/dev/crush-msr`
+- :doc:`/man/8/crushtool`
+- :doc:`/cephadm/host-management`
+- `CRUSH - Controlled, Scalable, Decentralized Placement of Replicated Data`_
+
+.. _CRUSH - Controlled, Scalable, Decentralized Placement of Replicated Data: https://ceph.io/assets/pdfs/weil-crush-sc06.pdf
