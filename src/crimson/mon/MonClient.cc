@@ -101,6 +101,10 @@ public:
   seastar::future<> renew_rotating_keyring();
 
   crimson::net::ConnectionRef get_conn();
+  // whether the mon accepted this connection's authentication
+  bool is_authenticated() const {
+    return authenticated;
+  }
 
 private:
   std::unique_ptr<AuthClientHandler> create_auth(crimson::auth::method_t,
@@ -116,6 +120,7 @@ private:
 
 private:
   bool closed = false;
+  bool authenticated = false;
   seastar::shared_promise<Ref<MAuthReply>> auth_reply;
   // v2
   using clock_t = seastar::lowres_system_clock;
@@ -373,6 +378,7 @@ Connection::handle_auth_done(uint64_t new_global_id,
   CryptoKey session_key;
   secret_t connection_secret;
   int r = auth->handle_response(0, p, &session_key, &connection_secret);
+  authenticated = (r == 0);
   conn->set_last_keepalive_ack(auth_start);
   if (auth_done) {
     auth_done->set_value(auth_result_t::success);
@@ -704,12 +710,19 @@ Client::get_auth_request(crimson::net::Connection &conn,
     }
     return (*found)->get_auth_request(entity_name, want_keys);
   } else {
-    // generate authorizer
-    if (!active_con) {
-      logger().error(" but no auth handler is set up");
+    // generate authorizer, with the auth handler of the latest mon session
+    // that authenticated: between mon sessions (hunting), that of the last
+    // one, as the classic MonClient does with its `auth` member.
+    if (!auth_con) {
+      logger().error("get_auth_request: no mon session has authenticated,"
+                     " cannot build an authorizer for {}", conn);
       throw crimson::auth::error("no auth available");
     }
-    auto authorizer = active_con->get_authorizer(conn.get_peer_type());
+    if (!active_con) {
+      logger().info("get_auth_request: no mon session, building the"
+                    " authorizer for {} from the last session", conn);
+    }
+    auto authorizer = auth_con->get_authorizer(conn.get_peer_type());
     if (!authorizer) {
       logger().error("failed to build_authorizer for type {}",
                      ceph_entity_type_name(conn.get_peer_type()));
@@ -743,8 +756,10 @@ ceph::bufferlist Client::handle_auth_reply_more(crimson::net::Connection &conn,
     return reply;
   } else {
     // authorizer challenges
-    if (!active_con || !auth_meta.authorizer) {
-      logger().error("no authorizer?");
+    // the authorizer holds what the challenge needs: it does not depend on
+    // the mon session
+    if (!auth_meta.authorizer) {
+      logger().error("handle_auth_reply_more: no authorizer for {}", conn);
       throw crimson::auth::error("no auth available");
     }
     auth_meta.authorizer->add_challenge(&cct, bl);
@@ -990,8 +1005,15 @@ seastar::future<> Client::authenticate()
 seastar::future<> Client::_wipe_secrets_and_tickets()
 {
   logger().info("{} wiping rotating secrets and invalidating tickets", __func__);
-  if (active_con) {
+  if (auth_con) {
+    auth_con->_wipe_secrets_and_tickets();
+  }
+  if (active_con && active_con != auth_con) {
     active_con->_wipe_secrets_and_tickets();
+  }
+  if (!active_con) {
+    // hunting: the next session authenticates afresh
+    return seastar::now();
   }
   return _check_auth_tickets();
 }
@@ -1009,7 +1031,11 @@ seastar::future<> Client::stop()
   if (active_con) {
     active_con->close();
   }
-  return fut;
+  return fut.finally([this] {
+    // after the gates are closed, so that no reopen_session() can set it
+    // again
+    auth_con = nullptr;
+  });
 }
 
 static entity_addr_t choose_client_addr(
@@ -1108,6 +1134,9 @@ void Client::_finish_auth(const entity_addr_t& peer)
   // be set atfer finishing the MAuth exchange and draining out
   // the `pending_messages` queue.
   active_con = std::move(*found);
+  if (active_con->is_authenticated()) {
+    auth_con = active_con;
+  }
   *found = nullptr;
   for (auto& conn : pending_conns) {
     if (conn) {
