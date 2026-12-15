@@ -17,6 +17,7 @@
 #include "common/dout.h"
 #include "common/errno.h"
 #include "rgw_auth.h"
+#include "rgw_b64.h"
 #include "rgw_common.h"
 #include "rgw_sal.h"
 
@@ -175,11 +176,40 @@ int FlightServerHost::start(const std::string& bind_addr,
     return 0;
   }
 
+  stream_mgr_ = std::make_unique<StreamManager>(cct_, catalog_);
+  if (int sr = stream_mgr_->init(); sr < 0) {
+    ldpp_dout(dpp_, 2) << "iceberg-flight: StreamManager::init failed: "
+                       << cpp_strerror(-sr) << dendl;
+    stream_mgr_.reset();
+  } else {
+    flusher_ = std::make_unique<StreamFlusher>(cct_, dpp_, stream_mgr_.get());
+    flusher_->start();
+  }
+
   RgwIcebergCatalogCallbacks cbs{};
   cbs.user_data = this;
   cbs.authenticate = &FlightServerHost::cb_authenticate;
   cbs.catalog_call = &FlightServerHost::cb_catalog_call;
   cbs.free_cb_string = &FlightServerHost::cb_free_string;
+  cbs.stream_call = &FlightServerHost::cb_stream_call;
+  cbs.free_cb_bytes = &FlightServerHost::cb_free_bytes;
+
+  const std::string ipc_comp = cct_->_conf.get_val<std::string>("rgw_stream_ipc_compression");
+  std::string hmac_key = cct_->_conf->rgw_sts_key;
+  if (hmac_key.empty()) {
+    hmac_key = "rgw-iceberg-flight-default-secret";
+  }
+
+  RgwStreamFlightConfig scfg{};
+  scfg.io_threads = static_cast<uint32_t>(
+      std::max<uint64_t>(1, cct_->_conf.get_val<uint64_t>("rgw_stream_io_threads")));
+  scfg.ipc_compression = ipc_comp.c_str();
+  scfg.max_append_bytes = cct_->_conf.get_val<Option::size_t>("rgw_stream_max_append_bytes");
+  scfg.read_task_bytes = cct_->_conf.get_val<Option::size_t>("rgw_stream_read_task_bytes");
+  scfg.feed_poll_ms = static_cast<uint32_t>(cct_->_conf.get_val<uint64_t>("rgw_stream_feed_poll_ms"));
+  scfg.feed_heartbeat_secs = static_cast<uint32_t>(
+      cct_->_conf.get_val<std::chrono::seconds>("rgw_stream_feed_heartbeat").count());
+  scfg.ticket_hmac_key = hmac_key.c_str();
 
   char* err_msg = nullptr;
   int32_t rc = rgw_iceberg_flight_start(
@@ -188,6 +218,7 @@ int FlightServerHost::start(const std::string& bind_addr,
       tls_key_path.empty() ? nullptr : tls_key_path.c_str(),
       txn_idle_timeout_secs,
       cbs,
+      &scfg,
       &server_,
       &err_msg);
   if (rc != RGW_ICEBERG_OK || !server_) {
@@ -195,10 +226,12 @@ int FlightServerHost::start(const std::string& bind_addr,
                        << bind_addr << ": " << (err_msg ? err_msg : "unknown error") << dendl;
     rgw_iceberg_free_string(err_msg);
     server_ = nullptr;
+    if (flusher_) { flusher_->stop(); flusher_.reset(); }
+    if (stream_mgr_) { stream_mgr_->shutdown(); stream_mgr_.reset(); }
     return -EIO;
   }
   rgw_iceberg_free_string(err_msg);
-  ldpp_dout(dpp_, 5) << "iceberg-flight: Arrow Flight SQL server listening on "
+  ldpp_dout(dpp_, 5) << "iceberg-flight: Arrow Flight SQL + Streaming server listening on "
                      << bind_addr << dendl;
   return 0;
 }
@@ -208,10 +241,56 @@ void FlightServerHost::stop() {
     rgw_iceberg_flight_stop(server_);
     server_ = nullptr;
   }
+  if (flusher_) {
+    flusher_->stop();
+    flusher_.reset();
+  }
+  if (stream_mgr_) {
+    stream_mgr_->shutdown();
+    stream_mgr_.reset();
+  }
 }
 
 void FlightServerHost::cb_free_string(char* s) {
   std::free(s);
+}
+
+void FlightServerHost::cb_free_bytes(void* p) {
+  std::free(p);
+}
+
+int32_t FlightServerHost::cb_stream_call(void* user_data,
+                                         const char* caller_json,
+                                         const char* action,
+                                         const char* req_json,
+                                         const uint8_t* req_bin,
+                                         size_t req_bin_len,
+                                         char** out_resp_json,
+                                         uint8_t** out_resp_bin,
+                                         size_t* out_resp_bin_len,
+                                         char** out_err_msg) {
+  auto* self = static_cast<FlightServerHost*>(user_data);
+  if (!self) return 13;
+  std::string resp_json, resp_bin, err;
+  int32_t rc = self->handle_stream_call(
+      caller_json ? caller_json : "",
+      action ? action : "",
+      req_json ? req_json : "",
+      (req_bin && req_bin_len > 0)
+          ? std::string_view(reinterpret_cast<const char*>(req_bin), req_bin_len)
+          : std::string_view{},
+      resp_json, resp_bin, err);
+  if (out_resp_json && !resp_json.empty()) *out_resp_json = dup_cstr(resp_json);
+  if (out_resp_bin && out_resp_bin_len && !resp_bin.empty()) {
+    uint8_t* raw = static_cast<uint8_t*>(std::malloc(resp_bin.size()));
+    if (raw) {
+      std::memcpy(raw, resp_bin.data(), resp_bin.size());
+      *out_resp_bin = raw;
+      *out_resp_bin_len = resp_bin.size();
+    }
+  }
+  if (out_err_msg && !err.empty()) *out_err_msg = dup_cstr(err);
+  return rc;
 }
 
 int32_t FlightServerHost::cb_authenticate(void* user_data,
@@ -705,6 +784,400 @@ int32_t FlightServerHost::handle_catalog_call(std::string_view caller_json,
 
   out_err = fmt::format("Unknown Flight SQL catalog action '{}'", action);
   return 400;
+}
+
+namespace {
+
+TableRefInput decode_table_ref(JSONObj* jp) {
+  TableRefInput ref;
+  if (!jp) return ref;
+  JSONObj* tbl = jp->find_obj("table");
+  JSONObj* src = (tbl && tbl->is_object()) ? tbl : jp;
+  (void)JSONDecoder::decode_json("table_arn", ref.table_arn, src);
+  if (ref.table_arn.empty()) {
+    (void)JSONDecoder::decode_json("tableARN", ref.table_arn, src);
+  }
+  if (ref.table_arn.empty() && tbl && !tbl->is_object()) {
+    ref.table_arn = tbl->get_data();
+  }
+  (void)JSONDecoder::decode_json("table_bucket_arn", ref.table_bucket_arn, src);
+  if (ref.table_bucket_arn.empty()) {
+    (void)JSONDecoder::decode_json("tableBucketARN", ref.table_bucket_arn, src);
+  }
+  if (JSONObj* nso = src->find_obj("namespace")) {
+    if (nso->is_array()) {
+      (void)JSONDecoder::decode_json("namespace", ref.ns_levels, src);
+    } else {
+      std::string ns_str;
+      (void)JSONDecoder::decode_json("namespace", ns_str, src);
+      if (!ns_str.empty()) {
+        size_t pos = 0;
+        while (pos <= ns_str.size()) {
+          size_t dot = ns_str.find('.', pos);
+          if (dot == std::string::npos) {
+            ref.ns_levels.push_back(ns_str.substr(pos));
+            break;
+          }
+          ref.ns_levels.push_back(ns_str.substr(pos, dot - pos));
+          pos = dot + 1;
+        }
+      }
+    }
+  }
+  (void)JSONDecoder::decode_json("table_name", ref.table_name, src);
+  if (ref.table_name.empty()) {
+    (void)JSONDecoder::decode_json("name", ref.table_name, src);
+  }
+  return ref;
+}
+
+} // anonymous namespace
+
+int32_t FlightServerHost::handle_stream_call(std::string_view caller_json,
+                                             std::string_view action,
+                                             std::string_view req_json,
+                                             std::string_view req_bin,
+                                             std::string& out_resp_json,
+                                             std::string& out_resp_bin,
+                                             std::string& out_err) {
+  if (!stream_mgr_) {
+    out_err = "Streaming tier is not initialized";
+    return 14; // UNAVAILABLE
+  }
+
+  JSONParser jp;
+  if (!req_json.empty()) {
+    if (!jp.parse(req_json.data(), static_cast<int>(req_json.size()))) {
+      out_err = "Invalid stream request JSON";
+      return 3; // INVALID_ARGUMENT
+    }
+  }
+
+  // Internal storage helpers used by Rust server-mode readers (session already verified).
+  if (action == "read_segment_bytes") {
+    std::string seg_oid;
+    uint64_t byte_limit = 0;
+    (void)JSONDecoder::decode_json("seg_oid", seg_oid, &jp);
+    (void)JSONDecoder::decode_json("byte_limit", byte_limit, &jp);
+    int r = stream_mgr_->read_segment_bytes(seg_oid, byte_limit, out_resp_bin);
+    if (r < 0) {
+      out_err = fmt::format("read_segment_bytes({}) failed: {}", seg_oid, cpp_strerror(-r));
+      return 13;
+    }
+    out_resp_json = "{}";
+    return 0;
+  }
+
+  if (action == "sal_stat") {
+    std::string tenant, bucket, key;
+    (void)JSONDecoder::decode_json("tenant", tenant, &jp);
+    (void)JSONDecoder::decode_json("bucket", bucket, &jp);
+    (void)JSONDecoder::decode_json("key", key, &jp);
+    uint64_t sz = 0;
+    int r = catalog_->obj_store()->stat_object(dpp_, tenant, bucket, key, sz, null_yield);
+    if (r == -ENOENT) {
+      out_err = fmt::format("Object {}/{} not found", bucket, key);
+      return 5;
+    }
+    if (r < 0) {
+      out_err = fmt::format("sal_stat failed: {}", cpp_strerror(-r));
+      return 13;
+    }
+    out_resp_json = fmt::format("{{\"size\":{}}}", sz);
+    return 0;
+  }
+
+  if (action == "sal_read_range") {
+    std::string tenant, bucket, key;
+    uint64_t offset = 0, length = 0;
+    (void)JSONDecoder::decode_json("tenant", tenant, &jp);
+    (void)JSONDecoder::decode_json("bucket", bucket, &jp);
+    (void)JSONDecoder::decode_json("key", key, &jp);
+    (void)JSONDecoder::decode_json("offset", offset, &jp);
+    (void)JSONDecoder::decode_json("length", length, &jp);
+    int r = catalog_->obj_store()->read_object_range(
+        dpp_, tenant, bucket, key, offset, length, out_resp_bin, null_yield);
+    if (r < 0) {
+      out_err = fmt::format("sal_read_range failed: {}", cpp_strerror(-r));
+      return 13;
+    }
+    out_resp_json = "{}";
+    return 0;
+  }
+
+  CallerContext caller;
+  if (!rebuild_caller_context(caller_json, caller, out_err)) {
+    return 16; // UNAUTHENTICATED
+  }
+
+  if (action == "CreateWriteStream") {
+    TableRefInput ref = decode_table_ref(&jp);
+    std::string type_str = "COMMITTED";
+    (void)JSONDecoder::decode_json("type", type_str, &jp);
+    StreamType st = StreamType::COMMITTED;
+    if (!stream_type_from_str(type_str, st)) {
+      out_err = fmt::format("Invalid stream type '{}'", type_str);
+      return 3;
+    }
+    CreateWriteStreamResult res;
+    auto err = stream_mgr_->create_write_stream(dpp_, caller, ref, st, res);
+    if (!err.ok()) {
+      out_err = err.message;
+      return err.grpc_code;
+    }
+    out_resp_json = fmt::format(
+        "{{\"stream_id\":{},\"table_uuid\":{},\"type\":{},\"schema_id\":{},\"arrow_schema_b64\":{}}}",
+        json_quote(res.stream_id),
+        json_quote(res.table_uuid),
+        json_quote(stream_type_to_str(res.type)),
+        res.schema_id,
+        json_quote(rgw::to_base64(res.arrow_schema_ipc)));
+    return 0;
+  }
+
+  if (action == "GetWriteStream") {
+    std::string stream_id;
+    (void)JSONDecoder::decode_json("stream_id", stream_id, &jp);
+    GetWriteStreamResult res;
+    auto err = stream_mgr_->get_write_stream(dpp_, caller, stream_id, res);
+    if (!err.ok()) {
+      out_err = err.message;
+      return err.grpc_code;
+    }
+    out_resp_json = fmt::format(
+        "{{\"stream_id\":{},\"table_uuid\":{},\"type\":{},\"state\":{},\"schema_id\":{},"
+        "\"next_offset\":{},\"visible_rows\":{},\"final_rows\":{},\"arrow_schema_b64\":{}}}",
+        json_quote(res.stream_id),
+        json_quote(res.table_uuid),
+        json_quote(stream_type_to_str(res.type)),
+        json_quote(stream_state_to_str(res.state)),
+        res.schema_id,
+        res.next_offset,
+        res.visible_rows,
+        res.final_rows,
+        json_quote(rgw::to_base64(res.arrow_schema_ipc)));
+    return 0;
+  }
+
+  if (action == "append_frame") {
+    std::string stream_id;
+    bool has_offset = false;
+    uint64_t offset = 0;
+    uint32_t row_count = 0;
+    (void)JSONDecoder::decode_json("stream_id", stream_id, &jp);
+    (void)JSONDecoder::decode_json("has_offset", has_offset, &jp);
+    (void)JSONDecoder::decode_json("offset", offset, &jp);
+    (void)JSONDecoder::decode_json("row_count", row_count, &jp);
+    AppendFrameResult res;
+    auto err = stream_mgr_->append_frame(
+        dpp_, caller, stream_id, has_offset, offset, row_count,
+        std::string(req_bin), res);
+    if (!err.ok()) {
+      out_err = err.message;
+      return err.grpc_code;
+    }
+    if (res.has_commit_ts) {
+      out_resp_json = fmt::format(
+          "{{\"offset\":{},\"rows\":{},\"commit_ts\":{}}}",
+          res.offset, res.rows, res.commit_ts);
+    } else {
+      out_resp_json = fmt::format(
+          "{{\"offset\":{},\"rows\":{}}}", res.offset, res.rows);
+    }
+    return 0;
+  }
+
+  if (action == "FinalizeWriteStream") {
+    std::string stream_id;
+    (void)JSONDecoder::decode_json("stream_id", stream_id, &jp);
+    uint64_t final_rows = 0;
+    auto err = stream_mgr_->finalize_write_stream(dpp_, caller, stream_id, final_rows);
+    if (!err.ok()) {
+      out_err = err.message;
+      return err.grpc_code;
+    }
+    out_resp_json = fmt::format("{{\"final_rows\":{}}}", final_rows);
+    return 0;
+  }
+
+  if (action == "AbortWriteStream") {
+    std::string stream_id;
+    (void)JSONDecoder::decode_json("stream_id", stream_id, &jp);
+    auto err = stream_mgr_->abort_write_stream(dpp_, caller, stream_id);
+    if (!err.ok()) {
+      out_err = err.message;
+      return err.grpc_code;
+    }
+    out_resp_json = "{}";
+    return 0;
+  }
+
+  if (action == "FlushRows") {
+    std::string stream_id;
+    uint64_t offset = 0;
+    (void)JSONDecoder::decode_json("stream_id", stream_id, &jp);
+    (void)JSONDecoder::decode_json("offset", offset, &jp);
+    uint64_t vis = 0, cts = 0;
+    auto err = stream_mgr_->flush_rows(dpp_, caller, stream_id, offset, vis, cts);
+    if (!err.ok()) {
+      out_err = err.message;
+      return err.grpc_code;
+    }
+    out_resp_json = fmt::format("{{\"visible_rows\":{},\"commit_ts\":{}}}", vis, cts);
+    return 0;
+  }
+
+  if (action == "BatchCommitWriteStreams") {
+    std::vector<std::string> sids;
+    (void)JSONDecoder::decode_json("stream_ids", sids, &jp);
+    if (sids.empty()) {
+      (void)JSONDecoder::decode_json("streams", sids, &jp);
+    }
+    uint64_t cts = 0;
+    auto err = stream_mgr_->batch_commit_write_streams(dpp_, caller, sids, cts);
+    if (!err.ok()) {
+      out_err = err.message;
+      return err.grpc_code;
+    }
+    out_resp_json = fmt::format("{{\"commit_ts\":{}}}", cts);
+    return 0;
+  }
+
+  if (action == "CreateReadSession") {
+    TableRefInput ref = decode_table_ref(&jp);
+    uint64_t req_ts = 0;
+    std::vector<std::string> columns;
+    std::string filter;
+    (void)JSONDecoder::decode_json("read_ts", req_ts, &jp);
+    (void)JSONDecoder::decode_json("columns", columns, &jp);
+    (void)JSONDecoder::decode_json("filter", filter, &jp);
+
+    ReadSessionPlanState plan;
+    auto err = stream_mgr_->create_read_session(dpp_, caller, ref, req_ts, columns, filter, plan);
+    if (!err.ok()) {
+      out_err = err.message;
+      return err.grpc_code;
+    }
+
+    std::string tails_json = "[";
+    for (size_t i = 0; i < plan.tail_slices.size(); ++i) {
+      if (i > 0) tails_json.push_back(',');
+      const auto& ts = plan.tail_slices[i];
+      std::string lims_json = "[";
+      for (size_t j = 0; j < ts.segment_byte_limits.size(); ++j) {
+        if (j > 0) lims_json.push_back(',');
+        lims_json.append(std::to_string(ts.segment_byte_limits[j]));
+      }
+      lims_json.push_back(']');
+      tails_json.append(fmt::format(
+          "{{\"stream_id\":{},\"arrow_schema_b64\":{},\"start_row\":{},\"end_row\":{},"
+          "\"segment_oids\":{},\"segment_byte_limits\":{}}}",
+          json_quote(ts.stream_id),
+          json_quote(rgw::to_base64(ts.arrow_schema_ipc)),
+          ts.start_row,
+          ts.end_row,
+          format_string_array_json(ts.segment_oids),
+          lims_json));
+    }
+    tails_json.push_back(']');
+
+    out_resp_json = fmt::format(
+        "{{\"session_id\":{},\"table_uuid\":{},\"table_bucket_uuid\":{},\"tenant\":{},"
+        "\"backing_bucket_name\":{},\"read_ts\":{},\"expires_ms\":{},\"principal\":{},"
+        "\"metadata_json\":{},\"tail_slices\":{}}}",
+        json_quote(plan.session_id),
+        json_quote(plan.table_uuid),
+        json_quote(plan.table_bucket_uuid),
+        json_quote(plan.tenant),
+        json_quote(plan.backing_bucket_name),
+        plan.read_ts,
+        plan.expires_ms,
+        json_quote(StreamManager::caller_principal_id(caller)),
+        json_quote(plan.metadata_json),
+        tails_json);
+    return 0;
+  }
+
+  if (action == "validate_read_session") {
+    std::string session_id, ticket_principal;
+    (void)JSONDecoder::decode_json("session_id", session_id, &jp);
+    (void)JSONDecoder::decode_json("ticket_principal", ticket_principal, &jp);
+    const std::string caller_id = StreamManager::caller_principal_id(caller);
+    if (!ticket_principal.empty() && ticket_principal != caller_id) {
+      out_err = "Read ticket principal does not match authenticated caller";
+      return 7; // PERMISSION_DENIED
+    }
+    ReadSessionRecord rec;
+    auto err = stream_mgr_->validate_read_session(session_id, caller_id, rec);
+    if (!err.ok()) {
+      out_err = err.message;
+      return err.grpc_code;
+    }
+    out_resp_json = "{}";
+    return 0;
+  }
+
+  if (action == "RenewReadSession") {
+    std::string session_id;
+    (void)JSONDecoder::decode_json("session_id", session_id, &jp);
+    uint64_t new_exp = 0;
+    auto err = stream_mgr_->renew_read_session(caller, session_id, new_exp);
+    if (!err.ok()) {
+      out_err = err.message;
+      return err.grpc_code;
+    }
+    out_resp_json = fmt::format("{{\"expires_ms\":{}}}", new_exp);
+    return 0;
+  }
+
+  if (action == "CloseReadSession") {
+    std::string session_id;
+    (void)JSONDecoder::decode_json("session_id", session_id, &jp);
+    auto err = stream_mgr_->close_read_session(caller, session_id);
+    if (!err.ok()) {
+      out_err = err.message;
+      return err.grpc_code;
+    }
+    out_resp_json = "{}";
+    return 0;
+  }
+
+  if (action == "FlushTable") {
+    if (!flusher_) {
+      out_err = "Stream flusher is not running";
+      return 14;
+    }
+    TableRefInput ref = decode_table_ref(&jp);
+    TableBucketRecord tb;
+    EntityRecord ent;
+    std::vector<std::string> ns;
+    std::string tname;
+    auto aerr = stream_mgr_->resolve_and_authorize_table(
+        dpp_, caller, ref, rgw::IAM::s3tablesPutTableData, tb, ent, ns, tname);
+    if (!aerr.ok()) {
+      out_err = aerr.message;
+      return aerr.grpc_code;
+    }
+    FlushCycleSummary sum;
+    int fr = flusher_->flush_table_once(ent.table_uuid, /*force=*/true, &sum);
+    if (fr < 0) {
+      out_err = fmt::format("FlushTable failed: {}", cpp_strerror(-fr));
+      return 13;
+    }
+    out_resp_json = fmt::format(
+        "{{\"flushed\":{},\"rows_flushed\":{},\"bytes_written\":{},\"snapshot_id\":{},"
+        "\"commit_ts\":{},\"segments_deleted\":{}}}",
+        sum.flushed ? "true" : "false",
+        sum.rows_flushed,
+        sum.bytes_written,
+        sum.snapshot_id,
+        sum.commit_ts,
+        sum.segments_deleted);
+    return 0;
+  }
+
+  out_err = fmt::format("Unknown streaming action '{}'", action);
+  return 12; // UNIMPLEMENTED
 }
 
 } // namespace rgw::iceberg

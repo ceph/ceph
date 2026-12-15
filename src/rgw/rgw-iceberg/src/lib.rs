@@ -1,10 +1,13 @@
 pub mod flight;
+pub mod flush;
 pub mod metadata;
+pub mod segment;
+pub mod stream;
 
-use std::ffi::{c_char, CStr, CString};
+use std::ffi::{c_char, c_void, CStr, CString};
 use std::ptr;
 
-use flight::{RgwIcebergCatalogCallbacks, RgwIcebergFlightServer};
+use flight::{RgwIcebergCatalogCallbacks, RgwIcebergFlightServer, RgwStreamFlightConfig};
 use metadata::{MetaError, MetadataOutput, SummaryOutput};
 
 #[repr(C)]
@@ -300,6 +303,7 @@ pub unsafe extern "C" fn rgw_iceberg_flight_start(
     tls_key_path: *const c_char,
     txn_idle_timeout_secs: u64,
     callbacks: RgwIcebergCatalogCallbacks,
+    stream_cfg: *const RgwStreamFlightConfig,
     out_server: *mut *mut RgwIcebergFlightServer,
     out_err_msg: *mut *mut c_char,
 ) -> i32 {
@@ -314,7 +318,49 @@ pub unsafe extern "C" fn rgw_iceberg_flight_start(
         let addr = cstr_to_req(bind_addr, "bind_addr").map_err(|e| e.message)?;
         let cert = cstr_to_opt(tls_cert_path).map_err(|e| e.message)?;
         let key = cstr_to_opt(tls_key_path).map_err(|e| e.message)?;
-        RgwIcebergFlightServer::start(addr, cert, key, txn_idle_timeout_secs, callbacks)
+        let (io_threads, scfg) = if stream_cfg.is_null() {
+            (16u32, stream::StreamRuntimeConfig::default())
+        } else {
+            let c = &*stream_cfg;
+            let comp_str = cstr_to_opt(c.ipc_compression)
+                .map_err(|e| e.message)?
+                .unwrap_or("lz4_frame");
+            let hmac_key = cstr_to_opt(c.ticket_hmac_key)
+                .map_err(|e| e.message)?
+                .unwrap_or("rgw-stream-default-ticket-key");
+            (
+                if c.io_threads == 0 { 16 } else { c.io_threads },
+                stream::StreamRuntimeConfig {
+                    ipc_compression: segment::FrameCompression::from_str(comp_str),
+                    max_append_bytes: if c.max_append_bytes == 0 {
+                        8 * 1024 * 1024
+                    } else {
+                        c.max_append_bytes
+                    },
+                    read_task_bytes: if c.read_task_bytes == 0 {
+                        256 * 1024 * 1024
+                    } else {
+                        c.read_task_bytes
+                    },
+                    feed_poll_ms: if c.feed_poll_ms == 0 { 200 } else { c.feed_poll_ms },
+                    feed_heartbeat_secs: if c.feed_heartbeat_secs == 0 {
+                        1
+                    } else {
+                        c.feed_heartbeat_secs
+                    },
+                    ticket_hmac_key: hmac_key.as_bytes().to_vec(),
+                },
+            )
+        };
+        RgwIcebergFlightServer::start(
+            addr,
+            cert,
+            key,
+            txn_idle_timeout_secs,
+            callbacks,
+            io_threads,
+            scfg,
+        )
     })();
     match res {
         Ok(srv) => {
@@ -335,5 +381,341 @@ pub unsafe extern "C" fn rgw_iceberg_flight_stop(server: *mut RgwIcebergFlightSe
     if !server.is_null() {
         let srv = Box::from_raw(server);
         srv.stop();
+    }
+}
+
+/* ============================================================================
+ * Streaming Tier FFI (Segment Schema + Parquet/Avro Flush + Rebase)
+ * ============================================================================
+ */
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct RgwStreamSalCallbacks {
+    pub user_data: *mut c_void,
+    pub open_writer: unsafe extern "C" fn(
+        user_data: *mut c_void,
+        rel_key: *const c_char,
+        content_type: *const c_char,
+        out_handle: *mut *mut c_void,
+        out_err: *mut *mut c_char,
+    ) -> i32,
+    pub write_chunk: unsafe extern "C" fn(
+        handle: *mut c_void,
+        data: *const u8,
+        len: usize,
+        out_err: *mut *mut c_char,
+    ) -> i32,
+    pub complete_writer: unsafe extern "C" fn(
+        handle: *mut c_void,
+        out_err: *mut *mut c_char,
+    ) -> i32,
+    pub abort_writer: unsafe extern "C" fn(handle: *mut c_void),
+    pub write_bytes: unsafe extern "C" fn(
+        user_data: *mut c_void,
+        rel_key: *const c_char,
+        content_type: *const c_char,
+        data: *const u8,
+        len: usize,
+        out_err: *mut *mut c_char,
+    ) -> i32,
+    pub read_bytes: unsafe extern "C" fn(
+        user_data: *mut c_void,
+        rel_key: *const c_char,
+        out_data: *mut *mut u8,
+        out_len: *mut usize,
+        out_err: *mut *mut c_char,
+    ) -> i32,
+    pub free_cb_buf: unsafe extern "C" fn(p: *mut c_void),
+}
+
+unsafe impl Send for RgwStreamSalCallbacks {}
+unsafe impl Sync for RgwStreamSalCallbacks {}
+
+struct FfiSalHandle {
+    cb: RgwStreamSalCallbacks,
+    handle: *mut c_void,
+}
+
+unsafe impl Send for FfiSalHandle {}
+
+impl flush::SalStreamHandle for FfiSalHandle {
+    fn write_chunk(&mut self, data: &[u8]) -> Result<(), String> {
+        let mut err_ptr: *mut c_char = ptr::null_mut();
+        let rc = unsafe { (self.cb.write_chunk)(self.handle, data.as_ptr(), data.len(), &mut err_ptr) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            let msg = take_cb_err(self.cb.free_cb_buf, err_ptr, rc);
+            Err(msg)
+        }
+    }
+
+    fn complete(self: Box<Self>) -> Result<(), String> {
+        let mut err_ptr: *mut c_char = ptr::null_mut();
+        let rc = unsafe { (self.cb.complete_writer)(self.handle, &mut err_ptr) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(take_cb_err(self.cb.free_cb_buf, err_ptr, rc))
+        }
+    }
+
+    fn abort(self: Box<Self>) {
+        unsafe { (self.cb.abort_writer)(self.handle) };
+    }
+}
+
+struct FfiSalIo {
+    cb: RgwStreamSalCallbacks,
+}
+
+fn take_cb_err(free_fn: unsafe extern "C" fn(*mut c_void), err_ptr: *mut c_char, rc: i32) -> String {
+    if err_ptr.is_null() {
+        return format!("SAL callback failed with code {rc}");
+    }
+    let s = unsafe { CStr::from_ptr(err_ptr).to_string_lossy().into_owned() };
+    unsafe { free_fn(err_ptr as *mut c_void) };
+    s
+}
+
+impl flush::SalFileIo for FfiSalIo {
+    fn open_writer(
+        &self,
+        rel_key: &str,
+        content_type: &str,
+    ) -> Result<Box<dyn flush::SalStreamHandle>, String> {
+        let k = CString::new(rel_key).map_err(|e| format!("Invalid key: {e}"))?;
+        let ct = CString::new(content_type).map_err(|e| format!("Invalid content-type: {e}"))?;
+        let mut handle: *mut c_void = ptr::null_mut();
+        let mut err_ptr: *mut c_char = ptr::null_mut();
+        let rc = unsafe {
+            (self.cb.open_writer)(
+                self.cb.user_data,
+                k.as_ptr(),
+                ct.as_ptr(),
+                &mut handle,
+                &mut err_ptr,
+            )
+        };
+        if rc != 0 || handle.is_null() {
+            return Err(take_cb_err(self.cb.free_cb_buf, err_ptr, rc));
+        }
+        Ok(Box::new(FfiSalHandle {
+            cb: self.cb,
+            handle,
+        }))
+    }
+
+    fn write_bytes(&self, rel_key: &str, content_type: &str, bytes: &[u8]) -> Result<(), String> {
+        let k = CString::new(rel_key).map_err(|e| format!("Invalid key: {e}"))?;
+        let ct = CString::new(content_type).map_err(|e| format!("Invalid content-type: {e}"))?;
+        let mut err_ptr: *mut c_char = ptr::null_mut();
+        let rc = unsafe {
+            (self.cb.write_bytes)(
+                self.cb.user_data,
+                k.as_ptr(),
+                ct.as_ptr(),
+                bytes.as_ptr(),
+                bytes.len(),
+                &mut err_ptr,
+            )
+        };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(take_cb_err(self.cb.free_cb_buf, err_ptr, rc))
+        }
+    }
+
+    fn read_bytes(&self, rel_key: &str) -> Result<Vec<u8>, String> {
+        let k = CString::new(rel_key).map_err(|e| format!("Invalid key: {e}"))?;
+        let mut data_ptr: *mut u8 = ptr::null_mut();
+        let mut data_len: usize = 0;
+        let mut err_ptr: *mut c_char = ptr::null_mut();
+        let rc = unsafe {
+            (self.cb.read_bytes)(
+                self.cb.user_data,
+                k.as_ptr(),
+                &mut data_ptr,
+                &mut data_len,
+                &mut err_ptr,
+            )
+        };
+        if rc != 0 {
+            return Err(take_cb_err(self.cb.free_cb_buf, err_ptr, rc));
+        }
+        if data_ptr.is_null() || data_len == 0 {
+            return Ok(Vec::new());
+        }
+        let slice = unsafe { std::slice::from_raw_parts(data_ptr, data_len) };
+        let out = slice.to_vec();
+        unsafe { (self.cb.free_cb_buf)(data_ptr as *mut c_void) };
+        Ok(out)
+    }
+}
+
+#[repr(C)]
+pub struct RgwStreamFlushInputC {
+    pub arrow_schema_ipc: *const u8,
+    pub arrow_schema_len: usize,
+    pub start_row: u64,
+    pub end_row: u64,
+    pub seg_blobs: *const *const u8,
+    pub seg_lens: *const usize,
+    pub seg_count: usize,
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rgw_stream_schema_from_metadata(
+    metadata_json: *const c_char,
+    out_schema_id: *mut i32,
+    out_ipc_bytes: *mut *mut u8,
+    out_ipc_len: *mut usize,
+    out_err: *mut *mut c_char,
+) -> i32 {
+    if !out_err.is_null() {
+        *out_err = ptr::null_mut();
+    }
+    if out_schema_id.is_null() || out_ipc_bytes.is_null() || out_ipc_len.is_null() {
+        return 400;
+    }
+    *out_ipc_bytes = ptr::null_mut();
+    *out_ipc_len = 0;
+    let res = (|| -> Result<(i32, Vec<u8>), String> {
+        let j = cstr_to_req(metadata_json, "metadata_json").map_err(|e| e.message)?;
+        let (sid, _schema, ipc) = segment::iceberg_metadata_to_arrow_schema(j)?;
+        Ok((sid, ipc))
+    })();
+    match res {
+        Ok((sid, ipc)) => {
+            *out_schema_id = sid;
+            *out_ipc_len = ipc.len();
+            let boxed = ipc.into_boxed_slice();
+            *out_ipc_bytes = Box::into_raw(boxed) as *mut u8;
+            0
+        }
+        Err(msg) => {
+            if !out_err.is_null() {
+                *out_err = to_c_string(msg);
+            }
+            400
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rgw_stream_free_bytes(ptr_buf: *mut u8, len: usize) {
+    if !ptr_buf.is_null() {
+        let slice = std::ptr::slice_from_raw_parts_mut(ptr_buf, len);
+        let _ = Box::from_raw(slice);
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rgw_stream_build_flush(
+    table_metadata_json: *const c_char,
+    inputs: *const RgwStreamFlushInputC,
+    input_count: usize,
+    cycle_id: *const c_char,
+    flush_memory_bytes: usize,
+    sal_cb: RgwStreamSalCallbacks,
+    out_result_json: *mut *mut c_char,
+    out_err: *mut *mut c_char,
+) -> i32 {
+    if !out_result_json.is_null() {
+        *out_result_json = ptr::null_mut();
+    }
+    if !out_err.is_null() {
+        *out_err = ptr::null_mut();
+    }
+    if out_result_json.is_null() || (input_count > 0 && inputs.is_null()) {
+        return 400;
+    }
+
+    let res = (|| -> Result<String, String> {
+        let meta_j = cstr_to_req(table_metadata_json, "table_metadata_json").map_err(|e| e.message)?;
+        let cid = cstr_to_req(cycle_id, "cycle_id").map_err(|e| e.message)?;
+        let mut rust_inputs = Vec::with_capacity(input_count);
+        for i in 0..input_count {
+            let inp = &*inputs.add(i);
+            let ipc = if inp.arrow_schema_ipc.is_null() || inp.arrow_schema_len == 0 {
+                Vec::new()
+            } else {
+                std::slice::from_raw_parts(inp.arrow_schema_ipc, inp.arrow_schema_len).to_vec()
+            };
+            let mut blobs = Vec::with_capacity(inp.seg_count);
+            for j in 0..inp.seg_count {
+                let bp = *inp.seg_blobs.add(j);
+                let bl = *inp.seg_lens.add(j);
+                if !bp.is_null() && bl > 0 {
+                    blobs.push(std::slice::from_raw_parts(bp, bl).to_vec());
+                }
+            }
+            rust_inputs.push(flush::StreamFlushInput {
+                arrow_schema_ipc: ipc,
+                start_row: inp.start_row,
+                end_row: inp.end_row,
+                segment_blobs: blobs,
+            });
+        }
+        let sal = FfiSalIo { cb: sal_cb };
+        let built = flush::build_flush_cycle(meta_j, &rust_inputs, cid, flush_memory_bytes, &sal)?;
+        serde_json::to_string(&built).map_err(|e| format!("JSON serialize failed: {e}"))
+    })();
+
+    match res {
+        Ok(json) => {
+            *out_result_json = to_c_string(json);
+            0
+        }
+        Err(msg) => {
+            if !out_err.is_null() {
+                *out_err = to_c_string(msg);
+            }
+            500
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rgw_stream_rebase_flush(
+    new_table_metadata_json: *const c_char,
+    manifest_file_json: *const c_char,
+    cycle_id: *const c_char,
+    sal_cb: RgwStreamSalCallbacks,
+    out_result_json: *mut *mut c_char,
+    out_err: *mut *mut c_char,
+) -> i32 {
+    if !out_result_json.is_null() {
+        *out_result_json = ptr::null_mut();
+    }
+    if !out_err.is_null() {
+        *out_err = ptr::null_mut();
+    }
+    if out_result_json.is_null() {
+        return 400;
+    }
+
+    let res = (|| -> Result<String, String> {
+        let meta_j = cstr_to_req(new_table_metadata_json, "new_table_metadata_json").map_err(|e| e.message)?;
+        let mf_j = cstr_to_req(manifest_file_json, "manifest_file_json").map_err(|e| e.message)?;
+        let cid = cstr_to_req(cycle_id, "cycle_id").map_err(|e| e.message)?;
+        let sal = FfiSalIo { cb: sal_cb };
+        let rebased = flush::rebase_flush_manifest_list(meta_j, mf_j, cid, &sal)?;
+        serde_json::to_string(&rebased).map_err(|e| format!("JSON serialize failed: {e}"))
+    })();
+
+    match res {
+        Ok(json) => {
+            *out_result_json = to_c_string(json);
+            0
+        }
+        Err(msg) => {
+            if !out_err.is_null() {
+                *out_err = to_c_string(msg);
+            }
+            500
+        }
     }
 }

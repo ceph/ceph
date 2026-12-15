@@ -10,6 +10,8 @@
 #include "common/dout.h"
 #include "rgw_iceberg_catalog.h"
 #include "rgw_iceberg_ffi.h"
+#include "rgw_stream_flusher.h"
+#include "rgw_stream_manager.h"
 
 namespace rgw::iceberg {
 
@@ -32,6 +34,8 @@ public:
   void stop();
 
   bool running() const { return server_ != nullptr; }
+  StreamManager* stream_manager() const { return stream_mgr_.get(); }
+  StreamFlusher* stream_flusher() const { return flusher_.get(); }
 
 private:
   static int32_t cb_authenticate(void* user_data,
@@ -53,6 +57,19 @@ private:
 
   static void cb_free_string(char* s);
 
+  static int32_t cb_stream_call(void* user_data,
+                                const char* caller_json,
+                                const char* action,
+                                const char* req_json,
+                                const uint8_t* req_bin,
+                                size_t req_bin_len,
+                                char** out_resp_json,
+                                uint8_t** out_resp_bin,
+                                size_t* out_resp_bin_len,
+                                char** out_err_msg);
+
+  static void cb_free_bytes(void* p);
+
   int32_t handle_authenticate(std::string_view auth_header,
                               std::string_view x_amz_date,
                               std::string_view x_amz_security_token,
@@ -68,6 +85,14 @@ private:
                               std::string& out_resp_json,
                               std::string& out_err);
 
+  int32_t handle_stream_call(std::string_view caller_json,
+                             std::string_view action,
+                             std::string_view req_json,
+                             std::string_view req_bin,
+                             std::string& out_resp_json,
+                             std::string& out_resp_bin,
+                             std::string& out_err);
+
   bool rebuild_caller_context(std::string_view caller_json,
                               CallerContext& out_ctx,
                               std::string& out_err);
@@ -75,6 +100,8 @@ private:
   CephContext* cct_;
   const DoutPrefixProvider* dpp_;
   CatalogService* catalog_;
+  std::unique_ptr<StreamManager> stream_mgr_;
+  std::unique_ptr<StreamFlusher> flusher_;
   RgwIcebergFlightServer* server_ = nullptr;
 };
 

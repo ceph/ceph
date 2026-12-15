@@ -142,7 +142,33 @@ typedef struct RgwIcebergCatalogCallbacks {
 
   /* Free strings allocated by C++ callbacks. */
   void (*free_cb_string)(char *s);
+
+  /* Streaming tier RPC (Control actions, DoPut append_frame, segment/SAL reads,
+   * ReadSession validation, and Change Feed). Returns 0 on OK or gRPC code (2..16). */
+  int32_t (*stream_call)(void *user_data,
+                         const char *caller_json,
+                         const char *action,
+                         const char *req_json,
+                         const uint8_t *req_bin,
+                         size_t req_bin_len,
+                         char **out_resp_json,
+                         uint8_t **out_resp_bin,
+                         size_t *out_resp_bin_len,
+                         char **out_err_msg);
+
+  /* Free binary buffers allocated by stream_call. */
+  void (*free_cb_bytes)(void *p);
 } RgwIcebergCatalogCallbacks;
+
+typedef struct RgwStreamFlightConfig {
+  uint32_t io_threads;          /* rgw_stream_io_threads (default 16) */
+  const char *ipc_compression;  /* none | lz4_frame | zstd */
+  uint64_t max_append_bytes;    /* rgw_stream_max_append_bytes */
+  uint64_t read_task_bytes;     /* rgw_stream_read_task_bytes */
+  uint32_t feed_poll_ms;        /* rgw_stream_feed_poll_ms */
+  uint32_t feed_heartbeat_secs; /* rgw_stream_feed_heartbeat */
+  const char *ticket_hmac_key;  /* HMAC secret for signed read tickets */
+} RgwStreamFlightConfig;
 
 int32_t rgw_iceberg_flight_start(
     const char *bind_addr,
@@ -150,10 +176,80 @@ int32_t rgw_iceberg_flight_start(
     const char *tls_key_path,
     uint64_t txn_idle_timeout_secs,
     RgwIcebergCatalogCallbacks callbacks,
+    const RgwStreamFlightConfig *stream_cfg,
     RgwIcebergFlightServer **out_server,
     char **out_err_msg);
 
 void rgw_iceberg_flight_stop(RgwIcebergFlightServer *server);
+
+/* ============================================================================
+ * Streaming Tier FFI (Segment Schema + Parquet/Avro Flush + Rebase)
+ * ============================================================================
+ */
+
+typedef struct RgwStreamSalCallbacks {
+  void *user_data;
+  int32_t (*open_writer)(void *user_data,
+                         const char *rel_key,
+                         const char *content_type,
+                         void **out_handle,
+                         char **out_err);
+  int32_t (*write_chunk)(void *handle,
+                         const uint8_t *data,
+                         size_t len,
+                         char **out_err);
+  int32_t (*complete_writer)(void *handle, char **out_err);
+  void (*abort_writer)(void *handle);
+  int32_t (*write_bytes)(void *user_data,
+                         const char *rel_key,
+                         const char *content_type,
+                         const uint8_t *data,
+                         size_t len,
+                         char **out_err);
+  int32_t (*read_bytes)(void *user_data,
+                        const char *rel_key,
+                        uint8_t **out_data,
+                        size_t *out_len,
+                        char **out_err);
+  void (*free_cb_buf)(void *p);
+} RgwStreamSalCallbacks;
+
+typedef struct RgwStreamFlushInputC {
+  const uint8_t *arrow_schema_ipc;
+  size_t arrow_schema_len;
+  uint64_t start_row;
+  uint64_t end_row;
+  const uint8_t *const *seg_blobs;
+  const size_t *seg_lens;
+  size_t seg_count;
+} RgwStreamFlushInputC;
+
+int32_t rgw_stream_schema_from_metadata(
+    const char *metadata_json,
+    int32_t *out_schema_id,
+    uint8_t **out_ipc_bytes,
+    size_t *out_ipc_len,
+    char **out_err);
+
+void rgw_stream_free_bytes(uint8_t *ptr_buf, size_t len);
+
+int32_t rgw_stream_build_flush(
+    const char *table_metadata_json,
+    const RgwStreamFlushInputC *inputs,
+    size_t input_count,
+    const char *cycle_id,
+    size_t flush_memory_bytes,
+    RgwStreamSalCallbacks sal_cb,
+    char **out_result_json,
+    char **out_err);
+
+int32_t rgw_stream_rebase_flush(
+    const char *new_table_metadata_json,
+    const char *manifest_file_json,
+    const char *cycle_id,
+    RgwStreamSalCallbacks sal_cb,
+    char **out_result_json,
+    char **out_err);
 
 #ifdef __cplusplus
 }

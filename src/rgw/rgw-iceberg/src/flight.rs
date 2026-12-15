@@ -78,6 +78,33 @@ pub struct RgwIcebergCatalogCallbacks {
         ) -> i32,
     >,
     pub free_cb_string: Option<unsafe extern "C" fn(s: *mut c_char)>,
+    pub stream_call: Option<
+        unsafe extern "C" fn(
+            user_data: *mut c_void,
+            caller_json: *const c_char,
+            action: *const c_char,
+            req_json: *const c_char,
+            req_bin: *const u8,
+            req_bin_len: usize,
+            out_resp_json: *mut *mut c_char,
+            out_resp_bin: *mut *mut u8,
+            out_resp_bin_len: *mut usize,
+            out_err_msg: *mut *mut c_char,
+        ) -> i32,
+    >,
+    pub free_cb_bytes: Option<unsafe extern "C" fn(p: *mut c_void)>,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct RgwStreamFlightConfig {
+    pub io_threads: u32,
+    pub ipc_compression: *const c_char,
+    pub max_append_bytes: u64,
+    pub read_task_bytes: u64,
+    pub feed_poll_ms: u32,
+    pub feed_heartbeat_secs: u32,
+    pub ticket_hmac_key: *const c_char,
 }
 
 unsafe impl Send for RgwIcebergCatalogCallbacks {}
@@ -228,8 +255,8 @@ pub trait CatalogBackend: Send + Sync + 'static {
 // FFI Catalog Backend
 // ============================================================================
 
-struct FfiCatalogBackend {
-    cbs: RgwIcebergCatalogCallbacks,
+pub struct FfiCatalogBackend {
+    pub cbs: RgwIcebergCatalogCallbacks,
 }
 
 impl FfiCatalogBackend {
@@ -242,6 +269,67 @@ impl FfiCatalogBackend {
             unsafe { free_fn(p) };
         }
         Some(s)
+    }
+
+    pub fn stream_call_sync(
+        &self,
+        caller: &CallerInfo,
+        action: &str,
+        req_json: &str,
+        req_bin: &[u8],
+    ) -> Result<(String, Vec<u8>), Status> {
+        let cb = self
+            .cbs
+            .stream_call
+            .ok_or_else(|| Status::unimplemented("stream_call callback not wired"))?;
+        let c_caller = CString::new(caller.raw_json.as_str())
+            .map_err(|_| Status::internal("invalid caller json"))?;
+        let c_action = CString::new(action).map_err(|_| Status::internal("invalid stream action"))?;
+        let c_req = CString::new(req_json).map_err(|_| Status::invalid_argument("invalid stream req json"))?;
+        let mut out_resp: *mut c_char = std::ptr::null_mut();
+        let mut out_bin: *mut u8 = std::ptr::null_mut();
+        let mut out_bin_len: usize = 0;
+        let mut out_err: *mut c_char = std::ptr::null_mut();
+        let rc = unsafe {
+            cb(
+                self.cbs.user_data,
+                c_caller.as_ptr(),
+                c_action.as_ptr(),
+                c_req.as_ptr(),
+                if req_bin.is_empty() { std::ptr::null() } else { req_bin.as_ptr() },
+                req_bin.len(),
+                &mut out_resp,
+                &mut out_bin,
+                &mut out_bin_len,
+                &mut out_err,
+            )
+        };
+        let resp_json = self.take_cb_string(out_resp).unwrap_or_default();
+        let err_msg = self.take_cb_string(out_err).unwrap_or_default();
+        let resp_bin = if !out_bin.is_null() && out_bin_len > 0 {
+            let v = unsafe { std::slice::from_raw_parts(out_bin, out_bin_len).to_vec() };
+            if let Some(free_b) = self.cbs.free_cb_bytes {
+                unsafe { free_b(out_bin as *mut c_void) };
+            }
+            v
+        } else {
+            if !out_bin.is_null() {
+                if let Some(free_b) = self.cbs.free_cb_bytes {
+                    unsafe { free_b(out_bin as *mut c_void) };
+                }
+            }
+            Vec::new()
+        };
+        if rc == 0 {
+            Ok((resp_json, resp_bin))
+        } else {
+            let msg = if err_msg.is_empty() {
+                format!("stream action '{action}' failed with gRPC code {rc}")
+            } else {
+                err_msg
+            };
+            Err(crate::stream::grpc_code_to_status(rc, msg))
+        }
     }
 
     fn map_http_err(code: i32, msg: String) -> Status {
@@ -2530,45 +2618,7 @@ impl<B: CatalogBackend> FlightSqlService for FlightSqlCatalogService<B> {
         ticket: CommandStatementUpdate,
         request: Request<PeekableFlightDataStream>,
     ) -> Result<i64, Status> {
-        let caller = self
-            .auth(request.metadata(), "/arrow.flight.protocol.FlightService/DoPut")
-            .await?;
-        let catalog_hint = Self::default_catalog_header(request.metadata());
-        let txn_id = ticket
-            .transaction_id
-            .as_ref()
-            .and_then(|b| std::str::from_utf8(b).ok())
-            .filter(|s| !s.is_empty());
-        let trimmed = ticket.query.trim().trim_end_matches(';').trim();
-
-        if self
-            .try_execute_special_sql(&caller, trimmed, catalog_hint.as_deref(), txn_id)
-            .await?
-            .is_some()
-        {
-            return Ok(0);
-        }
-
-        let dialect = GenericDialect {};
-        let stmts = Parser::parse_sql(&dialect, trimmed)
-            .map_err(|e| Status::invalid_argument(format!("SQL parse error: {e}")))?;
-        if stmts.len() != 1 {
-            return Err(Status::invalid_argument(
-                "Exactly one SQL statement per update is supported",
-            ));
-        }
-        match &stmts[0] {
-            Statement::Insert(_)
-            | Statement::Update { .. }
-            | Statement::Delete(_)
-            | Statement::Merge { .. } => Err(Status::unimplemented(
-                "DML statements are not supported by the RGW Iceberg metadata catalog",
-            )),
-            _ => {
-                self.execute_ddl_statement(&caller, &stmts[0], catalog_hint.as_deref(), txn_id)
-                    .await
-            }
-        }
+        self.execute_statement_update_meta(ticket, request.metadata()).await
     }
 
     async fn do_action_begin_transaction(
@@ -2728,6 +2778,201 @@ impl<B: CatalogBackend> FlightSqlService for FlightSqlCatalogService<B> {
     async fn register_sql_info(&self, _id: i32, _result: &SqlInfo) {}
 }
 
+impl<B: CatalogBackend> FlightSqlCatalogService<B> {
+    async fn execute_statement_update_meta(
+        &self,
+        ticket: CommandStatementUpdate,
+        metadata: &MetadataMap,
+    ) -> Result<i64, Status> {
+        let caller = self
+            .auth(metadata, "/arrow.flight.protocol.FlightService/DoPut")
+            .await?;
+        let catalog_hint = Self::default_catalog_header(metadata);
+        let txn_id = ticket
+            .transaction_id
+            .as_ref()
+            .and_then(|b| std::str::from_utf8(b).ok())
+            .filter(|s| !s.is_empty());
+        let trimmed = ticket.query.trim().trim_end_matches(';').trim();
+
+        if self
+            .try_execute_special_sql(&caller, trimmed, catalog_hint.as_deref(), txn_id)
+            .await?
+            .is_some()
+        {
+            return Ok(0);
+        }
+
+        let dialect = GenericDialect {};
+        let stmts = Parser::parse_sql(&dialect, trimmed)
+            .map_err(|e| Status::invalid_argument(format!("SQL parse error: {e}")))?;
+        if stmts.len() != 1 {
+            return Err(Status::invalid_argument(
+                "Exactly one SQL statement per update is supported",
+            ));
+        }
+        match &stmts[0] {
+            Statement::Insert(_)
+            | Statement::Update { .. }
+            | Statement::Delete(_)
+            | Statement::Merge { .. } => Err(Status::unimplemented(
+                "DML statements are not supported by the RGW Iceberg metadata catalog",
+            )),
+            _ => {
+                self.execute_ddl_statement(&caller, &stmts[0], catalog_hint.as_deref(), txn_id)
+                    .await
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Unified Flight Service: serves BOTH Flight SQL (ADBC) AND S3 Tables Streaming
+// ============================================================================
+
+struct UnifiedFlightService {
+    sql: FlightSqlCatalogService<FfiCatalogBackend>,
+    stream: crate::stream::StreamFlightHandler,
+}
+
+#[tonic::async_trait]
+impl FlightService for UnifiedFlightService {
+    type HandshakeStream = <FlightSqlCatalogService<FfiCatalogBackend> as FlightService>::HandshakeStream;
+    type ListFlightsStream = <FlightSqlCatalogService<FfiCatalogBackend> as FlightService>::ListFlightsStream;
+    type DoGetStream = futures::stream::BoxStream<'static, Result<arrow_flight::FlightData, Status>>;
+    type DoPutStream = futures::stream::BoxStream<'static, Result<arrow_flight::PutResult, Status>>;
+    type DoActionStream = futures::stream::BoxStream<'static, Result<arrow_flight::Result, Status>>;
+    type ListActionsStream = <FlightSqlCatalogService<FfiCatalogBackend> as FlightService>::ListActionsStream;
+    type DoExchangeStream = <FlightSqlCatalogService<FfiCatalogBackend> as FlightService>::DoExchangeStream;
+
+    async fn handshake(
+        &self,
+        request: Request<Streaming<HandshakeRequest>>,
+    ) -> Result<Response<Self::HandshakeStream>, Status> {
+        <FlightSqlCatalogService<FfiCatalogBackend> as FlightService>::handshake(&self.sql, request).await
+    }
+
+    async fn list_flights(
+        &self,
+        request: Request<arrow_flight::Criteria>,
+    ) -> Result<Response<Self::ListFlightsStream>, Status> {
+        <FlightSqlCatalogService<FfiCatalogBackend> as FlightService>::list_flights(&self.sql, request).await
+    }
+
+    async fn get_flight_info(
+        &self,
+        request: Request<FlightDescriptor>,
+    ) -> Result<Response<FlightInfo>, Status> {
+        <FlightSqlCatalogService<FfiCatalogBackend> as FlightService>::get_flight_info(&self.sql, request).await
+    }
+
+    async fn poll_flight_info(
+        &self,
+        request: Request<FlightDescriptor>,
+    ) -> Result<Response<arrow_flight::PollInfo>, Status> {
+        <FlightSqlCatalogService<FfiCatalogBackend> as FlightService>::poll_flight_info(&self.sql, request).await
+    }
+
+    async fn get_schema(
+        &self,
+        request: Request<FlightDescriptor>,
+    ) -> Result<Response<arrow_flight::SchemaResult>, Status> {
+        <FlightSqlCatalogService<FfiCatalogBackend> as FlightService>::get_schema(&self.sql, request).await
+    }
+
+    async fn do_get(
+        &self,
+        request: Request<Ticket>,
+    ) -> Result<Response<Self::DoGetStream>, Status> {
+        let raw = &request.get_ref().ticket;
+        if raw.starts_with(crate::stream::TICKET_PREFIX.as_bytes()) || raw.starts_with(b"{") {
+            let caller = self
+                .sql
+                .auth(request.metadata(), "/arrow.flight.protocol.FlightService/DoGet")
+                .await?;
+            return self.stream.do_get(caller, request.into_inner()).await;
+        }
+        let resp = <FlightSqlCatalogService<FfiCatalogBackend> as FlightService>::do_get(&self.sql, request).await?;
+        let (md, body, ext) = resp.into_parts();
+        Ok(Response::from_parts(md, Box::pin(body), ext))
+    }
+
+    async fn do_put(
+        &self,
+        request: Request<Streaming<arrow_flight::FlightData>>,
+    ) -> Result<Response<Self::DoPutStream>, Status> {
+        use futures::StreamExt;
+        let (md, ext, mut incoming) = request.into_parts();
+        let Some(first_res) = incoming.next().await else {
+            return Err(Status::invalid_argument("Empty DoPut stream"));
+        };
+        let first_msg = first_res?;
+        let cmd_bytes = first_msg
+            .flight_descriptor
+            .as_ref()
+            .map(|d| d.cmd.as_ref())
+            .unwrap_or(&[]);
+
+        if cmd_bytes.starts_with(b"{") {
+            let caller = self
+                .sql
+                .auth(&md, "/arrow.flight.protocol.FlightService/DoPut")
+                .await?;
+            return self.stream.do_put(caller, first_msg, incoming).await;
+        }
+
+        // Standard Flight SQL DoPut (CommandStatementUpdate)
+        let any = arrow_flight::sql::Any::decode(cmd_bytes)
+            .map_err(|e| Status::invalid_argument(format!("Invalid Flight SQL DoPut Any: {e}")))?;
+        let cmd = arrow_flight::sql::Command::try_from(any)
+            .map_err(|e| Status::invalid_argument(format!("Invalid Flight SQL DoPut command: {e}")))?;
+        match cmd {
+            arrow_flight::sql::Command::CommandStatementUpdate(upd) => {
+                let record_count = self.sql.execute_statement_update_meta(upd, &md).await?;
+                let res = arrow_flight::sql::DoPutUpdateResult { record_count };
+                let out = futures::stream::iter(vec![Ok(arrow_flight::PutResult {
+                    app_metadata: res.as_any().encode_to_vec().into(),
+                })]);
+                let _ = ext;
+                Ok(Response::new(Box::pin(out)))
+            }
+            other => Err(Status::unimplemented(format!(
+                "Unsupported Flight SQL DoPut command: {other:?}"
+            ))),
+        }
+    }
+
+    async fn do_action(
+        &self,
+        request: Request<Action>,
+    ) -> Result<Response<Self::DoActionStream>, Status> {
+        if crate::stream::is_streaming_action(&request.get_ref().r#type) {
+            let caller = self
+                .sql
+                .auth(request.metadata(), "/arrow.flight.protocol.FlightService/DoAction")
+                .await?;
+            return self.stream.do_action(caller, request.into_inner()).await;
+        }
+        let resp = <FlightSqlCatalogService<FfiCatalogBackend> as FlightService>::do_action(&self.sql, request).await?;
+        let (md, body, ext) = resp.into_parts();
+        Ok(Response::from_parts(md, Box::pin(body), ext))
+    }
+
+    async fn list_actions(
+        &self,
+        request: Request<arrow_flight::Empty>,
+    ) -> Result<Response<Self::ListActionsStream>, Status> {
+        <FlightSqlCatalogService<FfiCatalogBackend> as FlightService>::list_actions(&self.sql, request).await
+    }
+
+    async fn do_exchange(
+        &self,
+        request: Request<Streaming<arrow_flight::FlightData>>,
+    ) -> Result<Response<Self::DoExchangeStream>, Status> {
+        <FlightSqlCatalogService<FfiCatalogBackend> as FlightService>::do_exchange(&self.sql, request).await
+    }
+}
+
 // ============================================================================
 // Server Lifecycle Handle (FFI-owned)
 // ============================================================================
@@ -2744,6 +2989,8 @@ impl RgwIcebergFlightServer {
         tls_key_path: Option<&str>,
         txn_idle_timeout_secs: u64,
         callbacks: RgwIcebergCatalogCallbacks,
+        io_threads: u32,
+        stream_cfg: crate::stream::StreamRuntimeConfig,
     ) -> Result<Self, String> {
         let addr: SocketAddr = bind_addr
             .parse()
@@ -2763,13 +3010,18 @@ impl RgwIcebergFlightServer {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .worker_threads(4)
+            .max_blocking_threads(io_threads.max(1) as usize)
             .thread_name("rgw-iceberg-flight")
             .build()
             .map_err(|e| format!("Failed to create Tokio runtime: {e}"))?;
 
         let backend = Arc::new(FfiCatalogBackend { cbs: callbacks });
-        let service = FlightSqlCatalogService::new(backend);
-        let txns_ref = service.txns.clone();
+        let sql_service = FlightSqlCatalogService::new(backend.clone());
+        let txns_ref = sql_service.txns.clone();
+        let unified = UnifiedFlightService {
+            sql: sql_service,
+            stream: crate::stream::StreamFlightHandler::new(backend, stream_cfg),
+        };
         let idle_timeout = Duration::from_secs(txn_idle_timeout_secs.max(10));
 
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
@@ -2812,7 +3064,7 @@ impl RgwIcebergFlightServer {
                     };
 
                     let _ = builder
-                        .add_service(FlightServiceServer::new(service))
+                        .add_service(FlightServiceServer::new(unified))
                         .serve_with_incoming_shutdown(incoming, async move {
                             let _ = shutdown_rx.await;
                         })

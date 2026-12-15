@@ -261,6 +261,7 @@ dependencies = [
  "arrow-select",
  "flatbuffers",
  "lz4_flex",
+ "zstd",
 ]
 
 [[package]]
@@ -3262,16 +3263,25 @@ version = "0.1.0"
 dependencies = [
  "arrow",
  "arrow-array",
+ "arrow-buffer",
+ "arrow-cast",
  "arrow-flight",
+ "arrow-ipc",
+ "arrow-ord",
  "arrow-schema",
+ "arrow-select",
  "async-trait",
+ "base64 0.22.1",
  "blake3",
  "bytes",
  "chrono",
  "datafusion",
  "futures",
+ "hex",
  "iceberg",
+ "parquet",
  "prost",
+ "ring",
  "serde",
  "serde_json",
  "tokio",

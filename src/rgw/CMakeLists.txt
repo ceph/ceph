@@ -190,6 +190,8 @@ if(WITH_RADOSGW_ICEBERG AND WITH_RADOSGW_RADOS)
     iceberg/rgw_iceberg_auth.cc
     iceberg/rgw_iceberg_gc.cc
     iceberg/rgw_iceberg_catalog.cc
+    iceberg/rgw_stream_manager.cc
+    iceberg/rgw_stream_flusher.cc
     iceberg/rgw_s3tables_rest.cc
     iceberg/rgw_iceberg_rest.cc
     iceberg/rgw_iceberg_flight.cc)

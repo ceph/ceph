@@ -13,18 +13,24 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 # Core Apache Iceberg spec, metadata builder, requirements, updates, and Arrow schema conversion
-iceberg = { version = "0.8.0", default-features = false }
+iceberg = { version = "0.8.0", default-features = false, features = ["storage-memory"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 uuid = { version = "1", features = ["v4", "serde"] }
 # Pin pure-Rust blake3 so symbols never collide with Ceph's bundled libblake3.a
 blake3 = { version = "1", features = ["pure"] }
 
-# Phase B: SQL-first ADBC / Arrow Flight SQL server (aligned on arrow 57 with iceberg 0.8)
+# Phase B + Streaming Tier: Flight SQL + Flight streaming + Parquet/Arrow IPC/DataFusion
 arrow = { version = "57.1", default-features = false, features = ["ipc", "ffi"] }
 arrow-array = "57.1"
+arrow-buffer = "57.1"
+arrow-cast = "57.1"
+arrow-ipc = { version = "57.1", features = ["lz4", "zstd"] }
+arrow-ord = "57.1"
 arrow-schema = "57.1"
+arrow-select = "57.1"
 arrow-flight = { version = "57.3", features = ["flight-sql", "tls-ring"] }
+parquet = { version = "57.3", default-features = false, features = ["arrow", "snap", "zstd", "flate2-zlib-rs", "lz4"] }
 datafusion = { version = "52.0", default-features = false, features = ["sql", "datetime_expressions", "string_expressions", "unicode_expressions", "regex_expressions"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net"] }
 tokio-stream = { version = "0.1", features = ["net"] }
@@ -34,6 +40,9 @@ futures = "0.3"
 async-trait = "0.1"
 bytes = "1"
 chrono = "0.4"
+base64 = "0.22"
+hex = "0.4"
+ring = "0.17"
 
 [profile.release]
 opt-level = 2
