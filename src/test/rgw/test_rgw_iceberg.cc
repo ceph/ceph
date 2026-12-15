@@ -97,6 +97,24 @@ TEST(IcebergTypes, RecordEncodeDecodeRoundTrip) {
     EXPECT_EQ(out.owner, in.owner);
   }
   {
+    NamespaceRecord ns;
+    ns.levels = {"sales", "2026"};
+    ns.namespace_id = "ns-uuid-1234";
+    ns.table_bucket_uuid = "tb-uuid-5678";
+    ns.owner_account_id = "RGW12345678901234567";
+    ns.properties["env"] = "prod";
+    ns.created_at_ms = 1797000000000ULL;
+    ns.updated_at_ms = 1797000001000ULL;
+
+    std::string raw = serialize_record(ns);
+    NamespaceRecord out;
+    ASSERT_TRUE(deserialize_record(raw, out));
+    EXPECT_EQ(out.levels, ns.levels);
+    EXPECT_EQ(out.namespace_id, ns.namespace_id);
+    EXPECT_EQ(out.table_bucket_uuid, ns.table_bucket_uuid);
+    EXPECT_EQ(out.properties["env"], "prod");
+  }
+  {
     EntityRecord ent;
     ent.kind = EntityKind::VIEW; // Verify forward-compatible kind serialization
     ent.table_uuid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
@@ -106,6 +124,8 @@ TEST(IcebergTypes, RecordEncodeDecodeRoundTrip) {
     ent.version_token = "deadbeef";
     ent.format_version = 2;
     ent.commit_seq = 42;
+    ent.namespace_id = "ns-uuid-1234";
+    ent.table_bucket_uuid = "tb-uuid-5678";
 
     std::string raw = serialize_record(ent);
     EntityRecord out;
@@ -114,6 +134,8 @@ TEST(IcebergTypes, RecordEncodeDecodeRoundTrip) {
     EXPECT_EQ(out.table_uuid, ent.table_uuid);
     EXPECT_EQ(out.version_token, ent.version_token);
     EXPECT_EQ(out.commit_seq, 42U);
+    EXPECT_EQ(out.namespace_id, ent.namespace_id);
+    EXPECT_EQ(out.table_bucket_uuid, ent.table_bucket_uuid);
   }
   {
     GcState gs{987654321ULL, 1797000000000ULL, 1234ULL, 56ULL};

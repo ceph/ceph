@@ -918,6 +918,7 @@ CatalogError CatalogService::create_namespace(
     rec.owner_account_id = tb.account_id;
     rec.created_at_ms = now_epoch_ms();
     rec.updated_at_ms = rec.created_at_ms;
+    rec.table_bucket_uuid = tb.table_bucket_uuid;
 
     rados::percolator::TxnStats stats;
     int r = percolator_->run(
@@ -1010,6 +1011,9 @@ CatalogError CatalogService::get_namespace(
     }
     if (!deserialize_record(val.to_str(), out_rec)) {
       return CatalogError::internal("Corrupt namespace record");
+    }
+    if (out_rec.table_bucket_uuid.empty()) {
+      out_rec.table_bucket_uuid = tb.table_bucket_uuid;
     }
     return CatalogError::success();
   });
@@ -1118,6 +1122,9 @@ CatalogError CatalogService::list_namespaces(
         if (!deserialize_record(v.to_str(), rec)) continue;
         // Iceberg REST lists direct children (depth == parent + 1); S3 Tables is 1-level.
         if (rec.levels.size() != want_depth) continue;
+        if (rec.table_bucket_uuid.empty()) {
+          rec.table_bucket_uuid = tb.table_bucket_uuid;
+        }
         out_namespaces.push_back(std::move(rec));
         last_emitted_key = k;
         if (out_namespaces.size() >= limit) {
@@ -1492,6 +1499,11 @@ CatalogError CatalogService::create_table_iceberg(
             ns_missing = true;
             return -ENOENT;
           }
+          NamespaceRecord ns_rec;
+          if (deserialize_record(nval.to_str(), ns_rec)) {
+            ent.namespace_id = ns_rec.namespace_id;
+          }
+          ent.table_bucket_uuid = tb.table_bucket_uuid;
           // Lock namespace key to prevent racing DeleteNamespace write skew.
           int lr = txn.lock_key(pool_spec_, oid, nkey);
           if (lr < 0) return lr;
@@ -1686,6 +1698,11 @@ CatalogError CatalogService::create_table_s3tables(
             ns_missing = true;
             return -ENOENT;
           }
+          NamespaceRecord ns_rec;
+          if (deserialize_record(nval.to_str(), ns_rec)) {
+            ent.namespace_id = ns_rec.namespace_id;
+          }
+          ent.table_bucket_uuid = tb.table_bucket_uuid;
           int lr = txn.lock_key(pool_spec_, oid, nkey);
           if (lr < 0) return lr;
           int pr = txn.put_str(pool_spec_, oid, ekey, serialize_record(ent),
@@ -2305,6 +2322,13 @@ CatalogError CatalogService::commit_table(
         new_ent.created_at_ms = now_epoch_ms();
         new_ent.updated_at_ms = new_ent.created_at_ms;
         new_ent.commit_seq = 1;
+        {
+          NamespaceRecord ns_rec;
+          if (deserialize_record(nval.to_str(), ns_rec)) {
+            new_ent.namespace_id = ns_rec.namespace_id;
+          }
+          new_ent.table_bucket_uuid = tb.table_bucket_uuid;
+        }
 
         EntityUuidIndex uidx;
         uidx.kind = EntityKind::TABLE;
@@ -2598,6 +2622,13 @@ CatalogError CatalogService::commit_transaction(
           new_ent.created_at_ms = now_epoch_ms();
           new_ent.updated_at_ms = new_ent.created_at_ms;
           new_ent.commit_seq = 1;
+          {
+            NamespaceRecord ns_rec;
+            if (deserialize_record(nval.to_str(), ns_rec)) {
+              new_ent.namespace_id = ns_rec.namespace_id;
+            }
+            new_ent.table_bucket_uuid = tb.table_bucket_uuid;
+          }
 
           EntityUuidIndex uidx;
           uidx.kind = EntityKind::TABLE;
@@ -2729,6 +2760,11 @@ CatalogError CatalogService::update_table_metadata_location(
     const std::string ekey = entity_key(ns_levels, table_name);
 
     // Pre-read & validate new metadata file from managed backing bucket.
+    if (!new_metadata_location.ends_with(".metadata.json") &&
+        !new_metadata_location.ends_with(".metadata.json.gz")) {
+      return CatalogError::bad_request(
+          "metadataLocation must end with '.metadata.json' or '.metadata.json.gz'");
+    }
     std::string new_bucket, new_key;
     if (!parse_s3_uri(new_metadata_location, new_bucket, new_key) ||
         new_bucket != tb.backing_bucket_name) {
@@ -2944,6 +2980,15 @@ CatalogError CatalogService::rename_table(
 
           ent.version_token = generate_version_token();
           ent.updated_at_ms = now_epoch_ms();
+          {
+            NamespaceRecord dst_ns_rec;
+            if (deserialize_record(nval.to_str(), dst_ns_rec)) {
+              ent.namespace_id = dst_ns_rec.namespace_id;
+            }
+            if (ent.table_bucket_uuid.empty()) {
+              ent.table_bucket_uuid = tb.table_bucket_uuid;
+            }
+          }
           moved_uuid = ent.table_uuid;
 
           EntityUuidIndex uidx;

@@ -86,15 +86,25 @@ struct RestCommitTableRequest {
     updates: Vec<TableUpdate>,
 }
 
-/// AWS S3 Tables `CreateTable` `metadata` payload shape.
+/// AWS S3 Tables `CreateTable` `metadata` payload shape (matches AWS Smithy `TableMetadata`).
 #[derive(Debug, Deserialize)]
 struct S3TablesCreateMetadata {
     iceberg: Option<S3TablesIcebergMetadata>,
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct S3TablesIcebergMetadata {
-    schema: S3TablesSchema,
+    #[serde(default)]
+    schema: Option<S3TablesSchema>,
+    #[serde(default)]
+    schema_v2: Option<serde_json::Value>,
+    #[serde(default)]
+    partition_spec: Option<serde_json::Value>,
+    #[serde(default)]
+    write_order: Option<serde_json::Value>,
+    #[serde(default)]
+    properties: HashMap<String, String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -104,6 +114,8 @@ struct S3TablesSchema {
 
 #[derive(Debug, Deserialize)]
 struct S3TablesSchemaField {
+    #[serde(default)]
+    id: Option<i32>,
     name: String,
     #[serde(rename = "type")]
     field_type: serde_json::Value,
@@ -261,39 +273,97 @@ pub fn create_s3tables_metadata(
     let uuid = Uuid::parse_str(table_uuid_str)
         .map_err(|e| MetaError::bad_request(format!("Invalid table UUID '{table_uuid_str}': {e}")))?;
 
-    let mut fields = Vec::new();
+    let mut schema_opt: Option<Schema> = None;
+    let mut part_spec_opt: Option<UnboundPartitionSpec> = None;
+    let mut sort_order_opt: Option<SortOrder> = None;
+    let mut props: HashMap<String, String> = HashMap::new();
+
     if let Some(raw) = s3tables_metadata_json {
         if !raw.trim().is_empty() {
             let parsed: S3TablesCreateMetadata = serde_json::from_str(raw).map_err(|e| {
                 MetaError::bad_request(format!("Invalid S3 Tables metadata JSON: {e}"))
             })?;
             if let Some(ice) = parsed.iceberg {
-                for (idx, f) in ice.schema.fields.into_iter().enumerate() {
-                    let ty = parse_s3tables_type(&f.field_type)?;
-                    let nf = if f.required {
-                        NestedField::required((idx + 1) as i32, f.name, ty)
-                    } else {
-                        NestedField::optional((idx + 1) as i32, f.name, ty)
-                    };
-                    fields.push(nf.into());
+                if ice.schema.is_some() && ice.schema_v2.is_some() {
+                    return Err(MetaError::bad_request(
+                        "Specify either metadata.iceberg.schema or metadata.iceberg.schemaV2, not both",
+                    ));
                 }
+                if let Some(s1) = ice.schema {
+                    let mut fields = Vec::with_capacity(s1.fields.len());
+                    let mut next_id: i32 = 1;
+                    for f in s1.fields {
+                        let fid = f.id.unwrap_or(next_id);
+                        if fid >= next_id {
+                            next_id = fid + 1;
+                        }
+                        let ty = parse_s3tables_type(&f.field_type)?;
+                        let nf = if f.required {
+                            NestedField::required(fid, f.name, ty)
+                        } else {
+                            NestedField::optional(fid, f.name, ty)
+                        };
+                        fields.push(nf.into());
+                    }
+                    schema_opt = Some(
+                        Schema::builder()
+                            .with_schema_id(0)
+                            .with_fields(fields)
+                            .build()
+                            .map_err(|e| MetaError::bad_request(format!("Invalid Iceberg schema: {e}")))?,
+                    );
+                } else if let Some(mut s2) = ice.schema_v2 {
+                    if let Some(obj) = s2.as_object_mut() {
+                        obj.entry("schema-id".to_string())
+                            .or_insert_with(|| serde_json::json!(0));
+                    }
+                    let parsed_s2: Schema = serde_json::from_value(s2).map_err(|e| {
+                        MetaError::bad_request(format!("Invalid metadata.iceberg.schemaV2: {e}"))
+                    })?;
+                    schema_opt = Some(parsed_s2);
+                }
+
+                if let Some(mut ps) = ice.partition_spec {
+                    if let Some(obj) = ps.as_object_mut() {
+                        obj.entry("spec-id".to_string())
+                            .or_insert_with(|| serde_json::json!(0));
+                    }
+                    let parsed_ps: UnboundPartitionSpec = serde_json::from_value(ps).map_err(|e| {
+                        MetaError::bad_request(format!("Invalid metadata.iceberg.partitionSpec: {e}"))
+                    })?;
+                    part_spec_opt = Some(parsed_ps);
+                }
+
+                if let Some(wo) = ice.write_order {
+                    let parsed_wo: SortOrder = serde_json::from_value(wo).map_err(|e| {
+                        MetaError::bad_request(format!("Invalid metadata.iceberg.writeOrder: {e}"))
+                    })?;
+                    sort_order_opt = Some(parsed_wo);
+                }
+
+                props = ice.properties;
             }
         }
     }
 
-    let schema = Schema::builder()
-        .with_schema_id(0)
-        .with_fields(fields)
-        .build()
-        .map_err(|e| MetaError::bad_request(format!("Invalid Iceberg schema: {e}")))?;
+    let schema = match schema_opt {
+        Some(s) => s,
+        None => Schema::builder()
+            .with_schema_id(0)
+            .with_fields(Vec::new())
+            .build()
+            .map_err(|e| MetaError::bad_request(format!("Invalid Iceberg schema: {e}")))?,
+    };
+    let part_spec = part_spec_opt.unwrap_or_else(|| UnboundPartitionSpec::builder().build());
+    let sort_order = sort_order_opt.unwrap_or_else(SortOrder::unsorted_order);
 
     let builder = TableMetadataBuilder::new(
         schema,
-        UnboundPartitionSpec::builder().build(),
-        SortOrder::unsorted_order(),
+        part_spec,
+        sort_order,
         normalize_loc(managed_location),
         FormatVersion::V2,
-        HashMap::new(),
+        props,
     )
     .map_err(|e| MetaError::bad_request(format!("Failed to initialize TableMetadata: {e}")))?
     .assign_uuid(uuid);
@@ -750,5 +820,53 @@ mod tests {
         assert_eq!(summary.table_uuid, uuid);
         assert_eq!(summary.format_version, 2);
         assert_eq!(summary.location, loc);
+
+        // Omitted metadata (valid in Smithy CreateTable) produces a valid empty-schema Iceberg v2 table
+        let empty_out = create_s3tables_metadata(None, &loc, &uuid).unwrap();
+        assert_eq!(empty_out.table_uuid, uuid);
+
+        // Smithy schemaV2 (nested struct/list) + partitionSpec + writeOrder + properties
+        let s3t_v2 = r#"{
+            "iceberg": {
+                "schemaV2": {
+                    "type": "struct",
+                    "schema-id": 0,
+                    "identifier-field-ids": [1],
+                    "fields": [
+                        {"id": 1, "name": "id", "type": "long", "required": true, "doc": "PK"},
+                        {"id": 2, "name": "dt", "type": "date", "required": true},
+                        {
+                            "id": 3,
+                            "name": "tags",
+                            "type": {"type": "list", "element-id": 4, "element": "string", "element-required": false},
+                            "required": false
+                        }
+                    ]
+                },
+                "partitionSpec": {
+                    "spec-id": 0,
+                    "fields": [
+                        {"source-id": 2, "transform": "month", "name": "dt_month"}
+                    ]
+                },
+                "writeOrder": {
+                    "order-id": 1,
+                    "fields": [
+                        {"source-id": 1, "transform": "identity", "direction": "asc", "null-order": "nulls-last"}
+                    ]
+                },
+                "properties": {"write.format.default": "parquet"}
+            }
+        }"#;
+        let out_v2 = create_s3tables_metadata(Some(s3t_v2), &loc, &uuid).unwrap();
+        let meta_val: serde_json::Value = serde_json::from_str(&out_v2.metadata_json).unwrap();
+        assert_eq!(meta_val["properties"]["write.format.default"], "parquet");
+        assert_eq!(meta_val["partition-specs"][0]["fields"][0]["name"], "dt_month");
+        assert_eq!(meta_val["sort-orders"][0]["fields"][0]["direction"], "asc");
+
+        // Specifying both schema and schemaV2 must return 400 BadRequestException
+        let both = r#"{"iceberg": {"schema": {"fields": []}, "schemaV2": {"type": "struct", "fields": []}}}"#;
+        let err = create_s3tables_metadata(Some(both), &loc, &uuid).unwrap_err();
+        assert_eq!(err.code, 400);
     }
 }

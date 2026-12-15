@@ -44,7 +44,7 @@ struct CatalogError {
     return CatalogError{400, "BadRequestException", "BadRequestException", std::move(msg)};
   }
   static CatalogError forbidden(std::string msg) {
-    return CatalogError{403, "ForbiddenException", "AccessDeniedException", std::move(msg)};
+    return CatalogError{403, "ForbiddenException", "ForbiddenException", std::move(msg)};
   }
   static CatalogError not_found(std::string iceberg_type, std::string msg) {
     return CatalogError{404, std::move(iceberg_type), "NotFoundException", std::move(msg)};
@@ -59,10 +59,10 @@ struct CatalogError {
     return CatalogError{500, "InternalServerError", "InternalServerErrorException", std::move(msg)};
   }
   static CatalogError slow_down(std::string msg) {
-    return CatalogError{503, "ServiceUnavailableException", "TooManyRequestsException", std::move(msg)};
+    return CatalogError{429, "ServiceUnavailableException", "TooManyRequestsException", std::move(msg)};
   }
   static CatalogError unavailable(std::string msg) {
-    return CatalogError{503, "ServiceUnavailableException", "InternalServerErrorException", std::move(msg)};
+    return CatalogError{503, "ServiceUnavailableException", "ServiceUnavailableException", std::move(msg)};
   }
 };
 

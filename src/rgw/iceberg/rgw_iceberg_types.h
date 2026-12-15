@@ -91,26 +91,31 @@ struct NamespaceRecord {
   std::string owner_account_id;
   uint64_t created_at_ms = 0;
   uint64_t updated_at_ms = 0;
+  std::string table_bucket_uuid;
 
   void encode(ceph::buffer::list& bl) const {
-    ENCODE_START(1, 1, bl);
+    ENCODE_START(2, 1, bl);
     encode(levels, bl);
     encode(namespace_id, bl);
     encode(properties, bl);
     encode(owner_account_id, bl);
     encode(created_at_ms, bl);
     encode(updated_at_ms, bl);
+    encode(table_bucket_uuid, bl);
     ENCODE_FINISH(bl);
   }
 
   void decode(ceph::buffer::list::const_iterator& bl) {
-    DECODE_START(1, bl);
+    DECODE_START(2, bl);
     decode(levels, bl);
     decode(namespace_id, bl);
     decode(properties, bl);
     decode(owner_account_id, bl);
     decode(created_at_ms, bl);
     decode(updated_at_ms, bl);
+    if (struct_v >= 2) {
+      decode(table_bucket_uuid, bl);
+    }
     DECODE_FINISH(bl);
   }
 };
@@ -130,9 +135,11 @@ struct EntityRecord {
   uint64_t created_at_ms = 0;
   uint64_t updated_at_ms = 0;
   uint64_t commit_seq = 0;
+  std::string namespace_id;
+  std::string table_bucket_uuid;
 
   void encode(ceph::buffer::list& bl) const {
-    ENCODE_START(1, 1, bl);
+    ENCODE_START(2, 1, bl);
     uint8_t k = static_cast<uint8_t>(kind);
     encode(k, bl);
     encode(table_uuid, bl);
@@ -147,11 +154,13 @@ struct EntityRecord {
     encode(created_at_ms, bl);
     encode(updated_at_ms, bl);
     encode(commit_seq, bl);
+    encode(namespace_id, bl);
+    encode(table_bucket_uuid, bl);
     ENCODE_FINISH(bl);
   }
 
   void decode(ceph::buffer::list::const_iterator& bl) {
-    DECODE_START(1, bl);
+    DECODE_START(2, bl);
     uint8_t k = 1;
     decode(k, bl);
     kind = static_cast<EntityKind>(k);
@@ -167,6 +176,10 @@ struct EntityRecord {
     decode(created_at_ms, bl);
     decode(updated_at_ms, bl);
     decode(commit_seq, bl);
+    if (struct_v >= 2) {
+      decode(namespace_id, bl);
+      decode(table_bucket_uuid, bl);
+    }
     DECODE_FINISH(bl);
   }
 };

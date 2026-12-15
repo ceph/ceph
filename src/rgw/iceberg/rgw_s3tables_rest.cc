@@ -149,6 +149,9 @@ bool is_s3tables_control_plane_request(const req_state* s, std::string_view uri)
   if (service != "s3tables") {
     return false;
   }
+  if (auto q = uri.find('?'); q != std::string_view::npos) {
+    uri = uri.substr(0, q);
+  }
   // Do not intercept Iceberg REST routes signed with s3tables
   std::string prefix = s->cct->_conf.get_val<std::string>("rgw_iceberg_prefix");
   while (!prefix.empty() && prefix.front() == '/') prefix.erase(prefix.begin());
@@ -160,7 +163,7 @@ bool is_s3tables_control_plane_request(const req_state* s, std::string_view uri)
   return uri == "/buckets" || uri.starts_with("/buckets/") ||
          uri.starts_with("/namespaces/") ||
          uri.starts_with("/tables/") ||
-         uri == "/get-table" || uri.starts_with("/get-table?");
+         uri == "/get-table";
 }
 
 namespace {
@@ -376,7 +379,8 @@ public:
         if (result_.ok()) {
           audit_.table_bucket = rec.name;
           resp_body_ = fmt::format(
-              "{{\"arn\":{},\"name\":{},\"ownerAccountId\":{},\"createdAt\":{},\"tableBucketId\":{}}}",
+              "{{\"arn\":{},\"name\":{},\"ownerAccountId\":{},\"createdAt\":{},"
+              "\"tableBucketId\":{},\"type\":\"customer\"}}",
               json_quote(rec.arn), json_quote(rec.name), json_quote(rec.account_id),
               json_quote(format_iso8601_ms(rec.created_at_ms)),
               json_quote(rec.table_bucket_uuid));
@@ -387,6 +391,12 @@ public:
       case S3TablesRoute::LIST_TABLE_BUCKETS: {
         std::string prefix = s->info.args.get("prefix");
         std::string cont = s->info.args.get("continuationToken");
+        std::string type_filter = s->info.args.get("type");
+        if (!type_filter.empty() && type_filter != "customer" && type_filter != "aws") {
+          result_ = CatalogError::bad_request(
+              "Invalid 'type' parameter; expected 'customer' or 'aws'");
+          return;
+        }
         uint32_t max_b = 100;
         if (std::string mb = s->info.args.get("maxBuckets"); !mb.empty()) {
           unsigned long v = 0;
@@ -401,12 +411,17 @@ public:
         std::string next_tok;
         result_ = svc->list_table_buckets(this, caller, prefix, cont, max_b, y, buckets, next_tok);
         if (result_.ok()) {
+          if (type_filter == "aws") {
+            buckets.clear();
+            next_tok.clear();
+          }
           std::string out = "{\"tableBuckets\":[";
           for (size_t i = 0; i < buckets.size(); ++i) {
             if (i > 0) out.push_back(',');
             const auto& b = buckets[i];
             out.append(fmt::format(
-                "{{\"arn\":{},\"name\":{},\"ownerAccountId\":{},\"createdAt\":{},\"tableBucketId\":{}}}",
+                "{{\"arn\":{},\"name\":{},\"ownerAccountId\":{},\"createdAt\":{},"
+                "\"tableBucketId\":{},\"type\":\"customer\"}}",
                 json_quote(b.arn), json_quote(b.name), json_quote(b.account_id),
                 json_quote(format_iso8601_ms(b.created_at_ms)),
                 json_quote(b.table_bucket_uuid)));
@@ -487,10 +502,11 @@ public:
           }
           ns_arr.push_back(']');
           resp_body_ = fmt::format(
-              "{{\"namespace\":{},\"createdAt\":{},\"createdBy\":{},\"ownerAccountId\":{},\"namespaceId\":{}}}",
+              "{{\"namespace\":{},\"createdAt\":{},\"createdBy\":{},\"ownerAccountId\":{},"
+              "\"namespaceId\":{},\"tableBucketId\":{}}}",
               ns_arr, json_quote(format_iso8601_ms(rec.created_at_ms)),
               json_quote(rec.owner_account_id), json_quote(rec.owner_account_id),
-              json_quote(rec.namespace_id));
+              json_quote(rec.namespace_id), json_quote(rec.table_bucket_uuid));
         }
         return;
       }
@@ -523,10 +539,11 @@ public:
             }
             ns_arr.push_back(']');
             out.append(fmt::format(
-                "{{\"namespace\":{},\"createdAt\":{},\"createdBy\":{},\"ownerAccountId\":{},\"namespaceId\":{}}}",
+                "{{\"namespace\":{},\"createdAt\":{},\"createdBy\":{},\"ownerAccountId\":{},"
+                "\"namespaceId\":{},\"tableBucketId\":{}}}",
                 ns_arr, json_quote(format_iso8601_ms(nss[i].created_at_ms)),
                 json_quote(nss[i].owner_account_id), json_quote(nss[i].owner_account_id),
-                json_quote(nss[i].namespace_id)));
+                json_quote(nss[i].namespace_id), json_quote(nss[i].table_bucket_uuid)));
           }
           out.push_back(']');
           if (!next_tok.empty()) {
@@ -547,12 +564,14 @@ public:
       case S3TablesRoute::CREATE_TABLE: {
         JSONParser jp;
         std::string name;
-        std::string format = "ICEBERG";
-        if (!parse_json_body(req_body_, jp) || !JSONDecoder::decode_json("name", name, &jp)) {
-          result_ = CatalogError::bad_request("Missing required field 'name'");
+        std::string format;
+        if (!parse_json_body(req_body_, jp) ||
+            !JSONDecoder::decode_json("name", name, &jp) ||
+            !JSONDecoder::decode_json("format", format, &jp) ||
+            format.empty()) {
+          result_ = CatalogError::bad_request("Missing required field 'name' or 'format'");
           return;
         }
-        (void)JSONDecoder::decode_json("format", format, &jp);
         std::string raw_meta = extract_raw_json_field(req_body_, "metadata");
 
         EntityRecord rec;
@@ -575,7 +594,22 @@ public:
         std::string tname = route_.table_name;
         if (route_.route == S3TablesRoute::GET_TABLE_QUERY) {
           std::string table_arn = s->info.args.get("tableArn");
-          if (!table_arn.empty()) {
+          std::string tb_arn = s->info.args.get("tableBucketARN");
+          std::string ns_q = s->info.args.get("namespace");
+          std::string name_q = s->info.args.get("name");
+          const bool has_arn = !table_arn.empty();
+          const bool has_tuple = !tb_arn.empty() || !ns_q.empty() || !name_q.empty();
+          if (has_arn && has_tuple) {
+            result_ = CatalogError::bad_request(
+                "Specify either 'tableArn' or ('tableBucketARN', 'namespace', 'name'), not both");
+            return;
+          }
+          if (!has_arn && !has_tuple) {
+            result_ = CatalogError::bad_request(
+                "Missing required query parameter 'tableArn' or ('tableBucketARN', 'namespace', 'name')");
+            return;
+          }
+          if (has_arn) {
             TableSummaryEntry entry;
             result_ = svc->get_table_by_arn(this, caller, table_arn, y, entry, tb, &audit_);
             if (result_.ok()) {
@@ -584,9 +618,12 @@ public:
               ent = std::move(entry.entity);
             }
           } else {
-            std::string tb_arn = s->info.args.get("tableBucketARN");
-            std::string ns_q = s->info.args.get("namespace");
-            tname = s->info.args.get("name");
+            if (tb_arn.empty() || ns_q.empty() || name_q.empty()) {
+              result_ = CatalogError::bad_request(
+                  "All of 'tableBucketARN', 'namespace', and 'name' are required when 'tableArn' is not provided");
+              return;
+            }
+            tname = std::move(name_q);
             ns_lvls = decode_iceberg_namespace_segment(ns_q);
             result_ = svc->get_table_record(this, caller, tb_arn, ns_lvls, tname, y, ent, tb, &audit_);
           }
@@ -601,18 +638,26 @@ public:
             ns_arr.append(json_quote(ns_lvls[i]));
           }
           ns_arr.push_back(']');
-          resp_body_ = fmt::format(
-              "{{\"name\":{},\"type\":\"customer\",\"tableARN\":{},\"namespace\":{},"
-              "\"versionToken\":{},\"metadataLocation\":{},\"warehouseLocation\":{},"
-              "\"createdAt\":{},\"createdBy\":{},\"modifiedAt\":{},\"modifiedBy\":{},"
-              "\"ownerAccountId\":{},\"format\":{},\"tableBucketId\":{}}}",
-              json_quote(tname), json_quote(ent.table_arn), ns_arr,
-              json_quote(ent.version_token), json_quote(ent.metadata_location),
+          std::string out = fmt::format(
+              "{{\"name\":{},\"type\":\"customer\",\"tableARN\":{},\"namespace\":{},",
+              json_quote(tname), json_quote(ent.table_arn), ns_arr);
+          if (!ent.namespace_id.empty()) {
+            out.append(fmt::format("\"namespaceId\":{},", json_quote(ent.namespace_id)));
+          }
+          out.append(fmt::format("\"versionToken\":{},", json_quote(ent.version_token)));
+          if (!ent.metadata_location.empty()) {
+            out.append(fmt::format("\"metadataLocation\":{},", json_quote(ent.metadata_location)));
+          }
+          out.append(fmt::format(
+              "\"warehouseLocation\":{},\"createdAt\":{},\"createdBy\":{},"
+              "\"modifiedAt\":{},\"modifiedBy\":{},\"ownerAccountId\":{},"
+              "\"format\":{},\"tableBucketId\":{}}}",
               json_quote(ent.warehouse_location),
               json_quote(format_iso8601_ms(ent.created_at_ms)), json_quote(tb.account_id),
               json_quote(format_iso8601_ms(ent.updated_at_ms)), json_quote(tb.account_id),
               json_quote(tb.account_id), json_quote(ent.format),
-              json_quote(tb.table_bucket_uuid));
+              json_quote(tb.table_bucket_uuid)));
+          resp_body_ = std::move(out);
         }
         return;
       }
@@ -652,10 +697,17 @@ public:
             const auto& e = tables[i].entity;
             out.append(fmt::format(
                 "{{\"namespace\":{},\"name\":{},\"type\":\"customer\",\"tableARN\":{},"
-                "\"createdAt\":{},\"modifiedAt\":{}}}",
+                "\"createdAt\":{},\"modifiedAt\":{}",
                 ns_arr, json_quote(tables[i].name), json_quote(e.table_arn),
                 json_quote(format_iso8601_ms(e.created_at_ms)),
                 json_quote(format_iso8601_ms(e.updated_at_ms))));
+            if (!e.namespace_id.empty()) {
+              out.append(fmt::format(",\"namespaceId\":{}", json_quote(e.namespace_id)));
+            }
+            if (!e.table_bucket_uuid.empty()) {
+              out.append(fmt::format(",\"tableBucketId\":{}", json_quote(e.table_bucket_uuid)));
+            }
+            out.push_back('}');
           }
           out.push_back(']');
           if (!next_tok.empty()) {
@@ -674,10 +726,12 @@ public:
             this, caller, route_.table_bucket_arn, route_.ns_levels, route_.table_name,
             y, ent, tb, &audit_);
         if (result_.ok()) {
-          resp_body_ = fmt::format(
-              "{{\"versionToken\":{},\"metadataLocation\":{},\"warehouseLocation\":{}}}",
-              json_quote(ent.version_token), json_quote(ent.metadata_location),
-              json_quote(ent.warehouse_location));
+          std::string out = fmt::format("{{\"versionToken\":{},", json_quote(ent.version_token));
+          if (!ent.metadata_location.empty()) {
+            out.append(fmt::format("\"metadataLocation\":{},", json_quote(ent.metadata_location)));
+          }
+          out.append(fmt::format("\"warehouseLocation\":{}}}", json_quote(ent.warehouse_location)));
+          resp_body_ = std::move(out);
         }
         return;
       }
@@ -720,6 +774,11 @@ public:
         (void)JSONDecoder::decode_json("newNamespaceName", new_ns_name, &jp);
         (void)JSONDecoder::decode_json("newName", new_name, &jp);
         (void)JSONDecoder::decode_json("versionToken", ver_tok, &jp);
+        if (new_ns_name.empty() && new_name.empty()) {
+          result_ = CatalogError::bad_request(
+              "RenameTable requires at least one of 'newNamespaceName' or 'newName'");
+          return;
+        }
         std::vector<std::string> dst_ns =
             new_ns_name.empty() ? route_.ns_levels : decode_iceberg_namespace_segment(new_ns_name);
         std::string dst_name = new_name.empty() ? route_.table_name : new_name;
