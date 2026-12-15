@@ -123,6 +123,86 @@ Isolation Semantics & Preconditions
        txn->add_result("pool", "stats", "requests", now);
      }
 
+  ``txn.add_vec(pool, oid, key, deltas)`` is the vector form: the key holds
+  ``n`` int64 elements (``n x 8`` bytes, ``1 <= n <= 32``) and element ``i`` of
+  ``deltas`` is added to element ``i``; a missing or deleted key counts as ``n``
+  zeros. Folding is element-wise; a buffered ``add``, ``add_vec`` or ``put`` of
+  another length on the key returns ``-EBADMSG``, an empty or longer delta
+  ``-EINVAL``. ``commit()`` returns ``-EBADMSG`` when the committed value has
+  another length and ``-ERANGE`` when any element overflows (nothing written).
+  ``txn.add_result_vec(pool, oid, key, values)`` returns the ``n`` elements
+  written; ``add_result`` on a vector key returns ``-EBADMSG``. ``add`` is
+  ``add_vec`` with ``n = 1``. Older OSDs refuse ``n > 1`` at commit with
+  ``-EINVAL``. C: ``rados_percolator_txn_add_vec()`` and
+  ``rados_percolator_txn_add_result_vec()``.
+* **Sequence logs (``append``):**
+  A log on one object is a *sequence key* holding the last number ``n`` (an
+  8-byte counter), entry ``s`` at key ``prefix`` + ``s`` as 16 lowercase hex
+  digits, and an optional *trim key*. ``txn.append(pool, oid, seq_key, prefix,
+  value, trim_key)`` buffers an entry; at commit the OSD numbers the
+  transaction's entries for the log consecutively after the newest ``n``, in
+  call order, and writes them with the sequence key, all or nothing.
+  Appenders never conflict with each other (like ``add``) and the numbers of
+  committed entries are dense: the numbers of a rolled-back append are taken
+  by the next one. After ``commit()``, ``txn.append_result(pool, oid, seq_key,
+  first, count)`` returns the numbers taken. The first append fixes the log's
+  prefix and trim key on the object; an append naming others fails at commit
+  with ``-EINVAL``, and so does the first append of a log that would share
+  keys with another log on the object: equal or nested prefixes, a sequence
+  or trim key under the other log's prefix, or a sequence or trim key equal
+  to the other log's sequence or trim key. A ``put`` of a log's own trim key
+  in the same transaction as an append to it is allowed. Within the transaction ``get`` / ``scan`` of the sequence
+  key or the entries, and ``log_list`` / ``log_trim`` of the log, return
+  ``-EINPROGRESS``; ``put``, ``del``, ``add`` and ``lock_key`` on them return
+  ``-EINVAL``; more than 256 entries per log and transaction ``-E2BIG``.
+
+  A consumer keeps a cursor and reads with ``txn.log_list(pool, oid, seq_key,
+  after, max_items, entries, last, trimmed_through, &more)`` (or
+  ``Client::snapshot_log_list()`` / ``snapshot_log_list_async()``): entries
+  ``max(after, trimmed_through) + 1 .. last`` at the transaction's snapshot,
+  in order, at most ``max_items``. Every number up to ``last`` is either
+  returned or at or below ``trimmed_through``; a reader whose cursor is below
+  the trim point has missed what was trimmed. The read waits for or resolves
+  locks on the sequence and trim keys like ``get``. ``txn.log_trim(pool, oid,
+  seq_key, through)`` moves the trim point (an ordinary ``put`` of the trim
+  key; never backwards, ``-ERANGE`` past ``last``, ``-EINVAL`` if the log has
+  no trim key); MVCC GC then removes the entries at or below it. A plain
+  ``get`` or ``scan`` of entries above the trim point at the transaction's
+  snapshot behaves as for any key; entries at or below it may disappear from
+  a plain ``get`` or ``scan`` at any time once GC has run, even within one
+  transaction, so read entries with ``log_list``.
+
+  **Cost:** appenders of one log serialize on the sequence key's lock. In 1PC
+  (a single-object transaction) the lock is not held across calls; a 2PC or
+  Async Commit append, or a 1PC append that falls back to 2PC, holds it from
+  prewrite to commit, and every other appender waits. Ordinary writes to the
+  sequence key or entry keys from other transactions are not refused and
+  break the log, and so does a write that moves the trim key backwards or
+  past the last number (``log_trim`` refuses both; a plain ``put``, ``del`` or
+  ``add`` of the trim key is not checked). All OSDs must run a ``cls_percolator`` with sequence logs
+  before any client appends. C: ``rados_percolator_txn_append()``,
+  ``rados_percolator_txn_append_result()``,
+  ``rados_percolator_txn_log_list()`` (free with
+  ``rados_percolator_log_list_free()``) and ``rados_percolator_txn_log_trim()``.
+
+  .. code-block:: cpp
+
+     // Producer: append and learn the number.
+     uint64_t first = 0;
+     uint32_t count = 0;
+     cli.run([&](Txn& t) -> int {
+       ceph::bufferlist ev;
+       ev.append("created bucket b1");
+       return t.append(pool, "events", "seq", "ev/", ev, "trim");
+     }, [&](Txn& t) { t.append_result(pool, "events", "seq", first, count); });
+
+     // Consumer: read after the cursor.
+     LogListResult page;
+     if (cli.snapshot_log_list(pool, "events", "seq", cursor, 100, page) == 0) {
+       for (auto& e : page.entries) { /* e.seq, e.value */ cursor = e.seq; }
+       cursor = std::max(cursor, page.trimmed_through);
+     }
+
 * **Atomic Key Preconditions (``AssertMode``):**
   Each ``put()``, ``put_str()``, or ``del()`` accepts an optional
   ``AssertMode`` checked atomically at ``prewrite`` time:
@@ -208,6 +288,25 @@ Atomic Multi-Object Transfer with Automatic SI Retry
      return r;
    }
 
+Results of the attempt that committed (``on_commit``)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+``run()`` creates a new ``Txn`` for every attempt, so values that exist only
+after commit (``add_result()``, ``add_result_vec()``, ``append_result()``) are
+read in a second callable, ``run(body, on_commit, max_retries, opts,
+out_stats)``. ``on_commit(Txn&)`` is called with the attempt that committed,
+once, after its ``commit()`` (or, read-only, its body) returned 0; never for an
+aborted attempt, never when the outcome is ``UNKNOWN``, never when ``run()``
+returns an error. It runs on the calling thread after ``out_stats`` is filled;
+an exception it throws propagates out of ``run()`` (the transaction stays
+committed). The signatures without it are unchanged.
+
+.. code-block:: cpp
+
+   int64_t total = 0;
+   int r = cli.run([&](Txn& t) { return t.add(pool, "stats", "requests", 1); },
+                   [&](Txn& t) { t.add_result(pool, "stats", "requests", total); });
+
 Read-Only Linearizable Snapshots
 --------------------------------
 
@@ -287,6 +386,12 @@ callback-based submission API:
 ``SnapshotGetResult`` carries ``value``, ``found``, ``read_ts`` and
 ``commit_ts``; ``SnapshotScanResult`` carries ``items``, ``more`` and
 ``read_ts``: the out-parameters of the blocking calls. The completion of
+``run_async(body, on_commit, on_complete, max_retries, opts)`` takes an
+``on_commit`` (``TxnOnCommit``, see *Results of the attempt that committed*):
+it runs on the worker thread that ran the committed attempt's body, with no
+library lock held, before ``on_complete(0, stats)``; if it throws,
+``on_complete`` gets ``-EIO`` with outcome ``COMMITTED``.
+
 ``run_async()`` receives what ``run()`` would have returned and stored in
 ``*out_stats``.
 
@@ -403,6 +508,10 @@ Ceph's own Boost.Asio code (RGW) can use the in-tree, not installed, header
    int r = rados::percolator::run(client, y, [&](Txn& txn) -> int {
      return txn.put_str(pool, oid, key, value);
    }, max_retries, opts, &stats);
+
+   // With on_commit (runs where the body runs; its exception propagates):
+   r = rados::percolator::run(client, y, body,
+                              [&](Txn& txn) { txn.add_result(pool, oid, key, v); });
 
    r = rados::percolator::snapshot_get(client, y, pool, oid, key, bl, found);
    r = rados::percolator::snapshot_scan(client, y, pool, oid, prefix, items,
@@ -638,17 +747,32 @@ Error Codes
 * ``-EEXIST`` — ``AssertMode::NOT_EXISTS`` precondition failed.
 * ``-ENOENT`` — ``AssertMode::EXISTS`` precondition failed (or pool missing).
 * ``-EINPROGRESS`` — ``get`` of a key with a pending ``add`` in the same
-  transaction, or ``scan`` over one.
-* ``-EBADMSG`` — ``add``: the key's value (buffered or committed) is not an
-  8-byte counter. From ``commit()`` the transaction is aborted.
+  transaction, or ``scan`` over one; ``get`` / ``scan`` of a log's keys,
+  ``log_list`` or ``log_trim`` of a log after ``append`` to it.
+* ``-EBADMSG`` — ``add`` / ``add_vec``: the key's value (buffered or committed)
+  is not a counter of the delta's length; ``append``: the sequence key is not
+  an 8-byte counter. From ``commit()`` the transaction is aborted.
 * ``-ERANGE`` — ``add``: the counter would overflow int64 (buffered fold or
-  at commit; from ``commit()`` the transaction is aborted).
-* ``-ENOTCONN`` — ``add_result`` before the transaction committed.
+  at commit; from ``commit()`` the transaction is aborted); ``log_trim`` past
+  the last number.
+* ``-ENOTCONN`` — ``add_result`` / ``append_result`` before the transaction
+  committed.
+* ``-E2BIG`` — ``append``: more than 256 entries for one log in one
+  transaction.
+* ``-EIO`` — ``log_list``: an entry the log's numbers say must be there is
+  missing (the log was written to outside ``append``).
 * ``-EROFS`` — mutating call (``put``, ``put_str``, ``del``, ``add``, ``lock_key``) on a
   read-only snapshot transaction.
 * ``-EFBIG`` — value length exceeds the 16 MiB per-key limit.
 * ``-EINVAL`` — invalid parameter (empty key/oid/pool, invalid enum/struct size,
-  unconnected handle, moved-from or already-finalized transaction).
+  unconnected handle, moved-from or already-finalized transaction); from
+  ``commit()``: an ``append`` naming another prefix or trim key than the log's
+  first append, the first ``append`` of a log whose layout conflicts with
+  another log on the object, or appends to two such logs in one transaction
+  (the prefixes are equal or nest; one log's sequence key or trim key is
+  under the other's prefix; or one log's sequence key or trim key equals the
+  other's sequence key or trim key), or a mutation an OSD does not know (an older OSD and a vector
+  ``add`` or an ``append``).
 * ``-ETIMEDOUT`` — lock resolution exceeded ``max_lock_resolve_attempts`` or
   ``librados-tso`` could not reach a leader within ``tso_failover_timeout_ms``.
   From ``resolve_locks()``: transactions at or below the safe point are still

@@ -17,7 +17,10 @@ fun FixedKvCfg(): tKvCfg {
     vsCommitMarker = true,
     vsBlockingLockType = true,
     vsCursorAhead = false,
-    seqMode = 0,
+    // Proposal C as built: the sequence key's lock and its entry locks are one
+    // group, resolved together (mode 1). Mode 0 (sequence lock only) is the
+    // variant plain entry readers catch (tcKvSeqMode0EntryReaders).
+    seqMode = 1,
     seqBaseAtStart = false,
     seqSharedLock = false,
     seqReassignOnRetry = false,
@@ -392,14 +395,6 @@ machine T_KvSeqFixedGcDup {
   start state Init { entry { var c: tKvCfg; c = FixedKvCfg(); 
     new KvDriver((cfg = c, scenario = 23)); } }
 }
-machine T_KvSeqEntryLocksMix {
-  start state Init { entry { var c: tKvCfg; c = FixedKvCfg(); c.seqMode = 1;
-    new KvDriver((cfg = c, scenario = 20)); } }
-}
-machine T_KvSeqEntryLocksFaults {
-  start state Init { entry { var c: tKvCfg; c = FixedKvCfg(); c.seqMode = 1;
-    new KvDriver((cfg = c, scenario = 21)); } }
-}
 machine T_KvSeqBuggyEntriesSeparate {
   start state Init { entry { var c: tKvCfg; c = FixedKvCfg(); c.seqMode = 2;
     new KvDriver((cfg = c, scenario = 21)); } }
@@ -408,8 +403,11 @@ machine T_KvSeqBuggyBaseAtStart {
   start state Init { entry { var c: tKvCfg; c = FixedKvCfg(); c.seqBaseAtStart = true;
     new KvDriver((cfg = c, scenario = 20)); } }
 }
+// Mode 0: in mode 1 the entry locks alone serialize appenders (a second
+// appender computes the same first number and meets the first one's entry
+// lock), so the variant is not observable there.
 machine T_KvSeqBuggySharedLock {
-  start state Init { entry { var c: tKvCfg; c = FixedKvCfg(); c.seqSharedLock = true;
+  start state Init { entry { var c: tKvCfg; c = FixedKvCfg(); c.seqSharedLock = true; c.seqMode = 0;
     new KvDriver((cfg = c, scenario = 24)); } }
 }
 machine T_KvSeqFixedDisjoint { start state Init { entry { new KvDriver((cfg = FixedKvCfg(), scenario = 24)); } } }
@@ -433,7 +431,10 @@ machine T_KvSeqBuggyNoGcFence {
   start state Init { entry { var c: tKvCfg; c = FixedKvCfg(); c.prewriteGcFence = false; c.oneBoundRefuse = 0;
     new KvDriver((cfg = c, scenario = 23)); } }
 }
-machine T_KvSeqMode0EntryReaders { start state Init { entry { new KvDriver((cfg = FixedKvCfg(), scenario = 25)); } } }
+machine T_KvSeqMode0EntryReaders {
+  start state Init { entry { var c: tKvCfg; c = FixedKvCfg(); c.seqMode = 0;
+    new KvDriver((cfg = c, scenario = 25)); } }
+}
 machine T_KvSeqEntryLocksEntryReaders {
   start state Init { entry { var c: tKvCfg; c = FixedKvCfg(); c.seqMode = 1;
     new KvDriver((cfg = c, scenario = 25)); } }

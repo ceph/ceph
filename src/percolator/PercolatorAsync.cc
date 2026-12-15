@@ -247,8 +247,18 @@ int Client::run_async(TxnBody body,
                       TxnCompletion on_complete,
                       int max_retries,
                       TxnOptions opts) {
+  return run_async(std::move(body), TxnOnCommit{}, std::move(on_complete),
+                   max_retries, opts);
+}
+
+int Client::run_async(TxnBody body,
+                      TxnOnCommit on_commit,
+                      TxnCompletion on_complete,
+                      int max_retries,
+                      TxnOptions opts) {
   if (!body || !on_complete) return -EINVAL;
-  AsyncPool::Task task = [this, body = std::move(body), cb = std::move(on_complete),
+  AsyncPool::Task task = [this, body = std::move(body), oc = std::move(on_commit),
+               cb = std::move(on_complete),
                max_retries, opts](int code) mutable -> AsyncPool::BoundCompletion {
     int r = code;
     TxnStats stats{}; // outcome ABORTED unless run() says otherwise
@@ -263,7 +273,20 @@ int Client::run_async(TxnBody body,
             return -EIO;
           }
         };
-        r = run(guarded, max_retries, opts, &stats);
+        // on_commit runs here, on the worker, in phase one (no pool lock
+        // held), only for the committed attempt. Its exception is not the
+        // library's: the transaction is committed, so the outcome stays.
+        bool oc_threw = false;
+        auto commit_cb = [&oc, &oc_threw](Txn& txn) {
+          if (!oc) return;
+          try {
+            oc(txn);
+          } catch (...) {
+            oc_threw = true;
+          }
+        };
+        r = run(guarded, commit_cb, max_retries, opts, &stats);
+        if (oc_threw && r == 0) r = -EIO;
       } catch (...) {
         // Thrown by the library itself (e.g. allocation failure), possibly
         // during commit: the outcome cannot be known.
@@ -289,6 +312,29 @@ int Client::snapshot_get_async(const std::string& pool,
       try {
         r = snapshot_get(pool, oid, key, res->value, res->found,
                          &res->read_ts, &res->commit_ts);
+      } catch (...) {
+        r = -EIO;
+      }
+    }
+    return [cb = std::move(cb), r, res]() { cb(r, std::move(*res)); };
+  };
+  return async_pool().submit(config(), std::move(task));
+}
+
+int Client::snapshot_log_list_async(const std::string& pool,
+                                    const std::string& oid,
+                                    const std::string& seq_key,
+                                    uint64_t after,
+                                    uint32_t max_items,
+                                    LogListCompletion on_complete) {
+  if (!on_complete) return -EINVAL;
+  AsyncPool::Task task = [this, pool, oid, seq_key, after, max_items,
+               cb = std::move(on_complete)](int code) mutable -> AsyncPool::BoundCompletion {
+    int r = code;
+    auto res = std::make_shared<LogListResult>();
+    if (code == 0) {
+      try {
+        r = snapshot_log_list(pool, oid, seq_key, after, max_items, *res);
       } catch (...) {
         r = -EIO;
       }

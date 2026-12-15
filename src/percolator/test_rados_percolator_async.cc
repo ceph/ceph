@@ -1052,6 +1052,206 @@ int test_tso_outage(librados::Rados& rados, const Args& args) {
 
 } // anonymous namespace
 
+// A9: on_commit through run_async() and the optional_yield adapter. It sees
+// only the attempt that committed (after a forced conflict), once, on the
+// worker thread that ran that attempt's body, before the completion; never for
+// an aborted run or a failed body. A throwing on_commit gives -EIO with
+// outcome COMMITTED (run_async) or propagates (adapter).
+int test_on_commit(librados::Rados& rados, const Args& args) {
+  ClientConfig cfg;
+  cfg.tso_domain = args.tso_domain;
+  cfg.async_threads = 2;
+  Client cli(&rados, cfg);
+  const std::string& pool = args.pool;
+  const std::string o = obj("oc9");
+  CHECK(cli.run([&](Txn& t) -> int { return t.put_str(pool, o, "k", "0"); }) == 0, "seed");
+
+  struct Seen {
+    std::mutex m;
+    int attempts = 0, calls = 0, completions = 0;
+    int64_t result = 0;
+    uint64_t oc_start = 0;
+    std::thread::id body_tid, oc_tid;
+    bool oc_before_completion = false;
+    int r = 1;
+    TxnStats st;
+  };
+  auto seen = std::make_shared<Seen>();
+  Counter done;
+  const auto submitter = std::this_thread::get_id();
+  int r = cli.run_async(
+      [&cli, pool, o, seen](Txn& t) -> int {
+        int a;
+        {
+          std::lock_guard<std::mutex> lk(seen->m);
+          a = ++seen->attempts;
+          seen->body_tid = std::this_thread::get_id();
+        }
+        ceph::bufferlist bl;
+        bool f = false;
+        int rr = t.get(pool, o, "k", bl, f);
+        if (rr < 0) return rr;
+        if (a == 1 && cli.run([&](Txn& t2) -> int { return t2.put_str(pool, o, "k", "50"); }) != 0) {
+          return -EIO;
+        }
+        rr = t.put_str(pool, o, "k", std::to_string(std::stol(bl.to_str()) + 1));
+        if (rr < 0) return rr;
+        return t.add_vec(pool, o, "ctr", {2, 3});
+      },
+      [seen, pool, o](Txn& t) {
+        std::lock_guard<std::mutex> lk(seen->m);
+        ++seen->calls;
+        seen->oc_tid = std::this_thread::get_id();
+        seen->oc_start = t.start_ts();
+        seen->oc_before_completion = seen->completions == 0;
+        std::vector<int64_t> v;
+        seen->result = (t.add_result_vec(pool, o, "ctr", v) == 0 && v.size() == 2) ? v[1] : -1;
+      },
+      [seen, &done](int r, TxnStats st) {
+        {
+          std::lock_guard<std::mutex> lk(seen->m);
+          ++seen->completions;
+          seen->r = r;
+          seen->st = st;
+        }
+        done.inc();
+      });
+  CHECK(r == 0, "submit: " << r);
+  CHECK(done.wait_for(1, 60000), "completion timed out");
+  {
+    std::lock_guard<std::mutex> lk(seen->m);
+    CHECK(seen->r == 0 && seen->attempts == 2 && seen->st.retries == 1,
+          "r=" << seen->r << " attempts=" << seen->attempts);
+    CHECK(seen->calls == 1 && seen->result == 3 && seen->oc_start == seen->st.start_ts,
+          "on_commit calls=" << seen->calls << " result=" << seen->result);
+    CHECK(seen->oc_tid == seen->body_tid && seen->oc_tid != submitter,
+          "on_commit not on the body's worker thread");
+    CHECK(seen->oc_before_completion, "on_commit ran after the completion");
+  }
+  // Aborted every time, and a failed body: never called.
+  {
+    std::atomic<int> calls{0};
+    Counter d2;
+    std::atomic<int> r1{1}, r2{1};
+    CHECK(cli.run_async([](Txn&) -> int { return -ECANCELED; }, [&](Txn&) { calls++; },
+                        [&](int r, TxnStats) { r1 = r; d2.inc(); }, 3) == 0, "submit aborted");
+    CHECK(cli.run_async([](Txn&) -> int { return -ENOENT; }, [&](Txn&) { calls++; },
+                        [&](int r, TxnStats) { r2 = r; d2.inc(); }) == 0, "submit failing");
+    CHECK(d2.wait_for(2, 60000), "completions timed out");
+    CHECK(r1 == -ECANCELED && r2 == -ENOENT && calls == 0,
+          "r1=" << r1 << " r2=" << r2 << " calls=" << calls);
+  }
+  // Throwing on_commit: -EIO, outcome COMMITTED, the write is there.
+  {
+    Counter d3;
+    std::atomic<int> rr{1};
+    TxnOutcome oc = TxnOutcome::UNKNOWN;
+    CHECK(cli.run_async([&](Txn& t) -> int { return t.put_str(pool, o, "thrown", "1"); },
+                        [](Txn&) { throw std::runtime_error("oc"); },
+                        [&](int r, TxnStats st) { rr = r; oc = st.outcome; d3.inc(); }) == 0,
+          "submit throwing");
+    CHECK(d3.wait_for(1, 60000), "timed out");
+    CHECK(rr == -EIO && oc == TxnOutcome::COMMITTED, "throwing on_commit: r=" << rr);
+    ceph::bufferlist bl;
+    bool found = false;
+    CHECK(cli.snapshot_get(pool, o, "thrown", bl, found) == 0 && found, "write committed");
+  }
+  // optional_yield adapter: yield context and null_yield.
+  {
+    boost::asio::io_context ioc;
+    int ry = 1, calls = 0;
+    int64_t got = 0;
+    bool caught = false;
+    std::thread::id loop_tid = std::this_thread::get_id(), oc_tid;
+    boost::asio::spawn(ioc, [&](boost::asio::yield_context yc) {
+      optional_yield y{yc};
+      ry = run(cli, y, [&](Txn& t) -> int { return t.add(pool, o, "yc", 7); },
+               [&](Txn& t) { ++calls; oc_tid = std::this_thread::get_id();
+                             if (t.add_result(pool, o, "yc", got) != 0) got = -1; });
+      try {
+        run(cli, y, [&](Txn& t) -> int { return t.add(pool, o, "yc", 1); },
+            [](Txn&) { throw std::runtime_error("oc"); });
+      } catch (const std::runtime_error&) {
+        caught = true;
+      }
+    }, [](std::exception_ptr e) { if (e) std::rethrow_exception(e); });
+    ioc.run();
+    CHECK(ry == 0 && calls == 1 && got == 7 && oc_tid != loop_tid,
+          "yield: r=" << ry << " calls=" << calls << " got=" << got);
+    CHECK(caught, "yield: on_commit exception did not reach the coroutine");
+    int64_t g2 = 0;
+    int c2 = 0;
+    int rn = run(cli, null_yield, [&](Txn& t) -> int { return t.add(pool, o, "yc", 2); },
+                 [&](Txn& t) { ++c2; t.add_result(pool, o, "yc", g2); });
+    CHECK(rn == 0 && c2 == 1 && g2 == 10, "null_yield: r=" << rn << " got=" << g2);
+    // Old adapter signature with max_retries still resolves.
+    CHECK(run(cli, null_yield, [&](Txn& t) -> int { return t.add(pool, o, "yc", 1); }, 5) == 0,
+          "old adapter signature");
+  }
+  std::cout << "  PASS A9: on_commit: committed attempt only (after a forced retry), once, on "
+               "the body's worker before the completion; never on aborts; throwing -> -EIO "
+               "COMMITTED; yield and null_yield adapter\n";
+  return 0;
+}
+
+// A10: sequence log through the async API: appends with run_async() whose
+// on_commit reads append_result(), then snapshot_log_list_async() pages.
+int test_log_async(librados::Rados& rados, const Args& args) {
+  ClientConfig cfg;
+  cfg.tso_domain = args.tso_domain;
+  cfg.async_threads = 4;
+  Client cli(&rados, cfg);
+  const std::string& pool = args.pool;
+  const std::string o = obj("log10");
+  constexpr int kN = 20;
+  std::mutex mu;
+  std::set<uint64_t> firsts;
+  std::atomic<int> errs{0};
+  Counter done;
+  for (int i = 0; i < kN; ++i) {
+    int r = cli.run_async(
+        [pool, o, i](Txn& t) -> int {
+          ceph::bufferlist bl;
+          bl.append("v" + std::to_string(i));
+          return t.append(pool, o, "seq", "e/", bl, "trim");
+        },
+        [&, pool, o](Txn& t) {
+          uint64_t f = 0;
+          uint32_t c = 0;
+          if (t.append_result(pool, o, "seq", f, c) != 0 || c != 1) { errs++; return; }
+          std::lock_guard<std::mutex> lk(mu);
+          firsts.insert(f);
+        },
+        [&](int r, TxnStats) { if (r != 0) errs++; done.inc(); });
+    CHECK(r == 0, "submit " << i);
+  }
+  CHECK(done.wait_for(kN, 120000), "appends timed out");
+  CHECK(errs == 0 && firsts.size() == kN && *firsts.rbegin() == kN, "append results");
+  uint64_t cursor = 0;
+  std::set<std::string> vals;
+  for (int page = 0; page < 10 && cursor < kN; ++page) {
+    Counter d2;
+    int rr = 1;
+    LogListResult res;
+    CHECK(cli.snapshot_log_list_async(pool, o, "seq", cursor, 7,
+                                      [&](int r, LogListResult lr) {
+                                        rr = r;
+                                        res = std::move(lr);
+                                        d2.inc();
+                                      }) == 0, "submit list");
+    CHECK(d2.wait_for(1, 60000), "list timed out");
+    CHECK(rr == 0 && res.last == kN && res.read_ts > 0 && !res.entries.empty() &&
+          res.entries[0].seq == cursor + 1, "page " << page << " r=" << rr);
+    for (auto& e : res.entries) vals.insert(e.value.to_str());
+    cursor = res.entries.back().seq;
+    CHECK(res.more == (cursor < kN), "more flag");
+  }
+  CHECK(cursor == kN && vals.size() == kN, "read " << vals.size());
+  std::cout << "  PASS A10: " << kN << " async appends (results via on_commit), log read in "
+               "pages with snapshot_log_list_async()\n";
+  return 0;
+}
+
 int main(int argc, char** argv) {
   Args args = parse_args(argc, argv);
   ::signal(SIGPIPE, SIG_IGN);
@@ -1095,6 +1295,8 @@ int main(int argc, char** argv) {
   if (!rc) step(test_reentrancy(rados, ioctx, args));
   if (!rc) step(test_yield_adapter(rados, ioctx, args));
   if (!rc) step(test_queue_timeout(rados, ioctx, args));
+  if (!rc) step(test_on_commit(rados, args));
+  if (!rc) step(test_log_async(rados, args));
   if (!rc && args.outage) step(test_tso_outage(rados, args));
 
   if (rc == 0) {

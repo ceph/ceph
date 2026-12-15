@@ -44,6 +44,7 @@
 #include <memory>
 #include <string>
 #include <tuple>
+#include <type_traits>
 #include <utility>
 
 #include <boost/asio/async_result.hpp>
@@ -86,10 +87,22 @@ template <boost::asio::execution::executor Executor, typename CompletionToken>
 auto async_run(Executor ex, Client& client, TxnBody body, int max_retries,
                TxnOptions opts, CompletionToken&& token)
 {
+  return async_run(ex, client, std::move(body), TxnOnCommit{}, max_retries, opts,
+                   std::forward<CompletionToken>(token));
+}
+
+/// async_run() with an on_commit callable (see Client::run_async()). It runs
+/// on the library worker that ran the body, with the committed attempt only;
+/// an exception it throws reaches the caller through the exception_ptr (r is
+/// then 0 and the transaction is committed).
+template <boost::asio::execution::executor Executor, typename CompletionToken>
+auto async_run(Executor ex, Client& client, TxnBody body, TxnOnCommit on_commit,
+               int max_retries, TxnOptions opts, CompletionToken&& token)
+{
   using Signature = void(std::exception_ptr, int, TxnStats);
   return boost::asio::async_initiate<CompletionToken, Signature>(
       [] (auto handler, Executor ex, Client* client, TxnBody body,
-          int max_retries, TxnOptions opts) {
+          TxnOnCommit on_commit, int max_retries, TxnOptions opts) {
         detail::SharedCompletion<Signature> c(ex, std::move(handler));
         auto eptr = std::make_shared<std::exception_ptr>();
         TxnBody guarded = [body = std::move(body), eptr](Txn& txn) -> int {
@@ -100,15 +113,25 @@ auto async_run(Executor ex, Client& client, TxnBody body, int max_retries,
             return -EIO;
           }
         };
+        TxnOnCommit guarded_oc;
+        if (on_commit) {
+          guarded_oc = [oc = std::move(on_commit), eptr](Txn& txn) {
+            try {
+              oc(txn);
+            } catch (...) {
+              *eptr = std::current_exception();
+            }
+          };
+        }
         int r = client->run_async(
-            std::move(guarded),
+            std::move(guarded), std::move(guarded_oc),
             [c, eptr](int r, TxnStats stats) { c.post(*eptr, r, stats); },
             max_retries, opts);
         if (r < 0) {
           // Not accepted: the completion above will never run.
           c.post(std::exception_ptr{}, r, TxnStats{});
         }
-      }, token, ex, &client, std::move(body), max_retries, opts);
+      }, token, ex, &client, std::move(body), std::move(on_commit), max_retries, opts);
 }
 
 /// Asio initiating function for Client::snapshot_get_async(). Completion
@@ -170,6 +193,30 @@ int run(Client& client, optional_yield y, Fn&& body, int max_retries = 20,
     return r;
   }
   return client.run(std::forward<Fn>(body), max_retries, opts, out_stats);
+}
+
+/// optional_yield counterpart of the two-callable Client::run(): on_commit
+/// sees the committed attempt only. With a yield context it runs on the
+/// library worker that ran the body (so, like the body, it must not use `y`);
+/// with null_yield on the calling thread. Its exceptions propagate.
+template <typename Fn, typename OnCommit,
+          std::enable_if_t<std::is_invocable_v<OnCommit&, Txn&>, int> = 0>
+int run(Client& client, optional_yield y, Fn&& body, OnCommit&& on_commit,
+        int max_retries = 20, TxnOptions opts = {}, TxnStats* out_stats = nullptr)
+{
+  if (y) {
+    auto& yield = y.get_yield_context();
+    auto [r, stats] = async_run(yield.get_executor(), client,
+                                TxnBody(std::forward<Fn>(body)),
+                                TxnOnCommit(std::forward<OnCommit>(on_commit)),
+                                max_retries, opts, yield);
+    if (out_stats) {
+      *out_stats = stats;
+    }
+    return r;
+  }
+  return client.run(std::forward<Fn>(body), std::forward<OnCommit>(on_commit),
+                    max_retries, opts, out_stats);
 }
 
 /// optional_yield counterpart of Client::snapshot_get().

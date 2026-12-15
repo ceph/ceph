@@ -38,6 +38,15 @@
 //     global counter makes every transfer a multi-object transaction, 10% of
 //     the writer ops are then single-object "ticks" (n += 1 by add, m += 1 by
 //     read-modify-write) that commit with 1PC.
+//   - With --log, every transfer also appends a record of its balance changes
+//     (Txn::append) to a log on each account it touches and to one global log
+//     (bank.global); 10% of the writer ops are single-object "ticks" that
+//     append to one account's log only (1PC). A follower thread replays the
+//     global log from its cursor onto a model of all balances and, in the
+//     same read-only snapshot, checks every account's balance against the
+//     model; it trims the global log behind its cursor (which GC then
+//     collects). At the end every account's log must hold exactly the
+//     transfers the global log says touched it. Not with --counters.
 
 #include <algorithm>
 #include <atomic>
@@ -49,6 +58,7 @@
 #include <iostream>
 #include <mutex>
 #include <random>
+#include <set>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -80,6 +90,7 @@ struct Config {
   bool require_all_modes = true;
   int gc_interval_sec = 0;  // 0: no GC during the run
   bool counters = false;
+  bool log = false;
 };
 
 const char* kGlobalOid = "bank.global";
@@ -158,6 +169,7 @@ Config parse_args(int argc, char** argv) {
     else if (k == "--no-require-all-modes") c.require_all_modes = false;
     else if (k == "--gc-interval") c.gc_interval_sec = std::atoi(next().c_str());
     else if (k == "--counters") c.counters = true;
+    else if (k == "--log") c.log = true;
   }
   if (c.seed == 0) {
     c.seed = now_mono_ns() ^ 0x9E3779B97F4A7C15ULL;
@@ -171,6 +183,10 @@ int main(int argc, char** argv) {
   Config cfg = parse_args(argc, argv);
   if (cfg.num_accounts < 2) {
     std::cerr << "--accounts must be >= 2\n";
+    return 2;
+  }
+  if (cfg.log && cfg.counters) {
+    std::cerr << "--log and --counters do not combine\n";
     return 2;
   }
 
@@ -284,6 +300,44 @@ int main(int argc, char** argv) {
     r = txn.put_str(cfg.pool, oids[0], "f", std::to_string(f + 1));
     return r < 0 ? r : txn.add(cfg.pool, kGlobalOid, "transfers", 1);
   };
+  // --log: the layout of the logs, and the record of a transfer:
+  // "op=<id>" then ";<account>,<checking delta>,<savings delta>" per account.
+  const std::string kGlogSeq = "glog", kGlogPfx = "g/", kGlogTrim = "gtrim";
+  const std::string kAlogSeq = "alog", kAlogPfx = "l/";
+  std::atomic<uint64_t> log_violations{0}, log_transfers{0}, log_ticks{0};
+  std::atomic<uint64_t> follower_checks{0}, follower_entries{0}, follower_trims{0};
+  struct Delta { int acct; int64_t dc; int64_t ds; };
+  auto log_transfer = [&](Txn& txn, uint64_t op_id, const std::vector<Delta>& ds) -> int {
+    std::string rec = "op=" + std::to_string(op_id);
+    for (const auto& d : ds) {
+      rec += ";" + std::to_string(d.acct) + "," + std::to_string(d.dc) + "," + std::to_string(d.ds);
+    }
+    ceph::bufferlist bl;
+    bl.append(rec);
+    int r = txn.append(cfg.pool, kGlobalOid, kGlogSeq, kGlogPfx, bl, kGlogTrim);
+    for (const auto& d : ds) {
+      if (r < 0) break;
+      r = txn.append(cfg.pool, acct_oid(d.acct), kAlogSeq, kAlogPfx, bl);
+    }
+    return r;
+  };
+  auto parse_record = [](const std::string& rec, uint64_t& op_id, std::vector<Delta>& ds) -> bool {
+    ds.clear();
+    std::stringstream ss(rec);
+    std::string part;
+    if (!std::getline(ss, part, ';') || part.rfind("op=", 0) != 0) return false;
+    op_id = std::strtoull(part.c_str() + 3, nullptr, 10);
+    while (std::getline(ss, part, ';')) {
+      Delta d{};
+      if (std::sscanf(part.c_str(), "%d,%lld,%lld", &d.acct, reinterpret_cast<long long*>(&d.dc),
+                      reinterpret_cast<long long*>(&d.ds)) != 3) {
+        return false;
+      }
+      ds.push_back(d);
+    }
+    return !ds.empty();
+  };
+
   // Errors that must never happen, GC or not: a lock whose transaction's fate
   // GC destroyed.
   std::atomic<uint64_t> unrecoverable{0};
@@ -300,7 +354,7 @@ int main(int argc, char** argv) {
         const uint64_t op_id = next_op_id.fetch_add(1, std::memory_order_relaxed);
         const int pick = static_cast<int>(rng() % 10);
         // 20% 1PC (intra-account checking<->savings), 50% Async Commit (2-3 accts), 30% forced 2PC (2-3 accts)
-        const bool is_tick = cfg.counters && pick == 0;
+        const bool is_tick = (cfg.counters || cfg.log) && pick == 0;
         const bool is_1pc_shape = (pick < 2);
         const bool want_async = (pick >= 2 && pick < 7);
         const bool three_acct = (!is_1pc_shape && (rng() % 3 == 0) && cfg.num_accounts >= 3);
@@ -324,7 +378,13 @@ int main(int argc, char** argv) {
 
         bool wrote = false;
         std::vector<std::string> touched;
-        if (is_tick) {
+        std::vector<Delta> deltas;
+        if (is_tick && cfg.log) {
+          ceph::bufferlist bl;
+          bl.append("tick");
+          r = txn->append(cfg.pool, acct_oid(static_cast<int>(rng() % cfg.num_accounts)),
+                          kAlogSeq, kAlogPfx, bl);
+        } else if (is_tick) {
           r = count_touch(*txn, acct_oid(static_cast<int>(rng() % cfg.num_accounts)));
         } else if (is_1pc_shape) {
           int a = static_cast<int>(rng() % cfg.num_accounts);
@@ -340,10 +400,12 @@ int main(int argc, char** argv) {
               r = txn->put_str(cfg.pool, oid, "checking", std::to_string(cval - amt));
               if (r == 0) r = txn->put_str(cfg.pool, oid, "savings", std::to_string(sval + amt));
               wrote = true;
+              deltas = {Delta{a, -amt, amt}};
             } else if (sval >= amt) {
               r = txn->put_str(cfg.pool, oid, "checking", std::to_string(cval + amt));
               if (r == 0) r = txn->put_str(cfg.pool, oid, "savings", std::to_string(sval - amt));
               wrote = true;
+              deltas = {Delta{a, amt, -amt}};
             }
             touched = {oid};
           } else if (r == 0) {
@@ -377,6 +439,8 @@ int main(int argc, char** argv) {
               wrote = true;
               touched = {acct_oid(a), acct_oid(b)};
               if (c >= 0) touched.push_back(acct_oid(c));
+              deltas = {Delta{a, -amt1 - amt2, 0}, Delta{b, amt1, 0}};
+              if (c >= 0) deltas.push_back(Delta{c, amt2, 0});
             }
           } else if (r == 0) {
             r = -EIO;
@@ -385,6 +449,9 @@ int main(int argc, char** argv) {
 
         if (r == 0 && cfg.counters && wrote && !is_tick) {
           r = count_transfer(*txn, touched);
+        }
+        if (r == 0 && cfg.log && wrote && !is_tick) {
+          r = log_transfer(*txn, op_id, deltas);
         }
         if (r == 0) {
           r = txn->commit();
@@ -395,6 +462,10 @@ int main(int argc, char** argv) {
         const uint64_t end_ns = now_mono_ns();
         const TxnStats& st = txn->stats();
 
+        if (r == 0 && st.outcome == TxnOutcome::COMMITTED && cfg.log) {
+          if (is_tick) log_ticks.fetch_add(1, std::memory_order_relaxed);
+          else if (wrote) log_transfers.fetch_add(1, std::memory_order_relaxed);
+        }
         if (r == 0 && st.outcome == TxnOutcome::COMMITTED && cfg.counters) {
           if (is_tick) counter_ticks.fetch_add(1, std::memory_order_relaxed);
           else if (wrote) counter_transfers.fetch_add(1, std::memory_order_relaxed);
@@ -518,6 +589,97 @@ int main(int argc, char** argv) {
     });
   }
 
+  // --log follower: replays the global log onto a model of the balances and
+  // checks the model against the balances of the same snapshot.
+  std::vector<int64_t> model_chk(cfg.num_accounts, cfg.initial_checking);
+  std::vector<int64_t> model_sav(cfg.num_accounts, cfg.initial_savings);
+  std::vector<std::set<uint64_t>> model_ops(cfg.num_accounts);
+  uint64_t follower_cursor = 0;
+  auto log_violation = [&](const std::string& what) {
+    log_violations.fetch_add(1, std::memory_order_relaxed);
+    std::cerr << "LOG VIOLATION: " << what << "\n";
+  };
+  // One pass: returns false on a violation or error.
+  auto follow_once = [&]() -> bool {
+    std::unique_ptr<Txn> rtxn;
+    if (cli.begin_read_only(rtxn) != 0) return true; // try again
+    uint64_t last = 0, trimmed = 0;
+    std::vector<std::string> recs;
+    uint64_t cur = follower_cursor;
+    for (;;) {
+      std::vector<LogEntry> es;
+      bool more = false;
+      int r = rtxn->log_list(cfg.pool, kGlobalOid, kGlogSeq, cur, 500, es, last, trimmed, &more);
+      if (r == -ESTALE) return true;
+      if (r < 0) { log_violation("log_list " + std::to_string(r)); return false; }
+      if (trimmed > follower_cursor) {
+        log_violation("trimmed past the follower: " + std::to_string(trimmed));
+        return false;
+      }
+      for (auto& e : es) {
+        if (e.seq != cur + 1) { log_violation("gap at " + std::to_string(e.seq)); return false; }
+        cur = e.seq;
+        recs.push_back(e.value.to_str());
+      }
+      if (!more) break;
+    }
+    if (cur != last) { log_violation("cursor " + std::to_string(cur) + " last " + std::to_string(last)); return false; }
+    std::vector<int64_t> chk = model_chk, sav = model_sav;
+    std::vector<std::pair<int, uint64_t>> ops;
+    for (const auto& rec : recs) {
+      uint64_t op = 0;
+      std::vector<Delta> ds;
+      if (!parse_record(rec, op, ds)) { log_violation("bad record " + rec); return false; }
+      for (const auto& d : ds) {
+        if (d.acct < 0 || d.acct >= cfg.num_accounts) { log_violation("bad account"); return false; }
+        chk[d.acct] += d.dc;
+        sav[d.acct] += d.ds;
+        ops.emplace_back(d.acct, op);
+      }
+    }
+    for (int a = 0; a < cfg.num_accounts; ++a) {
+      ceph::bufferlist bc, bs;
+      bool fc = false, fs = false;
+      int64_t vc = 0, vs = 0;
+      int r = rtxn->get(cfg.pool, acct_oid(a), "checking", bc, fc);
+      if (r == 0) r = rtxn->get(cfg.pool, acct_oid(a), "savings", bs, fs);
+      if (r == -ESTALE) return true;
+      if (r < 0 || !fc || !fs || !parse_i64(bc, vc) || !parse_i64(bs, vs)) {
+        log_violation("balance read " + std::to_string(r));
+        return false;
+      }
+      if (vc != chk[a] || vs != sav[a]) {
+        log_violation("at read_ts " + std::to_string(rtxn->start_ts()) + " " + acct_oid(a) +
+                      " checking " + std::to_string(vc) + " model " + std::to_string(chk[a]) +
+                      " savings " + std::to_string(vs) + " model " + std::to_string(sav[a]));
+        return false;
+      }
+    }
+    model_chk = std::move(chk);
+    model_sav = std::move(sav);
+    for (const auto& [a, op] : ops) model_ops[a].insert(op);
+    follower_entries.fetch_add(recs.size(), std::memory_order_relaxed);
+    follower_cursor = cur;
+    follower_checks.fetch_add(1, std::memory_order_relaxed);
+    return true;
+  };
+  std::thread follower;
+  if (cfg.log) {
+    follower = std::thread([&]() {
+      while (!stop.load(std::memory_order_acquire)) {
+        if (!follow_once()) return;
+        // Trim behind the cursor (keeping a few entries).
+        if (follower_cursor > 20) {
+          const uint64_t through = follower_cursor - 10;
+          int r = cli.run([&](Txn& t) -> int { return t.log_trim(cfg.pool, kGlobalOid, kGlogSeq, through); }, 10);
+          if (r == 0) follower_trims.fetch_add(1, std::memory_order_relaxed);
+          else if (r != -ECANCELED) log_violation("trim " + std::to_string(r));
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      }
+    });
+  }
+
   // GC during the workload, and objects for it to remove.
   std::atomic<uint64_t> gc_runs{0}, gc_failures{0}, gc_versions_removed{0};
   std::atomic<uint64_t> gc_objects_removed{0}, gc_locks_resolved{0}, gc_objects_kept_recent{0};
@@ -573,6 +735,42 @@ int main(int argc, char** argv) {
   for (auto& t : writers) t.join();
   for (auto& t : readers) t.join();
   for (auto& t : gc_threads) t.join();
+  if (follower.joinable()) follower.join();
+  // --log: a final pass over the quiescent state, then every account's log
+  // against the transfers the global log says touched it.
+  if (cfg.log && log_violations.load() == 0 && follow_once()) {
+    std::unique_ptr<Txn> ftxn;
+    if (cli.begin_read_only(ftxn) != 0) {
+      log_violation("final begin");
+    } else {
+      for (int a = 0; a < cfg.num_accounts && log_violations.load() == 0; ++a) {
+        std::set<uint64_t> seen;
+        uint64_t cur = 0, last = 0, trimmed = 0;
+        for (;;) {
+          std::vector<LogEntry> es;
+          bool more = false;
+          int r = ftxn->log_list(cfg.pool, acct_oid(a), kAlogSeq, cur, 500, es, last, trimmed, &more);
+          if (r < 0) { log_violation("account log " + std::to_string(r)); break; }
+          for (auto& e : es) {
+            cur = e.seq;
+            const std::string rec = e.value.to_str();
+            if (rec == "tick") continue;
+            uint64_t op = 0;
+            std::vector<Delta> ds;
+            if (!parse_record(rec, op, ds) || !seen.insert(op).second) {
+              log_violation("account record " + rec);
+              break;
+            }
+          }
+          if (!more) break;
+        }
+        if (seen != model_ops[a]) {
+          log_violation(acct_oid(a) + ": " + std::to_string(seen.size()) + " logged transfers, " +
+                        std::to_string(model_ops[a].size()) + " in the global log");
+        }
+      }
+    }
+  }
 
   // Final quiescent full-bank verification
   int64_t final_sum = 0;
@@ -706,7 +904,13 @@ int main(int argc, char** argv) {
   const bool counters_ok = !cfg.counters ||
                            (counter_violations.load() == 0 && counter_transfers.load() > 0 &&
                             counter_ticks.load() > 0);
-  const bool pass = (conservation_violations.load() == 0 && counters_ok &&
+  // A write with an UNKNOWN outcome may or may not be in the log.
+  const bool log_ok = !cfg.log ||
+                      (log_violations.load() == 0 && follower_checks.load() > 1 &&
+                       log_ticks.load() > 0 &&
+                       follower_entries.load() >= log_transfers.load() &&
+                       follower_entries.load() <= log_transfers.load() + write_unknown.load());
+  const bool pass = (conservation_violations.load() == 0 && counters_ok && log_ok &&
                      neg_balance_violations.load() == 0 &&
                      ext_consistency_violations == 0 &&
                      unrecoverable.load() == 0 &&
@@ -734,6 +938,13 @@ int main(int argc, char** argv) {
             << ",\"counter_transfers\":" << counter_transfers.load()
             << ",\"counter_ticks\":" << counter_ticks.load()
             << ",\"final_transfers\":" << final_transfers
+            << ",\"log\":" << (cfg.log ? 1 : 0)
+            << ",\"log_violations\":" << log_violations.load()
+            << ",\"log_transfers\":" << log_transfers.load()
+            << ",\"log_ticks\":" << log_ticks.load()
+            << ",\"follower_entries\":" << follower_entries.load()
+            << ",\"follower_checks\":" << follower_checks.load()
+            << ",\"follower_trims\":" << follower_trims.load()
             << ",\"gc_interval_sec\":" << cfg.gc_interval_sec
             << ",\"gc_runs\":" << gc_runs.load()
             << ",\"gc_failures\":" << gc_failures.load()

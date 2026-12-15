@@ -52,6 +52,8 @@ struct Args {
   std::set<int> only;  // --only 18,22: run just these cases (T22 runs T22-T25, T26 T26-T27)
   // --bench-counter add|put --writers N --seconds S: counter throughput only.
   std::string bench;
+  // --bench-log append|put|append2pc|put2pc --writers N --seconds S.
+  std::string bench_log;
   int bench_writers = 16;
   int bench_seconds = 20;
   int bench_readers = 0;
@@ -74,6 +76,7 @@ Args parse_args(int argc, char** argv) {
     else if (k == "--domain" || k == "--tso-domain") a.tso_domain = next();
     else if (k == "--no-create-pool") a.create_pool = false;
     else if (k == "--bench-counter") a.bench = next();
+    else if (k == "--bench-log") a.bench_log = next();
     else if (k == "--writers") a.bench_writers = std::atoi(next().c_str());
     else if (k == "--seconds") a.bench_seconds = std::atoi(next().c_str());
     else if (k == "--readers") a.bench_readers = std::atoi(next().c_str());
@@ -849,6 +852,57 @@ int test_c_abi(const Args& args) {
     int64_t got = 0;
     CHECK(::rados_percolator_txn_add_result(at, args.pool.c_str(), "t9.c.o1", "ctr", &got) == 0 &&
           got == want, "c add_result " << got << " want " << want);
+    ::rados_percolator_txn_destroy(at);
+  }
+  // Sequence log through the C ABI.
+  {
+    rados_percolator_txn_t at = nullptr;
+    CHECK(::rados_percolator_txn_begin(pcli, nullptr, &at) == 0, "c append begin");
+    CHECK(::rados_percolator_txn_append(at, args.pool.c_str(), "t9.c.log", "seq", "e/", "trim",
+                                        "a", 1) == 0 &&
+          ::rados_percolator_txn_append(at, args.pool.c_str(), "t9.c.log", "seq", "e/", "trim",
+                                        "bb", 2) == 0, "c append");
+    CHECK(::rados_percolator_txn_commit(at) == 0, "c append commit");
+    uint64_t first = 0;
+    uint32_t count = 0;
+    CHECK(::rados_percolator_txn_append_result(at, args.pool.c_str(), "t9.c.log", "seq", &first,
+                                               &count) == 0 && first == 1 && count == 2,
+          "c append_result " << first << "/" << count);
+    ::rados_percolator_txn_destroy(at);
+    CHECK(::rados_percolator_txn_begin(pcli, nullptr, &at) == 0, "c list begin");
+    char** vals = nullptr;
+    size_t* lens = nullptr;
+    size_t n = 0;
+    uint64_t f2 = 0, last = 0, trimmed = 0;
+    int more = 1;
+    CHECK(::rados_percolator_txn_log_list(at, args.pool.c_str(), "t9.c.log", "seq", 0, 10, &vals,
+                                          &lens, &n, &f2, &last, &trimmed, &more) == 0 &&
+          n == 2 && f2 == 1 && last == 2 && trimmed == 0 && more == 0 && lens[1] == 2 &&
+          std::memcmp(vals[1], "bb", 2) == 0, "c log_list");
+    ::rados_percolator_log_list_free(vals, lens, n);
+    CHECK(::rados_percolator_txn_log_trim(at, args.pool.c_str(), "t9.c.log", "seq", 3) == -ERANGE,
+          "c log_trim past last");
+    CHECK(::rados_percolator_txn_log_trim(at, args.pool.c_str(), "t9.c.log", "seq", 1) == 0 &&
+          ::rados_percolator_txn_commit(at) == 0, "c log_trim");
+    ::rados_percolator_txn_destroy(at);
+  }
+  // Vector add through the C ABI.
+  for (int round = 1; round <= 2; ++round) {
+    rados_percolator_txn_t at = nullptr;
+    CHECK(::rados_percolator_txn_begin(pcli, nullptr, &at) == 0, "c add_vec begin");
+    const int64_t d[4] = {1, 2, 3, -4};
+    CHECK(::rados_percolator_txn_add_vec(at, args.pool.c_str(), "t9.c.o1", "vec", d, 4) == 0,
+          "c add_vec");
+    CHECK(::rados_percolator_txn_add_vec(at, args.pool.c_str(), "t9.c.o1", "vec2", d, 0) ==
+          -EINVAL, "c add_vec n=0");
+    CHECK(::rados_percolator_txn_commit(at) == 0, "c add_vec commit");
+    int64_t out[4] = {};
+    size_t n = 0;
+    CHECK(::rados_percolator_txn_add_result_vec(at, args.pool.c_str(), "t9.c.o1", "vec", out, 2,
+                                                &n) == -ERANGE && n == 4, "c add_result_vec cap");
+    CHECK(::rados_percolator_txn_add_result_vec(at, args.pool.c_str(), "t9.c.o1", "vec", out, 4,
+                                                &n) == 0 && n == 4 && out[0] == round &&
+          out[3] == -4 * round, "c add_result_vec " << out[0] << "," << out[3]);
     ::rados_percolator_txn_destroy(at);
   }
 
@@ -3534,6 +3588,1467 @@ int test_one_pc_bound_refusal(librados::Rados& rados, Client& cli, librados::IoC
   return 0;
 }
 
+// ---- Vector add (LOCK_ADD with n x 8 bytes) ----
+
+using I64v = std::vector<int64_t>;
+
+std::string vstr(const I64v& v) {
+  std::string s = "[";
+  for (size_t i = 0; i < v.size(); ++i) s += (i ? "," : "") + std::to_string(v[i]);
+  return s + "]";
+}
+
+int put_vec(Client& cli, const std::string& pool, const std::string& oid,
+            const std::string& key, const I64v& v) {
+  std::unique_ptr<Txn> t;
+  int r = cli.begin(t);
+  if (r < 0) return r;
+  r = t->put(pool, oid, key, wire_cls::encode_add_vec(v));
+  return r == 0 ? t->commit() : r;
+}
+
+// 0 and the elements (empty when missing); -EBADMSG when not a multiple of 8.
+int read_vec(Client& cli, const std::string& pool, const std::string& oid,
+             const std::string& key, I64v& out) {
+  ceph::bufferlist v;
+  bool found = false;
+  out.clear();
+  int r = cli.snapshot_get(pool, oid, key, v, found);
+  if (r < 0) return r;
+  if (!found) return 0;
+  if (v.length() % 8) return -EBADMSG;
+  out = wire_cls::decode_add_vec(v);
+  return 0;
+}
+
+int add_vec_one(Client& cli, const std::string& pool, const std::string& oid,
+                const std::string& key, const I64v& delta, I64v* result = nullptr,
+                TxnStats* st = nullptr) {
+  std::unique_ptr<Txn> t;
+  int r = cli.begin(t);
+  if (r < 0) return r;
+  r = t->add_vec(pool, oid, key, delta);
+  if (r == 0) r = t->commit();
+  if (st) *st = t->stats();
+  if (r == 0 && result) r = t->add_result_vec(pool, oid, key, *result);
+  return r;
+}
+
+wire_cls::PrewriteMutation add_vec_mut(const std::string& key, const I64v& delta) {
+  wire_cls::PrewriteMutation m;
+  m.key = key;
+  m.lock_type = wire_cls::LOCK_ADD;
+  m.value = wire_cls::encode_add_vec(delta);
+  return m;
+}
+
+// T36: vector add. The T30 cases with n = 4 (missing / deleted / existing,
+// folding, neighbouring PUT / DELETE, results through txn_values), a length
+// mismatch (bad base, buffered fold), overflow in one element (nothing
+// written), the delta size limits, inline results within the reply budget,
+// re-sent prewrites, the C wrappers; then 16 writers on one 4-element key
+// (exact sums, no aborts).
+int test_add_vector(Client& cli, librados::IoCtx& ioctx, const std::string& pool) {
+  const std::string o = "t36.vec";
+  I64v v, res;
+  CHECK(put_one(cli, pool, o, "warm", "x") == 0 && put_one(cli, pool, o, "warm", "y") == 0,
+        "warm up");
+  // missing -> delta; existing -> base + delta; deleted -> delta
+  CHECK(add_vec_one(cli, pool, o, "c", {1, -2, 3, INT64_MIN}, &res) == 0 &&
+        res == I64v({1, -2, 3, INT64_MIN}), "add missing: " << vstr(res));
+  CHECK(add_vec_one(cli, pool, o, "c", {10, 20, -30, INT64_MAX}, &res) == 0 &&
+        res == I64v({11, 18, -27, -1}), "add existing: " << vstr(res));
+  CHECK(read_vec(cli, pool, o, "c", v) == 0 && v == I64v({11, 18, -27, -1}), "read " << vstr(v));
+  CHECK(put_vec(cli, pool, o, "p", {100, 200, 300, 400}) == 0, "put p");
+  CHECK(add_vec_one(cli, pool, o, "p", {1, 1, 1, 1}, &res) == 0 &&
+        res == I64v({101, 201, 301, 401}), "add over put: " << vstr(res));
+  CHECK(del_one(cli, pool, o, "p") == 0, "del p");
+  CHECK(add_vec_one(cli, pool, o, "p", {5, 6, 7, 8}, &res) == 0 && res == I64v({5, 6, 7, 8}),
+        "add deleted: " << vstr(res));
+  // scalar API on a vector key and the reverse
+  {
+    int64_t x = 0;
+    std::unique_ptr<Txn> t;
+    CHECK(cli.begin(t) == 0 && t->add(pool, o, "s1", 4) == 0 && t->commit() == 0, "scalar add");
+    CHECK(t->add_result_vec(pool, o, "s1", res) == 0 && res == I64v({4}), "scalar as vec");
+    std::unique_ptr<Txn> t2;
+    CHECK(cli.begin(t2) == 0 && t2->add_vec(pool, o, "s2", {1, 2}) == 0 && t2->commit() == 0,
+          "2-vec add");
+    CHECK(t2->add_result(pool, o, "s2", x) == -EBADMSG, "scalar result of a 2-vec");
+  }
+
+  // Folding in one transaction, element-wise.
+  {
+    std::unique_ptr<Txn> t;
+    bool found = false;
+    CHECK(cli.begin(t) == 0, "begin fold");
+    CHECK(t->add_vec(pool, o, "f1", {1, 2, 3, 4}) == 0 && t->add_vec(pool, o, "f1", {1, 1, 1, 1}) == 0,
+          "add+add");
+    ceph::bufferlist bl;
+    CHECK(t->get(pool, o, "f1", bl, found) == -EINPROGRESS, "get of a pending vector ADD");
+    CHECK(t->add_vec(pool, o, "f1", {1, 1}) == -EBADMSG, "fold of another length");
+    CHECK(t->add(pool, o, "f1", 1) == -EBADMSG, "scalar fold onto a 4-vec");
+    CHECK(t->put(pool, o, "f2", wire_cls::encode_add_vec({10, 20, 30, 40})) == 0 &&
+          t->add_vec(pool, o, "f2", {1, 2, 3, 4}) == 0, "put+add");
+    CHECK(t->get(pool, o, "f2", bl, found) == 0 && found &&
+          wire_cls::decode_add_vec(bl) == I64v({11, 22, 33, 44}), "get of the folded PUT");
+    CHECK(t->put(pool, o, "f3", i64_bl(1)) == 0 && t->add_vec(pool, o, "f3", {1, 1}) == -EBADMSG,
+          "vector add onto an 8-byte PUT");
+    CHECK(t->del(pool, o, "f4") == 0 && t->add_vec(pool, o, "f4", {6, 7, 8, 9}) == 0, "del+add");
+    CHECK(t->add_vec(pool, o, "f5", {0, INT64_MAX, 0, 0}) == 0 &&
+          t->add_vec(pool, o, "f5", {0, 1, 0, 0}) == -ERANGE, "folded overflow in one element");
+    CHECK(t->add_vec(pool, o, "f6", {}) == -EINVAL && t->add_vec(pool, o, "f6", I64v(33, 1)) == -EINVAL,
+          "empty / 33-element delta");
+    CHECK(t->add_vec(pool, o, "f6", I64v(32, 1)) == 0, "32-element delta");
+    CHECK(t->commit() == 0, "commit fold");
+    CHECK(t->add_result_vec(pool, o, "f1", res) == 0 && res == I64v({2, 3, 4, 5}), "f1 " << vstr(res));
+    CHECK(t->add_result_vec(pool, o, "f2", res) == 0 && res == I64v({11, 22, 33, 44}), "f2 " << vstr(res));
+    CHECK(t->add_result_vec(pool, o, "f4", res) == 0 && res == I64v({6, 7, 8, 9}), "f4 " << vstr(res));
+    CHECK(t->add_result_vec(pool, o, "f5", res) == 0 && res == I64v({0, INT64_MAX, 0, 0}),
+          "f5 " << vstr(res));
+    CHECK(t->add_result_vec(pool, o, "f6", res) == 0 && res == I64v(32, 1), "f6 " << vstr(res));
+  }
+  CHECK(read_vec(cli, pool, o, "f1", v) == 0 && v == I64v({2, 3, 4, 5}), "f1 " << vstr(v));
+  CHECK(read_vec(cli, pool, o, "f6", v) == 0 && v == I64v(32, 1), "f6 " << vstr(v));
+
+  // Neighbouring transactions: an ADD below a newer PUT adds to it.
+  {
+    CHECK(put_vec(cli, pool, o, "n", {1, 1, 1, 1}) == 0, "put n");
+    std::unique_ptr<Txn> ta;
+    CHECK(cli.begin(ta) == 0 && ta->add_vec(pool, o, "n", {1, 2, 3, 4}) == 0, "buffer add n");
+    CHECK(put_vec(cli, pool, o, "n", {100, 100, 100, 100}) == 0, "newer put n");
+    CHECK(ta->commit() == 0 && ta->add_result_vec(pool, o, "n", res) == 0 &&
+          res == I64v({101, 102, 103, 104}), "add over a newer PUT: " << vstr(res));
+  }
+
+  // Length mismatch and overflow in one element: distinct errors, nothing written.
+  {
+    ObjState b0, b1;
+    CHECK(put_i64(cli, pool, o, "len", 5) == 0, "put scalar len");
+    CHECK(obj_state(ioctx, o, b0) == 0, "state");
+    I64v r4;
+    int r = add_vec_one(cli, pool, o, "len", {1, 1, 1, 1});
+    CHECK(r == -EBADMSG, "4-vec onto a scalar base: r=" << r);
+    r = add_vec_one(cli, pool, o, "c", {1});
+    CHECK(r == -EBADMSG, "scalar onto a 4-vec base: r=" << r);
+    CHECK(put_vec(cli, pool, o, "ov", {0, INT64_MAX - 1, 0, 0}) == 0, "put ov");
+    CHECK(obj_state(ioctx, o, b0) == 0, "state");
+    std::unique_ptr<Txn> t;
+    CHECK(cli.begin(t) == 0 && t->add_vec(pool, o, "ov", {1, 2, 1, 1}) == 0 &&
+          t->add(pool, o, "other", 1) == 0, "buffer overflow");
+    r = t->commit();
+    CHECK(r == -ERANGE && t->stats().outcome == TxnOutcome::ABORTED, "overflow: r=" << r);
+    CHECK(obj_state(ioctx, o, b1) == 0 && same_state(b0, b1), "overflow wrote something");
+    CHECK(read_vec(cli, pool, o, "ov", v) == 0 && v == I64v({0, INT64_MAX - 1, 0, 0}),
+          "ov unchanged " << vstr(v));
+    // Raw: statuses name the key; delta size limits.
+    uint64_t ts = 0;
+    CHECK(cli.tso_client()->alloc_ts(ts) == 0, "alloc");
+    wire_cls::PrewriteOp p;
+    p.mutations = {add_vec_mut("len", {1, 2})};
+    p.primary = wire_cls::KeyRef{pool, o, "len"};
+    p.start_ts = ts;
+    wire_cls::PrewriteReply rep;
+    CHECK(raw_cls_write(ioctx, o, wire_cls::method::prewrite, p, rep) == 0 &&
+          rep.status == wire_cls::STATUS_ADD_BAD_BASE && rep.conflict_key == "len",
+          "raw bad base: " << int(rep.status));
+    p.mutations = {add_vec_mut("ov", {0, 2, 0, 0})};
+    p.primary.key = "ov";
+    CHECK(raw_cls_write(ioctx, o, wire_cls::method::prewrite, p, rep) == 0 &&
+          rep.status == wire_cls::STATUS_ADD_OVERFLOW && rep.conflict_key == "ov",
+          "raw overflow: " << int(rep.status));
+    CHECK(obj_state(ioctx, o, b1) == 0 && same_state(b0, b1), "refusals wrote something");
+    p.mutations = {add_vec_mut("z", I64v(33, 1))};
+    p.primary.key = "z";
+    CHECK(raw_cls_write(ioctx, o, wire_cls::method::prewrite, p, rep) == -EINVAL, "33 elements");
+    p.mutations[0].value.clear();
+    CHECK(raw_cls_write(ioctx, o, wire_cls::method::prewrite, p, rep) == -EINVAL, "empty delta");
+    p.mutations[0].value = wire_cls::encode_add_vec({1});
+    p.mutations[0].value.append("1234");
+    CHECK(raw_cls_write(ioctx, o, wire_cls::method::prewrite, p, rep) == -EINVAL, "12-byte delta");
+  }
+
+  // Inline results: at most 3 values in all ride in the reply (<= 64 bytes);
+  // re-sent prewrites answer the same values; more go through txn_values.
+  {
+    uint64_t ts = 0;
+    CHECK(cli.tso_client()->alloc_ts(ts) == 0, "alloc");
+    CHECK(put_vec(cli, pool, o, "i1", {10, 20}) == 0, "put i1");
+    wire_cls::PrewriteOp p;
+    p.mutations = {add_vec_mut("i1", {1, 2}), add_vec_mut("i2", {3})};
+    p.primary = wire_cls::KeyRef{pool, o, "i1"};
+    p.start_ts = ts;
+    p.ttl_ms = 600000;
+    wire_cls::PrewriteReply rep;
+    CHECK(raw_cls_write(ioctx, o, wire_cls::method::prewrite, p, rep) == 0 &&
+          rep.status == wire_cls::STATUS_OK && rep.add_results == I64v({11, 22, 3}),
+          "2+1 inline: " << int(rep.status) << " " << vstr(rep.add_results));
+    ceph::bufferlist enc;
+    rep.encode(enc);
+    CHECK(enc.length() <= 64, "reply " << enc.length() << " bytes");
+    CHECK(raw_cls_write(ioctx, o, wire_cls::method::prewrite, p, rep) == 0 &&
+          rep.status == wire_cls::STATUS_OK && rep.add_results == I64v({11, 22, 3}),
+          "re-sent: " << vstr(rep.add_results));
+    uint64_t cts = 0;
+    CHECK(cli.tso_client()->alloc_ts(cts) == 0, "alloc commit");
+    wire_cls::CommitOp c;
+    c.keys = {"i1", "i2"};
+    c.start_ts = ts;
+    c.commit_ts = cts;
+    wire_cls::CommitReply cr;
+    CHECK(raw_cls_write(ioctx, o, wire_cls::method::commit, c, cr) == 0 &&
+          cr.status == wire_cls::STATUS_OK, "commit");
+    CHECK(add_vec_one(cli, pool, o, "i1", {1, 1}) == 0, "newer add i1");
+    CHECK(raw_cls_write(ioctx, o, wire_cls::method::prewrite, p, rep) == 0 &&
+          rep.status == wire_cls::STATUS_ALREADY_COMMITTED && rep.add_results == I64v({11, 22, 3}),
+          "re-sent after commit and a newer add: " << vstr(rep.add_results));
+    // 4 values: none inline.
+    uint64_t ts2 = 0;
+    CHECK(cli.tso_client()->alloc_ts(ts2) == 0, "alloc");
+    p.mutations = {add_vec_mut("i3", {1, 2, 3, 4})};
+    p.primary.key = "i3";
+    p.start_ts = ts2;
+    CHECK(raw_cls_write(ioctx, o, wire_cls::method::prewrite, p, rep) == 0 &&
+          rep.status == wire_cls::STATUS_OK && rep.add_results.empty(), "4 values not inline");
+    wire_cls::RollbackOp rb;
+    rb.keys = {"i3"};
+    rb.start_ts = ts2;
+    wire_cls::RollbackReply rr;
+    CHECK(raw_cls_write(ioctx, o, wire_cls::method::rollback, rb, rr) == 0, "roll back i3");
+  }
+
+  // 16 writers on one 4-element key: exact sums, no aborts.
+  {
+    constexpr int kThreads = 16, kPer = 15;
+    const std::string hot = "t36.hot";
+    CHECK(put_one(cli, pool, hot, "w", "x") == 0, "warm hot");
+    std::atomic<int> fails{0};
+    std::vector<std::thread> th;
+    for (int i = 0; i < kThreads; ++i) {
+      th.emplace_back([&, i]() {
+        for (int j = 0; j < kPer; ++j) {
+          if (add_vec_one(cli, pool, hot, "v", {1, i, -1, 1000}) != 0) fails++;
+        }
+      });
+    }
+    for (auto& t : th) t.join();
+    const int64_t n = kThreads * kPer;
+    int64_t isum = 0;
+    for (int i = 0; i < kThreads; ++i) isum += int64_t(i) * kPer;
+    CHECK(read_vec(cli, pool, hot, "v", v) == 0, "read hot");
+    CHECK(fails == 0, fails << " of " << n << " vector adds failed");
+    CHECK(v == I64v({n, isum, -n, 1000 * n}), "hot sums " << vstr(v));
+  }
+  std::cout << "  PASS T36: vector add (n = 4 basics, folding, length mismatch, overflow in one "
+               "element, limits, inline results and retries, 16 writers on one 4-element key)\n";
+  return 0;
+}
+
+// T37: Client::run() with on_commit sees only the attempt that committed,
+// once, with add results available; never an aborted attempt, a failed body,
+// or an error. The async and optional_yield forms are covered in the async suite.
+int test_run_on_commit(Client& cli, const std::string& pool) {
+  const std::string o = "t37.oc";
+  CHECK(put_i64(cli, pool, o, "k", 0) == 0, "seed");
+  // Force one conflict: the first attempt reads k, then another txn writes it.
+  int attempts = 0, calls = 0;
+  int64_t seen = 0;
+  uint64_t seen_start = 0;
+  TxnStats st;
+  int r = cli.run(
+      [&](Txn& t) -> int {
+        ++attempts;
+        ceph::bufferlist bl;
+        bool f = false;
+        int rr = t.get(pool, o, "k", bl, f);
+        if (rr < 0) return rr;
+        if (attempts == 1 && put_i64(cli, pool, o, "k", 50) != 0) return -EIO;
+        rr = t.put(pool, o, "k", i64_bl(wire_cls::decode_add_value(bl) + 1));
+        if (rr < 0) return rr;
+        return t.add(pool, o, "ctr", 3);
+      },
+      [&](Txn& t) {
+        ++calls;
+        seen_start = t.start_ts();
+        if (t.add_result(pool, o, "ctr", seen) != 0) seen = -1;
+      },
+      20, {}, &st);
+  CHECK(r == 0 && attempts == 2 && st.retries == 1, "run: r=" << r << " attempts=" << attempts);
+  CHECK(calls == 1 && seen == 3 && seen_start == st.start_ts,
+        "on_commit calls=" << calls << " seen=" << seen);
+  int64_t k = 0;
+  CHECK(read_i64(cli, pool, o, "k", k) == 0 && k == 51, "k " << k);
+  // Error from the body, and every attempt aborted: never called.
+  calls = 0;
+  r = cli.run([&](Txn&) -> int { return -ENOENT; }, [&](Txn&) { ++calls; });
+  CHECK(r == -ENOENT && calls == 0, "failed body: r=" << r << " calls=" << calls);
+  r = cli.run([&](Txn&) -> int { return -ECANCELED; }, [&](Txn&) { ++calls; }, 3);
+  CHECK(r == -ECANCELED && calls == 0, "all aborted: r=" << r << " calls=" << calls);
+  // Read-only transaction: called once.
+  TxnOptions ro;
+  ro.read_only = true;
+  r = cli.run([&](Txn& t) -> int { ceph::bufferlist b; bool f; return t.get(pool, o, "k", b, f); },
+              [&](Txn&) { ++calls; }, 20, ro);
+  CHECK(r == 0 && calls == 1, "read-only: r=" << r << " calls=" << calls);
+  // An exception from on_commit propagates; the transaction is committed.
+  bool caught = false;
+  try {
+    cli.run([&](Txn& t) -> int { return t.add(pool, o, "ctr", 1); },
+            [&](Txn&) { throw std::runtime_error("oc"); });
+  } catch (const std::runtime_error&) {
+    caught = true;
+  }
+  CHECK(caught && read_i64(cli, pool, o, "ctr", k) == 0 && k == 4, "throwing on_commit " << k);
+  // Old signatures still compile and work.
+  CHECK(cli.run([&](Txn& t) -> int { return t.add(pool, o, "ctr", 1); }, 5) == 0, "old run");
+  std::cout << "  PASS T37: run() on_commit: committed attempt only (after a retry), "
+               "never on errors or aborts, read-only, exception propagates\n";
+  return 0;
+}
+
+// ---- Sequence log (LOCK_SEQ_APPEND) ----
+
+const std::string kSeq = "seq", kPfx = "e/", kTrimK = "trim";
+
+std::string ekey(uint64_t n) { return wire_cls::seq_entry_key(kPfx, n); }
+
+// One transaction appending `vals` to the log on `oid` (and nothing else).
+int append_vals(Client& cli, const std::string& pool, const std::string& oid,
+                const std::vector<std::string>& vals, uint64_t* first = nullptr,
+                TxnStats* st = nullptr, TxnOptions opts = {}) {
+  std::unique_ptr<Txn> t;
+  int r = cli.begin(t, opts);
+  if (r < 0) return r;
+  for (const auto& v : vals) {
+    ceph::bufferlist bl;
+    bl.append(v);
+    r = t->append(pool, oid, kSeq, kPfx, std::move(bl), kTrimK);
+    if (r < 0) return r;
+  }
+  r = t->commit();
+  if (st) *st = t->stats();
+  if (r == 0 && first) {
+    uint32_t cnt = 0;
+    r = t->append_result(pool, oid, kSeq, *first, cnt);
+    if (r == 0 && cnt != vals.size()) r = -EIO;
+  }
+  return r;
+}
+
+wire_cls::PrewriteMutation seq_mut(const std::vector<std::string>& vals,
+                                   const std::string& pfx = kPfx,
+                                   const std::string& trim = kTrimK) {
+  wire_cls::PrewriteMutation m;
+  m.key = kSeq;
+  m.lock_type = wire_cls::LOCK_SEQ_APPEND;
+  m.seq_prefix = pfx;
+  m.seq_trim_key = trim;
+  for (const auto& v : vals) {
+    ceph::bufferlist bl;
+    bl.append(v);
+    m.seq_entries.push_back(bl);
+  }
+  return m;
+}
+
+// The whole log at one snapshot; checks density and that numbers match.
+int read_log(Client& cli, const std::string& pool, const std::string& oid,
+             std::vector<std::string>& vals, uint64_t& last, uint64_t& trimmed,
+             uint64_t after = 0) {
+  vals.clear();
+  std::unique_ptr<Txn> t;
+  TxnOptions ro;
+  ro.read_only = true;
+  int r = cli.begin(t, ro);
+  if (r < 0) return r;
+  uint64_t cur = after;
+  for (;;) {
+    std::vector<LogEntry> es;
+    bool more = false;
+    r = t->log_list(pool, oid, kSeq, cur, 7, es, last, trimmed, &more);
+    if (r < 0) return r;
+    for (auto& e : es) {
+      if (e.seq != std::max(cur, trimmed) + 1) return -EDOM;
+      cur = e.seq;
+      vals.push_back(e.value.to_str());
+    }
+    if (!more) break;
+    if (es.empty()) return -EDOM;
+  }
+  if (std::max(cur, trimmed) != last && !(cur == after && after >= last)) return -EDOM;
+  return 0;
+}
+
+bool lock_of(librados::IoCtx& io, const std::string& oid, const std::string& key,
+             uint64_t start_ts) {
+  return has_lock(io, oid, key, start_ts);
+}
+
+// T38: numbering, k > 1, append_result (also through run()'s on_commit),
+// append next to put / add in 1PC, 2PC and Async Commit, the commit_ts raise
+// over a newer sequence version, client-side refusals, registry mismatch.
+int test_seq_basics(librados::Rados& rados, Client& cli, librados::IoCtx& ioctx,
+                    const Args& args) {
+  const std::string& pool = args.pool;
+  const std::string o = "t38.log";
+  CHECK(put_one(cli, pool, o, "w", "x") == 0 && put_one(cli, pool, o, "w", "y") == 0, "warm");
+  uint64_t first = 0;
+  CHECK(append_vals(cli, pool, o, {"a"}, &first) == 0 && first == 1, "first append " << first);
+  CHECK(append_vals(cli, pool, o, {"b"}, &first) == 0 && first == 2, "second " << first);
+  CHECK(append_vals(cli, pool, o, {"c", "d", "e"}, &first) == 0 && first == 3, "k=3 " << first);
+  std::vector<std::string> vals;
+  uint64_t last = 0, trimmed = 0;
+  CHECK(read_log(cli, pool, o, vals, last, trimmed) == 0 && last == 5 && trimmed == 0 &&
+        vals == std::vector<std::string>({"a", "b", "c", "d", "e"}), "log " << last);
+  // Plain reads see the layout: the sequence key is a counter, entries are keys.
+  int64_t n = 0;
+  CHECK(read_i64(cli, pool, o, kSeq, n) == 0 && n == 5, "seq key " << n);
+  {
+    ceph::bufferlist bl;
+    bool found = false;
+    CHECK(cli.snapshot_get(pool, o, ekey(4), bl, found) == 0 && found && bl.to_str() == "d",
+          "entry 4 by get");
+    std::map<std::string, ceph::bufferlist> items;
+    bool more = true;
+    CHECK(cli.snapshot_scan(pool, o, kPfx, items, 100, nullptr, &more) == 0 && !more &&
+          items.size() == 5 && items.begin()->first == ekey(1), "scan of the prefix");
+  }
+  // on_commit sees append_result; put and add in the same 1PC transaction.
+  {
+    uint64_t f = 0;
+    uint32_t c = 0;
+    int64_t ctr = 0;
+    TxnStats st;
+    int r = cli.run(
+        [&](Txn& t) -> int {
+          ceph::bufferlist b1, b2;
+          b1.append("f");
+          b2.append("g");
+          int rr = t.append(pool, o, kSeq, kPfx, b1, kTrimK);
+          if (rr == 0) rr = t.put_str(pool, o, "other", "v");
+          if (rr == 0) rr = t.add(pool, o, "ctr", 2);
+          if (rr == 0) rr = t.append(pool, o, kSeq, kPfx, b2, kTrimK);
+          return rr;
+        },
+        [&](Txn& t) {
+          if (t.append_result(pool, o, kSeq, f, c) != 0) f = 0;
+          if (t.add_result(pool, o, "ctr", ctr) != 0) ctr = -1;
+        },
+        20, {}, &st);
+    CHECK(r == 0 && f == 6 && c == 2 && ctr == 2 && st.used_one_pc,
+          "1PC append+put+add: r=" << r << " first=" << f << " count=" << c
+          << " 1pc=" << st.used_one_pc);
+  }
+  // 2PC and Async Commit across two objects.
+  for (int mode = 0; mode < 2; ++mode) {
+    ClientConfig cfg;
+    cfg.tso_domain = args.tso_domain;
+    cfg.enable_one_pc = false;
+    cfg.enable_async_commit = (mode == 1);
+    Client c2(&rados, cfg);
+    if (mode == 1) {
+      CHECK(c2.sync_object_max_ts(pool, o) == 0 &&
+            c2.sync_object_max_ts(pool, "t38.other") == 0, "sync max_ts");
+    }
+    std::unique_ptr<Txn> t;
+    CHECK(c2.begin(t) == 0, "begin");
+    ceph::bufferlist bl;
+    bl.append(mode ? "async" : "2pc");
+    CHECK(t->append(pool, o, kSeq, kPfx, bl, kTrimK) == 0 &&
+          t->add_vec(pool, "t38.other", "v", {1, 2, 3, 4}) == 0 &&
+          t->put_str(pool, "t38.other", "p", "q") == 0, "buffer");
+    CHECK(t->commit() == 0, (mode ? "Async" : "2PC") << " commit");
+    CHECK(mode == 0 || t->stats().used_async_commit, "Async Commit not used");
+    uint64_t f = 0;
+    uint32_t c = 0;
+    CHECK(t->append_result(pool, o, kSeq, f, c) == 0 && f == 8u + mode && c == 1,
+          "result " << f);
+  }
+  CHECK(read_log(cli, pool, o, vals, last, trimmed) == 0 && last == 9 &&
+        vals.back() == "async", "log after 2PC/Async " << last);
+  // commit_ts raised above a newer version of the sequence key.
+  {
+    std::unique_ptr<Txn> t;
+    CHECK(cli.begin(t) == 0, "begin old");
+    ceph::bufferlist bl;
+    bl.append("old");
+    CHECK(t->append(pool, o, kSeq, kPfx, bl, kTrimK) == 0, "buffer old");
+    TxnStats nst;
+    CHECK(append_vals(cli, pool, o, {"newer"}, nullptr, &nst) == 0, "newer append");
+    CHECK(t->commit() == 0 && t->stats().commit_ts > nst.commit_ts, "raise: "
+          << t->stats().commit_ts << " vs " << nst.commit_ts);
+    uint64_t f = 0;
+    uint32_t c = 0;
+    CHECK(t->append_result(pool, o, kSeq, f, c) == 0 && f == 11, "old start_ts appends after "
+          << f);
+  }
+  // Client-side refusals.
+  {
+    std::unique_ptr<Txn> t;
+    CHECK(cli.begin(t) == 0, "begin");
+    ceph::bufferlist bl, out;
+    bl.append("x");
+    bool found = false;
+    CHECK(t->append(pool, o, kSeq, kPfx, bl, kTrimK) == 0, "append");
+    CHECK(t->get(pool, o, kSeq, out, found) == -EINPROGRESS, "get seq");
+    CHECK(t->get(pool, o, ekey(1), out, found) == -EINPROGRESS, "get entry");
+    std::map<std::string, ceph::bufferlist> items;
+    CHECK(t->scan(pool, o, "e", items) == -EINPROGRESS, "scan over prefix");
+    CHECK(t->scan(pool, o, "s", items) == -EINPROGRESS, "scan over seq key");
+    CHECK(t->scan(pool, o, "w", items) == 0, "unrelated scan");
+    std::vector<LogEntry> es;
+    uint64_t l = 0, tr = 0;
+    CHECK(t->log_list(pool, o, kSeq, 0, 10, es, l, tr) == -EINPROGRESS, "log_list");
+    CHECK(t->log_trim(pool, o, kSeq, 1) == -EINPROGRESS, "log_trim");
+    CHECK(t->put_str(pool, o, ekey(99), "v") == -EINVAL, "put under prefix");
+    CHECK(t->put_str(pool, o, kSeq, "v") == -EINVAL, "put seq");
+    CHECK(t->add(pool, o, kSeq, 1) == -EINVAL, "add seq");
+    CHECK(t->lock_key(pool, o, kSeq) == -EINVAL, "lock_key seq");
+    CHECK(t->append(pool, o, kSeq, "f/", bl, kTrimK) == -EINVAL, "other prefix");
+    CHECK(t->append(pool, o, kSeq, kPfx, bl, "t2") == -EINVAL, "other trim key");
+    CHECK(t->append(pool, o, "s2", "e", bl) == -EINVAL, "nesting prefix");
+    CHECK(t->append(pool, o, "e/x", "q/", bl) == -EINVAL, "seq key under another prefix");
+    CHECK(t->append(pool, o, "s3", "s", bl) == -EINVAL, "seq key under its own prefix? no: "
+          "prefix covering a buffered seq key");
+    std::unique_ptr<Txn> t2;
+    CHECK(cli.begin(t2) == 0 && t2->put_str(pool, o, "e/zz", "v") == 0 &&
+          t2->append(pool, o, kSeq, kPfx, bl, kTrimK) == -EINVAL, "append over a buffered put");
+    CHECK(t2->append(pool, o, kSeq, "", bl) == -EINVAL, "empty prefix");
+    CHECK(t2->append(pool, o, "zz", "zz", bl) == -EINVAL, "seq key under prefix");
+    CHECK(t2->append(pool, o, "s4", "q/", bl, "q/t") == -EINVAL, "trim key under prefix");
+    t2->abort();
+    for (int k = 1; k < 256; ++k) {
+      CHECK(t->append(pool, o, kSeq, kPfx, bl, kTrimK) == 0, "append " << k);
+    }
+    CHECK(t->append(pool, o, kSeq, kPfx, bl, kTrimK) == -E2BIG, "257th entry");
+    t->abort();
+  }
+  // Registry: another prefix or trim key for the same sequence key fails.
+  {
+    std::unique_ptr<Txn> t;
+    ceph::bufferlist bl;
+    bl.append("x");
+    CHECK(cli.begin(t) == 0 && t->append(pool, o, kSeq, "f/", bl, kTrimK) == 0, "buffer");
+    int r = t->commit();
+    CHECK(r == -EINVAL, "registry prefix mismatch: " << r);
+    CHECK(cli.begin(t) == 0 && t->append(pool, o, kSeq, kPfx, bl) == 0, "buffer no trim");
+    r = t->commit();
+    CHECK(r == -EINVAL, "registry trim key mismatch: " << r);
+    // A non-counter sequence key: -EBADMSG.
+    CHECK(put_one(cli, pool, "t38.bad", kSeq, "abc") == 0, "put bad seq");
+    CHECK(cli.begin(t) == 0 && t->append(pool, "t38.bad", kSeq, kPfx, bl) == 0, "buffer bad");
+    r = t->commit();
+    CHECK(r == -EBADMSG, "bad base: " << r);
+  }
+  // A log read raises the object's max_ts to its read timestamp: a 1PC
+  // append that started earlier commits above it, so the read repeats.
+  {
+    CHECK(cli.sync_object_max_ts(pool, o) == 0, "sync");
+    std::unique_ptr<Txn> ta;
+    ceph::bufferlist bl;
+    bl.append("late");
+    CHECK(cli.begin(ta) == 0 && ta->append(pool, o, kSeq, kPfx, bl, kTrimK) == 0, "buffer late");
+    std::unique_ptr<Txn> rt;
+    TxnOptions ro;
+    ro.read_only = true;
+    CHECK(cli.begin(rt, ro) == 0 && rt->start_ts() > ta->start_ts(), "reader");
+    std::vector<LogEntry> e1, e2;
+    uint64_t l1 = 0, l2 = 0, t1 = 0, t2 = 0;
+    CHECK(rt->log_list(pool, o, kSeq, 0, 100, e1, l1, t1) == 0, "first read");
+    CHECK(ta->commit() == 0 && ta->stats().used_one_pc, "late 1PC append");
+    CHECK(ta->stats().commit_ts > rt->start_ts(), "1PC append committed at "
+          << ta->stats().commit_ts << " <= read_ts " << rt->start_ts());
+    CHECK(rt->log_list(pool, o, kSeq, 0, 100, e2, l2, t2) == 0 && l2 == l1 &&
+          e2.size() == e1.size(), "repeated read changed: last " << l1 << " -> " << l2);
+  }
+  // An empty log.
+  {
+    LogListResult lr;
+    CHECK(cli.snapshot_log_list(pool, "t38.none", kSeq, 0, 10, lr) == 0 && lr.last == 0 &&
+          lr.entries.empty() && lr.read_ts > 0, "absent object");
+    CHECK(cli.snapshot_log_list(pool, o, "noseq", 0, 10, lr) == 0 && lr.last == 0 &&
+          lr.entries.empty(), "never appended");
+  }
+  std::cout << "  PASS T38: sequence log numbering, k > 1, results (also via on_commit), "
+               "with put / add in 1PC, 2PC, Async Commit, commit_ts raise, refusals, registry\n";
+  return 0;
+}
+
+// T39: the class side: re-sent prewrites, rollback and reuse of numbers,
+// group resolution named by either key (commit, rollback, resolve_lock),
+// expiry rollback by check_txn_status, foreign lock on an entry key, the
+// overlapped-rollback flag on the sequence key and an entry key, group-form
+// locks undecodable by older code, unknown stored lock types.
+int test_seq_class(Client& cli, librados::IoCtx& ioctx, const std::string& pool) {
+  const std::string o = "t39.log";
+  CHECK(put_one(cli, pool, o, "w", "x") == 0 && put_one(cli, pool, o, "w", "y") == 0, "warm");
+  CHECK(append_vals(cli, pool, o, {"a", "b"}) == 0, "seed");
+  auto alloc = [&]() { uint64_t ts = 0; cli.tso_client()->alloc_ts(ts); return ts; };
+  auto prewrite = [&](uint64_t ts, const std::vector<std::string>& vals, uint64_t ttl,
+                      wire_cls::PrewriteReply& rep, const std::string& pfx = kPfx) {
+    wire_cls::PrewriteOp p;
+    p.mutations = {seq_mut(vals, pfx)};
+    p.primary = wire_cls::KeyRef{pool, o, kSeq};
+    p.start_ts = ts;
+    p.ttl_ms = ttl;
+    rep = {};
+    return raw_cls_write(ioctx, o, wire_cls::method::prewrite, p, rep);
+  };
+  wire_cls::PrewriteReply rep;
+  // Lock, re-send (same numbers, nothing changed), roll back by naming an
+  // entry key: the whole group goes; the next append reuses the numbers.
+  uint64_t ts = alloc();
+  CHECK(prewrite(ts, {"c", "d"}, 600000, rep) == 0 && rep.status == wire_cls::STATUS_OK &&
+        rep.add_results == std::vector<int64_t>({3}), "lock group: " << int(rep.status));
+  CHECK(lock_of(ioctx, o, kSeq, ts) && lock_of(ioctx, o, ekey(3), ts) &&
+        lock_of(ioctx, o, ekey(4), ts), "group locks written");
+  ObjState s0, s1;
+  CHECK(obj_state(ioctx, o, s0) == 0, "state");
+  CHECK(prewrite(ts, {"c", "d"}, 600000, rep) == 0 && rep.status == wire_cls::STATUS_OK &&
+        rep.add_results == std::vector<int64_t>({3}), "re-sent: " << int(rep.status));
+  CHECK(obj_state(ioctx, o, s1) == 0 && same_state(s0, s1), "re-send changed something");
+  // Another appender meets the sequence lock.
+  uint64_t ts_b = alloc();
+  CHECK(prewrite(ts_b, {"x"}, 600000, rep) == 0 && rep.status == wire_cls::STATUS_LOCKED &&
+        rep.conflict_key == kSeq, "second appender: " << int(rep.status));
+  {
+    wire_cls::RollbackOp rb;
+    rb.keys = {ekey(4)};
+    rb.start_ts = ts;
+    wire_cls::RollbackReply rr;
+    CHECK(raw_cls_write(ioctx, o, wire_cls::method::rollback, rb, rr) == 0 &&
+          rr.status == wire_cls::STATUS_OK, "rollback by entry key");
+  }
+  CHECK(!lock_of(ioctx, o, kSeq, ts) && !lock_of(ioctx, o, ekey(3), ts) &&
+        !lock_of(ioctx, o, ekey(4), ts), "group not rolled back as a whole");
+  CHECK(prewrite(ts, {"c", "d"}, 600000, rep) == 0 &&
+        rep.status == wire_cls::STATUS_ROLLBACK_EXISTS, "re-sent after rollback: "
+        << int(rep.status));
+  uint64_t first = 0;
+  CHECK(append_vals(cli, pool, o, {"C", "D"}, &first) == 0 && first == 3, "reuse " << first);
+  std::vector<std::string> vals;
+  uint64_t last = 0, trimmed = 0;
+  CHECK(read_log(cli, pool, o, vals, last, trimmed) == 0 && last == 4 &&
+        vals == std::vector<std::string>({"a", "b", "C", "D"}), "after reuse " << last);
+
+  // Commit naming only the sequence key commits the entries; re-sent
+  // prewrite after the commit (and after a newer append) answers the same.
+  ts = alloc();
+  CHECK(prewrite(ts, {"e", "f", "g"}, 600000, rep) == 0 && rep.status == wire_cls::STATUS_OK &&
+        rep.add_results == std::vector<int64_t>({5}), "lock 2");
+  {
+    wire_cls::CommitOp c;
+    c.keys = {kSeq};
+    c.start_ts = ts;
+    c.commit_ts = alloc();
+    wire_cls::CommitReply cr;
+    CHECK(raw_cls_write(ioctx, o, wire_cls::method::commit, c, cr) == 0 &&
+          cr.status == wire_cls::STATUS_OK, "commit by seq key");
+  }
+  CHECK(!lock_of(ioctx, o, ekey(5), ts) && !lock_of(ioctx, o, ekey(7), ts), "entries left locked");
+  CHECK(append_vals(cli, pool, o, {"h"}) == 0, "newer append");
+  CHECK(prewrite(ts, {"e", "f", "g"}, 600000, rep) == 0 &&
+        rep.status == wire_cls::STATUS_ALREADY_COMMITTED &&
+        rep.add_results == std::vector<int64_t>({5}), "re-sent after commit: "
+        << int(rep.status) << " " << (rep.add_results.empty() ? -1 : rep.add_results[0]));
+
+  // resolve_lock naming an entry key: commit and rollback of the group.
+  for (int mode = 0; mode < 2; ++mode) {
+    ts = alloc();
+    CHECK(prewrite(ts, {"i", "j"}, 600000, rep) == 0 && rep.status == wire_cls::STATUS_OK,
+          "lock 3");
+    const uint64_t f = rep.add_results.at(0);
+    wire_cls::ResolveLockOp rl;
+    rl.key = ekey(f + 1);
+    rl.start_ts = ts;
+    rl.commit_ts = mode == 0 ? alloc() : 0;
+    wire_cls::ResolveLockReply rr;
+    CHECK(raw_cls_write(ioctx, o, wire_cls::method::resolve_lock, rl, rr) == 0 &&
+          rr.status == wire_cls::STATUS_OK, "resolve_lock mode " << mode);
+    CHECK(!lock_of(ioctx, o, kSeq, ts) && !lock_of(ioctx, o, ekey(f), ts) &&
+          !lock_of(ioctx, o, ekey(f + 1), ts), "resolve_lock left part of the group");
+  }
+  CHECK(read_log(cli, pool, o, vals, last, trimmed) == 0 && last == 10 &&
+        vals[8] == "i" && vals[9] == "j", "after resolve_lock " << last);
+
+  // A commit_ts below an entry lock's min_commit_ts is refused for the group.
+  ts = alloc();
+  CHECK(prewrite(ts, {"k"}, 600000, rep) == 0 && rep.status == wire_cls::STATUS_OK, "lock 4");
+  {
+    wire_cls::CommitOp c;
+    c.keys = {ekey(11)};
+    c.start_ts = ts;
+    c.commit_ts = rep.min_commit_ts; // allowed: >= min
+    wire_cls::CommitReply cr;
+    CHECK(raw_cls_write(ioctx, o, wire_cls::method::commit, c, cr) == 0 &&
+          cr.status == wire_cls::STATUS_OK, "commit by entry key");
+    CHECK(!lock_of(ioctx, o, kSeq, ts), "seq lock left");
+  }
+
+  // Expiry: check_txn_status rolls back the whole group; a reader resolves it.
+  ts = alloc();
+  CHECK(prewrite(ts, {"dead1", "dead2"}, 100, rep) == 0 && rep.status == wire_cls::STATUS_OK,
+        "short-ttl lock");
+  std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+  {
+    wire_cls::CheckTxnStatusOp ct;
+    ct.key = kSeq;
+    ct.start_ts = ts;
+    ct.current_ts = alloc();
+    wire_cls::CheckTxnStatusReply cr;
+    CHECK(raw_cls_write(ioctx, o, wire_cls::method::check_txn_status, ct, cr) == 0 &&
+          cr.status == wire_cls::STATUS_ROLLED_BACK, "expiry: " << int(cr.status));
+    CHECK(!lock_of(ioctx, o, ekey(12), ts) && !lock_of(ioctx, o, ekey(13), ts),
+          "expiry left entry locks");
+  }
+  ts = alloc();
+  CHECK(prewrite(ts, {"dead3"}, 100, rep) == 0 && rep.status == wire_cls::STATUS_OK, "lock 5");
+  std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+  CHECK(read_log(cli, pool, o, vals, last, trimmed) == 0 && last == 11, "reader resolved "
+        << last);
+  CHECK(!lock_of(ioctx, o, ekey(12), ts), "reader left the entry lock");
+
+  // Foreign lock on an entry key: LOCKED naming it, nothing written.
+  {
+    uint64_t fts = alloc();
+    wire_cls::PrewriteOp p;
+    wire_cls::PrewriteMutation m;
+    m.key = ekey(12);
+    m.lock_type = wire_cls::LOCK_PUT;
+    m.value.append("rogue");
+    p.mutations = {m};
+    p.primary = wire_cls::KeyRef{pool, o, ekey(12)};
+    p.start_ts = fts;
+    p.ttl_ms = 600000;
+    CHECK(raw_cls_write(ioctx, o, wire_cls::method::prewrite, p, rep) == 0 &&
+          rep.status == wire_cls::STATUS_OK, "rogue lock");
+    CHECK(obj_state(ioctx, o, s0) == 0, "state");
+    CHECK(prewrite(alloc(), {"z"}, 600000, rep) == 0 &&
+          rep.status == wire_cls::STATUS_LOCKED && rep.conflict_key == ekey(12),
+          "entry lock conflict: " << int(rep.status) << " " << rep.conflict_key);
+    CHECK(obj_state(ioctx, o, s1) == 0 && same_state(s0, s1), "refusal wrote something");
+    wire_cls::RollbackOp rb;
+    rb.keys = {ekey(12)};
+    rb.start_ts = fts;
+    wire_cls::RollbackReply rr;
+    CHECK(raw_cls_write(ioctx, o, wire_cls::method::rollback, rb, rr) == 0, "rogue rollback");
+  }
+
+  // Overlapped rollback: a rollback of a transaction whose start_ts equals
+  // the commit_ts of an append keeps the committed records, flagged.
+  {
+    const uint64_t ts1 = alloc();
+    CHECK(prewrite(ts1, {"ov"}, 600000, rep) == 0 && rep.status == wire_cls::STATUS_OK,
+          "lock ov");
+    const uint64_t f = rep.add_results.at(0);
+    const uint64_t cts = alloc();
+    wire_cls::CommitOp c;
+    c.keys = {kSeq};
+    c.start_ts = ts1;
+    c.commit_ts = cts;
+    wire_cls::CommitReply cr;
+    CHECK(raw_cls_write(ioctx, o, wire_cls::method::commit, c, cr) == 0 &&
+          cr.status == wire_cls::STATUS_OK, "commit ov");
+    wire_cls::RollbackOp rb;
+    rb.keys = {kSeq, ekey(f)};
+    rb.start_ts = cts;
+    wire_cls::RollbackReply rr;
+    CHECK(raw_cls_write(ioctx, o, wire_cls::method::rollback, rb, rr) == 0 &&
+          rr.status == wire_cls::STATUS_OK, "overlapped rollback");
+    std::set<std::string> keys;
+    CHECK(omap_keys(ioctx, o, keys) == 0, "omap");
+    for (const std::string& k : {kSeq, ekey(f)}) {
+      wire_cls::TxnValuesOp q;
+      q.start_ts = ts1;
+      q.keys = {k};
+      wire_cls::TxnValuesReply qr;
+      CHECK(raw_cls_read(ioctx, o, wire_cls::method::txn_values, q, qr) == 0 &&
+            qr.status.at(0) == wire_cls::STATUS_COMMITTED, "commit kept on " << k);
+      // The record at cts carries the flag.
+      std::map<std::string, ceph::bufferlist> vals2;
+      char lb[12];
+      std::snprintf(lb, sizeof(lb), "%08zx:", k.size());
+      char tb[20];
+      std::snprintf(tb, sizeof(tb), "%016llx", (unsigned long long)~cts);
+      const std::string wk = std::string("W:") + lb + k + ":" + tb;
+      CHECK(ioctx.omap_get_vals_by_keys(o, {wk}, &vals2) == 0 && vals2.count(wk), "W " << k);
+      wire_cls::WriteRecord w;
+      CHECK(wire_cls::wire::decode_full(vals2[wk], w) && w.overlapped_rollback &&
+            w.write_type == wire_cls::WRITE_PUT, "overlapped flag on " << k);
+    }
+    CHECK(read_log(cli, pool, o, vals, last, trimmed) == 0 && last == f && vals.back() == "ov",
+          "log after overlapped rollback");
+  }
+
+  // 1PC bound refusal: nothing written, no numbers taken.
+  {
+    CHECK(cli.sync_object_max_ts(pool, o) == 0, "sync");
+    const uint64_t bts = alloc();
+    LogListResult lr;
+    CHECK(cli.snapshot_log_list(pool, o, kSeq, 0, 0, lr) == 0 && lr.read_ts > bts,
+          "raise max_ts above start_ts");
+    wire_cls::PrewriteOp p;
+    p.mutations = {seq_mut({"bound"})};
+    p.primary = wire_cls::KeyRef{pool, o, kSeq};
+    p.start_ts = bts;
+    p.try_one_pc = true;
+    p.refuse_one_pc_bound = true;
+    p.max_commit_ts = bts + 1;
+    CHECK(obj_state(ioctx, o, s0) == 0, "state");
+    CHECK(raw_cls_write(ioctx, o, wire_cls::method::prewrite, p, rep) == 0 &&
+          rep.status == wire_cls::STATUS_ONE_PC_BOUND && rep.add_results.empty(),
+          "bound refusal: " << int(rep.status));
+    CHECK(obj_state(ioctx, o, s1) == 0 && same_state(s0, s1), "bound refusal wrote something");
+  }
+
+  // Group-form locks: an older decoder (max struct_v 1) fails on them; the
+  // replies clients get carry no group fields; an unknown stored lock type is
+  // an error wherever a lock is resolved.
+  {
+    ts = alloc();
+    CHECK(prewrite(ts, {"g1"}, 600000, rep) == 0 && rep.status == wire_cls::STATUS_OK, "lock g");
+    const uint64_t f = rep.add_results.at(0);
+    for (const std::string& k : {kSeq, ekey(f)}) {
+      char lb[12];
+      std::snprintf(lb, sizeof(lb), "%08zx:", k.size());
+      const std::string lk = std::string("L:") + lb + k;
+      std::map<std::string, ceph::bufferlist> lv;
+      CHECK(ioctx.omap_get_vals_by_keys(o, {lk}, &lv) == 0 && lv.count(lk), "L " << k);
+      auto it = lv[lk].cbegin();
+      bool old_ok = wire_cls::wire::decode_envelope(
+          it, 1, [](uint8_t, ceph::bufferlist::const_iterator&) { return true; });
+      CHECK(!old_ok, "an older decoder accepts the group lock on " << k);
+      wire_cls::LockRecord full;
+      CHECK(wire_cls::wire::decode_full(lv[lk], full) &&
+            full.seq_role == (k == kSeq ? wire_cls::SEQ_HEAD : wire_cls::SEQ_ENTRY), "role");
+      wire_cls::GetLockOp gl;
+      gl.key = k;
+      gl.start_ts = ts;
+      wire_cls::GetLockReply gr;
+      CHECK(raw_cls_read(ioctx, o, wire_cls::method::get_lock, gl, gr) == 0 &&
+            gr.lock.seq_role == wire_cls::SEQ_NONE, "get_lock reply carries group fields");
+      ceph::bufferlist enc;
+      gr.lock.encode(enc);
+      CHECK(enc[0] == 1, "get_lock reply lock is not v1");
+    }
+    wire_cls::RollbackOp rb;
+    rb.keys = {kSeq};
+    rb.start_ts = ts;
+    wire_cls::RollbackReply rr;
+    CHECK(raw_cls_write(ioctx, o, wire_cls::method::rollback, rb, rr) == 0, "rollback g");
+
+    // Unknown lock type 9 on key "u".
+    const uint64_t uts = alloc();
+    wire_cls::LockRecord ul;
+    ul.primary = wire_cls::KeyRef{pool, o, "u"};
+    ul.start_ts = uts;
+    ul.ttl_ms = 1;
+    ul.created_ms = 1;
+    ul.lock_type = 9;
+    ul.min_commit_ts = uts + 1;
+    ceph::bufferlist ubl;
+    ul.encode(ubl);
+    const std::string ulk = "L:00000001:u";
+    CHECK(ioctx.omap_set(o, {{ulk, ubl}}) == 0, "plant unknown lock");
+    wire_cls::CommitOp c;
+    c.keys = {"u"};
+    c.start_ts = uts;
+    c.commit_ts = alloc();
+    wire_cls::CommitReply cr;
+    CHECK(raw_cls_write(ioctx, o, wire_cls::method::commit, c, cr) == -EIO, "commit unknown");
+    rb.keys = {"u"};
+    rb.start_ts = uts;
+    CHECK(raw_cls_write(ioctx, o, wire_cls::method::rollback, rb, rr) == -EIO, "rollback unknown");
+    wire_cls::ResolveLockOp rl;
+    rl.key = "u";
+    rl.start_ts = uts;
+    wire_cls::ResolveLockReply rlr;
+    CHECK(raw_cls_write(ioctx, o, wire_cls::method::resolve_lock, rl, rlr) == -EIO,
+          "resolve_lock rollback unknown");
+    rl.commit_ts = alloc();
+    CHECK(raw_cls_write(ioctx, o, wire_cls::method::resolve_lock, rl, rlr) == -EIO,
+          "resolve_lock commit unknown");
+    wire_cls::CheckTxnStatusOp ct;
+    ct.key = "u";
+    ct.start_ts = uts;
+    ct.current_ts = alloc();
+    wire_cls::CheckTxnStatusReply ctr;
+    CHECK(raw_cls_write(ioctx, o, wire_cls::method::check_txn_status, ct, ctr) == -EIO,
+          "check_txn_status expiry of unknown");
+    CHECK(ioctx.omap_rm_keys(o, {ulk}) == 0, "remove planted lock");
+  }
+  std::cout << "  PASS T39: re-sent prewrites, rollback and reuse, group commit / rollback / "
+               "resolve_lock / expiry from either key, entry-key lock conflict, overlapped "
+               "rollback on both keys, group locks fail older decoders, unknown lock types -EIO\n";
+  return 0;
+}
+
+// T40: 16 concurrent single-object appenders (1PC): no aborts, dense numbers,
+// every value once, results distinct; a stalled 2PC appender (raw prewrite,
+// commit 300 ms later, new commit_ts when a reader pushed it), a cursor
+// consumer, a trimmer and a plain scan reader (two scans per snapshot) run
+// meanwhile.
+int test_seq_concurrency(Client& cli, librados::IoCtx& ioctx, const std::string& pool) {
+  const std::string o = "t40.log";
+  CHECK(put_one(cli, pool, o, "w", "x") == 0 && put_one(cli, pool, o, "w", "y") == 0, "warm");
+  constexpr int kThreads = 16, kPer = 15, kStalled = 4;
+  constexpr uint64_t kTotal = kThreads * kPer + kStalled;
+  std::atomic<int> fails{0}, one_pc{0}, waited{0}, writers_left{kThreads + 1};
+  std::mutex mu;
+  std::set<uint64_t> firsts;
+  std::vector<std::thread> th;
+  for (int i = 0; i < kThreads; ++i) {
+    th.emplace_back([&, i]() {
+      for (int j = 0; j < kPer; ++j) {
+        uint64_t f = 0;
+        TxnStats st;
+        const std::string v = std::to_string(i) + ":" + std::to_string(j);
+        const auto a0 = std::chrono::steady_clock::now();
+        if (append_vals(cli, pool, o, {v}, &f, &st) != 0) {
+          fails++;
+          continue;
+        }
+        if (st.used_one_pc) one_pc++;
+        // Slower than 150 ms: it met the stalled appender's lock.
+        if (std::chrono::steady_clock::now() - a0 > std::chrono::milliseconds(150)) waited++;
+        {
+          std::lock_guard<std::mutex> lk(mu);
+          if (!firsts.insert(f).second) fails += 1000;
+        }
+        // Paced so that the consumer, trimmer, scanner and stalled appender
+        // overlap the writers.
+        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+      }
+      writers_left--;
+    });
+  }
+  // Stalled 2PC appender: holds the sequence lock (and its entry lock) for
+  // 300 ms; readers meet it and push its min_commit_ts.
+  std::atomic<int> stall_err{0}, stall_expired{0}, stall_locked{0}, stall_overlap{0};
+  std::string stall_msg;
+  std::thread staller([&]() {
+    for (int j = 0; j < kStalled && !stall_err; ++j) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(j ? 100 : 20));
+      uint64_t ts = 0;
+      if (cli.tso_client()->alloc_ts(ts) != 0) { stall_err++; stall_msg = "alloc"; break; }
+      wire_cls::PrewriteOp p;
+      p.mutations = {seq_mut({"s:" + std::to_string(j)})};
+      p.primary = wire_cls::KeyRef{pool, o, kSeq};
+      p.start_ts = ts;
+      p.ttl_ms = 20000;
+      wire_cls::PrewriteReply pr;
+      int a = 0;
+      for (;; ++a) {
+        pr = {};
+        int r = raw_cls_write(ioctx, o, wire_cls::method::prewrite, p, pr);
+        if (r == 0 && pr.status == wire_cls::STATUS_OK) break;
+        if (r == 0 && pr.status == wire_cls::STATUS_LOCKED && a < 400) {
+          // A 1PC appender's lock exists only within one call: this is a
+          // fallback lock; wait for it.
+          stall_locked++;
+          std::this_thread::sleep_for(std::chrono::milliseconds(5));
+          continue;
+        }
+        stall_err++;
+        stall_msg = "prewrite r=" + std::to_string(r) + " st=" + std::to_string(pr.status);
+        break;
+      }
+      if (stall_err) break;
+      if (pr.add_results.size() != 1) { stall_err++; stall_msg = "no result"; break; }
+      {
+        std::lock_guard<std::mutex> lk(mu);
+        if (!firsts.insert(static_cast<uint64_t>(pr.add_results[0])).second) fails += 1000;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(300));
+      if (writers_left.load() > 1) stall_overlap++; // 1PC appenders still running
+      for (a = 0;; ++a) {
+        wire_cls::CommitOp c;
+        c.keys = {kSeq};
+        c.start_ts = ts;
+        if (cli.tso_client()->alloc_ts(c.commit_ts) != 0) { stall_err++; stall_msg = "alloc"; break; }
+        wire_cls::CommitReply cr;
+        int r = raw_cls_write(ioctx, o, wire_cls::method::commit, c, cr);
+        if (r == 0 && cr.status == wire_cls::STATUS_OK) break;
+        if (r == 0 && cr.status == wire_cls::STATUS_COMMIT_TS_EXPIRED && a < 20) {
+          stall_expired++;
+          continue;
+        }
+        stall_err++;
+        stall_msg = "commit r=" + std::to_string(r) + " st=" + std::to_string(cr.status);
+        break;
+      }
+    }
+    writers_left--;
+  });
+  // Cursor consumer: reads after its cursor; numbers consecutive unless the
+  // trim point passed the cursor. Remembers what it read for each number.
+  std::map<uint64_t, std::string> consumed_vals;
+  std::atomic<int> consumer_err{0}, consumed{0}, scan_err{0}, scans{0}, skipped{0};
+  std::string consumer_msg;
+  std::thread consumer([&]() {
+    uint64_t cursor = 0;
+    for (;;) {
+      const bool final_pass = writers_left.load() == 0;
+      LogListResult lr;
+      // Slow on purpose, so that trims overtake the cursor.
+      if (!final_pass) std::this_thread::sleep_for(std::chrono::milliseconds(30));
+      int r = cli.snapshot_log_list(pool, o, kSeq, cursor, final_pass ? 50 : 3, lr);
+      if (r < 0) { consumer_err++; consumer_msg = "r=" + std::to_string(r); return; }
+      uint64_t expect = std::max(cursor, lr.trimmed_through) + 1;
+      if (lr.trimmed_through > cursor) skipped += lr.trimmed_through - cursor;
+      for (const auto& e : lr.entries) {
+        if (e.seq != expect++) { consumer_err++; consumer_msg = "gap at " + std::to_string(e.seq); return; }
+        consumed_vals[e.seq] = e.value.to_str();
+        consumed++;
+      }
+      if (!lr.entries.empty()) cursor = lr.entries.back().seq;
+      else cursor = std::max(cursor, lr.trimmed_through);
+      if (lr.entries.empty() && !lr.more && cursor != lr.last) {
+        consumer_err++; consumer_msg = "stuck"; return;
+      }
+      if (final_pass && !lr.more) {
+        if (cursor != kTotal) { consumer_err++; consumer_msg = "end " + std::to_string(cursor); }
+        return;
+      }
+    }
+  });
+  // Trimmer: trims to last - 5 every 20 ms.
+  std::atomic<int> trims{0}, trim_err{0};
+  std::thread trimmer([&]() {
+    while (writers_left.load() > 0) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      int r = cli.run([&](Txn& t) -> int {
+        std::vector<LogEntry> es;
+        uint64_t l = 0, tr = 0;
+        int rr = t.log_list(pool, o, kSeq, 0, 0, es, l, tr);
+        if (rr < 0) return rr;
+        if (l <= 5) return 0;
+        return t.log_trim(pool, o, kSeq, l - 5);
+      });
+      if (r == 0) trims++; else trim_err++;
+    }
+  });
+  // Plain scan reader: one read-only transaction reads the log and scans
+  // the prefix twice; the scan must hold every number in (trim, last] and
+  // none above last, and both scans must be equal (repeatable read).
+  std::atomic<int> rescans{0};
+  std::thread scanner([&]() {
+    while (writers_left.load() > 0) {
+      std::unique_ptr<Txn> t;
+      TxnOptions ro;
+      ro.read_only = true;
+      if (cli.begin(t, ro) != 0) { scan_err++; return; }
+      std::vector<LogEntry> es;
+      uint64_t l = 0, tr = 0;
+      if (t->log_list(pool, o, kSeq, 0, 0, es, l, tr) != 0) { scan_err++; return; }
+      auto scan_all = [&](std::map<uint64_t, std::string>& out) -> int {
+        std::map<std::string, ceph::bufferlist> items;
+        std::string after;
+        for (;;) {
+          bool more = false;
+          if (t->scan(pool, o, kPfx, items, 100, after, &more) != 0) return -1;
+          for (auto& [k, v] : items) {
+            uint64_t n = 0;
+            if (!wire_cls::parse_seq_entry_key(kPfx, k, n)) return -1;
+            out[n] = v.to_str();
+            after = k;
+          }
+          if (!more) return 0;
+        }
+      };
+      std::map<uint64_t, std::string> first_scan, second_scan;
+      if (scan_all(first_scan) != 0) { scan_err++; return; }
+      std::this_thread::sleep_for(std::chrono::milliseconds(15));
+      if (scan_all(second_scan) != 0 || second_scan != first_scan) { scan_err++; return; }
+      rescans++;
+      std::set<uint64_t> nums;
+      for (auto& kv : first_scan) nums.insert(kv.first);
+      for (uint64_t n = tr + 1; n <= l; ++n) {
+        if (!nums.count(n)) { scan_err++; return; }
+      }
+      if (!nums.empty() && *nums.rbegin() > l) { scan_err++; return; }
+      scans++;
+    }
+  });
+  for (auto& t : th) t.join();
+  staller.join();
+  consumer.join();
+  trimmer.join();
+  scanner.join();
+  CHECK(fails == 0, fails << " appends failed or repeated a number");
+  CHECK(stall_err == 0, "stalled appender: " << stall_msg);
+  CHECK(stall_overlap >= 2 && waited > 0, "stalled locks overlapped the appenders "
+        << stall_overlap << " times, " << waited << " appends waited");
+  CHECK(consumer_err == 0, "consumer: " << consumer_msg);
+  CHECK(scan_err == 0, "scan reader saw an inconsistent snapshot");
+  CHECK(trim_err == 0 && trims > 0, "trims " << trims << " errors " << trim_err);
+  std::vector<std::string> vals;
+  uint64_t last = 0, trimmed = 0;
+  CHECK(read_log(cli, pool, o, vals, last, trimmed) == 0 && last == kTotal,
+        "last " << last);
+  CHECK(firsts.size() == kTotal && *firsts.begin() == 1 &&
+        *firsts.rbegin() == kTotal, "results not 1..N");
+  // Every value exactly once: read all entries by get (also the trimmed ones,
+  // not yet collected).
+  std::set<std::string> seen;
+  for (uint64_t n = 1; n <= last; ++n) {
+    ceph::bufferlist bl;
+    bool found = false;
+    CHECK(cli.snapshot_get(pool, o, ekey(n), bl, found) == 0 && found, "entry " << n);
+    CHECK(seen.insert(bl.to_str()).second, "value twice: " << bl.to_str());
+    auto it = consumed_vals.find(n);
+    CHECK(it == consumed_vals.end() || it->second == bl.to_str(),
+          "consumer read " << n << " as " << it->second << ", now " << bl.to_str());
+  }
+  std::cout << "  PASS T40: " << kThreads << " x " << kPer << " appends (" << one_pc
+            << " in 1PC, " << waited << " waited for a lock, no aborts) and " << kStalled
+            << " stalled 2PC appends (" << stall_overlap << " while appenders ran, " << stall_expired << " new commit_ts after a push, "
+            << stall_locked << " prewrite waits), dense; consumer read " << consumed
+            << " entries, same content later, and skipped " << skipped << " trimmed ones, "
+            << trims << " trims, " << scans << " consistent scan snapshots (" << rescans
+            << " repeated)\n";
+  (void)ioctx;
+  return 0;
+}
+
+// T41: trim then GC. Trim never moves backwards and not past the last
+// number; GC removes exactly the entries at or below the trim point at its
+// safe point (all their records), keeps the rest; the registry is found by
+// gc_object; the log reads the same before and after.
+int test_seq_trim_gc(Client& cli, librados::IoCtx& ioctx, const std::string& pool) {
+  const std::string o = "t41.log";
+  CHECK(put_one(cli, pool, o, "w", "x") == 0, "warm");
+  for (int i = 1; i <= 10; ++i) {
+    CHECK(append_vals(cli, pool, o, {"v" + std::to_string(i)}) == 0, "append " << i);
+  }
+  auto trim = [&](uint64_t through) {
+    return cli.run([&](Txn& t) -> int { return t.log_trim(pool, o, kSeq, through); });
+  };
+  CHECK(trim(6) == 0, "trim 6");
+  CHECK(trim(3) == 0, "trim backwards is a no-op");
+  CHECK(trim(11) == -ERANGE, "trim past last");
+  int64_t tv = 0;
+  CHECK(read_i64(cli, pool, o, kTrimK, tv) == 0 && tv == 6, "trim key " << tv);
+  {
+    // Two concurrent trims conflict on the trim key: the later one aborts.
+    std::unique_ptr<Txn> a, b;
+    CHECK(cli.begin(a) == 0 && cli.begin(b) == 0, "begin");
+    CHECK(a->log_trim(pool, o, kSeq, 7) == 0 && b->log_trim(pool, o, kSeq, 8) == 0, "buffer");
+    CHECK(b->commit() == 0, "b commits");
+    int r = a->commit();
+    CHECK(r == -ECANCELED, "a must conflict: " << r);
+    // A trim in the transaction hides the entries it trims from its own reads.
+    std::unique_ptr<Txn> t;
+    CHECK(cli.begin(t) == 0 && t->log_trim(pool, o, kSeq, 9) == 0, "buffer 9");
+    std::vector<LogEntry> es;
+    uint64_t l = 0, tr = 0;
+    CHECK(t->log_list(pool, o, kSeq, 0, 10, es, l, tr) == 0 && tr == 9 && es.size() == 1 &&
+          es[0].seq == 10, "own trim seen: " << tr);
+    t->abort();
+  }
+  // A raw 2PC append committed before the safe point, re-sent after GC: the
+  // same numbers (the sequence key's record is kept); a new prewrite that old
+  // is refused.
+  uint64_t old_ts = 0;
+  wire_cls::PrewriteOp oldp;
+  {
+    CHECK(cli.tso_client()->alloc_ts(old_ts) == 0, "alloc");
+    oldp.mutations = {seq_mut({"v11"})};
+    oldp.primary = wire_cls::KeyRef{pool, o, kSeq};
+    oldp.start_ts = old_ts;
+    oldp.ttl_ms = 600000;
+    wire_cls::PrewriteReply pr;
+    CHECK(raw_cls_write(ioctx, o, wire_cls::method::prewrite, oldp, pr) == 0 &&
+          pr.status == wire_cls::STATUS_OK && pr.add_results == std::vector<int64_t>({11}),
+          "raw append 11");
+    wire_cls::CommitOp c;
+    c.keys = {kSeq};
+    c.start_ts = old_ts;
+    CHECK(cli.tso_client()->alloc_ts(c.commit_ts) == 0, "alloc");
+    wire_cls::CommitReply cr;
+    CHECK(raw_cls_write(ioctx, o, wire_cls::method::commit, c, cr) == 0 &&
+          cr.status == wire_cls::STATUS_OK, "commit 11");
+  }
+  uint64_t stale_ts = 0;
+  CHECK(cli.tso_client()->alloc_ts(stale_ts) == 0, "alloc stale");
+  std::vector<std::string> before;
+  uint64_t last = 0, trimmed = 0;
+  CHECK(read_log(cli, pool, o, before, last, trimmed) == 0 && trimmed == 8 && last == 11 &&
+        before == std::vector<std::string>({"v9", "v10", "v11"}), "before gc");
+  std::set<std::string> keys;
+  CHECK(omap_keys(ioctx, o, keys) == 0 && keys.count("K:" + ekey(1)) && keys.count("R:" + kSeq),
+        "entries and registry present");
+  uint64_t sp = 0;
+  CHECK(cli.tso_client()->alloc_ts(sp) == 0, "alloc sp");
+  // A reader above the safe point but below a later trim (to 9): GC must
+  // only remove what was trimmed as of the safe point, so it still finds 9.
+  sleep_until_wall_ms((sp >> 18) + 6000);
+  std::unique_ptr<Txn> mid;
+  {
+    TxnOptions ro;
+    ro.read_only = true;
+    CHECK(cli.begin(mid, ro) == 0, "mid reader");
+  }
+  CHECK(trim(9) == 0, "trim 9 after the safe point");
+  wait_collectable(sp);
+  wire_cls::GcObjectOp g;
+  g.safe_point = sp;
+  g.max_keys = 1000;
+  wire_cls::GcObjectReply gr;
+  CHECK(raw_cls_write(ioctx, o, wire_cls::method::gc_object, g, gr) == 0 &&
+        gr.status == wire_cls::STATUS_OK, "gc_object");
+  CHECK(omap_keys(ioctx, o, keys) == 0, "omap");
+  for (uint64_t n = 1; n <= 10; ++n) {
+    const bool present = keys.count("K:" + ekey(n)) > 0;
+    CHECK(present == (n > 8), "entry " << n << (present ? " kept" : " removed"));
+    // (entry 11 is checked by the reads below)
+    size_t recs = 0;
+    for (const auto& k : keys) {
+      if (k.find(ekey(n)) != std::string::npos) recs++;
+    }
+    CHECK(n > 8 || recs == 0, "records of entry " << n << " left: " << recs);
+  }
+  {
+    std::vector<LogEntry> es;
+    uint64_t l = 0, tr = 0;
+    int r = mid->log_list(pool, o, kSeq, 0, 100, es, l, tr);
+    CHECK(r == 0 && tr == 8 && l == 11 && es.size() == 3 && es[0].seq == 9,
+          "reader between safe point and trim: r=" << r << " trimmed " << tr << " n=" << es.size());
+  }
+  std::vector<std::string> after;
+  CHECK(read_log(cli, pool, o, after, last, trimmed) == 0 && trimmed == 9 &&
+        after == std::vector<std::string>({"v10", "v11"}), "after gc");
+  {
+    wire_cls::PrewriteReply pr;
+    CHECK(raw_cls_write(ioctx, o, wire_cls::method::prewrite, oldp, pr) == 0 &&
+          pr.status == wire_cls::STATUS_ALREADY_COMMITTED &&
+          pr.add_results == std::vector<int64_t>({11}), "re-sent below the safe point: "
+          << int(pr.status));
+    wire_cls::PrewriteOp np = oldp;
+    np.start_ts = stale_ts;
+    CHECK(raw_cls_write(ioctx, o, wire_cls::method::prewrite, np, pr) == 0 &&
+          (pr.status == wire_cls::STATUS_TXN_TOO_OLD ||
+           pr.status == wire_cls::STATUS_BELOW_GC_SAFE_POINT), "fence: " << int(pr.status));
+  }
+  CHECK(append_vals(cli, pool, o, {"v12"}) == 0, "append after gc");
+  CHECK(read_log(cli, pool, o, after, last, trimmed) == 0 && last == 12 &&
+        after == std::vector<std::string>({"v10", "v11", "v12"}), "log after gc and append");
+  std::cout << "  PASS T41: trim monotone (no-op backwards, -ERANGE past last, concurrent trims "
+               "conflict, own trim visible), GC removed entries 1..8 (trim at the safe point) and "
+               "nothing else, a reader between the safe point and a later trim still sees 9, removed "
+            << gr.removed_writes << " records\n";
+  return 0;
+}
+
+// T42: two logs on one object. A new log whose keys overlap an existing
+// log's (equal or nested prefixes, a sequence or trim key under the other's
+// prefix, either way round, or a sequence or trim key equal to the other's)
+// is refused with -EINVAL and writes nothing, and so is such a pair of new
+// logs in one op; logs with disjoint layouts coexist; an append and a trim of
+// the same log commit together; a re-sent creating prewrite gets its answer.
+int test_seq_layouts(Client& cli, librados::IoCtx& ioctx, const std::string& pool) {
+  const std::string o = "t42.logs";
+  CHECK(put_one(cli, pool, o, "w", "x") == 0 && put_one(cli, pool, o, "w", "y") == 0, "warm");
+  auto app = [&](const std::string& seq, const std::string& pfx, const std::string& trim,
+                 const std::string& v) {
+    std::unique_ptr<Txn> t;
+    int r = cli.begin(t);
+    if (r < 0) return r;
+    ceph::bufferlist bl;
+    bl.append(v);
+    r = t->append(pool, o, seq, pfx, std::move(bl), trim);
+    if (r < 0) return r;
+    return t->commit();
+  };
+  auto list = [&](const std::string& seq, std::vector<std::string>& vals) {
+    vals.clear();
+    LogListResult lr;
+    int r = cli.snapshot_log_list(pool, o, seq, 0, 100, lr);
+    for (auto& e : lr.entries) vals.push_back(e.value.to_str());
+    return r;
+  };
+  // Log A: sequence key "sa", entries "a/", trim key "ta".
+  CHECK(app("sa", "a/", "ta", "A1") == 0, "log A");
+  struct Bad { const char* what; std::string seq, pfx, trim; };
+  const std::vector<Bad> bad = {
+      {"same prefix", "sb", "a/", "tb"},
+      {"prefix under A's", "sb", "a/x", "tb"},
+      {"A's prefix under it", "xb", "a", "tb"},
+      {"sequence key under A's prefix", "a/sb", "b/", "tb"},
+      {"trim key under A's prefix", "sb", "b/", "a/tb"},
+      {"A's sequence key under its prefix", "xb", "s", "tb"},
+      {"A's trim key under its prefix", "xb", "t", "yb"},
+      {"shared trim key", "sb", "b/", "ta"},
+      {"trim key is A's sequence key", "sb", "b/", "sa"},
+      {"sequence key is A's trim key", "ta", "b/", "tb"},
+  };
+  for (const auto& b : bad) {
+    ObjState s0, s1;
+    CHECK(obj_state(ioctx, o, s0) == 0, "state");
+    int r = app(b.seq, b.pfx, b.trim, "B");
+    CHECK(r == -EINVAL, b.what << ": r=" << r);
+    CHECK(obj_state(ioctx, o, s1) == 0 && same_state(s0, s1), b.what << ": wrote something");
+  }
+  // Two new logs in one op (raw prewrite, so the class decides): the same
+  // rule between them.
+  struct BadPair { const char* what; std::string xs, xp, xt, ys, yp, yt; };
+  const std::vector<BadPair> bad_pairs = {
+      {"in one op: X's trim key under Y's prefix", "sx", "x/", "y/t", "sy", "y/", "ty"},
+      {"in one op: shared trim key", "sx", "x/", "tt", "sy", "y/", "tt"},
+      {"in one op: X's trim key is Y's sequence key", "sx", "x/", "sy", "sy", "y/", "ty"},
+  };
+  for (const auto& b : bad_pairs) {
+    uint64_t ts = 0;
+    CHECK(cli.tso_client()->alloc_ts(ts) == 0, "alloc");
+    wire_cls::PrewriteOp p;
+    wire_cls::PrewriteMutation mx = seq_mut({"X"}, b.xp, b.xt);
+    mx.key = b.xs;
+    wire_cls::PrewriteMutation my = seq_mut({"Y"}, b.yp, b.yt);
+    my.key = b.ys;
+    p.mutations = {mx, my};
+    p.primary = wire_cls::KeyRef{pool, o, b.xs};
+    p.start_ts = ts;
+    p.ttl_ms = 600000;
+    ObjState s0, s1;
+    CHECK(obj_state(ioctx, o, s0) == 0, "state");
+    wire_cls::PrewriteReply pr;
+    int r = raw_cls_write(ioctx, o, wire_cls::method::prewrite, p, pr);
+    CHECK(r == -EINVAL, b.what << ": r=" << r << " st=" << int(pr.status));
+    CHECK(obj_state(ioctx, o, s1) == 0 && same_state(s0, s1), b.what << ": wrote something");
+  }
+  // Disjoint log B coexists; each log numbers on its own.
+  CHECK(app("sb", "b/", "tb", "B1") == 0 && app("sb", "b/", "tb", "B2") == 0, "log B");
+  CHECK(app("sa", "a/", "ta", "A2") == 0, "log A again");
+  std::vector<std::string> va, vb;
+  CHECK(list("sa", va) == 0 && va == std::vector<std::string>({"A1", "A2"}), "log A content");
+  CHECK(list("sb", vb) == 0 && vb == std::vector<std::string>({"B1", "B2"}), "log B content");
+  // An append plus a trim of the same log (a PUT of its own trim key) in one
+  // transaction commits.
+  {
+    std::unique_ptr<Txn> t;
+    ceph::bufferlist bl;
+    bl.append("A3");
+    CHECK(cli.begin(t) == 0 && t->append(pool, o, "sa", "a/", std::move(bl), "ta") == 0 &&
+          t->put(pool, o, "ta", i64_bl(1)) == 0, "append + trim buffered");
+    int r = t->commit();
+    CHECK(r == 0, "append + trim of the same log in one transaction: r=" << r);
+    LogListResult lr;
+    CHECK(cli.snapshot_log_list(pool, o, "sa", 0, 100, lr) == 0 && lr.trimmed_through == 1 &&
+          lr.last == 3 && lr.entries.size() == 2 && lr.entries[0].value.to_str() == "A2",
+          "log A after append + trim: trimmed " << lr.trimmed_through << " last " << lr.last);
+  }
+  // A creating prewrite (raw, log C) re-sent: same answer, nothing changed.
+  uint64_t ts = 0;
+  CHECK(cli.tso_client()->alloc_ts(ts) == 0, "alloc");
+  wire_cls::PrewriteOp p;
+  wire_cls::PrewriteMutation m = seq_mut({"C1"}, "c/", "tc");
+  m.key = "sc";
+  p.mutations = {m};
+  p.primary = wire_cls::KeyRef{pool, o, "sc"};
+  p.start_ts = ts;
+  p.ttl_ms = 600000;
+  wire_cls::PrewriteReply rep;
+  CHECK(raw_cls_write(ioctx, o, wire_cls::method::prewrite, p, rep) == 0 &&
+        rep.status == wire_cls::STATUS_OK && rep.add_results == std::vector<int64_t>({1}),
+        "log C lock: " << int(rep.status));
+  ObjState s0, s1;
+  CHECK(obj_state(ioctx, o, s0) == 0, "state");
+  rep = {};
+  CHECK(raw_cls_write(ioctx, o, wire_cls::method::prewrite, p, rep) == 0 &&
+        rep.status == wire_cls::STATUS_OK && rep.add_results == std::vector<int64_t>({1}),
+        "log C re-sent: " << int(rep.status));
+  CHECK(obj_state(ioctx, o, s1) == 0 && same_state(s0, s1), "re-send changed something");
+  // A log overlapping C (whose append is still only locked) is refused too.
+  CHECK(app("sd", "c/", "td", "D") == -EINVAL, "overlap with a locked new log");
+  {
+    wire_cls::RollbackOp rb;
+    rb.keys = {"sc"};
+    rb.start_ts = ts;
+    wire_cls::RollbackReply rr;
+    CHECK(raw_cls_write(ioctx, o, wire_cls::method::rollback, rb, rr) == 0 &&
+          rr.status == wire_cls::STATUS_OK, "rollback C");
+  }
+  std::cout << "  PASS T42: " << bad.size() << " layouts overlapping an existing log and "
+            << bad_pairs.size() << " overlapping pairs in one op refused (-EINVAL, nothing "
+               "written), disjoint logs coexist, append + own trim in one transaction commits, "
+               "re-sent creating prewrite answered\n";
+  return 0;
+}
+
+// Sequence-log throughput, one JSON line. --bench-log:
+//   append     every writer appends one 64-byte entry to one log in a
+//              single-object transaction (1PC)
+//   put        baseline: every writer puts one 64-byte entry to its own new key
+//              "p/<writer>/<n>" on the same object (1PC, no shared key)
+//   append2pc  as append, but one transaction in 10 also writes a key on a
+//              second object (2PC / Async Commit), the others are 1PC
+//   put2pc     baseline for append2pc: put, with the same 1-in-10 second object
+int bench_log(Client& cli, const Args& args) {
+  const std::string& pool = args.pool;
+  const std::string& m = args.bench_log;
+  const bool app = m == "append" || m == "append2pc";
+  const bool two = m == "append2pc" || m == "put2pc";
+  if (!app && m != "put" && m != "put2pc") return 2;
+  const std::string oid = "benchlog." + m + "." + std::to_string(wall_ms_now());
+  const std::string oid2 = oid + ".other";
+  CHECK(put_i64(cli, pool, oid, "init", 0) == 0 && put_i64(cli, pool, oid2, "init", 0) == 0,
+        "init");
+  (void)cli.sync_object_max_ts(pool, oid);
+  (void)cli.sync_object_max_ts(pool, oid2);
+  const std::string payload(64, 'x');
+  std::atomic<bool> stop{false};
+  std::atomic<uint64_t> commits{0}, aborts{0}, errors{0}, one_pc{0}, multi{0}, waited{0};
+  std::vector<std::thread> th;
+  const auto t0 = std::chrono::steady_clock::now();
+  for (int i = 0; i < args.bench_writers; ++i) {
+    th.emplace_back([&, i]() {
+      uint64_t n = 0;
+      while (!stop.load(std::memory_order_relaxed)) {
+        ++n;
+        std::unique_ptr<Txn> t;
+        if (cli.begin(t) != 0) { errors++; continue; }
+        ceph::bufferlist v;
+        v.append(payload);
+        int r = app ? t->append(pool, oid, "seq", "e/", v)
+                    : t->put(pool, oid, "p/" + std::to_string(i) + "/" + std::to_string(n), v);
+        const bool second = two && n % 10 == 0;
+        if (r == 0 && second) r = t->put(pool, oid2, "w" + std::to_string(i), i64_bl(int64_t(n)));
+        if (r == 0) r = t->commit();
+        if (r == 0) {
+          commits++;
+          if (second) multi++;
+          const TxnStats& st = t->stats();
+          if (st.used_one_pc) one_pc++;
+          if (st.locks_resolved > 0 || st.retries > 0) waited++;
+        } else if (t->stats().outcome == TxnOutcome::ABORTED && r == -ECANCELED) {
+          aborts++;
+        } else {
+          errors++;
+        }
+      }
+    });
+  }
+  std::this_thread::sleep_for(std::chrono::seconds(args.bench_seconds));
+  stop = true;
+  for (auto& t : th) t.join();
+  const double secs =
+      std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  if (app) {
+    LogListResult lr;
+    CHECK(cli.snapshot_log_list(pool, oid, "seq", 0, 1, lr) == 0 && lr.last == commits.load(),
+          "log last " << lr.last << " commits " << commits.load());
+  }
+  const double c = commits.load() ? double(commits.load()) : 1.0;
+  std::cout << "{\"bench_log\":\"" << m << "\",\"writers\":" << args.bench_writers
+            << ",\"seconds\":" << secs << ",\"commits\":" << commits.load()
+            << ",\"commits_per_sec\":" << commits.load() / secs
+            << ",\"multi_object\":" << multi.load()
+            << ",\"one_pc_share\":" << one_pc.load() / c
+            << ",\"waited_on_lock\":" << waited.load()
+            << ",\"aborts\":" << aborts.load() << ",\"errors\":" << errors.load() << "}\n";
+  return errors.load() ? 1 : 0;
+}
+
 // Throughput on one object, one JSON line. --bench-counter:
 //   add   every writer adds 1 to one key ("c")
 //   put   every writer increments "c" by get + put (retried after a conflict)
@@ -3680,6 +5195,7 @@ int main(int argc, char** argv) {
   Client cli(&rados, cfg);
 
   if (!args.bench.empty()) return bench_counter(cli, args);
+  if (!args.bench_log.empty()) return bench_log(cli, args);
   auto sel = [&](int n) { return args.only.empty() || args.only.count(n) > 0; };
   int rc = 0;
   if (!rc && sel(1)) rc = test_2pc_and_snapshot_isolation(cli, args.pool);
@@ -3713,9 +5229,16 @@ int main(int argc, char** argv) {
   if (!rc && sel(33)) rc = test_add_too_old_retry(cli, ioctx, args.pool);
   if (!rc && sel(34)) rc = test_add_gc(cli, args.pool);
   if (!rc && sel(35)) rc = test_one_pc_bound_refusal(rados, cli, ioctx, args);
+  if (!rc && sel(36)) rc = test_add_vector(cli, ioctx, args.pool);
+  if (!rc && sel(37)) rc = test_run_on_commit(cli, args.pool);
+  if (!rc && sel(38)) rc = test_seq_basics(rados, cli, ioctx, args);
+  if (!rc && sel(39)) rc = test_seq_class(cli, ioctx, args.pool);
+  if (!rc && sel(40)) rc = test_seq_concurrency(cli, ioctx, args.pool);
+  if (!rc && sel(41)) rc = test_seq_trim_gc(cli, ioctx, args.pool);
+  if (!rc && sel(42)) rc = test_seq_layouts(cli, ioctx, args.pool);
 
   if (rc == 0 && args.only.empty()) {
-    std::cout << "{\"mode\":\"unit\",\"status\":\"PASS\",\"tests_passed\":35,\"pool\":\""
+    std::cout << "{\"mode\":\"unit\",\"status\":\"PASS\",\"tests_passed\":42,\"pool\":\""
               << args.pool << "\",\"tso_domain\":\"" << args.tso_domain << "\"}\n";
   }
   return rc;

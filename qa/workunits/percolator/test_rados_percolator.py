@@ -4,9 +4,9 @@ End-to-end live integration, replicated + 2+1 EC, multi-PG bank, and TSO
 failover suite for cls_percolator + librados-percolator + librados-tso.
 
 Tests:
-  P1: 29-case protocol & C++/C ABI suite on a replicated pool (stock 64-byte
-      osd_max_write_op_reply_len)
-  P2: 29-case protocol & C++/C ABI suite on a 2+1 EC pool
+  P1: the protocol & C++/C ABI suite (PROTO_CASES cases) on a replicated pool
+      (stock 64-byte osd_max_write_op_reply_len)
+  P2: the protocol & C++/C ABI suite on a 2+1 EC pool
       (allow_ec_overwrites=true, allow_ec_optimizations=true, supports_omap=true)
   P3: Multi-PG 256-account bank workload on replicated pool (1PC + Async Commit +
       2PC writers, alloc_read_ts() snapshot sum readers, Herlihy-Wing External
@@ -24,6 +24,11 @@ import subprocess
 import sys
 import tempfile
 import time
+
+# Number of cases of ceph_test_rados_percolator (T1..T42). Raise it with every
+# case added there: P1 and P2 fail on any other count, so a case silently
+# skipped on one pool type is caught.
+PROTO_CASES = 42
 
 
 class PercolatorHarness:
@@ -242,15 +247,15 @@ def run_suite(args):
         h.wait_pgs_active_clean(timeout=90.0)
 
         # P1: Protocol & ABI suite on replicated pool
-        print(f"[P1] Running 29-case protocol & ABI suite on replicated pool ({rep_pool})...")
+        print(f"[P1] Running {PROTO_CASES}-case protocol & ABI suite on replicated pool ({rep_pool})...")
         r1 = h.run_proto(rep_pool, args.domain)
-        assert r1["status"] == "PASS" and r1["tests_passed"] == 29
+        assert r1["status"] == "PASS" and r1["tests_passed"] == PROTO_CASES, r1
         results["P1_protocol_replicated"] = r1
 
         # P2: Protocol & ABI suite on 2+1 EC pool
-        print(f"[P2] Running 29-case protocol & ABI suite on 2+1 EC pool ({ec_pool})...")
+        print(f"[P2] Running {PROTO_CASES}-case protocol & ABI suite on 2+1 EC pool ({ec_pool})...")
         r2 = h.run_proto(ec_pool, args.domain)
-        assert r2["status"] == "PASS" and r2["tests_passed"] == 29
+        assert r2["status"] == "PASS" and r2["tests_passed"] == PROTO_CASES, r2
         results["P2_protocol_ec21"] = r2
 
         # P3: Multi-PG bank workload on replicated pool

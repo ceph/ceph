@@ -441,6 +441,190 @@ int rados_percolator_txn_add_result(
   }
 }
 
+int rados_percolator_txn_add_vec(
+    rados_percolator_txn_t txn,
+    const char* pool,
+    const char* oid,
+    const char* key,
+    const int64_t* delta,
+    size_t n) {
+  if (!txn || !pool || !oid || !key || (n > 0 && !delta)) return -EINVAL;
+  try {
+    auto* th = static_cast<CTxnHandle*>(txn);
+    return th->txn->add_vec(pool, oid, key, std::vector<int64_t>(delta, delta + n));
+  } catch (const std::bad_alloc&) {
+    return -ENOMEM;
+  } catch (...) {
+    return -EIO;
+  }
+}
+
+int rados_percolator_txn_add_result_vec(
+    rados_percolator_txn_t txn,
+    const char* pool,
+    const char* oid,
+    const char* key,
+    int64_t* out_values,
+    size_t cap,
+    size_t* out_n) {
+  if (!txn || !pool || !oid || !key || !out_n || (cap > 0 && !out_values)) return -EINVAL;
+  *out_n = 0;
+  try {
+    auto* th = static_cast<CTxnHandle*>(txn);
+    std::vector<int64_t> v;
+    int r = th->txn->add_result_vec(pool, oid, key, v);
+    if (r < 0) return r;
+    *out_n = v.size();
+    if (v.size() > cap) return -ERANGE;
+    std::copy(v.begin(), v.end(), out_values);
+    return 0;
+  } catch (const std::bad_alloc&) {
+    return -ENOMEM;
+  } catch (...) {
+    return -EIO;
+  }
+}
+
+int rados_percolator_txn_append(
+    rados_percolator_txn_t txn,
+    const char* pool,
+    const char* oid,
+    const char* seq_key,
+    const char* prefix,
+    const char* trim_key,
+    const char* val,
+    size_t val_len) {
+  if (!txn || !pool || !oid || !seq_key || !prefix || (val_len > 0 && !val)) return -EINVAL;
+  if (val_len > cls::percolator::kMaxValueLen) return -EFBIG;
+  try {
+    auto* th = static_cast<CTxnHandle*>(txn);
+    ceph::bufferlist bl;
+    if (val_len > 0) bl.append(val, static_cast<unsigned>(val_len));
+    return th->txn->append(pool, oid, seq_key, prefix, std::move(bl),
+                           trim_key ? std::string(trim_key) : std::string());
+  } catch (const std::bad_alloc&) {
+    return -ENOMEM;
+  } catch (...) {
+    return -EIO;
+  }
+}
+
+int rados_percolator_txn_append_result(
+    rados_percolator_txn_t txn,
+    const char* pool,
+    const char* oid,
+    const char* seq_key,
+    uint64_t* out_first,
+    uint32_t* out_count) {
+  if (!txn || !pool || !oid || !seq_key || !out_first || !out_count) return -EINVAL;
+  try {
+    auto* th = static_cast<CTxnHandle*>(txn);
+    uint64_t first = 0;
+    uint32_t count = 0;
+    int r = th->txn->append_result(pool, oid, seq_key, first, count);
+    if (r == 0) {
+      *out_first = first;
+      *out_count = count;
+    }
+    return r;
+  } catch (const std::bad_alloc&) {
+    return -ENOMEM;
+  } catch (...) {
+    return -EIO;
+  }
+}
+
+void rados_percolator_log_list_free(char** vals, size_t* lens, size_t n) {
+  if (vals) {
+    for (size_t i = 0; i < n; ++i) std::free(vals[i]);
+  }
+  std::free(vals);
+  std::free(lens);
+}
+
+int rados_percolator_txn_log_list(
+    rados_percolator_txn_t txn,
+    const char* pool,
+    const char* oid,
+    const char* seq_key,
+    uint64_t after,
+    uint32_t max_items,
+    char*** out_vals,
+    size_t** out_lens,
+    size_t* out_n,
+    uint64_t* out_first,
+    uint64_t* out_last,
+    uint64_t* out_trimmed_through,
+    int* out_more) {
+  if (!txn || !pool || !oid || !seq_key || !out_vals || !out_lens || !out_n || !out_first ||
+      !out_last || !out_trimmed_through) {
+    return -EINVAL;
+  }
+  *out_vals = nullptr;
+  *out_lens = nullptr;
+  *out_n = 0;
+  *out_first = 0;
+  *out_last = 0;
+  *out_trimmed_through = 0;
+  if (out_more) *out_more = 0;
+  try {
+    auto* th = static_cast<CTxnHandle*>(txn);
+    std::vector<rados::percolator::LogEntry> entries;
+    uint64_t last = 0, trimmed = 0;
+    bool more = false;
+    int r = th->txn->log_list(pool, oid, seq_key, after, max_items, entries, last, trimmed,
+                              &more);
+    if (r < 0) return r;
+    const size_t n = entries.size();
+    char** vals = nullptr;
+    size_t* lens = nullptr;
+    if (n > 0) {
+      vals = static_cast<char**>(std::calloc(n, sizeof(char*)));
+      lens = static_cast<size_t*>(std::calloc(n, sizeof(size_t)));
+      if (!vals || !lens) {
+        std::free(vals);
+        std::free(lens);
+        return -ENOMEM;
+      }
+      for (size_t i = 0; i < n; ++i) {
+        int cr = copy_bl_to_malloc(entries[i].value, &vals[i], &lens[i]);
+        if (cr < 0) {
+          rados_percolator_log_list_free(vals, lens, n);
+          return cr;
+        }
+      }
+      *out_first = entries[0].seq;
+    }
+    *out_vals = vals;
+    *out_lens = lens;
+    *out_n = n;
+    *out_last = last;
+    *out_trimmed_through = trimmed;
+    if (out_more) *out_more = more ? 1 : 0;
+    return 0;
+  } catch (const std::bad_alloc&) {
+    return -ENOMEM;
+  } catch (...) {
+    return -EIO;
+  }
+}
+
+int rados_percolator_txn_log_trim(
+    rados_percolator_txn_t txn,
+    const char* pool,
+    const char* oid,
+    const char* seq_key,
+    uint64_t through) {
+  if (!txn || !pool || !oid || !seq_key) return -EINVAL;
+  try {
+    return static_cast<CTxnHandle*>(txn)->txn->log_trim(pool, oid, seq_key, through);
+  } catch (const std::bad_alloc&) {
+    return -ENOMEM;
+  } catch (...) {
+    return -EIO;
+  }
+}
+
 int rados_percolator_txn_del(
     rados_percolator_txn_t txn,
     const char* pool,

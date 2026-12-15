@@ -693,7 +693,215 @@ struct Txn::Impl {
   // Keys add() was called on, and the values their ADDs wrote, as far as the
   // prewrite replies told them (see add_result()).
   std::set<FullKey> added_keys_;
-  std::map<FullKey, int64_t> add_results_;
+  std::map<FullKey, std::vector<int64_t>> add_results_;
+  // Sequence logs appended to (by sequence key): their prefix, and the first
+  // number a prewrite reply reported.
+  std::map<FullKey, std::string> seq_prefixes_;
+  std::map<FullKey, uint64_t> seq_firsts_;
+
+  // Whether `fk` belongs to a log this transaction appended to: its sequence
+  // key or a key under its prefix.
+  bool seq_reserved(const FullKey& fk) const {
+    for (const auto& [sk, pfx] : seq_prefixes_) {
+      if (sk.pool != fk.pool || sk.oid != fk.oid) continue;
+      if (sk.key == fk.key || fk.key.rfind(pfx, 0) == 0) return true;
+    }
+    return false;
+  }
+  // Whether a scan of `prefix` on the object could return such a key.
+  bool seq_scan_overlaps(const std::string& pool, const std::string& oid,
+                         const std::string& prefix) const {
+    for (const auto& [sk, pfx] : seq_prefixes_) {
+      if (sk.pool != pool || sk.oid != oid) continue;
+      if (sk.key.rfind(prefix, 0) == 0 || pfx.rfind(prefix, 0) == 0 ||
+          prefix.rfind(pfx, 0) == 0) {
+        return true;
+      }
+    }
+    return false;
+  }
+  void note_seq_first(const FullKey& fk, int64_t first) {
+    if (first > 0) seq_firsts_[fk] = static_cast<uint64_t>(first);
+  }
+
+  int append(const std::string& pool, const std::string& oid, const std::string& seq_key,
+             const std::string& prefix, ceph::bufferlist value, const std::string& trim_key) {
+    if (finalized_) return -EINVAL;
+    if (read_only_) return -EROFS;
+    if (pool.empty() || oid.empty() || seq_key.empty() || seq_key.size() > kMaxKeyLen ||
+        prefix.empty() || prefix.size() + 16 > kMaxKeyLen || trim_key.size() > kMaxKeyLen ||
+        seq_key.rfind(prefix, 0) == 0 || trim_key == seq_key ||
+        (!trim_key.empty() && trim_key.rfind(prefix, 0) == 0)) {
+      return -EINVAL;
+    }
+    if (value.length() > kMaxValueLen) return -EFBIG;
+    FullKey fk{pool, oid, seq_key};
+    auto it = writes_.find(fk);
+    if (it != writes_.end()) {
+      PrewriteMutation& m = it->second;
+      if (m.lock_type != LOCK_SEQ_APPEND || m.seq_prefix != prefix ||
+          m.seq_trim_key != trim_key) {
+        return -EINVAL;
+      }
+      if (m.seq_entries.size() >= kMaxSeqAppend) return -E2BIG;
+      m.seq_entries.push_back(std::move(value));
+      return 0;
+    }
+    // Another log of the object with a nesting prefix, or a buffered write
+    // to a key of this log.
+    for (const auto& [sk, pfx] : seq_prefixes_) {
+      if (sk.pool == pool && sk.oid == oid &&
+          (pfx.rfind(prefix, 0) == 0 || prefix.rfind(pfx, 0) == 0 ||
+           seq_key.rfind(pfx, 0) == 0 || sk.key.rfind(prefix, 0) == 0)) {
+        return -EINVAL;
+      }
+    }
+    auto w = writes_.lower_bound(FullKey{pool, oid, prefix});
+    if (w != writes_.end() && w->first.pool == pool && w->first.oid == oid &&
+        w->first.key.rfind(prefix, 0) == 0) {
+      return -EINVAL;
+    }
+    PrewriteMutation m;
+    m.key = seq_key;
+    m.lock_type = LOCK_SEQ_APPEND;
+    m.seq_prefix = prefix;
+    m.seq_trim_key = trim_key;
+    m.seq_entries.push_back(std::move(value));
+    writes_[fk] = std::move(m);
+    seq_prefixes_[std::move(fk)] = prefix;
+    return 0;
+  }
+
+  int append_result(const std::string& pool, const std::string& oid,
+                    const std::string& seq_key, uint64_t& out_first, uint32_t& out_count) {
+    FullKey fk{pool, oid, seq_key};
+    auto wit = writes_.find(fk);
+    if (wit == writes_.end() || wit->second.lock_type != LOCK_SEQ_APPEND) return -EINVAL;
+    if (stats_.outcome != TxnOutcome::COMMITTED || read_only_) return -ENOTCONN;
+    const uint32_t count = static_cast<uint32_t>(wit->second.seq_entries.size());
+    auto fit = seq_firsts_.find(fk);
+    if (fit == seq_firsts_.end()) {
+      // Not in the prewrite reply: the sequence key's committed value is the
+      // last number of the transaction's entries.
+      ceph::bufferlist v;
+      int r = read_own_committed(pool, oid, seq_key, v);
+      if (r < 0) return r;
+      if (v.length() != kAddValueLen) return -EIO;
+      const int64_t last = decode_add_value(v);
+      if (last < static_cast<int64_t>(count)) return -EIO;
+      fit = seq_firsts_.emplace(fk, static_cast<uint64_t>(last) - count + 1).first;
+    }
+    out_first = fit->second;
+    out_count = count;
+    return 0;
+  }
+
+  // One log_read call at start_ts_, resolving locks like get().
+  int rpc_log_read(const std::string& pool, const std::string& oid, const LogReadOp& op,
+                   LogReadReply& rep) {
+    const uint32_t max_attempts = client_->cfg_.max_lock_resolve_attempts;
+    for (uint32_t attempt = 0; attempt < max_attempts; ++attempt) {
+      rep = LogReadReply{};
+      int r = client_->exec_read_rpc(pool, oid, method::log_read, op, rep);
+      if (r == -ENOENT) {
+        if (client_->snapshot_too_old(start_ts_, ts_self_allocated_, ts_obtained_)) {
+          return -ESTALE;
+        }
+        rep = LogReadReply{}; // no object: an empty log
+        return 0;
+      }
+      if (r < 0) return r;
+      if (rep.status == STATUS_TXN_TOO_OLD || rep.status == STATUS_BELOW_GC_SAFE_POINT) {
+        return -ESTALE;
+      }
+      if (rep.status == STATUS_OK) return 0;
+      if (rep.status == STATUS_LOCKED) {
+        int rr = client_->resolve_blocking_lock(KeyRef{pool, oid, rep.locked_key},
+                                                rep.blocking_lock, start_ts_, attempt);
+        if (rr == 0) stats_.locks_resolved++;
+        if (rr < 0 && rr != -EAGAIN) return rr;
+        continue;
+      }
+      return -EIO;
+    }
+    return -ETIMEDOUT;
+  }
+
+  // This transaction's own buffered trim point for `trim_key` (0: none).
+  uint64_t own_trim(const std::string& pool, const std::string& oid,
+                    const std::string& trim_key) const {
+    if (trim_key.empty()) return 0;
+    auto it = writes_.find(FullKey{pool, oid, trim_key});
+    if (it == writes_.end() || it->second.lock_type != LOCK_PUT ||
+        it->second.value.length() != kAddValueLen) {
+      return 0;
+    }
+    const int64_t v = decode_add_value(it->second.value);
+    return v > 0 ? static_cast<uint64_t>(v) : 0;
+  }
+
+  int log_list(const std::string& pool, const std::string& oid, const std::string& seq_key,
+               uint64_t after, uint32_t max_items, std::vector<LogEntry>& out,
+               uint64_t& out_last, uint64_t& out_trimmed, bool* out_more) {
+    if (finalized_ || pool.empty() || oid.empty() || seq_key.empty() ||
+        seq_key.size() > kMaxKeyLen) {
+      return -EINVAL;
+    }
+    out.clear();
+    out_last = 0;
+    out_trimmed = 0;
+    if (out_more) *out_more = false;
+    if (seq_prefixes_.count(FullKey{pool, oid, seq_key})) return -EINPROGRESS;
+    LogReadOp op;
+    op.seq_key = seq_key;
+    op.read_ts = start_ts_;
+    op.after = after;
+    op.max_items = max_items;
+    LogReadReply rep;
+    int r = rpc_log_read(pool, oid, op, rep);
+    if (r < 0) return r;
+    // Our own buffered trim hides what it trims.
+    const uint64_t mine = own_trim(pool, oid, rep.trim_key);
+    if (mine > rep.trimmed_through) {
+      if (mine > op.after && rep.first <= mine) {
+        op.after = mine;
+        r = rpc_log_read(pool, oid, op, rep);
+        if (r < 0) return r;
+      }
+      rep.trimmed_through = std::max(rep.trimmed_through, mine);
+    }
+    if (!rep.entries.empty() && rep.first == 0) return -EIO;
+    for (size_t i = 0; i < rep.entries.size(); ++i) {
+      out.push_back(LogEntry{rep.first + i, std::move(rep.entries[i])});
+    }
+    out_last = rep.last;
+    out_trimmed = rep.trimmed_through;
+    if (out_more) *out_more = rep.more;
+    return 0;
+  }
+
+  int log_trim(const std::string& pool, const std::string& oid, const std::string& seq_key,
+               uint64_t through) {
+    if (finalized_) return -EINVAL;
+    if (read_only_) return -EROFS;
+    if (pool.empty() || oid.empty() || seq_key.empty() || seq_key.size() > kMaxKeyLen) {
+      return -EINVAL;
+    }
+    if (seq_prefixes_.count(FullKey{pool, oid, seq_key})) return -EINPROGRESS;
+    LogReadOp op;
+    op.seq_key = seq_key;
+    op.read_ts = start_ts_;
+    op.max_items = 0;
+    LogReadReply rep;
+    int r = rpc_log_read(pool, oid, op, rep);
+    if (r < 0) return r;
+    if (through > rep.last) return -ERANGE;
+    if (rep.trim_key.empty()) return through == 0 ? 0 : -EINVAL;
+    const uint64_t cur = std::max(rep.trimmed_through, own_trim(pool, oid, rep.trim_key));
+    if (through <= cur) return 0; // never backwards
+    return buffer_write(pool, oid, rep.trim_key, LOCK_PUT,
+                        encode_add_value(static_cast<int64_t>(through)), AssertMode::NONE);
+  }
   TxnStats stats_;
   // When this client allocated start_ts_ itself: since when it has had it,
   // by a clock that does not depend on the wall clock (snapshot_too_old).
@@ -741,6 +949,8 @@ struct Txn::Impl {
     if (out_commit_ts) *out_commit_ts = 0;
 
     FullKey fk{pool, oid, key};
+    // A log appended to: its sequence key and entries are only known at commit.
+    if (seq_reserved(fk)) return -EINPROGRESS;
     auto wit = writes_.find(fk);
     if (wit != writes_.end() && wit->second.lock_type == LOCK_ADD) {
       // The value an ADD writes depends on the newest version at prewrite
@@ -810,6 +1020,7 @@ struct Txn::Impl {
     out_items.clear();
     if (out_more) *out_more = false;
     const uint64_t want = std::max<uint32_t>(1, max_items);
+    if (seq_scan_overlaps(pool, oid, prefix)) return -EINPROGRESS; // see get()
 
     // Our own buffered deletes hide committed keys, so ask the OSD for that
     // many more to still be able to return `want` of them.
@@ -924,6 +1135,8 @@ struct Txn::Impl {
     }
     if (val.length() > kMaxValueLen) return -EFBIG;
     FullKey fk{pool, oid, key};
+    // The keys of a log appended to are the OSD's to write (see append()).
+    if (seq_reserved(fk)) return -EINVAL;
     auto existing = writes_.find(fk);
     if (lock_type == LOCK_ONLY && existing != writes_.end()) {
       // lock_key() after add(): the ADD skips the conflict check the lock
@@ -948,63 +1161,98 @@ struct Txn::Impl {
   }
 
   // add(): fold into what the transaction already buffered for the key.
-  //   nothing             -> ADD(delta)
-  //   lock_key            -> -EINVAL             (see buffer_write)
-  //   ADD(d)              -> ADD(d + delta)
-  //   PUT(v), v 8 bytes   -> PUT(v + delta)     (the base is this transaction's own write)
-  //   PUT(v), other size  -> -EBADMSG            (not a counter)
-  //   DELETE              -> PUT(delta)          (a deleted key counts as 0)
-  // int64 overflow -> -ERANGE. A put() or del() after add() replaces the ADD.
-  // An existence assertion buffered on the key is kept on the folded PUT; an
-  // ADD itself carries none.
+  // An ADD is a vector of n = delta.size() int64 elements (1..kMaxAddElems);
+  // the scalar add() is n = 1. Element-wise:
+  //   nothing                -> ADD(delta)
+  //   lock_key               -> -EINVAL             (see buffer_write)
+  //   ADD(d), n elements     -> ADD(d + delta)
+  //   PUT(v), v n x 8 bytes  -> PUT(v + delta)     (the base is this transaction's own write)
+  //   ADD / PUT of another length -> -EBADMSG      (not a counter of this length)
+  //   DELETE                 -> PUT(delta)          (a deleted key counts as n zeros)
+  // int64 overflow in any element -> -ERANGE, nothing changed. A put() or
+  // del() after add() replaces the ADD. An existence assertion buffered on the
+  // key is kept on the folded PUT; an ADD itself carries none.
   int buffer_add(const std::string& pool, const std::string& oid,
-                 const std::string& key, int64_t delta) {
+                 const std::string& key, const std::vector<int64_t>& delta) {
     if (finalized_) return -EINVAL;
     if (read_only_) return -EROFS;
     if (pool.empty() || oid.empty() || key.empty() || key.size() > kMaxKeyLen) {
       return -EINVAL;
     }
+    if (delta.empty() || delta.size() > kMaxAddElems) return -EINVAL;
     FullKey fk{pool, oid, key};
+    if (seq_reserved(fk)) return -EINVAL;
     auto it = writes_.find(fk);
     PrewriteMutation m;
     m.key = key;
     if (it != writes_.end() && it->second.lock_type == LOCK_ONLY) return -EINVAL;
     if (it == writes_.end()) {
       m.lock_type = LOCK_ADD;
-      m.value = encode_add_value(delta);
+      m.value = encode_add_vec(delta);
     } else {
       const PrewriteMutation& cur = it->second;
-      int64_t base = 0;
+      std::vector<int64_t> base(delta.size(), 0);
       if (cur.lock_type == LOCK_ADD || cur.lock_type == LOCK_PUT) {
-        if (cur.value.length() != kAddValueLen) return -EBADMSG;
-        base = decode_add_value(cur.value);
+        if (cur.value.length() != delta.size() * kAddValueLen) return -EBADMSG;
+        base = decode_add_vec(cur.value);
       }
-      int64_t sum = 0;
-      if (__builtin_add_overflow(base, delta, &sum)) return -ERANGE;
+      std::vector<int64_t> sum(delta.size(), 0);
+      for (size_t e = 0; e < delta.size(); ++e) {
+        if (__builtin_add_overflow(base[e], delta[e], &sum[e])) return -ERANGE;
+      }
       m.lock_type = (cur.lock_type == LOCK_ADD) ? LOCK_ADD : LOCK_PUT;
       m.assert_mode = (cur.lock_type == LOCK_ADD) ? ASSERT_NONE : cur.assert_mode;
-      m.value = encode_add_value(sum);
+      m.value = encode_add_vec(sum);
     }
     writes_[fk] = std::move(m);
     added_keys_.insert(std::move(fk));
     return 0;
   }
 
-  // Records the ADD results a prewrite reply carries for the mutations sent to `loc`.
+  // Records the ADD (and SEQ_APPEND) results a prewrite reply carries for the
+  // mutations sent to `loc` (see PrewriteReply::add_results).
   void note_add_results(const ObjLoc& loc, const std::vector<PrewriteMutation>& muts,
                         const PrewriteReply& rep) {
-    size_t nadd = 0;
-    for (const auto& m : muts) nadd += (m.lock_type == LOCK_ADD);
-    if (nadd == 0 || rep.add_results.size() != nadd) return;
+    size_t nvals = 0;
+    for (const auto& m : muts) nvals += result_count(m);
+    if (nvals == 0 || rep.add_results.size() != nvals) return;
     size_t i = 0;
     for (const auto& m : muts) {
-      if (m.lock_type != LOCK_ADD) continue;
-      add_results_[FullKey{loc.pool, loc.oid, m.key}] = rep.add_results[i++];
+      const size_t n = result_count(m);
+      if (n == 0) continue;
+      std::vector<int64_t> v(rep.add_results.begin() + i, rep.add_results.begin() + i + n);
+      i += n;
+      if (m.lock_type == LOCK_ADD) {
+        add_results_[FullKey{loc.pool, loc.oid, m.key}] = std::move(v);
+      } else {
+        note_seq_first(FullKey{loc.pool, loc.oid, m.key}, v[0]);
+      }
     }
   }
 
+  // How many values a mutation contributes to PrewriteReply::add_results.
+  static size_t result_count(const PrewriteMutation& m) {
+    if (m.lock_type == LOCK_ADD) return m.value.length() / kAddValueLen;
+    if (m.lock_type == LOCK_SEQ_APPEND) return 1;
+    return 0;
+  }
+
+  // The committed value of `key` this transaction wrote, from txn_values.
+  int read_own_committed(const std::string& pool, const std::string& oid,
+                         const std::string& key, ceph::bufferlist& out) {
+    TxnValuesOp op;
+    op.start_ts = start_ts_;
+    op.keys.push_back(key);
+    TxnValuesReply rep;
+    int r = client_->exec_read_rpc(pool, oid, method::txn_values, op, rep);
+    if (r < 0) return r;
+    if (rep.status.size() != 1 || rep.status[0] != STATUS_COMMITTED) return -ENOENT;
+    out = std::move(rep.values[0]);
+    return 0;
+  }
+
   int add_result(const std::string& pool, const std::string& oid,
-                 const std::string& key, int64_t& out) {
+                 const std::string& key, std::vector<int64_t>& out) {
     FullKey fk{pool, oid, key};
     if (!added_keys_.count(fk)) return -EINVAL;
     if (stats_.outcome != TxnOutcome::COMMITTED || read_only_) return -ENOTCONN;
@@ -1014,22 +1262,20 @@ struct Txn::Impl {
       return 0;
     }
     auto wit = writes_.find(fk);
-    if (wit != writes_.end() && wit->second.lock_type == LOCK_PUT) {
+    if (wit == writes_.end()) return -EIO;
+    const size_t want = wit->second.value.length();
+    if (wit->second.lock_type == LOCK_PUT) {
       // folded onto this transaction's own PUT / DELETE: the value is known
-      if (wit->second.value.length() != kAddValueLen) return -EIO;
-      out = decode_add_value(wit->second.value);
+      if (!add_value_len_ok(want)) return -EIO;
+      out = decode_add_vec(wit->second.value);
       return 0;
     }
-    // More ADD results than fit in a prewrite reply: read the commit record.
-    TxnValuesOp op;
-    op.start_ts = start_ts_;
-    op.keys.push_back(key);
-    TxnValuesReply rep;
-    int r = client_->exec_read_rpc(pool, oid, method::txn_values, op, rep);
+    // More results than fit in a prewrite reply: read the commit record.
+    ceph::bufferlist v;
+    int r = read_own_committed(pool, oid, key, v);
     if (r < 0) return r;
-    if (rep.status.size() != 1 || rep.status[0] != STATUS_COMMITTED) return -ENOENT;
-    if (rep.values[0].length() != kAddValueLen) return -EIO;
-    out = decode_add_value(rep.values[0]);
+    if (v.length() != want) return -EIO;
+    out = decode_add_vec(v);
     add_results_[fk] = out;
     return 0;
   }
@@ -1613,6 +1859,14 @@ int Txn::add(const std::string& pool,
              const std::string& key,
              int64_t delta) {
   if (!impl_) return -EINVAL;
+  return impl_->buffer_add(pool, oid, key, std::vector<int64_t>{delta});
+}
+
+int Txn::add_vec(const std::string& pool,
+                 const std::string& oid,
+                 const std::string& key,
+                 const std::vector<int64_t>& delta) {
+  if (!impl_) return -EINVAL;
   return impl_->buffer_add(pool, oid, key, delta);
 }
 
@@ -1621,7 +1875,61 @@ int Txn::add_result(const std::string& pool,
                     const std::string& key,
                     int64_t& out_value) {
   if (!impl_) return -EINVAL;
-  return impl_->add_result(pool, oid, key, out_value);
+  std::vector<int64_t> v;
+  int r = impl_->add_result(pool, oid, key, v);
+  if (r < 0) return r;
+  if (v.size() != 1) return -EBADMSG;
+  out_value = v[0];
+  return 0;
+}
+
+int Txn::append(const std::string& pool,
+                const std::string& oid,
+                const std::string& seq_key,
+                const std::string& prefix,
+                ceph::bufferlist value,
+                const std::string& trim_key) {
+  if (!impl_) return -EINVAL;
+  return impl_->append(pool, oid, seq_key, prefix, std::move(value), trim_key);
+}
+
+int Txn::append_result(const std::string& pool,
+                       const std::string& oid,
+                       const std::string& seq_key,
+                       uint64_t& out_first,
+                       uint32_t& out_count) {
+  if (!impl_) return -EINVAL;
+  return impl_->append_result(pool, oid, seq_key, out_first, out_count);
+}
+
+int Txn::log_list(const std::string& pool,
+                  const std::string& oid,
+                  const std::string& seq_key,
+                  uint64_t after,
+                  uint32_t max_items,
+                  std::vector<LogEntry>& out_entries,
+                  uint64_t& out_last,
+                  uint64_t& out_trimmed_through,
+                  bool* out_more) {
+  if (!impl_) return -EINVAL;
+  return impl_->log_list(pool, oid, seq_key, after, max_items, out_entries, out_last,
+                         out_trimmed_through, out_more);
+}
+
+int Txn::log_trim(const std::string& pool,
+                  const std::string& oid,
+                  const std::string& seq_key,
+                  uint64_t through) {
+  if (!impl_) return -EINVAL;
+  return impl_->log_trim(pool, oid, seq_key, through);
+}
+
+int Txn::add_result_vec(const std::string& pool,
+                        const std::string& oid,
+                        const std::string& key,
+                        std::vector<int64_t>& out_values) {
+  if (!impl_) return -EINVAL;
+  return impl_->add_result(pool, oid, key, out_values);
 }
 
 int Txn::lock_key(const std::string& pool,
@@ -1697,6 +2005,21 @@ int Client::snapshot_scan(const std::string& pool,
   if (r < 0) return r;
   if (out_read_ts) *out_read_ts = txn->start_ts();
   return txn->scan(pool, oid, prefix, out_items, max_items, std::string(), out_more);
+}
+
+int Client::snapshot_log_list(const std::string& pool,
+                              const std::string& oid,
+                              const std::string& seq_key,
+                              uint64_t after,
+                              uint32_t max_items,
+                              LogListResult& out) {
+  out = LogListResult{};
+  std::unique_ptr<Txn> txn;
+  int r = begin_read_only(txn);
+  if (r < 0) return r;
+  out.read_ts = txn->start_ts();
+  return txn->log_list(pool, oid, seq_key, after, max_items, out.entries, out.last,
+                       out.trimmed_through, &out.more);
 }
 
 int Client::resolve_locks(const std::string& pool,
@@ -2009,7 +2332,10 @@ struct Client::GcRunner {
       const std::string pfx = k.substr(0, 2);
       if (pfx == "G:") continue;
       only_gc = false;
-      if (pfx != "K:" && pfx != "L:" && pfx != "W:" && pfx != "D:") foreign = true;
+      // R: sequence-log registry records (see SeqRegistry)
+      if (pfx != "K:" && pfx != "L:" && pfx != "W:" && pfx != "D:" && pfx != "R:") {
+        foreign = true;
+      }
     }
     if (size > 0 || (hdr_rval >= 0 && header.length() > 0) ||
         (attrs_rval >= 0 && !attrs.empty())) {

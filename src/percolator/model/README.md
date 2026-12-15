@@ -160,15 +160,20 @@ the same transaction).
   newest sequence value `n0` (whatever its commit_ts), numbers the entries `n0+1 .. n0+k`
   and makes `n0+k` the key's new value. `min_commit_ts` / the 1PC commit_ts is raised
   above that version, as for ADD. The prewrite reply carries the first number.
-- Entries (`seqMode`).
-  - 0 (production rule): entry keys get no lock. The sequence key's lock record carries
+- Entries (`seqMode`). The OSD class implements mode 1 (see doc/dev/percolator.rst,
+  "Sequence log"), and `FixedKvCfg` sets it, so every `tcKvSeqFixed*` case and every
+  `tcKvSeqBuggy*` variant except `EntriesSeparate` (mode 2) and `SharedLock` (mode 0, see the
+  buggy table) runs in mode 1.
+  - 0 (rejected): entry keys get no lock. The sequence key's lock record carries
     `seq_first`, `count` and the entry values. Whatever commits that lock (the client's
     commit, `resolve_lock`, the 1PC branch) writes the entries at the same commit_ts in the
     same call. Rolling it back leaves nothing on any entry key. A resolver that knows only
     the primary's list (which names the sequence key) can find, check, commit and roll
     back everything: `check_secondary_locks`, `check_txn_status`, `resolve_lock`, commit
-    and rollback name the sequence key only.
-  - 1 (alternative): entry keys get locks of their own in the same prewrite op. Every op
+    and rollback name the sequence key only. Rejected because a reader that gets or scans
+    entry keys without reading the sequence key first can see an entry appear at a
+    timestamp it already read (`tcKvSeqMode0EntryReaders`).
+  - 1 (production rule): entry keys get locks of their own in the same prewrite op. Every op
     that commits or rolls back the sequence key's lock does the entries in the same call,
     and an op that names an entry key acts on its sequence key instead. A model assertion
     checks point (c): an entry lock's `min_commit_ts` never exceeds the commit_ts the
@@ -188,7 +193,12 @@ the same transaction).
   `r` reports the entries `<= TRIM@r` as trimmed.
 - Mixed versions (`seqOldOsdAfterPeering`). After an interval change the object is served
   by an OSD without `SEQ_APPEND`: it rejects the mutation (-EINVAL), and it commits a
-  sequence lock written by a new OSD as a plain PUT of the sequence key.
+  sequence lock written by a new OSD as a plain PUT of the sequence key. The class makes
+  this impossible rather than safe: group locks are stored in a form older code cannot
+  decode (`LockRecord` compat 2), so an old OSD fails on them instead of committing one
+  key of a group. That guard itself is not modelled.
+- Not modelled: the registry record (`R:<sequence key>`, layout check and its life
+  cycle), the client-side refusals, vector ADD (`n` elements are one value to every rule).
 
 ### Kv test matrix
 
@@ -215,8 +225,11 @@ spec violation was found with PCT-3 within a few hundred schedules, most of them
 | `tcKvSeqFixedTrim` | C: trim to the consumer's cursor, a snapshot reader racing the trim and GC, GC purging the trimmed entries | **0 bugs** |
 | `tcKvSeqFixedGcDup` | C: duplicate sequence-only 1PC prewrite delivered after GC | **0 bugs** |
 | `tcKvSeqFixedDisjoint` | C: appenders that share nothing but the sequence key | **0 bugs** |
-| `tcKvSeqEntryLocksMix` / `tcKvSeqEntryLocksFaults` | C with entry keys locked at prewrite and resolved with the sequence key (`seqMode` 1) | **0 bugs** |
-| `tcKvSeqEntryLocksEntryReaders` | C `seqMode` 1 with 2PC (stalled), Async Commit and 1PC appenders and two readers that scan the entry prefix and get the next entry key at their own read_ts without reading the sequence key, twice each (repeatable read) | **0 bugs** |
+| `tcKvSeqEntryLocksEntryReaders` | C (mode 1) with 2PC (stalled), Async Commit and 1PC appenders and two readers that scan the entry prefix and get the next entry key at their own read_ts without reading the sequence key, twice each (repeatable read) | **0 bugs** |
+
+(The `tcKvSeqFixed*` cases above run in mode 1. The former `tcKvSeqEntryLocksMix` and
+`tcKvSeqEntryLocksFaults`, mode 1 on scenarios 20 and 21, are now `tcKvSeqFixedMix` and
+`tcKvSeqFixedFaults` and were removed.)
 
 Buggy variants: each must be caught.
 
@@ -244,7 +257,7 @@ Buggy variants: each must be caught.
 | `tcKvSeqMode0EntryReaders` | C `seqMode` 0 with the same entry-key readers: entry keys of an in-flight 2PC or Async Commit appender carry no lock | `KvKeyHistorySpec` (an entry appears at commit_ts <= the read_ts of a served read). Mode 0 is safe only for readers that read the sequence key first |
 | `tcKvSeqBuggyEntriesSeparate` | `seqMode` 2: a resolver commits the sequence key and leaves the entry locks | `KvSeqSpec` (gap) |
 | `tcKvSeqBuggyBaseAtStart` | Number from the sequence value visible at start_ts | `KvSeqSpec` (number reused) |
-| `tcKvSeqBuggySharedLock` | A sequence prewrite does not wait for a foreign sequence lock | `KvSeqSpec` (number reused) / `KvKeyHistorySpec` |
+| `tcKvSeqBuggySharedLock` | A sequence prewrite does not wait for a foreign sequence lock; run in `seqMode` 0. In mode 1 the entry locks serialize appenders on their own: a second appender computes the same first number and meets the first appender's entry lock, so the variant is not observable there (0 bugs in 20,000 PCT-3 and 20,000 random schedules) | `KvKeyHistorySpec` (key order on the sequence key) |
 | `tcKvSeqBuggyReassignOnRetry` | A retry on its own lock numbers the entries afresh | `KvSeqSpec` (number changed) |
 | `tcKvSeqBuggyOldOsd` | After an interval change an old OSD commits a sequence lock as a plain PUT | `KvSeqSpec` (gap) |
 | `tcKvSeqBuggyPurgeEarly` | Trimmed entries removed at once instead of by GC at the safe point | `KvSeqSpec` (gap seen by a snapshot reader older than the trim) |

@@ -21,6 +21,8 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 #include "rados/librados.hpp"
@@ -195,6 +197,8 @@ using TxnBody = std::function<int(Txn&)>;
 // Completion of run_async(): `r` and `stats` are what Client::run() would
 // have returned and stored in *out_stats.
 using TxnCompletion = std::function<void(int r, TxnStats stats)>;
+// Called with the committed attempt (see run_async() with on_commit).
+using TxnOnCommit = std::function<void(Txn&)>;
 
 struct SnapshotGetResult {
   ceph::bufferlist value;
@@ -210,6 +214,23 @@ struct SnapshotScanResult {
   uint64_t read_ts = 0;
 };
 using SnapshotScanCompletion = std::function<void(int r, SnapshotScanResult result)>;
+
+// ---- Sequence log (see Txn::append()) ----
+struct LogEntry {
+  uint64_t seq = 0;
+  ceph::bufferlist value;
+};
+// What a log read returned: entries in order, consecutive numbers; `last` is
+// the log's last number n and `trimmed_through` its trim point at the read
+// timestamp; `more`: entries stop before n.
+struct LogListResult {
+  std::vector<LogEntry> entries;
+  uint64_t last = 0;
+  uint64_t trimmed_through = 0;
+  bool more = false;
+  uint64_t read_ts = 0;
+};
+using LogListCompletion = std::function<void(int r, LogListResult result)>;
 
 // Snapshot of the asynchronous worker pool, for monitoring and tests.
 struct AsyncPoolStats {
@@ -316,6 +337,94 @@ class CEPH_RADOS_PERCOLATOR_API Txn {
                  const std::string& key,
                  int64_t& out_value);
 
+  // Vector form of add(): the key holds n int64 elements (n x 8 bytes,
+  // 1 <= n <= 32) and element i of `delta` is added to element i. A missing
+  // or deleted key counts as n zeros. The folding rules of add() apply
+  // element-wise; a buffered add() / add_vec() / put() of another length on
+  // the key returns -EBADMSG, an empty or longer delta -EINVAL. commit()
+  // returns -EBADMSG when the committed base has another length and -ERANGE
+  // when any element overflows (nothing written). add() is add_vec() with
+  // n = 1. Requires OSDs with the vector-add class method (older ones refuse
+  // n > 1 with -EINVAL at commit).
+  int add_vec(const std::string& pool,
+              const std::string& oid,
+              const std::string& key,
+              const std::vector<int64_t>& delta);
+
+  // After a successful commit(): the n elements the transaction's add_vec()
+  // (or add()) on `key` wrote. Errors as add_result(). add_result() on a
+  // vector key returns -EBADMSG.
+  int add_result_vec(const std::string& pool,
+                     const std::string& oid,
+                     const std::string& key,
+                     std::vector<int64_t>& out_values);
+
+  // Sequence log on one object: a sequence key holding the last number n
+  // (an 8-byte counter), entry s at key `prefix` + 16 lowercase hex digits of
+  // s, and an optional trim key (see log_trim()). append() buffers an entry;
+  // at commit the OSD numbers the transaction's entries for the log
+  // consecutively after the newest n, in call order, and writes them with the
+  // sequence key, all or nothing. Concurrent appenders never conflict with
+  // each other (like add()); they serialize on the sequence key's lock, which
+  // 1PC does not hold across calls but 2PC / Async Commit do from prewrite
+  // to commit. Numbers of a rolled-back append are reused by the next one, so
+  // committed numbers are dense. The first append fixes the log's prefix and
+  // trim key on the object; a later one naming others fails at commit with
+  // -EINVAL. -EINVAL here: empty prefix, the sequence or trim key under the
+  // prefix, the trim key equal to the sequence key, another prefix or trim
+  // key than an earlier append() of this transaction, a key buffered by
+  // put() / del() / add() / lock_key() that is the sequence key or falls
+  // under the prefix (and those calls on such keys after an append()).
+  // -E2BIG beyond 256 entries per log and transaction. get() of the
+  // sequence key or of a key under the prefix, scan() over either, and
+  // log_list() of the log return -EINPROGRESS after an append(). Ordinary
+  // writes to the sequence key or entry keys by other transactions are not
+  // refused by the OSD; they break the log (a caller contract). commit():
+  // -EBADMSG if the sequence key holds no 8-byte counter. Requires OSDs with
+  // the sequence-log class methods (older ones refuse the prewrite with
+  // -EINVAL and cannot resolve its locks: a release gate).
+  int append(const std::string& pool,
+             const std::string& oid,
+             const std::string& seq_key,
+             const std::string& prefix,
+             ceph::bufferlist value,
+             const std::string& trim_key = std::string());
+
+  // After a successful commit(): the first number and the count of the
+  // entries this transaction appended to the log. Errors as add_result().
+  int append_result(const std::string& pool,
+                    const std::string& oid,
+                    const std::string& seq_key,
+                    uint64_t& out_first,
+                    uint32_t& out_count);
+
+  // Consumer read of a log at this transaction's snapshot: entries after
+  // max(`after`, trim point) up to the last number, at most `max_items`
+  // (0: none, only `out_last` and `out_trimmed_through`). Raises the OSD's
+  // max_ts to the snapshot like get(). Waits for / resolves locks on the
+  // sequence and trim keys like get(). An empty log for a sequence key
+  // never appended to. -EIO if an entry in the range is missing. Sees this
+  // transaction's own buffered log_trim().
+  int log_list(const std::string& pool,
+               const std::string& oid,
+               const std::string& seq_key,
+               uint64_t after,
+               uint32_t max_items,
+               std::vector<LogEntry>& out_entries,
+               uint64_t& out_last,
+               uint64_t& out_trimmed_through,
+               bool* out_more = nullptr);
+
+  // Trims the log through `through`: an ordinary put() of the trim key,
+  // never backwards (a no-op when the trim point is already there; two
+  // concurrent trims conflict on the trim key). -ERANGE if `through` is above
+  // the last number, -EINVAL if the log has no trim key. MVCC GC removes the
+  // entries at or below the trim point as of its safe point.
+  int log_trim(const std::string& pool,
+               const std::string& oid,
+               const std::string& seq_key,
+               uint64_t through);
+
   // Acquire a write lock without writing a value (prevents write skew on read keys).
   int lock_key(const std::string& pool,
                const std::string& oid,
@@ -388,6 +497,15 @@ class CEPH_RADOS_PERCOLATOR_API Client {
                     uint32_t max_items = 1000,
                     uint64_t* out_read_ts = nullptr,
                     bool* out_more = nullptr);
+
+  // One-shot snapshot read of a sequence log (Txn::log_list() in a
+  // read-only transaction at a shared alloc_read_ts()).
+  int snapshot_log_list(const std::string& pool,
+                        const std::string& oid,
+                        const std::string& seq_key,
+                        uint64_t after,
+                        uint32_t max_items,
+                        LogListResult& out);
 
   // Resolve (commit or roll back, as their transaction's primary decides)
   // every lock on `oid` whose start_ts <= `safe_point`.
@@ -463,6 +581,23 @@ class CEPH_RADOS_PERCOLATOR_API Client {
           int max_retries = 20,
           TxnOptions opts = {},
           TxnStats* out_stats = nullptr) {
+    return run(std::forward<Fn>(fn), [](Txn&) {}, max_retries, opts, out_stats);
+  }
+
+  // run() with a second callable: on_commit(Txn&) is called with the attempt
+  // that committed, after its commit() (or, read-only, its body) returned 0,
+  // so add_result(), add_result_vec() and append_result() work in it. It is
+  // called at most once and only when run() returns 0: never for an aborted
+  // attempt, never when the outcome is TxnOutcome::UNKNOWN, never on error.
+  // It runs on the calling thread after out_stats is filled; an exception it
+  // throws propagates out of run() (the transaction stays committed).
+  template <typename Fn, typename OnCommit,
+            std::enable_if_t<std::is_invocable_v<OnCommit&, Txn&>, int> = 0>
+  int run(Fn&& fn,
+          OnCommit&& on_commit,
+          int max_retries = 20,
+          TxnOptions opts = {},
+          TxnStats* out_stats = nullptr) {
     if (max_retries < 1) max_retries = 1;
     TxnStats last_stats{};
     int last_err = -ECANCELED;
@@ -502,6 +637,9 @@ class CEPH_RADOS_PERCOLATOR_API Client {
       if (out_stats) {
         *out_stats = txn->stats();
         out_stats->retries = static_cast<uint32_t>(attempt);
+      }
+      if (r == 0 && txn->stats().outcome == TxnOutcome::COMMITTED) {
+        on_commit(*txn);
       }
       return r;
     }
@@ -550,6 +688,17 @@ class CEPH_RADOS_PERCOLATOR_API Client {
                 int max_retries = 20,
                 TxnOptions opts = {});
 
+  // run_async() with an on_commit callable (see the two-callable run()): it
+  // runs on the worker thread that ran the body, with no library lock held,
+  // once, with the attempt that committed, before on_complete(0, stats); never
+  // for an aborted attempt or an UNKNOWN outcome. If it throws, on_complete
+  // gets r = -EIO with stats.outcome COMMITTED (the transaction is committed).
+  int run_async(TxnBody body,
+                TxnOnCommit on_commit,
+                TxnCompletion on_complete,
+                int max_retries = 20,
+                TxnOptions opts = {});
+
   // Asynchronous snapshot_get() / snapshot_scan().
   int snapshot_get_async(const std::string& pool,
                          const std::string& oid,
@@ -560,6 +709,13 @@ class CEPH_RADOS_PERCOLATOR_API Client {
                           const std::string& prefix,
                           uint32_t max_items,
                           SnapshotScanCompletion on_complete);
+  // Asynchronous snapshot_log_list().
+  int snapshot_log_list_async(const std::string& pool,
+                              const std::string& oid,
+                              const std::string& seq_key,
+                              uint64_t after,
+                              uint32_t max_items,
+                              LogListCompletion on_complete);
 
   AsyncPoolStats async_stats() const;
 

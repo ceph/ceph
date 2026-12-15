@@ -55,7 +55,63 @@ enum LockType : uint8_t {
   // deleted), and skips the write-write conflict check for the key. See
   // doc/dev/percolator.rst, "Atomic add". OSDs without it reject it (-EINVAL).
   LOCK_ADD = 4,
+  // Prewrite mutation only, never stored: append k entries to a sequence log
+  // (PrewriteMutation::key is the sequence key; seq_prefix, seq_trim_key and
+  // seq_entries say the rest). The OSD numbers the entries n0+1 .. n0+k, where
+  // n0 is the sequence key's newest value (an 8-byte counter, 0 if missing),
+  // and writes the sequence key as a PUT of n0+k plus one PUT per entry key
+  // seq_entry_key(seq_prefix, n), all locked as one group (see SeqRole). Like
+  // LOCK_ADD it skips the write-write conflict check of the sequence key.
+  // Sent only in a struct_v 2 PrewriteMutation, which OSDs without it fail
+  // to decode (-EINVAL). See doc/dev/percolator.rst, "Sequence log".
+  LOCK_SEQ_APPEND = 5,
 };
+
+// The part a stored lock plays in a sequence-log group (LockRecord::seq_role).
+// A group is the sequence key's lock (SEQ_HEAD, naming its entries by
+// seq_prefix, seq_first and seq_count) and one lock per entry key (SEQ_ENTRY,
+// naming the sequence key in seq_ref), all of one transaction. Commit,
+// rollback and lock resolution act on the whole group in one class call.
+enum SeqRole : uint8_t {
+  SEQ_NONE = 0,
+  SEQ_HEAD = 1,
+  SEQ_ENTRY = 2,
+};
+
+// Entries one SEQ_APPEND mutation may carry.
+inline constexpr uint32_t kMaxSeqAppend = 256;
+
+// Entry key of sequence number n: the prefix and n as 16 lowercase hex
+// digits, so entry keys sort by number.
+inline std::string seq_entry_key(const std::string& prefix, uint64_t n) {
+  static const char* hex = "0123456789abcdef";
+  std::string out = prefix;
+  out.resize(prefix.size() + 16);
+  for (int i = 15; i >= 0; --i) {
+    out[prefix.size() + i] = hex[n & 0xf];
+    n >>= 4;
+  }
+  return out;
+}
+
+// The number of entry key `key` under `prefix`; false if it is not one.
+inline bool parse_seq_entry_key(const std::string& prefix, const std::string& key,
+                                uint64_t& out_n) {
+  if (key.size() != prefix.size() + 16 || key.compare(0, prefix.size(), prefix) != 0) {
+    return false;
+  }
+  uint64_t n = 0;
+  for (size_t i = prefix.size(); i < key.size(); ++i) {
+    const char c = key[i];
+    uint64_t d = 0;
+    if (c >= '0' && c <= '9') d = c - '0';
+    else if (c >= 'a' && c <= 'f') d = 10 + (c - 'a');
+    else return false;
+    n = (n << 4) | d;
+  }
+  out_n = n;
+  return true;
+}
 
 inline constexpr size_t kAddValueLen = 8;
 // At most this many ADD results ride in a prewrite reply (see PrewriteReply).
@@ -75,6 +131,37 @@ inline ceph::bufferlist encode_add_value(int64_t v) {
   for (size_t i = 0; i < kAddValueLen; ++i) b[i] = static_cast<char>((u >> (8 * i)) & 0xff);
   ceph::bufferlist bl;
   bl.append(b, kAddValueLen);
+  return bl;
+}
+
+// Vector ADD: the value is n consecutive 8-byte elements, 1 <= n <=
+// kMaxAddElems; element i of the delta is added to element i of the base.
+inline constexpr size_t kMaxAddElems = 32;
+
+inline bool add_value_len_ok(size_t len) {
+  return len >= kAddValueLen && len <= kAddValueLen * kMaxAddElems &&
+         len % kAddValueLen == 0;
+}
+
+// Caller checks add_value_len_ok(bl.length()) (or a multiple of 8) first.
+inline std::vector<int64_t> decode_add_vec(const ceph::bufferlist& bl) {
+  std::vector<int64_t> out;
+  const size_t n = bl.length() / kAddValueLen;
+  out.reserve(n);
+  auto it = bl.begin();
+  for (size_t e = 0; e < n; ++e) {
+    uint8_t b[kAddValueLen];
+    it.copy(kAddValueLen, reinterpret_cast<char*>(b));
+    uint64_t u = 0;
+    for (size_t i = 0; i < kAddValueLen; ++i) u |= static_cast<uint64_t>(b[i]) << (8 * i);
+    out.push_back(static_cast<int64_t>(u));
+  }
+  return out;
+}
+
+inline ceph::bufferlist encode_add_vec(const std::vector<int64_t>& v) {
+  ceph::bufferlist bl;
+  for (int64_t x : v) bl.append(encode_add_value(x));
   return bl;
 }
 
@@ -356,6 +443,15 @@ struct LockRecord {
   std::vector<KeyRef> secondaries;
   bool has_short_value = false;
   ceph::bufferlist short_value;
+  // struct_v 2 (compat 2), stored only for sequence-log group locks, so code
+  // that does not know groups fails to decode them (-EIO) instead of
+  // resolving one lock of a group alone. Never sent to clients: the reply
+  // forms below drop them.
+  uint8_t seq_role = SEQ_NONE;
+  uint64_t seq_first = 0;      // SEQ_HEAD: first entry number of the group
+  uint32_t seq_count = 0;      // SEQ_HEAD: number of entries
+  std::string seq_prefix;      // SEQ_HEAD: entry key prefix
+  std::string seq_ref;         // SEQ_ENTRY: the sequence key
 
   // For get_lock: keeps the secondaries (needed for Async Commit recovery)
   // but never leaks the uncommitted short_value payload.
@@ -391,7 +487,8 @@ struct LockRecord {
   }
 
   void encode(ceph::bufferlist& bl) const {
-    wire::encode_envelope(bl, 1, 1, [&](ceph::bufferlist& b) {
+    const uint8_t v = (seq_role != SEQ_NONE) ? 2 : 1;
+    wire::encode_envelope(bl, v, v, [&](ceph::bufferlist& b) {
       primary.encode(b);
       wire::put_u64(b, start_ts);
       wire::put_u64(b, ttl_ms);
@@ -404,10 +501,22 @@ struct LockRecord {
       for (const auto& s : secondaries) s.encode(b);
       wire::put_bool(b, has_short_value);
       wire::put_bl(b, short_value);
+      if (v >= 2) {
+        wire::put_u8(b, seq_role);
+        wire::put_u64(b, seq_first);
+        wire::put_u32(b, seq_count);
+        wire::put_str(b, seq_prefix);
+        wire::put_str(b, seq_ref);
+      }
     });
   }
   bool decode(ceph::bufferlist::const_iterator& it) {
-    return wire::decode_envelope(it, 1, [&](uint8_t, ceph::bufferlist::const_iterator& b) {
+    return wire::decode_envelope(it, 2, [&](uint8_t v, ceph::bufferlist::const_iterator& b) {
+      seq_role = SEQ_NONE;
+      seq_first = 0;
+      seq_count = 0;
+      seq_prefix.clear();
+      seq_ref.clear();
       uint32_t nsec = 0;
       if (!primary.decode(b) ||
           !wire::get_u64(b, start_ts) ||
@@ -425,7 +534,37 @@ struct LockRecord {
       for (uint32_t i = 0; i < nsec; ++i) {
         if (!secondaries[i].decode(b)) return false;
       }
-      return wire::get_bool(b, has_short_value) && wire::get_bl(b, short_value);
+      if (!wire::get_bool(b, has_short_value) || !wire::get_bl(b, short_value)) return false;
+      if (v >= 2) {
+        if (!wire::get_u8(b, seq_role) || seq_role > SEQ_ENTRY ||
+            !wire::get_u64(b, seq_first) || !wire::get_u32(b, seq_count) ||
+            seq_count > kMaxSeqAppend ||
+            !wire::get_str(b, seq_prefix) || !wire::get_str(b, seq_ref)) {
+          return false;
+        }
+      }
+      return true;
+    });
+  }
+};
+
+// Sequence-log registry record, OMAP key "R:" + sequence key: the layout the
+// first appending prewrite named. Not versioned (MVCC): it survives the
+// rollback of that append, is removed by GC once the sequence key has no
+// directory entry and no lock left, and goes with the object.
+struct SeqRegistry {
+  std::string prefix;
+  std::string trim_key; // empty: the log has no trim key
+
+  void encode(ceph::bufferlist& bl) const {
+    wire::encode_envelope(bl, 1, 1, [&](ceph::bufferlist& b) {
+      wire::put_str(b, prefix);
+      wire::put_str(b, trim_key);
+    });
+  }
+  bool decode(ceph::bufferlist::const_iterator& it) {
+    return wire::decode_envelope(it, 1, [&](uint8_t, ceph::bufferlist::const_iterator& b) {
+      return wire::get_str(b, prefix) && wire::get_str(b, trim_key);
     });
   }
 };
@@ -512,21 +651,50 @@ struct PrewriteMutation {
   uint8_t lock_type = LOCK_PUT;
   uint8_t assert_mode = ASSERT_NONE;
   ceph::bufferlist value;
+  // struct_v 2 (compat 2), LOCK_SEQ_APPEND only: the log layout and the
+  // entries to append, in order.
+  std::string seq_prefix;
+  std::string seq_trim_key;
+  std::vector<ceph::bufferlist> seq_entries;
 
   void encode(ceph::bufferlist& bl) const {
-    wire::encode_envelope(bl, 1, 1, [&](ceph::bufferlist& b) {
+    const uint8_t v = (lock_type == LOCK_SEQ_APPEND) ? 2 : 1;
+    wire::encode_envelope(bl, v, v, [&](ceph::bufferlist& b) {
       wire::put_str(b, key);
       wire::put_u8(b, lock_type);
       wire::put_u8(b, assert_mode);
       wire::put_bl(b, value);
+      if (v >= 2) {
+        wire::put_str(b, seq_prefix);
+        wire::put_str(b, seq_trim_key);
+        wire::put_u32(b, static_cast<uint32_t>(seq_entries.size()));
+        for (const auto& e : seq_entries) wire::put_bl(b, e);
+      }
     });
   }
   bool decode(ceph::bufferlist::const_iterator& it) {
-    return wire::decode_envelope(it, 1, [&](uint8_t, ceph::bufferlist::const_iterator& b) {
-      return wire::get_str(b, key) &&
-             wire::get_u8(b, lock_type) &&
-             wire::get_u8(b, assert_mode) &&
-             wire::get_bl(b, value);
+    return wire::decode_envelope(it, 2, [&](uint8_t v, ceph::bufferlist::const_iterator& b) {
+      seq_prefix.clear();
+      seq_trim_key.clear();
+      seq_entries.clear();
+      if (!wire::get_str(b, key) ||
+          !wire::get_u8(b, lock_type) ||
+          !wire::get_u8(b, assert_mode) ||
+          !wire::get_bl(b, value)) {
+        return false;
+      }
+      if (v >= 2) {
+        uint32_t n = 0;
+        if (!wire::get_str(b, seq_prefix) || !wire::get_str(b, seq_trim_key) ||
+            !wire::get_u32(b, n) || n > kMaxSeqAppend) {
+          return false;
+        }
+        seq_entries.resize(n);
+        for (uint32_t i = 0; i < n; ++i) {
+          if (!wire::get_bl(b, seq_entries[i])) return false;
+        }
+      }
+      return true;
     });
   }
 };
@@ -609,11 +777,12 @@ struct PrewriteReply {
   LockRecord blocking_lock;
   uint32_t cur_pg_seed = 0;
   uint32_t cur_interval = 0;
-  // struct_v 2: the values the ADD mutations of the op wrote (base + delta), in
-  // the order of the ADD mutations in the op, when the reply is STATUS_OK,
-  // STATUS_ONE_PC_COMMITTED or STATUS_ALREADY_COMMITTED and the op has at most
-  // kMaxInlineAddResults of them; otherwise empty (read them after commit
-  // with txn_values).
+  // struct_v 2: the result values of the op's ADD and SEQ_APPEND mutations,
+  // flattened in mutation order: every element an ADD wrote (base + delta;
+  // n of them for an n-element ADD) and, for a SEQ_APPEND, the first sequence
+  // number it took. Sent when the reply is STATUS_OK, STATUS_ONE_PC_COMMITTED
+  // or STATUS_ALREADY_COMMITTED and there are at most kMaxInlineAddResults
+  // values in all; otherwise empty (read them after commit with txn_values).
   std::vector<int64_t> add_results;
 
   // Keep mutating (STATUS_OK) reply <= 37 bytes (+1 +8 per ADD result, at most
@@ -1433,6 +1602,81 @@ struct RemoveIfEmptyReply {
   }
 };
 
+// ---- log_read: consumer read of a sequence log at read_ts ----
+// One call reads the log's last number n and its trim point t (the trim
+// key's 8-byte value, 0 if none) at read_ts, like a get of each (lock check,
+// Concurrency Manager max_ts raised to read_ts), then the committed entries
+// max(after, t) + 1 .. n in order, at most max_items of them and about
+// kMaxScanBytes. Every number in that range must be present (the log is
+// dense): a missing one is -EIO. The registry gives the prefix and trim key;
+// a sequence key that was never appended to reads as an empty log.
+struct LogReadOp {
+  std::string seq_key;
+  uint64_t read_ts = 0;
+  uint64_t after = 0;
+  uint32_t max_items = 0; // 0: none, only last / trimmed_through
+
+  void encode(ceph::bufferlist& bl) const {
+    wire::encode_envelope(bl, 1, 1, [&](ceph::bufferlist& b) {
+      wire::put_str(b, seq_key);
+      wire::put_u64(b, read_ts);
+      wire::put_u64(b, after);
+      wire::put_u32(b, max_items);
+    });
+  }
+  bool decode(ceph::bufferlist::const_iterator& it) {
+    return wire::decode_envelope(it, 1, [&](uint8_t, ceph::bufferlist::const_iterator& b) {
+      return wire::get_str(b, seq_key) && wire::get_u64(b, read_ts) &&
+             wire::get_u64(b, after) && wire::get_u32(b, max_items);
+    });
+  }
+};
+
+struct LogReadReply {
+  uint8_t status = STATUS_OK; // OK, LOCKED, TXN_TOO_OLD, BELOW_GC_SAFE_POINT
+  std::string locked_key;     // LOCKED: the sequence or trim key
+  LockRecord blocking_lock;   // LOCKED
+  uint64_t last = 0;          // n
+  uint64_t trimmed_through = 0;
+  uint64_t first = 0;         // number of entries[0]
+  std::vector<ceph::bufferlist> entries;
+  bool more = false;          // entries stop before n
+  std::string prefix;
+  std::string trim_key;
+
+  void encode(ceph::bufferlist& bl) const {
+    wire::encode_envelope(bl, 1, 1, [&](ceph::bufferlist& b) {
+      wire::put_u8(b, status);
+      wire::put_str(b, locked_key);
+      if (status == STATUS_LOCKED) blocking_lock.encode(b);
+      wire::put_u64(b, last);
+      wire::put_u64(b, trimmed_through);
+      wire::put_u64(b, first);
+      wire::put_u32(b, static_cast<uint32_t>(entries.size()));
+      for (const auto& e : entries) wire::put_bl(b, e);
+      wire::put_bool(b, more);
+      wire::put_str(b, prefix);
+      wire::put_str(b, trim_key);
+    });
+  }
+  bool decode(ceph::bufferlist::const_iterator& it) {
+    return wire::decode_envelope(it, 1, [&](uint8_t, ceph::bufferlist::const_iterator& b) {
+      uint32_t n = 0;
+      if (!wire::get_u8(b, status) || !wire::get_str(b, locked_key)) return false;
+      if (status == STATUS_LOCKED && !blocking_lock.decode(b)) return false;
+      if (!wire::get_u64(b, last) || !wire::get_u64(b, trimmed_through) ||
+          !wire::get_u64(b, first) || !wire::get_u32(b, n) || n > kMaxScanItems) {
+        return false;
+      }
+      entries.resize(n);
+      for (uint32_t i = 0; i < n; ++i) {
+        if (!wire::get_bl(b, entries[i])) return false;
+      }
+      return wire::get_bool(b, more) && wire::get_str(b, prefix) && wire::get_str(b, trim_key);
+    });
+  }
+};
+
 struct ClassId {
   static constexpr auto name = "percolator";
 };
@@ -1454,6 +1698,7 @@ constexpr auto gc_object             = ClsMethod<RdWrTag, ClassId>("gc_object");
 constexpr auto gc_object_check       = ClsMethod<RdTag,   ClassId>("gc_object_check");
 constexpr auto remove_if_empty       = ClsMethod<RdWrTag, ClassId>("remove_if_empty");
 constexpr auto txn_values            = ClsMethod<RdTag,   ClassId>("txn_values");
+constexpr auto log_read              = ClsMethod<RdTag,   ClassId>("log_read");
 } // namespace method
 
 } // namespace cls::percolator

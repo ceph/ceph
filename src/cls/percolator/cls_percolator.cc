@@ -809,6 +809,13 @@ bool lock_blocks_read(const LockRecord& lk, uint64_t read_ts) {
   return lk.start_ts <= read_ts;
 }
 
+// The stored lock types this code resolves. Anything else (a type added by a
+// later release) is an error wherever a lock is resolved, never a guess.
+bool lock_type_known(const LockRecord& lk) {
+  return lk.lock_type == LOCK_PUT || lk.lock_type == LOCK_DELETE ||
+         lk.lock_type == LOCK_ONLY;
+}
+
 // Single-key rollback with unconditional Overlapped Rollback protection and rollback tombstone.
 int do_rollback_key(cls_method_context_t hctx, const std::string& key,
                     uint64_t start_ts, uint8_t& out_status,
@@ -835,6 +842,7 @@ int do_rollback_key(cls_method_context_t hctx, const std::string& key,
   r = read_lock(hctx, key, lk, has_lock);
   if (r < 0) return r;
   if (has_lock && lk.start_ts == start_ts) {
+    if (!lock_type_known(lk)) return -EIO; // not ours to interpret
     r = cls_cxx_map_remove_key(hctx, lock_omap_key(key));
     if (r < 0 && r != -ENOENT) return r;
     int dr = cls_cxx_map_remove_key(hctx, data_omap_key(key, start_ts));
@@ -868,6 +876,7 @@ int do_rollback_key(cls_method_context_t hctx, const std::string& key,
 // Single-key commit applying an already-validated LockRecord.
 int apply_commit_locked_key(cls_method_context_t hctx, const std::string& key,
                             const LockRecord& lk, uint64_t start_ts, uint64_t commit_ts) {
+  if (!lock_type_known(lk)) return -EIO;
   bool overlap = false;
   WriteRecord existing;
   bool has_existing = false;
@@ -933,6 +942,177 @@ int do_commit_key(cls_method_context_t hctx, const std::string& key,
   r = apply_commit_locked_key(hctx, key, lk, start_ts, commit_ts);
   if (r < 0) return r;
   cm_update_max_ts(hctx, commit_ts);
+  return 0;
+}
+
+// ---- Sequence-log groups (see SeqRole) ----
+
+std::string registry_omap_key(const std::string& seq_key) {
+  return "R:" + seq_key;
+}
+
+// The keys of one log on an object: sequence key, entry prefix, trim key
+// (empty: none).
+struct SeqLayout {
+  const std::string& seq;
+  const std::string& prefix;
+  const std::string& trim;
+};
+
+// Whether two distinct logs on one object would share keys: their prefixes
+// are equal or nest; one log's sequence key or trim key falls under the
+// other's prefix; or one of {seq, trim} of one log equals one of {seq, trim}
+// of the other (empty trim keys ignored). Used for the appends of one op and
+// for a new log against the object's registry records, so both agree.
+bool seq_layouts_conflict(const SeqLayout& x, const SeqLayout& y) {
+  auto under = [](const std::string& k, const std::string& p) {
+    return !k.empty() && k.rfind(p, 0) == 0;
+  };
+  if (under(x.prefix, y.prefix) || under(y.prefix, x.prefix)) return true;
+  if (under(x.seq, y.prefix) || under(x.trim, y.prefix) ||
+      under(y.seq, x.prefix) || under(y.trim, x.prefix)) {
+    return true;
+  }
+  auto same = [](const std::string& a, const std::string& b) {
+    return !a.empty() && a == b;
+  };
+  return same(x.seq, y.seq) || same(x.seq, y.trim) || same(x.trim, y.seq) ||
+         same(x.trim, y.trim);
+}
+
+int read_registry(cls_method_context_t hctx, const std::string& seq_key,
+                  SeqRegistry& out, bool& exists) {
+  bufferlist bl;
+  int r = cls_cxx_map_get_val(hctx, registry_omap_key(seq_key), &bl);
+  if (r == -ENOENT || r == -ENODATA) {
+    exists = false;
+    return 0;
+  }
+  if (r < 0) return r;
+  if (!wire::decode_full(bl, out)) return -EIO;
+  exists = true;
+  return 0;
+}
+
+// An 8-byte counter value visible at read_ts (0 if none); -EIO if the key
+// holds something else.
+int read_counter_at(cls_method_context_t hctx, const std::string& key, uint64_t read_ts,
+                    uint64_t& out) {
+  out = 0;
+  bool found = false;
+  uint64_t cts = 0;
+  bufferlist v;
+  int r = resolve_visible_value(hctx, key, read_ts, found, cts, v);
+  if (r < 0) return r;
+  if (!found) return 0;
+  if (v.length() != kAddValueLen || decode_add_value(v) < 0) return -EIO;
+  out = static_cast<uint64_t>(decode_add_value(v));
+  return 0;
+}
+
+// Appends to `out` (once each) `key` and, when `key` holds a group lock of
+// transaction start_ts, every other key of that group: an entry lock leads to
+// its sequence key, the sequence key's lock to all of its entries. Commit,
+// rollback and lock resolution use it so that a group is always resolved in
+// one class call, whichever of its keys the caller names.
+int add_seq_group(cls_method_context_t hctx, const std::string& key, uint64_t start_ts,
+                  std::vector<std::string>& out, std::unordered_set<std::string>& seen) {
+  if (seen.insert(key).second) out.push_back(key);
+  LockRecord lk;
+  bool has = false;
+  int r = read_lock(hctx, key, lk, has);
+  if (r < 0) return r;
+  if (!has || lk.start_ts != start_ts || lk.seq_role == SEQ_NONE) return 0;
+  std::string head = key;
+  if (lk.seq_role == SEQ_ENTRY) {
+    head = lk.seq_ref;
+    if (head.empty() || head.size() > kMaxKeyLen) return -EIO;
+    if (seen.insert(head).second) out.push_back(head);
+    has = false;
+    r = read_lock(hctx, head, lk, has);
+    if (r < 0) return r;
+    // The sequence key's lock goes with its entries' locks; an entry lock
+    // without it is not something this code wrote.
+    if (!has || lk.start_ts != start_ts || lk.seq_role != SEQ_HEAD) return -EIO;
+  }
+  for (uint32_t i = 0; i < lk.seq_count; ++i) {
+    std::string ek = seq_entry_key(lk.seq_prefix, lk.seq_first + i);
+    if (seen.insert(ek).second) out.push_back(std::move(ek));
+  }
+  return 0;
+}
+
+int expand_seq_groups(cls_method_context_t hctx, const std::vector<std::string>& keys,
+                      uint64_t start_ts, std::vector<std::string>& out) {
+  out.clear();
+  std::unordered_set<std::string> seen;
+  for (const auto& k : keys) {
+    int r = add_seq_group(hctx, k, start_ts, out, seen);
+    if (r < 0) return r;
+  }
+  return 0;
+}
+
+// do_rollback_key() on `key` and the rest of its group, if it has one. The
+// status and commit_ts are those of `key`.
+int rollback_group(cls_method_context_t hctx, const std::string& key, uint64_t start_ts,
+                   uint8_t& out_status, uint64_t& out_existing_commit_ts) {
+  std::vector<std::string> keys;
+  int r = expand_seq_groups(hctx, {key}, start_ts, keys);
+  if (r < 0) return r;
+  // All or nothing: no key of the group may have committed.
+  for (const auto& k : keys) {
+    TxnRecordKind kind = TxnRecordKind::NONE;
+    uint64_t cts = 0;
+    r = find_txn_write_record(hctx, k, start_ts, kind, cts);
+    if (r < 0) return r;
+    if (kind == TxnRecordKind::COMMITTED) {
+      out_status = STATUS_ALREADY_COMMITTED;
+      out_existing_commit_ts = cts;
+      return 0;
+    }
+  }
+  out_status = STATUS_OK;
+  out_existing_commit_ts = 0;
+  for (const auto& k : keys) {
+    uint8_t st = STATUS_OK;
+    uint64_t cts = 0;
+    r = do_rollback_key(hctx, k, start_ts, st, cts, /*skip_txn_lookup=*/true);
+    if (r < 0) return r;
+  }
+  return 0;
+}
+
+// do_commit_key() on `key` and the rest of its group: every lock's
+// min_commit_ts is checked before anything is written.
+int commit_group(cls_method_context_t hctx, const std::string& key, uint64_t start_ts,
+                 uint64_t commit_ts, uint8_t& out_status, uint64_t& out_commit_ts) {
+  std::vector<std::string> keys;
+  int r = expand_seq_groups(hctx, {key}, start_ts, keys);
+  if (r < 0) return r;
+  if (keys.size() > 1) {
+    for (const auto& k : keys) {
+      LockRecord lk;
+      bool has = false;
+      r = read_lock(hctx, k, lk, has);
+      if (r < 0) return r;
+      if (has && lk.start_ts == start_ts && lk.min_commit_ts > 0 &&
+          commit_ts < lk.min_commit_ts) {
+        out_status = STATUS_COMMIT_TS_EXPIRED;
+        out_commit_ts = lk.min_commit_ts;
+        return 0;
+      }
+    }
+  }
+  r = do_commit_key(hctx, key, start_ts, commit_ts, out_status, out_commit_ts);
+  if (r < 0) return r;
+  if (out_status != STATUS_OK) return 0;
+  for (size_t i = 1; i < keys.size(); ++i) {
+    uint8_t st = STATUS_OK;
+    uint64_t cts = commit_ts;
+    r = do_commit_key(hctx, keys[i], start_ts, commit_ts, st, cts);
+    if (r < 0) return r;
+  }
   return 0;
 }
 
@@ -1004,8 +1184,10 @@ int cls_percolator_sync_max_ts(cls_method_context_t hctx, bufferlist* in, buffer
 int own_add_results(cls_method_context_t hctx, const PrewriteOp& op, std::vector<int64_t>& out) {
   out.clear();
   for (const auto& mut : op.mutations) {
-    if (mut.lock_type != LOCK_ADD) continue;
-    if (out.size() >= kMaxInlineAddResults) {
+    if (mut.lock_type != LOCK_ADD && mut.lock_type != LOCK_SEQ_APPEND) continue;
+    const bool seq = (mut.lock_type == LOCK_SEQ_APPEND);
+    const size_t nvals = seq ? 1 : mut.value.length() / kAddValueLen;
+    if (out.size() + nvals > kMaxInlineAddResults) {
       out.clear();
       return 0;
     }
@@ -1014,6 +1196,11 @@ int own_add_results(cls_method_context_t hctx, const PrewriteOp& op, std::vector
     int r = read_lock(hctx, mut.key, lk, has_lk);
     if (r < 0) return r;
     bufferlist val;
+    if (seq && has_lk && lk.start_ts == op.start_ts) {
+      if (lk.seq_role != SEQ_HEAD) return -EIO;
+      out.push_back(static_cast<int64_t>(lk.seq_first));
+      continue;
+    }
     if (has_lk && lk.start_ts == op.start_ts && lk.has_short_value) {
       val = lk.short_value;
     } else {
@@ -1037,11 +1224,20 @@ int own_add_results(cls_method_context_t hctx, const PrewriteOp& op, std::vector
       }
       val = w.short_value;
     }
-    if (val.length() != kAddValueLen) {
+    if (seq) {
+      // The sequence key's committed value is the group's last number.
+      if (val.length() != kAddValueLen) {
+        out.clear();
+        return 0;
+      }
+      out.push_back(decode_add_value(val) - static_cast<int64_t>(mut.seq_entries.size()) + 1);
+      continue;
+    }
+    if (val.length() != mut.value.length()) {
       out.clear();
       return 0;
     }
-    out.push_back(decode_add_value(val));
+    for (int64_t v : decode_add_vec(val)) out.push_back(v);
   }
   return 0;
 }
@@ -1116,15 +1312,37 @@ int cls_percolator_prewrite(cls_method_context_t hctx, bufferlist* in, bufferlis
         return -EINVAL;
       }
       if (mut.lock_type != LOCK_PUT && mut.lock_type != LOCK_DELETE &&
-          mut.lock_type != LOCK_ONLY && mut.lock_type != LOCK_ADD) {
+          mut.lock_type != LOCK_ONLY && mut.lock_type != LOCK_ADD &&
+          mut.lock_type != LOCK_SEQ_APPEND) {
         return -EINVAL;
       }
-      // ADD: an 8-byte delta, and no existence assertion. An assertion is
+      // SEQ_APPEND: 1 .. kMaxSeqAppend entries under a non-empty prefix that
+      // neither the sequence key nor the trim key falls under; no value of its
+      // own, no assertion.
+      if (mut.lock_type == LOCK_SEQ_APPEND) {
+        if (mut.seq_prefix.empty() ||
+            mut.seq_prefix.size() + 16 > kMaxKeyLen ||
+            mut.seq_entries.empty() || mut.seq_entries.size() > kMaxSeqAppend ||
+            mut.value.length() != 0 || mut.assert_mode != ASSERT_NONE ||
+            mut.key.rfind(mut.seq_prefix, 0) == 0 ||
+            mut.seq_trim_key.size() > kMaxKeyLen || mut.seq_trim_key == mut.key ||
+            (!mut.seq_trim_key.empty() && mut.seq_trim_key.rfind(mut.seq_prefix, 0) == 0)) {
+          return -EINVAL;
+        }
+        for (const auto& e : mut.seq_entries) {
+          if (e.length() > kMaxValueLen) return -EINVAL;
+        }
+      } else if (!mut.seq_prefix.empty() || !mut.seq_trim_key.empty() ||
+                 !mut.seq_entries.empty()) {
+        return -EINVAL;
+      }
+      // ADD: an n x 8-byte delta (1 <= n <= kMaxAddElems), and no existence
+      // assertion. An assertion is
       // decided by the newest version below start_ts, while an ADD's base is
       // the newest version whatever its commit_ts; the two would disagree, so
       // the combination is refused rather than given a meaning.
       if (mut.lock_type == LOCK_ADD &&
-          (mut.value.length() != kAddValueLen || mut.assert_mode != ASSERT_NONE)) {
+          (!add_value_len_ok(mut.value.length()) || mut.assert_mode != ASSERT_NONE)) {
         return -EINVAL;
       }
       if (mut.assert_mode != ASSERT_NONE && mut.assert_mode != ASSERT_NOT_EXISTS &&
@@ -1135,6 +1353,83 @@ int cls_percolator_prewrite(cls_method_context_t hctx, bufferlist* in, bufferlis
         return -EINVAL;
       }
     }
+    // No other key of the op may fall under an appended log's prefix (its
+    // entry keys belong to the log), and two logs appended to in one op must
+    // not share keys (seq_layouts_conflict). A PUT of a log's own trim key
+    // next to an append to it is allowed (a trim in the same transaction).
+    for (const auto& sm : op.mutations) {
+      if (sm.lock_type != LOCK_SEQ_APPEND) continue;
+      for (const auto& mut : op.mutations) {
+        if (&mut == &sm) continue;
+        if (mut.lock_type == LOCK_SEQ_APPEND) {
+          if (seq_layouts_conflict({sm.key, sm.seq_prefix, sm.seq_trim_key},
+                                   {mut.key, mut.seq_prefix, mut.seq_trim_key})) {
+            return -EINVAL;
+          }
+        } else if (mut.key.rfind(sm.seq_prefix, 0) == 0) {
+          return -EINVAL;
+        }
+      }
+    }
+  }
+
+  // A sequence key's layout is fixed by its registry record (see
+  // SeqRegistry): an append naming another prefix or trim key is refused.
+  std::set<std::string> new_registries;
+  for (const auto& mut : op.mutations) {
+    if (mut.lock_type != LOCK_SEQ_APPEND) continue;
+    SeqRegistry reg;
+    bool has_reg = false;
+    int r = read_registry(hctx, mut.key, reg, has_reg);
+    if (r < 0) return r;
+    if (!has_reg) {
+      new_registries.insert(mut.key);
+    } else if (reg.prefix != mut.seq_prefix || reg.trim_key != mut.seq_trim_key) {
+      return -EINVAL;
+    }
+  }
+  // A new log may not share keys with a log the object already has
+  // (seq_layouts_conflict against every registry record). Otherwise the new
+  // log would number from 1 and write over the other log's committed
+  // entries, or one log's counter or trim point would move the other's,
+  // which no lock check notices. A retry of the prewrite that
+  // created the record finds it and never gets here; one that does (the
+  // record collected since) and left a trace of its own is answered from
+  // that trace below, never written.
+  bool layout_overlap = false;
+  if (!new_registries.empty()) {
+    std::string start_after;
+    bool more = true;
+    while (more && !layout_overlap) {
+      std::map<std::string, bufferlist> vals;
+      int r = cls_cxx_map_get_vals(hctx, start_after, "R:", 256, &vals, &more);
+      if (r == -ENOENT || r == -ENODATA) break;
+      if (r < 0) return r;
+      if (vals.empty()) break;
+      for (const auto& [rk, bl] : vals) {
+        start_after = rk;
+        const std::string other_key = rk.substr(2);
+        SeqRegistry other;
+        if (!wire::decode_full(bl, other)) return -EIO;
+        for (const auto& mut : op.mutations) {
+          if (mut.lock_type != LOCK_SEQ_APPEND || !new_registries.count(mut.key)) continue;
+          if (seq_layouts_conflict({mut.key, mut.seq_prefix, mut.seq_trim_key},
+                                   {other_key, other.prefix, other.trim_key})) {
+            layout_overlap = true;
+            break;
+          }
+        }
+        if (layout_overlap) break;
+      }
+    }
+  }
+  if (layout_overlap) {
+    OwnTrace trace;
+    int r = prewrite_own_trace(hctx, op, trace);
+    if (r < 0) return r;
+    if (!trace.any()) return -EINVAL;
+    // A trace: the idempotent handling below answers without writing.
+    new_registries.clear();
   }
 
   // A transaction older than the age limit, or at or below this object's GC
@@ -1308,7 +1603,7 @@ int cls_percolator_prewrite(cls_method_context_t hctx, bufferlist* in, bufferlis
               // An ADD does not conflict with versions committed after its
               // start_ts (its base is the newest one), but the walk still goes
               // down to start_ts for its own commit / rollback record.
-              if (mut.lock_type != LOCK_ADD) {
+              if (mut.lock_type != LOCK_ADD && mut.lock_type != LOCK_SEQ_APPEND) {
                 found_ww_conflict = true;
               }
             }
@@ -1436,6 +1731,9 @@ int cls_percolator_prewrite(cls_method_context_t hctx, bufferlist* in, bufferlis
     refused.encode(*out);
     return 0;
   }
+  // A log layout that overlaps another log was let through only for its
+  // idempotent answer; it is never written.
+  if (layout_overlap) return -EINVAL;
 
   // ADD: base = the key's newest data version, whatever its commit_ts (none or
   // a DELETE: 0); the key is written as an ordinary PUT of base + delta. Only
@@ -1443,45 +1741,99 @@ int cls_percolator_prewrite(cls_method_context_t hctx, bufferlist* in, bufferlis
   // The transaction's commit_ts is raised above the base version's (with a
   // synced Concurrency Manager max_ts already covers it; this also holds
   // without one).
+  //
+  // SEQ_APPEND the same way on the sequence key: n0 = its newest value (an
+  // 8-byte counter, 0 if missing or deleted), the entries take n0+1 .. n0+k,
+  // the key is written as n0+k. Then every entry key must be free of other
+  // transactions' locks (STATUS_LOCKED names it; nothing written).
   std::map<std::string, bufferlist> add_values;
+  std::map<std::string, uint64_t> seq_first;
   uint64_t add_raise = 0;
   std::vector<int64_t> add_results;
   for (const auto& mut : op.mutations) {
-    if (mut.lock_type != LOCK_ADD) continue;
+    if (mut.lock_type != LOCK_ADD && mut.lock_type != LOCK_SEQ_APPEND) continue;
     bool found = false;
     uint64_t base_cts = 0;
     bufferlist base_val;
     int r = resolve_visible_value(hctx, mut.key, kMaxSafeTs, found, base_cts, base_val);
     if (r < 0) return r;
-    int64_t base = 0;
+    if (mut.lock_type == LOCK_SEQ_APPEND) {
+      int64_t n0 = 0;
+      if (found) {
+        if (base_val.length() != kAddValueLen || decode_add_value(base_val) < 0) {
+          reply.status = STATUS_ADD_BAD_BASE;
+          reply.conflict_key = mut.key;
+          reply.encode(*out);
+          return 0;
+        }
+        n0 = decode_add_value(base_val);
+      }
+      int64_t last = 0;
+      if (__builtin_add_overflow(n0, static_cast<int64_t>(mut.seq_entries.size()), &last)) {
+        reply.status = STATUS_ADD_OVERFLOW;
+        reply.conflict_key = mut.key;
+        reply.encode(*out);
+        return 0;
+      }
+      for (uint64_t n = n0 + 1; n <= static_cast<uint64_t>(last); ++n) {
+        const std::string ek = seq_entry_key(mut.seq_prefix, n);
+        LockRecord elk;
+        bool has_elk = false;
+        r = read_lock(hctx, ek, elk, has_elk);
+        if (r < 0) return r;
+        if (!has_elk) continue;
+        // An own lock here without the sequence key's (Phase A found none)
+        // is not something this code writes.
+        if (elk.start_ts == op.start_ts) return -EIO;
+        reply.status = STATUS_LOCKED;
+        reply.conflict_key = ek;
+        reply.has_blocking_lock = true;
+        reply.blocking_lock = elk.for_conflict_reply();
+        reply.encode(*out);
+        return 0;
+      }
+      if (base_cts > 0) add_raise = std::max(add_raise, sat_inc(base_cts));
+      add_values[mut.key] = encode_add_value(last);
+      seq_first[mut.key] = static_cast<uint64_t>(n0) + 1;
+      add_results.push_back(n0 + 1);
+      continue;
+    }
+    // n elements; a missing or deleted base counts as n zeros, a base of
+    // another length is refused. Overflow in any element refuses the op.
+    const std::vector<int64_t> delta = decode_add_vec(mut.value);
+    std::vector<int64_t> base(delta.size(), 0);
     if (found) {
-      if (base_val.length() != kAddValueLen) {
+      if (base_val.length() != mut.value.length()) {
         reply.status = STATUS_ADD_BAD_BASE;
         reply.conflict_key = mut.key;
         reply.encode(*out);
         return 0;
       }
-      base = decode_add_value(base_val);
+      base = decode_add_vec(base_val);
     }
-    int64_t result = 0;
-    if (__builtin_add_overflow(base, decode_add_value(mut.value), &result)) {
-      reply.status = STATUS_ADD_OVERFLOW;
-      reply.conflict_key = mut.key;
-      reply.encode(*out);
-      return 0;
+    std::vector<int64_t> result(delta.size(), 0);
+    for (size_t e = 0; e < delta.size(); ++e) {
+      if (__builtin_add_overflow(base[e], delta[e], &result[e])) {
+        reply.status = STATUS_ADD_OVERFLOW;
+        reply.conflict_key = mut.key;
+        reply.encode(*out);
+        return 0;
+      }
     }
     if (base_cts > 0) add_raise = std::max(add_raise, sat_inc(base_cts));
-    add_values[mut.key] = encode_add_value(result);
-    add_results.push_back(result);
+    add_values[mut.key] = encode_add_vec(result);
+    add_results.insert(add_results.end(), result.begin(), result.end());
   }
   if (add_results.size() <= kMaxInlineAddResults) {
     reply.add_results = add_results;
   }
   auto value_of = [&](const PrewriteMutation& mut) -> const bufferlist& {
-    return mut.lock_type == LOCK_ADD ? add_values.at(mut.key) : mut.value;
+    return (mut.lock_type == LOCK_ADD || mut.lock_type == LOCK_SEQ_APPEND)
+               ? add_values.at(mut.key) : mut.value;
   };
   auto stored_lock_type = [](const PrewriteMutation& mut) -> uint8_t {
-    return mut.lock_type == LOCK_ADD ? static_cast<uint8_t>(LOCK_PUT) : mut.lock_type;
+    return (mut.lock_type == LOCK_ADD || mut.lock_type == LOCK_SEQ_APPEND)
+               ? static_cast<uint8_t>(LOCK_PUT) : mut.lock_type;
   };
 
   // Phase B: Compute min_commit_ts from Concurrency Manager max_ts for Async Commit / 1PC.
@@ -1518,21 +1870,31 @@ int cls_percolator_prewrite(cls_method_context_t hctx, bufferlist* in, bufferlis
   }
 
   // Phase C: Apply 1PC direct commit OR write locks + data.
+  // A first append writes its log's registry record (in both branches).
+  for (const auto& key : new_registries) {
+    const auto it = std::find_if(op.mutations.begin(), op.mutations.end(),
+                                 [&](const PrewriteMutation& m) { return m.key == key; });
+    SeqRegistry reg;
+    reg.prefix = it->seq_prefix;
+    reg.trim_key = it->seq_trim_key;
+    bufferlist rbl;
+    reg.encode(rbl);
+    int r = cls_cxx_map_set_val(hctx, registry_omap_key(key), &rbl);
+    if (r < 0) return r;
+  }
   if (do_1pc) {
     const uint64_t commit_ts = calc_min_ts;
-    for (const auto& mut : op.mutations) {
+    auto write_1pc = [&](const std::string& key, uint8_t lt, const bufferlist& val) -> int {
       bool overlap = false;
       WriteRecord existing;
       bool has_existing = false;
-      int r = read_write_at(hctx, mut.key, commit_ts, existing, has_existing);
+      int r = read_write_at(hctx, key, commit_ts, existing, has_existing);
       if (r < 0) return r;
       if (has_existing && existing.write_type == WRITE_ROLLBACK) {
         overlap = true;
       }
 
       WriteRecord w;
-      const uint8_t lt = stored_lock_type(mut);
-      const bufferlist& val = value_of(mut);
       if (lt == LOCK_ONLY) {
         w.write_type = WRITE_LOCK;
       } else if (lt == LOCK_DELETE) {
@@ -1545,14 +1907,24 @@ int cls_percolator_prewrite(cls_method_context_t hctx, bufferlist* in, bufferlis
         } else {
           w.has_short_value = false;
           bufferlist vcopy = val;
-          r = cls_cxx_map_set_val(hctx, data_omap_key(mut.key, op.start_ts), &vcopy);
+          r = cls_cxx_map_set_val(hctx, data_omap_key(key, op.start_ts), &vcopy);
           if (r < 0) return r;
         }
       }
       w.start_ts = op.start_ts;
       w.overlapped_rollback = overlap;
-      r = put_write_at(hctx, mut.key, commit_ts, w);
+      return put_write_at(hctx, key, commit_ts, w);
+    };
+    for (const auto& mut : op.mutations) {
+      int r = write_1pc(mut.key, stored_lock_type(mut), value_of(mut));
       if (r < 0) return r;
+      if (mut.lock_type == LOCK_SEQ_APPEND) {
+        const uint64_t first = seq_first.at(mut.key);
+        for (size_t i = 0; i < mut.seq_entries.size(); ++i) {
+          r = write_1pc(seq_entry_key(mut.seq_prefix, first + i), LOCK_PUT, mut.seq_entries[i]);
+          if (r < 0) return r;
+        }
+      }
     }
     cm_update_max_ts(hctx, commit_ts);
     reply.status = STATUS_ONE_PC_COMMITTED;
@@ -1567,34 +1939,57 @@ int cls_percolator_prewrite(cls_method_context_t hctx, bufferlist* in, bufferlis
       (op.prewrite_ts > 0) ? (op.prewrite_ts >> 18) : (op.start_ts >> 18);
   const uint64_t effective_min_ts =
       do_async ? calc_min_ts : std::max({op.min_commit_ts, sat_inc(op.start_ts), add_raise});
-  for (const auto& mut : op.mutations) {
-    LockRecord lk;
+  // The locks of a SEQ_APPEND are one group (see SeqRole): the sequence
+  // key's names its entries, each entry's names the sequence key. All are
+  // ordinary exclusive PUT locks with the transaction's primary.
+  auto write_one_lock = [&](const std::string& key, uint8_t lt, const bufferlist& val,
+                            LockRecord lk) -> int {
     lk.primary = op.primary;
     lk.start_ts = op.start_ts;
     lk.ttl_ms = clamped_ttl_ms;
     lk.created_ms = now_ms;
     lk.created_tso_ms = prewrite_origin_tso_ms;
-    lk.lock_type = stored_lock_type(mut);
+    lk.lock_type = lt;
     lk.min_commit_ts = effective_min_ts;
     lk.use_async_commit = do_async;
     if (do_async && !op.secondaries.empty() &&
-        mut.key == op.primary.key && local_oid == op.primary.oid) {
+        key == op.primary.key && local_oid == op.primary.oid) {
       lk.secondaries = op.secondaries;
     }
     if (lk.lock_type == LOCK_PUT) {
-      const bufferlist& val = value_of(mut);
       if (val.length() <= kShortValueLimit) {
         lk.has_short_value = true;
         lk.short_value = val;
       } else {
         lk.has_short_value = false;
         bufferlist vcopy = val;
-        int dr = cls_cxx_map_set_val(hctx, data_omap_key(mut.key, op.start_ts), &vcopy);
+        int dr = cls_cxx_map_set_val(hctx, data_omap_key(key, op.start_ts), &vcopy);
         if (dr < 0) return dr;
       }
     }
-    int lr = write_lock(hctx, mut.key, lk);
+    return write_lock(hctx, key, lk);
+  };
+  for (const auto& mut : op.mutations) {
+    LockRecord lk;
+    if (mut.lock_type == LOCK_SEQ_APPEND) {
+      lk.seq_role = SEQ_HEAD;
+      lk.seq_first = seq_first.at(mut.key);
+      lk.seq_count = static_cast<uint32_t>(mut.seq_entries.size());
+      lk.seq_prefix = mut.seq_prefix;
+    }
+    int lr = write_one_lock(mut.key, stored_lock_type(mut), value_of(mut), lk);
     if (lr < 0) return lr;
+    if (mut.lock_type == LOCK_SEQ_APPEND) {
+      const uint64_t first = seq_first.at(mut.key);
+      for (size_t i = 0; i < mut.seq_entries.size(); ++i) {
+        LockRecord elk;
+        elk.seq_role = SEQ_ENTRY;
+        elk.seq_ref = mut.key;
+        lr = write_one_lock(seq_entry_key(mut.seq_prefix, first + i), LOCK_PUT,
+                            mut.seq_entries[i], elk);
+        if (lr < 0) return lr;
+      }
+    }
   }
 
   if (do_async) {
@@ -1631,6 +2026,14 @@ int cls_percolator_commit(cls_method_context_t hctx, bufferlist* in, bufferlist*
     if (k.empty() || k.size() > kMaxKeyLen || !seen.insert(k).second) {
       return -EINVAL;
     }
+  }
+  // A key of a sequence-log group commits with the whole group.
+  std::vector<std::string> all_keys;
+  {
+    int r = expand_seq_groups(hctx, op.keys, op.start_ts, all_keys);
+    if (r < 0) return r;
+  }
+  for (const auto& k : all_keys) {
     LockRecord lk;
     bool has_lk = false;
     int r = read_lock(hctx, k, lk, has_lk);
@@ -1706,6 +2109,14 @@ int cls_percolator_rollback(cls_method_context_t hctx, bufferlist* in, bufferlis
     if (k.empty() || k.size() > kMaxKeyLen || !seen.insert(k).second) {
       return -EINVAL;
     }
+  }
+  // A key of a sequence-log group rolls back with the whole group.
+  std::vector<std::string> all_keys;
+  {
+    int r = expand_seq_groups(hctx, op.keys, op.start_ts, all_keys);
+    if (r < 0) return r;
+  }
+  for (const auto& k : all_keys) {
     TxnRecordKind kind = TxnRecordKind::NONE;
     uint64_t existing_cts = 0;
     int r = find_txn_write_record(hctx, k, op.start_ts, kind, existing_cts);
@@ -1719,7 +2130,7 @@ int cls_percolator_rollback(cls_method_context_t hctx, bufferlist* in, bufferlis
   }
 
   // Phase B: Roll back all keys atomically (skip redundant second txn scan).
-  for (const auto& k : op.keys) {
+  for (const auto& k : all_keys) {
     uint8_t st = STATUS_OK;
     uint64_t existing_cts = 0;
     int r = do_rollback_key(hctx, k, op.start_ts, st, existing_cts, /*skip_txn_lookup=*/true);
@@ -1956,9 +2367,10 @@ int cls_percolator_check_txn_status(cls_method_context_t hctx, bufferlist* in, b
     const bool expired = (lk.ttl_ms == 0) || (elapsed_ms >= lk.ttl_ms);
     const bool treat_as_2pc = (!lk.use_async_commit) || op.fallback_2pc;
     if (expired && op.force_rollback_if_expired && treat_as_2pc) {
+      if (!lock_type_known(lk)) return -EIO;
       uint8_t rb_st = STATUS_OK;
       uint64_t ex_cts = 0;
-      r = do_rollback_key(hctx, op.key, op.start_ts, rb_st, ex_cts);
+      r = rollback_group(hctx, op.key, op.start_ts, rb_st, ex_cts);
       if (r < 0) return r;
       if (rb_st == STATUS_ALREADY_COMMITTED) {
         reply.status = STATUS_COMMITTED;
@@ -2117,12 +2529,12 @@ int cls_percolator_resolve_lock(cls_method_context_t hctx, bufferlist* in, buffe
   ResolveLockReply reply;
   if (op.commit_ts > 0) {
     uint64_t cts = op.commit_ts;
-    int r = do_commit_key(hctx, op.key, op.start_ts, op.commit_ts, reply.status, cts);
+    int r = commit_group(hctx, op.key, op.start_ts, op.commit_ts, reply.status, cts);
     if (r < 0) return r;
     reply.existing_commit_ts = cts;
   } else {
     uint64_t ex_cts = 0;
-    int r = do_rollback_key(hctx, op.key, op.start_ts, reply.status, ex_cts);
+    int r = rollback_group(hctx, op.key, op.start_ts, reply.status, ex_cts);
     if (r < 0) return r;
     reply.existing_commit_ts = ex_cts;
   }
@@ -2299,6 +2711,117 @@ int cls_percolator_gc(cls_method_context_t hctx, bufferlist* in, bufferlist* out
   return 0;
 }
 
+// Sequence logs of the object (from their registry records) and the trim
+// point each had at the safe point. GC removes a log's entries at or below
+// that trim point outright (see purge_trimmed_entry); readers below the safe
+// point are refused once GC has stamped it. Also drops the registry record of
+// a sequence key that has neither a directory entry nor a lock (never
+// committed, or collected): the next append starts afresh.
+struct TrimmedLog {
+  std::string prefix;
+  uint64_t trimmed_through = 0;
+};
+
+int load_trimmed_logs(cls_method_context_t hctx, uint64_t safe_point, bool dry_run,
+                      std::vector<TrimmedLog>& out) {
+  out.clear();
+  std::string start_after;
+  bool more = true;
+  while (more) {
+    std::map<std::string, bufferlist> vals;
+    int r = cls_cxx_map_get_vals(hctx, start_after, "R:", 256, &vals, &more);
+    if (r == -ENOENT || r == -ENODATA) break;
+    if (r < 0) return r;
+    if (vals.empty()) break;
+    for (const auto& [rk, bl] : vals) {
+      start_after = rk;
+      const std::string seq_key = rk.substr(2);
+      SeqRegistry reg;
+      if (!wire::decode_full(bl, reg)) return -EIO;
+      DirMarker dm;
+      bool listed = false;
+      r = read_dir_marker(hctx, seq_key, dm, listed);
+      if (r < 0) return r;
+      LockRecord lk;
+      bool has_lk = false;
+      r = read_lock(hctx, seq_key, lk, has_lk);
+      if (r < 0) return r;
+      if (!listed && !has_lk) {
+        if (!dry_run) {
+          r = cls_cxx_map_remove_key(hctx, rk);
+          if (r < 0 && r != -ENOENT) return r;
+        }
+        continue;
+      }
+      TrimmedLog tl;
+      tl.prefix = reg.prefix;
+      if (!reg.trim_key.empty()) {
+        r = read_counter_at(hctx, reg.trim_key, safe_point, tl.trimmed_through);
+        if (r == -EIO) tl.trimmed_through = 0; // not a counter: trims nothing
+        else if (r < 0) return r;
+      }
+      if (tl.trimmed_through > 0) out.push_back(std::move(tl));
+    }
+  }
+  return 0;
+}
+
+// Removes every record of a trimmed entry key: only when it holds no lock and
+// all its records are at or below the safe point (so no reader at or above
+// the safe point can need any of them, and nothing is in flight). Sets
+// `handled` when the key is such an entry and was (or, dry run, would be)
+// removed; otherwise the caller collects it like any other key.
+int purge_trimmed_entry(cls_method_context_t hctx, const std::string& key,
+                        const std::vector<TrimmedLog>& logs, uint64_t safe_point,
+                        bool dry_run, GcReply& reply, bool& handled) {
+  handled = false;
+  const TrimmedLog* log = nullptr;
+  for (const auto& tl : logs) {
+    uint64_t n = 0;
+    if (parse_seq_entry_key(tl.prefix, key, n) && n >= 1 && n <= tl.trimmed_through) {
+      log = &tl;
+      break;
+    }
+  }
+  if (!log) return 0;
+  LockRecord lk;
+  bool has_lk = false;
+  int r = read_lock(hctx, key, lk, has_lk);
+  if (r < 0) return r;
+  if (has_lk) return 0;
+  std::vector<std::pair<uint64_t, WriteRecord>> recs;
+  bool above = false;
+  r = visit_writes_desc(
+      hctx, key, "",
+      [&](uint64_t cts, const WriteRecord& w) -> bool {
+        if (cts > safe_point) {
+          above = true;
+          return false;
+        }
+        recs.emplace_back(cts, w);
+        return recs.size() <= kGcBatchLimit;
+      });
+  if (r < 0) return r;
+  if (above || recs.size() > kGcBatchLimit) return 0;
+  handled = true;
+  for (const auto& [cts, w] : recs) {
+    reply.removed_writes++;
+    if (w.write_type == WRITE_PUT && !w.has_short_value) reply.removed_data++;
+    if (dry_run) continue;
+    r = cls_cxx_map_remove_key(hctx, write_omap_key(key, cts));
+    if (r < 0 && r != -ENOENT) return r;
+    if (w.write_type == WRITE_PUT && !w.has_short_value) {
+      r = cls_cxx_map_remove_key(hctx, data_omap_key(key, w.start_ts));
+      if (r < 0 && r != -ENOENT) return r;
+    }
+  }
+  if (!dry_run) {
+    r = cls_cxx_map_remove_key(hctx, dir_omap_key(key));
+    if (r < 0 && r != -ENOENT) return r;
+  }
+  return 0;
+}
+
 // MVCC GC of a range of an object's keys (see GcObjectOp). The OMAP reads of a
 // class method do not see the writes staged earlier in the same call, so each
 // key is visited once per call (the walk only moves forward) and the safe
@@ -2326,6 +2849,10 @@ int gc_object_impl(cls_method_context_t hctx, const GcObjectOp& op, GcObjectRepl
     reply.status = STATUS_NOT_PERCOLATOR;
     return 0;
   }
+
+  std::vector<TrimmedLog> logs;
+  r = load_trimmed_logs(hctx, op.safe_point, op.dry_run, logs);
+  if (r < 0) return r;
 
   const uint32_t max_keys = std::clamp<uint32_t>(op.max_keys, 1, kGcObjectMaxKeys);
   const std::string last_dk = op.last.empty() ? std::string() : dir_omap_key(op.last);
@@ -2360,8 +2887,15 @@ int gc_object_impl(cls_method_context_t hctx, const GcObjectOp& op, GcObjectRepl
       GcReply kr;
       bool locked = false;
       uint64_t lock_start_ts = 0;
-      r = gc_key(hctx, key, op.safe_point, op.dry_run, kr, locked, lock_start_ts);
-      if (r < 0) return r;
+      bool purged = false;
+      if (!logs.empty()) {
+        r = purge_trimmed_entry(hctx, key, logs, op.safe_point, op.dry_run, kr, purged);
+        if (r < 0) return r;
+      }
+      if (!purged) {
+        r = gc_key(hctx, key, op.safe_point, op.dry_run, kr, locked, lock_start_ts);
+        if (r < 0) return r;
+      }
       reply.keys_examined++;
       reply.removed_writes += kr.removed_writes;
       reply.removed_data += kr.removed_data;
@@ -2460,7 +2994,7 @@ int cls_percolator_remove_if_empty(cls_method_context_t hctx, bufferlist* in, bu
       start_after = k;
       const std::string pfx = k.substr(0, 2);
       if (pfx == "G:") continue;
-      if (pfx == "K:" || pfx == "L:" || pfx == "W:" || pfx == "D:") {
+      if (pfx == "K:" || pfx == "L:" || pfx == "W:" || pfx == "D:" || pfx == "R:") {
         records = true;
         // Live records are the common case: no need to look further.
         more = false;
@@ -2498,6 +3032,89 @@ int cls_percolator_remove_if_empty(cls_method_context_t hctx, bufferlist* in, bu
     // Whatever recreates the object must find it unsynced (see cm_unsync_removed).
     cm_unsync_removed(hctx);
   }
+  reply.encode(*out);
+  return 0;
+}
+
+// See LogReadOp.
+int cls_percolator_log_read(cls_method_context_t hctx, bufferlist* in, bufferlist* out) {
+  LogReadOp op;
+  if (!wire::decode_full(*in, op)) {
+    return -EINVAL;
+  }
+  if (!is_valid_ts(op.read_ts) || op.seq_key.empty() || op.seq_key.size() > kMaxKeyLen) {
+    return -EINVAL;
+  }
+  LogReadReply reply;
+  {
+    int r = read_refusal(hctx, op.read_ts, reply.status);
+    if (r < 0) return r;
+    if (reply.status != 0) {
+      reply.encode(*out);
+      return 0;
+    }
+  }
+  // As a get of the sequence and trim keys: no transaction may commit on
+  // this object at or below read_ts from now on.
+  cm_update_max_ts(hctx, op.read_ts);
+
+  SeqRegistry reg;
+  bool has_reg = false;
+  int r = read_registry(hctx, op.seq_key, reg, has_reg);
+  if (r < 0) return r;
+  if (!has_reg) {
+    reply.encode(*out); // never appended to: an empty log
+    return 0;
+  }
+  reply.prefix = reg.prefix;
+  reply.trim_key = reg.trim_key;
+  for (const std::string* k : {&op.seq_key, &reg.trim_key}) {
+    if (k->empty()) continue;
+    LockRecord lk;
+    bool has_lk = false;
+    r = read_lock(hctx, *k, lk, has_lk);
+    if (r < 0) return r;
+    if (has_lk && lock_blocks_read(lk, op.read_ts)) {
+      reply.status = STATUS_LOCKED;
+      reply.locked_key = *k;
+      reply.blocking_lock = lk.for_conflict_reply();
+      reply.encode(*out);
+      return 0;
+    }
+  }
+  uint64_t n = 0, trim = 0;
+  r = read_counter_at(hctx, op.seq_key, op.read_ts, n);
+  if (r < 0) return r;
+  if (!reg.trim_key.empty()) {
+    r = read_counter_at(hctx, reg.trim_key, op.read_ts, trim);
+    if (r < 0) return r;
+  }
+  reply.last = n;
+  reply.trimmed_through = trim;
+  // Entries at or below n committed no later than the sequence key's version
+  // that says n, so they are visible at read_ts and no lock can hold them
+  // (a group's numbers are above the newest n when it is prewritten).
+  const uint64_t from = std::max(op.after, trim) + 1;
+  reply.first = from;
+  const uint32_t max_items = std::min<uint32_t>(op.max_items, kMaxScanItems);
+  uint64_t bytes = 0;
+  for (uint64_t num = from; num <= n && reply.entries.size() < max_items &&
+                            bytes < kMaxScanBytes; ++num) {
+    bool found = false;
+    uint64_t cts = 0;
+    bufferlist v;
+    r = resolve_visible_value(hctx, seq_entry_key(reg.prefix, num), op.read_ts, found, cts, v);
+    if (r < 0) return r;
+    if (!found) {
+      CLS_ERR("log_read: entry %llu of log %s missing (last %llu, trim %llu)",
+              (unsigned long long)num, op.seq_key.c_str(), (unsigned long long)n,
+              (unsigned long long)trim);
+      return -EIO; // the log is dense up to n
+    }
+    bytes += v.length();
+    reply.entries.push_back(std::move(v));
+  }
+  reply.more = (from <= n) && (from + reply.entries.size() <= n);
   reply.encode(*out);
   return 0;
 }
@@ -2639,6 +3256,7 @@ CLS_INIT(percolator)
   cls_method_handle_t h_gc;
   cls_method_handle_t h_get_lock;
   cls_method_handle_t h_txn_values;
+  cls_method_handle_t h_log_read;
   cls_method_handle_t h_scan_locks;
   cls_method_handle_t h_gc_object;
   cls_method_handle_t h_gc_object_check;
@@ -2659,6 +3277,7 @@ CLS_INIT(percolator)
   cls.register_cxx_method(method::gc, cls_percolator_gc, &h_gc);
   cls.register_cxx_method(method::get_lock, cls_percolator_get_lock, &h_get_lock);
   cls.register_cxx_method(method::txn_values, cls_percolator_txn_values, &h_txn_values);
+  cls.register_cxx_method(method::log_read, cls_percolator_log_read, &h_log_read);
   cls.register_cxx_method(method::scan_locks, cls_percolator_scan_locks, &h_scan_locks);
   cls.register_cxx_method(method::gc_object, cls_percolator_gc_object, &h_gc_object);
   cls.register_cxx_method(method::gc_object_check, cls_percolator_gc_object_check,

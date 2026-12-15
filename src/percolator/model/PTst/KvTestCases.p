@@ -184,16 +184,6 @@ test tcKvSeqFixedGcDup [main=T_KvSeqFixedGcDup]:
   KvKeyHistorySpec, KvLogSpec, KvBankSpec, KvLogSnapshotSpec, TxnSingleCommitTsSpec, KvRetryAnswerSpec, KvSeqSpec
   in (union KvSystem, { T_KvSeqFixedGcDup });
 
-test tcKvSeqEntryLocksMix [main=T_KvSeqEntryLocksMix]:
-  assert NoSplitBrainDecisionSpec, ExternalConsistencySpec, ConservationAndAtomicitySpec,
-  KvKeyHistorySpec, KvLogSpec, KvBankSpec, KvLogSnapshotSpec, TxnSingleCommitTsSpec, KvRetryAnswerSpec, KvSeqSpec
-  in (union KvSystem, { T_KvSeqEntryLocksMix });
-
-test tcKvSeqEntryLocksFaults [main=T_KvSeqEntryLocksFaults]:
-  assert NoSplitBrainDecisionSpec, ExternalConsistencySpec, ConservationAndAtomicitySpec,
-  KvKeyHistorySpec, KvLogSpec, KvBankSpec, KvLogSnapshotSpec, TxnSingleCommitTsSpec, KvRetryAnswerSpec, KvSeqSpec
-  in (union KvSystem, { T_KvSeqEntryLocksFaults });
-
 test tcKvSeqBuggyEntriesSeparate [main=T_KvSeqBuggyEntriesSeparate]:
   assert NoSplitBrainDecisionSpec, ExternalConsistencySpec, ConservationAndAtomicitySpec,
   KvKeyHistorySpec, KvLogSpec, KvBankSpec, KvLogSnapshotSpec, TxnSingleCommitTsSpec, KvRetryAnswerSpec, KvSeqSpec

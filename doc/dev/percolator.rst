@@ -49,6 +49,8 @@ EC pools with ``allow_ec_overwrites=true`` and ``allow_ec_optimizations=true``):
    D:<8-hex-keylen>:<key>:<16-hex-~sts>    -> raw value bytes (only when value.length() > 256 bytes)
    G:safe_point                            -> highest safe point at which GC removed a record of this object
                                               (written only by a GC call that removes something)
+   R:<sequence key>                        -> SeqRegistry of a sequence log (entry prefix, trim key); not
+                                              versioned, see "Sequence log"
 
 Key design properties:
 
@@ -479,12 +481,15 @@ the effective safe point instead).
 Atomic add
 ==========
 
-A prewrite mutation of type ``LOCK_ADD`` (4) carries an 8-byte little-endian
-signed delta. It is never stored: the OSD turns it into an ordinary ``PUT``
-of ``base + delta``, where ``base`` is the key's newest data version whatever
-its commit timestamp (0 if the key is missing or its newest version is a
-``DELETE``). The rules, and why each is needed (the P model in
-``src/percolator/model`` checks them; the test names are in its README):
+A prewrite mutation of type ``LOCK_ADD`` (4) carries a delta of ``n``
+8-byte little-endian signed elements, ``1 <= n <= 32`` (``Txn::add`` is
+``n = 1``, ``Txn::add_vec`` any ``n``). It is never stored: the OSD turns it
+into an ordinary ``PUT`` of ``base + delta``, element by element, where
+``base`` is the key's newest data version whatever its commit timestamp
+(``n`` zeros if the key is missing or its newest version is a ``DELETE``). The
+rules, and why each is needed (the P model in ``src/percolator/model`` checks
+them for ``n = 1``; the elements of a vector are one value to every rule, so
+nothing in them depends on ``n``; the test names are in its README):
 
 * **No write-write conflict for the ADD key.** Phase A does not set
   ``found_ww_conflict`` for a version committed above ``start_ts``, because
@@ -516,27 +521,214 @@ its commit timestamp (0 if the key is missing or its newest version is a
   this is defence in depth; the model's ``tcKvAddBuggyNoRaise`` survives for
   that reason, and a 2PC commit timestamp comes from the TSO after the
   prewrite anyway.
-* **Refusals write nothing.** A base that is not 8 bytes is answered
-  ``STATUS_ADD_BAD_BASE`` (25, client ``-EBADMSG``) and a sum that overflows
-  int64 ``STATUS_ADD_OVERFLOW`` (26, client ``-ERANGE``), both naming the key in
-  ``conflict_key``, before Phase C writes anything.
+* **Refusals write nothing.** A base of another length than the delta is
+  answered ``STATUS_ADD_BAD_BASE`` (25, client ``-EBADMSG``) and an overflow
+  of int64 in any element ``STATUS_ADD_OVERFLOW`` (26, client ``-ERANGE``),
+  both naming the key in ``conflict_key``, before Phase C writes anything.
 * **No assertions.** An ADD mutation with an ``assert_mode`` other than
-  ``ASSERT_NONE``, or a delta that is not 8 bytes, is refused with
-  ``-EINVAL``. An assertion is decided by the newest version below
+  ``ASSERT_NONE``, or a delta that is not ``n x 8`` bytes with
+  ``1 <= n <= 32``, is refused with ``-EINVAL``. An assertion is decided by the newest version below
   ``start_ts`` while the ADD's base is the newest version of all; rather than
   give the pair a meaning that differs between them, the combination is
   refused. (``Txn::add`` folded onto a ``put()`` that carried an assertion
   becomes a ``PUT`` and keeps it.)
 
-The reply (``PrewriteReply`` struct_v 2) carries the computed values, in the
-order of the op's ADD mutations, when there are at most three of them:
-37 bytes + 1 + 8 per value, at most 62, inside ``osd_max_write_op_reply_len``.
-With more, the reply carries none and the client reads them after commit with
-the read-only ``txn_values`` method, which returns what the transaction's
-commit records hold. A re-sent prewrite answers with the values of its own
-locks or commit records.
+The reply (``PrewriteReply`` struct_v 2) carries the computed values,
+flattened in the order of the op's mutations (all ``n`` elements of an ADD;
+the first number of a ``SEQ_APPEND``, see below), when there are at most three
+values in all: 37 bytes + 1 + 8 per value, at most 62, inside
+``osd_max_write_op_reply_len``. With more, the reply carries none and the
+client reads them after commit with the read-only ``txn_values`` method, which
+returns what the transaction's commit records hold. A re-sent prewrite answers
+with the values of its own locks or commit records. The wire format is the
+same as for scalar adds; an OSD without vector add refuses ``n > 1`` with
+``-EINVAL`` (the length check), so vector adds need the same release gate as
+any later mutation type.
 
 A mutation type added after a release needs a release gate before clients send it.
+
+Sequence log
+============
+
+A sequence log lives on one object: a *sequence key* holding the last number
+``n`` as an 8-byte counter, entry ``s`` at the key ``prefix + hex16(s)`` (16
+lowercase hex digits, so entry keys sort by number), and an optional *trim
+key* holding the trim point as an 8-byte counter. All of them are ordinary MVCC
+keys: ``get``, ``scan`` and GC see them like any other key.
+
+Appending
+---------
+
+A prewrite mutation of type ``LOCK_SEQ_APPEND`` (5) names the sequence key and
+carries the prefix, the trim key and ``k`` entry values (``1 <= k <= 256``) in
+a ``PrewriteMutation`` struct_v 2 with compat 2: an OSD without sequence logs
+fails to decode the op (``-EINVAL``). Like ``LOCK_ADD`` it is never stored. The
+rules:
+
+* **Like ADD on the sequence key.** No write-write conflict on the sequence
+  key; the walk still goes down to ``start_ts`` for the transaction's own
+  records; a foreign lock on it answers ``STATUS_LOCKED``; ``n0`` is the
+  sequence key's newest value (0 if missing or deleted; not an 8-byte
+  non-negative counter: ``STATUS_ADD_BAD_BASE``; ``n0 + k`` overflowing:
+  ``STATUS_ADD_OVERFLOW``), computed only after every idempotent return; the
+  commit timestamp is raised above ``n0``'s version; the 1PC bound refusal, the
+  fresh ``max_commit_ts`` window after a lock wait and the GC fence apply
+  unchanged.
+* **Numbers.** The entries take ``n0+1 .. n0+k`` in order; the sequence key is
+  written as ``n0+k``. Before anything is written every entry key is checked for
+  another transaction's lock (``STATUS_LOCKED`` naming the entry key; nothing
+  written).
+* **Locks.** The sequence key gets a ``LOCK_PUT`` lock of ``n0+k`` that also
+  names its entries (``seq_role`` ``SEQ_HEAD``, ``seq_first``, ``seq_count``,
+  ``seq_prefix``), each entry key a ``LOCK_PUT`` lock of its value that names the
+  sequence key (``SEQ_ENTRY``, ``seq_ref``). All are exclusive locks with the
+  transaction's primary. In 1PC the same keys get commit records directly.
+* **Retries** answer the same first number: from the sequence key's own lock
+  (``seq_first``) or from its commit record (``value - k + 1``); after a
+  rollback the answer is ``STATUS_ROLLBACK_EXISTS``. The numbers of a rolled
+  back append are taken by the next append, so committed numbers are dense.
+* **Other keys of the op** (those that are not appends) may not fall under
+  the prefix, and two appends in one op to different logs may not have
+  conflicting layouts (the rule under *The registry*); both are ``-EINVAL``.
+  Neither the sequence key nor the trim key may fall under the log's own
+  prefix. A ``PUT`` of a log's own trim key next to an append to that log is
+  allowed: it is a trim in the same transaction.
+
+The group rule
+--------------
+
+The sequence key's lock and its entry locks are one *group* and are resolved
+together in one class call: ``commit``, ``rollback``, ``resolve_lock`` (commit
+and rollback) and the expiry rollback of ``check_txn_status``. A call naming
+any key of a group (``add_seq_group()``: an entry lock leads to its sequence
+key, the sequence key's lock to all of its entries) acts on the whole group;
+``commit`` and ``resolve_lock`` check every lock's ``min_commit_ts`` before
+writing anything, ``rollback`` refuses the whole group if any key of it has
+committed. Without the rule a crash or a resolver could commit the sequence
+key and leave an entry locked or rolled back, and a reader of the log would
+find a hole (the model's ``tcKvSeqBuggyEntriesSeparate``).
+
+Not group-aware, and not needing to be:
+
+* ``check_secondary_locks`` looks at the keys a transaction lists as its
+  secondaries, which are the sequence keys (entry keys are never listed); a
+  missing sequence lock means the whole group was never written.
+* The ``min_commit_ts`` push of ``check_txn_status`` raises the primary lock
+  only; entry locks keep the ``min_commit_ts`` they were written with, which
+  is that of the sequence lock written in the same call, so every commit
+  timestamp the group may get is at or above it (the model asserts this).
+* ``get`` and ``scan`` treat entry locks as the ordinary ``PUT`` locks they
+  are; resolving one resolves its group.
+
+Stored group locks are ``LockRecord`` struct_v 2 with **compat 2**, so code
+that does not know groups fails to decode them (``-EIO``) instead of resolving
+one lock of a group alone. Every reply that carries a lock
+(``for_conflict_reply()``, ``without_value()``) drops the group fields and is
+encoded as struct_v 1. A stored lock of a type this code does not know is an
+error (``-EIO``) in commit, rollback, ``resolve_lock`` and the expiry
+rollback, never a guess. **Assumption:** no OSD of an older release ever
+serves an object that holds group locks. Clients must not append until every
+OSD runs a release with sequence logs (the release gate above); an object
+whose PG later moves to an older OSD (a downgrade) has locks that OSD cannot
+resolve, and its reads of those keys fail with ``-EIO`` until it is upgraded.
+
+The registry
+------------
+
+The first appending prewrite of a sequence key writes ``R:<sequence key>``
+(``SeqRegistry``: prefix, trim key) in the same call. A later append naming
+another prefix or trim key is refused (``-EINVAL``).
+
+Logs on one object may not share keys. Two distinct logs X and Y conflict
+(``seq_layouts_conflict()``) if their prefixes are equal or one is a prefix
+of the other; if X's sequence key or non-empty trim key falls under Y's
+prefix, or the reverse; or if any of X's sequence and trim keys equals any of
+Y's (empty trim keys ignored). Before it creates a registry record the
+prewrite reads the object's other ``R:`` records and refuses the op with
+``-EINVAL``, writing nothing, if the new log conflicts with any of them.
+Without this a second log would number from 1 and write new versions over
+the first log's committed entries, a shared trim key would trim both logs
+(and GC would remove the other log's unread entries), and a trim key equal
+to the other log's sequence key would move its counter; no lock check
+notices any of it. Within one op the same function is applied to every pair
+of appends to different logs, before anything is read, so a pair of new logs
+in one op is refused the same way. A re-sent prewrite of the op that created
+the record finds the record and is not checked again; one that finds it gone
+(GC collected it) and an overlap is answered from its own trace if it has
+one and is otherwise refused, never written. Ordinary keys written by other
+transactions under a log's prefix are not checked (see *Not enforced*).
+
+The record is not versioned:
+
+* it survives the rollback of the append that wrote it (the next append must
+  use the same layout);
+* GC (``gc_object``) removes it once the sequence key has neither a directory
+  entry nor a lock, so the next append starts afresh;
+* it goes with the object when ``remove_if_empty`` removes it; a recreated
+  object starts afresh. ``remove_if_empty`` and ``gc_run``'s emptiness check
+  count ``R:`` as Percolator records, not foreign content.
+
+Reading
+-------
+
+``log_read`` (read-only) answers for ``read_ts``: refused below the age limit
+or the GC safe point like ``get``; raises the Concurrency Manager ``max_ts`` to
+``read_ts``; a lock on the sequence or trim key that blocks a read at
+``read_ts`` answers ``STATUS_LOCKED`` (the client resolves it as for ``get``);
+then ``n`` and the trim point ``t`` at ``read_ts`` and the entries
+``max(after, t) + 1 .. n``, at most ``max_items`` and about 16 MiB. The log is
+*dense*: every number up to ``n`` is visible at ``read_ts`` or at or below
+``t`` (an entry at or below ``n`` committed no later than the version of the
+sequence key that says ``n``, and no lock can hold it). A missing one is
+``-EIO``. Plain ``get`` and ``scan`` of entry keys are correct only above the trim
+point: an entry above the trim point at the reader's snapshot behaves like
+an ordinary key (a snapshot sees exactly the entries of the groups committed
+at or below it). An entry at or below the trim point may disappear from a
+plain ``get`` or ``scan`` at any time once GC has run, even within one
+transaction at a fixed snapshot. Read entries with ``log_read``
+(``Txn::log_list``), which never returns them.
+
+Trimming and GC
+---------------
+
+``Txn::log_trim(through)`` reads ``n`` and ``t`` with ``log_read`` and buffers an
+ordinary ``PUT`` of the trim key; ``through > n`` is ``-ERANGE``, ``through <= t``
+a no-op, so the trim point never moves backwards (two concurrent trims
+conflict on the trim key). ``gc_object`` reads every registry record of the
+object, takes each log's trim point as of the safe point, and removes every
+record of an entry key at or below it (instead of keeping its newest version)
+when the key holds no lock and all its records are at or below the safe
+point; the safe point is stamped as for any removal, so no read below it is
+answered afterwards. This is the one place where GC changes what a read at
+or above the safe point sees: a plain ``get`` or ``scan`` of a trimmed entry
+key at such a snapshot returns the entry before GC and nothing after it, so
+plain reads of trimmed entries are not repeatable. That is acceptable
+because ``log_read`` never returns an entry at or below the trim point at its
+read timestamp, and the trim point only grows, so no ``log_list`` result
+changes; the P model's readers likewise only read entries above the trim
+point.
+
+Cost
+----
+
+Appenders serialize on the sequence key's lock, like adders of one counter.
+In 1PC the lock is never held across calls: the prewrite commits. A 1PC
+append that falls back to a lock (Concurrency Manager not synced, the bound
+fallback once the refusal retries are used up, ``one_pc_bound_retries = 0``)
+and every 2PC / Async Commit append hold it from prewrite to commit, and every
+other appender of the log waits for it (and, if the holder dies, for its TTL).
+Each append writes ``k + 1`` keys plus their records.
+
+Not enforced
+------------
+
+Ordinary writes (``put``, ``del``, ``add``) to the sequence key or to an entry
+key from other transactions are not refused by the OSD and break the log
+(caller contract). The client library refuses them within a transaction that
+appends to the log. Writes to the trim key are not checked either, except by
+``log_trim`` (never backwards, never past ``n``): a trim point moved backwards
+makes ``log_read`` meet entries GC has removed (``-EIO``), and one moved past
+``n`` lets GC remove entries no consumer has read.
 
 Wire Protocol & Stock 64-Byte Returnvec Compatibility
 =====================================================
@@ -562,8 +754,8 @@ OSD configuration override:
   ``get_lock`` method. (Returned inline, the lock would put a copy of up to
   4,096 secondary keys into the PG log with every status check.)
 
-  * ``PrewriteReply`` (``STATUS_OK``): 37 bytes, + 1 + 8 per ADD result
-    (at most three, 62 bytes)
+  * ``PrewriteReply`` (``STATUS_OK``): 37 bytes, + 1 + 8 per ADD element or
+    sequence first number (at most three, 62 bytes)
   * ``CheckTxnStatusReply`` (rollback or 2PC bump): 32 bytes
   * ``SyncMaxTsReply``: 24 bytes
   * ``CheckSecondaryLocksReply``: 23 bytes
@@ -629,7 +821,11 @@ Live Integration & Teuthology Suites
 ------------------------------------
 
 * ``ceph_test_rados_percolator`` (``src/percolator/test_rados_percolator.cc``):
-  29-test live protocol (T18-T29: transaction age limit, GC stamp,
+  41-test live protocol (T30-T35: atomic add and the 1PC bound refusal; T36:
+  vector add; T37: ``run()`` with ``on_commit``; T38-T41: sequence logs --
+  numbering, the class side and group resolution, 16 concurrent appenders with
+  a cursor consumer, a trimmer and a plain scan reader, trim and GC);
+  29 earlier cases (T18-T29: transaction age limit, GC stamp,
   ``gc_run`` over two pools, object removal and recreation, the removal
   horizon, no writes to idle objects, retries of too-old prewrites), crash recovery, overlapped rollback, deep-history GC,
   C ABI, wire-hardening, and adversarial regression suite, including paged
@@ -639,7 +835,10 @@ Live Integration & Teuthology Suites
 * ``ceph_test_rados_percolator_bank`` (``src/percolator/test_rados_percolator_bank.cc``):
   256-account multi-PG bank workload mixing 1PC, Async Commit, and 2PC writers
   with ``alloc_read_ts()`` snapshot sum readers, JSONL operation logging, and
-  an offline Herlihy–Wing External Consistency checker.
+  an offline Herlihy–Wing External Consistency checker; ``--counters`` adds
+  atomic counters, ``--log`` sequence logs (every transfer appends to a log per
+  account and one global log; a follower replays the global log against the
+  balances of the same snapshot and trims it).
 * ``ceph_test_rados_percolator_async`` (``src/percolator/test_rados_percolator_async.cc``):
   the non-blocking API (``Client::run_async()`` and its worker pool, see
   ``PercolatorAsync.cc``) and the ``optional_yield`` adapter

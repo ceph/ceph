@@ -233,6 +233,80 @@ CEPH_RADOS_PERCOLATOR_API int rados_percolator_txn_add_result(
     const char *key,
     int64_t *out_value);
 
+/* Vector add of n int64 elements (1 <= n <= 32); see
+ * rados::percolator::Txn::add_vec(). */
+CEPH_RADOS_PERCOLATOR_API int rados_percolator_txn_add_vec(
+    rados_percolator_txn_t txn,
+    const char *pool,
+    const char *oid,
+    const char *key,
+    const int64_t *delta,
+    size_t n);
+
+/* After a successful commit: the elements the transaction's add_vec() on the
+ * key wrote, into out_values[0 .. cap); *out_n is set to the element count.
+ * -ERANGE (with *out_n set) when cap is too small. See
+ * rados::percolator::Txn::add_result_vec(). */
+CEPH_RADOS_PERCOLATOR_API int rados_percolator_txn_add_result_vec(
+    rados_percolator_txn_t txn,
+    const char *pool,
+    const char *oid,
+    const char *key,
+    int64_t *out_values,
+    size_t cap,
+    size_t *out_n);
+
+/* Sequence log; see rados::percolator::Txn::append(). trim_key may be NULL
+ * or "" (no trim key). */
+CEPH_RADOS_PERCOLATOR_API int rados_percolator_txn_append(
+    rados_percolator_txn_t txn,
+    const char *pool,
+    const char *oid,
+    const char *seq_key,
+    const char *prefix,
+    const char *trim_key,
+    const char *val,
+    size_t val_len);
+
+/* After a successful commit: first number and count of the entries the
+ * transaction appended; see rados::percolator::Txn::append_result(). */
+CEPH_RADOS_PERCOLATOR_API int rados_percolator_txn_append_result(
+    rados_percolator_txn_t txn,
+    const char *pool,
+    const char *oid,
+    const char *seq_key,
+    uint64_t *out_first,
+    uint32_t *out_count);
+
+/* Reads a log at the transaction's snapshot; see
+ * rados::percolator::Txn::log_list(). Entries *out_first .. *out_first +
+ * *out_n - 1; release the arrays with rados_percolator_log_list_free(). */
+CEPH_RADOS_PERCOLATOR_API int rados_percolator_txn_log_list(
+    rados_percolator_txn_t txn,
+    const char *pool,
+    const char *oid,
+    const char *seq_key,
+    uint64_t after,
+    uint32_t max_items,
+    char ***out_vals,
+    size_t **out_lens,
+    size_t *out_n,
+    uint64_t *out_first,
+    uint64_t *out_last,
+    uint64_t *out_trimmed_through,
+    int *out_more);
+
+CEPH_RADOS_PERCOLATOR_API void rados_percolator_log_list_free(
+    char **vals, size_t *lens, size_t n);
+
+/* See rados::percolator::Txn::log_trim(). */
+CEPH_RADOS_PERCOLATOR_API int rados_percolator_txn_log_trim(
+    rados_percolator_txn_t txn,
+    const char *pool,
+    const char *oid,
+    const char *seq_key,
+    uint64_t through);
+
 CEPH_RADOS_PERCOLATOR_API int rados_percolator_txn_lock_key(
     rados_percolator_txn_t txn,
     const char *pool,
