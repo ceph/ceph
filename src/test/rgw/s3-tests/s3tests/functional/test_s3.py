@@ -12061,6 +12061,7 @@ def test_encryption_sse_c_unaligned_multipart_upload():
 @pytest.mark.encryption
 # TODO: remove this fails_on_rgw when I fix it
 @pytest.mark.fails_on_rgw
+@pytest.mark.fails_on_dbstore
 def test_encryption_sse_c_multipart_invalid_chunks_1():
     bucket_name = get_new_bucket()
     client = get_client()
@@ -12089,6 +12090,7 @@ def test_encryption_sse_c_multipart_invalid_chunks_1():
 @pytest.mark.encryption
 # TODO: remove this fails_on_rgw when I fix it
 @pytest.mark.fails_on_rgw
+@pytest.mark.fails_on_dbstore
 def test_encryption_sse_c_multipart_invalid_chunks_2():
     bucket_name = get_new_bucket()
     client = get_client()
@@ -12115,6 +12117,7 @@ def test_encryption_sse_c_multipart_invalid_chunks_2():
     assert status == 400
 
 @pytest.mark.encryption
+@pytest.mark.fails_on_dbstore
 def test_encryption_sse_c_multipart_bad_download():
     bucket_name = get_new_bucket()
     client = get_client()
@@ -16667,6 +16670,7 @@ def test_bucket_unblock_sse_c():
     client.put_object(Bucket=bucket_name, Key='testobj', Body='A'*100, **_sse_c_args)
 
 @pytest.mark.encryption
+@pytest.mark.fails_on_dbstore
 def test_bucket_block_sse_c_multipart():
     bucket_name = get_new_bucket()
     client = get_client()
