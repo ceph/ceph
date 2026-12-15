@@ -1,0 +1,955 @@
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab
+
+/*
+ * Ceph - scalable distributed file system
+ *
+ * This is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License version 2.1, as published by the Free Software
+ * Foundation.  See file COPYING.
+ */
+
+#ifndef CEPH_CLS_PERCOLATOR_TYPES_H
+#define CEPH_CLS_PERCOLATOR_TYPES_H
+
+#include <cstdint>
+#include <cstring>
+#include <map>
+#include <string>
+#include <vector>
+
+#include "include/buffer.h"
+#include "include/rados/cls_traits.hpp"
+
+namespace cls::percolator {
+
+// Hard protocol bounds preventing unbounded OSD/client allocations on untrusted input.
+inline constexpr uint32_t kMaxMutationsPerOp = 4096;
+inline constexpr uint32_t kMaxSecondariesPerTxn = 4096;
+inline constexpr uint32_t kMaxScanItems = 4096;
+inline constexpr uint64_t kMaxScanBytes = 16ULL * 1024ULL * 1024ULL; // 16 MiB
+inline constexpr uint32_t kMaxScanOmapSteps = 4096;
+inline constexpr uint32_t kMaxWriteChainScan = 65536;
+inline constexpr uint32_t kMaxKeyLen = 65536;
+inline constexpr uint32_t kMaxValueLen = 16U * 1024U * 1024U; // 16 MiB
+inline constexpr uint64_t kMaxLockTtlMs = 3600000ULL;         // 1 hour
+// Upper bound for valid timestamps (leaves headroom for +1 arithmetic and matches
+// librados-tso's signed-64-bit-safe hybrid timestamp range).
+inline constexpr uint64_t kMaxSafeTs = (1ULL << 62);
+
+enum LockType : uint8_t {
+  LOCK_NONE = 0,
+  LOCK_PUT = 1,
+  LOCK_DELETE = 2,
+  LOCK_ONLY = 3,
+};
+
+enum WriteType : uint8_t {
+  WRITE_NONE = 0,
+  WRITE_PUT = 1,
+  WRITE_DELETE = 2,
+  WRITE_ROLLBACK = 3,
+  WRITE_LOCK = 4,
+};
+
+enum AssertMode : uint8_t {
+  ASSERT_NONE = 0,
+  ASSERT_NOT_EXISTS = 1,
+  ASSERT_EXISTS = 2,
+};
+
+enum Status : uint8_t {
+  STATUS_OK = 0,
+  STATUS_LOCKED = 1,
+  STATUS_WRITE_CONFLICT = 2,
+  STATUS_ALREADY_EXISTS = 3,
+  STATUS_NOT_EXISTS = 4,
+  STATUS_ROLLBACK_EXISTS = 5,
+  STATUS_ONE_PC_COMMITTED = 6,
+  STATUS_ALREADY_COMMITTED = 7,
+  STATUS_ROLLED_BACK = 8,
+  STATUS_LOCK_NOT_FOUND = 9,
+  STATUS_FOUND = 10,
+  STATUS_NOT_FOUND = 11,
+  STATUS_COMMITTED = 12,
+  STATUS_MISSING = 13,
+  STATUS_NON_ASYNC_LOCK = 14,
+  STATUS_EPOCH_MISMATCH = 15,
+  STATUS_COMMIT_TS_EXPIRED = 16,
+};
+
+// Self-contained, versioned, explicit little-endian wire codec using only public
+// ceph::bufferlist APIs (zero dependency on internal include/encoding.h or libceph-common).
+namespace wire {
+
+inline void put_u8(ceph::bufferlist& bl, uint8_t v) {
+  bl.append(reinterpret_cast<const char*>(&v), 1);
+}
+
+inline void put_bool(ceph::bufferlist& bl, bool v) {
+  put_u8(bl, v ? 1U : 0U);
+}
+
+inline void put_u32(ceph::bufferlist& bl, uint32_t v) {
+  uint8_t b[4] = {
+      static_cast<uint8_t>(v & 0xFFU),
+      static_cast<uint8_t>((v >> 8) & 0xFFU),
+      static_cast<uint8_t>((v >> 16) & 0xFFU),
+      static_cast<uint8_t>((v >> 24) & 0xFFU),
+  };
+  bl.append(reinterpret_cast<const char*>(b), 4);
+}
+
+inline void put_u64(ceph::bufferlist& bl, uint64_t v) {
+  uint8_t b[8] = {
+      static_cast<uint8_t>(v & 0xFFULL),
+      static_cast<uint8_t>((v >> 8) & 0xFFULL),
+      static_cast<uint8_t>((v >> 16) & 0xFFULL),
+      static_cast<uint8_t>((v >> 24) & 0xFFULL),
+      static_cast<uint8_t>((v >> 32) & 0xFFULL),
+      static_cast<uint8_t>((v >> 40) & 0xFFULL),
+      static_cast<uint8_t>((v >> 48) & 0xFFULL),
+      static_cast<uint8_t>((v >> 56) & 0xFFULL),
+  };
+  bl.append(reinterpret_cast<const char*>(b), 8);
+}
+
+inline void put_str(ceph::bufferlist& bl, const std::string& s) {
+  put_u32(bl, static_cast<uint32_t>(s.size()));
+  if (!s.empty()) {
+    bl.append(s.data(), static_cast<unsigned>(s.size()));
+  }
+}
+
+inline void put_bl(ceph::bufferlist& bl, const ceph::bufferlist& payload) {
+  put_u32(bl, static_cast<uint32_t>(payload.length()));
+  if (payload.length() > 0) {
+    bl.append(payload);
+  }
+}
+
+inline bool get_u8(ceph::bufferlist::const_iterator& it, uint8_t& out) {
+  if (it.get_remaining() < 1) return false;
+  it.copy(1, reinterpret_cast<char*>(&out));
+  return true;
+}
+
+inline bool get_bool(ceph::bufferlist::const_iterator& it, bool& out) {
+  uint8_t b = 0;
+  if (!get_u8(it, b)) return false;
+  out = (b != 0);
+  return true;
+}
+
+inline bool get_u32(ceph::bufferlist::const_iterator& it, uint32_t& out) {
+  if (it.get_remaining() < 4) return false;
+  uint8_t b[4];
+  it.copy(4, reinterpret_cast<char*>(b));
+  out = static_cast<uint32_t>(b[0]) |
+        (static_cast<uint32_t>(b[1]) << 8) |
+        (static_cast<uint32_t>(b[2]) << 16) |
+        (static_cast<uint32_t>(b[3]) << 24);
+  return true;
+}
+
+inline bool get_u64(ceph::bufferlist::const_iterator& it, uint64_t& out) {
+  if (it.get_remaining() < 8) return false;
+  uint8_t b[8];
+  it.copy(8, reinterpret_cast<char*>(b));
+  out = static_cast<uint64_t>(b[0]) |
+        (static_cast<uint64_t>(b[1]) << 8) |
+        (static_cast<uint64_t>(b[2]) << 16) |
+        (static_cast<uint64_t>(b[3]) << 24) |
+        (static_cast<uint64_t>(b[4]) << 32) |
+        (static_cast<uint64_t>(b[5]) << 40) |
+        (static_cast<uint64_t>(b[6]) << 48) |
+        (static_cast<uint64_t>(b[7]) << 56);
+  return true;
+}
+
+inline bool get_str(ceph::bufferlist::const_iterator& it, std::string& out,
+                    uint32_t max_len = kMaxKeyLen) {
+  uint32_t len = 0;
+  if (!get_u32(it, len) || len > max_len || it.get_remaining() < len) {
+    return false;
+  }
+  out.clear();
+  if (len > 0) {
+    it.copy(len, out);
+  }
+  return true;
+}
+
+inline bool get_bl(ceph::bufferlist::const_iterator& it, ceph::bufferlist& out,
+                   uint32_t max_len = kMaxValueLen) {
+  uint32_t len = 0;
+  if (!get_u32(it, len) || len > max_len || it.get_remaining() < len) {
+    return false;
+  }
+  out.clear();
+  if (len > 0) {
+    it.copy(len, out);
+  }
+  return true;
+}
+
+// Versioned envelope: [struct_v:1][struct_compat:1][body_len:4][body...]
+template <typename Fn>
+inline void encode_envelope(ceph::bufferlist& out, uint8_t v, uint8_t compat, Fn&& fn) {
+  ceph::bufferlist body;
+  fn(body);
+  put_u8(out, v);
+  put_u8(out, compat);
+  put_u32(out, static_cast<uint32_t>(body.length()));
+  out.append(body);
+}
+
+template <typename Fn>
+inline bool decode_envelope(ceph::bufferlist::const_iterator& it, uint8_t max_supported_v,
+                            Fn&& fn) {
+  uint8_t struct_v = 0;
+  uint8_t struct_compat = 0;
+  uint32_t body_len = 0;
+  if (!get_u8(it, struct_v) || !get_u8(it, struct_compat) || !get_u32(it, body_len)) {
+    return false;
+  }
+  if (struct_v == 0 || struct_compat == 0 || struct_compat > max_supported_v ||
+      it.get_remaining() < body_len) {
+    return false;
+  }
+  ceph::bufferlist body;
+  if (body_len > 0) {
+    it.copy(body_len, body);
+  }
+  auto bit = body.cbegin();
+  return fn(struct_v, bit);
+}
+
+template <typename T>
+inline bool decode_full(const ceph::bufferlist& bl, T& out) {
+  auto it = bl.cbegin();
+  return out.decode(it) && it.end();
+}
+
+} // namespace wire
+
+struct KeyRef {
+  std::string pool;
+  std::string oid;
+  std::string key;
+
+  void encode(ceph::bufferlist& bl) const {
+    wire::encode_envelope(bl, 1, 1, [&](ceph::bufferlist& b) {
+      wire::put_str(b, pool);
+      wire::put_str(b, oid);
+      wire::put_str(b, key);
+    });
+  }
+  bool decode(ceph::bufferlist::const_iterator& it) {
+    return wire::decode_envelope(it, 1, [&](uint8_t, ceph::bufferlist::const_iterator& b) {
+      return wire::get_str(b, pool) && wire::get_str(b, oid) && wire::get_str(b, key);
+    });
+  }
+};
+
+struct LockRecord {
+  KeyRef primary;
+  uint64_t start_ts = 0;
+  uint64_t ttl_ms = 3000;
+  uint64_t created_ms = 0;
+  uint64_t created_tso_ms = 0; // TSO physical ms sampled at prewrite time
+  uint8_t lock_type = LOCK_NONE;
+  uint64_t min_commit_ts = 0;
+  bool use_async_commit = false;
+  std::vector<KeyRef> secondaries;
+  bool has_short_value = false;
+  ceph::bufferlist short_value;
+
+  // Preserve secondaries for unmutated CheckTxnStatus Async Commit recovery,
+  // while never leaking uncommitted short_value payload.
+  LockRecord without_value() const {
+    LockRecord out;
+    out.primary = primary;
+    out.start_ts = start_ts;
+    out.ttl_ms = ttl_ms;
+    out.created_ms = created_ms;
+    out.created_tso_ms = created_tso_ms;
+    out.lock_type = lock_type;
+    out.min_commit_ts = min_commit_ts;
+    out.use_async_commit = use_async_commit;
+    out.secondaries = secondaries;
+    out.has_short_value = false;
+    return out;
+  }
+
+  // Minimal conflict metadata for Get/Scan/Prewrite STATUS_LOCKED replies:
+  // strips BOTH short_value and secondaries to avoid network amplification.
+  LockRecord for_conflict_reply() const {
+    LockRecord out;
+    out.primary = primary;
+    out.start_ts = start_ts;
+    out.ttl_ms = ttl_ms;
+    out.created_ms = created_ms;
+    out.created_tso_ms = created_tso_ms;
+    out.lock_type = lock_type;
+    out.min_commit_ts = min_commit_ts;
+    out.use_async_commit = use_async_commit;
+    out.has_short_value = false;
+    return out;
+  }
+
+  void encode(ceph::bufferlist& bl) const {
+    wire::encode_envelope(bl, 1, 1, [&](ceph::bufferlist& b) {
+      primary.encode(b);
+      wire::put_u64(b, start_ts);
+      wire::put_u64(b, ttl_ms);
+      wire::put_u64(b, created_ms);
+      wire::put_u64(b, created_tso_ms);
+      wire::put_u8(b, lock_type);
+      wire::put_u64(b, min_commit_ts);
+      wire::put_bool(b, use_async_commit);
+      wire::put_u32(b, static_cast<uint32_t>(secondaries.size()));
+      for (const auto& s : secondaries) s.encode(b);
+      wire::put_bool(b, has_short_value);
+      wire::put_bl(b, short_value);
+    });
+  }
+  bool decode(ceph::bufferlist::const_iterator& it) {
+    return wire::decode_envelope(it, 1, [&](uint8_t, ceph::bufferlist::const_iterator& b) {
+      uint32_t nsec = 0;
+      if (!primary.decode(b) ||
+          !wire::get_u64(b, start_ts) ||
+          !wire::get_u64(b, ttl_ms) ||
+          !wire::get_u64(b, created_ms) ||
+          !wire::get_u64(b, created_tso_ms) ||
+          !wire::get_u8(b, lock_type) ||
+          !wire::get_u64(b, min_commit_ts) ||
+          !wire::get_bool(b, use_async_commit) ||
+          !wire::get_u32(b, nsec) ||
+          nsec > kMaxSecondariesPerTxn) {
+        return false;
+      }
+      secondaries.resize(nsec);
+      for (uint32_t i = 0; i < nsec; ++i) {
+        if (!secondaries[i].decode(b)) return false;
+      }
+      return wire::get_bool(b, has_short_value) && wire::get_bl(b, short_value);
+    });
+  }
+};
+
+struct WriteRecord {
+  uint8_t write_type = WRITE_NONE;
+  uint64_t start_ts = 0;
+  bool overlapped_rollback = false;
+  bool has_short_value = false;
+  ceph::bufferlist short_value;
+
+  void encode(ceph::bufferlist& bl) const {
+    wire::encode_envelope(bl, 1, 1, [&](ceph::bufferlist& b) {
+      wire::put_u8(b, write_type);
+      wire::put_u64(b, start_ts);
+      wire::put_bool(b, overlapped_rollback);
+      wire::put_bool(b, has_short_value);
+      wire::put_bl(b, short_value);
+    });
+  }
+  bool decode(ceph::bufferlist::const_iterator& it) {
+    return wire::decode_envelope(it, 1, [&](uint8_t, ceph::bufferlist::const_iterator& b) {
+      return wire::get_u8(b, write_type) &&
+             wire::get_u64(b, start_ts) &&
+             wire::get_bool(b, overlapped_rollback) &&
+             wire::get_bool(b, has_short_value) &&
+             wire::get_bl(b, short_value);
+    });
+  }
+};
+
+// ---- RPC 1: sync_max_ts (Concurrency Manager & PG peering-interval sync) ----
+struct SyncMaxTsOp {
+  uint64_t new_max_ts = 0;
+  uint32_t expected_pg_seed = 0;
+  uint32_t expected_interval = 0;
+
+  void encode(ceph::bufferlist& bl) const {
+    wire::encode_envelope(bl, 1, 1, [&](ceph::bufferlist& b) {
+      wire::put_u64(b, new_max_ts);
+      wire::put_u32(b, expected_pg_seed);
+      wire::put_u32(b, expected_interval);
+    });
+  }
+  bool decode(ceph::bufferlist::const_iterator& it) {
+    return wire::decode_envelope(it, 1, [&](uint8_t, ceph::bufferlist::const_iterator& b) {
+      return wire::get_u64(b, new_max_ts) &&
+             wire::get_u32(b, expected_pg_seed) &&
+             wire::get_u32(b, expected_interval);
+    });
+  }
+};
+
+struct SyncMaxTsReply {
+  uint64_t current_max_ts = 0;
+  uint8_t status = STATUS_OK;
+  uint32_t pg_seed = 0;
+  uint32_t interval = 0;
+  bool synced = false;
+
+  void encode(ceph::bufferlist& bl) const {
+    wire::encode_envelope(bl, 1, 1, [&](ceph::bufferlist& b) {
+      wire::put_u64(b, current_max_ts);
+      wire::put_u8(b, status);
+      wire::put_u32(b, pg_seed);
+      wire::put_u32(b, interval);
+      wire::put_bool(b, synced);
+    });
+  }
+  bool decode(ceph::bufferlist::const_iterator& it) {
+    return wire::decode_envelope(it, 1, [&](uint8_t, ceph::bufferlist::const_iterator& b) {
+      return wire::get_u64(b, current_max_ts) &&
+             wire::get_u8(b, status) &&
+             wire::get_u32(b, pg_seed) &&
+             wire::get_u32(b, interval) &&
+             wire::get_bool(b, synced);
+    });
+  }
+};
+
+// ---- RPC 2: prewrite (2PC, TiKV Async Commit, and 1PC) ----
+struct PrewriteMutation {
+  std::string key;
+  uint8_t lock_type = LOCK_PUT;
+  uint8_t assert_mode = ASSERT_NONE;
+  ceph::bufferlist value;
+
+  void encode(ceph::bufferlist& bl) const {
+    wire::encode_envelope(bl, 1, 1, [&](ceph::bufferlist& b) {
+      wire::put_str(b, key);
+      wire::put_u8(b, lock_type);
+      wire::put_u8(b, assert_mode);
+      wire::put_bl(b, value);
+    });
+  }
+  bool decode(ceph::bufferlist::const_iterator& it) {
+    return wire::decode_envelope(it, 1, [&](uint8_t, ceph::bufferlist::const_iterator& b) {
+      return wire::get_str(b, key) &&
+             wire::get_u8(b, lock_type) &&
+             wire::get_u8(b, assert_mode) &&
+             wire::get_bl(b, value);
+    });
+  }
+};
+
+struct PrewriteOp {
+  std::vector<PrewriteMutation> mutations;
+  KeyRef primary;
+  uint64_t start_ts = 0;
+  uint64_t ttl_ms = 3000;
+  uint64_t prewrite_ts = 0; // Optional TSO timestamp sampled at prewrite time for TTL origin
+  bool use_async_commit = false;
+  bool try_one_pc = false;
+  uint64_t min_commit_ts = 0;
+  uint64_t max_commit_ts = 0;
+  std::vector<KeyRef> secondaries;
+
+  void encode(ceph::bufferlist& bl) const {
+    wire::encode_envelope(bl, 1, 1, [&](ceph::bufferlist& b) {
+      wire::put_u32(b, static_cast<uint32_t>(mutations.size()));
+      for (const auto& m : mutations) m.encode(b);
+      primary.encode(b);
+      wire::put_u64(b, start_ts);
+      wire::put_u64(b, ttl_ms);
+      wire::put_u64(b, prewrite_ts);
+      wire::put_bool(b, use_async_commit);
+      wire::put_bool(b, try_one_pc);
+      wire::put_u64(b, min_commit_ts);
+      wire::put_u64(b, max_commit_ts);
+      wire::put_u32(b, static_cast<uint32_t>(secondaries.size()));
+      for (const auto& s : secondaries) s.encode(b);
+    });
+  }
+  bool decode(ceph::bufferlist::const_iterator& it) {
+    return wire::decode_envelope(it, 1, [&](uint8_t, ceph::bufferlist::const_iterator& b) {
+      uint32_t nmut = 0;
+      if (!wire::get_u32(b, nmut) || nmut > kMaxMutationsPerOp) return false;
+      mutations.resize(nmut);
+      for (uint32_t i = 0; i < nmut; ++i) {
+        if (!mutations[i].decode(b)) return false;
+      }
+      uint32_t nsec = 0;
+      if (!primary.decode(b) ||
+          !wire::get_u64(b, start_ts) ||
+          !wire::get_u64(b, ttl_ms) ||
+          !wire::get_u64(b, prewrite_ts) ||
+          !wire::get_bool(b, use_async_commit) ||
+          !wire::get_bool(b, try_one_pc) ||
+          !wire::get_u64(b, min_commit_ts) ||
+          !wire::get_u64(b, max_commit_ts) ||
+          !wire::get_u32(b, nsec) ||
+          nsec > kMaxSecondariesPerTxn) {
+        return false;
+      }
+      secondaries.resize(nsec);
+      for (uint32_t i = 0; i < nsec; ++i) {
+        if (!secondaries[i].decode(b)) return false;
+      }
+      return true;
+    });
+  }
+};
+
+struct PrewriteReply {
+  uint8_t status = STATUS_OK;
+  uint64_t min_commit_ts = 0;
+  uint64_t one_pc_commit_ts = 0;
+  bool fell_back_2pc = false;
+  std::string conflict_key;
+  bool has_blocking_lock = false;
+  LockRecord blocking_lock;
+  uint32_t cur_pg_seed = 0;
+  uint32_t cur_interval = 0;
+
+  // Keep mutating (STATUS_OK) reply <= 37 bytes so it fits well inside
+  // Ceph's default osd_max_write_op_reply_len (64 bytes) with zero OSD tuning.
+  void encode(ceph::bufferlist& bl) const {
+    wire::encode_envelope(bl, 1, 1, [&](ceph::bufferlist& b) {
+      wire::put_u8(b, status);
+      wire::put_u64(b, min_commit_ts);
+      wire::put_u64(b, one_pc_commit_ts);
+      wire::put_bool(b, fell_back_2pc);
+      wire::put_str(b, conflict_key);
+      wire::put_bool(b, has_blocking_lock);
+      if (has_blocking_lock) {
+        blocking_lock.encode(b);
+      }
+      wire::put_u32(b, cur_pg_seed);
+      wire::put_u32(b, cur_interval);
+    });
+  }
+  bool decode(ceph::bufferlist::const_iterator& it) {
+    return wire::decode_envelope(it, 1, [&](uint8_t, ceph::bufferlist::const_iterator& b) {
+      if (!wire::get_u8(b, status) ||
+          !wire::get_u64(b, min_commit_ts) ||
+          !wire::get_u64(b, one_pc_commit_ts) ||
+          !wire::get_bool(b, fell_back_2pc) ||
+          !wire::get_str(b, conflict_key) ||
+          !wire::get_bool(b, has_blocking_lock)) {
+        return false;
+      }
+      if (has_blocking_lock) {
+        if (!blocking_lock.decode(b)) return false;
+      } else {
+        blocking_lock = LockRecord{};
+      }
+      return wire::get_u32(b, cur_pg_seed) && wire::get_u32(b, cur_interval);
+    });
+  }
+};
+
+// ---- RPC 3: commit ----
+struct CommitOp {
+  std::vector<std::string> keys;
+  uint64_t start_ts = 0;
+  uint64_t commit_ts = 0;
+
+  void encode(ceph::bufferlist& bl) const {
+    wire::encode_envelope(bl, 1, 1, [&](ceph::bufferlist& b) {
+      wire::put_u32(b, static_cast<uint32_t>(keys.size()));
+      for (const auto& k : keys) wire::put_str(b, k);
+      wire::put_u64(b, start_ts);
+      wire::put_u64(b, commit_ts);
+    });
+  }
+  bool decode(ceph::bufferlist::const_iterator& it) {
+    return wire::decode_envelope(it, 1, [&](uint8_t, ceph::bufferlist::const_iterator& b) {
+      uint32_t nk = 0;
+      if (!wire::get_u32(b, nk) || nk > kMaxMutationsPerOp) return false;
+      keys.resize(nk);
+      for (uint32_t i = 0; i < nk; ++i) {
+        if (!wire::get_str(b, keys[i])) return false;
+      }
+      return wire::get_u64(b, start_ts) && wire::get_u64(b, commit_ts);
+    });
+  }
+};
+
+struct CommitReply {
+  uint8_t status = STATUS_OK;
+  uint64_t commit_ts = 0;
+  std::string failed_key;
+
+  void encode(ceph::bufferlist& bl) const {
+    wire::encode_envelope(bl, 1, 1, [&](ceph::bufferlist& b) {
+      wire::put_u8(b, status);
+      wire::put_u64(b, commit_ts);
+      wire::put_str(b, failed_key);
+    });
+  }
+  bool decode(ceph::bufferlist::const_iterator& it) {
+    return wire::decode_envelope(it, 1, [&](uint8_t, ceph::bufferlist::const_iterator& b) {
+      return wire::get_u8(b, status) &&
+             wire::get_u64(b, commit_ts) &&
+             wire::get_str(b, failed_key);
+    });
+  }
+};
+
+// ---- RPC 4: rollback ----
+struct RollbackOp {
+  std::vector<std::string> keys;
+  uint64_t start_ts = 0;
+
+  void encode(ceph::bufferlist& bl) const {
+    wire::encode_envelope(bl, 1, 1, [&](ceph::bufferlist& b) {
+      wire::put_u32(b, static_cast<uint32_t>(keys.size()));
+      for (const auto& k : keys) wire::put_str(b, k);
+      wire::put_u64(b, start_ts);
+    });
+  }
+  bool decode(ceph::bufferlist::const_iterator& it) {
+    return wire::decode_envelope(it, 1, [&](uint8_t, ceph::bufferlist::const_iterator& b) {
+      uint32_t nk = 0;
+      if (!wire::get_u32(b, nk) || nk > kMaxMutationsPerOp) return false;
+      keys.resize(nk);
+      for (uint32_t i = 0; i < nk; ++i) {
+        if (!wire::get_str(b, keys[i])) return false;
+      }
+      return wire::get_u64(b, start_ts);
+    });
+  }
+};
+
+struct RollbackReply {
+  uint8_t status = STATUS_OK;
+  uint64_t existing_commit_ts = 0;
+
+  void encode(ceph::bufferlist& bl) const {
+    wire::encode_envelope(bl, 1, 1, [&](ceph::bufferlist& b) {
+      wire::put_u8(b, status);
+      wire::put_u64(b, existing_commit_ts);
+    });
+  }
+  bool decode(ceph::bufferlist::const_iterator& it) {
+    return wire::decode_envelope(it, 1, [&](uint8_t, ceph::bufferlist::const_iterator& b) {
+      return wire::get_u8(b, status) && wire::get_u64(b, existing_commit_ts);
+    });
+  }
+};
+
+// ---- RPC 5: get (Snapshot Isolation point read) ----
+struct GetOp {
+  std::string key;
+  uint64_t read_ts = 0;
+
+  void encode(ceph::bufferlist& bl) const {
+    wire::encode_envelope(bl, 1, 1, [&](ceph::bufferlist& b) {
+      wire::put_str(b, key);
+      wire::put_u64(b, read_ts);
+    });
+  }
+  bool decode(ceph::bufferlist::const_iterator& it) {
+    return wire::decode_envelope(it, 1, [&](uint8_t, ceph::bufferlist::const_iterator& b) {
+      return wire::get_str(b, key) && wire::get_u64(b, read_ts);
+    });
+  }
+};
+
+struct GetReply {
+  uint8_t status = STATUS_NOT_FOUND;
+  uint64_t commit_ts = 0;
+  ceph::bufferlist value;
+  LockRecord blocking_lock;
+
+  void encode(ceph::bufferlist& bl) const {
+    wire::encode_envelope(bl, 1, 1, [&](ceph::bufferlist& b) {
+      wire::put_u8(b, status);
+      wire::put_u64(b, commit_ts);
+      wire::put_bl(b, value);
+      blocking_lock.encode(b);
+    });
+  }
+  bool decode(ceph::bufferlist::const_iterator& it) {
+    return wire::decode_envelope(it, 1, [&](uint8_t, ceph::bufferlist::const_iterator& b) {
+      return wire::get_u8(b, status) &&
+             wire::get_u64(b, commit_ts) &&
+             wire::get_bl(b, value) &&
+             blocking_lock.decode(b);
+    });
+  }
+};
+
+// ---- RPC 6: scan (Snapshot Isolation prefix scan) ----
+struct ScanOp {
+  std::string prefix;
+  uint64_t read_ts = 0;
+  uint32_t max_items = 1000;
+
+  void encode(ceph::bufferlist& bl) const {
+    wire::encode_envelope(bl, 1, 1, [&](ceph::bufferlist& b) {
+      wire::put_str(b, prefix);
+      wire::put_u64(b, read_ts);
+      wire::put_u32(b, max_items);
+    });
+  }
+  bool decode(ceph::bufferlist::const_iterator& it) {
+    return wire::decode_envelope(it, 1, [&](uint8_t, ceph::bufferlist::const_iterator& b) {
+      return wire::get_str(b, prefix) &&
+             wire::get_u64(b, read_ts) &&
+             wire::get_u32(b, max_items);
+    });
+  }
+};
+
+struct ScanReply {
+  uint8_t status = STATUS_OK;
+  std::map<std::string, ceph::bufferlist> items;
+  std::string locked_key;
+  LockRecord blocking_lock;
+  bool truncated = false;
+
+  void encode(ceph::bufferlist& bl) const {
+    wire::encode_envelope(bl, 1, 1, [&](ceph::bufferlist& b) {
+      wire::put_u8(b, status);
+      wire::put_u32(b, static_cast<uint32_t>(items.size()));
+      for (const auto& [k, v] : items) {
+        wire::put_str(b, k);
+        wire::put_bl(b, v);
+      }
+      wire::put_str(b, locked_key);
+      blocking_lock.encode(b);
+      wire::put_bool(b, truncated);
+    });
+  }
+  bool decode(ceph::bufferlist::const_iterator& it) {
+    return wire::decode_envelope(it, 1, [&](uint8_t, ceph::bufferlist::const_iterator& b) {
+      uint32_t n = 0;
+      if (!wire::get_u8(b, status) || !wire::get_u32(b, n) || n > kMaxScanItems) {
+        return false;
+      }
+      items.clear();
+      for (uint32_t i = 0; i < n; ++i) {
+        std::string k;
+        ceph::bufferlist v;
+        if (!wire::get_str(b, k) || !wire::get_bl(b, v)) return false;
+        items.emplace(std::move(k), std::move(v));
+      }
+      return wire::get_str(b, locked_key) &&
+             blocking_lock.decode(b) &&
+             wire::get_bool(b, truncated);
+    });
+  }
+};
+
+// ---- RPC 7: check_txn_status ----
+struct CheckTxnStatusOp {
+  std::string key;
+  uint64_t start_ts = 0;
+  uint64_t caller_start_ts = 0;
+  uint64_t current_ts = 0; // Fresh TSO timestamp for drift-free lock TTL expiry
+  bool force_rollback_if_expired = true;
+  bool rollback_if_not_exist = true;
+  bool fallback_2pc = false;
+
+  void encode(ceph::bufferlist& bl) const {
+    wire::encode_envelope(bl, 1, 1, [&](ceph::bufferlist& b) {
+      wire::put_str(b, key);
+      wire::put_u64(b, start_ts);
+      wire::put_u64(b, caller_start_ts);
+      wire::put_u64(b, current_ts);
+      wire::put_bool(b, force_rollback_if_expired);
+      wire::put_bool(b, rollback_if_not_exist);
+      wire::put_bool(b, fallback_2pc);
+    });
+  }
+  bool decode(ceph::bufferlist::const_iterator& it) {
+    return wire::decode_envelope(it, 1, [&](uint8_t, ceph::bufferlist::const_iterator& b) {
+      return wire::get_str(b, key) &&
+             wire::get_u64(b, start_ts) &&
+             wire::get_u64(b, caller_start_ts) &&
+             wire::get_u64(b, current_ts) &&
+             wire::get_bool(b, force_rollback_if_expired) &&
+             wire::get_bool(b, rollback_if_not_exist) &&
+             wire::get_bool(b, fallback_2pc);
+    });
+  }
+};
+
+struct CheckTxnStatusReply {
+  uint8_t status = STATUS_NOT_FOUND;
+  uint64_t commit_ts = 0;
+  uint64_t lock_ttl_ms = 0;
+  uint64_t min_commit_ts = 0;
+  bool has_lock = false;
+  LockRecord lock;
+
+  // When CheckTxnStatus mutates OMAP (rollback tombstone or 2PC min_commit_ts
+  // bump), has_lock is false so the reply is 32 bytes (<= 64-byte default
+  // osd_max_write_op_reply_len). When has_lock is true (unmutated Async Commit
+  // lock), the op transaction is empty so PrimaryLogPG does not cap outdata.
+  void encode(ceph::bufferlist& bl) const {
+    wire::encode_envelope(bl, 1, 1, [&](ceph::bufferlist& b) {
+      wire::put_u8(b, status);
+      wire::put_u64(b, commit_ts);
+      wire::put_u64(b, lock_ttl_ms);
+      wire::put_u64(b, min_commit_ts);
+      wire::put_bool(b, has_lock);
+      if (has_lock) {
+        lock.encode(b);
+      }
+    });
+  }
+  bool decode(ceph::bufferlist::const_iterator& it) {
+    return wire::decode_envelope(it, 1, [&](uint8_t, ceph::bufferlist::const_iterator& b) {
+      if (!wire::get_u8(b, status) ||
+          !wire::get_u64(b, commit_ts) ||
+          !wire::get_u64(b, lock_ttl_ms) ||
+          !wire::get_u64(b, min_commit_ts) ||
+          !wire::get_bool(b, has_lock)) {
+        return false;
+      }
+      if (has_lock) {
+        return lock.decode(b);
+      }
+      lock = LockRecord{};
+      return true;
+    });
+  }
+};
+
+// ---- RPC 8: check_secondary_locks ----
+struct CheckSecondaryLocksOp {
+  std::string key;
+  uint64_t start_ts = 0;
+
+  void encode(ceph::bufferlist& bl) const {
+    wire::encode_envelope(bl, 1, 1, [&](ceph::bufferlist& b) {
+      wire::put_str(b, key);
+      wire::put_u64(b, start_ts);
+    });
+  }
+  bool decode(ceph::bufferlist::const_iterator& it) {
+    return wire::decode_envelope(it, 1, [&](uint8_t, ceph::bufferlist::const_iterator& b) {
+      return wire::get_str(b, key) && wire::get_u64(b, start_ts);
+    });
+  }
+};
+
+struct CheckSecondaryLocksReply {
+  uint8_t status = STATUS_MISSING;
+  uint64_t commit_ts = 0;
+  uint64_t min_commit_ts = 0;
+
+  void encode(ceph::bufferlist& bl) const {
+    wire::encode_envelope(bl, 1, 1, [&](ceph::bufferlist& b) {
+      wire::put_u8(b, status);
+      wire::put_u64(b, commit_ts);
+      wire::put_u64(b, min_commit_ts);
+    });
+  }
+  bool decode(ceph::bufferlist::const_iterator& it) {
+    return wire::decode_envelope(it, 1, [&](uint8_t, ceph::bufferlist::const_iterator& b) {
+      return wire::get_u8(b, status) &&
+             wire::get_u64(b, commit_ts) &&
+             wire::get_u64(b, min_commit_ts);
+    });
+  }
+};
+
+// ---- RPC 9: resolve_lock ----
+struct ResolveLockOp {
+  std::string key;
+  uint64_t start_ts = 0;
+  uint64_t commit_ts = 0; // 0 => rollback, >0 => commit
+
+  void encode(ceph::bufferlist& bl) const {
+    wire::encode_envelope(bl, 1, 1, [&](ceph::bufferlist& b) {
+      wire::put_str(b, key);
+      wire::put_u64(b, start_ts);
+      wire::put_u64(b, commit_ts);
+    });
+  }
+  bool decode(ceph::bufferlist::const_iterator& it) {
+    return wire::decode_envelope(it, 1, [&](uint8_t, ceph::bufferlist::const_iterator& b) {
+      return wire::get_str(b, key) &&
+             wire::get_u64(b, start_ts) &&
+             wire::get_u64(b, commit_ts);
+    });
+  }
+};
+
+struct ResolveLockReply {
+  uint8_t status = STATUS_OK;
+  uint64_t existing_commit_ts = 0;
+
+  void encode(ceph::bufferlist& bl) const {
+    wire::encode_envelope(bl, 1, 1, [&](ceph::bufferlist& b) {
+      wire::put_u8(b, status);
+      wire::put_u64(b, existing_commit_ts);
+    });
+  }
+  bool decode(ceph::bufferlist::const_iterator& it) {
+    return wire::decode_envelope(it, 1, [&](uint8_t, ceph::bufferlist::const_iterator& b) {
+      return wire::get_u8(b, status) && wire::get_u64(b, existing_commit_ts);
+    });
+  }
+};
+
+// ---- RPC 10: gc ----
+struct GcOp {
+  std::string key;
+  uint64_t safe_point = 0;
+
+  void encode(ceph::bufferlist& bl) const {
+    wire::encode_envelope(bl, 1, 1, [&](ceph::bufferlist& b) {
+      wire::put_str(b, key);
+      wire::put_u64(b, safe_point);
+    });
+  }
+  bool decode(ceph::bufferlist::const_iterator& it) {
+    return wire::decode_envelope(it, 1, [&](uint8_t, ceph::bufferlist::const_iterator& b) {
+      return wire::get_str(b, key) && wire::get_u64(b, safe_point);
+    });
+  }
+};
+
+struct GcReply {
+  uint32_t removed_writes = 0;
+  uint32_t removed_data = 0;
+  bool has_more = false;
+
+  void encode(ceph::bufferlist& bl) const {
+    wire::encode_envelope(bl, 1, 1, [&](ceph::bufferlist& b) {
+      wire::put_u32(b, removed_writes);
+      wire::put_u32(b, removed_data);
+      wire::put_bool(b, has_more);
+    });
+  }
+  bool decode(ceph::bufferlist::const_iterator& it) {
+    return wire::decode_envelope(it, 1, [&](uint8_t, ceph::bufferlist::const_iterator& b) {
+      return wire::get_u32(b, removed_writes) &&
+             wire::get_u32(b, removed_data) &&
+             wire::get_bool(b, has_more);
+    });
+  }
+};
+
+struct ClassId {
+  static constexpr auto name = "percolator";
+};
+
+namespace method {
+constexpr auto sync_max_ts           = ClsMethod<RdWrTag, ClassId>("sync_max_ts");
+constexpr auto prewrite              = ClsMethod<RdWrTag, ClassId>("prewrite");
+constexpr auto commit                = ClsMethod<RdWrTag, ClassId>("commit");
+constexpr auto rollback              = ClsMethod<RdWrTag, ClassId>("rollback");
+constexpr auto get                   = ClsMethod<RdTag,   ClassId>("get");
+constexpr auto scan                  = ClsMethod<RdTag,   ClassId>("scan");
+constexpr auto check_txn_status      = ClsMethod<RdWrTag, ClassId>("check_txn_status");
+constexpr auto check_secondary_locks = ClsMethod<RdWrTag, ClassId>("check_secondary_locks");
+constexpr auto resolve_lock          = ClsMethod<RdWrTag, ClassId>("resolve_lock");
+constexpr auto gc                    = ClsMethod<RdWrTag, ClassId>("gc");
+} // namespace method
+
+} // namespace cls::percolator
+
+#endif // CEPH_CLS_PERCOLATOR_TYPES_H

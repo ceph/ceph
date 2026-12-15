@@ -457,7 +457,14 @@ public:
     return num_read + num_write;
   }
 
+  bool has_pending_write() const {
+    return !txn.empty();
+  }
+
   uint32_t get_pool_stripe_width() const;
+  void get_pg_interval(int64_t *pool,
+                       uint32_t *pg_seed,
+                       uint32_t *same_interval_since) const;
 
   // the properties of the cluster and of the store that the object
   // classes ask for

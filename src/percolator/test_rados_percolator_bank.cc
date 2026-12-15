@@ -1,0 +1,507 @@
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab
+
+/*
+ * Ceph - scalable distributed file system
+ *
+ * This is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License version 2.1, as published by the Free Software
+ * Foundation.  See file COPYING.
+ */
+
+// Multi-PG Bank Conservation & External Consistency Stress Workload over
+// librados-percolator (cls_percolator + librados-tso / ceph-tso).
+//
+//   - N account objects (default 256: bank.acct.0000 .. bank.acct.0255) spread
+//     across RADOS PGs so the vast majority of 2- and 3-account transfers cross PGs.
+//   - Each account object holds two keys ("checking" + "savings"), mixing
+//     single-object 1PC transfers with 2- and 3-account cross-PG Async Commit and
+//     2PC transfers under a single global conservation-of-money invariant.
+//   - Reader threads take full-bank Snapshot Isolation reads using alloc_read_ts()
+//     (begin_read_only()) and verify sum == initial_total and non-negativity.
+//   - Logs every invoked/acknowledged/failed/unknown op (with start_ts, commit_ts,
+//     wall_ns, and commit mode) to JSONL alongside seed.txt for deterministic replay,
+//     and checks Herlihy-Wing External Consistency across all recorded operations.
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <iostream>
+#include <mutex>
+#include <random>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "rados/librados.hpp"
+#include "rados/librados_percolator.hpp"
+
+using namespace rados::percolator;
+
+namespace {
+
+struct Config {
+  std::string conf;
+  std::string keyring;
+  std::string pool = "percolator_bank";
+  std::string tso_domain = "default";
+  std::string history_path = "bank_history.jsonl";
+  std::string seed_path = "seed.txt";
+  bool create_pool = true;
+  int num_accounts = 256;
+  int64_t initial_checking = 500;
+  int64_t initial_savings = 500;
+  int num_writers = 8;
+  int num_readers = 4;
+  int duration_sec = 30;
+  uint64_t seed = 0;
+  uint64_t txn_ttl_ms = 2000;
+  bool require_all_modes = true;
+};
+
+uint64_t now_mono_ns() {
+  using namespace std::chrono;
+  return static_cast<uint64_t>(
+      duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count());
+}
+
+std::string acct_oid(int idx) {
+  char buf[32];
+  std::snprintf(buf, sizeof(buf), "bank.acct.%04d", idx);
+  return std::string(buf);
+}
+
+bool parse_i64(const ceph::bufferlist& bl, int64_t& out) {
+  std::string s = bl.to_str();
+  if (s.empty()) return false;
+  char* endp = nullptr;
+  long long v = std::strtoll(s.c_str(), &endp, 10);
+  if (endp == s.c_str() || *endp != '\0') return false;
+  out = static_cast<int64_t>(v);
+  return true;
+}
+
+struct CompletedOp {
+  uint64_t op_id = 0;
+  bool is_write = false;
+  uint64_t invoke_ns = 0;
+  uint64_t end_ns = 0;
+  uint64_t start_ts = 0;
+  uint64_t commit_ts = 0;
+};
+
+Config parse_args(int argc, char** argv) {
+  Config c;
+  for (int i = 1; i < argc; ++i) {
+    std::string k = argv[i];
+    auto next = [&]() -> std::string {
+      if (i + 1 >= argc) {
+        std::cerr << "Missing value for " << k << "\n";
+        std::exit(2);
+      }
+      return argv[++i];
+    };
+    if (k == "-c" || k == "--conf") c.conf = next();
+    else if (k == "-k" || k == "--keyring") c.keyring = next();
+    else if (k == "--pool") c.pool = next();
+    else if (k == "--domain" || k == "--tso-domain") c.tso_domain = next();
+    else if (k == "--history") c.history_path = next();
+    else if (k == "--seed-file") c.seed_path = next();
+    else if (k == "--accounts") c.num_accounts = std::atoi(next().c_str());
+    else if (k == "--writers") c.num_writers = std::atoi(next().c_str());
+    else if (k == "--readers") c.num_readers = std::atoi(next().c_str());
+    else if (k == "--duration" || k == "--seconds") c.duration_sec = std::atoi(next().c_str());
+    else if (k == "--seed") c.seed = std::strtoull(next().c_str(), nullptr, 10);
+    else if (k == "--ttl-ms") c.txn_ttl_ms = std::strtoull(next().c_str(), nullptr, 10);
+    else if (k == "--no-create-pool") c.create_pool = false;
+    else if (k == "--no-require-all-modes") c.require_all_modes = false;
+  }
+  if (c.seed == 0) {
+    c.seed = now_mono_ns() ^ 0x9E3779B97F4A7C15ULL;
+  }
+  return c;
+}
+
+} // anonymous namespace
+
+int main(int argc, char** argv) {
+  Config cfg = parse_args(argc, argv);
+  if (cfg.num_accounts < 2) {
+    std::cerr << "--accounts must be >= 2\n";
+    return 2;
+  }
+
+  {
+    std::ofstream sf(cfg.seed_path);
+    sf << cfg.seed << "\n";
+  }
+
+  librados::Rados rados;
+  if (rados.init("admin") < 0 ||
+      rados.conf_read_file(cfg.conf.empty() ? nullptr : cfg.conf.c_str()) < 0) {
+    std::cerr << "Failed to init librados\n";
+    return 1;
+  }
+  if (!cfg.keyring.empty()) {
+    (void)rados.conf_set("keyring", cfg.keyring.c_str());
+  }
+  if (rados.connect() < 0) {
+    std::cerr << "Failed to connect to Ceph cluster\n";
+    return 1;
+  }
+
+  if (cfg.create_pool) {
+    int r = rados.pool_create(cfg.pool.c_str());
+    if (r < 0 && r != -EEXIST) {
+      std::cerr << "pool_create failed: " << r << "\n";
+      return 1;
+    }
+  }
+
+  ClientConfig pcfg;
+  pcfg.tso_domain = cfg.tso_domain;
+  pcfg.default_ttl_ms = cfg.txn_ttl_ms;
+  Client cli(&rados, pcfg);
+
+  const int64_t expected_total =
+      static_cast<int64_t>(cfg.num_accounts) * (cfg.initial_checking + cfg.initial_savings);
+
+  // Initialize all N account objects in parallel batches, then sync max_ts so 1PC & Async
+  // Commit activate immediately.
+  for (int i = 0; i < cfg.num_accounts; ++i) {
+    const std::string oid = acct_oid(i);
+    int r = cli.run([&](Txn& txn) -> int {
+      int rc = txn.put_str(cfg.pool, oid, "checking", std::to_string(cfg.initial_checking));
+      if (rc < 0) return rc;
+      return txn.put_str(cfg.pool, oid, "savings", std::to_string(cfg.initial_savings));
+    }, 10);
+    if (r < 0) {
+      std::cerr << "Failed to initialize " << oid << ": " << r << "\n";
+      return 1;
+    }
+    (void)cli.sync_object_max_ts(cfg.pool, oid);
+  }
+
+  std::ofstream hist(cfg.history_path);
+  std::mutex log_mu;
+  std::vector<CompletedOp> completed_ops;
+
+  auto log_event = [&](uint64_t op_id, int client_id, const char* kind, const char* state,
+                       uint64_t wall_ns, uint64_t start_ts, uint64_t commit_ts,
+                       const char* mode, int rc, int64_t sum = -1) {
+    std::lock_guard<std::mutex> lk(log_mu);
+    hist << "{\"op_id\":" << op_id
+         << ",\"client\":" << client_id
+         << ",\"kind\":\"" << kind << "\""
+         << ",\"state\":\"" << state << "\""
+         << ",\"wall_ns\":" << wall_ns
+         << ",\"start_ts\":" << start_ts
+         << ",\"commit_ts\":" << commit_ts
+         << ",\"mode\":\"" << mode << "\""
+         << ",\"rc\":" << rc;
+    if (sum >= 0) hist << ",\"sum\":" << sum;
+    hist << "}\n";
+  };
+
+  std::atomic<uint64_t> next_op_id{1};
+  std::atomic<bool> stop{false};
+  std::atomic<uint64_t> ok_1pc{0}, ok_async{0}, ok_2pc{0};
+  std::atomic<uint64_t> write_aborted{0}, write_unknown{0};
+  std::atomic<uint64_t> read_ok{0}, read_err{0};
+  std::atomic<uint64_t> conservation_violations{0}, neg_balance_violations{0};
+
+  // Launch writer threads mixing 1PC (intra-account), 2-account Async/2PC, and 3-account Async/2PC
+  std::vector<std::thread> writers;
+  for (int w = 0; w < cfg.num_writers; ++w) {
+    writers.emplace_back([&, w]() {
+      std::mt19937_64 rng(cfg.seed ^ (static_cast<uint64_t>(w + 1) * 0xBF58476D1CE4E5B9ULL));
+      while (!stop.load(std::memory_order_acquire)) {
+        const uint64_t op_id = next_op_id.fetch_add(1, std::memory_order_relaxed);
+        const int pick = static_cast<int>(rng() % 10);
+        // 20% 1PC (intra-account checking<->savings), 50% Async Commit (2-3 accts), 30% forced 2PC (2-3 accts)
+        const bool is_1pc_shape = (pick < 2);
+        const bool want_async = (pick >= 2 && pick < 7);
+        const bool three_acct = (!is_1pc_shape && (rng() % 3 == 0) && cfg.num_accounts >= 3);
+
+        TxnOptions opts;
+        opts.use_async_commit = want_async;
+        opts.allow_one_pc = is_1pc_shape;
+        opts.ttl_ms = cfg.txn_ttl_ms;
+
+        const uint64_t inv_ns = now_mono_ns();
+        log_event(op_id, w, "write", "invoked", inv_ns, 0, 0,
+                  is_1pc_shape ? "1pc" : (want_async ? "async" : "2pc"), 0);
+
+        std::unique_ptr<Txn> txn;
+        int r = cli.begin(txn, opts);
+        if (r < 0) {
+          write_aborted.fetch_add(1, std::memory_order_relaxed);
+          log_event(op_id, w, "write", "failed", now_mono_ns(), 0, 0, "begin_err", r);
+          continue;
+        }
+
+        if (is_1pc_shape) {
+          int a = static_cast<int>(rng() % cfg.num_accounts);
+          std::string oid = acct_oid(a);
+          ceph::bufferlist bc, bs;
+          bool fc = false, fs = false;
+          r = txn->get(cfg.pool, oid, "checking", bc, fc);
+          if (r == 0) r = txn->get(cfg.pool, oid, "savings", bs, fs);
+          int64_t cval = 0, sval = 0;
+          if (r == 0 && fc && fs && parse_i64(bc, cval) && parse_i64(bs, sval)) {
+            int64_t amt = static_cast<int64_t>(1 + (rng() % 25));
+            if (cval >= amt) {
+              r = txn->put_str(cfg.pool, oid, "checking", std::to_string(cval - amt));
+              if (r == 0) r = txn->put_str(cfg.pool, oid, "savings", std::to_string(sval + amt));
+            } else if (sval >= amt) {
+              r = txn->put_str(cfg.pool, oid, "checking", std::to_string(cval + amt));
+              if (r == 0) r = txn->put_str(cfg.pool, oid, "savings", std::to_string(sval - amt));
+            }
+          } else if (r == 0) {
+            r = -EIO;
+          }
+        } else {
+          int a = static_cast<int>(rng() % cfg.num_accounts);
+          int b = static_cast<int>(rng() % cfg.num_accounts);
+          while (b == a) b = static_cast<int>(rng() % cfg.num_accounts);
+          int c = -1;
+          if (three_acct) {
+            c = static_cast<int>(rng() % cfg.num_accounts);
+            while (c == a || c == b) c = static_cast<int>(rng() % cfg.num_accounts);
+          }
+          ceph::bufferlist ba, bb, bc;
+          bool fa = false, fb = false, fc = false;
+          int64_t va = 0, vb = 0, vc = 0;
+          r = txn->get(cfg.pool, acct_oid(a), "checking", ba, fa);
+          if (r == 0) r = txn->get(cfg.pool, acct_oid(b), "checking", bb, fb);
+          if (r == 0 && c >= 0) r = txn->get(cfg.pool, acct_oid(c), "checking", bc, fc);
+          if (r == 0 && fa && fb && parse_i64(ba, va) && parse_i64(bb, vb) &&
+              (c < 0 || (fc && parse_i64(bc, vc)))) {
+            int64_t amt1 = static_cast<int64_t>(1 + (rng() % 20));
+            int64_t amt2 = (c >= 0) ? static_cast<int64_t>(1 + (rng() % 20)) : 0;
+            if (va >= amt1 + amt2) {
+              r = txn->put_str(cfg.pool, acct_oid(a), "checking", std::to_string(va - amt1 - amt2));
+              if (r == 0) r = txn->put_str(cfg.pool, acct_oid(b), "checking", std::to_string(vb + amt1));
+              if (r == 0 && c >= 0) {
+                r = txn->put_str(cfg.pool, acct_oid(c), "checking", std::to_string(vc + amt2));
+              }
+            }
+          } else if (r == 0) {
+            r = -EIO;
+          }
+        }
+
+        if (r == 0) {
+          r = txn->commit();
+        } else {
+          txn->abort();
+        }
+        const uint64_t end_ns = now_mono_ns();
+        const TxnStats& st = txn->stats();
+
+        if (r == 0 && st.outcome == TxnOutcome::COMMITTED) {
+          const char* mode_s = st.used_one_pc ? "1pc" : (st.used_async_commit ? "async" : "2pc");
+          if (st.used_one_pc) ok_1pc.fetch_add(1, std::memory_order_relaxed);
+          else if (st.used_async_commit) ok_async.fetch_add(1, std::memory_order_relaxed);
+          else if (st.commit_ts > 0) ok_2pc.fetch_add(1, std::memory_order_relaxed);
+
+          log_event(op_id, w, "write", "acknowledged", end_ns, st.start_ts, st.commit_ts, mode_s, 0);
+          if (st.commit_ts > 0) {
+            std::lock_guard<std::mutex> lk(log_mu);
+            completed_ops.push_back(CompletedOp{op_id, true, inv_ns, end_ns, st.start_ts, st.commit_ts});
+          }
+        } else if (st.outcome == TxnOutcome::UNKNOWN) {
+          write_unknown.fetch_add(1, std::memory_order_relaxed);
+          log_event(op_id, w, "write", "unknown", end_ns, st.start_ts, st.commit_ts, "unknown", r);
+        } else {
+          write_aborted.fetch_add(1, std::memory_order_relaxed);
+          log_event(op_id, w, "write", "failed", end_ns, st.start_ts, st.commit_ts, "aborted", r);
+        }
+      }
+    });
+  }
+
+  // Launch Snapshot Isolation full-bank sum readers using begin_read_only() (alloc_read_ts!)
+  std::vector<std::thread> readers;
+  for (int ri = 0; ri < cfg.num_readers; ++ri) {
+    readers.emplace_back([&, ri]() {
+      const int cid = 1000 + ri;
+      while (!stop.load(std::memory_order_acquire)) {
+        const uint64_t op_id = next_op_id.fetch_add(1, std::memory_order_relaxed);
+        const uint64_t inv_ns = now_mono_ns();
+        log_event(op_id, cid, "read", "invoked", inv_ns, 0, 0, "snapshot_read_ts", 0);
+
+        std::unique_ptr<Txn> rtxn;
+        int r = cli.begin_read_only(rtxn);
+        if (r < 0) {
+          read_err.fetch_add(1, std::memory_order_relaxed);
+          log_event(op_id, cid, "read", "failed", now_mono_ns(), 0, 0, "begin_err", r);
+          continue;
+        }
+        int64_t sum = 0;
+        bool bad = false;
+        for (int a = 0; a < cfg.num_accounts; ++a) {
+          ceph::bufferlist bc, bs;
+          bool fc = false, fs = false;
+          r = rtxn->get(cfg.pool, acct_oid(a), "checking", bc, fc);
+          if (r < 0) { bad = true; break; }
+          r = rtxn->get(cfg.pool, acct_oid(a), "savings", bs, fs);
+          if (r < 0) { bad = true; break; }
+          int64_t vc = 0, vs = 0;
+          if (!fc || !fs || !parse_i64(bc, vc) || !parse_i64(bs, vs)) {
+            bad = true;
+            r = -EIO;
+            break;
+          }
+          if (vc < 0 || vs < 0) {
+            neg_balance_violations.fetch_add(1, std::memory_order_relaxed);
+          }
+          sum += vc + vs;
+        }
+        const uint64_t end_ns = now_mono_ns();
+        if (bad) {
+          read_err.fetch_add(1, std::memory_order_relaxed);
+          log_event(op_id, cid, "read", "failed", end_ns, rtxn->start_ts(), 0, "snapshot_read_ts", r);
+          continue;
+        }
+        read_ok.fetch_add(1, std::memory_order_relaxed);
+        log_event(op_id, cid, "read", "acknowledged", end_ns, rtxn->start_ts(), 0,
+                  "snapshot_read_ts", 0, sum);
+        if (sum != expected_total) {
+          conservation_violations.fetch_add(1, std::memory_order_relaxed);
+          std::cerr << "CONSERVATION VIOLATION at read_ts=" << rtxn->start_ts()
+                    << " sum=" << sum << " expected=" << expected_total << "\n";
+        }
+        {
+          std::lock_guard<std::mutex> lk(log_mu);
+          completed_ops.push_back(CompletedOp{op_id, false, inv_ns, end_ns, rtxn->start_ts(), 0});
+        }
+      }
+    });
+  }
+
+  std::this_thread::sleep_for(std::chrono::seconds(cfg.duration_sec));
+  stop.store(true, std::memory_order_release);
+  for (auto& t : writers) t.join();
+  for (auto& t : readers) t.join();
+
+  // Final quiescent full-bank verification
+  int64_t final_sum = 0;
+  {
+    std::unique_ptr<Txn> ftxn;
+    if (cli.begin_read_only(ftxn) == 0) {
+      for (int a = 0; a < cfg.num_accounts; ++a) {
+        ceph::bufferlist bc, bs;
+        bool fc = false, fs = false;
+        int64_t vc = 0, vs = 0;
+        if (ftxn->get(cfg.pool, acct_oid(a), "checking", bc, fc) == 0 &&
+            ftxn->get(cfg.pool, acct_oid(a), "savings", bs, fs) == 0 &&
+            fc && fs && parse_i64(bc, vc) && parse_i64(bs, vs)) {
+          final_sum += vc + vs;
+        }
+      }
+    }
+  }
+  if (final_sum != expected_total) {
+    conservation_violations.fetch_add(1, std::memory_order_relaxed);
+  }
+
+  // Offline Herlihy-Wing External Consistency check over all completed writes & reads:
+  //   1. Write -> Op:   W.end_ns < B.invoke_ns => B.start_ts >= W.commit_ts
+  //   2. Read  -> Write: R.end_ns < W.invoke_ns => W.commit_ts > R.start_ts
+  //   3. Read  -> Read:  R1.end_ns < R2.invoke_ns => R2.start_ts >= R1.start_ts
+  uint64_t ext_consistency_violations = 0;
+  {
+    std::vector<CompletedOp> writes_only;
+    std::vector<CompletedOp> reads_only;
+    for (const auto& op : completed_ops) {
+      if (op.is_write && op.commit_ts > 0) writes_only.push_back(op);
+      else if (!op.is_write && op.start_ts > 0) reads_only.push_back(op);
+    }
+    std::sort(writes_only.begin(), writes_only.end(),
+              [](const CompletedOp& a, const CompletedOp& b) { return a.end_ns < b.end_ns; });
+    std::vector<uint64_t> prefix_max_cts(writes_only.size(), 0);
+    for (size_t i = 0; i < writes_only.size(); ++i) {
+      prefix_max_cts[i] = (i == 0)
+                              ? writes_only[i].commit_ts
+                              : std::max(prefix_max_cts[i - 1], writes_only[i].commit_ts);
+    }
+
+    std::sort(reads_only.begin(), reads_only.end(),
+              [](const CompletedOp& a, const CompletedOp& b) { return a.end_ns < b.end_ns; });
+    std::vector<uint64_t> prefix_max_rts(reads_only.size(), 0);
+    for (size_t i = 0; i < reads_only.size(); ++i) {
+      prefix_max_rts[i] = (i == 0)
+                              ? reads_only[i].start_ts
+                              : std::max(prefix_max_rts[i - 1], reads_only[i].start_ts);
+    }
+
+    for (const auto& op : completed_ops) {
+      // Edge 1: Write -> Op
+      //   Write -> Write: W.end_ns < W2.invoke_ns => W2.start_ts > W.commit_ts
+      //   Write -> Read:  W.end_ns < R.invoke_ns  => R.start_ts  >= W.commit_ts
+      auto wit = std::lower_bound(
+          writes_only.begin(), writes_only.end(), op.invoke_ns,
+          [](const CompletedOp& w, uint64_t inv) { return w.end_ns < inv; });
+      if (wit != writes_only.begin()) {
+        size_t idx = static_cast<size_t>((wit - writes_only.begin()) - 1);
+        const bool bad = op.is_write ? (op.start_ts <= prefix_max_cts[idx])
+                                     : (op.start_ts < prefix_max_cts[idx]);
+        if (bad) {
+          ext_consistency_violations++;
+        }
+      }
+      // Edges 2 & 3: Read -> Write (W.commit_ts > R.start_ts) & Read -> Read (R2.start_ts >= R1.start_ts)
+      auto rit = std::lower_bound(
+          reads_only.begin(), reads_only.end(), op.invoke_ns,
+          [](const CompletedOp& r, uint64_t inv) { return r.end_ns < inv; });
+      if (rit != reads_only.begin()) {
+        size_t idx = static_cast<size_t>((rit - reads_only.begin()) - 1);
+        uint64_t max_prior_read_ts = prefix_max_rts[idx];
+        if (op.is_write) {
+          if (op.commit_ts <= max_prior_read_ts) {
+            ext_consistency_violations++;
+          }
+        } else {
+          if (op.start_ts < max_prior_read_ts) {
+            ext_consistency_violations++;
+          }
+        }
+      }
+    }
+  }
+
+  const bool modes_ok = !cfg.require_all_modes ||
+                        (ok_1pc.load() > 0 && ok_async.load() > 0 && ok_2pc.load() > 0);
+  const bool pass = (conservation_violations.load() == 0 &&
+                     neg_balance_violations.load() == 0 &&
+                     ext_consistency_violations == 0 &&
+                     read_ok.load() > 0 &&
+                     modes_ok);
+
+  std::cout << "{\"mode\":\"bank\",\"status\":\"" << (pass ? "PASS" : "FAIL") << "\""
+            << ",\"pool\":\"" << cfg.pool << "\""
+            << ",\"accounts\":" << cfg.num_accounts
+            << ",\"expected_total\":" << expected_total
+            << ",\"final_sum\":" << final_sum
+            << ",\"ok_1pc\":" << ok_1pc.load()
+            << ",\"ok_async\":" << ok_async.load()
+            << ",\"ok_2pc\":" << ok_2pc.load()
+            << ",\"write_aborted\":" << write_aborted.load()
+            << ",\"write_unknown\":" << write_unknown.load()
+            << ",\"read_ok\":" << read_ok.load()
+            << ",\"read_err\":" << read_err.load()
+            << ",\"conservation_violations\":" << conservation_violations.load()
+            << ",\"neg_balance_violations\":" << neg_balance_violations.load()
+            << ",\"ext_consistency_violations\":" << ext_consistency_violations
+            << ",\"seed\":" << cfg.seed
+            << "}\n";
+
+  return pass ? 0 : 1;
+}

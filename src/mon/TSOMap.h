@@ -1,0 +1,227 @@
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab
+
+/*
+ * Ceph - scalable distributed file system
+ *
+ * This is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License version 2.1, as published by the Free Software
+ * Foundation.  See file COPYING.
+ */
+
+#ifndef MON_TSOMAP_H_
+#define MON_TSOMAP_H_
+
+#include <algorithm>
+#include <cstdint>
+#include <map>
+#include <string>
+
+#include "common/Formatter.h"
+#include "include/buffer.h"
+#include "include/encoding.h"
+#include "include/types.h"
+
+struct TSOMember {
+  std::string member_id;
+  uint64_t instance_id = 0;
+  std::string addr;
+  bool eligible = true;
+  uint64_t last_seen_ms = 0;
+  std::string owner_entity;
+
+  void encode(ceph::buffer::list& bl) const {
+    ENCODE_START(1, 1, bl);
+    encode(member_id, bl);
+    encode(instance_id, bl);
+    encode(addr, bl);
+    encode(eligible, bl);
+    encode(last_seen_ms, bl);
+    encode(owner_entity, bl);
+    ENCODE_FINISH(bl);
+  }
+
+  void decode(ceph::buffer::list::const_iterator& p) {
+    DECODE_START(1, p);
+    decode(member_id, p);
+    decode(instance_id, p);
+    decode(addr, p);
+    decode(eligible, p);
+    decode(last_seen_ms, p);
+    decode(owner_entity, p);
+    DECODE_FINISH(p);
+  }
+
+  void dump(ceph::Formatter* f) const {
+    f->dump_string("member_id", member_id);
+    f->dump_unsigned("instance_id", instance_id);
+    f->dump_string("addr", addr);
+    f->dump_bool("eligible", eligible);
+    f->dump_unsigned("last_seen_ms", last_seen_ms);
+    if (!owner_entity.empty()) {
+      f->dump_string("owner_entity", owner_entity);
+    }
+  }
+};
+WRITE_CLASS_ENCODER(TSOMember)
+
+struct TSODomainState {
+  uint64_t epoch = 0;
+  std::string active_id;
+  uint64_t active_instance_id = 0;
+  std::string active_addr;
+
+  // Strictly disjoint hybrid TSO window [base_ts, upper_ts): (physical_ms << 18 | logical)
+  uint64_t base_ts = 0;
+  uint64_t upper_ts = 0;
+  uint64_t saved_upper_ts = 0;
+
+  // Strictly disjoint monotonic sequence window [seq_base, seq_upper) (e.g. Corfu/zlog)
+  uint64_t seq_base = 0;
+  uint64_t seq_upper = 0;
+  uint64_t saved_seq_upper = 1;
+
+  // Default (25000 ms -> 20000 ms local safe_ttl) exceeds measured 3-MON leader
+  // crash election + MonClient reconnect (~15 s) so a live MON leader kill causes
+  // zero data-plane TSO stall, while remaining below the 30000 ms client default
+  // failover_timeout_ms so hard daemon crashes recover without -ETIMEDOUT.
+  uint64_t lease_ttl_ms = 25000;
+  // Lease TTL granted to the currently active epoch; effective expiry fence never shrinks
+  // below this value while active_id remains leader for this epoch.
+  uint64_t active_lease_ttl_ms = 0;
+  uint64_t window_ms = 30000;
+  // Matches the 7.86B hybrid TSO span of window_ms=30000 so high-rate alloc_seq
+  // stays at ~1 MON commit per 20-30 s (tunable down to 1000 via `ceph tso config`).
+  uint64_t seq_window = 10000000000ULL;
+  uint64_t failover_count = 0;
+  uint64_t mon_grants = 0;
+  // Non-zero when lease-safe two-phase drain is requested for the current epoch.
+  // MON withholds lease renewals and promotes a standby only upon leader yield or lease expiry.
+  uint64_t draining_epoch = 0;
+
+  std::map<std::string, TSOMember> members;
+
+  uint64_t effective_active_lease_ttl_ms() const {
+    return std::max(lease_ttl_ms, active_lease_ttl_ms);
+  }
+
+  void encode(ceph::buffer::list& bl) const {
+    ENCODE_START(1, 1, bl);
+    encode(epoch, bl);
+    encode(active_id, bl);
+    encode(active_instance_id, bl);
+    encode(active_addr, bl);
+    encode(base_ts, bl);
+    encode(upper_ts, bl);
+    encode(saved_upper_ts, bl);
+    encode(seq_base, bl);
+    encode(seq_upper, bl);
+    encode(saved_seq_upper, bl);
+    encode(lease_ttl_ms, bl);
+    encode(active_lease_ttl_ms, bl);
+    encode(window_ms, bl);
+    encode(seq_window, bl);
+    encode(failover_count, bl);
+    encode(mon_grants, bl);
+    encode(draining_epoch, bl);
+    encode(members, bl);
+    ENCODE_FINISH(bl);
+  }
+
+  void decode(ceph::buffer::list::const_iterator& p) {
+    DECODE_START(1, p);
+    decode(epoch, p);
+    decode(active_id, p);
+    decode(active_instance_id, p);
+    decode(active_addr, p);
+    decode(base_ts, p);
+    decode(upper_ts, p);
+    decode(saved_upper_ts, p);
+    decode(seq_base, p);
+    decode(seq_upper, p);
+    decode(saved_seq_upper, p);
+    decode(lease_ttl_ms, p);
+    decode(active_lease_ttl_ms, p);
+    decode(window_ms, p);
+    decode(seq_window, p);
+    decode(failover_count, p);
+    decode(mon_grants, p);
+    decode(draining_epoch, p);
+    decode(members, p);
+    DECODE_FINISH(p);
+  }
+
+  void dump(ceph::Formatter* f, const std::string& domain_name) const {
+    f->dump_string("domain", domain_name);
+    f->dump_unsigned("epoch", epoch);
+    f->dump_string("active_id", active_id);
+    f->dump_unsigned("active_instance_id", active_instance_id);
+    f->dump_string("active_addr", active_addr);
+    f->dump_unsigned("base_ts", base_ts);
+    f->dump_unsigned("upper_ts", upper_ts);
+    f->dump_unsigned("saved_upper_ts", saved_upper_ts);
+    f->dump_unsigned("seq_base", seq_base);
+    f->dump_unsigned("seq_upper", seq_upper);
+    f->dump_unsigned("saved_seq_upper", saved_seq_upper);
+    f->dump_unsigned("lease_ttl_ms", lease_ttl_ms);
+    f->dump_unsigned("active_lease_ttl_ms", active_lease_ttl_ms);
+    f->dump_unsigned("window_ms", window_ms);
+    f->dump_unsigned("seq_window", seq_window);
+    f->dump_unsigned("failover_count", failover_count);
+    f->dump_unsigned("mon_grants", mon_grants);
+    f->dump_unsigned("draining_epoch", draining_epoch);
+    f->dump_bool("draining", draining_epoch > 0 && draining_epoch == epoch);
+    f->open_array_section("standbys");
+    for (const auto& [id, m] : members) {
+      if (id == active_id) {
+        continue;
+      }
+      f->open_object_section("standby");
+      m.dump(f);
+      f->close_section();
+    }
+    f->close_section();
+    f->open_array_section("members");
+    for (const auto& [id, m] : members) {
+      f->open_object_section("member");
+      m.dump(f);
+      f->close_section();
+    }
+    f->close_section();
+  }
+};
+WRITE_CLASS_ENCODER(TSODomainState)
+
+struct TSOMap {
+  epoch_t map_epoch = 0;
+  std::map<std::string, TSODomainState> domains;
+
+  void encode(ceph::buffer::list& bl) const {
+    ENCODE_START(1, 1, bl);
+    encode(map_epoch, bl);
+    encode(domains, bl);
+    ENCODE_FINISH(bl);
+  }
+
+  void decode(ceph::buffer::list::const_iterator& p) {
+    DECODE_START(1, p);
+    decode(map_epoch, p);
+    decode(domains, p);
+    DECODE_FINISH(p);
+  }
+
+  void dump(ceph::Formatter* f) const {
+    f->dump_unsigned("map_epoch", map_epoch);
+    f->open_object_section("domains");
+    for (const auto& [domain_name, d] : domains) {
+      f->open_object_section(domain_name.c_str());
+      d.dump(f, domain_name);
+      f->close_section();
+    }
+    f->close_section();
+  }
+};
+WRITE_CLASS_ENCODER(TSOMap)
+
+#endif /* MON_TSOMAP_H_ */

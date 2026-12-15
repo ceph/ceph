@@ -400,3 +400,13 @@ set_target_properties(cls_sem_set PROPERTIES
   INSTALL_RPATH ""
   CXX_VISIBILITY_PRESET hidden)
 install(TARGETS cls_sem_set DESTINATION ${cls_dir})
+
+# cls_percolator
+set(cls_percolator_srcs percolator/cls_percolator.cc)
+add_library(cls_percolator SHARED ${cls_percolator_srcs})
+set_target_properties(cls_percolator PROPERTIES
+  VERSION "1.0.0"
+  SOVERSION "1"
+  INSTALL_RPATH ""
+  CXX_VISIBILITY_PRESET hidden)
+install(TARGETS cls_percolator DESTINATION ${cls_dir})

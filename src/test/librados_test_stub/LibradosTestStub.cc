@@ -1579,3 +1579,18 @@ uint64_t cls_get_osd_min_alloc_size(cls_method_context_t hctx) {
 uint64_t cls_get_pool_stripe_width(cls_method_context_t hctx) {
   return 0;
 }
+
+void cls_get_pg_interval(cls_method_context_t hctx,
+                         int64_t *pool,
+                         uint32_t *pg_seed,
+                         uint32_t *same_interval_since) {
+  if (pool) {
+    *pool = 0;
+  }
+  if (pg_seed) {
+    *pg_seed = 0;
+  }
+  if (same_interval_since) {
+    *same_interval_since = 1;
+  }
+}

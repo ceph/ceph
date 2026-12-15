@@ -102,6 +102,8 @@ RADOS and Object Store
    crush-msr
    blkin
    libs
+   tso
+   percolator
    osd-class-path
 
 OSD

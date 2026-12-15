@@ -1,0 +1,292 @@
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab
+
+/*
+ * Ceph - scalable distributed file system
+ *
+ * This is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License version 2.1, as published by the Free Software
+ * Foundation.  See file COPYING.
+ */
+
+#ifndef CEPH_LIBRADOS_PERCOLATOR_HPP
+#define CEPH_LIBRADOS_PERCOLATOR_HPP
+
+#include <chrono>
+#include <cstdint>
+#include <errno.h>
+#include <functional>
+#include <map>
+#include <memory>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "rados/librados.hpp"
+#include "rados/librados_tso.hpp"
+
+#ifndef CEPH_RADOS_PERCOLATOR_API
+#if defined(__GNUC__) && __GNUC__ >= 4
+#define CEPH_RADOS_PERCOLATOR_API __attribute__((visibility("default")))
+#else
+#define CEPH_RADOS_PERCOLATOR_API
+#endif
+#endif
+
+namespace rados::percolator {
+
+enum class AssertMode : uint8_t {
+  NONE = 0,
+  NOT_EXISTS = 1,
+  EXISTS = 2,
+};
+
+enum class TxnOutcome : uint8_t {
+  COMMITTED = 0,
+  ABORTED = 1,
+  UNKNOWN = 2,
+};
+
+struct ClientConfig {
+  // TSO domain managed by ceph-mon TSOMonitor / ceph-tso (used when no external
+  // rados::tso::Client* is supplied).
+  std::string tso_domain = "default";
+  rados::tso::Transport tso_transport = rados::tso::Transport::UDP;
+  uint64_t tso_failover_timeout_ms = 30000;
+  uint64_t tso_rpc_timeout_ms = 100;
+
+  // Percolator coordinator parameters.
+  uint64_t default_ttl_ms = 3000;
+  uint32_t max_lock_resolve_attempts = 400;
+  // Number of contiguous TSO ticks reserved via alloc_ts_batch() to bound
+  // Async Commit / 1PC max_commit_ts while absorbing concurrent readers.
+  uint32_t max_commit_ts_batch = 16;
+  bool enable_async_commit = true;
+  bool enable_one_pc = true;
+  bool auto_sync_after_fallback = true;
+};
+
+struct TxnOptions {
+  bool use_async_commit = true;
+  bool allow_one_pc = true;
+  bool read_only = false;
+  uint64_t ttl_ms = 0;            // 0 => ClientConfig::default_ttl_ms
+  uint64_t explicit_start_ts = 0; // 0 => allocate from librados-tso
+};
+
+struct TxnStats {
+  uint64_t start_ts = 0;
+  uint64_t commit_ts = 0;
+  bool used_one_pc = false;
+  bool used_async_commit = false;
+  bool fell_back_2pc = false;
+  bool read_only = false;
+  uint32_t locks_resolved = 0;
+  uint32_t retries = 0;
+  TxnOutcome outcome = TxnOutcome::ABORTED;
+};
+
+struct GcStats {
+  uint32_t removed_writes = 0;
+  uint32_t removed_data = 0;
+  bool has_more = false;
+};
+
+class Client;
+
+/*
+ * Multi-object RADOS ACID transaction using Snapshot Isolation (with optional
+ * lock_key() for Serializable / anti-write-skew guarantees).
+ *
+ * - Read-write transactions obtain `start_ts` via `rados::tso::Client::alloc_ts()`
+ *   and commit via 1PC (single object), TiKV Async Commit (multi-object with
+ *   peering-interval-guarded max_ts and TSO max_commit_ts bound), or classic 2PC.
+ * - Read-only transactions obtain `read_ts` via `rados::tso::Client::alloc_read_ts()`
+ *   (sharing a single TSO logical tick across concurrent snapshot readers).
+ * - Multi-object secondary prewrites and secondary commits fan out in parallel
+ *   using asynchronous librados::AioCompletion operations.
+ */
+class CEPH_RADOS_PERCOLATOR_API Txn {
+ public:
+  ~Txn();
+
+  Txn(const Txn&) = delete;
+  Txn& operator=(const Txn&) = delete;
+  Txn(Txn&&) noexcept;
+  Txn& operator=(Txn&&) noexcept;
+
+  uint64_t start_ts() const;
+  bool is_read_only() const;
+  const TxnStats& stats() const;
+
+  int get(const std::string& pool,
+          const std::string& oid,
+          const std::string& key,
+          ceph::bufferlist& out_val,
+          bool& out_found,
+          uint64_t* out_commit_ts = nullptr);
+
+  int scan(const std::string& pool,
+           const std::string& oid,
+           const std::string& prefix,
+           std::map<std::string, ceph::bufferlist>& out_items,
+           uint32_t max_items = 1000);
+
+  int put(const std::string& pool,
+          const std::string& oid,
+          const std::string& key,
+          ceph::bufferlist val,
+          AssertMode assert_mode = AssertMode::NONE);
+
+  int put_str(const std::string& pool,
+              const std::string& oid,
+              const std::string& key,
+              const std::string& val,
+              AssertMode assert_mode = AssertMode::NONE);
+
+  int del(const std::string& pool,
+          const std::string& oid,
+          const std::string& key,
+          AssertMode assert_mode = AssertMode::NONE);
+
+  // Acquire a write lock without writing a value (prevents write skew on read keys).
+  int lock_key(const std::string& pool,
+               const std::string& oid,
+               const std::string& key);
+
+  // Commit buffered mutations (1PC, Async Commit, or 2PC).
+  // Returns 0 on commit, -ECANCELED on SI conflict/rollback, -EEXIST / -ENOENT on
+  // assertion failure, or a negative errno on transport/TSO error (inspect
+  // stats().outcome for COMMITTED vs ABORTED vs UNKNOWN).
+  int commit();
+
+  // Discard local buffered mutations and mark transaction aborted.
+  void abort();
+
+ private:
+  friend class Client;
+  struct Impl;
+  explicit Txn(std::unique_ptr<Impl> impl);
+  std::unique_ptr<Impl> impl_;
+};
+
+/*
+ * Thread-safe Percolator Transaction Client over RADOS (`cls_percolator`) +
+ * `librados-tso`.
+ *
+ * Links strictly against public `librados.so.2` and `librados-tso.so.1`.
+ * Share a single Client instance across threads in a process; IoCtx handles
+ * and the underlying TSO client are safely shared across concurrent Txns.
+ */
+class CEPH_RADOS_PERCOLATOR_API Client {
+ public:
+  explicit Client(librados::Rados* rados, ClientConfig cfg = {});
+  Client(librados::Rados* rados, rados::tso::Client* external_tso, ClientConfig cfg = {});
+  ~Client();
+
+  Client(const Client&) = delete;
+  Client& operator=(const Client&) = delete;
+
+  int begin(std::unique_ptr<Txn>& out_txn, TxnOptions opts = {});
+  int begin_read_only(std::unique_ptr<Txn>& out_txn, uint64_t explicit_read_ts = 0);
+
+  // One-shot linearizable Snapshot Isolation point read using shared alloc_read_ts().
+  int snapshot_get(const std::string& pool,
+                   const std::string& oid,
+                   const std::string& key,
+                   ceph::bufferlist& out_val,
+                   bool& out_found,
+                   uint64_t* out_read_ts = nullptr,
+                   uint64_t* out_commit_ts = nullptr);
+
+  // One-shot linearizable Snapshot Isolation prefix scan using shared alloc_read_ts().
+  int snapshot_scan(const std::string& pool,
+                    const std::string& oid,
+                    const std::string& prefix,
+                    std::map<std::string, ceph::bufferlist>& out_items,
+                    uint32_t max_items = 1000,
+                    uint64_t* out_read_ts = nullptr);
+
+  // Garbage-collect obsolete MVCC write/data versions at or below `safe_point`.
+  int gc(const std::string& pool,
+         const std::string& oid,
+         const std::string& key,
+         uint64_t safe_point,
+         GcStats* out_stats = nullptr);
+
+  // Loop gc() until `has_more == false`, aggregating total removed versions.
+  int gc_all(const std::string& pool,
+             const std::string& oid,
+             const std::string& key,
+             uint64_t safe_point,
+             GcStats* out_stats = nullptr);
+
+  // Synchronize the OSD Concurrency Manager max_ts for an existing object in its
+  // current PG peering interval so 1PC / Async Commit fast paths activate immediately.
+  int sync_object_max_ts(const std::string& pool, const std::string& oid);
+
+  rados::tso::Client* tso_client() const;
+
+  // Automatic Snapshot Isolation conflict-retry runner.
+  // Never retries when TxnOutcome::UNKNOWN (commit outcome is ambiguous).
+  template <typename Fn>
+  int run(Fn&& fn,
+          int max_retries = 20,
+          TxnOptions opts = {},
+          TxnStats* out_stats = nullptr) {
+    if (max_retries < 1) max_retries = 1;
+    TxnStats last_stats{};
+    int last_err = -ECANCELED;
+    for (int attempt = 0; attempt < max_retries; ++attempt) {
+      std::unique_ptr<Txn> txn;
+      int r = begin(txn, opts);
+      if (r < 0) return r;
+      r = fn(*txn);
+      if ((r == -ECANCELED || r == -EAGAIN) &&
+          txn->stats().outcome != TxnOutcome::UNKNOWN) {
+        last_stats = txn->stats();
+        last_stats.retries = static_cast<uint32_t>(attempt);
+        last_err = r;
+        std::this_thread::sleep_for(std::chrono::milliseconds(2 + (attempt % 5) * 2));
+        continue;
+      }
+      if (r < 0) {
+        if (out_stats) {
+          *out_stats = txn->stats();
+          out_stats->retries = static_cast<uint32_t>(attempt);
+        }
+        return r;
+      }
+      if (!txn->is_read_only()) {
+        r = txn->commit();
+        if ((r == -ECANCELED || r == -EAGAIN) &&
+            txn->stats().outcome == TxnOutcome::ABORTED) {
+          last_stats = txn->stats();
+          last_stats.retries = static_cast<uint32_t>(attempt);
+          last_err = r;
+          std::this_thread::sleep_for(std::chrono::milliseconds(2 + (attempt % 5) * 2));
+          continue;
+        }
+      }
+      if (out_stats) {
+        *out_stats = txn->stats();
+        out_stats->retries = static_cast<uint32_t>(attempt);
+      }
+      return r;
+    }
+    if (out_stats) {
+      *out_stats = last_stats;
+    }
+    return last_err;
+  }
+
+ private:
+  friend class Txn;
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+
+} // namespace rados::percolator
+
+#endif // CEPH_LIBRADOS_PERCOLATOR_HPP

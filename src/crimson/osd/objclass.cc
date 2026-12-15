@@ -587,6 +587,15 @@ uint64_t cls_get_osd_min_alloc_size(cls_method_context_t hctx) {
   return interruptor::green_get(ox->get_store_min_alloc_size());
 }
 
+void cls_get_pg_interval(cls_method_context_t hctx,
+                         int64_t *pool,
+                         uint32_t *pg_seed,
+                         uint32_t *same_interval_since)
+{
+  auto* ox = reinterpret_cast<crimson::osd::OpsExecuter*>(hctx);
+  ox->get_pg_interval(pool, pg_seed, same_interval_since);
+}
+
 // although at first glance the implementation looks the same as in
 // the classical OSD, it's different b/c of how the dout macro expands.
 int cls_log(int level, const char *format, ...)

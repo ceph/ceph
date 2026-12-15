@@ -1689,6 +1689,41 @@ COMMAND("osd pool default get",
         "show the defaults that ceph osd pool create uses",
         "config", "r")
 
+/* TSOMonitor */
+COMMAND("tso status"
+	" name=domain,type=CephString,req=false",
+	"show MON-elected Timestamp Oracle (TSO) leader status and disjoint windows",
+	"mon", "r")
+COMMAND_WITH_FLAG("tso beacon"
+	" name=domain,type=CephString"
+	" name=member_id,type=CephString"
+	" name=addr,type=CephString"
+	" name=instance_id,type=CephInt,range=1"
+	" name=action,type=CephChoices,strings=heartbeat|extend|extend_ts|extend_seq|yield,req=false"
+	" name=epoch,type=CephInt,range=0,req=false"
+	" name=eligible,type=CephBool,req=false"
+	" name=lease_ttl_ms,type=CephInt,range=500|120000,req=false"
+	" name=window_ms,type=CephInt,range=1000|600000,req=false"
+	" name=seq_window,type=CephInt,range=1000|1000000000000,req=false",
+	"register, renew, extend, or yield a TSO sequencer lease with ceph-mon",
+	"tso", "rw", FLAG(HIDDEN) | FLAG(NOAUDIT))
+COMMAND("tso fail"
+	" name=domain,type=CephString,req=false"
+	" name=member_id,type=CephString,req=false",
+	"administratively rotate the active TSO leader via lease-safe two-phase drain and yield",
+	"tso", "rwx")
+COMMAND("tso config"
+	" name=domain,type=CephString"
+	" name=lease_ttl_ms,type=CephInt,range=500|120000,req=false"
+	" name=window_ms,type=CephInt,range=1000|600000,req=false"
+	" name=seq_window,type=CephInt,range=1000|1000000000000,req=false",
+	"configure TSO domain lease TTL and window parameters safely without shrinking an active epoch lease",
+	"tso", "rwx")
+COMMAND("tso rm"
+	" name=domain,type=CephString",
+	"delete an idle TSO domain with no active leader or live members",
+	"tso", "rwx")
+
 /* NVMeofGwMon*/
 COMMAND("nvme-gw create"
     " name=id,type=CephString"

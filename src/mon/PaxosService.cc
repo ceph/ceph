@@ -390,7 +390,7 @@ void PaxosService::_active()
       have_pending = true;
     }
 
-    if (get_last_committed() == 0) {
+    if (get_last_committed() == 0 && should_create_initial()) {
       // create initial state
       create_initial();
       propose_pending();

@@ -1354,6 +1354,29 @@ PG::run_executer_fut PG::run_executer(
   }
   DEBUGDPP("object {} all operations successful", *this, ox.get_target());
 
+  // Match Classic OSD PrimaryLogPG::execute_ctx: enforce osd_max_write_op_reply_len
+  // across every subop whenever the request actually mutates state (!txn.empty()),
+  // preventing PG-log op_returns amplification on compound ops while allowing
+  // unmutated RdWrTag replies.
+  if (ox.has_pending_write() &&
+      op_info.allows_returnvec() &&
+      op_info.may_write()) {
+    const auto max_len = crimson::common::local_conf()->osd_max_write_op_reply_len;
+    bool overflow = false;
+    for (auto &op : ops) {
+      if (op.outdata.length() > max_len) {
+        WARNDPP("op {} outdata overflow due to .length()={}, limit={}",
+                *this, op, op.outdata.length(), max_len);
+        op.rval = -EOVERFLOW;
+        op.outdata.clear();
+        overflow = true;
+      }
+    }
+    if (overflow) {
+      co_await run_executer_fut(crimson::ct_error::value_too_large::make());
+    }
+  }
+
   // check for full
   if ((ox.delta_stats.num_bytes > 0 ||
        ox.delta_stats.num_objects > 0) &&
