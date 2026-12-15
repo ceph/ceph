@@ -78,6 +78,9 @@ namespace lua { class Background; }
 #ifdef WITH_RADOSGW_RADOS
 namespace dedup{ class Background; }
 #endif
+#ifdef WITH_RADOSGW_ICEBERG
+namespace iceberg { class CatalogService; }
+#endif
 namespace sal { class ConfigStore; }
 
 // Distinguishes how the RGW instance was constructed
@@ -109,6 +112,9 @@ class AppMain {
   std::unique_ptr<rgw::lua::Background> lua_background;
 #ifdef WITH_RADOSGW_LANCEDB
   std::unique_ptr<S3VectorPauser> s3vector_pauser;
+#endif
+#ifdef WITH_RADOSGW_ICEBERG
+  std::unique_ptr<rgw::iceberg::CatalogService> iceberg_catalog;
 #endif
 #ifdef WITH_RADOSGW_RADOS
   std::unique_ptr<rgw::dedup::Background> dedup_background;
@@ -193,6 +199,9 @@ public:
   void init_kms_cache();
 #ifdef WITH_RADOSGW_LANCEDB
   void init_s3vector();
+#endif
+#ifdef WITH_RADOSGW_ICEBERG
+  void init_iceberg();
 #endif
 #ifdef WITH_RADOSGW_RADOS
   void init_dedup();

@@ -182,6 +182,15 @@ if(WITH_RADOSGW_LANCEDB)
     rgw_s3vector_background.cc)
 endif()
 
+if(WITH_RADOSGW_ICEBERG AND WITH_RADOSGW_RADOS)
+  list(APPEND librgw_rados_srcs
+    iceberg/rgw_iceberg_types.cc
+    iceberg/rgw_iceberg_io.cc
+    iceberg/rgw_iceberg_auth.cc
+    iceberg/rgw_iceberg_gc.cc
+    iceberg/rgw_iceberg_catalog.cc)
+endif()
+
 if(WITH_RADOSGW_AMQP_ENDPOINT)
   list(APPEND librgw_common_srcs rgw_amqp.cc)
 endif()
@@ -707,8 +716,7 @@ if(WITH_RADOSGW_ICEBERG AND WITH_RADOSGW_RADOS)
     LIBRARY DESTINATION ${CEPH_INSTALL_PKGLIBDIR})
 
   target_link_libraries(rgw_common
-    PUBLIC rgw_iceberg
-    PRIVATE rados-percolator rados-tso)
+    PUBLIC rgw_iceberg rados-percolator rados-tso)
   target_include_directories(rgw_common
     PUBLIC ${RGW_ICEBERG_SOURCE_DIR}/include
     PUBLIC ${CMAKE_SOURCE_DIR}/src/rgw/iceberg)

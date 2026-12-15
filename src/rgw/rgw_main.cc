@@ -181,6 +181,9 @@ int main(int argc, char *argv[])
 #ifdef WITH_RADOSGW_LANCEDB
   main.init_s3vector();
 #endif
+#ifdef WITH_RADOSGW_ICEBERG
+  main.init_iceberg();
+#endif
 #ifdef WITH_RADOSGW_RADOS
   main.init_dedup();
 #endif

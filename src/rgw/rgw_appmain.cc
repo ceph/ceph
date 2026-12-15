@@ -85,6 +85,9 @@
 #ifdef WITH_RADOSGW_LANCEDB
 #include "rgw_s3vector_background.h"
 #endif
+#ifdef WITH_RADOSGW_ICEBERG
+#include "iceberg/rgw_iceberg_catalog.h"
+#endif
 
 #ifdef HAVE_SYS_PRCTL_H
 #include <sys/prctl.h>
@@ -728,6 +731,50 @@ void rgw::AppMain::init_s3vector()
 }
 #endif
 
+#ifdef WITH_RADOSGW_ICEBERG
+void rgw::AppMain::init_iceberg()
+{
+  if (!g_conf().get_val<bool>("rgw_iceberg_enabled")) {
+    return;
+  }
+  if (!env.driver || env.driver->get_name() != "rados") {
+    ldpp_dout(dpp, 2) << "iceberg: catalog requires RADOS storage driver; skipping init" << dendl;
+    return;
+  }
+  auto* rados_store = static_cast<rgw::sal::RadosStore*>(env.driver);
+  auto* rados_handle = rados_store->getRados() ? rados_store->getRados()->get_rados_handle() : nullptr;
+  if (!rados_handle) {
+    ldpp_dout(dpp, 1) << "iceberg: RadosStore has no librados handle; skipping init" << dendl;
+    return;
+  }
+  const auto& zp = rados_store->svc()->zone->get_zone_params();
+  std::string pool_spec = zp.s3tables_pool.name;
+  if (!zp.s3tables_pool.ns.empty()) {
+    pool_spec += ":" + zp.s3tables_pool.ns;
+  }
+  if (pool_spec.empty()) {
+    pool_spec = zp.get_name() + ".rgw.meta:s3tables";
+  }
+  std::string region;
+  if (auto* zone = env.driver->get_zone()) {
+    region = zone->get_zonegroup().get_api_name();
+  }
+  if (region.empty()) {
+    region = "us-east-1";
+  }
+  iceberg_catalog = std::make_unique<rgw::iceberg::CatalogService>(
+      dpp->get_cct(), env.driver, rados_handle, std::move(pool_spec), std::move(region));
+  int r = iceberg_catalog->init();
+  if (r < 0) {
+    ldpp_dout(dpp, 1) << "iceberg: CatalogService::init() failed: "
+                      << cpp_strerror(-r) << dendl;
+    iceberg_catalog.reset();
+    return;
+  }
+  rgw::iceberg::CatalogService::set_instance(iceberg_catalog.get());
+}
+#endif
+
 void rgw::AppMain::shutdown(std::function<void(void)> finalize_async_signals)
 {
   // stop the realm reloader. its destructor waits for a reload in progress,
@@ -772,6 +819,14 @@ void rgw::AppMain::shutdown(std::function<void(void)> finalize_async_signals)
 #ifdef WITH_RADOSGW_LANCEDB
   s3vector::shutdown();
   s3vector_pauser.reset();
+#endif
+
+#ifdef WITH_RADOSGW_ICEBERG
+  if (iceberg_catalog) {
+    rgw::iceberg::CatalogService::set_instance(nullptr);
+    iceberg_catalog->shutdown();
+    iceberg_catalog.reset();
+  }
 #endif
 
   env.driver->shutdown();
