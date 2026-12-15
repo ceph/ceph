@@ -5498,3 +5498,122 @@ options:
   min: 0
   services:
   - rgw
+- name: rgw_iceberg_prefix
+  type: str
+  level: advanced
+  desc: URL prefix for the Apache Iceberg REST Catalog API
+  long_desc: URL prefix under which the Iceberg REST Catalog API is served
+    (e.g. ``iceberg`` serves ``/iceberg/v1/...``). Leading slashes are ignored.
+  default: iceberg
+  services:
+  - rgw
+- name: rgw_iceberg_tso_domain
+  type: str
+  level: advanced
+  desc: TSO domain used by Percolator catalog transactions
+  default: default
+  services:
+  - rgw
+- name: rgw_iceberg_embedded_tso
+  type: bool
+  level: advanced
+  desc: Run an embedded librados-tso Server inside radosgw for catalog transactions
+  default: false
+  services:
+  - rgw
+- name: rgw_iceberg_commit_retries
+  type: uint
+  level: advanced
+  desc: Server-side retry count for conflicting catalog commits
+  default: 20
+  min: 1
+  services:
+  - rgw
+- name: rgw_iceberg_lock_ttl_ms
+  type: uint
+  level: advanced
+  desc: Percolator lock TTL in milliseconds for catalog transactions
+  default: 3000
+  min: 100
+  services:
+  - rgw
+- name: rgw_iceberg_max_concurrent
+  type: uint
+  level: advanced
+  desc: Maximum concurrent Iceberg/S3 Tables catalog requests per RGW instance
+  default: 64
+  min: 1
+  services:
+  - rgw
+- name: rgw_iceberg_page_size_max
+  type: uint
+  level: advanced
+  desc: Maximum page size returned by Iceberg/S3 Tables list endpoints
+  default: 1000
+  min: 1
+  services:
+  - rgw
+- name: rgw_iceberg_history_retention
+  type: secs
+  level: advanced
+  desc: MVCC history retention in seconds for catalog keys and page tokens
+  default: 604800
+  min: 60
+  services:
+  - rgw
+- name: rgw_iceberg_metadata_cache_size
+  type: uint
+  level: advanced
+  desc: Maximum number of immutable Iceberg metadata JSON documents cached per RGW
+  default: 10000
+  min: 0
+  services:
+  - rgw
+- name: rgw_iceberg_credentials_duration
+  type: uint
+  level: advanced
+  desc: Lifetime in seconds of vended table STS credentials and Flight bearer tokens
+  default: 3600
+  min: 60
+  services:
+  - rgw
+- name: rgw_iceberg_signing_names
+  type: str
+  level: advanced
+  desc: Comma-separated AWS SigV4 service signing names accepted on Iceberg REST routes
+  default: s3tables,execute-api,s3
+  services:
+  - rgw
+- name: rgw_iceberg_max_request_size
+  type: size
+  level: advanced
+  desc: Maximum JSON request body size for Iceberg/S3 Tables API calls
+  default: 16_M
+  services:
+  - rgw
+- name: rgw_iceberg_txn_idle_timeout
+  type: secs
+  level: advanced
+  desc: Idle timeout in seconds before aborting an open ADBC/Flight SQL catalog transaction
+  default: 60
+  min: 5
+  services:
+  - rgw
+- name: rgw_iceberg_flight_bind_addr
+  type: str
+  level: advanced
+  desc: Bind address (host:port) for the Iceberg/S3 Tables ADBC Flight SQL gRPC server
+  services:
+  - rgw
+- name: rgw_iceberg_flight_tls_cert
+  type: str
+  level: advanced
+  desc: Path to PEM TLS certificate for the Iceberg/S3 Tables Flight SQL server
+  services:
+  - rgw
+- name: rgw_iceberg_flight_tls_key
+  type: str
+  level: advanced
+  desc: Path to PEM TLS private key for the Iceberg/S3 Tables Flight SQL server
+  services:
+  - rgw

@@ -239,6 +239,31 @@ enum action_t {
   s3vectorsQueryVectors,
   s3vectorsAll,
 
+  s3tablesCreateTableBucket,
+  s3tablesDeleteTableBucket,
+  s3tablesGetTableBucket,
+  s3tablesListTableBuckets,
+  s3tablesPutTableBucketPolicy,
+  s3tablesGetTableBucketPolicy,
+  s3tablesDeleteTableBucketPolicy,
+  s3tablesCreateNamespace,
+  s3tablesDeleteNamespace,
+  s3tablesGetNamespace,
+  s3tablesListNamespaces,
+  s3tablesCreateTable,
+  s3tablesDeleteTable,
+  s3tablesGetTable,
+  s3tablesListTables,
+  s3tablesRenameTable,
+  s3tablesGetTableMetadataLocation,
+  s3tablesUpdateTableMetadataLocation,
+  s3tablesGetTableData,
+  s3tablesPutTableData,
+  s3tablesPutTablePolicy,
+  s3tablesGetTablePolicy,
+  s3tablesDeleteTablePolicy,
+  s3tablesAll,
+
   allCount
 };
 
@@ -269,6 +294,7 @@ static const Action_t stsAllValue = set_cont_bits<allCount>(iamAll+1,stsAll);
 static const Action_t snsAllValue = set_cont_bits<allCount>(stsAll+1, snsAll);
 static const Action_t organizationsAllValue = set_cont_bits<allCount>(snsAll+1,organizationsAll);
 static const Action_t s3vectorsAllValue = set_cont_bits<allCount>(organizationsAll+1, s3vectorsAll);
+static const Action_t s3tablesAllValue = set_cont_bits<allCount>(s3vectorsAll+1, s3tablesAll);
 static const Action_t allValue = set_cont_bits<allCount>(0,allCount);
 
 namespace {
@@ -299,6 +325,14 @@ inline int op_to_perm(std::uint64_t op) {
   case s3vectorsListVectorBuckets:
   case s3vectorsListIndexes:
   case s3vectorsQueryVectors:
+  case s3tablesGetTableBucket:
+  case s3tablesListTableBuckets:
+  case s3tablesGetNamespace:
+  case s3tablesListNamespaces:
+  case s3tablesGetTable:
+  case s3tablesListTables:
+  case s3tablesGetTableMetadataLocation:
+  case s3tablesGetTableData:
     return RGW_PERM_READ;
 
   case s3AbortMultipartUpload:
@@ -324,6 +358,15 @@ inline int op_to_perm(std::uint64_t op) {
   case s3vectorsDeleteVectorBucket:
   case s3vectorsDeleteVectors:
   case s3vectorsPutVectors:
+  case s3tablesCreateTableBucket:
+  case s3tablesDeleteTableBucket:
+  case s3tablesCreateNamespace:
+  case s3tablesDeleteNamespace:
+  case s3tablesCreateTable:
+  case s3tablesDeleteTable:
+  case s3tablesRenameTable:
+  case s3tablesUpdateTableMetadataLocation:
+  case s3tablesPutTableData:
     return RGW_PERM_WRITE;
 
   case s3GetAccelerateConfiguration:
@@ -347,6 +390,8 @@ inline int op_to_perm(std::uint64_t op) {
   case s3GetBucketPublicAccessBlock:
   case s3GetBucketOwnershipControls:
   case s3vectorsGetVectorBucketPolicy:
+  case s3tablesGetTableBucketPolicy:
+  case s3tablesGetTablePolicy:
     return RGW_PERM_READ_ACP;
 
   case s3DeleteBucketPolicy:
@@ -373,6 +418,10 @@ inline int op_to_perm(std::uint64_t op) {
   case s3PutBucketOwnershipControls:
   case s3vectorsDeleteVectorBucketPolicy:
   case s3vectorsPutVectorBucketPolicy:
+  case s3tablesPutTableBucketPolicy:
+  case s3tablesDeleteTableBucketPolicy:
+  case s3tablesPutTablePolicy:
+  case s3tablesDeleteTablePolicy:
     return RGW_PERM_WRITE_ACP;
 
   case snsGetTopicAttributes:
@@ -387,6 +436,7 @@ inline int op_to_perm(std::uint64_t op) {
 
   case s3All:
   case s3vectorsAll:
+  case s3tablesAll:
     return RGW_PERM_FULL_CONTROL;
   }
   return RGW_PERM_INVALID;

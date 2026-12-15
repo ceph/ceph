@@ -253,6 +253,29 @@ static const actpair actpairs[] =
  { "s3vectors:PutVectorBucketPolicy", s3vectorsPutVectorBucketPolicy},
  { "s3vectors:PutVectors", s3vectorsPutVectors},
  { "s3vectors:QueryVectors", s3vectorsQueryVectors},
+ { "s3tables:CreateTableBucket", s3tablesCreateTableBucket},
+ { "s3tables:DeleteTableBucket", s3tablesDeleteTableBucket},
+ { "s3tables:GetTableBucket", s3tablesGetTableBucket},
+ { "s3tables:ListTableBuckets", s3tablesListTableBuckets},
+ { "s3tables:PutTableBucketPolicy", s3tablesPutTableBucketPolicy},
+ { "s3tables:GetTableBucketPolicy", s3tablesGetTableBucketPolicy},
+ { "s3tables:DeleteTableBucketPolicy", s3tablesDeleteTableBucketPolicy},
+ { "s3tables:CreateNamespace", s3tablesCreateNamespace},
+ { "s3tables:DeleteNamespace", s3tablesDeleteNamespace},
+ { "s3tables:GetNamespace", s3tablesGetNamespace},
+ { "s3tables:ListNamespaces", s3tablesListNamespaces},
+ { "s3tables:CreateTable", s3tablesCreateTable},
+ { "s3tables:DeleteTable", s3tablesDeleteTable},
+ { "s3tables:GetTable", s3tablesGetTable},
+ { "s3tables:ListTables", s3tablesListTables},
+ { "s3tables:RenameTable", s3tablesRenameTable},
+ { "s3tables:GetTableMetadataLocation", s3tablesGetTableMetadataLocation},
+ { "s3tables:UpdateTableMetadataLocation", s3tablesUpdateTableMetadataLocation},
+ { "s3tables:GetTableData", s3tablesGetTableData},
+ { "s3tables:PutTableData", s3tablesPutTableData},
+ { "s3tables:PutTablePolicy", s3tablesPutTablePolicy},
+ { "s3tables:GetTablePolicy", s3tablesGetTablePolicy},
+ { "s3tables:DeleteTablePolicy", s3tablesDeleteTablePolicy},
 };
 
 namespace {
@@ -842,6 +865,12 @@ bool ParseState::do_string(CephContext* cct, const char* s, size_t l) {
         if ((t->notaction & s3vectorsAllValue) == s3vectorsAllValue) {
           t->notaction[s3vectorsAll] = 1;
         }
+        if ((t->action & s3tablesAllValue) == s3tablesAllValue) {
+          t->action[s3tablesAll] = 1;
+        }
+        if ((t->notaction & s3tablesAllValue) == s3tablesAllValue) {
+          t->notaction[s3tablesAll] = 1;
+        }
       }
     }
   } else if (w->id == TokenID::Resource || w->id == TokenID::NotResource) {
@@ -1026,7 +1055,17 @@ static bool arn_like(const std::string& input, const std::string& pattern)
 
 bool Condition::eval(const Environment& env, const LogOut& eval_log) const {
   std::vector<std::string> runtime_vals;
-  auto i = env.find(key);
+  std::string lookup_key = key;
+  auto i = env.find(lookup_key);
+  if (i == env.end() && boost::algorithm::istarts_with(lookup_key, "s3tables:")) {
+    for (auto it = env.begin(); it != env.end(); ++it) {
+      if (boost::algorithm::iequals(it->first, lookup_key)) {
+        lookup_key = it->first;
+        i = it;
+        break;
+      }
+    }
+  }
   if (op == TokenID::Null) {
     const std::string value = (i == env.end() ? "true" : "false");
     eval_log.format("Null check. key `{}` {}.", key,
@@ -1060,7 +1099,7 @@ bool Condition::eval(const Environment& env, const LogOut& eval_log) const {
     }
   }
   const auto& s = i->second;
-  const auto itr = env.equal_range(key);
+  const auto itr = env.equal_range(lookup_key);
   // Printable range because for fmt::format.
   const std::ranges::subrange prange(itr.first, itr.second);
   eval_log.format("Evaluating `{}` for `[{}]` against `[{}]`",
@@ -1945,6 +1984,53 @@ std::string_view action_bit_string(action_t action) {
   case s3vectorsQueryVectors:
     return "s3vectors:QueryVectors";
 
+  case s3tablesCreateTableBucket:
+    return "s3tables:CreateTableBucket";
+  case s3tablesDeleteTableBucket:
+    return "s3tables:DeleteTableBucket";
+  case s3tablesGetTableBucket:
+    return "s3tables:GetTableBucket";
+  case s3tablesListTableBuckets:
+    return "s3tables:ListTableBuckets";
+  case s3tablesPutTableBucketPolicy:
+    return "s3tables:PutTableBucketPolicy";
+  case s3tablesGetTableBucketPolicy:
+    return "s3tables:GetTableBucketPolicy";
+  case s3tablesDeleteTableBucketPolicy:
+    return "s3tables:DeleteTableBucketPolicy";
+  case s3tablesCreateNamespace:
+    return "s3tables:CreateNamespace";
+  case s3tablesDeleteNamespace:
+    return "s3tables:DeleteNamespace";
+  case s3tablesGetNamespace:
+    return "s3tables:GetNamespace";
+  case s3tablesListNamespaces:
+    return "s3tables:ListNamespaces";
+  case s3tablesCreateTable:
+    return "s3tables:CreateTable";
+  case s3tablesDeleteTable:
+    return "s3tables:DeleteTable";
+  case s3tablesGetTable:
+    return "s3tables:GetTable";
+  case s3tablesListTables:
+    return "s3tables:ListTables";
+  case s3tablesRenameTable:
+    return "s3tables:RenameTable";
+  case s3tablesGetTableMetadataLocation:
+    return "s3tables:GetTableMetadataLocation";
+  case s3tablesUpdateTableMetadataLocation:
+    return "s3tables:UpdateTableMetadataLocation";
+  case s3tablesGetTableData:
+    return "s3tables:GetTableData";
+  case s3tablesPutTableData:
+    return "s3tables:PutTableData";
+  case s3tablesPutTablePolicy:
+    return "s3tables:PutTablePolicy";
+  case s3tablesGetTablePolicy:
+    return "s3tables:GetTablePolicy";
+  case s3tablesDeleteTablePolicy:
+    return "s3tables:DeleteTablePolicy";
+
   case s3All:
     return "s3:*";
 
@@ -1965,6 +2051,9 @@ std::string_view action_bit_string(action_t action) {
 
   case s3vectorsAll:
     return "s3vectors:*";
+
+  case s3tablesAll:
+    return "s3tables:*";
 
   case allCount:
     return "{invalidSentinel}";

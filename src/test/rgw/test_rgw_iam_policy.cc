@@ -652,6 +652,8 @@ TEST_F(PolicyTest, Parse6) {
     act[i] = 1;
   for (auto i = 0U; i <= s3vectorsAll; i++)
     act[i] = 1;
+  for (auto i = 0U; i <= rgw::IAM::s3tablesAll; i++)
+    act[i] = 1;
   EXPECT_EQ(p->statements[0].action, act);
   EXPECT_EQ(p->statements[0].notaction, None);
   ASSERT_FALSE(p->statements[0].resource.empty());
@@ -1491,6 +1493,8 @@ TEST(set_cont_bits, iamconsts)
   EXPECT_EQ(stsAllValue, set_range_bits(iamAll+1, stsAll));
   EXPECT_EQ(snsAllValue, set_range_bits(stsAll+1, snsAll));
   EXPECT_EQ(organizationsAllValue, set_range_bits(snsAll+1, organizationsAll));
+  EXPECT_EQ(rgw::IAM::s3vectorsAllValue, set_range_bits(organizationsAll+1, s3vectorsAll));
+  EXPECT_EQ(rgw::IAM::s3tablesAllValue, set_range_bits(s3vectorsAll+1, rgw::IAM::s3tablesAll));
   EXPECT_EQ(allValue , set_range_bits(0, allCount));
 }
 
@@ -1863,4 +1867,65 @@ TEST_F(ConditionTest, KeystoneUserIdStringEquals)
   EXPECT_FALSE(cond.eval({}, nullptr));
   EXPECT_TRUE(cond.eval({{key, "user-123"}}, nullptr));
   EXPECT_FALSE(cond.eval({{key, "user-456"}}, nullptr));
+}
+
+TEST_F(ConditionTest, S3TablesNamespaceAndTableNamePolicy)
+{
+  const string policy_json = R"(
+  {
+    "Version": "2012-10-17",
+    "Statement": [
+      {
+        "Effect": "Allow",
+        "Principal": "*",
+        "Action": [
+          "s3tables:GetTable",
+          "s3tables:GetTableMetadataLocation",
+          "s3tables:GetTableData",
+          "s3tables:ListTables"
+        ],
+        "Resource": "arn:aws:s3tables:us-east-1:RGW12345678901234567:bucket/analytics/table/*",
+        "Condition": {
+          "StringEquals": {
+            "s3tables:namespace": "sales"
+          },
+          "StringLike": {
+            "s3tables:tablename": "orders_*"
+          }
+        }
+      }
+    ]
+  }
+  )";
+
+  boost::optional<Policy> p;
+  ASSERT_NO_THROW(p = Policy(cct.get(), nullptr, policy_json, true));
+  ASSERT_TRUE(p);
+
+  const auto table_arn = ARN::parse(
+      "arn:aws:s3tables:us-east-1:RGW12345678901234567:bucket/analytics/table/11111111-2222-3333-4444-555555555555");
+  ASSERT_TRUE(table_arn);
+
+  Environment env_match;
+  env_match.emplace("s3tables:namespace", "sales");
+  env_match.emplace("s3tables:tableName", "orders_2026");
+
+  // Read actions allowed when namespace + tableName match (including case-insensitive tableName key)
+  boost::optional<rgw::auth::Principal> princ;
+  EXPECT_EQ(p->eval(env_match, boost::none, rgw::IAM::s3tablesGetTable, *table_arn, princ), Effect::Allow);
+  EXPECT_EQ(p->eval(env_match, boost::none, rgw::IAM::s3tablesGetTableData, *table_arn, princ), Effect::Allow);
+  // Write action not granted
+  EXPECT_EQ(p->eval(env_match, boost::none, rgw::IAM::s3tablesPutTableData, *table_arn, princ), Effect::Pass);
+
+  // Wrong namespace denied (implicit Pass)
+  Environment env_wrong_ns;
+  env_wrong_ns.emplace("s3tables:namespace", "hr");
+  env_wrong_ns.emplace("s3tables:tableName", "orders_2026");
+  EXPECT_EQ(p->eval(env_wrong_ns, boost::none, rgw::IAM::s3tablesGetTableData, *table_arn, princ), Effect::Pass);
+
+  // Wrong table name pattern denied
+  Environment env_wrong_tbl;
+  env_wrong_tbl.emplace("s3tables:namespace", "sales");
+  env_wrong_tbl.emplace("s3tables:tableName", "customers");
+  EXPECT_EQ(p->eval(env_wrong_tbl, boost::none, rgw::IAM::s3tablesGetTableData, *table_arn, princ), Effect::Pass);
 }

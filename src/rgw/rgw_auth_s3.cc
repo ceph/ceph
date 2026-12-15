@@ -555,6 +555,45 @@ bool is_non_s3_op(RGWOpType op_type)
   case RGW_OP_S3VECTOR_PUT_VECTOR_BUCKET_POLICY:
   case RGW_OP_S3VECTOR_PUT_VECTORS:
   case RGW_OP_S3VECTOR_QUERY_VECTORS:
+  case RGW_OP_S3TABLES_CREATE_TABLE_BUCKET:
+  case RGW_OP_S3TABLES_DELETE_TABLE_BUCKET:
+  case RGW_OP_S3TABLES_GET_TABLE_BUCKET:
+  case RGW_OP_S3TABLES_LIST_TABLE_BUCKETS:
+  case RGW_OP_S3TABLES_PUT_TABLE_BUCKET_POLICY:
+  case RGW_OP_S3TABLES_GET_TABLE_BUCKET_POLICY:
+  case RGW_OP_S3TABLES_DELETE_TABLE_BUCKET_POLICY:
+  case RGW_OP_S3TABLES_CREATE_NAMESPACE:
+  case RGW_OP_S3TABLES_DELETE_NAMESPACE:
+  case RGW_OP_S3TABLES_GET_NAMESPACE:
+  case RGW_OP_S3TABLES_LIST_NAMESPACES:
+  case RGW_OP_S3TABLES_CREATE_TABLE:
+  case RGW_OP_S3TABLES_DELETE_TABLE:
+  case RGW_OP_S3TABLES_GET_TABLE:
+  case RGW_OP_S3TABLES_LIST_TABLES:
+  case RGW_OP_S3TABLES_RENAME_TABLE:
+  case RGW_OP_S3TABLES_GET_TABLE_METADATA_LOCATION:
+  case RGW_OP_S3TABLES_UPDATE_TABLE_METADATA_LOCATION:
+  case RGW_OP_S3TABLES_PUT_TABLE_POLICY:
+  case RGW_OP_S3TABLES_GET_TABLE_POLICY:
+  case RGW_OP_S3TABLES_DELETE_TABLE_POLICY:
+  case RGW_OP_ICEBERG_GET_CONFIG:
+  case RGW_OP_ICEBERG_LIST_NAMESPACES:
+  case RGW_OP_ICEBERG_CREATE_NAMESPACE:
+  case RGW_OP_ICEBERG_LOAD_NAMESPACE:
+  case RGW_OP_ICEBERG_NAMESPACE_EXISTS:
+  case RGW_OP_ICEBERG_DROP_NAMESPACE:
+  case RGW_OP_ICEBERG_UPDATE_NAMESPACE_PROPERTIES:
+  case RGW_OP_ICEBERG_LIST_TABLES:
+  case RGW_OP_ICEBERG_CREATE_TABLE:
+  case RGW_OP_ICEBERG_LOAD_TABLE:
+  case RGW_OP_ICEBERG_TABLE_EXISTS:
+  case RGW_OP_ICEBERG_UPDATE_TABLE:
+  case RGW_OP_ICEBERG_DROP_TABLE:
+  case RGW_OP_ICEBERG_RENAME_TABLE:
+  case RGW_OP_ICEBERG_COMMIT_TRANSACTION:
+  case RGW_OP_ICEBERG_LOAD_CREDENTIALS:
+  case RGW_OP_ICEBERG_REPORT_METRICS:
+  case RGW_OP_ICEBERG_FLIGHT_TOKEN:
     return true;
   default:
     return false;
@@ -998,6 +1037,45 @@ parse_cred_scope(std::string_view credential_scope)
   const auto service_cs = credential_scope.substr(0, pos);
 
   return std::make_tuple(date_cs, region_cs, service_cs);
+}
+
+std::string_view parse_cred_scope_service(std::string_view credential_scope)
+{
+  const auto [date_cs, region_cs, service_cs] = parse_cred_scope(credential_scope);
+  (void)date_cs;
+  (void)region_cs;
+  return service_cs;
+}
+
+std::string extract_v4_service(const req_info& info)
+{
+  // Fast lightweight extractor used during route dispatch and signing-name checks.
+  std::string_view cred;
+  if (const char* auth = info.env->get("HTTP_AUTHORIZATION"); auth && auth[0]) {
+    std::string_view sv(auth);
+    if (sv.starts_with(AWS4_HMAC_SHA256_STR)) {
+      const auto pos = sv.find("Credential=");
+      if (pos != std::string_view::npos) {
+        auto rest = sv.substr(pos + 11);
+        const auto comma = rest.find(',');
+        cred = (comma == std::string_view::npos) ? rest : rest.substr(0, comma);
+      }
+    }
+  }
+  std::string qs_cred;
+  if (cred.empty()) {
+    qs_cred = info.args.get("x-amz-credential");
+    if (qs_cred.empty()) {
+      qs_cred = info.args.get("X-Amz-Credential");
+    }
+    cred = qs_cred;
+  }
+  if (cred.empty() || std::count(cred.begin(), cred.end(), '/') != 4) {
+    return {};
+  }
+  const auto slash = cred.find('/');
+  if (slash == std::string_view::npos) return {};
+  return std::string(parse_cred_scope_service(cred.substr(slash + 1)));
 }
 
 static inline std::vector<unsigned char>

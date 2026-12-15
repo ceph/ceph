@@ -358,6 +358,18 @@ void rgw_format_ops_log_entry(struct rgw_log_entry& entry, Formatter *formatter)
     formatter->close_section();
     formatter->close_section();
   }
+  if (entry.iceberg_meta.has_value()) {
+    const auto& im = *entry.iceberg_meta;
+    formatter->open_object_section("iceberg_audit");
+    if (!im.table_bucket_arn.empty()) formatter->dump_string("table_bucket_arn", im.table_bucket_arn);
+    if (!im.ns.empty()) formatter->dump_string("namespace", im.ns);
+    if (!im.table_name.empty()) formatter->dump_string("table_name", im.table_name);
+    if (!im.table_uuid.empty()) formatter->dump_string("table_uuid", im.table_uuid);
+    if (!im.old_metadata_location.empty()) formatter->dump_string("old_metadata_location", im.old_metadata_location);
+    if (!im.new_metadata_location.empty()) formatter->dump_string("new_metadata_location", im.new_metadata_location);
+    if (im.commit_ts != 0) formatter->dump_unsigned("commit_ts", im.commit_ts);
+    formatter->close_section();
+  }
   formatter->close_section();
 }
 
@@ -748,5 +760,17 @@ void rgw_log_entry::dump(Formatter *f) const
   }
   if (keystone_scope.has_value()) {
     keystone_scope->dump(f);
+  }
+  if (iceberg_meta.has_value()) {
+    const auto& im = *iceberg_meta;
+    f->open_object_section("iceberg_audit");
+    f->dump_string("table_bucket_arn", im.table_bucket_arn);
+    f->dump_string("namespace", im.ns);
+    f->dump_string("table_name", im.table_name);
+    f->dump_string("table_uuid", im.table_uuid);
+    f->dump_string("old_metadata_location", im.old_metadata_location);
+    f->dump_string("new_metadata_location", im.new_metadata_location);
+    f->dump_unsigned("commit_ts", im.commit_ts);
+    f->close_section();
   }
 }

@@ -138,11 +138,13 @@ struct SessionToken {
   std::vector<std::string> token_claims;
   std::string issued_at;
   std::vector<std::pair<std::string,std::string>> principal_tags;
+  bool is_vended_s3tables = false;
+  std::string vended_account_id;
 
   SessionToken() {}
 
   void encode(bufferlist& bl) const {
-    ENCODE_START(5, 1, bl);
+    ENCODE_START(6, 1, bl);
     encode(access_key_id, bl);
     encode(secret_access_key, bl);
     encode(expiration, bl);
@@ -157,11 +159,13 @@ struct SessionToken {
     encode(token_claims, bl);
     encode(issued_at, bl);
     encode(principal_tags, bl);
+    encode(is_vended_s3tables, bl);
+    encode(vended_account_id, bl);
     ENCODE_FINISH(bl);
   }
 
   void decode(bufferlist::const_iterator& bl) {
-    DECODE_START(5, bl);
+    DECODE_START(6, bl);
     decode(access_key_id, bl);
     decode(secret_access_key, bl);
     decode(expiration, bl);
@@ -183,6 +187,10 @@ struct SessionToken {
     }
     if (struct_v >= 5) {
       decode(principal_tags, bl);
+    }
+    if (struct_v >= 6) {
+      decode(is_vended_s3tables, bl);
+      decode(vended_account_id, bl);
     }
     DECODE_FINISH(bl);
   }
@@ -207,6 +215,13 @@ public:
                           const boost::optional<std::vector<std::pair<std::string,std::string>>>& session_princ_tags,
                           boost::optional<rgw_user> user,
                           rgw::auth::Identity* identity);
+  int generateVendedTableCredentials(const DoutPrefixProvider *dpp,
+                                     CephContext* cct,
+                                     uint64_t duration,
+                                     const std::string& policy,
+                                     const std::string& account_id,
+                                     const rgw_user& user,
+                                     const std::string& session_name);
   const std::string& getAccessKeyId() const { return accessKeyId; }
   const std::string& getExpiration() const { return expiration; }
   const std::string& getSecretAccessKey() const { return secretAccessKey; }

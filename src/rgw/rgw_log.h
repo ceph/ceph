@@ -72,6 +72,41 @@ struct delete_multi_obj_op_meta {
 };
 WRITE_CLASS_ENCODER(delete_multi_obj_op_meta)
 
+struct iceberg_audit_meta {
+  std::string table_bucket_arn;
+  std::string ns;
+  std::string table_name;
+  std::string table_uuid;
+  std::string old_metadata_location;
+  std::string new_metadata_location;
+  uint64_t commit_ts = 0;
+
+  void encode(bufferlist &bl) const {
+    ENCODE_START(1, 1, bl);
+    encode(table_bucket_arn, bl);
+    encode(ns, bl);
+    encode(table_name, bl);
+    encode(table_uuid, bl);
+    encode(old_metadata_location, bl);
+    encode(new_metadata_location, bl);
+    encode(commit_ts, bl);
+    ENCODE_FINISH(bl);
+  }
+
+  void decode(bufferlist::const_iterator &p) {
+    DECODE_START(1, p);
+    decode(table_bucket_arn, p);
+    decode(ns, p);
+    decode(table_name, p);
+    decode(table_uuid, p);
+    decode(old_metadata_location, p);
+    decode(new_metadata_location, p);
+    decode(commit_ts, p);
+    DECODE_FINISH(p);
+  }
+};
+WRITE_CLASS_ENCODER(iceberg_audit_meta)
+
 struct rgw_log_entry {
 
   using headers_map = boost::container::flat_map<std::string, std::string>;
@@ -108,9 +143,11 @@ struct rgw_log_entry {
 
   // Keystone scope (optional) - uses unified structure from rgw_keystone_scope.h
   std::optional<rgw::keystone::ScopeInfo> keystone_scope;
+  // Iceberg / S3 Tables mutation audit metadata (optional)
+  std::optional<iceberg_audit_meta> iceberg_meta;
 
   void encode(bufferlist &bl) const {
-    ENCODE_START(16, 5, bl);
+    ENCODE_START(17, 5, bl);
     // old object/bucket owner ids, encoded in full in v8
     std::string empty_owner_id;
     encode(empty_owner_id, bl);
@@ -147,10 +184,11 @@ struct rgw_log_entry {
     encode(account_id, bl);
     encode(role_id, bl);
     encode(keystone_scope, bl);
+    encode(iceberg_meta, bl);
     ENCODE_FINISH(bl);
   }
   void decode(bufferlist::const_iterator &p) {
-    DECODE_START_LEGACY_COMPAT_LEN(16, 5, 5, p);
+    DECODE_START_LEGACY_COMPAT_LEN(17, 5, 5, p);
     std::string object_owner_id;
     std::string bucket_owner_id;
     decode(object_owner_id, p);
@@ -225,6 +263,9 @@ struct rgw_log_entry {
     }
     if (struct_v >= 16) {
       decode(keystone_scope, p);
+    }
+    if (struct_v >= 17) {
+      decode(iceberg_meta, p);
     }
     DECODE_FINISH(p);
   }

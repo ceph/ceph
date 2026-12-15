@@ -598,16 +598,24 @@ static inline std::string aws4_uri_recode(const std::string_view& src, bool enco
   return aws4_uri_encode(decoded, encode_slash);
 }
 
-static inline std::string get_v4_canonical_uri(const req_info& info) {
+static inline std::string get_v4_canonical_uri(const req_info& info,
+                                               bool double_encode = false) {
   /* The code should normalize according to RFC 3986 but S3 does NOT do path
    * normalization that SigV4 typically does. This code follows the same
-   * approach that boto library. See auth.py:canonical_uri(...). */
-
-  std::string canonical_uri = aws4_uri_recode(info.request_uri_aws4, false);
+   * approach that boto library. See auth.py:canonical_uri(...).
+   * Non-S3 SigV4 services (e.g., s3tables, execute-api) double-encode URI
+   * path segments while preserving literal '/'. */
+  std::string_view raw_uri = info.request_uri_aws4;
+  if (const auto qpos = raw_uri.find('?'); qpos != std::string_view::npos) {
+    raw_uri = raw_uri.substr(0, qpos);
+  }
+  std::string canonical_uri = double_encode
+      ? aws4_uri_encode(std::string(raw_uri), false)
+      : aws4_uri_recode(raw_uri, false);
 
   if (canonical_uri.empty()) {
     canonical_uri = "/";
-  } else {
+  } else if (!double_encode) {
     boost::replace_all(canonical_uri, "+", "%20");
   }
 
@@ -750,6 +758,9 @@ get_v2_signature(CephContext*,
                  const AWSEngine::VersionAbstractor::string_to_sign_t& string_to_sign);
 
 std::string get_canonical_method(const DoutPrefixProvider *dpp, RGWOpType op_type, const req_info& info);
+
+std::string_view parse_cred_scope_service(std::string_view credential_scope);
+std::string extract_v4_service(const req_info& info);
 
 void get_aws_version_and_auth_type(const req_state* s, string& aws_version, string& auth_type);
 } /* namespace s3 */

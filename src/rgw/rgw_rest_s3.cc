@@ -6882,20 +6882,30 @@ AWSGeneralAbstractor::get_auth_data_v4(const req_state* const s,
   }
 
   bool is_non_s3_op = rgw::auth::s3::is_non_s3_op(s->op_type);
+  const auto cred_service = rgw::auth::s3::parse_cred_scope_service(credential_scope);
 
   const char* exp_payload_hash = nullptr;
   string payload_hash;
   if (is_non_s3_op) {
-    //For non s3 ops, we need to calculate the payload hash
-    payload_hash = s->info.args.get("PayloadHash");
-    exp_payload_hash = payload_hash.c_str();
+    const char* hdr_hash = s->info.env->get("HTTP_X_AMZ_CONTENT_SHA256");
+    if (hdr_hash && rgw::auth::s3::is_traditional_v4_unsigned_payload(hdr_hash)) {
+      exp_payload_hash = hdr_hash;
+    } else {
+      // For non-S3 ops, calculate payload hash from the buffered request body
+      payload_hash = s->info.args.get("PayloadHash");
+      if (hdr_hash && *hdr_hash && !payload_hash.empty() && payload_hash != hdr_hash) {
+        throw -ERR_SIGNATURE_NO_MATCH;
+      }
+      exp_payload_hash = payload_hash.c_str();
+    }
   } else {
     /* Get the expected hash. */
     exp_payload_hash = rgw::auth::s3::get_v4_exp_payload_hash(s->info);
   }
 
-  /* Craft canonical URI. Using std::move later so let it be non-const. */
-  auto canonical_uri = rgw::auth::s3::get_v4_canonical_uri(s->info);
+  /* Craft canonical URI. Non-S3 SigV4 services double-encode URI segments. */
+  const bool double_encode_uri = (cred_service != "s3");
+  auto canonical_uri = rgw::auth::s3::get_v4_canonical_uri(s->info, double_encode_uri);
 
   /* Craft canonical query string. std::moving later so non-const here. */
   auto canonical_qs = rgw::auth::s3::get_v4_canonical_qs(s->info, using_qs);
@@ -7675,6 +7685,39 @@ rgw::auth::s3::STSEngine::authenticate(
   string role_id;
   rgw::auth::RoleApplier::Role r;
   rgw::auth::RoleApplier::TokenAttrs t_attrs;
+  if (token.is_vended_s3tables) {
+    // Scoped S3 Tables vended credential: strictly limited to the embedded
+    // least-privilege table-prefix policy regardless of caller identity type.
+    if (token.policy.empty()) {
+      return result_t::reject(-EPERM);
+    }
+    r.id = "s3tables-vended";
+    r.name = "s3tables-vended";
+    r.path = "/";
+    r.tenant = token.user.tenant;
+    if (!token.vended_account_id.empty()) {
+      r.account.emplace();
+      rgw::sal::Attrs attrs;
+      RGWObjVersionTracker objv;
+      int ret = driver->load_account_by_id(dpp, y, token.vended_account_id,
+                                           *r.account, attrs, objv);
+      if (ret < 0) {
+        ldpp_dout(dpp, 1) << "ERROR: failed to load account "
+            << token.vended_account_id << " for vended s3tables token: "
+            << cpp_strerror(ret) << dendl;
+        return result_t::deny(-EPERM);
+      }
+      r.tenant = r.account->tenant;
+    }
+    r.inline_policies.push_back(token.policy);
+    t_attrs.user_id = std::move(token.user);
+    t_attrs.token_policy = std::move(token.policy);
+    t_attrs.role_session_name = std::move(token.role_session);
+    t_attrs.token_issued_at = std::move(token.issued_at);
+    auto apl = role_apl_factory->create_apl_role(cct, s, std::move(r),
+                                                 std::move(t_attrs), is_impersonating);
+    return result_t::grant(std::move(apl), completer_factory(token.secret_access_key));
+  }
   if (! token.roleId.empty()) {
     std::unique_ptr<rgw::sal::RGWRole> role = driver->get_role(token.roleId);
     if (role->load_by_id(dpp, y) < 0) {

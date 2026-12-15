@@ -145,6 +145,70 @@ int Credentials::generateCredentials(const DoutPrefixProvider *dpp,
   return ret;
 }
 
+int Credentials::generateVendedTableCredentials(const DoutPrefixProvider *dpp,
+                                                CephContext* cct,
+                                                uint64_t duration,
+                                                const std::string& policy,
+                                                const std::string& account_id,
+                                                const rgw_user& user,
+                                                const std::string& session_name)
+{
+  char accessKeyId_str[MAX_ACCESS_KEY_LEN + 1], secretAccessKey_str[MAX_SECRET_KEY_LEN + 1];
+  gen_rand_alphanumeric_plain(cct, accessKeyId_str, sizeof(accessKeyId_str));
+  accessKeyId = accessKeyId_str;
+
+  gen_rand_alphanumeric_upper(cct, secretAccessKey_str, sizeof(secretAccessKey_str));
+  secretAccessKey = secretAccessKey_str;
+
+  real_clock::time_point t = real_clock::now();
+  real_clock::time_point exp = t + std::chrono::seconds(duration);
+  expiration = ceph::to_iso_8601(exp);
+
+  if (cct->_conf->rgw_sts_key.empty()) {
+    ldpp_dout(dpp, 1) << "ERROR: rgw sts key not set" << dendl;
+    return -EINVAL;
+  }
+
+  string error;
+  auto keyhandler = secret_to_handler(cct, cct->_conf->rgw_sts_key, error);
+  if (!keyhandler) {
+    ldpp_dout(dpp, 0) << "ERROR: Invalid rgw sts key; " << error << dendl;
+    return -EINVAL;
+  }
+  error.clear();
+
+  SessionToken token;
+  token.access_key_id = accessKeyId;
+  token.secret_access_key = secretAccessKey;
+  token.expiration = expiration;
+  token.issued_at = ceph::to_iso_8601(t);
+  token.policy = policy;
+  token.roleId = {};
+  token.user = user;
+  token.acct_name = {};
+  token.perm_mask = 0;
+  token.is_admin = false;
+  token.acct_type = TYPE_ROLE;
+  token.role_session = session_name;
+  token.is_vended_s3tables = true;
+  token.vended_account_id = account_id;
+
+  buffer::list input, enc_output;
+  encode(token, input);
+
+  int ret = keyhandler->encrypt_ext(cct, 14, input, enc_output, &error);
+  if (ret < 0) {
+    ldpp_dout(dpp, 0) << "ERROR: Encrypting vended s3tables token failed: " << error << dendl;
+    return ret;
+  }
+
+  bufferlist encoded_op;
+  enc_output.encode_base64(encoded_op);
+  encoded_op.append('\0');
+  sessionToken = encoded_op.c_str();
+  return 0;
+}
+
 void AssumedRoleUser::dump(Formatter *f) const
 {
   encode_json("Arn", arn , f);
