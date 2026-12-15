@@ -754,6 +754,21 @@ describe('ErasureCodeProfileFormModalComponent', () => {
       expect(component.form.getValue('m')).toBe(3);
     });
 
+    it('recomputes deviceCount for the profile crush failure domain', () => {
+      loadProfile({
+        name: 'ec-rack',
+        plugin: 'isa',
+        k: 4,
+        m: 2,
+        'crush-failure-domain': 'rack',
+        'crush-device-class': 'ssd'
+      } as ErasureCodeProfile);
+
+      expect(component.form.getValue('crushFailureDomain')).toBe('rack');
+      expect(component.form.getValue('crushDeviceClass')).toBe('ssd');
+      expect(component.deviceCount).toBe(5);
+    });
+
     it('shows the profile k and m instead of ISA defaults', () => {
       loadProfile({
         name: 'ec42',
