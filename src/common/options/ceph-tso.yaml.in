@@ -31,6 +31,18 @@ options:
   default:
   services:
   - ceph-tso
+- name: tso_member_id
+  type: str
+  level: advanced
+  desc: Member id under which this ceph-tso daemon registers in its TSO domain
+  long_desc: >-
+    Must be unique within the domain and stable across restarts of the same
+    daemon so that a restart replaces its own membership. When empty, the
+    daemon uses <entity name>-<hostname>-<pid>, which changes on every
+    restart. Deployment tools set this to the daemon id.
+  default:
+  services:
+  - ceph-tso
 - name: tso_eligible
   type: bool
   level: advanced

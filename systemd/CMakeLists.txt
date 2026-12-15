@@ -22,6 +22,7 @@ foreach(service
     ceph-osd@
     ceph-radosgw@
     ceph-rbd-mirror@
+    ceph-tso@
     ceph-volume@
     ceph-immutable-object-cache@
     cephfs-mirror@
@@ -44,6 +45,7 @@ install(FILES
   ceph-mds.target
   ceph-radosgw.target
   ceph-rbd-mirror.target
+  ceph-tso.target
   ceph-immutable-object-cache.target
   cephfs-mirror.target
   DESTINATION ${SYSTEMD_SYSTEM_UNIT_DIR})

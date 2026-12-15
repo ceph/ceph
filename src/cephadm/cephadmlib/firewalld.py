@@ -12,6 +12,10 @@ from .systemd import check_unit
 
 logger = logging.getLogger()
 
+# Daemon types that serve UDP as well as TCP on each of their ports; firewalld
+# gets both <port>/tcp and <port>/udp for them.
+UDP_PORT_DAEMON_TYPES = ('tso',)
+
 
 class Firewalld(object):
     # for specifying ports we should always open when opening
@@ -81,8 +85,8 @@ class Firewalld(object):
                 'firewalld service %s is enabled in current zone' % svc
             )
 
-    def open_ports(self, fw_ports):
-        # type: (List[int]) -> None
+    def open_ports(self, fw_ports, protocol='tcp'):
+        # type: (List[int], str) -> None
         if not self.available:
             logger.debug(
                 'Not possible to open ports <%s>. firewalld.service is not available'
@@ -94,7 +98,7 @@ class Firewalld(object):
             raise RuntimeError('command not defined')
 
         for port in fw_ports:
-            tcp_port = str(port) + '/tcp'
+            tcp_port = '%s/%s' % (port, protocol)
             out, err, ret = call(
                 self.ctx,
                 [self.cmd, '--permanent', '--query-port', tcp_port],
@@ -118,8 +122,8 @@ class Firewalld(object):
                     'firewalld port %s is enabled in current zone' % tcp_port
                 )
 
-    def close_ports(self, fw_ports):
-        # type: (List[int]) -> None
+    def close_ports(self, fw_ports, protocol='tcp'):
+        # type: (List[int], str) -> None
         if not self.available:
             logger.debug(
                 'Not possible to close ports <%s>. firewalld.service is not available'
@@ -131,7 +135,7 @@ class Firewalld(object):
             raise RuntimeError('command not defined')
 
         for port in fw_ports:
-            tcp_port = str(port) + '/tcp'
+            tcp_port = '%s/%s' % (port, protocol)
             out, err, ret = call(
                 self.ctx,
                 [self.cmd, '--permanent', '--query-port', tcp_port],

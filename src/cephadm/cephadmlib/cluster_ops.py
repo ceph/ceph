@@ -59,6 +59,7 @@ DAEMON_SHUTDOWN_ORDER = [
     'cephfs-mirror',
     'rbd-mirror',
     'rgw',
+    'tso',
     'mds',
     'osd',
     'crash',

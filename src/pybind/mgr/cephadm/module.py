@@ -51,6 +51,7 @@ from ceph.deployment.service_spec import (
     MgmtGatewaySpec,
     NvmeofServiceSpec,
     NFSServiceSpec,
+    TSOSpec,
     CertificateSource
 )
 from ceph.deployment.drive_group import DeviceSelection
@@ -5100,6 +5101,7 @@ Then run the following:
                 'nvmeof': PlacementSpec(count=1),
                 'rbd-mirror': PlacementSpec(count=2),
                 'cephfs-mirror': PlacementSpec(count=1),
+                'tso': PlacementSpec(count=2),  # active + standby
                 'nfs': PlacementSpec(count=1),
                 'grafana': PlacementSpec(count=1),
                 'alertmanager': PlacementSpec(count=1),
@@ -5163,6 +5165,9 @@ Then run the following:
                 if nvmeof_spec.group == nspec.group and nvmeof_spec.service_id != nspec.service_id:
                     raise OrchestratorError(f"Cannot create nvmeof service with group {nvmeof_spec.group}. That group is already "
                                             f"being used by the service {nspec.service_name()}")
+
+        if spec.service_type == 'tso':
+            self._check_tso_domain_unique(cast(TSOSpec, spec))
 
         if spec.placement.count is not None:
             if spec.service_type in ['mon', 'mgr']:
@@ -5269,6 +5274,20 @@ Then run the following:
     @handle_orch_error
     def apply_rbd_mirror(self, spec: ServiceSpec) -> str:
         return self._apply(spec)
+
+    @handle_orch_error
+    def apply_tso(self, spec: ServiceSpec) -> str:
+        return self._apply(spec)
+
+    def _check_tso_domain_unique(self, spec: TSOSpec) -> None:
+        # One service per TSO domain: its daemons are the domain's members.
+        for other in self.spec_store.get_by_service_type('tso'):
+            if other.deleted or other.spec.service_name() == spec.service_name():
+                continue
+            if cast(TSOSpec, other.spec).get_domain() == spec.get_domain():
+                raise OrchestratorError(
+                    f'TSO domain {spec.get_domain()} is already served by '
+                    f'{other.spec.service_name()}')
 
     def _check_nfs_clients_per_pool(self, spec: NFSServiceSpec) -> None:
         """clients_per_pool may be enabled or grown, never shrunk or removed.

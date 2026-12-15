@@ -139,6 +139,8 @@ fi
 [ -z "$CEPH_MAX_MDS" ] && CEPH_MAX_MDS=1
 [ -z "$CEPH_NUM_RGW" ] && CEPH_NUM_RGW=0
 [ -z "$GANESHA_DAEMON_NUM" ] && GANESHA_DAEMON_NUM=0
+[ -z "$CEPH_NUM_TSO" ] && CEPH_NUM_TSO="${TSO:-0}"
+[ -z "$CEPH_TSO_PORT" ] && CEPH_TSO_PORT=9280
 
 [ -z "$CEPH_DIR" ] && CEPH_DIR="$PWD"
 [ -z "$CEPH_DEV_DIR" ] && CEPH_DEV_DIR="$CEPH_DIR/dev"
@@ -224,6 +226,7 @@ msgr="21"
 
 read -r -d '' usage <<EOF || true
 usage: $0 [option]... \nex: MON=3 OSD=1 MDS=1 MGR=1 RGW=1 NFS=1 NVMEOF_GW=ceph:5500 $0 -n -d
+TSO=<n> starts n ceph-tso daemons in TSO domain 'default' (ports from 9280)
 options:
 	-d, --debug
 	-t, --trace
@@ -1231,6 +1234,26 @@ start_cephexporter() {
         --addrs "$IP"
 }
 
+# ceph-tso daemons client.tso.a, b, ... in domain 'default', each with
+# 'mon profile tso' and its own port from $CEPH_TSO_PORT (UDP and TCP)
+start_tso() {
+    local i
+    for i in $(seq 0 $((CEPH_NUM_TSO - 1))); do
+        local name=$(printf "\\$(printf '%03o' $((97 + i)))")
+        local dir="$CEPH_DEV_DIR/tso.$name"
+        prun mkdir -p "$dir"
+        if [ "$cephx" -eq 1 ]; then
+            ceph_adm auth get-or-create "client.tso.$name" mon 'profile tso' \
+                -o "$dir/keyring"
+        fi
+        prunb ceph-tso -c "$conf_fn" -n "client.tso.$name" --keyring "$dir/keyring" \
+            --domain default --member-id "$name" \
+            --bind-addr "$IP:$((CEPH_TSO_PORT + i))" \
+            --log-file "$CEPH_OUT_DIR/client.tso.$name.log" \
+            > "$CEPH_OUT_DIR/client.tso.$name.stderr" 2>&1
+    done
+}
+
 do_balance_cpu() {
     local osd=$1
     local alienstore_idx=$(( osd + CEPH_NUM_OSD ))
@@ -1890,6 +1913,10 @@ fi
 
 if [ "$cephexporter" -eq 1 ]; then
     start_cephexporter
+fi
+
+if [ "$CEPH_NUM_TSO" -gt 0 ]; then
+    start_tso
 fi
 
 # Don't set max_mds until all the daemons are started, otherwise

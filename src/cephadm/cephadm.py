@@ -205,7 +205,7 @@ from cephadmlib.cluster_ops import (
     validate_shutdown_preconditions,
     wait_for_cluster_ready,
 )
-from cephadmlib.firewalld import Firewalld, update_firewalld
+from cephadmlib.firewalld import Firewalld, UDP_PORT_DAEMON_TYPES, update_firewalld
 from cephadmlib import templating
 from cephadmlib.daemons.ceph import get_ceph_mounts_for_type, ceph_daemons, update_osd_bluestore_affinity
 from cephadmlib.daemons import (
@@ -1549,7 +1549,10 @@ def deploy_daemon(
     # only check port in use if fresh deployment since service
     # we are redeploying/reconfiguring will already be using the port
     if deployment_type == DeploymentType.DEFAULT:
-        if any([port_in_use(ctx, e) for e in endpoints]):
+        udp = daemon_type in UDP_PORT_DAEMON_TYPES
+        if any([port_in_use(ctx, e) for e in endpoints]) or (
+            udp and any([port_in_use(ctx, e, socket.SOCK_DGRAM) for e in endpoints])
+        ):
             if daemon_type == 'mgr':
                 # non-fatal for mgr when we are in mgr_standby_modules=false, but we can't
                 # tell whether that is the case here.
@@ -1557,7 +1560,7 @@ def deploy_daemon(
                     f"ceph-mgr TCP port(s) {','.join(map(str, endpoints))} already in use"
                 )
             else:
-                raise Error("TCP Port(s) '{}' required for {} already in use".format(','.join(map(str, endpoints)), daemon_type))
+                raise Error("{} Port(s) '{}' required for {} already in use".format('TCP/UDP' if udp else 'TCP', ','.join(map(str, endpoints)), daemon_type))
 
     data_dir = ident.data_dir(ctx.data_dir)
     if deployment_type == DeploymentType.RECONFIG and not os.path.exists(data_dir):
@@ -1701,7 +1704,10 @@ def deploy_daemon(
     if not ('skip_firewalld' in ctx and ctx.skip_firewalld):
         if endpoints:
             fw = Firewalld(ctx)
-            fw.open_ports([e.port for e in endpoints] + fw.external_ports.get(daemon_type, []))
+            fw_ports = [e.port for e in endpoints] + fw.external_ports.get(daemon_type, [])
+            fw.open_ports(fw_ports)
+            if daemon_type in UDP_PORT_DAEMON_TYPES:
+                fw.open_ports(fw_ports, protocol='udp')
             fw.apply_rules()
 
     # If this was a reconfig and the daemon is not a Ceph daemon, restart it
@@ -4987,6 +4993,8 @@ def command_rm_daemon(ctx):
         try:
             fw = Firewalld(ctx)
             fw.close_ports(ports)
+            if ident.daemon_type in UDP_PORT_DAEMON_TYPES:
+                fw.close_ports(ports, protocol='udp')
             fw.apply_rules()
         except RuntimeError as e:
             # in case we cannot close the ports we will remove

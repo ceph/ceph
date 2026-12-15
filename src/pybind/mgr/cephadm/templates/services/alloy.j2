@@ -23,10 +23,10 @@ loki.relabel "ceph_component" {
 		action        = "replace"
 	}
 
-	// ceph-client.<id>.log - rgw, rbd-mirror, nfs, ceph-exporter
+	// ceph-client.<id>.log - rgw, rbd-mirror, nfs, ceph-exporter, tso
 	rule {
 		source_labels = ["filename"]
-		regex         = ".*/ceph-client\\.(rgw|rbd-mirror|cephfs-mirror|nfs|ceph-exporter)\\.[^/]+\\.log"
+		regex         = ".*/ceph-client\\.(rgw|rbd-mirror|cephfs-mirror|nfs|ceph-exporter|tso)\\.[^/]+\\.log"
 		target_label  = "component"
 		replacement   = "$1"
 	}

@@ -238,7 +238,7 @@ particular image to be used (instead of the image specified by the
 If only the configuration needs to be regenerated, you can also
 issue a ``reconfig`` command, which rewrites the daemon's configuration
 files. For ``mon``, ``mgr``, ``osd``, ``mds``, ``rgw``, ``rbd-mirror``,
-``cephfs-mirror``, ``crash`` and ``ceph-exporter`` daemons this does not
+``cephfs-mirror``, ``crash``, ``ceph-exporter`` and ``tso`` daemons this does not
 restart the daemon. For other daemon types, cephadm normally restarts the
 daemon after it rewrites the files.
 

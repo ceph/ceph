@@ -163,7 +163,6 @@ int main(int argc, char** argv) {
     return true;
   };
 
-  std::string member_id_override;
   std::string val;
   for (auto i = args.begin(); i != args.end();) {
     if (ceph_argparse_double_dash(args, i)) {
@@ -175,7 +174,7 @@ int main(int argc, char** argv) {
     } else if (ceph_argparse_witharg(args, i, &val, "--advertise-addr", (char*)nullptr)) {
       if (!apply_cli_opt("tso_advertise_addr", val)) return 1;
     } else if (ceph_argparse_witharg(args, i, &val, "--member-id", (char*)nullptr)) {
-      member_id_override = val;
+      if (!apply_cli_opt("tso_member_id", val)) return 1;
     } else if (ceph_argparse_witharg(args, i, &val, "--eligible", (char*)nullptr)) {
       if (!apply_cli_opt("tso_eligible", val)) return 1;
     } else if (ceph_argparse_witharg(args, i, &val, "--lease-ttl-ms", (char*)nullptr)) {
@@ -211,9 +210,10 @@ int main(int argc, char** argv) {
 
   rados::tso::ServerConfig cfg;
   cfg.domain = g_conf().get_val<std::string>("tso_domain");
-  cfg.member_id = member_id_override.empty()
-                      ? build_default_member_id(g_conf()->name.to_str())
-                      : member_id_override;
+  cfg.member_id = g_conf().get_val<std::string>("tso_member_id");
+  if (cfg.member_id.empty()) {
+    cfg.member_id = build_default_member_id(g_conf()->name.to_str());
+  }
   cfg.bind_addr = g_conf().get_val<std::string>("tso_bind_addr");
   cfg.advertise_addr = g_conf().get_val<std::string>("tso_advertise_addr");
   cfg.eligible = g_conf().get_val<bool>("tso_eligible");

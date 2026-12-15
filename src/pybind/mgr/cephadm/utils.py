@@ -33,8 +33,11 @@ class CephadmNoImage(Enum):
 
 
 # ceph daemon types that use the ceph container image.
-# NOTE: order important here as these are used for upgrade order
-CEPH_TYPES = ['mgr', 'mon', 'crash', 'osd', 'mds', 'rgw',
+# NOTE: order important here as these are used for upgrade order.
+# tso comes right after the mons: ceph-tso talks only to the mons (whose
+# TSOMonitor it must match) and serves clients, so it is upgraded before
+# any daemon or gateway that may use it as a client.
+CEPH_TYPES = ['mgr', 'mon', 'crash', 'tso', 'osd', 'mds', 'rgw',
               'rbd-mirror', 'cephfs-mirror', 'ceph-exporter',
               'rgw-gap-list']
 GATEWAY_TYPES = ['iscsi', 'nfs', 'nvmeof', 'smb']
@@ -52,7 +55,9 @@ RESCHEDULE_FROM_OFFLINE_HOSTS_TYPES = ['haproxy', 'nfs', 'keepalived', 'smb']
 # Daemon types that must be upgraded one at a time (serially).
 # osd/mds/mon use the mon ok-to-stop gate; ingress daemons have no
 # such gate but must still be rolled one-at-a-time to preserve HA.
-SERIAL_UPGRADE_DAEMON_TYPES = ['osd', 'mds', 'mon'] + INGRESS_TYPES
+# tso is serial so that a domain's standby is back and registered before
+# its active is restarted (see TSOService.ok_to_stop).
+SERIAL_UPGRADE_DAEMON_TYPES = ['osd', 'mds', 'mon', 'tso'] + INGRESS_TYPES
 
 CEPH_UPGRADE_ORDER = CEPH_TYPES + GATEWAY_TYPES + INGRESS_TYPES + MONITORING_STACK_TYPES + MGMT_GATEWAY_STACK_TYPES
 
@@ -183,7 +188,7 @@ def name_to_config_section(name: str) -> ConfEntity:
     Map from daemon names to ceph entity names (as seen in config)
     """
     daemon_type = name.split('.', 1)[0]
-    if daemon_type in ['rgw', 'rbd-mirror', 'nfs', 'crash', 'iscsi', 'ceph-exporter', 'nvmeof', 'smb', 'rgw-gap-list']:
+    if daemon_type in ['rgw', 'rbd-mirror', 'nfs', 'crash', 'iscsi', 'ceph-exporter', 'nvmeof', 'smb', 'rgw-gap-list', 'tso']:
         return ConfEntity('client.' + name)
     elif daemon_type in ['mon', 'osd', 'mds', 'mgr', 'client']:
         return ConfEntity(name)

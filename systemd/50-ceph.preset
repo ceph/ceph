@@ -5,5 +5,6 @@ enable ceph-mon.target
 enable ceph-osd.target
 enable ceph-rbd-mirror.target
 enable ceph-radosgw.target
+enable ceph-tso.target
 enable ceph-crash.service
 enable cephfs-mirror.target

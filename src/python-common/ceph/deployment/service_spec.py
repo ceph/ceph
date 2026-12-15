@@ -895,6 +895,7 @@ class ServiceSpec(object):
         'rgw-gap-list',
         'smb',
         'snmp-gateway',
+        'tso',
     ]
 
     # list of all service type names that require/get assigned a service_id value.
@@ -909,6 +910,7 @@ class ServiceSpec(object):
         'nvmeof',
         'rgw',
         'smb',
+        'tso',
     ]
 
     # List of all services that can require TLS certifiactes
@@ -977,6 +979,7 @@ class ServiceSpec(object):
             'node-proxy': NodeProxySpec,
             'agent': AgentSpec,
             SMBSpec.service_type: SMBSpec,
+            'tso': TSOSpec,
         }.get(service_type, cls)
         if ret == ServiceSpec and not service_type:
             raise SpecValidationError('Spec needs a "service_type" key.')
@@ -4327,6 +4330,95 @@ class CephExporterSpec(ServiceSpec):
 
 
 yaml.add_representer(CephExporterSpec, ServiceSpec.yaml_representer)
+
+
+class TSOSpec(ServiceSpec):
+    """
+    Timestamp Oracle (``ceph-tso``) daemons of one TSO domain.
+
+    The monitors elect one active daemon per domain; the others are hot
+    standbys. Deploy two or more daemons on different hosts for failover.
+    Each domain is a service of its own: ``service_id`` names the service and,
+    unless ``domain`` is given, the domain too.
+    """
+    DEFAULT_PORT = 9280
+    # TSOMonitor rejects longer domain names (kMaxNameLen)
+    MAX_DOMAIN_LEN = 128
+    # set per daemon by cephadm, so they must not come from the spec's config
+    MANAGED_CONFIG_OPTIONS = ServiceSpec.MANAGED_CONFIG_OPTIONS + [
+        'tso_domain',
+        'tso_member_id',
+        'tso_bind_addr',
+        'tso_advertise_addr',
+        'tso_eligible',
+    ]
+
+    def __init__(self,
+                 service_type: str = 'tso',
+                 service_id: Optional[str] = None,
+                 placement: Optional[PlacementSpec] = None,
+                 domain: Optional[str] = None,
+                 port: Optional[int] = None,
+                 eligible: bool = True,
+                 config: Optional[Dict[str, str]] = None,
+                 unmanaged: bool = False,
+                 preview_only: bool = False,
+                 networks: Optional[List[str]] = None,
+                 extra_container_args: Optional[GeneralArgList] = None,
+                 extra_entrypoint_args: Optional[GeneralArgList] = None,
+                 custom_configs: Optional[List[CustomConfig]] = None,
+                 ):
+        assert service_type == 'tso'
+        super(TSOSpec, self).__init__('tso', service_id=service_id,
+                                      placement=placement,
+                                      config=config,
+                                      unmanaged=unmanaged,
+                                      preview_only=preview_only,
+                                      networks=networks,
+                                      extra_container_args=extra_container_args,
+                                      extra_entrypoint_args=extra_entrypoint_args,
+                                      custom_configs=custom_configs)
+        #: TSO domain the daemons join (default: the service id)
+        self.domain = domain
+        #: UDP and TCP port the daemons serve on (default 9280)
+        self.port = port
+        #: whether the daemons may become active; false gives standbys
+        #: that never take over
+        self.eligible = eligible
+
+    def get_domain(self) -> str:
+        return self.domain or str(self.service_id)
+
+    def to_json(self) -> "OrderedDict[str, Any]":
+        # ServiceSpec.to_json() drops falsy values; keep eligible: false
+        ret = super(TSOSpec, self).to_json()
+        if self.eligible is False:
+            ret.setdefault('spec', {})['eligible'] = False
+        return ret
+
+    def get_port_start(self) -> List[int]:
+        return [self.port or self.DEFAULT_PORT]
+
+    def validate(self) -> None:
+        super(TSOSpec, self).validate()
+        domain = self.get_domain()
+        if not re.match(r'^[a-zA-Z0-9_.-]+$', domain):
+            raise SpecValidationError(
+                f'Invalid TSO domain {domain!r}: only [a-zA-Z0-9_.-] allowed')
+        if len(domain) > self.MAX_DOMAIN_LEN:
+            raise SpecValidationError(
+                f'TSO domain longer than {self.MAX_DOMAIN_LEN} characters')
+        if self.port is not None:
+            if isinstance(self.port, bool) or not isinstance(self.port, int) \
+                    or not 1 <= self.port <= 65535:
+                raise SpecValidationError(
+                    f'Invalid TSO port {self.port!r}: must be an integer in 1-65535')
+        if not isinstance(self.eligible, bool):
+            raise SpecValidationError(
+                f'TSO eligible must be true or false, got {self.eligible!r}')
+
+
+yaml.add_representer(TSOSpec, ServiceSpec.yaml_representer)
 
 
 class SMBClusterPublicIPSpec:

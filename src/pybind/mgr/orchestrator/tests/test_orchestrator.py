@@ -832,3 +832,52 @@ class TestCertStoreCertKeySet:
             None,
             False,
         )
+
+
+@mock.patch("orchestrator.module.OrchestratorCli._apply_misc")
+class TestApplyTso:
+
+    def setup_method(self):
+        self.m = OrchestratorCli('orchestrator', 0, 0)
+
+    def test_cli_builds_spec(self, mock_apply_misc):
+        mock_apply_misc.return_value = HandleCommandResult(retval=0, stdout='Scheduled')
+        r = self.m._handle_command(None, {
+            'prefix': 'orch apply tso',
+            'svc_id': 'east',
+            'placement': '2 host1 host2',
+            'domain': 'zone-east',
+            'port': 9300,
+            'networks': ['10.1.0.0/16'],
+        })
+        assert r.retval == 0, r
+        spec = mock_apply_misc.call_args[0][0][0]
+        assert spec.service_type == 'tso' and spec.service_name() == 'tso.east'
+        assert spec.get_domain() == 'zone-east'
+        assert spec.get_port_start() == [9300]
+        assert spec.networks == ['10.1.0.0/16']
+        assert spec.placement.count == 2
+        assert [h.hostname for h in spec.placement.hosts] == ['host1', 'host2']
+
+    def test_domain_defaults_to_service_id(self, mock_apply_misc):
+        mock_apply_misc.return_value = HandleCommandResult(retval=0, stdout='Scheduled')
+        r = self.m._handle_command(None, {'prefix': 'orch apply tso', 'svc_id': 'default'})
+        assert r.retval == 0, r
+        spec = mock_apply_misc.call_args[0][0][0]
+        assert spec.get_domain() == 'default' and spec.get_port_start() == [9280]
+
+    def test_invalid_domain_rejected(self, mock_apply_misc):
+        r = self.m._handle_command(None, {'prefix': 'orch apply tso', 'svc_id': 'x',
+                                          'domain': 'bad domain'})
+        assert r.retval != 0 and 'Invalid TSO domain' in r.stderr
+        mock_apply_misc.assert_not_called()
+
+    def test_inbuf_rejected(self, mock_apply_misc):
+        r = self.m._apply_tso('x', inbuf='service_type: tso')
+        assert r.retval != 0
+        mock_apply_misc.assert_not_called()
+
+
+def test_orch_ps_tso_daemon_type():
+    from orchestrator.module import ServiceType
+    assert ServiceType('tso') is ServiceType.tso

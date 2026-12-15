@@ -1245,7 +1245,7 @@ class TestMonitoring:
                 assert 'forward_to = [loki.process.remove_timestamp.receiver]' in alloy_cfg
                 # ceph-client.<id>.log - rgw, rbd-mirror, cephfs-mirror, nfs, ceph-exporter
                 assert (
-                    r'.*/ceph-client\\.(rgw|rbd-mirror|cephfs-mirror|nfs|ceph-exporter)\\.[^/]+\\.log'
+                    r'.*/ceph-client\\.(rgw|rbd-mirror|cephfs-mirror|nfs|ceph-exporter|tso)\\.[^/]+\\.log'
                     in alloy_cfg
                 )
                 # ceph-<type>.<id>.log - osd, mon, mgr, mds

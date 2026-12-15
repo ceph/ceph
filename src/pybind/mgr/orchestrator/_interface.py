@@ -658,6 +658,7 @@ class Orchestrator(object):
             'alloy': self.apply_alloy,
             'pushgateway': self.apply_pushgateway,
             'rbd-mirror': self.apply_rbd_mirror,
+            'tso': self.apply_tso,
             'rgw': self.apply_rgw,
             'rgw-gap-list': self.apply_rgw_gap_list,
             'ingress': self.apply_ingress,
@@ -839,6 +840,10 @@ class Orchestrator(object):
 
     def apply_rbd_mirror(self, spec: ServiceSpec) -> OrchResult[str]:
         """Update rbd-mirror cluster"""
+        raise NotImplementedError()
+
+    def apply_tso(self, spec: ServiceSpec) -> OrchResult[str]:
+        """Update the ceph-tso daemons of a TSO domain"""
         raise NotImplementedError()
 
     def apply_nfs(self, spec: NFSServiceSpec) -> OrchResult[str]:
@@ -1055,6 +1060,7 @@ def daemon_type_to_service(dtype: str) -> str:
         'oauth2-proxy': 'oauth2-proxy',
         'rbd-mirror': 'rbd-mirror',
         'cephfs-mirror': 'cephfs-mirror',
+        'tso': 'tso',
         'nfs': 'nfs',
         'grafana': 'grafana',
         'alertmanager': 'alertmanager',
@@ -1095,6 +1101,7 @@ def service_to_daemon_types(stype: str) -> List[str]:
         'oauth2-proxy': ['oauth2-proxy'],
         'rbd-mirror': ['rbd-mirror'],
         'cephfs-mirror': ['cephfs-mirror'],
+        'tso': ['tso'],
         'nfs': ['nfs'],
         'grafana': ['grafana'],
         'alertmanager': ['alertmanager'],

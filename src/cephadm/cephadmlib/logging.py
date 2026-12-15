@@ -275,6 +275,7 @@ def write_cluster_logrotate_config(ctx: CephadmContext, fsid: str) -> None:
             'radosgw',
             'rbd-mirror',
             'cephfs-mirror',
+            'ceph-tso',
             'tcmu-runner',
         ]
 

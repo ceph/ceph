@@ -25,6 +25,7 @@ for details on individual services:
     mgmt-gateway
     oauth2-proxy
     agent
+    tso
 
 
 Service Status
@@ -133,7 +134,7 @@ they differ, runs a command of the following form:
 * For ``mon``, ``mgr``, ``mds`` and ``osd`` services, it is the service name,
   for example ``mon`` or ``mds.myfs``.
 * For ``rgw``, ``nfs``, ``iscsi``, ``nvmeof``, ``smb``, ``rbd-mirror``,
-  ``crash`` and ``ceph-exporter`` services, it is ``client.`` followed by the
+  ``crash``, ``ceph-exporter`` and ``tso`` services, it is ``client.`` followed by the
   service name, for example ``client.rgw.realm.zone``.
 * For all other service types, it is ``mon``.
 

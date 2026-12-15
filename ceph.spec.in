@@ -2029,6 +2029,8 @@ rm -rf %{_vpath_builddir}
 %dir %{_libdir}/ceph/compressor
 %{_libdir}/ceph/compressor/libceph_*.so*
 %{_unitdir}/ceph-crash.service
+%{_unitdir}/ceph-tso@.service
+%{_unitdir}/ceph-tso.target
 %dir %{_libdir}/ceph/crypto
 %{_libdir}/ceph/crypto/libceph_*.so*
 %if %{with lttng}
@@ -2069,26 +2071,43 @@ rm -rf %{_vpath_builddir}
 %fillup_only
 if [ $1 -eq 1 ] ; then
 /usr/bin/systemctl preset ceph.target ceph-crash.service >/dev/null 2>&1 || :
+/usr/bin/systemctl preset ceph-tso@\*.service ceph-tso.target >/dev/null 2>&1 || :
 fi
 %endif
 %if 0%{?fedora} || 0%{?rhel} || 0%{?openEuler} || 0%{?openruyi}
 %systemd_post ceph.target ceph-crash.service
+%systemd_post ceph-tso@\*.service ceph-tso.target
 %endif
 if [ $1 -eq 1 ] ; then
 /usr/bin/systemctl start ceph.target ceph-crash.service >/dev/null 2>&1 || :
+/usr/bin/systemctl start ceph-tso.target >/dev/null 2>&1 || :
 fi
 
 %preun base
 %if 0%{?suse_version}
 %service_del_preun ceph.target ceph-crash.service
+%service_del_preun ceph-tso@\*.service ceph-tso.target
 %endif
 %if 0%{?fedora} || 0%{?rhel} || 0%{?openEuler} || 0%{?openruyi}
 %systemd_preun ceph.target ceph-crash.service
+%systemd_preun ceph-tso@\*.service ceph-tso.target
 %endif
 
 %postun base
 /sbin/ldconfig
 %systemd_postun ceph.target
+%systemd_postun ceph-tso@\*.service ceph-tso.target
+if [ $1 -ge 1 ] ; then
+  # Restart on upgrade, but only if "CEPH_AUTO_RESTART_ON_UPGRADE" is set to
+  # "yes". In any case: if units are not running, do not touch them.
+  SYSCONF_CEPH=%{_sysconfdir}/sysconfig/ceph
+  if [ -f $SYSCONF_CEPH -a -r $SYSCONF_CEPH ] ; then
+    source $SYSCONF_CEPH
+  fi
+  if [ "X$CEPH_AUTO_RESTART_ON_UPGRADE" = "Xyes" ] ; then
+    /usr/bin/systemctl try-restart ceph-tso@\*.service > /dev/null 2>&1 || :
+  fi
+fi
 
 %pre -n cephadm
 getent group cephadm >/dev/null || groupadd -r cephadm

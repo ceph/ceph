@@ -62,13 +62,18 @@ def attempt_bind(ctx, s, address, port):
         s.close()
 
 
-def port_in_use(ctx: CephadmContext, endpoint: EndPoint) -> bool:
-    """Detect whether a port is in use on the local machine - IPv4 and IPv6"""
+def port_in_use(
+    ctx: CephadmContext,
+    endpoint: EndPoint,
+    sock_type: socket.SocketKind = socket.SOCK_STREAM,
+) -> bool:
+    """Detect whether a port is in use on the local machine - IPv4 and IPv6
+    (TCP by default, UDP with sock_type=socket.SOCK_DGRAM)"""
     logger.info('Verifying port %s ...' % str(endpoint))
 
     def _port_in_use(af: socket.AddressFamily, address: str) -> bool:
         try:
-            s = socket.socket(af, socket.SOCK_STREAM)
+            s = socket.socket(af, sock_type)
             attempt_bind(ctx, s, address, endpoint.port)
         except PortOccupiedError:
             return True

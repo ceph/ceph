@@ -26,6 +26,7 @@ from ceph.deployment.service_spec import (
     YamlLiteralString,
     TunedProfileSpec,
     MgmtGatewaySpec,
+    TSOSpec,
 )
 from ceph.deployment.drive_group import DriveGroupSpec
 from ceph.deployment.hostspec import SpecValidationError
@@ -295,6 +296,7 @@ def _get_dict_spec(s_type, s_id):
         ("nfs", NFSServiceSpec, 'test'),
         ("iscsi", IscsiServiceSpec, 'test'),
         ("osd", DriveGroupSpec, 'test'),
+        ("tso", TSOSpec, 'test'),
     ])
 def test_servicespec_map_test(s_type, o_spec, s_id):
     spec = ServiceSpec.from_json(_get_dict_spec(s_type, s_id))
@@ -2306,5 +2308,74 @@ def test_agent_spec_constructors():
      'ssl_cert or ssl_key must not be provided'),
 ])
 def test_agent_spec_rejects_other_tls_settings(spec_json, error_match):
+    with pytest.raises(SpecValidationError, match=error_match):
+        ServiceSpec.from_json(spec_json)
+
+
+@pytest.mark.parametrize("y", """service_type: tso
+service_id: default
+service_name: tso.default
+placement:
+  count: 2
+spec:
+  eligible: true
+---
+service_type: tso
+service_id: east
+service_name: tso.east
+placement:
+  hosts:
+  - host1
+  - host2
+  - host3
+networks:
+- 10.1.0.0/16
+spec:
+  config:
+    tso_udp_threads: '8'
+  domain: zone-east
+  eligible: false
+  port: 9290
+""".split('---\n'))
+def test_tso_yaml_roundtrip(y):
+    data = yaml.safe_load(y)
+    spec = ServiceSpec.from_json(data)
+    assert isinstance(spec, TSOSpec)
+    assert spec.to_json() == data
+    assert ServiceSpec.from_json(yaml.safe_load(yaml.dump(spec))) == spec
+
+
+def test_tso_spec_defaults():
+    spec = TSOSpec(service_id='default')
+    spec.validate()
+    assert spec.service_name() == 'tso.default'
+    assert spec.get_domain() == 'default'
+    assert spec.get_port_start() == [9280]
+    assert spec.eligible is True
+    spec = TSOSpec(service_id='a', domain='b', port=9300)
+    assert spec.get_domain() == 'b'
+    assert spec.get_port_start() == [9300]
+
+
+@pytest.mark.parametrize("spec_json, error_match", [
+    ({'service_type': 'tso'}, 'id required'),
+    ({'service_type': 'tso', 'service_id': 'x', 'spec': {'domain': 'a b'}},
+     'Invalid TSO domain'),
+    ({'service_type': 'tso', 'service_id': 'x', 'spec': {'domain': 'd' * 129}},
+     'longer than 128'),
+    ({'service_type': 'tso', 'service_id': 'x', 'spec': {'port': 0}},
+     'Invalid TSO port'),
+    ({'service_type': 'tso', 'service_id': 'x', 'spec': {'port': 65536}},
+     'Invalid TSO port'),
+    ({'service_type': 'tso', 'service_id': 'x', 'spec': {'port': '9280'}},
+     'Invalid TSO port'),
+    ({'service_type': 'tso', 'service_id': 'x', 'spec': {'eligible': 'no'}},
+     'eligible must be true or false'),
+    ({'service_type': 'tso', 'service_id': 'x', 'spec': {'config': {'tso_domain': 'y'}}},
+     'managed by cephadm'),
+    ({'service_type': 'tso', 'service_id': 'x', 'config': {'tso_member_id': 'y'}},
+     'managed by cephadm'),
+])
+def test_tso_spec_invalid(spec_json, error_match):
     with pytest.raises(SpecValidationError, match=error_match):
         ServiceSpec.from_json(spec_json)

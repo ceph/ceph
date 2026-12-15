@@ -109,6 +109,7 @@ class Ceph(ContainerDaemonForm):
         'crash',
         'cephfs-mirror',
         'rgw-gap-list',
+        'tso',
     )
 
     @classmethod
@@ -245,6 +246,7 @@ class Ceph(ContainerDaemonForm):
             'cephfs-mirror',
             'crash',
             'ceph-exporter',
+            'tso',
         ]:
             # these do not search for their keyrings in a data directory.
             # Ceph opens /etc/ceph/$cluster.$name.keyring, where $name is the
@@ -362,6 +364,8 @@ class Ceph(ContainerDaemonForm):
             name = 'client.rbd-mirror.%s' % ident.daemon_id
         elif ident.daemon_type == 'cephfs-mirror':
             name = 'client.cephfs-mirror.%s' % ident.daemon_id
+        elif ident.daemon_type == 'tso':
+            name = 'client.tso.%s' % ident.daemon_id
         elif ident.daemon_type == 'crash':
             name = crash_client_name(ctx, ident)
         elif ident.daemon_type in ['mon', 'mgr', 'mds', 'osd']:
@@ -383,6 +387,7 @@ class Ceph(ContainerDaemonForm):
             'rgw': '/usr/bin/radosgw',
             'rbd-mirror': '/usr/bin/rbd-mirror',
             'cephfs-mirror': '/usr/bin/cephfs-mirror',
+            'tso': '/usr/bin/ceph-tso',
             # rgw-gap-list: the container idles; the systemd timer
             # does 'podman exec' to run scans.
             'rgw-gap-list': '/usr/bin/sleep',

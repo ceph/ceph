@@ -564,6 +564,7 @@ Example: specifying services and using limit:
    * ``mgr``
    * ``mon``
    * ``crash``
+   * ``tso``
    * ``osd``
    * ``mds``
    * ``rgw``

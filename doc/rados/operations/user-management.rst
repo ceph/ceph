@@ -342,6 +342,14 @@ The following entries describe valid capability profiles:
               access to ``config-key`` keys directly under ``rbd/mirror/``,
               and write access to keys under ``rbd/mirror/peer/``.
 
+``profile tso`` (Monitor only)
+
+:Description: Gives a ``ceph-tso`` daemon the Monitor permissions it needs to
+              join a TSO domain: ``mon r`` and ``tso rw``, which allow it to
+              register, renew and give up its lease with ``tso beacon`` and to
+              read ``tso status``. It does not allow ``tso fail``,
+              ``tso config`` or ``tso rm``.
+
 ``profile rbd-read-only`` (Manager and OSD)
 
 :Description: Gives a user read-only permissions to RBD images. The Manager cap

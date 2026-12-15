@@ -820,3 +820,105 @@ def test_deploy_smb_container(cephadm_fs, funkypatch):
     assert '-e SAMBA_CONTAINER_ID=smb1' in runfile_lines[-1]
     assert '-e \'SAMBACC_CONFIG=["http://localhost:9876/smb.json"]\'' in runfile_lines[-1]
     assert '--publish' in runfile_lines[-1]
+
+
+def _deploy_tso(fsid, tcp_ports='9280'):
+    with with_cephadm_ctx([]) as ctx:
+        ctx.container_engine = mock_podman()
+        ctx.fsid = fsid
+        ctx.name = 'tso.default.host1.abcdef'
+        ctx.image = 'quay.io/ceph/ceph:latest'
+        ctx.reconfig = False
+        ctx.tcp_ports = tcp_ports
+        ctx.config_blobs = {
+            'config': 'XXXXXXX',
+            'keyring': 'YYYYYY',
+        }
+        _cephadm._common_deploy(ctx)
+
+
+def test_deploy_tso_container(cephadm_fs, funkypatch):
+    mocks = _common_patches(funkypatch)
+    _firewalld = mocks['Firewalld']
+    funkypatch.patch('cephadmlib.file_utils.make_run_dir')
+    _port_in_use = funkypatch.patch('cephadm.port_in_use')
+    _port_in_use.return_value = False
+    fsid = 'b01dbeef-701d-9abe-0000-e1e5a47004a7'
+    _deploy_tso(fsid)
+
+    basedir = pathlib.Path(f'/var/lib/ceph/{fsid}/tso.default.host1.abcdef')
+    with open(basedir / 'unit.run') as f:
+        runfile_lines = f.read().splitlines()
+    assert runfile_lines[-1].endswith(
+        'quay.io/ceph/ceph:latest -n client.tso.default.host1.abcdef -f'
+        ' --setuser ceph --setgroup ceph --default-log-to-file=false'
+        ' --default-log-to-journald=true --default-log-to-stderr=false'
+    )
+    assert '--entrypoint /usr/bin/ceph-tso' in runfile_lines[-1]
+    assert '--net=host' in runfile_lines[-1]
+    assert (
+        f'-v {basedir}/keyring:/etc/ceph/ceph.client.tso.default.host1.abcdef.keyring '
+        in runfile_lines[-1]
+    )
+    assert f'-v {basedir}/config:/etc/ceph/ceph.conf:z' in runfile_lines[-1]
+    # the port is checked and opened for TCP and for UDP
+    socket_kinds = [c.args[2] if len(c.args) > 2 else None
+                    for c in _port_in_use.call_args_list]
+    assert socket_kinds == [None, _cephadm.socket.SOCK_DGRAM]
+    assert _firewalld().open_ports.call_args_list == [
+        mock.call([9280]),
+        mock.call([9280], protocol='udp'),
+    ]
+    with open(basedir / 'unit.meta') as f:
+        assert json.load(f)['ports'] == [9280]
+
+
+def test_deploy_tso_udp_port_in_use(cephadm_fs, funkypatch):
+    _common_patches(funkypatch)
+    funkypatch.patch('cephadmlib.file_utils.make_run_dir')
+    _port_in_use = funkypatch.patch('cephadm.port_in_use')
+    # TCP free, UDP taken
+    _port_in_use.side_effect = lambda ctx, ep, *kind: bool(kind)
+    fsid = 'b01dbeef-701d-9abe-0000-e1e5a47004a7'
+    import pytest
+    with pytest.raises(_cephadm.Error, match='TCP/UDP Port.*required for tso'):
+        _deploy_tso(fsid)
+
+
+def test_rm_tso_closes_tcp_and_udp(cephadm_fs, funkypatch):
+    funkypatch.patch('shutil.rmtree')  # fakefs + shutil.rmtree breaks on py3.12
+    mocks = _common_patches(funkypatch)
+    _firewalld = mocks['Firewalld']
+    funkypatch.patch('cephadmlib.file_utils.make_run_dir')
+    funkypatch.patch('cephadm.port_in_use').return_value = False
+    fsid = 'b01dbeef-701d-9abe-0000-e1e5a47004a7'
+    _deploy_tso(fsid)
+    with with_cephadm_ctx([]) as ctx:
+        ctx.container_engine = mock_podman()
+        ctx.fsid = fsid
+        ctx.name = 'tso.default.host1.abcdef'
+        ctx.tcp_ports = '9280'
+        _cephadm.command_rm_daemon(ctx)
+    assert _firewalld().close_ports.call_args_list == [
+        mock.call([9280]),
+        mock.call([9280], protocol='udp'),
+    ]
+
+
+def test_firewalld_open_udp_port(funkypatch):
+    from cephadmlib.firewalld import Firewalld
+
+    _call = funkypatch.patch('cephadmlib.firewalld.call')
+    # --query-port: not open yet; --add-port: succeeds
+    _call.side_effect = lambda ctx, cmd, **kw: ('', '', 1 if '--query-port' in cmd else 0)
+    fw = Firewalld.__new__(Firewalld)
+    fw.ctx = None
+    fw.available = True
+    fw.cmd = 'firewall-cmd'
+    fw.open_ports([9280], protocol='udp')
+    fw.open_ports([9280])
+    added = [c.args[1] for c in _call.call_args_list if '--add-port' in c.args[1]]
+    assert added == [
+        ['firewall-cmd', '--permanent', '--add-port', '9280/udp'],
+        ['firewall-cmd', '--permanent', '--add-port', '9280/tcp'],
+    ]

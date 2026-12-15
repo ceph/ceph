@@ -368,6 +368,40 @@ leader plus hot standbys):
      --advertise-addr 10.0.0.11:9280 \
      --udp-threads 4
 
+Every command-line option has a configuration option of the same meaning
+(``tso_domain``, ``tso_bind_addr``, ``tso_advertise_addr``, ``tso_member_id``,
+``tso_eligible``, ``tso_lease_ttl_ms``, ``tso_window_ms``, ``tso_seq_window``,
+``tso_heartbeat_ms``, ``tso_udp_threads``), so a daemon can be configured
+entirely in ``ceph.conf`` or the configuration database. Without
+``tso_member_id`` the member id is ``<entity>-<hostname>-<pid>``, which
+changes with every restart; give each daemon a fixed one.
+
+To deploy with cephadm, see :ref:`cephadm-tso`.
+
+**Manual deployment with systemd.** The packages ship ``ceph-tso@.service``
+and ``ceph-tso.target`` (part of ``ceph.target``). The instance name is the
+CephX id, so ``ceph-tso@tso.a`` runs as ``client.tso.a`` and reads its key
+from ``/etc/ceph/ceph.client.tso.a.keyring``. On each daemon host:
+
+.. code-block:: sh
+
+   ID=tso.$(hostname -s)
+   ceph auth get-or-create client.$ID mon 'profile tso' \
+     -o /etc/ceph/ceph.client.$ID.keyring
+   chown ceph:ceph /etc/ceph/ceph.client.$ID.keyring
+
+   ceph config set client.$ID tso_domain default
+   ceph config set client.$ID tso_member_id $(hostname -s)
+   ceph config set client.$ID tso_advertise_addr 10.0.0.11:9280   # this host
+
+   systemctl enable --now ceph-tso@$ID
+
+``tso_bind_addr`` defaults to ``0.0.0.0:9280``; open that port for both UDP
+and TCP in the firewall. Settings shared by all daemons of a domain can be set
+once, for example ``ceph config set client.tso tso_domain default``. A daemon
+stopped with ``systemctl stop`` gives up its lease, and a standby takes over
+at once. Log files are ``/var/log/ceph/ceph-client.tso.<id>.log``.
+
 **CephX capabilities:**
 
 * ``ceph-tso`` daemons require only ``mon 'allow profile tso'`` (which grants

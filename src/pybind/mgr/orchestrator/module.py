@@ -19,7 +19,7 @@ except ImportError:
 
 from ceph.deployment.inventory import Device  # noqa: F401; pylint: disable=unused-variable
 from ceph.deployment.drive_group import DriveGroupSpec, DeviceSelection, OSDMethod, OSDType
-from ceph.deployment.service_spec import PlacementSpec, ServiceSpec, service_spec_allow_invalid_from_json, TracingSpec
+from ceph.deployment.service_spec import PlacementSpec, ServiceSpec, service_spec_allow_invalid_from_json, TracingSpec, TSOSpec
 from ceph.deployment.hostspec import SpecValidationError
 from ceph.deployment.utils import unwrap_ipv6
 from ceph.utils import datetime_now
@@ -204,6 +204,7 @@ class ServiceType(enum.Enum):
     jaeger_agent = 'jaeger-agent'
     jaeger_collector = 'jaeger-collector'
     jaeger_query = 'jaeger-query'
+    tso = 'tso'
 
 
 class ServiceAction(enum.Enum):
@@ -2176,6 +2177,36 @@ Usage:
         spec = MDSSpec(
             service_type='mds',
             service_id=fs_name,
+            placement=PlacementSpec.from_string(placement),
+            unmanaged=unmanaged,
+            preview_only=dry_run)
+
+        spec.validate()  # force any validation exceptions to be caught correctly
+
+        return self._apply_misc([spec], dry_run, format, no_overwrite)
+
+    @OrchestratorCLICommand.Write('orch apply tso')
+    def _apply_tso(self,
+                   svc_id: str,
+                   placement: Optional[str] = None,
+                   _end_positional_: int = 0,
+                   domain: Optional[str] = None,
+                   port: Optional[int] = None,
+                   networks: Optional[List[str]] = None,
+                   dry_run: bool = False,
+                   format: Format = Format.plain,
+                   unmanaged: bool = False,
+                   no_overwrite: bool = False,
+                   inbuf: Optional[str] = None) -> HandleCommandResult:
+        """Deploy ceph-tso daemons for a TSO domain (default domain: svc_id)"""
+        if inbuf:
+            raise OrchestratorValidationError('unrecognized command -i; -h or --help for usage')
+
+        spec = TSOSpec(
+            service_id=svc_id,
+            domain=domain,
+            port=port,
+            networks=networks,
             placement=PlacementSpec.from_string(placement),
             unmanaged=unmanaged,
             preview_only=dry_run)

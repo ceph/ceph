@@ -2113,6 +2113,11 @@ class CephadmUpgrade:
                 if not self._wait_for_ok_to_stop(d, known_ok_to_stop):
                     return False, to_upgrade
 
+            if d.daemon_type == 'tso':
+                # waits until another member of the domain is registered
+                if not self._wait_for_ok_to_stop(d, known_ok_to_stop):
+                    return False, to_upgrade
+
             if d.daemon_type == 'mds' and self._enough_mds_for_ok_to_stop(d):
                 # When fail_fs is set to true, all MDS daemons will be moved to
                 # up:standby state. ok-to-stop would then warn with "It is NOT
