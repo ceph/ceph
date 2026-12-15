@@ -239,7 +239,6 @@
   of the key/value store). They surface automatically as ``ceph_mon_*``
   Prometheus metrics via the ``prometheus`` mgr module and ``ceph-exporter``,
   enabling trending of Monitor DB growth and filesystem free space.
-  enabling trending of mon DB growth and filesystem free space.
 * RGW: Application credential access rules are now enforced for Swift API
   requests authenticated via Keystone. When a token belongs to an application
   credential that carries access rules, RGW validates each request against those
