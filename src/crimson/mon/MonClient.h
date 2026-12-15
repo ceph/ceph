@@ -65,6 +65,10 @@ class Client : public crimson::net::Dispatcher,
   MonMap monmap;
   bool ready_to_send = false;
   seastar::shared_ptr<Connection> active_con;
+  // The latest mon session that authenticated, kept between sessions to
+  // build the authorizers for non-mon peers, as classic keeps its `auth`.
+  // See: https://tracker.ceph.com/issues/84623
+  seastar::shared_ptr<Connection> auth_con;
   std::vector<seastar::shared_ptr<Connection>> pending_conns;
   // set when _finish_auth() makes a pending connection the active one, and
   // taken by the one reopen_session() that then opens its session
