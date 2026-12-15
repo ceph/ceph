@@ -586,7 +586,8 @@ int RGWOwnerStatsCache::fetch_stats_from_storage(const rgw_owner& owner,
 {
   ceph::real_time synced; // ignored
   ceph::real_time updated; // ignored
-  int r = driver->load_stats(dpp, y, owner, stats, synced, updated);
+  // Owner quota covers regular and vector buckets, so use the combined total.
+  int r = rgw_load_owner_stats(dpp, y, driver, owner, stats, synced, updated);
   if (r < 0) {
     ldpp_dout(dpp, 0) << "could not read stats for owner " << owner << dendl;
     return r;
@@ -643,40 +644,64 @@ static int get_owner_tenant(const DoutPrefixProvider* dpp,
 int RGWOwnerStatsCache::sync_owner(const DoutPrefixProvider *dpp,
                                    const rgw_owner& owner, optional_yield y)
 {
-  RGWStorageStats stats;
-  ceph::real_time last_stats_sync;
-  ceph::real_time last_stats_update;
-
-  int ret = driver->load_stats(dpp, y, owner, stats, last_stats_sync, last_stats_update);
-  if (ret < 0) {
-    ldpp_dout(dpp, 5) << "ERROR: can't read owner stats: ret=" << ret << dendl;
-    return ret;
-  }
-
-  if (!driver->ctx()->_conf->rgw_user_quota_sync_idle_users &&
-      last_stats_update < last_stats_sync) {
-    ldpp_dout(dpp, 20) << "owner is idle, not doing a full sync (owner=" << owner << ")" << dendl;
-    return 0;
-  }
-
-  real_time when_need_full_sync = last_stats_sync;
-  when_need_full_sync += make_timespan(driver->ctx()->_conf->rgw_user_quota_sync_wait_time);
-  
-  // check if enough time passed since last full sync
-  if (when_need_full_sync > ceph::real_clock::now()) {
-    return 0;
-  }
+  // Regular (S3) and native vector buckets keep their per-owner stats in
+  // separate objects. Decide and sync each namespace independently, so a write
+  // to one does not force a full re-sync of the other.
+  auto need_full_sync = [&](ceph::real_time last_stats_sync,
+                            ceph::real_time last_stats_update) {
+    if (!driver->ctx()->_conf->rgw_user_quota_sync_idle_users &&
+        last_stats_update < last_stats_sync) {
+      return false;  // owner is idle in this namespace
+    }
+    real_time when_need_full_sync = last_stats_sync;
+    when_need_full_sync += make_timespan(driver->ctx()->_conf->rgw_user_quota_sync_wait_time);
+    // check if enough time passed since last full sync
+    return when_need_full_sync <= ceph::real_clock::now();
+  };
 
   std::string tenant;
-  ret = get_owner_tenant(dpp, y, driver, owner, tenant);
+  int ret = get_owner_tenant(dpp, y, driver, owner, tenant);
   if (ret < 0) {
     return ret;
   }
 
-  ret = rgw_sync_all_stats(dpp, y, driver, owner, tenant);
-  if (ret < 0) {
-    ldpp_dout(dpp, 0) << "ERROR: failed user stats sync, ret=" << ret << dendl;
-    return ret;
+  // regular (S3) buckets
+  {
+    RGWStorageStats stats;
+    ceph::real_time last_stats_sync, last_stats_update;
+    ret = driver->load_stats(dpp, y, owner, stats, last_stats_sync, last_stats_update);
+    if (ret < 0) {
+      ldpp_dout(dpp, 5) << "ERROR: can't read owner stats: ret=" << ret << dendl;
+      return ret;
+    }
+    if (need_full_sync(last_stats_sync, last_stats_update)) {
+      ret = rgw_sync_bucket_stats(dpp, y, driver, owner, tenant);
+      if (ret < 0) {
+        ldpp_dout(dpp, 0) << "ERROR: failed owner stats sync, ret=" << ret << dendl;
+        return ret;
+      }
+    }
+  }
+
+  // native vector buckets
+  {
+    RGWStorageStats stats;
+    ceph::real_time last_stats_sync, last_stats_update;
+    ret = driver->load_vector_stats(dpp, y, owner, stats, last_stats_sync, last_stats_update);
+    if (ret == -ENOTSUP) {
+      return 0;  // backend without vector-bucket support
+    }
+    if (ret < 0) {
+      ldpp_dout(dpp, 5) << "ERROR: can't read owner vector stats: ret=" << ret << dendl;
+      return ret;
+    }
+    if (need_full_sync(last_stats_sync, last_stats_update)) {
+      ret = rgw_sync_vector_bucket_stats(dpp, y, driver, owner, tenant);
+      if (ret < 0) {
+        ldpp_dout(dpp, 0) << "ERROR: failed owner vector stats sync, ret=" << ret << dendl;
+        return ret;
+      }
+    }
   }
 
   return 0;

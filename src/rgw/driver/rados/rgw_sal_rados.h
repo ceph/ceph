@@ -182,6 +182,12 @@ class RadosStore : public StoreDriver {
                    RGWStorageStats& stats,
                    ceph::real_time& last_synced,
                    ceph::real_time& last_updated) override;
+    int load_vector_stats(const DoutPrefixProvider* dpp,
+                          optional_yield y,
+                          const rgw_owner& owner,
+                          RGWStorageStats& stats,
+                          ceph::real_time& last_synced,
+                          ceph::real_time& last_updated) override;
     int load_stats_async(const DoutPrefixProvider* dpp,
                          const rgw_owner& owner,
                          boost::intrusive_ptr<ReadStatsCB> cb) override;
@@ -191,6 +197,9 @@ class RadosStore : public StoreDriver {
     int complete_flush_stats(const DoutPrefixProvider* dpp,
                              optional_yield y,
                              const rgw_owner& owner) override;
+    int complete_flush_vector_stats(const DoutPrefixProvider* dpp,
+                                    optional_yield y,
+                                    const rgw_owner& owner) override;
 
     int load_owner_by_email(const DoutPrefixProvider* dpp,
                             optional_yield y,
@@ -435,7 +444,7 @@ class RadosStore : public StoreDriver {
     int list_vector_buckets(const DoutPrefixProvider* dpp,
 			     const rgw_owner& owner, const std::string& ns,
 			     const std::string& marker, const std::string& end_marker,
-			     uint64_t max, BucketList& listing,
+			     uint64_t max, bool need_stats, BucketList& listing,
 			     optional_yield y) override;
 
     virtual void shutdown(void) override;
@@ -848,9 +857,6 @@ class RadosVectorBucket : public RadosBucket {
     }
     int put_info(const DoutPrefixProvider* dpp, bool exclusive, ceph::real_time mtime, optional_yield y) override;
     int try_refresh_info(const DoutPrefixProvider* dpp, ceph::real_time* pmtime, optional_yield y) override;
-    // Ownership changes must also update the vector entrypoint and owner list.
-    int chown(const DoutPrefixProvider* dpp, const rgw_owner& new_owner,
-              const std::string& new_owner_name, optional_yield y) override { return -ENOTSUP; }
 
   private:
     int link(const DoutPrefixProvider* dpp, const rgw_owner& new_owner, optional_yield y, bool update_entrypoint = true, RGWObjVersionTracker* objv = nullptr);

@@ -374,14 +374,22 @@ class Driver {
                                const RGWAccountInfo& info,
                                RGWObjVersionTracker& objv) = 0;
 
-    /** Load cumulative bucket storage stats for the given owner */
+    /** Load cumulative stats of the owner's regular (S3) buckets */
     virtual int load_stats(const DoutPrefixProvider* dpp,
                            optional_yield y,
                            const rgw_owner& owner,
                            RGWStorageStats& stats,
                            ceph::real_time& last_synced,
                            ceph::real_time& last_updated) = 0;
-    /** Load owner storage stats asynchronously */
+    /** Load cumulative stats of the owner's native vector buckets. **/
+    virtual int load_vector_stats(const DoutPrefixProvider* dpp,
+                                  optional_yield y,
+                                  const rgw_owner& owner,
+                                  RGWStorageStats& stats,
+                                  ceph::real_time& last_synced,
+                                  ceph::real_time& last_updated) = 0;
+    /** Load owner storage stats asynchronously. Combines the regular and vector
+     * namespaces so the quota cache sees the owner's total usage. */
     virtual int load_stats_async(const DoutPrefixProvider* dpp,
                                  const rgw_owner& owner,
                                  boost::intrusive_ptr<ReadStatsCB> cb) = 0;
@@ -389,10 +397,14 @@ class Driver {
     virtual int reset_stats(const DoutPrefixProvider *dpp,
                             optional_yield y,
                             const rgw_owner& owner) = 0;
-    /** Finish syncing owner stats by updating last_synced timestamp */
+    /** Finish syncing the owner's regular-bucket stats (updates last_synced) */
     virtual int complete_flush_stats(const DoutPrefixProvider* dpp,
                                      optional_yield y,
                                      const rgw_owner& owner) = 0;
+    /** Finish syncing the owner's vector-bucket stats (updates last_synced) */
+    virtual int complete_flush_vector_stats(const DoutPrefixProvider* dpp,
+                                            optional_yield y,
+                                            const rgw_owner& owner) = 0;
 
     /** Look up the owner (user or account) for the given email address */
     virtual int load_owner_by_email(const DoutPrefixProvider* dpp,
@@ -742,7 +754,7 @@ class Driver {
     virtual int list_vector_buckets(const DoutPrefixProvider* dpp,
 			     const rgw_owner& owner, const std::string& ns,
 			     const std::string& marker, const std::string& end_marker,
-			     uint64_t max, BucketList& buckets,
+			     uint64_t max, bool need_stats, BucketList& buckets,
 			     optional_yield y) = 0;
 
     /** Shut down background tasks, to be called while Asio is running. */

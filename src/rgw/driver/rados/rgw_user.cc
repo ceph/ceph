@@ -1903,7 +1903,7 @@ int RGWUser::execute_remove(const DoutPrefixProvider *dpp, RGWUserAdminOpState& 
   do {
     ret = driver->list_vector_buckets(dpp, user->get_id(), user->get_tenant(),
                                       vector_listing.next_marker, string(),
-                                      max_buckets, vector_listing, y);
+                                      max_buckets, false, vector_listing, y);
     if (ret == -ENOTSUP) {
       // backend has no vector-bucket support (ex: dbstore)
       break;
@@ -2371,8 +2371,8 @@ int RGWUserAdminOp_User::info(const DoutPrefixProvider *dpp,
   if (op_state.fetch_stats) {
     ceph::real_time last_synced; // ignored
     ceph::real_time last_updated; // ignored
-    int ret = driver->load_stats(dpp, y, owner, stats,
-                                 last_synced, last_updated);
+    int ret = rgw_load_owner_stats(dpp, y, driver, owner, stats,
+                                   last_synced, last_updated);
     if (ret < 0 && ret != -ENOENT) {
       return ret;
     }

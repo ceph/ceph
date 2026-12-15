@@ -143,6 +143,80 @@ storage.
    The LanceDB files of a vector bucket that is owned by an account are stored
    in the backing bucket under a prefix, which is the ID of the account.
 
+Quotas, Statistics, and Usage
+-----------------------------
+
+Native vector buckets support bucket quotas and count against their owner's
+user or account quota.
+
+Vector quotas are enforced once, at the start of each ``PutVectors`` and
+``CreateIndex`` operation, by comparing the current usage of the bucket that
+stores the data against the effective bucket and owner quotas.
+For native storage, RGW uses the vector bucket's usage and quota. When a
+separate S3 bucket stores the vector data, RGW uses that bucket's usage and quota.
+RGW checks only byte usage for these operations because compaction can
+change the number of underlying storage objects. A write can take the bucket or
+its owner over its byte quota. RGW rejects subsequent writes while usage exceeds
+either byte limit.
+
+Two RGW configuration options set service-wide limits on index and vector counts
+for every backend. ``rgw_s3vector_max_indexes_per_bucket`` is checked by
+``CreateIndex`` and ``rgw_s3vector_max_vectors_per_index`` by ``PutVectors``.
+Set either to ``0`` to disable that limit.
+
+.. confval:: rgw_s3vector_max_indexes_per_bucket
+.. confval:: rgw_s3vector_max_vectors_per_index
+
+Storage quotas and service limits are checked only for the S3 Vectors operations
+described above. Background tasks such as reindexing, compaction, and index
+maintenance do not perform these checks and are not stopped or aborted for
+exceeding a quota or limit. These tasks may increase or decrease storage usage,
+which affects quota checks on subsequent ``CreateIndex`` and ``PutVectors``
+requests.
+
+Use ``--vector`` to select vector buckets for listing, statistics,
+quotas, ownership changes, and usage commands. For example::
+
+   radosgw-admin bucket stats --bucket=my-vectors --vector
+   radosgw-admin quota set --bucket=my-vectors --vector --max-size=1G
+   radosgw-admin quota enable --bucket=my-vectors --vector
+   radosgw-admin user stats --uid=owner --sync-stats
+
+User and account statistics include both S3 and native vector storage.
+``--sync-stats`` refreshes both.
+
+A vector bucket is identified by its name within a namespace: the owning
+account for an account-owned bucket, or the owner's tenant otherwise. (Regular
+S3 buckets are always namespaced by tenant, including when an account owns
+them.) Select the namespace of a vector bucket as follows:
+
+* account-owned: ``--account-id=ACCOUNT_ID``
+* user-owned in a named tenant: the ``TENANT/my-vectors`` prefix (or
+  ``--tenant=TENANT`` together with ``--uid``)
+* user-owned in the default tenant: just the bucket name
+
+For example, to get statistics for the vector bucket ``my-vectors``::
+
+   radosgw-admin bucket stats --bucket=my-vectors --account-id=ACCOUNT_ID --vector
+   radosgw-admin bucket stats --bucket=TENANT/my-vectors --vector
+   radosgw-admin bucket stats --bucket=my-vectors --vector
+
+To list an account's vector buckets, run
+``radosgw-admin bucket list --account-id=ACCOUNT_ID --vector``.
+
+``bucket chown --bucket=my-vectors --uid=new-owner --vector`` changes ownership
+within the same tenant. Moving a vector bucket into another tenant or account
+namespace is not supported.
+
+Use ``usage show`` or ``usage trim`` with
+``--bucket=my-vectors --vector`` for user-owned vector buckets usage.
+
+Use ``bucket rm --bucket=my-vectors --vector`` to remove an empty vector bucket.
+Add ``--purge-objects`` to remove its indexes and data as well. Select the
+namespace with ``--account-id`` or ``--tenant`` as above. Removal applies only
+to the local zone and does not delete a separate S3 backing bucket. Vector
+removal does not support ``--bypass-gc`` or ``--inconsistent-index``.
+
 Multisite
 ---------
 
