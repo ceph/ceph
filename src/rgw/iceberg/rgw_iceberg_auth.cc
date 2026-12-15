@@ -49,7 +49,7 @@ Effect eval_identity_policies(const DoutPrefixProvider* dpp,
 
 Effect eval_single_resource_policy(const DoutPrefixProvider* dpp,
                                    CephContext* cct,
-                                   const std::string& tenant,
+                                   const std::string& owner_account_id,
                                    const std::string& policy_json,
                                    const rgw::IAM::Environment& env,
                                    const rgw::auth::Identity* identity,
@@ -60,7 +60,8 @@ Effect eval_single_resource_policy(const DoutPrefixProvider* dpp,
     return Effect::Pass;
   }
   try {
-    Policy p(cct, &tenant, policy_json, false);
+    const std::string* scope = owner_account_id.empty() ? nullptr : &owner_account_id;
+    Policy p(cct, scope, policy_json, false);
     if (identity) {
       return p.eval(dpp, env, *identity, action, resource_arn, matched_principal);
     }
@@ -241,7 +242,7 @@ bool authorize_s3tables(const DoutPrefixProvider* dpp,
   // 3. Resource policies (Table Bucket policy + Table policy)
   boost::optional<rgw::auth::Principal> tb_princ;
   const Effect tb_eff = eval_single_resource_policy(
-      dpp, cct, caller.tenant, req.table_bucket_policy_json,
+      dpp, cct, req.resource_owner_account_id, req.table_bucket_policy_json,
       env, caller.identity, req.action, *parsed_arn, tb_princ);
   if (tb_eff == Effect::Deny) {
     return false;
@@ -249,7 +250,7 @@ bool authorize_s3tables(const DoutPrefixProvider* dpp,
 
   boost::optional<rgw::auth::Principal> tbl_princ;
   const Effect tbl_eff = eval_single_resource_policy(
-      dpp, cct, caller.tenant, req.table_policy_json,
+      dpp, cct, req.resource_owner_account_id, req.table_policy_json,
       env, caller.identity, req.action, *parsed_arn, tbl_princ);
   if (tbl_eff == Effect::Deny) {
     return false;
@@ -306,7 +307,7 @@ bool authorize_s3tables(const DoutPrefixProvider* dpp,
 }
 
 bool validate_resource_policy_json(CephContext* cct,
-                                   const std::string& tenant,
+                                   const std::string& owner_account_id,
                                    const std::string& policy_json,
                                    std::string* err) {
   if (policy_json.empty()) {
@@ -314,7 +315,8 @@ bool validate_resource_policy_json(CephContext* cct,
     return false;
   }
   try {
-    Policy p(cct, &tenant, policy_json, false);
+    const std::string* scope = owner_account_id.empty() ? nullptr : &owner_account_id;
+    Policy p(cct, scope, policy_json, false);
     if (p.statements.empty()) {
       if (err) *err = "Resource policy must contain at least one Statement";
       return false;

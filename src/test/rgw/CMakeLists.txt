@@ -660,3 +660,12 @@ target_include_directories(unittest_rgw_sts_jwks
   SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/src/rgw")
 target_link_libraries(unittest_rgw_sts_jwks
   ceph-common ${UNITTEST_LIBS})
+
+if(WITH_RADOSGW_ICEBERG AND WITH_RADOSGW_RADOS)
+  add_executable(unittest_rgw_iceberg
+    test_rgw_iceberg.cc
+    $<TARGET_OBJECTS:unit-main>)
+  add_ceph_unittest(unittest_rgw_iceberg --no-config-file)
+  target_link_libraries(unittest_rgw_iceberg
+    rgw_common ${rgw_libs} global ${UNITTEST_LIBS})
+endif()

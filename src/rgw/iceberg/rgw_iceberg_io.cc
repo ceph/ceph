@@ -14,6 +14,8 @@
 #include "rgw_common.h"
 #include "rgw_req_context.h"
 #include "rgw_sal.h"
+#include "driver/rados/rgw_sal_rados.h"
+#include "services/svc_zone.h"
 
 #define dout_subsys ceph_subsys_rgw
 
@@ -150,6 +152,16 @@ int ManagedObjectStore::ensure_backing_bucket(
     auto& zg = zone->get_zonegroup();
     params.zonegroup_id = zg.get_id();
     params.placement_rule.name = zg.get_default_placement_name();
+  }
+  if (driver_->get_name() == "rados") {
+    auto* rados_store = static_cast<rgw::sal::RadosStore*>(driver_);
+    const auto& zp = rados_store->svc()->zone->get_zone_params();
+    params.zone_placement = rgw::find_zone_placement(dpp, zp, params.placement_rule);
+    if (!params.zone_placement) {
+      ldpp_dout(dpp, 2) << "iceberg: zone placement not found for rule '"
+                        << params.placement_rule.name << "'" << dendl;
+      return -EINVAL;
+    }
   }
   params.policy.create_default(owner, owner_display_name);
 

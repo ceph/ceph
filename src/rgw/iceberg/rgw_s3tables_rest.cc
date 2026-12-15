@@ -839,6 +839,8 @@ public:
   int init(rgw::sal::Driver* driver, req_state* s, rgw::io::BasicClient* cio) override {
     s->dialect = "s3tables";
     s->prot_flags = RGW_REST_S3;
+    s->info.args.set(s->info.request_params);
+    s->info.args.parse(s);
     int r = RGWHandler_REST::allocate_formatter(s, RGWFormat::JSON, true);
     if (r < 0) {
       return r;

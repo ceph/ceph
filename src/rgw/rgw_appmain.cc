@@ -778,7 +778,8 @@ void rgw::AppMain::init_iceberg()
   if (!flight_addr.empty()) {
     const std::string tls_cert = g_conf().get_val<std::string>("rgw_iceberg_flight_tls_cert");
     const std::string tls_key = g_conf().get_val<std::string>("rgw_iceberg_flight_tls_key");
-    const uint64_t txn_timeout = g_conf().get_val<uint64_t>("rgw_iceberg_txn_idle_timeout");
+    const uint64_t txn_timeout = static_cast<uint64_t>(
+        g_conf().get_val<std::chrono::seconds>("rgw_iceberg_txn_idle_timeout").count());
     iceberg_flight = std::make_unique<rgw::iceberg::FlightServerHost>(
         dpp->get_cct(), dpp, iceberg_catalog.get());
     if (iceberg_flight->start(flight_addr, tls_cert, tls_key, txn_timeout) < 0) {

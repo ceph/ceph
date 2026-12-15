@@ -5498,6 +5498,13 @@ options:
   min: 0
   services:
   - rgw
+- name: rgw_iceberg_enabled
+  type: bool
+  level: advanced
+  desc: Enable the S3 Tables Control Plane and Apache Iceberg REST Catalog APIs
+  default: false
+  services:
+  - rgw
 - name: rgw_iceberg_prefix
   type: str
   level: advanced
@@ -5519,6 +5526,15 @@ options:
   level: advanced
   desc: Run an embedded librados-tso Server inside radosgw for catalog transactions
   default: false
+  services:
+  - rgw
+- name: rgw_iceberg_default_format_version
+  type: uint
+  level: advanced
+  desc: Default Apache Iceberg table format version (1, 2, or 3)
+  default: 2
+  min: 1
+  max: 3
   services:
   - rgw
 - name: rgw_iceberg_commit_retries
@@ -5553,6 +5569,14 @@ options:
   min: 1
   services:
   - rgw
+- name: rgw_iceberg_gc_interval
+  type: uint
+  level: advanced
+  desc: Interval in seconds between background Percolator MVCC GC sweeps (0 disables)
+  default: 300
+  min: 0
+  services:
+  - rgw
 - name: rgw_iceberg_history_retention
   type: secs
   level: advanced
@@ -5564,8 +5588,8 @@ options:
 - name: rgw_iceberg_metadata_cache_size
   type: uint
   level: advanced
-  desc: Maximum number of immutable Iceberg metadata JSON documents cached per RGW
-  default: 10000
+  desc: Maximum byte capacity of immutable Iceberg metadata JSON LRU cache per RGW
+  default: 67108864
   min: 0
   services:
   - rgw

@@ -3049,6 +3049,7 @@ fn sql_type_to_iceberg(dt: &SqlDataType) -> Result<Type, Status> {
 mod tests {
     use super::*;
     use crate::metadata;
+    use arrow_array::Array;
     use arrow_flight::sql::client::FlightSqlServiceClient;
     use tonic::transport::Endpoint;
 
@@ -3499,5 +3500,104 @@ mod tests {
 
         let _ = tx.send(());
         srv_task.await.unwrap();
+    }
+
+    /// Live end-to-end Arrow Flight SQL client test against a running radosgw instance.
+    /// Run with: RGW_LIVE_FLIGHT_URL=http://127.0.0.1:8815 RGW_LIVE_FLIGHT_TOKEN=<tok> \
+    ///           cargo test -- --ignored test_live_rgw_flight_sql
+    #[tokio::test]
+    #[ignore]
+    async fn test_live_rgw_flight_sql() {
+        let url = std::env::var("RGW_LIVE_FLIGHT_URL")
+            .unwrap_or_else(|_| "http://127.0.0.1:8815".to_string());
+        let token = std::env::var("RGW_LIVE_FLIGHT_TOKEN")
+            .expect("RGW_LIVE_FLIGHT_TOKEN env var required");
+
+        let channel = Endpoint::from_shared(url).unwrap().connect().await.unwrap();
+        let mut client = FlightSqlServiceClient::new(channel);
+        client.set_token(token);
+
+        // 1. GetCatalogs -> must include 'analytics' created via S3 Tables REST
+        let cat_info = client.get_catalogs().await.unwrap();
+        let cat_batches = fetch_all_batches(&mut client, cat_info).await;
+        let cats: Vec<String> = cat_batches
+            .iter()
+            .flat_map(|b| {
+                let col = b.column(0).as_any().downcast_ref::<StringArray>().unwrap();
+                (0..col.len()).map(|i| col.value(i).to_string()).collect::<Vec<_>>()
+            })
+            .collect();
+        assert!(cats.contains(&"analytics".to_string()), "catalogs={cats:?}");
+
+        // 2. SELECT * FROM sales.INFORMATION_SCHEMA.TABLES -> sees 'events' & 'orders'
+        let info = client
+            .execute(
+                "SELECT table_name, table_schema, format FROM sales.INFORMATION_SCHEMA.TABLES ORDER BY table_name".to_string(),
+                None,
+            )
+            .await
+            .unwrap();
+        let batches = fetch_all_batches(&mut client, info).await;
+        let names: Vec<String> = batches
+            .iter()
+            .flat_map(|b| {
+                let col = b.column(0).as_any().downcast_ref::<StringArray>().unwrap();
+                (0..col.len()).map(|i| col.value(i).to_string()).collect::<Vec<_>>()
+            })
+            .collect();
+        assert!(names.contains(&"orders".to_string()), "tables={names:?}");
+        assert!(names.contains(&"events".to_string()), "tables={names:?}");
+
+        // 3. SELECT FROM sales.INFORMATION_SCHEMA.COLUMNS
+        let cinfo = client
+            .execute(
+                "SELECT column_name, data_type FROM sales.INFORMATION_SCHEMA.COLUMNS WHERE table_name = 'orders' ORDER BY ordinal_position".to_string(),
+                None,
+            )
+            .await
+            .unwrap();
+        let cbatches = fetch_all_batches(&mut client, cinfo).await;
+        let cols: Vec<String> = cbatches
+            .iter()
+            .flat_map(|b| {
+                let col = b.column(0).as_any().downcast_ref::<StringArray>().unwrap();
+                (0..col.len()).map(|i| col.value(i).to_string()).collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(cols, vec!["id".to_string(), "amount".to_string()]);
+
+        // 4. CREATE TABLE + ALTER TABLE ADD COLUMN + DESCRIBE + DROP TABLE over live Percolator
+        client
+            .execute_update(
+                "CREATE TABLE sales.flight_created (k BIGINT NOT NULL, v STRING)".to_string(),
+                None,
+            )
+            .await
+            .unwrap();
+        client
+            .execute_update(
+                "ALTER TABLE sales.flight_created ADD COLUMN score DOUBLE".to_string(),
+                None,
+            )
+            .await
+            .unwrap();
+        let dinfo = client
+            .execute("DESCRIBE sales.flight_created".to_string(), None)
+            .await
+            .unwrap();
+        let dbatches = fetch_all_batches(&mut client, dinfo).await;
+        assert_eq!(dbatches[0].num_rows(), 3);
+
+        // 5. User-table SELECT must be UNIMPLEMENTED
+        let err = client
+            .execute("SELECT * FROM sales.flight_created".to_string(), None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("not supported"), "err={err}");
+
+        client
+            .execute_update("DROP TABLE sales.flight_created".to_string(), None)
+            .await
+            .unwrap();
     }
 }

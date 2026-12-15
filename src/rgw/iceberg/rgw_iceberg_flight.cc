@@ -140,6 +140,22 @@ std::string format_string_map_json(const std::map<std::string, std::string>& m) 
   return out;
 }
 
+void decode_json_string_map(JSONObj* parent, const char* field,
+                            std::map<std::string, std::string>& out) {
+  if (!parent) return;
+  JSONObj* obj = parent->find_obj(field);
+  if (!obj || !obj->is_object()) return;
+  auto iter = obj->find_first();
+  for (; !iter.end(); ++iter) {
+    JSONObj* child = *iter;
+    if (child) {
+      std::string v;
+      decode_json_obj(v, child);
+      out[child->get_name()] = std::move(v);
+    }
+  }
+}
+
 } // anonymous namespace
 
 FlightServerHost::FlightServerHost(CephContext* cct,
@@ -457,7 +473,7 @@ int32_t FlightServerHost::handle_catalog_call(std::string_view caller_json,
   }
 
   if (action == "mint_flight_token") {
-    const uint64_t ttl = cct_->_conf.get_val<uint64_t>("rgw_iceberg_vended_cred_ttl");
+    const uint64_t ttl = cct_->_conf.get_val<uint64_t>("rgw_iceberg_credentials_duration");
     const std::string tok = mint_flight_bearer_token(cct_, caller, std::clamp<uint64_t>(ttl, 60, 3600));
     out_resp_json = fmt::format("{{\"access_token\":{}}}", json_quote(tok));
     return 200;
@@ -513,7 +529,7 @@ int32_t FlightServerHost::handle_catalog_call(std::string_view caller_json,
     std::vector<std::string> levels;
     std::map<std::string, std::string> props;
     (void)JSONDecoder::decode_json("namespace", levels, &jp);
-    (void)JSONDecoder::decode_json("properties", props, &jp);
+    decode_json_string_map(&jp, "properties", props);
     NamespaceRecord rec;
     auto err = catalog_->create_namespace(dpp_, caller, tb_ref, levels, props, null_yield, rec);
     if (!err.ok()) {

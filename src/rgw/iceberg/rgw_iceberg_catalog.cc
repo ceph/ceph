@@ -253,7 +253,7 @@ int CatalogService::init() {
   obj_store_ = std::make_unique<ManagedObjectStore>(driver_, cache_bytes);
 
   const std::string tso_domain = cct_->_conf.get_val<std::string>("rgw_iceberg_tso_domain");
-  const bool embedded_tso = cct_->_conf.get_val<bool>("rgw_iceberg_tso_embedded");
+  const bool embedded_tso = cct_->_conf.get_val<bool>("rgw_iceberg_embedded_tso");
 
   if (embedded_tso) {
     rados::tso::ServerConfig scfg;
@@ -302,7 +302,8 @@ int CatalogService::init() {
   }
 
   const uint64_t gc_interval = cct_->_conf.get_val<uint64_t>("rgw_iceberg_gc_interval");
-  const uint64_t gc_retention = cct_->_conf.get_val<uint64_t>("rgw_iceberg_gc_retention");
+  const uint64_t gc_retention = static_cast<uint64_t>(
+      cct_->_conf.get_val<std::chrono::seconds>("rgw_iceberg_history_retention").count());
   if (gc_interval > 0) {
     gc_worker_ = std::make_unique<CatalogGcWorker>(
         cct_, rados_, percolator_.get(), pool_spec_, gc_interval, gc_retention,
@@ -783,7 +784,7 @@ CatalogError CatalogService::put_table_bucket_policy(
     }
 
     std::string perr;
-    if (!validate_resource_policy_json(cct_, tb.tenant, policy_json, &perr)) {
+    if (!validate_resource_policy_json(cct_, tb.account_id, policy_json, &perr)) {
       return CatalogError::bad_request(fmt::format("Invalid resource policy: {}", perr));
     }
 
@@ -1456,7 +1457,7 @@ CatalogError CatalogService::create_table_iceberg(
       out_res.table_bucket = tb;
       if (want_vended_creds) {
         VendedCredentials vc;
-        uint64_t ttl = cct_->_conf.get_val<uint64_t>("rgw_iceberg_vended_cred_ttl");
+        uint64_t ttl = cct_->_conf.get_val<uint64_t>("rgw_iceberg_credentials_duration");
         if (mint_table_credentials(dpp, cct_, caller, tb, ns_levels, table_name, ent, ttl, vc) == 0) {
           out_res.vended_credentials = std::move(vc);
         }
@@ -1559,7 +1560,7 @@ CatalogError CatalogService::create_table_iceberg(
     out_res.table_bucket = tb;
     if (want_vended_creds) {
       VendedCredentials vc;
-      uint64_t ttl = cct_->_conf.get_val<uint64_t>("rgw_iceberg_vended_cred_ttl");
+      uint64_t ttl = cct_->_conf.get_val<uint64_t>("rgw_iceberg_credentials_duration");
       if (mint_table_credentials(dpp, cct_, caller, tb, ns_levels, table_name,
                                  out_res.entity, ttl, vc) == 0) {
         out_res.vended_credentials = std::move(vc);
@@ -1846,7 +1847,7 @@ CatalogError CatalogService::load_table(
 
     if (want_vended_creds) {
       VendedCredentials vc;
-      uint64_t ttl = cct_->_conf.get_val<uint64_t>("rgw_iceberg_vended_cred_ttl");
+      uint64_t ttl = cct_->_conf.get_val<uint64_t>("rgw_iceberg_credentials_duration");
       int cr = mint_table_credentials(
           dpp, cct_, caller, out_res.table_bucket, ns_levels, table_name,
           out_res.entity, ttl, vc);
@@ -3172,7 +3173,7 @@ CatalogError CatalogService::put_table_policy(
     if (!err.ok()) return err;
 
     std::string perr;
-    if (!validate_resource_policy_json(cct_, tb.tenant, policy_json, &perr)) {
+    if (!validate_resource_policy_json(cct_, tb.account_id, policy_json, &perr)) {
       return CatalogError::bad_request(fmt::format("Invalid resource policy: {}", perr));
     }
 
@@ -3343,7 +3344,7 @@ CatalogError CatalogService::get_table_credentials(
       audit->table_uuid = ent.table_uuid;
     }
 
-    const uint64_t ttl = cct_->_conf.get_val<uint64_t>("rgw_iceberg_vended_cred_ttl");
+    const uint64_t ttl = cct_->_conf.get_val<uint64_t>("rgw_iceberg_credentials_duration");
     int cr = mint_table_credentials(
         dpp, cct_, caller, tb, ns_levels, table_name, ent, ttl, out_creds);
     if (cr == -EACCES) {

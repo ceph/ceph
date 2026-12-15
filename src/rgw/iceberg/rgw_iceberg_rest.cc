@@ -63,6 +63,22 @@ std::string format_string_map(const std::map<std::string, std::string>& m) {
   return out;
 }
 
+void decode_json_string_map(JSONObj* parent, const char* field,
+                            std::map<std::string, std::string>& out) {
+  if (!parent) return;
+  JSONObj* obj = parent->find_obj(field);
+  if (!obj || !obj->is_object()) return;
+  auto iter = obj->find_first();
+  for (; !iter.end(); ++iter) {
+    JSONObj* child = *iter;
+    if (child) {
+      std::string v;
+      decode_json_obj(v, child);
+      out[child->get_name()] = std::move(v);
+    }
+  }
+}
+
 std::string detect_s3_endpoint(const req_state* s) {
   if (!s || !s->info.env) return {};
   const char* host = s->info.env->get("HTTP_HOST");
@@ -353,7 +369,7 @@ public:
       }
 
       case IcebergRoute::MINT_FLIGHT_TOKEN: {
-        const uint64_t ttl = s->cct->_conf.get_val<uint64_t>("rgw_iceberg_vended_cred_ttl");
+        const uint64_t ttl = s->cct->_conf.get_val<uint64_t>("rgw_iceberg_credentials_duration");
         const uint64_t clamped_ttl = std::clamp<uint64_t>(ttl, 60, 3600);
         uint64_t exp_sec = 0;
         const std::string tok = mint_flight_bearer_token(s->cct, caller, clamped_ttl, &exp_sec);
@@ -409,7 +425,7 @@ public:
           return;
         }
         std::map<std::string, std::string> props;
-        (void)JSONDecoder::decode_json("properties", props, &jp);
+        decode_json_string_map(&jp, "properties", props);
 
         NamespaceRecord rec;
         result_ = svc->create_namespace(
@@ -460,7 +476,7 @@ public:
         std::vector<std::string> removals;
         std::map<std::string, std::string> updates;
         (void)JSONDecoder::decode_json("removals", removals, &jp);
-        (void)JSONDecoder::decode_json("updates", updates, &jp);
+        decode_json_string_map(&jp, "updates", updates);
 
         NamespacePropertiesUpdateResult ures;
         result_ = svc->update_namespace_properties(
@@ -747,6 +763,8 @@ public:
   int init(rgw::sal::Driver* driver, req_state* s, rgw::io::BasicClient* cio) override {
     s->dialect = "iceberg";
     s->prot_flags = RGW_REST_S3;
+    s->info.args.set(s->info.request_params);
+    s->info.args.parse(s);
     int r = RGWHandler_REST::allocate_formatter(s, RGWFormat::JSON, true);
     if (r < 0) return r;
     r = RGWHandler_REST::init(driver, s, cio);

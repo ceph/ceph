@@ -72,7 +72,7 @@ bool authorize_s3tables(const DoutPrefixProvider* dpp,
 
 // Validate an S3 Tables Table Bucket or Table resource policy JSON document.
 bool validate_resource_policy_json(CephContext* cct,
-                                   const std::string& tenant,
+                                   const std::string& owner_account_id,
                                    const std::string& policy_json,
                                    std::string* err = nullptr);
 
