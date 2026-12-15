@@ -146,6 +146,52 @@ peering (including A -> B -> A primary flaps) via three invariants:
    ``calc_min_ts > op.max_commit_ts``, it rejects Async Commit / 1PC on that
    participant and falls back to classic 2PC.
 
+   A 2PC fallback on a single-object transaction leaves a lock on what is
+   often a hot key, and the writers that wait on it come back with windows
+   that the commits made meanwhile have overtaken, so they fall back too and
+   the next writers wait on their locks: under contention on one key most
+   transactions left 1PC this way (measured with 16 writers adding to one
+   counter: 74% fell back, nearly all right after a lock wait). Two rules
+   break the loop:
+
+   * **Refusal instead of fallback.** A 1PC prewrite may set
+     ``refuse_one_pc_bound`` (``PrewriteOp`` struct_v 2). When the bound is the
+     only reason not to commit in 1PC (the Concurrency Manager is synced) the
+     OSD answers ``STATUS_ONE_PC_BOUND`` (27) and writes nothing, with no ADD
+     results; the check sits where the bound check is, after every
+     idempotent return and the age backstop. Nothing of the transaction
+     exists yet, so the client reserves a new window and sends the prewrite
+     again with the same ``start_ts``; after
+     ``ClientConfig::one_pc_bound_retries`` refusals (default 3, 0 disables
+     the flag) it sends it without the flag and falls back as before. An
+     unsynced Concurrency Manager and the fresh-object guard fall back as
+     before. The refusal changes nothing, so it adds no state to reason
+     about; the P model's 1PC writers use it (``oneBoundRefuse``).
+   * **A fresh window after a lock wait.** After any wait on, or resolution
+     of, a lock (primary or secondary prewrite), the client reserves a new
+     window before sending the prewrite again. The window only has to be
+     allocated before the commit is acknowledged, which it is.
+
+   A transaction that gives up after answers that left nothing on the
+   primary (a refusal, a lock it waited on too long) reports ``ABORTED``
+   without writing a rollback record. Nothing of it can appear later,
+   because of how RADOS runs an op and how the class runs a prewrite:
+
+   * The client takes only the reply to the latest attempt of an op. An
+     earlier attempt that wrote is in the PG log, and the later attempt is
+     answered from that entry (``OPERATION_RETURNVEC`` keeps the reply
+     there) instead of being run again; an earlier attempt that wrote
+     nothing left nothing.
+   * An attempt addressed to an earlier interval is dropped by the OSD
+     that receives it, and a write that an old primary still had in flight
+     cannot complete once the new interval is active.
+   * A prewrite writes all of its locks or none, and it answers from its
+     own locks when it finds them. So an answer that says "nothing
+     written" means that no attempt of that prewrite wrote anything.
+
+   This holds for answers only. An op the client gave up waiting for
+   (a client-side timeout) may still run: that outcome is ``UNKNOWN``.
+
 Recovery Safety Mechanisms
 ==========================
 
@@ -430,6 +476,68 @@ whose OMAP holds a foreign ``L:`` key fails with ``-EIO`` and stops pass 1 for
 that pool; locks on objects with a locator key are not resolved (they lower
 the effective safe point instead).
 
+Atomic add
+==========
+
+A prewrite mutation of type ``LOCK_ADD`` (4) carries an 8-byte little-endian
+signed delta. It is never stored: the OSD turns it into an ordinary ``PUT``
+of ``base + delta``, where ``base`` is the key's newest data version whatever
+its commit timestamp (0 if the key is missing or its newest version is a
+``DELETE``). The rules, and why each is needed (the P model in
+``src/percolator/model`` checks them; the test names are in its README):
+
+* **No write-write conflict for the ADD key.** Phase A does not set
+  ``found_ww_conflict`` for a version committed above ``start_ts``, because
+  the base is that newer version, not the snapshot's. Concurrent adds to one
+  key therefore never abort each other; they serialize on the key's lock (a
+  2PC/Async Commit ADD waits for, or resolves, an earlier lock like any
+  writer) or, in 1PC, on the OSD's op order. The walk itself still goes down
+  to ``start_ts``, so the transaction's own commit or rollback record is
+  found and a re-sent prewrite gets its earlier answer (the model's
+  ``tcKvAddBuggySkipWalk`` drops this and is caught).
+* **Computed only after every idempotent return.** A prewrite that finds the
+  transaction's own lock, commit or rollback record answers from it and never
+  recomputes ``base + delta``: the own lock and commit record hold the value
+  the first prewrite computed, and the reply carries it. Recomputing on a
+  retry after other adds committed would report (and, after a rollback by a
+  resolver, could write) a different value (``tcKvAddBuggyReapplyOnRetry``).
+* **The base is the newest version, not the one at ``start_ts``.** Reading at
+  ``start_ts`` would lose every add committed between ``start_ts`` and the
+  prewrite (``tcKvAddBuggyBaseAtStart``).
+* **Locks stay exclusive.** The stored lock is an ordinary ``LOCK_PUT`` that
+  holds the result, so every reader, resolver, ``check_txn_status``,
+  ``commit``, ``rollback`` and GC path treats it as a PUT and needs no change.
+  A shared ADD lock would let two adds compute from the same base
+  (``tcKvAddBuggySharedLocks``).
+* **commit_ts above the base version.** The lock's ``min_commit_ts``, the 1PC
+  commit timestamp and the Async Commit ``min_commit_ts`` are raised to at
+  least ``base_cts + 1``. While the Concurrency Manager is synced its
+  ``max_ts`` is already at or above every commit timestamp on the object, so
+  this is defence in depth; the model's ``tcKvAddBuggyNoRaise`` survives for
+  that reason, and a 2PC commit timestamp comes from the TSO after the
+  prewrite anyway.
+* **Refusals write nothing.** A base that is not 8 bytes is answered
+  ``STATUS_ADD_BAD_BASE`` (25, client ``-EBADMSG``) and a sum that overflows
+  int64 ``STATUS_ADD_OVERFLOW`` (26, client ``-ERANGE``), both naming the key in
+  ``conflict_key``, before Phase C writes anything.
+* **No assertions.** An ADD mutation with an ``assert_mode`` other than
+  ``ASSERT_NONE``, or a delta that is not 8 bytes, is refused with
+  ``-EINVAL``. An assertion is decided by the newest version below
+  ``start_ts`` while the ADD's base is the newest version of all; rather than
+  give the pair a meaning that differs between them, the combination is
+  refused. (``Txn::add`` folded onto a ``put()`` that carried an assertion
+  becomes a ``PUT`` and keeps it.)
+
+The reply (``PrewriteReply`` struct_v 2) carries the computed values, in the
+order of the op's ADD mutations, when there are at most three of them:
+37 bytes + 1 + 8 per value, at most 62, inside ``osd_max_write_op_reply_len``.
+With more, the reply carries none and the client reads them after commit with
+the read-only ``txn_values`` method, which returns what the transaction's
+commit records hold. A re-sent prewrite answers with the values of its own
+locks or commit records.
+
+A mutation type added after a release needs a release gate before clients send it.
+
 Wire Protocol & Stock 64-Byte Returnvec Compatibility
 =====================================================
 
@@ -454,7 +562,8 @@ OSD configuration override:
   ``get_lock`` method. (Returned inline, the lock would put a copy of up to
   4,096 secondary keys into the PG log with every status check.)
 
-  * ``PrewriteReply`` (``STATUS_OK``): 37 bytes
+  * ``PrewriteReply`` (``STATUS_OK``): 37 bytes, + 1 + 8 per ADD result
+    (at most three, 62 bytes)
   * ``CheckTxnStatusReply`` (rollback or 2PC bump): 32 bytes
   * ``SyncMaxTsReply``: 24 bytes
   * ``CheckSecondaryLocksReply``: 23 bytes

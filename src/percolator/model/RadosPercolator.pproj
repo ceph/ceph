@@ -8,6 +8,12 @@
     <PFile>./PSpec/SafetySpecs.p</PFile>
     <PFile>./PTst/TestDriver.p</PFile>
     <PFile>./PTst/TestCases.p</PFile>
+    <PFile>./PSrc/KvTypes.p</PFile>
+    <PFile>./PSrc/KvObject.p</PFile>
+    <PFile>./PSrc/KvClient.p</PFile>
+    <PFile>./PSpec/KvSpecs.p</PFile>
+    <PFile>./PTst/KvTestDriver.p</PFile>
+    <PFile>./PTst/KvTestCases.p</PFile>
   </InputFiles>
   <OutputDir>./PGenerated/</OutputDir>
 </Project>

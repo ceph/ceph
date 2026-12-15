@@ -29,6 +29,15 @@
 //     multipart upload) that GC has to remove. Needs a short
 //     osd_percolator_max_txn_age / osd_percolator_gc_safety_margin to reclaim
 //     anything within the run.
+//   - With --counters, every transfer also adds 1 (Txn::add) to an atomic
+//     counter "n" on each account it touches and to a global counter
+//     (bank.global / "transfers"), next to read-modify-write PUT counters that
+//     count the same thing under ordinary write-write conflicts: "m" on each
+//     touched account and "f" on the transfer's first account. Every snapshot
+//     read checks n == m on every account and transfers == the sum of f. As the
+//     global counter makes every transfer a multi-object transaction, 10% of
+//     the writer ops are then single-object "ticks" (n += 1 by add, m += 1 by
+//     read-modify-write) that commit with 1PC.
 
 #include <algorithm>
 #include <atomic>
@@ -70,7 +79,26 @@ struct Config {
   uint64_t txn_ttl_ms = 2000;
   bool require_all_modes = true;
   int gc_interval_sec = 0;  // 0: no GC during the run
+  bool counters = false;
 };
+
+const char* kGlobalOid = "bank.global";
+
+int64_t counter_of(const ceph::bufferlist& bl, bool found, bool& ok) {
+  if (!found) return 0;
+  if (bl.length() != 8) {
+    ok = false;
+    return 0;
+  }
+  uint64_t u = 0;
+  auto it = bl.cbegin();
+  for (int i = 0; i < 8; ++i) {
+    char c;
+    it.copy(1, &c);
+    u |= static_cast<uint64_t>(static_cast<uint8_t>(c)) << (8 * i);
+  }
+  return static_cast<int64_t>(u);
+}
 
 uint64_t now_mono_ns() {
   using namespace std::chrono;
@@ -129,6 +157,7 @@ Config parse_args(int argc, char** argv) {
     else if (k == "--no-create-pool") c.create_pool = false;
     else if (k == "--no-require-all-modes") c.require_all_modes = false;
     else if (k == "--gc-interval") c.gc_interval_sec = std::atoi(next().c_str());
+    else if (k == "--counters") c.counters = true;
   }
   if (c.seed == 0) {
     c.seed = now_mono_ns() ^ 0x9E3779B97F4A7C15ULL;
@@ -187,6 +216,11 @@ int main(int argc, char** argv) {
     int r = cli.run([&](Txn& txn) -> int {
       int rc = txn.put_str(cfg.pool, oid, "checking", std::to_string(cfg.initial_checking));
       if (rc < 0) return rc;
+      if (cfg.counters) {
+        rc = txn.put_str(cfg.pool, oid, "m", "0");
+        if (rc == 0) rc = txn.put_str(cfg.pool, oid, "f", "0");
+        if (rc < 0) return rc;
+      }
       return txn.put_str(cfg.pool, oid, "savings", std::to_string(cfg.initial_savings));
     }, 10);
     if (r < 0) {
@@ -223,6 +257,33 @@ int main(int argc, char** argv) {
   std::atomic<uint64_t> write_aborted{0}, write_unknown{0};
   std::atomic<uint64_t> read_ok{0}, read_err{0};
   std::atomic<uint64_t> conservation_violations{0}, neg_balance_violations{0};
+  std::atomic<uint64_t> counter_violations{0}, counter_transfers{0}, counter_ticks{0};
+  // --counters: n += 1 (add) and m += 1 (read-modify-write) on `oid`.
+  auto count_touch = [&](Txn& txn, const std::string& oid) -> int {
+    ceph::bufferlist bm;
+    bool fm = false;
+    int64_t m = 0;
+    int r = txn.get(cfg.pool, oid, "m", bm, fm);
+    if (r < 0) return r;
+    if (!fm || !parse_i64(bm, m)) return -EIO;
+    r = txn.put_str(cfg.pool, oid, "m", std::to_string(m + 1));
+    return r < 0 ? r : txn.add(cfg.pool, oid, "n", 1);
+  };
+  // --counters: a transfer over `oids` (the first one counts it in "f").
+  auto count_transfer = [&](Txn& txn, const std::vector<std::string>& oids) -> int {
+    for (const auto& oid : oids) {
+      int r = count_touch(txn, oid);
+      if (r < 0) return r;
+    }
+    ceph::bufferlist bf;
+    bool ff = false;
+    int64_t f = 0;
+    int r = txn.get(cfg.pool, oids[0], "f", bf, ff);
+    if (r < 0) return r;
+    if (!ff || !parse_i64(bf, f)) return -EIO;
+    r = txn.put_str(cfg.pool, oids[0], "f", std::to_string(f + 1));
+    return r < 0 ? r : txn.add(cfg.pool, kGlobalOid, "transfers", 1);
+  };
   // Errors that must never happen, GC or not: a lock whose transaction's fate
   // GC destroyed.
   std::atomic<uint64_t> unrecoverable{0};
@@ -239,6 +300,7 @@ int main(int argc, char** argv) {
         const uint64_t op_id = next_op_id.fetch_add(1, std::memory_order_relaxed);
         const int pick = static_cast<int>(rng() % 10);
         // 20% 1PC (intra-account checking<->savings), 50% Async Commit (2-3 accts), 30% forced 2PC (2-3 accts)
+        const bool is_tick = cfg.counters && pick == 0;
         const bool is_1pc_shape = (pick < 2);
         const bool want_async = (pick >= 2 && pick < 7);
         const bool three_acct = (!is_1pc_shape && (rng() % 3 == 0) && cfg.num_accounts >= 3);
@@ -260,7 +322,11 @@ int main(int argc, char** argv) {
           continue;
         }
 
-        if (is_1pc_shape) {
+        bool wrote = false;
+        std::vector<std::string> touched;
+        if (is_tick) {
+          r = count_touch(*txn, acct_oid(static_cast<int>(rng() % cfg.num_accounts)));
+        } else if (is_1pc_shape) {
           int a = static_cast<int>(rng() % cfg.num_accounts);
           std::string oid = acct_oid(a);
           ceph::bufferlist bc, bs;
@@ -273,10 +339,13 @@ int main(int argc, char** argv) {
             if (cval >= amt) {
               r = txn->put_str(cfg.pool, oid, "checking", std::to_string(cval - amt));
               if (r == 0) r = txn->put_str(cfg.pool, oid, "savings", std::to_string(sval + amt));
+              wrote = true;
             } else if (sval >= amt) {
               r = txn->put_str(cfg.pool, oid, "checking", std::to_string(cval + amt));
               if (r == 0) r = txn->put_str(cfg.pool, oid, "savings", std::to_string(sval - amt));
+              wrote = true;
             }
+            touched = {oid};
           } else if (r == 0) {
             r = -EIO;
           }
@@ -305,12 +374,18 @@ int main(int argc, char** argv) {
               if (r == 0 && c >= 0) {
                 r = txn->put_str(cfg.pool, acct_oid(c), "checking", std::to_string(vc + amt2));
               }
+              wrote = true;
+              touched = {acct_oid(a), acct_oid(b)};
+              if (c >= 0) touched.push_back(acct_oid(c));
             }
           } else if (r == 0) {
             r = -EIO;
           }
         }
 
+        if (r == 0 && cfg.counters && wrote && !is_tick) {
+          r = count_transfer(*txn, touched);
+        }
         if (r == 0) {
           r = txn->commit();
         } else {
@@ -320,6 +395,10 @@ int main(int argc, char** argv) {
         const uint64_t end_ns = now_mono_ns();
         const TxnStats& st = txn->stats();
 
+        if (r == 0 && st.outcome == TxnOutcome::COMMITTED && cfg.counters) {
+          if (is_tick) counter_ticks.fetch_add(1, std::memory_order_relaxed);
+          else if (wrote) counter_transfers.fetch_add(1, std::memory_order_relaxed);
+        }
         if (r == 0 && st.outcome == TxnOutcome::COMMITTED) {
           const char* mode_s = st.used_one_pc ? "1pc" : (st.used_async_commit ? "async" : "2pc");
           if (st.used_one_pc) ok_1pc.fetch_add(1, std::memory_order_relaxed);
@@ -359,7 +438,7 @@ int main(int argc, char** argv) {
           log_event(op_id, cid, "read", "failed", now_mono_ns(), 0, 0, "begin_err", r);
           continue;
         }
-        int64_t sum = 0;
+        int64_t sum = 0, f_sum = 0;
         bool bad = false;
         for (int a = 0; a < cfg.num_accounts; ++a) {
           ceph::bufferlist bc, bs;
@@ -378,6 +457,43 @@ int main(int argc, char** argv) {
             neg_balance_violations.fetch_add(1, std::memory_order_relaxed);
           }
           sum += vc + vs;
+          if (cfg.counters) {
+            ceph::bufferlist bn, bm, bf;
+            bool fn = false, fm = false, ff = false;
+            r = rtxn->get(cfg.pool, acct_oid(a), "n", bn, fn);
+            if (r == 0) r = rtxn->get(cfg.pool, acct_oid(a), "m", bm, fm);
+            if (r == 0) r = rtxn->get(cfg.pool, acct_oid(a), "f", bf, ff);
+            if (r < 0) { bad = true; break; }
+            bool ok = true;
+            const int64_t n = counter_of(bn, fn, ok);
+            int64_t m = 0, f = 0;
+            if (!fm || !ff || !parse_i64(bm, m) || !parse_i64(bf, f) || !ok) {
+              bad = true;
+              r = -EIO;
+              break;
+            }
+            if (n != m) {
+              counter_violations.fetch_add(1, std::memory_order_relaxed);
+              std::cerr << "COUNTER VIOLATION at read_ts=" << rtxn->start_ts() << " "
+                        << acct_oid(a) << " n=" << n << " m=" << m << "\n";
+            }
+            f_sum += f;
+          }
+        }
+        if (!bad && cfg.counters) {
+          ceph::bufferlist bg;
+          bool fg = false;
+          r = rtxn->get(cfg.pool, kGlobalOid, "transfers", bg, fg);
+          bool ok = true;
+          const int64_t g = (r == 0) ? counter_of(bg, fg, ok) : 0;
+          if (r < 0 || !ok) {
+            bad = true;
+            if (r == 0) r = -EIO;
+          } else if (g != f_sum) {
+            counter_violations.fetch_add(1, std::memory_order_relaxed);
+            std::cerr << "COUNTER VIOLATION at read_ts=" << rtxn->start_ts()
+                      << " transfers=" << g << " sum(f)=" << f_sum << "\n";
+          }
         }
         const uint64_t end_ns = now_mono_ns();
         if (bad) {
@@ -559,7 +675,38 @@ int main(int argc, char** argv) {
                       gc_versions_removed.load() > 0 &&
                       (short_horizon ? gc_objects_removed.load() > 0
                                      : gc_objects_kept_recent.load() > 0));
-  const bool pass = (conservation_violations.load() == 0 &&
+  // --counters: the final quiescent state, all counters against the commits
+  // acknowledged above (a write with an UNKNOWN outcome may or may not count).
+  int64_t final_transfers = -1, final_n_sum = -1;
+  if (cfg.counters) {
+    std::unique_ptr<Txn> ftxn;
+    if (cli.begin_read_only(ftxn) == 0) {
+      ceph::bufferlist bg;
+      bool fg = false, ok = true;
+      if (ftxn->get(cfg.pool, kGlobalOid, "transfers", bg, fg) == 0) {
+        final_transfers = counter_of(bg, fg, ok);
+      }
+      int64_t ns = 0;
+      for (int a = 0; a < cfg.num_accounts && ok; ++a) {
+        ceph::bufferlist bn;
+        bool fn = false;
+        if (ftxn->get(cfg.pool, acct_oid(a), "n", bn, fn) < 0) { ok = false; break; }
+        ns += counter_of(bn, fn, ok);
+      }
+      if (ok) final_n_sum = ns;
+    }
+    const int64_t unk = static_cast<int64_t>(write_unknown.load());
+    const int64_t acked = static_cast<int64_t>(counter_transfers.load());
+    if (final_transfers < acked || final_transfers > acked + unk || final_n_sum < 0) {
+      counter_violations.fetch_add(1, std::memory_order_relaxed);
+      std::cerr << "COUNTER VIOLATION at the end: transfers=" << final_transfers
+                << " acknowledged=" << acked << " unknown=" << unk << "\n";
+    }
+  }
+  const bool counters_ok = !cfg.counters ||
+                           (counter_violations.load() == 0 && counter_transfers.load() > 0 &&
+                            counter_ticks.load() > 0);
+  const bool pass = (conservation_violations.load() == 0 && counters_ok &&
                      neg_balance_violations.load() == 0 &&
                      ext_consistency_violations == 0 &&
                      unrecoverable.load() == 0 &&
@@ -582,6 +729,11 @@ int main(int argc, char** argv) {
             << ",\"neg_balance_violations\":" << neg_balance_violations.load()
             << ",\"ext_consistency_violations\":" << ext_consistency_violations
             << ",\"unrecoverable\":" << unrecoverable.load()
+            << ",\"counters\":" << (cfg.counters ? 1 : 0)
+            << ",\"counter_violations\":" << counter_violations.load()
+            << ",\"counter_transfers\":" << counter_transfers.load()
+            << ",\"counter_ticks\":" << counter_ticks.load()
+            << ",\"final_transfers\":" << final_transfers
             << ",\"gc_interval_sec\":" << cfg.gc_interval_sec
             << ",\"gc_runs\":" << gc_runs.load()
             << ",\"gc_failures\":" << gc_failures.load()

@@ -997,6 +997,55 @@ int cls_percolator_sync_max_ts(cls_method_context_t hctx, bufferlist* in, buffer
 // GC safe point some keys' records may be collected and others kept, so the
 // first key proves nothing. walk_failed: the walk of some key's write
 // records gave up (-E2BIG) before it could tell.
+// The values an idempotent prewrite answer reports for the op's ADD keys: from
+// the transaction's own lock, else its own commit record, never recomputed.
+// Left empty when there are more than kMaxInlineAddResults of them or one of
+// them is not found.
+int own_add_results(cls_method_context_t hctx, const PrewriteOp& op, std::vector<int64_t>& out) {
+  out.clear();
+  for (const auto& mut : op.mutations) {
+    if (mut.lock_type != LOCK_ADD) continue;
+    if (out.size() >= kMaxInlineAddResults) {
+      out.clear();
+      return 0;
+    }
+    LockRecord lk;
+    bool has_lk = false;
+    int r = read_lock(hctx, mut.key, lk, has_lk);
+    if (r < 0) return r;
+    bufferlist val;
+    if (has_lk && lk.start_ts == op.start_ts && lk.has_short_value) {
+      val = lk.short_value;
+    } else {
+      TxnRecordKind kind = TxnRecordKind::NONE;
+      uint64_t cts = 0;
+      r = find_txn_write_record(hctx, mut.key, op.start_ts, kind, cts);
+      if (r == -E2BIG) {
+        out.clear(); // the result stays readable with txn_values only if found
+        return 0;
+      }
+      if (r < 0) return r;
+      WriteRecord w;
+      bool has_w = false;
+      if (kind == TxnRecordKind::COMMITTED) {
+        r = read_write_at(hctx, mut.key, cts, w, has_w);
+        if (r < 0) return r;
+      }
+      if (!has_w || !w.has_short_value) {
+        out.clear();
+        return 0;
+      }
+      val = w.short_value;
+    }
+    if (val.length() != kAddValueLen) {
+      out.clear();
+      return 0;
+    }
+    out.push_back(decode_add_value(val));
+  }
+  return 0;
+}
+
 struct OwnTrace {
   size_t locked = 0;           // keys holding the transaction's own lock
   uint64_t commit_ts = 0;      // of its commit record(s), 0: none
@@ -1067,7 +1116,15 @@ int cls_percolator_prewrite(cls_method_context_t hctx, bufferlist* in, bufferlis
         return -EINVAL;
       }
       if (mut.lock_type != LOCK_PUT && mut.lock_type != LOCK_DELETE &&
-          mut.lock_type != LOCK_ONLY) {
+          mut.lock_type != LOCK_ONLY && mut.lock_type != LOCK_ADD) {
+        return -EINVAL;
+      }
+      // ADD: an 8-byte delta, and no existence assertion. An assertion is
+      // decided by the newest version below start_ts, while an ADD's base is
+      // the newest version whatever its commit_ts; the two would disagree, so
+      // the combination is refused rather than given a meaning.
+      if (mut.lock_type == LOCK_ADD &&
+          (mut.value.length() != kAddValueLen || mut.assert_mode != ASSERT_NONE)) {
         return -EINVAL;
       }
       if (mut.assert_mode != ASSERT_NONE && mut.assert_mode != ASSERT_NOT_EXISTS &&
@@ -1113,6 +1170,8 @@ int cls_percolator_prewrite(cls_method_context_t hctx, bufferlist* in, bufferlis
         refused.status = op.try_one_pc ? STATUS_ONE_PC_COMMITTED : STATUS_ALREADY_COMMITTED;
         refused.one_pc_commit_ts = trace.commit_ts;
         refused.min_commit_ts = trace.commit_ts;
+        r = own_add_results(hctx, op, refused.add_results);
+        if (r < 0) return r;
         refused.encode(*out);
         return 0;
       }
@@ -1246,7 +1305,12 @@ int cls_percolator_prewrite(cls_method_context_t hctx, bufferlist* in, bufferlis
               }
               // Record WW conflict but keep scanning down to op.start_ts so
               // an earlier idempotent own commit or rollback is still found.
-              found_ww_conflict = true;
+              // An ADD does not conflict with versions committed after its
+              // start_ts (its base is the newest one), but the walk still goes
+              // down to start_ts for its own commit / rollback record.
+              if (mut.lock_type != LOCK_ADD) {
+                found_ww_conflict = true;
+              }
             }
             return true;
           }
@@ -1322,11 +1386,15 @@ int cls_percolator_prewrite(cls_method_context_t hctx, bufferlist* in, bufferlis
     }
   }
 
-  // Idempotent retry handling (NEVER overwrites live locks or re-locks committed keys):
+  // Idempotent retry handling (NEVER overwrites live locks or re-locks committed keys).
+  // An ADD's result is never recomputed here: the answer carries what the
+  // transaction's own lock or commit record holds.
   if (own_committed_count == op.mutations.size() && own_commit_ts > 0) {
     reply.status = op.try_one_pc ? STATUS_ONE_PC_COMMITTED : STATUS_ALREADY_COMMITTED;
     reply.one_pc_commit_ts = own_commit_ts;
     reply.min_commit_ts = own_commit_ts;
+    int ar = own_add_results(hctx, op, reply.add_results);
+    if (ar < 0) return ar;
     reply.encode(*out);
     return 0;
   }
@@ -1336,6 +1404,8 @@ int cls_percolator_prewrite(cls_method_context_t hctx, bufferlist* in, bufferlis
     reply.status = STATUS_ALREADY_COMMITTED;
     reply.one_pc_commit_ts = own_commit_ts;
     reply.min_commit_ts = own_commit_ts;
+    int ar = own_add_results(hctx, op, reply.add_results);
+    if (ar < 0) return ar;
     reply.encode(*out);
     return 0;
   }
@@ -1346,6 +1416,8 @@ int cls_percolator_prewrite(cls_method_context_t hctx, bufferlist* in, bufferlis
     reply.status = STATUS_OK;
     reply.min_commit_ts = own_lock_max_min_ts;
     reply.fell_back_2pc = own_lock_any_non_async;
+    int ar = own_add_results(hctx, op, reply.add_results);
+    if (ar < 0) return ar;
     reply.encode(*out);
     return 0;
   }
@@ -1365,9 +1437,56 @@ int cls_percolator_prewrite(cls_method_context_t hctx, bufferlist* in, bufferlis
     return 0;
   }
 
+  // ADD: base = the key's newest data version, whatever its commit_ts (none or
+  // a DELETE: 0); the key is written as an ordinary PUT of base + delta. Only
+  // computed here, after every idempotent return, so a retry never recomputes.
+  // The transaction's commit_ts is raised above the base version's (with a
+  // synced Concurrency Manager max_ts already covers it; this also holds
+  // without one).
+  std::map<std::string, bufferlist> add_values;
+  uint64_t add_raise = 0;
+  std::vector<int64_t> add_results;
+  for (const auto& mut : op.mutations) {
+    if (mut.lock_type != LOCK_ADD) continue;
+    bool found = false;
+    uint64_t base_cts = 0;
+    bufferlist base_val;
+    int r = resolve_visible_value(hctx, mut.key, kMaxSafeTs, found, base_cts, base_val);
+    if (r < 0) return r;
+    int64_t base = 0;
+    if (found) {
+      if (base_val.length() != kAddValueLen) {
+        reply.status = STATUS_ADD_BAD_BASE;
+        reply.conflict_key = mut.key;
+        reply.encode(*out);
+        return 0;
+      }
+      base = decode_add_value(base_val);
+    }
+    int64_t result = 0;
+    if (__builtin_add_overflow(base, decode_add_value(mut.value), &result)) {
+      reply.status = STATUS_ADD_OVERFLOW;
+      reply.conflict_key = mut.key;
+      reply.encode(*out);
+      return 0;
+    }
+    if (base_cts > 0) add_raise = std::max(add_raise, sat_inc(base_cts));
+    add_values[mut.key] = encode_add_value(result);
+    add_results.push_back(result);
+  }
+  if (add_results.size() <= kMaxInlineAddResults) {
+    reply.add_results = add_results;
+  }
+  auto value_of = [&](const PrewriteMutation& mut) -> const bufferlist& {
+    return mut.lock_type == LOCK_ADD ? add_values.at(mut.key) : mut.value;
+  };
+  auto stored_lock_type = [](const PrewriteMutation& mut) -> uint8_t {
+    return mut.lock_type == LOCK_ADD ? static_cast<uint8_t>(LOCK_PUT) : mut.lock_type;
+  };
+
   // Phase B: Compute min_commit_ts from Concurrency Manager max_ts for Async Commit / 1PC.
   const uint64_t calc_min_ts =
-      std::max({op.min_commit_ts, sat_inc(op.start_ts), sat_inc(cur_max)});
+      std::max({op.min_commit_ts, sat_inc(op.start_ts), sat_inc(cur_max), add_raise});
   bool do_async = op.use_async_commit;
   bool do_1pc = op.try_one_pc;
 
@@ -1377,6 +1496,17 @@ int cls_percolator_prewrite(cls_method_context_t hctx, bufferlist* in, bufferlis
     do_async = false;
     do_1pc = false;
     reply.fell_back_2pc = true;
+  }
+
+  // A single-object 1PC prewrite over the bound may ask to be refused rather
+  // than leave a 2PC lock behind on what is likely a hot key: nothing written,
+  // no ADD results; the client retries with a fresh max_commit_ts window.
+  if (do_1pc && op.refuse_one_pc_bound && op.max_commit_ts != 0 &&
+      calc_min_ts > op.max_commit_ts) {
+    PrewriteReply refused;
+    refused.status = STATUS_ONE_PC_BOUND;
+    refused.encode(*out);
+    return 0;
   }
 
   // Enforce max_commit_ts TSO clock bound (External Consistency invariant).
@@ -1401,18 +1531,20 @@ int cls_percolator_prewrite(cls_method_context_t hctx, bufferlist* in, bufferlis
       }
 
       WriteRecord w;
-      if (mut.lock_type == LOCK_ONLY) {
+      const uint8_t lt = stored_lock_type(mut);
+      const bufferlist& val = value_of(mut);
+      if (lt == LOCK_ONLY) {
         w.write_type = WRITE_LOCK;
-      } else if (mut.lock_type == LOCK_DELETE) {
+      } else if (lt == LOCK_DELETE) {
         w.write_type = WRITE_DELETE;
       } else {
         w.write_type = WRITE_PUT;
-        if (mut.value.length() <= kShortValueLimit) {
+        if (val.length() <= kShortValueLimit) {
           w.has_short_value = true;
-          w.short_value = mut.value;
+          w.short_value = val;
         } else {
           w.has_short_value = false;
-          bufferlist vcopy = mut.value;
+          bufferlist vcopy = val;
           r = cls_cxx_map_set_val(hctx, data_omap_key(mut.key, op.start_ts), &vcopy);
           if (r < 0) return r;
         }
@@ -1434,7 +1566,7 @@ int cls_percolator_prewrite(cls_method_context_t hctx, bufferlist* in, bufferlis
   const uint64_t prewrite_origin_tso_ms =
       (op.prewrite_ts > 0) ? (op.prewrite_ts >> 18) : (op.start_ts >> 18);
   const uint64_t effective_min_ts =
-      do_async ? calc_min_ts : std::max(op.min_commit_ts, sat_inc(op.start_ts));
+      do_async ? calc_min_ts : std::max({op.min_commit_ts, sat_inc(op.start_ts), add_raise});
   for (const auto& mut : op.mutations) {
     LockRecord lk;
     lk.primary = op.primary;
@@ -1442,20 +1574,21 @@ int cls_percolator_prewrite(cls_method_context_t hctx, bufferlist* in, bufferlis
     lk.ttl_ms = clamped_ttl_ms;
     lk.created_ms = now_ms;
     lk.created_tso_ms = prewrite_origin_tso_ms;
-    lk.lock_type = mut.lock_type;
+    lk.lock_type = stored_lock_type(mut);
     lk.min_commit_ts = effective_min_ts;
     lk.use_async_commit = do_async;
     if (do_async && !op.secondaries.empty() &&
         mut.key == op.primary.key && local_oid == op.primary.oid) {
       lk.secondaries = op.secondaries;
     }
-    if (mut.lock_type == LOCK_PUT) {
-      if (mut.value.length() <= kShortValueLimit) {
+    if (lk.lock_type == LOCK_PUT) {
+      const bufferlist& val = value_of(mut);
+      if (val.length() <= kShortValueLimit) {
         lk.has_short_value = true;
-        lk.short_value = mut.value;
+        lk.short_value = val;
       } else {
         lk.has_short_value = false;
-        bufferlist vcopy = mut.value;
+        bufferlist vcopy = val;
         int dr = cls_cxx_map_set_val(hctx, data_omap_key(mut.key, op.start_ts), &vcopy);
         if (dr < 0) return dr;
       }
@@ -2369,6 +2502,43 @@ int cls_percolator_remove_if_empty(cls_method_context_t hctx, bufferlist* in, bu
   return 0;
 }
 
+int cls_percolator_txn_values(cls_method_context_t hctx, bufferlist* in, bufferlist* out) {
+  TxnValuesOp op;
+  if (!wire::decode_full(*in, op) || !is_valid_start_ts(op.start_ts) || op.keys.empty()) {
+    return -EINVAL;
+  }
+  TxnValuesReply reply;
+  for (const auto& key : op.keys) {
+    if (key.empty() || key.size() > kMaxKeyLen) return -EINVAL;
+    TxnRecordKind kind = TxnRecordKind::NONE;
+    uint64_t cts = 0;
+    int r = find_txn_write_record(hctx, key, op.start_ts, kind, cts);
+    if (r < 0) return r;
+    uint8_t st = STATUS_NOT_FOUND;
+    bufferlist val;
+    if (kind == TxnRecordKind::COMMITTED) {
+      WriteRecord w;
+      bool has_w = false;
+      r = read_write_at(hctx, key, cts, w, has_w);
+      if (r < 0) return r;
+      if (has_w) {
+        bool found = false;
+        uint64_t vcts = 0;
+        if (is_data_write(w.write_type)) {
+          r = load_data_version(hctx, key, cts, w, found, vcts, val);
+          if (r < 0) return r;
+        }
+        st = STATUS_COMMITTED;
+      }
+    }
+    reply.status.push_back(st);
+    reply.commit_ts.push_back(st == STATUS_COMMITTED ? cts : 0);
+    reply.values.push_back(std::move(val));
+  }
+  reply.encode(*out);
+  return 0;
+}
+
 int cls_percolator_get_lock(cls_method_context_t hctx, bufferlist* in, bufferlist* out) {
   GetLockOp op;
   if (!wire::decode_full(*in, op)) {
@@ -2468,6 +2638,7 @@ CLS_INIT(percolator)
   cls_method_handle_t h_resolve_lock;
   cls_method_handle_t h_gc;
   cls_method_handle_t h_get_lock;
+  cls_method_handle_t h_txn_values;
   cls_method_handle_t h_scan_locks;
   cls_method_handle_t h_gc_object;
   cls_method_handle_t h_gc_object_check;
@@ -2487,6 +2658,7 @@ CLS_INIT(percolator)
   cls.register_cxx_method(method::resolve_lock, cls_percolator_resolve_lock, &h_resolve_lock);
   cls.register_cxx_method(method::gc, cls_percolator_gc, &h_gc);
   cls.register_cxx_method(method::get_lock, cls_percolator_get_lock, &h_get_lock);
+  cls.register_cxx_method(method::txn_values, cls_percolator_txn_values, &h_txn_values);
   cls.register_cxx_method(method::scan_locks, cls_percolator_scan_locks, &h_scan_locks);
   cls.register_cxx_method(method::gc_object, cls_percolator_gc_object, &h_gc_object);
   cls.register_cxx_method(method::gc_object_check, cls_percolator_gc_object_check,

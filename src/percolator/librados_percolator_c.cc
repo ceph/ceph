@@ -404,6 +404,43 @@ int rados_percolator_txn_put(
   }
 }
 
+int rados_percolator_txn_add(
+    rados_percolator_txn_t txn,
+    const char* pool,
+    const char* oid,
+    const char* key,
+    int64_t delta) {
+  if (!txn || !pool || !oid || !key) return -EINVAL;
+  try {
+    auto* th = static_cast<CTxnHandle*>(txn);
+    return th->txn->add(pool, oid, key, delta);
+  } catch (const std::bad_alloc&) {
+    return -ENOMEM;
+  } catch (...) {
+    return -EIO;
+  }
+}
+
+int rados_percolator_txn_add_result(
+    rados_percolator_txn_t txn,
+    const char* pool,
+    const char* oid,
+    const char* key,
+    int64_t* out_value) {
+  if (!txn || !pool || !oid || !key || !out_value) return -EINVAL;
+  try {
+    auto* th = static_cast<CTxnHandle*>(txn);
+    int64_t v = 0;
+    int r = th->txn->add_result(pool, oid, key, v);
+    if (r == 0) *out_value = v;
+    return r;
+  } catch (const std::bad_alloc&) {
+    return -ENOMEM;
+  } catch (...) {
+    return -EIO;
+  }
+}
+
 int rados_percolator_txn_del(
     rados_percolator_txn_t txn,
     const char* pool,

@@ -50,6 +50,11 @@ struct Args {
   std::string tso_domain = "default";
   bool create_pool = true;
   std::set<int> only;  // --only 18,22: run just these cases (T22 runs T22-T25, T26 T26-T27)
+  // --bench-counter add|put --writers N --seconds S: counter throughput only.
+  std::string bench;
+  int bench_writers = 16;
+  int bench_seconds = 20;
+  int bench_readers = 0;
 };
 
 Args parse_args(int argc, char** argv) {
@@ -68,6 +73,10 @@ Args parse_args(int argc, char** argv) {
     else if (k == "--pool") a.pool = next();
     else if (k == "--domain" || k == "--tso-domain") a.tso_domain = next();
     else if (k == "--no-create-pool") a.create_pool = false;
+    else if (k == "--bench-counter") a.bench = next();
+    else if (k == "--writers") a.bench_writers = std::atoi(next().c_str());
+    else if (k == "--seconds") a.bench_seconds = std::atoi(next().c_str());
+    else if (k == "--readers") a.bench_readers = std::atoi(next().c_str());
     else if (k == "--only") {
       std::istringstream is(next());
       std::string n;
@@ -825,6 +834,24 @@ int test_c_abi(const Args& args) {
         "c stats");
   ::rados_percolator_txn_destroy(txn);
 
+  // Atomic add through the C ABI: two transactions on one counter.
+  for (int64_t want : {5, 12}) {
+    rados_percolator_txn_t at = nullptr;
+    CHECK(::rados_percolator_txn_begin(pcli, nullptr, &at) == 0, "c add begin");
+    int64_t early = 0;
+    CHECK(::rados_percolator_txn_add(at, args.pool.c_str(), "t9.c.o1", "ctr",
+                                     want == 5 ? 5 : 7) == 0, "c add");
+    CHECK(::rados_percolator_txn_add_result(at, args.pool.c_str(), "t9.c.o1", "ctr", &early) ==
+          -ENOTCONN, "c add_result before commit");
+    CHECK(::rados_percolator_txn_add_result(at, args.pool.c_str(), "t9.c.o1", "ctr", nullptr) ==
+          -EINVAL, "c add_result null out");
+    CHECK(::rados_percolator_txn_commit(at) == 0, "c add commit");
+    int64_t got = 0;
+    CHECK(::rados_percolator_txn_add_result(at, args.pool.c_str(), "t9.c.o1", "ctr", &got) == 0 &&
+          got == want, "c add_result " << got << " want " << want);
+    ::rados_percolator_txn_destroy(at);
+  }
+
   char* out_val = nullptr;
   size_t out_len = 0;
   int found = 0;
@@ -857,7 +884,7 @@ int test_c_abi(const Args& args) {
   ::rados_ioctx_destroy(io);
   ::rados_shutdown(cluster);
 
-  std::cout << "  PASS T9: C ABI (client/txn/snapshot_get/resolve_locks/stats/destroy "
+  std::cout << "  PASS T9: C ABI (client/txn/add/snapshot_get/resolve_locks/stats/destroy "
                "preserves rados_t)\n";
   return 0;
 }
@@ -2850,6 +2877,758 @@ int test_too_old_prewrite_retry(Client& cli, librados::IoCtx& ioctx, const std::
   return 0;
 }
 
+// ---- Atomic add (LOCK_ADD) ----
+
+ceph::bufferlist i64_bl(int64_t v) { return wire_cls::encode_add_value(v); }
+
+int put_i64(Client& cli, const std::string& pool, const std::string& oid,
+            const std::string& key, int64_t v) {
+  std::unique_ptr<Txn> t;
+  int r = cli.begin(t);
+  if (r < 0) return r;
+  r = t->put(pool, oid, key, i64_bl(v));
+  return r == 0 ? t->commit() : r;
+}
+
+// Returns 0 and the counter (0 when missing), -EBADMSG when not 8 bytes.
+int read_i64(Client& cli, const std::string& pool, const std::string& oid,
+             const std::string& key, int64_t& out, bool* out_found = nullptr) {
+  ceph::bufferlist v;
+  bool found = false;
+  int r = cli.snapshot_get(pool, oid, key, v, found);
+  if (r < 0) return r;
+  if (out_found) *out_found = found;
+  out = 0;
+  if (!found) return 0;
+  if (v.length() != 8) return -EBADMSG;
+  out = wire_cls::decode_add_value(v);
+  return 0;
+}
+
+int add_one(Client& cli, const std::string& pool, const std::string& oid,
+            const std::string& key, int64_t delta, int64_t* result = nullptr,
+            TxnStats* st = nullptr) {
+  std::unique_ptr<Txn> t;
+  int r = cli.begin(t);
+  if (r < 0) return r;
+  r = t->add(pool, oid, key, delta);
+  if (r == 0) r = t->commit();
+  if (st) *st = t->stats();
+  if (r == 0 && result) r = t->add_result(pool, oid, key, *result);
+  return r;
+}
+
+wire_cls::PrewriteMutation add_mut(const std::string& key, int64_t delta) {
+  wire_cls::PrewriteMutation m;
+  m.key = key;
+  m.lock_type = wire_cls::LOCK_ADD;
+  m.value = i64_bl(delta);
+  return m;
+}
+
+// T30: add() on a missing, a deleted and an existing key; folding with put /
+// del in the same transaction; ADD next to PUT / DELETE in neighbouring
+// transactions; a base that is not 8 bytes; overflow; assertions; more ADD
+// keys than fit in a prewrite reply; get / scan of a pending ADD.
+int test_add_basics(Client& cli, librados::IoCtx& ioctx, const std::string& pool) {
+  const std::string o = "t30.add";
+  int64_t v = 0, res = 0;
+  bool found = false;
+  CHECK(put_one(cli, pool, o, "warm", "x") == 0 && put_one(cli, pool, o, "warm", "y") == 0,
+        "warm up");
+
+  // missing -> delta
+  CHECK(add_one(cli, pool, o, "missing", 7, &res) == 0 && res == 7, "add missing: " << res);
+  CHECK(read_i64(cli, pool, o, "missing", v) == 0 && v == 7, "read missing: " << v);
+  // existing -> base + delta, also negative
+  CHECK(put_i64(cli, pool, o, "c", 100) == 0, "put c");
+  CHECK(add_one(cli, pool, o, "c", -30, &res) == 0 && res == 70, "add existing: " << res);
+  CHECK(read_i64(cli, pool, o, "c", v) == 0 && v == 70, "read c: " << v);
+  // deleted -> delta
+  CHECK(del_one(cli, pool, o, "c") == 0, "del c");
+  CHECK(add_one(cli, pool, o, "c", 4, &res) == 0 && res == 4, "add deleted: " << res);
+  CHECK(read_i64(cli, pool, o, "c", v) == 0 && v == 4, "read c after delete: " << v);
+
+  // Folding in one transaction.
+  {
+    std::unique_ptr<Txn> t;
+    CHECK(cli.begin(t) == 0, "begin fold");
+    CHECK(t->add(pool, o, "f1", 2) == 0 && t->add(pool, o, "f1", 3) == 0, "add+add");
+    ceph::bufferlist bl;
+    CHECK(t->get(pool, o, "f1", bl, found) == -EINPROGRESS, "get of a pending ADD");
+    std::map<std::string, ceph::bufferlist> items;
+    CHECK(t->scan(pool, o, "f", items) == -EINPROGRESS, "scan over a pending ADD");
+    CHECK(t->put(pool, o, "f2", i64_bl(10)) == 0 && t->add(pool, o, "f2", 5) == 0, "put+add");
+    CHECK(t->get(pool, o, "f2", bl, found) == 0 && found && wire_cls::decode_add_value(bl) == 15,
+          "get of a folded PUT");
+    CHECK(t->del(pool, o, "f3") == 0 && t->add(pool, o, "f3", 6) == 0, "del+add");
+    CHECK(t->add(pool, o, "f4", 9) == 0 && t->put_str(pool, o, "f4", "plain") == 0, "add+put");
+    CHECK(t->add(pool, o, "f5", 9) == 0 && t->del(pool, o, "f5") == 0, "add+del");
+    CHECK(t->put_str(pool, o, "f6", "abc") == 0 && t->add(pool, o, "f6", 1) == -EBADMSG,
+          "add onto a non-counter PUT");
+    CHECK(t->add(pool, o, "f7", INT64_MAX) == 0 && t->add(pool, o, "f7", 1) == -ERANGE,
+          "folded overflow");
+    CHECK(t->lock_key(pool, o, "f1") == -EINVAL, "lock_key after add");
+    CHECK(t->lock_key(pool, o, "f8") == 0 && t->add(pool, o, "f8", 1) == -EINVAL,
+          "add after lock_key");
+    int64_t x = 0;
+    CHECK(t->add_result(pool, o, "f1", x) == -ENOTCONN, "add_result before commit");
+    CHECK(t->commit() == 0, "commit fold");
+    CHECK(t->add_result(pool, o, "f1", x) == 0 && x == 5, "f1 result " << x);
+    CHECK(t->add_result(pool, o, "f2", x) == 0 && x == 15, "f2 result " << x);
+    CHECK(t->add_result(pool, o, "f3", x) == 0 && x == 6, "f3 result " << x);
+    CHECK(t->add_result(pool, o, "f4", x) == -EINVAL, "f4 replaced by put");
+    CHECK(t->add_result(pool, o, "f7", x) == 0 && x == INT64_MAX, "f7 result " << x);
+  }
+  CHECK(read_i64(cli, pool, o, "f1", v) == 0 && v == 5, "f1 " << v);
+  CHECK(read_i64(cli, pool, o, "f2", v) == 0 && v == 15, "f2 " << v);
+  CHECK(read_i64(cli, pool, o, "f3", v) == 0 && v == 6, "f3 " << v);
+  CHECK(read_i64(cli, pool, o, "f5", v, &found) == 0 && !found, "f5 deleted");
+  {
+    ceph::bufferlist bl;
+    CHECK(cli.snapshot_get(pool, o, "f4", bl, found) == 0 && found && bl.to_str() == "plain",
+          "f4 plain");
+  }
+
+  // Neighbouring transactions: an ADD whose start_ts is below a newer PUT /
+  // DELETE adds to it (no write-write conflict); a PUT below a newer ADD
+  // conflicts as usual.
+  {
+    CHECK(put_i64(cli, pool, o, "n", 1) == 0, "put n");
+    std::unique_ptr<Txn> ta;
+    CHECK(cli.begin(ta) == 0 && ta->add(pool, o, "n", 10) == 0, "buffer add n");
+    CHECK(put_i64(cli, pool, o, "n", 100) == 0, "newer put n");
+    CHECK(ta->commit() == 0 && ta->add_result(pool, o, "n", res) == 0 && res == 110,
+          "add over a newer PUT: " << res);
+    std::unique_ptr<Txn> tb;
+    CHECK(cli.begin(tb) == 0 && tb->add(pool, o, "n", 3) == 0, "buffer add n 2");
+    CHECK(del_one(cli, pool, o, "n") == 0, "newer delete n");
+    CHECK(tb->commit() == 0 && tb->add_result(pool, o, "n", res) == 0 && res == 3,
+          "add over a newer DELETE: " << res);
+    std::unique_ptr<Txn> tp;
+    CHECK(cli.begin(tp) == 0 && tp->put(pool, o, "n", i64_bl(0)) == 0, "buffer put n");
+    CHECK(add_one(cli, pool, o, "n", 1) == 0, "newer add n");
+    int r = tp->commit();
+    CHECK(r == -ECANCELED && tp->stats().outcome == TxnOutcome::ABORTED,
+          "a PUT below a newer ADD must conflict: r=" << r);
+    CHECK(read_i64(cli, pool, o, "n", v) == 0 && v == 4, "n " << v);
+  }
+
+  // A base that is not 8 bytes; overflow. Nothing written, distinct errors.
+  {
+    CHECK(put_one(cli, pool, o, "s", "short") == 0, "put s");
+    ObjState b0, b1;
+    CHECK(obj_state(ioctx, o, b0) == 0, "state");
+    std::unique_ptr<Txn> t;
+    CHECK(cli.begin(t) == 0 && t->add(pool, o, "s", 1) == 0, "buffer add s");
+    int r = t->commit();
+    CHECK(r == -EBADMSG && t->stats().outcome == TxnOutcome::ABORTED, "bad base: r=" << r);
+    CHECK(put_i64(cli, pool, o, "big", INT64_MAX - 1) == 0, "put big");
+    CHECK(obj_state(ioctx, o, b0) == 0, "state");
+    std::unique_ptr<Txn> t2;
+    CHECK(cli.begin(t2) == 0 && t2->add(pool, o, "big", 2) == 0 &&
+          t2->add(pool, o, "other", 1) == 0, "buffer add big");
+    r = t2->commit();
+    CHECK(r == -ERANGE && t2->stats().outcome == TxnOutcome::ABORTED, "overflow: r=" << r);
+    CHECK(obj_state(ioctx, o, b1) == 0 && same_state(b0, b1), "overflow wrote something");
+    CHECK(add_one(cli, pool, o, "big", 1, &res) == 0 && res == INT64_MAX, "to the max: " << res);
+    CHECK(add_one(cli, pool, o, "big", INT64_MIN, &res) == 0 && res == -1, "negative: " << res);
+    // Raw: the class answers with its own statuses and names the key.
+    uint64_t ts = 0;
+    CHECK(cli.tso_client()->alloc_ts(ts) == 0, "alloc");
+    wire_cls::PrewriteOp p;
+    p.mutations = {add_mut("s", 1)};
+    p.primary = wire_cls::KeyRef{pool, o, "s"};
+    p.start_ts = ts;
+    wire_cls::PrewriteReply rep;
+    CHECK(obj_state(ioctx, o, b0) == 0, "state");
+    CHECK(raw_cls_write(ioctx, o, wire_cls::method::prewrite, p, rep) == 0 &&
+          rep.status == wire_cls::STATUS_ADD_BAD_BASE && rep.conflict_key == "s",
+          "raw bad base: " << int(rep.status));
+    p.mutations = {add_mut("big", INT64_MIN)};
+    p.primary.key = "big";
+    CHECK(raw_cls_write(ioctx, o, wire_cls::method::prewrite, p, rep) == 0 &&
+          rep.status == wire_cls::STATUS_ADD_OVERFLOW && rep.conflict_key == "big",
+          "raw overflow: " << int(rep.status));
+    CHECK(obj_state(ioctx, o, b1) == 0 && same_state(b0, b1), "refusals wrote something");
+  }
+
+  // Assertions: an ADD mutation carrying one, or a delta that is not 8
+  // bytes, is refused (-EINVAL); an assertion buffered by put() survives the fold.
+  {
+    uint64_t ts = 0;
+    CHECK(cli.tso_client()->alloc_ts(ts) == 0, "alloc");
+    wire_cls::PrewriteOp p;
+    p.mutations = {add_mut("a", 1)};
+    p.mutations[0].assert_mode = wire_cls::ASSERT_EXISTS;
+    p.primary = wire_cls::KeyRef{pool, o, "a"};
+    p.start_ts = ts;
+    wire_cls::PrewriteReply rep;
+    CHECK(raw_cls_write(ioctx, o, wire_cls::method::prewrite, p, rep) == -EINVAL,
+          "ADD with an assertion");
+    p.mutations[0].assert_mode = wire_cls::ASSERT_NONE;
+    p.mutations[0].value.append("x");
+    CHECK(raw_cls_write(ioctx, o, wire_cls::method::prewrite, p, rep) == -EINVAL,
+          "ADD with a 9-byte delta");
+    std::unique_ptr<Txn> t;
+    CHECK(cli.begin(t) == 0 && t->put(pool, o, "c", i64_bl(0), AssertMode::NOT_EXISTS) == 0 &&
+          t->add(pool, o, "c", 1) == 0, "buffer put(NOT_EXISTS)+add");
+    int r = t->commit();
+    CHECK(r == -EEXIST, "folded assertion kept: r=" << r);
+  }
+
+  // More ADD keys than fit in a prewrite reply: add_result() reads them back.
+  {
+    std::unique_ptr<Txn> t;
+    CHECK(cli.begin(t) == 0, "begin many");
+    for (int i = 0; i < 6; ++i) {
+      CHECK(t->add(pool, o, "m" + std::to_string(i), i + 1) == 0, "add m" << i);
+    }
+    CHECK(t->commit() == 0, "commit many");
+    for (int i = 0; i < 6; ++i) {
+      CHECK(t->add_result(pool, o, "m" + std::to_string(i), res) == 0 && res == i + 1,
+            "m" << i << " result " << res);
+    }
+    CHECK(add_one(cli, pool, o, "m0", 1) == 0, "m0 again");
+    wire_cls::TxnValuesOp q;
+    q.start_ts = t->start_ts();
+    q.keys = {"m0", "m5", "nope"};
+    wire_cls::TxnValuesReply qr;
+    CHECK(raw_cls_read(ioctx, o, wire_cls::method::txn_values, q, qr) == 0 &&
+          qr.status.size() == 3 && qr.status[0] == wire_cls::STATUS_COMMITTED &&
+          wire_cls::decode_add_value(qr.values[0]) == 1 &&
+          wire_cls::decode_add_value(qr.values[1]) == 6 &&
+          qr.status[2] == wire_cls::STATUS_NOT_FOUND, "txn_values");
+  }
+
+  // Three ADD results fit in a prewrite reply (osd_max_write_op_reply_len).
+  {
+    uint64_t ts = 0;
+    CHECK(cli.tso_client()->alloc_ts(ts) == 0, "alloc");
+    wire_cls::PrewriteOp p;
+    p.mutations = {add_mut("r1", 1), add_mut("r2", 2), add_mut("r3", 3)};
+    p.primary = wire_cls::KeyRef{pool, o, "r1"};
+    p.start_ts = ts;
+    p.ttl_ms = 600000;
+    wire_cls::PrewriteReply rep;
+    CHECK(raw_cls_write(ioctx, o, wire_cls::method::prewrite, p, rep) == 0 &&
+          rep.status == wire_cls::STATUS_OK && rep.add_results.size() == 3 &&
+          rep.add_results[2] == 3, "three results inline: " << int(rep.status));
+    ceph::bufferlist enc;
+    rep.encode(enc);
+    CHECK(enc.length() <= 64, "reply " << enc.length() << " bytes");
+    wire_cls::RollbackOp rb;
+    rb.keys = {"r1", "r2", "r3"};
+    rb.start_ts = ts;
+    wire_cls::RollbackReply rr;
+    CHECK(raw_cls_write(ioctx, o, wire_cls::method::rollback, rb, rr) == 0, "roll back r*");
+  }
+  std::cout << "  PASS T30: atomic add on missing / deleted / existing keys, folding, "
+               "neighbouring PUT / DELETE, bad base, overflow, assertions, many ADD keys\n";
+  return 0;
+}
+
+// T31: N threads adding to one key with 1PC (exact sum, no aborts), and to two
+// objects in both orders with 2PC and with Async Commit (exact sums, no deadlock).
+int test_add_concurrency(librados::Rados& rados, Client& cli, const Args& args) {
+  const std::string& pool = args.pool;
+  constexpr int kThreads = 16, kPer = 20;
+  const std::string o = "t31.hot";
+  CHECK(put_one(cli, pool, o, "w", "x") == 0 && put_one(cli, pool, o, "w", "y") == 0, "warm");
+  {
+    std::atomic<int> fails{0}, one_pc{0}, bound_retries{0};
+    std::vector<std::thread> th;
+    for (int i = 0; i < kThreads; ++i) {
+      th.emplace_back([&]() {
+        for (int j = 0; j < kPer; ++j) {
+          TxnStats st;
+          if (add_one(cli, pool, o, "hot", 1, nullptr, &st) != 0) fails++;
+          if (st.used_one_pc) one_pc++;
+          bound_retries += st.one_pc_bound_retries;
+        }
+      });
+    }
+    for (auto& t : th) t.join();
+    int64_t v = 0;
+    CHECK(read_i64(cli, pool, o, "hot", v) == 0, "read hot");
+    CHECK(fails == 0, fails << " of " << kThreads * kPer << " 1PC adds aborted (counter " << v
+          << ")");
+    CHECK(v == kThreads * kPer, "1PC hot counter " << v << " want " << kThreads * kPer);
+    std::cout << "    1PC: " << one_pc << "/" << kThreads * kPer << " used 1PC, "
+              << bound_retries << " bound retries\n";
+    CHECK(one_pc * 4 >= kThreads * kPer, "only " << one_pc << " of " << kThreads * kPer
+          << " hot-key adds committed in 1PC");
+  }
+  for (int mode = 0; mode < 2; ++mode) {
+    ClientConfig cfg;
+    cfg.tso_domain = args.tso_domain;
+    cfg.enable_one_pc = false;
+    cfg.enable_async_commit = (mode == 1);
+    Client c2(&rados, cfg);
+    const std::string a = mode ? "t31.ac.a" : "t31.2pc.a", b = mode ? "t31.ac.b" : "t31.2pc.b";
+    std::atomic<int> fails{0}, async_used{0};
+    std::vector<std::thread> th;
+    for (int i = 0; i < kThreads; ++i) {
+      th.emplace_back([&, i]() {
+        for (int j = 0; j < kPer / 2; ++j) {
+          std::unique_ptr<Txn> t;
+          if (c2.begin(t) != 0) { fails++; continue; }
+          int r = (i % 2) ? (t->add(pool, b, "k", 1) | t->add(pool, a, "k", 1))
+                          : (t->add(pool, a, "k", 1) | t->add(pool, b, "k", 1));
+          if (r == 0) r = t->commit();
+          if (r != 0) fails++;
+          if (t->stats().used_async_commit) async_used++;
+        }
+      });
+    }
+    for (auto& t : th) t.join();
+    int64_t va = 0, vb = 0;
+    CHECK(read_i64(cli, pool, a, "k", va) == 0 && read_i64(cli, pool, b, "k", vb) == 0 &&
+          va == kThreads * kPer / 2 && vb == va,
+          (mode ? "Async Commit" : "2PC") << " sums " << va << "/" << vb);
+    CHECK(fails == 0, fails << (mode ? " Async Commit" : " 2PC") << " adds failed");
+    CHECK(mode == 0 || async_used > 0, "Async Commit never used");
+  }
+  std::cout << "  PASS T31: " << kThreads << " threads x " << kPer
+            << " adds on one key (1PC, no aborts), two objects in both orders (2PC, Async Commit)\n";
+  return 0;
+}
+
+// T32: an identical ADD prewrite re-sent after the lock, after the commit
+// (also after a newer add of the key) and after the rollback gets the same
+// answer -- the result the first one computed -- and changes nothing; lock
+// resolution of an ADD lock needs nothing new.
+int test_add_retry_and_resolution(Client& cli, librados::IoCtx& ioctx, const std::string& pool) {
+  const std::string o = "t32.add";
+  CHECK(put_one(cli, pool, o, "w", "x") == 0 && put_i64(cli, pool, o, "k", 10) == 0, "warm");
+  auto retry = [&](const wire_cls::PrewriteOp& p, wire_cls::PrewriteReply& rep, bool& unchanged) {
+    ObjState s0, s1;
+    if (obj_state(ioctx, o, s0) < 0) return -EIO;
+    rep = {};
+    int r = raw_cls_write(ioctx, o, wire_cls::method::prewrite, p, rep);
+    if (obj_state(ioctx, o, s1) < 0) return -EIO;
+    unchanged = same_state(s0, s1);
+    return r;
+  };
+  bool unchanged = false;
+  wire_cls::PrewriteReply rep;
+  // 2PC lock, retry, commit, retry, newer add, retry.
+  uint64_t ts = 0;
+  CHECK(cli.tso_client()->alloc_ts(ts) == 0, "alloc");
+  wire_cls::PrewriteOp p;
+  p.mutations = {add_mut("k", 5)};
+  p.primary = wire_cls::KeyRef{pool, o, "k"};
+  p.start_ts = ts;
+  p.ttl_ms = 600000;
+  CHECK(raw_cls_write(ioctx, o, wire_cls::method::prewrite, p, rep) == 0 &&
+        rep.status == wire_cls::STATUS_OK && rep.add_results == std::vector<int64_t>{15},
+        "lock: " << int(rep.status));
+  const uint64_t lock_min = rep.min_commit_ts;
+  CHECK(retry(p, rep, unchanged) == 0 && rep.status == wire_cls::STATUS_OK &&
+        rep.add_results == std::vector<int64_t>{15} && rep.min_commit_ts == lock_min && unchanged,
+        "retry after the lock");
+  uint64_t cts = 0;
+  CHECK(cli.tso_client()->alloc_ts(cts) == 0, "alloc commit");
+  wire_cls::CommitOp c;
+  c.keys = {"k"};
+  c.start_ts = ts;
+  c.commit_ts = cts;
+  wire_cls::CommitReply cr;
+  CHECK(raw_cls_write(ioctx, o, wire_cls::method::commit, c, cr) == 0 &&
+        cr.status == wire_cls::STATUS_OK, "commit");
+  CHECK(retry(p, rep, unchanged) == 0 && rep.status == wire_cls::STATUS_ALREADY_COMMITTED &&
+        rep.add_results == std::vector<int64_t>{15} && unchanged, "retry after the commit");
+  int64_t res = 0;
+  CHECK(add_one(cli, pool, o, "k", 1, &res) == 0 && res == 16, "newer add: " << res);
+  CHECK(retry(p, rep, unchanged) == 0 && rep.status == wire_cls::STATUS_ALREADY_COMMITTED &&
+        rep.add_results == std::vector<int64_t>{15} && unchanged,
+        "retry after a newer add must not recompute: "
+        << (rep.add_results.empty() ? -1 : rep.add_results[0]));
+  // 1PC, retry after a newer add.
+  uint64_t ts1 = 0;
+  CHECK(cli.tso_client()->alloc_ts(ts1) == 0, "alloc 1pc");
+  wire_cls::PrewriteOp p1 = p;
+  p1.start_ts = ts1;
+  p1.try_one_pc = true;
+  p1.max_commit_ts = ts1 + (1ull << 36);
+  rep = {};
+  CHECK(raw_cls_write(ioctx, o, wire_cls::method::prewrite, p1, rep) == 0 &&
+        rep.status == wire_cls::STATUS_ONE_PC_COMMITTED &&
+        rep.add_results == std::vector<int64_t>{21}, "1PC: " << int(rep.status));
+  const uint64_t one_pc_cts = rep.one_pc_commit_ts;
+  CHECK(add_one(cli, pool, o, "k", 100, &res) == 0 && res == 121, "newer add 2: " << res);
+  CHECK(retry(p1, rep, unchanged) == 0 && rep.status == wire_cls::STATUS_ONE_PC_COMMITTED &&
+        rep.one_pc_commit_ts == one_pc_cts && rep.add_results == std::vector<int64_t>{21} &&
+        unchanged, "1PC retry");
+  // Rolled back.
+  uint64_t ts2 = 0;
+  CHECK(cli.tso_client()->alloc_ts(ts2) == 0, "alloc rb");
+  wire_cls::PrewriteOp p2 = p;
+  p2.start_ts = ts2;
+  CHECK(raw_cls_write(ioctx, o, wire_cls::method::prewrite, p2, rep) == 0 &&
+        rep.status == wire_cls::STATUS_OK, "lock 2");
+  CHECK(raw_rollback_k(ioctx, o, ts2) == 0, "roll back");
+  CHECK(retry(p2, rep, unchanged) == 0 && rep.status == wire_cls::STATUS_ROLLBACK_EXISTS &&
+        unchanged, "retry after the rollback: " << int(rep.status));
+  int64_t v = 0;
+  CHECK(read_i64(cli, pool, o, "k", v) == 0 && v == 121, "k " << v);
+
+  // Lock resolution: an ADD lock of a dead coordinator is rolled back (primary
+  // not committed) or committed (primary committed) by a later add.
+  const std::string pa = "t32.prim", sb = "t32.sec";
+  CHECK(put_i64(cli, pool, pa, "k", 0) == 0 && put_i64(cli, pool, sb, "k", 0) == 0, "warm 2");
+  for (int committed = 0; committed < 2; ++committed) {
+    uint64_t t3 = 0;
+    CHECK(cli.tso_client()->alloc_ts(t3) == 0, "alloc dead");
+    wire_cls::PrewriteOp lp;
+    lp.mutations = {add_mut("k", 1000)};
+    lp.primary = wire_cls::KeyRef{pool, pa, "k"};
+    lp.start_ts = t3;
+    lp.ttl_ms = 500;
+    CHECK(raw_cls_write(ioctx, pa, wire_cls::method::prewrite, lp, rep) == 0 &&
+          rep.status == wire_cls::STATUS_OK, "dead primary lock");
+    CHECK(raw_cls_write(ioctx, sb, wire_cls::method::prewrite, lp, rep) == 0 &&
+          rep.status == wire_cls::STATUS_OK, "dead secondary lock");
+    if (committed) {
+      uint64_t c3 = 0;
+      CHECK(cli.tso_client()->alloc_ts(c3) == 0, "alloc dead commit");
+      wire_cls::CommitOp cc;
+      cc.keys = {"k"};
+      cc.start_ts = t3;
+      cc.commit_ts = c3;
+      CHECK(raw_cls_write(ioctx, pa, wire_cls::method::commit, cc, cr) == 0 &&
+            cr.status == wire_cls::STATUS_OK, "commit the dead primary");
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(800));
+    int64_t before = 0;
+    CHECK(read_i64(cli, pool, sb, "k", before) == 0, "read sec");
+    CHECK(add_one(cli, pool, sb, "k", 1, &res) == 0 && res == before + 1, "add after resolve");
+    const int64_t want = committed ? 1000 + 1 : 1;
+    CHECK(before == (committed ? 1000 : 0), "resolved secondary " << before);
+    CHECK(read_i64(cli, pool, sb, "k", v) == 0 && v == want + (committed ? 0 : 0) &&
+          !has_lock(ioctx, sb, "k", t3), "sec " << v);
+    CHECK(put_i64(cli, pool, sb, "k", 0) == 0 && put_i64(cli, pool, pa, "k", 0) == 0, "reset");
+  }
+  std::cout << "  PASS T32: ADD prewrite re-sent after lock / commit / newer add / rollback "
+               "gets its first answer and writes nothing; ADD locks resolve as PUT locks\n";
+  return 0;
+}
+
+// T33: the T29 too-old retry cases with an ADD key: a 1PC commit, a lock, a
+// rollback, no trace, and a commit record collected by GC.
+int test_add_too_old_retry(Client& cli, librados::IoCtx& ioctx, const std::string& pool) {
+  HorizonGuard guard(*g_rados);
+  CHECK(guard.set("0") == 0, "compiled removal horizon");
+  auto tso_ts = [&](uint64_t& ts) { return cli.tso_client()->alloc_ts(ts); };
+  const std::string o_a = "t33.onepc", o_b = "t33.lock", o_c = "t33.rb", o_d = "t33.none",
+                    o_e = "t33.collected";
+  for (const auto& o : {o_a, o_b, o_c, o_d, o_e}) {
+    CHECK(put_i64(cli, pool, o, "k", 1) == 0 && put_i64(cli, pool, o, "k", 2) == 0, "warm " << o);
+  }
+  auto op_for = [&](const std::string& oid, uint64_t ts) {
+    wire_cls::PrewriteOp p;
+    p.mutations = {add_mut("k", 40)};
+    p.primary = wire_cls::KeyRef{pool, oid, "k"};
+    p.start_ts = ts;
+    p.ttl_ms = 600000;
+    return p;
+  };
+  wire_cls::PrewriteReply rep;
+  // (a) 1PC
+  uint64_t ta = 0;
+  CHECK(tso_ts(ta) == 0, "alloc a");
+  wire_cls::PrewriteOp pa = op_for(o_a, ta);
+  pa.try_one_pc = true;
+  pa.max_commit_ts = ta + (1ull << 36);
+  CHECK(raw_cls_write(ioctx, o_a, wire_cls::method::prewrite, pa, rep) == 0 &&
+        rep.status == wire_cls::STATUS_ONE_PC_COMMITTED && rep.add_results.size() == 1 &&
+        rep.add_results[0] == 42, "1PC a");
+  const uint64_t a_cts = rep.one_pc_commit_ts;
+  // (b) lock
+  uint64_t tb = 0;
+  CHECK(tso_ts(tb) == 0, "alloc b");
+  wire_cls::PrewriteOp pb = op_for(o_b, tb);
+  CHECK(raw_cls_write(ioctx, o_b, wire_cls::method::prewrite, pb, rep) == 0 &&
+        rep.status == wire_cls::STATUS_OK, "lock b");
+  const uint64_t b_min = rep.min_commit_ts;
+  // (c) rolled back
+  uint64_t tc = 0;
+  CHECK(tso_ts(tc) == 0, "alloc c");
+  wire_cls::PrewriteOp pc = op_for(o_c, tc);
+  CHECK(raw_cls_write(ioctx, o_c, wire_cls::method::prewrite, pc, rep) == 0 &&
+        rep.status == wire_cls::STATUS_OK && raw_rollback_k(ioctx, o_c, tc) == 0, "rb c");
+  // (d) none
+  uint64_t td = 0;
+  CHECK(tso_ts(td) == 0, "alloc d");
+  // (e) 1PC, then a newer version, then GC collects its record.
+  uint64_t te = 0;
+  CHECK(tso_ts(te) == 0, "alloc e");
+  wire_cls::PrewriteOp pe = op_for(o_e, te);
+  pe.try_one_pc = true;
+  pe.max_commit_ts = te + (1ull << 36);
+  CHECK(raw_cls_write(ioctx, o_e, wire_cls::method::prewrite, pe, rep) == 0 &&
+        rep.status == wire_cls::STATUS_ONE_PC_COMMITTED, "1PC e");
+  CHECK(add_one(cli, pool, o_e, "k", 1) == 0 && add_one(cli, pool, o_a, "k", 1) == 0,
+        "newer adds");
+  uint64_t sp = 0;
+  CHECK(tso_ts(sp) == 0, "alloc safe point");
+  wait_collectable(sp);
+  GcStats gs;
+  CHECK(cli.gc_all(pool, o_e, "k", sp, &gs) == 0 && gs.removed_writes >= 1, "gc e");
+
+  auto retry = [&](const std::string& oid, const wire_cls::PrewriteOp& p, bool& unchanged) {
+    ObjState s0, s1;
+    if (obj_state(ioctx, oid, s0) < 0) return -EIO;
+    rep = {};
+    int r = raw_cls_write(ioctx, oid, wire_cls::method::prewrite, p, rep);
+    if (obj_state(ioctx, oid, s1) < 0) return -EIO;
+    unchanged = same_state(s0, s1);
+    return r;
+  };
+  bool unchanged = false;
+  CHECK(retry(o_a, pa, unchanged) == 0 && rep.status == wire_cls::STATUS_ONE_PC_COMMITTED &&
+        rep.one_pc_commit_ts == a_cts && rep.add_results == std::vector<int64_t>{42} && unchanged,
+        "(a) 1PC retry: " << int(rep.status));
+  CHECK(retry(o_b, pb, unchanged) == 0 && rep.status == wire_cls::STATUS_OK &&
+        rep.min_commit_ts == b_min && rep.add_results == std::vector<int64_t>{42} && unchanged,
+        "(b) lock retry: " << int(rep.status));
+  CHECK(retry(o_c, pc, unchanged) == 0 && rep.status == wire_cls::STATUS_ROLLBACK_EXISTS &&
+        unchanged, "(c) rollback retry: " << int(rep.status));
+  CHECK(retry(o_d, op_for(o_d, td), unchanged) == 0 &&
+        rep.status == wire_cls::STATUS_TXN_TOO_OLD && unchanged,
+        "(d) no trace: " << int(rep.status));
+  CHECK(retry(o_e, pe, unchanged) == 0 && rep.status == wire_cls::STATUS_BELOW_GC_SAFE_POINT &&
+        unchanged, "(e) collected: " << int(rep.status));
+  CHECK(raw_rollback_k(ioctx, o_b, tb) == 0, "roll back b");
+  std::cout << "  PASS T33: too-old ADD prewrite retries get their earlier answer (with the "
+               "result) or TXN_TOO_OLD / BELOW_GC_SAFE_POINT, and write nothing\n";
+  return 0;
+}
+
+// T34: MVCC GC collects a counter's history and the counter keeps counting.
+int test_add_gc(Client& cli, const std::string& pool) {
+  const std::string o = "t34.gc";
+  constexpr int kAdds = 40;
+  TxnStats st;
+  for (int i = 0; i < kAdds; ++i) {
+    CHECK(add_one(cli, pool, o, "k", 1, nullptr, &st) == 0, "add " << i);
+  }
+  const uint64_t last = st.commit_ts;
+  wait_collectable(last);
+  GcStats gs;
+  CHECK(cli.gc_all(pool, o, "k", last, &gs) == 0 && gs.removed_writes >= kAdds - 1,
+        "gc removed " << gs.removed_writes);
+  int64_t v = 0;
+  CHECK(read_i64(cli, pool, o, "k", v) == 0 && v == kAdds, "after gc " << v);
+  int64_t res = 0;
+  CHECK(add_one(cli, pool, o, "k", 1, &res) == 0 && res == kAdds + 1, "add after gc " << res);
+  std::cout << "  PASS T34: GC collected " << gs.removed_writes
+            << " versions of a counter, which kept its value\n";
+  return 0;
+}
+
+// T35: a 1PC prewrite over its max_commit_ts window is refused when it asks to
+// be (nothing written) and the client retries with a fresh window; after a
+// lock wait the client takes a fresh window before prewriting again.
+int test_one_pc_bound_refusal(librados::Rados& rados, Client& cli, librados::IoCtx& ioctx,
+                              const Args& args) {
+  const std::string& pool = args.pool;
+  const std::string o = "t35.bound";
+  auto tso_ts = [&](uint64_t& ts) { return cli.tso_client()->alloc_ts(ts); };
+  CHECK(put_i64(cli, pool, o, "k", 0) == 0 && put_i64(cli, pool, o, "k", 0) == 0, "warm");
+  // Class: a window below the object's max_ts.
+  uint64_t s = 0;
+  CHECK(tso_ts(s) == 0, "alloc");
+  CHECK(put_one(cli, pool, o, "other", "x") == 0, "a newer commit raises max_ts");
+  wire_cls::PrewriteOp p;
+  p.mutations = {add_mut("k", 1)};
+  p.primary = wire_cls::KeyRef{pool, o, "k"};
+  p.start_ts = s;
+  p.ttl_ms = 600000;
+  p.try_one_pc = true;
+  p.max_commit_ts = s + 1;
+  p.refuse_one_pc_bound = true;
+  ObjState b0, b1;
+  CHECK(obj_state(ioctx, o, b0) == 0, "state");
+  wire_cls::PrewriteReply rep;
+  CHECK(raw_cls_write(ioctx, o, wire_cls::method::prewrite, p, rep) == 0 &&
+        rep.status == wire_cls::STATUS_ONE_PC_BOUND && rep.add_results.empty(),
+        "refused: " << int(rep.status));
+  CHECK(obj_state(ioctx, o, b1) == 0 && same_state(b0, b1) && !has_lock(ioctx, o, "k", s),
+        "a refusal wrote something");
+  p.refuse_one_pc_bound = false;
+  rep = {};
+  CHECK(raw_cls_write(ioctx, o, wire_cls::method::prewrite, p, rep) == 0 &&
+        rep.status == wire_cls::STATUS_OK && rep.fell_back_2pc && has_lock(ioctx, o, "k", s),
+        "without the flag: falls back with a lock: " << int(rep.status));
+  CHECK(raw_rollback_k(ioctx, o, s) == 0, "roll back");
+  // Unsynced CM (an object that does not exist yet): falls back as before.
+  const std::string fresh = "t35.fresh." + std::to_string(wall_ms_now());
+  uint64_t s2 = 0;
+  CHECK(tso_ts(s2) == 0, "alloc 2");
+  wire_cls::PrewriteOp pf = p;
+  pf.primary.oid = fresh;
+  pf.start_ts = s2;
+  pf.max_commit_ts = s2 + (1ull << 36);
+  pf.refuse_one_pc_bound = true;
+  rep = {};
+  CHECK(raw_cls_write(ioctx, fresh, wire_cls::method::prewrite, pf, rep) == 0 &&
+        rep.status == wire_cls::STATUS_OK && rep.fell_back_2pc && has_lock(ioctx, fresh, "k", s2),
+        "unsynced: falls back: " << int(rep.status));
+  CHECK(raw_rollback_k(ioctx, fresh, s2) == 0, "roll back fresh");
+
+  // Client: the first 1PC attempt carries a stale window.
+  ClientConfig cfg;
+  cfg.tso_domain = args.tso_domain;
+  cfg.debug_stale_first_one_pc_window = true;
+  {
+    Client c2(&rados, cfg);
+    int64_t before = 0, res = 0;
+    CHECK(read_i64(c2, pool, o, "k", before) == 0, "read k");
+    TxnStats st;
+    CHECK(add_one(c2, pool, o, "k", 3, &res, &st) == 0 && res == before + 3, "add " << res);
+    CHECK(st.used_one_pc && st.one_pc_bound_retries == 1 && !st.fell_back_2pc,
+          "stale window: 1PC " << st.used_one_pc << " retries " << st.one_pc_bound_retries
+          << " fell back " << st.fell_back_2pc);
+  }
+  cfg.one_pc_bound_retries = 0;
+  {
+    Client c3(&rados, cfg);
+    TxnStats st;
+    CHECK(add_one(c3, pool, o, "k", 1, nullptr, &st) == 0, "add retries=0");
+    CHECK(!st.used_one_pc && st.fell_back_2pc && st.one_pc_fallback == 2 &&
+          st.one_pc_bound_retries == 0, "retries=0: falls back as before");
+  }
+
+  // Lock wait: a 2PC lock on the key is released after 50 ms, after a newer
+  // commit on the object has overtaken the waiter's first window.
+  uint64_t lts = 0;
+  CHECK(tso_ts(lts) == 0, "alloc lock");
+  wire_cls::PrewriteOp pl;
+  pl.mutations = {add_mut("k", 100)};
+  pl.primary = wire_cls::KeyRef{pool, o, "k"};
+  pl.start_ts = lts;
+  pl.ttl_ms = 600000;
+  rep = {};
+  CHECK(raw_cls_write(ioctx, o, wire_cls::method::prewrite, pl, rep) == 0 &&
+        rep.status == wire_cls::STATUS_OK, "hold a lock");
+  std::atomic<int> rel{1};
+  std::thread releaser([&]() {
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    int r = put_one(cli, pool, o, "other", "y");
+    if (r == 0) r = raw_rollback_k(ioctx, o, lts);
+    rel = r;
+  });
+  TxnStats st;
+  int64_t res = 0;
+  const uint64_t w0 = wall_ms_now();
+  int r = add_one(cli, pool, o, "k", 1, &res, &st);
+  const uint64_t waited_ms = wall_ms_now() - w0;
+  releaser.join();
+  CHECK(rel == 0, "release");
+  CHECK(r == 0 && waited_ms >= 40, "add after the wait: r=" << r << " waited " << waited_ms << " ms");
+  CHECK(r == 0 && st.used_one_pc && st.one_pc_bound_retries == 0,
+        "after a lock wait: 1PC " << st.used_one_pc << " bound retries "
+        << st.one_pc_bound_retries << " fell back " << st.fell_back_2pc);
+  std::cout << "  PASS T35: 1PC bound refusal (class and client), fresh window after a lock wait\n";
+  return 0;
+}
+
+// Throughput on one object, one JSON line. --bench-counter:
+//   add   every writer adds 1 to one key ("c")
+//   put   every writer increments "c" by get + put (retried after a conflict)
+//   blind writer i puts to its own key "w<i>" without reading
+// --readers R adds R threads doing snapshot_get of "c" in a loop (a fresh
+// read_ts each time). Reports commits/s, the share committed in 1PC, the share
+// that fell back from 1PC, and why (TxnStats::one_pc_fallback).
+int bench_counter(Client& cli, const Args& args) {
+  const std::string& pool = args.pool;
+  const std::string oid = "bench." + args.bench + "." + std::to_string(wall_ms_now());
+  const int mode = args.bench == "add" ? 0 : args.bench == "put" ? 1 : args.bench == "blind" ? 2 : -1;
+  if (mode < 0) return 2;
+  CHECK(put_i64(cli, pool, oid, "c", 0) == 0 && put_i64(cli, pool, oid, "c", 0) == 0, "init");
+  (void)cli.sync_object_max_ts(pool, oid);
+  std::atomic<bool> stop{false};
+  std::atomic<uint64_t> commits{0}, aborts{0}, errors{0}, one_pc{0}, fb_unsynced{0}, fb_bound{0},
+      fb_other{0}, reads{0}, waited{0}, fb_waited{0}, bound_retries{0};
+  std::vector<std::thread> th;
+  const auto t0 = std::chrono::steady_clock::now();
+  for (int i = 0; i < args.bench_writers; ++i) {
+    th.emplace_back([&, i]() {
+      const std::string own = "w" + std::to_string(i);
+      while (!stop.load(std::memory_order_relaxed)) {
+        std::unique_ptr<Txn> t;
+        if (cli.begin(t) != 0) { errors++; continue; }
+        int r = 0;
+        if (mode == 0) {
+          r = t->add(pool, oid, "c", 1);
+        } else if (mode == 1) {
+          ceph::bufferlist v;
+          bool found = false;
+          r = t->get(pool, oid, "c", v, found);
+          if (r == 0 && (!found || v.length() != 8)) r = -EIO;
+          if (r == 0) r = t->put(pool, oid, "c", i64_bl(wire_cls::decode_add_value(v) + 1));
+        } else {
+          r = t->put(pool, oid, own, i64_bl(1));
+        }
+        if (r == 0) r = t->commit();
+        if (r == 0) {
+          commits++;
+          const TxnStats& st = t->stats();
+          const bool w = st.locks_resolved > 0 || st.retries > 0;
+          bound_retries += st.one_pc_bound_retries;
+          if (w) waited++;
+          if (!st.used_one_pc && w) fb_waited++;
+          if (st.used_one_pc) one_pc++;
+          else if (st.one_pc_fallback == 1) fb_unsynced++;
+          else if (st.one_pc_fallback == 2) fb_bound++;
+          else fb_other++;
+        } else if (t->stats().outcome == TxnOutcome::ABORTED && r == -ECANCELED) {
+          aborts++;
+        } else {
+          errors++;
+        }
+      }
+    });
+  }
+  for (int i = 0; i < args.bench_readers; ++i) {
+    th.emplace_back([&]() {
+      while (!stop.load(std::memory_order_relaxed)) {
+        ceph::bufferlist v;
+        bool found = false;
+        if (cli.snapshot_get(pool, oid, "c", v, found) == 0) reads++;
+      }
+    });
+  }
+  std::this_thread::sleep_for(std::chrono::seconds(args.bench_seconds));
+  stop = true;
+  for (auto& t : th) t.join();
+  const double secs =
+      std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  if (mode != 2) {
+    int64_t v = 0;
+    CHECK(read_i64(cli, pool, oid, "c", v) == 0 && static_cast<uint64_t>(v) == commits.load(),
+          "counter " << v << " commits " << commits.load());
+  }
+  const uint64_t attempts = commits + aborts + errors;
+  const double c = commits.load() ? double(commits.load()) : 1.0;
+  std::cout << "{\"bench\":\"" << args.bench << "\",\"writers\":" << args.bench_writers
+            << ",\"readers\":" << args.bench_readers << ",\"seconds\":" << secs
+            << ",\"commits\":" << commits.load()
+            << ",\"commits_per_sec\":" << commits.load() / secs
+            << ",\"one_pc_share\":" << one_pc.load() / c
+            << ",\"fallback_share\":" << (fb_unsynced + fb_bound + fb_other) / c
+            << ",\"fb_unsynced\":" << fb_unsynced.load() << ",\"fb_bound\":" << fb_bound.load()
+            << ",\"fb_other\":" << fb_other.load()
+            << ",\"waited_on_lock\":" << waited.load()
+            << ",\"fb_after_wait\":" << fb_waited.load()
+            << ",\"bound_retries\":" << bound_retries.load()
+            << ",\"aborts\":" << aborts.load() << ",\"errors\":" << errors.load()
+            << ",\"abort_rate\":" << (attempts ? double(aborts.load()) / attempts : 0.0)
+            << ",\"reads_per_sec\":" << reads.load() / secs << "}\n";
+  return 0;
+}
+
 } // anonymous namespace
 
 int main(int argc, char** argv) {
@@ -2900,6 +3679,7 @@ int main(int argc, char** argv) {
   cfg.tso_domain = args.tso_domain;
   Client cli(&rados, cfg);
 
+  if (!args.bench.empty()) return bench_counter(cli, args);
   auto sel = [&](int n) { return args.only.empty() || args.only.count(n) > 0; };
   int rc = 0;
   if (!rc && sel(1)) rc = test_2pc_and_snapshot_isolation(cli, args.pool);
@@ -2927,9 +3707,15 @@ int main(int argc, char** argv) {
   if (!rc && sel(26)) rc = test_removal_horizon(rados, cli, args);
   if (!rc && sel(28)) rc = test_gc_idle_object_not_written(rados, cli, args);
   if (!rc && sel(29)) rc = test_too_old_prewrite_retry(cli, ioctx, args.pool);
+  if (!rc && sel(30)) rc = test_add_basics(cli, ioctx, args.pool);
+  if (!rc && sel(31)) rc = test_add_concurrency(rados, cli, args);
+  if (!rc && sel(32)) rc = test_add_retry_and_resolution(cli, ioctx, args.pool);
+  if (!rc && sel(33)) rc = test_add_too_old_retry(cli, ioctx, args.pool);
+  if (!rc && sel(34)) rc = test_add_gc(cli, args.pool);
+  if (!rc && sel(35)) rc = test_one_pc_bound_refusal(rados, cli, ioctx, args);
 
   if (rc == 0 && args.only.empty()) {
-    std::cout << "{\"mode\":\"unit\",\"status\":\"PASS\",\"tests_passed\":29,\"pool\":\""
+    std::cout << "{\"mode\":\"unit\",\"status\":\"PASS\",\"tests_passed\":35,\"pool\":\""
               << args.pool << "\",\"tso_domain\":\"" << args.tso_domain << "\"}\n";
   }
   return rc;

@@ -690,6 +690,10 @@ struct Txn::Impl {
   uint64_t start_ts_ = 0;
   bool finalized_ = false;
   std::map<FullKey, PrewriteMutation> writes_;
+  // Keys add() was called on, and the values their ADDs wrote, as far as the
+  // prewrite replies told them (see add_result()).
+  std::set<FullKey> added_keys_;
+  std::map<FullKey, int64_t> add_results_;
   TxnStats stats_;
   // When this client allocated start_ts_ itself: since when it has had it,
   // by a clock that does not depend on the wall clock (snapshot_too_old).
@@ -738,6 +742,11 @@ struct Txn::Impl {
 
     FullKey fk{pool, oid, key};
     auto wit = writes_.find(fk);
+    if (wit != writes_.end() && wit->second.lock_type == LOCK_ADD) {
+      // The value an ADD writes depends on the newest version at prewrite
+      // time, which this transaction cannot know before it commits.
+      return -EINPROGRESS;
+    }
     if (wit != writes_.end() && wit->second.lock_type != LOCK_ONLY) {
       if (wit->second.lock_type == LOCK_DELETE) {
         out_found = false;
@@ -807,8 +816,9 @@ struct Txn::Impl {
     uint64_t buffered_deletes = 0;
     for (const auto& [fk, mut] : writes_) {
       if (fk.pool == pool && fk.oid == oid && fk.key > start_after &&
-          fk.key.rfind(prefix, 0) == 0 && mut.lock_type == LOCK_DELETE) {
-        buffered_deletes++;
+          fk.key.rfind(prefix, 0) == 0) {
+        if (mut.lock_type == LOCK_ADD) return -EINPROGRESS; // see get()
+        if (mut.lock_type == LOCK_DELETE) buffered_deletes++;
       }
     }
     const uint64_t target = want + buffered_deletes;
@@ -916,6 +926,9 @@ struct Txn::Impl {
     FullKey fk{pool, oid, key};
     auto existing = writes_.find(fk);
     if (lock_type == LOCK_ONLY && existing != writes_.end()) {
+      // lock_key() after add(): the ADD skips the conflict check the lock
+      // asks for, so the pair is refused rather than silently weakened.
+      if (existing->second.lock_type == LOCK_ADD) return -EINVAL;
       return 0;
     }
     uint8_t wire_assert = to_wire_assert(assert_mode);
@@ -929,7 +942,95 @@ struct Txn::Impl {
     m.lock_type = lock_type;
     m.assert_mode = wire_assert;
     m.value = std::move(val);
+    added_keys_.erase(fk); // a put() / del() replaces an earlier add()
     writes_[std::move(fk)] = std::move(m);
+    return 0;
+  }
+
+  // add(): fold into what the transaction already buffered for the key.
+  //   nothing             -> ADD(delta)
+  //   lock_key            -> -EINVAL             (see buffer_write)
+  //   ADD(d)              -> ADD(d + delta)
+  //   PUT(v), v 8 bytes   -> PUT(v + delta)     (the base is this transaction's own write)
+  //   PUT(v), other size  -> -EBADMSG            (not a counter)
+  //   DELETE              -> PUT(delta)          (a deleted key counts as 0)
+  // int64 overflow -> -ERANGE. A put() or del() after add() replaces the ADD.
+  // An existence assertion buffered on the key is kept on the folded PUT; an
+  // ADD itself carries none.
+  int buffer_add(const std::string& pool, const std::string& oid,
+                 const std::string& key, int64_t delta) {
+    if (finalized_) return -EINVAL;
+    if (read_only_) return -EROFS;
+    if (pool.empty() || oid.empty() || key.empty() || key.size() > kMaxKeyLen) {
+      return -EINVAL;
+    }
+    FullKey fk{pool, oid, key};
+    auto it = writes_.find(fk);
+    PrewriteMutation m;
+    m.key = key;
+    if (it != writes_.end() && it->second.lock_type == LOCK_ONLY) return -EINVAL;
+    if (it == writes_.end()) {
+      m.lock_type = LOCK_ADD;
+      m.value = encode_add_value(delta);
+    } else {
+      const PrewriteMutation& cur = it->second;
+      int64_t base = 0;
+      if (cur.lock_type == LOCK_ADD || cur.lock_type == LOCK_PUT) {
+        if (cur.value.length() != kAddValueLen) return -EBADMSG;
+        base = decode_add_value(cur.value);
+      }
+      int64_t sum = 0;
+      if (__builtin_add_overflow(base, delta, &sum)) return -ERANGE;
+      m.lock_type = (cur.lock_type == LOCK_ADD) ? LOCK_ADD : LOCK_PUT;
+      m.assert_mode = (cur.lock_type == LOCK_ADD) ? ASSERT_NONE : cur.assert_mode;
+      m.value = encode_add_value(sum);
+    }
+    writes_[fk] = std::move(m);
+    added_keys_.insert(std::move(fk));
+    return 0;
+  }
+
+  // Records the ADD results a prewrite reply carries for the mutations sent to `loc`.
+  void note_add_results(const ObjLoc& loc, const std::vector<PrewriteMutation>& muts,
+                        const PrewriteReply& rep) {
+    size_t nadd = 0;
+    for (const auto& m : muts) nadd += (m.lock_type == LOCK_ADD);
+    if (nadd == 0 || rep.add_results.size() != nadd) return;
+    size_t i = 0;
+    for (const auto& m : muts) {
+      if (m.lock_type != LOCK_ADD) continue;
+      add_results_[FullKey{loc.pool, loc.oid, m.key}] = rep.add_results[i++];
+    }
+  }
+
+  int add_result(const std::string& pool, const std::string& oid,
+                 const std::string& key, int64_t& out) {
+    FullKey fk{pool, oid, key};
+    if (!added_keys_.count(fk)) return -EINVAL;
+    if (stats_.outcome != TxnOutcome::COMMITTED || read_only_) return -ENOTCONN;
+    auto rit = add_results_.find(fk);
+    if (rit != add_results_.end()) {
+      out = rit->second;
+      return 0;
+    }
+    auto wit = writes_.find(fk);
+    if (wit != writes_.end() && wit->second.lock_type == LOCK_PUT) {
+      // folded onto this transaction's own PUT / DELETE: the value is known
+      if (wit->second.value.length() != kAddValueLen) return -EIO;
+      out = decode_add_value(wit->second.value);
+      return 0;
+    }
+    // More ADD results than fit in a prewrite reply: read the commit record.
+    TxnValuesOp op;
+    op.start_ts = start_ts_;
+    op.keys.push_back(key);
+    TxnValuesReply rep;
+    int r = client_->exec_read_rpc(pool, oid, method::txn_values, op, rep);
+    if (r < 0) return r;
+    if (rep.status.size() != 1 || rep.status[0] != STATUS_COMMITTED) return -ENOENT;
+    if (rep.values[0].length() != kAddValueLen) return -EIO;
+    out = decode_add_value(rep.values[0]);
+    add_results_[fk] = out;
     return 0;
   }
 
@@ -1098,6 +1199,19 @@ struct Txn::Impl {
     uint64_t final_min_commit_ts = start_ts_ + 1;
     bool fell_back_2pc = false;
     const uint32_t max_attempts = client_->cfg_.max_lock_resolve_attempts;
+    // A fresh max_commit_ts window: after a lock wait (the old one has likely
+    // been overtaken by commits made meanwhile) and after a 1PC bound refusal.
+    // If the TSO cannot be reached the old window stays: it is still valid.
+    auto renew_window = [&]() {
+      uint64_t fresh = 0;
+      if ((try_1pc || try_async) && client_->alloc_max_commit_ts(fresh) == 0) {
+        max_commit_ts = std::max(max_commit_ts, fresh);
+      }
+    };
+    uint32_t bound_refusals = 0;
+    if (try_1pc && client_->cfg_.debug_stale_first_one_pc_window) {
+      max_commit_ts = start_ts_; // test only: stale until renewed
+    }
 
     // 1. Prewrite primary synchronously first (handles 1PC or detects 2PC fallback early).
     {
@@ -1113,6 +1227,8 @@ struct Txn::Impl {
         pop.try_one_pc = try_1pc && !fell_back_2pc;
         pop.min_commit_ts = final_min_commit_ts;
         pop.max_commit_ts = max_commit_ts;
+        pop.refuse_one_pc_bound =
+            pop.try_one_pc && bound_refusals < client_->cfg_.one_pc_bound_retries;
         if (pop.use_async_commit) {
           pop.secondaries = secondaries;
         }
@@ -1130,15 +1246,21 @@ struct Txn::Impl {
           return r;
         }
         if (prep.status == STATUS_ONE_PC_COMMITTED || prep.status == STATUS_ALREADY_COMMITTED) {
+          note_add_results(primary_loc, pop.mutations, prep);
           stats_.used_one_pc = (prep.status == STATUS_ONE_PC_COMMITTED);
           stats_.commit_ts = prep.one_pc_commit_ts;
           stats_.outcome = TxnOutcome::COMMITTED;
           return 0;
         }
         if (prep.status == STATUS_OK) {
+          note_add_results(primary_loc, pop.mutations, prep);
           if (prep.fell_back_2pc) {
             fell_back_2pc = true;
             stats_.fell_back_2pc = true;
+            if (pop.try_one_pc) {
+              // The OSD reports the PG interval only while its CM is unsynced.
+              stats_.one_pc_fallback = prep.cur_interval > 0 ? 1 : 2;
+            }
           }
           if ((try_async || try_1pc) && prep.cur_interval > 0) {
             unsynced_objs[primary_loc] = {prep.cur_pg_seed, prep.cur_interval};
@@ -1147,6 +1269,12 @@ struct Txn::Impl {
           prewritten_objs.push_back(primary_loc);
           done = true;
           break;
+        }
+        if (prep.status == STATUS_ONE_PC_BOUND && pop.refuse_one_pc_bound) {
+          bound_refusals++;
+          stats_.one_pc_bound_retries++;
+          renew_window();
+          continue;
         }
         if (prep.status == STATUS_LOCKED) {
           int rr = client_->resolve_blocking_lock(
@@ -1157,11 +1285,14 @@ struct Txn::Impl {
             stats_.outcome = TxnOutcome::ABORTED;
             return rr;
           }
+          renew_window();
           continue;
         }
         stats_.outcome = TxnOutcome::ABORTED;
         if (prep.status == STATUS_ALREADY_EXISTS) return -EEXIST;
         if (prep.status == STATUS_NOT_EXISTS) return -ENOENT;
+        if (prep.status == STATUS_ADD_BAD_BASE) return -EBADMSG;
+        if (prep.status == STATUS_ADD_OVERFLOW) return -ERANGE;
         // Too old and no trace of this transaction on the primary: it never
         // prewrote it (the primary is prewritten first), a definite abort.
         if (prep.status == STATUS_TXN_TOO_OLD) return -ESTALE;
@@ -1255,6 +1386,7 @@ struct Txn::Impl {
             continue;
           }
           if (prep.status == STATUS_OK) {
+            note_add_results(s->loc, by_obj.at(s->loc), prep);
             if (prep.fell_back_2pc) {
               fell_back_2pc = true;
               stats_.fell_back_2pc = true;
@@ -1273,6 +1405,8 @@ struct Txn::Impl {
             int err = -ECANCELED;
             if (prep.status == STATUS_ALREADY_EXISTS) err = -EEXIST;
             else if (prep.status == STATUS_NOT_EXISTS) err = -ENOENT;
+            else if (prep.status == STATUS_ADD_BAD_BASE) err = -EBADMSG;
+            else if (prep.status == STATUS_ADD_OVERFLOW) err = -ERANGE;
             else if (prep.status == STATUS_TXN_TOO_OLD) err = -ESTALE;
             else if (prep.status == STATUS_BELOW_GC_SAFE_POINT) {
               err = -ESTALE;
@@ -1316,6 +1450,7 @@ struct Txn::Impl {
             return rr;
           }
         }
+        if (!locks_to_resolve.empty()) renew_window();
         pending = std::move(next_pending);
       }
       if (!pending.empty()) {
@@ -1471,6 +1606,22 @@ int Txn::del(const std::string& pool,
              AssertMode assert_mode) {
   if (!impl_) return -EINVAL;
   return impl_->buffer_write(pool, oid, key, LOCK_DELETE, ceph::bufferlist{}, assert_mode);
+}
+
+int Txn::add(const std::string& pool,
+             const std::string& oid,
+             const std::string& key,
+             int64_t delta) {
+  if (!impl_) return -EINVAL;
+  return impl_->buffer_add(pool, oid, key, delta);
+}
+
+int Txn::add_result(const std::string& pool,
+                    const std::string& oid,
+                    const std::string& key,
+                    int64_t& out_value) {
+  if (!impl_) return -EINVAL;
+  return impl_->add_result(pool, oid, key, out_value);
 }
 
 int Txn::lock_key(const std::string& pool,

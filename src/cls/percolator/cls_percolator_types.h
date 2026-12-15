@@ -48,7 +48,35 @@ enum LockType : uint8_t {
   LOCK_PUT = 1,
   LOCK_DELETE = 2,
   LOCK_ONLY = 3,
+  // Prewrite mutation only, never stored: atomic add of a signed 64-bit delta
+  // (PrewriteMutation::value is exactly 8 bytes, little-endian two's
+  // complement). The OSD turns it into an ordinary LOCK_PUT (or 1PC PUT) of
+  // base + delta, where base is the key's newest data version (0 if missing or
+  // deleted), and skips the write-write conflict check for the key. See
+  // doc/dev/percolator.rst, "Atomic add". OSDs without it reject it (-EINVAL).
+  LOCK_ADD = 4,
 };
+
+inline constexpr size_t kAddValueLen = 8;
+// At most this many ADD results ride in a prewrite reply (see PrewriteReply).
+inline constexpr size_t kMaxInlineAddResults = 3;
+
+inline int64_t decode_add_value(const ceph::bufferlist& bl) {
+  uint8_t b[kAddValueLen];
+  bl.begin().copy(kAddValueLen, reinterpret_cast<char*>(b));
+  uint64_t u = 0;
+  for (size_t i = 0; i < kAddValueLen; ++i) u |= static_cast<uint64_t>(b[i]) << (8 * i);
+  return static_cast<int64_t>(u);
+}
+
+inline ceph::bufferlist encode_add_value(int64_t v) {
+  const uint64_t u = static_cast<uint64_t>(v);
+  char b[kAddValueLen];
+  for (size_t i = 0; i < kAddValueLen; ++i) b[i] = static_cast<char>((u >> (8 * i)) & 0xff);
+  ceph::bufferlist bl;
+  bl.append(b, kAddValueLen);
+  return bl;
+}
 
 enum WriteType : uint8_t {
   WRITE_NONE = 0,
@@ -116,6 +144,17 @@ enum Status : uint8_t {
   // remove_if_empty: the object is empty, but GC removed records from it too
   // recently (see kRemovalHorizonMs); it is kept for now.
   STATUS_EMPTY_TOO_RECENT = 24,
+  // prewrite: an ADD key's newest data version is not exactly 8 bytes, so it
+  // is not a counter. conflict_key names it. Nothing was changed.
+  STATUS_ADD_BAD_BASE = 25,
+  // prewrite: base + delta of an ADD key overflows int64. conflict_key names
+  // it. Nothing was changed.
+  STATUS_ADD_OVERFLOW = 26,
+  // prewrite with try_one_pc and refuse_one_pc_bound: the commit_ts this
+  // object would give the transaction is above its max_commit_ts (and that is
+  // the only reason not to commit in 1PC). Nothing was changed; the client
+  // reserves a new max_commit_ts window and sends the prewrite again.
+  STATUS_ONE_PC_BOUND = 27,
 };
 
 // Removal horizon (H). A client answers "not found" for an object that does
@@ -503,9 +542,16 @@ struct PrewriteOp {
   uint64_t min_commit_ts = 0;
   uint64_t max_commit_ts = 0;
   std::vector<KeyRef> secondaries;
+  // struct_v 2, meaningful only with try_one_pc: when the only reason not to
+  // commit in 1PC is max_commit_ts (the computed commit_ts is above it, the
+  // Concurrency Manager synced), answer STATUS_ONE_PC_BOUND and write nothing
+  // instead of falling back to a 2PC lock; the client retries with a fresh
+  // max_commit_ts window. Sent as struct_v 1 when false.
+  bool refuse_one_pc_bound = false;
 
   void encode(ceph::bufferlist& bl) const {
-    wire::encode_envelope(bl, 1, 1, [&](ceph::bufferlist& b) {
+    const uint8_t v = refuse_one_pc_bound ? 2 : 1;
+    wire::encode_envelope(bl, v, 1, [&](ceph::bufferlist& b) {
       wire::put_u32(b, static_cast<uint32_t>(mutations.size()));
       for (const auto& m : mutations) m.encode(b);
       primary.encode(b);
@@ -518,10 +564,12 @@ struct PrewriteOp {
       wire::put_u64(b, max_commit_ts);
       wire::put_u32(b, static_cast<uint32_t>(secondaries.size()));
       for (const auto& s : secondaries) s.encode(b);
+      if (v >= 2) wire::put_bool(b, refuse_one_pc_bound);
     });
   }
   bool decode(ceph::bufferlist::const_iterator& it) {
-    return wire::decode_envelope(it, 1, [&](uint8_t, ceph::bufferlist::const_iterator& b) {
+    return wire::decode_envelope(it, 2, [&](uint8_t v, ceph::bufferlist::const_iterator& b) {
+      refuse_one_pc_bound = false;
       uint32_t nmut = 0;
       if (!wire::get_u32(b, nmut) || nmut > kMaxMutationsPerOp) return false;
       mutations.resize(nmut);
@@ -545,6 +593,7 @@ struct PrewriteOp {
       for (uint32_t i = 0; i < nsec; ++i) {
         if (!secondaries[i].decode(b)) return false;
       }
+      if (v >= 2 && !wire::get_bool(b, refuse_one_pc_bound)) return false;
       return true;
     });
   }
@@ -560,11 +609,18 @@ struct PrewriteReply {
   LockRecord blocking_lock;
   uint32_t cur_pg_seed = 0;
   uint32_t cur_interval = 0;
+  // struct_v 2: the values the ADD mutations of the op wrote (base + delta), in
+  // the order of the ADD mutations in the op, when the reply is STATUS_OK,
+  // STATUS_ONE_PC_COMMITTED or STATUS_ALREADY_COMMITTED and the op has at most
+  // kMaxInlineAddResults of them; otherwise empty (read them after commit
+  // with txn_values).
+  std::vector<int64_t> add_results;
 
-  // Keep mutating (STATUS_OK) reply <= 37 bytes so it fits well inside
-  // Ceph's default osd_max_write_op_reply_len (64 bytes) with zero OSD tuning.
+  // Keep mutating (STATUS_OK) reply <= 37 bytes (+1 +8 per ADD result, at most
+  // 62) so it fits inside Ceph's default osd_max_write_op_reply_len (64 bytes)
+  // with zero OSD tuning.
   void encode(ceph::bufferlist& bl) const {
-    wire::encode_envelope(bl, 1, 1, [&](ceph::bufferlist& b) {
+    wire::encode_envelope(bl, 2, 1, [&](ceph::bufferlist& b) {
       wire::put_u8(b, status);
       wire::put_u64(b, min_commit_ts);
       wire::put_u64(b, one_pc_commit_ts);
@@ -576,10 +632,13 @@ struct PrewriteReply {
       }
       wire::put_u32(b, cur_pg_seed);
       wire::put_u32(b, cur_interval);
+      wire::put_u8(b, static_cast<uint8_t>(add_results.size()));
+      for (int64_t v : add_results) wire::put_u64(b, static_cast<uint64_t>(v));
     });
   }
   bool decode(ceph::bufferlist::const_iterator& it) {
-    return wire::decode_envelope(it, 1, [&](uint8_t, ceph::bufferlist::const_iterator& b) {
+    return wire::decode_envelope(it, 2, [&](uint8_t v, ceph::bufferlist::const_iterator& b) {
+      add_results.clear();
       if (!wire::get_u8(b, status) ||
           !wire::get_u64(b, min_commit_ts) ||
           !wire::get_u64(b, one_pc_commit_ts) ||
@@ -593,7 +652,17 @@ struct PrewriteReply {
       } else {
         blocking_lock = LockRecord{};
       }
-      return wire::get_u32(b, cur_pg_seed) && wire::get_u32(b, cur_interval);
+      if (!wire::get_u32(b, cur_pg_seed) || !wire::get_u32(b, cur_interval)) return false;
+      if (v >= 2) {
+        uint8_t n = 0;
+        if (!wire::get_u8(b, n) || n > kMaxInlineAddResults) return false;
+        for (uint8_t i = 0; i < n; ++i) {
+          uint64_t u = 0;
+          if (!wire::get_u64(b, u)) return false;
+          add_results.push_back(static_cast<int64_t>(u));
+        }
+      }
+      return true;
     });
   }
 };
@@ -1058,6 +1127,69 @@ struct GetLockReply {
   }
 };
 
+// ---- RPC 15: txn_values (read-only) ----
+// The values transaction `start_ts` committed on `keys` (one entry per key, in
+// order): STATUS_COMMITTED with the value (empty for a DELETE), or
+// STATUS_NOT_FOUND when the key has no commit record of the transaction (not
+// committed here, rolled back, or collected by GC). Used to read ADD results
+// that did not fit in the prewrite reply. Never returns uncommitted values.
+struct TxnValuesOp {
+  uint64_t start_ts = 0;
+  std::vector<std::string> keys;
+
+  void encode(ceph::bufferlist& bl) const {
+    wire::encode_envelope(bl, 1, 1, [&](ceph::bufferlist& b) {
+      wire::put_u64(b, start_ts);
+      wire::put_u32(b, static_cast<uint32_t>(keys.size()));
+      for (const auto& k : keys) wire::put_str(b, k);
+    });
+  }
+  bool decode(ceph::bufferlist::const_iterator& it) {
+    return wire::decode_envelope(it, 1, [&](uint8_t, ceph::bufferlist::const_iterator& b) {
+      uint32_t n = 0;
+      if (!wire::get_u64(b, start_ts) || !wire::get_u32(b, n) || n > kMaxMutationsPerOp) return false;
+      keys.resize(n);
+      for (uint32_t i = 0; i < n; ++i) {
+        if (!wire::get_str(b, keys[i])) return false;
+      }
+      return true;
+    });
+  }
+};
+
+struct TxnValuesReply {
+  std::vector<uint8_t> status;
+  std::vector<uint64_t> commit_ts;
+  std::vector<ceph::bufferlist> values;
+
+  void encode(ceph::bufferlist& bl) const {
+    wire::encode_envelope(bl, 1, 1, [&](ceph::bufferlist& b) {
+      wire::put_u32(b, static_cast<uint32_t>(status.size()));
+      for (size_t i = 0; i < status.size(); ++i) {
+        wire::put_u8(b, status[i]);
+        wire::put_u64(b, commit_ts[i]);
+        wire::put_bl(b, values[i]);
+      }
+    });
+  }
+  bool decode(ceph::bufferlist::const_iterator& it) {
+    return wire::decode_envelope(it, 1, [&](uint8_t, ceph::bufferlist::const_iterator& b) {
+      uint32_t n = 0;
+      if (!wire::get_u32(b, n) || n > kMaxMutationsPerOp) return false;
+      status.resize(n);
+      commit_ts.resize(n);
+      values.resize(n);
+      for (uint32_t i = 0; i < n; ++i) {
+        if (!wire::get_u8(b, status[i]) || !wire::get_u64(b, commit_ts[i]) ||
+            !wire::get_bl(b, values[i])) {
+          return false;
+        }
+      }
+      return true;
+    });
+  }
+};
+
 // ---- RPC 12: scan_locks (read-only) ----
 // Lists the locks of this object whose start_ts <= max_start_ts, of every lock
 // type, so that they can be resolved before MVCC GC runs at that safe point.
@@ -1321,6 +1453,7 @@ constexpr auto scan_locks            = ClsMethod<RdTag,   ClassId>("scan_locks")
 constexpr auto gc_object             = ClsMethod<RdWrTag, ClassId>("gc_object");
 constexpr auto gc_object_check       = ClsMethod<RdTag,   ClassId>("gc_object_check");
 constexpr auto remove_if_empty       = ClsMethod<RdWrTag, ClassId>("remove_if_empty");
+constexpr auto txn_values            = ClsMethod<RdTag,   ClassId>("txn_values");
 } // namespace method
 
 } // namespace cls::percolator

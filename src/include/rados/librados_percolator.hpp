@@ -62,6 +62,16 @@ struct ClientConfig {
   // Number of contiguous TSO ticks reserved via alloc_ts_batch() to bound
   // Async Commit / 1PC max_commit_ts while absorbing concurrent readers.
   uint32_t max_commit_ts_batch = 16;
+  // A single-object 1PC prewrite whose commit_ts would land above its reserved
+  // max_commit_ts window asks the OSD to refuse it (nothing written) instead of
+  // falling back to a 2PC lock, and is sent again with a fresh window, at most
+  // this many times; then it falls back as before. 0: never ask (the
+  // behaviour of releases without it). See TxnStats::one_pc_bound_retries.
+  uint32_t one_pc_bound_retries = 3;
+  // Test only: every 1PC transaction starts with a stale window
+  // (max_commit_ts = start_ts), as if it had waited a long time; it stays
+  // until the client renews the window.
+  bool debug_stale_first_one_pc_window = false;
   bool enable_async_commit = true;
   bool enable_one_pc = true;
   bool auto_sync_after_fallback = true;
@@ -95,6 +105,15 @@ struct TxnStats {
   bool used_one_pc = false;
   bool used_async_commit = false;
   bool fell_back_2pc = false;
+  // Diagnostic: why a transaction that tried 1PC did not commit with it, as
+  // the primary's last prewrite reply showed. 0: it did not fall back (or did
+  // not try 1PC); 1: the object's Concurrency Manager was not synced in the
+  // current PG interval; 2: the computed commit_ts was above the reserved
+  // max_commit_ts.
+  uint8_t one_pc_fallback = 0;
+  // 1PC prewrites the OSD refused over max_commit_ts and the client sent again
+  // with a fresh window (ClientConfig::one_pc_bound_retries).
+  uint32_t one_pc_bound_retries = 0;
   bool read_only = false;
   uint32_t locks_resolved = 0;
   uint32_t retries = 0;
@@ -266,6 +285,36 @@ class CEPH_RADOS_PERCOLATOR_API Txn {
           const std::string& oid,
           const std::string& key,
           AssertMode assert_mode = AssertMode::NONE);
+
+  // Atomic add of a signed 64-bit counter (8 bytes, little-endian two's
+  // complement). The OSD adds `delta` to the key's newest committed value at
+  // prewrite time (a missing or deleted key counts as 0), so concurrent adds to
+  // one key never conflict with each other: they serialize on the key's lock
+  // and none of them aborts. Several operations on one key in a transaction
+  // fold: add after add sums the deltas; add after put(v) or del() becomes
+  // put(v + delta) / put(delta), which needs an 8-byte v (else -EBADMSG); put()
+  // or del() after add() replaces it. -ERANGE if a folded sum overflows.
+  // get() of a key with a pending (unfolded) add, and scan() over one, return
+  // -EINPROGRESS: its value is only known once the transaction commits.
+  // commit() returns -EBADMSG when the committed base is not 8 bytes and
+  // -ERANGE when base + delta overflows (stats().outcome ABORTED, nothing
+  // written). add() on a key lock_key() was called on (with nothing else
+  // buffered for it since), and lock_key() on a key with a pending add, return
+  // -EINVAL: an add skips the write-write conflict check the lock asks for.
+  // Requires OSDs with the atomic-add class method.
+  int add(const std::string& pool,
+          const std::string& oid,
+          const std::string& key,
+          int64_t delta);
+
+  // After a successful commit(): the value the transaction's add() on `key`
+  // wrote. -EINVAL if add() was not called on the key (or a later put() /
+  // del() replaced it), -ENOTCONN if the transaction has not committed,
+  // -ENOENT if the value can no longer be found (collected by MVCC GC).
+  int add_result(const std::string& pool,
+                 const std::string& oid,
+                 const std::string& key,
+                 int64_t& out_value);
 
   // Acquire a write lock without writing a value (prevents write skew on read keys).
   int lock_key(const std::string& pool,

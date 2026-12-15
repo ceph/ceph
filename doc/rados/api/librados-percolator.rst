@@ -48,7 +48,7 @@ conditions require it:
      - Single RADOS object (1+ keys)
      - **1**
      - **2** (``start_ts``, ``max_commit_ts``)
-     - Automatically chosen when all mutations target one ``(pool, oid)`` and ``allow_one_pc=true``. Commits atomically during ``prewrite`` without leaving locks. Falls back to 2PC if the object's Concurrency Manager is unsynced after PG peering or if ``min_commit_ts > max_commit_ts``.
+     - Automatically chosen when all mutations target one ``(pool, oid)`` and ``allow_one_pc=true``. Commits atomically during ``prewrite`` without leaving locks. Falls back to 2PC if the object's Concurrency Manager is unsynced after PG peering. If ``min_commit_ts > max_commit_ts`` the OSD refuses the prewrite (nothing written) and the client sends it again with a fresh ``max_commit_ts`` window, at most ``ClientConfig::one_pc_bound_retries`` times (default 3, counted in ``TxnStats::one_pc_bound_retries``), then falls back to 2PC. After waiting on another transaction's lock the client also takes a fresh window.
    * - **TiKV Async Commit**
      - Multi-object / multi-PG / multi-pool
      - **2** (prewrite primary -> parallel secondaries; durable upon prewrite) + primary/secondary commit finalization
@@ -88,6 +88,41 @@ Isolation Semantics & Preconditions
   on a shared key. Call ``txn.lock_key(pool, oid, key)`` (equivalent to SQL
   ``SELECT ... FOR UPDATE``) on any read-only invariant key that must not be
   concurrently modified.
+* **Atomic counters (``add``):**
+  ``txn.add(pool, oid, key, delta)`` adds a signed 64-bit ``delta`` to a
+  counter stored as 8 bytes, little-endian two's complement. The OSD adds it to
+  the key's newest committed value when the transaction prewrites (a missing
+  or deleted key counts as 0), so concurrent adds to one key never conflict:
+  they serialize on the key and none of them aborts, while a ``put`` or
+  ``del`` of the key in another transaction still conflicts with them as
+  usual. Several operations on one key in a transaction fold: ``add`` after
+  ``add`` sums the deltas, ``add`` after ``put(v)`` becomes ``put(v + delta)``
+  (``v`` must be 8 bytes, else ``-EBADMSG``), ``add`` after ``del`` becomes
+  ``put(delta)``, and ``put`` or ``del`` after ``add`` replaces it. A folded sum
+  that overflows returns ``-ERANGE``. ``get`` of a key with a pending ``add``,
+  and ``scan`` over one, return ``-EINPROGRESS``: its value is only known once
+  the transaction commits. After a successful ``commit()``,
+  ``txn.add_result(pool, oid, key, value)`` returns the value the add wrote.
+  ``commit()`` fails with ``-EBADMSG`` if the committed value is not 8 bytes
+  and with ``-ERANGE`` if the sum overflows; nothing is written and the
+  outcome is ``ABORTED``. An ``add`` carries no ``AssertMode``. All OSDs must
+  run a ``cls_percolator`` with atomic add. ``add`` on a key ``lock_key`` was called on
+  (with nothing else buffered for it since), and ``lock_key`` on a key with a
+  pending ``add``, return ``-EINVAL``: an add skips the write-write conflict
+  check the lock asks for. (After a ``put`` or ``del`` the key is an ordinary
+  write and both calls fold as described.) C:
+  ``rados_percolator_txn_add()`` and ``rados_percolator_txn_add_result()``.
+
+  .. code-block:: cpp
+
+     std::unique_ptr<Txn> txn;
+     cli.begin(txn);
+     txn->add("pool", "stats", "requests", 1);
+     if (txn->commit() == 0) {
+       int64_t now = 0;
+       txn->add_result("pool", "stats", "requests", now);
+     }
+
 * **Atomic Key Preconditions (``AssertMode``):**
   Each ``put()``, ``put_str()``, or ``del()`` accepts an optional
   ``AssertMode`` checked atomically at ``prewrite`` time:
@@ -602,7 +637,14 @@ Error Codes
   transaction; safe to retry when ``stats().outcome == TxnOutcome::ABORTED``.
 * ``-EEXIST`` — ``AssertMode::NOT_EXISTS`` precondition failed.
 * ``-ENOENT`` — ``AssertMode::EXISTS`` precondition failed (or pool missing).
-* ``-EROFS`` — mutating call (``put``, ``put_str``, ``del``, ``lock_key``) on a
+* ``-EINPROGRESS`` — ``get`` of a key with a pending ``add`` in the same
+  transaction, or ``scan`` over one.
+* ``-EBADMSG`` — ``add``: the key's value (buffered or committed) is not an
+  8-byte counter. From ``commit()`` the transaction is aborted.
+* ``-ERANGE`` — ``add``: the counter would overflow int64 (buffered fold or
+  at commit; from ``commit()`` the transaction is aborted).
+* ``-ENOTCONN`` — ``add_result`` before the transaction committed.
+* ``-EROFS`` — mutating call (``put``, ``put_str``, ``del``, ``add``, ``lock_key``) on a
   read-only snapshot transaction.
 * ``-EFBIG`` — value length exceeds the 16 MiB per-key limit.
 * ``-EINVAL`` — invalid parameter (empty key/oid/pool, invalid enum/struct size,

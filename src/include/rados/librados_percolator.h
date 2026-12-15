@@ -216,6 +216,23 @@ CEPH_RADOS_PERCOLATOR_API int rados_percolator_txn_del(
     const char *key,
     uint8_t assert_mode);
 
+/* Atomic add of a signed 64-bit counter; see rados::percolator::Txn::add(). */
+CEPH_RADOS_PERCOLATOR_API int rados_percolator_txn_add(
+    rados_percolator_txn_t txn,
+    const char *pool,
+    const char *oid,
+    const char *key,
+    int64_t delta);
+
+/* After a successful commit: the value the transaction's add() on the key
+ * wrote; see rados::percolator::Txn::add_result(). */
+CEPH_RADOS_PERCOLATOR_API int rados_percolator_txn_add_result(
+    rados_percolator_txn_t txn,
+    const char *pool,
+    const char *oid,
+    const char *key,
+    int64_t *out_value);
+
 CEPH_RADOS_PERCOLATOR_API int rados_percolator_txn_lock_key(
     rados_percolator_txn_t txn,
     const char *pool,
