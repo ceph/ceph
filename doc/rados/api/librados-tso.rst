@@ -76,9 +76,15 @@ Hybrid timestamps use a 64-bit unsigned integer layout compatible with TiKV/PD:
        return ts >> 18;
      }
 
-  Use ``(now_ts >> 18) - (lock_ts >> 18) > ttl_ms`` (comparing two TSO values
-  from the same domain) rather than comparing a TSO value directly against a
-  client's unsynchronized local ``system_clock`` whenever possible.
+  ``(now_ts >> 18) - (lock_ts >> 18)`` is an estimate of the time between two
+  timestamps of the same domain, not a measurement. Each failover starts the
+  new leader's window where the old one ended, up to ``window_ms`` ahead of
+  wall-clock time, so the difference can jump by that much; and while the
+  timeline is ahead of the wall clock it advances by one tick per allocation
+  only, so the difference can stay near zero for just as long. Do not let a
+  lock TTL or a GC horizon depend on it alone: bound it with a clock of your
+  own, the way ``cls_percolator`` keeps a lock's age within one second of the
+  OSD's own measurement.
 
 * **When to use ``alloc_ts_batch``:**
   Use ``alloc_ts_batch(N, base_ts, count)`` (up to ``65,536`` per RPC) when a
@@ -130,6 +136,13 @@ failover gaps). Sequence and hybrid timestamp windows extend independently
 (``extend_seq`` vs. ``extend_ts``) so heavy ``alloc_seq`` traffic never drifts
 ``saved_upper_ts`` ahead of wall clock.
 
+A single call grants at most ``65,536`` tokens (``rados::tso::kMaxAllocBatch``,
+``RADOS_TSO_MAX_ALLOC_BATCH`` in C). Because ``alloc_seq`` reports no count --
+on success the caller owns exactly ``[base_seq, base_seq + batch_size)`` -- a
+larger ``batch_size`` is rejected with ``-EINVAL`` rather than truncated; split
+bigger reservations into several calls. (``alloc_ts_batch`` instead clamps the
+request and reports the granted size in ``out_count``.)
+
 * **Contiguity vs. failover holes:** Tokens are dense and gap-free while a
   single leader serves within its window. After a leader crash, restart, or
   administrative failover, the newly elected leader starts at
@@ -176,6 +189,12 @@ another host or if the caller received ``min_ts`` out-of-band).
 
      uint64_t commit_ts = 0;
      int r = client.alloc_ts(commit_ts, /*min_ts=*/std::max(start_ts, max_seen_ts));
+
+* **A floor is a timestamp you have seen, not a way to skip ahead:** the
+  server refuses (``-EINVAL``) a ``min_ts`` that is at or beyond its current
+  window, or 65,536 ticks or more above the newest timestamp it could issue
+  right now. Timestamps obtained from this domain, and commit timestamps that
+  an OSD derived from them, are always accepted.
 
 Horizontal Sharding with ``domain``
 -----------------------------------
@@ -238,7 +257,8 @@ Error Handling and Fallbacks
   default MON lease TTL so hard daemon crashes recover cleanly without
   ``-ETIMEDOUT``). Retry or surface a transient timeout to the caller.
 * ``-EINVAL``: Invalid handle, null output pointer, or invalid arguments
-  (including a caller-supplied ``min_ts >= upper_ts``).
+  (including an ``alloc_seq`` batch above ``65,536`` and a ``min_ts`` that the
+  leader refuses: see *Causal Handoffs with min_ts*).
 
 Code Examples
 =============
@@ -373,11 +393,37 @@ leader plus hot standbys):
    # Administratively rotate leadership (unconditionally lease-safe two-phase drain->yield)
    ceph tso fail default
 
-   # Delete an idle domain (requires no active leader or live members; resets seq)
+   # Delete an idle domain (requires no active leader or live members)
    ceph tso rm my-retired-domain
+
+   # Also forget the epoch, timestamp and sequence marks of a removed domain
+   ceph tso rm my-retired-domain --purge
 
    # Inspect local daemon counters and window bounds via admin socket
    ceph --admin-daemon /var/run/ceph/ceph-client.tso.a.asok tso status
+
+**Domain settings.** ``--lease-ttl-ms``, ``--window-ms`` and ``--seq-window`` on
+the ``ceph-tso`` command line only take effect when that daemon's first beacon
+creates the domain. Afterwards the domain's settings are changed with
+``ceph tso config`` alone, and they survive daemon restarts and failovers. A
+domain can also be created ahead of its daemons with ``ceph tso config``.
+
+**Removing a domain.** ``ceph tso rm`` keeps the removed domain's epoch and
+its timestamp and sequence high-water marks (``ceph tso status`` lists them
+under ``removed``). If a domain of the same name is created later, it
+continues above them, so timestamps and sequence numbers that the old domain
+handed out are never issued a second time and clients that are still running
+are not confused by an epoch that starts over. Add ``--purge`` only when
+nothing stamped by the old domain is left. Removed names count towards the
+limit of 256 domains until they are purged.
+
+**After a monitor election** the new MON leader does not replace an active
+daemon that has stopped sending beacons until ``mon_lease`` (5 s by default)
+plus that daemon's lease TTL have passed since the election, because the
+previous MON leader may have renewed the daemon's lease in the meantime. A
+failover that coincides with a monitor election can therefore take up to 5 s
+longer, and ``ceph tso fail`` answers ``EAGAIN`` during those 5 s: repeat it
+afterwards.
 
 For protocol internals, wire framing, formal P verification, and failover
 guarantees, see :ref:`dev-tso`.

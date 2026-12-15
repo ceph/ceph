@@ -4,6 +4,12 @@ End-to-end live integration, failover, linearizability, and performance suite
 for Ceph MON TSOMonitor (PAXOS_TSO), librados-tso, and standalone ceph-tso daemons.
 
 Tests:
+  T0a: MON leader cut off from its peons (SIGSTOP) stops renewing ceph-tso leases within mon_lease
+  T0b: MON leader + active daemon stopped: the new MON leader waits mon_lease + TTL before it
+       promotes a standby and refuses `tso fail` meanwhile; the old pair does not serve again
+       when it wakes up
+       (T0a/T0b need --test-mon-crash and >= 3 MONs, and run first: they need a Paxos that
+       nothing else is proposing to)
   T1: 3-daemon ceph-tso election + AdminSocket `tso status` + C++ & C ABI unit checks
   T2: Multi-domain independent sharding (domain-a & domain-b elect independent leaders/windows)
   T3: Dual-stack IPv6 loopback ([::1]:0) UDP + TCP server/client validation
@@ -24,6 +30,8 @@ import argparse
 import json
 import os
 import signal
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -150,10 +158,332 @@ class TsoHarness:
         return subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 
 
+def asok_request(path, prefix, timeout=2.0):
+    """One admin-socket request without the ceph CLI: cheap enough to poll every few ms."""
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    try:
+        s.connect(path)
+        s.sendall(json.dumps({"prefix": prefix}).encode() + b"\0")
+
+        def read(n):
+            buf = b""
+            while len(buf) < n:
+                chunk = s.recv(n - len(buf))
+                if not chunk:
+                    raise OSError(f"short admin socket reply from {path}")
+                buf += chunk
+            return buf
+
+        return json.loads(read(struct.unpack(">I", read(4))[0]))
+    finally:
+        s.close()
+
+
+def find_mon_pid(name):
+    """PID of the local ceph-mon with the given id.
+
+    Matches strictly by comm == "ceph-mon" + argv (-i / --id), so wrapper
+    shells containing "ceph-mon" in script text are never matched.
+    """
+    pid_p = subprocess.run(["pgrep", "-x", "ceph-mon"], capture_output=True, text=True)
+    for tok in pid_p.stdout.strip().split():
+        if not tok.isdigit():
+            continue
+        pid = int(tok)
+        try:
+            argv = open(f"/proc/{pid}/cmdline", "rb").read().split(b"\0")
+            argv_s = [x.decode("utf-8", errors="ignore") for x in argv if x]
+        except OSError:
+            continue
+        for idx, arg in enumerate(argv_s):
+            if arg in ("-i", "--id") and idx + 1 < len(argv_s) and argv_s[idx + 1] == name:
+                return pid
+            if arg in (f"-i{name}", f"--id={name}"):
+                return pid
+    raise AssertionError(f"Could not find the ceph-mon process of mon.{name}")
+
+
+def run_mon_split_tests(h, results):
+    """T0a / T0b: a MON leader that has lost its quorum and the leader elected
+    in its place must never both stand behind an active ceph-tso daemon.
+
+    A Paxos leader renews its own read lease, so after losing its peons it
+    goes on believing that it leads until a lease_ack or accept timeout fires
+    (10 s and more). A keepalive it answers in that state extends a daemon's
+    lease by one TTL. Both tests stop processes with SIGSTOP: to everybody
+    else that looks like a network split, and the stopped side wakes up later
+    with its old beliefs intact.
+    """
+    ttl_ms = 2000
+    ttl_s = ttl_ms / 1000.0
+    mon_lease = float(h.ceph_cmd(["config", "get", "mon", "mon_lease"]).stdout.strip())
+
+    def quorum(timeout=10):
+        cmd = [h.ceph_bin, "-c", h.conf, "--connect-timeout", str(timeout)]
+        if h.keyring:
+            cmd += ["-k", h.keyring]
+        cmd += ["quorum_status", "-f", "json"]
+        try:
+            p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout + 5)
+        except subprocess.TimeoutExpired:
+            return None
+        return json.loads(p.stdout) if p.returncode == 0 else None
+
+    def wait_full_quorum(timeout=120):
+        deadline = time.monotonic() + timeout
+        qs = None
+        while time.monotonic() < deadline:
+            qs = quorum()
+            if qs and len(qs["quorum_names"]) == h.mon_count:
+                return qs
+            time.sleep(1.0)
+        raise RuntimeError(f"monitors did not form a quorum of {h.mon_count} again: {qs}")
+
+    qs = wait_full_quorum()
+    mon_pid = {m: find_mon_pid(m) for m in qs["quorum_names"]}
+    mon_asok = {
+        m: json.loads(h.ceph_cmd(["tell", f"mon.{m}", "config", "get", "admin_socket"]).stdout)["admin_socket"]
+        for m in qs["quorum_names"]
+    }
+    mon_addr = {
+        m["name"]: "[" + ",".join(f"{a['type']}:{a['addr']}" for a in m["public_addrs"]["addrvec"]) + "]"
+        for m in qs["monmap"]["mons"]
+    }
+
+    def paxos_counter(mon_name, key):
+        return asok_request(mon_asok[mon_name], "perf dump")["paxos"][key]
+
+    # ------------------------------------------------------------------
+    # T0a: every peon stops. The leader may answer keepalives on its own word
+    # only while its whole quorum has answered it within mon_lease; after that
+    # it sends them through Paxos, where they wait. So no keepalive sent later
+    # than mon_lease after the last commit is answered, and every lease has run
+    # out one safe TTL after that. Without the rule the leader answers for as
+    # long as its own Paxos lease is valid, and it renews that by itself.
+    #
+    # Three things can make a run prove nothing; the test avoids or checks each:
+    #   * A daemon talks to whichever monitor its MonClient picked. One that
+    #     talks to a peon loses its lease within one TTL whatever the leader
+    #     does, so several daemons run and at least one must have been
+    #     renewed by the cut-off leader.
+    #   * A proposal that the leader starts after the split can never commit,
+    #     and a stuck proposal ends the leader's lease renewals: the leader
+    #     then goes quiet by accident. (An audit-log entry per keepalive used
+    #     to have exactly that effect.) So the split follows immediately on a
+    #     commit, which fixes the times of the leader's next renewals, and the
+    #     leader must not have started a proposal by the time the rule makes
+    #     it start one, mon_lease after that commit.
+    #   * The leader itself proposes when it declares a daemon dead. The
+    #     daemons' TTL is therefore longer than the split lasts.
+    # ------------------------------------------------------------------
+    print("[T0a] MON leader cut off from its peons must stop renewing ceph-tso leases...")
+    n_iso = 6
+    iso_ttl_ms = 12000
+    iso_ttl_s = iso_ttl_ms / 1000.0
+    # what a daemon allows itself of its TTL (TsoServer: ttl - max(200 ms, ttl / 5))
+    iso_safe_s = iso_ttl_s - max(0.2, iso_ttl_s / 5)
+    bound_s = mon_lease + iso_safe_s + 1.2
+    renewed = 0
+    quiet = False
+    lapsed = {}
+    for attempt in range(1, 5):
+        qs = wait_full_quorum()
+        leader = qs["quorum_leader_name"]
+        peons = [m for m in qs["quorum_names"] if m != leader]
+        asoks = {}
+
+        def start_iso(i):
+            _, asoks[i] = h.start_daemon(f"iso-{attempt}-{i}", domain=f"t0a{attempt}-{i}",
+                                         lease_ttl_ms=iso_ttl_ms, window_ms=120000,
+                                         heartbeat_ms=250, udp_threads=1)
+
+        for i in range(n_iso - 1):
+            start_iso(i)
+        for i in range(n_iso - 1):
+            h.wait_leader(f"t0a{attempt}-{i}")
+        deadline = time.monotonic() + 10
+        while not all(asok_request(a, "tso status")["is_active_leader"] for a in asoks.values()):
+            assert time.monotonic() < deadline, "T0a: daemons did not start serving"
+            time.sleep(0.1)
+        # Every ceph command above left an audit entry, which the LogMonitor
+        # commits about a second later: let those pass.
+        time.sleep(3.0)
+
+        # The last commit before the split, started without a ceph command:
+        # the first beacon of one more daemon creates its domain.
+        commits = paxos_counter(leader, "commit")
+        start_iso(n_iso - 1)
+        deadline = time.monotonic() + 10
+        synced = None
+        while True:
+            now = time.monotonic()
+            assert now < deadline, "T0a: the last daemon did not register"
+            cur = paxos_counter(leader, "commit")
+            if cur != commits:
+                commits, synced = cur, now
+            elif (synced is not None and now - synced >= 0.3 and
+                  asok_request(asoks[n_iso - 1], "tso status")["is_active_leader"]):
+                break
+            time.sleep(0.02)
+        begins = paxos_counter(leader, "begin")
+
+        lapsed = {}
+        quiet = None
+        for m in peons:
+            os.kill(mon_pid[m], signal.SIGSTOP)
+        t0 = time.monotonic()
+        try:
+            while len(lapsed) < n_iso and time.monotonic() - synced < bound_s + 3.0:
+                for i, a in asoks.items():
+                    if i not in lapsed and not asok_request(a, "tso status")["is_active_leader"]:
+                        lapsed[i] = time.monotonic()
+                if quiet is None and time.monotonic() - synced >= mon_lease - 0.2:
+                    quiet = paxos_counter(leader, "begin") == begins
+                time.sleep(0.05)
+        finally:
+            for m in peons:
+                os.kill(mon_pid[m], signal.SIGCONT)
+        ends = sorted(round(v - synced, 2) for v in lapsed.values())
+        assert len(lapsed) == n_iso and max(lapsed.values()) - synced <= bound_s, (
+            f"T0a: mon.{leader} went on renewing leases after it lost its peons {t0 - synced:.2f}s after "
+            f"its last commit: {n_iso - len(lapsed)} of {n_iso} leases were still valid "
+            f"{bound_s + 3.0:.1f}s after that commit and the others ended {ends}s after it; "
+            f"bound: mon_lease + safe ttl + 1.2 = {bound_s:.1f}s")
+        renewed = sum(1 for v in lapsed.values() if v - t0 > iso_safe_s + 0.5)
+        wait_full_quorum()
+        for i in range(n_iso):
+            h.stop_daemon(f"iso-{attempt}-{i}", sig=signal.SIGTERM)
+        if renewed and quiet:
+            break
+        why = (f"no daemon happened to talk to mon.{leader}" if not renewed
+               else f"mon.{leader} started a proposal of its own after the split")
+        print(f"  (attempt {attempt} proves nothing: {why}; trying again)")
+    assert renewed and quiet, (
+        f"T0a: no conclusive run in 4 attempts (daemons renewed by the cut-off leader: {renewed}, "
+        f"leader started no proposal of its own: {quiet})")
+    results["T0a_mon_leader_isolation"] = {
+        "renewed_by_cut_off_leader": renewed, "lease_end_after_commit_s": ends,
+        "split_after_commit_s": round(t0 - synced, 2), "bound_after_commit_s": round(bound_s, 1),
+    }
+    print(f"  PASS T0a: mon.{leader} without peons renewed {renewed} of {n_iso} leases after the split and "
+          f"proposed nothing of its own; the last lease ended {max(lapsed.values()) - synced:.2f}s "
+          f"after the last commit (bound {bound_s:.1f}s = mon_lease + safe ttl + 1.2)")
+
+    # ------------------------------------------------------------------
+    # T0b: the leader and the active daemon stop at t0 and the other monitors
+    # elect a new leader. The old leader may still be renewing the daemon's
+    # lease for all the new one knows, for up to mon_lease after the election
+    # (see T0a), so the standby must not be promoted before the election
+    # + mon_lease + TTL. For the same reason it must refuse `tso fail` at
+    # first: a drained daemon gives up its lease early and stays alive, and
+    # the old leader, which knows nothing of the drain, would hand it back.
+    # Then both wake up, still believing they lead: until that monitor has
+    # learnt of the election it must not confirm the lease.
+    # ------------------------------------------------------------------
+    print("[T0b] a new MON leader must wait out the leases its predecessor may still be renewing...")
+    qs = wait_full_quorum()
+    leader = qs["quorum_leader_name"]
+    others = [m for m in qs["quorum_names"] if m != leader]
+    act_proc, act_asok = h.start_daemon("tko-a", domain="t0b", lease_ttl_ms=ttl_ms, window_ms=120000,
+                                        heartbeat_ms=250, udp_threads=1)
+    st = h.wait_leader("t0b")
+    assert st["active_id"] == "tko-a", f"T0b: unexpected active member: {st}"
+    sb_asoks = []
+    for i in range(3):
+        # Three standbys: one that talks to the stopped monitor is of no use
+        # until its MonClient gives up on it.
+        _, a = h.start_daemon(f"tko-s{i}", domain="t0b", lease_ttl_ms=ttl_ms, window_ms=120000,
+                              heartbeat_ms=250, udp_threads=1)
+        sb_asoks.append(a)
+    deadline = time.monotonic() + 10
+    while len(h.tso_status("t0b")["members"]) < 4:
+        assert time.monotonic() < deadline, "T0b: standbys did not register"
+        time.sleep(0.2)
+    epoch0 = int(h.tso_status("t0b")["epoch"])
+    time.sleep(1.0)
+
+    won = promoted = new_leader = None
+    fail_proc = fail_took = None
+    os.kill(mon_pid[leader], signal.SIGSTOP)
+    act_proc.send_signal(signal.SIGSTOP)
+    t0 = time.monotonic()
+    try:
+        while promoted is None and time.monotonic() - t0 < 90:
+            if won is None:
+                for m in others:
+                    asked = time.monotonic()
+                    try:
+                        if asok_request(mon_asok[m], "mon_status")["state"] == "leader":
+                            won, new_leader = asked - t0, m
+                    except OSError:
+                        pass
+                if won is not None:
+                    cmd = [h.ceph_bin, "-c", h.conf, "-m", mon_addr[new_leader], "--connect-timeout", "20"]
+                    if h.keyring:
+                        cmd += ["-k", h.keyring]
+                    fail_proc = subprocess.Popen(cmd + ["tso", "fail", "t0b"], stdout=subprocess.PIPE,
+                                                 stderr=subprocess.PIPE, text=True)
+            elif fail_took is None and fail_proc.poll() is not None:
+                fail_took = time.monotonic() - t0 - won
+            for a in sb_asoks:
+                if asok_request(a, "tso status")["is_active_leader"]:
+                    promoted = time.monotonic() - t0
+                    break
+            time.sleep(0.05)
+    finally:
+        os.kill(mon_pid[leader], signal.SIGCONT)
+        act_proc.send_signal(signal.SIGCONT)
+    assert promoted is not None, "T0b: no standby was promoted within 90s"
+    assert won is not None, "T0b: a standby was promoted although no monitor reported winning an election"
+    _, fail_err = fail_proc.communicate(timeout=60)
+    if fail_proc.returncode == 0:
+        # Accepted. That is only right if the command got through late.
+        assert fail_took is None or fail_took > mon_lease - 1.0, (
+            f"T0b: mon.{new_leader} accepted `tso fail` {fail_took:.2f}s after it was elected; for "
+            f"mon_lease={mon_lease}s the stopped mon.{leader} may hand the drained daemon its lease back")
+        fail_note = "`tso fail` got through too late to be refused"
+    else:
+        assert "EAGAIN" in fail_err, f"T0b: unexpected `tso fail` error: {fail_err}"
+        fail_note = "refused `tso fail` meanwhile (EAGAIN)"
+    assert promoted - won >= mon_lease + ttl_s - 1.0, (
+        f"T0b: mon.{new_leader} promoted a standby {promoted - won:.2f}s after it was elected, but for "
+        f"mon_lease={mon_lease}s after that the stopped mon.{leader} may renew the old active's lease, "
+        f"which then lasts lease_ttl={ttl_s}s more")
+    woke = time.monotonic()
+    while time.monotonic() - woke < 15.0:
+        st = asok_request(act_asok, "tso status")
+        assert not st["is_active_leader"], (
+            f"T0b: tko-a serves again after waking up although a standby has been promoted: {st}")
+        time.sleep(0.05)
+    wait_full_quorum()
+    st = h.tso_status("t0b")
+    assert st["active_id"] != "tko-a" and int(st["epoch"]) > epoch0, f"T0b: bad state after takeover: {st}"
+    for mid in ["tko-a"] + [f"tko-s{i}" for i in range(3)]:
+        h.stop_daemon(mid, sig=signal.SIGTERM)
+    results["T0b_mon_takeover_grace"] = {
+        "stopped_mon": leader, "new_leader": new_leader, "elected_s": round(won, 2),
+        "promoted_s": round(promoted, 2), "min_gap_s": mon_lease + ttl_s, "tso_fail": fail_note,
+    }
+    print(f"  PASS T0b: mon.{new_leader} was elected {won:.2f}s after mon.{leader} and tko-a stopped, "
+          f"{fail_note}, and promoted {st['active_id']} {promoted - won:.2f}s after its election "
+          f"(mon_lease + ttl = {mon_lease + ttl_s}s); tko-a did not serve again after waking up")
+
+
 def run_suite(args):
     h = TsoHarness(args)
     results = {}
     try:
+        # ------------------------------------------------------------------
+        # T0a / T0b: MON quorum splits. First, while no other daemon of this
+        # suite is asking the monitors for window extensions.
+        # ------------------------------------------------------------------
+        if args.test_mon_crash and args.mon_count >= 3:
+            run_mon_split_tests(h, results)
+        else:
+            results["T0a_mon_leader_isolation"] = "SKIPPED (enable with --test-mon-crash on >=3 MONs)"
+            results["T0b_mon_takeover_grace"] = "SKIPPED (enable with --test-mon-crash on >=3 MONs)"
+
         # ------------------------------------------------------------------
         # T1: 3-daemon election + AdminSocket + C++/C ABI unit test
         # ------------------------------------------------------------------
@@ -354,27 +684,7 @@ def run_suite(args):
             qs = json.loads(h.ceph_cmd(["quorum_status", "-f", "json"]).stdout)
             leader_mon = qs["quorum_leader_name"]
 
-            # Find leader ceph-mon PID strictly by comm=="ceph-mon" + argv (-i / --id)
-            # so wrapper shells containing "ceph-mon" in script text are never matched.
-            pid_p = subprocess.run(["pgrep", "-x", "ceph-mon"], capture_output=True, text=True)
-            mon_pids = []
-            for tok in pid_p.stdout.strip().split():
-                if not tok.isdigit():
-                    continue
-                pid = int(tok)
-                try:
-                    argv = open(f"/proc/{pid}/cmdline", "rb").read().split(b"\0")
-                    argv_s = [x.decode("utf-8", errors="ignore") for x in argv if x]
-                except OSError:
-                    continue
-                for idx, arg in enumerate(argv_s):
-                    if arg in ("-i", "--id") and idx + 1 < len(argv_s) and argv_s[idx + 1] == leader_mon:
-                        mon_pids.append(pid)
-                        break
-                    if arg in (f"-i{leader_mon}", f"--id={leader_mon}"):
-                        mon_pids.append(pid)
-                        break
-            assert mon_pids, f"Could not find ceph-mon process for quorum leader mon.{leader_mon}"
+            mon_pids = [find_mon_pid(leader_mon)]
             bg8 = h.start_test_bin_bg([
                 "--mode", "stress", "--domain", "t8-mon", "--transport", "udp",
                 "--threads", "8", "--seconds", "18", "--failover-timeout-ms", "30000"
@@ -536,16 +846,21 @@ def run_suite(args):
         all_after_rm = h.tso_status(None)
         assert "t10-lp" not in all_after_rm["domains"], "Item #7: removed domain still present in tso status!"
 
-        # Item #3: Verify `tso beacon` FLAG_NOAUDIT produces ZERO audit_clog info entries in mon logs
-        mon_dir = os.path.dirname(os.path.abspath(h.conf))
-        beacon_audit_hits = 0
-        for fn in os.listdir(mon_dir):
-            if fn.startswith("mon.") and fn.endswith(".log"):
-                with open(os.path.join(mon_dir, fn), "r", errors="ignore") as lf:
-                    for line in lf:
-                        if "[INF]" in line and "tso beacon" in line and "dispatch" in line:
-                            beacon_audit_hits += 1
-        assert beacon_audit_hits == 0, f"Item #3: found {beacon_audit_hits} tso beacon audit INF entries!"
+        # Item #3: `tso beacon` carries FLAG_NOAUDIT. The daemons of this suite have been sending
+        # keepalives all along, and none of them may have reached the audit log at any level:
+        # every audit entry is a cluster-log entry that the LogMonitor commits through Paxos.
+        # An administrative command of the same service (the `tso rm` just above) must be there,
+        # which also shows that this check reads the audit log.
+        def audit_dispatches(prefix):
+            out = h.ceph_cmd(["log", "last", "10000", "debug", "audit"]).stdout
+            return [ln for ln in out.splitlines() if f'"prefix": "{prefix}"' in ln and "dispatch" in ln]
+
+        audit_deadline = time.monotonic() + 10.0
+        while not audit_dispatches("tso rm") and time.monotonic() < audit_deadline:
+            time.sleep(0.25)
+        assert audit_dispatches("tso rm"), "Item #3: `tso rm` is missing from the audit log"
+        beacon_audit_hits = len(audit_dispatches("tso beacon"))
+        assert beacon_audit_hits == 0, f"Item #3: found {beacon_audit_hits} tso beacon audit entries!"
 
         # Safe cap-based `ceph tso config` (via `client.tso_ops`, not hardcoded `client.admin`)
         p_cfg = as_user("tso_ops", adm_keyring, [
@@ -596,6 +911,84 @@ def run_suite(args):
         time.sleep(0.4)
         assert as_user("tso_ops", adm_keyring, ["tso", "rm", "t10-decouple"]).returncode == 0
 
+        # A daemon's --lease-ttl-ms / --window-ms / --seq-window only seed a domain that does not
+        # exist yet. Once `ceph tso config` has set them, the first daemon to come back to the
+        # idle domain must not put its own flags back.
+        def cfg_of(st):
+            return (st["lease_ttl_ms"], st["window_ms"], st["seq_window"])
+
+        def removed_record(domain):
+            return [r for r in h.tso_status(None).get("removed", []) if r["domain"] == domain]
+
+        def start_cfg_daemon():
+            h.start_daemon("tso-cfg-1", domain="t10-cfg", lease_ttl_ms=2000, window_ms=10000,
+                           heartbeat_ms=250, udp_threads=1, seq_window=50000)
+
+        def stop_cfg_daemon():
+            h.stop_daemon("tso-cfg-1", sig=signal.SIGTERM)
+            time.sleep(0.4)
+            st = h.tso_status("t10-cfg")
+            assert st["active_id"] == "", f"graceful yield left an active leader: {st}"
+            return st
+
+        as_user("tso_ops", adm_keyring, ["tso", "rm", "t10-cfg", "--purge"])  # leftovers of an aborted run
+        start_cfg_daemon()
+        st_cfg0 = h.wait_leader("t10-cfg")
+        assert st_cfg0["epoch"] == 1 and st_cfg0["seq_base"] == 1, f"not a fresh domain: {st_cfg0}"
+        assert cfg_of(st_cfg0) == (2000, 10000, 50000), f"daemon flags did not seed the new domain: {st_cfg0}"
+        p_cfg2 = as_user("tso_ops", adm_keyring, [
+            "tso", "config", "t10-cfg", "--lease-ttl-ms", "4000", "--window-ms", "20000",
+            "--seq-window", "70000"
+        ])
+        assert p_cfg2.returncode == 0, f"tso config failed: {p_cfg2.stderr}"
+        stop_cfg_daemon()
+        start_cfg_daemon()
+        st_cfg1 = h.wait_leader("t10-cfg", min_epoch=st_cfg0["epoch"] + 1)
+        assert cfg_of(st_cfg1) == (4000, 20000, 70000), (
+            f"a restarted daemon overwrote `ceph tso config`: {st_cfg1}"
+        )
+
+        # `tso rm` keeps the domain's marks, so a domain created again under the same name starts
+        # above every epoch, timestamp and sequence number the old one handed out. --purge is the
+        # explicit way to forget them.
+        st_rm0 = stop_cfg_daemon()
+        assert as_user("tso_ops", adm_keyring, ["tso", "rm", "t10-cfg"]).returncode == 0
+        assert "t10-cfg" not in h.tso_status(None)["domains"]
+        kept = removed_record("t10-cfg")
+        assert (len(kept) == 1 and kept[0]["epoch"] == st_rm0["epoch"] and
+                kept[0]["saved_upper_ts"] == st_rm0["saved_upper_ts"] and
+                kept[0]["saved_seq_upper"] == st_rm0["saved_seq_upper"]), (
+            f"tso rm did not keep the domain's marks: {kept} vs {st_rm0}"
+        )
+        assert as_user("tso_ops", adm_keyring, ["tso", "rm", "t10-cfg"]).returncode != 0, (
+            "tso rm of an already removed domain should fail without --purge"
+        )
+        start_cfg_daemon()
+        st_rm1 = h.wait_leader("t10-cfg")
+        assert st_rm1["epoch"] == st_rm0["epoch"] + 1, f"epoch went back: {st_rm0['epoch']} -> {st_rm1['epoch']}"
+        assert st_rm1["base_ts"] >= st_rm0["saved_upper_ts"], (
+            f"timestamps went back: saved_upper_ts {st_rm0['saved_upper_ts']} -> base_ts {st_rm1['base_ts']}"
+        )
+        assert st_rm1["seq_base"] >= st_rm0["saved_seq_upper"], (
+            f"sequence went back: saved_seq_upper {st_rm0['saved_seq_upper']} -> seq_base {st_rm1['seq_base']}"
+        )
+        assert cfg_of(st_rm1) == (2000, 10000, 50000), f"a re-created domain takes the daemon's flags: {st_rm1}"
+        assert not removed_record("t10-cfg"), "the marks of a re-created domain must move into the domain"
+
+        stop_cfg_daemon()
+        assert as_user("tso_ops", adm_keyring, ["tso", "rm", "t10-cfg", "--purge"]).returncode == 0
+        assert not removed_record("t10-cfg"), "tso rm --purge kept the marks"
+        start_cfg_daemon()
+        st_rm2 = h.wait_leader("t10-cfg")
+        assert st_rm2["epoch"] == 1 and st_rm2["seq_base"] == 1, f"tso rm --purge did not start over: {st_rm2}"
+        stop_cfg_daemon()
+        assert as_user("tso_ops", adm_keyring, ["tso", "rm", "t10-cfg"]).returncode == 0
+        assert len(removed_record("t10-cfg")) == 1
+        assert as_user("tso_ops", adm_keyring, ["tso", "rm", "t10-cfg", "--purge"]).returncode == 0, (
+            "tso rm --purge must also work on a domain that is already removed"
+        )
+        assert not removed_record("t10-cfg")
+
         results["T10_hardening_regressions"] = {
             "standby_ttl_shrink_blocked": True,
             "live_dup_same_id_eexist": True,
@@ -606,13 +999,15 @@ def run_suite(args):
             "cap_based_tso_rwx_admin_ok": True,
             "spoofed_yield_blocked": True,
             "tso_rm_busy_and_idle_ok": True,
-            "beacon_audit_log_inf_hits": beacon_audit_hits,
+            "beacon_audit_log_hits": beacon_audit_hits,
             "admin_tso_config_ok": True,
             "decoupled_extend_ts_seq_ok": True,
             "decoupled_seq_extends_count": st_dec_1["mon_grants"] - init_grants,
+            "tso_config_survives_daemon_restart": True,
+            "tso_rm_keeps_marks_and_purge_forgets": True,
         }
-        print(f"  PASS T10: all 12 hardening & decoupled-extend regressions verified live "
-              f"(0 beacon audit INF entries, {st_dec_1['mon_grants'] - init_grants} extend_seq commits with 0 TS drift)!")
+        print(f"  PASS T10: all 14 hardening & decoupled-extend regressions verified live "
+              f"(0 beacon audit entries, {st_dec_1['mon_grants'] - init_grants} extend_seq commits with 0 TS drift)!")
 
         print("\n=== ALL TESTS PASSED ===")
         print(json.dumps(results, indent=2))

@@ -298,7 +298,9 @@ function TEST_mon_features() {
     jqfilter='.monmap.features.persistent | length == 15'
     jqfilter='.monmap.features.persistent[]|select(. == "vampire")'
     jq_success "$jqinput" "$jqfilter" "vampire" || return 1
-    jqfilter='.monmap.features.persistent | length == 16'
+    jqfilter='.monmap.features.persistent[]|select(. == "tso")'
+    jq_success "$jqinput" "$jqfilter" "tso" || return 1
+    jqfilter='.monmap.features.persistent | length == 17'
     jq_success "$jqinput" "$jqfilter" || return 1
 
     CEPH_ARGS=$CEPH_ARGS_orig

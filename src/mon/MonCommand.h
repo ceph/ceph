@@ -33,6 +33,7 @@ struct MonCommand {
   static const uint64_t FLAG_MGR        = 1 << 3;
   static const uint64_t FLAG_POLL       = 1 << 4;
   static const uint64_t FLAG_HIDDEN     = 1 << 5;
+  // routine daemon traffic: no audit-log entry, no default-level log line
   static const uint64_t FLAG_NOAUDIT    = 1 << 6;
   // asok and tell commands are not forwarded, and they should not be listed
   // in --help output.

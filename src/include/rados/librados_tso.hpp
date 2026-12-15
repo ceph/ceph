@@ -26,6 +26,10 @@ enum class Transport : uint8_t {
   TCP = 1,
 };
 
+// Largest block of timestamps or sequence tokens a single allocation RPC can
+// grant.
+inline constexpr uint32_t kMaxAllocBatch = 65536;
+
 struct DomainSnapshot {
   std::string domain;
   uint64_t map_epoch = 0;
@@ -178,6 +182,8 @@ class CEPH_RADOS_API Client {
   int alloc_ts(uint64_t& out_ts, uint64_t min_ts = 0);
 
   // Allocate a contiguous batch [out_base_ts, out_base_ts + out_count) of unique TSO timestamps.
+  // batch_size is clamped to [1, kMaxAllocBatch]: always use out_count, never batch_size,
+  // as the size of the granted range.
   int alloc_ts_batch(uint32_t batch_size,
                      uint64_t& out_base_ts,
                      uint32_t& out_count,
@@ -188,7 +194,10 @@ class CEPH_RADOS_API Client {
   // concurrent read-only snapshots arriving in the same server batch).
   int alloc_read_ts(uint64_t& out_ts, uint64_t min_ts = 0);
 
-  // Allocate `batch_size` contiguous strictly unique monotonic sequence tokens (e.g. Corfu/zlog).
+  // Allocate `batch_size` contiguous strictly unique monotonic sequence tokens (e.g. Corfu/zlog):
+  // on success the caller owns exactly [out_base_seq, out_base_seq + batch_size).
+  // batch_size 0 is treated as 1.  Returns -EINVAL if batch_size > kMaxAllocBatch, because
+  // there is no out_count to report a smaller grant; split larger requests.
   int alloc_seq(uint64_t& out_base_seq,
                 uint32_t batch_size = 1,
                 uint64_t* out_epoch = nullptr);

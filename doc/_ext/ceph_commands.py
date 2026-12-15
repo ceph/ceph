@@ -392,6 +392,9 @@ class MyProcessor(Preprocessor):
         POLL = (1 << 4)
         HIDDEN = (1 << 5)
         TELL = (1 << 6)
+        # Only affects how the monitor logs the command; not rendered
+        # (it has no entry in Flags.VALS), but FLAG(NOAUDIT) must evaluate.
+        NOAUDIT = (1 << 7)
 
         def FLAG(a):
             return a

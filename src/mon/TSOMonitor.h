@@ -52,6 +52,11 @@ class TSOMonitor : public PaxosService {
   std::map<BeaconKey, ceph::coarse_mono_clock::time_point> last_beacon;
   ceph::coarse_mono_clock::time_point last_beacon_check;
 
+  // Until this moment a monitor that has just been elected treats every
+  // active member as heard from, and refuses `tso fail`: the leader it
+  // replaces may still have been renewing their leases. See on_restart().
+  ceph::coarse_mono_clock::time_point takeover_grace_until;
+
 public:
   TSOMonitor(Monitor &mn, Paxos &p, const std::string& service_name)
     : PaxosService(mn, p, service_name) {}
@@ -91,6 +96,8 @@ public:
 private:
   static uint64_t now_wall_ms();
   void synchronize_last_beacon();
+  bool leader_quorum_confirmed(ceph::coarse_mono_clock::time_point now) const;
+  TSODomainState& get_or_create_domain(const std::string& domain);
   bool is_member_live(const std::string& domain,
                       const std::string& member_id,
                       uint64_t instance_id,

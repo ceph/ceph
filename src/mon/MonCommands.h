@@ -123,6 +123,9 @@
  *  POLL      - command is intended to be called periodically by the
  *              client (see iostat)
  *  HIDDEN    - command is hidden (no reported by help etc)
+ *  NOAUDIT   - command is routine traffic sent by a daemon many times a
+ *              minute (see tso beacon): it is not written to the audit
+ *              log, and is logged at debug level 20 instead of 0
  *  TELL      - tell/asok command. it's an alias of (NOFORWARD | HIDDEN)
  *
  * A command should always be first considered DEPRECATED before being
@@ -1720,8 +1723,11 @@ COMMAND("tso config"
 	"configure TSO domain lease TTL and window parameters safely without shrinking an active epoch lease",
 	"tso", "rwx")
 COMMAND("tso rm"
-	" name=domain,type=CephString",
-	"delete an idle TSO domain with no active leader or live members",
+	" name=domain,type=CephString"
+	" name=purge,type=CephBool,req=false",
+	"delete an idle TSO domain with no active leader or live members; its "
+	"epoch, timestamp and sequence marks are kept for a later domain of the "
+	"same name unless --purge is given",
 	"tso", "rwx")
 
 /* NVMeofGwMon*/

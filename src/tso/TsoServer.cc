@@ -296,17 +296,17 @@ struct Server::Impl {
         set_redirect(resp, redirect_out);
         return;
       }
-      // Close client-driven timeline advancement completely: every legitimate prior
-      // timestamp from this domain is strictly < upper_ts_. Reject any min_ts >= cur_upper
-      // without extending or advancing MON's saved_upper_ts.
-      if (req.min_ts >= cur_upper) {
+      const uint64_t phys = phys_ts_override ? phys_ts_override : (now_wall_ms() << 18);
+      // Refuse a floor that is not plausibly a timestamp of this domain, without
+      // extending the window or advancing MON's saved_upper_ts (see
+      // min_ts_acceptable()).
+      if (!min_ts_acceptable(req.min_ts, cur_upper, phys)) {
         resp.status = TSO_ERR_BAD_REQ;
         resp.epoch = ep;
         resp.upper_val = cur_upper;
         return;
       }
 
-      const uint64_t phys = phys_ts_override ? phys_ts_override : (now_wall_ms() << 18);
       const uint32_t batch = (req.op == TSO_OP_ALLOC_READ_TS)
                                  ? 1U
                                  : std::max<uint32_t>(1, std::min<uint32_t>(req.batch_size, 65536));
@@ -573,6 +573,28 @@ struct Server::Impl {
     }
     fast_headroom_ = static_cast<uint64_t>(udp_fds_.size() + 2) * kFastFetchAddMaxBatch;
     return 0;
+  }
+
+  // Whether `min_ts` ("give me a timestamp above this one") is a floor this
+  // server honours.
+  //
+  // A legitimate floor is a timestamp the caller has seen, or one derived from
+  // such a timestamp by a few increments (an OSD picks commit_ts = max_ts + 1
+  // for Async Commit and 1PC without asking us). It is therefore below, or only
+  // just above, the next timestamp to be issued. A floor further ahead is
+  // refused: honouring it would move the whole timeline forward by up to a
+  // window per request -- for every user of the domain, with no way back, on an
+  // unauthenticated wire protocol -- and with it the physical part of the
+  // timestamps away from wall-clock time. The allowance is what a single
+  // maximal batch request advances the timeline by in any case.
+  static constexpr uint64_t kMaxMinTsLead = 65536;
+
+  bool min_ts_acceptable(uint64_t min_ts, uint64_t upper, uint64_t phys) const {
+    if (min_ts >= upper) {
+      return false; // every timestamp of this domain is below the window's end
+    }
+    const uint64_t next = std::max(next_ts_.load(std::memory_order_acquire), phys);
+    return min_ts < next || (min_ts - next) < kMaxMinTsLead;
   }
 
   // Wait-free fetch_add fast-path (when strictly within overshoot-free headroom)
@@ -1247,7 +1269,8 @@ struct Server::Impl {
               const TsoRequest& rq = rx_reqs[i].req;
               if (rq.magic == TSO_MAGIC && rq.version == TSO_PROTO_VERSION &&
                   rq.expected_epoch <= ep &&
-                  rq.op == TSO_OP_ALLOC_TS && rq.min_ts < batch_upper) {
+                  rq.op == TSO_OP_ALLOC_TS &&
+                  min_ts_acceptable(rq.min_ts, batch_upper, batch_phys)) {
                 uint32_t b = std::max<uint32_t>(1, std::min<uint32_t>(rq.batch_size, 65536));
                 tso_idx[n_tso] = i;
                 tso_cnts[n_tso] = b;
@@ -1258,7 +1281,8 @@ struct Server::Impl {
                 ++n_tso;
               } else if (rq.magic == TSO_MAGIC && rq.version == TSO_PROTO_VERSION &&
                          rq.expected_epoch <= ep &&
-                         rq.op == TSO_OP_ALLOC_READ_TS && rq.min_ts < batch_upper) {
+                         rq.op == TSO_OP_ALLOC_READ_TS &&
+                         min_ts_acceptable(rq.min_ts, batch_upper, batch_phys)) {
                 read_idx[n_read++] = i;
                 if (rq.min_ts > 0 && rq.min_ts + 1 > read_max_floor) {
                   read_max_floor = rq.min_ts + 1;

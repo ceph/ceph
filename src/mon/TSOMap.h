@@ -193,21 +193,68 @@ struct TSODomainState {
 };
 WRITE_CLASS_ENCODER(TSODomainState)
 
-struct TSOMap {
-  epoch_t map_epoch = 0;
-  std::map<std::string, TSODomainState> domains;
+// What `ceph tso rm` keeps of a domain: the marks that a later domain of the
+// same name has to start above. Timestamps and sequence numbers that were
+// handed out stay in use (in stored data, in other processes) after the
+// domain is gone, and clients remember the last epoch they saw, so a domain
+// that is removed and created again must not go back on any of the three.
+struct TSORemovedDomain {
+  uint64_t epoch = 0;
+  uint64_t saved_upper_ts = 0;
+  uint64_t saved_seq_upper = 1;
+  uint64_t removed_ms = 0;  // wall clock at removal, for the operator only
 
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(1, 1, bl);
-    encode(map_epoch, bl);
-    encode(domains, bl);
+    encode(epoch, bl);
+    encode(saved_upper_ts, bl);
+    encode(saved_seq_upper, bl);
+    encode(removed_ms, bl);
     ENCODE_FINISH(bl);
   }
 
   void decode(ceph::buffer::list::const_iterator& p) {
     DECODE_START(1, p);
+    decode(epoch, p);
+    decode(saved_upper_ts, p);
+    decode(saved_seq_upper, p);
+    decode(removed_ms, p);
+    DECODE_FINISH(p);
+  }
+
+  void dump(ceph::Formatter* f) const {
+    f->dump_unsigned("epoch", epoch);
+    f->dump_unsigned("saved_upper_ts", saved_upper_ts);
+    f->dump_unsigned("saved_seq_upper", saved_seq_upper);
+    f->dump_unsigned("removed_ms", removed_ms);
+  }
+};
+WRITE_CLASS_ENCODER(TSORemovedDomain)
+
+struct TSOMap {
+  epoch_t map_epoch = 0;
+  std::map<std::string, TSODomainState> domains;
+  // Removed domains whose marks are kept (see TSORemovedDomain). A name is in
+  // at most one of the two maps.
+  std::map<std::string, TSORemovedDomain> removed;
+
+  void encode(ceph::buffer::list& bl) const {
+    ENCODE_START(2, 1, bl);
+    encode(map_epoch, bl);
+    encode(domains, bl);
+    encode(removed, bl);
+    ENCODE_FINISH(bl);
+  }
+
+  void decode(ceph::buffer::list::const_iterator& p) {
+    DECODE_START(2, p);
     decode(map_epoch, p);
     decode(domains, p);
+    if (struct_v >= 2) {
+      decode(removed, p);
+    } else {
+      removed.clear();
+    }
     DECODE_FINISH(p);
   }
 
@@ -217,6 +264,14 @@ struct TSOMap {
     for (const auto& [domain_name, d] : domains) {
       f->open_object_section(domain_name.c_str());
       d.dump(f, domain_name);
+      f->close_section();
+    }
+    f->close_section();
+    f->open_array_section("removed");
+    for (const auto& [domain_name, r] : removed) {
+      f->open_object_section("removed_domain");
+      f->dump_string("domain", domain_name);
+      r.dump(f);
       f->close_section();
     }
     f->close_section();

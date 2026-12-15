@@ -26,6 +26,9 @@ typedef void *rados_tso_client_t;
 #define RADOS_TSO_TRANSPORT_UDP 0
 #define RADOS_TSO_TRANSPORT_TCP 1
 
+/* Largest block a single allocation call can grant. */
+#define RADOS_TSO_MAX_ALLOC_BATCH 65536
+
 typedef struct rados_tso_client_options {
   const char *domain;            /* NULL defaults to "default" */
   uint8_t transport;             /* RADOS_TSO_TRANSPORT_UDP or _TCP */
@@ -48,6 +51,10 @@ CEPH_RADOS_API int rados_tso_alloc_ts(rados_tso_client_t client,
                                       uint64_t min_ts,
                                       uint64_t *out_ts);
 
+/*
+ * batch_size is clamped to [1, RADOS_TSO_MAX_ALLOC_BATCH]; the granted range
+ * is [*out_base_ts, *out_base_ts + *out_count).
+ */
 CEPH_RADOS_API int rados_tso_alloc_ts_batch(rados_tso_client_t client,
                                             uint32_t batch_size,
                                             uint64_t min_ts,
@@ -59,6 +66,11 @@ CEPH_RADOS_API int rados_tso_alloc_read_ts(rados_tso_client_t client,
                                            uint64_t min_ts,
                                            uint64_t *out_ts);
 
+/*
+ * On success the caller owns exactly [*out_base_seq, *out_base_seq + batch_size)
+ * (batch_size 0 is treated as 1).  Returns -EINVAL if batch_size exceeds
+ * RADOS_TSO_MAX_ALLOC_BATCH.
+ */
 CEPH_RADOS_API int rados_tso_alloc_seq(rados_tso_client_t client,
                                        uint32_t batch_size,
                                        uint64_t *out_base_seq,

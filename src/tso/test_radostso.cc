@@ -230,6 +230,33 @@ int run_unit(const Args& a) {
       return 1;
     }
 
+    // A floor inside the window but far above anything issued is refused as
+    // well: honouring it would move the timeline (and the physical time of its
+    // timestamps) up to a window ahead of the wall clock, per request.
+    uint64_t cur_ts = 0;
+    if (cli.alloc_ts(cur_ts) != 0 || cur_ts >= snap_post.upper_ts) {
+      std::cerr << "alloc_ts before the far-floor check failed\n";
+      return 1;
+    }
+    const uint64_t far_floor = cur_ts + (snap_post.upper_ts - cur_ts) / 2;
+    uint64_t after_ts = 0;
+    if (cli.alloc_ts(bad_ts, far_floor) != -EINVAL ||
+        cli.alloc_read_ts(bad_ts, far_floor) != -EINVAL ||
+        cli.alloc_ts(after_ts) != 0 || after_ts <= cur_ts || after_ts >= far_floor) {
+      std::cerr << "a floor far ahead of the timeline was honoured: cur=" << cur_ts
+                << " floor=" << far_floor << " next=" << after_ts << "\n";
+      return 1;
+    }
+    // A floor just above the newest timestamp (as an OSD-derived commit_ts is)
+    // is honoured.
+    const uint64_t near_floor = after_ts + 100;
+    uint64_t above_ts = 0;
+    if (cli.alloc_ts(above_ts, near_floor) != 0 || above_ts <= near_floor) {
+      std::cerr << "a floor just above the timeline was not honoured: floor=" << near_floor
+                << " got=" << above_ts << "\n";
+      return 1;
+    }
+
     // Monotonic Corfu/zlog sequence allocation (incl. P0-3 batch_size=8192 over TCP coalescer)
     uint64_t seq1 = 0, seq2 = 0, seq_big = 0;
     r = cli.alloc_seq(seq1, 10, &epoch);
@@ -246,6 +273,29 @@ int run_unit(const Args& a) {
     if (r != 0 || seq_big < seq2 + 5) {
       std::cerr << "alloc_seq(8192) failed tr=" << int(tr) << " r=" << r
                 << " seq_big=" << seq_big << "\n";
+      return 1;
+    }
+
+    // alloc_seq() has no out_count, so a request larger than one RPC can grant
+    // must be refused: silently granting fewer tokens than the caller believes
+    // it owns makes the next caller's range overlap it.
+    uint64_t seq_over = 0, seq_max = 0, seq_after = 0;
+    r = cli.alloc_seq(seq_over, rados::tso::kMaxAllocBatch + 1, nullptr);
+    if (r != -EINVAL) {
+      std::cerr << "alloc_seq(kMaxAllocBatch + 1) should fail with -EINVAL, got r=" << r
+                << " tr=" << int(tr) << "\n";
+      return 1;
+    }
+    r = cli.alloc_seq(seq_max, rados::tso::kMaxAllocBatch, nullptr);
+    if (r != 0 || seq_max < seq_big + 8192) {
+      std::cerr << "alloc_seq(kMaxAllocBatch) failed tr=" << int(tr) << " r=" << r
+                << " seq_max=" << seq_max << "\n";
+      return 1;
+    }
+    r = cli.alloc_seq(seq_after, 1, nullptr);
+    if (r != 0 || seq_after < seq_max + rados::tso::kMaxAllocBatch) {
+      std::cerr << "alloc_seq ranges overlap tr=" << int(tr) << " r=" << r
+                << " seq_max=" << seq_max << " seq_after=" << seq_after << "\n";
       return 1;
     }
   }
@@ -359,7 +409,8 @@ int run_unit(const Args& a) {
       ::rados_tso_alloc_read_ts(c_cli, 0, &c_read) != 0 ||
       c_read <= c_base + c_cnt - 1 ||
       ::rados_tso_alloc_seq(c_cli, 4, &c_seq, &c_ep) != 0 ||
-      c_seq == 0) {
+      c_seq == 0 ||
+      ::rados_tso_alloc_seq(c_cli, RADOS_TSO_MAX_ALLOC_BATCH + 1, &c_seq, &c_ep) != -EINVAL) {
     std::cerr << "C ABI checks failed\n";
     ::rados_tso_client_destroy(c_cli);
     ::rados_shutdown(c_cluster);

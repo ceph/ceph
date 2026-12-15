@@ -29,7 +29,14 @@ Instead, Ceph separates the **control plane** from the **data plane**:
    Routine 500 ms keepalive beacons (``tso beacon action=heartbeat``) carry
    ``FLAG_NOAUDIT | FLAG_HIDDEN`` and update leader-only monotonic timestamps
    (``last_beacon``) in MON RAM with **zero** MON 2PC quorum commits and
-   **zero** ``LogMonitor`` audit-log entries.
+   **zero** ``LogMonitor`` audit-log entries. ``Monitor::handle_command()``
+   writes no audit entry for a ``FLAG_NOAUDIT`` command at any level and logs
+   the command at debug level 20 instead of 0: an audit entry is a cluster-log
+   entry that the ``LogMonitor`` commits through Paxos, so auditing the
+   beacons would put a commit behind every keepalive after all. (A beacon that
+   is refused for lack of capabilities is still audited.) The MON leader
+   answers a keepalive from RAM only while it has recent proof that its quorum
+   still follows it; see *MON Leader Changes* below.
 
 2. **Data Plane (``rados::tso::Server`` / ``ceph-tso``):**
    The MON-elected active leader serves hot-path allocations strictly from
@@ -64,9 +71,15 @@ Every safety property enforced in ``TSOMonitor.cc``, ``TsoServer.cc``, and
   Because ``saved_upper_ts`` is persisted via MON 2PC before the grant reply is
   sent, no future epoch can ever overlap a prior epoch's window—even if a
   partitioned zombie leader wakes up after failover. ``tso beacon`` does not
-  accept client-supplied ``min_ts``, and ``TsoServer`` rejects any
-  ``req.min_ts >= upper_ts_`` with ``TSO_ERR_BAD_REQ`` so clients can never
-  push a domain's timeline ahead of MON-committed windows.
+  accept client-supplied ``min_ts``. ``TsoServer`` answers ``TSO_ERR_BAD_REQ``
+  to a ``req.min_ts`` at or above ``upper_ts_``, and to one that is 65,536
+  ticks (a quarter of a millisecond of timeline) or more above
+  ``max(next_ts_, now_wall_ms() << 18)``. A floor stands for a timestamp the
+  caller has seen: one that is on the timeline already or, for a commit
+  timestamp that an OSD derived, a few ticks past it. Without the second check
+  any client could move ``next_ts_`` to just below ``upper_ts_``; every later
+  timestamp would then lie up to ``window_ms`` ahead of wall-clock time, and
+  the next window would be granted on top of that.
 
 * **Hard RAM Upper-Bound, Epoch & Lease Fence (``UniqueTimestampsSpec``):**
   ``TsoServer`` refuses to issue any timestamp ``>= upper_ts_``, after
@@ -104,10 +117,75 @@ Every safety property enforced in ``TSOMonitor.cc``, ``TsoServer.cc``, and
   falls over automatically once ``effective_active_lease_ttl_ms`` elapses
   (strictly after its shorter local ``safe_ttl`` has expired).
 
+* **Settings Belong to the Operator Once a Domain Exists:**
+  The ``lease_ttl_ms``, ``window_ms`` and ``seq_window`` that a beacon carries
+  (the daemon's command-line flags) are applied only when that beacon creates
+  the domain. From then on only ``ceph tso config`` changes them, so a daemon
+  that restarts, or that is the first to return to a domain without a leader,
+  cannot put its flags back over the operator's values. The daemon takes its
+  lease TTL and window sizes from the MON replies, not from its flags.
+
+* **Removing a Domain Keeps Its Marks:**
+  ``ceph tso rm`` deletes an idle domain but moves its ``epoch``,
+  ``saved_upper_ts`` and ``saved_seq_upper`` into ``TSOMap::removed``. A domain
+  that is created again under the same name starts from those marks: it never
+  repeats a timestamp or a sequence number that may still be stored somewhere,
+  and clients that are still running keep seeing a rising epoch.
+  ``ceph tso rm <domain> --purge`` forgets the marks (also for a domain that
+  is already removed). Removed names count towards the 256-domain limit until
+  they are purged, and ``ceph tso status`` lists them under ``removed``.
+
 * **Graceful ``SIGTERM`` Yield:**
   On ``stop()``, ``Server`` clears ``active_epoch_``, ``upper_ts_``, and
   ``lease_deadline_ms_`` in RAM *before* sending ``tso beacon action=yield`` so
   a live standby takes over in ~110--140 ms with zero overlap.
+
+* **MON Leader Changes:**
+  A Paxos leader renews its own read lease without waiting for its peons, so a
+  leader that has lost them keeps answering reads until its ``lease_ack`` or
+  ``accept`` timeout fires, 10 s and more after the last contact with default
+  settings. A keepalive answered in that state lets a daemon serve for another
+  lease TTL while the remaining monitors elect a leader that is about to
+  promote a standby. Two rules close that window, and neither depends on
+  other Paxos traffic happening to be in flight:
+
+  * The leader answers a keepalive from RAM only while
+    ``Paxos::get_quorum_acked_stamp()`` is less than ``mon_lease`` (5 s) old,
+    that is, while every quorum member has acknowledged a lease or accepted a
+    value that was sent within the last ``mon_lease``. Otherwise the keepalive
+    is answered through a commit, which completes only if every quorum member
+    still accepts this leader's proposals, and which renews the stamp.
+    For this purpose a Peon's lease ack names the lease it acknowledges (it
+    returns the lease's ``lease_timestamp``, a field of the ack that nothing
+    read before), and only an ack that names the lease in force counts: Paxos'
+    own ``acked_lease`` accepts an ack for whatever lease is current when it
+    arrives, which says nothing about when a delayed ack was sent.
+  * A monitor that wins an election observes a takeover grace of
+    ``mon_lease + mon_clock_drift_allowed`` (``TSOMonitor::on_restart()``).
+    Every quorum that elects a new leader contains a member of the previous
+    leader's quorum, and that member sent its last ack or accept before it
+    joined the election; so ``mon_lease`` is how long after the new leader's
+    victory, at most, the previous leader can go on answering keepalives from
+    RAM, and ``mon_clock_drift_allowed`` covers the error between the two
+    monitors' clocks. During the grace the new leader
+
+    * counts an active member's lease TTL from the end of the grace at the
+      earliest (``check_domain_timeouts()``), and
+    * refuses ``ceph tso fail`` with ``-EAGAIN``. A drained daemon gives up its
+      lease on the new leader's word and stays alive; the previous leader
+      knows nothing of the drain and, asked afterwards, would tell the daemon
+      to serve its old epoch again, next to the promoted standby.
+
+    A daemon that yields because it is shutting down is not delayed: it does
+    not come back.
+
+  A keepalive that the previous leader still answers was therefore sent less
+  than ``mon_lease`` after the new leader won, the daemon stops serving
+  ``safe_ttl`` after sending it, and the new leader promotes nobody before
+  the grace + TTL. Neither bound depends on how long a message takes or on
+  the monitors' wall clocks. The price is that an active daemon which dies
+  shortly before a MON election, or in the 5 s after it, is replaced up to 5 s
+  later than it otherwise would be.
 
 * **MON Leader Failover Continuity:**
   Default ``tso_lease_ttl_ms = 25000`` (local ``safe_ttl = 20000`` ms) and
@@ -176,9 +254,10 @@ construction remains zero-copy; control-plane ``tso beacon``, ``tso config``,
 on ``ceph-mon`` (with dedicated ``profile tso`` least-privilege daemon caps,
 capability-based member ownership, ``FLAG_NOAUDIT`` on routine beacons, bounded
 domain counts, and ``FEATURE_TSO`` rolling-upgrade quorum gating).
-``TsoServer`` strictly rejects ``req.min_ts >= upper_ts_`` (closing client-side
-timeline advancement) and ``req.expected_epoch > active_epoch_``, and TCP
-connections enforce strict connection, buffer, and idle-timeout bounds.
+``TsoServer`` rejects a ``req.min_ts`` that is at or above ``upper_ts_`` or
+noticeably ahead of the timeline (see *Strictly Disjoint Windows* above) and
+any ``req.expected_epoch > active_epoch_``, and TCP connections enforce strict
+connection, buffer, and idle-timeout bounds.
 
 Formal Verification and Testing
 ===============================
@@ -200,8 +279,16 @@ Formal Verification and Testing
   (cross-socket ``min_ts=0`` handoffs), ``--mode=stress``, and ``--mode=bench``
   (multi-client ``--clients N`` throughput & percentile latency measurement).
 * **Live Cluster Workunit (``qa/workunits/tso/test_rados_tso.py``):**
-  End-to-end 9-test suite validating 3-daemon election, AdminSocket
+  End-to-end 10-test suite validating 3-daemon election, AdminSocket
   ``tso status``, multi-domain sharding, dual-stack IPv6 loopback, hard
   ``SIGKILL`` failover, rapid same-ID restart fencing, graceful ``SIGTERM``
   yield, admin ``ceph tso fail``, live 3-MON quorum leader ``SIGKILL``
-  resilience, and 50,000-handoff cross-socket linearizability.
+  resilience, 50,000-handoff cross-socket linearizability, and a set of
+  hardening regressions (capabilities, spoofed and duplicate beacons, an audit
+  log free of beacons, operator settings surviving a daemon restart, and
+  ``tso rm`` keeping a domain's marks). With ``--test-mon-crash`` on three or
+  more monitors it first splits the monitors with ``SIGSTOP`` (T0a, T0b): a
+  leader that has lost its peons must let every lease run out within
+  ``mon_lease`` + TTL, the leader elected in place of a stopped one must not
+  promote a standby before ``mon_lease`` + TTL, and the stopped monitor and
+  daemon must not serve again when they wake up.

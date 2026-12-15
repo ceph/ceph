@@ -787,8 +787,13 @@ option(WITH_LIBRADOSSTRIPER "build with libradosstriper support" ON)
 
 add_subdirectory(include)
 add_subdirectory(librados)
-add_subdirectory(tso)
-add_subdirectory(percolator)
+if(NOT WIN32)
+  # librados-tso (and librados-percolator, which links it) talk to the
+  # sequencer over raw POSIX sockets and poll(); neither has been ported
+  # to Windows, where win32_build.sh builds every ceph_test_* target.
+  add_subdirectory(tso)
+  add_subdirectory(percolator)
+endif()
 add_subdirectory(neorados)
 
 if(WITH_LIBRADOSSTRIPER)

@@ -21,7 +21,9 @@
 #include "common/cmdparse.h"
 #include "common/debug.h"
 #include "messages/MMonCommand.h"
+#include "mon/MonMap.h"
 #include "mon/Monitor.h"
+#include "mon/Paxos.h"
 
 #define dout_subsys ceph_subsys_mon
 #undef dout_prefix
@@ -41,6 +43,24 @@ constexpr size_t kMaxTsoDomains = 256;
 constexpr size_t kMaxNameLen = 128;
 constexpr size_t kMaxAddrLen = 256;
 constexpr int64_t kMaxSeqWindow = 1000000000000LL;
+
+// A new name is refused once the map remembers kMaxTsoDomains of them. The
+// marks kept for removed domains count: they stay until `tso rm --purge`. A
+// name that is only coming back replaces its own record and always fits.
+bool domain_limit_reached(const TSOMap& m, const std::string& new_domain) {
+  return m.removed.count(new_domain) == 0 &&
+         m.domains.size() + m.removed.size() >= kMaxTsoDomains;
+}
+
+std::string domain_limit_message(const TSOMap& m) {
+  std::string msg = "maximum TSO domain limit (" + std::to_string(kMaxTsoDomains) + ") reached";
+  if (!m.removed.empty()) {
+    msg += ": " + std::to_string(m.domains.size()) + " domains and the marks of " +
+           std::to_string(m.removed.size()) +
+           " removed ones (listed by `ceph tso status`; `ceph tso rm <domain> --purge` forgets one)";
+  }
+  return msg;
+}
 
 class C_TSOReply : public Context {
   TSOMonitor* tmon;
@@ -140,6 +160,77 @@ void TSOMonitor::on_restart() {
   last_beacon.clear();
   last_beacon_check = ceph::coarse_mono_clock::now();
   synchronize_last_beacon();
+
+  // This runs every time the election epoch moves: when this monitor starts
+  // or joins an election and, last, when it declares victory
+  // (ElectionLogic::declare_victory() bumps the epoch, which resets every
+  // service through Monitor::join_election(), just before win_election()).
+  // So for a new leader the period below starts when it wins.
+  //
+  // The monitor that led the previous quorum may not know yet that it has been
+  // replaced: leader_quorum_confirmed() lets it answer keepalives from memory
+  // until the last lease or value that its whole quorum answered is mon_lease
+  // old. Any quorum that elects a new leader contains a member of that quorum,
+  // which sent its last answer before it joined the election; so the old
+  // leader answers no keepalive that was sent mon_lease or more after we won.
+  // A daemon serves for up to its lease TTL after sending the last keepalive
+  // that was answered. So an active member cannot be declared dead as soon as
+  // the new leader has not heard from it for one TTL: check_domain_timeouts()
+  // counts the TTL from the end of this grace period at the earliest, and
+  // `tso fail` is refused until then. mon_clock_drift_allowed stands in for
+  // the difference in rate between the old leader's clock and ours.
+  if (mon.monmap->size() > 1) {
+    const double grace = g_conf()->mon_lease + g_conf()->mon_clock_drift_allowed;
+    takeover_grace_until = last_beacon_check + ceph::make_timespan(grace);
+    dout(10) << __func__ << " active members keep their lease for " << grace
+             << "s (takeover grace) plus their TTL" << dendl;
+  } else {
+    takeover_grace_until = ceph::coarse_mono_clock::zero();
+  }
+}
+
+// Whether this leader may renew a lease on its own word, without a commit.
+//
+// Paxos lets a leader go on reading its own state after it has lost its peers:
+// it renews its own lease and only steps down when a lease_ack or accept
+// timeout fires, 10 s and more after the last contact with default settings.
+// A keepalive answered in that state lets the daemon serve for another lease
+// TTL, while the other monitors may already have elected a leader that is
+// about to promote a standby. So answer from memory only while the whole
+// quorum is known to have followed us within the last mon_lease (each member
+// acknowledged, by name, a lease sent since then, or accepted a value sent
+// since then). Otherwise the caller sends the keepalive through Paxos, which
+// completes only if every quorum member still accepts our proposals.
+bool TSOMonitor::leader_quorum_confirmed(ceph::coarse_mono_clock::time_point now) const {
+  if (mon.get_quorum().size() <= 1) {
+    return true;
+  }
+  const auto acked = paxos.get_quorum_acked_stamp();
+  if (acked == ceph::coarse_mono_clock::zero()) {
+    return false;
+  }
+  return (now - acked) < ceph::make_timespan(g_conf()->mon_lease);
+}
+
+// The domain's entry in pending_map, created if missing. A domain that takes
+// the name of a removed one continues above the marks `tso rm` kept for it.
+TSODomainState& TSOMonitor::get_or_create_domain(const std::string& domain) {
+  auto [it, inserted] = pending_map.domains.try_emplace(domain);
+  if (inserted) {
+    auto rit = pending_map.removed.find(domain);
+    if (rit != pending_map.removed.end()) {
+      TSODomainState& d = it->second;
+      d.epoch = rit->second.epoch;
+      d.saved_upper_ts = rit->second.saved_upper_ts;
+      d.saved_seq_upper = std::max<uint64_t>(1, rit->second.saved_seq_upper);
+      dout(2) << __func__ << " domain=" << domain << " is created again; continuing after"
+              << " epoch=" << d.epoch
+              << " saved_upper_ts=" << d.saved_upper_ts
+              << " saved_seq_upper=" << d.saved_seq_upper << dendl;
+      pending_map.removed.erase(rit);
+    }
+  }
+  return it->second;
 }
 
 void TSOMonitor::synchronize_last_beacon() {
@@ -387,7 +478,9 @@ bool TSOMonitor::check_domain_timeouts(const std::string& domain,
     if (lbit == last_beacon.end()) {
       last_beacon[active_key] = now;
     } else {
-      auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - lbit->second);
+      // Negative while the takeover grace runs: see on_restart().
+      const auto heard = std::max(lbit->second, takeover_grace_until);
+      auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - heard);
       if (elapsed.count() >= static_cast<int64_t>(eff_ttl)) {
         dout(2) << __func__ << " active leader lease expired: domain=" << domain
                 << " member=" << d.active_id
@@ -618,10 +711,8 @@ bool TSOMonitor::prepare_command(MonOpRequestRef op) {
     }
 
     // Bound total domains in TSOMap to prevent unbounded Paxos map bloat.
-    if (!domain_existed && pending_map.domains.size() >= kMaxTsoDomains) {
-      mon.reply_command(op, -ENOSPC,
-                        "maximum TSO domain limit (" + std::to_string(kMaxTsoDomains) + ") reached",
-                        get_last_committed());
+    if (!domain_existed && domain_limit_reached(pending_map, domain)) {
+      mon.reply_command(op, -ENOSPC, domain_limit_message(pending_map), get_last_committed());
       return false;
     }
 
@@ -689,14 +780,17 @@ bool TSOMonitor::prepare_command(MonOpRequestRef op) {
       }
     }
 
-    TSODomainState& d = pending_map.domains[domain];
+    TSODomainState& d = get_or_create_domain(domain);
     if (!domain_existed) {
       need_commit = true;
     }
 
-    // Only accept domain-level lease_ttl_ms / window_ms / seq_window from beacon
-    // when creating a domain or when no active leader holds a live lease.
-    if (!domain_existed || d.active_id.empty()) {
+    // The lease_ttl_ms / window_ms / seq_window a daemon was started with only
+    // seed a domain that does not exist yet. Afterwards the domain's settings
+    // belong to `ceph tso config`: a daemon that restarts, or that is the
+    // first to come back after a failover, must not put its flags back over
+    // what the operator set.
+    if (!domain_existed) {
       if (lease_ttl_raw >= 500 && lease_ttl_raw <= 120000 &&
           static_cast<uint64_t>(lease_ttl_raw) != d.lease_ttl_ms) {
         d.lease_ttl_ms = static_cast<uint64_t>(lease_ttl_raw);
@@ -812,6 +906,15 @@ bool TSOMonitor::prepare_command(MonOpRequestRef op) {
       }
     }
 
+    if (!need_commit && !leader_quorum_confirmed(now)) {
+      // We cannot tell whether we still lead the quorum, so the answer has to
+      // come out of a commit. One commit is enough to go back to the fast
+      // path: it shows that every quorum member accepted our proposal.
+      dout(5) << __func__ << " quorum not heard from within mon_lease; answering member="
+              << member_id << " domain=" << domain << " through paxos" << dendl;
+      need_commit = true;
+    }
+
     if (!need_commit) {
       // Fast keepalive reply: zero MON 2PC quorum commit!
       ceph::buffer::list odata;
@@ -841,15 +944,13 @@ bool TSOMonitor::prepare_command(MonOpRequestRef op) {
     }
 
     const bool domain_existed = (pending_map.domains.find(domain) != pending_map.domains.end());
-    if (!domain_existed && pending_map.domains.size() >= kMaxTsoDomains) {
-      mon.reply_command(op, -ENOSPC,
-                        "maximum TSO domain limit (" + std::to_string(kMaxTsoDomains) + ") reached",
-                        get_last_committed());
+    if (!domain_existed && domain_limit_reached(pending_map, domain)) {
+      mon.reply_command(op, -ENOSPC, domain_limit_message(pending_map), get_last_committed());
       return false;
     }
 
     bool need_commit = !domain_existed;
-    TSODomainState& d = pending_map.domains[domain];
+    TSODomainState& d = get_or_create_domain(domain);
     if (lease_ttl_raw >= 500 && lease_ttl_raw <= 120000 &&
         static_cast<uint64_t>(lease_ttl_raw) != d.lease_ttl_ms) {
       d.lease_ttl_ms = static_cast<uint64_t>(lease_ttl_raw);
@@ -911,6 +1012,22 @@ bool TSOMonitor::prepare_command(MonOpRequestRef op) {
       return false;
     }
 
+    // A drained member gives up its lease early, on our word, and stays alive.
+    // Shortly after an election the leader we replaced may still be confirming
+    // that member's lease (see on_restart()), and it knows nothing of this
+    // drain: asked after the yield, it would tell the member to serve its old
+    // epoch again, next to the standby we promoted. Lease expiry waits that
+    // period out in check_domain_timeouts(); a drain has to be asked for again.
+    if (const auto now = ceph::coarse_mono_clock::now(); now < takeover_grace_until) {
+      const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+          takeover_grace_until - now).count();
+      mon.reply_command(op, -EAGAIN,
+                        "a monitor election has just completed; retry in " +
+                        std::to_string(left / 1000 + 1) + "s",
+                        get_last_committed());
+      return false;
+    }
+
     // Unconditionally lease-safe two-phase failover (verified by ExternalConsistencySpec):
     // Mark current epoch draining so the active leader fences RAM and yields immediately
     // (~140-230 ms), or falls over automatically once effective_active_lease_ttl_ms expires.
@@ -935,10 +1052,29 @@ bool TSOMonitor::prepare_command(MonOpRequestRef op) {
       return false;
     }
 
+    const bool purge = cmd_getval_or<bool>(cmdmap, "purge", false);
+
     auto dit = pending_map.domains.find(domain);
     if (dit == pending_map.domains.end()) {
-      mon.reply_command(op, -ENOENT, "unknown tso domain: " + domain, get_last_committed());
-      return false;
+      auto rit = pending_map.removed.find(domain);
+      if (rit == pending_map.removed.end()) {
+        mon.reply_command(op, -ENOENT, "unknown tso domain: " + domain, get_last_committed());
+        return false;
+      }
+      if (!purge) {
+        mon.reply_command(op, -ENOENT,
+                          "tso domain " + domain + " is already removed; its epoch, timestamp and "
+                          "sequence marks are kept for a domain of the same name (--purge forgets them)",
+                          get_last_committed());
+        return false;
+      }
+      pending_map.removed.erase(rit);
+      dout(2) << __func__ << " forgot the marks of removed tso domain=" << domain << dendl;
+      force_immediate_propose();
+      wait_for_commit(op, new C_TSOReply(this, op, domain, "plain",
+                                         "forgot the marks of removed tso domain " + domain,
+                                         /*fail_ep=*/0, /*data=*/false));
+      return true;
     }
 
     // Reap expired leaders/standbys before checking whether domain is idle.
@@ -971,12 +1107,28 @@ bool TSOMonitor::prepare_command(MonOpRequestRef op) {
         ++lbit;
       }
     }
+    // Whatever this domain handed out is still out there: timestamps and
+    // sequence numbers in stored data, the epoch in running clients. Keep the
+    // marks, so that a domain created under the same name continues above
+    // them instead of starting again from the wall clock, sequence 1, epoch 1.
+    std::string reply_msg = "removed tso domain " + domain;
+    if (purge) {
+      pending_map.removed.erase(domain);
+      reply_msg += " and forgot its epoch, timestamp and sequence marks";
+    } else {
+      TSORemovedDomain& r = pending_map.removed[domain];
+      r.epoch = std::max(r.epoch, d.epoch);
+      r.saved_upper_ts = std::max({r.saved_upper_ts, d.saved_upper_ts, d.upper_ts});
+      r.saved_seq_upper = std::max({r.saved_seq_upper, d.saved_seq_upper, d.seq_upper});
+      r.removed_ms = now_wall_ms();
+      reply_msg += " (epoch, timestamp and sequence marks kept; --purge forgets them)";
+    }
     pending_map.domains.erase(dit);
-    dout(2) << __func__ << " removed idle tso domain=" << domain << dendl;
+    dout(2) << __func__ << " removed idle tso domain=" << domain
+            << (purge ? " and its marks" : ", marks kept") << dendl;
 
     force_immediate_propose();
-    wait_for_commit(op, new C_TSOReply(this, op, domain, "plain",
-                                       "removed tso domain " + domain,
+    wait_for_commit(op, new C_TSOReply(this, op, domain, "plain", reply_msg,
                                        /*fail_ep=*/0, /*data=*/false));
     return true;
   }

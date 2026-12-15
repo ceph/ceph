@@ -147,7 +147,7 @@ struct ClientCore {
     if (min_ts >= kMaxSafeTsoStamp) {
       return -EINVAL;
     }
-    batch_size = std::max<uint32_t>(1, std::min<uint32_t>(batch_size, 65536));
+    batch_size = std::max<uint32_t>(1, std::min<uint32_t>(batch_size, kMaxAllocBatch));
     const uint64_t call_floor = std::max(min_ts, last_seen_ts_.load(std::memory_order_acquire));
     const uint64_t call_min_epoch = max_seen_epoch_.load(std::memory_order_acquire);
 
@@ -207,19 +207,29 @@ struct ClientCore {
   }
 
   int alloc_seq(uint64_t& out_base_seq, uint32_t batch_size, uint64_t* out_epoch) {
-    batch_size = std::max<uint32_t>(1, std::min<uint32_t>(batch_size, 65536));
+    // There is no out_count: the caller is told it owns exactly
+    // [out_base_seq, out_base_seq + batch_size).  The sequencer grants at most
+    // kMaxAllocBatch tokens per request, so clamping here (as alloc_ts_batch
+    // does, which reports the count) would hand overlapping ranges to
+    // consecutive callers.  Refuse instead.
+    if (batch_size > kMaxAllocBatch) {
+      return -EINVAL;
+    }
+    batch_size = std::max<uint32_t>(1, batch_size);
     const uint64_t call_floor = last_seen_seq_.load(std::memory_order_acquire);
     const uint64_t call_min_epoch = max_seen_epoch_.load(std::memory_order_acquire);
 
     uint32_t got = 0;
+    // A grant smaller than requested must never be reported as success.
+    auto exact = [&](int rc) { return (rc == 0 && got != batch_size) ? -EIO : rc; };
     if (try_local_alloc(TSO_OP_ALLOC_SEQ, batch_size, call_floor, call_min_epoch,
                         out_base_seq, got, out_epoch)) {
-      return 0;
+      return exact(0);
     }
 
     if (cfg_.transport == Transport::UDP) {
-      return do_udp_rpc(TSO_OP_ALLOC_SEQ, batch_size, call_floor, call_min_epoch,
-                        out_base_seq, got, out_epoch);
+      return exact(do_udp_rpc(TSO_OP_ALLOC_SEQ, batch_size, call_floor, call_min_epoch,
+                              out_base_seq, got, out_epoch));
     }
 
     // P0-3: Bypass TCP coalescer for large batches (>= kMaxTcpCoalesceBatch)
@@ -229,8 +239,8 @@ struct ClientCore {
     }
 
     std::lock_guard<std::mutex> lk(tcp_mu_);
-    return do_tcp_rpc_locked(TSO_OP_ALLOC_SEQ, batch_size, call_floor, call_min_epoch,
-                             out_base_seq, got, out_epoch);
+    return exact(do_tcp_rpc_locked(TSO_OP_ALLOC_SEQ, batch_size, call_floor, call_min_epoch,
+                                   out_base_seq, got, out_epoch));
   }
 
   int query_status(DomainSnapshot& out) {

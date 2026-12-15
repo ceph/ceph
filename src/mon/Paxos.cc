@@ -638,6 +638,7 @@ void Paxos::begin(bufferlist& v)
   accepted.clear();
   accepted.insert(mon.rank);
   new_value = v;
+  begin_sent_stamp = ceph::coarse_mono_clock::now();
 
   if (last_committed == 0) {
     auto t(std::make_shared<MonitorDBStore::Transaction>());
@@ -814,6 +815,7 @@ void Paxos::handle_accept(MonOpRequestRef op)
   if (accepted == mon.get_quorum()) {
     // yay, commit!
     dout(10) << " got majority, committing, done with update" << dendl;
+    quorum_acked_stamp = std::max(quorum_acked_stamp, begin_sent_stamp);
     op->mark_paxos_event("commit_start");
     commit_start();
   }
@@ -986,8 +988,11 @@ void Paxos::extend_lease()
 
   lease_expire = ceph::real_clock::now();
   lease_expire += ceph::make_timespan(g_conf()->mon_lease);
+  lease_sent_stamp = ceph::coarse_mono_clock::now();
   acked_lease.clear();
   acked_lease.insert(mon.rank);
+  lease_echoed.clear();
+  lease_echoed.insert(mon.rank);
 
   dout(7) << "extend_lease now+" << g_conf()->mon_lease
 	  << " (" << lease_expire << ")" << dendl;
@@ -1144,7 +1149,10 @@ void Paxos::handle_lease(MonOpRequestRef op)
 				 ceph_clock_now());
   ack->last_committed = last_committed;
   ack->first_committed = first_committed;
-  ack->lease_timestamp = ceph_clock_now();
+  // Name the lease we are acknowledging, so that the Leader can tell this ack
+  // from a late one for an earlier lease (see handle_lease_ack()). This field
+  // of an ack used to carry our own clock; nothing reads it otherwise.
+  ack->lease_timestamp = lease->lease_timestamp;
   encode(mon.session_map.feature_map, ack->feature_map);
   lease->get_connection()->send_message(ack);
 
@@ -1162,6 +1170,18 @@ void Paxos::handle_lease_ack(MonOpRequestRef op)
   op->mark_paxos_event("handle_lease_ack");
   auto ack = op->get_req<MMonPaxos>();
   int from = ack->get_source().num();
+
+  // An ack that names the lease now in force was sent after that lease went
+  // out, by a Peon that was still following us then. acked_lease below cannot
+  // tell us as much: see lease_echoed. (The ack of a Peon that does not name
+  // leases yet never matches; quorum_acked_stamp then only moves on commits.)
+  if (ack->lease_timestamp == utime_t{lease_expire} &&
+      mon.get_quorum().count(from)) {
+    lease_echoed.insert(from);
+    if (lease_echoed == mon.get_quorum()) {
+      quorum_acked_stamp = std::max(quorum_acked_stamp, lease_sent_stamp);
+    }
+  }
 
   if (!lease_ack_timeout_event) {
     dout(10) << "handle_lease_ack from " << ack->get_source()
@@ -1357,6 +1377,8 @@ void Paxos::leader_init()
 {
   cancel_events();
   new_value.clear();
+  quorum_acked_stamp = lease_sent_stamp = begin_sent_stamp = {};
+  lease_echoed.clear();
 
   // discard pending transaction
   pending_proposal.reset();
@@ -1380,6 +1402,8 @@ void Paxos::peon_init()
 {
   cancel_events();
   new_value.clear();
+  quorum_acked_stamp = lease_sent_stamp = begin_sent_stamp = {};
+  lease_echoed.clear();
 
   state = STATE_RECOVERING;
   lease_expire = {};
