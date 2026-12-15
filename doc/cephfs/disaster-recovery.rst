@@ -101,7 +101,7 @@ Using first-damage.py
    
    .. prompt:: bash #
 
-      cephfs-journal-tool --rank=<fs_name>:0 journal reset --yes-i-really-mean-it
+      cephfs-journal-tool --rank=<fs_name>:0 journal reset --yes-i-really-really-mean-it
 
 #. Run ``first-damage.py`` to list damaged dentries:
 
