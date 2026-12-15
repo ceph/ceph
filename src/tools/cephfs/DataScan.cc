@@ -56,6 +56,7 @@ void DataScan::usage()
     << "    --force-pool: use data pool even if it is not in FSMap\n"
     << "    --worker_m: Maximum number of workers\n"
     << "    --worker_n: Worker number, range 0-(worker_m-1)\n"
+    << "    --progress_update_interval: Seconds between progress updates (console and ceph -s)\n"
     << "\n"
     << "  cephfs-data-scan scan_frags [--force-corrupt]\n"
     << "  cephfs-data-scan cleanup [<data pool name>]\n"
@@ -123,12 +124,14 @@ bool DataScan::parse_kwarg(
     return true;
   } else if (arg == std::string("--progress_update_interval")) {
     std::string err;
-    progress_update_interval = std::chrono::seconds(strict_strtoll(val.c_str(), 10, &err));
-    if (!err.empty()) {
+    long long seconds = strict_strtoll(val.c_str(), 10, &err);
+    if (!err.empty() || seconds <= 0) {
       std::cerr << "Invalid progress update interval '" << val << "'" << std::endl;
       *r = -EINVAL;
       return false;
     }
+    progress_update_interval = std::chrono::seconds(seconds);
+    progress_update_interval_set = true;
     return true;
   } else {
     return false;
@@ -600,6 +603,15 @@ DataScan::get_progress_operation_name(std::string_view op_name) const
   return fmt::format("{} {}", op_name, fs_name);
 }
 
+void
+DataScan::enable_progress_tracker(ProgressTracker& tracker) const
+{
+  tracker.set_enable_progress_update(true);
+  if (progress_update_interval_set) {
+    tracker.set_progress_update_interval(progress_update_interval);
+  }
+}
+
 int DataScan::scan_extents()
 {
   std::vector<librados::IoCtx *> data_ios;
@@ -610,7 +622,7 @@ int DataScan::scan_extents()
 
   uint64_t total_objects = get_pool_objects(data_ios);
   auto progress_tracker = std::make_unique<ProgressTracker>(get_progress_operation_name("scan_extents"));
-  progress_tracker->set_enable_progress_update(true);
+  enable_progress_tracker(*progress_tracker);
   progress_tracker->start(total_objects);
 
   for (auto ioctx : data_ios) {
@@ -874,7 +886,7 @@ int DataScan::scan_inodes()
 
   uint64_t total_objects = get_pool_objects({&data_io});
   auto progress_tracker = std::make_unique<ProgressTracker>(get_progress_operation_name("scan_inodes"));
-  progress_tracker->set_enable_progress_update(true);
+  enable_progress_tracker(*progress_tracker);
   progress_tracker->start(total_objects);
 
   r = forall_objects(
@@ -1170,7 +1182,7 @@ int DataScan::cleanup()
 {
   uint64_t total_objects = get_pool_objects({&data_io});
   auto progress_tracker = std::make_unique<ProgressTracker>(get_progress_operation_name("scan_cleanup"));
-  progress_tracker->set_enable_progress_update(true);
+  enable_progress_tracker(*progress_tracker);
   progress_tracker->start(total_objects);
 
   // We are looking for only zeroth object
@@ -1221,7 +1233,7 @@ int DataScan::scan_links()
   uint64_t total_objects = get_metadata_pool_objects(metadata_io, false);
 
   auto progress_tracker = std::make_unique<ProgressTracker>(get_progress_operation_name("scan_links"));
-  progress_tracker->set_enable_progress_update(true);
+  enable_progress_tracker(*progress_tracker);
   // Since scan_links processes each object twice (SCAN_INOS + CHECK_LINK phases),
   // we'll track total iterations as 2 * object_count
   progress_tracker->start(total_objects * 2);
@@ -1754,7 +1766,7 @@ int DataScan::scan_frags()
 {
   uint64_t total_objects = get_metadata_pool_objects(metadata_io, true);
   auto progress_tracker = std::make_unique<ProgressTracker>(get_progress_operation_name("scan_frags"));
-  progress_tracker->set_enable_progress_update(true);
+  enable_progress_tracker(*progress_tracker);
   progress_tracker->start(total_objects);
 
   bool roots_present;

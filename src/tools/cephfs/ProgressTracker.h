@@ -119,6 +119,9 @@ public:
   void set_progress_update_interval(const duration& interval)
   {
     progress_refresh_interval = std::chrono::duration_cast<duration>(interval);
+    // Keep console output on the same cadence when the caller configures
+    // the progress update interval.
+    console_refresh_interval = progress_refresh_interval;
   }
 
 private:
@@ -232,8 +235,9 @@ private:
 
   /**
    * Minimum time interval between console updates.
+   * Overridden by set_progress_update_interval().
    */
-  static constexpr duration console_refresh_interval =
+  duration console_refresh_interval =
       std::chrono::duration_cast<duration>(std::chrono::seconds(1));
 
   /**
@@ -250,6 +254,7 @@ private:
 
   /**
    * Minimum time interval between Ceph mgr progress updates.
+   * Overridden by set_progress_update_interval().
    */
   duration progress_refresh_interval =
       std::chrono::duration_cast<duration>(std::chrono::seconds(5));
