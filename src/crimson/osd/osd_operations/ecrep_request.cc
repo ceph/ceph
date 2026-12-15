@@ -70,10 +70,8 @@ ECRepRequest::with_pg_interruptible(
   SchedulerClass klass = SchedulerClass::immediate;
 
   if (auto* write = std::get_if<Ref<MOSDECSubOpWrite>>(&req)) {
-    // classic OSD uses SchedulerClass::immediate for EC write sub-ops
-    // immediate bypasses mClock and goes directly to high_priority queue
-    prio = static_cast<unsigned>((*write)->get_priority());
-    needs_throttle = true;
+    co_await with_write(shard_services, pg, *write);
+    co_return;
   } else if (auto* read = std::get_if<Ref<MOSDECSubOpRead>>(&req)) {
     // EC reads: distinguish client vs recovery generated via priority
     // matching classic: priority_to_scheduler_class for recovery EC reads
@@ -106,8 +104,8 @@ ECRepRequest::with_pg_interruptible(
     throttle.emplace(std::move(releaser));
   }
   co_await std::visit(overloaded{
-    [pg] (Ref<MOSDECSubOpWrite> concrete_req) {
-      return pg->handle_rep_write_op(std::move(concrete_req));
+    [] (Ref<MOSDECSubOpWrite>) -> interruptible_future<> {
+      ceph_abort_msg("handled by with_write()");
     },
     [pg] (Ref<MOSDECSubOpWriteReply> concrete_req) {
       return pg->handle_rep_write_reply(std::move(concrete_req));
@@ -124,6 +122,40 @@ ECRepRequest::with_pg_interruptible(
   // throttle destructs here if set
 }
 
+ECRepRequest::interruptible_future<>
+ECRepRequest::with_write(
+  ShardServices &shard_services, Ref<PG> pg,
+  Ref<MOSDECSubOpWrite> m)
+{
+  // Hold the PG's process stage until the sub-write is in the log, as
+  // RepRequest does, so the sub-writes and MOSDPGUpdateLogMissing reach
+  // the log in the order they arrive even if handle_rep_write_op() waits.
+  // Take the throttle after it, or it could reorder them.
+  co_await this->template enter_stage<interruptor>(pg->repop_pipeline.process);
+  // classic OSD uses SchedulerClass::immediate for EC write sub-ops
+  // immediate bypasses mClock and goes directly to high_priority queue
+  auto throttle = co_await interruptor::make_interruptible(
+    shard_services.get_throttle(
+      scheduler::params_t{
+        1, // irrelevant for immediate class
+        static_cast<unsigned>(m->get_priority()),
+        0,
+        SchedulerClass::immediate},
+      scheduler::throttle_level_t::leaf));
+  auto [committed, reply] = co_await pg->handle_rep_write_op(std::move(m));
+  // Transitions from OrderedExclusive->OrderedConcurrent cannot block
+  this->enter_stage_sync(pg->repop_pipeline.wait_commit);
+  co_await std::move(committed);
+  // the replies leave in the order of the sub-writes, as RepRequest's do
+  co_await this->template enter_stage<interruptor>(
+    pg->repop_pipeline.send_reply);
+  logger().debug("{}: sending reply", *this);
+  co_await interruptor::make_interruptible(
+    pg->get_shard_services().send_to_osd(
+      pg->get_primary().osd, std::move(reply), pg->get_osdmap_epoch()));
+  // throttle destructs here -> release_throttle()
+}
+
 seastar::future<> ECRepRequest::with_pg(
   ShardServices &shard_services, Ref<PG> pg)
 {
@@ -137,7 +169,11 @@ seastar::future<> ECRepRequest::with_pg(
   }, [ref, this](std::exception_ptr) {
     logger().debug("{}: ECRepRequest::exception handling", *this);
     return seastar::now();
-  }, pg, pg->get_osdmap_epoch());
+  }, pg, pg->get_osdmap_epoch()
+  ).finally([this, pg, ref]() mutable {
+    // leave the PG's pipeline stages while the PG is still alive
+    return handle.complete().finally([ref, pg=std::move(pg)] {});
+  });
 }
 
 }

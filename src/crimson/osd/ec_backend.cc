@@ -499,7 +499,7 @@ void ECBackend::handle_sub_write(
   }, crimson::ct_error::assert_all("unexpected error"));
 }
 
-ECBackend::write_iertr::future<>
+ECBackend::interruptible_future<ECBackend::rep_write_ret_t>
 ECBackend::handle_rep_write_op(
   Ref<MOSDECSubOpWrite> m,
   crimson::osd::PG& pg)
@@ -507,13 +507,15 @@ ECBackend::handle_rep_write_op(
   LOG_PREFIX(ECBackend::handle_rep_write_op);
   const auto tid = m->op.tid;
   DEBUGDPP("tid={} hoid={} from={}", dpp, tid, m->op.soid, m->op.from);
-  return handle_sub_write(
-    m->op.from, std::move(m->op), pg
-  ).si_then([&pg] {
-    std::ignore = pg;
-    assert(!pg.pgb_is_primary());
-    return write_iertr::now();
-  }, crimson::ct_error::assert_all("unexpected error"));
+  co_return rep_write_ret_t(
+    handle_sub_write(
+      m->op.from, std::move(m->op), pg
+    ).handle_error_interruptible(
+      crimson::ct_error::assert_all("unexpected error")
+    ).then_interruptible([&pg] {
+      std::ignore = pg;
+      assert(!pg.pgb_is_primary());
+    }));
 }
 
 ECBackend::write_iertr::future<>

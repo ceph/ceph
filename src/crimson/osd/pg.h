@@ -1008,7 +1008,13 @@ public:
     ceph_tid_t rep_tid);
   seastar::future<> clear_temp_objects();
 
-  interruptible_future<> handle_rep_write_op(Ref<MOSDECSubOpWrite>);
+  using handle_rep_write_op_ret = std::tuple<
+    interruptible_future<>,          // resolves upon commit
+    MURef<MOSDECSubOpWriteReply>     // reply message
+    >;
+  // outer future resolves once the sub-write is in the log
+  interruptible_future<handle_rep_write_op_ret> handle_rep_write_op(
+    Ref<MOSDECSubOpWrite>);
   interruptible_future<> handle_rep_write_reply(Ref<MOSDECSubOpWriteReply>);
   interruptible_future<> handle_rep_read_op(Ref<MOSDECSubOpRead>);
 
