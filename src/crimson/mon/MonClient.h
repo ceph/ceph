@@ -65,6 +65,14 @@ class Client : public crimson::net::Dispatcher,
   MonMap monmap;
   bool ready_to_send = false;
   seastar::shared_ptr<Connection> active_con;
+  // The Connection of the latest mon session that authenticated. It is used
+  // only for its auth handler, to build the authorizers for non-mon peers
+  // (OSDs, mgr). While a session is active it is active_con; between sessions
+  // it is the last one, as the classic MonClient keeps its `auth` across a
+  // session reset. The whole Connection is kept because its auth handler
+  // points to the Connection's rotating keyring. Ticket renewal stays on
+  // active_con.
+  seastar::shared_ptr<Connection> auth_con;
   std::vector<seastar::shared_ptr<Connection>> pending_conns;
   // set when _finish_auth() makes a pending connection the active one, and
   // taken by the one reopen_session() that then opens its session
