@@ -143,9 +143,20 @@ struct Client::Impl {
       }
     }
     // Create IoCtx outside io_mu_ so concurrent pools never serialize on MON/OSDMap waits.
+    // Supports optional "pool_name:namespace" syntax for RADOS namespaces.
+    std::string pool_name = pool;
+    std::string nspace;
+    if (const size_t colon = pool.find(':'); colon != std::string::npos) {
+      pool_name = pool.substr(0, colon);
+      nspace = pool.substr(colon + 1);
+      if (pool_name.empty()) return -EINVAL;
+    }
     librados::IoCtx ctx;
-    int r = rados_->ioctx_create(pool.c_str(), ctx);
+    int r = rados_->ioctx_create(pool_name.c_str(), ctx);
     if (r < 0) return r;
+    if (!nspace.empty()) {
+      ctx.set_namespace(nspace);
+    }
     std::lock_guard<std::mutex> lk(io_mu_);
     auto [it, inserted] = ioctxs_.emplace(pool, ctx);
     out_ioctx = it->second;
@@ -301,6 +312,9 @@ struct Client::Impl {
     if (r == -ENOENT) {
       reply.status = STATUS_OK;
       reply.items.clear();
+      reply.truncated = false;
+      reply.resume_after.clear();
+      reply.lock_cursor.clear();
       if (out_absent) *out_absent = true;
       return 0;
     }
@@ -308,6 +322,164 @@ struct Client::Impl {
     if (rval < 0) return rval;
     if (!wire::decode_full(out, reply)) return -EIO;
     return 0;
+  }
+
+  int rpc_list_keys(const std::string& pool,
+                    const std::string& oid,
+                    const ListKeysOp& req,
+                    ListKeysReply& reply) {
+    librados::IoCtx ioctx;
+    int r = get_ioctx(pool, ioctx);
+    if (r < 0) return r;
+    ceph::bufferlist in, out;
+    req.encode(in);
+    librados::ObjectReadOperation rop;
+    int rval = 0;
+    rop.exec(method::list_keys, in, &out, &rval);
+    ceph::bufferlist dummy;
+    r = ioctx.operate(oid, &rop, &dummy);
+    if (r == -ENOENT) {
+      reply.keys.clear();
+      reply.truncated = false;
+      reply.next_start_after.clear();
+      return 0;
+    }
+    if (r < 0) return r;
+    if (rval < 0) return rval;
+    if (!wire::decode_full(out, reply)) return -EIO;
+    return 0;
+  }
+
+  int resolve_txn_status(const std::string& pool,
+                         const std::string& oid,
+                         const std::string& primary_key,
+                         uint64_t start_ts,
+                         TxnOutcome& out_outcome,
+                         uint64_t* out_commit_ts) {
+    if (pool.empty() || oid.empty() || primary_key.empty() || start_ts == 0) {
+      return -EINVAL;
+    }
+    out_outcome = TxnOutcome::UNKNOWN;
+    if (out_commit_ts) *out_commit_ts = 0;
+
+    const uint32_t max_attempts = cfg_.max_lock_resolve_attempts;
+    bool fallback_2pc = false;
+    for (uint32_t attempt = 0; attempt < max_attempts; ++attempt) {
+      uint64_t cur_ts = 0;
+      int r = alloc_read_ts(cur_ts);
+      if (r < 0) return r;
+
+      CheckTxnStatusOp cts_op;
+      cts_op.key = primary_key;
+      cts_op.start_ts = start_ts;
+      cts_op.caller_start_ts = cur_ts;
+      cts_op.current_ts = cur_ts;
+      cts_op.force_rollback_if_expired = true;
+      cts_op.rollback_if_not_exist = true;
+      cts_op.fallback_2pc = fallback_2pc;
+
+      CheckTxnStatusReply cts_rep;
+      r = exec_write_rpc(pool, oid, method::check_txn_status, cts_op, cts_rep);
+      if (r < 0) return r;
+
+      if (cts_rep.status == STATUS_TXN_PRUNED) {
+        return -ENOTRECOVERABLE;
+      }
+      if (cts_rep.status == STATUS_COMMITTED) {
+        out_outcome = TxnOutcome::COMMITTED;
+        if (out_commit_ts) *out_commit_ts = cts_rep.commit_ts;
+        return 0;
+      }
+      if (cts_rep.status == STATUS_ROLLED_BACK) {
+        out_outcome = TxnOutcome::ABORTED;
+        if (out_commit_ts) *out_commit_ts = 0;
+        return 0;
+      }
+      if (cts_rep.status == STATUS_LOCKED) {
+        if (!fallback_2pc && cts_rep.async_lock && cts_rep.lock_ttl_ms == 0) {
+          GetLockOp gl_op;
+          gl_op.key = primary_key;
+          gl_op.start_ts = start_ts;
+          GetLockReply gl_rep;
+          r = exec_read_rpc(pool, oid, method::get_lock, gl_op, gl_rep);
+          if (r == -ENOENT) continue;
+          if (r < 0) return r;
+          if (gl_rep.status != STATUS_FOUND || !gl_rep.lock.use_async_commit) {
+            continue;
+          }
+          const LockRecord& plk = gl_rep.lock;
+          uint64_t max_min_ts = plk.min_commit_ts;
+          bool all_present = true;
+          bool saw_non_async = false;
+          uint64_t already_committed_ts = 0;
+          for (const auto& sec : plk.secondaries) {
+            CheckSecondaryLocksOp csl;
+            csl.key = sec.key;
+            csl.start_ts = start_ts;
+            CheckSecondaryLocksReply csl_rep;
+            r = exec_write_rpc(sec.pool, sec.oid, method::check_secondary_locks, csl, csl_rep);
+            if (r < 0) return r;
+            if (csl_rep.status == STATUS_NON_ASYNC_LOCK) {
+              saw_non_async = true;
+              break;
+            } else if (csl_rep.status == STATUS_COMMITTED) {
+              already_committed_ts = csl_rep.commit_ts;
+              break;
+            } else if (csl_rep.status == STATUS_LOCKED) {
+              max_min_ts = std::max(max_min_ts, csl_rep.min_commit_ts);
+            } else if (csl_rep.status == STATUS_TXN_PRUNED) {
+              return -ENOTRECOVERABLE;
+            } else {
+              all_present = false;
+              break;
+            }
+          }
+          if (saw_non_async) {
+            fallback_2pc = true;
+            continue;
+          }
+          uint64_t resolved_commit_ts = 0;
+          if (already_committed_ts > 0) {
+            resolved_commit_ts = already_committed_ts;
+          } else if (all_present) {
+            resolved_commit_ts = max_min_ts;
+          }
+          ResolveLockOp rl;
+          rl.key = primary_key;
+          rl.start_ts = start_ts;
+          rl.commit_ts = resolved_commit_ts;
+          ResolveLockReply rl_rep;
+          r = exec_write_rpc(pool, oid, method::resolve_lock, rl, rl_rep);
+          if (r < 0) return r;
+          if (rl_rep.status == STATUS_OK) {
+            // keep resolved_commit_ts
+          } else if (rl_rep.status == STATUS_ROLLED_BACK) {
+            resolved_commit_ts = 0;
+          } else if (rl_rep.status == STATUS_ALREADY_COMMITTED && rl_rep.existing_commit_ts > 0) {
+            resolved_commit_ts = rl_rep.existing_commit_ts;
+          } else if (rl_rep.status == STATUS_COMMIT_TS_EXPIRED ||
+                     rl_rep.status == STATUS_LOCK_NOT_FOUND) {
+            continue;
+          } else {
+            return -EIO;
+          }
+          resolve_secondaries_parallel(plk.secondaries, start_ts, resolved_commit_ts);
+          out_outcome = (resolved_commit_ts > 0) ? TxnOutcome::COMMITTED : TxnOutcome::ABORTED;
+          if (out_commit_ts) *out_commit_ts = resolved_commit_ts;
+          return 0;
+        }
+        const uint32_t shift = std::min<uint32_t>(attempt, 8U);
+        const uint64_t exp_ms = 2ULL << shift;
+        const uint64_t cap_ms = std::max<uint64_t>(250ULL, cts_rep.lock_ttl_ms / 16);
+        const uint64_t wait_ms = std::min<uint64_t>(
+            std::min<uint64_t>(exp_ms, std::min<uint64_t>(cap_ms, 1000ULL)),
+            std::max<uint64_t>(2ULL, cts_rep.lock_ttl_ms));
+        std::this_thread::sleep_for(std::chrono::milliseconds(wait_ms));
+        continue;
+      }
+      return -EIO;
+    }
+    return -ETIMEDOUT;
   }
 
   // Safe post-interval max_ts sync: called ONLY AFTER observing `oid` already exists in
@@ -1122,6 +1294,25 @@ struct Txn::Impl {
     return 0;
   }
 
+  int scan_page(const std::string& pool,
+                const std::string& oid,
+                const std::string& prefix,
+                std::map<std::string, ceph::bufferlist>& out_items,
+                const ScanOptions& opts,
+                ScanResult* out_result) {
+    if (out_result) *out_result = ScanResult{};
+    bool more = false;
+    int r = scan(pool, oid, prefix, out_items, opts.max_items, opts.start_after, &more);
+    if (r < 0) return r;
+    if (out_result) {
+      out_result->truncated = more;
+      if (!out_items.empty()) {
+        out_result->next_start_after = out_items.rbegin()->first;
+      }
+    }
+    return 0;
+  }
+
   int buffer_write(const std::string& pool,
                    const std::string& oid,
                    const std::string& key,
@@ -1401,6 +1592,9 @@ struct Txn::Impl {
       if (found_data_primary) break;
     }
     const KeyRef primary_ref{primary_loc.pool, primary_loc.oid, primary_key};
+    stats_.primary_pool = primary_ref.pool;
+    stats_.primary_oid = primary_ref.oid;
+    stats_.primary_key = primary_ref.key;
 
     std::vector<KeyRef> secondaries;
     std::vector<ObjLoc> secondary_objs;
@@ -1826,6 +2020,16 @@ int Txn::scan(const std::string& pool,
   return impl_->scan(pool, oid, prefix, out_items, max_items, start_after, out_more);
 }
 
+int Txn::scan_page(const std::string& pool,
+                   const std::string& oid,
+                   const std::string& prefix,
+                   std::map<std::string, ceph::bufferlist>& out_items,
+                   const ScanOptions& opts,
+                   ScanResult* out_result) {
+  if (!impl_) return -EINVAL;
+  return impl_->scan_page(pool, oid, prefix, out_items, opts, out_result);
+}
+
 int Txn::put(const std::string& pool,
              const std::string& oid,
              const std::string& key,
@@ -2007,6 +2211,20 @@ int Client::snapshot_scan(const std::string& pool,
   return txn->scan(pool, oid, prefix, out_items, max_items, std::string(), out_more);
 }
 
+int Client::snapshot_scan_page(const std::string& pool,
+                               const std::string& oid,
+                               const std::string& prefix,
+                               std::map<std::string, ceph::bufferlist>& out_items,
+                               const ScanOptions& opts,
+                               ScanResult* out_result,
+                               uint64_t* out_read_ts) {
+  std::unique_ptr<Txn> txn;
+  int r = begin_read_only(txn);
+  if (r < 0) return r;
+  if (out_read_ts) *out_read_ts = txn->start_ts();
+  return txn->scan_page(pool, oid, prefix, out_items, opts, out_result);
+}
+
 int Client::snapshot_log_list(const std::string& pool,
                               const std::string& oid,
                               const std::string& seq_key,
@@ -2027,6 +2245,40 @@ int Client::resolve_locks(const std::string& pool,
                           uint64_t safe_point,
                           uint64_t* out_resolved) {
   return impl_->resolve_locks(pool, oid, safe_point, out_resolved);
+}
+
+int Client::list_keys(const std::string& pool,
+                      const std::string& oid,
+                      const std::string& prefix,
+                      const std::string& start_after,
+                      uint32_t max_keys,
+                      std::vector<std::string>& out_keys,
+                      bool* out_truncated,
+                      std::string* out_next_start_after) {
+  if (pool.empty() || oid.empty()) return -EINVAL;
+  out_keys.clear();
+  if (out_truncated) *out_truncated = false;
+  if (out_next_start_after) out_next_start_after->clear();
+  ListKeysOp op;
+  op.prefix = prefix;
+  op.start_after = start_after;
+  op.max_keys = max_keys;
+  ListKeysReply rep;
+  int r = impl_->rpc_list_keys(pool, oid, op, rep);
+  if (r < 0) return r;
+  out_keys = std::move(rep.keys);
+  if (out_truncated) *out_truncated = rep.truncated;
+  if (out_next_start_after) *out_next_start_after = std::move(rep.next_start_after);
+  return 0;
+}
+
+int Client::resolve_txn_status(const std::string& pool,
+                               const std::string& oid,
+                               const std::string& primary_key,
+                               uint64_t start_ts,
+                               TxnOutcome& out_outcome,
+                               uint64_t* out_commit_ts) {
+  return impl_->resolve_txn_status(pool, oid, primary_key, start_ts, out_outcome, out_commit_ts);
 }
 
 int Client::gc(const std::string& pool,

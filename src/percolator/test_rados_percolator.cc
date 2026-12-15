@@ -5144,6 +5144,142 @@ int bench_counter(Client& cli, const Args& args) {
   return 0;
 }
 
+// T43: Paged scan_page (start_after + tombstones + RYOW), list_keys tombstone GC,
+//      resolve_txn_status after superseding commits, and RADOS pool:namespace support
+int test_paged_scan_list_keys_resolve_and_ns(Client& cli, const std::string& pool) {
+  const std::string oid = "t43.paged";
+  // Seed 7 keys k0..k6, then delete k1, k2, k4 so tombstones sit between live keys.
+  {
+    std::unique_ptr<Txn> t;
+    CHECK(cli.begin(t) == 0, "begin seed");
+    for (int i = 0; i < 7; ++i) {
+      CHECK(t->put_str(pool, oid, "p/k" + std::to_string(i), "v" + std::to_string(i)) == 0, "put");
+    }
+    CHECK(t->commit() == 0, "commit seed");
+  }
+  {
+    std::unique_ptr<Txn> t;
+    CHECK(cli.begin(t) == 0, "begin del");
+    CHECK(t->del(pool, oid, "p/k1") == 0, "del k1");
+    CHECK(t->del(pool, oid, "p/k2") == 0, "del k2");
+    CHECK(t->del(pool, oid, "p/k4") == 0, "del k4");
+    CHECK(t->commit() == 0, "commit del");
+  }
+
+  // Page through live keys 2 at a time using start_after
+  std::vector<std::string> collected;
+  std::string cursor;
+  int pages = 0;
+  while (true) {
+    std::map<std::string, ceph::bufferlist> page;
+    ScanOptions sopts;
+    sopts.start_after = cursor;
+    sopts.max_items = 2;
+    ScanResult sres;
+    CHECK(cli.snapshot_scan_page(pool, oid, "p/", page, sopts, &sres) == 0, "snapshot_scan_page");
+    for (const auto& [k, _] : page) collected.push_back(k);
+    ++pages;
+    CHECK(pages <= 10, "too many pages");
+    if (!sres.truncated) break;
+    CHECK(!sres.next_start_after.empty() && sres.next_start_after > cursor, "cursor must advance");
+    cursor = sres.next_start_after;
+  }
+  std::vector<std::string> expected = {"p/k0", "p/k3", "p/k5", "p/k6"};
+  CHECK(collected == expected, "paged scan live keys mismatch");
+
+  // RYOW scan_page with buffered insert/delete
+  {
+    std::unique_ptr<Txn> t;
+    CHECK(cli.begin(t) == 0, "begin ryow");
+    CHECK(t->put_str(pool, oid, "p/k4", "revived") == 0, "put k4");
+    CHECK(t->del(pool, oid, "p/k5") == 0, "del k5");
+    std::map<std::string, ceph::bufferlist> page;
+    ScanOptions sopts;
+    sopts.start_after = "p/k0";
+    sopts.max_items = 2;
+    ScanResult sres;
+    CHECK(t->scan_page(pool, oid, "p/", page, sopts, &sres) == 0, "ryow scan_page");
+    CHECK(page.size() == 2 && page.count("p/k3") == 1 && page.count("p/k4") == 1 &&
+          page["p/k4"].to_str() == "revived", "ryow page 1 mismatch");
+    CHECK(sres.truncated && sres.next_start_after == "p/k4", "ryow cursor mismatch");
+    t->abort();
+  }
+
+  // list_keys must expose ALL directory keys including deleted tombstones (k1, k2, k4)
+  std::vector<std::string> dir_keys;
+  bool trunc = false;
+  std::string next_k;
+  CHECK(cli.list_keys(pool, oid, "p/", "", 100, dir_keys, &trunc, &next_k) == 0, "list_keys");
+  CHECK(!trunc && dir_keys.size() == 7, "list_keys must include deleted tombstones before GC");
+
+  // GC every key discovered by list_keys at a fresh safe point, then verify tombstones pruned!
+  uint64_t sp = 0;
+  CHECK(cli.tso_client()->alloc_ts(sp) == 0, "alloc safe_point");
+  wait_collectable(sp);
+  for (const auto& k : dir_keys) {
+    CHECK(cli.gc_all(pool, oid, k, sp) == 0, "gc_all");
+  }
+  CHECK(cli.list_keys(pool, oid, "p/", "", 100, dir_keys, &trunc, &next_k) == 0, "list_keys post-gc");
+  CHECK(dir_keys == expected, "tombstone K: entries should be pruned after GC");
+
+  // resolve_txn_status after newer transactions supersede the primary key
+  uint64_t first_start = 0, first_commit = 0;
+  std::string prim_pool, prim_oid, prim_key;
+  {
+    std::unique_ptr<Txn> t;
+    CHECK(cli.begin(t) == 0, "begin first");
+    CHECK(t->put_str(pool, oid, "res/key", "v1") == 0, "put v1");
+    CHECK(t->commit() == 0, "commit v1");
+    first_start = t->stats().start_ts;
+    first_commit = t->stats().commit_ts;
+    prim_pool = t->stats().primary_pool;
+    prim_oid = t->stats().primary_oid;
+    prim_key = t->stats().primary_key;
+    CHECK(prim_pool == pool && prim_oid == oid && prim_key == "res/key", "primary recorded in stats");
+  }
+  // Supersede res/key with v2 and v3
+  for (const char* v : {"v2", "v3"}) {
+    std::unique_ptr<Txn> t;
+    CHECK(cli.begin(t) == 0, "begin supersede");
+    CHECK(t->put_str(pool, oid, "res/key", v) == 0, "put supersede");
+    CHECK(t->commit() == 0, "commit supersede");
+  }
+  TxnOutcome resolved = TxnOutcome::UNKNOWN;
+  uint64_t resolved_cts = 0;
+  CHECK(cli.resolve_txn_status(prim_pool, prim_oid, prim_key, first_start,
+                               resolved, &resolved_cts) == 0, "resolve_txn_status committed");
+  CHECK(resolved == TxnOutcome::COMMITTED && resolved_cts == first_commit,
+        "must identify committed txn even after superseding commits");
+
+  // Unknown/never-prewritten start_ts resolves to ABORTED
+  uint64_t phantom_start = 0;
+  CHECK(cli.tso_client()->alloc_ts(phantom_start) == 0, "alloc phantom");
+  CHECK(cli.resolve_txn_status(pool, oid, "res/key", phantom_start,
+                               resolved, &resolved_cts) == 0, "resolve_txn_status aborted");
+  CHECK(resolved == TxnOutcome::ABORTED && resolved_cts == 0, "phantom txn must resolve ABORTED");
+
+  // RADOS pool:namespace isolation
+  const std::string ns_pool_a = pool + ":ns_alpha";
+  const std::string ns_pool_b = pool + ":ns_beta";
+  {
+    std::unique_ptr<Txn> t;
+    CHECK(cli.begin(t) == 0, "begin ns");
+    CHECK(t->put_str(ns_pool_a, "same_oid", "k", "from_alpha") == 0, "put alpha");
+    CHECK(t->put_str(ns_pool_b, "same_oid", "k", "from_beta") == 0, "put beta");
+    CHECK(t->commit() == 0, "commit ns");
+  }
+  ceph::bufferlist va, vb;
+  bool fa = false, fb = false;
+  CHECK(cli.snapshot_get(ns_pool_a, "same_oid", "k", va, fa) == 0 && fa && va.to_str() == "from_alpha",
+        "ns_alpha read mismatch");
+  CHECK(cli.snapshot_get(ns_pool_b, "same_oid", "k", vb, fb) == 0 && fb && vb.to_str() == "from_beta",
+        "ns_beta read mismatch");
+
+  std::cout << "  PASS T43: paged scan_page (start_after + tombstones + RYOW), list_keys GC, "
+               "resolve_txn_status, and pool:namespace\n";
+  return 0;
+}
+
 } // anonymous namespace
 
 int main(int argc, char** argv) {
@@ -5236,9 +5372,10 @@ int main(int argc, char** argv) {
   if (!rc && sel(40)) rc = test_seq_concurrency(cli, ioctx, args.pool);
   if (!rc && sel(41)) rc = test_seq_trim_gc(cli, ioctx, args.pool);
   if (!rc && sel(42)) rc = test_seq_layouts(cli, ioctx, args.pool);
+  if (!rc && sel(43)) rc = test_paged_scan_list_keys_resolve_and_ns(cli, args.pool);
 
   if (rc == 0 && args.only.empty()) {
-    std::cout << "{\"mode\":\"unit\",\"status\":\"PASS\",\"tests_passed\":42,\"pool\":\""
+    std::cout << "{\"mode\":\"unit\",\"status\":\"PASS\",\"tests_passed\":43,\"pool\":\""
               << args.pool << "\",\"tso_domain\":\"" << args.tso_domain << "\"}\n";
   }
   return rc;

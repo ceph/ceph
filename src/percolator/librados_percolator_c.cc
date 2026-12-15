@@ -709,6 +709,113 @@ int rados_percolator_txn_get_stats(
   }
 }
 
+int rados_percolator_txn_scan_page(
+    rados_percolator_txn_t txn,
+    const char* pool,
+    const char* oid,
+    const char* prefix,
+    const char* start_after,
+    uint32_t max_items,
+    rados_percolator_scan_item_t** out_items,
+    size_t* out_count,
+    int* out_truncated,
+    char** out_next_start_after) {
+  if (!txn || !pool || !oid || !prefix || !out_items || !out_count) return -EINVAL;
+  *out_items = nullptr;
+  *out_count = 0;
+  if (out_truncated) *out_truncated = 0;
+  if (out_next_start_after) *out_next_start_after = nullptr;
+  try {
+    auto* th = static_cast<CTxnHandle*>(txn);
+    rados::percolator::ScanOptions opts;
+    if (start_after) opts.start_after = start_after;
+    opts.max_items = max_items;
+    std::map<std::string, ceph::bufferlist> items;
+    rados::percolator::ScanResult res;
+    int r = th->txn->scan_page(pool, oid, prefix, items, opts, &res);
+    if (r < 0) return r;
+    if (!items.empty()) {
+      auto* arr = static_cast<rados_percolator_scan_item_t*>(
+          std::calloc(items.size(), sizeof(rados_percolator_scan_item_t)));
+      if (!arr) return -ENOMEM;
+      size_t i = 0;
+      for (const auto& [k, v] : items) {
+        arr[i].key = static_cast<char*>(std::malloc(k.size() + 1));
+        if (!arr[i].key) {
+          rados_percolator_free_scan_items(arr, i);
+          return -ENOMEM;
+        }
+        std::memcpy(arr[i].key, k.data(), k.size());
+        arr[i].key[k.size()] = '\0';
+        arr[i].key_len = k.size();
+        int cr = copy_bl_to_malloc(v, &arr[i].val, &arr[i].val_len);
+        if (cr < 0) {
+          std::free(arr[i].key);
+          rados_percolator_free_scan_items(arr, i);
+          return cr;
+        }
+        ++i;
+      }
+      *out_items = arr;
+      *out_count = i;
+    }
+    if (out_truncated) *out_truncated = res.truncated ? 1 : 0;
+    if (out_next_start_after && !res.next_start_after.empty()) {
+      char* nb = static_cast<char*>(std::malloc(res.next_start_after.size() + 1));
+      if (!nb) {
+        rados_percolator_free_scan_items(*out_items, *out_count);
+        *out_items = nullptr;
+        *out_count = 0;
+        return -ENOMEM;
+      }
+      std::memcpy(nb, res.next_start_after.data(), res.next_start_after.size() + 1);
+      *out_next_start_after = nb;
+    }
+    return 0;
+  } catch (const std::bad_alloc&) {
+    return -ENOMEM;
+  } catch (...) {
+    return -EIO;
+  }
+}
+
+void rados_percolator_free_scan_items(
+    rados_percolator_scan_item_t* items,
+    size_t count) {
+  if (!items) return;
+  for (size_t i = 0; i < count; ++i) {
+    std::free(items[i].key);
+    std::free(items[i].val);
+  }
+  std::free(items);
+}
+
+int rados_percolator_resolve_txn_status(
+    rados_percolator_client_t client,
+    const char* pool,
+    const char* oid,
+    const char* primary_key,
+    uint64_t start_ts,
+    uint8_t* out_outcome,
+    uint64_t* out_commit_ts) {
+  if (!client || !pool || !oid || !primary_key || start_ts == 0 || !out_outcome) {
+    return -EINVAL;
+  }
+  try {
+    auto* h = static_cast<CClientHandle*>(client);
+    rados::percolator::TxnOutcome outcome = rados::percolator::TxnOutcome::UNKNOWN;
+    int r = h->client->resolve_txn_status(pool, oid, primary_key, start_ts,
+                                          outcome, out_commit_ts);
+    if (r < 0) return r;
+    *out_outcome = static_cast<uint8_t>(outcome);
+    return 0;
+  } catch (const std::bad_alloc&) {
+    return -ENOMEM;
+  } catch (...) {
+    return -EIO;
+  }
+}
+
 void rados_percolator_free_buf(char* buf) {
   std::free(buf);
 }

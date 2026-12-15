@@ -2244,6 +2244,7 @@ int cls_percolator_scan(cls_method_context_t hctx, bufferlist* in, bufferlist* o
         if (lk_key.size() < 11 || lk_key[10] != ':') continue;
         std::string raw_k = lk_key.substr(11);
         if (raw_k.rfind(op.prefix, 0) != 0) continue;
+        if (!op.start_after.empty() && raw_k <= op.start_after) continue;
         LockRecord lk;
         if (!wire::decode_full(bl, lk)) {
           return -EIO;
@@ -3237,6 +3238,45 @@ int cls_percolator_scan_locks(cls_method_context_t hctx, bufferlist* in, bufferl
   return 0;
 }
 
+int cls_percolator_list_keys(cls_method_context_t hctx, bufferlist* in, bufferlist* out) {
+  ListKeysOp op;
+  if (!wire::decode_full(*in, op)) {
+    return -EINVAL;
+  }
+  if (op.prefix.size() > kMaxKeyLen || op.start_after.size() > kMaxKeyLen) {
+    return -EINVAL;
+  }
+  const uint32_t max_keys = std::max<uint32_t>(1, std::min<uint32_t>(op.max_keys, kMaxScanItems));
+
+  const std::string dpfx = dir_omap_key(op.prefix);
+  std::string start_after;
+  if (!op.start_after.empty() && op.start_after > op.prefix) {
+    start_after = dir_omap_key(op.start_after);
+  }
+
+  ListKeysReply reply;
+  std::map<std::string, bufferlist> dvals;
+  bool more = false;
+  int r = cls_cxx_map_get_vals(hctx, start_after, dpfx, max_keys, &dvals, &more);
+  if (r == -ENOENT || r == -ENODATA) {
+    reply.encode(*out);
+    return 0;
+  }
+  if (r < 0) return r;
+
+  reply.keys.reserve(dvals.size());
+  for (const auto& [dk, _] : dvals) {
+    if (dk.size() < 2) continue;
+    std::string raw_k = dk.substr(2);
+    if (!op.start_after.empty() && raw_k <= op.start_after) continue;
+    reply.keys.push_back(raw_k);
+    reply.next_start_after = std::move(raw_k);
+  }
+  reply.truncated = more;
+  reply.encode(*out);
+  return 0;
+}
+
 } // anonymous namespace
 
 CLS_INIT(percolator)
@@ -3261,6 +3301,7 @@ CLS_INIT(percolator)
   cls_method_handle_t h_gc_object;
   cls_method_handle_t h_gc_object_check;
   cls_method_handle_t h_remove_if_empty;
+  cls_method_handle_t h_list_keys;
 
   cls_register(ClassId::name, &h_class);
   ClassRegistrar<ClassId> cls(h_class);
@@ -3283,4 +3324,5 @@ CLS_INIT(percolator)
   cls.register_cxx_method(method::gc_object_check, cls_percolator_gc_object_check,
                           &h_gc_object_check);
   cls.register_cxx_method(method::remove_if_empty, cls_percolator_remove_if_empty, &h_remove_if_empty);
+  cls.register_cxx_method(method::list_keys, cls_percolator_list_keys, &h_list_keys);
 }

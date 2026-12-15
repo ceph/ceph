@@ -1053,9 +1053,9 @@ struct ScanReply {
       items.clear();
       for (uint32_t i = 0; i < n; ++i) {
         std::string k;
-        ceph::bufferlist v;
-        if (!wire::get_str(b, k) || !wire::get_bl(b, v)) return false;
-        items.emplace(std::move(k), std::move(v));
+        ceph::bufferlist val;
+        if (!wire::get_str(b, k) || !wire::get_bl(b, val)) return false;
+        items.emplace(std::move(k), std::move(val));
       }
       if (!wire::get_str(b, locked_key) ||
           !blocking_lock.decode(b) ||
@@ -1677,6 +1677,54 @@ struct LogReadReply {
   }
 };
 
+// ---- list_keys (directory key enumeration including tombstones for GC) ----
+struct ListKeysOp {
+  std::string prefix;
+  std::string start_after;
+  uint32_t max_keys = 1000;
+
+  void encode(ceph::bufferlist& bl) const {
+    wire::encode_envelope(bl, 1, 1, [&](ceph::bufferlist& b) {
+      wire::put_str(b, prefix);
+      wire::put_str(b, start_after);
+      wire::put_u32(b, max_keys);
+    });
+  }
+  bool decode(ceph::bufferlist::const_iterator& it) {
+    return wire::decode_envelope(it, 1, [&](uint8_t, ceph::bufferlist::const_iterator& b) {
+      return wire::get_str(b, prefix) &&
+             wire::get_str(b, start_after) &&
+             wire::get_u32(b, max_keys);
+    });
+  }
+};
+
+struct ListKeysReply {
+  std::vector<std::string> keys;
+  bool truncated = false;
+  std::string next_start_after;
+
+  void encode(ceph::bufferlist& bl) const {
+    wire::encode_envelope(bl, 1, 1, [&](ceph::bufferlist& b) {
+      wire::put_u32(b, static_cast<uint32_t>(keys.size()));
+      for (const auto& k : keys) wire::put_str(b, k);
+      wire::put_bool(b, truncated);
+      wire::put_str(b, next_start_after);
+    });
+  }
+  bool decode(ceph::bufferlist::const_iterator& it) {
+    return wire::decode_envelope(it, 1, [&](uint8_t, ceph::bufferlist::const_iterator& b) {
+      uint32_t n = 0;
+      if (!wire::get_u32(b, n) || n > kMaxScanItems) return false;
+      keys.resize(n);
+      for (uint32_t i = 0; i < n; ++i) {
+        if (!wire::get_str(b, keys[i])) return false;
+      }
+      return wire::get_bool(b, truncated) && wire::get_str(b, next_start_after);
+    });
+  }
+};
+
 struct ClassId {
   static constexpr auto name = "percolator";
 };
@@ -1699,6 +1747,7 @@ constexpr auto gc_object_check       = ClsMethod<RdTag,   ClassId>("gc_object_ch
 constexpr auto remove_if_empty       = ClsMethod<RdWrTag, ClassId>("remove_if_empty");
 constexpr auto txn_values            = ClsMethod<RdTag,   ClassId>("txn_values");
 constexpr auto log_read              = ClsMethod<RdTag,   ClassId>("log_read");
+constexpr auto list_keys             = ClsMethod<RdTag,   ClassId>("list_keys");
 } // namespace method
 
 } // namespace cls::percolator

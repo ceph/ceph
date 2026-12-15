@@ -328,6 +328,47 @@ CEPH_RADOS_PERCOLATOR_API int rados_percolator_txn_get_stats(
     rados_percolator_txn_t txn,
     rados_percolator_txn_stats_t *out_stats);
 
+typedef struct rados_percolator_scan_item {
+  char *key;
+  size_t key_len;
+  char *val;
+  size_t val_len;
+} rados_percolator_scan_item_t;
+
+/*
+ * Paged Snapshot Isolation prefix scan within a transaction.
+ * Caller must release returned items with rados_percolator_free_scan_items()
+ * and *out_next_start_after (if non-NULL) with rados_percolator_free_buf().
+ */
+CEPH_RADOS_PERCOLATOR_API int rados_percolator_txn_scan_page(
+    rados_percolator_txn_t txn,
+    const char *pool,
+    const char *oid,
+    const char *prefix,
+    const char *start_after,
+    uint32_t max_items,
+    rados_percolator_scan_item_t **out_items,
+    size_t *out_count,
+    int *out_truncated,
+    char **out_next_start_after);
+
+CEPH_RADOS_PERCOLATOR_API void rados_percolator_free_scan_items(
+    rados_percolator_scan_item_t *items,
+    size_t count);
+
+/*
+ * Resolve final outcome (COMMITTED or ABORTED) of a transaction whose commit
+ * returned RADOS_PERCOLATOR_OUTCOME_UNKNOWN.
+ */
+CEPH_RADOS_PERCOLATOR_API int rados_percolator_resolve_txn_status(
+    rados_percolator_client_t client,
+    const char *pool,
+    const char *oid,
+    const char *primary_key,
+    uint64_t start_ts,
+    uint8_t *out_outcome,
+    uint64_t *out_commit_ts);
+
 CEPH_RADOS_PERCOLATOR_API void rados_percolator_free_buf(char *buf);
 
 #ifdef __cplusplus

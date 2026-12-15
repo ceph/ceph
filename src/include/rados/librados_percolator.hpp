@@ -120,6 +120,19 @@ struct TxnStats {
   uint32_t locks_resolved = 0;
   uint32_t retries = 0;
   TxnOutcome outcome = TxnOutcome::ABORTED;
+  std::string primary_pool;
+  std::string primary_oid;
+  std::string primary_key;
+};
+
+struct ScanOptions {
+  std::string start_after;
+  uint32_t max_items = 1000;
+};
+
+struct ScanResult {
+  bool truncated = false;
+  std::string next_start_after;
 };
 
 struct GcStats {
@@ -289,6 +302,13 @@ class CEPH_RADOS_PERCOLATOR_API Txn {
            uint32_t max_items = 1000,
            const std::string& start_after = std::string(),
            bool* out_more = nullptr);
+
+  int scan_page(const std::string& pool,
+                const std::string& oid,
+                const std::string& prefix,
+                std::map<std::string, ceph::bufferlist>& out_items,
+                const ScanOptions& opts,
+                ScanResult* out_result = nullptr);
 
   int put(const std::string& pool,
           const std::string& oid,
@@ -528,6 +548,35 @@ class CEPH_RADOS_PERCOLATOR_API Client {
                     const std::string& oid,
                     uint64_t safe_point,
                     uint64_t* out_resolved = nullptr);
+
+  // Paged linearizable Snapshot Isolation prefix scan with cursor and truncation metadata.
+  int snapshot_scan_page(const std::string& pool,
+                         const std::string& oid,
+                         const std::string& prefix,
+                         std::map<std::string, ceph::bufferlist>& out_items,
+                         const ScanOptions& opts,
+                         ScanResult* out_result = nullptr,
+                         uint64_t* out_read_ts = nullptr);
+
+  // Enumerate all directory keys (including tombstones) matching `prefix` for MVCC GC.
+  int list_keys(const std::string& pool,
+                const std::string& oid,
+                const std::string& prefix,
+                const std::string& start_after,
+                uint32_t max_keys,
+                std::vector<std::string>& out_keys,
+                bool* out_truncated = nullptr,
+                std::string* out_next_start_after = nullptr);
+
+  // Authoritatively resolve whether a transaction identified by its primary key and
+  // `start_ts` committed or rolled back (used to resolve TxnOutcome::UNKNOWN even
+  // after newer transactions supersede the primary key).
+  int resolve_txn_status(const std::string& pool,
+                         const std::string& oid,
+                         const std::string& primary_key,
+                         uint64_t start_ts,
+                         TxnOutcome& out_outcome,
+                         uint64_t* out_commit_ts = nullptr);
 
   // Garbage-collect obsolete MVCC write/data versions at or below `safe_point`.
   // `safe_point` must be older than the start_ts of every transaction that is
