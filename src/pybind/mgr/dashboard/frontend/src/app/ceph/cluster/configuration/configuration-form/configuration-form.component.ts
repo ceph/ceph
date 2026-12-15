@@ -426,14 +426,14 @@ export class ConfigurationFormComponent extends CdForm implements OnInit {
             NotificationType.success,
             $localize`Updated config option ${request.name}`
           );
-          this.router.navigate(['/configuration']);
+          this.router.navigate(['/configuration'], { queryParamsHandling: 'preserve' });
         },
         error: () => {
           this.configForm.setErrors({ cdSubmitButton: true });
         }
       });
     } else {
-      this.router.navigate(['/configuration']);
+      this.router.navigate(['/configuration'], { queryParamsHandling: 'preserve' });
     }
   }
 }

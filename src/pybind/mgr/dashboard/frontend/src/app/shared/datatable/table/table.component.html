@@ -44,6 +44,7 @@
                 title="{{ tableActions.useDisableDesc(action) }}"
                 (click)="tableActions.useClickAction(action)"
                 [routerLink]="tableActions.useRouterLink(action)"
+                [queryParamsHandling]="preserveStateInRoute ? 'preserve' : undefined"
                 [preserveFragment]="action.preserveFragment ? '' : null"
                 [disabled]="tableActions.disableSelectionAction(action)"
                 [attr.aria-label]="action.name"
@@ -610,6 +611,7 @@
   <a
     [routerLink]="[row.cdLink]"
     [queryParams]="row.cdParams"
+    [queryParamsHandling]="preserveStateInRoute ? 'preserve' : undefined"
     >{{ value }}</a
   >
 </ng-template>
