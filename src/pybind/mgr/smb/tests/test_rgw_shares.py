@@ -408,6 +408,40 @@ def test_rgw_share_minimal_config(thandler):
     assert share_dict['rgw']['credential_ref'] == cred_key[1]
 
 
+@pytest.mark.parametrize('readonly', [False, True])
+def test_rgw_share_write_limitation_warning(thandler, readonly):
+    """Test read-write RGW shares warn about write limitations."""
+    cluster = _cluster(
+        cluster_id='rgwwarn',
+        auth_mode=smb.enums.AuthMode.USER,
+        user_group_settings=[
+            smb.resources.UserGroupSource(
+                source_type=smb.resources.UserGroupSourceType.EMPTY,
+            ),
+        ],
+    )
+    share = smb.resources.Share(
+        cluster_id='rgwwarn',
+        share_id='s1',
+        name='RGW Warn Share',
+        readonly=readonly,
+        rgw=smb.resources.RGWStorage(bucket='my-bucket'),
+    )
+    rg = thandler.apply([cluster, share])
+    assert rg.success, rg.to_simplified()
+    warnings = [
+        w
+        for result in rg.to_simplified()['results']
+        for w in result.get('warnings', [])
+        if 'RGW' in w and 'writing' in w
+    ]
+    if readonly:
+        assert not warnings
+    else:
+        assert len(warnings) == 1
+        assert 'Consider using read-only shares' in warnings[0]
+
+
 def test_multiple_rgw_shares_same_cluster(thandler):
     """Test creating multiple RGW shares in the same cluster."""
     cluster = _cluster(
