@@ -47,8 +47,12 @@ public:
   int validate_osd_new(
       const uuid_d& uuid,
       const std::string& dmcrypt_key,
+      const std::string& dmcrypt_management_key,
       std::stringstream& ss);
-  void do_osd_new(const uuid_d& uuid, const std::string& dmcrypt_key);
+  void do_osd_new(
+      const uuid_d& uuid,
+      const std::string& dmcrypt_key,
+      const std::string& dmcrypt_management_key);
 
   void check_sub(MonSession *s);
   void check_sub(Subscription *sub);
