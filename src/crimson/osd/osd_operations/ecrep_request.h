@@ -102,6 +102,9 @@ public:
     ConnectionPipeline::AwaitMap::BlockingEvent,
     ConnectionPipeline::GetPGMapping::BlockingEvent,
     PerShardPipeline::CreateOrWaitPG::BlockingEvent,
+    PGRepopPipeline::Process::BlockingEvent,
+    PGRepopPipeline::WaitCommit::BlockingEvent,
+    PGRepopPipeline::SendReply::BlockingEvent,
     PGMap::PGCreationBlockingEvent,
     OSD_OSDMapGate::OSDMapBlocker::BlockingEvent
   > tracking_events;
@@ -121,6 +124,10 @@ private:
     ShardServices &shard_services,
     Ref<PG> pg,
     ECBackend *ec_backend);
+  interruptible_future<> with_write(
+    ShardServices &shard_services,
+    Ref<PG> pg,
+    Ref<MOSDECSubOpWrite> m);
 };
 
 }
