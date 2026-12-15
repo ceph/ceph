@@ -1,0 +1,9 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          `radosgw-admin sync error list` and `sync error trim` accept
+          `--start-date` and `--end-date` (UTC `yyyy-mm-dd`, inclusive end day)
+          to filter the multisite sync error log by time, in addition to
+          `--marker` on trim.

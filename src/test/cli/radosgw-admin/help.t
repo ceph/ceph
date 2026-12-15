@@ -276,6 +276,7 @@
      --shard-id=<shard-id>             optional for:
                                          mdlog list
                                          data sync status
+                                         sync error list
                                          sync error trim
                                          gc list
                                          gc process
