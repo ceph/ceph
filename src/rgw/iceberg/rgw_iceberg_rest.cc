@@ -799,7 +799,7 @@ public:
 } // anonymous namespace
 
 bool is_iceberg_rest_request(const req_state* s, std::string_view uri) {
-  if (!s || !s->cct || !s->cct->_conf.get_val<bool>("rgw_iceberg_enabled")) {
+  if (!s || !s->cct) {
     return false;
   }
   const std::string root = "/" + normalized_iceberg_prefix(s->cct) + "/v1";

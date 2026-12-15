@@ -481,3 +481,29 @@ These configuration options are necessary to enable CORS-based access for tools 
 .. confval:: rgw_gcors_allow_headers
 .. confval:: rgw_gcors_allow_methods
 .. confval:: rgw_gcors_expose_headers
+
+S3 Tables and Iceberg Catalog
+=============================
+
+Configuration options for the S3 Tables Control Plane, Apache Iceberg REST
+Catalog, and Arrow Flight SQL server (enabled when ``s3tables`` is included in
+:confval:`rgw_enable_apis`). See :ref:`RGW-s3tables`.
+
+.. confval:: rgw_iceberg_prefix
+.. confval:: rgw_iceberg_tso_domain
+.. confval:: rgw_iceberg_embedded_tso
+.. confval:: rgw_iceberg_default_format_version
+.. confval:: rgw_iceberg_commit_retries
+.. confval:: rgw_iceberg_lock_ttl_ms
+.. confval:: rgw_iceberg_max_concurrent
+.. confval:: rgw_iceberg_page_size_max
+.. confval:: rgw_iceberg_gc_interval
+.. confval:: rgw_iceberg_history_retention
+.. confval:: rgw_iceberg_metadata_cache_size
+.. confval:: rgw_iceberg_credentials_duration
+.. confval:: rgw_iceberg_signing_names
+.. confval:: rgw_iceberg_max_request_size
+.. confval:: rgw_iceberg_txn_idle_timeout
+.. confval:: rgw_iceberg_flight_bind_addr
+.. confval:: rgw_iceberg_flight_tls_cert
+.. confval:: rgw_iceberg_flight_tls_key

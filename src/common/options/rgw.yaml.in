@@ -351,7 +351,7 @@ options:
   note: Enabling the ``s3`` API is a requirement for
     any ``radosgw`` instance that is meant to
     participate in a :ref:`multisite` configuration.
-  default: s3, s3control, s3website, swift, swift_auth, admin, sts, iam, notifications, s3vectors
+  default: s3, s3control, s3website, swift, swift_auth, admin, sts, iam, notifications, s3vectors, s3tables
   services:
   - rgw
   with_legacy: true
@@ -5496,13 +5496,6 @@ options:
     another rebuild. Prevents thrashing under sustained write load.
   default: 5
   min: 0
-  services:
-  - rgw
-- name: rgw_iceberg_enabled
-  type: bool
-  level: advanced
-  desc: Enable the S3 Tables Control Plane and Apache Iceberg REST Catalog APIs
-  default: false
   services:
   - rgw
 - name: rgw_iceberg_prefix

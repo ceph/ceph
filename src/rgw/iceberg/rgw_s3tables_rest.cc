@@ -142,7 +142,7 @@ std::vector<std::string> decode_iceberg_namespace_segment(std::string_view decod
 }
 
 bool is_s3tables_control_plane_request(const req_state* s, std::string_view uri) {
-  if (!s || !s->cct || !s->cct->_conf.get_val<bool>("rgw_iceberg_enabled")) {
+  if (!s || !s->cct) {
     return false;
   }
   const std::string service = rgw::auth::s3::extract_v4_service(s->info);

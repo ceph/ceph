@@ -1,10 +1,12 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
 // vim: ts=8 sw=2 sts=2 expandtab ft=cpp
 
+#include <algorithm>
 #include <gtest/gtest.h>
 
 #include "common/ceph_context.h"
 #include "common/dout.h"
+#include "common/split.h"
 #include "global/global_context.h"
 #include "rgw/iceberg/rgw_iceberg_auth.h"
 #include "rgw_iceberg_ffi.h"
@@ -424,7 +426,8 @@ TEST(IcebergFfi, CreateCommitConflictFilterAndSummary) {
 
 TEST(IcebergConfig, AllOptionsAccessibleWithExpectedTypes) {
   auto& conf = g_ceph_context->_conf;
-  EXPECT_FALSE(conf.get_val<bool>("rgw_iceberg_enabled"));
+  const auto apis = ceph::split(conf->rgw_enable_apis);
+  EXPECT_NE(std::find(apis.begin(), apis.end(), "s3tables"), apis.end());
   EXPECT_EQ(conf.get_val<std::string>("rgw_iceberg_prefix"), "iceberg");
   EXPECT_EQ(conf.get_val<std::string>("rgw_iceberg_tso_domain"), "default");
   EXPECT_FALSE(conf.get_val<bool>("rgw_iceberg_embedded_tso"));

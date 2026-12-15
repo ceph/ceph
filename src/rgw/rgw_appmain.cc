@@ -369,6 +369,7 @@ void rgw::AppMain::cond_init_apis()
     const bool pubsub_enabled =
         apis_set.contains("pubsub") || apis_set.contains("notifications");
     const bool s3vectors_enabled = apis_set.contains("s3vectors");
+    const bool s3tables_enabled = apis_set.contains("s3tables");
     // Swift API entrypoint could placed in the root instead of S3
     const bool swift_at_root = g_conf()->rgw_swift_url_prefix == "/";
     if (apis_set.contains("s3") || s3website_enabled) {
@@ -376,7 +377,8 @@ void rgw::AppMain::cond_init_apis()
         rest.register_default_mgr(set_logging(
             rest_filter(env.driver, RGW_REST_S3,
                         new RGWRESTMgr_S3(s3control_enabled, s3website_enabled, sts_enabled,
-                                          iam_enabled, pubsub_enabled, s3vectors_enabled))));
+                                          iam_enabled, pubsub_enabled, s3vectors_enabled,
+                                          s3tables_enabled))));
       } else {
         derr << "Cannot have the S3 or S3 Website enabled together with "
              << "Swift API placed in the root of hierarchy" << dendl;
@@ -735,7 +737,8 @@ void rgw::AppMain::init_s3vector()
 #ifdef WITH_RADOSGW_ICEBERG
 void rgw::AppMain::init_iceberg()
 {
-  if (!g_conf().get_val<bool>("rgw_iceberg_enabled")) {
+  const auto apis = ceph::split(g_conf()->rgw_enable_apis);
+  if (std::find(apis.begin(), apis.end(), "s3tables") == apis.end()) {
     return;
   }
   if (!env.driver || env.driver->get_name() != "rados") {

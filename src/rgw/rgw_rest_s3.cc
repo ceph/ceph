@@ -6252,7 +6252,8 @@ RGWRESTMgr_S3::RGWRESTMgr_S3(bool enable_s3control,
                              bool _enable_sts,
                              bool _enable_iam,
                              bool _enable_pubsub,
-                             bool _enable_s3vector)
+                             bool _enable_s3vector,
+                             bool _enable_s3tables)
   : enable_sts(_enable_sts),
     enable_iam(_enable_iam),
     enable_pubsub(_enable_pubsub)
@@ -6267,10 +6268,14 @@ RGWRESTMgr_S3::RGWRESTMgr_S3(bool enable_s3control,
     s3website = std::make_unique<RGWRESTMgr_S3Website>();
   }
 #ifdef WITH_RADOSGW_ICEBERG
-  s3tables = std::make_unique<RGWRESTMgr_S3Tables>();
-  s3tables->set_logging(true);
-  iceberg = std::make_unique<RGWRESTMgr_Iceberg>();
-  iceberg->set_logging(true);
+  if (_enable_s3tables) {
+    s3tables = std::make_unique<RGWRESTMgr_S3Tables>();
+    s3tables->set_logging(true);
+    iceberg = std::make_unique<RGWRESTMgr_Iceberg>();
+    iceberg->set_logging(true);
+  }
+#else
+  (void)_enable_s3tables;
 #endif
 }
 RGWRESTMgr_S3::~RGWRESTMgr_S3() = default;
