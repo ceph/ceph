@@ -858,8 +858,14 @@ option(WITH_OSD_INSTRUMENT_FUNCTIONS OFF)
 cmake_dependent_option(WITH_EBPF_TRACE "Build eBPF tracing tools" ON
   "LINUX;CMAKE_SYSTEM_PROCESSOR MATCHES x86_64|aarch64" OFF)
 if(WITH_EBPF_TRACE)
-  find_program(CLANG_EXECUTABLE clang 
-    REQUIRED)
+  if(NOT CLANG_EXECUTABLE AND CMAKE_C_COMPILER_ID STREQUAL "Clang")
+    set(CLANG_EXECUTABLE "${CMAKE_C_COMPILER}" CACHE FILEPATH
+      "Clang executable for BPF compilation")
+  else()
+    find_program(CLANG_EXECUTABLE
+      NAMES clang clang-21 clang-20 clang-19 clang-18 clang-17 clang-16 clang-15 clang-14
+      REQUIRED)
+  endif()
   find_package(LibElf REQUIRED)
   find_package(LibDw REQUIRED)
 endif()
