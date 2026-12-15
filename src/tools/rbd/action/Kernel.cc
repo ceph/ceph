@@ -237,7 +237,7 @@ static int parse_unmap_options(const std::string &options_string,
     if ((value_char = strchr(this_char, '=')) != NULL)
       *value_char++ = '\0';
 
-    if (!strcmp(this_char, "force")) {
+    if (!strcmp(this_char, "force") || !strcmp(this_char, "full-force")) {
       put_map_option("force", this_char, unmap_options);
     } else if (!strcmp(this_char, "udev") || !strcmp(this_char, "noudev")) {
       put_map_option("udev", this_char, unmap_options);
