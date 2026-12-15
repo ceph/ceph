@@ -437,6 +437,10 @@ Example with TSM enabled:
    * TSM is configured in the NFS_CORE_PARAM block of the ganesha.conf file.
    * When using daemon colocation, each colocated daemon requires a unique ``tsm_port``
      in the ``colocation_ports`` list. See :ref:`colocation-with-tsm` for a complete example.
+   * TSM does not support multi-active placement. ``ceph orch apply`` rejects the
+     spec when ``enable_tsm`` is true and ``placement.count`` is greater than 1,
+     or when ``count`` is omitted and more than one host is listed. Keep the
+     placement count at 1, or set ``enable_tsm: false``.
 
 .. _cephadm-nfs-colocation:
 
@@ -579,6 +583,9 @@ the desired count:
      to ensure sufficient port configurations for the worst-case scenario where all daemons
      end up on a single host due to failures.
    * If ``colocation_ports`` is not specified, cephadm will auto-increment ports as needed.
+
+.. note::
+   Multi-active placement is not supported with TSM currently.
 
 TLS/SSL Example
 ---------------

@@ -1623,6 +1623,21 @@ class NFSServiceSpec(ServiceSpec):
                 "Placement 'count_per_host' is not supported for nfs service."
             )
 
+        verify_boolean(self.enable_tsm, "enable_tsm")
+        if self.tsm_port is not None:
+            validate_port(self.tsm_port, "tsm_port")
+        # TSM has no multi-active support. count > 1 places that many daemons.
+        # A host list with no count places one daemon per host.
+        if self.enable_tsm and self.placement is not None and (
+            (self.placement.count is not None and self.placement.count > 1)
+            or (self.placement.count is None and len(self.placement.hosts) > 1)
+        ):
+            raise SpecValidationError(
+                "Multi-active is not supported along with tsm. "
+                "Suggestion: Keep the Placement count as 1 or remove the enable_tsm "
+                "flag or set it to enable_tsm: false"
+            )
+
         if self.virtual_ip and (self.ip_addrs or self.networks):
             raise SpecValidationError("Invalid NFS spec: Cannot set virtual_ip and "
                                       f"{'ip_addrs' if self.ip_addrs else 'networks'} fields")

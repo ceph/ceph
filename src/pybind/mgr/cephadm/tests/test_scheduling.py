@@ -876,32 +876,6 @@ class NodeAssignmentTest(NamedTuple):
              'nfs:host2(rank=2.0 *:2050,9588,31312)', 'nfs:host1(rank=3.0 *:2050,9588,31312)'],
             []
         ),
-        # NFS with TSM - no colocation, one daemon per host
-        NodeAssignmentTest(
-            'nfs',
-            PlacementSpec(count=2),
-            'host1 host2'.split(),
-            [],
-            {},
-            {0: {0: None}, 1: {0: None}},
-            ['nfs:host2(rank=0.0 *:2049,9587,31311,36369)', 'nfs:host1(rank=1.0 *:2049,9587,31311,36369)'],
-            ['nfs:host2(rank=0.0 *:2049,9587,31311,36369)', 'nfs:host1(rank=1.0 *:2049,9587,31311,36369)'],
-            []
-        ),
-        # NFS colocation with TSM - count > hosts, TSM ports should increment
-        NodeAssignmentTest(
-            'nfs',
-            PlacementSpec(count=4),
-            'host1 host2'.split(),
-            [],
-            {},
-            {0: {0: None}, 1: {0: None}, 2: {0: None}, 3: {0: None}},
-            ['nfs:host2(rank=0.0 *:2049,9587,31311,36369)', 'nfs:host1(rank=1.0 *:2049,9587,31311,36369)',
-             'nfs:host2(rank=2.0 *:2050,9588,31312,36370)', 'nfs:host1(rank=3.0 *:2050,9588,31312,36370)'],
-            ['nfs:host2(rank=0.0 *:2049,9587,31311,36369)', 'nfs:host1(rank=1.0 *:2049,9587,31311,36369)',
-             'nfs:host2(rank=2.0 *:2050,9588,31312,36370)', 'nfs:host1(rank=3.0 *:2050,9588,31312,36370)'],
-            []
-        ),
         # NFS colocation with existing daemons
         NodeAssignmentTest(
             'nfs',

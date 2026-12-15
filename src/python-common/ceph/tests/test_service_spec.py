@@ -1028,7 +1028,6 @@ def test_nfs_spec_colocation_with_tsm_and_rdma():
             {'data_port': 4049, 'monitoring_port': 9607, 'cluster_qos_port': 31313, 'tsm_port': 36371, 'rdma_port': 20051},
         ]
     )
-    spec.validate()
     assert spec.enable_tsm is True
     assert spec.enable_rdma is True
     assert spec.get_colocation_port_fields() == ['data_port', 'monitoring_port', 'cluster_qos_port', 'rdma_port', 'tsm_port']
@@ -1051,6 +1050,17 @@ def test_nfs_spec_from_json_tsm():
     assert out.get('spec', {}).get('enable_tsm') is True
     assert out.get('spec', {}).get('tsm_port') == 40000
 
+
+def test_nfs_spec_tsm_multi_active_count_rejected():
+    with pytest.raises(SpecValidationError, match='Multi-active is not supported along with tsm'):
+        NFSServiceSpec(
+            service_id='cephfs-nfs',
+            placement=PlacementSpec(count=2, hosts=['grim063', 'grim062']),
+            port=3333,
+            enable_haproxy_protocol=True,
+            enable_tsm=True,
+            tsm_port=36377,
+        ).validate()
 
 
 def test_repr():
