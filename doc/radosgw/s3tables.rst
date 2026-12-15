@@ -27,6 +27,9 @@ RGW exposes three interoperable interfaces over the same catalog state:
 3. **Arrow Flight SQL / ADBC Catalog Server** (optional gRPC metadata & DDL
    interface for ``INFORMATION_SCHEMA`` inspection, ``SHOW``/``DESCRIBE``, SQL
    DDL, and Flight SQL metadata RPCs).
+4. **Arrow Flight Streaming Tier** (high-throughput streaming write streams,
+   background Parquet/Iceberg compaction, MVCC read sessions, and a
+   commit-ordered change feed; see :ref:`RGW-s3tables-streaming`).
 
 Activation and Prerequisites
 ----------------------------

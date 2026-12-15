@@ -113,3 +113,4 @@ Other
    Full Object Deduplication <s3_objects_dedup>
    S3 Vectors <s3vectors>
    S3 Tables & Iceberg Catalog <s3tables>
+   S3 Tables Streaming Tier <s3tables-streaming>
