@@ -11,6 +11,7 @@ usr/bin/ceph-authtool
 usr/bin/ceph-conf
 usr/bin/ceph-dencoder
 usr/bin/ceph-diff-sorted
+usr/bin/ceph-percolator-tool
 usr/bin/ceph-rbdnamer
 usr/bin/ceph-syn
 usr/bin/cephfs-data-scan

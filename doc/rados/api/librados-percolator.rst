@@ -405,48 +405,131 @@ Explicit Mode Control & Sharing an External TSO Client
 MVCC Garbage Collection
 -----------------------
 
-Because ``cls_percolator`` retains historical MVCC versions in OMAP to serve
-concurrent snapshots, applications with high key churn should periodically
-collect them. A collection at ``safe_point`` has two phases, and the order is
+``cls_percolator`` keeps old MVCC versions in OMAP to serve snapshots, so
+applications with key churn must collect them periodically. Use
+``Client::gc_run()`` (or the ``ceph-percolator-tool gc`` command, below), which
+runs the whole procedure over complete pools:
+
+.. code-block:: cpp
+
+   GcRunOptions o;
+   o.pools = {"accounts", "orders"};  // EVERY pool a transaction may span
+   GcRunReport rep;
+   int r = cli.gc_run(o, &rep);
+   // r == 0: rep.objects_removed, rep.versions_removed, ...
+   // r == -ERANGE: the safe point is too recent for the OSDs; nothing collected
+   // other r < 0: pass 1 did not complete (nothing collected) or some objects
+   //   failed in pass 2; rep.notes says why
+
+Transaction age limit
+~~~~~~~~~~~~~~~~~~~~~
+
+GC is safe because no transaction may run for longer than
+``osd_percolator_max_txn_age`` (``L``, default 3600 s). The OSDs enforce it on
+their own clocks:
+
+* a ``prewrite`` whose ``start_ts`` is older than ``L`` is refused, and the
+  transaction is aborted (``-ESTALE``, ``TxnOutcome::ABORTED``; whatever was
+  already prewritten is rolled back). A prewrite the transaction already made
+  (its lock, commit or rollback record is there, e.g. ``commit()`` called
+  again after a lost reply) is not refused: it gets its earlier answer. If GC
+  may have collected the transaction's own records (``start_ts`` at or below
+  the object's GC safe point, or older than the 24-hour removal horizon) the
+  outcome cannot be told: ``-ESTALE`` with ``TxnOutcome::UNKNOWN``, which
+  ``Client::run()`` does not retry;
+* a ``get`` or ``scan`` whose snapshot is older than ``L`` is refused with
+  ``-ESTALE``. When the object does not exist (no class method runs then) the
+  client decides: it refuses snapshots older than 24 hours, or than its own
+  ``osd_percolator_max_txn_age`` if that is smaller, using the larger of the
+  timestamp's age on the wall clock and, for a timestamp it allocated itself,
+  the time since it did;
+* every form of GC (``gc``, ``gc_all``, ``gc_run``, ``scan_locks`` from
+  ``gc_run``) is refused for a safe point younger than ``L`` plus
+  ``osd_percolator_gc_safety_margin`` (``M``, default 300 s).
+
+``Client::run()`` retries ``-ESTALE`` with a new timestamp. ``L`` is at most
+86400 s. ``gc_run`` reads both options only to choose its safe point; if its
+values are smaller than the OSDs', the OSDs refuse that safe point
+(``-ERANGE``) and nothing is collected. ``M`` must cover the disagreement
+between any two clocks involved: those of the OSDs, of the clients and the lead
+of the TSO timeline over the wall clock (at most ``window_ms`` after a
+failover). Raise ``L`` only after pausing GC for at least the increase: objects
+GC has removed records from refuse older reads and writes by their
+``G:safe_point``, but other objects have only the age limit to protect them.
+
+What gc_run does
+~~~~~~~~~~~~~~~~
+
+1. Chooses the safe point: ``now - L - M - clock_slack_ms`` on the client's
+   clock (also capped below the current TSO timestamp), or
+   ``GcRunOptions::safe_point`` if given, which is checked the same way.
+2. Pass 1 lists every object of every pool and resolves each lock with
+   ``start_ts <= safe_point`` through the normal recovery path, without waiting
+   for live transactions. A lock that cannot be resolved now lowers the
+   *effective* safe point below its ``start_ts``.
+3. Only if pass 1 saw every object, pass 2 lists the pools again and collects
+   each object at the effective safe point (the ``gc_object`` class method,
+   in bounded pages), then removes objects that collection has emptied
+   (``remove_if_empty``). Objects without Percolator state are never changed,
+   and an emptied object that also holds other data (bytes, xattrs, an OMAP
+   header or other OMAP keys) is kept.
+
+Per run, an object with nothing to collect costs a lock scan and one read-only
+check per page of keys, and no write; an object with garbage additionally the
+write that collects each page that has some, and one read to see whether it
+is now empty (plus its removal, once the removal horizon allows it). Memory use is bounded by one listing
+page and one key page per object; any
+number of ``gc_run`` instances may run at once, also with transactions.
+``GcRunOptions::dry_run`` changes nothing and reports what pass 2 would do (all
+locks found count as unresolved). Pools must be listed completely: a
+transaction whose lock sits in a pool that is not listed can be left
+unrecoverable (``-ENOTRECOVERABLE``) by collecting its primary.
+
+An emptied object is removed only once the newest safe point at which GC
+removed anything from it is more than 25 hours old (a 24 hour horizon plus one
+hour for clock disagreement); until then a run reports it in
+``objects_kept_recent`` and a later run removes it. That keeps the answer to a
+read of a missing object right whatever the client's configuration: a
+snapshot younger than 24 hours that finds the object missing reads "not
+found" correctly, an older one is refused with ``-ESTALE``. After removal, a
+later transaction on the object starts like any new object (its first commit
+uses 2PC). ``osd_percolator_debug_removal_horizon`` shortens the horizon for
+tests only.
+
+Command-line tool
+~~~~~~~~~~~~~~~~~
+
+.. code-block:: bash
+
+   ceph-percolator-tool gc --pool accounts --pool orders [--domain D] \
+       [--dry-run] [--keep-empty] [--safe-point TS] [--format json]
+
+The tool (in ``ceph-common``) prints the ``GcRunReport`` and exits 0 on
+success, 1 if collection failed or was refused, and 2 on a usage error.
+
+Per-object primitives
+~~~~~~~~~~~~~~~~~~~~~
+
+``Client::resolve_locks(pool, oid, safe_point)``, ``Client::gc()`` and
+``Client::gc_all()`` remain for applications that track their objects
+themselves. They are subject to the same age limits (``-ERANGE`` for a safe
+point too recent) and stamp each object they remove records from. The order is
 part of the protocol:
 
-1. **Resolve locks.** Call ``Client::resolve_locks(pool, oid, safe_point)`` on
-   **every** object that transactions may have written. It commits or rolls
-   back, as each transaction's primary key decides, every lock with
+1. **Resolve locks.** Call ``resolve_locks()`` on **every** object that
+   transactions may have written. It commits or rolls back, as each
+   transaction's primary key decides, every lock with
    ``start_ts <= safe_point``.
-2. **Collect.** Only when phase 1 has succeeded everywhere, call
-   ``Client::gc()`` or ``Client::gc_all()`` with the same ``safe_point``.
+2. **Collect.** Only when phase 1 has succeeded everywhere, call ``gc()`` or
+   ``gc_all()`` with the same ``safe_point``.
 
 The commit record on a transaction's primary key is the only durable evidence
 that the transaction committed, and ``gc()`` removes commit records. A lock
 that a crashed coordinator left on another object can only be resolved while
-that record exists, which is what phase 1 does.
-
-``safe_point`` must be older than the ``start_ts`` of every transaction that
-is still running, read-only or read-write. ``resolve_locks()`` returns
+that record exists, which is what phase 1 does. ``resolve_locks()`` returns
 ``-ETIMEDOUT`` when it keeps finding locks of live transactions at or below
 the safe point: choose an older safe point, or wait, and do not collect.
-
-.. code-block:: cpp
-
-   uint64_t now_ts = 0;
-   cli.tso_client()->alloc_read_ts(now_ts);
-   // Keep about 10 minutes of history. The upper bits of a timestamp follow
-   // the wall clock only loosely (each ceph-tso failover can move them ahead by
-   // up to window_ms), so keep the horizon well above the longest transaction
-   // plus a few failovers.
-   const uint64_t retention = 600000ULL << 18;
-   const uint64_t safe_point = (now_ts > retention) ? (now_ts - retention) : 0;
-
-   // Phase 1: every transactional object, not only the ones collected below.
-   for (const auto& oid : all_transactional_oids) {
-     int r = cli.resolve_locks(pool, oid, safe_point);
-     if (r < 0) return r;  // -ETIMEDOUT: safe point too recent; do not collect
-   }
-
-   // Phase 2
-   GcStats gc_stats;
-   cli.gc_all(pool, oid, "balance", safe_point, &gc_stats);
+These primitives never remove objects.
 
 If the order is not kept, nothing is silently lost: each object remembers the
 highest safe point it has been collected at, and a lock whose transaction can
@@ -505,9 +588,11 @@ connected and usable:
      return r;
    }
 
-Garbage collection through the C ABI follows the same two phases as in C++:
-``rados_percolator_resolve_locks()`` on every transactional object, then
-``rados_percolator_gc()``.
+``rados_percolator_gc_run(cli, pools, num_pools, safe_point, dry_run, &report)``
+is the C form of ``Client::gc_run()`` (``safe_point = 0`` chooses it
+automatically; ``report`` may be ``NULL``). The per-object primitives follow
+the same two phases as in C++: ``rados_percolator_resolve_locks()`` on every
+transactional object, then ``rados_percolator_gc()``.
 
 Error Codes
 ===========
@@ -529,6 +614,16 @@ Error Codes
 * ``-ENOTRECOVERABLE`` — a lock belongs to a transaction whose outcome was
   garbage-collected before the lock was resolved (see *MVCC Garbage
   Collection*). The lock stays until an operator resolves it.
+* ``-ESTALE`` — the transaction's timestamp is older than
+  ``osd_percolator_max_txn_age``, a snapshot read is older than an object's
+  GC safe point, or a snapshot older than 24 hours read an object that does
+  not exist. The transaction is aborted (``Client::run()`` retries it),
+  unless ``commit()`` reports ``TxnOutcome::UNKNOWN``: then a prewrite was
+  refused at or below an object's GC safe point, where an earlier attempt may
+  have committed, and it is not retried.
+* ``-ERANGE`` — from GC: the safe point is younger than
+  ``osd_percolator_max_txn_age`` plus ``osd_percolator_gc_safety_margin``.
+  Nothing was collected.
 * ``-E2BIG`` — a read below a key's newest version had to pass more than
   65,536 rollback or lock records; read at a newer snapshot or collect the
   key's history.

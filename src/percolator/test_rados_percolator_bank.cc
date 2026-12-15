@@ -23,6 +23,12 @@
 //   - Logs every invoked/acknowledged/failed/unknown op (with start_ts, commit_ts,
 //     wall_ns, and commit mode) to JSONL alongside seed.txt for deterministic replay,
 //     and checks Herlihy-Wing External Consistency across all recorded operations.
+//   - With --gc-interval N, a GC thread runs Client::gc_run() over the pool every
+//     N seconds while the workload runs, and a churn thread keeps creating
+//     short-lived objects (written, then all their keys deleted, like a finished
+//     multipart upload) that GC has to remove. Needs a short
+//     osd_percolator_max_txn_age / osd_percolator_gc_safety_margin to reclaim
+//     anything within the run.
 
 #include <algorithm>
 #include <atomic>
@@ -63,6 +69,7 @@ struct Config {
   uint64_t seed = 0;
   uint64_t txn_ttl_ms = 2000;
   bool require_all_modes = true;
+  int gc_interval_sec = 0;  // 0: no GC during the run
 };
 
 uint64_t now_mono_ns() {
@@ -121,6 +128,7 @@ Config parse_args(int argc, char** argv) {
     else if (k == "--ttl-ms") c.txn_ttl_ms = std::strtoull(next().c_str(), nullptr, 10);
     else if (k == "--no-create-pool") c.create_pool = false;
     else if (k == "--no-require-all-modes") c.require_all_modes = false;
+    else if (k == "--gc-interval") c.gc_interval_sec = std::atoi(next().c_str());
   }
   if (c.seed == 0) {
     c.seed = now_mono_ns() ^ 0x9E3779B97F4A7C15ULL;
@@ -215,6 +223,12 @@ int main(int argc, char** argv) {
   std::atomic<uint64_t> write_aborted{0}, write_unknown{0};
   std::atomic<uint64_t> read_ok{0}, read_err{0};
   std::atomic<uint64_t> conservation_violations{0}, neg_balance_violations{0};
+  // Errors that must never happen, GC or not: a lock whose transaction's fate
+  // GC destroyed.
+  std::atomic<uint64_t> unrecoverable{0};
+  auto note_rc = [&](int rc) {
+    if (rc == -ENOTRECOVERABLE) unrecoverable.fetch_add(1, std::memory_order_relaxed);
+  };
 
   // Launch writer threads mixing 1PC (intra-account), 2-account Async/2PC, and 3-account Async/2PC
   std::vector<std::thread> writers;
@@ -302,6 +316,7 @@ int main(int argc, char** argv) {
         } else {
           txn->abort();
         }
+        note_rc(r);
         const uint64_t end_ns = now_mono_ns();
         const TxnStats& st = txn->stats();
 
@@ -366,6 +381,7 @@ int main(int argc, char** argv) {
         }
         const uint64_t end_ns = now_mono_ns();
         if (bad) {
+          note_rc(r);
           read_err.fetch_add(1, std::memory_order_relaxed);
           log_event(op_id, cid, "read", "failed", end_ns, rtxn->start_ts(), 0, "snapshot_read_ts", r);
           continue;
@@ -386,10 +402,61 @@ int main(int argc, char** argv) {
     });
   }
 
+  // GC during the workload, and objects for it to remove.
+  std::atomic<uint64_t> gc_runs{0}, gc_failures{0}, gc_versions_removed{0};
+  std::atomic<uint64_t> gc_objects_removed{0}, gc_locks_resolved{0}, gc_objects_kept_recent{0};
+  std::atomic<uint64_t> churn_created{0}, churn_emptied{0};
+  std::vector<std::thread> gc_threads;
+  if (cfg.gc_interval_sec > 0) {
+    gc_threads.emplace_back([&]() {
+      while (!stop.load(std::memory_order_acquire)) {
+        for (int i = 0; i < cfg.gc_interval_sec * 10 && !stop.load(); ++i) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        if (stop.load()) break;
+        GcRunOptions go;
+        go.pools = {cfg.pool};
+        GcRunReport rep;
+        int r = cli.gc_run(go, &rep);
+        gc_runs.fetch_add(1);
+        gc_versions_removed.fetch_add(rep.versions_removed);
+        gc_objects_removed.fetch_add(rep.objects_removed);
+        gc_objects_kept_recent.fetch_add(rep.objects_kept_recent);
+        gc_locks_resolved.fetch_add(rep.locks_resolved);
+        if (r < 0) {
+          gc_failures.fetch_add(1);
+          std::cerr << "gc_run failed: " << r;
+          for (const auto& n : rep.notes) std::cerr << "\n  " << n;
+          std::cerr << "\n";
+        }
+      }
+    });
+    gc_threads.emplace_back([&]() {
+      for (uint64_t n = 0; !stop.load(std::memory_order_acquire); ++n) {
+        const std::string oid = "bank.churn." + std::to_string(n);
+        int r = cli.run([&](Txn& txn) -> int {
+          int rc = txn.put_str(cfg.pool, oid, "part1", "x");
+          return rc < 0 ? rc : txn.put_str(cfg.pool, oid, "part2", "y");
+        }, 10);
+        note_rc(r);
+        if (r < 0) continue;
+        churn_created.fetch_add(1);
+        r = cli.run([&](Txn& txn) -> int {
+          int rc = txn.del(cfg.pool, oid, "part1");
+          return rc < 0 ? rc : txn.del(cfg.pool, oid, "part2");
+        }, 10);
+        note_rc(r);
+        if (r == 0) churn_emptied.fetch_add(1);
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      }
+    });
+  }
+
   std::this_thread::sleep_for(std::chrono::seconds(cfg.duration_sec));
   stop.store(true, std::memory_order_release);
   for (auto& t : writers) t.join();
   for (auto& t : readers) t.join();
+  for (auto& t : gc_threads) t.join();
 
   // Final quiescent full-bank verification
   int64_t final_sum = 0;
@@ -479,11 +546,25 @@ int main(int argc, char** argv) {
 
   const bool modes_ok = !cfg.require_all_modes ||
                         (ok_1pc.load() > 0 && ok_async.load() > 0 && ok_2pc.load() > 0);
+  // With GC on, it must have run cleanly and reclaimed both versions and
+  // emptied objects. Emptied objects are removed only once their last
+  // collection is older than the removal horizon (24 h plus 1 h unless
+  // osd_percolator_debug_removal_horizon shortens it for tests); with the
+  // compiled horizon they must have been found and kept instead.
+  std::string horizon_s;
+  const bool short_horizon = rados.conf_get("osd_percolator_debug_removal_horizon", horizon_s) == 0 &&
+                             horizon_s != "0";
+  const bool gc_ok = cfg.gc_interval_sec <= 0 ||
+                     (gc_runs.load() > 0 && gc_failures.load() == 0 &&
+                      gc_versions_removed.load() > 0 &&
+                      (short_horizon ? gc_objects_removed.load() > 0
+                                     : gc_objects_kept_recent.load() > 0));
   const bool pass = (conservation_violations.load() == 0 &&
                      neg_balance_violations.load() == 0 &&
                      ext_consistency_violations == 0 &&
+                     unrecoverable.load() == 0 &&
                      read_ok.load() > 0 &&
-                     modes_ok);
+                     modes_ok && gc_ok);
 
   std::cout << "{\"mode\":\"bank\",\"status\":\"" << (pass ? "PASS" : "FAIL") << "\""
             << ",\"pool\":\"" << cfg.pool << "\""
@@ -500,6 +581,16 @@ int main(int argc, char** argv) {
             << ",\"conservation_violations\":" << conservation_violations.load()
             << ",\"neg_balance_violations\":" << neg_balance_violations.load()
             << ",\"ext_consistency_violations\":" << ext_consistency_violations
+            << ",\"unrecoverable\":" << unrecoverable.load()
+            << ",\"gc_interval_sec\":" << cfg.gc_interval_sec
+            << ",\"gc_runs\":" << gc_runs.load()
+            << ",\"gc_failures\":" << gc_failures.load()
+            << ",\"gc_versions_removed\":" << gc_versions_removed.load()
+            << ",\"gc_objects_removed\":" << gc_objects_removed.load()
+            << ",\"gc_objects_kept_recent\":" << gc_objects_kept_recent.load()
+            << ",\"gc_locks_resolved\":" << gc_locks_resolved.load()
+            << ",\"churn_created\":" << churn_created.load()
+            << ",\"churn_emptied\":" << churn_emptied.load()
             << ",\"seed\":" << cfg.seed
             << "}\n";
 

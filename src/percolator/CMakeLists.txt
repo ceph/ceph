@@ -25,6 +25,15 @@ set_target_properties(rados-percolator PROPERTIES
 
 install(TARGETS rados-percolator DESTINATION ${CMAKE_INSTALL_LIBDIR})
 
+add_executable(ceph-percolator-tool
+  ceph_percolator_tool.cc)
+target_link_libraries(ceph-percolator-tool
+  rados-percolator
+  rados-tso
+  librados
+  Threads::Threads)
+install(TARGETS ceph-percolator-tool DESTINATION ${CMAKE_INSTALL_BINDIR})
+
 if(WITH_TESTS)
   add_executable(ceph_test_rados_percolator
     test_rados_percolator.cc)

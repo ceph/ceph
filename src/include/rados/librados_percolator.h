@@ -121,7 +121,9 @@ CEPH_RADOS_PERCOLATOR_API int rados_percolator_resolve_locks(
 /*
  * Collect the versions of `key` at or below safe_point. safe_point must be
  * older than every running transaction, and rados_percolator_resolve_locks()
- * must have been run first.
+ * must have been run first. The OSD refuses (-ERANGE) a safe point younger
+ * than osd_percolator_max_txn_age + osd_percolator_gc_safety_margin.
+ * Prefer rados_percolator_gc_run().
  */
 CEPH_RADOS_PERCOLATOR_API int rados_percolator_gc(
     rados_percolator_client_t client,
@@ -131,6 +133,43 @@ CEPH_RADOS_PERCOLATOR_API int rados_percolator_gc(
     uint64_t safe_point,
     uint32_t *out_removed_writes,
     uint32_t *out_removed_data);
+
+typedef struct rados_percolator_gc_run_report {
+  uint32_t struct_size;               /* populated by rados_percolator_gc_run() */
+  uint64_t requested_safe_point;
+  uint64_t effective_safe_point;      /* 0 if pass 2 did not run */
+  uint8_t dry_run;
+  uint8_t pass1_complete;
+  uint8_t pass2_ran;
+  uint64_t objects_examined;
+  uint64_t locks_found;
+  uint64_t locks_resolved;
+  uint64_t locks_unresolved;
+  uint64_t objects_collected;
+  uint64_t objects_not_percolator;
+  uint64_t objects_removed;
+  uint64_t objects_kept_foreign;
+  uint64_t keys_examined;
+  uint64_t keys_locked;
+  uint64_t versions_removed;
+  uint64_t data_removed;
+  uint64_t objects_failed;
+  uint64_t objects_kept_recent;       /* emptied, removed by a later run */
+} rados_percolator_gc_run_report_t;
+
+/*
+ * MVCC garbage collection of whole pools; see Client::gc_run() in
+ * librados_percolator.hpp. `pools` MUST list every pool transactions may
+ * span. safe_point 0 picks the newest one the OSDs accept. out_report may be
+ * NULL. Returns -ERANGE if the OSDs refuse the safe point as too recent.
+ */
+CEPH_RADOS_PERCOLATOR_API int rados_percolator_gc_run(
+    rados_percolator_client_t client,
+    const char *const *pools,
+    size_t num_pools,
+    uint64_t safe_point,
+    int dry_run,
+    rados_percolator_gc_run_report_t *out_report);
 
 CEPH_RADOS_PERCOLATOR_API int rados_percolator_sync_object_max_ts(
     rados_percolator_client_t client,

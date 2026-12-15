@@ -723,6 +723,62 @@ options:
   default: cephfs hello journal lock log numops otp rbd refcount rgw rgw_gc timeindex
     user version cas cmpomap queue 2pc_queue fifo sem_set percolator
   with_legacy: true
+- name: osd_percolator_max_txn_age
+  type: uint
+  level: advanced
+  desc: Maximum age, in seconds, of a Percolator transaction or snapshot timestamp
+  long_desc: cls_percolator refuses a prewrite whose start timestamp, and a read
+    whose read timestamp, is older than this by the OSD's clock (the client
+    then retries with a fresh timestamp). MVCC GC relies on it, so that no
+    transaction at or below a collected safe point can ever read or write
+    again. Raising it on a running cluster is only safe after MVCC GC has
+    been paused for at least the increase (see doc/dev/percolator.rst).
+    Clients also use it, capped at 24 hours, to refuse a read of an object
+    that does not exist at a snapshot this old; a client value larger than
+    the OSDs' is not unsafe there. The GC driver reads it to pick a safe
+    point, which the OSDs refuse if it is too recent for their own value.
+  default: 3600
+  min: 1
+  max: 86400
+  services:
+  - osd
+  - client
+  see_also:
+  - osd_percolator_gc_safety_margin
+- name: osd_percolator_gc_safety_margin
+  type: uint
+  level: advanced
+  desc: Extra age, in seconds, a Percolator GC safe point must have
+  long_desc: cls_percolator refuses MVCC GC at a safe point whose physical time
+    is not at least osd_percolator_max_txn_age plus this margin in the past
+    by the OSD's clock. The margin has to exceed the largest disagreement
+    between the clocks of any two OSDs, and of any client and OSD. The GC
+    driver reads it to pick a safe point, which the OSDs refuse if it is too
+    recent for their own value.
+  default: 300
+  services:
+  - osd
+  - client
+  see_also:
+  - osd_percolator_max_txn_age
+- name: osd_percolator_debug_removal_horizon
+  type: uint
+  level: dev
+  desc: Test override, in seconds, of the Percolator object removal horizon
+    (0 to use the compiled 24 hours)
+  long_desc: UNSAFE outside tests. MVCC GC removes an emptied object only once
+    the newest safe point at which it removed anything from it is older than
+    24 hours plus a 1 hour clock allowance, and clients answer "not found"
+    for a missing object only at snapshots younger than 24 hours. When set,
+    this value replaces the horizon on OSDs and clients and the allowance on
+    OSDs. It has to be the same everywhere; a client with a larger value than
+    the OSDs can read a removed object's former keys as never written.
+  default: 0
+  services:
+  - osd
+  - client
+  see_also:
+  - osd_percolator_max_txn_age
 - name: osd_agent_max_ops
   type: int
   level: advanced

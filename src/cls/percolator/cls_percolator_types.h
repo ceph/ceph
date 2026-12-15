@@ -87,7 +87,49 @@ enum Status : uint8_t {
   // this object, so whether it committed can no longer be told from here.
   // The caller must not treat this as "rolled back".
   STATUS_TXN_PRUNED = 17,
+  // The timestamp of a read (get / scan) or of a prewriting transaction is
+  // older than osd_percolator_max_txn_age by the OSD's clock. MVCC GC may
+  // already have collected what it would need to see, so it is refused; the
+  // transaction has to start over with a fresh timestamp. Nothing was changed.
+  // For a prewrite it is returned only when the transaction left no trace of
+  // its own (lock, commit or rollback record) on the op's keys and start_ts
+  // is above the object's GC safe point: a definite abort. (A prewrite with
+  // a trace gets its idempotent answer instead.)
+  STATUS_TXN_TOO_OLD = 18,
+  // Decided by this object's own GC safe point (G:safe_point): a read below
+  // it, or a prewrite (without a trace of its own) at or below it, or older
+  // than the removal horizon, or whose own-record walk gave up. For a
+  // prewrite GC may have collected the transaction's own records, so its
+  // outcome is unknown, not aborted. Nothing was changed.
+  STATUS_BELOW_GC_SAFE_POINT = 19,
+  // gc_object: the safe point is too recent to be collected at (see
+  // osd_percolator_gc_safety_margin). Nothing was changed.
+  STATUS_SAFE_POINT_TOO_RECENT = 20,
+  // gc_object / remove_if_empty: the object carries no Percolator state
+  // (no directory entry, lock or GC safe point). It is left alone.
+  STATUS_NOT_PERCOLATOR = 21,
+  // remove_if_empty: the object still holds Percolator records.
+  STATUS_NOT_EMPTY = 22,
+  // remove_if_empty: the object holds something besides Percolator records
+  // (data, an OMAP header, xattrs or other OMAP keys).
+  STATUS_FOREIGN_CONTENT = 23,
+  // remove_if_empty: the object is empty, but GC removed records from it too
+  // recently (see kRemovalHorizonMs); it is kept for now.
+  STATUS_EMPTY_TOO_RECENT = 24,
 };
+
+// Removal horizon (H). A client answers "not found" for an object that does
+// not exist only at a snapshot younger than H (and younger than its own
+// osd_percolator_max_txn_age); older snapshots get -ESTALE. remove_if_empty
+// removes an object only once its GC safe point (the newest safe point at
+// which GC removed anything from it) is older than H + A on the OSD's clock,
+// A = kRemovalClockAllowanceMs. Every snapshot that could still see something in the object is older
+// than that safe point, so the client refuses it, whatever either side's
+// configuration says, as long as client and OSD clocks disagree by less than
+// the allowance. osd_percolator_debug_removal_horizon (tests only) overrides
+// both on the OSD and H on the client.
+inline constexpr uint64_t kRemovalHorizonMs = 24ULL * 3600 * 1000;
+inline constexpr uint64_t kRemovalClockAllowanceMs = 3600ULL * 1000;
 
 // Self-contained, versioned, explicit little-endian wire codec using only public
 // ceph::bufferlist APIs (zero dependency on internal include/encoding.h or libceph-common).
@@ -1026,19 +1068,32 @@ struct ScanLocksOp {
   uint64_t max_start_ts = 0;
   std::string cursor;       // opaque, from ScanLocksReply::cursor
   uint32_t max_items = 256;
+  // v2: refuse (-ERANGE) unless max_start_ts is old enough to be a GC safe
+  // point by this OSD's clock, as gc / gc_object would. A GC run sets it so
+  // that every lock scan happens when no transaction at or below the safe
+  // point can prewrite any more (see doc/dev/percolator.rst).
+  bool check_safe_point = false;
 
   void encode(ceph::bufferlist& bl) const {
-    wire::encode_envelope(bl, 1, 1, [&](ceph::bufferlist& b) {
+    wire::encode_envelope(bl, 2, 1, [&](ceph::bufferlist& b) {
       wire::put_u64(b, max_start_ts);
       wire::put_str(b, cursor);
       wire::put_u32(b, max_items);
+      wire::put_bool(b, check_safe_point);
     });
   }
   bool decode(ceph::bufferlist::const_iterator& it) {
-    return wire::decode_envelope(it, 1, [&](uint8_t, ceph::bufferlist::const_iterator& b) {
-      return wire::get_u64(b, max_start_ts) &&
-             wire::get_str(b, cursor, kMaxLockCursorLen) &&
-             wire::get_u32(b, max_items);
+    return wire::decode_envelope(it, 2, [&](uint8_t v, ceph::bufferlist::const_iterator& b) {
+      if (!wire::get_u64(b, max_start_ts) ||
+          !wire::get_str(b, cursor, kMaxLockCursorLen) ||
+          !wire::get_u32(b, max_items)) {
+        return false;
+      }
+      if (v < 2) {
+        check_safe_point = false;
+        return true;
+      }
+      return wire::get_bool(b, check_safe_point);
     });
   }
 };
@@ -1078,6 +1133,174 @@ struct ScanLocksReply {
   }
 };
 
+// The object's GC record, OMAP key "G:safe_point" (format unchanged since
+// struct_v 1): the highest safe point at which GC removed a record of this
+// object. Only a GC call that removes something writes it. Reads below it and
+// prewrites at or below it are refused, lock resolution answers
+// STATUS_TXN_PRUNED at or below it, and it starts the removal horizon (see
+// kRemovalHorizonMs). Records written by GC code that stamped every object it
+// visited hold a higher value than this definition: merely conservative.
+inline const std::string kGcMarkOmapKey = "G:safe_point";
+struct GcSafePointRecord {
+  uint64_t safe_point = 0;
+
+  void encode(ceph::bufferlist& bl) const {
+    wire::encode_envelope(bl, 1, 1, [&](ceph::bufferlist& b) {
+      wire::put_u64(b, safe_point);
+    });
+  }
+  bool decode(ceph::bufferlist::const_iterator& it) {
+    return wire::decode_envelope(it, 1, [&](uint8_t, ceph::bufferlist::const_iterator& b) {
+      return wire::get_u64(b, safe_point);
+    });
+  }
+};
+
+// ---- RPC 13: gc_object ----
+// MVCC GC of a range of an object's keys at `safe_point`: applies the per-key
+// gc to every key of the directory after `start_after` up to and including
+// `last` (empty: to the end), at most `max_keys` of them. Stamps the object's
+// GC safe point if it removed anything (see stamp_gc_safe_point). An object
+// that carries no Percolator state is left alone (STATUS_NOT_PERCOLATOR).
+// gc_object_check is the same call as a read-only method, with dry_run
+// forced: it tells whether a gc_object call would remove anything, without
+// the replicated PG log entry every write-class call costs. Being a read, its
+// reply (GcObjectCheckReply) also carries the last key it examined and
+// whether more keys follow, so the caller needs no listing of its own; it
+// passes that key as `last` to gc_object, whose reply (a write op's, which
+// must fit osd_max_write_op_reply_len, 64 bytes by default) carries no key.
+// Once about kGcObjectMaxRemovals records are gone gc_object stops and sets
+// `again`: repeat it with the same range (the keys already collected cost no
+// further removals).
+// `dry_run` changes nothing and reports what would be removed (a key with
+// more than one batch of garbage is counted once, as a lower bound).
+inline constexpr uint32_t kGcObjectMaxKeys = 1024;
+inline constexpr uint32_t kGcObjectMaxRemovals = 1024;
+struct GcObjectOp {
+  uint64_t safe_point = 0;
+  std::string start_after;  // a key; empty: from the first one
+  std::string last;         // a key; empty: no upper bound
+  uint32_t max_keys = 256;
+  bool dry_run = false;
+
+  void encode(ceph::bufferlist& bl) const {
+    wire::encode_envelope(bl, 1, 1, [&](ceph::bufferlist& b) {
+      wire::put_u64(b, safe_point);
+      wire::put_str(b, start_after);
+      wire::put_str(b, last);
+      wire::put_u32(b, max_keys);
+      wire::put_bool(b, dry_run);
+    });
+  }
+  bool decode(ceph::bufferlist::const_iterator& it) {
+    return wire::decode_envelope(it, 1, [&](uint8_t, ceph::bufferlist::const_iterator& b) {
+      return wire::get_u64(b, safe_point) &&
+             wire::get_str(b, start_after) &&
+             wire::get_str(b, last) &&
+             wire::get_u32(b, max_keys) &&
+             wire::get_bool(b, dry_run);
+    });
+  }
+};
+
+// Fixed size (33 bytes): it is the reply of a write-class op.
+struct GcObjectReply {
+  // OK, SAFE_POINT_TOO_RECENT or NOT_PERCOLATOR (nothing done in the latter two)
+  uint8_t status = STATUS_OK;
+  uint32_t keys_examined = 0;
+  uint32_t removed_writes = 0;
+  uint32_t removed_data = 0;
+  // Keys skipped because they hold a lock with start_ts <= safe_point, and
+  // the smallest such start_ts.
+  uint32_t locked_keys = 0;
+  uint64_t min_locked_start_ts = 0;
+  bool again = false;   // the range is not done: call again with the same range
+  bool stamped = false; // G:safe_point was raised to safe_point by this call
+                        // (only a call that removed something stamps)
+
+  void encode(ceph::bufferlist& bl) const {
+    wire::encode_envelope(bl, 1, 1, [&](ceph::bufferlist& b) {
+      wire::put_u8(b, status);
+      wire::put_u32(b, keys_examined);
+      wire::put_u32(b, removed_writes);
+      wire::put_u32(b, removed_data);
+      wire::put_u32(b, locked_keys);
+      wire::put_u64(b, min_locked_start_ts);
+      wire::put_bool(b, again);
+      wire::put_bool(b, stamped);
+    });
+  }
+  bool decode(ceph::bufferlist::const_iterator& it) {
+    return wire::decode_envelope(it, 1, [&](uint8_t, ceph::bufferlist::const_iterator& b) {
+      return wire::get_u8(b, status) &&
+             wire::get_u32(b, keys_examined) &&
+             wire::get_u32(b, removed_writes) &&
+             wire::get_u32(b, removed_data) &&
+             wire::get_u32(b, locked_keys) &&
+             wire::get_u64(b, min_locked_start_ts) &&
+             wire::get_bool(b, again) &&
+             wire::get_bool(b, stamped);
+    });
+  }
+};
+
+// Reply of gc_object_check (a read: its size is not limited to the 64 bytes
+// of a write op's reply). The write op's reply stays GcObjectReply.
+struct GcObjectCheckReply {
+  GcObjectReply result;
+  std::string last_key; // the last key examined (empty: none)
+  bool more = false;    // keys follow after last_key (within `last`, if set)
+
+  void encode(ceph::bufferlist& bl) const {
+    wire::encode_envelope(bl, 1, 1, [&](ceph::bufferlist& b) {
+      result.encode(b);
+      wire::put_str(b, last_key);
+      wire::put_bool(b, more);
+    });
+  }
+  bool decode(ceph::bufferlist::const_iterator& it) {
+    return wire::decode_envelope(it, 1, [&](uint8_t, ceph::bufferlist::const_iterator& b) {
+      return result.decode(b) && wire::get_str(b, last_key) && wire::get_bool(b, more);
+    });
+  }
+};
+
+// ---- RPC 14: remove_if_empty ----
+// Removes the object if, and only if, it holds nothing but what GC leaves
+// behind: a GC safe point and no other OMAP key, no OMAP header, no data, no
+// xattrs. `dry_run` only reports whether it would.
+struct RemoveIfEmptyOp {
+  bool dry_run = false;
+
+  void encode(ceph::bufferlist& bl) const {
+    wire::encode_envelope(bl, 1, 1, [&](ceph::bufferlist& b) {
+      wire::put_bool(b, dry_run);
+    });
+  }
+  bool decode(ceph::bufferlist::const_iterator& it) {
+    return wire::decode_envelope(it, 1, [&](uint8_t, ceph::bufferlist::const_iterator& b) {
+      return wire::get_bool(b, dry_run);
+    });
+  }
+};
+
+struct RemoveIfEmptyReply {
+  // OK (removed, or removable in a dry run), NOT_PERCOLATOR, NOT_EMPTY,
+  // FOREIGN_CONTENT or EMPTY_TOO_RECENT
+  uint8_t status = STATUS_OK;
+
+  void encode(ceph::bufferlist& bl) const {
+    wire::encode_envelope(bl, 1, 1, [&](ceph::bufferlist& b) {
+      wire::put_u8(b, status);
+    });
+  }
+  bool decode(ceph::bufferlist::const_iterator& it) {
+    return wire::decode_envelope(it, 1, [&](uint8_t, ceph::bufferlist::const_iterator& b) {
+      return wire::get_u8(b, status);
+    });
+  }
+};
+
 struct ClassId {
   static constexpr auto name = "percolator";
 };
@@ -1095,6 +1318,9 @@ constexpr auto resolve_lock          = ClsMethod<RdWrTag, ClassId>("resolve_lock
 constexpr auto gc                    = ClsMethod<RdWrTag, ClassId>("gc");
 constexpr auto get_lock              = ClsMethod<RdTag,   ClassId>("get_lock");
 constexpr auto scan_locks            = ClsMethod<RdTag,   ClassId>("scan_locks");
+constexpr auto gc_object             = ClsMethod<RdWrTag, ClassId>("gc_object");
+constexpr auto gc_object_check       = ClsMethod<RdTag,   ClassId>("gc_object_check");
+constexpr auto remove_if_empty       = ClsMethod<RdWrTag, ClassId>("remove_if_empty");
 } // namespace method
 
 } // namespace cls::percolator

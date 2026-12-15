@@ -47,7 +47,8 @@ EC pools with ``allow_ec_overwrites=true`` and ``allow_ec_optimizations=true``):
    L:<8-hex-keylen>:<key>                  -> LockRecord (active transaction lock + optional short value <= 256 B)
    W:<8-hex-keylen>:<key>:<16-hex-~cts>    -> WriteRecord (PUT / DELETE / ROLLBACK / LOCK + start_ts + overlapped_rollback)
    D:<8-hex-keylen>:<key>:<16-hex-~sts>    -> raw value bytes (only when value.length() > 256 bytes)
-   G:safe_point                            -> highest safe point at which GC has removed records from this object
+   G:safe_point                            -> highest safe point at which GC removed a record of this object
+                                              (written only by a GC call that removes something)
 
 Key design properties:
 
@@ -222,6 +223,213 @@ Recovery Safety Mechanisms
   (``kLockTtlClockSkewMs``) after its TTL, and a jump of the timeline cannot
   expire a live transaction's lock early.
 
+Garbage Collection, Transaction Age Limit & Object Removal
+==========================================================
+
+GC at safe point ``S`` removes the versions a snapshot at ``S`` or later does
+not need, and the commit records lock resolution needs to decide transactions
+with ``start_ts <= S``. It is safe only if no transaction with
+``start_ts <= S`` or snapshot ``read_ts < S`` is still to act. Nothing used to
+enforce that; now the OSDs do, with two options (``src/common/options/osd.yaml.in``):
+
+* ``osd_percolator_max_txn_age`` (``L``, default 3600 s): the longest a
+  transaction may run. ``prewrite`` refuses ``start_ts`` older than ``L``
+  (``STATUS_TXN_TOO_OLD``; the client aborts the transaction, rolling back
+  what it prewrote, with ``-ESTALE``, which ``Client::run()`` retries);
+  ``get`` and ``scan`` refuse ``read_ts`` older than ``L``. See *Prewrite
+  refusals and retries* for what a refused prewrite means.
+* ``osd_percolator_gc_safety_margin`` (``M``, default 300 s): ``gc``,
+  ``gc_object`` and ``scan_locks`` with ``check_safe_point`` refuse a safe
+  point younger than ``L + M`` (``STATUS_SAFE_POINT_TOO_RECENT`` /
+  ``-ERANGE``).
+
+Ages compare the timestamp's physical part (``ts >> 18``, milliseconds) with
+the OSD's wall clock. **Clock assumption:** any two of the clocks involved (the
+OSDs', the clients' and the TSO timeline, which can lead the wall clock by up
+to ``window_ms`` after a failover) disagree by less than ``M``. Then a safe
+point some OSD accepts is older than ``L`` on every OSD, so every transaction
+that could still act at or below it is refused. Clients use ``L`` and ``M``
+only to pick a safe point (``gc_run``); a wrong client value there makes the
+OSDs refuse the safe point, nothing worse. Object removal does not depend on
+either option (see *Removal horizon*).
+
+**Prewrite refusals and retries.** A prewrite that already took effect may be
+sent again (``commit()`` retried after a lost reply, a 1PC commit whose reply
+was lost). Such a retry writes nothing, so it is not refused: when the age
+rules would refuse a prewrite, the class first looks on every key of the op
+for a trace of the transaction itself (its lock, or its commit or rollback
+record). With one, the answer comes from the trace over all keys, never from
+the first key that shows a newer version or lock (below a safe point GC may
+have collected the records of some keys and kept others): an own commit
+record on any key gives ``ONE_PC_COMMITTED`` / ``ALREADY_COMMITTED`` with its
+``commit_ts``; else an own rollback record ``ROLLBACK_EXISTS``; else own locks
+on every key ``OK`` with their ``min_commit_ts``, on only some ``-EINVAL``. A
+commit and a rollback record, or two commit timestamps, of one transaction on
+one object cannot both be real (one op prewrites, and one commits, all keys of
+an object) and give ``-EIO``. Nothing is written; a fence before the write
+phase refuses anything else. Without a trace:
+
+* ``STATUS_BELOW_GC_SAFE_POINT`` (checked first): ``start_ts <= G``; or
+  ``start_ts`` is older than ``L`` and older than the removal horizon ``H``
+  (the object may have been removed with the transaction's records and
+  recreated since without ``G``; removal needs ``G`` to be ``H + A`` old, so
+  a younger ``start_ts`` cannot have lost records that way); or the walk of a
+  key's write records gave up (``-E2BIG``). GC may have collected the transaction's own records, so its
+  outcome is unknown: the client reports ``TxnOutcome::UNKNOWN`` with
+  ``-ESTALE``, whatever the rollback of its other objects answers.
+* ``STATUS_TXN_TOO_OLD``: older than ``L``, younger than ``H``. ``start_ts``
+  is above ``G``, so nothing of the transaction was collected here, and it
+  left nothing: it never prewrote the object and now never will. A definite abort
+  (``TxnOutcome::ABORTED``, ``-ESTALE``).
+
+Reads are unaffected; ``commit``, ``rollback`` and lock resolution are not
+subject to the age limit.
+
+**Per-object stamp.** A GC call that removes records of an object (``gc``,
+``gc_object``) raises the object's ``G:safe_point`` in the same op; a call that
+removes nothing writes nothing. ``prewrite`` refuses ``start_ts <= G`` and
+``get``/``scan`` refuse ``read_ts < G`` (``STATUS_BELOW_GC_SAFE_POINT``,
+``-ESTALE``), and lock resolution answers ``STATUS_TXN_PRUNED`` at or below it.
+Only an object that lost records needs this: a read below the safe point is
+wrong only if a version it should see was removed, a prewrite at or below it
+only if its own rollback record or a version its conflict check needs was
+removed, and "no lock and no record" misleads only where a commit or
+rollback record was removed. On objects that lost records, the stamp also
+covers ``L`` raised at runtime: a transaction the new ``L`` would admit, but
+that is older than a safe point GC has used there, is still refused. On
+objects GC did not touch, only the age limit protects such a transaction,
+which is why raising ``L`` by ``d`` requires pausing GC for ``d`` (see the API
+docs); without the pause the failure is an orphaned lock that reports
+``-ENOTRECOVERABLE``, not a wrong result. The stamp costs one extra OMAP get per
+``prewrite``, ``get`` and ``scan``.
+
+**Whole-object methods.** ``gc_object`` collects a range of an object's keys
+(at most 1,024 keys and about 1,024 removed records per call; the client takes
+the range from an OMAP key listing so that the reply, a write op's, stays 33
+bytes regardless of key length). ``gc_object_check`` is the same call
+registered read-only, as a dry run, whose reply (``GcObjectCheckReply``, not
+size-limited) also carries the last key it examined and whether more follow.
+``gc_run`` pages through an object with it and sends the write, for the range
+the check covered, only if the check found something to remove, because even
+a write-class op that changes nothing costs a replicated PG log entry
+(``update_log_only``). The check may be
+answered just before another GC run removes the same records, or just before
+new garbage appears; neither matters: the write then removes nothing (and
+stamps nothing), or the new garbage waits for the next run. ``remove_if_empty`` removes an object only if
+it carries ``G:safe_point``, has no keys other than ``G:``, no OMAP header, no
+data and no xattrs, and only once the removal horizon has passed (below);
+otherwise it answers ``STATUS_NOT_EMPTY`` (Percolator records left),
+``STATUS_FOREIGN_CONTENT`` or ``STATUS_EMPTY_TOO_RECENT``. Neither method stamps nor
+removes an object without Percolator state (``STATUS_NOT_PERCOLATOR``: no valid
+``G:``, and neither the first ``K:`` nor the first ``L:`` entry decodes as one
+of ours). Removing an object marks its Concurrency Manager entry unsynced
+(``max_ts`` is kept): a recreated object must not take the 1PC/Async Commit
+path on the strength of a sync done for the removed one. A recreation through
+``prewrite`` was already covered by the M4 fresh-object guard; a recreation by
+a plain RADOS write or by a rollback record is not.
+
+**Removal horizon.** A read of a missing object never reaches the class (the
+OSD answers ``-ENOENT`` first), so no OSD can refuse a stale snapshot there,
+and the client must decide alone whether "not found" is the right answer. It
+must not depend on the client's copy of ``osd_percolator_max_txn_age``: that
+copy can be larger than the OSDs' (an option named ``osd_*`` set for the OSDs
+only, or raised later), and a snapshot that saw a value would then silently
+read "not found". Removal therefore follows a compiled rule instead:
+
+* ``H = 24 h`` (``kRemovalHorizonMs``) is the oldest snapshot for which a
+  client answers "not found" for a missing object. The client refuses
+  (``-ESTALE``) a ``NOT_FOUND`` from ``get``/``scan`` at a snapshot older than
+  ``min(H, its osd_percolator_max_txn_age)``, measured once the reply is in, as
+  the larger of the wall-clock age of ``ts >> 18`` and, for a timestamp it
+  allocated, the steady-clock time since the allocation. A wrong client value
+  can only make it stricter than ``H``. ``osd_percolator_max_txn_age`` has a
+  maximum of 86400 s, so the OSDs' age limit never exceeds ``H`` either.
+* ``G:safe_point`` is the highest safe point at which GC removed at least one
+  record of the object: ``gc_key`` removes, on the ``gc`` and ``gc_object``
+  paths, and only those calls write the record. (Records written by earlier
+  code, which stamped every object it visited, are higher than that: merely
+  conservative.)
+* ``remove_if_empty`` removes an object only once its ``G:safe_point`` is at
+  least ``H + A`` old on the OSD's clock, ``A = 1 h``
+  (``kRemovalClockAllowanceMs``) being the allowance for client-vs-OSD clock
+  disagreement; until then it answers ``STATUS_EMPTY_TOO_RECENT``, counted in
+  ``GcRunReport::objects_kept_recent``. ``gc_run`` reads ``G:safe_point``
+  with its emptiness check and does not send ``remove_if_empty`` while the
+  answer can only be "too recent" by its own clock (the OSD decides for itself
+  whenever it is asked). An object without the record is never removed.
+
+Why that suffices: the visible content of a key ends with a ``DELETE``, and only
+GC removes puts and tombstones. An empty object therefore had every key's last
+tombstone (commit ``d``) removed by a GC run at a safe point ``>= d``, which
+raised ``G:safe_point`` to at least ``d``. A snapshot that could still see
+content in the object has ``read_ts < d <= G:safe_point``; at removal it is
+older than ``H + A`` by the OSD's clock, hence older than ``H`` by any client
+clock that is less than ``A`` off, and the client refuses it. New content can
+only disappear through another collection, which raises ``G:safe_point``
+again, so nothing resets it.
+
+``osd_percolator_debug_removal_horizon`` (level dev, unsafe outside tests)
+replaces ``H`` and ``A`` on the OSDs and ``H`` in clients, so tests need not wait
+a day; it must be the same everywhere.
+
+Other places that read absence as evidence:
+
+* ``resolve_locks`` returns 0 on ``-ENOENT``: an object with no record has no
+  locks to resolve, and an object GC removed held no locks (``remove_if_empty``
+  requires that).
+* ``sync_object_max_ts`` uses ``assert_exists``; on a removed object it fails
+  with ``-ENOENT`` and changes nothing, and a later recreation starts unsynced.
+* ``check_txn_status`` with ``rollback_if_not_exist`` on a removed primary
+  writes a rollback record on a fresh object. That is sound for a lock with
+  ``start_ts`` above every safe point the object was collected at, the only
+  ones that can still exist: pass 1 resolved every lock at or below the safe
+  point before the primary was collected, and a younger transaction's primary
+  that is absent never committed (its commit record would have kept the
+  object). It recreates the object without ``G:``, so a later
+  ``check_txn_status`` for an older ``start_ts`` on it would no longer see
+  ``STATUS_TXN_PRUNED``; such a transaction is older than ``L + M`` and refused
+  at prewrite, and its locks were resolved in pass 1.
+
+**gc_run.** ``Client::gc_run`` chooses ``S = now - L - M - slack`` (and below
+the current TSO timestamp), checks that ``scan_locks`` accepts it, and in pass 1
+lists every object of every given pool and resolves each lock at or below
+``S`` without waiting. Locks it cannot resolve (live transactions, locator
+objects, errors) lower the effective safe point below their ``start_ts``. Only
+when pass 1 has examined every object does pass 2 run ``gc_object`` and then
+``remove_if_empty`` on each object. A transaction that starts after pass 1
+began is younger than ``S`` (``scan_locks`` would refuse ``S`` otherwise), so
+its locks are above the safe point and survive pass 2. Concurrent runs are
+safe: every step is a conditional OSD op.
+
+Values that point at external resources
+---------------------------------------
+
+An application whose values name other objects (an RGW manifest naming tail
+objects, say) needs to know when nobody can read a superseded value any more,
+so that it can delete what the value pointed at. A version superseded at
+commit timestamp ``c`` (the commit of the next version of the key, or of its
+``DELETE``) can no longer be returned to any new read once ``c`` is older than
+``osd_percolator_max_txn_age`` plus ``osd_percolator_gc_safety_margin`` (the
+values in force) by the clock of any one OSD:
+
+* only a snapshot with ``read_ts < c`` can return it, and that snapshot is then
+  older than the age limit on every OSD (their clocks disagree by less than the
+  margin); ``get`` and ``scan`` refuse it there before reading anything
+  (``read_refusal`` in ``cls_percolator_get``/``cls_percolator_scan``), and an
+  object GC has collected also refuses it by its ``G:safe_point``;
+* if the object is missing, the client answers instead, and it refuses every
+  snapshot older than ``min(H, its own age limit)``; the object can only be
+  missing because GC removed it, ``H + A`` after its last collection (above).
+
+This covers new reads only. A reader that already received the old value and
+is still using what it points at has to be accounted for by the application,
+as RGW's deferred deletion of tail objects does today.
+
+Limitations: only the default namespace is listed; ``scan_locks`` on an object
+whose OMAP holds a foreign ``L:`` key fails with ``-EIO`` and stops pass 1 for
+that pool; locks on objects with a locator key are not resolved (they lower
+the effective safe point instead).
+
 Wire Protocol & Stock 64-Byte Returnvec Compatibility
 =====================================================
 
@@ -251,7 +459,9 @@ OSD configuration override:
   * ``SyncMaxTsReply``: 24 bytes
   * ``CheckSecondaryLocksReply``: 23 bytes
   * ``CommitReply`` (``STATUS_OK``): 19 bytes
+  * ``GcObjectReply``: 33 bytes
   * ``RollbackReply`` / ``ResolveLockReply`` / ``GcReply``: 15 bytes
+  * ``RemoveIfEmptyReply``: 7 bytes
 * ``scan`` is resumable instead of all-or-nothing. One call returns at most
   4,096 keys and 16 MiB and examines at most 4,096 OMAP entries in each of its
   two passes (the check of the range for blocking locks, then the items);
@@ -310,7 +520,9 @@ Live Integration & Teuthology Suites
 ------------------------------------
 
 * ``ceph_test_rados_percolator`` (``src/percolator/test_rados_percolator.cc``):
-  17-test live protocol, crash recovery, overlapped rollback, deep-history GC,
+  29-test live protocol (T18-T29: transaction age limit, GC stamp,
+  ``gc_run`` over two pools, object removal and recreation, the removal
+  horizon, no writes to idle objects, retries of too-old prewrites), crash recovery, overlapped rollback, deep-history GC,
   C ABI, wire-hardening, and adversarial regression suite, including paged
   scans, lock resolution before GC, lock TTLs under a stalled or jumping
   timeline, the size of status replies, reads above 65,536 rollback records,

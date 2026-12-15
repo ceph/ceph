@@ -51,6 +51,16 @@ ensure_tso_leader() {
 
 ensure_tso_leader
 
+# The GC cases (T8, T13, T16, T18-T27) need a transaction age limit and GC
+# safety margin of a few seconds (defaults: 3600 s / 300 s); the test refuses
+# to run otherwise. The suite yamls set them in ceph.conf as well. At the
+# global scope: the test client reads them too.
+ceph config set global osd_percolator_max_txn_age "${PERCOLATOR_MAX_TXN_AGE:-10}"
+ceph config set global osd_percolator_gc_safety_margin "${PERCOLATOR_GC_MARGIN:-3}"
+# Test-only override of the 24 h object removal horizon (T22-T27 expect
+# emptied objects to be removed).
+ceph config set global osd_percolator_debug_removal_horizon "${PERCOLATOR_REMOVAL_HORIZON:-5}"
+
 # 1. Replicated pool
 ceph osd pool create "${POOL_REP}" 32 32 replicated || true
 ceph osd pool application enable "${POOL_REP}" rados --yes-i-really-mean-it || true

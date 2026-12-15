@@ -32,6 +32,7 @@
 #include <list>
 #include <map>
 #include <mutex>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -40,6 +41,11 @@
 
 #include "objclass/objclass.h"
 #include "osd/osd_types.h"
+#ifdef WITH_CRIMSON
+#include "crimson/common/config_proxy.h"
+#else
+#include "common/config_proxy.h"
+#endif
 #include "cls/percolator/cls_percolator_types.h"
 
 CLS_VER(1, 0)
@@ -55,7 +61,7 @@ constexpr size_t kGcBatchLimit = 1024;
 constexpr size_t kCmNumStripes = 64;
 constexpr size_t kCmMaxPerStripe = 1024; // 65,536 total bounded LRU entries per OSD
 // Per-object high-water mark of the safe points MVCC GC has collected at.
-const std::string kGcSafePointKey = "G:safe_point";
+const std::string& kGcSafePointKey = kGcMarkOmapKey;
 
 // Per-OSD sharded bounded-LRU Concurrency Manager tracking (pg_seed, synced_interval, max_ts)
 // per (pool, oid).
@@ -172,6 +178,22 @@ void cm_invalidate(cls_method_context_t hctx) {
   if (e) {
     e->synced_interval = 0;
     e->max_ts = st.evicted_max_ts;
+  }
+}
+
+// The object is being removed (remove_if_empty). Whatever recreates it next --
+// a prewrite, but also a rollback record written by lock resolution or a plain
+// RADOS write -- must find it unsynced, like a brand-new object: reads of the
+// absent object never reach this class (the client turns -ENOENT into "not
+// found"), so the entry's max_ts no longer covers every read served on it.
+// max_ts itself is kept; it is still a valid lower bound.
+void cm_unsync_removed(cls_method_context_t hctx) {
+  const std::string key = obj_cm_key(hctx);
+  CmStripe& st = stripe_for(key);
+  std::lock_guard<std::mutex> lk(st.mu);
+  CmEntry* e = st.find_touch(key);
+  if (e) {
+    e->synced_interval = 0;
   }
 }
 
@@ -584,18 +606,197 @@ int read_gc_safe_point(cls_method_context_t hctx, uint64_t& out_safe_point) {
   if (r == -ENOENT || r == -ENODATA) return 0;
   if (r < 0) return r;
   auto it = bl.cbegin();
-  const bool ok = wire::decode_envelope(it, 1, [&](uint8_t, bufferlist::const_iterator& b) {
-    return wire::get_u64(b, out_safe_point);
-  });
-  return ok ? 0 : -EIO;
+  GcSafePointRecord rec;
+  if (!rec.decode(it)) return -EIO;
+  out_safe_point = rec.safe_point;
+  return 0;
 }
 
 int write_gc_safe_point(cls_method_context_t hctx, uint64_t safe_point) {
   bufferlist bl;
-  wire::encode_envelope(bl, 1, 1, [&](bufferlist& b) {
-    wire::put_u64(b, safe_point);
-  });
+  GcSafePointRecord{safe_point}.encode(bl);
   return cls_cxx_map_set_val(hctx, kGcSafePointKey, &bl);
+}
+
+// ---- Transaction age limit ----
+//
+// After MVCC GC has collected at safe point sp, no transaction with a
+// timestamp <= sp may read or prewrite again, on any object: it could miss a
+// collected version or re-lock a key whose rollback record is gone. Objects
+// without state (new ones, or ones GC removed) cannot remember sp, so the
+// rule is enforced by time instead:
+//  - a read or prewrite is refused once its timestamp is older than
+//    L = osd_percolator_max_txn_age by this OSD's clock;
+//  - gc is refused at a safe point younger than L + M (M =
+//    osd_percolator_gc_safety_margin) by this OSD's clock.
+// So once some OSD has accepted sp, every timestamp <= sp is older than L on
+// every OSD whose clock is less than M behind it. Only the numeric physical
+// part of the timestamps is compared with OSD clocks on both sides, so it
+// does not matter how far the TSO timeline leads the wall clock.
+struct AgeLimits {
+  uint64_t max_age_ms = 0;
+  uint64_t margin_ms = 0;
+};
+
+AgeLimits age_limits(cls_method_context_t hctx) {
+  const auto& conf = cls_get_config(hctx);
+  AgeLimits l;
+  l.max_age_ms = conf.get_val<uint64_t>("osd_percolator_max_txn_age") * 1000ULL;
+  l.margin_ms = conf.get_val<uint64_t>("osd_percolator_gc_safety_margin") * 1000ULL;
+  return l;
+}
+
+uint64_t ts_age_ms(uint64_t ts) {
+  const uint64_t now = now_epoch_ms();
+  const uint64_t phys = ts >> 18;
+  return (now > phys) ? (now - phys) : 0;
+}
+
+bool ts_too_old(cls_method_context_t hctx, uint64_t ts) {
+  return ts_age_ms(ts) > age_limits(hctx).max_age_ms;
+}
+
+bool safe_point_too_recent(cls_method_context_t hctx, uint64_t safe_point) {
+  const AgeLimits l = age_limits(hctx);
+  return ts_age_ms(safe_point) < l.max_age_ms + l.margin_ms;
+}
+
+// Why a read at `read_ts` is refused (0: it is not). The object's own GC safe
+// point is the exact second line behind the age limit: it still protects the
+// object if the age limit was raised after a GC or an OSD clock is wrong.
+// A read exactly at the safe point is fine: GC keeps the newest version at or
+// below it.
+int read_refusal(cls_method_context_t hctx, uint64_t read_ts, uint8_t& out_status) {
+  out_status = 0;
+  if (ts_too_old(hctx, read_ts)) {
+    out_status = STATUS_TXN_TOO_OLD;
+    return 0;
+  }
+  uint64_t gc_safe_point = 0;
+  int r = read_gc_safe_point(hctx, gc_safe_point);
+  if (r < 0) return r;
+  if (read_ts < gc_safe_point) {
+    out_status = STATUS_BELOW_GC_SAFE_POINT;
+  }
+  return 0;
+}
+
+void removal_horizon(cls_method_context_t hctx, uint64_t& horizon_ms, uint64_t& allowance_ms);
+
+// Why a prewrite of transaction `start_ts` would be refused (0: it is not).
+// The caller refuses only if the transaction has left no trace of its own on
+// the keys of the op (see prewrite_own_trace); with a trace the prewrite is a
+// retry and gets its earlier answer. Without a trace:
+//  - STATUS_BELOW_GC_SAFE_POINT: start_ts is at or below this object's GC
+//    safe point (a transaction at the safe point itself too: its rollback
+//    record there may have been collected); or it is older than the age
+//    limit and also older than the removal horizon H: GC removes an object
+//    only once its safe point is H + A old, so the object may have been
+//    removed (and recreated since, without a safe point) together with a
+//    commit or rollback record of the transaction. GC may have collected the
+//    transaction's own records, so whether it committed cannot be told here:
+//    the outcome is unknown.
+//  - STATUS_TXN_TOO_OLD: older than the age limit, younger than H and above
+//    the safe point. Nothing of the transaction can have been collected here,
+//    and it left no trace, so it never prewrote this object and now never
+//    will: a definite abort.
+// The safe point takes precedence over the age limit. (H >= L in production:
+// L is at most 86400 s; only osd_percolator_debug_removal_horizon can make H
+// smaller, and then every too-old transaction is BELOW_GC_SAFE_POINT.)
+int prewrite_refusal(cls_method_context_t hctx, uint64_t start_ts, uint8_t& out_status) {
+  out_status = 0;
+  uint64_t gc_safe_point = 0;
+  int r = read_gc_safe_point(hctx, gc_safe_point);
+  if (r < 0) return r;
+  if (start_ts <= gc_safe_point) {
+    out_status = STATUS_BELOW_GC_SAFE_POINT;
+    return 0;
+  }
+  if (!ts_too_old(hctx, start_ts)) {
+    return 0;
+  }
+  uint64_t horizon_ms = 0, allowance_ms = 0;
+  removal_horizon(hctx, horizon_ms, allowance_ms);
+  out_status = (ts_age_ms(start_ts) >= horizon_ms) ? STATUS_BELOW_GC_SAFE_POINT
+                                                   : STATUS_TXN_TOO_OLD;
+  return 0;
+}
+
+// Whether the object carries Percolator state: a GC safe point, a key
+// directory entry or a lock that decode as ours. GC must neither stamp nor
+// remove an object of some other application that happens to live in the
+// same pool.
+int is_percolator_object(cls_method_context_t hctx, bool& out) {
+  out = false;
+  uint64_t sp = 0;
+  int r = read_gc_safe_point(hctx, sp);
+  if (r == 0 && sp > 0) {
+    out = true;
+    return 0;
+  }
+  if (r < 0 && r != -EIO) return r;
+  {
+    std::map<std::string, bufferlist> vals;
+    bool more = false;
+    r = cls_cxx_map_get_vals(hctx, "", "K:", 1, &vals, &more);
+    if (r < 0 && r != -ENOENT && r != -ENODATA) return r;
+    if (r >= 0 && !vals.empty()) {
+      const bufferlist& bl = vals.begin()->second;
+      // Directory entries hold a DirMarker or, written before it existed, "1".
+      if (decode_dir_marker(bl).known || (bl.length() == 1 && bl[0] == '1')) {
+        out = true;
+        return 0;
+      }
+    }
+  }
+  {
+    std::map<std::string, bufferlist> vals;
+    bool more = false;
+    r = cls_cxx_map_get_vals(hctx, "", "L:", 1, &vals, &more);
+    if (r < 0 && r != -ENOENT && r != -ENODATA) return r;
+    if (r >= 0 && !vals.empty()) {
+      LockRecord lk;
+      if (wire::decode_full(vals.begin()->second, lk)) {
+        out = true;
+      }
+    }
+  }
+  return 0;
+}
+
+// Records that GC removed records of this object at `safe_point`
+// (`collected`): raises its GC safe point. A call that
+// removed nothing writes nothing: every record a later read, prewrite or lock
+// resolution below the safe point could need is then still in the object,
+// and an idle object costs a GC run no write. Called once per class call,
+// after the removals (the call's own reads would not see a record staged
+// earlier). Tells whether the safe point was raised.
+int stamp_gc_safe_point(cls_method_context_t hctx, uint64_t safe_point, bool collected,
+                        bool& out_stamped) {
+  out_stamped = false;
+  if (!collected) return 0;
+  uint64_t prev = 0;
+  int r = read_gc_safe_point(hctx, prev);
+  if (r < 0) return r;
+  if (safe_point > prev) {
+    r = write_gc_safe_point(hctx, safe_point);
+    if (r < 0) return r;
+    out_stamped = true;
+  }
+  return 0;
+}
+
+// The removal horizon and clock allowance in force on this OSD (see
+// kRemovalHorizonMs).
+void removal_horizon(cls_method_context_t hctx, uint64_t& horizon_ms, uint64_t& allowance_ms) {
+  const uint64_t debug_s =
+      cls_get_config(hctx).get_val<uint64_t>("osd_percolator_debug_removal_horizon");
+  if (debug_s > 0) {
+    horizon_ms = allowance_ms = debug_s * 1000ULL;
+  } else {
+    horizon_ms = kRemovalHorizonMs;
+    allowance_ms = kRemovalClockAllowanceMs;
+  }
 }
 
 bool lock_blocks_read(const LockRecord& lk, uint64_t read_ts) {
@@ -791,6 +992,51 @@ int cls_percolator_sync_max_ts(cls_method_context_t hctx, bufferlist* in, buffer
   return 0;
 }
 
+// What transaction op.start_ts left of its own on the keys of the op: its
+// locks, and its commit or rollback records. Every key is looked at: below a
+// GC safe point some keys' records may be collected and others kept, so the
+// first key proves nothing. walk_failed: the walk of some key's write
+// records gave up (-E2BIG) before it could tell.
+struct OwnTrace {
+  size_t locked = 0;           // keys holding the transaction's own lock
+  uint64_t commit_ts = 0;      // of its commit record(s), 0: none
+  bool commit_ts_differs = false;
+  bool rolled_back = false;
+  std::string rollback_key;
+  bool walk_failed = false;
+  bool any() const { return locked > 0 || commit_ts != 0 || rolled_back; }
+};
+
+int prewrite_own_trace(cls_method_context_t hctx, const PrewriteOp& op, OwnTrace& out) {
+  out = OwnTrace{};
+  for (const auto& mut : op.mutations) {
+    LockRecord lk;
+    bool has_lk = false;
+    int r = read_lock(hctx, mut.key, lk, has_lk);
+    if (r < 0) return r;
+    if (has_lk && lk.start_ts == op.start_ts) {
+      out.locked++;
+      continue;
+    }
+    TxnRecordKind kind = TxnRecordKind::NONE;
+    uint64_t cts = 0;
+    r = find_txn_write_record(hctx, mut.key, op.start_ts, kind, cts);
+    if (r == -E2BIG) {
+      out.walk_failed = true;
+      continue;
+    }
+    if (r < 0) return r;
+    if (kind == TxnRecordKind::COMMITTED) {
+      if (out.commit_ts != 0 && out.commit_ts != cts) out.commit_ts_differs = true;
+      out.commit_ts = std::max(out.commit_ts, cts);
+    } else if (kind == TxnRecordKind::ROLLED_BACK && !out.rolled_back) {
+      out.rolled_back = true;
+      out.rollback_key = mut.key;
+    }
+  }
+  return 0;
+}
+
 int cls_percolator_prewrite(cls_method_context_t hctx, bufferlist* in, bufferlist* out) {
   PrewriteOp op;
   if (!wire::decode_full(*in, op)) {
@@ -831,6 +1077,55 @@ int cls_percolator_prewrite(cls_method_context_t hctx, bufferlist* in, bufferlis
       if (!seen.insert(mut.key).second) {
         return -EINVAL;
       }
+    }
+  }
+
+  // A transaction older than the age limit, or at or below this object's GC
+  // safe point, may not write any more (see AgeLimits and prewrite_refusal).
+  // A retry of a prewrite that already took effect is not a write: if the
+  // transaction left a trace of its own on any key of the op it continues
+  // below to its idempotent answer, and never reaches the write phase (see
+  // the fence before Phase B).
+  uint8_t age_refusal = 0;
+  {
+    int r = prewrite_refusal(hctx, op.start_ts, age_refusal);
+    if (r < 0) return r;
+    if (age_refusal != 0) {
+      OwnTrace trace;
+      r = prewrite_own_trace(hctx, op, trace);
+      if (r < 0) return r;
+      PrewriteReply refused;
+      if (!trace.any()) {
+        // A walk that gave up proves nothing: the outcome stays unknown.
+        refused.status = trace.walk_failed ? STATUS_BELOW_GC_SAFE_POINT : age_refusal;
+        refused.encode(*out);
+        return 0;
+      }
+      // The answer comes from the trace over all keys, not from Phase A,
+      // which stops at the first key that shows a newer version or lock: with
+      // the records of some keys collected that would turn a committed
+      // transaction into a conflict. All keys of an object are prewritten and
+      // committed by one op each, and a transaction either commits or rolls
+      // back, so a commit and a rollback record of it on one object, or two
+      // commit timestamps, cannot both be real.
+      if (trace.commit_ts != 0) {
+        if (trace.rolled_back || trace.commit_ts_differs) return -EIO;
+        refused.status = op.try_one_pc ? STATUS_ONE_PC_COMMITTED : STATUS_ALREADY_COMMITTED;
+        refused.one_pc_commit_ts = trace.commit_ts;
+        refused.min_commit_ts = trace.commit_ts;
+        refused.encode(*out);
+        return 0;
+      }
+      if (trace.rolled_back) {
+        refused.status = STATUS_ROLLBACK_EXISTS;
+        refused.conflict_key = trace.rollback_key;
+        refused.encode(*out);
+        return 0;
+      }
+      // Only own locks. On some keys only: a different mutation set.
+      if (trace.locked != op.mutations.size()) return -EINVAL;
+      // On every key: Phase A takes each key's own lock before looking at
+      // anything else on it, so it answers STATUS_OK from the locks.
     }
   }
 
@@ -1057,6 +1352,17 @@ int cls_percolator_prewrite(cls_method_context_t hctx, bufferlist* in, bufferlis
   if (own_locked_count > 0) {
     // Caller retried with a different mutation set on an already-locked txn.
     return -EINVAL;
+  }
+
+  // Fence: a refused transaction with a trace has been answered above (own
+  // commit, own rollback, own locks on some keys) or by Phase A (own locks on
+  // every key). Should anything else get here, it must still not write; its
+  // outcome is not known here.
+  if (age_refusal != 0) {
+    PrewriteReply refused;
+    refused.status = STATUS_BELOW_GC_SAFE_POINT;
+    refused.encode(*out);
+    return 0;
   }
 
   // Phase B: Compute min_commit_ts from Concurrency Manager max_ts for Async Commit / 1PC.
@@ -1299,11 +1605,22 @@ int cls_percolator_get(cls_method_context_t hctx, bufferlist* in, bufferlist* ou
     return -EINVAL;
   }
 
+  GetReply reply;
+  {
+    // Below the age limit or this object's GC safe point the answer may
+    // already be wrong (versions collected): refuse instead of answering.
+    int r = read_refusal(hctx, op.read_ts, reply.status);
+    if (r < 0) return r;
+    if (reply.status != 0) {
+      reply.encode(*out);
+      return 0;
+    }
+  }
+
   // Unconditionally update Concurrency Manager max_ts BEFORE checking locks/versions
   // (never flips synced_interval).
   cm_update_max_ts(hctx, op.read_ts);
 
-  GetReply reply;
   LockRecord lk;
   bool has_lk = false;
   int r = read_lock(hctx, op.key, lk, has_lk);
@@ -1339,9 +1656,21 @@ int cls_percolator_scan(cls_method_context_t hctx, bufferlist* in, bufferlist* o
   }
   const uint32_t max_items = std::max<uint32_t>(1, std::min<uint32_t>(op.max_items, kMaxScanItems));
 
+  ScanReply reply;
+  {
+    // As in get: refuse a snapshot GC may already have collected under.
+    uint8_t refused = 0;
+    int r = read_refusal(hctx, op.read_ts, refused);
+    if (r < 0) return r;
+    if (refused != 0) {
+      reply.status = refused;
+      reply.encode(*out);
+      return 0;
+    }
+  }
+
   cm_update_max_ts(hctx, op.read_ts);
 
-  ScanReply reply;
   reply.status = STATUS_OK;
 
   // Pass 1: no lock that can still commit at or below read_ts may exist on a
@@ -1668,24 +1997,24 @@ int cls_percolator_resolve_lock(cls_method_context_t hctx, bufferlist* in, buffe
   return 0;
 }
 
-int cls_percolator_gc(cls_method_context_t hctx, bufferlist* in, bufferlist* out) {
-  GcOp op;
-  if (!wire::decode_full(*in, op)) {
-    return -EINVAL;
-  }
-  if (!is_valid_ts(op.safe_point) || op.key.empty() || op.key.size() > kMaxKeyLen) {
-    return -EINVAL;
-  }
-
-  GcReply reply;
+// MVCC GC of one key at `safe_point`: removes at most kGcBatchLimit of its
+// records (`reply.has_more` when there are more). Leaves the object's GC safe
+// point alone; the callers stamp it. A key holding a lock at or below the safe
+// point is not touched (`out_locked`, with the lock's start_ts). `dry_run`
+// counts what would be removed and changes nothing.
+int gc_key(cls_method_context_t hctx, const std::string& key, uint64_t safe_point,
+           bool dry_run, GcReply& reply, bool& out_locked, uint64_t& out_lock_start_ts) {
+  out_locked = false;
+  out_lock_start_ts = 0;
 
   // Never GC versions while an active lock with start_ts <= safe_point exists on this key.
   LockRecord lk;
   bool has_lk = false;
-  int r = read_lock(hctx, op.key, lk, has_lk);
+  int r = read_lock(hctx, key, lk, has_lk);
   if (r < 0) return r;
-  if (has_lk && lk.start_ts <= op.safe_point) {
-    reply.encode(*out);
+  if (has_lk && lk.start_ts <= safe_point) {
+    out_locked = true;
+    out_lock_start_ts = lk.start_ts;
     return 0;
   }
 
@@ -1693,9 +2022,9 @@ int cls_percolator_gc(cls_method_context_t hctx, bufferlist* in, bufferlist* out
   // can be pruned when all versions at/below safe_point are deleted).
   bool has_write_above_safe = false;
   r = visit_writes_desc(
-      hctx, op.key, "",
+      hctx, key, "",
       [&](uint64_t cts, const WriteRecord&) -> bool {
-        if (cts > op.safe_point) {
+        if (cts > safe_point) {
           has_write_above_safe = true;
         }
         return false; // inspect only the newest entry
@@ -1743,16 +2072,16 @@ int cls_percolator_gc(cls_method_context_t hctx, bufferlist* in, bufferlist* out
   // Inspect exact safe_point first, then stream strictly older entries.
   WriteRecord exact;
   bool has_exact = false;
-  r = read_write_at(hctx, op.key, op.safe_point, exact, has_exact);
+  r = read_write_at(hctx, key, safe_point, exact, has_exact);
   if (r < 0) return r;
   if (has_exact) {
-    handle_entry(op.safe_point, exact);
+    handle_entry(safe_point, exact);
   }
 
   r = visit_writes_desc(
-      hctx, op.key, write_omap_key(op.key, op.safe_point),
+      hctx, key, write_omap_key(key, safe_point),
       [&](uint64_t cts, const WriteRecord& w) -> bool {
-        if (cts >= op.safe_point) return true;
+        if (cts >= safe_point) return true;
         return handle_entry(cts, w);
       },
       256);
@@ -1766,23 +2095,20 @@ int cls_percolator_gc(cls_method_context_t hctx, bufferlist* in, bufferlist* out
     has_terminal_delete = false;
   }
 
-  if (!to_remove.empty()) {
-    // From here on a transaction with start_ts <= safe_point may have lost its
-    // commit or rollback record on this object.
-    uint64_t prev_safe_point = 0;
-    r = read_gc_safe_point(hctx, prev_safe_point);
-    if (r < 0) return r;
-    if (op.safe_point > prev_safe_point) {
-      r = write_gc_safe_point(hctx, op.safe_point);
-      if (r < 0) return r;
+  if (dry_run) {
+    for (const auto& [cts, w] : to_remove) {
+      reply.removed_writes++;
+      if (w.write_type == WRITE_PUT && !w.has_short_value) reply.removed_data++;
     }
+    reply.has_more = hit_limit;
+    return 0;
   }
 
   for (const auto& [cts, w] : to_remove) {
-    int dr = cls_cxx_map_remove_key(hctx, write_omap_key(op.key, cts));
+    int dr = cls_cxx_map_remove_key(hctx, write_omap_key(key, cts));
     if (dr == 0) reply.removed_writes++;
     if (w.write_type == WRITE_PUT && !w.has_short_value) {
-      int ddr = cls_cxx_map_remove_key(hctx, data_omap_key(op.key, w.start_ts));
+      int ddr = cls_cxx_map_remove_key(hctx, data_omap_key(key, w.start_ts));
       if (ddr == 0) reply.removed_data++;
     }
   }
@@ -1792,21 +2118,253 @@ int cls_percolator_gc(cls_method_context_t hctx, bufferlist* in, bufferlist* out
   // on already-empty keys).
   if (reply.removed_writes > 0 && !hit_limit && !has_write_above_safe &&
       !kept_live_put && !has_terminal_delete && !has_lk) {
-    (void)cls_cxx_map_remove_key(hctx, dir_omap_key(op.key));
+    (void)cls_cxx_map_remove_key(hctx, dir_omap_key(key));
   } else if (removed_delete_cts != 0) {
     // The key stays listed (newer records or a lock remain). If the DELETE that
     // was just collected was its newest data version, it has none left.
     DirMarker dm;
     bool listed = false;
-    r = read_dir_marker(hctx, op.key, dm, listed);
+    r = read_dir_marker(hctx, key, dm, listed);
     if (r < 0) return r;
     if (listed && dm.known && dm.latest_data_cts == removed_delete_cts) {
-      r = write_dir_marker(hctx, op.key, 0);
+      r = write_dir_marker(hctx, key, 0);
       if (r < 0) return r;
     }
   }
 
   reply.has_more = hit_limit;
+  return 0;
+}
+
+int cls_percolator_gc(cls_method_context_t hctx, bufferlist* in, bufferlist* out) {
+  GcOp op;
+  if (!wire::decode_full(*in, op)) {
+    return -EINVAL;
+  }
+  if (!is_valid_ts(op.safe_point) || op.key.empty() || op.key.size() > kMaxKeyLen) {
+    return -EINVAL;
+  }
+  // GcReply has no status (and old clients would not look at one): a safe
+  // point that is too recent is an error.
+  if (safe_point_too_recent(hctx, op.safe_point)) {
+    return -ERANGE;
+  }
+
+  GcReply reply;
+  bool locked = false;
+  uint64_t lock_start_ts = 0;
+  int r = gc_key(hctx, op.key, op.safe_point, /*dry_run=*/false, reply, locked, lock_start_ts);
+  if (r < 0) return r;
+  // Once this call has removed records, a transaction with start_ts <=
+  // safe_point may have lost its commit or rollback record on this object,
+  // and a read below the safe point a version: the object remembers the
+  // safe point (see prewrite_refusal / read_refusal).
+  bool stamped = false;
+  r = stamp_gc_safe_point(hctx, op.safe_point, reply.removed_writes > 0, stamped);
+  if (r < 0) return r;
+  reply.encode(*out);
+  return 0;
+}
+
+// MVCC GC of a range of an object's keys (see GcObjectOp). The OMAP reads of a
+// class method do not see the writes staged earlier in the same call, so each
+// key is visited once per call (the walk only moves forward) and the safe
+// point is stamped once, at the end, if anything was removed.
+int gc_object_impl(cls_method_context_t hctx, const GcObjectOp& op, GcObjectReply& reply,
+                   std::string& out_last_key, bool& out_more) {
+  out_last_key.clear();
+  out_more = false;
+  if (!is_valid_ts(op.safe_point) || op.start_after.size() > kMaxKeyLen ||
+      op.last.size() > kMaxKeyLen) {
+    return -EINVAL;
+  }
+  uint64_t size = 0;
+  int r = cls_cxx_stat(hctx, &size, nullptr);
+  if (r < 0) return r; // -ENOENT: nothing to collect, and nothing to stamp
+
+  if (safe_point_too_recent(hctx, op.safe_point)) {
+    reply.status = STATUS_SAFE_POINT_TOO_RECENT;
+    return 0;
+  }
+  bool percolator = false;
+  r = is_percolator_object(hctx, percolator);
+  if (r < 0) return r;
+  if (!percolator) {
+    reply.status = STATUS_NOT_PERCOLATOR;
+    return 0;
+  }
+
+  const uint32_t max_keys = std::clamp<uint32_t>(op.max_keys, 1, kGcObjectMaxKeys);
+  const std::string last_dk = op.last.empty() ? std::string() : dir_omap_key(op.last);
+  std::string start_after = op.start_after.empty() ? std::string() : dir_omap_key(op.start_after);
+  bool more = true;
+  bool done = false;
+  while (more && !done) {
+    std::map<std::string, bufferlist> dvals;
+    r = cls_cxx_map_get_vals(hctx, start_after, "K:", 64, &dvals, &more);
+    if (r == -ENOENT || r == -ENODATA) break;
+    if (r < 0) return r;
+    if (dvals.empty()) break;
+    for (const auto& [dk, marker] : dvals) {
+      if (!last_dk.empty() && dk > last_dk) {
+        done = true;
+        break;
+      }
+      if (reply.keys_examined >= max_keys) {
+        out_more = true; // dk follows
+        done = true;
+        break;
+      }
+      if (!op.dry_run && reply.removed_writes >= kGcObjectMaxRemovals) {
+        reply.again = true;
+        done = true;
+        break;
+      }
+      start_after = dk;
+      if (dk.size() <= 2) continue;
+      const std::string key = dk.substr(2);
+      out_last_key = key;
+      GcReply kr;
+      bool locked = false;
+      uint64_t lock_start_ts = 0;
+      r = gc_key(hctx, key, op.safe_point, op.dry_run, kr, locked, lock_start_ts);
+      if (r < 0) return r;
+      reply.keys_examined++;
+      reply.removed_writes += kr.removed_writes;
+      reply.removed_data += kr.removed_data;
+      if (locked) {
+        reply.locked_keys++;
+        if (reply.min_locked_start_ts == 0 || lock_start_ts < reply.min_locked_start_ts) {
+          reply.min_locked_start_ts = lock_start_ts;
+        }
+      }
+      if (kr.has_more && !op.dry_run) {
+        // More garbage than one batch: the next call of the same range
+        // continues with this key.
+        reply.again = true;
+      }
+    }
+  }
+  if (!op.dry_run) {
+    r = stamp_gc_safe_point(hctx, op.safe_point, reply.removed_writes > 0, reply.stamped);
+    if (r < 0) return r;
+  }
+  return 0;
+}
+
+int cls_percolator_gc_object(cls_method_context_t hctx, bufferlist* in, bufferlist* out) {
+  GcObjectOp op;
+  if (!wire::decode_full(*in, op)) {
+    return -EINVAL;
+  }
+  GcObjectReply reply;
+  std::string last_key;
+  bool more = false;
+  int r = gc_object_impl(hctx, op, reply, last_key, more);
+  if (r < 0) return r;
+  reply.encode(*out);
+  return 0;
+}
+
+// gc_object as a read: a dry run (see GcObjectOp).
+int cls_percolator_gc_object_check(cls_method_context_t hctx, bufferlist* in, bufferlist* out) {
+  GcObjectOp op;
+  if (!wire::decode_full(*in, op)) {
+    return -EINVAL;
+  }
+  op.dry_run = true;
+  GcObjectCheckReply reply;
+  int r = gc_object_impl(hctx, op, reply.result, reply.last_key, reply.more);
+  if (r < 0) return r;
+  reply.encode(*out);
+  return 0;
+}
+
+bool removal_too_recent(cls_method_context_t hctx, uint64_t gc_safe_point) {
+  uint64_t horizon_ms = 0, allowance_ms = 0;
+  removal_horizon(hctx, horizon_ms, allowance_ms);
+  return ts_age_ms(gc_safe_point) < horizon_ms + allowance_ms;
+}
+
+// Removes the object if it holds nothing but what GC leaves behind. A pool may
+// hold objects of other applications, and an application may keep its own
+// data (bytes, xattrs, OMAP header or keys) in an object it also uses for
+// transactions: neither may ever be removed here.
+int cls_percolator_remove_if_empty(cls_method_context_t hctx, bufferlist* in, bufferlist* out) {
+  RemoveIfEmptyOp op;
+  if (!wire::decode_full(*in, op)) {
+    return -EINVAL;
+  }
+  uint64_t size = 0;
+  int r = cls_cxx_stat(hctx, &size, nullptr);
+  if (r < 0) return r;
+
+  RemoveIfEmptyReply reply;
+  // Only an object GC has stamped is a candidate.
+  uint64_t gc_safe_point = 0;
+  r = read_gc_safe_point(hctx, gc_safe_point);
+  if (r < 0 && r != -EIO) return r;
+  if (r == -EIO || gc_safe_point == 0) {
+    bool percolator = false;
+    r = is_percolator_object(hctx, percolator);
+    if (r < 0) return r;
+    reply.status = percolator ? STATUS_NOT_EMPTY : STATUS_NOT_PERCOLATOR;
+    reply.encode(*out);
+    return 0;
+  }
+
+  bool foreign = (size != 0);
+  bool records = false;
+  std::string start_after;
+  bool more = true;
+  while (more && !foreign) {
+    std::set<std::string> keys;
+    r = cls_cxx_map_get_keys(hctx, start_after, 256, &keys, &more);
+    if (r == -ENOENT || r == -ENODATA) break;
+    if (r < 0) return r;
+    if (keys.empty()) break;
+    for (const auto& k : keys) {
+      start_after = k;
+      const std::string pfx = k.substr(0, 2);
+      if (pfx == "G:") continue;
+      if (pfx == "K:" || pfx == "L:" || pfx == "W:" || pfx == "D:") {
+        records = true;
+        // Live records are the common case: no need to look further.
+        more = false;
+        break;
+      }
+      foreign = true;
+      break;
+    }
+  }
+  if (!foreign) {
+    bufferlist header;
+    r = cls_cxx_map_read_header(hctx, &header);
+    if (r < 0 && r != -ENOENT && r != -ENODATA) return r;
+    foreign = (r >= 0 && header.length() > 0);
+  }
+  if (!foreign) {
+    std::map<std::string, bufferlist> attrs;
+    r = cls_cxx_getxattrs(hctx, &attrs);
+    if (r < 0 && r != -ENOENT && r != -ENODATA) return r;
+    foreign = (r >= 0 && !attrs.empty());
+  }
+  if (foreign) {
+    reply.status = STATUS_FOREIGN_CONTENT;
+  } else if (records) {
+    reply.status = STATUS_NOT_EMPTY;
+  } else if (removal_too_recent(hctx, gc_safe_point)) {
+    // A snapshot older than the GC safe point may have seen a version GC
+    // removed. Once the object is gone such a reader is answered "not
+    // found" by its client unless it is older than the client's horizon;
+    // keep the object until every such snapshot is (see kRemovalHorizonMs).
+    reply.status = STATUS_EMPTY_TOO_RECENT;
+  } else if (!op.dry_run) {
+    r = cls_cxx_remove(hctx);
+    if (r < 0) return r;
+    // Whatever recreates the object must find it unsynced (see cm_unsync_removed).
+    cm_unsync_removed(hctx);
+  }
   reply.encode(*out);
   return 0;
 }
@@ -1843,6 +2401,9 @@ int cls_percolator_scan_locks(cls_method_context_t hctx, bufferlist* in, bufferl
     return -EINVAL;
   }
   const uint32_t max_items = std::max<uint32_t>(1, std::min<uint32_t>(op.max_items, kMaxScanItems));
+  if (op.check_safe_point && safe_point_too_recent(hctx, op.max_start_ts)) {
+    return -ERANGE;
+  }
 
   // Like a snapshot read at max_start_ts: once this has run, no Async Commit or
   // 1PC transaction can commit on this object at or below it, so a lock that
@@ -1908,6 +2469,9 @@ CLS_INIT(percolator)
   cls_method_handle_t h_gc;
   cls_method_handle_t h_get_lock;
   cls_method_handle_t h_scan_locks;
+  cls_method_handle_t h_gc_object;
+  cls_method_handle_t h_gc_object_check;
+  cls_method_handle_t h_remove_if_empty;
 
   cls_register(ClassId::name, &h_class);
   ClassRegistrar<ClassId> cls(h_class);
@@ -1924,4 +2488,8 @@ CLS_INIT(percolator)
   cls.register_cxx_method(method::gc, cls_percolator_gc, &h_gc);
   cls.register_cxx_method(method::get_lock, cls_percolator_get_lock, &h_get_lock);
   cls.register_cxx_method(method::scan_locks, cls_percolator_scan_locks, &h_scan_locks);
+  cls.register_cxx_method(method::gc_object, cls_percolator_gc_object, &h_gc_object);
+  cls.register_cxx_method(method::gc_object_check, cls_percolator_gc_object_check,
+                          &h_gc_object_check);
+  cls.register_cxx_method(method::remove_if_empty, cls_percolator_remove_if_empty, &h_remove_if_empty);
 }

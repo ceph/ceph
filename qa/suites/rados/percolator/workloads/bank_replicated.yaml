@@ -1,7 +1,20 @@
+overrides:
+  ceph:
+    conf:
+      # Client::gc_run() runs during the workload (--gc-interval). Short
+      # enough to reclaim within the run, long enough for transactions
+      # delayed by the thrasher and message faults. Global: GC clients read
+      # them to pick the safe point.
+      global:
+        osd percolator max txn age: 60
+        osd percolator gc safety margin: 10
+        # Test-only override of the 24 h object removal horizon, so that
+        # emptied objects are removed during the run.
+        osd percolator debug removal horizon: 30
 tasks:
 - workunit:
     clients:
       client.0:
         # The path-asserting protocol test (test_rados_percolator.sh) is not
         # thrash-safe and runs in rados/basic/tasks/percolator_protocol.yaml.
-        - percolator/test_rados_percolator_bank.sh --pool-type replicated --accounts 256 --writers 8 --readers 4 --duration 300
+        - percolator/test_rados_percolator_bank.sh --pool-type replicated --accounts 256 --writers 8 --readers 4 --duration 300 --max-txn-age 60 --gc-margin 10 --removal-horizon 30 --gc-interval 20

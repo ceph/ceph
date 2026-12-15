@@ -234,6 +234,56 @@ int rados_percolator_gc(
   }
 }
 
+int rados_percolator_gc_run(
+    rados_percolator_client_t client,
+    const char* const* pools,
+    size_t num_pools,
+    uint64_t safe_point,
+    int dry_run,
+    rados_percolator_gc_run_report_t* out_report) {
+  if (!client || !pools || num_pools == 0) return -EINVAL;
+  try {
+    auto* h = static_cast<CClientHandle*>(client);
+    rados::percolator::GcRunOptions opts;
+    for (size_t i = 0; i < num_pools; ++i) {
+      if (!pools[i] || !*pools[i]) return -EINVAL;
+      opts.pools.emplace_back(pools[i]);
+    }
+    opts.safe_point = safe_point;
+    opts.dry_run = (dry_run != 0);
+    rados::percolator::GcRunReport rep;
+    int r = h->client->gc_run(opts, &rep);
+    if (out_report) {
+      std::memset(out_report, 0, sizeof(*out_report));
+      out_report->struct_size = sizeof(*out_report);
+      out_report->requested_safe_point = rep.requested_safe_point;
+      out_report->effective_safe_point = rep.effective_safe_point;
+      out_report->dry_run = rep.dry_run ? 1 : 0;
+      out_report->pass1_complete = rep.pass1_complete ? 1 : 0;
+      out_report->pass2_ran = rep.pass2_ran ? 1 : 0;
+      out_report->objects_examined = rep.objects_examined;
+      out_report->locks_found = rep.locks_found;
+      out_report->locks_resolved = rep.locks_resolved;
+      out_report->locks_unresolved = rep.locks_unresolved;
+      out_report->objects_collected = rep.objects_collected;
+      out_report->objects_not_percolator = rep.objects_not_percolator;
+      out_report->objects_removed = rep.objects_removed;
+      out_report->objects_kept_foreign = rep.objects_kept_foreign;
+      out_report->keys_examined = rep.keys_examined;
+      out_report->keys_locked = rep.keys_locked;
+      out_report->versions_removed = rep.versions_removed;
+      out_report->data_removed = rep.data_removed;
+      out_report->objects_failed = rep.objects_failed;
+      out_report->objects_kept_recent = rep.objects_kept_recent;
+    }
+    return r;
+  } catch (const std::bad_alloc&) {
+    return -ENOMEM;
+  } catch (...) {
+    return -EIO;
+  }
+}
+
 int rados_percolator_sync_object_max_ts(
     rados_percolator_client_t client,
     const char* pool,

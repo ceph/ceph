@@ -1,5 +1,12 @@
 overrides:
   ceph:
+    conf:
+      # Client::gc_run() runs during the workload (--gc-interval), see
+      # rados/percolator/workloads.
+      global:
+        osd percolator max txn age: 60
+        osd percolator gc safety margin: 10
+        osd percolator debug removal horizon: 30
     log-ignorelist:
       - \(POOL_APP_NOT_ENABLED\)
       - \(PG_AVAILABILITY\)
@@ -12,4 +19,4 @@ tasks:
         # test_rados_percolator.sh asserts which commit path (1PC, Async
         # Commit) each step takes, and a PG interval change legitimately
         # turns those into 2PC fallbacks; it runs in rados/basic instead.
-        - percolator/test_rados_percolator_bank.sh --pool-type replicated --accounts 256 --writers 8 --readers 4 --duration 180
+        - percolator/test_rados_percolator_bank.sh --pool-type replicated --accounts 256 --writers 8 --readers 4 --duration 180 --max-txn-age 60 --gc-margin 10 --removal-horizon 30 --gc-interval 20

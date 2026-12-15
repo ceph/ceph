@@ -6,6 +6,16 @@
 # rados_replica_read_policy=balance.
 overrides:
   ceph:
+    conf:
+      # The GC cases (T8, T13, T16, T18-T25) need a transaction age limit and
+      # GC safety margin of seconds, not the default hour; global, because the
+      # test client reads them too.
+      global:
+        osd percolator max txn age: 10
+        osd percolator gc safety margin: 3
+        # Test-only override of the 24 h object removal horizon, so that
+        # T22-T27 see emptied objects removed.
+        osd percolator debug removal horizon: 5
     log-ignorelist:
     - \(POOL_APP_NOT_ENABLED\)
     - \(PG_AVAILABILITY\)

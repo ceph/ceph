@@ -4,9 +4,9 @@ End-to-end live integration, replicated + 2+1 EC, multi-PG bank, and TSO
 failover suite for cls_percolator + librados-percolator + librados-tso.
 
 Tests:
-  P1: 17-case protocol & C++/C ABI suite on a replicated pool (stock 64-byte
+  P1: 29-case protocol & C++/C ABI suite on a replicated pool (stock 64-byte
       osd_max_write_op_reply_len)
-  P2: 17-case protocol & C++/C ABI suite on a 2+1 EC pool
+  P2: 29-case protocol & C++/C ABI suite on a 2+1 EC pool
       (allow_ec_overwrites=true, allow_ec_optimizations=true, supports_omap=true)
   P3: Multi-PG 256-account bank workload on replicated pool (1PC + Async Commit +
       2PC writers, alloc_read_ts() snapshot sum readers, Herlihy-Wing External
@@ -155,7 +155,7 @@ class PercolatorHarness:
             time.sleep(0.5)
         raise RuntimeError("Timed out waiting for all PGs to reach active+clean")
 
-    def run_proto(self, pool, domain, timeout=180):
+    def run_proto(self, pool, domain, timeout=900):
         cmd = [self.proto_bin, "--pool", pool, "--domain", domain, "--no-create-pool"]
         if self.conf:
             cmd += ["-c", self.conf]
@@ -216,6 +216,16 @@ def run_suite(args):
         assert len(st["members"]) == 2, f"Expected 2 TSO members, got {st}"
         print(f"  TSO leader active={st['active_id']} epoch={st['epoch']} addr={st['active_addr']}")
 
+        # The protocol suite's GC cases need a transaction age limit and GC
+        # safety margin of a few seconds (defaults: 3600 s / 300 s), and a
+        # short object removal horizon (a test-only override of 24 h). Set at
+        # the global scope: the test client reads them too. A value in
+        # ceph.conf takes precedence over this.
+        h.ceph_cmd(["config", "set", "global", "osd_percolator_max_txn_age", str(args.max_txn_age)])
+        h.ceph_cmd(["config", "set", "global", "osd_percolator_gc_safety_margin", str(args.gc_margin)])
+        h.ceph_cmd(["config", "set", "global", "osd_percolator_debug_removal_horizon",
+                    str(args.removal_horizon)])
+
         # Create replicated + 2+1 EC pools
         rep_pool = "perc_proto_rep"
         ec_pool = "perc_proto_ec21"
@@ -232,15 +242,15 @@ def run_suite(args):
         h.wait_pgs_active_clean(timeout=90.0)
 
         # P1: Protocol & ABI suite on replicated pool
-        print(f"[P1] Running 17-case protocol & ABI suite on replicated pool ({rep_pool})...")
+        print(f"[P1] Running 29-case protocol & ABI suite on replicated pool ({rep_pool})...")
         r1 = h.run_proto(rep_pool, args.domain)
-        assert r1["status"] == "PASS" and r1["tests_passed"] == 17
+        assert r1["status"] == "PASS" and r1["tests_passed"] == 29
         results["P1_protocol_replicated"] = r1
 
         # P2: Protocol & ABI suite on 2+1 EC pool
-        print(f"[P2] Running 17-case protocol & ABI suite on 2+1 EC pool ({ec_pool})...")
+        print(f"[P2] Running 29-case protocol & ABI suite on 2+1 EC pool ({ec_pool})...")
         r2 = h.run_proto(ec_pool, args.domain)
-        assert r2["status"] == "PASS" and r2["tests_passed"] == 17
+        assert r2["status"] == "PASS" and r2["tests_passed"] == 29
         results["P2_protocol_ec21"] = r2
 
         # P3: Multi-PG bank workload on replicated pool
@@ -337,6 +347,12 @@ def main():
     ap.add_argument("--writers", type=int, default=8)
     ap.add_argument("--readers", type=int, default=4)
     ap.add_argument("--duration", type=int, default=15)
+    ap.add_argument("--max-txn-age", type=int, default=10,
+                    help="osd_percolator_max_txn_age to set (seconds)")
+    ap.add_argument("--gc-margin", type=int, default=3,
+                    help="osd_percolator_gc_safety_margin to set (seconds)")
+    ap.add_argument("--removal-horizon", type=int, default=5,
+                    help="osd_percolator_debug_removal_horizon to set (seconds; test only)")
     ap.add_argument("--json-out", default="")
     args = ap.parse_args()
     sys.exit(run_suite(args))

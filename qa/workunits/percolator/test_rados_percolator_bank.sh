@@ -10,6 +10,15 @@ DURATION="${PERCOLATOR_DURATION:-180}"
 PG_NUM="${PERCOLATOR_PG_NUM:-32}"
 SEED="${PERCOLATOR_BANK_SEED:-}"
 TTL_MS="${PERCOLATOR_TTL_MS:-2000}"
+# Run Client::gc_run() every GC_INTERVAL seconds during the workload (0: never).
+# GC needs a short transaction age limit and safety margin to reclaim anything
+# within the run; they are set cluster-wide below when GC is on.
+GC_INTERVAL="${PERCOLATOR_GC_INTERVAL:-0}"
+MAX_TXN_AGE="${PERCOLATOR_MAX_TXN_AGE:-10}"
+GC_MARGIN="${PERCOLATOR_GC_MARGIN:-3}"
+# Test-only override of the 24 h object removal horizon; with GC on, the test
+# expects emptied objects to be removed (2 x horizon < age + margin).
+REMOVAL_HORIZON="${PERCOLATOR_REMOVAL_HORIZON:-5}"
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -22,6 +31,10 @@ while [ $# -gt 0 ]; do
     --pg-num)    PG_NUM="$2"; shift 2 ;;
     --seed)      SEED="$2"; shift 2 ;;
     --ttl-ms)    TTL_MS="$2"; shift 2 ;;
+    --gc-interval) GC_INTERVAL="$2"; shift 2 ;;
+    --max-txn-age) MAX_TXN_AGE="$2"; shift 2 ;;
+    --gc-margin) GC_MARGIN="$2"; shift 2 ;;
+    --removal-horizon) REMOVAL_HORIZON="$2"; shift 2 ;;
     *) echo "Unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -104,6 +117,12 @@ ensure_tso_leader() {
 
 ensure_tso_leader
 
+if [ "${GC_INTERVAL}" -gt 0 ]; then
+  ceph config set global osd_percolator_max_txn_age "${MAX_TXN_AGE}"
+  ceph config set global osd_percolator_gc_safety_margin "${GC_MARGIN}"
+  ceph config set global osd_percolator_debug_removal_horizon "${REMOVAL_HORIZON}"
+fi
+
 if [ "${POOL_TYPE}" = "ec21" ]; then
   EC_PROFILE="percolator_bank_ec21"
   ceph osd erasure-code-profile set "${EC_PROFILE}" k=2 m=1 crush-failure-domain=osd --force
@@ -133,6 +152,7 @@ ceph_test_rados_percolator_bank \\
   --readers "${READERS}" \\
   --duration "${DURATION}" \\
   --ttl-ms "${TTL_MS}" \\
+  --gc-interval "${GC_INTERVAL}" \\
   --seed "${SEED}" \\
   --history "${HISTORY_FILE}" \\
   --seed-file "${SEED_FILE}"
@@ -148,6 +168,7 @@ ceph_test_rados_percolator_bank \
   --readers "${READERS}" \
   --duration "${DURATION}" \
   --ttl-ms "${TTL_MS}" \
+  --gc-interval "${GC_INTERVAL}" \
   --seed "${SEED}" \
   --history "${HISTORY_FILE}" \
   --seed-file "${SEED_FILE}"

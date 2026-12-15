@@ -107,6 +107,64 @@ struct GcStats {
   bool has_more = false;
 };
 
+// Options of Client::gc_run().
+struct GcRunOptions {
+  // EVERY pool any transaction may have written to. A transaction may span
+  // pools: collecting one pool while a lock of the same transaction is still
+  // unresolved in a pool that is not listed here destroys the record that
+  // lock is resolved by, and that key then fails with -ENOTRECOVERABLE.
+  std::vector<std::string> pools;
+  // 0: the newest safe point the OSDs accept (osd_percolator_max_txn_age +
+  // osd_percolator_gc_safety_margin + clock_slack_ms behind this client's
+  // wall clock, and below the current TSO time).
+  uint64_t safe_point = 0;
+  // Report what would be done; change nothing. Locks are counted, not
+  // resolved, so the effective safe point is lowered below all of them, and
+  // only objects that are already empty count as removable.
+  bool dry_run = false;
+  // Remove objects that hold nothing but GC leftovers.
+  bool remove_empty_objects = true;
+  // Keys per gc_object call (bounds the work of one OSD op).
+  uint32_t keys_per_call = 256;
+  // How far this client's clock may be ahead of the OSDs' when it picks the
+  // safe point itself.
+  uint64_t clock_slack_ms = 1000;
+  // At most this many entries in GcRunReport::notes.
+  uint32_t max_notes = 100;
+};
+
+// What Client::gc_run() did (or, in a dry run, would do).
+struct GcRunReport {
+  uint64_t requested_safe_point = 0;
+  // min(requested, smallest start_ts of a lock pass 1 left unresolved - 1);
+  // what pass 2 collected at. 0 if pass 2 did not run.
+  uint64_t effective_safe_point = 0;
+  bool dry_run = false;
+  bool pass1_complete = false;   // every object of every pool was examined
+  bool pass2_ran = false;
+  // Pass 1
+  uint64_t objects_examined = 0;
+  uint64_t locks_found = 0;      // locks with start_ts <= requested safe point
+  uint64_t locks_resolved = 0;
+  uint64_t locks_unresolved = 0; // live, unrecoverable, or (dry run) not tried
+  uint64_t min_unresolved_start_ts = 0;
+  // Pass 2
+  uint64_t objects_collected = 0;      // Percolator objects garbage-collected
+  uint64_t objects_not_percolator = 0; // no Percolator state: left alone
+  uint64_t objects_removed = 0;        // emptied objects removed (dry run: removable)
+  uint64_t objects_kept_foreign = 0;   // emptied of Percolator records, but hold other content
+  // Emptied, but GC removed records from them less than the removal horizon
+  // (24 h plus a 1 h clock allowance) ago: removed by a later run.
+  uint64_t objects_kept_recent = 0;
+  uint64_t keys_examined = 0;
+  uint64_t keys_locked = 0;            // skipped: locked at or below the safe point
+  uint64_t versions_removed = 0;       // write records
+  uint64_t data_removed = 0;           // large values
+  // Both passes
+  uint64_t objects_failed = 0;
+  std::vector<std::string> notes;      // what was skipped or failed, and why
+};
+
 class Client;
 class Txn;
 
@@ -218,6 +276,17 @@ class CEPH_RADOS_PERCOLATOR_API Txn {
   // Returns 0 on commit, -ECANCELED on SI conflict/rollback, -EEXIST / -ENOENT on
   // assertion failure, or a negative errno on transport/TSO error (inspect
   // stats().outcome for COMMITTED vs ABORTED vs UNKNOWN).
+  //
+  // get(), scan() and commit() return -ESTALE when the transaction's
+  // timestamp is older than osd_percolator_max_txn_age (or below an object's
+  // GC safe point): MVCC GC may already have collected what it needs. From
+  // get() and scan(), and from commit() with stats().outcome == ABORTED, the
+  // transaction is aborted (nothing of it was committed) and can be retried
+  // with a new one; Client::run() does that. From commit() with
+  // stats().outcome == UNKNOWN (a prewrite at or below an object's GC safe
+  // point, where GC may have collected this transaction's own records, e.g.
+  // after a retried commit() whose first attempt was lost) it may have
+  // committed; Client::run() does not retry it.
   int commit();
 
   // Discard local buffered mutations and mark transaction aborted.
@@ -284,6 +353,10 @@ class CEPH_RADOS_PERCOLATOR_API Client {
   //
   // Returns -ETIMEDOUT while transactions with start_ts <= `safe_point` are
   // still running (the safe point is too recent); gc() must not be run then.
+  //
+  // resolve_locks(), gc() and gc_all() are the per-object building blocks.
+  // Use gc_run(), which applies them to whole pools in the order that is
+  // safe, unless you know what you are doing.
   int resolve_locks(const std::string& pool,
                     const std::string& oid,
                     uint64_t safe_point,
@@ -292,6 +365,8 @@ class CEPH_RADOS_PERCOLATOR_API Client {
   // Garbage-collect obsolete MVCC write/data versions at or below `safe_point`.
   // `safe_point` must be older than the start_ts of every transaction that is
   // still running, and resolve_locks() must have been run first (see there).
+  // The OSD refuses (-ERANGE) a safe point younger than
+  // osd_percolator_max_txn_age + osd_percolator_gc_safety_margin. See gc_run().
   int gc(const std::string& pool,
          const std::string& oid,
          const std::string& key,
@@ -304,6 +379,23 @@ class CEPH_RADOS_PERCOLATOR_API Client {
              const std::string& key,
              uint64_t safe_point,
              GcStats* out_stats = nullptr);
+
+  // MVCC garbage collection of whole pools, safe to run at any time and
+  // concurrently with transactions and with other runs:
+  //  1. pick the safe point (GcRunOptions::safe_point);
+  //  2. pass 1: list every object of every pool and resolve every lock with
+  //     start_ts <= safe point, without waiting for live ones;
+  //  3. only if pass 1 examined every object: pass 2, at the effective safe
+  //     point (below every lock pass 1 left unresolved), collects every
+  //     object and removes those left empty once the newest safe point that
+  //     removed anything from them is older than the removal horizon (24 h
+  //     plus 1 h; younger ones are counted in objects_kept_recent).
+  // GcRunOptions::pools MUST name every pool transactions may span (see
+  // there). Returns 0 when both passes completed (objects that could not be
+  // processed are counted and noted in the report, and the first error is
+  // returned), -ERANGE when the OSDs refuse the safe point as too recent,
+  // -EINVAL on bad options.
+  int gc_run(const GcRunOptions& opts, GcRunReport* out_report = nullptr);
 
   // Synchronize the OSD Concurrency Manager max_ts for an existing object in its
   // current PG peering interval so 1PC / Async Commit fast paths activate immediately.
@@ -330,7 +422,9 @@ class CEPH_RADOS_PERCOLATOR_API Client {
       int r = begin(txn, opts);
       if (r < 0) return r;
       r = fn(*txn);
-      if ((r == -ECANCELED || r == -EAGAIN) &&
+      // -ESTALE: the transaction outlived osd_percolator_max_txn_age; a new
+      // attempt has a fresh timestamp.
+      if ((r == -ECANCELED || r == -EAGAIN || r == -ESTALE) &&
           txn->stats().outcome != TxnOutcome::UNKNOWN) {
         last_stats = txn->stats();
         last_stats.retries = static_cast<uint32_t>(attempt);
@@ -347,7 +441,7 @@ class CEPH_RADOS_PERCOLATOR_API Client {
       }
       if (!txn->is_read_only()) {
         r = txn->commit();
-        if ((r == -ECANCELED || r == -EAGAIN) &&
+        if ((r == -ECANCELED || r == -EAGAIN || r == -ESTALE) &&
             txn->stats().outcome == TxnOutcome::ABORTED) {
           last_stats = txn->stats();
           last_stats.retries = static_cast<uint32_t>(attempt);
@@ -423,6 +517,7 @@ class CEPH_RADOS_PERCOLATOR_API Client {
  private:
   friend class Txn;
   struct Impl;
+  struct GcRunner;
   std::unique_ptr<Impl> impl_;
 
   // Asynchronous worker pool (PercolatorAsyncPool.h), held by Impl.

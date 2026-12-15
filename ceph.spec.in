@@ -2136,6 +2136,7 @@ exit 0
 %{_bindir}/ceph-conf
 %{_bindir}/ceph-dencoder
 %{_bindir}/ceph-diff-sorted
+%{_bindir}/ceph-percolator-tool
 %{_bindir}/ceph-rbdnamer
 %{_bindir}/ceph-syn
 %{_bindir}/cephfs-data-scan

@@ -16,10 +16,12 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <errno.h>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <tuple>
@@ -232,7 +234,8 @@ struct Client::Impl {
   int rpc_get(const std::string& pool,
               const std::string& oid,
               const GetOp& req,
-              GetReply& reply) {
+              GetReply& reply,
+              bool* out_absent = nullptr) {
     librados::IoCtx ioctx;
     int r = get_ioctx(pool, ioctx);
     if (r < 0) return r;
@@ -247,6 +250,7 @@ struct Client::Impl {
       reply.status = STATUS_NOT_FOUND;
       reply.commit_ts = 0;
       reply.value.clear();
+      if (out_absent) *out_absent = true;
       return 0;
     }
     if (r < 0) return r;
@@ -282,7 +286,8 @@ struct Client::Impl {
   int rpc_scan(const std::string& pool,
                const std::string& oid,
                const ScanOp& req,
-               ScanReply& reply) {
+               ScanReply& reply,
+               bool* out_absent = nullptr) {
     librados::IoCtx ioctx;
     int r = get_ioctx(pool, ioctx);
     if (r < 0) return r;
@@ -296,6 +301,7 @@ struct Client::Impl {
     if (r == -ENOENT) {
       reply.status = STATUS_OK;
       reply.items.clear();
+      if (out_absent) *out_absent = true;
       return 0;
     }
     if (r < 0) return r;
@@ -381,10 +387,12 @@ struct Client::Impl {
   }
 
   // Full Percolator + TiKV Async Commit crash/lock resolver (handles STATUS_NON_ASYNC_LOCK).
+  // `no_wait`: return -EBUSY instead of sleeping on a live lock (GC).
   int resolve_blocking_lock(const KeyRef& blocked_key,
                             const LockRecord& lk,
                             uint64_t caller_start_ts,
-                            uint32_t attempt = 0) {
+                            uint32_t attempt = 0,
+                            bool no_wait = false) {
     bool fallback_2pc = false;
     for (int round = 0; round < 2; ++round) {
       uint64_t cur_ts = 0;
@@ -519,6 +527,9 @@ struct Client::Impl {
           resolve_secondaries_parallel(secs_to_resolve, lk.start_ts, resolved_commit_ts);
           return 0;
         }
+        if (no_wait) {
+          return -EBUSY;
+        }
         // Lock still live and unexpired: exponential backoff (2ms -> 4ms -> ... -> 250ms,
         // scaling up for very high TTLs) keeps contended live locks low-latency while
         // preventing premature timeout on crashed high-TTL locks.
@@ -601,7 +612,7 @@ struct Client::Impl {
           }
         }
         if (!rep.truncated) break;
-        if (rep.cursor.empty() || rep.cursor == cursor) return -EIO;
+        if (rep.cursor.empty() || rep.cursor <= cursor) return -EIO;
         cursor = rep.cursor;
       }
       if (!saw_lock) {
@@ -611,6 +622,62 @@ struct Client::Impl {
     }
     if (out_resolved) *out_resolved = resolved;
     return -ETIMEDOUT;
+  }
+
+  // A whole-second option of this client's configuration, in milliseconds.
+  // The OSD options of the transaction age limit are meant to be set at the
+  // global scope, so a client sees the values the OSDs use.
+  int conf_seconds_ms(const char* name, uint64_t& out_ms) {
+    out_ms = 0;
+    if (!rados_) return -EINVAL;
+    std::string v;
+    int r = rados_->conf_get(name, v);
+    if (r < 0) return r;
+    char* end = nullptr;
+    errno = 0;
+    const unsigned long long secs = std::strtoull(v.c_str(), &end, 10);
+    if (errno != 0 || end == v.c_str() || *end != '\0') return -EINVAL;
+    out_ms = static_cast<uint64_t>(secs) * 1000ULL;
+    return 0;
+  }
+
+  // The client's half of the transaction age limit. A read of an object that
+  // does not exist never reaches cls_percolator (the OSD answers -ENOENT
+  // before the class runs), so the OSD cannot refuse a snapshot that is too
+  // old; after GC has removed an emptied object such a reader would be told
+  // "not found" where its snapshot still had a value. Checked once the reply
+  // is in, so a client that stalled before sending still sees its true age:
+  // by the wall clock against the timestamp's physical part, and -- when this
+  // client allocated the timestamp -- by the steady clock since it did, which
+  // does not depend on the wall clock at all.
+  //
+  // The limit is the removal horizon H (kRemovalHorizonMs), or this client's
+  // osd_percolator_max_txn_age if that is smaller. The OSDs remove an object
+  // only once every snapshot that could have seen something in it is older
+  // than H plus a clock allowance, so this client's configuration can only
+  // make it stricter, never unsafe.
+  bool snapshot_too_old(uint64_t ts, bool self_allocated,
+                        std::chrono::steady_clock::time_point obtained) {
+    uint64_t limit_ms = kRemovalHorizonMs;
+    uint64_t debug_ms = 0;
+    if (conf_seconds_ms("osd_percolator_debug_removal_horizon", debug_ms) == 0 && debug_ms > 0) {
+      limit_ms = debug_ms;
+    }
+    uint64_t conf_ms = 0;
+    if (conf_seconds_ms("osd_percolator_max_txn_age", conf_ms) == 0 && conf_ms > 0) {
+      limit_ms = std::min(limit_ms, conf_ms);
+    }
+    using namespace std::chrono;
+    const uint64_t now_ms = static_cast<uint64_t>(
+        duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count());
+    const uint64_t phys_ms = ts >> 18;
+    uint64_t age_ms = (now_ms > phys_ms) ? (now_ms - phys_ms) : 0;
+    if (self_allocated) {
+      const auto held = steady_clock::now() - obtained;
+      age_ms = std::max<uint64_t>(
+          age_ms, static_cast<uint64_t>(duration_cast<milliseconds>(held).count()));
+    }
+    return age_ms > limit_ms;
   }
 };
 
@@ -624,6 +691,10 @@ struct Txn::Impl {
   bool finalized_ = false;
   std::map<FullKey, PrewriteMutation> writes_;
   TxnStats stats_;
+  // When this client allocated start_ts_ itself: since when it has had it,
+  // by a clock that does not depend on the wall clock (snapshot_too_old).
+  bool ts_self_allocated_ = false;
+  std::chrono::steady_clock::time_point ts_obtained_{};
 
   Impl(Client::Impl* c, const TxnOptions& opts)
       : client_(c),
@@ -639,11 +710,15 @@ struct Txn::Impl {
     if (explicit_start_ts > 0) {
       start_ts_ = explicit_start_ts;
     } else if (read_only_) {
+      ts_obtained_ = std::chrono::steady_clock::now();
       int r = client_->alloc_read_ts(start_ts_);
       if (r < 0) return r;
+      ts_self_allocated_ = true;
     } else {
+      ts_obtained_ = std::chrono::steady_clock::now();
       int r = client_->alloc_ts(start_ts_);
       if (r < 0) return r;
+      ts_self_allocated_ = true;
     }
     stats_.start_ts = start_ts_;
     if (read_only_) {
@@ -682,8 +757,15 @@ struct Txn::Impl {
       op.key = key;
       op.read_ts = start_ts_;
       GetReply rep;
-      int r = client_->rpc_get(pool, oid, op, rep);
+      bool absent = false;
+      int r = client_->rpc_get(pool, oid, op, rep, &absent);
       if (r < 0) return r;
+      if (absent && client_->snapshot_too_old(start_ts_, ts_self_allocated_, ts_obtained_)) {
+        return -ESTALE;
+      }
+      if (rep.status == STATUS_TXN_TOO_OLD || rep.status == STATUS_BELOW_GC_SAFE_POINT) {
+        return -ESTALE;
+      }
       if (rep.status == STATUS_FOUND) {
         out_found = true;
         if (out_commit_ts) *out_commit_ts = rep.commit_ts;
@@ -750,8 +832,15 @@ struct Txn::Impl {
       op.lock_cursor = lock_cursor;
       op.locks_checked = locks_checked;
       ScanReply rep;
-      int r = client_->rpc_scan(pool, oid, op, rep);
+      bool absent = false;
+      int r = client_->rpc_scan(pool, oid, op, rep, &absent);
       if (r < 0) return r;
+      if (absent && client_->snapshot_too_old(start_ts_, ts_self_allocated_, ts_obtained_)) {
+        return -ESTALE;
+      }
+      if (rep.status == STATUS_TXN_TOO_OLD || rep.status == STATUS_BELOW_GC_SAFE_POINT) {
+        return -ESTALE;
+      }
       if (rep.status == STATUS_LOCKED) {
         if (lock_attempts >= max_attempts) return -ETIMEDOUT;
         int rr = client_->resolve_blocking_lock(KeyRef{pool, oid, rep.locked_key},
@@ -764,7 +853,7 @@ struct Txn::Impl {
         return -EIO;
       }
       if (!rep.lock_cursor.empty()) {
-        if (rep.lock_cursor == lock_cursor) return -EIO;
+        if (rep.lock_cursor <= lock_cursor) return -EIO;
         lock_cursor = rep.lock_cursor; // lock pre-pass not finished yet
         continue;
       }
@@ -1073,6 +1162,15 @@ struct Txn::Impl {
         stats_.outcome = TxnOutcome::ABORTED;
         if (prep.status == STATUS_ALREADY_EXISTS) return -EEXIST;
         if (prep.status == STATUS_NOT_EXISTS) return -ENOENT;
+        // Too old and no trace of this transaction on the primary: it never
+        // prewrote it (the primary is prewritten first), a definite abort.
+        if (prep.status == STATUS_TXN_TOO_OLD) return -ESTALE;
+        // GC may have collected this transaction's own records: an earlier
+        // attempt (e.g. a 1PC commit whose reply was lost) may have committed.
+        if (prep.status == STATUS_BELOW_GC_SAFE_POINT) {
+          stats_.outcome = TxnOutcome::UNKNOWN;
+          return -ESTALE;
+        }
         return -ECANCELED;
       }
       if (!done) {
@@ -1135,6 +1233,7 @@ struct Txn::Impl {
         std::vector<ObjLoc> transport_errored;
         int first_transport_err = 0;
         int first_definite_err = 0;
+        bool below_gc_safe_point = false;
 
         for (auto& s : inflight) {
           int r = s->submit_err;
@@ -1174,6 +1273,11 @@ struct Txn::Impl {
             int err = -ECANCELED;
             if (prep.status == STATUS_ALREADY_EXISTS) err = -EEXIST;
             else if (prep.status == STATUS_NOT_EXISTS) err = -ENOENT;
+            else if (prep.status == STATUS_TXN_TOO_OLD) err = -ESTALE;
+            else if (prep.status == STATUS_BELOW_GC_SAFE_POINT) {
+              err = -ESTALE;
+              below_gc_safe_point = true;
+            }
             if (first_definite_err == 0) first_definite_err = err;
           }
         }
@@ -1181,8 +1285,11 @@ struct Txn::Impl {
         if (first_definite_err != 0) {
           for (const auto& loc : transport_errored) prewritten_objs.push_back(loc);
           bool committed_anyway = rollback_objs_parallel(prewritten_objs, by_obj);
-          stats_.outcome = committed_anyway ? TxnOutcome::UNKNOWN : TxnOutcome::ABORTED;
-          return first_definite_err;
+          // Below a GC safe point the outcome is unknown whatever the
+          // rollback of the other objects answered.
+          stats_.outcome = (committed_anyway || below_gc_safe_point)
+                               ? TxnOutcome::UNKNOWN : TxnOutcome::ABORTED;
+          return below_gc_safe_point ? -ESTALE : first_definite_err;
         }
         if (first_transport_err != 0) {
           // If Async Commit was active and no remaining secondary is definitively missing
@@ -1507,6 +1614,480 @@ const ClientConfig& Client::config() const {
 
 Client::AsyncPool& Client::async_pool() const {
   return impl_->async_pool_;
+}
+
+// ---- Whole-pool MVCC garbage collection (Client::gc_run) ----
+//
+// See doc/dev/percolator.rst, "Garbage collection", for why the two passes,
+// their order and the effective safe point are what make this safe.
+
+namespace {
+
+uint64_t wall_now_ms() {
+  using namespace std::chrono;
+  return static_cast<uint64_t>(
+      duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count());
+}
+
+} // anonymous namespace
+
+struct Client::GcRunner {
+  Client::Impl& cli;
+  const GcRunOptions& opts;
+  GcRunReport& rep;
+  int first_err = 0;
+
+  void note(const std::string& s) {
+    if (rep.notes.size() < opts.max_notes) {
+      rep.notes.push_back(s);
+    }
+  }
+
+  void fail(const std::string& what, int r) {
+    rep.objects_failed++;
+    if (first_err == 0) first_err = r;
+    note(what + ": error " + std::to_string(r));
+  }
+
+  // Class calls on one listed object, through an IoCtx that carries the
+  // locator key the object was listed with (the transaction client never sets
+  // one, but a raw RADOS user of the pool may have).
+  template <typename Method, typename Req, typename Rep>
+  static int obj_write(librados::IoCtx& io, const std::string& oid, const Method& m,
+                       const Req& req, Rep& reply) {
+    ceph::bufferlist in, out;
+    req.encode(in);
+    int rval = 0;
+    librados::ObjectWriteOperation wop;
+    wop.assert_exists(); // never create an object
+    wop.exec(m, in, &out, &rval);
+    int r = io.operate(oid, &wop, librados::OPERATION_RETURNVEC);
+    if (r < 0) return r;
+    if (rval < 0) return rval;
+    if (!wire::decode_full(out, reply)) return -EIO;
+    return 0;
+  }
+
+  template <typename Method, typename Req, typename Rep>
+  static int obj_read(librados::IoCtx& io, const std::string& oid, const Method& m,
+                      const Req& req, Rep& reply) {
+    ceph::bufferlist in, out;
+    req.encode(in);
+    int rval = 0;
+    librados::ObjectReadOperation rop;
+    rop.exec(m, in, &out, &rval);
+    ceph::bufferlist dummy;
+    // On the primary, like every Percolator read (see kPrimaryReadFlags).
+    int r = io.operate(oid, &rop, &dummy, librados::OPERATION_ORDER_READS_WRITES);
+    if (r < 0) return r;
+    if (rval < 0) return rval;
+    if (!wire::decode_full(out, reply)) return -EIO;
+    return 0;
+  }
+
+  // Lists the objects of every pool and calls fn(pool, io, oid) for each;
+  // fn returns false to stop. -errno if a listing failed.
+  template <typename Fn>
+  int for_each_object(Fn&& fn) {
+    for (const auto& pool : opts.pools) {
+      librados::IoCtx base;
+      int r = cli.get_ioctx(pool, base);
+      if (r < 0) {
+        note("pool " + pool + ": cannot open: error " + std::to_string(r));
+        return r;
+      }
+      librados::IoCtx io;
+      io.dup(base);
+      io.set_namespace(""); // transactions only ever address the default namespace
+      try {
+        for (auto it = io.nobjects_begin(); it != io.nobjects_end(); ++it) {
+          librados::IoCtx oio;
+          oio.dup(io);
+          if (!it->get_locator().empty()) {
+            oio.locator_set_key(it->get_locator());
+          }
+          if (!fn(pool, oio, it->get_oid(), it->get_locator())) {
+            return 0;
+          }
+        }
+      } catch (const std::exception& e) {
+        note("pool " + pool + ": listing failed: " + e.what());
+        return -EIO;
+      }
+    }
+    return 0;
+  }
+
+  int choose_safe_point() {
+    uint64_t max_age_ms = 0, margin_ms = 0;
+    int r = cli.conf_seconds_ms("osd_percolator_max_txn_age", max_age_ms);
+    if (r == 0) r = cli.conf_seconds_ms("osd_percolator_gc_safety_margin", margin_ms);
+    if (r < 0) {
+      note("cannot read osd_percolator_max_txn_age / osd_percolator_gc_safety_margin: error " +
+           std::to_string(r));
+      return r;
+    }
+    const uint64_t now = wall_now_ms();
+    const uint64_t newest_ms = max_age_ms + margin_ms;
+    if (opts.safe_point != 0) {
+      rep.requested_safe_point = opts.safe_point;
+      if (opts.safe_point >= kMaxSafeTs) return -EINVAL;
+      // Checked against this client's clock before anything is listed, so
+      // that from here on no transaction at or below the safe point can
+      // prewrite anywhere (the OSDs check again on every call).
+      if ((opts.safe_point >> 18) + newest_ms > now) {
+        note("safe point " + std::to_string(opts.safe_point) +
+             " is too recent: its physical time must be at least " +
+             std::to_string(newest_ms) + " ms in the past");
+        return -ERANGE;
+      }
+      return 0;
+    }
+    if (now <= newest_ms + opts.clock_slack_ms) return -EINVAL;
+    const uint64_t phys = now - newest_ms - opts.clock_slack_ms;
+    uint64_t sp = (phys << 18) | ((1ULL << 18) - 1);
+    // Never above the current TSO time either: a safe point in the TSO
+    // future would refuse transactions that have not even started. A TSO
+    // timeline that leads the wall clock just leaves the wall-clock bound.
+    uint64_t tso_now = 0;
+    r = cli.alloc_read_ts(tso_now);
+    if (r < 0) {
+      note("cannot read the TSO: error " + std::to_string(r));
+      return r;
+    }
+    if (tso_now <= 1) return -EINVAL;
+    sp = std::min(sp, tso_now - 1);
+    rep.requested_safe_point = sp;
+    return 0;
+  }
+
+  // Pass 1 on one object. Returns false (stop listing) only when the OSD
+  // refuses the safe point.
+  bool resolve_object(const std::string& pool, librados::IoCtx& io, const std::string& oid,
+                      const std::string& locator, int& refused) {
+    const uint64_t sp = rep.requested_safe_point;
+    std::string cursor;
+    for (;;) {
+      ScanLocksOp op;
+      op.max_start_ts = sp;
+      op.cursor = cursor;
+      op.check_safe_point = true;
+      ScanLocksReply sl;
+      int r = obj_read(io, oid, method::scan_locks, op, sl);
+      if (r == -ENOENT) break; // removed meanwhile: holds no lock
+      if (r == -ERANGE) {
+        note(pool + "/" + oid + ": the OSD refuses safe point " + std::to_string(sp) +
+             " as too recent (clocks disagree?)");
+        refused = r;
+        return false;
+      }
+      if (r < 0) {
+        fail(pool + "/" + oid + ": lock scan", r);
+        return true;
+      }
+      for (const auto& [key, lk] : sl.locks) {
+        rep.locks_found++;
+        int rr = -EBUSY;
+        std::string why = "dry run";
+        if (!opts.dry_run) {
+          if (!locator.empty()) {
+            rr = -EOPNOTSUPP;
+          } else {
+            // Never waits: a live lock lowers the effective safe point
+            // instead. -EAGAIN means the lock changed under us; look again.
+            for (uint32_t attempt = 0; attempt < 4; ++attempt) {
+              rr = cli.resolve_blocking_lock(KeyRef{pool, oid, key}, lk, sp, attempt,
+                                             /*no_wait=*/true);
+              if (rr != -EAGAIN) break;
+            }
+          }
+          why = (rr == -EBUSY) ? "live lock" : ("error " + std::to_string(rr));
+        }
+        if (rr == 0) {
+          rep.locks_resolved++;
+          continue;
+        }
+        rep.locks_unresolved++;
+        if (rep.min_unresolved_start_ts == 0 || lk.start_ts < rep.min_unresolved_start_ts) {
+          rep.min_unresolved_start_ts = lk.start_ts;
+        }
+        note(pool + "/" + oid + " key '" + key + "': lock of start_ts " +
+             std::to_string(lk.start_ts) + " not resolved (" + why + ")");
+      }
+      if (!sl.truncated) break;
+      if (sl.cursor.empty() || sl.cursor <= cursor) {
+        fail(pool + "/" + oid + ": lock scan made no progress", -EIO);
+        return true;
+      }
+      cursor = sl.cursor;
+    }
+    rep.objects_examined++;
+    return true;
+  }
+
+  // Whether `oid` holds nothing but GC leftovers (as far as one cheap read
+  // tells): only then is remove_if_empty worth a write op. remove_if_empty
+  // decides for itself.
+  // Also returns the object's GC safe point (0 if it has no GC record).
+  static int looks_empty(librados::IoCtx& io, const std::string& oid, bool& empty,
+                         bool& foreign, uint64_t& gc_safe_point) {
+    empty = false;
+    foreign = false;
+    gc_safe_point = 0;
+    librados::ObjectReadOperation rop;
+    uint64_t size = 0;
+    int stat_rval = 0, keys_rval = 0, hdr_rval = 0, attrs_rval = 0;
+    std::set<std::string> keys;
+    bool more = false;
+    ceph::bufferlist header;
+    std::map<std::string, ceph::bufferlist> attrs;
+    rop.stat(&size, nullptr, &stat_rval);
+    rop.omap_get_keys2("", 8, &keys, &more, &keys_rval);
+    rop.omap_get_header(&header, &hdr_rval);
+    rop.getxattrs(&attrs, &attrs_rval);
+    std::map<std::string, ceph::bufferlist> mark;
+    int mark_rval = 0;
+    rop.omap_get_vals_by_keys({kGcMarkOmapKey}, &mark, &mark_rval);
+    ceph::bufferlist dummy;
+    int r = io.operate(oid, &rop, &dummy, librados::OPERATION_ORDER_READS_WRITES);
+    if (r < 0) return r;
+    if (stat_rval < 0) return stat_rval;
+    if (keys_rval < 0) return keys_rval;
+    bool only_gc = !keys.empty();
+    for (const auto& k : keys) {
+      const std::string pfx = k.substr(0, 2);
+      if (pfx == "G:") continue;
+      only_gc = false;
+      if (pfx != "K:" && pfx != "L:" && pfx != "W:" && pfx != "D:") foreign = true;
+    }
+    if (size > 0 || (hdr_rval >= 0 && header.length() > 0) ||
+        (attrs_rval >= 0 && !attrs.empty())) {
+      foreign = true;
+    }
+    empty = only_gc && !more && !foreign;
+    auto m = mark.find(kGcMarkOmapKey);
+    if (mark_rval >= 0 && m != mark.end()) {
+      GcSafePointRecord rec;
+      auto it = m->second.cbegin();
+      if (rec.decode(it)) gc_safe_point = rec.safe_point;
+    }
+    return 0;
+  }
+
+  // Whether remove_if_empty could only answer EMPTY_TOO_RECENT, by this
+  // client's clock and its view of the removal horizon (the OSD decides
+  // again for itself whenever it is asked).
+  bool removal_surely_too_recent(uint64_t gc_safe_point) {
+    if (gc_safe_point == 0) return false;
+    uint64_t horizon_ms = kRemovalHorizonMs, allowance_ms = kRemovalClockAllowanceMs;
+    uint64_t debug_ms = 0;
+    if (cli.conf_seconds_ms("osd_percolator_debug_removal_horizon", debug_ms) == 0 &&
+        debug_ms > 0) {
+      horizon_ms = allowance_ms = debug_ms;
+    }
+    const uint64_t now = wall_now_ms();
+    const uint64_t phys = gc_safe_point >> 18;
+    return now < phys + horizon_ms + allowance_ms;
+  }
+
+  // Pass 2 on one object. Returns false (stop) when the OSD refuses.
+  bool collect_object(const std::string& pool, librados::IoCtx& io, const std::string& oid,
+                      int& refused) {
+    const uint64_t esp = rep.effective_safe_point;
+    const uint32_t page_keys = std::min<uint32_t>(opts.keys_per_call, kGcObjectMaxKeys);
+    std::string cursor;
+    bool collected = false;
+    bool saw_keys = false, removable_any = false;
+    for (;;) {
+      // A read (gc_object_check) for each page of keys: it tells a Percolator
+      // object from a foreign one, also one without keys, whether there is
+      // anything to remove, and how far the page went. Only if there is, a
+      // write over the same range: an object with nothing to collect costs
+      // no write at all, not even a PG log entry.
+      GcObjectOp op;
+      op.safe_point = esp;
+      op.start_after = cursor;
+      op.max_keys = page_keys;
+      op.dry_run = true;
+      GcObjectCheckReply chk;
+      int r = obj_read(io, oid, method::gc_object_check, op, chk);
+      if (r == -ENOENT) return true; // removed meanwhile
+      if (r < 0) {
+        fail(pool + "/" + oid + ": gc_object_check", r);
+        return true;
+      }
+      const GcObjectReply& c = chk.result;
+      if (c.status == STATUS_SAFE_POINT_TOO_RECENT) {
+        note(pool + "/" + oid + ": the OSD refuses safe point " + std::to_string(esp) +
+             " as too recent (clocks disagree?)");
+        refused = -ERANGE;
+        return false;
+      }
+      if (c.status == STATUS_NOT_PERCOLATOR) {
+        rep.objects_not_percolator++;
+        return true;
+      }
+      if (c.status != STATUS_OK) {
+        fail(pool + "/" + oid + ": gc_object_check status " + std::to_string(c.status), -EIO);
+        return true;
+      }
+      collected = true;
+      if (c.keys_examined > 0) saw_keys = true;
+      if (c.removed_writes > 0) removable_any = true;
+      rep.keys_examined += c.keys_examined;
+      if (c.locked_keys > 0) {
+        rep.keys_locked += c.locked_keys;
+        note(pool + "/" + oid + ": " + std::to_string(c.locked_keys) +
+             " key(s) locked at or below the safe point, from start_ts " +
+             std::to_string(c.min_locked_start_ts) + " (not collected)");
+      }
+      if (opts.dry_run) {
+        rep.versions_removed += c.removed_writes;
+        rep.data_removed += c.removed_data;
+      }
+      GcObjectOp wop;
+      wop.safe_point = esp;
+      wop.start_after = cursor;
+      wop.last = chk.last_key;
+      wop.max_keys = kGcObjectMaxKeys;
+      // Each call removes at least one record, and the check counted what is
+      // removable in this range, so more calls than that mean a reply that
+      // cannot be right (a record committed at or below the safe point since
+      // the check is the only legitimate extra, one call's worth).
+      uint64_t calls = 0;
+      for (bool go = !opts.dry_run && c.removed_writes > 0 && !chk.last_key.empty(); go;) {
+        if (++calls > uint64_t{c.removed_writes} + 1) {
+          fail(pool + "/" + oid + ": gc_object did not finish", -EIO);
+          return true;
+        }
+        GcObjectReply gr;
+        r = obj_write(io, oid, method::gc_object, wop, gr);
+        if (r == -ENOENT) return true; // removed meanwhile
+        if (r < 0) {
+          fail(pool + "/" + oid + ": gc_object", r);
+          return true;
+        }
+        if (gr.status == STATUS_SAFE_POINT_TOO_RECENT) {
+          note(pool + "/" + oid + ": the OSD refuses safe point " + std::to_string(esp) +
+               " as too recent (clocks disagree?)");
+          refused = -ERANGE;
+          return false;
+        }
+        if (gr.status != STATUS_OK) {
+          fail(pool + "/" + oid + ": gc_object status " + std::to_string(gr.status), -EIO);
+          return true;
+        }
+        rep.versions_removed += gr.removed_writes;
+        rep.data_removed += gr.removed_data;
+        go = gr.again;
+        if (go && gr.removed_writes == 0) {
+          fail(pool + "/" + oid + ": gc_object made no progress", -EIO);
+          return true;
+        }
+      }
+      if (!chk.more) break;
+      if (chk.last_key.empty() || chk.last_key <= cursor) {
+        fail(pool + "/" + oid + ": key scan made no progress", -EIO);
+        return true;
+      }
+      cursor = chk.last_key;
+    }
+    if (collected) rep.objects_collected++;
+    if (!collected || !opts.remove_empty_objects) return true;
+    // Directory entries go only with the records GC removes: an object that
+    // had keys and nothing to remove still has them.
+    if (saw_keys && !removable_any) return true;
+
+    bool empty = false, foreign = false;
+    uint64_t gc_safe_point = 0;
+    int r = looks_empty(io, oid, empty, foreign, gc_safe_point);
+    if (r == -ENOENT) return true;
+    if (r < 0) {
+      fail(pool + "/" + oid + ": inspect", r);
+      return true;
+    }
+    if (!empty) {
+      if (foreign) rep.objects_kept_foreign++;
+      return true;
+    }
+    if (removal_surely_too_recent(gc_safe_point)) {
+      rep.objects_kept_recent++;
+      return true;
+    }
+    RemoveIfEmptyOp rop;
+    rop.dry_run = opts.dry_run;
+    RemoveIfEmptyReply rr;
+    r = obj_write(io, oid, method::remove_if_empty, rop, rr);
+    if (r == -ENOENT) return true;
+    if (r < 0) {
+      fail(pool + "/" + oid + ": remove_if_empty", r);
+      return true;
+    }
+    if (rr.status == STATUS_OK) {
+      rep.objects_removed++;
+    } else if (rr.status == STATUS_FOREIGN_CONTENT) {
+      rep.objects_kept_foreign++;
+    } else if (rr.status == STATUS_EMPTY_TOO_RECENT) {
+      rep.objects_kept_recent++;
+    }
+    return true;
+  }
+
+  int run() {
+    rep = GcRunReport{};
+    rep.dry_run = opts.dry_run;
+    if (opts.pools.empty() || opts.keys_per_call == 0) return -EINVAL;
+    int r = choose_safe_point();
+    if (r < 0) return r;
+
+    // Pass 1. It has to have looked at every object: a lock it did not see
+    // could belong to a transaction whose records pass 2 then collects.
+    int refused = 0;
+    r = for_each_object([&](const std::string& pool, librados::IoCtx& io,
+                            const std::string& oid, const std::string& locator) {
+      return resolve_object(pool, io, oid, locator, refused);
+    });
+    if (refused < 0) return refused;
+    if (r < 0) {
+      if (first_err == 0) first_err = r;
+    }
+    rep.pass1_complete = (r == 0 && rep.objects_failed == 0);
+    if (!rep.pass1_complete) {
+      note("pass 1 did not examine every object: nothing collected");
+      return first_err ? first_err : -EIO;
+    }
+
+    // The effective safe point lies below every lock pass 1 could not
+    // resolve. Such a lock's primary may expire and be rolled back at any
+    // moment; its rollback record (at its start_ts) must survive pass 2, or
+    // its other locks could never be resolved again.
+    rep.effective_safe_point = rep.requested_safe_point;
+    if (rep.locks_unresolved > 0 &&
+        rep.min_unresolved_start_ts <= rep.effective_safe_point) {
+      rep.effective_safe_point = rep.min_unresolved_start_ts - 1;
+    }
+    if (rep.effective_safe_point == 0) {
+      note("no safe point below the unresolved locks: nothing collected");
+      return 0;
+    }
+
+    // Pass 2.
+    rep.pass2_ran = true;
+    r = for_each_object([&](const std::string& pool, librados::IoCtx& io,
+                            const std::string& oid, const std::string&) {
+      return collect_object(pool, io, oid, refused);
+    });
+    if (refused < 0) return refused;
+    if (r < 0 && first_err == 0) first_err = r;
+    return first_err;
+  }
+};
+
+int Client::gc_run(const GcRunOptions& opts, GcRunReport* out_report) {
+  GcRunReport local;
+  GcRunReport& rep = out_report ? *out_report : local;
+  GcRunner runner{*impl_, opts, rep};
+  return runner.run();
 }
 
 } // namespace rados::percolator
