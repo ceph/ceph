@@ -65,6 +65,20 @@ struct ClientConfig {
   bool enable_async_commit = true;
   bool enable_one_pc = true;
   bool auto_sync_after_fallback = true;
+
+  // Asynchronous submission (Client::run_async(), snapshot_get_async(),
+  // snapshot_scan_async()). Requests run on a pool of at most `async_threads`
+  // library threads, started on demand by the first submissions. At most
+  // `async_threads + async_queue_max` requests may be outstanding (accepted,
+  // completion not yet started); beyond that, submission fails with -EBUSY.
+  // 0 selects the default. See "Threading model" in librados-percolator.rst.
+  uint32_t async_threads = 16;
+  uint32_t async_queue_max = 64;
+  // A request that a worker picks up more than this many milliseconds after it
+  // was accepted is completed with -ETIMEDOUT without running (stats.outcome
+  // ABORTED), so that a backlog built up during an outage is shed instead of
+  // being started long after the caller gave up. 0 = no limit.
+  uint64_t async_queue_timeout_ms = 0;
 };
 
 struct TxnOptions {
@@ -94,6 +108,43 @@ struct GcStats {
 };
 
 class Client;
+class Txn;
+
+// ---- Asynchronous submission API types (see Client::run_async()) ----
+
+// Transaction body: called with a fresh Txn for every attempt, on a library
+// thread. Same contract as the function passed to Client::run().
+using TxnBody = std::function<int(Txn&)>;
+// Completion of run_async(): `r` and `stats` are what Client::run() would
+// have returned and stored in *out_stats.
+using TxnCompletion = std::function<void(int r, TxnStats stats)>;
+
+struct SnapshotGetResult {
+  ceph::bufferlist value;
+  bool found = false;
+  uint64_t read_ts = 0;
+  uint64_t commit_ts = 0;
+};
+using SnapshotGetCompletion = std::function<void(int r, SnapshotGetResult result)>;
+
+struct SnapshotScanResult {
+  std::map<std::string, ceph::bufferlist> items;
+  bool more = false;
+  uint64_t read_ts = 0;
+};
+using SnapshotScanCompletion = std::function<void(int r, SnapshotScanResult result)>;
+
+// Snapshot of the asynchronous worker pool, for monitoring and tests.
+struct AsyncPoolStats {
+  uint32_t threads = 0;              // worker threads started so far
+  uint32_t running = 0;              // requests whose body is executing
+  uint32_t queued = 0;               // accepted requests waiting for a worker
+  uint64_t submitted = 0;            // accepted submissions
+  uint64_t rejected_busy = 0;        // submissions refused with -EBUSY
+  uint64_t completed = 0;            // completions that have returned
+  uint64_t queue_timeouts = 0;       // requests expired in the queue (-ETIMEDOUT)
+  uint64_t completion_exceptions = 0; // completions that threw (swallowed)
+};
 
 /*
  * Multi-object RADOS ACID transaction using Snapshot Isolation (with optional
@@ -260,6 +311,10 @@ class CEPH_RADOS_PERCOLATOR_API Client {
 
   rados::tso::Client* tso_client() const;
 
+  // The Client's configuration (coordinator parameters after zero values were
+  // replaced by their defaults).
+  const ClientConfig& config() const;
+
   // Automatic Snapshot Isolation conflict-retry runner.
   // Never retries when TxnOutcome::UNKNOWN (commit outcome is ambiguous).
   template <typename Fn>
@@ -313,10 +368,66 @@ class CEPH_RADOS_PERCOLATOR_API Client {
     return last_err;
   }
 
+  // ---- Asynchronous (non-blocking) submission ----
+  //
+  // Each call returns at once. A negative return means the request was not
+  // accepted and its completion will never run: -EINVAL (empty body or
+  // completion), -EBUSY (async_threads + async_queue_max requests are already
+  // outstanding), -ESHUTDOWN (the Client is being destroyed), -EAGAIN (no
+  // worker thread could be started). On 0 the completion runs exactly once,
+  // on a library worker thread, never inside the submitting call.
+  //
+  // The work runs on a bounded pool of library threads where it may block
+  // (TSO failover, lock back-off), so a stuck TSO occupies at most
+  // `async_threads` threads and never the caller's. The number of requests in
+  // progress at the same time is bounded by `async_threads`.
+  //
+  // Lifetime: ~Client() refuses new submissions with -ESHUTDOWN, lets running
+  // requests finish (their completions get their real result), completes each
+  // request still queued once with -ESHUTDOWN, and returns only after every
+  // completion has returned. A body or completion may submit further requests
+  // (they never block; during destruction they get -ESHUTDOWN). A completion
+  // may destroy the Client; a body must not. Exceptions: see run_async().
+  // A request that waited longer than async_queue_timeout_ms for a worker is
+  // completed with -ETIMEDOUT without running.
+  //
+  // The body runs on a library thread: it must not use the caller's
+  // optional_yield or anything else bound to the caller's executor. Body and
+  // completion are stored in std::function and so must be copyable.
+
+  // Asynchronous counterpart of run(): runs `body` with automatic conflict
+  // retry (never retried once the outcome is TxnOutcome::UNKNOWN) and calls
+  // `on_complete(r, stats)`. If `body` throws, the attempt is abandoned
+  // uncommitted and r = -EIO (stats.outcome ABORTED); if the library itself
+  // throws, r = -EIO with stats.outcome UNKNOWN. An exception thrown by a
+  // completion is caught and counted (AsyncPoolStats::completion_exceptions);
+  // the worker carries on.
+  int run_async(TxnBody body,
+                TxnCompletion on_complete,
+                int max_retries = 20,
+                TxnOptions opts = {});
+
+  // Asynchronous snapshot_get() / snapshot_scan().
+  int snapshot_get_async(const std::string& pool,
+                         const std::string& oid,
+                         const std::string& key,
+                         SnapshotGetCompletion on_complete);
+  int snapshot_scan_async(const std::string& pool,
+                          const std::string& oid,
+                          const std::string& prefix,
+                          uint32_t max_items,
+                          SnapshotScanCompletion on_complete);
+
+  AsyncPoolStats async_stats() const;
+
  private:
   friend class Txn;
   struct Impl;
   std::unique_ptr<Impl> impl_;
+
+  // Asynchronous worker pool (PercolatorAsyncPool.h), held by Impl.
+  struct AsyncPool;
+  AsyncPool& async_pool() const;
 };
 
 } // namespace rados::percolator

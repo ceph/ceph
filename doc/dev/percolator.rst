@@ -319,6 +319,15 @@ Live Integration & Teuthology Suites
   256-account multi-PG bank workload mixing 1PC, Async Commit, and 2PC writers
   with ``alloc_read_ts()`` snapshot sum readers, JSONL operation logging, and
   an offline Herlihy–Wing External Consistency checker.
+* ``ceph_test_rados_percolator_async`` (``src/percolator/test_rados_percolator_async.cc``):
+  the non-blocking API (``Client::run_async()`` and its worker pool, see
+  ``PercolatorAsync.cc``) and the ``optional_yield`` adapter
+  ``src/percolator/percolator_async.h``: concurrent transfers with
+  exactly-once completions, submissions behind a live lock, ``-EBUSY``
+  back-pressure, the queue timeout, ``~Client()`` with queued work, exceptions, re-entrant
+  submission, a single-threaded ``io_context`` that keeps ticking while a
+  coroutine waits on a lock, and an outage of the timestamp service (the test
+  starts and kills its own ``ceph-tso``; ``--tso-bin``, ``--no-outage``).
 * ``qa/workunits/percolator/test_rados_percolator.py``:
   Self-contained harness validating replicated pools, 2+1 OMAP-enabled EC pools,
   and live ``ceph-tso`` ``SIGKILL`` failover mid-bank-workload.

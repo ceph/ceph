@@ -221,6 +221,175 @@ involved:
 ``max_items`` keys and sets ``out_more``; to page through a larger listing at
 a single snapshot, use ``begin_read_only()`` and ``Txn::scan()`` as above.
 
+Non-Blocking Submission
+-----------------------
+
+Every call above blocks its thread: on OSD round trips, on back-off while it
+waits for another transaction's lock, and on ``librados-tso``, which during a
+timestamp-service failover retries for up to ``tso_failover_timeout_ms``
+(30 seconds by default). A caller that runs on an event loop must not make
+those calls on the loop's thread. For such callers the ``Client`` offers a
+callback-based submission API:
+
+.. code-block:: cpp
+
+   // Asynchronous counterpart of run(): conflict retry, never retried once
+   // the outcome is TxnOutcome::UNKNOWN.
+   int Client::run_async(TxnBody body,                 // std::function<int(Txn&)>
+                         TxnCompletion on_complete,    // void(int r, TxnStats)
+                         int max_retries = 20,
+                         TxnOptions opts = {});
+   int Client::snapshot_get_async(const std::string& pool, const std::string& oid,
+                                  const std::string& key,
+                                  SnapshotGetCompletion on_complete);
+                                  // void(int r, SnapshotGetResult)
+   int Client::snapshot_scan_async(const std::string& pool, const std::string& oid,
+                                   const std::string& prefix, uint32_t max_items,
+                                   SnapshotScanCompletion on_complete);
+                                   // void(int r, SnapshotScanResult)
+   AsyncPoolStats Client::async_stats() const;
+
+``SnapshotGetResult`` carries ``value``, ``found``, ``read_ts`` and
+``commit_ts``; ``SnapshotScanResult`` carries ``items``, ``more`` and
+``read_ts``: the out-parameters of the blocking calls. The completion of
+``run_async()`` receives what ``run()`` would have returned and stored in
+``*out_stats``.
+
+The calls follow the librados aio convention. They return at once. A negative
+return means the request was **not** accepted and its completion will never
+run:
+
+* ``-EBUSY``: ``async_threads + async_queue_max`` requests are already
+  outstanding (see below).
+* ``-ESHUTDOWN``: the ``Client`` is being destroyed.
+* ``-EINVAL``: empty body or completion.
+* ``-EAGAIN``: no worker thread could be started.
+
+On ``0`` the completion runs exactly once, on a library thread, never inside
+the submitting call:
+
+.. code-block:: cpp
+
+   int r = cli.run_async(
+       [pool](Txn& txn) -> int {          // runs on a library thread
+         return txn.put_str(pool, "obj-a", "k", "v");
+       },
+       [](int r, TxnStats stats) {        // runs on a library thread, once
+         // hand the result back to the caller's own event loop here
+       });
+   if (r < 0) {
+     // not accepted (-EBUSY, -ESHUTDOWN, ...): the completion never runs
+   }
+
+With ``run_async()`` the body outlives the submitting call, so it must own
+what it uses (capture by value or by ``shared_ptr``). The body and the
+completion are stored in ``std::function``, so they must be copyable: wrap a
+move-only capture, for example in a ``shared_ptr``.
+
+Threading Model
+~~~~~~~~~~~~~~~
+
+* **Where the work runs.** Each ``Client`` owns a pool of at most
+  ``ClientConfig::async_threads`` worker threads (default 16). A ``Client``
+  that never submits asynchronously starts no thread; the first submissions
+  start workers one at a time, as requests find no idle worker. The body, the
+  whole commit protocol, lock back-off and every ``librados-tso`` call run on
+  a worker, where blocking is acceptable. The completion runs on the worker
+  that ran the request, right after it. Keep completions short: hand the
+  result to the caller's own executor or queue and return.
+* **What it does and does not give.** The submitting thread is never blocked,
+  and a stuck timestamp service or a crashed coordinator's lock can tie up at
+  most ``async_threads`` library threads, never the caller's. It does not
+  make the transaction logic asynchronous: every request in progress occupies
+  one worker for its whole duration, so **at most** ``async_threads``
+  **requests are in progress at once**; the rest wait in the queue.
+* **Bound.** At most ``async_threads + async_queue_max`` requests (default
+  16 + 64) are outstanding: accepted, completion not yet started. Beyond that,
+  submission fails at once with ``-EBUSY`` instead of building a backlog, for
+  example while the timestamp service is down.
+* **Queue timeout.** With ``ClientConfig::async_queue_timeout_ms`` set (0, the
+  default, means no limit), a request that a worker picks up more than that
+  long after it was accepted is completed with ``-ETIMEDOUT`` without running
+  its body (``stats.outcome == ABORTED``); ``AsyncPoolStats::queue_timeouts``
+  counts them. Requests already running are not interrupted.
+* **The caller's context.** Inside the body, the caller's ``optional_yield``
+  and anything else bound to the caller's executor must not be used, because
+  the body runs on a library thread; blocking calls made there take
+  ``null_yield``.
+* **Re-entrancy.** A body or a completion may submit further requests; that
+  never blocks. A body must not wait for a request it submitted itself: with
+  every worker doing the same, nothing would be left to run it.
+* **Exceptions.** If a body throws, the attempt is abandoned before commit
+  (nothing is written) and the completion gets ``-EIO`` with
+  ``stats.outcome == ABORTED``; the exception object is dropped. If the
+  library itself throws, the completion gets ``-EIO`` with outcome
+  ``UNKNOWN``. An exception thrown by a completion is caught and counted in
+  ``AsyncPoolStats::completion_exceptions``; the worker carries on.
+* **Destruction.** ``~Client()`` refuses new submissions with
+  ``-ESHUTDOWN``, lets the requests in progress finish (their completions get
+  their real result), completes every request still queued once with
+  ``-ESHUTDOWN`` without running its body, and returns only after every
+  completion has returned. It may therefore wait for as long as the slowest
+  request in progress (up to ``tso_failover_timeout_ms`` during an outage).
+  A completion may submit while the ``Client`` is being destroyed (it gets
+  ``-ESHUTDOWN``) and may destroy the ``Client`` itself: the remaining queued
+  requests are then completed with ``-ESHUTDOWN`` on that worker before the
+  destructor returns, and the worker exits after the completion returns. A
+  body must not destroy its ``Client``.
+* **Timestamp service.** In UDP mode, ``librados-tso`` keeps one socket per
+  calling thread; the fixed pool keeps their number bounded.
+
+Sizing the pool: ``async_threads`` must cover the requests that are normally
+in progress at once, about the request rate times the transaction latency
+(2,000 transactions per second at 5 ms each keep 10 workers busy), with room
+for requests that wait on locks. ``async_queue_max`` decides how long a
+request may wait before callers are told ``-EBUSY``: during a timestamp-service
+outage each request holds its worker for up to ``tso_failover_timeout_ms``, so
+the last queued request completes after about
+``(async_queue_max / async_threads + 1) * tso_failover_timeout_ms``. Keep the
+queue a small multiple of the thread count, and set
+``async_queue_timeout_ms`` to about the time after which callers give up (for
+RGW, below the client request timeout), so that a backlog built up during an
+outage is shed with ``-ETIMEDOUT`` instead of starting transactions nobody
+waits for any more. ``async_stats()`` reports the
+number of threads started, requests running and queued, and the counts of
+accepted, rejected and completed requests.
+
+Coroutine Callers (``optional_yield``)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Ceph's own Boost.Asio code (RGW) can use the in-tree, not installed, header
+``src/percolator/percolator_async.h``:
+
+.. code-block:: cpp
+
+   #include "percolator/percolator_async.h"
+
+   int r = rados::percolator::run(client, y, [&](Txn& txn) -> int {
+     return txn.put_str(pool, oid, key, value);
+   }, max_retries, opts, &stats);
+
+   r = rados::percolator::snapshot_get(client, y, pool, oid, key, bl, found);
+   r = rados::percolator::snapshot_scan(client, y, pool, oid, prefix, items,
+                                        max_items, &read_ts, &more);
+
+With a yield context in ``y``, the request is submitted asynchronously and the
+coroutine is suspended; it resumes on its own executor, and the pending
+request holds work on that executor so its ``io_context`` does not run out of
+work. With ``null_yield`` the blocking call is made. In both modes the
+arguments, results and out-parameters are those of the blocking calls, a
+body's exception propagates to the caller, and because the coroutine stays
+suspended until the request is done, the body may capture the caller's locals
+by reference. The body still runs on a library worker, not on the caller's
+executor: it must not use ``y`` (pass ``null_yield`` to blocking calls made
+in it), and like the completion it must be copyable. When the ``Client`` refuses the request (``-EBUSY``,
+``-ESHUTDOWN``), the call returns that error. Cancellation is not supported.
+The header also provides the Asio initiating functions ``async_run()``,
+``async_snapshot_get()`` and ``async_snapshot_scan()`` for any completion
+token.
+
+The C ABI has no asynchronous counterpart.
+
 Explicit Mode Control & Sharing an External TSO Client
 ------------------------------------------------------
 
@@ -363,3 +532,15 @@ Error Codes
 * ``-E2BIG`` — a read below a key's newest version had to pass more than
   65,536 rollback or lock records; read at a newer snapshot or collect the
   key's history.
+* ``-EBUSY`` — returned by an asynchronous submission when
+  ``async_threads + async_queue_max`` requests are already outstanding; the
+  request was not accepted.
+* ``-ETIMEDOUT`` (asynchronous requests) — also the completion of a request
+  that waited longer than ``async_queue_timeout_ms`` for a worker; its body
+  never ran.
+* ``-ESHUTDOWN`` — an asynchronous submission made while the ``Client`` is
+  being destroyed (not accepted), or the completion of a request that was
+  still queued when ``~Client()`` ran (its body never ran).
+* ``-EIO`` — also the result of an asynchronous request whose body threw
+  (outcome ``ABORTED``) or during which the library threw (outcome
+  ``UNKNOWN``).

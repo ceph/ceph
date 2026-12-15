@@ -12,6 +12,7 @@
 
 #include "rados/librados_percolator.hpp"
 #include "cls/percolator/cls_percolator_types.h"
+#include "PercolatorAsyncPool.h"
 
 #include <algorithm>
 #include <chrono>
@@ -107,6 +108,7 @@ struct Client::Impl {
 
   std::mutex io_mu_;
   std::unordered_map<std::string, librados::IoCtx> ioctxs_;
+  Client::AsyncPool async_pool_; // run_async() workers, started on first use
 
   Impl(librados::Rados* rados, rados::tso::Client* external_tso, ClientConfig cfg)
       : rados_(rados), tso_(external_tso), cfg_(std::move(cfg)) {
@@ -1392,7 +1394,9 @@ Client::Client(librados::Rados* rados, ClientConfig cfg)
 Client::Client(librados::Rados* rados, rados::tso::Client* external_tso, ClientConfig cfg)
     : impl_(std::make_unique<Impl>(rados, external_tso, std::move(cfg))) {}
 
-Client::~Client() = default;
+Client::~Client() {
+  impl_->async_pool_.shutdown(); // before any member goes away
+}
 
 int Client::begin(std::unique_ptr<Txn>& out_txn, TxnOptions opts) {
   auto timpl = std::make_unique<Txn::Impl>(impl_.get(), opts);
@@ -1495,6 +1499,14 @@ int Client::sync_object_max_ts(const std::string& pool, const std::string& oid) 
 
 rados::tso::Client* Client::tso_client() const {
   return impl_->tso_;
+}
+
+const ClientConfig& Client::config() const {
+  return impl_->cfg_;
+}
+
+Client::AsyncPool& Client::async_pool() const {
+  return impl_->async_pool_;
 }
 
 } // namespace rados::percolator

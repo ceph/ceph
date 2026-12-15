@@ -1,5 +1,6 @@
 set(librados_percolator_srcs
   PercolatorClient.cc
+  PercolatorAsync.cc
   librados_percolator_c.cc)
 
 add_library(rados-percolator ${CEPH_SHARED}
@@ -44,14 +45,29 @@ if(WITH_TESTS)
     librados
     Threads::Threads)
 
+  # Non-blocking API and the optional_yield adapter (percolator_async.h).
+  add_executable(ceph_test_rados_percolator_async
+    test_rados_percolator_async.cc)
+  target_include_directories(ceph_test_rados_percolator_async
+    PRIVATE
+      ${CMAKE_SOURCE_DIR}/src)
+  target_link_libraries(ceph_test_rados_percolator_async
+    rados-percolator
+    rados-tso
+    librados
+    Boost::context
+    Threads::Threads)
+
   install(TARGETS
     ceph_test_rados_percolator
     ceph_test_rados_percolator_bank
+    ceph_test_rados_percolator_async
     DESTINATION ${CMAKE_INSTALL_BINDIR})
 
   if(TARGET tests)
     add_dependencies(tests
       ceph_test_rados_percolator
-      ceph_test_rados_percolator_bank)
+      ceph_test_rados_percolator_bank
+      ceph_test_rados_percolator_async)
   endif()
 endif()
