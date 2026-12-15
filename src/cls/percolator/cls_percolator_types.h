@@ -1374,17 +1374,25 @@ struct ScanLocksOp {
   // that every lock scan happens when no transaction at or below the safe
   // point can prewrite any more (see doc/dev/percolator.rst).
   bool check_safe_point = false;
+  // v3: optional key prefix filter (empty => all keys). Note that max_ts is
+  // always raised to max_start_ts in the same OSD op regardless of prefix.
+  std::string prefix;
 
   void encode(ceph::bufferlist& bl) const {
-    wire::encode_envelope(bl, 2, 1, [&](ceph::bufferlist& b) {
+    const uint8_t v = prefix.empty() ? 2 : 3;
+    wire::encode_envelope(bl, v, 1, [&](ceph::bufferlist& b) {
       wire::put_u64(b, max_start_ts);
       wire::put_str(b, cursor);
       wire::put_u32(b, max_items);
       wire::put_bool(b, check_safe_point);
+      if (v >= 3) {
+        wire::put_str(b, prefix);
+      }
     });
   }
   bool decode(ceph::bufferlist::const_iterator& it) {
-    return wire::decode_envelope(it, 2, [&](uint8_t v, ceph::bufferlist::const_iterator& b) {
+    return wire::decode_envelope(it, 3, [&](uint8_t v, ceph::bufferlist::const_iterator& b) {
+      prefix.clear();
       if (!wire::get_u64(b, max_start_ts) ||
           !wire::get_str(b, cursor, kMaxLockCursorLen) ||
           !wire::get_u32(b, max_items)) {
@@ -1394,7 +1402,9 @@ struct ScanLocksOp {
         check_safe_point = false;
         return true;
       }
-      return wire::get_bool(b, check_safe_point);
+      if (!wire::get_bool(b, check_safe_point)) return false;
+      if (v < 3) return true;
+      return wire::get_str(b, prefix);
     });
   }
 };

@@ -882,6 +882,65 @@ struct Client::Impl {
     return 0;
   }
 
+  int scan_locks(const std::string& pool,
+                 const std::string& oid,
+                 uint64_t read_ts,
+                 std::vector<LockInfo>& out_locks,
+                 const std::string& prefix,
+                 uint32_t max_locks,
+                 bool* out_truncated) {
+    out_locks.clear();
+    if (out_truncated) *out_truncated = false;
+    if (pool.empty() || oid.empty() || read_ts == 0 || read_ts >= kMaxSafeTs ||
+        prefix.size() > kMaxKeyLen) {
+      return -EINVAL;
+    }
+    const size_t limit = std::max<uint32_t>(1, max_locks);
+    std::string cursor;
+    for (;;) {
+      ScanLocksOp op;
+      op.max_start_ts = read_ts;
+      op.cursor = cursor;
+      op.max_items = static_cast<uint32_t>(
+          std::min<size_t>(kMaxScanItems, limit - out_locks.size()));
+      op.check_safe_point = false;
+      op.prefix = prefix;
+
+      ScanLocksReply rep;
+      int r = exec_read_rpc(pool, oid, method::scan_locks, op, rep);
+      if (r == -ENOENT) {
+        return 0;
+      }
+      if (r < 0) return r;
+
+      for (auto& [k, lk] : rep.locks) {
+        LockInfo info;
+        info.key = std::move(k);
+        info.start_ts = lk.start_ts;
+        info.min_commit_ts = lk.min_commit_ts;
+        info.ttl_ms = lk.ttl_ms;
+        info.created_ms = lk.created_ms;
+        info.lock_type = lk.lock_type;
+        info.use_async_commit = lk.use_async_commit;
+        info.primary_pool = std::move(lk.primary.pool);
+        info.primary_oid = std::move(lk.primary.oid);
+        info.primary_key = std::move(lk.primary.key);
+        out_locks.push_back(std::move(info));
+        if (out_locks.size() >= limit) {
+          if (out_truncated) *out_truncated = rep.truncated;
+          return 0;
+        }
+      }
+      if (!rep.truncated) {
+        return 0;
+      }
+      if (rep.cursor.empty() || rep.cursor <= cursor) {
+        return -EIO;
+      }
+      cursor = std::move(rep.cursor);
+    }
+  }
+
   // A whole-second option of this client's configuration, in milliseconds.
   // The OSD options of the transaction age limit are meant to be set at the
   // global scope, so a client sees the values the OSDs use.
@@ -2377,6 +2436,16 @@ int Client::get_versions(const std::string& pool,
                          bool* out_has_more) {
   return impl_->get_versions(pool, oid, key, after_ts, until_ts, max_versions,
                              out_versions, out_has_more);
+}
+
+int Client::scan_locks(const std::string& pool,
+                       const std::string& oid,
+                       uint64_t read_ts,
+                       std::vector<LockInfo>& out_locks,
+                       const std::string& prefix,
+                       uint32_t max_locks,
+                       bool* out_truncated) {
+  return impl_->scan_locks(pool, oid, read_ts, out_locks, prefix, max_locks, out_truncated);
 }
 
 int Client::gc(const std::string& pool,

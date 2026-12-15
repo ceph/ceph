@@ -3185,6 +3185,7 @@ int cls_percolator_scan_locks(cls_method_context_t hctx, bufferlist* in, bufferl
     return -EINVAL;
   }
   if (!is_valid_ts(op.max_start_ts) ||
+      op.prefix.size() > kMaxKeyLen ||
       (!op.cursor.empty() && op.cursor.rfind("L:", 0) != 0)) {
     return -EINVAL;
   }
@@ -3193,10 +3194,10 @@ int cls_percolator_scan_locks(cls_method_context_t hctx, bufferlist* in, bufferl
     return -ERANGE;
   }
 
-  // Like a snapshot read at max_start_ts: once this has run, no Async Commit or
-  // 1PC transaction can commit on this object at or below it, so a lock that
-  // shows up later cannot belong to a transaction committed below the safe
-  // point the caller is about to collect at.
+  // CRITICAL (GC safe point & change-feed resolved timestamp invariant):
+  // Raise the Concurrency Manager's max_ts to max_start_ts in the SAME OSD op
+  // BEFORE inspecting L: keys, so no racing 1PC or Async Commit transaction
+  // can commit on this object at or below max_start_ts afterwards.
   cm_update_max_ts(hctx, op.max_start_ts);
 
   ScanLocksReply reply;
@@ -3220,12 +3221,13 @@ int cls_percolator_scan_locks(cls_method_context_t hctx, bufferlist* in, bufferl
       ++steps;
       start_after = lk_key;
       if (lk_key.size() < 11 || lk_key[10] != ':') continue;
+      std::string raw_k = lk_key.substr(11);
+      if (!op.prefix.empty() && raw_k.rfind(op.prefix, 0) != 0) continue;
       LockRecord lk;
       if (!wire::decode_full(bl, lk)) {
         return -EIO;
       }
       if (lk.start_ts > op.max_start_ts) continue;
-      std::string raw_k = lk_key.substr(11);
       total_bytes += raw_k.size() + bl.length();
       reply.locks.emplace_back(std::move(raw_k), lk.for_conflict_reply());
     }

@@ -397,6 +397,40 @@ CEPH_RADOS_PERCOLATOR_API void rados_percolator_free_versions(
     rados_percolator_version_t *versions,
     size_t count);
 
+typedef struct rados_percolator_lock_info {
+  char *key;
+  size_t key_len;
+  uint64_t start_ts;
+  uint64_t min_commit_ts;
+  uint64_t ttl_ms;
+  uint64_t created_ms;
+  uint8_t lock_type;
+  uint8_t use_async_commit;
+  char *primary_pool;
+  char *primary_oid;
+  char *primary_key;
+} rados_percolator_lock_info_t;
+
+/*
+ * List locks on `oid` with start_ts <= `read_ts` (optional `prefix` may be
+ * NULL or ""). Raises the object's Concurrency Manager max_ts to `read_ts`
+ * in the same OSD op. Release with rados_percolator_free_locks().
+ */
+CEPH_RADOS_PERCOLATOR_API int rados_percolator_scan_locks(
+    rados_percolator_client_t client,
+    const char *pool,
+    const char *oid,
+    uint64_t read_ts,
+    const char *prefix,
+    uint32_t max_locks,
+    rados_percolator_lock_info_t **out_locks,
+    size_t *out_count,
+    int *out_truncated);
+
+CEPH_RADOS_PERCOLATOR_API void rados_percolator_free_locks(
+    rados_percolator_lock_info_t *locks,
+    size_t count);
+
 CEPH_RADOS_PERCOLATOR_API void rados_percolator_free_buf(char *buf);
 
 #ifdef __cplusplus

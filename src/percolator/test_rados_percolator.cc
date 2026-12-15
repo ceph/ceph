@@ -5450,6 +5450,237 @@ int test_get_versions(Client& cli, librados::IoCtx& ioctx, const Args& args) {
   return 0;
 }
 
+// T45: scan_locks prefix filtering, C ABI, and targeted 1PC-vs-scan_locks max_ts race test.
+// Verifies that scan_locks raises the object's Concurrency Manager max_ts to read_ts
+// in the SAME OSD op, so no racing 1PC append can ever commit at or below a resolved
+// timestamp already promised by scan_locks.
+int test_scan_locks_and_one_pc_max_ts_race(Client& cli, librados::IoCtx& ioctx, const Args& args) {
+  const std::string& pool = args.pool;
+  const std::string oid = "t45.scan_locks";
+
+  // Part A: Prefix filtering ("v/" vs "w/") + C ABI
+  {
+    uint64_t ts1 = 0, ts2 = 0, ts3 = 0;
+    CHECK(cli.tso_client()->alloc_ts(ts1) == 0, "alloc ts1");
+    CHECK(cli.tso_client()->alloc_ts(ts2) == 0, "alloc ts2");
+    CHECK(cli.tso_client()->alloc_ts(ts3) == 0, "alloc ts3");
+
+    auto place_lock = [&](const std::string& k, uint64_t sts) -> int {
+      wire_cls::PrewriteOp pop;
+      pop.primary = {pool, oid, k};
+      pop.start_ts = sts;
+      pop.ttl_ms = 5000;
+      wire_cls::PrewriteMutation m;
+      m.key = k;
+      m.lock_type = wire_cls::LOCK_PUT;
+      m.value.append("locked");
+      pop.mutations.push_back(m);
+      wire_cls::PrewriteReply prep;
+      CHECK(raw_cls_write(ioctx, oid, wire_cls::method::prewrite, pop, prep) == 0 &&
+            prep.status == wire_cls::STATUS_OK, "raw place_lock " << k);
+      return 0;
+    };
+    if (place_lock("v/s1", ts1)) return 1;
+    if (place_lock("w/s1", ts2)) return 1;
+    if (place_lock("v/s2", ts3)) return 1;
+
+    uint64_t read_ts = 0;
+    CHECK(cli.tso_client()->alloc_read_ts(read_ts) == 0, "alloc read_ts");
+
+    std::vector<LockInfo> v_locks;
+    CHECK(cli.scan_locks(pool, oid, read_ts, v_locks, "v/") == 0, "scan_locks prefix v/");
+    CHECK(v_locks.size() == 2, "expected 2 locks under v/, got " << v_locks.size());
+    for (const auto& lk : v_locks) {
+      CHECK(lk.key.rfind("v/", 0) == 0, "unexpected non-v/ key: " << lk.key);
+      CHECK(lk.primary_pool == pool && lk.primary_oid == oid && lk.primary_key == lk.key,
+            "primary mismatch for " << lk.key);
+    }
+
+    std::vector<LockInfo> all_locks;
+    CHECK(cli.scan_locks(pool, oid, read_ts, all_locks) == 0, "scan_locks all");
+    CHECK(all_locks.size() == 3, "expected 3 total locks, got " << all_locks.size());
+
+    // C ABI scan_locks with prefix
+    {
+      rados_t cluster = nullptr;
+      CHECK(::rados_create(&cluster, "admin") == 0, "c rados_create");
+      CHECK(::rados_conf_read_file(cluster, args.conf.empty() ? nullptr : args.conf.c_str()) == 0,
+            "c conf_read_file");
+      if (!args.keyring.empty()) {
+        (void)::rados_conf_set(cluster, "keyring", args.keyring.c_str());
+      }
+      CHECK(::rados_connect(cluster) == 0, "c rados_connect");
+      rados_percolator_client_options_t copts;
+      ::rados_percolator_client_options_init(&copts);
+      copts.tso_domain = args.tso_domain.c_str();
+      rados_percolator_client_t ccli = nullptr;
+      CHECK(::rados_percolator_client_create(cluster, &copts, &ccli) == 0, "c client_create");
+
+      rados_percolator_lock_info_t* clocks = nullptr;
+      size_t ccount = 0;
+      int ctrunc = 0;
+      CHECK(::rados_percolator_scan_locks(
+                ccli, pool.c_str(), oid.c_str(), read_ts, "v/", 100,
+                &clocks, &ccount, &ctrunc) == 0, "c scan_locks");
+      CHECK(ccount == 2 && ctrunc == 0, "c scan_locks count mismatch");
+      ::rados_percolator_free_locks(clocks, ccount);
+      ::rados_percolator_client_destroy(ccli);
+      ::rados_shutdown(cluster);
+    }
+
+    // Clean up test locks via rollback
+    for (auto [k, sts] : std::vector<std::pair<std::string, uint64_t>>{
+             {"v/s1", ts1}, {"w/s1", ts2}, {"v/s2", ts3}}) {
+      wire_cls::RollbackOp rop;
+      rop.keys = {k};
+      rop.start_ts = sts;
+      wire_cls::RollbackReply rrep;
+      CHECK(raw_cls_write(ioctx, oid, wire_cls::method::rollback, rop, rrep) == 0, "cleanup rb");
+    }
+  }
+
+  // Part B: Deterministic 1PC-vs-scan_locks max_ts invariant!
+  // A 1PC transaction started at start_ts < T whose prewrite hits the OSD AFTER
+  // scan_locks(read_ts=T) MUST commit strictly above T because scan_locks raised
+  // the object's Concurrency Manager max_ts to T in the same OSD op.
+  const std::string race_oid = "t45.one_pc_race";
+  {
+    std::unique_ptr<Txn> seed;
+    CHECK(cli.begin(seed) == 0 && seed->put_str(pool, race_oid, "v/init", "0") == 0 &&
+          seed->commit() == 0, "seed race_oid");
+    CHECK(cli.sync_object_max_ts(pool, race_oid) == 0, "sync_object_max_ts");
+  }
+  {
+    std::unique_ptr<Txn> t;
+    CHECK(cli.begin(t) == 0, "begin 1pc txn before scan_locks");
+    const uint64_t writer_start_ts = t->start_ts();
+    CHECK(t->put_str(pool, race_oid, "v/det", "payload") == 0, "buffer 1pc put");
+
+    // Advance TSO well past writer_start_ts and run scan_locks at T
+    uint64_t scan_ts = 0;
+    for (int i = 0; i < 4; ++i) {
+      CHECK(cli.tso_client()->alloc_ts(scan_ts) == 0, "advance tso");
+    }
+    CHECK(scan_ts > writer_start_ts, "scan_ts must exceed writer_start_ts");
+
+    std::vector<LockInfo> locks;
+    CHECK(cli.scan_locks(pool, race_oid, scan_ts, locks, "v/") == 0, "scan_locks deterministic");
+    CHECK(locks.empty(), "expected no locks during deterministic 1PC race check");
+
+    // Now commit `t`: even though writer_start_ts < scan_ts, the OSD's max_ts was
+    // raised to scan_ts by scan_locks, so commit_ts MUST be strictly > scan_ts!
+    CHECK(t->commit() == 0, "commit 1pc txn after scan_locks");
+    CHECK(t->stats().commit_ts > scan_ts,
+          "INVARIANT VIOLATION: 1PC txn committed at " << t->stats().commit_ts
+          << " <= scan_locks read_ts " << scan_ts);
+  }
+
+  // Part C: Concurrent multi-threaded 1PC writers racing with scan_locks!
+  {
+    std::atomic<bool> stop{false};
+    std::atomic<uint64_t> one_pc_commits{0};
+    std::atomic<uint64_t> total_commits{0};
+    std::atomic<uint64_t> violations{0};
+    std::mutex barrier_mu;
+    uint64_t max_promised_resolved = 0;
+
+    // 4 concurrent writers continuously committing single-object 1PC appends on v/w<i>
+    std::vector<std::thread> writers;
+    for (int w = 0; w < 4; ++w) {
+      writers.emplace_back([&, w]() {
+        const std::string wk = "v/w" + std::to_string(w);
+        int seq = 0;
+        while (!stop.load(std::memory_order_relaxed)) {
+          std::unique_ptr<Txn> t;
+          if (cli.begin(t) != 0) continue;
+          if (t->put_str(pool, race_oid, wk, std::to_string(++seq)) != 0) continue;
+          // Snapshot the highest resolved_ts already promised BEFORE this commit starts!
+          uint64_t promised_before_commit = 0;
+          {
+            std::lock_guard lk(barrier_mu);
+            promised_before_commit = max_promised_resolved;
+          }
+          if (t->commit() == 0) {
+            total_commits.fetch_add(1, std::memory_order_relaxed);
+            if (t->stats().used_one_pc) {
+              one_pc_commits.fetch_add(1, std::memory_order_relaxed);
+            }
+            if (t->stats().commit_ts <= promised_before_commit) {
+              violations.fetch_add(1, std::memory_order_relaxed);
+            }
+          }
+        }
+      });
+    }
+
+    // Feed thread runs 120 tight scan_locks + get_versions verification rounds
+    uint64_t prev_resolved = 0;
+    std::map<std::string, uint64_t> seen_max_cts;
+    for (int round = 0; round < 120; ++round) {
+      uint64_t read_ts = 0;
+      CHECK(cli.tso_client()->alloc_read_ts(read_ts) == 0, "feed alloc_read_ts");
+      std::vector<LockInfo> locks;
+      CHECK(cli.scan_locks(pool, race_oid, read_ts, locks, "v/") == 0, "feed scan_locks");
+      uint64_t R = read_ts;
+      for (const auto& lk : locks) {
+        if (lk.start_ts <= read_ts && lk.start_ts > 0) {
+          R = std::min(R, lk.start_ts - 1);
+        }
+      }
+      if (R < prev_resolved) R = prev_resolved;
+      {
+        std::lock_guard lk(barrier_mu);
+        if (R > max_promised_resolved) max_promised_resolved = R;
+      }
+      // Every version committed after prev_resolved up to R must never appear with
+      // commit_ts <= prev_resolved when read later!
+      for (int w = 0; w < 4; ++w) {
+        const std::string wk = "v/w" + std::to_string(w);
+        const uint64_t after = seen_max_cts[wk];
+        if (R > after) {
+          std::vector<KeyVersion> vers;
+          CHECK(cli.get_versions(pool, race_oid, wk, after, R, 1000, vers) == 0,
+                "feed get_versions");
+          for (const auto& kv : vers) {
+            CHECK(kv.commit_ts > prev_resolved || kv.commit_ts <= after,
+                  "LATE COMMIT VIOLATION on " << wk << ": commit_ts=" << kv.commit_ts
+                  << " <= prev_resolved=" << prev_resolved);
+            seen_max_cts[wk] = std::max(seen_max_cts[wk], kv.commit_ts);
+          }
+        }
+      }
+      prev_resolved = R;
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+
+    stop.store(true, std::memory_order_relaxed);
+    for (auto& th : writers) th.join();
+
+    // Final catch-up pass: check that NO writer produced a late version <= prev_resolved!
+    uint64_t final_ts = 0;
+    CHECK(cli.tso_client()->alloc_read_ts(final_ts) == 0, "final_ts");
+    for (int w = 0; w < 4; ++w) {
+      const std::string wk = "v/w" + std::to_string(w);
+      const uint64_t after = seen_max_cts[wk];
+      std::vector<KeyVersion> tail;
+      CHECK(cli.get_versions(pool, race_oid, wk, after, final_ts, 10000, tail) == 0,
+            "final get_versions");
+      for (const auto& kv : tail) {
+        CHECK(kv.commit_ts > prev_resolved,
+              "LATE COMMIT ESCAPED RESOLVED_TS on " << wk << ": commit_ts=" << kv.commit_ts
+              << " <= prev_resolved=" << prev_resolved);
+      }
+    }
+
+    CHECK(violations.load() == 0, "1PC commits violated scan_locks max_ts invariant!");
+    CHECK(one_pc_commits.load() > 0, "expected real 1PC commits during race test");
+    std::cout << "  PASS T45: scan_locks (prefix filter, C ABI, deterministic & concurrent 1PC "
+                 "max_ts race: " << total_commits.load() << " commits, "
+              << one_pc_commits.load() << " 1PC, 0 violations)\n";
+  }
+  return 0;
+}
+
 } // anonymous namespace
 
 int main(int argc, char** argv) {
@@ -5544,9 +5775,10 @@ int main(int argc, char** argv) {
   if (!rc && sel(42)) rc = test_seq_layouts(cli, ioctx, args.pool);
   if (!rc && sel(43)) rc = test_paged_scan_list_keys_resolve_and_ns(cli, args.pool);
   if (!rc && sel(44)) rc = test_get_versions(cli, ioctx, args);
+  if (!rc && sel(45)) rc = test_scan_locks_and_one_pc_max_ts_race(cli, ioctx, args);
 
   if (rc == 0 && args.only.empty()) {
-    std::cout << "{\"mode\":\"unit\",\"status\":\"PASS\",\"tests_passed\":44,\"pool\":\""
+    std::cout << "{\"mode\":\"unit\",\"status\":\"PASS\",\"tests_passed\":45,\"pool\":\""
               << args.pool << "\",\"tso_domain\":\"" << args.tso_domain << "\"}\n";
   }
   return rc;

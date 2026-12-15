@@ -877,6 +877,84 @@ int rados_percolator_get_versions(
   }
 }
 
+void rados_percolator_free_locks(
+    rados_percolator_lock_info_t* locks,
+    size_t count) {
+  if (!locks) return;
+  for (size_t i = 0; i < count; ++i) {
+    std::free(locks[i].key);
+    std::free(locks[i].primary_pool);
+    std::free(locks[i].primary_oid);
+    std::free(locks[i].primary_key);
+  }
+  std::free(locks);
+}
+
+int rados_percolator_scan_locks(
+    rados_percolator_client_t client,
+    const char* pool,
+    const char* oid,
+    uint64_t read_ts,
+    const char* prefix,
+    uint32_t max_locks,
+    rados_percolator_lock_info_t** out_locks,
+    size_t* out_count,
+    int* out_truncated) {
+  if (!client || !pool || !oid || read_ts == 0 || !out_locks || !out_count) {
+    return -EINVAL;
+  }
+  *out_locks = nullptr;
+  *out_count = 0;
+  if (out_truncated) *out_truncated = 0;
+  auto dup_str = [](const std::string& s) -> char* {
+    char* p = static_cast<char*>(std::malloc(s.size() + 1));
+    if (!p) return nullptr;
+    if (!s.empty()) std::memcpy(p, s.data(), s.size());
+    p[s.size()] = '\0';
+    return p;
+  };
+  try {
+    auto* h = static_cast<CClientHandle*>(client);
+    std::vector<rados::percolator::LockInfo> locks;
+    bool trunc = false;
+    int r = h->client->scan_locks(pool, oid, read_ts, locks,
+                                  prefix ? std::string(prefix) : std::string(),
+                                  max_locks, &trunc);
+    if (r < 0) return r;
+    if (!locks.empty()) {
+      auto* arr = static_cast<rados_percolator_lock_info_t*>(
+          std::calloc(locks.size(), sizeof(rados_percolator_lock_info_t)));
+      if (!arr) return -ENOMEM;
+      for (size_t i = 0; i < locks.size(); ++i) {
+        arr[i].key = dup_str(locks[i].key);
+        arr[i].key_len = locks[i].key.size();
+        arr[i].start_ts = locks[i].start_ts;
+        arr[i].min_commit_ts = locks[i].min_commit_ts;
+        arr[i].ttl_ms = locks[i].ttl_ms;
+        arr[i].created_ms = locks[i].created_ms;
+        arr[i].lock_type = locks[i].lock_type;
+        arr[i].use_async_commit = locks[i].use_async_commit ? 1 : 0;
+        arr[i].primary_pool = dup_str(locks[i].primary_pool);
+        arr[i].primary_oid = dup_str(locks[i].primary_oid);
+        arr[i].primary_key = dup_str(locks[i].primary_key);
+        if (!arr[i].key || !arr[i].primary_pool || !arr[i].primary_oid ||
+            !arr[i].primary_key) {
+          rados_percolator_free_locks(arr, i + 1);
+          return -ENOMEM;
+        }
+      }
+      *out_locks = arr;
+      *out_count = locks.size();
+    }
+    if (out_truncated) *out_truncated = trunc ? 1 : 0;
+    return 0;
+  } catch (const std::bad_alloc&) {
+    return -ENOMEM;
+  } catch (...) {
+    return -EIO;
+  }
+}
+
 void rados_percolator_free_buf(char* buf) {
   std::free(buf);
 }

@@ -141,6 +141,19 @@ struct KeyVersion {
   ceph::bufferlist value;
 };
 
+struct LockInfo {
+  std::string key;
+  uint64_t start_ts = 0;
+  uint64_t min_commit_ts = 0;
+  uint64_t ttl_ms = 0;
+  uint64_t created_ms = 0;
+  uint8_t lock_type = 0;
+  bool use_async_commit = false;
+  std::string primary_pool;
+  std::string primary_oid;
+  std::string primary_key;
+};
+
 struct GcStats {
   uint32_t removed_writes = 0;
   uint32_t removed_data = 0;
@@ -597,6 +610,18 @@ class CEPH_RADOS_PERCOLATOR_API Client {
                    uint32_t max_versions,
                    std::vector<KeyVersion>& out_versions,
                    bool* out_has_more = nullptr);
+
+  // List locks held on `oid` with start_ts <= `read_ts` (optionally filtered by
+  // key `prefix`). Executes on the PG primary and raises the object's
+  // Concurrency Manager max_ts to `read_ts` in the same OSD op, guaranteeing no
+  // later 1PC or Async Commit transaction can commit at or below `read_ts`.
+  int scan_locks(const std::string& pool,
+                 const std::string& oid,
+                 uint64_t read_ts,
+                 std::vector<LockInfo>& out_locks,
+                 const std::string& prefix = std::string(),
+                 uint32_t max_locks = 1000,
+                 bool* out_truncated = nullptr);
 
   // Garbage-collect obsolete MVCC write/data versions at or below `safe_point`.
   // `safe_point` must be older than the start_ts of every transaction that is
