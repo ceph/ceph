@@ -25,6 +25,7 @@
 #include "rgw_iceberg_gc.h"
 #include "rgw_iceberg_io.h"
 #include "rgw_iceberg_types.h"
+#include "rgw_stream_types.h"
 #include "rgw_sal_fwd.h"
 
 namespace rgw::iceberg {
@@ -81,6 +82,25 @@ struct CommitTableResult {
   std::string metadata_json;
   uint64_t commit_ts = 0;
   EntityRecord entity;
+};
+
+// Prerequisite 4: Extra Percolator write executed atomically inside the same
+// transaction as an internal table metadata commit (e.g., stream watermarks +
+// flush state committed together with an Iceberg append snapshot).
+struct ExtraPercolatorWrite {
+  std::string pool;
+  std::string oid;
+  std::string key;
+  ceph::buffer::list value;
+  bool is_delete = false;
+  rados::percolator::AssertMode assert_mode = rados::percolator::AssertMode::NONE;
+
+  // Optional read-check before writing: read (pool, oid, key) in the same txn
+  // and abort with 409 Conflict if presence or bytes differ from expected.
+  bool check_existing = false;
+  bool expected_found = false;
+  bool check_bytes = false;
+  ceph::buffer::list expected_value;
 };
 
 struct MultiTableCommitItem {
@@ -302,6 +322,23 @@ public:
                             CommitTableResult& out_res,
                             AuditInfo* audit = nullptr);
 
+  // Prerequisite 4: Internal commit entry point for flusher/system callers.
+  // Runs Iceberg requirements + updates, writes the new metadata file, and
+  // commits both the table pointer and all `extra_writes` in ONE Percolator
+  // transaction. Returns commit_ts in out_res.commit_ts and the authoritative
+  // TxnOutcome (after resolve_txn_status if initially UNKNOWN).
+  CatalogError commit_table_internal(const DoutPrefixProvider* dpp,
+                                     const std::string& table_bucket_uuid,
+                                     const std::string& tenant,
+                                     const std::string& backing_bucket_name,
+                                     const std::vector<std::string>& ns_levels,
+                                     const std::string& table_name,
+                                     const std::string& commit_req_json,
+                                     const std::vector<ExtraPercolatorWrite>& extra_writes,
+                                     optional_yield y,
+                                     CommitTableResult& out_res,
+                                     rados::percolator::TxnOutcome* out_outcome = nullptr);
+
   CatalogError commit_transaction(const DoutPrefixProvider* dpp,
                                   const CallerContext& caller,
                                   const std::string& tb_ref,
@@ -395,6 +432,12 @@ private:
                        const std::string& oid,
                        const std::string& prefix,
                        bool& out_has_any);
+
+  // Prerequisite 5: Returns true if table_uuid has any OPEN stream or any
+  // uncommitted FINALIZED pending stream across its state shards.
+  int table_has_active_streams(rados::percolator::Txn& txn,
+                               const std::string& table_uuid,
+                               bool& out_has_active);
 
   // Check if a page token read_ts is still valid against GC safe_point.
   CatalogError validate_page_token_ts(uint64_t read_ts);

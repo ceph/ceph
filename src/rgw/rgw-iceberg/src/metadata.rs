@@ -624,6 +624,79 @@ pub fn parse_metadata_summary(metadata_json: &str) -> Result<SummaryOutput, Meta
     })
 }
 
+fn check_struct_streaming_compat(
+    old_st: &iceberg::spec::StructType,
+    new_st: &iceberg::spec::StructType,
+) -> Result<(), String> {
+    use iceberg::spec::Type;
+
+    // Every field in old_st must still exist in new_st with identical id, name, required, and type.
+    for old_f in old_st.fields() {
+        let new_f = new_st.field_by_id(old_f.id).ok_or_else(|| {
+            format!(
+                "Cannot drop column '{}' (id={}) while table has active write streams",
+                old_f.name, old_f.id
+            )
+        })?;
+        if new_f.name != old_f.name {
+            return Err(format!(
+                "Cannot rename column '{}' to '{}' (id={}) while table has active write streams",
+                old_f.name, new_f.name, old_f.id
+            ));
+        }
+        if new_f.required != old_f.required {
+            return Err(format!(
+                "Cannot change nullability of column '{}' (id={}) while table has active write streams",
+                old_f.name, old_f.id
+            ));
+        }
+        match (old_f.field_type.as_ref(), new_f.field_type.as_ref()) {
+            (Type::Struct(os), Type::Struct(ns)) => {
+                check_struct_streaming_compat(os, ns)?;
+            }
+            (ot, nt) => {
+                if ot != nt {
+                    return Err(format!(
+                        "Cannot change type of column '{}' (id={}) from {:?} to {:?} while table has active write streams",
+                        old_f.name, old_f.id, ot, nt
+                    ));
+                }
+            }
+        }
+    }
+
+    // Any newly added field must be optional (required == false).
+    for new_f in new_st.fields() {
+        if old_st.field_by_id(new_f.id).is_none() && new_f.required {
+            return Err(format!(
+                "Cannot add required column '{}' (id={}) while table has active write streams",
+                new_f.name, new_f.id
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Prerequisite 5: Verify that a schema transition only adds optional columns
+/// (no drop, rename, type promotion, nullability change, or required column addition).
+pub fn check_streaming_schema_compat(
+    old_metadata_json: &str,
+    new_metadata_json: &str,
+) -> Result<(), MetaError> {
+    let old_meta: TableMetadata = serde_json::from_str(old_metadata_json)
+        .map_err(|e| MetaError::internal(format!("Invalid old TableMetadata JSON: {e}")))?;
+    let new_meta: TableMetadata = serde_json::from_str(new_metadata_json)
+        .map_err(|e| MetaError::internal(format!("Invalid new TableMetadata JSON: {e}")))?;
+
+    let old_schema = old_meta.current_schema();
+    let new_schema = new_meta.current_schema();
+    if old_schema == new_schema {
+        return Ok(());
+    }
+    check_struct_streaming_compat(old_schema.as_struct(), new_schema.as_struct())
+        .map_err(|msg| MetaError::conflict("CommitFailedException", msg))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -797,6 +870,111 @@ mod tests {
             .unwrap_err();
         assert_eq!(dup.code, 409);
         assert_eq!(dup.error_type, "AlreadyExistsException");
+    }
+
+    #[test]
+    fn test_streaming_schema_compat_guard() {
+        let uuid = Uuid::new_v4().to_string();
+        let loc = format!("s3://s3t-bucket/{uuid}");
+        let created = create_table_metadata(sample_create_json(), &loc, &uuid, 2).unwrap();
+
+        // Adding optional column -> allowed
+        let add_opt = r#"{
+            "requirements": [],
+            "updates": [
+                {
+                    "action": "add-schema",
+                    "schema": {
+                        "type": "struct",
+                        "schema-id": 1,
+                        "fields": [
+                            {"id": 1, "name": "id", "required": true, "type": "long"},
+                            {"id": 2, "name": "amount", "required": false, "type": "double"},
+                            {"id": 3, "name": "note", "required": false, "type": "string"}
+                        ]
+                    },
+                    "last-column-id": 3
+                },
+                {"action": "set-current-schema", "schema-id": -1}
+            ]
+        }"#;
+        let opt_res = commit_table_updates(Some(&created.metadata_json), None, add_opt, &loc, None).unwrap();
+        check_streaming_schema_compat(&created.metadata_json, &opt_res.metadata_json).unwrap();
+
+        // Adding required column -> 409 Conflict
+        let add_req = r#"{
+            "requirements": [],
+            "updates": [
+                {
+                    "action": "add-schema",
+                    "schema": {
+                        "type": "struct",
+                        "schema-id": 1,
+                        "fields": [
+                            {"id": 1, "name": "id", "required": true, "type": "long"},
+                            {"id": 2, "name": "amount", "required": false, "type": "double"},
+                            {"id": 3, "name": "req_col", "required": true, "type": "string"}
+                        ]
+                    },
+                    "last-column-id": 3
+                },
+                {"action": "set-current-schema", "schema-id": -1}
+            ]
+        }"#;
+        let req_res = commit_table_updates(Some(&created.metadata_json), None, add_req, &loc, None).unwrap();
+        assert_eq!(
+            check_streaming_schema_compat(&created.metadata_json, &req_res.metadata_json).unwrap_err().code,
+            409
+        );
+
+        // Renaming column -> 409 Conflict
+        let rename_col = r#"{
+            "requirements": [],
+            "updates": [
+                {
+                    "action": "add-schema",
+                    "schema": {
+                        "type": "struct",
+                        "schema-id": 1,
+                        "fields": [
+                            {"id": 1, "name": "id", "required": true, "type": "long"},
+                            {"id": 2, "name": "total_amount", "required": false, "type": "double"}
+                        ]
+                    },
+                    "last-column-id": 2
+                },
+                {"action": "set-current-schema", "schema-id": -1}
+            ]
+        }"#;
+        let ren_res = commit_table_updates(Some(&created.metadata_json), None, rename_col, &loc, None).unwrap();
+        assert_eq!(
+            check_streaming_schema_compat(&created.metadata_json, &ren_res.metadata_json).unwrap_err().code,
+            409
+        );
+
+        // Dropping column -> 409 Conflict
+        let drop_col = r#"{
+            "requirements": [],
+            "updates": [
+                {
+                    "action": "add-schema",
+                    "schema": {
+                        "type": "struct",
+                        "schema-id": 1,
+                        "fields": [
+                            {"id": 1, "name": "id", "required": true, "type": "long"}
+                        ]
+                    },
+                    "last-column-id": 2
+                },
+                {"action": "set-current-schema", "schema-id": -1}
+            ]
+        }"#;
+        let drp_res = commit_table_updates(Some(&created.metadata_json), None, drop_col, &loc, None).unwrap();
+        assert_eq!(
+            check_streaming_schema_compat(&created.metadata_json, &drp_res.metadata_json).unwrap_err().code,
+            409
+        );
     }
 
     #[test]

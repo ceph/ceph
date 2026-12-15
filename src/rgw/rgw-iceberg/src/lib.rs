@@ -228,6 +228,31 @@ pub unsafe extern "C" fn rgw_iceberg_parse_metadata_summary(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn rgw_iceberg_check_streaming_schema_compat(
+    old_metadata_json: *const c_char,
+    new_metadata_json: *const c_char,
+    out_error_message: *mut *mut c_char,
+) -> i32 {
+    if !out_error_message.is_null() {
+        *out_error_message = ptr::null_mut();
+    }
+    let res = (|| {
+        let old_j = cstr_to_req(old_metadata_json, "old_metadata_json")?;
+        let new_j = cstr_to_req(new_metadata_json, "new_metadata_json")?;
+        metadata::check_streaming_schema_compat(old_j, new_j)
+    })();
+    match res {
+        Ok(()) => 0,
+        Err(err) => {
+            if !out_error_message.is_null() {
+                *out_error_message = to_c_string(err.message);
+            }
+            err.code
+        }
+    }
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn rgw_iceberg_free_string(s: *mut c_char) {
     if !s.is_null() {
         let _ = CString::from_raw(s);

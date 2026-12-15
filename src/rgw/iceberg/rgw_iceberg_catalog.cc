@@ -2293,6 +2293,37 @@ CatalogError CatalogService::commit_table(
       const std::string new_meta_key = fmt::format("{}/metadata/{}", new_uuid, next_fname);
       const std::string new_meta_location = fmt::format("{}/metadata/{}", managed_location, next_fname);
 
+      // Prerequisite 5: While a table has OPEN or uncommitted FINALIZED streams,
+      // reject any schema change other than adding optional columns with 409.
+      if (found) {
+        bool has_active = false;
+        int sr = table_has_active_streams(*txn, cur_ent.table_uuid, has_active);
+        if (sr < 0) {
+          if ((sr == -ECANCELED || sr == -EAGAIN) && attempt + 1 < max_retries) {
+            if (perf_) perf_->inc(l_rgw_iceberg_retries);
+            std::this_thread::sleep_for(std::chrono::milliseconds(2 + (attempt % 5) * 3));
+            continue;
+          }
+          return CatalogError::internal(
+              fmt::format("Failed to check active write streams: {}", cpp_strerror(-sr)));
+        }
+        if (has_active) {
+          char* compat_err = nullptr;
+          int32_t crc = rgw_iceberg_check_streaming_schema_compat(
+              cur_meta_json.c_str(), new_meta_json.c_str(), &compat_err);
+          std::string compat_msg = compat_err ? compat_err : "";
+          if (compat_err) rgw_iceberg_free_string(compat_err);
+          if (crc != RGW_ICEBERG_OK) {
+            if (perf_) perf_->inc(l_rgw_iceberg_conflicts);
+            return CatalogError::conflict(
+                "CommitFailedException",
+                compat_msg.empty()
+                    ? "Incompatible schema update while table has active write streams"
+                    : std::move(compat_msg));
+          }
+        }
+      }
+
       // Write new metadata JSON file exclusively before Percolator commit.
       int wr = obj_store_->write_metadata_json_exclusive(
           dpp, tb.tenant, tb.backing_bucket_name, new_meta_key, new_meta_json, null_yield);
@@ -2446,6 +2477,266 @@ CatalogError CatalogService::commit_table(
   });
 }
 
+int CatalogService::table_has_active_streams(
+    rados::percolator::Txn& txn,
+    const std::string& table_uuid,
+    bool& out_has_active) {
+  out_has_active = false;
+  ceph::buffer::list fval;
+  bool ffound = false;
+  int r = txn.get(pool_spec_, stream_shard_oid(table_uuid, 0), flush_state_key(), fval, ffound);
+  if (r == -ENOENT) {
+    return 0;
+  }
+  if (r < 0) {
+    return r;
+  }
+  if (!ffound) {
+    return 0;
+  }
+  FlushStateRecord fstate;
+  try {
+    auto it = fval.cbegin();
+    decode(fstate, it);
+  } catch (const ceph::buffer::error&) {
+    return -EIO;
+  }
+  const uint32_t shards = std::max<uint32_t>(1, fstate.num_shards);
+  for (uint32_t shard = 0; shard < shards; ++shard) {
+    const std::string soid = stream_shard_oid(table_uuid, shard);
+    std::string cursor;
+    while (true) {
+      std::map<std::string, ceph::bufferlist> items;
+      rados::percolator::ScanOptions sopts;
+      sopts.start_after = cursor;
+      sopts.max_items = 256;
+      rados::percolator::ScanResult sres;
+      r = txn.scan_page(pool_spec_, soid, "s/", items, sopts, &sres);
+      if (r == -ENOENT) {
+        break;
+      }
+      if (r < 0) {
+        return r;
+      }
+      for (const auto& [k, bl] : items) {
+        StreamRecord rec;
+        try {
+          auto it = bl.cbegin();
+          decode(rec, it);
+        } catch (const ceph::buffer::error&) {
+          continue;
+        }
+        if (rec.state == StreamState::OPEN ||
+            (rec.state == StreamState::FINALIZED && rec.type == StreamType::PENDING)) {
+          out_has_active = true;
+          return 0;
+        }
+      }
+      if (!sres.truncated || sres.next_start_after.empty() || sres.next_start_after == cursor) {
+        break;
+      }
+      cursor = std::move(sres.next_start_after);
+    }
+  }
+  return 0;
+}
+
+CatalogError CatalogService::commit_table_internal(
+    const DoutPrefixProvider* dpp,
+    const std::string& table_bucket_uuid,
+    const std::string& tenant,
+    const std::string& backing_bucket_name,
+    const std::vector<std::string>& ns_levels,
+    const std::string& table_name,
+    const std::string& commit_req_json,
+    const std::vector<ExtraPercolatorWrite>& extra_writes,
+    optional_yield y,
+    CommitTableResult& out_res,
+    rados::percolator::TxnOutcome* out_outcome) {
+  if (out_outcome) {
+    *out_outcome = rados::percolator::TxnOutcome::ABORTED;
+  }
+  if (!is_meta_master()) {
+    return CatalogError::unavailable("Catalog writes are only allowed on the metadata master zone");
+  }
+  const std::string oid = table_bucket_catalog_oid(table_bucket_uuid);
+  const std::string ekey = entity_key(ns_levels, table_name);
+
+  std::unique_ptr<rados::percolator::Txn> txn;
+  int r = percolator_->begin(txn);
+  if (r < 0) {
+    return CatalogError::internal(fmt::format("TSO begin failed: {}", cpp_strerror(-r)));
+  }
+
+  ceph::bufferlist eval;
+  bool found = false;
+  r = txn->get(pool_spec_, oid, ekey, eval, found);
+  if (r < 0) {
+    if (r == -ECANCELED || r == -EAGAIN) {
+      return CatalogError::conflict("CommitFailedException", "Concurrent conflict reading table pointer");
+    }
+    return CatalogError::internal(fmt::format("Read failed: {}", cpp_strerror(-r)));
+  }
+  if (!found) {
+    return CatalogError::not_found(
+        "NoSuchTableException",
+        fmt::format("Table '{}.{}' does not exist", format_condition_namespace(ns_levels), table_name));
+  }
+
+  EntityRecord cur_ent;
+  if (!deserialize_record(eval.to_str(), cur_ent) || cur_ent.kind != EntityKind::TABLE) {
+    return CatalogError::internal("Corrupt table entity record");
+  }
+
+  std::string mb, mk;
+  if (!parse_s3_uri(cur_ent.metadata_location, mb, mk)) {
+    return CatalogError::internal("Corrupt metadata_location URI");
+  }
+  std::string cur_meta_json;
+  int rr = obj_store_->read_metadata_json(dpp, tenant, mb, mk, cur_meta_json, y);
+  if (rr < 0) {
+    return CatalogError::internal(
+        fmt::format("Failed to read current metadata JSON: {}", cpp_strerror(-rr)));
+  }
+
+  ScopedMetaResult mres;
+  int32_t rc = rgw_iceberg_commit_table_updates(
+      cur_meta_json.c_str(),
+      cur_ent.metadata_location.c_str(),
+      commit_req_json.c_str(),
+      cur_ent.warehouse_location.c_str(),
+      nullptr,
+      &mres.res);
+  if (rc != RGW_ICEBERG_OK) {
+    if (rc == RGW_ICEBERG_ERR_CONFLICT && perf_) {
+      perf_->inc(l_rgw_iceberg_conflicts);
+    }
+    return rust_err_to_catalog(rc, mres.res.error_type, mres.res.error_message);
+  }
+
+  // Validate any optional read checks on extra_writes before creating new metadata file.
+  for (const auto& ew : extra_writes) {
+    if (!ew.check_existing) {
+      continue;
+    }
+    ceph::bufferlist cur_val;
+    bool cur_found = false;
+    r = txn->get(ew.pool, ew.oid, ew.key, cur_val, cur_found);
+    if (r == -ENOENT) {
+      cur_found = false;
+      cur_val.clear();
+      r = 0;
+    }
+    if (r < 0) {
+      if (r == -ECANCELED || r == -EAGAIN) {
+        return CatalogError::conflict("CommitFailedException", "Concurrent conflict checking extra write key");
+      }
+      return CatalogError::internal(fmt::format("Extra write read-check failed: {}", cpp_strerror(-r)));
+    }
+    if (cur_found != ew.expected_found) {
+      if (perf_) perf_->inc(l_rgw_iceberg_conflicts);
+      return CatalogError::conflict(
+          "CommitFailedException",
+          fmt::format("Extra write presence check mismatch on {}/{}", ew.oid, ew.key));
+    }
+    if (ew.expected_found && ew.check_bytes && cur_val != ew.expected_value) {
+      if (perf_) perf_->inc(l_rgw_iceberg_conflicts);
+      return CatalogError::conflict(
+          "CommitFailedException",
+          fmt::format("Extra write value check mismatch on {}/{}", ew.oid, ew.key));
+    }
+  }
+
+  const std::string new_meta_json = mres.res.metadata_json ? mres.res.metadata_json : "";
+  const std::string new_uuid = mres.res.table_uuid ? mres.res.table_uuid : cur_ent.table_uuid;
+  const std::string next_fname = mres.res.next_metadata_filename ? mres.res.next_metadata_filename : "";
+  const std::string new_meta_key = fmt::format("{}/metadata/{}", new_uuid, next_fname);
+  const std::string new_meta_location = fmt::format("{}/metadata/{}", cur_ent.warehouse_location, next_fname);
+
+  int wr = obj_store_->write_metadata_json_exclusive(
+      dpp, tenant, backing_bucket_name, new_meta_key, new_meta_json, y);
+  if (wr < 0) {
+    return CatalogError::internal(
+        fmt::format("Failed to write new metadata JSON: {}", cpp_strerror(-wr)));
+  }
+
+  EntityRecord new_ent = cur_ent;
+  new_ent.prev_metadata_location = cur_ent.metadata_location;
+  new_ent.metadata_location = new_meta_location;
+  new_ent.version_token = generate_version_token();
+  new_ent.format_version = mres.res.format_version;
+  new_ent.updated_at_ms = now_epoch_ms();
+  new_ent.commit_seq = cur_ent.commit_seq + 1;
+
+  r = txn->put_str(pool_spec_, oid, ekey, serialize_record(new_ent),
+                   rados::percolator::AssertMode::EXISTS);
+  for (const auto& ew : extra_writes) {
+    if (r < 0) break;
+    if (ew.is_delete) {
+      r = txn->del(ew.pool, ew.oid, ew.key, ew.assert_mode);
+    } else {
+      ceph::bufferlist vcopy = ew.value;
+      r = txn->put(ew.pool, ew.oid, ew.key, std::move(vcopy), ew.assert_mode);
+    }
+  }
+
+  if (r == 0) {
+    r = txn->commit();
+  }
+
+  auto stats = txn->stats();
+  if (perf_ && stats.locks_resolved > 0) {
+    perf_->inc(l_rgw_iceberg_locks_resolved, stats.locks_resolved);
+  }
+
+  if (r < 0 && stats.outcome == rados::percolator::TxnOutcome::UNKNOWN &&
+      !stats.primary_oid.empty() && !stats.primary_key.empty()) {
+    rados::percolator::TxnOutcome resolved = rados::percolator::TxnOutcome::UNKNOWN;
+    uint64_t resolved_cts = 0;
+    if (percolator_->resolve_txn_status(stats.primary_pool, stats.primary_oid,
+                                        stats.primary_key, stats.start_ts,
+                                        resolved, &resolved_cts) == 0) {
+      if (resolved == rados::percolator::TxnOutcome::COMMITTED) {
+        if (perf_) perf_->inc(l_rgw_iceberg_unknown_resolved);
+        stats.outcome = rados::percolator::TxnOutcome::COMMITTED;
+        stats.commit_ts = resolved_cts;
+        r = 0;
+      } else if (resolved == rados::percolator::TxnOutcome::ABORTED) {
+        if (perf_) perf_->inc(l_rgw_iceberg_unknown_resolved);
+        stats.outcome = rados::percolator::TxnOutcome::ABORTED;
+      }
+    }
+  }
+
+  if (out_outcome) {
+    *out_outcome = stats.outcome;
+  }
+
+  if (r == 0) {
+    if (perf_) perf_->inc(l_rgw_iceberg_commits);
+    out_res.metadata_location = new_meta_location;
+    out_res.metadata_json = new_meta_json;
+    out_res.commit_ts = stats.commit_ts;
+    out_res.entity = std::move(new_ent);
+    return CatalogError::success(200);
+  }
+
+  if (stats.outcome == rados::percolator::TxnOutcome::UNKNOWN) {
+    if (perf_) perf_->inc(l_rgw_iceberg_unknown_unresolved);
+    return CatalogError::commit_unknown("Internal table commit outcome is unknown");
+  }
+
+  (void)obj_store_->delete_metadata_file(dpp, tenant, backing_bucket_name, new_meta_key, y);
+  if (r == -ECANCELED || r == -EAGAIN || r == -EEXIST) {
+    if (perf_) perf_->inc(l_rgw_iceberg_conflicts);
+    return CatalogError::conflict("CommitFailedException", "Concurrent conflict during internal table commit");
+  }
+  if (r == -ENOENT) {
+    return CatalogError::not_found("NoSuchTableException", "Table or required key does not exist");
+  }
+  return CatalogError::internal(fmt::format("Internal commit failed: {}", cpp_strerror(-r)));
+}
+
 CatalogError CatalogService::commit_transaction(
     const DoutPrefixProvider* dpp,
     const CallerContext& caller,
@@ -2593,6 +2884,37 @@ CatalogError CatalogService::commit_transaction(
         const std::string next_fname = mres.res.next_metadata_filename ? mres.res.next_metadata_filename : "";
         const std::string new_meta_key = fmt::format("{}/metadata/{}", new_uuid, next_fname);
         const std::string new_meta_location = fmt::format("{}/metadata/{}", managed_location, next_fname);
+
+        // Prerequisite 5: Check streaming schema compatibility in multi-table commit as well.
+        if (found) {
+          bool has_active = false;
+          int sr = table_has_active_streams(*txn, cur_ent.table_uuid, has_active);
+          if (sr < 0) {
+            if (sr == -ECANCELED || sr == -EAGAIN) {
+              need_retry = true;
+            } else {
+              item_err = CatalogError::internal(
+                  fmt::format("Failed to check active write streams: {}", cpp_strerror(-sr)));
+            }
+            break;
+          }
+          if (has_active) {
+            char* compat_err = nullptr;
+            int32_t crc = rgw_iceberg_check_streaming_schema_compat(
+                cur_meta_json.c_str(), new_meta_json.c_str(), &compat_err);
+            std::string compat_msg = compat_err ? compat_err : "";
+            if (compat_err) rgw_iceberg_free_string(compat_err);
+            if (crc != RGW_ICEBERG_OK) {
+              if (perf_) perf_->inc(l_rgw_iceberg_conflicts);
+              item_err = CatalogError::conflict(
+                  "CommitFailedException",
+                  compat_msg.empty()
+                      ? "Incompatible schema update while table has active write streams"
+                      : std::move(compat_msg));
+              break;
+            }
+          }
+        }
 
         int wr = obj_store_->write_metadata_json_exclusive(
             dpp, tb.tenant, tb.backing_bucket_name, new_meta_key, new_meta_json, null_yield);
@@ -3130,6 +3452,87 @@ CatalogError CatalogService::drop_table(
             return -ESTALE;
           }
           dropped_uuid = ent.table_uuid;
+
+          // Prerequisite 6: Abort all live streams and close all read sessions
+          // for this table in the SAME Percolator transaction as the table drop.
+          {
+            ceph::buffer::list fval;
+            bool ffound = false;
+            int fr = txn.get(pool_spec_, stream_shard_oid(ent.table_uuid, 0),
+                             flush_state_key(), fval, ffound);
+            if (fr < 0 && fr != -ENOENT) {
+              return fr;
+            }
+            if (fr == 0 && ffound) {
+              FlushStateRecord fstate;
+              try {
+                auto it = fval.cbegin();
+                decode(fstate, it);
+              } catch (const ceph::buffer::error&) {
+                fstate.num_shards = 1;
+              }
+              const uint32_t shards = std::max<uint32_t>(1, fstate.num_shards);
+              for (uint32_t shard = 0; shard < shards; ++shard) {
+                const std::string soid = stream_shard_oid(ent.table_uuid, shard);
+                std::string cursor;
+                while (true) {
+                  std::map<std::string, ceph::bufferlist> sitems;
+                  rados::percolator::ScanOptions sopts;
+                  sopts.start_after = cursor;
+                  sopts.max_items = 256;
+                  rados::percolator::ScanResult sres;
+                  int sr = txn.scan_page(pool_spec_, soid, "s/", sitems, sopts, &sres);
+                  if (sr == -ENOENT) break;
+                  if (sr < 0) return sr;
+                  for (const auto& [sk, sbl] : sitems) {
+                    StreamRecord srec;
+                    try {
+                      auto it = sbl.cbegin();
+                      decode(srec, it);
+                    } catch (const ceph::buffer::error&) {
+                      continue;
+                    }
+                    if (srec.state != StreamState::ABORTED) {
+                      srec.state = StreamState::ABORTED;
+                      ceph::buffer::list enc;
+                      encode(srec, enc);
+                      int pr = txn.put(pool_spec_, soid, sk, std::move(enc),
+                                       rados::percolator::AssertMode::EXISTS);
+                      if (pr < 0) return pr;
+                    }
+                  }
+                  if (!sres.truncated || sres.next_start_after.empty() ||
+                      sres.next_start_after == cursor) {
+                    break;
+                  }
+                  cursor = std::move(sres.next_start_after);
+                }
+              }
+            }
+
+            // Close all live read sessions in rs.<table_uuid>.
+            const std::string rsoid = read_session_oid(ent.table_uuid);
+            std::string rcursor;
+            while (true) {
+              std::map<std::string, ceph::bufferlist> ritems;
+              rados::percolator::ScanOptions ropts;
+              ropts.start_after = rcursor;
+              ropts.max_items = 256;
+              rados::percolator::ScanResult rres;
+              int rr = txn.scan_page(pool_spec_, rsoid, "r/", ritems, ropts, &rres);
+              if (rr == -ENOENT) break;
+              if (rr < 0) return rr;
+              for (const auto& [rk, _] : ritems) {
+                int rdr = txn.del(pool_spec_, rsoid, rk, rados::percolator::AssertMode::NONE);
+                if (rdr < 0) return rdr;
+              }
+              if (!rres.truncated || rres.next_start_after.empty() ||
+                  rres.next_start_after == rcursor) {
+                break;
+              }
+              rcursor = std::move(rres.next_start_after);
+            }
+          }
 
           int dr = txn.del(pool_spec_, oid, ekey, rados::percolator::AssertMode::EXISTS);
           if (dr < 0) return dr;

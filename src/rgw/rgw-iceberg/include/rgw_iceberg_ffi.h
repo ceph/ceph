@@ -91,6 +91,16 @@ int32_t rgw_iceberg_parse_metadata_summary(
     const char *metadata_json,
     RgwIcebergSummaryResult *out);
 
+/*
+ * Check whether transitioning from `old_metadata_json` to `new_metadata_json`
+ * only adds optional columns (safe while a table has active write streams).
+ * Returns RGW_ICEBERG_OK if compatible, RGW_ICEBERG_ERR_CONFLICT otherwise.
+ */
+int32_t rgw_iceberg_check_streaming_schema_compat(
+    const char *old_metadata_json,
+    const char *new_metadata_json,
+    char **out_error_message);
+
 void rgw_iceberg_free_metadata_result(RgwIcebergMetadataResult *res);
 void rgw_iceberg_free_summary_result(RgwIcebergSummaryResult *res);
 void rgw_iceberg_free_string(char *s);
