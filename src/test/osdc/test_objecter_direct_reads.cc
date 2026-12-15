@@ -529,3 +529,32 @@ TEST_F(TestReplicaLocalizedSplitRead, ReadsOnlyLocalZoneReplicas)
   EXPECT_TRUE(cons[2]->sent.empty()) << "osd.2 is in dc1";
   EXPECT_TRUE(cons[3]->sent.empty()) << "osd.3 is in dc1";
 }
+
+// librados sends set-chunk, tier-flush and tier-evict as read ops, but the OSD
+// orders them with writes and rejects them if they carry replica-read flags.
+TEST_F(TestReplicaLocalizedSplitRead, CacheOpsGoToPrimaryWithoutReplicaFlags)
+{
+  for (int opcode : {CEPH_OSD_OP_SET_CHUNK, CEPH_OSD_OP_TIER_FLUSH,
+                     CEPH_OSD_OP_TIER_EVICT}) {
+    osdc_opvec ops(1);
+    ops[0].op.op = opcode;
+    objecter->op_submit(
+      new Objecter::Op(object_t("obj"), object_locator_t(pool_id),
+                       std::move(ops),
+                       CEPH_OSD_FLAG_READ | CEPH_OSD_FLAG_LOCALIZE_READS,
+                       (Context*)nullptr, nullptr),
+      nullptr);
+    ioc.restart();
+    ioc.poll();
+  }
+
+  EXPECT_TRUE(cons[0]->sent.empty());
+  EXPECT_TRUE(cons[1]->sent.empty());
+  EXPECT_TRUE(cons[3]->sent.empty());
+  ASSERT_EQ(3u, cons[2]->sent.size()) << "osd.2 is the primary";
+  for (auto& m : cons[2]->sent) {
+    auto op = boost::static_pointer_cast<_mosdop::MOSDOp<osdc_opvec>>(m);
+    EXPECT_EQ(0, op->get_flags() & (CEPH_OSD_FLAG_BALANCE_READS |
+                                    CEPH_OSD_FLAG_LOCALIZE_READS));
+  }
+}
