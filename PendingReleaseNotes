@@ -47,6 +47,8 @@
   applications need the fix for https://tracker.ceph.com/issues/81952 in
   directories spread this way, and kernel clients its MDS side. See
   doc/cephfs/multimds.rst.
+* CephFS: ``ceph fs subvolume pin`` and ``ceph fs subvolumegroup pin`` accept
+  the ``fragtree`` pin type, which sets ``ceph.dir.pin.fragtree``.
 
 * Cephadm: ``ceph orch host maintenance enter`` now sets the ``noout`` flag on
   each OSD of the host instead of on the host's CRUSH bucket, so it no longer
