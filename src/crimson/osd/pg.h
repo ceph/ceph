@@ -1098,6 +1098,11 @@ private:
   /// record a trimmed snap in the PG's info.purged_snaps (persisted,
   /// and shared with the replicas)
   interruptible_future<> mark_snap_purged(snapid_t snap);
+  /// remove from info.purged_snaps the snaps that the monitor marked as
+  /// purged in this osdmap (as Classic's PG::on_active_advmap()). Without
+  /// this, the snaps recorded by mark_snap_purged() are never removed.
+  /// The change is persisted with the peering context of the map advance.
+  void drop_purged_snaps(const OSDMap &osdmap);
   /// Re-trigger snap trimming, e.g. after scrub completion (snap trimming
   /// is deferred while the PG is scrubbing) or after new snaps were
   /// queued for trimming. Spawns a SnapTrimInitiate operation to avoid

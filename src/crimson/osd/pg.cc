@@ -915,6 +915,39 @@ void PG::on_active_advmap(const OSDMapRef &osdmap)
                   *this, __func__, it->second, snap_trimq);
     assert(!bad || !local_conf().get_val<bool>("osd_debug_verify_cached_snaps"));
   }
+  drop_purged_snaps(*osdmap);
+}
+
+void PG::drop_purged_snaps(const OSDMap &osdmap)
+{
+  LOG_PREFIX(PG::drop_purged_snaps);
+  const auto& new_purged_snaps = osdmap.get_new_purged_snaps();
+  const auto it = new_purged_snaps.find(get_pgid().pool());
+  if (it == new_purged_snaps.end()) {
+    return;
+  }
+  for (const auto& [first, len] : it->second) {
+    if (peering_state.get_info().purged_snaps.contains(first, len)) {
+      peering_state.adjust_purged_snaps([first, len](auto& purged) {
+        purged.erase(first, len);
+      });
+      continue;
+    }
+    // As Classic: this may happen in the normal course of events. Adding
+    // a snap to purged_snaps neither bumps the PG version nor adds a log
+    // entry, so the addition may not reach a new primary.
+    interval_set<snapid_t> rm, overlap;
+    rm.insert(first, len);
+    overlap.intersection_of(peering_state.get_info().purged_snaps, rm);
+    INFODPP("purged_snaps does not contain {}, only {}", *this, rm, overlap);
+    if (!overlap.empty()) {
+      peering_state.adjust_purged_snaps([&overlap](auto& purged) {
+        purged.subtract(overlap);
+      });
+    }
+  }
+  DEBUGDPP("new purged snaps {}, purged_snaps now {}",
+           *this, it->second, peering_state.get_info().purged_snaps);
 }
 
 PG::interruptible_future<bool> PG::do_recover_missing(
