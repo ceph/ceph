@@ -114,11 +114,6 @@ const char *ceph_osd_op_str(int opc) {
 }
 
 void set_ceph_offsets(struct radostrace_bpf *skel) {
-  // Buffer internal offsets - computed from class layout
-  // buffer::list layout: buffers_t _buffers, ptr_node* _carriage, unsigned _len, _num
-  // buffers_t contains: ptr_hook _root (8 bytes), ptr_hook* _tail (8 bytes) = 16 bytes total
-  size_t buffers_t_size = sizeof(ceph::buffer::ptr_hook) + sizeof(ceph::buffer::ptr_hook*);
-
   // buffer::raw layout (polymorphic class with vtable):
   //   offset 0:  vtable pointer (8 bytes)
   //   offset 8:  bptr_storage (sizeof(ptr_node) = 24 bytes)
@@ -131,17 +126,21 @@ void set_ceph_offsets(struct radostrace_bpf *skel) {
   skel->rodata->CEPH_EXTENT_LENGTH = offsetof(struct ceph_osd_op, extent.length);
   skel->rodata->CEPH_CLS_CLASS = offsetof(struct ceph_osd_op, cls.class_len);
   skel->rodata->CEPH_CLS_METHOD = offsetof(struct ceph_osd_op, cls.method_len);
-  skel->rodata->CEPH_BUFFER_CARRIAGE = offsetof(OSDOp, indata) + buffers_t_size;
+  // buffer::list begins with buffers_t _buffers whose first member is ptr_hook _root
+  // (_root.next points to the first ptr_node, or back to &_root when empty)
+  skel->rodata->CEPH_BUFFER_HEAD = offsetof(OSDOp, indata);
+  // ptr_node layout: ptr_hook (8 bytes), ptr::_raw (8 bytes), ptr::_off (4 bytes)
   skel->rodata->CEPH_BUFFER_RAW = sizeof(ceph::buffer::ptr_hook);
+  skel->rodata->CEPH_BUFFER_OFF = sizeof(ceph::buffer::ptr_hook) + sizeof(void*);
   skel->rodata->CEPH_BUFFER_DATA = raw_data_offset;
 
   debug_print("Ceph struct offsets set in BPF globals:\n");
   debug_print("  CEPH_OSDOP_SIZE: ", skel->rodata->CEPH_OSDOP_SIZE, "\n");
   debug_print("  CEPH_EXTENT_OFFSET: ", skel->rodata->CEPH_EXTENT_OFFSET, "\n");
   debug_print("  CEPH_EXTENT_LENGTH: ", skel->rodata->CEPH_EXTENT_LENGTH, "\n");
-  debug_print("  CEPH_BUFFER_CARRIAGE: ", skel->rodata->CEPH_BUFFER_CARRIAGE,
-       " (indata@", offsetof(OSDOp, indata), " + ", buffers_t_size, ")\n");
+  debug_print("  CEPH_BUFFER_HEAD: ", skel->rodata->CEPH_BUFFER_HEAD, "\n");
   debug_print("  CEPH_BUFFER_RAW: ", skel->rodata->CEPH_BUFFER_RAW, "\n");
+  debug_print("  CEPH_BUFFER_OFF: ", skel->rodata->CEPH_BUFFER_OFF, "\n");
   debug_print("  CEPH_BUFFER_DATA: ", skel->rodata->CEPH_BUFFER_DATA,
        " (vtable@", sizeof(void*), " + bptr_storage@", sizeof(ceph::buffer::ptr_node), ")\n");
 }

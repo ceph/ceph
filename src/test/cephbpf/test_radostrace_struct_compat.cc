@@ -77,16 +77,26 @@ struct BufferRawLayoutProbe : ceph::buffer::raw {
 struct PtrNodeLayoutProbe : ceph::buffer::ptr {
   static void check() {
     constexpr auto raw_member = &PtrNodeLayoutProbe::_raw;
+    constexpr auto off_member = &PtrNodeLayoutProbe::_off;
     static_assert(
         std::is_same_v<decltype(&PtrNodeLayoutProbe::_raw),
                        ceph::buffer::raw* ceph::buffer::ptr::*>,
         "ceph::buffer::ptr::_raw type changed - update radostrace.cc");
+    static_assert(
+        std::is_same_v<decltype(&PtrNodeLayoutProbe::_off),
+                       unsigned ceph::buffer::ptr::*>,
+        "ceph::buffer::ptr::_off type changed - update radostrace.cc");
+    static_assert(sizeof(PtrNodeLayoutProbe::_off) == sizeof(uint32_t),
+                  "ceph::buffer::ptr::_off size changed - update radostrace.bpf.c");
     auto node = ceph::buffer::ptr_node::create(ceph::buffer::create(1));
     const ceph::buffer::ptr* ptr_subobj = node.get();
     const auto base = reinterpret_cast<uintptr_t>(node.get());
     const auto raw_off =
         reinterpret_cast<uintptr_t>(&(ptr_subobj->*raw_member)) - base;
+    const auto off_off =
+        reinterpret_cast<uintptr_t>(&(ptr_subobj->*off_member)) - base;
     EXPECT_EQ(raw_off, sizeof(ceph::buffer::ptr_hook));
+    EXPECT_EQ(off_off, sizeof(ceph::buffer::ptr_hook) + sizeof(void*));
   }
 };
 
@@ -250,26 +260,51 @@ TEST(RadostraceStructCompat, OsdOpAndBufferLayout)
   PtrNodeLayoutProbe::check();
 
   // Mirror set_ceph_offsets() and radostrace.bpf.c's CEPH_OSD_OP_CALL walk:
-  //   OSDOp -> indata._carriage -> _raw -> data
-  constexpr size_t buffers_t_size =
-      sizeof(ceph::buffer::ptr_hook) + sizeof(ceph::buffer::ptr_hook*);
-  const size_t carriage_off = offsetof(OSDOp, indata) + buffers_t_size;
+  //   OSDOp -> indata._buffers._root.next -> (_raw->data + _off)
+  const size_t head_off = offsetof(OSDOp, indata);
   constexpr size_t raw_off = sizeof(ceph::buffer::ptr_hook);
+  constexpr size_t off_off = sizeof(ceph::buffer::ptr_hook) + sizeof(void*);
   constexpr size_t data_off = sizeof(void*) + sizeof(ceph::buffer::ptr_node);
 
+  auto read_first_payload = [&](const OSDOp& op, size_t len) -> std::string_view {
+    const auto* base = reinterpret_cast<const char*>(&op);
+    const auto* head_addr = base + head_off;
+    const auto* node = *reinterpret_cast<const char* const*>(head_addr);
+    if (node == nullptr || node == head_addr) {
+      return {};
+    }
+    const auto* raw = *reinterpret_cast<const char* const*>(node + raw_off);
+    if (raw == nullptr) {
+      return {};
+    }
+    uint32_t ptr_off = 0;
+    std::memcpy(&ptr_off, node + off_off, sizeof(ptr_off));
+    const char* data = *reinterpret_cast<const char* const*>(raw + data_off);
+    if (data == nullptr) {
+      return {};
+    }
+    return std::string_view(data + ptr_off, len);
+  };
+
+  // Empty buffer::list points _buffers._root.next back to &_buffers._root
+  OSDOp empty_op;
+  EXPECT_TRUE(read_first_payload(empty_op, 1).empty());
+
+  // Direct append path
   constexpr std::string_view payload = "cls_test_payload";
   OSDOp osd_op;
   osd_op.indata.append(payload.data(), payload.size());
+  EXPECT_EQ(read_first_payload(osd_op, payload.size()), payload);
 
-  const auto* base = reinterpret_cast<const char*>(&osd_op);
-  const auto* carriage =
-      *reinterpret_cast<const char* const*>(base + carriage_off);
-  ASSERT_NE(carriage, nullptr);
-  const auto* raw =
-      *reinterpret_cast<const char* const*>(carriage + raw_off);
-  ASSERT_NE(raw, nullptr);
-  const char* data =
-      *reinterpret_cast<const char* const*>(raw + data_off);
-  ASSERT_NE(data, nullptr);
-  EXPECT_EQ(std::string_view(data, payload.size()), payload);
+  // Copy-constructed OSDOp (resets _carriage to always_empty_bptr)
+  OSDOp copied_op(osd_op);
+  EXPECT_EQ(read_first_payload(copied_op, payload.size()), payload);
+
+  // Sliced buffer::ptr with non-zero ptr::_off
+  constexpr std::string_view prefixed = "PREFIXcls_test_payload";
+  ceph::buffer::ptr full_ptr = ceph::buffer::copy(prefixed.data(), prefixed.size());
+  ceph::buffer::ptr sliced_ptr(full_ptr, 6, payload.size());
+  OSDOp sliced_op;
+  sliced_op.indata.push_back(sliced_ptr);
+  EXPECT_EQ(read_first_payload(sliced_op, payload.size()), payload);
 }
