@@ -144,10 +144,12 @@ private:
     return seastar::now();
   }
 
+  // snap_txn: the snap mapper keys to apply with the sub-write, if any
   write_iertr::future<> handle_sub_write(
     pg_shard_t from,
     ECSubWrite&& op,
-    ECListener& pg);
+    ECListener& pg,
+    std::optional<ceph::os::Transaction> &&snap_txn);
   // the primary's own sub-write
   write_iertr::future<> handle_local_sub_write(
     pg_shard_t from,

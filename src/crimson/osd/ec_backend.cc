@@ -539,6 +539,15 @@ public:
   }
 };
 
+// Each shard's snap mapper must know the clones, as in classic
+// log_operation(). See: https://tracker.ceph.com/issues/84624
+static bool has_clone_entries(const std::vector<pg_log_entry_t> &log_entries)
+{
+  return std::any_of(
+    log_entries.begin(), log_entries.end(),
+    [](const pg_log_entry_t &e) { return e.soid.snap < CEPH_MAXSNAP; });
+}
+
 ECBackend::rep_op_fut_t
 ECBackend::submit_transaction(const std::set<pg_shard_t> &pg_shards,
                               crimson::osd::ObjectContextRef&& obc,
@@ -596,7 +605,8 @@ ECBackend::write_iertr::future<>
 ECBackend::handle_sub_write(
   pg_shard_t from,
   ECSubWrite &&op,
-  ECListener& pg)
+  ECListener& pg,
+  std::optional<ceph::os::Transaction> &&snap_txn)
 {
   LOG_PREFIX(ECBackend::handle_sub_write);
   INFODPP("tid={} hoid={} from={}", dpp, op.tid, op.soid, from);
@@ -659,6 +669,10 @@ ECBackend::handle_sub_write(
     !op.backfill_or_async_recovery,
     txn,
     async);
+  // snap mapper keys are not log keys: their place after the log is fine
+  if (snap_txn) {
+    txn.append(*snap_txn);
+  }
   DEBUGDPP("line={}", dpp, __LINE__);
   if (op.at_version != eversion_t()) {
     // dummy rollforward transaction doesn't get at_version
@@ -734,19 +748,28 @@ ECBackend::handle_local_sub_write(
   ECSubWrite &op,
   crimson::osd::PG& pg)
 {
-  if (auto in_order = seastar::try_get_units(local_log_order, 1)) {
-    // none waits: apply it at once
-    auto committed = handle_sub_write(from, std::move(op), pg);
-    in_order->return_all();
-    co_await std::move(committed);
-    co_return;
+  const bool update_snaps = !op.backfill_or_async_recovery &&
+    has_clone_entries(op.log_entries);
+  if (!update_snaps) {
+    if (auto in_order = seastar::try_get_units(local_log_order, 1)) {
+      // none waits: apply it at once
+      auto committed = handle_sub_write(from, std::move(op), pg, std::nullopt);
+      in_order->return_all();
+      co_await std::move(committed);
+      co_return;
+    }
   }
-  // op is on the caller's stack: take it before waiting
+  // update_snap_map() can wait; op is on the caller's stack, so take it
   ECSubWrite held;
   held.claim(op);
   auto in_order = co_await interruptor::make_interruptible(
     seastar::get_units(local_log_order, 1));
-  auto committed = handle_sub_write(from, std::move(held), pg);
+  std::optional<ceph::os::Transaction> snap_txn;
+  if (update_snaps) {
+    snap_txn.emplace(held.t.get_data_features());
+    co_await pg.update_snap_map(held.log_entries, *snap_txn);
+  }
+  auto committed = handle_sub_write(from, std::move(held), pg, std::move(snap_txn));
   in_order.return_all();
   co_await std::move(committed);
 }
@@ -765,9 +788,17 @@ ECBackend::handle_rep_write_op(
   LOG_PREFIX(ECBackend::handle_rep_write_op);
   const auto tid = m->op.tid;
   DEBUGDPP("tid={} hoid={} from={}", dpp, tid, m->op.soid, m->op.from);
+  std::optional<ceph::os::Transaction> snap_txn;
+  if (!m->op.backfill_or_async_recovery &&
+      has_clone_entries(m->op.log_entries)) {
+    // update_snap_map() can wait; ECRepRequest holds the process stage, so
+    // the log order is kept
+    snap_txn.emplace(m->op.t.get_data_features());
+    co_await pg.update_snap_map(m->op.log_entries, *snap_txn);
+  }
   co_return rep_write_ret_t(
     handle_sub_write(
-      m->op.from, std::move(m->op), pg
+      m->op.from, std::move(m->op), pg, std::move(snap_txn)
     ).handle_error_interruptible(
       crimson::ct_error::assert_all("unexpected error")
     ).then_interruptible([&pg] {
