@@ -11109,7 +11109,7 @@ void OSDShard::prime_merges(const OSDMapRef& as_of_osdmap,
 	       << " for merge in " << epoch << dendl;
       // leave history zeroed; PG::merge_from() will fill it in.
       pg_history_t history;
-      PGCreateInfo cinfo(pgid, epoch - 1,
+      PGCreateInfo cinfo(pgid, epoch,
 			 history, PastIntervals(), false);
       PGRef pg = osd->handle_pg_create_info(shard_osdmap, &cinfo);
       _attach_pg(r.first->second.get(), pg.get());
