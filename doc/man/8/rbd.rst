@@ -959,6 +959,24 @@ Per mapping (block device) `rbd device map` options:
   driver will wait for running requests to complete and then unmap; requests
   sent to the driver after initiating the unmap will be failed.
 
+* full-force - Force the unmapping of an already mapped block device even if
+  it is open or already being unmapped, aborting any in-flight OSD or Monitor
+  requests and watch operations instead of waiting for them to complete
+  (discarding any dirty pages).  It does not apply to a device whose initial
+  map has not finished yet.  Writes that fail with EIO after ``full-force`` may
+  still reach the image if the OSDs receive them before the client is
+  blocklisted, and without ``exclusive-lock``, nothing blocklists the client.
+  Network unlock and unwatch are skipped even when the cluster is healthy.  Any
+  held watch stays on the OSD until it times out.  Any held exclusive lock
+  remains until the next lock owner breaks it and blocklists the client
+  address.  If other mappings share that client instance (i.e., the images were
+  not mapped with ``noshare`` before ``full-force``), that blocklist takes down
+  those sibling mappings too: remapping the image on the same host without
+  ``noshare`` fails with ESHUTDOWN and fails I/O on the siblings, while
+  remapping with ``noshare`` succeeds for the new map but still blocklists the
+  old client and fails I/O on the siblings.  Only mapping with ``noshare``
+  beforehand isolates sibling mappings from each other.
+
 * udev - Wait for udev device manager to finish executing all matching
   "remove" rules and clean up after the device before exiting (default).
   This option is not passed to the kernel.
