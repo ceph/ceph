@@ -27,6 +27,7 @@ arrow-schema = "57.1"
 arrow-flight = { version = "57.3", features = ["flight-sql", "tls-ring"] }
 datafusion = { version = "52.0", default-features = false, features = ["sql", "datetime_expressions", "string_expressions", "unicode_expressions", "regex_expressions"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net"] }
+tokio-stream = { version = "0.1", features = ["net"] }
 tonic = { version = "0.14", features = ["transport", "tls-ring"] }
 prost = "0.14"
 futures = "0.3"

@@ -79,7 +79,10 @@ namespace lua { class Background; }
 namespace dedup{ class Background; }
 #endif
 #ifdef WITH_RADOSGW_ICEBERG
-namespace iceberg { class CatalogService; }
+namespace iceberg {
+  class CatalogService;
+  class FlightServerHost;
+}
 #endif
 namespace sal { class ConfigStore; }
 
@@ -115,6 +118,7 @@ class AppMain {
 #endif
 #ifdef WITH_RADOSGW_ICEBERG
   std::unique_ptr<rgw::iceberg::CatalogService> iceberg_catalog;
+  std::unique_ptr<rgw::iceberg::FlightServerHost> iceberg_flight;
 #endif
 #ifdef WITH_RADOSGW_RADOS
   std::unique_ptr<rgw::dedup::Background> dedup_background;

@@ -87,6 +87,7 @@
 #endif
 #ifdef WITH_RADOSGW_ICEBERG
 #include "iceberg/rgw_iceberg_catalog.h"
+#include "iceberg/rgw_iceberg_flight.h"
 #endif
 
 #ifdef HAVE_SYS_PRCTL_H
@@ -772,6 +773,18 @@ void rgw::AppMain::init_iceberg()
     return;
   }
   rgw::iceberg::CatalogService::set_instance(iceberg_catalog.get());
+
+  const std::string flight_addr = g_conf().get_val<std::string>("rgw_iceberg_flight_bind_addr");
+  if (!flight_addr.empty()) {
+    const std::string tls_cert = g_conf().get_val<std::string>("rgw_iceberg_flight_tls_cert");
+    const std::string tls_key = g_conf().get_val<std::string>("rgw_iceberg_flight_tls_key");
+    const uint64_t txn_timeout = g_conf().get_val<uint64_t>("rgw_iceberg_txn_idle_timeout");
+    iceberg_flight = std::make_unique<rgw::iceberg::FlightServerHost>(
+        dpp->get_cct(), dpp, iceberg_catalog.get());
+    if (iceberg_flight->start(flight_addr, tls_cert, tls_key, txn_timeout) < 0) {
+      iceberg_flight.reset();
+    }
+  }
 }
 #endif
 
@@ -822,6 +835,10 @@ void rgw::AppMain::shutdown(std::function<void(void)> finalize_async_signals)
 #endif
 
 #ifdef WITH_RADOSGW_ICEBERG
+  if (iceberg_flight) {
+    iceberg_flight->stop();
+    iceberg_flight.reset();
+  }
   if (iceberg_catalog) {
     rgw::iceberg::CatalogService::set_instance(nullptr);
     iceberg_catalog->shutdown();
