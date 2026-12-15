@@ -6,6 +6,12 @@ function(build_bpftool)
   set(bpftool_BINARY_DIR "${CMAKE_CURRENT_BINARY_DIR}/bpftool")
   set(bpftool_EXECUTABLE "${bpftool_BINARY_DIR}/bootstrap/bpftool")
 
+  if(NOT EXISTS "${bpftool_SOURCE_DIR}/src/Makefile")
+    message(FATAL_ERROR
+      "bpftool submodule not initialized (${bpftool_SOURCE_DIR}/src/Makefile missing). "
+      "Run 'git submodule update --init --recursive src/tools/CephBPF/bpftool' or disable WITH_EBPF_TRACE.")
+  endif()
+
   if(CMAKE_MAKE_PROGRAM MATCHES "make")
     set(make_cmd $(MAKE))
   else()
