@@ -2392,6 +2392,57 @@ moved to another load balancing group ID. This is done automatically by the
 load balancing process. If this alert persist for a long time, there might
 be an issue with that process.
 
+Timestamp Oracle (TSO)
+----------------------
+
+TSO_DOWN
+________
+
+One or more TSO domains have no active ``ceph-tso`` daemon. Clients of such a
+domain cannot obtain timestamps or sequence numbers, so every transaction
+that uses the domain stops until a daemon becomes active again. The check is
+raised when the monitors give up on the domain's active daemon (when its
+lease TTL, ``lease_ttl_ms``, has run out and no live standby could be
+promoted, or at once when the last daemon shuts down gracefully). A domain
+that has been created with ``ceph tso config`` but that no daemon has joined
+yet does not raise it.
+
+``ceph health detail`` lists the domains:
+
+.. code-block:: console
+
+   [ERR] TSO_DOWN: one or more TSO domains are offline
+       tso domain orders is offline because no ceph-tso daemon is active for it
+
+Start (or restart) a ``ceph-tso`` daemon for the domain; the check clears as
+soon as the monitors grant it a lease. Check the daemon's log and
+``ceph tso status <domain>``, which lists the registered members: a member that
+is registered with ``--eligible false`` is never made active. If the domain is
+no longer used, remove it with ``ceph tso rm <domain>``, which clears the
+check.
+
+TSO_INSUFFICIENT_STANDBY
+________________________
+
+The active ``ceph-tso`` daemon of one or more TSO domains has fewer eligible
+standby daemons than ``mon_tso_standby_count_wanted`` (default 1). If the
+active daemon fails, there is no daemon to fail over to and the domain goes
+offline (``TSO_DOWN``).
+
+.. code-block:: console
+
+   [WRN] TSO_INSUFFICIENT_STANDBY: insufficient standby ceph-tso daemons available
+       tso domain default (active tso.a) has 0 standby daemons; want 1
+
+Start another ``ceph-tso`` daemon for the domain. A standby that has stopped
+is still counted until the monitors drop it, three lease TTLs after its last
+beacon. For a deliberate single-daemon domain, silence the check by running
+the following command:
+
+.. prompt:: bash $
+
+   ceph config set mon mon_tso_standby_count_wanted 0
+
 Miscellaneous
 -------------
 

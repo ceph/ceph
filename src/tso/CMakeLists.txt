@@ -20,7 +20,8 @@ set_target_properties(rados-tso PROPERTIES
 install(TARGETS rados-tso DESTINATION ${CMAKE_INSTALL_LIBDIR})
 
 add_executable(ceph-tso
-  ceph_tso.cc)
+  ceph_tso.cc
+  TsoDaemonMetrics.cc)
 target_link_libraries(ceph-tso
   rados-tso
   librados

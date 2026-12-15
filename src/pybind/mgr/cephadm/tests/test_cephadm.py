@@ -1565,6 +1565,20 @@ class TestCephadm(object):
                 [('rgw-smb', '12347')],
                 {'12347': {'id': 'smb.rgw.cluster.nonexistent'}},
             ),
+            # ceph-tso registers under its librados instance id; its metadata
+            # id is the cephadm daemon id
+            (
+                [('tso', '4711')],
+                [('tso', 'orders.host1.abcdef')],
+                [],
+                {'4711': {'id': 'orders.host1.abcdef'}},
+            ),
+            (
+                [('tso', '4711'), ('tso', '4712')],
+                [('tso', 'orders.host1.abcdef')],
+                [('tso', 'orders.host2.ghijkl')],
+                {'4711': {'id': 'orders.host1.abcdef'}, '4712': {'id': 'orders.host2.ghijkl'}},
+            ),
             # nfs-ganesha registers in the service map as nfs.<cephadm daemon id>
             (
                 [('nfs-ganesha', 'nfs.foo.0.0.host1.abcdef')],

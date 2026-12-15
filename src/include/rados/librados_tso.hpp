@@ -83,6 +83,45 @@ struct ServerStats {
   uint32_t udp_threads = 0;
   std::string advertise_addr;
   std::string known_active_addr;
+  // Requests answered TSO_NOT_LEADER or TSO_LEASE_EXPIRED (with the known
+  // active's address, if any): this member could not serve them.
+  uint64_t not_active_replies = 0;
+  // Monitor beacons: sent, failed (no answer or an error), and the round
+  // trip of the answered ones.
+  uint64_t beacons_sent = 0;
+  uint64_t beacons_failed = 0;
+  uint64_t beacon_rtt_sum_us = 0;
+  uint64_t beacon_rtt_last_us = 0;
+  // The monitor has answered at least one beacon of this member, and how long
+  // ago it last did (meaningless while beacon_ever_ok is false).
+  bool beacon_ever_ok = false;
+  uint64_t last_beacon_ok_age_ms = 0;
+  // Beacons the monitor answered (beacon_rtt_sum_us is their total round trip).
+  uint64_t beacons_answered = 0;
+  // How long the beacon in flight has been waiting for the monitor (0: none).
+  // The daemon sets no monitor command timeout, so without quorum a beacon
+  // neither succeeds nor fails until the monitors answer.
+  uint64_t beacon_in_flight_ms = 0;
+  // The lease TTL this member holds: the domain's, from the monitor's last
+  // answer, else the configured one.
+  uint64_t lease_ttl_ms = 0;
+  // Beacons failed in a row since the last answered one (0: the last one was
+  // answered), and the last failure: negative errno, the monitor's status
+  // string, and how long ago (0/empty if no beacon ever failed).
+  uint64_t beacon_failures_in_row = 0;
+  int last_beacon_error = 0;
+  std::string last_beacon_error_str;
+  uint64_t last_beacon_error_age_ms = 0;
+  // Window extensions granted by the monitor to this member's epoch.
+  uint64_t ts_window_extensions = 0;
+  uint64_t seq_window_extensions = 0;
+  // Times this member started serving a new epoch / stopped serving one.
+  uint64_t became_active = 0;
+  uint64_t left_active = 0;
+  // Of the current lease and window: what is left (0 when not active).
+  uint64_t lease_remaining_ms = 0;
+  uint64_t ts_window_remaining_ms = 0;
+  uint64_t seq_window_remaining = 0;
 };
 
 /*

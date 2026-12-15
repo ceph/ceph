@@ -8,8 +8,10 @@ Tests:
   T0b: MON leader + active daemon stopped: the new MON leader waits mon_lease + TTL before it
        promotes a standby and refuses `tso fail` meanwhile; the old pair does not serve again
        when it wakes up
-       (T0a/T0b need --test-mon-crash and >= 3 MONs, and run first: they need a Paxos that
-       nothing else is proposing to)
+  T0c: TSO health checks unchanged across a MON leader change, its takeover grace, the
+       failover the new leader completes, and the old leader's return
+       (T0a/T0b/T0c need --test-mon-crash and >= 3 MONs, and run first: T0a/T0b need a
+       Paxos that nothing else is proposing to)
   T1: 3-daemon ceph-tso election + AdminSocket `tso status` + C++ & C ABI unit checks
   T2: Multi-domain independent sharding (domain-a & domain-b elect independent leaders/windows)
   T3: Dual-stack IPv6 loopback ([::1]:0) UDP + TCP server/client validation
@@ -24,6 +26,20 @@ Tests:
   T10: Adversarial security & safety regressions (standby lease_ttl_ms shrink immunity,
        live same-ID duplicate -EEXIST fencing, least-privilege `profile tso` CephX caps,
        spoofed yield & skew-poisoning min_ts rejection, unknown-domain yield -ENOENT, `tso config`)
+  T11: MON health checks: TSO_INSUFFICIENT_STANDBY raised for a lone member, cleared when a
+       standby joins, silenced / re-raised by mon_tso_standby_count_wanted; TSO_DOWN raised
+       when the last member dies and cleared when one returns; no change during a SIGKILL or
+       `tso fail` failover with a standby left; nothing for a domain no member ever joined;
+       `tso rm` clears; the TSO map is not committed in steady state
+  T12: ceph-tso perf counters ("tso" in `perf dump`): all present, active/standby gauges,
+       service map registration (tso.<instance id>, metadata id/entity/member_id/domain),
+       allocation / packet / extension / beacon counters move under load, a `tso fail`
+       under load shows refused requests on the drained member and the transitions
+  T13: refused monitor beacons: a key with only `mon 'allow r'` (EACCES) and a live
+       duplicate member (EEXIST) are logged once (and the recovery once), shown in the
+       admin socket's `tso status` (beacon_state, last_beacon_error) and counted
+  T14: all monitors stopped (SIGSTOP) for longer than the lease TTL: `tso status` shows
+       beacon_state "waiting", logged once; "ok" and serving again after they resume
 """
 
 import argparse
@@ -156,6 +172,48 @@ class TsoHarness:
             cmd += ["-k", self.keyring]
         cmd += extra_args
         return subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+    def tso_health(self, timeout=None):
+        """The TSO_* health checks, by domain: {domain: {code: severity}}.
+
+        Every detail line of a TSO check starts with "tso domain <name> ".
+        With a timeout, None when the monitors did not answer in time.
+        """
+        cmd = [self.ceph_bin, "-c", self.conf]
+        if self.keyring:
+            cmd += ["-k", self.keyring]
+        if timeout:
+            cmd += ["--connect-timeout", str(timeout)]
+        cmd += ["health", "detail", "-f", "json"]
+        try:
+            p = subprocess.run(cmd, capture_output=True, text=True,
+                               timeout=(timeout + 5) if timeout else None)
+        except subprocess.TimeoutExpired:
+            return None
+        if p.returncode != 0:
+            if timeout:
+                return None
+            raise RuntimeError(f"ceph health detail failed: {p.stderr}")
+        by_domain = {}
+        for code, check in json.loads(p.stdout).get("checks", {}).items():
+            if not code.startswith("TSO_"):
+                continue
+            for d in check.get("detail", []):
+                words = d["message"].split()
+                assert words[:2] == ["tso", "domain"], f"unexpected {code} detail: {d}"
+                by_domain.setdefault(words[2], {})[code] = check["severity"]
+        return by_domain
+
+    def wait_health(self, domain, codes, timeout=20.0):
+        """Wait until the TSO checks that name `domain` are exactly `codes`."""
+        deadline = time.monotonic() + timeout
+        while True:
+            got = self.tso_health().get(domain, {})
+            if set(got) == set(codes):
+                return got
+            if time.monotonic() > deadline:
+                raise AssertionError(f"TSO health of {domain}: expected {sorted(codes)}, got {got}")
+            time.sleep(0.25)
 
 
 def asok_request(path, prefix, timeout=2.0):
@@ -469,6 +527,468 @@ def run_mon_split_tests(h, results):
           f"{fail_note}, and promoted {st['active_id']} {promoted - won:.2f}s after its election "
           f"(mon_lease + ttl = {mon_lease + ttl_s}s); tko-a did not serve again after waking up")
 
+    # ------------------------------------------------------------------
+    # T0c: health across monitor leader changes. The leader's knowledge of
+    # who is alive is RAM that a new leader starts without (and, for the
+    # takeover grace, fills in as "everybody is alive"); the health checks
+    # are in Paxos. So neither the election, nor the grace, nor a failover
+    # the new leader completes may change them, and a check that was raised
+    # stays raised. Domain t0c has an active member and two standbys, whose
+    # active is killed together with the leader monitor; t0c-down has lost
+    # its only member before.
+    # ------------------------------------------------------------------
+    print("[T0c] TSO health across monitor leader changes (takeover grace, failover, old leader back)...")
+    # A TTL long enough for a daemon whose MonClient talked to the stopped
+    # monitor to find another one: the leader drops a standby it has not heard
+    # from for 3 TTLs, counted from its election (and that would be a true
+    # change of the map, which the health checks follow).
+    ttl0c = dict(lease_ttl_ms=10000, window_ms=120000, heartbeat_ms=250, udp_threads=1)
+    for d in ("t0c", "t0c-down"):
+        h.ceph_cmd(["tso", "rm", d, "--purge"], check=False)
+    h.start_daemon("c-d", domain="t0c-down", **ttl0c)
+    h.wait_leader("t0c-down")
+    h.stop_daemon("c-d", sig=signal.SIGKILL)
+    h.start_daemon("c-a", domain="t0c", **ttl0c)
+    h.wait_leader("t0c")
+    for m in ("c-b", "c-c"):
+        h.start_daemon(m, domain="t0c", **ttl0c)
+    deadline = time.monotonic() + 10
+    while len(h.tso_status("t0c")["members"]) < 3:
+        assert time.monotonic() < deadline, "T0c: standbys did not register"
+        time.sleep(0.2)
+    h.wait_health("t0c-down", {"TSO_DOWN"}, timeout=30.0)
+    h.wait_health("t0c", set())
+    epoch0 = int(h.tso_status("t0c")["epoch"])
+
+    def ours(health):
+        return {d: health.get(d, {}) for d in ("t0c", "t0c-down")}
+
+    expected = {"t0c": {}, "t0c-down": {"TSO_DOWN": "HEALTH_ERR"}}
+    qs = wait_full_quorum()
+    leader = qs["quorum_leader_name"]
+    others = [m for m in qs["quorum_names"] if m != leader]
+    polls = []  # (seconds after t0, mon that answered was not the stopped one, health)
+    wrong = []
+    promoted = None
+    os.kill(mon_pid[leader], signal.SIGSTOP)
+    h.stop_daemon("c-a", sig=signal.SIGKILL)
+    t0 = time.monotonic()
+    try:
+        # Until a standby has been promoted (after the election, the grace and
+        # the TTL) and some seconds more.
+        while time.monotonic() - t0 < 90 and (promoted is None or time.monotonic() - t0 < promoted + 5):
+            got = h.tso_health(timeout=10)
+            if got is not None:
+                polls.append(round(time.monotonic() - t0, 1))
+                if ours(got) != expected:
+                    wrong.append((round(time.monotonic() - t0, 1), ours(got)))
+            if promoted is None:
+                st = quorum(timeout=10) and h.tso_status("t0c")
+                if st and st["active_id"] not in ("", "c-a") and int(st["epoch"]) > epoch0:
+                    promoted = time.monotonic() - t0
+            time.sleep(0.3)
+    finally:
+        os.kill(mon_pid[leader], signal.SIGCONT)
+    assert promoted is not None, "T0c: no standby was promoted within 90s"
+    # The stopped monitor comes back; with the lowest rank it usually leads again.
+    wait_full_quorum()
+    back = time.monotonic()
+    while time.monotonic() - back < 8.0:
+        got = h.tso_health(timeout=10)
+        if got is not None:
+            polls.append(round(time.monotonic() - t0, 1))
+            if ours(got) != expected:
+                wrong.append((round(time.monotonic() - t0, 1), ours(got)))
+        time.sleep(0.3)
+    assert not wrong, f"T0c: TSO health changed across the leader change: {wrong[:5]} (of {len(wrong)})"
+    assert len(polls) >= 10, f"T0c: too few health answers to show anything: {polls}"
+    st = h.tso_status("t0c")
+    assert len(st["standbys"]) == 1, f"T0c: expected one standby after the takeover: {st}"
+    for m in ("c-b", "c-c"):
+        h.stop_daemon(m, sig=signal.SIGTERM)
+    time.sleep(0.5)
+    h.ceph_cmd(["tso", "rm", "t0c", "--purge"], check=False)
+    h.ceph_cmd(["tso", "rm", "t0c-down", "--purge"])
+    results["T0c_health_across_leader_change"] = {
+        "stopped_mon": leader, "promoted_s": round(promoted, 2), "health_polls": len(polls),
+        "first_poll_s": polls[0], "last_poll_s": polls[-1],
+    }
+    print(f"  PASS T0c: TSO health unchanged in {len(polls)} answers from {polls[0]}s to {polls[-1]}s after "
+          f"mon.{leader} and the active daemon stopped (standby promoted at {promoted:.1f}s, "
+          f"mon.{leader} back after that)")
+
+
+def run_health_tests(h, results):
+    """T11: the monitors' TSO health checks.
+
+    TSO_DOWN (HEALTH_ERR): a domain has no active member. TSO_INSUFFICIENT_STANDBY
+    (HEALTH_WARN): its active member has fewer eligible standbys than
+    mon_tso_standby_count_wanted. Both follow the committed TSO map, so they
+    must change together with it and never on their own, apart from a change
+    of the option.
+    """
+    print("[T11] TSO health checks: raise / clear, standby option, failover, `tso rm`, quiet monitor...")
+    ttl = dict(lease_ttl_ms=2000, window_ms=120000, heartbeat_ms=250, udp_threads=1)
+    h.ceph_cmd(["config", "rm", "mon", "mon_tso_standby_count_wanted"])
+    for d in ("t11", "t11-empty"):
+        h.ceph_cmd(["tso", "rm", d, "--purge"], check=False)  # leftovers of an aborted run
+    # Stop the daemons of the earlier tests, gracefully: their members leave at once, so
+    # nothing of theirs is left for the monitor to expire or prune later.
+    for key in list(h.procs):
+        h.stop_daemon(key, sig=signal.SIGTERM)
+
+    def map_epoch():
+        return int(h.tso_status(None)["map_epoch"])
+
+    def watch(domain, until, timeout, what):
+        """Poll the health while waiting for until(); return every TSO check seen for domain."""
+        seen = {}
+        polls = 0
+        deadline = time.monotonic() + timeout
+        while True:
+            seen.update(h.tso_health().get(domain, {}))
+            polls += 1
+            if until():
+                return seen, polls
+            assert time.monotonic() < deadline, f"T11: timed out waiting for {what}"
+            time.sleep(0.1)
+
+    # One member: no failover target.
+    h.start_daemon("h11-a", domain="t11", **ttl)
+    h.wait_leader("t11")
+    got = h.wait_health("t11", {"TSO_INSUFFICIENT_STANDBY"})
+    assert got["TSO_INSUFFICIENT_STANDBY"] == "HEALTH_WARN", f"T11: bad severity {got}"
+    assert "t11-empty" not in h.tso_health()
+    # A standby joins: cleared.
+    h.start_daemon("h11-b", domain="t11", **ttl)
+    h.wait_health("t11", set())
+
+    # Steady state: two members sending keepalives, and nothing else to commit. Health
+    # must not make the monitor propose anything (the keepalive path commits nothing).
+    quiet_s = 12.0
+    deadline = time.monotonic() + 45.0
+    e0, since = map_epoch(), time.monotonic()
+    while time.monotonic() - since < quiet_s:
+        assert time.monotonic() < deadline, (
+            f"T11: the TSO map never stayed unchanged for {quiet_s}s with two idle members "
+            f"(now at map_epoch {map_epoch()})")
+        time.sleep(1.0)
+        e = map_epoch()
+        if e != e0:
+            e0, since = e, time.monotonic()
+    quiet_epoch = e0
+
+    # An ordinary failover with a standby left over: no health change at any moment.
+    h.start_daemon("h11-c", domain="t11", **ttl)
+    deadline = time.monotonic() + 10
+    while len(h.tso_status("t11")["members"]) < 3:
+        assert time.monotonic() < deadline, "T11: third member did not register"
+        time.sleep(0.1)
+    st = h.tso_status("t11")
+    assert st["active_id"] == "h11-a", f"T11: unexpected active: {st}"
+    h.stop_daemon("h11-a", sig=signal.SIGKILL)
+    t_kill = time.monotonic()
+
+    def promoted(prev):
+        s = h.tso_status("t11")
+        return s["active_id"] not in ("", prev) and s["epoch"] > st["epoch"]
+
+    seen_kill, polls_kill = watch("t11", lambda: promoted("h11-a") and time.monotonic() - t_kill > 4.0,
+                                  20.0, "promotion after SIGKILL")
+    assert not seen_kill, f"T11: health changed during a SIGKILL failover with a standby left: {seen_kill}"
+    st = h.tso_status("t11")
+    h.ceph_cmd(["tso", "fail", "t11"])
+    t_fail = time.monotonic()
+    prev_active = st["active_id"]
+    seen_fail, polls_fail = watch("t11", lambda: promoted(prev_active) and time.monotonic() - t_fail > 2.0,
+                                  15.0, "promotion after `tso fail`")
+    assert not seen_fail, f"T11: health changed during a `tso fail` drain: {seen_fail}"
+
+    # Stop the standby: no failover target. The option silences the warning, without
+    # anything else changing in the map, and brings it back.
+    st = h.tso_status("t11")
+    standby = [m["member_id"] for m in st["standbys"]]
+    assert len(standby) == 1, f"T11: expected one standby: {st}"
+    h.stop_daemon(standby[0], sig=signal.SIGTERM)
+    h.wait_health("t11", {"TSO_INSUFFICIENT_STANDBY"})
+    e_before = map_epoch()
+    t_opt = time.monotonic()
+    h.ceph_cmd(["config", "set", "mon", "mon_tso_standby_count_wanted", "0"])
+    h.wait_health("t11", set(), timeout=20.0)
+    silenced_s = time.monotonic() - t_opt
+    assert h.tso_status("t11")["epoch"] == st["epoch"], "T11: the option changed more than the health"
+    h.ceph_cmd(["config", "set", "mon", "mon_tso_standby_count_wanted", "2"])
+    h.wait_health("t11", {"TSO_INSUFFICIENT_STANDBY"}, timeout=20.0)
+    h.ceph_cmd(["config", "rm", "mon", "mon_tso_standby_count_wanted"])
+    h.wait_health("t11", {"TSO_INSUFFICIENT_STANDBY"}, timeout=20.0)
+    option_commits = map_epoch() - e_before
+
+    # The last member dies: TSO_DOWN once its lease has run out; it clears when a member
+    # comes back (which, alone, has no standby).
+    h.stop_daemon(st["active_id"], sig=signal.SIGKILL)
+    t_dead = time.monotonic()
+    got = h.wait_health("t11", {"TSO_DOWN"}, timeout=20.0)
+    down_s = time.monotonic() - t_dead
+    assert got["TSO_DOWN"] == "HEALTH_ERR", f"T11: bad severity {got}"
+    h.start_daemon("h11-a", domain="t11", **ttl)
+    h.wait_leader("t11")
+    h.wait_health("t11", {"TSO_INSUFFICIENT_STANDBY"}, timeout=10.0)
+
+    # A domain that no member has joined yet raises nothing.
+    h.ceph_cmd(["tso", "config", "t11-empty", "--lease-ttl-ms", "2000"])
+    assert "t11-empty" in h.tso_status(None)["domains"]
+    time.sleep(7.0)  # more than a monitor tick
+    assert "t11-empty" not in h.tso_health(), "T11: a domain without members raised a health check"
+
+    # `tso rm` clears the checks of the domain it removes, in the same commit.
+    h.stop_daemon("h11-a", sig=signal.SIGTERM)
+    h.wait_health("t11", {"TSO_DOWN"}, timeout=10.0)
+    h.ceph_cmd(["tso", "rm", "t11"])
+    assert "t11" not in h.tso_health(), "T11: `tso rm` left the domain's health checks behind"
+    h.ceph_cmd(["tso", "rm", "t11", "--purge"])
+    h.ceph_cmd(["tso", "rm", "t11-empty", "--purge"])
+
+    results["T11_health_checks"] = {
+        "quiet_map_epoch_s": quiet_s, "quiet_map_epoch": quiet_epoch,
+        "polls_during_sigkill_failover": polls_kill, "polls_during_tso_fail": polls_fail,
+        "option_silenced_s": round(silenced_s, 2), "option_commits": option_commits,
+        "down_raised_s": round(down_s, 2),
+    }
+    print(f"  PASS T11: standby warning raised/cleared/silenced (option took {silenced_s:.1f}s, "
+          f"{option_commits} commits), TSO_DOWN raised {down_s:.1f}s after the last member died and "
+          f"cleared on return, no change over {polls_kill}+{polls_fail} polls during failovers, "
+          f"no proposal in {quiet_s:.0f}s of steady state, `tso rm` clears")
+
+
+TSO_COUNTERS = (
+    "ts_allocated", "read_ts_allocated", "seq_allocated", "udp_packets", "udp_batches",
+    "not_active_replies", "ts_window_extensions", "seq_window_extensions", "beacons_sent",
+    "beacons_failed", "beacon_failures_in_row", "beacon_ok_age_ms", "beacon_rtt", "beacon_rtt_last", "became_active", "left_active",
+    "active", "epoch", "known_epoch", "lease_remaining_ms", "ts_window_remaining_ms",
+    "seq_window_remaining",
+)
+
+
+def run_counter_tests(h, results):
+    """T12: ceph-tso perf counters ("tso" in `perf dump` on the daemon's admin socket)."""
+    print("[T12] ceph-tso perf counters: present, gauges, moving under load and across `tso fail`...")
+    kw = dict(domain="t12", lease_ttl_ms=3000, window_ms=2000, heartbeat_ms=250, udp_threads=2,
+              seq_window=100000)
+    h.ceph_cmd(["tso", "rm", "t12", "--purge"], check=False)
+    _, asok_a = h.start_daemon("pc-a", **kw)
+    h.wait_leader("t12")
+    _, asok_b = h.start_daemon("pc-b", **kw)
+    asoks = {"pc-a": asok_a, "pc-b": asok_b}
+    deadline = time.monotonic() + 10
+    while len(h.tso_status("t12")["members"]) < 2:
+        assert time.monotonic() < deadline, "T12: standby did not register"
+        time.sleep(0.1)
+    time.sleep(1.5)  # the counters are published once a second
+
+    def perf(m):
+        return asok_request(asoks[m], "perf dump")["tso"]
+
+    p0 = {m: perf(m) for m in asoks}
+    for m, p in p0.items():
+        missing = [c for c in TSO_COUNTERS if c not in p]
+        assert not missing, f"T12: {m} perf dump lacks {missing}: {p}"
+    st = h.tso_status("t12")
+    act, sby = st["active_id"], [m for m in asoks if m != st["active_id"]][0]
+    a0, s0 = p0[act], p0[sby]
+    assert a0["active"] == 1 and a0["epoch"] == st["epoch"] and a0["became_active"] == 1, f"T12: {a0}"
+    assert 0 < a0["lease_remaining_ms"] <= 3000 and 0 < a0["ts_window_remaining_ms"] <= 2000, f"T12: {a0}"
+    assert a0["seq_window_remaining"] > 0, f"T12: {a0}"
+    assert s0["active"] == 0 and s0["epoch"] == 0 and s0["lease_remaining_ms"] == 0, f"T12: {s0}"
+    assert s0["known_epoch"] == st["epoch"], f"T12: standby does not know the epoch: {s0}"
+    for p in (a0, s0):
+        assert p["beacons_sent"] > 0 and p["beacon_rtt"]["avgcount"] > 0, f"T12: no beacons counted: {p}"
+        assert p["beacons_failed"] == 0 and p["beacon_failures_in_row"] == 0, f"T12: {p}"
+    for m in asoks:
+        bs = asok_request(asoks[m], "tso status")
+        assert bs["beacon_state"] == "ok" and bs["last_beacon_ok_age_ms"] is not None, (
+            f"T12: healthy member {m} does not report its beacons as ok: {bs}")
+
+    # Load on the active, then a drain under load: clients that still ask the old
+    # active are refused (and redirected), the counters of both members move.
+    for op, batch in (("tso", "16"), ("read_ts", "1"), ("seq", "16")):
+        b = h.run_test_bin(["--mode", "bench", "--domain", "t12", "--transport", "udp",
+                            "--op", op, "--threads", "4", "--batch", batch, "--seconds", "1"])
+        assert b["errors"] == 0, f"T12 bench {op}: {b}"
+    bg = h.start_test_bin_bg(["--mode", "stress", "--domain", "t12", "--transport", "udp",
+                              "--threads", "4", "--seconds", "3", "--failover-timeout-ms", "8000"])
+    time.sleep(1.0)
+    h.ceph_cmd(["tso", "fail", "t12"])
+    st2 = h.wait_leader("t12", expected_not=act, min_epoch=st["epoch"] + 1, timeout=5.0)
+    out, err = bg.communicate(timeout=20)
+    assert bg.returncode == 0, f"T12 stress failed: {out} {err}"
+    time.sleep(1.5)
+    a1, s1 = perf(act), perf(sby)
+    moved = {c: a1[c] - a0[c] for c in ("ts_allocated", "read_ts_allocated", "seq_allocated",
+                                         "udp_packets", "udp_batches", "ts_window_extensions",
+                                         "seq_window_extensions", "beacons_sent")}
+    assert all(v > 0 for v in moved.values()), f"T12: counters of the active did not move: {moved}"
+    assert a1["udp_packets"] >= a1["udp_batches"], f"T12: {a1}"
+    assert a1["left_active"] == a0["left_active"] + 1 and a1["active"] == 0 and a1["epoch"] == 0, (
+        f"T12: drained member: {a1}")
+    assert a1["not_active_replies"] > a0["not_active_replies"], (
+        f"T12: no request was refused by the drained member under load: {a1}")
+    assert s1["became_active"] == s0["became_active"] + 1 and s1["active"] == 1, f"T12: new active: {s1}"
+    assert s1["epoch"] == st2["epoch"], f"T12: {s1} vs {st2}"
+    # Registration with the mgr's service map. These clusters have no mgr, so the entry is
+    # checked where the MgrClient records it (it logs it at its default level).
+    import re
+    for m in asoks:
+        with open(os.path.join(h.work_dir, f"{m}.log"), errors="replace") as f:
+            reg = [ln for ln in f if "service_daemon_register tso." in ln]
+        assert len(reg) == 1, f"T12: {m} did not register with the service map once: {reg}"
+        for kv in ("id=admin", "entity=client.admin", f"member_id={m}", "domain=t12"):
+            assert re.search(r"[{,]" + re.escape(kv) + r"[,}]", reg[0]), f"T12: {kv} not in {reg[0]}"
+        assert re.search(r"service_daemon_register tso\.\d+ metadata", reg[0]), f"T12: {reg[0]}"
+    for m in asoks:
+        h.stop_daemon(m, sig=signal.SIGTERM)
+    time.sleep(0.5)
+    h.ceph_cmd(["tso", "rm", "t12", "--purge"])
+    results["T12_perf_counters"] = {
+        "active_moved": moved, "refused_by_drained": a1["not_active_replies"] - a0["not_active_replies"],
+        "beacon_rtt_avg_ms": round(a1["beacon_rtt"]["avgtime"] * 1000.0, 3),
+    }
+    print(f"  PASS T12: {len(TSO_COUNTERS)} counters in perf dump; under load ts+{moved['ts_allocated']} "
+          f"seq+{moved['seq_allocated']} read_ts+{moved['read_ts_allocated']} "
+          f"ext ts+{moved['ts_window_extensions']}/seq+{moved['seq_window_extensions']}; "
+          f"`tso fail`: {a1['not_active_replies'] - a0['not_active_replies']} requests refused by the "
+          f"drained member, active/epoch gauges and transitions follow")
+
+
+def run_beacon_error_tests(h, results):
+    """T13: a ceph-tso whose beacons the monitor refuses says so: in its log (once per
+    error, not once per beacon, and once more when beacons are answered again), in
+    `tso status` on its admin socket and in its perf counters."""
+    print("[T13] refused monitor beacons: EACCES (key without `profile tso`), EEXIST (live duplicate)...")
+    kw = dict(lease_ttl_ms=2000, window_ms=10000, heartbeat_ms=250, udp_threads=1)
+    ro_keyring = os.path.join(h.work_dir, "client.tso_ro.keyring")
+    h.ceph_cmd(["auth", "rm", "client.tso_ro"], check=False)  # leftovers of an aborted run
+    p_key = h.ceph_cmd(["auth", "get-or-create", "client.tso_ro", "mon", "allow r"])
+    with open(ro_keyring, "w") as f:
+        f.write(p_key.stdout)
+
+    def log_lines(key, text):
+        with open(os.path.join(h.work_dir, f"{key}.log"), errors="replace") as f:
+            return [ln for ln in f if text in ln]
+
+    # A key that may only read: every beacon gets EACCES.
+    _, asok_ro = h.start_daemon("ro-1", domain="t13-ro", ceph_id="tso_ro", keyring_override=ro_keyring, **kw)
+    time.sleep(3.5)  # a dozen beacons at 250 ms
+    st = asok_request(asok_ro, "tso status")
+    err = st["last_beacon_error"]
+    assert st["beacon_state"] == "never_answered" and st["last_beacon_ok_age_ms"] is None, f"T13: {st}"
+    assert err.get("errno") == 13 and err.get("status") == "access denied", f"T13: {st}"
+    assert st["beacon_failures_in_row"] >= 8 and not st["is_active_leader"], f"T13: {st}"
+    pf = asok_request(asok_ro, "perf dump")["tso"]
+    assert pf["beacons_failed"] >= 8 and pf["beacon_failures_in_row"] >= 8, f"T13: {pf}"
+    logged = log_lines("ro-1", "beacon to the monitor failed")
+    assert len(logged) == 1 and "Permission denied" in logged[0] and "access denied" in logged[0] and (
+        "never answered" in logged[0]), f"T13: expected one log line for {st['beacons_failed']} failed beacons: {logged}"
+    h.stop_daemon("ro-1", sig=signal.SIGTERM)
+    assert "t13-ro" not in h.tso_status(None)["domains"], "T13: a refused beacon created the domain"
+
+    # A live duplicate of an active member gets EEXIST until the original's lease runs out,
+    # then takes over: the daemon logs the error once and the recovery once.
+    h.ceph_cmd(["tso", "rm", "t13", "--purge"], check=False)
+    h.start_daemon("dup-1", domain="t13", **kw)
+    h.wait_leader("t13")
+    _, asok_dup = h.start_daemon("dup-1", domain="t13", proc_key="dup-1-twin", **kw)
+    time.sleep(2.0)
+    st = asok_request(asok_dup, "tso status")
+    assert st["beacon_state"] == "never_answered" and st["last_beacon_error"].get("errno") == 17, f"T13: {st}"
+    h.stop_daemon("dup-1", sig=signal.SIGKILL)
+    h.wait_leader("t13", min_epoch=2, timeout=10.0)
+    deadline = time.monotonic() + 5
+    while asok_request(asok_dup, "tso status")["beacon_state"] != "ok":
+        assert time.monotonic() < deadline, f"T13: {asok_request(asok_dup, 'tso status')}"
+        time.sleep(0.2)
+    time.sleep(1.5)  # logged by the once-a-second publisher
+    st = asok_request(asok_dup, "tso status")
+    assert st["last_beacon_error"].get("errno") == 17 and st["beacon_failures_in_row"] == 0, f"T13: {st}"
+    failed = log_lines("dup-1-twin", "beacon to the monitor failed")
+    again = log_lines("dup-1-twin", "beacons answered by the monitor again")
+    assert len(failed) == 1 and "File exists" in failed[0], f"T13: {failed}"
+    assert len(again) == 1, f"T13: recovery not logged once: {again}"
+    h.stop_daemon("dup-1-twin", sig=signal.SIGTERM)
+    time.sleep(0.5)
+    h.ceph_cmd(["tso", "rm", "t13", "--purge"])
+    h.ceph_cmd(["auth", "rm", "client.tso_ro"])
+    results["T13_beacon_errors"] = {"eacces_failed_beacons": pf["beacons_failed"], "eacces_log_lines": 1,
+                                    "eexist_then_recovered": True}
+    print(f"  PASS T13: EACCES: {pf['beacons_failed']} refused beacons, 1 log line, `tso status` "
+          f"beacon_state=never_answered errno=13 \"access denied\"; EEXIST: logged once, recovery logged "
+          f"once, beacon_state=ok after the takeover")
+
+
+def run_beacon_wait_tests(h, results):
+    """T14: with every monitor stopped a beacon neither succeeds nor fails (the daemon sets no
+    monitor command timeout): once it has waited longer than the lease TTL, `tso status`
+    shows beacon_state "waiting" and the daemon logs it once; when the monitors are back,
+    the state is "ok" again and the daemon serves."""
+    print("[T14] beacon waiting for stopped monitors: `tso status` \"waiting\", one log line, recovery...")
+    ttl_ms = 2000
+    h.ceph_cmd(["tso", "rm", "t14", "--purge"], check=False)
+    _, asok = h.start_daemon("wait-1", domain="t14", lease_ttl_ms=ttl_ms, window_ms=120000,
+                             heartbeat_ms=250, udp_threads=1)
+    h.wait_leader("t14")
+    time.sleep(1.0)
+    st = asok_request(asok, "tso status")
+    assert st["beacon_state"] == "ok" and st["is_active_leader"] and st["lease_ttl_ms"] == ttl_ms, f"T14: {st}"
+
+    def log_lines(text):
+        with open(os.path.join(h.work_dir, "wait-1.log"), errors="replace") as f:
+            return [ln for ln in f if text in ln]
+
+    def alive(pid):  # not a zombie left by an earlier cluster
+        try:
+            return open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[0] != "Z"
+        except OSError:
+            return False
+
+    mons = [int(t) for t in subprocess.run(["pgrep", "-x", "ceph-mon"], capture_output=True,
+                                           text=True).stdout.split() if alive(int(t))]
+    assert mons, "T14: no ceph-mon process found"
+    for pid in mons:
+        os.kill(pid, signal.SIGSTOP)
+    try:
+        time.sleep(ttl_ms / 1000.0 + 2.5)
+        st = asok_request(asok, "tso status")
+        pf = asok_request(asok, "perf dump")["tso"]
+    finally:
+        for pid in mons:
+            os.kill(pid, signal.SIGCONT)
+    assert st["beacon_state"] == "waiting" and st["beacon_in_flight_ms"] > ttl_ms, f"T14: {st}"
+    in_flight_ms = st["beacon_in_flight_ms"]
+    assert not st["is_active_leader"], f"T14: serving without a renewed lease: {st}"
+    assert st["beacon_failures_in_row"] == 0, f"T14: {st}"
+    assert pf["beacon_ok_age_ms"] > ttl_ms, f"T14: {pf}"
+    waiting = log_lines("beacon to the monitor unanswered for")
+    assert len(waiting) == 1, f"T14: expected one log line for the waiting beacon: {waiting}"
+    deadline = time.monotonic() + 60
+    while True:
+        st = asok_request(asok, "tso status")
+        if st["beacon_state"] == "ok" and st["is_active_leader"]:
+            break
+        assert time.monotonic() < deadline, f"T14: not back to ok and serving: {st}"
+        time.sleep(0.2)
+    back_s = round(60 - (deadline - time.monotonic()), 1)
+    time.sleep(1.5)  # logged by the once-a-second publisher
+    answered = log_lines("the beacon that waited for the monitor was answered")
+    assert len(answered) == 1, f"T14: recovery not logged once: {answered}"
+    assert len(log_lines("beacon to the monitor unanswered for")) == 1
+    h.stop_daemon("wait-1", sig=signal.SIGTERM)
+    time.sleep(0.5)
+    h.ceph_cmd(["tso", "rm", "t14", "--purge"])
+    results["T14_beacon_waiting"] = {"stopped_mons": len(mons), "in_flight_ms_seen": in_flight_ms,
+                                     "ok_again_after_s": back_s}
+    print(f"  PASS T14: {len(mons)} monitor(s) stopped: beacon_state=waiting (beacon in flight "
+          f"{in_flight_ms} ms > TTL {ttl_ms} ms, beacon_ok_age_ms {pf['beacon_ok_age_ms']}), one log line; "
+          f"ok and serving again {back_s}s after the monitors resumed, recovery logged once")
+
 
 def run_suite(args):
     h = TsoHarness(args)
@@ -483,6 +1003,7 @@ def run_suite(args):
         else:
             results["T0a_mon_leader_isolation"] = "SKIPPED (enable with --test-mon-crash on >=3 MONs)"
             results["T0b_mon_takeover_grace"] = "SKIPPED (enable with --test-mon-crash on >=3 MONs)"
+            results["T0c_health_across_leader_change"] = "SKIPPED (enable with --test-mon-crash on >=3 MONs)"
 
         # ------------------------------------------------------------------
         # T1: 3-daemon election + AdminSocket + C++/C ABI unit test
@@ -1008,6 +1529,26 @@ def run_suite(args):
         }
         print(f"  PASS T10: all 14 hardening & decoupled-extend regressions verified live "
               f"(0 beacon audit entries, {st_dec_1['mon_grants'] - init_grants} extend_seq commits with 0 TS drift)!")
+
+        # ------------------------------------------------------------------
+        # T11: monitor health checks (TSO_DOWN, TSO_INSUFFICIENT_STANDBY)
+        # ------------------------------------------------------------------
+        run_health_tests(h, results)
+
+        # ------------------------------------------------------------------
+        # T12: ceph-tso perf counters
+        # ------------------------------------------------------------------
+        run_counter_tests(h, results)
+
+        # ------------------------------------------------------------------
+        # T13: refused monitor beacons are visible in the daemon
+        # ------------------------------------------------------------------
+        run_beacon_error_tests(h, results)
+
+        # ------------------------------------------------------------------
+        # T14: a beacon waiting for monitors that do not answer is visible
+        # ------------------------------------------------------------------
+        run_beacon_wait_tests(h, results)
 
         print("\n=== ALL TESTS PASSED ===")
         print(json.dumps(results, indent=2))

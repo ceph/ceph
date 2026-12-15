@@ -259,6 +259,90 @@ void TSOMonitor::encode_pending(MonitorDBStore::TransactionRef t) {
   pending_map.encode(bl);
   put_version(t, pending_map.map_epoch, bl);
   put_last_committed(t, pending_map.map_epoch);
+
+  // The health checks go into the same transaction, so they change exactly
+  // when the map they are computed from changes (PaxosService writes them).
+  get_tso_health(pending_map,
+                 g_conf().get_val<uint64_t>("mon_tso_standby_count_wanted"),
+                 &get_health_checks_pending_writeable());
+}
+
+// Health is a function of the committed map (and of one monitor option), never
+// of the leader's RAM: the time it last heard from each member lives only on
+// the leader, starts over at every election, and is assumed fresh for the
+// takeover grace (see on_restart()). The map already turns that liveness into
+// facts once it is safe to: a lease that has run out clears active_id or
+// promotes a standby, and a standby that stops is dropped after 3 lease TTLs.
+// So the checks need no grace of their own, read the same on every monitor and
+// after any leader change, and change only in a commit that changes the map
+// as well (or when the option changes, see tick()). The price is that a dead
+// active member is reported only when its lease has run out, which is also
+// the moment at which clients stop getting timestamps.
+void TSOMonitor::get_tso_health(const TSOMap& m, uint64_t standby_count_wanted,
+                                health_check_map_t* checks) {
+  checks->clear();
+  std::list<std::string> down_detail;
+  std::list<std::string> standby_detail;
+  for (const auto& [domain, d] : m.domains) {
+    if (d.active_id.empty()) {
+      // A domain created by `tso config` that no member has joined yet has
+      // never handed anything out and nothing can depend on it yet.
+      if (d.members.empty() && d.mon_grants == 0) {
+        continue;
+      }
+      std::ostringstream ss;
+      ss << "tso domain " << domain
+         << " is offline because no ceph-tso daemon is active for it";
+      if (!d.members.empty()) {
+        ss << " (" << d.members.size() << " registered, none of them eligible and alive)";
+      }
+      down_detail.push_back(ss.str());
+      continue;
+    }
+    uint64_t standbys = 0;
+    for (const auto& [id, mem] : d.members) {
+      if (id != d.active_id && mem.eligible) {
+        ++standbys;
+      }
+    }
+    if (standbys < standby_count_wanted) {
+      std::ostringstream ss;
+      ss << "tso domain " << domain << " (active " << d.active_id << ") has "
+         << standbys << " standby daemon" << (standbys == 1 ? "" : "s")
+         << "; want " << standby_count_wanted;
+      standby_detail.push_back(ss.str());
+    }
+  }
+  // No count in the summaries. The monitor writes every change of a summary to
+  // the cluster log, which the LogMonitor then commits about a second later
+  // (and the summary of `ceph health` once a minute, if it changed). Domains
+  // come and go with the daemons, so a count would add a commit of its own to
+  // many TSO map changes; a change of the details is not logged. The count is
+  // in the check's `count` field.
+  if (!down_detail.empty()) {
+    auto& check = checks->add("TSO_DOWN", HEALTH_ERR,
+                              "one or more TSO domains are offline",
+                              down_detail.size());
+    check.detail = std::move(down_detail);
+  }
+  if (!standby_detail.empty()) {
+    auto& check = checks->add("TSO_INSUFFICIENT_STANDBY", HEALTH_WARN,
+                              "insufficient standby ceph-tso daemons available",
+                              standby_detail.size());
+    check.detail = std::move(standby_detail);
+  }
+}
+
+// Whether the committed health differs from what the pending map gives. Only
+// a change of mon_tso_standby_count_wanted (or a monitor that has just been
+// upgraded to one that computes these checks) makes it differ without a map
+// change in flight.
+bool TSOMonitor::health_changed() const {
+  health_check_map_t next;
+  get_tso_health(pending_map,
+                 g_conf().get_val<uint64_t>("mon_tso_standby_count_wanted"),
+                 &next);
+  return next != get_health_checks();
 }
 
 void TSOMonitor::update_from_paxos(bool* need_bootstrap) {
@@ -546,6 +630,12 @@ void TSOMonitor::tick() {
 
   if (check_all_timeouts(now)) {
     force_immediate_propose();
+    propose_pending();
+  } else if (get_last_committed() > 0 && health_changed()) {
+    // Nothing else to commit, but the checks no longer match the map (the
+    // standby option changed). Otherwise this is never true: every map change
+    // carries its checks along, so the steady state proposes nothing here.
+    dout(5) << __func__ << " tso health checks changed; proposing them" << dendl;
     propose_pending();
   }
 }

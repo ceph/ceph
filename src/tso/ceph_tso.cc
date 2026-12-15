@@ -33,6 +33,7 @@
 #include "global/signal_handler.h"
 #include "rados/librados.hpp"
 #include "rados/librados_tso.hpp"
+#include "tso/TsoDaemonMetrics.h"
 
 #define dout_context g_ceph_context
 #define dout_subsys ceph_subsys_ceph_tso
@@ -112,6 +113,7 @@ class TsoAdminSocketHook : public AdminSocketHook {
       f->dump_unsigned("udp_batches", st.udp_batches);
       f->dump_unsigned("udp_packets", st.udp_packets);
       f->dump_unsigned("udp_threads", st.udp_threads);
+      TsoDaemonMetrics::dump_beacon_status(st, f);
       f->close_section();
       return 0;
     }
@@ -246,6 +248,10 @@ int main(int argc, char** argv) {
           << " window_ms=" << cfg.window_ms
           << " seq_window=" << cfg.seq_window << dendl;
 
+  // perf counters ("tso" in `perf dump`) and the mgr's service map
+  TsoDaemonMetrics metrics(g_ceph_context, &rados, &server);
+  metrics.start();
+
   AdminSocket* asok = g_ceph_context->get_admin_socket();
   std::unique_ptr<TsoAdminSocketHook> asok_hook;
   if (asok) {
@@ -266,6 +272,7 @@ int main(int argc, char** argv) {
 
   dout(1) << "ceph-tso stopping and yielding lease to ceph-mon..." << dendl;
   server.stop();
+  metrics.stop();
 
   rados.shutdown();
   dout(1) << "ceph-tso stopped cleanly" << dendl;

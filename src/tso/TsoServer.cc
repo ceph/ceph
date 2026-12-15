@@ -86,6 +86,7 @@ struct Server::Impl {
     if (cfg_.heartbeat_ms == 0 || cfg_.heartbeat_ms > cfg_.lease_ttl_ms / 2) {
       cfg_.heartbeat_ms = std::max<uint64_t>(100, std::min<uint64_t>(500, cfg_.lease_ttl_ms / 4));
     }
+    held_lease_ttl_ms_.store(cfg_.lease_ttl_ms, std::memory_order_relaxed);
   }
 
   ~Impl() {
@@ -122,8 +123,9 @@ struct Server::Impl {
 
     tcp_thread_ = std::thread([this]() { tcp_io_loop(); });
     udp_threads_.reserve(udp_fds_.size());
-    for (int ufd : udp_fds_) {
-      udp_threads_.emplace_back([this, ufd]() { udp_io_loop(ufd); });
+    for (size_t i = 0; i < udp_fds_.size(); ++i) {
+      const int ufd = udp_fds_[i];
+      udp_threads_.emplace_back([this, ufd, i]() { udp_io_loop(ufd, i); });
     }
 
     // Synchronous initial beacon so election settles immediately on start()
@@ -143,6 +145,7 @@ struct Server::Impl {
     const uint64_t prev_ep = active_epoch_.exchange(0, std::memory_order_acq_rel);
     if (prev_ep > 0) {
       yield_epoch_.store(prev_ep, std::memory_order_release);
+      left_active_.fetch_add(1, std::memory_order_relaxed);
     }
     upper_ts_.store(0, std::memory_order_release);
     seq_upper_.store(0, std::memory_order_release);
@@ -202,9 +205,42 @@ struct Server::Impl {
     s.udp_batches = udp_batches_.load(std::memory_order_relaxed);
     s.udp_packets = udp_pkts_.load(std::memory_order_relaxed);
     s.udp_threads = static_cast<uint32_t>(udp_fds_.size());
+    for (const auto& slot : reply_slots_) {
+      s.not_active_replies += slot.not_active.load(std::memory_order_relaxed);
+    }
+    s.beacons_sent = beacons_sent_.load(std::memory_order_relaxed);
+    s.beacons_failed = beacons_failed_.load(std::memory_order_relaxed);
+    s.beacon_rtt_sum_us = beacon_rtt_sum_us_.load(std::memory_order_relaxed);
+    s.beacon_rtt_last_us = beacon_rtt_last_us_.load(std::memory_order_relaxed);
+    const uint64_t stats_now_m = now_mono_ms();
+    const uint64_t ok_m = last_beacon_ok_mono_ms_.load(std::memory_order_relaxed);
+    s.beacon_ever_ok = ok_m > 0;
+    s.last_beacon_ok_age_ms = ok_m > 0 && stats_now_m > ok_m ? stats_now_m - ok_m : 0;
+    s.beacon_failures_in_row = beacon_failures_in_row_.load(std::memory_order_relaxed);
+    s.beacons_answered = beacons_answered_.load(std::memory_order_relaxed);
+    const uint64_t sent_m = beacon_sent_mono_ms_.load(std::memory_order_relaxed);
+    s.beacon_in_flight_ms = sent_m > 0 && stats_now_m > sent_m ? stats_now_m - sent_m : 0;
+    s.lease_ttl_ms = held_lease_ttl_ms_.load(std::memory_order_relaxed);
+    s.ts_window_extensions = ts_window_extensions_.load(std::memory_order_relaxed);
+    s.seq_window_extensions = seq_window_extensions_.load(std::memory_order_relaxed);
+    s.became_active = became_active_.load(std::memory_order_relaxed);
+    s.left_active = left_active_.load(std::memory_order_relaxed);
+    if (s.active_epoch > 0) {
+      const uint64_t now_m = now_mono_ms();
+      const uint64_t dl = lease_deadline_ms_.load(std::memory_order_acquire);
+      s.lease_remaining_ms = dl > now_m ? dl - now_m : 0;
+      const uint64_t cur = std::max(s.next_ts, now_wall_ms() << 18);
+      s.ts_window_remaining_ms = s.upper_ts > cur ? (s.upper_ts - cur) >> 18 : 0;
+      s.seq_window_remaining = s.seq_upper > s.next_seq ? s.seq_upper - s.next_seq : 0;
+    }
     std::lock_guard<std::mutex> lk(meta_mu_);
     s.advertise_addr = advertise_addr_;
     s.known_active_addr = known_active_addr_;
+    s.last_beacon_error = last_beacon_error_;
+    s.last_beacon_error_str = last_beacon_error_str_;
+    if (last_beacon_error_mono_ms_ > 0 && stats_now_m > last_beacon_error_mono_ms_) {
+      s.last_beacon_error_age_ms = stats_now_m - last_beacon_error_mono_ms_;
+    }
     return s;
   }
 
@@ -776,7 +812,29 @@ struct Server::Impl {
         << ", \"format\": \"json\"}";
 
     std::string json;
-    int r = mon_.mon_command(cmd.str(), json);
+    beacons_sent_.fetch_add(1, std::memory_order_relaxed);
+    const auto rtt_start = std::chrono::steady_clock::now();
+    std::string status;
+    beacon_sent_mono_ms_.store(now_mono_ms(), std::memory_order_relaxed);
+    int r = mon_.mon_command(cmd.str(), json, &status);
+    beacon_sent_mono_ms_.store(0, std::memory_order_relaxed);
+    if (r < 0) {
+      beacons_failed_.fetch_add(1, std::memory_order_relaxed);
+      beacon_failures_in_row_.fetch_add(1, std::memory_order_relaxed);
+      std::lock_guard<std::mutex> lk(meta_mu_);
+      last_beacon_error_ = r;
+      last_beacon_error_str_ = std::move(status);
+      last_beacon_error_mono_ms_ = now_mono_ms();
+    } else {
+      beacon_failures_in_row_.store(0, std::memory_order_relaxed);
+      last_beacon_ok_mono_ms_.store(now_mono_ms(), std::memory_order_relaxed);
+      const uint64_t rtt_us = static_cast<uint64_t>(
+          std::chrono::duration_cast<std::chrono::microseconds>(
+              std::chrono::steady_clock::now() - rtt_start).count());
+      beacon_rtt_sum_us_.fetch_add(rtt_us, std::memory_order_relaxed);
+      beacons_answered_.fetch_add(1, std::memory_order_relaxed);
+      beacon_rtt_last_us_.store(rtt_us, std::memory_order_relaxed);
+    }
     if (r < 0) {
       if (action == "yield" && !stopping_.load(std::memory_order_acquire) && pending_yep > 0) {
         // Retry yield on next heartbeat rather than degrading drain to full lease_ttl_ms.
@@ -815,6 +873,7 @@ struct Server::Impl {
     }
 
     const uint64_t ttl = snap.lease_ttl_ms > 0 ? snap.lease_ttl_ms : cfg_.lease_ttl_ms;
+    held_lease_ttl_ms_.store(ttl, std::memory_order_relaxed);
     const uint64_t margin = std::max<uint64_t>(200, ttl / 5);
     const uint64_t safe_ttl = (ttl > margin) ? (ttl - margin) : (ttl / 2);
     const uint64_t new_deadline = send_start_ms + safe_ttl;
@@ -826,7 +885,9 @@ struct Server::Impl {
         // Two-phase lease-safe admin drain: fence local serving IMMEDIATELY before sending YIELD
         // so the newly elected standby cannot overlap this leader's lease!
         lease_deadline_ms_.store(0, std::memory_order_release);
-        active_epoch_.store(0, std::memory_order_release);
+        if (active_epoch_.exchange(0, std::memory_order_acq_rel) > 0) {
+          left_active_.fetch_add(1, std::memory_order_relaxed);
+        }
         upper_ts_.store(0, std::memory_order_release);
         seq_upper_.store(0, std::memory_order_release);
         need_extend_ts_upper_.store(0, std::memory_order_release);
@@ -853,22 +914,30 @@ struct Server::Impl {
         lease_deadline_ms_.store(new_deadline, std::memory_order_release);
         need_extend_ts_upper_.store(0, std::memory_order_release);
         need_extend_seq_upper_.store(0, std::memory_order_release);
+        if (cur_ep > 0) {
+          left_active_.fetch_add(1, std::memory_order_relaxed);
+        }
+        became_active_.fetch_add(1, std::memory_order_relaxed);
       } else if (snap.epoch == cur_ep) {
         // In-place heartbeat or window extension: NEVER reset next_ts_ / next_seq_.
         // Stale worker wakeups tagged with an older upper bound (< snap.upper_ts /
         // snap.seq_upper) are automatically ignored by beacon_loop().
         if (snap.upper_ts > upper_ts_.load(std::memory_order_acquire)) {
           upper_ts_.store(snap.upper_ts, std::memory_order_release);
+          ts_window_extensions_.fetch_add(1, std::memory_order_relaxed);
         }
         if (snap.seq_upper > seq_upper_.load(std::memory_order_acquire)) {
           seq_upper_.store(snap.seq_upper, std::memory_order_release);
+          seq_window_extensions_.fetch_add(1, std::memory_order_relaxed);
         }
         lease_deadline_ms_.store(new_deadline, std::memory_order_release);
       }
     } else {
       // Standby or demoted: immediately stop serving.
       lease_deadline_ms_.store(0, std::memory_order_release);
-      active_epoch_.store(0, std::memory_order_release);
+      if (active_epoch_.exchange(0, std::memory_order_acq_rel) > 0) {
+        left_active_.fetch_add(1, std::memory_order_relaxed);
+      }
       upper_ts_.store(0, std::memory_order_release);
       seq_upper_.store(0, std::memory_order_release);
       need_extend_ts_upper_.store(0, std::memory_order_release);
@@ -1031,6 +1100,9 @@ struct Server::Impl {
             TsoResponse resp;
             std::string redir;
             handle_request(req, resp, redir, now_m);
+            if (is_not_active_reply(resp)) {
+              count_not_active(kTcpReplySlot, 1);
+            }
             uint8_t wire_resp[kTsoRespWireSize];
             encode_response(resp, wire_resp);
 
@@ -1115,7 +1187,7 @@ struct Server::Impl {
 
   // Dual-stack IPv4/IPv6 SO_REUSEPORT UDP reactor feeding batch-level wait-free
   // std::atomic::fetch_add(sum) (uses recvmmsg/sendmmsg on Linux, portable fallback elsewhere).
-  void udp_io_loop(int ufd) {
+  void udp_io_loop(int ufd, size_t slot) {
     constexpr int VLEN = 64;
     alignas(8) uint8_t rx_wire[VLEN][kTsoUdpReqWireSize];
     TsoUdpRequest rx_reqs[VLEN];
@@ -1245,10 +1317,14 @@ struct Server::Impl {
             ++tx_cnt;
           };
 
+          // Only the fallback path can refuse; counted per batch, in this
+          // thread's own slot.
+          uint64_t not_active = 0;
           auto emit_fallback = [&](int i) {
             TsoUdpResponse uresp{};
             uresp.req_id = rx_reqs[i].req_id;
             handle_request(rx_reqs[i].req, uresp.resp, redir, batch_now_m, batch_phys);
+            not_active += is_not_active_reply(uresp.resp);
             push_tx(i, uresp, redir);
           };
 
@@ -1397,6 +1473,10 @@ struct Server::Impl {
             }
           }
 
+          if (not_active > 0) {
+            count_not_active(slot, not_active);
+          }
+
           if (tx_cnt > 0) {
 #ifdef __linux__
             int sent = 0;
@@ -1471,6 +1551,49 @@ struct Server::Impl {
   std::mutex beacon_mu_;
   std::condition_variable beacon_cv_;
   bool beacon_wake_ = false;
+
+ public:
+  // Counters for ceph-tso's perf counters, kept off the allocation path:
+  // requests that are refused are counted by the thread that answers them,
+  // in a cache line of its own, with a plain store (one writer per slot, the
+  // local_alloc_*() calls excepted); the rest is counted by the beacon thread.
+  static constexpr size_t kTcpReplySlot = 32;   // UDP threads use 0..31
+  static constexpr size_t kLocalReplySlot = 33;
+  struct alignas(64) ReplySlot {
+    std::atomic<uint64_t> not_active{0};
+  };
+  ReplySlot reply_slots_[34];
+
+  static bool is_not_active_reply(const TsoResponse& r) {
+    return r.status == TSO_NOT_LEADER || r.status == TSO_LEASE_EXPIRED;
+  }
+  void count_not_active(size_t slot, uint64_t n) {
+    auto& c = reply_slots_[slot].not_active;
+    if (slot == kLocalReplySlot) {
+      c.fetch_add(n, std::memory_order_relaxed);
+    } else {
+      c.store(c.load(std::memory_order_relaxed) + n, std::memory_order_relaxed);
+    }
+  }
+
+ private:
+  alignas(64) std::atomic<uint64_t> beacons_sent_{0};
+  std::atomic<uint64_t> beacons_failed_{0};
+  std::atomic<uint64_t> beacon_rtt_sum_us_{0};
+  std::atomic<uint64_t> beacon_rtt_last_us_{0};
+  std::atomic<uint64_t> ts_window_extensions_{0};
+  std::atomic<uint64_t> seq_window_extensions_{0};
+  std::atomic<uint64_t> became_active_{0};
+  std::atomic<uint64_t> left_active_{0};
+  std::atomic<uint64_t> beacon_failures_in_row_{0};
+  std::atomic<uint64_t> last_beacon_ok_mono_ms_{0};  // 0: never
+  std::atomic<uint64_t> beacons_answered_{0};
+  std::atomic<uint64_t> beacon_sent_mono_ms_{0};     // 0: no beacon in flight
+  std::atomic<uint64_t> held_lease_ttl_ms_{0};
+  // under meta_mu_
+  int last_beacon_error_ = 0;
+  std::string last_beacon_error_str_;
+  uint64_t last_beacon_error_mono_ms_ = 0;
 };
 
 Server::Server(librados::Rados* rados, ServerConfig cfg)
@@ -1502,6 +1625,9 @@ int Server::local_alloc_ts(uint32_t batch_size,
   TsoResponse resp;
   std::string redir;
   impl_->handle_request(req, resp, redir);
+  if (Impl::is_not_active_reply(resp)) {
+    impl_->count_not_active(Impl::kLocalReplySlot, 1);
+  }
   if (resp.status == TSO_OK && resp.count > 0) {
     out_base = resp.base_val;
     out_count = resp.count;
@@ -1526,6 +1652,9 @@ int Server::local_alloc_read_ts(uint64_t min_ts,
   TsoResponse resp;
   std::string redir;
   impl_->handle_request(req, resp, redir);
+  if (Impl::is_not_active_reply(resp)) {
+    impl_->count_not_active(Impl::kLocalReplySlot, 1);
+  }
   if (resp.status == TSO_OK && resp.count > 0) {
     out_ts = resp.base_val;
     out_epoch = resp.epoch;
@@ -1549,6 +1678,9 @@ int Server::local_alloc_seq(uint32_t batch_size,
   TsoResponse resp;
   std::string redir;
   impl_->handle_request(req, resp, redir);
+  if (Impl::is_not_active_reply(resp)) {
+    impl_->count_not_active(Impl::kLocalReplySlot, 1);
+  }
   if (resp.status == TSO_OK && resp.count > 0) {
     out_base = resp.base_val;
     out_count = resp.count;

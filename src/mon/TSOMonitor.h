@@ -115,6 +115,12 @@ private:
   bool check_domain_timeouts(const std::string& domain,
                              ceph::coarse_mono_clock::time_point now);
   bool check_all_timeouts(ceph::coarse_mono_clock::time_point now);
+
+  // Health of the domains in `m`, a function of the map alone (see the
+  // comment at its definition).
+  static void get_tso_health(const TSOMap& m, uint64_t standby_count_wanted,
+                             health_check_map_t* checks);
+  bool health_changed() const;
 };
 
 #endif /* MON_TSOMONITOR_H_ */

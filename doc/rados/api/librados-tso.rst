@@ -459,5 +459,122 @@ failover that coincides with a monitor election can therefore take up to 5 s
 longer, and ``ceph tso fail`` answers ``EAGAIN`` during those 5 s: repeat it
 afterwards.
 
+Monitoring
+==========
+
+**Health checks.** The monitors raise two health checks for TSO domains (see
+:ref:`health-checks`):
+
+* ``TSO_DOWN`` (``HEALTH_ERR``): a domain has no active ``ceph-tso`` daemon,
+  so its clients get no timestamps or sequence numbers and every transaction
+  that uses the domain stops. It is raised when the monitors give up on the
+  active daemon, that is when its lease TTL has run out (``lease_ttl_ms``,
+  25 s by default) and no live standby could be promoted, or at once when the
+  last daemon shuts down gracefully. A domain that was created with
+  ``ceph tso config`` and that no daemon has joined yet does not raise it.
+* ``TSO_INSUFFICIENT_STANDBY`` (``HEALTH_WARN``): a domain's active daemon has
+  fewer eligible standbys than ``mon_tso_standby_count_wanted`` (default 1),
+  so there is nothing to fail over to. Set the option to 0 for deliberate
+  single-daemon domains:
+
+  .. prompt:: bash $
+
+     ceph config set mon mon_tso_standby_count_wanted 0
+
+``ceph health detail`` names each domain:
+
+.. code-block:: console
+
+   HEALTH_ERR one or more TSO domains are offline; insufficient standby ceph-tso daemons available
+   [ERR] TSO_DOWN: one or more TSO domains are offline
+       tso domain orders is offline because no ceph-tso daemon is active for it
+   [WRN] TSO_INSUFFICIENT_STANDBY: insufficient standby ceph-tso daemons available
+       tso domain default (active tso.a) has 0 standby daemons; want 1
+
+Both checks are computed from the committed TSO map, so they are the same on
+every monitor and survive monitor elections; they change in the same commit
+as the map. ``ceph tso rm`` clears the checks of the domain it removes. A
+standby that stops is still counted until the monitors drop it, three lease
+TTLs after its last beacon.
+
+**Perf counters.** ``ceph-tso`` registers a ``tso`` section of perf counters
+(``ceph daemon <asok> perf dump tso``). They are copied from the server's own
+counters once a second, so they may be up to a second old:
+
+============================  =====================================================
+``ts_allocated``              timestamps handed out (each one of a batch counts)
+``read_ts_allocated``         read timestamps handed out (each caller counts)
+``seq_allocated``             sequence numbers handed out
+``udp_packets``,              UDP requests received, and the receive batches they
+``udp_batches``               came in
+``not_active_replies``        requests refused (``NOT_LEADER``, ``LEASE_EXPIRED``,
+                              with a redirect when the active daemon is known)
+``ts_window_extensions``,     window extensions the monitor granted
+``seq_window_extensions``
+``beacons_sent``,             beacons to the monitor, those that failed, those
+``beacons_failed``,           failed in a row (gauge), and the round trip of the
+``beacon_failures_in_row``,   answered ones (average and last); gauge
+``beacon_ok_age_ms``,         ``beacon_ok_age_ms``: ms since the last answered
+                              beacon (since start, if never)
+``beacon_rtt``,
+``beacon_rtt_last``
+``became_active``,            epochs this daemon began to serve / stopped serving
+``left_active``
+``active``                    gauge: 1 while serving an epoch with a valid lease
+``epoch``, ``known_epoch``    gauges: epoch served (0 if none), newest epoch known
+``lease_remaining_ms``        gauges, 0 when not active: what is left of the
+``ts_window_remaining_ms``    lease, of the timestamp window (in ms of time) and
+``seq_window_remaining``      of the sequence window
+============================  =====================================================
+
+**Refused beacons.** A daemon whose beacons the monitor refuses can neither
+serve nor take over; the usual causes are a key without
+``mon 'allow profile tso'`` (``EACCES``) and a second daemon started with the
+``member_id`` of a live one (``EEXIST``). ``ceph-tso`` logs the error with the
+monitor's message when it first happens and whenever the error changes, then
+once a minute while it lasts, and once more when beacons are answered again.
+``ceph-tso`` sets no monitor command timeout, so while the monitors have no
+quorum a beacon neither succeeds nor fails: it waits. Once it has waited
+longer than the lease TTL the daemon holds (the domain's ``lease_ttl_ms`` from
+the monitor's last answer, else ``--lease-ttl-ms``), the daemon's lease has
+run out and it serves nothing; it logs that once, and once more when the
+beacon is answered or fails.
+
+``tso status`` on its admin socket shows ``beacon_state``: ``ok`` (the last
+beacon was answered), ``failing`` (the last one was refused or failed),
+``waiting`` (the beacon in flight has waited longer than the lease TTL), or
+``never_answered`` (the monitor has never answered a beacon of this daemon;
+this takes priority, and a healthy standby never shows it). Next to it are
+``beacon_failures_in_row``, ``beacon_in_flight_ms``, ``lease_ttl_ms``,
+``last_beacon_ok_age_ms`` and ``last_beacon_error`` (``errno``, ``error``, the
+monitor's ``status`` and ``age_ms``). For alerting, the perf gauge
+``beacon_ok_age_ms`` (time since the last answered beacon, or since the
+daemon started) covers all of these: above the lease TTL the daemon holds no
+lease, whatever the reason:
+
+.. code-block:: console
+
+   $ ceph daemon /var/run/ceph/ceph-client.tso.a.asok tso status
+   ...
+       "beacon_state": "never_answered",
+       "beacon_failures_in_row": 17,
+       "last_beacon_ok_age_ms": null,
+       "last_beacon_error": {
+           "errno": 13,
+           "error": "(13) Permission denied",
+           "status": "access denied",
+           "age_ms": 22
+       }
+
+**Service map.** Each ``ceph-tso`` registers with the manager as a daemon of
+the ``tso`` service, under its librados instance (global) id as rgw and
+rbd-mirror do. Its metadata hold ``id`` (its cephx id without a leading
+``tso.``: ``client.tso.a`` gives ``a``), ``entity`` (the full cephx name),
+``member_id``, ``domain`` and ``addr``, next to the usual host metadata; its
+status (``domain``, ``member_id``, ``addr``, ``state`` ``active`` or
+``standby``, ``epoch``) is sent again whenever it changes. So ``ceph -s`` and
+``ceph service dump`` list the daemons and the manager collects their
+counters. The daemon neither waits for nor depends on a manager.
+
 For protocol internals, wire framing, formal P verification, and failover
 guarantees, see :ref:`dev-tso`.

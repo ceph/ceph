@@ -255,12 +255,17 @@ struct MonChannel {
     return 0;
   }
 
-  int mon_command(const std::string& cmd, std::string& out_json) const {
+  // out_status, if given, receives the monitor's status string (the error
+  // message when r < 0).
+  int mon_command(const std::string& cmd, std::string& out_json,
+                  std::string* out_status = nullptr) const {
     out_json.clear();
+    if (out_status) out_status->clear();
     if (cxx) {
       ceph::bufferlist inbl, outbl;
       std::string outs;
       int r = cxx->mon_command(std::string(cmd), std::move(inbl), &outbl, &outs);
+      if (out_status) *out_status = std::move(outs);
       if (r < 0) return r;
       out_json.assign(outbl.c_str(), outbl.length());
       return 0;
@@ -275,6 +280,9 @@ struct MonChannel {
                                   &outbuf, &outlen, &outs, &outslen);
       if (outbuf && outlen > 0) {
         out_json.assign(outbuf, outlen);
+      }
+      if (out_status && outs && outslen > 0) {
+        out_status->assign(outs, outslen);
       }
       if (outbuf) ::rados_buffer_free(outbuf);
       if (outs) ::rados_buffer_free(outs);

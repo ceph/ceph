@@ -627,7 +627,7 @@ class CephadmServe:
             # which is already the cephadm daemon name.
             return daemon_id
 
-        if service_type not in ['rbd-mirror', 'cephfs-mirror', 'rgw', 'rgw-nfs', 'rgw-smb']:
+        if service_type not in ['rbd-mirror', 'cephfs-mirror', 'rgw', 'rgw-nfs', 'rgw-smb', 'tso']:
             name = f'{service_type}.{daemon_id}'
             return name
 

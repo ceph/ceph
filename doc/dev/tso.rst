@@ -259,6 +259,46 @@ noticeably ahead of the timeline (see *Strictly Disjoint Windows* above) and
 any ``req.expected_epoch > active_epoch_``, and TCP connections enforce strict
 connection, buffer, and idle-timeout bounds.
 
+Observability
+=============
+
+* **Health checks** (``TSO_DOWN``, ``TSO_INSUFFICIENT_STANDBY``; see
+  :ref:`health-checks`) are computed by ``TSOMonitor::get_tso_health()`` from
+  the TSO map alone and written by ``encode_pending()`` into the same
+  transaction as the map. They do not use the leader's ``last_beacon`` RAM,
+  which a new leader starts without and treats as fresh during the takeover
+  grace: the map already turns liveness into facts once that is safe (lease
+  expiry clears ``active_id`` or promotes a standby; standbys are pruned after
+  three TTLs). So the checks are the same on every monitor and across leader
+  changes, need no grace of their own, and never cause a commit in the
+  keepalive path. ``tick()`` proposes on its own only when the committed checks
+  differ from those of the map, which happens after a change of
+  ``mon_tso_standby_count_wanted``. The summaries carry no count: the monitor
+  logs every summary change to the cluster log, which the LogMonitor commits,
+  and domains come and go with their daemons; a change of the detail lines is
+  not logged.
+* **Perf counters** of ``ceph-tso`` (``tso`` section) are published by
+  ``TsoDaemonMetrics`` (``src/tso/TsoDaemonMetrics.cc``) from
+  ``Server::stats()`` once a second. The allocation path keeps its batch-level
+  counters; refused requests are counted per batch in a per-thread, cache-line
+  aligned slot with a plain store, and beacon, extension and transition
+  counters by the beacon thread, so no request pays for a shared atomic
+  increment it did not pay for before.
+* **Refused beacons:** ``send_mon_beacon()`` records the error and the
+  monitor's status string (``MonChannel::mon_command()`` passes it through);
+  ``TsoDaemonMetrics`` logs it (first failure, change of error, then once a
+  minute, and the recovery) and ``tso status`` on the admin socket shows it.
+  The daemon sets no monitor command timeout (``rados_mon_op_timeout`` is 0),
+  so a beacon sent without monitor quorum waits; ``beacon_sent_mono_ms_``
+  marks the beacon in flight, and once it is older than the lease TTL the
+  daemon holds, ``beacon_state`` is ``waiting`` and the wait is logged. This is
+  reporting only: leases, timeouts and failover are unchanged.
+* **Service map:** ``TsoDaemonMetrics`` registers the daemon as
+  ``tso.<librados instance id>`` with ``service_daemon_register()`` and sends
+  ``service_daemon_update_status()`` when its state (active/standby, epoch)
+  changes. Both only record the data in the MgrClient, which sends it when a
+  manager session exists.
+
 Formal Verification and Testing
 ===============================
 
@@ -291,4 +331,9 @@ Formal Verification and Testing
   leader that has lost its peons must let every lease run out within
   ``mon_lease`` + TTL, the leader elected in place of a stopped one must not
   promote a standby before ``mon_lease`` + TTL, and the stopped monitor and
-  daemon must not serve again when they wake up.
+  daemon must not serve again when they wake up; T0c checks that the TSO
+  health checks do not change across such a leader change and the failover
+  the new leader completes. T11 covers the health checks (raise, clear,
+  ``mon_tso_standby_count_wanted``, failovers without a change, ``tso rm``,
+  no TSO commit in steady state), T12 the ``ceph-tso`` perf counters and T13
+  the reporting of refused beacons (``EACCES``, ``EEXIST``).

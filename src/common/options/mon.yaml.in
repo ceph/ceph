@@ -1636,3 +1636,17 @@ options:
   - mon
   min: 0
   max: 1
+- name: mon_tso_standby_count_wanted
+  type: uint
+  level: advanced
+  desc: Number of standby ceph-tso daemons wanted in every TSO domain
+  long_desc: The monitors raise TSO_INSUFFICIENT_STANDBY for a TSO domain whose
+    active ceph-tso daemon has fewer eligible standby daemons than this, that is
+    no daemon to fail over to. Set it to 0 to silence the warning, for example
+    for a deliberate single-daemon domain.
+  default: 1
+  services:
+  - mon
+  flags:
+  - runtime
+  min: 0
