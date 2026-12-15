@@ -1412,7 +1412,7 @@ Run a command of the following form to configure pinning for subvolumes:
 
 .. prompt:: bash #
 
-   ceph fs subvolume pin <vol_name> <group_name> <pin_type> <pin_setting>
+   ceph fs subvolume pin <vol_name> <subvol_name> <pin_type> <pin_setting> [--group_name <subvol_group_name>]
 
 Under most circumstances, you will want to set subvolume group pins. The
 ``pin_type`` may be ``export``, ``distributed``, or ``random``. The
@@ -2081,11 +2081,11 @@ approach to a long running multistep process under the I/O pause by repeatedly `
 
   # set -e   # (1)
   # ceph fs quiesce fs1 sub1 sub2 sub3 --timeout=30 --expiration=10 --set-id="snapshots" --await # (2)
-  # ceph fs subvolume snapshot create a sub1 snap1-sub1  # (3)
+  # ceph fs subvolume snapshot create fs1 sub1 snap1-sub1  # (3)
   # ceph fs quiesce fs1 --set-id="snapshots" --await  # (4)
-  # ceph fs subvolume snapshot create a sub2 snap1-sub2  # (3)
+  # ceph fs subvolume snapshot create fs1 sub2 snap1-sub2  # (3)
   # ceph fs quiesce fs1 --set-id="snapshots" --await  # (4)
-  # ceph fs subvolume snapshot create a sub3 snap1-sub3  # (3)
+  # ceph fs subvolume snapshot create fs1 sub3 snap1-sub3  # (3)
   # ceph fs quiesce fs1 --set-id="snapshots" --release --await  # (5)
 
 .. warning:: This example uses arbitrary timeouts to convey the concept. In real life, the values must be carefully
@@ -2121,9 +2121,9 @@ a concurrent change of the set by another client. Consider this example:
 .. prompt:: bash # auto
 
   # ceph fs quiesce fs1 sub1 sub2 sub3 --timeout=30 --expiration=60 --set-id="snapshots" --await  # (1)
-  # ceph fs subvolume snapshot create a sub1 snap1-sub1  # (2)
-  # ceph fs subvolume snapshot create a sub2 snap1-sub2  # (3)
-  # ceph fs subvolume snapshot create a sub3 snap1-sub3  # (4)
+  # ceph fs subvolume snapshot create fs1 sub1 snap1-sub1  # (2)
+  # ceph fs subvolume snapshot create fs1 sub2 snap1-sub2  # (3)
+  # ceph fs subvolume snapshot create fs1 sub3 snap1-sub3  # (4)
   # ceph fs quiesce fs1 --set-id="snapshots" --release --await  # (5)
 
 The sequence looks good, and the release `(5)` completes successfully. However, it could be that
