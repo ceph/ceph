@@ -447,3 +447,132 @@ TEST(IcebergConfig, AllOptionsAccessibleWithExpectedTypes) {
   EXPECT_TRUE(conf.get_val<std::string>("rgw_iceberg_flight_tls_cert").empty());
   EXPECT_TRUE(conf.get_val<std::string>("rgw_iceberg_flight_tls_key").empty());
 }
+
+TEST(IcebergCls, EntityRecordV3AndMaskingPolicyRecordRoundTrip) {
+  EntityRecord ent;
+  ent.kind = EntityKind::TABLE;
+  ent.table_uuid = "uuid-cls-1";
+  ent.table_arn = "arn:aws:s3tables:us-east-1:RGW111:bucket/b/table/uuid-cls-1";
+  ent.cls_policy_json = R"({"version":1,"grants":[{"principal":"PUBLIC","effect":"DENY","field_ids":[4]}]})";
+
+  const std::string enc = serialize_record(ent);
+  EntityRecord dec;
+  ASSERT_TRUE(deserialize_record(enc, dec));
+  EXPECT_EQ(dec.table_uuid, ent.table_uuid);
+  EXPECT_EQ(dec.cls_policy_json, ent.cls_policy_json);
+
+  // Backwards-compat: v2 encoded EntityRecord decodes cleanly with empty cls_policy_json
+  ceph::buffer::list v2bl;
+  {
+    ENCODE_START(2, 1, v2bl);
+    uint8_t k = static_cast<uint8_t>(EntityKind::TABLE);
+    encode(k, v2bl);
+    encode(std::string("uuid-v2"), v2bl);
+    encode(std::string("arn"), v2bl);
+    encode(std::string("s3://b/u"), v2bl);
+    encode(std::string("s3://b/u/m.json"), v2bl);
+    encode(std::string(), v2bl);
+    encode(std::string("vtok"), v2bl);
+    encode(std::string("ICEBERG"), v2bl);
+    encode(int32_t(2), v2bl);
+    encode(std::string(), v2bl);
+    encode(uint64_t(1), v2bl);
+    encode(uint64_t(2), v2bl);
+    encode(uint64_t(3), v2bl);
+    encode(std::string("ns1"), v2bl);
+    encode(std::string("tb1"), v2bl);
+    ENCODE_FINISH(v2bl);
+  }
+  EntityRecord v2dec;
+  ASSERT_TRUE(deserialize_record(v2bl.to_str(), v2dec));
+  EXPECT_EQ(v2dec.table_uuid, "uuid-v2");
+  EXPECT_TRUE(v2dec.cls_policy_json.empty());
+
+  // MaskingPolicyRecord round-trip + key helper
+  MaskingPolicyRecord mp;
+  mp.ns_levels = {"hr"};
+  mp.name = "mask_ssn";
+  mp.param_name = "val";
+  mp.param_type = "STRING";
+  mp.return_type = "STRING";
+  mp.body_expr = "CASE WHEN IS_ADMIN() THEN val ELSE '***' END";
+  mp.created_by = "arn:aws:iam::RGW111:root";
+  mp.created_at_ms = 100;
+  mp.updated_at_ms = 200;
+
+  MaskingPolicyRecord mp_dec;
+  ASSERT_TRUE(deserialize_record(serialize_record(mp), mp_dec));
+  EXPECT_EQ(mp_dec.ns_levels, mp.ns_levels);
+  EXPECT_EQ(mp_dec.name, mp.name);
+  EXPECT_EQ(mp_dec.body_expr, mp.body_expr);
+  EXPECT_EQ(masking_policy_key({"hr"}, "mask_ssn"), "mp/hr/mask_ssn");
+  EXPECT_EQ(masking_policy_key({}, "global_mask"), "mp//global_mask");
+}
+
+TEST(IcebergCls, FailClosedVendingCheckAndPrincipalMatching) {
+  TableBucketRecord tb;
+  tb.account_id = "RGW11111111111111111";
+  tb.owner = rgw_account_id(tb.account_id);
+
+  CallerContext root;
+  root.account_id = tb.account_id;
+  root.owner = tb.owner;
+  root.has_account = true;
+  root.is_root = true;
+  root.principal_arn = "arn:aws:iam::RGW11111111111111111:root";
+
+  CallerContext analyst;
+  analyst.account_id = tb.account_id;
+  analyst.owner = tb.owner;
+  analyst.has_account = true;
+  analyst.is_root = false;
+  analyst.user_id = "analyst";
+  analyst.principal_arn = "arn:aws:iam::RGW11111111111111111:user/analyst";
+
+  EXPECT_TRUE(cls_principal_matches("*", analyst));
+  EXPECT_TRUE(cls_principal_matches("PUBLIC", analyst));
+  EXPECT_TRUE(cls_principal_matches("arn:aws:iam::RGW11111111111111111:user/analyst", analyst));
+  EXPECT_TRUE(cls_principal_matches("arn:aws:iam::RGW11111111111111111:user/ana*", analyst));
+  EXPECT_FALSE(cls_principal_matches("arn:aws:iam::RGW11111111111111111:user/other", analyst));
+
+  EntityRecord ent;
+  // Unconfigured table => unrestricted
+  EXPECT_FALSE(is_caller_column_restricted(analyst, tb, ent));
+  EXPECT_FALSE(is_caller_column_restricted(root, tb, ent));
+
+  // Partial column allowlist => analyst restricted, root unrestricted
+  ent.cls_policy_json = R"({"version":1,"grants":[{"principal":"arn:aws:iam::RGW11111111111111111:user/analyst","effect":"ALLOW","all_columns":false,"field_ids":[1,2]}]})";
+  EXPECT_TRUE(is_caller_column_restricted(analyst, tb, ent));
+  EXPECT_FALSE(is_caller_column_restricted(root, tb, ent));
+
+  // Full-column allow without masks => analyst unrestricted
+  ent.cls_policy_json = R"({"version":1,"grants":[{"principal":"arn:aws:iam::RGW11111111111111111:user/analyst","effect":"ALLOW","all_columns":true,"field_ids":[]}]})";
+  EXPECT_FALSE(is_caller_column_restricted(analyst, tb, ent));
+
+  // Full-column allow + column mask => analyst restricted (cannot bypass mask via S3!)
+  ent.cls_policy_json = R"({"version":1,"grants":[{"principal":"*","effect":"ALLOW","all_columns":true,"field_ids":[]}],"column_masks":{"4":{"policy_name":"mask_ssn","namespace":["hr"]}}})";
+  EXPECT_TRUE(is_caller_column_restricted(analyst, tb, ent));
+  EXPECT_FALSE(is_caller_column_restricted(root, tb, ent));
+
+  // Corrupt JSON => fail-closed true for non-root
+  ent.cls_policy_json = "{corrupt";
+  EXPECT_TRUE(is_caller_column_restricted(analyst, tb, ent));
+}
+
+TEST(IcebergCls, FlightBearerTokenPreservesAccountUserId) {
+  auto cct = g_ceph_context;
+  CallerContext caller;
+  caller.account_id = "RGW11111111111111111";
+  caller.user_id = "analyst-uid-42";
+  caller.owner = rgw_account_id(caller.account_id);
+  caller.principal_arn = "arn:aws:iam::RGW11111111111111111:user/analyst";
+  caller.is_root = false;
+  caller.has_account = true;
+
+  std::string tok = mint_flight_bearer_token(cct, caller, 600);
+  auto claims = verify_flight_bearer_token(cct, tok);
+  ASSERT_TRUE(claims);
+  EXPECT_EQ(claims->user_id, "analyst-uid-42");
+  EXPECT_EQ(claims->account_id, caller.account_id);
+  EXPECT_FALSE(claims->is_root);
+}

@@ -22,6 +22,7 @@ namespace rgw::iceberg {
 struct CallerContext {
   std::string account_id;
   std::string tenant;
+  std::string user_id;
   rgw_owner owner;
   std::string owner_display_name;
   std::string principal_arn;
@@ -31,6 +32,7 @@ struct CallerContext {
   bool has_account = false;
 
   const rgw::auth::Identity* identity = nullptr;
+  std::shared_ptr<const rgw::auth::Identity> owned_identity;
   rgw::IAM::Environment base_env;
   std::vector<rgw::IAM::Policy> identity_policies;
   std::vector<rgw::IAM::Policy> session_policies;
@@ -82,9 +84,22 @@ std::string build_vended_table_policy_json(const std::string& tenant,
                                            const std::string& table_uuid,
                                            bool allow_write);
 
+// Check whether a CLS rule principal string (IAM ARN, user ID, account wildcard,
+// glob pattern, or '*' / 'PUBLIC') matches the caller.
+bool cls_principal_matches(std::string_view rule_principal,
+                           const CallerContext& caller);
+
+// Check whether the caller is subject to any column-level restriction or masking
+// on `entity` (fail-closed on malformed cls_policy_json).
+// Used to deny direct S3 credential vending when raw Parquet access would bypass CLS.
+bool is_caller_column_restricted(const CallerContext& caller,
+                                 const TableBucketRecord& tb,
+                                 const EntityRecord& entity);
+
 // Check s3tables:GetTableData / s3tables:PutTableData and mint locked-down vended STS
 // credentials scoped strictly to s3://<backing_bucket>/<table_uuid>/*.
-// Returns 0 on success, -EACCES if neither GetTableData nor PutTableData is permitted.
+// Returns 0 on success, -EACCES if neither GetTableData nor PutTableData is permitted,
+// or -EPERM if direct S3 vending is blocked by active column-level security/masking.
 int mint_table_credentials(const DoutPrefixProvider* dpp,
                            CephContext* cct,
                            const CallerContext& caller,

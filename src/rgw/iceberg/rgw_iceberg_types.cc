@@ -136,6 +136,15 @@ std::string uuid_index_key(std::string_view table_uuid) {
   return fmt::format("u/{}", table_uuid);
 }
 
+std::string masking_policy_key(const std::vector<std::string>& ns_levels,
+                               std::string_view policy_name) {
+  return fmt::format("mp/{}/{}", encode_namespace_key_part(ns_levels), policy_name);
+}
+
+std::string masking_policy_prefix_for_namespace(const std::vector<std::string>& ns_levels) {
+  return fmt::format("mp/{}/", encode_namespace_key_part(ns_levels));
+}
+
 std::string make_table_bucket_arn(std::string_view partition,
                                   std::string_view region,
                                   std::string_view account_id,

@@ -165,6 +165,10 @@ CallerContext CallerContext::from_req_state(const req_state* s) {
     ctx.principal_arn = oss.str();
   }
 
+  if (s->user && !rgw::sal::User::empty(s->user)) {
+    ctx.user_id = s->user->get_id().id;
+  }
+
   if (const auto& acct = s->auth.identity->get_account(); acct.has_value()) {
     ctx.has_account = true;
     ctx.account_id = acct->id;
@@ -358,6 +362,162 @@ std::string build_vended_table_policy_json(const std::string& tenant,
       bucket_arn, table_uuid, table_uuid, prefix_arn);
 }
 
+namespace {
+
+bool ascii_iequals(std::string_view a, std::string_view b) {
+  if (a.size() != b.size()) return false;
+  for (size_t i = 0; i < a.size(); ++i) {
+    unsigned char ca = static_cast<unsigned char>(a[i]);
+    unsigned char cb = static_cast<unsigned char>(b[i]);
+    if (ca >= 'A' && ca <= 'Z') ca = static_cast<unsigned char>(ca - 'A' + 'a');
+    if (cb >= 'A' && cb <= 'Z') cb = static_cast<unsigned char>(cb - 'A' + 'a');
+    if (ca != cb) return false;
+  }
+  return true;
+}
+
+bool wildcard_match(std::string_view pat, std::string_view str) {
+  size_t pi = 0, si = 0;
+  size_t star_p = std::string_view::npos;
+  size_t star_s = 0;
+  while (si < str.size()) {
+    if (pi < pat.size() && (pat[pi] == '?' || pat[pi] == str[si])) {
+      ++pi;
+      ++si;
+    } else if (pi < pat.size() && pat[pi] == '*') {
+      star_p = pi++;
+      star_s = si;
+    } else if (star_p != std::string_view::npos) {
+      pi = star_p + 1;
+      si = ++star_s;
+    } else {
+      return false;
+    }
+  }
+  while (pi < pat.size() && pat[pi] == '*') ++pi;
+  return pi == pat.size();
+}
+
+} // anonymous namespace
+
+bool cls_principal_matches(std::string_view rule_principal,
+                           const CallerContext& caller) {
+  if (rule_principal.empty()) return false;
+  if (rule_principal == "*" || ascii_iequals(rule_principal, "PUBLIC")) {
+    return true;
+  }
+
+  // Account-wide ARN shorthands: arn:aws:iam::<acct>:root or arn:aws:iam::<acct>:*
+  if (!caller.account_id.empty()) {
+    const std::string acct_root = fmt::format("arn:aws:iam::{}:root", caller.account_id);
+    const std::string acct_star = fmt::format("arn:aws:iam::{}:*", caller.account_id);
+    if (rule_principal == acct_root || rule_principal == acct_star) {
+      return true;
+    }
+  }
+
+  std::vector<std::string> candidates;
+  if (!caller.principal_arn.empty()) {
+    candidates.push_back(caller.principal_arn);
+  }
+  if (!caller.user_id.empty()) {
+    candidates.push_back(caller.user_id);
+    if (!caller.tenant.empty()) {
+      candidates.push_back(fmt::format("{}${}", caller.tenant, caller.user_id));
+    }
+  }
+  if (std::holds_alternative<rgw_user>(caller.owner)) {
+    const auto& u = std::get<rgw_user>(caller.owner);
+    if (!u.id.empty()) {
+      candidates.push_back(u.to_str());
+      candidates.push_back(u.id);
+    }
+  }
+
+  const bool has_glob = (rule_principal.find('*') != std::string_view::npos ||
+                         rule_principal.find('?') != std::string_view::npos);
+  for (const auto& cand : candidates) {
+    if (cand == rule_principal) return true;
+    if (has_glob && wildcard_match(rule_principal, cand)) return true;
+  }
+  return false;
+}
+
+bool is_caller_column_restricted(const CallerContext& caller,
+                                 const TableBucketRecord& tb,
+                                 const EntityRecord& entity) {
+  if (entity.cls_policy_json.empty()) {
+    return false;
+  }
+  const bool same_account =
+      tb.account_id.empty() || caller.account_id == tb.account_id;
+  if (caller.is_admin || (same_account && (caller.is_root || !caller.has_account))) {
+    return false;
+  }
+
+  JSONParser jp;
+  if (!jp.parse(entity.cls_policy_json.data(),
+                static_cast<int>(entity.cls_policy_json.size())) ||
+      !jp.is_object()) {
+    // Fail closed on corrupt CLS policy JSON.
+    return true;
+  }
+
+  // If ANY column masking policy is attached to the table, non-admin callers
+  // cannot read raw Parquet files directly from S3.
+  if (JSONObj* masks = jp.find_obj("column_masks"); masks && masks->is_object()) {
+    auto it = masks->find_first();
+    if (!it.end()) {
+      return true;
+    }
+  }
+
+  // Inspect grants array.
+  JSONObj* grants = jp.find_obj("grants");
+  if (!grants || !grants->is_array()) {
+    return false;
+  }
+
+  bool any_allow_rule_on_table = false;
+  bool caller_has_all_columns_allow = false;
+  bool caller_has_any_deny = false;
+
+  for (auto it = grants->find_first(); !it.end(); ++it) {
+    JSONObj* g = *it;
+    if (!g || !g->is_object()) continue;
+    std::string principal, effect;
+    bool all_columns = false;
+    std::vector<int32_t> field_ids;
+    (void)JSONDecoder::decode_json("principal", principal, g);
+    (void)JSONDecoder::decode_json("effect", effect, g);
+    (void)JSONDecoder::decode_json("all_columns", all_columns, g);
+    (void)JSONDecoder::decode_json("field_ids", field_ids, g);
+
+    const bool is_allow = ascii_iequals(effect, "ALLOW");
+    const bool is_deny = ascii_iequals(effect, "DENY");
+    if (is_allow && (all_columns || !field_ids.empty())) {
+      any_allow_rule_on_table = true;
+    }
+    if (!cls_principal_matches(principal, caller)) {
+      continue;
+    }
+    if (is_deny && (all_columns || !field_ids.empty())) {
+      caller_has_any_deny = true;
+    }
+    if (is_allow && all_columns) {
+      caller_has_all_columns_allow = true;
+    }
+  }
+
+  if (caller_has_any_deny) {
+    return true;
+  }
+  if (any_allow_rule_on_table && !caller_has_all_columns_allow) {
+    return true;
+  }
+  return false;
+}
+
 int mint_table_credentials(const DoutPrefixProvider* dpp,
                            CephContext* cct,
                            const CallerContext& caller,
@@ -367,6 +527,10 @@ int mint_table_credentials(const DoutPrefixProvider* dpp,
                            const EntityRecord& entity,
                            uint64_t ttl_secs,
                            VendedCredentials& out) {
+  if (is_caller_column_restricted(caller, tb, entity)) {
+    return -EPERM;
+  }
+
   S3TablesAuthRequest base_req;
   base_req.resource_arn = entity.table_arn;
   base_req.resource_owner_account_id = tb.account_id;
@@ -452,8 +616,8 @@ std::string mint_flight_bearer_token(CephContext* cct,
     *out_expires_epoch_sec = exp_s;
   }
 
-  std::string user_id_str;
-  if (std::holds_alternative<rgw_user>(caller.owner)) {
+  std::string user_id_str = caller.user_id;
+  if (user_id_str.empty() && std::holds_alternative<rgw_user>(caller.owner)) {
     user_id_str = std::get<rgw_user>(caller.owner).id;
   }
 

@@ -109,19 +109,25 @@ struct ReadSessionPlanState {
   std::string session_id;
   std::string table_uuid;
   std::string table_bucket_uuid;
+  std::string owner_account_id;
   std::string tenant;
   std::string backing_bucket_name;
   uint64_t read_ts = 0;
   uint64_t expires_ms = 0;
   std::string metadata_json;
+  std::string cls_policy_json;
+  std::vector<MaskingPolicyRecord> masking_policies;
   std::vector<StreamTailSlice> tail_slices;
 };
 
 struct ChangeFeedInitState {
   std::string table_uuid;
+  std::string owner_account_id;
   uint32_t num_shards = 8;
   uint64_t start_ts = 0;
   std::string metadata_json;
+  std::string cls_policy_json;
+  std::vector<MaskingPolicyRecord> masking_policies;
 };
 
 struct ChangeFeedEvent {

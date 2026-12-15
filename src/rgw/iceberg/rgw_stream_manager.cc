@@ -1759,16 +1759,31 @@ StreamError StreamManager::create_read_session(
     }
   }
 
+  // Load latest table-bucket masking policies if table has any CLS policy attached.
+  // Always enforce the latest `cur_ent.cls_policy_json` (prevents historical read_ts bypass).
+  std::vector<MaskingPolicyRecord> masking_policies;
+  if (!cur_ent.cls_policy_json.empty()) {
+    int mr = catalog_->load_all_masking_policies_snapshot(tb.table_bucket_uuid, masking_policies);
+    if (mr < 0) {
+      (void)close_read_session(caller, session_id);
+      return StreamError::internal(
+          fmt::format("Failed to load masking policies for CLS enforcement: {}", cpp_strerror(-mr)));
+    }
+  }
+
   if (perf_) perf_->inc(l_rgw_stream_read_sessions);
 
   out_plan.session_id = session_id;
   out_plan.table_uuid = ent_at_t.table_uuid;
   out_plan.table_bucket_uuid = tb.table_bucket_uuid;
+  out_plan.owner_account_id = tb.account_id;
   out_plan.tenant = tb.tenant;
   out_plan.backing_bucket_name = tb.backing_bucket_name;
   out_plan.read_ts = read_ts;
   out_plan.expires_ms = expires_ms;
   out_plan.metadata_json = std::move(meta_json);
+  out_plan.cls_policy_json = cur_ent.cls_policy_json;
+  out_plan.masking_policies = std::move(masking_policies);
   out_plan.tail_slices = std::move(tail_slices);
   return StreamError::success();
 }
@@ -2026,10 +2041,22 @@ StreamError StreamManager::init_change_feed(
     }
   }
 
+  std::vector<MaskingPolicyRecord> masking_policies;
+  if (!ent.cls_policy_json.empty()) {
+    int mr = catalog_->load_all_masking_policies_snapshot(tb.table_bucket_uuid, masking_policies);
+    if (mr < 0) {
+      return StreamError::internal(
+          fmt::format("Failed to load masking policies for change feed CLS: {}", cpp_strerror(-mr)));
+    }
+  }
+
   out_init.table_uuid = ent.table_uuid;
+  out_init.owner_account_id = tb.account_id;
   out_init.num_shards = num_shards;
   out_init.start_ts = start_ts;
   out_init.metadata_json = std::move(meta_json);
+  out_init.cls_policy_json = ent.cls_policy_json;
+  out_init.masking_policies = std::move(masking_policies);
   return StreamError::success();
 }
 

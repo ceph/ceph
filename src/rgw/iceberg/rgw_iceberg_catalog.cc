@@ -1883,6 +1883,12 @@ CatalogError CatalogService::load_table(
       int cr = mint_table_credentials(
           dpp, cct_, caller, out_res.table_bucket, ns_levels, table_name,
           out_res.entity, ttl, vc);
+      if (cr == -EPERM) {
+        return CatalogError::forbidden(
+            "Direct S3 credential vending is disabled because column-level security "
+            "or masking is active for this principal; query via ADBC Flight SQL "
+            "or Arrow Flight server-mode ReadSession");
+      }
       if (cr == 0) {
         out_res.vended_credentials = std::move(vc);
       }
@@ -3810,6 +3816,12 @@ CatalogError CatalogService::get_table_credentials(
     const uint64_t ttl = cct_->_conf.get_val<uint64_t>("rgw_iceberg_credentials_duration");
     int cr = mint_table_credentials(
         dpp, cct_, caller, tb, ns_levels, table_name, ent, ttl, out_creds);
+    if (cr == -EPERM) {
+      return CatalogError::forbidden(
+          "Direct S3 credential vending is disabled because column-level security "
+          "or masking is active for this principal; query via ADBC Flight SQL "
+          "or Arrow Flight server-mode ReadSession");
+    }
     if (cr == -EACCES) {
       return CatalogError::forbidden(
           "Not authorized to perform s3tables:GetTableData or s3tables:PutTableData");
@@ -3819,6 +3831,450 @@ CatalogError CatalogService::get_table_credentials(
           fmt::format("Failed to generate vended table credentials: {}", cpp_strerror(-cr)));
     }
     out_location = ent.warehouse_location;
+    return CatalogError::success(200);
+  });
+}
+
+// ============================================================================
+// Column-Level Security (CLS) & Masking Policy Catalog Operations
+// ============================================================================
+
+CatalogError CatalogService::get_table_cls_policy(
+    const DoutPrefixProvider* dpp,
+    const CallerContext& caller,
+    const std::string& tb_ref,
+    const std::vector<std::string>& ns_levels,
+    const std::string& table_name,
+    optional_yield y,
+    std::string& out_cls_policy_json,
+    EntityRecord& out_entity,
+    TableBucketRecord& out_tb) {
+  auto err = get_table_record(dpp, caller, tb_ref, ns_levels, table_name, y, out_entity, out_tb);
+  if (!err.ok()) return err;
+  out_cls_policy_json = out_entity.cls_policy_json;
+  return CatalogError::success(200);
+}
+
+CatalogError CatalogService::put_table_cls_policy(
+    const DoutPrefixProvider* dpp,
+    const CallerContext& caller,
+    const std::string& tb_ref,
+    const std::vector<std::string>& ns_levels,
+    const std::string& table_name,
+    const std::string& cls_policy_json,
+    const std::vector<std::string>& required_masking_policy_keys,
+    optional_yield y,
+    AuditInfo* audit) {
+  if (!is_meta_master()) {
+    return CatalogError::unavailable("Catalog writes are only allowed on the metadata master zone");
+  }
+  std::string verr;
+  if (!validate_namespace_levels(ns_levels, &verr)) {
+    return CatalogError::bad_request(verr);
+  }
+  if (!validate_table_name(table_name, &verr)) {
+    return CatalogError::bad_request(verr);
+  }
+  return offload(y, [&]() -> CatalogError {
+    TableBucketRecord tb;
+    auto err = resolve_table_bucket_unauth(caller, tb_ref, tb);
+    if (!err.ok()) return err;
+
+    const std::string ns_cond = format_condition_namespace(ns_levels);
+    const std::string oid = table_bucket_catalog_oid(tb.table_bucket_uuid);
+    const std::string ekey = entity_key(ns_levels, table_name);
+
+    CatalogError txn_err = CatalogError::success();
+    int r = percolator_->run(
+        [&](rados::percolator::Txn& txn) -> int {
+          txn_err = CatalogError::success();
+          ceph::bufferlist val;
+          bool found = false;
+          int gr = txn.get(pool_spec_, oid, ekey, val, found);
+          if (gr < 0) return gr;
+          EntityRecord cur;
+          if (found && (!deserialize_record(val.to_str(), cur) || cur.kind != EntityKind::TABLE)) {
+            found = false;
+          }
+          S3TablesAuthRequest areq;
+          areq.action = rgw::IAM::s3tablesPutTablePolicy;
+          areq.resource_arn = found
+              ? cur.table_arn
+              : make_table_arn("aws", region_, tb.account_id, tb.name, "*");
+          areq.resource_owner_account_id = tb.account_id;
+          areq.resource_owner = tb.owner;
+          areq.ns_name = ns_cond;
+          areq.table_name = table_name;
+          areq.table_bucket_policy_json = tb.policy_json;
+          if (found) areq.table_policy_json = cur.policy_json;
+          if (!authorize_s3tables(dpp, cct_, caller, areq)) {
+            txn_err = CatalogError::forbidden("Not authorized to perform s3tables:PutTablePolicy");
+            return -EACCES;
+          }
+          if (!found) {
+            txn_err = CatalogError::not_found("NoSuchTableException", "Table does not exist");
+            return -ENOENT;
+          }
+          // Verify all referenced masking policies exist in the same Percolator txn.
+          for (const auto& mp_key : required_masking_policy_keys) {
+            ceph::bufferlist mp_bl;
+            bool mp_found = false;
+            int mr = txn.get(pool_spec_, oid, mp_key, mp_bl, mp_found);
+            if (mr < 0) return mr;
+            if (!mp_found) {
+              txn_err = CatalogError::not_found(
+                  "NoSuchMaskingPolicyException",
+                  fmt::format("Masking policy '{}' does not exist", mp_key));
+              return -ENOENT;
+            }
+          }
+          cur.cls_policy_json = cls_policy_json;
+          cur.updated_at_ms = now_epoch_ms();
+          if (audit) {
+            audit->table_bucket = tb.name;
+            audit->ns = ns_cond;
+            audit->table_name = table_name;
+            audit->table_uuid = cur.table_uuid;
+          }
+          return txn.put_str(pool_spec_, oid, ekey, serialize_record(cur),
+                             rados::percolator::AssertMode::EXISTS);
+        },
+        static_cast<int>(cct_->_conf.get_val<uint64_t>("rgw_iceberg_commit_retries")));
+
+    if (!txn_err.ok()) return txn_err;
+    if (r < 0) return CatalogError::internal(fmt::format("PutTableClsPolicy failed: {}", cpp_strerror(-r)));
+    if (perf_) perf_->inc(l_rgw_iceberg_commits);
+    return CatalogError::success(200);
+  });
+}
+
+CatalogError CatalogService::create_masking_policy(
+    const DoutPrefixProvider* dpp,
+    const CallerContext& caller,
+    const std::string& tb_ref,
+    const MaskingPolicyRecord& rec,
+    bool or_replace,
+    bool if_not_exists,
+    optional_yield y) {
+  if (!is_meta_master()) {
+    return CatalogError::unavailable("Catalog writes are only allowed on the metadata master zone");
+  }
+  std::string verr;
+  if (!validate_identifier_segment(rec.name, &verr)) {
+    return CatalogError::bad_request(fmt::format("Invalid masking policy name: {}", verr));
+  }
+  if (!rec.ns_levels.empty() && !validate_namespace_levels(rec.ns_levels, &verr)) {
+    return CatalogError::bad_request(verr);
+  }
+  return offload(y, [&]() -> CatalogError {
+    TableBucketRecord tb;
+    auto err = resolve_table_bucket_unauth(caller, tb_ref, tb);
+    if (!err.ok()) return err;
+
+    S3TablesAuthRequest areq;
+    areq.action = rgw::IAM::s3tablesPutTableBucketPolicy;
+    areq.resource_arn = tb.arn;
+    areq.resource_owner_account_id = tb.account_id;
+    areq.resource_owner = tb.owner;
+    areq.table_bucket_policy_json = tb.policy_json;
+    if (!authorize_s3tables(dpp, cct_, caller, areq)) {
+      return CatalogError::forbidden("Not authorized to perform s3tables:PutTableBucketPolicy");
+    }
+
+    const std::string oid = table_bucket_catalog_oid(tb.table_bucket_uuid);
+    const std::string mp_key = masking_policy_key(rec.ns_levels, rec.name);
+
+    CatalogError txn_err = CatalogError::success();
+    int r = percolator_->run(
+        [&](rados::percolator::Txn& txn) -> int {
+          txn_err = CatalogError::success();
+          // If scoped to a namespace, verify namespace exists.
+          if (!rec.ns_levels.empty()) {
+            ceph::bufferlist ns_bl;
+            bool ns_found = false;
+            int nr = txn.get(pool_spec_, oid, namespace_key(rec.ns_levels), ns_bl, ns_found);
+            if (nr < 0) return nr;
+            if (!ns_found) {
+              txn_err = CatalogError::not_found(
+                  "NoSuchNamespaceException",
+                  fmt::format("Namespace '{}' does not exist",
+                              format_condition_namespace(rec.ns_levels)));
+              return -ENOENT;
+            }
+          }
+          ceph::bufferlist cur_bl;
+          bool found = false;
+          int gr = txn.get(pool_spec_, oid, mp_key, cur_bl, found);
+          if (gr < 0) return gr;
+          if (found && !or_replace) {
+            if (if_not_exists) {
+              return 0;
+            }
+            txn_err = CatalogError::conflict(
+                "AlreadyExistsException",
+                fmt::format("Masking policy '{}' already exists", rec.name));
+            return -EEXIST;
+          }
+          MaskingPolicyRecord stored = rec;
+          const uint64_t now = now_epoch_ms();
+          if (found) {
+            MaskingPolicyRecord old_rec;
+            if (deserialize_record(cur_bl.to_str(), old_rec)) {
+              stored.created_at_ms = old_rec.created_at_ms;
+            } else {
+              stored.created_at_ms = now;
+            }
+          } else {
+            stored.created_at_ms = now;
+          }
+          stored.updated_at_ms = now;
+          if (stored.created_by.empty()) {
+            stored.created_by = caller.principal_arn;
+          }
+          return txn.put_str(
+              pool_spec_, oid, mp_key, serialize_record(stored),
+              found ? rados::percolator::AssertMode::EXISTS
+                    : rados::percolator::AssertMode::NOT_EXISTS);
+        },
+        static_cast<int>(cct_->_conf.get_val<uint64_t>("rgw_iceberg_commit_retries")));
+
+    if (!txn_err.ok()) return txn_err;
+    if (r < 0) return CatalogError::internal(fmt::format("CreateMaskingPolicy failed: {}", cpp_strerror(-r)));
+    if (perf_) perf_->inc(l_rgw_iceberg_commits);
+    return CatalogError::success(200);
+  });
+}
+
+CatalogError CatalogService::alter_masking_policy(
+    const DoutPrefixProvider* dpp,
+    const CallerContext& caller,
+    const std::string& tb_ref,
+    const std::vector<std::string>& ns_levels,
+    const std::string& policy_name,
+    const std::string& new_body_expr,
+    optional_yield y) {
+  if (!is_meta_master()) {
+    return CatalogError::unavailable("Catalog writes are only allowed on the metadata master zone");
+  }
+  return offload(y, [&]() -> CatalogError {
+    TableBucketRecord tb;
+    auto err = resolve_table_bucket_unauth(caller, tb_ref, tb);
+    if (!err.ok()) return err;
+
+    S3TablesAuthRequest areq;
+    areq.action = rgw::IAM::s3tablesPutTableBucketPolicy;
+    areq.resource_arn = tb.arn;
+    areq.resource_owner_account_id = tb.account_id;
+    areq.resource_owner = tb.owner;
+    areq.table_bucket_policy_json = tb.policy_json;
+    if (!authorize_s3tables(dpp, cct_, caller, areq)) {
+      return CatalogError::forbidden("Not authorized to perform s3tables:PutTableBucketPolicy");
+    }
+
+    const std::string oid = table_bucket_catalog_oid(tb.table_bucket_uuid);
+    const std::string mp_key = masking_policy_key(ns_levels, policy_name);
+
+    CatalogError txn_err = CatalogError::success();
+    int r = percolator_->run(
+        [&](rados::percolator::Txn& txn) -> int {
+          txn_err = CatalogError::success();
+          ceph::bufferlist cur_bl;
+          bool found = false;
+          int gr = txn.get(pool_spec_, oid, mp_key, cur_bl, found);
+          if (gr < 0) return gr;
+          MaskingPolicyRecord cur;
+          if (!found || !deserialize_record(cur_bl.to_str(), cur)) {
+            txn_err = CatalogError::not_found(
+                "NoSuchMaskingPolicyException",
+                fmt::format("Masking policy '{}' does not exist", policy_name));
+            return -ENOENT;
+          }
+          cur.body_expr = new_body_expr;
+          cur.updated_at_ms = now_epoch_ms();
+          return txn.put_str(pool_spec_, oid, mp_key, serialize_record(cur),
+                             rados::percolator::AssertMode::EXISTS);
+        },
+        static_cast<int>(cct_->_conf.get_val<uint64_t>("rgw_iceberg_commit_retries")));
+
+    if (!txn_err.ok()) return txn_err;
+    if (r < 0) return CatalogError::internal(fmt::format("AlterMaskingPolicy failed: {}", cpp_strerror(-r)));
+    if (perf_) perf_->inc(l_rgw_iceberg_commits);
+    return CatalogError::success(200);
+  });
+}
+
+CatalogError CatalogService::drop_masking_policy(
+    const DoutPrefixProvider* dpp,
+    const CallerContext& caller,
+    const std::string& tb_ref,
+    const std::vector<std::string>& ns_levels,
+    const std::string& policy_name,
+    bool if_exists,
+    optional_yield y) {
+  if (!is_meta_master()) {
+    return CatalogError::unavailable("Catalog writes are only allowed on the metadata master zone");
+  }
+  return offload(y, [&]() -> CatalogError {
+    TableBucketRecord tb;
+    auto err = resolve_table_bucket_unauth(caller, tb_ref, tb);
+    if (!err.ok()) return err;
+
+    S3TablesAuthRequest areq;
+    areq.action = rgw::IAM::s3tablesPutTableBucketPolicy;
+    areq.resource_arn = tb.arn;
+    areq.resource_owner_account_id = tb.account_id;
+    areq.resource_owner = tb.owner;
+    areq.table_bucket_policy_json = tb.policy_json;
+    if (!authorize_s3tables(dpp, cct_, caller, areq)) {
+      return CatalogError::forbidden("Not authorized to perform s3tables:PutTableBucketPolicy");
+    }
+
+    const std::string oid = table_bucket_catalog_oid(tb.table_bucket_uuid);
+    const std::string mp_key = masking_policy_key(ns_levels, policy_name);
+
+    CatalogError txn_err = CatalogError::success();
+    int r = percolator_->run(
+        [&](rados::percolator::Txn& txn) -> int {
+          txn_err = CatalogError::success();
+          ceph::bufferlist cur_bl;
+          bool found = false;
+          int gr = txn.get(pool_spec_, oid, mp_key, cur_bl, found);
+          if (gr < 0) return gr;
+          if (!found) {
+            if (if_exists) return 0;
+            txn_err = CatalogError::not_found(
+                "NoSuchMaskingPolicyException",
+                fmt::format("Masking policy '{}' does not exist", policy_name));
+            return -ENOENT;
+          }
+
+          // Check all tables in this Table Bucket inside the same Percolator txn
+          // to prevent dropping a policy still referenced by any column.
+          std::string cursor;
+          while (true) {
+            std::map<std::string, ceph::buffer::list> page;
+            rados::percolator::ScanOptions sopts;
+            sopts.start_after = cursor;
+            sopts.max_items = 500;
+            rados::percolator::ScanResult sres;
+            int sr = txn.scan_page(pool_spec_, oid, "e/", page, sopts, &sres);
+            if (sr == -ENOENT) break;
+            if (sr < 0) return sr;
+            for (const auto& [ek, ebl] : page) {
+              EntityRecord ent;
+              if (!deserialize_record(ebl.to_str(), ent) || ent.cls_policy_json.empty()) {
+                continue;
+              }
+              JSONParser cjp;
+              if (!cjp.parse(ent.cls_policy_json.data(),
+                             static_cast<int>(ent.cls_policy_json.size()))) {
+                continue;
+              }
+              if (JSONObj* masks = cjp.find_obj("column_masks"); masks && masks->is_object()) {
+                for (auto mit = masks->find_first(); !mit.end(); ++mit) {
+                  JSONObj* mobj = *mit;
+                  if (!mobj || !mobj->is_object()) continue;
+                  std::string pname;
+                  std::vector<std::string> pns;
+                  (void)JSONDecoder::decode_json("policy_name", pname, mobj);
+                  (void)JSONDecoder::decode_json("namespace", pns, mobj);
+                  if (pname == policy_name && pns == ns_levels) {
+                    txn_err = CatalogError::conflict(
+                        "ConflictException",
+                        fmt::format("Masking policy '{}' is still attached to table entity '{}'; "
+                                    "UNSET MASKING POLICY before dropping",
+                                    policy_name, ek));
+                    return -EBUSY;
+                  }
+                }
+              }
+            }
+            if (!sres.truncated || sres.next_start_after.empty() || sres.next_start_after == cursor) break;
+            cursor = std::move(sres.next_start_after);
+          }
+
+          return txn.del(pool_spec_, oid, mp_key, rados::percolator::AssertMode::EXISTS);
+        },
+        static_cast<int>(cct_->_conf.get_val<uint64_t>("rgw_iceberg_commit_retries")));
+
+    if (!txn_err.ok()) return txn_err;
+    if (r < 0) return CatalogError::internal(fmt::format("DropMaskingPolicy failed: {}", cpp_strerror(-r)));
+    if (perf_) perf_->inc(l_rgw_iceberg_commits);
+    return CatalogError::success(204);
+  });
+}
+
+int CatalogService::load_all_masking_policies_snapshot(
+    const std::string& table_bucket_uuid,
+    std::vector<MaskingPolicyRecord>& out_policies) {
+  out_policies.clear();
+  uint64_t read_ts = 0;
+  int r = percolator_->tso_client()->alloc_read_ts(read_ts);
+  if (r < 0) return r;
+  std::unique_ptr<rados::percolator::Txn> rtxn;
+  r = percolator_->begin_read_only(rtxn, read_ts);
+  if (r < 0) return r;
+
+  const std::string oid = table_bucket_catalog_oid(table_bucket_uuid);
+  std::string cursor;
+  while (true) {
+    std::map<std::string, ceph::buffer::list> page;
+    rados::percolator::ScanOptions sopts;
+    sopts.start_after = cursor;
+    sopts.max_items = 500;
+    rados::percolator::ScanResult sres;
+    int sr = rtxn->scan_page(pool_spec_, oid, "mp/", page, sopts, &sres);
+    if (sr == -ENOENT) break;
+    if (sr < 0) return sr;
+    for (const auto& [k, bl] : page) {
+      MaskingPolicyRecord rec;
+      if (deserialize_record(bl.to_str(), rec)) {
+        out_policies.push_back(std::move(rec));
+      }
+    }
+    if (!sres.truncated || sres.next_start_after.empty() || sres.next_start_after == cursor) break;
+    cursor = std::move(sres.next_start_after);
+  }
+  return 0;
+}
+
+CatalogError CatalogService::list_masking_policies(
+    const DoutPrefixProvider* dpp,
+    const CallerContext& caller,
+    const std::string& tb_ref,
+    const std::optional<std::vector<std::string>>& ns_filter,
+    optional_yield y,
+    std::vector<MaskingPolicyRecord>& out_policies) {
+  return offload(y, [&]() -> CatalogError {
+    TableBucketRecord tb;
+    auto err = resolve_table_bucket_unauth(caller, tb_ref, tb);
+    if (!err.ok()) return err;
+
+    S3TablesAuthRequest areq;
+    areq.action = rgw::IAM::s3tablesListNamespaces;
+    areq.resource_arn = tb.arn;
+    areq.resource_owner_account_id = tb.account_id;
+    areq.resource_owner = tb.owner;
+    areq.table_bucket_policy_json = tb.policy_json;
+    if (!authorize_s3tables(dpp, cct_, caller, areq)) {
+      areq.action = rgw::IAM::s3tablesGetTableBucket;
+      if (!authorize_s3tables(dpp, cct_, caller, areq)) {
+        return CatalogError::forbidden("Not authorized to list masking policies in table bucket");
+      }
+    }
+
+    std::vector<MaskingPolicyRecord> all;
+    int r = load_all_masking_policies_snapshot(tb.table_bucket_uuid, all);
+    if (r < 0) {
+      return CatalogError::internal(fmt::format("ListMaskingPolicies failed: {}", cpp_strerror(-r)));
+    }
+    out_policies.clear();
+    for (auto& rec : all) {
+      if (ns_filter.has_value() && rec.ns_levels != *ns_filter) {
+        continue;
+      }
+      out_policies.push_back(std::move(rec));
+    }
     return CatalogError::success(200);
   });
 }

@@ -414,6 +414,63 @@ public:
                                      std::string& out_location,
                                      AuditInfo* audit = nullptr);
 
+  // --- Column-Level Security (CLS) & Masking Policy Operations ---
+  CatalogError get_table_cls_policy(const DoutPrefixProvider* dpp,
+                                    const CallerContext& caller,
+                                    const std::string& tb_ref,
+                                    const std::vector<std::string>& ns_levels,
+                                    const std::string& table_name,
+                                    optional_yield y,
+                                    std::string& out_cls_policy_json,
+                                    EntityRecord& out_entity,
+                                    TableBucketRecord& out_tb);
+
+  CatalogError put_table_cls_policy(const DoutPrefixProvider* dpp,
+                                    const CallerContext& caller,
+                                    const std::string& tb_ref,
+                                    const std::vector<std::string>& ns_levels,
+                                    const std::string& table_name,
+                                    const std::string& cls_policy_json,
+                                    const std::vector<std::string>& required_masking_policy_keys,
+                                    optional_yield y,
+                                    AuditInfo* audit = nullptr);
+
+  CatalogError create_masking_policy(const DoutPrefixProvider* dpp,
+                                     const CallerContext& caller,
+                                     const std::string& tb_ref,
+                                     const MaskingPolicyRecord& rec,
+                                     bool or_replace,
+                                     bool if_not_exists,
+                                     optional_yield y);
+
+  CatalogError alter_masking_policy(const DoutPrefixProvider* dpp,
+                                    const CallerContext& caller,
+                                    const std::string& tb_ref,
+                                    const std::vector<std::string>& ns_levels,
+                                    const std::string& policy_name,
+                                    const std::string& new_body_expr,
+                                    optional_yield y);
+
+  CatalogError drop_masking_policy(const DoutPrefixProvider* dpp,
+                                   const CallerContext& caller,
+                                   const std::string& tb_ref,
+                                   const std::vector<std::string>& ns_levels,
+                                   const std::string& policy_name,
+                                   bool if_exists,
+                                   optional_yield y);
+
+  CatalogError list_masking_policies(const DoutPrefixProvider* dpp,
+                                     const CallerContext& caller,
+                                     const std::string& tb_ref,
+                                     const std::optional<std::vector<std::string>>& ns_filter,
+                                     optional_yield y,
+                                     std::vector<MaskingPolicyRecord>& out_policies);
+
+  // Internal helper: load all masking policy definitions in a Table Bucket
+  // at the current snapshot (used by Flight SQL & StreamManager).
+  int load_all_masking_policies_snapshot(const std::string& table_bucket_uuid,
+                                         std::vector<MaskingPolicyRecord>& out_policies);
+
   // Trigger a synchronous GC pass (primarily for testing / admin).
   int run_gc_once(uint64_t* out_removed = nullptr);
 

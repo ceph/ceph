@@ -137,9 +137,10 @@ struct EntityRecord {
   uint64_t commit_seq = 0;
   std::string namespace_id;
   std::string table_bucket_uuid;
+  std::string cls_policy_json;
 
   void encode(ceph::buffer::list& bl) const {
-    ENCODE_START(2, 1, bl);
+    ENCODE_START(3, 1, bl);
     uint8_t k = static_cast<uint8_t>(kind);
     encode(k, bl);
     encode(table_uuid, bl);
@@ -156,11 +157,12 @@ struct EntityRecord {
     encode(commit_seq, bl);
     encode(namespace_id, bl);
     encode(table_bucket_uuid, bl);
+    encode(cls_policy_json, bl);
     ENCODE_FINISH(bl);
   }
 
   void decode(ceph::buffer::list::const_iterator& bl) {
-    DECODE_START(2, bl);
+    DECODE_START(3, bl);
     uint8_t k = 1;
     decode(k, bl);
     kind = static_cast<EntityKind>(k);
@@ -179,6 +181,9 @@ struct EntityRecord {
     if (struct_v >= 2) {
       decode(namespace_id, bl);
       decode(table_bucket_uuid, bl);
+    }
+    if (struct_v >= 3) {
+      decode(cls_policy_json, bl);
     }
     DECODE_FINISH(bl);
   }
@@ -213,6 +218,47 @@ struct EntityUuidIndex {
   }
 };
 WRITE_CLASS_ENCODER(EntityUuidIndex)
+
+struct MaskingPolicyRecord {
+  std::vector<std::string> ns_levels; // empty => table-bucket scope
+  std::string name;
+  std::string param_name;
+  std::string param_type;
+  std::string return_type;
+  std::string body_expr;
+  std::string created_by;
+  uint64_t created_at_ms = 0;
+  uint64_t updated_at_ms = 0;
+
+  void encode(ceph::buffer::list& bl) const {
+    ENCODE_START(1, 1, bl);
+    encode(ns_levels, bl);
+    encode(name, bl);
+    encode(param_name, bl);
+    encode(param_type, bl);
+    encode(return_type, bl);
+    encode(body_expr, bl);
+    encode(created_by, bl);
+    encode(created_at_ms, bl);
+    encode(updated_at_ms, bl);
+    ENCODE_FINISH(bl);
+  }
+
+  void decode(ceph::buffer::list::const_iterator& bl) {
+    DECODE_START(1, bl);
+    decode(ns_levels, bl);
+    decode(name, bl);
+    decode(param_name, bl);
+    decode(param_type, bl);
+    decode(return_type, bl);
+    decode(body_expr, bl);
+    decode(created_by, bl);
+    decode(created_at_ms, bl);
+    decode(updated_at_ms, bl);
+    DECODE_FINISH(bl);
+  }
+};
+WRITE_CLASS_ENCODER(MaskingPolicyRecord)
 
 struct GcState {
   uint64_t safe_point_ts = 0;
@@ -270,6 +316,9 @@ std::string namespace_key(const std::vector<std::string>& levels);
 std::string entity_prefix_for_namespace(const std::vector<std::string>& levels);
 std::string entity_key(const std::vector<std::string>& levels, std::string_view name);
 std::string uuid_index_key(std::string_view table_uuid);
+std::string masking_policy_key(const std::vector<std::string>& ns_levels,
+                               std::string_view policy_name);
+std::string masking_policy_prefix_for_namespace(const std::vector<std::string>& ns_levels);
 
 // S3 Tables ARN formatting & parsing
 std::string make_table_bucket_arn(std::string_view partition,

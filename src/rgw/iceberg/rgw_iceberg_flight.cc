@@ -141,6 +141,26 @@ std::string format_string_map_json(const std::map<std::string, std::string>& m) 
   return out;
 }
 
+std::string format_masking_policies_json(const std::vector<MaskingPolicyRecord>& policies) {
+  std::string out = "[";
+  for (size_t i = 0; i < policies.size(); ++i) {
+    if (i > 0) out.push_back(',');
+    const auto& p = policies[i];
+    out.append(fmt::format(
+        "{{\"ns_levels\":{},\"name\":{},\"param_name\":{},\"param_type\":{},"
+        "\"return_type\":{},\"body_expr\":{},\"created_by\":{}}}",
+        format_string_array_json(p.ns_levels),
+        json_quote(p.name),
+        json_quote(p.param_name),
+        json_quote(p.param_type),
+        json_quote(p.return_type),
+        json_quote(p.body_expr),
+        json_quote(p.created_by)));
+  }
+  out.push_back(']');
+  return out;
+}
+
 void decode_json_string_map(JSONObj* parent, const char* field,
                             std::map<std::string, std::string>& out) {
   if (!parent) return;
@@ -156,6 +176,82 @@ void decode_json_string_map(JSONObj* parent, const char* field,
     }
   }
 }
+
+class FlightCallerIdentity : public rgw::auth::Identity {
+  rgw_owner owner_;
+  std::string tenant_;
+  std::string user_id_;
+  std::string display_name_;
+  std::optional<rgw::ARN> caller_arn_;
+  std::optional<RGWAccountInfo> account_;
+  bool root_ = false;
+  bool admin_ = false;
+
+public:
+  FlightCallerIdentity(rgw_owner owner,
+                       std::string tenant,
+                       std::string user_id,
+                       std::string display_name,
+                       std::optional<rgw::ARN> caller_arn,
+                       std::optional<RGWAccountInfo> account,
+                       bool root,
+                       bool admin)
+      : owner_(std::move(owner)),
+        tenant_(std::move(tenant)),
+        user_id_(std::move(user_id)),
+        display_name_(std::move(display_name)),
+        caller_arn_(std::move(caller_arn)),
+        account_(std::move(account)),
+        root_(root),
+        admin_(admin) {}
+
+  ACLOwner get_aclowner() const override { return ACLOwner(owner_, display_name_); }
+  uint32_t get_perms_from_aclspec(const DoutPrefixProvider*, const aclspec_t&) const override {
+    return 0;
+  }
+  bool is_admin() const override { return admin_; }
+  bool is_owner_of(const rgw_owner& o) const override { return o == owner_; }
+  bool is_root() const override { return root_; }
+  uint32_t get_perm_mask() const override { return RGW_PERM_FULL_CONTROL; }
+  void to_str(std::ostream& out) const override {
+    if (caller_arn_) {
+      out << caller_arn_->to_string();
+    } else {
+      out << user_id_;
+    }
+  }
+  bool is_identity(const rgw::auth::Principal& p) const override {
+    if (p.is_wildcard()) return true;
+    if (p.is_account()) {
+      return account_ && p.get_account() == account_->id;
+    }
+    if (p.is_user()) {
+      if (account_) {
+        if (p.get_account() != account_->id) return false;
+        const std::string_view pid = p.get_id();
+        if (pid == user_id_ || (!display_name_.empty() && pid == display_name_)) {
+          return true;
+        }
+        if (caller_arn_ && caller_arn_->resource == std::string("user/") + std::string(pid)) {
+          return true;
+        }
+        return false;
+      }
+      return p.get_account() == tenant_ && p.get_id() == user_id_;
+    }
+    if (p.is_role()) {
+      return account_ && p.get_account() == account_->id && caller_arn_ &&
+             caller_arn_->resource == std::string("role/") + std::string(p.get_id());
+    }
+    return false;
+  }
+  uint32_t get_identity_type() const override { return root_ ? TYPE_ROOT : TYPE_RGW; }
+  std::optional<rgw::ARN> get_caller_identity() const override { return caller_arn_; }
+  std::string get_acct_name() const override { return account_ ? account_->name : display_name_; }
+  std::string get_subuser() const override { return ""; }
+  const std::string& get_tenant() const override { return tenant_; }
+  const std::optional<RGWAccountInfo>& get_account() const override { return account_; }
+};
 
 } // anonymous namespace
 
@@ -497,6 +593,7 @@ bool FlightServerHost::rebuild_caller_context(std::string_view caller_json,
   (void)JSONDecoder::decode_json("account_id", out_ctx.account_id, &jp);
   (void)JSONDecoder::decode_json("tenant", out_ctx.tenant, &jp);
   (void)JSONDecoder::decode_json("user_id", user_id, &jp);
+  out_ctx.user_id = user_id;
   (void)JSONDecoder::decode_json("principal", out_ctx.principal_arn, &jp);
   (void)JSONDecoder::decode_json("is_root", out_ctx.is_root, &jp);
   (void)JSONDecoder::decode_json("is_admin", out_ctx.is_admin, &jp);
@@ -508,12 +605,15 @@ bool FlightServerHost::rebuild_caller_context(std::string_view caller_json,
     out_ctx.owner = rgw_user(out_ctx.tenant, user_id.empty() ? out_ctx.account_id : user_id);
   }
 
-  // Load user & IAM identity policies from SAL so Flight SQL enforces full IAM.
+  // Load user & IAM identity policies from SAL so Flight SQL enforces full IAM,
+  // including Table Bucket & Table resource policy Principal matching.
+  std::optional<RGWAccountInfo> acct;
+  std::string loaded_display_name;
   if (auto* driver = catalog_ ? catalog_->driver() : nullptr; driver && !user_id.empty()) {
     auto user = driver->get_user(rgw_user(out_ctx.tenant, user_id));
     if (user && user->load_user(dpp_, null_yield) == 0) {
-      out_ctx.owner_display_name = user->get_display_name();
-      std::optional<RGWAccountInfo> acct;
+      loaded_display_name = user->get_display_name();
+      out_ctx.owner_display_name = loaded_display_name;
       try {
         (void)rgw::auth::load_account_and_policies(
             dpp_, null_yield, driver, user->get_info(), user->get_attrs(),
@@ -529,6 +629,22 @@ bool FlightServerHost::rebuild_caller_context(std::string_view caller_json,
       }
     }
   }
+  if (!acct && out_ctx.has_account && !out_ctx.account_id.empty()) {
+    RGWAccountInfo synth;
+    synth.id = out_ctx.account_id;
+    synth.tenant = out_ctx.tenant;
+    acct = std::move(synth);
+  }
+  std::optional<rgw::ARN> parsed_caller_arn;
+  if (!out_ctx.principal_arn.empty()) {
+    if (auto a = rgw::ARN::parse(out_ctx.principal_arn, false)) {
+      parsed_caller_arn = std::move(*a);
+    }
+  }
+  out_ctx.owned_identity = std::make_shared<FlightCallerIdentity>(
+      out_ctx.owner, out_ctx.tenant, user_id, loaded_display_name,
+      parsed_caller_arn, acct, out_ctx.is_root, out_ctx.is_admin);
+  out_ctx.identity = out_ctx.owned_identity.get();
   return true;
 }
 
@@ -581,6 +697,19 @@ int32_t FlightServerHost::handle_catalog_call(std::string_view caller_json,
 
   std::string tb_ref;
   (void)JSONDecoder::decode_json("table_bucket", tb_ref, &jp);
+
+  if (action == "get_table_bucket") {
+    TableBucketRecord rec;
+    auto err = catalog_->get_table_bucket(dpp_, caller, tb_ref, null_yield, rec);
+    if (!err.ok()) {
+      out_err = err.message;
+      return err.http_status;
+    }
+    out_resp_json = fmt::format(
+        "{{\"name\":{},\"arn\":{},\"table_bucket_id\":{}}}",
+        json_quote(rec.name), json_quote(rec.arn), json_quote(rec.table_bucket_uuid));
+    return 200;
+  }
 
   if (action == "list_namespaces") {
     std::vector<NamespaceRecord> nss;
@@ -675,12 +804,24 @@ int32_t FlightServerHost::handle_catalog_call(std::string_view caller_json,
       out_err = err.message;
       return err.http_status;
     }
+    std::vector<MaskingPolicyRecord> mps;
+    if (!res.entity.cls_policy_json.empty()) {
+      int mr = catalog_->load_all_masking_policies_snapshot(res.table_bucket.table_bucket_uuid, mps);
+      if (mr < 0) {
+        out_err = fmt::format("Failed to load masking policies: {}", cpp_strerror(-mr));
+        return 500;
+      }
+    }
     out_resp_json = fmt::format(
-        "{{\"metadata_location\":{},\"metadata_json\":{},\"table_arn\":{},\"warehouse_location\":{}}}",
+        "{{\"metadata_location\":{},\"metadata_json\":{},\"table_arn\":{},\"warehouse_location\":{},"
+        "\"owner_account_id\":{},\"cls_policy_json\":{},\"masking_policies\":{}}}",
         json_quote(res.metadata_location),
         json_quote(res.metadata_json),
         json_quote(res.entity.table_arn),
-        json_quote(res.entity.warehouse_location));
+        json_quote(res.entity.warehouse_location),
+        json_quote(res.table_bucket.account_id),
+        json_quote(res.entity.cls_policy_json),
+        format_masking_policies_json(mps));
     return 200;
   }
 
@@ -779,6 +920,94 @@ int32_t FlightServerHost::handle_catalog_call(std::string_view caller_json,
       return err.http_status;
     }
     out_resp_json = "{}";
+    return 200;
+  }
+
+  if (action == "put_table_cls") {
+    std::vector<std::string> ns, req_mp_keys;
+    std::string name, cls_policy_json;
+    (void)JSONDecoder::decode_json("namespace", ns, &jp);
+    (void)JSONDecoder::decode_json("name", name, &jp);
+    (void)JSONDecoder::decode_json("cls_policy_json", cls_policy_json, &jp);
+    (void)JSONDecoder::decode_json("required_masking_policy_keys", req_mp_keys, &jp);
+    auto err = catalog_->put_table_cls_policy(
+        dpp_, caller, tb_ref, ns, name, cls_policy_json, req_mp_keys, null_yield);
+    if (!err.ok()) {
+      out_err = err.message;
+      return err.http_status;
+    }
+    out_resp_json = "{}";
+    return 200;
+  }
+
+  if (action == "create_masking_policy") {
+    MaskingPolicyRecord rec;
+    bool or_replace = false;
+    bool if_not_exists = false;
+    (void)JSONDecoder::decode_json("ns_levels", rec.ns_levels, &jp);
+    (void)JSONDecoder::decode_json("name", rec.name, &jp);
+    (void)JSONDecoder::decode_json("param_name", rec.param_name, &jp);
+    (void)JSONDecoder::decode_json("param_type", rec.param_type, &jp);
+    (void)JSONDecoder::decode_json("return_type", rec.return_type, &jp);
+    (void)JSONDecoder::decode_json("body_expr", rec.body_expr, &jp);
+    (void)JSONDecoder::decode_json("or_replace", or_replace, &jp);
+    (void)JSONDecoder::decode_json("if_not_exists", if_not_exists, &jp);
+    auto err = catalog_->create_masking_policy(
+        dpp_, caller, tb_ref, rec, or_replace, if_not_exists, null_yield);
+    if (!err.ok()) {
+      out_err = err.message;
+      return err.http_status;
+    }
+    out_resp_json = "{}";
+    return 200;
+  }
+
+  if (action == "alter_masking_policy") {
+    std::vector<std::string> ns_levels;
+    std::string name, body_expr;
+    (void)JSONDecoder::decode_json("ns_levels", ns_levels, &jp);
+    (void)JSONDecoder::decode_json("name", name, &jp);
+    (void)JSONDecoder::decode_json("body_expr", body_expr, &jp);
+    auto err = catalog_->alter_masking_policy(
+        dpp_, caller, tb_ref, ns_levels, name, body_expr, null_yield);
+    if (!err.ok()) {
+      out_err = err.message;
+      return err.http_status;
+    }
+    out_resp_json = "{}";
+    return 200;
+  }
+
+  if (action == "drop_masking_policy") {
+    std::vector<std::string> ns_levels;
+    std::string name;
+    bool if_exists = false;
+    (void)JSONDecoder::decode_json("ns_levels", ns_levels, &jp);
+    (void)JSONDecoder::decode_json("name", name, &jp);
+    (void)JSONDecoder::decode_json("if_exists", if_exists, &jp);
+    auto err = catalog_->drop_masking_policy(
+        dpp_, caller, tb_ref, ns_levels, name, if_exists, null_yield);
+    if (!err.ok()) {
+      out_err = err.message;
+      return err.http_status;
+    }
+    out_resp_json = "{}";
+    return 200;
+  }
+
+  if (action == "list_masking_policies") {
+    std::optional<std::vector<std::string>> ns_opt;
+    std::vector<std::string> ns_levels;
+    if (JSONDecoder::decode_json("ns_levels", ns_levels, &jp) && !ns_levels.empty()) {
+      ns_opt = std::move(ns_levels);
+    }
+    std::vector<MaskingPolicyRecord> policies;
+    auto err = catalog_->list_masking_policies(dpp_, caller, tb_ref, ns_opt, null_yield, policies);
+    if (!err.ok()) {
+      out_err = err.message;
+      return err.http_status;
+    }
+    out_resp_json = fmt::format("{{\"masking_policies\":{}}}", format_masking_policies_json(policies));
     return 200;
   }
 
@@ -1086,18 +1315,21 @@ int32_t FlightServerHost::handle_stream_call(std::string_view caller_json,
     tails_json.push_back(']');
 
     out_resp_json = fmt::format(
-        "{{\"session_id\":{},\"table_uuid\":{},\"table_bucket_uuid\":{},\"tenant\":{},"
+        "{{\"session_id\":{},\"table_uuid\":{},\"table_bucket_uuid\":{},\"owner_account_id\":{},\"tenant\":{},"
         "\"backing_bucket_name\":{},\"read_ts\":{},\"expires_ms\":{},\"principal\":{},"
-        "\"metadata_json\":{},\"tail_slices\":{}}}",
+        "\"metadata_json\":{},\"cls_policy_json\":{},\"masking_policies\":{},\"tail_slices\":{}}}",
         json_quote(plan.session_id),
         json_quote(plan.table_uuid),
         json_quote(plan.table_bucket_uuid),
+        json_quote(plan.owner_account_id),
         json_quote(plan.tenant),
         json_quote(plan.backing_bucket_name),
         plan.read_ts,
         plan.expires_ms,
         json_quote(StreamManager::caller_principal_id(caller)),
         json_quote(plan.metadata_json),
+        json_quote(plan.cls_policy_json),
+        format_masking_policies_json(plan.masking_policies),
         tails_json);
     return 0;
   }
@@ -1191,11 +1423,15 @@ int32_t FlightServerHost::handle_stream_call(std::string_view caller_json,
       return err.grpc_code;
     }
     out_resp_json = fmt::format(
-        "{{\"table_uuid\":{},\"num_shards\":{},\"start_ts\":{},\"metadata_json\":{}}}",
+        "{{\"table_uuid\":{},\"owner_account_id\":{},\"num_shards\":{},\"start_ts\":{},"
+        "\"metadata_json\":{},\"cls_policy_json\":{},\"masking_policies\":{}}}",
         json_quote(init_st.table_uuid),
+        json_quote(init_st.owner_account_id),
         init_st.num_shards,
         init_st.start_ts,
-        json_quote(init_st.metadata_json));
+        json_quote(init_st.metadata_json),
+        json_quote(init_st.cls_policy_json),
+        format_masking_policies_json(init_st.masking_policies));
     return 0;
   }
 
