@@ -12,6 +12,45 @@
 
 source $CEPH_ROOT/qa/standalone/ceph-helpers.sh
 
+TRACE_PID=""
+BENCH_PID=""
+
+# Start radostrace in background, preserving LD_LIBRARY_PATH across sudo
+# Args: $1 = trace output file, remaining args = radostrace options
+function start_radostrace() {
+    local trace_file=$1
+    shift
+    local cmd=()
+    if [ -n "$SUDO" ]; then
+        cmd+=("$SUDO")
+        if [ -n "$LD_LIBRARY_PATH" ]; then
+            cmd+=(env "LD_LIBRARY_PATH=$LD_LIBRARY_PATH")
+        fi
+    fi
+    cmd+=(stdbuf -o0 "$RADOSTRACE" "$@")
+    "${cmd[@]}" > "$trace_file" 2>&1 &
+    TRACE_PID=$!
+}
+
+function stop_radostrace() {
+    if [ -n "$TRACE_PID" ]; then
+        $SUDO kill "$TRACE_PID" 2>/dev/null || true
+        wait "$TRACE_PID" 2>/dev/null || true
+        TRACE_PID=""
+    fi
+}
+
+function cleanup_bg_procs() {
+    stop_radostrace
+    if [ -n "$BENCH_PID" ]; then
+        kill "$BENCH_PID" 2>/dev/null || true
+        wait "$BENCH_PID" 2>/dev/null || true
+        BENCH_PID=""
+    fi
+}
+
+trap cleanup_bg_procs EXIT
+
 # Wait for radostrace to be ready (polling started)
 # Args: $1 = trace output file, $2 = timeout in seconds
 function wait_for_radostrace_ready() {
@@ -36,7 +75,7 @@ function run() {
     local dir=$1
     shift
 
-    export CEPH_MON="127.0.0.1:7220" # git grep '\<7220\>' : there must be only one
+    export CEPH_MON="127.0.0.1:7222" # git grep '\<7222\>' : there must be only one
     export CEPH_ARGS
     CEPH_ARGS+="--fsid=$(uuidgen) --auth_cluster_required=none --auth_service_required=none --auth_client_required=none "
     CEPH_ARGS+="--mon-host=$CEPH_MON "
@@ -47,6 +86,14 @@ function run() {
     elif command -v radostrace &>/dev/null; then
         RADOSTRACE="$(command -v radostrace)"
     else
+        if [ -z "$LOCALRUN" ]; then
+            case "$(uname -s):$(uname -m)" in
+                Linux:x86_64|Linux:aarch64)
+                    echo "ERROR: radostrace binary not found on $(uname -s) $(uname -m)"
+                    return 1
+                    ;;
+            esac
+        fi
         echo "radostrace binary not found, skipping tests"
         return 0
     fi
@@ -78,7 +125,12 @@ function run() {
     local funcs=${@:-$(set | ${SED} -n -e 's/^\(TEST_[0-9a-z_]*\) .*/\1/p')}
     for func in $funcs ; do
         setup $dir || return 1
-        $func $dir || return 1
+        local rc=0
+        $func $dir || rc=1
+        cleanup_bg_procs
+        if [ $rc -ne 0 ]; then
+            return 1
+        fi
         kill_daemons $dir KILL || return 1
         teardown $dir || return 1
     done
@@ -97,7 +149,6 @@ function TEST_radostrace_help() {
 function TEST_radostrace_basic() {
     local dir=$1
     local trace_output=$dir/trace.out
-    local trace_pid
 
     # Start a minimal cluster
     run_mon $dir a || return 1
@@ -108,7 +159,7 @@ function TEST_radostrace_basic() {
 
     # Create a pool and wait for it to be ready
     ceph osd pool create testpool 8 || return 1
-    sleep 5  # Give time for pool to be ready
+    wait_for_clean || return 1
 
     # Prepare test file
     echo "test data for radostrace" > $dir/testfile
@@ -116,15 +167,13 @@ function TEST_radostrace_basic() {
     # Start radostrace in background with debug mode (long timeout, we'll kill it after)
     # Use stdbuf -o0 for unbuffered output so grep can detect messages immediately
     echo "Starting radostrace with debug mode..."
-    $SUDO stdbuf -o0 $RADOSTRACE -d -t 120 > $trace_output 2>&1 &
-    trace_pid=$!
-    echo "radostrace started with PID $trace_pid"
+    start_radostrace "$trace_output" -d -t 120
+    echo "radostrace started with PID $TRACE_PID"
 
     # Wait for radostrace to be ready (polling started)
     if ! wait_for_radostrace_ready "$trace_output" 60; then
         echo "Output was:"
         cat $trace_output
-        $SUDO kill $trace_pid 2>/dev/null || true
         return 1
     fi
 
@@ -140,8 +189,7 @@ function TEST_radostrace_basic() {
 
     # Kill radostrace now that we have our data
     echo "Stopping radostrace..."
-    $SUDO kill $trace_pid 2>/dev/null || true
-    wait $trace_pid 2>/dev/null || true
+    stop_radostrace
     echo "radostrace stopped"
 
     # Debug: show file info
@@ -158,7 +206,7 @@ function TEST_radostrace_basic() {
     fi
 
     # Verify output format has expected columns
-    if ! grep -q "pid" $trace_output; then
+    if ! grep -Eq "^[[:space:]]*pid[[:space:]]+client[[:space:]]+tid" $trace_output; then
         echo "ERROR: radostrace output missing header"
         return 1
     fi
@@ -169,7 +217,6 @@ function TEST_radostrace_basic() {
 function TEST_radostrace_pid_filter() {
     local dir=$1
     local trace_output=$dir/trace.out
-    local trace_pid
 
     # Start a minimal cluster
     run_mon $dir a || return 1
@@ -178,40 +225,38 @@ function TEST_radostrace_pid_filter() {
     run_osd $dir 1 || return 1
     run_osd $dir 2 || return 1
 
-    # Create a pool
+    # Create a pool and wait for it to be ready
     ceph osd pool create testpool 8 || return 1
-    sleep 5
+    wait_for_clean || return 1
 
-    # Start a rados bench in background to get its PID (long duration)
-    rados -p testpool bench 120 write --no-cleanup > $dir/bench.out 2>&1 &
-    local bench_pid=$!
-    echo "rados bench started with PID $bench_pid"
+    # Start a throttled rados bench in background to get its PID
+    rados -p testpool bench 120 write -b 4096 -t 2 --no-cleanup > $dir/bench.out 2>&1 &
+    BENCH_PID=$!
+    echo "rados bench started with PID $BENCH_PID"
     sleep 1
 
     # Start radostrace filtering on bench PID with debug mode
-    # Use stdbuf -o0 for unbuffered output so grep can detect messages immediately
-    $SUDO stdbuf -o0 $RADOSTRACE -d -p $bench_pid -t 120 > $trace_output 2>&1 &
-    trace_pid=$!
-    echo "radostrace started with PID $trace_pid"
+    start_radostrace "$trace_output" -d -p "$BENCH_PID" -t 120
+    echo "radostrace started with PID $TRACE_PID"
 
     # Wait for radostrace to be ready
     if ! wait_for_radostrace_ready "$trace_output" 60; then
         echo "Output was:"
         cat $trace_output
-        $SUDO kill $trace_pid 2>/dev/null || true
-        kill $bench_pid 2>/dev/null || true
         return 1
     fi
 
-    # Let bench run for a few seconds to generate I/O
-    sleep 5
+    # Generate I/O from a different PID to verify it is excluded by -p
+    echo "other process data" > $dir/otherfile
+    rados -p testpool put other_pid_obj $dir/otherfile || return 1
 
-    # Stop both
+    # Let bench run for a few seconds to generate I/O
+    sleep 3
+
+    # Stop both before inspecting output
+    local bench_pid=$BENCH_PID
     echo "Stopping radostrace and bench..."
-    $SUDO kill $trace_pid 2>/dev/null || true
-    kill $bench_pid 2>/dev/null || true
-    wait $trace_pid 2>/dev/null || true
-    wait $bench_pid 2>/dev/null || true
+    cleanup_bg_procs
 
     # Debug output
     echo "Trace output:"
@@ -223,19 +268,36 @@ function TEST_radostrace_pid_filter() {
         return 1
     fi
 
-    # Verify we see benchmark objects
-    if grep -q "benchmark" $trace_output; then
-        echo "radostrace pid filter test passed"
-    else
-        echo "ERROR: radostrace did not capture benchmark objects"
+    # Verify we captured benchmark objects attributed to bench_pid
+    if ! grep -Eq "^[[:space:]]*${bench_pid}[[:space:]].*benchmark" $trace_output; then
+        echo "ERROR: radostrace did not capture benchmark objects for PID $bench_pid"
         return 1
     fi
+
+    # Verify I/O from the other PID was excluded
+    if grep -q "other_pid_obj" $trace_output; then
+        echo "ERROR: radostrace captured I/O from unfiltered PID (other_pid_obj)"
+        return 1
+    fi
+
+    # Verify every event row belongs to bench_pid
+    local bad_pids
+    bad_pids=$(awk -v expected="$bench_pid" '
+        /^[[:space:]]*pid[[:space:]]+client[[:space:]]+tid/ { in_events=1; next }
+        in_events && /^[[:space:]]*[0-9]+[[:space:]]/ && $1 != expected { print }
+    ' "$trace_output")
+    if [ -n "$bad_pids" ]; then
+        echo "ERROR: radostrace captured events from unexpected PID(s):"
+        echo "$bad_pids"
+        return 1
+    fi
+
+    echo "radostrace pid filter test passed"
 }
 
 function TEST_radostrace_rbd() {
     local dir=$1
     local trace_output=$dir/trace.out
-    local trace_pid
 
     # Start a minimal cluster
     run_mon $dir a || return 1
@@ -246,22 +308,19 @@ function TEST_radostrace_rbd() {
 
     # Create rbd pool and image
     ceph osd pool create rbd 8 || return 1
+    wait_for_clean || return 1
     rbd pool init rbd || return 1
     rbd create testimg --size 128 --pool rbd || return 1
-    sleep 5
 
     # Start radostrace in background with debug mode
-    # Use stdbuf -o0 for unbuffered output so grep can detect messages immediately
     echo "Starting radostrace..."
-    $SUDO stdbuf -o0 $RADOSTRACE -d -t 120 > $trace_output 2>&1 &
-    trace_pid=$!
-    echo "radostrace started with PID $trace_pid"
+    start_radostrace "$trace_output" -d -t 120
+    echo "radostrace started with PID $TRACE_PID"
 
     # Wait for radostrace to be ready
     if ! wait_for_radostrace_ready "$trace_output" 60; then
         echo "Output was:"
         cat $trace_output
-        $SUDO kill $trace_pid 2>/dev/null || true
         return 1
     fi
 
@@ -274,8 +333,7 @@ function TEST_radostrace_rbd() {
 
     # Stop radostrace
     echo "Stopping radostrace..."
-    $SUDO kill $trace_pid 2>/dev/null || true
-    wait $trace_pid 2>/dev/null || true
+    stop_radostrace
 
     # Debug output
     echo "Trace output:"
