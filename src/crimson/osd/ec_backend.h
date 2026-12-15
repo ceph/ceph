@@ -5,6 +5,7 @@
 
 #include <boost/intrusive_ptr.hpp>
 #include <seastar/core/future.hh>
+#include <seastar/core/semaphore.hh>
 #include "erasure-code/ErasureCodeInterface.h"
 #include "erasure-code/ErasureCodePlugin.h"
 #include "include/buffer_fwd.h"
@@ -55,6 +56,10 @@ public:
   ll_read_ierrorator::future<> handle_rep_read_reply(ECSubReadReply& mop);
   ll_read_ierrorator::future<> handle_rep_read_reply(Ref<MOSDECSubOpReadReply>);
   ll_read_ierrorator::future<> local_sub_read(ECSubRead op);
+  // Resolves once every earlier local sub-write is in the log. Hold the
+  // units while adding entries to the log another way, to keep the
+  // entries in order.
+  interruptible_future<seastar::semaphore_units<>> order_local_log();
 
   IsPGRecoverablePredicate *get_is_recoverable_predicate() const final {
     return new ECRecPred(&sinfo, ec_impl);
@@ -95,6 +100,14 @@ private:
     pg_shard_t from,
     ECSubWrite&& op,
     ECListener& pg);
+  // the primary's own sub-write
+  write_iertr::future<> handle_local_sub_write(
+    pg_shard_t from,
+    ECSubWrite &op,
+    crimson::osd::PG& pg);
+  // keeps the primary's own sub-writes, which can wait, in order in the
+  // log
+  seastar::semaphore local_log_order{1};
 
   void handle_sub_write(
     pg_shard_t from,
