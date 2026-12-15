@@ -1611,6 +1611,22 @@ function test_mon_osd_create_destroy()
   expect_false ceph auth get-key client.osd-lockbox.$uuid
   expect_false ceph config-key exists dm-crypt/osd/$uuid/luks
 
+  # destroy removes every daemon-private key, including when the OSD
+  # has no dm-crypt key
+  uuid_priv=$(uuidgen)
+  id_priv=$(ceph osd new $uuid_priv -i $all_secrets)
+  ceph config-key set daemon-private/osd.$id_priv/one one
+  ceph config-key set daemon-private/osd.$id_priv/two two
+  ceph osd purge osd.$id_priv --yes-i-really-mean-it
+  expect_false ceph config-key exists daemon-private/osd.$id_priv/one
+  expect_false ceph config-key exists daemon-private/osd.$id_priv/two
+
+  uuid_priv_only=$(uuidgen)
+  id_priv_only=$(ceph osd new $uuid_priv_only)
+  ceph config-key set daemon-private/osd.$id_priv_only/one one
+  ceph osd purge osd.$id_priv_only --yes-i-really-mean-it
+  expect_false ceph config-key exists daemon-private/osd.$id_priv_only/one
+
   rm $empty_secrets $empty_json $all_secrets $cephx_only \
      $no_cephx $no_lockbox $bad_json
 

@@ -380,10 +380,10 @@ void KVMonitor::do_osd_destroy(int32_t id, uuid_d& uuid)
   for (auto& prefix : { dmcrypt_prefix, daemon_prefix }) {
     KeyValueDB::Iterator iter = mon.store->get_iterator(KV_PREFIX);
     iter->lower_bound(prefix);
-    if (iter->key().find(prefix) != 0) {
-      break;
+    while (iter->valid() && iter->key().find(prefix) == 0) {
+      pending[iter->key()].reset();
+      iter->next();
     }
-    pending[iter->key()].reset();
   }
 
   propose_pending();
