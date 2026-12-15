@@ -46,9 +46,10 @@ standby MDS daemons.
 
 ::
 
-    ceph fs rm <file system name> [--yes-i-really-mean-it]
+    ceph fs rm <file system name> --yes-i-really-mean-it
 
-Destroy a CephFS file system. This wipes information about the state of the
+Destroy a CephFS file system. All MDS daemons of the file system must first be
+failed (see ``ceph fs fail``). This wipes information about the state of the
 file system from the FSMap. The metadata pool and data pools are untouched and
 must be destroyed separately.
 
@@ -91,9 +92,11 @@ system) cannot be removed.
 
 ::
 
-    ceph fs rename <file system name> <new file system name> [--yes-i-really-mean-it]
+    ceph fs rename <file system name> <new file system name> --yes-i-really-mean-it
 
-Rename a Ceph file system. This also changes the application tags on the data
+Rename a Ceph file system. Before the rename, the file system must be offline
+(see ``ceph fs fail``) and its ``refuse_client_session`` flag must be set.
+This also changes the application tags on the data
 pools and metadata pool of the file system to the new file system name.
 The CephX IDs authorized to the old file system name need to be reauthorized
 to the new name. Any ongoing operations of the clients using these IDs may be
@@ -114,7 +117,7 @@ used to indicate whether or not FSCIDs must be swapped.
 Before the swap, mirroring should be disabled on both the CephFSs
 (because the cephfs-mirror daemon uses the fscid internally and changing it
 while the daemon is running could result in undefined behavior), both the
-CephFSs should be offline and the file system flag ``refuse_client_sessions``
+CephFSs should be offline and the file system flag ``refuse_client_session``
 must be set for both the CephFS.
 
 The function of this API is to facilitate disaster recovery where a new file
@@ -134,7 +137,7 @@ must remount. Existing unflushed operations will be lost. When it is judged
 that one of the swapped file systems is ready for clients, run::
 
     ceph fs set <fs> joinable true
-    ceph fs set <fs> refuse_client_sessions false
+    ceph fs set <fs> refuse_client_session false
 
 Keep in mind that one of the swapped file systems may be left offline for
 future analysis if doing a disaster recovery swap.
@@ -465,16 +468,17 @@ file system.
 
 ::
 
-    ceph mds rmfailed
+    ceph mds rmfailed <role> --yes-i-really-mean-it
 
 This removes a rank from the failed set.
 
 ::
 
-    ceph fs reset <file system name>
+    ceph fs reset <file system name> --yes-i-really-mean-it
 
-This command resets the file system state to defaults, except for the name and
-pools. Non-zero ranks are saved in the stopped set.
+All MDS daemons of the file system must be inactive. This command resets the
+file system state to defaults, except for the name and pools. Non-zero ranks
+are saved in the stopped set.
 
 
 ::
