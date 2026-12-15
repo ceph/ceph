@@ -24,6 +24,9 @@ function(build_bpftool)
     SOURCE_DIR "${bpftool_SOURCE_DIR}/src"
     CONFIGURE_COMMAND ""
     BUILD_COMMAND ${make_cmd}
+      CC=${CMAKE_C_COMPILER}
+      HOSTCC=${CMAKE_C_COMPILER}
+      CLANG=${CLANG_EXECUTABLE}
       OUTPUT=${bpftool_BINARY_DIR}/
       bootstrap
     BUILD_IN_SOURCE 1
