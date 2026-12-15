@@ -38,6 +38,8 @@ below). By default
 the start time is last midnight. So when a snapshot schedule with repeat
 interval `1h` is added at 13:50
 with the default start time, the first snapshot will be taken at 14:00.
+The start time can be in the past. It anchors the schedule: snapshots are
+taken at the start time plus whole multiples of the repeat interval.
 The time zone is assumed to be UTC if none is explicitly included in the string.
 An explicit time zone will be mapped to UTC at execution.
 The start time must be in ISO8601 format. Examples below:

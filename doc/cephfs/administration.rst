@@ -46,12 +46,13 @@ standby MDS daemons.
 
 ::
 
-    ceph fs rm <file system name> --yes-i-really-mean-it
+    ceph fs rm <file system name> [--yes-i-really-mean-it]
 
 Destroy a CephFS file system. All MDS daemons of the file system must first be
 failed (see ``ceph fs fail``). This wipes information about the state of the
 file system from the FSMap. The metadata pool and data pools are untouched and
-must be destroyed separately.
+must be destroyed separately. The command is refused unless
+``--yes-i-really-mean-it`` is passed.
 
 ::
 
@@ -92,10 +93,11 @@ system) cannot be removed.
 
 ::
 
-    ceph fs rename <file system name> <new file system name> --yes-i-really-mean-it
+    ceph fs rename <file system name> <new file system name> [--yes-i-really-mean-it]
 
 Rename a Ceph file system. Before the rename, the file system must be offline
 (see ``ceph fs fail``) and its ``refuse_client_session`` flag must be set.
+The command is refused unless ``--yes-i-really-mean-it`` is passed.
 This also changes the application tags on the data
 pools and metadata pool of the file system to the new file system name.
 The CephX IDs authorized to the old file system name need to be reauthorized
@@ -468,15 +470,17 @@ file system.
 
 ::
 
-    ceph mds rmfailed <role> --yes-i-really-mean-it
+    ceph mds rmfailed <role> [--yes-i-really-mean-it]
 
-This removes a rank from the failed set.
+This removes a rank from the failed set. The command is refused unless
+``--yes-i-really-mean-it`` is passed.
 
 ::
 
-    ceph fs reset <file system name> --yes-i-really-mean-it
+    ceph fs reset <file system name> [--yes-i-really-mean-it]
 
-All MDS daemons of the file system must be inactive. This command resets the
+All MDS daemons of the file system must be inactive. The command is refused
+unless ``--yes-i-really-mean-it`` is passed. This command resets the
 file system state to defaults, except for the name and pools. Non-zero ranks
 are saved in the stopped set.
 

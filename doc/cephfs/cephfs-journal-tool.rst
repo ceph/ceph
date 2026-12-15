@@ -55,7 +55,7 @@ This should be your starting point to assess the state of a journal.
 
 * ``reset`` truncates a journal, discarding any information within it. It
   requires the ``--yes-i-really-really-mean-it`` flag. Using ``--force`` does
-  a hard reset without trying to recover from on-disk. Give ``--force`` before
+  a hard reset without trying to recover from on-disk. Pass ``--force`` before
   ``--yes-i-really-really-mean-it``.
 
 
