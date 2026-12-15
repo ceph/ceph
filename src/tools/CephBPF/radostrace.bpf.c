@@ -53,8 +53,9 @@ const volatile __u32 CEPH_EXTENT_OFFSET = 0;
 const volatile __u32 CEPH_EXTENT_LENGTH = 0;
 const volatile __u32 CEPH_CLS_CLASS = 0;
 const volatile __u32 CEPH_CLS_METHOD = 0;
-const volatile __u32 CEPH_BUFFER_CARRIAGE = 0;
+const volatile __u32 CEPH_BUFFER_HEAD = 0;
 const volatile __u32 CEPH_BUFFER_RAW = 0;
+const volatile __u32 CEPH_BUFFER_OFF = 0;
 const volatile __u32 CEPH_BUFFER_DATA = 0;
 
 /* Zero-initialized value in BSS section (not on stack) */
@@ -282,28 +283,36 @@ int uprobe_send_op(struct pt_regs *ctx) {
         // read class name and method name length
 	__u8 cls_len = 0;
 	__u8 method_len = 0;
-	bpf_probe_read_user(&cls_len, sizeof(cls_len), (void *)m_start + CEPH_CLS_CLASS);
-	bpf_probe_read_user(&method_len, sizeof(method_len), (void *)m_start + CEPH_CLS_METHOD);
+	bpf_probe_read_user(&cls_len, sizeof(cls_len),
+			    (void *)(m_start + CEPH_CLS_CLASS));
+	bpf_probe_read_user(&method_len, sizeof(method_len),
+			    (void *)(m_start + CEPH_CLS_METHOD));
 
-	// read _carriage
-	__u64 carriage = 0;
-	bpf_probe_read_user(&carriage, sizeof(carriage), (void *)m_start + CEPH_BUFFER_CARRIAGE);
-	// read _carriage->_raw
-	__u64 raw = 0;
-	bpf_probe_read_user(&raw, sizeof(raw), (void *)carriage + CEPH_BUFFER_RAW);
-	// read _carriage->_raw->data
-	__u64 data = 0;
-	bpf_probe_read_user(&data, sizeof(data), (void *)raw + CEPH_BUFFER_DATA);
-	// read class name
-	__u8 cls_copy = cls_len;
-	if (cls_copy > MAX_CLS_NAME_LEN - 1)
-		cls_copy = MAX_CLS_NAME_LEN - 1;
-	bpf_probe_read_user(val->cls_ops[i].cls_name, cls_copy, (void *)data);
-	// read method name
-	if (method_len > MAX_METHOD_NAME_LEN - 1)
-		method_len = MAX_METHOD_NAME_LEN - 1;
-	bpf_probe_read_user(val->cls_ops[i].method_name, method_len,
-			    (void *)data + cls_len);
+	// read _buffers._root.next (first ptr_node in OSDOp::indata);
+	// an empty buffer::list points _root.next back to &_root
+	__u64 head_addr = m_start + CEPH_BUFFER_HEAD;
+	__u64 node = 0;
+	bpf_probe_read_user(&node, sizeof(node), (void *)head_addr);
+	if (node != head_addr) {
+	  __u64 raw = 0;
+	  __u32 off = 0;
+	  __u64 data = 0;
+	  bpf_probe_read_user(&raw, sizeof(raw), (void *)(node + CEPH_BUFFER_RAW));
+	  bpf_probe_read_user(&off, sizeof(off), (void *)(node + CEPH_BUFFER_OFF));
+	  bpf_probe_read_user(&data, sizeof(data), (void *)(raw + CEPH_BUFFER_DATA));
+
+	  __u64 str_start = data + off;
+	  __u8 cls_copy = cls_len;
+	  if (cls_copy > MAX_CLS_NAME_LEN - 1)
+	    cls_copy = MAX_CLS_NAME_LEN - 1;
+	  bpf_probe_read_user(val->cls_ops[i].cls_name, cls_copy, (void *)str_start);
+
+	  __u8 method_copy = method_len;
+	  if (method_copy > MAX_METHOD_NAME_LEN - 1)
+	    method_copy = MAX_METHOD_NAME_LEN - 1;
+	  bpf_probe_read_user(val->cls_ops[i].method_name, method_copy,
+			      (void *)(str_start + cls_len));
+	}
       }
       m_start += CEPH_OSDOP_SIZE;
     } else {
