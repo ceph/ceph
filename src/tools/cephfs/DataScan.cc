@@ -1315,11 +1315,19 @@ int DataScan::scan_links()
 
       dout(10) << "step " << step << ": handling object " << oid << dendl;
 
+      // Progress total is metadata_objects * 2 (one pass per step). Count
+      // each pool object once per step, including non-dirfrag oids.
+      auto bump_progress = [&] {
+        progress_tracker->increment();
+        progress_tracker->display_progress();
+      };
+
       uint64_t dir_ino = 0;
       uint64_t frag_id = 0;
       int r = parse_oid(oid, &dir_ino, &frag_id);
       if (r == -EINVAL) {
         dout(10) << "Not a dirfrag: '" << oid << "'" << dendl;
+        bump_progress();
         continue;
       } else {
         // parse_oid can only do 0 or -EINVAL
@@ -1328,6 +1336,7 @@ int DataScan::scan_links()
 
       if (!valid_ino(dir_ino)) {
         dout(10) << "Not a dirfrag (invalid ino): '" << oid << "'" << dendl;
+        bump_progress();
         continue;
       }
 
@@ -1531,9 +1540,8 @@ int DataScan::scan_links()
                << "/" << dname << dendl;
           return -EINVAL;
         }
-        progress_tracker->increment();
-        progress_tracker->display_progress();
       }
+      bump_progress();
     }
   }
 

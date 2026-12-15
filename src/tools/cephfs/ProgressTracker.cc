@@ -1,5 +1,6 @@
 #include "ProgressTracker.h"
 
+#include <algorithm>
 #include <fmt/format.h>
 #include <sys/ioctl.h>
 
@@ -114,9 +115,10 @@ ProgressTracker::set_total(uint64_t total)
 void
 ProgressTracker::display_progress() const
 {
-  auto processed = processed_items.load();
   auto total = total_items.load();
-  if (!started || !total || (processed > total)) {
+  // Keep updating even if processed briefly overshoots total (e.g. stale
+  // pool stats). Percent is clamped in get_progress_percent().
+  if (!started || !total) {
     return;
   }
   const time_point now = clock::now();
@@ -317,9 +319,10 @@ ProgressTracker::get_progress_percent() const
   }
 
   uint64_t current_processed = processed_items.load();
-  return (static_cast<float>(current_processed) /
-          static_cast<float>(current_total)) *
-         100.0f;
+  float percent = (static_cast<float>(current_processed) /
+                   static_cast<float>(current_total)) *
+                  100.0f;
+  return std::min(percent, 100.0f);
 }
 
 std::chrono::seconds
