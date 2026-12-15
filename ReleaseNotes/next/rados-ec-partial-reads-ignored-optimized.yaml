@@ -1,0 +1,9 @@
+release-notes:
+  section:
+    rados:
+      notes:
+        - |
+          The `osd_ec_partial_reads` option no longer has any effect on
+          erasure-coded pools with `allow_ec_optimizations` enabled. Such pools
+          always read only the parts of the shards that hold the requested data.
+          Pools without EC optimizations still honour the option.
