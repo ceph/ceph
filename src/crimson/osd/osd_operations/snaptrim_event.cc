@@ -257,11 +257,8 @@ void SnapTrimObjSubEvent::remove_head_whiteout(
   head_obc->obs.oi = object_info_t(head_oid);
   txn.remove(pg->get_collection_ref()->get_cid(),
              ghobject_t{head_oid, ghobject_t::NO_GEN, shard_id_t::NO_SHARD});
-  // The backend updates the attr_cache of the obc given to
-  // PG::submit_transaction() (the clone obc) only, so update the head
-  // here, as this event does with head_obc->obs and head_obc->ssc.
-  head_obc->attr_cache.clear();
-  head_obc->omap_header.reset();
+  // the backend clears head_obc->attr_cache: start() passes head_obc to
+  // PG::submit_transaction()
 }
 
 SnapTrimObjSubEvent::interruptible_future<>
@@ -497,12 +494,17 @@ SnapTrimObjSubEvent::start()
     auto txn = co_await remove_or_update(
       obc_manager.get_obc(), obc_manager.get_head_obc());
 
+    // The transaction also changes or removes the head, so give its obc
+    // too, as classic sets ctx->head_obc: the backend updates its
+    // attr_cache, and on EC pools ECCommon::get_write_plan() needs the obc
+    // of every object the transaction touches.
+    ObjectContextRef head_obc = obc_manager.get_head_obc();
     auto submitted = interruptor::now();
     std::tie(submitted, all_completed) = co_await pg->submit_transaction(
       ObjectContextRef(obc_manager.get_obc()),
       nullptr,
       nullptr,
-      nullptr,
+      std::move(head_obc),
       std::move(txn),
       std::move(osd_op_p),
       std::move(log_entries)
