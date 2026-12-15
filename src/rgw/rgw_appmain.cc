@@ -759,6 +759,13 @@ void rgw::AppMain::init_iceberg()
   if (pool_spec.empty()) {
     pool_spec = zp.get_name() + ".rgw.meta:s3tables";
   }
+  std::string stream_pool_spec = zp.s3tables_stream_pool.name;
+  if (!zp.s3tables_stream_pool.ns.empty()) {
+    stream_pool_spec += ":" + zp.s3tables_stream_pool.ns;
+  }
+  if (stream_pool_spec.empty()) {
+    stream_pool_spec = zp.get_name() + ".rgw.s3tables.streams";
+  }
   std::string region;
   if (auto* zone = env.driver->get_zone()) {
     region = zone->get_zonegroup().get_api_name();
@@ -767,7 +774,8 @@ void rgw::AppMain::init_iceberg()
     region = "us-east-1";
   }
   iceberg_catalog = std::make_unique<rgw::iceberg::CatalogService>(
-      dpp->get_cct(), env.driver, rados_handle, std::move(pool_spec), std::move(region));
+      dpp->get_cct(), env.driver, rados_handle, std::move(pool_spec), std::move(region),
+      std::move(stream_pool_spec));
   int r = iceberg_catalog->init();
   if (r < 0) {
     ldpp_dout(dpp, 1) << "iceberg: CatalogService::init() failed: "

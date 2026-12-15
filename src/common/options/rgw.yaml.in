@@ -5634,3 +5634,152 @@ options:
   desc: Path to PEM TLS private key for the Iceberg/S3 Tables Flight SQL server
   services:
   - rgw
+- name: rgw_stream_io_threads
+  type: uint
+  level: advanced
+  desc: Blocking-call thread pool size for S3 Tables streaming write and read I/O
+  default: 16
+  min: 1
+  services:
+  - rgw
+- name: rgw_stream_flush_threads
+  type: uint
+  level: advanced
+  desc: Background flusher worker threads per radosgw for S3 Tables streaming tier
+  default: 2
+  min: 0
+  services:
+  - rgw
+- name: rgw_stream_max_open_streams
+  type: uint
+  level: advanced
+  desc: Maximum open streaming write streams per radosgw
+  default: 4096
+  min: 1
+  services:
+  - rgw
+- name: rgw_stream_max_inflight_bytes
+  type: size
+  level: advanced
+  desc: Maximum unacknowledged streaming append bytes in flight per radosgw
+  default: 1_G
+  services:
+  - rgw
+- name: rgw_stream_segment_bytes
+  type: size
+  level: advanced
+  desc: Maximum RADOS segment object size before rolling to the next segment
+  default: 64_M
+  services:
+  - rgw
+- name: rgw_stream_max_append_bytes
+  type: size
+  level: advanced
+  desc: Maximum size of a single streaming append batch
+  default: 8_M
+  services:
+  - rgw
+- name: rgw_stream_ipc_compression
+  type: str
+  level: advanced
+  desc: Arrow IPC body compression in stream segments (none, lz4_frame, zstd)
+  default: lz4_frame
+  enum_values:
+  - none
+  - lz4_frame
+  - zstd
+  services:
+  - rgw
+- name: rgw_stream_state_shards
+  type: uint
+  level: advanced
+  desc: Percolator stream-state shard objects per table (fixed on first stream creation)
+  default: 8
+  min: 1
+  services:
+  - rgw
+- name: rgw_stream_idle_timeout
+  type: secs
+  level: advanced
+  desc: Idle timeout before automatically finalizing open committed/default streams
+  default: 3600
+  min: 1
+  services:
+  - rgw
+- name: rgw_stream_pending_ttl
+  type: secs
+  level: advanced
+  desc: TTL before aborting uncommitted pending streams or finalizing idle buffered streams
+  default: 86400
+  min: 1
+  services:
+  - rgw
+- name: rgw_stream_flush_lease
+  type: secs
+  level: advanced
+  desc: Exclusive cls_lock flush lease duration per table
+  default: 60
+  min: 5
+  services:
+  - rgw
+- name: rgw_stream_flush_bytes
+  type: size
+  level: advanced
+  desc: Unflushed visible byte threshold triggering a table flush cycle
+  default: 128_M
+  services:
+  - rgw
+- name: rgw_stream_flush_interval
+  type: secs
+  level: advanced
+  desc: Maximum age of the oldest unflushed visible row before triggering a flush
+  default: 60
+  min: 1
+  services:
+  - rgw
+- name: rgw_stream_flush_memory
+  type: size
+  level: advanced
+  desc: Per-cycle sorting memory budget for streaming flusher
+  default: 1_G
+  services:
+  - rgw
+- name: rgw_stream_log_retention
+  type: secs
+  level: advanced
+  desc: Segment retention after flush (also bounds the change feed window)
+  default: 86400
+  min: 60
+  services:
+  - rgw
+- name: rgw_stream_read_session_ttl
+  type: secs
+  level: advanced
+  desc: Streaming read session lifetime without renewal
+  default: 21600
+  min: 60
+  services:
+  - rgw
+- name: rgw_stream_read_task_bytes
+  type: size
+  level: advanced
+  desc: Target byte size of a single streaming read session task
+  default: 256_M
+  services:
+  - rgw
+- name: rgw_stream_feed_poll_ms
+  type: uint
+  level: advanced
+  desc: Poll interval in milliseconds for S3 Tables streaming change feed
+  default: 200
+  min: 10
+  services:
+  - rgw
+- name: rgw_stream_feed_heartbeat
+  type: secs
+  level: advanced
+  desc: Maximum interval between resolved timestamp heartbeats on the change feed
+  default: 1
+  min: 1
+  services:
+  - rgw

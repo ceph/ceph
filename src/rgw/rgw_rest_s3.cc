@@ -7724,6 +7724,7 @@ rgw::auth::s3::STSEngine::authenticate(
     r.name = "s3tables-vended";
     r.path = "/";
     r.tenant = token.user.tenant;
+    r.is_vended_s3tables = true;
     if (!token.vended_account_id.empty()) {
       r.account.emplace();
       rgw::sal::Attrs attrs;

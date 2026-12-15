@@ -188,11 +188,13 @@ CatalogService::CatalogService(CephContext* cct,
                                rgw::sal::Driver* driver,
                                librados::Rados* rados,
                                std::string pool_spec,
-                               std::string region)
+                               std::string region,
+                               std::string stream_pool_spec)
     : cct_(cct),
       driver_(driver),
       rados_(rados),
       pool_spec_(std::move(pool_spec)),
+      stream_pool_spec_(std::move(stream_pool_spec)),
       region_(region.empty() ? "us-east-1" : std::move(region)) {}
 
 CatalogService::~CatalogService() {
@@ -238,6 +240,19 @@ int CatalogService::init() {
     return 0;
   }
   if (!cct_ || !rados_) {
+    return -EINVAL;
+  }
+
+  // Spec: refuse configuration where rgw_iceberg_history_retention is shorter
+  // than rgw_stream_log_retention (change feed requires both v/ history and segments).
+  const uint64_t hist_ret = static_cast<uint64_t>(
+      cct_->_conf.get_val<std::chrono::seconds>("rgw_iceberg_history_retention").count());
+  const uint64_t log_ret = static_cast<uint64_t>(
+      cct_->_conf.get_val<std::chrono::seconds>("rgw_stream_log_retention").count());
+  if (hist_ret < log_ret) {
+    ldout(cct_, 0) << "iceberg: invalid configuration: rgw_iceberg_history_retention ("
+                   << hist_ret << "s) must be >= rgw_stream_log_retention ("
+                   << log_ret << "s)" << dendl;
     return -EINVAL;
   }
 

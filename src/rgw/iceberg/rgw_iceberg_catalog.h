@@ -115,7 +115,8 @@ public:
                  rgw::sal::Driver* driver,
                  librados::Rados* rados,
                  std::string pool_spec,
-                 std::string region);
+                 std::string region,
+                 std::string stream_pool_spec = {});
   ~CatalogService();
 
   CatalogService(const CatalogService&) = delete;
@@ -126,7 +127,12 @@ public:
 
   CephContext* cct() const { return cct_; }
   rgw::sal::Driver* driver() const { return driver_; }
+  librados::Rados* rados() const { return rados_; }
+  rados::percolator::Client* percolator() const { return percolator_.get(); }
+  ManagedObjectStore* obj_store() const { return obj_store_.get(); }
+  CatalogGcWorker* gc_worker() const { return gc_worker_.get(); }
   const std::string& pool_spec() const { return pool_spec_; }
+  const std::string& stream_pool_spec() const { return stream_pool_spec_; }
   const std::string& region() const { return region_; }
   bool is_meta_master() const;
 
@@ -404,6 +410,7 @@ private:
   rgw::sal::Driver* driver_;
   librados::Rados* rados_;
   std::string pool_spec_;
+  std::string stream_pool_spec_;
   std::string region_;
 
   std::unique_ptr<rados::tso::Server> embedded_tso_;

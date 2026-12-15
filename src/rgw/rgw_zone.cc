@@ -173,6 +173,7 @@ void RGWZoneParams::decode_json(JSONObj *obj)
   JSONDecoder::decode_json("restore_pool", restore_pool, obj);
   JSONDecoder::decode_json("vector_pool", vector_pool, obj);
   JSONDecoder::decode_json("s3tables_pool", s3tables_pool, obj);
+  JSONDecoder::decode_json("s3tables_stream_pool", s3tables_stream_pool, obj);
 }
 
 void RGWZoneParams::dump(Formatter *f) const
@@ -206,6 +207,7 @@ void RGWZoneParams::dump(Formatter *f) const
   encode_json("restore_pool", restore_pool, f);
   encode_json("vector_pool", vector_pool, f);
   encode_json("s3tables_pool", s3tables_pool, f);
+  encode_json("s3tables_stream_pool", s3tables_stream_pool, f);
 }
 
 rgw_pool RGWZoneParams::get_pool(CephContext *cct) const
@@ -265,6 +267,7 @@ void add_zone_pools(const RGWZoneParams& info,
   pools.insert(info.group_pool);
   pools.insert(info.vector_pool);
   pools.insert(info.s3tables_pool);
+  pools.insert(info.s3tables_stream_pool);
 
   for (const auto& [pname, placement] : info.placement_pools) {
     pools.insert(placement.index_pool);
@@ -924,6 +927,7 @@ int init_zone_pool_names(const DoutPrefixProvider *dpp, optional_yield y,
   info.group_pool = fix_zone_pool_dup(pools, info.name, ".rgw.meta:groups", info.group_pool);
   info.vector_pool = fix_zone_pool_dup(pools, info.name, ".rgw.meta:vector", info.vector_pool);
   info.s3tables_pool = fix_zone_pool_dup(pools, info.name, ".rgw.meta:s3tables", info.s3tables_pool);
+  info.s3tables_stream_pool = fix_zone_pool_dup(pools, info.name, ".rgw.s3tables.streams", info.s3tables_stream_pool);
 
   for (auto& [pname, placement] : info.placement_pools) {
     placement.index_pool = fix_zone_pool_dup(pools, info.name, "." + default_bucket_index_pool_suffix, placement.index_pool);

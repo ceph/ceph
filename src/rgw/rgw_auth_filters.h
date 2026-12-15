@@ -84,6 +84,10 @@ public:
     return get_decoratee().is_root();
   }
 
+  bool is_vended_s3tables() const override {
+    return get_decoratee().is_vended_s3tables();
+  }
+
   bool is_anonymous() const override {
     return get_decoratee().is_anonymous();
   }

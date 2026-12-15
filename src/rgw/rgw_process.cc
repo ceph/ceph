@@ -383,6 +383,18 @@ int rgw_process_authenticated(RGWHandler_REST * const handler,
     return ret;
   }
 
+  // Managed S3 Tables backing buckets (`s3t-<tb_uuid>`) carry the managed
+  // attribute: refuse direct S3 writes and deletes unless authenticated via a
+  // catalog-vended STS session (internal catalog/flusher writes use SAL directly).
+  if (!rgw::sal::Bucket::empty(s->bucket.get()) &&
+      s->bucket->get_attrs().contains("user.rgw.s3tables.managed") &&
+      (op->op_mask() & (RGW_OP_TYPE_WRITE | RGW_OP_TYPE_DELETE)) != 0 &&
+      (!s->auth.identity || !s->auth.identity->is_vended_s3tables())) {
+    ldpp_dout(op, 5) << "denying direct S3 mutation on managed S3 Tables bucket "
+                     << s->bucket->get_name() << dendl;
+    return -EACCES;
+  }
+
   ldpp_dout(op, 2) << "verifying op params" << dendl;
   ret = op->verify_params();
   if (ret < 0) {

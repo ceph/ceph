@@ -62,6 +62,11 @@ public:
   /* Verify whether a given identity is the root user. */
   virtual bool is_root() const = 0;
 
+  /* Verify whether this identity is a catalog-vended S3 Tables STS session. */
+  virtual bool is_vended_s3tables() const {
+    return false;
+  }
+
   /* Verify whether a given identity is the root user and the owner of the
    * rgw_owner specified in @o. */
   virtual bool is_root_of(const rgw_owner& o) const {
@@ -824,6 +829,7 @@ public:
     std::optional<RGWAccountInfo> account;
     std::vector<std::string> inline_policies;
     std::vector<std::string> managed_policies;
+    bool is_vended_s3tables = false;
   };
   struct TokenAttrs {
     rgw_user user_id;
@@ -860,6 +866,9 @@ public:
   bool is_owner_of(const rgw_owner& o) const override;
   bool is_root() const override {
     return false;
+  }
+  bool is_vended_s3tables() const override {
+    return role.is_vended_s3tables;
   }
   bool is_identity(const Principal& p) const override;
   uint32_t get_perm_mask() const override {
