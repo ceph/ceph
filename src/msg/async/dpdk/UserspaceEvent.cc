@@ -26,8 +26,8 @@ int UserspaceEventManager::get_eventfd()
 {
   int fd;
   if (!unused_fds.empty()) {
-    fd = unused_fds.front();
-    unused_fds.pop_front();
+    fd = unused_fds.back();
+    unused_fds.pop_back();
   } else {
     fd = ++max_fd;
     fds.resize(fd + 1);

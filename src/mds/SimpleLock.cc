@@ -95,11 +95,9 @@ void SimpleLock::dump(ceph::Formatter *f) const {
   f->close_section();
 }
 
-std::list<SimpleLock> SimpleLock::generate_test_instances() {
-  std::list<SimpleLock> ls;
-  ls.emplace_back();
-  ls.emplace_back();
-  ls.back().set_state(LOCK_SYNC);
+std::vector<SimpleLock> SimpleLock::generate_test_instances() {
+  std::vector<SimpleLock> ls(2);
+  ls[1].set_state(LOCK_SYNC);
   return ls;
 }
 

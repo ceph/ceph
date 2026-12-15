@@ -16,6 +16,7 @@
 #ifndef CEPH_MDS_EUPDATE_H
 #define CEPH_MDS_EUPDATE_H
 
+#include <vector>
 #include <string_view>
 
 #include "../LogEvent.h"
@@ -46,7 +47,7 @@ public:
   void encode(bufferlist& bl, uint64_t features) const override;
   void decode(bufferlist::const_iterator& bl) override;
   void dump(Formatter *f) const override;
-  static std::list<EUpdate> generate_test_instances();
+  static std::vector<EUpdate> generate_test_instances();
 
   void update_segment() override;
   void replay(MDSRank *mds) override;
