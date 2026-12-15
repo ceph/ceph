@@ -12726,11 +12726,12 @@ int OSDMonitor::prepare_command_osd_new(
     device_class = p->second;
     dout(20) << __func__ << " device_class will be " << device_class << dendl;
   }
-  string cephx_secret, lockbox_secret, dmcrypt_key;
+  string cephx_secret, lockbox_secret, dmcrypt_key, dmcrypt_management_key;
   bool has_lockbox = false;
   bool has_secrets = params.count("cephx_secret")
     || params.count("cephx_lockbox_secret")
-    || params.count("dmcrypt_key");
+    || params.count("dmcrypt_key")
+    || params.count("dmcrypt_management_key");
 
   KVMonitor *svc = nullptr;
   AuthMonitor::auth_entity_t cephx_entity, lockbox_entity;
@@ -12742,26 +12743,52 @@ int OSDMonitor::prepare_command_osd_new(
     }
     cephx_secret = params.at("cephx_secret");
 
-    bool has_lockbox_secret = (params.count("cephx_lockbox_secret") > 0);
-    bool has_dmcrypt_key = (params.count("dmcrypt_key") > 0);
+    auto nonempty = [&params](const char* key) {
+      auto it = params.find(key);
+      return it != params.end() && !it->second.empty();
+    };
+    bool has_lockbox_secret = nonempty("cephx_lockbox_secret");
+    bool has_dmcrypt_key = nonempty("dmcrypt_key");
+    bool has_dmcrypt_management_key = nonempty("dmcrypt_management_key");
 
     dout(10) << __func__ << " has lockbox " << has_lockbox_secret
-             << " dmcrypt " << has_dmcrypt_key << dendl;
+             << " dmcrypt " << has_dmcrypt_key
+             << " management " << has_dmcrypt_management_key << dendl;
 
-    if (has_lockbox_secret && has_dmcrypt_key) {
-      has_lockbox = true;
+    if (has_lockbox_secret) {
       lockbox_secret = params.at("cephx_lockbox_secret");
+    }
+    if (has_dmcrypt_key) {
       dmcrypt_key = params.at("dmcrypt_key");
-    } else if (!has_lockbox_secret != !has_dmcrypt_key) {
+    }
+    if (has_dmcrypt_management_key) {
+      dmcrypt_management_key = params.at("dmcrypt_management_key");
+    }
+
+    // The LUKS key and the lockbox cephx secret remain a pair. A management
+    // secret, such as an OPAL Admin1 PIN, may be stored without a LUKS
+    // key when that key lives outside the Monitors, such as in a TPM.
+    if (has_dmcrypt_key && !has_lockbox_secret) {
       ss << "requires both a cephx lockbox secret and a dm-crypt key.";
       return -EINVAL;
     }
+    if (has_dmcrypt_management_key && !has_lockbox_secret) {
+      ss << "requires a cephx lockbox secret.";
+      return -EINVAL;
+    }
+    if (has_lockbox_secret && !has_dmcrypt_key && !has_dmcrypt_management_key) {
+      ss << "requires a dm-crypt key or a dm-crypt management key.";
+      return -EINVAL;
+    }
+    has_lockbox = has_lockbox_secret;
 
     dout(10) << __func__ << " validate secrets using osd id " << id << dendl;
 
     err = mon.authmon()->validate_osd_new(id, uuid,
         cephx_secret,
         lockbox_secret,
+        has_dmcrypt_key,
+        has_dmcrypt_management_key,
         cephx_entity,
         lockbox_entity,
         ss);
@@ -12777,7 +12804,7 @@ int OSDMonitor::prepare_command_osd_new(
 
     if (has_lockbox) {
       svc = mon.kvmon();
-      err = svc->validate_osd_new(uuid, dmcrypt_key, ss);
+      err = svc->validate_osd_new(uuid, dmcrypt_key, dmcrypt_management_key, ss);
       if (err < 0) {
         return err;
       } else if (may_be_idempotent && err != EEXIST) {
@@ -12811,8 +12838,8 @@ int OSDMonitor::prepare_command_osd_new(
   // perform updates.
   if (has_secrets) {
     ceph_assert(!cephx_secret.empty());
-    ceph_assert((lockbox_secret.empty() && dmcrypt_key.empty()) ||
-           (!lockbox_secret.empty() && !dmcrypt_key.empty()));
+    ceph_assert(lockbox_secret.empty() ==
+                (dmcrypt_key.empty() && dmcrypt_management_key.empty()));
 
     err = mon.authmon()->do_osd_new(cephx_entity,
         lockbox_entity,
@@ -12821,7 +12848,7 @@ int OSDMonitor::prepare_command_osd_new(
 
     if (has_lockbox) {
       ceph_assert(nullptr != svc);
-      svc->do_osd_new(uuid, dmcrypt_key);
+      svc->do_osd_new(uuid, dmcrypt_key, dmcrypt_management_key);
     }
   }
 

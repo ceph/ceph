@@ -27,6 +27,17 @@ dm-crypt/osd/$OSD_UUID prefix is allowed by a client.osd-lockbox.$OSD_UUID
 cephx key, such that only the appropriate host can retrieve the LUKS key (which
 in turn decrypts the actual raw key, also stored on the device itself).
 
+Optional management secret::
+
+  dm-crypt/osd/$OSD_UUID/management = <secret>
+
+``osd new`` stores this when the request JSON includes ``dmcrypt_management_key``,
+such as an OPAL Admin1 PIN. The value is the raw secret string. The
+lockbox client is then also granted ``config-key get`` on this key. The
+management secret may be stored without a ``.../luks`` key when the LUKS
+key is held outside the Monitors. ``osd destroy`` removes every key under
+``dm-crypt/osd/$OSD_UUID/``.
+
 
 ceph-mgr modules
 ================
