@@ -833,11 +833,19 @@ public:
 
 class RGWRESTMgr_S3Control;
 class RGWRESTMgr_S3Website;
+#ifdef WITH_RADOSGW_ICEBERG
+class RGWRESTMgr_S3Tables;
+class RGWRESTMgr_Iceberg;
+#endif
 
 class RGWRESTMgr_S3 : public RGWRESTMgr {
 private:
   std::unique_ptr<RGWRESTMgr_S3Control> s3control;
   std::unique_ptr<RGWRESTMgr_S3Website> s3website;
+#ifdef WITH_RADOSGW_ICEBERG
+  std::unique_ptr<RGWRESTMgr_S3Tables> s3tables;
+  std::unique_ptr<RGWRESTMgr_Iceberg> iceberg;
+#endif
   const bool enable_sts;
   const bool enable_iam;
   const bool enable_pubsub;

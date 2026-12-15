@@ -188,7 +188,9 @@ if(WITH_RADOSGW_ICEBERG AND WITH_RADOSGW_RADOS)
     iceberg/rgw_iceberg_io.cc
     iceberg/rgw_iceberg_auth.cc
     iceberg/rgw_iceberg_gc.cc
-    iceberg/rgw_iceberg_catalog.cc)
+    iceberg/rgw_iceberg_catalog.cc
+    iceberg/rgw_s3tables_rest.cc
+    iceberg/rgw_iceberg_rest.cc)
 endif()
 
 if(WITH_RADOSGW_AMQP_ENDPOINT)

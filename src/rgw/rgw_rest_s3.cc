@@ -45,6 +45,10 @@
 #ifdef WITH_RADOSGW_LANCEDB
 #include "rgw_rest_s3vector.h"
 #endif
+#ifdef WITH_RADOSGW_ICEBERG
+#include "iceberg/rgw_s3tables_rest.h"
+#include "iceberg/rgw_iceberg_rest.h"
+#endif
 #include "rgw_auth_s3.h"
 #include "rgw_acl.h"
 #include "rgw_policy_s3.h"
@@ -6262,6 +6266,12 @@ RGWRESTMgr_S3::RGWRESTMgr_S3(bool enable_s3control,
   if (_enable_s3website) {
     s3website = std::make_unique<RGWRESTMgr_S3Website>();
   }
+#ifdef WITH_RADOSGW_ICEBERG
+  s3tables = std::make_unique<RGWRESTMgr_S3Tables>();
+  s3tables->set_logging(true);
+  iceberg = std::make_unique<RGWRESTMgr_Iceberg>();
+  iceberg->set_logging(true);
+#endif
 }
 RGWRESTMgr_S3::~RGWRESTMgr_S3() = default;
 
@@ -6285,6 +6295,12 @@ RGWRESTMgr* RGWRESTMgr_S3::get_resource_mgr_as_default(req_state* s,
     }
   }
 
+#ifdef WITH_RADOSGW_ICEBERG
+  if (s3tables && rgw::iceberg::is_s3tables_control_plane_request(s, uri)) {
+    return s3tables->get_resource_mgr(s, uri, out_uri);
+  }
+#endif
+
   // check the Host header for virtual-host style requests, and
   // rewrite the request_uri with the subdomain as the bucket name.
   // this applies to s3 and s3website requests, but not s3control
@@ -6294,6 +6310,14 @@ RGWRESTMgr* RGWRESTMgr_S3::get_resource_mgr_as_default(req_state* s,
   }
   // use the updated decoded_uri for routing
   const std::string& new_uri = s->decoded_uri;
+
+#ifdef WITH_RADOSGW_ICEBERG
+  // Match Iceberg REST Catalog AFTER vhost transform so bucket.domain/iceberg/v1/...
+  // is rewritten to /bucket/iceberg/v1/... and never hijacked from regular S3.
+  if (iceberg && rgw::iceberg::is_iceberg_rest_request(s, new_uri)) {
+    return iceberg->get_resource_mgr(s, new_uri, out_uri);
+  }
+#endif
 
   // route matching requests to RGWRESTMgr_S3Website
   const bool in_s3website_domain = (s->prot_flags & RGW_REST_WEBSITE);
