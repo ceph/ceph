@@ -4,43 +4,379 @@
  Configuring Ceph
 ==================
 
-Every :term:`Ceph Storage Cluster` runs at
-least three types of daemons:
+.. meta::
+   :description: Set, check and remove Ceph configuration options, change them on running daemons, and look up config sources, sections, masks and ceph.conf syntax.
+   :ceph-page-type: reference
 
-- :term:`Ceph Monitor` (``ceph-mon``)
-- :term:`Ceph Manager` (``ceph-mgr``)
-- :term:`Ceph OSD Daemon` (``ceph-osd``)
+Look up the commands that set and show the configuration options of a
+:term:`Ceph Storage Cluster`, which source and section wins, and the syntax of
+``ceph.conf``. Set most options in the :term:`Monitor <Ceph Monitor>`
+configuration database. For the daemons, see :ref:`ceph-cluster-components`.
 
-A Ceph Storage Cluster that deploys the :term:`Ceph File System` also runs
-at least one :term:`Ceph Metadata Server` (``ceph-mds``). A cluster that
-deploys :term:`Ceph Object Storage` runs Ceph RADOS Gateway daemons
-(``radosgw``).
+.. _configuring-ceph-api:
 
-Each daemon has a number of configuration options, and each of those options
-has a default value. Adjust the behavior of the system by changing these
-configuration options. Make sure to understand the consequences before
-overriding the default values, as it is possible to significantly degrade the
-performance and stability of your cluster. Remember that default values
-sometimes change between releases. For this reason, it is best to review the
-version of this documentation that applies to your Ceph release.  When updating
-to a new Ceph release, also review the release notes for important changes.
+Configuration Commands
+======================
 
-Option Names
-============
+.. list-table::
+   :header-rows: 1
+   :widths: 40 60
 
-Each Ceph configuration option has a unique name that consists of words
-formed with lowercase characters and connected with underscore characters
-(``_``). Always write option names with underscores, as this documentation
-does. In a configuration file, a name written with dashes, such as
-``mon-host``, is ignored without a warning.
+   * - Command
+     - What it does
+   * - ``ceph config set <who> <option> <value>``
+     - Sets an option in the Monitor configuration database, and overwrites
+       a value set earlier for the same ``<who>``. If ``osd`` already has a
+       value for ``someoption`` and you then run
+       ``ceph config set global someoption somevalue``, the database keeps
+       both values. This is sometimes useful but often confusing: set values
+       with the right ``<who>`` and mask.
+   * - ``ceph config get <who>``
+     - Shows the options stored in the Monitor configuration database for a
+       daemon or client, such as ``osd.1701`` or ``client.admin``, or for a
+       type of daemon or client, such as ``osd``.
+   * - ``ceph config get <who> <option>``
+     - Shows the value of one option that the database holds for ``<who>``,
+       or its compiled-in default if the database holds none. It can differ
+       from what ``ceph config show`` reports.
+   * - ``ceph config rm <who> <option>``
+     - Removes the value of ``<option>`` stored for exactly ``<who>`` (its
+       section and mask) from the Monitor configuration database. Values
+       stored for other sections or masks stay.
+   * - ``ceph config dump``
+     - Dumps the whole Monitor configuration database. Use it to see whether
+       an option is stored in the database at all.
+   * - ``ceph config ls``
+     - Lists the names of all configuration options, including
+       :term:`Manager <Ceph Manager>` module options.
+   * - ``ceph config show <who>``
+     - Shows the values that a running daemon reports, whatever their source,
+       and the source of each. They can differ from the database because of
+       local configuration files, command-line options, or runtime changes
+       through the admin socket, ``ceph tell`` or ``ceph daemon``.
+   * - ``ceph config show-with-defaults <who>``
+     - Like ``ceph config show``, but also shows all defaults, and where
+       changed values were changed.
+   * - ``ceph config generate-minimal-conf``
+     - Generates the minimal ``ceph.conf`` file needed to bootstrap
+       connections to the cluster; set the rest with ``ceph config``. Options
+       that affect only startup must still be set in the local ``ceph.conf``.
+   * - ``ceph config assimilate-conf -i <input_file> -o <output_file>``
+     - Stores the options of *input_file* in the Monitor configuration
+       database, and writes those it cannot import to *output_file* as an
+       abbreviated configuration file. It does not change *input_file*.
+   * - ``ceph config log [<num>]``
+     - Shows the most recent ``<num>`` changes to the Monitor configuration
+       database, newest first. ``<num>`` defaults to 10.
+   * - ``ceph config reset <num>``
+     - Reverts the Monitor configuration database to version ``<num>``, as
+       listed by ``ceph config log``.
+   * - ``ceph-conf --show-config``
+     - A legacy command.
+
+.. warning:: Every option has a default value. Changing a default can
+   significantly degrade the performance and stability of the cluster, so
+   understand the consequences first. Defaults sometimes change between
+   releases: use the documentation for your Ceph release, and read the release
+   notes when you upgrade.
+
+For the forms of ``<who>``, see `Sections and Masks`_.
+
+Option names form no hierarchy, so no command lists the options under a
+partial name. Filter the output of ``ceph config ls`` with ``grep`` instead.
+For example, to list the options whose names start with ``osd_recovery``, run
+the following command:
+
+.. prompt:: bash #
+
+   ceph config ls | grep ^osd_recovery
+
+To list the options of the ``balancer`` Manager module, run the following
+command:
+
+.. prompt:: bash #
+
+   ceph config ls | grep ^mgr/balancer/
+
+Only Manager module options contain slashes, in names of the form
+``mgr/<module>/<option>``.
+
+``global`` is a section of the database, not a daemon or client, so
+``ceph config get global`` fails with ``unrecognized entity 'global'``,
+although ``ceph config set global`` works. To see the values stored in
+``global``, run ``ceph config dump`` and look for ``global`` in the ``WHO``
+column.
+
+``ceph config assimilate-conf`` does not import options that are
+unrecognized, that cannot be parsed, that the Monitors cannot store, or that
+already have a different value in the same section of the database. It leaves
+options already stored with the same value as they are. This makes it useful
+when you move from configuration files to the Monitor configuration database.
+
+Runtime Changes
+===============
+
+In most cases, a runtime change to the configuration of a daemon takes effect
+without a restart of the daemon. Use runtime changes to increase or decrease
+logging output, to raise or lower log subsystem debug levels temporarily, or
+for runtime optimization.
+
+.. note:: A value customized in a local configuration file overrides the value
+   in the Monitor configuration database, so a change made with
+   ``ceph config set`` has no effect on that option.
+
+To raise the messenger debug level of a specific :term:`OSD <Ceph OSD Daemon>`
+to 20, run a command of the following form:
+
+.. prompt:: bash #
+
+   ceph config set osd.1701 debug_ms 20
+
+.. note:: Debug levels take the form ``N`` or ``N/M``, where ``N`` and ``M``
+   are integers from 0 to 99. Most messages are logged at levels up to 20;
+   some messenger, OSD and BlueStore messages use levels 25, 30 and 40.
+
+Override Values
+---------------
+
+Set a runtime value temporarily with ``ceph tell`` or ``ceph daemon``. This is
+called *injection*. These *override* values are ephemeral: they affect only
+the current instance of the daemon, and revert to the persistently configured
+values when the daemon restarts. Use them for careful testing of option
+values, and persist permanent changes with ``ceph config set``.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 15 40 45
+
+   * - Method
+     - Where you run it
+     - Command form
+   * - ``ceph tell``
+     - From any host. Accepts a wildcard as the daemon name.
+     - ``ceph tell <name> config set <option> <value>``
+   * - ``ceph daemon``
+     - On the host where the daemon runs, through its admin socket. On hosts
+       managed by cephadm, run it from ``cephadm shell`` on that host.
+     - ``ceph daemon <name> config set <option> <value>``
+
+On hosts deployed from packages, the admin socket is in ``/var/run/ceph``. On
+hosts managed by cephadm, it is in ``/var/run/ceph/<fsid>``, which cephadm
+mounts at ``/var/run/ceph`` inside its containers.
+
+For example, to set ``debug_osd`` on ``osd.1701`` from any host, run the
+following command:
+
+.. prompt:: bash #
+
+   ceph tell osd.1701 config set debug_osd 20
+
+To set it through the admin socket, run the following command on the host
+where ``osd.1701`` runs:
+
+.. prompt:: bash #
+
+   ceph daemon osd.1701 config set debug_osd 20
+
+To set the debug level on every OSD daemon, use a wildcard:
+
+.. prompt:: bash #
+
+   ceph tell 'osd.*' config set debug_osd 20
+
+.. note:: In the output of the ``ceph config show`` command, these temporary
+   values are shown to have a source of ``override``.
+
+.. _configuring_ceph_runtime_view:
+
+Viewing Runtime Settings
+========================
+
+.. list-table::
+   :header-rows: 1
+   :widths: 55 45
+
+   * - To see
+     - Run
+   * - The non-default settings of a running daemon
+     - ``ceph config show osd.1701``
+   * - The value of one option of a running daemon
+     - ``ceph config show osd.1701 debug_osd``
+   * - All settings of a daemon, including those with default values
+     - ``ceph config show-with-defaults osd.1701``
+   * - All current settings of a running daemon, through its admin socket
+     - ``ceph daemon osd.1701 config show``
+   * - The non-default settings and the source of each value, such as a
+       configuration file, the Monitor configuration database or an override
+     - ``ceph daemon osd.1701 config diff``
+   * - The value of one option, through the admin socket
+     - ``ceph daemon osd.1701 config get debug_osd``
+
+Run the ``ceph daemon`` commands on the host where the daemon runs. The
+``ceph osd find`` or ``ceph orch ps`` command shows that host.
+
+Help
+====
+
+To show the help for an option, run a command of the following form:
+
+.. prompt:: bash #
+
+   ceph config help <option>
+
+For example:
+
+.. prompt:: bash #
+
+   ceph config help log_file
+
+.. code-block:: none
+
+   log_file - path to log file
+     (str, basic)
+     Default (non-daemon):
+     Default (daemon): /var/log/ceph/$cluster-$name.log
+     Can update at runtime: false
+     See also: [log_to_file,log_to_stderr,err_to_stderr,log_to_syslog,err_to_syslog]
+
+To show the same help as JSON, run the following command:
+
+.. prompt:: bash #
+
+   ceph config help log_file -f json-pretty
+
+.. code-block:: none
+
+   {
+       "name": "log_file",
+       "type": "str",
+       "level": "basic",
+       "desc": "path to log file",
+       "long_desc": "",
+       "default": "",
+       "daemon_default": "/var/log/ceph/$cluster-$name.log",
+       "tags": [],
+       "services": [],
+       "see_also": [
+           "log_to_file",
+           "log_to_stderr",
+           "err_to_stderr",
+           "log_to_syslog",
+           "err_to_syslog"
+       ],
+       "enum_values": [],
+       "min": "",
+       "max": "",
+       "can_update_at_runtime": false,
+       "flags": []
+   }
+
+The ``level`` of each option is ``basic``, ``advanced`` or ``dev``. Options at
+level ``dev`` are for testing by developers: do not change them without
+expert understanding or advice from expert support professionals.
+
+.. note:: ``ceph config help`` uses the configuration schema that is compiled
+   into the running Monitors. In a mixed-version cluster, as during an
+   upgrade, query the schema of a specific running daemon instead, with a
+   command of the following form:
+
+   .. prompt:: bash #
+
+      ceph daemon <name> config help [option]
+
+.. note:: ``ceph versions`` reports the Ceph release versions of the
+   *running* daemons. Outside an upgrade, all daemons should report the same
+   version. If they do not, an earlier upgrade might have failed or manual
+   changes might have been made: examine the circumstances, and consider an
+   upgrade to harmonize the versions.
+
+.. _ceph-conf-database:
+
+Monitor Configuration Database
+==============================
+
+The Monitors keep a database of configuration options for the whole cluster.
+For ease of administration, for transparency and to avoid inconsistencies, set
+most options in this database rather than in ``ceph.conf`` files on daemon or
+client hosts. A few options might need to stay in local files, because a
+daemon needs them to reach the Monitors; see :ref:`bootstrap-options`.
+
+Sections and Masks
+------------------
+
+Options in the Monitor configuration database are stored in the global
+section, in a daemon-type section or in the section of one daemon, as in a
+local configuration file, subject to the source precedence in
+`Config Sources`_. A *mask* further restricts the daemons or clients to which
+a value applies. Masks take two forms:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 22 48 30
+
+   * - Mask
+     - Applies to
+     - Example
+   * - ``type:location``
+     - The daemons under the :term:`CRUSH` bucket named ``location`` of the
+       CRUSH bucket type ``type``, such as ``rack`` or ``host``. A ``host``
+       mask applies the option to the OSDs under that CRUSH host.
+     - ``host:host1701``, ``rack:rack1701``
+   * - ``class:device-class``
+     - The OSDs of the CRUSH device class ``device-class``, such as ``hdd``
+       or ``ssd``. It has no effect on other daemons or on clients.
+     - ``class:ssd`` limits the option to OSDs built solely on SAS, SATA and
+       NVMe SSDs.
+
+Host masks are rarely needed: OSD device classes, the ``osd_memory_target``
+autotuner and options with values specific to certain media, such as
+``osd_recovery_sleep_ssd`` and ``osd_recovery_max_active_hdd``, cover most of
+the cases that once needed host-specific values.
+
+In the ``ceph config set`` and ``ceph config rm`` commands, the ``<who>``
+argument can be a section name, a mask, or both, separated by a slash
+(``/``). For example,
+``osd/rack:rack1701`` refers to all OSD daemons under the CRUSH ``rack``
+bucket ``rack1701``.
+
+When options are displayed, the section name and any mask are shown in
+separate fields or columns, to make them easier to read.
+
+.. _ceph-conf-mgr-module-options:
+
+Manager Module Options
+----------------------
+
+Options of Manager modules have names of the form ``mgr/<module>/<option>``,
+for example ``mgr/cephadm/daemon_cache_timeout``. Manager modules read these
+options only from the Monitor configuration database, and do not see them in
+a daemon's local ``ceph.conf`` file. Set them with a command of the following
+form:
+
+.. prompt:: bash #
+
+   ceph config set mgr mgr/<module>/<option> <value>
+
+To copy options from a ``ceph.conf`` file into the Monitor configuration
+database, use ``ceph config assimilate-conf`` (see
+:ref:`configuring-ceph-api`). It copies every option in the file that the
+Monitors can manage, not only Manager module options. The file passed to
+``cephadm bootstrap --config`` is handled this way: during bootstrap, cephadm
+copies its options into the Monitor configuration database.
+
+Some Manager modules also keep data, such as keys and credentials, in the
+separate key-value store that ``ceph config-key`` manages, under names that
+also begin with ``mgr/<module>/``. These entries are not configuration
+options: list them with ``ceph config-key ls`` rather than ``ceph config ls``,
+and set them with ``ceph config-key set``.
 
 Config Sources
 ==============
 
-Each Ceph daemon and client pulls configuration option values from one or more
-of the sources listed below. Option values found via sources later in the list
-will override any found in sources earlier in the list.  In other words,
-the last value wins.
+Each Ceph daemon and client reads option values from the sources below, and a
+value from a later source overrides one from an earlier source. A value in the
+local configuration file overrides the Monitor configuration database,
+whatever section it is in.
 
 - The compiled-in default value
 - The central configuration database maintained by the Monitors
@@ -67,24 +403,25 @@ configuration values.  For this reason, these options are usually stored locally
 on each node in a local configuration file. These options
 include the following:
 
-.. confval:: mon_host
-.. confval:: mon_host_override
-
+- :confval:`mon_host` and :confval:`mon_host_override`
 - :confval:`mon_dns_srv_name`
 - :confval:`mon_data`, :confval:`osd_data`, ``mds_data``,
   :confval:`mgr_data`, and similar options that define the local directory
   in which the daemon stores data.
 - :confval:`keyring`, :confval:`keyfile`, and/or :confval:`key`, which can be
-  used to specify the authentication credential to use to authenticate with the
-  Monitors. Note that in most cases the default keyring location is in the data
+  used to specify the authentication credential to use to authenticate with
+  the Monitors. In most cases the default keyring location is in the data
   directory specified above.
 
-There is usually no reason to modify the default values of these
-options. However, there is one exception: the :confval:`mon_host`
-option that identifies the addresses of the cluster's Monitors. When
-:ref:`DNS is used to identify monitors<mon-dns-lookup>`, a local Ceph
-configuration file can be avoided entirely.
+There is usually no reason to change the default values of these options. The
+one exception is :confval:`mon_host`, which identifies the addresses of the
+cluster's Monitors. When :ref:`DNS is used to identify Monitors
+<mon-dns-lookup>` with DNS SRV records, a local Ceph configuration file can be
+avoided entirely, but do this only if your DNS infrastructure is very robust
+and under your control.
 
+.. confval:: mon_host
+.. confval:: mon_host_override
 
 Skipping Monitor Config
 -----------------------
@@ -105,155 +442,143 @@ apply the central configuration when they connect.
 Configuration Sections
 ======================
 
-Each configuration option associated with a single process or daemon
-has a single value. The value for a configuration option may be
-set for all daemon types or for only daemons of a given type.
-Ceph options that are stored in the Monitor configuration database or in
-local configuration files are grouped into *configuration
-sections* in order to indicate to which daemons or clients they apply.
-
-
-These sections include the following:
+Each configuration option of a single process or daemon has a single value.
+The value of an option can be set for all daemon types or only for daemons of
+one type. Options stored in the Monitor configuration database or in local
+configuration files are grouped into *configuration sections*, which say to
+which daemons or clients they apply. The sections are:
 
 .. confsec:: global
 
-   Settings under ``global`` affect all daemons and clients
-   in a Ceph Storage Cluster.  In some cases an option may
-   need to be set in one or more sections, for one or more daemons,
-   that is not obvious from its name. In such cases the description
-   of that option may call this out, or in most cases one can
-   select the ``global`` section (aka central config ``who``) to
-   ensure that it is applied to all appropriate daemons or clients.
+   Settings under ``global`` affect all daemons and clients in a Ceph Storage
+   Cluster. The name of an option does not always show in which sections, or
+   for which daemons, it must be set. The description of such an option might
+   say so. In most cases, set it in the ``global`` section (the ``global``
+   ``<who>`` of the Monitor configuration database), so that it applies to all
+   the daemons and clients that need it.
 
    :example: ``log_file = /var/log/ceph/$cluster-$type.$id.log``
 
 .. confsec:: mon
 
-   Settings under ``mon`` affect all ``ceph-mon`` Monitor daemons in
-   the Ceph Storage Cluster, and override any value set in
+   Settings under ``mon`` affect all :term:`Monitor <Ceph Monitor>` daemons
+   (``ceph-mon``) in the Ceph Storage Cluster, and override any value set in
    ``global``.
 
    :example: ``mon_cluster_log_to_syslog = true``
 
 .. confsec:: mgr
 
-   Settings in the ``mgr`` section affect all ``ceph-mgr`` Manager daemons in
-   the Ceph Storage Cluster, and override any value set in
-   ``global``.
+   Settings in the ``mgr`` section affect all
+   :term:`Manager <Ceph Manager>` daemons (``ceph-mgr``) in the Ceph Storage
+   Cluster, and override any value set in ``global``.
 
    :example: ``mgr_stats_period = 10``
 
 .. confsec:: osd
 
-   Settings under ``osd`` affect all ``ceph-osd`` OSD daemons in
-   the Ceph Storage Cluster, and override any value set in
+   Settings under ``osd`` affect all :term:`OSD <Ceph OSD Daemon>` daemons
+   (``ceph-osd``) in the Ceph Storage Cluster, and override any value set in
    ``global``.
 
    :example: ``osd_op_queue = wpq``
 
 .. confsec:: mds
 
-   Settings in the ``mds`` section affect all CephFS ``ceph-mds`` daemons in
-   the Ceph Storage Cluster, and override any value set in
+   Settings in the ``mds`` section affect all :term:`Ceph File System`
+   (CephFS) :term:`Metadata Server <Ceph Metadata Server>` daemons
+   (``ceph-mds``) in the Ceph Storage Cluster, and override any value set in
    ``global``.
 
    :example: ``mds_cache_memory_limit = 10G``
 
 .. confsec:: client
 
-   Settings under ``client`` affect all Ceph clients
-   (for example, mounted Ceph File Systems,  attached Ceph Block Devices)
-   and daemons including the RADOS Gateway (RGW) and the NVMeoF Gateway.
+   Settings under ``client`` affect all Ceph clients (for example, mounted
+   Ceph File Systems and attached Ceph Block Devices) and the daemons that
+   run as clients, such as the RADOS Gateway (RGW) of
+   :term:`Ceph Object Storage` and the NVMeoF Gateway.
 
    :example: ``objecter_inflight_ops = 512``
 
+A section can also name one daemon or client: for example, ``mon.host1701``,
+``osd.1701`` and ``client.user1701`` are valid section names. This is rarely
+needed. In most cases, apply a setting to all Monitors or all OSDs, with a
+*mask* for a device class if needed, so that the expected values stay in
+force as the cluster grows or as the orchestrator changes daemon placement.
 
-Configuration sections can also specify a specific daemon or client name. For example,
-``mon.foo``, ``osd.123``, and ``client.smith`` are all valid section names.
-This granularity is rarely needed: in most cases it is best to apply a setting
-to all Monitors, all OSDs (potentially with a *mask* for a device class), etc.
-so that as the cluster grows or the orchestrator changes daemon placement the
-expected values remain in force.
+A daemon draws settings from the global section, from the section of its
+daemon or client type, and from the section with its own name. Settings in
+the most specific section take precedence: for example, if the same option is
+specified in :confsec:`global`, :confsec:`mon` and ``mon.host1701`` in the
+same source (that is, in the same configuration file), the ``mon.host1701``
+setting is used.
 
-Any given daemon will draw settings from the global section, the daemon- or
-client-type section, and the section sharing its name. Settings in the
-most-specific section take precedence: for example, if the same
-option is specified in both :confsec:`global`, :confsec:`mon`, and ``mon.foo``
-on the same source (that is, in the same configuration file), the
-``mon.foo`` setting will be used.
-
-If multiple values of the same configuration option are specified in the same
-section, the last value specified takes precedence.
-
-Note that values set in the local configuration file always take precedence over
-values from the Monitor central configuration database, regardless of the section in
-which they appear.
+If the same option is specified more than once in the same section, the last
+value wins, and no warning is displayed.
 
 .. _ceph-metavariables:
 
 Metavariables
 =============
 
-Metavariables dramatically simplify Ceph storage cluster configuration. When a
-metavariable is set within a configuration value, Ceph expands the metavariable at
-the time the configuration value is used. In this way, Ceph metavariables
-behave similarly to the way that variable expansion works in the Bash shell.
+When a configuration value contains a metavariable, Ceph expands the
+metavariable at the time the value is used. Ceph supports the following
+metavariables:
 
-Ceph supports the following metavariables:
+.. list-table::
+   :header-rows: 1
+   :widths: 14 50 36
 
-.. describe:: $cluster
+   * - Metavariable
+     - Expands to
+     - Example
+   * - ``$cluster``
+     - The Ceph Storage Cluster name. The default is ``ceph``. Useful when
+       running multiple Ceph Storage Clusters on the same hardware, but names
+       other than ``ceph`` are deprecated (see the note below). If ``-c``
+       names a file whose name ends in ``.conf`` and ``--cluster`` is not
+       given, the cluster name is the file name without ``.conf``.
+     - ``/etc/ceph/$cluster.keyring``
+   * - ``$type``
+     - A daemon or process type, for example ``mds``, ``osd`` or ``mon``.
+     - ``/var/lib/ceph/$type``
+   * - ``$id``
+     - The daemon or client identifier: ``1701`` for ``osd.1701``, and
+       ``host1701`` for ``mds.host1701``.
+     - ``/var/lib/ceph/$type/$cluster-$id``
+   * - ``$host``
+     - The value of the ``host`` option if it is set; otherwise the short host
+       name of the host where the process runs (the output of ``hostname -s``).
+     -
+   * - ``$num``
+     - The same value as ``$id``.
+     -
+   * - ``$<option>``
+     - The value of the option named after the ``$``, for any configuration
+       option. Default values use this.
+     - A daemon's ``admin_socket`` defaults to
+       ``$run_dir/$cluster-$name.asok``.
+   * - ``$name``
+     - ``$type.$id``
+     - ``/var/run/ceph/$cluster-$name.asok``
+   * - ``$pid``
+     - The daemon's process ID (``PID``).
+     - ``/var/run/ceph/$cluster-$name-$pid.asok``
 
-   Expands to the Ceph Storage Cluster name. Useful when running
-   multiple Ceph Storage Clusters on the same hardware. Note that cluster
-   *vanity names* are deprecated and may be removed entirely from future
-   releases. We *strongly* urge that new clusters be provisioned only with
-   the default name ``ceph`` and that existing clusters with vanity names
-   be retrofitted to the default name.
+.. note:: Cluster *vanity names* are deprecated and might be removed entirely
+   from future releases. Provision new clusters only with the default name
+   ``ceph``, and retrofit existing clusters with vanity names to the default
+   name.
 
-   :example: ``/etc/ceph/$cluster.keyring``
-   :default: ``ceph``
+Option Names
+============
 
-.. describe:: $type
-
-   Expands to a daemon or process type (for example, ``mds``, ``osd``, or ``mon``)
-
-   :example: ``/var/lib/ceph/$type``
-
-.. describe:: $id
-
-   Expands to the daemon or client identifier. For
-   ``osd.0``, this would be ``0``; for ``mds.a``, it would
-   be ``a``.
-
-   :example: ``/var/lib/ceph/$type/$cluster-$id``
-
-.. describe:: $host
-
-   Expands to the short host name (the output of ``hostname -s``) of the host
-   where the process is running.
-
-.. describe:: $num
-
-   Expands to the same value as ``$id``.
-
-.. describe:: $<option>
-
-   The name of any configuration option, preceded by ``$``, expands to the
-   value of that option. Default values use this: for example, a daemon's
-   ``admin_socket`` defaults to ``$run_dir/$cluster-$name.asok``.
-
-.. describe:: $name
-
-   Expands to ``$type.$id``.
-
-   :example: ``/var/run/ceph/$cluster-$name.asok``
-
-.. describe:: $pid
-
-   Expands to the daemon's process id (``PID``).
-
-   :example: ``/var/run/ceph/$cluster-$name-$pid.asok``
-
+Each Ceph configuration option has a unique name that consists of words
+formed with lowercase characters and connected with underscore characters
+(``_``). Always write option names with underscores, as this documentation
+does. In a configuration file, a name written with dashes, such as
+``mon-host``, is ignored without a warning.
 
 Ceph Configuration File
 =======================
@@ -275,19 +600,16 @@ On startup, a Ceph process reads one configuration file, chosen as follows:
 semicolons, and the first file in the list that can be read is used. If no
 file named with ``-c`` can be opened, the process exits with an error.
 
-Here ``$cluster`` is the cluster's name (default: ``ceph``).
+For ``$cluster``, see :ref:`ceph-metavariables`.
 
-The Ceph configuration file uses an ``ini`` style syntax. One may add comment
-text after a pound sign (#) or a semicolon (;). For example:
+The Ceph configuration file uses an ``ini`` style syntax. A comment starts at
+a pound sign (``#``) or a semicolon (``;``) and runs to the end of the line.
+For example:
 
 .. code-block:: ini
 
     # A number sign (#) or a semicolon (;) starts a comment.
     ; A comment may be anything.
-    # Comments always follow a semicolon (;) or a pound sign (#) on each line.
-    # The end of the line terminates a comment.
-    # We recommend that you provide comments in your configuration file(s).
-
 
 .. _ceph-conf-settings:
 
@@ -306,49 +628,63 @@ square brackets. For example:
     [osd]
     debug_ms = 1
 
-    [osd.1]
+    [osd.1701]
     debug_ms = 10
 
-    [osd.2]
+    [osd.1702]
     debug_ms = 10
+
+A configuration file that has no section name must contain only a single
+option, which is set as though it were in the :confsec:`global` section.
+This approach is discouraged.
+
+.. _changes-introduced-in-octopus:
 
 Config File Option Values
 -------------------------
 
+Each line of the configuration file sets one option. The option's name and its
+value are separated with ``=``. A line that cannot be parsed makes the whole
+file invalid, and the error names the line and the position, for example:
+
+.. code-block:: none
+
+   global_init: error reading config file. parse error: expected '<eoi>' in line 2 at position 1
+
+Invalid UTF-8 characters anywhere in the file are a fatal error.
+
 The value of a configuration option is a string. If the string is too long to
-fit on a single line, you may place a backslash (``\``) at the end of the line
-and the backslash will act as a line continuation marker. The text of the next
-line is joined to the current line exactly as written, with no space added.
-Here is an example:
+fit on a single line, end the line with a backslash (``\``), which acts as a
+line continuation marker. The text of the next line is joined to the current
+line exactly as written, with no space added, and the next line can be empty.
+For example:
 
 .. code-block:: ini
 
     [global]
-    foo = long long ago \
+    someoption = long long ago \
     long ago
 
-In this example, the value of the "``foo``" option is "``long long ago long
-ago``", because there is a space before the backslash. Without that space, the
-value would be "``long long agolong ago``". Be careful to not place a
-backslash at the end of the final line of the multi-line string.
+In this example, the value of the ``someoption`` option is
+``long long ago long ago``, because there is a space before the backslash.
+Without that space, the value would be ``long long agolong ago``. Do not put a
+backslash at the end of the last line of the value.
 
-An option value setting in a local config file ends with a newline.
-A comment prefixed with ``#`` may be added before the newline.
-
-Examples:
+An option value in a local configuration file ends with a newline. A comment
+that starts with ``#`` can come before the newline. For example:
 
 .. code-block:: ini
 
     [global]
-    obscure_one = difficult to explain # I will try harder in next release
+    obscure_one = difficult to explain # a comment
     simpler_one = nothing to explain
 
-In this example, the value of the "``obscure_one``" option is "``difficult to
-explain``" and the value of the "``simpler_one``" option is "``nothing to
-explain``".
+In this example, the value of the ``obscure_one`` option is
+``difficult to explain``, and the value of the ``simpler_one`` option is
+``nothing to explain``.
 
 Quotes are optional, and an unquoted value keeps the spaces inside it. A value
-may be enclosed in single or double quotes; inside quotes, write the quote
+can be enclosed in single or double quotes; inside quotes, write the quote
 character as ``\"`` or ``\'``. For example:
 
 .. code-block:: ini
@@ -361,519 +697,101 @@ value, inside quotes or not, escape it with a backslash (``\#`` or ``\;``).
 Inside quotes, an unescaped ``#`` or ``;`` makes the whole file invalid. A
 backslash followed by any other character stands for that character, so write
 a literal backslash as ``\\``. Other characters, including ``=`` and ``[``,
-can be used in a value without escaping.
-
-Example:
+can be used in a value without escaping. For example:
 
 .. code-block:: ini
 
     [global]
     secret = "I l0ve \# and ["
 
-Each configuration option specifies one of the following types for its value:
-
-.. describe:: int
-
-   A 64-bit signed integer. The suffixes ``K``, ``M``, ``G``, ``T``, ``P``, and
-   ``E`` multiply the value by 10\ :sup:`3`, 10\ :sup:`6`, 10\ :sup:`9`,
-   10\ :sup:`12`, 10\ :sup:`15`, and 10\ :sup:`18`. No other suffix is
-   accepted, not even ``B``: ``1K``, ``1M``, and ``-1`` are valid values, and
-   ``128B`` is not. When a negative value is
-   assigned to an option that defines a threshold or limit, this often indicates that the value is
-   "unlimited": no threshold or limit is enforced. Options that
-   allow such a value will usually indicate so in their individual description text.
-
-   :example: ``42``, ``-1``
-
-.. describe:: uint
-
-   An unsigned integer, which differs from ``int`` only in that negative values are not
-   permitted.
-
-   :example: ``256``, ``0``
-
-.. describe:: float
-
-   A decimal number.
-
-   :example: ``0.95``, ``1e-3``
-
-.. describe:: str
-
-   A string encoded in UTF-8. Certain characters are not permitted. Reference
-   the above notes for details.
-
-   :example: ``"hello world"``, ``"i love \#"``, ``yet-another-name``
-
-.. describe:: bool
-
-   Typically either ``true`` or ``false``. However, any
-   integer is permitted: "0" implies ``false``, and any non-zero value implies
-   ``true``. We encourage the use of ``true`` or ``false`` for clarity.
-
-   :example: ``true``, ``false``, ``1``, ``0``
-
-.. describe:: addr
-
-   A single address, optionally prefixed with ``v1``, ``v2`` or ``any`` for the
-   messenger protocol. If no prefix is specified, the ``v2`` protocol is used.
-   An IPv6 address followed by a port must be enclosed in brackets.
-   For more details, see :ref:`address_formats`.
-
-   :example: ``v1:1.2.3.4:567``, ``v2:1.2.3.4:567``, ``1.2.3.4:567``, ``[2001:db8::1]:3300``, ``[::1]:6789``
-
-.. describe:: addrvec
-
-   A list of addresses separated by commas (``,``) with no spaces, and
-   enclosed in ``[`` and ``]``. Without the brackets, only the first address
-   is used.
-
-   :example: ``[v1:1.2.3.4:567,v2:1.2.3.4:568]``, ``[v1:1.2.3.4:567,v1:1.2.3.14:567]``, ``[v2:[2001:db8::1]:3300,v1:[2001:db8::1]:6789]``
-
-.. describe:: uuid
-
-   A UUID string in the format defined by `RFC 9562
-   <https://www.rfc-editor.org/rfc/rfc9562.html>`_ (which obsoletes RFC 4122).
-   Certain variants are also supported. For more details, see this `Boost document
-   <https://www.boost.org/doc/libs/1_74_0/libs/uuid/doc/uuid.html#String%20Generator>`_.
-
-   :example: ``f81d4fae-7dec-11d0-a765-00a0c91e6bf6``
-
-.. describe:: size
-
-   A 64-bit unsigned integer, usually a number of bytes. The suffixes ``K``,
-   ``M``, ``G``, ``T``, ``P``, and ``E`` multiply the value by powers of 1024,
-   with or without ``i`` and with or without a trailing ``B``: ``1K``,
-   ``1Ki``, ``1KB``, and ``1KiB`` all mean 1024. ``B`` alone means bytes.
-   Negative values are not permitted.
-
-   :example: ``1Ki``, ``1K``, ``1KiB`` and ``1B``.
-
-.. describe:: secs
-
-   Denotes a duration of time. The default unit of time is the second.
-   The following units of time are supported:
-
-              * second: ``s``, ``sec``, ``second``, ``seconds``
-              * minute: ``m``, ``min``, ``minute``, ``minutes``
-              * hour: ``h``, ``hr``, ``hour``, ``hours``
-              * day: ``d``, ``day``, ``days``
-              * week: ``w``, ``wk``, ``week``, ``weeks``
-              * month: ``mo``, ``month``, ``months``
-              * year: ``y``, ``yr``, ``year``, ``years``
-
-   Several values can be combined, for example ``1h 30m``.
-
-   :example: ``1 m``, ``1m`` and ``1 week``
-
-.. describe:: millisecs
-
-   A duration in milliseconds, given as a whole number with no unit.
-
-   :example: ``500``
-
-.. _ceph-conf-database:
-
-Monitor configuration database
-==============================
-
-The Monitors manage a database of configuration options that can be
-consumed by the entire cluster. This allows for streamlined central
-configuration of the entire system. For ease of administration,
-transparency, and to avoid inconsistencies, the vast majority of configuration options can and should be
-set in this database instead of in ``ceph.conf`` files on daemon or
-client nodes.
-
-A few specific settings might need to be stored in local configuration files because they
-affect the ability of the process to connect to the Monitors, to authenticate,
-and to fetch additional configuration information. In most cases this applies only to the
-``mon_host`` option. This issue can be avoided by using :ref:`DNS SRV
-records<mon-dns-lookup>` if your DNS infrastructure is very robust and
-under your control.
-
-Sections and Masks
-------------------
-
-Configuration options stored by the Monitors can be stored in a global section,
-in a daemon-type section, or in a specific daemon section. In this sense they are
-no different than options set in a node-local configuration file, subject to the above
-source precedence.
-
-In addition, options may have a *mask* associated with them to further restrict to
-which daemons or clients the option's value applies. Masks take two forms:
-
-#. ``type:location`` where ``type`` is a CRUSH bucket type, for example
-   ``rack`` or ``host``, and ``location`` is the name of a bucket of that type.
-   A ``host:foo`` mask applies the option to the OSDs under the CRUSH host
-   ``foo``. Recent Ceph releases provide functionality
-   that obviates most situations that formerly required host-specific configuration
-   values. Examples include OSD device classes, the ``osd_memory_target`` autotuner,
-   and options with values that are specific to certain media. Examples
-   of the latter include ``osd_recovery_sleep_ssd`` and ``osd_recovery_max_active_hdd``.
-
-#. ``class:device-class`` where ``device-class`` is the name of a CRUSH
-   device class (for example, ``hdd`` or ``ssd``). For example,
-   ``class:ssd`` would limit the option only to OSDs built solely on
-   SAS, SATA, and NVMe SSDs. This mask has no effect on non-OSD daemons or clients
-
-In commands that specify a configuration option, the argument of the option (in
-the following examples, this is the ``who`` string) may be a section name, a
-mask, or a combination of both separated by a slash character (``/``). For
-example, ``osd/rack:foo`` would refer to all OSD daemons under the ``foo`` CRUSH ``rack`` bucket.
-
-When configuration options are displayed, the section name and any mask are presented
-in separate fields or columns to make them more readable.
-
-.. _ceph-conf-mgr-module-options:
-
-Manager Module Options
-----------------------
-
-Configuration options for Manager modules have names of the form
-``mgr/<module>/<option>``, for example ``mgr/cephadm/daemon_cache_timeout``.
-Manager modules read their options only from the Monitor configuration
-database, so set them with a command of the following form:
-
-.. prompt:: bash $
-
-   ceph config set mgr mgr/<module>/<option> <value>
-
-A Manager module does not see options of this form in a daemon's local
-``ceph.conf`` file. To copy options from a ``ceph.conf`` file into the
-Monitor configuration database, use ``ceph config assimilate-conf``, which is
-described in :ref:`configuring-ceph-api`. The command copies every option in
-the file that the Monitors can manage, not only Manager module options, and it
-does not change the file. The file passed to ``cephadm bootstrap --config`` is
-handled this way: during bootstrap, cephadm copies its options into the
-Monitor configuration database.
-
-Some Manager modules also keep data, such as keys and credentials, in the
-separate key-value store that ``ceph config-key`` manages, under names that
-also begin with ``mgr/<module>/``. These entries are not configuration
-options: list them with ``ceph config-key ls`` rather than ``ceph config ls``,
-and set them with ``ceph config-key set``.
-
-.. _configuring-ceph-api:
-
-Configuration Commands
-----------------------
-
-The following CLI commands are used to configure the cluster:
-
-* ``ceph config dump`` dumps the entire Monitor central configuration database.
-
-* ``ceph config ls`` lists the names of all configuration options, including
-  Manager module options. Option names do not form a hierarchy, so no command
-  lists the options under a partial name. Filter the list with ``grep``
-  instead:
-
-  .. prompt:: bash $
-
-     ceph config ls | grep ^osd_recovery
-     ceph config ls | grep ^mgr/balancer/
-
-  Only Manager module options contain slashes, in names of the form
-  ``mgr/<module>/<option>``.
-
-* ``ceph config get <who>`` dumps the configuration options stored in
-  the Monitor configuration database for a specific daemon or client
-  (for example, ``mds.a``). ``<who>`` names a daemon or client, such as
-  ``osd.1`` or ``client.admin``, or a type of daemon or client, such as
-  ``osd``. ``global`` is a section of the database, not a daemon or client,
-  so ``ceph config get global`` fails with
-  ``unrecognized entity 'global'`` even though ``ceph config set global``
-  works. To see the values stored in ``global``, run ``ceph config dump``
-  and look for ``global`` in the ``WHO`` column.
-
-* ``ceph config get <who> <option>`` shows either a configuration value
-  stored in the Monitor configuration database for a specific daemon or client
-  (for example, ``mds.a``), or, if that value is not present in the Monitor
-  configuration database, the compiled-in default value.
-
-* ``ceph config set <who> <option> <value>`` sets a configuration
-  option in the Monitor's configuration database. If a value for this
-  option was previously set, it will be overwritten.  Take care to
-  set values with appropriate ``who`` and optional mask attributes. If,
-  for example, a value exists with the ``who`` scope of ``osd`` for
-  the ``someoption`` option, then a command of the
-  form ``ceph config set global someoption somevalue`` is executed,
-  the central database will retain both.  This may be useful in
-  certain situations, but it can lead to confusion and is often best
-  avoided.
-
-* ``ceph config show <who>`` shows configuration values for a running daemon.
-  These settings might differ from those stored by the monitors if there are
-  also local configuration files in use or if options have been overridden on
-  the command line or at runtime via admin socket, ``ceph tell``, or ``ceph daemon``
-  commands. The source of each option value is displayed.
-
-* ``ceph config show-with-defaults <who>`` is like the above,
-  but also shows all defaults, and for changed values, where they are changed.
-
-* ``ceph config generate-minimal-conf`` generates a minimal ``ceph.conf`` file
-  necessary to bootstrap connections to the cluster. Further configuration
-  can be done via the ``ceph config`` interface.
-
-  .. note:: Some configs only affect startup behavior for clients or daemons. In that case, modifying the local ``ceph.conf`` is required.
-
-* ``ceph config assimilate-conf -i <input_file> -o <output_file>`` ingests a
-  configuration file from *input_file* and stores its options in the Monitor
-  configuration database. Options that are unrecognized, that cannot be
-  parsed, that the Monitors cannot store, or that already have a different
-  value in the same section of the database are not imported; they are
-  written to *output_file* as an abbreviated configuration file. Options
-  already stored with the same value are left as they are. This command is
-  useful when transitioning from legacy configuration files to centralized
-  Monitor-based configuration.
-
-* ``ceph-conf --show-config`` is a legacy command.
-
-Note that ``ceph config get <who> [<option>]`` and ``ceph config show
-<who>`` will not necessarily return the same values. The former shows what the
-Monitor configuration database holds for that daemon or client and, when one
-option is requested that the database does not hold, its compiled-in default.
-The latter shows the values that the running daemon reports, whatever their
-source. In order to determine whether a
-configuration option is present in the Monitor configuration database, run
-``ceph config dump``.
-
-Help
-====
-
-To get help for a particular option, run the following command:
-
-.. prompt:: bash $
-
-   ceph config help <option>
-
-For example:
-
-.. prompt:: bash $
-
-   ceph config help log_file
-
-::
-
-   log_file - path to log file
-     (str, basic)
-     Default (non-daemon):
-     Default (daemon): /var/log/ceph/$cluster-$name.log
-     Can update at runtime: false
-     See also: [log_to_file,log_to_stderr,err_to_stderr,log_to_syslog,err_to_syslog]
-
-or:
-
-.. prompt:: bash $
-
-   ceph config help log_file -f json-pretty
-
-::
-
-  {
-      "name": "log_file",
-      "type": "str",
-      "level": "basic",
-      "desc": "path to log file",
-      "long_desc": "",
-      "default": "",
-      "daemon_default": "/var/log/ceph/$cluster-$name.log",
-      "tags": [],
-      "services": [],
-      "see_also": [
-          "log_to_file",
-          "log_to_stderr",
-          "err_to_stderr",
-          "log_to_syslog",
-          "err_to_syslog"
-      ],
-      "enum_values": [],
-      "min": "",
-      "max": "",
-      "can_update_at_runtime": false,
-      "flags": []
-  }
-
-The ``level`` property of each option is ``basic``, ``advanced``, or ``dev``. Options
-tagged with the ``dev`` level are intended for use by developers for testing purposes, and
-Ceph admins (operators) are urged to not change their values without expert-level understanding
-or advice from expert support professionals.
-
-.. note:: This command uses the configuration schema that is compiled into the
-   running Monitors. If you have a mixed-version cluster (as might exist
-   during an upgrade), you might want to query the option schema from
-   a specific running daemon by running a command of the following form:
-
-   .. prompt:: bash $
-
-      ceph daemon <name> config help [option]
-
-.. note:: The Ceph release versions of *running* daemons may be reported by
-   running the ``ceph versions`` commands.  If your cluster is not in the
-   process of an upgrade, all daemons should show the same version. If multiple
-   versions are reported outside of an upgrade, a prior upgrade may have failed
-   or manual changes may have been executed, and the circumstances should be
-   examined and an upgrade to harmonize versions should be considered.
-
-Runtime Changes
-===============
-
-In most cases, runtime changes to the configuration of a daemon take effect
-without requiring that the daemon be restarted. This might be used for
-increasing or decreasing the amount of logging output, for temporarily
-raising or lowering log subsystem debug levels, or for runtime optimization.
-
-Use the ``ceph config set`` command to update configuration options. For
-example, to raise the messenger debug level of a specific OSD to 20, run a
-command of the following form:
-
-.. prompt:: bash #
-
-   ceph config set osd.1701 debug_ms 20
-
-.. note:: If an option has been customized in a local configuration file, the
-   `central config
-   <https://ceph.io/en/news/blog/2018/new-mimic-centralized-configuration-management/>`_
-   setting will be ignored because it has a lower precedence than the local
-   configuration file.
-
-.. note:: Debug levels take the form ``N`` or ``N/M``, where ``N`` and ``M``
-   are integers from 0 to 99. Most messages are logged at levels up to 20;
-   some messenger, OSD and BlueStore messages use levels 25, 30 and 40.
-
-Override Values
----------------
-
-Runtime option values can be set temporarily by using the ``ceph tell``
-or ``ceph daemon`` CLI commands.  This process is known as *injection*.
-These *override* values are ephemeral, which means
-that they affect only the current instance of the daemon and revert to
-persistently configured values when the daemon restarts.  Thus they are
-useful for careful testing of option value adjustments, but take care to
-also persist permanent changes via ``ceph config set``.
-
-Override values can be set in two ways:
-
-#. From any host, send a message to a daemon with a command of the following
-   form:
-
-   .. prompt:: bash #
-
-      ceph tell <name> config set <option> <value>
-
-   For example:
-
-   .. prompt:: bash #
-
-      ceph tell osd.1701 config set debug_osd 20
-
-   The ``tell`` command can also accept a wildcard as the daemon identifier.
-   For example, to adjust the debug level on all OSD daemons, run a command of
-   the following form:
-
-   .. prompt:: bash #
-
-      ceph tell 'osd.*' config set debug_osd 20
-
-#. On the host where a specific daemon is running, connect to the daemon
-   through its admin socket. On hosts deployed from packages the socket is in
-   ``/var/run/ceph``. On hosts managed by cephadm it is in
-   ``/var/run/ceph/<fsid>``, which cephadm mounts at ``/var/run/ceph`` inside
-   its containers, so run the command from ``cephadm shell`` on that host. Run
-   a command of the following form:
-
-   .. prompt:: bash #
-
-      ceph daemon <name> config set <option> <value>
-
-   For example:
-
-   .. prompt:: bash #
-
-      ceph daemon osd.4 config set debug_osd 20
-
-.. note:: In the output of the ``ceph config show`` command, these temporary
-   values are shown to have a source of ``override``.
-
-
-.. _configuring_ceph_runtime_view:
-
-Viewing Runtime Settings
-========================
-
-You can see the current settings specified for a running daemon with the ``ceph
-config show`` command. For example, to see the (non-default) settings for the
-daemon ``osd.1701``, run the following command:
-
-.. prompt:: bash #
-
-   ceph config show osd.1701
-
-To see only the value of a single option for a specific daemon, run a command of following form:
-
-.. prompt:: bash #
-
-   ceph config show osd.1701 debug_osd
-
-To see all settings for a specific daemon (including the settings with default
-values), run a command of the following form:
-
-.. prompt:: bash #
-
-   ceph config show-with-defaults osd.1701
-
-You can show all settings for a daemon that is currently running by connecting
-to the admin socket on the host where it runs. For example, to dump all
-current settings for ``osd.1701``, run the following command on the host
-where ``osd.1701`` runs. The host where a daemon runs can be determined with
-the ``ceph osd find`` command or ``ceph orch ps`` commands.
-
-.. prompt:: bash #
-
-   ceph daemon osd.1701 config show
-
-To see non-default settings and to see the source of each value came (for example,
-a config file, the central Monitor DB, or an override), run a command of the
-following form:
-
-.. prompt:: bash #
-
-   ceph daemon osd.1701 config diff
-
-To see the value of a single option, run a command of the following form:
-
-.. prompt:: bash #
-
-   ceph daemon osd.1701 config get debug_osd
-
-
-Changes Introduced in Octopus
-=============================
-
-The Octopus release changed the way that the configuration file is parsed.
-These changes are as follows:
-
-- Repeated configuration options are allowed, and no warnings will be
-  displayed. This means that the value that comes last in the file is the one
-  that takes effect. Prior to this change, Ceph displayed warning messages
-  of the following form when lines containing duplicate options were encountered::
-
-    warning line 42: 'foo' in section 'bar' redefined
-- Prior to Octopus, options containing invalid UTF-8 characters were ignored
-  with warning messages. In Octopus and later releases they are treated as fatal errors.
-- The backslash character ``\`` is interpreted as a line-continuation marker that
-  combines the next line with the current one. Prior to Octopus, there was a
-  requirement that any end-of-line backslash be followed by a non-empty line.
-  In Octopus and later releases, an empty line following a backslash is allowed.
-- In the configuration file, each line specifies an individual configuration
-  option. The option's name and its value are separated with ``=``, and the
-  value may be enclosed within single or double quotes. A line that cannot be
-  parsed makes the whole file invalid, and the error names the line and the
-  position, for example::
-
-    global_init: error reading config file. parse error: expected '<eoi>' in line 2 at position 1
-- Prior to Octopus, if no section name was specified in the configuration file,
-  all options would be set as though they were within the :confsec:`global`
-  section. This approach is discouraged. Since Octopus, any configuration
-  file that has no section name must contain only a single option.
-
-.. |---|   unicode:: U+2014 .. EM DASH :trim:
+Each configuration option has one of the following types for its value:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 12 58 30
+
+   * - Type
+     - Accepts
+     - Examples
+   * - ``int``
+     - A 64-bit signed integer. The suffixes ``K``, ``M``, ``G``, ``T``,
+       ``P`` and ``E`` multiply the value by 10\ :sup:`3`, 10\ :sup:`6`,
+       10\ :sup:`9`, 10\ :sup:`12`, 10\ :sup:`15` and 10\ :sup:`18`. No other
+       suffix is accepted, not even ``B``: ``128B`` is not a valid value.
+     - ``42``, ``-1``, ``1K``, ``1M``
+   * - ``uint``
+     - An unsigned integer, which differs from ``int`` only in that negative
+       values are not permitted.
+     - ``256``, ``0``
+   * - ``float``
+     - A decimal number.
+     - ``0.95``, ``1e-3``
+   * - ``str``
+     - A string encoded in UTF-8. Certain characters are not permitted; see
+       the quoting and escaping rules above.
+     - ``"hello world"``, ``"i love \#"``, ``yet-another-name``
+   * - ``bool``
+     - Typically ``true`` or ``false``, which are clearer. Any integer is also
+       permitted: ``0`` means ``false``, and any non-zero value means
+       ``true``.
+     - ``true``, ``false``, ``1``, ``0``
+   * - ``addr``
+     - A single address, optionally prefixed with ``v1``, ``v2`` or ``any``
+       for the messenger protocol. If no prefix is specified, the ``v2``
+       protocol is used. An IPv6 address followed by a port must be enclosed
+       in brackets. See :ref:`address_formats`.
+     - ``v1:1.2.3.4:567``, ``v2:1.2.3.4:567``, ``1.2.3.4:567``,
+       ``[2001:db8::1]:3300``, ``[::1]:6789``
+   * - ``addrvec``
+     - A list of addresses separated by commas (``,``) with no spaces, and
+       enclosed in ``[`` and ``]``. Without the brackets, only the first
+       address is used.
+     - ``[v1:1.2.3.4:567,v2:1.2.3.4:568]``,
+       ``[v1:1.2.3.4:567,v1:1.2.3.14:567]``,
+       ``[v2:[2001:db8::1]:3300,v1:[2001:db8::1]:6789]``
+   * - ``uuid``
+     - A UUID string in the format defined by `RFC 9562
+       <https://www.rfc-editor.org/rfc/rfc9562.html>`_ (which obsoletes RFC
+       4122). Certain variants are also supported; see this `Boost document
+       <https://www.boost.org/doc/libs/1_74_0/libs/uuid/doc/uuid.html#String%20Generator>`_.
+     - ``f81d4fae-7dec-11d0-a765-00a0c91e6bf6``
+   * - ``size``
+     - A 64-bit unsigned integer, usually a number of bytes. The suffixes
+       ``K``, ``M``, ``G``, ``T``, ``P`` and ``E`` multiply the value by
+       powers of 1024, with or without ``i`` and with or without a trailing
+       ``B``: ``1K``, ``1Ki``, ``1KB`` and ``1KiB`` all mean 1024. ``B``
+       alone means bytes. Negative values are not permitted.
+     - ``1Ki``, ``1K``, ``1KiB``, ``1B``
+   * - ``secs``
+     - A duration of time. The default unit is the second. Several values can
+       be combined, for example ``1h 30m``. The units are:
+
+       - second: ``s``, ``sec``, ``second``, ``seconds``
+       - minute: ``m``, ``min``, ``minute``, ``minutes``
+       - hour: ``h``, ``hr``, ``hour``, ``hours``
+       - day: ``d``, ``day``, ``days``
+       - week: ``w``, ``wk``, ``week``, ``weeks``
+       - month: ``mo``, ``month``, ``months``
+       - year: ``y``, ``yr``, ``year``, ``years``
+     - ``1 m``, ``1m``, ``1 week``
+   * - ``millisecs``
+     - A duration in milliseconds, given as a whole number with no unit.
+     - ``500``
+
+.. note:: When a negative value is assigned to an option that defines a
+   threshold or limit, this often means that the value is "unlimited": no
+   threshold or limit is enforced. Options that allow such a value usually say
+   so in their descriptions.
+
+Additional Resources
+====================
+
+- :ref:`ceph-cluster-components`
+- :ref:`mon-dns-lookup`
+- :ref:`address_formats`
+- :ref:`ceph-runtime-config`
+- :ref:`rados-monitoring-using-admin-socket`
+- :doc:`/rados/troubleshooting/log-and-debug`
+- :doc:`The ceph command </man/8/ceph>`
+- `Centralized configuration management (blog post, 2018)
+  <https://ceph.io/en/news/blog/2018/new-mimic-centralized-configuration-management/>`_
