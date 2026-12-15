@@ -417,6 +417,11 @@ seastar::future<> Heartbeat::send_failures(failure_queue_t&& failure_queue)
   return seastar::when_all_succeed(futures.begin(), futures.end());
 }
 
+seastar::future<> Heartbeat::send_failures_again()
+{
+  return failing_peers.send_again();
+}
+
 void Heartbeat::print(std::ostream& out) const
 {
   out << "heartbeat";
@@ -790,6 +795,30 @@ bool Heartbeat::FailingPeers::add_pending(
   futures.push_back(heartbeat.monc.send_message(std::move(failure_report)));
   logger().info("{}: osd.{} failed for {}", __func__, peer, failed_for);
   return true;
+}
+
+seastar::future<> Heartbeat::FailingPeers::send_again()
+{
+  std::vector<seastar::future<>> futures;
+  const auto now = clock::now();
+  const auto osdmap = heartbeat.service.get_map();
+  const auto epoch = osdmap->get_epoch();
+  for (auto& [peer, info] : failure_pending) {
+    if (!osdmap->is_up(peer)) {
+      // marked down already: the mon would drop the report
+      continue;
+    }
+    auto failed_for = std::chrono::duration_cast<std::chrono::seconds>(
+        now - info.failed_since).count();
+    futures.push_back(heartbeat.monc.send_message(
+      crimson::make_message<MOSDFailure>(heartbeat.monc.get_fsid(),
+                                         peer,
+                                         info.addrs,
+                                         static_cast<int>(failed_for),
+                                         epoch)));
+    logger().info("{}: osd.{} failed for {}", __func__, peer, failed_for);
+  }
+  return seastar::when_all_succeed(futures.begin(), futures.end());
 }
 
 seastar::future<> Heartbeat::FailingPeers::cancel_one(osd_id_t peer)
