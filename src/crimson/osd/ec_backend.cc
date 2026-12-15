@@ -484,8 +484,9 @@ void ECBackend::handle_sub_write(
   LOG_PREFIX(ECBackend::handle_sub_write);
   const auto tid = op.tid;
   DEBUGDPP("tid={} hoid={}", dpp, tid, op.soid);
-  std::ignore = handle_sub_write(
-    from, std::move(op), eclistener
+  // ECCommon's listener is the PG (PGBackend::create())
+  std::ignore = handle_local_sub_write(
+    from, op, static_cast<crimson::osd::PG&>(eclistener)
   ).si_then([tid, &eclistener, FNAME, this] {
     assert(eclistener.pgb_is_primary());
     ECSubWriteReply reply;
@@ -497,6 +498,36 @@ void ECBackend::handle_sub_write(
     DEBUGDPP("tid={} reply_from={}", dpp, tid, reply.from);
     return handle_rep_write_reply(std::move(reply));
   }, crimson::ct_error::assert_all("unexpected error"));
+}
+
+ECBackend::write_iertr::future<>
+ECBackend::handle_local_sub_write(
+  pg_shard_t from,
+  ECSubWrite &op,
+  crimson::osd::PG& pg)
+{
+  if (auto in_order = seastar::try_get_units(local_log_order, 1)) {
+    // none waits: apply it at once
+    auto committed = handle_sub_write(from, std::move(op), pg);
+    in_order->return_all();
+    co_await std::move(committed);
+    co_return;
+  }
+  // the sub-writes must reach the log in order. op is on the caller's
+  // stack.
+  ECSubWrite held;
+  held.claim(op);
+  auto in_order = co_await interruptor::make_interruptible(
+    seastar::get_units(local_log_order, 1));
+  auto committed = handle_sub_write(from, std::move(held), pg);
+  in_order.return_all();
+  co_await std::move(committed);
+}
+
+ECBackend::interruptible_future<seastar::semaphore_units<>>
+ECBackend::order_local_log()
+{
+  return interruptor::make_interruptible(seastar::get_units(local_log_order, 1));
 }
 
 ECBackend::interruptible_future<ECBackend::rep_write_ret_t>

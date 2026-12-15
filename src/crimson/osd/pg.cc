@@ -1475,6 +1475,14 @@ PG::interruptible_future<eversion_t> PG::submit_error_log(
   // as with submit_executer, need to ensure that log numbering and submission
   // are atomic
   co_await interruptor::make_interruptible(submit_lock.lock());
+  // On EC pools the primary's own sub-write of an earlier op can still be
+  // waiting: keep this entry after its entries. Hold the units until t is
+  // submitted to the store below, or a later sub-write could reach the
+  // store first, and a crash would leave a hole in the log.
+  std::optional<seastar::semaphore_units<>> ec_log_order;
+  if (auto *ec_backend = dynamic_cast<crimson::osd::ECBackend*>(&get_backend())) {
+    ec_log_order = co_await ec_backend->order_local_log();
+  }
   LOG_PREFIX(PG::submit_error_log);
   DEBUGDPP("{} rep_tid: {} error: {}",
 	   *this, *m, rep_tid, e);
@@ -1543,11 +1551,16 @@ PG::interruptible_future<eversion_t> PG::submit_error_log(
 	get_osdmap_epoch()));
   }
 
-  co_await interruptor::make_interruptible(
+  auto committed = interruptor::make_interruptible(
     crimson::os::with_store_do_transaction(
       shard_services.get_store(store_index),
       get_collection_ref(), std::move(t)
     ));
+  // t is submitted: let the next local sub-write go, as
+  // ECBackend::handle_local_sub_write() does, rather than make it wait
+  // for this commit
+  ec_log_order.reset();
+  co_await std::move(committed);
 
   peering_state.update_trim_to();
   co_return projected_last_update;
