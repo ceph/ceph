@@ -887,6 +887,10 @@ public:
         std::optional<uint64_t> olh_epoch;
         ceph::real_time delete_at;
         bool canceled;
+        // set when write_meta() returns an error after the bucket index entry
+        // was committed (data log or olh update failed). the head and its index
+        // entry refer to the objects written for it, so they must be kept
+        bool failed_after_commit{false};
         const std::string *user_data;
         rgw_zone_set *zones_trace;
         bool modify_tail;
@@ -1022,6 +1026,8 @@ public:
       bool bs_initialized{false};
       bool blind;
       bool prepared{false};
+      // cls_obj_complete_add() succeeded, the index entry is committed
+      bool committed{false};
       rgw_zone_set *zones_trace{nullptr};
 
       int init_bs(const DoutPrefixProvider *dpp, optional_yield y) {
@@ -1047,6 +1053,8 @@ public:
 								    bs(target->get_store()) {
 	blind = target->get_bucket_info().layout.current_index.layout.type == rgw::BucketIndexType::Indexless;
       }
+
+      bool is_committed() const { return committed; }
 
       int get_bucket_shard(BucketShard **pbs, const DoutPrefixProvider *dpp, optional_yield y) {
         if (!bs_initialized) {
