@@ -680,6 +680,7 @@ int DataScan::scan_extents()
       return r;
     });
     if (r < 0) {
+      progress_tracker->fail(cpp_strerror(r));
       return r;
     }
   }
@@ -1175,6 +1176,9 @@ int DataScan::scan_inodes()
 
         return r;
       });
+  if (r < 0) {
+    progress_tracker->fail(cpp_strerror(r));
+  }
   return r;
 }
 
@@ -1186,7 +1190,7 @@ int DataScan::cleanup()
   progress_tracker->start(total_objects);
 
   // We are looking for only zeroth object
-  return forall_objects(
+  int r = forall_objects(
       data_io, true,
       [this, &progress_tracker, &total_objects](
           std::string const& oid, uint64_t obj_name_ino,
@@ -1207,6 +1211,10 @@ int DataScan::cleanup()
 
         return r;
       });
+  if (r < 0) {
+    progress_tracker->fail(cpp_strerror(r));
+  }
+  return r;
 }
 
 bool DataScan::valid_ino(inodeno_t ino) const
@@ -1237,6 +1245,13 @@ int DataScan::scan_links()
   // Since scan_links processes each object twice (SCAN_INOS + CHECK_LINK phases),
   // we'll track total iterations as 2 * object_count
   progress_tracker->start(total_objects * 2);
+
+  auto done = [&](int r) -> int {
+    if (r < 0) {
+      progress_tracker->fail(cpp_strerror(r));
+    }
+    return r;
+  };
 
   interval_set<uint64_t> used_inos;
   map<inodeno_t, int> remote_links;
@@ -1345,7 +1360,7 @@ int DataScan::scan_links()
       if (r < 0) {
         derr << "Error getting omap from '" << oid << "': " << cpp_strerror(r)
              << dendl;
-        return r;
+        return done(r);
       }
 
       for (auto& p : items) {
@@ -1533,12 +1548,12 @@ int DataScan::scan_links()
           } else {
             derr << "Invalid tag char '" << dentry_type << "' dentry 0x"
                  << dir_ino << std::dec << "/" << dname << dendl;
-            return -EINVAL;
+            return done(-EINVAL);
           }
         } catch (const buffer::error& err) {
           derr << "Error decoding dentry 0x" << std::hex << dir_ino << std::dec
                << "/" << dname << dendl;
-          return -EINVAL;
+          return done(-EINVAL);
         }
       }
       bump_progress();
@@ -1666,7 +1681,7 @@ int DataScan::scan_links()
     int r = metadata_io.omap_rm_keys(frag_oid.name, p.second);
     if (r != 0) {
       derr << "Error removing duplicated dentries from " << p.first << dendl;
-      return r;
+      return done(r);
     }
   }
   to_remove.clear();
@@ -1694,7 +1709,7 @@ int DataScan::scan_links()
     r = metadata_driver->inject_linkage(
         p.second.dirino, p.second.name, p.second.frag, inode, first);
     if (r < 0)
-      return r;
+      return done(r);
   }
 
   dout(10) << "processing " << injected_inos.size() << " injected_inos"
@@ -1725,7 +1740,7 @@ int DataScan::scan_links()
     r = metadata_driver->inject_linkage(
         p.second.dirino, p.second.name, p.second.frag, inode, first);
     if (r < 0)
-      return r;
+      return done(r);
   }
 
   dout(10) << "updating inotable" << dendl;
@@ -1744,7 +1759,7 @@ int DataScan::scan_links()
     if (dirty) {
       r = metadata_driver->save_table(&inotable);
       if (r < 0)
-        return r;
+        return done(r);
     }
   }
 
@@ -1764,7 +1779,7 @@ int DataScan::scan_links()
     if (dirty) {
       r = metadata_driver->save_table(&snaptable);
       if (r < 0)
-        return r;
+        return done(r);
     }
   }
   return 0;
@@ -1782,16 +1797,18 @@ int DataScan::scan_frags()
   if (r != 0) {
     derr << "Unexpected error checking roots: '"
       << cpp_strerror(r) << "'" << dendl;
+    progress_tracker->fail(cpp_strerror(r));
     return r;
   }
 
   if (!roots_present) {
     std::cerr << "Some or all system inodes are absent.  Run 'init' from "
       "one node before running 'scan_inodes'" << std::endl;
+    progress_tracker->fail(cpp_strerror(-EIO));
     return -EIO;
   }
 
-  return forall_objects(metadata_io, true, [this, &progress_tracker, &total_objects](
+  r = forall_objects(metadata_io, true, [this, &progress_tracker, &total_objects](
         std::string const &oid,
         uint64_t obj_name_ino,
         uint64_t obj_name_offset) -> int
@@ -1940,6 +1957,10 @@ int DataScan::scan_frags()
 
     return r;
   });
+  if (r < 0) {
+    progress_tracker->fail(cpp_strerror(r));
+  }
+  return r;
 }
 
 int MetadataTool::read_fnode(

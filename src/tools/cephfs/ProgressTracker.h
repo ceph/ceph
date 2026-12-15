@@ -6,6 +6,7 @@
 #include <iostream>
 #include <mutex>
 #include <string>
+#include <string_view>
 
 #include "tools/cephfs_mirror/Types.h"
 
@@ -61,6 +62,14 @@ public:
      * Display final summary when operation is complete
      */
   void display_final_summary() const;
+
+  /**
+     * Record a failed finish: console + mgr progress show the error instead
+     * of a successful completion. Idempotent; suppresses destructor success
+     * summary.
+     * @param error_message Human-readable failure cause (e.g. cpp_strerror(r))
+     */
+  void fail(std::string_view error_message) const;
 
   /**
      * Get the current number of processed items
@@ -170,6 +179,10 @@ private:
    */
   std::string get_completed_status() const;
 
+  /**
+   * Build a failure status string including error text and work done so far.
+   */
+  std::string get_failed_status(std::string_view error_message) const;
 
   /**
    * Push the current progress status to Ceph mgr.
@@ -221,6 +234,13 @@ private:
    * Indicates whether start() was called and tracking is active.
    */
   bool started{false};
+
+  /**
+   * Set once a success or failure terminal update has been emitted.
+   * Prevents destructor from reporting success after fail(), and avoids
+   * duplicate summaries when display_final_summary() is called explicitly.
+   */
+  mutable bool finished{false};
 
   /**
    * Guards console output to keep status lines consistent across threads.
