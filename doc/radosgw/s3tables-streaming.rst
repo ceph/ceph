@@ -235,7 +235,17 @@ unflushed tail ``[w.flushed_rows, v.rows)`` at ``T``:
   ``UNIMPLEMENTED`` in server mode.
 - **Engine mode** (``"mode": "engine"``): file endpoints return Iceberg
   ``FileScanTask`` JSON in ``app_metadata`` for direct reading with vended S3
-  credentials, while tail tasks return ``DoGet`` tickets.
+  credentials, while tail tasks return ``DoGet`` tickets. When column-level
+  security or masking policies are active for the caller, engine mode is
+  rejected with ``PERMISSION_DENIED`` (fail-closed) so raw Parquet data cannot
+  bypass column restrictions; callers must use ``"mode": "server"`` or ADBC
+  ``SELECT``.
+- **Column-level security & masking:** Both ``CreateReadSession`` (server mode)
+  and ``ReadChanges`` enforce ADBC DDL column grants, denies, and masking
+  policies (pruning disallowed columns on ``columns=[]``, rejecting explicit
+  disallowed projections or ``filter`` column references with
+  ``PERMISSION_DENIED``, and applying masking expressions before evaluating
+  ``filter`` predicates).
 - ``RenewReadSession`` / ``CloseReadSession`` extend or immediately release the
   session. Active ``rs.<table_uuid>`` session records hold back both segment
   GC and the catalog MVCC GC safe point.

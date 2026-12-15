@@ -330,22 +330,65 @@ IAM-enforced catalog:
   - ``SELECT ... FROM <namespace>.INFORMATION_SCHEMA.<table>``
   - ``SELECT ... FROM <catalog>.<namespace>.INFORMATION_SCHEMA.<table>``
   - ``SELECT ... FROM information_schema.<table>``
-  - Supported virtual tables: ``SCHEMATA``, ``TABLES``, ``VIEWS``, ``COLUMNS``,
-    ``SNAPSHOTS``, ``REFS``, ``HISTORY``, and ``TABLE_PROPERTIES``.
+  - Supported virtual tables: ``SCHEMATA``, ``TABLES``, ``VIEWS``, ``COLUMNS``
+    (CLS-filtered with ``masking_policy``), ``COLUMN_PRIVILEGES``,
+    ``MASKING_POLICIES``, ``POLICY_REFERENCES``, ``SNAPSHOTS``, ``REFS``,
+    ``HISTORY``, and ``TABLE_PROPERTIES``.
   - ``SHOW CATALOGS``, ``SHOW NAMESPACES`` / ``SHOW SCHEMAS``, ``SHOW TABLES``,
-    and ``DESCRIBE [TABLE] <ns>.<table>``.
+    ``SHOW GRANTS ON [TABLE] <ns>.<table>``, ``SHOW MASKING POLICIES``,
+    and ``DESCRIBE [TABLE] <ns>.<table>`` (CLS-filtered).
 
 - **Catalog DDL:** ``CREATE`` / ``DROP`` ``NAMESPACE`` / ``SCHEMA``, ``CREATE``
   / ``ALTER`` / ``DROP`` ``TABLE`` (``ADD COLUMN``, ``DROP COLUMN``,
   ``RENAME COLUMN``, ``RENAME TO``, ``SET TBLPROPERTIES``,
   ``UNSET TBLPROPERTIES``).
+- **Column-Level Security (CLS) & Masking Policy DDL:**
+
+  - Column privileges (requires ``s3tables:PutTablePolicy``; bound to Iceberg
+    ``field_id`` so ``RENAME COLUMN`` never bypasses a rule):
+
+    .. code-block:: sql
+
+       GRANT SELECT (id, name, dept, ssn) ON hr.employees
+         TO 'arn:aws:iam::RGW00000123456789012:user/IcebergAnalyst';
+       DENY SELECT (dept) ON hr.employees TO PUBLIC;
+       REVOKE SELECT (dept) ON hr.employees
+         FROM 'arn:aws:iam::RGW00000123456789012:user/IcebergAnalyst';
+
+  - Masking policies (requires ``s3tables:PutTableBucketPolicy`` to
+    create/alter/drop and ``s3tables:PutTablePolicy`` to attach/detach; supports
+    scalar DataFusion expressions plus context functions ``CURRENT_PRINCIPAL()``,
+    ``CURRENT_USER()``, ``CURRENT_ROLE()``, ``CURRENT_ACCOUNT()``,
+    ``IS_ADMIN()``, and ``IS_ROOT()``):
+
+    .. code-block:: sql
+
+       CREATE MASKING POLICY hr.mask_ssn AS (val STRING) RETURNS STRING ->
+         CASE WHEN IS_ADMIN() THEN val ELSE CONCAT('***-**-', RIGHT(val, 4)) END;
+       ALTER TABLE hr.employees ALTER COLUMN ssn SET MASKING POLICY hr.mask_ssn;
+       ALTER MASKING POLICY hr.mask_ssn SET BODY -> 'REDACTED';
+       ALTER TABLE hr.employees ALTER COLUMN ssn UNSET MASKING POLICY;
+       DROP MASKING POLICY hr.mask_ssn;
+
+  - **Enforcement & fail-closed vending:** Column policies intersect with S3
+    Tables IAM (``s3tables:GetTableData`` is still required). Wildcard reads
+    (``SELECT *`` / ``columns=[]``) prune disallowed columns; explicit
+    projections or ``WHERE``/``filter`` references to disallowed columns return
+    ``PERMISSION_DENIED``; masking expressions execute *before* user
+    ``WHERE``/``filter`` predicates to close inference side-channels; and direct
+    S3 credential vending (``GET /credentials``, ``loadTable`` with
+    ``vended-credentials``, and ``CreateReadSession mode='engine'``) fails closed
+    with ``403`` / ``PERMISSION_DENIED`` for column-restricted principals.
+
+- **User-table ``SELECT`` queries:** ``SELECT`` queries against S3 Tables user
+  tables execute via DataFusion over server-mode MVCC read sessions (combining
+  flushed Iceberg Parquet files and live unflushed streaming log tails with CLS
+  pruning and pre-filter column masking). DML
+  (``INSERT``/``UPDATE``/``DELETE``/``MERGE``) remains ``UNIMPLEMENTED`` over
+  Flight SQL; ingest rows via Arrow Flight ``DoPut`` streams or S3 FileIO.
 - **Flight SQL metadata RPCs & transactions:** ``GetCatalogs``,
   ``GetDbSchemas``, ``GetTables``, ``GetTableTypes``, ``GetSqlInfo``,
   ``BeginTransaction``, ``Commit``, and ``Rollback``.
-- **Data plane boundary:** ``SELECT`` on user tables and DML
-  (``INSERT``/``UPDATE``/``DELETE``/``MERGE``) return gRPC ``UNIMPLEMENTED``;
-  compute engines read/write Parquet data directly via S3 using vended
-  credentials.
 
 Unsupported / Deferred Features
 -------------------------------
