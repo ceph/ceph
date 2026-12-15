@@ -124,6 +124,11 @@ target_include_directories(dwarf_parser PRIVATE
   ${EBPF_BINARY_DIR}
 )
 
+target_link_libraries(dwarf_parser PRIVATE
+  LibDw::LibDw
+  LibElf::LibElf
+)
+
 # Build radostrace executable
 add_executable(radostrace
   ${EBPF_SOURCE_DIR}/radostrace.cc
