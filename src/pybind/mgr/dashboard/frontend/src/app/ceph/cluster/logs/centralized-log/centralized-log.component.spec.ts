@@ -2,19 +2,19 @@ import { HttpClientTestingModule, HttpTestingController } from '@angular/common/
 import { ComponentFixture, TestBed } from '@angular/core/testing';
 
 import { configureTestBed } from '~/testing/unit-test-helper';
-import { ServicesLogComponent } from './services-log.component';
+import { CentralizedLogComponent } from './centralized-log.component';
 
-describe('ServicesLogComponent', () => {
-  let component: ServicesLogComponent;
-  let fixture: ComponentFixture<ServicesLogComponent>;
+describe('CentralizedLogComponent', () => {
+  let component: CentralizedLogComponent;
+  let fixture: ComponentFixture<CentralizedLogComponent>;
   let httpTesting: HttpTestingController;
 
   configureTestBed({
-    imports: [HttpClientTestingModule, ServicesLogComponent]
+    imports: [HttpClientTestingModule, CentralizedLogComponent]
   });
 
   beforeEach(() => {
-    fixture = TestBed.createComponent(ServicesLogComponent);
+    fixture = TestBed.createComponent(CentralizedLogComponent);
     component = fixture.componentInstance;
     httpTesting = TestBed.inject(HttpTestingController);
   });

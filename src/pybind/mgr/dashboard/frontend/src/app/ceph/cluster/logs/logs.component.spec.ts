@@ -10,7 +10,7 @@ import { LogsService } from '~/app/shared/api/logs.service';
 import { SharedModule } from '~/app/shared/shared.module';
 import { configureTestBed } from '~/testing/unit-test-helper';
 import { LogsComponent } from './logs.component';
-import { ServicesLogComponent } from './services-log/services-log.component';
+import { CentralizedLogComponent } from './centralized-log/centralized-log.component';
 
 describe('LogsComponent', () => {
   let component: LogsComponent;
@@ -26,7 +26,7 @@ describe('LogsComponent', () => {
       FormsModule,
       NgbDatepickerModule,
       NgbTimepickerModule,
-      ServicesLogComponent
+      CentralizedLogComponent
     ],
     declarations: [LogsComponent]
   });

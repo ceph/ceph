@@ -10,7 +10,7 @@ import { CdTableColumn } from '~/app/shared/models/cd-table-column';
 import { CdDatePipe } from '~/app/shared/pipes/cd-date.pipe';
 import { SharedModule } from '~/app/shared/shared.module';
 
-export type ServicesLogRow = {
+export type CentralizedLogRow = {
   timestamp: number | string;
   /** Original Loki log line. Never truncated or otherwise mutated. */
   message: string;
@@ -21,15 +21,15 @@ export type ServicesLogRow = {
 };
 
 @Component({
-  selector: 'cd-services-log',
+  selector: 'cd-centralized-log',
   standalone: true,
   imports: [SharedModule],
-  templateUrl: './services-log.component.html',
-  styleUrl: './services-log.component.scss'
+  templateUrl: './centralized-log.component.html',
+  styleUrl: './centralized-log.component.scss'
 })
-export class ServicesLogComponent extends ListWithDetails implements OnInit {
+export class CentralizedLogComponent extends ListWithDetails implements OnInit {
   columns: CdTableColumn[] = [];
-  data: ServicesLogRow[] = [];
+  data: CentralizedLogRow[] = [];
 
   /**
    * Dynamically discovered Loki labels and their values.
@@ -151,7 +151,7 @@ export class ServicesLogComponent extends ListWithDetails implements OnInit {
       .getLokiQueryRange(queryParams)
       .pipe(
         map((response) => this.mapStreamsToRows(response)),
-        catchError(() => of([] as ServicesLogRow[]))
+        catchError(() => of([] as CentralizedLogRow[]))
       )
       .subscribe((rows) => {
         this.data = rows;
@@ -274,9 +274,9 @@ export class ServicesLogComponent extends ListWithDetails implements OnInit {
    * serviceInstance is derived only from stream.filename when that label exists.
    * message is the original Loki line content (truncation is display-only).
    */
-  private mapStreamsToRows(response: any): ServicesLogRow[] {
+  private mapStreamsToRows(response: any): CentralizedLogRow[] {
     const streams = response?.result ?? [];
-    const rows: ServicesLogRow[] = [];
+    const rows: CentralizedLogRow[] = [];
 
     for (const streamResult of streams) {
       // Do not mutate streamResult / stream / values from the response.

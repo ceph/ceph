@@ -124,7 +124,7 @@
         <ng-template ngbNavContent>
           @if (showDaemonLogs && lokiServiceStatus$ | async; as lokiServiceStatus) {
             @if (alloyServiceStatus$ | async; as alloyServiceStatus) {
-              <cd-services-log></cd-services-log>
+              <cd-centralized-log></cd-centralized-log>
             } @else {
               <cd-alert-panel
                 type="info"
