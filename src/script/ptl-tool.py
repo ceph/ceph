@@ -2314,6 +2314,27 @@ def build_branch(args):
                 log.error(f"Provided --base '{base}' does not match the target base branch '{detected_base}' of the PRs!")
                 sys.exit(1)
             log.info(f"Base '{base}' is a point on branch '{detected_base}' -- proceeding with the pinned ref.")
+    elif prs and base is not None:
+        # Not the --integration/--qe-label flow (the strict block above didn't
+        # run), but PRs were given alongside an explicit --base. Detect the
+        # PRs' real target branch anyway -- detection only, no sys.exit on
+        # mismatch or ambiguity, so this can never change whether an otherwise-
+        # successful run succeeds (the per-PR merge loop below already warns
+        # and proceeds on a mismatch on its own). This just lets the
+        # branch-release embedding below recognize the family for a bare
+        # tag passed via --branch-release without --integration.
+        bases_seen = set()
+        for pr_num in prs:
+            ref = get_pr_info(session, pr_num).get("base", {}).get("ref")
+            if ref:
+                bases_seen.add(ref)
+        if len(bases_seen) == 1:
+            detected_base = next(iter(bases_seen))
+        elif len(bases_seen) > 1:
+            log.warning(
+                f"PRs target multiple base branches {sorted(bases_seen)}; "
+                "not auto-embedding a release family in --branch-release."
+            )
 
     if args.integration:
         if not base or base == 'HEAD':
@@ -2334,6 +2355,17 @@ def build_branch(args):
         args.credits = False
         args.always_fetch = True
         args.skip_conflict_check = True
+
+    if (args.branch_release and base is not None and base != 'HEAD'
+            and detected_base is not None
+            and args.branch_release == base and base != detected_base):
+        # Same Jenkins distro-matrix problem as above, but for a bare tag the
+        # caller pinned by hand -- e.g. `--base v20.2.5 --branch-release
+        # v20.2.5 --prs 75403` with no --integration at all. branch_release
+        # is purely a naming/routing detail (checkout already uses `base`
+        # directly, unaffected), so upgrading it here is safe regardless of
+        # how it got set.
+        args.branch_release = f"{base}-{detected_base}"
 
     if args.qe_label and not args.update_qa:
         log.info(f"Searching Redmine for open QA tickets matching Ceph PR Label '{args.qe_label}'...")
