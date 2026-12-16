@@ -597,6 +597,21 @@ protected:
   std::optional<std::string> ns{std::nullopt};
   std::unique_ptr<posix::Directory> dir;
 
+  /* Shared implementations of the two create() overloads. The only thing that
+   * varies between a regular and a vector bucket is the log label (carried by
+   * the Meta traits parameter) and the metadata xattr key (handled by the
+   * virtual write_attrs()). Each subclass's create() override is a one-line
+   * forwarder that supplies its own Meta, so the bodies live here only once. */
+  template <typename Meta>
+  int create_impl(const DoutPrefixProvider* dpp, const CreateParams& params,
+                  optional_yield y, const rgw_owner& authenticated_user);
+  template <typename Meta>
+  int create_dir_impl(const DoutPrefixProvider* dpp, optional_yield y, bool* existed);
+  template <typename Meta>
+  int load_bucket_impl(const DoutPrefixProvider* dpp, optional_yield y);
+  template <typename Meta>
+  int write_attrs_impl(const DoutPrefixProvider* dpp, optional_yield y);
+
 public:
   POSIXBucket(POSIXDriver *_dr, posix::Directory* _p_dir, const rgw_bucket& _b, std::optional<std::string> _ns = std::nullopt)
     : StoreBucket(_b),
@@ -723,26 +738,32 @@ public:
   static MDB_cmp_func* lmdb_cmp();
 
 private:
-  int write_attrs(const DoutPrefixProvider *dpp, optional_yield y);
+  virtual int write_attrs(const DoutPrefixProvider *dpp, optional_yield y);
 }; /* POSIXBucket */
 
-/* S3Vectors - class POSIXVectorBucket */
+/* S3Vectors - class POSIXVectorBucket
+ *
+ * A vector bucket behaves like a regular POSIXBucket except that it uses a
+ * separate metadata xattr key and tears down its backing indexes on remove().
+ * Only the methods that genuinely differ are overridden here; everything else
+ * (put_info/check_empty/try_refresh_info/get_fname/rename/fill_cache/...) is
+ * inherited unchanged. The create()/load_bucket()/write_attrs() overrides are
+ * one-line forwarders into the POSIXBucket *_impl() templates, parameterised on
+ * POSIXVectorBucket's traits, so no method body is duplicated. */
 class POSIXVectorBucket : public POSIXBucket {
 public:
   using POSIXBucket::POSIXBucket;
   ~POSIXVectorBucket() override;
 
-  virtual int remove(const DoutPrefixProvider* dpp, bool delete_children,
-                     optional_yield y) override;
-  virtual int create(const DoutPrefixProvider* dpp,
-                     const CreateParams& params,
-                     optional_yield y) override;
-  virtual int load_bucket(const DoutPrefixProvider* dpp, optional_yield y) override;
-  virtual int put_info(const DoutPrefixProvider* dpp, bool exclusive,
-                       ceph::real_time mtime, optional_yield y) override;
-  virtual int try_refresh_info(const DoutPrefixProvider* dpp, ceph::real_time* pmtime, optional_yield y) override;
-  virtual int check_empty(const DoutPrefixProvider* dpp, optional_yield y) override;
-  virtual std::unique_ptr<Bucket> clone() override {
+  int remove(const DoutPrefixProvider* dpp, bool delete_children,
+             optional_yield y,
+             const rgw_owner& authenticated_user) override;
+  int create(const DoutPrefixProvider* dpp,
+             const CreateParams& params,
+             optional_yield y,
+             const rgw_owner& authenticated_user) override;
+  int load_bucket(const DoutPrefixProvider* dpp, optional_yield y) override;
+  std::unique_ptr<Bucket> clone() override {
     return std::make_unique<POSIXVectorBucket>(*this);
   }
   int chown(const DoutPrefixProvider* dpp, const rgw_owner& new_owner,
@@ -750,18 +771,9 @@ public:
 
   /* Internal APIs */
   int create(const DoutPrefixProvider *dpp, optional_yield y, bool* existed);
-  posix::Directory* get_dir() { return dir.get(); }
-  int get_dir_fd(const DoutPrefixProvider *dpp) { dir->open(dpp); return dir->get_fd(); }
-  /* TODO dang Escape the bucket name for file use */
-  std::string get_fname();
-  std::optional<std::string> get_ns() { return ns; }
-  int rename(const DoutPrefixProvider* dpp, optional_yield y, Object* target_obj);
-
-  /* enumerate all entries by callback, in any order */
-  int fill_cache(const DoutPrefixProvider* dpp, optional_yield y, fill_cache_cb_t& cb);
 
 private:
-  int write_attrs(const DoutPrefixProvider *dpp, optional_yield y);
+  int write_attrs(const DoutPrefixProvider *dpp, optional_yield y) override;
 };
 /* S3Vectors - class POSIXVectorBucket */
 
