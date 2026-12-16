@@ -3002,7 +3002,9 @@ TEST_P(MessengerTest, RestartedPeerSkipsReconnectBackoff) {
   HoldingDispatcher srv_dispatcher, cli_dispatcher;
   entity_addr_t srv_addr, cli_addr;
   srv_addr.parse("v2:127.0.0.1");
-  // the restarted client must come back at the same address
+  // The restarted client must come back at the same address. Its port is
+  // above ms_bind_port_max, so the server has the lower address and the
+  // server's reconnect wins the race with the client's own connection.
   cli_addr.parse("v2:127.0.0.1:16831"); // git grep '\<16831\>' : there must be only one
   server_msgr->bind(srv_addr);
   server_msgr->add_dispatcher_head(&srv_dispatcher);
