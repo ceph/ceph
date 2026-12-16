@@ -1083,7 +1083,8 @@ class CephadmService(metaclass=ABCMeta):
             return utils.NextDaemonStep(scheduled_action)
         sym_diff = set(curr_deps).symmetric_difference(last_deps)
         logger.info(
-            'Reconfigure wanted %s: deps %r -> %r (diff %r)',
+            '%sReconfigure wanted %s: deps %r -> %r (diff %r)',
+            utils.dry_run_tag(spec and spec.preview_only),
             spec.service_name() if spec else daemon_type,
             last_deps,
             curr_deps,
@@ -1179,7 +1180,8 @@ def next_action_for_mgmt_stack_service(
         return utils.NextDaemonStep(scheduled_action)
     sym_diff = set(curr_deps).symmetric_difference(last_deps)
     logger.info(
-        'Reconfigure wanted %s: deps %r -> %r (diff %r)',
+        '%sReconfigure wanted %s: deps %r -> %r (diff %r)',
+        utils.dry_run_tag(spec and spec.preview_only),
         spec.service_name() if spec else daemon_type,
         last_deps,
         curr_deps,

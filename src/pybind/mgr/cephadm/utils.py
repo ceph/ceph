@@ -147,6 +147,10 @@ def name_to_config_section(name: str) -> ConfEntity:
         return ConfEntity('mon')
 
 
+def dry_run_tag(preview_only: Optional[bool]) -> str:
+    return '[dry-run] ' if preview_only else ''
+
+
 def forall_hosts(f: Callable[..., T]) -> Callable[..., List[T]]:
     @wraps(f)
     def forall_hosts_wrapper(*args: Any) -> List[T]:

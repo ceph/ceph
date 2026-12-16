@@ -833,7 +833,8 @@ class NFSService(CephService):
         if not sym_diff:
             return utils.NextDaemonStep(scheduled_action)
         logger.info(
-            'Reconfigure wanted %s: deps %r -> %r (diff %r)',
+            '%sReconfigure wanted %s: deps %r -> %r (diff %r)',
+            utils.dry_run_tag(spec and spec.preview_only),
             spec.service_name() if spec else daemon_type,
             last_deps,
             curr_deps,

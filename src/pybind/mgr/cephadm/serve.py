@@ -2167,6 +2167,7 @@ def _ceph_service_next_action(
     name: str,
     mgr: 'CephadmOrchestrator',
     last_config: Optional[datetime.datetime],
+    preview_only: bool = False,
 ) -> Optional[str]:
     if daemon_type not in CEPH_TYPES:
         return action
@@ -2177,12 +2178,12 @@ def _ceph_service_next_action(
 
     if mgr.last_monmap and mgr.last_monmap > last_config:
         if mgr.upgrade.upgrade_state is not None and not mgr.upgrade.upgrade_state.paused:
-            logger.debug('Skipping reconfig of %s for monmap change (upgrade in progress)' % name)
+            logger.debug('%sSkipping reconfig of %s for monmap change (upgrade in progress)', utils.dry_run_tag(preview_only), name)
         else:
-            logger.info('Reconfiguring %s (monmap changed)...' % name)
+            logger.info('%sReconfiguring %s (monmap changed)...', utils.dry_run_tag(preview_only), name)
             return 'reconfig'
 
     if mgr.extra_ceph_conf_is_newer(last_config):
-        logger.info('Reconfiguring %s (extra config changed)...', name)
+        logger.info('%sReconfiguring %s (extra config changed)...', utils.dry_run_tag(preview_only), name)
         return 'reconfig'
     return action

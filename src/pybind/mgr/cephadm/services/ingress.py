@@ -678,7 +678,8 @@ class IngressService(CephService):
             and daemon.status == DaemonDescriptionStatus.stopped
         ):
             logger.debug(
-                'Redeploy wanted %s: keepalived deps changed (daemon stopped)',
+                '%sRedeploy wanted %s: keepalived deps changed (daemon stopped)',
+                utils.dry_run_tag(spec and spec.preview_only),
                 spec.service_name() if spec else daemon_type,
             )
             return utils.NextDaemonStep(utils.Action.REDEPLOY)
@@ -720,7 +721,8 @@ class IngressService(CephService):
             if backend_spec.service_type == 'nfs':
                 if self.has_placement_changed(last_deps, spec):
                     logger.debug(
-                        'Redeploy wanted %s: placement has changed',
+                        '%sRedeploy wanted %s: placement has changed',
+                        utils.dry_run_tag(spec.preview_only),
                         spec.service_name(),
                     )
                     return utils.NextDaemonStep(utils.Action.REDEPLOY)
@@ -730,8 +732,9 @@ class IngressService(CephService):
                     for s in sym_diff
                 ):
                     logger.debug(
-                        'Reconfigure HAProxy with SIGHUP due to change in NFS backend '
+                        '%sReconfigure HAProxy with SIGHUP due to change in NFS backend '
                         '(%s)',
+                        utils.dry_run_tag(spec.preview_only),
                         spec.service_name(),
                     )
                     return self.get_haproxy_sighup_reload_step()

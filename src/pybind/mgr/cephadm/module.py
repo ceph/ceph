@@ -4680,7 +4680,7 @@ Then run the following:
                     continue
 
                 if _ceph_service_next_action(
-                        None, daemon.daemon_type, daemon.name(), self, last_config) == 'reconfig':
+                        None, daemon.daemon_type, daemon.name(), self, last_config, preview_only=True) == 'reconfig':
                     to_reconfig.append(daemon.name())
                     continue
 
@@ -4958,7 +4958,8 @@ Then run the following:
             allow_colo=service_registry.get_service(spec.service_type).allow_colo(),
         ).validate()
 
-        self.log.info('Saving service %s spec with placement %s' % (
+        self.log.info('%sSaving service %s spec with placement %s' % (
+            utils.dry_run_tag(spec.preview_only),
             spec.service_name(), spec.placement.pretty_str()))
         self.spec_store.save(spec)
         self._kick_serve_loop()
