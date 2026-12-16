@@ -57,6 +57,7 @@ add_library(crimson-common STATIC
   ${PROJECT_SOURCE_DIR}/src/common/code_environment.cc
   ${PROJECT_SOURCE_DIR}/src/common/config.cc
   ${PROJECT_SOURCE_DIR}/src/common/config_values.cc
+  ${PROJECT_SOURCE_DIR}/src/common/cpu_placement.cc
   ${PROJECT_SOURCE_DIR}/src/common/dout.cc
   ${PROJECT_SOURCE_DIR}/src/common/entity_name.cc
   ${PROJECT_SOURCE_DIR}/src/common/environment.cc
