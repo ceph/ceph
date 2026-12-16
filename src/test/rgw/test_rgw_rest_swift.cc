@@ -78,3 +78,16 @@ TEST_F(SwiftCopyInit, ObjectWithoutDestinationIsRefused)
   EXPECT_EQ(-ERR_BAD_URL, handler.init(nullptr, &s, nullptr));
   EXPECT_EQ(OP_COPY, s.op);
 }
+
+TEST_F(SwiftCopyInit, DestinationWithoutBucketIsRefused)
+{
+  s.init_state.url_bucket = "src";
+  s.object_key.name = "srcobj";
+  s.object = std::make_unique<rgw::sal::RadosObject>(nullptr, s.object_key);
+  RGWHandler_REST_Obj_SWIFT handler(auth);
+  copy_to("//obj");
+  EXPECT_EQ(-ERR_BAD_URL, handler.init(nullptr, &s, nullptr));
+  copy_to("/%2Fobj");
+  EXPECT_EQ(-ERR_BAD_URL, handler.init(nullptr, &s, nullptr));
+  EXPECT_EQ(OP_COPY, s.op);
+}
