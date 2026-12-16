@@ -690,6 +690,84 @@ options:
   default: 0
   services:
   - rgw
+- name: rgw_percolator_notify
+  type: bool
+  level: advanced
+  desc: Coordinate persistent bucket notification 2PC reservations with librados-percolator
+  long_desc: When enabled, RGW coordinates persistent bucket notification queue
+    reservations, commits, aborts, dequeues, expiry reclamation, and queue
+    deletion through linearizable Percolator transactions (cls_percolator +
+    librados-tso). Reclaims expired reservations inline with authoritative
+    reserved_size recomputation to prevent reservation leaks (#72212), and
+    atomically re-reserves and commits aged or reaped reservations during long
+    uploads (#74862). Requires an active ceph-tso daemon in
+    rgw_percolator_tso_domain.
+  default: false
+  services:
+  - rgw
+- name: rgw_percolator_tso_domain
+  type: str
+  level: advanced
+  desc: Timestamp Oracle (librados-tso) domain for RGW Percolator transactions
+  default: default
+  services:
+  - rgw
+- name: rgw_percolator_pool
+  type: str
+  level: advanced
+  desc: RADOS pool storing RGW Percolator coordination objects
+  long_desc: RADOS pool used to store perc.notify.queue.* coordination objects.
+    When empty, defaults to the zone's control_pool.
+  services:
+  - rgw
+- name: rgw_percolator_lock_ttl_ms
+  type: uint
+  level: advanced
+  desc: Lock TTL in milliseconds for RGW Percolator transactions
+  default: 3000
+  min: 100
+  max: 3600000
+  services:
+  - rgw
+- name: rgw_percolator_tso_failover_timeout_ms
+  type: uint
+  level: advanced
+  desc: Maximum wait in milliseconds for librados-tso leader discovery or failover
+  default: 30000
+  min: 1000
+  max: 300000
+  services:
+  - rgw
+- name: rgw_percolator_tso_transport
+  type: str
+  level: advanced
+  desc: Transport protocol used by RGW's librados-tso client (udp or tcp)
+  default: udp
+  enum_values:
+  - udp
+  - tcp
+  services:
+  - rgw
+- name: rgw_percolator_notify_reservation_ttl_sec
+  type: uint
+  level: advanced
+  desc: Reservation TTL in seconds for Percolator-backed persistent notification queues
+  long_desc: Duration in seconds before an uncommitted notification reservation
+    in perc.notify.queue.* becomes eligible for inline or periodic expiry
+    reclamation. Matches the 120-second stale_reservations_period by default.
+  default: 120
+  min: 1
+  max: 86400
+  services:
+  - rgw
+- name: rgw_percolator_notify_max_queue_size
+  type: uint
+  level: dev
+  desc: Override maximum queue size in bytes for Percolator notification reservation
+    accounting (0 uses the default 128 MB queue limit)
+  default: 0
+  services:
+  - rgw
 - name: rgw_script_uri
   type: str
   level: dev

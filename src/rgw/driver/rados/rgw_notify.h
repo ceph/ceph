@@ -41,7 +41,7 @@ int add_persistent_topic(const DoutPrefixProvider* dpp, librados::IoCtx& rados_i
 
 // remove persistent delivery queue for a topic (endpoint)
 // this operation also remove the topic queue from the common (to all RGWs) list of all topics
-int remove_persistent_topic(const DoutPrefixProvider* dpp, librados::IoCtx& rados_ioctx, const std::string& topic_queue, optional_yield y);
+int remove_persistent_topic(const DoutPrefixProvider* dpp, librados::IoCtx& rados_ioctx, const std::string& topic_queue, optional_yield y, RGWRados* rados_store = nullptr);
 
 // struct holding reservation information
 // populated in the publish_reserve call
@@ -50,19 +50,23 @@ struct reservation_t {
   struct topic_t {
     topic_t(const std::string& _configurationId, const rgw_pubsub_topic& _cfg,
             cls_2pc_reservation::id_t _res_id,
-            rgw::notify::EventType _event_type, uint64_t shard_id)
+            rgw::notify::EventType _event_type, uint64_t shard_id,
+            uint64_t _perc_res_id = 0)
         : configurationId(_configurationId),
           cfg(_cfg),
           res_id(_res_id),
           event_type(_event_type),
-          shard_id(shard_id){}
+          shard_id(shard_id),
+          perc_res_id(_perc_res_id) {}
 
     const std::string configurationId;
     const rgw_pubsub_topic cfg;
     // res_id is reset after topic is committed/aborted
     cls_2pc_reservation::id_t res_id;
     rgw::notify::EventType event_type;
-    uint64_t shard_id; 
+    uint64_t shard_id;
+    // Percolator reservation id (0 when unused or after commit/abort)
+    uint64_t perc_res_id = 0;
   };
 
   const DoutPrefixProvider* const dpp;
@@ -81,6 +85,7 @@ struct reservation_t {
   const std::string user_tenant;
   const std::string req_id;
   optional_yield yield;
+  ceph::coarse_mono_time reserve_time = ceph::coarse_mono_clock::zero();
 
   /* ctor for rgw_op callers */
   reservation_t(const DoutPrefixProvider* _dpp,

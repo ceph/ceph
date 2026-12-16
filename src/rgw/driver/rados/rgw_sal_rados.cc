@@ -2637,7 +2637,7 @@ int RadosStore::remove_persistent_topic(const DoutPrefixProvider* dpp,
                                         const std::string& topic_queue)
 {
   return rgw::notify::remove_persistent_topic(
-      dpp, getRados()->get_notif_pool_ctx(), topic_queue, y);
+      dpp, getRados()->get_notif_pool_ctx(), topic_queue, y, getRados());
 }
 
 int RadosStore::remove_bucket_mapping_from_topics(

@@ -2,8 +2,10 @@
 // vim: ts=8 sw=2 sts=2 expandtab
 
 #include "rgw_notify.h"
+#include "rgw_percolator_notify.h"
 #include "cls/2pc_queue/cls_2pc_queue_client.h"
 #include "cls/lock/cls_lock_client.h"
+#include <algorithm>
 #include <memory>
 #include <boost/algorithm/hex.hpp>
 #include <boost/asio/basic_waitable_timer.hpp>
@@ -65,6 +67,63 @@ auto make_stack_allocator() {
 }
 
 const std::string Q_LIST_OBJECT_NAME = "queues_list_object";
+constexpr auto stale_reservations_period = std::chrono::seconds(120); // 120s
+constexpr size_t MAX_QUEUE_SIZE = 128*1000*1000; // 128MB
+
+static bool is_percolator_notify_enabled(CephContext* cct) {
+  return cct && cct->_conf.get_val<bool>("rgw_percolator_notify");
+}
+
+static uint64_t get_notify_reservation_ttl_sec(CephContext* cct) {
+  if (!cct) {
+    return static_cast<uint64_t>(stale_reservations_period.count());
+  }
+  const uint64_t v = cct->_conf.get_val<uint64_t>(
+      "rgw_percolator_notify_reservation_ttl_sec");
+  return (v > 0) ? v : static_cast<uint64_t>(stale_reservations_period.count());
+}
+
+static uint64_t get_notify_max_queue_size(CephContext* cct) {
+  if (!cct) {
+    return MAX_QUEUE_SIZE;
+  }
+  const uint64_t v = cct->_conf.get_val<uint64_t>(
+      "rgw_percolator_notify_max_queue_size");
+  return (v > 0) ? v : MAX_QUEUE_SIZE;
+}
+
+static int reserve_2pc_queue(
+    const DoutPrefixProvider* dpp,
+    librados::IoCtx& io_ctx,
+    const std::string& shard_name,
+    uint64_t size,
+    uint32_t entries,
+    optional_yield y,
+    bool retry_expire_on_enospc,
+    std::chrono::seconds stale_period,
+    cls_2pc_reservation::id_t& res_id_out) {
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    librados::ObjectWriteOperation op;
+    bufferlist obl;
+    int rval = 0;
+    cls_2pc_queue_reserve(op, size, entries, &obl, &rval);
+    int ret = rgw_rados_operate(
+        dpp, io_ctx, shard_name, std::move(op), y,
+        librados::OPERATION_RETURNVEC);
+    if (ret == -ENOSPC && retry_expire_on_enospc && attempt == 0) {
+      const auto stale_time = ceph::coarse_real_time::clock::now() - stale_period;
+      librados::ObjectWriteOperation expire_op;
+      cls_2pc_queue_expire_reservations(expire_op, stale_time);
+      (void)rgw_rados_operate(dpp, io_ctx, shard_name, std::move(expire_op), y);
+      continue;
+    }
+    if (ret < 0) {
+      return ret;
+    }
+    return cls_2pc_queue_reserve_result(obl, res_id_out);
+  }
+  return -ENOSPC;
+}
 
 struct PublishCommitCompleteArg {
     PublishCommitCompleteArg(const std::string& _queue_name, CephContext* _cct)
@@ -95,7 +154,6 @@ class Manager : public DoutPrefixProvider {
   boost::asio::io_context io_context;
   boost::asio::executor_work_guard<Executor> work_guard;
   std::thread worker;
-  static constexpr auto stale_reservations_period = std::chrono::seconds(120); // 120s
   static constexpr auto reservations_cleanup_period = std::chrono::seconds(30); // 30s
   queues_persistency_tracker topics_persistency_tracker;
   const SiteConfig& site;
@@ -289,9 +347,19 @@ private:
   void cleanup_queue(const std::string& queue_name, boost::asio::yield_context yield) {
     auto next_check_time = ceph::coarse_real_clock::zero();
     while (!shutdown) {
+      const bool perc_enabled = is_percolator_notify_enabled(cct);
+      const auto effective_stale_period = perc_enabled
+          ? std::chrono::seconds(get_notify_reservation_ttl_sec(cct))
+          : stale_reservations_period;
+      const auto effective_cleanup_period = perc_enabled
+          ? std::min<std::chrono::seconds>(
+                reservations_cleanup_period,
+                std::max<std::chrono::seconds>(std::chrono::seconds(1),
+                                               effective_stale_period))
+          : reservations_cleanup_period;
       // check if it is time for queue cleanup
       if (ceph::coarse_real_clock::now() > next_check_time) {
-        next_check_time = ceph::coarse_real_clock::now() + reservations_cleanup_period;
+        next_check_time = ceph::coarse_real_clock::now() + effective_cleanup_period;
       } else {
         // short sleep duration to prevent busy wait when doing queue cleanup
         async_sleep(yield, queues_update_retry);
@@ -300,7 +368,7 @@ private:
       const auto tp = ceph::coarse_real_time::clock::to_time_t(next_check_time);
       ldpp_dout(this, 20) << "INFO: performing stale reservation cleanup for queue: " << queue_name <<
         ". next cleanup will happen at: " << std::ctime(&tp) << dendl;
-      const auto stale_time = ceph::coarse_real_time::clock::now() - stale_reservations_period;
+      const auto stale_time = ceph::coarse_real_time::clock::now() - effective_stale_period;
       librados::ObjectWriteOperation op;
       op.assert_exists();
       rados::cls::lock::assert_locked(&op, queue_name+"_lock",
@@ -326,6 +394,24 @@ private:
       if (ret < 0) {
         ldpp_dout(this, 5) << "WARNING: failed to cleanup stale reservation from queue and/or lock queue: " << queue_name
           << ". error: " << ret << dendl;
+      } else if (perc_enabled) {
+        std::shared_ptr<rgw::percolator::NotifyCoordinator> perc_coord;
+        const int pr = rados_store->getRados()->get_percolator_notify(this, perc_coord);
+        if (pr < 0) {
+          ldpp_dout(this, 5) << "WARNING: failed to get percolator notify coordinator while reaping queue: "
+                             << queue_name << ". error: " << pr << dendl;
+        } else if (perc_coord) {
+          uint64_t reaped = 0;
+          const int pret = perc_coord->reap_expired(queue_name, &reaped);
+          if (pret < 0) {
+            ldpp_dout(this, 5) << "WARNING: failed to reap expired percolator reservations for queue: "
+                               << queue_name << ". error: " << pret << dendl;
+          } else if (reaped > 0) {
+            ldpp_dout(this, 10) << "INFO: reaped " << reaped
+                                << " expired percolator reservations from queue: "
+                                << queue_name << dendl;
+          }
+        }
       }
     }
     ldpp_dout(this, 5) << "INFO: manager stopped. done cleanup for queue: " << queue_name << dendl;
@@ -547,11 +633,13 @@ private:
       if (remove_entries) {
         std::vector<cls_queue_entry> entries_to_migrate;
         uint64_t index = 0;
+        uint64_t dequeued_bytes = 0;
 
         for (const auto& entry: entries) {
           if (end_marker == entry.marker) {
             break;
           }
+          dequeued_bytes += entry.data.length();
           if (needs_migration_vector[index]) {
             ldpp_dout(this, 20) << "INFO: migrating entry " << entry.marker << " from: " << queue_name  << dendl;
             entries_to_migrate.push_back(entry);
@@ -588,6 +676,20 @@ private:
           return;
         } else {
           ldpp_dout(this, 20) << "INFO: removed entries up to: " << end_marker <<  " from queue: " << queue_name << dendl;
+          if (dequeued_bytes > 0 && is_percolator_notify_enabled(cct)) {
+            std::shared_ptr<rgw::percolator::NotifyCoordinator> perc_coord;
+            const int pr = rados_store->getRados()->get_percolator_notify(this, perc_coord);
+            if (pr < 0) {
+              ldpp_dout(this, 5) << "WARNING: failed to get percolator notify coordinator on dequeue for queue: "
+                                 << queue_name << ". error: " << pr << dendl;
+            } else if (perc_coord) {
+              const int pret = perc_coord->dequeue(queue_name, dequeued_bytes);
+              if (pret < 0) {
+                ldpp_dout(this, 5) << "WARNING: failed to update percolator dequeue accounting for queue: "
+                                   << queue_name << ". error: " << pret << dendl;
+              }
+            }
+          }
         }
 
         // reserving and committing the migrating entries
@@ -596,6 +698,7 @@ private:
           std::string tenant_name;
           // TODO: extract tenant name from queue_name once it is fixed
           uint64_t size_to_migrate = 0;
+          uint64_t migrated_encoded_bytes = 0;
           RGWPubSub ps(rados_store, tenant_name, site);
 
           rgw_pubsub_topic topic;
@@ -625,6 +728,7 @@ private:
 
             bufferlist bl;
             encode(event_entry, bl);
+            migrated_encoded_bytes += bl.length();
             migration_vector.push_back(bl);
           }
 
@@ -650,6 +754,16 @@ private:
           reservation_id = cls_2pc_reservation::NO_ID;
           if (ret < 0) {
             ldpp_dout(this, 1) << "ERROR: failed to commit reservation to queue: " << queue_name << ". error: " << ret << dendl;
+          } else if (migrated_encoded_bytes > 0 && is_percolator_notify_enabled(cct)) {
+            std::shared_ptr<rgw::percolator::NotifyCoordinator> perc_coord;
+            const int pr = rados_store->getRados()->get_percolator_notify(this, perc_coord);
+            if (pr == 0 && perc_coord) {
+              const uint64_t ttl_sec = get_notify_reservation_ttl_sec(cct);
+              const uint64_t max_q_size = get_notify_max_queue_size(cct);
+              (void)perc_coord->commit(
+                  queue_name, /*res_id=*/0, migrated_encoded_bytes,
+                  max_q_size, ttl_sec, queue_name);
+            }
           }
         }
       }
@@ -834,6 +948,10 @@ public:
     ldpp_dout(this, 10) << "INfO: started notification manager" << dendl;
   }
 
+  RGWRados* get_rados() const {
+    return rados_store ? rados_store->getRados() : nullptr;
+  }
+
   Manager(CephContext* _cct, rgw::sal::RadosStore* store, const SiteConfig& site) :
     cct(_cct),
     lock_cookie(gen_rand_alphanumeric(cct, COOKIE_LEN)),
@@ -845,8 +963,6 @@ public:
 };
 
 std::unique_ptr<Manager> s_manager;
-
-constexpr size_t MAX_QUEUE_SIZE = 128*1000*1000; // 128MB
 
 bool init(const DoutPrefixProvider* dpp, rgw::sal::RadosStore* store,
           const SiteConfig& site) {
@@ -905,11 +1021,38 @@ int add_persistent_topic(const DoutPrefixProvider* dpp, librados::IoCtx& rados_i
   return 0;
 }
 
-int remove_persistent_topic(const DoutPrefixProvider* dpp, librados::IoCtx& rados_ioctx, const std::string& topic_queue, optional_yield y) {
+int remove_persistent_topic(const DoutPrefixProvider* dpp, librados::IoCtx& rados_ioctx, const std::string& topic_queue, optional_yield y, RGWRados* rados_store) {
+  auto cleanup_percolator_queue = [&]() {
+    CephContext* const cct = dpp ? dpp->get_cct() : nullptr;
+    if (!is_percolator_notify_enabled(cct)) {
+      return;
+    }
+    RGWRados* rados = rados_store ? rados_store
+                                  : (s_manager ? s_manager->get_rados() : nullptr);
+    if (!rados) {
+      return;
+    }
+    std::shared_ptr<rgw::percolator::NotifyCoordinator> perc_coord;
+    const int pr = rados->get_percolator_notify(dpp, perc_coord);
+    if (pr < 0) {
+      ldpp_dout(dpp, 5) << "WARNING: failed to get percolator notify coordinator while cleaning queue: "
+                        << topic_queue << ". error: " << pr << dendl;
+      return;
+    }
+    if (perc_coord) {
+      const int pret = perc_coord->delete_queue(topic_queue);
+      if (pret < 0) {
+        ldpp_dout(dpp, 5) << "WARNING: failed to clean percolator notify state for queue: "
+                          << topic_queue << ". error: " << pret << dendl;
+      }
+    }
+  };
+
   librados::ObjectWriteOperation op;
   op.remove();
   auto ret = rgw_rados_operate(dpp, rados_ioctx, topic_queue, std::move(op), y);
   if (ret == -ENOENT) {
+    cleanup_percolator_queue();
     // queue already removed - nothing to do
     ldpp_dout(dpp, 20) << "INFO: queue for topic: " << topic_queue << " already removed. nothing to do" << dendl;
     return 0;
@@ -919,6 +1062,8 @@ int remove_persistent_topic(const DoutPrefixProvider* dpp, librados::IoCtx& rado
     ldpp_dout(dpp, 1) << "ERROR: failed to remove queue for topic: " << topic_queue << ". error: " << ret << dendl;
     return ret;
   }
+
+  cleanup_percolator_queue();
 
   std::set<std::string> topic_to_remove{{topic_queue}};
   op = librados::ObjectWriteOperation();
@@ -1115,6 +1260,7 @@ int publish_reserve(const DoutPrefixProvider* dpp,
                     const EventTypeList& event_types,
                     reservation_t& res,
                     const RGWObjTags* req_tags) {
+  res.reserve_time = ceph::coarse_mono_clock::now();
   rgw_pubsub_bucket_topics bucket_topics;
   if (all_zonegroups_support(site, zone_features::notification_v2) &&
       res.store->stat_topics_v1(res.user_tenant, res.yield, res.dpp) == -ENOENT) {
@@ -1131,6 +1277,20 @@ int publish_reserve(const DoutPrefixProvider* dpp,
       return rc;
     }
   }
+
+  CephContext* const cct = dpp ? dpp->get_cct()
+                               : (res.dpp ? res.dpp->get_cct()
+                                          : (res.store ? res.store->ctx() : nullptr));
+  const bool perc_enabled = is_percolator_notify_enabled(cct);
+  std::shared_ptr<rgw::percolator::NotifyCoordinator> perc_coord;
+  const uint64_t perc_ttl_sec = perc_enabled
+      ? get_notify_reservation_ttl_sec(cct)
+      : static_cast<uint64_t>(stale_reservations_period.count());
+  const uint64_t perc_max_queue_size = perc_enabled
+      ? get_notify_max_queue_size(cct)
+      : MAX_QUEUE_SIZE;
+  const auto effective_stale_period = std::chrono::seconds(perc_ttl_sec);
+
   for (auto& bucket_topic : bucket_topics.topics) {
     rgw_pubsub_topic_filter& topic_filter = bucket_topic.second;
     rgw_pubsub_topic& topic_cfg = topic_filter.topic;
@@ -1171,42 +1331,64 @@ int publish_reserve(const DoutPrefixProvider* dpp,
       }
 
       cls_2pc_reservation::id_t res_id = cls_2pc_reservation::NO_ID;
+      uint64_t perc_res_id = 0;
       uint64_t target_shard = 0; 
       if (topic_cfg.dest.persistent) {
         // TODO: take default reservation size from conf
         constexpr auto DEFAULT_RESERVATION = 4 * 1024U;  // 4K
         res.size = DEFAULT_RESERVATION;
-        librados::ObjectWriteOperation op;
-        bufferlist obl;
-        int rval;
         const std::string bucket_name = res.bucket->get_name(); 
         const std::string object_key = res.object_name ? *res.object_name : res.object->get_name();
         const uint64_t num_shards = topic_cfg.dest.num_shards; 
         target_shard = get_target_shard(
             dpp, bucket_name, object_key, num_shards); 
         const auto shard_name = get_shard_name(topic_cfg.dest.persistent_queue, target_shard);
-        ldpp_dout(res.dpp, 1) << "INFO: target_shard: " << shard_name << dendl;       
-        cls_2pc_queue_reserve(op, res.size, 1, &obl, &rval);
-        auto ret = rgw_rados_operate(
+        ldpp_dout(res.dpp, 1) << "INFO: target_shard: " << shard_name << dendl;
+
+        if (perc_enabled) {
+          if (!perc_coord) {
+            if (!res.store || !res.store->getRados()) {
+              ldpp_dout(res.dpp, 0)
+                  << "ERROR: rgw_percolator_notify enabled but RADOS store unavailable"
+                  << dendl;
+              return -ERR_SERVICE_UNAVAILABLE;
+            }
+            const int pr = res.store->getRados()->get_percolator_notify(res.dpp, perc_coord);
+            if (pr < 0 || !perc_coord) {
+              ldpp_dout(res.dpp, 0)
+                  << "ERROR: failed to initialize Percolator notify coordinator on reserve: "
+                  << pr << dendl;
+              return (pr < 0) ? pr : -ERR_SERVICE_UNAVAILABLE;
+            }
+          }
+          const int pret = perc_coord->reserve(
+              shard_name, res.size, perc_max_queue_size, perc_ttl_sec,
+              topic_cfg.dest.arn_topic, perc_res_id);
+          if (pret < 0) {
+            ldpp_dout(res.dpp, 1)
+                << "ERROR: failed to reserve notification in percolator on queue: "
+                << shard_name << ". error: " << pret << dendl;
+            return (pret == -ENOSPC) ? -ERR_RATE_LIMITED : pret;
+          }
+        }
+
+        auto qret = reserve_2pc_queue(
             res.dpp, res.store->getRados()->get_notif_pool_ctx(), shard_name,
-            std::move(op), res.yield, librados::OPERATION_RETURNVEC);
-        if (ret < 0) {
+            res.size, 1, res.yield, perc_enabled, effective_stale_period, res_id);
+        if (qret < 0) {
+          if (perc_coord && perc_res_id != 0) {
+            (void)perc_coord->abort(shard_name, perc_res_id);
+          }
           ldpp_dout(res.dpp, 1)
               << "ERROR: failed to reserve notification on queue: "
-              << shard_name << ". error: " << ret << dendl;
+              << shard_name << ". error: " << qret << dendl;
           // if no space is left in queue we ask client to slow down
-          return (ret == -ENOSPC) ? -ERR_RATE_LIMITED : ret;
-        }
-        ret = cls_2pc_queue_reserve_result(obl, res_id);
-        if (ret < 0) {
-          ldpp_dout(res.dpp, 1)
-              << "ERROR: failed to parse reservation id. error: " << ret
-              << dendl;
-          return ret;
+          return (qret == -ENOSPC) ? -ERR_RATE_LIMITED : qret;
         }
       }
 
-      res.topics.emplace_back(topic_filter.s3_id, topic_cfg, res_id, event_type, target_shard);
+      res.topics.emplace_back(topic_filter.s3_id, topic_cfg, res_id, event_type,
+                              target_shard, perc_res_id);
     }
   }
   return 0;
@@ -1220,9 +1402,23 @@ int publish_commit(rgw::sal::Object* obj,
 		   reservation_t& res,
 		   const DoutPrefixProvider* dpp)
 {
+  CephContext* const cct = dpp ? dpp->get_cct()
+                               : (res.dpp ? res.dpp->get_cct()
+                                          : (res.store ? res.store->ctx() : nullptr));
+  const bool perc_enabled = is_percolator_notify_enabled(cct);
+  std::shared_ptr<rgw::percolator::NotifyCoordinator> perc_coord;
+  const uint64_t perc_ttl_sec = perc_enabled
+      ? get_notify_reservation_ttl_sec(cct)
+      : static_cast<uint64_t>(stale_reservations_period.count());
+  const uint64_t perc_max_queue_size = perc_enabled
+      ? get_notify_max_queue_size(cct)
+      : MAX_QUEUE_SIZE;
+  const auto effective_stale_period = std::chrono::seconds(perc_ttl_sec);
+
   for (auto& topic : res.topics) {
     if (topic.cfg.dest.persistent &&
-	topic.res_id == cls_2pc_reservation::NO_ID) {
+        topic.res_id == cls_2pc_reservation::NO_ID &&
+        topic.perc_res_id == 0) {
       // nothing to commit or already committed/aborted
       continue;
     }
@@ -1244,7 +1440,86 @@ int publish_commit(rgw::sal::Object* obj,
       encode(event_entry, bl);
       uint64_t target_shard = topic.shard_id;
       const auto shard_name = get_shard_name(topic.cfg.dest.persistent_queue, target_shard);  
-      ldpp_dout(res.dpp, 1) << "INFO: target_shard: " << shard_name << dendl;   
+      ldpp_dout(res.dpp, 1) << "INFO: target_shard: " << shard_name << dendl;
+
+      const uint64_t actual_bytes = bl.length();
+      bool perc_committed = false;
+      bool perc_was_reaped = false;
+      if (perc_enabled) {
+        if (!perc_coord) {
+          if (!res.store || !res.store->getRados()) {
+            ldpp_dout(dpp, 0)
+                << "ERROR: rgw_percolator_notify enabled but RADOS store unavailable"
+                << dendl;
+            return -ERR_SERVICE_UNAVAILABLE;
+          }
+          const int pr = res.store->getRados()->get_percolator_notify(dpp, perc_coord);
+          if (pr < 0 || !perc_coord) {
+            ldpp_dout(dpp, 0)
+                << "ERROR: failed to initialize Percolator notify coordinator on commit: "
+                << pr << dendl;
+            return (pr < 0) ? pr : -ERR_SERVICE_UNAVAILABLE;
+          }
+        }
+        const int pret = perc_coord->commit(
+            shard_name, topic.perc_res_id, actual_bytes,
+            perc_max_queue_size, perc_ttl_sec, topic.cfg.dest.arn_topic,
+            &perc_was_reaped);
+        if (pret < 0) {
+          ldpp_dout(dpp, 1)
+              << "ERROR: failed to commit notification in percolator on queue: "
+              << shard_name << ". error: " << pret << dendl;
+          return (pret == -ENOSPC) ? -ERR_RATE_LIMITED : pret;
+        }
+        topic.perc_res_id = 0;
+        perc_committed = true;
+      }
+
+      auto compensate_perc = [&]() {
+        if (perc_committed && perc_coord) {
+          (void)perc_coord->dequeue(shard_name, actual_bytes);
+          perc_committed = false;
+        }
+      };
+
+      // Re-reserve safeguard (#74862) for aged or already-reaped reservations
+      // when Percolator notification coordination is enabled.
+      if (perc_committed && bl.length() <= res.size) {
+        const auto age = ceph::coarse_mono_clock::is_zero(res.reserve_time)
+            ? ceph::coarse_mono_clock::duration::zero()
+            : (ceph::coarse_mono_clock::now() - res.reserve_time);
+        const auto half_stale_period =
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                effective_stale_period) / 2;
+        if (age > half_stale_period || perc_was_reaped) {
+          int ret = -ENOENT;
+          if (topic.res_id != cls_2pc_reservation::NO_ID) {
+            librados::ObjectWriteOperation op;
+            cls_2pc_queue_commit(op, {bl}, topic.res_id);
+            ret = rgw_rados_operate(
+                dpp, res.store->getRados()->get_notif_pool_ctx(),
+                shard_name, std::move(op), res.yield);
+            if (ret == 0) {
+              topic.res_id = cls_2pc_reservation::NO_ID;
+              continue;
+            }
+          }
+          if (ret == -ENOENT) {
+            ret = reserve_2pc_queue(
+                dpp, res.store->getRados()->get_notif_pool_ctx(), shard_name,
+                bl.length(), 1, res.yield, perc_committed,
+                effective_stale_period, topic.res_id);
+            if (ret < 0) {
+              ldpp_dout(dpp, 1) << "ERROR: failed to reserve again on queue: "
+                                << shard_name << ". error: " << ret << dendl;
+              topic.res_id = cls_2pc_reservation::NO_ID;
+              compensate_perc();
+              continue;
+            }
+          }
+        }
+      }
+
       if (bl.length() > res.size) {
         // try to make a larger reservation, fail only if this is not possible
         ldpp_dout(dpp, 5) << "WARNING: committed size: " << bl.length()
@@ -1253,38 +1528,45 @@ int publish_commit(rgw::sal::Object* obj,
           " . trying to make a larger reservation on queue:" << shard_name
 			  << dendl;
         // first cancel the existing reservation
-        librados::ObjectWriteOperation op;
-        cls_2pc_queue_abort(op, topic.res_id);
-        auto ret = rgw_rados_operate(
-	  dpp, res.store->getRados()->get_notif_pool_ctx(),
-	  shard_name, std::move(op),
-	  res.yield);
-        if (ret < 0) {
-          ldpp_dout(dpp, 1) << "ERROR: failed to abort reservation: "
-			    << topic.res_id << 
-            " when trying to make a larger reservation on queue: " << shard_name
-			    << ". error: " << ret << dendl;
-          return ret;
+        if (topic.res_id != cls_2pc_reservation::NO_ID) {
+          librados::ObjectWriteOperation op;
+          cls_2pc_queue_abort(op, topic.res_id);
+          auto ret = rgw_rados_operate(
+            dpp, res.store->getRados()->get_notif_pool_ctx(),
+            shard_name, std::move(op),
+            res.yield);
+          if (ret < 0) {
+            ldpp_dout(dpp, 1) << "ERROR: failed to abort reservation: "
+                              << topic.res_id <<
+              " when trying to make a larger reservation on queue: " << shard_name
+                              << ". error: " << ret << dendl;
+            compensate_perc();
+            return ret;
+          }
+          topic.res_id = cls_2pc_reservation::NO_ID;
         }
         // now try to make a bigger one
-	buffer::list obl;
-        int rval;
-        op = librados::ObjectWriteOperation();
-        cls_2pc_queue_reserve(op, bl.length(), 1, &obl, &rval);
-        ret = rgw_rados_operate(
-	  dpp, res.store->getRados()->get_notif_pool_ctx(),
-          shard_name, std::move(op), res.yield, librados::OPERATION_RETURNVEC);
+        auto ret = reserve_2pc_queue(
+            dpp, res.store->getRados()->get_notif_pool_ctx(), shard_name,
+            bl.length(), 1, res.yield, perc_committed,
+            effective_stale_period, topic.res_id);
         if (ret < 0) {
           ldpp_dout(dpp, 1) << "ERROR: failed to reserve extra space on queue: "
 			    << shard_name
 			    << ". error: " << ret << dendl;
+          compensate_perc();
           return (ret == -ENOSPC) ? -ERR_RATE_LIMITED : ret;
         }
-        ret = cls_2pc_queue_reserve_result(obl, topic.res_id);
+      } else if (topic.res_id == cls_2pc_reservation::NO_ID) {
+        auto ret = reserve_2pc_queue(
+            dpp, res.store->getRados()->get_notif_pool_ctx(), shard_name,
+            bl.length(), 1, res.yield, perc_committed,
+            effective_stale_period, topic.res_id);
         if (ret < 0) {
-          ldpp_dout(dpp, 1) << "ERROR: failed to parse reservation id for "
-	    "extra space. error: " << ret << dendl;
-          return ret;
+          ldpp_dout(dpp, 1) << "ERROR: failed to re-reserve space on queue: "
+                            << shard_name << ". error: " << ret << dendl;
+          compensate_perc();
+          return (ret == -ENOSPC) ? -ERR_RATE_LIMITED : ret;
         }
       }
       std::vector<buffer::list> bl_data_vec{std::move(bl)};
@@ -1297,6 +1579,7 @@ int publish_commit(rgw::sal::Object* obj,
       if (const int ret = io_ctx.aio_operate(shard_name, completion.get(), &op); ret < 0) {
         ldpp_dout(dpp, 1) << "ERROR: failed to commit reservation to queue: "
                           << shard_name << ". error: " << ret << dendl;
+        compensate_perc();
         return ret;
       }
       // args will be released inside the callback
@@ -1333,27 +1616,55 @@ int publish_commit(rgw::sal::Object* obj,
 }
 
 int publish_abort(reservation_t& res) {
+  CephContext* const cct = res.dpp ? res.dpp->get_cct()
+                                   : (res.store ? res.store->ctx() : nullptr);
+  const bool perc_enabled = is_percolator_notify_enabled(cct);
+  std::shared_ptr<rgw::percolator::NotifyCoordinator> perc_coord;
+
   for (auto& topic : res.topics) {
     if (!topic.cfg.dest.persistent ||
-	topic.res_id == cls_2pc_reservation::NO_ID) {
+        (topic.res_id == cls_2pc_reservation::NO_ID && topic.perc_res_id == 0)) {
       // nothing to abort or already committed/aborted
       continue;
     }
     uint64_t target_shard = topic.shard_id;   
     const auto shard_name = get_shard_name(topic.cfg.dest.persistent_queue, target_shard);   
     ldpp_dout(res.dpp, 1) << "INFO: target_shard: " << shard_name << dendl;
-    librados::ObjectWriteOperation op;
-    cls_2pc_queue_abort(op, topic.res_id);
-    const auto ret = rgw_rados_operate(
-      res.dpp, res.store->getRados()->get_notif_pool_ctx(),
-      shard_name, std::move(op), res.yield);
-    if (ret < 0) {
-      ldpp_dout(res.dpp, 1) << "ERROR: failed to abort reservation: "
-			    << topic.res_id <<
-        " from queue: " << shard_name << ". error: " << ret << dendl;
-      return ret;
+
+    if (perc_enabled && topic.perc_res_id != 0) {
+      if (!perc_coord && res.store && res.store->getRados()) {
+        const int pr = res.store->getRados()->get_percolator_notify(res.dpp, perc_coord);
+        if (pr < 0) {
+          ldpp_dout(res.dpp, 1) << "ERROR: failed to get percolator notify coordinator on abort for queue: "
+                                << shard_name << ". error: " << pr << dendl;
+        }
+      }
+      if (perc_coord) {
+        const int pret = perc_coord->abort(shard_name, topic.perc_res_id);
+        if (pret < 0) {
+          ldpp_dout(res.dpp, 1) << "ERROR: failed to abort percolator reservation: "
+                                << topic.perc_res_id << " from queue: " << shard_name
+                                << ". error: " << pret << dendl;
+        } else {
+          topic.perc_res_id = 0;
+        }
+      }
     }
-    topic.res_id = cls_2pc_reservation::NO_ID;
+
+    if (topic.res_id != cls_2pc_reservation::NO_ID) {
+      librados::ObjectWriteOperation op;
+      cls_2pc_queue_abort(op, topic.res_id);
+      const auto ret = rgw_rados_operate(
+        res.dpp, res.store->getRados()->get_notif_pool_ctx(),
+        shard_name, std::move(op), res.yield);
+      if (ret < 0) {
+        ldpp_dout(res.dpp, 1) << "ERROR: failed to abort reservation: "
+                              << topic.res_id <<
+          " from queue: " << shard_name << ". error: " << ret << dendl;
+        return ret;
+      }
+      topic.res_id = cls_2pc_reservation::NO_ID;
+    }
   }
   return 0;
 }
