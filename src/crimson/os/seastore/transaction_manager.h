@@ -342,9 +342,10 @@ public:
     }
     auto ret = co_await this->read_pin<T>(
       t, std::move(pin), std::move(maybe_init));
-    if (!ret.is_indirect()) {
-      cache->laddr_index_insert(offset, ret.extent);
-    }
+    // Index the extent by its own (direct) laddr. A read through an
+    // indirect mapping (a clone's omap tree) can mark the direct extent as
+    // an omap root, so it must be linked too.
+    cache->laddr_index_insert(ret.extent->get_laddr(), ret.extent);
     co_return ret;
   }
 
@@ -376,9 +377,10 @@ public:
     }
     auto ret = co_await this->read_pin<T>(
       t, std::move(pin), std::move(maybe_init));
-    if (!ret.is_indirect()) {
-      cache->laddr_index_insert(offset, ret.extent);
-    }
+    // Index the extent by its own (direct) laddr. A read through an
+    // indirect mapping (a clone's omap tree) can mark the direct extent as
+    // an omap root, so it must be linked too.
+    cache->laddr_index_insert(ret.extent->get_laddr(), ret.extent);
     co_return ret;
   }
 

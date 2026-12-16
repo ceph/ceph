@@ -2292,8 +2292,8 @@ void Cache::complete_commit(
       i->invalidate_hints();
       add_extent(i);
       touch_extent_fully(*i, &t_src, t.get_cache_hint());
-      // index newly created onode/coll/log nodes so the first read by
-      // laddr can skip the LBA walk
+      // index newly created onode/coll/log nodes and omap roots so the
+      // first read by laddr can skip the LBA walk
       if (LogicalCachedExtent::can_be_laddr_indexed(i->get_type())) {
         laddr_index_insert(
           i->cast<LogicalCachedExtent>()->get_laddr(), i);

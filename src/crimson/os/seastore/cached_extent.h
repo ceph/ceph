@@ -1512,6 +1512,8 @@ public:
     case extent_types_t::COLL_BLOCK:
     case extent_types_t::ONODE_BLOCK_STAGED:
     case extent_types_t::LOG_NODE:
+    case extent_types_t::OMAP_INNER:
+    case extent_types_t::OMAP_LEAF:
       return true;
     default:
       return false;
