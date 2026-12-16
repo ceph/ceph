@@ -63,11 +63,10 @@ endforeach()
 # Generate bpf_ceph_exported.h from source headers
 add_custom_command(
   OUTPUT ${EBPF_BINARY_DIR}/bpf_ceph_exported.h
-  COMMAND ${EBPF_SOURCE_DIR}/gen_bpf_types.sh ${EBPF_BINARY_DIR}/bpf_ceph_exported.h
+  COMMAND bash ${EBPF_SOURCE_DIR}/gen_bpf_types.sh ${EBPF_BINARY_DIR}/bpf_ceph_exported.h
   DEPENDS
     ${CMAKE_SOURCE_DIR}/src/include/rados.h
     ${EBPF_SOURCE_DIR}/gen_bpf_types.sh
-    ${EBPF_SOURCE_DIR}/bpf_ceph_types.h
   COMMENT "Generating bpf_ceph_exported.h from Ceph headers"
   VERBATIM
 )
