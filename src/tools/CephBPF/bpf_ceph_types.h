@@ -105,4 +105,4 @@ struct VarField_Kernel {
 #include "bpf_ceph_exported.h"
 #endif
 
-#endif /* BPF_CEPH_TYPE_H */
+#endif /* BPF_CEPH_TYPES_H */
