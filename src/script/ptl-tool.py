@@ -2218,6 +2218,10 @@ def ensure_clean_checkout(G):
 
 def build_branch(args):
     base = args.base
+    # Default so it's always bound even when the PRE-FLIGHT auto-detect
+    # block below is skipped (e.g. --integration with an empty PR list) --
+    # the --integration branch_release logic compares against it.
+    detected_base = base
     label = args.label
     merge_branch_name = args.merge_branch_name
 
@@ -2316,7 +2320,16 @@ def build_branch(args):
             log.error("--integration requires a valid base branch (auto-detected or provided via --base)")
             sys.exit(1)
         log.info(f"Integration workflow enabled. Applying defaults for base '{base}'...")
-        args.branch_release = args.branch_release or base
+        if args.branch_release is None:
+            # Keep the literal tag for naming clarity (so shaman/tracker reflect
+            # the exact pinned ref), but also embed the detected base branch so
+            # ceph-build's Jenkins trigger -- which infers the DISTROS build
+            # matrix by regex-matching the branch name against known release
+            # names (tentacle, squid, ...) -- still recognizes the family.
+            # Without this, a tag-only suffix like "-v20.2.5" falls through to
+            # ceph-trigger-build's `default:` case and picks up distros (e.g.
+            # resolute/26.04) that aren't valid for this release yet.
+            args.branch_release = base if base == detected_base else f"{base}-{detected_base}"
         args.qa_release = args.qa_release or base
         args.credits = False
         args.always_fetch = True
