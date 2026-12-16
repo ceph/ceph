@@ -415,6 +415,62 @@ def main():
     assert json_out['usage']['rgw.main']['size_kb_actual'] == 0
     assert json_out['usage']['rgw.main']['size_kb_utilized'] == 0
 
+    # TESTCASE 'reshard block','reshard','block','block and unblock resharding of a bucket','succeeds'
+    log.debug('TEST: reshard block\n')
+    def is_blocked(bucket_name):
+        out = exec_cmd(f'radosgw-admin reshard block status --bucket {bucket_name}')
+        return json.loads(out)['blocked']
+
+    assert not is_blocked(BUCKET_NAME)
+    exec_cmd(f'radosgw-admin reshard block --bucket {BUCKET_NAME}')
+    assert is_blocked(BUCKET_NAME)
+    # blocking again is a no-op
+    exec_cmd(f'radosgw-admin reshard block --bucket {BUCKET_NAME}')
+
+    # manual reshard is refused
+    num_shards = get_bucket_stats(BUCKET_NAME).num_shards
+    _, ret = exec_cmd(f'radosgw-admin bucket reshard --bucket {BUCKET_NAME} --num-shards {num_shards + 1}',
+                      check_retcode=False)
+    assert ret == errno.EBUSY
+    assert get_bucket_stats(BUCKET_NAME).num_shards == num_shards
+
+    # queued reshard is skipped and stays queued
+    exec_cmd(f'radosgw-admin reshard add --bucket {BUCKET_NAME} --num-shards {num_shards + 1}')
+    exec_cmd('radosgw-admin reshard process')
+    assert get_bucket_stats(BUCKET_NAME).num_shards == num_shards
+    queued = json.loads(exec_cmd('radosgw-admin reshard list'))
+    assert any(e['bucket_name'] == BUCKET_NAME for e in queued)
+
+    exec_cmd(f'radosgw-admin reshard unblock --bucket {BUCKET_NAME}')
+    assert not is_blocked(BUCKET_NAME)
+    # unblocking again is a no-op
+    exec_cmd(f'radosgw-admin reshard unblock --bucket {BUCKET_NAME}')
+
+    # the queued reshard runs once unblocked
+    exec_cmd('radosgw-admin reshard process')
+    assert get_bucket_stats(BUCKET_NAME).num_shards == num_shards + 1
+
+    # TESTCASE 'reshard block','reshard','block','block a bucket left in InLogrecord','fails'
+    log.debug('TEST: reshard block refused during live reshard\n')
+    num_shards = get_bucket_stats(BUCKET_NAME).num_shards
+    _, ret = run_bucket_reshard_cmd(BUCKET_NAME, num_shards + 1, check_retcode=False,
+                                    abort_at='change_reshard_state')
+    assert ret != 0
+    assert get_bucket_reshard_status(BUCKET_NAME) == 'InLogrecord'
+    _, ret = exec_cmd(f'radosgw-admin reshard block --bucket {BUCKET_NAME}', check_retcode=False)
+    assert ret == errno.EBUSY
+    assert not is_blocked(BUCKET_NAME)
+
+    # cancel once the aborted reshard's lock expires, then blocking works
+    deadline = time.time() + 90
+    while get_bucket_reshard_status(BUCKET_NAME) != 'None':
+        assert time.time() < deadline
+        exec_cmd(f'radosgw-admin reshard cancel --bucket {BUCKET_NAME}', check_retcode=False)
+        time.sleep(2)
+    exec_cmd(f'radosgw-admin reshard block --bucket {BUCKET_NAME}')
+    assert is_blocked(BUCKET_NAME)
+    exec_cmd(f'radosgw-admin reshard unblock --bucket {BUCKET_NAME}')
+
     # Clean up
     log.debug("Deleting bucket {}".format(BUCKET_NAME))
     bucket.objects.all().delete()
