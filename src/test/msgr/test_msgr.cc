@@ -24,6 +24,8 @@
 #include <stdlib.h>
 #include <time.h>
 #include <unistd.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
 
 #include <boost/random/binomial_distribution.hpp>
 #include <boost/random/mersenne_twister.hpp>
@@ -2886,16 +2888,27 @@ class HoldingDispatcher : public Dispatcher {
 };
 
 // A refused connection with a message to send backs off, which moves the
-// messenger's global_seq on.
+// messenger's global_seq on. The port is bound but not listening, so
+// connections to it are refused.
 static void use_global_seq(Messenger *msgr, HoldingDispatcher &dispatcher) {
+  int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  ASSERT_GE(fd, 0);
+  struct sockaddr_in sa = {};
+  sa.sin_family = AF_INET;
+  sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  socklen_t len = sizeof(sa);
+  ASSERT_EQ(0, ::bind(fd, (struct sockaddr *)&sa, sizeof(sa)));
+  ASSERT_EQ(0, ::getsockname(fd, (struct sockaddr *)&sa, &len));
   entity_addr_t nowhere;
-  nowhere.parse("v2:127.0.0.1:16812");
+  nowhere.parse("v2:127.0.0.1");
+  nowhere.set_port(ntohs(sa.sin_port));
   ConnectionRef con = msgr->connect_to(CEPH_ENTITY_TYPE_OSD,
                                        entity_addrvec_t(nowhere));
   con->send_message(new MPing());
   CHECK_AND_WAIT_TRUE(dispatcher.was_refused());
-  ASSERT_TRUE(dispatcher.was_refused());
   con->mark_down();
+  ::close(fd);
+  ASSERT_TRUE(dispatcher.was_refused());
 }
 
 // A client_ident from the address of a peer we hold a lossless session with,
@@ -2925,7 +2938,7 @@ TEST_P(MessengerTest, StaleClientIdentKeepsBusySession) {
 
   HoldingDispatcher srv_dispatcher, cli_dispatcher, cli2_dispatcher;
   entity_addr_t bind_addr;
-  bind_addr.parse("v2:127.0.0.1:16810");
+  bind_addr.parse("v2:127.0.0.1");
   server_msgr->bind(bind_addr);
   server_msgr->add_dispatcher_head(&srv_dispatcher);
   server_msgr->start();
@@ -2988,8 +3001,9 @@ TEST_P(MessengerTest, RestartedPeerSkipsReconnectBackoff) {
 
   HoldingDispatcher srv_dispatcher, cli_dispatcher;
   entity_addr_t srv_addr, cli_addr;
-  srv_addr.parse("v2:127.0.0.1:16810");
-  cli_addr.parse("v2:127.0.0.1:16811");
+  srv_addr.parse("v2:127.0.0.1");
+  // the restarted client must come back at the same address
+  cli_addr.parse("v2:127.0.0.1:16831"); // git grep '\<16831\>' : there must be only one
   server_msgr->bind(srv_addr);
   server_msgr->add_dispatcher_head(&srv_dispatcher);
   server_msgr->start();
