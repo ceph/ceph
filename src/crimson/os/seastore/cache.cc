@@ -2294,7 +2294,7 @@ void Cache::complete_commit(
       touch_extent_fully(*i, &t_src, t.get_cache_hint());
       // index newly created onode/coll/log nodes so the first read by
       // laddr can skip the LBA walk
-      if (is_laddr_indexed(i->get_type())) {
+      if (LogicalCachedExtent::can_be_laddr_indexed(i->get_type())) {
         laddr_index_insert(
           i->cast<LogicalCachedExtent>()->get_laddr(), i);
       }
