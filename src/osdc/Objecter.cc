@@ -4678,6 +4678,19 @@ void Objecter::_send_op(Op *op)
   }
 
   ceph_assert(op->tid > 0);
+  // a peer drops the session on a data crc mismatch: resending the same
+  // cached crc would loop
+  if (op->attempts > 0 &&
+      std::any_of(op->ops.begin(), op->ops.end(), [](const OSDOp& o) {
+	return !o.indata.verify_cached_crc();
+      })) {
+    lderr(cct) << __func__ << " tid " << op->tid
+	       << " data does not match its cached crc, failing it" << dendl;
+    asio::defer(service.get_executor(), [this, tid = op->tid] {
+      op_cancel(tid, -EILSEQ);
+    });
+    return;
+  }
   MOSDOp *m = _prepare_osd_op(op);
 
   if (op->target.actual_pgid != m->get_spg()) {
