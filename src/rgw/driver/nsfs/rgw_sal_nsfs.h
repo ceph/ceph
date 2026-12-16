@@ -1750,9 +1750,9 @@ public:
   virtual const std::string& get_compression_type(const rgw_placement_rule& rule) override;
   virtual bool valid_placement(const rgw_placement_rule& rule) override { return true; }
 
-  virtual int load_vector_bucket(const DoutPrefixProvider* dpp, const rgw_bucket& b,
+  int load_vector_bucket(const DoutPrefixProvider* dpp, const rgw_bucket& b,
                             std::unique_ptr<VectorBucket>* bucket, optional_yield y) override { return -ENOTSUP; }
-  virtual int list_vector_buckets(const DoutPrefixProvider* dpp,
+  int list_vector_buckets(const DoutPrefixProvider* dpp,
 			     const rgw_owner& owner, const std::string& tenant,
 			     const std::string& marker, const std::string& end_marker,
 			     uint64_t max, BucketList& buckets,
@@ -2681,6 +2681,10 @@ public:
   /* TODO dang Escape the bucket name for file use */
   std::string get_fname();
   std::optional<std::string> get_ns() { return ns; }
+  /* Key under which this bucket is tracked in the BucketCache. nsfs does not use
+   * bucket namespaces, so the plain name is unique; keep get_name() to preserve
+   * the existing cache key (get_fname() may remap names via the path strategy). */
+  std::string get_cache_key() { return get_name(); }
   int rename(const DoutPrefixProvider* dpp, optional_yield y, Object* target_obj);
 
   /* enumerate all entries by callback, in any order;  `rec` as

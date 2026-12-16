@@ -28,11 +28,18 @@ as the vector bucket. The tests select this setting with ``s3vector_data_s3_buck
 and create and clean up the S3 backing bucket when enabled. This option does
 not apply to the ``local`` backend.
 
+To run the tests with the posix backend, while we create the build directory we'd need ``-DWITH_RADOSGW_POSIX=ON``
+to be passed with the ./do_cmake.sh command.
+
 Starting the cluster for each backend:
 
 For ``rgw`` (default)::
 
   ../src/vstart.sh -n -d -o "rgw_s3vector_backend=rgw" -o "rgw_s3vector_data_s3_bucket=false"
+
+For ``rgw`` (posix)::
+
+   MON=0 OSD=0 MGR=0 MDS=0 RGW=1 ../src/vstart.sh -n -d --rgw_store posix -o "rgw_s3vector_backend=rgw" -o "rgw_s3vector_data_s3_bucket=false"
 
 For ``local``::
 

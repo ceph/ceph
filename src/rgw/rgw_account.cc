@@ -382,12 +382,6 @@ int remove(const DoutPrefixProvider* dpp,
     }
   } while (!buckets.next_marker.empty());
 
-  // Wait for background sync threads to finish processing deletions
-  // to avoid version conflicts when loading/deleting users
-  if (op_state.purge_data) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(1000));
-  }
-
   // Delete account users
   // Note: We re-list users on each iteration since deleting buckets may have
   // updated user metadata, and we need fresh user info with current version trackers
