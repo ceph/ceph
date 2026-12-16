@@ -171,7 +171,7 @@ void fill_map_hprobes(const string& mod_path, DwarfParser &dwarfparser, struct b
 }
 
 void signal_handler(int signum) {
-  if (signum == SIGINT) {
+  if (signum == SIGINT || signum == SIGTERM) {
     stop_requested = 1;
   }
 }
@@ -565,7 +565,7 @@ static void print_usage(const char* prog, ostream& os) {
 }
 
 int main(int argc, char **argv) {
-  signal(SIGINT, signal_handler); 
+  setvbuf(stdout, nullptr, _IOLBF, 0);
 
   // Default to unlimited execution time
   int timeout = -1;
@@ -709,6 +709,11 @@ int main(int argc, char **argv) {
   }
   auto free_rb = make_scope_guard([rb] { ring_buffer__free(rb); });
 
+  // Install stop handlers only once polling starts so SIGINT/SIGTERM abort
+  // immediately during slow DWARF startup.
+  signal(SIGINT, signal_handler);
+  signal(SIGTERM, signal_handler);
+
   debug_print("Started polling from ring buffer\n");
 
   // Set up timeout now, after all initialization is complete
@@ -721,16 +726,18 @@ int main(int argc, char **argv) {
   }
 
   while (!timeout_occurred && !stop_requested) {
-      if (ring_buffer__poll(rb, 1000) < 0) {
-        break;
+      int err = ring_buffer__poll(rb, 1000);
+      if (err < 0) {
+        if (err == -EINTR) {
+          continue;
+        }
+        cerr << "Failed to poll ring buffer: " << strerror(-err) << std::endl;
+        return EXIT_FAILURE;
       }
   }
 
   if (timeout_occurred) {
       cout << "Timeout occurred. Exiting." << std::endl;
-      return EXIT_SUCCESS;
   }
-  if (stop_requested) return EXIT_SUCCESS;
-  cerr << "Failed to poll ring buffer: " << strerror(errno) << std::endl;
-  return EXIT_FAILURE;
+  return EXIT_SUCCESS;
 }
