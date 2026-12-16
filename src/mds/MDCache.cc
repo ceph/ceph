@@ -11754,6 +11754,8 @@ void MDCache::decode_replica_inode(CInode *&in, bufferlist::const_iterator& p, C
     in->set_replica_nonce(nonce);
     in->_decode_base(p);
     in->_decode_locks_state_for_replica(p, false);
+    if (in->is_dir() && !in->is_auth())
+      in->force_open_dirfrags_to_leaves();
     dout(10) << __func__ << " had " << *in << dendl;
   }
 

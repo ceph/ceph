@@ -664,6 +664,7 @@ class CInode : public MDSCacheObject, public InodeStoreBase, public Counter<CIno
   bool has_subtree_or_exporting_dirfrag();
 
   void force_dirfrags();
+  void force_open_dirfrags_to_leaves();
   void verify_dirfrags();
 
   void get_stickydirs();
