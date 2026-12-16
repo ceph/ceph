@@ -690,6 +690,29 @@ void Replayer<I>::scan_local_group_snapshots(
 
   m_check_creating_snaps = false;
   if (prune_mirror_group_snap) {
+    const auto& last_local_mirror_ns =
+      std::get<cls::rbd::GroupSnapshotNamespaceMirror>(
+        m_last_local_snap->snapshot_namespace);
+    const auto& prune_mirror_ns =
+      std::get<cls::rbd::GroupSnapshotNamespaceMirror>(
+        prune_mirror_group_snap->snapshot_namespace);
+
+    if (last_local_mirror_ns.state ==
+          cls::rbd::MIRROR_SNAPSHOT_STATE_PRIMARY_DEMOTED &&
+        prune_mirror_ns.state ==
+          cls::rbd::MIRROR_SNAPSHOT_STATE_NON_PRIMARY_DEMOTED &&
+        !prune_mirror_ns.mirror_peer_uuids.empty()) {
+      // The local group's last snapshot is a primary demoted snapshot, and
+      // the non-primary demoted snapshot we want to prune still has peer
+      // uuids set. This means the peer site has not yet synced the
+      // corresponding non-primary demoted snapshot for local group's last
+      // snapshot, so the two sites will not have common history and cannot be
+      // reconciled. This snapshot must not be pruned, as the peer may still
+      // need it to establish common history. Report split-brain.
+      handle_replay_complete(locker, -EEXIST, "split-brain");
+      return;
+    }
+
     prune_mirror_group_snapshot(locker, prune_mirror_group_snap);
     return;
   }
