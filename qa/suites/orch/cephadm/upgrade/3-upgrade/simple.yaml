@@ -22,7 +22,19 @@ tasks:
       - ceph osd pool create foo
       - rbd pool init foo
       - ceph orch apply iscsi foo u p
+      # nvmeof uses the same pool; it is ahead of iscsi in CEPH_UPGRADE_ORDER
+      - ceph orch apply nvmeof --pool foo --group default
       - sleep 120
+      - |
+        set -ex
+        for i in $(seq 60); do
+          ceph orch ps --daemon-type nvmeof -f json \
+            | jq -e 'length > 0 and all(.status_desc == "running")' >/dev/null && break
+          ceph orch ps --daemon-type nvmeof || true
+          sleep 10
+        done
+        ceph orch ps --daemon-type nvmeof -f json \
+          | jq -e 'length > 0 and all(.status_desc == "running")'
       - ceph config set mon mon_warn_on_insecure_global_id_reclaim false --force
       - ceph config set mon mon_warn_on_insecure_global_id_reclaim_allowed false --force
       - ceph config set global log_to_journald false --force

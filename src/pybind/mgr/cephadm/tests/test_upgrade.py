@@ -1999,6 +1999,108 @@ def test_do_upgrade_nvmeof_respects_upgrade_filters(
     assert upgraded == expected
 
 
+@mock.patch.object(CephadmUpgrade, '_upgrade_daemons')
+@mock.patch.object(CephadmUpgrade, '_handle_need_upgrade_self')
+@mock.patch.object(CephadmUpgrade, '_set_container_images')
+@mock.patch.object(CephadmUpgrade, '_complete_osd_upgrade')
+@mock.patch.object(CephadmUpgrade, '_complete_mds_upgrade')
+@mock.patch.object(CephadmUpgrade, '_update_upgrade_progress')
+@mock.patch.object(CephadmUpgrade, 'get_distinct_container_image_settings', return_value={})
+@mock.patch("cephadm.module.CephadmOrchestrator.lookup_release_name", return_value='tentacle')
+@mock.patch("cephadm.module.CephadmOrchestrator.check_mon_command", return_value=(0, '{}', ''))
+@mock.patch("cephadm.module.CephadmOrchestrator.set_container_image")
+@mock.patch("cephadm.module.CephadmOrchestrator.get_active_mgr_digests")
+@mock.patch("cephadm.module.CephadmOrchestrator.get", return_value={
+    'min_mon_release': 19,
+    'require_osd_release': 'tentacle',
+    'have_local_config_map': True,
+})
+@mock.patch(
+    "cephadm.module.CephadmOrchestrator.version",
+    new_callable=mock.PropertyMock,
+    return_value='ceph version 19.3.0-0 (hash)',
+)
+@mock.patch("cephadm.module.HostCache.get_daemons_by_service")
+@mock.patch("cephadm.module.HostCache._get_daemons")
+@mock.patch("cephadm.module.HostCache.get_daemons")
+def test_do_upgrade_nvmeof_not_dropped_when_other_ceph_image_types_pending(
+    get_daemons: mock.MagicMock,
+    _get_daemons: mock.MagicMock,
+    get_daemons_by_service: mock.MagicMock,
+    _version: mock.MagicMock,
+    _get: mock.MagicMock,
+    get_active_mgr_digests: mock.MagicMock,
+    _set_container_image: mock.MagicMock,
+    _check_mon_command: mock.MagicMock,
+    _lookup_release_name: mock.MagicMock,
+    _get_distinct_container_image_settings: mock.MagicMock,
+    _update_upgrade_progress: mock.MagicMock,
+    _complete_mds_upgrade: mock.MagicMock,
+    _complete_osd_upgrade: mock.MagicMock,
+    _set_container_images: mock.MagicMock,
+    _handle_need_upgrade_self: mock.MagicMock,
+    _upgrade_daemons: mock.MagicMock,
+    cephadm_module: CephadmOrchestrator,
+) -> None:
+    """--daemon-types nvmeof must still redeploy gateways when leftover
+    ceph-image daemons (crash) are not yet on the target image. Dropping
+    the nvmeof list in that case is what made the staggered pass complete
+    with no Redeploying nvmeof / unchanged container IDs.
+    """
+    target_digest = 'new_image@repo_digest'
+    get_active_mgr_digests.return_value = [target_digest]
+    daemons = _gateway_daemons('ceph-exporter', 1, 2, digest=target_digest)
+    daemons += _gateway_daemons('nvmeof', 1, 2)
+    daemons += _gateway_daemons('crash', 1, 2)  # still on old_digest
+    get_daemons.return_value = daemons
+    _get_daemons.return_value = daemons
+    get_daemons_by_service.side_effect = \
+        lambda service: [d for d in daemons if d.service_name() == service]
+
+    cephadm_module.upgrade.upgrade_state = UpgradeState(
+        'target_image',
+        '0',
+        target_id='image_id',
+        target_digests=[target_digest],
+        target_version='19.3.0-0',
+        daemon_types=['nvmeof'],
+    )
+
+    cephadm_module.upgrade._do_upgrade()
+
+    upgraded = [d[0].name() for c in _upgrade_daemons.call_args_list for d in c.args[0]]
+    assert upgraded == [
+        'nvmeof.svc1.host1.abcdef',
+        'nvmeof.svc1.host2.abcdef',
+    ]
+
+
+@mock.patch.object(CephadmUpgrade, '_rotate_mgr_mon_auth_keys')
+@mock.patch("cephadm.module.CephadmOrchestrator.get")
+def test_upgrade_daemons_skips_key_rotation_for_nvmeof_only_pass(
+    get_: mock.MagicMock,
+    _rotate_keys: mock.MagicMock,
+    cephadm_module: CephadmOrchestrator,
+) -> None:
+    """--daemon-types nvmeof must not divert into mgr/mon key rotation."""
+    get_.return_value = {'json': json.dumps({'checks': {}})}
+    target_digest = 'target_image@repo_digest'
+    cephadm_module.upgrade.upgrade_state = UpgradeState(
+        'target_image',
+        '0',
+        target_id='image_id',
+        target_digests=[target_digest],
+        target_version='19.3.0-0',
+        daemon_types=['nvmeof'],
+    )
+    cephadm_module.upgrade._upgrade_daemons([], 'target_image', [target_digest])
+    _rotate_keys.assert_not_called()
+
+    cephadm_module.upgrade.upgrade_state.daemon_types = None
+    cephadm_module.upgrade._upgrade_daemons([], 'target_image', [target_digest])
+    _rotate_keys.assert_called_once()
+
+
 @pytest.mark.parametrize("current_version, use_tags, show_all_versions, tags, result",
                          [
                              # several candidate versions (from different major versions)
@@ -2240,6 +2342,14 @@ def test_upgrade_ls(current_version, use_tags, show_all_versions, tags, result, 
             None,
             True
         ),
+        (  # valid, leftover iscsi is later in upgrade order so nvmeof is allowed
+            [('mgr', 'a', 'a.x'), ('mon', 'a', 'a')],
+            [('iscsi', 'a', 'foo.a'), ('nvmeof', 'a', 'pool.group.a.abc')],
+            ['nvmeof'],
+            None,
+            None,
+            False
+        ),
     ]
 )
 @mock.patch("cephadm.module.HostCache.get_daemons")
@@ -2324,6 +2434,45 @@ def test_filtered_scope_up_to_date(
     )
 
     get_daemons.return_value[1].container_image_digests = [target_digest]
+    assert cephadm_module.upgrade._filtered_scope_up_to_date(
+        [target_digest], 'target_image',
+    )
+
+
+@mock.patch("cephadm.module.HostCache.get_daemons")
+def test_filtered_scope_up_to_date_waits_for_nvmeof_redeploy(
+    get_daemons: mock.MagicMock,
+    cephadm_module: CephadmOrchestrator,
+) -> None:
+    """A nvmeof-only pass is not complete until deployed_by matches the
+    target mgr digest. Matching the Ceph image is not applicable: nvmeof
+    uses its own image.
+    """
+    target_digest = 'new_image@repo_digest'
+    old_digest = 'old_image@repo_digest'
+
+    cephadm_module.upgrade.upgrade_state = UpgradeState(
+        'target_image',
+        '0',
+        target_digests=[target_digest],
+        daemon_types=['nvmeof'],
+    )
+
+    get_daemons.return_value = [
+        DaemonDescription(
+            daemon_type='nvmeof',
+            daemon_id='pool.group.host1.abc',
+            hostname='host1',
+            container_image_digests=['nvmeof@old'],
+            deployed_by=[old_digest],
+        ),
+    ]
+
+    assert not cephadm_module.upgrade._filtered_scope_up_to_date(
+        [target_digest], 'target_image',
+    )
+
+    get_daemons.return_value[0].deployed_by = [target_digest]
     assert cephadm_module.upgrade._filtered_scope_up_to_date(
         [target_digest], 'target_image',
     )
