@@ -1,8 +1,10 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
 // vim: ts=8 sw=2 sts=2 expandtab
 
+#include <atomic>
 #include <bit>
 #include <chrono>
+#include <filesystem>
 #include <stdio.h>
 #include <string.h>
 #include <iostream>
@@ -2684,6 +2686,130 @@ TEST(BlueFS, test_69481_truncate_asserts) {
   fs.fsync(f);
   fs.close_writer(f);
 
+  fs.umount();
+}
+
+TEST(BlueFS, test_compact_extend_log_uuid) {
+  SKIP_IF_NO_LIBAIO();
+  uint64_t max_log_runway = 65536;
+  ConfSaver conf(g_ceph_context->_conf);
+  conf.SetVal("bluefs_alloc_size", "4096");
+  conf.SetVal("bluefs_shared_alloc_size", "4096");
+  conf.SetVal("bluefs_compact_log_sync", "false");
+  conf.SetVal("bluefs_min_log_runway", "32768");
+  conf.SetVal("bluefs_max_log_runway", std::to_string(max_log_runway).c_str());
+  conf.ApplyChanges();
+
+  uint64_t size = 1048576 * 32;
+  TempBdev bdev{size};
+  BlueFS fs(g_ceph_context);
+  ASSERT_EQ(0, fs.add_block_device(BlueFS::BDEV_DB, bdev.path, false));
+  uuid_d fsid;
+  ASSERT_EQ(0, fs.mkfs(fsid, { BlueFS::BDEV_DB, false, false }));
+  ASSERT_EQ(0, fs.mount());
+
+  std::string crash_path = bdev.path + ".crash";
+  auto cleanup = make_scope_guard([&] {
+    std::error_code ec;
+    std::filesystem::remove(crash_path, ec);
+  });
+  bool captured = false;
+  fs.tracepoint_async_compact = [&](uint32_t step) {
+    // Snapshot the device after the old log has been extended and flushed,
+    // but before _write_super() switches to the new compacted log.
+    if (step == 3 && !captured) {
+      captured = true;
+      std::filesystem::copy_file(
+        bdev.path, crash_path,
+        std::filesystem::copy_options::overwrite_existing);
+    }
+  };
+
+  std::string longdir(max_log_runway * 2, 'A');
+  ASSERT_EQ(0, fs.mkdir(longdir));
+  fs.compact_log();
+  fs.umount();
+
+  ASSERT_TRUE(captured);
+  BlueFS fs2(g_ceph_context);
+  ASSERT_EQ(0, fs2.add_block_device(BlueFS::BDEV_DB, crash_path, false));
+  ASSERT_EQ(0, fs2.mount());
+  EXPECT_TRUE(fs2.dir_exists(longdir));
+  fs2.umount(true);
+}
+
+TEST(BlueFS, test_extend_log_wait_during_async_compact) {
+  SKIP_IF_NO_LIBAIO();
+  uint64_t max_log_runway = 65536;
+  ConfSaver conf(g_ceph_context->_conf);
+  conf.SetVal("bluefs_alloc_size", "4096");
+  conf.SetVal("bluefs_shared_alloc_size", "4096");
+  conf.SetVal("bluefs_compact_log_sync", "false");
+  conf.SetVal("bluefs_min_log_runway", "32768");
+  conf.SetVal("bluefs_max_log_runway", std::to_string(max_log_runway).c_str());
+  conf.ApplyChanges();
+
+  uint64_t size = 1048576 * 32;
+  TempBdev bdev{size};
+  BlueFS fs(g_ceph_context);
+  ASSERT_EQ(0, fs.add_block_device(BlueFS::BDEV_DB, bdev.path, false));
+  uuid_d fsid;
+  ASSERT_EQ(0, fs.mkfs(fsid, { BlueFS::BDEV_DB, false, false }));
+  ASSERT_EQ(0, fs.mount());
+
+  std::string longdir(max_log_runway * 2, 'B');
+  const std::string second_dir = "concurrent_flush_dir";
+  std::thread t_extend;
+  std::thread t_second_flush;
+  std::atomic_bool extend_started{false};
+  std::atomic_bool second_started{false};
+  bool triggered = false;
+
+  fs.tracepoint_async_compact = [&](uint32_t step) {
+    // At step 3, log_forbidden_to_expand is true and log.lock is unlocked.
+    if (step == 3 && !triggered) {
+      triggered = true;
+      t_extend = std::thread([&]() {
+        int r = fs.mkdir(longdir);
+        extend_started.store(true);
+        EXPECT_EQ(0, r);
+        fs.sync_metadata(true);
+      });
+      while (!extend_started.load()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+      // Best-effort wait to let t_extend block in _flush_and_sync_log_LD();
+      // never causes a false failure when the fix is present.
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+      t_second_flush = std::thread([&]() {
+        int r = fs.mkdir(second_dir);
+        second_started.store(true);
+        EXPECT_EQ(0, r);
+        fs.sync_metadata(true);
+      });
+      while (!second_started.load()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+  };
+
+  ASSERT_EQ(0, fs.mkdir("seed_dir"));
+  fs.sync_metadata(true);
+  fs.compact_log();
+  if (t_extend.joinable()) {
+    t_extend.join();
+  }
+  if (t_second_flush.joinable()) {
+    t_second_flush.join();
+  }
+
+  ASSERT_TRUE(triggered);
+  fs.umount(true);
+  ASSERT_EQ(0, fs.mount());
+  EXPECT_TRUE(fs.dir_exists(longdir));
+  EXPECT_TRUE(fs.dir_exists(second_dir));
   fs.umount();
 }
 
