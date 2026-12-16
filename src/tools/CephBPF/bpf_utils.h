@@ -13,30 +13,10 @@
 #ifndef BPF_UTILS_H
 #define BPF_UTILS_H
 
-struct utime_t {
-  __u32 sec;
-  __u32 nsec;
-};
-
-struct timespec64 {
-  __u64 tv_sec; /* seconds */
-  long tv_nsec; /* nanoseconds */
-};
-
-static __always_inline __u64 to_nsec(struct utime_t *ut) {
-  return (__u64)ut->sec * 1000000000ull + (__u64)ut->nsec;
-}
-
-__u32 get_pid() {
+static __always_inline __u32 get_pid() {
   __u64 pid_tgid = bpf_get_current_pid_tgid();
   __u32 pid = pid_tgid >> 32;
   return pid;
-}
-
-__u32 get_tid() {
-  __u64 pid_tgid = bpf_get_current_pid_tgid();
-  __u32 tid = (__u32)pid_tgid;
-  return tid;
 }
 
 // Fetch register value from pt_regs based on DWARF register number
@@ -102,7 +82,7 @@ static __always_inline __u64 fetch_register(const struct pt_regs *const ctx, int
 
 
 // deal with member dereference vf->size > 1
-__u64 fetch_var_member_addr(__u64 cur_addr, struct VarField *vf) {
+static __noinline __u64 fetch_var_member_addr(__u64 cur_addr, struct VarField *vf) {
   if (vf == NULL) return 0;
   //__u64 cur_addr = fetch_register(ctx, vf->varloc.reg);
   if (cur_addr == 0) return 0;
@@ -174,28 +154,6 @@ __u64 fetch_var_member_addr(__u64 cur_addr, struct VarField *vf) {
   }
 
   return cur_addr;
-}
-
-int print_vf(struct VarField *vf) {
-  if (vf == NULL) return 0;
-  bpf_printk("reg %d offset %d onstack %d\n", vf->varloc.reg, vf->varloc.offset,
-             vf->varloc.stack);
-  if (1 >= vf->size) return 0;
-  bpf_printk("field 1 offset %d, pointer %d", vf->fields[1].offset,
-             vf->fields[1].pointer);
-  if (2 >= vf->size) return 0;
-  bpf_printk("field 2 offset %d, pointer %d", vf->fields[2].offset,
-             vf->fields[2].pointer);
-  if (3 >= vf->size) return 0;
-  bpf_printk("field 3 offset %d, pointer %d", vf->fields[3].offset,
-             vf->fields[3].pointer);
-  if (4 >= vf->size) return 0;
-  bpf_printk("field 4 offset %d, pointer %d", vf->fields[4].offset,
-             vf->fields[4].pointer);
-  if (5 >= vf->size) return 0;
-  bpf_printk("field 5 offset %d, pointer %d", vf->fields[5].offset,
-             vf->fields[5].pointer);
-  return 0;
 }
 
 #endif
