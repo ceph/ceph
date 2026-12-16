@@ -53,6 +53,8 @@
 
 #include <fstream>
 #include <atomic>
+#include <functional>
+#include <list>
 #include <locale>
 #include <map>
 #include <memory>
@@ -1865,6 +1867,12 @@ public:
 
     bool async;
 
+    /// True when this mgr acquired Client::fscrypt_write_gates for the inode.
+    /// Cleared after release. External holders set fscrypt_gate_external so
+    /// this mgr neither acquires nor releases.
+    bool fscrypt_gate_held = false;
+    bool fscrypt_gate_external = false;
+
 #if defined(__linux__)
     FSCryptFDataDencRef denc;
 #endif
@@ -1935,6 +1943,18 @@ public:
       return 0;
 #endif
     }
+
+    /// Caller already owns fscrypt_write_gates for this inode.
+    void set_fscrypt_gate_external() { fscrypt_gate_external = true; }
+
+    /**
+     * Drop fscrypt_write_gates ownership for this mgr.
+     * under_client_lock=true: release immediately (caller holds client_lock).
+     * under_client_lock=false: queue release on nonblocking_read_finisher.
+     * Do not branch on ceph_mutex_is_locked_by_me — it is always true
+     * without CEPH_DEBUG_MUTEX.
+     */
+    void drop_fscrypt_write_gate(bool under_client_lock);
 
     int read_modify_write(Context *iofinish);
 
@@ -2423,6 +2443,22 @@ public:
   // Completes the OSD reads of non-blocking sync reads
   // (C_Read_Sync_NonBlocking), which may wait for an MDS reply.
   Finisher nonblocking_read_finisher;
+
+  /**
+   * Per-inode gate serializing encrypted writers (classic sync/async; later
+   * ZeroCopy). Protected by client_lock. waiting entries are woken on
+   * nonblocking_read_finisher with client_lock released. Idle entries erase.
+   */
+  struct FSCryptWriteGate {
+    bool inflight = false;
+    std::list<std::function<void()>> waiting;
+  };
+  std::map<inodeno_t, FSCryptWriteGate> fscrypt_write_gates;
+
+  /// client_lock held. Blocks (drops lock) until this caller owns the gate.
+  void acquire_fscrypt_write_gate(inodeno_t ino);
+  /// client_lock held. Wake next waiter or erase the idle map entry.
+  void release_fscrypt_write_gate(inodeno_t ino);
 
   ceph::coarse_mono_time last_cap_renew;
 

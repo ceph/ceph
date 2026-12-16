@@ -13008,6 +13008,72 @@ Client::WriteEncMgr::WriteEncMgr(Client *clnt,
 
 Client::WriteEncMgr::~WriteEncMgr()
 {
+#if defined(__linux__)
+  // Safety net: prefer drop_fscrypt_write_gate from iofinish / error paths.
+  // May run without client_lock (Objecter put); never take the lock here.
+  drop_fscrypt_write_gate(false);
+#endif
+}
+
+void Client::WriteEncMgr::drop_fscrypt_write_gate(bool under_client_lock)
+{
+#if defined(__linux__)
+  if (!fscrypt_gate_held) {
+    return;
+  }
+  // Clear first so a concurrent put/destructor cannot double-release. The
+  // map entry stays inflight until release_fscrypt_write_gate runs.
+  fscrypt_gate_held = false;
+  if (under_client_lock) {
+    ceph_assert(ceph_mutex_is_locked_by_me(clnt->client_lock));
+    clnt->release_fscrypt_write_gate(in->ino);
+    return;
+  }
+  // ceph_mutex_is_locked_by_me is always true without CEPH_DEBUG_MUTEX, so
+  // bounce through the finisher instead of trying to detect lock ownership.
+  Client *c = clnt;
+  const inodeno_t ino = in->ino;
+  c->nonblocking_read_finisher.queue(make_lambda_context([c, ino](int) {
+    std::lock_guard l{c->client_lock};
+    c->release_fscrypt_write_gate(ino);
+  }));
+#endif
+}
+
+void Client::acquire_fscrypt_write_gate(inodeno_t ino)
+{
+  ceph_assert(ceph_mutex_is_locked_by_me(client_lock));
+  auto& gate = fscrypt_write_gates[ino];
+  if (!gate.inflight) {
+    gate.inflight = true;
+    return;
+  }
+  C_SaferCond cond("Client::acquire_fscrypt_write_gate");
+  gate.waiting.emplace_back([&cond]() { cond.complete(0); });
+  client_lock.unlock();
+  cond.wait();
+  client_lock.lock();
+  // Previous release left inflight=true for this waiter.
+}
+
+void Client::release_fscrypt_write_gate(inodeno_t ino)
+{
+  ceph_assert(ceph_mutex_is_locked_by_me(client_lock));
+  auto it = fscrypt_write_gates.find(ino);
+  if (it == fscrypt_write_gates.end()) {
+    return;
+  }
+  auto& gate = it->second;
+  if (!gate.waiting.empty()) {
+    auto next = std::move(gate.waiting.front());
+    gate.waiting.pop_front();
+    // inflight stays true for the next owner. Queue so Objecter/completion
+    // threads are not blocked by the next writer's get_caps / submit.
+    nonblocking_read_finisher.queue(
+        make_lambda_context([next = std::move(next)](int) mutable { next(); }));
+    return;
+  }
+  fscrypt_write_gates.erase(it);
 }
 
 int Client::WriteEncMgr::init()
@@ -13054,7 +13120,11 @@ int Client::WriteEncMgr::read(uint64_t off, uint64_t len, bufferlist *bl,
 int Client::WriteEncMgr::read_modify_write(Context *_iofinish)
 {
   get();
+  // Gate stays held through OSD write completion so a following RMW cannot
+  // read a stale block. Objecter completes without client_lock; drop via
+  // finisher (see drop_fscrypt_write_gate(false)).
   iofinish = new LambdaContext([this, _iofinish](int r) {
+    this->drop_fscrypt_write_gate(false);
     this->put();
     if(_iofinish) {
       _iofinish->complete(r);
@@ -13070,6 +13140,13 @@ int Client::WriteEncMgr::read_modify_write(Context *_iofinish)
 
 #if defined(__linux__)
   ceph_assert(ceph_mutex_is_locked_by_me(clnt->client_lock));
+
+  // Serialize encrypted RMW for classic sync and async. External holders
+  // (ZeroCopyClient) set fscrypt_gate_external after acquiring the same gate.
+  if (!fscrypt_gate_external) {
+    clnt->acquire_fscrypt_write_gate(in->ino);
+    fscrypt_gate_held = true;
+  }
 
   int r = 0;
 
@@ -13148,6 +13225,13 @@ done:
     if (finish_read_end_ctx) {
       finish_read_end_ctx->release();
     }
+  }
+
+  // Early RMW read failure never reaches is_ready_to_finish / do_try_finish.
+  // Put Fr from init() and drop the gate so we do not leak either.
+  if (r < 0 && !is_ready_to_finish) {
+    clnt->put_cap_ref(in, CEPH_CAP_FILE_RD);
+    drop_fscrypt_write_gate(true);
   }
 
   try_finish(r);
@@ -13230,12 +13314,26 @@ bool Client::WriteEncMgr::do_try_finish(int r)
     clnt->logger->tinc(l_c_fscrypt_enc_lat, mono_clock_now() - enc_start);
     if (r < 0) {
       ldout(cct, 0) << "failed to encrypt bl: r=" << r << dendl;
+    } else {
+      size = encbl.length();
     }
-
-    size = encbl.length();
   }
 
   clnt->put_cap_ref(in, CEPH_CAP_FILE_RD);
+
+  if (r < 0) {
+    // Do not call do_write() with plaintext after a failed RMW/encrypt.
+    // Drop under client_lock before completing iofinish (which would
+    // otherwise bounce the same release through the finisher).
+    update_write_params();
+    drop_fscrypt_write_gate(true);
+    if (iofinish) {
+      Context *fin = iofinish;
+      iofinish = nullptr;
+      fin->complete(r);
+    }
+    return true;
+  }
 
   update_write_params();
 
