@@ -128,6 +128,9 @@ void RGWOp_VectorBucket_Rebuild_Status::execute(optional_yield y) {
     if (!e.result.empty()) {
       f->dump_string("result", e.result);
     }
+    if (!e.tier.empty()) {
+      f->dump_string("tier", e.tier);
+    }
     if (e.repeat_count > 1) {
       f->dump_unsigned("repeat_count", e.repeat_count);
     }

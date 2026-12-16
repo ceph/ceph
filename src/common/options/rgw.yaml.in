@@ -5512,19 +5512,68 @@ options:
   max: 10.0
   services:
   - rgw
-- name: rgw_s3vector_index_max_fragment_abs
+- name: rgw_s3vector_index_max_small_fragments
   type: uint
   level: advanced
-  desc: Maximum number of Lance fragment files before COMPACT + PRUNE is triggered
+  desc: Number of small Lance fragment files that triggers COMPACT + PRUNE
   long_desc: Each PutVectors call writes one Lance fragment file. After many calls
     the table accumulates many small files, increasing I/O overhead at query time
-    (Lance must open each fragment file when scanning partitions). When the total
-    number of fragments (indexed + unindexed) reaches this threshold, the background
-    worker compacts them into fewer large files and prunes the old MVCC version to
-    free disk space. This is a pure I/O-hygiene operation with no index change.
-    Set to 0 to disable. Requires lancedb-c PR #74 for num_indexed_fragments.
+    (Lance must open each fragment file when scanning partitions). Only SMALL
+    fragments (fewer than 100000 rows, as reported by lancedb table stats) are
+    counted, because those are the ones COMPACT can still merge; the count drops
+    after a successful COMPACT. Counting all fragments would fire forever on large
+    tables, since a fully compacted table still holds about rows/1M fragments.
+    When the count reaches this threshold the background worker compacts the small
+    fragments into fewer large files and runs PRUNE (which only removes versions
+    older than the 7-day lancedb default retention). This is an I/O-hygiene
+    operation with no index change. When another tier (for example INSERT_APPEND
+    under steady PutVectors ingest) runs while the threshold is exceeded, COMPACT
+    + PRUNE is run right after it, so the small-fragment count stays bounded even
+    when the fragment tier alone would never be selected. COMPACT only merges
+    fragments covered by the same set of index segments, so roughly one small
+    fragment per index segment remains afterwards; keep this value well above
+    rgw_s3vector_index_segment_threshold. Set to 0 to disable.
   default: 100
   min: 0
+  services:
+  - rgw
+- name: rgw_s3vector_index_key_refresh_rows
+  type: uint
+  level: advanced
+  desc: Rows not covered by the key index that trigger a refresh of that index
+  long_desc: Every PutVectors is a merge_insert on the "key" column. Fragments covered by
+    the key (BTREE) index are probed through it; fragments written since the last
+    refresh are scanned in full, so the cost of a put grows with the number of rows the
+    key index does not cover. The key index is refreshed by optimize_indices (APPEND),
+    but NOT by a full vector-index rebuild or a RETRAIN. When the number of uncovered
+    rows reaches this value the background worker refreshes only the key index (cheap),
+    and it also does so after every DRIFT_REBUILD, DRIFT_RETRAIN and first build.
+    Set to 0 to disable the dedicated refresh.
+  default: 2000
+  min: 0
+  services:
+  - rgw
+- name: rgw_s3vector_index_compact_before_rebuild
+  type: bool
+  level: advanced
+  desc: Compact small fragments BEFORE a drift-triggered full rebuild
+  long_desc: A full rebuild replaces the vector index, so compacting first avoids remapping
+    the index that is about to be discarded (compact + rebuild is cheaper than rebuild +
+    compact). Applies to DRIFT_REBUILD when the small-fragment trigger
+    (rgw_s3vector_index_max_small_fragments) is set. When false, the compaction runs after
+    the rebuild as a piggy-back step.
+  default: true
+  services:
+  - rgw
+- name: rgw_s3vector_malloc_trim
+  type: bool
+  level: advanced
+  desc: Return free heap memory to the OS periodically while the s3vectors manager runs
+  long_desc: The Lance/LanceDB native code allocates many short-lived buffers from many
+    threads. glibc malloc retains the freed memory in per-thread arenas, so RSS stays at
+    its high-water mark long after the index operation finished. When true, malloc_trim(0)
+    runs about every 30 seconds while the manager is active.
+  default: true
   services:
   - rgw
 - name: rgw_s3vector_index_memory_ceiling_mb
@@ -5537,10 +5586,15 @@ options:
     a very large table either operation can exhaust RAM and take down the whole radosgw
     process. Before running a DRIFT_RETRAIN, DRIFT_REBUILD or first-build (INSERT_REBUILD)
     tier, the background worker estimates peak memory as ~1.5 x row_count x dimension x 4
-    bytes; if that exceeds this ceiling it logs a warning and skips the operation, leaving
-    the index unchanged until an operator raises the ceiling or runs a chunked/off-peak
-    rebuild. Set to 0 (the default) to disable the guard. A reasonable production
-    value is roughly 50-70 percent of the RAM available to the radosgw process.
+    bytes; if that exceeds this ceiling the heavy operation is NOT run. A rate-limited
+    (hourly per table) level-0 warning and a memory_ceiling_reached event are emitted so
+    the operator is alerted that RETRAIN/rebuild is no longer possible for that table.
+    The table is still maintained by the cheaper tiers (APPEND, MERGE, COMPACT), whose
+    memory scales with the new rows, not the table size. If the table has no index yet
+    the first build cannot be made and stays pending until the ceiling is raised or an
+    off-peak/chunked rebuild is run. Set to 0 (the default) to disable the guard. A
+    reasonable production value is roughly 50-70 percent of the RAM available to the
+    radosgw process.
   default: 0
   min: 0
   services:

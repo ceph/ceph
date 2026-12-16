@@ -496,6 +496,11 @@ def _delete_all_indexes(conn, bucket_name, retries=12, delay=5):
     index still exists. We re-list and retry rather than assume success — so a
     genuinely-gone index drops out of the listing (loop ends), while an index
     that only raced is deleted for real once the rebuild settles.
+
+    The same applies when DeleteIndex succeeds: a rebuild that was in flight
+    while the table was dropped may still write to it, and the index is listed
+    again. So the listing is always checked again after the deletions, and the
+    helper returns only when no index is listed.
     """
     for _attempt in range(retries):
         indexes = conn.list_indexes(vectorBucketName=bucket_name)['indexes']
@@ -516,9 +521,13 @@ def _delete_all_indexes(conn, bucket_name, retries=12, delay=5):
                     raced = True
                     continue
                 raise
-        if not raced:
-            return
-        time.sleep(delay)
+        # when all deletions succeeded, list again immediately (a resurrected
+        # index is listed within milliseconds); otherwise wait for the rebuild
+        # that raced with the deletion to settle
+        if raced:
+            time.sleep(delay)
+        elif _attempt > 0:
+            time.sleep(1)
     # Best-effort: if an index is still listed but keeps refusing deletion
     # (delete_index returns NoSuchKey), it is a phantom from a corrupted or
     # interrupted rebuild that the test cannot remove. Warn rather than fail the
@@ -7355,8 +7364,8 @@ def test_lock_timestamp_refresh_during_rebuild():
     rebuild is in flight. This is the critical coordination point between two
     sub-systems running on different threads:
       - the index build  — worker thread, blocked in the synchronous,
-        non-cancellable LanceDB FFI, rebuilding the *entire* table from scratch
-        (vec_config.replace=1), so its duration grows with total row count; and
+        non-cancellable LanceDB FFI, so its duration grows with the amount of
+        data it processes (rows x dimension); and
       - the distributed-lock refresh — dedicated main-loop thread, ticking every
         1s, that re-stamps the lock once TTL/3 has elapsed since the last refresh.
     If the refresh is ever starved by a build, the lock goes stale, another
@@ -7365,10 +7374,15 @@ def test_lock_timestamp_refresh_during_rebuild():
     Because a build only becomes refresh-eligible after it has run for >= TTL/3
     (last_refresh is seeded at build start), a *single* rebuild must outlast the
     refresh interval to emit a lock_refresh event. The time one rebuild takes is
-    hardware-dependent, so instead of hard-coding a vector count we ESCALATE the
-    table size in rounds: each round adds more rows, every rebuild re-indexes the
-    whole (now larger) table and therefore takes longer, until one rebuild spans
-    a refresh tick. We stop at the first observed refresh, or fail at a row cap.
+    hardware-dependent, and with the tiered router most rebuilds are incremental
+    and short, so instead of hard-coding the amount of data we ESCALATE the
+    dimension in rounds. The number of vectors is fixed (keeping the time spent
+    on putting vectors bounded), and each round uses a new index with a larger
+    dimension. The background worker is paused while a round's vectors are put,
+    so that a single rebuild indexes all of them, rather than many small
+    incremental ones that are too short for a refresh. We stop at the first
+    observed refresh, or fail after the largest dimension, reporting the
+    longest rebuild seen.
 
     Observes refreshes through the ceph admin REST API rebuild event log.
     """
@@ -7377,8 +7391,6 @@ def test_lock_timestamp_refresh_during_rebuild():
 
     conn = connection()
     bucket_name = gen_bucket_name()
-    dimension = 128
-    index_name = 'lock-refresh-test'
 
     # short lock TTL => refresh interval (TTL/3) = 2s; with the 1s main-loop tick
     # a rebuild lasting ~3s or more reliably spans at least one refresh. low
@@ -7386,19 +7398,20 @@ def test_lock_timestamp_refresh_during_rebuild():
     set_rgw_config_option('rgw_s3vector_index_lock_ttl_seconds', 6)
     set_rgw_config_option('rgw_s3vector_index_rebuild_cooldown', 1)
 
-    # escalation parameters. hardware-adaptive: slow hardware catches a refresh in
-    # the first round; fast hardware grows the table until a rebuild is slow
-    # enough. the cap bounds runtime so the test fails loudly rather than hanging.
-    # batch_size is bounded by request *body* size, not the max_put_vectors count:
-    # at dimension=128 a 500-vector PutVectors body (~1.2 MB) trips RGW's large-body
-    # path and returns 405, so keep batches small (100 x 128 floats is well within).
-    batch_size = 100
-    round_step = 10000        # vectors added per escalation round
-    max_total = 80000         # give up (fail) beyond this many vectors
+    # escalation parameters. the dimension is fixed when an index is created, so
+    # every round creates a new index. the put requests are limited in size by
+    # the number of floats in the batch, so the batch shrinks with the dimension
+    # (a 500-vector body of 128 floats trips RGW's large-body path and returns 405).
+    num_vectors = 20000
+    dimensions = [256, 512, 1024, 2048]
+    max_floats_per_batch = 32768
 
     before_time = int(time.time())
 
-    def _lock_events():
+    def _status():
+        return get_rebuild_admin_status(since=before_time, bucket=bucket_name)
+
+    def _lock_events(index_name, status):
         """current (refresh, lost, fail) lock events for this bucket/index.
 
         NOTE: the admin API reads the rebuild event ring buffer of the *single*
@@ -7408,7 +7421,6 @@ def test_lock_timestamp_refresh_during_rebuild():
         would not appear here, so this assertion would need to query (or
         aggregate across) the instance that actually holds the lock.
         """
-        status = get_rebuild_admin_status(since=before_time, bucket=bucket_name)
         evs = status['rebuild_events']
         refresh = [e for e in evs if e['type'] == 'lock_refresh'
                    and e['bucket'] == bucket_name and e['index'] == index_name]
@@ -7416,23 +7428,35 @@ def test_lock_timestamp_refresh_during_rebuild():
         fail = [e for e in evs if e['type'] == 'lock_refresh_fail']
         return refresh, lost, fail
 
+    def _longest_rebuild_ms(index_name, status):
+        return max([e.get('duration_ms', 0) for e in status['rebuild_events']
+                    if e['type'] == 'finish' and e['bucket'] == bucket_name
+                    and e['index'] == index_name], default=0)
+
     try:
         _ensure_s3_bucket_for_vector_bucket(bucket_name)
         result = conn.create_vector_bucket(vectorBucketName=bucket_name)
         assert result['ResponseMetadata']['HTTPStatusCode'] == 200
-        result = conn.create_index(
-            vectorBucketName=bucket_name, indexName=index_name,
-            dataType='float32', dimension=dimension,
-            distanceMetric='euclidean')
-        assert result['ResponseMetadata']['HTTPStatusCode'] == 200
 
         refresh_events, lost_events, fail_events = [], [], []
-        total = 0
-        while total < max_total:
-            # grow the table — the next full-table rebuild will be slower
-            target = min(total + round_step, max_total)
-            for batch_start in range(total, target, batch_size):
-                batch_end = min(batch_start + batch_size, target)
+        index_name = None
+        dimension = 0
+        longest_ms = {}
+        for dimension in dimensions:
+            index_name = f'lock-refresh-test-{dimension}'
+            result = conn.create_index(
+                vectorBucketName=bucket_name, indexName=index_name,
+                dataType='float32', dimension=dimension,
+                distanceMetric='euclidean')
+            assert result['ResponseMetadata']['HTTPStatusCode'] == 200
+
+            # pause the background worker (see test_background_index_rebuild),
+            # so that the vectors are indexed by one rebuild after they are all in
+            set_rgw_config_option('rgw_s3vector_max_concurrent_rebuilds', 0)
+            wait_for_max_concurrent_rebuilds(0)
+            batch_size = min(100, max_floats_per_batch // dimension)
+            for batch_start in range(0, num_vectors, batch_size):
+                batch_end = min(batch_start + batch_size, num_vectors)
                 vectors = generate_vectors(batch_end - batch_start, dimension)
                 for i, v in enumerate(vectors):
                     v['key'] = f'vec-{batch_start + i}'
@@ -7440,37 +7464,49 @@ def test_lock_timestamp_refresh_during_rebuild():
                     vectorBucketName=bucket_name, indexName=index_name,
                     vectors=vectors)
                 assert result['ResponseMetadata']['HTTPStatusCode'] == 200
-            total = target
-            log.info("inserted up to %d vectors; watching this round's rebuild", total)
+            set_rgw_config_option('rgw_s3vector_max_concurrent_rebuilds', 4)
+            wait_for_max_concurrent_rebuilds(4)
+            log.info("inserted %d vectors of dimension %d; watching the rebuilds",
+                     num_vectors, dimension)
 
-            # wait out this round's rebuild: succeed the instant a refresh (or a
+            # wait out this round's rebuilds: succeed the instant a refresh (or a
             # lost/fail — also meaningful) shows up; otherwise wait until the
-            # rebuild settles below the unindexed threshold, then escalate.
+            # rebuilds settle (the index is built, almost all of it is indexed
+            # and no rebuild is running), then escalate the dimension.
             deadline = time.time() + 180
+            idle_polls = 0
             while time.time() < deadline:
-                refresh_events, lost_events, fail_events = _lock_events()
+                status = _status()
+                refresh_events, lost_events, fail_events = _lock_events(index_name, status)
                 if refresh_events or lost_events or fail_events:
                     break
                 stats = get_index_stats(conn, bucket_name, index_name)
                 tot = stats['numIndexedRows'] + stats['numUnindexedRows']
                 settled = (stats['numIndexSegments'] > 0 and tot > 0
-                           and stats['numUnindexedRows'] / tot < 0.10)
-                if settled:
-                    break  # rebuild done this round, no refresh yet -> escalate
+                           and stats['numUnindexedRows'] / tot < 0.10
+                           and not status.get('active_builds'))
+                idle_polls = idle_polls + 1 if settled else 0
+                if idle_polls >= 3:
+                    break  # rebuilds are done this round, no refresh yet -> escalate
                 time.sleep(0.5)
+            longest_ms[dimension] = _longest_rebuild_ms(index_name, _status())
+            log.info("dimension %d: longest rebuild %d ms", dimension,
+                     longest_ms[dimension])
 
             if refresh_events or lost_events or fail_events:
                 break
 
-        log.info('lock events after %d vectors: %d refresh, %d lost, %d fail',
-                 total, len(refresh_events), len(lost_events), len(fail_events))
+        log.info('lock events with dimension %d: %d refresh, %d lost, %d fail',
+                 dimension, len(refresh_events), len(lost_events), len(fail_events))
 
         # the behaviour under test: a refresh fired *during* an active rebuild.
         assert len(refresh_events) >= 1, (
-            f'no lock_refresh observed for {bucket_name}.{index_name} even after '
-            f'growing to {total} vectors. Either no single rebuild outlasted the '
-            f'refresh interval (raise max_total for faster hardware) or the '
-            f'main-loop refresh is not running during builds (regression).')
+            f'no lock_refresh observed for {bucket_name} even after growing the '
+            f'dimension to {dimension} with {num_vectors} vectors (longest '
+            f'rebuild per dimension in ms: {longest_ms}). Either no single '
+            f'rebuild outlasted the refresh interval (add larger dimensions for '
+            f'faster hardware) or the main-loop refresh is not running during '
+            f'builds (regression).')
 
         # and the lock must have stayed healthy throughout
         assert len(lost_events) == 0, (
@@ -7484,9 +7520,10 @@ def test_lock_timestamp_refresh_during_rebuild():
             assert event['index'] == index_name
 
         log.info('PASS: lock refreshed %d time(s) during an active rebuild '
-                 '(reached %d vectors)', len(refresh_events), total)
+                 '(dimension %d)', len(refresh_events), dimension)
 
     finally:
+        set_rgw_config_option('rgw_s3vector_max_concurrent_rebuilds', 4)  # never leave it paused
         _clean_s3_objects_for_vector_bucket(bucket_name)
         _ = _delete_vector_bucket(conn, bucket_name)
         set_rgw_config_option('rgw_s3vector_index_lock_ttl_seconds', 120)  # restore default
@@ -7635,6 +7672,9 @@ def test_background_new_config_options():
         ('rgw_s3vector_index_drift_rebuild_ratio',   '0.75'),
         # changed default
         ('rgw_s3vector_index_delete_rebuild_ratio',  '0.05'),
+        # small-fragment compaction trigger (replaced max_fragment_abs) and memory guard
+        ('rgw_s3vector_index_max_small_fragments',   '100'),
+        ('rgw_s3vector_index_memory_ceiling_mb',     '0'),
     ]
     for opt, expected_val in options:
         set_rgw_config_option(opt, expected_val)
@@ -7647,7 +7687,7 @@ def test_background_new_config_options():
             assert float(raw) == float(expected_val), f'{opt}: expected {expected_val!r}, got {raw!r}'
         except ValueError:
             assert raw == expected_val, f'{opt}: expected {expected_val!r}, got {raw!r}'
-    log.info('PASS: all 6 new/changed config options accepted by daemon')
+    log.info('PASS: all 8 new/changed config options accepted by daemon')
 
 
 def test_background_insert_append_tier():
@@ -7986,5 +8026,327 @@ def test_background_abs_threshold_fires_before_ratio():
         set_rgw_config_option('rgw_s3vector_index_drift_rebuild_ratio', '0.75')
         set_rgw_config_option('rgw_s3vector_index_rebuild_cooldown', '5')
         set_rgw_config_option('rgw_s3vector_max_concurrent_rebuilds', 4)
+        _clean_s3_objects_for_vector_bucket(bucket_name)
+        _delete_vector_bucket(conn, bucket_name)
+
+
+# ============================================================================
+# Memory-ceiling fall-through and small-fragment compaction tests
+# (unit-level coverage of the same logic: src/test/rgw/test_rgw_s3vector_tier.cc)
+# ============================================================================
+
+def _put_in_batches(conn, bucket_name, index_name, vectors, key_prefix, batch=250):
+    """put_vectors in chunks (API limit 500/call) with unique keys per prefix."""
+    for i, v in enumerate(vectors):
+        v['key'] = f'{key_prefix}-{i}'
+    for start in range(0, len(vectors), batch):
+        conn.put_vectors(vectorBucketName=bucket_name, indexName=index_name,
+                         vectors=vectors[start:start + batch])
+
+
+def _memory_ceiling_events(bucket_name):
+    events = get_rebuild_admin_status(bucket=bucket_name).get('rebuild_events', [])
+    return [e for e in events if e.get('type') == 'memory_ceiling_reached']
+
+
+def _wait_for_memory_ceiling_event(bucket_name, timeout=60):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        events = _memory_ceiling_events(bucket_name)
+        if events:
+            return events
+        time.sleep(2)
+    raise AssertionError(f'no memory_ceiling_reached event for {bucket_name} in {timeout}s')
+
+
+def _reset_memory_tier_options():
+    set_rgw_config_option('rgw_s3vector_index_memory_ceiling_mb', '0')
+    set_rgw_config_option('rgw_s3vector_index_rebuild_cooldown', '5')
+    set_rgw_config_option('rgw_s3vector_index_max_small_fragments', '100')
+    set_rgw_config_option('rgw_s3vector_index_max_unindexed_abs', '5000')
+    set_rgw_config_option('rgw_s3vector_index_insert_rebuild_ratio', '0.10')
+    set_rgw_config_option('rgw_s3vector_max_concurrent_rebuilds', 4)
+
+
+def test_background_memory_ceiling_blocks_first_build():
+    """A table that has no index yet and whose first (full) build would exceed the
+    memory ceiling must NOT be built: the operator gets a memory_ceiling_reached
+    event and the index stays absent. Raising the ceiling lets the build proceed.
+
+    Estimate = 1.5 x rows x dim x 4 bytes. 600 x 1024-dim ~= 3 MB > ceiling of 1 MB.
+    """
+    _grant_admin_caps()
+    dimension = 1024
+    conn = connection()
+    bucket_name = gen_bucket_name()
+    index_name = 'memceil-first-build'
+    _ensure_s3_bucket_for_vector_bucket(bucket_name)
+    conn.create_vector_bucket(vectorBucketName=bucket_name)
+    conn.create_index(vectorBucketName=bucket_name, indexName=index_name,
+                      dataType='float32', dimension=dimension, distanceMetric='euclidean')
+    try:
+        set_rgw_config_option('rgw_s3vector_index_rebuild_cooldown', '1')
+        set_rgw_config_option('rgw_s3vector_index_memory_ceiling_mb', '1')
+        _put_in_batches(conn, bucket_name, index_name,
+                        generate_vectors(600, dimension), 'base')
+
+        events = _wait_for_memory_ceiling_event(bucket_name)
+        log.info('memory ceiling events: %s', events)
+        stats = get_index_stats(conn, bucket_name, index_name)
+        assert stats['numIndexSegments'] == 0, \
+            f'first build must be blocked by the memory ceiling, got {stats}'
+
+        # raise the ceiling (0 = disabled) and re-queue the table with a new mutation
+        set_rgw_config_option('rgw_s3vector_index_memory_ceiling_mb', '0')
+        _put_in_batches(conn, bucket_name, index_name,
+                        generate_vectors(10, dimension), 'requeue')
+        stats = wait_for_index_rebuild(conn, bucket_name, index_name, timeout=90)
+        assert stats['numIndexSegments'] == 1, stats
+    finally:
+        _reset_memory_tier_options()
+        _clean_s3_objects_for_vector_bucket(bucket_name)
+        _delete_vector_bucket(conn, bucket_name)
+
+
+def test_background_memory_ceiling_falls_through_to_append():
+    """When RETRAIN/REBUILD is due (drift) but vetoed by the memory ceiling, the table
+    must keep being maintained by the cheap tiers (here INSERT_APPEND) instead of being
+    skipped and starved. Raising the ceiling re-enables the heavy tier.
+
+    1. Build the base index (ceiling disabled)           -> 1 segment, baseline=600 rows
+    2. Ceiling=1MB, add 300 rows (drift 0.5 >= retrain 0.25, insert due)
+       -> RETRAIN blocked, falls through to APPEND       -> 2 segments, 0 unindexed,
+          memory_ceiling_reached event emitted
+    3. Ceiling=0, add 400 rows (drift vs rebuild baseline 1.17 >= 0.75)
+       -> DRIFT_REBUILD runs                             -> 1 segment
+    """
+    _grant_admin_caps()
+    dimension = 1024
+    conn = connection()
+    bucket_name = gen_bucket_name()
+    index_name = 'memceil-fallthrough'
+    _ensure_s3_bucket_for_vector_bucket(bucket_name)
+    conn.create_vector_bucket(vectorBucketName=bucket_name)
+    conn.create_index(vectorBucketName=bucket_name, indexName=index_name,
+                      dataType='float32', dimension=dimension, distanceMetric='euclidean')
+    try:
+        set_rgw_config_option('rgw_s3vector_index_rebuild_cooldown', '1')
+
+        # Phase 1: base index, guard disabled
+        set_rgw_config_option('rgw_s3vector_max_concurrent_rebuilds', 0)
+        wait_for_max_concurrent_rebuilds(0)
+        _put_in_batches(conn, bucket_name, index_name,
+                        generate_vectors(600, dimension), 'base')
+        set_rgw_config_option('rgw_s3vector_max_concurrent_rebuilds', 4)
+        wait_for_max_concurrent_rebuilds(4)
+        stats = wait_for_index_rebuild(conn, bucket_name, index_name, timeout=120)
+        assert stats['numIndexSegments'] == 1, stats
+
+        # Phase 2: heavy tier blocked -> APPEND fall-through
+        set_rgw_config_option('rgw_s3vector_max_concurrent_rebuilds', 0)
+        wait_for_max_concurrent_rebuilds(0)
+        set_rgw_config_option('rgw_s3vector_index_memory_ceiling_mb', '1')
+        _put_in_batches(conn, bucket_name, index_name,
+                        generate_vectors(300, dimension), 'grow1')
+        t0 = time.time()
+        set_rgw_config_option('rgw_s3vector_max_concurrent_rebuilds', 4)
+        wait_for_max_concurrent_rebuilds(4)
+        _wait_for_new_finish_event(bucket_name, t0, timeout=90)
+        time.sleep(2)
+        post = get_index_stats(conn, bucket_name, index_name)
+        log.info('after blocked drift: %s', post)
+        assert post['numUnindexedRows'] == 0, (
+            f'table was starved: unindexed rows remain although APPEND is allowed: {post}')
+        assert post['numIndexSegments'] == 2, (
+            f'expected APPEND fall-through (2 segments); 1 would mean RETRAIN/REBUILD '
+            f'ran despite the ceiling; got {post}')
+        assert _memory_ceiling_events(bucket_name), \
+            'operator alert (memory_ceiling_reached event) missing'
+
+        # Phase 3: ceiling lifted -> the heavy tier resumes (full rebuild -> 1 segment)
+        set_rgw_config_option('rgw_s3vector_max_concurrent_rebuilds', 0)
+        wait_for_max_concurrent_rebuilds(0)
+        set_rgw_config_option('rgw_s3vector_index_memory_ceiling_mb', '0')
+        _put_in_batches(conn, bucket_name, index_name,
+                        generate_vectors(400, dimension), 'grow2')
+        t0 = time.time()
+        set_rgw_config_option('rgw_s3vector_max_concurrent_rebuilds', 4)
+        wait_for_max_concurrent_rebuilds(4)
+        _wait_for_new_finish_event(bucket_name, t0, timeout=120)
+        time.sleep(2)
+        post = get_index_stats(conn, bucket_name, index_name)
+        log.info('after ceiling lifted: %s', post)
+        assert post['numIndexSegments'] == 1, (
+            f'expected DRIFT_REBUILD (1 segment) once the ceiling is lifted, got {post}')
+        assert post['numUnindexedRows'] == 0, post
+    finally:
+        _reset_memory_tier_options()
+        _clean_s3_objects_for_vector_bucket(bucket_name)
+        _delete_vector_bucket(conn, bucket_name)
+
+
+def test_background_small_fragment_compact_tier():
+    """Many small per-PutVectors fragments trigger FRAGMENT_COMPACT (COMPACT + PRUNE,
+    no index change) via rgw_s3vector_index_max_small_fragments; the trigger counts
+    small fragments only (lancedb stats num_small_fragments).
+
+    No other trigger can fire here (insert ratio/abs raised, no deletes, 1 segment,
+    drift disabled), so a FINISH event with result 'success' can only come from the
+    fragment tier, whereas with the trigger disabled the same state yields 'skipped'.
+    """
+    _grant_admin_caps()
+    dimension = 16
+    conn = connection()
+    bucket_name = gen_bucket_name()
+    index_name = 'small-frag-index'
+    _ensure_s3_bucket_for_vector_bucket(bucket_name)
+    conn.create_vector_bucket(vectorBucketName=bucket_name)
+    conn.create_index(vectorBucketName=bucket_name, indexName=index_name,
+                      dataType='float32', dimension=dimension, distanceMetric='euclidean')
+    try:
+        set_rgw_config_option('rgw_s3vector_index_rebuild_cooldown', '1')
+        set_rgw_config_option('rgw_s3vector_index_drift_retrain_ratio', '0.0')
+        set_rgw_config_option('rgw_s3vector_index_drift_rebuild_ratio', '0.0')
+
+        # base index
+        set_rgw_config_option('rgw_s3vector_max_concurrent_rebuilds', 0)
+        wait_for_max_concurrent_rebuilds(0)
+        _put_in_batches(conn, bucket_name, index_name,
+                        generate_vectors(600, dimension), 'base', batch=300)
+        set_rgw_config_option('rgw_s3vector_max_concurrent_rebuilds', 4)
+        wait_for_max_concurrent_rebuilds(4)
+        stats = wait_for_index_rebuild(conn, bucket_name, index_name, timeout=90)
+        assert stats['numIndexSegments'] == 1, stats
+
+        # keep insert triggers quiet so only the fragment trigger can act
+        set_rgw_config_option('rgw_s3vector_index_insert_rebuild_ratio', '1.0')
+        set_rgw_config_option('rgw_s3vector_index_max_unindexed_abs', '5000')
+
+        def add_small_fragments(prefix, count):
+            set_rgw_config_option('rgw_s3vector_max_concurrent_rebuilds', 0)
+            wait_for_max_concurrent_rebuilds(0)
+            for n in range(count):
+                vecs = generate_vectors(5, dimension)
+                _put_in_batches(conn, bucket_name, index_name, vecs, f'{prefix}{n}')
+
+        # (a) trigger disabled: >= 8 small fragments exist but nothing may run
+        set_rgw_config_option('rgw_s3vector_index_max_small_fragments', '0')
+        add_small_fragments('a', 8)
+        t0 = time.time()
+        set_rgw_config_option('rgw_s3vector_max_concurrent_rebuilds', 4)
+        wait_for_max_concurrent_rebuilds(4)
+        ev = _wait_for_new_finish_event(bucket_name, t0, timeout=60)
+        assert ev.get('result') == 'skipped', \
+            f'fragment trigger disabled: expected skipped, got {ev}'
+
+        # (b) trigger enabled (5 <= small fragments): FRAGMENT_COMPACT runs
+        set_rgw_config_option('rgw_s3vector_index_max_small_fragments', '5')
+        add_small_fragments('b', 1)  # requeue the table
+        t0 = time.time()
+        set_rgw_config_option('rgw_s3vector_max_concurrent_rebuilds', 4)
+        wait_for_max_concurrent_rebuilds(4)
+        ev = _wait_for_new_finish_event(bucket_name, t0, timeout=90)
+        assert ev.get('result') == 'success', \
+            f'expected FRAGMENT_COMPACT success, got {ev}'
+        post = get_index_stats(conn, bucket_name, index_name)
+        assert post['numIndexSegments'] == 1, f'index must be untouched: {post}'
+        assert post['numUnindexedRows'] == 8 * 5 + 5, \
+            f'COMPACT must not change index coverage: {post}'
+
+        # (c) after compaction the small fragments are merged: a further mutation must
+        # NOT re-fire the fragment tier (the old "total fragments >= N" trigger would).
+        add_small_fragments('c', 1)
+        t0 = time.time()
+        set_rgw_config_option('rgw_s3vector_max_concurrent_rebuilds', 4)
+        wait_for_max_concurrent_rebuilds(4)
+        ev = _wait_for_new_finish_event(bucket_name, t0, timeout=60)
+        assert ev.get('result') == 'skipped', (
+            f'fragment tier re-fired right after compaction (small-fragment count '
+            f'should have dropped): {ev}')
+    finally:
+        _reset_memory_tier_options()
+        set_rgw_config_option('rgw_s3vector_index_drift_retrain_ratio', '0.25')
+        set_rgw_config_option('rgw_s3vector_index_drift_rebuild_ratio', '0.75')
+        _clean_s3_objects_for_vector_bucket(bucket_name)
+        _delete_vector_bucket(conn, bucket_name)
+
+
+def test_background_append_piggyback_compact():
+    """INSERT_APPEND no longer compacts on every cycle: it piggy-backs COMPACT (+PRUNE)
+    only when the small-fragment trigger is set, which keeps the fragment count
+    bounded under steady PutVectors ingest (where FRAGMENT_COMPACT is shaded by the
+    always-set insert trigger).  The FINISH event reports the executed tier:
+    'INSERT_APPEND' or 'INSERT_APPEND+COMPACT'.
+    """
+    _grant_admin_caps()
+    dimension = 16
+    conn = connection()
+    bucket_name = gen_bucket_name()
+    index_name = 'piggyback-index'
+    _ensure_s3_bucket_for_vector_bucket(bucket_name)
+    conn.create_vector_bucket(vectorBucketName=bucket_name)
+    conn.create_index(vectorBucketName=bucket_name, indexName=index_name,
+                      dataType='float32', dimension=dimension, distanceMetric='euclidean')
+    try:
+        set_rgw_config_option('rgw_s3vector_index_rebuild_cooldown', '1')
+        set_rgw_config_option('rgw_s3vector_index_drift_retrain_ratio', '0.0')
+        set_rgw_config_option('rgw_s3vector_index_drift_rebuild_ratio', '0.0')
+        set_rgw_config_option('rgw_s3vector_index_max_small_fragments', '0')
+
+        # base index
+        set_rgw_config_option('rgw_s3vector_max_concurrent_rebuilds', 0)
+        wait_for_max_concurrent_rebuilds(0)
+        _put_in_batches(conn, bucket_name, index_name,
+                        generate_vectors(600, dimension), 'base', batch=300)
+        set_rgw_config_option('rgw_s3vector_max_concurrent_rebuilds', 4)
+        wait_for_max_concurrent_rebuilds(4)
+        stats = wait_for_index_rebuild(conn, bucket_name, index_name, timeout=90)
+        assert stats['numIndexSegments'] == 1, stats
+
+        # any unindexed row triggers INSERT_APPEND (steady-ingest model)
+        set_rgw_config_option('rgw_s3vector_index_insert_rebuild_ratio', '1.0')
+        set_rgw_config_option('rgw_s3vector_index_max_unindexed_abs', '1')
+
+        def ingest_cycle(prefix, count):
+            """`count` PutVectors calls (>= 1 small fragment each), then let the
+            background run exactly once and return its FINISH event."""
+            set_rgw_config_option('rgw_s3vector_max_concurrent_rebuilds', 0)
+            wait_for_max_concurrent_rebuilds(0)
+            for n in range(count):
+                _put_in_batches(conn, bucket_name, index_name,
+                                generate_vectors(5, dimension), f'{prefix}{n}')
+            t0 = time.time()
+            set_rgw_config_option('rgw_s3vector_max_concurrent_rebuilds', 4)
+            wait_for_max_concurrent_rebuilds(4)
+            return _wait_for_new_finish_event(bucket_name, t0, timeout=90)
+
+        # (a) trigger disabled: APPEND only, never compacts
+        ev = ingest_cycle('a', 8)
+        assert ev.get('result') == 'success' and ev.get('tier') == 'INSERT_APPEND', ev
+
+        # (b) trigger enabled and exceeded: APPEND piggy-backs COMPACT
+        # NB: COMPACT only merges fragments covered by the same set of index segments,
+        # so a few small fragments (~#segments) remain after it; the threshold must
+        # sit comfortably above that residual or compaction would re-fire every cycle.
+        set_rgw_config_option('rgw_s3vector_index_max_small_fragments', '8')
+        ev = ingest_cycle('b', 2)
+        assert ev.get('result') == 'success' and ev.get('tier') == 'INSERT_APPEND+COMPACT', ev
+
+        # (c) small fragments were merged: the next cycles (below the threshold)
+        # append only; the count stays bounded instead of compacting every cycle
+        for n in range(2):
+            ev = ingest_cycle(f'c{n}', 1)
+            assert ev.get('result') == 'success' and ev.get('tier') == 'INSERT_APPEND', ev
+
+        # (d) crossing the threshold again compacts again
+        ev = ingest_cycle('d', 6)
+        assert ev.get('tier') == 'INSERT_APPEND+COMPACT', ev
+
+        post = get_index_stats(conn, bucket_name, index_name)
+        assert post['numIndexSegments'] >= 1, post
+    finally:
+        _reset_memory_tier_options()
+        set_rgw_config_option('rgw_s3vector_index_drift_retrain_ratio', '0.25')
+        set_rgw_config_option('rgw_s3vector_index_drift_rebuild_ratio', '0.75')
         _clean_s3_objects_for_vector_bucket(bucket_name)
         _delete_vector_bucket(conn, bucket_name)
