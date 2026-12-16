@@ -7,6 +7,7 @@
 
 #include "rgw_zone.h"
 #include "driver/rados/rgw_bucket.h"
+#include "driver/rados/rgw_percolator_bucket.h"
 #include "rgw_asio_thread.h"
 #include "rgw_reshard.h"
 #include "rgw_sal.h"
@@ -421,6 +422,29 @@ static int init_target_index(rgw::sal::RadosStore* store,
   return ret;
 }
 
+static int
+reshard_percolator_client(rgw::sal::RadosStore* store,
+                          std::shared_ptr<rados::percolator::Client>& cli_out,
+                          std::string& pool_out)
+{
+  cli_out.reset();
+  pool_out.clear();
+  if (!rgw::percolator::bucket_reshard_enabled(store->ctx())) {
+    return 0;
+  }
+  const auto& zp = store->svc()->zone->get_zone_params();
+  const std::string def_pool = !zp.control_pool.name.empty()
+      ? zp.control_pool.name
+      : zp.domain_root.name;
+  int r = rgw::percolator::ensure_bucket_client(
+      store->ctx(), store->getRados()->get_rados_handle(), def_pool,
+      cli_out, pool_out);
+  if (r < 0 || !cli_out) {
+    return (r < 0) ? r : -ERR_SERVICE_UNAVAILABLE;
+  }
+  return 0;
+}
+
 // initialize a target index layout, create its bucket index shard objects, and
 // write the target layout to the bucket instance metadata
 static int init_target_layout(rgw::sal::RadosStore* store,
@@ -466,10 +490,74 @@ static int init_target_layout(rgw::sal::RadosStore* store,
     target.gen = bucket_info.layout.target_index->gen + 1;
   }
 
+  std::shared_ptr<rados::percolator::Client> perc_cli;
+  std::string perc_pool;
+  int pcr = reshard_percolator_client(store, perc_cli, perc_pool);
+  if (pcr < 0) {
+    ldpp_dout(dpp, 0) << "ERROR: " << __func__
+        << " failed to initialize percolator client: "
+        << cpp_strerror(pcr) << dendl;
+    return pcr;
+  }
+  if (perc_cli) {
+    uint64_t allocated_gen = 0;
+    int gr = rgw::percolator::atomic_reshard_alloc_gen(
+        *perc_cli, perc_pool, bucket_info, current.gen,
+        /*allow_stale_target_recovery=*/prev.target_index.has_value(),
+        allocated_gen, /*min_target_gen=*/target.gen);
+    if (gr < 0) {
+      ldpp_dout(dpp, 0) << "ERROR: " << __func__
+          << " percolator atomic_reshard_alloc_gen failed: "
+          << cpp_strerror(gr) << dendl;
+      return gr;
+    }
+    target.gen = allocated_gen;
+  }
+
   // create the index shard objects
   int ret = init_target_index(store, bucket_info, target, fault, support_logrecord, dpp, y);
   if (ret < 0) {
     return ret;
+  }
+
+  if (perc_cli) {
+    rgw::BucketLayout next_layout = bucket_info.layout;
+    next_layout.target_index = target;
+    next_layout.resharding = support_logrecord
+        ? rgw::BucketReshardState::InLogrecord
+        : rgw::BucketReshardState::InProgress;
+    next_layout.judge_reshard_lock_time = ceph::real_clock::now();
+
+    ret = fault.check("set_target_layout");
+    if (ret == -ECANCELED) {
+      fault.clear();
+      ret = 0;
+    }
+    if (ret == 0) {
+      ret = rgw::percolator::atomic_reshard_transition(
+          *perc_cli, perc_pool, bucket_info, bucket_attrs,
+          current.gen, rgw::BucketReshardState::None,
+          /*allow_stale_target_recovery=*/prev.target_index.has_value(),
+          /*expected_target=*/std::nullopt, next_layout);
+    }
+    if (ret < 0) {
+      ldpp_dout(dpp, 0) << "ERROR: " << __func__
+          << " percolator atomic_reshard_transition failed: "
+          << cpp_strerror(ret) << dendl;
+      bucket_info.layout = std::move(prev);
+      store->svc()->bi->clean_index(dpp, y, bucket_info, target);
+      return ret;
+    }
+    bucket_info.objv_tracker.read_version.clear();
+    int mr = store->getRados()->put_bucket_instance_info(
+        bucket_info, false, real_time(), &bucket_attrs, dpp, y,
+        store->ctl()->bucket);
+    if (mr < 0) {
+      ldpp_dout(dpp, 1) << "WARNING: " << __func__
+          << " legacy bucket instance mirror failed after percolator commit: "
+          << cpp_strerror(mr) << dendl;
+    }
+    return 0;
   }
 
   // retry in case of racing writes to the bucket instance metadata
@@ -497,16 +585,22 @@ static int init_target_layout(rgw::sal::RadosStore* store,
     }
 
     if (ret == -ECANCELED) {
-      // racing write detected, read the latest bucket info and try again
+      // racing write detected, read the latest bucket info and try again.
+      // read into a copy: a failed read leaves its output half-cleared, and
+      // the cleanup below still needs the bucket id from bucket_info (#73997)
+      RGWBucketInfo latest_info;
+      std::map<std::string, bufferlist> latest_attrs;
       int ret2 = store->getRados()->get_bucket_instance_info(
-          bucket_info.bucket, bucket_info,
-          nullptr, &bucket_attrs, y, dpp);
+          bucket_info.bucket, latest_info,
+          nullptr, &latest_attrs, y, dpp);
       if (ret2 < 0) {
         ldpp_dout(dpp, 0) << "ERROR: " << __func__ << " failed to read "
             "bucket info: " << cpp_strerror(ret2) << dendl;
         ret = ret2;
         break;
       }
+      bucket_info = std::move(latest_info);
+      bucket_attrs = std::move(latest_attrs);
 
       // check that we're still in the reshard state we started in
       if (bucket_info.layout.resharding != rgw::BucketReshardState::None ||
@@ -535,8 +629,8 @@ static int init_target_layout(rgw::sal::RadosStore* store,
   return 0;
 } // init_target_layout
 
-// delete the bucket index shards associated with the target layout and remove
-// it from the bucket instance metadata
+// remove the target layout from the bucket instance metadata, then delete the
+// bucket index shards associated with it (#74686, #73997)
 static int revert_target_layout(rgw::sal::RadosStore* store,
                                 RGWBucketInfo& bucket_info,
 				std::map<std::string, bufferlist>& bucket_attrs,
@@ -544,78 +638,149 @@ static int revert_target_layout(rgw::sal::RadosStore* store,
                                 const DoutPrefixProvider* dpp, optional_yield y)
 {
   auto prev = bucket_info.layout; // make a copy for cleanup
+  if (!prev.target_index) {
+    return 0;
+  }
+  // the target layout this call is reverting. if the bucket instance
+  // metadata moves on (the reshard commits, or someone else cancels it),
+  // this target is no longer ours to delete.
+  const auto target = *prev.target_index;
 
-  // remove target index shard objects
-  int ret = store->svc()->bi->clean_index(dpp, y, bucket_info, *prev.target_index);
+  int ret = 0;
+  std::shared_ptr<rados::percolator::Client> perc_cli;
+  std::string perc_pool;
+  int pcr = reshard_percolator_client(store, perc_cli, perc_pool);
+  if (pcr < 0) {
+    ldpp_dout(dpp, 0) << "ERROR: " << __func__
+        << " failed to initialize percolator client: "
+        << cpp_strerror(pcr) << dendl;
+    return pcr;
+  }
+  if (perc_cli) {
+    rgw::BucketLayout next_layout = prev;
+    next_layout.target_index = std::nullopt;
+    next_layout.resharding = rgw::BucketReshardState::None;
+
+    ret = fault.check("revert_target_layout");
+    if (ret == -ECANCELED) {
+      fault.clear();
+      ret = 0;
+    }
+    if (ret == 0) {
+      ret = rgw::percolator::atomic_reshard_transition(
+          *perc_cli, perc_pool, bucket_info, bucket_attrs,
+          prev.current_index.gen, prev.resharding,
+          /*allow_stale_target_recovery=*/false,
+          /*expected_target=*/prev.target_index, next_layout);
+    }
+    if (ret < 0) {
+      ldpp_dout(dpp, 0) << "ERROR: " << __func__
+          << " percolator atomic_reshard_transition failed: "
+          << cpp_strerror(ret) << dendl;
+      bucket_info.layout = std::move(prev);
+      if (ret == -ENOENT) {
+        // Bucket was deleted concurrently: clean up orphaned target shards
+        // without touching deleted old shards or resurrecting bucket_info (#73997).
+        store->svc()->bi->clean_index(dpp, y, bucket_info, target);
+      }
+      return ret;
+    }
+    bucket_info.objv_tracker.read_version.clear();
+    int mr = store->getRados()->put_bucket_instance_info(
+        bucket_info, false, real_time(), &bucket_attrs, dpp, y,
+        store->ctl()->bucket);
+    if (mr < 0) {
+      ldpp_dout(dpp, 1) << "WARNING: " << __func__
+          << " legacy bucket instance mirror failed after percolator revert: "
+          << cpp_strerror(mr) << dendl;
+    }
+  } else {
+    // revert the bucket instance metadata before removing any shard objects.
+    // the version check of put_bucket_instance_info() is what proves this
+    // revert still owns the reshard. deleting the target shards first would
+    // destroy an index that a racing reshard commit has just made current (#74686).
+    static constexpr auto max_retries = 10;
+    int tries = 0;
+    do {
+      // clear target_index and resharding state
+      bucket_info.layout.target_index = std::nullopt;
+      bucket_info.layout.resharding = rgw::BucketReshardState::None;
+
+      if (ret = fault.check("revert_target_layout");
+          ret == 0) { // no fault injected, revert the bucket instance metadata
+        ret = store->getRados()->put_bucket_instance_info(bucket_info, false,
+                                                          real_time(),
+                                                          &bucket_attrs, dpp, y, store->ctl()->bucket);
+      } else if (ret == -ECANCELED) {
+        fault.clear(); // clear the fault so a retry can succeed
+      }
+
+      if (ret == -ECANCELED) {
+        // racing write detected, read the latest bucket info and try again.
+        // read into a copy: a failed read leaves its output half-cleared, and
+        // the cleanup below still needs the bucket id from bucket_info (#73997)
+        RGWBucketInfo latest_info;
+        std::map<std::string, bufferlist> latest_attrs;
+        int ret2 = store->getRados()->get_bucket_instance_info(
+            bucket_info.bucket, latest_info,
+            nullptr, &latest_attrs, y, dpp);
+        if (ret2 < 0) {
+          ldpp_dout(dpp, 0) << "ERROR: " << __func__ << " failed to read "
+              "bucket info: " << cpp_strerror(ret2) << dendl;
+          ret = ret2;
+          break;
+        }
+        bucket_info = std::move(latest_info);
+        bucket_attrs = std::move(latest_attrs);
+
+        // check that we're still in the reshard state we started in
+        if (bucket_info.layout.resharding == rgw::BucketReshardState::None) {
+          ldpp_dout(dpp, 1) << "WARNING: " << __func__ << " raced with "
+              "reshard cancel" << dendl;
+          return -ECANCELED;
+        }
+        if (bucket_info.layout.current_index != prev.current_index ||
+            bucket_info.layout.target_index != prev.target_index) {
+          ldpp_dout(dpp, 1) << "WARNING: " << __func__ << " raced with "
+              "another reshard" << dendl;
+          return -ECANCELED;
+        }
+
+        prev = bucket_info.layout; // update the copy
+      }
+      ++tries;
+    } while (ret == -ECANCELED && tries < max_retries);
+
+    if (ret < 0) {
+      ldpp_dout(dpp, 0) << "ERROR: " << __func__ << " failed to clear "
+          "target index layout in bucket info: " << cpp_strerror(ret) << dendl;
+
+      bucket_info.layout = std::move(prev);  // restore in-memory layout
+      if (ret == -ENOENT) {
+        // Bucket was deleted concurrently: clean up orphaned target shards
+        // without touching deleted old shards or resurrecting bucket_info (#73997).
+        store->svc()->bi->clean_index(dpp, y, bucket_info, target);
+      }
+      return ret;
+    }
+  }
+
+  // the bucket instance metadata no longer references the target layout, so
+  // its shard objects can be removed. failures are non-fatal: an orphaned
+  // index object is recoverable, a deleted index is not.
+  ret = store->svc()->bi->clean_index(dpp, y, bucket_info, target);
   if (ret < 0) {
     ldpp_dout(dpp, 1) << "WARNING: " << __func__ << " failed to remove "
         "target index with: " << cpp_strerror(ret) << dendl;
-    ret = 0; // non-fatal error
   }
   // trim the reshard log entries written in logrecord state
   ret = store->svc()->bi_rados->trim_reshard_log(dpp, y, bucket_info);
   if (ret < 0) {
     ldpp_dout(dpp, 1) << "WARNING: " << __func__ << " failed to trim "
         "reshard log entries: " << cpp_strerror(ret) << dendl;
-    ret = 0; // non-fatal error
-  }
-
-  // retry in case of racing writes to the bucket instance metadata
-  static constexpr auto max_retries = 10;
-  int tries = 0;
-  do {
-    // clear target_index and resharding state
-    bucket_info.layout.target_index = std::nullopt;
-    bucket_info.layout.resharding = rgw::BucketReshardState::None;
-
-    if (ret = fault.check("revert_target_layout");
-        ret == 0) { // no fault injected, revert the bucket instance metadata
-      ret = store->getRados()->put_bucket_instance_info(bucket_info, false,
-                                                        real_time(),
-                                                        &bucket_attrs, dpp, y, store->ctl()->bucket);
-    } else if (ret == -ECANCELED) {
-      fault.clear(); // clear the fault so a retry can succeed
-    }
-
-    if (ret == -ECANCELED) {
-      // racing write detected, read the latest bucket info and try again
-      int ret2 = store->getRados()->get_bucket_instance_info(
-          bucket_info.bucket, bucket_info,
-          nullptr, &bucket_attrs, y, dpp);
-      if (ret2 < 0) {
-        ldpp_dout(dpp, 0) << "ERROR: " << __func__ << " failed to read "
-            "bucket info: " << cpp_strerror(ret2) << dendl;
-        ret = ret2;
-        break;
-      }
-
-      // check that we're still in the reshard state we started in
-      if (bucket_info.layout.resharding == rgw::BucketReshardState::None) {
-        ldpp_dout(dpp, 1) << "WARNING: " << __func__ << " raced with "
-            "reshard cancel" << dendl;
-        return -ECANCELED;
-      }
-      if (bucket_info.layout.current_index != prev.current_index ||
-          bucket_info.layout.target_index != prev.target_index) {
-        ldpp_dout(dpp, 1) << "WARNING: " << __func__ << " raced with "
-            "another reshard" << dendl;
-        return -ECANCELED;
-      }
-
-      prev = bucket_info.layout; // update the copy
-    }
-    ++tries;
-  } while (ret == -ECANCELED && tries < max_retries);
-
-  if (ret < 0) {
-    ldpp_dout(dpp, 0) << "ERROR: " << __func__ << " failed to clear "
-        "target index layout in bucket info: " << cpp_strerror(ret) << dendl;
-
-    bucket_info.layout = std::move(prev);  // restore in-memory layout
-    return ret;
   }
   return 0;
-} // remove_target_layout
+} // revert_target_layout
 
 static int init_reshard(rgw::sal::RadosStore* store,
                         RGWBucketInfo& bucket_info,
@@ -685,60 +850,118 @@ static int change_reshard_state(rgw::sal::RadosStore* store,
   auto prev = bucket_info.layout; // make a copy for cleanup
   const auto current = prev.current_index;
 
-  // retry in case of racing writes to the bucket instance metadata
-  static constexpr auto max_retries = 10;
-  int tries = 0;
   int ret = 0;
-  do {
-    // update resharding state
-    bucket_info.layout.resharding = rgw::BucketReshardState::InProgress;
+  std::shared_ptr<rados::percolator::Client> perc_cli;
+  std::string perc_pool;
+  int pcr = reshard_percolator_client(store, perc_cli, perc_pool);
+  if (pcr < 0) {
+    ldpp_dout(dpp, 0) << "ERROR: " << __func__
+        << " failed to initialize percolator client: "
+        << cpp_strerror(pcr) << dendl;
+    return pcr;
+  }
+  if (perc_cli) {
+    rgw::BucketLayout next_layout = prev;
+    next_layout.resharding = rgw::BucketReshardState::InProgress;
 
-    if (ret = fault.check("change_reshard_state");
-        ret == 0) { // no fault injected, write the bucket instance metadata
-      ret = store->getRados()->put_bucket_instance_info(bucket_info, false,
-                                                        real_time(), &bucket_attrs, dpp, y, store->ctl()->bucket);
-    } else if (ret == -ECANCELED) {
-      fault.clear(); // clear the fault so a retry can succeed
-    }
-
+    ret = fault.check("change_reshard_state");
     if (ret == -ECANCELED) {
-      // racing write detected, read the latest bucket info and try again
-      int ret2 = store->getRados()->get_bucket_instance_info(
-          bucket_info.bucket, bucket_info,
-          nullptr, &bucket_attrs, y, dpp);
-      if (ret2 < 0) {
-        ldpp_dout(dpp, 0) << "ERROR: " << __func__ << " failed to read "
-            "bucket info: " << cpp_strerror(ret2) << dendl;
-        ret = ret2;
-        break;
+      fault.clear();
+      ret = 0;
+    }
+    if (ret == 0) {
+      ret = rgw::percolator::atomic_reshard_transition(
+          *perc_cli, perc_pool, bucket_info, bucket_attrs,
+          current.gen, rgw::BucketReshardState::InLogrecord,
+          /*allow_stale_target_recovery=*/false,
+          /*expected_target=*/prev.target_index, next_layout);
+    }
+    if (ret < 0) {
+      ldpp_dout(dpp, 0) << "ERROR: " << __func__
+          << " percolator atomic_reshard_transition failed: "
+          << cpp_strerror(ret) << dendl;
+      bucket_info.layout = std::move(prev);
+      if (ret != -ENOENT) {
+        int ret2 = store->svc()->bi_rados->set_reshard_status(
+            dpp, y, bucket_info, cls_rgw_reshard_status::NOT_RESHARDING);
+        if (ret2 < 0) {
+          ldpp_dout(dpp, 1) << "WARNING: " << __func__ << " failed to unblock "
+              "writes to current index objects: " << cpp_strerror(ret2) << dendl;
+        }
+      }
+      return ret;
+    }
+    bucket_info.objv_tracker.read_version.clear();
+    int mr = store->getRados()->put_bucket_instance_info(
+        bucket_info, false, real_time(), &bucket_attrs, dpp, y,
+        store->ctl()->bucket);
+    if (mr < 0) {
+      ldpp_dout(dpp, 1) << "WARNING: " << __func__
+          << " legacy bucket instance mirror failed after percolator state change: "
+          << cpp_strerror(mr) << dendl;
+    }
+  } else {
+    // retry in case of racing writes to the bucket instance metadata
+    static constexpr auto max_retries = 10;
+    int tries = 0;
+    do {
+      // update resharding state
+      bucket_info.layout.resharding = rgw::BucketReshardState::InProgress;
+
+      if (ret = fault.check("change_reshard_state");
+          ret == 0) { // no fault injected, write the bucket instance metadata
+        ret = store->getRados()->put_bucket_instance_info(bucket_info, false,
+                                                          real_time(), &bucket_attrs, dpp, y, store->ctl()->bucket);
+      } else if (ret == -ECANCELED) {
+        fault.clear(); // clear the fault so a retry can succeed
       }
 
-      // check that we're still in the reshard state we started in
-      if (bucket_info.layout.resharding != rgw::BucketReshardState::InLogrecord ||
-          bucket_info.layout.current_index != current) {
-        ldpp_dout(dpp, 1) << "WARNING: " << __func__ << " raced with "
-            "another reshard" << dendl;
-        break;
+      if (ret == -ECANCELED) {
+        // racing write detected, read the latest bucket info and try again.
+        // read into a copy so a failed -ENOENT read doesn't clobber bucket_id (#73997)
+        RGWBucketInfo latest_info;
+        std::map<std::string, bufferlist> latest_attrs;
+        int ret2 = store->getRados()->get_bucket_instance_info(
+            bucket_info.bucket, latest_info,
+            nullptr, &latest_attrs, y, dpp);
+        if (ret2 < 0) {
+          ldpp_dout(dpp, 0) << "ERROR: " << __func__ << " failed to read "
+              "bucket info: " << cpp_strerror(ret2) << dendl;
+          ret = ret2;
+          break;
+        }
+        bucket_info = std::move(latest_info);
+        bucket_attrs = std::move(latest_attrs);
+
+        // check that we're still in the reshard state we started in
+        if (bucket_info.layout.resharding != rgw::BucketReshardState::InLogrecord ||
+            bucket_info.layout.current_index != current) {
+          ldpp_dout(dpp, 1) << "WARNING: " << __func__ << " raced with "
+              "another reshard" << dendl;
+          break;
+        }
       }
+      ++tries;
+    } while (ret == -ECANCELED && tries < max_retries);
+
+    if (ret < 0) {
+      ldpp_dout(dpp, 0) << "ERROR: " << __func__ << " failed to commit "
+          "target index layout: " << cpp_strerror(ret) << dendl;
+
+      bucket_info.layout = std::move(prev); // restore in-memory layout
+
+      if (ret != -ENOENT) {
+        // unblock writes to the current index shard objects
+        int ret2 = store->svc()->bi_rados->set_reshard_status(
+            dpp, y, bucket_info, cls_rgw_reshard_status::NOT_RESHARDING);
+        if (ret2 < 0) {
+          ldpp_dout(dpp, 1) << "WARNING: " << __func__ << " failed to unblock "
+              "writes to current index objects: " << cpp_strerror(ret2) << dendl;
+          // non-fatal error
+        }
+      }
+      return ret;
     }
-    ++tries;
-  } while (ret == -ECANCELED && tries < max_retries);
-
-  if (ret < 0) {
-    ldpp_dout(dpp, 0) << "ERROR: " << __func__ << " failed to commit "
-        "target index layout: " << cpp_strerror(ret) << dendl;
-
-    bucket_info.layout = std::move(prev); // restore in-memory layout
-
-    // unblock writes to the current index shard objects
-    int ret2 = store->svc()->bi_rados->set_reshard_status(
-        dpp, y, bucket_info, cls_rgw_reshard_status::NOT_RESHARDING);
-    if (ret2 < 0) {
-      ldpp_dout(dpp, 1) << "WARNING: " << __func__ << " failed to unblock "
-          "writes to current index objects: " << cpp_strerror(ret2) << dendl;
-      // non-fatal error
-    }
-    return ret;
   }
 
   if (ret = fault.check("block_writes");
@@ -786,6 +1009,7 @@ static int commit_target_layout(rgw::sal::RadosStore* store,
                                 ReshardFaultInjector& fault,
                                 const DoutPrefixProvider *dpp, optional_yield y)
 {
+  const auto prev = bucket_info.layout;
   auto& layout = bucket_info.layout;
   const auto next_log_gen = layout.logs.empty() ? 1 :
       layout.logs.back().gen + 1;
@@ -816,7 +1040,40 @@ static int commit_target_layout(rgw::sal::RadosStore* store,
   }
 
   int ret = fault.check("commit_target_layout");
+  if (ret == -ECANCELED && rgw::percolator::bucket_reshard_enabled(store->ctx())) {
+    fault.clear();
+    ret = 0;
+  }
   if (ret == 0) { // no fault injected, write the bucket instance metadata
+    std::shared_ptr<rados::percolator::Client> perc_cli;
+    std::string perc_pool;
+    int pcr = reshard_percolator_client(store, perc_cli, perc_pool);
+    if (pcr < 0) {
+      bucket_info.layout = prev;
+      return pcr;
+    }
+    if (perc_cli) {
+      const rgw::BucketLayout committed_layout = layout;
+      bucket_info.layout = prev;
+      ret = rgw::percolator::atomic_reshard_transition(
+          *perc_cli, perc_pool, bucket_info, bucket_attrs,
+          prev.current_index.gen, rgw::BucketReshardState::InProgress,
+          /*allow_stale_target_recovery=*/false,
+          /*expected_target=*/prev.target_index, committed_layout);
+      if (ret < 0) {
+        return ret;
+      }
+      bucket_info.objv_tracker.read_version.clear();
+      int mr = store->getRados()->put_bucket_instance_info(
+          bucket_info, false, real_time(), &bucket_attrs, dpp, y,
+          store->ctl()->bucket);
+      if (mr < 0) {
+        ldpp_dout(dpp, 1) << "WARNING: " << __func__
+            << " legacy bucket instance mirror failed after percolator cutover: "
+            << cpp_strerror(mr) << dendl;
+      }
+      return 0;
+    }
     ret = store->getRados()->put_bucket_instance_info(
         bucket_info, false, real_time(), &bucket_attrs, dpp, y, store->ctl()->bucket);
   } else if (ret == -ECANCELED) {
@@ -840,16 +1097,30 @@ static int commit_reshard(rgw::sal::RadosStore* store,
   do {
     ret = commit_target_layout(store, bucket_info, bucket_attrs, fault, dpp, y);
     if (ret == -ECANCELED) {
-      // racing write detected, read the latest bucket info and try again
+      if (rgw::percolator::bucket_reshard_enabled(store->ctx())) {
+        // Percolator already retried WW-conflicts internally; -ECANCELED here
+        // means a deterministic generation or reshard-state mismatch.
+        ldpp_dout(dpp, 1) << "WARNING: " << __func__
+            << " percolator cutover aborted due to concurrent reshard or cancel"
+            << dendl;
+        return -ECANCELED;
+      }
+      // racing write detected, read the latest bucket info and try again.
+      // read into a copy: a failed read leaves its output half-cleared, and
+      // the cleanup below still needs the bucket id from bucket_info (#73997)
+      RGWBucketInfo latest_info;
+      std::map<std::string, bufferlist> latest_attrs;
       int ret2 = store->getRados()->get_bucket_instance_info(
-          bucket_info.bucket, bucket_info,
-          nullptr, &bucket_attrs, y, dpp);
+          bucket_info.bucket, latest_info,
+          nullptr, &latest_attrs, y, dpp);
       if (ret2 < 0) {
         ldpp_dout(dpp, 0) << "ERROR: " << __func__ << " failed to read "
             "bucket info: " << cpp_strerror(ret2) << dendl;
         ret = ret2;
         break;
       }
+      bucket_info = std::move(latest_info);
+      bucket_attrs = std::move(latest_attrs);
 
       // check that we're still in the reshard state we started in
       if (bucket_info.layout.resharding != rgw::BucketReshardState::InProgress) {
@@ -874,6 +1145,15 @@ static int commit_reshard(rgw::sal::RadosStore* store,
         "target index layout: " << cpp_strerror(ret) << dendl;
 
     bucket_info.layout = std::move(prev); // restore in-memory layout
+
+    if (ret == -ENOENT) {
+      // Bucket was concurrently deleted: clean up target shards without
+      // touching deleted old shards or resurrecting bucket metadata (#73997).
+      if (bucket_info.layout.target_index) {
+        store->svc()->bi->clean_index(dpp, y, bucket_info, *bucket_info.layout.target_index);
+      }
+      return ret;
+    }
 
     // unblock writes to the current index shard objects
     int ret2 = store->svc()->bi_rados->set_reshard_status(

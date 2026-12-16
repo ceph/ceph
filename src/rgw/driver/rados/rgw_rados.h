@@ -612,7 +612,7 @@ public:
   RGWReshard* reshard{nullptr};
   std::shared_ptr<RGWReshardWait> reshard_wait;
 
-  virtual ~RGWRados() = default;
+  virtual ~RGWRados();
 
   tombstone_cache_t *get_tombstone_cache() {
     return obj_tombstone_cache;

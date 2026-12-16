@@ -30,6 +30,7 @@
 #include "cls/user/cls_user_types.h"
 
 #ifdef WITH_RADOSGW_RADOS
+#include "rgw_percolator_bucket.h"
 #include "rgw_sal_rados.h"
 #endif
 
@@ -1530,11 +1531,7 @@ int RGWBucketAdminOp::link(rgw::sal::Driver* driver, RGWBucketAdminOpState& op_s
   }
 
   auto* rados = radosdriver->getRados()->get_rados_handle();
-  int r = radosdriver->ctl()->bucket->unlink_bucket(*rados, owner.id, old_bucket->get_info().bucket, y, dpp, false);
-  if (r < 0) {
-    set_err_msg(err, "could not unlink bucket from owner " + to_string(owner.id));
-    return r;
-  }
+  const rgw_owner old_owner = owner.id;
 
   // now update the user for the bucket...
   if (display_name.empty()) {
@@ -1556,13 +1553,6 @@ int RGWBucketAdminOp::link(rgw::sal::Driver* driver, RGWBucketAdminOpState& op_s
     exclusive = true;
   }
 
-  r = loc_bucket->put_info(dpp, exclusive, ceph::real_time(), y);
-  if (r < 0) {
-    set_err_msg(err, "ERROR: failed writing bucket instance info: " + cpp_strerror(-r));
-    return r;
-  }
-
-  /* link to user */
   RGWBucketEntryPoint ep;
   ep.bucket = loc_bucket->get_info().bucket;
   ep.owner = new_owner;
@@ -1571,6 +1561,84 @@ int RGWBucketAdminOp::link(rgw::sal::Driver* driver, RGWBucketAdminOpState& op_s
   rgw::sal::Attrs ep_attrs;
   rgw_ep_info ep_data{ep, ep_attrs};
 
+  if (rgw::percolator::bucket_reshard_enabled(radosdriver->ctx()) &&
+      !loc_bucket->get_info().is_vector()) {
+    const auto& zp = radosdriver->svc()->zone->get_zone_params();
+    const std::string def_pool = !zp.control_pool.name.empty()
+        ? zp.control_pool.name
+        : zp.domain_root.name;
+    std::shared_ptr<rados::percolator::Client> cli;
+    std::string perc_pool;
+    int pr = rgw::percolator::ensure_bucket_client(
+        radosdriver->ctx(), rados, def_pool, cli, perc_pool);
+    if (pr < 0 || !cli) {
+      pr = (pr < 0) ? pr : -ERR_SERVICE_UNAVAILABLE;
+      set_err_msg(err, "failed to initialize percolator client for relink: " + cpp_strerror(-pr));
+      return pr;
+    }
+    pr = rgw::percolator::atomic_relink_bucket(
+        *cli, perc_pool, old_owner, old_bucket->get_info().bucket,
+        new_owner, loc_bucket->get_info(), loc_bucket->get_attrs(),
+        ep, ep_attrs);
+    if (pr < 0) {
+      set_err_msg(err, "failed atomic percolator relink: " + cpp_strerror(-pr));
+      return pr;
+    }
+
+    auto get_owner_obj = [&](const rgw_owner& o) {
+      return std::visit(fu2::overload(
+          [&](const rgw_user& uid) {
+            return radosdriver->svc()->user->get_buckets_obj(uid);
+          },
+          [&](const rgw_account_id& aid) {
+            return rgwrados::account::get_buckets_obj(zp, aid);
+          }), o);
+    };
+
+    (void)rgwrados::buckets::remove(dpp, y, *rados, get_owner_obj(old_owner),
+                                    old_bucket->get_info().bucket);
+    loc_bucket->get_info().objv_tracker.read_version.clear();
+    int r = radosdriver->getRados()->put_bucket_instance_info(
+        loc_bucket->get_info(), exclusive, ceph::real_time(),
+        &loc_bucket->get_attrs(), dpp, y, radosdriver->ctl()->bucket);
+    if (r < 0) {
+      ldpp_dout(dpp, 0) << "WARNING: legacy put_bucket_instance_info during percolator relink failed: r=" << r << dendl;
+    }
+    (void)rgwrados::buckets::add(dpp, y, *rados, get_owner_obj(new_owner),
+                                 loc_bucket->get_info().bucket,
+                                 loc_bucket->get_info().creation_time);
+    r = radosdriver->ctl()->bucket->store_bucket_entrypoint_info(
+        loc_bucket->get_info().bucket, ep, y, dpp,
+        RGWBucketCtl::Bucket::PutParams()
+            .set_attrs(&ep_attrs)
+            .set_objv_tracker(&ep_data.ep_objv));
+    if (r < 0) {
+      ldpp_dout(dpp, 0) << "WARNING: legacy store_bucket_entrypoint_info during percolator relink failed: r=" << r << dendl;
+    }
+    if (*loc_bucket != *old_bucket) {
+      (void)radosdriver->ctl()->bucket->remove_bucket_entrypoint_info(
+          old_bucket->get_key(), y, dpp,
+          RGWBucketCtl::Bucket::RemoveParams().set_objv_tracker(&ep_data.ep_objv));
+      (void)radosdriver->ctl()->bucket->remove_bucket_instance_info(
+          old_bucket->get_key(), old_bucket->get_info(), y, dpp,
+          RGWBucketCtl::BucketInstance::RemoveParams().set_objv_tracker(&ep_data.ep_objv));
+    }
+    return 0;
+  }
+
+  int r = radosdriver->ctl()->bucket->unlink_bucket(*rados, old_owner, old_bucket->get_info().bucket, y, dpp, false);
+  if (r < 0) {
+    set_err_msg(err, "could not unlink bucket from owner " + to_string(old_owner));
+    return r;
+  }
+
+  r = loc_bucket->put_info(dpp, exclusive, ceph::real_time(), y);
+  if (r < 0) {
+    set_err_msg(err, "ERROR: failed writing bucket instance info: " + cpp_strerror(-r));
+    return r;
+  }
+
+  /* link to user */
   r = radosdriver->ctl()->bucket->link_bucket(*rados, new_owner, loc_bucket->get_info().bucket, loc_bucket->get_info().creation_time, y, dpp, true, &ep_data);
   if (r < 0) {
     set_err_msg(err, "failed to relink bucket");
@@ -3934,6 +4002,25 @@ int RGWBucketCtl::set_bucket_instance_attrs(RGWBucketInfo& bucket_info,
       }
   }
 
+  if (rgw::percolator::bucket_reshard_enabled(cct) && !bucket_info.is_vector() &&
+      !bucket.bucket_id.empty()) {
+    std::shared_ptr<rados::percolator::Client> cli;
+    std::string perc_pool;
+    int pr = rgw::percolator::get_bucket_client(cct, cli, perc_pool);
+    if (pr < 0 || !cli) {
+      return (pr < 0) ? pr : -ERR_SERVICE_UNAVAILABLE;
+    }
+    pr = rgw::percolator::atomic_update_bucket_instance(
+        *cli, perc_pool, bucket_info, &attrs, ceph::real_clock::now(), false);
+    if (pr < 0) {
+      return pr;
+    }
+    bucket_info.objv_tracker.read_version.clear();
+    if (objv_tracker) {
+      objv_tracker->read_version.clear();
+    }
+  }
+
   return store_bucket_instance_info(bucket,
                                     bucket_info,
                                     y,
@@ -3994,6 +4081,28 @@ int RGWBucketCtl::link_bucket(librados::Rados& rados,
     }
   }
 
+  if (rgw::percolator::bucket_reshard_enabled(cct) &&
+      get_user_buckets_obj == &RGWSI_User::get_buckets_obj) {
+    const auto& zp = svc.zone->get_zone_params();
+    const std::string def_pool = !zp.control_pool.name.empty()
+        ? zp.control_pool.name
+        : zp.domain_root.name;
+    std::shared_ptr<rados::percolator::Client> cli;
+    std::string perc_pool;
+    int pr = rgw::percolator::ensure_bucket_client(
+        cct, &rados, def_pool, cli, perc_pool);
+    if (pr < 0 || !cli) {
+      return (pr < 0) ? pr : -ERR_SERVICE_UNAVAILABLE;
+    }
+    pr = rgw::percolator::atomic_link_bucket(
+        *cli, perc_pool, owner, bucket, creation_time, update_entrypoint,
+        update_entrypoint ? &ep : nullptr,
+        update_entrypoint ? pattrs : nullptr);
+    if (pr < 0) {
+      return pr;
+    }
+  }
+
   const auto& buckets_obj = get_owner_buckets_obj(svc.user, svc.zone, owner);
   ret = rgwrados::buckets::add(dpp, y, rados, buckets_obj,
                                bucket, creation_time);
@@ -4034,6 +4143,33 @@ int RGWBucketCtl::unlink_bucket(librados::Rados& rados, const rgw_owner& owner,
                                 const rgw_bucket& bucket, optional_yield y,
                                 const DoutPrefixProvider *dpp, bool update_entrypoint)
 {
+  bool perc_bucket_id_replaced = false;
+  if (rgw::percolator::bucket_reshard_enabled(cct) &&
+      get_user_buckets_obj == &RGWSI_User::get_buckets_obj) {
+    const auto& zp = svc.zone->get_zone_params();
+    const std::string def_pool = !zp.control_pool.name.empty()
+        ? zp.control_pool.name
+        : zp.domain_root.name;
+    std::shared_ptr<rados::percolator::Client> cli;
+    std::string perc_pool;
+    int pr = rgw::percolator::ensure_bucket_client(
+        cct, &rados, def_pool, cli, perc_pool);
+    if (pr < 0 || !cli) {
+      return (pr < 0) ? pr : -ERR_SERVICE_UNAVAILABLE;
+    }
+    pr = rgw::percolator::atomic_unlink_bucket(
+        *cli, perc_pool, owner, bucket, update_entrypoint,
+        &perc_bucket_id_replaced);
+    if (pr < 0) {
+      return pr;
+    }
+    if (perc_bucket_id_replaced) {
+      // Bucket name has already been recreated with a different bucket_id;
+      // skip legacy removal so we never clobber the new bucket's listing.
+      return 0;
+    }
+  }
+
   const auto& buckets_obj = get_owner_buckets_obj(svc.user, svc.zone, owner);
   int ret = rgwrados::buckets::remove(dpp, y, rados, buckets_obj, bucket);
   if (ret < 0) {

@@ -14,6 +14,7 @@
 #include "rgw_metadata_lister.h"
 #include "rgw_string.h"
 #include "driver/rados/rgw_tools.h"
+#include "driver/rados/rgw_percolator_bucket.h"
 #include "rgw_zone.h"
 
 #define dout_subsys ceph_subsys_rgw
@@ -194,6 +195,39 @@ int RGWSI_Bucket_SObj::read_bucket_entrypoint_info(const string& key,
                                                    boost::optional<obj_version> refresh_version)
 {
   const rgw_pool& pool = get_entrypoint_pool();
+
+  if (rgw::percolator::bucket_reshard_enabled(cct) &&
+      pool == svc.zone->get_zone_params().domain_root) {
+    std::shared_ptr<rados::percolator::Client> cli;
+    std::string perc_pool;
+    int cr = rgw::percolator::get_bucket_client(cct, cli, perc_pool);
+    if (cr < 0 || !cli) {
+      ldpp_dout(dpp, 0) << "ERROR: percolator client unavailable in read_bucket_entrypoint_info("
+                        << key << "): " << cr << dendl;
+      return (cr < 0) ? cr : -ERR_SERVICE_UNAVAILABLE;
+    }
+    std::string tenant, name;
+    rgw::percolator::parse_entrypoint_meta_key(key, tenant, name);
+    rgw::percolator::ReadState st = rgw::percolator::ReadState::ABSENT;
+    int pr = rgw::percolator::read_bucket_ep(
+        *cli, perc_pool, tenant, name, entry_point, pattrs, pmtime, st);
+    if (pr < 0) {
+      ldpp_dout(dpp, 0) << "ERROR: percolator read_bucket_ep(" << key
+                        << ") failed: " << pr << dendl;
+      return pr;
+    }
+    if (st == rgw::percolator::ReadState::FOUND) {
+      if (objv_tracker) {
+        objv_tracker->clear();
+      }
+      return 0;
+    }
+    if (st == rgw::percolator::ReadState::DELETED) {
+      return -ENOENT;
+    }
+    // ReadState::ABSENT -> upgrade-safe fallback to legacy RADOS object
+  }
+
   bufferlist bl;
   int ret = rgw_get_system_obj(svc.sysobj, pool, key, bl,
                                objv_tracker, pmtime, y, dpp,
@@ -266,13 +300,44 @@ int RGWSI_Bucket_SObj::read_bucket_instance_info(const string& key,
   string cache_key("bi/");
   cache_key.append(key);
 
+  if (rgw::percolator::bucket_reshard_enabled(cct) &&
+      get_entrypoint_pool() == svc.zone->get_zone_params().domain_root) {
+    const std::string bucket_id = rgw::percolator::parse_bi_meta_key_bucket_id(key);
+    if (!bucket_id.empty()) {
+      std::shared_ptr<rados::percolator::Client> cli;
+      std::string perc_pool;
+      int cr = rgw::percolator::get_bucket_client(cct, cli, perc_pool);
+      if (cr < 0 || !cli) {
+        ldpp_dout(dpp, 0) << "ERROR: percolator client unavailable in read_bucket_instance_info("
+                          << key << "): " << cr << dendl;
+        return (cr < 0) ? cr : -ERR_SERVICE_UNAVAILABLE;
+      }
+      rgw::percolator::ReadState st = rgw::percolator::ReadState::ABSENT;
+      int pr = rgw::percolator::read_bucket_inst(
+          *cli, perc_pool, bucket_id, info, pattrs, pmtime, st);
+      if (pr < 0) {
+        ldpp_dout(dpp, 0) << "ERROR: percolator read_bucket_inst(" << key
+                          << ") failed: " << pr << dendl;
+        return pr;
+      }
+      if (st == rgw::percolator::ReadState::FOUND) {
+        return 0;
+      }
+      if (st == rgw::percolator::ReadState::DELETED) {
+        binfo_cache->invalidate(cache_key);
+        return -ENOENT;
+      }
+      // ReadState::ABSENT -> upgrade-safe fallback to legacy RADOS/cache
+    }
+  }
+
   if (auto e = binfo_cache->find(cache_key)) {
     if (refresh_version &&
         e->info.objv_tracker.read_version.compare(&(*refresh_version))) {
       ldpp_dout(dpp, -1) << "WARNING: The bucket info cache is inconsistent. This is "
         << "a failure that should be debugged. I am a nice machine, "
         << "so I will try to recover." << dendl;
-      binfo_cache->invalidate(key);
+      binfo_cache->invalidate(cache_key);
     } else {
       *info = e->info;
       if (pattrs)
@@ -373,6 +438,102 @@ int RGWSI_Bucket_SObj::read_bucket_info(const rgw_bucket& bucket,
   string bucket_entry = get_entrypoint_meta_key(bucket);
   string cache_key("b/");
   cache_key.append(bucket_entry);
+
+  if (rgw::percolator::bucket_reshard_enabled(cct) &&
+      get_entrypoint_pool() == svc.zone->get_zone_params().domain_root) {
+    std::shared_ptr<rados::percolator::Client> cli;
+    std::string perc_pool;
+    int cr = rgw::percolator::get_bucket_client(cct, cli, perc_pool);
+    if (cr < 0 || !cli) {
+      ldpp_dout(dpp, 0) << "ERROR: percolator client unavailable in read_bucket_info("
+                        << bucket_entry << "): " << cr << dendl;
+      return (cr < 0) ? cr : -ERR_SERVICE_UNAVAILABLE;
+    }
+
+    enum class PercBucketReadResult {
+      ABSENT,
+      FOUND,
+      DELETED,
+    };
+    PercBucketReadResult res = PercBucketReadResult::ABSENT;
+    RGWBucketInfo perc_info;
+    map<string, bufferlist> perc_attrs;
+    real_time perc_mtime;
+
+    int pr = rgw::percolator::bucket_run_read_txn(
+        *cli, [&](rados::percolator::Txn& txn) -> int {
+          res = PercBucketReadResult::ABSENT;
+          bufferlist ep_bl;
+          rgw::percolator::ReadState ep_st = rgw::percolator::ReadState::ABSENT;
+          int gr = rgw::percolator::txn_get_state(
+              txn, perc_pool, rgw::percolator::bucket_ep_oid(bucket),
+              "ep", ep_bl, ep_st);
+          if (gr < 0) {
+            return gr;
+          }
+          if (ep_st == rgw::percolator::ReadState::DELETED) {
+            res = PercBucketReadResult::DELETED;
+            return 0;
+          }
+          if (ep_st == rgw::percolator::ReadState::FOUND) {
+            RGWBucketEntryPoint ep;
+            gr = rgw::percolator::decode_ep_record(ep_bl, &ep);
+            if (gr < 0) {
+              return gr;
+            }
+            if (ep.has_bucket_info) {
+              perc_info = ep.old_bucket_info;
+              perc_info.bucket.tenant = bucket.tenant;
+              res = PercBucketReadResult::FOUND;
+              return 0;
+            }
+            if (!ep.bucket.bucket_id.empty()) {
+              bufferlist inst_bl;
+              rgw::percolator::ReadState inst_st = rgw::percolator::ReadState::ABSENT;
+              gr = rgw::percolator::txn_get_state(
+                  txn, perc_pool, rgw::percolator::bucket_inst_oid(ep.bucket.bucket_id),
+                  "inst", inst_bl, inst_st);
+              if (gr < 0) {
+                return gr;
+              }
+              if (inst_st == rgw::percolator::ReadState::FOUND) {
+                gr = rgw::percolator::decode_inst_record(
+                    inst_bl, &perc_info, pattrs ? &perc_attrs : nullptr,
+                    pmtime ? &perc_mtime : nullptr);
+                if (gr < 0) {
+                  return gr;
+                }
+                res = PercBucketReadResult::FOUND;
+                return 0;
+              }
+              if (inst_st == rgw::percolator::ReadState::DELETED) {
+                res = PercBucketReadResult::DELETED;
+                return 0;
+              }
+            }
+          }
+          return 0;
+        });
+    if (pr < 0) {
+      return pr;
+    }
+    if (res == PercBucketReadResult::DELETED) {
+      binfo_cache->invalidate(cache_key);
+      info->bucket = bucket;
+      return -ENOENT;
+    }
+    if (res == PercBucketReadResult::FOUND) {
+      *info = std::move(perc_info);
+      if (pattrs) {
+        *pattrs = std::move(perc_attrs);
+      }
+      if (pmtime) {
+        *pmtime = perc_mtime;
+      }
+      return 0;
+    }
+    // ReadState::ABSENT -> upgrade-safe fallback to legacy RADOS/cache
+  }
 
   if (auto e = binfo_cache->find(cache_key)) {
     bool found_version = (bucket.bucket_id.empty() ||

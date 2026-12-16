@@ -1,18 +1,24 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
 // vim: ts=8 sw=2 sts=2 expandtab ft=cpp
 
+#include <cerrno>
+#include <cstdlib>
 #include <time.h>
 #include <random>
 #include <thread>
 #include <boost/asio/steady_timer.hpp>
 #include <fmt/chrono.h>
 #include "common/ceph_time.h"
+#include "common/config.h"
 #include "rgw_bucket_logging.h"
 #include "rgw_bucket_logging_types.h"
 #include "rgw_xml.h"
 #include "rgw_sal.h"
 #include "rgw_op.h"
 #include "rgw_auth_s3.h"
+#ifdef WITH_RADOSGW_RADOS
+#include "driver/rados/rgw_percolator_bucket.h"
+#endif
 #include <boost/lexical_cast.hpp>
 
 #define dout_subsys ceph_subsys_rgw
@@ -920,8 +926,116 @@ int update_bucket_logging_sources(const DoutPrefixProvider* dpp, rgw::sal::Drive
   return update_bucket_logging_sources(dpp, target_bucket, src_bucket_id, add, y);
 }
 
+static uint64_t get_max_logging_source_buckets(const DoutPrefixProvider* dpp) {
+  if (const char* v = std::getenv("RGW_BUCKET_LOGGING_MAX_SOURCE_BUCKETS"); v && *v) {
+    char* end = nullptr;
+    unsigned long long parsed = std::strtoull(v, &end, 10);
+    if (end != v && end && *end == '\0') {
+      return static_cast<uint64_t>(parsed);
+    }
+  }
+  if (dpp && dpp->get_cct() &&
+      dpp->get_cct()->_conf.find_option("rgw_bucket_logging_max_source_buckets")) {
+    return dpp->get_cct()->_conf.get_val<uint64_t>(
+        "rgw_bucket_logging_max_source_buckets");
+  }
+  return 50000ULL;
+}
+
 int update_bucket_logging_sources(const DoutPrefixProvider* dpp, std::unique_ptr<rgw::sal::Bucket>& bucket, const rgw_bucket& src_bucket_id, bool add, optional_yield y) {
-  return retry_raced_bucket_write(dpp, bucket.get(), [dpp, &bucket, &src_bucket_id, add, y] {
+  const uint64_t max_sources = get_max_logging_source_buckets(dpp);
+
+#ifdef WITH_RADOSGW_RADOS
+  if (rgw::percolator::bucket_reshard_enabled(dpp) && bucket &&
+      !bucket->get_info().is_vector() &&
+      !bucket->get_bucket_id().empty()) {
+    std::shared_ptr<rados::percolator::Client> cli;
+    std::string perc_pool;
+    int cr = rgw::percolator::get_bucket_client(dpp->get_cct(), cli, perc_pool);
+    if (cr < 0 || !cli) {
+      ldpp_dout(dpp, 0) << "ERROR: percolator client unavailable in update_bucket_logging_sources"
+        << " for logging bucket '" << bucket->get_key() << "': ret = " << cr << dendl;
+      return (cr < 0) ? cr : -ERR_SERVICE_UNAVAILABLE;
+    }
+    const std::string& log_bucket_id = bucket->get_bucket_id();
+    const std::string src_key = src_bucket_id.get_key();
+    bool changed = false;
+    uint64_t cur_count = 0;
+    int pr = rgw::percolator::atomic_update_bucket_logging_source(
+        *cli, perc_pool, log_bucket_id, src_key, add, max_sources,
+        &changed, &cur_count);
+    if (pr == -ENOSPC) {
+      ldpp_dout(dpp, 1) << "ERROR: logging bucket '" << bucket->get_key()
+        << "' already has " << cur_count
+        << " source buckets (limit max_sources=" << max_sources << ")" << dendl;
+      return -ENOSPC;
+    }
+    if (pr < 0) {
+      ldpp_dout(dpp, 1) << "ERROR: percolator atomic_update_bucket_logging_source"
+        << " failed for logging bucket '" << bucket->get_key()
+        << "' source '" << src_bucket_id << "': ret = " << pr << dendl;
+      return pr;
+    }
+
+    // Atomically keep RGW_ATTR_BUCKET_LOGGING_SOURCES on the log bucket
+    // instance synchronized so bucket_deletion_cleanup() and attr readers
+    // observe every registered source with zero lost updates (#74846).
+    int attr_rc = 0;
+    if (rgw::percolator::try_percolator_modify_bucket(
+            dpp, bucket.get(), y,
+            [dpp, &bucket, &src_bucket_id, add](
+                RGWBucketInfo&, rgw::sal::Attrs& cur_attrs) -> int {
+              auto iter = cur_attrs.find(RGW_ATTR_BUCKET_LOGGING_SOURCES);
+              if (iter == cur_attrs.end()) {
+                if (!add) {
+                  return 1; // no-op
+                }
+                source_buckets sources{src_bucket_id};
+                bufferlist bl;
+                ceph::encode(sources, bl);
+                cur_attrs.emplace(RGW_ATTR_BUCKET_LOGGING_SOURCES, std::move(bl));
+                return 0;
+              }
+              source_buckets sources;
+              try {
+                auto bl_it = iter->second.cbegin();
+                ceph::decode(sources, bl_it);
+              } catch (const buffer::error& err) {
+                ldpp_dout(dpp, 1) << "ERROR: failed to decode logging sources attribute '"
+                  << RGW_ATTR_BUCKET_LOGGING_SOURCES << "' for bucket '"
+                  << bucket->get_key() << "' when updating logging sources. error: "
+                  << err.what() << dendl;
+                return -EIO;
+              }
+              if (add) {
+                if (!sources.insert(src_bucket_id).second) {
+                  return 1; // already present
+                }
+              } else if (sources.erase(src_bucket_id) == 0) {
+                return 1; // already absent
+              }
+              bufferlist bl;
+              ceph::encode(sources, bl);
+              iter->second = std::move(bl);
+              return 0;
+            },
+            attr_rc)) {
+      if (attr_rc < 0) {
+        ldpp_dout(dpp, 1) << "ERROR: failed to update logging sources attribute '"
+          << RGW_ATTR_BUCKET_LOGGING_SOURCES << "' on logging bucket '"
+          << bucket->get_key() << "', ret = " << attr_rc << dendl;
+        if (changed) {
+          (void)rgw::percolator::atomic_update_bucket_logging_source(
+              *cli, perc_pool, log_bucket_id, src_key, !add, 0);
+        }
+        return attr_rc;
+      }
+    }
+    return 0;
+  }
+#endif
+
+  return retry_raced_bucket_write(dpp, bucket.get(), [dpp, &bucket, &src_bucket_id, add, max_sources, y] {
     auto& attrs = bucket->get_attrs();
     auto iter = attrs.find(RGW_ATTR_BUCKET_LOGGING_SOURCES);
     if (iter == attrs.end()) {
@@ -938,20 +1052,35 @@ int update_bucket_logging_sources(const DoutPrefixProvider* dpp, std::unique_ptr
     }
     try {
       source_buckets sources;
-      ceph::decode(sources, iter->second);
-      if ((add && sources.insert(src_bucket_id).second) ||
-          (!add && sources.erase(src_bucket_id) > 0)) {
-        bufferlist bl;
-        ceph::encode(sources, bl);
-        iter->second = std::move(bl);
-        return bucket->merge_and_store_attrs(dpp, attrs, y);
+      auto bl_it = iter->second.cbegin();
+      ceph::decode(sources, bl_it);
+      if (add) {
+        // Enforce the limit only when inserting a new source. Re-adding an
+        // existing source is a no-op and must not fail (#74846).
+        if (max_sources > 0 &&
+            sources.find(src_bucket_id) == sources.end() &&
+            sources.size() >= max_sources) {
+          ldpp_dout(dpp, 1) << "ERROR: logging bucket '" << bucket->get_key()
+            << "' already has " << sources.size()
+            << " source buckets (limit max_sources=" << max_sources << ")" << dendl;
+          return -ENOSPC;
+        }
+        if (!sources.insert(src_bucket_id).second) {
+          // already present
+          return 0;
+        }
+      } else if (sources.erase(src_bucket_id) == 0) {
+        return 0;
       }
+      bufferlist bl;
+      ceph::encode(sources, bl);
+      iter->second = std::move(bl);
+      return bucket->merge_and_store_attrs(dpp, attrs, y);
     } catch (buffer::error& err) {
       ldpp_dout(dpp, 5) << "WARNING: failed to decode logging sources attribute '" << RGW_ATTR_BUCKET_LOGGING_SOURCES
         << "' for bucket '" << bucket->get_key() << "' when updating logging sources. error: " << err.what() << dendl;
+      return -EIO;
     }
-    // no change
-    return 0;
   }, y);
 }
 

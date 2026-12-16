@@ -50,6 +50,7 @@
 #include "rgw_multi.h"
 #include "rgw_obj_types.h"
 #include "rgw_oidc_provider.h"
+#include "rgw_percolator_bucket.h"
 #include "rgw_rados.h"
 #include "rgw_rest_bucket.h"
 #include "rgw_rest_config.h"
@@ -184,6 +185,134 @@ int RadosStore::list_buckets(const DoutPrefixProvider* dpp,
     return ret;
   }
 
+  if (rgw::percolator::bucket_reshard_enabled(ctx())) {
+    const auto& zp = svc()->zone->get_zone_params();
+    const std::string def_pool = !zp.control_pool.name.empty()
+        ? zp.control_pool.name
+        : zp.domain_root.name;
+    std::shared_ptr<rados::percolator::Client> cli;
+    std::string perc_pool;
+    int pr = rgw::percolator::ensure_bucket_client(
+        ctx(), &rados, def_pool, cli, perc_pool);
+    if (pr < 0 || !cli) {
+      return (pr < 0) ? pr : -ERR_SERVICE_UNAVAILABLE;
+    }
+
+    const std::string acct_oid = rgw::percolator::acct_buckets_oid(owner);
+    std::map<std::string, RGWBucketEnt> merged;
+    pr = rgw::percolator::bucket_run_read_txn(
+        *cli, [&](rados::percolator::Txn& txn) -> int {
+          merged.clear();
+          std::map<std::string, bufferlist> perc_items;
+          std::string start_after;
+          bool more = false;
+          do {
+            std::map<std::string, bufferlist> page;
+            more = false;
+            int sr = txn.scan(perc_pool, acct_oid, "b:", page, 10000,
+                              start_after, &more);
+            if (sr < 0) {
+              if (sr == -EAGAIN || sr == -ESTALE) {
+                return sr;
+              }
+              return rgw::percolator::map_bucket_backend_error(sr);
+            }
+            if (page.empty()) {
+              break;
+            }
+            start_after = page.rbegin()->first;
+            for (auto& [k, v] : page) {
+              perc_items.emplace(k, std::move(v));
+            }
+          } while (more);
+
+          for (const auto& src_ent : listing.buckets) {
+            RGWBucketEnt ent = src_ent;
+            const std::string lk = rgw::percolator::bucket_list_key(ent.bucket);
+            if (auto pit = perc_items.find(lk); pit != perc_items.end()) {
+              rgw::percolator::PercolatorOwnerBucketEntry pent;
+              if (rgw::percolator::decode_owner_bucket_entry(pit->second, pent) == 0) {
+                ent.bucket = pent.bucket;
+                if (!ceph::real_clock::is_zero(pent.creation_time)) {
+                  ent.creation_time = pent.creation_time;
+                }
+              }
+              merged[ent.bucket.name] = std::move(ent);
+              continue;
+            }
+            // Not in live Percolator scan: check if authoritatively deleted or
+            // transferred to another owner vs pre-upgrade legacy bucket.
+            bufferlist tmp_bl;
+            rgw::percolator::ReadState acct_st = rgw::percolator::ReadState::ABSENT;
+            int gr = rgw::percolator::txn_get_state(
+                txn, perc_pool, acct_oid, lk, tmp_bl, acct_st);
+            if (gr < 0) {
+              return gr;
+            }
+            if (acct_st == rgw::percolator::ReadState::DELETED) {
+              continue;
+            }
+            bufferlist ep_bl;
+            rgw::percolator::ReadState ep_st = rgw::percolator::ReadState::ABSENT;
+            gr = rgw::percolator::txn_get_state(
+                txn, perc_pool, rgw::percolator::bucket_ep_oid(ent.bucket),
+                "ep", ep_bl, ep_st);
+            if (gr < 0) {
+              return gr;
+            }
+            if (ep_st == rgw::percolator::ReadState::DELETED) {
+              continue;
+            }
+            if (ep_st == rgw::percolator::ReadState::FOUND) {
+              RGWBucketEntryPoint ep;
+              if (rgw::percolator::decode_ep_record(ep_bl, &ep) == 0 &&
+                  ep.owner != owner) {
+                continue;
+              }
+            }
+            // Pre-upgrade legacy bucket (ABSENT in Percolator) -> preserve
+            merged[ent.bucket.name] = std::move(ent);
+          }
+
+          // Include any Percolator-committed buckets not yet mirrored to legacy
+          for (const auto& [lk, raw] : perc_items) {
+            rgw::percolator::PercolatorOwnerBucketEntry pent;
+            if (rgw::percolator::decode_owner_bucket_entry(raw, pent) != 0) {
+              continue;
+            }
+            if (pent.bucket.tenant != tenant) {
+              continue;
+            }
+            if (!marker.empty() && pent.bucket.name <= marker) {
+              continue;
+            }
+            if (!end_marker.empty() && pent.bucket.name > end_marker) {
+              continue;
+            }
+            if (merged.find(pent.bucket.name) == merged.end()) {
+              RGWBucketEnt ent;
+              ent.bucket = std::move(pent.bucket);
+              ent.creation_time = pent.creation_time;
+              merged[ent.bucket.name] = std::move(ent);
+            }
+          }
+          return 0;
+        });
+    if (pr < 0) {
+      return pr;
+    }
+
+    listing.buckets.clear();
+    listing.next_marker.clear();
+    for (auto& [name, ent] : merged) {
+      if (listing.buckets.size() >= max) {
+        listing.next_marker = listing.buckets.back().bucket.name;
+        break;
+      }
+      listing.buckets.push_back(std::move(ent));
+    }
+  }
+
   if (need_stats) {
     ret = ctl()->bucket->read_buckets_stats(listing.buckets, y, dpp);
     if (ret < 0 && ret != -ENOENT) {
@@ -219,7 +348,9 @@ int RadosBucket::create(const DoutPrefixProvider* dpp,
      * client about a name conflict.
      */
     if (info.owner != params.owner) {
-      return -ERR_BUCKET_EXISTS;
+      // Under Percolator, return -EEXIST (HTTP 409 BucketAlreadyExists) so
+      // cross-owner concurrent CreateBucket races are never collapsed into 200 OK.
+      return rgw::percolator::bucket_reshard_enabled(store->ctx()) ? -EEXIST : -ERR_BUCKET_EXISTS;
     }
     // prevent re-creation with different index type or shard count
     if ((params.index_type && *params.index_type !=
@@ -1007,6 +1138,76 @@ int RadosBucket::chown(const DoutPrefixProvider* dpp,
                        const rgw_owner& new_owner,
                        const std::string& new_owner_name,
                        optional_yield y) {
+  if (rgw::percolator::bucket_reshard_enabled(store->ctx()) && !info.is_vector()) {
+    const rgw_owner old_owner = info.owner;
+
+    // Update ACLOwner in memory before committing atomically
+    if (auto i = attrs.find(RGW_ATTR_ACL); i != attrs.end()) {
+      try {
+        auto p = i->second.cbegin();
+
+        RGWAccessControlPolicy policy;
+        decode(policy, p);
+
+        chown_acl(new_owner, new_owner_name, policy);
+
+        bufferlist bl;
+        encode(policy, bl);
+
+        i->second = std::move(bl);
+      } catch (const buffer::error&) {
+        // not fatal
+      }
+    }
+
+    librados::Rados& rados = *store->getRados()->get_rados_handle();
+    const auto& zp = store->svc()->zone->get_zone_params();
+    const std::string def_pool = !zp.control_pool.name.empty()
+        ? zp.control_pool.name
+        : zp.domain_root.name;
+    std::shared_ptr<rados::percolator::Client> cli;
+    std::string perc_pool;
+    int pr = rgw::percolator::ensure_bucket_client(
+        store->ctx(), &rados, def_pool, cli, perc_pool);
+    if (pr < 0 || !cli) {
+      return (pr < 0) ? pr : -ERR_SERVICE_UNAVAILABLE;
+    }
+    mtime = ceph::real_clock::now();
+    pr = rgw::percolator::atomic_chown_bucket(
+        *cli, perc_pool, old_owner, new_owner, info, attrs, mtime);
+    if (pr < 0) {
+      return pr;
+    }
+
+    // Mirror to legacy RADOS bucket objects + mdlog
+    if (old_owner != new_owner) {
+      const rgw_raw_obj old_obj =
+          get_owner_buckets_obj(store->svc()->user, store->svc()->zone, old_owner);
+      (void)rgwrados::buckets::remove(dpp, y, rados, old_obj, info.bucket);
+    }
+    const rgw_raw_obj new_obj =
+        get_owner_buckets_obj(store->svc()->user, store->svc()->zone, new_owner);
+    int r = rgwrados::buckets::add(dpp, y, rados, new_obj, info.bucket, get_creation_time());
+    if (r < 0) {
+      ldpp_dout(dpp, 0) << "WARNING: legacy buckets::add during percolator chown failed: r=" << r << dendl;
+    }
+    RGWBucketEntryPoint ep;
+    ep.bucket = info.bucket;
+    ep.owner = new_owner;
+    ep.creation_time = get_creation_time();
+    ep.linked = true;
+    RGWObjVersionTracker ep_ot;
+    r = store->ctl()->bucket->store_bucket_entrypoint_info(
+        info.bucket, ep, y, dpp,
+        RGWBucketCtl::Bucket::PutParams().set_objv_tracker(&ep_ot));
+    if (r < 0) {
+      ldpp_dout(dpp, 0) << "WARNING: legacy store_bucket_entrypoint_info during percolator chown failed: r=" << r << dendl;
+    }
+    info.objv_tracker.read_version.clear();
+    return store->getRados()->put_bucket_instance_info(
+        info, false, mtime, &attrs, dpp, y, store->ctl()->bucket);
+  }
+
   // unlink from the owner, but don't update the entrypoint until link()
   int r = this->unlink(dpp, info.owner, y, false);
   if (r < 0) {
@@ -1047,6 +1248,29 @@ int RadosBucket::chown(const DoutPrefixProvider* dpp,
 int RadosBucket::put_info(const DoutPrefixProvider* dpp, bool exclusive, ceph::real_time _mtime, optional_yield y)
 {
   mtime = _mtime;
+  if (rgw::percolator::bucket_reshard_enabled(store->ctx()) &&
+      !info.is_vector() && !info.bucket.bucket_id.empty()) {
+    if (!rgw::percolator::ScopedSkipBucketInstanceMirror::consume(&info)) {
+      librados::Rados* rados = store->getRados()->get_rados_handle();
+      const auto& zp = store->svc()->zone->get_zone_params();
+      const std::string def_pool = !zp.control_pool.name.empty()
+          ? zp.control_pool.name
+          : zp.domain_root.name;
+      std::shared_ptr<rados::percolator::Client> cli;
+      std::string perc_pool;
+      int pr = rgw::percolator::ensure_bucket_client(
+          store->ctx(), rados, def_pool, cli, perc_pool);
+      if (pr < 0 || !cli) {
+        return (pr < 0) ? pr : -ERR_SERVICE_UNAVAILABLE;
+      }
+      pr = rgw::percolator::atomic_update_bucket_instance(
+          *cli, perc_pool, info, &attrs, mtime, exclusive);
+      if (pr < 0) {
+        return pr;
+      }
+      info.objv_tracker.read_version.clear();
+    }
+  }
   return store->getRados()->put_bucket_instance_info(info, exclusive, mtime, &attrs, dpp, y, store->ctl()->bucket);
 }
 

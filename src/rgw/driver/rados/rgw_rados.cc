@@ -30,6 +30,7 @@
 #include "rgw_sal.h"
 #include "rgw_zone.h"
 #include "rgw_cache.h"
+#include "rgw_percolator_bucket.h"
 #include "rgw_acl.h"
 #include "rgw_acl_s3.h" /* for dumping s3policy in debug log */
 #include "rgw_aio_throttle.h"
@@ -1233,6 +1234,13 @@ void RGWRados::finalize()
   }
 
   delete index_completion_manager;
+
+  rgw::percolator::shutdown_bucket_client(&rados);
+}
+
+RGWRados::~RGWRados()
+{
+  rgw::percolator::shutdown_bucket_client(&rados);
 }
 
 /** 
@@ -1386,6 +1394,37 @@ int RGWRados::init_complete(const DoutPrefixProvider *dpp, optional_yield y, rgw
   auto& zonegroup = svc.zone->get_zonegroup();
   auto& zone_params = svc.zone->get_zone_params();
   auto& zone = svc.zone->get_zone();
+
+  {
+    const std::string def_pool = !zone_params.control_pool.name.empty()
+        ? zone_params.control_pool.name
+        : zone_params.domain_root.name;
+    rgw::percolator::register_bucket_rados(&rados, def_pool);
+    if (rgw::percolator::bucket_reshard_enabled(cct)) {
+      const std::string target_pool_name =
+          rgw::percolator::resolve_bucket_pool(cct, def_pool);
+      if (target_pool_name.empty()) {
+        ldpp_dout(dpp, 0) << "ERROR: rgw_percolator_bucket_reshard enabled but no "
+                             "rgw_percolator_pool or zone control_pool configured" << dendl;
+      } else {
+        librados::IoCtx ioctx;
+        int pr = open_pool_ctx(dpp, rgw_pool(target_pool_name), ioctx, true, false);
+        if (pr < 0) {
+          ldpp_dout(dpp, 0) << "ERROR: failed to open Percolator bucket pool "
+                            << target_pool_name << " ret=" << pr << dendl;
+        } else {
+          std::shared_ptr<rados::percolator::Client> perc_cli;
+          std::string perc_pool;
+          pr = rgw::percolator::ensure_bucket_client(
+              cct, &rados, def_pool, perc_cli, perc_pool);
+          if (pr < 0) {
+            ldpp_dout(dpp, 0) << "ERROR: failed to initialize Percolator bucket client ret="
+                              << pr << dendl;
+          }
+        }
+      }
+    }
+  }
 
   binfo_cache = new RGWChainedCacheImpl<bucket_info_entry>;
   binfo_cache->init(svc.cache);
@@ -2610,12 +2649,77 @@ int RGWRados::create_bucket(const DoutPrefixProvider* dpp,
       }
     }
 
+    bool perc_committed = false;
+    std::shared_ptr<rados::percolator::Client> perc_cli;
+    std::string perc_pool;
+    if (rgw::percolator::bucket_reshard_enabled(cct)) {
+      const auto& zp = svc.zone->get_zone_params();
+      const std::string def_pool = !zp.control_pool.name.empty()
+          ? zp.control_pool.name
+          : zp.domain_root.name;
+      int pr = rgw::percolator::ensure_bucket_client(
+          cct, get_rados_handle(), def_pool, perc_cli, perc_pool);
+      if (pr < 0 || !perc_cli) {
+        if (zone_placement) {
+          std::ignore = svc.bi->clean_index(dpp, y, info, info.layout.current_index);
+        }
+        return (pr < 0) ? pr : -ERR_SERVICE_UNAVAILABLE;
+      }
+    }
+
+    if (perc_cli) {
+      RGWBucketEntryPoint perc_ep;
+      perc_ep.bucket = info.bucket;
+      perc_ep.owner = info.owner;
+      perc_ep.creation_time = info.creation_time;
+      perc_ep.linked = true;
+      std::optional<RGWBucketInfo> existing_info;
+      ret = rgw::percolator::atomic_create_bucket(
+          *perc_cli, perc_pool, info, perc_ep, attrs, ceph::real_time(),
+          &existing_info);
+      if (ret == -EEXIST) {
+        if (zone_placement) {
+          int r = svc.bi->clean_index(dpp, y, info, info.layout.current_index);
+          if (r < 0) {
+            ldpp_dout(dpp, 0) << "WARNING: could not remove bucket index (r=" << r << ")" << dendl;
+          }
+        }
+        if (existing_info) {
+          info = std::move(*existing_info);
+          return -EEXIST;
+        }
+        RGWBucketInfo orig_info;
+        int r = get_bucket_info(&svc, bucket.tenant, bucket.name, orig_info, NULL, y, dpp, ctl.bucket);
+        if (r == -ENOENT) {
+          continue;
+        }
+        if (r < 0) {
+          ldpp_dout(dpp, 0) << "get_bucket_info returned " << r << dendl;
+          return r;
+        }
+        info = std::move(orig_info);
+        return -EEXIST;
+      }
+      if (ret < 0) {
+        if (zone_placement) {
+          std::ignore = svc.bi->clean_index(dpp, y, info, info.layout.current_index);
+        }
+        return ret;
+      }
+      perc_committed = true;
+    }
+
     constexpr bool exclusive = true;
     ret = put_linked_bucket_info(info, exclusive, ceph::real_time(), pep_objv, &attrs, true, dpp, y, ctl.bucket);
     if (ret == -ECANCELED) {
       ret = -EEXIST;
     }
     if (ret == -EEXIST) {
+      if (perc_committed && perc_cli) {
+        // Pre-upgrade legacy bucket existed in RADOS; roll back our Percolator commit.
+        (void)rgw::percolator::atomic_compensate_create_bucket(
+            *perc_cli, perc_pool, info.bucket, info.owner);
+      }
        /* we need to reread the info and return it, caller will have a use for it */
       RGWBucketInfo orig_info;
       int r = get_bucket_info(&svc, bucket.tenant, bucket.name, orig_info, NULL, y, dpp, ctl.bucket);
@@ -2628,7 +2732,7 @@ int RGWRados::create_bucket(const DoutPrefixProvider* dpp,
       }
 
       /* only remove it if it's a different bucket instance */
-      if (orig_info.bucket.bucket_id != bucket.bucket_id) {
+      if (orig_info.bucket.bucket_id != info.bucket.bucket_id) {
         if (zone_placement) {
           r = svc.bi->clean_index(dpp, y, info, info.layout.current_index);
           if (r < 0) {
@@ -6633,11 +6737,47 @@ int RGWRados::delete_bucket(RGWBucketInfo& bucket_info, std::map<std::string, bu
     }
   }
  
+  bool perc_deleted = false;
+  if (rgw::percolator::bucket_reshard_enabled(cct)) {
+    const auto& zp = svc.zone->get_zone_params();
+    const std::string def_pool = !zp.control_pool.name.empty()
+        ? zp.control_pool.name
+        : zp.domain_root.name;
+    std::shared_ptr<rados::percolator::Client> cli;
+    std::string perc_pool;
+    int pr = rgw::percolator::ensure_bucket_client(
+        cct, get_rados_handle(), def_pool, cli, perc_pool);
+    if (pr < 0 || !cli) {
+      return (pr < 0) ? pr : -ERR_SERVICE_UNAVAILABLE;
+    }
+    std::optional<rgw::BucketLayout> latest_layout;
+    std::optional<rgw_owner> latest_owner;
+    pr = rgw::percolator::atomic_delete_bucket(
+        *cli, perc_pool, bucket_info, remove_ep, &latest_layout, &latest_owner);
+    if (pr < 0) {
+      return pr;
+    }
+    perc_deleted = true;
+    if (latest_layout) {
+      if (latest_layout->target_index) {
+        std::ignore = svc.bi->clean_index(dpp, y, bucket_info, *latest_layout->target_index);
+      }
+      if (latest_layout->current_index != bucket_info.layout.current_index) {
+        // Concurrent reshard committed before delete: clean old shards too
+        std::ignore = svc.bi->clean_index(dpp, y, bucket_info, bucket_info.layout.current_index);
+        bucket_info.layout.current_index = latest_layout->current_index;
+      }
+    }
+    if (latest_owner) {
+      bucket_info.owner = *latest_owner;
+    }
+  }
+
   if (remove_ep) {
     r = ctl.bucket->remove_bucket_entrypoint_info(bucket_info.bucket, y, dpp,
                                                   RGWBucketCtl::Bucket::RemoveParams()
                                                   .set_objv_tracker(&objv_tracker));
-    if (r < 0)
+    if (r < 0 && !(perc_deleted && r == -ENOENT))
       return r;
   }
 
@@ -8660,6 +8800,101 @@ int RGWRados::Object::Read::range_to_ofs(uint64_t obj_size, int64_t &ofs, int64_
   return 0;
 }
 
+// Refresh bucket_info after a bucket-index shard op returns -ENOENT during
+// reshard cutover or concurrent bucket deletion (fixes PR #66553).
+// Returns 0 when bucket_info advanced (caller should re-init BucketShard and
+// retry), -ENOENT when the bucket was deleted / replaced / unchanged, or any
+// other negative error from metadata refresh.
+static int refresh_bucket_info_on_enoent(RGWRados* store,
+                                         RGWBucketInfo& bucket_info,
+                                         const rgw_bucket& fallback_bucket,
+                                         optional_yield y,
+                                         const DoutPrefixProvider* dpp)
+{
+  const rgw_bucket& target_bucket =
+      !bucket_info.bucket.bucket_id.empty() ? bucket_info.bucket : fallback_bucket;
+  const std::string orig_bucket_id = target_bucket.bucket_id;
+  const uint64_t orig_gen = bucket_info.layout.current_index.gen;
+  const auto orig_reshard_state = bucket_info.layout.resharding;
+  const obj_version rv = bucket_info.objv_tracker.read_version;
+
+  if (rgw::percolator::bucket_reshard_enabled(store->ctx()) && !orig_bucket_id.empty()) {
+    std::shared_ptr<rados::percolator::Client> cli;
+    std::string perc_pool;
+    int cr = rgw::percolator::get_bucket_client(store->ctx(), cli, perc_pool);
+    if (cr < 0 || !cli) {
+      return (cr < 0) ? cr : -ERR_SERVICE_UNAVAILABLE;
+    }
+    RGWBucketInfo perc_info;
+    rgw::percolator::ReadState inst_st = rgw::percolator::ReadState::ABSENT;
+    int pr = rgw::percolator::read_bucket_inst(
+        *cli, perc_pool, orig_bucket_id, &perc_info, nullptr, nullptr, inst_st);
+    if (pr < 0) {
+      return pr;
+    }
+    if (inst_st == rgw::percolator::ReadState::DELETED) {
+      ldpp_dout(dpp, 10) << __func__ << ": percolator reports bucket deleted ("
+                         << orig_bucket_id << "), propagating ENOENT" << dendl;
+      return -ENOENT;
+    }
+    if (inst_st == rgw::percolator::ReadState::FOUND) {
+      rgw::percolator::PercolatorReshardGenRecord gen_rec;
+      rgw::percolator::ReadState gen_st = rgw::percolator::ReadState::ABSENT;
+      int gr = rgw::percolator::read_bucket_reshard_gen(
+          *cli, perc_pool, orig_bucket_id, gen_rec, gen_st);
+      if (gr < 0) {
+        return gr;
+      }
+      if (gen_st == rgw::percolator::ReadState::DELETED) {
+        return -ENOENT;
+      }
+      if (perc_info.layout.current_index.gen == orig_gen &&
+          perc_info.layout.resharding == rgw::BucketReshardState::None) {
+        ldpp_dout(dpp, 10) << __func__ << ": percolator generation unchanged ("
+                           << orig_gen << "), propagating ENOENT" << dendl;
+        return -ENOENT;
+      }
+      bucket_info = std::move(perc_info);
+      return 0;
+    }
+  }
+
+  RGWBucketInfo refreshed;
+  int rr = 0;
+  if (!orig_bucket_id.empty()) {
+    auto params = RGWBucketCtl::BucketInstance::GetParams();
+    if (!rv.empty()) {
+      params.set_refresh_version(rv);
+    }
+    rr = store->ctl.bucket->read_bucket_instance_info(
+        target_bucket, &refreshed, y, dpp, params);
+  } else {
+    refreshed = bucket_info;
+    rr = store->try_refresh_bucket_info(refreshed, nullptr, dpp, y,
+                                        nullptr, store->ctl.bucket);
+  }
+  if (rr < 0) {
+    ldpp_dout(dpp, 10) << __func__ << ": bucket info refresh after ENOENT returned "
+                       << rr << ", aborting retry" << dendl;
+    return rr;
+  }
+  if (!orig_bucket_id.empty() && refreshed.bucket.bucket_id != orig_bucket_id) {
+    ldpp_dout(dpp, 10) << __func__ << ": bucket_id changed (" << orig_bucket_id
+                       << " -> " << refreshed.bucket.bucket_id
+                       << "), aborting retry" << dendl;
+    return -ENOENT;
+  }
+  if (refreshed.layout.current_index.gen == orig_gen &&
+      refreshed.layout.resharding == orig_reshard_state &&
+      refreshed.layout.resharding == rgw::BucketReshardState::None) {
+    ldpp_dout(dpp, 10) << __func__ << ": bucket generation unchanged (" << orig_gen
+                       << ") after ENOENT refresh, propagating ENOENT" << dendl;
+    return -ENOENT;
+  }
+  bucket_info = std::move(refreshed);
+  return 0;
+}
+
 int RGWRados::Bucket::UpdateIndex::guard_reshard(const DoutPrefixProvider *dpp, const rgw_obj& obj_instance, BucketShard **pbs, std::function<int(BucketShard *)> call, optional_yield y)
 {
   RGWRados *store = target->get_store();
@@ -8677,8 +8912,18 @@ int RGWRados::Bucket::UpdateIndex::guard_reshard(const DoutPrefixProvider *dpp, 
 
     r = call(bs);
     if (r == -ENOENT) {
-      ldpp_dout(dpp, 10) << "ENOENT in guard_reshard(), likely bucket resharding, retrying" << dendl;
+      ldpp_dout(dpp, 10) << "ENOENT in guard_reshard(), refreshing bucket_info before retry" << dendl;
+      int rr = refresh_bucket_info_on_enoent(store, target->bucket_info,
+                                             target->get_bucket(), y, dpp);
+      if (rr < 0) {
+        return rr;
+      }
       invalidate_bs();
+      int bsr = bs->init(dpp, target->bucket_info, obj_instance, y);
+      if (bsr < 0) {
+        return bsr;
+      }
+      bs_initialized = true;
       continue;
     }
 
@@ -8705,7 +8950,8 @@ int RGWRados::Bucket::UpdateIndex::guard_reshard(const DoutPrefixProvider *dpp, 
 
     ldpp_dout(dpp, 20) << "reshard completion identified. obj=" << obj_instance.key << dendl;
     i = 0; /* resharding is finished, make sure we can retry */
-    invalidate_bs();
+    // block_while_resharding already refreshed target->bucket_info and re-init'd bs
+    bs_initialized = true;
   } // for loop
 
   if (r < 0) {
@@ -9438,16 +9684,30 @@ int RGWRados::guard_reshard(const DoutPrefixProvider *dpp,
   const rgw_obj *pobj = &obj_instance;
   int r = 0;
 
+  bool need_bs_init = true;
   for (int i = 0; i < NUM_RESHARD_RETRIES; ++i) {
-    r = bs->init(pobj->bucket, *pobj, nullptr /* no RGWBucketInfo */, dpp, y);
-    if (r < 0) {
-      ldpp_dout(dpp, 5) << "bs.init() returned ret=" << r << dendl;
-      return r;
+    if (need_bs_init) {
+      const rgw_bucket& init_bucket =
+          !pobj->bucket.bucket_id.empty() ? pobj->bucket : bucket_info.bucket;
+      r = bs->init(init_bucket, *pobj, &bucket_info, dpp, y);
+      if (r < 0) {
+        ldpp_dout(dpp, 5) << "bs.init() returned ret=" << r << dendl;
+        return r;
+      }
+      need_bs_init = false;
     }
 
     r = call(bs);
     if (r == -ENOENT) {
-      ldpp_dout(dpp, 10) << "ENOENT in guard_reshard(), likely bucket resharding, retrying" << dendl;
+      ldpp_dout(dpp, 10) << "ENOENT in guard_reshard(), refreshing bucket_info before retry" << dendl;
+      int rr = refresh_bucket_info_on_enoent(this, bucket_info, pobj->bucket, y, dpp);
+      if (rr < 0) {
+        return rr;
+      }
+      int bsr = bs->init(dpp, bucket_info, *pobj, y);
+      if (bsr < 0) {
+        return bsr;
+      }
       continue;
     }
     if (r != -ERR_BUSY_RESHARDING) {
@@ -9592,14 +9852,32 @@ int RGWRados::block_while_resharding(RGWRados::BucketShard *bs,
   // error code
   auto fetch_new_bucket_info =
     [this, bs, &obj_instance, &bucket_info, &bucket_attrs, &y, dpp](const std::string& log_tag) -> int {
-    int ret = get_bucket_info(&svc, bs->bucket.tenant, bs->bucket.name,
-			      bucket_info, nullptr, y, dpp, ctl.bucket, &bucket_attrs);
+    const std::string orig_bucket_id = bucket_info.bucket.bucket_id;
+    RGWBucketInfo refreshed = bucket_info;
+    int ret = 0;
+    if (!orig_bucket_id.empty() && !bucket_info.objv_tracker.read_version.empty()) {
+      ret = ctl.bucket->read_bucket_instance_info(
+          bucket_info.bucket, &refreshed, y, dpp,
+          RGWBucketCtl::BucketInstance::GetParams()
+              .set_attrs(&bucket_attrs)
+              .set_refresh_version(bucket_info.objv_tracker.read_version));
+    } else {
+      ret = get_bucket_info(&svc, bs->bucket.tenant, bs->bucket.name,
+                            refreshed, nullptr, y, dpp, ctl.bucket, &bucket_attrs);
+    }
     if (ret < 0) {
       ldpp_dout(dpp, 0) << __func__ <<
 	" ERROR: failed to refresh bucket info after reshard at " <<
 	log_tag << ": " << cpp_strerror(-ret) << dendl;
       return ret;
     }
+    if (!orig_bucket_id.empty() && refreshed.bucket.bucket_id != orig_bucket_id) {
+      ldpp_dout(dpp, 10) << __func__ <<
+        " INFO: bucket_id changed during reshard wait (" << orig_bucket_id
+        << " -> " << refreshed.bucket.bucket_id << "), returning ENOENT" << dendl;
+      return -ENOENT;
+    }
+    bucket_info = std::move(refreshed);
 
     ret = bs->init(dpp, bucket_info, obj_instance, y);
     if (ret < 0) {
@@ -9695,6 +9973,9 @@ int RGWRados::block_while_resharding(RGWRados::BucketShard *bs,
 	  ldpp_dout(dpp, 0) << __func__ <<
 	    " ERROR: failed to update bucket info before clear resharding for bucket " <<
 	    bucket_id << dendl;
+          if (ret == -ENOENT) {
+            return -ENOENT;
+          }
           continue; // try again
         }
 
@@ -11000,15 +11281,41 @@ int RGWRados::try_refresh_bucket_info(RGWBucketInfo& info,
                                       RGWBucketCtl* bucket_ctl)
 {
   rgw_bucket bucket = info.bucket;
+  const std::string orig_bucket_id = info.bucket.bucket_id;
   bucket.bucket_id.clear();
 
   auto rv = info.objv_tracker.read_version;
 
-  return bucket_ctl->read_bucket_info(bucket, &info, y, dpp,
-				      RGWBucketCtl::BucketInstance::GetParams()
-				      .set_mtime(pmtime)
-				      .set_attrs(pattrs)
-				      .set_refresh_version(rv));
+  RGWBucketInfo new_info;
+  ceph::real_time mtime;
+  map<string, bufferlist> attrs;
+  int r = bucket_ctl->read_bucket_info(bucket, &new_info, y, dpp,
+				       RGWBucketCtl::BucketInstance::GetParams()
+				       .set_mtime(&mtime)
+				       .set_attrs(&attrs)
+				       .set_refresh_version(rv));
+  if (r == -ENOENT) {
+    return -ERR_NO_SUCH_BUCKET; // deleted meanwhile
+  }
+  if (r < 0) {
+    return r;
+  }
+  // the bucket is re-read by name, and the name may now belong to a bucket
+  // created after this one was deleted: the caller's request was checked
+  // against this instance, so don't hand it another one (#74615)
+  if (!orig_bucket_id.empty() && new_info.bucket.bucket_id != orig_bucket_id) {
+    ldpp_dout(dpp, 5) << "bucket " << bucket << " was replaced by instance "
+        << new_info.bucket.bucket_id << " (was " << orig_bucket_id << ")" << dendl;
+    return -ERR_NO_SUCH_BUCKET;
+  }
+  info = std::move(new_info);
+  if (pmtime) {
+    *pmtime = mtime;
+  }
+  if (pattrs) {
+    *pattrs = std::move(attrs);
+  }
+  return 0;
 }
 
 int RGWRados::put_bucket_instance_info(RGWBucketInfo& info, bool exclusive,

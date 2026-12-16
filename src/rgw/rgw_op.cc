@@ -43,6 +43,9 @@
 #include "rgw_acl_s3.h"
 #include "rgw_acl_swift.h"
 #include "driver/rados/rgw_user.h"
+#ifdef WITH_RADOSGW_RADOS
+#include "driver/rados/rgw_percolator_bucket.h"
+#endif
 #include "rgw_bucket.h"
 #include "rgw_log.h"
 #include "rgw_multi.h"
@@ -3424,6 +3427,7 @@ void RGWSetBucketVersioning::execute(optional_yield y)
   }
 
   bool cur_mfa_status = s->bucket->get_info().mfa_enabled();
+  const bool req_mfa_set_status = mfa_set_status;
 
   mfa_set_status &= (mfa_status != cur_mfa_status);
 
@@ -3456,28 +3460,74 @@ void RGWSetBucketVersioning::execute(optional_yield y)
 
   bool modified = mfa_set_status;
 
-  op_ret = retry_raced_bucket_write(this, s->bucket.get(), [&] {
-      if (mfa_set_status) {
-        if (mfa_status) {
-          s->bucket->get_info().flags |= BUCKET_MFA_ENABLED;
-        } else {
-          s->bucket->get_info().flags &= ~BUCKET_MFA_ENABLED;
-        }
-      }
-
+  auto apply_versioning = [&](RGWBucketInfo& cur_info) -> int {
+    // Re-check ObjectLock and MFA against the exact committed snapshot on
+    // every retry (#74613).
+    if (cur_info.obj_lock_enabled() && versioning_status != VersioningEnabled) {
+      s->err.message = "bucket versioning cannot be disabled on buckets with object lock enabled";
+      ldpp_dout(this, 4) << "ERROR: " << s->err.message << dendl;
+      return -ERR_INVALID_BUCKET_STATE;
+    }
+    const bool snap_mfa_enabled = cur_info.mfa_enabled();
+    const bool snap_mfa_set = req_mfa_set_status && (mfa_status != snap_mfa_enabled);
+    if (snap_mfa_set && !s->mfa_verified) {
+      return -ERR_MFA_REQUIRED;
+    }
+    if (snap_mfa_enabled && !s->mfa_verified) {
+      bool changes_versioning = false;
       if (versioning_status == VersioningEnabled) {
-	s->bucket->get_info().flags |= BUCKET_VERSIONED;
-	s->bucket->get_info().flags &= ~BUCKET_VERSIONS_SUSPENDED;
-        modified = true;
+        changes_versioning = (cur_info.flags & BUCKET_VERSIONS_SUSPENDED) != 0;
       } else if (versioning_status == VersioningSuspended) {
-	s->bucket->get_info().flags |= (BUCKET_VERSIONED | BUCKET_VERSIONS_SUSPENDED);
-        modified = true;
-      } else {
-	return op_ret;
+        changes_versioning = (cur_info.flags & BUCKET_VERSIONS_SUSPENDED) == 0;
       }
-      s->bucket->set_attrs(rgw::sal::Attrs(s->bucket_attrs));
-      return s->bucket->put_info(this, false, real_time(), y);
-    }, y);
+      if (changes_versioning) {
+        return -ERR_MFA_REQUIRED;
+      }
+    }
+
+    if (snap_mfa_set) {
+      if (mfa_status) {
+        cur_info.flags |= BUCKET_MFA_ENABLED;
+      } else {
+        cur_info.flags &= ~BUCKET_MFA_ENABLED;
+      }
+      modified = true;
+    }
+
+    if (versioning_status == VersioningEnabled) {
+      cur_info.flags |= BUCKET_VERSIONED;
+      cur_info.flags &= ~BUCKET_VERSIONS_SUSPENDED;
+      modified = true;
+    } else if (versioning_status == VersioningSuspended) {
+      cur_info.flags |= (BUCKET_VERSIONED | BUCKET_VERSIONS_SUSPENDED);
+      modified = true;
+    } else {
+      return 1; // no-op
+    }
+    return 0;
+  };
+
+  bool handled_perc = false;
+#ifdef WITH_RADOSGW_RADOS
+  handled_perc = rgw::percolator::try_percolator_modify_bucket(
+      this, s->bucket.get(), y,
+      [&](RGWBucketInfo& cur_info, rgw::sal::Attrs&) -> int {
+        return apply_versioning(cur_info);
+      },
+      op_ret);
+#endif
+  if (!handled_perc) {
+    op_ret = retry_raced_bucket_write(this, s->bucket.get(), [&] {
+        int r = apply_versioning(s->bucket->get_info());
+        if (r < 0) {
+          return r;
+        }
+        if (r > 0) {
+          return 0;
+        }
+        return s->bucket->put_info(this, false, real_time(), y);
+      }, y);
+  }
 
   if (!modified) {
     return;
@@ -4119,67 +4169,98 @@ int put_swift_bucket_metadata(const DoutPrefixProvider* dpp,
                               std::optional<std::string> swift_ver_location,
                               const std::set<std::string>& rmattr_names,
                               optional_yield y) {
-  std::map<std::string, ceph::bufferlist> attrs;
-  int op_ret = rgw_get_request_metadata(dpp, s->cct, s->info, attrs, false);
+  std::map<std::string, ceph::bufferlist> req_attrs;
+  int op_ret = rgw_get_request_metadata(dpp, s->cct, s->info, req_attrs, false);
   if (op_ret < 0) {
     return op_ret;
   }
 
+  auto mutate_swift = [&](RGWBucketInfo& cur_info,
+                          std::map<std::string, ceph::bufferlist>& cur_attrs) -> int {
+    /* A raced write is retried on the reloaded/committed bucket. Rebuild
+     * everything from cur_attrs: s->bucket_attrs and s->bucket_acl are
+     * request-start copies, and writing them back would revert a concurrent
+     * change (#74538, #73800). */
+    auto attrs = req_attrs;
+
+    /* Encode special metadata first as we're using std::map::emplace under
+     * the hood. This method will add the new items only if the map doesn't
+     * contain such keys yet. */
+    if (has_policy) {
+      RGWAccessControlPolicy new_policy = policy;
+      if (s->dialect.compare("swift") == 0) {
+        RGWAccessControlPolicy cur_acl = s->bucket_acl;
+        if (auto i = cur_attrs.find(RGW_ATTR_ACL); i != cur_attrs.end()) {
+          try {
+            auto p = i->second.cbegin();
+            decode(cur_acl, p);
+          } catch (const buffer::error&) {
+            ldpp_dout(dpp, 0) << "ERROR: failed to decode bucket acl" << dendl;
+            return -EIO;
+          }
+        }
+        rgw::swift::merge_policy(policy_rw_mask, cur_acl, new_policy);
+      }
+      buffer::list bl;
+      new_policy.encode(bl);
+      attrs.emplace(RGW_ATTR_ACL, std::move(bl));
+    }
+
+    if (has_cors) {
+      buffer::list bl;
+      cors_config.encode(bl);
+      attrs.emplace(RGW_ATTR_CORS, std::move(bl));
+    }
+
+    /* It's supposed that following functions WILL NOT change any
+     * special attributes (like RGW_ATTR_ACL) if they are already
+     * present in attrs. */
+    prepare_add_del_attrs(cur_attrs, rmattr_names, attrs);
+    populate_with_generic_attrs(s, attrs);
+
+    /* According to the Swift's behaviour and its container_quota
+     * WSGI middleware implementation: anyone with write permissions
+     * is able to set the bucket quota. This stays in contrast to
+     * account quotas that can be set only by clients holding
+     * reseller admin privileges. */
+    int ret = filter_out_quota_info(attrs, rmattr_names, cur_info.quota);
+    if (ret < 0) {
+      return ret;
+    }
+
+    if (swift_ver_location) {
+      cur_info.swift_ver_location = *swift_ver_location;
+      cur_info.swift_versioning = (!swift_ver_location->empty());
+    }
+
+    /* Web site of Swift API. */
+    filter_out_website(attrs, rmattr_names, cur_info.website_conf);
+    cur_info.has_website = !cur_info.website_conf.is_empty();
+
+    cur_attrs = std::move(attrs);
+    return 0;
+  };
+
+#ifdef WITH_RADOSGW_RADOS
+  int perc_ret = 0;
+  if (rgw::percolator::try_percolator_modify_bucket(
+          dpp, s->bucket.get(), y, mutate_swift, perc_ret)) {
+    return perc_ret;
+  }
+#endif
+
   return retry_raced_bucket_write(
       dpp, s->bucket.get(),
-      [s, has_policy, policy_rw_mask, &policy, cors_config, has_cors, &attrs,
-       dpp, rmattr_names, swift_ver_location] {
-        /* Encode special metadata first as we're using std::map::emplace under
-         * the hood. This method will add the new items only if the map doesn't
-         * contain such keys yet. */
-        if (has_policy) {
-          if (s->dialect.compare("swift") == 0) {
-            rgw::swift::merge_policy(policy_rw_mask, s->bucket_acl, policy);
-          }
-          buffer::list bl;
-          policy.encode(bl);
-          attrs.emplace(RGW_ATTR_ACL, std::move(bl));
-        }
-
-        if (has_cors) {
-          buffer::list bl;
-          cors_config.encode(bl);
-          attrs.emplace(RGW_ATTR_CORS, std::move(bl));
-        }
-
-        /* It's supposed that following functions WILL NOT change any
-         * special attributes (like RGW_ATTR_ACL) if they are already
-         * present in attrs. */
-        prepare_add_del_attrs(s->bucket_attrs, rmattr_names, attrs);
-        populate_with_generic_attrs(s, attrs);
-
-        /* According to the Swift's behaviour and its container_quota
-         * WSGI middleware implementation: anyone with write permissions
-         * is able to set the bucket quota. This stays in contrast to
-         * account quotas that can be set only by clients holding
-         * reseller admin privileges. */
-        int ret = filter_out_quota_info(attrs, rmattr_names,
-                                        s->bucket->get_info().quota);
+      [s, dpp, &mutate_swift] {
+        std::map<std::string, ceph::bufferlist> attrs = s->bucket->get_attrs();
+        int ret = mutate_swift(s->bucket->get_info(), attrs);
         if (ret < 0) {
           return ret;
         }
-
-        if (swift_ver_location) {
-          s->bucket->get_info().swift_ver_location = *swift_ver_location;
-          s->bucket->get_info().swift_versioning =
-              (!swift_ver_location->empty());
-        }
-
-        /* Web site of Swift API. */
-        filter_out_website(attrs, rmattr_names,
-                           s->bucket->get_info().website_conf);
-        s->bucket->get_info().has_website =
-            !s->bucket->get_info().website_conf.is_empty();
-
         /* Setting attributes also stores the provided bucket info. Due
          * to this fact, the new quota settings can be serialized with
          * the same call. */
-        s->bucket->set_attrs(attrs);
+        s->bucket->set_attrs(std::move(attrs));
         constexpr bool exclusive = false;  // overwrite
         constexpr ceph::real_time no_set_mtime{};
         return s->bucket->put_info(dpp, exclusive, no_set_mtime, s->yield);
@@ -7372,12 +7453,41 @@ void RGWPutLC::execute(optional_yield y)
     return;
   }
 
-  op_ret = driver->get_rgwlc()->set_bucket_config(this, y, s->bucket.get(),
-                                                  s->bucket_attrs, &new_config);
-  if (op_ret < 0) {
-    return;
+#ifdef WITH_RADOSGW_RADOS
+  {
+    bufferlist lc_bl;
+    new_config.encode(lc_bl);
+    if (rgw::percolator::try_percolator_modify_bucket(
+            this, s->bucket.get(), y,
+            [this, &lc_bl](RGWBucketInfo& cur_info, rgw::sal::Attrs& cur_attrs) -> int {
+              if (cur_info.layout.current_index.layout.type == rgw::BucketIndexType::Indexless) {
+                s->err.message = "Indexless buckets do not support lifecycle policy";
+                return -ERR_METHOD_NOT_ALLOWED;
+              }
+              cur_attrs[RGW_ATTR_LC] = lc_bl;
+              return 0;
+            },
+            op_ret)) {
+      if (op_ret < 0) {
+        return;
+      }
+      // RGW_ATTR_LC is already committed in Percolator and mirrored to legacy;
+      // pass config=nullptr so RGWLC::set_bucket_config only updates the LC list.
+      op_ret = driver->get_rgwlc()->set_bucket_config(this, y, s->bucket.get(),
+                                                      s->bucket->get_attrs(),
+                                                      nullptr);
+      return;
+    }
   }
-  return;
+#endif
+
+  // build the attrs from s->bucket on each attempt, so a retry after a raced
+  // bucket write doesn't put back the stale attrs read at request start (#73967)
+  op_ret = retry_raced_bucket_write(this, s->bucket.get(), [this, y, &new_config] {
+    return driver->get_rgwlc()->set_bucket_config(this, y, s->bucket.get(),
+                                                  s->bucket->get_attrs(),
+                                                  &new_config);
+  }, y);
 }
 
 void RGWDeleteLC::execute(optional_yield y)
@@ -7390,13 +7500,28 @@ void RGWDeleteLC::execute(optional_yield y)
   }
 
   // remove RGW_ATTR_LC and remove the bucket from the 'lc list'
-  constexpr bool update_attrs = true;
-  op_ret = driver->get_rgwlc()->remove_bucket_config(this, y, s->bucket.get(),
-                                                     update_attrs);
-  if (op_ret < 0) {
+#ifdef WITH_RADOSGW_RADOS
+  if (rgw::percolator::try_percolator_modify_bucket(
+          this, s->bucket.get(), y,
+          [](RGWBucketInfo&, rgw::sal::Attrs& cur_attrs) -> int {
+            return cur_attrs.erase(RGW_ATTR_LC) > 0 ? 0 : 1;
+          },
+          op_ret)) {
+    if (op_ret < 0) {
+      return;
+    }
+    constexpr bool update_attrs = false;
+    op_ret = driver->get_rgwlc()->remove_bucket_config(this, y, s->bucket.get(),
+                                                       update_attrs);
     return;
   }
-  return;
+#endif
+
+  constexpr bool update_attrs = true;
+  op_ret = retry_raced_bucket_write(this, s->bucket.get(), [this, y] {
+    return driver->get_rgwlc()->remove_bucket_config(this, y, s->bucket.get(),
+                                                     update_attrs);
+  }, y);
 }
 
 int RGWGetCORS::verify_permission(optional_yield y)
@@ -7453,8 +7578,20 @@ void RGWPutCORS::execute(optional_yield y)
     return;
   }
 
+#ifdef WITH_RADOSGW_RADOS
+  if (rgw::percolator::try_percolator_modify_bucket(
+          this, s->bucket.get(), y,
+          [this](RGWBucketInfo&, rgw::sal::Attrs& cur_attrs) -> int {
+            cur_attrs[RGW_ATTR_CORS] = cors_bl;
+            return 0;
+          },
+          op_ret)) {
+    return;
+  }
+#endif
+
   op_ret = retry_raced_bucket_write(this, s->bucket.get(), [this] {
-      rgw::sal::Attrs attrs(s->bucket_attrs);
+      rgw::sal::Attrs attrs = s->bucket->get_attrs();
       attrs[RGW_ATTR_CORS] = cors_bl;
       return s->bucket->merge_and_store_attrs(this, attrs, s->yield);
     }, y);
@@ -9757,20 +9894,41 @@ void RGWPutBucketPolicy::execute(optional_yield y)
     const Policy p(
       s->cct, &s->bucket_tenant, data.to_str(),
       s->cct->_conf.get_val<bool>("rgw_policy_reject_invalid_principals"));
-    rgw::sal::Attrs attrs(s->bucket_attrs);
     if (s->public_access_block.BlockPublicPolicy &&
         rgw::IAM::is_public(this, p)) {
       op_ret = -EACCES;
       return;
     }
 
-    op_ret = retry_raced_bucket_write(this, s->bucket.get(), [&p, this, &attrs] {
-        attrs[RGW_ATTR_IAM_POLICY].clear();
-        attrs[RGW_ATTR_IAM_POLICY].append(p.text);
-        if (s->info.env->exists("HTTP_X_AMZ_CONFIRM_REMOVE_SELF_BUCKET_ACCESS")) {
-          attrs[RGW_ATTR_IAM_POLICY_REMOVE_SELF_ACCESS].clear();
-        } else {
-          attrs.erase(RGW_ATTR_IAM_POLICY_REMOVE_SELF_ACCESS);
+    auto apply_policy = [&](RGWBucketInfo&, rgw::sal::Attrs& cur_attrs) -> int {
+      // a raced write sees the reloaded/committed bucket: a PutPublicAccessBlock
+      // that won the race may have set BlockPublicPolicy since the check above (#74538)
+      if (get_public_access_conf_from_attr(cur_attrs).BlockPublicPolicy &&
+          rgw::IAM::is_public(this, p)) {
+        return -EACCES;
+      }
+      cur_attrs[RGW_ATTR_IAM_POLICY].clear();
+      cur_attrs[RGW_ATTR_IAM_POLICY].append(p.text);
+      if (s->info.env->exists("HTTP_X_AMZ_CONFIRM_REMOVE_SELF_BUCKET_ACCESS")) {
+        cur_attrs[RGW_ATTR_IAM_POLICY_REMOVE_SELF_ACCESS].clear();
+      } else {
+        cur_attrs.erase(RGW_ATTR_IAM_POLICY_REMOVE_SELF_ACCESS);
+      }
+      return 0;
+    };
+
+#ifdef WITH_RADOSGW_RADOS
+    if (rgw::percolator::try_percolator_modify_bucket(
+            this, s->bucket.get(), y, apply_policy, op_ret)) {
+      return;
+    }
+#endif
+
+    op_ret = retry_raced_bucket_write(this, s->bucket.get(), [this, &apply_policy] {
+        rgw::sal::Attrs attrs = s->bucket->get_attrs();
+        int r = apply_policy(s->bucket->get_info(), attrs);
+        if (r < 0) {
+          return r;
         }
         op_ret = s->bucket->merge_and_store_attrs(this, attrs, s->yield);
         return op_ret;
