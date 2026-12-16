@@ -1,7 +1,9 @@
 import logging
+import os
 import random
 import signal
 import time
+from textwrap import dedent
 from tasks.cephfs.fuse_mount import FuseMount
 from tasks.cephfs.cephfs_test_case import CephFSTestCase
 from teuthology.exceptions import CommandFailedError
@@ -373,6 +375,38 @@ for ((i = 0; i < {count}; i++)); do
 done
 """, wait=wait)
 
+    def _hold_tree_open(self, path="tree"):
+        """
+        Keep every file of the tree open in a background process, so that
+        the client holds caps on them until the process is killed.
+        """
+        tree = os.path.join(self.mount_a.hostfs_mntpt, path)
+        marker = ".hold_tree_open"
+        pyscript = dedent(f"""
+            import fcntl
+            import glob
+            import os
+            import sys
+            import time
+
+            fcntl.fcntl(sys.stdin, fcntl.F_SETFL, fcntl.fcntl(sys.stdin, fcntl.F_GETFL) | os.O_NONBLOCK)
+
+            files = [open(p, 'r') for p in glob.glob("{tree}/*/file")]
+            with open("{os.path.join(self.mount_a.hostfs_mntpt, marker)}", 'w') as f:
+                f.write(str(len(files)))
+            while True:
+                try:
+                    if os.read(0, 4096) == b"":
+                        break
+                except BlockingIOError:
+                    pass
+                time.sleep(2)
+            """)
+        p = self.mount_a._run_python(pyscript)
+        self.mount_a.background_procs.append(p)
+        self.mount_a.wait_for_visible(marker)
+        return p
+
     def test_ephemeral_pin_dist_override(self):
         """
         That an ephemeral distributed pin overrides a normal export pin.
@@ -625,6 +659,14 @@ done
         count = 100
         r = 0.5
         self._setup_tree(count=count, random=r)
+        # Before it reconnects to the new rank, the client trims the
+        # unused dentries whose caps came from the failed rank and drops
+        # those caps.  The new rank then has nothing of the pinned
+        # subtrees in its cache and, as for a cache drop, exports the
+        # empty subtrees back to the rank of their parent.  Keep the
+        # files open, so that the client reconnects their caps and the
+        # new rank loads the subtrees again.
+        holder = self._hold_tree_open()
         # wait for all random subtrees to be created, not a specific count
         time.sleep(30)
         subtrees = self._wait_random_subtrees(1, status=self.status, rank=1)
@@ -641,6 +683,7 @@ done
         log.info(f"subtrees before: {before}")
         log.info(f"subtrees after: {after}")
 
+        self.mount_a.kill_background(holder)
         self.assertEqual(before, after)
 
     def test_ephemeral_pin_grow_mds(self):
