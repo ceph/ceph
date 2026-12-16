@@ -120,6 +120,11 @@ public:
   int get_status(const DoutPrefixProvider *dpp, optional_yield y,
                  std::list<cls_rgw_bucket_instance_entry> *status);
   int cancel(const DoutPrefixProvider* dpp, optional_yield y);
+  // block or unblock resharding of this bucket by holding its reshard
+  // lock with no expiry
+  int block(const DoutPrefixProvider* dpp);
+  int unblock(const DoutPrefixProvider* dpp);
+  int is_blocked(const DoutPrefixProvider* dpp, bool* blocked);
   int renew_lock_if_needed(const DoutPrefixProvider *dpp);
 
   static int clear_resharding(rgw::sal::RadosStore* store,

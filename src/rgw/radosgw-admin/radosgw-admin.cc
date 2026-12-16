@@ -351,6 +351,9 @@ void usage()
   cout << "  reshard status                   read bucket resharding status\n";
   cout << "  reshard process                  process of scheduled reshard jobs\n";
   cout << "  reshard cancel                   cancel resharding a bucket\n";
+  cout << "  reshard block                    block resharding of a bucket\n";
+  cout << "  reshard unblock                  allow resharding of a bucket again\n";
+  cout << "  reshard block status             show whether resharding of a bucket is blocked\n";
   cout << "  reshard stale-instances list     list stale-instances from bucket resharding\n";
   cout << "  reshard stale-instances delete   cleanup stale-instances from bucket resharding\n";
   cout << "  reshardlog list                  list bucket resharding log\n";
@@ -862,6 +865,9 @@ static SimpleCmd::Commands all_cmds = {
   { "reshard status", OPT::RESHARD_STATUS },
   { "reshard process", OPT::RESHARD_PROCESS },
   { "reshard cancel", OPT::RESHARD_CANCEL },
+  { "reshard block", OPT::RESHARD_BLOCK },
+  { "reshard unblock", OPT::RESHARD_UNBLOCK },
+  { "reshard block status", OPT::RESHARD_BLOCK_STATUS },
   { "mfa create", OPT::MFA_CREATE },
   { "mfa remove", OPT::MFA_REMOVE },
   { "mfa get", OPT::MFA_GET },
@@ -4556,6 +4562,7 @@ try
 #ifdef WITH_RADOSGW_RADOS
 			 OPT::RESHARD_LIST,
 			 OPT::RESHARD_STATUS,
+			 OPT::RESHARD_BLOCK_STATUS,
 #endif			 
 			 OPT::PUBSUB_TOPIC_LIST,
        OPT::PUBSUB_NOTIFICATION_LIST,
@@ -4674,6 +4681,9 @@ try
                           && opt_cmd != OPT::RESHARD_ADD
                           && opt_cmd != OPT::RESHARD_CANCEL
                           && opt_cmd != OPT::RESHARD_STATUS
+                          && opt_cmd != OPT::RESHARD_BLOCK
+                          && opt_cmd != OPT::RESHARD_UNBLOCK
+                          && opt_cmd != OPT::RESHARD_BLOCK_STATUS
 #endif			  
                           && opt_cmd != OPT::PUBSUB_TOPIC_LIST
                           && opt_cmd != OPT::PUBSUB_NOTIFICATION_LIST
@@ -9226,6 +9236,49 @@ next:
       return -ret;
     }
   } // OPT_RESHARD_CANCEL
+
+  if (opt_cmd == OPT::RESHARD_BLOCK ||
+      opt_cmd == OPT::RESHARD_UNBLOCK ||
+      opt_cmd == OPT::RESHARD_BLOCK_STATUS) {
+    if (bucket_name.empty()) {
+      cerr << "ERROR: bucket not specified" << std::endl;
+      return EINVAL;
+    }
+
+    ret = init_bucket(tenant, bucket_name, bucket_id, &bucket);
+    if (ret < 0) {
+      cerr << "ERROR: could not init bucket: " << cpp_strerror(-ret) << std::endl;
+      return -ret;
+    }
+
+    RGWBucketReshard br(static_cast<rgw::sal::RadosStore*>(driver),
+			bucket->get_info(), bucket->get_attrs(),
+			nullptr /* no callback */);
+    if (opt_cmd == OPT::RESHARD_BLOCK) {
+      ret = br.block(dpp());
+      if (ret == -EBUSY) {
+        cerr << "ERROR: bucket \"" << bucket_name << "\" is being resharded; "
+          "wait for it to finish or cancel it, then retry" << std::endl;
+        return -ret;
+      }
+    } else if (opt_cmd == OPT::RESHARD_UNBLOCK) {
+      ret = br.unblock(dpp());
+    } else {
+      bool blocked = false;
+      ret = br.is_blocked(dpp(), &blocked);
+      if (ret == 0) {
+        formatter->open_object_section("reshard_block");
+        formatter->dump_bool("blocked", blocked);
+        formatter->close_section();
+        formatter->flush(cout);
+      }
+    }
+    if (ret < 0) {
+      cerr << "ERROR: failed to update or read the reshard block of bucket \""
+        << bucket_name << "\": " << cpp_strerror(-ret) << std::endl;
+      return -ret;
+    }
+  }
 #endif
 
   if (opt_cmd == OPT::BUCKET_SET_MIN_SHARDS) {
