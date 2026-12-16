@@ -10,23 +10,15 @@
 # Foundation.  See file COPYING.
 #
 
-set -e
+set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CEPH_SRC="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 
 # Output file can be passed as argument, defaults to current directory
-if [ -n "$1" ]; then
-    OUTPUT_FILE="$1"
-else
-    OUTPUT_FILE="./bpf_ceph_exported.h"
-fi
+OUTPUT_FILE="${1:-./bpf_ceph_exported.h}"
 TEMP_FILE="$OUTPUT_FILE.tmp"
-
-# Array of source files to extract from: "file_path:description"
-declare -a SOURCE_FILES=(
-    "$CEPH_SRC/src/include/rados.h:OSD Definitions"
-)
+trap 'rm -f "$TEMP_FILE"' EXIT
 
 echo "Generating $OUTPUT_FILE from Ceph headers..."
 
@@ -46,8 +38,8 @@ cat > "$TEMP_FILE" << 'EOF'
  * bpf_ceph_types.h and are manually maintained.
  */
 
-#ifndef BPF_OSD_TYPES_H
-#define BPF_OSD_TYPES_H
+#ifndef BPF_CEPH_EXPORTED_H
+#define BPF_CEPH_EXPORTED_H
 
 EOF
 
@@ -59,13 +51,18 @@ extract_bpf_blocks() {
     local relative_path="${source_file#$CEPH_SRC/}"
 
     if [ ! -f "$source_file" ]; then
-        echo "  WARNING: File not found: $source_file"
-        return
+        echo "ERROR: File not found: $source_file" >&2
+        return 1
     fi
 
     # Use awk to find and extract all BPF-EXPORT blocks
     awk -v desc="$description" -v relpath="$relative_path" '
         /\/\* BPF-EXPORT-START \*\// {
+            if (in_block) {
+                printf "ERROR: Nested/unclosed BPF-EXPORT-START in %s:%d\n", relpath, NR > "/dev/stderr"
+                bad = 1
+                exit 1
+            }
             in_block = 1
             block_num++
             content = ""
@@ -73,23 +70,26 @@ extract_bpf_blocks() {
         }
 
         /\/\* BPF-EXPORT-END \*\// {
-            if (in_block) {
-                # Print section header
-                print "/* ========================================================================"
-                if (block_num == 1) {
-                    printf " * %s (from %s)\n", desc, relpath
-                } else {
-                    printf " * %s - Block %d (from %s)\n", desc, block_num, relpath
-                }
-                print " * ======================================================================== */"
-                print "/* BPF-EXPORT-START */"
-
-                # Print extracted content
-                print content
-
-                print "/* BPF-EXPORT-END */"
-                print ""
+            if (!in_block) {
+                printf "ERROR: Unexpected BPF-EXPORT-END in %s:%d\n", relpath, NR > "/dev/stderr"
+                bad = 1
+                exit 1
             }
+            # Print section header
+            print "/* ========================================================================"
+            if (block_num == 1) {
+                printf " * %s (from %s)\n", desc, relpath
+            } else {
+                printf " * %s - Block %d (from %s)\n", desc, block_num, relpath
+            }
+            print " * ======================================================================== */"
+            print "/* BPF-EXPORT-START */"
+
+            # Print extracted content
+            print content
+
+            print "/* BPF-EXPORT-END */"
+            print ""
             in_block = 0
             content = ""
             next
@@ -98,42 +98,32 @@ extract_bpf_blocks() {
         in_block {
             content = content $0 "\n"
         }
+
+        END {
+            if (bad) {
+                exit 1
+            }
+            if (in_block) {
+                printf "ERROR: Unclosed BPF-EXPORT-START in %s\n", relpath > "/dev/stderr"
+                exit 1
+            }
+            if (block_num == 0) {
+                printf "ERROR: No BPF-EXPORT blocks found in %s\n", relpath > "/dev/stderr"
+                exit 1
+            }
+        }
     ' "$source_file" >> "$TEMP_FILE"
 
-    # Count blocks found
-    local block_count=$(grep -c "BPF-EXPORT-START" "$source_file" 2>/dev/null || echo "0")
-
-    if [ "$block_count" -eq 0 ]; then
-        echo "  WARNING: No BPF-EXPORT blocks found in $source_file"
-    elif [ "$block_count" -eq 1 ]; then
-        echo "  Extracted 1 block from $relative_path"
-    else
-        echo "  Extracted $block_count blocks from $relative_path"
-    fi
+    echo "  Extracted BPF-EXPORT blocks from $relative_path"
 }
 
-# Process each source file
-for entry in "${SOURCE_FILES[@]}"; do
-    IFS=':' read -r file_path description <<< "$entry"
-    extract_bpf_blocks "$file_path" "$description"
-done
+extract_bpf_blocks "$CEPH_SRC/src/include/rados.h" "OSD Definitions"
 
-# Add footer with manual definitions include
 cat >> "$TEMP_FILE" << 'EOF'
-/* ========================================================================
- * BPF-Specific Definitions (manually maintained)
- * Include the manually maintained BPF-specific structs and helpers
- * ======================================================================== */
-#include "bpf_ceph_types.h"
-
-#endif /* BPF_OSD_TYPES_H */
+#endif /* BPF_CEPH_EXPORTED_H */
 EOF
 
 # Move temp file to output
 mv "$TEMP_FILE" "$OUTPUT_FILE"
 
-echo ""
 echo "Successfully generated $OUTPUT_FILE"
-echo ""
-echo "Note: BPF-specific structs are in bpf_ceph_types.h"
-echo "      Edit that file for BPF-specific definitions."
