@@ -1107,15 +1107,16 @@ class HostData:
 
             error_daemons_new = error_daemons_old
             if 'ls' in data and data['ls']:
-                if self.mgr.agent_helpers.agent_push_unreachable(host):
-                    # This runs every time this host's agent reports in while
-                    # its push channel is still unreachable. We may have just
-                    # deployed a daemon here over SSH during that time, and
-                    # an old daemon list would hide that and cause a
-                    # redeploy, so skip applying it and just note why.
+                if not up_to_date:
+                    # This report's ack doesn't match our latest request, so
+                    # it may predate a daemon we deployed here over SSH while
+                    # waiting out this (or another) host's stale metadata.
+                    # Applying it would hide that daemon and cause a
+                    # redeploy, so skip it and just note why. A fresh report
+                    # will come once this host's ack catches up.
                     self.mgr.log.debug(
-                        f'Ignoring daemon list from agent on {host}: its mgr push channel '
-                        'is still unreachable, so this report may predate a recent deploy.')
+                        f'Ignoring daemon list from agent on {host}: report is not up to '
+                        'date, so it may predate a recent deploy.')
                 else:
                     self.mgr._process_ls_output(host, data['ls'])
                     error_daemons_new = host_error_daemons()
@@ -1348,17 +1349,21 @@ class CephadmAgentHelpers:
         return max(300.0, 5 * down_mult * float(self.mgr.agent_refresh_rate))
 
     def ok_to_apply_despite_stale_metadata(self) -> bool:
-        # Waiting here can stall forever if a host's agent can be reached
-        # for polling but not for pushes from mgr, since _agent_down()
-        # never catches that. Stop blocking the apply on such hosts, and
-        # cap the overall wait as a backstop.
+        # _apply_all_services() calls this once metadata isn't fresh, to
+        # decide whether it's still OK to go ahead and apply anyway. What
+        # disqualifies the apply is worked out in this order:
+        #   1. Excuse offline or in maintenance hosts from blocking the apply.
+        #   2. Rest of the hosts whose agents have failed enough consecutively
+        #      are excused too from blocking. Maybe their push channel is
+        #      broken, but SSH still works for apply and the host responses
+        #      are not stale.
+        #   3. If every remaining stale host is explained this way, apply.
+        #   4. If some host's staleness is still unexplained, keep waiting
+        #      up to a hard cap, past which apply anyway as a last resort.
         cache = self.mgr.cache
-        # is_host_unreachable() hosts are already known to be offline or in
-        # maintenance, and are excused from this wait elsewhere, so they
-        # don't belong in the list of hosts. stale hosts are actually
-        # causing _apply_all_services() to wait indefinitely.
+        unreachable = {h.hostname for h in cache.get_unreachable_hosts()}
         stale = sorted(h for h in cache.get_hosts() if not cache.host_metadata_up_to_date(h)
-                       and not cache.is_host_unreachable(h))
+                       and h not in unreachable)
         if not stale:
             return True
         unreachable_agents = [h for h in stale if self.agent_push_unreachable(h)]

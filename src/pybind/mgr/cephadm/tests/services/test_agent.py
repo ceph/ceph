@@ -202,28 +202,27 @@ class TestAgent:
                 assert cephadm_module.agent_cache.apply_services_wait_since == wait_since
 
     @mock.patch("cephadm.serve.CephadmServe._run_cephadm")
-    def test_stale_ls_report_ignored_while_push_unreachable(self, _run_cephadm, cephadm_module: CephadmOrchestrator):
-        # a host's agent can keep sending its regular report even while the
-        # mgr can't push anything to it. If that report reflects a daemon
-        # list from before we deployed something there over SSH, applying
-        # it would erase the new daemon from the cache and cause a
-        # duplicate deploy on the next pass.
+    def test_stale_ls_report_ignored_until_ack_catches_up(self, _run_cephadm, cephadm_module: CephadmOrchestrator):
+        # a host's agent can keep sending its regular report even while its
+        # ack is behind, for example while the mgr can't push anything to
+        # it. If that report reflects a daemon list from before we deployed
+        # something there over SSH, applying it would erase the new daemon
+        # from the cache and cause a duplicate deploy on the next pass. Only
+        # a report whose ack matches the latest request should be trusted.
         from cephadm.agent import HostData
         _run_cephadm.side_effect = async_side_effect(('{}', '', 0))
         with with_host(cephadm_module, 'test'):
             cephadm_module.agent_cache.agent_counter['test'] = 2
-            data = {'host': 'test', 'port': 4721, 'ack': '1', 'ls': [{'name': 'crash.test'}]}
+            stale_data = {'host': 'test', 'port': 4721, 'ack': '1', 'ls': [{'name': 'crash.test'}]}
+            fresh_data = {'host': 'test', 'port': 4721, 'ack': '2', 'ls': [{'name': 'crash.test'}]}
 
-            for _ in range(3):
-                cephadm_module.agent_cache.record_message_failure('test')
             with mock.patch.object(cephadm_module, '_process_ls_output') as process_ls:
-                HostData(cephadm_module).handle_metadata(data)
+                HostData(cephadm_module).handle_metadata(stale_data)
                 process_ls.assert_not_called()
 
-            cephadm_module.agent_cache.record_message_success('test')
             with mock.patch.object(cephadm_module, '_process_ls_output') as process_ls, \
                     mock.patch.object(cephadm_module, 'update_failed_daemon_health_check'):
-                HostData(cephadm_module).handle_metadata(data)
+                HostData(cephadm_module).handle_metadata(fresh_data)
                 process_ls.assert_called_once()
 
     def test_message_thread_requires_ack(self, cephadm_module: CephadmOrchestrator):

@@ -718,10 +718,11 @@ class CephadmServe:
         if not is_ok_to_apply:
             if self.mgr.agent_cache.apply_services_wait_since is None:
                 self.mgr.agent_cache.apply_services_wait_since = datetime_now()
+            unreachable = {h.hostname for h in self.mgr.cache.get_unreachable_hosts()}
             stale_hosts = sorted(
                 h for h in self.mgr.cache.get_hosts()
                 if not self.mgr.cache.host_metadata_up_to_date(h)
-                and not self.mgr.cache.is_host_unreachable(h)
+                and h not in unreachable
             )
             self.log.info(
                 f'Metadata not up to date on {stale_hosts}. Skipping non agent specs')
