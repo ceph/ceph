@@ -1727,15 +1727,61 @@ TEST_P(seastore_test_t, batch_limit_keeps_order)
   });
 }
 
-TEST_P(seastore_test_t, batch_solo_op)
+// An OMAP removal on an object other than pgmeta does not stop a batch: the
+// transactions queued behind the first one are merged, the removal included.
+TEST_P(seastore_test_t, batch_merges_omap_rmkeys)
 {
   run_async([this] {
+    auto &obj = get_object(make_oid(0));
+    obj.touch(*sharded_seastore);
+    {
+      CTransaction t;
+      bufferlist bl;
+      bl.append("value");
+      obj.set_omaps(t, {{"key", bl}, {"other", bl}});
+      sharded_seastore->do_transaction(coll, std::move(t)).get();
+    }
+    std::vector<CTransaction> txns;
+    txns.push_back(make_write_txn(coll_name, make_oid(1), 4096, 'a'));
+    txns.push_back(make_write_txn(coll_name, make_oid(2), 4096, 'b'));
+    {
+      CTransaction t;
+      obj.rm_omaps(t, {"key"});
+      txns.push_back(std::move(t));
+    }
+    txns.push_back(make_write_txn(coll_name, make_oid(3), 4096, 'c'));
+    EXPECT_EQ(submit_concurrently(std::move(txns)), 2u);
+    check_contents(make_oid(1), 4096, 'a');
+    check_contents(make_oid(2), 4096, 'b');
+    check_contents(make_oid(3), 4096, 'c');
+    obj.check_omap_key(*sharded_seastore, "key");
+    obj.check_omap_key(*sharded_seastore, "other");
+  });
+}
+
+// An OMAP removal on the pgmeta object (a pg log trim) still runs solo.
+TEST_P(seastore_test_t, batch_pgmeta_omap_rmkeys_solo)
+{
+  run_async([this] {
+    const ghobject_t pgmeta_oid = spg_t{pg_t{0, 0}}.make_pgmeta_oid();
+    ASSERT_TRUE(pgmeta_oid.is_pgmeta());
+    // as the OSD makes it: a log object (LogManager omap)
+    auto &pgmeta = get_object(pgmeta_oid);
+    pgmeta.touch(*sharded_seastore);
+    pgmeta.set_log_object(*sharded_seastore);
+    {
+      CTransaction t;
+      bufferlist bl;
+      bl.append("value");
+      pgmeta.set_omaps(t, {{"key", bl}, {"other", bl}});
+      sharded_seastore->do_transaction(coll, std::move(t)).get();
+    }
     std::vector<CTransaction> txns;
     txns.push_back(make_write_txn(coll_name, make_oid(0), 4096, 'a'));
     txns.push_back(make_write_txn(coll_name, make_oid(1), 4096, 'b'));
     {
       CTransaction t;
-      t.omap_rmkeys(coll_name, make_oid(0), std::set<std::string>{"key"});
+      pgmeta.rm_omaps(t, {"key"});
       txns.push_back(std::move(t));
     }
     txns.push_back(make_write_txn(coll_name, make_oid(2), 4096, 'c'));
@@ -1743,6 +1789,8 @@ TEST_P(seastore_test_t, batch_solo_op)
     check_contents(make_oid(0), 4096, 'a');
     check_contents(make_oid(1), 4096, 'b');
     check_contents(make_oid(2), 4096, 'c');
+    pgmeta.check_omap_key(*sharded_seastore, "key");
+    pgmeta.check_omap_key(*sharded_seastore, "other");
   });
 }
 
