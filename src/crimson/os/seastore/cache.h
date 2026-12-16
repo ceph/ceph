@@ -904,6 +904,11 @@ public:
     lref.laddr_index_hook.unlink();
   }
 
+  // For tests. O(n): the auto_unlink hooks do not allow a constant-time size.
+  size_t get_laddr_index_size() const {
+    return laddr_index.size();
+  }
+
   void laddr_index_clear() {
     // auto_unlink hooks: clear() resets each entry's hook to unlinked.
     laddr_index.clear();

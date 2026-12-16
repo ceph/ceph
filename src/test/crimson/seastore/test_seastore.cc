@@ -1245,6 +1245,49 @@ TEST_P(seastore_test_t, omap_test_simple)
   });
 }
 
+// After a clone, the next write to the head moves its omap tree to new
+// laddrs (TransactionManager::move_region). Only a root loaded by laddr is
+// in the laddr index, so the moved root is not in it until it is loaded
+// again. Mutating and removing the moved tree must keep the index correct;
+// debug builds check each index hit against an LBA walk.
+TEST_P(seastore_test_t, omap_root_moved_by_copy_on_write)
+{
+  run_async([this] {
+    auto &test_obj = get_object(make_oid(0));
+    auto check = [this](object_state_t &obj) {
+      auto kvs = obj.get_omaps(*sharded_seastore, std::string());
+      EXPECT_EQ(kvs, obj.omap);
+    };
+    test_obj.write(*sharded_seastore, 0, 4096, 'a');
+    for (int i = 0; i < 10; i++) {
+      test_obj.set_omap(
+        *sharded_seastore, "key" + std::to_string(i), make_bufferlist(128));
+    }
+    check(test_obj);
+
+    auto clone10 = test_obj.clone(*sharded_seastore, 10);
+    clone10.omap = test_obj.omap;
+    // loads the head's root by laddr, so it is in the laddr index
+    check(test_obj);
+
+    // copy on write: moves the head's omap tree
+    test_obj.write(*sharded_seastore, 0, 4096, 'b');
+    check(test_obj);
+    check(clone10);
+
+    // mutate, then retire, the moved root
+    test_obj.set_omap(*sharded_seastore, "key_new", make_bufferlist(128));
+    check(test_obj);
+    test_obj.rm_omap(*sharded_seastore, "key0");
+    check(test_obj);
+    check(clone10);
+
+    clone10.remove(*sharded_seastore);
+    check(test_obj);
+    remove_object(test_obj);
+  });
+}
+
 TEST_P(seastore_test_t, rename)
 {
   run_async([this] {
