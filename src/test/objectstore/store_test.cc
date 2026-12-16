@@ -6895,6 +6895,116 @@ TEST_P(StoreTest, OMapTest) {
   ASSERT_EQ(r, 0);
 }
 
+static void omap_same_txn_setup(ObjectStore *store,
+                                ObjectStore::CollectionHandle &ch,
+                                const coll_t &cid,
+                                const ghobject_t &hoid)
+{
+  ObjectStore::Transaction t;
+  t.create_collection(cid, 0);
+  t.touch(cid, hoid);
+  bufferlist h;
+  h.append("header");
+  t.omap_setheader(cid, hoid, h);
+  map<string, bufferlist> keys;
+  for (int n = 0; n < 10; ++n) {
+    keys[stringify(n)].append("v");
+  }
+  t.omap_setkeys(cid, hoid, keys);
+  ASSERT_EQ(queue_transaction(store, ch, std::move(t)), 0);
+}
+
+static void omap_same_txn_fsck(ObjectStore *store,
+                               ObjectStore::CollectionHandle &ch)
+{
+  ch.reset();
+  ASSERT_EQ(store->umount(), 0);
+  EXPECT_EQ(store->fsck(false), 0);
+  ASSERT_EQ(store->mount(), 0);
+}
+
+TEST_P(StoreTest, OMapClearOfCloneInSameTransaction) {
+  coll_t cid(spg_t(pg_t(0, 1), shard_id_t::NO_SHARD));
+  ghobject_t head(hobject_t(sobject_t("obj", CEPH_NOSNAP), "", 1, 1, ""));
+  ghobject_t clone(hobject_t(sobject_t("obj", 1), "", 1, 1, ""));
+  auto ch = store->create_new_collection(cid);
+  omap_same_txn_setup(store.get(), ch, cid, head);
+  {
+    ObjectStore::Transaction t;
+    t.clone(cid, head, clone);
+    t.omap_clear(cid, clone);
+    ASSERT_EQ(queue_transaction(store, ch, std::move(t)), 0);
+  }
+  bufferlist hdr;
+  map<string, bufferlist> m;
+  store->omap_get(ch, clone, &hdr, &m);
+  ASSERT_EQ(0u, hdr.length());
+  ASSERT_EQ(0u, m.size());
+  omap_same_txn_fsck(store.get(), ch);
+}
+
+TEST_P(StoreTest, OMapRmKeyRangeOfCloneInSameTransaction) {
+  coll_t cid(spg_t(pg_t(0, 1), shard_id_t::NO_SHARD));
+  ghobject_t head(hobject_t(sobject_t("obj", CEPH_NOSNAP), "", 1, 1, ""));
+  ghobject_t clone(hobject_t(sobject_t("obj", 1), "", 1, 1, ""));
+  auto ch = store->create_new_collection(cid);
+  omap_same_txn_setup(store.get(), ch, cid, head);
+  {
+    ObjectStore::Transaction t;
+    t.clone(cid, head, clone);
+    t.omap_rmkeyrange(cid, clone, "3", "7");
+    ASSERT_EQ(queue_transaction(store, ch, std::move(t)), 0);
+  }
+  bufferlist hdr;
+  map<string, bufferlist> m;
+  store->omap_get(ch, clone, &hdr, &m);
+  ASSERT_EQ(6u, m.size());
+  ASSERT_EQ(0u, m.count("3"));
+  ASSERT_EQ(0u, m.count("6"));
+  ASSERT_EQ(1u, m.count("7"));
+  omap_same_txn_fsck(store.get(), ch);
+}
+
+TEST_P(StoreTest, OMapRangeRemovalAfterSetKeysInSameTransaction) {
+  coll_t cid(spg_t(pg_t(0, 1), shard_id_t::NO_SHARD));
+  ghobject_t hoid(hobject_t(sobject_t("obj", CEPH_NOSNAP), "", 1, 1, ""));
+  auto ch = store->create_new_collection(cid);
+  omap_same_txn_setup(store.get(), ch, cid, hoid);
+  {
+    map<string, bufferlist> keys;
+    keys["a1"].append("v");
+    keys["a2"].append("v");
+    keys["b1"].append("v");
+    ObjectStore::Transaction t;
+    t.omap_setkeys(cid, hoid, keys);
+    t.omap_rmkeyrange(cid, hoid, "a", "b");
+    ASSERT_EQ(queue_transaction(store, ch, std::move(t)), 0);
+  }
+  {
+    bufferlist hdr;
+    map<string, bufferlist> m;
+    store->omap_get(ch, hoid, &hdr, &m);
+    ASSERT_EQ(11u, m.size());
+    ASSERT_EQ(0u, m.count("a1"));
+    ASSERT_EQ(1u, m.count("b1"));
+  }
+  {
+    map<string, bufferlist> keys;
+    keys["c1"].append("v");
+    ObjectStore::Transaction t;
+    t.omap_setkeys(cid, hoid, keys);
+    t.omap_clear(cid, hoid);
+    ASSERT_EQ(queue_transaction(store, ch, std::move(t)), 0);
+  }
+  {
+    bufferlist hdr;
+    map<string, bufferlist> m;
+    store->omap_get(ch, hoid, &hdr, &m);
+    ASSERT_EQ(0u, m.size());
+  }
+  omap_same_txn_fsck(store.get(), ch);
+}
+
 TEST_P(StoreTest, OMapIterator) {
   coll_t cid;
   ghobject_t hoid(hobject_t("tesomap", "", CEPH_NOSNAP, 0, 0, ""));

@@ -516,6 +516,91 @@ TEST_P(KVTest, ShardingRmKeysByPrefix) {
   fini();
 }
 
+TEST_P(KVTest, RMRangeSameTransaction) {
+  ASSERT_EQ(0, db->create_and_open(cout));
+  bufferlist value;
+  value.append("value");
+  {
+    KeyValueDB::Transaction t = db->get_transaction();
+    t->set("prefix", "key1", value);
+    t->set("prefix", "key3", value);
+    db->submit_transaction_sync(t);
+  }
+  {
+    KeyValueDB::Transaction t = db->get_transaction();
+    t->set("prefix", "key2", value);
+    t->set("prefix", "key4", value);
+    t->set("prefix", "key6", value);
+    t->rm_range_keys("prefix", "key2", "key5");
+    db->submit_transaction_sync(t);
+  }
+  auto get = [this](const string& prefix, const string& key) {
+    bufferlist v;
+    return db->get(prefix, key, &v);
+  };
+  ASSERT_EQ(0, get("prefix", "key1"));
+  ASSERT_EQ(-ENOENT, get("prefix", "key2"));
+  ASSERT_EQ(-ENOENT, get("prefix", "key3"));
+  ASSERT_EQ(-ENOENT, get("prefix", "key4"));
+  ASSERT_EQ(0, get("prefix", "key6"));
+  {
+    KeyValueDB::Transaction t = db->get_transaction();
+    t->set("prefix", "key7", value);
+    t->set("prefix2", "key7", value);
+    t->rmkeys_by_prefix("prefix");
+    db->submit_transaction_sync(t);
+  }
+  ASSERT_EQ(-ENOENT, get("prefix", "key1"));
+  ASSERT_EQ(-ENOENT, get("prefix", "key7"));
+  ASSERT_EQ(0, get("prefix2", "key7"));
+  fini();
+}
+
+TEST_P(KVTest, ShardingRMRangeSameTransaction) {
+  if(string(GetParam()) != "rocksdb")
+    return;
+  ASSERT_EQ(0, db->create_and_open(cout, "O(7)="));
+  auto key = [](size_t i) {
+    char k[16];
+    snprintf(k, sizeof(k), "key%3.3zu", i);
+    return string(k);
+  };
+  bufferlist value;
+  value.append("value");
+  {
+    KeyValueDB::Transaction t = db->get_transaction();
+    for (size_t i = 0; i < 100; i++) {
+      t->set("O", key(i), value);
+    }
+    db->submit_transaction_sync(t);
+  }
+  {
+    KeyValueDB::Transaction t = db->get_transaction();
+    for (size_t i = 100; i < 200; i++) {
+      t->set("O", key(i), value);
+    }
+    t->rm_range_keys("O", key(50), key(150));
+    db->submit_transaction_sync(t);
+  }
+  auto get = [this](const string& key) {
+    bufferlist v;
+    return db->get("O", key, &v);
+  };
+  for (size_t i = 0; i < 200; i++) {
+    ASSERT_EQ(i >= 50 && i < 150 ? -ENOENT : 0, get(key(i)));
+  }
+  {
+    KeyValueDB::Transaction t = db->get_transaction();
+    t->set("O", key(300), value);
+    t->rmkeys_by_prefix("O");
+    db->submit_transaction_sync(t);
+  }
+  for (size_t i : {size_t(0), size_t(199), size_t(300)}) {
+    ASSERT_EQ(-ENOENT, get(key(i)));
+  }
+  fini();
+}
+
 TEST_P(KVTest, RocksDBColumnFamilyTest) {
   if(string(GetParam()) != "rocksdb")
     return;

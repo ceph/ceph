@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <string_view>
@@ -1757,6 +1758,87 @@ void RocksDBStore::RocksDBTransactionImpl::rm_single_key(const string &prefix,
   }
 }
 
+namespace {
+
+// Keys that a WriteBatch puts or merges into the given column families,
+// within [start, end) (no end: no upper bound).
+class BatchKeysInRange : public rocksdb::WriteBatch::Handler {
+  const rocksdb::Comparator* cmp;
+  const vector<rocksdb::ColumnFamilyHandle*>& cfs;
+  const rocksdb::Slice start;
+  const std::optional<rocksdb::Slice> end;
+
+  void add(uint32_t cf_id, const rocksdb::Slice& key) {
+    if (cmp->Compare(key, start) < 0 ||
+        (end && cmp->Compare(key, *end) >= 0)) {
+      return;
+    }
+    for (auto cf : cfs) {
+      if (cf->GetID() == cf_id) {
+        keys.emplace_back(cf, key.ToString());
+        return;
+      }
+    }
+  }
+
+public:
+  vector<pair<rocksdb::ColumnFamilyHandle*, string>> keys;
+
+  BatchKeysInRange(const rocksdb::Comparator* cmp,
+                   const vector<rocksdb::ColumnFamilyHandle*>& cfs,
+                   const rocksdb::Slice& start,
+                   const std::optional<rocksdb::Slice>& end)
+    : cmp(cmp), cfs(cfs), start(start), end(end) {}
+
+  rocksdb::Status PutCF(uint32_t cf_id, const rocksdb::Slice& key,
+                        const rocksdb::Slice&) override {
+    add(cf_id, key);
+    return rocksdb::Status::OK();
+  }
+  rocksdb::Status MergeCF(uint32_t cf_id, const rocksdb::Slice& key,
+                          const rocksdb::Slice&) override {
+    add(cf_id, key);
+    return rocksdb::Status::OK();
+  }
+  rocksdb::Status DeleteCF(uint32_t, const rocksdb::Slice&) override {
+    return rocksdb::Status::OK();
+  }
+  rocksdb::Status SingleDeleteCF(uint32_t, const rocksdb::Slice&) override {
+    return rocksdb::Status::OK();
+  }
+  rocksdb::Status DeleteRangeCF(uint32_t, const rocksdb::Slice&,
+                                const rocksdb::Slice&) override {
+    return rocksdb::Status::OK();
+  }
+};
+
+// Point deletes found by iterating the DB miss keys that this batch itself
+// wrote earlier, because the DB iterator cannot see the batch. Delete those
+// keys too. Not needed after a DeleteRange, which covers them.
+void rm_batch_keys_in_range(
+  rocksdb::WriteBatch& bat,
+  const rocksdb::Comparator* cmp,
+  const vector<rocksdb::ColumnFamilyHandle*>& cfs,
+  const string& start,
+  const std::optional<string>& end)
+{
+  if (cfs.empty() || (!bat.HasPut() && !bat.HasMerge())) {
+    return;
+  }
+  std::optional<rocksdb::Slice> end_slice;
+  if (end) {
+    end_slice = rocksdb::Slice(*end);
+  }
+  BatchKeysInRange found(cmp, cfs, rocksdb::Slice(start), end_slice);
+  auto s = bat.Iterate(&found);
+  ceph_assert(s.ok());
+  for (auto& [cf, key] : found.keys) {
+    bat.Delete(cf, key);
+  }
+}
+
+} // anonymous namespace
+
 void RocksDBStore::RocksDBTransactionImpl::rmkeys_by_prefix(const string &prefix)
 {
   auto p_iter = db->cf_handles.find(prefix);
@@ -1767,18 +1849,22 @@ void RocksDBStore::RocksDBTransactionImpl::rmkeys_by_prefix(const string &prefix
     for (it->seek_to_first(); it->valid() && (--cnt) != 0; it->next()) {
       bat.Delete(db->default_cf, combine_strings(prefix, it->key()));
     }
+    string endprefix = prefix;
+    endprefix.push_back('\x01');
     if (cnt == 0) {
 	bat.RollbackToSavePoint();
-	string endprefix = prefix;
-        endprefix.push_back('\x01');
 	bat.DeleteRange(db->default_cf,
                         combine_strings(prefix, string()),
                         combine_strings(endprefix, string()));
     } else {
       bat.PopSavePoint();
+      rm_batch_keys_in_range(bat, db->comparator, {db->default_cf},
+                             combine_strings(prefix, string()),
+                             combine_strings(endprefix, string()));
     }
   } else {
     ceph_assert(p_iter->second.handles.size() >= 1);
+    vector<rocksdb::ColumnFamilyHandle*> iterated;
     for (auto cf : p_iter->second.handles) {
       uint64_t cnt = db->get_delete_range_threshold();
       bat.SetSavePoint();
@@ -1792,8 +1878,11 @@ void RocksDBStore::RocksDBTransactionImpl::rmkeys_by_prefix(const string &prefix
 	bat.DeleteRange(cf, string(), endprefix);
       } else {
 	bat.PopSavePoint();
+        iterated.push_back(cf);
       }
     }
+    rm_batch_keys_in_range(bat, db->comparator, iterated, string(),
+                           std::nullopt);
   }
 }
 
@@ -1828,6 +1917,9 @@ void RocksDBStore::RocksDBTransactionImpl::rm_range_keys(const string &prefix,
 		      rocksdb::Slice(combine_strings(prefix, end)));
     } else {
       bat.PopSavePoint();
+      rm_batch_keys_in_range(bat, db->comparator, {db->default_cf},
+                             combine_strings(prefix, start),
+                             combine_strings(prefix, end));
     }
   } else if (cnt == 0) {
     ceph_assert(p_iter->second.handles.size() >= 1);
@@ -1841,6 +1933,7 @@ void RocksDBStore::RocksDBTransactionImpl::rm_range_keys(const string &prefix,
     bounds.lower_bound = start;
     bounds.upper_bound = end;
     ceph_assert(p_iter->second.handles.size() >= 1);
+    vector<rocksdb::ColumnFamilyHandle*> iterated;
     for (auto cf : p_iter->second.handles) {
       cnt = db->get_delete_range_threshold();
       uint64_t cnt0 = cnt;
@@ -1861,8 +1954,10 @@ void RocksDBStore::RocksDBTransactionImpl::rm_range_keys(const string &prefix,
 	bat.DeleteRange(cf, rocksdb::Slice(start), rocksdb::Slice(end));
       } else {
 	bat.PopSavePoint();
+        iterated.push_back(cf);
       }
     }
+    rm_batch_keys_in_range(bat, db->comparator, iterated, start, end);
   }
   ldout(db->cct, 10) << __func__ << " end" << dendl;
 }
