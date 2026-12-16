@@ -1185,16 +1185,18 @@ void PrimaryLogPG::do_command(
       goto out;  // make command idempotent
     }
 
-    // A speculative pull intentionally leaves the object unfound until
-    // recover_got(). Do not race a lost decision with that pull or retry.
+    // A peer's missing report does not tell us whether a probe will
+    // succeed. Recovery can be deferred even before RECOVERY_WAIT is set.
     if (pool.info.is_replicated() && !get_backfill_targets().empty()) {
-      for (const auto& [oid, item] : recovery_state.get_pg_log().get_missing().get_items()) {
+      const auto& missing = recovery_state.get_pg_log().get_missing();
+      const auto& loc = recovery_state.get_missing_loc();
+      for (const auto& [oid, item] : missing.get_items()) {
         if (active_probes.count(oid) ||
-            (state_test(PG_STATE_RECOVERING) &&
-             recovery_state.get_missing_loc().is_unfound(oid) &&
-             pick_backfill_probe(oid, item.need))) {
+            (loc.is_unfound(oid) && pick_backfill_probe(oid, item.need))) {
+          // Objecter automatically resends -EAGAIN. Leave the decision
+          // to retry a destructive command to the caller.
           ss << "backfill source probe pending for " << oid;
-          ret = -EAGAIN;
+          ret = -EBUSY;
           goto out;
         }
       }
@@ -13315,7 +13317,8 @@ std::optional<pg_shard_t> PrimaryLogPG::pick_backfill_probe(
       continue;
     }
     const auto& pi = recovery_state.get_peer_info(peer);
-    if (oid <= pi.last_backfill || pi.last_update < need ||
+    if (backfill_probe_range(oid, pi.last_backfill) == ProbeRange::skip ||
+        pi.last_update < need ||
         recovery_state.get_peer_missing(peer).is_missing(oid) ||
         (failed != failed_probes.end() && failed->second.need == need &&
          failed->second.peers.count(peer))) {
@@ -13551,9 +13554,10 @@ void PrimaryLogPG::on_failed_pull(
   const auto probe = get_backfill_probe(soid);
   active_probes.erase(soid);
   for (auto&& i : from) {
-    if (probe && i == *probe) {
-      // A negative probe is expected outside last_backfill. Recording it
-      // in peer_missing would incorrectly schedule ordinary replica repair.
+    // At the boundary, fall through to ordinary replica repair.
+    if (probe && i == *probe &&
+        backfill_probe_range(soid, recovery_state.get_peer_info(i).last_backfill)
+          == ProbeRange::beyond) {
       auto& failed = failed_probes[soid];
       if (failed.need != v) {
         failed.need = v;
@@ -13571,7 +13575,7 @@ void PrimaryLogPG::on_failed_pull(
 
   // finish_recovery_op queues the next pass. Revisit this need even if
   // other pulls have already moved last_requested past it.
-  if (pool.info.is_replicated() && !get_backfill_targets().empty()) {
+  if (probe) {
     const auto& log = recovery_state.get_pg_log();
     const auto& items = log.get_missing().get_items();
     auto item = items.find(soid);

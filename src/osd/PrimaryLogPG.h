@@ -69,6 +69,19 @@ class PrimaryLogPG : public PG,
 public:
   MEMPOOL_CLASS_HELPERS();
 
+  // Only probe heads. Clones require ordinary SnapSet recovery.
+  // MissingLoc::add_source_info excludes the boundary itself, but
+  // backfill resumes strictly after it. Only the latter range can
+  // rely on backfill to repair a failed probe.
+  enum class ProbeRange { skip, boundary, beyond };
+  static ProbeRange backfill_probe_range(const hobject_t& oid,
+                                         const hobject_t& last_backfill) {
+    if (!oid.is_head() || oid < last_backfill) {
+      return ProbeRange::skip;
+    }
+    return oid == last_backfill ? ProbeRange::boundary : ProbeRange::beyond;
+  }
+
   /*
    * state associated with a copy operation
    */
