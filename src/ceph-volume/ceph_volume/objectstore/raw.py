@@ -2,7 +2,7 @@ import logging
 import json
 import os
 from .baseobjectstore import BaseObjectStore
-from ceph_volume import terminal, decorators, conf, process
+from ceph_volume import terminal, decorators, conf, exceptions, process
 from ceph_volume.util import system, disk
 from ceph_volume.util import prepare as prepare_utils
 from ceph_volume.util import encryption as encryption_utils
@@ -11,7 +11,7 @@ from ceph_volume.util.raw_osd_crypt_mappers import RawOsdCryptMappers
 from ceph_volume.api import lvm as lvm_api
 from ceph_volume.devices.lvm.common import rollback_osd
 from ceph_volume.devices.raw.list import direct_report
-from typing import Any, Dict, List, Optional, TYPE_CHECKING
+from typing import Any, Dict, List, Optional, Tuple, TYPE_CHECKING
 
 if TYPE_CHECKING:
     import argparse
@@ -75,6 +75,9 @@ class Raw(BaseObjectStore):
             self.args = args  # This should be moved (to __init__ ?)
         try:
             self.prepare()
+        except exceptions.SuperUserError:
+            # nothing was done yet, so there is nothing to roll back
+            raise
         except Exception:
             logger.exception('raw prepare was unable to complete')
             logger.info('will rollback OSD ID creation')
@@ -87,11 +90,19 @@ class Raw(BaseObjectStore):
 
     @decorators.needs_root
     def prepare(self) -> None:
+        # self.osd_id must stay empty until create_id() registers the OSD,
+        # otherwise a failure rolls back (purges and zaps) an existing one
+        # that has not booted yet
+        requested_osd_id, self.osd_id = self.osd_id, ''
         self.osd_fsid = self.osd_fsid or system.generate_uuid()
         crush_device_class = self.args.crush_device_class
         if self.encrypted and not self.with_tpm:
             self.dmcrypt_key = os.getenv('CEPH_VOLUME_DMCRYPT_SECRET', '')
-            self.secrets['dmcrypt_key'] = self.dmcrypt_key
+            if getattr(self.args, 'no_mon_dmcrypt_key', False):
+                # the mon requires dmcrypt_key and cephx_lockbox_secret together
+                self.secrets.pop('cephx_lockbox_secret', None)
+            else:
+                self.secrets['dmcrypt_key'] = self.dmcrypt_key
         if crush_device_class:
             self.secrets['crush_device_class'] = crush_device_class
 
@@ -99,7 +110,7 @@ class Raw(BaseObjectStore):
 
         # reuse a given ID if it exists, otherwise create a new ID
         self.osd_id = prepare_utils.create_id(
-            self.osd_fsid, json.dumps(self.secrets), self.osd_id)
+            self.osd_fsid, json.dumps(self.secrets), requested_osd_id)
 
         if self.precondition_block_device():
             self.skip_mkfs_discard = True
@@ -139,16 +150,25 @@ class Raw(BaseObjectStore):
                 mappers.refresh()
             except RuntimeError as e:
                 mlogger.warning(
-                    'Failed to refresh dmcrypt mappers for osd.%s uuid %s: %s (is the OSD already running?)',
+                    'Failed to refresh dmcrypt mappers for osd.%s uuid %s, using them as they are: %s',
                     self.osd_id,
                     self.osd_fsid,
                     e,
                 )
+            given = (self.block_device_path,
+                     self.db_device_path,
+                     self.wal_device_path)
+            # a device may be open under a name other than ours: keep using it
             (
                 self.block_device_path,
                 self.db_device_path,
                 self.wal_device_path,
-            ) = mappers.mapper_paths()
+            ) = tuple(
+                old if (old.startswith('/dev/mapper/') and os.path.exists(old)
+                        and not os.path.exists(new)) else new
+                for old, new in zip(given, mappers.mapper_paths())
+            )
+            self._check_mappers_open()
 
         # mount on tmpfs the osd directory
         self.osd_path = '/var/lib/ceph/osd/%s-%s' % (conf.cluster, self.osd_id)
@@ -189,6 +209,14 @@ class Raw(BaseObjectStore):
         terminal.success("ceph-volume raw activate "
                          "successful for osd ID: %s" % self.osd_id)
 
+    def _check_mappers_open(self) -> None:
+        for path in (self.block_device_path,
+                     self.db_device_path,
+                     self.wal_device_path):
+            if path and not os.path.exists(path):
+                hint = '' if self.with_tpm else ', check CEPH_VOLUME_DMCRYPT_SECRET'
+                raise RuntimeError(f'{path} is not open{hint}')
+
     @decorators.needs_root
     def activate(self) -> None:
         """Activate Ceph OSDs on the system.
@@ -209,12 +237,15 @@ class Raw(BaseObjectStore):
         activated_any: bool = False
         lvm_prepare_lv_paths = lvm_api.ceph_volume_lvm_prepare_lv_paths()
 
+        luks_devices: Dict[str, List[Tuple[str, str]]] = {}
         for d in disk.lsblk_all(abspath=True):
             device: str = d.get('NAME', '')
             if lvm_api.is_ceph_volume_lvm_prepared(device, lvm_prepare_lv_paths):
                 continue
             luks2 = encryption_utils.CephLuks2(device)
             if luks2.is_ceph_encrypted:
+                luks_devices.setdefault(luks2.osd_fsid, []).append(
+                    (device, luks2.get_uuid()))
                 if luks2.is_tpm2_enrolled and self.osd_fsid == luks2.osd_fsid:
                     self.pre_activate_tpm2(device)
         found = direct_report(self.devices)
@@ -222,7 +253,12 @@ class Raw(BaseObjectStore):
         filter_osd_id = self.osd_id
         filter_osd_fsid = self.osd_fsid
 
+        closed: List[str] = []
         for osd_uuid, meta in found.items():
+            if 'device' not in meta:
+                mlogger.warning('Skipping osd uuid %s, its block device was not found (is it open?)',
+                                osd_uuid)
+                continue
             realpath_device = os.path.realpath(meta['device'])
             if lvm_api.is_ceph_volume_lvm_prepared(realpath_device,
                                                    lvm_prepare_lv_paths):
@@ -231,6 +267,17 @@ class Raw(BaseObjectStore):
             if filter_osd_id is not None and str(osd_id) != str(filter_osd_id):
                 continue
             if filter_osd_fsid is not None and osd_uuid != filter_osd_fsid:
+                continue
+            # BlueStore labels do not say which DB and WAL devices an OSD has,
+            # but ``raw prepare`` puts the OSD fsid on each LUKS device
+            # one LUKS device can have several nodes, such as the two paths
+            # of a disk, and is open if any of them has a holder
+            nodes = luks_devices.get(osd_uuid, [])
+            open_uuids = {uuid for device, uuid in nodes if disk.has_holders(device)}
+            not_open = [f'{device} belongs to osd.{osd_id} but is not open'
+                        for device, uuid in nodes if uuid not in open_uuids]
+            if not_open:
+                closed += not_open
                 continue
             self.osd_id = str(osd_id)
             self.osd_fsid = str(osd_uuid)
@@ -241,6 +288,8 @@ class Raw(BaseObjectStore):
             self._activate()
             activated_any = True
 
+        if closed:
+            raise RuntimeError(', '.join(closed))
         if not activated_any:
             raise RuntimeError('did not find any matching OSD to activate')
 

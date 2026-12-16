@@ -193,6 +193,27 @@ class TestLuksFormat(object):
         assert m_call.call_args[0][0] == expected
 
 
+class TestLuksTestKey(object):
+
+    @pytest.mark.parametrize('returncode,expected', [(0, True), (2, False)])
+    @patch('ceph_volume.util.encryption.process.call')
+    def test_luks_test_key(self, m_call, returncode, expected):
+        m_call.return_value = ([], [], returncode)
+        assert encryption.luks_test_key('key', '/dev/sda') is expected
+        m_call.assert_called_once_with(
+            ['cryptsetup', 'open', '--test-passphrase', '--key-file', '-', '/dev/sda'],
+            stdin='key', verbose_on_failure=False)
+
+
+class TestCephLuks2Uuid(object):
+
+    @patch('ceph_volume.util.encryption.CephLuks2.is_ceph_encrypted', False)
+    @patch('ceph_volume.util.encryption._dd_read', return_value='fake-uuid')
+    def test_get_uuid(self, m_dd_read):
+        assert encryption.CephLuks2('/dev/sda').get_uuid() == 'fake-uuid'
+        m_dd_read.assert_called_once_with('/dev/sda', 40, 168)
+
+
 class TestLuksOpen(object):
     @patch('ceph_volume.util.encryption.bypass_workqueue', return_value=False)
     @patch('ceph_volume.util.encryption.process.call')

@@ -82,3 +82,41 @@ Summary of the encryption workflow for creating a new OSD
 
 #. Activation continues by ensuring devices are mounted, retrieving the dmcrypt
    secret key from the monitors, and decrypting before the OSD gets started.
+
+
+Raw OSDs with an external KMS
+-----------------------------
+Unless ``--with-tpm`` is supplied, ``ceph-volume raw prepare --dmcrypt`` reads
+the key from the ``CEPH_VOLUME_DMCRYPT_SECRET`` environment variable and, by
+default, also sends it to the Monitors. If the key is managed elsewhere, such as
+in an external key management system (KMS), add ``--no-mon-dmcrypt-key``:
+
+.. prompt:: bash #
+
+   ceph-volume raw prepare --data /dev/sdb --dmcrypt --no-mon-dmcrypt-key
+
+With this flag, neither ``dmcrypt_key`` nor ``cephx_lockbox_secret`` is sent to
+the Monitors, so no ``client.osd-lockbox`` user is created. The cluster has no
+copy of the key, so if the key is lost the OSD cannot be decrypted. The flag does
+not remove keys that the Monitors already store for existing OSDs.
+
+``ceph-volume raw activate`` finds an OSD through its open devices. For encrypted
+OSDs that do not use TPM2, open the block device, and the DB and WAL devices if
+present, before you activate, for example after a reboot. If
+``CEPH_VOLUME_DMCRYPT_SECRET`` is not set, ``raw activate`` tries to retrieve the
+key from the Monitors, which have none for an OSD created with this flag.
+``ceph-volume`` names these mappers
+``ceph-<osd-fsid>-<device-name>-<block|db|wal>-dmcrypt``. To find the OSD fsid,
+run ``cryptsetup luksDump`` on a device prepared by ``ceph-volume``: the
+``Subsystem`` field reads ``ceph_fsid=<osd-fsid>``. Despite its name, this is the
+fsid of the OSD, not of the cluster. Rook replaces it with the cluster fsid.
+
+.. prompt:: bash #
+
+   printf '%s' "$CEPH_VOLUME_DMCRYPT_SECRET" | cryptsetup open --allow-discards --key-file - /dev/sdb ceph-<osd-fsid>-sdb-block-dmcrypt
+   ceph-volume raw activate --osd-uuid <osd-fsid>
+
+If ``raw activate`` gets a key that opens the devices, from the variable or from
+the Monitors, it closes and reopens them with it. Otherwise it uses the devices
+as they are and prints a warning. Activation fails if one of the LUKS devices of
+the OSD is not open.

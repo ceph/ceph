@@ -1,7 +1,7 @@
 import json
 import pytest
 from ceph_volume.devices import raw
-from unittest.mock import patch, MagicMock
+from unittest.mock import patch, Mock, MagicMock
 from ceph_volume.objectstore.raw import Raw
 from ceph_volume.util import disk
 
@@ -63,6 +63,49 @@ class TestPrepare(object):
             raw.prepare.Prepare(argv=['--bluestore', '--data', '/dev/foo', '--dmcrypt']).main()
         stdout, stderr = capsys.readouterr()
         assert 'CEPH_VOLUME_DMCRYPT_SECRET is not set, you must set' in stderr
+
+    @pytest.mark.parametrize('extra_args', [[], ['--dmcrypt', '--with-tpm']])
+    @patch('ceph_volume.util.arg_validators.set_dmcrypt_no_workqueue', return_value=MagicMock())
+    @patch('ceph_volume.objectstore.raw.Raw.safe_prepare')
+    @patch('ceph_volume.util.arg_validators.ValidRawDevice.__call__')
+    def test_prepare_no_mon_dmcrypt_key_invalid_args(self,
+                                                     m_valid_device,
+                                                     m_prepare,
+                                                     m_set_dmcrypt_no_workqueue,
+                                                     m_create_key,
+                                                     extra_args,
+                                                     capsys):
+        m_valid_device.return_value = '/dev/foo'
+        argv = ['--bluestore', '--data', '/dev/foo', '--no-mon-dmcrypt-key']
+        with pytest.raises(SystemExit):
+            raw.prepare.Prepare(argv=argv + extra_args).main()
+        m_prepare.assert_not_called()
+        stdout, stderr = capsys.readouterr()
+        assert '--no-mon-dmcrypt-key requires --dmcrypt' in stderr
+
+    @patch.dict('os.environ', {'CEPH_VOLUME_DMCRYPT_SECRET': 'ab\udcffcd'})
+    @patch('ceph_volume.util.arg_validators.set_dmcrypt_no_workqueue', Mock())
+    @patch('ceph_volume.util.arg_validators.ValidRawDevice.__call__', Mock(return_value='/dev/foo'))
+    @patch('ceph_volume.objectstore.raw.Raw.safe_prepare')
+    def test_prepare_rejects_secret_that_is_not_utf8(self, m_prepare, m_create_key, capsys):
+        with pytest.raises(SystemExit):
+            raw.prepare.Prepare(argv=['--data', '/dev/foo', '--dmcrypt']).main()
+        m_prepare.assert_not_called()
+        assert 'must be valid UTF-8' in capsys.readouterr().err
+
+    @patch.dict('os.environ', {'CEPH_VOLUME_DMCRYPT_SECRET': 'dmcrypt-key'})
+    @patch('ceph_volume.util.arg_validators.set_dmcrypt_no_workqueue', Mock())
+    @patch('ceph_volume.util.arg_validators.ValidRawDevice.__call__', Mock(return_value='/dev/foo'))
+    @patch('ceph_volume.objectstore.raw.Raw.precondition_block_device', Mock(return_value=False))
+    @patch('ceph_volume.objectstore.raw.Raw.prepare_dmcrypt', Mock())
+    @patch('ceph_volume.objectstore.raw.Raw.prepare_osd_req', Mock())
+    @patch('ceph_volume.objectstore.raw.Raw.osd_mkfs', Mock())
+    @patch('ceph_volume.objectstore.raw.prepare_utils.create_id')
+    def test_prepare_no_mon_dmcrypt_key_from_cli(self, m_create_id, m_create_key, is_root):
+        m_create_id.return_value = '0'
+        raw.prepare.Prepare(argv=['--bluestore', '--data', '/dev/foo',
+                                  '--dmcrypt', '--no-mon-dmcrypt-key']).main()
+        assert set(json.loads(m_create_id.call_args.args[1])) == {'cephx_secret'}
 
     @patch('ceph_volume.util.encryption.luks_open')
     @patch('ceph_volume.util.encryption.luks_format')

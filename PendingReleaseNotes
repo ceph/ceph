@@ -1,5 +1,18 @@
 >=22.0.0
 
+* ceph-volume: ``raw prepare --dmcrypt`` accepts a new ``--no-mon-dmcrypt-key``
+  flag for keys held in an external KMS. Neither the dm-crypt key nor a lockbox
+  secret is then sent to the Monitors. Open the devices of such an OSD before
+  you activate it.
+* ceph-volume: ``raw activate`` now fails if a LUKS device carrying the fsid of
+  the OSD is closed, such as a leftover DB device. Encrypted OSDs on partitions
+  are now closed and reopened when the key is available, as those on whole disks
+  already were.
+* ceph-volume: ``ceph-volume activate`` exits with an error when nothing is
+  activated and the OSD has no usable ``block`` link.
+* ceph-volume: ``raw prepare --dmcrypt`` rejects a ``CEPH_VOLUME_DMCRYPT_SECRET``
+  that is not valid UTF-8. Invalid bytes used to be dropped from the key.
+
 * CephFS: The new ``client_reconnect_stale_interval`` option sets how often a
   client with ``client_reconnect_stale`` may reconnect by itself after being
   blocklisted: it used to be a fixed 30 minutes, which stays the default, and 0
