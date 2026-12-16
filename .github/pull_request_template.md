@@ -17,7 +17,26 @@
       Signed-off-by: [Your Name] <[your email]>
 
     For examples, use "git log".
+
+  - Keep the three lines below short: they are what reviewers read first.
+    Put the rest (design, full test results, open questions) in the
+    collapsed section, in the commit messages or in the tracker ticket.
 -->
+
+**For reviewers:** <!-- the problem, the change and where the risk is, in 2-3 sentences -->
+
+**For users:** <!-- what changes for users and why, as a short user story: it gives the release notes the author's intent. Or "no user-visible change" -->
+
+**Tested:** <!-- one line: how, and the main result; say what was not tested -->
+
+<details>
+<summary>Details</summary>
+
+<!-- Optional: design notes, full test results, what was not done, open
+     questions. Useful to reviewers who want the context, and to AI review
+     tools. Delete this section if there is nothing to add. -->
+
+</details>
 
 ## Contribution Guidelines
 - To sign and title your commits, please refer to [Submitting Patches to Ceph](https://github.com/ceph/ceph/blob/main/SubmittingPatches.rst).
