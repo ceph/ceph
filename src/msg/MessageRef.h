@@ -62,6 +62,7 @@ class MDirUpdate;
 class MDiscover;
 class MDiscoverReply;
 class MExportCapsAck;
+class MExportCapsCancel;
 class MExportCaps;
 class MExportDirAck;
 class MExportDirCancel;

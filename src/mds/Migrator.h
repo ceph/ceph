@@ -35,6 +35,7 @@ class MDSMap;
 class MDSRank;
 class MExportCaps;
 class MExportCapsAck;
+class MExportCapsCancel;
 class MExportDir;
 class MExportDirAck;
 class MExportDirCancel;
@@ -289,6 +290,7 @@ protected:
 
   void handle_export_caps(const cref_t<MExportCaps> &m);
   void handle_export_caps_ack(const cref_t<MExportCapsAck> &m);
+  void handle_export_caps_cancel(const cref_t<MExportCapsCancel> &m);
   void logged_import_caps(CInode *in,
 			  mds_rank_t from,
 			  std::map<client_t,std::pair<Session*,uint64_t> >& imported_session_map,
