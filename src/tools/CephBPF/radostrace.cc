@@ -73,13 +73,6 @@ func_id_t func_id = {
 };
 
 
-map<string, int> func_progid = {
-      {"Objecter::_send_op", 0},
-      {"Objecter::_finish_op", 1}
-
-};
-
-
 DwarfParser::probes_t rados_probes = {
       {"Objecter::_send_op",
        {{"op", "tid"},
@@ -145,7 +138,7 @@ void set_ceph_offsets(struct radostrace_bpf *skel) {
        " (vtable@", sizeof(void*), " + bptr_storage@", sizeof(ceph::buffer::ptr_node), ")\n");
 }
 
-void fill_map_hprobes(const string& mod_path, DwarfParser &dwarfparser, struct bpf_map *hprobes) {
+bool fill_map_hprobes(const string& mod_path, DwarfParser &dwarfparser, struct bpf_map *hprobes) {
   string mod_basename = get_basename(mod_path);
   auto &func2vf = dwarfparser.mod_func2vf[mod_basename];
   for (auto x : func2vf) {
@@ -163,11 +156,17 @@ void fill_map_hprobes(const string& mod_path, DwarfParser &dwarfparser, struct b
       for (int i = 0; i < vfk.size; ++i) {
         vfk.fields[i] = vf.fields[i];
       }
-      bpf_map__update_elem(hprobes, &key_idx, sizeof(key_idx), &vfk,
-                           sizeof(vfk), 0);
+      int err = bpf_map__update_elem(hprobes, &key_idx, sizeof(key_idx), &vfk,
+                                     sizeof(vfk), 0);
+      if (err != 0) {
+        cerr << "Failed to update hprobes map for " << funcname
+             << " (key " << key_idx << "): " << strerror(-err) << std::endl;
+        return false;
+      }
       ++key_idx;
     }
   }
+  return true;
 }
 
 void signal_handler(int signum) {
@@ -363,13 +362,12 @@ static int libbpf_print_fn(enum libbpf_print_level level, const char *format,
   return vfprintf(stderr, format, args);
 }
 
-int attach_uprobe(struct radostrace_bpf *skel,
+int attach_uprobe(struct bpf_program *prog,
                   DwarfParser &dp,
                   const string& path,
                   const string& funcname,
                   vector<struct bpf_link *> &links,
-                  int process_id = -1,
-                  int v = 0) {
+                  int process_id = -1) {
   string path_basename = get_basename(path);
   auto &func2pc = dp.mod_func2pc[path_basename];
   size_t func_addr = func2pc[funcname];
@@ -377,52 +375,23 @@ int attach_uprobe(struct radostrace_bpf *skel,
     cerr << "Error: failed to resolve " << funcname << " in " << path << std::endl;
     return -ENOENT;
   }
-  string prog_name = v > 0 ? fmt::format("{}_v{}", funcname, v) : funcname;
-  int prog_id = func_progid[prog_name];
   struct bpf_link *ulink = bpf_program__attach_uprobe(
-      *skel->skeleton->progs[prog_id].prog,
+      prog,
       false /* not uretprobe */,
       process_id,  // Use the specified process ID
       path.c_str(), func_addr);
   if (!ulink) {
-    cerr << "Failed to attach uprobe to " << prog_name << std::endl;
-    return -errno;
+    int err = -errno;
+    cerr << "Failed to attach uprobe to " << funcname << ": "
+         << strerror(-err) << std::endl;
+    return err;
   }
   links.push_back(ulink);
 
   if (process_id > 0) {
-    debug_print("uprobe ", prog_name, " attached to process ", process_id, "\n");
+    debug_print("uprobe ", funcname, " attached to process ", process_id, "\n");
   } else {
-    debug_print("uprobe ", prog_name, " attached to all processes\n");
-  }
-  return 0;
-}
-
-int attach_retuprobe(struct radostrace_bpf *skel,
-                     DwarfParser &dp,
-                     const string& path,
-                     const string& funcname,
-                     int process_id = -1,
-                     int v = 0) {
-  string path_basename = get_basename(path);
-  auto &func2pc = dp.mod_func2pc[path_basename];
-  size_t func_addr = func2pc[funcname];
-  string prog_name = v > 0 ? fmt::format("{}_v{}", funcname, v) : funcname;
-  int prog_id = func_progid[prog_name];
-  struct bpf_link *ulink = bpf_program__attach_uprobe(
-      *skel->skeleton->progs[prog_id].prog,
-      true /* uretprobe */,
-      process_id,  // Use the specified process ID
-      path.c_str(), func_addr);
-  if (!ulink) {
-    cerr << "Failed to attach uretprobe to " << prog_name << std::endl;
-    return -errno;
-  }
-
-  if (process_id > 0) {
-    debug_print("uretprobe ", prog_name, " attached to process ", process_id, "\n");
-  } else {
-    debug_print("uretprobe ", prog_name, " attached to all processes\n");
+    debug_print("uprobe ", funcname, " attached to all processes\n");
   }
   return 0;
 }
@@ -685,7 +654,9 @@ int main(int argc, char **argv) {
   }
 
   // Fill BPF maps with data from userspace
-  fill_map_hprobes(libceph_common_path, dwarfparser, skel->maps.hprobes);
+  if (!fill_map_hprobes(libceph_common_path, dwarfparser, skel->maps.hprobes)) {
+    return 1;
+  }
 
   debug_print("BPF prog loaded\n");
 
@@ -696,8 +667,10 @@ int main(int argc, char **argv) {
     }
   });
 
-  if (attach_uprobe(skel, dwarfparser, libceph_common_path, "Objecter::_send_op", links, process_id) != 0 ||
-      attach_uprobe(skel, dwarfparser, libceph_common_path, "Objecter::_finish_op", links, process_id) != 0) {
+  if (attach_uprobe(skel->progs.uprobe_send_op, dwarfparser, libceph_common_path,
+                    "Objecter::_send_op", links, process_id) != 0 ||
+      attach_uprobe(skel->progs.uprobe_finish_op, dwarfparser, libceph_common_path,
+                    "Objecter::_finish_op", links, process_id) != 0) {
     return 1;
   }
 
