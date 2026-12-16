@@ -158,6 +158,7 @@ void fill_map_hprobes(const string& mod_path, DwarfParser &dwarfparser, struct b
            "function ", funcname, " var location : register ",
            vfk.varloc.reg, " offset ", vfk.varloc.offset, " stack ",
            vfk.varloc.stack, "\n");
+      assert(vf.fields.size() <= std::size(vfk.fields));
       vfk.size = vf.fields.size();
       for (int i = 0; i < vfk.size; ++i) {
         vfk.fields[i] = vf.fields[i];
