@@ -5500,6 +5500,27 @@ void Locker::scatter_eval(ScatterLock *lock, bool *need_issue)
   }
 
   CInode *in = static_cast<CInode*>(lock->get_parent());
+  if (lock->get_type() == CEPH_LOCK_IDFT &&
+      lock->get_state() == LOCK_LOCK &&
+      !lock->is_rdlocked() &&
+      !lock->is_dirty_or_flushing() &&
+      in->is_replicated() &&
+      in->has_subtree_or_exporting_dirfrag() &&
+      !in->is_base()) {
+    // The gather of the splits and merges that the other ranks made in
+    // their dirfrags leaves the lock in LOCK, and the replicas keep the
+    // dirfragtree they had before it.  Clients that get this inode from
+    // a replica then pick the rank of a fragment by that old tree and
+    // send their requests to a rank that forwards them.  Scatter the
+    // lock again, as INEST is: the LOCK_AC_MIX carries the gathered tree
+    // to the replicas, and MIX is the state in which the other ranks can
+    // wrlock it to split or merge their dirfrags again.
+    dout(10) << "scatter_eval subtree root, replicated, rescattering "
+             << *lock << " on " << *in << dendl;
+    scatter_mix(lock, need_issue);
+    return;
+  }
+
   if (!in->has_subtree_or_exporting_dirfrag() || in->is_base()) {
     // i _should_ be sync.
     if (!lock->is_wrlocked() &&
