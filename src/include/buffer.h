@@ -1238,6 +1238,8 @@ struct error_code;
 
     uint32_t crc32c(uint32_t crc) const;
     void invalidate_crc();
+    /// false if any piece's cached crc no longer matches its data
+    bool verify_cached_crc() const;
 
     // These functions return a bufferlist with a pointer to a single
     // static buffer. They /must/ not outlive the memory they
