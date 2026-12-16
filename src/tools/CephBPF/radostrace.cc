@@ -199,23 +199,22 @@ string find_library_path_from_maps(const string& lib_name, int pid) {
 
     string line;
     while (getline(maps_file, line)) {
-        // Look for the library name in the mapped file path
         // /proc/pid/maps format: address perms offset dev inode pathname
-        if (line.contains(lib_name) && !line.contains("(deleted)")) {
-            // Find the path - it starts after the inode field
-            // Example line:
-            // 7f1234567000-7f1234568000 r-xp 00000000 08:01 12345 /path/to/lib.so
-            size_t path_start = line.find('/');
-            if (path_start != string::npos) {
-                string path = line.substr(path_start);
-                // Remove trailing whitespace/newline
-                size_t end_pos = path.find_last_not_of(" \n\r\t");
-                if (end_pos != string::npos) {
-                    path = path.substr(0, end_pos + 1);
-                }
-                debug_print("Found library ", lib_name, " from maps at: ", path, "\n");
-                return path;
-            }
+        if (line.contains("(deleted)")) {
+            continue;
+        }
+        size_t path_start = line.find('/');
+        if (path_start == string::npos) {
+            continue;
+        }
+        string path = line.substr(path_start);
+        size_t end_pos = path.find_last_not_of(" \n\r\t");
+        if (end_pos != string::npos) {
+            path = path.substr(0, end_pos + 1);
+        }
+        if (get_basename(path) == lib_name) {
+            debug_print("Found library ", lib_name, " from maps at: ", path, "\n");
+            return path;
         }
     }
 
@@ -251,9 +250,15 @@ string find_library_path(const string& lib_name, int pid) {
     // Fallback: search in common library directories
     vector<string> search_dirs = {
         "./lib", "/lib", "/lib64", "/lib64/ceph",
-        "/usr/lib", "/usr/lib64", "/usr/lib64/ceph",
+        "/usr/lib", "/usr/lib/ceph", "/usr/lib64", "/usr/lib64/ceph",
+#if defined(__aarch64__)
+        "/lib/aarch64-linux-gnu", "/usr/lib/aarch64-linux-gnu",
+        "/usr/lib/aarch64-linux-gnu/ceph",
+#elif defined(__x86_64__)
         "/lib/x86_64-linux-gnu", "/usr/lib/x86_64-linux-gnu",
-        "/usr/lib/x86_64-linux-gnu/ceph", "/usr/local/lib"
+        "/usr/lib/x86_64-linux-gnu/ceph",
+#endif
+        "/usr/local/lib", "/usr/local/lib/ceph"
     };
 
     vector<string> possible_names;
