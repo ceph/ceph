@@ -3,3 +3,10 @@
   overflow-wrap: break-word;
   padding: 0.5rem 0;
 }
+
+// Keep table-filter slot on the same row/baseline as the compact toolbar search.
+:host ::ng-deep .table-filter {
+  display: flex;
+  align-items: center;
+  align-self: center;
+}
