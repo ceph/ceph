@@ -798,6 +798,25 @@ std::pair<bool, std::vector<CDir*>> CInode::get_dirfrags_under(frag_t fg)
   return result;
 }
 
+/*
+ * A replica can get the dirfragtree of the auth before the
+ * fragment_notify of a split or merge: the auth changes its tree when it
+ * dispatches the fragment operation, but sends the notify only after the
+ * operation is journaled and the new dirfrags are stored.  Any message
+ * that replicates this inode in between carries the new tree.  Keep the
+ * open dirfrags leaves; the notify will split or merge them.
+ */
+void CInode::force_open_dirfrags_to_leaves()
+{
+  for (const auto &p : dirfrags) {
+    if (!dirfragtree.is_leaf(p.first)) {
+      dout(10) << " forcing open dirfrag " << p.first
+	       << " to leaf (racing with split|merge)" << dendl;
+      dirfragtree.force_to_leaf(g_ceph_context, p.first);
+    }
+  }
+}
+
 void CInode::verify_dirfrags()
 {
   bool bad = false;
@@ -1950,11 +1969,8 @@ void CInode::decode_lock_idft(bufferlist::const_iterator& p)
       //  dft was scattered, or we may still be be waiting on the
       //  notify from the auth)
       dirfragtree.swap(temp);
+      force_open_dirfrags_to_leaves();
       for (const auto &p : dirfrags) {
-        if (!dirfragtree.is_leaf(p.first)) {
-          dout(10) << " forcing open dirfrag " << p.first << " to leaf (racing with split|merge)" << dendl;
-          dirfragtree.force_to_leaf(g_ceph_context, p.first);
-        }
 	if (p.second->is_auth())
 	  p.second->state_clear(CDir::STATE_DIRTYDFT);
       }
