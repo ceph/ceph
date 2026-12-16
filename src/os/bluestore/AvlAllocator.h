@@ -99,7 +99,8 @@ public:
   void init_rm_free(uint64_t offset, uint64_t length) override;
   void shutdown() override;
   int64_t claim_range(uint64_t offset, uint64_t length,
-                       PExtentVector *extents) override;
+                      alloc_tag_t tag,
+                      PExtentVector *extents) override;
 
 private:
   CephContext* cct;
@@ -299,7 +300,8 @@ protected:
   void _try_remove_from_tree(uint64_t start, uint64_t size,
     std::function<void(uint64_t offset, uint64_t length, bool found)> cb);
   int64_t _claim_range(uint64_t offset, uint64_t length,
-                        PExtentVector *extents);
+                       alloc_tag_t tag,
+                       PExtentVector *extents);
 
   uint64_t _get_free() const {
     return num_free;

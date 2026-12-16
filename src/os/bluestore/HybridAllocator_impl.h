@@ -121,6 +121,7 @@ template <typename T>
 int64_t HybridAllocatorBase<T>::claim_range(
   uint64_t offset,
   uint64_t length,
+  alloc_tag_t tag,
   PExtentVector *extents)
 {
   if (length == 0) {
@@ -129,9 +130,9 @@ int64_t HybridAllocatorBase<T>::claim_range(
   T::check_claim_range_args(offset, length);
 
   std::lock_guard l(T::get_lock());
-  int64_t claimed = T::_claim_range(offset, length, extents);
+  int64_t claimed = T::_claim_range(offset, length, tag, extents);
   if (bmap_alloc) {
-    claimed += bmap_alloc->claim_range(offset, length, extents);
+    claimed += bmap_alloc->claim_range(offset, length, tag, extents);
   }
   return claimed;
 }

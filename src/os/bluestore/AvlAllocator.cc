@@ -341,6 +341,7 @@ int AvlAllocator::_allocate(
 int64_t AvlAllocator::claim_range(
   uint64_t offset,
   uint64_t length,
+  alloc_tag_t tag,
   PExtentVector *extents)
 {
   if (length == 0) {
@@ -349,12 +350,13 @@ int64_t AvlAllocator::claim_range(
   check_claim_range_args(offset, length);
 
   std::lock_guard l(lock);
-  return _claim_range(offset, length, extents);
+  return _claim_range(offset, length, tag, extents);
 }
 
 int64_t AvlAllocator::_claim_range(
   uint64_t offset,
   uint64_t length,
+  alloc_tag_t tag,
   PExtentVector *extents)
 {
   // bluestore_pextent_t::length is 32 bit, so a longer run has to be reported

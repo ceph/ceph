@@ -229,6 +229,7 @@ void BtreeAllocator::_try_remove_from_tree(uint64_t start, uint64_t size,
 int64_t BtreeAllocator::claim_range(
   uint64_t offset,
   uint64_t length,
+  alloc_tag_t tag,
   PExtentVector *extents)
 {
   if (length == 0) {
@@ -237,12 +238,13 @@ int64_t BtreeAllocator::claim_range(
   check_claim_range_args(offset, length);
 
   std::lock_guard l(lock);
-  return _claim_range(offset, length, extents);
+  return _claim_range(offset, length, tag, extents);
 }
 
 int64_t BtreeAllocator::_claim_range(
   uint64_t offset,
   uint64_t length,
+  alloc_tag_t tag,
   PExtentVector *extents)
 {
   ldout(cct, 10) << __func__ << std::hex

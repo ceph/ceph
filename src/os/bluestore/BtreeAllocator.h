@@ -83,6 +83,7 @@ public:
   void release(const interval_set<uint64_t>& release_set) override;
 
   int64_t claim_range(uint64_t offset, uint64_t length,
+                      alloc_tag_t tag,
                       PExtentVector *extents) override;
 
   uint64_t get_free() override;
@@ -206,6 +207,7 @@ private:
   void _process_range_removal(uint64_t start, uint64_t end, range_tree_t::iterator rs);
   void _remove_from_tree(uint64_t start, uint64_t size);
   int64_t _claim_range(uint64_t offset, uint64_t length,
+    alloc_tag_t tag,
     PExtentVector *extents);
 
   uint64_t _get_free() const {

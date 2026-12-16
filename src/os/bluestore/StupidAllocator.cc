@@ -411,7 +411,7 @@ void StupidAllocator::init_rm_free(uint64_t offset, uint64_t length)
   ceph_assert(num_free >= 0);
 }
 
-int64_t StupidAllocator::claim_range(uint64_t offset, uint64_t length, PExtentVector *extents)
+int64_t StupidAllocator::claim_range(uint64_t offset, uint64_t length, alloc_tag_t tag, PExtentVector *extents)
 {
   if (length == 0) {
     return 0;
