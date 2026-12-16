@@ -133,6 +133,7 @@ set(librbd_internal_srcs
   migration/HttpClient.cc
   migration/HttpStream.cc
   migration/ImageDispatch.cc
+  migration/LocalFileSource.cc
   migration/NativeFormat.cc
   migration/OpenSourceImageRequest.cc
   migration/QCOWFormat.cc

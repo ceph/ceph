@@ -94,6 +94,7 @@ set(unittest_librbd_srcs
   managed_lock/test_mock_ReacquireRequest.cc
   managed_lock/test_mock_ReleaseRequest.cc
   migration/test_mock_FileStream.cc
+  migration/test_mock_SourceSpecBuilder.cc
   migration/test_mock_HttpClient.cc
   migration/test_mock_HttpStream.cc
   migration/test_mock_RawFormat.cc

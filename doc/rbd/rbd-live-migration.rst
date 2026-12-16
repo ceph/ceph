@@ -264,6 +264,19 @@ For example, to import a raw-format image from a file located at
             }
         }
 
+``rbd migration prepare`` stores the absolute path and leaves symlink
+components unresolved, so a later open on another host uses the path the
+operator named. It also stores the inode, filesystem id, and device id of
+the file that path referred to at prepare time.
+
+Every later open uses that record. The ``rbd`` CLI, ceph-mgr (including
+``rbd task add migration execute``), QEMU, rbd-nbd, and rbd-mirror accept
+the file when its inode matches and either its device or its filesystem id
+matches. A host that mounts the same NFS or SMB share has a different
+device id; the filesystem id is what matches there. A path that now refers
+to a different file fails with ``-EPERM``. A file source with no recorded
+identity fails with ``-EINVAL``.
+
 The ``http`` stream can be used to import from a remote HTTP or HTTPS web
 server. Its ``source-spec`` JSON is encoded as follows::
 
