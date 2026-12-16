@@ -234,13 +234,18 @@ namespace rgw::dedup {
                                  const RGWObjManifest &tgt_manifest);
     int free_tail_objs_by_manifest(const std::string    &ref_tag,
                                    const std::string    &oid,
-                                   const RGWObjManifest &tgt_manifest);
+                                   const RGWObjManifest &tgt_manifest,
+                                   const std::string    &bucket_id = "",
+                                   const std::string    &obj_name = "",
+                                   const std::string    &instance = "");
     int dedup_object(disk_record_t                *p_src_rec,
                      disk_record_t                *p_tgt_rec,
                      const RGWObjManifest         &src_manifest,
                      const RGWObjManifest         &tgt_manifest,
                      md5_stats_t                  *p_stats,
-                     const dedup_table_t::value_t *p_src_val);
+                     const dedup_table_t::value_t *p_src_val,
+                     uint64_t                      src_start_ts = 0,
+                     uint64_t                      tgt_start_ts = 0);
 #endif
     int  remove_slabs(unsigned worker_id, unsigned md5_shard, uint32_t slab_count);
     int  init_rados_access_handles(bool init_pool);
@@ -256,6 +261,7 @@ namespace rgw::dedup {
     CephContext* const cct;
     cluster d_cluster;
     librados::IoCtx d_dedup_cluster_ioctx;
+    std::string d_active_scan_id;
     utime_t  d_heart_beat_last_update;
     unsigned d_heart_beat_max_elapsed_sec;
     uint64_t d_all_buckets_obj_count   = 0;

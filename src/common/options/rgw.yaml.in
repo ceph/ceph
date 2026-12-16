@@ -690,6 +690,63 @@ options:
   default: 0
   services:
   - rgw
+- name: rgw_percolator_dedup
+  type: bool
+  level: advanced
+  desc: Coordinate RGW deduplication slab lifecycle and tail-share refcounts with librados-percolator ACID transactions
+  long_desc: When enabled, RGW coordinates deduplication scan leases, stale slab
+    reaping, and tail-sharing reference counts through linearizable Percolator
+    transactions over cls_percolator and librados-tso. Prevents unsafe dedup pool
+    destruction, deterministically reaps stale SLB.* slabs across crashed or
+    aborted scans, and serializes tail-sharing against concurrent PUT, CopyObject,
+    self-copy, and DELETE operations. Requires an active ceph-tso daemon in
+    rgw_percolator_tso_domain.
+  default: false
+  services:
+  - rgw
+- name: rgw_percolator_tso_domain
+  type: str
+  level: advanced
+  desc: Timestamp Oracle (librados-tso) domain for RGW Percolator transactions
+  default: default
+  services:
+  - rgw
+- name: rgw_percolator_pool
+  type: str
+  level: advanced
+  desc: RADOS pool storing RGW Percolator coordination objects
+  long_desc: RADOS pool used to store perc.dedup.* and perc.s3.obj.*
+    coordination objects. When empty, defaults to the zone's control_pool.
+  services:
+  - rgw
+- name: rgw_percolator_lock_ttl_ms
+  type: uint
+  level: advanced
+  desc: Lock TTL in milliseconds for RGW Percolator transactions
+  default: 3000
+  min: 100
+  max: 3600000
+  services:
+  - rgw
+- name: rgw_percolator_tso_failover_timeout_ms
+  type: uint
+  level: advanced
+  desc: Maximum wait in milliseconds for librados-tso leader discovery or failover
+  default: 30000
+  min: 1000
+  max: 300000
+  services:
+  - rgw
+- name: rgw_percolator_tso_transport
+  type: str
+  level: advanced
+  desc: Transport protocol used by RGW's librados-tso client (udp or tcp)
+  default: udp
+  enum_values:
+  - udp
+  - tcp
+  services:
+  - rgw
 - name: rgw_script_uri
   type: str
   level: dev

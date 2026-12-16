@@ -76,6 +76,7 @@ using namespace rgw::dedup;
 #include "rgw_dedup_store.h"
 #include "rgw_dedup_cluster.h"
 #include "rgw_dedup_epoch.h"
+#include "rgw_percolator_dedup.h"
 #include "rgw_perf_counters.h"
 #include "include/ceph_assert.h"
 
@@ -288,38 +289,133 @@ namespace rgw::dedup {
   }
 
   //---------------------------------------------------------------------------
-  static int safe_pool_delete(rgw::sal::RadosStore     *store,
-                              const DoutPrefixProvider *dpp,
-                              int64_t                   expected_pool_id)
+  // Atomically remove a single stale SLAB object if its slab_epoch xattr does
+  // not match the current scan's epoch_time (or if untagged). Non-slab objects
+  // are strictly ignored so shared pools are never harmed (#74945, #75114).
+  static int remove_slab_oid_if_stale(librados::IoCtx          &ioctx,
+                                      const std::string        &oid,
+                                      const bufferlist         &epoch_bl,
+                                      bool                      has_epoch)
   {
-    const rgw_pool& dedup_pool = store->svc()->zone->get_zone_params().dedup_pool;
-    auto rados_handle = store->getRados()->get_rados_handle();
-    int64_t pool_id = rados_handle->pool_lookup(dedup_pool.name.c_str());
-    if (pool_id < 0) {
-      int err = pool_id;
-      if (err == ENOENT) {
-        ldpp_dout(dpp, 10) <<__func__ << "::pool doesn't exist (probably was removed by other RGW)::"
-                           << dedup_pool.name << "::expected_pool_id="
-                           << expected_pool_id << dendl;
-      }
-      else {
-        ldpp_dout(dpp, 5) <<__func__ << "::failed pool_lookup(" << dedup_pool.name
-                          << ") err=" << cpp_strerror(-err) << dendl;
-      }
-      return err;
+    if (!rgw::percolator::is_legal_dedup_slab_oid(oid)) {
+      return -EINVAL;
+    }
+    if (!has_epoch) {
+      int ret = ioctx.remove(oid);
+      return (ret == -ENOENT) ? 0 : ret;
     }
 
-    if (pool_id != expected_pool_id) {
-      ldpp_dout(dpp, 5) << __func__ << "::ERR: pool_id was changed from: "
-                        << expected_pool_id << " to: " << pool_id
-                        << " abort pool_delete() request!" << dendl;
-      // report Stale file handle
-      return -ESTALE;
+    librados::ObjectWriteOperation op;
+    // Check and remove in one OSD op: a SLAB can be rewritten by the current run.
+    op.cmpxattr(rgw::percolator::DEDUP_SLAB_EPOCH_XATTR,
+                CEPH_OSD_CMPXATTR_OP_NE, epoch_bl);
+    op.remove();
+    int ret = ioctx.operate(oid, &op);
+    if (ret == -ENODATA) {
+      // Untagged legacy/crashed SLAB has no slab_epoch xattr; safe to remove.
+      ret = ioctx.remove(oid);
+    }
+    return (ret == -ENOENT) ? 0 : ret;
+  }
+
+  //---------------------------------------------------------------------------
+  // Deterministically remove ONLY stale SLAB objects left by prior/aborted/
+  // expired scans without EVER deleting the dedup RADOS pool (#74945, #75114).
+  static void remove_stale_slabs(const DoutPrefixProvider *dpp,
+                                 librados::IoCtx          &ioctx,
+                                 const control_t          &ctl,
+                                 const utime_t            &epoch_time,
+                                 const std::string        &active_scan_id,
+                                 rgw::sal::RadosStore     *store)
+  {
+    if (!ioctx.is_valid()) {
+      return;
     }
 
-    ldpp_dout(dpp, 10) <<__func__ << "::calling delete pool(" << dedup_pool.name
-                       << ") pool_id=" << pool_id << dendl;
-    return rados_handle->pool_delete(dedup_pool.name.c_str());
+    unsigned deleted_count = 0, failed_count = 0;
+    const bool has_epoch = !epoch_time.is_zero();
+    bufferlist epoch_bl;
+    if (has_epoch) {
+      epoch_time.encode(epoch_bl);
+    }
+
+    // 1. Percolator deterministic slab registry reap: atomically identifies
+    //    slabs owned by completed/aborted/expired scans and removes only those.
+    CephContext* cct = store ? store->ctx() : dpp->get_cct();
+    if (rgw::percolator::dedup_enabled(cct) && store) {
+      std::shared_ptr<rgw::percolator::DedupCoordinator> perc;
+      int pr = store->getRados()->get_percolator_dedup(dpp, perc);
+      if (pr < 0 || !perc) {
+        ldpp_dout(dpp, 1) << __func__ << "::ERROR: Percolator coordinator unavailable "
+                          << "for stale slab reap ret=" << pr
+                          << "; aborting reap for safety" << dendl;
+        return;
+      }
+      std::vector<std::string> stale_slabs;
+      pr = perc->reap_stale_slabs(active_scan_id, stale_slabs);
+      if (pr < 0) {
+        ldpp_dout(dpp, 1) << __func__ << "::ERROR: percolator reap_stale_slabs failed ret="
+                          << pr << "::" << cpp_strerror(-pr)
+                          << "; aborting reap for safety" << dendl;
+        return;
+      }
+      for (const std::string& oid : stale_slabs) {
+        if (!rgw::percolator::is_legal_dedup_slab_oid(oid)) {
+          continue;
+        }
+        int ret = remove_slab_oid_if_stale(ioctx, oid, epoch_bl, has_epoch);
+        if (ret == -ECANCELED || ret == -ENOENT) {
+          continue;
+        }
+        if (ret != 0) {
+          ldpp_dout(dpp, 5) << __func__ << "::percolator reap failed to remove "
+                            << oid << "::" << cpp_strerror(-ret) << dendl;
+          failed_count++;
+          continue;
+        }
+        deleted_count++;
+      }
+    }
+
+    // 2. Pool listing sweep for any legacy/unregistered stale SLABs (strictly
+    //    filtered by legal slab OID format and slab_epoch xattr; never deletes
+    //    the pool or any non-slab objects).
+    std::vector<std::string> candidate_oids;
+    try {
+      for (auto it = ioctx.nobjects_begin();
+           it != ioctx.nobjects_end() && !ctl.should_stop() && !ctl.should_pause();
+           ++it) {
+        const std::string oid = it->get_oid();
+        if (rgw::percolator::is_legal_dedup_slab_oid(oid)) {
+          candidate_oids.push_back(oid);
+        }
+      }
+    } catch (const std::system_error& e) {
+      ldpp_dout(dpp, 1) << __func__ << "::ERR: failed iterating dedup pool "
+                        << ioctx.get_pool_name() << ": " << e.what() << dendl;
+      return;
+    }
+
+    for (const std::string& oid : candidate_oids) {
+      if (ctl.should_stop() || ctl.should_pause()) {
+        break;
+      }
+      int ret = remove_slab_oid_if_stale(ioctx, oid, epoch_bl, has_epoch);
+      if (ret == -ECANCELED || ret == -ENOENT) {
+        // written by the current run or removed by another RGW
+        continue;
+      }
+      if (ret != 0) {
+        ldpp_dout(dpp, 5) << __func__ << "::failed to remove " << oid
+                          << "::" << cpp_strerror(-ret) << dendl;
+        failed_count++;
+        continue;
+      }
+      deleted_count++;
+    }
+
+    ldpp_dout(dpp, 10) << __func__ << "::deleted=" << deleted_count
+                       << "::failed=" << failed_count << dendl;
   }
 
   //---------------------------------------------------------------------------
@@ -811,8 +907,21 @@ namespace rgw::dedup {
   //---------------------------------------------------------------------------
   int Background::free_tail_objs_by_manifest(const string         &ref_tag,
                                              const string         &oid,
-                                             const RGWObjManifest &manifest)
+                                             const RGWObjManifest &manifest,
+                                             const string         &bucket_id,
+                                             const string         &obj_name,
+                                             const string         &instance)
   {
+    std::shared_ptr<rgw::percolator::DedupCoordinator> perc_coord;
+    if (rgw::percolator::dedup_enabled(cct) && !bucket_id.empty() && !obj_name.empty()) {
+      int pr = store->getRados()->get_percolator_dedup(dpp, perc_coord);
+      if (pr < 0 || !perc_coord) {
+        ldpp_dout(dpp, 1) << __func__ << "::ERROR: Percolator coordinator unavailable "
+                          << "ret=" << pr << "; preserving tails for safety" << dendl;
+        return pr < 0 ? pr : -ERR_SERVICE_UNAVAILABLE;
+      }
+    }
+
     unsigned idx = 0;
     std::unique_ptr<rgw::Aio> aio = rgw::make_throttle(cct->_conf->rgw_max_copy_obj_concurrent_io, null_yield);
     for (auto p = manifest.obj_begin(dpp); p != manifest.obj_end(dpp); ++p, ++idx) {
@@ -821,6 +930,24 @@ namespace rgw::dedup {
         ldpp_dout(dpp, 20) << __func__ << "::[" << idx <<"] Skip HEAD OBJ: "
                            << raw_obj.oid << dendl;
         continue;
+      }
+
+      if (perc_coord) {
+        bool should_delete_tail = false;
+        int pr = perc_coord->release_tail(
+            bucket_id, obj_name, raw_obj.oid, should_delete_tail, instance);
+        if (pr < 0) {
+          ldpp_dout(dpp, 5) << __func__ << "::percolator release_tail("
+                            << raw_obj.oid << ") failed ret=" << pr
+                            << "; preserving tail for safety" << dendl;
+          continue;
+        }
+        if (!should_delete_tail) {
+          ldpp_dout(dpp, 10) << __func__ << "::percolator tail " << raw_obj.oid
+                             << " still referenced by another owner, skipping delete"
+                             << dendl;
+          continue;
+        }
       }
 
       rgw_rados_ref obj;
@@ -1027,6 +1154,15 @@ namespace rgw::dedup {
   }
 
   //---------------------------------------------------------------------------
+  static struct timespec record_to_timespec(const disk_record_t& rec)
+  {
+    return {
+      .tv_sec  = static_cast<time_t>(rec.s.mtime_sec),
+      .tv_nsec = static_cast<long>(rec.s.mtime_nsec),
+    };
+  }
+
+  //---------------------------------------------------------------------------
   static void init_cmp_pairs(const DoutPrefixProvider *dpp,
                              const disk_record_t *p_rec,
                              const bufferlist &etag_bl,
@@ -1042,6 +1178,16 @@ namespace rgw::dedup {
     else {
       p_op->cmpxattr(RGW_ATTR_ID_TAG, CEPH_OSD_CMPXATTR_OP_EQ, ref_tag_bl);
     }
+
+    // Guard against any write that landed on this object since it was scanned,
+    // even one that doesn't rotate ID_TAG/TAIL_TAG (e.g. a zero-copy self-copy
+    // with modify_tail=false, #72579). write_meta() always re-stamps mtime via
+    // op.mtime2(), so an exact-match check here catches races the tag
+    // comparisons above can miss.
+    struct timespec mtime_ts = record_to_timespec(*p_rec);
+    cls_rgw_obj_check_mtime(*p_op, ceph::real_clock::from_timespec(mtime_ts),
+                            true /* high_precision_time */,
+                            CLS_RGW_CHECK_TIME_MTIME_EQ);
 
     // BLAKE3 hash has 256 bit splitted into multiple 64bit units
     for (unsigned i = 0; i < HASH_UNITS; i++) {
@@ -1065,21 +1211,14 @@ namespace rgw::dedup {
   }
 
   //---------------------------------------------------------------------------
-  static struct timespec record_to_timespec(const disk_record_t& rec)
-  {
-    return {
-      .tv_sec  = static_cast<time_t>(rec.s.mtime_sec),
-      .tv_nsec = static_cast<long>(rec.s.mtime_nsec),
-    };
-  }
-
-  //---------------------------------------------------------------------------
   int Background::dedup_object(disk_record_t                *p_src_rec,
                                disk_record_t                *p_tgt_rec,
                                const RGWObjManifest         &src_manifest,
                                const RGWObjManifest         &tgt_manifest,
                                md5_stats_t                  *p_stats,
-                               const dedup_table_t::value_t *p_src_val)
+                               const dedup_table_t::value_t *p_src_val,
+                               uint64_t                      src_start_ts,
+                               uint64_t                      tgt_start_ts)
   {
     const uint64_t src_head_size = src_manifest.get_head_size();
     const uint64_t tgt_head_size = tgt_manifest.get_head_size();
@@ -1120,6 +1259,65 @@ namespace rgw::dedup {
       return -ECANCELED;
     }
 
+    // Guard tail sharing atomically over librados-percolator (#72579): verify
+    // SRC has not been modified/deleted since src_start_ts, verify TGT is live,
+    // and increment perc.dedup.tail refcount + owner:<tgt> in ONE Percolator Txn.
+    std::shared_ptr<rgw::percolator::DedupCoordinator> perc_coord;
+    std::vector<std::string> perc_shared_tails;
+    if (rgw::percolator::dedup_enabled(cct)) {
+      int pr = store->getRados()->get_percolator_dedup(dpp, perc_coord);
+      if (pr < 0 || !perc_coord) {
+        ldpp_dout(dpp, 1) << __func__ << "::ERROR: Percolator coordinator unavailable "
+                          << "ret=" << pr << "; aborting dedup for safety" << dendl;
+        if (p_src_rec->s.flags.is_split_head()) {
+          remove_created_tail_object(p_src_rec, src_manifest, p_stats);
+        }
+        return pr < 0 ? pr : -ERR_SERVICE_UNAVAILABLE;
+      }
+      for (auto p = src_manifest.obj_begin(dpp); p != src_manifest.obj_end(dpp); ++p) {
+        rgw_raw_obj raw_obj = p.get_location().get_raw_obj(rados);
+        if (src_oid == raw_obj.oid) {
+          continue;
+        }
+        perc_shared_tails.push_back(raw_obj.oid);
+      }
+      if (!perc_shared_tails.empty()) {
+        pr = perc_coord->try_share_tails(
+            p_src_rec->bucket_id, p_src_rec->obj_name,
+            p_tgt_rec->bucket_id, p_tgt_rec->obj_name,
+            perc_shared_tails, src_start_ts,
+            p_src_rec->instance, p_tgt_rec->instance,
+            tgt_start_ts);
+        if (pr < 0) {
+          ldpp_dout(dpp, 5) << __func__ << "::percolator try_share_tails aborted "
+                            << p_src_rec->bucket_name << "/" << p_src_rec->obj_name
+                            << " -> " << p_tgt_rec->bucket_name << "/" << p_tgt_rec->obj_name
+                            << " ret=" << pr << "::" << cpp_strerror(-pr) << dendl;
+          if (p_src_rec->s.flags.is_split_head()) {
+            remove_created_tail_object(p_src_rec, src_manifest, p_stats);
+          }
+          return pr;
+        }
+      }
+    }
+
+    auto rollback_percolator_shares = [&](bool release_src_split_tail) {
+      if (!perc_coord || perc_shared_tails.empty()) {
+        return;
+      }
+      for (const auto& t_oid : perc_shared_tails) {
+        bool ignored_del = false;
+        (void)perc_coord->release_tail(
+            p_tgt_rec->bucket_id, p_tgt_rec->obj_name,
+            t_oid, ignored_del, p_tgt_rec->instance);
+        if (release_src_split_tail) {
+          (void)perc_coord->release_tail(
+              p_src_rec->bucket_id, p_src_rec->obj_name,
+              t_oid, ignored_del, p_src_rec->instance);
+        }
+      }
+    };
+
     const string &ref_tag = p_tgt_rec->ref_tag;
     ldpp_dout(dpp, 20) << __func__ << "::ref_tag=" << ref_tag << dendl;
     const string src_tag = p_src_rec->s.flags.is_ref_tag_from_tail() ?
@@ -1127,6 +1325,7 @@ namespace rgw::dedup {
     // src_manifest was updated in split-head case to include the new_tail
     ret = inc_ref_count_by_manifest(ref_tag, src_oid, src_manifest, src_tag);
     if (unlikely(ret != 0)) {
+      rollback_percolator_shares(p_src_rec->s.flags.is_split_head());
       if (p_src_rec->s.flags.is_split_head()) {
         remove_created_tail_object(p_src_rec, src_manifest, p_stats);
       }
@@ -1174,6 +1373,7 @@ namespace rgw::dedup {
         ldpp_dout(dpp, 1) << __func__ << "::ERR: failed src_ioctx.operate("
                           << src_oid << "), err is " << cpp_strerror(-ret)<<dendl;
         rollback_ref_by_manifest(ref_tag, src_oid, src_manifest);
+        rollback_percolator_shares(p_src_rec->s.flags.is_split_head());
         if (p_src_rec->s.flags.is_split_head()) {
           remove_created_tail_object(p_src_rec, src_manifest, p_stats);
         }
@@ -1230,11 +1430,14 @@ namespace rgw::dedup {
       ldpp_dout(dpp, 1) << __func__ << "::ERR: failed tgt_ioctx.operate("
                         << tgt_oid << "), err is " << cpp_strerror(-ret) << dendl;
       rollback_ref_by_manifest(ref_tag, src_oid, src_manifest);
+      rollback_percolator_shares(/*release_src_split_tail=*/false);
       return ret;
     }
 
     // free tail objects based on TGT manifest
-    free_tail_objs_by_manifest(ref_tag, tgt_oid, tgt_manifest);
+    free_tail_objs_by_manifest(ref_tag, tgt_oid, tgt_manifest,
+                               p_tgt_rec->bucket_id, p_tgt_rec->obj_name,
+                               p_tgt_rec->instance);
 
     return ret;
   }
@@ -2490,6 +2693,58 @@ namespace rgw::dedup {
       return 0;
     }
 
+    // Capture Percolator SI snapshot timestamps for SRC and TGT BEFORE reading
+    // object data / splitting heads so any concurrent foreground PUT, COPY, or
+    // DELETE triggers a WW-conflict in try_share_tails() (#72579).
+    uint64_t src_start_ts = 0;
+    uint64_t tgt_start_ts = 0;
+    if (rgw::percolator::dedup_enabled(cct)) {
+      std::shared_ptr<rgw::percolator::DedupCoordinator> perc_coord;
+      int pr = store->getRados()->get_percolator_dedup(dpp, perc_coord);
+      if (pr < 0 || !perc_coord) {
+        ldpp_dout(dpp, 1) << __func__ << "::ERROR: Percolator coordinator unavailable "
+                          << "ret=" << pr << "; failing closed for "
+                          << p_src_rec->bucket_name << "/" << p_src_rec->obj_name << dendl;
+        p_stats->failed_dedup++;
+        return 0;
+      }
+      rgw::percolator::DedupObjSnapshot src_snap;
+      int sr = perc_coord->read_obj_snapshot(
+          p_src_rec->bucket_id, p_src_rec->obj_name, p_src_rec->instance, src_snap);
+      if (sr < 0) {
+        ldpp_dout(dpp, 1) << __func__ << "::ERROR: Percolator read_obj_snapshot failed for SRC "
+                          << p_src_rec->bucket_name << "/" << p_src_rec->obj_name
+                          << " ret=" << sr << dendl;
+        p_stats->failed_dedup++;
+        return 0;
+      }
+      if ((!src_snap.found && src_snap.commit_ts > 0) ||
+          (src_snap.found && !rgw::percolator::detail::is_obj_coord_live(src_snap.state_bl))) {
+        ldpp_dout(dpp, 10) << __func__ << "::percolator: SRC deleted, skipping dedup for "
+                           << p_src_rec->bucket_name << "/" << p_src_rec->obj_name << dendl;
+        return 0;
+      }
+      src_start_ts = src_snap.start_ts;
+
+      rgw::percolator::DedupObjSnapshot tgt_snap;
+      int tr = perc_coord->read_obj_snapshot(
+          p_tgt_rec->bucket_id, p_tgt_rec->obj_name, p_tgt_rec->instance, tgt_snap);
+      if (tr < 0) {
+        ldpp_dout(dpp, 1) << __func__ << "::ERROR: Percolator read_obj_snapshot failed for TGT "
+                          << p_tgt_rec->bucket_name << "/" << p_tgt_rec->obj_name
+                          << " ret=" << tr << dendl;
+        p_stats->failed_dedup++;
+        return 0;
+      }
+      if ((!tgt_snap.found && tgt_snap.commit_ts > 0) ||
+          (tgt_snap.found && !rgw::percolator::detail::is_obj_coord_live(tgt_snap.state_bl))) {
+        ldpp_dout(dpp, 10) << __func__ << "::percolator: TGT deleted, skipping dedup for "
+                           << p_tgt_rec->bucket_name << "/" << p_tgt_rec->obj_name << dendl;
+        return 0;
+      }
+      tgt_start_ts = tgt_snap.start_ts;
+    }
+
     bool success = check_and_set_strong_hash(p_src_rec, p_tgt_rec, src_manifest,
                                              tgt_manifest, &src_val, p_stats);
     if (unlikely(!success)) {
@@ -2510,7 +2765,7 @@ namespace rgw::dedup {
     }
 
     ret = dedup_object(p_src_rec, p_tgt_rec, src_manifest, tgt_manifest, p_stats,
-                       &src_val);
+                       &src_val, src_start_ts, tgt_start_ts);
     if (ret == 0) {
       ldpp_dout(dpp, 20) << __func__ << "::dedup success " << p_src_rec->obj_name << dendl;
       p_stats->deduped_objects++;
@@ -3268,6 +3523,8 @@ namespace rgw::dedup {
   int Background::remove_slabs(unsigned worker_id, unsigned md5_shard, uint32_t slab_count)
   {
     unsigned failure_count = 0;
+    std::vector<std::string> removed_oids;
+    removed_oids.reserve(slab_count);
 
     for (uint32_t slab_id = 0; slab_id < slab_count; slab_id++) {
       uint32_t seq_number = disk_block_id_t::slab_id_to_seq_num(slab_id);
@@ -3275,9 +3532,23 @@ namespace rgw::dedup {
       std::string oid(block_id.get_slab_name(md5_shard));
       ldpp_dout(dpp, 20) << __func__ << "::calling ioctx->remove(" << oid << ")" << dendl;
       int ret = d_dedup_cluster_ioctx.remove(oid);
-      if (ret != 0) {
+      if (ret != 0 && ret != -ENOENT) {
         ldpp_dout(dpp, 0) << __func__ << "::ERR Failed ioctx->remove(" << oid << ")" << dendl;
         failure_count++;
+      } else {
+        removed_oids.push_back(std::move(oid));
+      }
+    }
+
+    if (rgw::percolator::dedup_enabled(cct) && !d_active_scan_id.empty() && !removed_oids.empty()) {
+      std::shared_ptr<rgw::percolator::DedupCoordinator> perc_coord;
+      int pr = store->getRados()->get_percolator_dedup(dpp, perc_coord);
+      if (pr == 0 && perc_coord) {
+        pr = perc_coord->unregister_slabs(d_active_scan_id, removed_oids);
+        if (pr < 0) {
+          ldpp_dout(dpp, 5) << __func__ << "::WARNING: percolator unregister_slabs failed ret="
+                            << pr << "::" << cpp_strerror(-pr) << dendl;
+        }
       }
     }
 
@@ -3528,6 +3799,21 @@ namespace rgw::dedup {
       ldpp_dout(dpp, 1) << __func__ << "::ERR: failed cluster.init()" << dendl;
       return ret;
     }
+    d_active_scan_id = rgw::percolator::dedup_make_scan_id(
+        p_epoch->serial, p_epoch->time);
+    std::shared_ptr<rgw::percolator::DedupCoordinator> perc_coord;
+    if (rgw::percolator::dedup_enabled(cct)) {
+      int pr = store->getRados()->get_percolator_dedup(dpp, perc_coord);
+      if (pr < 0 || !perc_coord) {
+        ldpp_dout(dpp, 1) << __func__ << "::ERR: Percolator coordinator unavailable ret="
+                          << pr << dendl;
+        d_active_scan_id.clear();
+        return pr < 0 ? pr : -ERR_SERVICE_UNAVAILABLE;
+      }
+    }
+    rgw::percolator::set_dedup_scan_context(d_active_scan_id, p_epoch->time, perc_coord);
+    remove_stale_slabs(dpp, d_dedup_cluster_ioctx, d_ctl,
+                       d_cluster.get_epoch_time(), d_active_scan_id, store);
 
     if (unlikely(p_epoch->num_work_shards > MAX_WORK_SHARD)) {
       ldpp_dout(dpp, 1) << __func__ << "::ERR: p_epoch->num_work_shards="
@@ -3938,7 +4224,7 @@ namespace rgw::dedup {
   {
     // Wait for others to finish step
     unsigned ttl = 3;
-    // require that everything completed successfully before deleting the pool
+    // require that everything completed successfully before completing scan & reaping slabs
     while (!all_md5_shards_completed(&d_cluster, store, num_md5_shards)) {
       ldpp_dout(dpp, 10) << __func__ << "::Wait for md5 completion, ttl="
                          << ttl << " seconds" << dendl;
@@ -3985,6 +4271,14 @@ namespace rgw::dedup {
       }
 
       if (d_ctl.dedup_exec) {
+        struct ScanCtxCleanup {
+          std::string& scan_id;
+          ~ScanCtxCleanup() {
+            rgw::percolator::clear_dedup_scan_context();
+            scan_id.clear();
+          }
+        } scan_ctx_guard{d_active_scan_id};
+
         dedup_epoch_t epoch;
         if (setup(&epoch) != 0) {
           ldpp_dout(dpp, 1) << __func__ << "::failed setup()" << dendl;
@@ -4028,6 +4322,7 @@ namespace rgw::dedup {
             return;
           }
 
+          bool scan_completed = false;
           process_all_shards(true, &Background::f_ingress_work_shard, raw_mem.get(),
                              RAW_MEM_SIZE, num_work_shards, num_md5_shards);
           if (!d_ctl.should_stop()) {
@@ -4038,7 +4333,36 @@ namespace rgw::dedup {
                                  RAW_MEM_SIZE, num_work_shards, num_md5_shards);
               // Wait for all other md5 shards to finish
               md5_shards_barrier(num_md5_shards);
-              safe_pool_delete(store, dpp, pool_id);
+              if (!d_ctl.should_stop()) {
+                scan_completed = true;
+                // Deterministically complete scan and remove ONLY stale/scan
+                // SLABs — NEVER delete the dedup RADOS pool (#74945, #75114).
+                if (rgw::percolator::dedup_enabled(cct) && !d_active_scan_id.empty()) {
+                  std::shared_ptr<rgw::percolator::DedupCoordinator> perc_coord;
+                  int pr = store->getRados()->get_percolator_dedup(dpp, perc_coord);
+                  if (pr == 0 && perc_coord) {
+                    std::vector<std::string> scan_slabs;
+                    pr = perc_coord->complete_scan(d_active_scan_id, &scan_slabs);
+                    if (pr < 0) {
+                      ldpp_dout(dpp, 5) << __func__ << "::percolator complete_scan failed ret="
+                                        << pr << "::" << cpp_strerror(-pr) << dendl;
+                    } else if (d_dedup_cluster_ioctx.is_valid()) {
+                      for (const std::string& oid : scan_slabs) {
+                        if (!rgw::percolator::is_legal_dedup_slab_oid(oid)) {
+                          continue;
+                        }
+                        int r = d_dedup_cluster_ioctx.remove(oid);
+                        if (r < 0 && r != -ENOENT) {
+                          ldpp_dout(dpp, 5) << __func__ << "::failed removing scan slab "
+                                            << oid << "::" << cpp_strerror(-r) << dendl;
+                        }
+                      }
+                    }
+                  }
+                }
+                remove_stale_slabs(dpp, d_dedup_cluster_ioctx, d_ctl,
+                                   d_cluster.get_epoch_time(), /*active_scan_id=*/"", store);
+              }
             }
             else {
               ldpp_dout(dpp, 5) <<__func__ << "::stop req from barrier" << dendl;
@@ -4046,6 +4370,19 @@ namespace rgw::dedup {
           }
           else {
             ldpp_dout(dpp, 5) <<__func__ << "::stop req from ingress_work_shard" << dendl;
+          }
+
+          if (!scan_completed && rgw::percolator::dedup_enabled(cct) && !d_active_scan_id.empty()) {
+            std::shared_ptr<rgw::percolator::DedupCoordinator> perc_coord;
+            if (store->getRados()->get_percolator_dedup(dpp, perc_coord) == 0 && perc_coord) {
+              (void)perc_coord->abort_active_scan(d_active_scan_id);
+            }
+          }
+        }
+        else if (rgw::percolator::dedup_enabled(cct) && !d_active_scan_id.empty()) {
+          std::shared_ptr<rgw::percolator::DedupCoordinator> perc_coord;
+          if (store->getRados()->get_percolator_dedup(dpp, perc_coord) == 0 && perc_coord) {
+            (void)perc_coord->complete_scan(d_active_scan_id);
           }
         }
       } // dedup_exec

@@ -30,6 +30,7 @@
 #include "rgw_sal.h"
 #include "rgw_zone.h"
 #include "rgw_cache.h"
+#include "rgw_percolator_dedup.h"
 #include "rgw_acl.h"
 #include "rgw_acl_s3.h" /* for dumping s3policy in debug log */
 #include "rgw_aio_throttle.h"
@@ -1233,6 +1234,12 @@ void RGWRados::finalize()
   }
 
   delete index_completion_manager;
+
+  rgw::percolator::clear_dedup_scan_context();
+  {
+    std::lock_guard lk(percolator_dedup_mutex);
+    percolator_dedup.reset();
+  }
 }
 
 /** 
@@ -1386,6 +1393,15 @@ int RGWRados::init_complete(const DoutPrefixProvider *dpp, optional_yield y, rgw
   auto& zonegroup = svc.zone->get_zonegroup();
   auto& zone_params = svc.zone->get_zone_params();
   auto& zone = svc.zone->get_zone();
+
+  if (cct->_conf.get_val<bool>("rgw_percolator_dedup")) {
+    std::shared_ptr<rgw::percolator::DedupCoordinator> perc;
+    int pr = get_percolator_dedup(dpp, perc);
+    if (pr < 0) {
+      ldpp_dout(dpp, 0) << "ERROR: failed to initialize Percolator Dedup coordinator at startup ret="
+                        << pr << dendl;
+    }
+  }
 
   binfo_cache = new RGWChainedCacheImpl<bucket_info_entry>;
   binfo_cache->init(svc.cache);
@@ -3714,6 +3730,30 @@ int RGWRados::Object::Write::_do_write_meta(uint64_t size, uint64_t accounted_si
   /* note that index_op was using state so we couldn't invalidate it earlier */
   target->invalidate_state();
   state = NULL;
+
+  if (obj.key.ns.empty() && rgw::percolator::dedup_enabled(store->ctx())) {
+    std::shared_ptr<rgw::percolator::DedupCoordinator> perc_dedup;
+    int pr = store->get_percolator_dedup(rctx.dpp, perc_dedup);
+    if (pr == 0 && perc_dedup) {
+      rgw::percolator::DedupObjCoordState rec;
+      rec.exists = true;
+      rec.delete_marker = false;
+      rec.etag = etag;
+      rec.storage_class = storage_class;
+      rec.instance = rgw::percolator::dedup_normalize_instance(obj.key.instance);
+      rec.size = size;
+      int mr = perc_dedup->commit_obj_mutation(
+          target->get_bucket_info().bucket.bucket_id, obj.key.name,
+          obj.key.instance, rec);
+      if (mr < 0) {
+        ldpp_dout(rctx.dpp, 5) << "WARNING: Percolator dedup commit_obj_mutation failed in _do_write_meta for "
+                               << obj.key << " ret=" << mr << dendl;
+      }
+    } else if (pr < 0) {
+      ldpp_dout(rctx.dpp, 5) << "WARNING: Percolator dedup coordinator unavailable in _do_write_meta for "
+                             << obj.key << " ret=" << pr << dendl;
+    }
+  }
 
   if (versioned_op && meta.olh_epoch) {
     bool add_log = log_op && store->svc.zone->need_to_log_data();
@@ -6815,6 +6855,27 @@ int RGWRados::Object::complete_atomic_modification(const DoutPrefixProvider *dpp
     return 0;
   }
 
+  if (obj.key.ns.empty() && rgw::percolator::dedup_enabled(store->ctx())) {
+    bufferlist share_bl;
+    if (state->get_attr(RGW_ATTR_SHARE_MANIFEST, share_bl)) {
+      std::shared_ptr<rgw::percolator::DedupCoordinator> perc_dedup;
+      int pr = store->get_percolator_dedup(dpp, perc_dedup);
+      if (pr == 0 && perc_dedup) {
+        const std::string& bucket_id = bucket_info.bucket.bucket_id;
+        for (const auto& entry : chain.objs) {
+          bool ignored_del = false;
+          int rr = perc_dedup->release_tail(
+              bucket_id, obj.key.name, entry.key.name, ignored_del,
+              obj.key.instance);
+          if (rr < 0) {
+            ldpp_dout(dpp, 5) << __func__ << ": WARNING: Percolator dedup release_tail("
+                              << entry.key.name << ") failed ret=" << rr << dendl;
+          }
+        }
+      }
+    }
+  }
+
   string tag = (state->tail_tag.length() > 0 ? state->tail_tag.to_str() : state->obj_tag.to_str());
   if (store->gc == nullptr) {
     ldpp_dout(dpp, 0) << "deleting objects inline since gc isn't initialized" << dendl;
@@ -7171,6 +7232,25 @@ int RGWRados::Object::Delete::delete_obj(optional_yield y,
         return r;
       }
 
+      if (obj.key.ns.empty() && marker.key.instance.empty() &&
+          rgw::percolator::dedup_enabled(store->ctx())) {
+        std::shared_ptr<rgw::percolator::DedupCoordinator> perc_dedup;
+        int pr = store->get_percolator_dedup(dpp, perc_dedup);
+        if (pr == 0 && perc_dedup) {
+          rgw::percolator::DedupObjCoordState del_rec;
+          del_rec.exists = false;
+          del_rec.delete_marker = true;
+          del_rec.instance = "null";
+          int mr = perc_dedup->commit_obj_mutation(
+              target->get_bucket_info().bucket.bucket_id, obj.key.name,
+              "null", del_rec);
+          if (mr < 0) {
+            ldpp_dout(dpp, 5) << "WARNING: Percolator dedup commit_obj_mutation failed in suspended delete marker for "
+                              << obj.key << " ret=" << mr << dendl;
+          }
+        }
+      }
+
       r = store->set_olh(dpp, target->get_ctx(), target->get_bucket_info(), marker, true,
                              &meta, params.olh_epoch, params.unmod_since, params.high_precision_time,
                              y, params.zones_trace, add_log, skip_olh_obj_update);
@@ -7217,6 +7297,23 @@ int RGWRados::Object::Delete::delete_obj(optional_yield y,
       }
 
       result.delete_marker = dirent.is_delete_marker();
+      if (obj.key.ns.empty() && rgw::percolator::dedup_enabled(store->ctx())) {
+        std::shared_ptr<rgw::percolator::DedupCoordinator> perc_dedup;
+        int pr = store->get_percolator_dedup(dpp, perc_dedup);
+        if (pr == 0 && perc_dedup) {
+          rgw::percolator::DedupObjCoordState del_rec;
+          del_rec.exists = false;
+          del_rec.delete_marker = dirent.is_delete_marker();
+          del_rec.instance = rgw::percolator::dedup_normalize_instance(instance);
+          int mr = perc_dedup->commit_obj_mutation(
+              target->get_bucket_info().bucket.bucket_id, obj.key.name,
+              instance, del_rec);
+          if (mr < 0) {
+            ldpp_dout(dpp, 5) << "WARNING: Percolator dedup commit_obj_mutation failed in unlink delete_obj for "
+                              << obj.key << " ret=" << mr << dendl;
+          }
+        }
+      }
       r = store->unlink_obj_instance(
 	dpp, target->get_ctx(), target->get_bucket_info(), obj,
 	params.olh_epoch, y, params.bilog_flags,
@@ -7384,6 +7481,22 @@ int RGWRados::Object::Delete::delete_obj(optional_yield y,
     int ret = target->complete_atomic_modification(dpp, false, y);
     if (ret < 0) {
       ldpp_dout(dpp, 0) << "ERROR: complete_atomic_modification returned ret=" << ret << dendl;
+    }
+    if (r >= 0 && !skip_olh_obj_update && obj.key.ns.empty() &&
+        rgw::percolator::dedup_enabled(store->ctx())) {
+      std::shared_ptr<rgw::percolator::DedupCoordinator> perc_dedup;
+      int pr = store->get_percolator_dedup(dpp, perc_dedup);
+      if (pr == 0 && perc_dedup) {
+        rgw::percolator::DedupObjCoordState del_rec;
+        del_rec.exists = false;
+        del_rec.instance = rgw::percolator::dedup_normalize_instance(instance);
+        int mr = perc_dedup->commit_obj_mutation(
+            bucket_info.bucket.bucket_id, obj.key.name, instance, del_rec);
+        if (mr < 0) {
+          ldpp_dout(dpp, 5) << "WARNING: Percolator dedup commit_obj_mutation failed in unversioned delete_obj for "
+                            << obj.key << " ret=" << mr << dendl;
+        }
+      }
     }
     /* other than that, no need to propagate error */
   } else {
@@ -12814,6 +12927,78 @@ uint64_t RGWRados::next_bucket_id()
 librados::Rados* RGWRados::get_rados_handle()
 {
   return &rados;
+}
+
+int RGWRados::get_percolator_dedup(
+    const DoutPrefixProvider* dpp,
+    std::shared_ptr<rgw::percolator::DedupCoordinator>& out_coord)
+{
+  out_coord.reset();
+  if (!cct || !cct->_conf.get_val<bool>("rgw_percolator_dedup")) {
+    return 0;
+  }
+
+  std::string pool_name = cct->_conf.get_val<std::string>("rgw_percolator_pool");
+  rgw_pool target_pool(pool_name);
+  if (pool_name.empty() && svc.zone) {
+    const auto& zp = svc.zone->get_zone_params();
+    target_pool = !zp.control_pool.name.empty() ? zp.control_pool : zp.domain_root;
+    pool_name = target_pool.name;
+  }
+  if (pool_name.empty()) {
+    ldpp_dout(dpp, 0) << "ERROR: rgw_percolator_dedup enabled but no "
+                         "rgw_percolator_pool or zone control_pool configured" << dendl;
+    return -ERR_SERVICE_UNAVAILABLE;
+  }
+
+  rados::percolator::ClientConfig cfg;
+  cfg.tso_domain = cct->_conf.get_val<std::string>("rgw_percolator_tso_domain");
+  if (cfg.tso_domain.empty()) {
+    cfg.tso_domain = "default";
+  }
+  const std::string transport =
+      cct->_conf.get_val<std::string>("rgw_percolator_tso_transport");
+  cfg.tso_transport = (transport == "tcp")
+      ? rados::tso::Transport::TCP
+      : rados::tso::Transport::UDP;
+  cfg.default_ttl_ms =
+      cct->_conf.get_val<uint64_t>("rgw_percolator_lock_ttl_ms");
+  cfg.tso_failover_timeout_ms =
+      cct->_conf.get_val<uint64_t>("rgw_percolator_tso_failover_timeout_ms");
+
+  {
+    std::lock_guard lk(percolator_dedup_mutex);
+    if (percolator_dedup &&
+        percolator_dedup->pool() == pool_name &&
+        percolator_dedup->config().tso_domain == cfg.tso_domain &&
+        percolator_dedup->config().tso_transport == cfg.tso_transport &&
+        percolator_dedup->config().default_ttl_ms == cfg.default_ttl_ms &&
+        percolator_dedup->config().tso_failover_timeout_ms == cfg.tso_failover_timeout_ms) {
+      out_coord = percolator_dedup;
+      return 0;
+    }
+  }
+
+  librados::IoCtx ioctx;
+  int r = open_pool_ctx(dpp, target_pool, ioctx, true, false);
+  if (r < 0) {
+    ldpp_dout(dpp, 0) << "ERROR: failed to open Percolator Dedup pool "
+                      << pool_name << " ret=" << r << dendl;
+    return -ERR_SERVICE_UNAVAILABLE;
+  }
+
+  std::lock_guard lk(percolator_dedup_mutex);
+  if (!percolator_dedup ||
+      percolator_dedup->pool() != pool_name ||
+      percolator_dedup->config().tso_domain != cfg.tso_domain ||
+      percolator_dedup->config().tso_transport != cfg.tso_transport ||
+      percolator_dedup->config().default_ttl_ms != cfg.default_ttl_ms ||
+      percolator_dedup->config().tso_failover_timeout_ms != cfg.tso_failover_timeout_ms) {
+    percolator_dedup = std::make_shared<rgw::percolator::DedupCoordinator>(
+        &rados, pool_name, cfg);
+  }
+  out_coord = percolator_dedup;
+  return 0;
 }
 
 int RGWRados::delete_tail_obj_aio(const DoutPrefixProvider *dpp,

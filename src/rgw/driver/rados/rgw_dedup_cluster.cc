@@ -30,6 +30,7 @@
 #include "include/denc.h"
 #include "rgw_sal.h"
 #include "driver/rados/rgw_sal_rados.h"
+#include "rgw_percolator_dedup.h"
 #include <cstdlib>
 #include <ctime>
 #include <string>
@@ -367,6 +368,33 @@ namespace rgw::dedup {
     }
 
     d_epoch_time = p_epoch->time;
+    if (rgw::percolator::dedup_enabled(store->ctx())) {
+      std::shared_ptr<rgw::percolator::DedupCoordinator> perc_coord;
+      int pr = store->getRados()->get_percolator_dedup(dpp, perc_coord);
+      if (pr < 0 || !perc_coord) {
+        ldpp_dout(dpp, 1) << __func__ << "::ERR: Percolator coordinator unavailable ret="
+                          << pr << dendl;
+        return pr < 0 ? pr : -ERR_SERVICE_UNAVAILABLE;
+      }
+      const std::string scan_id = rgw::percolator::dedup_make_scan_id(
+          p_epoch->serial, p_epoch->time);
+      pr = perc_coord->register_scan(scan_id, rgw::percolator::DEDUP_DEFAULT_SCAN_TTL_SEC);
+      if (pr == -EBUSY) {
+        // A previous scan may have been aborted externally without Percolator
+        // enabled on the admin CLI; this epoch already won DEDUP_EPOCH_TOKEN.
+        ldpp_dout(dpp, 5) << __func__ << "::percolator scan slot busy, replacing for "
+                          << scan_id << dendl;
+        pr = perc_coord->register_scan(
+            scan_id, rgw::percolator::DEDUP_DEFAULT_SCAN_TTL_SEC,
+            nullptr, /*force_replace=*/true);
+      }
+      if (pr < 0) {
+        ldpp_dout(dpp, 1) << __func__ << "::ERR: percolator register_scan("
+                          << scan_id << ") failed ret=" << pr
+                          << "::" << cpp_strerror(-pr) << dendl;
+        return pr;
+      }
+    }
     // retry cleanup 3 times before declaring failure
     const unsigned RETRY_LIMIT = 3;
     int ret = 1;
@@ -1293,7 +1321,26 @@ namespace rgw::dedup {
 
     bufferlist urgent_msg_bl;
     ceph::encode(urgent_msg, urgent_msg_bl);
-    return dedup_control_bl(store, dpp, urgent_msg, urgent_msg_bl, nullptr, y);
+    int ret = dedup_control_bl(store, dpp, urgent_msg, urgent_msg_bl, nullptr, y);
+    if (ret == 0 && urgent_msg == URGENT_MSG_ABORT &&
+        rgw::percolator::dedup_enabled(store->ctx())) {
+      // Mark the aborted scan inactive in Percolator while preserving its slab
+      // registry entries so the next scan deterministically reaps dead slabs.
+      std::shared_ptr<rgw::percolator::DedupCoordinator> perc_coord;
+      int pr = store->getRados()->get_percolator_dedup(dpp, perc_coord);
+      if (pr < 0 || !perc_coord) {
+        ldpp_dout(dpp, 1) << __func__ << "::ERR: Percolator coordinator unavailable "
+                          << "during abort ret=" << pr << dendl;
+        return pr < 0 ? pr : -ERR_SERVICE_UNAVAILABLE;
+      }
+      pr = perc_coord->abort_active_scan();
+      if (pr < 0) {
+        ldpp_dout(dpp, 1) << __func__ << "::ERR: percolator abort_active_scan failed ret="
+                          << pr << "::" << cpp_strerror(-pr) << dendl;
+        return pr;
+      }
+    }
+    return ret;
   }
 
   //---------------------------------------------------------------------------
@@ -1322,17 +1369,13 @@ namespace rgw::dedup {
     }
 
     // first abort all dedup work!
+    // Never delete the dedup RADOS pool (#74945, #75114): dedup_control(ABORT)
+    // marks any active Percolator scan inactive while preserving its slab
+    // registry entries so the upcoming scan deterministically reaps dead slabs.
     ret = dedup_control(store, dpp, URGENT_MSG_ABORT, y);
     if (ret != 0) {
       return ret;
     }
-#if 0
-    // then delete dedup-pool to ensure a clean start
-    const rgw_pool& dedup_pool = store->svc()->zone->get_zone_params().dedup_pool;
-    auto rados_handle = store->getRados()->get_rados_handle();
-    ldpp_dout(dpp, 5) <<__func__ << "::delete pool: " << dedup_pool.name << dendl;
-    rados_handle->pool_delete(dedup_pool.name.c_str());
-#endif
 
     ldpp_dout(dpp, 10) << __func__ << dedup_type << dendl;
 #ifdef FULL_DEDUP_SUPPORT

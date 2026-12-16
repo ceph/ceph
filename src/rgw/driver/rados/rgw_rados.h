@@ -65,6 +65,7 @@ struct RGWZoneParams;
 class RGWReshard;
 class RGWReshardWait;
 namespace rgw { class SiteConfig; }
+namespace rgw::percolator { class DedupCoordinator; }
 
 struct get_obj_data;
 
@@ -490,6 +491,9 @@ protected:
   bool writeable_zone{false};
 
   RGWIndexCompletionManager *index_completion_manager{nullptr};
+
+  std::mutex percolator_dedup_mutex;
+  std::shared_ptr<rgw::percolator::DedupCoordinator> percolator_dedup;
 
   bool use_cache{false};
   bool use_gc{true};
@@ -1841,6 +1845,13 @@ public:
   uint64_t instance_id();
 
   librados::Rados* get_rados_handle();
+
+  // Returns the Percolator Dedup coordinator when rgw_percolator_dedup is
+  // enabled. Sets out_coord to nullptr and returns 0 when disabled; fails
+  // closed (returns -ERR_SERVICE_UNAVAILABLE) if enabled but pool/coordinator
+  // initialization fails.
+  int get_percolator_dedup(const DoutPrefixProvider* dpp,
+                           std::shared_ptr<rgw::percolator::DedupCoordinator>& out_coord);
 
   int delete_tail_obj_aio(const DoutPrefixProvider *dpp, const rgw_raw_obj& obj,
                           const std::string& tag, std::list<librados::AioCompletion *>& handles);

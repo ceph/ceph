@@ -27,6 +27,7 @@
 #include "rgw_dedup_utils.h"
 #include "rgw_dedup.h"
 #include "rgw_dedup_store.h"
+#include "rgw_percolator_dedup.h"
 #include "fmt/ranges.h"
 #include <span>
 
@@ -644,7 +645,37 @@ namespace rgw::dedup {
                        << bl.length() << dendl;
     ceph_assert(bl.length());
 
-    int ret = ioctx.write_full(oid, bl);
+    std::string scan_id;
+    utime_t epoch_time;
+    std::shared_ptr<rgw::percolator::DedupCoordinator> perc_coord;
+    rgw::percolator::get_dedup_scan_context(scan_id, epoch_time, perc_coord);
+
+    if (rgw::percolator::dedup_enabled(dpp->get_cct()) && !scan_id.empty()) {
+      if (!perc_coord) {
+        ldpp_dout(dpp, 1) << __func__ << "::ERROR: rgw_percolator_dedup enabled but "
+                          << "Percolator coordinator unavailable for slab " << oid << dendl;
+        return -ERR_SERVICE_UNAVAILABLE;
+      }
+      int pr = perc_coord->register_slab(scan_id, oid);
+      if (pr < 0) {
+        ldpp_dout(dpp, 1) << __func__ << "::ERROR: percolator register_slab("
+                          << oid << ", " << scan_id << ") failed ret=" << pr
+                          << "::" << cpp_strerror(-pr) << dendl;
+        return pr;
+      }
+    }
+
+    int ret = 0;
+    if (!epoch_time.is_zero()) {
+      bufferlist epoch_bl;
+      epoch_time.encode(epoch_bl);
+      librados::ObjectWriteOperation op;
+      op.write_full(bl);
+      op.setxattr(rgw::percolator::DEDUP_SLAB_EPOCH_XATTR, epoch_bl);
+      ret = ioctx.operate(oid, &op);
+    } else {
+      ret = ioctx.write_full(oid, bl);
+    }
     if (ret == 0) {
       ldpp_dout(dpp, 20) << __func__ << "::SLAB was written successfully" << dendl;
     }

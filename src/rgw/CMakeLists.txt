@@ -462,6 +462,8 @@ if(WITH_RADOSGW_RADOS)
 	  cls_version_client
 	  librados
 	  libneorados
+	  rados-percolator
+	  rados-tso
   )
 endif()
 
