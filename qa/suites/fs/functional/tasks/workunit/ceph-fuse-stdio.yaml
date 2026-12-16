@@ -3,6 +3,7 @@ teuthology:
   - if not is_fuse() then reject() end
 tasks:
 - workunit:
+    timeout: 5m
     clients:
       client.0:
         - fs/ceph-fuse-stdio.sh
