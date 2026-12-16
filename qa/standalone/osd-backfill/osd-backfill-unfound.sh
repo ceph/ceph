@@ -10,19 +10,21 @@ function run() {
     local dir=$1
     shift
     export CEPH_MON="127.0.0.1:7256"
-    export CEPH_ARGS
-    CEPH_ARGS="--fsid=$(uuidgen) --mon-host=$CEPH_MON"
-    CEPH_ARGS+=" --auth_cluster_required=none --auth_service_required=none --auth_client_required=none"
-    CEPH_ARGS+=" --osd_min_pg_log_entries=5 --osd_max_pg_log_entries=10 --osd_pg_log_trim_min=1"
 
     if [ "$#" -eq 0 ]; then
-        set -- TEST_probe TEST_retry TEST_revert TEST_delete
+        set -- TEST_probe TEST_retry TEST_revert TEST_delete TEST_recovery_wait
     fi
-    local test
+    local test rc
     for test in "$@"; do
+        export CEPH_ARGS
+        CEPH_ARGS="--fsid=$(uuidgen) --mon-host=$CEPH_MON"
+        CEPH_ARGS+=" --auth_cluster_required=none --auth_service_required=none --auth_client_required=none"
+        CEPH_ARGS+=" --osd_min_pg_log_entries=5 --osd_max_pg_log_entries=10 --osd_pg_log_trim_min=1"
         setup "$dir" || return 1
-        "$test" "$dir" || return 1
+        rc=0
+        "$test" "$dir" || rc=$?
         teardown "$dir" || return 1
+        [ "$rc" -eq 0 ] || return 1
     done
 }
 
@@ -128,6 +130,11 @@ function check_probe() {
         # must still recover from B in the very same PG.
         _objectstore_tool_nodown "$dir" "$b" --pgid "$pg" updated remove || return 1
     fi
+    if [ "$mode" = recovery_wait ]; then
+        # Raise the admission threshold above the maximum normal recovery
+        # priority (253) before the primary requests its local reservation.
+        set_config osd "$a" osd_min_recovery_priority 255 || return 1
+    fi
     activate_osd "$dir" "$b" || return 1
     wait_for_layout "$pg" ".acting == [$a] and .up == [$a,$b,$c] and
         $targets == ([$b,$c] | sort) and $missing == 2 and
@@ -136,6 +143,26 @@ function check_probe() {
     # Force the stale/absent peer first so the retry path is deterministic.
     set_config osd "$a" osd_debug_feed_pullee "$c" || return 1
     ceph osd unset norecover || return 1
+    if [ "$mode" = recovery_wait ]; then
+        local action reply rc
+        wait_for_layout "$pg" '(.state | split("+")) as $s |
+            ($s | index("recovery_wait") != null) and
+            ($s | index("recovering") == null)' || return 1
+        timeout 30 ceph pg "$pg" list_unfound > "$dir/unfound" || return 1
+        jq -e '.num_unfound == 2' "$dir/unfound" || return 1
+        for action in delete revert; do
+            # Exercise Objecter too. A timeout or an unrelated error
+            # (e.g. outstanding missing queries) must not pass this check.
+            rc=0
+            reply=$(timeout 10 ceph pg "$pg" mark_unfound_lost "$action" 2>&1) || rc=$?
+            if [[ $rc == 0 || $rc == 124 ||
+                  $reply != *"Error EBUSY: backfill source probe pending for "* ]]; then
+                echo "Expected EBUSY for $action, got $rc: $reply" >&2
+                return 1
+            fi
+        done
+        set_config osd "$a" osd_min_recovery_priority 0 || return 1
+    fi
     if [ "$mode" = revert ] || [ "$mode" = delete ]; then
         wait_for_layout "$pg" "(.state | split(\"+\") | index(\"recovery_unfound\") != null)
             and $missing == 1" || return 1
@@ -182,5 +209,6 @@ function TEST_probe()  { check_probe "$1" probe; }
 function TEST_retry()  { check_probe "$1" retry; }
 function TEST_revert() { check_probe "$1" revert; }
 function TEST_delete() { check_probe "$1" delete; }
+function TEST_recovery_wait() { check_probe "$1" recovery_wait; }
 
 main osd-backfill-unfound.sh "$@"
