@@ -2948,6 +2948,22 @@ options:
   - rgw_sync_log_trim_interval
   - rgw_sync_log_trim_max_buckets
   - rgw_sync_log_trim_min_cold_buckets
+- name: rgw_sync_log_trim_heal_age
+  type: secs
+  level: advanced
+  desc: Age of an unsynced bucket index log entry after which auto-trim heals its shard
+  long_desc: If a peer zone hasn't synced a bucket index log entry older than this value,
+    nor a newer one on that shard, auto-trim adds a datalog entry for the shard and counts
+    it in the bilog_trim_heal perf counter. Entry ages come from object mtimes, so entries
+    that keep an old mtime (e.g. lifecycle transitions) may be healed sooner. 0 disables it.
+  default: 1_day
+  min: 0
+  services:
+  - rgw
+  flags:
+  - runtime
+  see_also:
+  - rgw_sync_log_trim_interval
 - name: rgw_sync_data_inject_err_probability
   type: float
   level: dev
