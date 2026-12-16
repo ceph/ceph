@@ -6,13 +6,21 @@ Bucket Inventory
 
 .. contents::
 
-Bucket inventory produces a periodic list of the objects in a bucket, with
-selected metadata, as an alternative to listing the bucket through the API.
+Bucket inventory delivers reports that list the objects in a bucket, with
+selected metadata, to a destination bucket. RGW generates a new report on a
+daily or weekly schedule (see `Schedule`_). Each report is a listing of the
+bucket at the time it was generated and is not updated afterwards.
+
+Reading a report is an alternative to listing the bucket through the API,
+which takes many requests when the bucket holds many objects. Reports suit
+recurring jobs that need metadata for every object, such as auditing
+encryption or replication status, selecting objects for batch processing, or
+loading object metadata into analytics tools.
+
 Reports are written as either `Parquet`_ (``.parquet``) or gzip-compressed
-``CSV`` (``.csv.gz``) files into a destination bucket, together with a
-``manifest.json`` and ``manifest.checksum`` using the same layout as
-`AWS S3 Inventory`_. Tools that read AWS inventory reports can read these as
-well.
+``CSV`` (``.csv.gz``) files, together with a ``manifest.json`` and
+``manifest.checksum`` using the same layout as `AWS S3 Inventory`_. Tools that
+read AWS inventory reports can read these as well.
 
 A bucket can have up to 1000 inventory configurations. Each one has its own
 destination, format, prefix filter, schedule, version selection, optional
