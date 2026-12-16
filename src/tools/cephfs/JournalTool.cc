@@ -25,6 +25,7 @@
 #include "mds/InoTable.h"
 
 #include "mds/events/ENoOp.h"
+#include "mds/events/ESubtreeMap.h"
 #include "mds/events/EUpdate.h"
 
 #include "JournalScanner.h"
@@ -1479,8 +1480,12 @@ int JournalTool::recover_header(bool dry_run)
     if (boundary_match.pos == std::numeric_limits<uint64_t>::max()) {
       if (er.log_event) {
         const uint32_t type = er.log_event->get_type();
+        // An EVENT_SUBTREEMAP_TEST map (mds_debug_subtrees) starts a
+        // segment only if the MDS gave it a sequence number: the MDS
+        // replays a journal from a segment boundary only.
         if (type == EVENT_SUBTREEMAP ||
-            type == EVENT_SUBTREEMAP_TEST ||
+            (type == EVENT_SUBTREEMAP_TEST &&
+             dynamic_cast<ESubtreeMap&>(*er.log_event).get_seq() > 0) ||
             type == EVENT_LID        ||
             type == EVENT_RESETJOURNAL) {
           boundary_match.event_type = type;
