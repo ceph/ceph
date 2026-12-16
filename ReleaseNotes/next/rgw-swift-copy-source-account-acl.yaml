@@ -1,0 +1,16 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          Since Squid, any Swift user could read other users' objects by copying
+          them into its own container, because a Swift copy (a `PUT` with
+          `X-Copy-From` or `X-Amz-Copy-Source`, or a `COPY`) checked its source
+          against the account ACL of the destination container's owner. A copy source
+          is now checked against its owner's account ACL, so copies relying on a grant
+          in the destination owner's account ACL are refused. To keep such a copy
+          working, grant the reader in the source owner's account ACL or in the source
+          container's read ACL. A copy source, in S3 `CopyObject` and
+          `UploadPartCopy` as in Swift, is now also checked with its own bucket's
+          tenant, owner, public access block, object ownership and requester-pays
+          setting, rather than the destination bucket's.
