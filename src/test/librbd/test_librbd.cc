@@ -51,6 +51,7 @@
 #include "test/librados/test_cxx.h"
 #include "test/librbd/test_support.h"
 #include "common/event_socket.h"
+#include "include/crc32c.h"
 #include "include/interval_set.h"
 #include "include/stringify.h"
 
@@ -3799,6 +3800,108 @@ TYPED_TEST(EncryptedFlattenTest, ZeroOverlap)
 }
 
 #endif // HAVE_LIBCRYPTSETUP
+
+namespace {
+
+// open with the cache off, so the write's buffer reaches the messenger;
+// false if data crcs are not checked (secure mode)
+bool open_for_crc_write(rados_t cluster, rados_ioctx_t ioctx,
+                        const std::string& name, rbd_image_t* image)
+{
+  char mode[64];
+  if (rados_conf_get(cluster, "ms_client_mode", mode, sizeof(mode)) == 0 &&
+      std::string_view(mode).starts_with("secure")) {
+    return false;
+  }
+  EXPECT_EQ(0, rbd_open(ioctx, name.c_str(), image, NULL));
+  EXPECT_EQ(0, rbd_metadata_set(*image, "conf_rbd_cache", "false"));
+  EXPECT_EQ(0, rbd_close(*image));
+  EXPECT_EQ(0, rbd_open(ioctx, name.c_str(), image, NULL));
+  return true;
+}
+
+ssize_t write_with_crc32c(rbd_image_t image, uint64_t off,
+                          const std::string& data, uint32_t crc)
+{
+  rbd_completion_t comp;
+  rbd_aio_create_completion(NULL, NULL, &comp);
+  int r = rbd_aio_write_with_crc32c(image, off, data.size(), data.data(), crc,
+                                    comp, 0);
+  if (r < 0) {
+    rbd_aio_release(comp);
+    return r;
+  }
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+  while (!rbd_aio_is_complete(comp)) {
+    if (std::chrono::steady_clock::now() > deadline) {
+      ADD_FAILURE() << "write at " << off << " did not complete";
+      return -ETIMEDOUT;   // the completion leaks: the write is still looping
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  ssize_t ret = rbd_aio_get_return_value(comp);
+  rbd_aio_release(comp);
+  return ret;
+}
+
+} // anonymous namespace
+
+TEST_F(TestLibRBD, WriteWithCrc32c)
+{
+  rados_ioctx_t ioctx;
+  rados_ioctx_create(_cluster, m_pool_name.c_str(), &ioctx);
+  BOOST_SCOPE_EXIT(ioctx) {
+    rados_ioctx_destroy(ioctx);
+  } BOOST_SCOPE_EXIT_END;
+
+  int order = 22;
+  std::string name = get_temp_image_name();
+  ASSERT_EQ(0, create_image(ioctx, name.c_str(), 8 << 20, &order));
+  rbd_image_t image;
+  ASSERT_EQ(0, rbd_open(ioctx, name.c_str(), &image, NULL));
+
+  std::string data(8192, '\0');
+  for (size_t i = 0; i < data.size(); ++i) {
+    data[i] = static_cast<char>(i * 131 + 7);
+  }
+  const uint32_t crc = ceph_crc32c(-1, (const unsigned char*)data.data(),
+                                   data.size());
+  // within one object, and straddling objects 0 and 1
+  for (uint64_t off : {uint64_t(4096), uint64_t((4 << 20) - 4096)}) {
+    ASSERT_EQ(0, write_with_crc32c(image, off, data, crc));
+    std::string read(data.size(), '\0');
+    ASSERT_EQ((ssize_t)data.size(),
+              rbd_read(image, off, read.size(), read.data()));
+    ASSERT_EQ(data, read);
+  }
+  ASSERT_EQ(0, rbd_close(image));
+}
+
+TEST_F(TestLibRBD, WriteWithBadCrc32c)
+{
+  REQUIRE(!is_librados_test_stub(_rados));
+
+  rados_ioctx_t ioctx;
+  rados_ioctx_create(_cluster, m_pool_name.c_str(), &ioctx);
+  BOOST_SCOPE_EXIT(ioctx) {
+    rados_ioctx_destroy(ioctx);
+  } BOOST_SCOPE_EXIT_END;
+
+  int order = 22;
+  std::string name = get_temp_image_name();
+  ASSERT_EQ(0, create_image(ioctx, name.c_str(), 4 << 20, &order));
+  rbd_image_t image;
+  if (!open_for_crc_write(_cluster, ioctx, name, &image)) {
+    GTEST_SKIP() << "data crcs are not checked in secure mode";
+  }
+
+  std::string data(8192, 'x');
+  const uint32_t crc = ceph_crc32c(-1, (const unsigned char*)data.data(),
+                                   data.size());
+  // the OSD drops the session; the resend must fail, not repeat the crc
+  ASSERT_EQ(-EILSEQ, write_with_crc32c(image, 0, data, crc ^ 1));
+  ASSERT_EQ(0, rbd_close(image));
+}
 
 TEST_F(TestLibRBD, TestIOWithIOHint)
 {
