@@ -477,52 +477,51 @@ static int handle_event(void *ctx, void *data, size_t size) {
     ops_list << "]";
     string ops_str = ops_list.str();
 
-    long long latency_us = (op_v->finish_stamp - op_v->sent_stamp) / 1000;
+    uint64_t latency_us = (op_v->finish_stamp >= op_v->sent_stamp)
+        ? (op_v->finish_stamp - op_v->sent_stamp) / 1000
+        : 0;
     string wr_str = (op_v->rw & CEPH_OSD_FLAG_WRITE) ? "W" : "R";
 
     // Standard output
     if (firsttime) {
         // Calculate field widths based on actual data from first event
-        widths.pid = max(8, (int)to_string(op_v->pid).length() + 1);
-        widths.client = max(8, (int)to_string(op_v->cid).length() + 1);
-        widths.tid = max(8, (int)to_string(op_v->tid).length() + 1);
-        widths.pool = max(6, (int)to_string(op_v->m_pool).length() + 1);
-        widths.pg = max(4, (int)pgid.length() + 1);
-        widths.acting = max(15, (int)acting_str.length() + 1);
-        widths.wr = 4;
-        widths.size = max(9, (int)to_string(op_v->length).length() + 1);
-        widths.latency = max(9, (int)to_string(latency_us).length() + 1);
-        
+        widths.pid = max(7, (int)to_string(op_v->pid).length());
+        widths.client = max(7, (int)to_string(op_v->cid).length());
+        widths.tid = max(7, (int)to_string(op_v->tid).length());
+        widths.pool = max(5, (int)to_string(op_v->m_pool).length());
+        widths.pg = max(3, (int)pgid.length());
+        widths.acting = max(14, (int)acting_str.length());
+        widths.wr = 3;
+        widths.size = max(8, (int)to_string(op_v->length).length());
+        widths.latency = max(8, (int)to_string(latency_us).length());
+
         // Print header using calculated widths
-        printf("%*s%*s%*s%*s%*s%*s%*s%*s%*s%s\n", 
+        printf("%*s %*s %*s %*s %*s %*s %*s %*s %*s%s\n",
                widths.pid, "pid",
-               widths.client, "client", 
+               widths.client, "client",
                widths.tid, "tid",
-               widths.pool, "pool", 
+               widths.pool, "pool",
                widths.pg, "pg",
                widths.acting, "acting",
                widths.wr, "WR",
                widths.size, "size",
                widths.latency, "latency",
                "     object[ops]");
-        
+
         firsttime = false;
     }
 
-    // Format output using calculated widths
-    printf("%*d%*lld%*lld%*lld%*s", 
-           widths.pid, op_v->pid,
-           widths.client, op_v->cid, 
-           widths.tid, op_v->tid,
-           widths.pool, op_v->m_pool, 
-           widths.pg, pgid.c_str()); 
-
-    printf("%*s", widths.acting, acting_str.c_str());
-
-    printf("%*s%*lld%*lld",
+    // Format output using calculated widths with explicit space separators
+    printf("%*u %*llu %*llu %*llu %*s %*s %*s %*llu %*llu",
+           widths.pid, static_cast<unsigned>(op_v->pid),
+           widths.client, static_cast<unsigned long long>(op_v->cid),
+           widths.tid, static_cast<unsigned long long>(op_v->tid),
+           widths.pool, static_cast<unsigned long long>(op_v->m_pool),
+           widths.pg, pgid.c_str(),
+           widths.acting, acting_str.c_str(),
            widths.wr, wr_str.c_str(),
-           widths.size, op_v->length,
-           widths.latency, latency_us);
+           widths.size, static_cast<unsigned long long>(op_v->length),
+           widths.latency, static_cast<unsigned long long>(latency_us));
 
     // Object name and operations (no fixed width needed)
     int obj_name_len = static_cast<int>(strnlen(op_v->object_name, sizeof(op_v->object_name)));
@@ -530,7 +529,9 @@ static int handle_event(void *ctx, void *data, size_t size) {
     printf("%s", ops_str.c_str());
 
     if (print_offset_length) {
-        printf("[%lld, %lld]", op_v->offset, op_v->length);
+        printf("[%llu, %llu]",
+               static_cast<unsigned long long>(op_v->offset),
+               static_cast<unsigned long long>(op_v->length));
     }
     if (op_v->resent) {
         printf(" [resent]");
