@@ -111,4 +111,5 @@ Other
    Export over NFS <nfs>
    Share over SMB <smb>
    Full Object Deduplication <s3_objects_dedup>
+   Percolator-Backed Persistent Bucket Notifications <percolator-notify>
    S3 Vectors <s3vectors>
