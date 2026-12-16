@@ -321,6 +321,9 @@ public:
   public:
     rocksdb::WriteBatch bat;
     RocksDBStore *db;
+    // A range delete that uses point deletes must scan the whole batch for
+    // keys it put. Past this many records, it uses DeleteRange instead.
+    static constexpr uint32_t max_batch_scan = 256;
 
     explicit RocksDBTransactionImpl(RocksDBStore *_db);
   private:

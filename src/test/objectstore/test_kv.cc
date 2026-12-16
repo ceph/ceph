@@ -601,6 +601,91 @@ TEST_P(KVTest, ShardingRMRangeSameTransaction) {
   fini();
 }
 
+TEST_P(KVTest, RMRangeBigTransactionUsesDeleteRange) {
+  if(string(GetParam()) != "rocksdb")
+    return;
+  ASSERT_EQ(0, db->create_and_open(cout, "O(3)="));
+  auto key = [](size_t i) {
+    return fmt::format("key{:04}", i);
+  };
+  auto get = [this](const string& prefix, const string& key) {
+    bufferlist v;
+    return db->get(prefix, key, &v);
+  };
+  auto range_deletes = [](KeyValueDB::Transaction& t) {
+    struct Count : public rocksdb::WriteBatch::Handler {
+      int n = 0;
+      rocksdb::Status PutCF(uint32_t, const rocksdb::Slice&,
+                            const rocksdb::Slice&) override {
+        return rocksdb::Status::OK();
+      }
+      rocksdb::Status DeleteCF(uint32_t, const rocksdb::Slice&) override {
+        return rocksdb::Status::OK();
+      }
+      rocksdb::Status DeleteRangeCF(uint32_t, const rocksdb::Slice&,
+                                    const rocksdb::Slice&) override {
+        ++n;
+        return rocksdb::Status::OK();
+      }
+    } count;
+    auto rt = static_cast<RocksDBStore::RocksDBTransactionImpl*>(t.get());
+    EXPECT_TRUE(rt->bat.Iterate(&count).ok());
+    return count.n;
+  };
+  const size_t n = RocksDBStore::RocksDBTransactionImpl::max_batch_scan;
+  bufferlist value;
+  value.append("value");
+  {
+    KeyValueDB::Transaction t = db->get_transaction();
+    t->set("prefix", key(0), value);
+    t->set("prefix", "zzz", value);
+    t->set("O", key(0), value);
+    db->submit_transaction_sync(t);
+  }
+  {
+    // A small batch still uses point deletes.
+    KeyValueDB::Transaction t = db->get_transaction();
+    t->set("prefix", key(1), value);
+    t->rm_range_keys("prefix", key(1), key(2));
+    ASSERT_EQ(0, range_deletes(t));
+    db->submit_transaction_sync(t);
+  }
+  ASSERT_EQ(0, get("prefix", key(0)));
+  ASSERT_EQ(-ENOENT, get("prefix", key(1)));
+  {
+    KeyValueDB::Transaction t = db->get_transaction();
+    for (size_t i = 0; i < n; i++) {
+      t->set("prefix", key(i), value);
+      t->set("O", key(i), value);
+    }
+    t->rm_range_keys("prefix", key(0), key(n));
+    t->rm_range_keys("O", key(0), key(n / 2));
+    // one for the default column family, one for each shard of O
+    ASSERT_EQ(4, range_deletes(t));
+    db->submit_transaction_sync(t);
+  }
+  for (size_t i = 0; i < n; i++) {
+    ASSERT_EQ(-ENOENT, get("prefix", key(i)));
+    ASSERT_EQ(i < n / 2 ? -ENOENT : 0, get("O", key(i)));
+  }
+  ASSERT_EQ(0, get("prefix", "zzz"));
+  {
+    KeyValueDB::Transaction t = db->get_transaction();
+    for (size_t i = 0; i <= n; i++) {
+      t->set("O", key(i), value);
+    }
+    t->rmkeys_by_prefix("prefix");
+    t->rmkeys_by_prefix("O");
+    ASSERT_EQ(4, range_deletes(t));
+    db->submit_transaction_sync(t);
+  }
+  ASSERT_EQ(-ENOENT, get("prefix", "zzz"));
+  for (size_t i = 0; i <= n; i++) {
+    ASSERT_EQ(-ENOENT, get("O", key(i)));
+  }
+  fini();
+}
+
 TEST_P(KVTest, RocksDBColumnFamilyTest) {
   if(string(GetParam()) != "rocksdb")
     return;

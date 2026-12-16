@@ -1837,12 +1837,35 @@ void rm_batch_keys_in_range(
   }
 }
 
+// Scanning costs time in proportion to the batch on every call, so many range
+// deletes in one big transaction would cost O(n^2). DeleteRange covers the
+// batch's keys without a scan, at the cost of a range tombstone.
+bool batch_too_big_to_scan(const rocksdb::WriteBatch& bat)
+{
+  return (bat.HasPut() || bat.HasMerge()) &&
+    bat.Count() > RocksDBStore::RocksDBTransactionImpl::max_batch_scan;
+}
+
 } // anonymous namespace
 
 void RocksDBStore::RocksDBTransactionImpl::rmkeys_by_prefix(const string &prefix)
 {
   auto p_iter = db->cf_handles.find(prefix);
-  if (p_iter == db->cf_handles.end()) {
+  if (batch_too_big_to_scan(bat)) {
+    ldout(db->cct, 10) << __func__ << " big batch, resorting to DeleteRange"
+                       << dendl;
+    if (p_iter == db->cf_handles.end()) {
+      string endprefix = prefix;
+      endprefix.push_back('\x01');
+      bat.DeleteRange(db->default_cf,
+                      combine_strings(prefix, string()),
+                      combine_strings(endprefix, string()));
+    } else {
+      for (auto cf : p_iter->second.handles) {
+        bat.DeleteRange(cf, string(), "\xff\xff\xff\xff");
+      }
+    }
+  } else if (p_iter == db->cf_handles.end()) {
     uint64_t cnt = db->get_delete_range_threshold();
     bat.SetSavePoint();
     auto it = db->get_iterator(prefix);
@@ -1896,7 +1919,19 @@ void RocksDBStore::RocksDBTransactionImpl::rm_range_keys(const string &prefix,
 		     << " end=" << pretty_binary_string(end) << dendl;
   auto p_iter = db->cf_handles.find(prefix);
   uint64_t cnt = db->get_delete_range_threshold();
-  if (p_iter == db->cf_handles.end()) {
+  if (batch_too_big_to_scan(bat)) {
+    ldout(db->cct, 10) << __func__ << " big batch, resorting to DeleteRange"
+                       << dendl;
+    if (p_iter == db->cf_handles.end()) {
+      bat.DeleteRange(db->default_cf,
+                      rocksdb::Slice(combine_strings(prefix, start)),
+                      rocksdb::Slice(combine_strings(prefix, end)));
+    } else {
+      for (auto cf : p_iter->second.handles) {
+        bat.DeleteRange(cf, rocksdb::Slice(start), rocksdb::Slice(end));
+      }
+    }
+  } else if (p_iter == db->cf_handles.end()) {
     uint64_t cnt0 = cnt;
     bat.SetSavePoint();
     auto it = db->get_iterator(prefix);

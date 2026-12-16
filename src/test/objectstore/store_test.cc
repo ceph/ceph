@@ -6898,7 +6898,8 @@ TEST_P(StoreTest, OMapTest) {
 static void omap_same_txn_setup(ObjectStore *store,
                                 ObjectStore::CollectionHandle &ch,
                                 const coll_t &cid,
-                                const ghobject_t &hoid)
+                                const ghobject_t &hoid,
+                                int nkeys = 10)
 {
   ObjectStore::Transaction t;
   t.create_collection(cid, 0);
@@ -6907,7 +6908,7 @@ static void omap_same_txn_setup(ObjectStore *store,
   h.append("header");
   t.omap_setheader(cid, hoid, h);
   map<string, bufferlist> keys;
-  for (int n = 0; n < 10; ++n) {
+  for (int n = 0; n < nkeys; ++n) {
     keys[stringify(n)].append("v");
   }
   t.omap_setkeys(cid, hoid, keys);
@@ -6940,6 +6941,29 @@ TEST_P(StoreTest, OMapClearOfCloneInSameTransaction) {
   store->omap_get(ch, clone, &hdr, &m);
   ASSERT_EQ(0u, hdr.length());
   ASSERT_EQ(0u, m.size());
+  omap_same_txn_fsck(store.get(), ch);
+}
+
+TEST_P(StoreTest, OMapClearOfBigCloneInSameTransaction) {
+  // more rows than RocksDBStore scans a batch for: uses DeleteRange
+  coll_t cid(spg_t(pg_t(0, 1), shard_id_t::NO_SHARD));
+  ghobject_t head(hobject_t(sobject_t("obj", CEPH_NOSNAP), "", 1, 1, ""));
+  ghobject_t clone(hobject_t(sobject_t("obj", 1), "", 1, 1, ""));
+  auto ch = store->create_new_collection(cid);
+  omap_same_txn_setup(store.get(), ch, cid, head, 1000);
+  {
+    ObjectStore::Transaction t;
+    t.clone(cid, head, clone);
+    t.omap_clear(cid, clone);
+    ASSERT_EQ(queue_transaction(store, ch, std::move(t)), 0);
+  }
+  bufferlist hdr;
+  map<string, bufferlist> m;
+  store->omap_get(ch, clone, &hdr, &m);
+  ASSERT_EQ(0u, hdr.length());
+  ASSERT_EQ(0u, m.size());
+  store->omap_get(ch, head, &hdr, &m);
+  ASSERT_EQ(1000u, m.size());
   omap_same_txn_fsck(store.get(), ch);
 }
 
