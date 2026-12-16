@@ -11884,6 +11884,22 @@ void Client::C_Read_Finisher::finish_io(int r)
   onfinish->complete(r);
   delete this;
 }
+
+Client::C_Read_Sync_NonBlocking::C_Read_Sync_NonBlocking(
+    Client* clnt, Context* onfinish, Fh* f, Inode* in, uint64_t fpos,
+    uint64_t off, uint64_t len, bufferlist* bl, Filer* filer, int have_caps) :
+  clnt(clnt), onfinish(onfinish), f(f), in(in), off(off), len(len), bl(bl),
+  filer(filer), have_caps(have_caps), start_time(mono_clock_now()),
+  // Snapshot under client_lock: retry() may run unlocked.
+  layout(in->layout), snapid(in->snapid), truncate_size(in->truncate_size),
+  truncate_seq(in->truncate_seq)
+{
+  left = len;
+  wanted = len;
+  read = 0;
+  pos = off;
+}
+
 void Client::C_Read_Sync_NonBlocking::start()
 {
 #if defined(__linux__)
@@ -11917,9 +11933,11 @@ void Client::C_Read_Sync_NonBlocking::retry()
   // references the MDS is waiting for (it may have to revoke Fr from this
   // client before it can answer). Nothing in the dispatch blocks:
   // client_lock is not held across a wait for the MDS.
-  filer->read_trunc(in->ino, &in->layout, in->snapid, pos, left, &tbl, 0,
-                    in->truncate_size, in->truncate_seq,
-                    new LambdaContext([this](int r) {
+  // Use layout/snap/truncate copies taken under client_lock (ctor or
+  // finish_step short-read path). Cap handlers mutate the inode under the
+  // lock; retry() itself may run unlocked after Filer submit unlock.
+  filer->read_trunc(in->ino, &layout, snapid, pos, left, &tbl, 0, truncate_size,
+                    truncate_seq, new LambdaContext([this](int r) {
                       if (have_caps) {
                         std::scoped_lock l(clnt->client_lock);
                         clnt->put_cap_ref(in, CEPH_CAP_FILE_RD);
@@ -11942,6 +11960,12 @@ void Client::C_Read_Sync_NonBlocking::retry()
  * way that works with the non-blocking read path.
  */
 void Client::C_Read_Sync_NonBlocking::finish(int r)
+{
+  // Context pure virtual; ownership is handled in complete() via finish_step().
+  ceph_abort_msg("C_Read_Sync_NonBlocking::finish should not be called");
+}
+
+bool Client::C_Read_Sync_NonBlocking::finish_step(int r)
 {
   clnt->client_lock.lock();
 
@@ -12003,9 +12027,16 @@ void Client::C_Read_Sync_NonBlocking::finish(int r)
         in->caps_issued_mask(CEPH_CAP_FILE_RD)) {
       in->get_cap_ref(CEPH_CAP_FILE_RD);  // put by retry() on the OSD reply
       wanted = left;
-      retry();
+      // Refresh truncate under lock before unlocked retry(), matching C_ZC_Read.
+      truncate_size = in->truncate_size;
+      truncate_seq = in->truncate_seq;
+      // Drop client_lock before Filer submit. Holding it across retry() can
+      // deadlock if Objecter completes this Context inline and finish_step tries
+      // to re-take client_lock.
       clnt->client_lock.unlock();
-      return;
+      retry();
+      // Do not touch members after retry/submit — completion may delete this.
+      return false;
     }
 
     // eof, or Fr was revoked meanwhile: a short read.
@@ -12050,9 +12081,9 @@ error:
   if (have_caps)
     in->get_cap_ref(CEPH_CAP_FILE_RD);
   onfinish->complete(r);
-  fini = true;
 
   clnt->client_lock.unlock();
+  return true;
 }
 
 int64_t Client::_read(Fh *f, int64_t offset, uint64_t size, bufferlist *bl,
