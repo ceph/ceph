@@ -486,6 +486,36 @@ TEST_P(KVTest, ShardingRMRange) {
 }
 
 
+TEST_P(KVTest, ShardingRmKeysByPrefix) {
+  if(string(GetParam()) != "rocksdb")
+    return;
+  ASSERT_EQ(0, db->create_and_open(cout, "O(7)="));
+  auto key = [](size_t i) {
+    char k[16];
+    snprintf(k, sizeof(k), "key%3.3zu", i);
+    return string(k);
+  };
+  bufferlist value;
+  value.append("value");
+  {
+    KeyValueDB::Transaction t = db->get_transaction();
+    for (size_t i = 0; i < 100; i++) {
+      t->set("O", key(i), value);
+    }
+    db->submit_transaction_sync(t);
+  }
+  {
+    KeyValueDB::Transaction t = db->get_transaction();
+    t->rmkeys_by_prefix("O");
+    db->submit_transaction_sync(t);
+  }
+  for (size_t i = 0; i < 100; i++) {
+    bufferlist v;
+    ASSERT_EQ(-ENOENT, db->get("O", key(i), &v));
+  }
+  fini();
+}
+
 TEST_P(KVTest, RocksDBColumnFamilyTest) {
   if(string(GetParam()) != "rocksdb")
     return;

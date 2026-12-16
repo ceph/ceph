@@ -1782,7 +1782,7 @@ void RocksDBStore::RocksDBTransactionImpl::rmkeys_by_prefix(const string &prefix
     for (auto cf : p_iter->second.handles) {
       uint64_t cnt = db->get_delete_range_threshold();
       bat.SetSavePoint();
-      auto it = db->new_shard_iterator(cf);
+      auto it = db->new_shard_iterator(cf, prefix, KeyValueDB::IteratorBounds());
       for (it->seek_to_first(); it->valid() && (--cnt) != 0; it->next()) {
 	bat.Delete(cf, it->key());
       }
