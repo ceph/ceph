@@ -37,6 +37,9 @@
 #include "rgw_multipart_meta_filter.h"
 #include "rgw_bucket_logging.h"
 #include "rgw_bucket_logging_types.h"
+#ifdef WITH_RADOSGW_RADOS
+#include "driver/rados/rgw_percolator_objtx.h"
+#endif
 
 #include "fmt/format.h"
 
@@ -467,6 +470,7 @@ class LCObjsLister {
   rgw_bucket_dir_entry pre_obj;
   uint64_t num_noncurrent{0};
   int64_t delay_ms;
+  uint64_t page_snap_ts{0};
 
 public:
   LCObjsLister(rgw::sal::Driver* _driver, rgw::sal::Bucket* _bucket) :
@@ -494,6 +498,22 @@ public:
   int fetch(const DoutPrefixProvider *dpp, optional_yield y) {
     CephContext* cct = dpp->get_cct();
     int cnt = cct->_conf.get_val<uint64_t>("rgw_lc_list_cnt");
+#ifdef WITH_RADOSGW_RADOS
+    page_snap_ts = 0;
+    {
+      std::shared_ptr<rgw::percolator::ObjectLcOlhCoordinator> perc;
+      int pr = rgw::percolator::get_percolator_obj_from_driver(dpp, driver, perc);
+      if (pr < 0) {
+        return pr;
+      }
+      if (perc) {
+        pr = perc->alloc_snapshot_ts(page_snap_ts);
+        if (pr < 0) {
+          return pr;
+        }
+      }
+    }
+#endif
     int ret = bucket->list(dpp, list_params, cnt, list_results, y);
     if (ret < 0) {
       return ret;
@@ -575,6 +595,7 @@ public:
   }
 
   uint64_t get_num_noncurrent() { return num_noncurrent; }
+  uint64_t get_snap_ts() const { return page_snap_ts; }
 }; /* LCObjsLister */
 
 struct op_env {
@@ -615,6 +636,7 @@ struct lc_op_ctx {
   std::unique_ptr<rgw::sal::PlacementTier> tier;
   const RGWObjTags* cached_tags{nullptr};
   bool skip_update_olh{false};
+  uint64_t perc_snap_ts{0};
 
   lc_op_ctx(op_env& env, rgw_bucket_dir_entry& o,
 	    boost::optional<std::string> next_key_name,
@@ -793,6 +815,26 @@ static int remove_expired_obj(const DoutPrefixProvider* dpp,
 
   string etag;
   auto obj = oc.bucket->get_object(obj_key);
+#ifdef WITH_RADOSGW_RADOS
+  std::shared_ptr<rgw::percolator::ObjectLcOlhCoordinator> perc;
+  uint64_t perc_snap_ts = oc.perc_snap_ts;
+  if (obj->get_key().ns.empty()) {
+    int pr = rgw::percolator::get_percolator_obj_from_driver(dpp, oc.driver, perc);
+    if (pr < 0) {
+      return pr;
+    }
+    if (perc && perc_snap_ts == 0) {
+      rgw::percolator::ObjSnapshot snap;
+      pr = perc->read_obj_snapshot(
+          bucket_info.bucket.bucket_id, o.key.name, o.key.instance,
+          snap, /*read_olh=*/oc.bucket->versioned());
+      if (pr < 0) {
+        return pr;
+      }
+      perc_snap_ts = snap.start_ts;
+    }
+  }
+#endif
   ret = obj->load_obj_state(dpp, y, true);
   if (ret < 0) {
     /* for delete markers, we expect load_obj_state() to "fail"
@@ -831,6 +873,37 @@ static int remove_expired_obj(const DoutPrefixProvider* dpp,
   if (remove_indeed && oc.skip_update_olh) {
     flags |= rgw::sal::FLAG_SKIP_UPDATE_OLH;
   }
+#ifdef WITH_RADOSGW_RADOS
+  if (obj->get_key().ns.empty() && perc && perc_snap_ts > 0) {
+    rgw::percolator::ObjCoordState del_rec;
+    del_rec.exists = false;
+    del_rec.delete_marker = (!remove_indeed) || o.is_delete_marker();
+    const std::string subkey = rgw::percolator::normalize_instance(o.key.instance);
+    del_rec.instance = subkey;
+    del_rec.current_instance.clear();
+    del_rec.olh_epoch = o.versioned_epoch;
+    uint8_t coord_target = rgw::percolator::TARGET_OBJ;
+    if (!remove_indeed) {
+      // Creating a delete marker over the current version in a versioned bucket:
+      // conflict against OLH so a newly uploaded current version is never hidden.
+      coord_target = rgw::percolator::TARGET_OLH;
+    } else if ((o.is_delete_marker() && o.is_current()) ||
+               (oc.bucket->versioned() && !oc.bucket->versioning_enabled() &&
+                o.is_current())) {
+      // Removing a current delete marker or expiring a suspended-bucket null object:
+      // coordinate both object instance and OLH atomically.
+      coord_target = rgw::percolator::TARGET_BOTH;
+    }
+    int pr = perc->commit_obj_transition(
+        bucket_info.bucket.bucket_id, o.key.name, o.key.instance,
+        del_rec, perc_snap_ts, coord_target);
+    if (pr < 0) {
+      ldpp_dout(dpp, 5) << "Percolator WW-conflict aborted stale LC expiration for "
+                        << o.key << " ret=" << pr << dendl;
+      return pr;
+    }
+  }
+#endif
   ret =  del_op->delete_obj(dpp, y, flags);
   if (ret < 0) {
     ldpp_dout(dpp, 1) <<
@@ -943,10 +1016,12 @@ public:
 	      LCBatchCounters* batch_counters,
 	      const RGWObjTags* cached_tags,
 	      bool skip_update_olh,
-	      optional_yield y);
+	      optional_yield y,
+	      uint64_t perc_snap_ts = 0);
   int process(rgw_bucket_dir_entry& o, const DoutPrefixProvider *dpp,
               LCBatchCounters* batch_counters, optional_yield y,
-              const RGWObjTags* cached_tags = nullptr);
+              const RGWObjTags* cached_tags = nullptr,
+              uint64_t perc_snap_ts = 0);
 }; /* LCOpRule */
 
 RGWLC::LCWorker::LCWorker(const DoutPrefixProvider* dpp, CephContext *cct,
@@ -1616,6 +1691,34 @@ public:
     }
     auto size = obj->get_size();
 
+#ifdef WITH_RADOSGW_RADOS
+    if (obj->get_key().ns.empty() && oc.perc_snap_ts > 0) {
+      std::shared_ptr<rgw::percolator::ObjectLcOlhCoordinator> perc;
+      int pr = rgw::percolator::get_percolator_obj_from_driver(oc.dpp, oc.driver, perc);
+      if (pr < 0) {
+        return pr;
+      }
+      if (perc) {
+        rgw::percolator::ObjSnapshot cur_snap;
+        const bool check_olh = bucket->versioned() && oc.o.is_current();
+        int sr = perc->read_obj_snapshot(
+            bucket->get_info().bucket.bucket_id, oc.o.key.name, oc.o.key.instance,
+            cur_snap, /*read_olh=*/check_olh);
+        if (sr < 0) {
+          return sr;
+        }
+        if ((cur_snap.commit_ts >= oc.perc_snap_ts) ||
+            (check_olh && cur_snap.olh_commit_ts >= oc.perc_snap_ts)) {
+          ldpp_dout(oc.dpp, 5) << "Percolator snapshot mismatch aborted stale cloud transition for "
+                               << oc.o.key << " before upload (obj_cts=" << cur_snap.commit_ts
+                               << " olh_cts=" << cur_snap.olh_commit_ts
+                               << " snap_ts=" << oc.perc_snap_ts << ")" << dendl;
+          return -ECANCELED;
+        }
+      }
+    }
+#endif
+
     ret = oc.obj->transition_to_cloud(oc.bucket, oc.tier.get(), oc.o,
 				      oc.env.worker->get_cloud_targets(),
 				      oc.cct, !delete_object, oc.dpp, y);
@@ -1736,6 +1839,36 @@ public:
 
       uint32_t flags = !zonegroup_lc_check(oc.dpp, oc.driver->get_zone())
                        ? rgw::sal::FLAG_LOG_OP : 0;
+#ifdef WITH_RADOSGW_RADOS
+      if (obj->get_key().ns.empty() && oc.perc_snap_ts > 0) {
+        std::shared_ptr<rgw::percolator::ObjectLcOlhCoordinator> perc;
+        int pr = rgw::percolator::get_percolator_obj_from_driver(oc.dpp, oc.driver, perc);
+        if (pr < 0) {
+          return pr;
+        }
+        if (perc) {
+          rgw::percolator::ObjCoordState rec;
+          rec.exists = true;
+          rec.storage_class = transition.storage_class;
+          const std::string subkey = rgw::percolator::normalize_instance(o.key.instance);
+          rec.instance = subkey;
+          rec.current_instance = subkey;
+          rec.olh_epoch = o.versioned_epoch;
+          const uint8_t coord_target =
+              (bucket->versioned() && o.is_current())
+                  ? rgw::percolator::TARGET_BOTH
+                  : rgw::percolator::TARGET_OBJ;
+          pr = perc->commit_obj_transition(
+              bucket->get_info().bucket.bucket_id, o.key.name, o.key.instance,
+              rec, oc.perc_snap_ts, coord_target);
+          if (pr < 0) {
+            ldpp_dout(oc.dpp, 5) << "Percolator WW-conflict aborted stale LC transition for "
+                                 << o.key << " ret=" << pr << dendl;
+            return pr;
+          }
+        }
+      }
+#endif
       int r = oc.obj->transition(oc.bucket, target_placement, o.meta.mtime,
                                  o.versioned_epoch, oc.dpp, y, flags);
       if (r < 0) {
@@ -1904,11 +2037,13 @@ int LCOpRule::execute(LCOpAction& action,
 		      LCBatchCounters* batch_counters,
 		      const RGWObjTags* cached_tags,
 		      bool skip_update_olh,
-		      optional_yield y)
+		      optional_yield y,
+		      uint64_t perc_snap_ts)
 {
   lc_op_ctx ctx(env, o, next_key_name, num_noncurrent, effective_mtime, dpp, batch_counters);
   ctx.cached_tags = cached_tags;
   ctx.skip_update_olh = skip_update_olh;
+  ctx.perc_snap_ts = perc_snap_ts;
 
   int r = action.process(ctx, y);
   if (r < 0) {
@@ -1927,13 +2062,14 @@ int LCOpRule::process(rgw_bucket_dir_entry& o,
 		      const DoutPrefixProvider *dpp,
 		      LCBatchCounters* batch_counters,
 		      optional_yield y,
-		      const RGWObjTags* cached_tags)
+		      const RGWObjTags* cached_tags,
+		      uint64_t perc_snap_ts)
 {
   auto* action = evaluate(o, dpp, cached_tags, y);
   if (!action) {
     return 0;
   }
-  return execute(*action, o, dpp, batch_counters, cached_tags, false, y);
+  return execute(*action, o, dpp, batch_counters, cached_tags, false, y, perc_snap_ts);
 }
 
 int RGWLC::bucket_lc_process(string& shard_id, LCWorker* worker,
@@ -2051,10 +2187,11 @@ int RGWLC::bucket_lc_process(string& shard_id, LCWorker* worker,
 
   auto pf = [&bucket_name, &batch_counters](const DoutPrefixProvider* dpp, optional_yield y,
                            LCOpRule& op_rule, rgw_bucket_dir_entry& o,
-                           const RGWObjTags* cached_tags) {
+                           const RGWObjTags* cached_tags,
+                           uint64_t perc_snap_ts) {
     ldpp_dout(dpp, 20)
       << __func__ << "(): key=" << o.key << dendl;
-    int ret = op_rule.process(o, dpp, &batch_counters, y, cached_tags);
+    int ret = op_rule.process(o, dpp, &batch_counters, y, cached_tags, perc_snap_ts);
     if (ret < 0) {
       ldpp_dout(dpp, 20)
 	<< "ERROR: orule.process() returned ret=" << ret
@@ -2139,6 +2276,7 @@ int RGWLC::bucket_lc_process(string& shard_id, LCWorker* worker,
     struct lc_obj_entry {
       rgw_bucket_dir_entry obj;
       std::vector<LCOpRule> rules;
+      uint64_t snap_ts{0};
     };
     std::vector<lc_obj_entry> key_group;
 
@@ -2153,7 +2291,9 @@ int RGWLC::bucket_lc_process(string& shard_id, LCWorker* worker,
           // Spawn one coroutine per object to process all rules
           workpool.spawn([&pf, &batch_counters, dpp=this,
                           rules_copy=std::move(entry.rules),
-                          obj=std::move(entry.obj), bucket=bucket.get()]
+                          obj=std::move(entry.obj),
+                          snap_ts=entry.snap_ts,
+                          bucket=bucket.get()]
                          (boost::asio::yield_context yield) mutable {
             // Fetch tags once per object if any rule needs them
             boost::optional<RGWObjTags> cached_tags;
@@ -2175,7 +2315,7 @@ int RGWLC::bucket_lc_process(string& shard_id, LCWorker* worker,
                   !cached_tags_ptr) {
                 continue;
               }
-              pf(dpp, yield, rule, obj, cached_tags_ptr);
+              pf(dpp, yield, rule, obj, cached_tags_ptr, snap_ts);
             }
             batch_counters.decrement_pending();
           });
@@ -2247,7 +2387,8 @@ int RGWLC::bucket_lc_process(string& shard_id, LCWorker* worker,
               for (auto& r : non_dels)
                 group[r.ei].rules[r.ri].execute(
                     *r.a, group[r.ei].obj, dpp,
-                    &batch_counters, tags[r.ei].ptr, false, yield);
+                    &batch_counters, tags[r.ei].ptr, false, yield,
+                    group[r.ei].snap_ts);
 
               std::vector<rgw::multi_delete::Item> items;
               items.reserve(dels.size());
@@ -2265,7 +2406,8 @@ int RGWLC::bucket_lc_process(string& shard_id, LCWorker* worker,
                     auto& r = dels[item.index];
                     group[r.ei].rules[r.ri].execute(
                         *r.a, group[r.ei].obj, dpp,
-                        &batch_counters, tags[r.ei].ptr, skip_olh, y);
+                        &batch_counters, tags[r.ei].ptr, skip_olh, y,
+                        group[r.ei].snap_ts);
                   },
                   [&](const rgw_obj_key& key, boost::asio::yield_context y) {
                     uint32_t flags = zonegroup_lc_check(dpp, dpp->driver->get_zone())
@@ -2295,7 +2437,7 @@ int RGWLC::bucket_lc_process(string& shard_id, LCWorker* worker,
               || key_group.size() >= 1000))
         flush_key_group();
 
-      key_group.push_back({obj, rules});
+      key_group.push_back({obj, rules, ol.get_snap_ts()});
 
       total_objects_scanned++;
 

@@ -30,6 +30,7 @@
 #include "rgw_sal.h"
 #include "rgw_zone.h"
 #include "rgw_cache.h"
+#include "rgw_percolator_objtx.h"
 #include "rgw_acl.h"
 #include "rgw_acl_s3.h" /* for dumping s3policy in debug log */
 #include "rgw_aio_throttle.h"
@@ -873,6 +874,8 @@ struct complete_op_data {
   bool log_op;
   uint16_t bilog_op;
   rgw_zone_set zones_trace;
+  // the pending op was gone: re-link the entry instead of dropping it (#72102)
+  bool relink{false};
 
   bool stopped{false};
 
@@ -884,6 +887,7 @@ struct complete_op_data {
 
 class RGWIndexCompletionManager {
   RGWRados* const store;
+  rgw::sal::Driver* const sal_driver;
   const uint32_t num_shards;
   ceph::containers::tiny_vector<ceph::mutex> locks;
   std::vector<set<complete_op_data*>> completions;
@@ -923,9 +927,17 @@ class RGWIndexCompletionManager {
     return cur_shard++ % num_shards;
   }
 
+  // cls_rgw answers -EINVAL when it cannot find the op's pending entry (#72102)
+  static bool needs_relink(const complete_op_data *c) {
+    return !c->tag.empty() && (c->op == CLS_RGW_OP_ADD || c->op == CLS_RGW_OP_DEL);
+  }
+
+  int relink_index_entry(const DoutPrefixProvider *dpp, complete_op_data *c);
+
 public:
-  RGWIndexCompletionManager(RGWRados *_driver) :
+  RGWIndexCompletionManager(RGWRados *_driver, rgw::sal::Driver *_sal_driver = nullptr) :
     store(_driver),
+    sal_driver(_sal_driver),
     num_shards(store->ctx()->_conf->rgw_thread_pool_size),
     locks{ceph::make_lock_container<ceph::mutex>(
       num_shards,
@@ -974,6 +986,122 @@ static void obj_complete_cb(completion_t cb, void *arg)
   }
 }
 
+int RGWIndexCompletionManager::relink_index_entry(const DoutPrefixProvider *dpp,
+                                                  complete_op_data *c)
+{
+  RGWRados::BucketShard bs(store);
+  RGWBucketInfo bucket_info;
+  int r = bs.init(c->obj.bucket, c->obj, &bucket_info, dpp, null_yield);
+  if (r < 0) {
+    ldpp_dout(dpp, 0) << "ERROR: " << __func__ << "(): failed to initialize BucketShard, obj="
+                      << c->obj << " r=" << r << dendl;
+    return r;
+  }
+
+  // Consult Percolator objtx oracle (#72102) to determine if this head_tag
+  // durably committed before its pending BI entry expired.
+  std::shared_ptr<rgw::percolator::ObjectLcOlhCoordinator> perc;
+  bool perc_head_committed = false;
+  const std::string objtx_key = rgw::percolator::make_objtx_key(c->obj.key);
+  if (c->op == CLS_RGW_OP_ADD && !bucket_info.bucket.bucket_id.empty()) {
+    if (store->get_percolator_obj(dpp, perc) == 0 && perc) {
+      perc_head_committed = perc->objtx_is_head_committed(
+          bucket_info.bucket.bucket_id, objtx_key, c->tag);
+    }
+  }
+
+  std::string tag;
+  append_rand_alpha(store->ctx(), tag, tag, 32);
+  r = store->guard_reshard(
+      dpp, &bs, c->obj, bucket_info,
+      [&](RGWRados::BucketShard *bs) -> int {
+        return store->cls_obj_prepare_op(dpp, *bs, c->op, tag, c->obj, null_yield);
+      }, null_yield);
+  if (r < 0) {
+    ldpp_dout(dpp, 0) << "ERROR: " << __func__ << "(): prepare failed, obj=" << c->obj
+                      << " r=" << r << dendl;
+    return r;
+  }
+
+  RGWModifyOp complete_op = CLS_RGW_OP_CANCEL;
+  rgw_bucket_entry_ver complete_ver;
+  rgw_bucket_dir_entry_meta meta = c->dir_meta;
+  RGWObjectCtx octx(sal_driver);
+  RGWObjState *astate = nullptr;
+  RGWObjManifest *manifest = nullptr;
+  r = store->get_obj_state(dpp, &octx, bucket_info, c->obj, &astate, &manifest, false, null_yield);
+  if (r >= 0 && astate && astate->exists) {
+    rgw_raw_obj raw_head;
+    rgw_rados_ref head_ref;
+    if (store->obj_to_raw(bucket_info.placement_rule, c->obj, &raw_head) &&
+        store->get_raw_obj_ref(dpp, raw_head, &head_ref) >= 0) {
+      meta.size = astate->size;
+      meta.accounted_size = astate->accounted_size;
+      meta.mtime = astate->mtime;
+      if (auto iter = astate->attrset.find(RGW_ATTR_ETAG); iter != astate->attrset.end()) {
+        meta.etag = rgw_bl_str(iter->second);
+      }
+      if (auto iter = astate->attrset.find(RGW_ATTR_CONTENT_TYPE); iter != astate->attrset.end()) {
+        meta.content_type = rgw_bl_str(iter->second);
+      }
+      if (auto iter = astate->attrset.find(RGW_ATTR_STORAGE_CLASS); iter != astate->attrset.end()) {
+        meta.storage_class = rgw_bl_str(iter->second);
+      }
+      ACLOwner owner;
+      if (auto iter = astate->attrset.find(RGW_ATTR_ACL); iter != astate->attrset.end()) {
+        if (store->decode_policy(dpp, iter->second, &owner) < 0) {
+          ldpp_dout(dpp, 0) << "WARNING: could not decode policy for object: " << c->obj << dendl;
+        }
+      }
+      meta.owner = to_string(owner.id);
+      meta.owner_display_name = owner.display_name;
+      meta.appendable = astate->attrset.find(RGW_ATTR_APPEND_PART_NUM) != astate->attrset.end();
+      complete_op = CLS_RGW_OP_ADD;
+      complete_ver.pool = head_ref.ioctx.get_id();
+      complete_ver.epoch = astate->epoch;
+    }
+  } else if (perc_head_committed && c->op == CLS_RGW_OP_ADD) {
+    // Percolator objtx oracle confirms head_tag committed; re-link using the
+    // committed completion metadata instead of dropping a live object (#72102).
+    complete_op = CLS_RGW_OP_ADD;
+    complete_ver = c->ver;
+    meta = c->dir_meta;
+  } else if (r >= 0 && c->op == CLS_RGW_OP_DEL) {
+    complete_op = CLS_RGW_OP_DEL;
+    complete_ver = c->ver;
+  }
+
+  r = store->guard_reshard(
+      dpp, &bs, c->obj, bucket_info,
+      [&](RGWRados::BucketShard *bs) -> int {
+        librados::ObjectWriteOperation o;
+        o.assert_exists();
+        cls_rgw_guard_bucket_resharding(o, -ERR_BUSY_RESHARDING);
+        cls_rgw_bucket_complete_op(o, complete_op, tag, complete_ver, c->key, meta,
+                                   &c->remove_objs, c->log_op, c->bilog_op, &c->zones_trace);
+        return bs->bucket_obj.operate(dpp, std::move(o), null_yield);
+      }, null_yield);
+  if (r < 0) {
+    ldpp_dout(dpp, 0) << "ERROR: " << __func__ << "(): completion failed, obj=" << c->obj
+                      << " r=" << r << dendl;
+    return r;
+  }
+  ldpp_dout(dpp, 5) << __func__ << "(): relinked obj=" << c->obj
+                    << " op=" << complete_op
+                    << " perc_committed=" << perc_head_committed << dendl;
+
+  if (complete_op == CLS_RGW_OP_ADD && perc) {
+    std::ignore = perc->objtx_mark_bi_linked(
+        bucket_info.bucket.bucket_id, objtx_key, c->tag);
+  }
+
+  if (c->log_op) {
+    std::ignore = add_datalog_entry(dpp, store->svc.datalog_rados, bucket_info,
+                                    c->obj.get_hash_object(), bs.shard_id, null_yield);
+  }
+  return 0;
+}
+
 void RGWIndexCompletionManager::process()
 {
   DoutPrefix dpp(store->ctx(), dout_subsys, "rgw index completion thread: ");
@@ -993,6 +1121,11 @@ void RGWIndexCompletionManager::process()
       std::unique_ptr<complete_op_data> up{c};
 
       ldpp_dout(&dpp, 20) << __func__ << "(): handling completion for key=" << c->key << dendl;
+
+      if (c->relink) {
+        std::ignore = relink_index_entry(&dpp, c);
+        continue;
+      }
 
       RGWRados::BucketShard bs(store);
       RGWBucketInfo bucket_info;
@@ -1024,6 +1157,10 @@ void RGWIndexCompletionManager::process()
 				 "EXITING " << __func__ << ": ret=" << dendl_bitx;
 			       return ret;
                              }, null_yield);
+      if (r == -EINVAL && needs_relink(c)) {
+        std::ignore = relink_index_entry(&dpp, c);
+        continue;
+      }
       if (r < 0) {
         ldpp_dout(&dpp, 0) << "ERROR: " << __func__ << "(): bucket index completion failed, obj=" << c->obj << " r=" << r << dendl;
         /* ignoring error, can't do anything about it */
@@ -1116,6 +1253,14 @@ bool RGWIndexCompletionManager::handle_completion(completion_t cb, complete_op_d
   }
 
   int r = rados_aio_get_return_value(cb);
+  if (r == -EINVAL && needs_relink(arg)) {
+    // the pending op is gone, dropped as expired by a listing that may
+    // have read the head from before this write (#72102)
+    arg->relink = true;
+    add_completion(arg);
+    ldout(arg->manager->ctx(), 5) << __func__ << "(): pending op gone, relinking obj=" << arg->key << dendl;
+    return false;
+  }
   if (r != -ERR_BUSY_RESHARDING) {
     ldout(arg->manager->ctx(), 20) << __func__ << "(): completion " << 
       (r == 0 ? "ok" : "failed with " + to_string(r)) << 
@@ -1233,6 +1378,12 @@ void RGWRados::finalize()
   }
 
   delete index_completion_manager;
+
+  rgw::percolator::unregister_active_rados(this);
+  {
+    std::lock_guard lk(percolator_obj_mutex);
+    percolator_obj.reset();
+  }
 }
 
 /** 
@@ -1366,7 +1517,7 @@ int RGWRados::init_complete(const DoutPrefixProvider *dpp, optional_yield y, rgw
 
   pools_initialized = true;
 
-  index_completion_manager = new RGWIndexCompletionManager(this);
+  index_completion_manager = new RGWIndexCompletionManager(this, this->driver);
 
   if (use_gc) {
     gc = new RGWGC();
@@ -1386,6 +1537,16 @@ int RGWRados::init_complete(const DoutPrefixProvider *dpp, optional_yield y, rgw
   auto& zonegroup = svc.zone->get_zonegroup();
   auto& zone_params = svc.zone->get_zone_params();
   auto& zone = svc.zone->get_zone();
+
+  rgw::percolator::register_active_rados(this);
+  if (cct->_conf.get_val<bool>("rgw_percolator_object_lc_olh")) {
+    std::shared_ptr<rgw::percolator::ObjectLcOlhCoordinator> perc;
+    int pr = get_percolator_obj(dpp, perc);
+    if (pr < 0) {
+      ldpp_dout(dpp, 0) << "ERROR: failed to initialize Percolator Object/LC/OLH coordinator at startup ret="
+                        << pr << dendl;
+    }
+  }
 
   binfo_cache = new RGWChainedCacheImpl<bucket_info_entry>;
   binfo_cache->init(svc.cache);
@@ -3433,6 +3594,43 @@ int RGWRados::Object::Write::_do_write_meta(uint64_t size, uint64_t accounted_si
   RGWRados::Bucket::UpdateIndex *index_op = static_cast<RGWRados::Bucket::UpdateIndex *>(_index_op);
   RGWRados *store = target->get_store();
 
+  // Only a new foreground write stamped with current time retries on -ECANCELED
+  // when an older head (e.g. LC transition, object rewrite, tagging update)
+  // replaced the head it read (#74317).
+  const bool caller_supplied_mtime = !real_clock::is_zero(meta.set_mtime);
+  const bool may_retry_head =
+      !assume_noent && !caller_supplied_mtime && !meta.keep_tail &&
+      meta.id_tag_guard == nullptr;
+  constexpr int max_head_retries = 3;
+  int head_retries = 0;
+  bool head_write_failed = false;
+  bool perc_coord_committed = false;
+  uint64_t perc_effective_olh_epoch = (meta.olh_epoch ? *meta.olh_epoch : 0);
+
+  auto cancel_prepared = [&](int ret_code) {
+    if (index_op->is_prepared()) {
+      int cret = index_op->cancel(rctx.dpp, nullptr, rctx.y, log_op);
+      if (cret < 0) {
+        ldpp_dout(rctx.dpp, 0) << "ERROR: index_op.cancel() returned ret=" << cret << dendl;
+      }
+      meta.canceled = true;
+    }
+    if (ret_code == -ETIMEDOUT && head_write_failed) {
+      ret_code = -EIO;
+    }
+    return ret_code;
+  };
+
+  std::shared_ptr<rgw::percolator::ObjectLcOlhCoordinator> perc;
+  if (target->get_obj().key.ns.empty()) {
+    int pr = store->get_percolator_obj(rctx.dpp, perc);
+    if (pr < 0) {
+      return cancel_prepared(pr);
+    }
+  }
+
+  int r = 0;
+  for (;;) {
   ObjectWriteOperation op;
 #ifdef WITH_LTTNG
   const req_state* s =  get_req_state();
@@ -3445,23 +3643,37 @@ int RGWRados::Object::Write::_do_write_meta(uint64_t size, uint64_t accounted_si
   }
 #endif
 
+  rgw::percolator::ObjSnapshot perc_write_snap;
+  const rgw_obj& target_obj_ref = target->get_obj();
+  if (target_obj_ref.key.ns.empty() && perc) {
+    int sr = perc->read_obj_snapshot(
+        target->get_bucket_info().bucket.bucket_id,
+        target_obj_ref.key.name,
+        target_obj_ref.key.instance,
+        perc_write_snap,
+        /*read_olh=*/target->get_bucket_info().versioned());
+    if (sr < 0) {
+      return cancel_prepared(sr);
+    }
+  }
+
   RGWObjState *state;
   RGWObjManifest *manifest = nullptr;
-  int r = target->get_state(rctx.dpp, &state, &manifest, false, rctx.y, assume_noent);
+  r = target->get_state(rctx.dpp, &state, &manifest, false, rctx.y, assume_noent);
   if (r < 0)
-    return r;
+    return cancel_prepared(r);
 
   rgw_obj& obj = target->get_obj();
 
   if (obj.get_oid().empty()) {
     ldpp_dout(rctx.dpp, 0) << "ERROR: " << __func__ << "(): cannot write object with empty name" << dendl;
-    return -EIO;
+    return cancel_prepared(-EIO);
   }
 
   rgw_rados_ref ref;
   r = store->get_obj_head_ref(rctx.dpp, target->get_meta_placement_rule(), obj, &ref);
   if (r < 0)
-    return r;
+    return cancel_prepared(r);
 
   bool is_olh = state->is_olh;
 
@@ -3482,14 +3694,35 @@ int RGWRados::Object::Write::_do_write_meta(uint64_t size, uint64_t accounted_si
     if (r == -ENOENT) {
       current_state = &no_current_version;
     } else if (r < 0) {
-      return r;
+      return cancel_prepared(r);
     }
   }
 
   r = target->check_preconditions(rctx.dpp, std::nullopt, real_clock::zero(), false, meta.if_match, meta.if_nomatch, *current_state, rctx.y);
   if (r < 0) {
-    return r;
+    return cancel_prepared(r);
   }
+
+  const bool is_conditional = (meta.if_match != nullptr || meta.if_nomatch != nullptr);
+  const bool is_suspended_null =
+      target->get_bucket_info().versioned() &&
+      !target->get_bucket_info().versioning_enabled() &&
+      (obj.key.instance.empty() || obj.key.instance == "null");
+  const bool versioned_target = (meta.olh_epoch && *meta.olh_epoch > 0) ||
+                                !obj.key.instance.empty();
+  const bool versioned_op = (target->versioning_enabled() || is_olh || versioned_target);
+  const bool cond_on_versioned =
+      is_conditional && (versioned_op || is_suspended_null || target->get_bucket_info().versioned());
+
+  bool cond_expected_exists = false;
+  std::string cond_expected_instance;
+  if (cond_on_versioned) {
+    if (current_state != &no_current_version && current_state->exists) {
+      cond_expected_exists = true;
+      cond_expected_instance = rgw::percolator::normalize_instance(current_state->obj.key.instance);
+    }
+  }
+
   if (meta.id_tag_guard) {
     // the caller read the head before the state above, and may reuse what
     // it read, such as the tail. the head must still be that one. this goes
@@ -3498,9 +3731,14 @@ int RGWRados::Object::Write::_do_write_meta(uint64_t size, uint64_t accounted_si
   }
   bool guard = ((target->manifest) || (target->state->obj_tag.length() != 0)) && (!target->state->fake_tag);
   bool set_attr_id_tag = guard && target->obj.key.instance.empty() && (meta.if_nomatch == nullptr || meta.if_nomatch != "*"sv);
+  if (cond_on_versioned && is_olh && target->obj.key.instance.empty() && guard) {
+    // Guard a suspended bucket's null-version OLH head on If-None-Match: * too
+    // so a conflicting conditional write cannot replace a concurrently linked head.
+    set_attr_id_tag = true;
+  }
   r = target->prepare_atomic_modification(rctx.dpp, op, reset_obj, ptag, meta.modify_tail, set_attr_id_tag, rctx.y);
   if (r < 0)
-    return r;
+    return cancel_prepared(r);
 
   if (real_clock::is_zero(meta.set_mtime)) {
     meta.set_mtime = real_clock::now();
@@ -3622,7 +3860,7 @@ int RGWRados::Object::Write::_do_write_meta(uint64_t size, uint64_t accounted_si
                               idx_restore_status, idx_restore_expiry_date);
 
   if (!op.size())
-    return 0;
+    return cancel_prepared(0);
 
   uint64_t epoch;
   int64_t poolid;
@@ -3637,13 +3875,49 @@ int RGWRados::Object::Write::_do_write_meta(uint64_t size, uint64_t accounted_si
     orig_size = state->accounted_size;
   }
 
-  bool versioned_target = (meta.olh_epoch && *meta.olh_epoch > 0) ||
-                          !obj.key.instance.empty();
-
-  bool versioned_op = (target->versioning_enabled() || is_olh || versioned_target);
-
   if (versioned_op) {
     index_op->set_bilog_flags(RGW_BILOG_FLAG_VERSIONED_OP);
+  }
+
+  const std::string subkey = rgw::percolator::normalize_instance(obj.key.instance);
+  const bool perc_touch_olh =
+      (versioned_op && meta.olh_epoch.has_value()) || is_suspended_null;
+
+  if (!perc_coord_committed && obj.key.ns.empty() && perc &&
+      cond_on_versioned && perc_touch_olh &&
+      !target->get_bucket_info().bucket.bucket_id.empty() &&
+      !obj.key.name.empty()) {
+    // Atomically validate conditional preconditions (If-Match / If-None-Match)
+    // against perc.s3.olh.<bucket_id>.<key> and reserve a monotonic olh_epoch
+    // BEFORE writing the new version head / bucket index entry (#72118, #74317).
+    rgw::percolator::ConditionalVersionedPutParams cp;
+    cp.bucket_id = target->get_bucket_info().bucket.bucket_id;
+    cp.key = obj.key.name;
+    cp.subkey = subkey;
+    cp.rec.exists = true;
+    cp.rec.delete_marker = false;
+    cp.rec.cloud_tiered = (meta.category == RGWObjCategory::CloudTiered);
+    cp.rec.etag = etag;
+    cp.rec.storage_class = storage_class;
+    cp.rec.size = accounted_size;
+    cp.rec.instance = subkey;
+    cp.rec.current_instance = subkey;
+    cp.snap_olh_commit_ts = perc_write_snap.olh_commit_ts;
+    cp.if_match = meta.if_match;
+    cp.if_nomatch = meta.if_nomatch;
+    cp.cond_expected_exists = cond_expected_exists;
+    cp.cond_expected_instance = cond_expected_instance;
+    cp.requested_olh_epoch = meta.olh_epoch;
+
+    uint64_t chosen_olh_epoch = perc_effective_olh_epoch;
+    int pr = perc->commit_conditional_versioned_put(cp, chosen_olh_epoch);
+    if (pr < 0) {
+      ldpp_dout(rctx.dpp, 5) << "Percolator conditional versioned PUT rejected for "
+                             << obj.key << " ret=" << pr << dendl;
+      return cancel_prepared(pr);
+    }
+    perc_coord_committed = true;
+    perc_effective_olh_epoch = chosen_olh_epoch;
   }
 
   if (!index_op->is_prepared()) {
@@ -3651,7 +3925,7 @@ int RGWRados::Object::Write::_do_write_meta(uint64_t size, uint64_t accounted_si
     r = index_op->prepare(rctx.dpp, CLS_RGW_OP_ADD, &state->write_tag, rctx.y);
     tracepoint(rgw_rados, prepare_exit, req_id.c_str());
     if (r < 0)
-      return r;
+      return cancel_prepared(r);
   }
 
   auto& ioctx = ref.ioctx;
@@ -3665,6 +3939,40 @@ int RGWRados::Object::Write::_do_write_meta(uint64_t size, uint64_t accounted_si
     if (r == -EEXIST && assume_noent) {
       target->invalidate_state();
       return r;
+    }
+    if (r == -ECANCELED && set_attr_id_tag && may_retry_head) {
+      /* The head we read was replaced under us. If the replacement head is
+       * older than our write (e.g. LC transition, rewrite, tagging update),
+       * retry instead of reporting success for dropped data (#74317). */
+      target->invalidate_state();
+      RGWObjState *cur_state = nullptr;
+      RGWObjManifest *cur_manifest = nullptr;
+      int gret = target->get_state(rctx.dpp, &cur_state, &cur_manifest, false, rctx.y);
+      if (gret < 0) {
+        ldpp_dout(rctx.dpp, 0) << "ERROR: " << __func__ << ": failed to re-read head of "
+                               << obj << " after replacement: ret=" << gret << dendl;
+        target->state = nullptr;
+        target->manifest = nullptr;
+        head_write_failed = true;
+        return cancel_prepared(gret == -ETIMEDOUT ? -EIO : gret);
+      }
+      target->state = cur_state;
+      target->manifest = cur_manifest;
+      if (cur_state->exists && cur_state->mtime < meta.set_mtime) {
+        if (head_retries < max_head_retries) {
+          ++head_retries;
+          head_write_failed = true;
+          ldpp_dout(rctx.dpp, 5) << __func__ << ": head of " << obj
+                                 << " was replaced by an older one, retrying ("
+                                 << head_retries << "/" << max_head_retries << ")" << dendl;
+          continue;
+        }
+        ldpp_dout(rctx.dpp, 1) << "WARNING: " << __func__ << ": head of " << obj
+                               << " was replaced by an older one, out of retries;"
+                               << " failing this write" << dendl;
+        head_write_failed = true;
+        return cancel_prepared(-ERR_SERVICE_UNAVAILABLE);
+      }
     }
     goto done_cancel;
   }
@@ -3715,9 +4023,53 @@ int RGWRados::Object::Write::_do_write_meta(uint64_t size, uint64_t accounted_si
   target->invalidate_state();
   state = NULL;
 
+  if (!perc_coord_committed && obj.key.ns.empty() && perc) {
+    // Advance Percolator object/OLH commit_ts and monotonic olh_epoch BEFORE
+    // set_olh() so any racing apply_olh_log(), LC expiry, cloud transition,
+    // cloud restore, rewrite, or out-of-order foreground write preserves
+    // strict linearizable ordering instead of regressing the head (#74317).
+    rgw::percolator::ObjCoordState rec;
+    rec.exists = true;
+    rec.delete_marker = false;
+    rec.cloud_tiered = (meta.category == RGWObjCategory::CloudTiered);
+    rec.etag = etag;
+    rec.storage_class = storage_class;
+    rec.size = accounted_size;
+    rec.instance = subkey;
+    rec.current_instance = subkey;
+    if (meta.olh_epoch) {
+      rec.olh_epoch = *meta.olh_epoch;
+    }
+
+    if (perc_touch_olh) {
+      uint64_t chosen_olh_epoch = perc_effective_olh_epoch;
+      int pr = perc->commit_monotonic_olh_put(
+          target->get_bucket_info().bucket.bucket_id, obj.key.name, subkey,
+          rec, meta.olh_epoch, chosen_olh_epoch);
+      if (pr < 0) {
+        ldpp_dout(rctx.dpp, 5) << "WARNING: Percolator monotonic OLH commit failed in _do_write_meta for "
+                               << obj.key << " ret=" << pr << dendl;
+      } else {
+        perc_effective_olh_epoch = chosen_olh_epoch;
+      }
+    } else {
+      int pr = perc->commit_obj_mutation(
+          target->get_bucket_info().bucket.bucket_id, obj.key.name, subkey,
+          rec, rgw::percolator::TARGET_OBJ);
+      if (pr < 0) {
+        ldpp_dout(rctx.dpp, 5) << "WARNING: Percolator commit_obj_mutation failed in _do_write_meta for "
+                               << obj.key << " ret=" << pr << dendl;
+      }
+    }
+  }
+
   if (versioned_op && meta.olh_epoch) {
     bool add_log = log_op && store->svc.zone->need_to_log_data();
-    r = store->set_olh(rctx.dpp, target->get_ctx(), target->get_bucket_info(), obj, false, NULL, *meta.olh_epoch, real_time(), false, rctx.y, meta.zones_trace, add_log);
+    const uint64_t link_olh_epoch =
+        (obj.key.ns.empty() && perc && perc_effective_olh_epoch > 0)
+            ? perc_effective_olh_epoch
+            : *meta.olh_epoch;
+    r = store->set_olh(rctx.dpp, target->get_ctx(), target->get_bucket_info(), obj, false, NULL, link_olh_epoch, real_time(), false, rctx.y, meta.zones_trace, add_log);
     if (r < 0) {
       return r;
     }
@@ -3746,6 +4098,7 @@ int RGWRados::Object::Write::_do_write_meta(uint64_t size, uint64_t accounted_si
                                      accounted_size, orig_size);
   }
   return 0;
+  } // retry loop
 
 done_cancel:
   // if r == -ETIMEDOUT, rgw can't determine whether or not the rados op succeeded
@@ -3782,17 +4135,21 @@ done_cancel:
         } else if (r == -ECANCELED) {
           r = 0;
         }
+      } else if (r == -ECANCELED) {
+        r = -ERR_PRECONDITION_FAILED;
       }
     }
 
     if (meta.if_nomatch != NULL) {
       // only create a new object
       if (strcmp(meta.if_nomatch, "*") == 0) {
-        if (r == -EEXIST) {
+        if (r == -EEXIST || r == -ECANCELED) {
           r = -ERR_PRECONDITION_FAILED;
         } else if (r == -ENOENT) {
           r = 0;
         }
+      } else if (r == -ECANCELED) {
+        r = -ERR_PRECONDITION_FAILED;
       }
     }
   }
@@ -4148,6 +4505,27 @@ int RGWRados::rewrite_obj(RGWBucketInfo& dest_bucket_info, const rgw_obj& obj, c
   read_op.params.obj_size = &obj_size;
   read_op.params.lastmod = &mtime;
 
+  std::shared_ptr<rgw::percolator::ObjectLcOlhCoordinator> perc;
+  rgw::percolator::ObjSnapshot perc_snap;
+  const bool perc_touch_olh =
+      dest_bucket_info.versioned() &&
+      (obj.key.instance.empty() || obj.key.instance == "null");
+  if (obj.key.ns.empty()) {
+    int pr = get_percolator_obj(dpp, perc);
+    if (pr < 0) {
+      return pr;
+    }
+    if (perc) {
+      octx.set_atomic(obj, true);
+      pr = perc->read_obj_snapshot(
+          dest_bucket_info.bucket.bucket_id, obj.key.name, obj.key.instance,
+          perc_snap, /*read_olh=*/perc_touch_olh);
+      if (pr < 0) {
+        return pr;
+      }
+    }
+  }
+
   int ret = read_op.prepare(y, dpp);
   if (ret < 0)
     return ret;
@@ -4158,15 +4536,54 @@ int RGWRados::rewrite_obj(RGWBucketInfo& dest_bucket_info, const rgw_obj& obj, c
   attrset.erase(RGW_ATTR_SHARE_MANIFEST);
   attrset.erase(RGW_ATTR_BLAKE3);
 
+  if (obj.key.ns.empty() && perc) {
+    // Strip OLH xattrs so rewriting an object head never copies stale OLH metadata,
+    // and enforce Snapshot Isolation WW-conflict detection against concurrent PUT/DELETE.
+    for (auto it = attrset.begin(); it != attrset.end(); ) {
+      if (it->first.rfind(RGW_ATTR_OLH_PREFIX, 0) == 0) {
+        it = attrset.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    if (perc_snap.start_ts > 0) {
+      rgw::percolator::ObjCoordState rec;
+      rec.exists = true;
+      rec.size = obj_size;
+      const std::string subkey = rgw::percolator::normalize_instance(obj.key.instance);
+      rec.instance = subkey;
+      rec.current_instance = subkey;
+      const uint8_t coord_target =
+          perc_touch_olh ? rgw::percolator::TARGET_BOTH : rgw::percolator::TARGET_OBJ;
+      int pr = perc->commit_obj_transition(
+          dest_bucket_info.bucket.bucket_id, obj.key.name, obj.key.instance,
+          rec, perc_snap.start_ts, coord_target);
+      if (pr < 0) {
+        ldpp_dout(dpp, 5) << "Percolator WW-conflict aborted stale rewrite_obj for "
+                          << obj.key << " ret=" << pr << dendl;
+        return pr;
+      }
+    }
+  }
+
   ACLOwner owner;
   if (auto i = attrset.find(RGW_ATTR_ACL); i != attrset.end()) {
     (void) decode_policy(dpp, i->second, &owner);
   }
 
-  return copy_obj_data(octx, owner, dest_bucket_info,
-                       dest_bucket_info.placement_rule,
-                       read_op, obj_size - 1, obj, NULL, mtime,
-                       attrset, 0, real_time(), NULL, NULL, NULL, NULL, dpp, y);
+  bool canceled = false;
+  ret = copy_obj_data(octx, owner, dest_bucket_info,
+                      dest_bucket_info.placement_rule,
+                      read_op, obj_size - 1, obj, NULL, mtime,
+                      attrset, 0, real_time(), NULL, NULL, NULL, NULL, dpp, y,
+                      0, true, &canceled);
+  if (ret < 0) {
+    return ret;
+  }
+  if (canceled) {
+    return -ECANCELED;
+  }
+  return 0;
 }
 
 
@@ -5332,6 +5749,23 @@ int RGWRados::copy_obj(RGWObjectCtx& src_obj_ctx,
   read_op.params.lastmod = src_mtime;
   read_op.params.obj_size = &obj_size;
 
+  std::shared_ptr<rgw::percolator::ObjectLcOlhCoordinator> perc;
+  rgw::percolator::ObjSnapshot perc_snap;
+  if (src_obj.key.ns.empty()) {
+    int pr = get_percolator_obj(dpp, perc);
+    if (pr < 0) {
+      return pr;
+    }
+    if (perc) {
+      pr = perc->read_obj_snapshot(
+          src_bucket_info.bucket.bucket_id, src_obj.key.name, src_obj.key.instance,
+          perc_snap, /*read_olh=*/src_bucket_info.versioned());
+      if (pr < 0) {
+        return pr;
+      }
+    }
+  }
+
   ret = read_op.prepare(y, dpp);
   if (ret < 0) {
     return ret;
@@ -5404,6 +5838,17 @@ int RGWRados::copy_obj(RGWObjectCtx& src_obj_ctx,
     return ret;
   }
 
+  auto normalize_null = [](rgw_obj o) {
+    if (o.key.instance == "null") {
+      o.key.instance.clear();
+    }
+    return o;
+  };
+  // Copy resolved source object by value so later invalidation of src_obj_ctx
+  // never dereferences a freed RGWObjState entry (#75156).
+  const rgw_obj resolved_src = astate->obj;
+  const bool copy_itself = (normalize_null(dest_obj) == normalize_null(resolved_src));
+
   vector<rgw_raw_obj> ref_objs;
 
   if (remote_dest) {
@@ -5471,8 +5916,8 @@ int RGWRados::copy_obj(RGWObjectCtx& src_obj_ctx,
   }
 
   // no tail tag means no owner, and an appendable copy would append under the source's prefix
-  if (dest_obj != src_obj && (!astate->tail_tag.length() ||
-                              astate->attrset.count(RGW_ATTR_APPEND_PART_NUM))) {
+  if (!copy_itself && (!astate->tail_tag.length() ||
+                       astate->attrset.count(RGW_ATTR_APPEND_PART_NUM))) {
     copy_data = true;
   }
 
@@ -5483,6 +5928,52 @@ int RGWRados::copy_obj(RGWObjectCtx& src_obj_ctx,
     }
   }
 
+  auto commit_copy_self_perc = [&]() -> int {
+    if (!copy_itself || !dest_obj.key.ns.empty() || !perc ||
+        perc_snap.start_ts == 0) {
+      return 0;
+    }
+    std::string copy_etag;
+    if (auto eiter = attrs.find(RGW_ATTR_ETAG); eiter != attrs.end()) {
+      copy_etag = rgw_bl_str(eiter->second);
+    }
+    // Avoid bumping Percolator state when a destination precondition is already unsatisfied.
+    if (dest_if_nomatch != nullptr && strcmp(dest_if_nomatch, "*") == 0) {
+      return 0;
+    }
+    if (dest_if_match != nullptr && strcmp(dest_if_match, "*") != 0 &&
+        !copy_etag.empty() && rgw_string_unquote(dest_if_match) != copy_etag) {
+      return 0;
+    }
+    rgw::percolator::ObjCoordState rec;
+    rec.exists = true;
+    rec.delete_marker = false;
+    rec.cloud_tiered = (category == RGWObjCategory::CloudTiered);
+    rec.etag = copy_etag;
+    rec.storage_class = dest_placement.storage_class;
+    rec.size = astate->accounted_size;
+    const std::string subkey = rgw::percolator::normalize_instance(dest_obj.key.instance);
+    rec.instance = subkey;
+    rec.current_instance = subkey;
+    rec.olh_epoch = olh_epoch;
+    if (perc_snap.olh_found && perc_snap.olh_state.olh_epoch > rec.olh_epoch) {
+      rec.olh_epoch = perc_snap.olh_state.olh_epoch;
+    }
+    const bool perc_touch_olh =
+        dest_bucket_info.versioned() &&
+        (olh_epoch > 0 || dest_obj.key.instance.empty() || dest_obj.key.instance == "null");
+    const uint8_t coord_target =
+        perc_touch_olh ? rgw::percolator::TARGET_BOTH : rgw::percolator::TARGET_OBJ;
+    int pr = perc->commit_obj_transition(
+        dest_bucket_info.bucket.bucket_id, dest_obj.key.name, dest_obj.key.instance,
+        rec, perc_snap.start_ts, coord_target);
+    if (pr < 0) {
+      ldpp_dout(dpp, 5) << "Percolator WW-conflict aborted stale copy_obj (copy_itself) for "
+                        << dest_obj.key << " ret=" << pr << dendl;
+    }
+    return pr;
+  };
+
   if (copy_data) { /* refcounting tail wouldn't work here, just copy the data */
     attrs.erase(RGW_ATTR_TAIL_TAG);
     attrs.erase(RGW_ATTR_SHARE_MANIFEST);
@@ -5491,6 +5982,10 @@ int RGWRados::copy_obj(RGWObjectCtx& src_obj_ctx,
     attrs.erase(RGW_ATTR_CRYPT_PARTS);
     attrs.erase(RGW_ATTR_CRYPT_PART_NUMS);
     attrs.erase(RGW_ATTR_CRYPT_PREFETCH_ALIGN);
+    int pr = commit_copy_self_perc();
+    if (pr < 0) {
+      return pr;
+    }
     return copy_obj_data(dest_obj_ctx, owner, dest_bucket_info, dest_placement, read_op, obj_size - 1, dest_obj,
                          mtime, real_time(), attrs, olh_epoch, delete_at, petag,
                          dest_if_match, dest_if_nomatch, dp_factory, dpp, y,
@@ -5506,9 +6001,10 @@ int RGWRados::copy_obj(RGWObjectCtx& src_obj_ctx,
 
   bufferlist first_chunk;
 
-  const bool copy_itself = (dest_obj == src_obj);
   RGWObjManifest *pmanifest; 
-  ldpp_dout(dpp, 20) << "dest_obj=" << dest_obj << " src_obj=" << src_obj << " copy_itself=" << (int)copy_itself << dendl;
+  ldpp_dout(dpp, 20) << "dest_obj=" << dest_obj << " src_obj=" << src_obj
+                     << " resolved_src=" << resolved_src
+                     << " copy_itself=" << (int)copy_itself << dendl;
 
   RGWRados::Object dest_op_target(this, dest_bucket_info, dest_obj_ctx, dest_obj);
   RGWRados::Object::Write write_op(&dest_op_target);
@@ -5609,6 +6105,13 @@ int RGWRados::copy_obj(RGWObjectCtx& src_obj_ctx,
     write_op.meta.id_tag_guard = &astate->obj_tag;
   }
 
+  if (copy_itself) {
+    int pr = commit_copy_self_perc();
+    if (pr < 0) {
+      return pr;
+    }
+  }
+
   ret = write_op.write_meta(obj_size, astate->accounted_size, attrs, rctx, trace);
   if (ret < 0) {
     goto done_ret;
@@ -5622,6 +6125,9 @@ int RGWRados::copy_obj(RGWObjectCtx& src_obj_ctx,
     if (copy_self_attempt < 2) {
       ldpp_dout(dpp, 5) << "copy of " << src_obj << " onto itself lost its guard, retrying" << dendl;
       src_obj_ctx.invalidate(src_obj);
+      if (resolved_src != src_obj) {
+        src_obj_ctx.invalidate(resolved_src);
+      }
       dest_obj_ctx.invalidate(dest_obj);
       attrs = request_attrs;
       return copy_obj(src_obj_ctx, dest_obj_ctx, owner, remote_user, info, source_zone,
@@ -5799,10 +6305,36 @@ int RGWRados::copy_obj_data(RGWObjectCtx& obj_ctx,
   }
 
   const req_context rctx{dpp, y, nullptr};
-  return aoproc.complete(accounted_size, etag, mtime, set_mtime, attrs,
-			    rgw::cksum::no_cksum, delete_at,
-                            dest_if_match, dest_if_nomatch, nullptr, nullptr, pcanceled, rctx,
-                            log_op ? rgw::sal::FLAG_LOG_OP : 0);
+  bool canceled = false;
+  ret = aoproc.complete(accounted_size, etag, mtime, set_mtime, attrs,
+                        rgw::cksum::no_cksum, delete_at,
+                        dest_if_match, dest_if_nomatch, nullptr, nullptr, &canceled, rctx,
+                        log_op ? rgw::sal::FLAG_LOG_OP : 0);
+  if (pcanceled) {
+    *pcanceled = canceled;
+  }
+  // Never gate head-commit / tail retention solely on (ret == 0 || ret == -ETIMEDOUT)
+  // (#74070): if head meta wrote (aoproc.is_head_committed()) or may have written
+  // (-ETIMEDOUT), ensure objtx head commit and preserve copied tails/parts.
+  if (aoproc.is_head_committed() || (ret == 0 && !canceled) || ret == -ETIMEDOUT) {
+    aoproc.mark_head_committed();
+    std::shared_ptr<rgw::percolator::ObjectLcOlhCoordinator> perc;
+    if (get_percolator_obj(dpp, perc) == 0 && perc) {
+      const std::string objtx_key = rgw::percolator::make_objtx_key(dest_obj.key);
+      int pr = perc->objtx_commit_head(
+          dest_bucket_info.bucket.bucket_id, objtx_key,
+          tag, aoproc.get_perc_tail_gen(), aoproc.is_head_accounted());
+      if (pr < 0) {
+        ldpp_dout(dpp, 5) << __func__ << ": WARNING: Percolator objtx_commit_head failed for "
+                          << dest_obj << " ret=" << pr << dendl;
+      }
+      if (ret == 0 && !canceled) {
+        (void)perc->objtx_mark_bi_linked(
+            dest_bucket_info.bucket.bucket_id, objtx_key, tag);
+      }
+    }
+  }
+  return ret;
 }
 
 int fixup_manifest_to_parts_len(const DoutPrefixProvider *dpp, rgw::sal::Attrs &src_attrs) {
@@ -5917,6 +6449,23 @@ int RGWRados::transition_obj(RGWObjectCtx& obj_ctx,
   read_op.params.attrs = &attrs;
   read_op.params.lastmod = &read_mtime;
   read_op.params.obj_size = &obj_size;
+
+  std::shared_ptr<rgw::percolator::ObjectLcOlhCoordinator> perc;
+  rgw::percolator::ObjSnapshot perc_snap;
+  if (obj.key.ns.empty()) {
+    int pr = get_percolator_obj(dpp, perc);
+    if (pr < 0) {
+      return pr;
+    }
+    if (perc) {
+      pr = perc->read_obj_snapshot(
+          bucket_info.bucket.bucket_id, obj.key.name, obj.key.instance,
+          perc_snap, /*read_olh=*/false);
+      if (pr < 0) {
+        return pr;
+      }
+    }
+  }
 
   int ret = read_op.prepare(y, dpp);
   if (ret < 0) {
@@ -6051,6 +6600,25 @@ int RGWRados::transition_obj(RGWObjectCtx& obj_ctx,
         << dendl;
   }
 
+  if (obj.key.ns.empty() && perc && perc_snap.start_ts > 0) {
+    rgw::percolator::ObjCoordState rec;
+    rec.exists = true;
+    rec.storage_class = placement_rule.storage_class;
+    rec.size = obj_size;
+    const std::string subkey = rgw::percolator::normalize_instance(obj.key.instance);
+    rec.instance = subkey;
+    rec.current_instance = subkey;
+    rec.olh_epoch = olh_epoch;
+    int pr = perc->commit_obj_transition(
+        bucket_info.bucket.bucket_id, obj.key.name, obj.key.instance,
+        rec, perc_snap.start_ts, rgw::percolator::TARGET_OBJ);
+    if (pr < 0) {
+      ldpp_dout(dpp, 5) << "Percolator WW-conflict aborted stale transition_obj for "
+                        << obj.key << " ret=" << pr << dendl;
+      return pr;
+    }
+  }
+
   bool canceled = false;
   ret = copy_obj_data(obj_ctx,
                       owner,
@@ -6160,6 +6728,23 @@ int RGWRados::restore_obj_from_cloud(RGWLCCloudTierCtx& tier_ctx,
   RGWRados::Object::Read read_op(&op_target);
   read_op.params.lastmod = &mtime;
   read_op.params.attrs = &attrs;
+
+  std::shared_ptr<rgw::percolator::ObjectLcOlhCoordinator> perc;
+  rgw::percolator::ObjSnapshot perc_snap;
+  if (dest_obj.key.ns.empty()) {
+    int pr = get_percolator_obj(dpp, perc);
+    if (pr < 0) {
+      return pr;
+    }
+    if (perc) {
+      pr = perc->read_obj_snapshot(
+          dest_bucket_info.bucket.bucket_id, dest_obj.key.name, dest_obj.key.instance,
+          perc_snap, /*read_olh=*/dest_obj.key.have_null_instance());
+      if (pr < 0) {
+        return pr;
+      }
+    }
+  }
 
   ret = read_op.prepare(y, dpp);
   if (ret < 0) {
@@ -6319,6 +6904,26 @@ int RGWRados::restore_obj_from_cloud(RGWLCCloudTierCtx& tier_ctx,
     ldpp_dout(dpp, 30) << "Restore attrs set: " << iter.first << dendl;
   }
   // XXX: handle COMPLETE_RETRY like in fetch_remote_obj
+  if (dest_obj.key.ns.empty() && perc && perc_snap.start_ts > 0) {
+    rgw::percolator::ObjCoordState rec;
+    rec.exists = true;
+    rec.cloud_tiered = false;
+    rec.etag = etag;
+    rec.storage_class = dest_placement.get_storage_class();
+    rec.size = accounted_size;
+    const std::string subkey = rgw::percolator::normalize_instance(dest_obj.key.instance);
+    rec.instance = subkey;
+    rec.current_instance = subkey;
+    rec.olh_epoch = olh_epoch;
+    int pr = perc->commit_obj_transition(
+        dest_bucket_info.bucket.bucket_id, dest_obj.key.name, dest_obj.key.instance,
+        rec, perc_snap.start_ts, rgw::percolator::TARGET_OBJ);
+    if (pr < 0) {
+      ldpp_dout(dpp, 5) << "Percolator WW-conflict aborted stale restore_obj_from_cloud for "
+                        << dest_obj.key << " ret=" << pr << dendl;
+      return pr;
+    }
+  }
   bool canceled = false;
   rgw_zone_set zone_set{};
   ret = processor.complete(accounted_size, etag, &mtime, set_mtime,
@@ -7117,6 +7722,14 @@ int RGWRados::Object::Delete::delete_obj(optional_yield y,
     obj.key.instance.clear();
   }
 
+  std::shared_ptr<rgw::percolator::ObjectLcOlhCoordinator> perc;
+  if (obj.key.ns.empty()) {
+    int pr = store->get_percolator_obj(dpp, perc);
+    if (pr < 0) {
+      return pr;
+    }
+  }
+
   bool explicit_marker_version = (!params.marker_version_id.empty());
 
   if (params.versioning_status & BUCKET_VERSIONED || explicit_marker_version) {
@@ -7151,6 +7764,16 @@ int RGWRados::Object::Delete::delete_obj(optional_yield y,
         meta.mtime = params.mtime;
       }
 
+      rgw::percolator::ObjSnapshot perc_dm_snap;
+      if (obj.key.ns.empty() && perc && params.if_match) {
+        int sr = perc->read_obj_snapshot(
+            target->get_bucket_info().bucket.bucket_id, obj.key.name, result.version_id,
+            perc_dm_snap, /*read_olh=*/true);
+        if (sr < 0) {
+          return sr;
+        }
+      }
+
       int r = target->get_state(dpp, &target->state, &target->manifest, false, y);
       if (r < 0)
         return r;
@@ -7171,6 +7794,34 @@ int RGWRados::Object::Delete::delete_obj(optional_yield y,
         return r;
       }
 
+      if (obj.key.ns.empty() && perc) {
+        rgw::percolator::ObjCoordState del_rec;
+        del_rec.exists = false;
+        del_rec.delete_marker = true;
+        const std::string dm_subkey = rgw::percolator::normalize_instance(result.version_id);
+        del_rec.instance = dm_subkey;
+        del_rec.current_instance = dm_subkey;
+        del_rec.olh_epoch = params.olh_epoch;
+        if (params.if_match && perc_dm_snap.start_ts > 0) {
+          int pr = perc->commit_obj_transition(
+              target->get_bucket_info().bucket.bucket_id, obj.key.name, dm_subkey,
+              del_rec, perc_dm_snap.start_ts, rgw::percolator::TARGET_BOTH);
+          if (pr < 0) {
+            ldpp_dout(dpp, 5) << "Percolator WW-conflict rejected stale conditional versioned DELETE for "
+                              << obj.key << " ret=" << pr << dendl;
+            return (pr == -ECANCELED) ? -ERR_PRECONDITION_FAILED : pr;
+          }
+        } else {
+          int pr = perc->commit_obj_mutation(
+              target->get_bucket_info().bucket.bucket_id, obj.key.name, dm_subkey,
+              del_rec, rgw::percolator::TARGET_BOTH);
+          if (pr < 0) {
+            ldpp_dout(dpp, 5) << "WARNING: Percolator commit_obj_mutation failed in versioned delete_obj for "
+                              << obj.key << " ret=" << pr << dendl;
+          }
+        }
+      }
+
       r = store->set_olh(dpp, target->get_ctx(), target->get_bucket_info(), marker, true,
                              &meta, params.olh_epoch, params.unmod_since, params.high_precision_time,
                              y, params.zones_trace, add_log, skip_olh_obj_update);
@@ -7179,6 +7830,16 @@ int RGWRados::Object::Delete::delete_obj(optional_yield y,
       }
     } else {
       rgw_bucket_dir_entry dirent;
+
+      rgw::percolator::ObjSnapshot perc_unlink_snap;
+      if (obj.key.ns.empty() && perc && params.if_match) {
+        int sr = perc->read_obj_snapshot(
+            target->get_bucket_info().bucket.bucket_id, obj.key.name, instance,
+            perc_unlink_snap, /*read_olh=*/true);
+        if (sr < 0) {
+          return sr;
+        }
+      }
 
       int r = store->bi_get_instance(dpp, target->get_bucket_info(), obj, &dirent, y);
       if (r < 0) {
@@ -7217,6 +7878,37 @@ int RGWRados::Object::Delete::delete_obj(optional_yield y,
       }
 
       result.delete_marker = dirent.is_delete_marker();
+      if (obj.key.ns.empty() && perc) {
+        rgw::percolator::ObjCoordState del_rec;
+        del_rec.exists = false;
+        del_rec.delete_marker = dirent.is_delete_marker();
+        const std::string subkey = rgw::percolator::normalize_instance(instance);
+        del_rec.instance = subkey;
+        del_rec.current_instance.clear();
+        del_rec.olh_epoch = params.olh_epoch;
+        const uint8_t coord_target =
+            (dirent.is_current() || subkey == "null")
+                ? rgw::percolator::TARGET_BOTH
+                : rgw::percolator::TARGET_OBJ;
+        if (params.if_match && perc_unlink_snap.start_ts > 0) {
+          int pr = perc->commit_obj_transition(
+              target->get_bucket_info().bucket.bucket_id, obj.key.name, subkey,
+              del_rec, perc_unlink_snap.start_ts, coord_target);
+          if (pr < 0) {
+            ldpp_dout(dpp, 5) << "Percolator WW-conflict rejected stale conditional version unlink for "
+                              << obj.key << " ret=" << pr << dendl;
+            return (pr == -ECANCELED) ? -ERR_PRECONDITION_FAILED : pr;
+          }
+        } else {
+          int pr = perc->commit_obj_mutation(
+              target->get_bucket_info().bucket.bucket_id, obj.key.name, subkey,
+              del_rec, coord_target);
+          if (pr < 0) {
+            ldpp_dout(dpp, 5) << "WARNING: Percolator commit_obj_mutation failed in unlink delete_obj for "
+                              << obj.key << " ret=" << pr << dendl;
+          }
+        }
+      }
       r = store->unlink_obj_instance(
 	dpp, target->get_ctx(), target->get_bucket_info(), obj,
 	params.olh_epoch, y, params.bilog_flags,
@@ -7256,6 +7948,15 @@ int RGWRados::Object::Delete::delete_obj(optional_yield y,
 
   RGWObjState *state;
   RGWObjManifest *manifest = nullptr;
+  rgw::percolator::ObjSnapshot perc_del_snap;
+  if (obj.key.ns.empty() && perc && params.if_match) {
+    int sr = perc->read_obj_snapshot(
+        target->get_bucket_info().bucket.bucket_id, obj.key.name, instance,
+        perc_del_snap, /*read_olh=*/false);
+    if (sr < 0) {
+      return sr;
+    }
+  }
   r = target->get_state(dpp, &state, &manifest, false, y);
   if (r < 0) {
     return r;
@@ -7337,6 +8038,22 @@ int RGWRados::Object::Delete::delete_obj(optional_yield y,
     return r;
   }
 
+  bool perc_del_committed = false;
+  if (params.if_match && obj.key.ns.empty() && perc && perc_del_snap.start_ts > 0) {
+    rgw::percolator::ObjCoordState del_rec;
+    del_rec.exists = false;
+    del_rec.instance = rgw::percolator::normalize_instance(instance);
+    int pr = perc->commit_obj_transition(
+        target->get_bucket_info().bucket.bucket_id, obj.key.name, instance,
+        del_rec, perc_del_snap.start_ts, rgw::percolator::TARGET_OBJ);
+    if (pr < 0) {
+      ldpp_dout(dpp, 5) << "Percolator WW-conflict rejected stale conditional DELETE If-Match for "
+                        << obj.key << " ret=" << pr << dendl;
+      return (pr == -ECANCELED) ? -ERR_PRECONDITION_FAILED : pr;
+    }
+    perc_del_committed = true;
+  }
+
   RGWBucketInfo& bucket_info = target->get_bucket_info();
 
   RGWRados::Bucket bop(store, bucket_info);
@@ -7352,6 +8069,15 @@ int RGWRados::Object::Delete::delete_obj(optional_yield y,
   r = index_op.prepare(dpp, CLS_RGW_OP_DEL, &state->write_tag, y);
   if (r < 0) {
     return r;
+  }
+
+  if (perc && obj.key.ns.empty() &&
+      state->exists && !state->fake_tag && state->obj_tag.length() > 0 &&
+      (skip_olh_obj_update || params.if_match)) {
+    // Atomically pin the head object's RGW_ATTR_ID_TAG on the OSD so a racing
+    // PUT overwriting the shared null-version/OLH head can never be wiped to
+    // 0 bytes by a stale delete_obj(null) or conditional DELETE.
+    op.cmpxattr(RGW_ATTR_ID_TAG, CEPH_OSD_CMPXATTR_OP_EQ, state->obj_tag);
   }
 
   store->remove_rgw_head_obj(op);
@@ -7385,6 +8111,19 @@ int RGWRados::Object::Delete::delete_obj(optional_yield y,
     if (ret < 0) {
       ldpp_dout(dpp, 0) << "ERROR: complete_atomic_modification returned ret=" << ret << dendl;
     }
+    if (r >= 0 && !perc_del_committed && !skip_olh_obj_update &&
+        obj.key.ns.empty() && perc) {
+      rgw::percolator::ObjCoordState del_rec;
+      del_rec.exists = false;
+      del_rec.instance = rgw::percolator::normalize_instance(instance);
+      int pr = perc->commit_obj_mutation(
+          bucket_info.bucket.bucket_id, obj.key.name, instance,
+          del_rec, rgw::percolator::TARGET_OBJ);
+      if (pr < 0) {
+        ldpp_dout(dpp, 5) << "WARNING: Percolator commit_obj_mutation failed in unversioned delete_obj for "
+                          << obj.key << " ret=" << pr << dendl;
+      }
+    }
     /* other than that, no need to propagate error */
   } else {
     int ret = index_op.cancel(dpp, params.remove_objs, y, log_op);
@@ -7402,7 +8141,9 @@ int RGWRados::Object::Delete::delete_obj(optional_yield y,
   }
 
   /* update quota cache */
-  store->quota_handler->update_stats(params.bucket_owner, obj.bucket, -1, 0, obj_accounted_size);
+  if (params.update_quota_stats) {
+    store->quota_handler->update_stats(params.bucket_owner, obj.bucket, -1, 0, obj_accounted_size);
+  }
 
   return 0;
 }
@@ -8766,10 +9507,49 @@ int RGWRados::Bucket::UpdateIndex::complete(const DoutPrefixProvider *dpp, int64
 					    uint8_t restore_status,
 					    ceph::real_time restore_expiry_date)
 {
+  RGWRados *store = target->get_store();
+  const std::string& bkt_id = target->bucket_info.bucket.bucket_id;
+  const std::string objtx_key = rgw::percolator::make_objtx_key(obj.key);
+
+  // Reaching UpdateIndex::complete() proves the RADOS head object write already
+  // succeeded, BEFORE bucket-index completion runs (#74065, #74070, #72098).
+  rgw::percolator::ActiveObjTxState active_tx;
+  const bool has_active_tx =
+      rgw::percolator::ActiveObjTxRegistry::instance().find_state(
+          optag, dpp, bkt_id, objtx_key, active_tx);
+  if (has_active_tx && active_tx.head_committed) {
+    *active_tx.head_committed = true;
+  }
+
+  std::shared_ptr<rgw::percolator::ObjectLcOlhCoordinator> perc;
+  std::string eff_head_tag;
+  if ((!has_active_tx || !active_tx.is_multipart_part) &&
+      !bkt_id.empty() && !objtx_key.empty()) {
+    eff_head_tag = (has_active_tx && !active_tx.head_tag.empty())
+                       ? active_tx.head_tag
+                       : optag;
+    const std::string eff_tail_gen = has_active_tx ? active_tx.tail_gen : std::string();
+    if ((has_active_tx || (obj.key.ns.empty() && !eff_head_tag.empty())) &&
+        store->get_percolator_obj(dpp, perc) == 0 && perc) {
+      int pr = perc->objtx_commit_head(
+          bkt_id, objtx_key, eff_head_tag,
+          eff_tail_gen, /*quota_accounted=*/false, epoch);
+      if (pr < 0) {
+        ldpp_dout(dpp, 5) << "WARNING: Percolator objtx_commit_head failed before BI complete for "
+                          << obj << " ret=" << pr << dendl;
+      }
+    }
+  }
+
   if (blind) {
+    if (has_active_tx && active_tx.bi_linked) {
+      *active_tx.bi_linked = true;
+    }
+    if (perc) {
+      (void)perc->objtx_mark_bi_linked(bkt_id, objtx_key, eff_head_tag);
+    }
     return 0;
   }
-  RGWRados *store = target->get_store();
   BucketShard *bs = nullptr;
 
   int ret = get_bucket_shard(&bs, dpp, y);
@@ -8805,6 +9585,19 @@ int RGWRados::Bucket::UpdateIndex::complete(const DoutPrefixProvider *dpp, int64
     ret = add_datalog_entry(dpp, store->svc.datalog_rados,
 			    target->bucket_info, obj.get_hash_object(),
 			    bs->shard_id, y);
+  }
+
+  if (ret >= 0) {
+    if (has_active_tx && active_tx.bi_linked) {
+      *active_tx.bi_linked = true;
+    }
+    if (perc) {
+      int br = perc->objtx_mark_bi_linked(bkt_id, objtx_key, eff_head_tag);
+      if (br < 0) {
+        ldpp_dout(dpp, 5) << "WARNING: Percolator objtx_mark_bi_linked failed for "
+                          << obj << " ret=" << br << dendl;
+      }
+    }
   }
 
   return ret;
@@ -8851,6 +9644,19 @@ int RGWRados::Bucket::UpdateIndex::cancel(const DoutPrefixProvider *dpp,
                                           bool log_op)
 {
     if (blind) {
+    return 0;
+  }
+  // If the head object already committed before a post-head BI/datalog failure
+  // (#74065), leave the pending entry in the bucket index for check_disk_state()
+  // / RGWIndexCompletionManager to repair from the committed head.
+  rgw::percolator::ActiveObjTxState active_tx;
+  if (rgw::percolator::ActiveObjTxRegistry::instance().find_state(
+          optag, dpp, target->bucket_info.bucket.bucket_id,
+          rgw::percolator::make_objtx_key(obj.key), active_tx) &&
+      !active_tx.is_multipart_part &&
+      active_tx.head_committed && *active_tx.head_committed) {
+    ldpp_dout(dpp, 5) << "NOTE: preserving pending BI entry for committed head "
+                      << obj << " (tag=" << optag << ")" << dendl;
     return 0;
   }
   RGWRados *store = target->get_store();
@@ -10141,6 +10947,23 @@ int RGWRados::apply_olh_log(const DoutPrefixProvider *dpp,
     return 0;
   }
 
+  std::shared_ptr<rgw::percolator::ObjectLcOlhCoordinator> perc;
+  rgw::percolator::ObjSnapshot perc_snap;
+  if (obj.key.ns.empty()) {
+    int pr = get_percolator_obj(dpp, perc);
+    if (pr < 0) {
+      return pr;
+    }
+    if (perc) {
+      pr = perc->read_obj_snapshot(
+          bucket_info.bucket.bucket_id, obj.key.name, "null",
+          perc_snap, /*read_olh=*/true);
+      if (pr < 0) {
+        return pr;
+      }
+    }
+  }
+
   librados::ObjectWriteOperation op;
 
   uint64_t last_ver = log.rbegin()->first;
@@ -10259,11 +11082,30 @@ int RGWRados::apply_olh_log(const DoutPrefixProvider *dpp,
     op.setxattr(RGW_ATTR_OLH_INFO, bl);
   }
 
-  /* first remove object instances */
+  // Capture pre-update null head idtag (if present) before OLH_VER CAS so any
+  // deferred null-version removal cannot wipe a concurrent PUT's fresh head.
+  bufferlist old_null_idtag;
+  bool has_old_null_head = false;
+  if (auto it_tag = state.attrset.find(RGW_ATTR_ID_TAG);
+      it_tag != state.attrset.end() && it_tag->second.length() > 0) {
+    old_null_idtag = it_tag->second;
+    has_old_null_head = true;
+  }
+
+  /* first remove non-null object instances; under Percolator defer null-version
+   * removal until AFTER the OLH_VER CAS succeeds so a losing apply_olh_log()
+   * can never truncate a concurrently linked null head to 0 bytes. */
+  const bool batch_links_live_null =
+      need_to_link && !delete_marker && key.instance.empty();
+  std::vector<cls_rgw_obj_key> deferred_null_removals;
   for (set<cls_rgw_obj_key>::iterator liter = remove_instances.begin();
        liter != remove_instances.end(); ++liter) {
-    const cls_rgw_obj_key& key = *liter;
-    rgw_obj obj_instance(bucket, key);
+    const cls_rgw_obj_key& rkey = *liter;
+    if (rkey.instance.empty() && obj.key.ns.empty() && perc) {
+      deferred_null_removals.push_back(rkey);
+      continue;
+    }
+    rgw_obj obj_instance(bucket, rkey);
     int ret = delete_obj(dpp, obj_ctx, bucket_info, obj_instance, 0, y,
 			 null_verid, RGW_BILOG_FLAG_VERSIONED_OP,
 			 ceph::real_time(), zones_trace, log_op, force, true /* skip_olh_obj_update */);
@@ -10282,6 +11124,66 @@ int RGWRados::apply_olh_log(const DoutPrefixProvider *dpp,
     return r;
   }
 
+  // Execute deferred null-version removals ONLY now that OLH_VER CAS succeeded,
+  // guarded by both fresh Percolator snapshot + idtag equality on the OSD.
+  for (const auto& rkey : deferred_null_removals) {
+    if (batch_links_live_null || !has_old_null_head) {
+      ldpp_dout(dpp, 5) << "Percolator skipped stale apply_olh_log delete_obj(null) for "
+                        << rkey.name << " (batch_links_live_null=" << batch_links_live_null
+                        << " has_old_null_head=" << has_old_null_head << ")" << dendl;
+      continue;
+    }
+    rgw::percolator::ObjSnapshot post_snap;
+    if (perc && perc->read_obj_snapshot(
+            bucket_info.bucket.bucket_id, rkey.name, "null",
+            post_snap, /*read_olh=*/true) == 0) {
+      if (post_snap.found && post_snap.state.exists && !post_snap.state.delete_marker) {
+        ldpp_dout(dpp, 5) << "Percolator skipped deferred apply_olh_log delete_obj(null) "
+                             "because live null version exists for " << rkey.name << dendl;
+        continue;
+      }
+      if (post_snap.start_ts > 0) {
+        rgw::percolator::ObjCoordState del_rec;
+        del_rec.exists = false;
+        del_rec.delete_marker = delete_marker;
+        del_rec.instance = "null";
+        del_rec.current_instance.clear();
+        del_rec.olh_epoch = link_epoch;
+        int pr = perc->commit_obj_transition(
+            bucket_info.bucket.bucket_id, rkey.name, "null",
+            del_rec, post_snap.start_ts, rgw::percolator::TARGET_BOTH);
+        if (pr < 0) {
+          ldpp_dout(dpp, 5) << "Percolator WW-conflict skipped deferred apply_olh_log "
+                               "delete_obj(null) for " << rkey.name << " ret=" << pr << dendl;
+          continue;
+        }
+      }
+    }
+    // Use an isolated RGWObjectCtx so we never invalidate caller's `state` reference!
+    RGWObjectCtx null_del_ctx(this->driver);
+    rgw_obj obj_instance(bucket, rkey);
+    RGWObjState* cur_null_state = nullptr;
+    RGWObjManifest* cur_null_manifest = nullptr;
+    int sr = get_obj_state(dpp, &null_del_ctx, bucket_info, obj_instance,
+                           &cur_null_state, &cur_null_manifest, false, y);
+    if (sr < 0 || !cur_null_state || !cur_null_state->exists ||
+        cur_null_state->obj_tag.length() == 0 ||
+        !(cur_null_state->obj_tag == old_null_idtag)) {
+      ldpp_dout(dpp, 5) << "Percolator skipped deferred apply_olh_log delete_obj(null) "
+                           "because null head idtag changed/absent for " << rkey.name << dendl;
+      continue;
+    }
+    int ret = delete_obj(dpp, null_del_ctx, bucket_info, obj_instance, 0, y,
+                         null_verid, RGW_BILOG_FLAG_VERSIONED_OP,
+                         ceph::real_time(), zones_trace, log_op, force,
+                         true /* skip_olh_obj_update */);
+    if (ret < 0 && ret != -ENOENT && ret != -ECANCELED) {
+      ldpp_dout(dpp, 0) << "ERROR: deferred delete_obj(null) returned " << ret
+                        << " obj_instance=" << obj_instance << dendl;
+      return ret;
+    }
+  }
+
   // apply the same changes to the cached olh state
   state.attrset[RGW_ATTR_OLH_VER] = ver_bl;
   if (need_to_link) {
@@ -10290,6 +11192,56 @@ int RGWRados::apply_olh_log(const DoutPrefixProvider *dpp,
   for (const auto& [epoch, entries] : log) {
     for (const auto& entry : entries) {
       state.attrset.erase(RGW_ATTR_OLH_PENDING_PREFIX + entry.op_tag);
+    }
+  }
+
+  // Reconcile perc.s3.olh monotonically using explicit_start_ts when OLH state
+  // lacked a recorded epoch or promoted a previous version after an unlink,
+  // without ever regressing a newer foreground commit (#74317).
+  if (obj.key.ns.empty() && perc && perc_snap.start_ts > 0) {
+    if (need_to_link && link_epoch > 0 &&
+        (!perc_snap.olh_found || perc_snap.olh_state.olh_epoch == 0 ||
+         perc_snap.olh_state.current_instance.empty())) {
+      const std::string linked_subkey = rgw::percolator::normalize_instance(key.instance);
+      rgw::percolator::ObjCoordState olh_rec;
+      olh_rec.exists = !delete_marker;
+      olh_rec.delete_marker = delete_marker;
+      olh_rec.instance = linked_subkey;
+      olh_rec.current_instance = linked_subkey;
+      olh_rec.olh_epoch = std::max(link_epoch, perc_snap.olh_state.olh_epoch);
+      if (!delete_marker) {
+        rgw::percolator::ObjSnapshot inst_snap;
+        if (perc->read_obj_snapshot(
+                bucket_info.bucket.bucket_id, obj.key.name, linked_subkey,
+                inst_snap, /*read_olh=*/false) == 0 && inst_snap.found) {
+          olh_rec.etag = inst_snap.state.etag;
+          olh_rec.storage_class = inst_snap.state.storage_class;
+          olh_rec.size = inst_snap.state.size;
+          olh_rec.cloud_tiered = inst_snap.state.cloud_tiered;
+        }
+      }
+      int pr = perc->commit_obj_transition(
+          bucket_info.bucket.bucket_id, obj.key.name, key.instance,
+          olh_rec, perc_snap.start_ts, rgw::percolator::TARGET_OLH);
+      if (pr < 0) {
+        ldpp_dout(dpp, 10) << "Percolator WW-conflict skipped stale apply_olh_log OLH reconciliation for "
+                           << obj.key << " ret=" << pr << dendl;
+      }
+    } else if (need_to_remove && last_ver > 0 &&
+               (!perc_snap.olh_found || perc_snap.olh_state.olh_epoch < last_ver)) {
+      rgw::percolator::ObjCoordState clear_rec;
+      clear_rec.exists = false;
+      clear_rec.delete_marker = false;
+      clear_rec.instance = "null";
+      clear_rec.current_instance.clear();
+      clear_rec.olh_epoch = last_ver;
+      int pr = perc->commit_obj_transition(
+          bucket_info.bucket.bucket_id, obj.key.name, "null",
+          clear_rec, perc_snap.start_ts, rgw::percolator::TARGET_OLH);
+      if (pr < 0) {
+        ldpp_dout(dpp, 10) << "Percolator WW-conflict skipped stale apply_olh_log OLH clear for "
+                           << obj.key << " ret=" << pr << dendl;
+      }
     }
   }
 
@@ -10362,6 +11314,11 @@ int RGWRados::clear_olh(const DoutPrefixProvider *dpp,
   rm_op.cmpxattr(RGW_ATTR_OLH_ID_TAG, CEPH_OSD_CMPXATTR_OP_EQ, tag_bl);
   rm_op.cmpxattr(RGW_ATTR_OLH_VER, CEPH_OSD_CMPXATTR_OP_EQ, ver);
   cls_obj_check_prefix_exist(rm_op, RGW_ATTR_OLH_PENDING_PREFIX, true); /* fail if found one of these, pending modification */
+  if (percolator_object_lc_olh_enabled() && obj.key.ns.empty()) {
+    /* Never physically remove an OLH object that currently holds a live null head
+     * written by a concurrent PUT before set_olh(). */
+    cls_obj_check_prefix_exist(rm_op, RGW_ATTR_ID_TAG, true);
+  }
   rm_op.remove();
 
   r = rgw_rados_operate(dpp, ref.ioctx, ref.obj.oid, std::move(rm_op), y);
@@ -12468,12 +13425,38 @@ int RGWRados::check_disk_state(const DoutPrefixProvider *dpp,
     ldpp_dout(dpp, 0) << "WARNING: generated locator (" << loc << ") is different from listed locator (" << list_state.locator << ")" << dendl;
   }
 
+  std::string perc_committed_tag;
+  std::shared_ptr<rgw::percolator::ObjectLcOlhCoordinator> perc;
+  const std::string objtx_key = rgw::percolator::make_objtx_key(obj.key);
+  if (!list_state.pending_map.empty() && !bucket_info.bucket.bucket_id.empty()) {
+    if (get_percolator_obj(dpp, perc) == 0 && perc) {
+      for (const auto& [ptag, pinfo] : list_state.pending_map) {
+        if (pinfo.op == CLS_RGW_OP_ADD &&
+            perc->objtx_is_head_committed(
+                bucket_info.bucket.bucket_id, objtx_key, ptag)) {
+          perc_committed_tag = ptag;
+          break;
+        }
+      }
+    }
+  }
+
   RGWObjState *astate = NULL;
   RGWObjManifest *manifest = nullptr;
   RGWObjectCtx octx(this->driver);
   int r = get_obj_state(dpp, &octx, bucket_info, obj, &astate, &manifest, false, y);
   if (r < 0)
     return r;
+
+  // If Percolator objtx proves a pending ADD head committed (#72102), re-check
+  // fresh disk state once before concluding !exists so a stale/racing read
+  // cannot suggest CEPH_RGW_REMOVE for a live committed object.
+  if (!perc_committed_tag.empty() && !list_state.is_delete_marker() && !astate->exists) {
+    octx.invalidate(obj);
+    r = get_obj_state(dpp, &octx, bucket_info, obj, &astate, &manifest, false, y);
+    if (r < 0)
+      return r;
+  }
 
   list_state.pending_map.clear(); // we don't need this and it inflates size
   if (!list_state.is_delete_marker() && !astate->exists) {
@@ -12601,6 +13584,10 @@ int RGWRados::check_disk_state(const DoutPrefixProvider *dpp,
   ldout_bitx(bitx, dpp, 10) << "INFO: " << __func__ <<
     ": encoding update of " << list_state.key << " on suggested_updates" << dendl_bitx;
   cls_rgw_encode_suggestion(CEPH_RGW_UPDATE | suggest_flag, list_state, suggested_updates);
+  if (!perc_committed_tag.empty() && perc) {
+    std::ignore = perc->objtx_mark_bi_linked(
+        bucket_info.bucket.bucket_id, objtx_key, perc_committed_tag);
+  }
   // FIFO: write the ADD bilog entry from the client side (CLS won't do it).
   with_bilog<void>(dpp, [&](auto& bilog_handler) {
     bilog_handler.add_maybe_flush(CLS_RGW_OP_ADD, list_state, rgw_zone_set{});
@@ -12814,6 +13801,88 @@ uint64_t RGWRados::next_bucket_id()
 librados::Rados* RGWRados::get_rados_handle()
 {
   return &rados;
+}
+
+bool RGWRados::percolator_object_lc_olh_enabled() const
+{
+  return cct && cct->_conf.get_val<bool>("rgw_percolator_object_lc_olh");
+}
+
+int RGWRados::get_percolator_obj(
+    const DoutPrefixProvider* dpp,
+    std::shared_ptr<rgw::percolator::ObjectLcOlhCoordinator>& out_coord)
+{
+  out_coord.reset();
+  if (!cct || !cct->_conf.get_val<bool>("rgw_percolator_object_lc_olh")) {
+    return 0;
+  }
+
+  std::string pool_name = cct->_conf.get_val<std::string>("rgw_percolator_pool");
+  rgw_pool target_pool;
+  if (!pool_name.empty()) {
+    target_pool = rgw_pool(pool_name);
+  } else if (svc.zone) {
+    target_pool = svc.zone->get_zone_params().control_pool;
+    pool_name = target_pool.name;
+    if (pool_name.empty()) {
+      target_pool = svc.zone->get_zone_params().domain_root;
+      pool_name = target_pool.name;
+    }
+  }
+  if (pool_name.empty()) {
+    ldpp_dout(dpp, 0) << "ERROR: rgw_percolator_object_lc_olh enabled but no "
+                         "rgw_percolator_pool or zone control_pool configured" << dendl;
+    return -ERR_SERVICE_UNAVAILABLE;
+  }
+
+  rados::percolator::ClientConfig cfg;
+  cfg.tso_domain = cct->_conf.get_val<std::string>("rgw_percolator_tso_domain");
+  if (cfg.tso_domain.empty()) {
+    cfg.tso_domain = "default";
+  }
+  const std::string transport =
+      cct->_conf.get_val<std::string>("rgw_percolator_tso_transport");
+  cfg.tso_transport = (transport == "tcp")
+      ? rados::tso::Transport::TCP
+      : rados::tso::Transport::UDP;
+  cfg.default_ttl_ms =
+      cct->_conf.get_val<uint64_t>("rgw_percolator_lock_ttl_ms");
+  cfg.tso_failover_timeout_ms =
+      cct->_conf.get_val<uint64_t>("rgw_percolator_tso_failover_timeout_ms");
+
+  {
+    std::lock_guard lk(percolator_obj_mutex);
+    if (percolator_obj &&
+        percolator_obj->pool() == pool_name &&
+        percolator_obj->config().tso_domain == cfg.tso_domain &&
+        percolator_obj->config().tso_transport == cfg.tso_transport &&
+        percolator_obj->config().default_ttl_ms == cfg.default_ttl_ms &&
+        percolator_obj->config().tso_failover_timeout_ms == cfg.tso_failover_timeout_ms) {
+      out_coord = percolator_obj;
+      return 0;
+    }
+  }
+
+  librados::IoCtx ioctx;
+  int r = open_pool_ctx(dpp, target_pool, ioctx, true, false);
+  if (r < 0) {
+    ldpp_dout(dpp, 0) << "ERROR: failed to open Percolator Object/LC/OLH pool "
+                      << pool_name << " ret=" << r << dendl;
+    return -ERR_SERVICE_UNAVAILABLE;
+  }
+
+  std::lock_guard lk(percolator_obj_mutex);
+  if (!percolator_obj ||
+      percolator_obj->pool() != pool_name ||
+      percolator_obj->config().tso_domain != cfg.tso_domain ||
+      percolator_obj->config().tso_transport != cfg.tso_transport ||
+      percolator_obj->config().default_ttl_ms != cfg.default_ttl_ms ||
+      percolator_obj->config().tso_failover_timeout_ms != cfg.tso_failover_timeout_ms) {
+    percolator_obj = std::make_shared<rgw::percolator::ObjectLcOlhCoordinator>(
+        &rados, pool_name, cfg);
+  }
+  out_coord = percolator_obj;
+  return 0;
 }
 
 int RGWRados::delete_tail_obj_aio(const DoutPrefixProvider *dpp,

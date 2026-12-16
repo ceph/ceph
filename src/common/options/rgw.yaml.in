@@ -690,6 +690,65 @@ options:
   default: 0
   services:
   - rgw
+- name: rgw_percolator_object_lc_olh
+  type: bool
+  level: advanced
+  desc: Coordinate RGW object data path, copy, OLH, cloud tiering, and lifecycle with librados-percolator ACID transactions
+  long_desc: When enabled, RGW coordinates atomic head+tail ownership and
+    commit-gated tail reaping (perc.s3.objtx.* / perc.s3.tailgen.*),
+    Snapshot Isolation copy-onto-itself and UploadPartCopy source pinning,
+    conditional versioned PUT preconditions, monotonic OLH epochs and
+    deferred null-OLH removal, cloud tiering/restore, object rewrite, and
+    lifecycle/object-expirer transitions through multi-object Percolator
+    transactions over cls_percolator and librados-tso. Requires an active
+    ceph-tso daemon in rgw_percolator_tso_domain.
+  default: false
+  services:
+  - rgw
+- name: rgw_percolator_tso_domain
+  type: str
+  level: advanced
+  desc: Timestamp Oracle (librados-tso) domain for RGW Percolator transactions
+  default: default
+  services:
+  - rgw
+- name: rgw_percolator_pool
+  type: str
+  level: advanced
+  desc: RADOS pool storing RGW Percolator coordination objects
+  long_desc: RADOS pool used to store perc.s3.obj.*, perc.s3.olh.*,
+    perc.s3.objtx.*, and perc.s3.tailgen.* coordination objects. When empty,
+    defaults to the zone's control_pool.
+  services:
+  - rgw
+- name: rgw_percolator_lock_ttl_ms
+  type: uint
+  level: advanced
+  desc: Lock TTL in milliseconds for RGW Percolator transactions
+  default: 3000
+  min: 100
+  max: 3600000
+  services:
+  - rgw
+- name: rgw_percolator_tso_failover_timeout_ms
+  type: uint
+  level: advanced
+  desc: Maximum wait in milliseconds for librados-tso leader discovery or failover
+  default: 30000
+  min: 1000
+  max: 300000
+  services:
+  - rgw
+- name: rgw_percolator_tso_transport
+  type: str
+  level: advanced
+  desc: Transport protocol used by RGW's librados-tso client (udp or tcp)
+  default: udp
+  enum_values:
+  - udp
+  - tcp
+  services:
+  - rgw
 - name: rgw_script_uri
   type: str
   level: dev

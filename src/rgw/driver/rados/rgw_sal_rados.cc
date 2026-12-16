@@ -17,6 +17,7 @@
 #include <cstdlib>
 #include <string>
 #include <shared_mutex>
+#include <unordered_set>
 
 #include <unistd.h>
 
@@ -49,7 +50,9 @@
 #include "rgw_mdlog.h"
 #include "rgw_multi.h"
 #include "rgw_obj_types.h"
+#include "rgw_object_expirer_core.h"
 #include "rgw_oidc_provider.h"
+#include "rgw_percolator_objtx.h"
 #include "rgw_rados.h"
 #include "rgw_rest_bucket.h"
 #include "rgw_rest_config.h"
@@ -3275,6 +3278,23 @@ int RadosObject::modify_obj_attrs(const char* attr_name, bufferlist& attr_val, o
   RGWRados::Object op_target(store->getRados(), bucket->get_info(), *rados_ctx, get_obj());
   RGWRados::Object::Read read_op(&op_target);
 
+  std::shared_ptr<rgw::percolator::ObjectLcOlhCoordinator> perc;
+  rgw::percolator::ObjSnapshot perc_snap;
+  if (target.key.ns.empty()) {
+    int pr = store->getRados()->get_percolator_obj(dpp, perc);
+    if (pr < 0) {
+      return pr;
+    }
+    if (perc) {
+      pr = perc->read_obj_snapshot(
+          bucket->get_info().bucket.bucket_id, target.key.name, target.key.instance,
+          perc_snap, /*read_olh=*/bucket->versioned());
+      if (pr < 0) {
+        return pr;
+      }
+    }
+  }
+
   int r = read_attrs(dpp, read_op, y, &target);
   if (r < 0) {
     return r;
@@ -3283,6 +3303,24 @@ int RadosObject::modify_obj_attrs(const char* attr_name, bufferlist& attr_val, o
   /* Temporarily set target */
   state.obj = target;
   set_atomic(true);
+
+  if (target.key.ns.empty() && perc && perc_snap.start_ts > 0) {
+    rgw::percolator::ObjCoordState rec;
+    rec.exists = true;
+    rec.size = get_size();
+    const std::string subkey = rgw::percolator::normalize_instance(target.key.instance);
+    rec.instance = subkey;
+    rec.current_instance = subkey;
+    int pr = perc->commit_obj_transition(
+        bucket->get_info().bucket.bucket_id, target.key.name, target.key.instance,
+        rec, perc_snap.start_ts, rgw::percolator::TARGET_OBJ);
+    if (pr < 0) {
+      ldpp_dout(dpp, 5) << "Percolator WW-conflict aborted stale modify_obj_attrs for "
+                        << target.key << " ret=" << pr << dendl;
+      state.obj = save;
+      return pr;
+    }
+  }
 
   Attrs mattr;
   mattr[attr_name] = attr_val;
@@ -3551,6 +3589,23 @@ int RadosObject::restore_obj_from_cloud(Bucket* bucket,
     return 0;
   }
 
+  std::shared_ptr<rgw::percolator::ObjectLcOlhCoordinator> perc;
+  rgw::percolator::ObjSnapshot perc_snap;
+  if (get_key().ns.empty()) {
+    int pr = store->getRados()->get_percolator_obj(dpp, perc);
+    if (pr < 0) {
+      return pr;
+    }
+    if (perc) {
+      pr = perc->read_obj_snapshot(
+          bucket->get_info().bucket.bucket_id, get_key().name, get_key().instance,
+          perc_snap, /*read_olh=*/false);
+      if (pr < 0) {
+        return pr;
+      }
+    }
+  }
+
   /* Restore object from the cloud endpoint.
    * All restore related status and attrs are set as part of object download to
    * avoid any races */
@@ -3560,6 +3615,31 @@ int RadosObject::restore_obj_from_cloud(Bucket* bucket,
 
   if (ret < 0) { //failed to restore
     ldpp_dout(dpp, 0) << "Restoring object(" << get_key() << ") from the cloud endpoint(" << endpoint << ") failed, ret=" << ret << dendl;
+
+    if (perc && (ret == -ECANCELED || ret == -EAGAIN)) {
+      // Object was concurrently overwritten or deleted during restore:
+      // do not reset HEAD back to CloudTiered stub or resurrect deleted state.
+      return ret;
+    }
+
+    if (get_key().ns.empty() && perc && perc_snap.start_ts > 0) {
+      rgw::percolator::ObjCoordState rec;
+      rec.exists = true;
+      rec.cloud_tiered = true;
+      rec.storage_class = tier->get_storage_class();
+      const std::string subkey = rgw::percolator::normalize_instance(get_key().instance);
+      rec.instance = subkey;
+      rec.current_instance = subkey;
+      rec.olh_epoch = tier_ctx.o.versioned_epoch;
+      int pr = perc->commit_obj_transition(
+          bucket->get_info().bucket.bucket_id, get_key().name, get_key().instance,
+          rec, perc_snap.start_ts, rgw::percolator::TARGET_OBJ);
+      if (pr < 0) {
+        ldpp_dout(dpp, 5) << "Percolator WW-conflict skipped CloudTiered reset after failed restore for "
+                          << get_key() << " ret=" << pr << dendl;
+        return ret;
+      }
+    }
 
     rgw_placement_rule target_placement;
     target_placement.inherit_from(tier_ctx.bucket_info.placement_rule);
@@ -3632,6 +3712,24 @@ int RadosObject::transition_to_cloud(Bucket* bucket,
 
   ldpp_dout(dpp, 0) << "Transitioning object(" << o.key << ") to the cloud endpoint(" << endpoint << ")" << dendl;
 
+  std::shared_ptr<rgw::percolator::ObjectLcOlhCoordinator> perc;
+  rgw::percolator::ObjSnapshot perc_snap;
+  const bool perc_touch_olh = bucket->versioned() && o.is_current();
+  if (get_key().ns.empty()) {
+    int pr = store->getRados()->get_percolator_obj(dpp, perc);
+    if (pr < 0) {
+      return pr;
+    }
+    if (perc) {
+      pr = perc->read_obj_snapshot(
+          bucket->get_info().bucket.bucket_id, o.key.name, o.key.instance,
+          perc_snap, /*read_olh=*/perc_touch_olh);
+      if (pr < 0) {
+        return pr;
+      }
+    }
+  }
+
   /* Transition object to cloud end point */
   int ret = rgw_cloud_tier_transfer_object(tier_ctx, cloud_targets);
 
@@ -3658,11 +3756,39 @@ int RadosObject::transition_to_cloud(Bucket* bucket,
       return -ECANCELED;
     }
 
+    if (get_key().ns.empty() && perc && perc_snap.start_ts > 0) {
+      rgw::percolator::ObjCoordState rec;
+      rec.exists = true;
+      rec.cloud_tiered = true;
+      rec.storage_class = tier->get_storage_class();
+      const std::string subkey = rgw::percolator::normalize_instance(o.key.instance);
+      rec.instance = subkey;
+      rec.current_instance = subkey;
+      rec.olh_epoch = tier_ctx.o.versioned_epoch;
+      const uint8_t coord_target =
+          perc_touch_olh ? rgw::percolator::TARGET_BOTH : rgw::percolator::TARGET_OBJ;
+      int pr = perc->commit_obj_transition(
+          bucket->get_info().bucket.bucket_id, o.key.name, o.key.instance,
+          rec, perc_snap.start_ts, coord_target);
+      if (pr < 0) {
+        ldpp_dout(dpp, 5) << "Percolator WW-conflict aborted stale transition_to_cloud for "
+                          << o.key << " ret=" << pr << dendl;
+        return pr;
+      }
+    }
+
     rgw_placement_rule target_placement;
     target_placement.inherit_from(tier_ctx.bucket_info.placement_rule);
     target_placement.storage_class = tier->get_storage_class();
 
-    ret = write_cloud_tier(dpp, y, tier_ctx.o.versioned_epoch,
+    /* Only re-link OLH at a recorded versioned epoch; an engaged 0 would be
+     * treated by link_olh as the next epoch and promote a non-current version
+     * over the current one (sibling of PR #73916). */
+    std::optional<uint64_t> olh_epoch;
+    if (tier_ctx.o.versioned_epoch) {
+      olh_epoch = tier_ctx.o.versioned_epoch;
+    }
+    ret = write_cloud_tier(dpp, y, olh_epoch,
 			   tier, tier_ctx.is_multipart_upload,
 			   target_placement, tier_ctx.obj);
 
@@ -3689,7 +3815,30 @@ int RadosObject::handle_obj_expiry(const DoutPrefixProvider* dpp, optional_yield
     obj_key.instance = "null";
   }
 
+  std::shared_ptr<rgw::percolator::ObjectLcOlhCoordinator> perc;
+  rgw::percolator::ObjSnapshot perc_snap;
+  if (obj_key.ns.empty()) {
+    int pr = store->getRados()->get_percolator_obj(dpp, perc);
+    if (pr < 0) {
+      return pr;
+    }
+    if (perc) {
+      pr = perc->read_obj_snapshot(
+          bucket->get_info().bucket.bucket_id, obj_key.name, obj_key.instance,
+          perc_snap, /*read_olh=*/bucket->versioned());
+      if (pr < 0) {
+        return pr;
+      }
+    }
+  }
+
   ret = get_obj_attrs(y, dpp);
+  if (ret == -ENOENT) {
+    // Already deleted; this expiration hint is stale.
+    ldpp_dout(dpp, 15) << "handle_obj_expiry Obj:" << get_key()
+        << " no longer exists, ignoring its expiration hint" << dendl;
+    return -ERR_PRECONDITION_FAILED;
+  }
   if (ret < 0) {
     ldpp_dout(dpp, -1) << "handle_obj_expiry Obj:" << get_key() << 
 	    ", getting object attrs failed ret=" << ret << dendl;
@@ -3779,6 +3928,26 @@ int RadosObject::handle_obj_expiry(const DoutPrefixProvider* dpp, optional_yield
 	    attrs[RGW_ATTR_INTERNAL_MTIME] = std::move(bl);
 	  }
           const req_context rctx{dpp, y, nullptr};
+          if (obj_key.ns.empty() && perc && perc_snap.start_ts > 0) {
+            rgw::percolator::ObjCoordState rec;
+            rec.exists = true;
+            rec.cloud_tiered = true;
+            rec.storage_class = tier_config.name;
+            const std::string subkey = rgw::percolator::normalize_instance(obj_key.instance);
+            rec.instance = subkey;
+            rec.current_instance = subkey;
+            if (obj_op.meta.olh_epoch) {
+              rec.olh_epoch = *obj_op.meta.olh_epoch;
+            }
+            int pr = perc->commit_obj_transition(
+                bucket->get_info().bucket.bucket_id, obj_key.name, obj_key.instance,
+                rec, perc_snap.start_ts, rgw::percolator::TARGET_OBJ);
+            if (pr < 0) {
+              ldpp_dout(dpp, 5) << "Percolator WW-conflict aborted stale handle_obj_expiry for "
+                                << obj_key << " ret=" << pr << dendl;
+              return pr;
+            }
+          }
           ret = obj_op.write_meta(0, 0, attrs, rctx, head_obj->get_trace(), false);
 
           // send notification in case the temporary copy of restored obj is expired
@@ -3801,10 +3970,86 @@ int RadosObject::handle_obj_expiry(const DoutPrefixProvider* dpp, optional_yield
       return ret;
     }
   }
-  // object is not restored/temporary; go for regular deletion
-    ldpp_dout(dpp, 10) << "Deleting expired obj:" << get_key() << dendl;
+  // object is not restored/temporary; go for regular deletion, unless an
+  // active object lock retention period or legal hold protects it (#73457)
+  ret = ::verify_object_lock(dpp, attrs, false, false);
+  if (ret == -EACCES) {
+    const auto now = ceph::real_clock::now();
+    ceph::real_time retry_at;
+    if (auto lhit = attrs.find(RGW_ATTR_OBJECT_LEGAL_HOLD); lhit != attrs.end()) {
+      RGWObjectLegalHold obj_legal_hold;
+      try {
+        using ceph::decode;
+        decode(obj_legal_hold, lhit->second);
+        if (obj_legal_hold.is_enabled()) {
+          retry_at = now + std::chrono::hours(24);
+        }
+      } catch (const buffer::error&) {
+        ldpp_dout(dpp, 0) << "ERROR: failed to decode RGWObjectLegalHold in handle_obj_expiry" << dendl;
+        return -EIO;
+      }
+    }
+    if (auto rtit = attrs.find(RGW_ATTR_OBJECT_RETENTION); rtit != attrs.end()) {
+      RGWObjectRetention obj_retention;
+      try {
+        using ceph::decode;
+        decode(obj_retention, rtit->second);
+        retry_at = std::max(retry_at, obj_retention.get_retain_until_date());
+      } catch (const buffer::error&) {
+        ldpp_dout(dpp, 0) << "ERROR: failed to decode RGWObjectRetention in handle_obj_expiry" << dendl;
+        return -EIO;
+      }
+    }
+    if (retry_at <= now) {
+      retry_at = now + std::chrono::hours(24);
+    }
+    // Keep at least a 5s margin so the object expirer sees the requeued hint.
+    retry_at = std::max(retry_at, now + std::chrono::seconds(5));
 
-    ret = obj->delete_object(dpp, null_yield, rgw::sal::FLAG_LOG_OP, nullptr, nullptr);
+    rgw_obj_index_key hint_key;
+    get_obj().key.get_index_key(&hint_key);
+    RGWObjExpStore exp_store(store->ctx(), store);
+    int r = exp_store.objexp_hint_add(
+        dpp, retry_at,
+        bucket->get_tenant(), bucket->get_name(), bucket->get_bucket_id(),
+        hint_key);
+    if (r < 0) {
+      ldpp_dout(dpp, 0) << "ERROR: failed to re-add expiration hint for obj:"
+          << get_key() << ", it will not be expired: r=" << r << dendl;
+      return r;
+    }
+    ldpp_dout(dpp, 5) << "Not deleting expired obj:" << get_key()
+        << ", it is protected by object lock retention or legal hold, "
+        << "retrying at " << retry_at << dendl;
+    return 0;
+  }
+  if (ret < 0) {
+    // Never delete an object whose object lock state cannot be verified.
+    return ret;
+  }
+
+  ldpp_dout(dpp, 10) << "Deleting expired obj:" << get_key() << dendl;
+
+  if (obj_key.ns.empty() && perc && perc_snap.start_ts > 0) {
+    rgw::percolator::ObjCoordState del_rec;
+    del_rec.exists = false;
+    const std::string subkey = rgw::percolator::normalize_instance(obj_key.instance);
+    del_rec.instance = subkey;
+    const uint8_t coord_target =
+        bucket->versioned()
+            ? rgw::percolator::TARGET_BOTH
+            : rgw::percolator::TARGET_OBJ;
+    int pr = perc->commit_obj_transition(
+        bucket->get_info().bucket.bucket_id, obj_key.name, obj_key.instance,
+        del_rec, perc_snap.start_ts, coord_target);
+    if (pr < 0) {
+      ldpp_dout(dpp, 5) << "Percolator WW-conflict aborted stale handle_obj_expiry delete for "
+                        << obj_key << " ret=" << pr << dendl;
+      return pr;
+    }
+  }
+
+  ret = obj->delete_object(dpp, null_yield, rgw::sal::FLAG_LOG_OP, nullptr, nullptr);
 
   return ret;
 }
@@ -3823,6 +4068,23 @@ int RadosObject::write_cloud_tier(const DoutPrefixProvider* dpp,
   // is not enabled or suspended.
   if (obj_key.instance == "null") {
       obj_key.instance.clear();
+  }
+
+  std::shared_ptr<rgw::percolator::ObjectLcOlhCoordinator> perc;
+  rgw::percolator::ObjSnapshot perc_snap;
+  if (obj_key.ns.empty()) {
+    int pr = store->getRados()->get_percolator_obj(dpp, perc);
+    if (pr < 0) {
+      return pr;
+    }
+    if (perc) {
+      pr = perc->read_obj_snapshot(
+          bucket->get_info().bucket.bucket_id, obj_key.name, obj_key.instance,
+          perc_snap, /*read_olh=*/olh_epoch.has_value());
+      if (pr < 0) {
+        return pr;
+      }
+    }
   }
 
   RGWRados::Object op_target(store->getRados(), bucket->get_info(), *rados_ctx, get_obj());
@@ -3883,6 +4145,30 @@ int RadosObject::write_cloud_tier(const DoutPrefixProvider* dpp,
   attrs.erase(RGW_ATTR_CLOUDTIER_STORAGE_CLASS);
 
   const req_context rctx{dpp, y, nullptr};
+  if (obj_key.ns.empty() && perc && perc_snap.start_ts > 0) {
+    rgw::percolator::ObjCoordState rec;
+    rec.exists = true;
+    rec.cloud_tiered = true;
+    rec.storage_class = tier->get_storage_class();
+    const std::string subkey = rgw::percolator::normalize_instance(obj_key.instance);
+    rec.instance = subkey;
+    rec.current_instance = subkey;
+    if (olh_epoch) {
+      rec.olh_epoch = *olh_epoch;
+    }
+    const uint8_t coord_target =
+        olh_epoch.has_value()
+            ? rgw::percolator::TARGET_BOTH
+            : rgw::percolator::TARGET_OBJ;
+    int pr = perc->commit_obj_transition(
+        bucket->get_info().bucket.bucket_id, obj_key.name, obj_key.instance,
+        rec, perc_snap.start_ts, coord_target);
+    if (pr < 0) {
+      ldpp_dout(dpp, 5) << "Percolator WW-conflict aborted stale write_cloud_tier for "
+                        << obj_key << " ret=" << pr << dendl;
+      return pr;
+    }
+  }
   return obj_op.write_meta(0, 0, attrs, rctx, head_obj->get_trace());
 }
 
@@ -4629,6 +4915,9 @@ int RadosMultipartUpload::complete(const DoutPrefixProvider *dpp,
   }
   // AEAD: (S3 part number, GCM salt) per selected part, in manifest-segment order.
   std::vector<std::pair<uint32_t, std::string>> part_keys;
+  // Deferred part-history GC chain: populated during part validation and
+  // retired strictly AFTER write_meta() succeeds and !obj_op.meta.canceled (#72116).
+  cls_rgw_obj_chain history_chain;
 
   do {
     ret = list_parts(dpp, cct, max_parts, marker, &marker, &truncated, y);
@@ -4741,7 +5030,29 @@ int RadosMultipartUpload::complete(const DoutPrefixProvider *dpp,
 
       remove_objs.push_back(remove_key);
 
-      cleanup_part_history(dpp, y, part, remove_objs, it->second);
+      // Defer retiring past part prefixes until after write_meta() commits the
+      // new head (#72116). A completion refused before write_meta() leaves the
+      // upload open with these prefixes still referenced in .meta.
+      for (auto& ppfx : part->get_past_prefixes()) {
+        auto [pit, pinserted] = it->second.emplace(ppfx);
+        if (!pinserted) {
+          continue; // duplicate
+        }
+
+        rgw_obj past_obj;
+        past_obj.init_ns(bucket->get_key(), ppfx + "." + std::to_string(part->info.num), mp_ns);
+        rgw_obj_index_key past_key;
+        past_obj.key.get_index_key(&past_key);
+        remove_objs.push_back(past_key);
+
+        RGWObjManifest past_manifest = part->get_manifest();
+        past_manifest.set_prefix(ppfx);
+        for (auto miter = past_manifest.obj_begin(dpp); miter != past_manifest.obj_end(dpp); ++miter) {
+          rgw_raw_obj raw_part_obj = miter.get_location().get_raw_obj(store->getRados());
+          cls_rgw_obj_key part_key(raw_part_obj.oid);
+          history_chain.push_obj(raw_part_obj.pool.to_str(), part_key, raw_part_obj.loc);
+        }
+      }
 
       ofs += obj_part.size;
       accounted_size += obj_part.accounted_size;
@@ -4832,9 +5143,151 @@ int RadosMultipartUpload::complete(const DoutPrefixProvider *dpp,
   obj_op.meta.if_nomatch = if_nomatch;
 
   const req_context rctx{dpp, y, nullptr};
-  ret = obj_op.write_meta(ofs, accounted_size, attrs, rctx, get_trace());
-  if (ret < 0)
+  const std::string& bkt_id = bucket_info.bucket.bucket_id;
+  const std::string objtx_key =
+      rgw::percolator::make_objtx_key(target_obj->get_obj().key);
+  const std::string mpu_tail_gen =
+      rgw::percolator::normalize_tail_gen("mpu." + mp_obj.get_upload_id());
+
+  std::shared_ptr<rgw::percolator::ObjectLcOlhCoordinator> perc;
+  {
+    int pr = store->getRados()->get_percolator_obj(dpp, perc);
+    if (pr < 0) {
+      return pr;
+    }
+    if (perc) {
+      int rr = perc->objtx_register_write(bkt_id, objtx_key, mpu_tail_gen);
+      if (rr < 0) {
+        ldpp_dout(dpp, 0) << __func__ << ": ERROR: Percolator objtx_register_write failed for "
+                          << mp_obj.get_upload_id() << " ret=" << rr << dendl;
+        return rr;
+      }
+    }
+  }
+
+  bool head_committed = false;
+  bool bi_linked = false;
+  {
+    rgw::percolator::ScopedActiveObjTx active_tx(
+        bkt_id, objtx_key, tag, mpu_tail_gen, dpp,
+        &head_committed, &bi_linked, /*is_multipart_part=*/false);
+    ret = obj_op.write_meta(ofs, accounted_size, attrs, rctx, get_trace());
+  }
+  if (ret < 0) {
     return ret;
+  }
+
+  if (!obj_op.meta.canceled || head_committed) {
+    if (perc) {
+      int cr = perc->objtx_commit_head(
+          bkt_id, objtx_key, tag, mpu_tail_gen,
+          /*quota_accounted=*/(!obj_op.meta.canceled));
+      if (cr < 0) {
+        ldpp_dout(dpp, 5) << __func__ << ": WARNING: Percolator objtx_commit_head failed for "
+                          << mp_obj.get_upload_id() << " ret=" << cr << dendl;
+      }
+      if (!bi_linked && !obj_op.meta.canceled) {
+        int br = perc->objtx_mark_bi_linked(bkt_id, objtx_key, tag);
+        if (br < 0) {
+          ldpp_dout(dpp, 5) << __func__ << ": WARNING: Percolator objtx_mark_bi_linked failed for "
+                            << mp_obj.get_upload_id() << " ret=" << br << dendl;
+        }
+      }
+    }
+
+    // Strictly AFTER the new head is durably committed (and !canceled), retire
+    // deferred part history prefixes to GC (#72116).
+    if (!obj_op.meta.canceled && !history_chain.empty()) {
+      if (store->getRados()->get_gc() == nullptr) {
+        store->getRados()->delete_objs_inline(dpp, history_chain, mp_obj.get_upload_id(), y);
+      } else {
+        auto [gc_r, leftover_chain] = store->getRados()->send_chain_to_gc(
+            history_chain, mp_obj.get_upload_id(), y);
+        if (gc_r < 0 && leftover_chain) {
+          ldpp_dout(dpp, 5) << __func__ << ": gc->send_chain() for part history returned "
+                            << gc_r << dendl;
+          store->getRados()->delete_objs_inline(
+              dpp, *leftover_chain, mp_obj.get_upload_id(), y);
+        }
+      }
+    }
+  } else {
+    // Lost race to a concurrent write of the target key (obj_op.meta.canceled
+    // && !head_committed): GC this upload's unreferenced parts only after
+    // verifying neither Percolator objtx nor the live head references them (#72098).
+    bool can_reap = true;
+    if (perc) {
+      bool ignored_quota = false;
+      int rr = perc->objtx_should_reap_tails(
+          bkt_id, mpu_tail_gen, can_reap, ignored_quota);
+      if (rr < 0) {
+        can_reap = false;
+      }
+    }
+
+    if (can_reap) {
+      cls_rgw_obj_chain lost_chain;
+      store->getRados()->update_gc_chain(dpp, target_obj->get_obj(), manifest, &lost_chain);
+      for (const auto& hobj : history_chain.objs) {
+        lost_chain.objs.push_back(hobj);
+      }
+
+      bool skip_gc = lost_chain.empty();
+      if (!skip_gc) {
+        RGWObjectCtx fresh_ctx(store);
+        RGWObjState* cur_state = nullptr;
+        RGWObjManifest* cur_manifest = nullptr;
+        int r = store->getRados()->get_obj_state(
+            dpp, &fresh_ctx, target_obj->get_bucket()->get_info(),
+            target_obj->get_obj(), &cur_state, &cur_manifest, false, y);
+        if (r < 0) {
+          ldpp_dout(dpp, 5) << __func__ << ": failed to re-read head after canceled complete ("
+                            << cpp_strerror(-r) << "); skipping GC of upload parts" << dendl;
+          skip_gc = true;
+        } else if (cur_state && cur_state->exists && cur_manifest) {
+          cls_rgw_obj_chain cur_chain;
+          store->getRados()->update_gc_chain(dpp, target_obj->get_obj(), *cur_manifest, &cur_chain);
+          if (!cur_chain.empty()) {
+            std::unordered_set<std::string> live_objs;
+            live_objs.reserve(cur_chain.objs.size());
+            auto make_obj_id = [](const cls_rgw_obj& o) {
+              std::string id;
+              id.reserve(o.pool.size() + 1 + o.key.name.size());
+              id.append(o.pool);
+              id.push_back('\0');
+              id.append(o.key.name);
+              return id;
+            };
+            for (const auto& o : cur_chain.objs) {
+              live_objs.emplace(make_obj_id(o));
+            }
+            for (const auto& o : lost_chain.objs) {
+              if (live_objs.count(make_obj_id(o))) {
+                ldpp_dout(dpp, 10) << __func__ << ": live head still references parts of upload "
+                                   << mp_obj.get_upload_id() << "; skipping GC" << dendl;
+                skip_gc = true;
+                break;
+              }
+            }
+          }
+        }
+      }
+
+      if (!skip_gc) {
+        if (store->getRados()->get_gc() == nullptr) {
+          store->getRados()->delete_objs_inline(dpp, lost_chain, mp_obj.get_upload_id(), y);
+        } else {
+          auto [gc_r, leftover_chain] = store->getRados()->send_chain_to_gc(
+              lost_chain, mp_obj.get_upload_id(), y);
+          if (gc_r < 0 && leftover_chain) {
+            ldpp_dout(dpp, 5) << __func__ << ": gc->send_chain() returned " << gc_r << dendl;
+            store->getRados()->delete_objs_inline(
+                dpp, *leftover_chain, mp_obj.get_upload_id(), y);
+          }
+        }
+      }
+    }
+  }
 
   return ret;
 }

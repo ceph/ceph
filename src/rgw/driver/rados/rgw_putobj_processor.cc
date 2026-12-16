@@ -20,6 +20,7 @@
 #include "rgw_compression.h"
 #include "services/svc_sys_obj.h"
 #include "services/svc_zone.h"
+#include "rgw_percolator_objtx.h"
 #include "rgw_sal_rados.h"
 
 #include "cls/version/cls_version_client.h"
@@ -214,6 +215,50 @@ RadosWriter::~RadosWriter()
   // wait on any outstanding aio completions
   process_completed(aio->drain(), &written);
 
+  if (written.empty()) {
+    return;
+  }
+
+  // Never delete live tails/parts if head was already committed (#74065, #72098).
+  if (head_committed) {
+    ldpp_dout(dpp, 5) << "NOTE: head already committed for (" << head_obj
+                      << "); skipping cleanup of " << written.size()
+                      << " written object(s)" << dendl;
+    written.clear();
+    return;
+  }
+
+  bool eff_head_accounted = head_accounted;
+  if (!bucket_info.bucket.bucket_id.empty() && !perc_tail_gen.empty() && store) {
+    std::shared_ptr<rgw::percolator::ObjectLcOlhCoordinator> perc;
+    int pr = store->get_percolator_obj(dpp, perc);
+    if (pr < 0) {
+      ldpp_dout(dpp, 5) << "NOTE: Percolator coordinator unavailable during ~RadosWriter for tail_gen="
+                        << perc_tail_gen << " (pr=" << pr
+                        << "); fail-safe keeping " << written.size()
+                        << " written object(s)" << dendl;
+      written.clear();
+      return;
+    }
+    if (perc) {
+      bool can_reap = false;
+      bool perc_quota_accounted = false;
+      pr = perc->objtx_should_reap_tails(
+          bucket_info.bucket.bucket_id, perc_tail_gen,
+          can_reap, perc_quota_accounted);
+      if (pr < 0 || !can_reap) {
+        ldpp_dout(dpp, 5) << "NOTE: Percolator objtx_should_reap_tails refused reap for tail_gen="
+                          << perc_tail_gen << " (pr=" << pr << ", can_reap=" << can_reap
+                          << "); keeping " << written.size() << " written object(s)" << dendl;
+        written.clear();
+        return;
+      }
+      if (perc_quota_accounted) {
+        eff_head_accounted = true;
+      }
+    }
+  }
+
   bool need_to_remove_head = false;
   std::optional<rgw_raw_obj> raw_head;
   if (!head_obj.empty()) {
@@ -247,9 +292,14 @@ RadosWriter::~RadosWriter()
   }
 
   if (need_to_remove_head) {
-    std::string version_id;
     ldpp_dout(dpp, 5) << "NOTE: we are going to process the head obj (" << *raw_head << ")" << dendl;
-    int r = store->delete_obj(dpp, obj_ctx, bucket_info, head_obj, 0, y, 0);
+    RGWRados::Object del_target(store, bucket_info, obj_ctx, head_obj);
+    RGWRados::Object::Delete del_op(&del_target);
+    del_op.params.bucket_owner = bucket_info.owner;
+    // a head that this writer created is added to the quota stats only when
+    // its meta is written, so subtract it only if that happened (#74596)
+    del_op.params.update_quota_stats = eff_head_accounted;
+    int r = del_op.delete_obj(y, dpp, true, false, false);
     if (r < 0 && r != -ENOENT) {
       ldpp_dout(dpp, 0) << "WARNING: failed to remove obj (" << *raw_head << "), leaked" << dendl;
     }
@@ -284,6 +334,14 @@ int ManifestObjectProcessor::next(uint64_t offset, uint64_t *pstripe_size)
 }
 
 
+
+AtomicObjectProcessor::~AtomicObjectProcessor()
+{
+  if (head_committed || writer.is_head_committed()) {
+    writer.set_head_committed(true);
+    writer.clear_written();
+  }
+}
 
 int AtomicObjectProcessor::process_first_chunk(bufferlist&& data,
                                                DataProcessor **processor)
@@ -354,6 +412,30 @@ int AtomicObjectProcessor::prepare(optional_yield y)
     return r;
   }
 
+  std::string raw_tg = manifest.get_prefix();
+  if (raw_tg.empty()) {
+    raw_tg = gen_rand_alphanumeric(store->ctx(), 32);
+  }
+  perc_tail_gen = rgw::percolator::normalize_tail_gen(raw_tg);
+  writer.set_perc_tail_gen(perc_tail_gen);
+  {
+    std::shared_ptr<rgw::percolator::ObjectLcOlhCoordinator> perc;
+    int pr = store->get_percolator_obj(dpp, perc);
+    if (pr < 0) {
+      return pr;
+    }
+    if (perc) {
+      const std::string objtx_key = rgw::percolator::make_objtx_key(head_obj.key);
+      pr = perc->objtx_register_write(
+          bucket_info.bucket.bucket_id, objtx_key, perc_tail_gen);
+      if (pr < 0) {
+        ldpp_dout(dpp, 0) << "ERROR: Percolator objtx_register_write failed for "
+                          << head_obj << " ret=" << pr << dendl;
+        return pr;
+      }
+    }
+  }
+
   rgw_raw_obj stripe_obj = manifest_gen.get_cur_obj(store);
 
   r = writer.set_stripe_obj(stripe_obj);
@@ -401,10 +483,15 @@ int AtomicObjectProcessor::complete(
   /* some object types shouldn't be versioned, e.g., multipart parts */
   op_target.set_versioning_disabled(!bucket_info.versioning_enabled());
 
+  std::string eff_head_tag = unique_tag;
+  if (eff_head_tag.empty()) {
+    eff_head_tag = gen_rand_alphanumeric(store->ctx(), 32);
+  }
+
   RGWRados::Object::Write obj_op(&op_target);
   obj_op.meta.data = &first_chunk;
   obj_op.meta.manifest = &manifest;
-  obj_op.meta.ptag = &unique_tag; /* use req_id as operation tag */
+  obj_op.meta.ptag = &eff_head_tag; /* use req_id as operation tag */
   obj_op.meta.if_match = if_match;
   obj_op.meta.if_nomatch = if_nomatch;
   obj_op.meta.mtime = mtime;
@@ -424,26 +511,69 @@ int AtomicObjectProcessor::complete(
     return r;
   }
 
-  r = obj_op.write_meta(actual_size, accounted_size, attrs, rctx,
-                        writer.get_trace(), flags & rgw::sal::FLAG_LOG_OP);
+  const std::string objtx_key = rgw::percolator::make_objtx_key(head_obj.key);
+  bool bi_linked = false;
+  {
+    rgw::percolator::ScopedActiveObjTx active_tx(
+        bucket_info.bucket.bucket_id, objtx_key, eff_head_tag, perc_tail_gen,
+        rctx.dpp, &head_committed, &bi_linked, /*is_multipart_part=*/false);
+    r = obj_op.write_meta(actual_size, accounted_size, attrs, rctx,
+                          writer.get_trace(), flags & rgw::sal::FLAG_LOG_OP);
+  }
+  if (head_committed) {
+    writer.set_head_committed(true);
+  }
   if (r < 0) {
-    if (r == -ETIMEDOUT) {
-      // The head object write may eventually succeed, clear the set of objects for deletion. if it
-      // doesn't ever succeed, we'll orphan any tail objects as if we'd crashed before that write
+    if (r == -ETIMEDOUT || head_committed) {
+      // The head object write succeeded (commit recorded before BI completion)
+      // or may eventually succeed (-ETIMEDOUT). Clear written objects so
+      // ~RadosWriter() never deletes live tails (#74065, #74070, #72098).
       writer.clear_written();
     }
     return r;
   }
-  if (!obj_op.meta.canceled) {
-    // on success, clear the set of objects for deletion
+  if (!obj_op.meta.canceled || head_committed) {
+    head_committed = true;
+    writer.set_head_committed(true);
+    if (!obj_op.meta.canceled) {
+      head_accounted = true;
+      writer.set_head_accounted(true);
+    }
+    std::shared_ptr<rgw::percolator::ObjectLcOlhCoordinator> perc;
+    if (store->get_percolator_obj(rctx.dpp, perc) == 0 && perc) {
+      int pr = perc->objtx_commit_head(
+          bucket_info.bucket.bucket_id, objtx_key,
+          eff_head_tag, perc_tail_gen, head_accounted);
+      if (pr < 0) {
+        ldpp_dout(rctx.dpp, 5) << "WARNING: Percolator objtx_commit_head failed for "
+                               << head_obj << " ret=" << pr << dendl;
+      }
+      if (!bi_linked && !obj_op.meta.canceled) {
+        int br = perc->objtx_mark_bi_linked(
+            bucket_info.bucket.bucket_id, objtx_key, eff_head_tag);
+        if (br < 0) {
+          ldpp_dout(rctx.dpp, 5) << "WARNING: Percolator objtx_mark_bi_linked failed for "
+                                 << head_obj << " ret=" << br << dendl;
+        }
+      }
+    }
+    // on success (or committed head), clear the set of objects for deletion
     writer.clear_written();
   }
   if (pcanceled) {
-    *pcanceled = obj_op.meta.canceled;
+    *pcanceled = obj_op.meta.canceled && !head_committed;
   }
   return 0;
 }
 
+
+MultipartObjectProcessor::~MultipartObjectProcessor()
+{
+  if (head_committed || writer.is_head_committed()) {
+    writer.set_head_committed(true);
+    writer.clear_written();
+  }
+}
 
 int MultipartObjectProcessor::process_first_chunk(bufferlist&& data,
                                                   DataProcessor **processor)
@@ -502,6 +632,28 @@ int MultipartObjectProcessor::prepare_head()
 
   // point part uploads at the part head instead of the final multipart head
   writer.set_head_obj(head_obj);
+
+  perc_tail_gen = rgw::percolator::normalize_tail_gen(
+      manifest.get_prefix() + "." + std::to_string(part_num) + "." +
+      gen_rand_alphanumeric(store->ctx(), 12));
+  writer.set_perc_tail_gen(perc_tail_gen);
+  {
+    std::shared_ptr<rgw::percolator::ObjectLcOlhCoordinator> perc;
+    int pr = store->get_percolator_obj(dpp, perc);
+    if (pr < 0) {
+      return pr;
+    }
+    if (perc) {
+      const std::string objtx_key = rgw::percolator::make_objtx_key(head_obj.key);
+      pr = perc->objtx_register_write(
+          bucket_info.bucket.bucket_id, objtx_key, perc_tail_gen);
+      if (pr < 0) {
+        ldpp_dout(dpp, 0) << "ERROR: Percolator objtx_register_write failed for part "
+                          << head_obj << " ret=" << pr << dendl;
+        return pr;
+      }
+    }
+  }
 
   r = writer.set_stripe_obj(stripe_obj);
   if (r < 0) {
@@ -571,10 +723,29 @@ int MultipartObjectProcessor::complete(
     attrs.erase(i);
   }
 
-  r = obj_op.write_meta(actual_size, accounted_size, attrs, rctx,
-                        writer.get_trace(), flags & rgw::sal::FLAG_LOG_OP);
-  if (r < 0)
+  const std::string objtx_key = rgw::percolator::make_objtx_key(head_obj.key);
+  const std::string part_head_tag = gen_rand_alphanumeric(store->ctx(), 32);
+  bool part_head_written = false;
+  bool part_bi_linked = false;
+  {
+    rgw::percolator::ScopedActiveObjTx active_tx(
+        bucket_info.bucket.bucket_id, objtx_key, part_head_tag, perc_tail_gen,
+        rctx.dpp, &part_head_written, &part_bi_linked, /*is_multipart_part=*/true);
+    r = obj_op.write_meta(actual_size, accounted_size, attrs, rctx,
+                          writer.get_trace(), flags & rgw::sal::FLAG_LOG_OP);
+  }
+  if (r < 0) {
+    // unlike a whole object, the part isn't referenced until it's recorded in
+    // the upload below, so its head/tails can be removed and head_accounted
+    // stays false so quota stats are never decremented (#74596, #74065)
     return r;
+  }
+  if (!obj_op.meta.canceled) {
+    // the part is counted in quota stats now, but the meta update below can
+    // still fail and leave its head to ~RadosWriter() cleanup (#74596)
+    head_accounted = true;
+    writer.set_head_accounted(true);
+  }
 
   RGWUploadPartInfo info;
   string p = "part.";
@@ -641,14 +812,41 @@ int MultipartObjectProcessor::complete(
 
   if (r < 0) {
     if (r == -ETIMEDOUT) {
-      // The meta_obj_ref write may eventually succeed, clear the set of objects for deletion. if it
-      // doesn't ever succeed, we'll orphan any tail objects as if we'd crashed before that write
+      // The meta_obj_ref write may eventually succeed, mark committed and clear
+      // the set of objects for deletion. if it doesn't ever succeed, we'll
+      // orphan any tail objects as if we'd crashed before that write
+      head_committed = true;
+      writer.set_head_committed(true);
+      std::shared_ptr<rgw::percolator::ObjectLcOlhCoordinator> perc;
+      if (store->get_percolator_obj(rctx.dpp, perc) == 0 && perc) {
+        (void)perc->objtx_commit_head(
+            bucket_info.bucket.bucket_id, objtx_key,
+            part_head_tag, perc_tail_gen, head_accounted);
+      }
       writer.clear_written();
     }
     return r == -ENOENT ? -ERR_NO_SUCH_UPLOAD : r;
   }
 
   if (!obj_op.meta.canceled) {
+    head_committed = true;
+    writer.set_head_committed(true);
+    std::shared_ptr<rgw::percolator::ObjectLcOlhCoordinator> perc;
+    if (store->get_percolator_obj(rctx.dpp, perc) == 0 && perc) {
+      int pr = perc->objtx_commit_head(
+          bucket_info.bucket.bucket_id, objtx_key,
+          part_head_tag, perc_tail_gen, head_accounted);
+      if (pr < 0) {
+        ldpp_dout(rctx.dpp, 5) << "WARNING: Percolator objtx_commit_head failed for part "
+                               << head_obj << " ret=" << pr << dendl;
+      }
+      int br = perc->objtx_mark_bi_linked(
+          bucket_info.bucket.bucket_id, objtx_key, part_head_tag);
+      if (br < 0) {
+        ldpp_dout(rctx.dpp, 5) << "WARNING: Percolator objtx_mark_bi_linked failed for part "
+                               << head_obj << " ret=" << br << dendl;
+      }
+    }
     // on success, clear the set of objects for deletion
     writer.clear_written();
   }
@@ -736,6 +934,25 @@ int AppendObjectProcessor::prepare(optional_yield y)
   if (r < 0) {
     return r;
   }
+  perc_tail_gen = rgw::percolator::normalize_tail_gen(
+      manifest.get_prefix() + "." + std::to_string(cur_part_num) + "." +
+      gen_rand_alphanumeric(store->ctx(), 12));
+  writer.set_perc_tail_gen(perc_tail_gen);
+  {
+    std::shared_ptr<rgw::percolator::ObjectLcOlhCoordinator> perc;
+    int pr = store->get_percolator_obj(dpp, perc);
+    if (pr < 0) {
+      return pr;
+    }
+    if (perc) {
+      const std::string objtx_key = rgw::percolator::make_objtx_key(head_obj.key);
+      pr = perc->objtx_register_write(
+          bucket_info.bucket.bucket_id, objtx_key, perc_tail_gen);
+      if (pr < 0) {
+        return pr;
+      }
+    }
+  }
   rgw_raw_obj stripe_obj = manifest_gen.get_cur_obj(store);
 
   uint64_t chunk_size = 0;
@@ -790,7 +1007,11 @@ int AppendObjectProcessor::complete(
   } else {
     obj_op.meta.manifest = &manifest;
   }
-  obj_op.meta.ptag = &unique_tag; /* use req_id as operation tag */
+  std::string eff_head_tag = unique_tag;
+  if (eff_head_tag.empty()) {
+    eff_head_tag = gen_rand_alphanumeric(store->ctx(), 32);
+  }
+  obj_op.meta.ptag = &eff_head_tag; /* use req_id as operation tag */
   obj_op.meta.mtime = mtime;
   obj_op.meta.set_mtime = set_mtime;
   obj_op.meta.owner = owner;
@@ -831,24 +1052,49 @@ int AppendObjectProcessor::complete(
     });
     attrs[RGW_ATTR_ETAG] = std::move(etag_bl);
   }
-  r = obj_op.write_meta(actual_size + cur_size,
-			accounted_size + *cur_accounted_size,
-			attrs, rctx, writer.get_trace(),
-			flags & rgw::sal::FLAG_LOG_OP);
+  const std::string objtx_key = rgw::percolator::make_objtx_key(head_obj.key);
+  bool bi_linked = false;
+  {
+    rgw::percolator::ScopedActiveObjTx active_tx(
+        bucket_info.bucket.bucket_id, objtx_key, eff_head_tag, perc_tail_gen,
+        rctx.dpp, &head_committed, &bi_linked, /*is_multipart_part=*/false);
+    r = obj_op.write_meta(actual_size + cur_size,
+                          accounted_size + *cur_accounted_size,
+                          attrs, rctx, writer.get_trace(),
+                          flags & rgw::sal::FLAG_LOG_OP);
+  }
+  if (head_committed) {
+    writer.set_head_committed(true);
+  }
   if (r < 0) {
-      if (r == -ETIMEDOUT) {
-      // The head object write may eventually succeed, clear the set of objects for deletion. if it
-      // doesn't ever succeed, we'll orphan any tail objects as if we'd crashed before that write
+    if (r == -ETIMEDOUT || head_committed) {
+      // The head object write succeeded or may eventually succeed; never delete live tails (#74065).
       writer.clear_written();
     }
     return r;
   }
-  if (!obj_op.meta.canceled) {
-    // on success, clear the set of objects for deletion
+  if (!obj_op.meta.canceled || head_committed) {
+    head_committed = true;
+    writer.set_head_committed(true);
+    if (!obj_op.meta.canceled) {
+      head_accounted = true;
+      writer.set_head_accounted(true);
+    }
+    std::shared_ptr<rgw::percolator::ObjectLcOlhCoordinator> perc;
+    if (store->get_percolator_obj(rctx.dpp, perc) == 0 && perc) {
+      (void)perc->objtx_commit_head(
+          bucket_info.bucket.bucket_id, objtx_key,
+          eff_head_tag, perc_tail_gen, head_accounted);
+      if (!bi_linked && !obj_op.meta.canceled) {
+        (void)perc->objtx_mark_bi_linked(
+            bucket_info.bucket.bucket_id, objtx_key, eff_head_tag);
+      }
+    }
+    // on success (or committed head), clear the set of objects for deletion
     writer.clear_written();
   }
   if (pcanceled) {
-    *pcanceled = obj_op.meta.canceled;
+    *pcanceled = obj_op.meta.canceled && !head_committed;
   }
   *cur_accounted_size += accounted_size;
 

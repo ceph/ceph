@@ -71,6 +71,9 @@
 #include "rgw_bucket_logging.h"
 #include "rgw_restore.h"
 #include "rgw_restore_waiter.h"
+#ifdef WITH_RADOSGW_RADOS
+#include "driver/rados/rgw_percolator_objtx.h"
+#endif
 
 #include "services/svc_zone.h"
 #include "services/svc_quota.h"
@@ -4750,16 +4753,135 @@ int RGWPutObj::get_data(const off_t fst, const off_t lst, bufferlist& bl)
   new_ofs = fst;
   new_end = lst;
 
+  const bool is_first_chunk = !copy_source_pinned_instance.has_value();
+  const std::string target_instance =
+      is_first_chunk ? copy_source_version_id : *copy_source_pinned_instance;
+
+#ifdef WITH_RADOSGW_RADOS
+  std::shared_ptr<rgw::percolator::ObjectLcOlhCoordinator> perc;
+  rgw::percolator::ObjSnapshot pre_snap;
+  if (!copy_source_bucket_info.bucket.bucket_id.empty()) {
+    int pr = rgw::percolator::get_percolator_obj_from_driver(this, driver, perc);
+    if (pr < 0) {
+      return pr;
+    }
+    if (perc) {
+      if (is_first_chunk) {
+        pr = perc->read_obj_snapshot(
+            copy_source_bucket_info.bucket.bucket_id,
+            copy_source_object_name,
+            target_instance,
+            pre_snap,
+            /*read_olh=*/copy_source_bucket_info.versioned());
+        if (pr < 0) {
+          return pr;
+        }
+      } else if (copy_source_perc_start_ts > 0) {
+        rgw::percolator::ObjSnapshot cur_snap;
+        pr = perc->read_obj_snapshot(
+            copy_source_bucket_info.bucket.bucket_id,
+            copy_source_object_name,
+            target_instance,
+            cur_snap,
+            /*read_olh=*/false);
+        if (pr < 0) {
+          return pr;
+        }
+        if (cur_snap.commit_ts > copy_source_perc_start_ts ||
+            (copy_source_perc_commit_ts > 0 &&
+             cur_snap.commit_ts != copy_source_perc_commit_ts)) {
+          ldpp_dout(this, 5) << "UploadPartCopy source " << copy_source_object_name
+                             << " was modified mid-copy (Percolator commit_ts="
+                             << cur_snap.commit_ts << " vs start_ts="
+                             << copy_source_perc_start_ts << ")" << dendl;
+          return -ERR_PRECONDITION_FAILED;
+        }
+      }
+    }
+  }
+#endif
+
   auto bucket = driver->get_bucket(copy_source_bucket_info);
   auto obj = bucket->get_object(rgw_obj_key(copy_source_object_name,
-                                            copy_source_version_id));
+                                            target_instance));
   auto read_op = obj->get_read_op();
+
+  const char *cs_if_match = s->info.env->get("HTTP_X_AMZ_COPY_SOURCE_IF_MATCH");
+  if (cs_if_match && *cs_if_match) {
+    read_op->params.if_match = cs_if_match;
+  }
 
   ret = read_op->prepare(s->yield, this);
   if (ret < 0)
     return ret;
 
+  // Pin resolved source version, ETag, ID tag, size, and Percolator snapshot on
+  // the first chunk so multi-chunk UploadPartCopy never stitches mixed bytes
+  // from two versions if the source object is overwritten mid-copy (#74588).
+  const std::string resolved_instance = obj->get_instance();
+  std::string cur_etag;
+  if (auto i = obj->get_attrs().find(RGW_ATTR_ETAG);
+      i != obj->get_attrs().end()) {
+    cur_etag = rgw_bl_str(i->second);
+  }
+  std::string cur_id_tag;
+  if (auto i = obj->get_attrs().find(RGW_ATTR_ID_TAG);
+      i != obj->get_attrs().end()) {
+    cur_id_tag = rgw_bl_str(i->second);
+  }
   obj_size = obj->get_size();
+
+  if (is_first_chunk) {
+    copy_source_pinned_instance = resolved_instance;
+    copy_source_pinned_size = obj_size;
+    if (!cur_etag.empty()) {
+      copy_source_pinned_etag = cur_etag;
+    }
+    if (!cur_id_tag.empty()) {
+      copy_source_pinned_id_tag = cur_id_tag;
+    }
+#ifdef WITH_RADOSGW_RADOS
+    if (perc && !copy_source_bucket_info.bucket.bucket_id.empty()) {
+      if (rgw::percolator::normalize_instance(resolved_instance) ==
+              rgw::percolator::normalize_instance(target_instance) &&
+          pre_snap.start_ts > 0 &&
+          (!pre_snap.found || pre_snap.state.etag.empty() || cur_etag.empty() ||
+           pre_snap.state.etag == cur_etag)) {
+        copy_source_perc_start_ts = pre_snap.start_ts;
+        copy_source_perc_commit_ts = pre_snap.commit_ts;
+      } else {
+        rgw::percolator::ObjSnapshot pin_snap;
+        int pr = perc->read_obj_snapshot(
+            copy_source_bucket_info.bucket.bucket_id,
+            copy_source_object_name,
+            resolved_instance,
+            pin_snap,
+            /*read_olh=*/false);
+        if (pr < 0) {
+          return pr;
+        }
+        if (pin_snap.found && !pin_snap.state.etag.empty() &&
+            !cur_etag.empty() && pin_snap.state.etag != cur_etag) {
+          ldpp_dout(this, 5) << "UploadPartCopy source " << obj->get_key()
+                             << " changed during initial snapshot pin" << dendl;
+          return -ERR_PRECONDITION_FAILED;
+        }
+        copy_source_perc_start_ts = pin_snap.start_ts;
+        copy_source_perc_commit_ts = pin_snap.commit_ts;
+      }
+    }
+#endif
+  } else {
+    if (resolved_instance != *copy_source_pinned_instance ||
+        (copy_source_pinned_id_tag && *copy_source_pinned_id_tag != cur_id_tag) ||
+        (copy_source_pinned_etag && *copy_source_pinned_etag != cur_etag) ||
+        (copy_source_pinned_size && *copy_source_pinned_size != obj_size)) {
+      ldpp_dout(this, 5) << "UploadPartCopy source " << obj->get_key()
+                         << " was overwritten mid-copy" << dendl;
+      return -ERR_PRECONDITION_FAILED;
+    }
+  }
+
   uint64_t encrypted_size = obj_size; // capture before any mutation
 
   bool need_decompress;
@@ -4815,6 +4937,32 @@ int RGWPutObj::get_data(const off_t fst, const off_t lst, bufferlist& bl)
 
   if (ret >= 0)
     ret = filter->flush();
+
+#ifdef WITH_RADOSGW_RADOS
+  if (ret >= 0 && perc &&
+      copy_source_perc_start_ts > 0 &&
+      !copy_source_bucket_info.bucket.bucket_id.empty()) {
+    rgw::percolator::ObjSnapshot post_snap;
+    int pr = perc->read_obj_snapshot(
+        copy_source_bucket_info.bucket.bucket_id,
+        copy_source_object_name,
+        *copy_source_pinned_instance,
+        post_snap,
+        /*read_olh=*/false);
+    if (pr < 0) {
+      bl_aux.clear();
+      return pr;
+    }
+    if (post_snap.commit_ts > copy_source_perc_start_ts ||
+        (copy_source_perc_commit_ts > 0 &&
+         post_snap.commit_ts != copy_source_perc_commit_ts)) {
+      ldpp_dout(this, 5) << "UploadPartCopy source " << copy_source_object_name
+                         << " was overwritten while streaming chunk" << dendl;
+      bl_aux.clear();
+      return -ERR_PRECONDITION_FAILED;
+    }
+  }
+#endif
 
   bl.claim_append(bl_aux);
 
@@ -4922,6 +5070,16 @@ void RGWPutObj::execute(optional_yield y)
 
   if (!s->bucket_exists) {
     op_ret = -ERR_NO_SUCH_BUCKET;
+    return;
+  }
+
+  if (delete_at && !ceph::real_clock::is_zero(*delete_at) &&
+      s->bucket->get_info().obj_lock_enabled() &&
+      s->bucket->get_info().obj_lock.has_rule() &&
+      *delete_at < s->bucket->get_info().obj_lock.get_lock_until_date(ceph::real_clock::now())) {
+    s->err.message = "X-Delete-At is earlier than the bucket's default retention";
+    ldpp_dout(this, 4) << s->err.message << dendl;
+    op_ret = -EACCES;
     return;
   }
 
@@ -5537,6 +5695,18 @@ void RGWPostObj::execute(optional_yield y)
     return;
   }
 
+  // Reject Swift/FormPost X-Delete-At / X-Delete-After earlier than the
+  // bucket's default object lock retention period (#73457).
+  if (delete_at && !ceph::real_clock::is_zero(*delete_at) &&
+      s->bucket->get_info().obj_lock_enabled() &&
+      s->bucket->get_info().obj_lock.has_rule() &&
+      *delete_at < s->bucket->get_info().obj_lock.get_lock_until_date(ceph::real_clock::now())) {
+    s->err.message = "X-Delete-At is earlier than the bucket's default retention";
+    ldpp_dout(this, 4) << s->err.message << dendl;
+    op_ret = -EACCES;
+    return;
+  }
+
   /* Start iteration over data fields. It's necessary as Swift's FormPost
    * is capable to handle multiple files in single form. */
   do {
@@ -5970,6 +6140,18 @@ void RGWPutMetadataObject::execute(optional_yield y)
   if (need_object_expiration() && s->object->is_expired()) {
     op_ret = -ENOENT;
     return;
+  }
+
+  // Reject Swift POST metadata / X-Delete-At / X-Delete-After updates on an
+  // object version protected by active Object Lock retention or legal hold (#73457).
+  if (s->bucket->get_info().obj_lock_enabled()) {
+    op_ret = verify_object_lock(this, s->object->get_attrs(), false, false);
+    if (op_ret < 0) {
+      if (op_ret == -EACCES) {
+        s->err.message = "forbidden by object lock";
+      }
+      return;
+    }
   }
 
   /* Filter currently existing attributes. */

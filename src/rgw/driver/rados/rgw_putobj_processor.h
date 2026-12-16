@@ -71,6 +71,9 @@ class RadosWriter : public rgw::sal::DataProcessor {
   rgw_obj head_obj;
   rgw_rados_ref stripe_obj; // current stripe object
   RawObjSet written; // set of written objects for deletion
+  std::string perc_tail_gen;
+  bool head_committed = false;
+  bool head_accounted = false; // head counted in the quota stats (#74596)
   const DoutPrefixProvider *dpp;
   optional_yield y;
   jspan_context& trace;
@@ -105,6 +108,19 @@ class RadosWriter : public rgw::sal::DataProcessor {
   // when the operation completes successfully, clear the set of written objects
   // so they aren't deleted on destruction
   void clear_written() { written.clear(); }
+
+  void set_perc_tail_gen(std::string tail_gen) {
+    perc_tail_gen = std::move(tail_gen);
+  }
+  const std::string& get_perc_tail_gen() const { return perc_tail_gen; }
+
+  void set_head_committed(bool committed = true) { head_committed = committed; }
+  bool is_head_committed() const { return head_committed; }
+
+  // write_meta() has added the head to the quota stats, so removing the head
+  // on destruction must subtract it again (#74596)
+  void set_head_accounted(bool accounted = true) { head_accounted = accounted; }
+  bool is_head_accounted() const { return head_accounted; }
 
   jspan_context& get_trace() { return trace; }
 };
@@ -171,6 +187,9 @@ class AtomicObjectProcessor : public ManifestObjectProcessor {
   const std::optional<uint64_t> olh_epoch;
   const std::string unique_tag;
   bufferlist first_chunk; // written with the head in complete()
+  std::string perc_tail_gen;
+  bool head_committed = false;
+  bool head_accounted = false;
 
   int process_first_chunk(bufferlist&& data, rgw::sal::DataProcessor **processor) override;
  public:
@@ -186,6 +205,16 @@ class AtomicObjectProcessor : public ManifestObjectProcessor {
                               owner, obj_ctx, _head_obj, dpp, y, trace),
       olh_epoch(olh_epoch), unique_tag(unique_tag)
   {}
+  ~AtomicObjectProcessor() override;
+
+  bool is_head_committed() const { return head_committed || writer.is_head_committed(); }
+  bool is_head_accounted() const { return head_accounted || writer.is_head_accounted(); }
+  const std::string& get_perc_tail_gen() const { return perc_tail_gen; }
+  void mark_head_committed() {
+    head_committed = true;
+    writer.set_head_committed(true);
+    writer.clear_written();
+  }
 
   // prepare a trivial manifest
   int prepare(optional_yield y) override;
@@ -213,6 +242,9 @@ class MultipartObjectProcessor : public ManifestObjectProcessor {
   const int part_num;
   const std::string part_num_str;
   RGWMPObj mp;
+  std::string perc_tail_gen;
+  bool head_committed = false;
+  bool head_accounted = false;
 
   // write the first chunk and wait on aio->drain() for its completion.
   // on EEXIST, retry with random prefix
@@ -234,6 +266,11 @@ class MultipartObjectProcessor : public ManifestObjectProcessor {
       part_num(part_num), part_num_str(part_num_str),
       mp(head_obj.key.name, upload_id)
   {}
+  ~MultipartObjectProcessor() override;
+
+  bool is_head_committed() const { return head_committed || writer.is_head_committed(); }
+  bool is_head_accounted() const { return head_accounted || writer.is_head_accounted(); }
+  const std::string& get_perc_tail_gen() const { return perc_tail_gen; }
 
   // prepare a multipart manifest
   int prepare(optional_yield y) override;
@@ -260,6 +297,9 @@ class MultipartObjectProcessor : public ManifestObjectProcessor {
     std::string cur_etag;
     const std::string unique_tag;
     bool keep_tail;
+    std::string perc_tail_gen;
+    bool head_committed = false;
+    bool head_accounted = false;
 
     RGWObjManifest *cur_manifest;
 

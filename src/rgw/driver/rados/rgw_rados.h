@@ -65,6 +65,7 @@ struct RGWZoneParams;
 class RGWReshard;
 class RGWReshardWait;
 namespace rgw { class SiteConfig; }
+namespace rgw::percolator { class ObjectLcOlhCoordinator; }
 
 struct get_obj_data;
 
@@ -490,6 +491,9 @@ protected:
   bool writeable_zone{false};
 
   RGWIndexCompletionManager *index_completion_manager{nullptr};
+
+  std::mutex percolator_obj_mutex;
+  std::shared_ptr<rgw::percolator::ObjectLcOlhCoordinator> percolator_obj;
 
   bool use_cache{false};
   bool use_gc{true};
@@ -936,6 +940,7 @@ public:
 	bool abortmp;
 	uint64_t parts_accounted_size;
 	obj_version *check_objv;
+	bool update_quota_stats{true}; // false if the object was never counted
 
         DeleteParams() : versioning_status(0), null_verid(false), olh_epoch(0), bilog_flags(0), remove_objs(NULL), high_precision_time(false), zones_trace(nullptr), abortmp(false), parts_accounted_size(0), check_objv(nullptr) {}
       } params;
@@ -1841,6 +1846,16 @@ public:
   uint64_t instance_id();
 
   librados::Rados* get_rados_handle();
+
+  bool percolator_object_lc_olh_enabled() const;
+
+  // Returns the Percolator Object/LC/OLH coordinator when
+  // rgw_percolator_object_lc_olh is enabled. Sets out_coord to nullptr and
+  // returns 0 when disabled; fails closed (returns < 0) if enabled but
+  // pool/coordinator initialization fails.
+  int get_percolator_obj(
+      const DoutPrefixProvider* dpp,
+      std::shared_ptr<rgw::percolator::ObjectLcOlhCoordinator>& out_coord);
 
   int delete_tail_obj_aio(const DoutPrefixProvider *dpp, const rgw_raw_obj& obj,
                           const std::string& tag, std::list<librados::AioCompletion *>& handles);

@@ -1321,6 +1321,13 @@ protected:
   std::string copy_source_bucket_name;
   std::string copy_source_object_name;
   std::string copy_source_version_id;
+  // Pinned source identity across multi-chunk UploadPartCopy reads (#74588)
+  std::optional<std::string> copy_source_pinned_instance;
+  std::optional<std::string> copy_source_pinned_etag;
+  std::optional<std::string> copy_source_pinned_id_tag;
+  std::optional<uint64_t> copy_source_pinned_size;
+  uint64_t copy_source_perc_start_ts{0};
+  uint64_t copy_source_perc_commit_ts{0};
   off_t copy_source_range_fst;
   off_t copy_source_range_lst;
   std::string etag;
