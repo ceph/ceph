@@ -541,6 +541,29 @@ static int handle_event(void *ctx, void *data, size_t size) {
 }
 
 
+static bool parse_positive_int(const string& str, int& out) {
+  try {
+    size_t pos = 0;
+    int val = stoi(str, &pos);
+    if (pos != str.size() || val <= 0) {
+      return false;
+    }
+    out = val;
+    return true;
+  } catch (...) {
+    return false;
+  }
+}
+
+static void print_usage(const char* prog, ostream& os) {
+  os << "Usage: " << prog << " [-t <timeout seconds>] [-p <pid>] [-d]\n"
+     << "  -t, --timeout <seconds>    Set execution timeout in seconds\n"
+     << "  -p, --pid <pid>            Attach uprobes only to the specified process ID\n"
+     << "  -d, --debug                Enable debug output (userspace and BPF)\n"
+     << "                             BPF debug: cat /sys/kernel/debug/tracing/trace_pipe\n"
+     << "  -h, --help                 Show this help message\n";
+}
+
 int main(int argc, char **argv) {
   signal(SIGINT, signal_handler); 
 
@@ -551,37 +574,33 @@ int main(int argc, char **argv) {
   // Parse arguments
   for (int i = 1; i < argc; ++i) {
       string arg = argv[i];
-      if ((arg == "-t" || arg == "--timeout") && i + 1 < argc) {
-          try {
-              timeout = stoi(argv[++i]);
-              if (timeout <= 0) throw invalid_argument("Negative timeout");
-          } catch (...) {
+      if (arg == "-t" || arg == "--timeout") {
+          if (i + 1 >= argc) {
+              cerr << "Error: " << arg << " requires a timeout argument\n";
+              return 1;
+          }
+          if (!parse_positive_int(argv[++i], timeout)) {
               cerr << "Invalid timeout value. Must be a positive integer.\n";
               return 1;
           }
       } else if (arg == "-p" || arg == "--pid") {
-          if (i + 1 < argc) {
-              try {
-                  process_id = stoi(argv[++i]);
-                  if (process_id <= 0) throw invalid_argument("Invalid PID");
-              } catch (...) {
-                  cerr << "Invalid process ID. Must be a positive integer.\n";
-                  return 1;
-              }
-          } else {
-              cerr << "Error: -p/--pid requires a process ID argument\n";
+          if (i + 1 >= argc) {
+              cerr << "Error: " << arg << " requires a process ID argument\n";
+              return 1;
+          }
+          if (!parse_positive_int(argv[++i], process_id)) {
+              cerr << "Invalid process ID. Must be a positive integer.\n";
               return 1;
           }
       } else if (arg == "-d" || arg == "--debug") {
           get_debug_mode() = true;
       } else if (arg == "-h" || arg == "--help") {
-          cout << "Usage: " << argv[0] << " [-t <timeout seconds>] [-p <pid>] [-d]\n";
-          cout << "  -t, --timeout <seconds>    Set execution timeout in seconds\n";
-          cout << "  -p, --pid <pid>            Attach uprobes only to the specified process ID\n";
-          cout << "  -d, --debug                Enable debug output (userspace and BPF)\n";
-          cout << "                             BPF debug: cat /sys/kernel/debug/tracing/trace_pipe\n";
-          cout << "  -h, --help                 Show this help message\n";
+          print_usage(argv[0], cout);
           return 0;
+      } else {
+          cerr << "Unknown option: " << arg << "\n";
+          print_usage(argv[0], cerr);
+          return 1;
       }
   }
 
