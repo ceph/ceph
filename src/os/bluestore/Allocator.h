@@ -221,7 +221,13 @@ public:
    *   the caller can release it again afterwards.
    */
   virtual int64_t claim_range(uint64_t offset, uint64_t length,
+                              alloc_tag_t tag,
                               PExtentVector *extents) = 0;
+
+  int64_t claim_range(uint64_t offset, uint64_t length,
+                      PExtentVector *extents) {
+    return claim_range(offset, length, alloc_tag_t::unknown(), extents);
+  }
 
   /* Bulk release. Implementations may override this method to handle the whole
    * set at once. This could save e.g. unnecessary mutex dance. */
