@@ -695,7 +695,7 @@ static void add_v4_canonical_params_from_map(const map<string, string>& m,
       continue;
     }
 
-    (*result)[aws4_uri_recode(key, true)] = aws4_uri_recode(entry.second, true);
+    (*result)[aws4_uri_encode(key, true)] = aws4_uri_encode(entry.second, true);
   }
 }
 

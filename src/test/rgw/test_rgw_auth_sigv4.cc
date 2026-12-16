@@ -44,7 +44,9 @@
 #include "rgw_process_env.h"
 #include "rgw_rest_s3.h"
 
+using rgw::auth::s3::gen_v4_canonical_qs;
 using rgw::auth::s3::get_v4_canonical_headers;
+using rgw::auth::s3::get_v4_canonical_qs;
 
 namespace {
 
@@ -447,6 +449,54 @@ TEST_F(DisableSignatureUrl, OptionOffDeniesNothing)
   EXPECT_NE(-ERR_PRESIGNED_URL_DISABLED, run({}, V4_QUERY));
   EXPECT_NE(-ERR_PRESIGNED_URL_DISABLED,
             run({{"HTTP_AUTHORIZATION", V4_HEADER}}, V4_QUERY_NO_SIG));
+}
+
+class SigV4CanonicalQueryString : public ::testing::Test {
+protected:
+  CephContext* cct = g_ceph_context;
+
+  std::string
+  client_canonical_qs(const std::string& key, const std::string& raw_val)
+  {
+    RGWEnv env;
+    env.init(cct);
+    req_info info(cct, &env);
+    info.args.append(key, raw_val);
+    return gen_v4_canonical_qs(info, false);
+  }
+
+  std::string
+  server_canonical_qs(const std::string& key, const std::string& raw_val)
+  {
+    RGWEnv env;
+    env.init(cct);
+    req_info info(cct, &env);
+    std::string encoded_key;
+    std::string encoded_val;
+    url_encode(key, encoded_key);
+    url_encode(raw_val, encoded_val);
+    info.request_params = encoded_key + "=" + encoded_val;
+    return get_v4_canonical_qs(info, false);
+  }
+};
+
+/* [REGRESSION] gen_v4_canonical_qs() must not url_decode() raw parameter
+ * values in info.args; literal percent sequences in object keys (e.g. %2E,
+ * %20, %2C in key-marker) must produce the exact same canonical query string
+ * as get_v4_canonical_qs() on the receiving server. */
+TEST_F(SigV4CanonicalQueryString, LiteralPercentInKeyMarkerMatchesServer)
+{
+  const std::string cases[] = {
+    "clickhouse/dana/LogAttributes%2Ekeys.cmrk2",
+    "110/[ZarinPal%20Herasat]_110-139.wav",
+    "parts/BAL/Sensor%2C%20switch%2C%20and%20pushbutton.ema",
+    "normal/object/key name+with spaces.txt",
+  };
+  for (const auto& marker : cases) {
+    EXPECT_EQ(server_canonical_qs("key-marker", marker),
+              client_canonical_qs("key-marker", marker))
+        << "mismatch for marker: " << marker;
+  }
 }
 
 } // anonymous namespace
