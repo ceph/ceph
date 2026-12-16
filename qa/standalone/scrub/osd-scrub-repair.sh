@@ -1220,7 +1220,7 @@ function TEST_corrupt_scrub_replicated() {
     err_strings[2]="log_channel[(]cluster[)] log [[]ERR[]] : [0-9]*[.]0 shard 1 soid 3:5c7b2c47:::ROBJ16:head : candidate had a corrupt snapset"
     err_strings[3]="log_channel[(]cluster[)] log [[]ERR[]] : [0-9]*[.]0 shard 0 soid 3:5c7b2c47:::ROBJ16:head : candidate had a missing snapset key"
     err_strings[4]="log_channel[(]cluster[)] log [[]ERR[]] : [0-9]*[.]0 soid 3:5c7b2c47:::ROBJ16:head : failed to pick suitable object info"
-    err_strings[5]="log_channel[(]cluster[)] log [[]ERR[]] : [0-9]*[.]0 soid 3:86586531:::ROBJ8:head : attr value mismatch '_key1-ROBJ8', attr name mismatch '_key3-ROBJ8', attr name mismatch '_key2-ROBJ8'"
+    err_strings[5]="log_channel[(]cluster[)] log [[]ERR[]] : [0-9]*[.]0 soid 3:86586531:::ROBJ8:head : attr value mismatch '_key1-ROBJ8', attr name mismatch '_key2-ROBJ8', attr name mismatch '_key3-ROBJ8'"
     err_strings[6]="log_channel[(]cluster[)] log [[]ERR[]] : [0-9]*[.]0 shard 0 soid 3:bc819597:::ROBJ12:head : candidate had a stat error"
     err_strings[7]="log_channel[(]cluster[)] log [[]ERR[]] : [0-9]*[.]0 shard 1 soid 3:c0c86b1d:::ROBJ14:head : candidate had a missing info key"
     err_strings[8]="log_channel[(]cluster[)] log [[]ERR[]] : [0-9]*[.]0 shard 0 soid 3:c0c86b1d:::ROBJ14:head : candidate had a corrupt info"
@@ -1709,7 +1709,7 @@ function TEST_corrupt_scrub_replicated() {
         "omap_digest": "0xddc3680f",
         "expected_object_size": 0,
         "expected_write_size": 0,
-        "alloc_hint_flags": 255,
+        "alloc_hint_flags": 0,
         "manifest": {
           "type": 0
         },
@@ -1752,7 +1752,7 @@ function TEST_corrupt_scrub_replicated() {
             "omap_digest": "0xddc3680f",
             "expected_object_size": 0,
             "expected_write_size": 0,
-            "alloc_hint_flags": 0,
+            "alloc_hint_flags": 255,
             "manifest": {
               "type": 0
             },
@@ -1795,7 +1795,7 @@ function TEST_corrupt_scrub_replicated() {
             "omap_digest": "0xddc3680f",
             "expected_object_size": 0,
             "expected_write_size": 0,
-            "alloc_hint_flags": 255,
+            "alloc_hint_flags": 0,
             "manifest": {
               "type": 0
             },
@@ -1997,8 +1997,8 @@ function TEST_corrupt_scrub_replicated() {
               "Base64": false
             },
             {
-              "name": "key2-ROBJ8",
-              "value": "val2-ROBJ8",
+              "name": "key3-ROBJ8",
+              "value": "val3-ROBJ8",
               "Base64": false
             }
           ]
@@ -2015,8 +2015,8 @@ function TEST_corrupt_scrub_replicated() {
               "Base64": false
             },
             {
-              "name": "key3-ROBJ8",
-              "value": "val3-ROBJ8",
+              "name": "key2-ROBJ8",
+              "value": "val2-ROBJ8",
               "Base64": false
             }
           ]
@@ -2209,13 +2209,13 @@ EOF
 
     err_strings=()
     err_strings[0]="log_channel[(]cluster[)] log [[]ERR[]] : [0-9]*[.]0 shard 1 soid 3:30259878:::ROBJ15:head : candidate had a missing info key"
-    err_strings[1]="log_channel[(]cluster[)] log [[]ERR[]] : [0-9]*[.]0 shard 0 soid 3:33aca486:::ROBJ18:head : data_digest 0xbd89c912 != data_digest 0x2ddbf8f5 from auth oi 3:33aca486:::ROBJ18:head[(][0-9]*'[0-9]* osd.1.0:[0-9]* dirty|omap|data_digest|omap_digest s 7 uv 54 dd 2ddbf8f5 od ddc3680f alloc_hint [[]0 0 255[]][)], object info inconsistent "
-    err_strings[2]="log_channel[(]cluster[)] log [[]ERR[]] : [0-9]*[.]0 shard 1 soid 3:33aca486:::ROBJ18:head : data_digest 0xbd89c912 != data_digest 0x2ddbf8f5 from auth oi 3:33aca486:::ROBJ18:head[(][0-9]*'[0-9]* osd.1.0:[0-9]* dirty|omap|data_digest|omap_digest s 7 uv 54 dd 2ddbf8f5 od ddc3680f alloc_hint [[]0 0 255[]][)]"
+    err_strings[1]="log_channel[(]cluster[)] log [[]ERR[]] : [0-9]*[.]0 shard 0 soid 3:33aca486:::ROBJ18:head : data_digest 0xbd89c912 != data_digest 0x2ddbf8f5 from auth oi 3:33aca486:::ROBJ18:head[(][0-9]*'[0-9]* osd.1.0:[0-9]* dirty|omap|data_digest|omap_digest s 7 uv 54 dd 2ddbf8f5 od ddc3680f alloc_hint [[]0 0 0[]][)], object info inconsistent "
+    err_strings[2]="log_channel[(]cluster[)] log [[]ERR[]] : [0-9]*[.]0 shard 1 soid 3:33aca486:::ROBJ18:head : data_digest 0xbd89c912 != data_digest 0x2ddbf8f5 from auth oi 3:33aca486:::ROBJ18:head[(][0-9]*'[0-9]* osd.1.0:[0-9]* dirty|omap|data_digest|omap_digest s 7 uv 54 dd 2ddbf8f5 od ddc3680f alloc_hint [[]0 0 0[]][)]"
     err_strings[3]="log_channel[(]cluster[)] log [[]ERR[]] : [0-9]*[.]0 soid 3:33aca486:::ROBJ18:head : failed to pick suitable auth object"
     err_strings[4]="log_channel[(]cluster[)] log [[]ERR[]] : [0-9]*[.]0 shard 1 soid 3:5c7b2c47:::ROBJ16:head : candidate had a corrupt snapset"
     err_strings[5]="log_channel[(]cluster[)] log [[]ERR[]] : [0-9]*[.]0 shard 0 soid 3:5c7b2c47:::ROBJ16:head : candidate had a missing snapset key"
     err_strings[6]="log_channel[(]cluster[)] log [[]ERR[]] : [0-9]*[.]0 soid 3:5c7b2c47:::ROBJ16:head : failed to pick suitable object info"
-    err_strings[7]="log_channel[(]cluster[)] log [[]ERR[]] : [0-9]*[.]0 soid 3:86586531:::ROBJ8:head : attr value mismatch '_key1-ROBJ8', attr name mismatch '_key3-ROBJ8', attr name mismatch '_key2-ROBJ8'"
+    err_strings[7]="log_channel[(]cluster[)] log [[]ERR[]] : [0-9]*[.]0 soid 3:86586531:::ROBJ8:head : attr value mismatch '_key1-ROBJ8', attr name mismatch '_key2-ROBJ8', attr name mismatch '_key3-ROBJ8'"
     err_strings[8]="log_channel[(]cluster[)] log [[]ERR[]] : [0-9]*[.]0 shard 1 soid 3:87abbf36:::ROBJ11:head : candidate had a read error"
     err_strings[9]="log_channel[(]cluster[)] log [[]ERR[]] : [0-9]*[.]0 shard 0 soid 3:8aa5320e:::ROBJ17:head : data_digest 0x5af0c3ef != data_digest 0x2ddbf8f5 from auth oi 3:8aa5320e:::ROBJ17:head[(][0-9]*'[0-9]* osd.1.0:[0-9]* dirty|omap|data_digest|omap_digest s 7 uv 51 dd 2ddbf8f5 od e9572720 alloc_hint [[]0 0 0[]][)]"
     err_strings[10]="log_channel[(]cluster[)] log [[]ERR[]] : [0-9]*[.]0 shard 1 soid 3:8aa5320e:::ROBJ17:head : data_digest 0x5af0c3ef != data_digest 0x2ddbf8f5 from auth oi 3:8aa5320e:::ROBJ17:head[(][0-9]*'[0-9]* osd.1.0:[0-9]* dirty|omap|data_digest|omap_digest s 7 uv 51 dd 2ddbf8f5 od e9572720 alloc_hint [[]0 0 0[]][)]"
@@ -2920,7 +2920,7 @@ EOF
         "omap_digest": "0xddc3680f",
         "expected_object_size": 0,
         "expected_write_size": 0,
-        "alloc_hint_flags": 255,
+        "alloc_hint_flags": 0,
         "manifest": {
           "type": 0
         },
@@ -2967,7 +2967,7 @@ EOF
             "omap_digest": "0xddc3680f",
             "expected_object_size": 0,
             "expected_write_size": 0,
-            "alloc_hint_flags": 0,
+            "alloc_hint_flags": 255,
             "manifest": {
               "type": 0
             },
@@ -3014,7 +3014,7 @@ EOF
             "omap_digest": "0xddc3680f",
             "expected_object_size": 0,
             "expected_write_size": 0,
-            "alloc_hint_flags": 255,
+            "alloc_hint_flags": 0,
             "manifest": {
               "type": 0
             },
@@ -3516,8 +3516,8 @@ EOF
               "Base64": false
             },
             {
-              "name": "key2-ROBJ8",
-              "value": "val2-ROBJ8",
+              "name": "key3-ROBJ8",
+              "value": "val3-ROBJ8",
               "Base64": false
             }
           ]
@@ -3536,8 +3536,8 @@ EOF
               "Base64": false
             },
             {
-              "name": "key3-ROBJ8",
-              "value": "val3-ROBJ8",
+              "name": "key2-ROBJ8",
+              "value": "val2-ROBJ8",
               "Base64": false
             }
           ]
@@ -4084,8 +4084,8 @@ function corrupt_scrub_erasure() {
               "Base64": false
             },
             {
-              "name": "key2-EOBJ4",
-              "value": "val2-EOBJ4",
+              "name": "key3-EOBJ4",
+              "value": "val3-EOBJ4",
               "Base64": false
             }
           ]
@@ -4122,8 +4122,8 @@ function corrupt_scrub_erasure() {
               "Base64": false
             },
             {
-              "name": "key3-EOBJ4",
-              "value": "val3-EOBJ4",
+              "name": "key2-EOBJ4",
+              "value": "val2-EOBJ4",
               "Base64": false
             }
           ]
@@ -4751,8 +4751,8 @@ EOF
               "Base64": false
             },
             {
-              "name": "key2-EOBJ4",
-              "value": "val2-EOBJ4",
+              "name": "key3-EOBJ4",
+              "value": "val3-EOBJ4",
               "Base64": false
             }
           ]
@@ -4793,8 +4793,8 @@ EOF
               "Base64": false
             },
             {
-              "name": "key3-EOBJ4",
-              "value": "val3-EOBJ4",
+              "name": "key2-EOBJ4",
+              "value": "val2-EOBJ4",
               "Base64": false
             }
           ]
@@ -5491,8 +5491,8 @@ EOF
               "Base64": false
             },
             {
-              "name": "key2-EOBJ4",
-              "value": "val2-EOBJ4",
+              "name": "key3-EOBJ4",
+              "value": "val3-EOBJ4",
               "Base64": false
             }
           ]
@@ -5533,8 +5533,8 @@ EOF
               "Base64": false
             },
             {
-              "name": "key3-EOBJ4",
-              "value": "val3-EOBJ4",
+              "name": "key2-EOBJ4",
+              "value": "val2-EOBJ4",
               "Base64": false
             }
           ]
