@@ -1613,25 +1613,19 @@ private:
   // asynchronous. it just uses condition variables to wait. Now instead, we use
   // this Context class to synchronize the steps.
   //
-  // The steps will be accomplished by complete/finish being called to complete
-  // each step, with complete only releasing this object once all is finally
-  // complete.
-  public:
-    client_t const whoami;
-    C_Read_Sync_NonBlocking(Client *clnt, Context *onfinish, Fh *f, Inode *in,
-                            uint64_t fpos, uint64_t off, uint64_t len,
-                            bufferlist *bl, Filer *filer, int have_caps)
-      : clnt(clnt), onfinish(onfinish), f(f), in(in), off(off), len(len), bl(bl),
-        filer(filer), have_caps(have_caps), start_time(mono_clock_now())
-    {
-      left = len;
-      wanted = len;
-      read = 0;
-      pos = off;
-      fini = false;
-    }
+  // The steps will be accomplished by complete/finish_step being called to
+  // complete each step, with complete only deleting this once finish_step
+  // returns true (short-read retries keep the object alive).
 
-    void start();
+public:
+  client_t const whoami;
+  // Out-of-line: Inode is incomplete in this header; ctor snapshots layout /
+  // snap / truncate under client_lock for unlocked retry().
+  C_Read_Sync_NonBlocking(Client* clnt, Context* onfinish, Fh* f, Inode* in,
+                          uint64_t fpos, uint64_t off, uint64_t len,
+                          bufferlist* bl, Filer* filer, int have_caps);
+
+  void start();
 #if defined(__linux__)
     FSCryptFDataDencRef fscrypt_denc;
 #endif
@@ -1653,15 +1647,19 @@ private:
     utime_t start_time;
     int read;
     uint64_t pos;
-    bool fini;
-
+    file_layout_t layout;
+    snapid_t snapid;
+    uint64_t truncate_size;
+    uint32_t truncate_seq;
     void retry();
+    // Returns true when complete() should delete this; false after a short-read
+    // re-submit (do not touch members after that return).
+    bool finish_step(int r);
     void finish(int r) override;
 
     void complete(int r) override
     {
-      finish(r);
-      if (fini)
+      if (finish_step(r))
         delete this;
     }
   };
