@@ -1,5 +1,12 @@
 >=22.0.0
 
+* CephFS: The MDS now journals the removal of a client's writeable range from
+  several files in one event, instead of one event per file, when the client
+  gives up its write caps. The new ``mds_client_range_trim_batch`` option sets
+  how many removals go into one event (default 64; 0 restores the old
+  behaviour), and ``mds_client_range_trim_delay`` sets how long a removal may
+  wait for others (default 0.01 seconds, at most 1 second).
+
 * CephFS: The new ``client_reconnect_stale_interval`` option sets how often a
   client with ``client_reconnect_stale`` may reconnect by itself after being
   blocklisted: it used to be a fixed 30 minutes, which stays the default, and 0
