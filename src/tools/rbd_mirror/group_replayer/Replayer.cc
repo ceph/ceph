@@ -690,6 +690,25 @@ void Replayer<I>::scan_local_group_snapshots(
 
   m_check_creating_snaps = false;
   if (prune_mirror_group_snap) {
+    const auto& last_local_mirror_ns =
+      std::get<cls::rbd::GroupSnapshotNamespaceMirror>(
+        m_last_local_snap->snapshot_namespace);
+    const auto& prune_mirror_ns =
+      std::get<cls::rbd::GroupSnapshotNamespaceMirror>(
+        prune_mirror_group_snap->snapshot_namespace);
+
+    if (last_local_mirror_ns.state ==
+          cls::rbd::MIRROR_SNAPSHOT_STATE_PRIMARY_DEMOTED &&
+        prune_mirror_ns.state ==
+          cls::rbd::MIRROR_SNAPSHOT_STATE_NON_PRIMARY_DEMOTED &&
+        !prune_mirror_ns.mirror_peer_uuids.empty()) {
+      // The peer may still need this demotion snapshot to establish common
+      // history. Wait until it syncs a newer snapshot and releases its link.
+      locker->unlock();
+      schedule_load_group_snapshots();
+      return;
+    }
+
     prune_mirror_group_snapshot(locker, prune_mirror_group_snap);
     return;
   }
