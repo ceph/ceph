@@ -41,6 +41,32 @@ done
 
 # create realm, zonegroup, zone, start rgws
 init_first_zone c1 $realm_name $zg ${zg}-1 $endpoints $system_access_key $system_secret
+
+default_id() {
+  local listing
+  listing=$(call_rgw_admin c1 "$1" list --format=json) || return 1
+  json_extract default_info "$listing"
+}
+
+# Clear each default and restore it by name before starting the gateways.
+check_default_rm() {
+  local kind=$1 name=$2 before after restored
+  shift 2
+  before=$(default_id "$kind")
+  [ -n "$before" ]
+
+  call_rgw_admin c1 "$kind" default rm "$@"
+  after=$(default_id "$kind")
+  [ -z "$after" ]
+
+  call_rgw_admin c1 "$kind" default "--rgw-$kind=$name"
+  restored=$(default_id "$kind")
+  [ "$restored" = "$before" ]
+}
+
+check_default_rm zone "${zg}-1"
+check_default_rm zonegroup "$zg" --rgw-realm="$realm_name"
+
 # create a regular (non-system) user for S3 operations
 x $(rgw_admin c1) user create --uid=regular.user --display-name=RegularUser --access-key=${regular_access_key} --secret=${regular_secret}
 i=1
