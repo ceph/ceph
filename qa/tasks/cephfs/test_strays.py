@@ -1512,6 +1512,12 @@ touch pin/placeholder
         self.fs.mds_asok(["flush", "journal"])
 
         # == Cycle 2: unlink remaining primary (nlink 1->0), crash ==
+        # Rank 0 may now be held by another daemon: a standby takes over
+        # after the cycle 1 crash and mds_restart() restarts every MDS.
+        # Look it up again so that the core file of the daemon that
+        # crashes in this cycle is the one cleaned up below.
+        status = self.fs.status()
+        rank0 = self.fs.get_rank(rank=0, status=status)
         self.fs.mds_asok(['config', 'set',
                           'mds_kill_after_unlink_finish', "true"])
 
