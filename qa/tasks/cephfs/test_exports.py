@@ -1797,6 +1797,96 @@ done
         log.info(f"{path}: {auth}")
         self.assertFalse(any(rep for _, rep in auth.values()))
 
+    def test_dist_tree_replicas_get_split_fragtree(self):
+        """
+        That when a rank that ceph.dir.pin.fragtree placed fragments on
+        splits one of them, every rank with a replica of the directory
+        inode gets the new dirfragtree: the auth gathers the split through
+        the dirfragtreelock, which then stays in LOCK on this subtree root,
+        and a replica that kept the old tree made clients send the requests
+        of a fragment to a rank that forwards them.
+        """
+
+        self.fs.set_max_mds(3)
+        self.status = self.fs.wait_for_daemons()
+        _config_set_tmp(self, 'mds_export_ephemeral_distributed', True)
+        _config_set_tmp(self, 'mds_bal_split_size', 100)
+        _config_set_tmp(self, 'mds_bal_merge_size', 1)
+        _config_set_tmp(self, 'mds_bal_fragment_interval', 1)
+        path = "/tree/a/big"
+        self.mount_a.run_shell_payload("""
+set -ex
+mkdir -p tree/a/big
+setfattr -n ceph.dir.pin.fragtree -v 1 tree
+for ((i = 0; i < 1000; i++)); do
+    touch "tree/a/big/f$i"
+done
+""")
+        ino = self.mount_a.path_to_ino("tree/a/big")
+
+        def frag_auth():
+            auth = {}
+            for info in self.fs.get_ranks(status=self.status):
+                for d in self.fs.rank_asok(["dump", "dir", path], rank=info['rank'],
+                                           status=self.status) or []:
+                    if d.get('is_auth'):
+                        auth[d['dirfrag'].partition('.')[2] or '*'] = info['rank']
+            return auth
+        self.wait_until_true(lambda: len(set(frag_auth().values())) == 3,
+                             timeout=150)
+        # Stop the balancer from splitting the fragments any further: with
+        # about 125 entries each they are above the split size, and once
+        # every fragment is split the same way the tree folds the splits
+        # into one (e.g. "*" by 6 bits instead of "*" by 3 and each of
+        # its children by 3), so a split here and there would hide the one
+        # made below.
+        _config_set_tmp(self, 'mds_bal_split_size', 100000)
+
+        def trees():
+            # {rank: (is_auth, sorted splits)} of the ranks that have it
+            out = {}
+            for info in self.fs.get_ranks(status=self.status):
+                try:
+                    i = self.fs.rank_asok(['dump', 'inode', str(ino)],
+                                          rank=info['rank'], status=self.status)
+                except CommandFailedError:
+                    continue
+                if not i:
+                    continue
+                splits = sorted((s['frag'], s['children'])
+                                for s in i['dirfragtree']['splits'])
+                out[info['rank']] = (i['is_auth'], splits)
+            return out
+        def auth_tree(t):
+            return [s for a, s in t.values() if a][0]
+
+        before = trees()
+        auth_rank = [r for r, (a, _) in before.items() if a][0]
+        placed = frag_auth()
+        log.info(f"{path}: auth {auth_rank}, fragments {placed}, trees {before}")
+        # wait for the trees to settle before the split, so that the check
+        # below sees the split and nothing else
+        self.wait_until_true(lambda: all(s == auth_tree(trees())
+                                         for _, s in trees().values()),
+                             timeout=60)
+
+        # split a fragment on a rank that is not the auth of the inode
+        placed = frag_auth()
+        fg, rank = sorted((f, r) for f, r in placed.items() if r != auth_rank)[0]
+        bits = len(fg) - 1
+        value = int(fg[:-1], 2) << (24 - bits) if bits else 0
+        self.fs.rank_asok(['dirfrag', 'split', path, f"{value:x}/{bits}", '1'],
+                          rank=rank, status=self.status)
+        kids = {fg[:-1] + '0*', fg[:-1] + '1*'}
+        self.wait_until_true(lambda: kids <= set(frag_auth()), timeout=60)
+
+        def replicas_agree():
+            t = trees()
+            log.info(f"{path}: split {fg} on rank {rank}: {t}")
+            return (len(t) == 3 and
+                    all(s == auth_tree(t) for _, s in t.values()))
+        self.wait_until_true(replicas_agree, timeout=60)
+
     def test_dist_tree_shared_dir_unlink(self):
         """
         That clients unlinking the files of one directory spread over two
