@@ -12,7 +12,7 @@ the source snapshot.
 Requirements
 ------------
 
-The primary (local) and secondary (remote) Ceph cluster versions should be Pacific or later.
+The primary (local) and secondary (remote) Ceph cluster versions should be Pacific or later on both sites.
 
 .. _cephfs_mirroring_creating_users:
 
