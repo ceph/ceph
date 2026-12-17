@@ -41,6 +41,12 @@
   ``cpu_isa_level`` host fact (e.g. ``x86-64-v2``). The check can be disabled
   with ``ceph config set mgr mgr/cephadm/upgrade_cpu_isa_check false``, e.g.
   when running custom-built images targeting an older CPU generation.
+* CephFS: The MDS encodes large subtree maps on several threads
+  (``mds_subtree_map_encode_threads``). Two new options change exports:
+  ``mds_export_trim_unused`` (off by default) drops the unused dentries of a
+  subtree before exporting it, and ``mds_export_fast_empty`` (on by default)
+  exports an empty and clean subtree without the prep stage to an MDS that
+  supports it; an older importer still gets the prep stage.
 
 * Cephadm: ``ceph orch host maintenance enter`` now sets the ``noout`` flag on
   each OSD of the host instead of on the host's CRUSH bucket, so it no longer
