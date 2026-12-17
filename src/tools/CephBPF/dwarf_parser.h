@@ -67,7 +67,6 @@ private:
   Dwfl_Module *cur_mod = nullptr;
   Dwarf_Addr cur_mod_bias = 0;
   std::string cur_mod_name;
-  Dwarf_Die *cur_cu = nullptr;
   Dwarf_CFI *cfi_debug = nullptr;
   Dwarf_CFI *cfi_eh = nullptr;
   Dwarf_Addr cfi_debug_bias = 0;
@@ -84,7 +83,6 @@ public:
   void set_debuginfo_path(const std::string &);
   bool add_module(const std::string &);
   bool die_has_loclist(Dwarf_Die *) const;
-  bool has_loclist() const;
   Dwarf_Die *resolve_typedecl(Dwarf_Die *);
   const char *cache_type_prefix(Dwarf_Die *) const;
   int iterate_types_in_cu(mod_cu_type_cache_t &, Dwarf_Die *);
