@@ -77,8 +77,25 @@ public:
   void start();
   void stop();
 
-  /// true if the log lock is held by our thread
-  bool is_inside_log_lock();
+  /// true if the log lock is held by our thread; async-signal-safe
+  bool is_inside_log_lock() const;
+
+  /**
+   * true if the given thread holds a log lock
+   *
+   * Lock-free and async-signal-safe. The answer about a thread that runs
+   * can be old when the call returns. To examine a different thread T:
+   * - after its last log lock operation, T must write an atomic with a
+   *   release store (or stronger), and do no more log lock operations,
+   *   for example because T is stopped in its signal handler;
+   * - the caller must read that atomic with an acquire load (or
+   *   stronger) before the call.
+   * Even then, the answer can be false while T holds a log lock, in short
+   * windows that TrackedMutex::is_held_by() describes.
+   *
+   * @param thread the thread to examine; 0 gives false
+   */
+  bool is_inside_log_lock(pthread_t thread) const;
 
   /// induce a segv on the next log event
   void inject_segv();

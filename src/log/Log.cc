@@ -591,10 +591,14 @@ void *Log::entry()
   return NULL;
 }
 
-bool Log::is_inside_log_lock()
+bool Log::is_inside_log_lock() const
 {
-  const pthread_t self = pthread_self();
-  return m_queue_mutex.is_held_by(self) || m_flush_mutex.is_held_by(self);
+  return is_inside_log_lock(pthread_self());
+}
+
+bool Log::is_inside_log_lock(pthread_t thread) const
+{
+  return m_queue_mutex.is_held_by(thread) || m_flush_mutex.is_held_by(thread);
 }
 
 void Log::inject_segv()
