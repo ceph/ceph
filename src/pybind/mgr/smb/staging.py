@@ -715,7 +715,7 @@ def _check_share_resource(
         _check_share_modifications(share, staging)
     # Handle RGW shares
     if share.rgw is not None:
-        _check_share_rgw(share, staging)
+        _check_share_rgw(share, staging, toolbox)
         return
     # Handle CephFS shares
     if share.cephfs is not None:
@@ -760,8 +760,17 @@ def warn_availability(
     )
 
 
-def _check_share_rgw(share: resources.Share, staging: Staging) -> None:
+def _check_share_rgw(
+    share: resources.Share, staging: Staging, toolbox: CrossCheckToolbox
+) -> None:
     assert share.rgw  # appease mypy
+    if not share.readonly:
+        toolbox.recorder.record_warning(
+            'SMB shares on RGW have significant limitations when used for'
+            ' writing. Consider using read-only shares with the RGW backend.'
+            ' Consult the Ceph documentation for the limitations writing to'
+            ' RGW backed shares.'
+        )
     # Check if cluster uses external Ceph cluster
     cluster = staging.get_cluster(share.cluster_id)
     is_external_cluster = bool(
