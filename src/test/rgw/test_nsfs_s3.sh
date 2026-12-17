@@ -12,6 +12,18 @@
 # Options:
 #   --no-start   assume cluster is already running (skip vstart)
 #   --no-stop    leave cluster running after tests (for debugging)
+#
+# Environment (all optional; detected when unset):
+#   NSFS_ROOT    the gateway's data root (rgw_nsfs_base_path).  Otherwise asked from the running
+#                gateway's admin socket, then read from ceph.conf, then vstart.sh's default.
+#   CEPH_CONF    the config file to read it from (default: <build-dir>/ceph.conf)
+#
+# With rgw_nsfs_impersonate the gateway writes as the bucket owner's identity, whose directories
+# this user may not be able to enter.  The on-disk checks and the sideloaded files then run as the
+# uid and gid that own the bucket directory ("sudo -n setpriv", which needs no passwd or group
+# entry for them).  These are skipped, and counted as skipped:  the checks that need the aws CLI
+# when it is not installed, and sideloading when the gateway runs with
+# rgw_nsfs_exclusive_access=true (asked through its admin socket), which rules out other writers.
 
 set -e
 
@@ -37,11 +49,14 @@ for arg in "$@"; do
   esac
 done
 
-NSFS_ROOT="$BUILD_DIR/dev/rgw/nsfs/root"
 S3CFG=$(mktemp /tmp/nsfs-test-s3cfg.XXXXXX)
 PASS=0
 FAIL=0
 TESTS=0
+SKIPPED=0
+FS_AS=()   # set after the bucket is created, when its directory belongs to another uid
+HAVE_AWS=1
+command -v aws > /dev/null 2>&1 || HAVE_AWS=0
 
 stop_rgw() {
   local pidfile="$BUILD_DIR/out/radosgw.${PORT}.pid"
@@ -93,6 +108,57 @@ log() {
   echo "=== $*"
 }
 
+# fs <command...>: run a command on the data root, as the bucket owner's identity when that
+# differs from this user (see the header)
+fs() {
+  if [ ${#FS_AS[@]} -gt 0 ]; then
+    "${FS_AS[@]}" "$@"
+  else
+    "$@"
+  fi
+}
+
+skip() {
+  SKIPPED=$((SKIPPED + $1))
+  echo "  SKIP ($1 checks): $2"
+}
+
+# gw_config <option>: the running gateway's value of a config option, asked through its admin
+# socket;  empty when there is no socket to ask
+GW_ASOK="$BUILD_DIR/out/radosgw.${PORT}.asok"
+gw_config() {
+  local out=""
+  if [ -S "$GW_ASOK" ] && [ -x "$BUILD_DIR/bin/ceph" ]; then
+    out=$("$BUILD_DIR/bin/ceph" --admin-daemon "$GW_ASOK" config get "$1" 2>/dev/null ||
+          sudo -n "$BUILD_DIR/bin/ceph" --admin-daemon "$GW_ASOK" config get "$1" 2>/dev/null) || true
+  fi
+  echo "$out" | sed -n "s/.*\"$1\": *\"\(.*\)\".*/\1/p"
+}
+
+# sets NSFS_ROOT, the data root the gateway under test uses, and NSFS_ROOT_FROM, where it came
+# from;  see the header for the order
+detect_nsfs_root() {
+  if [ -n "$NSFS_ROOT" ]; then
+    NSFS_ROOT_FROM="the environment"
+    return
+  fi
+  local v
+  v=$(gw_config rgw_nsfs_base_path)
+  if [ -n "$v" ]; then
+    NSFS_ROOT=$v NSFS_ROOT_FROM="the running gateway ($GW_ASOK)"
+    return
+  fi
+  local conf="${CEPH_CONF:-$BUILD_DIR/ceph.conf}"
+  if [ -f "$conf" ]; then
+    v=$(sed -n 's/^[[:space:]]*rgw[ _]nsfs[ _]base[ _]path[[:space:]]*=[[:space:]]*//p' "$conf" | tail -1)
+    if [ -n "$v" ]; then
+      NSFS_ROOT=$v NSFS_ROOT_FROM=$conf
+      return
+    fi
+  fi
+  NSFS_ROOT="$BUILD_DIR/dev/rgw/nsfs/root" NSFS_ROOT_FROM="the vstart.sh default"
+}
+
 check() {
   local desc="$1"
   shift
@@ -100,7 +166,9 @@ check() {
   [ "$VERBOSE" -eq 1 ] && echo "  + check: $*" >&2
   if eval "$@"; then
     PASS=$((PASS + 1))
-    [ "$VERBOSE" -eq 1 ] && echo "  PASS: $desc"
+    # an "if", not "&&":  a false test as the last command would return 1, and set -e would end
+    # the script after its first passing check
+    if [ "$VERBOSE" -eq 1 ]; then echo "  PASS: $desc"; fi
   else
     FAIL=$((FAIL + 1))
     echo "  FAIL: $desc"
@@ -130,6 +198,16 @@ if [ "$DO_START" -eq 1 ]; then
   sleep 2
 fi
 
+# --- environment ---
+
+detect_nsfs_root
+log "data root $NSFS_ROOT (from $NSFS_ROOT_FROM)"
+[ "$HAVE_AWS" -eq 1 ] || log "aws CLI not found: the checks that need it are skipped"
+# under rgw_nsfs_exclusive_access the gateway is the only writer of its tree, so files written
+# beside it (sideloading) are outside what it promises to see
+EXCLUSIVE=$(gw_config rgw_nsfs_exclusive_access)
+[ "$EXCLUSIVE" = true ] && log "rgw_nsfs_exclusive_access=true: the sideloading checks are skipped"
+
 # --- test bucket creation ---
 
 BUCKET="nsfs-test-$$"
@@ -137,29 +215,42 @@ log "create bucket $BUCKET"
 s3 mb "s3://$BUCKET" > /dev/null
 check "bucket dir exists" '[ -d "$NSFS_ROOT/$BUCKET" ]'
 
+# the bucket directory's owner: the identity the gateway writes as
+if [ -d "$NSFS_ROOT/$BUCKET" ]; then
+  read -r FS_UID FS_GID < <(stat -c '%u %g' "$NSFS_ROOT/$BUCKET")
+  if [ "$FS_UID" != "$(id -u)" ] && [ "$(id -u)" != 0 ]; then
+    FS_AS=(sudo -n setpriv --reuid="$FS_UID" --regid="$FS_GID" --clear-groups --)
+    if ! fs test -x "$NSFS_ROOT/$BUCKET"; then
+      echo "error: $NSFS_ROOT/$BUCKET belongs to uid $FS_UID, and \"${FS_AS[*]}\" cannot enter it" >&2
+      exit 1
+    fi
+    log "bucket directory belongs to uid $FS_UID gid $FS_GID: on-disk checks run as that identity"
+  fi
+fi
+
 # --- test flat object PUT/GET ---
 
 log "flat object PUT/GET"
 echo "flat content" > /tmp/nsfs-flat-$$.txt
-s3 put /tmp/nsfs-flat-$$.txt "s3://$BUCKET/flat.txt" > /dev/null
-check "flat file on disk" '[ -f "$NSFS_ROOT/$BUCKET/flat.txt" ]'
+s3 put /tmp/nsfs-flat-$$.txt "s3://$BUCKET/flat.txt" > /dev/null || true
+check "flat file on disk" 'fs test -f "$NSFS_ROOT/$BUCKET/flat.txt"'
 
-s3 get "s3://$BUCKET/flat.txt" /tmp/nsfs-flat-get-$$.txt > /dev/null
+s3 get "s3://$BUCKET/flat.txt" /tmp/nsfs-flat-get-$$.txt > /dev/null || true
 check "flat GET content matches" 'diff -q /tmp/nsfs-flat-$$.txt /tmp/nsfs-flat-get-$$.txt > /dev/null'
 
 # --- test hierarchical PUT ---
 
 log "hierarchical PUT"
 echo "nested content" > /tmp/nsfs-nested-$$.txt
-s3 put /tmp/nsfs-nested-$$.txt "s3://$BUCKET/dir1/dir2/file.txt" > /dev/null 2>&1
-check "dir1/ exists" '[ -d "$NSFS_ROOT/$BUCKET/dir1" ]'
-check "dir1/dir2/ exists" '[ -d "$NSFS_ROOT/$BUCKET/dir1/dir2" ]'
-check "dir1/dir2/file.txt on disk" '[ -f "$NSFS_ROOT/$BUCKET/dir1/dir2/file.txt" ]'
+s3 put /tmp/nsfs-nested-$$.txt "s3://$BUCKET/dir1/dir2/file.txt" > /dev/null 2>&1 || true
+check "dir1/ exists" 'fs test -d "$NSFS_ROOT/$BUCKET/dir1"'
+check "dir1/dir2/ exists" 'fs test -d "$NSFS_ROOT/$BUCKET/dir1/dir2"'
+check "dir1/dir2/file.txt on disk" 'fs test -f "$NSFS_ROOT/$BUCKET/dir1/dir2/file.txt"'
 
 # --- test hierarchical GET ---
 
 log "hierarchical GET"
-s3 get "s3://$BUCKET/dir1/dir2/file.txt" /tmp/nsfs-nested-get-$$.txt > /dev/null 2>&1
+s3 get "s3://$BUCKET/dir1/dir2/file.txt" /tmp/nsfs-nested-get-$$.txt > /dev/null 2>&1 || true
 check "hierarchical GET content matches" 'diff -q /tmp/nsfs-nested-$$.txt /tmp/nsfs-nested-get-$$.txt > /dev/null'
 
 # --- test multiple objects in same directory ---
@@ -167,13 +258,13 @@ check "hierarchical GET content matches" 'diff -q /tmp/nsfs-nested-$$.txt /tmp/n
 log "sibling objects"
 echo "sibling1" > /tmp/nsfs-sib1-$$.txt
 echo "sibling2" > /tmp/nsfs-sib2-$$.txt
-s3 put /tmp/nsfs-sib1-$$.txt "s3://$BUCKET/shared/a.txt" > /dev/null 2>&1
-s3 put /tmp/nsfs-sib2-$$.txt "s3://$BUCKET/shared/b.txt" > /dev/null 2>&1
-check "shared/a.txt on disk" '[ -f "$NSFS_ROOT/$BUCKET/shared/a.txt" ]'
-check "shared/b.txt on disk" '[ -f "$NSFS_ROOT/$BUCKET/shared/b.txt" ]'
+s3 put /tmp/nsfs-sib1-$$.txt "s3://$BUCKET/shared/a.txt" > /dev/null 2>&1 || true
+s3 put /tmp/nsfs-sib2-$$.txt "s3://$BUCKET/shared/b.txt" > /dev/null 2>&1 || true
+check "shared/a.txt on disk" 'fs test -f "$NSFS_ROOT/$BUCKET/shared/a.txt"'
+check "shared/b.txt on disk" 'fs test -f "$NSFS_ROOT/$BUCKET/shared/b.txt"'
 
-s3 get "s3://$BUCKET/shared/a.txt" /tmp/nsfs-sib1-get-$$.txt > /dev/null 2>&1
-s3 get "s3://$BUCKET/shared/b.txt" /tmp/nsfs-sib2-get-$$.txt > /dev/null 2>&1
+s3 get "s3://$BUCKET/shared/a.txt" /tmp/nsfs-sib1-get-$$.txt > /dev/null 2>&1 || true
+s3 get "s3://$BUCKET/shared/b.txt" /tmp/nsfs-sib2-get-$$.txt > /dev/null 2>&1 || true
 check "sibling a GET matches" 'diff -q /tmp/nsfs-sib1-$$.txt /tmp/nsfs-sib1-get-$$.txt > /dev/null'
 check "sibling b GET matches" 'diff -q /tmp/nsfs-sib2-$$.txt /tmp/nsfs-sib2-get-$$.txt > /dev/null'
 
@@ -207,132 +298,149 @@ fi
 # --- test DELETE with directory cleanup ---
 
 log "hierarchical DELETE"
-s3 del "s3://$BUCKET/dir1/dir2/file.txt" > /dev/null 2>&1
-check "file.txt removed from disk" '[ ! -f "$NSFS_ROOT/$BUCKET/dir1/dir2/file.txt" ]'
-check "dir2/ cleaned up" '[ ! -d "$NSFS_ROOT/$BUCKET/dir1/dir2" ]'
-check "dir1/ cleaned up" '[ ! -d "$NSFS_ROOT/$BUCKET/dir1" ]'
+s3 del "s3://$BUCKET/dir1/dir2/file.txt" > /dev/null 2>&1 || true
+check "file.txt removed from disk" '! fs test -f "$NSFS_ROOT/$BUCKET/dir1/dir2/file.txt"'
+check "dir2/ cleaned up" '! fs test -d "$NSFS_ROOT/$BUCKET/dir1/dir2"'
+check "dir1/ cleaned up" '! fs test -d "$NSFS_ROOT/$BUCKET/dir1"'
 
 log "DELETE preserves neighbors"
-check "shared/ still exists" '[ -d "$NSFS_ROOT/$BUCKET/shared" ]'
-s3 del "s3://$BUCKET/shared/a.txt" > /dev/null 2>&1
-check "a.txt removed" '[ ! -f "$NSFS_ROOT/$BUCKET/shared/a.txt" ]'
-check "shared/ preserved (b.txt remains)" '[ -d "$NSFS_ROOT/$BUCKET/shared" ]'
-check "b.txt still exists" '[ -f "$NSFS_ROOT/$BUCKET/shared/b.txt" ]'
+check "shared/ still exists" 'fs test -d "$NSFS_ROOT/$BUCKET/shared"'
+s3 del "s3://$BUCKET/shared/a.txt" > /dev/null 2>&1 || true
+check "a.txt removed" '! fs test -f "$NSFS_ROOT/$BUCKET/shared/a.txt"'
+check "shared/ preserved (b.txt remains)" 'fs test -d "$NSFS_ROOT/$BUCKET/shared"'
+check "b.txt still exists" 'fs test -f "$NSFS_ROOT/$BUCKET/shared/b.txt"'
 
 # --- test hierarchical copy ---
 
 log "hierarchical copy"
-s3 cp "s3://$BUCKET/flat.txt" "s3://$BUCKET/cp/nested/copy.txt" > /dev/null 2>&1
-check "cp/nested/copy.txt on disk" '[ -f "$NSFS_ROOT/$BUCKET/cp/nested/copy.txt" ]'
-check "cp/ dir exists" '[ -d "$NSFS_ROOT/$BUCKET/cp" ]'
-check "cp/nested/ dir exists" '[ -d "$NSFS_ROOT/$BUCKET/cp/nested" ]'
+s3 cp "s3://$BUCKET/flat.txt" "s3://$BUCKET/cp/nested/copy.txt" > /dev/null 2>&1 || true
+check "cp/nested/copy.txt on disk" 'fs test -f "$NSFS_ROOT/$BUCKET/cp/nested/copy.txt"'
+check "cp/ dir exists" 'fs test -d "$NSFS_ROOT/$BUCKET/cp"'
+check "cp/nested/ dir exists" 'fs test -d "$NSFS_ROOT/$BUCKET/cp/nested"'
 
-s3 get "s3://$BUCKET/cp/nested/copy.txt" /tmp/nsfs-copy-get-$$.txt > /dev/null 2>&1
+s3 get "s3://$BUCKET/cp/nested/copy.txt" /tmp/nsfs-copy-get-$$.txt > /dev/null 2>&1 || true
 check "copy GET content matches original" 'diff -q /tmp/nsfs-flat-$$.txt /tmp/nsfs-copy-get-$$.txt > /dev/null'
 rm -f /tmp/nsfs-copy-get-$$.txt
 
-check "original flat.txt still exists" '[ -f "$NSFS_ROOT/$BUCKET/flat.txt" ]'
+check "original flat.txt still exists" 'fs test -f "$NSFS_ROOT/$BUCKET/flat.txt"'
 
 # --- test sideloaded files ---
 
 log "sideloaded file GET/LIST"
-echo "sideloaded content" > "$NSFS_ROOT/$BUCKET/external.txt"
-mkdir -p "$NSFS_ROOT/$BUCKET/extdir"
-echo "nested sideload" > "$NSFS_ROOT/$BUCKET/extdir/nested.txt"
+if [ "$EXCLUSIVE" = true ]; then
+  skip 9 "sideloading (rgw_nsfs_exclusive_access=true: the gateway is the only writer of its tree)"
+else
+  echo "sideloaded content" | fs tee "$NSFS_ROOT/$BUCKET/external.txt" > /dev/null
+  fs mkdir -p "$NSFS_ROOT/$BUCKET/extdir"
+  echo "nested sideload" | fs tee "$NSFS_ROOT/$BUCKET/extdir/nested.txt" > /dev/null
 
-s3 get "s3://$BUCKET/external.txt" /tmp/nsfs-sideload-$$.txt > /dev/null 2>&1
-check "sideloaded GET succeeds" '[ -f /tmp/nsfs-sideload-$$.txt ]'
-check "sideloaded content matches" 'echo "sideloaded content" | diff -q - /tmp/nsfs-sideload-$$.txt > /dev/null'
+  s3 get "s3://$BUCKET/external.txt" /tmp/nsfs-sideload-$$.txt > /dev/null 2>&1 || true
+  check "sideloaded GET succeeds" '[ -f /tmp/nsfs-sideload-$$.txt ]'
+  check "sideloaded content matches" 'echo "sideloaded content" | diff -q - /tmp/nsfs-sideload-$$.txt > /dev/null'
 
-s3 get "s3://$BUCKET/extdir/nested.txt" /tmp/nsfs-sideload-nested-$$.txt > /dev/null 2>&1
-check "nested sideloaded GET succeeds" '[ -f /tmp/nsfs-sideload-nested-$$.txt ]'
-check "nested sideloaded content matches" 'echo "nested sideload" | diff -q - /tmp/nsfs-sideload-nested-$$.txt > /dev/null'
+  s3 get "s3://$BUCKET/extdir/nested.txt" /tmp/nsfs-sideload-nested-$$.txt > /dev/null 2>&1 || true
+  check "nested sideloaded GET succeeds" '[ -f /tmp/nsfs-sideload-nested-$$.txt ]'
+  check "nested sideloaded content matches" 'echo "nested sideload" | diff -q - /tmp/nsfs-sideload-nested-$$.txt > /dev/null'
 
-SIDELOAD_LIST=$(s3 ls "s3://$BUCKET/" 2>/dev/null || true)
-check "sideloaded file in listing" 'echo "$SIDELOAD_LIST" | grep -q "external.txt"'
-check "sideloaded dir in listing" 'echo "$SIDELOAD_LIST" | grep -q "extdir/"'
+  SIDELOAD_LIST=$(s3 ls "s3://$BUCKET/" 2>/dev/null || true)
+  check "sideloaded file in listing" 'echo "$SIDELOAD_LIST" | grep -q "external.txt"'
+  check "sideloaded dir in listing" 'echo "$SIDELOAD_LIST" | grep -q "extdir/"'
 
-SIDELOAD_HEADERS=$(awsapi s3api head-object --bucket "$BUCKET" --key "external.txt" 2>/dev/null || true)
-check "sideloaded HEAD has ETag" 'echo "$SIDELOAD_HEADERS" | grep -q "ETag"'
-check "sideloaded ETag contains dash" 'echo "$SIDELOAD_HEADERS" | grep "ETag" | grep -q "\-"'
-check "sideloaded HEAD has ContentType" 'echo "$SIDELOAD_HEADERS" | grep -q "ContentType"'
+  if [ "$HAVE_AWS" -eq 1 ]; then
+    SIDELOAD_HEADERS=$(awsapi s3api head-object --bucket "$BUCKET" --key "external.txt" 2>/dev/null || true)
+    check "sideloaded HEAD has ETag" 'echo "$SIDELOAD_HEADERS" | grep -q "ETag"'
+    check "sideloaded ETag contains dash" 'echo "$SIDELOAD_HEADERS" | grep "ETag" | grep -q "\-"'
+    check "sideloaded HEAD has ContentType" 'echo "$SIDELOAD_HEADERS" | grep -q "ContentType"'
+  else
+    skip 3 "sideloaded HEAD (aws CLI not found)"
+  fi
 
-rm -f /tmp/nsfs-sideload-$$.txt /tmp/nsfs-sideload-nested-$$.txt
+  rm -f /tmp/nsfs-sideload-$$.txt /tmp/nsfs-sideload-nested-$$.txt
+fi
 
 # --- test directory objects (keys ending in /) ---
 
 log "directory objects"
-echo "folder body" > /tmp/nsfs-dirobj-$$.txt
-s3 put /tmp/nsfs-dirobj-$$.txt "s3://$BUCKET/myfolder/" > /dev/null 2>&1
-check ".folder sentinel on disk" '[ -f "$NSFS_ROOT/$BUCKET/myfolder/.folder" ]'
-check "myfolder/ is a directory" '[ -d "$NSFS_ROOT/$BUCKET/myfolder" ]'
+if [ "$HAVE_AWS" -eq 0 ]; then
+  # s3cmd appends the source file's name to a destination key that ends in "/"
+  skip 7 "directory objects (aws CLI not found;  s3cmd cannot write a key that ends in /)"
+else
+  echo "folder body" > /tmp/nsfs-dirobj-$$.txt
+  awsapi s3api put-object --bucket "$BUCKET" --key "myfolder/" --body /tmp/nsfs-dirobj-$$.txt > /dev/null || true
+  check ".folder sentinel on disk" 'fs test -f "$NSFS_ROOT/$BUCKET/myfolder/.folder"'
+  check "myfolder/ is a directory" 'fs test -d "$NSFS_ROOT/$BUCKET/myfolder"'
 
-s3 get "s3://$BUCKET/myfolder/" /tmp/nsfs-dirobj-get-$$.txt > /dev/null 2>&1
-check "directory object GET succeeds" '[ -f /tmp/nsfs-dirobj-get-$$.txt ]'
-check "directory object content matches" 'diff -q /tmp/nsfs-dirobj-$$.txt /tmp/nsfs-dirobj-get-$$.txt > /dev/null'
+  awsapi s3api get-object --bucket "$BUCKET" --key "myfolder/" /tmp/nsfs-dirobj-get-$$.txt > /dev/null || true
+  check "directory object GET succeeds" '[ -f /tmp/nsfs-dirobj-get-$$.txt ]'
+  check "directory object content matches" 'diff -q /tmp/nsfs-dirobj-$$.txt /tmp/nsfs-dirobj-get-$$.txt > /dev/null'
 
-DIROBJ_LIST=$(s3 ls "s3://$BUCKET/" 2>/dev/null || true)
-check "directory object in listing" 'echo "$DIROBJ_LIST" | grep -q "myfolder/"'
+  DIROBJ_LIST=$(s3 ls "s3://$BUCKET/" 2>/dev/null || true)
+  check "directory object in listing" 'echo "$DIROBJ_LIST" | grep -q "myfolder/"'
 
-s3 del "s3://$BUCKET/myfolder/" > /dev/null 2>&1
-check ".folder removed after delete" '[ ! -f "$NSFS_ROOT/$BUCKET/myfolder/.folder" ]'
-check "empty dir cleaned up" '[ ! -d "$NSFS_ROOT/$BUCKET/myfolder" ]'
+  awsapi s3api delete-object --bucket "$BUCKET" --key "myfolder/" > /dev/null || true
+  check ".folder removed after delete" '! fs test -f "$NSFS_ROOT/$BUCKET/myfolder/.folder"'
+  check "empty dir cleaned up" '! fs test -d "$NSFS_ROOT/$BUCKET/myfolder"'
 
-rm -f /tmp/nsfs-dirobj-$$.txt /tmp/nsfs-dirobj-get-$$.txt
+  rm -f /tmp/nsfs-dirobj-$$.txt /tmp/nsfs-dirobj-get-$$.txt
+fi
 
 # --- test multipart upload via aws s3api ---
 
 log "multipart upload (aws s3api)"
 
-MP_KEY="mp/large.bin"
-UPLOAD_ID=$(awsapi s3api create-multipart-upload \
-  --bucket "$BUCKET" --key "$MP_KEY" \
-  --query 'UploadId' --output text || true)
-check "create-multipart-upload returns upload_id" '[ -n "$UPLOAD_ID" ] && [ "$UPLOAD_ID" != "None" ]'
-
-# create 3 x 1MB parts
-PARTS_JSON="["
-for i in 1 2 3; do
-  dd if=/dev/urandom of="/tmp/nsfs-part-$$-$i.bin" bs=1M count=1 2>/dev/null
-  ETAG=$(awsapi s3api upload-part \
+if [ "$HAVE_AWS" -eq 0 ]; then
+  skip 10 "multipart upload (aws CLI not found)"
+else
+  MP_KEY="mp/large.bin"
+  UPLOAD_ID=$(awsapi s3api create-multipart-upload \
     --bucket "$BUCKET" --key "$MP_KEY" \
-    --upload-id "$UPLOAD_ID" --part-number "$i" \
-    --body "/tmp/nsfs-part-$$-$i.bin" \
-    --query 'ETag' --output text || true)
-  check "upload-part $i returns etag" '[ -n "$ETAG" ] && [ "$ETAG" != "None" ]'
-  [ "$i" -gt 1 ] && PARTS_JSON="$PARTS_JSON,"
-  PARTS_JSON="$PARTS_JSON{\"ETag\":$ETAG,\"PartNumber\":$i}"
-done
-PARTS_JSON="$PARTS_JSON]"
+    --query 'UploadId' --output text || true)
+  check "create-multipart-upload returns upload_id" '[ -n "$UPLOAD_ID" ] && [ "$UPLOAD_ID" != "None" ]'
 
-COMPLETE_OUT=$(awsapi s3api complete-multipart-upload \
-  --bucket "$BUCKET" --key "$MP_KEY" \
-  --upload-id "$UPLOAD_ID" \
-  --multipart-upload "{\"Parts\":$PARTS_JSON}" || true)
-check "complete-multipart-upload succeeds" '[ -n "$COMPLETE_OUT" ]'
+  # create 3 x 1MB parts
+  PARTS_JSON="["
+  for i in 1 2 3; do
+    dd if=/dev/urandom of="/tmp/nsfs-part-$$-$i.bin" bs=1M count=1 2>/dev/null
+    ETAG=$(awsapi s3api upload-part \
+      --bucket "$BUCKET" --key "$MP_KEY" \
+      --upload-id "$UPLOAD_ID" --part-number "$i" \
+      --body "/tmp/nsfs-part-$$-$i.bin" \
+      --query 'ETag' --output text || true)
+    check "upload-part $i returns etag" '[ -n "$ETAG" ] && [ "$ETAG" != "None" ]'
+    [ "$i" -gt 1 ] && PARTS_JSON="$PARTS_JSON,"
+    PARTS_JSON="$PARTS_JSON{\"ETag\":$ETAG,\"PartNumber\":$i}"
+  done
+  PARTS_JSON="$PARTS_JSON]"
 
-check "multipart object is regular file" '[ -f "$NSFS_ROOT/$BUCKET/mp/large.bin" ]'
-check "multipart object is NOT a directory" '[ ! -d "$NSFS_ROOT/$BUCKET/mp/large.bin" ]'
-check "mp/ dir exists" '[ -d "$NSFS_ROOT/$BUCKET/mp" ]'
+  COMPLETE_OUT=$(awsapi s3api complete-multipart-upload \
+    --bucket "$BUCKET" --key "$MP_KEY" \
+    --upload-id "$UPLOAD_ID" \
+    --multipart-upload "{\"Parts\":$PARTS_JSON}" || true)
+  check "complete-multipart-upload succeeds" '[ -n "$COMPLETE_OUT" ]'
 
-# verify content: concatenate parts and compare
-cat /tmp/nsfs-part-$$-1.bin /tmp/nsfs-part-$$-2.bin /tmp/nsfs-part-$$-3.bin \
-  > /tmp/nsfs-mp-expected-$$.bin
-awsapi s3api get-object --bucket "$BUCKET" --key "$MP_KEY" \
-  /tmp/nsfs-mp-got-$$.bin > /dev/null || true
-check "multipart GET content matches" \
-  'diff -q /tmp/nsfs-mp-expected-$$.bin /tmp/nsfs-mp-got-$$.bin > /dev/null'
+  check "multipart object is regular file" 'fs test -f "$NSFS_ROOT/$BUCKET/mp/large.bin"'
+  check "multipart object is NOT a directory" '! fs test -d "$NSFS_ROOT/$BUCKET/mp/large.bin"'
+  check "mp/ dir exists" 'fs test -d "$NSFS_ROOT/$BUCKET/mp"'
 
-# no staging dirs left
-STAGING=$(find "$NSFS_ROOT/$BUCKET" -maxdepth 1 -name '.multipart_*' 2>/dev/null)
-check "no leftover staging dirs" '[ -z "$STAGING" ]'
+  # verify content: concatenate parts and compare
+  cat /tmp/nsfs-part-$$-1.bin /tmp/nsfs-part-$$-2.bin /tmp/nsfs-part-$$-3.bin \
+    > /tmp/nsfs-mp-expected-$$.bin
+  awsapi s3api get-object --bucket "$BUCKET" --key "$MP_KEY" \
+    /tmp/nsfs-mp-got-$$.bin > /dev/null || true
+  check "multipart GET content matches" \
+    'diff -q /tmp/nsfs-mp-expected-$$.bin /tmp/nsfs-mp-got-$$.bin > /dev/null'
 
-rm -f /tmp/nsfs-part-$$-*.bin /tmp/nsfs-mp-expected-$$.bin /tmp/nsfs-mp-got-$$.bin
+  # no staging dirs left
+  STAGING=$(fs find "$NSFS_ROOT/$BUCKET" -maxdepth 1 -name '.multipart_*' 2>/dev/null)
+  check "no leftover staging dirs" '[ -z "$STAGING" ]'
+
+  rm -f /tmp/nsfs-part-$$-*.bin /tmp/nsfs-mp-expected-$$.bin /tmp/nsfs-mp-got-$$.bin
+fi
 
 # --- verify xattr naming on disk ---
 
 log "xattr naming verification"
-XATTRS=$(getfattr -d -m '.*' "$NSFS_ROOT/$BUCKET/flat.txt" 2>/dev/null || true)
+XATTRS=$(fs getfattr -d -m '.*' "$NSFS_ROOT/$BUCKET/flat.txt" 2>/dev/null || true)
 check "xattr uses user.nsfs: prefix" 'echo "$XATTRS" | grep -q "user.nsfs:"'
 check "xattr has user.nsfs:object_type" 'echo "$XATTRS" | grep -q "user.nsfs:object_type"'
 check "xattr has user.nsfs:owner" 'echo "$XATTRS" | grep -q "user.nsfs:owner"'
@@ -348,7 +456,7 @@ fi
 
 if [ "$VERBOSE" -eq 1 ]; then
   log "filesystem layout"
-  find "$NSFS_ROOT/$BUCKET" | sed "s|$NSFS_ROOT/||" | sort | sed 's/^/    /'
+  fs find "$NSFS_ROOT/$BUCKET" | sed "s|$NSFS_ROOT/||" | sort | sed 's/^/    /'
 fi
 
 # --- cleanup temp files ---
@@ -361,5 +469,5 @@ rm -f /tmp/nsfs-sib2-$$.txt /tmp/nsfs-sib2-get-$$.txt
 # --- summary ---
 
 echo ""
-echo "=== $TESTS tests: $PASS passed, $FAIL failed"
+echo "=== $TESTS tests: $PASS passed, $FAIL failed, $SKIPPED skipped"
 [ "$FAIL" -eq 0 ] && exit 0 || exit 1
