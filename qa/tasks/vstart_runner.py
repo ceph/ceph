@@ -1475,12 +1475,18 @@ def exec_test():
 
     # Fire up the Ceph cluster if the user requested it
     if opt_create_cluster or opt_create_cluster_only:
-        log.info("Creating cluster with {0} MDS daemons".format(
-            max_required_mds))
+        # MDSS_REQUIRED counts the daemons a test uses, and tests that
+        # make all of them active (set_max_mds(MDSS_REQUIRED)) need a
+        # standby to replace a rank they kill or fail, else the rank is
+        # never replaced and waits such as wait_for_death() time out.
+        # Start two standby MDS daemons more, as the teuthology clusters
+        # have spare daemons too.
+        num_mds = max_required_mds + 2
+        log.info("Creating cluster with {0} MDS daemons".format(num_mds))
         teardown_cluster()
         vstart_env = os.environ.copy()
         vstart_env["FS"] = "0"
-        vstart_env["MDS"] = max_required_mds.__str__()
+        vstart_env["MDS"] = str(num_mds)
         vstart_env["OSD"] = "4"
         vstart_env["MGR"] = max(max_required_mgr, 1).__str__()
 
