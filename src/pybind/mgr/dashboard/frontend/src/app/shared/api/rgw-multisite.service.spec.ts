@@ -2,7 +2,6 @@ import { HttpClientTestingModule, HttpTestingController } from '@angular/common/
 import { TestBed } from '@angular/core/testing';
 import { configureTestBed, RgwHelper } from '~/testing/unit-test-helper';
 import { RgwMultisiteService } from './rgw-multisite.service';
-import { BlockUIModule } from 'ng-block-ui';
 
 import { SharedModule } from '../shared.module';
 
@@ -28,7 +27,7 @@ describe('RgwMultisiteService', () => {
 
   configureTestBed({
     providers: [RgwMultisiteService],
-    imports: [HttpClientTestingModule, BlockUIModule.forRoot(), SharedModule]
+    imports: [HttpClientTestingModule, SharedModule]
   });
 
   beforeEach(() => {

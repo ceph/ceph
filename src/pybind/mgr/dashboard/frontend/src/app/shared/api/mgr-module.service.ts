@@ -1,6 +1,5 @@
 import { HttpClient } from '@angular/common/http';
 import { Injectable } from '@angular/core';
-import { BlockUIService } from 'ng-block-ui';
 
 import { from, Observable, Subject, timer } from 'rxjs';
 import { NotificationService } from '../services/notification.service';
@@ -10,8 +9,7 @@ import { MgrModuleInfo } from '../models/mgr-modules.interface';
 import { NotificationType } from '../enum/notification-type.enum';
 import { catchError, concatMap, delay, map, retryWhen, switchMap, tap } from 'rxjs/operators';
 import { SummaryService } from '../services/summary.service';
-
-const GLOBAL = 'global';
+import { GlobalLoaderService } from '../services/global-loader.service';
 
 /** Modules that require --force when not all mgr daemons support them. */
 const FORCE_ENABLE_MODULES = new Set(['feedback']);
@@ -26,7 +24,7 @@ export class MgrModuleService {
   readonly REFRESH_INTERVAL = 2000;
 
   constructor(
-    private blockUI: BlockUIService,
+    private globalLoader: GlobalLoaderService,
     private http: HttpClient,
     private notificationService: NotificationService,
     private router: Router,
@@ -132,7 +130,7 @@ export class MgrModuleService {
 
   private reconnectAfterModuleToggle(reconnectingMessage: string): Observable<void> {
     this.notificationService.suspendToasties(true);
-    this.blockUI.start(GLOBAL, reconnectingMessage);
+    this.globalLoader.start(reconnectingMessage);
 
     return timer(this.REFRESH_INTERVAL).pipe(
       switchMap(() => this.list()),
@@ -146,7 +144,7 @@ export class MgrModuleService {
       ),
       tap(() => {
         this.notificationService.suspendToasties(false);
-        this.blockUI.stop(GLOBAL);
+        this.globalLoader.stop();
       }),
       map(() => undefined)
     );
