@@ -702,7 +702,8 @@ seastar::future<> OSD::start()
   if (local_conf().get_val<bool>("crimson_osd_core_listeners")) {
     // optional, and best effort: bound only once all the messengers the
     // OSD needs have their ports, so as not to take them
-    co_await public_msgr->bind_core_listeners();
+    co_await public_msgr->bind_core_listeners(
+      local_conf()->ms_bind_port_min, local_conf()->ms_bind_port_max);
   }
   // create the admin-socket server, and the objects that register
   // to handle incoming commands

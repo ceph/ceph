@@ -73,14 +73,16 @@ public:
   bind_ertr::future<> bind(const entity_addrvec_t& addr) override;
 
   /// bind one more listener per reactor core (see core_listeners), on
-  /// free ports of ms_bind_port_min..ms_bind_port_max, in ascending order
-  /// of cores and ports, on the IP of the main address. A connection
-  /// accepted by core c's listener is placed on core c. Best effort: once
-  /// a core gets no port, neither it nor the cores after it get a
-  /// listener. Must follow a successful bind(); if called after start(),
-  /// the listeners accept at once. Not available with
-  /// dispatch_only_on_this_shard.
-  seastar::future<> bind_core_listeners() override;
+  /// free ports of min_port..max_port, in ascending order of cores and
+  /// ports, on the IP of the main address. The range is the caller's to
+  /// choose: it need not be the one bind() scans. A connection accepted
+  /// by core c's listener is placed on core c. Best effort: once a core
+  /// gets no port, neither it nor the cores after it get a listener (an
+  /// empty range thus binds none). Must follow a successful bind(); if
+  /// called after start(), the listeners accept at once. Not available
+  /// with dispatch_only_on_this_shard.
+  seastar::future<> bind_core_listeners(
+      uint32_t min_port, uint32_t max_port) override;
 
   /// the address of each core's listener, indexed by core: the current
   /// main address (thus reflecting a later-learned IP), with the core's
@@ -264,8 +266,10 @@ private:
   bool core_ports_exhausted = false;
   /// where the next core listener starts looking for a port: right above
   /// the port of the previous one, so that all of them together scan
-  /// ms_bind_port_min..max once
+  /// the range given to bind_core_listeners() once
   uint32_t core_port_scan_from = 0;
+  /// the last port of that range
+  uint32_t core_port_max = 0;
   ChainedDispatchers dispatchers;
   /// registered connections, by peer address and accepting per-core
   /// listener (nullopt for the main listener, and for outgoing ones)

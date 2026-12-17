@@ -78,12 +78,14 @@ public:
   virtual bind_ertr::future<> bind(const entity_addrvec_t& addr) = 0;
 
   /// bind one additional listener per reactor core, on the IP of the
-  /// main address: a connection accepted by core c's listener is served
-  /// on core c. Best effort: a core whose listener cannot be bound (e.g.
-  /// no free port left) gets none, and its clients keep using the main
-  /// address. Must follow a successful bind(); if called after start(),
-  /// the listeners accept at once.
-  virtual seastar::future<> bind_core_listeners() = 0;
+  /// main address and a free port of min_port..max_port: a connection
+  /// accepted by core c's listener is served on core c. Best effort: a
+  /// core whose listener cannot be bound (e.g. no free port left in the
+  /// range) gets none, and its clients keep using the main address. Must
+  /// follow a successful bind(); if called after start(), the listeners
+  /// accept at once.
+  virtual seastar::future<> bind_core_listeners(
+      uint32_t min_port, uint32_t max_port) = 0;
 
   /// the address of each core's listener, indexed by core (empty for a
   /// core without one); empty unless bind_core_listeners() was called

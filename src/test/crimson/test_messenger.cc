@@ -541,9 +541,11 @@ seastar::future<> test_preemptive_shutdown() {
  * per-core connection must be served on its core, and all of them must
  * coexist with each other and with the main connection.
  */
-/// n_core_ports: if set, the core listeners get only that many ports
-/// (ms_bind_port_min..max): the cores beyond them get no listener
-seastar::future<> test_core_listeners(std::optional<unsigned> n_core_ports = {}) {
+/// The core listeners take their ports from min_port..max_port, a range
+/// with n_expected free ports: the cores beyond those get no listener.
+/// Resolves to the port of the first core's listener.
+seastar::future<uint32_t> test_core_listeners(
+    uint32_t min_port, uint32_t max_port, unsigned n_expected) {
   struct test_state {
     class Server final
       : public crimson::net::Dispatcher {
@@ -563,7 +565,9 @@ seastar::future<> test_core_listeners(std::optional<unsigned> n_core_ports = {})
       seastar::future<> init(const entity_name_t& name,
                              const std::string& lname,
                              const uint64_t nonce,
-                             const entity_addr_t& addr) {
+                             const entity_addr_t& addr,
+                             uint32_t min_core_port,
+                             uint32_t max_core_port) {
         msgr = crimson::net::Messenger::create(
             name, lname, nonce, false);
         msgr->set_default_policy(crimson::net::SocketPolicy::stateless_server(0));
@@ -576,8 +580,8 @@ seastar::future<> test_core_listeners(std::optional<unsigned> n_core_ports = {})
             [addr] (const std::error_code& e) {
           logger().error("test_core_listeners(): bind failed at {}: {}",
                          addr, e.message());
-        })).then([this] {
-          return msgr->bind_core_listeners();
+        })).then([this, min_core_port, max_core_port] {
+          return msgr->bind_core_listeners(min_core_port, max_core_port);
         });
       }
       entity_addr_t get_addr() const {
@@ -640,36 +644,34 @@ seastar::future<> test_core_listeners(std::optional<unsigned> n_core_ports = {})
     };
   };
 
-  logger().info("test_core_listeners({}):",
-                n_core_ports ? std::to_string(*n_core_ports) : "all");
+  logger().info("test_core_listeners(ports {}..{}, {} listeners):",
+                min_port, max_port, n_expected);
   auto server = seastar::make_shared<test_state::Server>();
   auto client = seastar::make_shared<test_state::Client>();
   auto addr = get_server_addr();
   addr.set_type(entity_addr_t::TYPE_MSGR2);
   addr.set_family(AF_INET);
-  // the main address is bound to its own port, out of the range below
-  constexpr unsigned core_port_min = 9600;
-  auto set_range = n_core_ports ?
-    local_conf().set_val("ms_bind_port_min", std::to_string(core_port_min)
-    ).then([n_core_ports] {
-      return local_conf().set_val(
-        "ms_bind_port_max",
-        std::to_string(core_port_min + *n_core_ports - 1));
-    }) : seastar::now();
-  return set_range.then([server, client, addr] {
-    return seastar::when_all_succeed(
-      server->init(entity_name_t::OSD(8), "server5", 9, addr),
-      client->init(entity_name_t::CLIENT(9), "client5", 10));
-  }).then_unpack([server, client, n_core_ports] {
+  // the main address is bound to its own port, out of the core listeners'
+  // range
+  const uint32_t main_port = addr.get_port();
+  ceph_assert(main_port < min_port || main_port > max_port);
+  auto first_port = seastar::make_lw_shared<uint32_t>(0);
+  return seastar::when_all_succeed(
+    server->init(entity_name_t::OSD(8), "server5", 9, addr,
+                 min_port, max_port),
+    client->init(entity_name_t::CLIENT(9), "client5", 10)
+  ).then_unpack([server, client, n_expected, first_port] {
     const auto core_addrs = server->get_core_addrs();
     ceph_assert(core_addrs.size() == seastar::this_smp_shard_count());
+    ceph_assert(n_expected > 0 && !core_addrs.front().empty());
+    *first_port = core_addrs.front().front().get_port();
     // the main connection first (expected core: -1, any), then one per
     // core listener
     std::vector<std::pair<crimson::net::ConnectionRef, int>> conns;
     conns.emplace_back(client->connect(server->get_addr()), -1);
     for (unsigned core = 0; core < core_addrs.size(); ++core) {
       const auto& core_addr = core_addrs[core];
-      const bool expected = !n_core_ports || core < *n_core_ports;
+      const bool expected = core < n_expected;
       ceph_assert(core_addr.empty() == !expected);
       if (core_addr.empty()) {
         logger().info("test_core_listeners(): core {}: no listener", core);
@@ -708,16 +710,10 @@ seastar::future<> test_core_listeners(std::optional<unsigned> n_core_ports = {})
   }).then([server] {
     logger().info("server shutdown...");
     return server->shutdown();
-  }).then([n_core_ports] {
-    if (!n_core_ports) {
-      return seastar::now();
-    }
-    return local_conf().rm_val("ms_bind_port_min").then([] {
-      return local_conf().rm_val("ms_bind_port_max");
-    });
-  }).then([] {
+  }).then([first_port] {
     logger().info("test_core_listeners() done!\n");
-  }).handle_exception([server, client] (auto eptr) {
+    return *first_port;
+  }).handle_exception([server, client] (auto eptr) -> uint32_t {
     logger().error("test_core_listeners() failed: got exception {}", eptr);
     throw;
   });
@@ -4124,10 +4120,14 @@ seastar::future<int> do_test(seastar::app_template& app)
     ).then([] {
       return test_preemptive_shutdown();
     }).then([] {
-      return test_core_listeners();
-    }).then([] {
-      // fewer free ports than cores: the cores beyond them get no listener
-      return test_core_listeners(1);
+      // a range of the test's own, with room for all the cores even if
+      // some of its ports are taken
+      return test_core_listeners(
+        9600, 9699, seastar::this_smp_shard_count());
+    }).then([](uint32_t first_port) {
+      // fewer free ports than cores: the cores beyond them get no
+      // listener. That one port was free a moment ago
+      return test_core_listeners(first_port, first_port, 1).discard_result();
     }).then([test_addr, cmd_peer_addr, test_peer_addr, testpeer_islocal, peer_wins] {
       return test_v2_protocol(
           test_addr,

@@ -231,7 +231,7 @@ SocketMessenger::bind(const entity_addrvec_t& addrs)
 }
 
 seastar::future<>
-SocketMessenger::bind_core_listeners()
+SocketMessenger::bind_core_listeners(uint32_t min_port, uint32_t max_port)
 {
   assert(seastar::this_shard_id() == sid);
   // the core listeners are found via the main address, so bind() first
@@ -241,7 +241,10 @@ SocketMessenger::bind_core_listeners()
   const auto n_cores = seastar::this_smp_shard_count();
   core_ports.assign(n_cores, 0);
   core_ports_exhausted = false;
-  core_port_scan_from = crimson::common::local_conf()->ms_bind_port_min;
+  core_port_scan_from = min_port;
+  core_port_max = max_port;
+  logger().info("{} bind_core_listeners: {} cores, ports {}..{}",
+                *this, n_cores, min_port, max_port);
   auto cores = boost::irange<seastar::shard_id>(0, n_cores);
   return seastar::do_for_each(cores.begin(), cores.end(),
       [this](seastar::shard_id core) {
@@ -269,12 +272,12 @@ seastar::future<> SocketMessenger::bind_core_listener(seastar::shard_id core)
     return seastar::now();
   }
   const uint32_t scan_from = core_port_scan_from;
-  const uint32_t max_port = crimson::common::local_conf()->ms_bind_port_max;
+  const uint32_t max_port = core_port_max;
   auto core_listener = core_listeners[core];
   // The scan resumes above the previous core's port: the ports below it
   // were found taken (by others, or by the cores before this one) a moment
-  // ago. Restarting at ms_bind_port_min would retry all of them, for each
-  // core.
+  // ago. Restarting at the first port of the range would retry all of
+  // them, for each core.
   auto bound = scan_from <= max_port
     ? listen_on_first_free_port(get_myaddr(), scan_from, max_port,
         [core_listener](const entity_addr_t& to_bind) {
