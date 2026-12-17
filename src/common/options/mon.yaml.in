@@ -961,6 +961,20 @@ options:
   - paxos_propose_interval
   flags:
   - runtime
+- name: mon_mds_beacon_timer
+  type: bool
+  level: advanced
+  desc: check MDS beacons when their grace expires, not only at the mon tick
+  long_desc: Without it a silent MDS is failed up to mon_tick_interval after
+    mds_beacon_grace has expired.
+  default: true
+  services:
+  - mon
+  see_also:
+  - mds_beacon_grace
+  - mon_tick_interval
+  flags:
+  - runtime
 - name: mds_beacon_mon_down_grace
   type: secs
   level: advanced

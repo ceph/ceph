@@ -2309,6 +2309,7 @@ bool MDSMonitor::check_health(FSMap& fsmap, bool* propose_osdmap)
       std::max(g_conf()->mds_beacon_interval, g_conf()->mds_beacon_grace * 0.5);
 
   // check beacon timestamps
+  next_beacon_deadline = mono_clock::zero();
   vector<mds_gid_t> to_remove;
   const bool mon_down = mon.is_mon_down();
   const auto mds_beacon_mon_down_grace =
@@ -2325,7 +2326,14 @@ bool MDSMonitor::check_health(FSMap& fsmap, bool* propose_osdmap)
       continue;
     }
 
-    if (since_last.count() >= g_conf()->mds_beacon_grace) {
+    if (since_last.count() < g_conf()->mds_beacon_grace) {
+      auto deadline = beacon_info.stamp +
+        ceph::make_timespan(g_conf()->mds_beacon_grace);
+      if (mono_clock::is_zero(next_beacon_deadline) ||
+          deadline < next_beacon_deadline) {
+        next_beacon_deadline = deadline;
+      }
+    } else {
       auto& info = fsmap.get_info_gid(gid);
       dout(1) << "no beacon from mds." << info.rank << "." << info.inc
               << " (gid: " << gid << " addr: " << info.addrs
@@ -2591,6 +2599,38 @@ void MDSMonitor::tick()
   }
 
   last_tick = mono_clock::now();
+  schedule_beacon_check();
+}
+
+void MDSMonitor::schedule_beacon_check()
+{
+  if (beacon_timer || mono_clock::is_zero(next_beacon_deadline) ||
+      !g_conf().get_val<bool>("mon_mds_beacon_timer")) {
+    return;
+  }
+  auto delay = std::chrono::duration<double>(
+    next_beacon_deadline - mono_clock::now()).count();
+  if (delay >= g_conf()->mon_tick_interval) {
+    return;
+  }
+  // a little late, so that check_health() sees the grace expired
+  delay = std::max(delay, 0.0) + 0.05;
+  dout(20) << __func__ << " in " << delay << "s" << dendl;
+  beacon_timer = mon.timer.add_event_after(delay,
+    new C_MonContext{&mon, [this](int r) {
+      beacon_timer = nullptr;
+      if (r >= 0 && is_active() && is_leader()) {
+        tick();
+      }
+    }});
+}
+
+void MDSMonitor::on_shutdown()
+{
+  if (beacon_timer) {
+    mon.timer.cancel_event(beacon_timer);
+    beacon_timer = nullptr;
+  }
 }
 
 MDSMonitor::MDSMonitor(Monitor &mn, Paxos &p, string service_name)
