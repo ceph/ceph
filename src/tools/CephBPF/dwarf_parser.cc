@@ -72,11 +72,6 @@ bool DwarfParser::die_has_loclist(Dwarf_Die *begin_die) const {
   return false;
 }
 
-bool DwarfParser::has_loclist() const {
-  assert(cur_cu);
-  return die_has_loclist(cur_cu);
-}
-
 bool DwarfParser::func_entrypc(Dwarf_Die *func, Dwarf_Addr *addr) {
   assert(func);
 
@@ -270,8 +265,8 @@ bool DwarfParser::find_prologue(Dwarf_Die *func, Dwarf_Addr &pc) {
   int dwbias = 0;
   entrypc += dwbias;
 
-  // identify whether it's compiled with -O2 -g
-  if (has_loclist()) {
+  // identify whether it's compiled with optimization (location lists present)
+  if (die_has_loclist(func)) {
     pc = entrypc;
     return true;
   }
@@ -858,17 +853,14 @@ int handle_module(Dwfl_Module *dwflmod, void **userdata,
     if (dwarf_offdie(dwarf, offset + header_size, &cu_die) != nullptr) {
       string cu_name = dwarf_diename(&cu_die) ?: "<unknown>";
       if (dp->filter_cu(cu_name) || cu_name == "<artificial>") {
-        dp->cur_cu = &cu_die;
         if (dwarf_getfuncs(&cu_die, (int (*)(Dwarf_Die *, void *))handle_function,
                            dp, 0) != 0) {
-          dp->cur_cu = nullptr;
           return DWARF_CB_ABORT;
         }
       }
     }
     offset = next_offset;
   }
-  dp->cur_cu = nullptr;
   int end_process_funcs_time = clock();
   double elapsed_sec = (double)(end_process_funcs_time - start_time) / CLOCKS_PER_SEC;
   debug_print("handle_module ", dp->cur_mod_name, " processing time: ", elapsed_sec, " seconds\n");
