@@ -14628,8 +14628,11 @@ void PrimaryLogPG::on_change(ObjectStore::Transaction &t)
   // them, and -EBUSY is the only refusal C_PoolMigrationReservationCallback
   // retries without tearing the migration down.
   reply_pending_pool_migration_reservation_ops(-EBUSY);
+  // Withdraw from the target too. Cancelling our own Objecter op leaves a
+  // request already queued there, which the target later grants to a source
+  // that has moved on and then holds for ever.
+  pool_migration_release_target_reservation();
   pool_migration_reservations_granted_source = false;
-  cancel_pool_migration_reservation_op();
 }
 
 void PrimaryLogPG::plpg_on_role_change()
@@ -17826,6 +17829,14 @@ void PrimaryLogPG::pool_migration_release_target_reservation()
 
   if (!pool_migration_target_pg.has_value()) {
     return;  // we never asked anybody
+  }
+
+  if (!pool.info.migration_target) {
+    // The migration went away in our map; there is nobody left to tell.
+    dout(10) << __func__ << " no migration target in our map, dropping "
+             << *pool_migration_target_pg << dendl;
+    pool_migration_target_pg.reset();
+    return;
   }
 
   // Release even when only requested: cancelling above removes our half only.
