@@ -475,6 +475,22 @@ TEST(MDSAuthCaps, QuarantineNoQFlag) {
   ASSERT_FALSE(cap.quarantine_access_in_caps(fsname, "volumes/subvol2"));
 }
 
+TEST(MDSAuthCaps, HasQuarantineAccess) {
+  const char *without[] = {"allow *", "allow rw path=/volumes/subvol1",
+                           "allow rwq fsname=other"};
+  for (auto str : without) {
+    MDSAuthCaps cap;
+    ASSERT_TRUE(cap.parse(str, NULL)) << str;
+    ASSERT_FALSE(cap.has_quarantine_access(fsname)) << str;
+  }
+  const char *with[] = {"allow rwQ", "allow r, allow rwq path=/volumes/subvol1"};
+  for (auto str : with) {
+    MDSAuthCaps cap;
+    ASSERT_TRUE(cap.parse(str, NULL)) << str;
+    ASSERT_TRUE(cap.has_quarantine_access(fsname)) << str;
+  }
+}
+
 TEST(MDSAuthCaps, QuarantineIsCapableWithQuarantineCheck) {
   // Test is_capable with check_quarantine_access=true
   MDSAuthCaps cap_no_q;
