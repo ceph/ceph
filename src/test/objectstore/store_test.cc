@@ -6915,10 +6915,8 @@ static void omap_same_txn_setup(ObjectStore *store,
   ASSERT_EQ(queue_transaction(store, ch, std::move(t)), 0);
 }
 
-static void omap_same_txn_fsck(ObjectStore *store,
-                               ObjectStore::CollectionHandle &ch)
+static void omap_same_txn_fsck(ObjectStore *store)
 {
-  ch.reset();
   ASSERT_EQ(store->umount(), 0);
   EXPECT_EQ(store->fsck(false), 0);
   ASSERT_EQ(store->mount(), 0);
@@ -6941,7 +6939,8 @@ TEST_P(StoreTest, OMapClearOfCloneInSameTransaction) {
   store->omap_get(ch, clone, &hdr, &m);
   ASSERT_EQ(0u, hdr.length());
   ASSERT_EQ(0u, m.size());
-  omap_same_txn_fsck(store.get(), ch);
+  ch.reset();
+  omap_same_txn_fsck(store.get());
 }
 
 TEST_P(StoreTest, OMapClearOfBigCloneInSameTransaction) {
@@ -6964,7 +6963,8 @@ TEST_P(StoreTest, OMapClearOfBigCloneInSameTransaction) {
   ASSERT_EQ(0u, m.size());
   store->omap_get(ch, head, &hdr, &m);
   ASSERT_EQ(1000u, m.size());
-  omap_same_txn_fsck(store.get(), ch);
+  ch.reset();
+  omap_same_txn_fsck(store.get());
 }
 
 TEST_P(StoreTest, OMapRmKeyRangeOfCloneInSameTransaction) {
@@ -6986,7 +6986,8 @@ TEST_P(StoreTest, OMapRmKeyRangeOfCloneInSameTransaction) {
   ASSERT_EQ(0u, m.count("3"));
   ASSERT_EQ(0u, m.count("6"));
   ASSERT_EQ(1u, m.count("7"));
-  omap_same_txn_fsck(store.get(), ch);
+  ch.reset();
+  omap_same_txn_fsck(store.get());
 }
 
 TEST_P(StoreTest, OMapRangeRemovalAfterSetKeysInSameTransaction) {
@@ -7026,7 +7027,8 @@ TEST_P(StoreTest, OMapRangeRemovalAfterSetKeysInSameTransaction) {
     store->omap_get(ch, hoid, &hdr, &m);
     ASSERT_EQ(0u, m.size());
   }
-  omap_same_txn_fsck(store.get(), ch);
+  ch.reset();
+  omap_same_txn_fsck(store.get());
 }
 
 TEST_P(StoreTest, OMapIterator) {
