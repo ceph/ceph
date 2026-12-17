@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 # pylint: disable=too-many-lines
 import errno
+import json
 from copy import deepcopy
 from unittest.mock import Mock, patch
 from urllib.parse import urlencode
@@ -124,6 +125,64 @@ class NFSGaneshaExportsTest(ControllerTestCase):
                   version=APIVersion(2, 0))
         self.assertStatus(200)
         self.assertJsonBody(applied_nfs_export.changes[0])
+
+    def test_set_export_moved_cephfs_export_drops_stored_client(self):
+        """A CephFS export moved to another path gets a client of its own.
+
+        The stored cmount_path names the client mounted on the path being
+        left behind and the stored user_id that client's identity, so an edit
+        that moves the export sends neither of them on to mgr/nfs.
+        """
+        existing_export = deepcopy(self._nfs_module_export)
+        existing_export['path'] = '/vol/sub1'
+        existing_export['fsal'] = {'name': 'CEPH', 'fs_name': 'myfs',
+                                   'cmount_path': '/vol/sub1',
+                                   'user_id': 'nfs.myc.myfs.deadbeef'}
+        moved_export = deepcopy(existing_export)
+        moved_export['path'] = '/vol/sub2'
+
+        applied_nfs_export = deepcopy(self._applied_export)
+        applied_nfs_export.append(moved_export)
+        applied_nfs_export.has_error = False
+        mgr.remote = Mock(side_effect=[existing_export, applied_nfs_export])
+
+        self._put('/api/nfs-ganesha/export/myc/2',
+                  moved_export,
+                  version=APIVersion(2, 0))
+        self.assertStatus(200)
+        applied_args = mgr.remote.call_args_list[-1][0]
+        self.assertEqual(applied_args[1], 'export_apply')
+        self.assertEqual(json.loads(applied_args[3])['fsal'],
+                         {'name': 'CEPH', 'fs_name': 'myfs'})
+
+    def test_set_export_cephfs_export_without_stored_cmount_path(self):
+        """An export written before cmount_path existed can still be edited.
+
+        It carries a user_id of a root mounted client and no cmount_path, so
+        mgr/nfs hands it a client of its own at its path on this first update
+        and derives the user_id from that. Sending the stored one back would
+        only be the identity being replaced, which mgr/nfs rejects.
+        """
+        existing_export = deepcopy(self._nfs_module_export)
+        existing_export['path'] = '/vol/sub1'
+        existing_export['fsal'] = {'name': 'CEPH', 'fs_name': 'myfs',
+                                   'user_id': 'nfs.myc.myfs.deadbeef'}
+        edited_export = deepcopy(existing_export)
+        edited_export['access_type'] = 'RO'
+
+        applied_nfs_export = deepcopy(self._applied_export)
+        applied_nfs_export.append(edited_export)
+        applied_nfs_export.has_error = False
+        mgr.remote = Mock(side_effect=[existing_export, applied_nfs_export])
+
+        self._put('/api/nfs-ganesha/export/myc/2',
+                  edited_export,
+                  version=APIVersion(2, 0))
+        self.assertStatus(200)
+        applied_args = mgr.remote.call_args_list[-1][0]
+        self.assertEqual(applied_args[1], 'export_apply')
+        self.assertEqual(json.loads(applied_args[3])['fsal'],
+                         {'name': 'CEPH', 'fs_name': 'myfs'})
 
     def test_delete_export(self):
         mgr.remote = Mock(side_effect=[self._nfs_module_export, None])

@@ -1,0 +1,28 @@
+release-notes:
+  section:
+    nfs:
+      notes:
+        - |
+          A CephFS export now gets a libcephfs client of its own, mounted at
+          the export path and holding CephX caps for that path only: the
+          default of `cmount_path` changed from `/` to the `path` of the
+          export. Two exports still share one libcephfs client when they are
+          given the same `cmount_path` explicitly. NFS-Ganesha does not
+          subtree check the file handles that NFS clients send it, so each of
+          the exports on a shared client exposes everything below that
+          `cmount_path`.
+        - |
+          An existing export keeps the `cmount_path` it was created with, `/`
+          included, when it is updated. Two updates are the exception and do
+          move an export onto a client of its own: one that moves its `path`
+          out from under the client it mounts on, and the first update of an
+          export old enough to carry no `cmount_path` at all. Both give the
+          export a new CephX identity and restart the NFS service of the
+          cluster, so plan such an update rather than letting it happen in
+          passing. The CephX user of the client the export moved off is left
+          behind, as other exports may still be using it; remove it with
+          `ceph auth rm` once no export names it.
+        - |
+          A cluster deployed with `clients_per_pool` provisions its client
+          pool when the first export asks for a shared `cmount_path`, rather
+          than when the cluster is deployed.
