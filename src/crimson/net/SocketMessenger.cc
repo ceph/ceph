@@ -445,7 +445,9 @@ seastar::future<> SocketMessenger::shutdown()
     assert(dispatchers.empty());
     auto d_core_listeners = std::move(core_listeners);
     core_listeners.clear();
-    core_ports.clear();
+    // core_ports is kept for now: a connection accepted by a core listener
+    // may still be handshaking, and looks up the address it was reached
+    // at (get_myaddrs_via()) until it is closed below
     return seastar::parallel_for_each(std::move(d_core_listeners),
         [](ShardedServerSocket* core_listener) {
       return core_listener ? core_listener->shutdown_destroy()
@@ -475,6 +477,8 @@ seastar::future<> SocketMessenger::shutdown()
     });
   }).then([this] {
     ceph_assert(connections.empty());
+    // no connection is left to ask for a core listener's address
+    core_ports.clear();
     shutdown_promise.set_value();
   });
 }
