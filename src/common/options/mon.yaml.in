@@ -947,6 +947,20 @@ options:
   - runtime
   services:
   - mon
+- name: mon_mds_recovery_immediate_propose
+  type: bool
+  level: advanced
+  desc: propose the state changes of a recovering MDS rank at once
+  long_desc: Record each step of an MDS rank's recovery (resolve, reconnect,
+    rejoin, clientreplay, active) in the FSMap without waiting for
+    paxos_propose_interval. Clients of the rank wait for every step.
+  default: true
+  services:
+  - mon
+  see_also:
+  - paxos_propose_interval
+  flags:
+  - runtime
 - name: mds_beacon_mon_down_grace
   type: secs
   level: advanced

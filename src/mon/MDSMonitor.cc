@@ -883,6 +883,17 @@ bool MDSMonitor::prepare_beacon(MonOpRequestRef op)
                           << info.rank;
       }
 
+      // clients of a recovering rank wait for each of these steps
+      if (info.rank != MDS_RANK_NONE && state != info.state &&
+          (state == MDSMap::STATE_RESOLVE ||
+           state == MDSMap::STATE_RECONNECT ||
+           state == MDSMap::STATE_REJOIN ||
+           state == MDSMap::STATE_CLIENTREPLAY ||
+           state == MDSMap::STATE_ACTIVE) &&
+          g_conf().get_val<bool>("mon_mds_recovery_immediate_propose")) {
+        force_immediate_propose();
+      }
+
       // Made it through special cases and validations, record the
       // daemon's reported state to the FSMap.
       pending.modify_daemon(gid, [state, seq](auto& info) {
