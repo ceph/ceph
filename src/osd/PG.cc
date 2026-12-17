@@ -950,11 +950,11 @@ void PG::prepare_write(
   bool need_write_epoch,
   ObjectStore::Transaction &t)
 {
-  info.stats.stats.add(unstable_stats);
-  unstable_stats.clear();
   map<string,bufferlist> km;
   string key_to_remove;
   if (dirty_big_info || dirty_info) {
+    info.stats.stats.add(unstable_stats);
+    unstable_stats.clear();
     int ret = prepare_info_keymap(
       cct,
       &km,

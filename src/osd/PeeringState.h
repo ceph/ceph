@@ -2243,7 +2243,7 @@ public:
   void adjust_purged_snaps(
     std::function<void(interval_set<snapid_t> &snaps)> f);
 
-  /// Updates info.hit_set to hset_history, does not dirty
+  /// Updates info.hit_set to hset_history and marks dirty_info if changed
   void update_hset(const pg_hit_set_history_t &hset_history);
 
   /// Get all pg_shards that needs recovery
