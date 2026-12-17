@@ -411,9 +411,7 @@ ShardedServerSocket::listen(entity_addr_t addr)
       ss.listener.reset();
     }
     ss.listen_addr = addr;
-    if (!ss.listens_on_this_shard()) {
-      return;
-    }
+    assert(ss.listens_on_this_shard());
     seastar::socket_address s_addr(addr.in4_addr());
     seastar::listen_options lo;
     lo.reuse_address = true;
@@ -426,19 +424,30 @@ ShardedServerSocket::listen(entity_addr_t addr)
   // also registers on its own reactor so accepted connections are handed
   // there. Listening on every reactor races the other messengers and
   // exhausts ms_bind_port_min..max.
-  seastar::future<> bound = seastar::now();
+  //
+  // The one shard that listens besides #0, unless all of them do (see
+  // listens_on_this_shard()). A listener with a fixed target shard is
+  // bound by a port scan too: a port found taken then costs a call to
+  // these two shards, not to all of them.
+  std::optional<seastar::shard_id> other_sid;
   if (listen_on_primary_only) {
     ceph_assert_always(dispatch_only_on_primary_sid);
-    if (primary_sid == 0) {
-      bound = this->container().invoke_on(0, bind_on_shard);
-    } else {
-      bound = seastar::when_all_succeed(
-        this->container().invoke_on(0, bind_on_shard),
-        this->container().invoke_on(primary_sid, bind_on_shard)
-      ).discard_result();
-    }
-  } else {
+    other_sid = primary_sid;
+  } else if (fixed_sid && !dispatch_only_on_primary_sid) {
+    other_sid = *fixed_sid;
+    // not necessarily one of the two: for this shard's logs
+    listen_addr = addr;
+  }
+  seastar::future<> bound = seastar::now();
+  if (!other_sid) {
     bound = this->container().invoke_on_all(bind_on_shard);
+  } else if (*other_sid == 0) {
+    bound = this->container().invoke_on(0, bind_on_shard);
+  } else {
+    bound = seastar::when_all_succeed(
+      this->container().invoke_on(0, bind_on_shard),
+      this->container().invoke_on(*other_sid, bind_on_shard)
+    ).discard_result();
   }
   return bound.then([] {
     return listen_ertr::now();
