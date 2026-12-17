@@ -6853,10 +6853,18 @@ PeeringState::MigratingSource::react(const PoolMigrationStoppedRevoked &)
   DECLARE_LOCALS;
   ps->state_set(PG_STATE_MIGRATION_WAIT);
   suspend_migration();
-  if (pl->pool_migration_resume_after_drain(0)) {
-    return transit<NotMigrating>();
+  // Wait before re-requesting, as the too-full path does. Re-requesting at
+  // once spins on any refusal the target keeps repeating.
+  float delay = ps->cct->_conf.get_val<double>("osd_pool_migration_retry_interval");
+  if (!pl->pool_migration_resume_after_drain(delay)) {
+    pl->schedule_event_after(
+      std::make_shared<PGPeeringEvent>(
+        ps->get_osdmap_epoch(),
+        ps->get_osdmap_epoch(),
+        DoPoolMigration()),
+      delay);
   }
-  return transit<WaitLocalPoolMigrationReserved>();
+  return transit<NotMigrating>();
 }
 
 boost::statechart::result
