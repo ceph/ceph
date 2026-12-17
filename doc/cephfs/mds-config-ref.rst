@@ -4,6 +4,10 @@
  MDS Config Reference
 ======================
 
+.. meta::
+   :description: The Metadata Server (MDS) options for cache, directories, beacons, the balancer, sessions, the op tracker and dmClock QoS, how to set and view them, and developer options that can crash the MDS.
+   :ceph-page-type: reference
+
 These options configure the Ceph Metadata Server (MDS). The options under
 `Developer Options`_ are for testing and debugging. Some of them crash the MDS
 or delete metadata on purpose.

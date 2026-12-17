@@ -3,6 +3,10 @@
 Multiple Ceph File Systems
 ==========================
 
+.. meta::
+   :description: Enable multiple CephFS file systems in one cluster, create another with ceph fs volume create, restrict clients to it with fs authorize, and weigh the cost of the extra MDS daemons each one needs.
+   :ceph-page-type: procedure
+
 
 Beginning with the Pacific release, multiple file system support is stable
 and ready to use. This functionality allows configuring separate file systems

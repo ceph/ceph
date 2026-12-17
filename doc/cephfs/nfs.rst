@@ -4,6 +4,10 @@
 NFS
 ===
 
+.. meta::
+   :description: Configure an NFS-Ganesha cluster by hand to export CephFS through FSAL_CEPH, set up the ceph.conf of its libcephfs clients, and mount the export with NFSv4.1.
+   :ceph-page-type: procedure
+
 CephFS namespaces can be exported over NFS protocol using the `NFS-Ganesha NFS
 server`_.  This document provides information on configuring NFS-Ganesha
 clusters manually.  The simplest and preferred way of managing NFS-Ganesha

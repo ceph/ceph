@@ -4,6 +4,10 @@
 CephFS Top Utility
 ==================
 
+.. meta::
+   :description: The cephfs-top utility and the stats Manager module that feeds it: ceph fs perf stats output, the client.fstop user, the metric fields, command-line options and interactive commands.
+   :ceph-page-type: reference
+
 CephFS provides `top(1)`\-like utility to display various Ceph Filesystem metrics
 in real time. `cephfs-top` is a curses-based Python script which makes use of `stats`
 plugin in Ceph Manager to fetch (and display) metrics.

@@ -4,6 +4,10 @@
 SMB Service
 ===========
 
+.. meta::
+   :description: The cephadm smb service that deploys Samba containers for CephFS shares, still under active development: its specification fields, TLS settings, configuration sources and limitations.
+   :ceph-page-type: reference
+
 .. warning::
 
     SMB support is under active development and many features may be

@@ -4,6 +4,10 @@
  Ceph File System
 =================
 
+.. meta::
+   :description: The Ceph File System (CephFS), a POSIX-compliant file system built on RADOS: what it is, how to create a first volume, and the pages on administering, mounting and troubleshooting it.
+   :ceph-page-type: assembly
+
 The Ceph File System, or **CephFS**, is a POSIX-compliant file system built on
 top of Ceph's distributed object store, **RADOS**. CephFS endeavors to provide
 a state-of-the-art, multi-use, highly available, and performant file store for

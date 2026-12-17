@@ -4,6 +4,10 @@
 MDS Daemon Commands
 ===================
 
+.. meta::
+   :description: The ceph tell mds commands for status, cache, requests, client sessions, scrub, journal, directory fragments and profiling, some for developers only, and the CephFS client admin socket commands.
+   :ceph-page-type: reference
+
 Each MDS daemon accepts commands that report its state and change its
 behavior. Most of these commands have no equivalent among the ``ceph fs`` and
 ``ceph mds`` commands. To send one to a running MDS, run a command of the
