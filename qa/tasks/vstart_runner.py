@@ -962,6 +962,14 @@ class LocalMDSCluster(LocalCephCluster, tasks.cephfs.filesystem.MDSClusterBase):
     def mds_daemons(self):
         return self._mds_daemons
 
+    def get_config(self, key, service_type=None):
+        # LocalCephCluster.get_config() always asks mds.a, which some tests
+        # stop: ask a running MDS, as MDSClusterBase.get_config() does
+        if service_type == 'mds':
+            return tasks.cephfs.filesystem.MDSClusterBase.get_config(
+                self, key, service_type)
+        return super().get_config(key, service_type)
+
     def clear_firewall(self):
         # FIXME: unimplemented
         pass
