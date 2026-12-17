@@ -114,6 +114,13 @@ add_executable(unittest_mon_election
 add_ceph_unittest(unittest_mon_election)
 target_link_libraries(unittest_mon_election mon global)
 
+# unittest_mon_session
+add_executable(unittest_mon_session
+  test_mon_session.cc
+  )
+add_ceph_unittest(unittest_mon_session)
+target_link_libraries(unittest_mon_session mon global)
+
 # unittest_monmap_monitor
 add_executable(unittest_monmap_monitor
   test_monmap_monitor.cc

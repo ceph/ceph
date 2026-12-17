@@ -762,6 +762,7 @@ public:
   friend class MonmapMonitor;
   friend class LogMonitor;
   friend class KVMonitor;
+  friend class MonitorSessionTest;
 
   // -- sessions --
   MonSessionMap session_map;
