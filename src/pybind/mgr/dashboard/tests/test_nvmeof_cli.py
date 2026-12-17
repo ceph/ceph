@@ -543,6 +543,26 @@ class TestNvmeofCLICommandSuccessMessage:
         assert test_cmd not in NvmeofCLICommand.COMMANDS
         assert test_alias not in NvmeofCLICommand.COMMANDS
 
+    def test_plain_output_replaces_bare_exclusive_success(self):
+        test_cmd = "nvmeof test bare success"
+
+        class Model(NamedTuple):
+            status: Annotated[int, CliFlags.EXCLUSIVE_RESULT]
+
+        @NvmeofCLICommand(test_cmd, Model)
+        def fn(self):
+            return {"status": 0}
+
+        result = NvmeofCLICommand.COMMANDS[test_cmd].call(
+            MagicMock(),
+            {"format": "plain"},
+        )
+        assert result.retval == 0
+        assert result.stdout == f"{test_cmd}: Successful"
+        assert result.stderr == ''
+
+        del NvmeofCLICommand.COMMANDS[test_cmd]
+
     def test_map_failure_does_not_break_template_rendering(self):
         test_cmd = "nvmeof map failure fallback"
 
