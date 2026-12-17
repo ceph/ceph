@@ -19,7 +19,11 @@
 #include <pthread.h>
 
 #include <iostream>
+#include <memory>
 #include <string>
+#include <vector>
+
+#include <fmt/format.h>
 
 #include "common/async/context_pool.h"
 #include "include/ceph_features.h"
@@ -38,6 +42,8 @@
 
 #include "common/Timer.h"
 #include "common/ceph_argparse.h"
+#include "common/common_init.h"
+#include "common/errno.h"
 #include "common/pick_address.h"
 #include "common/Preforker.h"
 
@@ -72,13 +78,92 @@ static void usage()
 }
 
 
-MDSDaemon *mds = NULL;
+struct MDSInstance {
+  CephContext *cct = nullptr;
+  Messenger *msgr = nullptr;
+  std::unique_ptr<MonClient> monc;
+  MDSDaemon *mds = nullptr;
+};
+static std::vector<MDSInstance> instances;
 
 
 static void handle_mds_signal(int signum)
 {
-  if (mds)
-    mds->handle_signal(signum);
+  for (auto& i : instances) {
+    if (i.mds)
+      i.mds->handle_signal(signum);
+  }
+}
+
+// the context of an extra MDS daemon in this process, named <id>.<n>
+static CephContext *make_instance_context(std::vector<const char*> args,
+                                          const std::string& id)
+{
+  std::string cluster, conf_file_list;
+  env_to_vec(args);
+  CephInitParameters iparams = ceph_argparse_early_args(
+    args, CEPH_ENTITY_TYPE_MDS, &cluster, &conf_file_list);
+  iparams.name.set(CEPH_ENTITY_TYPE_MDS, id);
+  CephContext *cct = common_preinit(iparams, CODE_ENVIRONMENT_DAEMON, 0);
+  auto& conf = cct->_conf;
+  conf->cluster = cluster;
+  int r = conf.parse_config_files(
+    conf_file_list.empty() ? nullptr : conf_file_list.c_str(), &cerr, 0);
+  if (r < 0 && r != -ENOENT) {
+    derr << "mds." << id << ": error reading config file: "
+         << cpp_strerror(r) << dendl;
+    return nullptr;
+  }
+  conf.parse_env(cct->get_module_type());
+  conf.parse_argv(args);
+  if (!cct->_log->is_started())
+    cct->_log->start();
+  if (!conf->no_mon_config) {
+    conf.apply_changes(nullptr);
+    ceph::async::io_context_pool cp(1);
+    MonClient mc_bootstrap(cct, cp);
+    r = mc_bootstrap.get_monmap_and_config();
+    cp.stop();
+    if (r < 0) {
+      derr << "mds." << id << ": failed to fetch mon config" << dendl;
+      return nullptr;
+    }
+  }
+  conf.apply_changes(nullptr);
+  common_init_finish(cct);
+  return cct;
+}
+
+static Messenger *make_messenger(CephContext *cct)
+{
+  std::string public_msgr_type = cct->_conf->ms_public_type.empty() ?
+    cct->_conf.get_val<std::string>("ms_type") : cct->_conf->ms_public_type;
+  Messenger *msgr = Messenger::create(cct, public_msgr_type,
+				      entity_name_t::MDS(-1), "mds",
+				      Messenger::get_random_nonce());
+  if (!msgr)
+    return nullptr;
+  msgr->set_cluster_protocol(CEPH_MDS_PROTOCOL);
+
+  uint64_t required =
+    CEPH_FEATURE_OSDREPLYMUX;
+
+  msgr->set_default_policy(Messenger::Policy::lossy_client(required));
+  msgr->set_policy(entity_name_t::TYPE_MON,
+                   Messenger::Policy::lossy_client(CEPH_FEATURE_UID |
+                                                   CEPH_FEATURE_PGID64));
+  msgr->set_policy(entity_name_t::TYPE_MDS,
+                   Messenger::Policy::lossless_peer(CEPH_FEATURE_UID));
+  msgr->set_policy(entity_name_t::TYPE_CLIENT,
+                   Messenger::Policy::stateful_server(0));
+
+  entity_addrvec_t addrs;
+  pick_addresses(cct, CEPH_PICK_ADDRESS_PUBLIC, &addrs);
+  if (msgr->bindv(addrs) < 0) {
+    delete msgr;
+    return nullptr;
+  }
+  return msgr;
 }
 
 int main(int argc, const char **argv)
@@ -86,6 +171,7 @@ int main(int argc, const char **argv)
   ceph_pthread_setname("ceph-mds");
 
   auto args = argv_to_vec(argc, argv);
+  const auto orig_args = args;
   if (args.empty()) {
     cerr << argv[0] << ": -h or --help for usage" << std::endl;
     exit(1);
@@ -134,9 +220,6 @@ int main(int argc, const char **argv)
 
   Preforker forker;
 
-  entity_addrvec_t addrs;
-  pick_addresses(g_ceph_context, CEPH_PICK_ADDRESS_PUBLIC, &addrs);
-
   // Normal startup
   if (g_conf()->name.has_default_id()) {
     derr << "must specify '-i name' with the ceph-mds instance name" << dendl;
@@ -168,61 +251,63 @@ int main(int argc, const char **argv)
   common_init_finish(g_ceph_context);
   global_init_chdir(g_ceph_context);
 
-  std::string public_msgr_type = g_conf()->ms_public_type.empty() ? g_conf().get_val<std::string>("ms_type") : g_conf()->ms_public_type;
-  Messenger *msgr = Messenger::create(g_ceph_context, public_msgr_type,
-				      entity_name_t::MDS(-1), "mds",
-				      Messenger::get_random_nonce());
-  if (!msgr)
-    forker.exit(1);
-  msgr->set_cluster_protocol(CEPH_MDS_PROTOCOL);
-
-  cout << "starting " << g_conf()->name << " at " << msgr->get_myaddrs()
-       << std::endl;
-  uint64_t required =
-    CEPH_FEATURE_OSDREPLYMUX;
-
-  msgr->set_default_policy(Messenger::Policy::lossy_client(required));
-  msgr->set_policy(entity_name_t::TYPE_MON,
-                   Messenger::Policy::lossy_client(CEPH_FEATURE_UID |
-                                                   CEPH_FEATURE_PGID64));
-  msgr->set_policy(entity_name_t::TYPE_MDS,
-                   Messenger::Policy::lossless_peer(CEPH_FEATURE_UID));
-  msgr->set_policy(entity_name_t::TYPE_CLIENT,
-                   Messenger::Policy::stateful_server(0));
-
-  int r = msgr->bindv(addrs);
-  if (r < 0)
-    forker.exit(1);
+  const unsigned num_instances = g_conf().get_val<uint64_t>("mds_instances");
+  instances.resize(num_instances);
+  for (unsigned n = 0; n < num_instances; ++n) {
+    auto& i = instances[n];
+    if (n == 0) {
+      i.cct = g_ceph_context;
+    } else {
+      std::string id = fmt::format("{}.{}", g_conf()->name.get_id(), n);
+      i.cct = make_instance_context(orig_args, id);
+      if (!i.cct)
+        forker.exit(1);
+    }
+    i.msgr = make_messenger(i.cct);
+    if (!i.msgr)
+      forker.exit(1);
+    cout << "starting " << i.cct->_conf->name << " at "
+         << i.msgr->get_myaddrs() << std::endl;
+  }
 
   // set up signal handlers, now that we've daemonized/forked.
   init_async_signal_handler();
   register_async_signal_handler(SIGHUP, sighup_handler);
-  
+
   // get monmap
   ceph::async::io_context_pool ctxpool(2);
-  MonClient mc(g_ceph_context, ctxpool);
-  if (mc.build_initial_monmap() < 0)
-    forker.exit(1);
+  for (auto& i : instances) {
+    i.monc = std::make_unique<MonClient>(i.cct, ctxpool);
+    if (i.monc->build_initial_monmap() < 0)
+      forker.exit(1);
+  }
   global_init_chdir(g_ceph_context);
 
-  msgr->start();
-
   // start mds
-  mds = new MDSDaemon(g_conf()->name.get_id().c_str(), msgr, &mc, ctxpool);
-
-  // in case we have to respawn...
-  mds->orig_argc = argc;
-  mds->orig_argv = argv;
+  for (auto& i : instances) {
+    i.msgr->start();
+    i.mds = new MDSDaemon(i.cct->_conf->name.get_id(), i.msgr, i.monc.get(),
+                          ctxpool);
+    // in case we have to respawn...
+    i.mds->orig_argc = argc;
+    i.mds->orig_argv = argv;
+  }
 
   if (g_conf()->daemonize) {
     global_init_postfork_finish(g_ceph_context);
     forker.daemonize();
   }
 
-  r = mds->init();
-  if (r < 0) {
-    msgr->wait();
-    goto shutdown;
+  for (unsigned n = 0; n < instances.size(); ++n) {
+    if (instances[n].mds->init() < 0) {
+      for (unsigned m = 0; m < n; ++m)
+        instances[m].mds->handle_signal(SIGTERM);
+      for (unsigned m = n + 1; m < instances.size(); ++m)
+        instances[m].msgr->shutdown();
+      for (auto& i : instances)
+        i.msgr->wait();
+      goto shutdown;
+    }
   }
 
   register_async_signal_handler_oneshot(SIGINT, handle_mds_signal);
@@ -231,7 +316,8 @@ int main(int argc, const char **argv)
   if (g_conf()->inject_early_sigterm)
     kill(getpid(), SIGTERM);
 
-  msgr->wait();
+  for (auto& i : instances)
+    i.msgr->wait();
 
   unregister_async_signal_handler(SIGHUP, sighup_handler);
   unregister_async_signal_handler(SIGINT, handle_mds_signal);
@@ -242,16 +328,23 @@ int main(int argc, const char **argv)
   ctxpool.stop();
   // yuck: grab the mds lock, so we can be sure that whoever in *mds
   // called shutdown finishes what they were doing.
-  mds->mds_lock.lock();
-  mds->mds_lock.unlock();
+  for (auto& i : instances) {
+    i.mds->mds_lock.lock();
+    i.mds->mds_lock.unlock();
+  }
 
   pidfile_remove();
 
   // only delete if it was a clean shutdown (to aid memory leak
   // detection, etc.).  don't bother if it was a suicide.
-  if (mds->is_clean_shutdown()) {
-    delete mds;
-    delete msgr;
+  for (auto& i : instances) {
+    if (i.mds->is_clean_shutdown()) {
+      delete i.mds;
+      delete i.msgr;
+      i.monc.reset();
+      if (i.cct != g_ceph_context)
+        i.cct->put();
+    }
   }
 
   // cd on exit, so that gmon.out (if any) goes into a separate directory for each node.

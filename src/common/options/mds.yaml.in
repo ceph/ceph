@@ -44,6 +44,20 @@ options:
   - mds
   flags:
   - startup
+- name: mds_instances
+  type: uint
+  level: dev
+  desc: Number of MDS daemons to run in one ceph-mds process
+  long_desc: The ceph-mds process runs this many MDS daemons. The first is
+    named by -i; the others add .1, .2, ... to that name and need their own
+    keyrings. Each daemon has its own address, monitor session and rank (or
+    standby), and they share the process' memory.
+  default: 1
+  min: 1
+  services:
+  - mds
+  flags:
+  - startup
 - name: mds_data
   type: str
   level: advanced
