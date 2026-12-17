@@ -849,7 +849,7 @@ inputting ``print(mgr.version)`` at the prompt. And later
    Type "help", "copyright", "credits" or "license" for more information.
    (MgrModuleInteractiveConsole)
    [mgr self-test eval] >>> print(mgr.version)
-   ceph version Development (no_version) quincy (dev)
+   ceph version 22.0.0-dev (no_version) vampire (dev)
    [mgr self-test eval] >>> from timeit import timeit
    [mgr self-test eval] >>> timeit(mgr.get_mgr_id)
    0.16303414600042743

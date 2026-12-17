@@ -88,7 +88,11 @@ Using Cephadm
    ``Completed adding repo.`` is the last line of the output; on EL,
    ``Enabling EPEL...`` appears before it. To pin a specific release instead,
    give ``--version`` and the version in x.y.z form, for example
-   ``cephadm add-repo --version 20.2.4``.
+   ``cephadm add-repo --version 20.2.4``. A pre-release version, for example
+   ``23.1.0-rc.1``, is also valid. Its pre-release part starts with a letter:
+   ``23.1.0-5`` is not valid. A development version with build metadata,
+   for example ``24.0.0-dev+142.gabcdef123``, is not valid, because no
+   package repository exists for it.
 
 #. On EL, enable the CRB repository as in steps 3 and 4 of `RHEL`_. Some
    dependencies come from it: on EL 10, ``ceph-common`` needs ``lttng-ust``.

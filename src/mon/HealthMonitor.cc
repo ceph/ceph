@@ -19,6 +19,7 @@
 #include <regex>
 #include <time.h>
 #include <iterator>
+#include <algorithm>
 
 #include "crush/CrushWrapper.h"
 
@@ -42,6 +43,7 @@
 #include "common/debug.h"
 #include "common/Formatter.h"
 #include "common/prime.h"
+#include "common/short_version.h"
 
 #include "crush/CrushWrapper.h"
 
@@ -907,11 +909,17 @@ void HealthMonitor::check_for_older_version(health_check_map_t *checks)
     mon.get_all_versions(all_versions);
     if (all_versions.size() > 1) {
       dout(20) << __func__ << " all_versions=" << all_versions << dendl;
-      // The last entry has the largest version
-      dout(20) << __func__ << " highest version daemon count "
-	       << all_versions.rbegin()->second.size() << dendl;
-      // Erase last element (the highest version running)
-      all_versions.erase(all_versions.rbegin()->first);
+      // The map sorts the versions as text, which is not the version
+      // order: find the entry with the highest version.
+      auto highest = std::max_element(
+        all_versions.begin(), all_versions.end(),
+        [](const auto& a, const auto& b) {
+          return ceph::compare_short_versions(a.first, b.first) < 0;
+        });
+      dout(20) << __func__ << " highest version " << highest->first
+	       << " daemon count " << highest->second.size() << dendl;
+      // Erase the highest version running
+      all_versions.erase(highest);
       ceph_assert(all_versions.size() > 0);
       ostringstream ss;
       unsigned daemon_count = 0;

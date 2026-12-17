@@ -20,13 +20,50 @@ if [[ "$BASEDIR" == *:* ]] ; then
 fi
 
 version=$1
-[ -z "$version" ] && version=$(git describe --long --match 'v*' | sed 's/^v//')
-if expr index $version '-' > /dev/null; then
-    rpm_version=$(echo $version | cut -d - -f 1-1)
-    rpm_release=$(echo $version | cut -d - -f 2- | sed 's/-/./g')
+if [ -z "$version" ]; then
+    # Take the version from the VERSION file and the state of HEAD, not
+    # from git tag ancestry. ceph_version.py runs git itself. Stop on each
+    # failure of the script.
+    if ! version=$(src/script/ceph_version.py nice --git) ||
+       ! rpm_version=$(src/script/ceph_version.py rpm-version --git) ||
+       ! rpm_release=$(src/script/ceph_version.py rpm-release --git); then
+        echo "$SCRIPTNAME: cannot get the version from the VERSION file and git"
+        exit 1
+    fi
 else
-    rpm_version=$version
-    rpm_release=0
+    # A version of the Ceph version scheme, for example
+    # 22.0.0-dev+170123.g0123456ab, gives the Version 22.0.0~dev and the
+    # Release 170123.g0123456ab. The pre-release part must start with a
+    # letter. ceph_version.py exits with status 1 if the argument is not
+    # such a version. Only then use the old rules. Stop on each other
+    # failure, for example if python3 or the script is missing.
+    status=0
+    rpm_version=$(src/script/ceph_version.py rpm-version --version "$version") || status=$?
+    if [ "$status" -eq 0 ]; then
+        if ! rpm_release=$(src/script/ceph_version.py rpm-release --version "$version"); then
+            echo "$SCRIPTNAME: cannot get the RPM release of $version"
+            exit 1
+        fi
+    elif [ "$status" -eq 1 ] && src/script/ceph_version.py core --version 0.0.0 > /dev/null; then
+        # Python also exits with status 1 if it cannot start the script,
+        # so the check above makes sure that the script runs. The check
+        # does not read the VERSION file: a CI job can run this script in
+        # a partial copy of the source tarball without that file.
+        echo "$SCRIPTNAME: $version is not a version of the Ceph version scheme; use the old rules"
+        if expr index "$version" '-' > /dev/null; then
+            # An old "git describe" version, for example
+            # 19.3.0-7462-g565e5c65, or a downstream version with a package
+            # release, for example 18.2.1-123.el9
+            rpm_version=$(echo "$version" | cut -d - -f 1-1)
+            rpm_release=$(echo "$version" | cut -d - -f 2- | sed 's/-/./g')
+        else
+            rpm_version=$version
+            rpm_release=0
+        fi
+    else
+        echo "$SCRIPTNAME: src/script/ceph_version.py failed with status $status"
+        exit 1
+    fi
 fi
 
 outfile="ceph-$version"

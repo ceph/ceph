@@ -25,12 +25,12 @@ except Exception:
     pass
 
 def parse_ceph_release():
-    with open(os.path.join(top_level, 'src/ceph_release')) as f:
-        lines = f.readlines()
-        assert(len(lines) == 3)
-        # 16, pacific, dev
-        version, codename, status = [line.strip() for line in lines]
-        return version, codename, status
+    # e.g. 16, pacific, dev
+    sys.path.insert(0, os.path.join(top_level, 'src/script'))
+    import ceph_version
+    v = ceph_version.read_version(os.path.join(top_level, 'VERSION'))
+    header = os.path.join(top_level, 'src/common/ceph_releases.h')
+    return str(v.major), ceph_version.release_name(v, header), ceph_version.release_type(v)
 
 
 def latest_stable_release():
