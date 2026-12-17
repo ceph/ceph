@@ -2479,6 +2479,151 @@ TEST_P(seastore_test_t, pglog_rm_discontinuous_keys)
   });
 }
 
+TEST_P(seastore_test_t, pglog_rm_many_missing_keys_mixed)
+{
+  run_async([this] {
+    auto &test_obj = get_pgmeta_object(0);
+    test_obj.touch(*sharded_seastore);
+    test_obj.set_log_object(*sharded_seastore);
+
+    constexpr int key_count = 4096;
+    constexpr int batch_size = 128;
+    constexpr int value_size = 240;
+
+    auto make_key = [](int i) {
+      auto number = std::to_string(i);
+      return std::string(
+        "missing/0000000000000003."
+        "EAABB304E.head.object_") +
+        std::string(4 - number.size(), '0') +
+        number;
+    };
+
+    bufferlist value;
+    value.append(std::string(value_size, 'v'));
+
+    // 1. Build a long LogNode chain.
+    //
+    // Insert 4096 entries across multiple transactions.
+    // Each entry has a 240-byte value, forcing the LOG
+    // implementation to allocate many LogNodes.
+    for (int base = 0; base < key_count; base += batch_size) {
+      std::map<std::string, bufferlist> kvs;
+
+      for (int i = base;
+           i < base + batch_size && i < key_count;
+           ++i) {
+        kvs.emplace(make_key(i), value);
+      }
+
+      CTransaction t;
+      test_obj.set_omaps(t, std::move(kvs));
+      do_transaction(std::move(t));
+    }
+
+    // Force pending inserts to flush before deletion.
+    // This ensures that the delete operation must walk
+    // an already populated LogNode chain.
+    auto kvs = test_obj.get_omaps(
+      *sharded_seastore, std::string());
+
+    ASSERT_EQ(kvs.size(), static_cast<size_t>(key_count));
+    ASSERT_EQ(kvs.size(), test_obj.omap.size());
+
+    // 2. Build a large set of non-contiguous keys.
+    //
+    // Remove 3 out of every 4 keys:
+    //
+    //   delete: 0, 1, 2
+    //   keep:   3
+    //   delete: 4, 5, 6
+    //   keep:   7
+    //
+    // Total:
+    //   3072 deleted
+    //   1024 retained
+    std::set<std::string> to_remove;
+
+    for (int i = 0; i < key_count; ++i) {
+      if (i % 4 != 3) {
+        to_remove.insert(make_key(i));
+      }
+    }
+
+    ASSERT_EQ(to_remove.size(), 3072u);
+
+    // Non-contiguous missing/ keys must not be treated
+    // as a single continuous pg-log range.
+    ASSERT_FALSE(
+      crimson::os::seastore::log_manager::
+        is_continuous_fixed_width(to_remove));
+
+    // 3. Exercise the mixed DELETE/INSERT path.
+    //
+    // Both operations are issued in ONE transaction:
+    //
+    //   DELETE 3072 missing/ keys
+    //   INSERT missing/...0000 again
+    //
+    // merge_deltas() must flush the collected DELETE
+    // keys before applying the INSERT.
+    bufferlist updated_value;
+    updated_value.append(std::string("reinserted"));
+
+    {
+      CTransaction t;
+
+      // Exactly one omap_rmkeys operation.
+      test_obj.rm_omaps(t, to_remove);
+
+      // Reinsert a key deleted above.
+      test_obj.set_omap(
+        t, make_key(0), updated_value);
+
+      do_transaction(std::move(t));
+    }
+
+    // 4. Force deferred deltas to flush and read back.
+    kvs = test_obj.get_omaps(
+      *sharded_seastore, std::string());
+
+    // Expected:
+    //   1024 surviving original keys
+    //      1 reinserted key
+    //   --------------------------
+    //   1025 total
+    ASSERT_EQ(kvs.size(), 1025u);
+    ASSERT_EQ(kvs.size(), test_obj.omap.size());
+
+    // 5. Check every key and its value.
+    for (int i = 0; i < key_count; ++i) {
+      const auto key = make_key(i);
+      auto it = kvs.find(key);
+
+      if (i == 0) {
+        // DELETE followed by INSERT: new value wins.
+        ASSERT_NE(it, kvs.end()) << key;
+        EXPECT_EQ(it->second, updated_value);
+      } else if (i % 4 == 3) {
+        // Retained keys must have their original values.
+        ASSERT_NE(it, kvs.end()) << key;
+        EXPECT_EQ(it->second, value);
+      } else {
+        // Every deleted key must be absent.
+        EXPECT_EQ(it, kvs.end())
+          << "key not removed: " << key;
+      }
+    }
+
+    // 6. Check the entire OMAP against the expected map.
+    for (const auto &[key, expected] : test_obj.omap) {
+      auto it = kvs.find(key);
+      ASSERT_NE(it, kvs.end()) << key;
+      EXPECT_EQ(it->second, expected);
+    }
+  });
+}
+
 INSTANTIATE_TEST_SUITE_P(
   seastore_test,
   seastore_test_t,
