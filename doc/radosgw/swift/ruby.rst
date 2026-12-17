@@ -4,6 +4,10 @@
  Ruby Swift Examples
 =====================
 
+.. meta::
+   :description: The Ruby code examples for the Ceph Object Gateway (RGW) Swift API with cloudfiles: connect, create, list and delete containers and objects, and download objects.
+   :ceph-page-type: reference
+
 Create a Connection
 ===================
 

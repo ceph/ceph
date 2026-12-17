@@ -1,6 +1,10 @@
 Service Operations
 ==================
 
+.. meta::
+   :description: The Ceph Object Gateway S3 service operations that list a user's buckets and get usage statistics, with their request syntax, parameters and response entities.
+   :ceph-page-type: reference
+
 List Buckets
 ------------
 ``GET /`` returns a list of buckets created by the user making the request. ``GET /`` only

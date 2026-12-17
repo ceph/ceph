@@ -4,6 +4,10 @@
  Bucket Operations
 ===================
 
+.. meta::
+   :description: The Ceph Object Gateway S3 bucket operations, such as create, delete, list objects, ACLs, versioning, Object Lock, notifications and bucket logging, with their syntax, parameters and responses.
+   :ceph-page-type: reference
+
 PUT Bucket
 ----------
 Creates a new bucket. To create a bucket, you must have a user ID and a valid AWS Access Key ID to authenticate requests. You may not

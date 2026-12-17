@@ -3,6 +3,10 @@
 C# S3 Examples
 ==============
 
+.. meta::
+   :description: The C# code examples for the Ceph Object Gateway S3 API with the Amazon.S3 client: connect, list, create and delete buckets, create, download and delete objects, set ACLs, and generate signed URLs.
+   :ceph-page-type: reference
+
 Creating a Connection
 ---------------------
 

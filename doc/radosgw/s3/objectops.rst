@@ -1,6 +1,10 @@
 Object Operations
 =================
 
+.. meta::
+   :description: The Ceph Object Gateway S3 object operations, such as put, get, copy, append and remove, object ACLs, multipart uploads, retention and legal hold, with their syntax, headers and responses.
+   :ceph-page-type: reference
+
 Put Object
 ----------
 Adds an object to a bucket. You must have write permissions on the bucket to perform this operation.

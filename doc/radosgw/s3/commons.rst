@@ -2,6 +2,10 @@
  Common Entities
 =================
 
+.. meta::
+   :description: The common request headers and HTTP status codes of the Ceph Object Gateway S3 API, and the rgw_dns_name setting for path-style and virtual-hosted-style bucket access.
+   :ceph-page-type: reference
+
 .. toctree::
    :maxdepth: -1
 
