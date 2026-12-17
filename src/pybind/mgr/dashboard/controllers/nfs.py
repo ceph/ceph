@@ -359,6 +359,18 @@ class NFSGaneshaExports(RESTController):
             ss_export_fsal = existing_export.get('fsal', {})
             for key, value in ss_export_fsal.items():
                 raw_ex['fsal'][key] = value
+            # A CephFS export moved to another path cannot keep the client it
+            # is mounted on, nor the user_id derived from that client, so both
+            # are left for mgr/nfs to work out for the new path. An export
+            # stored before cmount_path existed has no client to keep either,
+            # and its user_id is the one mgr/nfs is about to replace, so it
+            # goes the same way rather than being sent back as a mismatch.
+            if (ss_export_fsal.get('name') == NFS_GANESHA_SUPPORTED_FSALS[0]
+                    and (not ss_export_fsal.get('cmount_path')
+                         or os.path.normpath(existing_export.get('path', ''))
+                         != os.path.normpath(path))):
+                raw_ex['fsal'].pop('cmount_path', None)
+                raw_ex['fsal'].pop('user_id', None)
 
         result = mgr.remote('nfs', 'export_apply', cluster_id, json.dumps(raw_ex))
         if result.has_error:

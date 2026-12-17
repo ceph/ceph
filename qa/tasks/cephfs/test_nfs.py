@@ -265,17 +265,21 @@ class TestNFS(MgrTestCase):
         self.sample_export['access_type'] = 'RO'
         self.sample_export['fsal']['user_id'] = f'{self.expected_name}.{self.fs_name}.3746f603'
         self.assertDictEqual(self.sample_export, nfs_output[1])
-        # Export-3 for subvolume with r only
+        # Export-3 for subvolume with r only. It mounts on the subvolume
+        # instead of /, so it has a user of its own
         self.sample_export['export_id'] = 3
         self.sample_export['path'] = sub_vol_path
         self.sample_export['pseudo'] = self.pseudo_path + '2'
-        self.sample_export['fsal']['user_id'] = f'{self.expected_name}.{self.fs_name}.3746f603'
+        self.sample_export['fsal']['cmount_path'] = sub_vol_path
+        sub_vol_user_id = nfs_output[2]['fsal']['user_id']
+        self.assertNotEqual(sub_vol_user_id,
+                            f'{self.expected_name}.{self.fs_name}.3746f603')
+        self.sample_export['fsal']['user_id'] = sub_vol_user_id
         self.assertDictEqual(self.sample_export, nfs_output[2])
-        # Export-4 for subvolume
+        # Export-4 for the same subvolume, so it shares that user
         self.sample_export['export_id'] = 4
         self.sample_export['pseudo'] = self.pseudo_path + '3'
         self.sample_export['access_type'] = 'RW'
-        self.sample_export['fsal']['user_id'] = f'{self.expected_name}.{self.fs_name}.3746f603'
         self.assertDictEqual(self.sample_export, nfs_output[3])
 
     def _get_export(self, pseudo_path=None):
@@ -1161,7 +1165,6 @@ class TestNFS(MgrTestCase):
                     "protocols": [4],
                     "fsal": {
                         "name": "CEPH",
-                        "user_id": "nfs.test.nfs-cephfs.3746f603",
                         "fs_name": self.fs_name
                     }
                 },
@@ -1174,7 +1177,6 @@ class TestNFS(MgrTestCase):
                     "protocols": [4],
                     "fsal": {
                         "name": "CEPH",
-                        "user_id": "nfs.test.nfs-cephfs.3746f603",
                         "fs_name": "invalid_fs_name"  # invalid fs
                     }
                 },
@@ -1187,7 +1189,6 @@ class TestNFS(MgrTestCase):
                     "protocols": [4],
                     "fsal": {
                         "name": "CEPH",
-                        "user_id": "nfs.test.nfs-cephfs.3746f603",
                         "fs_name": self.fs_name
                     }
                 }
@@ -1274,7 +1275,6 @@ class TestNFS(MgrTestCase):
                     "protocols": [4],
                     "fsal": {
                         "name": "CEPH",
-                        "user_id": "nfs.test.nfs-cephfs.3746f603",
                         "fs_name": self.fs_name
                     }
                 },
@@ -1287,7 +1287,6 @@ class TestNFS(MgrTestCase):
                     "protocols": [4],
                     "fsal": {
                         "name": "CEPH",
-                        "user_id": "nfs.test.nfs-cephfs.3746f603",
                         "fs_name": self.fs_name
                     }
                 },
@@ -1301,7 +1300,6 @@ class TestNFS(MgrTestCase):
                     "protocols": [4],
                     "fsal": {
                         "name": "CEPH",
-                        "user_id": "nfs.test.nfs-cephfs.3746f603",
                         "fs_name": "invalid_fs_name"
                     }
                 }
@@ -1454,13 +1452,15 @@ class TestNFS(MgrTestCase):
 
     def test_nfs_exports_with_same_and_diff_user_id(self):
         """
-        Test that exports with same FSAL share same user_id
+        Test that exports sharing a cmount_path share a user_id, and that
+        exports left at the default cmount_path do not
         """
         self._create_cluster_with_fs(self.fs_name)
 
         pseudo_path_1 = '/test1'
         pseudo_path_2 = '/test2'
         pseudo_path_3 = '/test3'
+        pseudo_path_4 = '/test4'
 
         # Create subvolumes
         self._cmd('fs', 'subvolume', 'create', self.fs_name, 'sub_vol_1')
@@ -1468,7 +1468,8 @@ class TestNFS(MgrTestCase):
 
         fs_path_1 = self._cmd('fs', 'subvolume', 'getpath', self.fs_name, 'sub_vol_1').strip()
         fs_path_2 = self._cmd('fs', 'subvolume', 'getpath', self.fs_name, 'sub_vol_2').strip()
-        # Both exports should have same user_id(since cmount_path=/ & fs_name is same)
+        # Without a cmount_path each export mounts on its own path, so the two
+        # get a user_id of their own rather than sharing a root mounted one
         self._create_export(export_id='1',
                             extra_cmd=['--pseudo-path', pseudo_path_1,
                                        '--path', fs_path_1])
@@ -1478,24 +1479,31 @@ class TestNFS(MgrTestCase):
 
         nfs_output_1 = self._get_export(pseudo_path_1)
         nfs_output_2 = self._get_export(pseudo_path_2)
-        # Check if both exports have same user_id
-        self.assertEqual(nfs_output_2['fsal']['user_id'], nfs_output_1['fsal']['user_id'])
-        self.assertEqual(nfs_output_1['fsal']['user_id'], 'nfs.test.nfs-cephfs.3746f603')
+        self.assertEqual(nfs_output_1['fsal']['cmount_path'], fs_path_1)
+        self.assertEqual(nfs_output_2['fsal']['cmount_path'], fs_path_2)
+        self.assertNotEqual(nfs_output_2['fsal']['user_id'], nfs_output_1['fsal']['user_id'])
 
+        # Exports given the same cmount_path do share a user_id
         cmount_path = '/volumes'
         self._create_export(export_id='3',
                             extra_cmd=['--pseudo-path', pseudo_path_3,
                                        '--path', fs_path_1,
                                        '--cmount-path', cmount_path])
+        self._create_export(export_id='4',
+                            extra_cmd=['--pseudo-path', pseudo_path_4,
+                                       '--path', fs_path_2,
+                                       '--cmount-path', cmount_path])
 
         nfs_output_3 = self._get_export(pseudo_path_3)
-        self.assertNotEqual(nfs_output_3['fsal']['user_id'], nfs_output_1['fsal']['user_id'])
+        nfs_output_4 = self._get_export(pseudo_path_4)
+        self.assertEqual(nfs_output_4['fsal']['user_id'], nfs_output_3['fsal']['user_id'])
         self.assertEqual(nfs_output_3['fsal']['user_id'], 'nfs.test.nfs-cephfs.32cd8545')
+        self.assertNotEqual(nfs_output_3['fsal']['user_id'], nfs_output_1['fsal']['user_id'])
 
-        # Deleting export with same user_id should not delete the user_id
-        self._delete_export(pseudo_path_1, True, nfs_output_1['fsal']['user_id'])
-        # Deleting export 22 should delete the user_id since it's only export left with that user_id
+        # Deleting an export whose user_id another export still uses keeps it
+        self._delete_export(pseudo_path_3, True, nfs_output_3['fsal']['user_id'])
+        # The last export using a user_id takes it with it
+        self._delete_export(pseudo_path_4, False, nfs_output_4['fsal']['user_id'])
+
+        self._delete_export(pseudo_path_1, False, nfs_output_1['fsal']['user_id'])
         self._delete_export(pseudo_path_2, False, nfs_output_2['fsal']['user_id'])
-
-        # Deleting export 23 should delete the user_id since it's only export with that user_id
-        self._delete_export(pseudo_path_3, False, nfs_output_3['fsal']['user_id'])

@@ -2,6 +2,7 @@ import errno
 import hashlib
 import json
 import logging
+import re
 import threading
 from contextlib import contextmanager
 from typing import (
@@ -114,8 +115,39 @@ def get_enctag_from_path(mgr: 'Module', fs_name: str, path: str) -> Optional[str
         raise NFSException(f"Failed to get enctag for path {path}: {e}", -errno.EIO)
 
 
+def _mds_cap_path(path: str) -> str:
+    """Write a path the way an MDS cap can carry it.
+
+    MDSAuthCaps only accepts [a-zA-Z0-9_./-] in an unquoted path, and any
+    directory can now end up in a cap as an export's own cmount_path, so a
+    name with a space or the like has to be quoted. Paths that parse unquoted
+    are left as they are, so existing users keep the caps they hold.
+
+    A quoted path ends at the first quote and there is no escape for one, so
+    a path holding a quote cannot be written at all: quoting it anyway would
+    end the cap early and let the rest of the name be read as further grants.
+    """
+    if re.fullmatch(r'[a-zA-Z0-9_./-]+', path):
+        return path
+    if '"' in path:
+        raise NFSInvalidOperation(
+            f"Invalid path: '{path}'. A path a CephFS client is mounted on "
+            "cannot contain a double quote, as its MDS caps cannot express one."
+        )
+    return '"{}"'.format(path)
+
+
+def _cmount_path_covers(cmount_path: str, path: str) -> bool:
+    """Whether a client mounted at cmount_path can serve path.
+
+    The export has to be the mount itself or sit below it, at a directory
+    boundary: a client mounted at /team cannot serve the sibling /team2.
+    """
+    return path == cmount_path or path.startswith(cmount_path.rstrip('/') + '/')
+
+
 def _validate_cmount_path(cmount_path: str, path: str) -> None:
-    if cmount_path not in path:
+    if not _cmount_path_covers(cmount_path, path):
         raise ValueError(
             f"Invalid cmount_path: '{cmount_path}'. The path '{path}' is not within the mount path. "
             f"Please ensure that the cmount_path includes the specified path '{path}'. "
@@ -1070,7 +1102,7 @@ class ExportMgr:
         nfs_caps = [
             'mon', 'allow r',
             'osd', osd_cap,
-            'mds', f'allow rw path={path}'
+            'mds', f'allow rw path={_mds_cap_path(path)}'
         ]
 
         ret, out, err = self.mgr.mon_command({
@@ -1200,9 +1232,12 @@ class ExportMgr:
             if earmark_resolver:
                 self._check_earmark(earmark_resolver, path, fs_name)
 
-            cmount_path = fsal.get("cmount_path", "/")
+            # cmount_path gives the export its own CephFS client,
+            # mounted and cephx restricted at the export's own path.
+            cmount_path = fsal.get("cmount_path") or path
             if cmount_path != "/":
                 _validate_cmount_path(cmount_path, path)
+            fsal["cmount_path"] = cmount_path
 
             # In client-pool mode the FSAL still carries slot 0 of the pool,
             # which is this very id, so the rule is the same either way.
@@ -1244,15 +1279,15 @@ class ExportMgr:
                              clients: list = [],
                              sectype: Optional[List[str]] = None,
                              xprtsec: Optional[str] = None,
-                             cmount_path: Optional[str] = "/",
+                             cmount_path: Optional[str] = None,
                              transports: Optional[List[str]] = None,
                              earmark_resolver: Optional[CephFSEarmarkResolver] = None,
                              kmip_key_id: Optional[str] = None
                              ) -> Dict[str, Any]:
 
         validate_cephfs_path(self.mgr, fs_name, path)
-        if cmount_path != "/":
-            _validate_cmount_path(cmount_path, path)  # type: ignore
+        if cmount_path and cmount_path != "/":
+            _validate_cmount_path(cmount_path, path)
 
         pseudo_path = normalize_path(pseudo_path)
         # Get the protocols based on cluster's enable_nfsv3 setting
@@ -1384,12 +1419,19 @@ class ExportMgr:
 
         fsal_dict = new_export_dict.get('fsal')
         if fsal_dict and fsal_dict['name'] == NFS_GANESHA_SUPPORTED_FSALS[0]:
-            # Ensure cmount_path is present in CephFS FSAL block
+            # Ensure cmount_path is present in CephFS FSAL block. Updating an
+            # export keeps the client it already mounts on, so re-applying an
+            # export that predates per-export clients does not move it to a
+            # different CephX user. An export moving to a path that client
+            # cannot serve has no client to keep, and neither has a new
+            # export: both get one of their own at their path.
             if not fsal_dict.get('cmount_path'):
-                if old_export:
-                    new_export_dict['fsal']['cmount_path'] = old_export.fsal.cmount_path
+                old_cmount_path = old_export.fsal.cmount_path if old_export else None
+                if old_cmount_path and _cmount_path_covers(old_cmount_path,
+                                                           new_export_dict['path']):
+                    new_export_dict['fsal']['cmount_path'] = old_cmount_path
                 else:
-                    new_export_dict['fsal']['cmount_path'] = '/'
+                    new_export_dict['fsal']['cmount_path'] = new_export_dict['path']
 
         # Set protocols based on cluster's enable_nfsv3 setting if not explicitly specified
         if 'protocols' not in new_export_dict:
