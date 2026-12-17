@@ -386,6 +386,8 @@ class MDSRank {
     void dump_status(Formatter *f) const;
 
     void hit_export_target(mds_rank_t rank, double amount=-1.0);
+    // whether that rank's daemon runs in this process
+    bool is_colocated(mds_rank_t rank) const;
     bool is_export_target(mds_rank_t rank) {
       const std::set<mds_rank_t>& map_targets = mdsmap->get_mds_info(get_nodeid()).export_targets;
       return map_targets.count(rank);

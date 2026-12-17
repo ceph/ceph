@@ -466,6 +466,12 @@ private:
   }
 };
 
+namespace {
+// the addresses of the MDS daemons in this process that hold a rank
+ceph::mutex colocated_lock = ceph::make_mutex("MDSRank::colocated");
+std::map<const MDSRank*, entity_addrvec_t> colocated_ranks;
+}
+
 MDSRank::MDSRank(
     mds_rank_t whoami_,
     ceph::fair_mutex &mds_lock_,
@@ -505,6 +511,10 @@ MDSRank::MDSRank(
     ioc(ioc)
 {
   hb = cct->get_heartbeat_map()->add_worker("MDSRank", pthread_self());
+  {
+    std::lock_guard l(colocated_lock);
+    colocated_ranks[this] = messenger->get_myaddrs();
+  }
 
   // The metadata pool won't change in the whole life time
   // of the fs, with this we can get rid of the mds_lock
@@ -552,6 +562,10 @@ MDSRank::MDSRank(
 
 MDSRank::~MDSRank()
 {
+  {
+    std::lock_guard l(colocated_lock);
+    colocated_ranks.erase(this);
+  }
   if (hb) {
     cct->get_heartbeat_map()->remove_worker(hb);
     hb = nullptr;
@@ -621,6 +635,15 @@ void MDSRank::update_targets()
 
   dout(20) << "updating export targets, currently " << map_targets.size() << " ranks are targets" << dendl;
 
+  // ranks in this process stay export targets, so that moving load to them
+  // never waits for the mons
+  std::set<mds_rank_t> active;
+  mdsmap->get_active_mds_set(active);
+  for (auto rank : active) {
+    if (rank != whoami && is_colocated(rank))
+      hit_export_target(rank, -1);
+  }
+
   bool send = false;
   set<mds_rank_t> new_map_targets;
 
@@ -654,6 +677,19 @@ void MDSRank::update_targets()
     auto m = make_message<MMDSLoadTargets>(mds_gid_t(monc->get_global_id()), new_map_targets);
     monc->send_mon_message(m.detach());
   }
+}
+
+bool MDSRank::is_colocated(mds_rank_t rank) const
+{
+  if (!mdsmap->is_up(rank))
+    return false;
+  auto addrs = mdsmap->get_addrs(rank);
+  std::lock_guard l(colocated_lock);
+  for (auto& [r, a] : colocated_ranks) {
+    if (r != this && a == addrs)
+      return true;
+  }
+  return false;
 }
 
 void MDSRank::hit_export_target(mds_rank_t rank, double amount)
