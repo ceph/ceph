@@ -601,7 +601,7 @@ TEST_P(KVTest, ShardingRMRangeSameTransaction) {
   fini();
 }
 
-TEST_P(KVTest, RMRangeBigTransactionUsesDeleteRange) {
+TEST_P(KVTest, RMRangeUsesDeleteRangeAfterWritesUnderPrefix) {
   if(string(GetParam()) != "rocksdb")
     return;
   ASSERT_EQ(0, db->create_and_open(cout, "O(3)="));
@@ -632,58 +632,65 @@ TEST_P(KVTest, RMRangeBigTransactionUsesDeleteRange) {
     EXPECT_TRUE(rt->bat.Iterate(&count).ok());
     return count.n;
   };
-  const size_t max_batch_scan =
-    RocksDBStore::RocksDBTransactionImpl::max_batch_scan;
   bufferlist value;
   value.append("value");
   {
     KeyValueDB::Transaction t = db->get_transaction();
-    t->set("prefix", key(0), value);
-    t->set("prefix", "zzz", value);
-    t->set("O", key(0), value);
-    db->submit_transaction_sync(t);
-  }
-  {
-    // A small batch still uses point deletes.
-    KeyValueDB::Transaction t = db->get_transaction();
-    t->set("prefix", key(1), value);
-    t->rm_range_keys("prefix", key(1), key(2));
-    ASSERT_EQ(0, range_deletes(t));
-    db->submit_transaction_sync(t);
-  }
-  ASSERT_EQ(0, get("prefix", key(0)));
-  ASSERT_EQ(-ENOENT, get("prefix", key(1)));
-  {
-    KeyValueDB::Transaction t = db->get_transaction();
-    for (size_t i = 0; i < max_batch_scan; i++) {
+    for (size_t i = 0; i < 1000; i++) {
       t->set("prefix", key(i), value);
       t->set("O", key(i), value);
     }
-    t->rm_range_keys("prefix", key(0), key(max_batch_scan));
-    t->rm_range_keys("O", key(0), key(max_batch_scan / 2));
-    // one for the default column family, one for each shard of O
-    ASSERT_EQ(4, range_deletes(t));
+    t->set("prefix", "zzz", value);
     db->submit_transaction_sync(t);
   }
-  for (size_t i = 0; i < max_batch_scan; i++) {
-    ASSERT_EQ(-ENOENT, get("prefix", key(i)));
-    ASSERT_EQ(i < max_batch_scan / 2 ? -ENOENT : 0, get("O", key(i)));
+  {
+    // writes under other prefixes leave these as point deletes
+    KeyValueDB::Transaction t = db->get_transaction();
+    t->set("M", key(0), value);
+    for (size_t i = 0; i < 50; i++) {
+      t->rm_range_keys("O", key(i * 20), key(i * 20 + 10));
+    }
+    t->rm_range_keys("prefix", key(0), key(500));
+    ASSERT_EQ(0, range_deletes(t));
+    db->submit_transaction_sync(t);
   }
-  ASSERT_EQ(0, get("prefix", "zzz"));
+  for (size_t i = 0; i < 1000; i++) {
+    ASSERT_EQ(i % 20 < 10 ? -ENOENT : 0, get("O", key(i)));
+    ASSERT_EQ(i < 500 ? -ENOENT : 0, get("prefix", key(i)));
+  }
   {
     KeyValueDB::Transaction t = db->get_transaction();
-    for (size_t i = 0; i <= max_batch_scan; i++) {
-      t->set("O", key(i), value);
-    }
-    t->rmkeys_by_prefix("prefix");
-    t->rmkeys_by_prefix("O");
+    t->set("O", key(5), value);
+    t->rm_range_keys("O", key(0), key(20));
+    string k = key(600);
+    t->set("prefix", k.c_str(), k.size(), value);
+    t->rm_range_keys("prefix", key(500), key(700));
+    // one for each shard of O, one for the default column family
     ASSERT_EQ(4, range_deletes(t));
     db->submit_transaction_sync(t);
   }
-  ASSERT_EQ(-ENOENT, get("prefix", "zzz"));
-  for (size_t i = 0; i <= max_batch_scan; i++) {
+  for (size_t i = 0; i < 20; i++) {
     ASSERT_EQ(-ENOENT, get("O", key(i)));
   }
+  ASSERT_EQ(0, get("O", key(30)));
+  for (size_t i = 500; i < 700; i++) {
+    ASSERT_EQ(-ENOENT, get("prefix", key(i)));
+  }
+  ASSERT_EQ(0, get("prefix", key(700)));
+  {
+    KeyValueDB::Transaction t = db->get_transaction();
+    t->set("O", key(2000), value);
+    t->rmkeys_by_prefix("O");
+    t->set("prefix", key(2000), value);
+    t->rmkeys_by_prefix("prefix");
+    ASSERT_EQ(4, range_deletes(t));
+    db->submit_transaction_sync(t);
+  }
+  for (size_t i : {size_t(30), size_t(999), size_t(2000)}) {
+    ASSERT_EQ(-ENOENT, get("O", key(i)));
+  }
+  ASSERT_EQ(-ENOENT, get("prefix", key(2000)));
+  ASSERT_EQ(-ENOENT, get("prefix", "zzz"));
   fini();
 }
 

@@ -321,12 +321,15 @@ public:
   public:
     rocksdb::WriteBatch bat;
     RocksDBStore *db;
-    // A range delete that uses point deletes must scan the whole batch for
-    // keys it put. Past this many records, it uses DeleteRange instead.
-    static constexpr uint32_t max_batch_scan = 256;
 
     explicit RocksDBTransactionImpl(RocksDBStore *_db);
   private:
+    // Prefixes this batch has put or merged keys under. A DB iterator cannot
+    // see those keys, so a range delete under one of them uses DeleteRange.
+    std::vector<std::string> written_prefixes;
+    void note_written(const std::string &prefix);
+    bool wrote_under(const std::string &prefix) const;
+
     void put_bat(
       rocksdb::WriteBatch& bat,
       rocksdb::ColumnFamilyHandle *cf,

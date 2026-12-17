@@ -6944,7 +6944,6 @@ TEST_P(StoreTest, OMapClearOfCloneInSameTransaction) {
 }
 
 TEST_P(StoreTest, OMapClearOfBigCloneInSameTransaction) {
-  // more rows than RocksDBStore scans a batch for: uses DeleteRange
   coll_t cid(spg_t(pg_t(0, 1), shard_id_t::NO_SHARD));
   ghobject_t head(hobject_t(sobject_t("obj", CEPH_NOSNAP), "", 1, 1, ""));
   ghobject_t clone(hobject_t(sobject_t("obj", 1), "", 1, 1, ""));
