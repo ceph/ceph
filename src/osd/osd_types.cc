@@ -5796,10 +5796,24 @@ string pg_log_entry_t::get_key_name() const
 void pg_log_entry_t::encode_with_checksum(ceph::buffer::list& bl) const
 {
   using ceph::encode;
-  ceph::buffer::list ebl(sizeof(*this)*2);
-  this->encode(ebl);
-  __u32 crc = ebl.crc32c(0);
-  encode(ebl, bl);
+  auto filler = bl.append_hole(sizeof(ceph_le32));
+  const unsigned start_off = bl.length();
+  this->encode(bl);
+  const unsigned encoded_len = bl.length() - start_off;
+  ceph_le32 len_le;
+  len_le = encoded_len;
+  filler.copy_in(sizeof(len_le), reinterpret_cast<const char*>(&len_le));
+  __u32 crc = 0;
+  if (start_off == sizeof(ceph_le32) && bl.get_num_buffers() == 1) {
+    const auto& front = bl.front();
+    crc = ceph_crc32c(
+      0,
+      reinterpret_cast<const unsigned char*>(front.c_str() + sizeof(ceph_le32)),
+      encoded_len);
+  } else {
+    ceph::buffer::list::const_iterator it(&bl, start_off);
+    crc = it.crc32c(encoded_len, 0);
+  }
   encode(crc, bl);
 }
 
