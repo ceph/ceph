@@ -1115,6 +1115,38 @@ void PGScrubber::send_granted_by_reserver(const AsyncScrubResData& res_data)
   handle_event(events::reserver_granted_t{res_data});
 }
 
+void PGScrubber::write_token_t::release()
+{
+  if (!scrubber) {
+    return;
+  }
+  auto s = std::exchange(scrubber, nullptr);
+  auto it = s->inflight_writes.find(hoid);
+  ceph_assert(it != s->inflight_writes.end());
+  s->inflight_writes.erase(it);
+  s->inflight_writes_cv.broadcast();
+}
+
+std::optional<PGScrubber::write_token_t> PGScrubber::try_enter_write(
+  const hobject_t &hoid)
+{
+  if (blocked && (hoid >= blocked->begin) && (hoid < blocked->end)) {
+    return std::nullopt;
+  }
+  inflight_writes.insert(hoid);
+  return write_token_t{*this, hoid};
+}
+
+seastar::future<> PGScrubber::wait_for_inflight_writes(
+  const hobject_t &begin, const hobject_t &end)
+{
+  return inflight_writes_cv.wait([this, &begin, &end] {
+    return std::none_of(
+      inflight_writes.begin(), inflight_writes.end(),
+      [&begin, &end](const hobject_t &h) { return h >= begin && h < end; });
+  });
+}
+
 PGScrubber::ifut<> PGScrubber::wait_scrub(
   PGScrubber::BlockingEvent::TriggerI&& trigger,
   const hobject_t &hoid)

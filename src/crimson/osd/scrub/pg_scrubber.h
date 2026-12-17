@@ -3,10 +3,13 @@
 
 #pragma once
 
+#include <optional>
 #include <set>
+#include <utility>
 
 #include <fmt/format.h>
 
+#include <seastar/core/condition-variable.hh>
 #include <seastar/core/shared_future.hh>
 
 #include "crimson/common/operation.h"
@@ -109,6 +112,19 @@ class PGScrubber : public crimson::BlockerT<PGScrubber>, ScrubContext {
    * ensure no pending write with version <= V exists before allowing a
    * scrub chunk scan to proceed. */
   std::set<eversion_t> pending_writes;
+
+  /* Client writes that have passed wait_scrub() but have not yet been added
+   * to the projected log (see write_token_t).  ScrubReserveRange must wait
+   * for such writes that fall in the range being reserved: they are not yet
+   * visible in the logs it inspects, so without waiting the chunk scan could
+   * list the range before their transaction is applied locally while replicas
+   * list it afterwards, reporting a bogus "missing" object. */
+  std::multiset<hobject_t> inflight_writes;
+  seastar::condition_variable inflight_writes_cv;
+
+  /// wait until no registered in-flight write lies in [begin, end)
+  seastar::future<> wait_for_inflight_writes(
+    const hobject_t &begin, const hobject_t &end);
 
   /// the sub-object that manages this PG's scheduling parameters.
   /// An Optional instead of a regular member, as we wish to directly
@@ -222,6 +238,38 @@ public:
   ifut<> wait_scrub(
     PGScrubber::BlockingEvent::TriggerI&& trigger,
     const hobject_t &hoid);
+
+  /**
+   * RAII registration of a client write on hoid that is not yet in the
+   * projected log.  Release (destroy/reset) it once the write's log entry
+   * has been added by PG::submit_transaction().
+   */
+  class write_token_t {
+    PGScrubber *scrubber = nullptr;
+    hobject_t hoid;
+    void release();
+  public:
+    write_token_t(PGScrubber &s, const hobject_t &h) : scrubber(&s), hoid(h) {}
+    write_token_t(write_token_t &&o) noexcept
+      : scrubber(std::exchange(o.scrubber, nullptr)), hoid(std::move(o.hoid)) {}
+    write_token_t &operator=(write_token_t &&o) noexcept {
+      if (this != &o) {
+ release();
+ scrubber = std::exchange(o.scrubber, nullptr);
+ hoid = std::move(o.hoid);
+      }
+      return *this;
+    }
+    ~write_token_t() { release(); }
+  };
+
+  /**
+   * Synchronously register an in-flight write on hoid.  Returns nullopt if
+   * hoid is inside the currently blocked scrub range, in which case the
+   * caller must wait_scrub() again.  Must be called with no suspension point
+   * between the successful check and the registration.
+   */
+  std::optional<write_token_t> try_enter_write(const hobject_t &hoid);
 
   /// Update scrub job scheduling (called when config changes or pool info changes)
   void update_scrub_job();
