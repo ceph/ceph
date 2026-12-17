@@ -52,6 +52,6 @@ class FcmDedupService(CephService):
             self.get_auth_entity(daemon_spec.daemon_id),
             ['mon', 'allow r',
              'osd', 'allow r',
-             'mgr', 'allow r'])
+             'mgr', 'allow r, allow command "fcm-dedup report-progress"'])
         daemon_spec.final_config, daemon_spec.deps = self.generate_config(deploy_ctx)
         return daemon_spec
