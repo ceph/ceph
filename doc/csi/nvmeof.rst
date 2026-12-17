@@ -4,6 +4,10 @@
  NVMe-oF with Ceph-CSI
 =======================
 
+.. meta::
+   :description: How the Ceph-CSI NVMe-oF driver, still under active development, serves RBD images to containerized workloads over NVMe/TCP through a Ceph NVMe-oF gateway group, and what it needs first.
+   :ceph-page-type: concept
+
 .. note::
 
    NVMe-oF support in Ceph-CSI is under active development and is not

@@ -4,6 +4,10 @@
  CephFS with Ceph-CSI
 ======================
 
+.. meta::
+   :description: Prepare Ceph for the Ceph-CSI CephFS driver in Kubernetes: create a CephFS volume, a subvolume group and a CephX user, then define a StorageClass for shared ReadWriteMany volumes.
+   :ceph-page-type: procedure
+
 The CephFS driver (``cephfs.csi.ceph.com``) provisions shared POSIX file
 systems backed by :ref:`CephFS<ceph-file-system>`. Volumes support
 ``ReadWriteMany`` access, so multiple pods on multiple nodes can mount

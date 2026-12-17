@@ -4,6 +4,10 @@
  Ceph Container Storage Interface (CSI)
 =========================================
 
+.. meta::
+   :description: Ceph-CSI, which provisions Ceph volumes in Kubernetes: which of the RBD, CephFS, NFS and NVMe-oF drivers fits a workload, how to deploy them and prepare Ceph, and where its documentation lives.
+   :ceph-page-type: assembly
+
 `Ceph-CSI <https://github.com/ceph/ceph-csi>`__ implements the
 `Container Storage Interface`_ specification for Ceph storage.
 Container orchestrators such as Kubernetes use it to dynamically
