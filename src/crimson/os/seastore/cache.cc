@@ -37,6 +37,8 @@ Cache::Cache(
     delta_based_overwrite_enabled(
       crimson::common::get_conf<Option::size_t>(
         "seastore_data_delta_based_overwrite") > 0),
+    delta_crc_check(
+      crimson::common::get_conf<bool>("seastore_delta_crc_check")),
     force_backref(crimson::common::get_conf<bool>(
         "seastore_lbc_test_stress")),
     laddr_index(laddr_extent_index_t::bucket_traits(
@@ -1656,7 +1658,6 @@ record_t Cache::prepare_record(
       // - it doesn't have prior_instance to replace
 
     assert(i->get_version() > 0);
-    auto final_crc = i->calc_crc32c();
     if (is_root_type(i->get_type())) {
       SUBTRACET(seastore_t, "writing out root delta {}B -- {}",
                 t, delta_length, *i);
@@ -1690,6 +1691,17 @@ record_t Cache::prepare_record(
         }
       }
 
+      // Defer full-block CRC32C for metadata extents until full-extent
+      // writeout (TRIM_DIRTY / cleaner rewrite), unless QA delta CRC checking
+      // is enabled. Always compute CRC for inplace-rewritable data extents
+      // because cold reads of RBM delta-overwritten data blocks rely on
+      // replay_delta() CRC verification (see Cache::_read_extent()).
+      const bool compute_delta_crc =
+        delta_crc_check || can_inplace_rewrite(i->get_type());
+      const checksum_t prev_crc =
+        compute_delta_crc ? i->last_committed_crc : CRC_NULL;
+      const checksum_t final_crc =
+        compute_delta_crc ? i->calc_crc32c() : CRC_NULL;
       record.push_back(
 	delta_info_t{
 	  i->get_type(),
@@ -1697,7 +1709,7 @@ record_t Cache::prepare_record(
 	  (i->is_logical()
 	   ? i->cast<LogicalCachedExtent>()->get_laddr()
 	   : L_ADDR_NULL),
-	  i->last_committed_crc,
+	  prev_crc,
 	  final_crc,
 	  i->get_length(),
 	  i->get_version() - 1,
@@ -2681,11 +2693,15 @@ Cache::replay_delta(
 
       if (delta.paddr.is_absolute_segmented() ||
 	  !can_inplace_rewrite(delta.type)) {
-	ceph_assert_always(extent->last_committed_crc == delta.prev_crc);
+	if (delta.prev_crc != CRC_NULL) {
+	  ceph_assert_always(extent->last_committed_crc == delta.prev_crc);
+	}
 	assert(extent->version == delta.pversion);
 	extent->apply_delta_and_adjust_crc(record_base, delta.bl);
 	extent->set_modify_time(modify_time);
-	ceph_assert_always(extent->last_committed_crc == delta.final_crc);
+	if (delta.final_crc != CRC_NULL) {
+	  ceph_assert_always(extent->last_committed_crc == delta.final_crc);
+	}
       } else {
 	assert(delta.paddr.is_absolute_random_block());
 	// see prepare_record(), inplace rewrite might cause version mismatch

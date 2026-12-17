@@ -728,20 +728,14 @@ TransactionManager::update_lba_mappings(
         // CLEANER trnasactions, because the crc of the original extent may
         // be reused.
         // also see rewrite_logical_extent()
-	if (!extent->get_last_committed_crc()) {
-	  if (get_checksum_needed(extent->get_paddr())) {
-	    extent->set_last_committed_crc(extent->calc_crc32c());
-	  } else {
-	    extent->set_last_committed_crc(CRC_NULL);
-	  }
-	}
-#ifndef NDEBUG
 	if (get_checksum_needed(extent->get_paddr())) {
+	  if (!extent->get_last_committed_crc()) {
+	    extent->set_last_committed_crc(extent->calc_crc32c());
+	  }
 	  assert(extent->get_last_committed_crc() == extent->calc_crc32c());
 	} else {
-	  assert(extent->get_last_committed_crc() == CRC_NULL);
+	  extent->set_last_committed_crc(CRC_NULL);
 	}
-#endif
         lextents.emplace_back(extent->template cast<LogicalChildNode>());
       } else {
         assert(is_physical_type(extent->get_type()));
@@ -1006,14 +1000,23 @@ TransactionManager::rewrite_logical_extent(
 
     DEBUGT("rewriting meta -- {} to {}", t, *extent, *nextent);
 
-#ifndef NDEBUG
-    if (get_checksum_needed(extent->get_paddr())) {
-      assert(extent->get_last_committed_crc() == extent->calc_crc32c());
-    } else {
-      assert(extent->get_last_committed_crc() == CRC_NULL);
+    auto crc = extent->get_last_committed_crc();
+    if (crc != CRC_NULL && get_checksum_needed(extent->get_paddr())) {
+      assert(crc == extent->calc_crc32c());
     }
-#endif
-    nextent->set_last_committed_crc(extent->get_last_committed_crc());
+    if (nextent->get_paddr().is_delayed()) {
+      // Delayed OOL rewrite: update_lba_mappings() will compute (or clear)
+      // last_committed_crc using the final destination paddr.
+      nextent->set_last_committed_crc(
+        get_checksum_needed(extent->get_paddr()) ? crc : CRC_NULL);
+    } else if (get_checksum_needed(nextent->get_paddr())) {
+      if (crc == CRC_NULL) {
+        crc = nextent->calc_crc32c();
+      }
+      nextent->set_last_committed_crc(crc);
+    } else {
+      nextent->set_last_committed_crc(CRC_NULL);
+    }
     /* This update_mapping is, strictly speaking, unnecessary for delayed_alloc
      * extents since we're going to do it again once we either do the ool write
      * or allocate a relative inline addr.  TODO: refactor AsyncCleaner to

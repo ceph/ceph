@@ -1945,6 +1945,9 @@ private:
   // when delta-based overwrite is enabled, RANDOM_BLOCK data extents may be
   // mutated in place, leaving their LBA-leaf crc stale; see _read_extent().
   const bool delta_based_overwrite_enabled;
+  // When true, compute and verify full-block prev_crc/final_crc on every
+  // metadata journal delta commit.
+  const bool delta_crc_check;
   RootBlockRef root;               ///< ref to current root
   ExtentIndex extents_index;             ///< set of live extents
 
