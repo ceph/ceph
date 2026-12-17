@@ -1,5 +1,7 @@
 #pragma once
 
+#include <functional>
+
 #include <seastar/core/future.hh>
 #include <seastar/util/defer.hh>
 #include "crimson/common/coroutine.h"
@@ -17,13 +19,18 @@ public:
     ObjectContext,
     ObjectContext::obc_accessing_option_t>;
 
+  /// called whenever the state of a head obc is set (see on_head_loaded)
+  using on_head_loaded_t = std::function<void(ObjectContextRef&)>;
+
   ObjectContextLoader(
     ObjectContextRegistry& _obc_services,
     PGBackend& _backend,
-    DoutPrefixProvider& dpp)
+    DoutPrefixProvider& dpp,
+    on_head_loaded_t _on_head_loaded)
     : obc_registry{_obc_services},
       backend{_backend},
-      dpp{dpp}
+      dpp{dpp},
+      on_head_loaded{std::move(_on_head_loaded)}
     {}
 
   using load_obc_ertr = crimson::errorator<
@@ -244,6 +251,7 @@ public:
     if (oi.soid.is_head()) {
       ceph_assert(ssc); // head, ssc may not be null
       obc->set_head_state(ObjectState(oi, true), SnapSetContextRef(ssc));
+      on_head_loaded(obc);
     } else {
       // clone, ssc may be null
       obc->set_clone_state(ObjectState(oi, true));
@@ -362,6 +370,17 @@ private:
   ObjectContextRegistry& obc_registry;
   PGBackend& backend;
   DoutPrefixProvider& dpp;
+
+  /**
+   * on_head_loaded
+   *
+   * Invoked each time the state of a head obc is set, whether loaded
+   * from the store (load_obc()) or built from recovery push data
+   * (create_cached_obc_from_push_data()).  The PG uses it to rebuild
+   * the in-memory watchers from the persisted oi.watchers, as an obc
+   * (re)created after an interval change starts with none.
+   */
+  on_head_loaded_t on_head_loaded;
   obc_accessing_list_t obc_set_accessing;
 
   load_obc_iertr::future<> load_obc(
