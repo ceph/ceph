@@ -22223,6 +22223,13 @@ int NSFSDriver::driver_hint(const DoutPrefixProvider* dpp,
 	if (fd < 0) {
 	  return -errno;
 	}
+	/* as with the directory above:  not subject to the umask, so
+	 * other identities can read the file whatever the gateway's umask */
+	if (::fchmod(fd, 0644) < 0) {
+	  const int err = errno;
+	  ::close(fd);
+	  return -err;
+	}
 	const ssize_t n = ::write(fd, content.data(), content.size());
 	const int werr = (n < 0) ? errno : 0;
 	::close(fd);
