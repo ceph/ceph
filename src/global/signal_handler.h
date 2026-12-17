@@ -46,17 +46,23 @@ void install_standard_sighandlers(void);
 /// initialize async signal handler framework
 void init_async_signal_handler();
 
-/// shutdown async signal handler framework
+/// shutdown async signal handler framework. Set the default action of
+/// each signal that still has a callback, and remove the callback.
 void shutdown_async_signal_handler();
 
-/// queue an async signal
+/// queue an async signal. The signal must have a callback.
 void queue_async_signal(int signum);
 
-/// install a safe, async, callback for the given signal
+/// install a safe, async, callback for the given signal. The callback
+/// runs on the signal thread, with no lock held. It can register and
+/// unregister callbacks. A second registration replaces the callback.
 void register_async_signal_handler(int signum, signal_handler_t handler);
+/// as above, but the second signal has the default action.
 void register_async_signal_handler_oneshot(int signum, signal_handler_t handler);
 
-/// uninstall a safe async signal callback
+/// uninstall a safe async signal callback. Set the default action of the
+/// signal. Then wait until no callback runs, unless a callback calls this
+/// function.
 void unregister_async_signal_handler(int signum, signal_handler_t handler);
 
 void generate_crash_dump(char *base,
