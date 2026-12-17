@@ -4,6 +4,10 @@
 Port Requirements
 =================
 
+.. meta::
+   :description: The network ports that each daemon of a cephadm cluster listens on, who connects to each one and the setting that changes it, and the ports that cephadm opens in firewalld and those you must open.
+   :ceph-page-type: reference
+
 This page lists the network ports that the daemons of a cephadm-managed
 cluster listen on, who connects to each port, and the setting or service
 specification field that changes it. Open these ports in any firewall between
