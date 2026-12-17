@@ -307,6 +307,50 @@ describe('PoolFormComponent', () => {
       expect(fixture.debugElement.query(By.css('#ec-overwrites'))).toBeNull();
     });
 
+    describe('EC optimizations with an unsupported profile on create', () => {
+      const selectProfile = (plugin: string, technique?: string) => {
+        const ecp = infoReturn.erasure_code_profiles[0];
+        ecp.plugin = plugin;
+        ecp.technique = technique;
+        setUpPoolComponent();
+        formHelper.setValue('poolType', 'erasure');
+        fixture.detectChanges();
+      };
+
+      it('unchecks and locks the checkbox for a non jerasure or isa profile', () => {
+        selectProfile('shec');
+        formHelper.setValue('ecOptimizations', true);
+        component.erasureProfileChange('ecp1');
+        fixture.detectChanges();
+        const checkbox = fixture.debugElement.query(By.css('#ec-optimizations'));
+        expect(form.getValue('ecOptimizations')).toBe(false);
+        expect(checkbox.componentInstance.readOnly).toBe(true);
+        expect(component.ecOptimizationsHelperText).toContain('Not available');
+      });
+
+      it('overrides the cluster default for an unsupported profile', () => {
+        infoReturn.ec_optimizations_default = true;
+        selectProfile('jerasure', 'cauchy_good');
+        expect(form.getValue('ecOptimizations')).toBe(false);
+        expect(component.ecOptimizationsSetByCluster).toBe(false);
+        expect(component.ecOptimizationsLocked).toBe(true);
+      });
+
+      it('restores the cluster default when a supported profile is selected again', () => {
+        infoReturn.ec_optimizations_default = true;
+        selectProfile('shec');
+        component.selectedEcp.plugin = 'isa';
+        component.erasureProfileChange('ecp1');
+        expect(form.getValue('ecOptimizations')).toBe(true);
+        expect(component.ecOptimizationsSetByCluster).toBe(true);
+      });
+
+      it('keeps the checkbox editable for an isa profile', () => {
+        selectProfile('isa');
+        expect(component.ecOptimizationsLocked).toBe(false);
+      });
+    });
+
     describe('EC optimizations enabled by the cluster setting', () => {
       const setUpWithClusterDefault = () => {
         infoReturn.ec_optimizations_default = true;
@@ -1718,6 +1762,45 @@ describe('PoolFormComponent', () => {
       it('sends no flags when left unchanged', () => {
         editEcPool('ec_overwrites');
         expect(submittedFlags()).toBeUndefined();
+      });
+
+      describe('with an unsupported profile', () => {
+        const setProfile = (plugin: string, technique?: string) => {
+          const ecp = infoReturn.erasure_code_profiles[0];
+          ecp.plugin = plugin;
+          ecp.technique = technique;
+        };
+
+        it('locks the checkbox for a non jerasure or isa plugin', () => {
+          setProfile('shec');
+          editEcPool('ec_overwrites');
+          const checkbox = fixture.debugElement.query(By.css('#ec-optimizations'));
+          expect(component.ecOptimizationsLocked).toBe(true);
+          expect(checkbox.componentInstance.readOnly).toBe(true);
+          expect(component.ecOptimizationsHelperText).toContain('Not available');
+          expect(submittedFlags()).toBeUndefined();
+        });
+
+        it('locks the checkbox for a jerasure technique other than reed_sol_van', () => {
+          setProfile('jerasure', 'cauchy_good');
+          editEcPool('ec_overwrites');
+          expect(component.ecOptimizationsLocked).toBe(true);
+        });
+
+        it('keeps it enabled for isa and jerasure reed_sol_van', () => {
+          setProfile('isa', 'cauchy');
+          editEcPool('ec_overwrites');
+          expect(component.ecOptimizationsLocked).toBe(false);
+          setProfile('jerasure', 'reed_sol_van');
+          expect(component.ecOptimizationsLocked).toBe(false);
+        });
+
+        it('keeps the read-only enabled state when the pool already has it', () => {
+          setProfile('shec');
+          editEcPool('ec_overwrites,ec_optimizations');
+          expect(component.ecOptimizationsUnsupported).toBe(false);
+          expect(component.ecOptimizationsHelperText).toContain('On for this pool');
+        });
       });
 
       it('notes that the cluster setting only applies to new pools', () => {

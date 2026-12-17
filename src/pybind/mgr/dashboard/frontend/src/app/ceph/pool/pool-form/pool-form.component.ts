@@ -757,34 +757,67 @@ export class PoolFormComponent extends CdForm implements OnInit {
   }
 
   get ecOptimizationsSetByCluster(): boolean {
-    return !!this.info?.ec_optimizations_default && !this.editing;
+    return (
+      !!this.info?.ec_optimizations_default && !this.editing && this.ecProfileSupportsOptimizations
+    );
   }
 
   get poolHasEcOptimizations(): boolean {
     return this.editing && !!this.data.pool?.flags_names?.includes('ec_optimizations');
   }
 
+  get ecProfileSupportsOptimizations(): boolean {
+    const plugin = this.selectedEcp?.plugin;
+    if (!plugin || plugin === 'isa') {
+      return true;
+    }
+    const technique = this.selectedEcp.technique;
+    return plugin === 'jerasure' && (!technique || technique === 'reed_sol_van');
+  }
+
+  get ecOptimizationsUnsupported(): boolean {
+    return !this.poolHasEcOptimizations && !this.ecProfileSupportsOptimizations;
+  }
+
   get ecOptimizationsLocked(): boolean {
-    return this.ecOptimizationsSetByCluster || this.poolHasEcOptimizations;
+    return (
+      this.ecOptimizationsSetByCluster ||
+      this.poolHasEcOptimizations ||
+      this.ecOptimizationsUnsupported
+    );
   }
 
   get ecOptimizationsHelperText(): string {
     if (this.poolHasEcOptimizations) {
       return $localize`On for this pool. It can't be turned off.`;
     }
+    if (this.ecOptimizationsUnsupported) {
+      return $localize`Not available for this erasure code profile. Needs an ISA or Jerasure profile.`;
+    }
     if (this.editing) {
-      const text = $localize`Improves performance and saves space. Needs an ISA or Jerasure (reed_sol_van) profile. Can't be turned off later. Existing pools gain less than new ones.`;
+      const text = $localize`Improves performance and saves space. Needs an ISA or Jerasure profile. Can't be turned off later. Existing pools gain less than new ones.`;
       return this.info?.ec_optimizations_default
         ? `${text} ${$localize`The cluster default only applies to new pools.`}`
         : text;
     }
     if (!this.ecOptimizationsSetByCluster) {
-      return $localize`Improves performance and saves space. Needs an ISA or Jerasure (reed_sol_van) profile. Can't be turned off later.`;
+      return $localize`Improves performance and saves space. Needs an ISA or Jerasure profile. Can't be turned off later.`;
     }
     const reason = $localize`On by default for all new erasure-coded pools in this cluster.`;
     return this.permissions?.configOpt?.update
       ? reason
       : `${reason} ${$localize`Ask an administrator to change this default.`}`;
+  }
+
+  private syncEcOptimizationsWithProfile() {
+    if (this.editing) {
+      return;
+    }
+    if (!this.ecProfileSupportsOptimizations) {
+      this.form.silentSet('ecOptimizations', false);
+    } else if (this.info?.ec_optimizations_default) {
+      this.form.silentSet('ecOptimizations', true);
+    }
   }
 
   disableEcOptimizationsForCluster() {
@@ -1307,6 +1340,7 @@ export class PoolFormComponent extends CdForm implements OnInit {
     }
     if (selectedEcp) {
       this.selectedEcp = selectedEcp;
+      this.syncEcOptimizationsWithProfile();
       this.msrCrush =
         (selectedEcp['crush-num-failure-domains'] ?? 0) > 0 ||
         (selectedEcp['crush-osds-per-failure-domain'] ?? 0) > 0;
