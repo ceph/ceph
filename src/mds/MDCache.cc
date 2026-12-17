@@ -175,6 +175,12 @@ struct QuiesceInodeState {
 };
 using QuiesceInodeStateRef = std::shared_ptr<QuiesceInodeState>;
 
+namespace {
+// all ranks in this process share the mds_co mempool
+std::atomic<unsigned> process_caches{0};
+std::atomic<uint64_t> process_cache_items{0};
+}
+
 MDCache::MDCache(MDSRank *m, PurgeQueue &purge_queue_) :
   mds(m),
   open_file_table(m),
@@ -186,6 +192,7 @@ MDCache::MDCache(MDSRank *m, PurgeQueue &purge_queue_) :
   quiesce_threshold(g_conf().get_val<Option::size_t>("mds_cache_quiesce_threshold")),
   quiesce_sleep(g_conf().get_val<std::chrono::milliseconds>("mds_cache_quiesce_sleep"))
 {
+  ++process_caches;
   migrator.reset(new Migrator(mds, this));
 
   max_dir_commit_size = g_conf()->mds_dir_max_commit_size ?
@@ -218,11 +225,38 @@ MDCache::MDCache(MDSRank *m, PurgeQueue &purge_queue_) :
 
 MDCache::~MDCache() 
 {
+  process_cache_items -= cache_items;
+  --process_caches;
   if (logger) {
     g_ceph_context->get_perfcounters_collection()->remove(logger.get());
   }
   if (upkeeper.joinable())
     upkeeper.join();
+}
+
+uint64_t MDCache::cache_size() const
+{
+  uint64_t bytes = mempool::get_pool(mempool::mds_co::id).allocated_bytes();
+  unsigned caches = process_caches;
+  if (caches <= 1)
+    return bytes;
+  // other ranks in this process: take the share of our dentries, counting
+  // ours live so that trim_lru() sees its progress
+  uint64_t mine = lru.lru_get_size() + bottom_lru.lru_get_size();
+  uint64_t total = process_cache_items - cache_items + mine;
+  if (total == 0)
+    return bytes / caches;
+  return (uint64_t)((double)bytes * mine / total);
+}
+
+void MDCache::update_cache_share()
+{
+  uint64_t n = lru.lru_get_size() + bottom_lru.lru_get_size();
+  if (n >= cache_items)
+    process_cache_items += n - cache_items;
+  else
+    process_cache_items -= cache_items - n;
+  cache_items = n;
 }
 
 void MDCache::handle_conf_change(const std::set<std::string>& changed, const MDSMap& mdsmap)
@@ -7292,6 +7326,7 @@ std::pair<bool, uint64_t> MDCache::trim_lru(uint64_t count, expiremap& expiremap
  */
 std::pair<bool, uint64_t> MDCache::trim(uint64_t count)
 {
+  update_cache_share();
   uint64_t used = cache_size();
   uint64_t limit = cache_memory_limit;
   expiremap expiremap;
@@ -8236,8 +8271,11 @@ void MDCache::check_memory_usage()
   }
   // else - no access to memory stats. The problem was already reported at thread's init.
 
-  // check client caps
-  ceph_assert(CInode::count() == inode_map.size() + snap_inode_map.size() + num_shadow_inodes);
+  update_cache_share();
+
+  // check client caps; CInode::count() covers every rank in the process
+  if (process_caches == 1)
+    ceph_assert(CInode::count() == inode_map.size() + snap_inode_map.size() + num_shadow_inodes);
   double caps_per_inode = 0.0;
   if (CInode::count())
     caps_per_inode = (double)Capability::count() / (double)CInode::count();

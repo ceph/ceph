@@ -243,9 +243,8 @@ class MDCache {
   bool cache_toofull(void) const {
     return cache_toofull_ratio() > 0.0;
   }
-  uint64_t cache_size(void) const {
-    return mempool::get_pool(mempool::mds_co::id).allocated_bytes();
-  }
+  uint64_t cache_size(void) const;
+  void update_cache_share();
   bool cache_overfull(void) const {
     return cache_size() > cache_memory_limit*cache_health_threshold;
   }
@@ -1194,6 +1193,9 @@ private:
   // fcntl locks waiting on this rank's inodes; not shared with other ranks
   // in the same process
   ceph_lock_waiters_t waiting_fcntl_locks;
+
+  // dentries in this rank's LRUs, as last added to the process total
+  uint64_t cache_items = 0;
 
   // -- my cache --
   LRU lru;   // dentry lru for expiring items from cache
