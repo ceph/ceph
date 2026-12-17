@@ -759,6 +759,29 @@ class TestNvmeofTopConnectionArgparse:
         args = ['osd', 'pool', 'set', '--some-opt', *listing]
         assert collapse_shell_globbed_star(args) == args
 
+    def test_listdir_failure_leaves_args_unchanged(self, monkeypatch):
+        def fail_listdir(_path='.'):
+            raise OSError(errno.EACCES, 'Permission denied')
+
+        monkeypatch.setattr('ceph_argparse.os.listdir', fail_listdir)
+        args = [
+            'nvmeof', 'top', 'connection',
+            '--nqn', 'nqn.2016-06.io.spdk:cnode1',
+            '--host-nqn', 'dev',
+        ]
+        assert collapse_shell_globbed_star(args) == args
+
+    def test_expanded_listing_matched_without_locale_order(self, monkeypatch):
+        listing = ['usr', 'lib', 'home', 'etc', 'dev', 'boot', 'bin', 'afs']
+        monkeypatch.setattr('ceph_argparse.os.listdir', lambda _path='.': listing)
+
+        result = validate_command(self._sigdict(), [
+            'nvmeof', 'top', 'connection',
+            '--nqn', 'nqn.2016-06.io.spdk:cnode1',
+            '--host-nqn', *listing,
+        ])
+        assert result.get('host_nqn') == '*'
+
     def test_help_mentions_quoting_star(self):
         from ..cli import DBCLICommand
 

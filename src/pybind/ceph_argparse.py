@@ -1183,6 +1183,8 @@ def collapse_shell_globbed_star(args: List[str]) -> List[str]:
     args = list(args)
     if '*' in args or len(args) < 4:
         return args
+    if args[:3] != ['nvmeof', 'top', 'connection']:
+        return args
     listings = _cwd_glob_listings()
     if not listings:
         return args
@@ -1191,7 +1193,7 @@ def collapse_shell_globbed_star(args: List[str]) -> List[str]:
         if n > len(args):
             continue
         for i in range(1, len(args) - n + 1):
-            if args[i:i + n] != entries:
+            if sorted(args[i:i + n]) != sorted(entries):
                 continue
             if 'nvmeof' not in args[:i]:
                 continue
