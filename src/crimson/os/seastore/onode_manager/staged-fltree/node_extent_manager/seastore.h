@@ -69,9 +69,7 @@ class SeastoreNodeExtent final: public NodeExtent {
   SeastoreNodeExtent(const SeastoreNodeExtent& other)
     : NodeExtent(other) {}
   SeastoreNodeExtent(const SeastoreNodeExtent& other, CachedExtent::share_buffer_t s)
-    : NodeExtent(other, s) {
-    undo_log.active = true;
-  }
+    : NodeExtent(other, s) {}
   ~SeastoreNodeExtent() override = default;
 
   constexpr static extent_types_t TYPE = extent_types_t::ONODE_BLOCK_STAGED;
@@ -96,9 +94,11 @@ class SeastoreNodeExtent final: public NodeExtent {
   CachedExtentRef duplicate_for_write(Transaction&) override {
     return CachedExtentRef(new SeastoreNodeExtent(*this));
   }
-  CachedExtentRef duplicate_for_write_borrowed(Transaction&) override {
-    return CachedExtentRef(
-      new SeastoreNodeExtent(*this, CachedExtent::share_buffer_t{}));
+  CachedExtentRef duplicate_for_write_borrowed(
+    Transaction&, crimson::common::UndoArena &arena) override {
+    auto ret = new SeastoreNodeExtent(*this, CachedExtent::share_buffer_t{});
+    ret->undo_log.init(&arena);
+    return CachedExtentRef(ret);
   }
   void undo_borrowed_mutations(char *buf) final {
     undo_log.replay_reverse(buf);

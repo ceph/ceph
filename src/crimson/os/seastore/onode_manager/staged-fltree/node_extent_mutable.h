@@ -2,7 +2,7 @@
 // vim: ts=8 sw=2 sts=2 expandtab
 
 #include <cstring>
-#include <vector>
+#include "crimson/common/undo_arena.h"
 
 #include "fwd.h"
 
@@ -20,48 +20,61 @@ class SeastoreNodeExtent;
  * in reverse restores the buffer bit-for-bit to its pre-transaction contents.
  */
 struct extent_undo_log_t {
-  struct entry_t {
+  struct node_t {
+    node_t *prev;
     uint32_t offset;
     uint32_t length;
-    uint32_t data_pos;
+
+    char *bytes() { return reinterpret_cast<char*>(this + 1); }
+    const char *bytes() const { return reinterpret_cast<const char*>(this + 1); }
   };
+
+  crimson::common::UndoArena *arena = nullptr;
+  node_t *head = nullptr;
   bool active = false;
   bool full_snapshot = false;
-  std::vector<entry_t> entries;
-  std::vector<char> data;
+
+  void init(crimson::common::UndoArena *a) {
+    arena = a;
+    head = nullptr;
+    active = true;
+    full_snapshot = false;
+  }
 
   void record(uint32_t offset, const void* cur_bytes, uint32_t len,
               const char* base, uint32_t extent_len) {
     if (!active || full_snapshot || len == 0) {
       return;
     }
+    assert(arena != nullptr);
     assert(offset + len <= extent_len);
-    for (const auto& e : entries) {
-      if (e.offset <= offset && e.offset + e.length >= offset + len) {
-        return;
-      }
+    if (head && head->offset <= offset &&
+        head->offset + head->length >= offset + len) {
+      return;
     }
-    if (entries.empty() && len == extent_len) {
-      entries.push_back(entry_t{0, extent_len, 0});
-      data.assign(base, base + extent_len);
+    if (head == nullptr && len == extent_len) {
+      void *raw = arena->alloc(sizeof(node_t) + extent_len, alignof(node_t));
+      auto *n = new (raw) node_t{nullptr, 0, extent_len};
+      std::memcpy(n->bytes(), base, extent_len);
+      head = n;
       full_snapshot = true;
       return;
     }
-    uint32_t pos = static_cast<uint32_t>(data.size());
-    entries.push_back(entry_t{offset, len, pos});
-    const char* p = static_cast<const char*>(cur_bytes);
-    data.insert(data.end(), p, p + len);
+    void *raw = arena->alloc(sizeof(node_t) + len, alignof(node_t));
+    auto *n = new (raw) node_t{head, offset, len};
+    std::memcpy(n->bytes(), cur_bytes, len);
+    head = n;
   }
 
   void replay_reverse(char* buf) const {
-    for (auto it = entries.rbegin(); it != entries.rend(); ++it) {
-      std::memcpy(buf + it->offset, data.data() + it->data_pos, it->length);
+    for (const auto *n = head; n != nullptr; n = n->prev) {
+      std::memcpy(buf + n->offset, n->bytes(), n->length);
     }
   }
 
   void clear() {
-    entries.clear();
-    data.clear();
+    head = nullptr;
+    arena = nullptr;
     full_snapshot = false;
     active = false;
   }

@@ -12,6 +12,7 @@
 #include "include/crc32c.h"
 
 #include "crimson/common/layout.h"
+#include "crimson/common/undo_arena.h"
 
 namespace crimson::common {
 
@@ -330,32 +331,49 @@ public:
     VINT val;
   };
 
-  struct undo_buffer_t {
-    std::vector<undo_entry_t> entries;
+  struct undo_node_t {
+    undo_node_t *prev;
+    undo_entry_t entry;
+  };
 
-    bool empty() const { return entries.empty(); }
-    void clear() { entries.clear(); }
+  struct undo_buffer_t {
+    crimson::common::UndoArena *arena = nullptr;
+    undo_node_t *head = nullptr;
+
+    void set_arena(crimson::common::UndoArena *a) {
+      arena = a;
+    }
+    bool empty() const { return head == nullptr; }
+    void clear() {
+      head = nullptr;
+      arena = nullptr;
+    }
+
+    void push(const undo_entry_t &e) {
+      assert(arena != nullptr);
+      head = arena->make<undo_node_t>(undo_node_t{head, e});
+    }
 
     void record_update(uint16_t idx, const VINT &old_val) {
-      entries.push_back(undo_entry_t{
+      push(undo_entry_t{
         undo_entry_t::op_t::RESTORE_VAL, idx, KINT(), old_val});
     }
     void record_replace(uint16_t idx, const KINT &old_key, const VINT &old_val) {
-      entries.push_back(undo_entry_t{
+      push(undo_entry_t{
         undo_entry_t::op_t::RESTORE_KV, idx, old_key, old_val});
     }
     void record_insert(uint16_t idx, const KINT &old_tail_key, const VINT &old_tail_val) {
-      entries.push_back(undo_entry_t{
+      push(undo_entry_t{
         undo_entry_t::op_t::REMOVE_AND_TAIL, idx, old_tail_key, old_tail_val});
     }
     void record_remove(uint16_t idx, const KINT &old_key, const VINT &old_val) {
-      entries.push_back(undo_entry_t{
+      push(undo_entry_t{
         undo_entry_t::op_t::INSERT_KV, idx, old_key, old_val});
     }
 
     void replay_reverse(FixedKVNodeLayout &node) const {
-      for (auto it = entries.rbegin(); it != entries.rend(); ++it) {
-        const auto &e = *it;
+      for (const auto *n = head; n != nullptr; n = n->prev) {
+        const auto &e = n->entry;
         switch (e.op) {
         case undo_entry_t::op_t::RESTORE_VAL:
           node.get_val_ptr()[e.idx] = e.val;

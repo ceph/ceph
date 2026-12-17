@@ -324,9 +324,12 @@ struct LBALeafNode
   CachedExtentRef duplicate_for_write(Transaction&) final {
     return CachedExtentRef(new LBALeafNode(*this));
   }
-  CachedExtentRef duplicate_for_write_borrowed(Transaction&) final {
+  CachedExtentRef duplicate_for_write_borrowed(
+    Transaction&, crimson::common::UndoArena &arena) final {
     assert(delta_buffer.empty());
-    return CachedExtentRef(new LBALeafNode(*this, CachedExtent::share_buffer_t{}));
+    auto ret = new LBALeafNode(*this, CachedExtent::share_buffer_t{});
+    ret->undo_buffer.set_arena(&arena);
+    return CachedExtentRef(ret);
   }
 
   std::ostream &print_detail(std::ostream &out) const final;

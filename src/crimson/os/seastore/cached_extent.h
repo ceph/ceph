@@ -16,6 +16,7 @@
 
 #include "include/buffer.h"
 #include "crimson/os/seastore/seastore_types.h"
+#include "crimson/common/undo_arena.h"
 #include "crimson/os/seastore/seastore_dma_alloc.h"
 #include "crimson/common/errorator.h"
 
@@ -288,7 +289,9 @@ public:
    * or arrival of a concurrent transaction. Return nullptr to fall back to
    * normal copy-on-write duplication.
    */
-  virtual CachedExtentRef duplicate_for_write_borrowed(Transaction &t) {
+  virtual CachedExtentRef duplicate_for_write_borrowed(
+    Transaction &t,
+    crimson::common::UndoArena &arena) {
     return {};
   }
 

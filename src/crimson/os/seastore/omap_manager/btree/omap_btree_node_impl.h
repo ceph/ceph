@@ -439,9 +439,12 @@ struct OMapLeafNode
     return CachedExtentRef(new OMapLeafNode(*this));
   }
 
-  CachedExtentRef duplicate_for_write_borrowed(Transaction&) final {
+  CachedExtentRef duplicate_for_write_borrowed(
+    Transaction&, crimson::common::UndoArena &arena) final {
     assert(delta_buffer.empty());
-    return CachedExtentRef(new OMapLeafNode(*this, CachedExtent::share_buffer_t{}));
+    auto ret = new OMapLeafNode(*this, CachedExtent::share_buffer_t{});
+    ret->undo_buffer.set_arena(&arena);
+    return CachedExtentRef(ret);
   }
 
   void undo_borrowed_mutations(char *buf) final {

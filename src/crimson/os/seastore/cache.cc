@@ -1116,6 +1116,7 @@ void Cache::materialize_all_borrowed_extents()
     ext->detach_borrowed_buffer();
   }
   borrowed_mutating_extents.clear();
+  undo_arena.reset();
 }
 
 void Cache::undo_and_release_borrowed_extent(CachedExtent &ext)
@@ -1130,6 +1131,9 @@ void Cache::undo_and_release_borrowed_extent(CachedExtent &ext)
   std::erase_if(borrowed_mutating_extents, [&ext](const CachedExtentRef &e) {
     return e.get() == &ext || !e->is_borrowed_buffer();
   });
+  if (borrowed_mutating_extents.empty()) {
+    undo_arena.reset();
+  }
 }
 
 void Cache::on_transaction_destruct(Transaction& t)
@@ -1155,6 +1159,9 @@ void Cache::on_transaction_destruct(Transaction& t)
       std::erase_if(borrowed_mutating_extents, [&t](const CachedExtentRef &e) {
         return e->t == &t;
       });
+      if (borrowed_mutating_extents.empty()) {
+        undo_arena.reset();
+      }
     }
   }
   if (t.get_src() == Transaction::src_t::READ) {
@@ -1437,7 +1444,7 @@ CachedExtentRef Cache::duplicate_for_write(
     i->get_length() > 0 &&
     i->get_bptr().raw_nref() == 1;
   if (can_borrow) {
-    ret = i->duplicate_for_write_borrowed(t);
+    ret = i->duplicate_for_write_borrowed(t, undo_arena);
     if (ret) {
       ret->borrowed_buffer = true;
       borrowed_mutating_extents.push_back(ret);
@@ -1495,9 +1502,21 @@ record_t Cache::prepare_record(
 
   t.write_set.clear();
   if (!borrowed_mutating_extents.empty()) {
+    for (auto &e : borrowed_mutating_extents) {
+      if (e->t == &t && e->is_borrowed_buffer()) {
+        if (e->prior_instance && e->prior_instance->borrowed_by == e.get()) {
+          e->prior_instance->borrowed_by = nullptr;
+        }
+        e->clear_borrowed_undo();
+        e->borrowed_buffer = false;
+      }
+    }
     std::erase_if(borrowed_mutating_extents, [&t](const CachedExtentRef &e) {
       return e->t == &t;
     });
+    if (borrowed_mutating_extents.empty()) {
+      undo_arena.reset();
+    }
   }
 
   record_t record(record_type_t::JOURNAL, trans_src);
@@ -1507,13 +1526,7 @@ record_t Cache::prepare_record(
   record.deltas.reserve(t.mutated_block_list.size());
   io_stat_t delta_stat;
   for (auto &i: t.mutated_block_list) {
-    if (i->is_borrowed_buffer()) {
-      if (i->prior_instance && i->prior_instance->borrowed_by == i.get()) {
-        i->prior_instance->borrowed_by = nullptr;
-      }
-      i->clear_borrowed_undo();
-      i->borrowed_buffer = false;
-    }
+    assert(!i->is_borrowed_buffer());
     if (!i->is_valid()) {
       DEBUGT("invalid mutated extent -- {}", t, *i);
       continue;
@@ -2300,6 +2313,7 @@ Cache::close_ertr::future<> Cache::close()
   assert(active_write_transactions == 0);
   assert(active_read_transactions == 0);
   assert(active_weak_read_transactions == 0);
+  undo_arena.reset();
   root.reset();
   laddr_index_clear();
   clear_dirty();

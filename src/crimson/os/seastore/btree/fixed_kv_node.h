@@ -263,9 +263,12 @@ struct FixedKVInternalNode
     return CachedExtentRef(new node_type_t(*this));
   }
 
-  CachedExtentRef duplicate_for_write_borrowed(Transaction&) override {
+  CachedExtentRef duplicate_for_write_borrowed(
+    Transaction&, crimson::common::UndoArena &arena) override {
     assert(delta_buffer.empty());
-    return CachedExtentRef(new node_type_t(*this, CachedExtent::share_buffer_t{}));
+    auto ret = new node_type_t(*this, CachedExtent::share_buffer_t{});
+    ret->undo_buffer.set_arena(&arena);
+    return CachedExtentRef(ret);
   }
 
   void undo_borrowed_mutations(char *buf) final {
@@ -775,10 +778,13 @@ struct FixedKVLeafNode
     return CachedExtentRef(new node_type_t(*static_cast<node_type_t*>(this)));
   }
 
-  CachedExtentRef duplicate_for_write_borrowed(Transaction&) override {
+  CachedExtentRef duplicate_for_write_borrowed(
+    Transaction&, crimson::common::UndoArena &arena) override {
     assert(delta_buffer.empty());
-    return CachedExtentRef(
-      new node_type_t(*static_cast<node_type_t*>(this), CachedExtent::share_buffer_t{}));
+    auto ret = new node_type_t(
+      *static_cast<node_type_t*>(this), CachedExtent::share_buffer_t{});
+    ret->undo_buffer.set_arena(&arena);
+    return CachedExtentRef(ret);
   }
 
   void undo_borrowed_mutations(char *buf) final {

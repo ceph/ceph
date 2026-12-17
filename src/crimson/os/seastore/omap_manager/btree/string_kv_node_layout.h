@@ -5,6 +5,8 @@
 
 #include <iostream>
 #include <string>
+#include <string_view>
+#include "crimson/common/undo_arena.h"
 
 #include "include/byteorder.h"
 #include "include/denc.h"
@@ -1107,6 +1109,19 @@ public:
 	get_node_key().val_len);
     }
 
+    std::string_view get_key_view() const {
+      return std::string_view(
+	get_node_val_ptr(),
+	get_node_key().key_len);
+    }
+
+    std::string_view get_val_view() const {
+      auto node_key = get_node_key();
+      return std::string_view(
+	get_node_val_ptr() + node_key.key_len,
+	node_key.val_len);
+    }
+
     ceph::bufferlist get_val() const {
       auto node_key = get_node_key();
       ceph::bufferlist bl;
@@ -1121,54 +1136,93 @@ public:
   using iterator = iter_t<false>;
 
 public:
-  struct undo_leaf_entry_t {
+  struct undo_leaf_node_t {
+    undo_leaf_node_t *prev;
     enum class op_t : uint8_t {
       REMOVE, // undo leaf_insert(key)
       INSERT, // undo leaf_remove(key, old_val)
       UPDATE, // undo leaf_update(key, old_val)
     } op;
-    std::string key;
-    ceph::bufferlist val;
+    uint32_t key_len;
+    uint32_t val_len;
+
+    char *key_data() { return reinterpret_cast<char*>(this + 1); }
+    const char *key_data() const { return reinterpret_cast<const char*>(this + 1); }
+    char *val_data() { return key_data() + key_len; }
+    const char *val_data() const { return key_data() + key_len; }
   };
 
   struct undo_leaf_buffer_t {
-    std::vector<undo_leaf_entry_t> entries;
+    crimson::common::UndoArena *arena = nullptr;
+    undo_leaf_node_t *head = nullptr;
 
-    bool empty() const { return entries.empty(); }
-    void clear() { entries.clear(); }
+    void set_arena(crimson::common::UndoArena *a) {
+      arena = a;
+    }
+    bool empty() const { return head == nullptr; }
+    void clear() {
+      head = nullptr;
+      arena = nullptr;
+    }
 
-    void record_insert(const std::string &key) {
-      entries.push_back(undo_leaf_entry_t{
-        undo_leaf_entry_t::op_t::REMOVE, key, {}});
+    void record_op(undo_leaf_node_t::op_t op,
+                   std::string_view key,
+                   std::string_view val) {
+      assert(arena != nullptr);
+      size_t total = sizeof(undo_leaf_node_t) + key.size() + val.size();
+      void *raw = arena->alloc(total, alignof(undo_leaf_node_t));
+      auto *n = new (raw) undo_leaf_node_t{
+        head,
+        op,
+        static_cast<uint32_t>(key.size()),
+        static_cast<uint32_t>(val.size())
+      };
+      if (!key.empty()) {
+        std::memcpy(n->key_data(), key.data(), key.size());
+      }
+      if (!val.empty()) {
+        std::memcpy(n->val_data(), val.data(), val.size());
+      }
+      head = n;
     }
-    void record_update(std::string key, ceph::bufferlist old_val) {
-      entries.push_back(undo_leaf_entry_t{
-        undo_leaf_entry_t::op_t::UPDATE, std::move(key), std::move(old_val)});
+
+    void record_insert(std::string_view key) {
+      record_op(undo_leaf_node_t::op_t::REMOVE, key, {});
     }
-    void record_remove(std::string key, ceph::bufferlist old_val) {
-      entries.push_back(undo_leaf_entry_t{
-        undo_leaf_entry_t::op_t::INSERT, std::move(key), std::move(old_val)});
+    void record_update(std::string_view key, std::string_view old_val) {
+      record_op(undo_leaf_node_t::op_t::UPDATE, key, old_val);
+    }
+    void record_remove(std::string_view key, std::string_view old_val) {
+      record_op(undo_leaf_node_t::op_t::INSERT, key, old_val);
     }
 
     void replay_reverse(StringKVLeafNodeLayout &node) const {
-      for (auto it = entries.rbegin(); it != entries.rend(); ++it) {
-        const auto &e = *it;
-        switch (e.op) {
-        case undo_leaf_entry_t::op_t::REMOVE: {
-          auto iter = node.find_string_key(e.key);
+      for (const auto *n = head; n != nullptr; n = n->prev) {
+        std::string key(n->key_data(), n->key_len);
+        switch (n->op) {
+        case undo_leaf_node_t::op_t::REMOVE: {
+          auto iter = node.find_string_key(key);
           assert(iter != node.iter_end());
           node.journal_leaf_remove(iter, nullptr, nullptr);
           break;
         }
-        case undo_leaf_entry_t::op_t::UPDATE: {
-          auto iter = node.find_string_key(e.key);
+        case undo_leaf_node_t::op_t::UPDATE: {
+          ceph::bufferlist val;
+          if (n->val_len > 0) {
+            val.append(ceph::buffer::copy(n->val_data(), n->val_len));
+          }
+          auto iter = node.find_string_key(key);
           assert(iter != node.iter_end());
-          node.journal_leaf_update(iter, e.key, e.val, nullptr, nullptr);
+          node.journal_leaf_update(iter, key, val, nullptr, nullptr);
           break;
         }
-        case undo_leaf_entry_t::op_t::INSERT: {
-          auto iter = node.string_lower_bound(e.key);
-          node.journal_leaf_insert(iter, e.key, e.val, nullptr, nullptr);
+        case undo_leaf_node_t::op_t::INSERT: {
+          ceph::bufferlist val;
+          if (n->val_len > 0) {
+            val.append(ceph::buffer::copy(n->val_data(), n->val_len));
+          }
+          auto iter = node.string_lower_bound(key);
+          node.journal_leaf_insert(iter, key, val, nullptr, nullptr);
           break;
         }
         }
@@ -1202,7 +1256,7 @@ public:
     undo_leaf_buffer_t *undo = nullptr) {
     auto iter = iterator(this, _iter.index);
     if (undo) {
-      undo->record_update(iter->get_key(), iter->get_val());
+      undo->record_update(iter->get_key_view(), iter->get_val_view());
     }
     if (recorder) {
       recorder->remove(iter->get_key());
@@ -1217,7 +1271,7 @@ public:
     undo_leaf_buffer_t *undo = nullptr) {
     auto iter = iterator(this, _iter.index);
     if (undo) {
-      undo->record_remove(iter->get_key(), iter->get_val());
+      undo->record_remove(iter->get_key_view(), iter->get_val_view());
     }
     if (recorder) {
       recorder->remove(iter->get_key());
@@ -1235,7 +1289,7 @@ public:
     auto liter = iterator(this, _liter.index);
     if (undo) {
       for (auto iter = fiter; iter != liter; iter++) {
-        undo->record_remove(iter->get_key(), iter->get_val());
+        undo->record_remove(iter->get_key_view(), iter->get_val_view());
       }
     }
     if (recorder) {

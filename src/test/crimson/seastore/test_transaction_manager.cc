@@ -2737,6 +2737,33 @@ TEST_P(tm_single_device_test_t, zero_cow_onode_and_lba)
       ASSERT_EQ(std::memcmp(orig_onode.data(), prior->get_bptr().c_str(), 16384), 0);
       ASSERT_EQ(mut3->get_bptr().c_str()[768], 'X');
     }
+
+    // 6. Direct UndoArena overflow, pointer stability, alignment, and reset
+    {
+      crimson::common::UndoArena arena(4096);
+      struct rec_t {
+        uint64_t a;
+        uint32_t b;
+      };
+      std::vector<rec_t*> ptrs;
+      for (uint64_t i = 0; i < 600; ++i) {
+        auto *p = arena.make<rec_t>(rec_t{i * 17, static_cast<uint32_t>(i)});
+        ASSERT_EQ(reinterpret_cast<uintptr_t>(p) % alignof(rec_t), 0u);
+        ptrs.push_back(p);
+      }
+      // Single allocation larger than initial_cap
+      void *big = arena.alloc(16384, 16);
+      ASSERT_EQ(reinterpret_cast<uintptr_t>(big) % 16, 0u);
+      std::memset(big, 0x5a, 16384);
+      // Earlier pointers must remain intact across overflow chunks
+      for (uint64_t i = 0; i < 600; ++i) {
+        ASSERT_EQ(ptrs[i]->a, i * 17);
+        ASSERT_EQ(ptrs[i]->b, static_cast<uint32_t>(i));
+      }
+      ASSERT_GT(arena.used_bytes(), 16384u);
+      arena.reset();
+      ASSERT_EQ(arena.used_bytes(), 0u);
+    }
   });
 }
 
