@@ -2176,9 +2176,9 @@ TEST(SignalSafeDescription, SameAsSigdescrNp)
 }
 #endif
 
-// Build the first line of the fatal signal report, as
-// handle_oneshot_fatal_signal() does with snprintf(), and compare the two
-// texts.
+// Build the first line of the fatal signal report with snprintf(), as the
+// fatal signal handler did before it used the signal-safe text, and compare
+// the two texts.
 TEST(SignalSafeText, CaughtSignalMessage)
 {
   const char* thread_names[] = {"", "msgr-worker-0", "fifteen_chars__"};
