@@ -737,6 +737,13 @@ void OSDMonitor::create_initial()
     ceph_abort_msg("mon_osd_initial_require_min_compat_client is not valid");
   }
   newmap.require_min_compat_client = r;
+  // pool migration is gated on the flag, not require_min_compat_client. As in
+  // 'osd set-require-min-compat-client', leave it off while an older
+  // require_osd_release would let earlier mons and OSDs admit old clients
+  if (r >= OSDMap::POOL_MIGRATION_MIN_COMPAT_CLIENT &&
+      newmap.require_osd_release >= OSDMap::POOL_MIGRATION_MIN_COMPAT_CLIENT) {
+    newmap.set_flag(CEPH_OSDMAP_REQUIRE_POOL_MIGRATION);
+  }
 
   // encode into pending incremental
   uint64_t features = newmap.get_encoding_features();
