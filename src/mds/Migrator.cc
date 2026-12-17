@@ -2929,6 +2929,9 @@ void Migrator::handle_export_dir(const cref_t<MExportDir> &m)
     ceph_assert(local);
   }
   decoding_local = local.get();
+  import_journal_dirty_only =
+    g_conf().get_val<bool>("mds_import_colocated_journal_dirty_only") &&
+    mds->is_colocated(oldauth);
   auto blp = m->export_data.cbegin();
   int num_imported_inodes = 0;
   while (!blp.end()) {
@@ -2942,6 +2945,7 @@ void Migrator::handle_export_dir(const cref_t<MExportDir> &m)
                       num_imported_inodes);
   }
   decoding_local = nullptr;
+  import_journal_dirty_only = false;
   dout(10) << " " << m->bounds.size() << " imported bounds" << dendl;
   
   // include bounds in EImportStart
@@ -3657,6 +3661,35 @@ void Migrator::finish_import_inode_caps(CInode *in, mds_rank_t peer, bool auth_c
   }
 }
 
+// An import from a rank in this process may leave out of EImportStart what
+// is clean and only known to ranks of this process: a crash takes them all
+// down together, so after replay no survivor sends a weak rejoin for it and
+// it can be read back from the metadata pool.
+bool Migrator::import_needs_journal(CDentry *dn, mds_rank_t oldauth)
+{
+  if (!import_journal_dirty_only)
+    return true;
+  auto outside = [this](const MDSCacheObject *o) {
+    for (const auto& [r, nonce] : o->get_replicas()) {
+      if (r != mds->get_nodeid() && !mds->is_colocated(r))
+        return true;
+    }
+    return false;
+  };
+  if (dn->is_dirty() || dn->last != CEPH_NOSNAP || dn->is_projected() ||
+      outside(dn))
+    return true;
+  auto dnl = dn->get_linkage();
+  if (!dnl->is_primary())
+    return false;
+  CInode *in = dnl->get_inode();
+  return in->is_dir() || in->is_dirty() || in->is_dirty_parent() ||
+         in->is_dirty_pool() || in->is_dirty_rstat() ||
+         in->filelock.is_dirty() || in->nestlock.is_dirty() ||
+         in->dirfragtreelock.is_dirty() || in->is_projected() ||
+         !in->client_need_snapflush.empty() || outside(in);
+}
+
 void Migrator::decode_import_dir(bufferlist::const_iterator& blp,
 				mds_rank_t oldauth,
 				CDir *import_root,
@@ -3692,8 +3725,8 @@ void Migrator::decode_import_dir(bufferlist::const_iterator& blp,
     dir->remove_replica(mds->get_nodeid());
 
   // add to journal entry
-  if (le) 
-    le->metablob.add_import_dir(dir);
+  if (le)
+    le->metablob.add_import_dir(dir, !import_journal_dirty_only);
 
   // take all waiters on this dir
   // NOTE: a pass of imported data is guaranteed to get all of my waiters because
@@ -3777,7 +3810,7 @@ void Migrator::decode_import_dir(bufferlist::const_iterator& blp,
     }
     
     // add dentry to journal entry
-    if (le)
+    if (le && import_needs_journal(dn, oldauth))
       le->metablob.add_import_dentry(dn);
   }
   

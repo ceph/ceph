@@ -209,6 +209,9 @@ public:
   // encoded or decoded
   LocalExportBundle *encoding_local = nullptr;
   const LocalExportBundle *decoding_local = nullptr;
+  // the import being decoded leaves clean dentries out of EImportStart
+  bool import_journal_dirty_only = false;
+  bool import_needs_journal(CDentry *dn, mds_rank_t oldauth);
 
   void decode_import_dir(bufferlist::const_iterator& blp,
 			mds_rank_t oldauth,

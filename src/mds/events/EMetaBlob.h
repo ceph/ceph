@@ -550,10 +550,11 @@ private:
     return add_dir(dir->dirfrag(), dir->get_projected_fnode(),
 		   true, true, true); // dirty AND complete AND new
   }
-  dirlump& add_import_dir(CDir *dir) {
+  dirlump& add_import_dir(CDir *dir, bool may_be_complete=true) {
     // dirty=false would be okay in some cases
     return add_dir(dir->dirfrag(), dir->get_projected_fnode(),
-		   dir->is_dirty(), dir->is_complete(), false, true, dir->is_dirty_dft());
+		   dir->is_dirty(), may_be_complete && dir->is_complete(),
+		   false, true, dir->is_dirty_dft());
   }
   dirlump& add_fragmented_dir(CDir *dir, bool dirty, bool dirtydft) {
     return add_dir(dir->dirfrag(), dir->get_projected_fnode(),

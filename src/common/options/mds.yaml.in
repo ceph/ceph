@@ -73,6 +73,21 @@ options:
   - mds_cache_memory_limit
   flags:
   - runtime
+- name: mds_import_colocated_journal_dirty_only
+  type: bool
+  level: dev
+  desc: Leave clean dentries out of EImportStart when the exporting MDS runs
+    in the same ceph-mds process
+  long_desc: Clean files without client caps that no MDS outside the process
+    replicates are read back from the metadata pool after a crash instead of
+    being journaled again on every import.
+  default: true
+  services:
+  - mds
+  see_also:
+  - mds_instances
+  flags:
+  - runtime
 - name: mds_export_colocated_by_reference
   type: bool
   level: dev
