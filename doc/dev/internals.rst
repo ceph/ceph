@@ -77,6 +77,7 @@ Core Architecture
 
    logs
    logging
+   signals
    health-reports
    config
    config-key
