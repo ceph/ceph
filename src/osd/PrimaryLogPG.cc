@@ -16365,9 +16365,9 @@ struct C_PoolMigrationReservationCallback : public Context {
   void finish(int r) override {
     ldpp_dout(pg, 20) << "C_PoolMigrationReservationCallback::finish r=" << r << dendl;
     std::scoped_lock lock(*pg);
-    // Our own cancel (cancel_pool_migration_reservation_op) bumps the gen
-    // first, so a -ECANCELED that gets past this check came from the target
-    // PG suspending its migration, and is handled as a revoke below.
+    // cancel_pool_migration_reservation_op() bumps the gen before cancelling,
+    // so our own -ECANCELED is caught here. The target never sends one: it
+    // refuses with -EBUSY, -EAGAIN or -ENOSPC, all handled below.
     if (last_peering_reset != pg->get_last_peering_reset() ||
         gen != pg->pool_migration_reservation_gen) {
       ldpp_dout(pg, 10) << "C_PoolMigrationReservationCallback::finish stale, ignoring" << dendl;
@@ -16405,6 +16405,8 @@ struct C_PoolMigrationReservationCallback : public Context {
       } else if (r == -ENOSPC) {
         pg->stop_pool_migration_toofull();
       } else {
+        // -EAGAIN is the target suspending its migration; treat it, and any
+        // other error, as a revoke and re-request once we have drained.
         pg->stop_pool_migration_revoked();
       }
       pg->pool_migration_reservation_tid = 0;
