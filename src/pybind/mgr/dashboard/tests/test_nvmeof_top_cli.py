@@ -754,9 +754,21 @@ class TestNvmeofTopConnectionArgparse:
         assert result.get('host_nqn') == 'dev'
 
     def test_unrelated_option_is_not_rewritten_to_star(self, monkeypatch):
+        def fail_listdir(_path='.'):
+            raise AssertionError('listdir must not run outside nvmeof top connection')
+
+        monkeypatch.setattr('ceph_argparse.os.listdir', fail_listdir)
         listing = ['afs', 'bin', 'boot', 'dev', 'etc']
-        monkeypatch.setattr('ceph_argparse.os.listdir', lambda _path='.': listing)
         args = ['osd', 'pool', 'set', '--some-opt', *listing]
+        assert collapse_shell_globbed_star(args) == args
+
+    def test_other_nvmeof_command_does_not_list_cwd(self, monkeypatch):
+        def fail_listdir(_path='.'):
+            raise AssertionError('listdir must not run outside nvmeof top connection')
+
+        monkeypatch.setattr('ceph_argparse.os.listdir', fail_listdir)
+        listing = ['afs', 'bin', 'boot', 'dev', 'etc']
+        args = ['nvmeof', 'top', 'cpu', '--session-id', 's1', *listing]
         assert collapse_shell_globbed_star(args) == args
 
     def test_listdir_failure_leaves_args_unchanged(self, monkeypatch):

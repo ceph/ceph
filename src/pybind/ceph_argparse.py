@@ -11,7 +11,6 @@ LGPL-2.1 or LGPL-3.0.  See file COPYING.
 """
 import copy
 import enum
-import locale
 import math
 import json
 import os
@@ -1130,23 +1129,6 @@ def store_arg(desc: argdesc, args: Sequence[ValidatedArg], d: ValidatedArgs):
         d[desc.name] = desc.instance.val
 
 
-def _directory_name_orders(names: List[str]) -> List[List[str]]:
-    """Return the orders a shell might use when expanding '*'.
-
-    Bash sorts the expansion with the current locale, while a C locale
-    uses code-point order. Try both so an unquoted '*' can be recognized
-    whichever way the shell ordered the names.
-    """
-    orders = [sorted(names)]
-    try:
-        localized = sorted(names, key=locale.strxfrm)
-    except Exception:
-        localized = None
-    if localized and localized not in orders:
-        orders.append(localized)
-    return orders
-
-
 def _cwd_glob_listings() -> List[List[str]]:
     """Non-hidden (and, if needed, dotglob) directory listings of cwd."""
     try:
@@ -1159,12 +1141,7 @@ def _cwd_glob_listings() -> List[List[str]]:
     for group in (visible, names):
         if len(group) >= 3 and group not in groups:
             groups.append(group)
-    listings = []
-    for group in groups:
-        for order in _directory_name_orders(group):
-            if order not in listings:
-                listings.append(order)
-    return listings
+    return groups
 
 
 def collapse_shell_globbed_star(args: List[str]) -> List[str]:
@@ -1176,9 +1153,10 @@ def collapse_shell_globbed_star(args: List[str]) -> List[str]:
     includes ``dev``, and the CLI then reports ``Unexpected argument 'dev'``
     after the command's optional positionals have absorbed the earlier names.
 
-    When that directory listing appears in an ``nvmeof`` command, either as
-    the value of an ``--*nqn`` option or as the tail of the command, restore
-    a single ``'*'``.
+    Only ``nvmeof top connection`` is handled. When the cwd listing appears as
+    the value of an ``--*nqn`` option or as the tail of the command, restore a
+    single ``'*'``. Listing order is matched with ``sorted()`` so locale does
+    not matter.
     """
     args = list(args)
     if '*' in args or len(args) < 4:
@@ -1194,8 +1172,6 @@ def collapse_shell_globbed_star(args: List[str]) -> List[str]:
             continue
         for i in range(1, len(args) - n + 1):
             if sorted(args[i:i + n]) != sorted(entries):
-                continue
-            if 'nvmeof' not in args[:i]:
                 continue
             prev = args[i - 1]
             is_nqn_opt = (
