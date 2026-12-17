@@ -255,3 +255,55 @@ class TestList(object):
             assert info['device_wal'] == '/dev/vdd'
             assert info['ceph_fsid'] == 'cluster-fsid'
             assert info['osd_id'] == 0
+
+    @staticmethod
+    def _label(uuid):
+        return {
+            'osd_uuid': uuid,
+            'description': 'main',
+            'ceph_fsid': 'cluster-fsid',
+            'whoami': '0',
+            'type': 'bluestore',
+        }
+
+    @patch('ceph_volume.devices.raw.list.process.call')
+    def test_falls_back_to_per_device_when_batched_call_crashes(self, patched_call):
+        def _call(command, **kw):
+            devs = [command[i + 1] for i, c in enumerate(command) if c == '--dev']
+            if len(devs) > 1 or devs == ['/dev/bad']:
+                return [], 'Aborted', -6
+            return [json.dumps({devs[0]: self._label('uuid-a')})], '', 0
+        patched_call.side_effect = _call
+
+        result = list_command._get_bluestore_info(['/dev/bad', '/dev/vdb'])
+
+        assert list(result) == ['uuid-a']
+        assert result['uuid-a']['device'] == '/dev/vdb'
+        assert patched_call.call_count == 3
+
+    @patch('ceph_volume.devices.raw.list.process.call')
+    def test_no_fallback_when_no_device_has_a_label(self, patched_call):
+        patched_call.return_value = ([], 'unable to read label', 1)
+
+        assert list_command._get_bluestore_info(['/dev/vdb', '/dev/vdc']) == {}
+        assert patched_call.call_count == 1
+
+    @patch('ceph_volume.devices.raw.list.process.call')
+    def test_falls_back_when_batched_output_is_not_json(self, patched_call):
+        def _call(command, **kw):
+            devs = [command[i + 1] for i, c in enumerate(command) if c == '--dev']
+            if len(devs) > 1:
+                return ['not json'], '', 0
+            return [json.dumps({devs[0]: self._label('uuid-' + devs[0][-1])})], '', 0
+        patched_call.side_effect = _call
+
+        result = list_command._get_bluestore_info(['/dev/vdb', '/dev/vdc'])
+
+        assert sorted(result) == ['uuid-b', 'uuid-c']
+
+    @patch('ceph_volume.devices.raw.list.process.call')
+    def test_single_device_crash_returns_empty(self, patched_call):
+        patched_call.return_value = ([], 'Aborted', -6)
+
+        assert list_command._get_bluestore_info(['/dev/vdb']) == {}
+        assert patched_call.call_count == 1
