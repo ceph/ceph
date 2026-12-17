@@ -189,9 +189,7 @@ LogManager::merge_deltas(
 	  p.first
 	};
 	// Only pg-log keys can be safely merged into continuous ranges.
-	if (is_log_key(last.second) &&
-	    is_log_key(p.first) &&
-	    is_continuous_fixed_width(can_merge)) {
+	if (is_continuous_fixed_width(can_merge)) {
 	  last.first = std::min(last.first, p.first);
 	  last.second = std::max(last.second, p.second);
 	} else {
@@ -1081,6 +1079,12 @@ static inline bool add_decimal_string(std::string& s, size_t add)
 
 bool is_continuous_fixed_width(const std::set<std::string>& keys)
 {
+  if (keys.empty() ||
+      !is_log_key(*keys.begin()) ||
+      !is_log_key(*keys.rbegin())) {
+    return false;
+  }
+
   const auto& first = *keys.begin();
   const auto& last  = *keys.rbegin();
 
