@@ -14558,6 +14558,7 @@ bool PrimaryLogPG::start_recovery_ops(
     work_in_progress = true;
 
   bool deferred_backfill = false;
+  bool backfill_blocked = false;
   if (recovering.empty() &&
       state_test(PG_STATE_BACKFILLING) &&
       !get_backfill_targets().empty() && started < max &&
@@ -14566,22 +14567,12 @@ bool PrimaryLogPG::start_recovery_ops(
     if (get_osdmap()->test_flag(CEPH_OSDMAP_NOBACKFILL)) {
       dout(10) << "deferring backfill due to NOBACKFILL" << dendl;
       deferred_backfill = true;
-      queue_peering_event(
-        PGPeeringEventRef(
-          std::make_shared<PGPeeringEvent>(
-            get_osdmap_epoch(),
-            get_osdmap_epoch(),
-            DeferBackfill(0.0))));
+      backfill_blocked = true;
     } else if (get_osdmap()->test_flag(CEPH_OSDMAP_NOREBALANCE) &&
 	       !is_degraded())  {
       dout(10) << "deferring backfill due to NOREBALANCE" << dendl;
       deferred_backfill = true;
-      queue_peering_event(
-        PGPeeringEventRef(
-          std::make_shared<PGPeeringEvent>(
-            get_osdmap_epoch(),
-            get_osdmap_epoch(),
-            DeferBackfill(0.0))));
+      backfill_blocked = true;
     } else if (!recovery_state.is_backfill_reserved()) {
       /* DNMNOTE I think this branch is dead */
       dout(10) << "deferring backfill due to !backfill_reserved" << dendl;
@@ -14599,6 +14590,15 @@ bool PrimaryLogPG::start_recovery_ops(
     } else {
       started += recover_backfill(max - started, handle, &work_in_progress);
     }
+  }
+
+  if (backfill_blocked) {
+    queue_peering_event(
+      PGPeeringEventRef(
+        std::make_shared<PGPeeringEvent>(
+          get_osdmap_epoch(),
+          get_osdmap_epoch(),
+          DeferBackfill(0.0))));
   }
 
   if (state_test(PG_STATE_MIGRATING) && pool.info.is_migration_src()) {
