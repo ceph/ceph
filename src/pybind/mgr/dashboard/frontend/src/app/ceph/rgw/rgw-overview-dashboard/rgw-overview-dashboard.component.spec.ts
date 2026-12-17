@@ -1,7 +1,9 @@
-import { ComponentFixture, TestBed, fakeAsync, tick } from '@angular/core/testing';
-import { of, BehaviorSubject, combineLatest, NEVER } from 'rxjs';
+import { ComponentFixture, TestBed } from '@angular/core/testing';
+import { of, BehaviorSubject, Subject, NEVER } from 'rxjs';
 import { RgwOverviewDashboardComponent } from './rgw-overview-dashboard.component';
 import { HttpClientTestingModule } from '@angular/common/http/testing';
+import { HttpErrorResponse } from '@angular/common/http';
+import { RefreshIntervalService } from '~/app/shared/services/refresh-interval.service';
 import { RgwBucketService } from '~/app/shared/api/rgw-bucket.service';
 import { RgwDaemonService } from '~/app/shared/api/rgw-daemon.service';
 import { RgwDaemon } from '../models/rgw-daemon';
@@ -27,6 +29,7 @@ describe('RgwOverviewDashboardComponent', () => {
   let listZonegroupsSpy: jest.SpyInstance;
   let listZonesSpy: jest.SpyInstance;
   let totalBucketsAndUsersSpy: jest.SpyInstance;
+  let refresh: Subject<void>;
   let selectedDaemonSubject: BehaviorSubject<RgwDaemon>;
 
   const params: Record<string, any> = {};
@@ -75,6 +78,7 @@ describe('RgwOverviewDashboardComponent', () => {
   };
 
   beforeEach(() => {
+    refresh = new Subject<void>();
     selectedDaemonSubject = new BehaviorSubject<RgwDaemon>(daemon);
     TestBed.configureTestingModule({
       declarations: [
@@ -85,6 +89,7 @@ describe('RgwOverviewDashboardComponent', () => {
       ],
       schemas: [NO_ERRORS_SCHEMA],
       providers: [
+        { provide: RefreshIntervalService, useValue: { intervalData$: refresh } },
         {
           provide: RgwDaemonService,
           useValue: {
@@ -220,22 +225,8 @@ describe('RgwOverviewDashboardComponent', () => {
     expect(component.bandwidthChartData[0].values['PUT']).toBe(512);
   });
 
-  it('should set component properties from services using combineLatest', fakeAsync(() => {
-    component.interval = of(null).subscribe(() => {
-      component.fetchDataSub = combineLatest([
-        TestBed.inject(RgwDaemonService).list(),
-        TestBed.inject(RgwBucketService).getTotalBucketsAndUsersLength()
-      ]).subscribe(([daemonData, bucketData]) => {
-        component.rgwDaemonCount = daemonData.length;
-        component.rgwBucketCount = bucketData.buckets_count;
-        component.UserCount = bucketData.users_count;
-        component.objectCount = bucketData.objects_count || 0;
-        component.totalPoolUsedBytes = bucketData.objects_size || 0;
-        component.averageObjectSize =
-          component.objectCount > 0 ? component.totalPoolUsedBytes / component.objectCount : 0;
-      });
-    });
-    tick();
+  it('should set component properties on refresh', () => {
+    refresh.next();
     expect(listDaemonsSpy).toHaveBeenCalled();
     expect(totalBucketsAndUsersSpy).toHaveBeenCalled();
     expect(component.rgwDaemonCount).toEqual(1);
@@ -244,7 +235,40 @@ describe('RgwOverviewDashboardComponent', () => {
     expect(component.averageObjectSize).toEqual(objectsSize / objectsCount);
     expect(component.rgwBucketCount).toEqual(bucketsCount);
     expect(component.UserCount).toEqual(usersCount);
-  }));
+  });
+
+  function cardValues(): string[] {
+    fixture.detectChanges();
+    const cards: NodeListOf<HTMLElement> = fixture.nativeElement.querySelectorAll(
+      '.rgw-overview-grid__item'
+    );
+    return Array.from(cards, (card) => card.lastElementChild.textContent.trim());
+  }
+
+  it('shows gateways while the first statistics request is pending and recovers after a 500', () => {
+    const pending = new Subject();
+    totalBucketsAndUsersSpy.mockReturnValueOnce(pending);
+    refresh.next();
+    expect(cardValues()[0]).toBe('1');
+    refresh.next();
+    expect(totalBucketsAndUsersSpy).toHaveBeenCalledTimes(1);
+
+    pending.error(new HttpErrorResponse({ status: 500 }));
+    expect(cardValues()[0]).toBe('1');
+    expect(cardValues().slice(4)).toEqual(['—', '—', '—', '—', '—']);
+
+    refresh.next();
+    expect(cardValues().slice(4, 7)).toEqual(['2', '5', '290']);
+    expect(component.averageObjectSize).toBe(objectsSize / objectsCount);
+  });
+
+  it('distinguishes zero statistics from unavailable statistics', () => {
+    totalBucketsAndUsersSpy.mockReturnValue(
+      of({ buckets_count: 0, users_count: 0, objects_count: 0, objects_size: 0 })
+    );
+    refresh.next();
+    expect(cardValues().slice(4)).toEqual(['0', '0', '0', '0 B', '0 B']);
+  });
 
   describe('Object Gateway daemon selection loading', () => {
     it('should not enable loading for the initial daemon selection', () => {
