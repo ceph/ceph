@@ -5137,6 +5137,18 @@ options:
   services:
   - rgw
   with_legacy: true
+- name: rgw_bucket_logging_max_source_buckets
+  type: uint
+  level: advanced
+  desc: Maximum number of source buckets that may log to one log bucket
+  long_desc: Each log bucket tracks its sources in the
+    RGW_ATTR_BUCKET_LOGGING_SOURCES attribute. Exceeding this limit causes
+    PutBucketLogging (and related updates that add a source) to fail with
+    HTTP 507 Insufficient Storage. Set to 0 to disable the limit. The
+    practical upper bound is also constrained by attribute size limits.
+  default: 50000
+  services:
+  - rgw
 - name: rgw_lua_max_runtime_per_state
   type: uint
   level: advanced
