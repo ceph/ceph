@@ -1,12 +1,14 @@
 import { HttpClientTestingModule } from '@angular/common/http/testing';
 import { NO_ERRORS_SCHEMA } from '@angular/core';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
+import { By } from '@angular/platform-browser';
 import { RouterTestingModule } from '@angular/router/testing';
 
 import { RbdService } from '~/app/shared/api/rbd.service';
 import { CssHelper } from '~/app/shared/classes/css-helper';
 import { PipesModule } from '~/app/shared/pipes/pipes.module';
 import { AuthStorageService } from '~/app/shared/services/auth-storage.service';
+import { GlobalLoaderService } from '~/app/shared/services/global-loader.service';
 import { configureTestBed } from '~/testing/unit-test-helper';
 import { WorkbenchLayoutComponent } from './workbench-layout.component';
 
@@ -29,6 +31,21 @@ describe('WorkbenchLayoutComponent', () => {
 
   it('should create', () => {
     expect(component).toBeTruthy();
+  });
+
+  it('should show the loading overlay only while the global loader is active', () => {
+    const globalLoader = TestBed.inject(GlobalLoaderService);
+    const getOverlay = () => fixture.debugElement.query(By.css('.cds--loading-overlay'));
+    expect(getOverlay()).toBeNull();
+
+    globalLoader.start('Reconnecting, please wait ...');
+    fixture.detectChanges();
+    const inlineLoading = getOverlay().query(By.css('cds-inline-loading'));
+    expect(inlineLoading.properties['loadingText']).toBe('Reconnecting, please wait ...');
+
+    globalLoader.stop();
+    fixture.detectChanges();
+    expect(getOverlay()).toBeNull();
   });
 
   describe('showTopNotification', () => {
