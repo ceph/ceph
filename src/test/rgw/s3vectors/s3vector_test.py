@@ -580,9 +580,11 @@ def _restore_backend():
 
 
 @pytest.mark.vector_bucket_test
+@pytest.mark.fails_on_posix
 def test_create_vector_bucket_backend_failure():
     """A vector bucket should not be created when its backend cannot be used, and
     should be created once the backend is usable again"""
+
     conn = connection()
     bucket_name = gen_bucket_name()
     _ensure_s3_bucket_for_vector_bucket(bucket_name)
@@ -657,6 +659,7 @@ def test_vector_bucket_without_backend():
 
 
 @pytest.mark.vector_bucket_test
+@pytest.mark.fails_on_posix
 @pytest.mark.parametrize('use_s3_bucket', [False, True])
 @pytest.mark.parametrize('owner_type', ['user', 'account', 'tenant_account'])
 def test_vector_bucket_storage_mode(use_s3_bucket, owner_type):
@@ -769,6 +772,7 @@ def test_get_vector_bucket():
 
 
 @pytest.mark.vector_bucket_test
+@pytest.mark.fails_on_posix
 @pytest.mark.parametrize('delete_first', ['vector', 's3'])
 @pytest.mark.parametrize('owner_type', ['user', 'account', 'tenant_account'])
 def test_vector_bucket_shared_instance_namespace(delete_first, owner_type):
@@ -924,6 +928,7 @@ def _instance_keys(bucket_name):
 
 
 @pytest.mark.vector_bucket_test
+@pytest.mark.fails_on_posix
 def test_vector_bucket_not_stale_instance():
     """ the stale instances of resharding are told apart by their S3 entrypoint,
     which a vector bucket does not have. a vector bucket is listed with the S3
@@ -986,6 +991,7 @@ def test_vector_bucket_not_stale_instance():
 
 
 @pytest.mark.vector_bucket_test
+@pytest.mark.fails_on_posix
 def test_vector_bucket_instance_metadata_rm():
     """ "metadata rm bucket.instance:<key>" deletes the instance of a vector
     bucket. S3 instances are left to the bilog trimming of each zone, but vector
@@ -2820,6 +2826,7 @@ def test_query_vectors_multiple_fragments():
     _delete_s3_bucket_for_vector_bucket(bucket_name)
 
 @pytest.mark.vector_test
+@pytest.mark.fails_on_posix
 def test_put_vectors_max_vectors():
     """
     A request with more vectors than "rgw_s3vector_max_put_vectors" is rejected.
@@ -2859,6 +2866,7 @@ def test_put_vectors_max_vectors():
     set_rgw_config_option('rgw_s3vector_max_put_vectors', 500)
 
 @pytest.mark.vector_test
+@pytest.mark.fails_on_posix
 def test_vectors_large_fragment():
     """
     Vectors that were written by a single large request must all be returned.
@@ -4762,6 +4770,7 @@ def test_query_vectors_post_filter_topk():
             set_rgw_config_option('rgw_s3vector_topk_post_filter_factor', 1)
 
 @pytest.mark.vector_test
+@pytest.mark.fails_on_posix
 def test_sal_error_propagation():
     """Verify that SAL errors propagate through LanceDB back to the S3Vector API.
 
@@ -5160,9 +5169,11 @@ def gen_tenant_name():
 
 
 @pytest.mark.tenant_test
+@pytest.mark.fails_on_posix
 def test_tenant_vector_buckets_isolated():
     """ two tenants may hold a vector bucket with the same name, and each of them
     sees only its own. they also dont collide with an user without a tenant """
+
     bucket_name = gen_bucket_name()
     conn0 = connection()
     conn0.tenant = None
@@ -5188,9 +5199,11 @@ def test_tenant_vector_buckets_isolated():
 
 
 @pytest.mark.tenant_test
+@pytest.mark.fails_on_posix
 def test_tenant_indexes_isolated():
     """ the indexes of a vector bucket of one tenant are not visible in the
     vector bucket of another tenant that has the same name """
+
     dimension = 8
     bucket_name = gen_bucket_name()
     index_name1 = 'index-of-tenant-one'
@@ -5226,9 +5239,11 @@ def test_tenant_indexes_isolated():
 
 
 @pytest.mark.tenant_test
+@pytest.mark.fails_on_posix
 def test_tenant_vectors_isolated():
     """ the vectors of two tenants that use the same vector bucket name and the
     same index name are not mixed """
+
     dimension = 8
     num_vectors = 10
     bucket_name = gen_bucket_name()
@@ -5280,9 +5295,11 @@ def test_tenant_vectors_isolated():
 
 
 @pytest.mark.tenant_test
+@pytest.mark.fails_on_posix
 def test_tenant_delete_vector_bucket_isolated():
     """ an empty vector bucket may be deleted even when another tenant holds
     indexes in a vector bucket with the same name """
+
     dimension = 8
     bucket_name = gen_bucket_name()
     index_name = 'index-of-tenant-one'

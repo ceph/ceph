@@ -517,14 +517,14 @@ public:
 				const rgw_owner& authenticated_user) override;
 
   virtual const std::string& get_compression_type(const rgw_placement_rule& rule) override;
-  virtual bool valid_placement(const rgw_placement_rule& rule) override { return true; } 
-  int load_vector_bucket(const DoutPrefixProvider* dpp, const rgw_bucket& b,
-                            std::unique_ptr<VectorBucket>* bucket, optional_yield y) override { return -ENOTSUP; }
-  int list_vector_buckets(const DoutPrefixProvider* dpp,
-			     const rgw_owner& owner, const std::string& ns,
-			     const std::string& marker, const std::string& end_marker,
-			     uint64_t max, BucketList& buckets,
-			     optional_yield y) override { return -ENOTSUP; }
+  virtual bool valid_placement(const rgw_placement_rule& rule) override { return true; }
+  virtual int load_vector_bucket(const DoutPrefixProvider* dpp, const rgw_bucket& b,
+                          std::unique_ptr<VectorBucket>* bucket, optional_yield y) override;
+  virtual int list_vector_buckets(const DoutPrefixProvider* dpp,
+                           const rgw_owner& owner, const std::string& tenant,
+                           const std::string& marker, const std::string& end_marker,
+                           uint64_t max, BucketList& buckets,
+                           optional_yield y) override;
 
   virtual void finalize(void) override;
 
@@ -591,11 +591,26 @@ public:
 };
 
 class POSIXBucket : public StoreBucket {
-private:
+protected:
   POSIXDriver* driver;
   RGWAccessControlPolicy acls;
   std::optional<std::string> ns{std::nullopt};
   std::unique_ptr<posix::Directory> dir;
+
+  /* Shared implementations of the two create() overloads. The only thing that
+   * varies between a regular and a vector bucket is the log label (carried by
+   * the Meta traits parameter) and the metadata xattr key (handled by the
+   * virtual write_attrs()). Each subclass's create() override is a one-line
+   * forwarder that supplies its own Meta, so the bodies live here only once. */
+  template <typename Meta>
+  int create_impl(const DoutPrefixProvider* dpp, const CreateParams& params,
+                  optional_yield y, const rgw_owner& authenticated_user);
+  template <typename Meta>
+  int create_dir_impl(const DoutPrefixProvider* dpp, optional_yield y, bool* existed);
+  template <typename Meta>
+  int load_bucket_impl(const DoutPrefixProvider* dpp, optional_yield y);
+  template <typename Meta>
+  int write_attrs_impl(const DoutPrefixProvider* dpp, optional_yield y);
 
 public:
   POSIXBucket(POSIXDriver *_dr, posix::Directory* _p_dir, const rgw_bucket& _b, std::optional<std::string> _ns = std::nullopt)
@@ -723,9 +738,44 @@ public:
   static MDB_cmp_func* lmdb_cmp();
 
 private:
-  int write_attrs(const DoutPrefixProvider *dpp, optional_yield y);
+  virtual int write_attrs(const DoutPrefixProvider *dpp, optional_yield y);
 }; /* POSIXBucket */
 
+/* S3Vectors - class POSIXVectorBucket
+ *
+ * A vector bucket behaves like a regular POSIXBucket except that it uses a
+ * separate metadata xattr key and tears down its backing indexes on remove().
+ * Only the methods that genuinely differ are overridden here; everything else
+ * (put_info/check_empty/try_refresh_info/get_fname/rename/fill_cache/...) is
+ * inherited unchanged. The create()/load_bucket()/write_attrs() overrides are
+ * one-line forwarders into the POSIXBucket *_impl() templates, parameterised on
+ * POSIXVectorBucket's traits, so no method body is duplicated. */
+class POSIXVectorBucket : public POSIXBucket {
+public:
+  using POSIXBucket::POSIXBucket;
+  ~POSIXVectorBucket() override;
+
+  int remove(const DoutPrefixProvider* dpp, bool delete_children,
+             optional_yield y,
+             const rgw_owner& authenticated_user) override;
+  int create(const DoutPrefixProvider* dpp,
+             const CreateParams& params,
+             optional_yield y,
+             const rgw_owner& authenticated_user) override;
+  int load_bucket(const DoutPrefixProvider* dpp, optional_yield y) override;
+  std::unique_ptr<Bucket> clone() override {
+    return std::make_unique<POSIXVectorBucket>(*this);
+  }
+  int chown(const DoutPrefixProvider* dpp, const rgw_owner& new_owner,
+              const std::string& new_owner_name, optional_yield y) override { return -ENOTSUP; }
+
+  /* Internal APIs */
+  int create(const DoutPrefixProvider *dpp, optional_yield y, bool* existed);
+
+private:
+  int write_attrs(const DoutPrefixProvider *dpp, optional_yield y) override;
+};
+/* S3Vectors - class POSIXVectorBucket */
 
 class POSIXObject : public StoreObject {
 public:
