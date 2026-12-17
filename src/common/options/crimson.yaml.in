@@ -164,15 +164,62 @@ options:
   level: advanced
   default: false
   desc: Listen for client connections on an additional port per reactor core
-  long_desc: The public messenger binds one more port (from the
-             ms_bind_port_min..ms_bind_port_max range) per reactor core.
+  long_desc: The public messenger binds one more port per reactor core.
              A connection accepted on a core's port is served on that core.
              Replies to client ops name the core owning the PG and its
              port, so that clients running Vampire or later can send ops
-             directly to that core.
+             directly to that core. The ports come from the
+             crimson_osd_core_listeners_port_min..max range if set, and
+             otherwise from ms_bind_port_min..ms_bind_port_max. That range
+             is shared by all the daemons of the host, which fail to start
+             if it has no port left for them, and an OSD then takes up to
+             4 + 2 * cores of its ports (with a cluster messenger per
+             core). A host with many OSDs should thus set the dedicated
+             range. A core that finds no free port gets no listener, and
+             its clients keep using the main address.
   see_also:
+  - crimson_osd_core_listeners_port_min
+  - crimson_osd_core_listeners_port_max
   - ms_bind_port_min
   - ms_bind_port_max
+  flags:
+  - startup
+
+- name: crimson_osd_core_listeners_port_min
+  type: uint
+  level: advanced
+  default: 0
+  min: 0
+  max: 65535
+  desc: The first port of a range used only by the per-core client listeners
+  long_desc: With crimson_osd_core_listeners, the listener of each reactor
+             core binds a free port of
+             crimson_osd_core_listeners_port_min..crimson_osd_core_listeners_port_max
+             (both included). The range should hold a port per reactor core
+             of each Crimson OSD of the host, be apart from
+             ms_bind_port_min..ms_bind_port_max, and be open to the clients
+             in the firewall. The listeners then never take a port that a
+             daemon of the host must have. With both options 0 (the
+             default) the listeners share ms_bind_port_min..ms_bind_port_max.
+             Setting only one of the two, or a first port above the last,
+             leaves the OSD without per-core listeners.
+  see_also:
+  - crimson_osd_core_listeners
+  - crimson_osd_core_listeners_port_max
+  flags:
+  - startup
+
+- name: crimson_osd_core_listeners_port_max
+  type: uint
+  level: advanced
+  default: 0
+  min: 0
+  max: 65535
+  desc: The last port of a range used only by the per-core client listeners
+  long_desc: See crimson_osd_core_listeners_port_min.
+  see_also:
+  - crimson_osd_core_listeners
+  - crimson_osd_core_listeners_port_min
   flags:
   - startup
 
