@@ -1611,6 +1611,34 @@ def test_multi_zone_redirect():
         set_sync_from_all(z2, True)
         set_redirect_zone(z2, None)
 
+
+def check_default_rm(kind, realm_args):
+    cluster = realm.meta_master_zone().cluster
+
+    def get_default_id():
+        output, _ = cluster.admin([kind, 'list'], read_only=True)
+        return json.loads(output)['default_info']
+
+    original_id = get_default_id()
+    assert original_id, f'expected a default {kind}'
+    try:
+        cluster.admin([kind, 'default', 'rm'] + realm_args)
+        assert_equal(get_default_id(), '')
+    finally:
+        # Restore the original default even if the check fails.
+        cluster.admin([kind, 'default', f'--{kind}-id', original_id])
+
+    assert_equal(get_default_id(), original_id)
+
+
+def test_zone_default_rm():
+    check_default_rm('zone', [])
+
+
+def test_zonegroup_default_rm():
+    check_default_rm('zonegroup', realm.realm_arg())
+
+
 def test_zonegroup_remove():
     zonegroup = realm.master_zonegroup()
     zonegroup_conns = ZonegroupConns(zonegroup)
