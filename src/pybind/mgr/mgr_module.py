@@ -2304,9 +2304,22 @@ class MgrModule(ceph_module.BaseMgrModule, MgrModuleLoggingMixin):
     def set_store(self, key: str, val: Optional[str]) -> None:
         """
         Set a value in this module's persistent key value store.
-        If val is None, remove key from store
+        If val is None, remove key from store.
+        A write rejected by the mon is only logged; use
+        :func:`~mgr_module.MgrModule.check_set_store` to get an error.
         """
         self._ceph_set_store(key, val)
+
+    def check_set_store(self, key: str, val: Optional[str]) -> None:
+        """
+        Wrapper around :func:`~mgr_module.MgrModule.set_store`, but raises
+        MonCommandFailed if the mon rejects the write.
+        """
+        err = self._ceph_set_store(key, val)
+        if err:
+            retval, outs = err
+            op = 'set' if val is not None else 'del'
+            raise MonCommandFailed(f'config-key {op} {key} failed: {outs} retval: {retval}')
 
     @API.expose
     def get_store(self, key: str, default: Optional[str] = None) -> Optional[str]:

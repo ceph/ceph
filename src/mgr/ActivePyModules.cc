@@ -786,7 +786,8 @@ PyObject *ActivePyModules::get_store_prefix(const std::string &module_name,
   return f.get();
 }
 
-void ActivePyModules::set_store(const std::string &module_name,
+std::pair<int, std::string> ActivePyModules::set_store(
+    const std::string &module_name,
     const std::string &key, const std::optional<std::string>& val)
 {
   const std::string global_key = PyModule::mgr_store_prefix
@@ -824,11 +825,11 @@ void ActivePyModules::set_store(const std::string &module_name,
   if (set_cmd.r != 0) {
     // config-key set will fail if mgr's auth key has insufficient
     // permission to set config keys
-    // FIXME: should this somehow raise an exception back into Python land?
     dout(0) << "`config-key set " << global_key << " " << val << "` failed: "
       << cpp_strerror(set_cmd.r) << dendl;
     dout(0) << "mon returned " << set_cmd.r << ": " << set_cmd.outs << dendl;
   }
+  return {set_cmd.r, set_cmd.outs};
 }
 
 std::pair<int, std::string> ActivePyModules::set_config(
