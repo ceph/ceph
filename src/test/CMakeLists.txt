@@ -837,7 +837,7 @@ add_executable(unittest_fatal_signal
   fatal_signal.cc
   )
 add_ceph_unittest(unittest_fatal_signal)
-target_link_libraries(unittest_fatal_signal global)
+target_link_libraries(unittest_fatal_signal global ${CMAKE_DL_LIBS})
 endif()
 
 # unittest_simple_spin
