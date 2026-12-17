@@ -2,6 +2,10 @@
 NFS
 ===
 
+.. meta::
+   :description: Export Ceph Object Gateway (RGW) buckets over NFS with a hand-configured NFS-Ganesha server, mount them on NFSv4 or NFSv3 clients, and check the supported file operations and security model.
+   :ceph-page-type: procedure
+
 .. note:: Only the NFSv4 protocol is supported when using a cephadm or Rook based deployment.
 
 Ceph Object Gateway namespaces can be exported via NFSv4,

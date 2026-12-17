@@ -2,6 +2,10 @@
  RADOS Gateway Data Layout
 ===========================
 
+.. meta::
+   :description: How the Ceph Object Gateway (RGW) stores buckets and objects in RADOS: metadata, bucket indexes and data, the object lookup path, bucket and object listing, and the pools and namespaces it uses.
+   :ceph-page-type: concept
+
 Although the source code is the ultimate guide, this document helps
 users and
 new developers get up to speed with the implementation details.

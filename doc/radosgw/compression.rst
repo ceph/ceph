@@ -4,6 +4,10 @@
 Compression
 ===========
 
+.. meta::
+   :description: Enable Ceph Object Gateway (RGW) server-side compression with lz4, snappy, zlib or zstd on a placement target storage class, and read the compression statistics of a bucket.
+   :ceph-page-type: procedure
+
 The Ceph Object Gateway supports server-side compression of uploaded objects.
 
 .. note:: The Reef release added a :ref:`feature_compress_encrypted` zonegroup

@@ -2,6 +2,10 @@
 Metrics
 =======
 
+.. meta::
+   :description: The Ceph Object Gateway (RGW) performance counters for operations, lifecycle and bucket resharding, their per-user and per-bucket caches and options, PromQL examples, and how they reach Prometheus.
+   :ceph-page-type: reference
+
 The Ceph Object Gateway uses :ref:`Perf Counters` to track metrics. The counters can be labeled (:ref:`Labeled Perf Counters`). When counters are labeled, they are stored in the Ceph Object Gateway specific caches.
 
 These metrics can be sent to the time series database Prometheus to visualize a cluster-wide view of usage data (for example, number of S3 put operations on a specific bucket) over time.

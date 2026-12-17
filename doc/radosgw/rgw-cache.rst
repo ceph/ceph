@@ -4,6 +4,10 @@
 RGW Data Caching and CDN
 ========================
 
+.. meta::
+   :description: Cache S3 objects from the Ceph Object Gateway (RGW) with NGINX: build OpenResty, create a cache user for the Cache API, and configure and run NGINX from the example files.
+   :ceph-page-type: procedure
+
 .. versionadded:: Octopus
 
 .. contents::

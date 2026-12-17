@@ -4,6 +4,10 @@
 Pools
 =====
 
+.. meta::
+   :description: What pools a Ceph Object Gateway (RGW) creates and uses, how their default PG counts need tuning, and how zone pool names and RADOS namespaces are formed.
+   :ceph-page-type: concept
+
 The Ceph Object Gateway uses several pools for its various storage needs,
 which are listed in the Zone object (see ``radosgw-admin zone get``). A
 single zone named ``default`` is created automatically with pool names

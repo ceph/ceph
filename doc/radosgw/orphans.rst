@@ -2,6 +2,10 @@
 Orphan List and Associated Tooling
 ==================================
 
+.. meta::
+   :description: What Ceph Object Gateway (RGW) orphans are, RADOS objects left behind by deleted RGW objects, how the experimental rgw-orphan-list tool finds them, and why radosgw-admin orphans find is deprecated.
+   :ceph-page-type: concept
+
 .. contents::
 
 Orphans are RADOS objects that are left behind after their associated

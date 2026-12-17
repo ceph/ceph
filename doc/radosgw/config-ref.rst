@@ -4,6 +4,10 @@
  Ceph Object Gateway Config Reference
 ======================================
 
+.. meta::
+   :description: The Ceph Object Gateway (RGW) options, how each gateway finds its configuration section, and the settings for lifecycle, garbage collection, multisite, Keystone, encryption, QoS and D4N caching.
+   :ceph-page-type: reference
+
 The following options can be set in the central configuration database or in
 the Ceph configuration file, ``ceph.conf``. An option that is not set in either
 place takes its default value.

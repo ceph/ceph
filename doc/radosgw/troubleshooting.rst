@@ -2,6 +2,10 @@
  Troubleshooting
 =================
 
+.. meta::
+   :description: Diagnose a Ceph Object Gateway (RGW) that will not start, HTTP request errors, a crashed radosgw process, blocked requests, Java S3 API errors, and numerous objects in the default.rgw.meta pool.
+   :ceph-page-type: procedure
+
 
 The Gateway Won't Start
 =======================

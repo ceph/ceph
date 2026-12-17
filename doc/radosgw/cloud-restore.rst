@@ -4,6 +4,10 @@
 Cloud Restore
 =============
 
+.. meta::
+   :description: The Ceph Object Gateway (RGW) settings and S3 requests that restore cloud-transitioned objects, with read-through and S3 Glacier options, status checks and how restored copies behave.
+   :ceph-page-type: reference
+
 The :doc:`cloud-transition` feature makes it possible to transition objects to a remote
 cloud service. The ``cloud-restore`` feature described below enables restoration
 of those transitioned objects from the remote S3 endpoints into the local
