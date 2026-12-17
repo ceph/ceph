@@ -850,9 +850,8 @@ TEST_F(FatalSignalDeathTest, CrashedThreadDoesNotAllocate)
 #ifdef __linux__
 TEST_F(FatalSignalDeathTest, ReportEndsWhenLogLockIsHeld)
 {
-  // When the fatal signal handler has an option for its time limit, set it
-  // here to kHandlerTimeout.
-  set_child_args();
+  set_child_args("--fatal_signal_handler_timeout=" +
+                 std::to_string(kHandlerTimeout));
   EXPECT_EXIT({
       prepare_child();
       block_log_thread(dir);
@@ -872,9 +871,8 @@ TEST_F(FatalSignalDeathTest, ReportEndsWhenLogLockIsHeld)
 // Nobody reads stderr, and stderr is full. The process must end.
 TEST_F(FatalSignalDeathTest, ReportEndsWhenStderrIsBlocked)
 {
-  // When the fatal signal handler has an option for its time limit, set it
-  // here to kHandlerTimeout.
-  set_child_args();
+  set_child_args("--fatal_signal_handler_timeout=" +
+                 std::to_string(kHandlerTimeout));
   // stderr of the child is not available, thus do not examine it.
   EXPECT_EXIT({
       prepare_child();

@@ -19,6 +19,7 @@
 #include <signal.h>
 #include <sys/types.h>
 #include "acconfig.h"
+#include "include/common_fwd.h"
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -47,8 +48,29 @@ void install_sighandler(int signum, signal_handler_t handler, int flags);
 // handles SIGHUP
 void sighup_handler(int signum);
 
-// Install the standard Ceph signal handlers
+// Install the standard Ceph signal handlers: the fatal signal handler for
+// SIGSEGV, SIGABRT, SIGBUS, SIGILL, SIGFPE, SIGXCPU, SIGXFSZ and SIGSYS.
+// Read fatal_signal_handler_timeout from g_ceph_context.
+//
+// The handler on the crashed thread does only async-signal-safe work. It
+// sends the request for the crash report to the thread crash_handler (see
+// start_crash_handler()), and ends the process when the report is complete
+// or after the timeout. With no crash_handler thread in the process, the
+// handler writes the first line of the report and the raw stack frames to
+// stderr, and ends the process.
 void install_standard_sighandlers(void);
+
+// Start the thread crash_handler, which writes the crash report of a fatal
+// signal: the backtrace, the crash directory entry and the recent log
+// events. cct owns the thread. It stops the thread before a fork of
+// global_init_prefork(), starts it again in the child, and stops it in its
+// destructor. The thread follows changes of fatal_signal_handler_timeout
+// in the configuration of cct. Call this function after
+// install_standard_sighandlers(). Only one CephContext at a time owns the
+// thread. A call for a different CephContext while the owner exists does
+// nothing. After the destruction of the owner, the next call starts a
+// thread.
+void start_crash_handler(CephContext *cct);
 
 
 /// initialize async signal handler framework

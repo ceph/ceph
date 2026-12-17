@@ -20,6 +20,7 @@ void sighup_handler(int signum) {}
 
 // Install the standard Ceph signal handlers
 void install_standard_sighandlers(void){}
+void start_crash_handler(CephContext *cct){}
 
 /// initialize async signal handler framework
 void init_async_signal_handler(){}

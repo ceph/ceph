@@ -239,6 +239,7 @@ global_init(const std::map<std::string,std::string> *defaults,
 
   if (g_conf()->fatal_signal_handlers) {
     install_standard_sighandlers();
+    start_crash_handler(g_ceph_context);
   }
 
 #ifdef HAVE_BREAKPAD
