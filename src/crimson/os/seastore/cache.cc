@@ -2417,6 +2417,13 @@ void Cache::complete_commit(
       committer.sync_version();
       i->committer.reset();
       prior.committer.reset();
+    } else if (LogicalCachedExtent::can_be_laddr_indexed(i->get_type())) {
+      // An existing extent is new to the cache at a new laddr (for example,
+      // move_region() relocates an omap root or a log node), so it must be
+      // indexed like a fresh extent. Otherwise a later mutation or retire
+      // of it finds it unlinked.
+      laddr_index_insert(
+        i->cast<LogicalCachedExtent>()->get_laddr(), i);
     }
   }
   for (auto &i: t.pre_alloc_list) {

@@ -861,8 +861,8 @@ public:
   // On mutation commit: point the index entry from prev to next.
   // An is_laddr_indexed() extent only reaches commit_replace_extent after
   // being read via read_extent, which links the stable extent into the index
-  // on an LBA-walk miss, or after it committed as a fresh extent. So prev is
-  // always linked here. next is a copy of prev, so it is indexed too.
+  // on an LBA-walk miss, or after it committed as a fresh or existing extent.
+  // So prev is always linked here. next is a copy of prev, so it is indexed too.
   void laddr_index_replace(CachedExtentRef next, CachedExtentRef prev) {
     // Shadow copies are never indexed (see laddr_index_insert).
     if (!LogicalCachedExtent::can_be_laddr_indexed(prev->get_type()) ||
