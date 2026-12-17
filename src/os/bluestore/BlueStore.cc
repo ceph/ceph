@@ -1918,7 +1918,8 @@ BlueStore::BlueStore(CephContext *cct,
     kv_finalize_thread(this),
     min_alloc_size(_min_alloc_size),
     min_alloc_size_order(std::countr_zero(_min_alloc_size)),
-    mempool_thread(this)
+    mempool_thread(this),
+    claim_range_stress_thread(this)
 {
   _init_logger();
   cct->_conf.add_observer(this);
@@ -5757,6 +5758,7 @@ int BlueStore::mount_readonly()
     }
   });
 
+  // replay pending deferred, but do not prepare keys for removal
   r = _deferred_replay(nullptr);
   if (r < 0) {
     return r;
@@ -5811,8 +5813,6 @@ int BlueStore::_mount_readonly()
   if (r < 0) {
     goto out_db;
   }
-  // replay pending deferred, but do not prepare keys for removal
-  _deferred_replay(nullptr);
   return 0;
 
 out_db:
@@ -5958,6 +5958,8 @@ int BlueStore::_mount()
     bluefs->spillover_cleaner_start();
   }
 
+  claim_range_stress_thread.init();
+
   mounted = true;
   return 0;
 }
@@ -5966,6 +5968,7 @@ int BlueStore::umount()
 {
   dout(5) << __func__ << dendl;
   ceph_assert(_kv_only || mounted);
+  claim_range_stress_thread.shutdown();
   _osr_drain_all();
 
   if (bluefs) {
@@ -12380,6 +12383,9 @@ int BlueStore::_deferred_replay(std::vector<std::string>* keys_to_remove)
       ioctx.release_running_aios();
     }
   }
+  // the callers remove the keys of these writes next, and the DB may be
+  // on another device: make the data stable first
+  bdev->flush();
   dtr_deferred_replay_end();
   dout(10) << __func__ << " completed " << count << " events" << dendl;
   return r;

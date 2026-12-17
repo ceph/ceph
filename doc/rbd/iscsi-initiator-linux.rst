@@ -2,6 +2,10 @@
 iSCSI Initiator for Linux
 -------------------------
 
+.. meta::
+   :description: Install the iSCSI initiator and multipath tools on a Linux host, configure multipath and CHAP for the Ceph iSCSI gateway, and discover and log in to the target.
+   :ceph-page-type: procedure
+
 .. include:: iscsi-deprecation.inc.rst
 
 **Prerequisite:**

@@ -7148,6 +7148,13 @@ const Server::XattrHandler Server::xattr_handlers[] = {
     setxattr: &Server::mirror_info_setxattr_handler,
     removexattr: &Server::mirror_info_removexattr_handler
   },
+  {
+    xattr_name: "ceph.dir.bal.mask",
+    description: "balancer mask xattr handler",
+    validate: &Server::bal_rank_mask_xattr_validate,
+    setxattr: &Server::bal_rank_mask_setxattr_handler,
+    removexattr: &Server::default_removexattr_handler
+  },
 };
 
 const Server::XattrHandler* Server::get_xattr_or_default_handler(std::string_view xattr_name) {
@@ -7316,6 +7323,46 @@ void Server::mirror_info_removexattr_handler(CInode *cur, InodeStoreBase::xattr_
   xattr_rm(xattrs, Server::MirrorXattrInfo::FS_ID);
 }
 
+int Server::bal_rank_mask_xattr_validate(CInode *cur, const InodeStoreBase::xattr_map_const_ptr xattrs,
+                                       XattrOp *xattr_op) {
+  int r = xattr_validate(cur, xattrs, xattr_op->xattr_name, xattr_op->op, xattr_op->flags);
+  if (r < 0) {
+    return r;
+  }
+
+  if (xattr_op->op == CEPH_MDS_OP_RMXATTR) {
+    return 0;
+  }
+
+  if (!cur->is_dir()) {
+    dout(10) << __func__ << " not a directory " << *cur << dendl;
+    return -EINVAL;
+  }
+
+  std::string value = xattr_op->xattr_value.to_str();
+  if (value == "-1") {
+    return 0;
+  }
+
+  CachedStackStringStream css;
+  max_mds_bitset_t rank_mask_bitset;
+  r = mds->balancer->rank_mask_list_str_to_bitset(cur, value, rank_mask_bitset, *css);
+  if (r != 0) {
+    dout(10) << __func__ << " invalid value " << css->str() << dendl;
+    return -EINVAL;
+  }
+
+  return 0;
+}
+
+void Server::bal_rank_mask_setxattr_handler(CInode *cur, InodeStoreBase::xattr_map_ptr xattrs,
+                                      const XattrOp &xattr_op) {
+  if (xattr_op.xattr_value.to_str() != "-1")
+    xattr_set(xattrs, xattr_op.xattr_name, xattr_op.xattr_value);
+  else
+    xattr_rm(xattrs, xattr_op.xattr_name);
+}
+
 void Server::handle_client_setxattr(const MDRequestRef& mdr)
 {
   const cref_t<MClientRequest> &req = mdr->client_request;
@@ -7368,7 +7415,11 @@ void Server::handle_client_setxattr(const MDRequestRef& mdr)
   if (!mds->locker->acquire_locks(mdr, lov))
     return;
 
-  if (!check_access(mdr, cur, MAY_WRITE))
+  int access = MAY_WRITE;
+  if (is_policy_ceph_xattr(name)) {
+    access |= MAY_SET_VXATTR;
+  }
+  if (!check_access(mdr, cur, access))
     return;
 
   size_t len = req->get_data().length();
@@ -7463,6 +7514,10 @@ void Server::handle_client_removexattr(const MDRequestRef& mdr)
   if (!mds->locker->acquire_locks(mdr, lov))
     return;
 
+  if (is_policy_ceph_xattr(name) &&
+      !check_access(mdr, cur, MAY_WRITE | MAY_SET_VXATTR)) {
+    return;
+  }
 
   auto handler = Server::get_xattr_or_default_handler(name);
   bufferlist bl;
@@ -7502,8 +7557,13 @@ void Server::handle_client_getvxattr(const MDRequestRef& mdr)
   const auto& req = mdr->client_request;
   auto xattr_name = std::string(req->get_string2());
 
+  /* ceph.dir.bal.mask is a stored xattr and not a virtual one, but a kernel
+   * client sends this request for every ceph.* name it does not serve itself
+   * and has no other way to read one. */
+  const bool is_bal_mask = (xattr_name == "ceph.dir.bal.mask"sv);
+
   // is a ceph virtual xattr?
-  if (!is_ceph_vxattr(xattr_name)) {
+  if (!is_ceph_vxattr(xattr_name) && !is_bal_mask) {
     respond_to_request(mdr, -ENODATA);
     return;
   }
@@ -7511,6 +7571,19 @@ void Server::handle_client_getvxattr(const MDRequestRef& mdr)
   CInode *cur = rdlock_path_pin_ref(mdr, true, false);
   if (!cur) {
     return;
+  }
+
+  if (is_bal_mask) {
+    if (!cur->is_dir()) {
+      respond_to_request(mdr, -ENODATA);
+      return;
+    }
+
+    MutationImpl::LockOpVec lov;
+    lov.add_rdlock(&cur->xattrlock);
+    if (!mds->locker->acquire_locks(mdr, lov)) {
+      return;
+    }
   }
 
   if (is_ceph_dir_vxattr(xattr_name)) {
@@ -7686,6 +7759,19 @@ void Server::handle_client_getvxattr(const MDRequestRef& mdr)
         r = 0;
       } else {
         *css << srnode->is_snapdir_visible();
+      }
+    }
+  } else if (is_bal_mask) {
+    /* With the xattrlock rdlocked, the projected xattrs differ from the
+     * committed ones only by a change of this very client that is not
+     * journaled yet, and the client was already told about that one. */
+    const auto& pxattrs = cur->get_projected_xattrs();
+    r = -ENODATA;
+    if (pxattrs) {
+      auto it = pxattrs->find(mempool::mds_co::string(xattr_name));
+      if (it != pxattrs->end()) {
+        *css << std::string_view(it->second.c_str(), it->second.length());
+        r = 0;
       }
     }
   } else {

@@ -214,6 +214,7 @@ ObjectContextLoader::load_obc(
     ceph_assert(md->ssc);
     obc->set_head_state(std::move(md->os),
 		      std::move(md->ssc));
+    on_head_loaded(obc);
   } else {
     // we load and set the ssc only for head obc.
     // For clones, the head's ssc will be referenced later.

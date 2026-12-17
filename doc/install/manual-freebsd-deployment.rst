@@ -4,6 +4,10 @@
  Manual Deployment on FreeBSD
 ==============================
 
+.. meta::
+   :description: Deploy a Ceph cluster by hand on FreeBSD, where cephadm is not available: Monitors, a Manager, OSDs on ZFS with ceph-volume zfs, and the rc.d services.
+   :ceph-page-type: procedure
+
 .. note:: cephadm is not available on FreeBSD, so manual deployment is
    necessary on that platform. Note that FreeBSD is not supported by the core
    Ceph effort. On Linux, the recommended method is

@@ -438,8 +438,14 @@ eagain_ifuture<Ref<Node>> Node::load_root(context_t c, RootNodeTracker& root_tra
     eagain_iertr::pass_further{},
     crimson::ct_error::input_output_error::assert_failure(
         "{} EIO during get_super()", FNAME)
-  ).si_then([c, &root_tracker, FNAME](auto&& _super) {
-    assert(_super);
+  ).si_then([c, &root_tracker, FNAME](auto&& _super)
+              -> eagain_ifuture<Ref<Node>> {
+    // A continuation, not a coroutine: si_then() checks for interruption
+    // first, so a null super from an injected eagain does not reach here.
+    if (!_super) {
+      TRACET("the tree does not exist", c.t);
+      return eagain_iertr::make_ready_future<Ref<Node>>();
+    }
     auto root_addr = _super->get_root_laddr();
     assert(root_addr != L_ADDR_NULL);
     TRACET("loading root_addr={} ...", c.t, root_addr);

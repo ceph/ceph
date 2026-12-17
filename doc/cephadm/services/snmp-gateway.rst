@@ -2,6 +2,10 @@
 SNMP Gateway Service
 ====================
 
+.. meta::
+   :description: Deploy the cephadm SNMP gateway, which forwards Prometheus Alertmanager alerts as SNMP V2c or V3 notifications to an SNMP management platform.
+   :ceph-page-type: procedure
+
 `SNMP`_ is a widely used protocol for monitoring distributed systems and devices.
 Ceph's SNMP integration focuses on forwarding alerts from its Prometheus Alertmanager
 cluster to a gateway daemon. The gateway daemon transforms the alert into an SNMP notification and sends

@@ -3,6 +3,10 @@
 ceph-mgr Administrator's Guide
 ==============================
 
+.. meta::
+   :description: The ceph-mgr daemon states, failover, map cache, performance counters and options, with manual setup and the commands that enable and disable Manager modules.
+   :ceph-page-type: reference
+
 Manual Setup
 ------------
 

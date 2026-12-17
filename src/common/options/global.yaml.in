@@ -2641,6 +2641,67 @@ options:
   level: dev
   default: false
   with_legacy: true
+- name: objecter_use_osd_core_hints
+  type: bool
+  level: advanced
+  default: false
+  desc: Send ops directly to the reactor core owning the PG on Crimson OSDs
+  long_desc: Crimson OSDs listening for clients on a port per reactor core
+    report, in op replies, the core owning the PG and the port of its
+    per-core listener. When set, the client opens a connection to that port
+    (on the OSD's address it already uses), and sends the PG's subsequent
+    ops on it, saving the OSD a cross-core hop per op.
+    May be changed at runtime. Turned off, each PG's ops return to the main
+    connection once those in flight are answered (see
+    objecter_osd_core_switch_grace), and the connections to the OSD cores
+    are closed once no longer used.
+  see_also:
+  - objecter_osd_core_switch_grace
+  - objecter_osd_core_max_connections
+- name: objecter_osd_core_switch_grace
+  type: float
+  level: advanced
+  default: 1
+  desc: Seconds a PG may take to switch to the connection of its OSD core,
+    before its new ops are held for it to do so
+  long_desc: With objecter_use_osd_core_hints, a PG's ops move to the
+    connection of the OSD core hinted for it only while none of them is in
+    flight, so that they reach the OSD in order. A PG that is kept busy
+    would never switch. After this many seconds, the PG's new ops are held,
+    not sent, until its ops in flight are answered; the PG then switches,
+    and the held ops are sent. 0 - never hold.
+  see_also:
+  - objecter_use_osd_core_hints
+  - objecter_osd_core_switch_max_hold
+- name: objecter_osd_core_switch_max_hold
+  type: float
+  level: advanced
+  default: 2
+  desc: The longest time (in seconds) a PG's new ops are held for it to
+    switch to the connection of its OSD core
+  long_desc: If a PG's ops in flight are not all answered by then (see
+    objecter_osd_core_switch_grace), its held ops are sent on its current
+    connection, and the PG may be held again after another
+    objecter_osd_core_switch_grace. Also the longest time an op canceled
+    after being sent keeps its PG from switching, while its answer is due.
+  min: 0.01
+  see_also:
+  - objecter_osd_core_switch_grace
+- name: objecter_osd_core_max_connections
+  type: uint
+  level: advanced
+  default: 128
+  desc: The most connections to the cores of a single OSD
+  long_desc: With objecter_use_osd_core_hints, the client opens a connection
+    to each OSD core hinted to it. Beyond this many connections to one OSD
+    (including those still connecting), a hint naming a new core is ignored,
+    and its PG's ops stay on their current connection. Guards against an OSD
+    hinting more cores than it has. Lowering it closes no connection; it
+    only stops new ones from being opened.
+  min: 1
+  max: 4096
+  see_also:
+  - objecter_use_osd_core_hints
 # ignore the first reply for each write, and resend the osd op instead
 - name: objecter_retry_writes_after_first_reply
   type: bool
@@ -5891,6 +5952,105 @@ options:
     hence causing full recovery. Intended primarily for testing.
   default: 0
   with_legacy: true
+- name: bluestore_debug_claim_range_stress
+  type: bool
+  level: dev
+  desc: For testing only. Run a background thread that claims random ranges of
+    the main device with Allocator::claim_range() while BlueStore is mounted.
+  long_desc: By default the thread only changes the allocator's in-memory state,
+    which keeps claims fast. Set bluestore_debug_claim_range_stress_write_sentinel
+    to also write to the claimed space. Everything claimed is released at
+    umount. The thread logs a summary at debug level 1 every 60 seconds and
+    at umount. Read at mount.
+  default: false
+  with_legacy: false
+  see_also:
+  - bluestore_debug_claim_range_stress_max_claims
+  - bluestore_debug_claim_range_stress_claim_length
+  - bluestore_debug_claim_range_stress_max_free_percent
+  - bluestore_debug_claim_range_stress_min_free
+  - bluestore_debug_claim_range_stress_interval
+  - bluestore_debug_claim_range_stress_write_sentinel
+  - bluestore_debug_claim_range_stress_sentinel_samples
+- name: bluestore_debug_claim_range_stress_max_claims
+  type: uint
+  level: dev
+  desc: Number of claims the claim_range stress thread holds at once. When the
+    pool is full, the oldest claim is released before a new one is made.
+  default: 16
+  min: 1
+  with_legacy: false
+  see_also:
+  - bluestore_debug_claim_range_stress
+- name: bluestore_debug_claim_range_stress_claim_length
+  type: size
+  level: dev
+  desc: Length of each range passed to claim_range() by the stress thread. Must
+    be a multiple of the device block size.
+  default: 64_M
+  min: 4096
+  with_legacy: false
+  see_also:
+  - bluestore_debug_claim_range_stress
+- name: bluestore_debug_claim_range_stress_max_free_percent
+  type: uint
+  level: dev
+  desc: Upper bound on bytes held by the claim_range stress thread, as a
+    percentage of free space, counting the bytes it holds as free.
+  default: 70
+  min: 0
+  max: 100
+  with_legacy: false
+  see_also:
+  - bluestore_debug_claim_range_stress
+- name: bluestore_debug_claim_range_stress_min_free
+  type: size
+  level: dev
+  desc: The claim_range stress thread makes no new claim that would leave less
+    than this much free space, so BlueFS never runs out because of it.
+  default: 2_G
+  with_legacy: false
+  see_also:
+  - bluestore_debug_claim_range_stress
+- name: bluestore_debug_claim_range_stress_interval
+  type: float
+  level: dev
+  desc: Seconds the claim_range stress thread sleeps between claims. Each claim
+    is held for roughly max_claims times this interval.
+  default: 0.1
+  min: 0
+  with_legacy: false
+  see_also:
+  - bluestore_debug_claim_range_stress
+- name: bluestore_debug_claim_range_stress_write_sentinel
+  type: bool
+  level: dev
+  desc: Make the claim_range stress thread write a sentinel into every extent
+    it claims, bypassing checksums.
+  long_desc: A claim_range() that returns space which was already allocated then
+    corrupts live data, and reads and deep fsck catch it. Without the sentinel,
+    such a bug is caught only after the wrongly released space is allocated
+    and written again, or by a backend's own consistency checks. The writes
+    are synchronous, so claims are much slower.
+  default: false
+  with_legacy: false
+  see_also:
+  - bluestore_debug_claim_range_stress
+  - bluestore_debug_claim_range_stress_sentinel_samples
+- name: bluestore_debug_claim_range_stress_sentinel_samples
+  type: uint
+  level: dev
+  desc: Number of random blocks between the first and the last block of each
+    claimed extent that the claim_range stress thread writes a sentinel to.
+  long_desc: The first and last block of every extent always get a sentinel.
+    These extra samples catch an already-allocated block returned in the middle
+    of an extent. Used only when
+    bluestore_debug_claim_range_stress_write_sentinel is set.
+  default: 4
+  with_legacy: false
+  see_also:
+  - bluestore_debug_claim_range_stress
+  - bluestore_debug_claim_range_stress_write_sentinel
 - name: bluestore_fsck_on_umount_deep
   type: bool
   level: dev

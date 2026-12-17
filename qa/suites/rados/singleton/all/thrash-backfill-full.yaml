@@ -1,3 +1,8 @@
+# the thrasher's test_backfill_full needs the 'injectfull' admin socket command
+# (see qa/config/crimson_osd_type.yaml)
+teuthology:
+  requires:
+    - injectfull
 roles:
 - - mon.a
   - mgr.x

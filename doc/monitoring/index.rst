@@ -4,6 +4,10 @@
 Monitoring Overview
 ===================
 
+.. meta::
+   :description: The Prometheus metrics that ceph-exporter and the Manager prometheus module expose for OSDs, pools, RGW, CephFS and RBD images, with their labels and example PromQL queries.
+   :ceph-page-type: reference
+
 This document explains the Ceph monitoring
 stack and a number of important Ceph metrics.
 

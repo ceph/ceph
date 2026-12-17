@@ -15,11 +15,15 @@
 #include "common/Clock.h"
 
 #include <chrono>
+#include <cstdlib>
+#include <map>
 #include <memory>
 #include <sstream>
 #include <string>
 #include <thread>
 #include <utility>
+
+#include <unistd.h>
 
 TEST(AuthRegistry, con_modes)
 {
@@ -254,6 +258,64 @@ TEST(AuthRegistry, con_modes)
 
   // back to normalish, for the benefit of the next test(s)
   cct->_set_module_type(CEPH_ENTITY_TYPE_CLIENT);  
+}
+
+// With a key, the methods for a peer include cephx exactly when, without one,
+// no_keyring_disabled_cephx() says it was dropped for that peer.
+TEST(AuthRegistry, no_keyring_disabled_cephx_per_peer)
+{
+  auto cct = g_ceph_context;
+  const int old_type = cct->get_module_type();
+  std::map<std::string, std::string> old_conf;
+  for (auto o : {"auth_cluster_required", "auth_service_required",
+                 "auth_client_required", "keyring"}) {
+    old_conf[o] = cct->_conf.get_val<std::string>(o);
+  }
+  // keyring is the key source that can change at runtime
+  char keyring[] = "/tmp/test-auth-keyring-XXXXXX";
+  int fd = ::mkstemp(keyring);
+  ASSERT_LE(0, fd);
+  const std::string contents =
+    "[client.admin]\n\tkey = AQAAAAAAAAAAABAAAQIDBAUGBwgJCgsMDQ4PEA==\n";
+  ASSERT_EQ((ssize_t)contents.size(),
+            ::write(fd, contents.data(), contents.size()));
+  ::close(fd);
+  AuthRegistry reg(cct);
+  auto load_key = [&](bool have_key) {
+    cct->_conf.set_val("keyring", have_key ? keyring : "/nonexistent");
+    cct->_conf.apply_changes(nullptr);
+    reg.refresh_config();
+  };
+
+  for (int cephx_lists = 0; cephx_lists < 8; ++cephx_lists) {
+    cct->_conf.set_val("auth_cluster_required",
+                       cephx_lists & 1 ? "cephx" : "none");
+    cct->_conf.set_val("auth_service_required",
+                       cephx_lists & 2 ? "cephx" : "none");
+    cct->_conf.set_val("auth_client_required",
+                       cephx_lists & 4 ? "cephx" : "none");
+    for (int type : {CEPH_ENTITY_TYPE_CLIENT, CEPH_ENTITY_TYPE_MON,
+                     CEPH_ENTITY_TYPE_MGR, CEPH_ENTITY_TYPE_OSD}) {
+      cct->_set_module_type(type);
+      for (int peer : {CEPH_ENTITY_TYPE_MON, CEPH_ENTITY_TYPE_MGR,
+                       CEPH_ENTITY_TYPE_OSD, CEPH_ENTITY_TYPE_MDS,
+                       CEPH_ENTITY_TYPE_CLIENT}) {
+        load_key(true);
+        bool cephx = reg.is_supported_method(peer, CEPH_AUTH_CEPHX);
+        ASSERT_FALSE(reg.no_keyring_disabled_cephx(peer));
+        load_key(false);
+        ASSERT_EQ(cephx, reg.no_keyring_disabled_cephx(peer))
+          << "lists " << cephx_lists << " type " << type << " peer " << peer;
+      }
+    }
+  }
+
+  cct->_set_module_type(old_type);
+  for (auto& [o, v] : old_conf) {
+    cct->_conf.set_val(o, v);
+  }
+  cct->_conf.apply_changes(nullptr);
+  ::unlink(keyring);
 }
 
 namespace {

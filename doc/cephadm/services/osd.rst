@@ -1,15 +1,33 @@
-***********
-OSD Service
-***********
-.. _libstoragemgmt: https://github.com/libstorage/libstoragemgmt
+.. _cephadm-osd-service:
+
+========================================
+ Deploying and Managing the OSD Service
+========================================
+
+.. meta::
+   :description: List devices, create, remove, replace and reactivate OSDs, erase devices, tune OSD memory, and write OSD service specifications with cephadm.
+   :ceph-page-type: procedure
+
+:term:`cephadm` deploys and manages :term:`OSDs <OSD>` as OSD services. Each
+OSD service is described by an OSD service specification. Use this page to
+list the devices that cephadm can use; to create, remove, replace and
+reactivate OSDs; to erase devices; to tune OSD memory; and to write OSD
+service specifications, with examples.
+
+Prerequisites
+=============
+
+- A cluster deployed with cephadm. See :ref:`cephadm_deploying_new_cluster`.
+- The ``ceph`` command and the admin keyring on the host where you run the
+  commands, or a ``cephadm shell``. See :ref:`cephadm-enable-cli`.
+- For new OSDs, an available storage device. See `Listing Storage Devices`_.
 
 List Devices
 ============
 
-``ceph-volume`` scans each host in the cluster periodically in order
-to determine the devices that are present and responsive. It is also
-determined whether each is eligible to be used for new OSDs in a block,
-DB, or WAL role.
+``ceph-volume`` periodically scans each host in the cluster to find the
+devices that are present and responsive, and to determine whether each one
+can be used for new OSDs in a block, DB, or WAL role.
 
 To print a list of devices discovered by ``cephadm``, run this command:
 
@@ -26,47 +44,15 @@ Example:
   nigeltufnel     /dev/sdd  hdd   SEAGATE_ST20000NM002D_ZVTBJNGC17010C3442787  18.1T  No         22m ago    Has a FileSystem, Insufficient space (<10 extents) on vgs, LVM detected
 
 The ``REJECT REASONS`` column shows why a device is not available for a
-new OSD.
+new OSD. The columns that ``ceph orch device ls`` reports might vary from
+release to release.
 
 The ``--wide`` option adds the ``TRANSPORT``, ``RPM``, ``HEALTH``, ``IDENT``,
 and ``FAULT`` columns. `libstoragemgmt`_ provides the values in these columns.
-By default, this integration is disabled because `libstoragemgmt`_ may not be
-100% compatible with your hardware.
-
-.. warning::
-    Although the ``libstoragemgmt`` library issues standard SCSI (SES) inquiry calls,
-    there is no guarantee that your hardware and firmware properly implement these standards.
-    This can lead to erratic behavior and even bus resets on some older
-    hardware. It is therefore recommended that, before enabling this feature,
-    you first test your hardware's compatibility with ``libstoragemgmt`` to avoid
-    unplanned interruptions to services.
-
-    There are a number of ways to test compatibility, but the simplest is
-    to use the cephadm shell to call ``libstoragemgmt`` directly: ``cephadm shell
-    lsmcli ldl``. If your hardware is supported you should see something like
-    this:
-
-    .. code-block:: console
-
-      Path     | SCSI VPD 0x83    | Link Type | Serial Number      | Health Status
-      ----------------------------------------------------------------------------
-      /dev/sda | 50000396082ba631 | SAS       | 15P0A0R0FRD6       | Good
-      /dev/sdb | 50000396082bbbf9 | SAS       | 15P0A0YFFRD6       | Good
-
-To direct Ceph to fill the ``TRANSPORT``, ``RPM``, ``HEALTH``, ``IDENT``, and
-``FAULT`` columns, enable ``cephadm``'s "enhanced device scan" option as
-follows:
-
-.. prompt:: bash #
-
-  ceph config set mgr mgr/cephadm/device_enhanced_scan true
-
-Note that the columns reported by ``ceph orch device ls`` may vary from release to
-release.
-
-Without the enhanced device scan, the ``TRANSPORT``, ``RPM``, and ``HEALTH``
-columns of the ``--wide`` output are empty, and ``IDENT`` and ``FAULT`` show
-``N/A``:
+By default, this integration is disabled because `libstoragemgmt`_ might not
+be 100% compatible with your hardware. Without the enhanced device scan, the
+``TRANSPORT``, ``RPM``, and ``HEALTH`` columns of the ``--wide`` output are
+empty, and ``IDENT`` and ``FAULT`` show ``N/A``:
 
 .. code-block:: console
 
@@ -74,22 +60,63 @@ columns of the ``--wide`` output are empty, and ``IDENT`` and ``FAULT`` show
   davidsthubbins  /dev/sdc  hdd                   SEAGATE_ST20000NM002D_ZVTBJNGC17010W339UW25  18.1T          N/A    N/A    No         22m ago    Has a FileSystem, Insufficient space (<10 extents) on vgs, LVM detected
   nigeltufnel     /dev/sdd  hdd                   SEAGATE_ST20000NM002D_ZVTBJNGC17010C3442787  18.1T          N/A    N/A    No         22m ago    Has a FileSystem, Insufficient space (<10 extents) on vgs, LVM detected
 
-After enabling ``libstoragemgmt`` support, the ``--wide`` output looks
-something like this:
+Showing Drive Health and Enclosure LEDs
+---------------------------------------
 
-.. prompt:: bash #
+.. warning::
+    Although the ``libstoragemgmt`` library issues standard SCSI (SES)
+    inquiry calls, there is no guarantee that your hardware and firmware
+    properly implement these standards. This can lead to erratic behavior and
+    even bus resets on some older hardware. Before you enable this feature,
+    test your hardware's compatibility with ``libstoragemgmt`` to avoid
+    unplanned interruptions to services.
 
-  ceph orch device ls --wide
+#. Test compatibility by calling ``libstoragemgmt`` directly from the cephadm
+   shell on each host whose drives you want to test. ``lsmcli ldl`` lists only
+   the drives of the host on which it runs. There are a number of ways to test
+   compatibility, and this is the simplest:
 
-.. code-block:: console
+   .. prompt:: bash #
 
-  HOST            PATH      TYPE  TRANSPORT  RPM   DEVICE ID                                     SIZE  HEALTH  IDENT  FAULT  AVAILABLE  REFRESHED  REJECT REASONS
-  davidsthubbins  /dev/sdc  hdd   SAS        7200  SEAGATE_ST20000NM002D_ZVTBJNGC17010W339UW25  18.1T  Good    Off    Off    No         22m ago    Has a FileSystem, Insufficient space (<10 extents) on vgs, LVM detected
-  nigeltufnel     /dev/sdd  hdd   SAS        7200  SEAGATE_ST20000NM002D_ZVTBJNGC17010C3442787  18.1T  Good    Off    Off    No         22m ago    Has a FileSystem, Insufficient space (<10 extents) on vgs, LVM detected
+      cephadm shell lsmcli ldl
 
-In this example, ``libstoragemgmt`` has confirmed the health of the drives and the ability to
-interact with the identification and fault LEDs on the drive enclosures. For further
-information about interacting with these LEDs, refer to :ref:`devices`.
+   If your hardware is supported, you see something like this:
+
+   .. code-block:: console
+
+     Path     | SCSI VPD 0x83    | Link Type | Serial Number      | Health Status
+     ----------------------------------------------------------------------------
+     /dev/sda | 50000396082ba631 | SAS       | 15P0A0R0FRD6       | Good
+     /dev/sdb | 50000396082bbbf9 | SAS       | 15P0A0YFFRD6       | Good
+
+#. To direct Ceph to fill the ``TRANSPORT``, ``RPM``, ``HEALTH``, ``IDENT``,
+   and ``FAULT`` columns, enable ``cephadm``'s "enhanced device scan" option:
+
+   .. prompt:: bash #
+
+      ceph config set mgr mgr/cephadm/device_enhanced_scan true
+
+#. List the devices with the ``--wide`` option. The columns fill only after
+   ``cephadm`` next scans the devices of each host. To start that scan now,
+   run ``ceph orch device ls --refresh`` first:
+
+   .. prompt:: bash #
+
+      ceph orch device ls --wide
+
+   With ``libstoragemgmt`` support enabled, the output looks something like
+   this:
+
+   .. code-block:: console
+
+     HOST            PATH      TYPE  TRANSPORT  RPM   DEVICE ID                                     SIZE  HEALTH  IDENT  FAULT  AVAILABLE  REFRESHED  REJECT REASONS
+     davidsthubbins  /dev/sdc  hdd   SAS        7200  SEAGATE_ST20000NM002D_ZVTBJNGC17010W339UW25  18.1T  Good    Off    Off    No         22m ago    Has a FileSystem, Insufficient space (<10 extents) on vgs, LVM detected
+     nigeltufnel     /dev/sdd  hdd   SAS        7200  SEAGATE_ST20000NM002D_ZVTBJNGC17010C3442787  18.1T  Good    Off    Off    No         22m ago    Has a FileSystem, Insufficient space (<10 extents) on vgs, LVM detected
+
+   In this example, ``libstoragemgmt`` has confirmed the health of the drives
+   and the ability to interact with the identification and fault LEDs on the
+   drive enclosures. For further information about interacting with these
+   LEDs, see :ref:`devices`.
 
 .. note::
     ``libstoragemgmt`` reports on SCSI, SAS, and SATA based local drives. Since
@@ -101,9 +128,9 @@ information about interacting with these LEDs, refer to :ref:`devices`.
 Retrieve Exact Size of Block Devices
 ====================================
 
-Run a command of the following form to discover the exact size of a block
-device. The value returned here is used by the orchestrator when filtering based
-on size:
+Run a command of the following form on the host that has the device to
+discover the exact size of a block device. The value returned here is used
+by the orchestrator when filtering based on size:
 
 .. prompt:: bash #
 
@@ -117,8 +144,8 @@ reports.
 
 Example
 -------
-The following provides a specific example of this command based upon the
-general form of the command above:
+
+For ``/dev/sdc``:
 
 .. prompt:: bash #
 
@@ -144,14 +171,9 @@ Deploy OSDs
 Listing Storage Devices
 -----------------------
 
-In order to deploy an OSD, there must be an available storage device or devices on
-which the OSD will be deployed.
-
-Run this command to display an inventory of storage devices on all cluster hosts:
-
-.. prompt:: bash #
-
-  ceph orch device ls
+To deploy an OSD, you need one or more available storage devices. The
+``AVAILABLE`` column of ``ceph orch device ls`` (see `List Devices`_) shows
+whether a device is available.
 
 A storage device is considered *available* if all of the following
 conditions are met:
@@ -163,7 +185,7 @@ conditions are met:
 * The device must not contain a Ceph BlueStore OSD.
 * The device must be at least 5 GiB (5,368,709,120 bytes) in size.
 
-Ceph will not provision an OSD on a device that is not *available*.
+Ceph does not provision an OSD on a device that is not *available*.
 
 .. _cephadm-osd-declarative:
 
@@ -171,33 +193,34 @@ Declarative State
 -----------------
 
 The effect of ``ceph orch apply`` is persistent. This means that drives that
-are added to the system after the ``ceph orch apply`` command completes will be
-automatically detected and added to the cluster as specified.  It also means that drives that
-become available (e.g. by zapping) after the ``ceph orch apply``
-command completes will be automatically found and added to the cluster.
+are added to the system after the ``ceph orch apply`` command completes will
+be automatically detected and added to the cluster as specified. It also
+means that drives that become available after the ``ceph orch apply`` command
+completes will be automatically found and added to the cluster: for example,
+a drive that you zap, or the drive of an OSD that you remove and whose LVM
+physical volume you clean.
 
-We will examine the effects of the following command:
+For example, the following command applies an OSD service that behaves in
+this way.
+
+.. warning:: ``ceph orch apply osd --all-available-devices`` creates an OSD on
+   every available device of every host, and keeps creating OSDs on devices
+   that are added or zapped later. Preview it first with ``--dry-run`` (see
+   `Dry Run`_).
 
 .. prompt:: bash #
 
   ceph orch apply osd --all-available-devices
 
-After running the above command: 
-
-* When you add new drives to the cluster, they will automatically be used to
-  create new OSDs.
-* When you remove an OSD and clean the LVM physical volume, a new OSD will be
-  created automatically.
-
-If you want to avoid this behavior (disable automatic creation of OSD on available devices), use the ``unmanaged`` parameter:
+To disable the automatic creation of OSDs on available devices, use the
+``unmanaged`` parameter. With ``unmanaged: True``, nothing happens even if you
+apply a new OSD service.
 
 .. prompt:: bash #
 
   ceph orch apply osd --all-available-devices --unmanaged=true
 
 .. note::
-
-    Keep these four facts in mind:
 
     - The default behavior of ``ceph orch apply`` causes ``cephadm`` to
       constantly reconcile. Each time that ``cephadm`` refreshes the device
@@ -206,22 +229,16 @@ If you want to avoid this behavior (disable automatic creation of OSD on availab
       ``mgr/cephadm/device_cache_timeout`` seconds (1800 by default) and when
       you run ``ceph orch device ls --refresh``.
 
-    - Setting ``unmanaged: True`` disables the creation of OSDs. If ``unmanaged: True`` is set, nothing will happen even if you apply a new OSD service.
-
-    - Since Tentacle, ``ceph orch daemon add osd`` places the OSDs that it
-      creates in a managed OSD service named ``osd.default``. If that service
-      does not exist, ``cephadm`` creates it with the host and the device
-      paths given in the command.
-
-    - It is prudent to check the health of a new or replacement drive and to
-      update its firmware before it is used for an OSD. If a managed OSD
+    - Check the health of a new or replacement drive and update its firmware
+      before it is used for an OSD. If a managed OSD
       service matches the drive, ``cephadm`` can create an OSD on it before
       you have done so. To prevent this, set that service to unmanaged with
       ``ceph orch set-unmanaged <service_name>`` before you install the drive,
       and set it back with ``ceph orch set-managed <service_name>`` when the
       drive is ready.
 
-For more on ``cephadm``, see also :ref:`cephadm-spec-unmanaged`.
+For more on disabling the automatic deployment of daemons for any service,
+see :ref:`cephadm-spec-unmanaged`.
 
 .. _cephadm-osd-spec-changes:
 
@@ -248,72 +265,6 @@ OSDs off a host that you removed from the placement, remove them instead. See
 It is best to settle on a device layout early and afterward change only a
 spec's placement. For example, apply a spec to one host, check the OSDs that it
 creates, and then widen the placement to the remaining hosts.
-
-Creating New OSDs
------------------
-
-There are multiple ways to create new OSDs:
-
-* Consume any available and unused storage device:
-
-  .. prompt:: bash #
-
-    ceph orch apply osd --all-available-devices
-
-* Create an OSD from a specific device on a specific host:
-
-  .. prompt:: bash #
-
-    ceph orch daemon add osd <host>:<device-path>
-
-  For example:
-
-  .. prompt:: bash #
-
-    ceph orch daemon add osd host1:/dev/sdb
-
-* Advanced OSD creation from specific devices on a specific host:
-
-  .. prompt:: bash #
-
-    ceph orch daemon add osd host1:data_devices=/dev/sda,/dev/sdb,db_devices=/dev/sdc,osds_per_device=2
-
-* Create an OSD on a specific LVM logical volume on a specific host:
-
-  .. prompt:: bash #
-
-    ceph orch daemon add osd <host>:<lvm-path>
-
-  For example:
-
-  .. prompt:: bash #
-
-    ceph orch daemon add osd host1701:/dev/vg_osd/lvm_osd1701
-
-* You can use :ref:`drivegroups` to categorize devices based on their
-  properties. This is useful to clarify which
-  devices are available to consume. Properties include device type (SSD or
-  HDD), device model names, size, and the hosts on which the devices exist:
-
-  .. prompt:: bash #
-
-    ceph orch apply -i spec.yml
-
-.. warning:: When deploying new OSDs with ``cephadm``, ensure that the ``ceph-osd`` package is not installed on the target host. If it is installed, conflicts may arise in the management and control of the OSD that may lead to errors or unexpected behavior.
-
-OSDs created with ``ceph orch daemon add osd`` are added to the ``osd.default``
-service as managed OSDs with a valid spec. To attach an existing OSD to a
-different managed service, run a command of the following form:
-
-.. prompt:: bash #
-
-   ceph orch osd set-spec-affinity <service_name> <osd_id(s)>
-
-For example:
-
-.. prompt:: bash #
-
-   ceph orch osd set-spec-affinity osd.default_drive_group 0 1
 
 Dry Run
 -------
@@ -357,8 +308,82 @@ For example:
   |osd      |all-available-devices  |node3  |/dev/vdd  |-   |-    |
   +---------+-----------------------+-------+----------+----+-----+
 
-The first run may print ``Preview data is being generated.. Please re-run this
-command in a bit.`` in place of the OSD table. Run the command again.
+Creating New OSDs
+-----------------
+
+.. warning:: When deploying new OSDs with ``cephadm``, ensure that the
+   ``ceph-osd`` package is not installed on the target host. If it is
+   installed, conflicts might arise in the management and control of the OSD
+   that might lead to errors or unexpected behavior.
+
+There are multiple ways to create new OSDs:
+
+* Create an OSD from a specific device on a specific host:
+
+  .. prompt:: bash #
+
+    ceph orch daemon add osd <host>:<device-path>
+
+  For example:
+
+  .. prompt:: bash #
+
+    ceph orch daemon add osd host1701:/dev/sdb
+
+  The command prints ``Created osd(s) <id> on host 'host1701'``.
+
+* Advanced OSD creation from specific devices on a specific host:
+
+  .. prompt:: bash #
+
+    ceph orch daemon add osd host1:data_devices=/dev/sda,/dev/sdb,db_devices=/dev/sdc,osds_per_device=2
+
+* Create an OSD on a specific LVM logical volume on a specific host:
+
+  .. prompt:: bash #
+
+    ceph orch daemon add osd <host>:<lvm-path>
+
+  For example:
+
+  .. prompt:: bash #
+
+    ceph orch daemon add osd host1701:/dev/vg_osd/lvm_osd1701
+
+* You can use :ref:`drivegroups` to categorize devices based on their
+  properties. This is useful to clarify which
+  devices are available to consume. Properties include device type (SSD or
+  HDD), device model names, size, and the hosts on which the devices exist:
+
+  .. prompt:: bash #
+
+    ceph orch apply -i spec.yml
+
+* Consume any available and unused storage device:
+
+  .. warning:: This command takes every available device on every host, and
+     keeps taking devices that are added or zapped later. Preview it with
+     ``--dry-run``, and see `Declarative State`_.
+
+  .. prompt:: bash #
+
+    ceph orch apply osd --all-available-devices
+
+Since Tentacle, OSDs created with ``ceph orch daemon add osd`` are added to
+the managed OSD service ``osd.default`` as managed OSDs with a valid spec. If
+that service does not exist, ``cephadm`` creates it with the host and the
+device paths given in the command. To attach an existing OSD to a different
+managed service, run a command of the following form:
+
+.. prompt:: bash #
+
+   ceph orch osd set-spec-affinity <service_name> <osd_id(s)>
+
+For example:
+
+.. prompt:: bash #
+
+   ceph orch osd set-spec-affinity osd.default_drive_group 1701 1702
 
 .. _cephadm-osd-removal:
 
@@ -367,7 +392,8 @@ Remove an OSD
 
 Removing an OSD from a cluster involves two steps:
 
-#. Evacuating all placement groups (PGs) from the OSD
+#. Evacuating all :term:`placement groups (PGs) <Placement Groups (PGs)>`
+   from the OSD
 #. Removing the PG-free OSD from the cluster
 
 .. warning::
@@ -376,18 +402,37 @@ Removing an OSD from a cluster involves two steps:
    after the OSD is removed. To cancel a removal that has not finished, run
    ``ceph orch osd rm stop <osd_id(s)>``.
 
-The following command performs these two steps:
+.. note::
+    After removing OSDs, if the OSDs' drives become available, ``cephadm``
+    might automatically try to deploy more OSDs on these drives if they match
+    an existing drivegroup spec. If you deployed the OSDs you are removing
+    with a spec and do not want any new OSDs deployed on the drives after
+    removal, modify the drivegroup spec before removal. Either set
+    ``unmanaged: true`` to stop it from picking up new drives, or modify it in
+    some way that it no longer matches the drives used for the OSDs you wish
+    to remove. Then re-apply the spec. For more info on drivegroup specs see
+    :ref:`drivegroups`. For more info on the declarative nature of
+    ``cephadm`` in reference to deploying OSDs, see
+    :ref:`cephadm-osd-declarative`.
+
+To remove OSDs, run a command of the following form. The command performs
+both steps:
 
 .. prompt:: bash #
 
   ceph orch osd rm <osd_id(s)> [--replace] [--force] [--zap]
 
-Example:
+For example, to remove OSD 1701:
 
 .. prompt:: bash #
 
   ceph orch osd rm 1701
-  ceph orch osd rm 1138 --zap
+
+To remove OSD 1702 and zap its drives:
+
+.. prompt:: bash #
+
+  ceph orch osd rm 1702 --zap
 
 Expected output without ``--zap``:
 
@@ -409,23 +454,10 @@ when its backing devices are gone) and that holds no PGs. Adding the
 information from the OSD's drives, leaving it a blank slate for redeployment
 or other reuse.
 
-.. note::
-    After removing OSDs, if the OSDs' drives
-    become available, ``cephadm`` may automatically try to deploy more OSDs
-    on these drives if they match an existing drivegroup spec. If you deployed
-    the OSDs you are removing with a spec and don't want any new OSDs deployed on
-    the drives after removal, it's best to modify the drivegroup spec before removal.
-    Either set ``unmanaged: true`` to stop it from picking up new drives,
-    or modify it in some way that it no longer matches the drives used for the
-    OSDs you wish to remove. Then re-apply the spec. For more info on drivegroup
-    specs see :ref:`drivegroups`. For more info on the declarative nature of
-    ``cephadm`` in reference to deploying OSDs, see :ref:`cephadm-osd-declarative`.
-
 Monitoring OSD State During OSD Removal
 ---------------------------------------
 
-You can query the state of OSD operations during the process of removing OSDs
-by running the following command:
+To see the state of each OSD in the removal queue, run the following command:
 
 .. prompt:: bash #
 
@@ -443,17 +475,13 @@ Expected output:
 If the queue is empty, the command prints
 ``No OSD remove/replace operations reported``.
 
-
-When no PGs are left on the OSD, it will be decommissioned and removed from the cluster.
-
-.. note::
-    After removing an OSD, if you wipe the LVM physical volume in the device used by the removed OSD, a new OSD will be created.
-    For more information on this, read about the ``unmanaged`` parameter in :ref:`cephadm-osd-declarative`.
+When no PGs are left on the OSD, it is decommissioned and removed from the
+cluster.
 
 Stopping OSD Removal
 --------------------
 
-It is possible to stop queued OSD removals by using the following command:
+To stop queued OSD removals, run a command of the following form:
 
 .. prompt:: bash #
 
@@ -463,7 +491,7 @@ Example:
 
 .. prompt:: bash #
 
-  ceph orch osd rm stop 4
+  ceph orch osd rm stop 1701
 
 Expected output:
 
@@ -476,7 +504,11 @@ This resets the state of the OSD and takes it off the removal queue.
 .. _cephadm-replacing-an-osd:
 
 Replacing an OSD
-----------------
+================
+
+To replace the device under an OSD in one command, see "Replacing a Device"
+in :doc:`/cephadm/operations`. To remove an OSD so that it can be replaced,
+run a command of the following form:
 
 .. prompt:: bash #
 
@@ -502,78 +534,86 @@ This follows the same procedure as the procedure in the :ref:`cephadm-osd-remova
 one exception: the OSD is not permanently removed from the CRUSH hierarchy, but is
 instead assigned the ``destroyed`` flag.
 
-.. note::
-    The new OSD that will replace the removed OSD must be created on the same host 
-    as the OSD that was removed.
+The new OSD that replaces the removed OSD must be created on the same host as
+the OSD that was removed.
 
-**Preserving the OSD ID**
+The ``destroyed`` flag is used to determine which OSD IDs will be reused in
+the next OSD deployment. If you use :ref:`OSDSpecs <drivegroups>` for OSD
+deployment, your newly added drives will be assigned the OSD IDs of their
+replaced counterparts. This assumes that the new drives still match the
+OSDSpecs.
 
-The ``destroyed`` flag is used to determine which OSD IDs will be reused in the
-next OSD deployment.
+If you created the OSDs with a ``ceph orch apply osd`` command, run that
+command again with the ``--dry-run`` flag to check that it will do what you
+intend, and then run it without the flag.
 
-If you use :ref:`OSDSpecs <drivegroups>` for OSD deployment, your newly added drives will be assigned
-the OSD IDs of their replaced counterparts. This assumes that the new drives
-still match the OSDSpecs.
+To create the replacement OSD from an OSDSpec file instead:
 
-Use the ``--dry-run`` flag to ensure that the ``ceph orch apply osd`` 
-command will do what you intend. The ``--dry-run`` flag shows what the
-outcome of the command will be without executing any changes. When
-you are satisfied that the command will do what you want, run the command
-without the ``--dry-run`` flag.
+#. Preview the deployment with ``--dry-run`` (see `Dry Run`_):
 
-.. tip::
+   .. tip::
 
-  The name of your OSDSpec can be retrieved with the command ``ceph orch ls``.
+     The name of your OSDSpec can be retrieved with the command
+     ``ceph orch ls``.
 
-Alternatively, you can use an OSDSpec file:
+   .. prompt:: bash #
 
-.. prompt:: bash #
+      ceph orch apply -i <osd_spec_file> --dry-run
 
-  ceph orch apply -i <osd_spec_file> --dry-run
+   Expected output:
 
-Expected output:
+   .. code-block:: none
 
-.. code-block:: none
+     WARNING! Dry-Runs are snapshots of a certain point in time and are bound
+     to the current inventory setup. If any of these conditions change, the
+     preview will be invalid. Please make sure to have a minimal
+     timeframe between planning and applying the specs.
 
-  WARNING! Dry-Runs are snapshots of a certain point in time and are bound
-  to the current inventory setup. If any of these conditions change, the
-  preview will be invalid. Please make sure to have a minimal
-  timeframe between planning and applying the specs.
+     ####################
+     SERVICESPEC PREVIEWS
+     ####################
+     +---------------------------------------+
+     |         SERVICESPEC PREVIEW           |
+     +---------+------+--------+-------------+
+     |SERVICE  |NAME  |ADD_TO  |REMOVE_FROM  |
+     +---------+------+--------+-------------+
+     +---------+------+--------+-------------+
 
-  ####################
-  SERVICESPEC PREVIEWS
-  ####################
-  +---------------------------------------+
-  |         SERVICESPEC PREVIEW           |
-  +---------+------+--------+-------------+
-  |SERVICE  |NAME  |ADD_TO  |REMOVE_FROM  |
-  +---------+------+--------+-------------+
-  +---------+------+--------+-------------+
+     ################
+     OSDSPEC PREVIEWS
+     ################
+     +------------------------------------------------------------+
+     |                     OSDSPEC PREVIEWS                       |
+     +---------+--------------------+-------+----------+----+-----+
+     |SERVICE  |NAME                |HOST   |DATA      |DB  |WAL  |
+     +---------+--------------------+-------+----------+----+-----+
+     |osd      |<name_of_osd_spec>  |node1  |/dev/vdb  |-   |-    |
+     +---------+--------------------+-------+----------+----+-----+
 
-  ################
-  OSDSPEC PREVIEWS
-  ################
-  +------------------------------------------------------------+
-  |                     OSDSPEC PREVIEWS                       |
-  +---------+--------------------+-------+----------+----+-----+
-  |SERVICE  |NAME                |HOST   |DATA      |DB  |WAL  |
-  +---------+--------------------+-------+----------+----+-----+
-  |osd      |<name_of_osd_spec>  |node1  |/dev/vdb  |-   |-    |
-  +---------+--------------------+-------+----------+----+-----+
+#. When this output reflects your intent, omit the ``--dry-run`` flag to
+   execute the deployment:
 
+   .. prompt:: bash #
 
-When this output reflects your intent, omit the ``--dry-run`` flag to
-execute the deployment.
+      ceph orch apply -i <osd_spec_file>
 
+   The command prints ``Scheduled osd.<name_of_osd_spec> update...``.
 
 Erasing Devices (Zapping Devices)
----------------------------------
+=================================
 
 Erase (zap) a device so that it can be reused. ``ceph orch device zap`` runs
 ``ceph-volume lvm zap --destroy <path>`` on the remote host.
 
+.. note:: If a managed OSD service, such as the one that
+   ``all-available-devices`` creates, matches the device, ``cephadm``
+   automatically creates a new OSD on the device after you zap it. To
+   disable this behavior, see :ref:`cephadm-osd-declarative`.
+
 .. warning:: This command erases the device. Without ``--force`` the command
    stops with ``must pass --force to PERMANENTLY ERASE DEVICE DATA``.
+
+To zap a device, run a command of the following form:
 
 .. prompt:: bash #
 
@@ -583,15 +623,9 @@ Example command:
 
 .. prompt:: bash #
 
-  ceph orch device zap my_hostname /dev/sdx --force
+  ceph orch device zap host1701 /dev/sdx --force
 
-.. note::
-    If the ``unmanaged`` flag is not set, ``cephadm`` automatically deploys drives that
-    match the OSDSpec.  For example, if you specify the
-    ``all-available-devices`` option when creating OSDs, when you ``zap`` a
-    device the ``cephadm`` orchestrator automatically creates a new OSD on the
-    device.  To disable this behavior, see :ref:`cephadm-osd-declarative`.
-
+The command prints ``zap successful for /dev/sdx on host1701``.
 
 .. _osd_autotune:
 
@@ -599,24 +633,34 @@ Automatically Tuning OSD Memory
 ===============================
 
 OSD daemons will adjust their memory consumption based on the
-:confval:`osd_memory_target` config option.  If Ceph is deployed
-on dedicated nodes that are not sharing
-memory with other services, ``cephadm`` will automatically adjust the per-OSD
-memory consumption target based on the total amount of RAM and the number of deployed
-OSDs.  This allows the full use of available memory, and adapts when OSDs or
-RAM are added or removed.
+:confval:`osd_memory_target` config option. If Ceph is deployed on dedicated
+nodes that are not sharing memory with other services, ``cephadm`` will
+automatically adjust the per-OSD memory consumption target based on the total
+amount of RAM and the number of deployed OSDs. This allows the full use of
+available memory, and adapts when OSDs or RAM are added or removed.
 
 .. warning:: Cephadm sets :confval:`osd_memory_target_autotune` to ``true`` by
    default which is usually not appropriate for converged architectures, where
    a given node is used for both Ceph and compute purposes.
 
-``Cephadm`` multiplies the total memory of the host by
+On converged nodes, lower :confval:`mgr/cephadm/autotune_memory_target_ratio`
+(``0.7`` by default) to reduce the memory that Ceph uses. For example:
+
+.. prompt:: bash #
+
+  ceph config set mgr mgr/cephadm/autotune_memory_target_ratio 0.2
+
+To exclude every daemon on a host from memory autotuning, add the
+``_no_autotune_memory`` label to the host. See
+:ref:`cephadm-special-host-labels`.
+
+Cephadm multiplies the total memory of the host by
 :confval:`mgr/cephadm/autotune_memory_target_ratio`, subtracts the memory set
 aside for daemons that are not autotuned (non-OSDs and OSDs for which
 :confval:`osd_memory_target_autotune` is ``false``), and divides the
 balance by the number of autotuned OSDs.
 
-The final targets are reflected in the config database with options like the below:
+The final targets appear in the config database as options like these:
 
 .. code-block:: console
 
@@ -635,99 +679,95 @@ the ``ceph orch ps`` output in the ``MEM USE`` and ``MEM LIM`` columns:
   osd.3  dael         running (62m)    10s ago  62m    62.5M     117G  20.2.4   7015fda3cd67  ac5537492f27
 
 To exclude an OSD from memory autotuning, disable the ``autotune`` option
-for that OSD and also set a specific memory target.  For example,
+for that OSD and also set a specific memory target. For example,
 
 .. prompt:: bash #
 
   ceph config set osd.1701 osd_memory_target_autotune false
   ceph config set osd.1701 osd_memory_target 16G
 
-
 .. _drivegroups:
 
 Advanced OSD Service Specifications
 ===================================
 
-:ref:`orchestrator-cli-service-spec`\s of type ``osd`` provide a way to use the
-properties of drives to describe a Ceph cluster's layout. Service specifications
-are an abstraction used to tell Ceph which drives to transform into OSDs
-and which configurations to apply to those OSDs.
-:ref:`orchestrator-cli-service-spec`\s make it possible to target drives
-for transformation into OSDs even when the Ceph cluster operator does not know
-the specific device names and paths associated with those disks.
+:ref:`Service specifications <orchestrator-cli-service-spec>` of type ``osd``
+describe a cluster's layout by the properties of its drives. A spec tells Ceph
+which drives to turn into OSDs and which settings to apply to those OSDs. It
+can target drives even when you do not know their device names and paths. One
+``.yaml`` or ``.json`` file describes the layout in place of running
+``ceph orch daemon add osd <host>:<path-to-device>`` for each device and each
+host, which reduces the manual work of creating OSDs.
 
-:ref:`orchestrator-cli-service-spec`\s make it possible to define a YAML
-or JSON file that can be used to reduce the amount of manual work involved
-in creating OSDs.
+To deploy OSDs from a spec:
 
-.. note::
-   An OSD spec applied with ``ceph orch apply -i`` must include the
-   ``service_id`` field. A spec without it is rejected with the error
-   ``Please provide the service_id field in your OSD spec``. OSDs created
-   with ``ceph orch apply osd --all-available-devices`` belong to the
-   ``osd.all-available-devices`` service. Since Tentacle, OSDs created with
-   ``ceph orch daemon add osd`` belong to the ``osd.default`` service.
+#. Create a spec file, for example ``osd_spec.yml``. This is the most basic
+   spec:
 
-For example, instead of running the following command:
+   .. code-block:: yaml
 
-.. prompt:: bash [monitor.1]#
+       service_type: osd
+       service_id: default_drive_group  # custom name of the osd spec
+       placement:
+         host_pattern: '*'              # which hosts to target
+       spec:
+         data_devices:                  # the type of devices you are applying specs to
+           all: true                    # a filter, check below for a full list
 
-  ceph orch daemon add osd <host>:<path-to-device>
-
-for each device and each host, we can create a ``.yaml`` or ``.json`` file that
-allows us to describe the layout. Here is the most basic example:
-
-Create a file called (for example) ``osd_spec.yml``:
-
-.. code-block:: yaml
-
-    service_type: osd
-    service_id: default_drive_group  # custom name of the osd spec
-    placement:
-      host_pattern: '*'              # which hosts to target
-    spec:
-      data_devices:                  # the type of devices you are applying specs to
-        all: true                    # a filter, check below for a full list
-
-This means:
-
-#. Turn any available device (``ceph-volume`` decides which are *available*) into an
-   OSD on all hosts that match the glob pattern '*'. The glob pattern matches
-   registered hosts from ``ceph orch host ls``. See
+   This spec turns any available device (``ceph-volume`` decides which are
+   *available*) into an OSD on all hosts that match the glob pattern '*'.
+   The glob pattern matches registered hosts from ``ceph orch host ls``. See
    :ref:`cephadm-services-placement-by-pattern-matching` for more on using
    ``host_pattern`` matching to use devices for OSDs.
 
+   .. note::
+      An OSD spec applied with ``ceph orch apply -i`` must include the
+      ``service_id`` field. A spec without it is rejected with the error
+      ``Please provide the service_id field in your OSD spec``. OSDs created
+      with ``ceph orch apply osd --all-available-devices`` belong to the
+      ``osd.all-available-devices`` service.
+
+#. Display a synopsis of the proposed layout with the ``--dry-run`` flag (see
+   `Dry Run`_):
+
+   .. prompt:: bash #
+
+      ceph orch apply -i /path/to/osd_spec.yml --dry-run
+
 #. Apply ``osd_spec.yml`` by using the following command:
 
-   .. prompt:: bash [monitor.1]#
+   .. prompt:: bash #
 
-     ceph orch apply -i /path/to/osd_spec.yml
+      ceph orch apply -i /path/to/osd_spec.yml
 
-   This specification is applied to all the matching hosts to deploy OSDs.
+   The command prints ``Scheduled osd.default_drive_group update...``. This
+   specification is applied to all the matching hosts to deploy OSDs.
 
-   Strategies more complex than the one specified by the ``all`` filter are
-   possible. See :ref:`osd_filters` for details.
+Strategies more complex than the one specified by the ``all`` filter are
+possible. See :ref:`osd_filters` for details. To start from a spec for a
+common layout, choose an example:
 
-   A ``--dry-run`` flag can be passed to the ``ceph orch apply`` command to
-   display a synopsis of the proposed layout.
+.. list-table::
+   :header-rows: 1
+   :widths: 60 40
 
-Example
-
-.. prompt:: bash [monitor.1]#
-
-  ceph orch apply -i /path/to/osd_spec.yml --dry-run
-
-
+   * - Your hosts and drives
+     - Example
+   * - Identical hosts, with HDDs for data and SSDs for WAL+DB
+     - `The Simple Case`_
+   * - Several media types on one host, usually for separate pools
+     - `Multiple OSD Specs for a Single Host`_
+   * - Groups of hosts with different drive layouts
+     - `Multiple Hosts with the Same Disk Layout`_
+   * - The WAL on a device of its own
+     - `Dedicated WAL + DB`_
+   * - One device per OSD, with the DB carved out of it
+     - `DB on the Same Device (Collocated LV Split)`_
 
 .. _osd_filters:
 
 Filters
 -------
-
-.. note::
-    Filters are applied using an ``AND`` operation by default. This means that a drive
-    must match all filter criteria to be selected. This behavior can
-    be adjusted by setting ``filter_logic: OR`` in the OSD specification. 
 
 Filters are used to select sets of drives for OSD data or WAL+DB offload based
 on various attributes. These attributes are gathered by ``ceph-volume``'s drive
@@ -736,6 +776,11 @@ inventory. Retrieve these attributes with this command:
 .. prompt:: bash #
 
     cephadm shell ceph-volume inventory <device-path>
+
+.. note::
+    Filters are applied using an ``AND`` operation by default. This means that
+    a drive must match all filter criteria to be selected. This behavior can
+    be adjusted by setting ``filter_logic: OR`` in the OSD specification.
 
 Vendor or Model
 ^^^^^^^^^^^^^^^
@@ -762,72 +807,85 @@ Specific drive capacities can be targeted with ``size``:
 
     size: size_spec
 
-Size specs
+Size Specs
 __________
 
 Size specifications can be of the following forms:
 
-* LOW:HIGH
-* :HIGH
-* LOW:
-* EXACT
+.. list-table::
+   :header-rows: 1
+   :widths: 15 25 60
 
-We explore examples below.
+   * - Form
+     - Example
+     - Matches
+   * - ``EXACT``
+     - ``size: '3.64T'``
+     - Drives of exactly the size that ``ceph-volume`` reports
+   * - ``LOW:HIGH``
+     - ``size: '9T:40T'``
+     - Drives from ``LOW`` to ``HIGH`` in size
+   * - ``:HIGH``
+     - ``size: ':1701G'``
+     - Drives less than or equal to 1701 GB in size
+   * - ``LOW:``
+     - ``size: '666G:'``
+     - Drives equal to or greater than 666 GB in size
 
 To match only drives of an exact capacity, give the size that ``ceph-volume``
-reports for them, as described in `Retrieve Exact Size of Block Devices`_. For
-a drive reported as ``3.64 TB``:
+reports for them, as described in `Retrieve Exact Size of Block Devices`_.
 
-.. code-block:: yaml
+Drive capacity is often not an exact multiple of units, so it is often best
+practice to match drives within a range of sizes. This handles future drives
+of the same class that might be of a different model and thus slightly
+different in size. It also handles larger drives that you add later, for
+example 10 TB drives today and 16 TB drives next year. Write the range in the
+sizes that ``ceph-volume`` reports:
+it reports a drive sold as 10 TB as about ``9.10 TB`` and a drive sold as
+16 TB as about ``14.55 TB``. The range ``9T:40T`` matches both.
 
-    size: '3.64T'
+The numbers in the ``LOW:HIGH``, ``:HIGH``, and ``LOW:`` forms must be whole
+numbers; only the ``EXACT`` form takes a decimal. ``ceph orch apply`` accepts
+a range such as ``9.1T:15T``, but cephadm then creates no OSDs from the spec,
+and ``ceph health detail`` reports ``CEPHADM_APPLY_SPEC_FAIL`` with the
+message ``No filters applied``.
 
-Note that drive capacity is often not an exact multiple of units, so it is
-often best practice to match drives within a range of sizes as shown below.
-This handles future drives of the same class that may be of a different
-model and thus slightly different in size.  Or say you have 10 TB drives
-today but may add 16 TB drives next year. Write the range in the sizes that
-``ceph-volume`` reports: it reports a drive sold as 10 TB as about ``9.10 TB``
-and a drive sold as 16 TB as about ``14.55 TB``. The numbers in the
-``LOW:HIGH``, ``:HIGH``, and ``LOW:`` forms must be whole numbers; only the
-``EXACT`` form takes a decimal. ``ceph orch apply`` accepts a range such as
-``9.1T:15T``, but cephadm then creates no OSDs from the spec, and
-``ceph health detail`` reports ``CEPHADM_APPLY_SPEC_FAIL`` with the message
-``No filters applied``. To match both:
-
-.. code-block:: yaml
-
-    size: '9T:40T'
-
-To match only drives that are less than or equal to 1701 GB in size:
-
-.. code-block:: yaml
-
-    size: ':1701G'
-
-To include drives equal to or greater than 666 GB in size:
-
-.. code-block:: yaml
-
-    size: '666G:'
-
-The supported units of size are Megabyte (``M``), Gigabyte (``G``) and Terabyte (``T``).
-The ``B`` (*byte*) suffix for units is also acceptable: ``MB``, ``GB``, ``TB``.
+The supported units of size are Kilobyte (``K``), Megabyte (``M``),
+Gigabyte (``G``) and Terabyte (``T``), in capital letters. The ``B``
+(*byte*) suffix for units is also acceptable: ``KB``, ``MB``, ``GB``, ``TB``.
 
 
 Rotational
 ^^^^^^^^^^
 
-This gates based on the 'rotational' attribute of each drive, as indicated by
-the kernel.  This attribute is usually as expected for bare HDDs and SSDs
-installed in each node.  Exotic or layered device presentations may however
-be reported differently than you might expect or desire:
+Spec file syntax:
+
+.. code-block:: yaml
+
+    rotational: 0 | 1
+
+.. list-table::
+   :header-rows: 1
+   :widths: 15 85
+
+   * - Value
+     - Matches
+   * - ``1``
+     - All drives that the kernel indicates are rotational
+   * - ``0``
+     - All drives that are non-rotational (SAS, SATA, and NVMe SSDs, SAN
+       LUNs, and so on)
+
+This filter gates based on the 'rotational' attribute of each drive, as
+indicated by the kernel. This attribute is usually as expected for bare HDDs
+and SSDs installed in each node. Exotic or layered device presentations might
+however be reported differently than you might expect or desire:
 
 * Network-accessed SAN LUNs attached to the node
-* Composite devices presented by dm-cache, Bcache, OpenCAS, etc.
+* Composite devices presented by dm-cache, Bcache, OpenCAS, and others
 
-In such cases you may align the kernel's reporting with your expectations
-by adding a ``udev`` rule to override the default behavior.  The below rule
+In such cases you can align the kernel's reporting with your expectations
+by adding a ``udev`` rule to override the default behavior. The below rule
 was used for this purpose to override the ``rotational`` attribute on OSD
 nodes with no local physical drives and only attached SAN LUNs. It is not
 intended for deployment in all scenarios; you will have to determine what is
@@ -840,24 +898,14 @@ from beyond spacetime, that's on you.
     ACTION=="add|change", KERNEL=="dm*", ATTR{queue/rotational}="0"
     ACTION=="add|change", KERNEL=="nbd*", ATTR{queue/rotational}="0"
 
-Spec file syntax:
-
-.. code-block:: yaml
-
-    rotational: 0 | 1
-
-``1`` to match all drives that the kernel indicates are rotational
-
-``0`` to match all drives that are non-rotational (SAS, SATA, and NVMe SSDs, SAN LUNs, etc.)
-
 
 All
 ^^^
 
-This matches all drives that are available, i.e. they are free of partitions,
-GPT labels, etc.
+This matches all drives that are available, that is, drives that are free of
+partitions, GPT labels, and so on.
 
-.. note:: This may only be specified for ``data_devices``.
+.. note:: This can be specified only for ``data_devices``.
 
 .. code-block:: yaml
 
@@ -911,11 +959,12 @@ are ready.
         all: true
       encrypted: true
 
+Squid 19.2.1 and later releases support TPM2 token enrollment for LUKS2
+devices.
 With ``method: raw``, encrypted OSD deployment through cephadm requires
 ``tpm2: true`` and a compatible TPM2 device. Use ``method: lvm`` for
 encryption without TPM2.
 
-Ceph Squid onwards support TPM2 token enrollment for LUKS2 devices.
 Add the ``tpm2`` attribute to the OSD spec:
 
 .. code-block:: yaml
@@ -949,8 +998,8 @@ Examples
 The Simple Case
 ---------------
 
-When all cluster nodes have identical drives and we wish to use
-them all as OSDs with offloaded WAL+DB:
+When all cluster nodes have identical drives and you want to use them all as
+OSDs with offloaded WAL+DB:
 
 .. code-block:: none
 
@@ -978,9 +1027,9 @@ This is a common arrangement and can be described easily:
       db_devices:
         model: MC-55-44-ZX       # Same here, MC-55-44 is valid
 
-However, we can improve the OSD specification by filtering based on properties
-of the drives instead of specific models, as models may change over time as
-drives are replaced or added:
+However, you can improve the OSD specification by filtering based on
+properties of the drives instead of specific models, as models might change
+over time as drives are replaced or added:
 
 .. code-block:: yaml
 
@@ -994,8 +1043,8 @@ drives are replaced or added:
       db_devices:
         rotational: 0            # The kernel flags as SSD (SAS/SATA/NVMe)
 
-Here designate all HDDs to be data devices (OSDs) and all SSDs to be used
-for WAL+DB offload.
+This spec designates all HDDs to be data devices (OSDs) and all SSDs to be
+used for WAL+DB offload.
 
 If you know that drives larger than 2 TB should always be used as data devices,
 and drives smaller than 2 TB should always be used as WAL/DB devices, you can
@@ -1013,14 +1062,15 @@ filter by size:
       db_devices:
         size: ':2TB'           # Drives smaller than 2TB
 
-.. note:: All of the above OSD specs are equally valid. Which you use depends on taste and on how much you expect your node layout to change.
+.. note:: All of the above OSD specs are equally valid. Which you use depends
+   on taste and on how much you expect your node layout to change.
 
 
 Multiple OSD Specs for a Single Host
 ------------------------------------
 
-Here we specify two distinct strategies for deploying OSDs across multiple
-types of media, usually for use by separate pools:
+This example specifies two distinct strategies for deploying OSDs across
+multiple types of media, usually for use by separate pools:
 
 .. code-block:: none
 
@@ -1074,11 +1124,11 @@ This can be specified with two service specs in the same file:
 
 This would create the desired layout by using all HDDs as data devices with two
 SATA/SAS SSDs assigned as dedicated DB/WAL devices, each backing five HDD OSDs.
-The remaining ten SAS/SATA SSDs will be
-used as OSD data devices, with ``VendorC`` NVMe SSDs assigned as
-dedicated DB/WAL devices, each serving five SAS/SATA OSDs.  We call these *hybrid* OSDs.
+The remaining ten SAS/SATA SSDs will be used as OSD data devices, with
+``VendorC`` NVMe SSDs assigned as dedicated DB/WAL devices, each serving five
+SAS/SATA OSDs. These are called *hybrid* OSDs.
 
-Multiple Hosts with the same Disk Layout
+Multiple Hosts with the Same Disk Layout
 ----------------------------------------
 
 When a cluster comprises hosts with different drive layouts, or a complex
@@ -1089,7 +1139,8 @@ Typically you will have a single spec for each type of host.
 The ``service_id`` must be unique: if a new OSD spec with an already
 applied ``service_id`` is applied, the existing OSD spec will be superseded.
 Cephadm will then create new OSD daemons on unused drives based on the new spec
-definition. Existing OSD daemons will not be affected. See :ref:`cephadm-osd-declarative`.
+definition. Existing OSD daemons will not be affected. See
+:ref:`cephadm-osd-declarative`.
 
 Example:
 
@@ -1144,14 +1195,9 @@ You can specify a ``placement`` to target only certain nodes.
         model: SSD-123-foo      # Only this model
 
 
-This applies different OSD specs to different hosts that match hosts
-tagged with ``ceph orch`` labels via the ``placement`` filter.
+The ``placement`` filter applies each OSD spec only to the hosts that carry
+its ``ceph orch`` label.
 For more information, see :ref:`orchestrator-cli-placement-spec`.
-
-.. note::
-
-    Assuming each host has a unique disk layout, each OSD 
-    spec must have a unique ``service_id``.
 
 
 Dedicated WAL + DB
@@ -1178,7 +1224,8 @@ It is however possible to deploy the WAL on a separate device if desired.
     Size: 256GB
 
 
-The OSD spec for this case would look like the following, using the ``model`` filter:
+The OSD spec for this case would look like the following, using the ``model``
+filter:
 
 .. code-block:: yaml
 
@@ -1204,8 +1251,8 @@ is expected to present devices identically.
     service_id: osd_using_paths
     placement:
       hosts:
-        - node01
-        - node02
+        - host1701
+        - host1702
     spec:
       data_devices:
         paths:
@@ -1220,7 +1267,7 @@ is expected to present devices identically.
 
 In most cases it is preferable to accomplish this with other filters
 including ``size`` or ``vendor`` so that OSD services adapt when
-Linux or an HBA may enumerate devices differently across boots, or when
+Linux or an HBA might enumerate devices differently across boots, or when
 drives are added or replaced.
 
 It is possible to specify a ``crush_device_class`` parameter
@@ -1232,8 +1279,8 @@ to be applied to OSDs created on devices matched by the ``paths`` filter:
     service_id: osd_using_paths
     placement:
       hosts:
-        - node01
-        - node02
+        - host1701
+        - host1702
     crush_device_class: ssd
     spec:
       data_devices:
@@ -1247,7 +1294,7 @@ to be applied to OSDs created on devices matched by the ``paths`` filter:
         paths:
         - /dev/sde
 
-The ``crush_device_class`` attribute may be specified at OSD granularity
+The ``crush_device_class`` attribute can be specified at OSD granularity
 via the ``paths`` keyword with the following syntax:
 
 .. code-block:: yaml
@@ -1256,8 +1303,8 @@ via the ``paths`` keyword with the following syntax:
     service_id: osd_using_paths
     placement:
       hosts:
-        - node01
-        - node02
+        - host1701
+        - host1702
     crush_device_class: ssd
     spec:
       data_devices:
@@ -1282,13 +1329,14 @@ DB on the Same Device (Collocated LV Split)
 .. versionadded:: 19.2.3
 
 It is possible to deploy OSDs where the ``block.db`` LV is carved out of the
-**same physical device** as the data LV, without requiring a separate DB device.
-This provides the BlueStore non-collocated layout (data and metadata on separate
-LVs) using only a single device per OSD which helps to mitigate BlueStore fragmentation.
+**same physical device** as the data LV, without requiring a separate DB
+device. This provides the BlueStore non-collocated layout (data and metadata
+on separate LVs) using only a single device per OSD which helps to mitigate
+BlueStore fragmentation.
 
 This is achieved by specifying ``block_db_size`` **without** ``db_devices`` in
 the OSD spec. ``cephadm`` will instruct ``ceph-volume lvm batch`` to create two
-LVs per disk: one for data and one for ``block.db``.
+LVs per device: one for data and one for ``block.db``.
 
 .. code-block:: yaml
 
@@ -1318,21 +1366,22 @@ This also works with explicit device paths and ``osds_per_device``:
     service_id: osd_collocated_db_paths
     placement:
       hosts:
-        - node01
-        - node02
+        - host1701
+        - host1702
     spec:
       data_devices:
         paths:
           - /dev/sdb
           - /dev/sdc
       block_db_size: 4G           # Carve a DB LV out of each data device
-      osds_per_device: 2          # Multiple OSDs per disk, each with its own DB LV
+      osds_per_device: 2          # Multiple OSDs per device, each with its own DB LV
 
 .. note::
 
-    ``block_db_size`` is mandatory for this configuration. ``ceph-volume`` cannot
-    derive a sensible default DB size when both data and DB share the same device.
-    If the requested size cannot be satisfied, no OSDs will be deployed.
+    ``block_db_size`` is mandatory for this configuration. ``ceph-volume``
+    cannot derive a sensible default DB size when both data and DB share the
+    same device. If the requested size cannot be satisfied, no OSDs will be
+    deployed.
 
 .. note::
 
@@ -1349,102 +1398,187 @@ If a host's operating system has been reinstalled, existing OSDs
 must be activated again. ``cephadm`` provides a wrapper for
 :ref:`ceph-volume-lvm-activate` that activates all existing OSDs on a host.
 
-The following procedure explains how to use ``cephadm`` to activate OSDs on a
-host that has had its operating system reinstalled.
+This example applies to two hosts: ``host1702`` and ``host1701``.
 
-This example applies to two hosts: ``ceph01`` and ``ceph04``.
+- ``host1702`` is a host equipped with an admin keyring.
+- ``host1701`` is the host with the recently reinstalled operating system.
 
-- ``ceph01`` is a host equipped with an admin keyring. 
-- ``ceph04`` is the host with the recently reinstalled operating system.
+#. Install ``cephadm`` and ``podman`` on ``host1701``. The command for
+   installing these utilities depends upon the operating system of the host.
 
-#. Install ``cephadm`` and ``podman`` on the host. The command for installing
-   these utilities will depend upon the operating system of the host.
+#. Retrieve the public key:
 
-#. Retrieve the public key.
+   .. prompt:: bash host1702#
 
-   .. prompt:: bash ceph01#
-      
-      cd /tmp ; ceph cephadm get-pub-key > ceph.pub
+      ceph cephadm get-pub-key > /tmp/ceph.pub
 
-#. Copy the key (from ``ceph01``) to the freshly reinstalled host (``ceph04``):
+#. Copy the key (from ``host1702``) to the freshly reinstalled host
+   (``host1701``):
 
-   .. prompt:: bash ceph01#
+   .. prompt:: bash host1702#
 
-      ssh-copy-id -f -i ceph.pub root@<hostname>
+      ssh-copy-id -f -i /tmp/ceph.pub root@host1701
 
 #. Retrieve the private key in order to test the connection. Create the
    file so that only its owner can read it:
 
-   .. prompt:: bash ceph01#
+   .. prompt:: bash host1702#
 
       (umask 077 ; ceph config-key get mgr/cephadm/ssh_identity_key > ~/ceph-private.key)
 
-#. Log in to ``ceph04`` from ``ceph01`` to test the connection and
+#. Log in to ``host1701`` from ``host1702`` to test the connection and
    configuration:
 
-   .. prompt:: bash ceph01#
+   .. prompt:: bash host1702#
 
-      ssh -i ~/ceph-private.key ceph04
+      ssh -i ~/ceph-private.key host1701
 
-#. While logged into ``ceph01``, remove ``ceph.pub`` and ``ceph-private.key``:
+#. While logged into ``host1702``, remove ``ceph.pub`` and
+   ``ceph-private.key``:
 
-   .. prompt:: bash ceph01#
+   .. prompt:: bash host1702#
 
       rm /tmp/ceph.pub ~/ceph-private.key
 
-#. If you run your own container registry, instruct the orchestrator to log into
-   it on each host: 
+#. If you run your own container registry, instruct the orchestrator to log
+   into it on each host:
 
    .. prompt:: bash #
 
       ceph cephadm registry-login my-registry.domain <user> <password>
 
-   When the orchestrator performs the registry login, it will attempt to deploy
-   any missing daemons to the host. This includes ``crash``, ``node-exporter``,
-   and any other daemons that the host ran before its operating system was
-   reinstalled.
+   When the orchestrator performs the registry login, it will attempt to
+   deploy any missing daemons to the host. This includes ``crash``,
+   ``node-exporter``, and any other daemons that the host ran before its
+   operating system was reinstalled.
 
-   To be clear: ``cephadm`` attempts to deploy missing daemons to all
-   hosts managed by cephadm, when ``cephadm``
-   determines that the hosts are online. In this context, "online" means
-   "present in the output of the ``ceph orch host ls`` command and with a
-   status that is not ``offline`` or ``maintenance``". If it is necessary to log
-   in to the registry in order to pull the images for the missing daemons, then
-   deployment of the missing daemons will fail until the process of logging
-   in to the registry has been completed.
+   ``cephadm`` attempts to deploy missing daemons to every host that it
+   manages and that is online: listed by ``ceph orch host ls`` with a status
+   that is not ``offline`` or ``maintenance``. If the images of the missing
+   daemons can be pulled only after a registry login, their deployment fails
+   until the login has completed.
 
-   .. note:: This step is not necessary if you do not run your own container
-             registry. If the host is still in the host list, which can be
-             retrieved by running the command ``ceph orch host ls``, you do
-             not need to add it again.
+   .. note:: If the host is still in the host list, which can be retrieved by
+      running the command ``ceph orch host ls``, you do not need to add it
+      again.
 
 #. Activate the OSDs on the host that has recently had its operating system
    reinstalled:
 
    .. prompt:: bash #
 
-      ceph cephadm osd activate ceph04
+      ceph cephadm osd activate host1701
 
-   This command causes ``cephadm`` to scan all existing disks for OSDs. This
-   command will make ``cephadm`` deploy any missing daemons to the host
-   specified. 
-  
-
+   ``cephadm`` scans all existing devices on the host for OSDs and deploys any
+   missing OSD daemons to the host. The command prints
+   ``Created osd(s) <ids> on host 'host1701'``.
 
 *This procedure was developed by Eugen Block in February 2025, and a blog
 post pertinent to its development can be seen here:*
 `Eugen Block's "Cephadm: Activate existing OSDs" blog post <https://heiterbiswolkig.blogs.nde.ag/2025/02/06/cephadm-activate-existing-osds/>`_.
 
-.. note::
-    It is usually not safe to run ``ceph orch restart osd.myosdservice`` on a
-    running cluster, as attention is not paid to CRUSH failure domains, and
-    parallel OSD restarts may lead to temporary data unavailability or in rare
-    cases even data loss.
+Verification
+============
 
+- List the OSD daemons on a host:
 
-Further Reading
+  .. prompt:: bash #
+
+     ceph orch ps host1701 --daemon_type osd
+
+  The ``STATUS`` column shows ``running`` for each OSD.
+
+- Check that the new OSDs are in the cluster:
+
+  .. prompt:: bash #
+
+     ceph osd tree
+
+  Each new OSD is listed as ``up``.
+
+- After a removal or a replacement, check the removal queue:
+
+  .. prompt:: bash #
+
+     ceph orch osd rm status
+
+  When the queue is empty, the command prints
+  ``No OSD remove/replace operations reported`` (see
+  `Monitoring OSD State During OSD Removal`_).
+
+- After a zap, refresh the device list of the host:
+
+  .. prompt:: bash #
+
+     ceph orch device ls host1701 --refresh
+
+  The ``--refresh`` option starts a new scan but prints the results of the
+  last completed scan, so run the command again if the ``REFRESHED`` column
+  shows a time before the zap. The ``AVAILABLE`` column shows ``Yes`` for the
+  zapped device, unless a managed OSD service has already created an OSD on
+  it.
+
+Troubleshooting
 ===============
+
+- **A device shows "No" in the AVAILABLE column of "ceph orch device ls".**
+  The ``REJECT REASONS`` column says why: for example, the device fails one of
+  the conditions in `Listing Storage Devices`_, is read-only, or is being
+  replaced. If the data on the device is not
+  needed, zap the device (see `Erasing Devices (Zapping Devices)`_).
+- **"Error: Device /dev/sdb is present but unavailable for OSD creation.
+  Reason:" followed by the reasons, from "ceph orch daemon add osd".** The
+  device is not available. The reasons are those of the ``REJECT REASONS``
+  column of ``ceph orch device ls``. Zap the device if its data is not
+  needed, or choose an available device.
+- **"Preview data is being generated.. Please re-run this command in a bit."
+  in place of the OSD table of a dry run.** Previews for the matching hosts
+  are still being generated, which is common on the first run. Run the
+  command again.
+- **"No OSDSpec or matching hosts found." from a dry run.** No OSD spec was
+  given, or the spec matches no host. Check its ``placement`` against
+  ``ceph orch host ls``.
+- **"Unable to find OSDs: ['1701']" from "ceph orch osd rm 1701".** No OSD
+  daemon with that ID is known to ``cephadm``. Check the ID with
+  ``ceph orch ps --daemon_type osd``.
+- **"Unable to find OSD in the queue: 1701" from "ceph orch osd rm stop
+  1701".** The OSD is not in the removal queue. Check the queue with
+  ``ceph orch osd rm status``.
+- **"Device path '/dev/sdx' not found on host 'host1701'" from "ceph orch
+  device zap".** ``cephadm`` has no device with that path in its device list
+  of the host. Check the path with ``ceph orch device ls host1701 --refresh``.
+- **"Host 'host1701 hasn't been scanned yet to determine it's inventory.
+  Please try again later." from "ceph orch device zap".** ``cephadm`` has not
+  yet scanned the devices of the host. Wait, then run the command again.
+- **"Created no osd(s) on host host1701; already created?" from "ceph
+  cephadm osd activate" or "ceph orch daemon add osd".** ``cephadm`` found
+  no new OSD on the host to start. Either ``ceph-volume`` lists no OSD
+  there, or each OSD that it lists is already up, already has a daemon,
+  belongs to another cluster, or does not match an OSD in the OSD map. In
+  Umbrella and later, ``ceph orch daemon add osd`` also skips LVM OSDs of
+  other OSD services. In Umbrella, ``ceph cephadm osd activate`` skips every
+  LVM OSD that an OSD service created. Check the OSDs with
+  ``ceph orch ps host1701 --daemon_type osd`` and ``ceph osd tree``.
+- **The orchestrator cannot create OSDs at all.** For example, no Manager is
+  running, or the cephadm module is disabled. Deploy the OSDs by hand. See
+  :ref:`cephadm-manually-deploy-osd`.
+
+Next Steps
+==========
+
+- Replace the device under an OSD in one command. See
+  :ref:`cephadm-replacing-a-device`.
+- Restart OSD daemons safely. See :ref:`cephadm-daemon-control`.
+- Disable automatic deployment for other services. See
+  :ref:`cephadm-spec-unmanaged`.
+
+Additional Resources
+====================
 
 * :ref:`ceph-volume`
 * :ref:`rados-index`
-* :ref:`adding-and-removing-osds` (clusters not managed by cephadm)
+* :ref:`Adding and removing OSDs without cephadm <adding-and-removing-osds>`
+* :ref:`orchestrator-cli-service-spec`
+* :ref:`cephadm-manually-deploy-osd`
+
+.. _libstoragemgmt: https://github.com/libstorage/libstoragemgmt

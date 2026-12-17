@@ -4,6 +4,10 @@
 NVMe-oF Module
 ==============
 
+.. meta::
+   :description: Enable the nvmeof Manager module, which creates the .nvmeof pool that gateway groups store their state in, or point a gateway group at another pool.
+   :ceph-page-type: procedure
+
 The ``nvmeof`` Manager module creates the ``.nvmeof`` pool, in which
 :ref:`NVMe-oF gateways <ceph-nvmeof>` store the state of their gateway groups
 as OMAP objects. The module was added in Tentacle 20.2.3.

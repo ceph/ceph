@@ -7,6 +7,13 @@
   Callers that pass a naive local time, e.g. ``datetime.now()``, must switch to
   ``datetime.now(timezone.utc)``.
   
+* RADOS: Fixed a potential data corruption bug on Legacy Erasure Coded (EC) pools
+  with EC overwrites enabled (Luminous onwards). Client I/O requests containing
+  both a write and a truncate in the same request (theoretically possible via
+  librbd discard coalescing or concurrent CephFS write/truncate) could cause the
+  last stripe unit of an object to be improperly overwritten with zeros. Fast EC
+  pools, Replicated pools, krbd, and RGW were not affected.
+
 * CephFS: The new ``client_reconnect_stale_interval`` option sets how often a
   client with ``client_reconnect_stale`` may reconnect by itself after being
   blocklisted: it used to be a fixed 30 minutes, which stays the default, and 0
@@ -26,6 +33,12 @@
   specify the schedule interval in weeks (e.g. ``2w``), in addition to the
   existing ``d``, ``h``, and ``m`` suffixes.
 
+* Cephadm: ``ceph orch ls --export --last-success`` shows the last
+  specification of each service that cephadm applied successfully. Plain
+  ``ceph orch ls --export`` shows the most recently submitted specification,
+  even if applying it failed. See "Last successfully applied specification"
+  in the cephadm service documentation for what counts as success.
+
 * Cephadm: ``ceph orch upgrade start`` and ``ceph orch upgrade check`` now
   verify that every host's CPU supports the x86-64 microarchitecture level
   required by the target release (official builds of 21.x and later require
@@ -35,6 +48,16 @@
   ``cpu_isa_level`` host fact (e.g. ``x86-64-v2``). The check can be disabled
   with ``ceph config set mgr mgr/cephadm/upgrade_cpu_isa_check false``, e.g.
   when running custom-built images targeting an older CPU generation.
+
+* Cephadm: ``ceph orch host maintenance enter`` now sets the ``noout`` flag on
+  each OSD of the host instead of on the host's CRUSH bucket, so it no longer
+  fails when the bucket is not named after the short hostname. As a result,
+  ``ceph health detail`` lists every OSD of a host in maintenance under the
+  ``OSD_FLAGS`` section instead of the host itself. ``noout`` flags that were
+  set before entering maintenance are no longer removed on exit. If stopping
+  the host's daemons fails, the host is now kept in maintenance with the
+  ``noout`` flags set, so that ``ceph orch host maintenance exit`` can bring
+  it back.
 
 * RBD: The Python ``Image.list_lockers()`` method now returns a dictionary
   containing ``tag``, ``exclusive``, and ``lockers`` fields even when no clients

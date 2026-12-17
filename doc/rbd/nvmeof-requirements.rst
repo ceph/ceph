@@ -2,6 +2,10 @@
 NVMe-oF Gateway Requirements
 ============================
 
+.. meta::
+   :description: The RAM, CPU, network and gateway count recommended for Ceph NVMe-oF gateway nodes, and the proxy settings that can disturb the gateway containers.
+   :ceph-page-type: reference
+
 - At least 8 GB of RAM dedicated to each NVMe-oF gateway instance
 - We highly recommend dedicating at least four CPU threads or vcores to each
   NVMe-oF gateway. A setup with only one CPU thread or vcore can work, but

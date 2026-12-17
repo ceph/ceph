@@ -10,6 +10,7 @@
  */
 
 #include <algorithm>
+#include <tuple>
 
 #include "osdc/SplitOp.h"
 #include "osdc/Objecter.h"
@@ -201,10 +202,10 @@ void ECSplitOp::init_read(OSDOp &op, bool sparse, int ops_index, bool single_op)
   uint64_t end_chunk = (offset + op.op.extent.length - 1) / chunk_size;
 
   uint64_t count = std::min<uint64_t>(data_chunk_count, end_chunk - start_chunk + 1);
-  // Primary is required if:
-  // 1. Reading from multiple chunks (count > 1)
-  // 2. Version information is needed (orig_op->objver)
-  // 3. There are non-read operations that need the primary
+  // The primary is required for non-read operations, and by the legacy
+  // version check (FromPrimaryShard) for a read of more than one chunk or of
+  // the object's version. Otherwise init_version_sub_read() chooses a shard
+  // that has the version.
   bool has_non_read_ops = false;
   for (const auto &op : orig_op->ops) {
     if (op.op.op != CEPH_OSD_OP_READ && op.op.op != CEPH_OSD_OP_SPARSE_READ) {
@@ -213,9 +214,9 @@ void ECSplitOp::init_read(OSDOp &op, bool sparse, int ops_index, bool single_op)
     }
   }
 
-  bool primary_required = orig_op->objver || has_non_read_ops ||
-                          (!single_op &&
-                           strategy == InternalVersionStrategy::FromPrimaryShard);
+  bool primary_required = has_non_read_ops ||
+                          (strategy == InternalVersionStrategy::FromPrimaryShard &&
+                           (orig_op->objver || !single_op));
 
   int first_shard = start_chunk % data_chunk_count;
   // Check all shards are online.
@@ -259,6 +260,50 @@ void ECSplitOp::init_read(OSDOp &op, bool sparse, int ops_index, bool single_op)
     sub_reads.emplace(reference_sub_read_key, orig_op->ops.size() + 1,
                       reference_sub_read.shard);
   }
+}
+
+/**
+ * @brief Choose the sub-read whose reply gives the object's version.
+ *
+ * A partial write can skip the data shards that cannot become primary, whose
+ * object info then holds an older version. So the version comes from the
+ * first of: a sub-read of the read to a shard that can become primary, a new
+ * sub-read to such a shard in the zone that the data is read from, and the
+ * primary.
+ */
+void ECSplitOp::init_version_sub_read() {
+  version_sub_read_key = reference_sub_read_key;
+  if (!orig_op->objver ||
+      strategy != InternalVersionStrategy::FromParticipatingShards ||
+      sub_reads.contains(reference_sub_read_key)) {
+    return;
+  }
+  auto &target = orig_op->target;
+  const pg_pool_t *pi = objecter.osdmap->get_pg_pool(target.base_oloc.pool);
+  ceph_assert(pi);
+
+  for (auto &&[index, sub_read] : sub_reads) {
+    if (!pi->is_nonprimary_shard(shard_id_t(index))) {
+      version_sub_read_key = index;
+      return;
+    }
+  }
+  std::optional<int> local_zone;
+  for (shard_id_t shard; shard < pi->get_zone_size(); ++shard) {
+    if (pi->is_nonprimary_shard(shard)) {
+      continue;
+    }
+    shard_id_t abs_shard = choose_read_shard(objecter, cct, target, localize,
+                                             shard, local_zone);
+    if (abs_shard != shard_id_t::NO_SHARD) {
+      version_sub_read_key = (int)abs_shard;
+      sub_reads.emplace(version_sub_read_key, orig_op->ops.size() + 1,
+                        abs_shard);
+      return;
+    }
+  }
+  sub_reads.emplace(reference_sub_read_key, orig_op->ops.size() + 1,
+                    reference_sub_read.shard);
 }
 
 int SplitOp::local_zone_for_acting_set(
@@ -1055,17 +1100,18 @@ bool validate_operations(Objecter::Op *op, const pg_pool_t *pi, bool is_erasure,
  * @param objecter Objecter instance for configuration access
  * @param pi Pool information
  * @param cct CephContext for logging
- * @return A pair of bools: {suitable_read_found, single_direct_op}
+ * @return A tuple of bools: {suitable_read_found, single_direct_op, has_primary_ops}
  *         - suitable_read_found: true if operation contains valid read(s)
  *         - single_direct_op: true if operation can be sent to single OSD
+ *         - has_primary_ops: true if operation holds ops only the primary may run
  */
-std::pair<bool, bool> validate(Objecter::Op *op, Objecter &objecter,
-                               const pg_pool_t *pi, CephContext *cct) {
+std::tuple<bool, bool, bool> validate(Objecter::Op *op, Objecter &objecter,
+                                      const pg_pool_t *pi, CephContext *cct) {
   bool is_erasure = pi->is_erasure();
 
   // Validate flags
   if (!SplitOp::validate_flags(pi, op->target.flags, cct)) {
-    return {false, false};
+    return {false, false, false};
   }
 
   // Initialize state for operation validation
@@ -1076,7 +1122,7 @@ std::pair<bool, bool> validate(Objecter::Op *op, Objecter &objecter,
 
   if (!is_erasure && replica_min_shard_read_size == 0) {
     ldout(cct, DBG_LVL) << __func__ << " REJECT: splitting disabled (min_split_replica_read_size=0)" << dendl;
-    return {false, false};
+    return {false, false, false};
   }
 
   uint64_t replica_min_read_size = replica_min_shard_read_size * kReplicaMinShardReads;
@@ -1086,7 +1132,7 @@ std::pair<bool, bool> validate(Objecter::Op *op, Objecter &objecter,
                                                  replica_min_read_size, cct,
                                                  has_primary_ops, single_direct_op);
 
-  return {suitable_read_found, single_direct_op};
+  return {suitable_read_found, single_direct_op, has_primary_ops};
 }
 
 void debug_op_summary(const std::string &str, Objecter::Op *op, CephContext *cct) {
@@ -1140,11 +1186,16 @@ bool test_validate_operations(Objecter::Op *op, const pg_pool_t *pi,
  * This optimization avoids split operation overhead when data can be
  * retrieved from a single shard.
  *
+ * An operation that holds ops only the primary may run is left to go to the
+ * primary unless the read's shard is the primary's.
+ *
  * @param op Operation to prepare
  * @param objecter Objecter instance
  * @param cct CephContext for logging
+ * @param has_primary_ops Operation holds ops only the primary may run
  */
-void SplitOp::prepare_single_op(Objecter::Op *op, Objecter &objecter, CephContext *cct) {
+void SplitOp::prepare_single_op(Objecter::Op *op, Objecter &objecter,
+                                CephContext *cct, bool has_primary_ops) {
   auto &target = op->target;
   const pg_pool_t *pi = objecter.osdmap->get_pg_pool(target.base_oloc.pool);
   ceph_assert(pi);
@@ -1166,7 +1217,8 @@ void SplitOp::prepare_single_op(Objecter::Op *op, Objecter &objecter, CephContex
             (target.flags & CEPH_OSD_FLAG_LOCALIZE_READS) != 0, shard,
             local_zone);
       }
-      if (shard != shard_id_t::NO_SHARD) {
+      if (shard != shard_id_t::NO_SHARD &&
+          (!has_primary_ops || shard == target.actual_pgid.shard)) {
         op->target.flags |= CEPH_OSD_FLAG_EC_DIRECT_READ;
         op->target.flags |= CEPH_OSD_FLAG_FORCE_OSD;
         target.osd = target.acting[(int)shard];
@@ -1255,7 +1307,7 @@ bool SplitOp::create(Objecter::Op *op, Objecter &objecter,
     return false;
   }
 
-  auto [validated, single_op] = validate(op, objecter, pi, cct);
+  auto [validated, single_op, has_primary_ops] = validate(op, objecter, pi, cct);
 
   if (!validated) {
     return false;
@@ -1263,7 +1315,7 @@ bool SplitOp::create(Objecter::Op *op, Objecter &objecter,
 
   if (single_op) {
     ldout(cct, DBG_LVL) << __func__ <<" reusing original op " << dendl;
-    prepare_single_op(op, objecter, cct);
+    prepare_single_op(op, objecter, cct, has_primary_ops);
     return false;
   }
 
@@ -1313,6 +1365,10 @@ bool SplitOp::create(Objecter::Op *op, Objecter &objecter,
     }
   }
 
+  if (!split_read->abort) {
+    split_read->init_version_sub_read();
+  }
+
   // STAGE 5: Final abort check - discard split op if problems were detected
   if (split_read->abort) {
     ldout(cct, DBG_LVL) << __func__ <<" ABORTED 2" << dendl;
@@ -1325,7 +1381,7 @@ bool SplitOp::create(Objecter::Op *op, Objecter &objecter,
   if (split_read->sub_reads.size() <= 1) {
     ldout(cct, DBG_LVL) << __func__ <<" reusing original op - inefficient" << dendl;
     target = saved_target;
-    prepare_single_op(op, objecter, cct);
+    prepare_single_op(op, objecter, cct, has_primary_ops);
     split_read->abort = true; // Required for destructor.
     return false;
   }
@@ -1346,7 +1402,7 @@ bool SplitOp::create(Objecter::Op *op, Objecter &objecter,
     auto fin = new Finisher(split_read, sub_read); // Self-destructs when called.
 
     version_t *objver = nullptr;
-    if (index == split_read->reference_sub_read_key) {
+    if (index == split_read->version_sub_read_key) {
       objver = split_read->orig_op->objver;
     }
 
