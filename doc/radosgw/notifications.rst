@@ -477,6 +477,9 @@ Request parameters:
 .. tip:: The topic-name (see :ref:`Create a Topic`) is used for the
    AMQP topic ("routing key" for a topic exchange).
 
+.. tip:: For Kafka, the same topic name is used as the message key sent to the
+   broker (similar to the AMQP routing key).
+
 - Kafka endpoint
 
  - URI: ``kafka://[<user>:<password>@]<fqdn>[:<port]``
