@@ -337,6 +337,8 @@ struct error_code;
     }
 #endif // __cplusplus >= 201703L
     void copy_in(unsigned o, unsigned l, const char *src, bool crc_reset = true);
+    /// cache crc32c(init) of this ptr's data, as list::crc32c() would
+    void set_crc32c(uint32_t init, uint32_t crc) const;
     void zero(bool crc_reset = true);
     void zero(unsigned o, unsigned l, bool crc_reset = true);
     unsigned append_zeros(unsigned l);
