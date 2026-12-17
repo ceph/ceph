@@ -15,8 +15,10 @@
 #include <fcntl.h>
 #include <fstream>
 #include <future>
+#include <memory>
 #include <mutex>
 #include <pthread.h>
+#include <sched.h>
 #include <set>
 #include <signal.h>
 #include <sstream>
@@ -28,6 +30,7 @@
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 #include "include/ceph_assert.h"
@@ -256,14 +259,15 @@ static void child_check(bool cond, const char* what)
 }
 
 // Run body in a new process, and expect that the end of the process
-// agrees with predicate. The process does not share the state of this
-// process.
+// agrees with predicate, and that stderr agrees with regex. The process
+// does not share the state of this process.
 template <typename Predicate>
-static void expect_child_exit(void (*body)(), Predicate predicate)
+static void expect_child_exit(void (*body)(), Predicate predicate,
+                              const char* regex = "")
 {
   const std::string old_style = GTEST_FLAG_GET(death_test_style);
   GTEST_FLAG_SET(death_test_style, "threadsafe");
-  EXPECT_EXIT(run_child(body), predicate, "");
+  EXPECT_EXIT(run_child(body), predicate, regex);
   GTEST_FLAG_SET(death_test_style, old_style);
 }
 
@@ -937,6 +941,1003 @@ static void fork_child_starts_own_handler()
 TEST(AsyncSignalHandler, ForkChildStartsOwnHandler)
 {
   expect_clean_exit(fork_child_starts_own_handler);
+}
+
+// Tests of several callbacks for each signal (ceph::async_signal).
+
+using ceph::async_signal::add_handler;
+using ceph::async_signal::add_oneshot_handler;
+using ceph::async_signal::registration;
+using signal_info = ceph::async_signal::info;
+using names = std::vector<std::string>;
+
+// The names of the callbacks, in the order of their calls.
+class CallLog {
+public:
+  void add(const std::string& name) {
+    std::lock_guard l(m);
+    calls.push_back(name);
+    c.notify_all();
+  }
+  // Return the names, and start a new list.
+  names take() {
+    std::lock_guard l(m);
+    return std::exchange(calls, names());
+  }
+  // Wait until the list has count names or more. Return false at the time
+  // limit.
+  bool wait_for(size_t count) {
+    std::unique_lock l(m);
+    return c.wait_for(l, wait_limit, [&] { return calls.size() >= count; });
+  }
+private:
+  std::mutex m;
+  std::condition_variable c;
+  names calls;
+};
+
+static CallLog call_log;
+
+// Return a callback that adds name to call_log.
+static ceph::async_signal::callback log_call(const std::string& name)
+{
+  return [name](const signal_info&) { call_log.add(name); };
+}
+
+static void legacy_l1(int)
+{
+  call_log.add("L1");
+}
+
+static void legacy_l2(int)
+{
+  call_log.add("L2");
+}
+
+static Counter marker_calls;
+
+// Wait until the signal thread has dispatched each record that is in the
+// pipe now. The pipe keeps the order of the records. Do not call in a
+// callback.
+static void flush_signal_thread()
+{
+  registration marker = add_handler(SIGWINCH, [](const signal_info&) {
+    marker_calls.add();
+  });
+  const int target = marker_calls.get() + 1;
+  queue_async_signal(SIGWINCH);
+  child_check(marker_calls.wait_for(target), "the marker signal did not run");
+}
+
+// Queue a signal, and wait until its callbacks ran.
+static void queue_and_flush(int signum)
+{
+  queue_async_signal(signum);
+  flush_signal_thread();
+}
+
+static struct sigaction current_action(int signum)
+{
+  struct sigaction act;
+  child_check(sigaction(signum, nullptr, &act) == 0, "sigaction");
+  return act;
+}
+
+// True if the signal has the handler of the async signal handler.
+static bool hook_installed(int signum)
+{
+  const struct sigaction act = current_action(signum);
+  return (act.sa_flags & SA_SIGINFO) != 0;
+}
+
+// True if the signal has the default action.
+static bool default_action(int signum)
+{
+  const struct sigaction act = current_action(signum);
+  return !(act.sa_flags & SA_SIGINFO) && act.sa_handler == SIG_DFL;
+}
+
+// Check the flags of the installed handler.
+static void check_hook_flags(int signum, bool oneshot)
+{
+  const struct sigaction act = current_action(signum);
+  child_check(act.sa_flags & SA_SIGINFO, "SA_SIGINFO is not set");
+  child_check(!(act.sa_flags & SA_RESTART), "SA_RESTART is set");
+  child_check(!!(act.sa_flags & SA_RESETHAND) == oneshot,
+              "SA_RESETHAND does not agree with the mode");
+}
+
+// Write the log into a new temporary file. Return the path of the file.
+static std::string start_log_file()
+{
+  const char* tmpdir = getenv("TMPDIR");
+  std::string path = std::string(tmpdir ? tmpdir : "/tmp") +
+    "/unittest_signals_log.XXXXXX";
+  int fd = mkstemp(path.data());
+  child_check(fd >= 0, "mkstemp");
+  close(fd);
+  g_ceph_context->_log->set_log_file(path);
+  g_ceph_context->_log->reopen_log_file();
+  return path;
+}
+
+// Return the text of the log file, and remove the file.
+static std::string stop_log_file(const std::string& path)
+{
+  g_ceph_context->_log->flush();
+  const std::string log = read_file(path);
+  unlink(path.c_str());
+  return log;
+}
+
+// Return the number of log lines for a signal from a process.
+static size_t signal_log_lines(const std::string& log, int signum)
+{
+  return lines_with(log, std::string("received  signal: ") +
+                    sig_str(signum) + " from ").size();
+}
+
+static void callbacks_run_in_order()
+{
+  const std::string path = start_log_file();
+  init_async_signal_handler();
+  registration a = add_handler(SIGUSR1, log_call("A"));
+  registration b = add_handler(SIGUSR1, log_call("B"));
+  registration c = add_handler(SIGUSR1, log_call("C"));
+  registration d = add_handler(SIGUSR2, log_call("D"));
+  registration e = add_handler(SIGUSR2, log_call("E"));
+
+  child_check(kill(getpid(), SIGUSR1) == 0, "kill");
+  child_check(call_log.wait_for(3), "the callbacks of SIGUSR1 did not run");
+  flush_signal_thread();
+  child_check(call_log.take() == names{"A", "B", "C"},
+              "the callbacks of SIGUSR1 did not run once, in order");
+  queue_and_flush(SIGUSR2);
+  child_check(call_log.take() == names{"D", "E"},
+              "the callbacks of SIGUSR2 did not run once, in order");
+  shutdown_async_signal_handler();
+
+  const std::string log = stop_log_file(path);
+  child_check(signal_log_lines(log, SIGUSR1) == 1,
+              "not one log line for SIGUSR1");
+  child_check(signal_log_lines(log, SIGUSR2) == 1,
+              "not one log line for SIGUSR2");
+}
+
+TEST(AsyncSignalCallbacks, CallbacksRunInOrderWithOneLogLine)
+{
+  expect_clean_exit(callbacks_run_in_order);
+}
+
+static registration first;
+static registration second;
+static registration third;
+
+static void signal_with_no_callback()
+{
+  const std::string path = start_log_file();
+  init_async_signal_handler();
+  registration gated = add_handler(SIGUSR2, [](const signal_info&) {
+    gated_entered.add();
+    gate.wait();
+    usr2_calls.add();
+  });
+  first = add_handler(SIGUSR1, [](const signal_info&) {
+    call_log.add("A");
+    first.reset();
+  });
+  queue_async_signal(SIGUSR2);
+  child_check(gated_entered.wait_for(1), "the gated callback did not start");
+  // The signal thread waits at the gate. The two records of SIGUSR1 wait
+  // in the pipe. The first record removes the only callback.
+  queue_async_signal(SIGUSR1);
+  queue_async_signal(SIGUSR1);
+  gate.open();
+  flush_signal_thread();
+  child_check(call_log.take() == names{"A"},
+              "the callback did not run once");
+  child_check(!first, "the registration is not empty");
+  child_check(default_action(SIGUSR1), "SIGUSR1 has a handler");
+  gated.reset();
+  shutdown_async_signal_handler();
+
+  const std::string log = stop_log_file(path);
+  child_check(signal_log_lines(log, SIGUSR1) == 1,
+              "a signal with no callback has a log line");
+}
+
+TEST(AsyncSignalCallbacks, SignalWithNoCallbackHasNoLogLine)
+{
+  expect_clean_exit(signal_with_no_callback);
+}
+
+static void old_and_new_callbacks()
+{
+  init_async_signal_handler();
+  registration a = add_handler(SIGUSR1, log_call("A"));
+  register_async_signal_handler(SIGUSR1, legacy_l1);
+  registration b = add_handler(SIGUSR1, log_call("B"));
+  queue_and_flush(SIGUSR1);
+  child_check(call_log.take() == names{"A", "L1", "B"},
+              "the old callback is not at its position");
+
+  // A second registration of the old functions keeps the position.
+  register_async_signal_handler(SIGUSR1, legacy_l2);
+  queue_and_flush(SIGUSR1);
+  child_check(call_log.take() == names{"A", "L2", "B"},
+              "the replacement did not keep the position");
+
+  unregister_async_signal_handler(SIGUSR1, legacy_l2);
+  child_check(hook_installed(SIGUSR1), "SIGUSR1 has no handler");
+  queue_and_flush(SIGUSR1);
+  child_check(call_log.take() == names{"A", "B"},
+              "the old callback ran after unregister");
+
+  // A new registration of the old functions goes to the end.
+  register_async_signal_handler(SIGUSR1, legacy_l1);
+  queue_and_flush(SIGUSR1);
+  child_check(call_log.take() == names{"A", "B", "L1"},
+              "the new old callback is not at the end");
+
+  a.reset();
+  b.reset();
+  child_check(hook_installed(SIGUSR1), "SIGUSR1 has no handler");
+  unregister_async_signal_handler(SIGUSR1, legacy_l1);
+  child_check(default_action(SIGUSR1), "SIGUSR1 has a handler");
+  shutdown_async_signal_handler();
+}
+
+TEST(AsyncSignalCallbacks, OldAndNewCallbacksShareOrder)
+{
+  expect_clean_exit(old_and_new_callbacks);
+}
+
+static void removal_keeps_handler()
+{
+  init_async_signal_handler();
+  registration a = add_handler(SIGUSR1, log_call("A"));
+  check_hook_flags(SIGUSR1, false);
+  {
+    registration b = add_handler(SIGUSR1, log_call("B"));
+    queue_and_flush(SIGUSR1);
+    child_check(call_log.take() == names{"A", "B"}, "a callback did not run");
+  }
+  // A removal that is not the last one keeps the handler.
+  check_hook_flags(SIGUSR1, false);
+  queue_and_flush(SIGUSR1);
+  child_check(call_log.take() == names{"A"},
+              "the callback ran after its registration ended");
+
+  // Each registration installs the handler again.
+  struct sigaction dfl;
+  memset(&dfl, 0, sizeof(dfl));
+  dfl.sa_handler = SIG_DFL;
+  child_check(sigaction(SIGUSR1, &dfl, nullptr) == 0, "sigaction");
+  {
+    registration c = add_handler(SIGUSR1, log_call("C"));
+    check_hook_flags(SIGUSR1, false);
+  }
+  check_hook_flags(SIGUSR1, false);
+
+  // The last removal sets the default action.
+  a.reset();
+  child_check(default_action(SIGUSR1), "SIGUSR1 has a handler");
+
+  registration o = add_oneshot_handler(SIGUSR2, log_call("O"));
+  check_hook_flags(SIGUSR2, true);
+  o.reset();
+  child_check(default_action(SIGUSR2), "SIGUSR2 has a handler");
+  shutdown_async_signal_handler();
+}
+
+TEST(AsyncSignalCallbacks, RemovalKeepsHandlerUntilLast)
+{
+  expect_clean_exit(removal_keeps_handler);
+}
+
+static void registration_move()
+{
+  init_async_signal_handler();
+  registration empty;
+  child_check(!empty, "a new registration is not empty");
+  empty.reset();
+  child_check(!empty, "reset() changed an empty registration");
+
+  registration a = add_handler(SIGUSR1, log_call("A"));
+  child_check(static_cast<bool>(a), "the registration is empty");
+  registration moved(std::move(a));
+  child_check(!a, "a moved-from registration is not empty");
+  child_check(static_cast<bool>(moved), "the new registration is empty");
+  queue_and_flush(SIGUSR1);
+  child_check(call_log.take() == names{"A"}, "the moved callback did not run");
+
+  // Move assignment removes the callback of the target.
+  registration b = add_handler(SIGUSR1, log_call("B"));
+  b = std::move(moved);
+  child_check(!moved, "a moved-from registration is not empty");
+  child_check(static_cast<bool>(b), "the target registration is empty");
+  queue_and_flush(SIGUSR1);
+  child_check(call_log.take() == names{"A"},
+              "move assignment did not remove the old callback");
+
+  b.reset();
+  child_check(!b, "reset() did not make the registration empty");
+  child_check(default_action(SIGUSR1), "SIGUSR1 has a handler");
+  b.reset();
+  child_check(!b, "a second reset() changed the registration");
+
+  // Assignment of an empty registration removes the callback.
+  registration c = add_handler(SIGUSR1, log_call("C"));
+  c = registration();
+  child_check(!c, "the registration is not empty");
+  child_check(default_action(SIGUSR1), "SIGUSR1 has a handler");
+  shutdown_async_signal_handler();
+  child_check(call_log.take().empty(), "a removed callback ran");
+}
+
+TEST(AsyncSignalCallbacks, RegistrationMove)
+{
+  expect_clean_exit(registration_move);
+}
+
+static void callback_removes_itself()
+{
+  init_async_signal_handler();
+  first = add_handler(SIGUSR1, [](const signal_info&) {
+    call_log.add("A");
+    first.reset();
+  });
+  second = add_handler(SIGUSR1, log_call("B"));
+  queue_and_flush(SIGUSR1);
+  child_check(call_log.take() == names{"A", "B"}, "a callback did not run");
+  child_check(!first, "the registration is not empty");
+  queue_and_flush(SIGUSR1);
+  child_check(call_log.take() == names{"B"}, "the removed callback ran");
+  second.reset();
+  shutdown_async_signal_handler();
+}
+
+TEST(AsyncSignalCallbacks, CallbackRemovesItself)
+{
+  expect_clean_exit(callback_removes_itself);
+}
+
+static void callback_removes_later_callback()
+{
+  init_async_signal_handler();
+  first = add_handler(SIGUSR1, [](const signal_info&) {
+    call_log.add("A");
+    second.reset();
+  });
+  second = add_handler(SIGUSR1, log_call("B"));
+  third = add_handler(SIGUSR1, log_call("C"));
+  // The removed callback does not run for the signal of the removal.
+  queue_and_flush(SIGUSR1);
+  child_check(call_log.take() == names{"A", "C"},
+              "the removed callback ran for the same signal");
+  queue_and_flush(SIGUSR1);
+  child_check(call_log.take() == names{"A", "C"}, "the removed callback ran");
+  first.reset();
+  third.reset();
+  shutdown_async_signal_handler();
+}
+
+TEST(AsyncSignalCallbacks, CallbackRemovesLaterCallback)
+{
+  expect_clean_exit(callback_removes_later_callback);
+}
+
+static void callback_removes_earlier_callback()
+{
+  init_async_signal_handler();
+  first = add_handler(SIGUSR1, log_call("A"));
+  second = add_handler(SIGUSR1, [](const signal_info&) {
+    call_log.add("B");
+    first.reset();
+  });
+  queue_and_flush(SIGUSR1);
+  child_check(call_log.take() == names{"A", "B"}, "a callback did not run");
+  queue_and_flush(SIGUSR1);
+  child_check(call_log.take() == names{"B"}, "the removed callback ran");
+  second.reset();
+  shutdown_async_signal_handler();
+}
+
+TEST(AsyncSignalCallbacks, CallbackRemovesEarlierCallback)
+{
+  expect_clean_exit(callback_removes_earlier_callback);
+}
+
+static void callback_adds_callbacks()
+{
+  init_async_signal_handler();
+  first = add_handler(SIGUSR1, [](const signal_info&) {
+    call_log.add("A");
+    if (!second) {
+      second = add_handler(SIGUSR1, log_call("N"));
+      third = add_handler(SIGUSR2, log_call("O"));
+    }
+  });
+  // The new callback does not run for the signal that added it.
+  queue_and_flush(SIGUSR1);
+  child_check(call_log.take() == names{"A"},
+              "the new callback ran for the signal that added it");
+  queue_and_flush(SIGUSR1);
+  child_check(call_log.take() == names{"A", "N"},
+              "the new callback did not run");
+  queue_and_flush(SIGUSR2);
+  child_check(call_log.take() == names{"O"},
+              "the new callback of the other signal did not run");
+  first.reset();
+  second.reset();
+  third.reset();
+  shutdown_async_signal_handler();
+}
+
+TEST(AsyncSignalCallbacks, CallbackAddsCallbacks)
+{
+  expect_clean_exit(callback_adds_callbacks);
+}
+
+static Counter later_calls;
+
+static void reset_waits()
+{
+  init_async_signal_handler();
+  registration gated = add_handler(SIGUSR1, [](const signal_info&) {
+    gated_entered.add();
+    gate.wait();
+    usr1_calls.add();
+  });
+  registration later = add_handler(SIGUSR1, [](const signal_info&) {
+    later_calls.add();
+  });
+  queue_async_signal(SIGUSR1);
+  child_check(gated_entered.wait_for(1), "the callback did not start");
+
+  // The values are the numbers of calls of each callback when reset()
+  // returns.
+  std::promise<int> gated_returned;
+  std::future<int> gated_at_return = gated_returned.get_future();
+  std::promise<int> later_returned;
+  std::future<int> later_at_return = later_returned.get_future();
+  std::thread tg([&] {
+    gated.reset();
+    gated_returned.set_value(usr1_calls.get());
+  });
+  std::thread tl([&] {
+    later.reset();
+    later_returned.set_value(later_calls.get());
+  });
+  // reset() must not return while the callback waits at the gate. Give it
+  // time to return too early.
+  child_check(gated_at_return.wait_for(std::chrono::milliseconds(200)) ==
+              std::future_status::timeout,
+              "reset() returned while the callback ran");
+  gate.open();
+  child_check(gated_at_return.wait_for(wait_limit) ==
+              std::future_status::ready,
+              "reset() did not return after the callback");
+  child_check(later_at_return.wait_for(wait_limit) ==
+              std::future_status::ready,
+              "reset() of the later callback did not return");
+  tg.join();
+  tl.join();
+  child_check(gated_at_return.get() == 1,
+              "reset() returned before the callback ended");
+  // The later callback does not run after its reset() returned.
+  const int later_calls_at_return = later_at_return.get();
+  flush_signal_thread();
+  child_check(later_calls.get() == later_calls_at_return,
+              "the callback ran after reset() returned");
+  child_check(default_action(SIGUSR1), "SIGUSR1 has a handler");
+  shutdown_async_signal_handler();
+}
+
+TEST(AsyncSignalCallbacks, ResetWaitsForRunningCallback)
+{
+  expect_clean_exit(reset_waits);
+}
+
+static void oneshot_runs_all_callbacks()
+{
+  init_async_signal_handler();
+  registration a = add_oneshot_handler(SIGUSR1, log_call("A"));
+  registration b = add_oneshot_handler(SIGUSR1, log_call("B"));
+  check_hook_flags(SIGUSR1, true);
+  child_check(pthread_kill(pthread_self(), SIGUSR1) == 0, "pthread_kill");
+  child_check(call_log.wait_for(2), "the callbacks did not run");
+  child_check(call_log.take() == names{"A", "B"},
+              "the callbacks did not run in order");
+  // The default action of SIGUSR1 ends the process before pthread_kill()
+  // returns.
+  pthread_kill(pthread_self(), SIGUSR1);
+  child_check(false, "the second signal did not end the process");
+}
+
+TEST(AsyncSignalCallbacks, OneshotRunsAllCallbacks)
+{
+  expect_child_exit(oneshot_runs_all_callbacks,
+                    ::testing::KilledBySignal(SIGUSR1));
+}
+
+static constexpr const char* mixed_mode_text =
+  "a oneshot callback and a persistent callback cannot be registered";
+
+static void mixed_mode_new_new()
+{
+  init_async_signal_handler();
+  registration a = add_handler(SIGUSR1, log_call("A"));
+  registration b = add_oneshot_handler(SIGUSR1, log_call("B"));
+}
+
+static void mixed_mode_old_new()
+{
+  init_async_signal_handler();
+  register_async_signal_handler_oneshot(SIGUSR1, legacy_l1);
+  registration a = add_handler(SIGUSR1, log_call("A"));
+}
+
+static void mixed_mode_new_old()
+{
+  init_async_signal_handler();
+  registration a = add_oneshot_handler(SIGUSR1, log_call("A"));
+  register_async_signal_handler(SIGUSR1, legacy_l1);
+}
+
+TEST(AsyncSignalCallbacks, MixedModeAborts)
+{
+  expect_child_exit(mixed_mode_new_new, ::testing::KilledBySignal(SIGABRT),
+                    mixed_mode_text);
+  expect_child_exit(mixed_mode_old_new, ::testing::KilledBySignal(SIGABRT),
+                    mixed_mode_text);
+  expect_child_exit(mixed_mode_new_old, ::testing::KilledBySignal(SIGABRT),
+                    mixed_mode_text);
+}
+
+static void old_api_changes_mode()
+{
+  init_async_signal_handler();
+  register_async_signal_handler_oneshot(SIGUSR1, legacy_l1);
+  check_hook_flags(SIGUSR1, true);
+  // The old callback is alone, so the replacement can change the mode.
+  register_async_signal_handler(SIGUSR1, legacy_l2);
+  check_hook_flags(SIGUSR1, false);
+  child_check(pthread_kill(pthread_self(), SIGUSR1) == 0, "pthread_kill");
+  child_check(call_log.wait_for(1), "the callback did not run");
+  child_check(pthread_kill(pthread_self(), SIGUSR1) == 0, "pthread_kill");
+  child_check(call_log.wait_for(2), "the second signal did not run");
+  child_check(call_log.take() == names{"L2", "L2"}, "a callback did not run");
+  register_async_signal_handler_oneshot(SIGUSR1, legacy_l1);
+  check_hook_flags(SIGUSR1, true);
+  // A new callback of the same mode can join the old one.
+  registration a = add_oneshot_handler(SIGUSR1, log_call("A"));
+  a.reset();
+  unregister_async_signal_handler(SIGUSR1, legacy_l1);
+  child_check(default_action(SIGUSR1), "SIGUSR1 has a handler");
+  shutdown_async_signal_handler();
+}
+
+TEST(AsyncSignalCallbacks, OldApiChangesModeWhenAlone)
+{
+  expect_clean_exit(old_api_changes_mode);
+}
+
+static void add_without_init()
+{
+  registration a = add_handler(SIGUSR1, log_call("A"));
+}
+
+static void add_empty_callback()
+{
+  init_async_signal_handler();
+  registration a = add_handler(SIGUSR1, nullptr);
+}
+
+static void add_oneshot_empty_callback()
+{
+  init_async_signal_handler();
+  registration a = add_oneshot_handler(SIGUSR1,
+                                       ceph::async_signal::callback());
+}
+
+static void add_signal_too_large()
+{
+  init_async_signal_handler();
+  registration a = add_handler(32, log_call("A"));
+}
+
+static void add_negative_signal()
+{
+  init_async_signal_handler();
+  registration a = add_oneshot_handler(-1, log_call("A"));
+}
+
+TEST(AsyncSignalCallbacks, AddChecksArguments)
+{
+  const auto aborted = ::testing::KilledBySignal(SIGABRT);
+  expect_child_exit(add_without_init, aborted, "ceph_assert\\(g_signal_handler\\)");
+  expect_child_exit(add_empty_callback, aborted, "ceph_assert\\(cb\\)");
+  expect_child_exit(add_oneshot_empty_callback, aborted, "ceph_assert\\(cb\\)");
+  expect_child_exit(add_signal_too_large, aborted, "signum < num_signals");
+  expect_child_exit(add_negative_signal, aborted, "signum >= 0");
+}
+
+static std::mutex info_lock;
+static std::vector<signal_info> infos;
+
+// Keep the info, and count the call.
+static void keep_info(const signal_info& info)
+{
+  {
+    std::lock_guard l(info_lock);
+    infos.push_back(info);
+  }
+  if (info.signum == SIGUSR1) {
+    usr1_calls.add();
+  } else {
+    usr2_calls.add();
+  }
+}
+
+static std::vector<signal_info> take_infos()
+{
+  std::lock_guard l(info_lock);
+  return std::exchange(infos, std::vector<signal_info>());
+}
+
+static void callback_gets_info()
+{
+  init_async_signal_handler();
+  registration a = add_handler(SIGUSR1, keep_info);
+  child_check(kill(getpid(), SIGUSR1) == 0, "kill");
+  child_check(usr1_calls.wait_for(1), "the callback did not run");
+  queue_async_signal(SIGUSR1);
+  child_check(usr1_calls.wait_for(2), "the queued signal did not run");
+  const auto got = take_infos();
+  child_check(got.size() == 2, "not two calls");
+  child_check(got[0].signum == SIGUSR1, "kill: wrong signal number");
+  child_check(got[0].code == SI_USER, "kill: si_code is not SI_USER");
+  child_check(got[0].pid == getpid(), "kill: wrong sender PID");
+  child_check(got[0].uid == getuid(), "kill: wrong sender UID");
+  child_check(got[1].signum == SIGUSR1, "queue: wrong signal number");
+  child_check(got[1].code == SI_USER, "queue: si_code is not SI_USER");
+  child_check(got[1].pid == 0, "queue: the PID is not 0");
+  child_check(got[1].uid == 0, "queue: the UID is not 0");
+  shutdown_async_signal_handler();
+}
+
+TEST(AsyncSignalCallbacks, CallbackGetsSenderInfo)
+{
+  expect_clean_exit(callback_gets_info);
+}
+
+static void merged_signal_info()
+{
+  init_async_signal_handler();
+  registration gated = add_handler(SIGUSR1, [](const signal_info&) {
+    gated_entered.add();
+    gate.wait();
+    usr1_calls.add();
+  });
+  registration b = add_handler(SIGUSR2, keep_info);
+  queue_async_signal(SIGUSR1);
+  child_check(gated_entered.wait_for(1), "the gated callback did not start");
+  for (int i = 0; i < burst_signals; ++i) {
+    child_check(pthread_kill(pthread_self(), SIGUSR1) == 0, "pthread_kill");
+  }
+  // The pipe is full. The handler sets the pending bit of SIGUSR2.
+  child_check(pthread_kill(pthread_self(), SIGUSR2) == 0, "pthread_kill");
+  gate.open();
+  child_check(usr2_calls.wait_for(1), "SIGUSR2 was lost");
+  const auto got = take_infos();
+  child_check(got.size() == 1, "not one call");
+  child_check(got[0].signum == SIGUSR2, "wrong signal number");
+  child_check(got[0].code == SI_USER, "si_code is not SI_USER");
+  child_check(got[0].pid == 0, "the PID is not 0");
+  child_check(got[0].uid == 0, "the UID is not 0");
+  shutdown_async_signal_handler();
+}
+
+TEST(AsyncSignalCallbacks, MergedSignalHasNoSender)
+{
+  expect_clean_exit(merged_signal_info);
+}
+
+static void registration_outlives_shutdown()
+{
+  init_async_signal_handler();
+  registration a = add_handler(SIGUSR1, log_call("A"));
+  shutdown_async_signal_handler();
+  child_check(default_action(SIGUSR1), "SIGUSR1 has a handler");
+  a.reset();
+  child_check(!a, "the registration is not empty");
+
+  {
+    init_async_signal_handler();
+    registration b = add_handler(SIGUSR1, log_call("B"));
+    shutdown_async_signal_handler();
+    // The destructor runs after shutdown.
+  }
+
+  // A registration that lives until after the next start does not remove
+  // a new callback.
+  init_async_signal_handler();
+  registration old_reg = add_handler(SIGUSR1, log_call("old"));
+  shutdown_async_signal_handler();
+  init_async_signal_handler();
+  registration new_reg = add_handler(SIGUSR1, log_call("new"));
+  old_reg.reset();
+  child_check(!old_reg, "the old registration is not empty");
+  child_check(hook_installed(SIGUSR1), "the old registration removed the handler");
+  queue_and_flush(SIGUSR1);
+  child_check(call_log.take() == names{"new"},
+              "the old registration removed the new callback");
+  new_reg.reset();
+  child_check(default_action(SIGUSR1), "SIGUSR1 has a handler");
+  shutdown_async_signal_handler();
+}
+
+TEST(AsyncSignalCallbacks, RegistrationOutlivesShutdown)
+{
+  expect_clean_exit(registration_outlives_shutdown);
+}
+
+static void callback_with_captured_state()
+{
+  init_async_signal_handler();
+  auto token = std::make_shared<int>(0);
+  registration a = add_handler(SIGUSR1,
+    [n = 0, token](const signal_info&) mutable {
+      ++n;
+      call_log.add(std::to_string(n));
+    });
+  child_check(token.use_count() == 2, "the callback does not own the token");
+  queue_async_signal(SIGUSR1);
+  queue_async_signal(SIGUSR1);
+  queue_and_flush(SIGUSR1);
+  child_check(call_log.take() == names{"1", "2", "3"},
+              "the callback did not keep its state");
+  a.reset();
+  child_check(token.use_count() == 1, "reset() did not destroy the callback");
+
+  // A callback can own a registration. The removal of the callback then
+  // removes that registration too.
+  {
+    auto inner = std::make_shared<registration>(
+      add_handler(SIGUSR2, log_call("I")));
+    registration outer = add_handler(SIGUSR1,
+      [inner](const signal_info&) { call_log.add("O"); });
+    inner = nullptr;
+    child_check(hook_installed(SIGUSR2), "SIGUSR2 has no handler");
+    outer.reset();
+    child_check(default_action(SIGUSR2),
+                "the registration in the callback stays");
+  }
+  // The same at shutdown.
+  auto inner = std::make_shared<registration>(
+    add_handler(SIGUSR2, log_call("I")));
+  registration outer = add_handler(SIGUSR1,
+    [inner](const signal_info&) { call_log.add("O"); });
+  inner = nullptr;
+  shutdown_async_signal_handler();
+  child_check(default_action(SIGUSR2), "SIGUSR2 has a handler");
+  child_check(call_log.take().empty(), "a callback ran");
+}
+
+TEST(AsyncSignalCallbacks, CallbackKeepsCapturedState)
+{
+  expect_clean_exit(callback_with_captured_state);
+}
+
+// Record the start, wait at the gate, then count the call.
+static void gated_callback(const signal_info&)
+{
+  gated_entered.add();
+  gate.wait();
+  usr1_calls.add();
+}
+
+static void replace_during_dispatch()
+{
+  init_async_signal_handler();
+  registration gated = add_handler(SIGUSR1, gated_callback);
+  register_async_signal_handler(SIGUSR1, legacy_l1);
+  queue_async_signal(SIGUSR1);
+  child_check(gated_entered.wait_for(1), "the gated callback did not start");
+  // The signal thread waits in the first callback of the signal. Replace
+  // the old callback, which the dispatch has not called yet.
+  register_async_signal_handler(SIGUSR1, legacy_l2);
+  gate.open();
+  flush_signal_thread();
+  child_check(call_log.take() == names{"L2"},
+              "the replacement did not run for the current signal");
+  unregister_async_signal_handler(SIGUSR1, legacy_l2);
+  gated.reset();
+  shutdown_async_signal_handler();
+}
+
+TEST(AsyncSignalCallbacks, OldApiReplacementRunsInCurrentDispatch)
+{
+  expect_clean_exit(replace_during_dispatch);
+}
+
+// Records the thread that destroys it.
+struct DestroyMark {
+  ~DestroyMark() {
+    std::lock_guard l(lock);
+    thread = pthread_self();
+  }
+  static std::mutex lock;
+  static pthread_t thread;
+};
+std::mutex DestroyMark::lock;
+pthread_t DestroyMark::thread;
+
+// The number of times that reset_destroys_callback() examines the order.
+static constexpr int destroy_rounds = 5000;
+
+static void reset_destroys_callback()
+{
+#if defined(__linux__)
+  // Run all threads on one CPU. The thread that the signal thread wakes
+  // can then run before the signal thread continues. A defect that
+  // releases the callback in the signal thread after the wake-up then
+  // shows more often.
+  cpu_set_t cpus;
+  CPU_ZERO(&cpus);
+  CPU_SET(sched_getcpu(), &cpus);
+  child_check(sched_setaffinity(0, sizeof(cpus), &cpus) == 0,
+              "sched_setaffinity");
+#endif
+  init_async_signal_handler();
+  for (int round = 1; round <= destroy_rounds; ++round) {
+    gate.close();
+    auto mark = std::make_shared<DestroyMark>();
+    std::weak_ptr<DestroyMark> watch = mark;
+    // The callback holds the only reference to the mark.
+    registration gated = add_handler(SIGUSR1,
+      [mark = std::move(mark)](const signal_info& info) {
+        gated_callback(info);
+      });
+    queue_async_signal(SIGUSR1);
+    child_check(gated_entered.wait_for(round), "the callback did not start");
+
+    // The value is true if the callback object is destroyed when reset()
+    // returns.
+    std::promise<bool> returned;
+    std::future<bool> destroyed_at_return = returned.get_future();
+    std::thread t([&] {
+      gated.reset();
+      returned.set_value(watch.expired());
+    });
+    const pthread_t remover = t.native_handle();
+    // The removal sets the default action under the lock, and then waits
+    // for the callback.
+    const auto deadline = std::chrono::steady_clock::now() + wait_limit;
+    while (!default_action(SIGUSR1) &&
+           std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::yield();
+    }
+    child_check(default_action(SIGUSR1), "reset() did not remove the callback");
+    child_check(destroyed_at_return.wait_for(std::chrono::seconds(0)) ==
+                std::future_status::timeout,
+                "reset() returned while the callback ran");
+    gate.open();
+    child_check(destroyed_at_return.wait_for(wait_limit) ==
+                std::future_status::ready,
+                "reset() did not return after the callback");
+    t.join();
+    child_check(destroyed_at_return.get(),
+                "the callback object lives after reset() returned");
+    std::lock_guard l(DestroyMark::lock);
+    child_check(pthread_equal(DestroyMark::thread, remover),
+                "a different thread destroyed the callback object");
+  }
+  shutdown_async_signal_handler();
+}
+
+TEST(AsyncSignalCallbacks, ResetDestroysCallbackBeforeReturn)
+{
+  expect_clean_exit(reset_destroys_callback);
+}
+
+static void unregister_without_old_callback()
+{
+  init_async_signal_handler();
+  registration a = add_handler(SIGUSR1, log_call("A"));
+  unregister_async_signal_handler(SIGUSR1, legacy_l1);
+}
+
+static void unregister_other_function()
+{
+  init_async_signal_handler();
+  registration a = add_handler(SIGUSR1, log_call("A"));
+  register_async_signal_handler(SIGUSR1, legacy_l1);
+  unregister_async_signal_handler(SIGUSR1, legacy_l2);
+}
+
+TEST(AsyncSignalCallbacks, UnregisterChecksOldCallback)
+{
+  const auto aborted = ::testing::KilledBySignal(SIGABRT);
+  expect_child_exit(unregister_without_old_callback, aborted,
+                    "ceph_assert\\(legacy != entries.end\\(\\)\\)");
+  expect_child_exit(unregister_other_function, aborted,
+                    "ceph_assert\\(legacy->legacy == handler\\)");
+}
+
+static void two_removals_wait()
+{
+  init_async_signal_handler();
+  registration gated = add_handler(SIGUSR1, gated_callback);
+  register_async_signal_handler(SIGUSR1, legacy_l1);
+  queue_async_signal(SIGUSR1);
+  child_check(gated_entered.wait_for(1), "the callback did not start");
+
+  // The values are the numbers of finished calls of the gated callback
+  // when each removal returns.
+  std::promise<int> first_returned;
+  std::future<int> first_at_return = first_returned.get_future();
+  std::promise<int> second_returned;
+  std::future<int> second_at_return = second_returned.get_future();
+  std::thread t1([&] {
+    gated.reset();
+    first_returned.set_value(usr1_calls.get());
+  });
+  std::thread t2([&] {
+    unregister_async_signal_handler(SIGUSR1, legacy_l1);
+    second_returned.set_value(usr1_calls.get());
+  });
+  child_check(first_at_return.wait_for(std::chrono::milliseconds(200)) ==
+              std::future_status::timeout,
+              "reset() returned while the callback ran");
+  child_check(second_at_return.wait_for(std::chrono::seconds(0)) ==
+              std::future_status::timeout,
+              "unregister returned while the callback ran");
+  gate.open();
+  child_check(first_at_return.wait_for(wait_limit) ==
+              std::future_status::ready,
+              "reset() did not return after the callback");
+  child_check(second_at_return.wait_for(wait_limit) ==
+              std::future_status::ready,
+              "unregister did not return after the callback");
+  t1.join();
+  t2.join();
+  child_check(first_at_return.get() == 1,
+              "reset() returned before the callback ended");
+  child_check(second_at_return.get() == 1,
+              "unregister returned before the callback ended");
+  child_check(default_action(SIGUSR1), "SIGUSR1 has a handler");
+  shutdown_async_signal_handler();
+}
+
+TEST(AsyncSignalCallbacks, TwoRemovalsWaitForRunningCallback)
+{
+  expect_clean_exit(two_removals_wait);
+}
+
+static void add_from_other_thread_during_dispatch()
+{
+  init_async_signal_handler();
+  registration gated = add_handler(SIGUSR1, gated_callback);
+  queue_async_signal(SIGUSR1);
+  child_check(gated_entered.wait_for(1), "the callback did not start");
+  // The signal thread waits in the callback. This thread is a different
+  // thread.
+  registration added = add_handler(SIGUSR1, log_call("N"));
+  gate.open();
+  flush_signal_thread();
+  child_check(call_log.take().empty(),
+              "the new callback ran for the current signal");
+  queue_and_flush(SIGUSR1);
+  child_check(call_log.take() == names{"N"},
+              "the new callback did not run for the next signal");
+  shutdown_async_signal_handler();
+}
+
+TEST(AsyncSignalCallbacks, AddDuringDispatchWaitsForNextSignal)
+{
+  expect_clean_exit(add_from_other_thread_during_dispatch);
 }
 
 using ceph::signal_safe::text;
