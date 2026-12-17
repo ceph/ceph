@@ -2,6 +2,10 @@
  OpenID Connect Provider in RGW
 ================================
 
+.. meta::
+   :description: The OpenID Connect (OIDC) provider entity in the Ceph Object Gateway (RGW): account and global scopes, the radosgw-admin oidc-provider commands, role trust policy formats and the REST API calls.
+   :ceph-page-type: reference
+
 An entity describing the OpenID Connect Provider needs to be created in RGW, in order to establish trust between the two.
 
 OIDC providers can be created at two scopes:
