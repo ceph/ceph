@@ -120,12 +120,18 @@ public:
       bool is_weak) {
     LOG_PREFIX(Cache::create_transaction);
 
-    if (!borrowed_mutating_extents.empty()) {
-      materialize_all_borrowed_extents();
-    }
     if (src == Transaction::src_t::READ) {
       ++active_read_transactions;
+      if (is_weak) {
+        ++active_weak_read_transactions;
+        if (!borrowed_mutating_extents.empty()) {
+          materialize_all_borrowed_extents();
+        }
+      }
     } else {
+      if (!borrowed_mutating_extents.empty()) {
+        materialize_all_borrowed_extents();
+      }
       ++active_write_transactions;
     }
 
@@ -155,6 +161,7 @@ public:
     if (ref->is_borrowed_buffer()) {
       undo_and_release_borrowed_extent(*ref);
     }
+    assert(!ref->is_buffer_borrowed());
     t.add_present_to_retired_set(ref);
   }
 
@@ -605,6 +612,9 @@ public:
       } else {
         // stable from trans-view
         assert(!p_extent->is_pending_in_trans(t.get_trans_id()));
+        if (t.get_src() == Transaction::src_t::READ) {
+          t.reader_track(p_extent);
+        }
       }
     } else {
       assert(!extent->is_pending_io() || extent->is_exist_clean());
@@ -1960,8 +1970,10 @@ private:
   // metadata journal delta commit.
   const bool delta_crc_check;
   size_t active_read_transactions = 0;
+  size_t active_weak_read_transactions = 0;
   size_t active_write_transactions = 0;
   std::vector<CachedExtentRef> borrowed_mutating_extents;
+  crimson::common::UndoArena undo_arena;
 
   void materialize_all_borrowed_extents();
   void undo_and_release_borrowed_extent(CachedExtent &ext);

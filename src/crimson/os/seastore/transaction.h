@@ -531,6 +531,7 @@ public:
   ~Transaction() {
     get_handle().exit();
     on_destruct(*this);
+    release_reader_extents();
     invalidate_clear_write_set();
     views.clear();
   }
@@ -737,9 +738,19 @@ private:
     }
     // consecutive accesses to the same extent are common
     if (!reader_extents.empty() && reader_extents.back() == ref) {
+      assert(!ref->is_buffer_borrowed());
       return;
     }
+    ref->materialize_if_borrowed();
+    ref->inc_active_reader();
     reader_extents.emplace_back(std::move(ref));
+  }
+
+  void release_reader_extents() {
+    for (auto &e : reader_extents) {
+      e->dec_active_reader();
+    }
+    reader_extents.clear();
   }
 
   const uint64_t *invalidation_epoch = nullptr;

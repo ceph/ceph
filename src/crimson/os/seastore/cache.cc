@@ -1122,12 +1122,13 @@ void Cache::undo_and_release_borrowed_extent(CachedExtent &ext)
 {
   assert(ext.is_borrowed_buffer());
   auto prior = ext.get_prior_instance();
-  assert(prior);
+  assert(prior && prior->borrowed_by == &ext);
   ext.undo_borrowed_mutations(prior->get_bptr().c_str());
+  prior->borrowed_by = nullptr;
   ext.clear_borrowed_undo();
   ext.borrowed_buffer = false;
   std::erase_if(borrowed_mutating_extents, [&ext](const CachedExtentRef &e) {
-    return e.get() == &ext;
+    return e.get() == &ext || !e->is_borrowed_buffer();
   });
 }
 
@@ -1138,6 +1139,10 @@ void Cache::on_transaction_destruct(Transaction& t)
   if (t.get_src() == Transaction::src_t::READ) {
     assert(active_read_transactions > 0);
     --active_read_transactions;
+    if (t.is_weak()) {
+      assert(active_weak_read_transactions > 0);
+      --active_weak_read_transactions;
+    }
   } else {
     assert(active_write_transactions > 0);
     --active_write_transactions;
@@ -1147,6 +1152,9 @@ void Cache::on_transaction_destruct(Transaction& t)
           undo_and_release_borrowed_extent(*ext);
         }
       }
+      std::erase_if(borrowed_mutating_extents, [&t](const CachedExtentRef &e) {
+        return e->t == &t;
+      });
     }
   }
   if (t.get_src() == Transaction::src_t::READ) {
@@ -1162,6 +1170,7 @@ void Cache::on_transaction_destruct(Transaction& t)
       if (t.get_num_reader_extents() > LARGE_READER_EXTENTS) {
         ++stats.large_read_trans;
       }
+      t.release_reader_extents();
     }
 
     // read transaction won't have non-read efforts
@@ -1418,9 +1427,11 @@ CachedExtentRef Cache::duplicate_for_write(
   CachedExtentRef ret;
   const bool can_borrow =
     !booting &&
-    active_read_transactions == 0 &&
+    active_weak_read_transactions == 0 &&
     active_write_transactions == 1 &&
     t.get_src() == Transaction::src_t::MUTATE &&
+    i->get_active_readers() == 0 &&
+    !i->is_buffer_borrowed() &&
     !i->is_pending_io() &&
     !is_root_type(i->get_type()) &&
     i->get_length() > 0 &&
@@ -1450,6 +1461,9 @@ CachedExtentRef Cache::duplicate_for_write(
 
   ret->version++;
   ret->state = CachedExtent::extent_state_t::MUTATION_PENDING;
+  if (ret->is_borrowed_buffer()) {
+    i->borrowed_by = ret.get();
+  }
   if (i->is_logical()) {
     auto& stable_extent = static_cast<LogicalCachedExtent&>(*i);
     assert(ret->is_logical());
@@ -1494,6 +1508,9 @@ record_t Cache::prepare_record(
   io_stat_t delta_stat;
   for (auto &i: t.mutated_block_list) {
     if (i->is_borrowed_buffer()) {
+      if (i->prior_instance && i->prior_instance->borrowed_by == i.get()) {
+        i->prior_instance->borrowed_by = nullptr;
+      }
       i->clear_borrowed_undo();
       i->borrowed_buffer = false;
     }
@@ -2282,6 +2299,7 @@ Cache::close_ertr::future<> Cache::close()
   assert(borrowed_mutating_extents.empty());
   assert(active_write_transactions == 0);
   assert(active_read_transactions == 0);
+  assert(active_weak_read_transactions == 0);
   root.reset();
   laddr_index_clear();
   clear_dirty();

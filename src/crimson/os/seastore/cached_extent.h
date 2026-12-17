@@ -229,6 +229,12 @@ class CachedExtent
 
   uint32_t last_committed_crc = 0;
   bool borrowed_buffer = false;
+  // On a stable prior_instance, points to the MUTATION_PENDING child that
+  // currently borrows this extent's bufferptr (nullptr otherwise).
+  CachedExtent *borrowed_by = nullptr;
+  // Number of live validated READ transactions referencing this extent in
+  // Transaction::reader_extents.
+  uint32_t active_readers = 0;
 
   // Points at the prior stable version while in state MUTATION_PENDING
   // or is rewriting (in state INITIAL_WRITE_PENDING).
@@ -296,10 +302,36 @@ public:
     return borrowed_buffer;
   }
 
+  bool is_buffer_borrowed() const {
+    return borrowed_by != nullptr;
+  }
+
+  uint32_t get_active_readers() const {
+    return active_readers;
+  }
+
+  void inc_active_reader() {
+    ++active_readers;
+  }
+
+  void dec_active_reader() {
+    assert(active_readers > 0);
+    --active_readers;
+  }
+
+  /// If a MUTATION_PENDING child currently borrows this stable extent's
+  /// buffer, lazily materialize this extent's pre-mutation buffer now.
+  void materialize_if_borrowed() {
+    if (__builtin_expect(borrowed_by != nullptr, 0)) {
+      borrowed_by->detach_borrowed_buffer();
+    }
+  }
+
   /// Materialize prior_instance's buffer with undo replayed and detach from
-  /// borrowed-buffer mode. Used when a concurrent transaction arrives or when
-  /// a ParentNode is about to shift keys/indices (insert/remove/replace) that
-  /// prior_instance's children[] array depends on.
+  /// borrowed-buffer mode. Used when a concurrent reader accesses prior, when
+  /// another write/weak transaction arrives, or when a ParentNode is about to
+  /// shift keys/indices (insert/remove/replace) that prior_instance's
+  /// children[] array depends on.
   void detach_borrowed_buffer() {
     if (!borrowed_buffer) {
       return;
@@ -310,6 +342,9 @@ public:
     get_bptr().copy_out(0, get_length(), nbp.c_str());
     undo_borrowed_mutations(nbp.c_str());
     prior->set_bptr(std::move(nbp));
+    if (prior->borrowed_by == this) {
+      prior->borrowed_by = nullptr;
+    }
     clear_borrowed_undo();
     borrowed_buffer = false;
   }

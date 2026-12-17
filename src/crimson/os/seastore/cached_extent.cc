@@ -119,6 +119,9 @@ bool trans_spec_view_t::cmp_t::operator()(
 
 CachedExtent::~CachedExtent()
 {
+  assert(!borrowed_buffer);
+  assert(borrowed_by == nullptr);
+  assert(active_readers == 0);
   if (parent_index) {
     assert(is_linked_to_index());
     parent_index->erase(*this);
