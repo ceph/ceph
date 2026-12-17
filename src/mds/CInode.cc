@@ -223,6 +223,7 @@ ostream& operator<<(ostream& out, const CInode& in)
   if (in.is_ephemeral_dist()) out << " DISTEPHEMERALPIN";
   if (in.is_ephemeral_rand()) out << " RANDEPHEMERALPIN";
   if (in.state_test(CInode::STATE_DISTTREELARGE)) out << " DISTTREELARGE";
+  if (in.state_test(CInode::STATE_DFTUNSCATTERED)) out << " DFTUNSCATTERED";
   if (in.is_freezing_inode()) out << " FREEZING=" << in.auth_pin_freeze_allowance;
   if (in.is_frozen_inode()) out << " FROZEN";
   if (in.is_frozen_auth_pin()) out << " FROZEN_AUTHPIN";

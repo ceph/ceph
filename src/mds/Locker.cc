@@ -5501,6 +5501,24 @@ void Locker::scatter_eval(ScatterLock *lock, bool *need_issue)
 
   CInode *in = static_cast<CInode*>(lock->get_parent());
   if (lock->get_type() == CEPH_LOCK_IDFT &&
+      in->state_test(CInode::STATE_DFTUNSCATTERED)) {
+    if (lock->get_state() != LOCK_MIX || !in->is_replicated()) {
+      // the tree goes to the replicas with the state they get next
+      in->state_clear(CInode::STATE_DFTUNSCATTERED);
+    } else if (!lock->is_wrlocked()) {
+      // We split or merged our own dirfrags in MIX.  Only the replicas
+      // of those dirfrags got the new tree, and the lock may stay in MIX
+      // for good on this subtree root, so the others would keep the old
+      // tree.  Gather the lock: the rescatter below then carries the new
+      // tree to every replica.
+      in->state_clear(CInode::STATE_DFTUNSCATTERED);
+      dout(10) << "scatter_eval dirfragtree changed in mix, gathering "
+               << *lock << " on " << *in << dendl;
+      simple_lock(lock, need_issue);
+      return;
+    }
+  }
+  if (lock->get_type() == CEPH_LOCK_IDFT &&
       lock->get_state() == LOCK_LOCK &&
       !lock->is_rdlocked() &&
       !lock->is_dirty_or_flushing() &&

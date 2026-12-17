@@ -12864,6 +12864,9 @@ void MDCache::dispatch_fragment_dir(const MDRequestRef& mdr, bool abort_if_freez
     pi.inode->version = diri->pre_dirty();
     predirty_journal_parents(mdr, &le->metablob, diri, 0, PREDIRTY_PRIMARY);
     journal_dirty_inode(mdr.get(), &le->metablob, diri);
+    // In MIX the replicas do not get the new tree, see scatter_eval()
+    if (diri->dirfragtreelock.get_state() == LOCK_MIX && diri->is_replicated())
+      diri->state_set(CInode::STATE_DFTUNSCATTERED);
   } else {
     mds->locker->mark_updated_scatterlock(&diri->dirfragtreelock);
     mdr->ls->dirty_dirfrag_dirfragtree.push_back(&diri->item_dirty_dirfrag_dirfragtree);
