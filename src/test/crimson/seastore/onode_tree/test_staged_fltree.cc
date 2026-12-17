@@ -203,6 +203,87 @@ TEST_F(a_basic_test_t, 2_node_sizes)
   });
 }
 
+// A level-tail internal node with no keyed slots still has its tail child.
+// lower_bound() must follow that child instead of asserting keys() != 0.
+template <typename NodeT>
+void check_empty_internal_tail_lower_bound(context_t c)
+{
+  constexpr match_stage_t stage = NodeT::STAGE;
+  auto fresh = INTR_WITH_PARAM(NodeT::allocate, c, true, 1u).unsafe_get();
+  ASSERT_TRUE(fresh.impl->is_keys_empty());
+  ASSERT_TRUE(fresh.impl->is_level_tail());
+  const laddr_t tail = laddr_t::from_raw_uint(0x5a5a);
+  fresh.mut.copy_in_absolute(
+      const_cast<laddr_packed_t*>(fresh.impl->get_tail_value()), tail);
+
+  auto expect_tail = [&](MatchHistory& history) {
+    auto result = fresh.impl->lower_bound(
+        key_hobj_t(make_ghobj(1, 2, 3, "ns", "oid", 4, 5)), history);
+    EXPECT_TRUE(result.is_end());
+    ASSERT_NE(result.p_value, nullptr);
+    EXPECT_TRUE(result.p_value->value == tail);
+    EXPECT_EQ(result.mstat, MSTAT_END);
+  };
+
+  {
+    MatchHistory history;
+    expect_tail(history);
+    if constexpr (stage == STAGE_TOP) {
+      ASSERT_TRUE(history.get<stage>().has_value());
+      EXPECT_EQ(*history.get<stage>(), MatchKindCMP::GT);
+    } else {
+      EXPECT_FALSE(history.get<stage>().has_value());
+    }
+  }
+  {
+    MatchHistory history;
+    if constexpr (stage <= STAGE_STRING) {
+      history.set<STAGE_LEFT>(MatchKindCMP::EQ);
+    }
+    if constexpr (stage == STAGE_RIGHT) {
+      history.set<STAGE_STRING>(MatchKindCMP::EQ);
+    }
+    expect_tail(history);
+    ASSERT_TRUE(history.get<stage>().has_value());
+    EXPECT_EQ(*history.get<stage>(), MatchKindCMP::GT);
+  }
+  {
+    MatchHistory history;
+    if constexpr (stage <= STAGE_STRING) {
+      history.set<STAGE_LEFT>(MatchKindCMP::EQ);
+    }
+    if constexpr (stage == STAGE_RIGHT) {
+      history.set<STAGE_STRING>(MatchKindCMP::EQ);
+    }
+    history.set<stage>(MatchKindCMP::EQ);
+    expect_tail(history);
+    EXPECT_EQ(*history.get<stage>(), MatchKindCMP::EQ);
+  }
+}
+
+TEST_F(a_basic_test_t, empty_internal_tail_lower_bound)
+{
+  run_async([] {
+    auto nm = NodeExtentManager::create_dummy(IS_DUMMY_SYNC);
+    auto t = make_test_transaction();
+    ValueBuilderImpl<UnboundedValue> vb;
+    context_t c{*nm, vb, *t};
+    check_empty_internal_tail_lower_bound<InternalNode0>(c);
+    if (::testing::Test::HasFatalFailure()) {
+      return;
+    }
+    check_empty_internal_tail_lower_bound<InternalNode1>(c);
+    if (::testing::Test::HasFatalFailure()) {
+      return;
+    }
+    check_empty_internal_tail_lower_bound<InternalNode2>(c);
+    if (::testing::Test::HasFatalFailure()) {
+      return;
+    }
+    check_empty_internal_tail_lower_bound<InternalNode3>(c);
+  });
+}
+
 struct b_dummy_tree_test_t : public seastar_test_suite_t {
   TransactionRef ref_t;
   std::unique_ptr<UnboundedBtree> tree;
