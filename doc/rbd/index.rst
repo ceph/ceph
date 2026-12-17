@@ -36,6 +36,7 @@ To use Ceph Block Devices, you must have access to a running Ceph cluster.
    Basic Commands <rados-rbd-cmds>
    Operations <rbd-operations>
    Integrations <rbd-integrations>
+   Troubleshooting <rbd-troubleshooting>
    Manpages <man/index>
    APIs <api/index>
 
@@ -109,6 +110,8 @@ To use Ceph Block Devices, you must have access to a running Ceph cluster.
 
 .. rubric:: Look Up
 
+- :ref:`Block Device Troubleshooting <rbd-troubleshooting>`: look up an error
+  or behavior by what you see, with its cause and its fix.
 - :doc:`rbd-config-ref`: the ``librbd`` options, including RBD caching, and
   the image features.
 - :doc:`Manpages <man/index>`: ``rbd``, ``rbd-nbd``, ``rbdmap``, and the

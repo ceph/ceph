@@ -35,9 +35,12 @@ up, run it, fix it, and look up its settings.
   </rbd/rbd-mirroring>`, :doc:`Image Live-Migration
   </rbd/rbd-live-migration>`, and :doc:`Image Encryption
   </rbd/rbd-encryption>`: protect, move, and encrypt images.
-- **Troubleshoot.** There is no Block troubleshooting page. For a first
-  image, see the Troubleshooting section of :ref:`quick-rbd`; for the
-  cluster under it, see :ref:`rados_troubleshooting`.
+- **Troubleshoot.** :ref:`Block Device Troubleshooting
+  <rbd-troubleshooting>`: an error or behavior from ``rbd``, the kernel
+  client, ``rbd-nbd``, QEMU, mirroring, or an NVMe-oF gateway, with its
+  cause and fix. For a first image, see the Troubleshooting section of
+  :ref:`quick-rbd`; for the cluster under it, see
+  :ref:`rados_troubleshooting`.
 - **Look Up.** :ref:`librbd Settings and Image Features <rbd-config-ref>`:
   the ``librbd`` options and the image features. :doc:`Ceph Block Device
   Manpages </rbd/man/index>`: ``rbd``, ``rbd-nbd``, ``rbdmap``, and the
