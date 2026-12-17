@@ -1044,6 +1044,10 @@ struct purged_range_t {
 void SnapMapper::Scrubber::run()
 {
   dout(10) << __func__ << dendl;
+  if (should_abort()) {
+    dout(10) << __func__ << " aborted" << dendl;
+    return;
+  }
 
   // Collect the purged_snaps rows up front, then walk the mapping keys
   // once: O(M log P) instead of a fresh purged_snaps omap walk per
@@ -1063,7 +1067,7 @@ void SnapMapper::Scrubber::run()
       .seek_type = ObjectStore::omap_iter_seek_t::UPPER_BOUND
     },
     [this, &purged] (std::string_view key, std::string_view value) mutable {
-      if (!_parse_p(key, value)) {
+      if (should_abort() || !_parse_p(key, value)) {
         return ObjectStore::omap_iter_ret_t::STOP;
       }
       purged.push_back({pool, begin, end});
@@ -1071,6 +1075,10 @@ void SnapMapper::Scrubber::run()
     });
   if (result < 0) {
     derr << "omap_iterate() on purged_snaps_hoid returns " << result << dendl;
+    return;
+  }
+  if (aborted) {
+    dout(10) << __func__ << " aborted" << dendl;
     return;
   }
   if (purged.empty()) {
@@ -1098,7 +1106,7 @@ void SnapMapper::Scrubber::run()
       .seek_type = ObjectStore::omap_iter_seek_t::UPPER_BOUND
     },
     [this, &purged] (std::string_view key, std::string_view value) mutable {
-      if (!_parse_m(key, value)) {
+      if (should_abort() || !_parse_m(key, value)) {
         return ObjectStore::omap_iter_ret_t::STOP;
       }
       // O(log P): the merged rows are disjoint, so the last row that
@@ -1135,6 +1143,7 @@ void SnapMapper::Scrubber::run()
       }
       return ObjectStore::omap_iter_ret_t::NEXT;
     });
-  dout(10) << __func__ << " end, found " << stray.size() << " stray" << dendl;
+  dout(10) << __func__ << (aborted ? " aborted" : " end") << ", found "
+	   << stray.size() << " stray" << dendl;
 }
 #endif // !WITH_CRIMSON
