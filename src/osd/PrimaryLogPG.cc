@@ -16927,14 +16927,11 @@ void PrimaryLogPG::handle_pool_migration_copy_failure(hobject_t oid, int r, bool
     }
 
     // Release any clones whose copies completed but whose source-pool deletions were deferred
-    for (auto &[head, copied_clone] : pool_migration_copied_clones) {
-      for (const auto &copied_clone : copied_clone) {
-        pool_migrations_in_flight.erase(copied_clone);
-        auto ri = recovering.find(copied_clone);
-        if (ri != recovering.end()) {
-          recovering.erase(ri);
-          dout(20) << __func__ << " releasing deferred-delete clone " << copied_clone << dendl;
-        }
+    for (const auto &[head, clones] : pool_migration_copied_clones) {
+      for (const auto &clone : clones) {
+        dout(20) << __func__ << " releasing deferred-delete clone " << clone << dendl;
+        pool_migrations_in_flight.erase(clone);
+        release_recovering(clone);
       }
     }
     pool_migration_copied_clones.clear();
