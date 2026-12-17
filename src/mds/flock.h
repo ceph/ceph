@@ -128,6 +128,11 @@ public:
   void decode(ceph::bufferlist::const_iterator& bl);
   void dump(ceph::Formatter *f) const;
   static std::list<ceph_lock_state_t> generate_test_instances();
+  // for an inode moved to another rank of the process; nothing may wait
+  void set_global_waiters(ceph_lock_waiters_t *w) {
+    ceph_assert(waiting_locks.empty());
+    global_waiting_locks = w;
+  }
   bool empty() const {
     return held_locks.empty() && waiting_locks.empty() &&
 	   client_held_lock_counts.empty() &&

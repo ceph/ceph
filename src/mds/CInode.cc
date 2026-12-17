@@ -3719,6 +3719,20 @@ void CInode::clear_client_caps_after_export()
   }
 }
 
+void CInode::clear_client_caps_for_move()
+{
+  // removing a cap drops the client's file locks, which move with the inode
+  auto fcntl = fcntl_locks;
+  auto flock = flock_locks;
+  fcntl_locks = flock_locks = nullptr;
+  while (!client_caps.empty())
+    remove_client_cap(client_caps.begin()->first);
+  fcntl_locks = fcntl;
+  flock_locks = flock;
+  loner_cap = -1;
+  want_loner_cap = -1;
+}
+
 void CInode::export_client_caps(map<client_t,Capability::Export>& cl)
 {
   for (const auto &p : client_caps) {

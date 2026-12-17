@@ -88,6 +88,22 @@ options:
   - mds_instances
   flags:
   - runtime
+- name: mds_export_colocated_move
+  type: bool
+  level: dev
+  desc: Move file dentries and inodes of an export into the cache of an
+    importing MDS that runs in the same ceph-mds process
+  long_desc: Objects no other rank replicates are unlinked from the exporter's
+    cache and linked into the importer's instead of being encoded, decoded and
+    left behind as replicas. Directories and objects with snapshot, scrub or
+    recovery state are still encoded.
+  default: true
+  services:
+  - mds
+  see_also:
+  - mds_export_colocated_by_reference
+  flags:
+  - runtime
 - name: mds_export_colocated_by_reference
   type: bool
   level: dev

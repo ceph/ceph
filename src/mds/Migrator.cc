@@ -134,6 +134,11 @@ struct Migrator::export_state_t {
   int last_cum_auth_pins = 0;
   int num_remote_waiters = 0; // number of remote authpin waiters
   std::shared_ptr<export_base_t> parent;
+  // caps of the inodes moved to a co-located importer, for the EXPORT
+  // messages, and the waiters taken off them
+  std::vector<std::pair<inodeno_t, std::map<client_t,Capability::Export>>> moved_caps;
+  MDSContext::vec moved_waiters;
+  uint64_t num_moved = 0;
 };
 
 struct Migrator::import_state_t {
@@ -420,6 +425,8 @@ void Migrator::export_try_cancel(CDir *dir, bool notify_peer)
     break;
 
   case EXPORT_EXPORTING:
+    // the moved objects are in the importer's cache now, and it failed
+    ceph_assert_always(it->second.num_moved == 0);
     dout(10) << "export state=exporting : reversing, and unfreezing" << dendl;
     it->second.set_state(EXPORT_CANCELLING);
     export_reverse(dir, it->second);
@@ -1778,13 +1785,16 @@ void Migrator::export_go_synced(CDir *dir, uint64_t tid)
     req->local = true;
   }
   encoding_local = local.get();
+  encoding_state = &it->second;
   encode_export_dir(req->export_data, dir, // recur start point
                     exported_client_map, exported_client_metadata_map,
                     num_exported_inodes);
   encoding_local = nullptr;
+  encoding_state = nullptr;
   if (local) {
     dout(7) << "handing " << local->inodes.size()
-            << " inodes over to mds." << dest << " by reference" << dendl;
+            << " inodes over to mds." << dest << " by reference, moving "
+            << local->moved.size() << " dentries" << dendl;
     std::lock_guard l(local_exports_lock);
     local_exports[{mds->get_metadata_pool(), mds->get_nodeid(),
                    dir->dirfrag(), it->second.tid}] = std::move(local);
@@ -1968,10 +1978,16 @@ void Migrator::encode_export_dir(bufferlist& exportbl,
   
   __u32 nden = dir->items.size();
   encode(nden, exportbl);
-  
+
+  bool move = encoding_local && encoding_state &&
+    g_conf().get_val<bool>("mds_export_colocated_move") &&
+    dir->get_num_snap_items() == 0 && dir->get_num_snap_null() == 0 &&
+    !dir->state_test(CDir::STATE_DNPINNEDFRAG);
+
   // dentries
-  for (auto &p : *dir) {
-    CDentry *dn = p.second;
+  for (auto p = dir->begin(); p != dir->end(); ) {
+    CDentry *dn = p->second;
+    ++p;
     CInode *in = dn->get_linkage()->get_inode();
 
     num_exported++;
@@ -1982,6 +1998,19 @@ void Migrator::encode_export_dir(bufferlist& exportbl,
     // dn name
     encode(dn->get_name(), exportbl);
     encode(dn->last, exportbl);
+
+    if (encoding_local) {
+      bool moved = move && can_move_dentry(dn);
+      encode(moved, exportbl);
+      if (moved) {
+        __u32 idx = encoding_local->moved.size();
+        encode(idx, exportbl);
+        encoding_local->moved.emplace_back();
+        move_out_dentry(dn, encoding_local->moved.back(),
+                        exported_client_map, exported_client_metadata_map);
+        continue;
+      }
+    }
     
     // state
     dn->encode_export(exportbl);
@@ -2380,6 +2409,24 @@ void Migrator::export_finish(CDir *dir)
   MDSContext::vec finished;
   finish_export_dir(dir, it->second.peer,
 		    it->second.peer_imported, finished, &num_dentries);
+  for (auto& [ino, caps] : it->second.moved_caps) {
+    auto& imported = it->second.peer_imported[ino];
+    for (auto& [client, exp] : caps) {
+      auto m = make_message<MClientCaps>(CEPH_CAP_OP_EXPORT, ino, 0,
+                                         exp.cap_id, exp.mseq,
+                                         mds->get_osd_epoch_barrier());
+      auto q = imported.find(client);
+      ceph_assert(q != imported.end());
+      m->set_cap_peer(q->second.cap_id, q->second.issue_seq, q->second.mseq,
+                      (q->second.cap_id > 0 ? it->second.peer : -1), 0);
+      mds->send_message_client_counted(m, client);
+    }
+  }
+  it->second.moved_caps.clear();
+  num_dentries += it->second.num_moved;
+  finished.insert(finished.end(), it->second.moved_waiters.begin(),
+                  it->second.moved_waiters.end());
+  it->second.moved_waiters.clear();
 
   ceph_assert(!dir->is_auth());
   mdcache->adjust_subtree_auth(dir, it->second.peer);
@@ -3670,6 +3717,150 @@ void Migrator::finish_import_inode_caps(CInode *in, mds_rank_t peer, bool auth_c
 // is clean and only known to ranks of this process: a crash takes them all
 // down together, so after replay no survivor sends a weak rejoin for it and
 // it can be read back from the metadata pool.
+static const MDSCacheObject::waitmask_t all_waiters =
+  MDSCacheObject::waitmask_t().set();
+
+bool Migrator::can_move_dentry(CDentry *dn)
+{
+  if (dn->last != CEPH_NOSNAP || dn->is_replicated() || dn->is_projected() ||
+      dn->get_num_auth_pins() || dn->state_test(CDentry::STATE_FRAGMENTING) ||
+      !dn->lock.is_stable() || dn->lock.is_locked())
+    return false;
+  int dn_refs = (int)dn->is_dirty() + (int)!dn->client_leases.empty() +
+                (int)dn->is_waiter_for(all_waiters);
+  auto dnl = dn->get_linkage();
+  if (dnl->is_null())
+    return dn->get_num_ref() == dn_refs;
+  if (!dnl->is_primary())
+    return false;
+
+  CInode *in = dnl->get_inode();
+  if (in->is_dir() || in->last != CEPH_NOSNAP || in->is_replicated() ||
+      in->is_projected() || in->get_num_auth_pins() || in->snaprealm ||
+      in->state_test(CInode::STATE_NEEDSRECOVER | CInode::STATE_RECOVERING |
+                     CInode::STATE_EXPORTINGCAPS |
+                     CInode::STATE_QUEUEDEXPORTPIN |
+                     CInode::STATE_DELAYEDEXPORTPIN) ||
+      in->is_ephemerally_pinned() || in->scrub_is_in_progress() ||
+      !in->client_need_snapflush.empty() || !in->client_snap_caps.empty() ||
+      !in->get_mds_caps_wanted().empty() || in->has_waiting_file_locks() ||
+      in->filelock.is_dirty() || in->nestlock.is_dirty() ||
+      in->dirfragtreelock.is_dirty())
+    return false;
+  static const int lock_types[] = {
+    CEPH_LOCK_IVERSION, CEPH_LOCK_IFILE, CEPH_LOCK_IAUTH, CEPH_LOCK_ILINK,
+    CEPH_LOCK_IDFT, CEPH_LOCK_IXATTR, CEPH_LOCK_ISNAP, CEPH_LOCK_INEST,
+    CEPH_LOCK_IFLOCK, CEPH_LOCK_IPOLICY};
+  for (int t : lock_types) {
+    SimpleLock *lock = in->get_lock(t);
+    if (!lock->is_stable() || lock->is_locked() || lock->is_leased())
+      return false;
+  }
+  // nothing but its own state may hold the inode: no request, scrub or
+  // context that would touch it in this rank's cache later
+  int in_refs = (int)in->is_any_caps() + (int)in->is_dirty() +
+                (int)in->is_dirty_parent() + (int)in->is_dirty_rstat() +
+                (int)in->is_waiter_for(all_waiters);
+  dn_refs += (int)(in->get_num_ref() > 0);
+  return in->get_num_ref() == in_refs && dn->get_num_ref() == dn_refs;
+}
+
+void Migrator::move_out_dentry(CDentry *dn, LocalMovedDentry& m,
+                               map<client_t,entity_inst_t>& exported_client_map,
+                               map<client_t,client_metadata_t>& exported_client_metadata_map)
+{
+  dout(10) << "moving " << *dn << dendl;
+  auto& waiters = encoding_state->moved_waiters;
+  CDir *dir = dn->get_dir();
+  m.dn = dn;
+
+  // only this rank can revoke the leases it granted
+  if (!dn->client_leases.empty()) {
+    mds->locker->revoke_client_leases(&dn->lock);
+    dn->remove_client_leases(mds->locker);
+  }
+  dn->take_waiting(all_waiters, waiters);
+  m.dn_dirty = dn->is_dirty();
+  m.dn_new = dn->is_new();
+  if (m.dn_dirty)
+    dn->mark_clean();
+
+  CInode *in = dn->get_linkage()->get_inode();
+  if (in) {
+    in->MDSCacheObject::take_waiting(all_waiters, waiters);
+    in->export_client_caps(m.caps);
+    for (const auto& p : in->get_client_caps()) {
+      if (exported_client_map.count(p.first))
+        continue;
+      Session *session = mds->sessionmap.get_session(entity_name_t::CLIENT(p.first.v));
+      exported_client_map[p.first] = session->info.inst;
+      exported_client_metadata_map[p.first] = session->info.client_metadata;
+    }
+    in->clear_client_caps_for_move();
+    in->clear_clientwriteable();
+    m.open_file = in->item_open_file.is_on_list();
+    in->item_open_file.remove_myself();
+    m.in_dirty = in->is_dirty();
+    m.in_dirty_parent = in->is_dirty_parent();
+    m.in_dirty_pool = in->is_dirty_pool();
+    in->mark_clean();
+    in->clear_dirty_parent();
+    in->clear_dirty_rstat();
+    ceph_assert(!in->state_test(CInode::STATE_TRACKEDBYOFT));
+    ceph_assert(in->get_num_ref() == 0);
+    ceph_assert(mdcache->inode_map.erase(in->ino()) == 1);
+    if (!m.caps.empty())
+      encoding_state->moved_caps.emplace_back(in->ino(), m.caps);
+  }
+  dir->detach_dentry_for_move(dn);
+  ceph_assert(dn->get_num_ref() == 0);
+  encoding_state->num_moved++;
+}
+
+CDentry *Migrator::move_in_dentry(CDir *dir, const LocalMovedDentry& m,
+                                  LogSegmentRef const& ls,
+                                  map<CInode*, map<client_t,Capability::Export> >& peer_exports)
+{
+  CDentry *dn = m.dn;
+  ceph_assert(!dir->lookup_exact_snap(dn->get_name(), dn->last));
+  dir->attach_moved_dentry(dn);
+  if (m.dn_dirty) {
+    dn->_mark_dirty(ls);
+    if (m.dn_new)
+      dn->mark_new();
+  }
+
+  CInode *in = dn->get_linkage()->get_inode();
+  if (in) {
+    ceph_assert(!mdcache->get_inode(in->ino()));
+    in->mdcache = mdcache;
+    in->rehome_file_locks();
+    mdcache->add_inode(in);
+    if (m.in_dirty)
+      in->_mark_dirty(ls);
+    if (m.in_dirty_parent)
+      in->mark_dirty_parent(ls, m.in_dirty_pool);
+    if (in->get_inode()->is_dirty_rstat())
+      in->mark_dirty_rstat();
+    if (!in->get_inode()->client_ranges.empty())
+      in->mark_clientwriteable();
+    if (m.open_file)
+      ls->open_files.push_back(&in->item_open_file);
+    if (!m.caps.empty()) {
+      peer_exports[in] = m.caps;
+      in->get(CInode::PIN_IMPORTINGCAPS);
+    }
+    if (in->snaplock.is_stable() && in->snaplock.get_state() != LOCK_SYNC)
+      mds->locker->try_eval(&in->snaplock, NULL);
+    if (in->policylock.is_stable() && in->policylock.get_state() != LOCK_SYNC)
+      mds->locker->try_eval(&in->policylock, NULL);
+  }
+  if (dn->lock.get_state() != LOCK_SYNC)
+    mds->locker->try_eval(&dn->lock, NULL);
+  dout(15) << " moved in " << *dn << dendl;
+  return dn;
+}
+
 bool Migrator::import_needs_journal(CDentry *dn, mds_rank_t oldauth)
 {
   if (!import_journal_dirty_only)
@@ -3755,6 +3946,21 @@ void Migrator::decode_import_dir(bufferlist::const_iterator& blp,
     snapid_t last;
     decode(dname, blp);
     decode(last, blp);
+
+    if (decoding_local) {
+      bool moved;
+      decode(moved, blp);
+      if (moved) {
+        __u32 idx;
+        decode(idx, blp);
+        ceph_assert(idx < decoding_local->moved.size());
+        CDentry *dn = move_in_dentry(dir, decoding_local->moved[idx], ls,
+                                     peer_exports);
+        if (le && import_needs_journal(dn, oldauth))
+          le->metablob.add_import_dentry(dn);
+        continue;
+      }
+    }
     
     CDentry *dn = dir->lookup_exact_snap(dname, last);
     if (!dn)

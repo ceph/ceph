@@ -53,6 +53,7 @@ class Session;
 class EImportStart;
 
 struct LocalExportBundle;
+struct LocalMovedDentry;
 
 class Migrator {
 public:
@@ -212,6 +213,13 @@ public:
   // the import being decoded leaves clean dentries out of EImportStart
   bool import_journal_dirty_only = false;
   bool import_needs_journal(CDentry *dn, mds_rank_t oldauth);
+  bool can_move_dentry(CDentry *dn);
+  void move_out_dentry(CDentry *dn, LocalMovedDentry& m,
+                       std::map<client_t,entity_inst_t>& exported_client_map,
+                       std::map<client_t,client_metadata_t>& exported_client_metadata_map);
+  CDentry *move_in_dentry(CDir *dir, const LocalMovedDentry& m,
+                          LogSegmentRef const& ls,
+                          std::map<CInode*, std::map<client_t,Capability::Export> >& peer_exports);
 
   void decode_import_dir(bufferlist::const_iterator& blp,
 			mds_rank_t oldauth,
@@ -245,6 +253,8 @@ protected:
   struct import_state_t;
 
   typedef std::map<CDir*, export_state_t>::iterator export_state_iterator;
+  // the export being encoded, while it moves objects to a co-located rank
+  export_state_t *encoding_state = nullptr;
 
   friend class C_MDC_ExportFreeze;
   friend class C_MDS_ExportFinishLogged;

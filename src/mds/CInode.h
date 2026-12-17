@@ -955,6 +955,7 @@ class CInode : public MDSCacheObject, public InodeStoreBase, public Counter<CIno
 
   Capability *reconnect_cap(client_t client, const cap_reconnect_t& icr, Session *session);
   void clear_client_caps_after_export();
+  void clear_client_caps_for_move();
   void export_client_caps(std::map<client_t,Capability::Export>& cl);
 
   // caps allowed
@@ -1184,6 +1185,15 @@ class CInode : public MDSCacheObject, public InodeStoreBase, public Counter<CIno
   inodeno_t get_subvolume_id() const;
 protected:
   ceph_lock_waiters_t *get_waiting_fcntl_locks();
+  bool has_waiting_file_locks() const {
+    return (fcntl_locks && !fcntl_locks->waiting_locks.empty()) ||
+           (flock_locks && !flock_locks->waiting_locks.empty());
+  }
+  // after a move to another rank's cache: its waiting fcntl lock map
+  void rehome_file_locks() {
+    if (fcntl_locks)
+      fcntl_locks->set_global_waiters(get_waiting_fcntl_locks());
+  }
   ceph_lock_state_t *get_fcntl_lock_state() {
     if (!fcntl_locks)
       fcntl_locks = new ceph_lock_state_t(g_ceph_context, CEPH_LOCK_FCNTL,

@@ -619,6 +619,47 @@ void CDir::link_primary_inode(CDentry *dn, CInode *in)
   ceph_assert(get_num_any() == items.size());
 }
 
+void CDir::detach_dentry_for_move(CDentry *dn)
+{
+  dout(12) << __func__ << " " << *dn << dendl;
+  ceph_assert(dn->last == CEPH_NOSNAP);
+  ceph_assert(dn->client_leases.empty());
+  ceph_assert(!dn->is_dirty());
+  ceph_assert(!state_test(CDir::STATE_DNPINNEDFRAG));
+  if (dn->get_linkage()->is_null())
+    num_head_null--;
+  else
+    num_head_items--;
+  ceph_assert(items.count(dn->key()) == 1);
+  items.erase(dn->key());
+  if (dn->state_test(CDentry::STATE_BOTTOMLRU))
+    mdcache->bottom_lru.lru_remove(dn);
+  else
+    mdcache->lru.lru_remove(dn);
+  dn->state_clear(CDentry::STATE_BOTTOMLRU);
+  if (get_num_any() == 0)
+    put(PIN_CHILD);
+  ceph_assert(get_num_any() == items.size());
+}
+
+void CDir::attach_moved_dentry(CDentry *dn)
+{
+  ceph_assert(dn->last == CEPH_NOSNAP);
+  ceph_assert(!state_test(CDir::STATE_DNPINNEDFRAG));
+  ceph_assert(items.count(dn->key()) == 0);
+  dn->dir = this;
+  items[dn->key()] = dn;
+  if (dn->get_linkage()->is_null())
+    num_head_null++;
+  else
+    num_head_items++;
+  mdcache->lru.lru_insert_mid(dn);
+  if (get_num_any() == 1)
+    get(PIN_CHILD);
+  ceph_assert(get_num_any() == items.size());
+  dout(12) << __func__ << " " << *dn << dendl;
+}
+
 void CDir::link_inode_work( CDentry *dn, CInode *in)
 {
   ceph_assert(dn->get_linkage()->get_inode() == in);
