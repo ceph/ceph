@@ -139,6 +139,8 @@ struct Migrator::export_state_t {
   std::vector<std::pair<inodeno_t, std::map<client_t,Capability::Export>>> moved_caps;
   MDSContext::vec moved_waiters;
   uint64_t num_moved = 0;
+  // the importer announces the caps of moved inodes
+  bool lazy_caps = false;
 };
 
 struct Migrator::import_state_t {
@@ -151,6 +153,7 @@ struct Migrator::import_state_t {
   std::list<ScatterLock*> updated_scatterlocks;
   std::map<client_t,std::pair<Session*,uint64_t> > session_map;
   std::map<CInode*, std::map<client_t,Capability::Export> > peer_exports;
+  std::set<CInode*> lazy_caps;
   MutationRef mut;
 };
 
@@ -1782,6 +1785,8 @@ void Migrator::export_go_synced(CDir *dir, uint64_t tid)
   if (g_conf().get_val<bool>("mds_export_colocated_by_reference") &&
       mds->is_colocated(dest)) {
     local = std::make_shared<LocalExportBundle>();
+    local->lazy_caps = it->second.lazy_caps =
+      g_conf().get_val<bool>("mds_export_colocated_lazy_caps");
     req->local = true;
   }
   encoding_local = local.get();
@@ -1855,6 +1860,10 @@ void Migrator::encode_export_inode_caps(CInode *in, bool auth_cap, bufferlist& b
 {
   ENCODE_START(1, 1, bl);
   dout(20) << *in << dendl;
+  for (auto& [client, cap] : in->client_caps) {
+    if (cap.is_lazy_import())
+      flush_lazy_cap_import(in, &cap);
+  }
   // encode caps
   map<client_t,Capability::Export> cap_map;
   in->export_client_caps(cap_map);
@@ -2409,7 +2418,19 @@ void Migrator::export_finish(CDir *dir)
   MDSContext::vec finished;
   finish_export_dir(dir, it->second.peer,
 		    it->second.peer_imported, finished, &num_dentries);
+  if (it->second.lazy_caps && !it->second.moved_caps.empty()) {
+    auto now = ceph::coarse_mono_clock::now();
+    expire_lazy_cap_routes(now);
+    auto expires = now + ceph::make_timespan(g_conf().get_val<double>(
+                     "mds_export_colocated_lazy_caps_route_ttl"));
+    for (auto& [ino, caps] : it->second.moved_caps) {
+      lazy_cap_routes[ino] = {it->second.peer, expires};
+      lazy_cap_route_expiry.emplace_back(expires, ino);
+    }
+  }
   for (auto& [ino, caps] : it->second.moved_caps) {
+    if (it->second.lazy_caps)
+      break;
     auto& imported = it->second.peer_imported[ino];
     for (auto& [client, exp] : caps) {
       auto m = make_message<MClientCaps>(CEPH_CAP_OP_EXPORT, ino, 0,
@@ -2981,6 +3002,8 @@ void Migrator::handle_export_dir(const cref_t<MExportDir> &m)
     ceph_assert(local);
   }
   decoding_local = local.get();
+  if (local && local->lazy_caps)
+    decoding_lazy_caps = &it->second.lazy_caps;
   import_journal_dirty_only =
     g_conf().get_val<bool>("mds_import_colocated_journal_dirty_only") &&
     mds->is_colocated(oldauth);
@@ -2997,6 +3020,7 @@ void Migrator::handle_export_dir(const cref_t<MExportDir> &m)
                       num_imported_inodes);
   }
   decoding_local = nullptr;
+  decoding_lazy_caps = nullptr;
   import_journal_dirty_only = false;
   dout(10) << " " << m->bounds.size() << " imported bounds" << dendl;
   
@@ -3382,6 +3406,7 @@ void Migrator::import_finish(CDir *dir, bool notify, bool last)
 	++p) {
       CInode *in = p->first;
       ceph_assert(in->is_auth());
+      bool lazy = it->second.lazy_caps.count(in);
       for (map<client_t,Capability::Export>::iterator q = p->second.begin();
 	  q != p->second.end();
 	  ++q) {
@@ -3394,6 +3419,17 @@ void Migrator::import_finish(CDir *dir, bool notify, bool last)
 	ceph_assert(cap);
 	cap->merge(q->second, true);
 	cap->clear_importing();
+	if (lazy) {
+	  auto [l, added] = lazy_cap_peers.emplace(
+	    std::make_pair(in, q->first),
+	    lazy_cap_peer_t{q->second.cap_id, q->second.seq,
+			    q->second.mseq - 1, it->second.peer});
+	  ceph_assert(added);
+	  cap->mark_lazy_import();
+	  lazy_cap_queue.emplace_back(in, q->first);
+	  in->get(CInode::PIN_IMPORTINGCAPS);
+	  continue;
+	}
 	mdcache->do_cap_import(session, in, cap, q->second.cap_id, q->second.seq,
 				    q->second.mseq - 1, it->second.peer, CEPH_CAP_FLAG_AUTH);
       }
@@ -3404,6 +3440,8 @@ void Migrator::import_finish(CDir *dir, bool notify, bool last)
       Session *session = p.second.first;
       session->dec_importing();
     }
+    if (!lazy_cap_queue.empty())
+      queue_lazy_cap_drain();
   }
 
   if (!last) {
@@ -3423,6 +3461,8 @@ void Migrator::import_finish(CDir *dir, bool notify, bool last)
 
   map<CInode*, map<client_t,Capability::Export> > peer_exports;
   it->second.peer_exports.swap(peer_exports);
+  std::set<CInode*> lazy_caps;
+  it->second.lazy_caps.swap(lazy_caps);
 
   // clear import state (we're done!)
   MutationRef mut = it->second.mut;
@@ -3445,11 +3485,11 @@ void Migrator::import_finish(CDir *dir, bool notify, bool last)
     mut->cleanup();
   }
 
-  // re-eval imported caps
+  // re-eval imported caps; lazily imported ones once announced
   for (map<CInode*, map<client_t,Capability::Export> >::iterator p = peer_exports.begin();
        p != peer_exports.end();
        ++p) {
-    if (p->first->is_auth())
+    if (p->first->is_auth() && !lazy_caps.count(p->first))
       mds->locker->eval(p->first, CEPH_CAP_LOCKS, true);
     p->first->put(CInode::PIN_IMPORTINGCAPS);
   }
@@ -3713,6 +3753,118 @@ void Migrator::finish_import_inode_caps(CInode *in, mds_rank_t peer, bool auth_c
   }
 }
 
+class C_M_DrainLazyCaps : public MigratorContext {
+public:
+  explicit C_M_DrainLazyCaps(Migrator *m) : MigratorContext(m) {}
+  void finish(int r) override {
+    mig->drain_lazy_cap_imports();
+  }
+};
+
+void Migrator::queue_lazy_cap_drain()
+{
+  if (lazy_cap_drain_queued)
+    return;
+  lazy_cap_drain_queued = true;
+  double interval =
+    g_conf().get_val<double>("mds_export_colocated_lazy_caps_interval");
+  if (interval > 0)
+    mds->timer.add_event_after(interval, new C_M_DrainLazyCaps(this));
+  else
+    mds->queue_waiter(new C_M_DrainLazyCaps(this));
+}
+
+void Migrator::send_lazy_cap_import(CInode *in, Capability *cap,
+                                    const lazy_cap_peer_t& p)
+{
+  cap->clear_lazy_import();
+  mdcache->do_cap_import(cap->get_session(), in, cap, p.cap_id, p.seq,
+                         p.mseq, p.peer, CEPH_CAP_FLAG_AUTH);
+}
+
+void Migrator::flush_lazy_cap_import(CInode *in, Capability *cap)
+{
+  ceph_assert(cap->is_lazy_import());
+  auto p = lazy_cap_peers.find({in, cap->get_client()});
+  ceph_assert(p != lazy_cap_peers.end());
+  dout(10) << "client." << cap->get_client() << " on " << *in << dendl;
+  send_lazy_cap_import(in, cap, p->second);
+  lazy_cap_peers.erase(p);
+  in->put(CInode::PIN_IMPORTINGCAPS);
+}
+
+void Migrator::drain_lazy_cap_imports()
+{
+  lazy_cap_drain_queued = false;
+  uint64_t batch =
+    g_conf().get_val<uint64_t>("mds_export_colocated_lazy_caps_batch");
+  uint64_t sent = 0;
+  while (sent < batch && !lazy_cap_queue.empty()) {
+    auto [in, client] = lazy_cap_queue.front();
+    lazy_cap_queue.pop_front();
+    auto p = lazy_cap_peers.find({in, client});
+    if (p == lazy_cap_peers.end())
+      continue;  // already announced
+    Capability *cap = in->get_client_cap(client);
+    if (cap && cap->is_lazy_import()) {
+      send_lazy_cap_import(in, cap, p->second);
+      ++sent;
+    }
+    lazy_cap_peers.erase(p);
+    bool more = false;
+    for (auto& [c, other] : in->client_caps) {
+      if (other.is_lazy_import()) {
+        more = true;
+        break;
+      }
+    }
+    if (!more && in->is_auth() && !in->is_freezing_or_frozen())
+      mds->locker->eval(in, CEPH_CAP_LOCKS, true);
+    in->put(CInode::PIN_IMPORTINGCAPS);
+  }
+  dout(7) << "announced " << sent << " caps, " << lazy_cap_queue.size()
+          << " queued" << dendl;
+  if (!lazy_cap_queue.empty())
+    queue_lazy_cap_drain();
+}
+
+void Migrator::expire_lazy_cap_routes(ceph::coarse_mono_time now)
+{
+  while (!lazy_cap_route_expiry.empty() &&
+         lazy_cap_route_expiry.front().first <= now) {
+    auto [expires, ino] = lazy_cap_route_expiry.front();
+    lazy_cap_route_expiry.pop_front();
+    auto p = lazy_cap_routes.find(ino);
+    if (p != lazy_cap_routes.end() && p->second.expires == expires)
+      lazy_cap_routes.erase(p);
+  }
+}
+
+bool Migrator::route_lazy_cap(inodeno_t ino, client_t client)
+{
+  if (lazy_cap_routes.empty())
+    return false;
+  expire_lazy_cap_routes(ceph::coarse_mono_clock::now());
+  auto p = lazy_cap_routes.find(ino);
+  if (p == lazy_cap_routes.end())
+    return false;
+  dout(10) << "client." << client << " ino " << ino << " moved to mds."
+           << p->second.rank << dendl;
+  return mds->call_colocated(p->second.rank, [ino, client](MDSRank *peer) {
+    peer->mdcache->migrator->kick_lazy_cap(ino, client);
+  });
+}
+
+void Migrator::kick_lazy_cap(inodeno_t ino, client_t client)
+{
+  CInode *in = mdcache->get_inode(ino);
+  if (!in)
+    return;
+  Capability *cap = in->get_client_cap(client);
+  if (cap && cap->is_lazy_import())
+    flush_lazy_cap_import(in, cap);
+}
+
 // An import from a rank in this process may leave out of EImportStart what
 // is clean and only known to ranks of this process: a crash takes them all
 // down together, so after replay no survivor sends a weak rejoin for it and
@@ -3849,6 +4001,8 @@ CDentry *Migrator::move_in_dentry(CDir *dir, const LocalMovedDentry& m,
     if (!m.caps.empty()) {
       peer_exports[in] = m.caps;
       in->get(CInode::PIN_IMPORTINGCAPS);
+      if (decoding_lazy_caps)
+        decoding_lazy_caps->insert(in);
     }
     if (in->snaplock.is_stable() && in->snaplock.get_state() != LOCK_SYNC)
       mds->locker->try_eval(&in->snaplock, NULL);

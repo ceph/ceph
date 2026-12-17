@@ -24,7 +24,9 @@
 #include "Mutation.h" // for MDRequestRef
 #include "LogSegmentRef.h"
 
+#include <deque>
 #include <map>
+#include <unordered_map>
 #include <list>
 #include <set>
 #include <string_view>
@@ -196,6 +198,13 @@ public:
 
   void export_caps(CInode *in);
 
+  // send the IMPORT of a cap imported lazily before anything else about it
+  void flush_lazy_cap_import(CInode *in, Capability *cap);
+  void drain_lazy_cap_imports();
+  // on the exporter: ask the rank an inode moved to, whose clients may not
+  // know yet, to tell this client about its cap now
+  bool route_lazy_cap(inodeno_t ino, client_t client);
+
   void decode_import_inode(CDentry *dn, bufferlist::const_iterator& blp,
 			   mds_rank_t oldauth, LogSegmentRef const& ls,
 			   std::map<CInode*, std::map<client_t,Capability::Export> >& cap_imports,
@@ -210,6 +219,8 @@ public:
   // encoded or decoded
   LocalExportBundle *encoding_local = nullptr;
   const LocalExportBundle *decoding_local = nullptr;
+  // inodes moved in whose caps are announced to clients lazily
+  std::set<CInode*> *decoding_lazy_caps = nullptr;
   // the import being decoded leaves clean dentries out of EImportStart
   bool import_journal_dirty_only = false;
   bool import_needs_journal(CDentry *dn, mds_rank_t oldauth);
@@ -267,6 +278,30 @@ protected:
   friend class C_MDS_ImportDirLoggedStart;
   friend class C_MDS_ImportDirLoggedFinish;
   friend class C_M_LoggedImportCaps;
+  friend class C_M_DrainLazyCaps;
+
+  struct lazy_cap_peer_t {
+    uint64_t cap_id;
+    ceph_seq_t seq;
+    ceph_seq_t mseq;
+    mds_rank_t peer;
+  };
+  // caps imported from a rank in this process whose clients still hold the
+  // exporter's cap; each entry pins its inode
+  std::map<std::pair<CInode*, client_t>, lazy_cap_peer_t> lazy_cap_peers;
+  std::deque<std::pair<CInode*, client_t>> lazy_cap_queue;
+  bool lazy_cap_drain_queued = false;
+  struct lazy_cap_route_t {
+    mds_rank_t rank;
+    ceph::coarse_mono_time expires;
+  };
+  std::unordered_map<inodeno_t, lazy_cap_route_t> lazy_cap_routes;
+  std::deque<std::pair<ceph::coarse_mono_time, inodeno_t>> lazy_cap_route_expiry;
+  void expire_lazy_cap_routes(ceph::coarse_mono_time now);
+  void kick_lazy_cap(inodeno_t ino, client_t client);
+  void queue_lazy_cap_drain();
+  void send_lazy_cap_import(CInode *in, Capability *cap,
+                            const lazy_cap_peer_t& p);
 
   void handle_export_discover_ack(const cref_t<MExportDirDiscoverAck> &m);
   void export_frozen(CDir *dir, uint64_t tid);

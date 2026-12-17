@@ -692,6 +692,35 @@ bool MDSRank::is_colocated(mds_rank_t rank) const
   return false;
 }
 
+namespace {
+class C_IO_Colocated : public MDSIOContextBase {
+  MDSRank *mds;
+  std::function<void(MDSRank*)> fn;
+public:
+  C_IO_Colocated(MDSRank *m, std::function<void(MDSRank*)>&& f)
+    : mds(m), fn(std::move(f)) {}
+  MDSRank *get_mds() override { return mds; }
+  void finish(int r) override { fn(mds); }
+  void print(std::ostream& out) const override { out << "colocated_call"; }
+};
+}
+
+bool MDSRank::call_colocated(mds_rank_t rank, std::function<void(MDSRank*)> fn)
+{
+  if (!mdsmap->is_up(rank))
+    return false;
+  auto addrs = mdsmap->get_addrs(rank);
+  std::lock_guard l(colocated_lock);
+  for (auto& [r, a] : colocated_ranks) {
+    if (r != this && a == addrs) {
+      auto peer = const_cast<MDSRank*>(r);
+      peer->finisher->queue(new C_IO_Colocated(peer, std::move(fn)));
+      return true;
+    }
+  }
+  return false;
+}
+
 void MDSRank::hit_export_target(mds_rank_t rank, double amount)
 {
   double rate = g_conf().get_val<double>("mds_bal_target_decay");

@@ -104,6 +104,60 @@ options:
   - mds_export_colocated_by_reference
   flags:
   - runtime
+- name: mds_export_colocated_lazy_caps
+  type: bool
+  level: dev
+  desc: Tell clients about the caps of moved inodes after a co-located import
+  long_desc: The importer sends the cap IMPORT messages for inodes moved from a
+    rank in the same process in batches after the import has finished,
+    instead of the exporter and importer sending EXPORT and IMPORT messages
+    while the subtree is frozen. A cap is announced at once when the importer
+    needs to send its client anything else about it.
+  default: true
+  services:
+  - mds
+  see_also:
+  - mds_export_colocated_move
+  flags:
+  - runtime
+- name: mds_export_colocated_lazy_caps_batch
+  type: uint
+  level: dev
+  desc: Number of lazily imported caps announced to clients at a time
+  default: 4096
+  min: 1
+  services:
+  - mds
+  see_also:
+  - mds_export_colocated_lazy_caps
+  flags:
+  - runtime
+- name: mds_export_colocated_lazy_caps_route_ttl
+  type: float
+  level: dev
+  desc: Seconds the exporter passes cap messages for moved inodes to the
+    co-located importer
+  long_desc: A client that has not been told yet that a cap moved sends its
+    cap messages to the exporter, which asks the importer to tell the client
+    at once; the client then sends them again to the importer.
+  default: 60
+  services:
+  - mds
+  see_also:
+  - mds_export_colocated_lazy_caps
+  flags:
+  - runtime
+- name: mds_export_colocated_lazy_caps_interval
+  type: float
+  level: dev
+  desc: Seconds between batches of lazily imported caps (0 = no wait)
+  default: 0
+  services:
+  - mds
+  see_also:
+  - mds_export_colocated_lazy_caps
+  flags:
+  - runtime
 - name: mds_export_colocated_by_reference
   type: bool
   level: dev

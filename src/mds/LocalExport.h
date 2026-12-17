@@ -28,6 +28,9 @@ struct LocalExportBundle {
   std::vector<InodeStoreBase::xattr_map_const_ptr> xattrs;
   std::vector<InodeStoreBase::old_inode_map_const_ptr> old_inodes;
   std::vector<LocalMovedDentry> moved;
+  // the importer tells the clients of moved inodes about their caps after
+  // the import, and the exporter sends them nothing
+  bool lazy_caps = false;
 };
 
 #endif

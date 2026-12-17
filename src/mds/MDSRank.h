@@ -18,6 +18,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <string_view>
 
 #include "common/admin_socket.h" // for asok_finisher
@@ -388,6 +389,8 @@ class MDSRank {
     void hit_export_target(mds_rank_t rank, double amount=-1.0);
     // whether that rank's daemon runs in this process
     bool is_colocated(mds_rank_t rank) const;
+    // run fn under the lock of a rank in this process; false if there is none
+    bool call_colocated(mds_rank_t rank, std::function<void(MDSRank*)> fn);
     bool is_export_target(mds_rank_t rank) {
       const std::set<mds_rank_t>& map_targets = mdsmap->get_mds_info(get_nodeid()).export_targets;
       return map_targets.count(rank);

@@ -129,6 +129,8 @@ public:
   const static unsigned STATE_NOINLINE		= (1<<5);
   const static unsigned STATE_NOPOOLNS		= (1<<6);
   const static unsigned STATE_NOQUOTA		= (1<<7);
+  // imported from a rank in this process; the client not yet told
+  const static unsigned STATE_LAZYIMPORT	= (1<<8);
 
   const static unsigned MASK_STATE_EXPORTED =
     (STATE_CLIENTWRITEABLE | STATE_NOINLINE | STATE_NOPOOLNS | STATE_NOQUOTA);
@@ -238,6 +240,9 @@ public:
   bool is_importing() const { return state & STATE_IMPORTING; }
   void mark_importing() { state |= STATE_IMPORTING; }
   void clear_importing() { state &= ~STATE_IMPORTING; }
+  bool is_lazy_import() const { return state & STATE_LAZYIMPORT; }
+  void mark_lazy_import() { state |= STATE_LAZYIMPORT; }
+  void clear_lazy_import() { state &= ~STATE_LAZYIMPORT; }
   bool need_snapflush() const { return state & STATE_NEEDSNAPFLUSH; }
   void mark_needsnapflush() { state |= STATE_NEEDSNAPFLUSH; }
   void clear_needsnapflush() { state &= ~STATE_NEEDSNAPFLUSH; }

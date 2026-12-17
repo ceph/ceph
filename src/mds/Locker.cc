@@ -2474,6 +2474,8 @@ Capability* Locker::issue_new_caps(CInode *in,
     cap->set_wanted(my_want);
     cap->mark_new();
   } else {
+    if (cap->is_lazy_import())
+      mdcache->migrator->flush_lazy_cap_import(in, cap);
     // make sure it wants sufficient caps
     if (my_want & ~cap->wanted()) {
       // augment wanted caps for this client
@@ -2617,6 +2619,10 @@ int Locker::issue_caps(CInode *in, Capability *only_cap)
     Session *session = mds->sessionmap.get_session(entity_name_t::CLIENT(it->first.v));
     bool has_qtine_auth_caps = session->auth_caps.quarantine_access_in_caps(fs_name, path);
     int allowed = get_allowed_caps(has_qtine_auth_caps, in, cap, caps_cache);
+    if (cap->is_lazy_import() &&
+	((cap->pending() & ~allowed) ||
+	 ((cap->wanted() & allowed) & ~cap->pending())))
+      mdcache->migrator->flush_lazy_cap_import(in, cap);
     int pending = cap->pending();
     int wanted = cap->wanted();
 
@@ -2736,6 +2742,8 @@ void Locker::issue_truncate(CInode *in)
   for (auto &p : in->client_caps) {
     if (mds->logger) mds->logger->inc(l_mdss_ceph_cap_op_trunc);
     Capability *cap = &p.second;
+    if (cap->is_lazy_import())
+      mdcache->migrator->flush_lazy_cap_import(in, cap);
     auto m = make_message<MClientCaps>(CEPH_CAP_OP_TRUNC,
                                        in->ino(),
                                        in->find_snaprealm()->inode->ino(),
@@ -3223,6 +3231,8 @@ void Locker::share_inode_max_size(CInode *in, Capability *only_cap)
       continue;
     if (cap->pending() & (CEPH_CAP_FILE_WR|CEPH_CAP_FILE_BUFFER)) {
       dout(10) << "share_inode_max_size with client." << client << dendl;
+      if (cap->is_lazy_import())
+	mdcache->migrator->flush_lazy_cap_import(in, cap);
       if (mds->logger) mds->logger->inc(l_mdss_ceph_cap_op_grant);
       cap->inc_last_seq();
       auto m = make_message<MClientCaps>(CEPH_CAP_OP_GRANT,
@@ -3605,6 +3615,11 @@ void Locker::handle_client_caps(const cref_t<MClientCaps> &m)
      *   - mds trim its cache
      *   - mds receives cap messages from client
      */
+    if (mdcache->migrator->route_lazy_cap(m->get_ino(), client)) {
+      dout(7) << "handle_client_caps on ino " << m->get_ino()
+	      << " moved to a rank in this process, dropping" << dendl;
+      return;
+    }
     dout(7) << "handle_client_caps on unknown ino " << m->get_ino() << ", dropping" << dendl;
     return;
   }
@@ -3625,6 +3640,8 @@ void Locker::handle_client_caps(const cref_t<MClientCaps> &m)
   cap = head_in->get_client_cap(client);
   if (!cap) {
     dout(7) << "handle_client_caps no cap for client." << client << " on " << *head_in << dendl;
+    if (!head_in->is_auth())
+      mdcache->migrator->route_lazy_cap(m->get_ino(), client);
     return;
   }  
   ceph_assert(cap);
