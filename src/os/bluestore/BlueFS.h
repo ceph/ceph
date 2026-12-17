@@ -739,7 +739,8 @@ private:
   void _wait_for_aio(FileWriter *h);  // safe to call without a lock
 #endif
 
-  uint64_t _need_extend_log();
+  size_t _estimate_dirty_size(uint64_t seq);
+  uint64_t _need_extend_log(size_t extra_log_size = 0);
   void _extend_log(uint64_t seq, uint64_t amount);
   void _log_advance_seq_live();
   void _consume_dirty(uint64_t seq);
