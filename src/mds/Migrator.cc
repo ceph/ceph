@@ -827,10 +827,9 @@ void Migrator::export_dir_nicely(CDir *dir, mds_rank_t dest)
 
 void Migrator::maybe_do_queued_export()
 {
-  static bool running;
-  if (running)
+  if (queued_export_running)
     return;
-  running = true;
+  queued_export_running = true;
 
   uint64_t max_total_size = max_export_size * 2;
 
@@ -852,7 +851,7 @@ void Migrator::maybe_do_queued_export()
     export_dir(dir, dest);
   }
 
-  running = false;
+  queued_export_running = false;
 }
 
 

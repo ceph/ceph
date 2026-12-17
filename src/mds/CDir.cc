@@ -58,8 +58,8 @@
 
 using namespace std;
 
-int CDir::num_frozen_trees = 0;
-int CDir::num_freezing_trees = 0;
+std::atomic<int> CDir::num_frozen_trees{0};
+std::atomic<int> CDir::num_freezing_trees{0};
 
 CDir::fnode_const_ptr CDir::empty_fnode = CDir::allocate_fnode();
 

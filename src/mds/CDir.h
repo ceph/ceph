@@ -17,6 +17,7 @@
 #ifndef CEPH_CDIR_H
 #define CEPH_CDIR_H
 
+#include <atomic>
 #include <iosfwd>
 #include <list>
 #include <map>
@@ -731,8 +732,9 @@ protected:
   mempool::mds_co::compact_set<mempool::mds_co::string> stale_items;
 
   // lock nesting, freeze
-  static int num_frozen_trees;
-  static int num_freezing_trees;
+  // over all ranks in the process
+  static std::atomic<int> num_frozen_trees;
+  static std::atomic<int> num_freezing_trees;
 
   // freezing/frozen inodes in this dirfrag
   int num_frozen_inodes = 0;

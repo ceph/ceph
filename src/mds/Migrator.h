@@ -300,6 +300,7 @@ protected:
   std::map<CDir*, export_state_t>  export_state;
 
   uint64_t total_exporting_size = 0;
+  bool queued_export_running = false;
   unsigned num_locking_exports = 0; // exports in locking state (approx_size == 0)
 
   std::list<std::pair<dirfrag_t,mds_rank_t> >  export_queue;

@@ -113,4 +113,4 @@ void MDSCacheObject::take_waiting(waitmask_t mask, MDSContext::vec& ls) {
   }
 }
 
-uint64_t MDSCacheObject::last_wait_seq = 0;
+std::atomic<uint64_t> MDSCacheObject::last_wait_seq{0};
