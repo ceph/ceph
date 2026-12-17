@@ -58,6 +58,21 @@ options:
   - mds
   flags:
   - startup
+- name: mds_process_cache_memory_limit
+  type: size
+  level: dev
+  desc: Cache memory budget shared by the MDS daemons of one ceph-mds process
+  long_desc: With mds_instances greater than 1 and this set, each daemon's
+    cache limit is an equal part of this budget instead of
+    mds_cache_memory_limit. 0 means each daemon uses mds_cache_memory_limit.
+  default: 0
+  services:
+  - mds
+  see_also:
+  - mds_instances
+  - mds_cache_memory_limit
+  flags:
+  - runtime
 - name: mds_data
   type: str
   level: advanced

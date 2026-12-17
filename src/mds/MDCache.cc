@@ -257,6 +257,17 @@ void MDCache::update_cache_share()
   else
     process_cache_items -= cache_items - n;
   cache_items = n;
+
+  uint64_t process_limit =
+    g_conf().get_val<Option::size_t>("mds_process_cache_memory_limit");
+  if (process_caches <= 1 || process_limit == 0) {
+    cache_memory_limit = g_conf().get_val<Option::size_t>("mds_cache_memory_limit");
+    return;
+  }
+
+  // the balancer keeps the ranks' load even, so split the budget evenly
+  cache_memory_limit = process_limit / process_caches;
+  dout(10) << __func__ << " limit " << bytes2str(cache_memory_limit) << dendl;
 }
 
 void MDCache::handle_conf_change(const std::set<std::string>& changed, const MDSMap& mdsmap)
