@@ -1121,12 +1121,71 @@ public:
   using iterator = iter_t<false>;
 
 public:
+  struct undo_leaf_entry_t {
+    enum class op_t : uint8_t {
+      REMOVE, // undo leaf_insert(key)
+      INSERT, // undo leaf_remove(key, old_val)
+      UPDATE, // undo leaf_update(key, old_val)
+    } op;
+    std::string key;
+    ceph::bufferlist val;
+  };
+
+  struct undo_leaf_buffer_t {
+    std::vector<undo_leaf_entry_t> entries;
+
+    bool empty() const { return entries.empty(); }
+    void clear() { entries.clear(); }
+
+    void record_insert(const std::string &key) {
+      entries.push_back(undo_leaf_entry_t{
+        undo_leaf_entry_t::op_t::REMOVE, key, {}});
+    }
+    void record_update(std::string key, ceph::bufferlist old_val) {
+      entries.push_back(undo_leaf_entry_t{
+        undo_leaf_entry_t::op_t::UPDATE, std::move(key), std::move(old_val)});
+    }
+    void record_remove(std::string key, ceph::bufferlist old_val) {
+      entries.push_back(undo_leaf_entry_t{
+        undo_leaf_entry_t::op_t::INSERT, std::move(key), std::move(old_val)});
+    }
+
+    void replay_reverse(StringKVLeafNodeLayout &node) const {
+      for (auto it = entries.rbegin(); it != entries.rend(); ++it) {
+        const auto &e = *it;
+        switch (e.op) {
+        case undo_leaf_entry_t::op_t::REMOVE: {
+          auto iter = node.find_string_key(e.key);
+          assert(iter != node.iter_end());
+          node.journal_leaf_remove(iter, nullptr, nullptr);
+          break;
+        }
+        case undo_leaf_entry_t::op_t::UPDATE: {
+          auto iter = node.find_string_key(e.key);
+          assert(iter != node.iter_end());
+          node.journal_leaf_update(iter, e.key, e.val, nullptr, nullptr);
+          break;
+        }
+        case undo_leaf_entry_t::op_t::INSERT: {
+          auto iter = node.string_lower_bound(e.key);
+          node.journal_leaf_insert(iter, e.key, e.val, nullptr, nullptr);
+          break;
+        }
+        }
+      }
+    }
+  };
+
   void journal_leaf_insert(
     const_iterator _iter,
     const std::string &key,
     const ceph::bufferlist &val,
-    delta_leaf_buffer_t *recorder) {
+    delta_leaf_buffer_t *recorder,
+    undo_leaf_buffer_t *undo = nullptr) {
     auto iter = iterator(this, _iter.index);
+    if (undo) {
+      undo->record_insert(key);
+    }
     if (recorder) {
       recorder->insert(
         key,
@@ -1139,8 +1198,12 @@ public:
     const_iterator _iter,
     const std::string &key,
     const ceph::bufferlist &val,
-    delta_leaf_buffer_t *recorder) {
+    delta_leaf_buffer_t *recorder,
+    undo_leaf_buffer_t *undo = nullptr) {
     auto iter = iterator(this, _iter.index);
+    if (undo) {
+      undo->record_update(iter->get_key(), iter->get_val());
+    }
     if (recorder) {
       recorder->remove(iter->get_key());
       recorder->insert(key, val);
@@ -1150,8 +1213,12 @@ public:
 
   void journal_leaf_remove(
     const_iterator _iter,
-    delta_leaf_buffer_t *recorder) {
+    delta_leaf_buffer_t *recorder,
+    undo_leaf_buffer_t *undo = nullptr) {
     auto iter = iterator(this, _iter.index);
+    if (undo) {
+      undo->record_remove(iter->get_key(), iter->get_val());
+    }
     if (recorder) {
       recorder->remove(iter->get_key());
     }
@@ -1160,11 +1227,17 @@ public:
   void journal_leaf_remove_range(
     const_iterator _fiter,
     const_iterator _liter,
-    delta_leaf_buffer_t *recorder) {
+    delta_leaf_buffer_t *recorder,
+    undo_leaf_buffer_t *undo = nullptr) {
     assert(_fiter != iter_end());
     assert(_fiter != _liter);
     auto fiter = iterator(this, _fiter.index);
     auto liter = iterator(this, _liter.index);
+    if (undo) {
+      for (auto iter = fiter; iter != liter; iter++) {
+        undo->record_remove(iter->get_key(), iter->get_val());
+      }
+    }
     if (recorder) {
       for(auto iter = fiter; iter != liter; iter++) {
         recorder->remove(iter->get_key());
@@ -1178,6 +1251,13 @@ public:
   void set_layout_buf(char *_buf, extent_len_t _len) {
     assert(_len > 0);
     assert(buf == nullptr);
+    assert(_buf != nullptr);
+    buf = _buf;
+    len = _len;
+  }
+
+  void reset_layout_buf(char *_buf, extent_len_t _len) {
+    assert(_len > 0);
     assert(_buf != nullptr);
     buf = _buf;
     len = _len;

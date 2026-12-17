@@ -229,17 +229,17 @@ void tree_cursor_t::Cache::maybe_duplicate(const node_version_t& current_version
     assert(p_value_header != nullptr);
 
     auto current_p_node_base = ref_leaf_node->read();
-    assert(current_p_node_base != p_node_base);
     auto node_size = ref_leaf_node->get_node_size();
 
     version.state = current_version.state;
-    reset_ptr(p_value_header, p_node_base,
-              current_p_node_base, node_size);
-    key_view->reset_to(p_node_base, current_p_node_base, node_size);
+    if (current_p_node_base != p_node_base) {
+      reset_ptr(p_value_header, p_node_base,
+                current_p_node_base, node_size);
+      key_view->reset_to(p_node_base, current_p_node_base, node_size);
+      p_node_base = current_p_node_base;
+    }
     value_payload_mut.reset();
     p_value_recorder = nullptr;
-
-    p_node_base = current_p_node_base;
   } else {
     // It is impossible to change state backwards, see node_types.h.
     ceph_abort_msg("impossible");

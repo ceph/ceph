@@ -59,6 +59,11 @@ struct OMapNode : LogicalChildNode {
     root(other.root),
     begin(other.begin),
     end(other.end) {}
+  OMapNode(const OMapNode &other, CachedExtent::share_buffer_t s)
+  : LogicalChildNode(other, s),
+    root(other.root),
+    begin(other.begin),
+    end(other.end) {}
 
   using get_value_iertr = base_iertr;
   using get_value_ret = OMapManager::omap_get_value_ret;

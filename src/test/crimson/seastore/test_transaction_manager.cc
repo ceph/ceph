@@ -10,6 +10,7 @@
 
 #include "crimson/os/seastore/cache.h"
 #include "crimson/os/seastore/transaction_manager.h"
+#include "crimson/os/seastore/onode_manager/staged-fltree/node_extent_manager/seastore.h"
 #include "crimson/os/seastore/segment_manager/ephemeral.h"
 #include "crimson/os/seastore/segment_manager.h"
 
@@ -2581,6 +2582,104 @@ TEST_P(tm_single_device_test_t, delta_crc_check_replay)
 TEST_P(tm_single_device_intergrity_check_test_t, test_replace_data_extent)
 {
   test_replace_data_extent();
+}
+
+TEST_P(tm_single_device_test_t, zero_cow_onode_and_lba)
+{
+  using onode::SeastoreNodeExtent;
+  run_async([this] {
+    // 1. Allocate & commit a 16 KiB SeastoreNodeExtent
+    laddr_t onode_laddr = get_laddr_hint(0x200 * 4096);
+    std::vector<char> orig_onode;
+    checksum_t orig_onode_crc = 0;
+    {
+      auto t = create_transaction();
+      auto ext = with_trans_intr(*t.t, [&](auto &trans) {
+        return tm->alloc_non_data_extent<SeastoreNodeExtent>(trans, laddr_hint_t{onode_laddr}, 16384);
+      }).unsafe_get();
+      onode_laddr = ext->get_laddr();
+      std::memset(ext->get_bptr().c_str(), 'A', 16384);
+      orig_onode.assign(ext->get_bptr().c_str(), ext->get_bptr().c_str() + 16384);
+      orig_onode_crc = ext->calc_crc32c();
+      submit_transaction(std::move(t));
+    }
+
+    // 2. Solo MUTATE borrows SeastoreNodeExtent buffer; abort restores bit-for-bit
+    {
+      auto t = create_transaction();
+      auto prior = with_trans_intr(*t.t, [&](auto &trans) {
+        return tm->read_extent<SeastoreNodeExtent>(trans, onode_laddr, 16384);
+      }).unsafe_get().extent;
+      auto mut = cache->duplicate_for_write(*t.t, prior)->cast<SeastoreNodeExtent>();
+      ASSERT_TRUE(mut->is_borrowed_buffer());
+      ASSERT_EQ(mut->get_bptr().c_str(), prior->get_bptr().c_str());
+
+      auto nem = mut->get_mutable();
+      auto sub = nem.get_mutable_relative(512, 432);
+      std::memset(sub.get_write(), 'B', 432);
+      std::memset(sub.get_write(), 'C', 128);
+      char patch[64];
+      std::memset(patch, 'D', sizeof(patch));
+      nem.copy_in_relative(2048, patch, sizeof(patch));
+      nem.shift_relative(2048, 64, 32);
+      nem.set_relative(4096, 'E', 100);
+      // Drop t without committing
+    }
+    {
+      auto tr = create_read_test_transaction();
+      auto ext = with_trans_intr(*tr.t, [&](auto &trans) {
+        return tm->read_extent<SeastoreNodeExtent>(trans, onode_laddr, 16384);
+      }).unsafe_get().extent;
+      ASSERT_EQ(std::memcmp(orig_onode.data(), ext->get_bptr().c_str(), 16384), 0);
+      ASSERT_EQ(ext->calc_crc32c(), orig_onode_crc);
+    }
+
+    // 3. Concurrent READ materializes SeastoreNodeExtent prior bit-for-bit while writer retains buffer
+    {
+      auto tw = create_transaction();
+      auto prior = with_trans_intr(*tw.t, [&](auto &trans) {
+        return tm->read_extent<SeastoreNodeExtent>(trans, onode_laddr, 16384);
+      }).unsafe_get().extent;
+      auto mut = cache->duplicate_for_write(*tw.t, prior)->cast<SeastoreNodeExtent>();
+      ASSERT_TRUE(mut->is_borrowed_buffer());
+      const char *borrowed_ptr = mut->get_bptr().c_str();
+      ASSERT_EQ(borrowed_ptr, prior->get_bptr().c_str());
+
+      auto nem = mut->get_mutable();
+      nem.set_relative(1024, 'Z', 256);
+
+      auto tr = create_read_test_transaction();
+      ASSERT_FALSE(mut->is_borrowed_buffer());
+      ASSERT_EQ(mut->get_bptr().c_str(), borrowed_ptr);
+      ASSERT_NE(prior->get_bptr().c_str(), borrowed_ptr);
+      ASSERT_EQ(std::memcmp(orig_onode.data(), prior->get_bptr().c_str(), 16384), 0);
+      ASSERT_EQ(prior->calc_crc32c(), orig_onode_crc);
+      ASSERT_EQ(mut->get_bptr().c_str()[1024], 'Z');
+    }
+
+    // 4. Retire after borrow + abort restores prior bit-for-bit
+    {
+      auto t = create_transaction();
+      auto prior = with_trans_intr(*t.t, [&](auto &trans) {
+        return tm->read_extent<SeastoreNodeExtent>(trans, onode_laddr, 16384);
+      }).unsafe_get().extent;
+      auto mut = cache->duplicate_for_write(*t.t, prior)->cast<SeastoreNodeExtent>();
+      ASSERT_TRUE(mut->is_borrowed_buffer());
+      auto nem = mut->get_mutable();
+      nem.set_relative(256, 'Q', 128);
+      cache->retire_extent(*t.t, mut);
+      ASSERT_FALSE(mut->is_borrowed_buffer());
+      // Drop t without committing
+    }
+    {
+      auto tr = create_read_test_transaction();
+      auto ext = with_trans_intr(*tr.t, [&](auto &trans) {
+        return tm->read_extent<SeastoreNodeExtent>(trans, onode_laddr, 16384);
+      }).unsafe_get().extent;
+      ASSERT_EQ(std::memcmp(orig_onode.data(), ext->get_bptr().c_str(), 16384), 0);
+      ASSERT_EQ(ext->calc_crc32c(), orig_onode_crc);
+    }
+  });
 }
 
 INSTANTIATE_TEST_SUITE_P(

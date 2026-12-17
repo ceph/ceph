@@ -563,6 +563,94 @@ TEST_P(fltree_onode_manager_test_t, 4_collection_lifecycle)
   });
 }
 
+TEST_P(fltree_onode_manager_test_t, zero_cow_update_abort_concurrent_read_and_crc_replay)
+{
+  run_async([this] {
+    auto restore = seastar::defer([] {
+      crimson::common::local_conf().set_val(
+        "seastore_delta_crc_check", "false").get();
+    });
+    crimson::common::local_conf().set_val(
+      "seastore_delta_crc_check", "true").get();
+    restart();
+
+    uint64_t block_size = tm->get_block_size();
+    auto pool = KVPool<onode_item_t>::create_range(
+      {0, 4}, {128, 256}, block_size);
+    std::vector<std::decay_t<decltype(*pool.begin())>> items;
+    with_transaction([&](auto& t) {
+      for (auto it = pool.begin(); it != pool.end(); ++it) {
+        auto p_kv = *it;
+        auto onode = with_trans_intr(t, [&](auto &t) {
+          return manager->get_or_create_onode(t, cid, p_kv->key);
+        }).unsafe_get();
+        p_kv->value.initialize(t, *onode);
+        items.push_back(p_kv);
+      }
+    });
+    ASSERT_GE(items.size(), 4u);
+
+    // 1. Solo MUTATE updates via FLTreeOnode (exercises tree_cursor_t::Cache::maybe_duplicate
+    //    with borrowed buffer) then abort without committing.
+    {
+      auto tw = create_mutate_transaction();
+      auto onode0 = with_trans_intr(*tw, [&](auto &t) {
+        return manager->get_onode(t, cid, items[0]->key);
+      }).unsafe_get();
+      auto tmp_item = items[0]->value;
+      tmp_item.modify(*tw, *onode0);
+      auto onode1 = with_trans_intr(*tw, [&](auto &t) {
+        return manager->get_onode(t, cid, items[1]->key);
+      }).unsafe_get();
+      auto tmp_item1 = items[1]->value;
+      tmp_item1.modify(*tw, *onode1);
+      // Drop tw without committing -> undo replays onto prior
+    }
+    // Verify pre-mutation values intact after abort
+    {
+      auto tr = create_read_transaction();
+      for (size_t i = 0; i < 4; ++i) {
+        auto onode = with_trans_intr(*tr, [&](auto &t) {
+          return manager->get_onode(t, cid, items[i]->key);
+        }).unsafe_get();
+        items[i]->value.validate(*onode);
+      }
+    }
+
+    // 2. Solo MUTATE update + concurrent validated READ mid-flight + commit + replay
+    {
+      auto tw = create_mutate_transaction();
+      auto onode2 = with_trans_intr(*tw, [&](auto &t) {
+        return manager->get_onode(t, cid, items[2]->key);
+      }).unsafe_get();
+      auto orig_item2 = items[2]->value;
+      items[2]->value.modify(*tw, *onode2);
+
+      // Concurrent READ must lazily materialize prior and see pre-mutation state
+      auto tr = create_read_transaction();
+      auto r_onode2 = with_trans_intr(*tr, [&](auto &t) {
+        return manager->get_onode(t, cid, items[2]->key);
+      }).unsafe_get();
+      orig_item2.validate(*r_onode2);
+      tr.reset();
+
+      submit_transaction(std::move(tw));
+    }
+
+    // Replay with seastore_delta_crc_check=true and verify all onodes
+    restart();
+    {
+      auto tr = create_read_transaction();
+      for (auto &it : items) {
+        auto onode = with_trans_intr(*tr, [&](auto &t) {
+          return manager->get_onode(t, cid, it->key);
+        }).unsafe_get();
+        it->value.validate(*onode);
+      }
+    }
+  });
+}
+
 INSTANTIATE_TEST_SUITE_P(
   fltree_onode__manager_test,
   fltree_onode_manager_test_t,
