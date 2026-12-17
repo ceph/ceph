@@ -494,6 +494,35 @@ TEST(bluestore_blob_t, csum_bench) {
   }
 }
 
+TEST(bluestore_blob_t, get_crc32c) {
+  bufferlist bl;
+  bufferptr bp(16 * 4096);
+  for (unsigned i = 0; i < bp.length(); ++i)
+    bp.c_str()[i] = i * 7 + i / 4096;
+  bl.append(bp);
+
+  bluestore_blob_t b;
+  b.init_csum(Checksummer::CSUM_CRC32C, 12, bl.length());
+  b.calc_csum(0, bl);
+  for (auto [off, len] : {std::pair{0u, 4096u}, {4096u, 3 * 4096u},
+                          {0u, 16 * 4096u}, {15 * 4096u, 4096u}}) {
+    uint32_t crc;
+    ASSERT_TRUE(b.get_crc32c(off, len, &crc));
+    bufferlist sub;
+    sub.substr_of(bl, off, len);
+    ASSERT_EQ(sub.crc32c(-1), crc) << off << "~" << len;
+  }
+  uint32_t crc;
+  ASSERT_FALSE(b.get_crc32c(100, 4096, &crc));
+  ASSERT_FALSE(b.get_crc32c(0, 100, &crc));
+  ASSERT_FALSE(b.get_crc32c(15 * 4096, 2 * 4096, &crc));
+
+  bluestore_blob_t x;
+  x.init_csum(Checksummer::CSUM_XXHASH32, 12, bl.length());
+  x.calc_csum(0, bl);
+  ASSERT_FALSE(x.get_crc32c(0, 4096, &crc));
+}
+
 TEST(Blob, put_ref) {
   {
     BlueStore store(g_ceph_context, "", 4096);
