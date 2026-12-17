@@ -168,6 +168,19 @@ struct BehaviourKey {
 
 std::string same(const std::string& v) { return v; }
 
+/* transform CORS option to lowercase, order them and remove duplicates */
+std::string transform_cors_option(const std::string& v)
+{
+  std::set<std::string> tokens;
+  for (auto token : ceph::split(v, "[]\"', ;=\t")) {
+    std::string lowered{token};
+    std::ranges::transform(lowered, lowered.begin(),
+		   [](unsigned char c) { return std::tolower(c); });
+    tokens.insert(std::move(lowered));
+  }
+  return fmt::format("{}", fmt::join(tokens, ","));
+}
+
 const BehaviourKey behaviour_table[] = {
   {"NSFS_UMASK", "7", "rgw_nsfs_umask",
    [](const std::string& v) { return umask_text(v, 10); },
@@ -204,10 +217,35 @@ const BehaviourKey behaviour_table[] = {
      return std::string(c.get_val<bool>("rgw_non_md5_etag") ? "false"
 							     : "true");
    }, nullptr},
-
-  {"S3_CORS_DEFAULTS_ENABLED", "true", nullptr, same,
-   [](const ConfigProxy&) { return std::string("false"); },
-   "a bucket created through RGW has no CORS rule"},
+  /* Matches NooBaa's S3_CORS_DEFAULTS_ENABLED, it writes default CORS in every bucket created
+   * when rgw_nsfs_cors_defaults is enabled it matches that, by building the rule from rgw_nsfs_cors_* options.*/
+  {"S3_CORS_DEFAULTS_ENABLED", "true", "rgw_nsfs_cors_defaults", same,
+   [](const ConfigProxy& c) {
+        return std::string(c.get_val<bool>("rgw_nsfs_cors_defaults") ? "true": "false");
+   }, nullptr},
+  {"S3_CORS_ALLOW_ORIGIN", "['*']", "rgw_nsfs_cors_allow_origins",
+   transform_cors_option,
+   [](const ConfigProxy& c) {
+     return transform_cors_option(c.get_val<std::string>("rgw_nsfs_cors_allow_origins"));
+   }, nullptr},
+  {"S3_CORS_ALLOW_METHODS", "['GET','POST','PUT','DELETE']",
+   "rgw_nsfs_cors_allow_methods", transform_cors_option,
+   [](const ConfigProxy& c) {
+     return transform_cors_option(c.get_val<std::string>("rgw_nsfs_cors_allow_methods"));
+   }, nullptr},
+  {"S3_CORS_ALLOW_HEADERS",
+   "['Content-Type','Content-MD5','Authorization','X-Amz-User-Agent',"
+   "'X-Amz-Date','ETag','X-Amz-Content-Sha256','amz-sdk-invocation-id',"
+   "'amz-sdk-request']",
+   "rgw_nsfs_cors_allow_headers", transform_cors_option,
+   [](const ConfigProxy& c) {
+     return transform_cors_option(c.get_val<std::string>("rgw_nsfs_cors_allow_headers"));
+   }, nullptr},
+  {"S3_CORS_EXPOSE_HEADERS", "['ETag','X-Amz-Version-Id']",
+   "rgw_nsfs_cors_expose_headers", transform_cors_option,
+   [](const ConfigProxy& c) {
+     return transform_cors_option(c.get_val<std::string>("rgw_nsfs_cors_expose_headers"));
+   }, nullptr},
   {"S3_MAX_KEY_LENGTH", "Infinity", nullptr, same,
    [](const ConfigProxy&) { return std::string("1024"); },
    "RGW returns InvalidObjectName for a key over 1024 bytes, so a longer "

@@ -31,6 +31,7 @@
 #include "common/code_environment.h"
 
 #include "impersonate.h"
+#include "rgw_cors.h"
 #include "rgw_pubsub_push.h"
 #include "rgw_pubsub.h"
 #include "rgw_object_ownership.h"
@@ -6977,6 +6978,40 @@ static int pin_personality_for(const DoutPrefixProvider* dpp,
 static const rgw_owner& acting_for(const rgw_owner& authenticated_user,
 				   const rgw_owner& on_behalf_of);
 
+/* To match NooBaa's S3_CORS_DEFAULTS_ENABLED, which writes default CORS in every bucket created,
+ * enabling rgw_nsfs_cors_defaults in RGW matches NooBaa, by building the rule from rgw_nsfs_cors_* options.
+ * since the rule is written on the bucket itself, Get/Put/Delete/BucketCors operate on the bucket itself.*/
+static void write_default_cors_if_enabled(const DoutPrefixProvider* dpp,
+			       CephContext* cct, Attrs& attrs)
+{
+  auto& conf = cct->_conf;
+  if (!conf.get_val<bool>("rgw_nsfs_cors_defaults") ||
+      attrs.find(RGW_ATTR_CORS) != attrs.end()) {
+    return;
+  }
+
+  const auto origins = conf.get_val<std::string>("rgw_nsfs_cors_allow_origins");
+  const auto methods = conf.get_val<std::string>("rgw_nsfs_cors_allow_methods");
+  const auto headers = conf.get_val<std::string>("rgw_nsfs_cors_allow_headers");
+  const auto expose = conf.get_val<std::string>("rgw_nsfs_cors_expose_headers");
+  std::optional<RGWCORSRule> rule;
+  /* Default value for max_age is "", which parses as 0 and wouldn't cache the rule
+   * NooBaa's rule carries no max age, to match that in RGW pass nullptr for max_age */
+  if (RGWCORSRule::create_rule(origins.c_str(), headers.c_str(),
+        expose.c_str(), methods.c_str(), rule, nullptr) < 0) {
+    ldpp_dout_fmt(dpp, 0, "ERROR: couldn't create RGWCORSRule from rgw_nsfs_cors_allow_origins={},"
+                          " rgw_nsfs_cors_allow_methods={}, rgw_nsfs_cors_allow_headers={},"
+                          " rgw_nsfs_cors_expose_headers={}.", origins, methods, headers, expose);
+    return;
+  }
+
+  RGWCORSConfiguration config;
+  config.stack_rule(*rule);
+  bufferlist bl;
+  config.encode(bl);
+  attrs[RGW_ATTR_CORS] = std::move(bl);
+}
+
 int NSFSBucket::create(const DoutPrefixProvider* dpp,
 			const CreateParams& params,
 			optional_yield y,
@@ -7074,6 +7109,8 @@ int NSFSBucket::create(const DoutPrefixProvider* dpp,
       return ret;
     }
     dir = driver->make_placed_dir(bp.path);
+
+    write_default_cors_if_enabled(dpp, driver->ctx(), get_attrs());
   }
 
   bool existed = false;
