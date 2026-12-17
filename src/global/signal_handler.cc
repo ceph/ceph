@@ -300,6 +300,45 @@ void generate_crash_dump(char *base,
   }
 }
 
+// Write the crash report: the backtrace on stderr, the crash dump, and the
+// log. header is the first line of the report. crashed_thread is the thread
+// that got the fatal signal.
+static void write_crash_report(const char *header, pthread_t crashed_thread,
+                               const BackTrace& bt)
+{
+  ostringstream oss;
+  bt.print(oss);
+  dout_emergency(oss.str());
+
+  char crash_base[PATH_MAX] = { 0 };
+  
+  generate_crash_dump(crash_base, bt);
+
+  // avoid recursion back into logging code if that is where
+  // we got the SEGV.
+  if (g_ceph_context &&
+      g_ceph_context->_log &&
+      !g_ceph_context->_log->is_inside_log_lock(crashed_thread)) {
+    // dump to log.  this uses the heap extensively, but we're better
+    // off trying than not.
+    derr << header << std::endl;
+    bt.print(*_dout);
+    *_dout << " NOTE: a copy of the executable, or `objdump -rdS <executable>` "
+	   << "is needed to interpret this.\n"
+	   << dendl;
+
+    g_ceph_context->_log->dump_recent();
+
+    if (crash_base[0]) {
+      char fn[PATH_MAX*2];
+      snprintf(fn, sizeof(fn)-1, "%s/log", crash_base);
+      g_ceph_context->_log->set_log_file(fn);
+      g_ceph_context->_log->reopen_log_file();
+      g_ceph_context->_log->dump_recent();
+    }
+  }
+}
+
 static void handle_oneshot_fatal_signal(int signum)
 {
   constexpr static pid_t NULL_TID{0};
@@ -342,37 +381,7 @@ static void handle_oneshot_fatal_signal(int signum)
   // don't want inside a signal handler.
   // Also fix the backtrace code not to allocate memory.
   ClibBackTrace bt(1);
-  ostringstream oss;
-  bt.print(oss);
-  dout_emergency(oss.str());
-
-  char crash_base[PATH_MAX] = { 0 };
-  
-  generate_crash_dump(crash_base, bt);
-
-  // avoid recursion back into logging code if that is where
-  // we got the SEGV.
-  if (g_ceph_context &&
-      g_ceph_context->_log &&
-      !g_ceph_context->_log->is_inside_log_lock()) {
-    // dump to log.  this uses the heap extensively, but we're better
-    // off trying than not.
-    derr << buf << std::endl;
-    bt.print(*_dout);
-    *_dout << " NOTE: a copy of the executable, or `objdump -rdS <executable>` "
-	   << "is needed to interpret this.\n"
-	   << dendl;
-
-    g_ceph_context->_log->dump_recent();
-
-    if (crash_base[0]) {
-      char fn[PATH_MAX*2];
-      snprintf(fn, sizeof(fn)-1, "%s/log", crash_base);
-      g_ceph_context->_log->set_log_file(fn);
-      g_ceph_context->_log->reopen_log_file();
-      g_ceph_context->_log->dump_recent();
-    }
-  }
+  write_crash_report(buf, pthread_self(), bt);
 
   if (g_eio) {
     // if this was an EIO crash, we don't need to trigger a core dump,
