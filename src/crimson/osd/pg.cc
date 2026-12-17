@@ -213,6 +213,8 @@ bool PG::try_flush_or_schedule_async() {
 void PG::publish_stats_to_osd()
 {
   LOG_PREFIX(PG::publish_stats_to_osd);
+  stats_publish_dirty = false;
+  last_stats_publish = seastar::lowres_clock::now();
   if (!is_primary())
     return;
 
@@ -264,10 +266,14 @@ void PG::publish_stats_to_osd()
 void PG::clear_publish_stats()
 {
   pg_stats.reset();
+  stats_publish_dirty = false;
 }
 
-std::optional<pg_stat_t> PG::get_stats() const
+std::optional<pg_stat_t> PG::get_stats()
 {
+  if (stats_publish_dirty && pg_stats.has_value()) {
+    publish_stats_to_osd();
+  }
   return pg_stats;
 }
 
@@ -277,7 +283,14 @@ void PG::apply_stats(
 {
   peering_state.apply_op_stats(soid, delta_stats);
   scrubber.handle_op_stats(soid, delta_stats);
-  publish_stats_to_osd();
+  if (is_primary()) {
+    stats_publish_dirty = true;
+    if (!pg_stats.has_value() ||
+        seastar::lowres_clock::now() - last_stats_publish >=
+          std::chrono::milliseconds(500)) {
+      publish_stats_to_osd();
+    }
+  }
 }
 
 void PG::queue_check_readable(epoch_t last_peering_reset, ceph::timespan delay)
