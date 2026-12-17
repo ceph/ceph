@@ -95,6 +95,14 @@ static void handle_mds_signal(int signum)
   }
 }
 
+static void handle_mds_sighup(int signum)
+{
+  for (auto& i : instances) {
+    if (i.cct)
+      i.cct->reopen_logs();
+  }
+}
+
 // the context of an extra MDS daemon in this process, named <id>.<n>
 static CephContext *make_instance_context(std::vector<const char*> args,
                                           const std::string& id)
@@ -272,7 +280,7 @@ int main(int argc, const char **argv)
 
   // set up signal handlers, now that we've daemonized/forked.
   init_async_signal_handler();
-  register_async_signal_handler(SIGHUP, sighup_handler);
+  register_async_signal_handler(SIGHUP, handle_mds_sighup);
 
   // get monmap
   ceph::async::io_context_pool ctxpool(2);
@@ -319,7 +327,7 @@ int main(int argc, const char **argv)
   for (auto& i : instances)
     i.msgr->wait();
 
-  unregister_async_signal_handler(SIGHUP, sighup_handler);
+  unregister_async_signal_handler(SIGHUP, handle_mds_sighup);
   unregister_async_signal_handler(SIGINT, handle_mds_signal);
   unregister_async_signal_handler(SIGTERM, handle_mds_signal);
   shutdown_async_signal_handler();
