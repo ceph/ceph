@@ -459,7 +459,7 @@ This can override the file system setting ``bal_rank_mask``. For example:
 
 ::
 
-    cephfs fs set cephfs bal_rank_mask 0xf
+    ceph fs set cephfs bal_rank_mask 0xf
 
 
 Initially, the balancer dynamically partitions the file system within MDS ranks
@@ -520,9 +520,9 @@ it's required to include MDS rank 0 when adjusting the ``ceph.dir.bal.mask`` for
 
 ::
 
-    setfattr -n ceph.dir.pin -v 1,2 /
-    setfattr: mnt: Invalid argument
+    setfattr -n ceph.dir.bal.mask -v 1,2 /
+    setfattr: /: Invalid argument
     # failed with invalid argument error
 
-    setfattr -n ceph.dir.pin -v 0,1,2 /
+    setfattr -n ceph.dir.bal.mask -v 0,1,2 /
     # success
