@@ -71,7 +71,7 @@ For example, to deploy three ``cephfs-mirror`` daemons on different hosts, run a
 
 .. prompt:: bash $
 
-  $ ceph orch apply cephfs-mirror --placement="3 host1,host2,host3"
+   ceph orch apply cephfs-mirror --placement="3 host1 host2 host3"
 
 Interface
 ---------
