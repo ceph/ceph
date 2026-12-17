@@ -1,3 +1,9 @@
+ceph (21.2.2-1) stable; urgency=medium
+
+  * New upstream release
+
+ -- Ceph Release Team <ceph-maintainers@ceph.io>  Thu, 17 Dec 2026 22:15:49 +0000
+
 ceph (21.2.1-1) stable; urgency=medium
 
   * New upstream release
