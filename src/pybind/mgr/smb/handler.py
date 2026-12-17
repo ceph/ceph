@@ -1,5 +1,6 @@
 from typing import (
     Any,
+    Callable,
     Collection,
     Dict,
     Iterable,
@@ -348,6 +349,7 @@ class ClusterConfigHandler:
         orch: Optional[OrchSubmitter] = None,
         earmark_resolver: Optional[EarmarkResolver] = None,
         tool_execer: 'rgw.ToolExecer',
+        tls_policy_provider: Optional[Callable[[], Dict[str, str]]] = None,
     ) -> None:
         self.internal_store = internal_store
         self.public_store = public_store
@@ -366,6 +368,7 @@ class ClusterConfigHandler:
             earmark_resolver = cast(EarmarkResolver, _FakeEarmarkResolver())
         self._earmark_resolver = earmark_resolver
         self._tool_execer = tool_execer
+        self._tls_policy_provider = tls_policy_provider
         self._apply_lock = threading.Lock()
         log.info(
             'Initialized new ClusterConfigHandler with'
@@ -582,6 +585,25 @@ class ClusterConfigHandler:
                 return _FakeEarmarkResolver()
         return self._earmark_resolver
 
+    def _get_tls_policy(self) -> Dict[str, str]:
+        if self._tls_policy_provider is None:
+            return {}
+        raw = self._tls_policy_provider()
+        if not isinstance(raw, dict):
+            return {}
+        return {
+            k: v
+            for k, v in raw.items()
+            if isinstance(k, str) and isinstance(v, str)
+        }
+
+    def sync_tls_policy(self) -> None:
+        """Re-sync existing SMB cluster configs after a global TLS policy change."""
+        with self._apply_lock:
+            cluster_ids = list(ClusterEntry.ids(self.internal_store))
+            if cluster_ids:
+                self._sync_clusters(cluster_ids)
+
     def _sync_clusters(
         self, modified_cluster_ids: Optional[Collection[str]] = None
     ) -> None:
@@ -786,7 +808,9 @@ class ClusterConfigHandler:
             self._authorizer,
             rgw_authorizer,
         )
-        _save_pending_config(self.public_store, cluster_conf)
+        _save_pending_config(
+            self.public_store, cluster_conf, tls_policy=self._get_tls_policy()
+        )
         _save_pending_rgw_config(self.priv_store, cluster_conf)
         # remove any stray objects
         external.rm_other_in_ns(
@@ -1282,8 +1306,48 @@ def _generate_share_hosts_access(
         cfg['options']['hosts deny'] = ', '.join(hosts_deny)
 
 
-def _generate_config(conf: _ClusterConf) -> Dict[str, Any]:
-    cluster_global_opts = {}
+# Maps Ceph's cluster-wide security_profile to Samba's native SMB3
+# protocol/algorithm controls (without forcing `smb encrypt = required`) and
+# GnuTLS `tls priority` for AD/LDAPS connections. All values remain overridable
+# via Cluster.custom_smb_global_options.
+_SMB_SECURITY_PROFILE_OPTIONS: Dict[str, Dict[str, str]] = {
+    'fips-140-3': {
+        'server min protocol': 'SMB3_11',
+        'server smb3 encryption algorithms': 'AES-256-GCM, AES-128-GCM',
+        'server smb3 signing algorithms': 'AES-128-GMAC, AES-128-CMAC',
+        'tls priority': (
+            'NORMAL:-VERS-ALL:+VERS-TLS1.3:+VERS-TLS1.2'
+            ':-CIPHER-ALL:+AES-256-GCM:+AES-128-GCM'
+            ':-CURVE-ALL:+CURVE-SECP384R1:+CURVE-SECP256R1'
+        ),
+    },
+    'cnsa-2.0-transitional': {
+        'server min protocol': 'SMB3_11',
+        'server smb3 encryption algorithms': 'AES-256-GCM',
+        'server smb3 signing algorithms': 'AES-128-GMAC, AES-128-CMAC',
+        'tls priority': 'NORMAL:-VERS-ALL:+VERS-TLS1.3:-CIPHER-ALL:+AES-256-GCM',
+    },
+    'cnsa-2.0': {
+        'server min protocol': 'SMB3_11',
+        'server smb3 encryption algorithms': 'AES-256-GCM',
+        'server smb3 signing algorithms': 'AES-128-GMAC, AES-128-CMAC',
+        'tls priority': 'NORMAL:-VERS-ALL:+VERS-TLS1.3:-CIPHER-ALL:+AES-256-GCM',
+    },
+}
+
+
+def _generate_config(
+    conf: _ClusterConf,
+    tls_policy: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
+    cluster_global_opts: Dict[str, str] = {}
+    if isinstance(tls_policy, dict):
+        profile = tls_policy.get('profile', '')
+        if (
+            isinstance(profile, str)
+            and profile in _SMB_SECURITY_PROFILE_OPTIONS
+        ):
+            cluster_global_opts.update(_SMB_SECURITY_PROFILE_OPTIONS[profile])
     cluster = conf.resource
     persistent_handles = resources.requires_persistent_handles(
         cluster, (share.resource for share in conf.shares)
@@ -1668,9 +1732,10 @@ def _save_pending_tls_credentials(
 def _save_pending_config(
     store: ConfigStore,
     cluster_conf: _ClusterConf,
+    tls_policy: Optional[Dict[str, str]] = None,
 ) -> None:
     # generate the cluster configuration and save it in the public store
-    cconfig = _generate_config(cluster_conf)
+    cconfig = _generate_config(cluster_conf, tls_policy=tls_policy)
     centry = store[external.config_key(cluster_conf.resource.cluster_id)]
     centry.set(cconfig)
     cluster_conf.change_group.cache_updated_entry(centry)

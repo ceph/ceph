@@ -572,3 +572,45 @@ def test_pool_caps_from_uri(cephadm_module):
         'allow r pool=.smb namespace=',
         'allow rwx pool=.smb namespace= object_prefix cluster.meta.',
     ]
+
+
+def test_smb_keybridge_global_tls_policy_propagation_and_deps(cephadm_module):
+    from unittest import mock
+    from cephadm.services.smb import SMBService
+
+    cephadm_module.get_tls_policy = mock.MagicMock(return_value={
+        'profile': 'cnsa-2.0',
+        'min_version': 'TLSv1.3',
+        'groups': 'MLKEM1024',
+        'ciphersuites': 'TLS_AES_256_GCM_SHA384',
+        'ciphers': '',
+        'sigalgs': 'mldsa87',
+    })
+
+    kb_spec = SMBSpec(
+        cluster_id='golf',
+        config_uri='rados://.smb/golf/config.smb',
+        features=['keybridge'],
+    )
+    plain_spec = SMBSpec(
+        cluster_id='hotel',
+        config_uri='rados://.smb/hotel/config.smb',
+        features=[],
+    )
+
+    kb_deps = SMBService.get_dependencies(cephadm_module, kb_spec, kb_spec.service_type)
+    plain_deps = SMBService.get_dependencies(cephadm_module, plain_spec, plain_spec.service_type)
+
+    assert 'smb+field:tls_policy.groups=MLKEM1024' in kb_deps
+    assert 'smb+field:tls_policy.sigalgs=mldsa87' in kb_deps
+    assert not any('tls_policy.' in d for d in plain_deps)
+
+    smb_service = SMBService(cephadm_module)
+    step = smb_service.choose_next_action(
+        utils.Action.NO_ACTION,
+        'smb',
+        kb_spec,
+        curr_deps=kb_deps,
+        last_deps=[d for d in kb_deps if 'tls_policy.' not in d],
+    )
+    assert step.action is utils.Action.REDEPLOY

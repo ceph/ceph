@@ -103,7 +103,35 @@ class Module(orchestrator.OrchestratorClientMixin, MgrModule):
             orch=self._orch_backend(enable_orch=uo),
             earmark_resolver=earmark_resolver,
             tool_execer=self,
+            tls_policy_provider=self.get_tls_policy,
         )
+        self._last_tls_profile: str = self._current_tls_profile()
+
+    def _current_tls_profile(self) -> str:
+        policy = self.get_tls_policy()
+        if isinstance(policy, dict) and isinstance(
+            policy.get('profile'), str
+        ):
+            return policy['profile']
+        return ''
+
+    def config_notify(self) -> None:
+        super().config_notify()
+        profile = self._current_tls_profile()
+        if profile != self._last_tls_profile:
+            log.info(
+                'Global TLS security profile changed (%r -> %r); '
+                're-syncing SMB cluster configs',
+                self._last_tls_profile,
+                profile,
+            )
+            self._last_tls_profile = profile
+            try:
+                self._handler.sync_tls_policy()
+            except Exception:
+                log.exception(
+                    'Failed to re-sync SMB cluster configs after TLS policy change'
+                )
 
     def _backend_store(self, store_conf: str = '') -> ConfigStore:
         # Store conf is meant for devs, maybe testers to experiment with

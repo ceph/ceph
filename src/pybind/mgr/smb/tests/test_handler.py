@@ -2334,3 +2334,59 @@ def test_apply_keeps_secrets_out_of_sqlite():
     for key in keys:
         raw = smb.sqlite_store.SqliteStore.get_object(db_store, key)
         assert _SECRET not in repr(raw), key
+
+
+@pytest.mark.parametrize(
+    'profile,expect_enc,expect_proto',
+    [
+        ('default', None, None),
+        ('custom', None, None),
+        ('fips-140-3', 'AES-256-GCM, AES-128-GCM', 'SMB3_11'),
+        ('cnsa-2.0-transitional', 'AES-256-GCM', 'SMB3_11'),
+        ('cnsa-2.0', 'AES-256-GCM', 'SMB3_11'),
+    ],
+)
+def test_generate_config_global_security_profile(
+    thandler, profile, expect_enc, expect_proto
+):
+    thandler._tls_policy_provider = lambda: {'profile': profile}
+    internal_config = {
+        'clusters.foo': {
+            'resource_type': 'ceph.smb.cluster',
+            'cluster_id': 'foo',
+            'auth_mode': 'user',
+            'intent': 'present',
+            'user_group_settings': [{'source_type': 'empty'}],
+        },
+        'shares.foo.s1': {
+            'resource_type': 'ceph.smb.share',
+            'cluster_id': 'foo',
+            'share_id': 's1',
+            'intent': 'present',
+            'readonly': False,
+            'browseable': True,
+            'cephfs': {
+                'volume': 'cephfs',
+                'path': '/',
+                'provider': 'samba-vfs',
+            },
+        },
+    }
+    thandler.internal_store.overwrite(internal_config)
+    thandler.sync_tls_policy()
+
+    cfg = thandler.public_store['foo', 'config.smb'].get()
+    opts = cfg['globals']['foo']['options']
+    if expect_enc is None:
+        assert 'server min protocol' not in opts
+        assert 'server smb3 encryption algorithms' not in opts
+        assert 'tls priority' not in opts
+    else:
+        assert opts['server min protocol'] == expect_proto
+        assert opts['server smb3 encryption algorithms'] == expect_enc
+        assert (
+            opts['server smb3 signing algorithms']
+            == 'AES-128-GMAC, AES-128-CMAC'
+        )
+        assert 'tls priority' in opts
+        assert 'smb encrypt' not in opts
