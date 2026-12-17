@@ -1252,7 +1252,7 @@ struct log_manager_fastinfo_test_t : omap_manager_test_t {
     size_t n = 0;
     for (auto addr = root.addr; addr != L_ADDR_NULL; ++n) {
       auto node = read_node(*t, addr);
-      auto bitmap = node->get_live_bitmap();
+      auto bitmap = node->get_d_bitmap();
       size_t live = 0;
       uint32_t index = 0;
       out << "  node " << n << ":";
@@ -1281,7 +1281,7 @@ struct log_manager_fastinfo_test_t : omap_manager_test_t {
     size_t n = 0;
     for (auto addr = root.addr; addr != L_ADDR_NULL; ++n) {
       auto node = read_node(*t, addr);
-      auto bitmap = node->get_live_bitmap();
+      auto bitmap = node->get_d_bitmap();
       for (uint32_t index = 0; index < node->get_size(); ++index) {
 	EXPECT_FALSE(bitmap.is_set(index))
 	  << "node " << n << ": entry " << index << " is removed";
@@ -1302,7 +1302,7 @@ struct log_manager_fastinfo_test_t : omap_manager_test_t {
   // a log value that is too large to go over the _fastinfo at the end of
   // the head, but small enough for one node
   size_t too_large_for_fastinfo_slot(log_manager::LogNode &node) {
-    return node.free_space() - node.get_reserved_len() +
+    return node.free_space() +
       node.get_entry_size(log_manager::get_ow_key().size(), FASTINFO_VAL);
   }
 
