@@ -113,10 +113,23 @@ LogManager::merge_deltas(
       }
     }
 
+    std::set<std::string> point_keys;
+    std::set<std::string> dup_point_keys;
+
     for (auto it = begin; it != deltas.end(); ++it) {
       auto& delta = *it;
       auto iter = delta.buffer.cbegin();
       if (delta.op == lognode_delta_t::op_t::INSERT) {
+        if (!point_keys.empty()) {
+          co_await remove_points(point_keys, log_root.addr);
+          point_keys.clear();
+        }
+        if (!dup_point_keys.empty()) {
+          co_await remove_points(
+            dup_point_keys,
+            co_await get_dup_addr_from_root(t, log_root.addr));
+          dup_point_keys.clear();
+        }
         std::map<std::string, ceph::bufferlist> kvs;
         decode(kvs, iter);
         co_await _omap_set_keys(
@@ -126,13 +139,26 @@ LogManager::merge_deltas(
           delta.op == lognode_delta_t::op_t::DELETE);
         std::vector<std::pair<std::string, std::string>> ranges;
         decode(ranges, iter);
-	// Preserve operation order for mixed INSERT/DELETE workloads.
-	// Process deletes individually to avoid reordering them across inserts.
         for (auto& [first, last] : ranges) {
-          co_await _omap_rm_key_range(
-            log_root, t, first, last);
+          if (first == last) {
+            if (is_dup_log_key(first)) {
+              dup_point_keys.insert(first);
+            } else {
+              point_keys.insert(first);
+            }
+          } else {
+            co_await _omap_rm_key_range(
+              log_root, t, first, last);
+          }
         }
       }
+    }
+
+    co_await remove_points(point_keys, log_root.addr);
+    if (!dup_point_keys.empty()) {
+      co_await remove_points(
+        dup_point_keys,
+        co_await get_dup_addr_from_root(t, log_root.addr));
     }
     co_return;
   }
