@@ -1252,6 +1252,17 @@ eagain_ifuture<Ref<tree_cursor_t>>
 InternalNode::lookup_smallest(context_t c)
 {
   impl->validate_non_empty();
+  // A level-tail node may have no keyed slots and still own the tail child.
+  // get_slot(begin()) asserts on that shape, and list/get_next enters the
+  // node through lookup_smallest().
+  if (unlikely(impl->is_keys_empty())) {
+    assert(impl->is_level_tail());
+    const laddr_packed_t* p_child_addr = impl->get_tail_value();
+    return get_or_track_child(c, search_position_t::end(), p_child_addr->value
+    ).si_then([c](auto child) {
+      return child->lookup_smallest(c);
+    });
+  }
   auto position = search_position_t::begin();
   const laddr_packed_t* p_child_addr;
   impl->get_slot(position, nullptr, &p_child_addr);
@@ -1312,8 +1323,16 @@ eagain_ifuture<> InternalNode::do_get_tree_stats(
   return seastar::do_with(
     search_position_t(), (const laddr_packed_t*)(nullptr),
     [this, this_ref, c, &stats](auto& pos, auto& p_child_addr) {
-      pos = search_position_t::begin();
-      impl->get_slot(pos, nullptr, &p_child_addr);
+      if (unlikely(impl->is_keys_empty())) {
+        // Same keyless level-tail shape as lookup_smallest(): the only child
+        // is the tail, and get_slot(begin()) would assert.
+        assert(impl->is_level_tail());
+        pos = search_position_t::end();
+        p_child_addr = impl->get_tail_value();
+      } else {
+        pos = search_position_t::begin();
+        impl->get_slot(pos, nullptr, &p_child_addr);
+      }
       return trans_intr::repeat(
         [this, this_ref, c, &stats, &pos, &p_child_addr]()
         -> eagain_ifuture<seastar::stop_iteration> {
