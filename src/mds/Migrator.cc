@@ -15,6 +15,7 @@
 
 #include "Migrator.h"
 
+#include <limits>
 #include <memory>
 #include <tuple>
 
@@ -1297,8 +1298,12 @@ void Migrator::dispatch_export_dir(const MDRequestRef& mdr, int count)
 
   auto parent = it->second.parent;
 
+  // no point in many small exports to a rank in this process: each one pays
+  // the round trips through both journals
+  uint64_t split_size = mds->is_colocated(it->second.peer) ?
+    std::numeric_limits<uint64_t>::max() : max_export_size;
   vector<pair<CDir*, size_t> > results;
-  maybe_split_export(dir, max_export_size, (bool)parent, results);
+  maybe_split_export(dir, split_size, (bool)parent, results);
 
   if (results.size() == 1 && results.front().first == dir) {
     num_locking_exports--;
