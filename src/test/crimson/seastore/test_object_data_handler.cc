@@ -1075,6 +1075,99 @@ TEST_P(object_data_handler_test_t, aggregate_read) {
   });
 }
 
+TEST_P(object_data_handler_test_t, replace_data_extent_exact_match) {
+  run_async([this] {
+    constexpr extent_len_t BSIZE = 4 << 10;
+    disable_delta_based_overwrite();
+
+    // Create 3 separate adjacent 4 KiB mappings so each is a direct,
+    // unshared exact-match block mapping.
+    write(0, BSIZE, 'a');
+    write(BSIZE, BSIZE, 'b');
+    write(BSIZE * 2, BSIZE, 'c');
+
+    auto initial_pins = get_mappings(0, BSIZE * 3);
+    ASSERT_EQ(initial_pins.size(), 3u);
+    std::array<paddr_t, 3> paddrs;
+    {
+      auto t = create_read_transaction();
+      for (size_t i = 0; i < 3; ++i) {
+        paddrs[i] = get_extent(*t, i * BSIZE, BSIZE)->get_paddr();
+      }
+    }
+
+    // 1. Cached exact-match 4 KiB overwrite of the middle block.
+    write(BSIZE, BSIZE, 'x');
+    {
+      auto pins = get_mappings(0, BSIZE * 3);
+      ASSERT_EQ(pins.size(), 3u);
+      auto t = create_read_transaction();
+      EXPECT_EQ(get_extent(*t, 0, BSIZE)->get_paddr(), paddrs[0]);
+      auto mid_paddr = get_extent(*t, BSIZE, BSIZE)->get_paddr();
+      EXPECT_NE(mid_paddr, paddrs[1]);
+      paddrs[1] = mid_paddr;
+      EXPECT_EQ(get_extent(*t, BSIZE * 2, BSIZE)->get_paddr(), paddrs[2]);
+    }
+    read(0, BSIZE * 3);
+
+    // 2. Restart (evict cache), check usage, then overwrite the middle block
+    //    cold without reading it first (exercises retire_absent_extent path).
+    restart();
+    epm->check_usage();
+    write(BSIZE, BSIZE, 'y');
+    {
+      auto pins = get_mappings(0, BSIZE * 3);
+      ASSERT_EQ(pins.size(), 3u);
+      auto t = create_read_transaction();
+      EXPECT_EQ(get_extent(*t, 0, BSIZE)->get_paddr(), paddrs[0]);
+      EXPECT_NE(get_extent(*t, BSIZE, BSIZE)->get_paddr(), paddrs[1]);
+      EXPECT_EQ(get_extent(*t, BSIZE * 2, BSIZE)->get_paddr(), paddrs[2]);
+    }
+    read(0, BSIZE * 3);
+    restart();
+    epm->check_usage();
+    read(0, BSIZE * 3);
+
+    // 3. Double overwrite of the same exact-match block in a single
+    //    transaction: first write hits replace_data_extent, second sees a
+    //    pending mapping and must fall back cleanly.
+    {
+      auto t = create_mutate_transaction();
+      write(*t, BSIZE, BSIZE, 'z');
+      write(*t, BSIZE, BSIZE, 'w');
+      submit_transaction(std::move(t));
+    }
+    read(0, BSIZE * 3);
+    restart();
+    epm->check_usage();
+    read(0, BSIZE * 3);
+  });
+}
+
+TEST_P(object_data_handler_test_t, replace_data_extent_cloned_mapping) {
+  run_async([this] {
+    constexpr extent_len_t BSIZE = 4 << 10;
+    disable_delta_based_overwrite();
+
+    write(0, BSIZE, 'a');
+    {
+      auto t = create_mutate_transaction();
+      clone(*t, 0);
+      submit_transaction(std::move(t));
+    }
+    // Overwriting an exact-match 4 KiB block on a cloned object must not
+    // replace the shared mapping in place and corrupt the snapshot.
+    write(0, BSIZE, 'b');
+    read(0, BSIZE, CEPH_NOSNAP);
+    read(0, BSIZE, 0);
+
+    restart();
+    epm->check_usage();
+    read(0, BSIZE, CEPH_NOSNAP);
+    read(0, BSIZE, 0);
+  });
+}
+
 INSTANTIATE_TEST_SUITE_P(
   object_data_handler_test,
   object_data_handler_test_t,

@@ -1086,6 +1086,21 @@ ObjectDataHandler::handle_single_mapping_overwrite(
     }
   case edge_handle_policy_t::REMAP:
     {
+      const auto block_size = ctx.tm.get_block_size();
+      if (data.bl.has_value() &&
+          overwrite_range.is_begin_aligned(block_size) &&
+          overwrite_range.is_end_aligned(block_size) &&
+          overwrite_range.aligned_len == block_size &&
+          mapping.is_real() &&
+          !mapping.is_pending() &&
+          !mapping.is_clone() &&
+          !mapping.has_shadow_val() &&
+          mapping.get_key() == overwrite_range.aligned_begin &&
+          mapping.get_length() == overwrite_range.aligned_len) {
+        return ctx.tm.replace_data_extent<ObjectDataBlock>(
+          ctx.t, std::move(mapping), *data.bl
+        ).discard_result();
+      }
       auto fut = base_iertr::now();
       edge_t edge =  edge_t::NONE;
       if (!overwrite_range.is_begin_aligned(ctx.tm.get_block_size())) {
