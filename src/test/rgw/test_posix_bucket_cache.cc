@@ -28,6 +28,7 @@ namespace {
 
   static const std::string bucket_root = "bucket_root";
   static const std::string database_root = "lmdb_root";
+  static const std::string notif_option = "RedisNotify";
   static const std::string tdir1 = "tdir1";
   static const std::string tdir2 = "tdir2";
 
@@ -185,7 +186,7 @@ protected:
     setup_dir2();
 
     // default tuning
-    bucket_cache = new BucketCache{&sal_driver, bucket_root, database_root};
+    bucket_cache = new BucketCache{&sal_driver, bucket_root, database_root, notif_option};
   }
 
   static void TearDownTestSuite() {
@@ -239,7 +240,7 @@ protected:
 
   static void SetUpTestSuite() {
     bvec = setup_buckets();
-    bucket_cache = new BucketCache{&sal_driver, bucket_root, database_root, 2, 1, 1, 1};
+    bucket_cache = new BucketCache{&sal_driver, bucket_root, database_root, notif_option, 2, 1, 1, 1};
   }
 
   static void TearDownTestSuite() {
@@ -270,7 +271,7 @@ protected:
 
   static void SetUpTestSuite() {
     bvec = setup_buckets();
-    bucket_cache = new BucketCache{&sal_driver, bucket_root, database_root, 2, 1, 5 /* max partitions */, 1};
+    bucket_cache = new BucketCache{&sal_driver, bucket_root, database_root, notif_option, 2, 1, 5 /* max partitions */, 1};
   }
   static void TearDownTestSuite() {
     delete bucket_cache;
@@ -310,7 +311,7 @@ protected:
       ofs << "data for " << ttp << std::endl;
       ofs.close();
     }
-    bucket_cache = new BucketCache{&sal_driver, bucket_root, database_root};
+    bucket_cache = new BucketCache{&sal_driver, bucket_root, database_root, notif_option};
   }
 
   static void TearDownTestSuite() {
@@ -345,7 +346,7 @@ protected:
     sf::path tp{sf::path{bucket_root} / "inotify1"};
     sf::remove_all(tp);
     sf::create_directory(tp);
-    bucket_cache = new BucketCache{&sal_driver, bucket_root, database_root};
+    bucket_cache = new BucketCache{&sal_driver, bucket_root, database_root, notif_option};
   }
 
   void TearDown() override {
@@ -507,7 +508,7 @@ protected:
     }
     bucket_cache = new BucketCache{
       &sal_driver, bucket_root, database_root,
-      max_buckets,
+      notif_option, max_buckets,
       1 /* max_lanes */,
       1 /* max_partitions */,
       1 /* lmdb_count */};
@@ -605,7 +606,7 @@ protected:
     setup_n_buckets(bvec, 8, 5);
     bucket_cache = new BucketCache{
       &sal_driver, bucket_root, database_root,
-      4 /* max_buckets */,
+      notif_option, 4 /* max_buckets */,
       1 /* max_lanes */,
       1 /* max_partitions */,
       1 /* lmdb_count */};
@@ -679,7 +680,7 @@ protected:
     }
     bucket_cache = new BucketCache{
       &sal_driver, bucket_root, database_root,
-      4 /* max_buckets */,
+      notif_option, 4 /* max_buckets */,
       1 /* max_lanes */,
       1 /* max_partitions */,
       1 /* lmdb_count */};
@@ -736,7 +737,7 @@ protected:
     setup_n_buckets(bvec, 10, 3);
     bucket_cache = new BucketCache{
       &sal_driver, bucket_root, database_root,
-      10 /* max_buckets — more slots than DBIs */,
+      notif_option, 10 /* max_buckets — more slots than DBIs */,
       1 /* max_lanes */,
       1 /* max_partitions */,
       1 /* lmdb_count */};
@@ -782,7 +783,7 @@ protected:
     setup_n_buckets(bvec, 50, 5);
     bucket_cache = new BucketCache{
       &sal_driver, bucket_root, database_root,
-      8 /* max_buckets */,
+      notif_option, 8 /* max_buckets */,
       2 /* max_lanes */,
       2 /* max_partitions */,
       1 /* lmdb_count */};
@@ -913,7 +914,7 @@ TEST_F(BucketCacheRaceBarrier, HiwatAndEvictBlockUnderYield)
   /* tiny cache: hiwat=2, 1 lane, 2 partitions */
   test_cache = new TestBucketCache{
     &sal_driver, bucket_root, database_root,
-    2 /* max_buckets */, 1 /* lanes */, 2 /* partitions */, 1 /* lmdb */};
+    notif_option, 2 /* max_buckets */, 1 /* lanes */, 2 /* partitions */, 1 /* lmdb */};
 
   const int n_threads = 8;
   const int iterations = 2000;
@@ -993,7 +994,7 @@ TEST_F(BucketCacheRaceEvictBlock, EvictBlockUnlinkRace)
    * evict_block.  16 buckets across 2 partitions, 12 threads. */
   test_cache = new TestBucketCache{
     &sal_driver, bucket_root, database_root,
-    2 /* max_buckets */, 1 /* lanes */, 2 /* partitions */, 1 /* lmdb */};
+    notif_option, 2 /* max_buckets */, 1 /* lanes */, 2 /* partitions */, 1 /* lmdb */};
 
   const int n_threads = 128;
   const int iterations = 3000;
