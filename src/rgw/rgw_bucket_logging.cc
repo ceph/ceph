@@ -926,6 +926,9 @@ int update_bucket_logging_sources(const DoutPrefixProvider* dpp, std::unique_ptr
   return retry_raced_bucket_write(dpp, bucket.get(), [dpp, &bucket, &src_bucket_id, add, y] {
     auto& attrs = bucket->get_attrs();
     auto iter = attrs.find(RGW_ATTR_BUCKET_LOGGING_SOURCES);
+    const auto max_attr_size =
+      g_conf().get_val<Option::size_t>("rgw_max_attr_size");
+
     if (iter == attrs.end()) {
       if (!add) {
         ldpp_dout(dpp, 20) << "INFO: no logging sources attribute '" << RGW_ATTR_BUCKET_LOGGING_SOURCES
@@ -935,6 +938,12 @@ int update_bucket_logging_sources(const DoutPrefixProvider* dpp, std::unique_ptr
       source_buckets sources{src_bucket_id};
       bufferlist bl;
       ceph::encode(sources, bl);
+      if (max_attr_size > 0 && bl.length() > max_attr_size) {
+        ldpp_dout(dpp, 1) << "ERROR: encoded logging sources attribute ("
+          << bl.length() << " bytes) exceeds rgw_max_attr_size ("
+          << max_attr_size << ") for bucket '" << bucket->get_key() << "'" << dendl;
+        return -ENOSPC;
+      }
       attrs.insert(std::make_pair(RGW_ATTR_BUCKET_LOGGING_SOURCES, std::move(bl)));
       return bucket->merge_and_store_attrs(dpp, attrs, y);
     }
@@ -942,19 +951,6 @@ int update_bucket_logging_sources(const DoutPrefixProvider* dpp, std::unique_ptr
       source_buckets sources;
       ceph::decode(sources, iter->second);
       if (add) {
-        const auto max_sources = g_conf().get_val<uint64_t>(
-            "rgw_bucket_logging_max_source_buckets");
-        // Enforce the limit only when inserting a new source. Re-adding an
-        // existing source is a no-op and must not fail.
-        if (max_sources > 0 &&
-            sources.find(src_bucket_id) == sources.end() &&
-            sources.size() >= max_sources) {
-          ldpp_dout(dpp, 1) << "ERROR: logging bucket '" << bucket->get_key()
-            << "' already has " << sources.size()
-            << " source buckets (limit rgw_bucket_logging_max_source_buckets="
-            << max_sources << ")" << dendl;
-          return -ENOSPC;
-        }
         if (!sources.insert(src_bucket_id).second) {
           // already present
           return 0;
@@ -964,6 +960,12 @@ int update_bucket_logging_sources(const DoutPrefixProvider* dpp, std::unique_ptr
       }
       bufferlist bl;
       ceph::encode(sources, bl);
+      if (max_attr_size > 0 && bl.length() > max_attr_size) {
+        ldpp_dout(dpp, 1) << "ERROR: encoded logging sources attribute ("
+          << bl.length() << " bytes) exceeds rgw_max_attr_size ("
+          << max_attr_size << ") for bucket '" << bucket->get_key() << "'" << dendl;
+        return -ENOSPC;
+      }
       iter->second = std::move(bl);
       return bucket->merge_and_store_attrs(dpp, attrs, y);
     } catch (buffer::error& err) {

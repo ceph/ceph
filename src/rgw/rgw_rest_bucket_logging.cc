@@ -298,7 +298,7 @@ class RGWPutBucketLoggingOp : public RGWDefaultResponseOp {
           target_bucket_id << "', ret = " << ret << dendl;
         op_ret = ret;
         if (ret == -ENOSPC) {
-          s->err.message = "Too many source buckets for log bucket";
+          s->err.message = "Log bucket sources attribute limit exceeded";
         } else {
           s->err.message = "Failure to update source bucket name on log bucket";
         }
@@ -377,7 +377,7 @@ class RGWPutBucketLoggingOp : public RGWDefaultResponseOp {
             target_bucket_id << "', ret = " << ret << dendl;
           op_ret = ret;
           if (ret == -ENOSPC) {
-            s->err.message = "Too many source buckets for log bucket";
+            s->err.message = "Log bucket sources attribute limit exceeded";
           } else {
             s->err.message = "Failure to update source bucket name on log bucket";
           }
@@ -456,7 +456,7 @@ class RGWPostBucketLoggingOp : public RGWDefaultResponseOp {
         << "' in logging target '" << target_bucket_id << "'. error: " << ret << dendl;
       op_ret = ret;
       if (ret == -ENOSPC) {
-        s->err.message = "Too many source buckets for log bucket";
+        s->err.message = "Log bucket sources attribute limit exceeded";
       } else {
         s->err.message = "Failure to update source bucket name on log bucket";
       }
