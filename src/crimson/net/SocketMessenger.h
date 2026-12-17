@@ -72,13 +72,14 @@ public:
 
   bind_ertr::future<> bind(const entity_addrvec_t& addr) override;
 
-  /// bind one more listener per reactor core (see core_listeners), each
-  /// on the first free port in ms_bind_port_min..ms_bind_port_max, on the
-  /// IP of the main address. A connection accepted by core c's listener
-  /// is placed on core c. Best effort: once a core gets no port, neither
-  /// it nor the cores after it get a listener. Must follow a successful
-  /// bind(); if called after start(), the listeners accept at once. Not
-  /// available with dispatch_only_on_this_shard.
+  /// bind one more listener per reactor core (see core_listeners), on
+  /// free ports of ms_bind_port_min..ms_bind_port_max, in ascending order
+  /// of cores and ports, on the IP of the main address. A connection
+  /// accepted by core c's listener is placed on core c. Best effort: once
+  /// a core gets no port, neither it nor the cores after it get a
+  /// listener. Must follow a successful bind(); if called after start(),
+  /// the listeners accept at once. Not available with
+  /// dispatch_only_on_this_shard.
   seastar::future<> bind_core_listeners() override;
 
   /// the address of each core's listener, indexed by core: the current
@@ -227,7 +228,8 @@ private:
   /// the address of core's per-core listener (which it must have)
   entity_addrvec_t get_core_addr(seastar::shard_id core) const;
 
-  /// bind core's listener, unless an earlier core got no port
+  /// bind core's listener to the first free port from core_port_scan_from
+  /// on, unless an earlier core got no port
   seastar::future<> bind_core_listener(seastar::shard_id core);
   /// destroy the listeners of the cores that got no port
   seastar::future<> drop_unbound_core_listeners();
@@ -260,6 +262,10 @@ private:
   std::vector<uint32_t> core_ports;
   /// a core listener got no port: the cores after it get none either
   bool core_ports_exhausted = false;
+  /// where the next core listener starts looking for a port: right above
+  /// the port of the previous one, so that all of them together scan
+  /// ms_bind_port_min..max once
+  uint32_t core_port_scan_from = 0;
   ChainedDispatchers dispatchers;
   /// registered connections, by peer address and accepting per-core
   /// listener (nullopt for the main listener, and for outgoing ones)
