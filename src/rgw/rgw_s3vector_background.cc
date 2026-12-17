@@ -1264,12 +1264,15 @@ private:
     }
 
     // step 5: 4-tier routing pre-check (stats are global ground truth, no lock needed).
-    // Ghost count comes from PR #74 LanceDBIndexStats.num_deleted_indexed_rows:
-    // rows covered by the vector index that have since been deleted (tombstoned).
+    // Ghost count = table-wide deleted-but-not-compacted rows from lancedb_table_stats()
+    // .num_deleted_rows (the per-index deleted-rows stat was removed upstream);
+    // a negative value means "unknown" and is treated as 0 ghosts.
     // This is authoritative, shared across RGW instances, and self-resets on COMPACT.
     const double total_rows = static_cast<double>(total_rows_int);
     const uint64_t unindexed_rows = vector_index_status.num_unindexed_rows;
-    const uint64_t ghost_rows     = vector_index_status.num_deleted_indexed_rows;
+    const int64_t deleted_rows_signed = get_deleted_row_count(table);
+    const uint64_t ghost_rows     = (deleted_rows_signed > 0)
+        ? static_cast<uint64_t>(deleted_rows_signed) : 0;
     const uint64_t num_segments   = vector_index_status.num_indices;
 
     // Ghost ratio denominator: indexed rows that are either live or deleted (tombstoned).
@@ -1539,7 +1542,9 @@ private:
       // Re-read ghost count from fresh stats
       auto recheck_stats = get_vector_index_stats(table);
       if (recheck_stats) {
-        const uint64_t recheck_ghost = recheck_stats->num_deleted_indexed_rows;
+        const int64_t recheck_deleted = get_deleted_row_count(table);
+        const uint64_t recheck_ghost = (recheck_deleted > 0)
+            ? static_cast<uint64_t>(recheck_deleted) : 0;
         const uint64_t recheck_indexed_total = recheck_stats->num_indexed_rows + recheck_ghost;
         const double recheck_ghost_ratio = (recheck_indexed_total > 0)
             ? static_cast<double>(recheck_ghost) / static_cast<double>(recheck_indexed_total)

@@ -458,6 +458,7 @@ impl ObjectStore for RGWObjectStore {
                 }
                 let e_tag = etag_buf.as_string();
                 Ok(PutResult {
+                    extensions: Default::default(),
                     e_tag,
                     version: None,
                 })
@@ -502,6 +503,7 @@ impl ObjectStore for RGWObjectStore {
                 }
                 let e_tag = etag_buf.as_string();
                 Ok(PutResult {
+                    extensions: Default::default(),
                     e_tag,
                     version: None,
                 })
@@ -555,6 +557,7 @@ impl ObjectStore for RGWObjectStore {
                 }
                 let e_tag = etag_buf.as_string();
                 Ok(PutResult {
+                    extensions: Default::default(),
                     e_tag,
                     version: None,
                 })
@@ -576,6 +579,7 @@ impl ObjectStore for RGWObjectStore {
         // HEAD request
         if opts.head {
             return Ok(GetResult {
+                extensions: Default::default(),
                 payload: GetResultPayload::Stream(stream::once(async { Ok(Bytes::new()) }).boxed()),
                 range: 0..0,
                 meta,
@@ -634,6 +638,7 @@ impl ObjectStore for RGWObjectStore {
 
         if total_len == 0 {
             return Ok(GetResult {
+                extensions: Default::default(),
                 payload: GetResultPayload::Stream(stream::once(async { Ok(Bytes::new()) }).boxed()),
                 meta,
                 range: range_start..range_end,
@@ -710,6 +715,7 @@ impl ObjectStore for RGWObjectStore {
             }
 
             return Ok(GetResult {
+                extensions: Default::default(),
                 payload: GetResultPayload::Stream(stream::once(async move { Ok(bytes) }).boxed()),
                 meta,
                 range: range_start..range_end,
@@ -828,6 +834,7 @@ impl ObjectStore for RGWObjectStore {
         });
 
         Ok(GetResult {
+            extensions: Default::default(),
             payload: GetResultPayload::Stream(chunk_stream.boxed()),
             meta,
             range: range_start..range_end,
@@ -1109,6 +1116,7 @@ impl ObjectStore for RGWObjectStore {
         common_prefixes.dedup();
 
         Ok(ListResult {
+            extensions: Default::default(),
             common_prefixes,
             objects,
         })
@@ -1511,6 +1519,7 @@ impl MultipartUpload for RGWMultipartUpload {
         }
 
         Ok(PutResult {
+            extensions: Default::default(),
             e_tag: None,
             version: None,
         })
