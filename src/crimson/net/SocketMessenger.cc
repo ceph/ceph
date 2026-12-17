@@ -241,6 +241,7 @@ SocketMessenger::bind_core_listeners()
   const auto n_cores = seastar::this_smp_shard_count();
   core_ports.assign(n_cores, 0);
   core_ports_exhausted = false;
+  core_port_scan_from = crimson::common::local_conf()->ms_bind_port_min;
   auto cores = boost::irange<seastar::shard_id>(0, n_cores);
   return seastar::do_for_each(cores.begin(), cores.end(),
       [this](seastar::shard_id core) {
@@ -267,24 +268,33 @@ seastar::future<> SocketMessenger::bind_core_listener(seastar::shard_id core)
   if (core_ports_exhausted) {
     return seastar::now();
   }
-  using crimson::common::local_conf;
+  const uint32_t scan_from = core_port_scan_from;
+  const uint32_t max_port = crimson::common::local_conf()->ms_bind_port_max;
   auto core_listener = core_listeners[core];
-  return listen_on_first_free_port(get_myaddr(),
-      local_conf()->ms_bind_port_min,
-      local_conf()->ms_bind_port_max,
-      [core_listener](const entity_addr_t& to_bind) {
-    return core_listener->listen(to_bind);
-  }).safe_then([this, core](uint32_t port) {
+  // The scan resumes above the previous core's port: the ports below it
+  // were found taken (by others, or by the cores before this one) a moment
+  // ago. Restarting at ms_bind_port_min would retry all of them, for each
+  // core.
+  auto bound = scan_from <= max_port
+    ? listen_on_first_free_port(get_myaddr(), scan_from, max_port,
+        [core_listener](const entity_addr_t& to_bind) {
+      return core_listener->listen(to_bind);
+    })
+    : listen_ertr::future<uint32_t>(crimson::ct_error::address_in_use::make());
+  return std::move(bound).safe_then([this, core](uint32_t port) {
     logger().info("{} bind_core_listeners: core {} listens on port {}",
                   *this, core, port);
     core_ports[core] = port;
+    core_port_scan_from = port + 1;
     return seastar::now();
-  }, listen_ertr::all_same_way([this, core](const std::error_code& e) {
+  }, listen_ertr::all_same_way(
+      [this, core, scan_from, max_port](const std::error_code& e) {
     // not fatal: the clients reach these cores via the main address, as
     // without core listeners. The ports left are for others to bind
-    logger().warn("{} bind_core_listeners: no port for core {} in "
-                  "ms_bind_port_min..max ({}): cores {}..{} get no listener",
-                  *this, core, e, core, core_ports.size() - 1);
+    logger().warn("{} bind_core_listeners: no free port for core {} in "
+                  "{}..{} ({}): cores {}..{} get no listener",
+                  *this, core, scan_from, max_port, e,
+                  core, core_ports.size() - 1);
     core_ports_exhausted = true;
     return seastar::now();
   }));
