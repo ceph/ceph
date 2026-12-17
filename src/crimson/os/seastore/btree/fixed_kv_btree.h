@@ -2893,9 +2893,10 @@ private:
               assert(iter.is_full());
               if (pos.node->get_size() == 1) {
                 SUBTRACET(seastore_fixedkv_tree, "collapsing root", c.trans);
-                c.cache.retire_extent(c.trans, pos.node);
                 assert(pos.pos == 0);
-                auto node_iter = pos.get_iter();
+                auto new_root_loc =
+                  pos.get_iter()->get_val().maybe_relative_to(pos.node->get_paddr());
+                c.cache.retire_extent(c.trans, pos.node);
                 iter.internal.pop_back();
                 get_tree_stats<self_type>(c.trans).depth = iter.get_depth();
                 get_tree_stats<self_type>(c.trans).extents_num_delta--;
@@ -2903,8 +2904,7 @@ private:
                 root_block = c.cache.duplicate_for_write(
                   c.trans, root_block
                 )->template cast<RootBlock>();
-                get_root().set_location(
-                  node_iter->get_val().maybe_relative_to(pos.node->get_paddr()));
+                get_root().set_location(new_root_loc);
                 get_root().set_depth(iter.get_depth());
                 if (iter.get_depth() > 1) {
                   auto root_node = iter.get_internal(iter.get_depth()).node;

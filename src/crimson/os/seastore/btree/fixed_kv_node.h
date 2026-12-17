@@ -44,6 +44,9 @@ struct FixedKVNode : CachedExtent {
   FixedKVNode(const FixedKVNode &rhs)
     : CachedExtent(rhs),
       range(rhs.range) {}
+  FixedKVNode(const FixedKVNode &rhs, CachedExtent::share_buffer_t s)
+    : CachedExtent(rhs, s),
+      range(rhs.range) {}
 
   virtual fixed_kv_node_meta_t<node_key_t> get_node_meta() const = 0;
   virtual ~FixedKVNode() = default;
@@ -172,6 +175,11 @@ struct FixedKVInternalNode
       ParentNode<node_type_t, NODE_KEY>(rhs) {
     this->set_layout_buf(this->get_bptr().c_str());
   }
+  FixedKVInternalNode(const FixedKVInternalNode &rhs, CachedExtent::share_buffer_t s)
+    : FixedKVNode<NODE_KEY>(rhs, s),
+      ParentNode<node_type_t, NODE_KEY>(rhs) {
+    this->set_layout_buf(this->get_bptr().c_str());
+  }
 
   uint16_t get_node_split_pivot() const final{
     return this->get_split_pivot().get_offset();
@@ -215,6 +223,10 @@ struct FixedKVInternalNode
     this->set_layout_buf(this->get_bptr().c_str());
   }
 
+  void on_set_bptr() final {
+    this->set_layout_buf(this->get_bptr().c_str());
+  }
+
   void on_invalidated(Transaction &t) final {
     this->child_node_t::on_invalidated();
   }
@@ -241,10 +253,32 @@ struct FixedKVInternalNode
 	    ? &delta_buffer : nullptr;
   }
 
+  typename node_layout_t::undo_buffer_t undo_buffer;
+  typename node_layout_t::undo_buffer_t *maybe_get_undo_buffer() {
+    return this->is_borrowed_buffer() ? &undo_buffer : nullptr;
+  }
+
   CachedExtentRef duplicate_for_write(Transaction&) override {
     assert(delta_buffer.empty());
     return CachedExtentRef(new node_type_t(*this));
-  };
+  }
+
+  CachedExtentRef duplicate_for_write_borrowed(Transaction&) override {
+    assert(delta_buffer.empty());
+    return CachedExtentRef(new node_type_t(*this, CachedExtent::share_buffer_t{}));
+  }
+
+  void undo_borrowed_mutations(char *buf) final {
+    if (!undo_buffer.empty()) {
+      node_layout_t layout;
+      layout.set_layout_buf(buf);
+      undo_buffer.replay_reverse(layout);
+    }
+  }
+
+  void clear_borrowed_undo() final {
+    undo_buffer.clear();
+  }
 
   void clear_delta() final {
     delta_buffer.clear();
@@ -273,7 +307,8 @@ struct FixedKVInternalNode
     return this->journal_update(
       iter,
       this->maybe_generate_relative(addr),
-      maybe_get_delta_buffer());
+      maybe_get_delta_buffer(),
+      maybe_get_undo_buffer());
   }
 
   void insert(
@@ -288,12 +323,14 @@ struct FixedKVInternalNode
       iter.get_offset(),
       pivot,
       (void*)nextent);
+    this->detach_borrowed_buffer();
     this->insert_child_ptr(iter.get_offset(), nextent);
     return this->journal_insert(
       iter,
       pivot,
       this->maybe_generate_relative(addr),
-      maybe_get_delta_buffer());
+      maybe_get_delta_buffer(),
+      maybe_get_undo_buffer());
   }
 
   void remove(internal_const_iterator_t iter) {
@@ -303,10 +340,12 @@ struct FixedKVInternalNode
       this->t->get_trans_id(),
       iter.get_offset(),
       iter.get_key());
+    this->detach_borrowed_buffer();
     this->remove_child_ptr(iter.get_offset());
     return this->journal_remove(
       iter,
-      maybe_get_delta_buffer());
+      maybe_get_delta_buffer(),
+      maybe_get_undo_buffer());
   }
 
   void replace(
@@ -322,12 +361,14 @@ struct FixedKVInternalNode
       iter.get_key(),
       pivot,
       (void*)nextent);
+    this->detach_borrowed_buffer();
     this->update_child_ptr(iter.get_offset(), nextent);
     return this->journal_replace(
       iter,
       pivot,
       this->maybe_generate_relative(addr),
-      maybe_get_delta_buffer());
+      maybe_get_delta_buffer(),
+      maybe_get_undo_buffer());
   }
 
   std::tuple<Ref, Ref, NODE_KEY>
@@ -612,6 +653,11 @@ struct FixedKVLeafNode
       modifications(rhs.modifications) {
     this->set_layout_buf(this->get_bptr().c_str());
   }
+  FixedKVLeafNode(const FixedKVLeafNode &rhs, CachedExtent::share_buffer_t s)
+    : FixedKVNode<NODE_KEY>(rhs, s),
+      modifications(rhs.modifications) {
+    this->set_layout_buf(this->get_bptr().c_str());
+  }
 
   bool is_linked() const final {
     return this->has_parent_tracker() ||
@@ -624,6 +670,10 @@ struct FixedKVLeafNode
   uint64_t modifications = 0;
 
   void on_data_commit() final {
+    this->set_layout_buf(this->get_bptr().c_str());
+  }
+
+  void on_set_bptr() final {
     this->set_layout_buf(this->get_bptr().c_str());
   }
 
@@ -715,10 +765,33 @@ struct FixedKVLeafNode
     return this->is_mutation_pending() ? &delta_buffer : nullptr;
   }
 
+  typename node_layout_t::undo_buffer_t undo_buffer;
+  typename node_layout_t::undo_buffer_t *maybe_get_undo_buffer() {
+    return this->is_borrowed_buffer() ? &undo_buffer : nullptr;
+  }
+
   CachedExtentRef duplicate_for_write(Transaction&) override {
     assert(delta_buffer.empty());
     return CachedExtentRef(new node_type_t(*static_cast<node_type_t*>(this)));
-  };
+  }
+
+  CachedExtentRef duplicate_for_write_borrowed(Transaction&) override {
+    assert(delta_buffer.empty());
+    return CachedExtentRef(
+      new node_type_t(*static_cast<node_type_t*>(this), CachedExtent::share_buffer_t{}));
+  }
+
+  void undo_borrowed_mutations(char *buf) final {
+    if (!undo_buffer.empty()) {
+      node_layout_t layout;
+      layout.set_layout_buf(buf);
+      undo_buffer.replay_reverse(layout);
+    }
+  }
+
+  void clear_borrowed_undo() final {
+    undo_buffer.clear();
+  }
 
   void clear_delta() final {
     delta_buffer.clear();

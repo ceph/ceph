@@ -99,7 +99,8 @@ public:
       iter,
       key,
       val,
-      maybe_get_delta_buffer());
+      maybe_get_delta_buffer(),
+      maybe_get_undo_buffer());
     return iter;
   }
 
@@ -110,13 +111,15 @@ public:
     return journal_update(
       iter,
       val,
-      maybe_get_delta_buffer());
+      maybe_get_delta_buffer(),
+      maybe_get_undo_buffer());
   }
 
   void remove(const_iterator iter) final {
     return journal_remove(
       iter,
-      maybe_get_delta_buffer());
+      maybe_get_delta_buffer(),
+      maybe_get_undo_buffer());
   }
 
   void do_on_rewrite(Transaction &t, CachedExtent &extent) final {}

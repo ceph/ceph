@@ -120,6 +120,15 @@ public:
       bool is_weak) {
     LOG_PREFIX(Cache::create_transaction);
 
+    if (!borrowed_mutating_extents.empty()) {
+      materialize_all_borrowed_extents();
+    }
+    if (src == Transaction::src_t::READ) {
+      ++active_read_transactions;
+    } else {
+      ++active_write_transactions;
+    }
+
     ++(get_by_src(stats.trans_created_by_src, src));
 
     auto ret = boost::intrusive_ptr(new Transaction(
@@ -143,6 +152,9 @@ public:
   void retire_extent(Transaction &t, CachedExtentRef ref) {
     LOG_PREFIX(Cache::retire_extent);
     SUBDEBUGT(seastore_cache, "retire extent -- {}", t, *ref);
+    if (ref->is_borrowed_buffer()) {
+      undo_and_release_borrowed_extent(*ref);
+    }
     t.add_present_to_retired_set(ref);
   }
 
@@ -1947,6 +1959,12 @@ private:
   // When true, compute and verify full-block prev_crc/final_crc on every
   // metadata journal delta commit.
   const bool delta_crc_check;
+  size_t active_read_transactions = 0;
+  size_t active_write_transactions = 0;
+  std::vector<CachedExtentRef> borrowed_mutating_extents;
+
+  void materialize_all_borrowed_extents();
+  void undo_and_release_borrowed_extent(CachedExtent &ext);
   RootBlockRef root;               ///< ref to current root
   ExtentIndex extents_index;             ///< set of live extents
 

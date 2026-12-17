@@ -228,6 +228,7 @@ class CachedExtent
   friend class onode::TestReplayExtent;
 
   uint32_t last_committed_crc = 0;
+  bool borrowed_buffer = false;
 
   // Points at the prior stable version while in state MUTATION_PENDING
   // or is rewriting (in state INITIAL_WRITE_PENDING).
@@ -271,6 +272,47 @@ public:
    * on_delta_write().
    */
   virtual CachedExtentRef duplicate_for_write(Transaction &t) = 0;
+
+  /**
+   * duplicate_for_write_borrowed
+   *
+   * Optional zero-COW variant of duplicate_for_write() that shares prior's
+   * bufferptr and records compact undo information for any mutations so that
+   * prior can be restored bit-for-bit on transaction abort, extent retirement,
+   * or arrival of a concurrent transaction. Return nullptr to fall back to
+   * normal copy-on-write duplication.
+   */
+  virtual CachedExtentRef duplicate_for_write_borrowed(Transaction &t) {
+    return {};
+  }
+
+  /// Replay recorded undo operations in reverse onto buf (restoring prior).
+  virtual void undo_borrowed_mutations(char *buf) {}
+
+  /// Discard recorded undo operations (called on commit or materialization).
+  virtual void clear_borrowed_undo() {}
+
+  bool is_borrowed_buffer() const {
+    return borrowed_buffer;
+  }
+
+  /// Materialize prior_instance's buffer with undo replayed and detach from
+  /// borrowed-buffer mode. Used when a concurrent transaction arrives or when
+  /// a ParentNode is about to shift keys/indices (insert/remove/replace) that
+  /// prior_instance's children[] array depends on.
+  void detach_borrowed_buffer() {
+    if (!borrowed_buffer) {
+      return;
+    }
+    auto prior = get_prior_instance();
+    assert(prior && is_mutation_pending());
+    auto nbp = create_extent_ptr_rand(get_length());
+    get_bptr().copy_out(0, get_length(), nbp.c_str());
+    undo_borrowed_mutations(nbp.c_str());
+    prior->set_bptr(std::move(nbp));
+    clear_borrowed_undo();
+    borrowed_buffer = false;
+  }
 
   /**
    * prepare_write

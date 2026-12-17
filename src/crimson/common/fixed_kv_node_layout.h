@@ -318,12 +318,91 @@ public:
     }
   };
 
+  struct undo_entry_t {
+    enum class op_t : uint8_t {
+      RESTORE_VAL,     // undo update(): restore raw val at idx
+      RESTORE_KV,      // undo replace(): restore raw key+val at idx
+      REMOVE_AND_TAIL, // undo insert(): remove idx + restore old unused tail slot
+      INSERT_KV,       // undo remove(): re-insert raw key+val at idx
+    } op;
+    uint16_t idx;
+    KINT key;
+    VINT val;
+  };
+
+  struct undo_buffer_t {
+    std::vector<undo_entry_t> entries;
+
+    bool empty() const { return entries.empty(); }
+    void clear() { entries.clear(); }
+
+    void record_update(uint16_t idx, const VINT &old_val) {
+      entries.push_back(undo_entry_t{
+        undo_entry_t::op_t::RESTORE_VAL, idx, KINT(), old_val});
+    }
+    void record_replace(uint16_t idx, const KINT &old_key, const VINT &old_val) {
+      entries.push_back(undo_entry_t{
+        undo_entry_t::op_t::RESTORE_KV, idx, old_key, old_val});
+    }
+    void record_insert(uint16_t idx, const KINT &old_tail_key, const VINT &old_tail_val) {
+      entries.push_back(undo_entry_t{
+        undo_entry_t::op_t::REMOVE_AND_TAIL, idx, old_tail_key, old_tail_val});
+    }
+    void record_remove(uint16_t idx, const KINT &old_key, const VINT &old_val) {
+      entries.push_back(undo_entry_t{
+        undo_entry_t::op_t::INSERT_KV, idx, old_key, old_val});
+    }
+
+    void replay_reverse(FixedKVNodeLayout &node) const {
+      for (auto it = entries.rbegin(); it != entries.rend(); ++it) {
+        const auto &e = *it;
+        switch (e.op) {
+        case undo_entry_t::op_t::RESTORE_VAL:
+          node.get_val_ptr()[e.idx] = e.val;
+          break;
+        case undo_entry_t::op_t::RESTORE_KV:
+          node.get_key_ptr()[e.idx] = e.key;
+          node.get_val_ptr()[e.idx] = e.val;
+          break;
+        case undo_entry_t::op_t::REMOVE_AND_TAIL: {
+          auto iter = node.iter_idx_mut(e.idx);
+          node.remove(iter);
+          auto tail = node.get_size();
+          node.get_key_ptr()[tail] = e.key;
+          node.get_val_ptr()[tail] = e.val;
+          break;
+        }
+        case undo_entry_t::op_t::INSERT_KV: {
+          auto iter = node.iter_idx_mut(e.idx);
+          node.copy_from_local_pub(iter + 1, iter, node.end());
+          node.get_key_ptr()[e.idx] = e.key;
+          node.get_val_ptr()[e.idx] = e.val;
+          node.set_size(node.get_size() + 1);
+          break;
+        }
+        }
+      }
+    }
+  };
+
+  iterator iter_idx_mut(uint16_t off) {
+    return iterator(this, off);
+  }
+  void copy_from_local_pub(iterator tgt, iterator from_src, iterator to_src) {
+    copy_from_local(tgt, from_src, to_src);
+  }
+
   void journal_insert(
     const_iterator _iter,
     const K &key,
     const V &val,
-    delta_buffer_t *recorder) {
+    delta_buffer_t *recorder,
+    undo_buffer_t *undo = nullptr) {
     auto iter = iterator(this, _iter.offset);
+    if (undo) {
+      auto sz = get_size();
+      undo->record_insert(_iter.offset, get_key_ptr()[sz], get_val_ptr()[sz]);
+    }
     if (recorder) {
       recorder->insert(
 	key,
@@ -335,8 +414,12 @@ public:
   void journal_update(
     const_iterator _iter,
     const V &val,
-    delta_buffer_t *recorder) {
+    delta_buffer_t *recorder,
+    undo_buffer_t *undo = nullptr) {
     auto iter = iterator(this, _iter.offset);
+    if (undo) {
+      undo->record_update(_iter.offset, get_val_ptr()[_iter.offset]);
+    }
     if (recorder) {
       recorder->update(iter->get_key(), val);
     }
@@ -347,8 +430,13 @@ public:
     const_iterator _iter,
     const K &key,
     const V &val,
-    delta_buffer_t *recorder) {
+    delta_buffer_t *recorder,
+    undo_buffer_t *undo = nullptr) {
     auto iter = iterator(this, _iter.offset);
+    if (undo) {
+      undo->record_replace(
+        _iter.offset, get_key_ptr()[_iter.offset], get_val_ptr()[_iter.offset]);
+    }
     if (recorder) {
       recorder->remove(iter->get_key());
       recorder->insert(key, val);
@@ -356,11 +444,15 @@ public:
     replace(iter, key, val);
   }
 
-
   void journal_remove(
     const_iterator _iter,
-    delta_buffer_t *recorder) {
+    delta_buffer_t *recorder,
+    undo_buffer_t *undo = nullptr) {
     auto iter = iterator(this, _iter.offset);
+    if (undo) {
+      undo->record_remove(
+        _iter.offset, get_key_ptr()[_iter.offset], get_val_ptr()[_iter.offset]);
+    }
     if (recorder) {
       recorder->remove(iter->get_key());
     }

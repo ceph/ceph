@@ -1110,10 +1110,45 @@ void Cache::invalidate_extent(
   ++invalidation_epoch;
 }
 
+void Cache::materialize_all_borrowed_extents()
+{
+  for (auto &ext : borrowed_mutating_extents) {
+    ext->detach_borrowed_buffer();
+  }
+  borrowed_mutating_extents.clear();
+}
+
+void Cache::undo_and_release_borrowed_extent(CachedExtent &ext)
+{
+  assert(ext.is_borrowed_buffer());
+  auto prior = ext.get_prior_instance();
+  assert(prior);
+  ext.undo_borrowed_mutations(prior->get_bptr().c_str());
+  ext.clear_borrowed_undo();
+  ext.borrowed_buffer = false;
+  std::erase_if(borrowed_mutating_extents, [&ext](const CachedExtentRef &e) {
+    return e.get() == &ext;
+  });
+}
+
 void Cache::on_transaction_destruct(Transaction& t)
 {
   LOG_PREFIX(Cache::on_transaction_destruct);
   SUBTRACET(seastore_t, "", t);
+  if (t.get_src() == Transaction::src_t::READ) {
+    assert(active_read_transactions > 0);
+    --active_read_transactions;
+  } else {
+    assert(active_write_transactions > 0);
+    --active_write_transactions;
+    if (!borrowed_mutating_extents.empty()) {
+      for (auto &ext : t.mutated_block_list) {
+        if (ext->is_borrowed_buffer()) {
+          undo_and_release_borrowed_extent(*ext);
+        }
+      }
+    }
+  }
   if (t.get_src() == Transaction::src_t::READ) {
     io_stat_t read_stat;
     for (auto &e : t.reader_extents) {
@@ -1380,7 +1415,26 @@ CachedExtentRef Cache::duplicate_for_write(
     return i;
   }
 
-  auto ret = i->duplicate_for_write(t);
+  CachedExtentRef ret;
+  const bool can_borrow =
+    !booting &&
+    active_read_transactions == 0 &&
+    active_write_transactions == 1 &&
+    t.get_src() == Transaction::src_t::MUTATE &&
+    !i->is_pending_io() &&
+    !is_root_type(i->get_type()) &&
+    i->get_length() > 0 &&
+    i->get_bptr().raw_nref() == 1;
+  if (can_borrow) {
+    ret = i->duplicate_for_write_borrowed(t);
+    if (ret) {
+      ret->borrowed_buffer = true;
+      borrowed_mutating_extents.push_back(ret);
+    }
+  }
+  if (!ret) {
+    ret = i->duplicate_for_write(t);
+  }
   ret->t = &t;
   ret->set_prior_instance(i);
   if (!is_root_type(ret->get_type())) {
@@ -1426,6 +1480,11 @@ record_t Cache::prepare_record(
                              trans_src);
 
   t.write_set.clear();
+  if (!borrowed_mutating_extents.empty()) {
+    std::erase_if(borrowed_mutating_extents, [&t](const CachedExtentRef &e) {
+      return e->t == &t;
+    });
+  }
 
   record_t record(record_type_t::JOURNAL, trans_src);
   auto commit_time = seastar::lowres_system_clock::now();
@@ -1434,6 +1493,10 @@ record_t Cache::prepare_record(
   record.deltas.reserve(t.mutated_block_list.size());
   io_stat_t delta_stat;
   for (auto &i: t.mutated_block_list) {
+    if (i->is_borrowed_buffer()) {
+      i->clear_borrowed_undo();
+      i->borrowed_buffer = false;
+    }
     if (!i->is_valid()) {
       DEBUGT("invalid mutated extent -- {}", t, *i);
       continue;
@@ -2216,6 +2279,9 @@ Cache::close_ertr::future<> Cache::close()
        pinboard->get_current_size_bytes(),
        extents_index.size(),
        extents_index.get_bytes());
+  assert(borrowed_mutating_extents.empty());
+  assert(active_write_transactions == 0);
+  assert(active_read_transactions == 0);
   root.reset();
   laddr_index_clear();
   clear_dirty();

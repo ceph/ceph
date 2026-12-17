@@ -147,6 +147,9 @@ struct LBALeafNode
   LBALeafNode(const LBALeafNode &rhs)
     : parent_type_t(rhs),
       parent_node_t(rhs) {}
+  LBALeafNode(const LBALeafNode &rhs, CachedExtent::share_buffer_t s)
+    : parent_type_t(rhs, s),
+      parent_node_t(rhs) {}
 
   static constexpr extent_types_t TYPE = extent_types_t::LADDR_LEAF;
 
@@ -172,11 +175,13 @@ struct LBALeafNode
       iter.get_key(),
       pivot);
     this->on_modify();
+    this->detach_borrowed_buffer();
     return this->journal_replace(
       iter,
       pivot,
       std::move(val),
-      maybe_get_delta_buffer());
+      maybe_get_delta_buffer(),
+      this->maybe_get_undo_buffer());
   }
 
   void remove(internal_const_iterator_t iter) final {
@@ -188,10 +193,12 @@ struct LBALeafNode
       iter.get_key());
     assert(iter != this->end());
     this->on_modify();
+    this->detach_borrowed_buffer();
     this->remove_child_ptr(iter.get_offset());
     return this->journal_remove(
       iter,
-      this->maybe_get_delta_buffer());
+      this->maybe_get_delta_buffer(),
+      this->maybe_get_undo_buffer());
   }
 
   // See LBAInternalNode, same concept
@@ -316,6 +323,10 @@ struct LBALeafNode
 
   CachedExtentRef duplicate_for_write(Transaction&) final {
     return CachedExtentRef(new LBALeafNode(*this));
+  }
+  CachedExtentRef duplicate_for_write_borrowed(Transaction&) final {
+    assert(delta_buffer.empty());
+    return CachedExtentRef(new LBALeafNode(*this, CachedExtent::share_buffer_t{}));
   }
 
   std::ostream &print_detail(std::ostream &out) const final;
