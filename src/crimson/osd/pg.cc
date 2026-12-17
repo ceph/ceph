@@ -1208,12 +1208,23 @@ PG::BackgroundProcessLock::lock() noexcept
 }
 
 // We may need to rollback the ObjectContext on failed op execution.
-// Copy the current obc data before mutating it in order to recover on failures.
-std::pair<ObjectState, SnapSetContextRef>
+// Snapshot obs and snapset by value (avoiding a per-op heap allocation of
+// SnapSetContext and hobject_t copy); allocate a fresh SnapSetContext only
+// on the rare rollback path.
+struct obc_backup_t {
+  ObjectState obs;
+  std::optional<SnapSet> snapset;
+  bool ssc_exists = false;
+};
+
+obc_backup_t
 duplicate_obc_data(const ObjectContextRef &obc) {
-  ObjectState os = obc->obs;
-  SnapSetContextRef ssc = new SnapSetContext(*obc->ssc);
-  return {os, ssc};
+  obc_backup_t backup{obc->obs, std::nullopt, false};
+  if (obc->ssc) {
+    backup.snapset.emplace(obc->ssc->snapset);
+    backup.ssc_exists = obc->ssc->exists;
+  }
+  return backup;
 }
 
 PG::interruptible_future<> PG::complete_error_log(const ceph_tid_t& rep_tid,
@@ -1346,7 +1357,13 @@ PG::run_executer_fut PG::run_executer(
   auto rollbacker = ox.create_rollbacker(
     [FNAME, obc_data = duplicate_obc_data(obc), &ox, this](auto &obc) mutable {
       // First, revert the OBC state
-      obc->update_from(obc_data);
+      obc->obs = std::move(obc_data.obs);
+      if (obc_data.snapset && obc->ssc) {
+        SnapSetContextRef restored = new SnapSetContext(obc->ssc->oid);
+        restored->snapset = std::move(*obc_data.snapset);
+        restored->exists = obc_data.ssc_exists;
+        obc->ssc = std::move(restored);
+      }
       // Then clean up any prepared clone OBCs
       if (ox.has_cloning_ctx()) {
         const auto coid = ox.get_cloning_coid();
