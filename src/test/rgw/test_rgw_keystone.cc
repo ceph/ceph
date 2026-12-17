@@ -13,20 +13,27 @@
  *
  */
 
+#include <exception>
+#include <functional>
 #include <initializer_list>
 #include <optional>
 #include <string>
+#include <vector>
 
+#include <boost/asio/io_context.hpp>
+#include <boost/asio/spawn.hpp>
 #include <boost/intrusive_ptr.hpp>
 #include <boost/optional.hpp>
 
 #include <gtest/gtest.h>
 
+#include "common/async/yield_waiter.h"
 #include "common/ceph_context.h"
 #include "common/ceph_json.h"
 #include "common/dout.h"
 #include "rgw_acl_types.h"
 #include "rgw_auth.h"
+#include "rgw_auth_keystone.h"
 #include "rgw_common.h"
 #include "rgw_iam_policy.h"
 #include "rgw_keystone.h"
@@ -450,4 +457,168 @@ TEST(KeystoneOwnerCap, NonKeystoneReducedMaskOwnerNotCapped)
   CappedKeystoneIdentity local("u", RGW_PERM_READ, TYPE_RGW, true /* owns */);
   EXPECT_TRUE(verify_owner_permission(local, RGW_PERM_READ, owner,
                                       RGW_PERM_WRITE));
+}
+
+class KeystoneSecretCache : public ::testing::Test {
+protected:
+  using SecretCache = rgw::auth::keystone::SecretCache;
+  using result_t = SecretCache::result_t;
+
+  boost::intrusive_ptr<CephContext> cct;
+  SecretCache cache;
+  // declared after the cache, so suspended requests are destroyed first
+  boost::asio::io_context context;
+  ceph::async::yield_waiter<void> reply;
+  int fetches = 0;
+
+  KeystoneSecretCache()
+    : cct(new CephContext(CEPH_ENTITY_TYPE_CLIENT), false),
+      cache(cct.get(), 2) {}
+
+  result_t accept() {
+    SecretCache::secret_entry entry;
+    entry.token.set_expires(ceph_clock_now().sec() + 3600);
+    entry.secret = "secret";
+    entry.expires = cache.expiry();
+    return entry;
+  }
+
+  result_t get(const std::string& key, const SecretCache::FetchFn& answer,
+               bool good_signature = true) {
+    return cache.get(key, [&] { ++fetches; return answer(); },
+                     [&] (const std::string&) { return good_signature; },
+                     null_yield);
+  }
+
+  // the first fetch waits for reply, any later one answers right away
+  void spawn_get(SecretCache::FetchFn answer, std::optional<result_t>& out) {
+    boost::asio::spawn(context,
+        [this, answer] (boost::asio::yield_context yield) -> result_t {
+          try {
+            return cache.get("key", [&] {
+                if (fetches++ == 0) {
+                  reply.async_wait(yield);
+                }
+                return answer();
+              }, [] (const std::string&) { return true; }, yield);
+          } catch (const int err) {
+            return tl::unexpected(err);
+          }
+        }, [&out] (std::exception_ptr eptr, result_t result) {
+          if (eptr) {
+            std::rethrow_exception(eptr);
+          }
+          out = std::move(result);
+        });
+  }
+
+  void check_failed_fetch(SecretCache::FetchFn answer, int err) {
+    std::vector<std::optional<result_t>> results(10);
+    for (auto& r : results) {
+      spawn_get(answer, r);
+    }
+    context.poll();
+    ASSERT_EQ(1, fetches);
+
+    reply.complete(boost::system::error_code{});
+    context.poll();
+    EXPECT_EQ(1, fetches);
+    for (const auto& r : results) {
+      ASSERT_TRUE(r);
+      ASSERT_FALSE(*r);
+      EXPECT_EQ(err, r->error());
+    }
+
+    EXPECT_TRUE(get("key", [this] { return accept(); }));
+    EXPECT_EQ(2, fetches);
+  }
+};
+
+TEST_F(KeystoneSecretCache, ConcurrentRequestsShareOneFetch)
+{
+  std::vector<std::optional<result_t>> results(10);
+  for (auto& r : results) {
+    spawn_get([this] { return accept(); }, r);
+  }
+  context.poll();
+  ASSERT_EQ(1, fetches);
+
+  reply.complete(boost::system::error_code{});
+  context.poll();
+  for (const auto& r : results) {
+    ASSERT_TRUE(r);
+    ASSERT_TRUE(*r);
+    EXPECT_EQ("secret", (*r)->secret.value());
+  }
+
+  EXPECT_TRUE(get("key", [this] { return accept(); }));
+  EXPECT_EQ(1, fetches);
+}
+
+TEST_F(KeystoneSecretCache, RejectedKeyDoesNotEvict)
+{
+  const auto accepted = [this] { return accept(); };
+  const auto rejected = [] () -> result_t {
+    return tl::unexpected(-ERR_INVALID_ACCESS_KEY);
+  };
+  ASSERT_TRUE(get("a", accepted));
+  ASSERT_TRUE(get("b", accepted));
+  ASSERT_FALSE(get("unknown", rejected));
+  ASSERT_EQ(3, fetches);
+
+  EXPECT_TRUE(get("a", accepted));
+  EXPECT_TRUE(get("b", accepted));
+  EXPECT_EQ(3, fetches);
+}
+
+TEST_F(KeystoneSecretCache, FetchErrorIsSharedNotCached)
+{
+  check_failed_fetch([] () -> result_t {
+      return tl::unexpected(-ERR_INVALID_ACCESS_KEY);
+    }, -ERR_INVALID_ACCESS_KEY);
+}
+
+TEST_F(KeystoneSecretCache, FetchExceptionIsSharedNotCached)
+{
+  check_failed_fetch([] () -> result_t { throw -EIO; }, -EIO);
+}
+
+TEST_F(KeystoneSecretCache, BadSignatureDoesNotFailOthers)
+{
+  std::optional<result_t> bad;
+  spawn_get([] () -> result_t {
+      return tl::unexpected(-ERR_SIGNATURE_NO_MATCH);
+    }, bad);
+  std::vector<std::optional<result_t>> good(10);
+  for (auto& r : good) {
+    spawn_get([this] { return accept(); }, r);
+  }
+  context.poll();
+  ASSERT_EQ(1, fetches);
+
+  reply.complete(boost::system::error_code{});
+  context.poll();
+  ASSERT_TRUE(bad);
+  ASSERT_FALSE(*bad);
+  EXPECT_EQ(-ERR_SIGNATURE_NO_MATCH, bad->error());
+  for (const auto& r : good) {
+    ASSERT_TRUE(r);
+    EXPECT_TRUE(*r);
+  }
+}
+
+TEST_F(KeystoneSecretCache, BadSignatureKeepsCachedEntry)
+{
+  const auto accepted = [this] { return accept(); };
+  ASSERT_TRUE(get("key", accepted));
+
+  const auto bad = get("key", [] () -> result_t {
+      return tl::unexpected(-ERR_SIGNATURE_NO_MATCH);
+    }, false);
+  ASSERT_FALSE(bad);
+  EXPECT_EQ(-ERR_SIGNATURE_NO_MATCH, bad.error());
+  EXPECT_EQ(2, fetches);
+
+  EXPECT_TRUE(get("key", accepted));
+  EXPECT_EQ(2, fetches);
 }
