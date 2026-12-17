@@ -541,6 +541,10 @@ add_executable(unittest_rgw_async_utils test_rgw_async_utils.cc)
 add_ceph_unittest(unittest_rgw_async_utils)
 target_link_libraries(unittest_rgw_async_utils ${rgw_libs} ${UNITTEST_LIBS})
 
+add_executable(unittest_rgw_asio_client test_rgw_asio_client.cc)
+add_ceph_unittest(unittest_rgw_asio_client)
+target_link_libraries(unittest_rgw_asio_client ${rgw_libs} ${UNITTEST_LIBS})
+
 add_executable(unittest_rgw_asio_frontend_connection test_rgw_asio_frontend_connection.cc)
 add_ceph_unittest(unittest_rgw_asio_frontend_connection)
 target_link_libraries(unittest_rgw_asio_frontend_connection ${rgw_libs} ${UNITTEST_LIBS})
