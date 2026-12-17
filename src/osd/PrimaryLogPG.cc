@@ -1760,9 +1760,13 @@ void PrimaryLogPG::do_pg_op(OpRequestRef op, ThreadPool::TPHandle *handle)
           decode(source_pg, bp);
         }
         catch (const ceph::buffer::error& e) {
+          // Refuse retryably. A hard error is taken as a revoke, which the
+          // source retries with no delay. source_pg cannot be recovered from
+          // start_obj: that is a position, not an identity, and naming the
+          // wrong source PG would delete another source's objects.
           dout(0) << __func__ << " unable to decode PG_POOL_MIGRATION_RESERVE payload in "
-                  << *m << dendl;
-          result = -EINVAL;
+                  << *m << ", refusing" << dendl;
+          result = -EBUSY;
           break;
         }
 
