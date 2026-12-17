@@ -127,7 +127,7 @@ class Module(orchestrator.OrchestratorClientMixin, MgrModule):
             squash: str = 'none',
             sectype: Optional[List[str]] = None,
             xprtsec: Optional[str] = None,
-            cmount_path: Optional[str] = "/",
+            cmount_path: Optional[str] = None,
             transports: Optional[List[str]] = None,
             skip_notify_nfs_server: bool = False,
             kmip_key_id: Optional[str] = None
