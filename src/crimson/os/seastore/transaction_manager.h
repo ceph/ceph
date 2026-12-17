@@ -747,6 +747,109 @@ public:
     co_return exts;
   }
 
+  using replace_data_extent_iertr = base_iertr;
+  template <typename T>
+  using replace_data_extent_ret =
+    replace_data_extent_iertr::future<TCachedExtentRef<T>>;
+
+  /**
+   * replace_data_extent
+   *
+   * Atomically replaces an exact-match, direct, unshared, non-pending,
+   * non-shadowed data mapping in place in its LBA leaf node, avoiding
+   * separate LBA remove + insert operations and leaf memmoves.
+   */
+  template <typename T>
+  replace_data_extent_ret<T> replace_data_extent(
+    Transaction &t,
+    LBAMapping mapping,
+    const bufferlist &bl,
+    placement_hint_t placement_hint = placement_hint_t::HOT) {
+    static_assert(is_data_type(T::TYPE));
+    LOG_PREFIX(TransactionManager::replace_data_extent);
+    assert(mapping.is_real());
+    assert(!mapping.is_pending());
+    assert(!mapping.is_clone());
+    assert(!mapping.has_shadow_val());
+    assert(mapping.get_length() == bl.length());
+    const laddr_t laddr = mapping.get_key();
+    const extent_len_t len = mapping.get_length();
+    const paddr_t prev_addr = mapping.get_val();
+    SUBDEBUGT(seastore_tm, "{} {}~0x{:x} prev_paddr={} ...",
+              t, T::TYPE, laddr, len, prev_addr);
+
+    if (prev_addr.is_absolute()) {
+      update_hit_ratio(t, prev_addr.get_device_id());
+    }
+
+    auto maybe_mapped_extent = get_extent_if_linked(t, *(mapping.direct_cursor));
+    if (maybe_mapped_extent.has_child()) {
+      auto old_ext = co_await maybe_mapped_extent.get_child_fut_as<
+        LogicalChildNode>();
+      ceph_assert(old_ext);
+      cache->retire_extent(t, old_ext);
+    } else {
+      auto &child_pos = maybe_mapped_extent.get_child_pos();
+      std::ignore = cache->retire_absent_extent_addr_by_type(
+        t,
+        laddr,
+        prev_addr,
+        len,
+        mapping.get_extent_type(),
+        [&child_pos, laddr](auto &extent) mutable {
+          auto lextent = extent.template cast<LogicalChildNode>();
+          assert(extent.is_logical());
+          assert(!lextent->has_laddr());
+          assert(!extent.has_been_invalidated());
+          child_pos.link_child(lextent.get());
+          lextent->set_laddr(laddr);
+        });
+    }
+
+    std::vector<TCachedExtentRef<T>> exts;
+    while (exts.empty()) {
+      try {
+        ExtentPlacementManager::alloc_option_t opt{
+          placement_hint, INIT_GENERATION, false, P_ADDR_NULL,
+          epm->get_write_policy(T::TYPE, len)};
+        exts = cache->alloc_new_data_extents<T>(t, len, opt);
+      } catch (crimson::ct_error::eagain&) {}
+      if (exts.empty()) {
+        epm->maybe_wake_background();
+        co_await trans_intr::make_interruptible(epm->wait_background());
+      }
+    }
+    ceph_assert(exts.size() == 1);
+    auto new_ext = std::move(exts.front());
+    assert(is_user_transaction(t.get_src()));
+    new_ext->set_seen_by_users();
+    new_ext->set_laddr(laddr);
+    auto iter = bl.cbegin();
+    iter.copy(len, new_ext->get_bptr().c_str());
+
+    co_await mapping.direct_cursor->refresh();
+    assert(mapping.direct_cursor->get_paddr() == prev_addr);
+    co_await lba_manager->update_mapping(
+      t,
+      mapping.direct_cursor,
+      len,
+      prev_addr,
+      *new_ext);
+
+    if (new_ext->get_write_policy() != write_policy_t::WRITE_THROUGH &&
+        new_ext->get_rewrite_generation() <= epm->get_max_hot_gen()) {
+      auto prefix = new_ext->get_laddr().get_object_prefix();
+      t.touch_laddr_prefix(prefix);
+      if (auto pool = prefix.get_pool();
+          unlikely(hobject_t::is_temp_pool(pool))) {
+        prefix.set_pool(hobject_t::get_logical_pool(pool));
+        t.touch_laddr_prefix(prefix);
+      }
+    }
+    SUBDEBUGT(seastore_tm, "replaced with {}", t, *new_ext);
+    co_return new_ext;
+  }
+
   template <typename T>
   get_pin_iertr::future<TCachedExtentRef<T>>
   get_mutable_extent_by_laddr(
