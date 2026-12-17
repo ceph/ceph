@@ -37,7 +37,8 @@ single point of failure.
        :ref:`Object Gateway (RGW) <object-gateway>`,
        :ref:`Kubernetes (CSI) <ceph-csi>`
    * - Fix a problem
-     - :ref:`Troubleshooting <rados_troubleshooting>`,
+     - :ref:`Troubleshoot <troubleshoot>`,
+       :ref:`Troubleshooting <rados_troubleshooting>`,
        :doc:`Health Checks <rados/operations/health-checks>`,
        :doc:`CephFS Troubleshooting <cephfs/troubleshooting>`,
        :doc:`RGW Troubleshooting <radosgw/troubleshooting>`
