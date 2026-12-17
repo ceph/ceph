@@ -27,7 +27,13 @@
 #include <sys/stat.h>
 #include <dirent.h>
 #include <sys/uio.h>
+#include <chrono>
+#include <condition_variable>
+#include <cstring>
 #include <iostream>
+#include <mutex>
+#include <string>
+#include <thread>
 #include <vector>
 #include "json_spirit/json_spirit.h"
 
@@ -104,6 +110,52 @@ void populate_policy(char *keyid, struct fscrypt_policy_v2* policy) {
   policy->filenames_encryption_mode = FSCRYPT_MODE_AES_256_CTS;
   policy->flags = FSCRYPT_POLICY_FLAGS_PAD_32;
   memcpy(policy->master_key_identifier, keyid, FSCRYPT_KEY_IDENTIFIER_SIZE);
+}
+
+// Per-op waiter for ceph_ll_nonblocking_*
+struct NbWait {
+  std::mutex mtx;
+  std::condition_variable cv;
+  bool done = false;
+  int64_t result = 0;
+
+  void reset()
+  {
+    done = false;
+    result = 0;
+  }
+
+  int64_t wait()
+  {
+    std::unique_lock lock(mtx);
+    cv.wait(lock, [this] { return done; });
+    return result;
+  }
+
+  bool wait_for(std::chrono::milliseconds timeout)
+  {
+    std::unique_lock lock(mtx);
+    return cv.wait_for(lock, timeout, [this] { return done; });
+  }
+};
+
+static void nb_io_cb(struct ceph_ll_io_info *io_info)
+{
+  auto* w = static_cast<NbWait*>(io_info->priv);
+  std::lock_guard lock(w->mtx);
+  w->result = io_info->result;
+  w->done = true;
+  w->cv.notify_one();
+}
+
+// client_oc false — ObjectCacher would hide the classic RMW race (tracker 84260).
+static void fscrypt_mount_no_oc(struct ceph_mount_info** cmount)
+{
+  ASSERT_EQ(0, ceph_create(cmount, NULL));
+  ASSERT_EQ(0, ceph_conf_read_file(*cmount, NULL));
+  ASSERT_EQ(0, ceph_conf_parse_env(*cmount, NULL));
+  ASSERT_EQ(0, ceph_conf_set(*cmount, "client_oc", "false"));
+  ASSERT_EQ(0, do_fscrypt_mount(*cmount, NULL));
 }
 
 int init_mount(struct ceph_mount_info** cmount){
@@ -1209,6 +1261,215 @@ TEST(FSCrypt, FSCryptDummyEncryptionNoExistingRegularPolicy) {
   ASSERT_EQ(0, ceph_get_fscrypt_policy_v2(cmount, fd, &policy));
 
 
+  ceph_shutdown(cmount);
+}
+
+TEST(FSCrypt, ConcurrentUnalignedLlWrites)
+{
+  // Plain ll_write from many threads into one encrypted block loses slices
+  // when WriteEncMgr RMW is not serialized (tracker 84260).
+  struct ceph_mount_info* cmount = nullptr;
+  fscrypt_mount_no_oc(&cmount);
+
+  UserPerm* perms = ceph_mount_perms(cmount);
+  Inode* root = nullptr;
+  ASSERT_EQ(0, ceph_ll_lookup_root(cmount, &root));
+
+  Inode* file = nullptr;
+  Fh* fh = nullptr;
+  struct ceph_statx stx;
+  ASSERT_EQ(0, ceph_ll_create(cmount, root, "ll_concurrent_rmw", 0666,
+                              O_RDWR | O_CREAT | O_TRUNC, &file, &fh, &stx, 0,
+                              0, perms));
+
+  constexpr size_t nwrites = 32;
+  constexpr size_t slice = 128;
+  constexpr size_t total = nwrites * slice;
+  std::vector<int> rcs(nwrites, -1);
+  std::vector<std::thread> threads;
+  threads.reserve(nwrites);
+  for (size_t i = 0; i < nwrites; ++i) {
+    threads.emplace_back([&, i] {
+      std::string buf(slice, static_cast<char>('A' + (i % 26)));
+      rcs[i] = ceph_ll_write(cmount, fh, i * slice, slice, buf.data());
+    });
+  }
+  for (auto& t : threads) {
+    t.join();
+  }
+  for (size_t i = 0; i < nwrites; ++i) {
+    ASSERT_EQ(static_cast<int>(slice), rcs[i]) << "write " << i << " failed";
+  }
+
+  std::string out(total, '\0');
+  ASSERT_EQ(static_cast<int>(total),
+            ceph_ll_read(cmount, fh, 0, total, out.data()));
+  for (size_t i = 0; i < nwrites; ++i) {
+    const char expect = static_cast<char>('A' + (i % 26));
+    for (size_t j = 0; j < slice; ++j) {
+      EXPECT_EQ(expect, out[i * slice + j])
+          << "lost/corrupt slice at off " << (i * slice + j);
+    }
+  }
+
+  ASSERT_EQ(0, ceph_ll_close(cmount, fh));
+  ASSERT_EQ(0, ceph_ll_unlink(cmount, root, "ll_concurrent_rmw", perms));
+  ceph_shutdown(cmount);
+}
+
+TEST(FSCrypt, ConcurrentUnalignedNonblockingWrites)
+{
+  // Tracker 84260 repro via classic nonblocking API (Ganesha path). Seed one
+  // 4 KiB block of 'a', fire 32x 100-byte writes at offsets k*128 without
+  // waiting between submits, then check every slice and the 'a' gaps.
+  // Without Client::fscrypt_write_gates most slices are lost while each write
+  // still reports success.
+  struct ceph_mount_info* cmount = nullptr;
+  fscrypt_mount_no_oc(&cmount);
+
+  UserPerm* perms = ceph_mount_perms(cmount);
+  Inode* root = nullptr;
+  ASSERT_EQ(0, ceph_ll_lookup_root(cmount, &root));
+
+  Inode* file = nullptr;
+  Fh* fh = nullptr;
+  struct ceph_statx stx;
+  ASSERT_EQ(0, ceph_ll_create(cmount, root, "nb_concurrent_rmw", 0666,
+                              O_RDWR | O_CREAT | O_TRUNC, &file, &fh, &stx, 0,
+                              0, perms));
+
+  constexpr size_t block = 4096;
+  constexpr size_t nwrites = 32;
+  constexpr size_t slice = 100;
+  constexpr size_t stride = 128;
+
+  std::string seed(block, 'a');
+  ASSERT_EQ(static_cast<int>(block),
+            ceph_ll_write(cmount, fh, 0, block, seed.data()));
+  ASSERT_EQ(0, ceph_ll_fsync(cmount, fh, false));
+
+  std::vector<NbWait> waits(nwrites);
+  std::vector<ceph_ll_io_info> infos(nwrites);
+  std::vector<iovec> iovs(nwrites);
+  std::vector<std::string> bufs(nwrites);
+  for (size_t i = 0; i < nwrites; ++i) {
+    bufs[i].assign(slice, static_cast<char>('A' + (i % 26)));
+    iovs[i].iov_base = bufs[i].data();
+    iovs[i].iov_len = slice;
+    infos[i] = {};
+    infos[i].callback = nb_io_cb;
+    infos[i].priv = &waits[i];
+    infos[i].fh = fh;
+    infos[i].iov = &iovs[i];
+    infos[i].iovcnt = 1;
+    infos[i].off = static_cast<int64_t>(i * stride);
+    infos[i].write = true;
+    infos[i].fsync = false;
+    ASSERT_EQ(0, ceph_ll_nonblocking_readv_writev(cmount, &infos[i]));
+  }
+
+  for (size_t i = 0; i < nwrites; ++i) {
+    ASSERT_EQ(static_cast<int64_t>(slice), waits[i].wait())
+        << "write " << i << " failed";
+  }
+
+  std::string out(block, '\0');
+  ASSERT_EQ(static_cast<int>(block),
+            ceph_ll_read(cmount, fh, 0, block, out.data()));
+
+  size_t lost = 0;
+  for (size_t i = 0; i < nwrites; ++i) {
+    const size_t off = i * stride;
+    const char expect = static_cast<char>('A' + (i % 26));
+    for (size_t j = 0; j < slice; ++j) {
+      if (out[off + j] != expect) {
+        ++lost;
+        EXPECT_EQ(expect, out[off + j])
+            << "lost/corrupt slice at off " << (off + j);
+      }
+    }
+    const size_t gap_end = (i + 1 < nwrites) ? (i + 1) * stride : block;
+    for (size_t j = off + slice; j < gap_end; ++j) {
+      EXPECT_EQ('a', out[j]) << "gap corrupt at off " << j;
+    }
+  }
+  EXPECT_EQ(0u, lost) << "concurrent RMW dropped slices";
+
+  ASSERT_EQ(0, ceph_ll_close(cmount, fh));
+  ASSERT_EQ(0, ceph_ll_unlink(cmount, root, "nb_concurrent_rmw", perms));
+  ceph_shutdown(cmount);
+}
+
+TEST(FSCrypt, ConcurrentUnalignedNonblockingCloseWhileGateQueued)
+{
+  // Queued FSCrypt writers that finish after close must release the shared
+  // per-inode gate; otherwise the next open/write hangs.
+  struct ceph_mount_info* cmount = nullptr;
+  fscrypt_mount_no_oc(&cmount);
+
+  UserPerm* perms = ceph_mount_perms(cmount);
+  Inode* root = nullptr;
+  ASSERT_EQ(0, ceph_ll_lookup_root(cmount, &root));
+
+  Inode* file = nullptr;
+  Fh* fh = nullptr;
+  struct ceph_statx stx;
+  ASSERT_EQ(0, ceph_ll_create(cmount, root, "nb_close_queued", 0666,
+                              O_RDWR | O_CREAT | O_TRUNC, &file, &fh, &stx, 0,
+                              0, perms));
+
+  constexpr size_t nwrites = 64;
+  constexpr size_t slice = 100;
+  std::vector<NbWait> waits(nwrites);
+  std::vector<ceph_ll_io_info> infos(nwrites);
+  std::vector<iovec> iovs(nwrites);
+  std::vector<std::string> bufs(nwrites);
+
+  for (size_t i = 0; i < nwrites; ++i) {
+    bufs[i].assign(slice, static_cast<char>('A' + (i % 26)));
+    iovs[i].iov_base = bufs[i].data();
+    iovs[i].iov_len = slice;
+    infos[i] = {};
+    infos[i].callback = nb_io_cb;
+    infos[i].priv = &waits[i];
+    infos[i].fh = fh;
+    infos[i].iov = &iovs[i];
+    infos[i].iovcnt = 1;
+    infos[i].off = static_cast<int64_t>(i * slice);
+    infos[i].write = true;
+    infos[i].fsync = false;
+    ASSERT_EQ(0, ceph_ll_nonblocking_readv_writev(cmount, &infos[i]));
+  }
+
+  ASSERT_EQ(0, ceph_ll_close(cmount, fh));
+  fh = nullptr;
+
+  for (size_t i = 0; i < nwrites; ++i) {
+    const int64_t rc = waits[i].wait();
+    EXPECT_TRUE(rc == static_cast<int64_t>(slice) || rc == -EBADF)
+        << "write " << i << " unexpected result " << rc;
+  }
+
+  // Reopen and probe with an unaligned write. A leaked gate hangs here.
+  ASSERT_EQ(0, ceph_ll_open(cmount, file, O_RDWR, &fh, perms));
+  NbWait probe;
+  std::string pbuf(slice, 0x5a);
+  iovec piov{pbuf.data(), slice};
+  ceph_ll_io_info pinfo = {};
+  pinfo.callback = nb_io_cb;
+  pinfo.priv = &probe;
+  pinfo.fh = fh;
+  pinfo.iov = &piov;
+  pinfo.iovcnt = 1;
+  pinfo.off = 7;
+  pinfo.write = true;
+  ASSERT_EQ(0, ceph_ll_nonblocking_readv_writev(cmount, &pinfo));
+  ASSERT_TRUE(probe.wait_for(std::chrono::seconds(30)))
+      << "probe write timed out — FSCrypt write gate likely leaked after close";
+  ASSERT_EQ(static_cast<int64_t>(slice), probe.result);
+
+  ASSERT_EQ(0, ceph_ll_close(cmount, fh));
+  ASSERT_EQ(0, ceph_ll_unlink(cmount, root, "nb_close_queued", perms));
   ceph_shutdown(cmount);
 }
 #endif
