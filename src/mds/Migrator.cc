@@ -3778,7 +3778,32 @@ void Migrator::send_lazy_cap_import(CInode *in, Capability *cap,
                                     const lazy_cap_peer_t& p)
 {
   cap->clear_lazy_import();
-  mdcache->do_cap_import(cap->get_session(), in, cap, p.cap_id, p.seq,
+  Session *session = cap->get_session();
+  if (!session->get_connection()) {
+    // the IMPORT waits for the client to open a session here, which only
+    // the exporter's EXPORT makes it do
+    inodeno_t ino = in->ino();
+    client_t client = cap->get_client();
+    uint64_t cap_id = cap->get_cap_id();
+    ceph_seq_t issue_seq = cap->get_last_seq();
+    ceph_seq_t mseq = cap->get_mseq();
+    mds_rank_t me = mds->get_nodeid();
+    uint64_t p_cap_id = p.cap_id;
+    ceph_seq_t p_mseq = p.mseq + 1;
+    dout(10) << "client." << client << " has no connection, asking mds."
+             << p.peer << " to send the export of " << *in << dendl;
+    if (!mds->call_colocated(p.peer, [=](MDSRank *exporter) {
+          auto m = make_message<MClientCaps>(CEPH_CAP_OP_EXPORT, ino, 0,
+                                             p_cap_id, p_mseq,
+                                             exporter->get_osd_epoch_barrier());
+          m->set_cap_peer(cap_id, issue_seq, mseq, me, 0);
+          exporter->send_message_client_counted(m, client);
+        })) {
+      dout(1) << "mds." << p.peer << " is gone, client." << client
+              << " is not told about its cap on " << *in << dendl;
+    }
+  }
+  mdcache->do_cap_import(session, in, cap, p.cap_id, p.seq,
                          p.mseq, p.peer, CEPH_CAP_FLAG_AUTH);
 }
 
