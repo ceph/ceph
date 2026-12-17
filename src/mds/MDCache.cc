@@ -5575,9 +5575,11 @@ void MDCache::rejoin_gather_finish()
   if (process_imported_caps())
     return;
 
+  dout(1) << "rejoin_gather_finish: reconnect caps" << dendl;
   choose_lock_states_and_reconnect_caps();
 
   identify_files_to_recover();
+  dout(1) << "rejoin_gather_finish: caps reconnected" << dendl;
 
   // Test-only hook (tracker 80407): defer sending our rejoin acks so a
   // surviving peer has time to trim and send a cache expire while we are
@@ -5750,6 +5752,8 @@ bool MDCache::process_imported_caps()
 
   open_ino_batch_submit();
 
+  dout(1) << "process_imported_caps: " << cap_imports.size()
+	  << " cap imports, opening " << cap_imports_num_opening << dendl;
   if (cap_imports_num_opening > 0)
     return true;
 
