@@ -1,0 +1,16 @@
+release-notes:
+  section:
+    cephfs:
+      notes:
+        - |
+          The MDS encodes a large subtree map on several threads. The new
+          option `mds_subtree_map_encode_threads` (default `4`) sets the number
+          of threads.
+        - |
+          The new option `mds_export_trim_unused` (default `false`) makes the
+          MDS drop the unused dentries of a subtree before it exports the
+          subtree.
+        - |
+          The new option `mds_export_fast_empty` (default `true`) makes the MDS
+          export an empty and clean subtree without the prep stage. An
+          importer of an older release still gets the prep stage.
