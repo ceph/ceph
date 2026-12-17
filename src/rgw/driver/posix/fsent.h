@@ -23,6 +23,7 @@
 #include <sys/xattr.h>
 #include <unistd.h>
 #include <dirent.h>
+#include <atomic>
 
 
 namespace rgw { namespace sal {
@@ -68,6 +69,8 @@ static inline std::string gen_rand_instance_name()
 
   return buf;
 }
+
+class POSIXIOConf;
 
 namespace posix {
 
@@ -236,10 +239,17 @@ protected:
   Directory* parent;
   int fd{-1};
   bool need_fsync{false};
+  /* an O_TMPFILE that nothing has linked yet, reachable only through fd
+   * (File::create(), File::link_temp_file()), and whether write_attrs()
+   * has written it */
+  bool unlinked_temp{false};
+  bool temp_attrs_written{false};
   bool exist{false};
   struct statx stx;
   bool stat_done{false};
   CephContext* ctx;
+  /* the I/O settings, resolved on first use (ioc()) */
+  std::atomic<const POSIXIOConf*> io_conf{nullptr};
 
 public:
   static constexpr uint32_t FLAG_NONE =      0x0;
@@ -254,12 +264,15 @@ public:
     exist(_e.exist),
     stx(_e.stx),
     stat_done(_e.stat_done),
-    ctx(_e.ctx)
+    ctx(_e.ctx),
+    io_conf(_e.io_conf.load(std::memory_order_relaxed))
   { }
 
   virtual ~FSEnt() { }
 
   int get_fd() { return fd; };
+  /* the I/O settings this entry's opens, reads, writes and closes use */
+  const POSIXIOConf& ioc();
   void set_sync_on_close(bool sync) { need_fsync = sync; }
   std::string& get_name() { return fname; }
   void set_name(const std::string& name) { fname = name; }
@@ -282,8 +295,15 @@ public:
   virtual int link_temp_file(const DoutPrefixProvider* dpp, optional_yield y, std::string target_fname, bool excl = false) = 0;
   virtual std::unique_ptr<FSEnt> clone_base() = 0;
   virtual int fill_cache(const DoutPrefixProvider* dpp, optional_yield y, fill_cache_cb_t& cb, uint32_t flags);
+  /* FSEnt::fill_cache() from attributes the caller holds for this entry,
+   * the set it has just written, instead of reading them back */
+  int fill_cache_from(const DoutPrefixProvider* dpp, optional_yield y,
+                      fill_cache_cb_t& cb, uint32_t flags, Attrs& attrs);
   virtual std::string get_cur_version() { return ""; };
   virtual std::string get_instance() { return ""; };
+private:
+  int fill_cache_entry(const DoutPrefixProvider* dpp, optional_yield y,
+                       fill_cache_cb_t& cb, uint32_t flags, Attrs* held);
 };
 
 class File : public FSEnt {

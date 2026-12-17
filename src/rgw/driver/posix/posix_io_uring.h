@@ -11,7 +11,15 @@
 #include "include/buffer.h"
 #include "include/function2.hpp"
 #include "common/async/yield_context.h"
+#include <atomic>
+#include <mutex>
+#include <set>
+#include <string>
+#include <vector>
+
+#include "common/config_obs.h"
 #include "common/dout.h"
+#include "sync_policy.h"
 
 namespace rgw::sal {
 
@@ -41,19 +49,76 @@ inline int64_t posix_align_up(int64_t x, int64_t a = POSIX_DIRECT_ALIGN) {
 int posix_direct_write(int fd, int64_t ofs, bufferlist& bl,
                        const DoutPrefixProvider* dpp);
 
-bool posix_io_engine_is_uring(CephContext* cct, const char* engine_opt);
+// Owned by the NSFS driver. Files inherit a reference from their root directory.
+class NSFSIOConf : public md_config_obs_t {
+  ConfigProxy& conf;
+  std::mutex refresh_mutex;
+  void refresh();
+  std::vector<std::string> get_tracked_keys() const noexcept override;
+  void handle_conf_change(const ConfigProxy&, const std::set<std::string>&) override {
+    refresh();
+  }
+
+public:
+  explicit NSFSIOConf(ConfigProxy& conf);
+  ~NSFSIOConf() override;
+  const bool use_uring;
+  const rgw::posix::SyncPolicy sync_policy;
+  std::atomic<bool> nsfs_direct_io{false};
+  std::atomic<int64_t> nsfs_read_fadvise{0};
+  std::atomic<int64_t> nsfs_write_fadvise{0};
+  std::atomic<uint64_t> nsfs_get_iodepth{1};
+  std::atomic<uint64_t> nsfs_put_iodepth{1};
+  std::atomic<int64_t> nsfs_read_chunk_size{0};
+  std::atomic<int64_t> nsfs_write_chunk_size{0};
+};
+
+/* The posix driver's per-request I/O settings, as NSFSIOConf holds the
+ * nsfs driver's:  read when the gateway starts and when they change,
+ * rather than from the config, under its lock, on every open, read,
+ * write and close.  One per CephContext;  a posix FSEnt takes it from
+ * its parent, and the root from the context. */
+class POSIXIOConf : public md_config_obs_t {
+  ConfigProxy& conf;
+  std::mutex refresh_mutex;
+  void refresh();
+  std::vector<std::string> get_tracked_keys() const noexcept override;
+  void handle_conf_change(const ConfigProxy&, const std::set<std::string>&) override {
+    refresh();
+  }
+
+public:
+  explicit POSIXIOConf(ConfigProxy& conf);
+  ~POSIXIOConf() override;
+  std::atomic<rgw::posix::SyncPolicy> sync_policy{rgw::posix::SyncPolicy::NONE};
+  std::atomic<bool> direct_io{false};
+  std::atomic<int64_t> read_fadvise{0};
+  std::atomic<int64_t> write_fadvise{0};
+  std::atomic<uint64_t> get_iodepth{1};
+  std::atomic<uint64_t> put_iodepth{1};
+  std::atomic<int64_t> read_chunk_size{0};
+  std::atomic<int64_t> write_chunk_size{0};
+};
 
 /* engine=io_uring, yield available, and the thread-local ring is ready. */
 bool posix_try_use_uring(const DoutPrefixProvider* dpp, optional_yield y,
-                         bool nsfs);
+                         bool nsfs, bool use_uring);
 
 /* Clamp QD to 2 for the sync engine; log if the configured value is higher. */
 unsigned posix_sync_clamp_iodepth(const DoutPrefixProvider* dpp, unsigned qd,
                                   const char* iodepth_opt);
 
 /* Init this thread's ring from rgw_{posix,nsfs}_io_uring_* knobs.
+ * Beast strands do not pin a worker: after yield the coroutine may
+ * resume on a different thread, so this must be called on the current
+ * thread before every io_uring_get_sqe / io_uring_submit.
  * Returns true if the ring is ready. */
 bool posix_uring_ensure_ring(const DoutPrefixProvider* dpp, bool nsfs);
+
+/* The same, for the driver latched by the last posix_try_use_uring() or
+ * posix_uring_ensure_ring(dpp, nsfs):  for callers that do not know
+ * which driver they serve.  False if none has run yet. */
+bool posix_uring_ensure_ring(const DoutPrefixProvider* dpp);
 
 /* No personality:  the SQE carries the submitting task's own
  * credentials, which is what every caller did before impersonation

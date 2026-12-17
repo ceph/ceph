@@ -44,6 +44,8 @@
 #include "identity_db.h"
 #include "impersonate.h"
 #include "bucket_profile.h"
+#include "bucket_dir_cache.h"
+#include "object_attr_cache.h"
 #include "sync_fs_set.h"
 #include "adopt/adoption_queue.h"
 #include "adopt/adoption_report.h"
@@ -281,6 +283,7 @@ protected:
   struct statx stx{};
   bool stat_done{false};
   CephContext* ctx;
+  const NSFSIOConf* io_conf;
   FSStrategy* fs_strategy;
   /* the multipart layout, carried the same way and for the same reason as
    * fs_strategy:  an MPDirectory has to name and enumerate parts, and is
@@ -296,6 +299,20 @@ protected:
    * others.  See NSFSBucket::xattr_fallback(). */
   XattrStrategy* xattr_fallback{nullptr};
   PathStrategy* path_fallback{nullptr};
+  /* A temporary file an atomic PUT created (O_TMPFILE, marked by
+   * mark_fresh_temp()), with nothing on it but what write_attrs() put
+   * there and what note_written_attr() was told of:  `written_attrs` is
+   * that, by disk name, which make_dir_entry() reads in place of the
+   * file.  Neither is copied, and anything else that writes or removes
+   * an attribute through this entry drops them.  Marked only under
+   * rgw_nsfs_exclusive_access:  once published, the file is visible,
+   * and only there does nothing else change it before its row is made. */
+  bool fresh_temp{false};
+  std::optional<xattr_map_t> written_attrs;
+  /* `fd` is this entry's own open, File::open() or File::create(), as
+   * its identity:  so the identity may read the file, which is what lets
+   * read_attrs() take its attributes from the ObjectAttrCache */
+  bool opened_here{false};
   /* The names for this entry's own attributes, when they are not the
    * format's:  a bucket's directory carries the bucket's state, which is
    * RGW's in every format (DECISIONS.md 2026-10-13).  Not inherited --
@@ -312,7 +329,7 @@ public:
   static constexpr uint32_t FLAG_CURRENT =   0x2;
   static constexpr uint32_t FLAG_LIST_VERSIONS = 0x4;
 
-  FSEnt(std::string _name, Directory* _parent, CephContext* _ctx, FSStrategy* _strat = nullptr);
+  FSEnt(std::string _name, Directory* _parent, CephContext* _ctx, FSStrategy* _strat = nullptr, const NSFSIOConf* root_io = nullptr);
   FSEnt(std::string _name, Directory* _parent, struct statx& _stx, CephContext* _ctx, FSStrategy* _strat = nullptr);
   FSEnt(const FSEnt& _ent) :
     fname(_ent.fname),
@@ -321,6 +338,7 @@ public:
     stx(_ent.stx),
     stat_done(_ent.stat_done),
     ctx(_ent.ctx),
+    io_conf(_ent.io_conf),
     fs_strategy(_ent.fs_strategy),
     mpu_strategy(_ent.mpu_strategy),
     xattr_strategy(_ent.xattr_strategy),
@@ -464,6 +482,26 @@ public:
 		     const rgw_obj_key& key, uint32_t flags,
 		     const ACLOwner& bucket_owner,
 		     rgw_bucket_dir_entry& bde);
+  /* An attribute was written or removed on this entry's file other than
+   * through write_attrs():  `written_attrs` no longer says what is on it. */
+  void forget_written_attrs() {
+    fresh_temp = false;
+    written_attrs.reset();
+  }
+  /* This entry's file is an O_TMPFILE just made, with no attributes:
+   * write_attrs() may keep what it writes (see `written_attrs`). */
+  void mark_fresh_temp() {
+    written_attrs.reset();
+    fresh_temp = true;
+  }
+  /* One attribute written on this entry's file outside write_attrs(),
+   * by disk name and as it went to disk:  kept with the rest, if they
+   * are kept. */
+  void note_written_attr(const std::string& name, const std::string& value) {
+    if (written_attrs) {
+      (*written_attrs)[name] = value;
+    }
+  }
   /* `rec`, where given, is told each directory read and each entry's
    * recorded stat (the listing cache's revalidation) */
   virtual int fill_cache(const DoutPrefixProvider* dpp, optional_yield y, fill_cache_cb_t& cb, uint32_t flags, const ACLOwner& bucket_owner, const std::string& path_prefix = "", file::listing::FillRecorder* rec = nullptr);
@@ -509,7 +547,7 @@ public:
 
 class Directory : public FSEnt {
 public:
-  Directory(std::string _name, Directory* _parent, CephContext* _ctx, FSStrategy* _strat = nullptr) : FSEnt(_name, _parent, _ctx, _strat)
+  Directory(std::string _name, Directory* _parent, CephContext* _ctx, FSStrategy* _strat = nullptr, const NSFSIOConf* root_io = nullptr) : FSEnt(_name, _parent, _ctx, _strat, root_io)
     {}
   Directory(std::string _name, Directory* _parent, struct statx& _stx, CephContext* _ctx) : FSEnt(_name, _parent, _stx, _ctx)
     {}
@@ -528,6 +566,7 @@ public:
   virtual int open(const DoutPrefixProvider *dpp) override;
   virtual int close() override;
   virtual int stat(const DoutPrefixProvider *dpp, bool force = false) override;
+  int stat_open(const DoutPrefixProvider* dpp);
   virtual int remove(const DoutPrefixProvider* dpp, optional_yield y, bool delete_children) override;
   template <typename F>
     int for_each(const DoutPrefixProvider* dpp, const F& func);
@@ -861,6 +900,7 @@ class NSFSDriver : public StoreDriver {
 
 protected:
   CephContext *cct;
+  std::optional<NSFSIOConf> io_config;
   /* The executor AppMain serves requests on, for work the driver spawns
    * itself.  Null only in unit tests that construct the driver directly. */
   boost::asio::io_context* io_context;
@@ -1228,6 +1268,8 @@ protected:
   std::atomic<bool> any_copy_bundle{false};
 
 public:
+  const NSFSIOConf& get_io_conf() const { return *io_config; }
+
   NSFSDriver(CephContext *_cct,
 	     boost::asio::io_context* _io_context = nullptr)
     : StoreDriver(), cct(_cct), io_context(_io_context), zone(this)
@@ -1481,13 +1523,13 @@ public:
    * path is bound late. */
   std::unique_ptr<nsfs::Directory>
   placed_bucket_dir(const DoutPrefixProvider* dpp, const std::string& name,
-		    const std::string& tenant);
+		    const std::string& tenant, bool* cache_hit = nullptr);
 
   /* Every bucket's Directory:  placed by its row or NooBaa's record,
    * or else one with no path, which is -ENOENT. */
   std::unique_ptr<nsfs::Directory>
   bucket_dir(const DoutPrefixProvider* dpp, const std::string& name,
-	     const std::string& tenant);
+	     const std::string& tenant, bool* cache_hit = nullptr);
 
   /* The Directory for a bucket at an absolute path:  no parent, and
    * seeded with the strategies the base path's Directory is given. */
@@ -1971,6 +2013,11 @@ public:
     }
   }
   bool skip_reclone_injected() const { return inject_skip_reclone; }
+  /* rgw_nsfs_exclusive_access:  nothing but this gateway changes the
+   * data tree, so what it wrote need not be read back to be current. */
+  bool exclusive_access() {
+    return ctx()->_conf->rgw_nsfs_exclusive_access;
+  }
   bool etag_as_gateway_injected(const std::string& bucket) {
     if (!inject_etag_as_gateway_armed.load(std::memory_order_relaxed)) {
       return false;
@@ -2092,6 +2139,10 @@ public:
    * (NSFSObject::link_temp_file) -- so this counts what the gateway
    * did and not what the filesystem said. */
   std::atomic<uint64_t> publishes_as_gateway{0};
+
+  /* each bucket directory's profile and attributes, as a load last read
+   * them, for the next load to take while the directory is unchanged */
+  nsfs::BucketDirCache bucket_dir_cache;
 
   /* The POSIX credentials `who` is served as, by the same resolution
    * every operation for it uses:  a user's own row under the user
@@ -2334,6 +2385,9 @@ public:
    * directory, rather than a client's:  its keys are not clients'
    * names, so nsfs::resolve_key_path() does not reject reserved ones. */
   bool is_internal() const { return ns.has_value(); }
+
+  /* A fallback record or seeded info cannot identify the directory we opened. */
+  bool has_stored_bucket_info() const { return loaded_info.has_value(); }
 
   NSFSBucket(NSFSDriver *_dr, nsfs::Directory* _p_dir, const rgw_bucket& _b, std::optional<std::string> _ns = std::nullopt)
     : StoreBucket(_b),
@@ -2719,6 +2773,37 @@ private:
   /* the last stat() opened the key's directories in one openat2, so
    * dir_chain holds one directory for all of them (resolve_key_path()) */
   bool dir_chain_one_open{false};
+  /* state.attrset is what get_obj_attrs() last read from `ent`, and
+   * neither has been replaced since:  stat() clears it when it resolves
+   * a new entry, make_ent() when it makes one, and set_attrs() when the
+   * caller supplies the set.  A GET prepares one read op for its ACL
+   * check and another for its data, and each read every attribute
+   * again;  read_op_attrs() lets the second take the set in hand. */
+  bool attrs_read{false};
+  /* state.attrset holds a set the caller supplied with set_attrs(), and
+   * get_obj_attrs() has not read since.  That read adds the entry's
+   * attributes to the set instead of replacing it:  the caller may have
+   * supplied values the entry does not store.  An upload's meta object
+   * is one.  get_meta_obj() supplies the upload's retention and legal
+   * hold, which are kept in its record, and CompleteMultipartUpload
+   * reads the meta object's attributes and gives the result to the new
+   * object.  A read that started from an empty set dropped both, and a
+   * locked object could be deleted. */
+  bool attrs_supplied{false};
+
+  /* The derived non-MD5 etag that write_attrs() last wrote with the
+   * rest of the set:  complete() derives it before that write, and
+   * link_temp_file() then has nothing to record.  Empty when it did
+   * not. */
+  std::string derived_etag_written;
+
+  /* get_obj_attrs(), unless the set in hand is what it would read */
+  int read_op_attrs(optional_yield y, const DoutPrefixProvider* dpp) {
+    if (attrs_read && state.has_attrs) {
+      return 0;
+    }
+    return get_obj_attrs(y, dpp);
+  }
 
   /* How this object's entry is to be reached, held until an entry
    * exists to apply it to.
@@ -2757,6 +2842,17 @@ public:
    * object readable through a supplementary group and the open failing
    * with EACCES. */
   void set_access(const nsfs::FSIdentity& id, bool ro) {
+    if (pending_identity.key != id.key || pending_identity.gen != id.gen ||
+        pending_identity.cred.uid != id.cred.uid ||
+        pending_identity.cred.gid != id.cred.gid ||
+        pending_identity.cred.groups != id.cred.groups) {
+      /* The leaf and its parent directories were opened as the previous
+       * identity. Resolve the path again before using the new credentials. */
+      ent.reset();
+      dir_chain.clear();
+      attrs_read = false;
+      state.has_attrs = false;
+    }
     pending_identity = id;
     pending_read_only = ro;
     apply_pending_access();
@@ -2913,6 +3009,12 @@ public:
 			    Attrs* delattrs, optional_yield y, uint32_t flags,
 			    const rgw_owner& authenticated_user) override;
   virtual int get_obj_attrs(optional_yield y, const DoutPrefixProvider* dpp) override;
+  /* a set the caller supplies, not one read (attrs_read) */
+  virtual int set_attrs(Attrs a) override {
+    attrs_read = false;
+    attrs_supplied = true;
+    return StoreObject::set_attrs(std::move(a));
+  }
   virtual int modify_obj_attrs(const char* attr_name, bufferlist& attr_val,
 			       optional_yield y, const DoutPrefixProvider* dpp,
 			       const rgw_owner& authenticated_user,
@@ -2980,6 +3082,9 @@ public:
 		  const std::vector<std::string>* rmattrs = nullptr,
 		  int use_fd = -1, const Attrs* only = nullptr);
   int link_temp_file(const DoutPrefixProvider* dpp, optional_yield y, bool excl = false);
+  void set_derived_etag_written(std::string etag) {
+    derived_etag_written = std::move(etag);
+  }
   std::string gen_temp_fname();
   const std::string get_fname(bool use_version);
   bool check_exists(const DoutPrefixProvider* dpp) { stat(dpp); return state.exists; }
@@ -2992,7 +3097,7 @@ public:
   bool copy_source_as_gateway() const;
   int fill_cache(const DoutPrefixProvider *dpp, optional_yield y, nsfs::fill_cache_cb_t& cb);
   int stat(const DoutPrefixProvider *dpp);
-  int make_ent(nsfs::ObjectType type);
+  int make_ent(nsfs::ObjectType type, bool use_version = true);
 
   /* Put the authenticated user on the entry, so the open and the
    * attribute write that follow are that user's rather than the

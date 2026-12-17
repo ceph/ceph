@@ -21,6 +21,9 @@
 #include <sys/eventfd.h>
 #include <poll.h>
 #include <unistd.h>
+#include <algorithm>
+#include <chrono>
+#include <filesystem>
 #include "common/errno.h"
 
 #define dout_subsys ceph_subsys_rgw
@@ -36,54 +39,65 @@ void UserDBWatcher::watch_loop()
 
   struct pollfd fds[2] = {{inotify_fd, POLLIN, 0}, {event_fd, POLLIN, 0}};
 
+  /* WAL publishes its commit through the mmap'ed -shm index after the
+   * last -wal write event. Poll data_version even if writes stop, or if
+   * unrelated directory events continuously wake poll(). */
+  using clock = std::chrono::steady_clock;
+  constexpr auto interval = std::chrono::seconds(1);
+  auto next_check = clock::now() + interval;
+
   while (!shutdown.load(std::memory_order_acquire)) {
-    int ret = poll(fds, 2, -1);
+    int timeout = -1;
+    if (changed_elsewhere) {
+      const auto now = clock::now();
+      if (now >= next_check) {
+        if (changed_elsewhere(&dp)) {
+          user_cache.invalidate_all(&dp);
+        }
+        next_check = clock::now() + interval;
+      }
+      timeout = std::max<int64_t>(0, std::chrono::ceil<std::chrono::milliseconds>(
+          next_check - clock::now()).count());
+    }
+
+    int ret = poll(fds, 2, timeout);
     if (shutdown.load(std::memory_order_acquire)) {
       return;
     }
-    if (ret == -1) {
+    if (ret < 0) {
       if (errno == EINTR) {
         continue;
       }
       ldpp_dout(&dp, 0) << "poll failed: " << cpp_strerror(errno) << dendl;
+      user_cache.set_max_size(&dp, 0);
       return;
     }
-    if (ret > 0 && (fds[0].revents & POLLIN)) {
-      ssize_t len = read(inotify_fd, buf, buf_size);
-      if (len <= 0) {
-        continue;
+    if (!(fds[0].revents & POLLIN)) {
+      continue;
+    }
+    ssize_t len = read(inotify_fd, buf, buf_size);
+    if (len <= 0) {
+      continue;
+    }
+    bool modified = false;
+    bool invalidate = false;
+    for (char* ptr = buf; ptr < buf + len; ) {
+      auto* event = reinterpret_cast<struct inotify_event*>(ptr);
+      if (event->mask & IN_Q_OVERFLOW) {
+        invalidate = true;
+      } else if (event->wd == dir_watch_fd) {
+        modified |= event->len && wal_name == event->name;
+      } else if (event->mask & (IN_DELETE_SELF | IN_MOVE_SELF)) {
+        invalidate = true;
+        watch_fd = inotify_add_watch(
+            inotify_fd, db_path.c_str(), IN_MODIFY | IN_DELETE_SELF | IN_MOVE_SELF);
+      } else if (event->mask & IN_MODIFY) {
+        modified = true;
       }
-      bool invalidated = false;
-      for (char* ptr = buf; ptr < buf + len; ) {
-        auto* event = reinterpret_cast<struct inotify_event*>(ptr);
-
-        if (event->mask & IN_MODIFY) {
-            ldpp_dout(&dp, 20) << "UserCacheWatcher received event MODIFY" << dendl;
-
-        } else if (event->mask & IN_DELETE_SELF) {
-            ldpp_dout(&dp, 20) << "UserCacheWatcher received event DELETE_SELF " << dendl;
-
-        } else if (event->mask & IN_MOVE_SELF) {
-            ldpp_dout(&dp, 20) << "UserCacheWatcher received event MOVE_SELF" << dendl;
-
-        }
-        if ((event->mask & IN_MODIFY) ||
-            (event->mask & IN_DELETE_SELF) ||
-            (event->mask & IN_MOVE_SELF)) {
-          if (!invalidated) {
-            ldpp_dout(&dp, 20) << "userDB file modified, invalidating UserCache"
-              << dendl;
-            user_cache.invalidate_all(&dp);
-            invalidated = true;
-          }
-        }
-        if (event->mask & (IN_DELETE_SELF | IN_MOVE_SELF)) {
-          watch_fd = inotify_add_watch(
-            inotify_fd, db_path.c_str(),
-            IN_CLOSE_WRITE | IN_MODIFY | IN_DELETE_SELF | IN_MOVE_SELF);
-        }
-        ptr += sizeof(struct inotify_event) + event->len;
-      }
+      ptr += sizeof(struct inotify_event) + event->len;
+    }
+    if (invalidate || (modified && (!changed_elsewhere || changed_elsewhere(&dp)))) {
+      user_cache.invalidate_all(&dp);
     }
   }
 }
@@ -119,6 +133,23 @@ int UserDBWatcher::start(const DoutPrefixProvider* dpp)
     return -errno;
   }
 
+  /* Watch the directory so a newly created WAL is observed immediately. */
+  {
+    const std::filesystem::path p(db_path);
+    wal_name = p.filename().string() + "-wal";
+    const std::string dir =
+      p.has_parent_path() ? p.parent_path().string() : std::string(".");
+    dir_watch_fd = inotify_add_watch(
+      inotify_fd, dir.c_str(),
+      IN_MODIFY | IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO |
+      IN_ONLYDIR);
+    if (dir_watch_fd == -1) {
+      ldpp_dout(dpp, 0) << "UserDBWatcher: WARNING: inotify_add_watch failed "
+        "for " << dir << ": " << cpp_strerror(errno) << ";  changes in "
+        << wal_name << " will not generate notifications" << dendl;
+    }
+  }
+
   ldpp_dout(dpp, 1) << "UserDBWatcher: watching " << db_path << dendl;
   thrd = std::thread(&UserDBWatcher::watch_loop, this);
   return 0;
@@ -136,6 +167,9 @@ void UserDBWatcher::stop()
     }
     if (watch_fd >= 0) {
       inotify_rm_watch(inotify_fd, watch_fd);
+    }
+    if (dir_watch_fd >= 0) {
+      inotify_rm_watch(inotify_fd, dir_watch_fd);
     }
     if (inotify_fd >= 0) {
       ::close(inotify_fd);
