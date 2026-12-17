@@ -2698,6 +2698,17 @@ void PrimaryLogPG::do_op_impl(OpRequestRef op, ThreadPool::TPHandle *handle)
       osd->reply_op_error(op, -EAGAIN);
       return;
     }
+    if (!migrated && !is_primary() && m->get_hobj().is_snap()) {
+      // The source deletes an object's clones before its head, and the
+      // watermark only passes once the head is gone. A replica cannot see
+      // which heads are in flight, so a snap read here could resolve to a
+      // clone that has already been deleted: let the primary serve it.
+      dout(20) << __func__ << ": snap read of " << m->get_hobj()
+               << " not yet migrated, returning EAGAIN to send the read"
+               << " to the primary" << dendl;
+      osd->reply_op_error(op, -EAGAIN);
+      return;
+    }
     if (migrated && !pool_migration_uncommitted_watermarks.empty()) {
       // The delete that moved the watermark past this object has not
       // committed: wait for it; see pool_migration_uncommitted_watermarks.
@@ -2832,9 +2843,13 @@ void PrimaryLogPG::do_op_impl(OpRequestRef op, ThreadPool::TPHandle *handle)
     }
 
     // degraded object?  (the check above was for head; this could be a clone)
-    if (write_ordered &&
-	obc->obs.oi.soid.snap != CEPH_NOSNAP &&
-	is_degraded_or_backfilling_object(obc->obs.oi.soid)) {
+    // Any snap op waits while its head is migrating: the source deletes an
+    // object's clones before its head, so a read resolving to a clone in
+    // that window would see ENOENT. Write-ordered ops wait on degradation.
+    if (obc->obs.oi.soid.snap != CEPH_NOSNAP &&
+	(pool_migrations_in_flight.count(obc->obs.oi.soid.get_head()) ||
+	 (write_ordered &&
+	  is_degraded_or_backfilling_object(obc->obs.oi.soid)))) {
       dout(10) << __func__ << ": clone " << obc->obs.oi.soid
 	       << " is degraded, waiting" << dendl;
       wait_for_degraded_object(obc->obs.oi.soid, op);
