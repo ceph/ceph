@@ -83,9 +83,9 @@
 %endif
 %endif
 %bcond_without crimson
-%bcond_with crimson_pgo
-%bcond_with crimson_lto
-%bcond_with crimson_o3
+%bcond_without crimson_pgo
+%bcond_without crimson_lto
+%bcond_without crimson_o3
 %if 0%{?suse_version} || 0%{?openEuler}
 %bcond_with jaeger
 %else

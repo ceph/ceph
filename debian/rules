@@ -33,6 +33,11 @@ endif
 ifneq ($(filter pkg.ceph.crimson,$(DEB_BUILD_PROFILES)),)
   crimson_enabled := 1
   extraopts += -DWITH_CRIMSON=ON
+  ifeq (,$(findstring =Debug,$(CEPH_EXTRA_CMAKE_ARGS)))
+    WITH_CRIMSON_O3 ?= 1
+    WITH_CRIMSON_LTO ?= 1
+    WITH_CRIMSON_PGO ?= 1
+  endif
 else ifneq (,$(findstring -DWITH_CRIMSON=ON,$(CEPH_EXTRA_CMAKE_ARGS)))
   crimson_enabled := 1
 endif
