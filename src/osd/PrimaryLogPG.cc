@@ -16416,17 +16416,17 @@ struct C_PoolMigrationReservationCallback : public Context {
     pg->queue_recovery();
   }
 };
-void PrimaryLogPG::pool_migration_source_start_delete_clones(hobject_t oid) {
-  ceph_assert(pool_migration_copied_clones.count(oid) &&
-              pool_migration_copied_clones[oid].size() > 0);
+void PrimaryLogPG::pool_migration_source_start_delete_clones(hobject_t oid)
+{
   auto it = pool_migration_copied_clones.find(oid);
-  if (it != pool_migration_copied_clones.end()) {
-    for (const auto &clone : it->second) {
-      start_recovery_op(clone);
-      pool_migration_source_start_delete(clone);
-    }
-    pool_migration_copied_clones.erase(it);
+  if (it == pool_migration_copied_clones.end()) {
+    return;
   }
+  for (const auto &clone : it->second) {
+    start_recovery_op(clone);
+    pool_migration_source_start_delete(clone);
+  }
+  pool_migration_copied_clones.erase(it);
 }
 
 void PrimaryLogPG::pool_migration_source_start_delete_head(hobject_t oid)
