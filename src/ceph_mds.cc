@@ -31,6 +31,8 @@
 #include "include/random.h"
 
 #include "common/config.h"
+#include "common/config_obs.h"
+#include "common/options.h"
 #include "common/debug.h"
 #include "common/strtol.h"
 #include "common/numa.h"
@@ -78,11 +80,48 @@ static void usage()
 }
 
 
+// The MDS code reads its options through g_conf(), the context of the
+// first daemon. Copy a change made on another daemon of the process
+// (config set, central config) there, so that it takes effect.
+class ConfigForwarder : public md_config_obs_t {
+  CephContext *cct;
+public:
+  explicit ConfigForwarder(CephContext *c) : cct(c) {}
+  std::vector<std::string> get_tracked_keys() const noexcept override {
+    static const std::set<std::string_view> own = {
+      "name", "cluster", "admin_socket", "log_file", "pid_file", "keyring",
+      "key", "keyfile", "public_addr", "public_addrv", "public_bind_addr",
+      "cluster_addr", "mds_instances", "host", "chdir", "daemonize",
+      "run_dir", "fsid"};
+    std::vector<std::string> keys;
+    for (const auto& o : ceph_options) {
+      if (!own.count(o.name))
+        keys.emplace_back(o.name);
+    }
+    return keys;
+  }
+  void handle_conf_change(const ConfigProxy& conf,
+                          const std::set<std::string>& changed) override {
+    bool any = false;
+    for (const auto& key : changed) {
+      std::string val, cur;
+      if (conf.get_val(key, &val) < 0 ||
+          (g_conf().get_val(key, &cur) == 0 && cur == val))
+        continue;
+      if (g_conf().set_val(key, val) == 0)
+        any = true;
+    }
+    if (any)
+      g_conf().apply_changes(nullptr);
+  }
+};
+
 struct MDSInstance {
   CephContext *cct = nullptr;
   Messenger *msgr = nullptr;
   std::unique_ptr<MonClient> monc;
   MDSDaemon *mds = nullptr;
+  std::unique_ptr<ConfigForwarder> conf_fwd;
 };
 static std::vector<MDSInstance> instances;
 
@@ -270,6 +309,8 @@ int main(int argc, const char **argv)
       i.cct = make_instance_context(orig_args, id);
       if (!i.cct)
         forker.exit(1);
+      i.conf_fwd = std::make_unique<ConfigForwarder>(i.cct);
+      i.cct->_conf.add_observer(i.conf_fwd.get());
     }
     i.msgr = make_messenger(i.cct);
     if (!i.msgr)
@@ -350,6 +391,8 @@ int main(int argc, const char **argv)
       delete i.mds;
       delete i.msgr;
       i.monc.reset();
+      if (i.conf_fwd)
+        i.cct->_conf.remove_observer(i.conf_fwd.get());
       if (i.cct != g_ceph_context)
         i.cct->put();
     }
