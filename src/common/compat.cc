@@ -580,6 +580,14 @@ int ceph_pthread_setname(char const* name)
 #elif defined(HAVE_PTHREAD_SETNAME_NP)
   #if defined(__APPLE__)
       return pthread_setname_np(name);
+  #elif defined(__linux__)
+      // The kernel keeps at most 15 characters, and pthread_setname_np()
+      // fails with ERANGE for a longer name. Give the kernel the first 15
+      // characters. The cached name keeps the full name.
+      char kernel_name[16];
+      strncpy(kernel_name, name, sizeof(kernel_name) - 1);
+      kernel_name[sizeof(kernel_name) - 1] = '\0';
+      return pthread_setname_np(pthread_self(), kernel_name);
   #else
       return pthread_setname_np(pthread_self(), name);
   #endif
