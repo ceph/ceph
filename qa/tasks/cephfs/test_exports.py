@@ -1800,11 +1800,16 @@ done
     def test_dist_tree_replicas_get_split_fragtree(self):
         """
         That when a rank that ceph.dir.pin.fragtree placed fragments on
-        splits one of them, every rank with a replica of the directory
-        inode gets the new dirfragtree: the auth gathers the split through
-        the dirfragtreelock, which then stays in LOCK on this subtree root,
-        and a replica that kept the old tree made clients send the requests
-        of a fragment to a rank that forwards them.
+        splits or merges one of them, every rank with a replica of the
+        directory inode gets the new dirfragtree, whether that rank is the
+        auth of the inode or not.  A replica that kept the old tree made
+        clients send the requests of a fragment to a rank that forwards
+        them.
+
+        - Another rank: the auth gathers the change through the
+          dirfragtreelock, which then stays in LOCK on this subtree root.
+        - The auth, in MIX: only the replicas of the fragmented dirfrag
+          get a fragment_notify, and the lock may stay in MIX for good.
         """
 
         self.fs.set_max_mds(3)
@@ -1870,22 +1875,49 @@ done
                                          for _, s in trees().values()),
                              timeout=60)
 
-        # split a fragment on a rank that is not the auth of the inode
-        placed = frag_auth()
-        fg, rank = sorted((f, r) for f, r in placed.items() if r != auth_rank)[0]
-        bits = len(fg) - 1
-        value = int(fg[:-1], 2) << (24 - bits) if bits else 0
-        self.fs.rank_asok(['dirfrag', 'split', path, f"{value:x}/{bits}", '1'],
-                          rank=rank, status=self.status)
-        kids = {fg[:-1] + '0*', fg[:-1] + '1*'}
-        self.wait_until_true(lambda: kids <= set(frag_auth()), timeout=60)
+        def idft_state(rank):
+            i = self.fs.rank_asok(['dump', 'inode', str(ino)], rank=rank,
+                                  status=self.status)
+            # a lock in SYNC that nobody holds dumps nothing
+            return i['dirfragtreelock'].get('state', 'sync')
 
-        def replicas_agree():
-            t = trees()
-            log.info(f"{path}: split {fg} on rank {rank}: {t}")
-            return (len(t) == 3 and
-                    all(s == auth_tree(t) for _, s in t.values()))
-        self.wait_until_true(replicas_agree, timeout=60)
+        def frag_arg(fg):
+            bits = len(fg) - 1
+            value = int(fg[:-1], 2) << (24 - bits) if bits else 0
+            return f"{value:x}/{bits}"
+
+        def change(op, fg, rank, done):
+            log.info(f"{path}: {op} {fg} on rank {rank}, idft on the auth: "
+                     f"{idft_state(auth_rank)}")
+            args = [fg] if op == 'merge' else [fg, '1']
+            args[0] = frag_arg(fg)
+            self.fs.rank_asok(['dirfrag', op, path] + args, rank=rank,
+                              status=self.status)
+            self.wait_until_true(lambda: done(set(frag_auth())), timeout=60)
+
+            def replicas_agree():
+                t = trees()
+                log.info(f"{path}: {op} {fg} on rank {rank}: {t}")
+                return (len(t) == 3 and
+                        all(s == auth_tree(t) for _, s in t.values()))
+            self.wait_until_true(replicas_agree, timeout=60)
+
+        # split a fragment on a rank that is not the auth of the inode, and
+        # one on the auth, then merge them back, each on the rank that
+        # split it
+        placed = frag_auth()
+        for rank in (sorted(r for r in set(placed.values()) if r != auth_rank)[0],
+                     auth_rank):
+            if rank == auth_rank:
+                # the gather of the changes above scatters the lock again:
+                # make the changes of the auth in MIX
+                self.wait_until_true(lambda: idft_state(auth_rank) == 'mix',
+                                     timeout=60)
+            fg = sorted(f for f, r in placed.items() if r == rank)[0]
+            kids = {fg[:-1] + '0*', fg[:-1] + '1*'}
+            change('split', fg, rank, lambda frags: kids <= frags)
+            change('merge', fg, rank,
+                   lambda frags: fg in frags and not kids & frags)
 
     def test_dist_tree_shared_dir_unlink(self):
         """
