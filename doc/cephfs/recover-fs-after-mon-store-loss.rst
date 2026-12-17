@@ -1,6 +1,10 @@
 Recovering the file system after catastrophic Monitor store loss
 ================================================================
 
+.. meta::
+   :description: Recover a CephFS file system after the loss of every Monitor store, tested only for a single active MDS: recreate the FSMap, add back additional data pools, and let MDS daemons join.
+   :ceph-page-type: procedure
+
 During rare occasions, all the Monitor stores of a cluster may get corrupted
 or lost. To recover the cluster in such a scenario, you need to rebuild the
 Monitor stores using the OSDs (see :ref:`mon-store-recovery-using-osds`),

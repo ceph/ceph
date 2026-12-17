@@ -2,6 +2,10 @@
 cephfs-journal-tool
 ===================
 
+.. meta::
+   :description: The cephfs-journal-tool syntax for experts, a dangerous tool that edits CephFS journals: its journal, header and event modes, event filters and output modes, options and examples.
+   :ceph-page-type: reference
+
 Purpose
 -------
 
