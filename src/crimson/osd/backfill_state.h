@@ -13,6 +13,7 @@
 #include <boost/statechart/state_machine.hpp>
 #include <boost/statechart/transition.hpp>
 
+#include "crimson/osd/projected_log.h"
 #include "osd/recovery_types.h"
 #include "osd/PGLog.h"
 #include "osd/PeeringState.h"
@@ -447,7 +448,7 @@ struct BackfillState::PeeringFacade {
 // of behaviour that must be provided by a unit test's mock.
 struct BackfillState::PGFacade {
   virtual const eversion_t& get_projected_last_update() const = 0;
-  virtual const PGLog::IndexedLog& get_projected_log() const = 0;
+  virtual const ProjectedLog& get_projected_log() const = 0;
 
   virtual std::ostream &print(std::ostream &out) const = 0;
   virtual ~PGFacade() {}
