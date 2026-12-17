@@ -16,7 +16,7 @@ using std::list;
 using std::pair;
 using std::multimap;
 
-static multimap<ceph_filelock, ceph_lock_state_t*> global_waiting_locks;
+static ceph_lock_waiters_t process_waiting_locks;
 
 std::ostream& operator<<(std::ostream& out, const ceph_filelock& l) {
   out << "start: " << l.start << ", length: " << l.length
@@ -26,14 +26,21 @@ std::ostream& operator<<(std::ostream& out, const ceph_filelock& l) {
   return out;
 }
 
-static void remove_global_waiting(ceph_filelock &fl, ceph_lock_state_t *lock_state)
+ceph_lock_state_t::ceph_lock_state_t(CephContext *cct_, int type_,
+                                     ceph_lock_waiters_t *waiters_)
+  : cct(cct_), type(type_),
+    global_waiting_locks(waiters_ ? waiters_ : &process_waiting_locks)
 {
-  for (auto p = global_waiting_locks.find(fl);
-       p != global_waiting_locks.end(); ) {
+}
+
+void ceph_lock_state_t::remove_global_waiting(const ceph_filelock &fl)
+{
+  for (auto p = global_waiting_locks->find(fl);
+       p != global_waiting_locks->end(); ) {
     if (p->first != fl)
       break;
-    if (p->second == lock_state) {
-      global_waiting_locks.erase(p);
+    if (p->second == this) {
+      global_waiting_locks->erase(p);
       break;
     }
     ++p;
@@ -44,7 +51,7 @@ ceph_lock_state_t::~ceph_lock_state_t()
 {
   if (type == CEPH_LOCK_FCNTL) {
     for (auto p = waiting_locks.begin(); p != waiting_locks.end(); ++p) {
-      remove_global_waiting(p->second, this);
+      remove_global_waiting(p->second);
     }
   }
 }
@@ -121,7 +128,7 @@ void ceph_lock_state_t::remove_waiting(const ceph_filelock& fl)
     if (p->second.length == fl.length &&
 	ceph_filelock_owner_equal(p->second, fl)) {
       if (type == CEPH_LOCK_FCNTL) {
-	remove_global_waiting(p->second, this);
+	remove_global_waiting(p->second);
       }
       waiting_locks.erase(p);
       --client_waiting_lock_counts[(client_t)fl.client];
@@ -177,8 +184,8 @@ bool ceph_lock_state_t::is_deadlock(const ceph_filelock& fl,
        ++p) {
     ldout(cct,15) << " conflict lock owner " << *p << dendl;
     // if conflict lock' owner is waiting for other lock?
-    for (auto q = global_waiting_locks.lower_bound(*p);
-	 q != global_waiting_locks.end();
+    for (auto q = global_waiting_locks->lower_bound(*p);
+	 q != global_waiting_locks->end();
 	 ++q) {
       if (!ceph_filelock_owner_equal(q->first, *p))
 	break;
@@ -203,7 +210,7 @@ void ceph_lock_state_t::add_waiting(const ceph_filelock& fl)
   waiting_locks.insert(pair<uint64_t, ceph_filelock>(fl.start, fl));
   ++client_waiting_lock_counts[(client_t)fl.client];
   if (type == CEPH_LOCK_FCNTL) {
-    global_waiting_locks.insert(pair<ceph_filelock,ceph_lock_state_t*>(fl, this));
+    global_waiting_locks->insert(pair<ceph_filelock,ceph_lock_state_t*>(fl, this));
   }
 }
 
@@ -379,7 +386,7 @@ bool ceph_lock_state_t::remove_all_from (client_t client)
 	continue;
       }
       if (type == CEPH_LOCK_FCNTL) {
-	remove_global_waiting(iter->second, this);
+	remove_global_waiting(iter->second);
       }
       waiting_locks.erase(iter++);
     }

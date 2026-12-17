@@ -347,6 +347,11 @@ ostream& operator<<(ostream& out, const CInode& in)
   return out;
 }
 
+ceph_lock_waiters_t *CInode::get_waiting_fcntl_locks()
+{
+  return &mdcache->waiting_fcntl_locks;
+}
+
 CInode::CInode(MDCache *c, bool auth, snapid_t f, snapid_t l) :
     mdcache(c), first(f), last(l),
     item_dirty(this),

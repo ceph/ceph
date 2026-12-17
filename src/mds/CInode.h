@@ -1179,9 +1179,11 @@ class CInode : public MDSCacheObject, public InodeStoreBase, public Counter<CIno
   int64_t get_backtrace_pool() const;
   inodeno_t get_subvolume_id() const;
 protected:
+  ceph_lock_waiters_t *get_waiting_fcntl_locks();
   ceph_lock_state_t *get_fcntl_lock_state() {
     if (!fcntl_locks)
-      fcntl_locks = new ceph_lock_state_t(g_ceph_context, CEPH_LOCK_FCNTL);
+      fcntl_locks = new ceph_lock_state_t(g_ceph_context, CEPH_LOCK_FCNTL,
+                                          get_waiting_fcntl_locks());
     return fcntl_locks;
   }
   void clear_fcntl_lock_state() {

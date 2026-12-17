@@ -1191,6 +1191,10 @@ private:
   // my leader
   MDSRank *mds;
 
+  // fcntl locks waiting on this rank's inodes; not shared with other ranks
+  // in the same process
+  ceph_lock_waiters_t waiting_fcntl_locks;
+
   // -- my cache --
   LRU lru;   // dentry lru for expiring items from cache
   LRU bottom_lru; // dentries that should be trimmed ASAP

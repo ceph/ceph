@@ -66,10 +66,15 @@ inline bool operator!=(const ceph_filelock& l, const ceph_filelock& r) {
   return ceph_filelock_compare(l, r) != 0;
 }
 
+class ceph_lock_state_t;
+// fcntl locks that wait, across all inodes of one owner, for deadlock detection
+using ceph_lock_waiters_t = std::multimap<ceph_filelock, ceph_lock_state_t*>;
+
 class ceph_lock_state_t {
 public:
-  explicit ceph_lock_state_t(CephContext *cct_, int type_) : cct(cct_), type(type_) {}
-  ceph_lock_state_t() : cct(NULL), type(0) {}
+  ceph_lock_state_t(CephContext *cct_, int type_,
+                    ceph_lock_waiters_t *waiters_ = nullptr);
+  ceph_lock_state_t() : ceph_lock_state_t(nullptr, 0) {}
   ~ceph_lock_state_t();
   /**
    * Check if a lock is on the waiting_locks list.
@@ -254,8 +259,11 @@ private:
   ceph_filelock *contains_exclusive_lock(std::list<std::multimap<uint64_t,
                                          ceph_filelock>::iterator>& locks);
 
+  void remove_global_waiting(const ceph_filelock &fl);
+
   CephContext *cct;
   int type;
+  ceph_lock_waiters_t *global_waiting_locks;
 };
 WRITE_CLASS_ENCODER(ceph_lock_state_t)
 
