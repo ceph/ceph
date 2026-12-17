@@ -25,37 +25,27 @@ for watch/notify operation and read capability on the data pool(s)::
 
   $ ceph auth get-or-create client.mirror mon 'profile cephfs-mirror' mds 'allow r' osd 'allow rw tag cephfs metadata=*, allow r tag cephfs data=*' mgr 'allow r'
 
-Create a Ceph user for each file system peer (on the secondary/remote cluster). This user needs
-to have full capabilities on the MDS (to take snapshots) and the OSDs::
+.. note::
+
+   Creating a Ceph user on the secondary/remote cluster for each peer is
+   **not** required when using peer bootstrap (the preferred way to add a
+   peer; ``peer_add`` is deprecated). Bootstrap creates the peer user and
+   stores the remote cluster details for you. See
+   :ref:`Bootstrap Peers<cephfs_mirroring_bootstrap_peers>`.
+
+For the deprecated ``peer_add`` path only, create a Ceph user for each file
+system peer (on the secondary/remote cluster). This user needs full
+capabilities on the MDS (to take snapshots) and the OSDs::
 
   $ ceph fs authorize <fs_name> client.mirror_remote / rwps
 
-This user will be supplied as part of the peer specification when adding a peer.
+This user would be supplied as part of the peer specification when adding a
+peer via ``peer_add``.
 
 Starting Mirror Daemon
 ----------------------
 
-The mirror daemon is managed by ``systemd``, though in most cases it is best to use
-the ``cephadm`` interface::
-
-  $ systemctl enable cephfs-mirror@mirror
-  $ systemctl start cephfs-mirror@mirror
-
-``cephfs-mirror`` daemon can be run in foreground using::
-
-  $ cephfs-mirror --id mirror --cluster site-a -f
-
-.. note:: The user specified here is ``mirror``, the creation of which is
-   described in the :ref:`Creating Users<cephfs_mirroring_creating_users>`
-   section.
-
-Multiple ``cephfs-mirror`` daemons may be deployed for concurrent
-synchronization and high availability. Mirror daemons share the synchronization
-load using a simple ``M/N`` policy, where ``M`` is the number of directories
-and ``N`` is the number of ``cephfs-mirror`` daemons.
-
-When cephadm is used to manage a Ceph cluster, ``cephfs-mirror`` daemons can be
-deployed by running the following command:
+Deploy ``cephfs-mirror`` daemons with ``cephadm`` (recommended):
 
 .. prompt:: bash $
 
@@ -67,11 +57,27 @@ To deploy multiple mirror daemons, run a command of the following form:
 
    ceph orch apply cephfs-mirror --placement=<placement-spec>
 
-For example, to deploy three ``cephfs-mirror`` daemons on different hosts, run a command of the following form:
+For example, to deploy three ``cephfs-mirror`` daemons on different hosts:
 
 .. prompt:: bash $
 
-  $ ceph orch apply cephfs-mirror --placement="3 host1,host2,host3"
+   ceph orch apply cephfs-mirror --placement="3 host1,host2,host3"
+
+Multiple ``cephfs-mirror`` daemons may be deployed for concurrent
+synchronization and high availability. Mirror daemons share the synchronization
+load using a simple ``M/N`` policy, where ``M`` is the number of directories
+and ``N`` is the number of ``cephfs-mirror`` daemons.
+
+On clusters not managed by cephadm, the daemon can still be started with
+``systemd`` or in the foreground::
+
+  $ systemctl enable cephfs-mirror@mirror
+  $ systemctl start cephfs-mirror@mirror
+  $ cephfs-mirror --id mirror --cluster site-a -f
+
+.. note:: The user specified here is ``mirror``, the creation of which is
+   described in the :ref:`Creating Users<cephfs_mirroring_creating_users>`
+   section.
 
 Interface
 ---------
