@@ -52,6 +52,8 @@ class CDentry;
 class Session;
 class EImportStart;
 
+struct LocalExportBundle;
+
 class Migrator {
 public:
   // export stages.  used to clean up intelligently if there's a failure.
@@ -203,6 +205,11 @@ public:
 				const std::map<client_t,std::pair<Session*,uint64_t> >& smap,
 				const std::map<client_t,Capability::Export> &export_map,
 				std::map<client_t,Capability::Import> &import_map);
+  // set while an export to, or an import from, a rank in this process is
+  // encoded or decoded
+  LocalExportBundle *encoding_local = nullptr;
+  const LocalExportBundle *decoding_local = nullptr;
+
   void decode_import_dir(bufferlist::const_iterator& blp,
 			mds_rank_t oldauth,
 			CDir *import_root,

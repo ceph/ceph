@@ -14,6 +14,10 @@
  */
 
 #include "Migrator.h"
+
+#include <memory>
+#include <tuple>
+
 #include "MDSRank.h"
 #include "MDCache.h"
 #include "CInode.h"
@@ -34,6 +38,7 @@
 
 #include "events/EExport.h"
 #include "events/EImportStart.h"
+#include "LocalExport.h"
 #include "events/EImportFinish.h"
 #include "events/ESessions.h"
 
@@ -457,9 +462,31 @@ void Migrator::export_try_cancel(CDir *dir, bool notify_peer)
   }
 }
 
+namespace {
+// exports between ranks of this process whose inodes go by reference:
+// (metadata pool, exporter, dirfrag, tid) -> bundle, until the importer
+// takes it or the exporter cancels
+using local_export_key = std::tuple<int64_t, mds_rank_t, dirfrag_t, uint64_t>;
+ceph::mutex local_exports_lock = ceph::make_mutex("Migrator::local_exports");
+std::map<local_export_key, std::shared_ptr<LocalExportBundle>> local_exports;
+
+std::shared_ptr<LocalExportBundle> take_local_export(const local_export_key& k)
+{
+  std::lock_guard l(local_exports_lock);
+  auto p = local_exports.find(k);
+  if (p == local_exports.end())
+    return nullptr;
+  auto b = std::move(p->second);
+  local_exports.erase(p);
+  return b;
+}
+}
+
 void Migrator::export_cancel_finish(export_state_iterator& it)
 {
   CDir *dir = it->first;
+  take_local_export({mds->get_metadata_pool(), mds->get_nodeid(),
+                     dir->dirfrag(), it->second.tid});
   bool unpin = (it->second.state == EXPORT_CANCELLING);
   auto parent = std::move(it->second.parent);
 
@@ -1739,9 +1766,24 @@ void Migrator::export_go_synced(CDir *dir, uint64_t tid)
   map<client_t,entity_inst_t> exported_client_map;
   map<client_t,client_metadata_t> exported_client_metadata_map;
   uint64_t num_exported_inodes = 0;
+  std::shared_ptr<LocalExportBundle> local;
+  if (g_conf().get_val<bool>("mds_export_colocated_by_reference") &&
+      mds->is_colocated(dest)) {
+    local = std::make_shared<LocalExportBundle>();
+    req->local = true;
+  }
+  encoding_local = local.get();
   encode_export_dir(req->export_data, dir, // recur start point
                     exported_client_map, exported_client_metadata_map,
                     num_exported_inodes);
+  encoding_local = nullptr;
+  if (local) {
+    dout(7) << "handing " << local->inodes.size()
+            << " inodes over to mds." << dest << " by reference" << dendl;
+    std::lock_guard l(local_exports_lock);
+    local_exports[{mds->get_metadata_pool(), mds->get_nodeid(),
+                   dir->dirfrag(), it->second.tid}] = std::move(local);
+  }
   encode(exported_client_map, req->client_map, mds->mdsmap->get_up_features());
   encode(exported_client_metadata_map, req->client_map);
 
@@ -1785,7 +1827,7 @@ void Migrator::encode_export_inode(CInode *in, bufferlist& enc_state,
 
   encode(in->ino(), enc_state);
   encode(in->last, enc_state);
-  in->encode_export(enc_state);
+  in->encode_export(enc_state, encoding_local);
 
   // caps 
   encode_export_inode_caps(in, true, enc_state, exported_client_map, exported_client_metadata_map);
@@ -2880,6 +2922,13 @@ void Migrator::handle_export_dir(const cref_t<MExportDir> &m)
   encode(client_map, le->client_map, mds->mdsmap->get_up_features());
   encode(client_metadata_map, le->client_map);
 
+  std::shared_ptr<LocalExportBundle> local;
+  if (m->local) {
+    local = take_local_export({mds->get_metadata_pool(), oldauth,
+                               m->dirfrag, m->get_tid()});
+    ceph_assert(local);
+  }
+  decoding_local = local.get();
   auto blp = m->export_data.cbegin();
   int num_imported_inodes = 0;
   while (!blp.end()) {
@@ -2892,6 +2941,7 @@ void Migrator::handle_export_dir(const cref_t<MExportDir> &m)
                       it->second.updated_scatterlocks,
                       num_imported_inodes);
   }
+  decoding_local = nullptr;
   dout(10) << " " << m->bounds.size() << " imported bounds" << dendl;
   
   // include bounds in EImportStart
@@ -3458,7 +3508,7 @@ void Migrator::decode_import_inode(CDentry *dn, bufferlist::const_iterator& blp,
   }
 
   // state after link  -- or not!  -sage
-  in->decode_import(blp, ls);  // cap imports are noted for later action
+  in->decode_import(blp, ls, decoding_local);  // cap imports are noted for later action
 
   // caps
   decode_import_inode_caps(in, true, blp, peer_exports);

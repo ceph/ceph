@@ -20,16 +20,21 @@
 #include "messages/MMDSOp.h"
 
 class MExportDir final : public MMDSOp {
+private:
+  static constexpr int HEAD_VERSION = 2;
+  static constexpr int COMPAT_VERSION = 1;
 public:
   dirfrag_t dirfrag;
   ceph::buffer::list export_data;
   std::vector<dirfrag_t> bounds;
   ceph::buffer::list client_map;
+  // the inodes are handed over in process (LocalExportBundle)
+  bool local = false;
 
 protected:
-  MExportDir() : MMDSOp{MSG_MDS_EXPORTDIR} {}
+  MExportDir() : MMDSOp{MSG_MDS_EXPORTDIR, HEAD_VERSION, COMPAT_VERSION} {}
   MExportDir(dirfrag_t df, uint64_t tid) :
-    MMDSOp{MSG_MDS_EXPORTDIR}, dirfrag(df) {
+    MMDSOp{MSG_MDS_EXPORTDIR, HEAD_VERSION, COMPAT_VERSION}, dirfrag(df) {
     set_tid(tid);
   }
   ~MExportDir() final {}
@@ -50,6 +55,7 @@ public:
     encode(bounds, payload);
     encode(export_data, payload);
     encode(client_map, payload);
+    encode(local, payload);
   }
   void decode_payload() override {
     using ceph::decode;
@@ -58,6 +64,8 @@ public:
     decode(bounds, p);
     decode(export_data, p);
     decode(client_map, p);
+    if (header.version >= 2)
+      decode(local, p);
   }
 private:
   template<class T, typename... Args>

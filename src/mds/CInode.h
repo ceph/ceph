@@ -57,6 +57,7 @@ class CDentry;
 class CDir;
 class CInode;
 class MDCache;
+struct LocalExportBundle;
 class MDSContext;
 class LogSegment;
 struct SnapRealm;
@@ -820,8 +821,10 @@ class CInode : public MDSCacheObject, public InodeStoreBase, public Counter<CIno
   void take_waiting(uint64_t tag, std::vector<MDSContext*>& ls) override;
 
   // -- encode/decode helpers --
-  void _encode_base(ceph::buffer::list& bl, uint64_t features);
-  void _decode_base(ceph::buffer::list::const_iterator& p);
+  void _encode_base(ceph::buffer::list& bl, uint64_t features,
+                    LocalExportBundle *local = nullptr);
+  void _decode_base(ceph::buffer::list::const_iterator& p,
+                    const LocalExportBundle *local = nullptr);
   void _encode_locks_full(ceph::buffer::list& bl);
   void _decode_locks_full(ceph::buffer::list::const_iterator& p);
   void _encode_locks_state_for_replica(ceph::buffer::list& bl, bool need_recover);
@@ -831,7 +834,7 @@ class CInode : public MDSCacheObject, public InodeStoreBase, public Counter<CIno
 			    std::list<SimpleLock*>& eval_locks, bool survivor);
 
   // -- import/export --
-  void encode_export(ceph::buffer::list& bl);
+  void encode_export(ceph::buffer::list& bl, LocalExportBundle *local = nullptr);
   void finish_export();
   void abort_export() {
     put(PIN_TEMPEXPORTING);
@@ -839,7 +842,8 @@ class CInode : public MDSCacheObject, public InodeStoreBase, public Counter<CIno
     state_clear(STATE_EXPORTINGCAPS);
     put(PIN_EXPORTINGCAPS);
   }
-  void decode_import(ceph::buffer::list::const_iterator& p, LogSegmentRef const& ls);
+  void decode_import(ceph::buffer::list::const_iterator& p, LogSegmentRef const& ls,
+                     const LocalExportBundle *local = nullptr);
   
   // for giving to clients
   int encode_inodestat(ceph::buffer::list& bl, Session *session, SnapRealm *realm,

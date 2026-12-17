@@ -73,6 +73,20 @@ options:
   - mds_cache_memory_limit
   flags:
   - runtime
+- name: mds_export_colocated_by_reference
+  type: bool
+  level: dev
+  desc: Hand the inodes of an export over by reference when the importing
+    MDS runs in the same ceph-mds process
+  long_desc: The importer shares the exporter's immutable inode, xattr and
+    old inode data instead of decoding a copy from the MExportDir message.
+  default: true
+  services:
+  - mds
+  see_also:
+  - mds_instances
+  flags:
+  - runtime
 - name: mds_data
   type: str
   level: advanced

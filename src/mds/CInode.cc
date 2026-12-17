@@ -14,6 +14,7 @@
  */
 
 #include "CInode.h"
+#include "LocalExport.h"
 
 #include <string>
 
@@ -4522,24 +4523,41 @@ void CInode::encode_cap_message(const ref_t<MClientCaps> &m, Capability *cap)
 
 
 
-void CInode::_encode_base(bufferlist& bl, uint64_t features)
+void CInode::_encode_base(bufferlist& bl, uint64_t features,
+                          LocalExportBundle *local)
 {
   ENCODE_START(1, 1, bl);
   encode(first, bl);
-  encode(*get_inode(), bl, features);
+  if (local) {
+    encode((uint32_t)local->inodes.size(), bl);
+    local->inodes.push_back(get_inode());
+    local->xattrs.push_back(xattrs && !xattrs->empty() ? xattrs : nullptr);
+    local->old_inodes.push_back(old_inodes && !old_inodes->empty() ?
+                                old_inodes : nullptr);
+  } else {
+    encode(*get_inode(), bl, features);
+  }
   encode(symlink, bl);
   encode(dirfragtree, bl);
-  encode_xattrs(bl);
-  encode_old_inodes(bl, features);
+  if (!local) {
+    encode_xattrs(bl);
+    encode_old_inodes(bl, features);
+  }
   encode(damage_flags, bl);
   encode_snap(bl);
   ENCODE_FINISH(bl);
 }
-void CInode::_decode_base(bufferlist::const_iterator& p)
+void CInode::_decode_base(bufferlist::const_iterator& p,
+                          const LocalExportBundle *local)
 {
   DECODE_START(1, p);
   decode(first, p);
-  {
+  uint32_t i = 0;
+  if (local) {
+    decode(i, p);
+    ceph_assert(i < local->inodes.size());
+    reset_inode(inode_const_ptr(local->inodes[i]));
+  } else {
     auto _inode = allocate_inode();
     decode(*_inode, p);
     reset_inode(std::move(_inode));
@@ -4550,8 +4568,13 @@ void CInode::_decode_base(bufferlist::const_iterator& p)
     symlink = std::string_view(tmp);
   }
   decode(dirfragtree, p);
-  decode_xattrs(p);
-  decode_old_inodes(p);
+  if (local) {
+    reset_xattrs(xattr_map_const_ptr(local->xattrs[i]));
+    reset_old_inodes(old_inode_map_const_ptr(local->old_inodes[i]));
+  } else {
+    decode_xattrs(p);
+    decode_old_inodes(p);
+  }
   decode(damage_flags, p);
   decode_snap(p);
   DECODE_FINISH(p);
@@ -4673,10 +4696,10 @@ void CInode::_decode_locks_rejoin(bufferlist::const_iterator& p, MDSContext::vec
 
 // IMPORT/EXPORT
 
-void CInode::encode_export(bufferlist& bl)
+void CInode::encode_export(bufferlist& bl, LocalExportBundle *local)
 {
   ENCODE_START(5, 4, bl);
-  _encode_base(bl, mdcache->mds->mdsmap->get_up_features());
+  _encode_base(bl, mdcache->mds->mdsmap->get_up_features(), local);
 
   encode(state, bl);
 
@@ -4724,11 +4747,12 @@ void CInode::finish_export()
 }
 
 void CInode::decode_import(bufferlist::const_iterator& p,
-			   LogSegmentRef const& ls)
+			   LogSegmentRef const& ls,
+			   const LocalExportBundle *local)
 {
   DECODE_START(5, p);
 
-  _decode_base(p);
+  _decode_base(p, local);
 
   {
     unsigned s;
