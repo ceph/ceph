@@ -3,7 +3,13 @@ import { AbstractControl, FormGroup, ValidationErrors, Validators } from '@angul
 import { ActivatedRoute, Router } from '@angular/router';
 
 import _ from 'lodash';
-import { concat as observableConcat, forkJoin as observableForkJoin, Observable } from 'rxjs';
+import {
+  concat as observableConcat,
+  forkJoin as observableForkJoin,
+  Observable,
+  EMPTY
+} from 'rxjs';
+import { catchError, tap } from 'rxjs/operators';
 
 import { RgwUserService } from '~/app/shared/api/rgw-user.service';
 import { ActionLabelsI18n, URLVerbs, USER } from '~/app/shared/constants/app.constants';
@@ -365,39 +371,70 @@ export class RgwUserFormComponent extends CdForm implements OnInit {
       this.goToListView();
       return;
     }
+    // Observables queued by the dialogs (subuser, capability, key) are kept in
+    // 'submitObservables'. Each one is removed once it has succeeded, so that
+    // only failed/unexecuted ones are retried on the next submit.
+    const observables: Observable<Object>[] = this.submitObservables.map((observable) =>
+      observable.pipe(tap({ complete: () => _.pull(this.submitObservables, observable) }))
+    );
+    const addSettingsRequest = (request: Observable<Object>, setting: string) => {
+      observables.push(
+        this.editing
+          ? request
+          : request.pipe(
+              catchError((error) => {
+                error?.preventDefault?.();
+                this.notificationService.show(
+                  NotificationType.error,
+                  $localize`Failed to apply ${setting} for user '${this.uid}'`,
+                  $localize`Edit the user to apply this setting.`
+                );
+                return EMPTY;
+              })
+            )
+      );
+    };
     if (this.editing) {
       // Edit
       if (this._isGeneralDirty()) {
         const args = this._getUpdateArgs();
-        this.submitObservables.push(this.rgwUserService.update(this.uid, args));
+        observables.push(this.rgwUserService.update(this.uid, args));
       }
       notificationTitle = $localize`Updated Object Gateway user '${this.uid}'`;
     } else {
       // Add
       const args = this._getCreateArgs();
-      this.submitObservables.push(this.rgwUserService.create(args));
+      observables.push(this.rgwUserService.create(args));
       notificationTitle = $localize`Created Object Gateway user '${this.uid}'`;
     }
     // Check if user quota has been modified.
     if (this._isUserQuotaDirty()) {
       const userQuotaArgs = this._getUserQuotaArgs();
-      this.submitObservables.push(this.rgwUserService.updateQuota(this.uid, userQuotaArgs));
+      addSettingsRequest(
+        this.rgwUserService.updateQuota(this.uid, userQuotaArgs),
+        $localize`user quota`
+      );
     }
     // Check if bucket quota has been modified.
     if (this._isBucketQuotaDirty()) {
       const bucketQuotaArgs = this._getBucketQuotaArgs();
-      this.submitObservables.push(this.rgwUserService.updateQuota(this.uid, bucketQuotaArgs));
+      addSettingsRequest(
+        this.rgwUserService.updateQuota(this.uid, bucketQuotaArgs),
+        $localize`bucket quota`
+      );
     }
 
     // Check if user ratelimit has been modified.
-    const ratelimitvalue: RgwRateLimitConfig = this.rateLimitComponent.getRateLimitFormValue();
+    const ratelimitvalue: RgwRateLimitConfig | null =
+      this.rateLimitComponent.getRateLimitFormValue();
     if (!!ratelimitvalue) {
-      this.submitObservables.push(
-        this.rgwUserService.updateUserRateLimit(this.uid, ratelimitvalue)
+      addSettingsRequest(
+        this.rgwUserService.updateUserRateLimit(this.uid, ratelimitvalue),
+        $localize`rate limit`
       );
     }
     // Finally execute all observables one by one in serial.
-    observableConcat(...this.submitObservables).subscribe({
+    observableConcat(...observables).subscribe({
       error: () => {
         // Reset the 'Submit' button.
         this.userForm.setErrors({ cdSubmitButton: true });
