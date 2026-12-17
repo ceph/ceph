@@ -473,7 +473,7 @@ class CephadmOrchestrator(orchestrator.Orchestrator, MgrModule):
             desc='The first TCP port the agent will try to bind to. Up to 1000 subsequent ports will be attempted if this port cannot be bound'
         ),
         Option(
-            'agent_metadata_compresion_enabled',
+            'agent_metadata_compression_enabled',
             type='bool',
             default=False,
             desc='Enable compression of metadata sent from agent to reduce payload size'
@@ -826,7 +826,7 @@ class CephadmOrchestrator(orchestrator.Orchestrator, MgrModule):
             self.agent_down_multiplier = 0.0
             self.agent_drop_stale_reports = True
             self.agent_starting_port = 0
-            self.agent_metadata_compresion_enabled = True
+            self.agent_metadata_compression_enabled = True
             self.hw_monitoring = False
             self.hw_monitoring_vendor = 'generic'
             self.service_discovery_port = 0
