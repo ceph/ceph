@@ -7001,7 +7001,7 @@ TEST_P(StoreTest, OMapRangeRemovalAfterSetKeysInSameTransaction) {
     keys["b1"].append("v");
     ObjectStore::Transaction t;
     t.omap_setkeys(cid, hoid, keys);
-    t.omap_rmkeyrange(cid, hoid, "a", "b");
+    t.omap_rmkeyrange(cid, hoid, "a1", "b1");
     ASSERT_EQ(queue_transaction(store, ch, std::move(t)), 0);
   }
   {

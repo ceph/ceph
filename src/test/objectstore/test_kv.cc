@@ -531,7 +531,7 @@ TEST_P(KVTest, RMRangeSameTransaction) {
     t->set("prefix", "key2", value);
     t->set("prefix", "key4", value);
     t->set("prefix", "key6", value);
-    t->rm_range_keys("prefix", "key2", "key5");
+    t->rm_range_keys("prefix", "key2", "key6");
     db->submit_transaction_sync(t);
   }
   auto get = [this](const string& prefix, const string& key) {
