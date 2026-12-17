@@ -25,6 +25,7 @@
 
 #include "MDSRank.h"
 #include "MDCache.h"
+#include "Migrator.h"
 #include "MDLog.h"
 #include "Locker.h"
 #include "Mutation.h"
@@ -4063,7 +4064,10 @@ int CInode::encode_inodestat(bufferlist& bl, Session *session,
 		 session->is_stale() ||
 		 (dir_realm && realm != dir_realm) ||
 		 is_frozen() ||
-		 state_test(CInode::STATE_EXPORTINGCAPS);
+		 state_test(CInode::STATE_EXPORTINGCAPS) ||
+		 // the client may still hold the cap we lazily handed over
+		 (!is_auth() && snapid == CEPH_NOSNAP &&
+		  mdcache->migrator->route_lazy_cap(ino(), client));
   if (no_caps)
     dout(20) << __func__ << " no caps"
 	     << (!valid?", !valid":"")
