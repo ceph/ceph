@@ -16754,6 +16754,19 @@ void PrimaryLogPG::drop_pool_migration_heads_without_ops()
     pgbackend->cancel_recovery_op(head);
     release_recovering(head);
     pool_migrations_in_flight.erase(head);
+    // Clones already copied are waiting on a batch delete that will now never
+    // run. Left in flight they have nothing to drain them and the quiesce
+    // would never complete. recover_pool_migration re-copies them from the
+    // watermark once the migration resumes.
+    auto copied = pool_migration_copied_clones.find(head);
+    if (copied != pool_migration_copied_clones.end()) {
+      for (const auto &clone : copied->second) {
+        dout(10) << __func__ << " dropping copied clone " << clone << dendl;
+        pool_migrations_in_flight.erase(clone);
+        release_recovering(clone);
+      }
+      pool_migration_copied_clones.erase(copied);
+    }
     it = pool_migration_clones_in_flight.erase(it);
   }
 }
