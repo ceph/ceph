@@ -2091,7 +2091,7 @@ Common Behavior
 - **Strict ordering**: an operation that needs strict ordering (``rwordered``) is never sent as
   a direct read: the client clears its balance and localize flags and sends it to the Primary.
   An OSD that receives such an operation as a direct read refuses it with ``-EINVAL``.
-- **Object version**: a read that falls entirely within raw shard 0's chunk is not split; it
+- **Object version**: a read that falls entirely within data shard 0's chunk is not split; it
   goes whole, as a direct read, to that shard's OSD, and needs no extra sub-read for
   ``objver``. A read in any other chunk, or over more than one chunk, that asks for the object
   version (or carries other operations such as ``stat``, ``getxattr`` or a class call) sends a
