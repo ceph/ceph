@@ -19,6 +19,8 @@ releases:
   umbrella:
     target_eol: 2028-06-01
     releases:
+      - version: 21.2.1
+        released: 2026-12-16
       - version: 21.2.0
         released: 2026-10-28
 
