@@ -1,3 +1,4 @@
+#include <seastar/util/defer.hh>
 #include "crimson/common/coroutine.h"
 #include "crimson/common/log.h"
 #include "crimson/osd/pg.h"
@@ -52,8 +53,38 @@ ECBackend::ECBackend(pg_shard_t whoami,
     fast_read{fast_read},
     allows_ecoverwrites{allows_ecoverwrites},
     read_pipeline{shard_services.get_cct(), ec_impl, sinfo, &eclistener, *this},
-    rmw_pipeline{shard_services.get_cct(), ec_impl, sinfo, &eclistener, *this, shard_services.lookup_ec_extent_cache_lru()}
+    rmw_pipeline{shard_services.get_cct(), ec_impl, sinfo, &eclistener, *this, shard_services.lookup_ec_extent_cache_lru()},
+    roll_forward_timer([this, &pg]() mutable {
+      Ref<crimson::osd::PG> pgref(&pg);
+      std::ignore = interruptor::with_interruption([this] {
+        ceph_assert(!local_sub_write_collector);
+        interruptible_future<> sub_write_fut = interruptor::now();
+        local_sub_write_collector = &sub_write_fut;
+        auto reset_collector = seastar::defer([this] {
+          local_sub_write_collector = nullptr;
+        });
+        rmw_pipeline.flush_deferred_roll_forward();
+        return sub_write_fut;
+      }, [](std::exception_ptr) {
+        // nothing to do, new interval
+        return seastar::now();
+      }, pgref, pgref->get_osdmap_epoch()
+      ).finally([pgref=std::move(pgref)] {});
+    })
 {
+  rmw_pipeline.set_roll_forward_scheduler(
+    [this] {
+      std::chrono::milliseconds delay = ROLL_FORWARD_DELAY;
+      int64_t pct_delay = 0;
+      if (this->pg.peering_state.get_pgpool().info.opts.get(
+            pool_opts_t::PCT_UPDATE_DELAY, &pct_delay)) {
+        delay = std::chrono::seconds(std::max<int64_t>(0, pct_delay));
+      }
+      roll_forward_timer.rearm(seastar::lowres_clock::now() + delay);
+    },
+    [this] {
+      roll_forward_timer.cancel();
+    });
 }
 
 class ECBackend::C_ECReadComplete final
@@ -557,7 +588,8 @@ void ECBackend::handle_sub_write(
   LOG_PREFIX(ECBackend::handle_sub_write);
   const auto tid = op.tid;
   DEBUGDPP("tid={} hoid={}", dpp, tid, op.soid);
-  std::ignore = handle_sub_write(
+  Ref<crimson::osd::PG> pgref(&pg);
+  auto fut = handle_sub_write(
     from, std::move(op), eclistener
   ).si_then([tid, &eclistener, FNAME, this] {
     assert(eclistener.pgb_is_primary());
@@ -569,7 +601,15 @@ void ECBackend::handle_sub_write(
     reply.from = eclistener.whoami_shard();
     DEBUGDPP("tid={} reply_from={}", dpp, tid, reply.from);
     return handle_rep_write_reply(std::move(reply));
-  }, crimson::ct_error::assert_all("unexpected error"));
+  }, crimson::ct_error::assert_all("unexpected error")
+  ).handle_error_interruptible(
+    crimson::ct_error::assert_all("unexpected error")
+  ).finally([pgref=std::move(pgref)] {});
+  if (local_sub_write_collector) {
+    *local_sub_write_collector = std::move(fut);
+  } else {
+    std::ignore = std::move(fut);
+  }
 }
 
 ECBackend::write_iertr::future<>

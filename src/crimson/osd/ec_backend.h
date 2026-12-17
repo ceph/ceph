@@ -3,9 +3,12 @@
 
 #pragma once
 
+#include <chrono>
 #include <boost/intrusive/list.hpp>
 #include <boost/intrusive_ptr.hpp>
 #include <seastar/core/future.hh>
+#include <seastar/core/lowres_clock.hh>
+#include <seastar/core/timer.hh>
 #include "crimson/common/exception.h"
 #include "erasure-code/ErasureCodeInterface.h"
 #include "erasure-code/ErasureCodePlugin.h"
@@ -41,7 +44,11 @@ public:
 	    bool allows_ecoverwrites,
 	    DoutPrefixProvider &dpp,
 	    ECListener &eclistener);
+  ~ECBackend() override {
+    rmw_pipeline.cancel_deferred_roll_forward();
+  }
   seastar::future<> stop() final {
+    rmw_pipeline.cancel_deferred_roll_forward();
     return seastar::now();
   }
   void on_actingset_changed(bool same_primary) final;
@@ -139,6 +146,13 @@ private:
 
   ECCommon::ReadPipeline read_pipeline;
   ECCommon::RMWPipeline rmw_pipeline;
+
+  static constexpr std::chrono::milliseconds ROLL_FORWARD_DELAY{500};
+  seastar::timer<seastar::lowres_clock> roll_forward_timer;
+  // Temporarily set during roll_forward_timer's flush_deferred_roll_forward()
+  // so handle_sub_write() hands its local-shard future back to
+  // interruptor::with_interruption() instead of detaching it.
+  interruptible_future<> *local_sub_write_collector = nullptr;
 
   bool is_erasure() const override { return true; }
 };

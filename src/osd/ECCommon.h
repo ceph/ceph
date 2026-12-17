@@ -698,6 +698,22 @@ struct ECCommon {
     void try_finish_rmw();
     void finish_rmw(OpRef const &op);
 
+    struct PendingRollForward {
+      hobject_t hoid;
+      eversion_t trim_to;
+      eversion_t version;
+      osd_reqid_t reqid;
+    };
+
+    void set_roll_forward_scheduler(
+      std::function<void()> schedule_cb,
+      std::function<void()> cancel_cb) {
+      schedule_roll_forward_cb = std::move(schedule_cb);
+      cancel_roll_forward_cb = std::move(cancel_cb);
+    }
+    void flush_deferred_roll_forward();
+    void cancel_deferred_roll_forward();
+
     void on_change();
     void on_change2();
     void call_write_ordered(std::function<void(void)> &&cb);
@@ -740,6 +756,20 @@ struct ECCommon {
     // Set of shards that will need a dummy transaction for the final
     // roll forward
     std::set<shard_id_t> pending_roll_forward;
+
+    // Optional deferred roll-forward scheduling (used by Crimson ECBackend so
+    // active writes piggyback pg_committed_to instead of emitting an immediate
+    // ECDummyOp on every idle gap between ops). The first deadline is kept
+    // across subsequent writes so skipped shards are bounded; if the timer
+    // expires while a write is in flight, roll_forward_deadline_expired forces
+    // a flush on the next idle finish_rmw().
+    std::function<void()> schedule_roll_forward_cb;
+    std::function<void()> cancel_roll_forward_cb;
+    std::optional<PendingRollForward> deferred_roll_forward;
+    bool roll_forward_timer_armed = false;
+    bool roll_forward_deadline_expired = false;
+
+    void submit_dummy_roll_forward(const PendingRollForward &pending);
 
     ceph::ErasureCodeInterfaceRef ec_impl;
     const ECUtil::stripe_info_t &sinfo;
