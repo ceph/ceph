@@ -1270,6 +1270,12 @@ OpsExecuter::do_execute_op_body(OSDOp& osd_op)
     return do_write_op([this, &osd_op](auto& backend, auto& os, auto& txn) {
       return backend.append(os, osd_op, txn, *osd_op_params, delta_stats);
     });
+  case CEPH_OSD_OP_TRIMTRUNC:
+    // a trimtrunc is a truncate to truncate_size, taken from
+    // PrimaryLogPG::do_osd_ops(). the mds sends it for every object of a
+    // file it truncates (Filer::truncate()).
+    osd_op.op.extent.offset = osd_op.op.extent.truncate_size;
+    [[fallthrough]];
   case CEPH_OSD_OP_TRUNCATE:
     return do_write_op([this, &osd_op](auto& backend, auto& os, auto& txn) {
       // FIXME: rework needed. Move this out to do_write_op(), introduce
