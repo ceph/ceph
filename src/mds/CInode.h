@@ -392,13 +392,19 @@ class CInode : public MDSCacheObject, public InodeStoreBase, public Counter<CIno
    * sent to the replicas with the filelock state.
    */
   static const int STATE_DISTTREELARGE		= (1<<23);
+  /* On the auth: its dirfragtree changed while the dirfragtreelock was in
+   * MIX, which does not send the tree to the replicas: only those with a
+   * replica of the fragmented dirfrags get a fragment_notify.  See
+   * Locker::scatter_eval().
+   */
+  static const int STATE_DFTUNSCATTERED		= (1<<24);
 
   // orphan inode needs notification of releasing reference
   static const int STATE_ORPHAN =	STATE_NOTIFYREF;
 
   static const int MASK_STATE_EXPORTED =
     (STATE_DIRTY|STATE_NEEDSRECOVER|STATE_DIRTYPARENT|STATE_DIRTYPOOL|
-    STATE_DISTEPHEMERALPIN|STATE_RANDEPHEMERALPIN);
+    STATE_DISTEPHEMERALPIN|STATE_RANDEPHEMERALPIN|STATE_DFTUNSCATTERED);
   static const int MASK_STATE_EXPORT_KEPT =
     (STATE_FROZEN|STATE_AMBIGUOUSAUTH|STATE_EXPORTINGCAPS|
      STATE_QUEUEDEXPORTPIN|STATE_TRACKEDBYOFT|STATE_DELAYEDEXPORTPIN|
