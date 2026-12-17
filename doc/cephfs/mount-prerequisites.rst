@@ -39,7 +39,8 @@ Ceph Monitor resides.
 
    Alternatively, you may copy the conf file. But the above method generates
    a conf with minimal details which is usually sufficient. For more
-   information, see `Client Authentication`_ and :ref:`bootstrap-options`.
+   information, see :doc:`Client Authentication <client-auth>` and
+   :ref:`bootstrap-options`.
 
 #. Ensure that the conf has appropriate permissions::
 
@@ -68,5 +69,3 @@ Ceph Monitor resides.
 
 .. note:: There might be few more prerequisites for kernel and FUSE mounts
    individually, please check respective mount documents.
-
-.. _Client Authentication: ../client-auth

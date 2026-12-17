@@ -29,6 +29,8 @@ The file system can be unmounted with::
 or by sending ``SIGINT`` to the ``ceph-fuse`` process.
 
 
+.. _man-ceph-fuse-options:
+
 Options
 =======
 
@@ -114,4 +116,4 @@ See also
 fusermount(8),
 :doc:`ceph <ceph>`\(8)
 
-.. _Mount CephFS using FUSE: ../../../cephfs/mount-using-fuse/
+.. _Mount CephFS using FUSE: https://docs.ceph.com/en/latest/cephfs/mount-using-fuse/
