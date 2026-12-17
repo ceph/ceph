@@ -487,7 +487,7 @@ MDSRank::MDSRank(
                g_conf()->osd_num_op_tracker_shard),
     phase_tracker(msgr->cct, mds_lock_),
     progress_thread(this), whoami(whoami_),
-    purge_queue(g_ceph_context, whoami_,
+    purge_queue(msgr->cct, whoami_,
       mdsmap_->get_metadata_pool(), objecter,
       new LambdaContext([this](int r) {
 	  std::lock_guard l(mds_lock);
@@ -504,7 +504,7 @@ MDSRank::MDSRank(
     starttime(mono_clock::now()),
     ioc(ioc)
 {
-  hb = g_ceph_context->get_heartbeat_map()->add_worker("MDSRank", pthread_self());
+  hb = cct->get_heartbeat_map()->add_worker("MDSRank", pthread_self());
 
   // The metadata pool won't change in the whole life time
   // of the fs, with this we can get rid of the mds_lock
@@ -553,7 +553,7 @@ MDSRank::MDSRank(
 MDSRank::~MDSRank()
 {
   if (hb) {
-    g_ceph_context->get_heartbeat_map()->remove_worker(hb);
+    cct->get_heartbeat_map()->remove_worker(hb);
     hb = nullptr;
   }
 
@@ -570,12 +570,12 @@ MDSRank::~MDSRank()
   if (mds_dmclock_scheduler) { delete mds_dmclock_scheduler; mds_dmclock_scheduler = 0; }
 
   if (logger) {
-    g_ceph_context->get_perfcounters_collection()->remove(logger);
+    cct->get_perfcounters_collection()->remove(logger);
     delete logger;
     logger = 0;
   }
   if (mlogger) {
-    g_ceph_context->get_perfcounters_collection()->remove(mlogger);
+    cct->get_perfcounters_collection()->remove(mlogger);
     delete mlogger;
     mlogger = 0;
   }
@@ -882,7 +882,7 @@ void MDSRankDispatcher::shutdown()
   // worker is not removed (as we do in ~MDS), but ~MDS is not
   // always called after suicide.
   if (hb) {
-    g_ceph_context->get_heartbeat_map()->remove_worker(hb);
+    cct->get_heartbeat_map()->remove_worker(hb);
     hb = NULL;
   }
 }
@@ -1389,7 +1389,7 @@ void MDSRank::heartbeat_reset()
   // NB not enabling suicide grace, because the mon takes care of killing us
   // (by blocklisting us) when we fail to send beacons, and it's simpler to
   // only have one way of dying.
-  g_ceph_context->get_heartbeat_map()->reset_timeout(hb,
+  cct->get_heartbeat_map()->reset_timeout(hb,
     ceph::make_timespan(heartbeat_grace),
     ceph::timespan::zero());
 }
@@ -3764,7 +3764,7 @@ void MDSRank::create_logger()
 {
   dout(10) << "create_logger" << dendl;
   {
-    PerfCountersBuilder mds_plb(g_ceph_context, "mds", l_mds_first, l_mds_last);
+    PerfCountersBuilder mds_plb(cct, "mds", l_mds_first, l_mds_last);
 
     // super useful (high prio) perf stats
     mds_plb.add_u64_counter(l_mds_request, "request", "Requests", "req",
@@ -3878,11 +3878,11 @@ void MDSRank::create_logger()
                     "Scrub file inodes");
 
     logger = mds_plb.create_perf_counters();
-    g_ceph_context->get_perfcounters_collection()->add(logger);
+    cct->get_perfcounters_collection()->add(logger);
   }
 
   {
-    PerfCountersBuilder mdm_plb(g_ceph_context, "mds_mem", l_mdm_first, l_mdm_last);
+    PerfCountersBuilder mdm_plb(cct, "mds_mem", l_mdm_first, l_mdm_last);
     mdm_plb.add_u64(l_mdm_ino, "ino", "Inodes", "ino",
                     PerfCountersBuilder::PRIO_INTERESTING);
     mdm_plb.add_u64(l_mdm_dn, "dn", "Dentries", "dn",
@@ -3905,7 +3905,7 @@ void MDSRank::create_logger()
     mdm_plb.add_u64(l_mdm_heap, "heap", "Heap size");
 
     mlogger = mdm_plb.create_perf_counters();
-    g_ceph_context->get_perfcounters_collection()->add(mlogger);
+    cct->get_perfcounters_collection()->add(mlogger);
   }
 
   mdlog->create_logger();

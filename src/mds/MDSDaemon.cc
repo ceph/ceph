@@ -300,7 +300,7 @@ void MDSDaemon::dump_status(Formatter *f)
 void MDSDaemon::set_up_admin_socket()
 {
   int r;
-  AdminSocket *admin_socket = g_ceph_context->get_admin_socket();
+  AdminSocket *admin_socket = cct->get_admin_socket();
   ceph_assert(asok_hook == nullptr);
   asok_hook = new MDSSocketHook(this);
   r = admin_socket->register_command("status", asok_hook,
@@ -630,7 +630,7 @@ void MDSDaemon::set_up_admin_socket()
 
 void MDSDaemon::clean_up_admin_socket()
 {
-  g_ceph_context->get_admin_socket()->unregister_commands(asok_hook);
+  cct->get_admin_socket()->unregister_commands(asok_hook);
   delete asok_hook;
   asok_hook = NULL;
 }

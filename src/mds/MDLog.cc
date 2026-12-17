@@ -71,7 +71,7 @@ MDLog::~MDLog()
 {
   if (journaler) { delete journaler; journaler = 0; }
   if (logger) {
-    g_ceph_context->get_perfcounters_collection()->remove(logger);
+    mds->cct->get_perfcounters_collection()->remove(logger);
     delete logger;
     logger = 0;
   }
@@ -79,7 +79,7 @@ MDLog::~MDLog()
 
 void MDLog::create_logger()
 {
-  PerfCountersBuilder plb(g_ceph_context, "mds_log", l_mdl_first, l_mdl_last);
+  PerfCountersBuilder plb(mds->cct, "mds_log", l_mdl_first, l_mdl_last);
 
   plb.add_u64_counter(l_mdl_evadd, "evadd", "Events submitted", "subm",
                       PerfCountersBuilder::PRIO_INTERESTING);
@@ -111,7 +111,7 @@ void MDLog::create_logger()
 
   // logger
   logger = plb.create_perf_counters();
-  g_ceph_context->get_perfcounters_collection()->add(logger);
+  mds->cct->get_perfcounters_collection()->add(logger);
 }
 
 void MDLog::set_write_iohint(unsigned iohint_flags)

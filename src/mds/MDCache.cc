@@ -228,7 +228,7 @@ MDCache::~MDCache()
   process_cache_items -= cache_items;
   --process_caches;
   if (logger) {
-    g_ceph_context->get_perfcounters_collection()->remove(logger.get());
+    mds->cct->get_perfcounters_collection()->remove(logger.get());
   }
   if (upkeeper.joinable())
     upkeeper.join();
@@ -14224,7 +14224,7 @@ void MDCache::flush_dentry_work(const MDRequestRef& mdr)
  */
 void MDCache::register_perfcounters()
 {
-    PerfCountersBuilder pcb(g_ceph_context, "mds_cache", l_mdc_first, l_mdc_last);
+    PerfCountersBuilder pcb(mds->cct, "mds_cache", l_mdc_first, l_mdc_last);
 
     pcb.add_u64_counter(l_mdc_dir_update, "dir_update",
                         "Directory replication directives");
@@ -14301,7 +14301,7 @@ void MDCache::register_perfcounters()
                         PerfCountersBuilder::PRIO_INTERESTING);
 
     logger.reset(pcb.create_perf_counters());
-    g_ceph_context->get_perfcounters_collection()->add(logger.get());
+    mds->cct->get_perfcounters_collection()->add(logger.get());
     recovery_queue.set_logger(logger.get());
     stray_manager.set_logger(logger.get());
 }

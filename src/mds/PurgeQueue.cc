@@ -164,14 +164,14 @@ PurgeQueue::PurgeQueue(
 PurgeQueue::~PurgeQueue()
 {
   if (logger) {
-    g_ceph_context->get_perfcounters_collection()->remove(logger.get());
+    cct->get_perfcounters_collection()->remove(logger.get());
   }
   delete on_error;
 }
 
 void PurgeQueue::create_logger()
 {
-  PerfCountersBuilder pcb(g_ceph_context, "purge_queue", l_pq_first, l_pq_last);
+  PerfCountersBuilder pcb(cct, "purge_queue", l_pq_first, l_pq_last);
 
   pcb.add_u64_counter(l_pq_executed_ops, "pq_executed_ops", "Purge queue ops executed",
                       "puro", PerfCountersBuilder::PRIO_INTERESTING);
@@ -186,7 +186,7 @@ void PurgeQueue::create_logger()
   pcb.add_u64(l_pq_item_in_journal, "pq_item_in_journal", "Purge item left in journal");
 
   logger.reset(pcb.create_perf_counters());
-  g_ceph_context->get_perfcounters_collection()->add(logger.get());
+  cct->get_perfcounters_collection()->add(logger.get());
 }
 
 void PurgeQueue::init()

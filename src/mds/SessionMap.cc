@@ -100,7 +100,7 @@ SessionMap::~SessionMap()
       delete p.second;
 
   if (logger) {
-    g_ceph_context->get_perfcounters_collection()->remove(logger);
+    mds->cct->get_perfcounters_collection()->remove(logger);
   }
 
   delete logger;
@@ -108,7 +108,7 @@ SessionMap::~SessionMap()
 
 void SessionMap::register_perfcounters()
 {
-  PerfCountersBuilder plb(g_ceph_context, "mds_sessions",
+  PerfCountersBuilder plb(mds->cct, "mds_sessions",
       l_mdssm_first, l_mdssm_last);
 
   plb.add_u64(l_mdssm_session_count, "session_count",
@@ -131,7 +131,7 @@ void SessionMap::register_perfcounters()
 	      "Sessions evicted on reaching metadata threshold");
 
   logger = plb.create_perf_counters();
-  g_ceph_context->get_perfcounters_collection()->add(logger);
+  mds->cct->get_perfcounters_collection()->add(logger);
 }
 
 void SessionMap::dump()

@@ -187,7 +187,7 @@ public:
 
 void Server::create_logger()
 {
-  PerfCountersBuilder plb(g_ceph_context, "mds_server", l_mdss_first, l_mdss_last);
+  PerfCountersBuilder plb(mds->cct, "mds_server", l_mdss_first, l_mdss_last);
 
   plb.add_u64_counter(l_mdss_handle_client_request, "handle_client_request",
                       "Client requests", "hcr", PerfCountersBuilder::PRIO_INTERESTING);
@@ -282,7 +282,7 @@ void Server::create_logger()
                       "Server requests dispatched");
 
   logger = plb.create_perf_counters();
-  g_ceph_context->get_perfcounters_collection()->add(logger);
+  mds->cct->get_perfcounters_collection()->add(logger);
 }
 
 Server::Server(MDSRank *m, MetricsHandler *metrics_handler) :
@@ -311,7 +311,7 @@ Server::Server(MDSRank *m, MetricsHandler *metrics_handler) :
 }
 
 Server::~Server() {
-  g_ceph_context->get_perfcounters_collection()->remove(logger);
+  mds->cct->get_perfcounters_collection()->remove(logger);
   delete logger;
   delete reconnect_done;
 }
