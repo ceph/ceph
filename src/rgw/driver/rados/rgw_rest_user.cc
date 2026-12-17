@@ -1110,11 +1110,15 @@ void RGWOp_Quota_Set::execute(optional_yield y)
         old_quota = &info.quota.bucket_quota;
       }
 
-      RESTArgs::get_int64(s, "max-objects", old_quota->max_objects, &quota.max_objects);
-      RESTArgs::get_int64(s, "max-size", old_quota->max_size, &quota.max_size);
-      int64_t max_size_kb;
+      int64_t max_size_kb = 0;
       bool has_max_size_kb = false;
-      RESTArgs::get_int64(s, "max-size-kb", 0, &max_size_kb, &has_max_size_kb);
+      if (RESTArgs::get_int64(s, "max-objects", old_quota->max_objects,&quota.max_objects) < 0 ||
+          RESTArgs::get_int64(s, "max-size", old_quota->max_size,&quota.max_size) < 0 ||
+          RESTArgs::get_int64(s, "max-size-kb", 0, &max_size_kb,&has_max_size_kb) < 0) {
+        ldpp_dout(this, 20) << "invalid quota value" << dendl;
+        op_ret = -EINVAL;
+        return;
+      }
       if (has_max_size_kb) {
         quota.max_size = max_size_kb * 1024;
       }
