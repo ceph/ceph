@@ -187,12 +187,17 @@ void timeout_handler(int signum) {
 // This is more reliable than dlopen when targeting a specific process,
 // especially for vstart clusters or containerized environments where
 // libraries are loaded from non-standard paths.
-string find_library_path_from_maps(const string& lib_name, int pid) {
+string find_library_path_from_maps(const string& lib_name, int pid, int *err_out = nullptr) {
     string maps_path = fmt::format("/proc/{}/maps", pid);
+    errno = 0;
     ifstream maps_file(maps_path);
 
     if (!maps_file) {
-        debug_print("Failed to open ", maps_path, "\n");
+        int err = errno;
+        if (err_out) {
+            *err_out = err;
+        }
+        debug_print("Failed to open ", maps_path, ": ", strerror(err), "\n");
         return "";
     }
 
@@ -221,10 +226,10 @@ string find_library_path_from_maps(const string& lib_name, int pid) {
     return "";
 }
 
-string find_library_path(const string& lib_name, int pid) {
+string find_library_path(const string& lib_name, int pid, int *err_out = nullptr) {
     // When PID is specified, only accept libraries mapped by that process.
     if (pid != -1) {
-        return find_library_path_from_maps(lib_name, pid);
+        return find_library_path_from_maps(lib_name, pid, err_out);
     }
 
     // Try to find the library using dlopen
@@ -597,11 +602,21 @@ int main(int argc, char **argv) {
   // twice"), and librados/librbd link against it dynamically. Every
   // librados-based client therefore maps libceph-common, and it is the only
   // library that needs DWARF parsing and uprobe attachment.
-  string libceph_common_path = find_library_path("libceph-common.so.2", process_id);
+  int maps_err = 0;
+  string libceph_common_path = find_library_path("libceph-common.so.2", process_id, &maps_err);
 
   if (libceph_common_path.empty()) {
     if (process_id != -1) {
-      cerr << "Error: Process " << process_id << " does not use libceph-common" << std::endl;
+      if (maps_err != 0) {
+        cerr << "Error: Failed to read /proc/" << process_id << "/maps: "
+             << strerror(maps_err);
+        if (maps_err == EACCES || maps_err == EPERM) {
+          cerr << " (try running as root)";
+        }
+        cerr << std::endl;
+      } else {
+        cerr << "Error: Process " << process_id << " does not use libceph-common" << std::endl;
+      }
     } else {
       cerr << "Error: Could not find required Ceph library:" << std::endl;
       cerr << "  - libceph-common.so.2 not found" << std::endl;
