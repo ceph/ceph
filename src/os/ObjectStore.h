@@ -514,6 +514,58 @@ public:
 		      uint64_t offset, size_t len, std::map<uint64_t, uint64_t>& destmap) = 0;
 
   /**
+   * read_range_checksum -- checksum of an object range, served from
+   * stored checksum metadata where possible
+   *
+   * The result equals the checksum of the bytes read(offset, len) would
+   * return (offset == 0 && len == 0 selects the whole object; otherwise
+   * the range is clamped at the object size and holes count as zeros),
+   * under the requested algorithm's convention: crc64nvme values are
+   * the canonical CRC-64/NVME, crc32c values are seeded with -1.
+   *
+   * Backends that store combinable per-block checksums of the requested
+   * type covering the whole range derive the result from metadata alone
+   * and return 0 -- no data is read. Otherwise, if the caller supplies
+   * the bytes of the range in @c data (typically the bufferlist a read
+   * it already issued returned; no payload is copied), the checksum is
+   * computed over them and 1 is returned. With no data to fall back on
+   * the call is a pure metadata probe: -EOPNOTSUPP tells the caller to
+   * choose its own fallback. Only crc32c and crc64nvme are served --
+   * xxhash values do not combine, and the truncated crc32c variants do
+   * not store enough state to be extended.
+   *
+   * Concurrency / serialization requirement: this call inspects the
+   * object's current metadata independently of any preceding read().
+   * When pairing read() with read_range_checksum() (with or without
+   * @c data), the caller MUST guarantee that the object cannot be
+   * modified in the window between the two calls -- for OSD callers,
+   * issuing both synchronously under the PG lock and the object's read
+   * lock (the same exclusion window sparse read relies on across
+   * fiemap() and readv()). Callers that cannot prevent concurrent
+   * writes between reading bytes and checksumming them must compute the
+   * checksum directly over their bufferlist instead. Backends may
+   * reject a @c data buffer whose length disagrees with the clamped
+   * range with -EINVAL, but cannot detect same-size in-place overwrites.
+   *
+   * @param c collection for object
+   * @param oid oid of object
+   * @param offset location offset of first byte of the range
+   * @param len number of bytes in the range (0 with offset 0 = whole object)
+   * @param csum_type requested algorithm (Checksummer::CSumType)
+   * @param out_csum the checksum value
+   * @param data optionally, the bytes read(offset, len) returned, to
+   *        compute over when metadata cannot serve the value
+   * @returns 0 if derived from metadata, 1 if computed over @c data,
+   *          -EOPNOTSUPP if neither is possible, -EINVAL if @c data
+   *          length does not match the clamped range, other negative
+   *          error code on failure.
+   */
+  virtual int read_range_checksum(CollectionHandle& c, const ghobject_t& oid,
+				  uint64_t offset, size_t len,
+				  int csum_type, uint64_t* out_csum,
+				  const ceph::buffer::list* data = nullptr);
+
+  /**
    * readv -- read specfic intervals from an object;
    * caller must call fiemap to fill in the extent-map first.
    *
