@@ -453,7 +453,8 @@ public:
     const hobject_t &obj,
     object_info_t &oi,
     const SnapSet *ss /* non-null iff head */,
-    ceph::os::Transaction& trans);
+    ceph::os::Transaction& trans,
+    pending_meta_attrs_t* pending_attrs = nullptr);
 
   /// clone from->to and clear ss attribute on to
   void clone_for_write(

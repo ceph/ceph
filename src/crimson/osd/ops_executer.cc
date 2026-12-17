@@ -675,9 +675,34 @@ OpsExecuter::do_execute_op(OSDOp& osd_op)
   return do_execute_op_body(osd_op);
 }
 
+namespace {
+constexpr bool is_pure_data_or_read_op(uint16_t op) {
+  switch (op) {
+  case CEPH_OSD_OP_READ:
+  case CEPH_OSD_OP_SYNC_READ:
+  case CEPH_OSD_OP_SPARSE_READ:
+  case CEPH_OSD_OP_CHECKSUM:
+  case CEPH_OSD_OP_CMPEXT:
+  case CEPH_OSD_OP_STAT:
+  case CEPH_OSD_OP_WRITE:
+  case CEPH_OSD_OP_WRITEFULL:
+  case CEPH_OSD_OP_APPEND:
+  case CEPH_OSD_OP_ZERO:
+  case CEPH_OSD_OP_TRUNCATE:
+  case CEPH_OSD_OP_SETALLOCHINT:
+    return true;
+  default:
+    return false;
+  }
+}
+} // anonymous namespace
+
 OpsExecuter::interruptible_errorated_future<OpsExecuter::osd_op_errorator>
 OpsExecuter::do_execute_op_body(OSDOp& osd_op)
 {
+  if (!is_pure_data_or_read_op(osd_op.op.op)) {
+    attr_cache_fast_path = false;
+  }
   switch (const ceph_osd_op& op = osd_op.op; op.op) {
 
   case CEPH_OSD_OP_SYNC_READ:
@@ -1046,11 +1071,16 @@ pg_log_entry_t OpsExecuter::prepare_head_update(
     }
 
     obc->ssc->exists = true;
+    pending_meta_attrs_t* pending_attrs = nullptr;
+    if (attr_cache_fast_path && !cloning_ctx && !rollback_to) {
+      pending_attrs = &osd_op_params->pending_meta_attrs.emplace();
+    }
     pg->get_backend().set_metadata(
       obc->obs.oi.soid,
       obc->obs.oi,
       obc->obs.oi.soid.is_head() ? &(obc->ssc->snapset) : nullptr,
-      txn);
+      txn,
+      pending_attrs);
   } else {
     // reset cached ObjectState without enforcing eviction
     obc->obs.oi = object_info_t(obc->obs.oi.soid);
