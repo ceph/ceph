@@ -9,6 +9,7 @@
 // the collector against keys it must not read.
 
 #include <algorithm>
+#include <atomic>
 #include <map>
 #include <tuple>
 #include <vector>
@@ -634,4 +635,30 @@ TEST_F(ScrubberRunTest, ForeignKeyUnderPurgedSnapsObject) {
   m["QSN_garbage"] = garbage;
   raw_omap_set(purged_snaps_hoid, std::move(m));
   expect_strays({stray_of(1, 15), stray_of(3, 35)}, scrub());
+}
+
+TEST_F(ScrubberRunTest, NotAbortedWhenNotRequested) {
+  // an abort flag that stays clear changes nothing
+  make_purged(1, {{snapid_t(10), snapid_t(20)}});
+  make_mappings({{snapid_t(15), mk_hobj(1, "a")},
+                 {snapid_t(25), mk_hobj(1, "b")}});
+  std::atomic<bool> abort_requested{false};
+  SnapMapper::Scrubber s(cct, store.get(), ch, mapping_hoid,
+                         purged_snaps_hoid, &abort_requested);
+  s.run();
+  EXPECT_FALSE(s.aborted);
+  expect_strays({stray_of(1, 15)}, s.stray);
+}
+
+TEST_F(ScrubberRunTest, AbortedBeforeRun) {
+  // the OSD sets the flag when it is shutting down: run() stops at the
+  // first key, and reports that it did not scan everything
+  make_purged(1, {{snapid_t(10), snapid_t(20)}});
+  make_mappings({{snapid_t(15), mk_hobj(1, "a")}});
+  std::atomic<bool> abort_requested{true};
+  SnapMapper::Scrubber s(cct, store.get(), ch, mapping_hoid,
+                         purged_snaps_hoid, &abort_requested);
+  s.run();
+  EXPECT_TRUE(s.aborted);
+  EXPECT_TRUE(s.stray.empty());
 }
