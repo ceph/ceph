@@ -1,6 +1,8 @@
 import base64
+import errno
 import json
 from logging import getLogger
+from textwrap import dedent
 
 from teuthology.exceptions import CommandFailedError
 from tasks.cephfs.cephfs_test_case import CephFSTestCase
@@ -18,6 +20,27 @@ class CharMapMixin:
         J = json.loads(v)
         log.debug("cs = %s", v)
         self.assertEqual(what, J)
+
+    def get_errno(self, op):
+        """
+        Run the Python statement op on the client, in the mount, and return
+        the errno it fails with or 0 if it does not fail.
+
+        Check this and not the error that mkdir and the like print: that
+        depends on the coreutils of the distro.
+        """
+
+        script = dedent(f"""
+            import os
+            os.chdir({self.mount_a.mountpoint!r})
+            try:
+                {op}
+            except OSError as e:
+                print(e.errno)
+            else:
+                print(0)
+        """)
+        return int(self.mount_a.run_python(script))
 
 class TestCharMapVxattr(CephFSTestCase, CharMapMixin):
     CLIENTS_REQUIRED = 1
@@ -96,14 +119,7 @@ class TestCharMapVxattr(CephFSTestCase, CharMapMixin):
         self.mount_a.run_shell_payload("mkdir foo/")
         self.mount_a.setfattr("foo/", "ceph.dir.encoding", "garbage")
         self.check_cs("foo", encoding="garbage")
-        try:
-            p = self.mount_a.run_shell_payload("mkdir foo/test", wait=False)
-            p.wait()
-        except CommandFailedError:
-            stderr = p.stderr.getvalue()
-            self.assertIn("Permission denied", stderr)
-        else:
-            self.fail("should fail")
+        self.assertEqual(self.get_errno('os.mkdir("foo/test")'), errno.EACCES)
 
     def test_cs_rm_encoding(self):
         """
@@ -169,14 +185,7 @@ class TestCharMapVxattr(CephFSTestCase, CharMapMixin):
         self.mount_a.run_shell_payload("mkdir foo/")
         self.mount_a.setfattr("foo/", "ceph.dir.normalization", "abc")
         self.check_cs("foo", normalization="abc")
-        try:
-            p = self.mount_a.run_shell_payload("mkdir foo/test", wait=False)
-            p.wait()
-        except CommandFailedError:
-            stderr = p.stderr.getvalue()
-            self.assertIn("Permission denied", stderr)
-        else:
-            self.fail("should fail")
+        self.assertEqual(self.get_errno('os.mkdir("foo/test")'), errno.EACCES)
 
     def test_cs_feature_bit(self):
         """
@@ -198,22 +207,15 @@ class TestCharMapVxattr(CephFSTestCase, CharMapMixin):
 
         self.check_cs("foo", casesensitive=False)
 
-        cmds = [
-          "mkdir foo/test2",
-          "ln -s . foo/test2",
-          "ln foo/Test1 foo/test2",
-          "dd if=/dev/urandom of=foo/test2 bs=4k count=1",
-          "mv foo/Test1 foo/Test2",
+        ops = [
+          'os.mkdir("foo/test2")',
+          'os.symlink(".", "foo/test2")',
+          'os.link("foo/Test1", "foo/test2")',
+          'os.close(os.open("foo/test2", os.O_WRONLY | os.O_CREAT | os.O_TRUNC))',
+          'os.rename("foo/Test1", "foo/Test2")',
         ]
-        for cmd in cmds:
-            try:
-                p = self.mount_a.run_shell_payload(cmd, wait=False)
-                p.wait()
-            except CommandFailedError:
-                stderr = p.stderr.getvalue()
-                self.assertIn("Operation not permitted", stderr)
-            else:
-                self.fail("should fail")
+        for op in ops:
+            self.assertEqual(self.get_errno(op), errno.EPERM, op)
 
         okay_cmds = [
           "ls foo/",
@@ -226,7 +228,7 @@ class TestCharMapVxattr(CephFSTestCase, CharMapMixin):
                 p.wait()
             except CommandFailedError:
                 stderr = p.stderr.getvalue()
-                self.fail("command failed:\n%s", stderr)
+                self.fail(f"command failed:\n{stderr}")
 
     def test_cs_snaps_set_insensitive(self):
         """
