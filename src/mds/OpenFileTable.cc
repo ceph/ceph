@@ -317,7 +317,8 @@ void OpenFileTable::_commit_finish(int r, uint64_t log_seq, MDSContext *fin)
   num_pending_commit--;
 
   {
-    auto last = waiting_for_commit.upper_bound(log_seq);
+    // segments before log_seq are covered
+    auto last = waiting_for_commit.lower_bound(log_seq);
     for (auto it = waiting_for_commit.begin(); it != last; it++) {
       finish_contexts(g_ceph_context, it->second);
     }

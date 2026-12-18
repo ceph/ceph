@@ -793,11 +793,25 @@ void MDLog::try_to_commit_open_file_table(uint64_t last_seq)
   if (mds->mdcache->open_file_table.is_any_committing())
     return;
 
+  // A commit with seq covers the segments before seq. Cover only those
+  // whose events have all been applied (an event's completion runs before
+  // safe_pos passes it) and not the newest, which may still get events:
+  // otherwise a segment could expire while the table still holds what one
+  // of its events changed.
+  uint64_t committed = mds->mdcache->open_file_table.get_committed_log_seq();
+  uint64_t seq = last_seq;
+  for (auto& [s, ls] : segments) {
+    if (s >= last_seq || pending_events.count(s) || ls->end > safe_pos) {
+      seq = s;
+      break;
+    }
+  }
+  seq = std::max(seq, committed);
+
   // when there have dirty items, maybe there has no any new log event
-  if (mds->mdcache->open_file_table.is_any_dirty() ||
-      last_seq > mds->mdcache->open_file_table.get_committed_log_seq()) {
+  if (mds->mdcache->open_file_table.is_any_dirty() || seq > committed) {
     submit_mutex.unlock();
-    mds->mdcache->open_file_table.commit(nullptr, last_seq, CEPH_MSG_PRIO_HIGH);
+    mds->mdcache->open_file_table.commit(nullptr, seq, CEPH_MSG_PRIO_HIGH);
     submit_mutex.lock();
   }
 }
