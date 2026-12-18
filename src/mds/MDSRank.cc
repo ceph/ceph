@@ -2305,6 +2305,7 @@ void MDSRank::stopping_start()
   }
 
   mdcache->shutdown_start();
+  mdcache->open_deferred_caps_inodes();
 }
 
 void MDSRank::stopping_done()
