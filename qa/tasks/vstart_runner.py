@@ -201,10 +201,13 @@ def rm_nonascii_chars(var):
     return var
 
 class LocalRemoteProcess(object):
-    def __init__(self, args, subproc, check_status, stdout, stderr, usr_args):
+    def __init__(self, args, subproc, check_status, stdout, stderr, usr_args,
+                 stdin_pipe=False):
         self.args = args
         self.subproc = subproc
         self.stdin = subproc.stdin
+        # the caller asked for stdin=PIPE and closes it itself
+        self.stdin_pipe = stdin_pipe
         self.stdout = stdout
         self.stderr = stderr
         self.usr_args = usr_args
@@ -254,7 +257,17 @@ class LocalRemoteProcess(object):
             else:
                 return
 
+        # Like teuthology, leave stdin open while waiting if the caller
+        # asked for stdin=PIPE: communicate() would close it first, and a
+        # command run under stdin-killer takes that EOF as the caller
+        # being gone and is killed 5 seconds later.
+        keep_stdin = self.stdin_pipe and self.stdin is not None
+        if keep_stdin:
+            self.subproc.stdin = None
         out, err = self.subproc.communicate(timeout=timeout)
+        if keep_stdin:
+            self.stdin.close()
+            self.stdin = None
         out = self._handle_subprocess_output(out, self.stdout)
         err = self._handle_subprocess_output(err, self.stderr)
         self._write_stdout(out)
@@ -510,7 +523,9 @@ sudo() {
 
         proc = LocalRemoteProcess(
             args, subproc, check_status,
-            stdout, stderr, usr_args
+            stdout, stderr, usr_args,
+            stdin_pipe=(stdin is PIPE or
+                        (isinstance(stdin, int) and stdin == subprocess.PIPE))
         )
 
         if wait:
