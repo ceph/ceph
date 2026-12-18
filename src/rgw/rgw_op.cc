@@ -10495,6 +10495,14 @@ void RGWPutBucketEncryption::execute(optional_yield y)
     return;
   }
 
+  std::string encryption_err;
+  op_ret = bucket_encryption_conf.validate(&encryption_err);
+  if (op_ret < 0) {
+    ldpp_dout(this, 4) << "ERROR: " << encryption_err << dendl;
+    s->err.message = std::move(encryption_err);
+    return;
+  }
+
   op_ret = rgw_forward_request_to_master(this, *s->penv.site, s->owner.id,
                                          &data, nullptr, s->info, s->err, y);
   if (op_ret < 0) {
