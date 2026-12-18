@@ -123,6 +123,109 @@ class TestExports(CephFSTestCase):
         log.info(f"exports of a busy directory took {times}")
         self.assertLess(max(times), 10)
 
+class TestExportLockWaitImport(CephFSTestCase):
+    """
+    An export that cannot wrlock the dir inode's locks once its subtree
+    is frozen thaws the subtree and waits for the locks with the subtree
+    freezing.  The export dir must not be left a subtree root with the
+    same auth as its parent meanwhile: an import of a subtree nested below
+    it journals the path up through it, and EMetaBlob::add_dir_context()
+    aborts on such a subtree root.
+    """
+    MDSS_REQUIRED = 3
+    CLIENTS_REQUIRED = 2
+
+    def _auth(self, path, rank):
+        for s in self._get_subtrees(status=self.status, rank=rank):
+            if s['dir']['path'] == path:
+                return s['auth_first']
+        return None
+
+    def _export(self, path, source, target, merge=False):
+        # merge: target is the auth of the parent, so the subtree merges
+        # into the parent's there; then wait for the source to give it up
+        out = self.fs.rank_tell(["export", "dir", path, str(target)], rank=source)
+        self.assertEqual(out.get('results', out).get('return_code', 0), 0)
+        with safe_while(sleep=0.5, tries=120,
+                        action=f'export {path} to mds.{target}') as proceed:
+            while proceed():
+                if merge:
+                    if self._auth(path, source) != source:
+                        return
+                elif self._auth(path, target) == target:
+                    return
+
+    def _set(self, rank, name, value):
+        self.fs.rank_asok(['config', 'set', name, str(value)], rank=rank,
+                          status=self.status)
+
+    def test_import_below_lock_wait(self):
+        self.fs.set_max_mds(3)
+        self.status = self.fs.wait_for_daemons()
+        gids = [self.fs.get_rank(rank=r, status=self.status)['gid']
+                for r in range(3)]
+
+        # the first export to a rank waits for it to become an export
+        # target, and an empty import is given back at once: warm up the
+        # pairs used below with dirs that hold a file
+        self.mount_a.run_shell(["mkdir", "-p", "w1", "w2", "p/d/y/z"])
+        self.mount_a.run_shell(["touch", "w1/f", "w2/f", "p/d/f",
+                                "p/d/y/f", "p/d/y/z/f"])
+        self._export("/w1", 0, 1)
+        self._export("/w2", 0, 2)
+        self._export("/w1", 1, 0, merge=True)
+        # mds.2 is the auth of p/d/y, mds.1 of p/d/y/z below it, and mds.0
+        # of p/d, so that z's inode is not in the subtree mds.0 freezes
+        self._export("/p/d/y", 0, 2)
+        self._export("/p/d/y/z", 2, 1)
+
+        # the frozen lock wait gives up after a tick
+        self.config_set('mds', 'mds_tick_interval', 30)
+        self.addCleanup(self.config_rm, 'mds', 'mds_tick_interval')
+
+        # mds.0 exports p/d and waits frozen before it takes the locks of
+        # the dir inode
+        self._set(0, 'mds_inject_export_frozen_delay', 8)
+        out = self.fs.rank_tell(["export", "dir", "/p/d", "1"], rank=0)
+        self.assertEqual(out.get('results', out).get('return_code', 0), 0)
+        with safe_while(sleep=0.2, tries=150, action='freezing') as proceed:
+            while proceed():
+                states = self.fs.rank_asok(['dump_export_states'], rank=0,
+                                           status=self.status)
+                if states and states[0]['state'] == 'freezing':
+                    break
+        time.sleep(1)
+        self._set(0, 'mds_inject_export_frozen_delay', 0)
+
+        # a client without caps on p/d reads its stats, so the filelock goes
+        # to sync, which the export cannot wrlock, and the client gets Fs;
+        # it then stops answering, so the lock stays in sync->mix and the
+        # export keeps waiting for it with the subtree freezing
+        self.mount_b.run_shell(["stat", "p/d"])
+        self.mount_b.getfattr("p/d", "ceph.dir.entries")
+        self.mount_b.suspend_netns()
+        try:
+            with safe_while(sleep=0.5, tries=60, action='lock wait') as proceed:
+                while proceed():
+                    states = self.fs.rank_asok(['dump_export_states'], rank=0,
+                                               status=self.status)
+                    if states and states[0].get('lock_waits', 0) > 0:
+                        break
+            # mds.1 exports p/d/y/z to mds.0, which journals the import with
+            # the path up through p/d
+            self._export("/p/d/y/z", 1, 0)
+            states = self.fs.rank_asok(['dump_export_states'], rank=0,
+                                       status=self.status)
+            self.assertTrue(states and states[0]['state'] == 'freezing',
+                            "the export of p/d no longer waits for the locks")
+        finally:
+            self.mount_b.resume_netns()
+
+        self.mount_a.run_shell(["touch", "p/d/after"], timeout=60)
+        for r in range(3):
+            self.assertEqual(self.fs.get_rank(rank=r)['gid'], gids[r])
+            self.fs.rank_asok(['status'], rank=r, status=self.status)
+
 class TestExportScatterRequest(CephFSTestCase):
     """
     An export whose subtree is frozen may find the filelock of the
