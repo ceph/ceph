@@ -2264,10 +2264,12 @@ struct journal_tail_delta_t {
   journal_seq_t log_tail;
 
   DENC(journal_tail_delta_t, v, p) {
-    DENC_START(1, 1, p);
+    DENC_START(2, 1, p);
     denc(v.alloc_tail, p);
     denc(v.dirty_tail, p);
-    denc(v.log_tail, p);
+    if (struct_v >= 2) {
+      denc(v.log_tail, p);
+    }
     DENC_FINISH(p);
   }
 };
@@ -2700,13 +2702,13 @@ struct segment_header_t {
 
   journal_seq_t dirty_tail;
   journal_seq_t alloc_tail;
-  journal_seq_t log_tail;
   segment_nonce_t segment_nonce;
 
   segment_type_t type;
 
   data_category_t category;
   rewrite_gen_t generation;
+  journal_seq_t log_tail;
 
   segment_type_t get_type() const {
     return type;
@@ -2719,13 +2721,13 @@ struct segment_header_t {
     denc(v.physical_segment_id, p);
     denc(v.dirty_tail, p);
     denc(v.alloc_tail, p);
-    if (struct_v >= 2) {
-      denc(v.log_tail, p);
-    }
     denc(v.segment_nonce, p);
     denc(v.type, p);
     denc(v.category, p);
     denc(v.generation, p);
+    if (struct_v >= 2) {
+      denc(v.log_tail, p);
+    }
     DENC_FINISH(p);
   }
 };

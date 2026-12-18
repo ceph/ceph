@@ -209,7 +209,6 @@ SegmentedJournal::scan_last_segment(
               DEBUG("got {}, at {}", tail_delta, start_seq);
               ceph_assert(tail_delta.dirty_tail != JOURNAL_SEQ_NULL);
               ceph_assert(tail_delta.alloc_tail != JOURNAL_SEQ_NULL);
-              ceph_assert(tail_delta.log_tail != JOURNAL_SEQ_NULL);
               trimmer.update_journal_tails(
                   tail_delta.dirty_tail, tail_delta.alloc_tail, tail_delta.log_tail);
             }

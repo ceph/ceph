@@ -104,11 +104,11 @@ SegmentAllocator::do_open(bool is_mkfs)
       segment_id,
       dirty_tail,
       alloc_tail,
-      log_tail,
       current_segment_nonce,
       type,
       category,
-      gen};
+      gen,
+      log_tail};
     INFO("{} writing header {}", print_name, header);
 
     auto header_length = get_block_size();
