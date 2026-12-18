@@ -1907,12 +1907,13 @@ SeaStore::Shard::repeat_with_onode_after_lognode_flush(
     [this, ch, oid, src, op_name, op_type, op_flags](auto& read_func, auto& needs_flush) {
       return repeat_with_onode<Result>(
         ch, oid, src, op_name, op_type, op_flags,
-        [this, &read_func, &needs_flush](
+        [this, &read_func, &needs_flush, oid](
           auto& t,
           auto& onode) -> base_iertr::future<Result> {
           auto root = select_log_omap_root(onode);
 
 	  needs_flush =
+            oid.is_pgmeta() &&
 	    root.get_type() == omap_type_t::LOG &&
 	    transaction_manager->has_pending_lognode_deltas();
 
@@ -2602,7 +2603,7 @@ SeaStore::Shard::_do_transaction_step(
 	auto root = select_log_omap_root(*onode);
         DEBUGT("op OMAP_SETKEYS, oid={}, omap size={}, type={} ...",
                *ctx.transaction, oid, aset.size(), root.get_type());
-	if (root.get_type() == omap_type_t::LOG) {
+	if (root.get_type() == omap_type_t::LOG && oid.is_pgmeta()) {
 	  root.associated_oid = oid;
 	}
         return omaptree_set_keys(
@@ -2626,7 +2627,7 @@ SeaStore::Shard::_do_transaction_step(
 	auto root = select_log_omap_root(*onode);
         DEBUGT("op OMAP_RMKEYS, oid={}, omap size={}, type={} ...",
                *ctx.transaction, oid, keys.size(), root.get_type());
-	if (root.get_type() == omap_type_t::LOG) {
+	if (root.get_type() == omap_type_t::LOG && oid.is_pgmeta()) {
 	  root.associated_oid = oid;
 	}
         return omaptree_rm_keys(
@@ -2643,7 +2644,7 @@ SeaStore::Shard::_do_transaction_step(
 	auto root = select_log_omap_root(*onode);
         DEBUGT("op OMAP_RMKEYRANGE, oid={}, first={}, last={}, type={}...",
                *ctx.transaction, oid, first, last, root.get_type());
-	if (root.get_type() == omap_type_t::LOG) {
+	if (root.get_type() == omap_type_t::LOG && oid.is_pgmeta()) {
 	  root.associated_oid = oid;
 	}
         return omaptree_rm_keyrange(
@@ -2655,7 +2656,7 @@ SeaStore::Shard::_do_transaction_step(
       case Transaction::OP_OMAP_CLEAR:
       {
         DEBUGT("op OMAP_CLEAR, oid={} ...", *ctx.transaction, oid);
-        return _omap_clear(ctx, *onode);
+        return _omap_clear(ctx, *onode, oid);
       }
       case Transaction::OP_ZERO:
       {
@@ -2867,11 +2868,8 @@ SeaStore::Shard::_remove(
   _debug_obj_on_delete(oid);
 
   auto root = select_log_omap_root(*onode);
-  if (root.get_type() == omap_type_t::LOG) {
-    spg_t pgid;
-    if (ctx.ch->get_cid().is_pg(&pgid)) {
-      root.associated_oid = pgid.make_pgmeta_oid();
-    }
+  if (root.get_type() == omap_type_t::LOG && oid.is_pgmeta()) {
+    root.associated_oid = oid;
   }
 
   return omaptree_clear_no_onode(
@@ -3125,20 +3123,18 @@ SeaStore::Shard::_omap_set_header(
 SeaStore::Shard::tm_ret
 SeaStore::Shard::_omap_clear(
   internal_context_t &ctx,
-  Onode &onode)
+  Onode &onode,
+  const ghobject_t &oid)
 {
   return omaptree_rm_key(
     *ctx.transaction,
     get_omap_root(omap_type_t::XATTR, onode),
     onode,
     std::string(OMAP_HEADER_XATTR_KEY)
-  ).si_then([this, &ctx, &onode] {
+  ).si_then([this, &ctx, &onode, oid] {
     auto root = select_log_omap_root(onode);
-    if (root.get_type() == omap_type_t::LOG) {
-      spg_t pgid;
-      if (ctx.ch->get_cid().is_pg(&pgid)) {
-	root.associated_oid = pgid.make_pgmeta_oid();
-      }
+    if (root.get_type() == omap_type_t::LOG && oid.is_pgmeta()) {
+      root.associated_oid = oid;
     }
     return omaptree_clear(
       *ctx.transaction,

@@ -1270,12 +1270,13 @@ LogManager::omap_clear(omap_root_t &root, Transaction &t)
     laddr_hint_t::create_as_fixed(L_ADDR_MIN),
     root.get_type());
   
-  lognode_delta_t delta;
-  ceph_assert(root.associated_oid);
-  delta.oid = *root.associated_oid;
-  delta.op = lognode_delta_t::op_t::CLEAR;
-  delta.trans_id = t.get_trans_id();
-  t.add_lognode_delta(std::move(delta));
+  if (root.associated_oid) {
+    lognode_delta_t delta;
+    delta.oid = *root.associated_oid;
+    delta.op = lognode_delta_t::op_t::CLEAR;
+    delta.trans_id = t.get_trans_id();
+    t.add_lognode_delta(std::move(delta));
+  }
 
   co_return;
 }

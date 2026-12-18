@@ -446,7 +446,8 @@ public:
       ceph::bufferlist &&header);
     tm_ret _omap_clear(
       internal_context_t &ctx,
-      Onode &onode);
+      Onode &onode,
+      const ghobject_t &oid);
     tm_ret _truncate(
       internal_context_t &ctx,
       Onode &onode, uint64_t size);
