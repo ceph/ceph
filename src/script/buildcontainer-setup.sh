@@ -62,14 +62,13 @@ case "${CEPH_BASE_BRANCH}~${DISTRO_KIND}" in
     *~*ubuntu*|*~*debian*)
         apt-get update
         pkgs=(wget reprepro curl lksctp-tools libsctp-dev protobuf-compiler ragel libc-ares-dev)
-        # software-properties-common provides add-apt-repository, which
-        # llvm.sh needs to install clang from apt.llvm.org. Debian removed
-        # the package in trixie, which ships clang-19 natively instead, so
-        # install that directly and run-make.sh will skip llvm.sh.
-        if apt-cache show software-properties-common >/dev/null 2>&1; then
-            pkgs+=(software-properties-common)
-        else
+        # Use the distro's clang-19 when it has one; run-make.sh then skips
+        # llvm.sh. Otherwise llvm.sh needs add-apt-repository to install
+        # clang from apt.llvm.org.
+        if apt-cache show clang-19 >/dev/null 2>&1; then
             pkgs+=(clang-19)
+        else
+            pkgs+=(software-properties-common)
         fi
         apt-get install -y "${pkgs[@]}"
         install_container_deps
