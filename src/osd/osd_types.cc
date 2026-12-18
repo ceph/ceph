@@ -374,6 +374,9 @@ void request_redirect_t::dump(Formatter *f) const
   f->open_object_section("locator");
   redirect_locator.dump(f);
   f->close_section(); // locator
+  if (redirect_migration_watermark) {
+    f->dump_stream("migration_watermark") << *redirect_migration_watermark;
+  }
 }
 
 list<request_redirect_t> request_redirect_t::generate_test_instances()
@@ -1912,7 +1915,11 @@ void pg_pool_t::dump(Formatter *f, const CrushWrapper *crush,
     f->dump_int("migration_target", *migration_target);
   if (migration_root.has_value())
     f->dump_int("migration_root", *migration_root);
-  f->dump_stream("migrating_pgs") << migrating_pgs;
+  f->open_array_section("migrating_pgs");
+  for (const auto& pgid : migrating_pgs) {
+    f->dump_stream("pgid") << pgid;
+  }
+  f->close_section(); // migrating_pgs
   f->dump_unsigned("lowest_migrated_pg", lowest_migrated_pg);
   f->open_object_section("options");
   opts.dump(f);
@@ -6107,6 +6114,31 @@ std::ostream& operator<<(std::ostream& out, const pg_log_dup_t& e) {
   return out << ")";
 }
 
+void pool_migration_dup_t::encode(ceph::buffer::list &bl) const
+{
+  ENCODE_START(1, 1, bl);
+  encode(version, bl);
+  encode(user_version, bl);
+  encode(return_code, bl);
+  encode(op_returns, bl);
+  ENCODE_FINISH(bl);
+}
+
+void pool_migration_dup_t::decode(ceph::buffer::list::const_iterator &bl)
+{
+  DECODE_START(1, bl);
+  decode(version, bl);
+  decode(user_version, bl);
+  decode(return_code, bl);
+  decode(op_returns, bl);
+  DECODE_FINISH(bl);
+}
+
+std::ostream& operator<<(std::ostream& out, const pool_migration_dup_t& e) {
+  return out << "migration_dup(v=" << e.version << " uv=" << e.user_version
+             << " rc=" << e.return_code << ")";
+}
+
 
 // -- pg_log_t --
 
@@ -8796,6 +8828,8 @@ ostream& operator<<(ostream& out, const OSDOp& op)
     case CEPH_OSD_OP_PG_POOL_MIGRATION_RESERVE:
       break;
     case CEPH_OSD_OP_PG_POOL_MIGRATION_RELEASE:
+      break;
+    case CEPH_OSD_OP_PG_POOL_MIGRATION_QUERY:
       break;
     }
   }

@@ -58,17 +58,23 @@ void PGLog::IndexedLog::trim(
   eversion_t s,
   set<eversion_t> *trimmed,
   set<string>* trimmed_dups,
-  eversion_t *write_from_dups)
+  eversion_t *write_from_dups,
+  bool migration_src)
 {
-  lgeneric_subdout(cct, osd, 10) << "IndexedLog::trim s=" << s << dendl;
+  lgeneric_subdout(cct, osd, 10) << "IndexedLog::trim s=" << s
+                                 << " migration_src=" << migration_src << dendl;
   ceph_assert(s <= can_rollback_to);
   if (complete_to != log.end())
     lgeneric_subdout(cct, osd, 20) << " complete_to " << complete_to->version << dendl;
 
+  // On a migration source, skip the version-span cutoff: a burst of internal
+  // source-delete entries must not push client dups out before the client
+  // resends.  The count-based trim below still bounds total dups.
   auto earliest_dup_version =
-    log.rbegin()->version.version < cct->_conf->osd_pg_log_dups_tracked
-    ? 0u
-    : log.rbegin()->version.version - cct->_conf->osd_pg_log_dups_tracked + 1;
+    (!migration_src &&
+     log.rbegin()->version.version >= cct->_conf->osd_pg_log_dups_tracked)
+    ? log.rbegin()->version.version - cct->_conf->osd_pg_log_dups_tracked + 1
+    : 0u;
 
   lgeneric_subdout(cct, osd, 20) << "earliest_dup_version = " << earliest_dup_version << dendl;
   while (!log.empty()) {
@@ -81,8 +87,10 @@ void PGLog::IndexedLog::trim(
 
     unindex(e);         // remove from index,
 
-    // add to dup list
-    if (e.version.version >= earliest_dup_version) {
+    // add to dup list; on a migration source, skip OSD-internal entries
+    // (source-deletes) so they don't consume space and displace client dups.
+    bool is_internal_osd_op = migration_src && e.reqid.name.is_osd();
+    if (!is_internal_osd_op && e.version.version >= earliest_dup_version) {
       if (write_from_dups != nullptr && *write_from_dups > e.version) {
 	lgeneric_subdout(cct, osd, 20) << "updating write_from_dups from " << *write_from_dups << " to " << e.version << dendl;
 	*write_from_dups = e.version;
@@ -202,9 +210,11 @@ void PGLog::trim(
   eversion_t trim_to,
   pg_info_t &info,
   bool transaction_applied,
-  bool async)
+  bool async,
+  bool migration_src)
 {
-  dout(10) << __func__ << " proposed trim_to = " << trim_to << dendl;
+  dout(10) << __func__ << " proposed trim_to = " << trim_to
+           << " migration_src = " << migration_src << dendl;
   // trim?
   if (trim_to > log.tail) {
     dout(10) << __func__ << " missing = " << missing.num_missing() << dendl;
@@ -214,7 +224,7 @@ void PGLog::trim(
       ceph_assert(trim_to <= info.last_complete);
 
     dout(10) << "trim " << log << " to " << trim_to << dendl;
-    log.trim(cct, trim_to, &trimmed, &trimmed_dups, &write_from_dups);
+    log.trim(cct, trim_to, &trimmed, &trimmed_dups, &write_from_dups, migration_src);
     info.log_tail = log.tail;
     if (log.complete_to != log.log.end())
       dout(10) << " after trim complete_to " << log.complete_to->version << dendl;
