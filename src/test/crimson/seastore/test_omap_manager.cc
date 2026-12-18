@@ -838,43 +838,6 @@ TEST_P(omap_manager_test_t, txn_root_table_clear_and_recreate)
   });
 }
 
-// A conflict resets the transaction and runs the store ops again from the
-// first one. The roots of the first attempt must not be used.
-TEST_P(omap_manager_test_t, txn_root_table_reset)
-{
-  run_async([this] {
-    omap_root_t committed_root = initialize();
-    {
-      auto t = create_mutate_transaction();
-      for (int i = 0; i < 8; ++i) {
-        set_random_key(committed_root, *t);
-      }
-      submit_transaction(std::move(t));
-    }
-    auto committed_mappings = test_omap_mappings;
-
-    auto t = create_mutate_transaction();
-    auto omap_root = committed_root;
-    for (int i = 0; i < 8; ++i) {
-      set_random_key(omap_root, *t);
-    }
-    EXPECT_GE(t->get_num_omap_roots(), 1U);
-
-    tm->reset_transaction_preserve_handle(*t);
-    EXPECT_EQ(t->get_num_omap_roots(), 0U);
-
-    // second attempt starts again from the committed root
-    test_omap_mappings = committed_mappings;
-    omap_root = committed_root;
-    for (int i = 0; i < 8; ++i) {
-      set_random_key(omap_root, *t);
-    }
-    check_mappings(omap_root, *t);
-    submit_transaction(std::move(t));
-    check_mappings(omap_root);
-  });
-}
-
 TEST_P(omap_manager_test_t, replay)
 {
   run_async([this] {

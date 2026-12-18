@@ -52,6 +52,8 @@ enum class op_type_t : uint8_t {
 
 enum class txn_stage_t : uint8_t {
     THROTTLER_WAIT = 0, // waiting for a throttler slot
+    WRITER_RESERVE,    // reserving projected usage before the writer gate
+    WRITER_GATE_WAIT,  // waiting for the writer gate (other writers, background)
     BUILD,             // building the transaction (_do_transaction_step loop)
     BUILD_GET_ONODE,   // onode_manager get/get_or_create calls within BUILD
     SUBMIT_TOTAL,      // the whole submit_transaction (pipeline + journal write)
@@ -62,6 +64,8 @@ enum class txn_stage_t : uint8_t {
     SUBMIT_PREPARE_ENTER,  // enter(prepare) pipeline stage (global OrderedExclusive wait)
     SUBMIT_PREPARE_RECORD, // prepare_record (record encoding)
     SUBMIT_JOURNAL,        // journal->submit_record -- POST-lock (not part of the hold)
+    // Sampled per op in dispatch_batches(), not per batch with the stages above:
+    QUEUE_WAIT,            // enqueue in pending_txns -> start of the batch carrying it
     MAX
 };
 
@@ -296,10 +300,6 @@ public:
       seastar::lowres_clock::duration get_onode_time{0};
       seastar::lowres_clock::duration submit_time{0};
 
-      void reset_preserve_handle(TransactionManager &tm) {
-        tm.reset_transaction_preserve_handle(*transaction);
-        iter = ext_transaction.begin();
-      }
     };
 
     struct batch_entry_t {
@@ -308,6 +308,7 @@ public:
       bool batchable = true;
       uint64_t bytes = 0;
       uint64_t journal_bytes = 0;
+      std::chrono::steady_clock::time_point enqueued;
     };
     std::deque<batch_entry_t> pending_txns;
     bool batch_in_flight = false;
@@ -317,7 +318,8 @@ public:
 
     seastar::future<> dispatch_batches();
     ceph::os::Transaction build_next_batch(
-      std::vector<seastar::promise<>>& pending_txns_promises);
+      std::vector<seastar::promise<>>& pending_txns_promises,
+      std::vector<std::chrono::steady_clock::time_point>& enqueued);
     seastar::future<> run_one_batch(ceph::os::Transaction&& t);
 
     TransactionManager::read_extent_iertr::future<std::optional<unsigned>>
@@ -514,9 +516,6 @@ public:
       100
     };
 
-    // Buckets for the per-transaction conflict/replay distribution.
-    static constexpr std::size_t REPLAY_BUCKETS = 16;
-
     static constexpr auto STAGE_MAX = static_cast<std::size_t>(txn_stage_t::MAX);
     // Upper bounds (milliseconds) for the per-stage do_transaction latency
     // histograms. Smallest bucket is 1ms; sub-ms is below lowres_clock
@@ -550,7 +549,6 @@ public:
 
     struct {
       std::array<seastar::metrics::histogram, LAT_MAX> op_lat;
-      seastar::metrics::histogram conflict_replays;
       std::array<seastar::metrics::histogram, STAGE_MAX> stage_lat;
       uint64_t onode_lookups = 0;      // tree lookups
       uint64_t onode_lookup_nodes = 0; // nodes searched (~depth/lookup)
@@ -667,21 +665,6 @@ public:
       if (!found && !lat.buckets.empty()) {
         ++lat.buckets.back().count;
       }
-    }
-
-    // Record how many times a just-completed transaction was conflicted/replayed.
-    // Called only from the do_transaction_no_callbacks() completion path.
-    void add_conflict_replay_sample(std::size_t num_replays) {
-      auto& hist = stats.conflict_replays;
-      if (hist.buckets.empty()) {
-        // register_metrics() did not run (store inactive); nothing to record.
-        return;
-      }
-      std::size_t idx = num_replays < REPLAY_BUCKETS ?
-        num_replays : REPLAY_BUCKETS - 1;
-      ++hist.buckets[idx].count;
-      ++hist.sample_count;
-      hist.sample_sum += num_replays;
     }
 
     // Record the latency of one do_transaction stage (milliseconds). Buckets are

@@ -690,6 +690,10 @@ public:
     return background_process.reserve_projected_usage(usage);
   }
 
+  bool try_reserve_projected_usage(const io_usage_t &usage) {
+    return background_process.try_reserve_projected_usage(usage);
+  }
+
   void release_projected_usage(const io_usage_t &usage) {
     background_process.release_projected_usage(usage);
   }
@@ -697,10 +701,6 @@ public:
   bool is_storage_full() const {
     auto *cleaner = background_process.get_main_cleaner();
     return cleaner ? cleaner->is_storage_full() : false;
-  }
-
-  void account_conflict_pending_free(paddr_t addr, extent_len_t len) {
-    background_process.account_conflict_pending_free(addr, len);
   }
 
   backend_type_t get_main_backend_type() const {
@@ -1050,22 +1050,6 @@ private:
       }
     }
 
-    // Routed like mark_space_free(), so it reaches the cleaner of the
-    // writer that later deaccounts it. Not gated on state: the deaccount
-    // side is not either.
-    void account_conflict_pending_free(paddr_t addr, extent_len_t len) {
-      if (!has_cold_tier()) {
-        assert(main_cleaner);
-        main_cleaner->account_conflict_pending_free(len);
-      } else {
-        auto id = addr.get_device_id();
-        assert(id < cleaners_by_device_id.size());
-        auto cleaner = cleaners_by_device_id[id];
-        assert(cleaner);
-        cleaner->account_conflict_pending_free(len);
-      }
-    }
-
     void commit_space_used(paddr_t addr, extent_len_t len) {
       if (state < state_t::SCAN_SPACE) {
         return;
@@ -1099,6 +1083,18 @@ private:
     }
 
     seastar::future<> reserve_projected_usage(io_usage_t usage);
+
+    bool try_reserve_projected_usage(const io_usage_t &usage) {
+      if (!is_ready()) {
+        return true;
+      }
+      auto res = try_reserve_io(usage);
+      if (!res.is_successful()) {
+        abort_io_usage(usage, res);
+        return false;
+      }
+      return true;
+    }
 
     void release_projected_usage(const io_usage_t &usage) {
       if (is_ready()) {

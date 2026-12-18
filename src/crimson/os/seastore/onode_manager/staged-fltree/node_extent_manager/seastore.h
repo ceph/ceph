@@ -3,8 +3,6 @@
 
 #pragma once
 
-#include <random>
-
 #include "crimson/os/seastore/logging.h"
 #include "crimson/os/seastore/collection_manager.h"
 
@@ -102,32 +100,29 @@ class SeastoreNodeExtent final: public NodeExtent {
   DeltaRecorderURef recorder;
 };
 
+}
+
+#if FMT_VERSION >= 90000
+template <> struct fmt::formatter<crimson::os::seastore::onode::SeastoreNodeExtent> : fmt::ostream_formatter {};
+#endif
+
+namespace crimson::os::seastore::onode {
+
 class TransactionManagerHandle : public NodeExtentManager {
  public:
   TransactionManagerHandle(TransactionManager &tm) : tm{tm} {}
   TransactionManager &tm;
 };
 
-template <bool INJECT_EAGAIN=false>
 class SeastoreNodeExtentManager final: public TransactionManagerHandle {
  public:
   SeastoreNodeExtentManager(
-      TransactionManager &tm, laddr_t min, double p_eagain,
+      TransactionManager &tm, laddr_t min,
       coll_t cid, CollectionManager &collection_manager)
       : TransactionManagerHandle(tm), addr_min{min},
-        cid{cid}, collection_manager{collection_manager}, p_eagain{p_eagain} {
-    if constexpr (INJECT_EAGAIN) {
-      assert(p_eagain > 0.0 && p_eagain < 1.0);
-    } else {
-      assert(p_eagain == 0.0);
-    }
-  }
+        cid{cid}, collection_manager{collection_manager} {}
 
   ~SeastoreNodeExtentManager() override = default;
-
-  void set_generate_eagain(bool enable) {
-    generate_eagain = enable;
-  }
 
  protected:
   bool is_read_isolated() const override { return true; }
@@ -135,13 +130,6 @@ class SeastoreNodeExtentManager final: public TransactionManagerHandle {
   read_iertr::future<NodeExtentRef> read_extent(
       Transaction& t, laddr_t addr) override {
     SUBTRACET(seastore_onode, "reading at {} ...", t, addr);
-    if constexpr (INJECT_EAGAIN) {
-      if (trigger_eagain()) {
-        SUBDEBUGT(seastore_onode, "reading at {}: trigger eagain", t, addr);
-        t.test_set_conflict();
-        return read_iertr::make_ready_future<NodeExtentRef>();
-      }
-    }
     return tm.read_extent<SeastoreNodeExtent>(t, addr
     ).si_then([addr, &t](auto maybe_indirect_extent)
               -> read_iertr::future<NodeExtentRef> {
@@ -160,13 +148,6 @@ class SeastoreNodeExtentManager final: public TransactionManagerHandle {
   alloc_iertr::future<NodeExtentRef> alloc_extent(
       Transaction& t, laddr_hint_t hint, extent_len_t len) override {
     SUBTRACET(seastore_onode, "allocating {}B with hint {} ...", t, len, hint);
-    if constexpr (INJECT_EAGAIN) {
-      if (trigger_eagain()) {
-        SUBDEBUGT(seastore_onode, "allocating {}B: trigger eagain", t, len);
-        t.test_set_conflict();
-        return alloc_iertr::make_ready_future<NodeExtentRef>();
-      }
-    }
     return tm.alloc_non_data_extent<SeastoreNodeExtent>(t, hint, len
     ).si_then([len, &t](auto extent) {
       SUBDEBUGT(seastore_onode,
@@ -195,15 +176,6 @@ class SeastoreNodeExtentManager final: public TransactionManagerHandle {
     SUBDEBUGT(seastore_onode,
         "retiring {}B at {} -- {} ...",
         t, len, addr, *extent);
-    if constexpr (INJECT_EAGAIN) {
-      if (trigger_eagain()) {
-        SUBDEBUGT(seastore_onode,
-            "retiring {}B at {} -- {} : trigger eagain",
-            t, len, addr, *extent);
-        t.test_set_conflict();
-        return retire_iertr::now();
-      }
-    }
     return tm.remove(t, extent).si_then([addr, len, &t] (unsigned cnt) {
       assert(cnt == 0);
       SUBTRACET(seastore_onode, "retired {}B at {} ...", t, len, addr);
@@ -213,13 +185,6 @@ class SeastoreNodeExtentManager final: public TransactionManagerHandle {
   getsuper_iertr::future<Super::URef> get_super(
       Transaction& t, RootNodeTracker& tracker) override {
     SUBTRACET(seastore_onode, "get root ...", t);
-    if constexpr (INJECT_EAGAIN) {
-      if (trigger_eagain()) {
-        SUBDEBUGT(seastore_onode, "get root: trigger eagain", t);
-        t.test_set_conflict();
-        co_return Super::URef();
-      }
-    }
     if (cid == coll_t::meta()) {
       auto root_addr = co_await tm.read_meta_onode_root(t);
       SUBTRACET(seastore_onode, "meta got root {}", t, root_addr);
@@ -244,9 +209,6 @@ class SeastoreNodeExtentManager final: public TransactionManagerHandle {
 
   std::ostream& print(std::ostream& os) const override {
     os << "SeastoreNodeExtentManager";
-    if constexpr (INJECT_EAGAIN) {
-      os << "(p_eagain=" << p_eagain << ")";
-    }
     return os;
   }
 
@@ -258,25 +220,6 @@ class SeastoreNodeExtentManager final: public TransactionManagerHandle {
   // collection_manager of this cid.
   const coll_t cid;
   CollectionManager &collection_manager;
-
-  // XXX: conditional members by INJECT_EAGAIN
-  bool trigger_eagain() {
-    if (generate_eagain) {
-      double dice = rd();
-      assert(rd.min() == 0);
-      dice /= rd.max();
-      return dice <= p_eagain;
-    } else {
-      return false;
-    }
-  }
-  bool generate_eagain = true;
-  std::random_device rd;
-  double p_eagain;
 };
 
 }
-
-#if FMT_VERSION >= 90000
-template <> struct fmt::formatter<crimson::os::seastore::onode::SeastoreNodeExtent> : fmt::ostream_formatter {};
-#endif

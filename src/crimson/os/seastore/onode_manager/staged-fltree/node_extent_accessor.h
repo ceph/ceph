@@ -554,9 +554,7 @@ class NodeExtentAccessorT {
           "{} during retire -- to_disgard={}, fresh={}",
           FNAME, to_discard->get_laddr(), fresh_extent->get_laddr())
       );
-    }).si_then([this, c] {
-      boost::ignore_unused(c);  // avoid clang warning;
-      assert(!c.t.is_conflicted());
+    }).si_then([this] {
       return *mut;
     });
   }
@@ -569,11 +567,6 @@ class NodeExtentAccessorT {
     ).handle_error_interruptible(
       eagain_iertr::pass_further{},
       crimson::ct_error::assert_all("{} addr={}", FNAME, addr)
-#ifndef NDEBUG
-    ).si_then([c] {
-      assert(!c.t.is_conflicted());
-    }
-#endif
     );
   }
 

@@ -3,9 +3,13 @@
 
 #pragma once
 
+#include <optional>
+
 #include <boost/intrusive/set.hpp>
 #include <seastar/core/condition-variable.hh>
+#include <seastar/core/coroutine.hh>
 #include <seastar/core/metrics_types.hh>
+#include <seastar/core/semaphore.hh>
 
 #include "common/ceph_time.h"
 
@@ -296,6 +300,8 @@ public:
 
   virtual shard_stats_t& get_shard_stats() = 0;
 
+  virtual writer_gate_t& get_writer_gate() = 0;
+
   /// Creates empty transaction
   /// weak transaction should be type READ
   virtual TransactionRef create_transaction(
@@ -304,7 +310,8 @@ public:
     cache_hint_t cache_hint = CACHE_HINT_TOUCH,
     bool is_weak=false) = 0;
 
-  /// Creates empty transaction with interruptible context
+  /// Creates empty transaction with interruptible context.
+  /// A writing transaction holds the writer gate, see writer_gate_t.
   template <typename Func>
   auto with_transaction_intr(
       Transaction::src_t src,
@@ -452,17 +459,36 @@ private:
       const char* name,
       cache_hint_t cache_hint,
       Func &&f) {
-    return seastar::do_with(
-      create_transaction(src, name, cache_hint, IsWeak),
-      [f=std::forward<Func>(f)](auto &ref_t) mutable {
-        return with_trans_intr(
-          *ref_t,
-          [f=std::forward<Func>(f)](auto& t) mutable {
-            return f(t);
+    auto run = [this, src, name, cache_hint,
+                f=std::forward<Func>(f)]() mutable {
+      return seastar::do_with(
+        create_transaction(src, name, cache_hint, IsWeak),
+        [this, f=std::move(f)](auto &ref_t) mutable {
+          if (writer_gate_t::is_writer(ref_t->get_src(), IsWeak)) {
+            get_writer_gate().set_holder(*ref_t);
           }
-        );
-      }
-    );
+          return with_trans_intr(
+            *ref_t,
+            [f=std::move(f)](auto& t) mutable {
+              return f(t);
+            }
+          );
+        }
+      );
+    };
+    // The gate wait is wrapped in the errorator of the result, so the
+    // returned future type is unchanged.
+    using ret_t = decltype(run());
+    using ertr_t = typename seastar::futurize<ret_t>::errorator_type;
+    return ertr_t::make_errorator_future(
+      get_writer_gate().maybe_acquire(src, IsWeak)
+    ).safe_then([run=std::move(run)](auto units) mutable {
+      return seastar::do_with(
+        std::move(units),
+        [run=std::move(run)](auto &) mutable {
+          return run();
+        });
+    });
   }
 };
 
@@ -1299,13 +1325,6 @@ public:
   // be refused. Only RBMCleaner overrides this; SegmentCleaner returns false.
   virtual bool is_storage_full() const { return false; }
 
-  // Deferred-free backpressure (RBM only); no-ops for SegmentCleaner.
-  virtual void account_conflict_pending_free(std::size_t) {}
-  virtual void deaccount_conflict_pending_free(std::size_t) {}
-  virtual seastar::future<> wait_for_conflict_drain() {
-    return seastar::now();
-  }
-
   virtual bool should_block_io_on_clean() const = 0;
 
   virtual bool can_clean_space() const = 0;
@@ -1881,10 +1900,6 @@ public:
 
   void mark_space_free(paddr_t, extent_len_t) final;
 
-  void account_conflict_pending_free(std::size_t bytes) final;
-  void deaccount_conflict_pending_free(std::size_t bytes) final;
-  seastar::future<> wait_for_conflict_drain() final;
-
   void commit_space_used(paddr_t, extent_len_t) final;
 
   bool try_reserve_projected_usage(std::size_t) final;
@@ -2045,10 +2060,6 @@ private:
      */
     uint64_t projected_used_bytes = 0;
   } stats;
-
-  // Deferred frees of conflicted in-flight OOL writes; gates new OOL writes.
-  std::size_t conflict_pending_free_bytes = 0;
-  seastar::condition_variable conflict_drained;
 
   seastar::metrics::metric_group metrics;
   void register_metrics();
