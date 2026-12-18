@@ -27,6 +27,7 @@
 #include <sys/stat.h>
 #include <dirent.h>
 #include <sys/uio.h>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
@@ -1496,6 +1497,113 @@ TEST(FSCrypt, ConcurrentUnalignedNonblockingCloseWhileGateQueued)
   ASSERT_EQ(0, ceph_ll_close(cmount, fh));
   ASSERT_EQ(0, ceph_ll_unlink(cmount, root, "nb_close_queued", perms));
   ceph_shutdown(cmount);
+}
+
+TEST(FSCrypt, ConcurrentUnalignedLlWriteCapRevoke)
+{
+  // https://github.com/ceph/ceph/pull/73781#discussion_r4971563791
+  // Classic writers take Fr in WriteEncMgr::init(), wait on the FSCrypt
+  // write gate, then RMW via _read(read_for_write) -> get_caps(Fr). A second
+  // client's getattr (Fs) revokes Fr/Fw while writers are gated: get_caps
+  // waits for reissue while those same Fr/Fw refs block the revoke — hang.
+  // Two threads, 100-byte unaligned writes into one 4 KiB block + getattr
+  // loop; fail if write progress stalls for 12s.
+  struct ceph_mount_info* cmount_w = nullptr;
+  fscrypt_mount_no_oc(&cmount_w);
+  struct ceph_mount_info* cmount_g = nullptr;
+  fscrypt_mount_no_oc(&cmount_g);
+
+  UserPerm* perms_w = ceph_mount_perms(cmount_w);
+  UserPerm* perms_g = ceph_mount_perms(cmount_g);
+  Inode* root_w = nullptr;
+  Inode* root_g = nullptr;
+  ASSERT_EQ(0, ceph_ll_lookup_root(cmount_w, &root_w));
+  ASSERT_EQ(0, ceph_ll_lookup_root(cmount_g, &root_g));
+
+  const char* filename = "ll_unaligned_revoke";
+  Inode* file_w = nullptr;
+  Fh* fh_w = nullptr;
+  struct ceph_statx stx;
+  ASSERT_EQ(0, ceph_ll_create(cmount_w, root_w, filename, 0666,
+                              O_RDWR | O_CREAT | O_TRUNC, &file_w, &fh_w, &stx,
+                              0, 0, perms_w));
+
+  Inode* file_g = nullptr;
+  ASSERT_EQ(0, ceph_ll_lookup(cmount_g, root_g, filename, &file_g, &stx, 0, 0,
+                              perms_g));
+
+  constexpr size_t slice = 100;
+  constexpr size_t stride = 128;
+  constexpr size_t nslots = 32; // one FSCrypt block
+  std::atomic<bool> stop{false};
+  std::atomic<uint64_t> writes_done{0};
+
+  std::thread getattr_thr([&] {
+    while (!stop.load(std::memory_order_relaxed)) {
+      struct ceph_statx gstx;
+      (void)ceph_ll_getattr(cmount_g, file_g, &gstx, CEPH_STATX_SIZE, 0,
+                            perms_g);
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+  });
+
+  auto writer = [&] {
+    uint64_t i = 0;
+    while (!stop.load(std::memory_order_relaxed)) {
+      const size_t slot = i++ % nslots;
+      std::string buf(slice, static_cast<char>('A' + (slot % 26)));
+      const int r = ceph_ll_write(cmount_w, fh_w,
+                                  static_cast<int64_t>(slot * stride), slice,
+                                  buf.data());
+      if (r == static_cast<int>(slice)) {
+        writes_done.fetch_add(1, std::memory_order_relaxed);
+      }
+    }
+  };
+
+  std::thread w0(writer);
+  std::thread w1(writer);
+
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(30);
+  uint64_t last_total = 0;
+  auto last_progress = std::chrono::steady_clock::now();
+  bool hung = false;
+  while (std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::seconds(1));
+    const uint64_t total = writes_done.load(std::memory_order_relaxed);
+    if (total > last_total) {
+      last_total = total;
+      last_progress = std::chrono::steady_clock::now();
+    } else if (std::chrono::steady_clock::now() - last_progress >
+               std::chrono::seconds(12)) {
+      hung = true;
+      break;
+    }
+  }
+
+  stop.store(true, std::memory_order_relaxed);
+  if (hung) {
+    // Deadlocked writers sit in get_caps / acquire_fscrypt_write_gate.
+    w0.detach();
+    w1.detach();
+    getattr_thr.detach();
+    EXPECT_FALSE(hung) << "no write progress for 12s under getattr revoke "
+                          "(writes_done="
+                       << writes_done.load() << ")";
+    return;
+  }
+
+  w0.join();
+  w1.join();
+  getattr_thr.join();
+
+  EXPECT_GT(writes_done.load(), 0u);
+
+  ASSERT_EQ(0, ceph_ll_close(cmount_w, fh_w));
+  ASSERT_EQ(0, ceph_ll_unlink(cmount_w, root_w, filename, perms_w));
+  ceph_shutdown(cmount_w);
+  ceph_shutdown(cmount_g);
 }
 #endif
 
