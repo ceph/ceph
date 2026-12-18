@@ -22,8 +22,8 @@ int parse_schedule_name(const std::string &name, bool allow_images,
                         std::string *pool_name, std::string *namespace_name,
                         std::string *image_name) {
   // parse names like:
-  // '', 'rbd/', 'rbd/ns/', 'rbd/image', 'rbd/ns/image'
-  std::regex pattern("^(?:([^/]+)/(?:(?:([^/]+)/|)(?:([^/@]+))?)?)?$");
+  // '', 'rbd/', 'rbd//', 'rbd/ns/', 'rbd/image', 'rbd/ns/image'
+  std::regex pattern("^(?:([^/]+)/(?:(?:([^/]*)/|)(?:([^/@]+))?)?)?$");
   std::smatch match;
   if (!std::regex_match(name, match, pattern)) {
     return -EINVAL;

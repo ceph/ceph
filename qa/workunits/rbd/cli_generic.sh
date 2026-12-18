@@ -1237,6 +1237,10 @@ test_trash_purge_schedule() {
     rbd trash purge schedule add -p rbd2/ns1 2d
     test "$(rbd trash purge schedule ls -p rbd2 -R --format json)" != "[]"
     rbd trash purge schedule ls -p rbd2 -R | grep 'rbd2 *ns1 *every 2d'
+    rbd trash purge schedule add -p rbd2 --namespace "" 3d
+    rbd trash purge schedule ls -p rbd2 --namespace "" -R --format json |
+        jq -e 'map(.namespace) == [""] and .[0].items[0].interval == "3d"'
+    rbd trash purge schedule rm -p rbd2 --namespace ""
     rbd trash purge schedule rm -p rbd2/ns1
     test "$(rbd trash purge schedule ls -p rbd2 -R --format json)" = "[]"
 
@@ -1278,6 +1282,8 @@ test_trash_purge_schedule() {
         xmlstarlet sel -t -v '//scheduled/item/pool')" = 'rbd'
     test "$(echo $(rbd trash purge schedule status -p rbd2 --format xml |
         xmlstarlet sel -t -v '//scheduled/item/pool'))" = 'rbd2 rbd2'
+    rbd trash purge schedule status -p rbd2 --namespace "" --format json |
+        jq -e 'map(.namespace) == [""]'
 
     test "$(echo $(rbd trash purge schedule ls -R --format xml |
         xmlstarlet sel -t -v '//schedules/schedule/items/item'))" = "2d2020-01-14 00:17:00 1d2020-01-14 01:30:00"
@@ -1604,6 +1610,13 @@ test_mirror_snapshot_schedule() {
         xmlstarlet sel -t -v '//scheduled_images/image/image')" = 'rbd2/ns1/test1'
     test "$(rbd mirror snapshot schedule status -p rbd2/ns1 --image test1 --format xml |
         xmlstarlet sel -t -v '//scheduled_images/image/image')" = 'rbd2/ns1/test1'
+
+    # The only mirrored image is in ns1, outside the default namespace.
+    rbd mirror snapshot schedule add -p rbd2 --namespace "" 2h
+    rbd mirror snapshot schedule ls -p rbd2 --namespace "" -R --format json |
+        jq -e 'map(.namespace) == [""] and .[0].items[0].interval == "2h"'
+    test "$(rbd mirror snapshot schedule status -p rbd2 --namespace "" --format json)" = "[]"
+    rbd mirror snapshot schedule rm -p rbd2 --namespace ""
 
     rbd mirror image demote rbd2/ns1/test1
     for i in `seq 12`; do
