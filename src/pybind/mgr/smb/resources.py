@@ -532,7 +532,9 @@ class Share(_RBase):
     intent: Intent = Intent.PRESENT
 
     name: str = ''
-    readonly: bool = False
+    # If unset, RGW backed shares default to read-only and CephFS backed
+    # shares default to read-write. Resolved in __post_init__.
+    readonly: Optional[bool] = None
     browseable: bool = True
     comment: Optional[str] = None
     max_connections: Optional[int] = None
@@ -550,6 +552,9 @@ class Share(_RBase):
         # if name is not given explicitly, take it from the share_id
         if not self.name:
             self.name = self.share_id
+        # if readonly is not given explicitly, RGW shares are read-only
+        if self.readonly is None:
+            self.readonly = self.rgw is not None
 
     def validate(self) -> None:
         if not self.cluster_id:

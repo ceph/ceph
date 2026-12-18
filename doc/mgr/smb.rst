@@ -422,7 +422,8 @@ user_id
     attempt to determine the bucket owner automatically. This is not possible
     for buckets owned by an RGW account; ``user_id`` must be given for those.
 readonly
-    Creates a read-only share
+    Optional boolean. RGW shares are read-only by default. To create a
+    writable share, pass ``--readonly=false``
 acl_support
     Optional. Configures NTFS-style ACL behavior. The value may be one of
     ``default`` or ``disabled``. If not given the cluster's default is used.
@@ -1334,8 +1335,10 @@ name
     Optional string. A longer name capable of supporting spaces and other
     characters that will be presented to SMB clients
 readonly
-    Optional boolean, defaulting to false. If true, no clients are permitted to
-    write to the share
+    Optional boolean. If true, no clients are permitted to write to the share.
+    If not provided, the default is false for CephFS shares and true for RGW
+    shares. An RGW share can be made writable by explicitly setting this to
+    false
 browseable
     Optional boolean, defaulting to true. If true, the share will be included in
     share listings visible to clients

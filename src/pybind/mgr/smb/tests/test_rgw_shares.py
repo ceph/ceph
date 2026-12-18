@@ -442,6 +442,47 @@ def test_rgw_share_write_limitation_warning(thandler, readonly):
         assert 'Consider using read-only shares' in warnings[0]
 
 
+def test_rgw_share_readonly_default_and_override():
+    """RGW shares are read-only unless explicitly set otherwise."""
+    rgw = smb.resources.RGWStorage(bucket='my-bucket')
+    cephfs = smb.resources.CephFSStorage(volume='cephfs', path='/')
+
+    share = smb.resources.Share(cluster_id='c', share_id='s', rgw=rgw)
+    assert share.readonly is True
+
+    share = smb.resources.Share(
+        cluster_id='c', share_id='s', rgw=rgw, readonly=False
+    )
+    assert share.readonly is False
+
+    share = smb.resources.Share(
+        cluster_id='c', share_id='s', rgw=rgw, readonly=True
+    )
+    assert share.readonly is True
+
+    # CephFS shares remain writable by default
+    share = smb.resources.Share(cluster_id='c', share_id='s', cephfs=cephfs)
+    assert share.readonly is False
+
+
+def test_rgw_share_readonly_declarative():
+    """Declarative (resource spec) RGW shares default to read-only."""
+    base = {
+        'resource_type': 'ceph.smb.share',
+        'cluster_id': 'c',
+        'share_id': 's',
+        'rgw': {'bucket': 'my-bucket'},
+    }
+    (share,) = smb.resources.load([dict(base)])
+    assert share.readonly is True
+
+    (share,) = smb.resources.load([dict(base, readonly=False)])
+    assert share.readonly is False
+
+    (share,) = smb.resources.load([dict(base, readonly=True)])
+    assert share.readonly is True
+
+
 def test_multiple_rgw_shares_same_cluster(thandler):
     """Test creating multiple RGW shares in the same cluster."""
     cluster = _cluster(
