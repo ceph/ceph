@@ -586,3 +586,16 @@ class OsdFlagsTest(ControllerTestCase):
             self.assertJsonBody(sorted(self.FLAGS + ['noout']))
         ceph_service.send_command.assert_called_once_with(
             'mon', 'osd set', '', key='noout')
+
+    @mock.patch('dashboard.controllers.osd.CephService')
+    def test_sparse_reads_is_not_a_flag(self, ceph_service):
+        osd_map = {'flags_set': self.FLAGS + ['sparse_reads']}
+        with mock.patch.object(mgr, 'get', return_value=osd_map):
+            self._get('/api/osd/flags')
+            self.assertStatus(200)
+            self.assertJsonBody(self.FLAGS)
+            self._put('/api/osd/flags', {'flags': self.FLAGS + ['noout']})
+            self.assertStatus(200)
+            self.assertJsonBody(sorted(self.FLAGS + ['noout']))
+        ceph_service.send_command.assert_called_once_with(
+            'mon', 'osd set', '', key='noout')

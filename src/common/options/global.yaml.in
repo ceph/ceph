@@ -2241,6 +2241,16 @@ options:
   - mon
   flags:
   - cluster_create
+- name: mon_debug_no_sparse_reads
+  type: bool
+  level: dev
+  desc: Do not enable sparse reads on new Monitor clusters (leave the cluster in
+    the state before 'ceph osd require-osd-release' enables them, for tests)
+  default: false
+  services:
+  - mon
+  flags:
+  - cluster_create
 - name: mon_debug_no_require_bluestore_for_ec_overwrites
   type: bool
   level: dev
