@@ -122,8 +122,11 @@ spec:
 
         VERSION=$(cat dist/version)
         tar -xjf "dist/ceph-$VERSION.tar.bz2"
-        mv "dist/ceph-$VERSION.tar.bz2" "ceph-$VERSION/"
-        cd "ceph-$VERSION"
+        # A path without the version, as /ceph is in a build container: a
+        # compiler cache only hits when paths are the same in every build.
+        mv "ceph-$VERSION" ceph
+        mv "dist/ceph-$VERSION.tar.bz2" ceph/
+        cd ceph
         SRC=$PWD
 
         ARGS="--no-container -d $PARAM_DISTRO --ceph-version $VERSION --env-file=$SRC/.env"
