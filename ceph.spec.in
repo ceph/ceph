@@ -159,9 +159,13 @@
 %global _binary_payload w7T%{_smp_build_ncpus}.xzdio
 %endif
 
+# jobs that fit in the memory free on the host now, or in the container's
+# limit when that is less
 %define smp_limit_mem_per_job() %( \
   kb_per_job=%1 \
   kb_total=$(head -3 /proc/meminfo | sed -n 's/MemAvailable:\\s*\\(.*\\) kB.*/\\1/p') \
+  limit=$(cat /sys/fs/cgroup/memory.max 2>/dev/null) \
+  [ "${limit:-max}" != max ] && [ $(( $limit / 1024 )) -lt $kb_total ] && kb_total=$(( $limit / 1024 )) \
   jobs=$(( $kb_total / $kb_per_job )) \
   [ $jobs -lt 1 ] && jobs=1 \
   echo $jobs )
