@@ -3,7 +3,7 @@ MDS States
 ==========
 
 .. meta::
-   :description: The CephFS MDS states, such as up:active, up:standby_replay, up:replay, up:rejoin and down:damaged, what a Metadata Server or rank is doing in each, and a diagram of the transitions.
+   :description: The CephFS MDS states, including up:active, up:standby_replay, up:replay, up:rejoin and down:damaged, what a Metadata Server or rank is doing in each, and a diagram of the transitions.
    :ceph-page-type: reference
 
 
