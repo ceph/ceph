@@ -21,6 +21,15 @@ uint64_t compute_remote_snap_id(
     const std::map<librados::snap_t, librbd::SnapInfo>& local_snap_infos,
     uint64_t local_snap_id, const std::string& remote_mirror_uuid);
 
+int check_local_detach_checkpoint(
+    librados::IoCtx& local_io_ctx, const std::string& local_image_id,
+    const std::string& local_group_id, const std::string& remote_mirror_uuid,
+    bool* complete, uint64_t* last_group_snap_id);
+
+int find_remote_detach_checkpoint(
+    librados::IoCtx& remote_io_ctx, const std::string& remote_image_id,
+    uint64_t last_group_snap_id, uint64_t* standalone_snap_id);
+
 } // namespace util
 } // namespace snapshot
 } // namespace image_replayer

@@ -183,19 +183,14 @@ bool Policy::modify_entity(const GlobalId& global_id, uint64_t weight,
     }
   }
 
-  if (restart || weight > old_weight) {
+  if (restart) {
     // Removing the local group also needs a restart when its peer is smaller.
-    // An attached image stops being a standalone entity at the same time as
-    // the group weight increases. Restart the group so it claims the image
-    // before a subsequent detach can hand it back to a standalone replayer.
     return set_state(&image_state, StateTransition::STATE_SHUFFLING, true);
   }
 
-  // Retain the group's image replayers while its weight decreases. The
-  // GroupReplayer releases a detached image after it processes the last group
-  // snapshot that contains the image.
-  // Restarting here can race with the newly acquired standalone replayer and
-  // create two ImageReplayers competing for the same image lock.
+  // Group replay restarts when the next snapshot changes its membership.
+  // Persist the new weight without triggering another restart when bootstrap
+  // attaches an image or replay finishes detaching one.
   return set_state(&image_state, StateTransition::STATE_UPDATING, true);
 }
 

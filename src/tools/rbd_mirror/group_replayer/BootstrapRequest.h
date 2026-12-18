@@ -46,6 +46,7 @@ public:
       librados::IoCtx &remote_io_ctx,
       const std::string &global_group_id,
       const std::string &local_mirror_uuid,
+      const std::string &local_mirror_peer_uuid,
       const std::string &remote_mirror_peer_uuid,
       InstanceWatcher<ImageCtxT> *instance_watcher,
       MirrorStatusUpdater<ImageCtxT> *local_status_updater,
@@ -59,7 +60,8 @@ public:
       Context *on_finish) {
     return new BootstrapRequest(
       threads, local_io_ctx, remote_io_ctx, global_group_id, local_mirror_uuid,
-      remote_mirror_peer_uuid, instance_watcher, local_status_updater,
+      local_mirror_peer_uuid, remote_mirror_peer_uuid, instance_watcher,
+      local_status_updater,
       remote_status_updater, cache_manager_handler, pool_meta_cache,
       resync_requested, local_group_ctx, image_replayers, state_builder,
       on_finish);
@@ -71,6 +73,7 @@ public:
       librados::IoCtx &remote_io_ctx,
       const std::string &global_group_id,
       const std::string &local_mirror_uuid,
+      const std::string &local_mirror_peer_uuid,
       const std::string &remote_mirror_peer_uuid,
       InstanceWatcher<ImageCtxT> *instance_watcher,
       MirrorStatusUpdater<ImageCtxT> *local_status_updater,
@@ -211,6 +214,7 @@ private:
   librados::IoCtx &m_remote_io_ctx;
   std::string m_global_group_id;
   std::string m_local_mirror_uuid;
+  std::string m_local_mirror_peer_uuid;
   std::string m_remote_mirror_peer_uuid;
   InstanceWatcher<ImageCtxT> *m_instance_watcher;
   MirrorStatusUpdater<ImageCtxT> *m_local_status_updater;
@@ -225,6 +229,7 @@ private:
   std::vector<cls::rbd::GroupSnapshot> m_local_group_snaps;
   std::vector<cls::rbd::GroupSnapshot> m_remote_group_snaps;
   std::map<std::string, std::pair<int64_t, std::string>> m_target_remote_images;
+  std::map<std::string, std::pair<int64_t, std::string>> m_owned_remote_images;
   const cls::rbd::GroupSnapshot *m_target_remote_snap = nullptr;
   const cls::rbd::GroupSnapshot *m_last_complete_local_snap = nullptr;
   GroupStateBuilder<ImageCtxT> **m_state_builder = nullptr;
@@ -262,6 +267,7 @@ private:
   void handle_load_remote_group_snapshots(int r, bool validate_for_resync);
   int validate_user_snapshot_dependencies();
   int select_target_group_membership();
+  int retain_pending_detaches();
 
   void reconcile_local_group_members();
   void remove_next_group_member();
