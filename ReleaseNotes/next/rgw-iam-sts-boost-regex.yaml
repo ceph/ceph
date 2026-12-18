@@ -1,0 +1,10 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          RGW now uses the Boost regular expression library to parse ARNs, policy
+          principals and role tag parameters, and to check `RoleSessionName`,
+          `ExternalId` and `SerialNumber` in STS `AssumeRole` requests. The accepted
+          formats are unchanged. See
+          [issue 84810](https://tracker.ceph.com/issues/84810).
