@@ -4078,7 +4078,10 @@ bool Migrator::import_needs_journal(CDentry *dn, mds_rank_t oldauth)
   if (!dnl->is_primary())
     return false;
   CInode *in = dnl->get_inode();
+  // a client range must be in the journal or in a committed open file
+  // table, which this rank's is not yet
   return in->is_dir() || in->is_dirty() || in->is_dirty_parent() ||
+         in->is_clientwriteable() ||
          in->is_dirty_pool() || in->is_dirty_rstat() ||
          in->filelock.is_dirty() || in->nestlock.is_dirty() ||
          in->dirfragtreelock.is_dirty() || in->is_projected() ||
