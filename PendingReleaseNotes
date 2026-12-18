@@ -133,6 +133,11 @@
   FIFO-backed bilogs can only be trimmed from the front.
 * RGW: S3 Select is deprecated. The default value of ``rgw_disable_s3select``
   changed from ``false`` to ``true``.
+* RGW: CopyObject and Swift copies check the source object's ACL, as a GET of
+  the source does. Since Squid, READ on the source bucket was enough, so a
+  private object in a readable bucket could be copied, and a readable object
+  in a private bucket could not. Copies that relied on bucket READ alone are
+  now refused.
 * RGW: CopyObject now applies the destination bucket's default encryption
   when the request carries no encryption headers. Like PutObject, it also
   rejects SSE-C combined with SSE-KMS or SSE-S3 headers, and SSE-KMS
