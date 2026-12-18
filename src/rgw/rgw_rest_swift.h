@@ -4,6 +4,7 @@
 #pragma once
 #define TIME_BUF_SIZE 128
 
+#include <vector>
 #include <string_view>
 
 #include <boost/optional.hpp>
@@ -39,7 +40,7 @@ class RGWListBuckets_ObjStore_SWIFT : public RGWListBuckets_ObjStore {
   bool need_stats{true};
   bool wants_reversed{false};
   std::string prefix;
-  std::deque<RGWBucketEnt> reverse_buffer;
+  std::vector<RGWBucketEnt> reverse_buffer;
 
   uint64_t get_default_max() const override {
     return 0;
@@ -204,8 +205,7 @@ public:
   RGWBulkDelete_ObjStore_SWIFT() {}
   ~RGWBulkDelete_ObjStore_SWIFT() override {}
 
-  int get_data(std::list<RGWBulkDelete::acct_path_t>& items,
-               bool * is_truncated) override;
+  int get_data(std::vector<RGWBulkDelete::acct_path_t>& items, bool& is_truncated) override;
   void send_response() override;
 };
 

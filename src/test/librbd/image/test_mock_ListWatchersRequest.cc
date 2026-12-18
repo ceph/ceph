@@ -10,6 +10,7 @@
 #include "test/librbd/test_support.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include <vector>
 
 namespace librbd {
 
@@ -55,7 +56,7 @@ public:
 
   void expect_list_watchers(MockTestImageCtx &mock_image_ctx,
                             const std::string oid,
-                            const std::list<obj_watch_t> &watchers, int r) {
+                            const std::vector<obj_watch_t> &watchers, int r) {
     auto &expect = EXPECT_CALL(get_mock_io_ctx(mock_image_ctx.md_ctx),
                                list_watchers(oid, _));
     if (r < 0) {
@@ -66,14 +67,14 @@ public:
   }
 
   void expect_list_image_watchers(MockTestImageCtx &mock_image_ctx,
-                                  const std::list<obj_watch_t> &watchers,
+                                  const std::vector<obj_watch_t> &watchers,
                                   int r) {
     expect_list_watchers(mock_image_ctx, mock_image_ctx.header_oid,
                          watchers, r);
   }
 
   void expect_list_mirror_watchers(MockTestImageCtx &mock_image_ctx,
-                                   const std::list<obj_watch_t> &watchers,
+                                   const std::vector<obj_watch_t> &watchers,
                                    int r) {
     expect_list_watchers(mock_image_ctx, RBD_MIRRORING, watchers, r);
   }

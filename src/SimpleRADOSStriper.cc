@@ -25,6 +25,7 @@
 #include <regex>
 #include <sstream>
 #include <string_view>
+#include <vector>
 
 #include <limits.h>
 #include <string.h>
@@ -713,10 +714,12 @@ ssize_t SimpleRADOSStriper::read(void* data, size_t len, uint64_t off)
   }
 
   size_t r = 0;
-  // Don't use std::vector to store bufferlists (e.g for parallelizing aio_reads),
-  // as they are being moved whenever the vector resizes
-  // and will cause invalidated references.
-  std::deque<std::pair<bufferlist, aiocompletionptr>> reads;
+  const size_t object_bytes = size_t{1} << object_size;
+  const size_t first_length = std::min<size_t>(len, object_bytes - (off & (object_bytes - 1)));
+  const size_t remaining = len - first_length;
+  const size_t read_count = (len != 0) + remaining / object_bytes + (remaining % object_bytes != 0);
+  std::vector<std::pair<bufferlist, aiocompletionptr>> reads;
+  reads.reserve(read_count);
   while ((len-r) > 0) {
     auto ext = get_next_extent(off+r, len-r);
     auto& [bl, aiocp] = reads.emplace_back();
@@ -747,9 +750,9 @@ int SimpleRADOSStriper::print_lockers(std::ostream& out)
 {
   int exclusive;
   std::string tag;
-  std::list<librados::locker_t> lockers;
+  std::vector<librados::locker_t> lockers;
   auto ext = get_first_extent();
-  if (int rc = ioctx.list_lockers(ext.soid, primary, &exclusive, &tag, &lockers); rc < 0) {
+  if (int rc = ioctx.list_lockers(ext.soid, primary, exclusive, tag, lockers); rc < 0) {
     d(1) << " list_lockers failure: " << cpp_strerror(rc) << dendl;
     return rc;
   }

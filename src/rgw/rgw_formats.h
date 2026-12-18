@@ -3,12 +3,13 @@
 
 #pragma once
 
+#include <vector>
 #include "common/Formatter.h"
 
-#include <list>
-#include <stdint.h>
 #include <string>
 #include <ostream>
+#include <stdint.h>
+
 
 struct plain_stack_entry {
   int size;
@@ -55,7 +56,7 @@ private:
   int len = 0;
   int max_len = 0;
 
-  std::list<struct plain_stack_entry> stack;
+  std::vector<plain_stack_entry> stack;
   size_t min_stack_level = 0;
   bool use_kv;
   bool wrote_something = 0;
