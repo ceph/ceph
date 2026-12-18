@@ -3615,7 +3615,8 @@ void Locker::handle_client_caps(const cref_t<MClientCaps> &m)
      *   - mds trim its cache
      *   - mds receives cap messages from client
      */
-    if (mdcache->migrator->route_lazy_cap(m->get_ino(), client)) {
+    if (mdcache->migrator->route_lazy_cap(m->get_ino(), client,
+                                          m->get_dirty() && (m->flags & MClientCaps::FLAG_SYNC))) {
       dout(7) << "handle_client_caps on ino " << m->get_ino()
 	      << " moved to a rank in this process, dropping" << dendl;
       return;
@@ -3641,7 +3642,8 @@ void Locker::handle_client_caps(const cref_t<MClientCaps> &m)
   if (!cap) {
     dout(7) << "handle_client_caps no cap for client." << client << " on " << *head_in << dendl;
     if (!head_in->is_auth())
-      mdcache->migrator->route_lazy_cap(m->get_ino(), client);
+      mdcache->migrator->route_lazy_cap(m->get_ino(), client,
+                                        m->get_dirty() && (m->flags & MClientCaps::FLAG_SYNC));
     return;
   }  
   ceph_assert(cap);
@@ -3787,7 +3789,8 @@ void Locker::handle_client_caps(const cref_t<MClientCaps> &m)
     }
 
     // filter wanted based on what we could ever give out (given auth/replica status)
-    bool need_flush = m->flags & MClientCaps::FLAG_SYNC;
+    bool need_flush = (m->flags & MClientCaps::FLAG_SYNC) ||
+      (dirty && mdcache->migrator->take_lazy_cap_sync(in->ino(), client));
     int new_wanted = m->get_wanted();
     if (new_wanted != cap->wanted()) {
       if (!need_flush && in->is_auth() && (new_wanted & ~cap->pending())) {

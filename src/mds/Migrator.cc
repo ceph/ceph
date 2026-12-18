@@ -3865,7 +3865,7 @@ void Migrator::expire_lazy_cap_routes(ceph::coarse_mono_time now)
   }
 }
 
-bool Migrator::route_lazy_cap(inodeno_t ino, client_t client)
+bool Migrator::route_lazy_cap(inodeno_t ino, client_t client, bool sync)
 {
   if (lazy_cap_routes.empty())
     return false;
@@ -3875,13 +3875,33 @@ bool Migrator::route_lazy_cap(inodeno_t ino, client_t client)
     return false;
   dout(10) << "client." << client << " ino " << ino << " moved to mds."
            << p->second.rank << dendl;
-  return mds->call_colocated(p->second.rank, [ino, client](MDSRank *peer) {
-    peer->mdcache->migrator->kick_lazy_cap(ino, client);
+  return mds->call_colocated(p->second.rank, [ino, client, sync](MDSRank *peer) {
+    peer->mdcache->migrator->kick_lazy_cap(ino, client, sync);
   });
 }
 
-void Migrator::kick_lazy_cap(inodeno_t ino, client_t client)
+bool Migrator::take_lazy_cap_sync(inodeno_t ino, client_t client)
 {
+  if (lazy_cap_sync.empty())
+    return false;
+  auto p = lazy_cap_sync.find({ino, client});
+  if (p == lazy_cap_sync.end())
+    return false;
+  bool fresh = p->second > ceph::coarse_mono_clock::now();
+  lazy_cap_sync.erase(p);
+  return fresh;
+}
+
+void Migrator::kick_lazy_cap(inodeno_t ino, client_t client, bool sync)
+{
+  if (sync) {
+    auto now = ceph::coarse_mono_clock::now();
+    if (lazy_cap_sync.size() > 4096)
+      std::erase_if(lazy_cap_sync, [now](auto& e) { return e.second <= now; });
+    double ttl = g_conf().get_val<double>("mds_export_colocated_lazy_caps_route_ttl");
+    lazy_cap_sync[{ino, client}] =
+      now + ceph::make_timespan(ttl);
+  }
   CInode *in = mdcache->get_inode(ino);
   if (!in)
     return;

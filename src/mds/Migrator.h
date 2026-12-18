@@ -203,7 +203,8 @@ public:
   void drain_lazy_cap_imports();
   // on the exporter: ask the rank an inode moved to, whose clients may not
   // know yet, to tell this client about its cap now
-  bool route_lazy_cap(inodeno_t ino, client_t client);
+  bool route_lazy_cap(inodeno_t ino, client_t client, bool sync=false);
+  bool take_lazy_cap_sync(inodeno_t ino, client_t client);
 
   void decode_import_inode(CDentry *dn, bufferlist::const_iterator& blp,
 			   mds_rank_t oldauth, LogSegmentRef const& ls,
@@ -298,7 +299,10 @@ protected:
   std::unordered_map<inodeno_t, lazy_cap_route_t> lazy_cap_routes;
   std::deque<std::pair<ceph::coarse_mono_time, inodeno_t>> lazy_cap_route_expiry;
   void expire_lazy_cap_routes(ceph::coarse_mono_time now);
-  void kick_lazy_cap(inodeno_t ino, client_t client);
+  void kick_lazy_cap(inodeno_t ino, client_t client, bool sync);
+  // a client's cap flush with FLAG_SYNC that the exporter dropped: the
+  // client sends it again after the import, without the flag
+  std::map<std::pair<inodeno_t, client_t>, ceph::coarse_mono_time> lazy_cap_sync;
   void queue_lazy_cap_drain();
   void send_lazy_cap_import(CInode *in, Capability *cap,
                             const lazy_cap_peer_t& p);
