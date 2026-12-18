@@ -102,7 +102,7 @@ public:
 };
 
 TEST_F(TestMockImageSyncSyncPointPruneRequest, SyncInProgressSuccess) {
-  m_sync_points.emplace_front(cls::rbd::UserSnapshotNamespace(), "snap1",
+  m_sync_points.emplace(m_sync_points.begin(), cls::rbd::UserSnapshotNamespace(), "snap1",
 			      "", boost::none);
   auto sync_points = m_sync_points;
 
@@ -127,9 +127,9 @@ TEST_F(TestMockImageSyncSyncPointPruneRequest, SyncInProgressSuccess) {
 }
 
 TEST_F(TestMockImageSyncSyncPointPruneRequest, RestartedSyncInProgressSuccess) {
-  m_sync_points.emplace_front(cls::rbd::UserSnapshotNamespace(), "snap2",
+  m_sync_points.emplace(m_sync_points.begin(), cls::rbd::UserSnapshotNamespace(), "snap2",
                               "snap1", boost::none);
-  m_sync_points.emplace_front(cls::rbd::UserSnapshotNamespace(), "snap1", "",
+  m_sync_points.emplace(m_sync_points.begin(), cls::rbd::UserSnapshotNamespace(), "snap1", "",
                               boost::none);
   auto sync_points = m_sync_points;
 
@@ -157,9 +157,9 @@ TEST_F(TestMockImageSyncSyncPointPruneRequest, RestartedSyncInProgressSuccess) {
 }
 
 TEST_F(TestMockImageSyncSyncPointPruneRequest, SyncInProgressMissingSnapSuccess) {
-  m_sync_points.emplace_front(cls::rbd::UserSnapshotNamespace(), "snap2",
+  m_sync_points.emplace(m_sync_points.begin(), cls::rbd::UserSnapshotNamespace(), "snap2",
                               "snap1", boost::none);
-  m_sync_points.emplace_front(cls::rbd::UserSnapshotNamespace(), "snap1", "",
+  m_sync_points.emplace(m_sync_points.begin(), cls::rbd::UserSnapshotNamespace(), "snap1", "",
                               boost::none);
 
   librbd::MockTestImageCtx mock_remote_image_ctx(*m_remote_image_ctx);
@@ -186,7 +186,7 @@ TEST_F(TestMockImageSyncSyncPointPruneRequest, SyncInProgressMissingSnapSuccess)
 }
 
 TEST_F(TestMockImageSyncSyncPointPruneRequest, SyncInProgressUnexpectedFromSnapSuccess) {
-  m_sync_points.emplace_front(cls::rbd::UserSnapshotNamespace(), "snap2",
+  m_sync_points.emplace(m_sync_points.begin(), cls::rbd::UserSnapshotNamespace(), "snap2",
                               "snap1", boost::none);
 
   librbd::MockTestImageCtx mock_remote_image_ctx(*m_remote_image_ctx);
@@ -213,7 +213,7 @@ TEST_F(TestMockImageSyncSyncPointPruneRequest, SyncInProgressUnexpectedFromSnapS
 }
 
 TEST_F(TestMockImageSyncSyncPointPruneRequest, SyncCompleteSuccess) {
-  m_sync_points.emplace_front(cls::rbd::UserSnapshotNamespace(), "snap1",
+  m_sync_points.emplace(m_sync_points.begin(), cls::rbd::UserSnapshotNamespace(), "snap1",
                               "", boost::none);
 
   librbd::MockTestImageCtx mock_remote_image_ctx(*m_remote_image_ctx);
@@ -237,9 +237,9 @@ TEST_F(TestMockImageSyncSyncPointPruneRequest, SyncCompleteSuccess) {
 }
 
 TEST_F(TestMockImageSyncSyncPointPruneRequest, RestartedSyncCompleteSuccess) {
-  m_sync_points.emplace_front(cls::rbd::UserSnapshotNamespace(), "snap2",
+  m_sync_points.emplace(m_sync_points.begin(), cls::rbd::UserSnapshotNamespace(), "snap2",
                               "snap1", boost::none);
-  m_sync_points.emplace_front(cls::rbd::UserSnapshotNamespace(), "snap1",
+  m_sync_points.emplace(m_sync_points.begin(), cls::rbd::UserSnapshotNamespace(), "snap1",
                               "", boost::none);
   auto sync_points = m_sync_points;
 
@@ -259,14 +259,14 @@ TEST_F(TestMockImageSyncSyncPointPruneRequest, RestartedSyncCompleteSuccess) {
                                                   true, &ctx);
   req->send();
   ASSERT_EQ(0, ctx.wait());
-  sync_points.pop_front();
+  sync_points.erase(sync_points.begin());
   ASSERT_EQ(sync_points, m_sync_points);
 }
 
 TEST_F(TestMockImageSyncSyncPointPruneRequest, RestartedCatchUpSyncCompleteSuccess) {
-  m_sync_points.emplace_front(cls::rbd::UserSnapshotNamespace(), "snap3",
+  m_sync_points.emplace(m_sync_points.begin(), cls::rbd::UserSnapshotNamespace(), "snap3",
                               "snap2", boost::none);
-  m_sync_points.emplace_front(cls::rbd::UserSnapshotNamespace(), "snap2",
+  m_sync_points.emplace(m_sync_points.begin(), cls::rbd::UserSnapshotNamespace(), "snap2",
                               "snap1", boost::none);
   auto sync_points = m_sync_points;
 
@@ -287,12 +287,12 @@ TEST_F(TestMockImageSyncSyncPointPruneRequest, RestartedCatchUpSyncCompleteSucce
                                                   true, &ctx);
   req->send();
   ASSERT_EQ(0, ctx.wait());
-  sync_points.pop_front();
+  sync_points.erase(sync_points.begin());
   ASSERT_EQ(sync_points, m_sync_points);
 }
 
 TEST_F(TestMockImageSyncSyncPointPruneRequest, SnapshotDNE) {
-  m_sync_points.emplace_front(cls::rbd::UserSnapshotNamespace(), "snap1",
+  m_sync_points.emplace(m_sync_points.begin(), cls::rbd::UserSnapshotNamespace(), "snap1",
                               "", boost::none);
 
   librbd::MockTestImageCtx mock_remote_image_ctx(*m_remote_image_ctx);
@@ -316,9 +316,9 @@ TEST_F(TestMockImageSyncSyncPointPruneRequest, SnapshotDNE) {
 }
 
 TEST_F(TestMockImageSyncSyncPointPruneRequest, ClientUpdateError) {
-  m_sync_points.emplace_front(cls::rbd::UserSnapshotNamespace(), "snap2",
+  m_sync_points.emplace(m_sync_points.begin(), cls::rbd::UserSnapshotNamespace(), "snap2",
                               "snap1", boost::none);
-  m_sync_points.emplace_front(cls::rbd::UserSnapshotNamespace(), "snap1",
+  m_sync_points.emplace(m_sync_points.begin(), cls::rbd::UserSnapshotNamespace(), "snap1",
                               "", boost::none);
   auto sync_points = m_sync_points;
 

@@ -1,6 +1,7 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
 // vim: ts=8 sw=2 sts=2 expandtab
 
+#include "common/container_concepts.h"
 #include "test/librbd/test_mock_fixture.h"
 #include "test/librbd/test_support.h"
 #include "test/librbd/mock/MockImageCtx.h"
@@ -14,7 +15,7 @@
 #include "librbd/exclusive_lock/PreReleaseRequest.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
-#include <list>
+#include <vector>
 #include <shared_mutex> // for std::shared_lock
 #include <boost/scope_exit.hpp>
 
@@ -90,7 +91,7 @@ using librbd::ImageWatcher;
 
 template<typename T>
 struct BaseRequest {
-  static std::list<T *> s_requests;
+  static std::vector<T *> s_requests;
   Context *on_lock_unlock = nullptr;
   Context *on_finish = nullptr;
 
@@ -100,7 +101,7 @@ struct BaseRequest {
     T* req = s_requests.front();
     req->on_lock_unlock = on_lock_unlock;
     req->on_finish = on_finish;
-    s_requests.pop_front();
+    ceph::util::pop_front(s_requests);
     return req;
   }
 
@@ -110,7 +111,7 @@ struct BaseRequest {
 };
 
 template<typename T>
-std::list<T *> BaseRequest<T>::s_requests;
+std::vector<T *> BaseRequest<T>::s_requests;
 
 template<>
 struct ImageDispatch<MockExclusiveLockImageCtx>
@@ -167,6 +168,7 @@ struct PreReleaseRequest<MockExclusiveLockImageCtx> : public BaseRequest<PreRele
 
 } // namespace exclusive_lock
 } // namespace librbd
+
 
 // template definitions
 #include "librbd/ExclusiveLock.cc"
@@ -841,4 +843,3 @@ TEST_F(TestMockExclusiveLock, BlockRequests) {
 }
 
 } // namespace librbd
-

@@ -300,7 +300,7 @@ void ImageDispatch<I>::handle_acquire_lock(int r) {
     lderr(cct) << "failed to acquire exclusive lock: " << cpp_strerror(r)
                << dendl;
     failed_dispatch = m_on_dispatches.front();
-    m_on_dispatches.pop_front();
+    m_on_dispatches.erase(m_on_dispatches.begin());
   }
 
   // re-test if lock is still required (i.e. it wasn't acquired/lost) via a

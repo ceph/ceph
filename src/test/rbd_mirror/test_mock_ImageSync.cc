@@ -226,7 +226,7 @@ public:
           ASSERT_EQ(sync_complete, mock_sync_point_prune_request.sync_complete);
           if (r == 0 && !m_sync_points.empty()) {
             if (sync_complete) {
-              m_sync_points.pop_front();
+              m_sync_points.erase(m_sync_points.begin());
             } else {
               while (m_sync_points.size() > 1) {
                 m_sync_points.pop_back();

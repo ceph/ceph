@@ -134,7 +134,7 @@ void ObjectCopyRequest<I>::handle_list_snaps(int r) {
 
 template <typename I>
 void ObjectCopyRequest<I>::send_read() {
-  if (m_read_snaps.empty()) {
+  if (m_next_read_snap == m_read_snaps.size()) {
     // all snapshots have been read
     merge_write_ops();
     compute_zero_ops();
@@ -143,7 +143,7 @@ void ObjectCopyRequest<I>::send_read() {
     return;
   }
 
-  auto index = *m_read_snaps.begin();
+  auto index = m_read_snaps[m_next_read_snap];
   auto& read_op = m_read_ops[index];
   if (read_op.image_interval.empty()) {
     // nothing written to this object for this snapshot (must be trunc/remove)
@@ -194,13 +194,13 @@ void ObjectCopyRequest<I>::handle_read(int r) {
   }
 
   if (m_handler != nullptr) {
-    auto index = *m_read_snaps.begin();
+    auto index = m_read_snaps[m_next_read_snap];
     auto& read_op = m_read_ops[index];
     m_handler->handle_read(read_op.out_bl.length());
   }
 
-  ceph_assert(!m_read_snaps.empty());
-  m_read_snaps.erase(m_read_snaps.begin());
+  ceph_assert(m_next_read_snap < m_read_snaps.size());
+  ++m_next_read_snap;
 
   send_read();
 }
@@ -566,6 +566,7 @@ void ObjectCopyRequest<I>::compute_read_ops() {
     }
   }
 
+  m_read_snaps.reserve(m_read_ops.size());
   for (auto& [write_read_snap_ids, _] : m_read_ops) {
     m_read_snaps.push_back(write_read_snap_ids);
   }

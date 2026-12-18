@@ -15,6 +15,7 @@
 
 #include <iomanip>
 #include <string>
+#include <vector>
 
 #include "common/ceph_argparse.h"
 #include "global/global_init.h"
@@ -22,7 +23,6 @@
 #include "mon/AuthMonitor.h"
 #include "common/Formatter.h"
 
-using std::deque;
 using std::string;
 using std::unique_ptr;
 using std::cerr;
@@ -78,7 +78,7 @@ Return code will be 0 on success; error code otherwise.
 }
 
 static int list_sections(const std::string &prefix,
-			 const std::list<string>& filter_key,
+			 const std::vector<string>& filter_key,
 			 const std::map<string,string>& filter_key_value)
 {
   std::vector <std::string> sections;
@@ -94,7 +94,7 @@ static int list_sections(const std::string &prefix,
     sec.push_back(*p);
 
     int r = 0;
-    for (std::list<string>::const_iterator q = filter_key.begin(); q != filter_key.end(); ++q) {
+    for (std::vector<string>::const_iterator q = filter_key.begin(); q != filter_key.end(); ++q) {
       string v;
       r = g_conf().get_val_from_conf_file(sec, q->c_str(), v, false);
       if (r < 0)
@@ -121,10 +121,10 @@ static int list_sections(const std::string &prefix,
   return 0;
 }
 
-static int lookup(const std::deque<std::string> &sections,
+static int lookup(const std::vector<std::string> &sections,
 		  const std::string &key, bool resolve_search)
 {
-  std::vector<std::string> my_sections{sections.begin(), sections.end()};
+  auto my_sections = sections;
   for (auto& section : g_conf().get_my_sections()) {
     my_sections.push_back(section);
   }
@@ -183,12 +183,12 @@ static void maybe_override_pid(vector<const char*>& args)
 
 int main(int argc, const char **argv)
 {
-  deque<std::string> sections;
+  vector<std::string> sections;
   bool resolve_search = false;
   std::string action;
   std::string lookup_key;
   std::string section_list_prefix;
-  std::list<string> filter_key;
+  std::vector<string> filter_key;
   std::map<string,string> filter_key_value;
   std::string dump_format;
 
