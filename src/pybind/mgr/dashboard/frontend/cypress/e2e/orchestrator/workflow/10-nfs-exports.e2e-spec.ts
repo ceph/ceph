@@ -9,8 +9,6 @@ describe.skip('nfsExport page', () => {
   const services = new ServicesPageHelper();
   const buckets = new BucketsPageHelper();
   const bucketName = 'e2e.nfs.bucket';
-  // @TODO: uncomment this when a CephFS volume can be created through Dashboard.
-  // const fsPseudo = '/fsPseudo';
   const rgwPseudo = '/rgwPseudo';
   const editPseudo = '/editPseudo';
   const backends = ['CephFS', 'Object Gateway'];
@@ -59,15 +57,6 @@ describe.skip('nfsExport page', () => {
       nfsExport.create(backends[1], squash, client, rgwPseudo, bucketName);
       nfsExport.existTableCell(rgwPseudo);
     });
-
-    // @TODO: uncomment this when a CephFS volume can be created through Dashboard.
-    // it('should create a nfs-export with CephFS backend', () => {
-    //   nfsExport.navigateTo('cephfs_index');
-    //   nfsExport.existTableCell(fsPseudo, false);
-    //   nfsExport.navigateTo('cephfs_create');
-    //   nfsExport.create(backends[0], squash, client, fsPseudo);
-    //   nfsExport.existTableCell(fsPseudo);
-    // });
 
     it('should show Clients', () => {
       nfsExport.navigateTo('rgw_index');
