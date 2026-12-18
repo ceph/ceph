@@ -55,7 +55,7 @@ tasks:
           password: s3-pass
           project: s3
           domain: default
-      roles: [ name: member, name: creator ]
+      roles: [ name: member ]
       role-mappings:
         - name: member
           user: rgwcrypt-user
@@ -63,7 +63,7 @@ tasks:
         - name: admin
           user: barbican-user
           project: barbican
-        - name: creator
+        - name: member
           user: s3-user
           project: s3
 - barbican:
