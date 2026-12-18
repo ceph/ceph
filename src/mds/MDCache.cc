@@ -14,6 +14,7 @@
  */
 
 #include "MDCache.h"
+#include "Anchor.h"
 #include "Mutation.h"
 #include "RetryMessage.h"
 #include "RetryRequest.h"
@@ -4105,6 +4106,7 @@ void MDCache::rejoin_start(MDSContext *rejoin_done_)
   rejoin_gather = recovery_set;
   // need finish opening cap inodes before sending cache rejoins
   rejoin_gather.insert(mds->get_nodeid());
+  defer_clean_cap_imports();
   process_imported_caps();
 }
 
@@ -5575,6 +5577,9 @@ void MDCache::rejoin_gather_finish()
   if (process_imported_caps())
     return;
 
+  if (defer_caps_state == DEFER_CAPS_REJOIN)
+    defer_caps_state = DEFER_CAPS_ATTACH;
+
   dout(1) << "rejoin_gather_finish: reconnect caps" << dendl;
   choose_lock_states_and_reconnect_caps();
 
@@ -5688,6 +5693,345 @@ void MDCache::rejoin_prefetch_ino_finish(inodeno_t ino, int ret)
       cap_imports.erase(p);
     }
   }
+}
+
+/*
+ * Reconnected caps that are clean and read-only (no write, buffer,
+ * exclusive or lazyio caps issued or wanted, no file locks, no dirty or
+ * snap flush pending) need nothing from rejoin: their inodes are not
+ * loaded. The cap stays recorded here and is attached when the inode is
+ * loaded, whether by a client request, a cap message of the client, any
+ * other load, or the background open after active. Until then the
+ * client keeps its caps and cache, which is safe because nothing can
+ * change the inode without loading it.
+ *
+ * Only with a single rank: with more, the auth of an inode that is not
+ * loaded is unknown.
+ */
+// the kernel sets flock_len as a flag; look at the encoded lock lists
+static bool reconnect_has_filelocks(const cap_reconnect_t& icr)
+{
+  if (!icr.flockbl.length())
+    return false;
+  try {
+    auto p = icr.flockbl.cbegin();
+    int32_t n;
+    decode(n, p);
+    if (n)
+      return true;
+    decode(n, p);
+    return n != 0;
+  } catch (const buffer::error&) {
+    return true;
+  }
+}
+
+void MDCache::defer_clean_cap_imports()
+{
+  defer_caps_state = DEFER_CAPS_NONE;
+  if (!g_conf().get_val<bool>("mds_rejoin_defer_readonly_caps"))
+    return;
+  if (mds->mdsmap->get_num_in_mds() != 1 || !recovery_set.empty()) {
+    dout(1) << __func__ << ": not with multiple ranks" << dendl;
+    return;
+  }
+
+  const int eager_caps = CEPH_CAP_ANY_WR | CEPH_CAP_FILE_LAZYIO;
+  size_t total = cap_imports.size();
+  int count = 0;
+  for (auto p = cap_imports.begin(); p != cap_imports.end(); ) {
+    inodeno_t ino = p->first;
+    bool defer = ino >= MDS_INO_SYSTEM_BASE &&
+		 !get_inode(ino) &&
+		 !cap_imports_missing.count(ino);
+    if (defer) {
+      auto rc = reconnected_caps.find(ino);
+      for (auto& [client, by_rank] : p->second) {
+	if (by_rank.size() != 1 || !by_rank.count(MDS_RANK_NONE)) {
+	  defer = false;
+	  break;
+	}
+	const auto& icr = by_rank.begin()->second;
+	if ((icr.capinfo.issued | icr.capinfo.wanted) & eager_caps ||
+	    icr.snap_follows || reconnect_has_filelocks(icr)) {
+	  defer = false;
+	  break;
+	}
+	if (rc != reconnected_caps.end()) {
+	  auto q = rc->second.find(client);
+	  if (q != rc->second.end() &&
+	      (q->second.dirty_caps || q->second.snapflush)) {
+	    defer = false;
+	    break;
+	  }
+	}
+      }
+    }
+    if (!defer) {
+      ++p;
+      continue;
+    }
+
+    const RecoveredAnchor *anchor = open_file_table.get_loaded_anchor(ino);
+    auto& dc = deferred_caps[ino];
+    for (auto& [client, by_rank] : p->second) {
+      auto& icr = dc[client] = std::move(by_rank.begin()->second);
+      // keep a parent hint for open_ino
+      if (anchor && anchor->dirino != inodeno_t(0) &&
+	  (!icr.capinfo.pathbase || icr.path.find('/') != std::string::npos)) {
+	icr.capinfo.pathbase = anchor->dirino;
+	icr.path = anchor->d_name;
+      }
+    }
+    p = cap_imports.erase(p);
+
+    if (!(++count % mds->heartbeat_reset_grace()))
+      mds->heartbeat_reset();
+  }
+  dout(1) << __func__ << ": deferred " << deferred_caps.size() << " of "
+	  << total << " cap imports" << dendl;
+  defer_caps_state = DEFER_CAPS_REJOIN;
+}
+
+class C_MDC_ReIssueCaps : public MDCacheContext {
+  CInode *in;
+public:
+  C_MDC_ReIssueCaps(MDCache *mdc, CInode *i) :
+    MDCacheContext(mdc), in(i)
+  {
+    in->get(CInode::PIN_PTRWAITER);
+  }
+  void finish(int r) override {
+    if (!mdcache->mds->locker->eval(in, CEPH_CAP_LOCKS))
+      mdcache->mds->locker->issue_caps(in);
+    in->put(CInode::PIN_PTRWAITER);
+  }
+};
+
+void MDCache::attach_deferred_caps(CInode *in)
+{
+  if (deferred_caps.empty())
+    return;
+  auto p = deferred_caps.find(in->ino());
+  if (p == deferred_caps.end() || in->last != CEPH_NOSNAP)
+    return;
+  if (!in->is_auth()) {
+    dout(0) << __func__ << " non-auth " << *in << dendl;
+    return;
+  }
+  auto caps = std::move(p->second);
+  deferred_caps.erase(p);
+
+  if (defer_caps_state == DEFER_CAPS_REJOIN) {
+    // rejoin has not attached caps yet: let it do these too
+    dout(10) << __func__ << " back to cap imports: " << *in << dendl;
+    for (auto& [client, icr] : caps)
+      cap_imports[in->ino()][client][MDS_RANK_NONE] = std::move(icr);
+    return;
+  }
+
+  map<client_t,ref_t<MClientSnap>> splits;
+  SnapRealm *realm = in->find_snaprealm();
+  bool attached = false;
+  for (auto& [client, icr] : caps) {
+    Session *session = mds->sessionmap.get_session(entity_name_t::CLIENT(client.v));
+    if (!session || session->is_closed() || session->is_closing() ||
+	session->is_killing()) {
+      dout(10) << __func__ << " no open session for client." << client
+	       << ", dropping cap on " << *in << dendl;
+      continue;
+    }
+    Capability *cap = in->reconnect_cap(client, icr, session);
+    attached = true;
+    dout(10) << __func__ << " client." << client
+	     << " issued " << ccap_string(cap->issued())
+	     << " wanted " << ccap_string(cap->wanted()) << " on " << *in << dendl;
+    if (mds->is_rejoin())
+      add_reconnected_cap(client, in->ino(), icr);
+    else if (realm->inode->ino() != inodeno_t(icr.capinfo.snaprealm))
+      prepare_realm_split(realm, client, in->ino(), splits);
+  }
+  if (!attached)
+    return;
+  send_snaps(splits);
+
+  if (in->is_file()) {
+    for (auto& [client, cr] : in->get_inode()->client_ranges) {
+      if (!in->get_client_cap(client))
+	mds->clog->warn() << "deferred cap inode " << in->ino()
+			  << " has a client range of client." << client
+			  << " without a cap";
+    }
+  }
+
+  // before active, reissue_all_caps() evaluates it
+  if (mds->is_clientreplay() || mds->is_active() || mds->is_stopping())
+    mds->queue_waiter(new C_MDC_ReIssueCaps(this, in));
+}
+
+class C_MDC_DeferredInoOpened : public MDCacheContext {
+  inodeno_t ino;
+  MDSContext *fin;
+public:
+  C_MDC_DeferredInoOpened(MDCache *c, inodeno_t i, MDSContext *f) :
+    MDCacheContext(c), ino(i), fin(f) {}
+  void finish(int r) override {
+    mdcache->deferred_ino_opened(ino, r, fin);
+  }
+};
+
+static void deferred_open_hint(const std::map<client_t,cap_reconnect_t>& caps,
+			       std::vector<inode_backpointer_t>& ancestors)
+{
+  for (auto& [client, icr] : caps) {
+    if (icr.capinfo.pathbase && icr.path.length() > 0 &&
+	icr.path.find('/') == std::string::npos) {
+      ancestors.push_back(inode_backpointer_t(inodeno_t(icr.capinfo.pathbase), icr.path, 0));
+      return;
+    }
+  }
+}
+
+/*
+ * load the inode of a deferred cap, e.g. for a cap message of the client;
+ * fin runs once it is loaded (and its caps attached) or found missing
+ */
+bool MDCache::open_deferred_ino(inodeno_t ino, MDSContext *fin)
+{
+  auto p = deferred_caps.find(ino);
+  if (p == deferred_caps.end())
+    return false;
+  dout(10) << __func__ << " " << ino << dendl;
+  std::vector<inode_backpointer_t> ancestors;
+  deferred_open_hint(p->second, ancestors);
+  auto c = new C_MDC_DeferredInoOpened(this, ino, fin);
+  if (ancestors.empty())
+    open_ino(ino, (int64_t)-1, c, false);
+  else
+    open_ino(ino, (int64_t)-1, c, false, false, &ancestors);
+  return true;
+}
+
+void MDCache::deferred_ino_opened(inodeno_t ino, int ret, MDSContext *fin)
+{
+  dout(10) << __func__ << " " << ino << " ret " << ret << dendl;
+  auto p = deferred_caps.find(ino);
+  if (p != deferred_caps.end()) {
+    CInode *in = get_inode(ino);
+    if (ret == mds->get_nodeid() && in) {
+      attach_deferred_caps(in);
+    } else {
+      // gone (or, unexpectedly, another rank's): drop the client caps
+      dout(1) << __func__ << " " << ino << " ret " << ret
+	      << ", dropping " << p->second.size() << " deferred caps" << dendl;
+      for (auto& [client, icr] : p->second) {
+	if (mds->sessionmap.get_session(entity_name_t::CLIENT(client.v))) {
+	  auto stale = make_message<MClientCaps>(CEPH_CAP_OP_EXPORT, ino, 0,
+						 icr.capinfo.cap_id, 0,
+						 mds->get_osd_epoch_barrier());
+	  stale->set_cap_peer(0, 0, 0, -1, 0);
+	  mds->send_message_client_counted(stale, client);
+	}
+      }
+      deferred_caps.erase(p);
+    }
+  }
+
+  if (fin) {
+    fin->complete(ret);
+  } else {
+    ceph_assert(deferred_caps_opening > 0);
+    deferred_caps_opening--;
+    unsigned max = g_conf().get_val<uint64_t>("mds_rejoin_deferred_caps_open_max");
+    if (deferred_caps_opening <= max / 2 && !deferred_caps_refill_queued) {
+      deferred_caps_refill_queued = true;
+      mds->queue_waiter(new MDSInternalContextWrapper(mds,
+	new LambdaContext([this](int) {
+	  open_deferred_caps_inodes();
+	})));
+    } else if (!deferred_caps_opening && deferred_caps.empty()) {
+      dout(1) << "open_deferred_caps_inodes: all deferred caps attached" << dendl;
+    }
+  }
+}
+
+/*
+ * after active: load the inodes of the remaining deferred caps in the
+ * background, at most mds_rejoin_deferred_caps_open_max at a time
+ */
+void MDCache::open_deferred_caps_inodes()
+{
+  deferred_caps_refill_queued = false;
+  unsigned max = g_conf().get_val<uint64_t>("mds_rejoin_deferred_caps_open_max");
+  if (deferred_caps.empty() || !max || !mds->is_active())
+    return;
+
+  open_ino_batch_start();
+  unsigned started = 0, scanned = 0;
+  size_t total = deferred_caps.size();
+  auto p = deferred_caps.lower_bound(deferred_caps_open_next);
+  while (deferred_caps_opening < max && scanned < total) {
+    if (p == deferred_caps.end())
+      p = deferred_caps.begin();
+    inodeno_t ino = p->first;
+    std::vector<inode_backpointer_t> ancestors;
+    deferred_open_hint(p->second, ancestors);
+    ++p;
+    ++scanned;
+    if (opening_inodes.count(ino))
+      continue;
+    deferred_caps_open_next = p == deferred_caps.end() ? inodeno_t(0) : p->first;
+    deferred_caps_opening++;
+    started++;
+    // may complete (and erase ino) at once; p stays valid
+    auto c = new C_MDC_DeferredInoOpened(this, ino, nullptr);
+    if (ancestors.empty())
+      open_ino(ino, (int64_t)-1, c, false);
+    else
+      open_ino(ino, (int64_t)-1, c, false, false, &ancestors);
+    if (!(started % mds->heartbeat_reset_grace()))
+      mds->heartbeat_reset();
+  }
+  open_ino_batch_submit();
+  dout(10) << __func__ << " started " << started << ", opening "
+	   << deferred_caps_opening << ", " << deferred_caps.size()
+	   << " inodes left" << dendl;
+  if (deferred_caps.empty() && !deferred_caps_opening)
+    dout(1) << __func__ << ": all deferred caps attached" << dendl;
+}
+
+bool MDCache::update_deferred_cap_wanted(inodeno_t ino, client_t client,
+					 uint64_t cap_id, int wanted)
+{
+  auto p = deferred_caps.find(ino);
+  if (p == deferred_caps.end())
+    return false;
+  auto q = p->second.find(client);
+  if (q == p->second.end() || q->second.capinfo.cap_id != cap_id)
+    return false;
+  // wanting more needs the inode
+  if (wanted & ~q->second.capinfo.wanted)
+    return false;
+  dout(10) << __func__ << " " << ino << " client." << client << " wanted "
+	   << ccap_string(q->second.capinfo.wanted) << " -> "
+	   << ccap_string(wanted) << dendl;
+  q->second.capinfo.wanted = wanted;
+  return true;
+}
+
+bool MDCache::release_deferred_cap(inodeno_t ino, client_t client, uint64_t cap_id)
+{
+  auto p = deferred_caps.find(ino);
+  if (p == deferred_caps.end())
+    return false;
+  auto q = p->second.find(client);
+  if (q == p->second.end() || q->second.capinfo.cap_id != cap_id)
+    return false;
+  dout(10) << __func__ << " " << ino << " client." << client << dendl;
+  p->second.erase(q);
+  if (p->second.empty())
+    deferred_caps.erase(p);
+  return true;
 }
 
 bool MDCache::process_imported_caps()
@@ -6605,20 +6949,6 @@ void MDCache::rejoin_send_acks()
   rejoin_imported_caps.clear();
 }
 
-class C_MDC_ReIssueCaps : public MDCacheContext {
-  CInode *in;
-public:
-  C_MDC_ReIssueCaps(MDCache *mdc, CInode *i) :
-    MDCacheContext(mdc), in(i)
-  {
-    in->get(CInode::PIN_PTRWAITER);
-  }
-  void finish(int r) override {
-    if (!mdcache->mds->locker->eval(in, CEPH_CAP_LOCKS))
-      mdcache->mds->locker->issue_caps(in);
-    in->put(CInode::PIN_PTRWAITER);
-  }
-};
 
 void MDCache::reissue_all_caps()
 {

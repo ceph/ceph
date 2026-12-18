@@ -2180,6 +2180,7 @@ void MDSRank::active_start()
   finish_contexts(g_ceph_context, waiting_for_replay);  // kick waiters
 
   mdcache->reissue_all_caps();
+  mdcache->open_deferred_caps_inodes();
 
   finish_contexts(g_ceph_context, waiting_for_active);  // kick waiters
 

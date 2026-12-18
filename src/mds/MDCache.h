@@ -780,6 +780,17 @@ private:
     reconnected_snaprealms[ino][client] = seq;
   }
 
+  // reconnected read-only caps whose inodes rejoin does not load
+  bool is_deferring_caps() const { return defer_caps_state != DEFER_CAPS_NONE; }
+  bool has_deferred_caps() const { return !deferred_caps.empty(); }
+  void attach_deferred_caps(CInode *in);
+  bool open_deferred_ino(inodeno_t ino, MDSContext *fin);
+  bool update_deferred_cap_wanted(inodeno_t ino, client_t client,
+				  uint64_t cap_id, int wanted);
+  bool release_deferred_cap(inodeno_t ino, client_t client, uint64_t cap_id);
+  void open_deferred_caps_inodes();
+  void deferred_ino_opened(inodeno_t ino, int ret, MDSContext *fin);
+
   void rejoin_open_ino_finish(inodeno_t ino, int ret);
   void rejoin_prefetch_ino_finish(inodeno_t ino, int ret);
   void rejoin_open_sessions_finish(std::map<client_t,std::pair<Session*,uint64_t> >& session_map);
@@ -1475,6 +1486,17 @@ private:
   std::set<inodeno_t> cap_imports_missing;
   std::map<inodeno_t, std::vector<MDSContext*> > cap_reconnect_waiters;
   int cap_imports_num_opening = 0;
+
+  enum {
+    DEFER_CAPS_NONE,
+    DEFER_CAPS_REJOIN,	// a loaded inode's caps go back to cap_imports
+    DEFER_CAPS_ATTACH,	// a loaded inode gets its caps attached at once
+  } defer_caps_state = DEFER_CAPS_NONE;
+  std::map<inodeno_t,std::map<client_t,cap_reconnect_t> > deferred_caps;
+  inodeno_t deferred_caps_open_next = 0;
+  unsigned deferred_caps_opening = 0;
+  bool deferred_caps_refill_queued = false;
+  void defer_clean_cap_imports();
 
   std::set<CInode*> rejoin_undef_inodes;
   std::set<CInode*> rejoin_potential_updated_scatterlocks;

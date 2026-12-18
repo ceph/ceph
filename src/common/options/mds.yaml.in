@@ -1068,6 +1068,33 @@ options:
   - mds
   flags:
   - startup
+- name: mds_rejoin_defer_readonly_caps
+  type: bool
+  level: advanced
+  desc: do not load the inodes of clean read-only caps during rejoin
+  long_desc: With a single active rank, rejoin does not load the inodes of
+    reconnected caps that are clean and read-only (no write, buffer,
+    exclusive or lazyio caps issued or wanted, no file locks, nothing to
+    flush). Each such cap is attached when its inode is loaded, by a client
+    request or cap message, by any other access, or by the background load
+    after the rank is active.
+  default: false
+  services:
+  - mds
+  see_also:
+  - mds_rejoin_deferred_caps_open_max
+- name: mds_rejoin_deferred_caps_open_max
+  type: uint
+  level: advanced
+  desc: inodes of deferred caps loaded in parallel after the rank is active
+  long_desc: How many inodes of caps deferred by mds_rejoin_defer_readonly_caps
+    are loaded at a time in the background once the rank is active. 0
+    loads them only on demand.
+  default: 1000
+  services:
+  - mds
+  see_also:
+  - mds_rejoin_defer_readonly_caps
 # time to wait before starting replay again
 - name: mds_replay_interval
   type: float

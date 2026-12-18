@@ -215,6 +215,12 @@ void OpenFileTable::notify_clientwriteable(CInode *in)
   dirty_items.emplace(in->ino(), (int)DIRTY_UNDEF);
 }
 
+const RecoveredAnchor *OpenFileTable::get_loaded_anchor(inodeno_t ino) const
+{
+  auto p = loaded_anchor_map.find(ino);
+  return p == loaded_anchor_map.end() ? nullptr : &p->second;
+}
+
 void OpenFileTable::notify_link(CInode *in)
 {
   dout(10) << __func__ << " " << *in << dendl;
@@ -1199,6 +1205,7 @@ void OpenFileTable::_prefetch_inodes()
 
   mdcache->open_ino_batch_start();
 
+  unsigned num_skipped = 0;
   for (auto& [ino, anchor] : loaded_anchor_map) {
     if (destroyed_inos_set.count(ino))
 	continue;
@@ -1216,7 +1223,14 @@ void OpenFileTable::_prefetch_inodes()
     } else {
       if (prefetch_state != FILE_INODES)
 	continue;
-      // load all file inodes for MDCache::identify_files_to_recover()
+      // load file inodes for MDCache::identify_files_to_recover(); with
+      // deferred caps, only those a writer may hold a client range on
+      // and those whose reconnected caps are loaded anyway
+      if (mdcache->is_deferring_caps() && !anchor.client_writeable &&
+	  !mdcache->rejoin_has_cap_reconnect(ino)) {
+	num_skipped++;
+	continue;
+      }
     }
     CInode *in = mdcache->get_inode(ino);
     if (in)
@@ -1241,7 +1255,7 @@ void OpenFileTable::_prefetch_inodes()
   mdcache->open_ino_batch_submit();
 
   dout(1) << __func__ << " state " << prefetch_state << ": opening "
-	  << num_opening_inodes - 1 << " inodes" << dendl;
+	  << num_opening_inodes - 1 << " inodes, skipped " << num_skipped << dendl;
   _open_ino_finish(inodeno_t(0), 0);
 }
 
