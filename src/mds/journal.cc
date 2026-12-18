@@ -90,10 +90,18 @@ struct BatchStoredBacktrace : public MDSIOContext {
 		       std::vector<CInodeCommitOperations>&& ops) :
     MDSIOContext(m), fin(f), ops_vec(std::move(ops)) {}
   void finish(int r) override {
+    // An ENOENT from a deleted pool is not an error of the segment.
+    int ret = 0;
     for (auto& op : ops_vec) {
-      op.in->_stored_backtrace(r, op.version, nullptr);
+      int rr;
+      if (op.old_pool >= 0)
+	rr = op.in->_stored_old_pool_backtrace(r, op.old_pool);
+      else
+	rr = op.in->_stored_backtrace(r, op.version, nullptr);
+      if (rr < 0 && ret == 0)
+	ret = rr;
     }
-    fin->complete(r);
+    fin->complete(ret);
   }
   void print(ostream& out) const override {
     out << "batch backtrace_store";
@@ -282,7 +290,7 @@ void LogSegment::try_to_expire(MDSRank *mds, MDSGatherBuilder &gather_bld, int o
 	  continue;
 	}
 
-	in->auth_pin(in); // CInode::_stored_backtrace() does auth_unpin()
+	in->auth_pin(in); // CInode::_stored_old_pool_backtrace() does auth_unpin()
 	dout(20) << __func__ << ": updating old_pool=" << _pool_id << dendl;
 
 	auto cco = CInodeCommitOperations();
@@ -292,6 +300,7 @@ void LogSegment::try_to_expire(MDSRank *mds, MDSGatherBuilder &gather_bld, int o
 	cco.bt = ops_vec_map[pool_id].back().bt;
 	cco.ops_vec.emplace_back(op_prio, _pool_id);
 	cco.version = in->get_inode()->backtrace_version;
+	cco.old_pool = _pool_id;
 	ops_vec_map[_pool_id].push_back(cco);
       }
     } else {
