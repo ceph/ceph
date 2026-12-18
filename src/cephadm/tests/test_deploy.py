@@ -661,7 +661,7 @@ def test_rotate_osd_lv_keyring_encrypted_noexec_tmp(cephadm_fs):
         )
         with mock.patch('cephadmlib.daemons.ceph.call') as _call_mock:
             _call_mock.side_effect = _call
-            osd.rotate_osd_lv_keyring(ctx, keyring_path)
+            osd.rotate_osd_lv_keyring(ctx, keyring_path=keyring_path)
 
     cmds = [c.args[1] for c in _call_mock.call_args_list]
     luks_open = [

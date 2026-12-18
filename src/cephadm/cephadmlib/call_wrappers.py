@@ -226,6 +226,7 @@ def call(
     desc: Optional[str] = None,
     verbosity: CallVerbosity = CallVerbosity.VERBOSE_ON_FAILURE,
     timeout: Optional[int] = DEFAULT_TIMEOUT,
+    stdin: Optional[str] = '',
     **kwargs: Any,
 ) -> Tuple[str, str, int]:
     """
@@ -248,13 +249,14 @@ def call(
             *command,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            stdin=asyncio.subprocess.PIPE if stdin else None,
             env=os.environ.copy(),
         )
         assert process.stdout
         assert process.stderr
         try:
             stdout, stderr = await asyncio.wait_for(
-                process.communicate(),
+                process.communicate(input=stdin.encode() if stdin else None),
                 timeout,
             )
         except asyncio.TimeoutError:
