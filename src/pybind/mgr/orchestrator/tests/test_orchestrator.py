@@ -869,3 +869,34 @@ class TestCertStoreCertKeySet:
             None,
             False,
         )
+
+
+def test_orchestrator_cli_command_error_retval():
+    from orchestrator.cli import OrchestratorCLICommandBase
+    from ceph.deployment.service_spec import SpecValidationError
+
+    cmd = OrchestratorCLICommandBase('test cmd')
+
+    @cmd
+    def raise_spec_validation_error():
+        raise SpecValidationError('Invalid spec')
+
+    @cmd
+    def raise_orchestrator_error():
+        raise OrchestratorError('Orchestrator error', errno=errno.EINVAL)
+
+    res_spec = raise_spec_validation_error()
+    assert res_spec == HandleCommandResult(
+        retval=-errno.EINVAL,
+        stdout='',
+        stderr='Invalid spec',
+    )
+    assert res_spec.retval < 0
+
+    res_orch = raise_orchestrator_error()
+    assert res_orch == HandleCommandResult(
+        retval=-errno.EINVAL,
+        stdout='',
+        stderr='Orchestrator error',
+    )
+    assert res_orch.retval < 0
