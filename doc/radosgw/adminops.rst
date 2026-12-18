@@ -2045,9 +2045,11 @@ without ``bucket`` then all buckets belonging to the user will be returned. If
 ``bucket`` alone is specified, information for that particular bucket will be
 retrieved.
 
-If ``max-entries`` is specified to limit the number of buckets returned, the
-response body will change and contain the keys ``buckets``, ``count`` and
-``truncated``. If ``truncated`` is true the ``marker`` key will also be added.
+For both global and user bucket listings, a positive ``max-entries`` changes
+the response from an array to an object with ``buckets``, ``count`` and
+``truncated``. If ``truncated`` is true, pass the returned ``marker`` unchanged
+as a URL-encoded query parameter on the next request. Global listings follow
+metadata order, so the marker cannot be inferred from the last bucket name.
 
 :caps: buckets=read
 
@@ -2093,9 +2095,8 @@ Request Parameters
 
 ``marker``
 
-:Description: The marker to use when listing buckets.
-:Type: String (bucket name)
-:Example: my-bucket
+:Description: The continuation marker returned by the previous bucket listing.
+:Type: String
 :Required: No
 
 Response Entities

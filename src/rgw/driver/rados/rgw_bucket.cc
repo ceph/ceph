@@ -2232,7 +2232,9 @@ int RGWBucketAdminOp::info(rgw::sal::Driver* driver,
   const bool max_entries_specified = (op_state.max_entries > 0);
 
   Formatter *formatter = flusher.get_formatter();
-  flusher.start(0);
+  if (!bucket_name.empty() || op_state.is_user_op() || op_state.is_account_op()) {
+    flusher.start(0);
+  }
 
   const bool show_stats = op_state.will_fetch_stats();
   const rgw_user& user_id = op_state.get_user_id();
@@ -2281,40 +2283,65 @@ int RGWBucketAdminOp::info(rgw::sal::Driver* driver,
     }
   } else {
     constexpr uint64_t max_keys = 1000;
-    void *handle = nullptr;
+    void* handle = nullptr;
+    ret = driver->meta_list_keys_init(dpp, "bucket", op_state.marker, &handle);
+    if (ret < 0) {
+      return ret;
+    }
+    auto cleanup = make_scope_guard([&] { driver->meta_list_keys_complete(handle); });
+
     bool truncated = true;
     uint64_t count = 0;
-    bool done = false;
-
-    formatter->open_array_section("buckets");
-    ret = driver->meta_list_keys_init(dpp, "bucket", string(), &handle);
-
-    while (ret == 0 && !done && truncated) {
+    do {
+      // The metadata cursor advances over every key read, including filtered
+      // bucket instances. Reading past the page boundary would skip buckets.
+      const auto limit = max_entries_specified
+          ? std::min(max_keys, op_state.max_entries - count) : max_keys;
       std::list<std::string> buckets;
+      ret = driver->meta_list_keys_next(dpp, handle, limit, buckets, &truncated);
+      if (ret < 0) {
+        return ret;
+      }
 
-      // in experiments, meta_list_keys_next often doesn't return as
-      // many keys as requested; so asking for only the minimal amount
-      // needed to reach max_entries often requires extra calls, so
-      // we'll always ask for the maximum number of keys
-      ret = driver->meta_list_keys_next(dpp, handle, max_keys, buckets,
-                                        &truncated);
-      for (const auto& bucket_name : buckets) {
-        if (show_stats) {
-          bucket_stats(driver, site, user_id.tenant, bucket_name,
-                       op_state.restore_stats, formatter, dpp, y);
-	} else {
-          formatter->dump_string("bucket", bucket_name);
-	}
-
-        ++count;
-        if (max_entries_specified && count >= op_state.max_entries) {
-          done = true;
-          break;
+      // The first read validates the cursor before we send HTTP success.
+      if (!flusher.did_start()) {
+        flusher.start(0);
+        if (max_entries_specified) {
+          formatter->open_object_section("result");
         }
-      } // for bucket_name
-    } // while continuing to read
-    driver->meta_list_keys_complete(handle);
-    formatter->close_section();
+        formatter->open_array_section("buckets");
+      }
+      for (const auto& key : buckets) {
+        if (show_stats) {
+          rgw_bucket b;
+          ret = rgw_bucket_parse_bucket_key(driver->ctx(), key, &b, nullptr);
+          if (ret < 0) {
+            return ret;
+          }
+          ret = bucket_stats(driver, site, b.tenant, b.name,
+                             op_state.restore_stats, formatter, dpp, y);
+          if (ret == -ENOENT || (ret < 0 && !max_entries_specified)) {
+            continue;
+          }
+          if (ret < 0) {
+            return ret;
+          }
+        } else {
+          formatter->dump_string("bucket", key);
+        }
+        ++count;
+      }
+    } while (truncated && (!max_entries_specified || count < op_state.max_entries));
+
+    formatter->close_section(); // buckets
+    if (max_entries_specified) {
+      encode_json("truncated", truncated, formatter);
+      encode_json("count", count, formatter);
+      if (truncated) {
+        encode_json("marker", driver->meta_get_marker(handle), formatter);
+      }
+      formatter->close_section(); // result
+    }
   }
 
   flusher.flush();
