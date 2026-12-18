@@ -129,9 +129,11 @@ def daemon_env():
 class Daemons:
     """Kill/start vstart OSDs and mons; remembers which ones we stopped."""
 
-    def __init__(self):
+    def __init__(self, crimson=False):
+        self.crimson = crimson
         self.stopped = set()      # ("osd", 3) / ("mon", "a")
         self.starting = {}        # key -> (Popen, time)
+        self.crimson_procs = {}   # key -> Popen (crimson-osd stays foreground)
         self.killed_pid = {}      # key -> pid we signalled
 
     def pid(self, key):
@@ -147,10 +149,16 @@ class Daemons:
         pid = self.pid(key)
         self.stopped.add(key)
         self.starting.pop(key, None)
+        proc = self.crimson_procs.pop(key, None)
         if pid:
             os.kill(pid, sig)
             self.killed_pid[key] = pid
             log(f"  kill -{sig.name} {key[0]}.{key[1]} (pid {pid})")
+        if proc is not None:
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
 
     def start(self, key):
         typ, i = key
@@ -182,6 +190,27 @@ class Daemons:
                 log(f"!!! mon.{i} did not start")
             self.stopped.discard(key)
             return
+        if self.crimson and typ == "osd":
+            pidf = f"{OUT}/{typ}.{i}.pid"
+            try:
+                os.remove(pidf)
+            except OSError:
+                pass
+            outf = open(f"{OUT}/{typ}.{i}.stdout", "ab")
+            try:
+                p = subprocess.Popen([f"{BIN}/crimson-osd", "-i", str(i), "-c", CONF],
+                                     cwd=BUILD, env=daemon_env(),
+                                     start_new_session=True,
+                                     stdin=subprocess.DEVNULL,
+                                     stdout=outf,
+                                     stderr=subprocess.STDOUT)
+            finally:
+                outf.close()
+            self.stopped.discard(key)
+            self.starting[key] = (p, time.time())
+            self.crimson_procs[key] = p
+            log(f"  starting crimson-osd.{i} (pid {p.pid})")
+            return
         p = subprocess.Popen(f"{BIN}/ceph-{typ} -i {i} -c {CONF}",
                              shell=True, cwd=BUILD, env=daemon_env(),
                              stdout=subprocess.DEVNULL,
@@ -191,11 +220,43 @@ class Daemons:
         log(f"  starting {typ}.{i}")
 
     def initializing(self):
-        return [k for k, (p, t) in self.starting.items() if p.poll() is None]
+        if not self.crimson:
+            return [k for k, (p, t) in self.starting.items() if p.poll() is None]
+        in_init = []
+        done = []
+        now = time.time()
+        for k, (p, t) in self.starting.items():
+            if p.poll() is not None:
+                done.append(k)
+            elif k[0] == "osd" and self.pid(k) == p.pid and now - t >= 2:
+                done.append(k)
+            else:
+                in_init.append(k)
+        for k in done:
+            self.starting.pop(k, None)
+        return in_init
 
     def is_dead(self, key):
         if key in self.stopped:
             return False
+        if self.crimson and key[0] == "osd":
+            p = self.crimson_procs.get(key)
+            if p is not None:
+                rc = p.poll()
+                if rc is not None:
+                    self.crimson_procs.pop(key, None)
+                    self.starting.pop(key, None)
+                    log(f"!!! crimson-osd -i {key[1]} exited rc={rc}")
+                    return True
+            if key in self.starting:
+                sp, t = self.starting[key]
+                if self.pid(key) == sp.pid:
+                    del self.starting[key]
+                    return False
+                if time.time() - t < 300:
+                    return False
+                del self.starting[key]
+            return self.pid(key) is None
         if key in self.starting:
             p, t = self.starting[key]
             if p.poll() is None and time.time() - t < 300:
@@ -208,8 +269,9 @@ class Daemons:
 
 
 class Cluster:
-    def __init__(self, pool):
+    def __init__(self, pool, crimson=False):
         self.pool = pool
+        self.crimson = crimson
         pools = ceph_json("osd pool ls detail")
         p = next(p for p in pools if p["pool_name"] == pool)
         self.pool_id = p["pool_id"]
@@ -290,6 +352,9 @@ class Workloads:
         self.cluster = cluster
         self.args = args
         self.rundir = rundir
+        self.workloads = {w.strip() for w in args.workloads.split(",") if w.strip()}
+        if self.args.crimson and "ioseqrec" in self.workloads:
+            log("  skipping ioseqrec workload on Crimson (requires BlueStore read-error injection)")
         self.procs = {}
         self.n = 0
         self.failed = []
@@ -298,18 +363,28 @@ class Workloads:
         pool = self.cluster.pool
         pols = self.args.read_policies.split(",")
         here = os.path.dirname(os.path.abspath(__file__))
-        rados_ops = ("--op read 100 --op write 50 --op append 50 --op delete 20 "
-                     "--op snap_create 20 --op snap_remove 20 --op rollback 20 "
-                     "--op copy_from 20 --op setattr 25 --op rmattr 25")
+        if self.args.crimson:
+            # Crimson does not yet implement rollback or copy_from (matching
+            # qa/suites/crimson-rados/thrash/workloads/small-objects.yaml).
+            rados_ops = ("--op read 100 --op write 50 --op append 50 --op delete 20 "
+                         "--op snap_create 20 --op snap_remove 20 "
+                         "--op setattr 25 --op rmattr 25")
+        else:
+            rados_ops = ("--op read 100 --op write 50 --op append 50 --op delete 20 "
+                         "--op snap_create 20 --op snap_remove 20 --op rollback 20 "
+                         "--op copy_from 20 --op setattr 25 --op rmattr 25")
         no_omap = "" if self.cluster.omap else " --no-omap"
+        # SeaStore enforces a smaller per-object xattr size limit than BlueStore
+        # (default 20 x 8 KiB attrs hits -EFBIG on SetAttrsOp).
+        max_attr = " --max-attr-len 4096" if self.args.crimson else ""
         common = (f"{BIN}/ceph_test_rados --pool {pool} --max-ops 4000 --objects 50 "
                   f"--max-in-flight 16 --size 400000 --min-stride-size 1000 "
-                  f"--max-stride-size 80000{no_omap}")
+                  f"--max-stride-size 80000{no_omap}{max_attr}")
         # without this the exerciser turns allow_ec_optimizations on
         ioseq_opts = " --disable_pool_ec_optimizations" \
             if self.cluster.erasure and not self.cluster.ec_optimized else ""
         specs = {}
-        if "rados" in self.args.workloads:
+        if "rados" in self.workloads:
             if "none" in pols:
                 specs["rados-plain"] = f"{common} {rados_ops}"
             if "localize" in pols:
@@ -322,21 +397,30 @@ class Workloads:
                     specs["rados-local"] = f"{common} --localize-reads {rados_ops}"
             if "balance" in pols:
                 specs["rados-balanced"] = f"{common} --balance-reads {rados_ops}"
-        if "ioseq" in self.args.workloads:
+        if "ioseq" in self.workloads:
             pct = 100 if "balance" in pols else 0
-            specs["ioseq"] = (
+            ioseq_base = (
                 f"{BIN}/ceph_test_rados_io_sequence --pool {pool} --parallel 4 "
                 f"--allow_pool_scrubbing --allow_pool_deep_scrubbing "
                 f"--balanced_read_percentage {pct} --seed {{seed}}{ioseq_opts}")
-        if "ioseqrec" in self.args.workloads:
+            if self.args.crimson:
+                # Skip SEQ15, which issues copy_from (unimplemented in Crimson
+                # and stalls indefinitely).
+                end_seq = 19 if self.cluster.erasure else 18
+                specs["ioseq"] = (
+                    f"{ioseq_base} --sequence 0,14 && "
+                    f"{ioseq_base} --sequence 16,{end_seq}")
+            else:
+                specs["ioseq"] = ioseq_base
+        if "ioseqrec" in self.workloads and not self.args.crimson:
             specs["ioseqrec"] = (
                 f"{BIN}/ceph_test_rados_io_sequence --pool {pool} --parallel 1 "
                 f"--testrecovery --object ioseqrec --object_copy ioseqrec_copy "
                 f"--allow_pool_scrubbing --allow_pool_deep_scrubbing "
                 f"--balanced_read_percentage 0 --seed {{seed}}{ioseq_opts}")
-        if "rbd" in self.args.workloads:
+        if "rbd" in self.workloads:
             specs["rbd"] = f"python3 {here}/rbd_roundtrip.py {{seed}} {pool}"
-        if "probe" in self.args.workloads:
+        if "probe" in self.workloads:
             zones = sorted(self.cluster.zones) if self.cluster.multi_zone else [None]
             for pol in pols:
                 for z in zones:
@@ -433,14 +517,18 @@ class Workloads:
 
 class LogWatcher:
     PATTERNS = ("FAILED ceph_assert", "Caught signal", "ceph_abort",
-                "terminate called", "heap-use-after-free", "AddressSanitizer")
+                "ceph_assert(", "Aborting on shard", "Got SIGABRT",
+                "Got SIGSEGV", "Got SIGBUS", "Got SIGILL", "Got SIGFPE",
+                "terminate called", "heap-use-after-free", "AddressSanitizer",
+                "bad_alloc")
 
     def __init__(self):
         self.offsets = {f: os.path.getsize(f) for f in self.files()}
 
     def files(self):
         return [f"{OUT}/{f}" for f in os.listdir(OUT)
-                if f.split(".")[0] in ("osd", "mon", "mgr") and f.endswith(".log")]
+                if f.split(".")[0] in ("osd", "mon", "mgr")
+                and f.endswith((".log", ".stdout"))]
 
     def scan(self):
         hits = []
@@ -636,11 +724,27 @@ class ZoneFailover:
                             f"degraded={degraded} recovering={recovering} pgs={bad}")
 
 
+def detect_crimson():
+    if os.environ.get("CRIMSON") == "1":
+        return True
+    try:
+        for fn in sorted(os.listdir(OUT)):
+            if fn.startswith("osd.") and fn.endswith(".pid"):
+                pid = int(open(f"{OUT}/{fn}").read().strip())
+                exe = os.readlink(f"/proc/{pid}/exe")
+                return exe.endswith("crimson-osd")
+    except (OSError, ValueError):
+        pass
+    return False
+
+
 class Chaos:
     def __init__(self, args):
         self.args = args
-        self.cluster = Cluster(args.pool)
-        self.daemons = Daemons()
+        if not self.args.crimson and detect_crimson():
+            self.args.crimson = True
+        self.cluster = Cluster(args.pool, crimson=self.args.crimson)
+        self.daemons = Daemons(crimson=self.args.crimson)
         self.cycle = 0
         self.rundir = args.rundir
         os.makedirs(self.rundir, exist_ok=True)
@@ -1019,15 +1123,21 @@ class Chaos:
             return False
         ceph("osd unset noscrub", quiet=True)
         ceph("osd unset nodeep-scrub", quiet=True)
-        stamps = {p["pgid"]: p.get("last_deep_scrub_stamp") for p in self.cluster.all_pgs()}
+        skip_ec_scrub = self.args.crimson and self.cluster.erasure
+        if skip_ec_scrub:
+            log("  skipping deep-scrub on Crimson EC pool (scrub not yet implemented for Crimson EC)")
+        scrub_pgs = [p for p in self.cluster.all_pgs()
+                     if not (skip_ec_scrub and p["pgid"].startswith(f"{self.cluster.pool_id}."))]
+        stamps = {p["pgid"]: p.get("last_deep_scrub_stamp") for p in scrub_pgs}
         for pgid in stamps:
             ceph(f"pg deep-scrub {pgid}", quiet=True)
         deadline = time.time() + self.args.clean_timeout
         late = list(stamps)
         while time.time() < deadline:
             pgs = self.cluster.all_pgs()
-            late = [p["pgid"] for p in pgs
-                    if p.get("last_deep_scrub_stamp") == stamps.get(p["pgid"])]
+            by_id = {p["pgid"]: p for p in pgs}
+            late = [pgid for pgid, old in stamps.items()
+                    if pgid in by_id and by_id[pgid].get("last_deep_scrub_stamp") == old]
             if pgs and not late:
                 break
             if not self.check():
@@ -1144,6 +1254,11 @@ def stretch_mode(cluster):
         bool((cluster.stretch() or {}).get("stretch_mode_enabled"))
 
 
+def scrub_supported(cluster):
+    # Crimson does not yet register erasure-coded PGs with PGScrubber.
+    return not (cluster.crimson and cluster.erasure)
+
+
 # Chaos.a_<name>: (default weight, whether it applies to the pool)
 ACTIONS = {
     "mark_down": (3, any_pool),
@@ -1156,7 +1271,7 @@ ACTIONS = {
     "upmap_items": (2, any_pool),
     "rm_upmap": (2, any_pool),
     "repeer": (1, any_pool),
-    "deep_scrub": (1, any_pool),
+    "deep_scrub": (1, scrub_supported),
     "reweight": (2, spare_osd),
     "primary_affinity": (1, any_pool),
     "pg_num": (1, any_pool),
@@ -1171,6 +1286,9 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawTextHelpFormatter)
     ap.add_argument("--pool", default="chaos")
+    ap.add_argument("--crimson", action="store_true",
+                    default=(os.environ.get("CRIMSON") == "1"),
+                    help="cluster runs crimson-osd (auto-detected if running)")
     ap.add_argument("--cycles", type=int, default=100, help="0 = forever")
     ap.add_argument("--duration", type=int, default=0,
                     help="stop after this many seconds, then revive and quiesce "
