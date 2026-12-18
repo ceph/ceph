@@ -55,6 +55,7 @@ public:
   void add_dirfrag(CDir *dir);
   void remove_dirfrag(CDir *dir);
   void notify_clientwriteable(CInode *in);
+  const RecoveredAnchor *get_loaded_anchor(inodeno_t ino) const;
   void notify_link(CInode *in);
   void notify_unlink(CInode *in);
   bool is_any_dirty() const { return !dirty_items.empty(); }

@@ -2028,6 +2028,8 @@ CDentry *CDir::_load_dentry(
           in->mark_dirty_rstat();
 
         in->maybe_ephemeral_rand(rand_threshold);
+        if (!undef_inode && last == CEPH_NOSNAP)
+          mdcache->attach_deferred_caps(in);
         //in->hack_accessed = false;
         //in->hack_load_stamp = ceph_clock_now();
         //num_new_inodes_loaded++;

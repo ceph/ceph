@@ -3579,6 +3579,9 @@ void Locker::handle_client_caps(const cref_t<MClientCaps> &m)
   }
 
   if (!head_in) {
+    if (mdcache->has_deferred_caps() &&
+	mdcache->open_deferred_ino(m->get_ino(), new C_MDS_RetryMessage(mds, m)))
+      return;
     if (mds->is_clientreplay()) {
       dout(7) << "handle_client_caps on unknown ino " << m->get_ino()
 	<< ", will try again after replayed client requests" << dendl;
@@ -3829,8 +3832,10 @@ void Locker::process_request_cap_release(const MDRequestRef& mdr, client_t clien
   int mseq = item.mseq;
 
   CInode *in = mdcache->get_inode(ino);
-  if (!in)
+  if (!in) {
+    mdcache->update_deferred_cap_wanted(ino, client, cap_id, wanted);
     return;
+  }
 
   if (dname.length()) {
     frag_t fg = in->pick_dirfrag(dname);
@@ -4416,6 +4421,8 @@ void Locker::_do_cap_release(client_t client, inodeno_t ino, uint64_t cap_id,
 {
   CInode *in = mdcache->get_inode(ino);
   if (!in) {
+    if (mdcache->release_deferred_cap(ino, client, cap_id))
+      return;
     dout(7) << "_do_cap_release missing ino " << ino << dendl;
     return;
   }
