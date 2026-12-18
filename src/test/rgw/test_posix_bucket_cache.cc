@@ -1031,6 +1031,69 @@ TEST_F(BucketCacheRaceEvictBlock, EvictBlockUnlinkRace)
   test_cache = nullptr;
 }
 
+/* --- PID-directory lifecycle tests --- */
+
+class BucketCacheFixturePidDir : public testing::Test, protected BucketCacheFixtureBase {
+protected:
+  void SetUp() override {
+    sf::path tp{sf::path{bucket_root} / "pid_test"};
+    sf::remove_all(tp);
+    sf::create_directory(tp);
+  }
+};
+
+TEST_F(BucketCacheFixturePidDir, DirectoryContainsPid)
+{
+  auto pid = getpid();
+  sf::path expected{sf::path{database_root} /
+    fmt::format("rgw_posix_lmdbs.{}", pid)};
+
+  {
+    BucketCache bc{&sal_driver, bucket_root, database_root};
+    ASSERT_TRUE(sf::exists(expected))
+      << "PID directory " << expected << " not created";
+    ASSERT_TRUE(sf::is_directory(expected));
+
+    /* partition subdirectories must exist inside the PID dir */
+    ASSERT_TRUE(sf::exists(expected / "part_0"));
+  }
+
+  /* after destruction the PID directory must be gone */
+  ASSERT_FALSE(sf::exists(expected))
+    << "PID directory " << expected << " not cleaned up";
+}
+
+TEST_F(BucketCacheFixturePidDir, NoOldStyleDirectory)
+{
+  sf::path old_style{sf::path{database_root} / "rgw_posix_lmdbs"};
+  {
+    BucketCache bc{&sal_driver, bucket_root, database_root};
+    ASSERT_FALSE(sf::exists(old_style))
+      << "old-style rgw_posix_lmdbs directory should not be created";
+  }
+}
+
+TEST_F(BucketCacheFixturePidDir, CacheWorksWithPidDir)
+{
+  auto pid = getpid();
+  sf::path expected{sf::path{database_root} /
+    fmt::format("rgw_posix_lmdbs.{}", pid)};
+
+  BucketCache* bc = new BucketCache{&sal_driver, bucket_root, database_root};
+
+  MockSalBucket sb{"pid_test"};
+  std::string marker{""};
+  auto f = [](const rgw_bucket_dir_entry&) -> bool { return true; };
+  int ret = bc->list_bucket(dpp, null_yield, &sb, marker, f);
+  ASSERT_EQ(ret, 0) << "list_bucket failed with PID directory";
+
+  ASSERT_TRUE(sf::exists(expected));
+
+  delete bc;
+  ASSERT_FALSE(sf::exists(expected))
+    << "PID directory not cleaned up after delete";
+}
+
 int main (int argc, char *argv[])
 {
 

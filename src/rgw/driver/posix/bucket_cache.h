@@ -14,6 +14,7 @@
 #include <string>
 #include <string_view>
 #include <sys/stat.h>
+#include <unistd.h>
 #include <mutex>
 #include <shared_mutex>
 #include <condition_variable>
@@ -536,26 +537,41 @@ struct BucketCache : public Notifiable
     int max_key_sz{0};
     MDB_dbi max_dbs_per_partition;
 
+    struct PidPathDeleter {
+      void operator()(sf::path* p) const {
+	std::error_code ec;
+	sf::remove_all(*p, ec);
+	delete p;
+      }
+    };
+    using pid_dir_ptr = std::unique_ptr<sf::path, PidPathDeleter>;
+
     struct Partition {
       std::shared_ptr<LMDBSafe::MDBEnv> env;
       boost::container::flat_map<std::string, LMDBSafe::MDBDbi> dbi_map;
       std::vector<LMDBSafe::MDBDbi> free_dbis;
       std::mutex mtx;
     };
-    std::vector<Partition> parts;
+
+    /* pid_path before parts: reverse destruction closes LMDB
+     * environments before the directory is removed */
     sf::path dbp;
+    pid_dir_ptr pid_path;
+    std::vector<Partition> parts;
 
   public:
     Lmdbs(CephContext* cct, std::string& database_root, uint8_t lmdb_count,
 	  uint32_t max_buckets)
       : cct(cct), database_root(database_root), lmdb_count(lmdb_count),
         max_dbs_per_partition((max_buckets / lmdb_count) * 5 / 4 + 16),
-        parts(lmdb_count), dbp(database_root) {
+        dbp(database_root), parts(lmdb_count) {
 
-      sf::path safe_root_path{dbp / fmt::format("rgw_posix_lmdbs")};
+      sf::path safe_root_path{dbp / fmt::format("rgw_posix_lmdbs.{}",
+						 getpid())};
       sf::create_directory(safe_root_path);
+      pid_path.reset(new sf::path(safe_root_path));
 
-      /* purge cache completely */
+      /* purge cache completely (handles PID reuse after crash) */
       for (const auto& dir_entry : sf::directory_iterator{safe_root_path}) {
 	sf::remove_all(dir_entry);
       }
