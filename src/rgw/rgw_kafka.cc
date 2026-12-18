@@ -546,6 +546,9 @@ typedef std::
         ConnectionList;
 typedef boost::lockfree::queue<message_wrapper_t*, boost::lockfree::fixed_sized<true>> MessageQueue;
 
+// Bound the extra delay before the manager picks up newly queued messages.
+constexpr auto max_kafka_idle_sleep = std::chrono::milliseconds(100);
+
 class Manager {
 public:
   const size_t max_connections;
@@ -659,6 +662,7 @@ private:
 
   void run() noexcept {
     ceph_pthread_setname("kafka_manager");
+    auto idle_sleep = std::chrono::milliseconds::zero();
     while (!stopped) {
 
       // publish all messages in the queue
@@ -699,8 +703,17 @@ private:
       }
       // sleep if no messages were received or published across all connection
       if (send_count == 0 && reply_count == 0) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(read_timeout*3));
-        // TODO: add exponential backoff to sleep time
+        const auto base_sleep = std::max(
+            std::chrono::milliseconds(1),
+            std::chrono::milliseconds(read_timeout) * 3);
+        const auto sleep_time = std::max(idle_sleep, base_sleep);
+        const auto max_idle_sleep = std::max(
+            base_sleep, max_kafka_idle_sleep);
+
+        std::this_thread::sleep_for(sleep_time);
+        idle_sleep = std::min(sleep_time * 2, max_idle_sleep);
+      } else {
+        idle_sleep = std::chrono::milliseconds::zero();
       }
     }
   }
