@@ -2115,6 +2115,148 @@ TEST(FSCrypt, ZeroCopyAsyncCloseWhileGateQueued)
   ceph_shutdown(cmount);
 }
 
+/**
+ * Gate-before-caps on ZeroCopy + caps-before-gate on classic can deadlock
+ * under an Fs revoke from a second client (tracker review on 73781): the ZC
+ * owner waits in get_caps(Fw) while classic writers hold Fw/Fr waiting for
+ * the gate. Use aligned 4 KiB writes so the hang does not need RMW Fr.
+ */
+TEST(FSCrypt, MixedClassicZcWriteCapRevoke)
+{
+  struct ceph_mount_info* cmount_w = nullptr;
+  fscrypt_mount_no_oc(&cmount_w);
+  struct ceph_mount_info* cmount_g = nullptr;
+  fscrypt_mount_no_oc(&cmount_g);
+
+  UserPerm* perms_w = ceph_mount_perms(cmount_w);
+  UserPerm* perms_g = ceph_mount_perms(cmount_g);
+  Inode* root_w = nullptr;
+  Inode* root_g = nullptr;
+  ASSERT_EQ(0, ceph_ll_lookup_root(cmount_w, &root_w));
+  ASSERT_EQ(0, ceph_ll_lookup_root(cmount_g, &root_g));
+
+  const char* filename = "mixed_classic_zc_revoke";
+  Inode* file_w = nullptr;
+  Fh* fh_w = nullptr;
+  struct ceph_statx stx;
+  ASSERT_EQ(0, ceph_ll_create(cmount_w, root_w, filename, 0666,
+                              O_RDWR | O_CREAT | O_TRUNC, &file_w, &fh_w, &stx,
+                              0, 0, perms_w));
+
+  Inode* file_g = nullptr;
+  ASSERT_EQ(0, ceph_ll_lookup(cmount_g, root_g, filename, &file_g, &stx, 0, 0,
+                              perms_g));
+
+  constexpr size_t block = 4096;
+  std::atomic<bool> stop{false};
+  std::atomic<uint64_t> classic_done{0};
+  std::atomic<uint64_t> zc_done{0};
+
+  std::thread getattr_thr([&] {
+    while (!stop.load(std::memory_order_relaxed)) {
+      struct ceph_statx gstx;
+      (void)ceph_ll_getattr(cmount_g, file_g, &gstx, CEPH_STATX_SIZE, 0,
+                            perms_g);
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+  });
+
+  auto classic_worker = [&] {
+    std::string buf(block, 'C');
+    uint64_t i = 0;
+    while (!stop.load(std::memory_order_relaxed)) {
+      const int64_t off = static_cast<int64_t>((i++ % 8) * block);
+      const int r = ceph_ll_write(cmount_w, fh_w, off, block, buf.data());
+      if (r == static_cast<int>(block)) {
+        classic_done.fetch_add(1, std::memory_order_relaxed);
+      }
+    }
+  };
+
+  auto zc_worker = [&] {
+    uint64_t i = 0;
+    while (!stop.load(std::memory_order_relaxed)) {
+      ceph_bufferlist* wbl = ceph_bufferlist_alloc(block);
+      if (!wbl) {
+        continue;
+      }
+      struct iovec wiov[1];
+      if (ceph_bufferlist_to_iovec(wbl, wiov, 1) != 1) {
+        ceph_bufferlist_put(wbl);
+        continue;
+      }
+      memset(wiov[0].iov_base, 'Z', block);
+      ZcWait wait;
+      struct ceph_io_completion comp{zc_io_cb, &wait};
+      const int64_t off = static_cast<int64_t>((i++ % 8) * block);
+      if (ceph_ll_async_write(cmount_w, fh_w, off, wbl, 0, &comp) != 0) {
+        continue;
+      }
+      if (!wait.wait_for(std::chrono::seconds(20))) {
+        // Stall: leave stop for the watchdog; do not spin forever.
+        break;
+      }
+      if (wait.result == static_cast<int64_t>(block)) {
+        zc_done.fetch_add(1, std::memory_order_relaxed);
+      }
+    }
+  };
+
+  std::vector<std::thread> writers;
+  writers.emplace_back(classic_worker);
+  writers.emplace_back(classic_worker);
+  writers.emplace_back(zc_worker);
+  writers.emplace_back(zc_worker);
+
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(30);
+  uint64_t last_total = 0;
+  auto last_progress = std::chrono::steady_clock::now();
+  bool hung = false;
+  while (std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::seconds(1));
+    const uint64_t total =
+        classic_done.load(std::memory_order_relaxed) +
+        zc_done.load(std::memory_order_relaxed);
+    if (total > last_total) {
+      last_total = total;
+      last_progress = std::chrono::steady_clock::now();
+    } else if (std::chrono::steady_clock::now() - last_progress >
+               std::chrono::seconds(12)) {
+      hung = true;
+      break;
+    }
+  }
+
+  stop.store(true, std::memory_order_relaxed);
+  if (hung) {
+    // Deadlocked writers sit in get_caps / acquire_fscrypt_write_gate and will
+    // never observe stop. Detach so the assertion can fail the test cleanly.
+    for (auto& t : writers) {
+      t.detach();
+    }
+    getattr_thr.detach();
+    EXPECT_FALSE(hung) << "no write progress for 12s with classic+ZC writers "
+                          "under getattr revoke (classic_done="
+                       << classic_done.load()
+                       << " zc_done=" << zc_done.load() << ")";
+    return;
+  }
+
+  for (auto& t : writers) {
+    t.join();
+  }
+  getattr_thr.join();
+
+  EXPECT_GT(classic_done.load(), 0u);
+  EXPECT_GT(zc_done.load(), 0u);
+
+  ASSERT_EQ(0, ceph_ll_close(cmount_w, fh_w));
+  ASSERT_EQ(0, ceph_ll_unlink(cmount_w, root_w, filename, perms_w));
+  ceph_shutdown(cmount_w);
+  ceph_shutdown(cmount_g);
+}
+
 #endif
 
 int main(int argc, char **argv)
