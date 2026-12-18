@@ -71,9 +71,12 @@ Release branches need that backported first.
 Where packages get published differs per site. `upload-packages` runs a Task
 the site installs in its cluster and names with `upload-task` and
 `upload-task-namespace`. It gets `packages-url`, `packages-digest`,
-`package-type`, `distro`, `branch`, `sha1` and `version`. It sets `REPO_URL`
-and `REPO_FILE_URL` (a `.repo` file, passed to the Containerfile as
-`CUSTOM_CEPH_REPO_URL`).
+`package-type`, `distro`, `branch`, `sha1`, `version` and `force`. It sets
+`REPO_URL` and `REPO_FILE_URL` (a `.repo` file, passed to the Containerfile
+as `CUSTOM_CEPH_REPO_URL`).
+
+A commit that is already published should be left alone unless `force` is
+`"true"`: jobs may be installing from it.
 
 ## Compiler cache
 

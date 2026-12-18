@@ -103,6 +103,12 @@ spec:
       type: string
       description: Namespace of that Task.
       default: ""
+    - name: force
+      type: string
+      description: >-
+        "true" republishes a commit that is already published. Passed to the
+        upload Task.
+      default: "false"
     - name: container
       type: string
       description: >-
@@ -319,6 +325,8 @@ spec:
           value: $(tasks.clone-repository.results.commit)
         - name: version
           value: $(tasks.source-distribution.results.version)
+        - name: force
+          value: $(params.force)
       taskRef:
         resolver: cluster
         params:
