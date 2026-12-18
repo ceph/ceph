@@ -8,6 +8,7 @@
 #   build                 build-with-container.py -e rpm or -e debs
 #   upload-packages       publish the packages as a repository (site task)
 #   container             the Ceph image from container/Containerfile
+#   scan-container        known flaws in that image
 #
 # Every task runs as a pod. Run the pipeline through the Tekton git resolver
 # or from a Pipelines as Code PipelineRun. Tekton Chains signs and attests
@@ -365,3 +366,17 @@ spec:
             value: quay.io/konflux-ci/tekton-catalog/task-buildah-oci-ta:0.16.1@sha256:96ca0d6abad87d3800141592e5f872c50b8836cb2d33f2e1dd12e2ffa964a12c
           - name: kind
             value: task
+
+    - name: scan-container
+      params:
+        - name: image
+          value: $(tasks.container.results.IMAGE_REF)
+      taskRef:
+        resolver: git
+        params:
+          - name: url
+            value: $(params.tasks-url)
+          - name: revision
+            value: $(params.tasks-revision)
+          - name: pathInRepo
+            value: .tekton/tasks/ceph-scan-image.yaml

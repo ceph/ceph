@@ -13,6 +13,7 @@ Builds Ceph packages and the Ceph container image on
 | `build` | Runs `build-with-container.py --no-container -e rpm` or `-e debs`. Pushes the packages and an SBOM as one OCI artifact. |
 | `upload-packages` | Optional. Publishes the packages as a repository. Supplied by the site. |
 | `container` | Optional. Builds `container/Containerfile` from that repository. |
+| `scan-container` | Lists known flaws in that image that have a fix (trivy). Never fails the run. |
 
 Tekton Chains signs and attests the packages, the build image and the
 container image.
