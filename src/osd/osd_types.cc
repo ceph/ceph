@@ -3283,8 +3283,9 @@ bool pg_stat_t::is_acting_osd(int32_t osd, bool primary) const
 void pg_stat_t::adopt_scrub_checked_stats(const object_stat_sum_t& scrubbed)
 {
   // Assigning the whole scrubbed collection would reset to zero the
-  // members that a scrub does not recompute: the pool and cluster sums of
-  // the cumulative counters would go backwards, and a shallow scrub would
+  // members that a scrub does not recompute (see
+  // copy_primary_maintained_stats()): the pool and cluster sums of the
+  // cumulative counters would go backwards, and a shallow scrub would
   // drop the deep scrub errors found earlier. The scrubbed collection
   // does hold some I/O counts: via stats_of_handled_objects() it
   // accumulates the full delta_stats of writes to already-scrubbed
@@ -3308,6 +3309,42 @@ void pg_stat_t::adopt_scrub_checked_stats(const object_stat_sum_t& scrubbed)
   hitset_bytes_stats_invalid = false;
   pin_stats_invalid = false;
   manifest_stats_invalid = false;
+}
+
+void pg_stat_t::copy_primary_maintained_stats(const pg_stat_t& o)
+{
+  auto& sum = stats.sum;
+  const auto& osum = o.stats.sum;
+  sum.num_rd = osum.num_rd;
+  sum.num_rd_kb = osum.num_rd_kb;
+  sum.num_wr = osum.num_wr;
+  sum.num_wr_kb = osum.num_wr_kb;
+  sum.num_objects_recovered = osum.num_objects_recovered;
+  sum.num_bytes_recovered = osum.num_bytes_recovered;
+  sum.num_keys_recovered = osum.num_keys_recovered;
+  sum.num_flush = osum.num_flush;
+  sum.num_flush_kb = osum.num_flush_kb;
+  sum.num_evict = osum.num_evict;
+  sum.num_evict_kb = osum.num_evict_kb;
+  sum.num_promote = osum.num_promote;
+  sum.num_objects_repaired = osum.num_objects_repaired;
+  sum.num_objects_migrated = osum.num_objects_migrated;
+  sum.num_bytes_migrated = osum.num_bytes_migrated;
+
+  // only maintained by emit_scrub_result(), and only recomputed by a deep
+  // scrub
+  sum.num_scrub_errors = osum.num_scrub_errors;
+  sum.num_shallow_scrub_errors = osum.num_shallow_scrub_errors;
+  sum.num_deep_scrub_errors = osum.num_deep_scrub_errors;
+  sum.num_large_omap_objects = osum.num_large_omap_objects;
+  sum.num_omap_bytes = osum.num_omap_bytes;
+  sum.num_omap_keys = osum.num_omap_keys;
+
+  last_scrub_duration = o.last_scrub_duration;
+  scrub_duration = o.scrub_duration;
+  objects_scrubbed = o.objects_scrubbed;
+  objects_trimmed = o.objects_trimmed;
+  snaptrim_duration = o.snaptrim_duration;
 }
 
 void pg_stat_t::dump(Formatter *f) const
