@@ -13092,10 +13092,14 @@ int Client::WriteEncMgr::read_modify_write(Context *_iofinish)
 {
   get();
   // Gate stays held through OSD write completion so a following RMW cannot
-  // read a stale block. Objecter completes without client_lock; drop via
-  // finisher (see drop_fscrypt_write_gate(false)).
+  // read a stale block. Objecter completes without client_lock; async and
+  // error paths drop via finisher here. Sync success keeps the gate until
+  // _write_success() updates in->size (see Client::_write): otherwise the
+  // next waiter can RMW with a stale size and overwrite this write's bytes.
   iofinish = new LambdaContext([this, _iofinish](int r) {
-    this->drop_fscrypt_write_gate(false);
+    if (async || r < 0) {
+      this->drop_fscrypt_write_gate(false);
+    }
     this->put();
     if(_iofinish) {
       _iofinish->complete(r);
@@ -13648,6 +13652,10 @@ success:
   // do not get here if non-blocking caller (onfinish != nullptr)
   ldout(cct, 10) << " _write_filer_succeess" << dendl;
   r = _write_success(f, start, fpos, request_offset, request_size, enc_mgr->get_ofs(), enc_mgr->get_size(), in, enc_mgr->encrypted());
+  // Sync encrypted writers: drop the FSCrypt gate only after size /
+  // effective_size are updated. Async still drops from WriteEncMgr's
+  // iofinish (see read_modify_write).
+  enc_mgr->drop_fscrypt_write_gate(true);
   if (enc_mgr->encrypted()) {
     logger->tinc(l_c_fscrypt_wr_lat, mono_clock_now() - start);
   }
