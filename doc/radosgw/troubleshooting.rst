@@ -29,20 +29,25 @@ On systemd-based deployments, inspect the unit status for more detail::
 HTTP Request Errors
 ===================
 
-Start with the ``radosgw`` daemon log under ``/var/log/ceph``. A 500
-response usually means the embedded frontend accepted the HTTP request but
-the gateway failed while handling it, or that no healthy ``radosgw``
-process is listening on the configured endpoint. Confirm the daemon is
-running and that clients are connecting to the Beast (or Civetweb) port
-configured in ``rgw_frontends``.
+Start with the ``radosgw`` daemon log under ``/var/log/ceph`` (for example
+``ceph-client.rgw.*.log``). If you terminate TLS or HTTP in front of the
+daemon (for example NGINX or HAProxy), check both the proxy access/error logs
+and the gateway logs.
+
+A 5xx response usually means the embedded frontend accepted the HTTP request
+but the gateway failed while handling it, or that no healthy ``radosgw``
+process is listening on the configured endpoint. Confirm the gateway service
+is running (see :ref:`rados-operating-daemons`) and that clients are connecting
+to the Beast port configured in ``rgw_frontends``. While the daemon is up,
+``ceph --admin-daemon <socket> help`` lists in-process diagnostics (see below).
 
 
 Crashed ``radosgw`` process
 ===========================
 
 If the ``radosgw`` process dies, clients typically see connection
-failures or HTTP 500 responses from the gateway itself. Restarting
-``radosgw`` restores service once the process is healthy again.
+failures or HTTP 5xx responses from the gateway itself. Restart the gateway
+service (see :ref:`rados-operating-daemons`) to restore availability.
 
 To diagnose the crash, check the log in ``/var/log/ceph`` and/or the core
 file (if one was generated). The daemon admin socket (see below) is only
