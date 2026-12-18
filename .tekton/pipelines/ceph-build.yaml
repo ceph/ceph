@@ -2,7 +2,8 @@
 # distro. The tasks follow the stages of the ceph-dev-pipeline Jenkins job:
 #
 #   clone-repository      checkout
-#   builder-container     the build image from Dockerfile.build
+#   builder-image         name the build image and look for it
+#   builder-container     the build image from Dockerfile.build, if missing
 #   source-distribution   make-dist
 #   build                 build-with-container.py -e rpm or -e debs
 #   upload-packages       publish the packages as a repository (site task)
@@ -39,12 +40,15 @@ spec:
       description: rpm or deb.
     - name: base-image
       type: string
-      description: Distro image the build image starts from. Pin it by digest.
+      description: >-
+        Distro image the build image starts from. A tag is resolved to a
+        digest when the run starts.
     - name: ociStorage
       type: string
       description: >-
         registry/repository:tag for everything the build stores. Suffixes are
-        added to the tag: .git, .builder, .dist, .packages, .container.
+        added to the tag: .git, .dist, .packages, .container. Build images
+        go in the same repository as builder-<distro>-<week>-<hash>.
     - name: builder-build-args
       type: array
       description: >-
@@ -106,7 +110,7 @@ spec:
       default: "false"
     - name: container-base-image
       type: string
-      description: FROM_IMAGE for container/Containerfile. Pin it by digest.
+      description: FROM_IMAGE for container/Containerfile.
       default: ""
     - name: container-build-args
       type: array
@@ -157,19 +161,49 @@ spec:
           - name: kind
             value: task
 
+    - name: builder-image
+      params:
+        - name: git-url
+          value: $(params.git-url)
+        - name: revision
+          value: $(params.revision)
+        - name: base-image
+          value: $(params.base-image)
+        - name: build-args
+          value:
+            - CEPH_BASE_BRANCH=$(params.branch)
+            - $(params.builder-build-args[*])
+        - name: ociStorage
+          value: $(params.ociStorage)
+        - name: name
+          value: builder-$(params.distro)
+      taskRef:
+        resolver: git
+        params:
+          - name: url
+            value: $(params.tasks-url)
+          - name: revision
+            value: $(params.tasks-revision)
+          - name: pathInRepo
+            value: .tekton/tasks/ceph-builder-image.yaml
+
     - name: builder-container
       runAfter:
         - clone-repository
+      when:
+        - input: $(tasks.builder-image.results.exists)
+          operator: in
+          values: ["false"]
       params:
         - name: IMAGE
-          value: $(params.ociStorage).builder
+          value: $(tasks.builder-image.results.image)
         - name: DOCKERFILE
           value: Dockerfile.build
         - name: CONTEXT
           value: .
         - name: BUILD_ARGS
           value:
-            - DISTRO=$(params.base-image)
+            - DISTRO=$(tasks.builder-image.results.base-image)
             - CEPH_BASE_BRANCH=$(params.branch)
             - $(params.builder-build-args[*])
         - name: COMMIT_SHA
@@ -190,12 +224,29 @@ spec:
           - name: kind
             value: task
 
+    # Runs whether builder-container built the image or was skipped.
+    - name: builder-image-ref
+      runAfter:
+        - builder-container
+      params:
+        - name: image
+          value: $(tasks.builder-image.results.image)
+      taskRef:
+        resolver: git
+        params:
+          - name: url
+            value: $(params.tasks-url)
+          - name: revision
+            value: $(params.tasks-revision)
+          - name: pathInRepo
+            value: .tekton/tasks/ceph-builder-image.yaml
+
     - name: source-distribution
       params:
         - name: SOURCE_ARTIFACT
           value: $(tasks.clone-repository.results.SOURCE_ARTIFACT)
         - name: builder-image
-          value: $(tasks.builder-container.results.IMAGE_REF)
+          value: $(tasks.builder-image-ref.results.ref)
         - name: tags-url
           value: $(params.tags-url)
         - name: ociStorage
@@ -216,7 +267,7 @@ spec:
         - name: DIST_ARTIFACT
           value: $(tasks.source-distribution.results.DIST_ARTIFACT)
         - name: builder-image
-          value: $(tasks.builder-container.results.IMAGE_REF)
+          value: $(tasks.builder-image-ref.results.ref)
         - name: distro
           value: $(params.distro)
         - name: package-type

@@ -1,23 +1,31 @@
 # Tekton pipeline for Ceph builds
 
-A [Konflux](https://konflux-ci.dev) / Tekton pipeline that builds Ceph
-packages and the Ceph container image. Its tasks follow the stages of the
-`ceph-dev-pipeline` Jenkins job, and every task runs as a pod:
+Builds Ceph packages and the Ceph container image on
+[Konflux](https://konflux-ci.dev) or plain Tekton. Same stages as the
+`ceph-dev-pipeline` Jenkins job. Every task is a pod.
 
 | Task | What it does |
 |---|---|
-| `clone-repository` | Clones Ceph with full history (Konflux `git-clone-oci-ta`). |
-| `builder-container` | Builds the build image from `Dockerfile.build` (Konflux `buildah-oci-ta`). |
-| `source-distribution` | Runs `make-dist` in the build image (`tasks/ceph-source-dist.yaml`). |
-| `build` | Runs `build-with-container.py --no-container -e rpm` or `-e debs` in the build image and pushes the packages and an SBOM as one OCI artifact (`tasks/ceph-build-packages.yaml`). |
+| `clone-repository` | Clones Ceph with full history. |
+| `builder-image` | Names the build image and looks for it in the registry. |
+| `builder-container` | Builds the build image from `Dockerfile.build`. Skipped when it is already there. |
+| `source-distribution` | Runs `make-dist`. |
+| `build` | Runs `build-with-container.py --no-container -e rpm` or `-e debs`. Pushes the packages and an SBOM as one OCI artifact. |
 | `upload-packages` | Optional. Publishes the packages as a repository. Supplied by the site. |
 | `container` | Optional. Builds `container/Containerfile` from that repository. |
 
-Tekton Chains signs and attests the package artifact, the build image and
-the container image (the `*IMAGE_URL` / `*IMAGE_DIGEST` results).
+Tekton Chains signs and attests the packages, the build image and the
+container image.
 
-Nothing in here names a registry, a cache or a cluster. A site passes them
-as parameters; see `pipelines/ceph-build.yaml` for the list.
+No registry, cache or cluster is named in here. A site passes them as
+parameters; `pipelines/ceph-build.yaml` lists them.
+
+## The build image
+
+One build image is kept per distro, per week, per set of inputs: the base
+image, the build arguments and the files `Dockerfile.build` copies in
+(`_CONTAINER_SOURCES` in `build-with-container.py`). Its tag is
+`builder-<distro>-<week>-<hash>`. Runs with the same inputs share it.
 
 ## Running it
 
@@ -38,7 +46,7 @@ spec:
     - {name: revision, value: <commit>}
     - {name: distro, value: rocky10}
     - {name: package-type, value: rpm}
-    - {name: base-image, value: <rocky 10 image, by digest>}
+    - {name: base-image, value: <rocky 10 image>}
     - {name: bwc-args, value: "-R--with=tcmalloc -R--without=dwz"}
     - {name: ociStorage, value: <registry>/<repository>:<commit>.rocky10}
   taskRunTemplate:
@@ -51,24 +59,23 @@ spec:
             requests: {cpu: "16", memory: 64Gi}
 ```
 
-`tasks-url` and `tasks-revision` say where the pipeline reads its two own
-tasks from; set them when running from a fork or a branch.
+`tasks-url` and `tasks-revision` say where the pipeline reads its own tasks
+from. Set them when running from a fork or a branch.
 
-`build` needs `build-with-container.py --no-container` in the commit it
-builds, so a release branch can be built this way once that option is
-backported to it.
+The commit being built needs `build-with-container.py --no-container`.
+Release branches need that backported first.
 
 ## The upload task
 
-Where packages get published differs per site, so `upload-packages` runs a
-Task the site installs in its cluster and names with the `upload-task` and
-`upload-task-namespace` parameters. The Task receives `packages-url`,
-`packages-digest`, `package-type`, `distro`, `branch`, `sha1` and `version`,
-and sets two results: `REPO_URL`, and `REPO_FILE_URL` (a `.repo` file, which
-the `container` task passes to the Containerfile as `CUSTOM_CEPH_REPO_URL`).
+Where packages get published differs per site. `upload-packages` runs a Task
+the site installs in its cluster and names with `upload-task` and
+`upload-task-namespace`. It gets `packages-url`, `packages-digest`,
+`package-type`, `distro`, `branch`, `sha1` and `version`. It sets `REPO_URL`
+and `REPO_FILE_URL` (a `.repo` file, passed to the Containerfile as
+`CUSTOM_CEPH_REPO_URL`).
 
 ## Compiler cache
 
 `sccache=true` compiles through an S3 bucket. The packages then contain
-objects from earlier builds, which the provenance of this build does not
-cover. Use it for development builds only.
+objects from earlier builds, which this build's provenance does not cover.
+Development builds only.
