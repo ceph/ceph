@@ -14750,16 +14750,13 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       goto reply_no_propose;
     }
     if (vno >= OSDMap::POOL_MIGRATION_MIN_COMPAT_CLIENT &&
-        !osdmap.test_flag(CEPH_OSDMAP_REQUIRE_POOL_MIGRATION) &&
-        newmap.require_osd_release < OSDMap::POOL_MIGRATION_MIN_COMPAT_CLIENT) {
-      // monitors and OSDs of an earlier release would still admit the
-      // clients this turns away
-      ss << "cannot require clients that can follow a pool migration before "
-         << "require_osd_release is "
-         << OSDMap::POOL_MIGRATION_MIN_COMPAT_CLIENT
-         << "; finish the upgrade first";
-      err = -EPERM;
-      goto reply_no_propose;
+        !osdmap.test_flag(CEPH_OSDMAP_REQUIRE_POOL_MIGRATION)) {
+      if (auto why = why_cannot_require_pool_migration(osdmap, pending_inc);
+          !why.empty()) {
+        ss << why;
+        err = -EPERM;
+        goto reply_no_propose;
+      }
     }
     bool sure = false;
     cmd_getval(cmdmap, "yes_i_really_mean_it", sure);
@@ -16584,18 +16581,8 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
         goto reply_no_propose;
       }
 
-      if (!osdmap.test_flag(CEPH_OSDMAP_REQUIRE_POOL_MIGRATION)) {
-        ss << "clients that can't follow a pool migration are still admitted. "
-           << "Run 'ceph osd set-require-min-compat-client "
-           << OSDMap::POOL_MIGRATION_MIN_COMPAT_CLIENT
-           << "' before migrating a pool";
-        err = -EPERM;
-        goto reply_no_propose;
-      }
-
-      if (osdmap.require_osd_release < ceph_release_t::vampire) {
-        ss << "All OSDs must be upgraded to vampire or "
-           << "later before using pool migration";
+      if (auto why = why_pool_migration_refused(osdmap); !why.empty()) {
+        ss << why;
         err = -EPERM;
         goto reply_no_propose;
       }
@@ -19642,6 +19629,35 @@ string OSDMonitor::num_zones_upgrade_hint()
   out << "the upgrade is committed with 'ceph osd require-osd-release "
       << NUM_ZONES_RELEASE << "'";
   return out.str();
+}
+
+string OSDMonitor::why_pool_migration_refused(const OSDMap& osdmap)
+{
+  std::ostringstream out;
+  if (!osdmap.stretch_zones()) {
+    out << "every monitor and OSD must support pool migration before it is "
+        << "used: " << num_zones_upgrade_hint();
+  } else if (!osdmap.test_flag(CEPH_OSDMAP_REQUIRE_POOL_MIGRATION)) {
+    out << "clients that can't follow a pool migration are still admitted. "
+        << "Run 'ceph osd set-require-min-compat-client "
+        << OSDMap::POOL_MIGRATION_MIN_COMPAT_CLIENT
+        << "' before migrating a pool";
+  }
+  return out.str();
+}
+
+string OSDMonitor::why_cannot_require_pool_migration(
+  const OSDMap& osdmap, const OSDMap::Incremental& pending_inc)
+{
+  // monitors and OSDs without POOL_MIGRATION would still admit the clients
+  // this turns away
+  if (osdmap.stretch_zones() ||
+      pending_inc.new_require_osd_release >= NUM_ZONES_RELEASE) {
+    return {};
+  }
+  return "cannot require clients that can follow a pool migration before "
+    "every monitor and OSD supports it; finish the upgrade first: " +
+    num_zones_upgrade_hint();
 }
 
 map<string, string> OSDMonitor::stretch_mode_defaults_at_commit(

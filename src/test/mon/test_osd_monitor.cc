@@ -1965,3 +1965,95 @@ TEST(OSDMonitorJoinTest, WhyOsdCannotJoin) {
   EXPECT_EQ("is of a release before vampire",
             OSDMonitor::why_osd_cannot_join(umbrella, v, true));
 }
+
+// Pool migration is gated on feature bit 54 (POOL_MIGRATION), which every
+// monitor and OSD has once the upgrade to pools over zones is committed, and
+// not on a release: a release that backports pool migration commits that
+// upgrade at its own release, and keeps its migrations across an upgrade
+class OSDMonitorPoolMigrationTest : public ::testing::Test {
+protected:
+  unique_ptr<CephContext> cct;
+
+  void SetUp() override {
+    cct.reset(new CephContext(CEPH_ENTITY_TYPE_MON));
+    g_ceph_context = cct.get();
+    common_init_finish(g_ceph_context);
+  }
+
+  void TearDown() override {
+    g_ceph_context = nullptr;
+  }
+
+  void make_map(OSDMap& m, ceph_release_t release, bool stretch_zones,
+                bool require_pool_migration,
+                ceph_release_t min_compat_client = ceph_release_t::reef) {
+    uuid_d fsid;
+    m.build_simple(g_ceph_context, 1, fsid, 3);
+    OSDMap::Incremental inc(m.get_epoch() + 1);
+    inc.fsid = m.get_fsid();
+    inc.new_require_osd_release = release;
+    inc.new_require_min_compat_client = min_compat_client;
+    inc.new_flags = m.get_flags() &
+      ~(CEPH_OSDMAP_STRETCH_ZONES | CEPH_OSDMAP_REQUIRE_POOL_MIGRATION);
+    if (stretch_zones) {
+      inc.new_flags |= CEPH_OSDMAP_STRETCH_ZONES;
+    }
+    if (require_pool_migration) {
+      inc.new_flags |= CEPH_OSDMAP_REQUIRE_POOL_MIGRATION;
+    }
+    ASSERT_EQ(0, m.apply_incremental(inc));
+  }
+};
+
+// Test osd pool migrate is refused until the upgrade is committed, and
+// allowed once it is, whatever require_osd_release is
+TEST_F(OSDMonitorPoolMigrationTest, MigrateNeedsUpgradeCommitted) {
+  const auto hint = OSDMonitor::num_zones_upgrade_hint();
+  for (auto release : {ceph_release_t::umbrella, ceph_release_t::vampire}) {
+    SCOPED_TRACE(release);
+    OSDMap before;
+    make_map(before, release, false, true);
+    EXPECT_NE(string::npos,
+              OSDMonitor::why_pool_migration_refused(before).find(hint));
+    OSDMap committed;
+    make_map(committed, release, true, true);
+    EXPECT_EQ("", OSDMonitor::why_pool_migration_refused(committed));
+  }
+}
+
+// Test osd pool migrate names the command that requires clients that can
+// follow a migration once the upgrade is committed, and the upgrade before
+TEST_F(OSDMonitorPoolMigrationTest, MigrateNeedsClientRequirement) {
+  OSDMap committed;
+  make_map(committed, ceph_release_t::umbrella, true, false);
+  EXPECT_NE(string::npos, OSDMonitor::why_pool_migration_refused(committed)
+              .find("ceph osd set-require-min-compat-client"));
+  OSDMap before;
+  make_map(before, ceph_release_t::umbrella, false, false);
+  EXPECT_NE(string::npos, OSDMonitor::why_pool_migration_refused(before)
+              .find(OSDMonitor::num_zones_upgrade_hint()));
+}
+
+// Test clients that can follow a pool migration can be required once the
+// upgrade is committed, or in the update that commits it, whatever
+// require_osd_release is
+TEST_F(OSDMonitorPoolMigrationTest, RequireClientsNeedsUpgradeCommitted) {
+  for (auto release : {ceph_release_t::umbrella, ceph_release_t::vampire}) {
+    SCOPED_TRACE(release);
+    OSDMap before;
+    make_map(before, release, false, false);
+    OSDMap::Incremental pending(before.get_epoch() + 1);
+    EXPECT_NE(string::npos,
+              OSDMonitor::why_cannot_require_pool_migration(before, pending)
+                .find("finish the upgrade first"));
+    OSDMap committed;
+    make_map(committed, release, true, false);
+    EXPECT_EQ("", OSDMonitor::why_cannot_require_pool_migration(committed,
+                                                                 pending));
+  }
+  OSDMap before;
+  make_map(before, ceph_release_t::umbrella, false, false);
+  OSDMap::Incremental commit(before.get_epoch() + 1);
+  commit.new_require_osd_release = ceph_release_t::vampire;
+  EXPECT_EQ("", OSDMonitor::why_cannot_require_pool_migration(before, commit));
+}
