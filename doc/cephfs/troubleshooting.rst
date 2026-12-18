@@ -588,8 +588,7 @@ information as possible. Especially important information:
 * Any backtraces in the ceph logs from crashes
 
 If you are satisfied that you have found a bug, please file it on `the bug
-tracker`. For more general queries, please write to the `ceph-users mailing
-list`.
+tracker`_. For more general queries, write to the ceph-users mailing list or
+use one of the other channels listed in :ref:`Get Involved <Get Involved>`.
 
 .. _the bug tracker: http://tracker.ceph.com
-.. _ceph-users mailing list:  http://lists.ceph.com/listinfo.cgi/ceph-users-ceph.com/
