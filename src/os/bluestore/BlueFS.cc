@@ -3654,8 +3654,6 @@ void BlueFS::_compact_log_async_LD_LNF_D() //also locks FW for new_writer
   // update log's writer
   log.writer->set_pos(log.writer->file->fnode.size);
   vselector->add_usage(log_file->vselector_hint, log_file->fnode);
-  // and unlock
-  log.lock.unlock();
 
   // we're mostly done
   dout(10) << __func__ << " log extents " << log_file->fnode.extents << dendl;
@@ -3677,6 +3675,8 @@ void BlueFS::_compact_log_async_LD_LNF_D() //also locks FW for new_writer
   ceph_assert(old_forbidden == true);
   //to wake up if someone was in need of expanding log
   log_cond.notify_all();
+  // and unlock
+  log.lock.unlock();
 
   // 6.2 Release the new log writer
   _close_writer(new_log_writer);
