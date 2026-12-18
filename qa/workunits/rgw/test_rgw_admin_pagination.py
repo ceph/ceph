@@ -252,10 +252,11 @@ class TestRGWAdminBucket(unittest.TestCase):
         self._test_original_bucket_list(stats=True)
 
     def test_global_bucket_list_invalid_marker(self) -> None:
-        with self.assertRaises(requests.HTTPError) as error:
-            self._get_url('/admin/bucket', {'max-entries': 20,
-                                            'marker': 'not-a-cursor'})
-        self.assertEqual(error.exception.response.status_code, 400)
+        for marker in ('not-a-cursor', '123', '00', 'zz', '6162'):
+            with self.subTest(marker=marker):
+                with self.assertRaises(requests.HTTPError) as error:
+                    self._get_url('/admin/bucket', {'max-entries': 20, 'marker': marker})
+                self.assertEqual(error.exception.response.status_code, 400)
 
     def test_global_bucket_list(self) -> None:
         # Global listings follow metadata order. A marker is not a bucket name.
@@ -283,7 +284,8 @@ class TestRGWAdminBucket(unittest.TestCase):
                         self.assertNotIn('marker', page)
                         break
                     marker = page['marker']
-                    self.assertTrue(marker)
+                    # Repeated URL decoding must preserve the continuation.
+                    self.assertRegex(marker, r'^[A-Za-z0-9._~-]+$')
                     self.assertNotIn(marker, markers)
                     markers.add(marker)
                     params['marker'] = marker

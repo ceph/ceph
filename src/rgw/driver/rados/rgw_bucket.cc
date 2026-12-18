@@ -9,6 +9,7 @@
 #include "rgw_tag_s3.h"
 
 #include "rgw_bucket.h"
+#include "rgw_hex.h"
 #include "rgw_op.h"
 #include "rgw_bucket_sync.h"
 
@@ -2284,7 +2285,17 @@ int RGWBucketAdminOp::info(rgw::sal::Driver* driver,
   } else {
     constexpr uint64_t max_keys = 1000;
     void* handle = nullptr;
-    ret = driver->meta_list_keys_init(dpp, "bucket", op_state.marker, &handle);
+    // Metadata cursors contain literal escapes such as "%3a". Keep them
+    // opaque across clients and proxies that URL-decode query parameters.
+    const auto& marker = op_state.marker;
+    std::string cursor(marker.size() / 2, '\0');
+    if (marker.size() % 2 != 0 ||
+        hex_to_buf(marker.c_str(), cursor.data(), cursor.size()) !=
+            static_cast<int>(cursor.size()) ||
+        cursor.find('\0') != std::string::npos) {
+      return -EINVAL;
+    }
+    ret = driver->meta_list_keys_init(dpp, "bucket", cursor, &handle);
     if (ret < 0) {
       return ret;
     }
@@ -2338,7 +2349,9 @@ int RGWBucketAdminOp::info(rgw::sal::Driver* driver,
       encode_json("truncated", truncated, formatter);
       encode_json("count", count, formatter);
       if (truncated) {
-        encode_json("marker", driver->meta_get_marker(handle), formatter);
+        std::string next;
+        buf_to_hex(driver->meta_get_marker(handle), std::back_inserter(next));
+        encode_json("marker", next, formatter);
       }
       formatter->close_section(); // result
     }
