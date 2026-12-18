@@ -7,7 +7,7 @@
   last stripe unit of an object to be improperly overwritten with zeros. Fast EC
   pools, Replicated pools, krbd, and RGW were not affected.
 
-* RBD: The ``rbd`` CLI accepts ``--literal-image-name`` when running the
+* RBD: The ``rbd`` CLI accepts ``--image-name <name>`` when running the
   following commands and their aliases: ``bench``, ``children``, ``clone``,
   ``config image get``, ``config image list``, ``config image remove``,
   ``config image set``, ``copy``, ``deep copy``, ``diff``, ``disk-usage``,

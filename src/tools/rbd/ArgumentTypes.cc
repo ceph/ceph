@@ -205,9 +205,8 @@ static void add_image_name_options(po::options_description *opt,
   add_image_option(opt, modifier);
   if (literal_name_supported && modifier != ARGUMENT_MODIFIER_DEST) {
     opt->add_options()
-      (LITERAL_IMAGE_NAME.c_str(), po::bool_switch(),
-       "treat the positional image name literally "
-       "(use separate options for pool, namespace, and snapshot)");
+      (LITERAL_IMAGE_NAME.c_str(), po::value<std::string>(),
+       "literal image name (without pool, namespace, or snapshot)");
   }
 }
 

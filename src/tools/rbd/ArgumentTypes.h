@@ -49,7 +49,7 @@ static const std::string NAMESPACE_NAME("namespace");
 static const std::string DEST_NAMESPACE_NAME("dest-namespace");
 static const std::string IMAGE_NAME("image");
 static const std::string DEST_IMAGE_NAME("dest");
-static const std::string LITERAL_IMAGE_NAME("literal-image-name");
+static const std::string LITERAL_IMAGE_NAME("image-name");
 static const std::string SNAPSHOT_NAME("snap");
 static const std::string SNAPSHOT_ID("snap-id");
 static const std::string DEST_SNAPSHOT_NAME("dest-snap");
@@ -95,7 +95,7 @@ static const std::string IGNORE_QUIESCE_ERROR("ignore-quiesce-error");
 static const std::set<std::string> SWITCH_ARGUMENTS = {
   WHOLE_OBJECT, IMAGE_SHARED, IMAGE_THICK_PROVISION, IMAGE_FLATTEN,
   NO_PROGRESS, PRETTY_FORMAT, VERBOSE, NO_ERR, SKIP_QUIESCE,
-  IGNORE_QUIESCE_ERROR, LITERAL_IMAGE_NAME
+  IGNORE_QUIESCE_ERROR
 };
 
 struct ImageSize {};

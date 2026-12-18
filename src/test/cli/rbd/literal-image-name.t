@@ -1,30 +1,39 @@
-  $ rbd info --literal-image-name --image-id abc
+  $ rbd info --image-name '' --image-id abc
   rbd: image name was not specified
   [22]
 
-  $ rbd info --literal-image-name --image oh 'oh@snap'
-  rbd: --literal-image-name cannot be used with --image
+  $ rbd info --image-name 'oh@snap' --image-id abc
+  rbd: trying to access image using both name and id\.\x20 (re)
   [22]
 
-  $ rbd --literal-image-name snap create 'oh@snap'
+  $ rbd info --image-name 'oh@snap' --image oh
+  rbd: --image-name cannot be used with --image
+  [22]
+
+  $ rbd --image-name 'oh@snap' snap create
   rbd: snapshot name was not specified
   [22]
 
-  $ rbd rm --literal-image-name 'oh@snap' other
+  $ rbd rm --image-name 'oh@snap' other
   rbd: too many arguments
   [1]
 
-  $ rbd rename --literal-image-name 'oh@snap' 'other@snap'
+  $ rbd rename --image-name 'oh@snap' 'other@snap'
   rbd: destination snapshot name specified for a command that doesn't use it
   [22]
 
-A switch before the command must not consume a command word in Bash completion.
+Bash completion skips the image name before looking up the command.
 
   $ bash -s -- "$TESTDIR/../../../bash_completion/rbd" <<'BASH'
   > source "$1"
-  > COMP_WORDS=(rbd --literal-image-name snap pur)
-  > COMP_CWORD=3
+  > COMP_WORDS=(rbd --image-name 'oh@snap' snap pur)
+  > COMP_CWORD=4
+  > _rbd
+  > printf '%s\n' "${COMPREPLY[@]}"
+  > COMP_WORDS=(rbd info --image-n)
+  > COMP_CWORD=2
   > _rbd
   > printf '%s\n' "${COMPREPLY[@]}"
   > BASH
   purge
+  --image-name
