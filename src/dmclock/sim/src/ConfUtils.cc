@@ -15,7 +15,6 @@
 
 #include <algorithm>
 #include <errno.h>
-#include <list>
 #include <map>
 #include <sstream>
 #include <stdio.h>
@@ -90,7 +89,7 @@ clear()
  * loading the whole configuration into memory shouldn't be a problem.
  */
 int ConfFile::
-parse_file(const std::string &fname, std::deque<std::string> *errors,
+parse_file(const std::string &fname, std::vector<std::string> *errors,
 	   std::ostream *warnings)
 {
   clear();
@@ -270,7 +269,7 @@ std::ostream &operator<<(std::ostream &oss, const ConfFile &cf)
 }
 
 void ConfFile::
-load_from_buffer(const char *buf, size_t sz, std::deque<std::string> *errors,
+load_from_buffer(const char *buf, size_t sz, std::vector<std::string> *errors,
 		 std::ostream *warnings)
 {
   errors->clear();
@@ -374,7 +373,7 @@ load_from_buffer(const char *buf, size_t sz, std::deque<std::string> *errors,
  * or yacc if the grammar ever gets more complex.
  */
 ConfLine* ConfFile::
-process_line(int line_no, const char *line, std::deque<std::string> *errors)
+process_line(int line_no, const char *line, std::vector<std::string> *errors)
 {
   enum acceptor_state_t {
     ACCEPT_INIT,

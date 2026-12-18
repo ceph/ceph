@@ -628,9 +628,10 @@ protected:
     bool did_work = false;
     auto &ls = stalled ? get_listener(fromosd)->stalled_events :
                          get_listener(fromosd)->events;
-    for (auto it = ls.begin(); it != ls.end();) {
-      auto evt = *it;
-      it = ls.erase(it);
+    for (bool more_events = !ls.empty(); more_events;) {
+      auto evt = std::move(ls.front());
+      ls.pop_front();
+      more_events = !ls.empty();
       dout(0) << __func__ << " event to osd." << fromosd << " " << evt->get_desc() << dendl;
       deliver_peering_event(fromosd, evt);
       did_work = true;

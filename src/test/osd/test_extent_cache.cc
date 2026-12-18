@@ -13,6 +13,8 @@
  *
  */
 
+#include <array>
+#include <memory>
 
 #include <gtest/gtest.h>
 #include "osd/ECExtentCache.h"
@@ -65,7 +67,7 @@ struct Client : public ECExtentCache::BackendReadListener
   ECExtentCache::LRU lru;
   ECExtentCache cache;
   optional<shard_extent_set_t> active_reads;
-  list<shard_extent_map_t> results;
+  vector<shard_extent_map_t> results;
 
   Client(uint64_t chunk_size, int k, int m, uint64_t cache_size) :
     sinfo(k, m, k*chunk_size, vector<shard_id_t>(0)),
@@ -101,9 +103,7 @@ struct Client : public ECExtentCache::BackendReadListener
 
   void cache_execute(ECExtentCache::OpRef &op)
   {
-    list<ECExtentCache::OpRef> l;
-    l.emplace_back(op);
-    cache.execute(l);
+    cache.execute(std::array {op});
   }
 
   const stripe_info_t *get_stripe_info() const { return &sinfo; }
@@ -122,6 +122,123 @@ TEST(ECExtentCache, double_write_done)
   });
   cl.cache_execute(*op);
   cl.complete_write(*op);
+}
+
+TEST(ECExtentCache, reentrant_write_callback)
+{
+  Client cl(32, 2, 1, 64);
+  auto to_write = iset_from_vector({{{0, 10}}, {{0, 10}}}, cl.get_stripe_info());
+  optional op = cl.cache.prepare(cl.oid, nullopt, to_write, 10, 10, false,
+    [&cl](ECExtentCache::OpRef &op)
+    {
+      cl.cache_ready(op->get_hoid(), op->get_result());
+    });
+  std::vector<int> calls;
+
+  (*op)->add_on_write([&op, &calls] {
+    for (int i = 0; i < 1024; ++i) {
+      (*op)->add_on_write([&calls, i] {
+        calls.emplace_back(3 + i);
+      });
+    }
+    calls.emplace_back(1);
+  });
+  (*op)->add_on_write([&calls] {
+    calls.emplace_back(2);
+  });
+
+  cl.cache_execute(*op);
+  cl.complete_write(*op);
+
+  ASSERT_EQ(1026u, calls.size());
+  EXPECT_EQ(1, calls[0]);
+  EXPECT_EQ(2, calls[1]);
+  for (int i = 0; i < 1024; ++i) {
+    EXPECT_EQ(3 + i, calls[2 + i]);
+  }
+}
+
+TEST(ECExtentCache, write_callback_releases_capture)
+{
+  Client cl(32, 2, 1, 64);
+  auto to_write = iset_from_vector({{{0, 10}}, {{0, 10}}}, cl.get_stripe_info());
+  auto op = cl.cache.prepare(cl.oid, nullopt, to_write, 10, 10, false,
+    [](ECExtentCache::OpRef&) {});
+  auto owner = std::make_shared<std::unique_ptr<int>>(std::make_unique<int>(7));
+  std::weak_ptr weak = owner;
+  int calls = 0;
+
+  op->add_on_write([owner = std::move(owner), &calls] {
+    auto payload = std::move(*owner);
+    ASSERT_TRUE(payload);
+    EXPECT_EQ(7, *payload);
+    ++calls;
+  });
+  EXPECT_FALSE(weak.expired());
+
+  cl.cache_execute(op);
+  cl.complete_write(op);
+
+  EXPECT_EQ(1, calls);
+  EXPECT_TRUE(weak.expired());
+}
+
+TEST(ECExtentCache, cancelled_write_callback_releases_capture)
+{
+  Client cl(32, 2, 1, 64);
+  auto extents = iset_from_vector({{{0, 10}}, {{0, 10}}}, cl.get_stripe_info());
+  auto op = cl.cache.prepare(cl.oid, extents, extents, 10, 10, false,
+    [](ECExtentCache::OpRef&) { ADD_FAILURE() << "cancelled operation became ready"; });
+  auto owner = std::make_shared<int>(7);
+  std::weak_ptr weak = owner;
+  op->add_on_write([owner = std::move(owner)] {
+    ADD_FAILURE() << "cancelled callback executed: " << *owner;
+  });
+
+  cl.cache_execute(op);
+  ASSERT_TRUE(cl.active_reads);
+  cl.cache.on_change();
+  op.reset();
+
+  EXPECT_TRUE(weak.expired());
+  cl.cache.on_change2();
+}
+
+TEST(ECExtentCache, unpin_preserves_lru_order)
+{
+  Client cl(32, 2, 1, 96);
+  constexpr uint64_t line = MIN_LINE_SIZE;
+  constexpr uint64_t object_size = 2 * (line + 32);
+  auto to_write = iset_from_vector(
+    {{{0, 32}, {line, 32}}, {{0, 32}, {line, 32}}}, cl.get_stripe_info());
+  auto write = cl.cache.prepare(
+    cl.oid, nullopt, to_write, object_size, object_size, false,
+    [&cl](ECExtentCache::OpRef& op) {
+      cl.cache_ready(op->get_hoid(), op->get_result());
+    });
+  cl.cache_execute(write);
+  cl.complete_write(write);
+  write.reset();
+  ASSERT_FALSE(cl.cache.contains_object(cl.oid));
+
+  auto no_writes = iset_from_vector({{}, {}}, cl.get_stripe_info());
+  for (uint64_t offset : {line, uint64_t{0}}) {
+    auto to_read = iset_from_vector(
+      {{{offset, 1}}, {{offset, 1}}}, cl.get_stripe_info());
+    auto read = cl.cache.prepare(
+      cl.oid, to_read, no_writes, object_size, object_size, false,
+      [&cl](ECExtentCache::OpRef& op) {
+        cl.cache_ready(op->get_hoid(), op->get_result());
+      });
+    cl.cache_execute(read);
+    ASSERT_EQ(offset == 0, cl.active_reads.has_value());
+    if (cl.active_reads) {
+      cl.complete_read();
+    }
+    ASSERT_EQ(1, cl.results.size());
+    ASSERT_EQ(to_read, cl.results.front().get_extent_set());
+    cl.complete_write(read);
+  }
 }
 
 TEST(ECExtentCache, simple_write)
@@ -716,7 +833,7 @@ struct MultiClient : public ECExtentCache::BackendReadListener
 
   map<hobject_t, optional<shard_extent_set_t>> active_reads;
   map<hobject_t, uint64_t> last_read_object_size;
-  list<shard_extent_map_t> results;
+  vector<shard_extent_map_t> results;
 
   MultiClient(uint64_t chunk_size, int k, int m, uint64_t cache_size) :
     sinfo(k, m, k*chunk_size, vector<shard_id_t>(0)),
@@ -753,9 +870,7 @@ struct MultiClient : public ECExtentCache::BackendReadListener
 
   void cache_execute(ECExtentCache::OpRef &op)
   {
-    list<ECExtentCache::OpRef> l;
-    l.emplace_back(op);
-    cache.execute(l);
+    cache.execute(std::array {op});
   }
 
   const stripe_info_t *get_stripe_info() const { return &sinfo; }
@@ -826,12 +941,7 @@ TEST(ECExtentCache, CloneInvalidateStaleSize)
     });
 
   // Execute both together, as start_rmw does.
-  {
-    list<ECExtentCache::OpRef> l;
-    l.emplace_back(*op_clone);
-    l.emplace_back(*op_x2);
-    cl.cache.execute(l);
-  }
+  cl.cache.execute(std::array {*op_clone, *op_x2});
 
   // cache_maybe_ready processes:
   //  - X is at front, reads outstanding → stops (from step 1)

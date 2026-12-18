@@ -13,6 +13,8 @@
  *
  */
 
+#include <type_traits>
+
 #include <gtest/gtest.h>
 #include "osd/PGTransaction.h"
 #include "osd/ECTransaction.h"
@@ -32,6 +34,49 @@ struct mydpp : public DoutPrefixProvider {
 struct ECTestOp : ECCommon::RMWPipeline::Op {
   PGTransactionUPtr t;
 };
+
+TEST(ectransaction, write_plan_initializes_read_state)
+{
+  ECTransaction::WritePlan plan;
+
+  EXPECT_FALSE(plan.want_read);
+}
+
+TEST(ectransaction, write_plan_move_preserves_payload)
+{
+  static_assert(std::is_nothrow_move_constructible_v<ECTransaction::WritePlanObj>);
+
+  const auto oid = hobject_t().make_temp_hobject(std::string(256, 'x'));
+  PGTransaction::ObjectOperation op;
+  const ECUtil::stripe_info_t sinfo(2, 1, 8192);
+  shard_id_set shards;
+  shards.insert_range(shard_id_t(0), 3);
+  ECTransaction::WritePlan plans;
+  plans.plans.reserve(1);
+  plans.plans.emplace_back(oid, op, sinfo, shards, shards, false, 16384,
+                          std::nullopt, std::nullopt, 0);
+  auto& first = plans.plans.front();
+  first.to_read.emplace(3);
+  (*first.to_read)[shard_id_t(0)].insert(4096, 8192);
+  first.will_write[shard_id_t(1)].insert(4096, 8192);
+  const void *name = first.hoid.oid.name.data();
+  const auto capacity = plans.plans.capacity();
+
+  for (std::size_t i = 0; i < capacity; ++i) {
+    plans.plans.emplace_back(oid, op, sinfo, shards, shards, false, 0,
+                            std::nullopt, std::nullopt, 0);
+  }
+  ASSERT_GT(plans.plans.capacity(), capacity);
+  EXPECT_EQ(name, plans.plans.front().hoid.oid.name.data());
+
+  auto plan = std::move(plans.plans.front());
+  EXPECT_EQ(name, plan.hoid.oid.name.data());
+  EXPECT_EQ(oid, plan.hoid);
+  EXPECT_EQ(16384u, plan.orig_size);
+  ASSERT_TRUE(plan.to_read);
+  EXPECT_TRUE(plan.to_read->at(shard_id_t(0)).contains(4096, 8192));
+  EXPECT_TRUE(plan.will_write.at(shard_id_t(1)).contains(4096, 8192));
+}
 
 TEST(ectransaction, two_writes_separated_append)
 {

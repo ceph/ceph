@@ -38,7 +38,6 @@
 using std::dec;
 using std::hex;
 using std::less;
-using std::list;
 using std::make_pair;
 using std::map;
 using std::pair;
@@ -573,30 +572,31 @@ struct ClientReadCompleter : ECCommonL::ReadCompleter {
   void finish_single_request(
     const hobject_t &hoid,
     ECCommonL::read_result_t &res,
-    list<ec_align_t> to_read,
+    std::span<const ec_align_t> to_read,
     set<int> wanted_to_read) override
   {
     auto* cct = read_pipeline.cct;
     dout(20) << __func__ << " completing hoid=" << hoid
              << " res=" << res << " to_read="  << to_read << dendl;
     extent_map result;
+    auto returned = std::move(res.returned);
     if (res.r != 0)
       goto out;
-    ceph_assert(res.returned.size() == to_read.size());
+    ceph_assert(returned.size() == to_read.size());
     ceph_assert(res.errors.empty());
-    for (auto &&read: to_read) {
+    for (size_t i = 0; i < to_read.size(); ++i) {
+      const auto& read = to_read[i];
+      auto& extent = returned[i];
       const auto bounds = make_pair(read.offset, read.size);
       const auto aligned =
 	read_pipeline.sinfo.offset_len_to_chunk_bounds(bounds);
-      ceph_assert(res.returned.front().get<0>() == aligned.first);
-      ceph_assert(res.returned.front().get<1>() == aligned.second);
+      ceph_assert(extent.get<0>() == aligned.first);
+      ceph_assert(extent.get<1>() == aligned.second);
       map<int, bufferlist> to_decode;
       bufferlist bl;
-      for (map<pg_shard_t, bufferlist>::iterator j =
-	     res.returned.front().get<2>().begin();
-	   j != res.returned.front().get<2>().end();
-	   ++j) {
-	to_decode[static_cast<int>(j->first.shard)] = std::move(j->second);
+      auto shards = std::move(extent.get<2>());
+      for (auto& [shard, data] : shards) {
+	to_decode[static_cast<int>(shard.shard)] = std::move(data);
       }
 
       if (cct->_conf->bluestore_debug_inject_read_err &&
@@ -609,7 +609,6 @@ struct ClientReadCompleter : ECCommonL::ReadCompleter {
 
         result.insert(
           read.offset, outbl.length(), std::move(outbl));
-        res.returned.pop_front();
         goto out;
       }
 
@@ -655,7 +654,6 @@ struct ClientReadCompleter : ECCommonL::ReadCompleter {
       trimmed.substr_of(bl, off, read.size);
       result.insert(
 	read.offset, trimmed.length(), std::move(trimmed));
-      res.returned.pop_front();
     }
 out:
     dout(20) << __func__ << " calling complete_object with result="
@@ -677,7 +675,7 @@ static ostream& _prefix(std::ostream *_dout, ClientReadCompleter *read_completer
 }
 
 void ECCommonL::ReadPipeline::objects_read_and_reconstruct(
-  const map<hobject_t, std::list<ec_align_t>> &reads,
+  const map<hobject_t, std::vector<ec_align_t>> &reads,
   bool fast_read,
   GenContextURef<ECCommonL::ec_extents_t &&> &&func)
 {
@@ -756,7 +754,7 @@ int ECCommonL::ReadPipeline::send_all_remaining_reads(
   if (r)
     return r;
 
-  list<ec_align_t> to_read = rop.to_read.find(hoid)->second.to_read;
+  auto to_read = rop.to_read.find(hoid)->second.to_read;
 
   // (Note cuixf) If we need to read attrs and we read failed, try to read again.
   bool want_attrs =
@@ -770,7 +768,7 @@ int ECCommonL::ReadPipeline::send_all_remaining_reads(
   rop.to_read.insert(make_pair(
       hoid,
       read_request_t(
-	to_read,
+	std::move(to_read),
 	shards,
 	want_attrs)));
   return 0;
@@ -778,7 +776,7 @@ int ECCommonL::ReadPipeline::send_all_remaining_reads(
 
 void ECCommonL::ReadPipeline::kick_reads()
 {
-  while (in_progress_client_reads.size() &&
+  while (!in_progress_client_reads.empty() &&
          in_progress_client_reads.front().is_complete()) {
     in_progress_client_reads.front().run();
     in_progress_client_reads.pop_front();
@@ -1032,10 +1030,14 @@ bool ECCommonL::RMWPipeline::try_reads_to_commit()
       op->trace);
   }
 
-  for (auto i = op->on_write.begin();
-       i != op->on_write.end();
-       op->on_write.erase(i++)) {
-    (*i)();
+  while (!op->on_write.empty()) {
+    auto batch = std::move(op->on_write);
+    op->on_write.clear();
+
+    for (auto& next : batch) {
+      auto callback = std::move(next);
+      callback();
+    }
   }
 
   return true;

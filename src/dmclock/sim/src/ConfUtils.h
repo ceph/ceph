@@ -16,7 +16,7 @@
 #ifndef CEPH_CONFUTILS_H
 #define CEPH_CONFUTILS_H
 
-#include <deque>
+#include <vector>
 #include <map>
 #include <set>
 #include <string>
@@ -61,7 +61,7 @@ public:
   ConfFile();
   ~ConfFile();
   void clear();
-  int parse_file(const std::string &fname, std::deque<std::string> *errors, std::ostream *warnings);
+  int parse_file(const std::string &fname, std::vector<std::string> *errors, std::ostream *warnings);
   int read(const std::string &section, const std::string &key,
 	      std::string &val) const;
 
@@ -74,9 +74,9 @@ public:
 
 private:
   void load_from_buffer(const char *buf, size_t sz,
-			std::deque<std::string> *errors, std::ostream *warnings);
+			std::vector<std::string> *errors, std::ostream *warnings);
   static ConfLine* process_line(int line_no, const char *line,
-			        std::deque<std::string> *errors);
+			        std::vector<std::string> *errors);
 
   std::map <std::string, ConfSection> sections;
 };

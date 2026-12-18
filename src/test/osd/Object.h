@@ -2,11 +2,12 @@
 #include "include/interval_set.h"
 #include "include/buffer.h"
 #include "include/encoding.h"
-#include <list>
 #include <map>
 #include <set>
+#include <deque>
 #include <stack>
 #include <random>
+#include <vector>
 
 #ifndef OBJECT_H
 #define OBJECT_H
@@ -320,7 +321,7 @@ public:
   ObjectDesc(const ContDesc &init, ContentsGenerator *cont_gen)
     : exists(false), dirty(false),
       version(0), flushed(false) {
-    layers.push_front(std::pair<std::shared_ptr<ContentsGenerator>, ContDesc>(std::shared_ptr<ContentsGenerator>(cont_gen), init));
+    layers.push_back(std::pair<std::shared_ptr<ContentsGenerator>, ContDesc>(std::shared_ptr<ContentsGenerator>(cont_gen), init));
   }
 
   class iterator {
@@ -378,15 +379,16 @@ public:
       const uint64_t next;
       const uint64_t size;
     };
-    std::stack<std::pair<layers_t::iterator, StackState> > stack;
+    using TraversalFrame = std::pair<layers_t::iterator, StackState>;
+    std::stack<TraversalFrame, std::vector<TraversalFrame>> stack;
     layers_t::iterator current;
 
     explicit iterator(ObjectDesc &obj) :
       pos(0),
-      size(obj.layers.begin()->first->get_length(obj.layers.begin()->second)),
+      size(obj.layers.back().first->get_length(obj.layers.back().second)),
       cur_valid_till(0) {
-      for (auto &&i : obj.layers) {
-	layers.push_back({i.second, i.first, i.first->get_iterator(i.second)});
+      for (auto p = obj.layers.rbegin(); p != obj.layers.rend(); ++p) {
+	layers.push_back({p->second, p->first, p->first->get_iterator(p->second)});
       }
       current = layers.begin();
 
@@ -527,7 +529,7 @@ public:
 		    const std::pair<uint64_t, uint64_t>& offlen);
   const ContDesc &most_recent();
   ContentsGenerator *most_recent_gen() {
-    return layers.begin()->first.get();
+    return layers.back().first.get();
   }
   std::map<std::string, ContDesc> attrs; // Both omap and xattrs
   bufferlist header;
@@ -539,7 +541,7 @@ public:
   std::map<uint64_t, ChunkDesc> chunk_info;
   bool flushed;
 private:
-  std::list<std::pair<std::shared_ptr<ContentsGenerator>, ContDesc> > layers;
+  std::vector<std::pair<std::shared_ptr<ContentsGenerator>, ContDesc>> layers;
 };
 
 #endif

@@ -1,7 +1,9 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
 // vim: ts=8 sw=2 sts=2 expandtab
 
+#include <deque>
 #include <random>
+#include <algorithm>
 
 #include <boost/iterator/counting_iterator.hpp>
 
@@ -1769,12 +1771,13 @@ struct transaction_manager_test_t :
             if (pieces % 2 == 1) {
               pieces++;
             }
-	    std::list<uint32_t> split_points;
+	    std::vector<uint32_t> split_points;
+            split_points.reserve(pieces);
 	    for (uint32_t i = 0; i < pieces; i++) {
 	      auto p = std::uniform_int_distribution<>(1, 120)(gen);
 	      split_points.push_back(p - p % 4);
 	    }
-            split_points.sort();
+            std::ranges::sort(split_points);
 
 	    auto t = create_transaction();
             auto pin0 = try_get_pin(t, offset);
@@ -1786,21 +1789,19 @@ struct transaction_manager_test_t :
             auto empty_transaction = true;
             auto last_rpin = *pin0;
 	    ASSERT_TRUE(!split_points.empty());
-            while(!split_points.empty()) {
+            for (size_t next_split = 0; next_split < split_points.size(); next_split += 2) {
 	      pin0 = refresh_lba_mapping(t, *pin0);
 	      if (!pin0) {
 		conflicted++;
 		return;
 	      }
               // new overwrite area: start_off ~ end_off
-              auto start_off = split_points.front() + 4 /*RootMetaBlock*/;
-              split_points.pop_front();
-              auto end_off = split_points.front() + 4 /*RootMetaBlock*/;
-              split_points.pop_front();
+              auto start_off = split_points[next_split] + 4 /*RootMetaBlock*/;
+              auto end_off = split_points[next_split + 1] + 4 /*RootMetaBlock*/;
               ASSERT_TRUE(start_off <= end_off);
               if ((get_laddr_hint(end_off << 10) == pin0->get_key() + pin0->get_length())
                 || (start_off == end_off)) {
-                if (split_points.empty() && empty_transaction) {
+                if (next_split + 2 == split_points.size() && empty_transaction) {
                   early_exit++;
                   return;
                 }

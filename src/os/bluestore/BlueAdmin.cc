@@ -98,7 +98,7 @@ void BlueStore::get_snapshot_windows(BlueStore::CacheStatsSnapshot& current,
 
   cache_stats_snapshots.push_back(current);
   while (cache_stats_snapshots.size() > MAX_CACHE_SNAPSHOTS) {
-    cache_stats_snapshots.pop_front();
+    cache_stats_snapshots.erase(cache_stats_snapshots.begin());
   }
 
   if (cache_stats_snapshots.size() >= 2) {

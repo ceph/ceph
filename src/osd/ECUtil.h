@@ -1227,7 +1227,7 @@ typedef enum {
 struct log_entry_t {
   const log_event_t event;
   const pg_shard_t shard;
-  const extent_set io;
+  extent_set io;
 
   log_entry_t(
       const log_event_t event,
