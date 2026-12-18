@@ -408,9 +408,18 @@ def test_rgw_share_minimal_config(thandler):
     assert share_dict['rgw']['credential_ref'] == cred_key[1]
 
 
-@pytest.mark.parametrize('readonly', [False, True])
-def test_rgw_share_write_limitation_warning(thandler, readonly):
-    """Test read-write RGW shares warn about write limitations."""
+@pytest.mark.parametrize(
+    'readonly_input,expected_readonly',
+    [
+        (None, False),
+        (True, True),
+        (False, False),
+    ],
+)
+def test_rgw_share_write_limitation_warning(
+    thandler, readonly_input, expected_readonly
+):
+    """Test RGW share readonly defaults, generated config, and write warnings."""
     cluster = _cluster(
         cluster_id='rgwwarn',
         auth_mode=smb.enums.AuthMode.USER,
@@ -420,22 +429,34 @@ def test_rgw_share_write_limitation_warning(thandler, readonly):
             ),
         ],
     )
-    share = smb.resources.Share(
-        cluster_id='rgwwarn',
-        share_id='s1',
-        name='RGW Warn Share',
-        readonly=readonly,
-        rgw=smb.resources.RGWStorage(bucket='my-bucket'),
-    )
+    share_spec = {
+        'resource_type': 'ceph.smb.share',
+        'cluster_id': 'rgwwarn',
+        'share_id': 's1',
+        'name': 'RGW Warn Share',
+        'rgw': {'bucket': 'my-bucket'},
+    }
+    if readonly_input is not None:
+        share_spec['readonly'] = readonly_input
+
+    (share,) = smb.resources.load([share_spec])
+    assert share.readonly is expected_readonly
+
     rg = thandler.apply([cluster, share])
     assert rg.success, rg.to_simplified()
+
+    cfg = thandler.public_store['rgwwarn', 'config.smb'].get()
+    assert cfg['shares']['RGW Warn Share']['options']['read only'] == (
+        'Yes' if expected_readonly else 'No'
+    )
+
     warnings = [
         w
         for result in rg.to_simplified()['results']
         for w in result.get('warnings', [])
         if 'RGW' in w and 'writing' in w
     ]
-    if readonly:
+    if expected_readonly:
         assert not warnings
     else:
         assert len(warnings) == 1
