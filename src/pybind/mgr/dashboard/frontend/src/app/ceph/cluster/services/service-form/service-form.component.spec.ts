@@ -1077,6 +1077,110 @@ x4Ea7kGVgx9kWh5XjWz9wjZvY49UKIT5ppIAWPMbLl3UpfckiuNhTA==
           enable_auth: false
         });
       });
+
+      it('should preserve the original spec when saving an unmanaged service', (done) => {
+        spyOn(cephServiceService, 'update').and.stub();
+        const mockService = {
+          service_type: 'mgr',
+          service_id: 'foo',
+          service_name: 'mgr.foo',
+          unmanaged: true,
+          placement: { hosts: ['host1'], count: 2 },
+          spec: { some_untouched_field: 'keepme' },
+          // Non-spec keys that must be stripped before resending.
+          status: { running: 1 },
+          events: ['some-event'],
+          certificate: { foo: 'bar' }
+        };
+        const paginate_obs = new PaginateObservable<any>(of([mockService]));
+        spyOn(cephServiceService, 'list').and.returnValue(paginate_obs);
+        component.serviceType = 'mgr';
+        formHelper.setValue('service_type', 'mgr');
+        component.ngOnInit();
+
+        setTimeout(() => {
+          component.onSubmit();
+          expect(cephServiceService.update).toHaveBeenCalledWith({
+            service_type: 'mgr',
+            service_id: 'foo',
+            service_name: 'mgr.foo',
+            unmanaged: true,
+            placement: { hosts: ['host1'], count: 2 },
+            spec: { some_untouched_field: 'keepme' }
+          });
+          done();
+        }, 0);
+      });
+
+      it('should merge edited fields into the preserved spec of an unmanaged service', (done) => {
+        spyOn(cephServiceService, 'update').and.stub();
+        const mockService = {
+          service_type: 'snmp-gateway',
+          service_id: 'foo',
+          service_name: 'snmp-gateway.foo',
+          unmanaged: true,
+          placement: { hosts: ['host1'], count: 2 },
+          spec: {
+            snmp_version: 'V2c',
+            snmp_destination: '1.2.3.4:162',
+            credentials: { snmp_community: 'public' },
+            some_untouched_field: 'keepme'
+          },
+          status: { running: 1 }
+        };
+        const paginate_obs = new PaginateObservable<any>(of([mockService]));
+        spyOn(cephServiceService, 'list').and.returnValue(paginate_obs);
+        component.serviceType = 'snmp-gateway';
+        formHelper.setValue('service_type', 'snmp-gateway');
+        component.ngOnInit();
+
+        setTimeout(() => {
+          // Edit a field that stays enabled while unmanaged.
+          formHelper.setValue('snmp_destination', '9.9.9.9:162');
+          component.onSubmit();
+          expect(cephServiceService.update).toHaveBeenCalledWith({
+            service_type: 'snmp-gateway',
+            service_id: 'foo',
+            service_name: 'snmp-gateway.foo',
+            unmanaged: true,
+            // Placement is retained from the original spec.
+            placement: { hosts: ['host1'], count: 2 },
+            spec: {
+              snmp_version: 'V2c',
+              // Edit is merged in.
+              snmp_destination: '9.9.9.9:162',
+              credentials: { snmp_community: 'public' },
+              // Field not represented by the form is retained.
+              some_untouched_field: 'keepme'
+            }
+          });
+          done();
+        }, 0);
+      });
+
+      it('should load placement/count/hosts for an unmanaged service', (done) => {
+        const mockService = {
+          service_type: 'mgr',
+          service_id: 'foo',
+          unmanaged: true,
+          placement: { hosts: ['host1', 'host2'], count: 3 }
+        };
+        const paginate_obs = new PaginateObservable<any>(of([mockService]));
+        spyOn(cephServiceService, 'list').and.returnValue(paginate_obs);
+        component.serviceType = 'mgr';
+        formHelper.setValue('service_type', 'mgr');
+        component.ngOnInit();
+
+        setTimeout(() => {
+          expect(component.serviceForm.getValue('placement')).toBe('hosts');
+          expect(component.serviceForm.getValue('count')).toBe(3);
+          expect(component.serviceForm.getValue('hosts')).toEqual([
+            { content: 'host1', selected: true },
+            { content: 'host2', selected: true }
+          ]);
+          done();
+        }, 0);
+      });
     });
   });
 
