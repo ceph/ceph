@@ -2754,7 +2754,7 @@ def get_image_info_from_inspect(out, image):
         'image_id': normalize_container_id(image_id)
     }  # type: Dict[str, Union[str,List[str]]]
     if digests:
-        r['repo_digests'] = list(map(normalize_image_digest, digests[1: -1].split(' ')))
+        r['repo_digests'] = [normalize_image_digest(d) for d in digests[1: -1].split(' ') if d]
     return r
 
 ##################################
