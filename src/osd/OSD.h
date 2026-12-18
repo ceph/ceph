@@ -2267,10 +2267,13 @@ private:
 
   /// queue a purged_snaps scrub, unless one is already queued or running,
   /// or the OSD is stopping. 'on_finish' (if queued) is completed when the
-  /// scrub is done. Called with osd_lock held.
+  /// scrub is done, with the scrub's return value. Called with osd_lock
+  /// held.
   bool queue_purged_snaps_scrub(Context *on_finish = nullptr);
   /// the scrub itself. Runs on purged_snaps_scrub_finisher; takes osd_lock.
-  void scrub_purged_snaps();
+  /// Returns 0 if the scrub ran to its end, or -ESHUTDOWN if the OSD is
+  /// stopping: the scrub then did not start, or was cut short.
+  int scrub_purged_snaps();
   /// abort the running scrub (if any), and wait for it. Called with
   /// osd_lock held (released while waiting).
   void stop_purged_snaps_scrub();
