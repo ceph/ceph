@@ -1004,9 +1004,9 @@ public:
 
   /// the first release whose clients can all follow a pool migration:
   /// set-require-min-compat-client sets require_pool_migration from it.
-  /// A backport names its own release.
+  /// The build option CEPH_POOL_MIGRATION_RELEASE names it.
   static constexpr ceph_release_t POOL_MIGRATION_MIN_COMPAT_CLIENT =
-    ceph_release_t::vampire;
+    ceph_release_t{CEPH_POOL_MIGRATION_RELEASE};
 
   /**
    * get feature bits required by the current structure
