@@ -783,6 +783,9 @@ private:
   // reconnected read-only caps whose inodes rejoin does not load
   bool is_deferring_caps() const { return defer_caps_state != DEFER_CAPS_NONE; }
   bool has_deferred_caps() const { return !deferred_caps.empty(); }
+  bool has_deferred_caps_under(CDir *dir);
+  bool has_deferred_parents() const { return !deferred_parent.empty(); }
+  void note_deferred_parent_link(CInode *in, CDentry *dn);
   void attach_deferred_caps(CInode *in);
   bool open_deferred_ino(inodeno_t ino, MDSContext *fin);
   bool update_deferred_cap_wanted(inodeno_t ino, client_t client,
@@ -1492,11 +1495,32 @@ private:
     DEFER_CAPS_REJOIN,	// a loaded inode's caps go back to cap_imports
     DEFER_CAPS_ATTACH,	// a loaded inode gets its caps attached at once
   } defer_caps_state = DEFER_CAPS_NONE;
-  std::map<inodeno_t,std::map<client_t,cap_reconnect_t> > deferred_caps;
+  struct deferred_cap_set_t {
+    inodeno_t dirino = 0;	// from the open file table anchor, if any
+    std::string dname;
+    std::map<client_t,cap_reconnect_t> caps;
+  };
+  std::map<inodeno_t,deferred_cap_set_t> deferred_caps;
+  // parent dir -> number of deferred inodes in it
+  std::map<inodeno_t,unsigned> deferred_dirs;
+  unsigned deferred_no_parent = 0;
+  // dir -> its parent and name, for the ancestors of deferred inodes
+  std::map<inodeno_t,std::pair<inodeno_t,std::string>> deferred_parent;
+  bool defer_caps_check_auth = false;
   inodeno_t deferred_caps_open_next = 0;
   unsigned deferred_caps_opening = 0;
   bool deferred_caps_refill_queued = false;
   void defer_clean_cap_imports();
+  std::map<inodeno_t,deferred_cap_set_t>::iterator
+    erase_deferred_caps(std::map<inodeno_t,deferred_cap_set_t>::iterator p);
+  void record_deferred_ancestors(CInode *in);
+  bool deferred_dentry_is_auth(inodeno_t dirino, const std::string& dname,
+			       std::map<inodeno_t,bool>& dir_auth, int depth);
+  void check_deferred_caps_auth();
+  bool deferred_dir_under(inodeno_t dirino, CDir *dir,
+			  std::map<inodeno_t,bool>& memo, int depth);
+  void reclaim_loaded_deferred_caps();
+  unsigned deferred_caps_open_max() const;
 
   std::set<CInode*> rejoin_undef_inodes;
   std::set<CInode*> rejoin_potential_updated_scatterlocks;

@@ -957,8 +957,7 @@ void Migrator::export_dir(CDir *dir, mds_rank_t dest)
   } else if (dir->inode->is_under_quarantine()) {
     dout(7) << "Cannot export to mds." << dest << " " << *dir << ": is under quarantine" << dendl;
     return;
-  } else if (mdcache->has_deferred_caps()) {
-    // their inodes may be anywhere, including in this subtree
+  } else if (mdcache->has_deferred_caps_under(dir)) {
     dout(7) << "Cannot export to mds." << dest << " " << *dir << ": deferred caps not attached yet" << dendl;
     return;
   }

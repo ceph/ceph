@@ -633,6 +633,8 @@ void CDir::link_inode_work( CDentry *dn, CInode *in)
 
   if (in->state_test(CInode::STATE_TRACKEDBYOFT))
     mdcache->open_file_table.notify_link(in);
+  if (mdcache->has_deferred_parents() && dn->last == CEPH_NOSNAP)
+    mdcache->note_deferred_parent_link(in, dn);
   if (in->is_any_caps())
     adjust_num_inodes_with_caps(1);
   
@@ -2028,7 +2030,7 @@ CDentry *CDir::_load_dentry(
           in->mark_dirty_rstat();
 
         in->maybe_ephemeral_rand(rand_threshold);
-        if (!undef_inode && last == CEPH_NOSNAP)
+        if (last == CEPH_NOSNAP)
           mdcache->attach_deferred_caps(in);
         //in->hack_accessed = false;
         //in->hack_load_stamp = ceph_clock_now();
