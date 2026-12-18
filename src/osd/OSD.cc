@@ -7686,6 +7686,13 @@ void OSD::scrub_purged_snaps()
   }
   set<pair<spg_t,snapid_t>> queued;
   for (auto& [pool, snap, hash, shard] : s.stray) {
+    if (purged_snaps_scrub_abort) {
+      // shutting down: do not hold it up by waiting for the PGs' locks.
+      // last_purged_snaps_scrub is not updated, so the scrub is due again
+      // once the OSD is restarted
+      dout(10) << __func__ << " aborted while requeueing" << dendl;
+      break;
+    }
     const pg_pool_t *pi = get_osdmap()->get_pg_pool(pool);
     if (!pi) {
       dout(20) << __func__ << " pool " << pool << " dne" << dendl;
