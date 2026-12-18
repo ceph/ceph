@@ -1912,6 +1912,8 @@ Request Parameters
 ``generate-key``
 
 :Description: Generate a new key pair and add to the existing keyring.
+  When updating an existing ``access-key`` to activate or deactivate it,
+  omit this parameter or pass ``false`` so the secret is not replaced.
 :Type: Boolean
 :Example: True [True]
 :Required: No
