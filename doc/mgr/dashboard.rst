@@ -687,7 +687,7 @@ running/deployed:
 
    ceph dashboard set-grafana-api-url <grafana-server-url>  # default: ''
 
-The format of the URL is ``<protocol>://<IP-address>:<port>`` (note the ``//`` after the protocol).
+The format of the URL is ``<protocol>://<IP-address>:<port>``.
 
 .. note::
 
