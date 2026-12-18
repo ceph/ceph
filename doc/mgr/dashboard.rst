@@ -832,8 +832,8 @@ have :ref:`cephadm` enabled as your orchestrator with an active
 
 From the IDP of choice, Keycloak is the current recommendation and tested solution,
 configure the IDP's client used in the ``oauth2-proxy`` service configuration to validate the following redirect URLs
-for login_url: ``https://<host_name>|<IP_address>[:<port>]/oauth2/callback`` and
-the following logout_url: ``https://<host_name>|<IP_address>[:<port>]/oauth2/sign_out``.
+for login_url: ``https://<host_name-or-IP>[:<port>]/oauth2/callback`` and
+the following logout_url: ``https://<host_name-or-IP>[:<port>]/oauth2/sign_out``.
 Here ``<host_name>`` or ``<IP_address>`` and ``<port>`` are those of the
 ``mgmt-gateway`` service.
 
