@@ -5,7 +5,7 @@
 =============================
 
 .. meta::
-   :description: The Amazon IAM API actions that the Ceph Object Gateway (RGW) supports since Squid for users, groups, roles, OIDC providers and accounts, who can call them, and the managed policies.
+   :description: The S3 IAM API actions that the Ceph Object Gateway (RGW) supports since Squid for users, groups, roles, OIDC providers and accounts, who can call them, and the managed policies.
    :ceph-page-type: reference
 
 .. versionadded:: Squid
