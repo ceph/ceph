@@ -62,6 +62,29 @@ class TestCall(object):
         assert 'stdout: stdout' in err
         assert out == ''
 
+    def test_obfuscate_redacts_logged_command_only(self, caplog, monkeypatch):
+        caplog.set_level(logging.DEBUG)
+        captured = {}
+        secret = 'synthetic-lockbox-secret'
+
+        def popen(cmd, **kw):
+            captured['cmd'] = list(cmd)
+            # call() reads stdout/stderr and wait() unless stdin is set.
+            return Factory(
+                stdout=Factory(read=lambda: b''),
+                stderr=Factory(read=lambda: b''),
+                wait=lambda: 0,
+            )
+
+        monkeypatch.setattr(process.subprocess, 'Popen', popen)
+        process.call(
+            ['echo', '--deltag', 'tag=%s' % secret, '--addtag', 'tag=%s' % secret],
+            obfuscate=['--deltag', '--addtag'],
+        )
+        logged = '\n'.join(record.getMessage() for record in caplog.records)
+        assert secret not in logged
+        assert secret in ' '.join(captured['cmd'])
+
     def test_silent_verbose_on_failure(self, mock_call, caplog, capsys):
         caplog.set_level(logging.INFO)
         mock_call(stdout='stdout\n', stderr='stderr\n', returncode=1)
@@ -73,6 +96,29 @@ class TestCall(object):
         assert 'stderr' in log_lines
         assert out == ''
 
+    def test_call_does_not_log_sensitive_output_on_failure(self, caplog):
+        secret = 'sensitive-lockbox-secret'
+
+        with caplog.at_level(logging.DEBUG):
+            stdout, stderr, returncode = process.call(
+                [
+                    '/bin/sh',
+                    '-c',
+                    'printf "%s\\n" "$1"; printf "%s\\n" "$1" >&2; exit 1',
+                    'sh',
+                    secret,
+                ],
+                obfuscate=[4],
+                terminal_verbose=False,
+                logfile_verbose=False,
+                verbose_on_failure=False,
+                logfile_verbose_on_failure=False,
+            )
+
+        assert returncode == 1
+        assert stdout == [secret]
+        assert stderr == [secret]
+        assert secret not in caplog.text
 
 class TestFunctionalCall(object):
 
