@@ -171,11 +171,13 @@ Edit the :ref:`Ceph configuration file <configuring-ceph>` to enable KMIP
 as a KMS backend for server-side encryption::
 
   rgw crypt s3 kms backend = kmip
+  rgw crypt kmip addr = {hostname}:5696
   rgw crypt kmip ca path = /etc/ceph/kmiproot.crt
   rgw crypt kmip client cert = /etc/ceph/kmip-client.crt
   rgw crypt kmip client key = /etc/ceph/private/kmip-client.key
   rgw crypt kmip kms key template = pykmip-$keyid
 
+Replace ``{hostname}`` with the name of your KMIP host.
 You may need to change the paths above to match where
 you actually want to store KMIP certificate data.
 
@@ -190,11 +192,12 @@ Upload Object
 =============
 
 When uploading an object to the Ceph Object Gateway, provide the SSE key ID in the request.
-As an example, using the AWS command-line client:
+By default, the Ceph Object Gateway refuses SSE-KMS requests that are not sent
+over HTTPS. As an example, using the AWS command-line client:
 
 .. prompt:: bash $
 
-   aws --endpoint=http://radosgw:8000 s3 cp plaintext.txt \
+   aws --endpoint=https://radosgw:8000 s3 cp plaintext.txt \
    s3://mybucket/encrypted.txt --sse=aws:kms --sse-kms-key-id mybucketkey
   
 The Ceph Object Gateway will fetch the key from KMIP, encrypt the object and store
