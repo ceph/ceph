@@ -128,11 +128,12 @@ private:
   /// Refresh inline_data attr if unknown; -EOPNOTSUPP when still inlined.
   static int reject_if_inline_data(Client* client, Inode* in, Fh* fh);
 
-  /// Shared submit path. @p fscrypt_gate_held is true when restarting a queued
-  /// FSCrypt write that already owns Client::fscrypt_write_gates for the inode.
+  /// Shared write submit. FSCrypt serialization uses Client::fscrypt_write_gates
+  /// inside WriteEncMgr::read_modify_write() after get_caps() (same order as
+  /// classic), so ZeroCopy and classic writers cannot ABBA-deadlock on a revoke.
   static int async_write_submit(Client* client, Fh* fh, uint64_t off,
                                 bufferlist data, IoCallback cb, bool fsync,
-                                bool syncdataonly, bool fscrypt_gate_held);
+                                bool syncdataonly);
 };
 
 } // namespace ceph

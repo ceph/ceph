@@ -13170,8 +13170,8 @@ int Client::WriteEncMgr::read_modify_write(Context *_iofinish)
 #if defined(__linux__)
   ceph_assert(ceph_mutex_is_locked_by_me(clnt->client_lock));
 
-  // Serialize encrypted RMW for classic sync and async. External holders
-  // (ZeroCopyClient) set fscrypt_gate_external after acquiring the same gate.
+  // Serialize encrypted RMW for classic sync/async and ZeroCopy (taken after
+  // get_caps on every path so mixed writers cannot ABBA-deadlock on a revoke).
   if (!fscrypt_gate_external) {
     clnt->acquire_fscrypt_write_gate(in->ino);
     fscrypt_gate_held = true;

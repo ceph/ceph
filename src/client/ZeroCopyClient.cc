@@ -438,27 +438,20 @@ public:
   InodeRef in;
   IoCallback cb;
   int64_t io_result;
-  bool release_fscrypt_gate = false;
 
-  C_ZC_Fsync(Client* clnt, InodeRef in, IoCallback cb, int64_t io_result,
-             bool release_fscrypt_gate) :
-    clnt(clnt), in(std::move(in)), cb(std::move(cb)), io_result(io_result),
-    release_fscrypt_gate(release_fscrypt_gate)
+  C_ZC_Fsync(Client* clnt, InodeRef in, IoCallback cb, int64_t io_result) :
+    clnt(clnt), in(std::move(in)), cb(std::move(cb)), io_result(io_result)
   {}
 
   void finish(int r) override
   {
     ceph_assert(ceph_mutex_is_locked_by_me(clnt->client_lock));
-    const inodeno_t ino = in->ino;
     clnt->put_cap_ref(in.get(), CEPH_CAP_FILE_WR);
     // Match C_Write_Finisher: count the op complete only after optional fsync.
     clnt->logger->inc(l_c_aio_completions);
     clnt->dec_aio_in_flight();
     ZeroCopyClient::queue_user_cb(clnt, std::move(cb), r < 0 ? r : io_result,
                                   {});
-    if (release_fscrypt_gate) {
-      clnt->release_fscrypt_write_gate(ino);
-    }
   }
 };
 
@@ -483,16 +476,13 @@ public:
   bool syncdataonly;
   IoCallback cb;
   ceph::ref_t<Client::WriteEncMgr> enc_mgr;
-  bool release_fscrypt_gate = false;
 
   C_ZC_Write(Client* clnt, Fh* fh, InodeRef in, utime_t start, uint64_t req_ofs,
              uint64_t req_size, uint64_t fpos, bool do_fsync, bool syncdataonly,
-             IoCallback cb, ceph::ref_t<Client::WriteEncMgr> enc_mgr,
-             bool release_fscrypt_gate) :
+             IoCallback cb, ceph::ref_t<Client::WriteEncMgr> enc_mgr) :
     clnt(clnt), fh(fh), in(std::move(in)), start(start), req_ofs(req_ofs),
     req_size(req_size), fpos(fpos), do_fsync(do_fsync),
-    syncdataonly(syncdataonly), cb(std::move(cb)), enc_mgr(std::move(enc_mgr)),
-    release_fscrypt_gate(release_fscrypt_gate)
+    syncdataonly(syncdataonly), cb(std::move(cb)), enc_mgr(std::move(enc_mgr))
   {
     fh->get();
   }
@@ -519,7 +509,6 @@ public:
     const bool encrypted = enc_mgr->encrypted();
     const int64_t phys_ofs = enc_mgr->get_ofs();
     const uint64_t phys_size = enc_mgr->get_size();
-    const inodeno_t ino = in->ino;
 
     int64_t result = r;
     if (r >= 0) {
@@ -535,10 +524,9 @@ public:
       // client_lock we already hold. Do not call nonblocking_fsync() — that
       // entry point takes client_lock again and would assert. aio_in_flight
       // stays up until C_ZC_Fsync::finish (same as C_Write_Finisher).
-      // FSCrypt gate stays held through fsync so the next RMW cannot overlap.
-      auto* fsync_ctx = new C_ZC_Fsync(clnt, in, std::move(cb), result,
-                                       release_fscrypt_gate);
-      release_fscrypt_gate = false;
+      // FSCrypt gate is owned by WriteEncMgr and released on OSD completion
+      // (before this finish), matching classic.
+      auto* fsync_ctx = new C_ZC_Fsync(clnt, in, std::move(cb), result);
       auto* state = new Client::C_nonblocking_fsync_state(clnt, in.get(),
                                                           syncdataonly,
                                                           fsync_ctx);
@@ -550,9 +538,6 @@ public:
     clnt->logger->inc(l_c_aio_completions);
     clnt->dec_aio_in_flight();
     ZeroCopyClient::queue_user_cb(clnt, std::move(cb), result, {});
-    if (release_fscrypt_gate) {
-      clnt->release_fscrypt_write_gate(ino);
-    }
   }
 };
 
@@ -743,13 +728,12 @@ int ZeroCopyClient::async_write(Fh* fh, uint64_t off, bufferlist data,
                                 IoCallback cb, bool fsync, bool syncdataonly)
 {
   return async_write_submit(client, fh, off, std::move(data), std::move(cb),
-                            fsync, syncdataonly, false /* gate not held */);
+                            fsync, syncdataonly);
 }
 
 int ZeroCopyClient::async_write_submit(Client* client, Fh* fh, uint64_t off,
                                        bufferlist data, IoCallback cb,
-                                       bool fsync, bool syncdataonly,
-                                       bool fscrypt_gate_held)
+                                       bool fsync, bool syncdataonly)
 {
   if (!client || !cb) {
     return -EINVAL;
@@ -759,77 +743,40 @@ int ZeroCopyClient::async_write_submit(Client* client, Fh* fh, uint64_t off,
     return -EOPNOTSUPP;
   }
 
-  // Restarted waiters already own Client::fscrypt_write_gates. Track release
-  // from the first check that can fail so we never leak the gate on early
-  // return (ENOTCONN / EBADF / …).
-  bool hold_fscrypt_gate = fscrypt_gate_held;
-  inodeno_t gate_ino =
-      (fscrypt_gate_held && fh && fh->inode) ? fh->inode->ino : inodeno_t();
   std::unique_lock<decltype(client->client_lock)> lock(client->client_lock,
                                                        std::defer_lock);
-
-  auto release_gate_unlocked = [&]() {
-    if (!hold_fscrypt_gate) {
-      return;
-    }
-    if (!lock.owns_lock()) {
-      lock.lock();
-    }
-    client->release_fscrypt_write_gate(gate_ino);
-    hold_fscrypt_gate = false;
-  };
 
   uint64_t size = data.length();
   if (size < 1) {
     // Empty payload: complete as 0 bytes written (write(2)-like) via the
     // callback, matching other validation errors. Avoids a synchronous
     // -EINVAL after C ABI already consumed the ceph_bufferlist handle.
-    release_gate_unlocked();
-    if (lock.owns_lock()) {
-      lock.unlock();
-    }
     queue_user_cb(client, std::move(cb), 0, {});
     return 0;
   }
 
   Client::RWRef_t mref_reader(client->mount_state, Client::CLIENT_MOUNTING);
   if (!mref_reader.is_state_satisfied()) {
-    release_gate_unlocked();
-    if (lock.owns_lock()) {
-      lock.unlock();
-    }
     queue_user_cb(client, std::move(cb), -ENOTCONN, {});
     return 0;
   }
 
-  if (!lock.owns_lock()) {
-    lock.lock();
-  }
+  lock.lock();
 
   if (fh == nullptr || !client->_ll_fh_exists(fh)) {
-    release_gate_unlocked();
-    if (lock.owns_lock()) {
-      lock.unlock();
-    }
+    lock.unlock();
     queue_user_cb(client, std::move(cb), -EBADF, {});
     return 0;
   }
   if ((fh->mode & CEPH_FILE_MODE_WR) == 0) {
-    release_gate_unlocked();
-    if (lock.owns_lock()) {
-      lock.unlock();
-    }
+    lock.unlock();
     queue_user_cb(client, std::move(cb), -EBADF, {});
     return 0;
   }
 
   Inode* in = fh->inode.get();
-  gate_ino = in->ino;
   if (in->snapid != CEPH_NOSNAP) {
-    release_gate_unlocked();
-    if (lock.owns_lock()) {
-      lock.unlock();
-    }
+    lock.unlock();
     queue_user_cb(client, std::move(cb), -EROFS, {});
     return 0;
   }
@@ -837,10 +784,7 @@ int ZeroCopyClient::async_write_submit(Client* client, Fh* fh, uint64_t off,
   {
     int ir = reject_if_inline_data(client, in, fh);
     if (ir < 0) {
-      release_gate_unlocked();
-      if (lock.owns_lock()) {
-        lock.unlock();
-      }
+      lock.unlock();
       queue_user_cb(client, std::move(cb), ir, {});
       return 0;
     }
@@ -852,38 +796,6 @@ int ZeroCopyClient::async_write_submit(Client* client, Fh* fh, uint64_t off,
 #else
       false;
 #endif
-
-  // Serialize FSCrypt ZC writes on the shared Client gate (same as classic
-  // WriteEncMgr). Plaintext writes stay concurrent across inodes.
-  if (fscrypt) {
-    auto& gate = client->fscrypt_write_gates[in->ino];
-    if (fscrypt_gate_held) {
-      // Restarted waiter already owns the gate (inflight stays set).
-      hold_fscrypt_gate = true;
-      gate_ino = in->ino;
-    } else if (gate.inflight) {
-      fh->get();
-      gate.waiting.emplace_back([client, fh, off, data = std::move(data),
-                                 cb = std::move(cb), fsync,
-                                 syncdataonly]() mutable {
-        // Runs on nonblocking_read_finisher (via release_fscrypt_write_gate).
-        // Gate remains held (fscrypt_gate_held). Drop the queue's Fh ref after
-        // submit.
-        (void)ZeroCopyClient::async_write_submit(client, fh, off,
-                                                 std::move(data), std::move(cb),
-                                                 fsync, syncdataonly,
-                                                 true /* fscrypt_gate_held */);
-        std::lock_guard l(client->client_lock);
-        client->_put_fh(fh);
-      });
-      lock.unlock();
-      return 0;
-    } else {
-      gate.inflight = true;
-      hold_fscrypt_gate = true;
-      gate_ino = in->ino;
-    }
-  }
 
   // Match ll_write: clamp payload to INT_MAX / FSCRYPT_MAXIO_SIZE.
   {
@@ -909,10 +821,7 @@ int ZeroCopyClient::async_write_submit(Client* client, Fh* fh, uint64_t off,
       auto lr = client->_lseek(fh, 0, SEEK_END);
       if (lr < 0) {
         client->unlock_fh_pos(fh);
-        release_gate_unlocked();
-        if (lock.owns_lock()) {
-          lock.unlock();
-        }
+        lock.unlock();
         queue_user_cb(client, std::move(cb), lr, {});
         return 0;
       }
@@ -920,10 +829,7 @@ int ZeroCopyClient::async_write_submit(Client* client, Fh* fh, uint64_t off,
     offset = fh->pos;
     if (offset > std::numeric_limits<uint64_t>::max() - size) {
       client->unlock_fh_pos(fh);
-      release_gate_unlocked();
-      if (lock.owns_lock()) {
-        lock.unlock();
-      }
+      lock.unlock();
       queue_user_cb(client, std::move(cb), -EFBIG, {});
       return 0;
     }
@@ -932,7 +838,6 @@ int ZeroCopyClient::async_write_submit(Client* client, Fh* fh, uint64_t off,
   }
 
   auto fail_before_submit = [&](int err) {
-    release_gate_unlocked();
     if (lock.owns_lock()) {
       lock.unlock();
     }
@@ -989,13 +894,10 @@ int ZeroCopyClient::async_write_submit(Client* client, Fh* fh, uint64_t off,
 
   // Filer → Objecter write path. WriteEncMgr performs optional FSCrypt
   // RMW+encrypt (copy into ciphertext bl) then filer->write_trunc. BUFFER is
-  // taken in arm_buffer_cap() (plain) or do_write() (FSCrypt).
+  // taken in arm_buffer_cap() (plain) or do_write() (FSCrypt). FSCrypt gate
+  // is acquired inside read_modify_write() after caps (same as classic).
   auto enc_mgr = ceph::make_ref<Client::WriteEncMgr_NotBuffered>(
       client, fh, offset, size, data, true /* async */);
-  if (hold_fscrypt_gate) {
-    // We own Client::fscrypt_write_gates; WriteEncMgr must not acquire/release.
-    enc_mgr->set_fscrypt_gate_external();
-  }
   r = enc_mgr->init();
   if (r < 0) {
     client->put_cap_ref(in, CEPH_CAP_FILE_WR);
@@ -1005,8 +907,7 @@ int ZeroCopyClient::async_write_submit(Client* client, Fh* fh, uint64_t off,
 
   auto* write_ctx = new C_ZC_Write(client, fh, InodeRef(in), start, offset,
                                    size, fpos, fsync, syncdataonly,
-                                   std::move(cb), enc_mgr, hold_fscrypt_gate);
-  hold_fscrypt_gate = false; // C_ZC_Write / C_ZC_Fsync owns release
+                                   std::move(cb), enc_mgr);
 
   Context* filer_onfinish =
       new C_OnFinisher(new Client::C_Lock_Client_Finisher(client, write_ctx),

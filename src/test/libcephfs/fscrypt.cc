@@ -2052,10 +2052,11 @@ TEST(FSCrypt, ZeroCopyAsyncConcurrentUnalignedWrites)
   ceph_shutdown(cmount);
 }
 
-TEST(FSCrypt, ZeroCopyAsyncCloseWhileGateQueued)
+TEST(FSCrypt, ZeroCopyAsyncCloseWhileWritesInFlight)
 {
-  // Queued FSCrypt ZC writers that restart after close must release the shared
-  // per-inode gate on EBADF (and similar); otherwise the next open/write hangs.
+  // Close while FSCrypt ZC writers are in flight. Completions may succeed or
+  // see EBADF; WriteEncMgr must still drop Client::fscrypt_write_gates so a
+  // later write on the same inode cannot hang behind a leaked inflight owner.
   struct ceph_mount_info* cmount = nullptr;
   zc_fscrypt_mount(&cmount);
   UserPerm* perms = ceph_mount_perms(cmount);
@@ -2066,7 +2067,7 @@ TEST(FSCrypt, ZeroCopyAsyncCloseWhileGateQueued)
   Inode* file = nullptr;
   Fh* fh = nullptr;
   struct ceph_statx stx;
-  ASSERT_EQ(0, ceph_ll_create(cmount, root, "zc_close_queued", 0666,
+  ASSERT_EQ(0, ceph_ll_create(cmount, root, "zc_close_inflight", 0666,
                               O_RDWR | O_CREAT | O_TRUNC, &file, &fh, &stx, 0,
                               0, perms));
 
@@ -2085,7 +2086,6 @@ TEST(FSCrypt, ZeroCopyAsyncCloseWhileGateQueued)
     ASSERT_EQ(0, ceph_ll_async_write(cmount, fh, i * slice, wbl, 0, &comps[i]));
   }
 
-  // Close while writers are in flight / gated. Restarted waiters may see EBADF.
   ASSERT_EQ(0, ceph_ll_close(cmount, fh));
   fh = nullptr;
 
@@ -2095,8 +2095,6 @@ TEST(FSCrypt, ZeroCopyAsyncCloseWhileGateQueued)
         << "write " << i << " unexpected result " << rc;
   }
 
-  // Reopen the same inode and submit one unaligned write. If the gate leaked,
-  // this hangs behind a stuck inflight owner.
   ASSERT_EQ(0, ceph_ll_open(cmount, file, O_RDWR, &fh, perms));
   ZcWait probe;
   ceph_bufferlist* pbl = ceph_bufferlist_alloc(slice);
@@ -2111,7 +2109,7 @@ TEST(FSCrypt, ZeroCopyAsyncCloseWhileGateQueued)
   ASSERT_EQ(static_cast<int64_t>(slice), probe.result);
 
   ASSERT_EQ(0, ceph_ll_close(cmount, fh));
-  ASSERT_EQ(0, ceph_ll_unlink(cmount, root, "zc_close_queued", perms));
+  ASSERT_EQ(0, ceph_ll_unlink(cmount, root, "zc_close_inflight", perms));
   ceph_shutdown(cmount);
 }
 
