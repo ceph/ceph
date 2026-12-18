@@ -12,7 +12,7 @@
 
    Manual deployment is for developers building external installers or for
    environments where :term:`cephadm` cannot be used. For new production
-   clusters on supported Linux hosts, use :ref:`cephadm <cephadm_deploying_new_cluster>`.
+   clusters on supported Linux hosts, it is strongly recommended to use :ref:`cephadm <cephadm_deploying_new_cluster>`.
 
 Deploy a Ceph cluster by hand, without :term:`cephadm`, when you develop a
 deployment tool or cannot use cephadm.

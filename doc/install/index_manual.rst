@@ -11,7 +11,7 @@
 .. important::
 
    These pages describe non-:term:`cephadm` installation and deployment.
-   For new production clusters on Linux, use
+   For new production clusters on Linux, it is strongly recommended to use
    :ref:`cephadm_deploying_new_cluster` instead.
 
 Get Ceph, install it on each :term:`Ceph Node`, and deploy a cluster by hand,
