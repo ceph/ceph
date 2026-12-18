@@ -32,6 +32,8 @@ overrides:
       - \(MON_DOWN\)
       - \(SLOW_OPS\)
       - slow request
+# memcheck can stall a whole OSD for longer than bluestore_log_op_age
+      - \(BLUESTORE_SLOW_OP_ALERT\)
       - OSD bench result
       - OSD_DOWN
     valgrind:
