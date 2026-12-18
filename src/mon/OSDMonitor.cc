@@ -8539,6 +8539,27 @@ string OSDMonitor::clients_lacking_features(uint64_t features) const
   return ss.str();
 }
 
+std::string OSDMonitor::why_crush_needs_newer_clients(const OSDMap& oldmap,
+                                                      const OSDMap& newmap)
+{
+  if (newmap.require_min_compat_client == ceph_release_t::unknown) {
+    return {};
+  }
+  // only a requirement that the CRUSH map adds counts: a cluster upgraded
+  // from a release that backports pool migration has require_pool_migration
+  // with an earlier require_min_compat_client
+  const auto mv = newmap.get_min_compat_client();
+  if (mv <= newmap.require_min_compat_client ||
+      mv <= oldmap.get_min_compat_client()) {
+    return {};
+  }
+  std::ostringstream ss;
+  ss << "new crush map requires client version " << mv
+     << " but require_min_compat_client is "
+     << newmap.require_min_compat_client;
+  return ss.str();
+}
+
 bool OSDMonitor::validate_crush_against_features(const CrushWrapper *newcrush,
                                                  ostream &ss)
 {
@@ -8549,14 +8570,9 @@ bool OSDMonitor::validate_crush_against_features(const CrushWrapper *newcrush,
   newmap.apply_incremental(new_pending);
 
   // client compat
-  if (newmap.require_min_compat_client != ceph_release_t::unknown) {
-    auto mv = newmap.get_min_compat_client();
-    if (mv > newmap.require_min_compat_client) {
-      ss << "new crush map requires client version " << mv
-	 << " but require_min_compat_client is "
-	 << newmap.require_min_compat_client;
-      return false;
-    }
+  if (auto why = why_crush_needs_newer_clients(osdmap, newmap); !why.empty()) {
+    ss << why;
+    return false;
   }
 
   // osd compat

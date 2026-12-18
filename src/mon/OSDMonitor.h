@@ -1194,6 +1194,10 @@ public:
   // migration, or empty if it can.
   static std::string why_cannot_require_pool_migration(
     const OSDMap& osdmap, const OSDMap::Incremental& pending_inc);
+  // Why the CRUSH map of newmap, the update of oldmap, needs clients newer
+  // than require_min_compat_client, or empty
+  static std::string why_crush_needs_newer_clients(const OSDMap& oldmap,
+                                                   const OSDMap& newmap);
 
   // The pool creation defaults that the stretch mode commands write: the
   // zone count and replicas per zone, and the zone failure domain unless it

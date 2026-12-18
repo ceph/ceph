@@ -2003,6 +2003,22 @@ protected:
     }
     ASSERT_EQ(0, m.apply_incremental(inc));
   }
+
+  // newmap is m with its CRUSH map changed
+  void change_crush(const OSDMap& m, OSDMap& newmap,
+                    const std::function<void(CrushWrapper&)>& change) {
+    CrushWrapper crush;
+    bufferlist bl;
+    m.crush->encode(bl, CEPH_FEATURES_SUPPORTED_DEFAULT);
+    auto p = bl.cbegin();
+    crush.decode(p);
+    change(crush);
+    OSDMap::Incremental inc(m.get_epoch() + 1);
+    inc.fsid = m.get_fsid();
+    crush.encode(inc.crush, CEPH_FEATURES_SUPPORTED_DEFAULT);
+    newmap.deepish_copy_from(m);
+    ASSERT_EQ(0, newmap.apply_incremental(inc));
+  }
 };
 
 // Test osd pool migrate is refused until the upgrade is committed, and
@@ -2056,4 +2072,35 @@ TEST_F(OSDMonitorPoolMigrationTest, RequireClientsNeedsUpgradeCommitted) {
   OSDMap::Incremental commit(before.get_epoch() + 1);
   commit.new_require_osd_release = ceph_release_t::vampire;
   EXPECT_EQ("", OSDMonitor::why_cannot_require_pool_migration(before, commit));
+}
+
+// Test a cluster whose pool migration requirement was set by a release that
+// backports it, below the release get_min_compat_client() names for it, can
+// still change its CRUSH map, and a change that needs newer clients is still
+// refused
+TEST_F(OSDMonitorPoolMigrationTest, CrushChangeAfterBackportedRequirement) {
+  OSDMap backport;
+  make_map(backport, ceph_release_t::umbrella, true, true,
+           ceph_release_t::umbrella);
+  ASSERT_GT(backport.get_min_compat_client(),
+            backport.get_require_min_compat_client());
+  OSDMap newmap;
+  change_crush(backport, newmap, [](CrushWrapper& crush) {
+    ASSERT_LE(0, crush.add_simple_rule("other", "default", "osd", "",
+                                       "firstn", pg_pool_t::TYPE_REPLICATED));
+  });
+  EXPECT_EQ("", OSDMonitor::why_crush_needs_newer_clients(backport, newmap));
+
+  OSDMap jewel;
+  make_map(jewel, ceph_release_t::vampire, true, false,
+           ceph_release_t::jewel);
+  ASSERT_GE(ceph_release_t::jewel, jewel.get_min_compat_client());
+  change_crush(jewel, newmap, [](CrushWrapper& crush) {
+    std::stringstream ss;
+    ASSERT_LE(0, crush.add_indep_multi_osd_per_failure_domain_rule(
+                "msr", "default", "host", 2, 1, "", &ss)) << ss.str();
+  });
+  EXPECT_EQ("new crush map requires client version squid but "
+            "require_min_compat_client is jewel",
+            OSDMonitor::why_crush_needs_newer_clients(jewel, newmap));
 }
