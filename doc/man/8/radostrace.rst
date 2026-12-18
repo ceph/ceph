@@ -20,9 +20,9 @@ Description
 **radostrace** is an eBPF-based tracing tool that provides real-time
 visibility into RADOS client operations. It attaches uprobes to the
 ``Objecter::_send_op`` and ``Objecter::_finish_op`` functions in
-librados, and prints one line per completed RADOS operation with its
-end-to-end latency, object name, pool, placement group, acting set,
-operation types and extent information.
+librados, and prints completed RADOS operations with their end-to-end
+latency (or per-attempt latency when resent), object name, pool,
+placement group, acting set, operation types and extent information.
 
 It can trace any running librados-based client -- QEMU/RBD, RGW,
 cephfs-mirror, ``rados bench``, etc. -- without code changes,
@@ -64,7 +64,7 @@ Options
 Output
 ======
 
-radostrace outputs one line per completed RADOS operation::
+Normally, radostrace outputs one line per completed RADOS operation::
 
      pid  client     tid  pool   pg           acting          WR    size  latency     object[ops]
    12345   12345       1     1   1b           [0,1,2]          W    4096     1234     myobject [write][0, 4096]
@@ -80,13 +80,23 @@ pg            PG ID
 acting        List of OSDs in the acting set for this PG
 WR            ``W`` for write operations, ``R`` for read operations
 size          Size of the I/O operation in bytes
-latency       End-to-end latency in microseconds
+latency       End-to-end latency in microseconds (per-attempt when resent)
 object[ops]   Object name followed by operation list and extent info
 ============  ================================================================
 
 For operations with extents (read/write), the offset and length are
 shown in brackets: ``[offset, length]``. RADOS class method invocations
 are shown as ``call(class.method)``.
+
+When an operation is resent (e.g. during an OSD failover), each earlier
+attempt prints an extra line ending in ``[resent]`` with its own acting
+set and per-attempt latency::
+
+       pid  client     tid  pool  pg         acting  WR     size  latency     object[ops]
+   3066176    5138     454     1   3        [1,2,0]   W     4096  4192351     object453 [set-alloc-hint write][0, 4096] [resent]
+   3066176    5138     454     1   3          [1,0]   W     4096  1016363     object453 [set-alloc-hint write][0, 4096]
+
+Canceled and timed-out operations currently print as normal completions.
 
 Examples
 ========

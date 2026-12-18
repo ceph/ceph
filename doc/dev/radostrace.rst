@@ -47,7 +47,7 @@ What RadosTrace Captures
 RadosTrace instruments the ``Objecter::_send_op`` and ``Objecter::_finish_op``
 functions in librados to capture:
 
-- **Latency**: End-to-end time from operation submission to completion
+- **Latency**: End-to-end time from operation submission to completion (per-attempt when an operation is resent)
 - **Object name**: The RADOS object being accessed
 - **Pool and PG**: Pool ID and placement group (m_seed)
 - **Target OSDs**: Which OSDs handled the request
@@ -130,7 +130,7 @@ Command Line Options
 Output Format
 =============
 
-RadosTrace outputs one line per completed RADOS operation:
+Normally, RadosTrace outputs one line per completed RADOS operation:
 
 .. code-block:: text
 
@@ -151,7 +151,7 @@ pg            PG ID
 acting        List of OSDs in the acting set for this PG
 WR            ``W`` for write operations, ``R`` for read operations
 size          Size of the I/O operation in bytes
-latency       End-to-end latency in microseconds
+latency       End-to-end latency in microseconds (per-attempt when resent)
 object[ops]   Object name followed by operation list and extent info
 ============  ================================================================
 
@@ -168,6 +168,18 @@ The operation list shows the specific RADOS operations performed:
 
 For operations with extents (read/write), the offset and length are shown
 in brackets: ``[offset, length]``.
+
+When an operation is resent (e.g. during an OSD failover), each earlier
+attempt prints an extra line ending in ``[resent]`` with its own acting
+set and per-attempt latency:
+
+.. code-block:: text
+
+       pid  client     tid  pool  pg         acting  WR     size  latency     object[ops]
+   3066176    5138     454     1   3        [1,2,0]   W     4096  4192351     object453 [set-alloc-hint write][0, 4096] [resent]
+   3066176    5138     454     1   3          [1,0]   W     4096  1016363     object453 [set-alloc-hint write][0, 4096]
+
+Canceled and timed-out operations currently print as normal completions.
 
 Examples
 ========
@@ -252,7 +264,8 @@ BPF Program (radostrace.bpf.c)
 The eBPF program runs in kernel context and is attached to two uprobes:
 
 1. ``uprobe_send_op``: Attached to ``Objecter::_send_op``, captures operation
-   details when a request is sent to an OSD.
+   details when a request is sent to an OSD (and flushes any prior in-flight
+   attempt for the same ``(client_id, tid)`` marked ``[resent]``).
 
 2. ``uprobe_finish_op``: Attached to ``Objecter::_finish_op``, captures the
    completion timestamp and calculates latency.
