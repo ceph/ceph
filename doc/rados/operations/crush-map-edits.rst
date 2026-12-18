@@ -35,8 +35,8 @@ Prerequisites
 - The ``crushtool`` command. It comes with the ``ceph-base`` package, and
   ``cephadm shell`` provides it (see :ref:`cephadm-enable-cli`). The shell
   runs in a container that is removed when you exit, so files that you write
-  outside a directory mounted from the host are lost. To keep the map
-  files on the host, start the shell with
+  outside a directory mounted from the host are lost. To persist the CRUSH
+  map files on the host, start the shell with
   ``cephadm shell --mount {directory}`` and work in the mounted directory:
   for example, ``cephadm shell --mount /root/crush1701`` makes the host
   directory ``/root/crush1701`` appear as ``/mnt/crush1701`` in the
