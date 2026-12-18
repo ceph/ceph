@@ -12454,6 +12454,13 @@ void MDCache::merge_dir(CInode *diri, frag_t frag)
     return;
   }
 
+  // An open dirfrag that contains @frag is a leaf above it: there is
+  // nothing under @frag to merge.
+  if (dirs.empty()) {
+    dout(10) << " " << frag << " is below a leaf for " << *diri << dendl;
+    return;
+  }
+
   if (!can_fragment(diri, dirs))
     return;
 
