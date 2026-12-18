@@ -64,8 +64,9 @@ case "${CEPH_BASE_BRANCH}~${DISTRO_KIND}" in
         pkgs=(wget reprepro curl lksctp-tools libsctp-dev protobuf-compiler ragel libc-ares-dev)
         # Use the distro's clang-19 when it has one; run-make.sh then skips
         # llvm.sh. Otherwise llvm.sh needs add-apt-repository to install
-        # clang from apt.llvm.org.
-        if apt-cache show clang-19 >/dev/null 2>&1; then
+        # clang from apt.llvm.org. apt-cache show succeeds on jammy, where
+        # clang-19 is only a name other packages refer to; madison does not.
+        if [ -n "$(apt-cache madison clang-19)" ]; then
             pkgs+=(clang-19)
         else
             pkgs+=(software-properties-common)
