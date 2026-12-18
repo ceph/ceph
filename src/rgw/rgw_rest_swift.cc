@@ -2418,15 +2418,29 @@ int RGWFormPost::error_handler(int err_no, std::string *error_content, optional_
 void RGWFormPost::send_response()
 {
   std::string redirect = get_part_str(ctrl_parts, "redirect");
-  if (! redirect.empty()) {
-    op_ret = STATUS_REDIRECT;
-  }
+  const int upload_ret = op_ret;
 
-  set_req_state_err(s, op_ret);
-  s->err.err_code = err_msg;
-  dump_errno(s);
-  if (! redirect.empty()) {
-    dump_redirect(s, redirect);
+  if (!redirect.empty()) {
+    set_req_state_err(s, upload_ret);
+    if (!err_msg.empty()) {
+      s->err.err_code = err_msg;
+    }
+    std::string location = redirect;
+    const char sep = (redirect.find('?') == std::string::npos) ? '?' : '&';
+    location.append(1, sep);
+    location.append("status=");
+    location.append(std::to_string(s->err.http_ret));
+    if (!err_msg.empty()) {
+      location.append("&message=");
+      location.append(url_encode(err_msg));
+    }
+    op_ret = STATUS_REDIRECT;
+    dump_errno(s);
+    dump_redirect(s, location);
+  } else {
+    set_req_state_err(s, op_ret);
+    s->err.err_code = err_msg;
+    dump_errno(s);
   }
   end_header(s, this);
 }
