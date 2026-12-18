@@ -238,11 +238,11 @@ void ECCommon::ReadPipeline::get_all_avail_shards(
       }
       if (have.contains(rel_shard)) {
         ceph_assert(shards.contains(rel_shard));
-        dout(10) << __func__ << ": skipping backfill " << pg_shard
+        dout(15) << __func__ << ": skipping backfill " << pg_shard
                  << " (rel_shard=" << rel_shard << ") - already have this shard" << dendl;
         continue;
       }
-      dout(10) << __func__ << ": checking backfill " << pg_shard
+      dout(15) << __func__ << ": checking backfill " << pg_shard
                << " (rel_shard=" << rel_shard << ")" << dendl;
       ceph_assert(!shards.count(rel_shard));
       const pg_info_t &info = get_parent()->get_shard_info(pg_shard);
@@ -266,7 +266,7 @@ void ECCommon::ReadPipeline::get_all_avail_shards(
     }
     for (auto &&pg_shard: miter->second) {
 
-      dout(10) << __func__ << ": checking missing_loc " << pg_shard << dendl;
+      dout(15) << __func__ << ": checking missing_loc " << pg_shard << dendl;
       if (const auto m = get_parent()->maybe_get_shard_missing(pg_shard)) {
         ceph_assert(!m->is_missing(hoid));
       }
@@ -342,7 +342,7 @@ int ECCommon::ReadPipeline::  get_min_avail_to_read_shards(
   ceph_assert(!for_recovery || !do_redundant_reads);
 
   if (read_request.object_size == 0) {
-    dout(10) << __func__ << " empty read" << dendl;
+    dout(15) << __func__ << " empty read" << dendl;
     return 0;
   }
   shard_id_set want;
@@ -608,7 +608,7 @@ void ECCommon::ReadPipeline::start_read_op(
       for_recovery,
       std::move(on_complete),
       std::move(to_read))).first->second;
-  dout(10) << __func__ << ": starting " << op << dendl;
+  dout(20) << __func__ << ": starting " << op << dendl;
   if (op.op) {
 #ifndef WITH_CRIMSON
     op.trace = op.op->pg_trace;
@@ -623,7 +623,7 @@ void ECCommon::ReadPipeline::do_read_op(ReadOp &rop) {
   const ceph_tid_t tid = rop.tid;
   bool reads_sent = false;
 
-  dout(10) << __func__ << ": starting read " << rop << dendl;
+  dout(20) << __func__ << ": starting read " << rop << dendl;
   ceph_assert(!rop.to_read.empty());
 
   map<pg_shard_t, ECSubRead> messages;
@@ -722,14 +722,33 @@ void ECCommon::ReadPipeline::do_read_op(ReadOp &rop) {
       rop.cross_zone_read_dispatch_time[pg_shard] = ceph_clock_now();
     }
     m.push_back(std::make_pair(pg_shard.osd, msg));
-    dout(10) << __func__ << ": will send msg " << *msg
+    dout(15) << __func__ << ": will send msg " << *msg
              << " to osd." << pg_shard.osd << dendl;
   }
   if (!m.empty()) {
     get_parent()->send_message_osd_cluster(m, get_osdmap_epoch());
   }
 
-  dout(10) << __func__ << ": started " << rop << dendl;
+  dout(10) << __func__ << ": sent tid=" << tid
+           << " priority=" << priority
+           << " for_recovery=" << rop.for_recovery
+           << " redundant=" << rop.do_redundant_reads;
+  for (auto &&[hoid, read_request] : rop.to_read) {
+    *_dout << " " << hoid << " size=" << read_request.object_size
+           << " reads={";
+    for (auto &&[_, shard_read] : read_request.shard_reads) {
+      *_dout << " " << shard_read.pg_shard << ":" << shard_read.extents;
+    }
+    *_dout << " }";
+    if (read_request.want_attrs) {
+      *_dout << " +attrs";
+    }
+    if (read_request.want_omap_header || read_request.want_omap_keys) {
+      *_dout << " +omap";
+    }
+  }
+  *_dout << dendl;
+  dout(20) << __func__ << ": started " << rop << dendl;
 
 #if WITH_CRIMSON
   if (local_read_op) {
@@ -952,7 +971,7 @@ int ECCommon::ReadPipeline::send_all_remaining_reads(
       rop.to_read.at(hoid).want_attrs &&
       (!rop.complete.at(hoid).attrs || rop.complete.at(hoid).attrs->empty());
   if (want_attrs) {
-    dout(10) << __func__ << " want attrs again" << dendl;
+    dout(10) << __func__ << " tid=" << rop.tid << " " << hoid << " want attrs again" << dendl;
   }
 
   // Check if we need to read omap_header again
@@ -961,7 +980,7 @@ int ECCommon::ReadPipeline::send_all_remaining_reads(
       !rop.complete.at(hoid).omap_header;
   if (want_omap_header) {
     ceph_assert(get_parent()->get_pool().supports_omap());
-    dout(10) << __func__ << " want omap_header again" << dendl;
+    dout(10) << __func__ << " tid=" << rop.tid << " " << hoid << " want omap_header again" << dendl;
   }
 
   // Check if we need to read omap_keys again
@@ -970,7 +989,7 @@ int ECCommon::ReadPipeline::send_all_remaining_reads(
       (!rop.complete.at(hoid).omap_entries || rop.complete.at(hoid).omap_entries->empty());
   if (want_omap_keys) {
     ceph_assert(get_parent()->get_pool().supports_omap());
-    dout(10) << __func__ << " want omap_keys again" << dendl;
+    dout(10) << __func__ << " tid=" << rop.tid << " " << hoid << " want omap_keys again" << dendl;
   }
 
   read_request_t &read_request = rop.to_read.at(hoid);
@@ -1275,7 +1294,16 @@ void ECCommon::RMWPipeline::finish_rmw(OpRef const &op) {
   dout(20) << __func__ << " op=" << *op << dendl;
 
   if (op->on_all_commit) {
-    dout(10) << __func__ << " Calling on_all_commit on " << *op << dendl;
+    dout(10) << __func__ << " Calling on_all_commit tid=" << op->tid
+             << " reqid=" << op->reqid
+             << " v=" << op->version
+             << " " << op->hoid;
+#ifndef WITH_CRIMSON
+    if (op->client_op) {
+      *_dout << " lat=" << double(ceph_clock_now() - op->client_op->get_initiated());
+    }
+#endif
+    *_dout << dendl;
     op->on_all_commit->complete(0);
     op->on_all_commit = nullptr;
     op->trace.event("ec write all committed");
@@ -1372,10 +1400,18 @@ void ECCommon::RecoveryBackend::handle_recovery_push(
   RecoveryMessages *m,
   bool is_repair) {
   if (get_parent()->check_failsafe_full()) {
-    dout(10) << __func__ << " Out of space (failsafe) processing push request."
-             << dendl;
+    dout(0) << __func__ << " Out of space (failsafe) processing push request "
+            << op.soid << dendl;
     ceph_abort();
   }
+
+  dout(10) << __func__ << " " << op.soid << " v=" << op.version
+           << " data=" << op.data.length()
+           << " first=" << op.before_progress.first
+           << " complete=" << (op.after_progress.data_complete &&
+                               op.after_progress.omap_complete)
+           << (is_repair ? " repair" : "")
+           << dendl;
 
   bool oneshot = op.before_progress.first
     && op.after_progress.data_complete && op.after_progress.omap_complete;
@@ -1389,7 +1425,7 @@ void ECCommon::RecoveryBackend::handle_recovery_push(
                       ghobject_t::NO_GEN,
                       get_parent()->whoami_shard().shard);
     if (op.before_progress.first) {
-      dout(10) << __func__ << ": Adding oid "
+      dout(15) << __func__ << ": Adding oid "
 	       << tobj.hobj << " in the temp collection" << dendl;
       add_temp_obj(tobj.hobj);
     }
@@ -1458,7 +1494,7 @@ void ECCommon::RecoveryBackend::handle_recovery_push(
 
   if (op.after_progress.data_complete
     && op.after_progress.omap_complete && !oneshot) {
-    dout(10) << __func__ << ": Removing oid "
+    dout(15) << __func__ << ": Removing oid "
 	     << tobj.hobj << " from the temp collection" << dendl;
     clear_temp_obj(tobj.hobj);
     m->t.remove(coll, ghobject_t(
@@ -1501,8 +1537,11 @@ void ECCommon::RecoveryBackend::handle_recovery_push_reply(
     const PushReplyOp &op,
     pg_shard_t from,
     RecoveryMessages *m) {
-  if (!recovery_ops.count(op.soid))
+  if (!recovery_ops.count(op.soid)) {
+    dout(10) << __func__ << " " << op.soid << " from " << from
+             << " no recovery op, ignoring" << dendl;
     return;
+  }
   RecoveryOp &rop = recovery_ops[op.soid];
   ceph_assert(rop.waiting_on_pushes.contains(from));
   rop.waiting_on_pushes.erase(from);
@@ -1572,7 +1611,7 @@ void ECCommon::RecoveryBackend::handle_recovery_read_complete(
     read_result_t &&res,
     read_request_t &req,
     RecoveryMessages *m) {
-  dout(10) << __func__ << ": returned " << hoid << " " << res << dendl;
+  dout(15) << __func__ << ": returned " << hoid << " " << res << dendl;
   ceph_assert(recovery_ops.contains(hoid));
   RecoveryBackend::RecoveryOp &op = recovery_ops[hoid];
 
@@ -1590,7 +1629,7 @@ void ECCommon::RecoveryBackend::handle_recovery_read_complete(
       if (get_parent()->get_pool().supports_omap()) {
         if (op.obc && !op.obc->obs.oi.is_omap()) {
           op.recovery_progress.omap_complete = true;
-          dout(10) << __func__ << ": object " << hoid
+          dout(15) << __func__ << ": object " << hoid
                    << " has no omap flag, marking omap_complete" << dendl;
         }
       } else {
@@ -1731,7 +1770,7 @@ void ECCommon::RecoveryBackend::dispatch_recovery_messages(
 void ECCommon::RecoveryBackend::continue_recovery_op(
   RecoveryBackend::RecoveryOp &op,
   RecoveryMessages *m) {
-  dout(10) << __func__ << ": continuing " << op << dendl;
+  dout(15) << __func__ << ": continuing " << op << dendl;
   using RecoveryOp = RecoveryBackend::RecoveryOp;
   while (1) {
     switch (op.state) {
@@ -1846,7 +1885,7 @@ void ECCommon::RecoveryBackend::continue_recovery_op(
         m->recovery_read(
           op.hoid,
           read_request);
-        dout(10) << __func__ << ": IDLE return " << op << dendl;
+        dout(15) << __func__ << ": IDLE return " << op << dendl;
         return;
       }
     }
@@ -1879,7 +1918,7 @@ void ECCommon::RecoveryBackend::continue_recovery_op(
                                           pop.data.length());
           op.cross_zone_recovery_push_dispatch_time[pg_shard] = ceph_clock_now();
         }
-        dout(10) << __func__ << ": pop shard=" << pg_shard
+        dout(15) << __func__ << ": pop shard=" << pg_shard
                  << ", oid=" << pop.soid
                  << ", before_progress=" << op.recovery_progress
 		 << ", after_progress=" << after_progress
@@ -1890,7 +1929,7 @@ void ECCommon::RecoveryBackend::continue_recovery_op(
         if (op.recovery_progress.first) {
           if (sinfo.is_nonprimary_shard(pg_shard.shard)) {
             if (pop.version == op.recovery_info.oi.version) {
-              dout(10) << __func__ << ": copy OI attr only" << dendl;
+              dout(20) << __func__ << ": copy OI attr only" << dendl;
               pop.attrset[OI_ATTR] = op.xattrs[OI_ATTR];
             } else {
               // We are recovering a partial write - make sure we push the correct
@@ -1906,7 +1945,7 @@ void ECCommon::RecoveryBackend::continue_recovery_op(
               pop.attrset[OI_ATTR] = bl;
             }
           } else {
-            dout(10) << __func__ << ": push all attrs (not nonprimary)" << dendl;
+            dout(20) << __func__ << ": push all attrs (not nonprimary)" << dendl;
             pop.attrset = op.xattrs;
             if (op.omap_header) {
               ceph_assert(get_parent()->get_pool().supports_omap());
@@ -1937,7 +1976,7 @@ void ECCommon::RecoveryBackend::continue_recovery_op(
       op.returned_data.reset();
       op.waiting_on_pushes = op.missing_on;
       op.recovery_progress = after_progress;
-      dout(10) << __func__ << ": READING return " << op << dendl;
+      dout(15) << __func__ << ": READING return " << op << dendl;
       return;
     }
     case RecoveryOp::WRITING: {
@@ -1949,7 +1988,7 @@ void ECCommon::RecoveryBackend::continue_recovery_op(
                i != op.missing_on.end();
                ++i) {
             if (*i != get_parent()->primary_shard()) {
-              dout(10) << __func__ << ": on_peer_recover on " << *i
+              dout(15) << __func__ << ": on_peer_recover on " << *i
 		       << ", obj " << op.hoid << dendl;
               get_parent()->on_peer_recover(
                 *i,
@@ -1971,7 +2010,7 @@ void ECCommon::RecoveryBackend::continue_recovery_op(
           return;
         } else {
           op.state = RecoveryOp::IDLE;
-          dout(10) << __func__ << ": WRITING continue " << op << dendl;
+          dout(15) << __func__ << ": WRITING continue " << op << dendl;
           continue;
         }
       }
@@ -2019,7 +2058,7 @@ ECCommon::RecoveryBackend::recover_object(
          get_parent()->get_acting_recovery_backfill_shards().begin();
        i != get_parent()->get_acting_recovery_backfill_shards().end();
        ++i) {
-    dout(10) << "checking " << *i << dendl;
+    dout(20) << "checking " << *i << dendl;
     const auto& missing = get_parent()->get_shard_missing(*i);
     if (auto it = missing.get_items().find(hoid);
           it != missing.get_items().end()) {
@@ -2051,7 +2090,7 @@ ECCommon::RecoveryBackend::recover_object(
       ceph_assert(get_parent()->get_pool().supports_omap());
     }
   }
-  dout(10) << __func__ << ": built op " << op << dendl;
+  dout(15) << __func__ << ": built op " << op << dendl;
   return op;
 }
 
