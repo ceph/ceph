@@ -3957,6 +3957,7 @@ void CInode::mark_clientwriteable()
     if (num_caps_notable == 0)
       mdcache->open_file_table.add_inode(this);
     state_set(STATE_CLIENTWRITEABLE);
+    mdcache->open_file_table.notify_clientwriteable(this);
   }
 }
 
@@ -3966,6 +3967,7 @@ void CInode::clear_clientwriteable()
     if (num_caps_notable == 0)
       mdcache->open_file_table.remove_inode(this);
     state_clear(STATE_CLIENTWRITEABLE);
+    mdcache->open_file_table.notify_clientwriteable(this);
   }
 }
 
