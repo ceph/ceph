@@ -3857,9 +3857,12 @@ Then run the following:
         return self.mgr_service.get_active_daemon(self.cache.get_daemons_by_type('mgr'))
 
     def get_active_mgr_digests(self) -> List[str]:
-        digests = self.mgr_service.get_active_daemon(
-            self.cache.get_daemons_by_type('mgr')).container_image_digests
-        return digests if digests else []
+        dd = self.mgr_service.get_active_daemon(self.cache.get_daemons_by_type('mgr'))
+        digests = [d for d in (dd.container_image_digests or []) if d]
+        if not digests and dd.container_image_id:
+            # an image without a repo digest is known by its ID
+            return [dd.container_image_id.replace('sha256:', '')]
+        return digests
 
     def _schedule_daemon_action(self, daemon_name: str, action: str, force: bool = False) -> str:
         dd = self.cache.get_daemon(daemon_name)
