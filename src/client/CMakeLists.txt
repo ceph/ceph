@@ -1,5 +1,13 @@
 set(libclient_srcs
   Client.cc
+  ClientCaps.cc
+  ClientIO.cc
+  ClientDir.cc
+  ClientSnap.cc
+  ClientXattr.cc
+  ClientLL.cc
+  ClientQuota.cc
+  ClientFscrypt.cc
   Dentry.cc
   Fh.cc
   Inode.cc
