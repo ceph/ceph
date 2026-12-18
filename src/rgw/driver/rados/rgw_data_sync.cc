@@ -3172,21 +3172,16 @@ RGWCoroutine *RGWArchiveDataSyncModule::sync_object(const DoutPrefixProvider *dp
   ldout(sc->cct, 5) << "SYNC_ARCHIVE: sync_object: b=" << sync_pipe.info.source_bs.bucket << " k=" << key << " versioned_epoch=" << versioned_epoch.value_or(0) << dendl;
 
   std::optional<rgw_obj_key> dest_key;
-  bool stat_follow_olh = false;
-
-
-  if (versioned_epoch.value_or(0) == 0) { /* force version if not set */
-    stat_follow_olh = true;
+  const bool stat_follow_olh = versioned_epoch.value_or(0) == 0;
+  if (stat_follow_olh) {
     versioned_epoch = 0;
-    dest_key = key;
-    if (key.instance.empty()) {
-      sync_env->driver->getRados()->gen_rand_obj_instance_name(&(*dest_key));
-    }
   }
 
-  if (key.instance.empty()) {
+  // A null source version can be overwritten. Preserve each archived copy
+  // under its own version ID while fetching the exact source version.
+  if (key.instance.empty() || key.have_null_instance()) {
     dest_key = key;
-    sync_env->driver->getRados()->gen_rand_obj_instance_name(&(*dest_key));
+    sync_env->driver->getRados()->gen_rand_obj_instance_name(&*dest_key);
   }
 
   return new RGWObjFetchCR(sc, sync_pipe, key, dest_key, versioned_epoch,
