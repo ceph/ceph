@@ -174,7 +174,7 @@ use :ref:`mgr-rgw-module` or issue commands of the following form:
 
 .. prompt:: bash #
 
-  radosgw-admin zonegroup create --rgw-zonegroup=<zonegroup-name>  --master
+  radosgw-admin zonegroup create --rgw-realm=<realm-name> --rgw-zonegroup=<zonegroup-name> --master
 
 .. prompt:: bash #
 
@@ -579,10 +579,12 @@ Service specs are YAML blocks with the following properties:
       virtual_interface_networks: [ ... ] # optional: list of CIDR networks
       first_virtual_router_id: <integer>  # optional: default 50
       health_check_interval: <string>     # optional: Default is 2s.
+      ssl: true
       ssl_cert: |                         # optional: SSL certificate and key
         -----BEGIN CERTIFICATE-----
         ...
         -----END CERTIFICATE-----
+      ssl_key: |
         -----BEGIN PRIVATE KEY-----
         ...
         -----END PRIVATE KEY-----
