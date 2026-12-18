@@ -4,6 +4,13 @@ Builds Ceph packages and the Ceph container image on
 [Konflux](https://konflux-ci.dev) or plain Tekton. Same stages as the
 `ceph-dev-pipeline` Jenkins job. Every task is a pod.
 
+Two pipelines, because Konflux tracks one output per run:
+
+- `ceph-build`: the packages for one distro.
+- `ceph-container`: the Ceph image, from the packages of the same commit.
+
+`ceph-build`:
+
 | Task | What it does |
 |---|---|
 | `clone-repository` | Clones Ceph with full history. |
@@ -12,7 +19,14 @@ Builds Ceph packages and the Ceph container image on
 | `source-distribution` | Runs `make-dist`. |
 | `build` | Runs `build-with-container.py --no-container -e rpm` or `-e debs`. Pushes the packages and an SBOM as one OCI artifact. |
 | `upload-packages` | Optional. Publishes the packages as a repository. Supplied by the site. |
-| `container` | Optional. Builds `container/Containerfile` from that repository. |
+
+`ceph-container`:
+
+| Task | What it does |
+|---|---|
+| `clone-repository` | Clones Ceph. |
+| `wait-packages` | Waits until that commit's packages are signed and published. |
+| `container` | Builds `container/Containerfile` from that repository. |
 | `scan-container` | Lists known flaws in that image that have a fix (trivy). Never fails the run. |
 
 Tekton Chains signs and attests the packages, the build image and the
@@ -72,11 +86,33 @@ Where packages get published differs per site. `upload-packages` runs a Task
 the site installs in its cluster and names with `upload-task` and
 `upload-task-namespace`. It gets `packages-url`, `packages-digest`,
 `package-type`, `distro`, `branch`, `sha1`, `version` and `force`. It sets
-`REPO_URL` and `REPO_FILE_URL` (a `.repo` file, passed to the Containerfile
-as `CUSTOM_CEPH_REPO_URL`).
+`REPO_URL` and `REPO_FILE_URL` (a `.repo` file).
 
 A commit that is already published should be left alone unless `force` is
 `"true"`: jobs may be installing from it.
+
+## The container image
+
+Start a `ceph-container` run together with the `ceph-build` run of the same
+commit. Give it the same `ociStorage`, and the `.repo` file the upload task
+publishes as `repo-file-url`. It waits for the packages, 12 hours unless
+`wait-minutes` says otherwise, then builds.
+
+```yaml
+  pipelineRef:
+    resolver: git
+    params:
+      - {name: url, value: https://github.com/ceph/ceph.git}
+      - {name: revision, value: main}
+      - {name: pathInRepo, value: .tekton/pipelines/ceph-container.yaml}
+  params:
+    - {name: git-url, value: https://github.com/ceph/ceph.git}
+    - {name: revision, value: <commit>}
+    - {name: base-image, value: <rocky 10 image>}
+    - {name: ociStorage, value: <registry>/<repository>:<commit>.rocky10}
+    - {name: repo-file-url, value: <repository URL>/config.repo}
+    - {name: packages-public-key, value: <cosign key the packages are signed with>}
+```
 
 ## Compiler cache
 

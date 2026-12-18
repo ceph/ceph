@@ -1,5 +1,5 @@
-# Builds Ceph packages, and optionally the Ceph container image, for one
-# distro. The tasks follow the stages of the ceph-dev-pipeline Jenkins job:
+# Builds Ceph packages for one distro. The tasks follow the stages of the
+# ceph-dev-pipeline Jenkins job:
 #
 #   clone-repository      checkout
 #   builder-image         name the build image and look for it
@@ -7,8 +7,8 @@
 #   source-distribution   make-dist
 #   build                 build-with-container.py -e rpm or -e debs
 #   upload-packages       publish the packages as a repository (site task)
-#   container             the Ceph image from container/Containerfile
-#   scan-container        known flaws in that image
+#
+# The Ceph container image is built from those packages by ceph-container.
 #
 # Every task runs as a pod. Run the pipeline through the Tekton git resolver
 # or from a Pipelines as Code PipelineRun. Tekton Chains signs and attests
@@ -48,8 +48,8 @@ spec:
       type: string
       description: >-
         registry/repository:tag for everything the build stores. Suffixes are
-        added to the tag: .git, .dist, .packages, .container. Build images
-        go in the same repository as builder-<distro>-<week>-<hash>.
+        added to the tag: .git, .dist, .packages. Build images go in the
+        same repository as builder-<distro>-<week>-<hash>.
     - name: builder-build-args
       type: array
       description: >-
@@ -97,7 +97,7 @@ spec:
     # REPO_FILE_URL (a .repo file, for RPMs).
     - name: upload-task
       type: string
-      description: Name of the site's upload Task. Empty skips upload-packages and container.
+      description: Name of the site's upload Task. Empty skips upload-packages.
       default: ""
     - name: upload-task-namespace
       type: string
@@ -109,20 +109,6 @@ spec:
         "true" republishes a commit that is already published. Passed to the
         upload Task.
       default: "false"
-    - name: container
-      type: string
-      description: >-
-        "true" builds the Ceph container image from the uploaded RPM
-        repository.
-      default: "false"
-    - name: container-base-image
-      type: string
-      description: FROM_IMAGE for container/Containerfile.
-      default: ""
-    - name: container-build-args
-      type: array
-      description: Extra build arguments for container/Containerfile.
-      default: []
   results:
     - name: IMAGE_URL
       value: $(tasks.build.results.IMAGE_URL)
@@ -134,10 +120,6 @@ spec:
       value: $(tasks.builder-container.results.IMAGE_URL)
     - name: BUILDER_IMAGE_DIGEST
       value: $(tasks.builder-container.results.IMAGE_DIGEST)
-    - name: CONTAINER_IMAGE_URL
-      value: $(tasks.container.results.IMAGE_URL)
-    - name: CONTAINER_IMAGE_DIGEST
-      value: $(tasks.container.results.IMAGE_DIGEST)
     - name: REPO_URL
       value: $(tasks.upload-packages.results.REPO_URL)
     - name: CHAINS-GIT_URL
@@ -336,55 +318,3 @@ spec:
             value: $(params.upload-task)
           - name: namespace
             value: $(params.upload-task-namespace)
-
-    - name: container
-      when:
-        - input: $(params.container)
-          operator: in
-          values: ["true"]
-      params:
-        - name: IMAGE
-          value: $(params.ociStorage).container
-        - name: DOCKERFILE
-          value: container/Containerfile
-        - name: CONTEXT
-          value: container
-        - name: BUILD_ARGS
-          value:
-            - FROM_IMAGE=$(params.container-base-image)
-            - CEPH_SHA1=$(tasks.clone-repository.results.commit)
-            - CEPH_GIT_REPO=$(params.git-url)
-            - CEPH_REF=$(params.branch)
-            - CUSTOM_CEPH_REPO_URL=$(tasks.upload-packages.results.REPO_FILE_URL)
-            - $(params.container-build-args[*])
-        - name: COMMIT_SHA
-          value: $(tasks.clone-repository.results.commit)
-        - name: SOURCE_ARTIFACT
-          value: $(tasks.clone-repository.results.SOURCE_ARTIFACT)
-        # The context is the whole source tree, which says nothing about
-        # what is in the image.
-        - name: SBOM_SOURCE_SCAN_ENABLED
-          value: "false"
-      taskRef:
-        resolver: bundles
-        params:
-          - name: name
-            value: buildah-oci-ta
-          - name: bundle
-            value: quay.io/konflux-ci/tekton-catalog/task-buildah-oci-ta:0.16.1@sha256:96ca0d6abad87d3800141592e5f872c50b8836cb2d33f2e1dd12e2ffa964a12c
-          - name: kind
-            value: task
-
-    - name: scan-container
-      params:
-        - name: image
-          value: $(tasks.container.results.IMAGE_REF)
-      taskRef:
-        resolver: git
-        params:
-          - name: url
-            value: $(params.tasks-url)
-          - name: revision
-            value: $(params.tasks-revision)
-          - name: pathInRepo
-            value: .tekton/tasks/ceph-scan-image.yaml
