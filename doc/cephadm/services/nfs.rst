@@ -64,6 +64,59 @@ The specification can then be applied by running the following command:
 
    ceph orch apply -i nfs.yaml
 
+.. _cephadm-nfs-idmap:
+
+ID Mapping
+----------
+
+NFSv4 identifies file owners and groups by name, for example
+``root@example.com``, not by number. If the NFS-Ganesha server and a client
+map names in different NFSv4 domains, the client shows files as owned by
+``nobody`` and ``nogroup`` (or ``nfsnobody``). To make them agree, set the same
+``Domain`` on the server and on the clients.
+
+On the server, set ``idmap_conf`` in the service specification. ``cephadm``
+writes each section and its settings to ``/etc/ganesha/idmap.conf`` in the
+NFS-Ganesha container and points NFS-Ganesha at that file:
+
+.. code-block:: yaml
+
+    service_type: nfs
+    service_id: mynfs
+    placement:
+      hosts:
+        - host1
+    spec:
+      idmap_conf:
+        General:
+          Domain: example.com
+
+If the NFS service already exists, add ``idmap_conf`` to its current
+specification instead of applying a new one, so that its other settings are
+kept. Export the specification:
+
+.. prompt:: bash #
+
+   ceph orch ls --service-name nfs.<service_id> --export > nfs.<service_id>.yaml
+
+Add ``idmap_conf`` under ``spec`` in that file, and apply it:
+
+.. prompt:: bash #
+
+   ceph orch apply -i nfs.<service_id>.yaml
+
+``cephadm`` does not redeploy running NFS daemons when only ``idmap_conf``
+changes, so redeploy them to write the new ``idmap.conf``. This restarts
+NFS-Ganesha:
+
+.. prompt:: bash #
+
+   ceph orch redeploy nfs.<service_id>
+
+On each client, set ``Domain`` in the ``[General]`` section of
+``/etc/idmapd.conf``. For the other settings, see the idmapd.conf(5),
+nfsidmap(8), and rpc.idmapd(8) man pages.
+
 .. _cephadm-ha-nfs:
 
 High-availability NFS
