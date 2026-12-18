@@ -17,6 +17,13 @@ Prerequisites
 Configuration
 =============
 
+
+.. note::
+
+   On ESXi 7.0 U3 and later, use the ``esxcli nvme fabrics`` namespace (plural)
+   and ``esxcli network ip interface`` with ``--interface-name`` (not ``uip`` or
+   ``--interface-nme``). Copy the commands below verbatim.
+
 The following instructions will use the default vSphere web client and esxcli.
 
 1. Enable NVMe/TCP on a NIC:
