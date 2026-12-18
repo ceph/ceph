@@ -78,14 +78,36 @@ fi
 # create the packages
 # a) with ccache to speed things up when building repeatedly
 # b) do not sign the packages
-# c) use half of the available processors
+# c) one job per CPU, fewer when memory is short
 #
-: ${NPROC:=$(nproc)}
-RAM_MB=$(vmstat --stats --unit m | grep 'total memory' | awk '{print $1}')
-if test "$NPROC" -gt 50; then
-    MAX_JOBS=$((${RAM_MB} / 4000))
-else
-    MAX_JOBS=$((${RAM_MB} / 3000))
+# CPUs this build may use. A container can have fewer than the host.
+build_cpus() {
+    local n quota period
+    n=$(nproc)
+    if read -r quota period 2>/dev/null </sys/fs/cgroup/cpu.max &&
+        [ "$quota" != max ]; then
+        quota=$(((quota + period - 1) / period))
+        [ "$quota" -lt "$n" ] && n=$quota
+    fi
+    echo "$n"
+}
+# Memory this build may use, in MiB: what is free on the host now, or the
+# container's limit when that is less.
+build_mem_mb() {
+    local mb limit
+    mb=$(awk '/^MemAvailable:/ {print int($2 / 1024)}' /proc/meminfo)
+    limit=$(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo max)
+    if [ "$limit" != max ]; then
+        limit=$((limit / 1048576))
+        [ "$limit" -lt "$mb" ] && mb=$limit
+    fi
+    echo "$mb"
+}
+: ${NPROC:=$(build_cpus)}
+# 3000 MiB per job. A job peaks at about 1800 MiB.
+MAX_JOBS=$(($(build_mem_mb) / 3000))
+if test "$MAX_JOBS" -lt 1; then
+    MAX_JOBS=1
 fi
 if test "$NPROC" -gt "$MAX_JOBS"; then
     JOBS_FLAG="-j${MAX_JOBS}"
