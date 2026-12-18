@@ -208,7 +208,12 @@ class LocalRemoteProcess(object):
         self.stdin = subproc.stdin
         # the caller asked for stdin=PIPE and closes it itself
         self.stdin_pipe = stdin_pipe
-        self.stdout = stdout
+        # the caller asked for stdout=PIPE and reads it itself: give it the
+        # pipe, as teuthology does
+        self.stdout_pipe = (stdout is PIPE or
+                            (isinstance(stdout, int) and
+                             stdout == subprocess.PIPE))
+        self.stdout = subproc.stdout if self.stdout_pipe else stdout
         self.stderr = stderr
         self.usr_args = usr_args
         # this variable is meant for instance of this class named fuse_daemon.
@@ -221,6 +226,8 @@ class LocalRemoteProcess(object):
         self.exitstatus = self.returncode = None
 
     def _write_stdout(self, out):
+        if self.stdout_pipe:
+            return
         if isinstance(self.stdout, StringIO):
             self.stdout.write(out.decode(errors='ignore'))
         elif self.stdout is None:
@@ -235,6 +242,18 @@ class LocalRemoteProcess(object):
             pass
         else:
             self.stderr.write(err)
+
+    def _communicate(self, timeout=None):
+        # communicate() would read a piped stdout to its end and leave
+        # nothing for the caller to read
+        if self.stdout_pipe:
+            self.subproc.stdout = None
+        try:
+            out, err = self.subproc.communicate(timeout=timeout)
+        finally:
+            if self.stdout_pipe:
+                self.subproc.stdout = self.stdout
+        return (b'' if out is None else out), err
 
     def _handle_subprocess_output(self, output, stream):
         if isinstance(stream, StringIO):
@@ -264,7 +283,7 @@ class LocalRemoteProcess(object):
         keep_stdin = self.stdin_pipe and self.stdin is not None
         if keep_stdin:
             self.subproc.stdin = None
-        out, err = self.subproc.communicate(timeout=timeout)
+        out, err = self._communicate(timeout=timeout)
         if keep_stdin:
             self.stdin.close()
             self.stdin = None
@@ -289,7 +308,7 @@ class LocalRemoteProcess(object):
             return True
 
         if self.subproc.poll() is not None:
-            out, err = self.subproc.communicate()
+            out, err = self._communicate()
             self._write_stdout(out)
             self._write_stderr(err)
 
