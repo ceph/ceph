@@ -544,6 +544,13 @@ const ConfigProxy& cls_get_config(cls_method_context_t hctx)
   return crimson::common::local_conf();
 }
 
+const ConfigValues& cls_get_config_values(cls_method_context_t hctx)
+{
+  // not *local_conf().operator->(): a config change frees that object, and
+  // the method can keep the reference across a wait
+  return crimson::common::local_conf().get_local_values();
+}
+
 const object_info_t& cls_get_object_info(cls_method_context_t hctx)
 {
   return reinterpret_cast<crimson::osd::OpsExecuter*>(hctx)->get_object_info();

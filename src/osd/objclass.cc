@@ -654,6 +654,12 @@ const ConfigProxy& cls_get_config(cls_method_context_t hctx)
   return ctx->pg->get_cct()->_conf;
 }
 
+const ConfigValues& cls_get_config_values(cls_method_context_t hctx)
+{
+  PrimaryLogPG::OpContext *ctx = *(PrimaryLogPG::OpContext **)hctx;
+  return *ctx->pg->get_cct()->_conf.operator->();
+}
+
 const object_info_t& cls_get_object_info(cls_method_context_t hctx)
 {
   PrimaryLogPG::OpContext *ctx = *(PrimaryLogPG::OpContext **)hctx;
