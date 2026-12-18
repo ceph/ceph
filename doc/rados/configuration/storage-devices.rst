@@ -2,6 +2,10 @@
  Storage Devices
 =================
 
+.. meta::
+   :description: What storage Ceph OSDs and Monitors use, which OSD back ends Ceph supports now that Filestore is removed, and the key features of BlueStore.
+   :ceph-page-type: concept
+
 There are several Ceph daemons in a storage cluster:
 
 .. _rados_configuration_storage-devices_ceph_osd:

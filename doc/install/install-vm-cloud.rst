@@ -2,6 +2,10 @@
  Install Virtualization for Block Device
 =========================================
 
+.. meta::
+   :description: Install QEMU, KVM and libvirt from your distribution's packages so that virtual machines can use Ceph Block Devices through librbd.
+   :ceph-page-type: procedure
+
 If you intend to use Ceph Block Devices and the Ceph Storage Cluster as a
 backend for Virtual Machines (VMs) or :term:`Cloud Platforms`, install QEMU/KVM
 and ``libvirt`` from your distribution's packages. Ceph does not ship these

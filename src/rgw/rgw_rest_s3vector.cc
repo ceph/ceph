@@ -28,6 +28,48 @@ protected:
 public:
   explicit RGWS3VectorBase(bufferlist&& data) : in_data(std::move(data)) {}
 protected:
+  // the namespace of the request is the one of the user making it
+  void init_namespace() {
+    bucket_ns.tenant = s->bucket_tenant;
+    if (const auto* account_id = std::get_if<rgw_account_id>(&s->owner.id); account_id) {
+      bucket_ns.account = *account_id;
+    }
+  }
+
+  // resolve the backend of the request, and the storage mode of the vector bucket.
+  // the vector bucket is looked up in the namespace of the request, so this must be
+  // called after resolve_namespace(). the name of the vector bucket is empty when
+  // the request has no individual target bucket
+  int init_backend(rgw::s3vector::BackendConfig& backend_config,
+                   const std::string& vector_bucket_name,
+                   optional_yield y) {
+    const auto backend_name = s->cct->_conf.get_val<std::string>("rgw_s3vector_backend");
+    if (rgw::s3vector::get_backend_type(backend_name, backend_config.backend_type) < 0) {
+      return -EINVAL;
+    }
+
+    // Resolve storage mode before entering LanceDB's alternate stack.
+    if (!vector_bucket_name.empty()) {
+      std::unique_ptr<rgw::sal::VectorBucket> bucket;
+      int ret = driver->load_vector_bucket(this,
+          rgw_bucket(bucket_ns.name(), vector_bucket_name),
+          &bucket, y);
+      if (ret < 0 && ret != -ENOENT) {
+        return ret;
+      }
+      rgw::s3vector::StorageMode mode;
+      ret = rgw::s3vector::get_bucket_storage_mode(this,
+          ret == 0 && rgw::s3vector::is_rgw_backend(backend_config.backend_type)
+              ? bucket.get() : nullptr,
+          mode);
+      if (ret < 0) {
+        return ret;
+      }
+      backend_config.storage_mode = mode;
+    }
+    return 0;
+  }
+
   template<typename RestConfig>
   int do_init_processing(rgw::s3vector::VectorBucketConfig<RestConfig>& configuration,
                          optional_yield y) {
@@ -35,11 +77,7 @@ protected:
     auto& backend_config = configuration.backend_config;
     backend_config.storage_mode.reset();
 
-    // the namespace of the request is the one of the user making it
-    bucket_ns.tenant = s->bucket_tenant;
-    if (const auto* account_id = std::get_if<rgw_account_id>(&s->owner.id); account_id) {
-      bucket_ns.account = *account_id;
-    }
+    init_namespace();
 
     if (in_data.length() == 0) {
       ldpp_dout(this, 1) << "ERROR: JSON s3vector payload missing" << dendl;
@@ -58,11 +96,6 @@ protected:
       return -EINVAL;
     }
 
-    const auto backend_name = s->cct->_conf.get_val<std::string>("rgw_s3vector_backend");
-    if (rgw::s3vector::get_backend_type(backend_name, backend_config.backend_type) < 0) {
-      return -EINVAL;
-    }
-
     int rc = 0;
     if constexpr (requires { rest_config.vector_bucket_arn; }) {
       rc = resolve_namespace(rest_config.vector_bucket_arn, y);
@@ -72,29 +105,12 @@ protected:
     if (rc < 0) {
       return rc;
     }
-    // Resolve storage mode before entering LanceDB's alternate stack.
     // ListVectorBuckets has no individual target bucket.
     if constexpr (requires { rest_config.vector_bucket_name; }) {
-      if (!rest_config.vector_bucket_name.empty()) {
-        std::unique_ptr<rgw::sal::VectorBucket> bucket;
-        int ret = driver->load_vector_bucket(this,
-            rgw_bucket(bucket_ns.name(), rest_config.vector_bucket_name),
-            &bucket, y);
-        if (ret < 0 && ret != -ENOENT) {
-          return ret;
-        }
-        rgw::s3vector::StorageMode mode;
-        ret = rgw::s3vector::get_bucket_storage_mode(this,
-            ret == 0 && rgw::s3vector::is_rgw_backend(backend_config.backend_type)
-                ? bucket.get() : nullptr,
-            mode);
-        if (ret < 0) {
-          return ret;
-        }
-        backend_config.storage_mode = mode;
-      }
+      return init_backend(backend_config, rest_config.vector_bucket_name, y);
+    } else {
+      return init_backend(backend_config, std::string{}, y);
     }
-    return 0;
   }
 
   // a vector bucket that is identified by name is looked up in the namespace of
@@ -264,6 +280,13 @@ protected:
     set_req_state_err(s, op_ret);
     dump_errno(s);
 
+    const auto body = validation_error_body();
+    end_header(s, this, "application/json", body.size(), false, true);
+    dump_body(s, body);
+  }
+
+  // the body of the reply to a request that has validation errors
+  std::string validation_error_body() const {
     JSONFormatter f;
     f.open_object_section("");
     ::encode_json("code", std::string("ValidationException"), &f);
@@ -279,9 +302,7 @@ protected:
     f.close_section(); // root
     std::stringstream ss;
     f.flush(ss);
-    const auto body = ss.str();
-    end_header(s, this, "application/json", body.size(), false, true);
-    dump_body(s, body);
+    return ss.str();
   }
 };
 
@@ -688,8 +709,47 @@ private:
   RGWOpType get_type() override { return RGW_OP_S3VECTOR_PUT_VECTORS; }
   uint32_t op_mask() override { return RGW_OP_TYPE_WRITE; }
 
+  // the payload of PutVectors holds the vectors, and may be large. so, it is not
+  // decoded into an intermediate representation as done for the other requests.
+  // it is parsed directly into the arrays that are written to the index
   int init_processing(optional_yield y) override {
-    return do_init_processing(configuration, y);
+    auto& rest_config = configuration.rest_config;
+    auto& backend_config = configuration.backend_config;
+    backend_config.storage_mode.reset();
+
+    init_namespace();
+
+    if (in_data.length() == 0) {
+      ldpp_dout(this, 1) << "ERROR: JSON s3vector payload missing" << dendl;
+      return -EINVAL;
+    }
+    // an invalid vector fails the request here, with a validation error.
+    // see error_handler() for the reply
+    if (const int ret = rgw::s3vector::parse_put_vectors(this,
+          std::string_view(in_data.c_str(), in_data.length()), rest_config, validation_errors); ret < 0) {
+      return ret;
+    }
+    // the vectors were converted, the payload is not needed anymore
+    in_data.clear();
+
+    if (const int ret = resolve_namespace(rest_config.index_arn, y); ret < 0) {
+      return ret;
+    }
+    return init_backend(backend_config, rest_config.vector_bucket_name, y);
+  }
+
+  // called when the request fails before it is executed. when the payload has an invalid
+  // vector, the reply holds the validation error. the parsing of the payload stops at the
+  // invalid vector, possibly before the names of the vector bucket and index were read.
+  // so, this reply is sent before the permissions of the request are verified
+  int error_handler(int err_no, std::string* error_content, optional_yield y) override {
+    err_no = RGWS3VectorBase::error_handler(err_no, error_content, y);
+    if (err_no < 0 && !validation_errors.empty()) {
+      s->err.http_ret = 400;
+      s->err.err_code = "ValidationException";
+      *error_content = validation_error_body();
+    }
+    return err_no;
   }
 
   void execute(optional_yield y) override {

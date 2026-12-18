@@ -3,7 +3,23 @@
 
 #include "operation.h"
 
+#include <sstream>
+
+#include "common/JSONFormatter.h"
+
+SET_SUBSYS(osd);
+
 namespace crimson {
+
+void log_pending_operation(const Operation& op)
+{
+  LOG_PREFIX(OperationRegistryI::stop);
+  ceph::JSONFormatter f;
+  op.dump(&f);
+  std::ostringstream os;
+  f.flush(os);
+  WARN("waiting for {}", os.str());
+}
 
 void Operation::dump(ceph::Formatter* f) const
 {

@@ -4,6 +4,10 @@
  Minimum OSD Release
 =====================
 
+.. meta::
+   :description: The require_osd_release flag of the OSDMap: how to raise and check it, the features each release unlocks, the OSD boot window, and the OSD_UPGRADE_FINISHED health warning.
+   :ceph-page-type: reference
+
 The ``require_osd_release`` field of the OSDMap is the cluster-wide
 declaration that every OSD is running at least the named release. It is
 raised at the tail of a cluster upgrade, once all OSDs have been upgraded

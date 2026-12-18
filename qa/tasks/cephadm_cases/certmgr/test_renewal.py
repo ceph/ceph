@@ -6,7 +6,7 @@ Run by the orch/cephadm/certmgr suite; shared helpers live in base.py.
 
 from typing import Any, Dict
 
-from tasks.cephadm_cases.certmgr.base import CERT_HEALTH_CODES, CertMgrTestCase, WORKDIR
+from tasks.cephadm_cases.certmgr.base import CERT_HEALTH_CODES, CertMgrTestCase
 
 
 class TestCertMgrRenewal(CertMgrTestCase):
@@ -143,12 +143,13 @@ class TestCertMgrRenewal(CertMgrTestCase):
         self.wait_health('CEPHADM_CERT_WARNING', present=False)
 
     def test_invalid_cert_is_regenerated(self) -> None:
-        """A cephadm-signed cert whose key no longer matches is replaced."""
+        """A cephadm-signed cert whose private key was removed is replaced."""
         before = self.fingerprint_of(self.stored())  # == served, see setUp
-        bad_key = f'{WORKDIR}/renewal-bad.key'
-        self.pki('key', bad_key)
-        self.ceph('orch', 'certmgr', 'key', 'set', 'cephadm-signed_grafana_key',
-                  '--hostname', self.host, '-i', bad_key)
+        # key set refuses a cephadm-signed pair (editable=false). Removing
+        # the key leaves the cert in place; the check treats the missing key
+        # as invalid and regenerates the pair.
+        self.ceph('orch', 'certmgr', 'key', 'rm', 'cephadm-signed_grafana_key',
+                  '--hostname', self.host)
         self.poll('store holds a regenerated cert',
                   lambda: self.stored() != ''
                   and self.fingerprint_of(self.stored()) != before,

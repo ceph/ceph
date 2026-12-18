@@ -4,6 +4,10 @@
 PG Calc
 =======
 
+.. meta::
+   :description: The PG calculator, which suggests a pg_num for each pool from its share of the data, its size or k+m, its OSDs and a target of PGs per OSD, and generates commands that create the pools.
+   :ceph-page-type: reference
+
 The PG calculator suggests a ``pg_num`` value for each pool. It works from
 the share of the data that the pool is expected to hold, the pool's size or
 erasure-code profile, the number of OSDs that the pool uses, and a target

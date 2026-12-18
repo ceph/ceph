@@ -1,3 +1,7 @@
+# a cluster that binds msgr v1 only (see qa/config/crimson_osd_type.yaml)
+teuthology:
+  requires:
+    - msgr-v1
 overrides:
   ceph:
     mon_bind_msgr2: false

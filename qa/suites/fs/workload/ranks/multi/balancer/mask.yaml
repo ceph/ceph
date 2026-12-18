@@ -1,0 +1,29 @@
+# Balance the subvolume group within a set of ranks (ceph.dir.bal.mask) and
+# change that set while the workload runs:
+#   1,2    move off rank 0
+#   0,1,2  widen in place
+#   0,1    shrink: what is on rank 2 has to leave
+#   2      a single rank
+#   -1     remove the mask
+# All of these are valid with 3 or more ranks.
+#
+# The mount that sets the mask turns fscrypt dummy encryption off for itself:
+# with mount/fuse/fscrypt/with-fscrypt-dummy it would try to put a policy on
+# the root of the file system, which is not empty, and fail to mount. The
+# subvolume group is not encrypted, the workload's own mount is not affected.
+tasks:
+- exec:
+    mon.a:
+      - ceph fs set cephfs balance_automate true
+- background_exec:
+    mon.a:
+      - |
+        set_mask() {
+          python3 -c 'import cephfs, sys; fs = cephfs.LibCephFS(conffile="/etc/ceph/ceph.conf"); fs.conf_set("client_fscrypt_dummy_encryption", "false"); fs.mount(filesystem_name="cephfs"); fs.setxattr("/volumes/qa", "ceph.dir.bal.mask", sys.argv[1].encode(), 0); fs.shutdown()' "$1"
+        }
+        while true; do
+          for mask in 1,2 0,1,2 0,1 2 -1; do
+            set_mask $mask || echo "setting ceph.dir.bal.mask to $mask failed"
+            sleep 30
+          done
+        done

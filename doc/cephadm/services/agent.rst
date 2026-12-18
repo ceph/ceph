@@ -4,6 +4,10 @@
 Cephadm Agent
 =============
 
+.. meta::
+   :description: Enable or disable cephadm agent mode, still under development, in which an agent daemon on each host reports host information to the Manager over HTTPS instead of SSH.
+   :ceph-page-type: procedure
+
 By default, the cephadm manager module gathers information about each host
 (running daemons, devices, networks and host facts) by connecting to the host
 over SSH. In agent mode, cephadm instead deploys an ``agent`` daemon on every

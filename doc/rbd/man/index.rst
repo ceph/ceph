@@ -2,6 +2,10 @@
  Ceph Block Device Manpages
 ============================
 
+.. meta::
+   :description: Manual pages for rbd, rbd-nbd, rbdmap, and the other block device commands.
+   :ceph-page-type: assembly
+
 .. toctree::
    :maxdepth: 1
 

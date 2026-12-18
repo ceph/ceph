@@ -4,6 +4,10 @@
 Cephadm
 =======
 
+.. meta::
+   :description: Cephadm, which deploys and manages a Ceph cluster in containers: install or adopt a cluster, manage hosts and services, upgrade it, and troubleshoot it.
+   :ceph-page-type: assembly
+
 ``cephadm`` is a utility that is used to manage a Ceph cluster. 
 
 Here is a list of some of the things that ``cephadm`` can do:
@@ -32,8 +36,8 @@ dashboard (GUI).
 To use ``cephadm`` to get started with Ceph, follow the instructions in
 :ref:`cephadm_deploying_new_cluster`.
 
-``cephadm`` was introduced in Ceph release v15.2.0 (Octopus) and does not
-support older versions of Ceph.
+``cephadm`` is the recommended way to deploy and manage Ceph. It requires
+Ceph v15.2.0 or later.
 
 .. toctree::
     :maxdepth: 2

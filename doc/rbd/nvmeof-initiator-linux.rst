@@ -2,6 +2,10 @@
  NVMe/TCP Initiator for Linux
 ==============================
 
+.. meta::
+   :description: Install nvme-cli on a Linux host, load the nvme-fabrics module, discover the Ceph NVMe-oF gateway, and connect to every gateway in the group with nvme connect-all.
+   :ceph-page-type: procedure
+
 Prerequisites
 =============
 

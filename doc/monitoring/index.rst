@@ -4,6 +4,10 @@
 Monitoring Overview
 ===================
 
+.. meta::
+   :description: The Prometheus metrics that ceph-exporter and the Manager prometheus module expose for OSDs, pools, RGW, CephFS and RBD images, with their labels and example PromQL queries.
+   :ceph-page-type: reference
+
 This document explains the Ceph monitoring
 stack and a number of important Ceph metrics.
 
@@ -543,6 +547,9 @@ Useful Queries
 
   # Average read latency of each image, in nanoseconds
   rate(ceph_rbd_read_latency_sum[30s]) / rate(ceph_rbd_read_latency_count[30s])
+
+  # Average write latency of each image, in nanoseconds
+  rate(ceph_rbd_write_latency_sum[30s]) / rate(ceph_rbd_write_latency_count[30s])
 
 
 Hardware Monitoring

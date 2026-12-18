@@ -4,6 +4,10 @@
  Adding/Removing Monitors
 ==========================
 
+.. meta::
+   :description: Add and remove Monitors on a cluster not managed by cephadm, remove Monitors from an unhealthy cluster, and change Monitor IP addresses or the public network.
+   :ceph-page-type: procedure
+
 .. note:: Most procedures on this page are for clusters that are not
    managed by cephadm. In a cephadm-managed cluster, Monitors are
    added and removed through the orchestrator: see

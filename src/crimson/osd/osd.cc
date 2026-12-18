@@ -977,9 +977,15 @@ seastar::future<> OSD::stop()
     co_await asok->stop();
     co_await heartbeat->stop();
     co_await pg_shard_manager.stop_registries();
+    // No store write may still be in flight when the store is unmounted.
+    // Stop the PGs, then wait for the work dispatched through the OSD gate
+    // (e.g. the commit of the osdmap transaction in _handle_osd_map(), still
+    // running when the map marking us down acked the stop) before umount.
+    // As the classic OSD::shutdown(), which waits for the PGs' commits.
+    co_await pg_shard_manager.stop_pgs();
+    co_await std::move(gate_close_fut);
     co_await store.umount();
     co_await store.stop();
-    co_await pg_shard_manager.stop_pgs();
     co_await monc->stop();
     co_await mgrc->stop();
     co_await shard_services.invoke_on_all([](auto &local_service) {
@@ -989,7 +995,6 @@ seastar::future<> OSD::stop()
     co_await osd_states.stop();
     co_await osd_singleton_state.stop();
     co_await pg_to_shard_mappings.stop();
-    co_await std::move(gate_close_fut);
     co_await when_all_succeed(
       public_msgr->shutdown(),
       cluster_msgr->shutdown()).discard_result();

@@ -288,41 +288,6 @@ namespace rgw::dedup {
   }
 
   //---------------------------------------------------------------------------
-  static int safe_pool_delete(rgw::sal::RadosStore     *store,
-                              const DoutPrefixProvider *dpp,
-                              int64_t                   expected_pool_id)
-  {
-    const rgw_pool& dedup_pool = store->svc()->zone->get_zone_params().dedup_pool;
-    auto rados_handle = store->getRados()->get_rados_handle();
-    int64_t pool_id = rados_handle->pool_lookup(dedup_pool.name.c_str());
-    if (pool_id < 0) {
-      int err = pool_id;
-      if (err == ENOENT) {
-        ldpp_dout(dpp, 10) <<__func__ << "::pool doesn't exist (probably was removed by other RGW)::"
-                           << dedup_pool.name << "::expected_pool_id="
-                           << expected_pool_id << dendl;
-      }
-      else {
-        ldpp_dout(dpp, 5) <<__func__ << "::failed pool_lookup(" << dedup_pool.name
-                          << ") err=" << cpp_strerror(-err) << dendl;
-      }
-      return err;
-    }
-
-    if (pool_id != expected_pool_id) {
-      ldpp_dout(dpp, 5) << __func__ << "::ERR: pool_id was changed from: "
-                        << expected_pool_id << " to: " << pool_id
-                        << " abort pool_delete() request!" << dendl;
-      // report Stale file handle
-      return -ESTALE;
-    }
-
-    ldpp_dout(dpp, 10) <<__func__ << "::calling delete pool(" << dedup_pool.name
-                       << ") pool_id=" << pool_id << dendl;
-    return rados_handle->pool_delete(dedup_pool.name.c_str());
-  }
-
-  //---------------------------------------------------------------------------
   static int64_t create_pool(rgw::sal::RadosStore     *store,
                              const DoutPrefixProvider *dpp,
                              const std::string        &pool_name)
@@ -4038,7 +4003,6 @@ namespace rgw::dedup {
                                  RAW_MEM_SIZE, num_work_shards, num_md5_shards);
               // Wait for all other md5 shards to finish
               md5_shards_barrier(num_md5_shards);
-              safe_pool_delete(store, dpp, pool_id);
             }
             else {
               ldpp_dout(dpp, 5) <<__func__ << "::stop req from barrier" << dendl;

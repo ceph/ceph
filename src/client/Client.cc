@@ -1783,6 +1783,17 @@ void Client::insert_readdir_results(MetaRequest *request, MetaSession *session,
       }
     }
 
+    // Snapdiff's inode stat (and its fragtree) is applied to the other
+    // snapshot. Record the leaf we actually read on the inode whose
+    // fragtree selects the next request, or a stale parent frag is resent.
+    if (snapdiff_req && !diri->dirfragtree.is_leaf(dst.frag)) {
+      ldout(cct, 10) << __func__ << " snapdiff force " << dst.frag
+		     << " to leaf on " << *diri
+		     << " tree " << diri->dirfragtree << dendl;
+      diri->dirfragtree.force_to_leaf(cct, dst.frag);
+      _fragmap_remove_non_leaves(diri);
+    }
+
     ldout(cct, 10) << __func__ << " " << numdn << " readdir items, end=" << end
 		   << ", hash_order=" << hash_order
 		   << ", readdir_start " << readdir_start
@@ -2080,6 +2091,18 @@ Inode* Client::insert_trace(MetaRequest *request, MetaSession *session)
       // hack: return parent inode instead
       in = diri;
     } else if (op == CEPH_MDS_OP_READDIR_SNAPDIFF) {
+      // The trace inode is the other snapshot, so its inode stat is where
+      // the directory fragtree lands. The snapshot being read keeps its own
+      // copy and will resend a finished parent frag until that copy is updated.
+      Inode *snap_diri = request->inode();
+      if (snap_diri && snap_diri != in && in->is_dir() &&
+	  snap_diri->dirfragtree != in->dirfragtree) {
+	ldout(cct, 10) << __func__ << " snapdiff fragtree "
+		       << snap_diri->dirfragtree << " -> " << in->dirfragtree
+		       << " on " << *snap_diri << dendl;
+	snap_diri->dirfragtree = in->dirfragtree;
+	_fragmap_remove_non_leaves(snap_diri);
+      }
       // provide both request's inode (aka snapA) and traced one (snapB)
       // to properly match snapdiff results
       insert_readdir_results(request,
@@ -6106,6 +6129,15 @@ void Client::handle_cap_import(MetaSession *session, Inode *in, const MConstRef<
     }
     // reflush any/all caps (if we are now the auth_cap)
     kick_flushing_caps(in, session);
+
+    /*
+     * A cap message sent to the exporting MDS while the export was in
+     * progress, such as the one that gives up Fx/Fw and the wanted caps
+     * after the last close, is dropped there, and the importing MDS hands
+     * back the caps and wanted from before it.  Nothing would send it
+     * again, and other clients then have to revoke those caps from us.
+     */
+    check_caps(in, 0);
   }
 }
 
@@ -14969,8 +15001,27 @@ int Client::ll_lookup(Inode *parent, const char *name, struct stat *attr,
     }
   }
 
+  /*
+   * FUSE revalidates every dentry of a path with a lookup (ceph-fuse
+   * replies with zero entry and attribute timeouts), and a stat goes
+   * through ll_getattr().  For a directory we already have, do not ask
+   * for Fs here: Fs only covers the dirstat (size, mtime), which a stat
+   * fetches anyway, and a directory whose fragments are spread over
+   * several MDSs keeps its filelock in MIX, where Fs is not issued.
+   * Asking for it then sends every revalidation to the MDS, which moves
+   * the filelock to SYNC and back to MIX for the next create or unlink
+   * in that directory, across the MDSs.
+   */
+  unsigned mask = CEPH_STAT_CAP_INODE_ALL;
+  if (parent->dir) {
+    auto it = parent->dir->dentries.find(name);
+    if (it != parent->dir->dentries.end() && it->second->inode &&
+	it->second->inode->is_dir())
+      mask &= ~CEPH_CAP_FILE_SHARED;
+  }
+
   InodeRef in;
-  r = path_walk(parent, filepath(name), &in, perms, {.followsym = false, .mask = CEPH_STAT_CAP_INODE_ALL});
+  r = path_walk(parent, filepath(name), &in, perms, {.followsym = false, .mask = mask});
   if (r < 0) {
     attr->st_ino = 0;
     goto out;

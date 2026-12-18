@@ -94,7 +94,7 @@ used to determine why fatal errors occurred. If you can calculate when
 ``up:replay`` will complete, restore these configurations just prior to
 entering the next state:
 
-.. code:: bash
+.. prompt:: bash #
 
    ceph config rm mds debug_mds
    ceph config rm mds debug_ms

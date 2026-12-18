@@ -56,6 +56,14 @@ add_executable(unittest_cephx_pending_key
 add_ceph_unittest(unittest_cephx_pending_key)
 target_link_libraries(unittest_cephx_pending_key mon global)
 
+# unittest_mon_client
+add_executable(unittest_mon_client
+  test_mon_client.cc
+  $<TARGET_OBJECTS:unit-main>
+  )
+add_ceph_unittest(unittest_mon_client)
+target_link_libraries(unittest_mon_client global)
+
 # unittest_mon_pgmap
 add_executable(unittest_mon_pgmap
   PGMap.cc

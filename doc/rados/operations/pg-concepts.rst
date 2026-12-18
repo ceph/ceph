@@ -4,6 +4,10 @@
  Placement Group Concepts
 ==========================
 
+.. meta::
+   :description: The terms that Ceph uses for placement group peering and recovery, such as acting set, up set, primary, PG log, epoch and up_thru.
+   :ceph-page-type: reference
+
 When you execute commands like ``ceph -w``, ``ceph osd dump``, and other 
 commands related to placement groups, Ceph may return values using some
 of the following terms: 

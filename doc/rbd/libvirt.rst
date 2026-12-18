@@ -2,6 +2,10 @@
  Using libvirt with Ceph RBD
 =================================
 
+.. meta::
+   :description: Set up libvirt so that its virtual machines use images through QEMU and librbd.
+   :ceph-page-type: procedure
+
 .. index:: Ceph Block Device; livirt
 
 The ``libvirt`` library creates a virtual machine abstraction layer between

@@ -150,7 +150,8 @@ PG::PG(
     obc_loader{
       obc_registry,
       *backend.get(),
-      *this},
+      *this,
+      [this](ObjectContextRef &obc) { populate_obc_watchers(obc); }},
     osdriver(
       shard_services.get_store(store_index),
       coll_ref,
@@ -1487,20 +1488,45 @@ RWState::State PG::get_lock_type(const OpInfo &op_info)
   }
 }
 
-void PG::check_blocklisted_obc_watchers(
+void PG::populate_obc_watchers(
   ObjectContextRef &obc)
 {
-  if (obc->watchers.empty()) {
-    for (auto &[src, winfo] : obc->obs.oi.watchers) {
-      auto watch = crimson::osd::Watch::create(
-        obc, winfo, src.second, this);
-      watch->disconnect();
-      [[maybe_unused]] auto [it, emplaced] =
-        obc->watchers.emplace(src, std::move(watch));
-      assert(emplaced);
-      logger().debug("added watch for obj {}, client {}",
-        obc->get_oid(), src.second);
+  // Only an active primary serves watch/notify. Watches are registered on
+  // head objects only.
+  if (!is_primary() || !is_active() || !obc->is_head()) {
+    return;
+  }
+  if (!obc->watchers.empty()) {
+    return;
+  }
+  // The in-memory watchers do not survive an interval change (see
+  // context_registry_on_change()), while the persisted oi.watchers do. Rebuild
+  // them as disconnected watches: a notify arriving before the client
+  // reconnects is then buffered, and replayed by Watch::connect(). A watch
+  // whose client never reconnects expires on the timer armed by disconnect().
+  // Mirrors PrimaryLogPG::populate_obc_watchers().
+  for (auto &[src, winfo] : obc->obs.oi.watchers) {
+    auto watch = crimson::osd::Watch::create(
+      obc, winfo, src.second, this);
+    watch->disconnect();
+    [[maybe_unused]] auto [it, emplaced] =
+      obc->watchers.emplace(src, std::move(watch));
+    assert(emplaced);
+    logger().debug("added watch for obj {}, client {}",
+      obc->get_oid(), src.second);
+  }
+  // Drop the watches of blocklisted clients. Collect them first: the timeout
+  // removes the watch from obc->watchers.
+  std::vector<seastar::shared_ptr<crimson::osd::Watch>> blocklisted;
+  for (const auto& [key, watch] : obc->watchers) {
+    if (get_osdmap()->is_blocklisted(watch->get_peer_addr())) {
+      blocklisted.emplace_back(watch);
     }
+  }
+  for (auto& watch : blocklisted) {
+    logger().info("watch: Found blocklisted watcher for {}",
+      watch->get_peer_addr());
+    watch->do_watch_timeout();
   }
 }
 

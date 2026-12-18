@@ -4,6 +4,10 @@
 Individual Stretch Pools
 ========================
 
+.. meta::
+   :description: Configure an individual stretch pool, an advanced setup with no automatic failure handling that spreads a replicated pool across zones, and compare it with stretch mode.
+   :ceph-page-type: procedure
+
 .. important:: **Use stretch mode instead where possible.** See
    :ref:`stretch_mode`. Individual stretch pools and erasure-coded pools
    spread across zones are advanced configurations with no automatic failure

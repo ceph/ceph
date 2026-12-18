@@ -4,6 +4,10 @@
  BlueStore Migration
 =====================
 
+.. meta::
+   :description: The command that lists Filestore OSDs, which must be migrated to BlueStore on Quincy or earlier before an upgrade, because Reef removed Filestore.
+   :ceph-page-type: reference
+
 Filestore, the OSD back end that preceded BlueStore, was deprecated in the
 Quincy release and removed in Reef: a Filestore OSD cannot start on this
 release, so there is nothing left to migrate on a cluster that runs it.

@@ -4,6 +4,10 @@
  Minimum Compatible Client
 ===========================
 
+.. meta::
+   :description: The require_min_compat_client flag of the OSDMap, the commands that set, check and lower it, and the minimum client release and Linux kernel that each gated feature needs.
+   :ceph-page-type: reference
+
 The ``require_min_compat_client`` field of the OSDMap declares the minimum
 Ceph client release the cluster expects of its clients. It is an
 operator-set hint that authorizes use of on-map features whose encoding

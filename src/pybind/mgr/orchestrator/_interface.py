@@ -534,6 +534,13 @@ class Orchestrator(object):
         """
         raise NotImplementedError()
 
+    def get_last_success_specs(self) -> OrchResult[Dict[str, ServiceSpec]]:
+        """
+        Return, by service name, the last spec of each service that was
+        applied without an error being reported.
+        """
+        raise NotImplementedError()
+
     def list_daemons(self, service_name: Optional[str] = None, daemon_type: Optional[str] = None, daemon_id: Optional[str] = None, host: Optional[str] = None, refresh: bool = False) -> OrchResult[List['DaemonDescription']]:
         """
         Describe a daemon (of any kind) that is already configured in
