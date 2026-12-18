@@ -173,12 +173,13 @@ function TEST_purged_snaps_while_down() {
     check_purged $dir 0 $snap1 $snap2 || return 1
 }
 
-# wait (up to $2 seconds) for the pattern to show up in osd.$1's log
+# wait (up to $4 seconds) for the pattern ($3) to show up in osd.$2's log
 function wait_for_osd_log() {
     local dir=$1
     local id=$2
     local pattern=$3
     local timeout=$4
+    local i
 
     for ((i=0; i < $timeout; i++)); do
         grep -q -- "$pattern" $dir/osd.$id.log && return 0
@@ -207,6 +208,7 @@ function setup_cluster_long_scrub() {
 # purged_snaps scrub is running is back up without waiting for the scrub
 function TEST_markdown_during_purged_snaps_scrub() {
     local dir=$1
+    local i
 
     setup_cluster_long_scrub $dir || return 1
     ceph osd down 0 || return 1
