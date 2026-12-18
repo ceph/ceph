@@ -439,6 +439,8 @@ Client::Client(Messenger *m, MonClient *mc, Objecter *objecter_)
 
   injected_write_delay_secs = std::chrono::duration<int>(
     cct->_conf.get_val<std::chrono::seconds>("client_inject_write_delay_secs")).count();
+  injected_write_postwait_latency_ms =
+    cct->_conf.get_val<uint64_t>("client_inject_write_postwait_latency_ms");
 
   respect_subvolume_snapshot_visibility = cct->_conf.get_val<bool>(
     "client_respect_subvolume_snapshot_visibility");
@@ -13626,6 +13628,14 @@ int64_t Client::_write(Fh *f, int64_t offset, uint64_t size, bufferlist bl,
 
     client_lock.unlock();
     r = cond_iofinish->wait();
+    // Widen the gap between OSD completion (and any early gate drop) and
+    // _write_success()'s in->size update. See client_inject_write_postwait_latency_ms.
+    if (auto postwait_ms = get_injected_write_postwait_latency_ms();
+	unlikely(postwait_ms > 0)) {
+      ldout(cct, 20) << __func__ << ": delaying " << postwait_ms
+		     << "ms after write wait" << dendl;
+      usleep(postwait_ms * 1000);
+    }
     client_lock.lock();
     put_cap_ref(in, CEPH_CAP_FILE_BUFFER);
     if (r < 0)
@@ -19743,6 +19753,7 @@ std::vector<std::string> Client::get_tracked_keys() const noexcept
     "client_deleg_timeout",
     "client_fscrypt_as",
     "client_inject_write_delay_secs",
+    "client_inject_write_postwait_latency_ms",
     "client_mount_timeout",
     "client_oc_max_dirty",
     "client_oc_max_dirty_age",
@@ -19811,6 +19822,10 @@ void Client::handle_conf_change(const ConfigProxy& conf,
   if (changed.count("client_inject_write_delay_secs")) {
     injected_write_delay_secs = std::chrono::duration<int>(
       cct->_conf.get_val<std::chrono::seconds>("client_inject_write_delay_secs")).count();
+  }
+  if (changed.count("client_inject_write_postwait_latency_ms")) {
+    injected_write_postwait_latency_ms =
+      cct->_conf.get_val<uint64_t>("client_inject_write_postwait_latency_ms");
   }
   if (changed.count("client_respect_subvolume_snapshot_visibility")) {
     respect_subvolume_snapshot_visibility = cct->_conf.get_val<bool>(

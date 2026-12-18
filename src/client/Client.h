@@ -1561,6 +1561,9 @@ protected:
   int get_injected_write_delay_secs() const {
     return injected_write_delay_secs;
   }
+  uint64_t get_injected_write_postwait_latency_ms() const {
+    return injected_write_postwait_latency_ms;
+  }
 
 private:
   class C_Read_Finisher : public Context {
@@ -2531,6 +2534,7 @@ private:
   ceph::coarse_mono_time last_auto_reconnect;
   std::chrono::seconds caps_release_delay, mount_timeout;
   int injected_write_delay_secs;
+  uint64_t injected_write_postwait_latency_ms = 0;
   // trace generation
   std::ofstream traceout;
 
