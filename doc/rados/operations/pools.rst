@@ -446,9 +446,10 @@ Pool migration is an experimental feature. Before you run
 
    ceph config set mon.<name> enable_experimental_unrecoverable_data_corrupting_features poolmigration
 
-Only monitors check this option. If it is set on ``global`` or on non-monitor
-daemons, every ``ceph`` and ``rados`` CLI prints experimental-feature warnings
-even though clients do not use pool migration.
+Only monitors check this option. If it is set with a ``who`` of ``global`` or
+on non-monitor daemons, every ``ceph`` and ``rados`` CLI prints
+experimental-feature warnings even though those processes do not use pool
+migration.
 
 To perform a non-disruptive migration of all data from an existing pool to a new pool
 while keeping the original pool name, run:
