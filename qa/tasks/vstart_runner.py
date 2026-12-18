@@ -872,6 +872,21 @@ class LocalCephManager(CephManager):
     def get_ceph_cmd(self, **kwargs):
         return [CEPH_CMD]
 
+    def run_ceph_w(self, watch_channel=None):
+        """
+        CephManager.run_ceph_w() runs "sudo daemon-helper kill ceph ..." and
+        only the first word of a command is looked up in the build's bin/,
+        so it would run an installed ceph, if any, against another cluster.
+        Run the build's ceph.  daemon-helper kills it once the caller
+        closes stdin.
+        """
+        args = ['daemon-helper', 'kill', CEPH_CMD, '-w']
+        if watch_channel is not None:
+            args.append("--watch-channel")
+            args.append(watch_channel)
+        return self.controller.run(args=args, wait=False, stdout=StringIO(),
+                                   stdin=PIPE)
+
     def find_remote(self, daemon_type, daemon_id):
         """
         daemon_type like 'mds', 'osd'
