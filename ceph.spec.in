@@ -154,9 +154,11 @@
 %endif
 
 %if ! 0%{?suse_version}
-# use multi-threaded xz compression: xz level 7 using ncpus threads
-%global _source_payload w7T%{_smp_build_ncpus}.xzdio
-%global _binary_payload w7T%{_smp_build_ncpus}.xzdio
+# use multi-threaded xz compression: xz level 7, up to 16 threads a package.
+# rpm compresses many packages at once and each thread takes about 250 MiB.
+%global xz_threads %(n=%{_smp_build_ncpus}; [ $n -gt 16 ] && n=16; echo $n)
+%global _source_payload w7T%{xz_threads}.xzdio
+%global _binary_payload w7T%{xz_threads}.xzdio
 %endif
 
 # jobs that fit in the memory free on the host now, or in the container's
