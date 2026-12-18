@@ -2456,12 +2456,19 @@ class TestBalMask(CephFSTestCase):
         for i in range(dirs):
             self.mount_a.run_shell_payload(f"mkdir -p 1/{i}")
 
+        rounds = iter(range(1000))
+
         def spread():
             # The balancer acts on recent load, and an export waits for the
             # MDSMap that makes the importer an export target: keep the
             # directories busy and look again instead of looking once.
+            # Each round creates new files: rewriting the files of an earlier
+            # round truncates them, and a truncate the OSDs never finish
+            # keeps the inodes auth pinned, so their directory never freezes
+            # for an export.
+            r = next(rounds)
             for i in range(dirs):
-                self.mount_a.create_n_files(f"1/{i}/file", 100, sync=True)
+                self.mount_a.create_n_files(f"1/{i}/file{r}", 100, sync=True)
             subtrees = self._get_subtrees(status=self.status, rank='all', path="/1")
             hit_ranks = set(s['auth_first'] for s in subtrees)
             log.info(f"subtrees below /1 are on ranks {hit_ranks}")
@@ -2537,8 +2544,9 @@ class TestBalMask(CephFSTestCase):
 
         found = False
         for i in range(10):
-            self.mount_a.create_n_files("1/file", 100, sync=True)
-            self.mount_a.create_n_files("file", 100, sync=True)
+            # New files each time: see test_distribute_directory_to_multiple_ranks.
+            self.mount_a.create_n_files(f"1/file{i}", 100, sync=True)
+            self.mount_a.create_n_files(f"file{i}", 100, sync=True)
 
             try:
                 self._wait_subtrees([('/1', 1)], status=self.status, timeout=10)
@@ -2604,7 +2612,10 @@ class TestBalMask(CephFSTestCase):
 
         self.config_set('mds', 'mds_export_ephemeral_distributed', True)
         self.mount_a.setfattr("1", "ceph.dir.pin.distributed", "1")
-        self.mount_a.create_n_files("1/file", 100, sync=True)
+        # New files, not the ones above again: rewriting them truncates
+        # them, and a truncate the OSDs never finish keeps the inodes auth
+        # pinned, so /1 never freezes to split for the distributed pin.
+        self.mount_a.create_n_files("1/file2", 100, sync=True)
         subtrees = self._wait_distributed_subtrees(3 * 2, status=self.status, rank="all")
         for s in subtrees:
             path = s['dir']['path']
@@ -2621,8 +2632,9 @@ class TestBalMask(CephFSTestCase):
         count = 10
 
         self.mount_a.setfattr("1", "ceph.dir.bal.mask", "2")
+        # New files each time: see test_distribute_directory_to_multiple_ranks.
         for i in range(count):
-            self.mount_a.create_n_files("1/file", 10, sync=True)
+            self.mount_a.create_n_files(f"1/file{i}", 10, sync=True)
         self._wait_subtrees([('/1', 2)], status=self.status, rank=2)
 
         self.mount_a.setfattr("1", "ceph.dir.pin.random", "1.0")
@@ -2637,7 +2649,7 @@ class TestBalMask(CephFSTestCase):
 
         self.mount_a.setfattr("1", "ceph.dir.bal.mask", "1")
         for i in range(count):
-            self.mount_a.create_n_files("1/file", 10, sync=True)
+            self.mount_a.create_n_files(f"1/newfile{i}", 10, sync=True)
 
         self._wait_random_subtrees(count, status=self.status, rank="all")
 
