@@ -200,14 +200,39 @@ def rm_nonascii_chars(var):
     var = var.replace(b'\xe2\x80\x99', b'\'')
     return var
 
+
+class PipeStdin(object):
+    """
+    The stdin pipe of a command run with stdin=PIPE.  Like teuthology's
+    paramiko ChannelFile, it takes str (written as UTF-8) as well as bytes.
+    """
+    def __init__(self, f):
+        self._f = f
+
+    def write(self, data):
+        if isinstance(data, str):
+            data = data.encode('utf-8')
+        return self._f.write(data)
+
+    def writelines(self, lines):
+        for line in lines:
+            self.write(line)
+
+    def __getattr__(self, name):
+        return getattr(self._f, name)
+
+
 class LocalRemoteProcess(object):
     def __init__(self, args, subproc, check_status, stdout, stderr, usr_args,
                  stdin_pipe=False):
         self.args = args
         self.subproc = subproc
-        self.stdin = subproc.stdin
         # the caller asked for stdin=PIPE and closes it itself
         self.stdin_pipe = stdin_pipe
+        if stdin_pipe and subproc.stdin is not None:
+            self.stdin = PipeStdin(subproc.stdin)
+        else:
+            self.stdin = subproc.stdin
         # the caller asked for stdout=PIPE and reads it itself: give it the
         # pipe, as teuthology does
         self.stdout_pipe = (stdout is PIPE or
