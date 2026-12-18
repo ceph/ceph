@@ -18,7 +18,21 @@
   rbd: too many arguments
   [1]
 
+Literal names are for existing images only.
+
+  $ rbd create --size 1 --image-name 'oh@snap'
+  rbd: unrecognised option '--image-name'
+  [1]
+
+  $ rbd create --size 1 --image 'oh@snap'
+  rbd: snapshot name specified for a command that doesn't use it
+  [22]
+
   $ rbd rename --image-name 'oh@snap' 'other@snap'
+  rbd: destination snapshot name specified for a command that doesn't use it
+  [22]
+
+  $ rbd cp --image-name 'oh@snap' --dest 'other@snap'
   rbd: destination snapshot name specified for a command that doesn't use it
   [22]
 

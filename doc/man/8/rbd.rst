@@ -755,20 +755,22 @@ The *journal-name* is *image-id*.
 You may specify each name individually, using --pool, --namespace, --image, and
 --snap options, but this is discouraged in favor of the above spec syntax.
 
-For commands that offer ``--image-name <name>``, the option takes the entire
-name of an existing image, including any spec separators such as ``@``.
-Specify the pool, namespace, and snapshot separately with ``--pool``,
-``--namespace``, and ``--snap`` where applicable. Use this option in place of
-the positional image specification or ``--image``.
-For commands that take both a source image and a destination image, the option
-applies only to the source image. For ``import-diff``, it applies to the existing
-image that receives the diff.
+Both ``rbd info foo@bar`` and ``rbd info --image foo@bar`` refer to snapshot
+``bar`` of image ``foo``. To select an existing image named ``foo@bar``, use
+``--image-name <name>`` where available. It takes the name literally. Specify
+the pool, namespace, and snapshot separately with ``--pool``, ``--namespace``,
+and ``--snap`` as needed.
 
-For example, to inspect the image named ``foo@bar`` and then its snapshot
-named ``daily``::
+``rbd create`` does not accept ``--image-name``. For commands that take both
+a source and a destination image, the option applies only to the source.
+For ``import-diff``, it selects the existing image that receives the diff.
+
+To inspect the image named ``foo@bar`` and its snapshot ``daily``, then rename
+the image without affecting snapshot ``bar`` of image ``foo``::
 
   rbd info --pool rbd --image-name 'foo@bar'
   rbd info --pool rbd --image-name 'foo@bar' --snap daily
+  rbd rename --pool rbd --image-name 'foo@bar' foo-bar
 
 Striping
 ========
