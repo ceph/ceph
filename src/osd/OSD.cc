@@ -6527,9 +6527,11 @@ void OSD::tick()
     }
   }
 
-  // scrub purged_snaps every deep scrub interval. The scrub runs on its
-  // own thread: it may take hours, and tick() must keep running (e.g. to
-  // re-boot the OSD if it is marked down meanwhile).
+  // scrub purged_snaps once per osd_scrub_min_interval (the interval of
+  // the PGs' regular scrubs, not of their deep scrubs), plus a random
+  // delay, counted from the end of the previous scrub. The scrub runs on
+  // its own thread: it may take hours, and tick() must keep running (e.g.
+  // to re-boot the OSD if it is marked down meanwhile).
   if (is_active() && !purged_snaps_scrub_running) {
     const utime_t last = superblock.last_purged_snaps_scrub;
     utime_t next = last;
