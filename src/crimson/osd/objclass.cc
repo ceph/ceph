@@ -539,11 +539,6 @@ ceph_release_t cls_get_min_compatible_client(cls_method_context_t hctx)
   return ox->get_require_min_compat_client();
 }
 
-const ConfigProxy& cls_get_config(cls_method_context_t hctx)
-{
-  return crimson::common::local_conf();
-}
-
 const ConfigValues& cls_get_config_values(cls_method_context_t hctx)
 {
   // not *local_conf().operator->(): a config change frees that object, and
