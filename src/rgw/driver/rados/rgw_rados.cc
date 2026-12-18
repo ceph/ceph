@@ -3768,7 +3768,8 @@ done_cancel:
    * ECANCELED/EEXIST mean another writer left an object in place, so an
    * unconditional PUT can treat the race as success. ENOENT means the head
    * vanished (e.g. a concurrent conditional DeleteObject won) and our write
-   * did not land — returning success would claim a 200 with no object.
+   * did not land — map it to ERR_SERVICE_UNAVAILABLE (503) so clients retry;
+   * bare ENOENT would answer 404 NoSuchKey, which many PUT SDKs do not retry.
    */
   if (meta.if_match == NULL && meta.if_nomatch == NULL) {
     if (r == -ECANCELED || r == -EEXIST) {
@@ -3776,6 +3777,8 @@ done_cancel:
         *meta.mtime = meta.set_mtime;
       }
       r = 0;
+    } else if (r == -ENOENT) {
+      r = -ERR_SERVICE_UNAVAILABLE;
     }
   } else {
     if (meta.if_match != NULL) {
