@@ -284,9 +284,9 @@ This deletes an object.
 Change an Object's ACL
 ----------------------
 
-This changes an object's ACL. The owner keeps full control, another user gets
-permission to read the ACL, and all users, including anonymous users, get
-permission to read the object.
+This changes the ACL of the object ``hello.txt``, not of its bucket. The owner
+keeps full control, another user gets permission to read the ACL, and all
+users, including anonymous users, get permission to read the object.
 
 
 .. code-block:: cpp
