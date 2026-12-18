@@ -1264,13 +1264,9 @@ TEST(FSCrypt, FSCryptDummyEncryptionNoExistingRegularPolicy) {
   ceph_shutdown(cmount);
 }
 
-TEST(FSCrypt, ConcurrentUnalignedLlWrites)
+static void concurrent_unaligned_ll_writes(struct ceph_mount_info* cmount,
+					   const char* filename)
 {
-  // Plain ll_write from many threads into one encrypted block loses slices
-  // when WriteEncMgr RMW is not serialized (tracker 84260).
-  struct ceph_mount_info* cmount = nullptr;
-  fscrypt_mount_no_oc(&cmount);
-
   UserPerm* perms = ceph_mount_perms(cmount);
   Inode* root = nullptr;
   ASSERT_EQ(0, ceph_ll_lookup_root(cmount, &root));
@@ -1278,7 +1274,7 @@ TEST(FSCrypt, ConcurrentUnalignedLlWrites)
   Inode* file = nullptr;
   Fh* fh = nullptr;
   struct ceph_statx stx;
-  ASSERT_EQ(0, ceph_ll_create(cmount, root, "ll_concurrent_rmw", 0666,
+  ASSERT_EQ(0, ceph_ll_create(cmount, root, filename, 0666,
                               O_RDWR | O_CREAT | O_TRUNC, &file, &fh, &stx, 0,
                               0, perms));
 
@@ -1313,7 +1309,36 @@ TEST(FSCrypt, ConcurrentUnalignedLlWrites)
   }
 
   ASSERT_EQ(0, ceph_ll_close(cmount, fh));
-  ASSERT_EQ(0, ceph_ll_unlink(cmount, root, "ll_concurrent_rmw", perms));
+  ASSERT_EQ(0, ceph_ll_unlink(cmount, root, filename, perms));
+}
+
+TEST(FSCrypt, ConcurrentUnalignedLlWrites)
+{
+  // Plain ll_write from many threads into one encrypted block loses slices
+  // when WriteEncMgr RMW is not serialized (tracker 84260).
+  struct ceph_mount_info* cmount = nullptr;
+  fscrypt_mount_no_oc(&cmount);
+  concurrent_unaligned_ll_writes(cmount, "ll_concurrent_rmw");
+  ceph_shutdown(cmount);
+}
+
+TEST(FSCrypt, ConcurrentUnalignedLlWritesPostWaitDelay)
+{
+  // Same workload as ConcurrentUnalignedLlWrites, but sleep 200ms after each
+  // sync write's OSD completion wait and before client_lock / _write_success
+  // (client_inject_write_postwait_latency_ms). That widens the window where
+  // dropping the FSCrypt gate before in->size is updated lets the next RMW
+  // skip the read (off >= stale size) and overwrite sibling slices — the
+  // failure mode from https://github.com/ceph/ceph/pull/73781#discussion_r4971552689.
+  struct ceph_mount_info* cmount = nullptr;
+  ASSERT_EQ(0, ceph_create(&cmount, NULL));
+  ASSERT_EQ(0, ceph_conf_read_file(cmount, NULL));
+  ASSERT_EQ(0, ceph_conf_parse_env(cmount, NULL));
+  ASSERT_EQ(0, ceph_conf_set(cmount, "client_oc", "false"));
+  ASSERT_EQ(0, ceph_conf_set(cmount, "client_inject_write_postwait_latency_ms",
+			     "200"));
+  ASSERT_EQ(0, do_fscrypt_mount(cmount, NULL));
+  concurrent_unaligned_ll_writes(cmount, "ll_concurrent_rmw_postwait");
   ceph_shutdown(cmount);
 }
 
