@@ -3280,6 +3280,36 @@ bool pg_stat_t::is_acting_osd(int32_t osd, bool primary) const
   return false;
 }
 
+void pg_stat_t::adopt_scrub_checked_stats(const object_stat_sum_t& scrubbed)
+{
+  // Assigning the whole scrubbed collection would reset to zero the
+  // members that a scrub does not recompute: the pool and cluster sums of
+  // the cumulative counters would go backwards, and a shallow scrub would
+  // drop the deep scrub errors found earlier. The scrubbed collection
+  // does hold some I/O counts: via stats_of_handled_objects() it
+  // accumulates the full delta_stats of writes to already-scrubbed
+  // objects. These are partial values and must not be used, the PG stats
+  // already account for those writes.
+  auto& sum = stats.sum;
+  sum.num_objects = scrubbed.num_objects;
+  sum.num_bytes = scrubbed.num_bytes;
+  sum.num_object_clones = scrubbed.num_object_clones;
+  sum.num_whiteouts = scrubbed.num_whiteouts;
+  sum.num_objects_dirty = scrubbed.num_objects_dirty;
+  sum.num_objects_omap = scrubbed.num_objects_omap;
+  sum.num_objects_pinned = scrubbed.num_objects_pinned;
+  sum.num_objects_hit_set_archive = scrubbed.num_objects_hit_set_archive;
+  sum.num_bytes_hit_set_archive = scrubbed.num_bytes_hit_set_archive;
+  sum.num_objects_manifest = scrubbed.num_objects_manifest;
+
+  dirty_stats_invalid = false;
+  omap_stats_invalid = false;
+  hitset_stats_invalid = false;
+  hitset_bytes_stats_invalid = false;
+  pin_stats_invalid = false;
+  manifest_stats_invalid = false;
+}
+
 void pg_stat_t::dump(Formatter *f) const
 {
   f->dump_stream("version") << version;
