@@ -1796,6 +1796,11 @@ void PrimaryLogPG::do_pg_op(OpRequestRef op, ThreadPool::TPHandle *handle)
           break;
         }
 
+        // Remember which OSD is asking on behalf of this source PG: a
+        // release from a previous primary must not undo a grant we have
+        // since made to its successor.
+        pool_migration_reservation_sources[source_pg] = m->get_source();
+
         if (pool_migration_reservations_granted_target) {
           dout(20) << __func__ << " reservations already granted, returning success to source PG" << dendl;
           pool_migration_target_delete(source_pg, start_obj, handle);
@@ -1863,6 +1868,19 @@ void PrimaryLogPG::do_pg_op(OpRequestRef op, ThreadPool::TPHandle *handle)
           // ever and stalls the migration.
           dout(0) << __func__ << " unable to decode PG_POOL_MIGRATION_RELEASE payload in "
                   << *m << dendl;
+        }
+
+        if (source_pg) {
+          auto holder = pool_migration_reservation_sources.find(*source_pg);
+          if (holder != pool_migration_reservation_sources.end() &&
+              holder->second != m->get_source()) {
+            dout(10) << __func__ << " ignoring release for " << *source_pg
+                     << " from " << m->get_source()
+                     << ", superseded by " << holder->second << dendl;
+            result = 0;
+            break;
+          }
+          pool_migration_reservation_sources.erase(*source_pg);
         }
 
         // The source may be releasing a request we have not granted yet; drop
@@ -14643,6 +14661,7 @@ void PrimaryLogPG::on_change(ObjectStore::Transaction &t)
   dout(20) << __func__ << " on_change, unreserving recovery space" << dendl;
   unreserve_recovery_space();
   pool_migration_reservations_granted_target = false;
+  pool_migration_reservation_sources.clear();
   // Answer each queued request exactly once. The Objecter does not resend
   // them, and -EBUSY is the only refusal C_PoolMigrationReservationCallback
   // retries without tearing the migration down.

@@ -1273,6 +1273,9 @@ protected:
   bool pool_migration_reservations_granted_target = false;
   /// current migration target pg
   std::optional<pg_t> pool_migration_target_pg;
+  /// OSD currently asking on behalf of each source PG, so a release from
+  /// a previous primary of that PG cannot undo a grant made to its successor
+  std::map<pg_t, entity_name_t> pool_migration_reservation_sources;
   /// pending reservation requests for target to reply to
   std::vector<OpRequestRef> pending_pool_migration_reservation_ops;
 
