@@ -2410,6 +2410,17 @@ class CephadmUpgrade:
                     d.hostname, '', 'inspect-image', [],
                     image=target_image, no_fsid=True, error_ok=True))
             if code or not self._image_matches_target(json.loads(''.join(out)), target_digests):
+                if self.mgr.image_pull_policy == 'never':
+                    self._fail_upgrade('UPGRADE_FAILED_PULL', {
+                        'severity': 'warning',
+                        'summary': 'Upgrade: target image not present',
+                        'count': 1,
+                        'detail': [
+                            '%s on host %s is missing or is not the target image, '
+                            'and mgr/cephadm/image_pull_policy is never' % (
+                                target_image, d.hostname)],
+                    })
+                    return
                 logger.info('Upgrade: Pulling %s on %s' % (target_image,
                                                            d.hostname))
                 self.upgrade_info_str = 'Pulling %s image on host %s' % (
@@ -2991,7 +3002,9 @@ class CephadmUpgrade:
 
         first = False
         first_host: Optional[str] = None
-        need_metadata = not target_id or not target_version or not target_digests
+        # an image without a repo digest is identified by its ID, already known
+        need_metadata = (not target_id or not target_version
+                         or (not target_digests and self.mgr.image_pull_policy == 'always'))
         if need_metadata:
             # Serial pull on one host is the source of target metadata. Pre-pull
             # then distributes self.target_image (digest by default) in batches.

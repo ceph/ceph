@@ -2319,20 +2319,27 @@ class CephadmServe:
             host = self.mgr._any_inventory_host()
         if not host:
             raise OrchestratorError('no hosts defined')
-        registry_credentials = self.mgr.get_store('registry_credentials')
-        if self.mgr.cache.host_needs_registry_login(host) and registry_credentials:
-            await self._registry_login(host, json.loads(registry_credentials))
-
+        policy = self.mgr.image_pull_policy
         j = None
-        if not self.mgr.use_repo_digest:
+        if not self.mgr.use_repo_digest or policy != 'always':
             try:
                 j = await self._run_cephadm_json(host, '', 'inspect-image', [],
                                                  image=image_name, no_fsid=True,
                                                  error_ok=True, timeout=timeout)
             except OrchestratorError:
                 pass
+            if j and self.mgr.use_repo_digest and not j.get('repo_digests'):
+                self.log.debug(f'image {image_name} on host {host} has no repo digest; '
+                               'daemons keep the tag and upgrades compare the image ID')
 
         if not j:
+            if policy == 'never':
+                raise OrchestratorError(
+                    f'image {image_name} is not present on host {host} and '
+                    'mgr/cephadm/image_pull_policy is never')
+            registry_credentials = self.mgr.get_store('registry_credentials')
+            if self.mgr.cache.host_needs_registry_login(host) and registry_credentials:
+                await self._registry_login(host, json.loads(registry_credentials))
             pullargs: List[str] = []
             if self.mgr.registry_insecure:
                 pullargs.append("--insecure")

@@ -392,6 +392,18 @@ class CephadmOrchestrator(orchestrator.Orchestrator, MgrModule):
             desc='Automatically convert image tags to image digest to ensure that all daemons use the same image'
         ),
         Option(
+            'image_pull_policy',
+            type='str',
+            default='always',
+            enum_allowed=['always', 'if-not-present', 'never'],
+            desc='When cephadm pulls container images from the registry',
+            long_desc='always: pull to resolve an image tag to its digest and before '
+                      'an upgrade, as before. if-not-present: use the image already '
+                      'on the host when it has the target digest or image ID, and '
+                      'pull only otherwise. never: do not pull; fail if the image is '
+                      'not on the host. For air-gapped clusters and preloaded images.'
+        ),
+        Option(
             'config_checks_enabled',
             type='bool',
             default=False,
@@ -803,6 +815,7 @@ class CephadmOrchestrator(orchestrator.Orchestrator, MgrModule):
             self.registry_password: Optional[str] = None
             self.registry_insecure: bool = False
             self.use_repo_digest = True
+            self.image_pull_policy = 'always'
             self.config_checks_enabled = False
             self.check_mtu_on_host_add = False
             self.default_registry = ''
