@@ -215,8 +215,11 @@ class TestJournalRepair(CephFSTestCase):
         flush dentries into RADOS without getting consuming too much RSS
         or getting OOM killed.
 
-        NOTE: this test runs through 10M iterations each with 6 ops, totalling
-        to 60K ops. Please run this with caution.
+        NOTE: this goes through 20 x 2500 iterations of 6 ops each (300K ops)
+        which leaves around 1G of journal, i.e. about six batches for the
+        --max-rss used below. recover_dentries only gets through some tens of
+        journal events a second, so do not make this much bigger - with 20 x
+        10000 iterations the tool alone ran for more than 5 hours.
         """
 
         # Register cleanup of the config_set so that a partial run can still
@@ -263,7 +266,7 @@ for w in $(seq 0 19); do
 (
     d="w${w}"
     mkdir -p "$d/a" "$d/b" "$d/c"
-    for ((i = 0; i < 10000; i++)); do
+    for ((i = 0; i < 2500; i++)); do
         touch "$d/a/${A200}_f${i}"
         ln "$d/a/${A200}_f${i}" "$d/b/${A200}_l${i}"
         mv "$d/b/${A200}_l${i}" "$d/c/${A200}_r${i}"
