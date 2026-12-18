@@ -12141,7 +12141,14 @@ retry:
     want = CEPH_CAP_FILE_CACHE | CEPH_CAP_FILE_LAZYIO;
   else
     want = CEPH_CAP_FILE_CACHE;
-  {
+  if (read_for_write) {
+    // WriteEncMgr::init() already holds Fr. Waiting in get_caps() for a
+    // reissue while we (and FSCrypt gate waiters) still hold Fr/Fw deadlocks
+    // with an Fs revoke. Take another Fr ref instead (only read_for_write
+    // caller is WriteEncMgr::read()).
+    get_cap_ref(in, CEPH_CAP_FILE_RD);
+    have = CEPH_CAP_FILE_RD | (in->caps_issued() & want);
+  } else {
     auto r = get_caps(f, CEPH_CAP_FILE_RD, want, &have, -1);
     if (r < 0) {
       rc = r;
