@@ -543,10 +543,30 @@ private:
   std::shared_ptr< mempool::osdmap::map<pg_t,int32_t > > primary_temp;  // temp primary mapping (e.g. while we rebuild)
   std::shared_ptr< mempool::osdmap::vector<__u32> > osd_primary_affinity; ///< 16.16 fixed point, 0x10000 = baseline
 
-  // remap (post-CRUSH, pre-up)
-  mempool::osdmap::map<pg_t,mempool::osdmap::vector<int32_t>> pg_upmap; ///< remap pg
-  mempool::osdmap::map<pg_t,mempool::osdmap::vector<std::pair<int32_t,int32_t>>> pg_upmap_items; ///< remap osds in up set
-  mempool::osdmap::map<pg_t, int32_t> pg_upmap_primaries; ///< remap primary of a pg
+  // remap (post-CRUSH, pre-up) — shared copy-on-write across epochs.
+  // Stored as shared_ptr<const ...> so any mutation must go through _mutate_*().
+  using pg_upmap_t = mempool::osdmap::map<pg_t,mempool::osdmap::vector<int32_t>>;
+  using pg_upmap_items_t = mempool::osdmap::map<pg_t,mempool::osdmap::vector<std::pair<int32_t,int32_t>>>;
+  using pg_upmap_primaries_t = mempool::osdmap::map<pg_t, int32_t>;
+  std::shared_ptr<const pg_upmap_t> pg_upmap; ///< remap pg
+  std::shared_ptr<const pg_upmap_items_t> pg_upmap_items; ///< remap osds in up set
+  std::shared_ptr<const pg_upmap_primaries_t> pg_upmap_primaries; ///< remap primary of a pg
+
+  // Underlying objects must always be constructed non-const (make_shared<T>,
+  // never make_shared<const T>) so const_pointer_cast when use_count() == 1
+  // is well-defined.
+  template <typename T>
+  static T& _mutate_shared(std::shared_ptr<const T>& p) {
+    if (p.use_count() > 1) {
+      auto copy = std::make_shared<T>(*p);
+      p = copy;
+      return *copy;
+    }
+    return *std::const_pointer_cast<T>(p);
+  }
+  pg_upmap_t& _mutate_pg_upmap() { return _mutate_shared(pg_upmap); }
+  pg_upmap_items_t& _mutate_pg_upmap_items() { return _mutate_shared(pg_upmap_items); }
+  pg_upmap_primaries_t& _mutate_pg_upmap_primaries() { return _mutate_shared(pg_upmap_primaries); }
 
   mempool::osdmap::map<int64_t,pg_pool_t> pools;
   mempool::osdmap::map<int64_t,std::string> pool_name;
@@ -1033,7 +1053,10 @@ public:
    */
   uint64_t get_up_osd_features() const;
 
-  int get_num_pg_upmap_primaries() const { return pg_upmap_primaries.size(); };
+  const pg_upmap_t& get_pg_upmap() const { return *pg_upmap; }
+  const pg_upmap_items_t& get_pg_upmap_items() const { return *pg_upmap_items; }
+  const pg_upmap_primaries_t& get_pg_upmap_primaries() const { return *pg_upmap_primaries; }
+  int get_num_pg_upmap_primaries() const { return pg_upmap_primaries->size(); };
   void get_upmap_pgs(std::vector<pg_t> *upmap_pgs) const;
   bool check_pg_upmaps(
     CephContext *cct,
@@ -1631,8 +1654,8 @@ public:
   int get_osds_by_bucket_name(const std::string &name, std::set<int> *osds) const;
 
   bool have_pg_upmaps(pg_t pg) const {
-    return pg_upmap.count(pg) ||
-      pg_upmap_items.count(pg) || pg_upmap_primaries.count(pg);
+    return pg_upmap->count(pg) ||
+      pg_upmap_items->count(pg) || pg_upmap_primaries->count(pg);
   }
 
   bool check_full(const std::set<pg_shard_t> &missing_on) const {
