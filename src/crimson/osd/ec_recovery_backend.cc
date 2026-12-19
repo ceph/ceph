@@ -6,6 +6,7 @@
 #include <seastar/core/future.hh>
 #include <seastar/core/do_with.hh>
 
+#include "crimson/common/coroutine.h"
 #include "crimson/osd/ec_backend.h"
 #include "crimson/osd/ec_recovery_backend.h"
 #include "crimson/osd/pg.h"
@@ -84,13 +85,15 @@ void ECRecoveryBackend::commit_txn_send_replies(
       std::ignore = handle_push_reply(Ref<MOSDPGPushReply>{msgit->second});
       replies.erase(msgit);
     }
-    return seastar::do_for_each(replies, [this] (auto&& kv) {
-      auto [osd, msg] = kv;
-      return pg.get_shard_services().send_to_osd(
+    // A plain loop: seastar::do_for_each() moves on in a later task when the
+    // reactor needs to preempt, and would then go on with iterators into
+    // replies, which goes with this lambda when it returns.
+    for (auto& [osd, msg] : replies) {
+      std::ignore = pg.get_shard_services().send_to_osd(
         osd,
         MessageURef{msg},
         pg.get_osdmap_epoch());
-    });
+    }
   });
 }
 
@@ -161,10 +164,20 @@ ECRecoveryBackend::handle_push(
   logger().debug("{}: {}", __func__, *m);
   RecoveryMessages rm;
   for (const auto& push_op : m->pushes) {
+    ceph_assert(!local_recover);
     handle_recovery_push(push_op, &rm, m->is_repair);
+    // A push that completes an object starts on_local_recover(). It reads
+    // push_op.recovery_info, adds the snap mapper and missing set updates
+    // to rm.t, and can suspend on the store. Finish it before the next push,
+    // and before rm.t is committed and the replies are sent, as
+    // ReplicatedRecoveryBackend::handle_push() does.
+    if (local_recover) {
+      auto pending = std::move(*local_recover);
+      local_recover.reset();
+      co_await std::move(pending);
+    }
   }
   dispatch_recovery_messages(rm, m->get_priority());
-  return seastar::now();
 }
 
 RecoveryBackend::interruptible_future<>

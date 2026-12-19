@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <optional>
+
 #include <seastar/core/future.hh>
 
 #include "crimson/common/type_helpers.h"
@@ -51,7 +53,18 @@ public:
   interruptible_future<> handle_push(
     Ref<MOSDPGPush> m);
 
+  /// PG::on_local_recover() starts PGRecovery::on_local_recover() for an
+  /// object that handle_recovery_push() completed, and cannot wait for it.
+  /// It hands the future over here, and handle_push() waits for it.
+  void add_local_recover(interruptible_future<>&& f) {
+    // one per push, which handle_push() waits for before the next
+    ceph_assert(!local_recover);
+    local_recover.emplace(std::move(f));
+  }
+
 private:
+  std::optional<interruptible_future<>> local_recover;
+
   void commit_txn_send_replies(
     ceph::os::Transaction&& txn,
     std::map<int, MOSDPGPushReply*> replies) override;
