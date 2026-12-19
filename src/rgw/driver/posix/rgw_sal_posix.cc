@@ -3396,6 +3396,12 @@ int POSIXObject::copy_object(const ACLOwner& owner,
 	rgw::sal::get_attr(src_attrs, RGW_ATTR_TAIL_TAG, tt)) {
       attrs[RGW_ATTR_TAIL_TAG] = tt;
     }
+    if (attrs.find(RGW_ATTR_TAGS) == attrs.end()) {
+      bufferlist tags_bl;
+      if (rgw::sal::get_attr(src_attrs, RGW_ATTR_TAGS, tags_bl)) {
+        attrs[RGW_ATTR_TAGS] = std::move(tags_bl);
+      }
+    }
     break;
 
   case ATTRSMOD_MERGE:

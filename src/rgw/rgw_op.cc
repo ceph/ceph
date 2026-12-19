@@ -6874,12 +6874,14 @@ void RGWCopyObj::execute(optional_yield y)
     return;
   }
 
-  if (copy_source_tags && attrs_mod == rgw::sal::ATTRSMOD_REPLACE) {
-    bufferlist tags_bl;
-    if (s->src_object->get_attr(RGW_ATTR_TAGS, tags_bl)) {
-      attrs[RGW_ATTR_TAGS] = std::move(tags_bl);
-    }
-  }
+  /*
+   * Do not pre-copy RGW_ATTR_TAGS into attrs here for ATTRSMOD_REPLACE:
+   * copy_obj() snapshots attrs before its copy-onto-itself retry loop, so
+   * baking the initial tag set into attrs would overwrite concurrent
+   * PutObjectTagging/DeleteObjectTagging updates on retry. Each driver's
+   * ATTRSMOD_REPLACE path copies RGW_ATTR_TAGS from the freshly-read source
+   * attrs when the request did not specify TaggingDirective=REPLACE.
+   */
 
   /*
    * Compute the normalized destination compression for CopyObject.

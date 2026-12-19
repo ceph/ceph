@@ -8536,6 +8536,40 @@ def test_versioning_copy_obj_version():
     body = _get_body(response)
     assert body == contents[-1]
 
+@pytest.mark.fails_on_dbstore
+@pytest.mark.versioning
+def test_versioning_suspended_copy_self_over_versioned():
+    bucket_name = get_new_bucket()
+    client = get_client()
+
+    check_configure_versioning_retry(bucket_name, "Enabled", "Enabled")
+
+    key = 'testobj'
+    # > 4 MiB so the object has tail objects and takes the zero-copy refcount path
+    payload = b'a' * (5 * 1024 * 1024)
+    put_resp = client.put_object(Bucket=bucket_name, Key=key, Body=payload)
+    v1 = put_resp['VersionId']
+    assert v1 and v1 != 'null'
+
+    check_configure_versioning_retry(bucket_name, "Suspended", "Suspended")
+
+    # Copy key onto itself in a suspended bucket while non-null v1 is current:
+    # dest is the null version, so this is NOT a copy onto the same head object
+    copy_resp = client.copy_object(
+        Bucket=bucket_name,
+        CopySource={'Bucket': bucket_name, 'Key': key},
+        Key=key,
+        Metadata={'copied': 'true'},
+        MetadataDirective='REPLACE',
+    )
+    assert copy_resp.get('VersionId', 'null') == 'null'
+
+    # Deleting v1 must leave the new null version's tail intact
+    client.delete_object(Bucket=bucket_name, Key=key, VersionId=v1)
+    get_resp = client.get_object(Bucket=bucket_name, Key=key)
+    assert get_resp['Metadata'].get('copied') == 'true'
+    assert get_resp['Body'].read() == payload
+
 @pytest.mark.versioning
 def test_versioning_multi_object_delete():
     bucket_name = get_new_bucket()
