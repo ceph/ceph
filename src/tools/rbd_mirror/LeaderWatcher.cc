@@ -642,7 +642,16 @@ void LeaderWatcher<I>::handle_acquire_leader_lock(int r) {
     return;
   }
 
-  if (r < 0) {
+  if (r == -ENOENT) {
+    // the leader object is gone, e.g. because the pool was deleted.
+    // get_locker() would fail with -ENOENT too, which it reads as "not
+    // locked" and retries the acquire right away, so this would spin.
+    // Retry on the regular acquire schedule instead.
+    derr << "error acquiring lock: " << cpp_strerror(r) << dendl;
+    schedule_acquire_leader_lock(1);
+    m_timer_op_tracker.finish_op();
+    return;
+  } else if (r < 0) {
     if (r == -EAGAIN) {
       dout(10) << "already locked" << dendl;
     } else {
