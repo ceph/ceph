@@ -4,6 +4,7 @@
   [columns]="columns"
   [extraFilterableColumns]="filters"
   selectionType="single"
+  [preserveStateInRoute]="true"
   (updateSelection)="updateSelection($event)"
 >
   <cd-table-actions

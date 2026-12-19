@@ -33,6 +33,12 @@ export class TableActionsComponent implements OnChanges, OnInit {
   primaryDropDown = false;
   @Input()
   disabled: boolean = false;
+  /**
+   * When true, Edit/detail routerLinks keep the current query params so
+   * TableComponent preserveStateInRoute survives navigation.
+   */
+  @Input()
+  preserveStateInRoute = true;
 
   currentAction?: CdTableAction;
   // Array with all visible actions
