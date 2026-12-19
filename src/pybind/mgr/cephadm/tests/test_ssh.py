@@ -39,7 +39,7 @@ class TestWithSSH:
         if not AsyncMock:
             # can't run this test if we could not import AsyncMock
             return
-        mock_connect = AsyncMock(return_value='')
+        mock_connect = AsyncMock(return_value=mock.MagicMock())
         with mock.patch("asyncssh.connect", new=mock_connect) as asyncssh_connect:
             with with_host(cephadm_module, 'test'):
                 asyncssh_connect.side_effect = ConnectionLost('reason')
@@ -96,8 +96,6 @@ class TestWithSSH:
                                                                    exit_signal="",
                                                                    stderr=stderr,
                                                                    stdout="")), f"cannot execute the command.+{stderr}")
-        # Test case 4: generic error
-        run_test('test4', FakeConn(exception=Exception), "Generic error Exception while executing command.+")
 
 
 @pytest.mark.skipif(ConnectionLost is not None, reason='asyncssh')
@@ -305,12 +303,12 @@ class TestSSHConnectionReset:
     def test_reset_con_given_connection(self, cephadm_module):
         ssh = cephadm_module.ssh
         failed, cached = self._conn(), self._conn()
-        ssh.cons['host1'] = cached
+        ssh.cons['host1'] = {'1::4': cached}
 
         cephadm_module.wait_async(ssh._reset_con('host1', failed))
         failed.close.assert_called_once_with()
         cached.close.assert_not_called()
-        assert ssh.cons['host1'] is cached
+        assert ssh.cons['host1']['1::4'] is cached
 
         cephadm_module.wait_async(ssh._reset_con('host1', cached))
         cached.close.assert_called_once_with()
@@ -319,7 +317,7 @@ class TestSSHConnectionReset:
     def test_reset_con_cached_connection(self, cephadm_module):
         ssh = cephadm_module.ssh
         cached = self._conn()
-        ssh.cons['host1'] = cached
+        ssh.cons['host1'] = {'1::4': cached}
         cephadm_module.wait_async(ssh._reset_con('host1'))
         cached.close.assert_called_once_with()
         assert 'host1' not in ssh.cons
@@ -333,7 +331,7 @@ class TestSSHConnectionReset:
 
         async def fail(*args, **kwargs):
             # meanwhile, another command opened a new connection to the host
-            ssh.cons['host1'] = other
+            ssh.cons['host1'] = {'1::4': other}
             raise ConnectionLost('reason')
 
         failed = self._conn(run=fail)
@@ -350,13 +348,12 @@ class TestSSHConnectionReset:
         assert (out, code) == ('ok', 0)
         failed.close.assert_called_once_with()
         other.close.assert_not_called()
-        assert ssh.cons['host1'] is other
+        assert ssh.cons['host1']['1::4'] is other
 
     @pytest.mark.parametrize('exc', [
         asyncssh.ChannelOpenError(1, '', ''),  # not recoverable
         asyncssh.ProcessError(env='', command='', subsystem='', exit_status=1,
                               exit_signal='', returncode=1, stdout='', stderr=''),
-        Exception('boom'),
     ])
     def test_failure_closes_only_failed_connection(self, cephadm_module, exc):
         from cephadm.ssh import RemoteCommand, Executables, HostConnectionError
@@ -364,7 +361,7 @@ class TestSSHConnectionReset:
         other = self._conn()
 
         async def fail(*args, **kwargs):
-            ssh.cons['host1'] = other
+            ssh.cons['host1'] = {'1::4': other}
             raise exc
 
         failed = self._conn(run=fail)
@@ -378,7 +375,7 @@ class TestSSHConnectionReset:
                     ssh._execute_command('host1', RemoteCommand(Executables.TRUE), addr='1::4'))
         failed.close.assert_called_once_with()
         other.close.assert_not_called()
-        assert ssh.cons['host1'] is other
+        assert ssh.cons['host1']['1::4'] is other
 
     @staticmethod
     def _open_conn():
@@ -424,7 +421,7 @@ class TestSSHConnectionReset:
 
         async def remote_connection(host, addr=None):
             # meanwhile, another command opened a new connection to the host
-            ssh.cons['host1'] = other
+            ssh.cons['host1'] = {'1::4': other}
             return failed
 
         with mock.patch.object(ssh, '_check_execute_command', new=AsyncMock(return_value='')), \
@@ -439,13 +436,13 @@ class TestSSHConnectionReset:
             failed.close.assert_not_called()
         # a connection opened since then is left alone either way
         other.close.assert_not_called()
-        assert ssh.cons['host1'] is other
+        assert ssh.cons['host1']['1::4'] is other
 
     @mock.patch("cephadm.ssh.SSHManager._execute_command")
     def test_run_cephadm_error_keeps_connection(self, execute_command, cephadm_module):
         ssh = cephadm_module.ssh
         cached = self._conn()
-        ssh.cons['host1'] = cached
+        ssh.cons['host1'] = {'1::4': cached}
 
         async def remote_connection(host, addr=None):
             return cached
@@ -458,7 +455,7 @@ class TestSSHConnectionReset:
                 'host1', cephadmNoImage, 'check-host', [], error_ok=True, no_fsid=True))
         assert code == 1
         cached.close.assert_not_called()
-        assert ssh.cons['host1'] is cached
+        assert ssh.cons['host1']['1::4'] is cached
 
 
 @pytest.mark.skipif(ConnectionLost is None, reason='no asyncssh')
@@ -496,7 +493,7 @@ class TestSSHConnectionReuse:
         c2 = cephadm_module.wait_async(ssh._remote_connection('new1', '10.0.0.1'))
         assert c1 is c2
         assert connect.call_count == 1
-        assert ssh.cons['new1'] is c1
+        assert ssh.cons['new1']['10.0.0.1'] is c1
 
     def test_inventory_host_connection_reused(self, cephadm_module, connect):
         ssh = cephadm_module.ssh
@@ -509,15 +506,15 @@ class TestSSHConnectionReuse:
         assert c1.addr == '1::4'
         assert connect.call_count == 1
 
-    def test_other_address_replaces_connection(self, cephadm_module, connect):
+    def test_other_address_keeps_both_connections(self, cephadm_module, connect):
         ssh = cephadm_module.ssh
         c1 = cephadm_module.wait_async(ssh._remote_connection('new1', '10.0.0.1'))
         c2 = cephadm_module.wait_async(ssh._remote_connection('new1', '10.0.0.2'))
         assert c1 is not c2
         assert c2.addr == '10.0.0.2'
-        c1.close.assert_called_once_with()
+        c1.close.assert_not_called()
         c2.close.assert_not_called()
-        assert ssh.cons['new1'] is c2
+        assert ssh.cons['new1'] == {'10.0.0.1': c1, '10.0.0.2': c2}
 
     def test_closed_connection_replaced(self, cephadm_module, connect):
         ssh = cephadm_module.ssh
@@ -526,7 +523,7 @@ class TestSSHConnectionReuse:
         c2 = cephadm_module.wait_async(ssh._remote_connection('new1', '10.0.0.1'))
         assert c1 is not c2
         c1.close.assert_called_once_with()
-        assert ssh.cons['new1'] is c2
+        assert ssh.cons['new1']['10.0.0.1'] is c2
 
     def test_concurrent_callers_share_one_connection(self, cephadm_module, connect):
         ssh = cephadm_module.ssh
@@ -545,7 +542,6 @@ class TestSSHConnectionReuse:
         ssh.reset_con('new1')
         c1.close.assert_called_once_with()
         assert 'new1' not in ssh.cons
-        assert 'new1' not in ssh._con_addrs
         c2 = cephadm_module.wait_async(ssh._remote_connection('new1', '10.0.0.1'))
         assert c2 is not c1
 
@@ -619,7 +615,7 @@ class TestSSHResetWhileConnecting:
         assert len(conns) == 2
         conns[0].close.assert_called_once_with()
         assert conn is conns[1]
-        assert ssh.cons['host1'] is conns[1]
+        assert ssh.cons['host1']['10.0.0.1'] is conns[1]
         conns[1].close.assert_not_called()
 
     def test_all_reset_while_connecting(self, cephadm_module):
@@ -632,14 +628,14 @@ class TestSSHResetWhileConnecting:
         assert len(conns) == 2
         conns[0].close.assert_called_once_with()
         assert conn is conns[1]
-        assert ssh.cons['host1'] is conns[1]
+        assert ssh.cons['host1']['10.0.0.1'] is conns[1]
 
     def test_reset_of_other_host_while_connecting(self, cephadm_module):
         ssh = cephadm_module.ssh
         conn, conns = self._run_reset_during_connect(
             cephadm_module, lambda: ssh._reset_con('host2'))
         assert len(conns) == 1
-        assert ssh.cons['host1'] is conn
+        assert ssh.cons['host1']['10.0.0.1'] is conn
         conn.close.assert_not_called()
 
     def test_failed_connection_reset_while_connecting(self, cephadm_module):
@@ -649,18 +645,17 @@ class TestSSHResetWhileConnecting:
         conn, conns = self._run_reset_during_connect(
             cephadm_module, lambda: ssh._reset_con('host1', failed))
         assert len(conns) == 1
-        assert ssh.cons['host1'] is conn
+        assert ssh.cons['host1']['10.0.0.1'] is conn
 
     def test_reset_cons_closes_snapshot(self, cephadm_module):
         ssh = cephadm_module.ssh
         c1, c2 = TestSSHConnectionReuse._new_conn(), TestSSHConnectionReuse._new_conn()
-        ssh.cons.update({'host1': c1, 'host2': c2})
-        ssh._con_addrs.update({'host1': '10.0.0.1', 'host2': '10.0.0.2'})
+        ssh.cons.update({'host1': {'10.0.0.1': c1}, 'host2': {'10.0.0.2': c2}})
         generation = ssh._cons_generation
         ssh._reset_cons()
         c1.close.assert_called_once_with()
         c2.close.assert_called_once_with()
-        assert ssh.cons == {} and ssh._con_addrs == {}
+        assert ssh.cons == {}
         assert ssh._cons_generation == generation + 1
 
     def _reset_inventory_host_during_connect(self, cephadm_module, change):
@@ -709,7 +704,7 @@ class TestSSHResetWhileConnecting:
         assert [c.addr for c in conns] == ['10.0.0.1', '10.0.0.2']
         conns[0].close.assert_called_once_with()
         assert conn is conns[1]
-        assert ssh.cons['host1'] is conn and ssh._con_addrs['host1'] == '10.0.0.2'
+        assert ssh.cons['host1']['10.0.0.2'] is conn
 
 
 @pytest.mark.skipif(ConnectionLost is None, reason='no asyncssh')
@@ -767,14 +762,14 @@ class TestSSHConnectionUnmanagedHost:
             with pytest.raises(OrchestratorError):
                 cephadm_module._add_host(HostSpec('new1', '10.0.0.1'))
         assert 'new1' in cephadm_module.inventory
-        assert cephadm_module.ssh.cons['new1'] is connect.conns[0]
+        assert cephadm_module.ssh.cons['new1']['10.0.0.1'] is connect.conns[0]
         connect.conns[0].close.assert_not_called()
 
     @mock.patch("cephadm.utils.resolve_ip", lambda _: '10.0.0.1')
     def test_added_host_keeps_connection(self, cephadm_module, connect):
         cephadm_module._add_host(HostSpec('new1', '10.0.0.1'))
         assert 'new1' in cephadm_module.inventory
-        assert cephadm_module.ssh.cons['new1'] is connect.conns[0]
+        assert cephadm_module.ssh.cons['new1']['10.0.0.1'] is connect.conns[0]
         connect.conns[0].close.assert_not_called()
         # and the next command for the host reuses it
         cephadm_module.wait_async(cephadm_module.ssh._remote_connection('new1'))
@@ -789,7 +784,7 @@ class TestSSHConnectionUnmanagedHost:
         cephadm_module.inventory.add_host(HostSpec('test', '1::4'))
         code, out, err = cephadm_module.check_host('test')
         assert code == 0
-        assert cephadm_module.ssh.cons['test'] is connect.conns[1]
+        assert cephadm_module.ssh.cons['test']['1::4'] is connect.conns[1]
         connect.conns[1].close.assert_not_called()
 
 
@@ -918,3 +913,249 @@ class TestRunCephadmTiming:
         [line] = self._timing_lines(caplog)
         assert line.startswith('check-host on new1 (10.0.0.1) (cancelled) took ')
         assert '(connect ' in line
+
+
+class AddressConnection:
+    def __init__(self, addr):
+        self.addr = addr
+        self.closed = False
+
+    def is_closed(self):
+        return self.closed
+
+    def close(self):
+        self.closed = True
+
+    async def run(self, *args, **kwargs):
+        if self.closed:
+            raise asyncssh.ConnectionLost('connection closed')
+        return SSHCompletedProcess(stdout=self.addr, stderr='', returncode=0)
+
+
+@pytest.mark.parametrize('connect_fails', [True, False])
+def test_address_change_ignores_old_connection_result(cephadm_module, connect_fails):
+    from cephadm.ssh import Executables, HostConnectionError, RemoteCommand
+
+    mgr = cephadm_module
+    mgr.inventory.add_host(HostSpec('test', '192.0.2.1'))
+
+    async def scenario():
+        started = asyncio.Event()
+        finish = asyncio.Event()
+        old_conn = AddressConnection('192.0.2.1')
+
+        async def connect(addr, **kwargs):
+            if addr == '192.0.2.1':
+                started.set()
+                await finish.wait()
+                if connect_fails:
+                    raise OSError('old address unreachable')
+                return old_conn
+            assert addr == '192.0.2.2'
+            return AddressConnection(addr)
+
+        with mock.patch('asyncssh.connect', side_effect=connect):
+            pending = asyncio.create_task(mgr.ssh._remote_connection('test'))
+            await started.wait()
+            await mgr._run_host_command('test', '192.0.2.2', 'check-host', update_addr=True)
+            current = await asyncio.wait_for(mgr.ssh._remote_connection('test'), timeout=2)
+            finish.set()
+            if connect_fails:
+                with pytest.raises(HostConnectionError):
+                    await pending
+            else:
+                assert await pending is current
+            assert not mgr.offline_hosts
+            out, _, _ = await mgr.ssh._execute_command('test', RemoteCommand(Executables.TRUE))
+            assert out == '192.0.2.2'
+            if not connect_fails:
+                assert old_conn.closed
+
+    mgr.wait_async(scenario())
+
+
+@pytest.mark.parametrize('error,new', [
+    (asyncssh.ChannelOpenError(1, 'old command failed'), 'host.example'),
+    (OSError('old command failed'), 'host.example'),
+    (OSError('old command failed'), '192.0.2.2'),
+])
+def test_address_change_ignores_old_command_failure(cephadm_module, error, new):
+    from cephadm.ssh import HostConnectionError
+
+    mgr = cephadm_module
+    mgr.inventory.add_host(HostSpec('test', 'host.example'))
+
+    async def scenario():
+        started = asyncio.Event()
+        finish = asyncio.Event()
+
+        async def fail_command(*args, **kwargs):
+            started.set()
+            await finish.wait()
+            raise error
+
+        async def connect(addr, **kwargs):
+            conn = AddressConnection(addr)
+            if not started.is_set():
+                conn.run = fail_command
+            return conn
+
+        with mock.patch('asyncssh.connect', side_effect=connect):
+            pending = asyncio.create_task(
+                CephadmServe(mgr)._run_cephadm('test', cephadmNoImage, 'check-host', []))
+            await started.wait()
+            await mgr._run_host_command('test', new, 'check-host', update_addr=True)
+            current = await mgr.ssh._remote_connection('test')
+            finish.set()
+            if isinstance(error, OSError):
+                assert (await pending)[0] == [new]
+            else:
+                with pytest.raises(HostConnectionError, match='old command failed'):
+                    await pending
+            assert not current.closed
+            assert not mgr.offline_hosts
+            assert await mgr.ssh._remote_connection('test') is current
+
+    mgr.wait_async(scenario())
+
+
+@pytest.mark.parametrize('phase', ['connect', 'command'])
+def test_ssh_programming_errors_leave_host_online(cephadm_module, phase):
+    from cephadm.ssh import Executables, RemoteCommand
+
+    mgr = cephadm_module
+    mgr.inventory.add_host(HostSpec('test', '192.0.2.1'))
+    conn = AddressConnection('192.0.2.1')
+
+    async def broken(*args, **kwargs):
+        raise TypeError('invalid SSH adapter argument')
+
+    if phase == 'command':
+        conn.run = broken
+    connect = broken if phase == 'connect' else async_side_effect(conn)
+    with mock.patch('asyncssh.connect', side_effect=connect):
+        with pytest.raises(TypeError, match='invalid SSH adapter argument'):
+            mgr.wait_async(mgr.ssh._execute_command('test', RemoteCommand(Executables.TRUE)))
+    assert not mgr.offline_hosts
+    assert not conn.closed
+
+
+@pytest.mark.parametrize('new', ['192.0.2.2', 'host.example'])
+def test_set_addr_promotes_fresh_connection(cephadm_module, new):
+    mgr = cephadm_module
+    old = 'host.example'
+    mgr.inventory.add_host(HostSpec('test', old))
+    original, candidate = AddressConnection(old), AddressConnection(new)
+    mgr.ssh._client_keys = [mock.sentinel.loaded_key]
+    with mock.patch('asyncssh.connect', new=AsyncMock(side_effect=[original, candidate])) as dial:
+        assert mgr.ssh.remote_connection('test') is original
+        mgr.offline_hosts.add('test')
+        with mock.patch('cephadm.utils.resolve_ip', return_value='192.0.2.2'):
+            wait(mgr, mgr.update_host_addr('test', new))
+        assert not mgr.offline_hosts
+        assert original.closed
+        assert mgr.inventory.get_addr('test') == new
+        assert mgr.ssh.remote_connection('test') is candidate
+        assert [call.args[0] for call in dial.call_args_list] == [old, new]
+        assert all(call.kwargs['client_keys'] is mgr.ssh._client_keys for call in dial.call_args_list)
+
+
+def test_set_addr_unreachable_at_same_dns_name(cephadm_module):
+    mgr = cephadm_module
+    addr = 'host.example'
+    mgr.inventory.add_host(HostSpec('test', addr))
+    original = AddressConnection(addr)
+    with mock.patch('asyncssh.connect', new=AsyncMock(side_effect=[original, OSError('unreachable')])):
+        assert mgr.ssh.remote_connection('test') is original
+        with mock.patch('cephadm.utils.resolve_ip', return_value='192.0.2.2'):
+            with pytest.raises(OrchestratorError, match='unreachable'):
+                wait(mgr, mgr.update_host_addr('test', addr))
+        assert not mgr.offline_hosts
+        assert mgr.ssh.remote_connection('test') is original
+
+
+def test_failed_check_host_discards_only_candidate(cephadm_module):
+    mgr = cephadm_module
+    old, new = '192.0.2.1', '192.0.2.2'
+    mgr.inventory.add_host(HostSpec('test', old))
+    original, candidate = AddressConnection(old), AddressConnection(new)
+
+    async def reject_hostname(*args, **kwargs):
+        return SSHCompletedProcess(stdout='', stderr='wrong hostname', returncode=1)
+
+    candidate.run = reject_hostname
+    with mock.patch('asyncssh.connect', new=AsyncMock(side_effect=[original, candidate])):
+        assert mgr.ssh.remote_connection('test') is original
+        mgr.offline_hosts.add('test')
+        with mock.patch('cephadm.utils.resolve_ip', return_value=new):
+            with pytest.raises(OrchestratorError, match='wrong hostname'):
+                wait(mgr, mgr.update_host_addr('test', new))
+        assert candidate.closed
+        assert not original.closed
+        assert mgr.inventory.get_addr('test') == old
+        assert 'test' in mgr.offline_hosts
+
+
+@pytest.mark.parametrize('method,rc', [('check_host', 1), ('_prepare_host', 0)])
+def test_explicit_host_probe_closes_connection(cephadm_module, method, rc):
+    mgr = cephadm_module
+    addr = '192.0.2.2'
+    mgr.inventory.add_host(HostSpec('test', '192.0.2.1'))
+    candidate = AddressConnection(addr)
+    candidate.run = AsyncMock(return_value=SSHCompletedProcess(stdout='', stderr='', returncode=rc))
+    with mock.patch('asyncssh.connect', new=AsyncMock(return_value=candidate)) as dial:
+        assert getattr(mgr, method)('test', addr)[0] == rc
+        dial.assert_awaited_once()
+    assert candidate.closed
+
+
+def test_command_reopens_connection_after_failed_reconnect(cephadm_module):
+    from cephadm.ssh import Executables, RemoteCommand
+
+    mgr = cephadm_module
+    host, addr = 'test', '192.0.2.1'
+    mgr.inventory.add_host(HostSpec(host, addr))
+    first, last = AddressConnection(addr), AddressConnection(addr)
+    first.run = AsyncMock(side_effect=OSError('connection lost'))
+    dial = AsyncMock(side_effect=[first, OSError('reconnect failed'), last])
+    with mock.patch('asyncssh.connect', new=dial):
+        assert mgr.ssh.execute_command(host, RemoteCommand(Executables.TRUE)) == (addr, '', 0)
+        assert dial.await_count == 3
+        first.run.assert_awaited_once()
+    assert first.closed
+    assert host not in mgr.offline_hosts
+
+
+def test_set_addr_discards_probe_after_ssh_reset(cephadm_module):
+    mgr = cephadm_module
+    host, old, new = 'test', '192.0.2.1', '192.0.2.2'
+    mgr.inventory.add_host(HostSpec(host, old))
+    probe = AddressConnection(new)
+
+    async def reset_during_check(*args, **kwargs):
+        mgr.ssh._reset_cons()
+        return SSHCompletedProcess(stdout='', stderr='', returncode=0)
+
+    probe.run = reset_during_check
+    with mock.patch('asyncssh.connect', new=AsyncMock(return_value=probe)):
+        with pytest.raises(OrchestratorError, match='changed during address validation'):
+            mgr.wait_async(mgr._run_host_command(host, new, 'check-host', update_addr=True))
+    assert mgr.inventory.get_addr(host) == old
+    assert probe.closed
+
+
+def test_failed_readd_preserves_inventory_connection(cephadm_module):
+    mgr = cephadm_module
+    host, old, new = 'test', '192.0.2.1', '192.0.2.2'
+    mgr.inventory.add_host(HostSpec(host, old))
+    original = AddressConnection(old)
+    dial = AsyncMock(side_effect=[original, OSError('new address unreachable')])
+    with mock.patch('asyncssh.connect', new=dial), mock.patch('cephadm.utils.resolve_ip', return_value=new):
+        assert mgr.ssh.remote_connection(host) is original
+        with pytest.raises(OrchestratorError, match='new address unreachable'):
+            mgr._add_host(HostSpec(host, new))
+        assert mgr.ssh.remote_connection(host) is original
+    assert mgr.inventory.get_addr(host) == old
+    assert host not in mgr.offline_hosts
+    assert not original.closed
+    assert dial.await_count == 2
