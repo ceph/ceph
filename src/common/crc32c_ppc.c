@@ -134,15 +134,4 @@ uint32_t ceph_crc32c_ppc(uint32_t crc, unsigned char const *data, unsigned len)
   return crc;
 }
 
-#else /* HAVE_PPC64LE */
-
-/* This symbol has to exist on non-ppc architectures (and on legacy
- * ppc systems using power7 or below) in order to compile properly
- * there, even though it won't be called.
- */
-uint32_t ceph_crc32c_ppc(uint32_t crc, unsigned char const *data, unsigned len)
-{
-  return 0;
-}
-
 #endif /* HAVE_PPC64LE */
