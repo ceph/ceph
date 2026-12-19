@@ -95,4 +95,15 @@ INSTANTIATE_TEST_SUITE_P(Transfers, CuObjLog,
                         [](const ::testing::TestParamInfo<AccountingCase>& info) {
                           return info.param.name;
                         });
+
+TEST(OpsLogObjectName, ListBucketsUsesEmptyBucketFields)
+{
+  struct tm dt{};
+  dt.tm_year = 2024 - 1900;
+  dt.tm_mon = 8;
+  dt.tm_mday = 4;
+  dt.tm_hour = 9;
+  const std::string oid = render_log_object_name("%Y-%m-%d-%H-%i-%n", &dt, "", "");
+  EXPECT_EQ(oid, "2024-09-04-09--");
+}
 } // anonymous namespace
