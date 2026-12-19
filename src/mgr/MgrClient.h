@@ -158,12 +158,24 @@ public:
   int start_command(
     std::vector<std::string>&& cmd, ceph::buffer::list&& inbl,
     ceph::buffer::list *outbl, std::string *outs,
-    Context *onfinish);
+    Context *onfinish, ceph_tid_t *ptid = nullptr);
   int start_tell_command(
     std::string&& name,
     std::vector<std::string>&& cmd, ceph::buffer::list&& inbl,
     ceph::buffer::list *outbl, std::string *outs,
-    Context *onfinish);
+    Context *onfinish, ceph_tid_t *ptid = nullptr);
+
+  /**
+   * Forget a pending command without completing its onfinish.
+   *
+   * Once this returns, the client no longer touches the command's onfinish,
+   * outbl and outs, so a caller that gives up waiting can release them.
+   *
+   * @param tid as returned in ptid when the command was started
+   * @returns true if the command was still pending, false if its onfinish
+   *          has already been completed
+   */
+  bool cancel_command(ceph_tid_t tid);
 
   int update_daemon_metadata(
     const std::string& service,

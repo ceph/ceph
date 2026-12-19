@@ -93,7 +93,17 @@ void MgrClient::shutdown()
   }
 
   // forget about in-flight commands if we are prematurely shut down
-  // (e.g., by control-C)
+  // (e.g., by control-C), but complete them first: a caller may be
+  // waiting on on_finish (librados blocks on a C_SaferCond), and the
+  // context may own state that is only released when it runs (the mon's
+  // C_MgrProxyCommand).  Never delete them directly, since some live on
+  // the caller's stack.
+  for (auto& [tid, op] : command_table.get_commands()) {
+    if (op.on_finish) {
+      ldout(cct, 10) << "cancelling pending command " << tid << dendl;
+      op.on_finish->complete(-ECANCELED);
+    }
+  }
   command_table.clear();
   if (service_daemon &&
       session &&
@@ -519,7 +529,7 @@ bool MgrClient::handle_mgr_close(ref_t<MMgrClose> m)
 
 int MgrClient::start_command(vector<string>&& cmd, bufferlist&& inbl,
 			     bufferlist *outbl, string *outs,
-			     Context *onfinish)
+			     Context *onfinish, ceph_tid_t *ptid)
 {
   std::lock_guard l(lock);
 
@@ -536,6 +546,9 @@ int MgrClient::start_command(vector<string>&& cmd, bufferlist&& inbl,
   op.outbl = outbl;
   op.outs = outs;
   op.on_finish = onfinish;
+  if (ptid) {
+    *ptid = op.tid;
+  }
 
   if (session && session->con) {
     // Leaving fsid argument null because it isn't used historically, and
@@ -554,7 +567,7 @@ int MgrClient::start_tell_command(
   string&& name,
   vector<string>&& cmd, bufferlist&& inbl,
   bufferlist *outbl, string *outs,
-  Context *onfinish)
+  Context *onfinish, ceph_tid_t *ptid)
 {
   std::lock_guard l(lock);
 
@@ -573,6 +586,9 @@ int MgrClient::start_tell_command(
   op.outbl = outbl;
   op.outs = outs;
   op.on_finish = onfinish;
+  if (ptid) {
+    *ptid = op.tid;
+  }
 
   if (session && session->con && (name.size() == 0 || map.active_name == name)) {
     // Set fsid argument to signal that this is really a tell message (and
@@ -584,6 +600,20 @@ int MgrClient::start_tell_command(
 		  << name << " not active mgr, waiting" << dendl;
   }
   return 0;
+}
+
+bool MgrClient::cancel_command(ceph_tid_t tid)
+{
+  // Commands are completed with the lock held, so one that is no longer in
+  // the table has already run its on_finish.
+  std::lock_guard l(lock);
+
+  if (!command_table.exists(tid)) {
+    return false;
+  }
+  ldout(cct, 10) << "tid " << tid << dendl;
+  command_table.erase(tid);
+  return true;
 }
 
 bool MgrClient::handle_command_reply(
