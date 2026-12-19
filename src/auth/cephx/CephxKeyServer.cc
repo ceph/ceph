@@ -106,14 +106,28 @@ bool KeyServerData::get_service_secret(CephContext *cct, uint32_t service_id,
 
   const RotatingSecrets& secrets = iter->second;
 
+  if (secrets.secrets.empty()) {
+    ldout(cct, 10) << __func__ << " service "
+               << ceph_entity_type_name(service_id)
+               << " rotating secrets empty" << dendl;
+    return false;
+  }
+
   // second to oldest, unless it's expired
   auto riter = secrets.secrets.begin();
   if (secrets.secrets.size() > 1)
     ++riter;
 
   utime_t now = ceph_clock_now();
-  if (riter->second.expiration < now)
+  if (riter->second.expiration <= now)
     ++riter;   // "current" key has expired, use "next" key instead
+
+  if (riter == secrets.secrets.end() || riter->second.expiration <= now) {
+    ldout(cct, 10) << __func__ << " service "
+		   << ceph_entity_type_name(service_id)
+		   << " has no unexpired rotating secret" << dendl;
+    return false;
+  }
 
   secret_id = riter->first;
   secret = riter->second.key;
