@@ -21,6 +21,7 @@
 #define FDB_API_VERSION 730
 #include <foundationdb/fdb_c.h>
 
+#include <atomic>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -509,13 +510,41 @@ struct is_error_code_enum<::ceph::libfdb::libfdb_error_code> : true_type {};
 
 namespace ceph::libfdb {
 
+namespace detail {
+
+struct exception_origin;
+
+} // namespace detail
+
 struct libfdb_exception final : std::system_error
 {
+ private:
+ std::atomic<bool> callback_origin {false};
+
+ friend struct detail::exception_origin;
+
+ public:
  using std::system_error::system_error;
 
+ public:
  libfdb_exception(const std::errc code, const std::string_view context)
   : std::system_error(std::make_error_code(code), std::string(context))
  {}
+
+ libfdb_exception(const libfdb_exception& other) noexcept
+  : std::system_error(other),
+    callback_origin(other.callback_origin.load(std::memory_order_relaxed))
+ {}
+
+ public:
+ libfdb_exception& operator=(const libfdb_exception& other) noexcept
+ {
+  std::system_error::operator=(other);
+  callback_origin.store(other.callback_origin.load(std::memory_order_relaxed),
+                         std::memory_order_relaxed);
+
+  return *this;
+ }
 
  public:
  [[nodiscard]] bool retryable() const noexcept
@@ -524,6 +553,25 @@ struct libfdb_exception final : std::system_error
  }
 
 };
+
+namespace detail {
+
+// Mark the exception itself so direct callers retain its original type and identity:
+struct exception_origin final
+{
+ static void mark_callback(libfdb_exception& error) noexcept
+ {
+  error.callback_origin.store(true, std::memory_order_relaxed);
+ }
+
+ [[nodiscard]] static bool from_callback(const libfdb_exception& error) noexcept
+ {
+  return error.callback_origin.load(std::memory_order_relaxed);
+ }
+
+};
+
+} // namespace detail
 
 [[nodiscard]] inline bool retryable(const libfdb_exception& error) noexcept
 {
