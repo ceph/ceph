@@ -182,6 +182,24 @@ struct mapping_key_t {
   return parsed;
 }
 
+/**
+ * the part of a mapping key that follows the pool and the snap, i.e. the
+ * (optional) shard and the object. That is the part matched against a
+ * PG's hash prefixes (see SnapMapper::get_object_prefixes()).
+ * Empty if the key is not a well-formed mapping key.
+ */
+[[nodiscard]] inline std::string_view mapping_key_object(std::string_view key)
+{
+  if (!parse_mapping_key(key)) {
+    return {};
+  }
+  // skip "<pool>_" and the fixed-width "<snap>_"
+  constexpr std::size_t snap_part_len = 16 + 1;
+  const auto pool_end = key.find('_', mapping_prefix.size());
+  key.remove_prefix(pool_end + 1 + snap_part_len);
+  return key;
+}
+
 // --- interval manipulation
 
 /**

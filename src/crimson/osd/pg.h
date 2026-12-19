@@ -1083,6 +1083,8 @@ public:
   void queue_snap_retrim(std::span<const snapid_t> snaps);
   /// the snaps that were purged (according to 'purged'), but still have
   /// clones mapped to them in this PG's snap-mapper. Sorted and unique.
+  /// Mappings of clones that are not in this PG (left behind by a PG
+  /// split) are ignored.
   seastar::future<std::vector<snapid_t>> find_purged_strays(
     const ceph::osd::purged_snaps::index_t& purged);
 
