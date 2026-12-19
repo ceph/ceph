@@ -43,7 +43,7 @@ class TestAgent:
                 "host": "test",
                 "container_image": "quay.io/ceph/ceph:test",
                 "device_enhanced_scan": "False",
-                "metadata_compresion_enabled": False,
+                "metadata_compression_enabled": False,
                 "refresh_period": 20,
                 "initial_startup_delay_max": 10,
                 "jitter_seconds": 10,
@@ -149,7 +149,7 @@ def test_agent_get_dependencies():
 
     options = {
         'device_enhanced_scan': True,
-        'agent_metadata_compresion_enabled': True,
+        'agent_metadata_compression_enabled': True,
         'agent_starting_port': 4721,
         'agent_refresh_rate': -1,
         'agent_avg_concurrency': -1,
@@ -165,7 +165,7 @@ def test_agent_get_dependencies():
         'True',
         'quay.io/ceph/ceph:test',
         'device_enhanced_scan: True',
-        'agent_metadata_compresion_enabled: True',
+        'agent_metadata_compression_enabled: True',
         'agent_starting_port: 4721',
         'agent_refresh_rate: -1',
         'agent_avg_concurrency: -1',

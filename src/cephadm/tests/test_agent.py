@@ -760,7 +760,7 @@ def test_agent_run_uses_mgr_report_timeout(_pull_conf_settings, _port_in_use, _i
         agent.host = AGENT_ID
         agent.loop_interval = 20
         agent.report_timeout = 20
-        agent.metadata_compresion_enabled = False
+        agent.metadata_compression_enabled = False
         agent.initial_startup_delay_max = 0
         agent.jitter_seconds = 0
         with pytest.raises(Done):
