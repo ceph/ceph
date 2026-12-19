@@ -1,0 +1,26 @@
+# Thin RPM packaging image for nix/container.sh (ceph-rpm-thin:<distro>).
+# Build-arg: BASE (centos/fedora/rocky image). Independent of Dockerfile.build.
+# Do not install "curl": EL9 base images ship curl-minimal, which conflicts
+# with the full curl package. curl-minimal already provides /usr/bin/curl.
+# mock >= 5.7 provides --calculate-build-dependencies, --hermetic-build,
+# and mock-hermetic-repo for locked-repo builds. podman+skopeo export the
+# ready bootstrap image into the hermetic offline repo.
+# Full Ceph BuildRequires come from mock later, not this image.
+ARG BASE
+FROM $BASE
+RUN set -eux; \
+    if command -v dnf >/dev/null 2>&1; then PM=dnf; else PM=yum; fi; \
+    $PM -y install dnf-plugins-core || true; \
+    if [ -f /etc/fedora-release ]; then \
+      $PM -y install git rpm-build python3 which wget make mock createrepo_c podman skopeo; \
+    else \
+      $PM config-manager --set-enabled crb 2>/dev/null \
+        || $PM config-manager --set-enabled CRB 2>/dev/null \
+        || $PM config-manager --set-enabled powertools 2>/dev/null \
+        || $PM config-manager --set-enabled PowerTools 2>/dev/null \
+        || true; \
+      $PM -y install epel-release || true; \
+      $PM -y install git rpm-build python3 which wget make mock createrepo_c podman skopeo; \
+    fi; \
+    $PM clean all || true; \
+    rm -rf /var/cache/dnf/* /var/cache/yum/* || true

@@ -1,0 +1,21 @@
+# Thin Ubuntu packaging image for nix/container.sh (ceph-deb-thin:<distro>).
+# Build-args: BASE (ubuntu:22.04 / 24.04), MIRROR (optional apt mirror rewrite).
+# Ceph Build-Depends are installed later by sbuild into its own chroot.
+ARG BASE
+FROM $BASE
+ARG MIRROR
+ENV DEBIAN_FRONTEND=noninteractive
+RUN set -eux; \
+    if [ -n "$MIRROR" ]; then \
+      for f in /etc/apt/sources.list /etc/apt/sources.list.d/*; do \
+        [ -f "$f" ] && sed -i "s,http://archive.ubuntu.com/ubuntu,$MIRROR,g; s,http://security.ubuntu.com/ubuntu,$MIRROR,g" "$f"; \
+      done; \
+    fi; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends \
+      sbuild mmdebstrap uidmap schroot \
+      dpkg-dev devscripts libdistro-info-perl debhelper fakeroot apt-utils ca-certificates \
+      reprepro git python3 python3-venv python3-pip wget make bzip2 gzip xz-utils zstd perl \
+      ; \
+    apt-get clean; \
+    rm -rf /var/lib/apt/lists/*

@@ -1,0 +1,12 @@
+# Ready mock bootstrap image for hermetic-lock (localhost/ceph-mock-bootstrap:<distro>).
+# Stock rocky/centos images often lack dnf builddep plugins; hermetic needs
+# bootstrap_image_ready=True. Build-arg: BASE (stock bootstrap FROM).
+ARG BASE
+FROM $BASE
+RUN set -eux; \
+    if command -v dnf5 >/dev/null 2>&1; then \
+      dnf5 -y install dnf5-plugins; dnf5 clean all; \
+    else \
+      dnf -y install python3-dnf-plugins-core; dnf clean all; \
+    fi; \
+    rm -rf /var/cache/dnf/* /var/cache/yum/* || true
