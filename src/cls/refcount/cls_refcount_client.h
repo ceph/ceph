@@ -7,6 +7,7 @@
 #include <list>
 #include <string>
 
+#include "include/buffer_fwd.h"
 #include "include/rados/librados_fwd.hpp"
 #include "include/types.h"
 
@@ -46,5 +47,9 @@ void cls_refcount_set(librados::ObjectWriteOperation& op, std::list<std::string>
 #ifndef CLS_CLIENT_HIDE_IOCTX
 int cls_refcount_read(librados::IoCtx& io_ctx, std::string& oid, std::list<std::string> *refs, bool implicit_ref = false);
 #endif
+void cls_refcount_read(librados::ObjectOperation& op,
+                       bool implicit_ref, ceph::buffer::list& bl);
+int cls_refcount_read_decode(const ceph::buffer::list& bl,
+                             std::list<std::string> &refs);
 
 #endif
