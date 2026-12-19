@@ -34,7 +34,8 @@ class TestMantle(CephFSTestCase):
         self.start_mantle()
         expect = " : (2) No such file or directory"
 
-        ret = self.get_ceph_cmd_result('fs', 'set', self.fs.name, 'balancer')
+        ret = self.get_ceph_cmd_result('fs', 'set', self.fs.name, 'balancer',
+                                       check_status=False)
         assert(ret == 22) # EINVAL
 
         self.get_ceph_cmd_result('fs', 'set', self.fs.name, 'balancer', " ")
