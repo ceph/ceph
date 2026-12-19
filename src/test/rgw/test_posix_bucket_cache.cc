@@ -55,6 +55,13 @@ protected:
                         CODE_ENVIRONMENT_UTILITY,
                         CINIT_FLAG_NO_DEFAULT_CONFIG_FILE);
     }
+    static bool listing_name_needs_rescan(std::string_view) { return false; }
+
+    static rgw_obj_index_key listing_key_from_filename(std::string_view name)
+    {
+      return rgw_obj_index_key{std::string(name)};
+    }
+
     /* called by BucketCache layer when a new object is discovered
      * by inotify or similar */
     int mint_listing_entry(
