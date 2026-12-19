@@ -1493,6 +1493,34 @@ def _deploy_gap_list_timer(
     # flags and reads its identity from CEPH_ARGS instead.
     ceph_args = f'-n {shlex.quote(client_name)} -k {shlex.quote(keyring_path)}'
 
+    # Empty URL: scan only. sync_pool keeps two services from sharing a group.
+    from urllib.parse import quote
+    pushgateway_url = str(gap_list.get('pushgateway_url') or '').rstrip('/')
+    pushgateway_endpoint = ''
+    pushgateway_args = ''
+    if pushgateway_url:
+        pushgateway_endpoint = (
+            f'{pushgateway_url}/metrics/job/rgw-gap-list/sync_pool/'
+            f'{quote(sync_pool, safe="")}'
+        )
+        root_cert = gap_list.get('root_cert', '')
+        client_cert = gap_list.get('client_cert', '')
+        client_key = gap_list.get('client_key', '')
+        if root_cert and client_cert and client_key:
+            for fname, content in [
+                    ('gap-list-push-ca.pem', root_cert),
+                    ('gap-list-push.crt', client_cert),
+                    ('gap-list-push.key', client_key)]:
+                fpath = os.path.join(data_dir, fname)
+                with write_new(fpath, owner=None, perms=0o600) as f:
+                    f.write(content)
+            cdata_dir = f'/var/lib/ceph/rgw-gap-list/ceph-{ident.daemon_id}'
+            pushgateway_args = (
+                f'--cacert {shlex.quote(cdata_dir + "/gap-list-push-ca.pem")} '
+                f'--cert {shlex.quote(cdata_dir + "/gap-list-push.crt")} '
+                f'--key {shlex.quote(cdata_dir + "/gap-list-push.key")}'
+            )
+
     engine = ctx.container_engine.path
     script = templating.render(
         ctx,
@@ -1505,13 +1533,15 @@ def _deploy_gap_list_timer(
         opts=opts,
         timeout=timeout,
         kill_after=kill_after,
+        pushgateway_endpoint=pushgateway_endpoint,
+        pushgateway_args=pushgateway_args,
     )
     with write_new(script_path, owner=None, perms=0o755) as f:
         f.write(script)
 
     logger.info(
         f'Installing gap-list timer for {ident.daemon_name} '
-        f'(interval={interval}s)'
+        f'(interval={interval}s, pushgateway={pushgateway_url or "none"})'
     )
     systemd_unit.install_timer_unit(
         ctx,
