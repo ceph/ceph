@@ -318,7 +318,7 @@ class AuthManagerTool(cherrypy.Tool):
 
         resp_head = cherrypy.response.headers
         req_head = cherrypy.request.headers
-        req_header_cross_origin_url = req_head.get('Access-Control-Allow-Origin')
+        req_header_cross_origin_url = req_head.get('Origin')
         cross_origin_urls = mgr.get_module_option('cross_origin_url', '')
         cross_origin_url_list = [url.strip() for url in cross_origin_urls.split(',')]
 
