@@ -7,6 +7,11 @@
   last stripe unit of an object to be improperly overwritten with zeros. Fast EC
   pools, Replicated pools, krbd, and RGW were not affected.
 
+* CephFS: The userspace client (``ceph-fuse``, ``libcephfs``) now supports the
+  ``ceph.auth_mds`` virtual extended attribute, which the kernel client already
+  provides. It returns the rank of the MDS that is authoritative for a file or
+  directory, or ``-1`` if the client holds no auth capability for it.
+
 * CephFS: The new ``client_reconnect_stale_interval`` option sets how often a
   client with ``client_reconnect_stale`` may reconnect by itself after being
   blocklisted: it used to be a fixed 30 minutes, which stays the default, and 0
