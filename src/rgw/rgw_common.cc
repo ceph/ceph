@@ -241,6 +241,16 @@ static std::string to_expected_bucket_owner(const rgw_owner &o)
   return std::visit(visitor{}, o);
 }
 
+// x-amz-expected-bucket-owner names the owner of the bucket that the request
+// names. a request that names none, such as ListBuckets or a swift bulk request
+// at the account level, has no s->bucket to compare it with, and ignores it as
+// S3 does for ListBuckets and CreateBucket
+static bool differs_from_bucket_owner(const req_state* s, const char* expected)
+{
+  return !rgw::sal::Bucket::empty(s->bucket) &&
+         expected != to_expected_bucket_owner(s->bucket->get_owner());
+}
+
 req_info::req_info(CephContext *cct, const class RGWEnv *env) : env(env) {
   method = env->get("REQUEST_METHOD", "");
   script_uri = env->get("SCRIPT_URI", cct->_conf->rgw_script_uri.c_str());
@@ -1531,7 +1541,7 @@ bool verify_bucket_permission(const DoutPrefixProvider* dpp,
   perm_state_from_req_state ps(s);
   auto expected = s->info.env->get("HTTP_X_AMZ_EXPECTED_BUCKET_OWNER");
 
-  if (expected && expected != to_expected_bucket_owner(s->bucket->get_owner())) {
+  if (expected && differs_from_bucket_owner(s, expected)) {
     ldpp_dout(dpp, 4) << "ERROR: The expected-source-bucket-owner does not match bucket owner." << dendl;
     return false;
   }
@@ -1707,7 +1717,7 @@ bool verify_object_permission(const DoutPrefixProvider* dpp, req_state * const s
   perm_state_from_req_state ps(s);
   auto expected = s->info.env->get("HTTP_X_AMZ_EXPECTED_BUCKET_OWNER");
 
-  if (expected && expected != to_expected_bucket_owner(s->bucket->get_owner())) {
+  if (expected && differs_from_bucket_owner(s, expected)) {
     ldpp_dout(dpp, 4) << "ERROR: The expected-source-bucket-owner does not match bucket owner." << dendl;
     return false;
   }
