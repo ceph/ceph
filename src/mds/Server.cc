@@ -2947,9 +2947,12 @@ void Server::dispatch_client_request(const MDRequestRef& mdr)
 
       ceph_assert(mdr->session);
       mdr->session->have_completed_request(req->get_reqid().tid, &created);
-      ceph_assert(created != inodeno_t());
-
-      set_reply_extra_bl(req, created, mdr->reply_extra_bl);
+      dout(10) << "completed create " << req->get_reqid() << " created "
+               << created << dendl;
+      // The first attempt may have opened a file that existed already:
+      // nothing was created then, and its reply carried no inode.
+      if (created != inodeno_t())
+        set_reply_extra_bl(req, created, mdr->reply_extra_bl);
       handle_client_open(mdr);  // already created.. just open
     } else {
       handle_client_openc(mdr);
