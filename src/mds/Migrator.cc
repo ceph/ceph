@@ -139,6 +139,8 @@ struct Migrator::export_state_t {
   std::vector<std::pair<inodeno_t, std::map<client_t,Capability::Export>>> moved_caps;
   MDSContext::vec moved_waiters;
   uint64_t num_moved = 0;
+  // holds the log trim until the importer has journaled the handover
+  bool trim_hold = false;
   // the importer announces the caps of moved inodes
   bool lazy_caps = false;
 };
@@ -529,6 +531,10 @@ void Migrator::export_cancel_finish(export_state_iterator& it)
   if (take_local_export({mds->get_metadata_pool(), mds->get_nodeid(),
                          dir->dirfrag(), it->second.tid}))
     colocated_release(1);
+  if (it->second.trim_hold) {
+    it->second.trim_hold = false;
+    --log_trim_holds;
+  }
   bool unpin = (it->second.state == EXPORT_CANCELLING);
   auto parent = std::move(it->second.parent);
 
@@ -1837,6 +1843,8 @@ void Migrator::export_go_synced(CDir *dir, uint64_t tid)
     local_exports[{mds->get_metadata_pool(), mds->get_nodeid(),
                    dir->dirfrag(), it->second.tid}] = std::move(local);
     colocated_hold();
+    it->second.trim_hold = true;
+    ++log_trim_holds;
   }
   encode(exported_client_map, req->client_map, mds->mdsmap->get_up_features());
   encode(exported_client_metadata_map, req->client_map);
@@ -2183,6 +2191,10 @@ void Migrator::handle_export_ack(const cref_t<MExportDirAck> &m)
   ceph_assert(it != export_state.end());
   ceph_assert(it->second.state == EXPORT_EXPORTING);
   ceph_assert(it->second.tid == m->get_tid());
+  if (it->second.trim_hold) {
+    it->second.trim_hold = false;
+    --log_trim_holds;
+  }
 
   auto bp = m->imported_caps.cbegin();
   decode(it->second.peer_imported, bp);

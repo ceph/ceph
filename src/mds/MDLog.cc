@@ -16,6 +16,7 @@
 #include "MDLog.h"
 #include "MDSRank.h"
 #include "MDCache.h"
+#include "Migrator.h"
 #include "LogEvent.h"
 #include "MDSContext.h"
 
@@ -1048,6 +1049,14 @@ void MDLog::_trim_expired_segments(auto& locker, MDSContext* ctx)
 {
   ceph_assert(ceph_mutex_is_locked_by_me(submit_mutex));
   ceph_assert(locker.owns_lock());
+
+  if (mds->mdcache && mds->mdcache->migrator->holds_log_trim()) {
+    dout(10) << __func__ << ": a co-located importer has not journaled our"
+             << " handover yet, not trimming" << dendl;
+    locker.unlock();
+    write_head(ctx);
+    return;
+  }
 
   // trim expired segments?
   uint64_t end = 0;

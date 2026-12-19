@@ -203,6 +203,9 @@ public:
   void drain_lazy_cap_imports();
   // no co-located move in the process that one rank's failure could lose
   static bool colocated_quiet();
+  // objects handed to a co-located importer that has not journaled them yet
+  // are clean here: our log must keep their updates until it has
+  bool holds_log_trim() const { return log_trim_holds > 0; }
   static void colocated_hold();
   static void colocated_release(int n);
   void flush_lazy_cap_clients();
@@ -304,6 +307,7 @@ protected:
   std::set<client_t> lazy_cap_clients;
   // co-located imports whose clients have yet to read their IMPORTs
   int lazy_unsafe_imports = 0;
+  int log_trim_holds = 0;
   // of those, the ones in a session flush
   int lazy_unsafe_flushing = 0;
   bool lazy_flush_retry = false;
