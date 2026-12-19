@@ -839,3 +839,88 @@ TEST(UserPrivileges, AdminCapsNeedFullControl)
         << c.mask << " " << c.type;
   }
 }
+
+// An account root's subuser below full control is not the account root.
+TEST(UserPrivileges, AccountRootNeedsFullControl)
+{
+  boost::intrusive_ptr<CephContext> cct(
+      new CephContext(CEPH_ENTITY_TYPE_CLIENT), false);
+  RGWUserInfo info = make_user_with_subusers("root");
+  info.type = TYPE_ROOT;
+  info.account_id = "RGW11111111111111111";
+  RGWAccountInfo account;
+  account.id = info.account_id;
+  const rgw_owner owner = account.id;
+  struct Case {
+    std::string subuser;
+    std::optional<uint32_t> token_mask;
+    bool root;
+  };
+  for (const Case& c : {Case{"", std::nullopt, true},
+                        Case{"root:f", std::nullopt, true},
+                        Case{"root:r", std::nullopt, false},
+                        Case{"root:w", std::nullopt, false},
+                        Case{"root:rw", std::nullopt, false},
+                        Case{"root:gone", std::nullopt, false},
+                        Case{"", RGW_PERM_READ, false},
+                        Case{"", RGW_PERM_FULL_CONTROL, true}}) {
+    const auto apl = make_local(cct.get(), info, c.subuser, c.token_mask,
+                                account);
+    EXPECT_EQ(c.root, apl.is_root()) << c.subuser;
+    EXPECT_EQ(c.root, apl.is_root_of(owner)) << c.subuser;
+    // it still belongs to the account
+    EXPECT_TRUE(apl.is_owner_of(owner)) << c.subuser;
+  }
+  // an account user that is not the root is no root at any level
+  RGWUserInfo user = make_user_with_subusers("user");
+  user.account_id = account.id;
+  EXPECT_FALSE(make_local(cct.get(), user, "", std::nullopt, account).is_root());
+}
+
+// The account root's implicit grant reaches a key below full control only
+// for the actions its access level covers, as an owner's grant does;
+// actions that no access level describes (IAM, STS) need full control.
+TEST(UserPrivileges, AccountRootGrantFollowsAccessLevel)
+{
+  using namespace rgw::IAM;
+  boost::intrusive_ptr<CephContext> cct(
+      new CephContext(CEPH_ENTITY_TYPE_CLIENT), false);
+  const NoDoutPrefix ndp(cct.get(), ceph_subsys_rgw);
+  const Environment env;
+  rgw_bucket b;
+  b.name = "bucket";
+  const rgw::ARN arn(b, "obj");
+  for (uint32_t mask : {RGW_PERM_FULL_CONTROL, RGW_PERM_READ, RGW_PERM_WRITE,
+                        RGW_PERM_READ | RGW_PERM_WRITE, RGW_PERM_NONE}) {
+    const CappedKeystoneIdentity root("root", mask, TYPE_ROOT, true, true);
+    for (uint64_t op : {s3GetObject, s3ListBucket, s3PutObject,
+                        s3DeleteObject, s3GetBucketPolicy, s3PutBucketPolicy,
+                        s3PutObjectAcl, iamCreateUser, iamCreateAccessKey,
+                        iamAttachUserPolicy, stsAssumeRole,
+                        stsGetSessionToken}) {
+      const uint32_t perm = op_to_perm(op);
+      const bool allowed = mask == RGW_PERM_FULL_CONTROL ||
+                           (perm & mask) == perm;
+      EXPECT_EQ(allowed ? Effect::Allow : Effect::Pass,
+                evaluate_iam_policies(&ndp, env, root, true, op, arn, arn,
+                                      boost::none, {}, {}, false))
+          << mask << " " << op;
+      // the grant is the root's: without it nothing is allowed
+      EXPECT_EQ(Effect::Pass,
+                evaluate_iam_policies(&ndp, env, root, false, op, arn, arn,
+                                      boost::none, {}, {}, false))
+          << mask << " " << op;
+    }
+  }
+  // what the read level covers and what it does not
+  const CappedKeystoneIdentity read("root", RGW_PERM_READ, TYPE_ROOT, true,
+                                    true);
+  EXPECT_EQ(Effect::Allow,
+            evaluate_iam_policies(&ndp, env, read, true, s3GetObject, arn, arn,
+                                  boost::none, {}, {}, false));
+  for (uint64_t op : {s3PutObject, iamCreateUser, stsAssumeRole}) {
+    EXPECT_EQ(Effect::Pass,
+              evaluate_iam_policies(&ndp, env, read, true, op, arn, arn,
+                                    boost::none, {}, {}, false)) << op;
+  }
+}

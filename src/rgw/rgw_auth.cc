@@ -1138,8 +1138,11 @@ bool rgw::auth::LocalApplier::is_owner_of(const rgw_owner& o) const
 
 bool rgw::auth::LocalApplier::is_root() const
 {
+  // a key below full control (a subuser's, or a session token issued to
+  // one) is not the root of its user or of its account
   if (account)
-    return get_identity_type() == TYPE_ROOT;
+    return get_identity_type() == TYPE_ROOT &&
+           get_perm_mask() == RGW_PERM_FULL_CONTROL;
 
   return get_perm_mask() == RGW_PERM_FULL_CONTROL;
 }

@@ -1270,6 +1270,17 @@ Effect evaluate_iam_policies(
   }
 
   if (account_root) {
+    // the account root's grant, like an owner's, reaches a key below full
+    // control (a subuser's, or a session token issued to one) only as far
+    // as its access level; actions that no access level describes, such
+    // as IAM and STS, need full control
+    const uint32_t mask = identity.get_perm_mask();
+    const uint32_t perm = op_to_perm(op);
+    if (mask != RGW_PERM_FULL_CONTROL && (perm & mask) != perm) {
+      ldpp_dout(dpp, 10) << __func__ << ": account root's grant is beyond "
+          "the access level " << mask << dendl;
+      return Effect::Pass;
+    }
     ldpp_dout(dpp, 10) << __func__ << ": granted to account root" << dendl;
     return Effect::Allow;
   }
