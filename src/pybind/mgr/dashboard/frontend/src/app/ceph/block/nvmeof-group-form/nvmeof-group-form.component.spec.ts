@@ -86,6 +86,8 @@ describe('NvmeofGroupFormComponent', () => {
 
   it('should set action to CREATE on init', () => {
     expect(component.action).toBe('Create');
+    expect(component.editing).toBe(false);
+    expect(component.groupLoaded).toBe(false);
   });
 
   it('should set resource to gateway group', () => {
@@ -341,6 +343,7 @@ describe('NvmeofGroupFormComponent', () => {
       expect(nvmeofService.listGatewayGroups).toHaveBeenCalled();
       expect(cephServiceService.list).toHaveBeenCalled();
       expect(component.preSelectedHostnames).toEqual(['ceph-node-01', 'ceph-node-02']);
+      expect(component.groupLoaded).toBe(true);
       expect(form.controls.groupName.value).toBe('Test1');
     });
 
@@ -536,6 +539,67 @@ describe('NvmeofGroupFormComponent', () => {
       // Gateway-group listing values must win over cephadm internal ssl/enable_auth
       expect(component.groupForm.controls.enableEncryption.value).toBe(false);
       expect(component.groupForm.controls.enableMtls.value).toBe(false);
+    });
+
+    it('should keep an added gateway when editing an mTLS group', () => {
+      spyOn(cephServiceService, 'update').and.returnValue(of({}));
+      spyOn(router, 'navigateByUrl');
+
+      component.preSelectedHostnames = ['ceph-node-01', 'ceph-node-02'];
+      component.gatewayNodeComponent = {
+        hosts: [
+          { hostname: 'ceph-node-01' },
+          { hostname: 'ceph-node-02' },
+          { hostname: 'ceph-node-03' }
+        ],
+        getSelectedHostnames: (): string[] => ['ceph-node-01', 'ceph-node-02', 'ceph-node-03']
+      } as any;
+
+      component.onSubmit();
+
+      expect(cephServiceService.update).toHaveBeenCalledWith(
+        jasmine.objectContaining({
+          service_id: 'Test1',
+          pool: 'rbd',
+          placement: { hosts: ['ceph-node-01', 'ceph-node-02', 'ceph-node-03'] },
+          ssl: true,
+          enable_auth: true,
+          certificate_source: 'cephadm-signed'
+        })
+      );
+    });
+
+    it('should save the table selection without merging hosts the table did not select', () => {
+      spyOn(cephServiceService, 'update').and.returnValue(of({}));
+      spyOn(router, 'navigateByUrl');
+
+      component.preSelectedHostnames = ['ceph-node-01', 'ceph-node-02'];
+      component.gatewayNodeComponent = {
+        hosts: [{ hostname: 'ceph-node-03' }],
+        getSelectedHostnames: (): string[] => ['ceph-node-03']
+      } as any;
+
+      component.onSubmit();
+
+      expect(cephServiceService.update).toHaveBeenCalledWith(
+        jasmine.objectContaining({
+          placement: { hosts: ['ceph-node-03'] }
+        })
+      );
+    });
+
+    it('should not save the original gateways when a loaded selection is cleared', () => {
+      spyOn(cephServiceService, 'update').and.returnValue(of({}));
+
+      component.preSelectedHostnames = ['ceph-node-01', 'ceph-node-02'];
+      component.gatewayNodeComponent = {
+        hosts: [{ hostname: 'ceph-node-01' }, { hostname: 'ceph-node-02' }],
+        getSelectedHostnames: (): string[] => []
+      } as any;
+
+      component.onSubmit();
+
+      expect(cephServiceService.update).not.toHaveBeenCalled();
     });
 
     it('should update service on submit in edit mode using existing service_id', () => {
