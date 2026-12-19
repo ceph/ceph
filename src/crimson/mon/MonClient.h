@@ -3,7 +3,9 @@
 
 #pragma once
 
+#include <functional>
 #include <memory>
+#include <string>
 #include <vector>
 
 #include <seastar/core/future.hh>
@@ -76,8 +78,17 @@ class Client : public crimson::net::Dispatcher,
   // commands
   using get_version_t = seastar::future<std::tuple<version_t, version_t>>;
 
+  struct version_req_t {
+    std::string what;
+    typename get_version_t::promise_type result;
+  };
   ceph_tid_t last_version_req_id = 0;
-  std::map<ceph_tid_t, typename get_version_t::promise_type> version_reqs;
+  // each is sent again on every new session until it is answered, see
+  // on_session_opened()
+  std::map<ceph_tid_t, version_req_t> version_reqs;
+  void send_version_req(ceph_tid_t tid, const std::string& what);
+
+  std::function<void()> session_opened_handler;
 
   ceph_tid_t last_mon_command_id = 0;
   using command_result_t =
@@ -106,6 +117,12 @@ public:
     return monmap.fsid;
   }
   get_version_t get_version(const std::string& map);
+  // Called on every new mon session, once messages can be sent on it, as
+  // the classic ms_handle_connect() is for a mon connection: a message sent
+  // on the previous session may have been lost with it.
+  void set_session_opened_handler(std::function<void()> handler) {
+    session_opened_handler = std::move(handler);
+  }
   command_result_t run_command(std::string&& cmd,
                                bufferlist&& bl);
   seastar::future<> send_message(MessageURef);

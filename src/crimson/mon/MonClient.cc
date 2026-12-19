@@ -872,14 +872,25 @@ seastar::future<> Client::handle_subscribe_ack(Ref<MMonSubscribeAck> m)
 
 Client::get_version_t Client::get_version(const std::string& map)
 {
-  auto m = crimson::make_message<MMonGetVersion>();
   auto tid = ++last_version_req_id;
-  m->handle = tid;
-  m->what = map;
   auto& req = version_reqs[tid];
-  return send_message(std::move(m)).then([&req] {
-    return req.get_future();
-  });
+  req.what = map;
+  auto result = req.result.get_future();
+  // with no session yet, on_session_opened() sends it
+  if (active_con && ready_to_send) {
+    send_version_req(tid, map);
+  }
+  return result;
+}
+
+void Client::send_version_req(ceph_tid_t tid, const std::string& what)
+{
+  auto m = crimson::make_message<MMonGetVersion>();
+  m->handle = tid;
+  m->what = what;
+  // as on_session_opened() does for the other messages: a message lost with
+  // the session is not an error here
+  std::ignore = active_con->get_conn()->send(std::move(m));
 }
 
 seastar::future<>
@@ -887,7 +898,7 @@ Client::handle_get_version_reply(Ref<MMonGetVersionReply> m)
 {
   if (auto found = version_reqs.find(m->handle);
       found != version_reqs.end()) {
-    auto& result = found->second;
+    auto& result = found->second.result;
     logger().trace("{}: {} returns {}",
                  __func__, m->handle, m->version);
     result.set_value(std::make_tuple(m->version, m->oldest_version));
@@ -1146,6 +1157,19 @@ seastar::future<> Client::on_session_opened()
     }
     pending_messages.clear();
     ready_to_send = true;
+    // The mon answers a version request on the session it came on, so one
+    // sent on an earlier session and not answered was lost with it. The
+    // classic MonClient fails those with session_reset, and its OSD asks
+    // again from ms_handle_connect(). Send them again instead: their callers
+    // (OSD::start_boot(), OSD::wait_for_latest_osdmap()) wait for the reply.
+    for (const auto& [tid, req] : version_reqs) {
+      logger().info("{}: sending the {} version request {} again",
+                    __func__, req.what, tid);
+      send_version_req(tid, req.what);
+    }
+    if (session_opened_handler) {
+      session_opened_handler();
+    }
     return sub.reload() ? renew_subs() : seastar::now();
   }).then([this] {
     if (!active_con) {
