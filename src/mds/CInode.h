@@ -398,6 +398,13 @@ class CInode : public MDSCacheObject, public InodeStoreBase, public Counter<CIno
    * Locker::scatter_eval().
    */
   static const int STATE_DFTUNSCATTERED		= (1<<24);
+  /* On the auth: a replica may hold another decision on the size than
+   * STATE_DISTTREELARGE, which was sent to one rank only (with the
+   * replica of the inode or with an exported fragment) or is not known
+   * here (after an import).  The next filelock state sent to the
+   * replicas gives all of them the current decision.
+   */
+  static const int STATE_DISTTREEUNSURE		= (1<<25);
 
   // orphan inode needs notification of releasing reference
   static const int STATE_ORPHAN =	STATE_NOTIFYREF;
@@ -1101,6 +1108,8 @@ class CInode : public MDSCacheObject, public InodeStoreBase, public Counter<CIno
   // on the auth, whether the replicas have not been sent the current
   // decision on the size yet
   bool is_dist_tree_unshared() const;
+  // on the auth, @large was sent to one rank only
+  void dist_tree_sent_one(bool large);
 
   double get_ephemeral_rand() const;
   void maybe_ephemeral_rand(double threshold=-1.0);

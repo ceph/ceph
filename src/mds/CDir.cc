@@ -3007,7 +3007,9 @@ void CDir::encode_export(bufferlist& bl)
   // the decision of the auth of the directory on its size, which the
   // importer follows when the directory inode is not its own, see
   // CInode::STATE_DISTTREELARGE
-  encode(inode->is_dist_tree_fragmented(), bl);
+  bool large = inode->is_dist_tree_fragmented();
+  encode(large, bl);
+  inode->dist_tree_sent_one(large);
 
   get(PIN_TEMPEXPORTING);
   ENCODE_FINISH(bl);

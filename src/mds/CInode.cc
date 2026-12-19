@@ -223,6 +223,7 @@ ostream& operator<<(ostream& out, const CInode& in)
   if (in.is_ephemeral_dist()) out << " DISTEPHEMERALPIN";
   if (in.is_ephemeral_rand()) out << " RANDEPHEMERALPIN";
   if (in.state_test(CInode::STATE_DISTTREELARGE)) out << " DISTTREELARGE";
+  if (in.state_test(CInode::STATE_DISTTREEUNSURE)) out << " DISTTREEUNSURE";
   if (in.state_test(CInode::STATE_DFTUNSCATTERED)) out << " DFTUNSCATTERED";
   if (in.is_freezing_inode()) out << " FREEZING=" << in.auth_pin_freeze_allowance;
   if (in.is_frozen_inode()) out << " FROZEN";
@@ -2034,6 +2035,8 @@ void CInode::encode_lock_ifile(bufferlist& bl)
     bool large = is_dist_tree_fragmented();
     encode(large, bl);
     set_dist_tree_large(large);
+    // the auth sends the filelock state to all the replicas
+    state_clear(STATE_DISTTREEUNSURE);
   }
   ENCODE_FINISH(bl);
 }
@@ -4798,8 +4801,11 @@ void CInode::decode_import(bufferlist::const_iterator& p,
     set_ephemeral_pin((s & STATE_DISTEPHEMERALPIN),
 		      (s & STATE_RANDEPHEMERALPIN));
     state_set(STATE_AUTH | s);
-    // decided here from now on
+    // decided here from now on, but the replicas hold the decisions of the
+    // exporter, which are not known here
     state_clear(STATE_DISTTREELARGE);
+    if (is_dir())
+      state_set(STATE_DISTTREEUNSURE);
   }
 
   if (is_dirty()) {
@@ -5536,6 +5542,8 @@ void CInode::dump(Formatter *f, int flags) const
       f->dump_string("state", "missingobjs");
     if (state_test(STATE_DISTTREELARGE))
       f->dump_string("state", "disttreelarge");
+    if (state_test(STATE_DISTTREEUNSURE))
+      f->dump_string("state", "disttreeunsure");
     f->close_section();
   }
 
@@ -6031,7 +6039,18 @@ bool CInode::is_dist_tree_unshared() const
   if (!is_auth() || !is_replicated() || !is_dir() || dirfragtree.empty() ||
       mdcache->get_ephemeral_dist_tree_min_entries() == 0)
     return false;
-  return is_dist_tree_fragmented() != is_dist_tree_large();
+  return state_test(STATE_DISTTREEUNSURE) ||
+	 is_dist_tree_fragmented() != is_dist_tree_large();
+}
+
+void CInode::dist_tree_sent_one(bool large)
+{
+  // the other replicas still hold STATE_DISTTREELARGE, if it differs
+  if (is_auth() && large != is_dist_tree_large() &&
+      !state_test(STATE_DISTTREEUNSURE)) {
+    dout(10) << __func__ << " " << large << " " << *this << dendl;
+    state_set(STATE_DISTTREEUNSURE);
+  }
 }
 
 bool CInode::is_dist_tree_gathered() const

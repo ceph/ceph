@@ -234,8 +234,12 @@ public:
     encode(nonce, inode_locks);
     encode(bl, inode_locks);
     // the decision of the auth on the size, see CInode::STATE_DISTTREELARGE
-    if (in->is_dir() && in->is_dist_tree_fragmented())
-      dist_tree_large.insert(in->vino());
+    if (in->is_dir()) {
+      bool large = in->is_dist_tree_fragmented();
+      if (large)
+	dist_tree_large.insert(in->vino());
+      in->dist_tree_sent_one(large);
+    }
   }
   void add_inode_base(CInode *in, uint64_t features) {
     using ceph::encode;

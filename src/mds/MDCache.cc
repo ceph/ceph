@@ -11615,11 +11615,13 @@ void MDCache::encode_replica_inode(CInode *in, mds_rank_t to, bufferlist& bl,
 
   __u32 state = in->state;
   // the decision of the auth on the size, see STATE_DISTTREELARGE
-  if (in->is_dist_tree_fragmented())
+  bool large = in->is_dist_tree_fragmented();
+  if (large)
     state |= CInode::STATE_DISTTREELARGE;
   else
     state &= ~CInode::STATE_DISTTREELARGE;
   encode(state, bl);
+  in->dist_tree_sent_one(large);
 
   ENCODE_FINISH(bl);
 }
