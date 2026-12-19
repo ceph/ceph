@@ -11,6 +11,9 @@
 #include "common/dout.h"
 
 #include <fcntl.h>
+#include <chrono>
+#include <future>
+#include <thread>
 #include <unistd.h>
 
 #include <limits.h>
@@ -504,6 +507,86 @@ TEST(Log, GarbleRecovery)
   struct stat file_status;
   ASSERT_EQ(stat(test_file, &file_status), 0);
   ASSERT_GT(file_status.st_size, 2000);
+}
+
+// An entry that records whether the submitting thread is seen as holding a
+// log lock. submit_entry() copies the entry into the queue while it holds
+// m_queue_mutex, and that copy calls strv().
+class LockProbeEntry : public Entry {
+  Log *log;
+  bool *inside;
+public:
+  LockProbeEntry(Log *log, bool *inside)
+    : Entry(10, 1), log(log), inside(inside) {}
+  std::string_view strv() const override {
+    *inside = log->is_inside_log_lock();
+    return "probe";
+  }
+  std::size_t size() const override {
+    return 5;
+  }
+};
+
+TEST(Log, InsideLogLockWhileQueuing)
+{
+  SubsystemMap subs;
+  Log log(&subs);
+  EXPECT_FALSE(log.is_inside_log_lock());
+
+  bool inside = false;
+  log.submit_entry(LockProbeEntry(&log, &inside));
+  EXPECT_TRUE(inside);
+  EXPECT_FALSE(log.is_inside_log_lock());
+  log.flush();
+}
+
+// A log whose first flush blocks until released, to make submitters wait
+// for the log thread
+class BlockingFlushLog : public Log {
+  bool first = true;
+public:
+  std::promise<void> entered;
+  std::promise<void> release;
+  using Log::Log;
+protected:
+  void _flush(EntryVector& q, bool crash) override {
+    if (first && !q.empty()) {
+      first = false;
+      entered.set_value();
+      release.get_future().wait();
+    }
+    Log::_flush(q, crash);
+  }
+};
+
+TEST(Log, InsideLogLockAfterWaitingForFlush)
+{
+  SubsystemMap subs;
+  subs.set_log_level(1, 0);
+  subs.set_gather_level(1, 20);
+  BlockingFlushLog log(&subs);
+  log.set_max_new(0);
+  log.start();
+
+  // keep the log thread busy inside its first flush
+  log.submit_entry(StringEntry(10, 1, "first"));
+  log.entered.get_future().wait();
+
+  bool inside = false;
+  std::thread submitter([&] {
+    log.submit_entry(StringEntry(10, 1, "second"));
+    // the queue is now full, so this waits in submit_entry() until the log
+    // thread takes the queue lock to flush, and must still count as inside
+    // the log lock once it wakes up holding it again
+    log.submit_entry(LockProbeEntry(&log, &inside));
+  });
+  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  log.release.set_value();
+  submitter.join();
+  EXPECT_TRUE(inside);
+
+  log.flush();
+  log.stop();
 }
 
 int main(int argc, char **argv)
