@@ -5733,6 +5733,7 @@ static bool reconnect_has_filelocks(const cap_reconnect_t& icr)
 void MDCache::defer_clean_cap_imports()
 {
   defer_caps_state = DEFER_CAPS_NONE;
+  deferred_realm_seq.clear();
   if (!g_conf().get_val<bool>("mds_rejoin_defer_readonly_caps"))
     return;
   bool single = mds->mdsmap->get_num_in_mds() == 1 && recovery_set.empty();
@@ -5855,6 +5856,20 @@ void MDCache::adjust_deferred_caps(client_t client, int64_t n)
 void MDCache::add_deferred_cap(deferred_cap_set_t& dc, client_t client,
 			       cap_reconnect_t&& icr)
 {
+  // the realm seq the client reported; it gets no updates for the realm
+  // through caps that are not attached
+  inodeno_t realm(icr.capinfo.snaprealm);
+  auto& seqs = deferred_realm_seq[client];
+  if (!seqs.count(realm)) {
+    snapid_t seq = 0;
+    auto p = reconnected_snaprealms.find(realm);
+    if (p != reconnected_snaprealms.end()) {
+      auto q = p->second.find(client);
+      if (q != p->second.end())
+	seq = q->second;
+    }
+    seqs[realm] = seq;
+  }
   dc.caps[client] = std::move(icr);
   adjust_deferred_caps(client, 1);
 }
@@ -5897,6 +5912,7 @@ void MDCache::remove_client_deferred_caps(Session *session)
       ++p;
   }
   ceph_assert(session->num_deferred_caps == 0);
+  deferred_realm_seq.erase(client);
 }
 
 // record where cached ancestors are, for has_deferred_caps_under()
@@ -6087,6 +6103,7 @@ void MDCache::attach_deferred_caps(CInode *in)
 
   map<client_t,ref_t<MClientSnap>> splits;
   SnapRealm *realm = in->find_snaprealm();
+  inodeno_t realm_ino = realm->inode->ino();
   bool attached = false;
   for (auto& [client, icr] : caps) {
     Session *session = mds->sessionmap.get_session(entity_name_t::CLIENT(client.v));
@@ -6106,10 +6123,18 @@ void MDCache::attach_deferred_caps(CInode *in)
     dout(10) << __func__ << " client." << client
 	     << " issued " << ccap_string(cap->issued())
 	     << " wanted " << ccap_string(cap->wanted()) << " on " << *in << dendl;
-    if (mds->is_rejoin())
+    if (mds->is_rejoin()) {
       add_reconnected_cap(client, in->ino(), icr);
-    else if (realm->inode->ino() != inodeno_t(icr.capinfo.snaprealm))
+      continue;
+    }
+    // snapshots taken since the reconnect did not reach a client whose
+    // only caps in the realm were deferred
+    auto& known = deferred_realm_seq[client][realm_ino];
+    if (realm_ino != inodeno_t(icr.capinfo.snaprealm))
       prepare_realm_split(realm, client, in->ino(), splits);
+    else if (known < realm->get_newest_seq())
+      finish_snaprealm_reconnect(client, realm, known, splits);
+    known = std::max(known, realm->get_newest_seq());
   }
   if (!attached)
     return;

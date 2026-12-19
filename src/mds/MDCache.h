@@ -1517,6 +1517,8 @@ private:
   unsigned deferred_caps_opening = 0;
   bool deferred_caps_refill_queued = false;
   uint64_t num_deferred_caps = 0;
+  // client -> snap realm -> newest seq the client may know of
+  std::map<client_t,std::map<inodeno_t,snapid_t>> deferred_realm_seq;
   void defer_clean_cap_imports();
   void add_deferred_cap(deferred_cap_set_t& dc, client_t client,
 			cap_reconnect_t&& icr);
