@@ -241,6 +241,41 @@ function TEST_shutdown_during_purged_snaps_scrub() {
     grep -q "scrub_purged_snaps aborted" $dir/osd.0.log || return 1
 }
 
+# how many purged_snaps scrubs has osd.$2 completed
+function count_scrubs_done() {
+    local dir=$1
+    local id=$2
+
+    grep -c "scrub_purged_snaps done$" $dir/osd.$id.log
+}
+
+# the 'scrub_purged_snaps' command runs a scrub, and succeeds
+function TEST_scrub_purged_snaps_command() {
+    local dir=$1
+    local i
+
+    run_mon $dir a --osd_pool_default_size=1 --mon_allow_pool_size_one=true || return 1
+    run_mgr $dir x || return 1
+    run_osd $dir 0 --debug_osd=10 || return 1
+    create_pool $POOL 8 8 || return 1
+    wait_for_clean || return 1
+    # the first scrub is started by the OSD itself, once it is active. Wait
+    # for it: the command is refused while that one is running.
+    wait_for_osd_log $dir 0 "scrub_purged_snaps done$" 60 || return 1
+    test "$(count_scrubs_done $dir 0)" = 1 || return 1
+
+    # CEPH_CLI_TEST_DUP_COMMAND (set in teuthology) would send the command
+    # twice, running two purged_snaps scrubs
+    (unset CEPH_CLI_TEST_DUP_COMMAND; ceph tell osd.0 scrub_purged_snaps) || return 1
+    # the command waits for its scrub. Its last log line may still be on
+    # its way to the log file, though.
+    for ((i=0; i < 10; i++)); do
+        test "$(count_scrubs_done $dir 0)" = 2 && break
+        sleep 1
+    done
+    test "$(count_scrubs_done $dir 0)" = 2 || return 1
+}
+
 main osd-purged-snaps "$@"
 
 # Local Variables:
