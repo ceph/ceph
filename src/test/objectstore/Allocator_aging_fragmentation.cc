@@ -19,6 +19,7 @@
 #include "include/Context.h"
 #include "os/bluestore/Allocator.h"
 
+#include <boost/random/mersenne_twister.hpp>
 #include <boost/random/uniform_int.hpp>
 
 typedef boost::mt11213b gen_type;
@@ -293,7 +294,7 @@ void AllocTest::doAgingTest(
     cnt++;
     sum+=len;
   };
-  alloc->dump(list_free);
+  alloc->foreach(list_free);
   ASSERT_EQ(sum, capacity);
   if (verbose)
     std::cout << "free chunks sum=" << sum << " free chunks count=" << cnt << std::endl;
@@ -309,7 +310,7 @@ void AllocTest::doAgingTest(
 
 void AllocTest::SetUpTestSuite()
 {
-  vector<const char*> args;
+  std::vector<const char*> args;
   cct = global_init(NULL, args,
 		    CEPH_ENTITY_TYPE_CLIENT,
 		    CODE_ENVIRONMENT_UTILITY,
