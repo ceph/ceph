@@ -139,9 +139,12 @@ Do the following when restoring your file system:
 
   Remember to undo this after the MDS becomes active.
 
-  .. note:: This does not prevent new sessions from connecting. Use the
-     ``refuse_client_session`` file-system setting to prevent new sessions from
-     connecting to the CephFS.
+  .. note:: This does not prevent new sessions from connecting. On Ceph
+     clusters that support it (Reef and later), use the
+     ``refuse_client_session`` file-system setting to prevent new sessions
+     from connecting to the file system. On a Quincy cluster, coordinate a
+     graceful unmount or shutdown of every client instead;
+     ``refuse_client_session`` is not available there.
 
 * **Extend the MDS heartbeat grace period.** Doing this causes the system to
   avoid replacing an MDS that becomes "stuck" during an operation. Sometimes
@@ -187,15 +190,25 @@ Do the following when restoring your file system:
   recovery took a long time due to the amount of time replay spent in reading a
   very large journal.
 
-  Client sessions can be refused manually, or by using the
-  ``refuse_client_session`` tunable as in the following command: 
+  Client sessions can be refused manually, or — on Reef and later Ceph
+  clusters — by using the ``refuse_client_session`` setting as in the
+  following command:
 
   .. prompt:: bash #
 
      ceph fs set <fs_name> refuse_client_session true
 
   This command has the effect of preventing clients from establishing new
-  sessions with the MDS.
+  sessions with the MDS. A Quincy cluster does not accept
+  ``refuse_client_session``: stop client I/O by unmounting or shutting
+  clients down before failing the file system, and do not rely on this
+  setting.
+
+  .. note::
+     ``ceph tell mds.<id> force_readonly`` and per-client ``client evict``
+     are not substitutes for a coordinated drain on a Quincy cluster: they
+     do not wait for dirty data to flush, and eviction blocklists by
+     default.
 
 * **Do not tweak max_mds.** Modifying the file-system setting variable
   ``max_mds`` may seem like a good idea during troubleshooting and recovery,
