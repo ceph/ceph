@@ -443,13 +443,18 @@ class CephFS(RESTController):
                 laggy = "laggy_since" in info
 
                 state = info['state'].split(":")[1]
+                # Rank 0 keeps its daemon in up:draining when it is
+                # drained, and it continues to serve clients.
+                if rank in mdsmap.get("drained", []):
+                    state = "drained"
                 if laggy:
                     state += "(laggy)"
 
                 # Populate based on context of state, e.g. client
                 # ops for an active daemon, replay progress, reconnect
-                # progress
-                if state == "active":
+                # progress. A draining rank, and a drained rank with a
+                # daemon, continue to serve client requests.
+                if state in ("active", "draining", "drained"):
                     activity = CephService.get_rate("mds",
                                                     info['name'],
                                                     "mds_server.handle_client_request")
@@ -471,10 +476,13 @@ class CephFS(RESTController):
                 )
 
             else:
+                # A drained rank stays "in", but it has no daemon until the
+                # drain is cleared and a standby daemon starts it. It is not
+                # failed.
                 rank_table.append(
                     {
                         "rank": rank,
-                        "state": "failed",
+                        "state": "drained" if rank in mdsmap.get("drained", []) else "failed",
                         "mds": "",
                         "activity": 0.0,
                         "dns": 0,
