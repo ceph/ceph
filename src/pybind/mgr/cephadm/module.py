@@ -4201,6 +4201,20 @@ Then run the following:
         assert data_devices is not None
         device_list = [d.path for d in drive_group.data_devices.paths] if drive_group.data_devices else []
 
+        # An existing spec may store osd_type as a plain str (the default is
+        # 'classic'). DriveGroupSpec() is typed as OSDType | None, and OSDType
+        # is a str enum so validate() and to_json() still see classic/crimson.
+        ot = drive_group.osd_type
+        if isinstance(ot, OSDType):
+            osd_type = ot
+        elif isinstance(ot, str):
+            try:
+                osd_type = OSDType(ot)
+            except ValueError:
+                osd_type = OSDType.classic
+        else:
+            osd_type = OSDType.classic
+
         osd_default_spec = DriveGroupSpec(
             service_id="default",
             placement=PlacementSpec(host_pattern=host),
@@ -4211,7 +4225,7 @@ Then run the following:
             unmanaged=False,
             method=drive_group.method,
             objectstore=drive_group.objectstore,
-            osd_type=OSDType(drive_group.osd_type)
+            osd_type=osd_type
         )
 
         self.log.info(f"Creating OSDs with service ID: {drive_group.service_id} on {host}:{device_list}")
