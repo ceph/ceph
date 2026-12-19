@@ -247,6 +247,78 @@ class TestMisc(CephFSTestCase):
         info = self.fs.mds_asok(['dump', 'inode', hex(ino)])
         self.assertEqual(info['path'], "/foo")
 
+    def test_dump_inode_nested_subvolume(self):
+        """
+        That dump inode reports both subvolume roots of a nested layout
+        as subvolumes.
+
+        Marking the inner directory before the outer one can still create
+        a nested layout, even though marking a directory inside an
+        existing subvolume is rejected.
+        """
+        self.mount_a.run_shell(["mkdir", "-p", "nested/outer/inner/child"])
+        self.mount_a.setfattr("nested/outer/inner", "ceph.dir.subvolume", "1")
+        self.mount_a.setfattr("nested/outer", "ceph.dir.subvolume", "1")
+
+        for path in ["nested/outer", "nested/outer/inner"]:
+            ino = self.mount_a.path_to_ino(path)
+            info = self.fs.mds_asok(['dump', 'inode', hex(ino)])
+            self.assertEqual(info['path'], "/" + path)
+            self.assertTrue(info['is_subvolume'])
+
+        child_ino = self.mount_a.path_to_ino("nested/outer/inner/child")
+        info = self.fs.mds_asok(['dump', 'inode', hex(child_ino)])
+        self.assertEqual(info['path'], "/nested/outer/inner/child")
+        self.assertFalse(info['is_subvolume'])
+
+    def test_dump_inode_during_replay(self):
+        """
+        That dump inode on an inode with past_parent_snaps does not crash
+        during journal replay before SnapClient is synced.
+        """
+        self.mount_a.run_shell(["mkdir", "-p", "dump_replay/parent/child"])
+        self.mount_a.run_shell(["mkdir", "dump_replay/parent/child/.snap/child_snap"])
+        self.mount_a.run_shell(["mkdir", "dump_replay/parent/.snap/parent_snap"])
+        self.mount_a.run_shell(["mv", "dump_replay/parent/child", "dump_replay/child"])
+        self.mount_a.setfattr("dump_replay/child", "ceph.dir.subvolume", "1")
+        ino = self.mount_a.path_to_ino("dump_replay/child")
+
+        rank0 = self.fs.get_rank(rank=0)
+        self.config_set("mds", "mds_delay_journal_replay_for_testing", "2000")
+        try:
+            self.fs.fail()
+            self.fs.set_joinable()
+            self.fs.wait_for_state("up:replay", rank=0, timeout=120)
+
+            info = None
+
+            def dump_inode_during_replay():
+                nonlocal info
+                try:
+                    state = self.fs.get_rank(rank=0)['state']
+                    if state != "up:replay":
+                        raise AssertionError(f"MDS left replay early: {state}")
+                    info = self.fs.mds_asok(
+                        ['dump', 'inode', str(ino)], mds_id=rank0['name'])
+                except (CommandFailedError, json.JSONDecodeError, KeyError):
+                    self.assertTrue(self.fs.mds_is_running(rank0['name']),
+                                    "MDS crashed while processing dump inode")
+                    return False
+                return (isinstance(info, dict)
+                        and info.get('path') == "/dump_replay/child"
+                        and info.get('is_subvolume') is True)
+
+            self.wait_until_true(dump_inode_during_replay, timeout=60, period=0.5)
+            self.assertEqual(info['path'], "/dump_replay/child")
+            self.assertTrue(info['is_subvolume'])
+        finally:
+            self.config_rm("mds", "mds_delay_journal_replay_for_testing")
+
+        self.fs.wait_for_daemons(timeout=120)
+        info = self.fs.mds_asok(['dump', 'inode', str(ino)], mds_id=rank0['name'])
+        self.assertEqual(info['path'], "/dump_replay/child")
+        self.assertTrue(info['is_subvolume'])
+
     def test_dump_dir(self):
         self.mount_a.run_shell(["mkdir", "-p", "foo/bar"])
         dirs = self.fs.mds_asok(['dump', 'dir', '/foo'])
