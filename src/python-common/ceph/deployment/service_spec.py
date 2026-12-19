@@ -3201,6 +3201,7 @@ class MgmtGatewaySpec(ServiceSpec):
             certificate_source=certificate_source,
             custom_sans=custom_sans,
             preview_only=preview_only,
+            unmanaged=unmanaged,
             extra_container_args=extra_container_args,
             extra_entrypoint_args=extra_entrypoint_args,
             custom_configs=custom_configs
