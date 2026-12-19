@@ -2511,7 +2511,7 @@ void MDSRankDispatcher::handle_mds_map(
   }
 
   // Validate state transitions while I hold a rank
-  if (!MDSMap::state_transition_valid(oldstate, state)) {
+  if (!MDSMap::state_transition_valid(oldstate, state, whoami)) {
     derr << "Invalid state transition " << ceph_mds_state_name(oldstate)
       << "->" << ceph_mds_state_name(state) << dendl;
     respawn();
