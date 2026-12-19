@@ -106,6 +106,17 @@ about the Barbican server and Keystone user::
    rgw keystone barbican user = rgwcrypt-user
    rgw keystone barbican password = rgwcrypt-password
 
+Instead of a password, the gateway can authenticate with a Keystone application
+credential. This lets you rotate credentials without downtime, because a user
+can have several application credentials at the same time and the user ID, which
+the Barbican ACLs refer to, does not change::
+
+   rgw keystone barbican application credential id = <credential id>
+   rgw keystone barbican application credential secret path = /etc/ceph/barbican-app-cred-secret
+
+When ``application credential id`` is set, the user name, password, project and
+domain options are not used for Barbican.
+
 When using Keystone API version 2::
 
    rgw keystone barbican tenant = rgwcrypt
