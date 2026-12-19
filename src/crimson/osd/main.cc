@@ -34,6 +34,16 @@
 #include "global/pidfile.h"
 #include "osd.h"
 
+#ifdef CRIMSON_PGO_GENERATE
+#include <csignal>
+#include <cstdlib>
+#if defined(__clang__)
+extern "C" int __llvm_profile_write_file(void);
+#elif defined(__GNUC__)
+extern "C" void __gcov_dump(void);
+#endif
+#endif
+
 SET_SUBSYS(osd);
 
 using namespace std::literals;
@@ -299,6 +309,19 @@ int main(int argc, const char* argv[])
             osd.start().get();
           }
           INFO("crimson startup completed");
+#ifdef CRIMSON_PGO_GENERATE
+          // Register after osd.start() so helper/alien threads spawned during
+          // startup inherit SIGUSR2 blocked and delivery goes to shard 0.
+          seastar::handle_signal(SIGUSR2, [] {
+            logger().info("flushing PGO profile data on SIGUSR2");
+#if defined(__clang__)
+            __llvm_profile_write_file();
+#elif defined(__GNUC__)
+            __gcov_dump();
+#endif
+            std::_Exit(0);
+          });
+#endif
 
           should_stop.wait().get();
           INFO("crimson shutting down");

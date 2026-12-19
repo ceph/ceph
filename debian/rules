@@ -31,7 +31,27 @@ ifneq ($(filter pkg.ceph.arrow,$(DEB_BUILD_PROFILES)),)
   extraopts += -DWITH_SYSTEM_ARROW=ON
 endif
 ifneq ($(filter pkg.ceph.crimson,$(DEB_BUILD_PROFILES)),)
+  crimson_enabled := 1
   extraopts += -DWITH_CRIMSON=ON
+  ifeq (,$(findstring =Debug,$(CEPH_EXTRA_CMAKE_ARGS)))
+    WITH_CRIMSON_O3 ?= 1
+    WITH_CRIMSON_LTO ?= 1
+    WITH_CRIMSON_PGO ?= 1
+  endif
+else ifneq (,$(findstring -DWITH_CRIMSON=ON,$(CEPH_EXTRA_CMAKE_ARGS)))
+  crimson_enabled := 1
+endif
+
+ifeq ($(crimson_enabled),1)
+  ifneq ($(filter pkg.ceph.crimson-o3,$(DEB_BUILD_PROFILES))$(filter 1 ON true,$(WITH_CRIMSON_O3)),)
+    extraopts += -DWITH_CRIMSON_O3=ON
+  endif
+  ifneq ($(filter pkg.ceph.crimson-lto,$(DEB_BUILD_PROFILES))$(filter 1 ON true,$(WITH_CRIMSON_LTO)),)
+    extraopts += -DWITH_CRIMSON_LTO=ON
+  endif
+  ifneq ($(filter pkg.ceph.crimson-pgo,$(DEB_BUILD_PROFILES))$(filter 1 ON true,$(WITH_CRIMSON_PGO)),)
+    crimson_pgo_enabled := 1
+  endif
 endif
 ifneq ($(filter pkg.ceph.system-rdkafka,$(DEB_BUILD_PROFILES)),)
   extraopts += -DWITH_SYSTEM_RDKAFKA=ON
@@ -92,9 +112,38 @@ py3_packages := cephfs-shell cephfs-top cephadm
 %:
 	dh $@ --buildsystem=cmake+ninja --with javahelper,python3 --parallel
 
+ifeq ($(crimson_pgo_enabled),1)
+crimson_pgo_dir_default := $(CURDIR)/obj-$(DEB_HOST_GNU_TYPE)/crimson-pgo-data
+
+override_dh_auto_configure:
+	env | sort
+	if [ -n "$(CRIMSON_PGO_DIR)" ] && [ -d "$(CRIMSON_PGO_DIR)" ]; then \
+		echo "Using pre-collected Crimson PGO profile data from $(CRIMSON_PGO_DIR)"; \
+		dh_auto_configure --buildsystem=cmake+ninja -- $(extraopts) $(CEPH_EXTRA_CMAKE_ARGS) -DWITH_CRIMSON_PGO=USE -DCRIMSON_PGO_DIR=$(CRIMSON_PGO_DIR); \
+	elif [ -f "$(crimson_pgo_dir_default)/.trained" ]; then \
+		dh_auto_configure --buildsystem=cmake+ninja -- $(extraopts) $(CEPH_EXTRA_CMAKE_ARGS) -DWITH_CRIMSON_PGO=USE -DCRIMSON_PGO_DIR=$(crimson_pgo_dir_default); \
+	else \
+		dh_auto_configure --buildsystem=cmake+ninja -- $(extraopts) $(CEPH_EXTRA_CMAKE_ARGS) -DWITH_CRIMSON_PGO=GENERATE -DCRIMSON_PGO_DIR=$(crimson_pgo_dir_default); \
+	fi
+
+override_dh_auto_build:
+	if [ -n "$(CRIMSON_PGO_DIR)" ] && [ -d "$(CRIMSON_PGO_DIR)" ]; then \
+		dh_auto_build --buildsystem=cmake+ninja; \
+	elif [ -f "$(crimson_pgo_dir_default)/.trained" ]; then \
+		dh_auto_build --buildsystem=cmake+ninja; \
+	else \
+		set -e; \
+		cmake --build obj-$(DEB_HOST_GNU_TYPE) --target crimson-osd ceph-mon ceph-authtool monmaptool rados ceph-conf cython_rados erasure_code_plugins $(if $(NUMJOBS),-j $(NUMJOBS)); \
+		src/script/crimson-pgo-train.sh obj-$(DEB_HOST_GNU_TYPE) $(crimson_pgo_dir_default); \
+		touch $(crimson_pgo_dir_default)/.trained; \
+		dh_auto_configure --buildsystem=cmake+ninja -- $(extraopts) $(CEPH_EXTRA_CMAKE_ARGS) -DWITH_CRIMSON_PGO=USE -DCRIMSON_PGO_DIR=$(crimson_pgo_dir_default); \
+		dh_auto_build --buildsystem=cmake+ninja; \
+	fi
+else
 override_dh_auto_configure:
 	env | sort
 	dh_auto_configure --buildsystem=cmake+ninja -- $(extraopts) $(CEPH_EXTRA_CMAKE_ARGS)
+endif
 
 override_dh_auto_clean:
 	dh_auto_clean --buildsystem=cmake+ninja
@@ -196,4 +245,4 @@ override_dh_fixperms:
 # do not run tests
 override_dh_auto_test:
 
-.PHONY: override_dh_autoreconf override_dh_auto_configure override_dh_auto_clean override_dh_auto_install override_dh_installlogrotate override_dh_installinit override_dh_strip override_dh_fixperms override_dh_auto_test
+.PHONY: override_dh_autoreconf override_dh_auto_configure override_dh_auto_build override_dh_auto_clean override_dh_auto_install override_dh_installlogrotate override_dh_installinit override_dh_strip override_dh_fixperms override_dh_auto_test
