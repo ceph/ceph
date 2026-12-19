@@ -296,7 +296,7 @@ class NFSCluster:
                                   rdma_port=rdma_port,
                                   networks=networks,
                                   clients_per_pool=clients_per_pool)
-            completion = self.mgr.apply_nfs(spec)
+            completion = self.mgr.apply([spec], continue_on_error=False)
             orchestrator.raise_if_exception(completion)
             ispec = IngressSpec(service_type='ingress',
                                 service_id='nfs.' + cluster_id,
@@ -307,7 +307,7 @@ class NFSCluster:
                                 virtual_ip=virtual_ip,
                                 keepalive_only=keepalive_only,
                                 enable_haproxy_protocol=enable_haproxy_protocol)
-            completion = self.mgr.apply_ingress(ispec)
+            completion = self.mgr.apply([ispec], continue_on_error=False)
             orchestrator.raise_if_exception(completion)
         else:
             # standalone nfs
@@ -336,7 +336,7 @@ class NFSCluster:
                                   rdma_port=rdma_port,
                                   networks=networks,
                                   clients_per_pool=clients_per_pool)
-            completion = self.mgr.apply_nfs(spec)
+            completion = self.mgr.apply([spec], continue_on_error=False)
             orchestrator.raise_if_exception(completion)
         log.debug("Successfully deployed nfs daemons with cluster id %s and placement %s",
                   cluster_id, placement)
