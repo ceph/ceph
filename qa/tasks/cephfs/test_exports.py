@@ -1,7 +1,9 @@
 import logging
+import os
 import random
 import signal
 import time
+from textwrap import dedent
 from tasks.cephfs.fuse_mount import FuseMount
 from tasks.cephfs.cephfs_test_case import CephFSTestCase
 from teuthology.exceptions import CommandFailedError
@@ -373,6 +375,38 @@ for ((i = 0; i < {count}; i++)); do
 done
 """, wait=wait)
 
+    def _hold_tree_open(self, path="tree"):
+        """
+        Keep every file of the tree open in a background process, so that
+        the client holds caps on them until the process is killed.
+        """
+        tree = os.path.join(self.mount_a.hostfs_mntpt, path)
+        marker = ".hold_tree_open"
+        pyscript = dedent(f"""
+            import fcntl
+            import glob
+            import os
+            import sys
+            import time
+
+            fcntl.fcntl(sys.stdin, fcntl.F_SETFL, fcntl.fcntl(sys.stdin, fcntl.F_GETFL) | os.O_NONBLOCK)
+
+            files = [open(p, 'r') for p in glob.glob("{tree}/*/file")]
+            with open("{os.path.join(self.mount_a.hostfs_mntpt, marker)}", 'w') as f:
+                f.write(str(len(files)))
+            while True:
+                try:
+                    if os.read(0, 4096) == b"":
+                        break
+                except BlockingIOError:
+                    pass
+                time.sleep(2)
+            """)
+        p = self.mount_a._run_python(pyscript)
+        self.mount_a.background_procs.append(p)
+        self.mount_a.wait_for_visible(marker)
+        return p
+
     def test_ephemeral_pin_dist_override(self):
         """
         That an ephemeral distributed pin overrides a normal export pin.
@@ -625,6 +659,14 @@ done
         count = 100
         r = 0.5
         self._setup_tree(count=count, random=r)
+        # Before it reconnects to the new rank, the client trims the
+        # unused dentries whose caps came from the failed rank and drops
+        # those caps.  The new rank then has nothing of the pinned
+        # subtrees in its cache and, as for a cache drop, exports the
+        # empty subtrees back to the rank of their parent.  Keep the
+        # files open, so that the client reconnects their caps and the
+        # new rank loads the subtrees again.
+        holder = self._hold_tree_open()
         # wait for all random subtrees to be created, not a specific count
         time.sleep(30)
         subtrees = self._wait_random_subtrees(1, status=self.status, rank=1)
@@ -641,6 +683,7 @@ done
         log.info(f"subtrees before: {before}")
         log.info(f"subtrees after: {after}")
 
+        self.mount_a.kill_background(holder)
         self.assertEqual(before, after)
 
     def test_ephemeral_pin_grow_mds(self):
@@ -1416,3 +1459,229 @@ class TestBalMask(CephFSTestCase):
         self.fs.set_max_mds(3)
         self.status = self.fs.wait_for_daemons()
         self._wait_subtrees([('/1', 1)], status=self.status, timeout=600)
+
+
+class TestFastExport(CephFSTestCase):
+    """
+    Exports of empty and clean subtrees that skip the prep stage
+    (mds_export_fast_empty).
+    """
+    MDSS_REQUIRED = 2
+    CLIENTS_REQUIRED = 1
+
+    def config_set(self, section, key, value):
+        super().config_set(section, key, value)
+        # tearDown resets the config to an epoch that vstart_runner may move
+        # past this change when a test fails: remove it in any case
+        self.addCleanup(self.config_rm, section, key)
+
+    def setUp(self):
+        super().setUp()
+
+        self.fs.set_max_mds(self.MDSS_REQUIRED)
+        self.fs.set_var('balance_automate', False)
+        self.status = self.fs.wait_for_daemons()
+        self.config_set('mds', 'mds_export_fast_empty', True)
+
+        self.mount_a.run_shell_payload('mkdir -p test/empty')
+        # commit the new dirfrag so that it is clean
+        self.fs.flush(rank=0)
+
+    def _export_fast(self, rank):
+        return self.perf_dump(rank=rank, status=self.status)['mds']['export_fast']
+
+    def _export_dir(self, path, source, target):
+        self.fs.rank_asok(['export', 'dir', path, str(target)], rank=source, status=self.status)
+
+    def _check_usable(self, path, name):
+        self.mount_a.run_shell_payload(f'touch {path}/{name}')
+        self.assertIn(name, self.mount_a.ls(path))
+        for rank in range(self.MDSS_REQUIRED):
+            self.assertEqual(self.fs.rank_tell(['damage', 'ls'], rank=rank, status=self.status), [])
+
+    def test_fast_export_empty(self):
+        """
+        An empty and clean dirfrag goes to the importer without the prep stage.
+        """
+        before = self._export_fast(0)
+        self._export_dir('/test/empty', 0, 1)
+        self._wait_subtrees([('/test/empty', 1)], status=self.status, rank=1)
+        self.assertEqual(self._export_fast(0), before + 1)
+        self._check_usable('test/empty', 'f')
+
+    def test_fast_export_not_empty(self):
+        """
+        A dirfrag with cached dentries takes the normal path.
+        """
+        self.mount_a.run_shell_payload('touch test/empty/f')
+        self.fs.flush(rank=0)
+        before = self._export_fast(0)
+        self._export_dir('/test/empty', 0, 1)
+        self._wait_subtrees([('/test/empty', 1)], status=self.status, rank=1)
+        self.assertEqual(self._export_fast(0), before)
+        self._check_usable('test/empty', 'g')
+
+    def test_fast_export_readonly_importer(self):
+        """
+        A read-only importer refuses the export of an empty subtree, as the
+        prep stage of a normal export does: the subtree stays with the
+        exporter.
+        """
+        self.fs.rank_asok(['force_readonly'], rank=1, status=self.status)
+        self.wait_for_health("MDS_READ_ONLY", 30)
+        before = self._export_fast(0)
+        for _ in range(4):
+            # the importer must be an export target first
+            try:
+                self._export_dir('/test/empty', 0, 1)
+            except CommandFailedError as e:
+                log.info(f"export: {e}")
+            time.sleep(5)
+        subtrees = self._get_subtrees(status=self.status, rank=1, path='/test/empty')
+        log.info(f"subtrees of rank 1: {subtrees}")
+        self.assertFalse(any(s['dir']['path'] == '/test/empty' and s['auth_first'] == 1
+                             for s in subtrees), subtrees)
+        self.assertEqual(self._export_fast(0), before)
+        self.mount_a.run_shell_payload('ls test/empty')
+
+    def test_fast_export_advertised(self):
+        """
+        Every MDS advertises that it can import without the prep stage: an
+        exporter only takes the fast path to an importer that does.
+        """
+        for info in self.fs.get_ranks(status=self.fs.status()):
+            self.assertIn('feature_1', info['compat']['compat'], info)
+
+    def test_fast_export_disabled(self):
+        """
+        With the option off an empty dirfrag takes the normal path.
+        """
+        self.config_set('mds', 'mds_export_fast_empty', False)
+        before = self._export_fast(0)
+        self._export_dir('/test/empty', 0, 1)
+        self._wait_subtrees([('/test/empty', 1)], status=self.status, rank=1)
+        self.assertEqual(self._export_fast(0), before)
+
+    def test_fast_export_skips_prep(self):
+        """
+        The kill points of the prep stage are never reached.
+        """
+        self.fs.rank_asok(['config', 'set', 'mds_kill_export_at', '4'], rank=0, status=self.status)
+        self.fs.rank_asok(['config', 'set', 'mds_kill_import_at', '3'], rank=1, status=self.status)
+        self._export_dir('/test/empty', 0, 1)
+        self._wait_subtrees([('/test/empty', 1)], status=self.status, rank=1)
+        self.assertFalse(self.fs.status().hadfailover(self.status))
+        for rank, opt in ((0, 'mds_kill_export_at'), (1, 'mds_kill_import_at')):
+            self.fs.rank_asok(['config', 'set', opt, '0'], rank=rank, status=self.status)
+
+    def _run_kill(self, opt, kill, killed, path, name):
+        self.mount_a.run_shell_payload(f'mkdir -p {path}')
+        self.fs.flush(rank=0)
+        self.fs.rank_asok(['config', 'set', opt, str(kill)], rank=killed, status=self.status)
+        self._export_dir('/' + path, 0, 1)
+        self.wait_until_true(lambda: self.fs.status().hadfailover(self.status),
+                             timeout=self.fs.beacon_timeout)
+        self.delete_mds_coredump(self.fs.get_rank(rank=killed, status=self.status)['name'])
+        self.fs.rank_restart(rank=killed, status=self.status)
+        self.status = self.fs.wait_for_daemons()
+        self.config_set('mds', 'mds_export_fast_empty', True)
+        self._check_usable(path, name)
+
+    def test_fast_export_kill_exporter(self):
+        """
+        An exporter that fails at any point of a fast export recovers.
+        """
+        for kill in [7, 8, 9, 10, 11, 12, 13]:
+            log.info(f"mds_kill_export_at: {kill}")
+            self._run_kill('mds_kill_export_at', kill, 0, f'test/e{kill}', 'f')
+
+    def test_fast_export_kill_importer(self):
+        """
+        An importer that fails at any point of a fast import recovers.
+        """
+        for kill in [5, 6, 7, 8, 9]:
+            log.info(f"mds_kill_import_at: {kill}")
+            self._run_kill('mds_kill_import_at', kill, 1, f'test/i{kill}', 'f')
+
+
+class TestExportTrimUnused(CephFSTestCase):
+    """
+    Exports that first drop the dentries nothing uses (mds_export_trim_unused).
+    """
+    MDSS_REQUIRED = 2
+    CLIENTS_REQUIRED = 1
+    NFILES = 200
+
+    def config_set(self, section, key, value):
+        super().config_set(section, key, value)
+        # tearDown resets the config to an epoch that vstart_runner may move
+        # past this change when a test fails: remove it in any case
+        self.addCleanup(self.config_rm, section, key)
+
+    def setUp(self):
+        super().setUp()
+
+        self.fs.set_max_mds(self.MDSS_REQUIRED)
+        self.fs.set_var('balance_automate', False)
+        self.status = self.fs.wait_for_daemons()
+        self.config_set('mds', 'mds_export_trim_unused', True)
+
+        self.mount_a.run_shell_payload(
+            f'mkdir -p test/d && for i in $(seq {self.NFILES}); do echo $i > test/d/f$i; done')
+        # drop the client's caps and leases first: the unmount flushes the
+        # caps, which dirties the inodes again; then make the dentries clean
+        self.mount_a.umount_wait()
+        self.fs.flush(rank=0)
+        self.mount_a.mount_wait()
+
+    def _perf(self, rank, key):
+        return self.perf_dump(rank=rank, status=self.status)['mds'][key]
+
+    def _export(self):
+        self.fs.rank_asok(['export', 'dir', '/test/d', '1'], rank=0, status=self.status)
+        self._wait_subtrees([('/test/d', 1)], status=self.status, rank=1)
+
+    def _check_files(self):
+        files = self.mount_a.ls('test/d')
+        self.assertEqual(sorted(files), sorted(f'f{i}' for i in range(1, self.NFILES + 1)))
+        for i in (1, self.NFILES // 2, self.NFILES):
+            self.assertEqual(self.mount_a.read_file(f'test/d/f{i}').strip(), str(i))
+
+    def test_trim_unused(self):
+        """
+        The unused dentries are dropped instead of exported, and the importer
+        loads them again.
+        """
+        trimmed = self._perf(0, 'export_trimmed')
+        exported = self._perf(0, 'exported_inodes')
+        self._export()
+        self.assertGreaterEqual(self._perf(0, 'export_trimmed') - trimmed, self.NFILES)
+        self.assertLess(self._perf(0, 'exported_inodes') - exported, self.NFILES)
+        self._check_files()
+
+    def test_trim_keeps_open_files(self):
+        """
+        A file that a client has open keeps its dentry and caps through the export.
+        """
+        p = self.mount_a.open_background('test/d/f1', write=True)
+        trimmed = self._perf(0, 'export_trimmed')
+        self._export()
+        # the other files are dropped, the open one is not
+        n = self._perf(0, 'export_trimmed') - trimmed
+        self.assertGreater(n, 0)
+        self.assertLess(n, self.NFILES)
+        # the open file is still served after the export
+        self.mount_a.run_shell_payload('echo more >> test/d/f2')
+        self.mount_a.kill_background(p)
+        self.assertEqual(self.mount_a.read_file('test/d/f2').split(), ['2', 'more'])
+        self.assertEqual(self.mount_a.read_file('test/d/f1'), 'content')
+
+    def test_trim_disabled(self):
+        """
+        With the option off nothing is dropped.
+        """
+        self.config_set('mds', 'mds_export_trim_unused', False)
+        trimmed = self._perf(0, 'export_trimmed')
+        self._export()
+        self.assertEqual(self._perf(0, 'export_trimmed'), trimmed)
+        self._check_files()

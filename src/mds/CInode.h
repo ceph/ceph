@@ -384,6 +384,10 @@ class CInode : public MDSCacheObject, public InodeStoreBase, public Counter<CIno
   static const int STATE_DISTEPHEMERALPIN       = (1<<20);
   static const int STATE_RANDEPHEMERALPIN       = (1<<21);
   static const int STATE_CLIENTWRITEABLE	= (1<<22);
+  /* Added by journal replay from a context-only fullbit: the inode still
+   * lacks its xattrs and old inodes (see MDCache::add_context_only_inode).
+   */
+  static const int STATE_CONTEXTONLY		= (1<<23);
 
   // orphan inode needs notification of releasing reference
   static const int STATE_ORPHAN =	STATE_NOTIFYREF;
