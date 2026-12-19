@@ -78,10 +78,12 @@ and enters the MDS cluster.
     up:stopping
 
 When a rank is stopped, the Monitors command an active MDS to enter the
-``up:stopping`` state. In this state, the MDS accepts no new client
-connections, migrates all subtrees to other ranks in the file system, flush its
-metadata journal, and, if the last rank (0), evict all clients and shutdown
-(see also :ref:`cephfs-administration`).
+``up:stopping`` state. In this state, the MDS of a rank other than 0 continues
+to serve its clients, and it accepts a new client session while it owns a
+subtree that is not a removed directory. It migrates all subtrees to other
+ranks, closes its client sessions, and flushes its metadata journal. Rank 0
+stops only as the last rank: it accepts no new client session, evicts all
+clients, and shuts down (see also :ref:`cephfs-administration`).
 
 
 ::

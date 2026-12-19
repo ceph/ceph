@@ -14829,7 +14829,9 @@ bool MDCache::is_leaving_with_nothing_to_quiesce(bool root_path) const
    * root inode. Thus the rank has no metadata and no replica below the
    * quiesce root, but for a stray with a remote link there: the parents of
    * a stray end at the MDS directory. With no client session, the rank
-   * gave no cap on such a stray, and a leaving rank opens no new session.
+   * gave no cap on such a stray. A leaving rank other than the root rank
+   * opens a session only while has_auth_subtree_except_mdsdir() is true
+   * (Server::drops_session_open()), and this condition needs it false.
    * path_traverse() cannot discover the root inode: it returns -ESTALE,
    * and the set fails. Usually a client session keeps the root inode: the
    * rank gives caps on its replica of the root.
