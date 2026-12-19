@@ -741,4 +741,92 @@ describe('ErasureCodeProfileFormModalComponent', () => {
       });
     });
   });
+
+  describe('editing an existing profile', () => {
+    const loadProfile = (profile: ErasureCodeProfile) => {
+      component.profile = profile;
+      component.ngOnInit();
+    };
+
+    it('keeps ISA defaults while creating a profile', () => {
+      expect(component.editing).toBe(false);
+      expect(component.form.getValue('k')).toBe(7);
+      expect(component.form.getValue('m')).toBe(3);
+    });
+
+    it('recomputes deviceCount for the profile crush failure domain', () => {
+      loadProfile({
+        name: 'ec-rack',
+        plugin: 'isa',
+        k: 4,
+        m: 2,
+        'crush-failure-domain': 'rack',
+        'crush-device-class': 'ssd'
+      } as ErasureCodeProfile);
+
+      expect(component.form.getValue('crushFailureDomain')).toBe('rack');
+      expect(component.form.getValue('crushDeviceClass')).toBe('ssd');
+      expect(component.deviceCount).toBe(5);
+    });
+
+    it('shows the profile k and m instead of ISA defaults', () => {
+      loadProfile({
+        name: 'ec42',
+        plugin: 'jerasure',
+        k: 2,
+        m: 1,
+        technique: 'reed_sol_van',
+        'crush-failure-domain': 'host'
+      } as ErasureCodeProfile);
+
+      expect(component.editing).toBe(true);
+      expect(component.action).toBe(component.actionLabels.EDIT);
+      expect(component.form.getValue('k')).toBe(2);
+      expect(component.form.getValue('m')).toBe(1);
+      expect(component.form.getValue('plugin')).toBe('jerasure');
+      expect(component.form.get('k').disabled).toBe(true);
+      expect(component.form.get('m').disabled).toBe(true);
+      expect(component.form.get('name').disabled).toBe(true);
+      expect(component.form.get('plugin').disabled).toBe(true);
+    });
+
+    it('keeps stored k and m when they match another plugin default', () => {
+      loadProfile({
+        name: 'isa-custom',
+        plugin: 'isa',
+        k: 4,
+        m: 2
+      } as ErasureCodeProfile);
+
+      (component as any).setIsaDefaults();
+
+      expect(component.form.getValue('k')).toBe(4);
+      expect(component.form.getValue('m')).toBe(2);
+    });
+
+    it('submits the stored k and m and keeps fields the form does not edit', () => {
+      loadProfile({
+        name: 'ec42',
+        plugin: 'jerasure',
+        k: 4,
+        m: 2,
+        technique: 'reed_sol_van'
+      } as ErasureCodeProfile);
+
+      const taskWrapper = TestBed.inject(TaskWrapperService);
+      spyOn(taskWrapper, 'wrapTaskAroundCall').and.callThrough();
+      spyOn(ecpService, 'create').and.stub();
+      expect(component.form.invalid).toBe(false);
+      component.onSubmit();
+      expect(ecpService.create).toHaveBeenCalledWith(
+        jasmine.objectContaining({
+          name: 'ec42',
+          plugin: 'jerasure',
+          k: 4,
+          m: 2,
+          technique: 'reed_sol_van'
+        })
+      );
+    });
+  });
 });

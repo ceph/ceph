@@ -390,7 +390,7 @@
             >
               <div
                 cdsCol
-                [columnNumbers]="{ lg: 13 }"
+                [columnNumbers]="{ lg: editing ? 14 : 12 }"
               >
                 <cds-select
                   formControlName="erasureProfile"
@@ -439,6 +439,27 @@
                     cdsIcon="help"
                     size="20"
                     class="cds--btn__icon-help"
+                  ></svg>
+                </cds-icon-button>
+              </div>
+              <div
+                cdsCol
+                [columnNumbers]="{ lg: 1 }"
+                class="item-action-btn"
+              >
+                <cds-icon-button
+                  kind="secondary"
+                  size="md"
+                  data-testid="ecp-edit-button"
+                  [disabled]="!selectedEcp"
+                  aria-label="Edit erasure code profile"
+                  i18n-aria-label
+                  (click)="editErasureCodeProfile()"
+                >
+                  <svg
+                    cdsIcon="edit"
+                    size="32"
+                    class="cds--btn__icon"
                   ></svg>
                 </cds-icon-button>
               </div>
