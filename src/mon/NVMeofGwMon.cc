@@ -1177,19 +1177,11 @@ bool NVMeofGwMon::prepare_beacon(MonOpRequestRef op)
         pending_map.created_gws[group_key][gw_id].availability =
           gw_availability_t::GW_CREATED; // prevent sending empty map to this GW after restart
       }
-      if (pending_map.created_gws[group_key][gw_id].availability ==
-	  gw_availability_t::GW_AVAILABLE) {
-	dout(1) << " Warning :GW marked as Available in the NVmeofGwMon "
-		<< "database, performed full startup - Apply it but don't allow failover!"
-		<< gw_id << dendl;
-	 pending_map.process_gw_map_gw_pass_to_created
-                               (gw_id, group_key, gw_propose);
-	 pending_map.skip_failovers_for_group(group_key);
-	 dout(4) << "fast_reboot:set skip-failovers for group " << gw_id << " group "
-	 << group_key << dendl;
-      } else if (
-	pending_map.created_gws[group_key][gw_id].performed_full_startup ==
-	false) {
+      // Redeploy used to look like Available + full startup and temporarily
+      // skip_failovers_for_group(). ok-to-stop / admin-disable now covers that
+      // path, so do not treat this as a fast-reboot redeploy anymore.
+      if (pending_map.created_gws[group_key][gw_id].performed_full_startup ==
+	  false) {
 	pending_map.created_gws[group_key][gw_id].performed_full_startup = true;
 	pending_map.gw_performed_startup(gw_id, group_key, gw_propose);
 	pending_map.set_addr_vect(gw_id, group_key, con->get_peer_addr());
