@@ -215,6 +215,40 @@ TEST_F(PolicyTest, Eval1) {
 
 }
 
+TEST_F(PolicyTest, EvalResourceAndNotResource) {
+  // a statement that names both covers what Resource matches and
+  // NotResource does not
+  const string policy = R"(
+{
+  "Version": "2012-10-17",
+  "Statement": {
+    "Effect": "Allow",
+    "Action": "s3:GetObject",
+    "Resource": "arn:aws:s3:::example_bucket/*",
+    "NotResource": "arn:aws:s3:::example_bucket/private/*"
+  }
+}
+)";
+  auto p = Policy(cct.get(), &arbitrary_tenant, policy, true);
+  Environment e;
+  boost::optional<Principal> principal;
+
+  ARN in_resource(Partition::aws, Service::s3,
+		  "", arbitrary_tenant, "example_bucket/public/a");
+  EXPECT_EQ(p.eval(e, none, s3GetObject, in_resource, principal),
+            Effect::Allow);
+
+  ARN in_both(Partition::aws, Service::s3,
+	      "", arbitrary_tenant, "example_bucket/private/a");
+  EXPECT_EQ(p.eval(e, none, s3GetObject, in_both, principal),
+            Effect::Pass);
+
+  ARN in_neither(Partition::aws, Service::s3,
+		 "", arbitrary_tenant, "erroneous_bucket/a");
+  EXPECT_EQ(p.eval(e, none, s3GetObject, in_neither, principal),
+            Effect::Pass);
+}
+
 TEST_F(PolicyTest, Parse2) {
   boost::optional<Policy> p;
 
