@@ -264,6 +264,22 @@ void ObjectReadRequest<I>::handle_read_object(int r) {
   }
 
   if (r == -ENOENT) {
+    // A removed snap that is still present on a clone (e.g. mirror
+    // snapshots waiting to be trimmed) returns -ENOENT from the OSD while
+    // list_snaps still reports data at that snap id. Treating that as a
+    // hole writes zeros on the secondary and silently succeeds the sync.
+    // Fail hard so image sync can retry after trim finishes.
+    auto read_snap = this->m_io_context->get_read_snap();
+    if (read_snap != CEPH_NOSNAP) {
+      std::shared_lock image_locker{image_ctx->image_lock};
+      if (image_ctx->get_snap_info(read_snap) == nullptr) {
+        ldout(image_ctx->cct, 5) << "read snap " << read_snap
+                                 << " missing from image snap set"
+                                 << dendl;
+        this->finish(-ESTALE);
+        return;
+      }
+    }
     read_parent();
     return;
   } else if (r < 0) {
