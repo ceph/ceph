@@ -4,7 +4,7 @@ from ceph.utils import datetime_now
 from .schedule import HostAssignment
 from ceph.deployment.service_spec import ServiceSpec, TunedProfileSpec
 from .serve import CephadmServe
-from .utils import cephadmNoImage
+from .utils import cephadmNoImage, forall_hosts
 
 if TYPE_CHECKING:
     from cephadm.module import CephadmOrchestrator
@@ -66,8 +66,20 @@ class TunedProfileUtils():
             for host in {s.hostname for s in all_slots}:
                 host_profile_mapping[host].append({profile.profile_name: p_str})
 
-        for host, profiles in host_profile_mapping.items():
+        self._reconcile_hosts(host_profile_mapping.items())
+
+    @forall_hosts
+    def _reconcile_hosts(self, host: str, profiles: List[Dict[str, str]]) -> None:
+        """
+        Called with (host, profiles) pairs, reconciles the hosts in parallel.
+        A failing host must not keep the other hosts from being reconciled or
+        abort the serve loop pass. Nothing is recorded for it, so it is
+        retried on the next pass.
+        """
+        try:
             self._reconcile_host(host, profiles)
+        except Exception as e:
+            logger.warning(f'Failed to reconcile tuned profiles on host {host}: {e}')
 
     def _reconcile_host(self, host: str, profiles: List[Dict[str, str]]) -> None:
         """
