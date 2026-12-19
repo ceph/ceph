@@ -24,6 +24,8 @@ export interface HostModalRef {
 }
 
 export interface HostFactsCapacitySource {
+  cpu_count?: number | string;
+  cpu_cores?: number | string;
   memory_total_kb?: number | string;
   hdd_capacity_bytes?: number | string;
   flash_capacity_bytes?: number | string;
@@ -219,6 +221,20 @@ export class HostService extends ApiClient {
       return undefined;
     }
     return hdd + flash;
+  }
+
+  /**
+   * Returns the total number of CPU cores when the CPU facts are available.
+   * The host facts report the number of CPU sockets (cpu_count) and the cores
+   * of a single socket (cpu_cores), so a host with two 24-core CPUs has 48.
+   */
+  getTotalCpuCores(host?: HostFactsCapacitySource): number | undefined {
+    const sockets = Number(host?.cpu_count);
+    const coresPerSocket = Number(host?.cpu_cores);
+    if (!Number.isFinite(sockets) || !Number.isFinite(coresPerSocket)) {
+      return undefined;
+    }
+    return sockets * coresPerSocket;
   }
 
   getDisable<TAction extends string>(

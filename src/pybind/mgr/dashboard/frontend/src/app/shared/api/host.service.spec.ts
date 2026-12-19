@@ -146,4 +146,11 @@ describe('HostService', () => {
       expect(service.getHostsTotalMemoryBytes([{ memory_total_kb: 'bad' }])).toBeUndefined();
     });
   });
+
+  it('should return the total number of CPU cores of a host', () => {
+    expect(service.getTotalCpuCores({ cpu_count: 2, cpu_cores: 24 })).toBe(48);
+    expect(service.getTotalCpuCores({ cpu_count: '1', cpu_cores: '8' })).toBe(8);
+    expect(service.getTotalCpuCores({ cpu_cores: 24 })).toBeUndefined();
+    expect(service.getTotalCpuCores(undefined)).toBeUndefined();
+  });
 });
