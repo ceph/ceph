@@ -8,6 +8,7 @@ import subprocess
 import socket
 import time
 import os
+import errno
 import io
 import string
 import sys
@@ -6268,18 +6269,25 @@ def test_persistent_topic_dump_pagination():
     assert len([count for count in entries_per_shard if count > 0]) > 1
 
     # a marker that is not "<shard>#<queue marker>", a shard that does not
-    # exist, a position that is not a queue marker, and a position that the
-    # shard does not hold, are all rejected
+    # exist, and a position that is not a queue marker, are all rejected
     for bad_marker in ['0',
                        'not-a-marker',
                        str(num_shards) + '#',
                        '-1#',
                        'shard#',
-                       '0#not-a-queue-marker',
-                       '0#0/99999999']:
+                       '0#not-a-queue-marker']:
         result = admin(['topic', 'dump', '--topic', topic_name,
                         '--marker', bad_marker], get_config_cluster())
         assert result[1] != 0, 'marker "' + bad_marker + '" was not rejected'
+
+    # find a shard with events, since shard 0 can be empty
+    shard_with_entries = next(shard for shard, count
+                              in enumerate(entries_per_shard) if count > 0)
+    bad_marker = str(shard_with_entries) + '#0/99999999'
+    result = admin(['topic', 'dump', '--topic', topic_name,
+                    '--marker', bad_marker], get_config_cluster())
+    assert result[1] == errno.EINVAL, \
+        'marker "' + bad_marker + '" was not rejected: ' + str(result[1])
 
     # cleanup
     s3_notification_conf.del_config()
