@@ -3766,12 +3766,10 @@ void Migrator::queue_lazy_cap_drain()
   if (lazy_cap_drain_queued)
     return;
   lazy_cap_drain_queued = true;
+  // via the timer, so the batch waits for mds_lock behind client requests
   double interval =
     g_conf().get_val<double>("mds_export_colocated_lazy_caps_interval");
-  if (interval > 0)
-    mds->timer.add_event_after(interval, new C_M_DrainLazyCaps(this));
-  else
-    mds->queue_waiter(new C_M_DrainLazyCaps(this));
+  mds->timer.add_event_after(interval, new C_M_DrainLazyCaps(this));
 }
 
 void Migrator::send_lazy_cap_import(CInode *in, Capability *cap,
@@ -3823,8 +3821,11 @@ void Migrator::drain_lazy_cap_imports()
   lazy_cap_drain_queued = false;
   uint64_t batch =
     g_conf().get_val<uint64_t>("mds_export_colocated_lazy_caps_batch");
+  auto end = ceph::mono_clock::now() + ceph::make_timespan(
+    g_conf().get_val<double>("mds_export_colocated_lazy_caps_slice"));
   uint64_t sent = 0;
-  while (sent < batch && !lazy_cap_queue.empty()) {
+  while (sent < batch && !lazy_cap_queue.empty() &&
+         (sent == 0 || ceph::mono_clock::now() < end)) {
     auto [in, client] = lazy_cap_queue.front();
     lazy_cap_queue.pop_front();
     auto p = lazy_cap_peers.find({in, client});

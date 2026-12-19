@@ -150,8 +150,25 @@ options:
 - name: mds_export_colocated_lazy_caps_interval
   type: float
   level: dev
-  desc: Seconds between batches of lazily imported caps (0 = no wait)
-  default: 0
+  desc: Seconds between batches of lazily imported caps
+  long_desc: The rank's lock is free in between for client requests. With 0
+    the next batch still waits for the lock behind the requests already
+    waiting for it.
+  default: 0.005
+  min: 0
+  services:
+  - mds
+  see_also:
+  - mds_export_colocated_lazy_caps
+  flags:
+  - runtime
+- name: mds_export_colocated_lazy_caps_slice
+  type: float
+  level: dev
+  desc: Seconds a batch of lazily imported caps may hold the rank's lock
+  long_desc: A batch ends after mds_export_colocated_lazy_caps_batch caps or
+    after this time, whichever comes first.
+  default: 0.005
   services:
   - mds
   see_also:
