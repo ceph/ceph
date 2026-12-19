@@ -703,13 +703,20 @@ class LocalCephFSMount():
     def get_keyring_path(self):
         # This is going to end up in a config file, so use an absolute path
         # to avoid assumptions about daemons' pwd
-        keyring_path = "./client.{0}.keyring".format(self.client_id)
-        try:
-            os.stat(keyring_path)
-        except OSError:
-            return os.path.join(os.getcwd(), 'keyring')
-        else:
+        keyring_path = os.path.join(os.getcwd(),
+                                    f"client.{self.client_id}.keyring")
+        if os.path.exists(keyring_path):
             return keyring_path
+        # The cluster keyring holds client.admin and the clients that
+        # LocalContext added.  Any other client gets a file of its own:
+        # a test that writes the client's keyring to this path (e.g.
+        # TestSessionMap._configure_auth) must not overwrite the
+        # cluster keyring, or every later ceph command fails with EACCES.
+        shared_path = os.path.join(os.getcwd(), 'keyring')
+        with open(shared_path) as f:
+            if f"[client.{self.client_id}]" in f.read():
+                return shared_path
+        return keyring_path
 
     @property
     def _prefix(self):
