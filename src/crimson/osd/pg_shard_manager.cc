@@ -45,11 +45,17 @@ seastar::future<> PGShardManager::load_pgs(crimson::os::FuturizedStore& store)
 	    });
           });
 	} else if (coll.is_temp(&pgid)) {
-	  logger().warn(
-	    "found temp collection on crimson osd, should be impossible: {}",
-	    coll);
-	  ceph_assert(0 == "temp collection on crimson osd, should be impossible");
-	  return seastar::now();
+	  // The only TEMP collections crimson creates are seastore
+	  // cross-shard merge copies (e.g. 2.f_TEMP). One left after a
+	  // restart means the merge was not saved, and the original 2.f is
+	  // still intact, so delete the copy. The next READY makes a new one.
+	  logger().warn("load_pgs: removing leftover merge staging collection {}",
+	                coll);
+	  return this->with_remote_shard_state(
+	    shard_core,
+	    [coll, store_index](PerShardState &, ShardServices &shard_services) {
+	      return shard_services.remove_collection_fully(store_index, coll);
+	    });
 	} else {
 	  logger().warn("ignoring unrecognized collection: {}", coll);
 	  return seastar::now();
