@@ -691,6 +691,56 @@ TEST(formatter, ceph_json_guarded_input)
 }
 #endif
 
+TEST(formatter, ceph_json_nesting_limit)
+{
+  // depth levels of objects, arrays, or both alternating, around a 0:
+  const auto nested = [](size_t depth, bool objects, bool arrays) {
+    string open, close;
+    for (size_t level = 0; level < depth; ++level) {
+      if (objects && (!arrays || level % 2 == 0)) {
+        open += R"({"a":)";
+        close += '}';
+      } else {
+        open += '[';
+        close += ']';
+      }
+    }
+    return open + '0' + string(close.rbegin(), close.rend());
+  };
+
+  for (const size_t depth : {256uz, 257uz, 100000uz}) {
+    for (const auto& [objects, arrays] :
+           {pair {true, false}, pair {false, true}, pair {true, true}}) {
+      SCOPED_TRACE(depth);
+      const string json = nested(depth, objects, arrays);
+      for (const bool strict : {true, false}) {
+        expect_bounded_json(json, depth <= 256, {.validate_trailing_whitespace = strict});
+      }
+    }
+  }
+
+  // Runs that never close are refused too:
+  string objects_run;
+  for (size_t level = 0; level < 100000; ++level) {
+    objects_run += R"({"a":)";
+  }
+  for (const string& json : {string(100000, '['), objects_run}) {
+    expect_bounded_json(json, false, {});
+  }
+
+  // The JSONObj tree of an accepted document holds every level:
+  JSONParser parser;
+  assert_parse(parser, nested(256, true, false));
+  JSONObj *obj = &parser;
+  for (size_t level = 1; level < 256; ++level) {
+    obj = obj->find_obj("a");
+    ASSERT_NE(nullptr, obj) << level;
+  }
+  obj = obj->find_obj("a");
+  ASSERT_NE(nullptr, obj);
+  EXPECT_EQ("0", obj->get_data());
+}
+
 TEST(formatter, ceph_json_duplicate_metadata_compatibility)
 {
   // RGW validates duplicate metadata fields after parsing and names the field
