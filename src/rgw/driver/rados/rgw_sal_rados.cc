@@ -3152,7 +3152,9 @@ int RadosObject::list_parts(const DoutPrefixProvider* dpp, CephContext* cct,
 
     obj_part.part_number = part_iter.get_cur_part_id();
     obj_part.part_size = astate->accounted_size;
-
+    // obj_part is reused across parts: a part without a stored checksum
+    // must not report the previous part's
+    obj_part.cksum = rgw::cksum::Cksum();
     if (auto iter = astate->attrset.find(RGW_ATTR_CKSUM);
 	iter != astate->attrset.end()) {
           try {
