@@ -55,6 +55,23 @@ TODOs:
 """
 
 
+def _osd_claims_mon_command(tree, metadata):
+    """
+    Mock check_mon_command() for OsdIdClaims: return the given 'osd tree' and
+    the hostname of each OSD in metadata, fail for OSDs without metadata.
+    """
+    def check_mon_command(cmd, *args, **kwargs):
+        if cmd['prefix'] == 'osd tree':
+            return 0, tree, ''
+        if cmd['prefix'] == 'osd metadata':
+            hostname = metadata.get(str(cmd['id']))
+            if hostname is None:
+                raise MonCommandFailed(f'osd metadata failed: osd.{cmd["id"]} has no metadata')
+            return 0, json.dumps({'id': cmd['id'], 'hostname': hostname}), ''
+        raise AssertionError(f'unexpected mon command {cmd}')
+    return check_mon_command
+
+
 def assert_rm_daemon(cephadm: CephadmOrchestrator, prefix, host):
     dds: List[DaemonDescription] = wait(cephadm, cephadm.list_daemons(host=host))
     d_names = [dd.name() for dd in dds if dd.name().startswith(prefix)]
@@ -1563,11 +1580,142 @@ class TestCephadm(object):
             "stray": []
         }
         json_out = json.dumps(dict_out)
-        _mon_cmd.return_value = (0, json_out, '')
+
+        # no OSD metadata: the host comes from the CRUSH tree
+        def mon_cmd(cmd, *args, **kwargs):
+            if cmd['prefix'] == 'osd metadata':
+                return -errno.ENOENT, '', 'osd.0 has no metadata'
+            return 0, json_out, ''
+
+        _mon_cmd.side_effect = mon_cmd
         osd_claims = OsdIdClaims(cephadm_module)
         assert osd_claims.get() == {'host1': ['0']}
         assert osd_claims.filtered_by_host('host1') == ['0']
         assert osd_claims.filtered_by_host('host1.domain.com') == ['0']
+
+    @pytest.mark.parametrize(
+        "buckets, osds, metadata, expected",
+        [
+            # https://tracker.ceph.com/issues/84501
+            # host bucket named differently from the host, metadata has the real hostname
+            (
+                [(-1, 'default', 'root', [-3]), (-3, 'host1_hdd', 'host', [0])],
+                [0],
+                {'0': 'host1'},
+                {'host1': ['0']},
+            ),
+            # FQDN in the metadata
+            (
+                [(-1, 'default', 'root', [-3]), (-3, 'host1_hdd', 'host', [0])],
+                [0],
+                {'0': 'host1.domain.com'},
+                {'host1': ['0']},
+            ),
+            # one host in two CRUSH roots under two bucket names
+            (
+                [(-1, 'default', 'root', [-3]), (-3, 'host1_hdd', 'host', [0]),
+                 (-2, 'jbod', 'root', [-4]), (-4, 'host1_jbod', 'host', [5])],
+                [0, 5],
+                {'0': 'host1', '5': 'host1'},
+                {'host1': ['0', '5']},
+            ),
+            # OSDs under an intermediate bucket, no metadata: walk up to the host,
+            # never claim the bucket id
+            (
+                [(-1, 'default', 'root', [-3]), (-3, 'host1', 'host', [-5]),
+                 (-5, 'host1_dg1', 'diskgroup', [0, 1])],
+                [0, 1],
+                {},
+                {'host1': ['0', '1']},
+            ),
+            # host with both a direct OSD and an intermediate bucket
+            (
+                [(-1, 'default', 'root', [-3]), (-3, 'host1', 'host', [2, -5]),
+                 (-5, 'host1_dg1', 'diskgroup', [0])],
+                [2, 0],
+                {},
+                {'host1': ['2', '0']},
+            ),
+            # both problems at once, metadata wins
+            (
+                [(-1, 'default', 'root', [-3]), (-3, 'host1_hdd', 'host', [-5]),
+                 (-5, 'host1_dg1', 'diskgroup', [0])],
+                [0],
+                {'0': 'host1'},
+                {'host1': ['0']},
+            ),
+            # OSDs of two hosts
+            (
+                [(-1, 'default', 'root', [-3, -4]), (-3, 'host1_hdd', 'host', [0]),
+                 (-4, 'host2_hdd', 'host', [3])],
+                [0, 3],
+                {'0': 'host1', '3': 'host2'},
+                {'host1': ['0'], 'host2': ['3']},
+            ),
+            # OSD linked twice in the tree
+            (
+                [(-1, 'default', 'root', [-3]), (-3, 'host1', 'host', [0])],
+                [0, 0],
+                {'0': 'host1'},
+                {'host1': ['0']},
+            ),
+            # no metadata and no host bucket above the OSD: nothing to claim
+            (
+                [(-1, 'default', 'root', [0])],
+                [0],
+                {},
+                {},
+            ),
+        ]
+    )
+    def test_find_destroyed_osds_crush_layouts(self, cephadm_module, buckets, osds, metadata, expected):
+        nodes = [
+            {'id': _id, 'name': name, 'type': _type, 'children': children}
+            for _id, name, _type, children in buckets
+        ] + [
+            {'id': _id, 'name': f'osd.{_id}', 'type': 'osd', 'status': 'destroyed', 'exists': 1}
+            for _id in osds
+        ]
+        tree = json.dumps({'nodes': nodes, 'stray': []})
+
+        # the mgr's copy of the OSD metadata holds the CRUSH host bucket as the
+        # hostname, so it must not be used
+        with mock.patch.object(cephadm_module, 'check_mon_command',
+                               side_effect=_osd_claims_mon_command(tree, metadata)), \
+                mock.patch.object(cephadm_module, 'get_metadata',
+                                  return_value={'hostname': 'crush_bucket'}):
+            osd_claims = OsdIdClaims(cephadm_module)
+        assert osd_claims.get() == expected
+        for host, osd_ids in expected.items():
+            assert osd_claims.filtered_by_host(host) == osd_ids
+            assert osd_claims.filtered_by_host(f'{host}.domain.com') == osd_ids
+
+    @mock.patch("cephadm.serve.CephadmServe._run_cephadm", _run_cephadm('{}'))
+    @mock.patch('cephadm.services.osd.OSDService.create_single_host')
+    def test_create_from_spec_reuses_destroyed_id(self, _create_single_host, cephadm_module):
+        # https://tracker.ceph.com/issues/84501
+        # the host bucket is named differently and the OSD sits under an
+        # intermediate bucket: the destroyed id must still reach ceph-volume
+        tree = json.dumps({
+            'nodes': [
+                {'id': -1, 'name': 'default', 'type': 'root', 'children': [-3]},
+                {'id': -3, 'name': 'test_hdd', 'type': 'host', 'children': [-5]},
+                {'id': -5, 'name': 'test_dg1', 'type': 'diskgroup', 'children': [7]},
+                {'id': 7, 'name': 'osd.7', 'type': 'osd', 'status': 'destroyed', 'exists': 1},
+            ],
+            'stray': [],
+        })
+        _create_single_host.side_effect = async_side_effect('done')
+        with with_host(cephadm_module, 'test'):
+            dg = DriveGroupSpec(service_id='foo', placement=PlacementSpec(host_pattern='test'),
+                                data_devices=DeviceSelection(paths=['/dev/sdb']))
+            with mock.patch.object(cephadm_module, 'check_mon_command',
+                                   side_effect=_osd_claims_mon_command(tree, {'7': 'test'})):
+                cephadm_module.osd_service.create_from_spec(dg, force_apply=True)
+        _create_single_host.assert_called_once()
+        cmds = _create_single_host.call_args.args[2]
+        assert any('--osd-ids 7' in cmd for cmd in cmds), cmds
+        assert _create_single_host.call_args.kwargs['replace_osd_ids'] == ['7']
 
     @pytest.mark.parametrize(
         "ceph_services, cephadm_daemons, strays_expected, metadata",

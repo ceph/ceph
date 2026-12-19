@@ -565,14 +565,62 @@ class OsdIdClaims(object):
             logger.exception(f'Cannot decode JSON: \'{out}\'')
             return
 
-        nodes = tree.get('nodes', {})
+        nodes = tree.get('nodes', [])
+        parents: Dict[int, Dict[str, Any]] = {}
         for node in nodes:
-            if node.get('type') == 'host':
-                self.osd_host_map.update(
-                    {node.get('name'): [str(_id) for _id in node.get('children', list())]}
-                )
+            for child_id in node.get('children', []):
+                parents.setdefault(child_id, node)
+
+        for node in nodes:
+            osd_id = node.get('id', -1)
+            if node.get('type') != 'osd' or osd_id < 0:
+                continue
+            host = self._get_osd_host(osd_id, parents)
+            if not host:
+                logger.warning(f'Cannot find the host of destroyed osd.{osd_id}, '
+                               'its id will not be reused')
+                continue
+            osd_ids = self.osd_host_map.setdefault(host, [])
+            if str(osd_id) not in osd_ids:
+                osd_ids.append(str(osd_id))
         if self.osd_host_map:
             self.mgr.log.info(f"Found osd claims -> {self.osd_host_map}")
+
+    def _get_osd_host(self, osd_id: int, parents: Dict[int, Dict[str, Any]]) -> Optional[str]:
+        """
+        Return the bare name of the host a destroyed OSD ran on.
+
+        The monitor keeps the OSD metadata when an OSD is destroyed and it
+        holds the hostname the OSD reported, whatever the CRUSH buckets are
+        called. The mgr's copy of the metadata can't be used here, as the mgr
+        replaces the hostname of an OSD with the name of its CRUSH host
+        bucket. Without metadata, fall back to the name of the nearest CRUSH
+        ancestor of type 'host'.
+        """
+        hostname = self._get_reported_hostname(osd_id)
+        if not hostname:
+            seen: Set[int] = set()
+            parent = parents.get(osd_id)
+            while parent is not None and parent['id'] not in seen:
+                if parent.get('type') == 'host':
+                    hostname = parent.get('name')
+                    break
+                seen.add(parent['id'])
+                parent = parents.get(parent['id'])
+        return hostname.split('.')[0] if hostname else None
+
+    def _get_reported_hostname(self, osd_id: int) -> Optional[str]:
+        try:
+            ret, out, err = self.mgr.check_mon_command({
+                'prefix': 'osd metadata',
+                'id': osd_id,
+                'format': 'json'
+            })
+            hostname = json.loads(out).get('hostname')
+        except (MonCommandFailed, ValueError, AttributeError) as e:
+            logger.debug(f'Cannot get the metadata of osd.{osd_id}: {e}')
+            return None
+        return hostname if isinstance(hostname, str) else None
 
     def get(self) -> Dict[str, List[str]]:
         return self.osd_host_map
