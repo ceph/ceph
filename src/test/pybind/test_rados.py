@@ -998,6 +998,23 @@ class TestIoctx(object):
         eq(retval[0], payload)
         eq(sys.getrefcount(comp), 2)
 
+    def test_aio_read_no_cb(self):
+        payload = b"bar\000frob"
+        self.ioctx.write("foo", payload)
+        for _ in range(10):
+            comp = self.ioctx.aio_read("foo", len(payload), 0)
+            comp.wait_for_complete_and_cb()
+            eq(len(payload), comp.get_return_value())
+        eq([], self.ioctx.complete_completions)
+
+    def test_aio_read_cb_raises(self):
+        self.ioctx.write("foo", b"bar")
+        def cb(_, buf):
+            raise RuntimeError("from the callback")
+        comp = self.ioctx.aio_read("foo", 3, 0, cb)
+        comp.wait_for_complete_and_cb()
+        eq([], self.ioctx.complete_completions)
+
     @pytest.mark.wait
     def test_aio_read_wait_for_complete_and_cb(self):
         # use wait_for_complete_and_cb(), verify retval[0] is
