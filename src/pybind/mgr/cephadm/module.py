@@ -392,6 +392,18 @@ class CephadmOrchestrator(orchestrator.Orchestrator, MgrModule):
             desc='Automatically convert image tags to image digest to ensure that all daemons use the same image'
         ),
         Option(
+            'image_pull_policy',
+            type='str',
+            default='always',
+            enum_allowed=['always', 'if-not-present', 'never'],
+            desc='When cephadm pulls container images from the registry',
+            long_desc='always: pull to resolve an image tag to its digest and before '
+                      'an upgrade, as before. if-not-present: use the image already '
+                      'on the host when it has the target digest or image ID, and '
+                      'pull only otherwise. never: do not pull; fail if the image is '
+                      'not on the host. For air-gapped clusters and preloaded images.'
+        ),
+        Option(
             'config_checks_enabled',
             type='bool',
             default=False,
@@ -803,6 +815,7 @@ class CephadmOrchestrator(orchestrator.Orchestrator, MgrModule):
             self.registry_password: Optional[str] = None
             self.registry_insecure: bool = False
             self.use_repo_digest = True
+            self.image_pull_policy = 'always'
             self.config_checks_enabled = False
             self.check_mtu_on_host_add = False
             self.default_registry = ''
@@ -3857,9 +3870,12 @@ Then run the following:
         return self.mgr_service.get_active_daemon(self.cache.get_daemons_by_type('mgr'))
 
     def get_active_mgr_digests(self) -> List[str]:
-        digests = self.mgr_service.get_active_daemon(
-            self.cache.get_daemons_by_type('mgr')).container_image_digests
-        return digests if digests else []
+        dd = self.mgr_service.get_active_daemon(self.cache.get_daemons_by_type('mgr'))
+        digests = [d for d in (dd.container_image_digests or []) if d]
+        if not digests and dd.container_image_id:
+            # an image without a repo digest is known by its ID
+            return [dd.container_image_id.replace('sha256:', '')]
+        return digests
 
     def _schedule_daemon_action(self, daemon_name: str, action: str, force: bool = False) -> str:
         dd = self.cache.get_daemon(daemon_name)

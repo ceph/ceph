@@ -129,6 +129,38 @@ Optional tuning (per-host pull timeout in seconds, default 7200):
    ceph config set mgr mgr/cephadm/upgrade_prepull_timeout 7200
 
 
+Upgrading With Preloaded Images
+===============================
+
+By default cephadm contacts the registry to resolve the tag of the Ceph
+image to a digest when an upgrade starts, even when the image is already
+on the hosts. Clusters without registry access, or whose hosts get their
+images some other way (for example from a read-only Podman additional
+image store), can tell cephadm to use the local image:
+
+.. prompt:: bash #
+
+   ceph config set mgr mgr/cephadm/image_pull_policy if-not-present
+
+With ``if-not-present``, cephadm inspects the image on the host first and
+pulls only if it is missing or is not the target image. With ``never``,
+cephadm does not pull at all: an upgrade whose target image is missing on
+a host stops with the ``UPGRADE_FAILED_PULL`` health alert, and the image
+pre-pull is skipped. Load the image on that host and resume the upgrade.
+
+cephadm still checks that every host has the same image. It compares the
+image's repository digest with the target's, or, for an image that has
+no repository digest (one loaded with ``podman load``, for example), the
+image ID. With ``if-not-present`` or ``never`` and a tag as the upgrade
+target, a host that already has an image under that tag uses it, even if
+the tag now points to a newer image in the registry. To upgrade to an
+exact image, give its digest: ``--image <repo>@sha256:<digest>``.
+
+The option applies to the Ceph image. Other images, such as those of
+node-exporter or Prometheus, are not resolved to a digest this way: the
+container engine pulls them when a daemon is deployed, and only if they
+are missing.
+
 Starting the Upgrade
 ====================
 

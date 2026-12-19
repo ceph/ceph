@@ -26,6 +26,13 @@
   specify the schedule interval in weeks (e.g. ``2w``), in addition to the
   existing ``d``, ``h``, and ``m`` suffixes.
 
+* Cephadm: the new ``mgr/cephadm/image_pull_policy`` option (``always``,
+  ``if-not-present`` or ``never``) lets cephadm use container images that
+  are already on the hosts instead of pulling them from the registry, for
+  air-gapped clusters and preloaded images. The default, ``always``, keeps
+  the old behaviour. An upgrade now also accepts an image that has no
+  repository digest when its image ID matches the target.
+
 * Cephadm: ``ceph orch ls --export --last-success`` shows the last
   specification of each service that cephadm applied successfully. Plain
   ``ceph orch ls --export`` shows the most recently submitted specification,

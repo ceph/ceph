@@ -162,12 +162,11 @@ class DigestsStatusUpdater(DaemonStatusUpdater):
             )
             if not code:
                 image_digests = list(
-                    set(
-                        map(
-                            normalize_image_digest,
-                            out.strip()[1:-1].split(' '),
-                        )
-                    )
+                    {
+                        normalize_image_digest(d)
+                        for d in out.strip()[1:-1].split(' ')
+                        if d
+                    }
                 )
                 self.seen_digests[image_id] = image_digests
         val['container_image_digests'] = image_digests

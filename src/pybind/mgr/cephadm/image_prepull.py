@@ -58,7 +58,8 @@ class UpgradeImagePrePull:
         self._batch_hosts: List[str] = []
 
     def enabled(self) -> bool:
-        return bool(getattr(self.mgr, 'upgrade_prepull_image', False))
+        return (bool(getattr(self.mgr, 'upgrade_prepull_image', False))
+                and getattr(self.mgr, 'image_pull_policy', 'always') != 'never')
 
     def get_upgrade_scope_hosts(self, daemons: List[DaemonDescription]) -> List[str]:
         hosts = sorted({d.hostname for d in daemons if d.hostname})
@@ -396,6 +397,17 @@ class UpgradeImagePrePull:
 
         async def _pull_on_host(host: str) -> None:
             try:
+                if self.mgr.image_pull_policy == 'if-not-present':
+                    out, errs, code = await CephadmServe(self.mgr)._run_cephadm(
+                        host, '', 'inspect-image', [],
+                        image=target_image, no_fsid=True, error_ok=True)
+                    info = None if code else self._parse_pull_image_info(out)
+                    target_digests = (self.upgrade.upgrade_state.target_digests or []
+                                      if self.upgrade.upgrade_state else [])
+                    if self._inspect_info_matches_target_image(info, target_digests):
+                        logger.info('Upgrade: image %s already on host %s', target_image, host)
+                        results[host] = (0, info, '')
+                        return
                 await self._registry_login_if_needed(host)
                 logger.info('Upgrade: pulling image %s on host %s', target_image, host)
                 out, errs, code = await CephadmServe(self.mgr)._run_cephadm(

@@ -11,6 +11,7 @@ from cephadm.services.service_registry import service_registry
 
 import orchestrator
 from cephadm.image_prepull import (
+    _bare_sha256,
     PrePullBatchResult,
     UpgradeImagePrePull,
 )
@@ -517,11 +518,13 @@ class CephadmUpgrade:
             if not d.daemon_type:
                 continue
             if d.daemon_type in NON_CEPH_IMAGE_TYPES:
-                upgraded = any(dig in self.upgrade_state.target_digests
+                upgraded = any(dig in self._target_ids(self.upgrade_state.target_digests)
                                for dig in (d.deployed_by or []))
             else:
-                upgraded = any(dig in self.upgrade_state.target_digests
-                               for dig in (d.container_image_digests or []))
+                upgraded = (any(dig in self.upgrade_state.target_digests
+                                for dig in (d.container_image_digests or []))
+                            or (not self.upgrade_state.target_digests
+                                and self._daemon_matches_target_id(d)))
             completed_daemons.append((d.daemon_type, upgraded))
 
         done = len([True for completion in completed_daemons if completion[1]])
@@ -1708,6 +1711,29 @@ class CephadmUpgrade:
                 del self.mgr.health_checks[k]
         self.mgr.set_health_checks(self.mgr.health_checks)
 
+    def _image_matches_target(self, info: Dict[str, Any], target_digests: List[str]) -> bool:
+        if any(d in target_digests for d in info.get('repo_digests') or []):
+            return True
+        # an image without a repo digest (loaded from an archive, or in a
+        # read-only image store) is matched by its ID, the config digest
+        target_id = self.upgrade_state.target_id if self.upgrade_state else None
+        image_id = info.get('image_id')
+        return bool(not target_digests and target_id and image_id
+                    and _bare_sha256(image_id) == _bare_sha256(target_id))
+
+    def _target_ids(self, target_digests: Optional[List[str]]) -> List[str]:
+        # what the target is known by: its repo digests, or its image ID if
+        # it has none, as get_active_mgr_digests() reports the active mgr
+        if target_digests:
+            return target_digests
+        target_id = self.upgrade_state.target_id if self.upgrade_state else None
+        return [_bare_sha256(target_id)] if target_id else []
+
+    def _daemon_matches_target_id(self, d: DaemonDescription) -> bool:
+        target_id = self.upgrade_state.target_id if self.upgrade_state else None
+        return bool(target_id and d.container_image_id
+                    and _bare_sha256(d.container_image_id) == _bare_sha256(target_id))
+
     def _fail_upgrade(self, alert_id: str, alert: dict) -> None:
         assert alert_id in self.UPGRADE_ERRORS
         if not self.upgrade_state:
@@ -1979,6 +2005,8 @@ class CephadmUpgrade:
             # we are assuming any monitoring stack daemon is on the "correct" image already
             if (
                 (self.mgr.use_repo_digest and d.matches_digests(target_digests))
+                or (self.mgr.use_repo_digest and not target_digests
+                    and self._daemon_matches_target_id(d))
                 or (not self.mgr.use_repo_digest and d.matches_image_name(target_name))
                 or (d.daemon_type in NON_CEPH_IMAGE_TYPES)
             ):
@@ -1988,7 +2016,7 @@ class CephadmUpgrade:
                 # do deployed_by check using digest no matter what. We don't care
                 # what repo the image used to deploy the daemon was as long
                 # as the image content is correct
-                if any(d in target_digests for d in (d.deployed_by or [])):
+                if any(x in self._target_ids(target_digests) for x in (d.deployed_by or [])):
                     logger.debug('daemon %s.%s deployed by correct version' % (
                         d.daemon_type, d.daemon_id))
                     done += 1
@@ -2381,7 +2409,18 @@ class CephadmUpgrade:
                 out, errs, code = self.mgr.wait_async(CephadmServe(self.mgr)._run_cephadm(
                     d.hostname, '', 'inspect-image', [],
                     image=target_image, no_fsid=True, error_ok=True))
-            if code or not any(d in target_digests for d in json.loads(''.join(out)).get('repo_digests', [])):
+            if code or not self._image_matches_target(json.loads(''.join(out)), target_digests):
+                if self.mgr.image_pull_policy == 'never':
+                    self._fail_upgrade('UPGRADE_FAILED_PULL', {
+                        'severity': 'warning',
+                        'summary': 'Upgrade: target image not present',
+                        'count': 1,
+                        'detail': [
+                            '%s on host %s is missing or is not the target image, '
+                            'and mgr/cephadm/image_pull_policy is never' % (
+                                target_image, d.hostname)],
+                    })
+                    return
                 logger.info('Upgrade: Pulling %s on %s' % (target_image,
                                                            d.hostname))
                 self.upgrade_info_str = 'Pulling %s image on host %s' % (
@@ -2401,7 +2440,7 @@ class CephadmUpgrade:
                     })
                     return
                 r = json.loads(''.join(out))
-                if not any(d in target_digests for d in r.get('repo_digests', [])):
+                if not self._image_matches_target(r, target_digests):
                     logger.info('Upgrade: image %s pull on %s got new digests %s (not %s), restarting' % (
                         target_image, d.hostname, r['repo_digests'], target_digests))
                     self.upgrade_info_str = 'Image %s pull on %s got new digests %s (not %s), restarting' % (
@@ -2879,6 +2918,8 @@ class CephadmUpgrade:
                 continue
             if (
                 (self.mgr.use_repo_digest and d.matches_digests(target_digests))
+                or (self.mgr.use_repo_digest and not target_digests
+                    and self._daemon_matches_target_id(d))
                 or (not self.mgr.use_repo_digest and d.matches_image_name(target_name))
             ):
                 continue
@@ -2961,7 +3002,9 @@ class CephadmUpgrade:
 
         first = False
         first_host: Optional[str] = None
-        need_metadata = not target_id or not target_version or not target_digests
+        # an image without a repo digest is identified by its ID, already known
+        need_metadata = (not target_id or not target_version
+                         or (not target_digests and self.mgr.image_pull_policy == 'always'))
         if need_metadata:
             # Serial pull on one host is the source of target metadata. Pre-pull
             # then distributes self.target_image (digest by default) in batches.
@@ -3081,7 +3124,7 @@ class CephadmUpgrade:
                 # (e.g. nvmeof) get real upgrades and must respect the limit.
                 redeploy_only_types = [t for t in NON_CEPH_IMAGE_TYPES
                                        if t not in SUPPORTED_UPGRADE_DAEMON_TYPE_FILTER_TYPES]
-                if any(d in target_digests for d in self.mgr.get_active_mgr_digests()):
+                if any(d in self._target_ids(target_digests) for d in self.mgr.get_active_mgr_digests()):
                     if daemon_type not in redeploy_only_types and daemon_type != 'mgr':
                         continue
                 else:
@@ -3104,7 +3147,7 @@ class CephadmUpgrade:
             # The idea here is to upgrade the mointoring daemons after the mgr is done upgrading as
             # that means cephadm and the dashboard modules themselves have been upgraded
             if daemon_type == 'mgr' or daemon_type in MONITORING_STACK_TYPES:
-                if any(d in target_digests for d in self.mgr.get_active_mgr_digests()):
+                if any(d in self._target_ids(target_digests) for d in self.mgr.get_active_mgr_digests()):
                     need_upgrade_names = [d[0].name() for d in need_upgrade] + \
                         [d[0].name() for d in need_upgrade_deployer]
                     dds = [d for d in self.mgr.cache.get_daemons_by_type(
@@ -3122,7 +3165,7 @@ class CephadmUpgrade:
                 # This needs to be handled differently than the monitoring daemons as the nvmeof daemon,
                 # which falls in this category, relies on the mons being upgraded as well. This block
                 # sets these daemon types to be upgraded only when all ceph image daemons have been upgraded
-                if any(d in target_digests for d in self.mgr.get_active_mgr_digests()):
+                if any(d in self._target_ids(target_digests) for d in self.mgr.get_active_mgr_digests()):
                     ceph_daemons = [d for d in self.mgr.cache.get_daemons() if d.daemon_type in CEPH_IMAGE_TYPES]
                     _, n1, n2, __ = self._detect_need_upgrade(ceph_daemons, target_digests, target_image)
                     if not n1 and not n2:
@@ -3142,7 +3185,7 @@ class CephadmUpgrade:
                         # don't upgrade if ceph image daemons are not yet fully upgraded.
                         need_upgrade_deployer = []
 
-            if any(d in target_digests for d in self.mgr.get_active_mgr_digests()):
+            if any(d in self._target_ids(target_digests) for d in self.mgr.get_active_mgr_digests()):
                 # only after the mgr itself is upgraded can we expect daemons to have
                 # deployed_by == target_digests
                 need_upgrade += need_upgrade_deployer
