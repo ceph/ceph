@@ -188,7 +188,8 @@ class Module(orchestrator.OrchestratorClientMixin, MgrModule):
                    'name=group_name,type=CephString,req=false '
                    'name=access_level,type=CephString,req=false '
                    'name=tenant_id,type=CephString,req=false '
-                   'name=allow_existing_id,type=CephBool,req=false ',
+                   'name=allow_existing_id,type=CephBool,req=false '
+                   'name=key_type,type=CephString,req=false,positional=false ',
             'desc': "Allow a cephx auth ID access to a subvolume",
             'perm': 'rw'
         },
@@ -880,6 +881,7 @@ class Module(orchestrator.OrchestratorClientMixin, MgrModule):
                                            group_name=cmd.get('group_name', None),
                                            access_level=cmd.get('access_level', 'rw'),
                                            tenant_id=cmd.get('tenant_id', None),
+                                           key_type=cmd.get('key_type', None),
                                            allow_existing_id=cmd.get('allow_existing_id', False))
 
     @mgr_cmd_wrap

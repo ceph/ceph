@@ -615,9 +615,15 @@ the read/read-write access to file system subvolumes:
 
 .. prompt:: bash #
 
-   ceph fs subvolume authorize <vol_name> <sub_name> <auth_id> [--group_name=<group_name>] [--access_level=<access_level>]
+   ceph fs subvolume authorize <vol_name> <sub_name> <auth_id> [--group_name=<group_name>] [--access_level=<access_level>] [--key-type=<key_type>]
 
 The ``<access_level>`` option takes either ``r`` or ``rw`` as a value.
+
+The ``<key_type>`` option selects the type of CephX key (for example,
+``aes256k`` or ``aes``) to generate for the auth ID. It defaults to the
+cluster's ``auth_preferred_cipher``. It is used only when the auth ID is
+created by this command and is ignored for an auth ID that already exists. See
+:ref:`cephx-upgrade` and :ref:`cephx-older-kernel-clients`.
 
 De-authorizing CephX Auth IDs
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
