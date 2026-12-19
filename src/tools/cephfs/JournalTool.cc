@@ -816,6 +816,33 @@ int JournalTool::recover_dentries(
 
     dout(4) << "inspecting lump " << frag_oid.name << dendl;
 
+    // With --alternate-pool, the root directory of the other pool can have
+    // a fragment tree that is not the fragment tree of the journal, and
+    // the recovery file system reads only the leaves of the other pool.
+    // Write the entries of a lump of the root into the leaf of the other
+    // pool that contains the frag of the lump. Read the input pool with
+    // the frag of the journal.
+    object_t out_oid = frag_oid;
+    if (other_pool && frag.ino == CEPH_INO_ROOT) {
+      fragtree_t output_dirfragtree;
+      object_t root_oid = InodeStore::get_object_name(CEPH_INO_ROOT,
+                                                      frag_t(), ".inode");
+      r = read_output_dirfragtree(root_oid.name, &output_dirfragtree);
+      if (r < 0) {
+        return r;
+      }
+      frag_t leaf = output_dirfragtree[frag.frag.value()];
+      if (!leaf.contains(frag.frag)) {
+        derr << "dirfrag " << frag_oid.name << " of the journal is larger "
+             << "than the dirfrag " << leaf << " of the root in the other "
+             << "pool: cannot write its entries" << dendl;
+        return -EINVAL;
+      }
+      out_oid = InodeStore::get_object_name(frag.ino, leaf, "");
+      dout(4) << "writing lump " << frag_oid.name << " into frag object "
+              << out_oid.name << " of the other pool" << dendl;
+    }
+
 
     // We will record old fnode version for use in hard link handling
     // If we don't read an old fnode, take version as zero and write in
@@ -865,26 +892,26 @@ int JournalTool::recover_dentries(
         // or has no fnode, write the fnode of the journal: the MDS does
         // not load a dirfrag with no fnode.
         bufferlist output_fnode_bl;
-        r = output.omap_get_header(frag_oid.name, &output_fnode_bl);
+        r = output.omap_get_header(out_oid.name, &output_fnode_bl);
         if (r == 0 && output_fnode_bl.length() > 0) {
-          dout(4) << "keeping fnode of frag object " << frag_oid.name
+          dout(4) << "keeping fnode of frag object " << out_oid.name
                   << " in the other pool" << dendl;
         } else if (r == 0 || r == -ENOENT) {
           dout(4) << "writing fnode to omap header" << dendl;
-          r = output.omap_set_header(frag_oid.name, fnode_bl);
+          r = output.omap_set_header(out_oid.name, fnode_bl);
         } else {
           derr << "failed to read OMAP header from directory fragment "
-               << frag_oid.name << " in the other pool: "
+               << out_oid.name << " in the other pool: "
                << cpp_strerror(r) << dendl;
           return r;
         }
       } else {
         dout(4) << "writing fnode to omap header" << dendl;
-        r = output.omap_set_header(frag_oid.name, fnode_bl);
+        r = output.omap_set_header(out_oid.name, fnode_bl);
       }
       if (r != 0) {
         derr << "Failed to write fnode for frag object "
-             << frag_oid.name << dendl;
+             << out_oid.name << dendl;
         return r;
       }
     }
@@ -918,20 +945,22 @@ int JournalTool::recover_dentries(
 
     // Perform bulk read of existing dentries
     std::map<std::string, bufferlist> read_vals;
+    const object_t *read_oid = &frag_oid;
     r = input.omap_get_vals_by_keys(frag_oid.name, read_keys, &read_vals);
     if (r == -ENOENT && other_pool) {
-      r = output.omap_get_vals_by_keys(frag_oid.name, read_keys, &read_vals);
+      read_oid = &out_oid;
+      r = output.omap_get_vals_by_keys(out_oid.name, read_keys, &read_vals);
       if (r == -ENOENT && frag.ino < MDS_INO_SYSTEM_BASE) {
         // Neither pool has the dirfrag object (for example with --dry-run):
         // there are no existing dentries.
-        dout(4) << "no frag object " << frag_oid.name
+        dout(4) << "no frag object " << out_oid.name
                 << " in either pool, no existing dentries" << dendl;
         r = 0;
       }
     }
     if (r != 0) {
       derr << "unexpected error reading fragment object "
-           << frag_oid.name << ": " << cpp_strerror(r) << dendl;
+           << read_oid->name << ": " << cpp_strerror(r) << dendl;
       return r;
     }
 
@@ -999,7 +1028,7 @@ int JournalTool::recover_dentries(
 
       if ((other_pool || write_dentry) && !dry_run) {
         dout(4) << "writing i dentry " << key << " into frag "
-          << frag_oid.name << dendl;
+          << out_oid.name << dendl;
         dout(20) << " dnfirst = " << fb.dnfirst << dendl;
         if (!fb.alternate_name.empty()) {
           bufferlist bl, b64;
@@ -1069,7 +1098,7 @@ int JournalTool::recover_dentries(
 
       if ((other_pool || write_dentry) && !dry_run) {
         dout(4) << "writing L dentry " << key << " into frag "
-          << frag_oid.name << dendl;
+          << out_oid.name << dendl;
 
         // Compose: Dentry format is dnfirst, [I|L], ino, d_type, alternate_name
         bufferlist dentry_bl;
@@ -1131,9 +1160,9 @@ int JournalTool::recover_dentries(
 
     // Write back any new/changed dentries
     if (!write_vals.empty()) {
-      r = output.omap_set(frag_oid.name, write_vals);
+      r = output.omap_set(out_oid.name, write_vals);
       if (r != 0) {
-	derr << "error writing dentries to " << frag_oid.name
+	derr << "error writing dentries to " << out_oid.name
 	     << ": " << cpp_strerror(r) << dendl;
 	return r;
       }
@@ -1141,9 +1170,9 @@ int JournalTool::recover_dentries(
 
     // remove any null dentries
     if (!null_vals.empty()) {
-      r = output.omap_rm_keys(frag_oid.name, null_vals);
+      r = output.omap_rm_keys(out_oid.name, null_vals);
       if (r != 0) {
-	derr << "error removing dentries from " << frag_oid.name
+	derr << "error removing dentries from " << out_oid.name
 	  << ": " << cpp_strerror(r) << dendl;
 	return r;
       }
