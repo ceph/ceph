@@ -31,10 +31,12 @@
 #include "LRUSet.h"
 
 #include <cstdint>
+#include <functional>
 #include <iostream>
 #include <list>
 #include <map>
 #include <string>
+#include <string_view>
 #include <unordered_set>
 
 namespace ceph {
@@ -126,12 +128,29 @@ struct LogEntry {
   clog_type prio;
   std::string msg;
   std::string channel;
+  /**
+   * The machine-readable form of msg, for consumers of the log that act on
+   * its content, e.g. ceph-mgr modules; empty if the entry has none. It is
+   * a JSON object made by make_payload():
+   *
+   *   {"type": <type>, "data": {...}}
+   *
+   * where type names the kind of message and the layout of data. Fields
+   * are only ever added to the data of a type; an incompatible layout gets
+   * a new type. msg remains the text of the entry.
+   */
+  std::string payload;
 
   LogEntry() : seq(0), prio(CLOG_DEBUG) {}
 
   LogEntryKey key() const { return LogEntryKey(rank, stamp, seq); }
 
   void log_to_syslog(std::string level, std::string facility) const;
+
+  /// a payload of the given type, its data being what dump_data() dumps
+  static std::string make_payload(
+    std::string_view type,
+    const std::function<void(ceph::Formatter*)>& dump_data);
 
   void encode(ceph::buffer::list& bl, uint64_t features) const;
   void decode(ceph::buffer::list::const_iterator& bl);
