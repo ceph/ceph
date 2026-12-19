@@ -170,7 +170,8 @@ public:
     // The placeholder is visible to concurrent transactions (it is added to
     // the read set and, for the direct extent, linked into the LBA tree), so
     // mirror it in the laddr index; the retire commit erases it again.
-    // Non-indexed types and shadow copies are skipped by laddr_index_insert.
+    // Extents that are not is_laddr_indexed() and shadow copies are skipped
+    // by laddr_index_insert.
     laddr_index_insert(laddr, ext);
     retire_extent(t, ext);
     return ext;
@@ -790,16 +791,7 @@ public:
 
   // laddr index: laddr -> cached metadata extent, to skip the LBA walk.
   // Any change to the mapping invalidates the extent, so a valid entry is safe.
-  static constexpr bool is_laddr_indexed(extent_types_t type) {
-    switch (type) {
-    case extent_types_t::COLL_BLOCK:
-    case extent_types_t::ONODE_BLOCK_STAGED:
-    case extent_types_t::LOG_NODE:
-      return true;
-    default:
-      return false;
-    }
-  }
+  // LogicalCachedExtent::is_laddr_indexed() selects the extents in the index.
 
   // Returns the indexed extent at laddr viewable by t, or null if it isn't
   // indexed or t retired it.
@@ -807,7 +799,7 @@ public:
     Transaction &t,
     extent_types_t type,
     laddr_t laddr) {
-    if (!is_laddr_indexed(type)) {
+    if (!LogicalCachedExtent::can_be_laddr_indexed(type)) {
       return get_extent_iertr::make_ready_future<CachedExtentRef>();
     }
     auto it = laddr_index.find(laddr);
@@ -819,19 +811,23 @@ public:
     // retired (laddr_index_erase), both of which run before the extent is
     // invalidated. So a linked extent is always valid.
     assert(extent.is_valid());
-    assert(extent.get_type() == type);
     // Pending extents are transaction-local and must never be in the shared
     // index; insert/replace only link stable (CLEAN/DIRTY) extents.
     assert(extent.is_stable());
     if (!extent.maybe_get_transactional_view(t)) {
-      // t retired it
+      // t retired it. The retired extent stays linked until t commits, and
+      // t may already have a new extent of another type at this laddr: an
+      // omap root merge can allocate the new root at the laddr of a node
+      // that it removed. So check the type only for an extent t can see.
       return get_extent_iertr::make_ready_future<CachedExtentRef>();
     }
+    assert(extent.get_type() == type);
     ++get_by_ext(get_by_src(stats.laddr_index_hits_by_src_ext, t.get_src()), type);
     return get_extent_viewable_by_trans(t, CachedExtentRef(&extent));
   }
 
-  // Links a stable extent into the index. Called on a read-path lookup miss,
+  // Links a stable extent for which is_laddr_indexed() is true into the
+  // index; other extents are skipped. Called on a read-path lookup miss,
   // on fresh-extent commit, and when building an absent retire-by-paddr
   // placeholder (retire_absent_extent_addr) so it is visible to concurrent
   // lookups by laddr and erased again on the retire commit. Mutations update
@@ -842,13 +838,16 @@ public:
   //
   // Invariant: while an extent is linked into the index, its key is get_laddr().
   void laddr_index_insert(laddr_t laddr, CachedExtentRef extent) {
-    if (!is_laddr_indexed(extent->get_type()) ||
+    if (!LogicalCachedExtent::can_be_laddr_indexed(extent->get_type()) ||
         extent->is_shadow_extent() ||
         !extent->is_valid() ||
         !extent->is_stable()) {
       return;
     }
     auto &lext = static_cast<LogicalCachedExtent&>(*extent);
+    if (!lext.is_laddr_indexed()) {
+      return;
+    }
     assert(lext.get_laddr() == laddr);
     if (lext.laddr_index_hook.is_linked()) {
       assert(&*laddr_index.find(laddr) == &lext);
@@ -860,17 +859,24 @@ public:
   }
 
   // On mutation commit: point the index entry from prev to next.
-  // An is_laddr_indexed extent only reaches commit_replace_extent after being
-  // read via read_extent, which links the stable extent into the index on an
-  // LBA-walk miss. So prev is always linked here.
+  // An is_laddr_indexed() extent only reaches commit_replace_extent after
+  // being read via read_extent, which links the stable extent into the index
+  // on an LBA-walk miss, or after it committed as a fresh or existing extent.
+  // So prev is always linked here. next is a copy of prev, so it is indexed too.
   void laddr_index_replace(CachedExtentRef next, CachedExtentRef prev) {
     // Shadow copies are never indexed (see laddr_index_insert).
-    if (!is_laddr_indexed(prev->get_type()) || prev->is_shadow_extent()) {
+    if (!LogicalCachedExtent::can_be_laddr_indexed(prev->get_type()) ||
+        prev->is_shadow_extent()) {
       return;
     }
     auto &lprev = static_cast<LogicalCachedExtent&>(*prev);
-    assert(lprev.laddr_index_hook.is_linked());
     auto &lnext = static_cast<LogicalCachedExtent&>(*next);
+    assert(lnext.is_laddr_indexed() == lprev.is_laddr_indexed());
+    if (!lprev.is_laddr_indexed()) {
+      assert(!lprev.laddr_index_hook.is_linked());
+      return;
+    }
+    assert(lprev.laddr_index_hook.is_linked());
     assert(!lnext.laddr_index_hook.is_linked());
     assert(lnext.get_laddr() == lprev.get_laddr());
     lprev.laddr_index_hook.unlink();
@@ -884,13 +890,23 @@ public:
   // so a retired indexed extent should be linked; assert it, but guard the
   // unlink so release builds stay safe.
   void laddr_index_erase(CachedExtentRef ref) {
-    if (!is_laddr_indexed(ref->get_type()) || ref->is_shadow_extent()) {
+    if (!LogicalCachedExtent::can_be_laddr_indexed(ref->get_type()) ||
+        ref->is_shadow_extent()) {
       return;
     }
     auto &lref = static_cast<LogicalCachedExtent&>(*ref);
+    if (!lref.is_laddr_indexed()) {
+      assert(!lref.laddr_index_hook.is_linked());
+      return;
+    }
     assert(lref.laddr_index_hook.is_linked());
     // O(1), no laddr re-hash
     lref.laddr_index_hook.unlink();
+  }
+
+  // For tests. O(n): the auto_unlink hooks do not allow a constant-time size.
+  size_t get_laddr_index_size() const {
+    return laddr_index.size();
   }
 
   void laddr_index_clear() {

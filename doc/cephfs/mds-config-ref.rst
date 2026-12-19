@@ -79,6 +79,27 @@ feature and a worked example.
 .. confval:: mds_dmclock_weight
 .. confval:: mds_dmclock_limit
 
+.. _mds-metadata-heavy-workloads:
+
+Metadata-heavy workloads
+==========================
+
+Workloads with many small files or heavy metadata churn (create/unlink/rename,
+xattr and directory operations) can exceed the defaults tuned for general-purpose file systems. If MDS memory pressure, slow requests, or eviction storms
+appear under this load, consider:
+
+- Running multiple active MDS ranks (see :ref:`cephfs-multimds`) so metadata is
+  sharded across ranks.
+- Raising :confval:`mds_cache_memory_limit` and related cache controls when
+  the MDS hosts have RAM to spare.
+- Increasing :confval:`mds_dir_max_entries` when single directories grow very
+  large.
+- Enabling FastEC on supported releases when the file system stores large
+  numbers of small files (see :ref:`create-fs`).
+
+Tune gradually and watch ``ceph fs status``, MDS perf counters, and
+:ref:`cephfs-health-messages` while changing these settings.
+
 Developer Options
 =================
 

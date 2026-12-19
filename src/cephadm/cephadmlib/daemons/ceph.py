@@ -3,7 +3,7 @@ import os
 import json
 import time
 
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 from ..container_daemon_form import ContainerDaemonForm, daemon_to_container
 from ..container_types import CephContainer, extract_uid_gid
@@ -443,6 +443,52 @@ class OSD(Ceph):
             return '/usr/bin/ceph-osd-crimson'
         return '/usr/bin/ceph-osd'
 
+    def _select_osd_device(
+        self,
+        candidates: List[Dict[str, Any]],
+        get_fsid: Callable[[Dict[str, Any]], Optional[str]],
+        get_path: Callable[[Dict[str, Any]], Optional[str]],
+        source: str,
+    ) -> Optional[Dict[str, Any]]:
+        """Pick the one device the rotated key may be written to.
+
+        A stray LV or raw device may carry the same osd_id as this OSD, so
+        when the OSD fsid is known only a device with a matching fsid is
+        accepted. If more than one device is still left, we refuse to guess
+        rather than risk writing the key to the wrong device.
+        """
+        if self._osd_fsid:
+            for dev in candidates:
+                if get_fsid(dev) != self._osd_fsid:
+                    logger.info(
+                        'Skipping %s device %s for osd.%s: osd fsid %s does '
+                        'not match %s',
+                        source,
+                        get_path(dev),
+                        self.identity.daemon_id,
+                        get_fsid(dev),
+                        self._osd_fsid,
+                    )
+            candidates = [
+                d for d in candidates if get_fsid(d) == self._osd_fsid
+            ]
+        if len(candidates) > 1:
+            found = ', '.join(
+                f'{get_path(d)} (osd fsid {get_fsid(d)})' for d in candidates
+            )
+            raise Error(
+                f'Found multiple {source} devices for osd.'
+                f'{self.identity.daemon_id}: {found}. '
+                + (
+                    f'Cannot tell which one belongs to osd fsid '
+                    f'{self._osd_fsid}. '
+                    if self._osd_fsid
+                    else 'No osd fsid given to tell them apart. '
+                )
+                + 'Key not rotated using ceph-bluestore-tool'
+            )
+        return candidates[0] if candidates else None
+
     def rotate_osd_lv_keyring(
         self, ctx: CephadmContext, keyring_path: str
     ) -> None:
@@ -521,24 +567,38 @@ class OSD(Ceph):
                 verbosity=CallVerbosity.QUIET_UNLESS_ERROR,
             )
             raw_list_data = json.loads(out)
-            for osd_data in raw_list_data.values():
-                if str(osd_data.get('osd_id', -1)) == str(
-                    self.identity.daemon_id
-                ):
-                    logger.info(
-                        'Found data for osd.%s in raw list',
-                        str(self.identity.daemon_id),
-                    )
-                    # misnomer since this isn't an LV, but it is the path
-                    # we need to pass to the bluestore tool
-                    lv_path = osd_data.get('device', None)
+            raw_dev = self._select_osd_device(
+                [
+                    d
+                    for d in raw_list_data.values()
+                    if str(d.get('osd_id', -1))
+                    == str(self.identity.daemon_id)
+                ],
+                lambda d: d.get('osd_uuid'),
+                lambda d: d.get('device'),
+                'raw',
+            )
+            if raw_dev:
+                logger.info(
+                    'Found data for osd.%s in raw list',
+                    str(self.identity.daemon_id),
+                )
+                # misnomer since this isn't an LV, but it is the path
+                # we need to pass to the bluestore tool
+                lv_path = raw_dev.get('device') or ''
         if osd_lv_data:
-            for dev in osd_lv_data:
-                if dev.get('type') == 'block':
-                    lv_path = dev.get('lv_path', '')
-                    encrypted = (
-                        dev.get('tags', {}).get('ceph.encrypted', '0') == '1'
-                    )
+            block_lv = self._select_osd_device(
+                [d for d in osd_lv_data if d.get('type') == 'block'],
+                lambda d: d.get('tags', {}).get('ceph.osd_fsid'),
+                lambda d: d.get('lv_path'),
+                'lvm',
+            )
+            if block_lv:
+                lv_path = block_lv.get('lv_path', '')
+                encrypted = (
+                    block_lv.get('tags', {}).get('ceph.encrypted', '0') == '1'
+                )
+
         if not lv_path:
             raise Error(
                 f'Failed to find lv path for osd with id "{self.identity.daemon_id}". Key not rotated using ceph-bluestore-tool'

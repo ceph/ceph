@@ -8,10 +8,16 @@
    :description: The manual path to a Ceph cluster without cephadm: get the software, install it on each node, deploy the cluster by hand, and upgrade it.
    :ceph-page-type: assembly
 
+.. important::
+
+   These pages describe non-:term:`cephadm` installation and deployment.
+   For new production clusters on Linux, it is strongly recommended to use
+   :ref:`cephadm_deploying_new_cluster` instead.
+
 Get Ceph, install it on each :term:`Ceph Node`, and deploy a cluster by hand,
 without :term:`cephadm`. The manual steps serve mainly as an example for
 people who develop deployment scripts with Chef, Juju, Puppet, and similar
-tools. For the recommended method, see :ref:`cephadm_deploying_new_cluster`.
+tools.
 
 .. toctree::
    :maxdepth: 1

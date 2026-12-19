@@ -153,6 +153,14 @@ struct OMapNode : LogicalChildNode {
     return end;
   }
   bool is_btree_root() const { return root; }
+
+  // The onode refers to the tree root by laddr and the root has no parent
+  // node, so each transaction finds the root by laddr. The other nodes are
+  // found through their parent's pointer, so only the root is in Cache's
+  // laddr index. root is set before the extent is first linked (on load
+  // by init_range(), or as a fresh root) and is copied to each new version,
+  // so it does not change while the extent is linked.
+  bool is_laddr_indexed() const final { return is_btree_root(); }
 protected:
   void set_root(bool is_root) {
     root = is_root;

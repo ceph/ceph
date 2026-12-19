@@ -40,8 +40,8 @@ for the bucket notification mechanism.
 
    S3 Bucket Notification Compatibility <s3-notification-compatibility>
 
-.. note:: To enable bucket notifications API, the ``rgw_enable_apis``
-   configuration parameter should contain: "notifications".
+.. note:: To enable bucket notifications API, :confval:`rgw_enable_apis`
+   should contain ``notifications``.
 
 Notification Reliability
 ------------------------
@@ -79,13 +79,21 @@ which tells the client that it may retry later.
 
 .. note:: If the notification fails with an error, cannot be delivered, or
    times out, it is retried until it is successfully acknowledged.
-   You can control its retry with ``time_to_live``/``max_retries`` to have a time/retry limit and
-   control the retry frequency with ``retry_sleep_duration``.
+   Control retry and retention with the topic attributes ``time_to_live``,
+   ``max_retries``, and ``retry_sleep_duration`` (see `Create a Topic`_).
+   Those attributes default to these global settings (``0`` means indefinite
+   retention / retries / no delay between retries):
+
+   .. confval:: rgw_topic_persistency_time_to_live
+   .. confval:: rgw_topic_persistency_max_retries
+   .. confval:: rgw_topic_persistency_sleep_duration
 
 .. tip:: To minimize the latency added by asynchronous notification, we
    recommend placing the "log" pool on fast media. To move only the
    notification queues to a pool on fast media, see
    :ref:`radosgw-notif-pool-move`.
+
+.. _Persistent bucket notifications:
 
 Persistent bucket notifications are managed by the following central configuration options:
 
@@ -293,10 +301,17 @@ Notification Performance Statistics
 
 Configuration Options
 ---------------------
-The following are global configuration options for the different endpoints:
+
+The following are the main global settings for bucket notifications
+(Kafka, HTTP, and persistent delivery). Persistency retry defaults are
+documented in the note above. Queue sharding and ownership refresh are
+listed under `Persistent bucket notifications`_
+(:confval:`rgw_bucket_persistent_notif_num_shards`,
+:confval:`rgw_topic_ownership_update_period`).
 
 HTTP
 ~~~~
+
 .. confval:: rgw_http_notif_message_timeout
 .. confval:: rgw_http_notif_connection_timeout
 .. confval:: rgw_http_notif_max_inflight
@@ -326,6 +341,18 @@ brokers:
 .. confval:: rgw_kafka_message_timeout
 .. confval:: rgw_kafka_connection_idle
 .. confval:: rgw_kafka_sleep_timeout
+
+Security
+~~~~~~~~
+
+When a notification endpoint requires secrets (for example a password) over
+plain HTTP, topic creation is rejected unless this option is enabled. Prefer
+HTTPS, or use this only on a trusted private network:
+
+.. confval:: rgw_allow_notification_secrets_in_cleartext
+
+Topic naming and publish-policy options used by the REST API are documented
+under `Create a Topic`_.
 
 Bucket Notification REST API
 ----------------------------
@@ -399,15 +426,15 @@ Request parameters:
 - ``persistent``: This indicates whether notifications to this endpoint are
   persistent (=asynchronous) or not persistent. (This is "false" by default.)
 - ``time_to_live``: This will limit the time (in seconds) to retain the notifications.
-  Default value is taken from ``rgw_topic_persistency_time_to_live``.
+  Default value is taken from :confval:`rgw_topic_persistency_time_to_live`.
   Providing a value overrides the global value.
   Zero value means infinite time to live.
 - ``max_retries``: This will limit the max retries before expiring notifications.
-  Default value is taken from ``rgw_topic_persistency_max_retries``.
+  Default value is taken from :confval:`rgw_topic_persistency_max_retries`.
   Providing a value overrides the global value.
   Zero value means infinite retries.
 - ``retry_sleep_duration``: This will control the frequency of retrying the notifications.
-  Default value is taken from ``rgw_topic_persistency_sleep_duration``.
+  Default value is taken from :confval:`rgw_topic_persistency_sleep_duration`.
   Providing a value overrides the global value.
   Zero value mean there is no delay between retries.
 - ``Policy``: This will control who can access the topic in addition to the owner of the topic.
@@ -477,6 +504,9 @@ Request parameters:
 .. tip:: The topic-name (see :ref:`Create a Topic`) is used for the
    AMQP topic ("routing key" for a topic exchange).
 
+.. tip:: For Kafka, the same topic name is used as the message key sent to the
+   broker (similar to the AMQP routing key).
+
 - Kafka endpoint
 
  - URI: ``kafka://[<user>:<password>@]<fqdn>[:<port]``
@@ -489,9 +519,9 @@ Request parameters:
    When provided, this takes precedence over ``ca-location`` and avoids the
    need for a CA file on the RGW host — useful in Rook/Kubernetes deployments
    where the CA is available as a Secret. Requires ``use-ssl=true``.
- - ``user``/``password``: This should be provided over HTTPS. If not, the
-   config parameter ``rgw_allow_notification_secrets_in_cleartext`` must be
-   "true" in order to create topics.
+ - ``user``/``password``: This should be provided over HTTPS. If not,
+   :confval:`rgw_allow_notification_secrets_in_cleartext` must be enabled in
+   order to create topics.
 
    This should be provided together with ``use-ssl``. If not, the broker
    credentials will be sent over insecure transport.
@@ -543,11 +573,11 @@ Request parameters:
 
    The same security considerations in place for this parameter as
    for ``user``/``password``: it should be provided over HTTPS or
-   ``rgw_allow_notification_secrets_in_cleartext`` must be set to "true".
+   :confval:`rgw_allow_notification_secrets_in_cleartext` must be enabled.
 
  - ``sasl-kerberos-service-name``: Kerberos service name used with
-   ``GSSAPI`` (per-topic override). If not provided, the global
-   config value ``rgw_kafka_sasl_kerberos_service_name`` is used.
+   ``GSSAPI`` (per-topic override). If not provided, the global setting
+   :confval:`rgw_kafka_sasl_kerberos_service_name` is used.
  - ``sasl-kerberos-principal``: Kerberos principal for the RGW client when
    using ``GSSAPI``. Optional if a valid ticket is available in the cache.
  - ``sasl-kerberos-keytab``: Path to the keytab to use with ``GSSAPI``.
