@@ -1279,6 +1279,27 @@ bool MDSMap::is_followable(mds_rank_t r) const {
   return false;
 }
 
+void MDSMap::calc_quiesce_db_cluster(mds_gid_t &leader, std::unordered_set<mds_gid_t> &members) const
+{
+  leader = MDS_GID_NONE;
+  members.clear();
+
+  const mds_info_t* best = nullptr;
+  for (const auto& [gid, info] : mds_info) {
+    if (info.rank == MDS_RANK_NONE)
+      continue;
+    const bool member = info.state == STATE_ACTIVE;
+    if (!member)
+      continue;
+    members.insert(gid);
+    if (best == nullptr || info.rank < best->rank)
+      best = &info;
+  }
+
+  if (best)
+    leader = best->global_id;
+}
+
 bool MDSMap::is_laggy_gid(mds_gid_t gid) const {
   auto it = mds_info.find(gid);
   return it == mds_info.end() ? false : it->second.laggy();
