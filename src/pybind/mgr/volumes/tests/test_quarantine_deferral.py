@@ -211,3 +211,27 @@ def test_quarantine_command_is_one_shot(vc):
     vc.mgr.tell_command.assert_called_once_with(
         "mds", "4242", {"prefix": "quarantine enable", "path": "/volumes/_nogroup/sv"},
         one_shot=True)
+
+
+def test_quarantine_command_to_rank0_in_draining(vc):
+    # rank 0 in up:draining has the active role and takes the command
+    mds_map = {'up': {'mds_0': 4242, 'mds_1': 4343},
+               'info': {'gid_4242': {'rank': 0, 'state': 'up:draining'},
+                        'gid_4343': {'rank': 1, 'state': 'up:draining'}}}
+    vc.mgr.tell_command.return_value = (0, '', '')
+    vc._send_quarantine_command(mds_map, "quarantine enable", "/volumes/_nogroup/sv")
+    vc.mgr.tell_command.assert_called_once_with(
+        "mds", "4242", {"prefix": "quarantine enable", "path": "/volumes/_nogroup/sv"},
+        one_shot=True)
+
+
+def test_quarantine_command_not_to_leaving_rank(vc):
+    # a rank other than 0 in up:draining leaves: do not select it
+    mds_map = {'up': {'mds_0': 4242, 'mds_1': 4343},
+               'info': {'gid_4242': {'rank': 0, 'state': 'up:rejoin'},
+                        'gid_4343': {'rank': 1, 'state': 'up:draining'}}}
+    with pytest.raises(VolumeException) as e:
+        vc._send_quarantine_command(mds_map, "quarantine enable",
+                                    "/volumes/_nogroup/sv")
+    assert e.value.errno == -errno.ENOENT
+    vc.mgr.tell_command.assert_not_called()
