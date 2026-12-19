@@ -1913,6 +1913,32 @@ bool verify_bucket_permission(
   const std::vector<rgw::IAM::Policy>& identity_policies,
   const std::vector<rgw::IAM::Policy>& session_policies,
   const uint64_t op);
+
+/* The settings of a bucket that the req_state overloads take from
+ * s->bucket. A request that also reads from another bucket, such as the
+ * segments of a Swift large object, checks those reads with the overloads
+ * that take this: against that bucket's own settings, and in an IAM
+ * environment built for the read in place of s->env. They still compare
+ * x-amz-expected-bucket-owner with the owner of s->bucket, the bucket the
+ * header is about, which the request's own check has already done. */
+struct perm_bucket_state {
+  RGWBucketInfo info;
+  rgw::s3::ObjectOwnership object_ownership = rgw::s3::ObjectOwnership::ObjectWriter;
+  PublicAccessBlockConfiguration public_access_block;
+};
+
+bool verify_bucket_permission(
+  const DoutPrefixProvider* dpp,
+  req_state * const s,
+  const perm_bucket_state& bucket,
+  const rgw::IAM::Environment& env,
+  const rgw::ARN& arn,
+  const RGWAccessControlPolicy& user_acl,
+  const RGWAccessControlPolicy& bucket_acl,
+  const boost::optional<rgw::IAM::Policy>& bucket_policy,
+  const std::vector<rgw::IAM::Policy>& identity_policies,
+  const std::vector<rgw::IAM::Policy>& session_policies,
+  const uint64_t op);
 bool verify_bucket_permission(const DoutPrefixProvider* dpp, req_state* s,
                               const rgw::ARN& arn, uint64_t op);
 bool verify_bucket_permission(const DoutPrefixProvider* dpp,
@@ -1929,6 +1955,19 @@ bool verify_bucket_permission_no_policy(const DoutPrefixProvider* dpp,
 extern bool verify_object_permission(
   const DoutPrefixProvider* dpp,
   req_state * const s,
+  const rgw_obj& obj,
+  const RGWAccessControlPolicy& user_acl,
+  const RGWAccessControlPolicy& bucket_acl,
+  const RGWAccessControlPolicy& object_acl,
+  const boost::optional<rgw::IAM::Policy>& bucket_policy,
+  const std::vector<rgw::IAM::Policy>& identity_policies,
+  const std::vector<rgw::IAM::Policy>& session_policies,
+  const uint64_t op);
+extern bool verify_object_permission(
+  const DoutPrefixProvider* dpp,
+  req_state * const s,
+  const perm_bucket_state& bucket,
+  const rgw::IAM::Environment& env,
   const rgw_obj& obj,
   const RGWAccessControlPolicy& user_acl,
   const RGWAccessControlPolicy& bucket_acl,
