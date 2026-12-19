@@ -179,12 +179,34 @@ bool TempURLEngine::is_disallowed_header_present(const req_info& info) const
   static const auto headers = {
     "HTTP_X_OBJECT_MANIFEST",
     "HTTP_X_COPY_FROM",
+    "HTTP_X_AMZ_COPY_SOURCE",
+    "HTTP_X_OBJECT_VERSION_ID",
   };
 
   return std::any_of(std::begin(headers), std::end(headers),
                      [&info](const char* header) {
                        return info.env->exists(header);
                      });
+}
+
+/* The signature covers the method, the expiry and the path, but not the
+ * query. OpenStack Swift drops every query parameter of a TempURL request
+ * but its own; here the query has already chosen the operation when the
+ * request is authenticated, so it is checked for the parameters below. */
+bool is_tempurl_disallowed_param_present(const RGWHTTPArgs& args)
+{
+  /* "put" stores the body as a static large object manifest and "delete"
+   * deletes a manifest together with its segments; "get" reads the manifest
+   * of the signed path itself. */
+  bool exists = false;
+  const std::string& mm = args.get("multipart-manifest", &exists);
+  if (exists && mm != "get") {
+    return true;
+  }
+
+  /* Each archive entry is written as <object>/<entry>. A TempURL for a prefix
+   * already allows those writes, one for a single object does not. */
+  return args.exists("extract-archive") && !args.exists("temp_url_prefix");
 }
 
 std::string extract_swift_subuser(const std::string& swift_user_name)
@@ -377,6 +399,19 @@ TempURLEngine::authenticate(const DoutPrefixProvider* dpp, const req_state* cons
 
   if (is_disallowed_header_present(s->info)) {
     ldout(cct, 5) << "temp url rejected due to disallowed header" << dendl;
+    return result_t::reject(-EINVAL);
+  }
+
+  if (is_tempurl_disallowed_param_present(s->info.args)) {
+    ldpp_dout(dpp, 5) << "temp url rejected due to disallowed query parameter"
+                      << dendl;
+    return result_t::reject(-EINVAL);
+  }
+
+  /* A COPY takes its destination from a header that the signature does not
+   * cover. OpenStack Swift does not accept COPY with a TempURL either. */
+  if (strcmp(s->info.method, "COPY") == 0) {
+    ldpp_dout(dpp, 5) << "temp url rejected: COPY is not allowed" << dendl;
     return result_t::reject(-EINVAL);
   }
 
