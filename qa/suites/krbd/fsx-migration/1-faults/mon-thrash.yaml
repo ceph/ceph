@@ -1,0 +1,11 @@
+# monitors thrashed: clients hunt for a monitor and catch up on osdmaps
+overrides:
+  ceph:
+    log-ignorelist:
+      - \(MON_DOWN\)
+      - mons down
+      - out of quorum
+tasks:
+- mon_thrash:
+    revive_delay: 20
+    thrash_delay: 1

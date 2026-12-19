@@ -1,0 +1,33 @@
+# OSDs thrashed, one kept down while osdmaps move on (map gaps), osdmaps
+# trimmed early
+overrides:
+  ceph:
+    log-ignorelist:
+      - \(OSDMAP_FLAGS\)
+      - \(OBJECT_
+      - SLOW_OPS
+      - \(REQUEST_SLOW\)
+      - timeout on replica
+      - late reservation from
+      - but it is still running
+      - objects unfound and apparently lost
+      - osd_map_cache_size
+      - wrongly marked me down
+    conf:
+      mon:
+        mon min osdmap epochs: 50
+        paxos service trim min: 10
+        mon osdmap full prune min: 15
+        mon osdmap full prune interval: 2
+        mon osdmap full prune txsize: 2
+      osd:
+        osd map cache size: 1
+tasks:
+- thrashosds:
+    timeout: 1800
+    min_in: 4
+    chance_pgnum_grow: 0
+    chance_pgpnum_fix: 0
+    chance_test_min_size: 0
+    chance_test_map_discontinuity: 2
+    map_discontinuity_sleep_time: 200

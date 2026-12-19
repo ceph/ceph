@@ -1,0 +1,34 @@
+tasks:
+- parallel:
+  - fsx_workload
+  - migrate_workload
+fsx_workload:
+  sequential:
+  - rbd_fsx:
+      clients: [client.0]
+      ops: 20000
+      krbd: true
+      readbdy: 512
+      writebdy: 512
+      truncbdy: 512
+      holebdy: 512
+      punch_holes: true
+migrate_workload:
+  sequential:
+  - exec:
+      client.0:
+        - |
+          set -x
+          mig() { sudo ceph osd pool ls detail -f json | python3 -c "import json,sys; p=json.load(sys.stdin); sys.exit(0 if any(x['pool_name']=='fsxec' and (x.get('migration_src',-1) not in (None,-1) or x.get('migration_target',-1) not in (None,-1) or 'migrating' in x.get('flags_names','')) for x in p) else 1)"; }
+          # Churn fsxec's pg_num via pool migration for ~10 min while fsx runs;
+          # fsx (20k ops) is the long pole, so migration finishing first is fine.
+          end=$((SECONDS + 600))
+          while (( SECONDS < end )); do
+            for pg in 32 64 48 32 16; do
+              (( SECONDS < end )) || break
+              sudo ceph osd pool migrate fsxec $pg $pg --yes-i-really-mean-it 2>/dev/null || sudo ceph osd pool migrate fsxec $pg $pg 2>/dev/null || true
+              for _ in $(seq 120); do mig || break; sleep 2; done
+              sleep 3
+            done
+          done
+          true
