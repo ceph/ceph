@@ -1245,6 +1245,108 @@ TEST_P(seastore_test_t, omap_test_simple)
   });
 }
 
+// After a clone, the next write to the head moves its omap tree to new
+// laddrs (TransactionManager::move_region). Only a root loaded by laddr is
+// in the laddr index, so the moved root is not in it until it is loaded
+// again. Mutating and removing the moved tree must keep the index correct;
+// debug builds check each index hit against an LBA walk.
+TEST_P(seastore_test_t, omap_root_moved_by_copy_on_write)
+{
+  run_async([this] {
+    auto &test_obj = get_object(make_oid(0));
+    auto check = [this](object_state_t &obj) {
+      auto kvs = obj.get_omaps(*sharded_seastore, std::string());
+      EXPECT_EQ(kvs, obj.omap);
+    };
+    test_obj.write(*sharded_seastore, 0, 4096, 'a');
+    for (int i = 0; i < 10; i++) {
+      test_obj.set_omap(
+        *sharded_seastore, "key" + std::to_string(i), make_bufferlist(128));
+    }
+    check(test_obj);
+
+    auto clone10 = test_obj.clone(*sharded_seastore, 10);
+    clone10.omap = test_obj.omap;
+    // loads the head's root by laddr, so it is in the laddr index
+    check(test_obj);
+
+    // copy on write: moves the head's omap tree
+    test_obj.write(*sharded_seastore, 0, 4096, 'b');
+    check(test_obj);
+    check(clone10);
+
+    // mutate, then retire, the moved root
+    test_obj.set_omap(*sharded_seastore, "key_new", make_bufferlist(128));
+    check(test_obj);
+    test_obj.rm_omap(*sharded_seastore, "key0");
+    check(test_obj);
+    check(clone10);
+
+    clone10.remove(*sharded_seastore);
+    check(test_obj);
+    remove_object(test_obj);
+  });
+}
+
+// move_region() relocates a clean omap root to a new laddr as an existing
+// (remapped) extent, and a mutated (dirty) root by a copy. Here a clean root
+// is relocated and mutated in the same transaction, so it commits as an
+// existing extent. It must be in the laddr index, because a later rename
+// moves the tree again and retires the root without a read (debug builds
+// assert that a retired root is in the index).
+TEST_P(seastore_test_t, omap_root_relocated_and_mutated)
+{
+  run_async([this] {
+    auto &test_obj = get_object(make_oid(0));
+    auto check = [this](object_state_t &obj) {
+      auto kvs = obj.get_omaps(*sharded_seastore, std::string());
+      EXPECT_EQ(kvs, obj.omap);
+    };
+    test_obj.write(*sharded_seastore, 0, 4096, 'a');
+    {
+      // one transaction makes the root, so it is not mutated after commit
+      CTransaction t;
+      std::map<string, bufferlist> kvs;
+      for (int i = 0; i < 10; i++) {
+        kvs["key" + std::to_string(i)] = make_bufferlist(128);
+      }
+      test_obj.set_omaps(t, kvs);
+      do_transaction(std::move(t));
+    }
+    auto clone10 = test_obj.clone(*sharded_seastore, 10);
+    clone10.omap = test_obj.omap;
+
+    // after a restart the root is read again from the device, so it is clean
+    restart();
+    coll = sharded_seastore->open_collection(coll_name).get();
+    ASSERT_TRUE(coll);
+    check(test_obj);
+    check(clone10);
+
+    {
+      // the clone shares the head's data, so its next write does a copy on
+      // write: it relocates the clone's clean root, then the same
+      // transaction mutates it
+      CTransaction t;
+      clone10.write(*sharded_seastore, t, 0, make_bufferlist(4096));
+      clone10.set_omap(t, "key_new", make_bufferlist(128));
+      do_transaction(std::move(t));
+    }
+
+    // rename moves the clone's omap tree again: it copies the dirty root
+    // and retires it, with no read before that would link it into the index
+    auto oid30 = clone10.oid;
+    oid30.hobj.snap = 30;
+    auto clone30 = object_state_t{clone10.cid, clone10.coll, oid30};
+    clone10.rename(*sharded_seastore, clone30);
+    check(test_obj);
+    check(clone30);
+    clone30.remove(*sharded_seastore);
+    check(test_obj);
+    remove_object(test_obj);
+  });
+}
+
 TEST_P(seastore_test_t, rename)
 {
   run_async([this] {
