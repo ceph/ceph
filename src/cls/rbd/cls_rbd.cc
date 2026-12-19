@@ -2373,6 +2373,10 @@ int snapshot_add(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
 
   snap_meta.timestamp = ceph_clock_now();
 
+  if (snap_limit == 0) {
+    return -EDQUOT;
+  }
+
   uint64_t total_read = 0;
   auto pre_check_lambda =
     [&snap_meta, &total_read, snap_limit](const cls_rbd_snap& old_meta) {
@@ -2482,9 +2486,9 @@ int snapshot_rename(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
   std::string src_snap_key;
   key_from_snap_id(src_snap_id, &src_snap_key);
   r = read_key(hctx, src_snap_key, &snap_meta);
-  if (r == -ENOENT) {
-    CLS_LOG(20, "cannot find existing snap with snap id = %" PRIu64,
-            src_snap_id.val);
+  if (r < 0) {
+    CLS_LOG(20, "cannot find existing snap with snap id = %" PRIu64 " r=%d",
+            src_snap_id.val, r);
     return r;
   }
 
@@ -2533,8 +2537,8 @@ int snapshot_remove(cls_method_context_t hctx, bufferlist *in, bufferlist *out)
   string snapshot_key;
   key_from_snap_id(snap_id, &snapshot_key);
   int r = read_key(hctx, snapshot_key, &snap);
-  if (r == -ENOENT) {
-    return -ENOENT;
+  if (r < 0) {
+    return r;
   }
 
   if (snap.protection_status != RBD_PROTECTION_STATUS_UNPROTECTED) {
@@ -2638,7 +2642,7 @@ int snapshot_trash_add(cls_method_context_t hctx, bufferlist *in,
   std::string snapshot_key;
   key_from_snap_id(snap_id, &snapshot_key);
   int r = read_key(hctx, snapshot_key, &snap);
-  if (r == -ENOENT) {
+  if (r < 0) {
     return r;
   }
 
