@@ -167,6 +167,7 @@ protected:
   ceph::mono_time next_beacon_deadline = ceph::mono_clock::zero();
   Context *beacon_timer = nullptr;
   void schedule_beacon_check();
+  void cancel_timer(Context*& timer);
   void on_shutdown() override;
 
 private:

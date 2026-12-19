@@ -2625,12 +2625,17 @@ void MDSMonitor::schedule_beacon_check()
     }});
 }
 
+void MDSMonitor::cancel_timer(Context*& timer)
+{
+  if (timer) {
+    mon.timer.cancel_event(timer);
+    timer = nullptr;
+  }
+}
+
 void MDSMonitor::on_shutdown()
 {
-  if (beacon_timer) {
-    mon.timer.cancel_event(beacon_timer);
-    beacon_timer = nullptr;
-  }
+  cancel_timer(beacon_timer);
 }
 
 MDSMonitor::MDSMonitor(Monitor &mn, Paxos &p, string service_name)
@@ -2644,6 +2649,8 @@ void MDSMonitor::on_restart()
   // Clear out the leader-specific state.
   last_tick = mono_clock::now();
   last_beacon.clear();
+  next_beacon_deadline = mono_clock::zero();
+  cancel_timer(beacon_timer);
 }
 
 boost::optional<const entity_addrvec_t&>
