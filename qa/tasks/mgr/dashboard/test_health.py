@@ -32,6 +32,8 @@ class HealthTest(DashboardTestCase):
         'max_xattr_size': int,
         'explicitly_allowed_features': int,
         'damaged': JList(int),
+        'draining': JList(int),
+        'drained': JList(int),
         'tableserver': int,
         'failed': JList(int),
         'metadata_pool': int,
