@@ -143,6 +143,41 @@ class TestCephadmService:
 
         assert deps == ['certificate_source: cephadm-signed', 'service-specific']
 
+    def test_generate_config_service_unique_id(self):
+        mgr = FakeMgr()
+        mgr._cluster_fsid = 'test-fsid'
+        service = CephServiceWithDependencies(mgr)
+
+        captured = {}
+
+        def fake_get_config_and_keyring(*args, **kwargs):
+            captured['extra'] = kwargs.get('extra_ceph_config')
+            return {}
+        service.get_config_and_keyring = fake_get_config_and_keyring  # type: ignore
+
+        def extra_for(daemon_type, ceph_conf=''):
+            daemon_spec = MagicMock()
+            daemon_spec.daemon_type = daemon_type
+            daemon_spec.ceph_conf = ceph_conf
+            daemon_spec.name.return_value = f'{daemon_type}.a.host1.xyz'
+            daemon_spec.config_get_files.return_value = {}
+            spec = MagicMock()
+            spec.certificate_source = 'cephadm-signed'
+            spec.ssl = False
+            service.generate_config(DaemonDeployContext(daemon_spec, spec))
+            return captured['extra'] or ''
+
+        # RGW gets a service_unique_id under its own daemon section, so it is
+        # read by the daemon regardless of what section the config ends in.
+        assert ('[client.rgw.a.host1.xyz]\n'
+                'service_unique_id = test-fsid.rgw.a.host1.xyz') in extra_for('rgw')
+        # even when the preceding config ends in an unrelated section
+        assert ('[client.rgw.a.host1.xyz]\n'
+                'service_unique_id = test-fsid.rgw.a.host1.xyz') in extra_for(
+                    'rgw', ceph_conf='[osd]\nosd_max_backfills = 1\n')
+        # other ceph daemon types do not get it at all
+        assert 'service_unique_id' not in extra_for('mon')
+
     def test_set_value_on_dashboard(self):
         # pylint: disable=protected-access
         mgr = FakeMgr()
