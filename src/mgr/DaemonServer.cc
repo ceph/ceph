@@ -3518,6 +3518,7 @@ void DaemonServer::adjust_pgs()
 		         << (is_merge_source ? " (merge source)" : " (merge target)")
 		         << dendl;
 	        ok = false;
+	        continue;
 	      } else if ((q->second.state & (PG_STATE_ACTIVE | PG_STATE_CLEAN)) !=
                                             (PG_STATE_ACTIVE | PG_STATE_CLEAN)) {
 	        dout(10) << "pool " << i.first
