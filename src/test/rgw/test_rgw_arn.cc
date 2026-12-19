@@ -105,3 +105,61 @@ TEST(TestARN, Wildcard)
   }
 }
 
+TEST(TestARN, WildcardPartitionService)
+{
+  EXPECT_FALSE(ARN::parse("arn:*:s3:us-east-1:12345:resource"));
+  EXPECT_FALSE(ARN::parse("arn:aws:*:us-east-1:12345:resource"));
+
+  boost::optional<ARN> arn = ARN::parse("arn:*:*:us-east-1:12345:resource", true);
+  ASSERT_TRUE(arn);
+  EXPECT_EQ(arn->partition, Partition::wildcard);
+  EXPECT_EQ(arn->service, Service::wildcard);
+}
+
+TEST(TestARN, ResourceColon)
+{
+  const std::string str = "arn:aws:s3:us-east-1:12345:resourceType:resource";
+  boost::optional<ARN> arn = ARN::parse(str);
+  ASSERT_TRUE(arn);
+  EXPECT_STREQ(arn->resource.c_str(), "resourceType:resource");
+  EXPECT_FALSE(ARN::parse(str, true));
+}
+
+TEST(TestARN, ResourceLineBreak)
+{
+  EXPECT_FALSE(ARN::parse("arn:aws:s3:us-east-1:12345:res\nource"));
+  EXPECT_FALSE(ARN::parse("arn:aws:s3:us-east-1:12345:res\rource"));
+  EXPECT_TRUE(ARN::parse("arn:aws:s3:us-east-1:12345:res\nource", true));
+  EXPECT_TRUE(ARN::parse("arn:aws:s3:us-east-1:12345:res\rource", true));
+}
+
+const int MISSING_ENTRIES = 7;
+
+const std::string missing_str[MISSING_ENTRIES] = {"",
+                                  "arn",
+                                  "arn:",
+                                  "arn:aws:s3",
+                                  "arn:aws:s3:us-east-1:12345",
+                                  "aws:s3:us-east-1:12345:resource",
+                                  "bad:aws:s3:us-east-1:12345:resource"};
+
+TEST(TestARN, MissingFields)
+{
+  for (auto i = 0; i < MISSING_ENTRIES; ++i) {
+    EXPECT_FALSE(ARN::parse(missing_str[i]));
+    EXPECT_FALSE(ARN::parse(missing_str[i], true));
+  }
+}
+
+TEST(TestARN, Long)
+{
+  const std::string long_str(1 << 20, 'a');
+  const std::string str = "arn:aws:s3:us-east-1:" + long_str + ":" + long_str;
+  for (bool wildcards : {false, true}) {
+    boost::optional<ARN> arn = ARN::parse(str, wildcards);
+    ASSERT_TRUE(arn);
+    EXPECT_TRUE(arn->account == long_str);
+    EXPECT_TRUE(arn->resource == long_str);
+  }
+}
+

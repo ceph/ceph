@@ -4,13 +4,14 @@
 #include "rgw_arn.h"
 #include "rgw_common.h"
 #include <regex>
+#include <boost/regex.hpp>
 
 using namespace std;
 
 namespace rgw {
 
 namespace {
-boost::optional<Partition> to_partition(const smatch::value_type& p,
+boost::optional<Partition> to_partition(const boost::smatch::value_type& p,
 					bool wildcards) {
   if (p == "aws") {
     return Partition::aws;
@@ -27,7 +28,7 @@ boost::optional<Partition> to_partition(const smatch::value_type& p,
   ceph_abort();
 }
 
-boost::optional<Service> to_service(const smatch::value_type& s,
+boost::optional<Service> to_service(const boost::smatch::value_type& s,
 				    bool wildcards) {
   static const unordered_map<string, Service> services = {
     { "acm", Service::acm },
@@ -164,20 +165,26 @@ ARN::ARN(const std::string& resource_name, const std::string& type, const std::s
 }
 
 boost::optional<ARN> ARN::parse(const std::string& s, bool wildcards) {
-  static const std::regex rx_wild("arn:([^:]*):([^:]*):([^:]*):([^:]*):([^:]*)",
-			     std::regex_constants::ECMAScript |
-			     std::regex_constants::optimize);
-  static const std::regex rx_no_wild(
-    "arn:([^:*]*):([^:*]*):([^:*]*):([^:*]*):(.*)",
-    std::regex_constants::ECMAScript |
-    std::regex_constants::optimize);
+  static const boost::regex rx_wild("arn:([^:]*):([^:]*):([^:]*):([^:]*):([^:]*)",
+			     boost::regex_constants::ECMAScript |
+			     boost::regex_constants::optimize);
+  static const boost::regex rx_no_wild(
+    "arn:([^:*]*):([^:*]*):([^:*]*):([^:*]*):([^\\n\\r]*)",
+    boost::regex_constants::ECMAScript |
+    boost::regex_constants::optimize);
 
-  smatch match;
+  boost::smatch match;
+  bool matched = false;
 
   if ((s == "*") && wildcards) {
     return ARN(Partition::wildcard, Service::wildcard, "*", "*", "*");
-  } else if (regex_match(s, match, wildcards ? rx_wild : rx_no_wild) &&
-	     match.size() == 6) {
+  }
+  try {
+    matched = boost::regex_match(s, match, wildcards ? rx_wild : rx_no_wild);
+  } catch (const boost::regex_error&) {
+    // boost::regex_match throws when it gives up on a match
+  }
+  if (matched && match.size() == 6) {
     if (auto p = to_partition(match[1], wildcards)) {
       if (auto s = to_service(match[2], wildcards)) {
 	return ARN(*p, *s, match[3], match[4], match[5]);
