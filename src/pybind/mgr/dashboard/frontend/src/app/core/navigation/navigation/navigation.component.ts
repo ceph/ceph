@@ -77,15 +77,18 @@ export class NavigationComponent implements OnInit, OnDestroy {
           Object.keys(clustersConfig).forEach((clusterKey: string) => {
             const clusterDetailsList = clustersConfig[clusterKey];
             clusterDetailsList.forEach((clusterDetails: MultiCluster) => {
-              const clusterUser = clusterDetails[USER];
-              const clusterUrl = clusterDetails['url'];
-              const clusterUniqueKey = `${clusterUrl}-${clusterUser}`;
-              this.clustersMap.set(clusterUniqueKey, clusterDetails);
+              this.clustersMap.set(this.clusterKey(clusterDetails), clusterDetails);
               this.checkClusterConnectionStatus();
             });
           });
           this.selectedCluster =
-            this.clustersMap.get(`${resp['current_url']}-${resp['current_user']}`) || {};
+            this.clustersMap.get(
+              this.clusterKey({
+                name: resp['current_name'],
+                url: resp['current_url'],
+                user: resp['current_user']
+              })
+            ) || {};
           this.currentClusterName = `${this.selectedCluster?.name} - ${this.selectedCluster?.cluster_alias} - ${this.selectedCluster?.user}`;
         }
       })
@@ -104,23 +107,26 @@ export class NavigationComponent implements OnInit, OnDestroy {
     );
   }
 
+  // Several clusters may share a URL and a user: the cluster (fsid) tells them apart
+  private clusterKey(cluster: { name: string; url: string; user: string }) {
+    return `${cluster.name}-${cluster.url}-${cluster.user}`;
+  }
+
   checkClusterConnectionStatus() {
     this.clustersMap.forEach((clusterDetails, clusterName) => {
-      const clusterTokenStatus = this.clusterTokenStatus[clusterDetails.name];
+      const clusterTokenStatus =
+        this.clusterTokenStatus[`${clusterDetails.name}-${clusterDetails.user}`];
       const connectionStatus = clusterTokenStatus ? clusterTokenStatus.status : 0;
-      const user = clusterTokenStatus ? clusterTokenStatus.user : clusterDetails.user;
 
       this.clustersMap.set(clusterName, {
         ...clusterDetails,
-        cluster_connection_status: connectionStatus,
-        user: user
+        cluster_connection_status: connectionStatus
       });
 
       if (clusterDetails.cluster_alias === 'local-cluster') {
         this.clustersMap.set(clusterName, {
           ...clusterDetails,
-          cluster_connection_status: 0,
-          user: user
+          cluster_connection_status: 0
         });
       }
     });
@@ -167,7 +173,10 @@ export class NavigationComponent implements OnInit, OnDestroy {
           localStorage.setItem('current_cluster_name', `${value['name']}-${value[USER]}`);
           localStorage.setItem('cluster_api_url', value['url']);
         }
-        this.selectedCluster = this.clustersMap.get(`${value['url']}-${value[USER]}`) || {};
+        this.selectedCluster =
+          this.clustersMap.get(
+            this.clusterKey({ name: value['name'], url: value['url'], user: value[USER] })
+          ) || {};
         const clustersConfig = resp['config'];
         if (clustersConfig && typeof clustersConfig === 'object') {
           Object.keys(clustersConfig).forEach((clusterKey: string) => {
