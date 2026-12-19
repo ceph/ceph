@@ -1,5 +1,9 @@
 >=22.0.0
 
+* RGW: Usage summaries now include a separate ``account_summary`` for requests
+  attributed to RGW accounts. Historical usage and the existing user summary
+  are unchanged.
+
 * RADOS: Fixed a potential data corruption bug on Legacy Erasure Coded (EC) pools
   with EC overwrites enabled (Luminous onwards). Client I/O requests containing
   both a write and a truncate in the same request (theoretically possible via

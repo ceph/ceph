@@ -1014,6 +1014,34 @@ struct rgw_usage_data {
 };
 WRITE_CLASS_ENCODER(rgw_usage_data)
 
+struct rgw_usage_account_data {
+  std::map<std::string, rgw_usage_data> categories;
+  rgw_s3select_usage_data s3select;
+
+  void encode(ceph::buffer::list& bl) const {
+    ENCODE_START(1, 1, bl);
+    encode(categories, bl);
+    encode(s3select, bl);
+    ENCODE_FINISH(bl);
+  }
+
+  void decode(ceph::buffer::list::const_iterator& bl) {
+    DECODE_START(1, bl);
+    decode(categories, bl);
+    decode(s3select, bl);
+    DECODE_FINISH(bl);
+  }
+
+  void aggregate(const rgw_usage_account_data& other) {
+    for (const auto& [category, data] : other.categories) {
+      categories[category].aggregate(data);
+    }
+    s3select.aggregate(other.s3select);
+  }
+
+  void dump(ceph::Formatter* f) const;
+};
+WRITE_CLASS_ENCODER(rgw_usage_account_data)
 
 struct rgw_usage_log_entry {
   rgw_user owner;
@@ -1023,13 +1051,16 @@ struct rgw_usage_log_entry {
   rgw_usage_data total_usage; /* this one is kept for backwards compatibility */
   std::map<std::string, rgw_usage_data> usage_map;
   rgw_s3select_usage_data s3select_usage;
+  // Subset of the usage above, attributed to the billed accounts. A legacy
+  // owner/payer and bucket can aggregate requests billed to different accounts.
+  std::map<std::string, rgw_usage_account_data> account_usage;
 
   rgw_usage_log_entry() : epoch(0) {}
   rgw_usage_log_entry(std::string& o, std::string& b) : owner(o), bucket(b), epoch(0) {}
   rgw_usage_log_entry(std::string& o, std::string& p, std::string& b) : owner(o), payer(p), bucket(b), epoch(0) {}
 
   void encode(ceph::buffer::list& bl) const {
-    ENCODE_START(4, 1, bl);
+    ENCODE_START(5, 1, bl);
     encode(owner.to_str(), bl);
     encode(bucket, bl);
     encode(epoch, bl);
@@ -1040,12 +1071,13 @@ struct rgw_usage_log_entry {
     encode(usage_map, bl);
     encode(payer.to_str(), bl);
     encode(s3select_usage, bl);
+    encode(account_usage, bl);
     ENCODE_FINISH(bl);
   }
 
 
-   void decode(ceph::buffer::list::const_iterator& bl) {
-    DECODE_START(4, bl);
+  void decode(ceph::buffer::list::const_iterator& bl) {
+    DECODE_START(5, bl);
     std::string s;
     decode(s, bl);
     owner.from_str(s);
@@ -1068,6 +1100,11 @@ struct rgw_usage_log_entry {
     if (struct_v >= 4) {
       decode(s3select_usage, bl);
     }
+    if (struct_v >= 5) {
+      decode(account_usage, bl);
+    } else {
+      account_usage.clear();
+    }
     DECODE_FINISH(bl);
   }
 
@@ -1088,6 +1125,10 @@ struct rgw_usage_log_entry {
 
     if (!categories || !categories->size() || categories->count("s3select")) {
       s3select_usage.aggregate(e.s3select_usage);
+    }
+
+    for (const auto& [id, usage] : e.account_usage) {
+      account_usage[id].aggregate(usage);
     }
   }
 
