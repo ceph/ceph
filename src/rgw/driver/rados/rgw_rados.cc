@@ -6352,10 +6352,15 @@ int RGWRados::store_delete_bucket_info_flag(RGWBucketInfo& bucket_info, std::map
   const rgw_bucket& bucket = bucket_info.bucket;
   static constexpr auto max_retries = 10;
   rgw::bucket_log_layout_generation index_log;
-  int shards_num;
+  int shards_num = 0;
   int retries = 0;
   int r = 0;
   do {
+    if (bucket_info.layout.logs.empty()) {
+      ldpp_dout(dpp, 0) << "ERROR: bucket=" << bucket << " has no log generation to mark deleted" << dendl;
+      r = -EINVAL;
+      break;
+    }
     bucket_info.flags |= BUCKET_DELETED;
     index_log = bucket_info.layout.logs.back();
     shards_num = rgw::num_shards(index_log);
@@ -6579,8 +6584,11 @@ int RGWRados::delete_bucket(RGWBucketInfo& bucket_info, std::map<std::string, bu
       return r;
   }
 
-  /* if the bucket is not synced we can remove the meta file */
-  if (!svc.zone->is_syncing_bucket_meta()) {
+  /* if the bucket is not synced we can remove the meta file. the same holds
+   * for a bucket with no log generation (an indexless bucket): peers have no
+   * log of it to sync, and the bilog trimmer, which removes instances marked
+   * 'deleted', skips a bucket without a log */
+  if (!svc.zone->is_syncing_bucket_meta() || bucket_info.layout.logs.empty()) {
     r = ctl.bucket->remove_bucket_instance_info(bucket, bucket_info, y, dpp);
     if (r < 0) {
       return r;
