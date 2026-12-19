@@ -1781,8 +1781,8 @@ TEST_F(ConditionTest, KeyStoneRoleNotStringEquals)
   Condition cond{TokenID::StringNotEquals, key.data(), key.size(), false};
   cond.vals.push_back("admin");
 
-  // No roles
-  EXPECT_FALSE(cond.eval({}, nullptr));
+  // No roles: the key is absent, and a negated operator holds
+  EXPECT_TRUE(cond.eval({}, nullptr));
 
   // Role matches
   EXPECT_FALSE(cond.eval({{key, "admin"}}, nullptr));
@@ -1863,4 +1863,217 @@ TEST_F(ConditionTest, KeystoneUserIdStringEquals)
   EXPECT_FALSE(cond.eval({}, nullptr));
   EXPECT_TRUE(cond.eval({{key, "user-123"}}, nullptr));
   EXPECT_FALSE(cond.eval({{key, "user-456"}}, nullptr));
+}
+
+TEST_F(ConditionTest, SecureTransportEnvironment)
+{
+  RGWProcessEnv penv;
+  RGWEnv rgw_env;
+  std::unique_ptr<rgw::sal::User> user = std::make_unique<DumbUser>(rgw_user());
+  req_state rgw_req_state(cct.get(), penv, &rgw_env, 0);
+  rgw_req_state.set_user(user);
+  const std::string key = "aws:SecureTransport";
+
+  rgw_build_iam_environment(&rgw_req_state);
+  ASSERT_EQ(rgw_req_state.env.count(key), 1u);
+  EXPECT_EQ(rgw_req_state.env.find(key)->second, "false");
+
+  rgw_env.set("SERVER_PORT_SECURE", "443");
+  rgw_req_state.env.clear();
+  rgw_build_iam_environment(&rgw_req_state);
+  ASSERT_EQ(rgw_req_state.env.count(key), 1u);
+  EXPECT_EQ(rgw_req_state.env.find(key)->second, "true");
+}
+
+TEST_F(ConditionTest, RequireSecureTransport)
+{
+  // The usual "require TLS" bucket policy
+  const std::string text = R"({
+    "Version": "2012-10-17",
+    "Statement": [{
+      "Effect": "Deny",
+      "Principal": "*",
+      "Action": "s3:*",
+      "Resource": ["arn:aws:s3:::bucket", "arn:aws:s3:::bucket/*"],
+      "Condition": {"Bool": {"aws:SecureTransport": "false"}}
+    }]
+  })";
+  const std::string tenant;
+  const Policy p(cct.get(), &tenant, text, true);
+  const ARN arn(Partition::aws, Service::s3, "", tenant, "bucket/obj");
+  const auto ident = PrincipalIdentity(Principal::account("ACCOUNT"));
+  boost::optional<Principal> principal;
+
+  RGWProcessEnv penv;
+  RGWEnv rgw_env;
+  std::unique_ptr<rgw::sal::User> user = std::make_unique<DumbUser>(rgw_user());
+  req_state rgw_req_state(cct.get(), penv, &rgw_env, 0);
+  rgw_req_state.set_user(user);
+
+  rgw_build_iam_environment(&rgw_req_state);
+  EXPECT_EQ(p.eval(rgw_req_state.env, ident, s3GetObject, arn, principal),
+            Effect::Deny);
+
+  rgw_env.set("SERVER_PORT_SECURE", "443");
+  rgw_req_state.env.clear();
+  rgw_build_iam_environment(&rgw_req_state);
+  EXPECT_EQ(p.eval(rgw_req_state.env, ident, s3GetObject, arn, principal),
+            Effect::Pass);
+}
+
+TEST_F(ConditionTest, AbsentKey)
+{
+  const std::string key = "s3:x-amz-server-side-encryption";
+  const Environment other = {{"s3:x-amz-acl", "private"}};
+
+  for (auto op : {TokenID::StringNotEquals, TokenID::StringNotEqualsIgnoreCase,
+                  TokenID::StringNotLike, TokenID::NumericNotEquals,
+                  TokenID::DateNotEquals, TokenID::NotIpAddress,
+                  TokenID::ArnNotEquals, TokenID::ArnNotLike,
+                  TokenID::ForAllValuesStringEquals,
+                  TokenID::ForAllValuesStringEqualsIgnoreCase,
+                  TokenID::ForAllValuesStringLike}) {
+    SCOPED_TRACE(static_cast<int>(op));
+    Condition c{op, key.data(), key.size(), false};
+    c.vals.push_back("AES256");
+    EXPECT_TRUE(c.eval({}, nullptr));
+    EXPECT_TRUE(c.eval(other, nullptr));
+  }
+
+  for (auto op : {TokenID::StringEquals, TokenID::StringEqualsIgnoreCase,
+                  TokenID::StringLike, TokenID::ForAnyValueStringEquals,
+                  TokenID::ForAnyValueStringEqualsIgnoreCase,
+                  TokenID::ForAnyValueStringLike, TokenID::NumericEquals,
+                  TokenID::NumericLessThan, TokenID::NumericLessThanEquals,
+                  TokenID::NumericGreaterThan,
+                  TokenID::NumericGreaterThanEquals, TokenID::DateEquals,
+                  TokenID::DateLessThan, TokenID::DateLessThanEquals,
+                  TokenID::DateGreaterThan, TokenID::DateGreaterThanEquals,
+                  TokenID::Bool, TokenID::BinaryEquals, TokenID::IpAddress,
+                  TokenID::ArnEquals, TokenID::ArnLike}) {
+    SCOPED_TRACE(static_cast<int>(op));
+    Condition c{op, key.data(), key.size(), false};
+    c.vals.push_back("AES256");
+    EXPECT_FALSE(c.eval({}, nullptr));
+    EXPECT_FALSE(c.eval(other, nullptr));
+
+    // ...IfExists holds whenever the key is absent
+    Condition ife{op, key.data(), key.size(), true};
+    ife.vals.push_back("AES256");
+    EXPECT_TRUE(ife.eval({}, nullptr));
+  }
+
+  Condition sne_ife{TokenID::StringNotEquals, key.data(), key.size(), true};
+  sne_ife.vals.push_back("AES256");
+  EXPECT_TRUE(sne_ife.eval({}, nullptr));
+}
+
+TEST_F(ConditionTest, DenyNegatedConditionOnAbsentKey)
+{
+  const std::string text = R"({
+    "Version": "2012-10-17",
+    "Statement": [{
+      "Effect": "Allow",
+      "Principal": "*",
+      "Action": "s3:PutObject",
+      "Resource": "arn:aws:s3:::bucket/*"
+    }, {
+      "Effect": "Deny",
+      "Principal": "*",
+      "Action": "s3:PutObject",
+      "Resource": "arn:aws:s3:::bucket/*",
+      "Condition": {
+        "StringNotEquals": {"s3:x-amz-server-side-encryption": "AES256"}
+      }
+    }]
+  })";
+  const std::string tenant;
+  const Policy p(cct.get(), &tenant, text, true);
+  const ARN arn(Partition::aws, Service::s3, "", tenant, "bucket/obj");
+  const auto ident = PrincipalIdentity(Principal::account("ACCOUNT"));
+  boost::optional<Principal> principal;
+  const auto put = rgw::IAM::s3PutObject;
+
+  EXPECT_EQ(p.eval({}, ident, put, arn, principal), Effect::Deny);
+  EXPECT_EQ(p.eval({{"s3:x-amz-server-side-encryption", "aws:kms"}},
+                   ident, put, arn, principal), Effect::Deny);
+  EXPECT_EQ(p.eval({{"s3:x-amz-server-side-encryption", "AES256"}},
+                   ident, put, arn, principal), Effect::Allow);
+}
+
+TEST_F(ConditionTest, KeyNameCase)
+{
+  const Environment env = {{"aws:SourceIp", "192.0.2.1"},
+                           {"aws:username", "alice"},
+                           {"s3:prefix", "alice"},
+                           {"s3:ExistingObjectTag/Project", "blue"}};
+  EXPECT_EQ(env.count("aws:SourceIp"), 1u);
+  EXPECT_EQ(env.count("aws:SourceIP"), 1u);
+  EXPECT_EQ(env.count("AWS:SOURCEIP"), 1u);
+  EXPECT_EQ(env.count("aws:SourceIpv6"), 0u);
+  // the tag key after the '/' keeps its case
+  EXPECT_EQ(env.count("S3:EXISTINGOBJECTTAG/Project"), 1u);
+  EXPECT_EQ(env.count("s3:ExistingObjectTag/project"), 0u);
+
+  for (std::string key : {"aws:SourceIp", "aws:SourceIP", "AWS:sourceip"}) {
+    Condition c{TokenID::IpAddress, key.data(), key.size(), false};
+    c.vals.push_back("192.0.2.0/24");
+    EXPECT_TRUE(c.eval(env, nullptr)) << key;
+  }
+
+  {
+    std::string key = "s3:existingobjecttag/Project";
+    Condition c{TokenID::StringEquals, key.data(), key.size(), false};
+    c.vals.push_back("blue");
+    EXPECT_TRUE(c.eval(env, nullptr));
+  }
+  {
+    std::string key = "s3:ExistingObjectTag/PROJECT";
+    Condition c{TokenID::StringEquals, key.data(), key.size(), false};
+    c.vals.push_back("blue");
+    EXPECT_FALSE(c.eval(env, nullptr));
+  }
+
+  const std::string tenant;
+  const std::string text = R"({
+    "Version": "2012-10-17",
+    "Statement": [{
+      "Effect": "Allow",
+      "Principal": "*",
+      "Action": "s3:ListBucket",
+      "Resource": "arn:aws:s3:::bucket",
+      "Condition": {"StringEquals": {"S3:Prefix": "${AWS:UserName}"}}
+    }]
+  })";
+  const Policy p(cct.get(), &tenant, text, true);
+  ASSERT_EQ(p.statements.size(), 1u);
+  ASSERT_EQ(p.statements[0].conditions.size(), 1u);
+  EXPECT_TRUE(p.statements[0].conditions[0].eval(env, nullptr));
+}
+
+TEST_F(ConditionTest, DenyWithKeyInOtherCase)
+{
+  const std::string text = R"({
+    "Version": "2012-10-17",
+    "Statement": [{
+      "Effect": "Allow",
+      "Principal": "*",
+      "Action": "s3:GetObject",
+      "Resource": "arn:aws:s3:::bucket/*"
+    }, {
+      "Effect": "Deny",
+      "Principal": "*",
+      "Action": "s3:GetObject",
+      "Resource": "arn:aws:s3:::bucket/*",
+      "Condition": {"IpAddress": {"aws:SourceIP": "0.0.0.0/0"}}
+    }]
+  })";
+  const std::string tenant;
+  const Policy p(cct.get(), &tenant, text, true);
+  const ARN arn(Partition::aws, Service::s3, "", tenant, "bucket/obj");
+  const auto ident = PrincipalIdentity(Principal::account("ACCOUNT"));
+  boost::optional<Principal> principal;
+
+  EXPECT_EQ(p.eval({{"aws:SourceIp", "192.0.2.1"}}, ident, s3GetObject, arn,
+                   principal), Effect::Deny);
 }
