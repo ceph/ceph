@@ -31,6 +31,7 @@
 #include "mon/mon_types.h"
 
 #include <cstdint>
+#include <functional>
 #include <iosfwd>
 #include <map>
 #include <optional>
@@ -539,6 +540,36 @@ public:
                              bool primary, std::set<pg_t>& pgs) const;
 
   std::set<std::string> osd_parentage(const OSDMap& osdmap, int id) const;
+
+  /// PGs that are overdue for a scrub and for a deep scrub
+  struct overdue_scrubs_t {
+    uint64_t not_scrubbed = 0;
+    uint64_t not_deep_scrubbed = 0;
+  };
+  using overdue_scrub_cb_t =
+    std::function<void(const pg_t& pgid, const pg_stat_t& stat)>;
+  /**
+   * Count the PGs that PG_NOT_SCRUBBED and PG_NOT_DEEP_SCRUBBED report.
+   *
+   * A PG is overdue when its last scrub (or deep scrub) is older than the
+   * pool's scrub_max_interval (or deep_scrub_interval), or the global
+   * osd_scrub_max_interval (or osd_deep_scrub_interval) when the pool has
+   * none, plus mon_warn_pg_not_scrubbed_ratio (or
+   * mon_warn_pg_not_deep_scrubbed_ratio) of that interval. A ratio of 0
+   * turns that count off. The health checks and "pg stat" both call this,
+   * so they use the same test.
+   *
+   * @param on_not_scrubbed called, when set, for each PG not scrubbed in time
+   * @param on_not_deep_scrubbed called, when set, for each PG not
+   *        deep-scrubbed in time
+   */
+  overdue_scrubs_t get_overdue_scrubs(
+    CephContext *cct,
+    const OSDMap& osdmap,
+    utime_t now,
+    const overdue_scrub_cb_t& on_not_scrubbed = {},
+    const overdue_scrub_cb_t& on_not_deep_scrubbed = {}) const;
+
   void get_health_checks(
     CephContext *cct,
     const OSDMap& osdmap,
