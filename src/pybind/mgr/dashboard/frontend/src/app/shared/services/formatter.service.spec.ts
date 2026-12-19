@@ -100,6 +100,9 @@ describe('FormatterService', () => {
       expect(service.toBytes('100MIB')).toBe(104857600);
       expect(service.toBytes('1.532KiB')).toBe(Math.round(1.532 * 1024));
       expect(service.toBytes('0.000000000001TiB')).toBe(1);
+      expect(service.toBytes('100 MB/s')).toBe(104857600);
+      expect(service.toBytes('100 MiB/s')).toBe(104857600);
+      expect(service.toBytes('100 MiB/m')).toBe(104857600);
     });
 
     it('should convert values to human readable again', () => {

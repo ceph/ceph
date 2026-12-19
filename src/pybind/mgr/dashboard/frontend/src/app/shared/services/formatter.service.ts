@@ -90,7 +90,7 @@ export class FormatterService {
     const base = 1024;
     const units = ['b', 'k', 'm', 'g', 't', 'p', 'e', 'z', 'y'];
     const bytesRegexMatch = RegExp(
-      '^(\\d+(.\\d+)?) ?([' + units.join('') + ']?(b|ib|B/s|B/m|iB/m)?)?$',
+      '^(\\d+(.\\d+)?) ?([' + units.join('') + ']?(b|ib|B/s|iB/s|B/m|iB/m)?)?$',
       'i'
     ).exec(value);
     if (bytesRegexMatch === null) {
