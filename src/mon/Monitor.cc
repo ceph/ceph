@@ -6926,6 +6926,9 @@ void Monitor::ms_handle_accept(Connection *con)
     std::lock_guard l(session_map_lock);
     if (state == STATE_SHUTDOWN) {
       dout(10) << __func__ << " ignoring new con " << con << " (shutdown)" << dendl;
+      // a local mark_down() delivers no ms_handle_reset(): break the
+      // con <-> session ref cycle here
+      con->set_priv(nullptr);
       con->mark_down();
       return;
     }
