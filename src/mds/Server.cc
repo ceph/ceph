@@ -2168,9 +2168,13 @@ void Server::journal_and_reply(const MDRequestRef& mdr, CInode *in, CDentry *dn,
 
     mdr->set_queued_next_replay_op();
     mds->queue_one_replay();
-  } else if (mdr->did_early_reply)
+  } else if (mdr->did_early_reply) {
     mds->locker->handle_locks_for_early_reply(mdr.get());
-  else
+    // a freeze, e.g. of a subtree being exported, waits for the auth pins
+    // of the request until it is journaled
+    if (mdr->has_freezing_auth_pin())
+      mdlog->flush();
+  } else
     mdlog->flush();
 }
 
