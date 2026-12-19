@@ -39,6 +39,13 @@ target_link_libraries(unittest_counter ceph-common)
 
 # FreeBSD only has shims to support NUMA, no functional code.
 if(LINUX)
+# unittest_cpu_placement
+add_executable(unittest_cpu_placement
+  test_cpu_placement.cc
+  )
+add_ceph_unittest(unittest_cpu_placement)
+target_link_libraries(unittest_cpu_placement ceph-common)
+
 # unittest_numa
 add_executable(unittest_numa
   test_numa.cc

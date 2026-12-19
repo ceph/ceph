@@ -98,6 +98,7 @@ set(common_srcs
   mempool.cc
   mime.c
   numa.cc
+  cpu_placement.cc
   openssl_opts_handler.cc
   options.cc
   page.cc

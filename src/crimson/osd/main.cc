@@ -89,6 +89,9 @@ int main(int argc, const char* argv[])
   }
   auto &early_config = early_config_result.value();
   INFO("early config parsed successfully");
+  if (early_config.auto_cpu_num) {
+    crimson::osd::apply_cpu_placement(early_config);
+  }
 
   auto seastar_n_early_args = early_config.get_early_args();
   auto config_proxy_args = early_config.ceph_args;
