@@ -94,6 +94,15 @@ Example: Journal import/export
     It is wise to use the ``journal export <backup file>`` command to make a journal backup
     before any further manipulation.
 
+.. note::
+
+    ``journal export`` writes the journal data at its original offset in a
+    sparse file. The hole before the data takes no space, but the file system
+    that holds the backup must allow files as large as the end of the journal
+    (the start offset plus the length). If the export fails with ``Invalid
+    argument`` or ``File too large``, write the backup to a file system with a
+    larger maximum file size.
+
 Header mode
 -----------
 
