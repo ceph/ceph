@@ -127,6 +127,66 @@ if(WITH_MANPAGE)
   if(NOT SPHINX_BUILD)
     message(FATAL_ERROR "Can't find sphinx-build.")
   endif(NOT SPHINX_BUILD)
+  # The man page ceph-news(7) needs the Python modules of the Sphinx
+  # extension ceph_release_notes. Examine the Python interpreter that
+  # runs sphinx-build: it is in the first line of the script. For a long
+  # path or a path with a space, pip writes "#!/bin/sh" in the first line,
+  # and the line '''exec' <python> "$0" "$@" below it. The path of a
+  # <python> with a space has double quotes.
+  file(STRINGS ${SPHINX_BUILD} sphinx_build_lines LIMIT_COUNT 2)
+  list(LENGTH sphinx_build_lines sphinx_build_line_count)
+  set(sphinx_build_python)
+  if(sphinx_build_line_count GREATER 0)
+    list(GET sphinx_build_lines 0 sphinx_build_shebang)
+  else()
+    set(sphinx_build_shebang)
+  endif()
+  if(sphinx_build_shebang MATCHES "^#!(.+)$")
+    string(STRIP "${CMAKE_MATCH_1}" sphinx_build_interpreter)
+    separate_arguments(sphinx_build_python UNIX_COMMAND "${sphinx_build_interpreter}")
+    # For "#!/usr/bin/env <program>", examine the program.
+    list(GET sphinx_build_python 0 sphinx_build_program)
+    get_filename_component(sphinx_build_program "${sphinx_build_program}" NAME)
+    list(LENGTH sphinx_build_python sphinx_build_word_count)
+    if(sphinx_build_program STREQUAL "env" AND sphinx_build_word_count GREATER 1)
+      list(GET sphinx_build_python 1 sphinx_build_program)
+      get_filename_component(sphinx_build_program "${sphinx_build_program}" NAME)
+    endif()
+    if(sphinx_build_program MATCHES "^(sh|bash|dash|ksh|zsh)$")
+      set(sphinx_build_python)
+      if(sphinx_build_line_count GREATER 1)
+        list(GET sphinx_build_lines 1 sphinx_build_exec)
+        # Do not join the two tests with OR: CMake evaluates both, and a
+        # test that does not match clears CMAKE_MATCH_1.
+        if(sphinx_build_exec MATCHES "^'''exec' \"([^\"]+)\" ")
+          set(sphinx_build_python "${CMAKE_MATCH_1}")
+        elseif(sphinx_build_exec MATCHES "^'''exec' ([^ \"]+) ")
+          set(sphinx_build_python "${CMAKE_MATCH_1}")
+        endif()
+        set(sphinx_build_interpreter "${sphinx_build_python}")
+      endif()
+    endif()
+  endif()
+  if(NOT sphinx_build_python)
+    message(WARNING
+      "Cannot find the Python interpreter of ${SPHINX_BUILD}. Thus the "
+      "configuration does not check the Python modules of the man page "
+      "ceph-news(7). The man page needs the packages markdown-it-py and "
+      "PyYAML for the Python interpreter of sphinx-build.")
+  else()
+    execute_process(
+      COMMAND ${sphinx_build_python} -c "import markdown_it, yaml"
+      RESULT_VARIABLE sphinx_build_import_result
+      OUTPUT_QUIET
+      ERROR_QUIET)
+    if(NOT sphinx_build_import_result EQUAL 0)
+      message(FATAL_ERROR
+        "The Python interpreter of ${SPHINX_BUILD} (${sphinx_build_interpreter}) "
+        "cannot import the modules markdown_it and yaml. The man page "
+        "ceph-news(7) needs them. Install the packages markdown-it-py and "
+        "PyYAML for that interpreter, or set WITH_MANPAGE=OFF.")
+    endif()
+  endif()
 endif(WITH_MANPAGE)
 
 include_directories(
