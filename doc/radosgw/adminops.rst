@@ -4,6 +4,10 @@
  Admin Operations
 ==================
 
+.. meta::
+   :description: The Ceph Object Gateway (RGW) Admin Operations REST API and the operations it supports for usage, accounts, users, keys, buckets, capabilities, quotas, rate limits and dedup, with their parameters.
+   :ceph-page-type: reference
+
 An admin API request will be done on a URI that starts with the configurable 'admin'
 resource entry point. Authorization for the admin API duplicates the S3 authorization
 mechanism. Some operations require that the user holds special administrative capabilities.

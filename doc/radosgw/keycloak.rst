@@ -4,6 +4,10 @@
 Integrating Keycloak with RadosGW
 =================================
 
+.. meta::
+   :description: Use Keycloak as the OpenID Connect identity provider for Ceph Object Gateway STS: enable STS on the gateway, fetch a web token with curl, add user tags to the token and introspect it.
+   :ceph-page-type: procedure
+
 If Keycloak is set up as an OpenID Connect Identity Provider, it can be used by
 mobile apps and web apps to authenticate their users. By using the web token
 returned by the authentication process, a mobile app or web app can call

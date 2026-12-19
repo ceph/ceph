@@ -4,6 +4,10 @@
 RGW Support for Multifactor Authentication
 ==========================================
 
+.. meta::
+   :description: The radosgw-admin mfa commands that create, list, show, check, resync and remove TOTP tokens for S3 multifactor authentication (MFA) in the Ceph Object Gateway, and the terms they use.
+   :ceph-page-type: reference
+
 The S3 multifactor authentication (MFA) feature allows
 users to require the use of one-time password when removing
 objects on certain buckets. The buckets need to be configured

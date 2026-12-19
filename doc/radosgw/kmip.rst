@@ -4,6 +4,10 @@
 KMIP Integration
 ================
 
+.. meta::
+   :description: Use a KMIP server, IBM SKLM or PyKMIP (for testing only), for Ceph Object Gateway (RGW) SSE-KMS encryption: register Ceph as a client, create keys, configure RGW, and upload an object.
+   :ceph-page-type: procedure
+
 `KMIP`_ can be used as a secure key management service for
 :ref:`Server-Side Encryption <radosgw-encryption>` (SSE-KMS).
 

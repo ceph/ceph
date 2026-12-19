@@ -2,6 +2,10 @@
 Open Policy Agent Integration
 ==============================
 
+.. meta::
+   :description: How the Ceph Object Gateway (RGW) asks Open Policy Agent (OPA) whether an authenticated request is allowed, the settings that turn this on, and a sample OPA query and response.
+   :ceph-page-type: concept
+
 Open Policy Agent (OPA) is a lightweight general-purpose policy engine
 that can be co-located with a service. OPA can be integrated as a
 sidecar, host-level daemon, or library.
