@@ -249,6 +249,16 @@ done
 
         self.assertGreater(getlrg(), lrg)
 
+        # The ratio of 4 only gets the ESubtreeMap with all the pins out
+        # soon. Back at the default, the 10000 events below fill about 10
+        # segments and start at most one major segment.
+        self.config_rm('mds', 'mds_log_minor_segments_per_major_segment')
+        self.wait_until_true(
+            lambda: self.fs.rank_asok(
+                ['config', 'get', 'mds_log_minor_segments_per_major_segment'])
+                ['mds_log_minor_segments_per_major_segment'] == '16',
+            timeout=30)
+
         # flush everything out so ESubtreeMap is the only event in the log
         self.fs.rank_asok(["flush", "journal"], rank=0)
 

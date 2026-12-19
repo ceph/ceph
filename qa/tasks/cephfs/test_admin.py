@@ -1519,6 +1519,57 @@ class TestConfigCommands(CephFSTestCase):
         out = self.fs.rank_tell(['config', 'get', test_key])
         self.assertEqual(out[test_key], test_val)
 
+    def _mds_asok_config_set(self, key, value):
+        """
+        Set an option through the admin socket of rank 0, which wins over a
+        [mds] value in ceph.conf, and put the old value back at cleanup:
+        the MDS daemon outlives the test and its file system.
+        """
+        name = self.fs.get_rank(rank=0)['name']
+        old = self.fs.mds_asok(['config', 'get', key], mds_id=name)[key]
+        self.fs.mds_asok(['config', 'set', key, str(value)], mds_id=name)
+        self.addCleanup(self.fs.mds_asok, ['config', 'set', key, old],
+                        mds_id=name)
+
+    def test_mds_minor_segments_per_major_segment_runtime(self):
+        """
+        That a change of mds_log_minor_segments_per_major_segment applies
+        to the running MDS: a major segment is started after that many
+        minor segments, without a restart.
+        """
+        minor = 4
+        added = 2 * (minor + 1) + 2
+
+        def mds_log():
+            return self.fs.rank_asok(['perf', 'dump', 'mds_log'])['mds_log']
+
+        # Short segments, and no trimming: segmjr counts the major
+        # segments in the log, and trimming would drop some of them.
+        # vstart.sh sets mds_debug_subtrees, and every ESubtreeMap that it
+        # journals starts a major segment.
+        self._mds_asok_config_set('mds_debug_subtrees', 'false')
+        self._mds_asok_config_set('mds_log_max_segments', 10000)
+        self._mds_asok_config_set('mds_log_events_per_segment', 8)
+        self.config_set('mds', 'mds_log_minor_segments_per_major_segment',
+                        minor)
+        self.addCleanup(self.config_rm, 'mds',
+                        'mds_log_minor_segments_per_major_segment')
+
+        self.mount_a.run_shell(["mkdir", "fill"])
+        start = mds_log()
+        n = 0
+        while mds_log()['segadd'] < start['segadd'] + added:
+            self.mount_a.run_shell(
+                ["mkdir"] + ["fill/%d_%d" % (n, i) for i in range(16)])
+            n += 1
+            self.assertLess(n, 1000, "the MDS does not add log segments")
+        end = mds_log()
+        log.info(f"mds_log before: {start}, after: {end}")
+
+        # With the default of 16 minor segments per major segment, at most
+        # one major segment can start in these segments.
+        self.assertGreaterEqual(end['segmjr'] - start['segmjr'], 2)
+
 
 class TestMirroringCommands(CephFSTestCase):
     CLIENTS_REQUIRED = 1
