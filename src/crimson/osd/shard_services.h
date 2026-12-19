@@ -88,6 +88,12 @@ class PerShardState {
     return per_shard_superblock.cluster_osdmap_trim_lower_bound;
   }
 
+  // the epochs of the osdmaps in the store. There may be gaps in them: see
+  // OSD::_handle_osd_map()
+  interval_set<epoch_t> get_stored_osdmap_epochs() const {
+    return per_shard_superblock.get_maps();
+  }
+
   // Op Management
   OSDOperationRegistry registry;
   OperationThrottler throttler;
@@ -836,6 +842,7 @@ public:
   FORWARD_TO_LOCAL(get_hb_stamps)
   FORWARD_TO_LOCAL(update_shard_superblock)
   FORWARD_TO_LOCAL(get_osdmap_tlb)
+  FORWARD_TO_LOCAL_CONST(get_stored_osdmap_epochs)
 
   FORWARD(pg_created, pg_created, local_state.pg_map)
 
