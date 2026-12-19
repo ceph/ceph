@@ -32,7 +32,7 @@
 #include "common/strescape.h" // for binstrprint()
 #include "common/filepath.h"
 
-#define dout_context g_ceph_context
+#define dout_context mds_dout_cct(dir && dir->mdcache ? dir->mdcache->mds : nullptr)
 #define dout_subsys ceph_subsys_mds
 #undef dout_prefix
 #define dout_prefix *_dout << "mds." << dir->mdcache->mds->get_nodeid() << ".cache.den(" << dir->dirfrag() << " " << name << ") "

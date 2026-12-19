@@ -757,4 +757,9 @@ public:
   bool ms_dispatch(const cref_t<Message> &m);
 };
 
+// dout of a rank goes to the log of its own daemon
+inline CephContext *mds_dout_cct(const MDSRank *mds) {
+  return mds ? mds->cct : g_ceph_context;
+}
+
 #endif // MDS_RANK_H_

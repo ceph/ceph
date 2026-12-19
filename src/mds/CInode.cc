@@ -60,7 +60,7 @@
 #include "messages/MClientCaps.h"
 #include "messages/MClientReply.h" // for struct InodeStat
 
-#define dout_context g_ceph_context
+#define dout_context mds_dout_cct(mdcache ? mdcache->mds : nullptr)
 #define dout_subsys ceph_subsys_mds
 #undef dout_prefix
 #define dout_prefix *_dout << "mds." << mdcache->mds->get_nodeid() << ".cache.ino(" << ino() << ") "

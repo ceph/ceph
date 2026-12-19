@@ -68,7 +68,7 @@
 #include "QuiesceDbManager.h"
 #include "QuiesceAgent.h"
 
-#define dout_context g_ceph_context
+#define dout_context cct
 #define dout_subsys ceph_subsys_mds
 #undef dout_prefix
 #define dout_prefix *_dout << "mds." << whoami << '.' << incarnation << ' '
@@ -79,6 +79,9 @@ using std::string;
 using std::vector;
 using TOPNSPC::common::cmd_getval;
 using TOPNSPC::common::cmd_getval_or;
+
+#undef dout_context
+#define dout_context mds_dout_cct(get_mds())
 
 class C_Flush_Journal : public MDSInternalContext {
 public:
@@ -465,6 +468,9 @@ private:
     f->close_section();
   }
 };
+
+#undef dout_context
+#define dout_context cct
 
 namespace {
 // the addresses of the MDS daemons in this process that hold a rank
