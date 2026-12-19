@@ -16,6 +16,7 @@
 #include "bluestore_types.h"
 #include "common/Formatter.h"
 #include "common/Checksummer.h"
+#include "include/crc32c.h"
 #include "include/container_ios.h"
 #include "osd/osd_types.h"
 #include "include/stringify.h"
@@ -948,6 +949,25 @@ void bluestore_blob_t::calc_csum(uint64_t b_off, const bufferlist& bl)
       get_csum_chunk_size(), b_off, bl.length(), bl, &csum_data);
     break;
   }
+}
+
+bool bluestore_blob_t::get_crc32c(uint64_t b_off, uint64_t len,
+				  uint32_t* crc) const
+{
+  const uint64_t cs = get_csum_chunk_size();
+  if (csum_type != Checksummer::CSUM_CRC32C || len == 0 ||
+      b_off % cs || len % cs ||
+      (b_off + len) / cs > get_csum_count()) {
+    return false;
+  }
+  // chain the per-chunk crcs (each with initial value -1):
+  // crc32c(buf, v) = crc32c(buf, -1) ^ crc32c(zeros(len(buf)), v ^ -1)
+  uint32_t c = -1;
+  for (uint64_t i = b_off / cs; i < (b_off + len) / cs; ++i) {
+    c = static_cast<uint32_t>(get_csum_item(i)) ^ ceph_crc32c_zeros(c ^ -1, cs);
+  }
+  *crc = c;
+  return true;
 }
 
 int bluestore_blob_t::verify_csum(uint64_t b_off, const bufferlist& bl,
