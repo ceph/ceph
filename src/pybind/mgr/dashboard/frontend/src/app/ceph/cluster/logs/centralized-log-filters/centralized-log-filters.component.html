@@ -1,0 +1,64 @@
+<div class="centralized-log-filters cds-mt-3">
+  <div class="centralized-log-filters__field">
+    <span
+      class="centralized-log-filters__label cds--type-body-compact-01"
+      i18n
+      >Component:</span
+    >
+    <cds-combo-box
+      cdComboBoxSearchReset
+      type="single"
+      size="md"
+      class="centralized-log-filters__combo"
+      [placeholder]="componentPlaceholder"
+      [items]="componentItems"
+      (selected)="onComponentSelected($event)"
+      (clear)="componentCleared.emit()"
+    >
+      <cds-dropdown-list></cds-dropdown-list>
+    </cds-combo-box>
+  </div>
+
+  <div class="centralized-log-filters__field">
+    <span
+      class="centralized-log-filters__label cds--type-body-compact-01"
+      i18n
+      >Service instance:</span
+    >
+    @for (key of [serviceInstanceComboKey]; track key) {
+      <cds-combo-box
+        cdComboBoxSearchReset
+        type="single"
+        size="md"
+        class="centralized-log-filters__combo"
+        [placeholder]="serviceInstancePlaceholder"
+        [items]="serviceInstanceItems"
+        [disabled]="!serviceInstanceItems.length"
+        (selected)="onServiceInstanceSelected($event)"
+        (clear)="serviceInstanceCleared.emit()"
+      >
+        <cds-dropdown-list></cds-dropdown-list>
+      </cds-combo-box>
+    }
+  </div>
+
+  <div class="centralized-log-filters__field">
+    <span
+      class="centralized-log-filters__label cds--type-body-compact-01"
+      i18n
+      >Level:</span
+    >
+    <cds-combo-box
+      cdComboBoxSearchReset
+      type="single"
+      size="md"
+      class="centralized-log-filters__combo"
+      [placeholder]="levelPlaceholder"
+      [items]="levelItems"
+      (selected)="onLevelSelected($event)"
+      (clear)="levelCleared.emit()"
+    >
+      <cds-dropdown-list></cds-dropdown-list>
+    </cds-combo-box>
+  </div>
+</div>
