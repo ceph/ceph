@@ -930,6 +930,37 @@ function maybe_update_pr_title_body {
     fi
 }
 
+function maybe_request_original_reviewers {
+    local reviewers_json
+    local remote_api_output_local
+    if [ -z "$original_pr" ] || [ -z "$backport_pr_number" ] ; then
+        return 0
+    fi
+    debug "Looking up reviewers who approved original PR ${original_pr}"
+    remote_api_output_local=$(curl -u ${github_user}:${github_token} --silent \
+        "https://api.github.com/repos/ceph/ceph/pulls/${original_pr}/reviews")
+    # Unique APPROVED logins, excluding bots and the backport opener.
+    reviewers_json=$(echo "$remote_api_output_local" | jq -c --arg me "$github_user" '
+        [ .[]
+          | select(.state=="APPROVED")
+          | .user.login
+          | select(. != null)
+          | select(. != $me)
+          | select(endswith("[bot]") | not)
+        ] | unique')
+    if [ "$reviewers_json" = "[]" ] || [ -z "$reviewers_json" ] || [ "$reviewers_json" = "null" ] ; then
+        info "No original APPROVED reviewers to request on backport PR ${backport_pr_number}"
+        return 0
+    fi
+    info "Requesting original reviewers on backport PR ${backport_pr_number}: ${reviewers_json}"
+    remote_api_output_local=$(curl -u ${github_user}:${github_token} --silent -X POST \
+        --data-binary "{\"reviewers\":${reviewers_json}}" \
+        "https://api.github.com/repos/ceph/ceph/pulls/${backport_pr_number}/requested_reviewers") || true
+    if echo "$remote_api_output_local" | jq -e '.message' >/dev/null 2>&1 ; then
+        warning "Could not request original reviewers: $(echo "$remote_api_output_local" | jq -r '.message')"
+    fi
+}
+
 function milestone_number_from_remote_api {
     local mtt="$1"  # milestone to try
     local mn=""     # milestone number
@@ -1788,6 +1819,7 @@ fi
 
 if [ "$PR_PHASE" ] || [ "$EXISTING_PR" ] ; then
     maybe_update_pr_milestone_labels
+    maybe_request_original_reviewers
 fi
 
 if [ "$TRACKER_PHASE" ] ; then
