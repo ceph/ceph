@@ -3777,9 +3777,11 @@ void Migrator::send_lazy_cap_import(CInode *in, Capability *cap,
 {
   cap->clear_lazy_import();
   Session *session = cap->get_session();
-  if (!session->get_connection()) {
-    // the IMPORT waits for the client to open a session here, which only
-    // the exporter's EXPORT makes it do
+  // one EXPORT per client makes it open a session; the IMPORTs wait for it
+  if (session->get_connection()) {
+    if (!lazy_cap_session_asked.empty())
+      lazy_cap_session_asked.erase(cap->get_client());
+  } else if (!lazy_cap_session_asked.count(cap->get_client())) {
     inodeno_t ino = in->ino();
     client_t client = cap->get_client();
     uint64_t cap_id = cap->get_cap_id();
@@ -3799,6 +3801,8 @@ void Migrator::send_lazy_cap_import(CInode *in, Capability *cap,
         })) {
       dout(1) << "mds." << p.peer << " is gone, client." << client
               << " is not told about its cap on " << *in << dendl;
+    } else {
+      lazy_cap_session_asked.insert(client);
     }
   }
   mdcache->do_cap_import(session, in, cap, p.cap_id, p.seq,
@@ -3852,6 +3856,8 @@ void Migrator::drain_lazy_cap_imports()
           << " queued" << dendl;
   if (!lazy_cap_queue.empty())
     queue_lazy_cap_drain();
+  else
+    lazy_cap_session_asked.clear();
 }
 
 void Migrator::expire_lazy_cap_routes(ceph::coarse_mono_time now)

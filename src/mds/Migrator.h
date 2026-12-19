@@ -292,6 +292,8 @@ protected:
   std::map<std::pair<CInode*, client_t>, lazy_cap_peer_t> lazy_cap_peers;
   std::deque<std::pair<CInode*, client_t>> lazy_cap_queue;
   bool lazy_cap_drain_queued = false;
+  // clients without a session here that an exporter was asked to tell
+  std::set<client_t> lazy_cap_session_asked;
   struct lazy_cap_route_t {
     mds_rank_t rank;
     ceph::coarse_mono_time expires;
