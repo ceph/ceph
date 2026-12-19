@@ -234,6 +234,8 @@ described at the start of this page.
 .. confval:: rgw_bucket_sync_spawn_window
 .. confval:: rgw_data_sync_spawn_window
 .. confval:: rgw_meta_sync_spawn_window
+.. confval:: rgw_realm_reload_pause_timeout
+.. confval:: rgw_realm_reload_max_delay
 
 .. important:: The values of :confval:`rgw_data_log_num_shards` and
    :confval:`rgw_md_log_max_shards` should not be changed after sync has
