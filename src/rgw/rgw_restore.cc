@@ -535,6 +535,16 @@ int Restore::process_restore_entry(RestoreEntry& entry, optional_yield y)
   // now go ahead with restoring object
   ret = obj->restore_obj_from_cloud(bucket.get(), tier.get(), cct, days, in_progress, size, 
 		  		      this, y);
+  if (ret == -ECANCELED) {
+    // the head changed since it was read (overwrite, delete or attribute
+    // update). not a failure: keep the entry queued for the next cycle to
+    // re-check, and don't notify waiters; they keep polling the head
+    ldpp_dout(this, 5) << __PRETTY_FUNCTION__ << ": Restore of object("
+                       << obj->get_key()
+                       << ") canceled (object changed concurrently)" << dendl;
+    entry.status = rgw::sal::RGWRestoreStatus::RestoreAlreadyInProgress;
+    return 0;
+  }
   if (ret < 0) {
     ldpp_dout(this, -1) << __PRETTY_FUNCTION__ << ": Restore of object(" << obj->get_key() << ") failed" << ret << dendl;	  
     auto reset_ret = set_cloud_restore_status(this, obj.get(), y, rgw::sal::RGWRestoreStatus::RestoreFailed);
