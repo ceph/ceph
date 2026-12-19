@@ -23,3 +23,21 @@ release-notes:
 
           The SNS topic actions other than `sns:Publish` now map to `READ_ACP` and
           `WRITE_ACP`. The action `sns:Publish` stays `WRITE`.
+
+          A subuser below `full` no longer carries the administrative privileges
+          of its user. The user's `--admin` and `--system` flags apply only with
+          `full`. So do all of the user's administrative capabilities (`caps`),
+          read capabilities included. A subuser of an account root below `full`
+          has the root's default permissions only for the operations its access
+          level covers. It needs `full` or a policy for IAM actions and session
+          tokens. No subuser below `full` of an account user or root can assume
+          a role with its own credentials any longer. The same limits apply to a
+          session token issued to such a subuser. An account user whose policies
+          let it create its own access keys still lets its subusers obtain such
+          a key, which carries no access level. Keystone tokens are not
+          affected.
+
+          A client that relies on such a subuser for administration needs the
+          `full` access level or a user of its own. This includes read-only
+          monitoring through the admin API. In an account, a policy that allows
+          the subuser also suffices, except for assuming a role.

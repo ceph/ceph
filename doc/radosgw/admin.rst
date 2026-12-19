@@ -135,6 +135,19 @@ For example:
    Such a policy is an identity policy of the user, or a bucket or topic policy
    that names ``user/<user>``.
 
+.. note:: The administrative privileges of the user need ``full`` too. A
+   subuser below ``full`` does not carry the user's ``--admin`` or
+   ``--system`` flag. It carries none of the user's administrative
+   capabilities, read capabilities included. The same holds for a session
+   token issued to such a subuser. A subuser of an account root has the root's
+   default permissions on the account's resources only as far as its access
+   level. It needs ``full`` for IAM actions and session tokens, unless a policy
+   allows them. No subuser below ``full`` of an account user or root can assume
+   a role with its own credentials. Those are its keys and the session tokens
+   issued to it. The policies of an account user apply to its subusers too. If
+   they let the user create or update its own access keys, such a subuser can
+   obtain a key of the user, which carries no access level.
+
 .. code-block:: javascript
 
   { "user_id": "johndoe",
@@ -440,12 +453,17 @@ following form:
 
    radosgw-admin caps rm --uid=johndoe --caps={caps}
 
+The capabilities, read capabilities included, apply only to the user's own
+keys and to its subusers with the ``full`` access level.
+
 Admin and System Users
 ----------------------
 
 Users with the ``--admin`` or ``--system`` flag have global read and write
 permissions. These permissions apply to all APIs including S3 and Swift,
-unlike Admin Capabilities, and cannot be denied by IAM policy.
+unlike Admin Capabilities, and cannot be denied by IAM policy. Like the
+capabilities, they apply only to the user's own keys and to its subusers with
+the ``full`` access level.
 
 The ``--system`` flag should only be used as documented in :ref:`Multisite Configuration <multisite>`.
 
