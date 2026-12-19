@@ -83,6 +83,7 @@ public:
 
   void handle_mds_failure(mds_rank_t who);
 
+  // called without mds_lock; takes it in batches while it walks the cache
   int dump_loads(Formatter *f, int64_t depth = -1) const;
   int get_rank_mask_bitset(CDir *dir, max_mds_bitset_t& rank_mask_bitset);
   std::string bitmask_to_str(max_mds_bitset_t& bitmask);
