@@ -1401,6 +1401,34 @@ struct log_manager_fastinfo_test_t : omap_manager_test_t {
     return n;
   }
 
+  // A node whose entries are all removed is freed, unless it is the head of
+  // its chain: a node left without live entries stays for good.
+  void check_no_empty_nodes(omap_root_t &root) {
+    auto t = create_read_transaction();
+    auto check_chain = [&](laddr_t addr, const char *name) {
+      for (size_t n = 0; addr != L_ADDR_NULL; ++n) {
+        auto node = read_node(*t, addr);
+        size_t live = 0;
+        node->for_each_live_entry([&live](const auto &, uint32_t) {
+          ++live;
+          return false;
+        });
+        EXPECT_TRUE(n == 0 || live > 0)
+          << name << " chain node " << n << " has no live entries";
+        addr = node->get_prev_addr();
+      }
+    };
+    check_chain(root.addr, "log");
+    check_chain(read_node(*t, root.addr)->get_dup_head_addr(), "dup");
+  }
+
+  bool has_key(omap_root_t &root, const std::string &key) {
+    auto t = create_read_transaction();
+    return with_trans_intr(*t, [&](auto &t) {
+      return get_lm().omap_get_value(root, t, key);
+    }).unsafe_get().has_value();
+  }
+
   // a log value that is too large to go over the _fastinfo at the end of
   // the head, but small enough for one node
   size_t too_large_for_fastinfo_slot(log_manager::LogNode &node) {
@@ -1637,6 +1665,129 @@ TEST_P(log_manager_fastinfo_test_t, rewrite_key_held_twice_in_node)
     }).unsafe_get();
     ASSERT_TRUE(got.has_value());
     EXPECT_TRUE(*got == val);
+  });
+}
+
+// A pg log write with more than BATCH_CREATE_SIZE keys (every trim: it
+// removes at least osd_pg_log_trim_min entries and adds their dup entries)
+// puts its dup entries into a new dup node. The empty dup node of a new pg
+// log, or a dup head that a trim emptied, must not stay below it.
+TEST_P(log_manager_fastinfo_test_t, bulk_write_leaves_no_empty_dup_node)
+{
+  run_async([this] {
+    auto root = init_root();
+    auto dup_key = [this](uint64_t v) {
+      return "dup_" + log_key(v);
+    };
+    auto bulk_write = [&](uint64_t first_dup) {
+      std::map<std::string, bufferlist> kvs;
+      for (auto v = first_dup; v < first_dup + 60; ++v) {
+        kvs[dup_key(v)] = rand_buffer(60);
+      }
+      kvs[log_key(++head)] = rand_buffer(LOG_VAL);
+      kvs[log_manager::get_ow_key()] = rand_buffer(FASTINFO_VAL);
+      auto t = create_mutate_transaction();
+      with_trans_intr(*t, [&](auto &t) {
+        return get_lm().omap_set_keys(root, t, kvs);
+      }).unsafe_get();
+      submit_transaction(std::move(t));
+    };
+
+    // the first trim of a new pg log
+    bulk_write(1000);
+    check_no_empty_nodes(root);
+
+    // a trim removes every dup entry, then the next one adds new ones
+    std::set<std::string> rm;
+    for (uint64_t v = 1000; v < 1060; ++v) {
+      rm.insert(dup_key(v));
+    }
+    {
+      auto t = create_mutate_transaction();
+      with_trans_intr(*t, [&](auto &t) {
+        return get_lm().omap_rm_keys(root, t, rm);
+      }).unsafe_get();
+      submit_transaction(std::move(t));
+    }
+    bulk_write(2000);
+    check_no_empty_nodes(root);
+
+    replay_log();
+    check_no_empty_nodes(root);
+    EXPECT_FALSE(has_key(root, dup_key(1000)));
+    EXPECT_TRUE(has_key(root, dup_key(2000)));
+    EXPECT_TRUE(has_key(root, dup_key(2059)));
+  });
+}
+
+// A log entry whose chunks fill their nodes leaves the _fastinfo of its
+// write alone in a new node. The next large entry takes that _fastinfo out
+// and goes to new nodes: the emptied node must not stay in the log chain.
+TEST_P(log_manager_fastinfo_test_t, large_entries_leave_no_empty_node)
+{
+  run_async([this] {
+    auto root = init_root();
+    write_one(root, LOG_VAL);
+    size_t max_val = 0;
+    {
+      auto t = create_read_transaction();
+      max_val = read_node(*t, root.addr)->get_max_val_length(
+        log_key(0).size());
+    }
+    for (int i = 0; i < 3; ++i) {
+      write_one(root, 2 * max_val);
+    }
+    check_no_empty_nodes(root);
+    check_live_fastinfo_count(root);
+    replay_log();
+    check_no_empty_nodes(root);
+    for (uint64_t v = 1; v <= head; ++v) {
+      EXPECT_TRUE(has_key(root, log_key(v))) << log_key(v);
+    }
+  });
+}
+
+// One OSD write trims every log entry of the head, then its setkeys takes
+// the _fastinfo out, which leaves the head empty, and appends the new
+// entries. They must not go to a new node in front of the empty head.
+TEST_P(log_manager_fastinfo_test_t, trim_all_then_write_leaves_no_empty_node)
+{
+  run_async([this] {
+    auto root = init_root();
+    // fill the head, so that a new entry only fits once the removed ones
+    // are gone
+    const auto head_addr = root.addr;
+    for (;;) {
+      write_one(root, LOG_VAL);
+      auto rt = create_read_transaction();
+      if (read_node(*rt, root.addr)->free_space() < 1024) {
+        break;
+      }
+    }
+    ASSERT_EQ(root.addr, head_addr);
+    auto t = create_mutate_transaction();
+    std::set<std::string> rm;
+    for (uint64_t v = 1; v <= head; ++v) {
+      rm.insert(log_key(v));
+    }
+    with_trans_intr(*t, [&](auto &t) {
+      return get_lm().omap_rm_keys(root, t, rm);
+    }).unsafe_get();
+    // more than the free space the head had before the removals
+    std::map<std::string, bufferlist> kvs;
+    kvs[log_key(++head)] = rand_buffer(1100);
+    kvs[log_manager::get_ow_key()] = rand_buffer(FASTINFO_VAL);
+    kvs["dup_" + log_key(1)] = rand_buffer(60);
+    with_trans_intr(*t, [&](auto &t) {
+      return get_lm().omap_set_keys(root, t, kvs);
+    }).unsafe_get();
+    submit_transaction(std::move(t));
+    check_no_empty_nodes(root);
+    check_live_fastinfo_count(root);
+    replay_log();
+    check_no_empty_nodes(root);
+    EXPECT_TRUE(has_key(root, log_key(head)));
+    EXPECT_FALSE(has_key(root, log_key(1)));
   });
 }
 
