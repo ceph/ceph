@@ -12,3 +12,7 @@ release-notes:
           subuser, or another identity limited to less than full control, no
           longer gains object access through its user's FULL_CONTROL grant on the
           bucket.
+        - |
+          The description of `rgw_defer_to_bucket_acls` spelled one of its values
+          `full-control`, which RGW does not accept: with that spelling the option
+          stays off. The accepted value is `full_control`.

@@ -2345,9 +2345,11 @@ options:
   type: str
   level: advanced
   desc: Bucket ACLs override object ACLs
-  long_desc: If not empty, a string that selects that mode of operation. 'recurse'
-    will use bucket's ACL for the authorization. 'full-control' will allow users that
-    users that have full control permission on the bucket have access to the object.
+  long_desc: Lets a bucket's ACL grant access to the bucket's objects in addition
+    to their own ACLs. 'recurse' allows a request on an object when the bucket's ACL
+    grants the user the permission the request needs. 'full_control' allows any
+    request on an object when the bucket's ACL grants the user FULL_CONTROL. Empty,
+    the default, or any other value turns this off.
   services:
   - rgw
   with_legacy: true
