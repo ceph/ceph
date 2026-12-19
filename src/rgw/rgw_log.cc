@@ -138,8 +138,14 @@ public:
 
   void insert_user(utime_t& timestamp, const rgw_user& user, rgw_usage_log_entry& entry) {
     lock.lock();
-    if (timestamp.sec() > round_timestamp + 3600)
-      recalc_round_timestamp(timestamp);
+    // utime_t::round_to_hour() uses the gateway host's local timezone, so
+    // fractional UTC offsets are handled by localtime_r/mktime. Bucket on the
+    // event's civil hour instead of adding a fixed 3600s; that keeps HH:00:00
+    // in the new hour and tracks DST hour length better than the old check.
+    const utime_t event_hour = timestamp.round_to_hour();
+    if (event_hour.sec() != round_timestamp.sec()) {
+      round_timestamp = event_hour;
+    }
     entry.epoch = round_timestamp.sec();
     bool account;
     string u = user.to_str();
