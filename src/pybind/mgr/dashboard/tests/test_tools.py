@@ -12,9 +12,10 @@ except ImportError:
 
 from ..controllers import APIRouter, BaseController, Proxy, RESTController, Router
 from ..controllers._version import APIVersion
+from ..services.auth.auth import AuthManagerTool
 from ..services.exception import handle_rados_error
 from ..tests import ControllerTestCase
-from ..tools import dict_contains_path, dict_get, json_str_to_object, \
+from ..tools import cors_tool, dict_contains_path, dict_get, json_str_to_object, \
     merge_list_of_dicts_by_key, partial_dict
 
 
@@ -166,6 +167,40 @@ class RequestLoggingToolTest(ControllerTestCase):
             self.assertEqual(method, 'PUT')
             self.assertIsNone(user)
             self.assertEqual(path, '/foo/0')
+
+
+class TestCors(unittest.TestCase):
+    def test_allowed_origins(self):
+        for method in ('GET', 'OPTIONS'):
+            for origin in ('https://allowed.example', 'https://other.example', None):
+                with self.subTest(method=method, origin=origin), \
+                        patch('dashboard.tools.cherrypy') as cherry, \
+                        patch('dashboard.tools.mgr') as manager:
+                    manager.get_localized_module_option.return_value = 'https://allowed.example'
+                    cherry.request.method = method
+                    cherry.request.headers = {'Origin': origin} if origin else {}
+                    cherry.request.config = {}
+                    cherry.response.headers = {}
+                    cors_tool()
+                    self.assertEqual(
+                        cherry.response.headers.get('Access-Control-Allow-Origin'),
+                        origin if origin == 'https://allowed.example' else None)
+
+    def test_unauthorized_response_respects_origins(self):
+        for origin in ('https://allowed.example', 'https://other.example', None):
+            with self.subTest(origin=origin), \
+                    patch('dashboard.services.auth.auth.cherrypy') as cherry, \
+                    patch('dashboard.services.auth.auth.mgr') as manager, \
+                    patch('dashboard.services.auth.auth.JwtManager.get_token', return_value=None):
+                cherry.HTTPError = cherrypy.HTTPError
+                cherry.request.headers = {'Origin': origin} if origin else {}
+                cherry.response.headers = {}
+                manager.get_module_option.return_value = 'https://allowed.example'
+                with self.assertRaises(cherrypy.HTTPError):
+                    AuthManagerTool()._check_authentication()
+                self.assertEqual(
+                    cherry.response.headers.get('Access-Control-Allow-Origin'),
+                    origin if origin == 'https://allowed.example' else None)
 
 
 class TestFunctions(unittest.TestCase):
