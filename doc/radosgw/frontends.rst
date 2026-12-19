@@ -113,21 +113,51 @@ Options
               The format of the string is described in OpenSSL's ciphers(1)
               manual. The ``ssl_ciphers`` option only applies to connections
               using TLS v1.2 and below, while ``ssl_ciphersuites`` only applies
-              to TLS v1.3.
+              to TLS v1.3. If omitted, the values resolved from the global
+              :confval:`security_profile` (or :confval:`tls_ciphers` /
+              :confval:`tls_ciphersuites` when using ``custom``) are used as
+              defaults. The special value ``DEFAULT`` overrides the global
+              setting and defers to OpenSSL's defaults.
 
 :Type: String
-:Default: None
+:Default: None (falls back to resolved global TLS policy)
 
 ``tls_groups``
 
 :Description: Optional list of one or more `TLS Group`_ strings separated by colons.
+              If omitted, the value resolved from :confval:`security_profile`
+              (or :confval:`tls_groups` when using ``custom``) is used as a default.
               The pseudo group name ``DEFAULT`` can be used to select the OpenSSL
-              built-in default list of groups. Other valid group names will depend on
-              OpenSSL version. As of OpenSSL 3.5, names can be listed with commands
-              ``openssl list -tls-groups`` and ``openssl list -all-tls-groups``.
+              built-in default list of groups (and to override the global setting).
+              Other valid group names will depend on OpenSSL version. As of OpenSSL
+              3.5, names can be listed with commands ``openssl list -tls-groups``
+              and ``openssl list -all-tls-groups``.
 
 :Type: String
-:Default: None
+:Default: None (falls back to resolved global TLS policy)
+
+``tls_sigalgs``
+
+:Description: Optional colon-separated list of OpenSSL TLS signature algorithm
+              names (such as ``mldsa87:ecdsa_secp384r1_sha384:rsa_pss_rsae_sha384``).
+              If omitted, the value resolved from :confval:`security_profile`
+              (or :confval:`tls_sigalgs` when using ``custom``) is used as a default.
+              The special value ``DEFAULT`` overrides the global setting and defers
+              to OpenSSL's defaults.
+
+:Type: String
+:Default: None (falls back to resolved global TLS policy)
+
+``tls_min_version``
+
+:Description: Optional minimum TLS protocol version (``TLSv1.2`` or ``TLSv1.3``).
+              If omitted, the value resolved from :confval:`security_profile`
+              (or :confval:`tls_min_version` when using ``custom``) is used as a
+              default. The special value ``DEFAULT`` overrides the global setting
+              and defers to OpenSSL's defaults.
+
+:Type: String
+:Default: None (falls back to resolved global TLS policy)
 
 ``tcp_nodelay``
 

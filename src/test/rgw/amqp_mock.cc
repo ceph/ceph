@@ -118,6 +118,9 @@ amqp_connection_state_t AMQP_CALL amqp_new_connection(void) {
 }
 
 int amqp_destroy_connection(amqp_connection_state_t state) {
+  if (state->socket && state->socket->ssl_ctx) {
+    SSL_CTX_free(static_cast<SSL_CTX*>(state->socket->ssl_ctx));
+  }
   delete state->socket;
   delete state->channel1;
   delete state->channel2;
@@ -136,6 +139,7 @@ amqp_socket_t* amqp_tcp_socket_new(amqp_connection_state_t state) {
 
 amqp_socket_t* amqp_ssl_socket_new(amqp_connection_state_t state) {
   state->socket = new amqp_socket_t;
+  state->socket->ssl_ctx = SSL_CTX_new(TLS_client_method());
   state->use_ssl = true;
   return state->socket;
 }
@@ -155,7 +159,7 @@ void amqp_ssl_socket_set_verify_hostname(amqp_socket_t *self, amqp_boolean_t ver
 
 #if AMQP_VERSION >= AMQP_VERSION_CODE(0, 10, 0, 1)
 void* amqp_ssl_socket_get_context(amqp_socket_t *self) {
-  return nullptr;
+  return self ? self->ssl_ctx : nullptr;
 }
 #endif
 
