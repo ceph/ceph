@@ -127,9 +127,10 @@ behavior, set the cluster to ``noout`` by running the following command:
 
 .. warning:: This is more a thought exercise offered for the purpose of giving
    the reader a sense of failure domains and CRUSH behavior than a suggestion
-   that anyone in the post-Luminous world run ``ceph osd set noout``. When the
-   OSDs return to an ``up`` state, rebalancing will resume and the change
-   introduced by the ``ceph osd set noout`` command will be reverted.
+   that anyone in the post-Luminous world run ``ceph osd set noout``. The
+   ``noout`` flag stays set until you clear it with ``ceph osd unset noout``.
+   While it is set, the Monitors do not mark ``down`` OSDs ``out``, so their
+   data is not recovered to other OSDs.
 
 In Luminous and later releases, however, it is a safer approach to flag only
 affected OSDs.  To add or remove a ``noout`` flag to a specific OSD, run a
