@@ -84,10 +84,6 @@ public:
 
   virtual std::string get_marker(void *handle) = 0;
 
-  virtual int get_shard_id(const std::string& entry, int *shard_id) {
-    *shard_id = 0;
-    return 0;
-  }
   // the section of this handler is not listed as one of the metadata
   // sections that are synced between the zones of a zonegroup
   virtual bool is_synced() const { return true; }
@@ -140,8 +136,6 @@ public:
   void get_sections(std::list<std::string>& sections);
 
   void parse_metadata_key(const std::string& metadata_key, std::string& type, std::string& entry);
-
-  int get_shard_id(const std::string& section, const std::string& key, int *shard_id);
 };
 
 void rgw_shard_name(const std::string& prefix, unsigned max_shards, const std::string& key, std::string& name, int *shard_id);
