@@ -76,6 +76,11 @@ class SubvolumeV1(SubvolumeBase, SubvolumeTemplate):
         except cephfs.Error as e:
             raise VolumeException(-e.args[0], e.args[1])
 
+    @property
+    def snap_root(self):
+        """Directory mirrored for snapshots. v1 snaps are on the UUID directory."""
+        return self.path
+
     def snapshot_base_path(self):
         """ Base path for all snapshots """
         return os.path.join(self.path, self.vol_spec.snapshot_dir_prefix.encode('utf-8'))
@@ -118,6 +123,42 @@ class SubvolumeV1(SubvolumeBase, SubvolumeTemplate):
             qpath = subvol_path.decode('utf-8')
             self.init_config(SubvolumeV1.VERSION, subvolume_type, qpath, initial_state)
             self.mark_subvolume()
+        except (VolumeException, MetadataMgrException, cephfs.Error) as e:
+            try:
+                log.info("cleaning up subvolume with path: {0}".format(self.subvolname))
+                self.remove()
+            except VolumeException as ve:
+                log.info("failed to cleanup subvolume '{0}' ({1})".format(self.subvolname, ve))
+
+            if isinstance(e, MetadataMgrException):
+                log.error("metadata manager exception: {0}".format(e))
+                e = VolumeException(-errno.EINVAL, f"exception in subvolume metadata: {os.strerror(-e.args[0])}")
+            elif isinstance(e, cephfs.Error):
+                e = VolumeException(-e.args[0], e.args[1])
+            raise e
+
+    def create_from_template(self, spec, pool_layout=None):
+        """Create this v1 subvolume using the UUID from ``spec``."""
+        try:
+            self.metadata_mgr.refresh()
+        except MetadataMgrException as me:
+            if me.errno != -errno.ENOENT:
+                raise VolumeException(me.errno, me.error_str)
+        else:
+            raise VolumeException(
+                -errno.EINVAL,
+                f"subvolume '{self.subvolname}' already exists")
+        subvolume_type = SubvolumeTypes.from_value(spec['type'])
+        subvol_path = os.path.join(self.base_path, spec['uuid'].encode('utf-8'))
+        try:
+            create_base_dir(self.fs, self.group.path, self.vol_spec.DEFAULT_MODE)
+            pool = self.template_data_pool(pool_layout)
+            self.fs.mkdirs(subvol_path, spec['mode'])
+            qpath = subvol_path.decode('utf-8')
+            self.init_config(SubvolumeV1.VERSION, subvolume_type, qpath,
+                             SubvolumeStates.STATE_COMPLETE)
+            self.mark_subvolume()
+            self.apply_template_attrs(spec, pool)
         except (VolumeException, MetadataMgrException, cephfs.Error) as e:
             try:
                 log.info("cleaning up subvolume with path: {0}".format(self.subvolname))
