@@ -2,6 +2,7 @@
 """Tests for ceph_secrets.module.Module — RPC surface and internal methods."""
 from __future__ import annotations
 
+import errno
 import json
 import pytest
 from typing import Any
@@ -401,21 +402,19 @@ class TestModuleCLIHandlers:
         result = self._get_value(mod._cli_secret_get_value_by_path(path="ns/global/pw"))
         assert result == "s3cr3t"
 
-    def test_cli_get_value_not_found_raises(self, mod):
-        from object_format import ErrorResponse
-        try:
-            result = mod._cli_secret_get_value_by_path(path="ns/global/ghost")
-            self._assert_error(result)
-        except ErrorResponse:
-            pass
+    def test_cli_get_value_not_found(self, mod):
+        # get-value has no Responder, so it must turn the error into a reply
+        # itself; a raised ErrorResponse reaches the client as EINVAL
+        retcode, body, status = mod._cli_secret_get_value_by_path(path="ns/global/ghost")
+        assert retcode == -errno.ENOENT
+        assert body == ""
+        assert "not found" in status
 
-    def test_cli_get_value_bad_path_raises(self, mod):
-        from object_format import ErrorResponse
-        try:
-            result = mod._cli_secret_get_value_by_path(path="ns/badscope/key")
-            self._assert_error(result)
-        except ErrorResponse:
-            pass
+    def test_cli_get_value_bad_path(self, mod):
+        retcode, body, status = mod._cli_secret_get_value_by_path(path="ns/badscope/key")
+        assert retcode == -errno.EINVAL
+        assert body == ""
+        assert status
 
     def test_cli_get_value_opaque_json_string(self, mod):
         payload = '{"u": "a", "p": "b"}'
