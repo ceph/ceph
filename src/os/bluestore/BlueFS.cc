@@ -746,6 +746,7 @@ int BlueFS::mkfs(uuid_d osd_uuid, const bluefs_layout_t& layout)
   dout(1) << __func__
 	  << " osd_uuid " << osd_uuid
 	  << dendl;
+  dump_device_mapping();
 
   // set volume selector if not provided before/outside
   if (vselector == nullptr) {
@@ -1135,6 +1136,7 @@ int BlueFS::_bdev_read_random(uint8_t ndev, uint64_t off, uint64_t len,
 int BlueFS::mount()
 {
   dout(1) << __func__ << dendl;
+  dump_device_mapping();
 
   _init_logger();
   int r = _open_super();
@@ -4598,12 +4600,49 @@ void BlueFS::_flush_bdev()
   }
 }
 
-const char* BlueFS::get_device_name(unsigned id)
+const char* BlueFS::get_device_name(unsigned id) const
 {
   if (id >= MAX_BDEV) return "BDEV_INV";
   const char* names[] = {"BDEV_WAL", "BDEV_DB", "BDEV_SLOW", "BDEV_NEWWAL", "BDEV_NEWDB"};
   return names[id];
 }
+
+BlueFS::device_role_map_t BlueFS::get_device_role_map() const
+{
+  device_role_map_t m;
+  // The BDEV_DB slot is always populated: if there is no dedicated
+  // 'block.db' then the main (slow) device is registered there and
+  // BDEV_SLOW is left empty.
+  m.db = BDEV_DB;
+  // Without a dedicated 'block.wal' the WAL lives on the DB device.
+  m.wal = bdev[BDEV_WAL] ? BDEV_WAL : m.db;
+  // Without a dedicated 'block.db', the main device is BDEV_DB
+  // and serves the SLOW role as well.
+  m.slow = bdev[BDEV_SLOW] ? BDEV_SLOW : BDEV_DB;
+  return m;
+}
+
+void BlueFS::dump_device_mapping() const
+{
+  std::ostringstream ss;
+  for (unsigned id = 0; id < bdev.size(); ++id) {
+    if (!bdev[id]) {
+      continue;
+    }
+    ss << " " << id << "=" << get_device_name(id)
+       << "(" << byte_u_t(bdev[id]->get_size());
+    std::string devname;
+    if (bdev[id]->get_devname(&devname) == 0) {
+      ss << " " << devname;
+    }
+    ss << ")";
+  }
+  dout(5) << __func__ << " devices present:" << ss.str() << dendl;
+  dout(5) << __func__ << " extent device id mapping: "
+          << get_device_role_map()
+          << dendl;
+}
+
 
 void BlueFS::_update_allocate_stats(uint8_t id, const ceph::timespan& d)
 {
