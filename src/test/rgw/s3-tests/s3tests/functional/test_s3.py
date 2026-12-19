@@ -10660,6 +10660,117 @@ def test_lifecycle_noncur_cloud_transition():
             expire1_key1_str = prefix + 'test1/a' + "-" + k['VersionId']
             verify_object(cloud_client, target_path, expire1_key1_str, None, target_sc)
 
+def _restore_permanent(client, bucket, key, expected):
+    client.restore_object(Bucket=bucket, Key=key, RestoreRequest={})
+    deadline = time.monotonic() + 3*get_restore_processor_period()
+    while client.head_object(Bucket=bucket, Key=key).get('StorageClass', 'STANDARD') != 'STANDARD':
+        assert time.monotonic() < deadline, 'permanent restore did not complete'
+        time.sleep(1)
+    assert client.get_object(Bucket=bucket, Key=key)['Body'].read() == expected
+    objects = client.list_objects_v2(Bucket=bucket, Prefix=key)['Contents']
+    assert next(obj['Size'] for obj in objects if obj['Key'] == key) == len(expected)
+
+# The test harness for lifecycle is configured to treat days as 10 second intervals.
+@pytest.mark.lifecycle
+@pytest.mark.lifecycle_transition
+@pytest.mark.cloud_transition
+@pytest.mark.fails_on_aws
+@pytest.mark.fails_on_dbstore
+@pytest.mark.cloud_restore
+def test_lifecycle_cloud_transition_sse_kms():
+    cloud_sc = get_cloud_storage_class()
+    if cloud_sc is None:
+        pytest.skip('[s3 cloud] section missing cloud_storage_class')
+
+    client = get_client()
+    bucket = get_new_bucket()
+    kms_key = get_main_kms_keyid()
+    data = b'encrypted cloud transition'
+    client.put_object(Bucket=bucket, Key='single', Body=data,
+                      ServerSideEncryption='aws:kms', SSEKMSKeyId=kms_key)
+    headers = {'x-amz-server-side-encryption': 'aws:kms',
+               'x-amz-server-side-encryption-aws-kms-key-id': kms_key}
+    upload_id, multipart_data, parts = _multipart_upload_enc(
+        client, bucket, 'multipart', 34*1024*1024, part_size=17*1024*1024,
+        init_headers=headers, part_headers={}, metadata=None, resend_parts=[])
+    client.complete_multipart_upload(Bucket=bucket, Key='multipart',
+                                     UploadId=upload_id, MultipartUpload={'Parts': parts})
+    sc1 = get_cloud_regular_storage_class()
+    client.put_object(Bucket=bucket, Key='compressed-encrypted', Body=data,
+                      StorageClass=sc1, ServerSideEncryption='aws:kms', SSEKMSKeyId=kms_key)
+    keys = [('single', data, 'STANDARD'),
+            ('multipart', multipart_data.encode(), 'STANDARD'),
+            ('compressed-encrypted', data, sc1)]
+    client.put_object(Bucket=bucket, Key='plain', Body=data,
+                      Metadata={'rgwx-source-encrypted': 'true'})
+    rules = [{'ID': 'cloud', 'Prefix': '', 'Status': 'Enabled',
+              'Transitions': [{'Days': 1, 'StorageClass': cloud_sc}]}]
+    client.put_bucket_lifecycle_configuration(Bucket=bucket, LifecycleConfiguration={'Rules': rules})
+    time.sleep(24*get_lc_debug_interval())
+
+    cloud_client = get_cloud_client()
+    target_path = get_cloud_target_path() or 'rgwx-default-' + cloud_sc.lower() + '-cloud-bucket'
+    response = cloud_client.get_object(Bucket=target_path, Key=bucket + '/plain')
+    assert 'rgwx-source-encrypted' not in response['Metadata']
+    assert response['Body'].read() == data
+    if get_cloud_retain_head_object() != 'true':
+        classes = list_bucket_storage_class(client, bucket)
+        for key, expected, storage_class in keys:
+            assert key in [obj['Key'] for obj in classes[storage_class]]
+            error = assert_raises(ClientError, cloud_client.head_object,
+                                  Bucket=target_path, Key=bucket + '/' + key)
+            assert error.response['ResponseMetadata']['HTTPStatusCode'] == 404
+        return
+
+    client.delete_bucket_lifecycle(Bucket=bucket)
+    for key, expected, storage_class in keys:
+        response = cloud_client.get_object(Bucket=target_path, Key=bucket + '/' + key)
+        assert response['Metadata']['rgwx-source-encrypted'] == 'true'
+        assert response['Body'].read() != expected
+        _restore_permanent(client, bucket, key, expected)
+    for boundary in (17*1024*1024, 32*1024*1024):
+        response = client.get_object(Bucket=bucket, Key='multipart',
+                                     Range='bytes=%d-%d' % (boundary - 50, boundary + 49))
+        assert response['Body'].read() == multipart_data.encode()[boundary - 50:boundary + 50]
+
+# The test harness for lifecycle is configured to treat days as 10 second intervals.
+@pytest.mark.lifecycle
+@pytest.mark.lifecycle_transition
+@pytest.mark.cloud_transition
+@pytest.mark.cloud_restore
+@pytest.mark.target_by_bucket
+@pytest.mark.fails_on_aws
+@pytest.mark.fails_on_dbstore
+def test_lifecycle_cloud_transition_compressed():
+    cloud_sc = get_cloud_storage_class()
+    if cloud_sc is None:
+        pytest.skip('[s3 cloud] section missing cloud_storage_class')
+
+    client = get_client()
+    bucket = get_new_bucket()
+    sc1 = get_cloud_regular_storage_class()
+    key = 'compressed'
+    upload_id, data, parts = _multipart_upload_enc(
+        client, bucket, key, 40*1024*1024, part_size=5*1024*1024,
+        init_headers={'x-amz-storage-class': sc1}, part_headers={},
+        metadata=None, resend_parts=[])
+    client.complete_multipart_upload(Bucket=bucket, Key=key,
+                                     UploadId=upload_id, MultipartUpload={'Parts': parts})
+    rules = [{'ID': 'cloud', 'Prefix': '', 'Status': 'Enabled',
+              'Transitions': [{'Days': 1, 'StorageClass': cloud_sc}]}]
+    client.put_bucket_lifecycle_configuration(Bucket=bucket, LifecycleConfiguration={'Rules': rules})
+    time.sleep(24*get_lc_debug_interval())
+
+    if not get_cloud_target_by_bucket():
+        cloud_client = get_cloud_client()
+        target_path = get_cloud_target_path() or 'rgwx-default-' + cloud_sc.lower() + '-cloud-bucket'
+        verify_object(cloud_client, target_path, bucket + '/' + key, data,
+                      get_cloud_target_storage_class())
+
+    if get_cloud_retain_head_object() == 'true':
+        client.delete_bucket_lifecycle(Bucket=bucket)
+        _restore_permanent(client, bucket, key, data.encode())
+
 # The test harness for lifecycle is configured to treat days as 10 second intervals.
 @pytest.mark.lifecycle
 @pytest.mark.lifecycle_transition
@@ -10974,6 +11085,44 @@ def test_restore_object_temporary():
     time.sleep(2 * (restore_interval + lc_interval))
     response = client.head_object(Bucket=bucket, Key=key)
     assert response['ContentLength'] == 0
+
+@pytest.mark.cloud_restore
+@pytest.mark.fails_on_aws
+@pytest.mark.fails_on_dbstore
+def test_restore_object_temporary_compressed_sse_kms():
+    cloud_sc = get_cloud_storage_class()
+    if cloud_sc is None:
+        pytest.skip('[s3 cloud] section missing cloud_storage_class')
+    sc1 = get_cloud_regular_storage_class()
+    if sc1 is None:
+        pytest.skip('[s3 cloud] section missing storage_class')
+
+    bucket = get_new_bucket()
+    client = get_client()
+    key = 'test_restore_temp_compressed_sse_kms'
+    data = ''.join('%d\n' % i for i in range(1000000)).encode()
+
+    client.put_object(Bucket=bucket, Key=key, Body=data, StorageClass=sc1,
+                      ServerSideEncryption='aws:kms', SSEKMSKeyId=get_main_kms_keyid())
+
+    rules = [{'ID': 'rule1', 'Transitions': [{'Days': 1, 'StorageClass': cloud_sc}], 'Prefix': '', 'Status': 'Enabled'}]
+    client.put_bucket_lifecycle_configuration(Bucket=bucket, LifecycleConfiguration={'Rules': rules})
+    time.sleep(10 * get_lc_debug_interval())
+    verify_transition(client, bucket, key, cloud_sc)
+
+    # delete lifecycle to prevent re-transition before restore check
+    client.delete_bucket_lifecycle(Bucket=bucket)
+
+    client.restore_object(Bucket=bucket, Key=key, RestoreRequest={'Days': 20})
+    time.sleep(3 * get_restore_processor_period())
+
+    response = client.head_object(Bucket=bucket, Key=key)
+    assert response['ContentLength'] == len(data)
+    for start in (4*1024*1024 - 50, len(data) - 100):
+        response = client.get_object(Bucket=bucket, Key=key,
+                                     Range='bytes=%d-%d' % (start, start + 99))
+        assert response['Body'].read() == data[start:start + 100]
+    assert client.get_object(Bucket=bucket, Key=key)['Body'].read() == data
 
 @pytest.mark.cloud_restore
 @pytest.mark.fails_on_aws
