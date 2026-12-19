@@ -56,6 +56,10 @@ protected:
   }
   void handle_conf_change(const ConfigProxy& conf,
     const std::set<std::string> &changed) override;
+
+  std::unique_ptr<std::thread> monitor_thread;
+  long m_clock_ticks_per_sec = 0;
+  long m_page_size = 0;
 private:
   CephContext *m_cct;
   struct ThreadSnapshot {
@@ -99,10 +103,7 @@ private:
 
   std::mutex monitored_threads_mutex;
   std::atomic<bool> running;
-  std::unique_ptr<std::thread> monitor_thread;
   ceph::mono_clock::duration monitoring_interval = std::chrono::seconds(2);
-  long m_clock_ticks_per_sec = 0;
-  long m_page_size = 0; 
 
   void monitoring_loop();
   bool read_thread_stat(pid_t tid, long long& utime, long long& stime);
