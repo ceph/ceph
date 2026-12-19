@@ -5529,6 +5529,60 @@ void RGWGetBucketPublicAccessBlock_ObjStore_S3::send_response()
   rgw_flush_formatter_and_reset(s, s->formatter);
 }
 
+bool RGWHandler_REST_S3::is_common_query_param(std::string_view name)
+{
+  // SigV4 query parameters (lowercased by RGWHTTPArgs::parse, matched
+  // case-insensitively as defense in depth)
+  if (boost::algorithm::istarts_with(name, "x-amz-")) {
+    return true;
+  }
+  static constexpr std::string_view common_params[] = {
+    "AWSAccessKeyId",
+    "Expires",
+    "PayloadHash",
+    "Signature",
+    "format",
+    "x-id",
+  };
+  for (std::string_view p : common_params) {
+    if (name == p) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool RGWHandler_REST_S3::has_unknown_query_param(
+    const DoutPrefixProvider* dpp,
+    const RGWHTTPArgs& args,
+    std::initializer_list<std::string_view> allowed,
+    bool subresources_only)
+{
+  // Note: rgwx-* system parameters are already separated into sys_val_map.
+  for (const auto& [name, val] : args.get_params()) {
+    if (subresources_only && !val.empty()) {
+      continue;
+    }
+    if (is_common_query_param(name)) {
+      continue;
+    }
+    bool ok = false;
+    for (std::string_view a : allowed) {
+      if (name == a) {
+        ok = true;
+        break;
+      }
+    }
+    if (!ok) {
+      if (dpp) {
+        ldpp_dout(dpp, 5) << "unrecognized S3 query parameter: " << name << dendl;
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
 RGWOp *RGWHandler_REST_Service_S3::op_get()
 {
   if (is_usage_op()) {
@@ -5626,6 +5680,26 @@ RGWOp *RGWHandler_REST_Bucket_S3::op_get()
   } else if (is_bucket_ownership_op()) {
     return new RGWGetBucketOwnershipControls_ObjStore_S3;
   }
+  if (has_unknown_query_param(s, s->info.args, {
+        "allow-unordered",
+        "continuation-token",
+        "delimiter",
+        "encoding-type",
+        "fetch-owner",
+        "key-marker",
+        "list-type",
+        "marker",
+        "max-keys",
+        "objs-container",
+        "optional-object-attributes",
+        "prefix",
+        "read-stats",
+        "start-after",
+        "version-id-marker",
+        "versions",
+      }, /*subresources_only=*/true)) {
+    return nullptr;
+  }
   return get_obj_op(true);
 }
 
@@ -5635,6 +5709,11 @@ RGWOp *RGWHandler_REST_Bucket_S3::op_head()
     return new RGWGetACLs_ObjStore_S3;
   } else if (s->info.args.exists("uploads")) {
     return new RGWListBucketMultiparts_ObjStore_S3;
+  }
+  if (has_unknown_query_param(s, s->info.args, {
+        "read-stats",
+      }, /*subresources_only=*/true)) {
+    return nullptr;
   }
   return get_obj_op(false);
 }
@@ -5686,6 +5765,9 @@ RGWOp *RGWHandler_REST_Bucket_S3::op_put()
   } else if (is_bucket_ownership_op()) {
     return new RGWPutBucketOwnershipControls_ObjStore_S3;
   }
+  if (has_unknown_query_param(s, s->info.args, {})) {
+    return nullptr;
+  }
   return new RGWCreateBucket_ObjStore_S3;
 }
 
@@ -5728,6 +5810,10 @@ RGWOp *RGWHandler_REST_Bucket_S3::op_delete()
     return new RGWDelBucketMetaSearch_ObjStore_S3;
   }
 
+  if (has_unknown_query_param(s, s->info.args, {})) {
+    return nullptr;
+  }
+
   return new RGWDeleteBucket_ObjStore_S3;
 }
 
@@ -5746,6 +5832,10 @@ RGWOp *RGWHandler_REST_Bucket_S3::op_post()
       return NULL;
     }
     return new RGWConfigBucketMetaSearch_ObjStore_S3;
+  }
+
+  if (has_unknown_query_param(s, s->info.args, {})) {
+    return nullptr;
   }
 
   return new RGWPostObj_ObjStore_S3;
@@ -5768,6 +5858,14 @@ RGWOp *RGWHandler_REST_Obj_S3::op_get()
   if (is_acl_op()) {
     return new RGWGetACLs_ObjStore_S3;
   } else if (s->info.args.exists("uploadId")) {
+    if (has_unknown_query_param(s, s->info.args, {
+          "encoding-type",
+          "max-parts",
+          "part-number-marker",
+          "uploadId",
+        }, /*subresources_only=*/true)) {
+      return nullptr;
+    }
     return new RGWListMultipart_ObjStore_S3;
   } else if (s->info.args.exists("layout")) {
     return new RGWGetObjLayout_ObjStore_S3;
@@ -5780,6 +5878,20 @@ RGWOp *RGWHandler_REST_Obj_S3::op_get()
   } else if (is_obj_legal_hold_op()) {
     return new RGWGetObjLegalHold_ObjStore_S3;
   }
+  if (has_unknown_query_param(s, s->info.args, {
+        "checksum-mode",
+        "partNumber",
+        "response-cache-control",
+        "response-content-disposition",
+        "response-content-encoding",
+        "response-content-language",
+        "response-content-type",
+        "response-expires",
+        "torrent",
+        "versionId",
+      }, /*subresources_only=*/true)) {
+    return nullptr;
+  }
   return get_obj_op(true);
 }
 
@@ -5788,7 +5900,29 @@ RGWOp *RGWHandler_REST_Obj_S3::op_head()
   if (is_acl_op()) {
     return new RGWGetACLs_ObjStore_S3;
   } else if (s->info.args.exists("uploadId")) {
+    if (has_unknown_query_param(s, s->info.args, {
+          "encoding-type",
+          "max-parts",
+          "part-number-marker",
+          "uploadId",
+        }, /*subresources_only=*/true)) {
+      return nullptr;
+    }
     return new RGWListMultipart_ObjStore_S3;
+  }
+  if (has_unknown_query_param(s, s->info.args, {
+        "checksum-mode",
+        "partNumber",
+        "response-cache-control",
+        "response-content-disposition",
+        "response-content-encoding",
+        "response-content-language",
+        "response-content-type",
+        "response-expires",
+        "torrent",
+        "versionId",
+      }, /*subresources_only=*/true)) {
+    return nullptr;
   }
   return get_obj_op(false);
 }
@@ -5805,6 +5939,15 @@ RGWOp *RGWHandler_REST_Obj_S3::op_put()
     return new RGWPutObjLegalHold_ObjStore_S3;
   }
 
+  if (has_unknown_query_param(s, s->info.args, {
+        "append",
+        "partNumber",
+        "position",
+        "uploadId",
+      })) {
+    return nullptr;
+  }
+
   if (s->init_state.src_bucket.empty())
     return new RGWPutObj_ObjStore_S3;
   else
@@ -5816,6 +5959,12 @@ RGWOp *RGWHandler_REST_Obj_S3::op_delete()
   if (is_tagging_op()) {
     return new RGWDeleteObjTags_ObjStore_S3;
   }
+  if (has_unknown_query_param(s, s->info.args, {
+        "uploadId",
+        "versionId",
+      })) {
+    return nullptr;
+  }
   string upload_id = s->info.args.get("uploadId");
 
   if (upload_id.empty())
@@ -5826,17 +5975,37 @@ RGWOp *RGWHandler_REST_Obj_S3::op_delete()
 
 RGWOp *RGWHandler_REST_Obj_S3::op_post()
 {
-  if (s->info.args.exists("uploadId"))
+  if (s->info.args.exists("uploadId")) {
+    if (has_unknown_query_param(s, s->info.args, {"uploadId"})) {
+      return nullptr;
+    }
     return new RGWCompleteMultipart_ObjStore_S3;
+  }
 
-  if (s->info.args.exists("uploads"))
+  if (s->info.args.exists("uploads")) {
+    if (has_unknown_query_param(s, s->info.args, {"uploads"})) {
+      return nullptr;
+    }
     return new RGWInitMultipart_ObjStore_S3;
-  
-  if (s->info.args.exists("restore"))
+  }
+
+  if (s->info.args.exists("restore")) {
+    if (has_unknown_query_param(s, s->info.args, {"restore", "versionId"})) {
+      return nullptr;
+    }
     return new RGWRestoreObj_ObjStore_S3;
-  
-  if (is_select_op())
+  }
+
+  if (is_select_op()) {
+    if (has_unknown_query_param(s, s->info.args, {"select", "select-type", "versionId"})) {
+      return nullptr;
+    }
     return rgw::s3select::create_s3select_op();
+  }
+
+  if (has_unknown_query_param(s, s->info.args, {})) {
+    return nullptr;
+  }
 
   return new RGWPostObj_ObjStore_S3;
 }
