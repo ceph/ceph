@@ -586,7 +586,10 @@ ECBackend::handle_rep_read_op(ECSubRead& op)
     reply.tid = op.tid;
     using read_ertr = crimson::os::FuturizedStore::Shard::read_errorator;
     DEBUGDPP("tid={} to_read={}", dpp, op.tid, op.to_read);
-    return interruptor::do_for_each(op.to_read, [FNAME, &op, &reply, this] (auto read_item) {
+    // By reference: the inner do_for_each() keeps iterators into op_list
+    // across the reads, which suspend (AlienStore completes them on its
+    // own threads), so op_list must outlive the loop. op does.
+    return interruptor::do_for_each(op.to_read, [FNAME, &op, &reply, this] (auto& read_item) {
       const auto& [obj, op_list] = read_item;
       // `obj=obj` is workaround for Clang's bug:
       // https://www.reddit.com/r/LLVM/comments/s0ykcj/why_does_clang_fail_with_error_reference_to_local/?rdt=36162
@@ -597,18 +600,27 @@ ECBackend::handle_rep_read_op(ECSubRead& op)
         ).safe_then([&reply, obj, off=off, size=size, FNAME,
 		     &dpp=this->dpp] (auto&& result_bl) {
 	  DEBUGDPP("tid={} hoid={} requested={} len={}", dpp, reply.tid, obj, size, result_bl.length());
+	  if (reply.errors.contains(obj)) {
+	    // another extent of the object failed: the reply carries the error
+	    // and no data for it, as classic handle_sub_read() does
+	    return read_ertr::now();
+	  }
 	  reply.buffers_read[obj].emplace_back(off, std::move(result_bl));
 	  return read_ertr::now();
 	}).handle_error(read_ertr::all_same_way([&reply, obj, FNAME, this] (const auto& e) {
           assert(e.value() > 0);
 	  if (e.value() == ENOENT && fast_read) {
+	    // a fast read asks every shard, and one being recovered may not
+	    // have the object yet
 	    INFODPP("tid={} hoid={} ENOENT reading, fast read, probably ok", dpp, reply.tid, obj);
 	  } else {
 	    ERRORDPP("tid={} hoid={} error={} reading", dpp, reply.tid, obj, e.value());
 	    // TODO: clog error logging
-            reply.buffers_read.erase(obj);
-            reply.errors[obj] = -e.value();
 	  }
+	  // either way the shard has no data for the object, as classic
+	  // handle_sub_read() reports it, with the first error
+	  reply.buffers_read.erase(obj);
+	  reply.errors.emplace(obj, -e.value());
           return read_ertr::now();
         }));
       });
