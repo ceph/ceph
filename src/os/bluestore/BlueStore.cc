@@ -2276,8 +2276,7 @@ void BlueStore::_set_cache_age_bins()
       cct->_conf.get_val<double>("bluestore_cache_age_bin_interval");
   // Parse a whitespace separated list of bin counts. A list is only usable
   // if it parses completely and has at least one non-zero entry: the caches
-  // size their ring of age bins from the largest entry, and a ring with no
-  // bins makes every later cache access fault.
+  // crash with all zeros.
   auto _parse_bins = [](const std::string& str, std::vector<uint64_t>* out) {
     std::istringstream stream(str);
     out->clear();
