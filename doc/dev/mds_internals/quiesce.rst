@@ -198,3 +198,16 @@ no auth subtree other than its MDS directory, no client session, and no root
 inode in its cache, it completes a request for a path from the root directory
 at once, also while it migrates its strays. Without this case, the traverse
 cannot discover the root inode, and the set fails with ``-ESTALE``.
+
+A rank other than 0 in ``up:draining`` (see :ref:`cephfs-drain`) has the same
+rules as a rank in ``up:stopping``. It is a member of the quiesce database
+cluster, it is the leader only if no member has the active role, and it can
+leave with nothing to quiesce. Only a daemon of this release can be in
+``up:draining``.
+
+Rank 0 in ``up:draining`` has the active role (``MDSMap::has_active_role()``):
+it does not leave the file system, so it has the rules of a rank in
+``up:active``. It is a member, and it stays the leader. It does not leave
+with nothing to quiesce. The drain of rank 0 does not move the dirfrags on
+the path of a quiesce root, so a quiesce set delays the drain of rank 0 (see
+:ref:`cephfs-drain-quiesce`).

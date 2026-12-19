@@ -191,6 +191,40 @@ This will also restore the previous value of max_mds. MDS daemons are brought
 down in a way such that journals are flushed to the metadata pool and all
 client I/O is stopped.
 
+Setting the down flag also clears the drain of each rank (see
+:ref:`cephfs-drain`).
+
+
+Draining a rank
+---------------
+
+To move all metadata off a rank before you replace or upgrade its MDS daemon,
+drain the rank:
+
+::
+
+    ceph fs drain <fs_name> <rank>
+
+The MDS daemon of the rank enters ``up:draining`` and moves its metadata to
+the other ranks. When the drain is complete, the rank is drained: no MDS
+daemon holds the rank, and the rank has no metadata. Rank 0 is different: its
+MDS daemon continues to serve clients in ``up:draining``, and it moves the
+dirfrags of the root directory and its subtrees to the other ranks. When the
+drain of rank 0 is complete, rank 0 is drained, but its MDS daemon stays in
+``up:draining``. You can then replace the MDS daemon of rank 0 with a
+failover.
+
+To let a standby daemon start the rank again, clear the drain:
+
+::
+
+    ceph fs clear-drain <fs_name> <rank>
+
+For rank 0, this command moves the MDS daemon back to ``up:active``.
+
+See :ref:`cephfs-drain` for the procedure, the requirements, and the special
+case of rank 0.
+
 
 Taking the cluster down rapidly for deletion or disaster recovery
 -----------------------------------------------------------------
