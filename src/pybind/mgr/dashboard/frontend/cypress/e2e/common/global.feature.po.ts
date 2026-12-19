@@ -9,7 +9,7 @@ Given('I am logged in', () => {
 });
 
 Given('I am on the {string} page', (page: string) => {
-  cy.visit(urlsCollection.pages[page].url);
+  cy.softVisit(urlsCollection.pages[page].url);
   cy.get(urlsCollection.pages[page].id).should('exist');
 });
 

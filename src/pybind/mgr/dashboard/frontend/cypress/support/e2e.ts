@@ -3,7 +3,7 @@ import 'cypress-axe';
 import './commands';
 
 afterEach(() => {
-  cy.visit('#/403');
+  cy.softVisit('#/403');
 });
 
 Cypress.on('uncaught:exception', (err: Error) => {
