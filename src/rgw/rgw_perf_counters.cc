@@ -93,6 +93,10 @@ void add_rgw_frontend_counters(PerfCountersBuilder *pcb) {
   pcb->add_time_avg(l_rgw_bucket_reshard_ok_time_avg,
                     "bucket_reshard_ok_time_avg",
                     "Average time span to complete successful reshards");
+
+  pcb->add_u64_counter(l_rgw_bilog_trim_heal,
+                       "bilog_trim_heal",
+                       "Bucket index log shards that autotrim healed with a datalog entry");
 }
 
 void add_rgw_op_counters(PerfCountersBuilder *lpcb) {
