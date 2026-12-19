@@ -428,4 +428,36 @@ TEST(Queue, SpawnAsyncRequest)
   EXPECT_TRUE(context.stopped());
 }
 
+TEST(Queue, SpawnRejectedRequest)
+{
+  boost::asio::io_context context;
+
+  boost::asio::spawn(context, [&] (boost::asio::yield_context yield) {
+    ClientCounters counters(g_ceph_context);
+    AsyncScheduler queue(g_ceph_context, context, std::ref(counters), nullptr,
+                    [] (client_id client) -> ClientInfo* {
+        static ClientInfo clients[] = {
+          {1, 1, 1}, // admin
+        };
+        return &clients[static_cast<size_t>(client)];
+      }, AtLimit::Reject);
+
+    auto throttle = counters(client_id::count);
+    const auto now = get_time();
+    {
+      auto [r1, c1] = queue.schedule_request(client_id::admin, {}, now, 1, yield);
+      EXPECT_EQ(0, r1);
+      EXPECT_EQ(1u, throttle->get(throttle_counters::l_outstanding));
+      auto [r2, c2] = queue.schedule_request(client_id::admin, {}, now, 1, yield);
+      EXPECT_EQ(-EAGAIN, r2);
+    }
+    EXPECT_EQ(0u, throttle->get(throttle_counters::l_outstanding));
+  }, [] (std::exception_ptr eptr) {
+    if (eptr) std::rethrow_exception(eptr);
+  });
+
+  context.run_for(std::chrono::milliseconds(50));
+  EXPECT_TRUE(context.stopped());
+}
+
 } // namespace rgw::dmclock
