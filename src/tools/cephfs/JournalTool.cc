@@ -855,11 +855,31 @@ int JournalTool::recover_dentries(
     }
 
     if ((other_pool || write_fnode) && !dry_run) {
-      dout(4) << "writing fnode to omap header" << dendl;
       bufferlist fnode_bl;
       lump.fnode->encode(fnode_bl);
-      if (!other_pool || frag.ino >= MDS_INO_SYSTEM_BASE) {
-	r = output.omap_set_header(frag_oid.name, fnode_bl);
+      if (other_pool && frag.ino < MDS_INO_SYSTEM_BASE) {
+        // A dirfrag of a base directory (for example the root or a stray
+        // directory) can be in the other pool already: "cephfs-data-scan"
+        // creates it. Keep its fnode. If the dirfrag object does not exist
+        // or has no fnode, write the fnode of the journal: the MDS does
+        // not load a dirfrag with no fnode.
+        bufferlist output_fnode_bl;
+        r = output.omap_get_header(frag_oid.name, &output_fnode_bl);
+        if (r == 0 && output_fnode_bl.length() > 0) {
+          dout(4) << "keeping fnode of frag object " << frag_oid.name
+                  << " in the other pool" << dendl;
+        } else if (r == 0 || r == -ENOENT) {
+          dout(4) << "writing fnode to omap header" << dendl;
+          r = output.omap_set_header(frag_oid.name, fnode_bl);
+        } else {
+          derr << "failed to read OMAP header from directory fragment "
+               << frag_oid.name << " in the other pool: "
+               << cpp_strerror(r) << dendl;
+          return r;
+        }
+      } else {
+        dout(4) << "writing fnode to omap header" << dendl;
+        r = output.omap_set_header(frag_oid.name, fnode_bl);
       }
       if (r != 0) {
         derr << "Failed to write fnode for frag object "
@@ -900,6 +920,13 @@ int JournalTool::recover_dentries(
     r = input.omap_get_vals_by_keys(frag_oid.name, read_keys, &read_vals);
     if (r == -ENOENT && other_pool) {
       r = output.omap_get_vals_by_keys(frag_oid.name, read_keys, &read_vals);
+      if (r == -ENOENT && frag.ino < MDS_INO_SYSTEM_BASE) {
+        // Neither pool has the dirfrag object (for example with --dry-run):
+        // there are no existing dentries.
+        dout(4) << "no frag object " << frag_oid.name
+                << " in either pool, no existing dentries" << dendl;
+        r = 0;
+      }
     }
     if (r != 0) {
       derr << "unexpected error reading fragment object "
