@@ -44,6 +44,8 @@ everything else about setting options, see :ref:`configuring-ceph`.
 .. confval:: mon_mds_recovery_immediate_propose
 .. confval:: mon_mds_blocklist_interval
 .. confval:: mds_reconnect_timeout
+.. confval:: mds_rejoin_defer_readonly_caps
+.. confval:: mds_rejoin_deferred_caps_open_max
 .. confval:: mds_tick_interval
 .. confval:: mds_scatter_nudge_interval
 .. confval:: mds_client_prealloc_inos

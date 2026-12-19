@@ -15,6 +15,17 @@
   blocklisted: it used to be a fixed 30 minutes, which stays the default, and 0
   now means no limit. The first such reconnect is always allowed.
 
+* CephFS: The new ``mds_rejoin_defer_readonly_caps`` option (off by default)
+  shortens MDS failover when clients hold many files open for reading: rejoin
+  no longer loads the inodes of clean read-only capabilities. The MDS attaches
+  these capabilities when their inodes are loaded later, on use or in the
+  background (``mds_rejoin_deferred_caps_open_max`` at a time); clients keep
+  their caps and cached data. ``session ls`` includes the capabilities not
+  attached yet in ``num_caps`` and shows them as ``num_deferred_caps``. The
+  open file table now records which files clients may write; until an MDS
+  of this release has written the table, rejoin still loads every file it
+  lists.
+
 * RBD: The ``schedule_time`` field in the output of
   ``rbd mirror snapshot schedule status`` and
   ``rbd trash purge schedule status`` has been renamed to

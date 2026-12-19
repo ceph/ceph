@@ -175,9 +175,33 @@ Do the following when restoring your file system:
      ceph config set mds mds_oft_prefetch_dirfrags false
 
   .. note:: This setting disables only the dirfrag fetch. The MDS still loads
-     the directory and file inodes recorded in the open file table, and no
-     setting disables that step. Disabling ``mds_oft_prefetch_dirfrags`` does
-     not avoid a problem that occurs while the MDS loads those inodes.
+     the directory and file inodes recorded in the open file table.
+     Disabling ``mds_oft_prefetch_dirfrags`` does not avoid a problem that
+     occurs while the MDS loads those inodes. To skip the inodes of files that
+     clients hold only for reading, see the next item.
+
+* **Defer the inodes of read-only caps.** During rejoin, the MDS loads the
+  inode of every capability that a client reconnects, and of every file in its
+  open file table. With many files held open for reading this can take
+  minutes. With ``mds_rejoin_defer_readonly_caps`` enabled, the MDS does not
+  load the inodes of clean read-only capabilities during rejoin. It keeps
+  their capabilities and attaches each one when its inode is loaded: when a
+  client or another rank uses the inode, or by a background load after the
+  rank is active, which loads at most ``mds_rejoin_deferred_caps_open_max``
+  inodes at a time:
+
+  .. prompt:: bash #
+
+     ceph config set mds mds_rejoin_defer_readonly_caps true
+
+  Clients keep their capabilities and cached data. The ``deferred_caps``
+  counter in ``ceph tell mds.<name> perf dump mds_cache`` shows how many
+  capabilities have not been attached yet, and ``session ls`` counts them in
+  ``num_caps`` (and in ``num_deferred_caps``). Capabilities with write or
+  buffer caps, file locks or dirty data are never deferred, for example
+  those of a client that wrote the file itself. With several active ranks,
+  only the files that the open file table records for the recovering rank
+  are deferred.
 
 * **Turn off clients.** Clients that reconnect to the newly ``up:active`` MDS
   can create new load on the file system just as it is becoming operational.
