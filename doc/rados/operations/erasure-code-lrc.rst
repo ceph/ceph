@@ -2,6 +2,11 @@
 Locally Repairable Erasure Code Plugin
 ======================================
 
+.. deprecated:: Vampire
+
+The LRC plugin is deprecated. Support for this plugin will be removed in
+the Whiplash release.
+
 With the *isa* plugin, when an erasure coded object is stored on
 multiple OSDs, recovering from the loss of one OSD requires reading
 from *k* others. For instance if *isa* is configured with

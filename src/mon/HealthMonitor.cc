@@ -1490,18 +1490,20 @@ void HealthMonitor::check_erasure_code_profiles(health_check_map_t *checks)
       }
     }
 
-    // Check for plugins and techniques that are deprecated in Umbrella
+    // Check for plugins and techniques that are deprecated: shec, clay and
+    // non-reed_sol_van jerasure techniques (Umbrella) and lrc (Vampire)
     auto plugin = erasure_code_profile.second.find("plugin");
     if (plugin != erasure_code_profile.second.end()) {
       const string& plugin_name = erasure_code_profile.second.at("plugin");
 
-      // Check if plugin is clay, shec (including legacy variants) or legacy jerasure
+      // Check if plugin is clay, shec (including legacy variants), lrc or legacy jerasure
       if (plugin_name == "clay" ||
           plugin_name == "shec" ||
           plugin_name == "shec_generic" ||
           plugin_name == "shec_sse3" ||
           plugin_name == "shec_sse4" ||
           plugin_name == "shec_neon" ||
+          plugin_name == "lrc" ||
           plugin_name == "jerasure_generic" ||
           plugin_name == "jerasure_sse3" ||
           plugin_name == "jerasure_sse4" ||
@@ -1538,8 +1540,8 @@ void HealthMonitor::check_erasure_code_profiles(health_check_map_t *checks)
   if (!deprecated_details.empty()) {
     ostringstream ss;
     ss << "1 or more EC profiles are using a plugin and/or technique that are "
-       << "deprecated in the Umbrella release. This will be unsupported in the V release. "
-       << "Migrate objects to a new pool that uses a supported plugin and technique. ";
+       << "deprecated. These will be unsupported in the Whiplash release. "
+       << "Migrate objects to a new pool that uses a supported plugin and technique.";
     auto &d = checks->add("DEPRECATED_EC_PLUGIN", HEALTH_WARN, ss.str(), deprecated_details.size());
     d.detail.swap(deprecated_details);
   }

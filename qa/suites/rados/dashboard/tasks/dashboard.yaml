@@ -32,6 +32,7 @@ tasks:
         - \(OSD_DOWN\)
         - \(OSD_HOST_DOWN\)
         - \(POOL_APP_NOT_ENABLED\)
+        - \(DEPRECATED_EC_PLUGIN\)
         - \(OSDMAP_FLAGS\)
         - \(OSD_FLAGS\)
         - \(TELEMETRY_CHANGED\)

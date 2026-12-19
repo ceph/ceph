@@ -162,6 +162,9 @@ function TEST_ec_profile_deprecated_plugin_warning() {
     # Create a shec profile (deprecated)
     ceph osd erasure-code-profile set shec plugin=shec k=4 m=2 c=2 || return 1
 
+    # Create an lrc profile (deprecated)
+    ceph osd erasure-code-profile set lrc plugin=lrc k=4 m=2 l=3 || return 1
+
     # Create a non-reed_sol_van jerasure profile (deprecated)
     ceph osd erasure-code-profile set jerasure-cauchy plugin=jerasure k=3 m=2 technique=cauchy_good || return 1
 
@@ -173,6 +176,7 @@ function TEST_ec_profile_deprecated_plugin_warning() {
     grep -F "1 or more EC profiles are using a plugin and/or technique that are deprecated" $dir/mon.a.log || return 1
     grep "clay.*deprecated plugin 'clay'" $dir/mon.a.log || return 1
     grep "shec.*deprecated plugin 'shec'" $dir/mon.a.log || return 1
+    grep "lrc.*deprecated plugin 'lrc'" $dir/mon.a.log || return 1
     grep "jerasure-cauchy.*deprecated jerasure technique 'cauchy_good'" $dir/mon.a.log || return 1
 
     ! grep "jerasure-rsv.*deprecated" $dir/mon.a.log || return 1
