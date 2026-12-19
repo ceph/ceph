@@ -23,10 +23,14 @@
 #include <boost/asio/dispatch.hpp>
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/spawn.hpp>
+#include <boost/asio/strand.hpp>
+#include <boost/asio/system_executor.hpp>
 #include <boost/intrusive/list.hpp>
 #include <boost/system/errc.hpp>
 
 #include <gtest/gtest.h>
+
+#include "common/async/blocked_completion.h"
 
 #include "global/global_context.h"
 
@@ -1961,6 +1965,163 @@ TEST(Reader, drain_cancel_terminal)
   ASSERT_FALSE(service.stopped());
   ASSERT_FALSE(ec);
   ASSERT_EQ(4, reader.reads.size());
+
+  signal.emit(boost::asio::cancellation_type::terminal);
+
+  service.poll();
+  ASSERT_TRUE(service.stopped());
+  ASSERT_TRUE(ec);
+  EXPECT_EQ(operation_canceled, *ec);
+  EXPECT_EQ(0, reader.reads.size());
+}
+
+// The index service calls these algorithms with null_yield from a thread that
+// isn't running the executor, and blocks in use_blocked. Completions run on the
+// executor, so the requests have to be sent from there too. These writers and
+// readers record where requests were sent from, then complete them in place.
+
+using Strand = boost::asio::strand<boost::asio::system_executor>;
+
+template <typename Handler>
+void complete_on(const Strand& strand, bool& on_strand, Handler&& handler)
+{
+  on_strand = on_strand && strand.running_in_this_thread();
+  boost::asio::dispatch(boost::asio::append(std::move(handler), error_code{}));
+}
+
+struct StrandRevertibleWriter : RevertibleWriter {
+  Strand strand;
+  bool on_strand = true;
+  StrandRevertibleWriter(const DoutPrefixProvider& dpp, Strand strand)
+    : RevertibleWriter(dpp, strand), strand(strand) {}
+  void write(int, const std::string&,
+             detail::RevertibleWriteHandler&& h) override {
+    complete_on(strand, on_strand, std::move(h));
+  }
+  void revert(int, const std::string&, detail::RevertHandler&& h) override {
+    complete_on(strand, on_strand, std::move(h));
+  }
+};
+
+struct StrandWriter : Writer {
+  Strand strand;
+  bool on_strand = true;
+  StrandWriter(const DoutPrefixProvider& dpp, Strand strand)
+    : Writer(dpp, strand), strand(strand) {}
+  void write(int, const std::string&, detail::WriteHandler&& h) override {
+    complete_on(strand, on_strand, std::move(h));
+  }
+};
+
+struct StrandReader : Reader {
+  Strand strand;
+  bool on_strand = true;
+  StrandReader(const DoutPrefixProvider& dpp, Strand strand)
+    : Reader(dpp, strand), strand(strand) {}
+  void read(int, const std::string&, detail::ReadHandler&& h) override {
+    complete_on(strand, on_strand, std::move(h));
+  }
+};
+
+TEST(RevertibleWriter, blocked_caller)
+{
+  const auto dpp = NoDoutPrefix{dout_context, dout_subsys};
+  auto writer = StrandRevertibleWriter{
+    dpp, boost::asio::make_strand(boost::asio::system_executor{})};
+  const auto objects = std::map<int, std::string>{{0, "obj0"}, {1, "obj1"}};
+
+  error_code ec;
+  async_writes(writer, objects, infinite_aio, ceph::async::use_blocked[ec]);
+  EXPECT_FALSE(ec);
+  EXPECT_TRUE(writer.on_strand);
+}
+
+TEST(Writer, blocked_caller)
+{
+  const auto dpp = NoDoutPrefix{dout_context, dout_subsys};
+  auto writer = StrandWriter{
+    dpp, boost::asio::make_strand(boost::asio::system_executor{})};
+  const auto objects = std::map<int, std::string>{{0, "obj0"}, {1, "obj1"}};
+
+  error_code ec;
+  async_writes(writer, objects, infinite_aio, ceph::async::use_blocked[ec]);
+  EXPECT_FALSE(ec);
+  EXPECT_TRUE(writer.on_strand);
+}
+
+TEST(Reader, blocked_caller)
+{
+  const auto dpp = NoDoutPrefix{dout_context, dout_subsys};
+  auto reader = StrandReader{
+    dpp, boost::asio::make_strand(boost::asio::system_executor{})};
+  const auto objects = std::map<int, std::string>{{0, "obj0"}, {1, "obj1"}};
+
+  error_code ec;
+  async_reads(reader, objects, infinite_aio, ceph::async::use_blocked[ec]);
+  EXPECT_FALSE(ec);
+  EXPECT_TRUE(reader.on_strand);
+}
+
+// A caller that isn't running the executor can request cancellation before
+// the executor has started the operation. Nothing may be sent after that.
+
+TEST(RevertibleWriter, cancel_before_start)
+{
+  const auto dpp = NoDoutPrefix{dout_context, dout_subsys};
+  boost::asio::io_context service;
+  auto ex = service.get_executor();
+
+  auto writer = MockRevertibleWriter{dpp, ex};
+  const auto objects = std::map<int, std::string>{{0, "obj0"}, {1, "obj1"}};
+
+  boost::asio::cancellation_signal signal;
+  std::optional<error_code> ec;
+  async_writes(writer, objects, infinite_aio, capture(signal, ec));
+
+  signal.emit(boost::asio::cancellation_type::total);
+
+  service.poll();
+  ASSERT_TRUE(service.stopped());
+  ASSERT_TRUE(ec);
+  EXPECT_EQ(operation_canceled, *ec);
+  EXPECT_EQ(0, writer.writes.size());
+  EXPECT_EQ(0, writer.reverts.size());
+}
+
+TEST(Writer, cancel_before_start)
+{
+  const auto dpp = NoDoutPrefix{dout_context, dout_subsys};
+  boost::asio::io_context service;
+  auto ex = service.get_executor();
+
+  auto writer = MockWriter{dpp, ex};
+  const auto objects = std::map<int, std::string>{{0, "obj0"}, {1, "obj1"}};
+
+  boost::asio::cancellation_signal signal;
+  std::optional<error_code> ec;
+  async_writes(writer, objects, infinite_aio, capture(signal, ec));
+
+  signal.emit(boost::asio::cancellation_type::terminal);
+
+  service.poll();
+  ASSERT_TRUE(service.stopped());
+  ASSERT_TRUE(ec);
+  EXPECT_EQ(operation_canceled, *ec);
+  EXPECT_EQ(0, writer.writes.size());
+}
+
+TEST(Reader, cancel_before_start)
+{
+  const auto dpp = NoDoutPrefix{dout_context, dout_subsys};
+  boost::asio::io_context service;
+  auto ex = service.get_executor();
+
+  auto reader = MockReader{dpp, ex};
+  const auto objects = std::map<int, std::string>{{0, "obj0"}, {1, "obj1"}};
+
+  boost::asio::cancellation_signal signal;
+  std::optional<error_code> ec;
+  async_reads(reader, objects, infinite_aio, capture(signal, ec));
 
   signal.emit(boost::asio::cancellation_type::terminal);
 

@@ -345,6 +345,15 @@ auto async_writes(RevertibleWriter& writer,
             state.reset_cancellation_state(
                 boost::asio::enable_total_cancellation());
 
+            // start on the executor, where the completions run
+            co_await boost::asio::dispatch(writer.get_executor(),
+                                           boost::asio::deferred);
+
+            if (!!state.cancelled()) { // nothing has been sent yet
+              co_return make_error_code(
+                  boost::asio::error::operation_aborted);
+            }
+
             // initialize the shards array and schedule each for sending
             auto shards = detail::make_shards(objects);
             detail::ShardList sending{shards.begin(), shards.end()};
@@ -473,6 +482,15 @@ auto async_writes(Writer& writer,
             state.reset_cancellation_state(
                 boost::asio::enable_terminal_cancellation());
 
+            // start on the executor, where the completions run
+            co_await boost::asio::dispatch(writer.get_executor(),
+                                           boost::asio::deferred);
+
+            if (!!state.cancelled()) { // nothing has been sent yet
+              co_return make_error_code(
+                  boost::asio::error::operation_aborted);
+            }
+
             // initialize the shards array and schedule each for sending
             auto shards = detail::make_shards(objects);
             detail::ShardList sending{shards.begin(), shards.end()};
@@ -596,6 +614,15 @@ auto async_reads(Reader& reader,
           {
             state.reset_cancellation_state(
                 boost::asio::enable_terminal_cancellation());
+
+            // start on the executor, where the completions run
+            co_await boost::asio::dispatch(reader.get_executor(),
+                                           boost::asio::deferred);
+
+            if (!!state.cancelled()) { // nothing has been sent yet
+              co_return make_error_code(
+                  boost::asio::error::operation_aborted);
+            }
 
             // initialize the shards array and schedule each for sending
             auto shards = detail::make_shards(objects);
