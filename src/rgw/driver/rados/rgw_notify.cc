@@ -1172,7 +1172,8 @@ int publish_reserve(const DoutPrefixProvider* dpp,
 
       cls_2pc_reservation::id_t res_id = cls_2pc_reservation::NO_ID;
       uint64_t target_shard = 0; 
-      if (topic_cfg.dest.persistent) {
+      // without a push-endpoint there is nowhere to send the notification
+      if (topic_cfg.dest.persistent && !topic_cfg.dest.push_endpoint.empty()) {
         // TODO: take default reservation size from conf
         constexpr auto DEFAULT_RESERVATION = 4 * 1024U;  // 4K
         res.size = DEFAULT_RESERVATION;

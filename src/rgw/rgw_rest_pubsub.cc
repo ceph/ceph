@@ -416,17 +416,23 @@ void RGWPSCreateTopicOp::execute(optional_yield y) {
   // if we already have an existing persistent queue - do nothing - resharding not supported
   // if we don't have a persistent queue already, just make shards or a single based on dest's num_shards from config
 
-  const bool already_persistent = topic && topic_needs_queue(topic->dest); 
+  const bool owns_queue = topic && topic_owns_queue(
+      get_account_or_tenant(s->owner.id), topic_name, topic->dest);
+  if (owns_queue) {
+    dest.persistent_queue = topic->dest.persistent_queue;
+    dest.num_shards = topic->dest.num_shards;
+  }
+  const bool already_persistent = owns_queue && topic_needs_queue(topic->dest);
   if (!already_persistent && topic_needs_queue(dest)) {
-    // initialize the persistent queue's location, using ':' as the namespace
-    // delimiter because its inclusion in a TopicName would break ARNs
-    // new persistent topics to have shards - loading num_shards from config for sharding persistent bucket notifications
-    dest.num_shards = s->get_cct()->_conf.get_val<uint64_t>("rgw_bucket_persistent_notif_num_shards"); 
-    if(dest.num_shards == 0) {
-      dest.num_shards = 1;
+    if (!owns_queue || dest.num_shards == 0) {
+      // initialize the persistent queue's location, using ':' as the namespace
+      // delimiter because its inclusion in a TopicName would break ARNs
+      dest.persistent_queue = string_cat_reserve(
+          get_account_or_tenant(s->owner.id), ":", topic_name);
     }
-    dest.persistent_queue = string_cat_reserve(
-        get_account_or_tenant(s->owner.id), ":", topic_name);
+    // never use fewer shards than the topic already has, or their queues would leak
+    dest.num_shards = std::max({dest.num_shards, uint64_t{1},
+        s->get_cct()->_conf.get_val<uint64_t>("rgw_bucket_persistent_notif_num_shards")});
     for(const auto& q: dest.get_shard_names()){
       ldpp_dout(this, 20) << "CreateTopic Action creating persistent topic queue: " << q << dendl;
       op_ret = driver->add_persistent_topic(this, y, q);
@@ -440,8 +446,6 @@ void RGWPSCreateTopicOp::execute(optional_yield y) {
     ldpp_dout(this, 20) << "Successfully created " << dest.num_shards << " shards for topic: " << topic_name << dendl;
   } else if (already_persistent) {  // redundant call to CreateTopic
     //no resharding of existing topics for persistent bucket notifications
-    dest.persistent_queue = topic->dest.persistent_queue;
-    dest.num_shards = topic->dest.num_shards;
     if(s->get_cct()->_conf.get_val<uint64_t>("rgw_bucket_persistent_notif_num_shards") != dest.num_shards) {
       ldpp_dout(this, 20) << "CreateTopic Action called for topic with existing shards, but num_shards in config is different. "
                             "Not resharding existing topic: " << topic_name << dendl;
@@ -784,6 +788,10 @@ class RGWPSSetTopicAttributesOp : public RGWOp {
                            rgw::notify::DEFAULT_GLOBAL_VALUE);
     } else if (attribute_name == "push-endpoint") {
       dest.push_endpoint = s->info.args.get("AttributeValue");
+      if (dest.push_endpoint.empty()) {
+        s->err.message = "push-endpoint cannot be empty";
+        return -EINVAL;
+      }
       if (!validate_and_update_endpoint_secret(dest, s->cct, s->info, s->err.message)) {
         return -EINVAL;
       }
@@ -906,13 +914,16 @@ void RGWPSSetTopicAttributesOp::execute(optional_yield y) {
   // don't add a persistent queue if we already have one
   const bool already_persistent = topic_needs_queue(result.dest);
   if (!already_persistent && topic_needs_queue(dest)) {
-    // initialize the persistent queue's location, using ':' as the namespace
-    // delimiter because its inclusion in a TopicName would break ARNs
-    dest.persistent_queue = string_cat_reserve(topic_arn.account, ":", topic_name);
-    dest.num_shards = s->get_cct()->_conf.get_val<uint64_t>("rgw_bucket_persistent_notif_num_shards");
-    if (dest.num_shards == 0) {
-      dest.num_shards = 1;
+    // reuse the queues if the topic was persistent before
+    if (!topic_owns_queue(topic_arn.account, topic_name, dest) ||
+        dest.num_shards == 0) {
+      // initialize the persistent queue's location, using ':' as the namespace
+      // delimiter because its inclusion in a TopicName would break ARNs
+      dest.persistent_queue = string_cat_reserve(topic_arn.account, ":", topic_name);
     }
+    // never use fewer shards than the topic already has, or their queues would leak
+    dest.num_shards = std::max({dest.num_shards, uint64_t{1},
+        s->get_cct()->_conf.get_val<uint64_t>("rgw_bucket_persistent_notif_num_shards")});
     for(const auto& q: dest.get_shard_names()){
       op_ret = driver->add_persistent_topic(this, y, q);
       if (op_ret < 0) {
@@ -924,20 +935,6 @@ void RGWPSSetTopicAttributesOp::execute(optional_yield y) {
       }
     }
     ldpp_dout(this, 20) << "Successfully created " << dest.num_shards <<" shards for topic: " << topic_name << dendl;
-
-  } else if (already_persistent && !topic_needs_queue(dest)) {
-    // changing the persistent topic to non-persistent.
-    for(const auto& q: result.dest.get_shard_names()) {
-      op_ret = driver->remove_persistent_topic(this, y, q);
-      if (op_ret != -ENOENT && op_ret < 0) {
-        ldpp_dout(this, 4) << "SetTopicAttributes Action failed to remove queue "
-                              "for persistent topics. error:"
-                          << op_ret << dendl;
-        return;
-      }
-      dest.num_shards = 0; // set to 0 to indicate no sharding
-    }
-    ldpp_dout(this, 20) << "Successfully removed " << result.dest.num_shards << " shards for topic: " << topic_name << dendl;
   }
   const RGWPubSub ps(driver, topic_arn.account, *s->penv.site);
   op_ret = ps.create_topic(this, topic_name, dest, topic_arn.to_string(),
