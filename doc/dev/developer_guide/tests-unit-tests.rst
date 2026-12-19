@@ -60,6 +60,20 @@ compiled during the build process.
 * ``add_ceph_test`` function - used to declare unit test scripts 
 * ``add_ceph_unittest`` function - used for unit test binaries
 
+Running storage microbenchmarks
+-------------------------------
+
+To measure bufferlist operations, memory zero checks, transaction sizes,
+or BlueStore checksums, build and run the standalone benchmark:
+
+.. prompt:: bash $
+
+   cmake --build build --target bench_storage
+   build/bin/bench_storage
+
+To measure one case, pass a Google Test filter, for example
+``--gtest_filter=BufferListIterator.BenchDeref``.
+
 Unit testing of CLI tools
 -------------------------
 Some of the CLI tools are tested using special files ending with the extension
