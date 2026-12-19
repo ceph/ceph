@@ -195,3 +195,28 @@ def test_caching_fs_path_resolver():
     assert path == '/volumes/cool/path/f00d-600d/zowie'
     assert len(fspr._cache) == 1
     assert m.mon_command.call_count == 2
+
+
+def test_resolve_subvolume_path_error_carries_retcode():
+    # The volumes module reports a missing volume ("FS not found"), a
+    # missing subvolume group and a missing subvolume as -ENOENT. Anything
+    # else (e.g. -EAGAIN while a subvolume is not ready) may be transient.
+    import errno
+
+    results = {
+        'gone': (-errno.ENOENT, '', 'subvolume does not exist'),
+        'busy': (-errno.EAGAIN, '', 'subvolume is not ready'),
+    }
+
+    m = mock.MagicMock()
+    m.mon_command.side_effect = lambda cmd: results[cmd['sub_name']]
+    fspr = smb.fs.CephFSPathResolver(m, client=m)
+
+    with pytest.raises(smb.fs.CephFSSubvolumeResolutionError) as ei:
+        fspr.resolve('cephfs', '', 'gone', '/')
+    assert ei.value.is_missing
+    assert ei.value.reason == 'subvolume does not exist'
+
+    with pytest.raises(smb.fs.CephFSSubvolumeResolutionError) as ei:
+        fspr.resolve('cephfs', '', 'busy', '/')
+    assert not ei.value.is_missing

@@ -599,6 +599,41 @@ wildcard
 
 .. _glob: https://docs.python.org/3/library/fnmatch.html
 
+.. note::
+
+   If a share references a CephFS subvolume that no longer exists for
+   example it was removed with ``ceph fs subvolume rm``, that share is left
+   out of the cluster configuration. The remaining shares are still
+   published, so ``ceph smb share create`` and ``ceph smb share rm`` continue
+   to work. The command succeeds and the affected share is reported under
+   ``additional_results`` in the output, for example:
+
+   .. code-block:: json
+
+      {
+        "resource": {"resource_type": "ceph.smb.share", "share_id": "share11"},
+        "state": "removed",
+        "additional_results": [
+          {
+            "msg": "Subvolume issue for cluster 'smb2' with share 'share10'. ...",
+            "success": false,
+            "cluster_id": "smb2",
+            "share_id": "share10",
+            "subvolume_id": "sv10"
+          }
+        ],
+        "success": true
+      }
+
+   The report is repeated on every change to that cluster until the stale
+   share is removed with ``ceph smb share rm`` or its subvolume is restored.
+   Re-applying an unchanged stale share (for example a full spec passed to
+   ``ceph smb apply``) is accepted. Changing a stale share, such as with
+   ``ceph smb share update cephfs qos``, or creating a new share that points
+   at a missing subvolume is rejected.
+   Failures that may be transient, such as a timeout, are not treated this
+   way and abort the update instead.
+
 List Shares
 +++++++++++
 
