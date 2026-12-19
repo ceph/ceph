@@ -200,6 +200,29 @@ class TestOSD:
         assert ret is False
         assert osd_obj.draining is False
 
+    def test_start_draining_reweight_fails(self, osd_obj):
+        """
+        If reweight_osd fails, start_draining must not mark the OSD as
+        draining. Otherwise process_removal_queue treats it as already
+        draining and will not retry the start command.
+        """
+        osd_obj.rm_util.reweight_osd.return_value = False
+        ret = osd_obj.start_draining()
+        osd_obj.rm_util.reweight_osd.assert_called_with(osd_obj, 0.0)
+        assert ret is False
+        assert osd_obj.draining is False
+        assert osd_obj.drain_started_at is None
+
+    def test_start_draining_set_osd_flag_fails(self, osd_obj):
+        """Same as reweight failure, for the replace/out path."""
+        osd_obj.replace = True
+        osd_obj.rm_util.set_osd_flag.return_value = False
+        ret = osd_obj.start_draining()
+        osd_obj.rm_util.set_osd_flag.assert_called_with([osd_obj], 'out')
+        assert ret is False
+        assert osd_obj.draining is False
+        assert osd_obj.drain_started_at is None
+
     def test_stop_draining_replace(self, osd_obj):
         osd_obj.replace = True
         ret = osd_obj.stop_draining()
@@ -325,6 +348,26 @@ class TestOSD:
 
 
 class TestOSDRemovalQueue:
+
+    def test_failed_drain_start_is_retried(self, osd_obj):
+        mgr = mock.Mock(max_osd_draining_count=1)
+        q = OSDRemovalQueue(mgr)
+        q.osds.add(osd_obj)
+        osd_obj.rm_util.get_pg_count.return_value = 1
+        osd_obj.rm_util.reweight_osd.side_effect = [False, True]
+        q.rm_util.find_osd_stop_threshold.side_effect = lambda osds: osds
+
+        ready = q._ready_to_drain_osds()
+        assert ready == [osd_obj]
+        assert osd_obj.start_draining() is False
+        assert osd_obj.draining is False
+        assert q.idling_osds() == [osd_obj]
+
+        ready = q._ready_to_drain_osds()
+        assert ready == [osd_obj]
+        assert osd_obj.start_draining() is True
+        assert osd_obj.draining is True
+        assert osd_obj.rm_util.reweight_osd.call_count == 2
 
     def test_queue_size(self, osd_obj):
         q = OSDRemovalQueue(mock.Mock())
