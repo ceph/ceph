@@ -1990,6 +1990,45 @@ check_bucket "integration: sync info" 0 -- bucket sync info --bucket "$_test_buc
 check_bucket "integration: sync info -b (short)" 0 -- bucket sync info -b "$_test_bucket"
 check_bucket "integration: sync status" 0 -- bucket sync status --bucket "$_test_bucket"
 check_bucket "integration: sync status --format json" 0 -- bucket sync status --bucket "$_test_bucket" --format json
+# JSON must be a single parseable document (regression: per-source flush broke json.loads)
+check_bucket_json() {
+  local desc="$1"
+  shift
+  if [ "$_have_bucket" != "1" ]; then
+    echo "SKIP [$desc]: $_bucket_skip_reason"
+    SKIP=$((SKIP+1))
+    return
+  fi
+  if ! cluster_running; then
+    echo "SKIP [$desc]: no cluster running"
+    SKIP=$((SKIP+1))
+    return
+  fi
+  local tmpfile; tmpfile=$(mktemp)
+  "$RGW_ADMIN" "$@" >"$tmpfile" 2>&1
+  local exit_code=$?
+  if [ "$exit_code" != "0" ]; then
+    echo "FAIL [$desc]: expected exit 0, got $exit_code"
+    echo "     output: $(filter <"$tmpfile")"
+    FAIL=$((FAIL+1))
+    rm -f "$tmpfile"
+    return
+  fi
+  if ! python3 -c "import json,sys; json.load(open(sys.argv[1]))" "$tmpfile" 2>/dev/null; then
+    echo "FAIL [$desc]: stdout is not valid JSON"
+    echo "     output: $(filter <"$tmpfile")"
+    FAIL=$((FAIL+1))
+    rm -f "$tmpfile"
+    return
+  fi
+  echo "PASS [$desc]"
+  PASS=$((PASS+1))
+  rm -f "$tmpfile"
+}
+check_bucket_json "integration: sync status --format json parses" \
+  bucket sync status --bucket "$_test_bucket" --format json
+check_bucket_json "integration: sync status --format=json parses" \
+  bucket sync status --bucket "$_test_bucket" --format=json
 check_bucket "integration: sync status --source-zone (unknown zone)" 0 -- bucket sync status --bucket "$_test_bucket" --source-zone z1
 check_bucket "integration: sync checkpoint" 0 -- bucket sync checkpoint --bucket "$_test_bucket"
 check_bucket "integration: sync checkpoint --timeout-sec --retry-delay-ms" 0 -- bucket sync checkpoint --bucket "$_test_bucket" --timeout-sec 1 --retry-delay-ms 10
