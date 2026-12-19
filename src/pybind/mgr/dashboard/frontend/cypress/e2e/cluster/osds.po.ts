@@ -1,8 +1,7 @@
 import { PageHelper } from '../page-helper.po';
 
 const pages = {
-  index: { url: '#/osd', id: 'cd-osd-list' },
-  create: { url: '#/osd/(modal:create)', id: 'cd-osd-form' }
+  index: { url: '#/osd', id: 'cd-osd-list' }
 };
 
 export class OSDsPageHelper extends PageHelper {
@@ -14,21 +13,22 @@ export class OSDsPageHelper extends PageHelper {
   };
 
   create(deviceType: 'hdd' | 'ssd', hostname?: string) {
+    cy.contains('#osd-actions [data-testid="primary-action"]', 'Create').click();
     cy.get('cd-osd-form').within(() => {
-      cy.get('cds-radio[value="manual"] input[type="radio"]').check({ force: true });
-      cy.get('cds-progress-indicator').contains('Select data devices').click();
-
+      cy.get('input[type="radio"][value="manual"]').should('be.enabled');
+      cy.contains('cds-radio label', 'Manual selection').click();
+      cy.contains('button', 'Next').click();
       cy.get('cd-osd-devices-selection-groups[name="Primary"]').within(() => {
-        cy.get('[data-testid="device-filter-human_readable_type"] select').select(
-          deviceType === 'ssd' ? 'nvme/ssd' : deviceType
-        );
         if (hostname) {
           cy.get('[data-testid="device-filter-hostname"] select').select(hostname);
         }
+        cy.get('[data-testid="device-filter-human_readable_type"] select').select(
+          deviceType === 'ssd' ? 'nvme/ssd' : deviceType
+        );
         this.getTableCount('total').should('be.gte', 1).as('newOSDCount');
       });
-
-      cy.get('cds-progress-indicator').contains('Review').click();
+      cy.contains('button', 'Next').click();
+      cy.contains('button', 'Next').click();
       cy.get('.tearsheet-footer-submit').click();
     });
     cy.get('cd-osd-form').should('not.exist');
