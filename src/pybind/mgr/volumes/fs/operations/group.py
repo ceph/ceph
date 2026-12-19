@@ -124,6 +124,11 @@ class Group(GroupTemplate):
 
         try:
             data_pool = self.fs.getxattr(self.path, 'ceph.dir.layout.pool').decode('utf-8')
+        except cephfs.NoData:
+            # no layout of its own (e.g. a group copied by cephfs-mirror):
+            # report the inherited one instead of failing with ENODATA.
+            data_pool = get_ancestor_xattr(self.fs, os.path.split(self.path)[0],
+                                           'ceph.dir.layout.pool')
         except cephfs.Error as e:
             raise VolumeException(-e.args[0], e.args[1])
 

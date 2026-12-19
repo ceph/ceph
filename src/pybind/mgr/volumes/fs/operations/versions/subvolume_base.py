@@ -612,6 +612,15 @@ class SubvolumeBase(object):
             pool_namespace = self.fs.getxattr(subvolpath,
                                               'ceph.dir.layout.pool_namespace'
                                               ).decode('utf-8')
+        except cephfs.NoData:
+            # the subvolume has no layout of its own (e.g. a copy written by
+            # cephfs-mirror, which doesn't replicate ceph.dir.* vxattrs), so
+            # report the layout it inherits instead of failing with ENODATA.
+            parent = os.path.split(subvolpath)[0]
+            data_pool = get_ancestor_xattr(self.fs, parent,
+                                           'ceph.dir.layout.pool')
+            pool_namespace = get_ancestor_xattr(self.fs, parent,
+                                                'ceph.dir.layout.pool_namespace')
         except cephfs.Error as e:
             raise VolumeException(-e.args[0], e.args[1])
 
