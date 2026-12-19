@@ -430,8 +430,14 @@ void Migrator::export_try_cancel(CDir *dir, bool notify_peer)
     break;
 
   case EXPORT_EXPORTING:
-    // the moved objects are in the importer's cache now, and it failed
-    ceph_assert_always(it->second.num_moved == 0);
+    if (it->second.num_moved) {
+      // the moved objects went down with the importer: as when it restarts
+      derr << "co-located importer mds." << it->second.peer << " of " << *dir
+           << " failed while " << it->second.num_moved
+           << " dentries moved to it, respawning the process" << dendl;
+      mds->respawn();
+      return;
+    }
     dout(10) << "export state=exporting : reversing, and unfreezing" << dendl;
     it->second.set_state(EXPORT_CANCELLING);
     export_reverse(dir, it->second);
