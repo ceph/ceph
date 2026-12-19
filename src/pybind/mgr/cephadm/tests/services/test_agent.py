@@ -48,6 +48,11 @@ class TestAgent:
                 "initial_startup_delay_max": 10,
                 "jitter_seconds": 10,
                 "report_timeout": 20,
+                "tls_groups": "",
+                "tls_ciphersuites": "",
+                "tls_ciphers": "",
+                "tls_sigalgs": "",
+                "tls_min_version": "",
             }),
             "keyring": "[client.agent.test]\nkey = None\n",
             "root_cert.pem": f"{cephadm_root_ca}",
@@ -136,6 +141,39 @@ class TestAgent:
             with pytest.raises(OrchestratorError, match='no TLS certificate/key for the agent listener'):
                 svc.generate_config(DaemonDeployContext(daemon_spec, ServiceSpec('agent')))
 
+    @patch('cephadm.cert_mgr.CertMgr.get_root_ca', lambda instance: cephadm_root_ca)
+    @patch("cephadm.services.cephadmservice.CephadmService.get_certificates",
+           lambda instance, dspec, ips=None, fqdns=None: TLSCredentials(ceph_generated_cert, ceph_generated_key))
+    @patch(
+        "cephadm.services.agent.CephadmAgent._get_ceph_volume_image",
+        return_value="quay.io/ceph/ceph:test"
+    )
+    @patch("cephadm.serve.CephadmServe._run_cephadm")
+    def test_agent_config_includes_resolved_tls_policy(
+            self, _run_cephadm, _get_ceph_volume_image, cephadm_module: CephadmOrchestrator):
+        _run_cephadm.side_effect = async_side_effect(('{}', '', 0))
+        policy = {
+            'profile': 'cnsa-2.0',
+            'min_version': 'TLSv1.3',
+            'groups': 'MLKEM1024',
+            'ciphersuites': 'TLS_AES_256_GCM_SHA384',
+            'ciphers': '',
+            'sigalgs': 'mldsa87',
+        }
+        with with_host(cephadm_module, 'test'), \
+                patch.object(cephadm_module, 'get_tls_policy', return_value=policy):
+            daemon_spec = CephadmDaemonDeploySpec(
+                host='test', daemon_id='test', service_name='agent', daemon_type='agent')
+            daemon_spec.keyring = 'keyring'
+            svc = service_registry.get_service('agent')
+            cfg, _ = svc.generate_config(DaemonDeployContext(daemon_spec, ServiceSpec('agent')))
+            agent_json = json.loads(cfg['agent.json'])
+            assert agent_json['tls_groups'] == 'MLKEM1024'
+            assert agent_json['tls_ciphersuites'] == 'TLS_AES_256_GCM_SHA384'
+            assert agent_json['tls_ciphers'] == ''
+            assert agent_json['tls_sigalgs'] == 'mldsa87'
+            assert agent_json['tls_min_version'] == 'TLSv1.3'
+
 
 def test_agent_get_dependencies():
     from unittest.mock import MagicMock
@@ -146,6 +184,15 @@ def test_agent_get_dependencies():
     mgr.get_mgr_ip.return_value = '10.0.0.1'
     mgr.cert_mgr.get_root_ca.return_value = 'ROOT-CA'
     mgr.get_container_image.return_value = 'quay.io/ceph/ceph:test'
+    tls_policy = {
+        'profile': 'default',
+        'min_version': '',
+        'groups': '',
+        'ciphersuites': '',
+        'ciphers': '',
+        'sigalgs': '',
+    }
+    mgr.get_tls_policy.side_effect = lambda: dict(tls_policy)
 
     options = {
         'device_enhanced_scan': True,
@@ -171,6 +218,11 @@ def test_agent_get_dependencies():
         'agent_avg_concurrency: -1',
         'agent_initial_startup_delay_max: -1',
         'agent_jitter_seconds: -1',
+        'tls_groups: ',
+        'tls_ciphersuites: ',
+        'tls_ciphers: ',
+        'tls_sigalgs: ',
+        'tls_min_version: ',
     ])
 
     deps = CephadmAgent.get_dependencies(mgr)
@@ -189,3 +241,18 @@ def test_agent_get_dependencies():
     # An explicit user option change is a real configuration dependency.
     options['agent_refresh_rate'] = 60
     assert CephadmAgent.get_dependencies(mgr) != deps
+
+    # Changing any resolved TLS policy field also invalidates agent dependencies.
+    options['agent_refresh_rate'] = -1
+    assert CephadmAgent.get_dependencies(mgr) == deps
+    for key, val in (
+        ('groups', 'MLKEM1024'),
+        ('ciphersuites', 'TLS_AES_256_GCM_SHA384'),
+        ('ciphers', 'ECDHE-ECDSA-AES256-GCM-SHA384'),
+        ('sigalgs', 'mldsa87'),
+        ('min_version', 'TLSv1.3'),
+    ):
+        tls_policy[key] = val
+        assert CephadmAgent.get_dependencies(mgr) != deps
+        tls_policy[key] = ''
+        assert CephadmAgent.get_dependencies(mgr) == deps

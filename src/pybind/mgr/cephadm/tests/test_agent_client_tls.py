@@ -43,6 +43,25 @@ def test_client_ssl_context_is_rebuilt_when_credentials_change():
         assert agent.get_client_ssl_context() is second
 
 
+def test_client_ssl_context_is_rebuilt_when_tls_policy_changes():
+    """Changing resolved TLS policy invalidates and rebuilds the cached client TLS context."""
+    with with_cephadm_module() as mgr:
+        agent = mgr.http_server.agent
+        first = agent.get_client_ssl_context()
+        policy = {
+            'profile': 'cnsa-2.0-transitional',
+            'min_version': 'TLSv1.3',
+            'groups': 'MLKEM1024:SecP384r1MLKEM1024',
+            'ciphersuites': 'TLS_AES_256_GCM_SHA384',
+            'ciphers': '',
+            'sigalgs': 'mldsa87:ecdsa_secp384r1_sha384',
+        }
+        with patch.object(mgr, 'get_tls_policy', return_value=policy):
+            second = agent.get_client_ssl_context()
+            assert second is not first
+            assert agent.get_client_ssl_context() is second
+
+
 def test_agent_message_uses_shared_client_context():
     """Sending a message to an agent takes the shared context and generates no certificate."""
     with with_cephadm_module() as mgr:
