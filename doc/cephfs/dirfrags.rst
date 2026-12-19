@@ -205,6 +205,11 @@ own a dirfrag of the root directory for a short time, for example after
 ``ceph tell mds.<fs_name>:0 export dir``. If ``mds_bal_export_pin`` is
 ``true``, which is the default, that rank sends the dirfrag back to rank 0.
 
+The root directory has no parent dentry, so its fragment tree is only in the
+root inode object, ``1.00000000.inode``. If this object is lost, the recovery
+tools rebuild the fragment tree from the dirfrag objects of the root
+directory (see :ref:`cephfs-dr-fragmented-root`).
+
 If the object of a dirfrag of the root directory is damaged, the rank that
 reads the object is marked damaged. With a fragmented root directory, this
 rank can be a rank other than 0.

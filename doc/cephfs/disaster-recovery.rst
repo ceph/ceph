@@ -78,6 +78,11 @@ Using first-damage.py
 
       ceph fs fail <fs_name>
 
+   .. note:: If the file system has more than one rank, read
+      :ref:`cephfs-journal-truncation` before you do the next two steps. If
+      a rank other than 0 can own a dirfrag of the root directory, run the
+      next two steps with ``--rank=<fs_name>:all``.
+
 #. Recover dentries from the journal. If the MDS flushed the journal
    successfully, this will be a no-op:
 
@@ -123,3 +128,6 @@ Using first-damage.py
       head (in the current hierarchy). The inode's linkage will be lost. The
       inode may however be recoverable in ``lost+found`` during a future
       data-scan recovery.
+
+``first-damage.py`` also examines each dirfrag object of a fragmented root
+directory (see :ref:`cephfs-dr-fragmented-root`).
