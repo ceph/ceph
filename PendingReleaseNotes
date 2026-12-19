@@ -66,6 +66,22 @@
   next realm reload. Now changes to ``rgw_dynamic_resharding`` require a
   restart. Running RGWs will ignore the change.
 
+* RGW: A subuser's access level now also applies where ownership or the
+  account decides. A subuser below ``full``, and a session token issued to
+  one, needs ``write`` to create buckets, Swift containers and vector buckets,
+  ``read`` to list buckets and vector buckets and to read the usage log, and
+  ``full`` to read, create, change or delete SNS topics (deleting a topic that
+  does not exist included) and to read or change bucket metadata search
+  configuration. Without ``write`` it can point a bucket notification only at
+  a topic whose policy allows it, and below ``full`` it can no longer assume a
+  role. The SNS topic actions other than ``sns:Publish``, which stays
+  ``WRITE``, now map to ``READ_ACP`` and ``WRITE_ACP``. A client that relied
+  on such a subuser for these operations needs the ``full`` access level or a
+  user of its own, or, except for assuming a role, a policy that allows the
+  subuser; a policy that allows its user (an identity policy of the user, or
+  a bucket or topic policy that names ``user/<user>``) applies to every
+  subuser of that user.
+
 * RGW: The Elasticsearch sync module is deprecated in Vampire and will
   be removed in the X release. People wanting to continue using
   Elasticsearch can populate it with bucket notifications. The
