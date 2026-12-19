@@ -58,6 +58,11 @@
   ``lockers`` field rather than the truth value of the returned object
   to determine whether any clients hold the lock.
 
+* RGW: ``radosgw-admin sync error list`` and ``sync error trim`` accept
+  ``--start-date`` and ``--end-date`` (UTC yyyy-mm-dd, inclusive end day) to
+  filter the multisite sync error log by time, in addition to ``--marker`` on
+  trim.
+
 * RGW: The "Bytes Sent" field is always set to "-" when bucket-logging is enabled
   in Standard mode.
 
