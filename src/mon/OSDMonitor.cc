@@ -12674,11 +12674,31 @@ int OSDMonitor::prepare_command_osd_new(
     ss << "invalid OSD id; must be greater or equal than zero.";
     return -EINVAL;
   }
+  // the id is an int32_t from here on, and max_osd becomes id + 1
+  if (id >= std::numeric_limits<int32_t>::max()) {
+    ss << "invalid OSD id " << id << "; must be lower than "
+       << std::numeric_limits<int32_t>::max() << ".";
+    return -EINVAL;
+  }
+  // a new id raises max_osd to id + 1, which `osd setmaxosd` does not
+  // allow past mon_max_osd
+  if (id >= osdmap.get_max_osd() && id >= g_conf()->mon_max_osd) {
+    ss << "invalid OSD id " << id << "; must be lower than mon_max_osd ("
+       << g_conf()->mon_max_osd << ") or than max_osd ("
+       << osdmap.get_max_osd() << ").";
+    return -EINVAL;
+  }
 
   // are we running an `osd create`-like command, or recreating
   // a previously destroyed osd?
 
   bool is_recreate_destroyed = (id >= 0 && osdmap.is_destroyed(id));
+
+  // do_osd_create() takes a zero uuid as none and allocates its own id
+  if (id >= 0 && uuid.is_zero() && !is_recreate_destroyed) {
+    ss << "a zero UUID cannot create osd." << id << ".";
+    return -EINVAL;
+  }
 
   // we will care about `id` to assess whether osd is `destroyed`, or
   // to create a new osd.
@@ -12784,6 +12804,15 @@ int OSDMonitor::prepare_command_osd_new(
       has_lockbox = true;
       lockbox_secret = params.at("cephx_lockbox_secret");
       dmcrypt_key = params.at("dmcrypt_key");
+      // AuthMonitor checks the lockbox secret only when it is not empty
+      if (lockbox_secret.empty()) {
+        ss << "invalid cephx lockbox secret.";
+        return -EINVAL;
+      }
+      if (dmcrypt_key.empty()) {
+        ss << "invalid dm-crypt key.";
+        return -EINVAL;
+      }
     } else if (!has_lockbox_secret != !has_dmcrypt_key) {
       ss << "requires both a cephx lockbox secret and a dm-crypt key.";
       return -EINVAL;
@@ -13107,7 +13136,7 @@ int OSDMonitor::parse_pgid(const cmdmap_t& cmdmap, stringstream &ss,
   string pgidstr;
   if (!cmd_getval(cmdmap, "pgid", pgidstr)) {
     ss << "unable to parse 'pgid' value '"
-       << cmd_vartype_stringify(cmdmap.at("pgid")) << "'";
+       << cmd_vartype_stringify(cmdmap, "pgid") << "'";
     return -EINVAL;
   }
   if (!pgid.parse(pgidstr.c_str())) {
@@ -13804,7 +13833,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     double weight;
     if (!cmd_getval(cmdmap, "weight", weight)) {
       ss << "unable to parse weight value '"
-         << cmd_vartype_stringify(cmdmap.at("weight")) << "'";
+         << cmd_vartype_stringify(cmdmap, "weight") << "'";
       err = -EINVAL;
       goto reply_no_propose;
     }
@@ -13872,7 +13901,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       double weight;
       if (!cmd_getval(cmdmap, "weight", weight)) {
         ss << "unable to parse weight value '"
-           << cmd_vartype_stringify(cmdmap.at("weight")) << "'";
+           << cmd_vartype_stringify(cmdmap, "weight") << "'";
         err = -EINVAL;
         goto reply_no_propose;
       }
@@ -14147,7 +14176,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     double w;
     if (!cmd_getval(cmdmap, "weight", w)) {
       ss << "unable to parse weight value '"
-	 << cmd_vartype_stringify(cmdmap.at("weight")) << "'";
+	 << cmd_vartype_stringify(cmdmap, "weight") << "'";
       err = -EINVAL;
       goto reply_no_propose;
     }
@@ -14185,7 +14214,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     double w;
     if (!cmd_getval(cmdmap, "weight", w)) {
       ss << "unable to parse weight value '"
-	 << cmd_vartype_stringify(cmdmap.at("weight")) << "'";
+	 << cmd_vartype_stringify(cmdmap, "weight") << "'";
       err = -EINVAL;
       goto reply_no_propose;
     }
@@ -14251,7 +14280,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     if (!cmd_getval(cmdmap, "value", value)) {
       err = -EINVAL;
       ss << "failed to parse integer value "
-	 << cmd_vartype_stringify(cmdmap.at("value"));
+	 << cmd_vartype_stringify(cmdmap, "value");
       goto reply_no_propose;
     }
 
@@ -14284,6 +14313,13 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
   } else if (prefix == "osd crush rule create-simple") {
     string name, root, type, mode;
     cmd_getval(cmdmap, "name", name);
+    if (name.empty()) {
+      // the crush map's decoder takes an empty name's zero length for a
+      // 64-bit key, and the map no longer decodes
+      ss << "rule name must not be empty";
+      err = -EINVAL;
+      goto reply_no_propose;
+    }
     cmd_getval(cmdmap, "root", root);
     cmd_getval(cmdmap, "type", type);
     cmd_getval(cmdmap, "mode", mode);
@@ -14327,6 +14363,11 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
   } else if (prefix == "osd crush rule create-replicated") {
     string name, root, type, device_class;
     cmd_getval(cmdmap, "name", name);
+    if (name.empty()) {
+      ss << "rule name must not be empty";
+      err = -EINVAL;
+      goto reply_no_propose;
+    }
     cmd_getval(cmdmap, "root", root);
     cmd_getval(cmdmap, "type", type);
     cmd_getval(cmdmap, "class", device_class);
@@ -14431,7 +14472,14 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       //then search the profile map again for the w value, which doesnt have to be specified, and if it is found and the technique used is blaum-roth then check that the w value is correct.
       if (found = profile_map.find("w"); technique == "blaum_roth" 
       && found != profile_map.end()) {
-        int w = std::stoi(found->second);
+        std::string w_err;
+        int w = strict_strtol(found->second, 10, &w_err);
+        if (!w_err.empty()) {
+          ss << "erasure-code-profile: " << profile_map
+             << " The value of w must be an integer: " << w_err << std::endl;
+          err = -EINVAL;
+          goto reply_no_propose;
+        }
         if ((w <= 2) || (w >= 256)) {
           ss << "erasure-code-profile: " << profile_map
           << " The value of w must be greater than 2 and less than 256." << std::endl;
@@ -14525,6 +14573,11 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     cmd_getval(cmdmap, "profile", profile);
     if (profile == "")
       profile = "default";
+    if (name.empty()) {
+      ss << "rule name must not be empty";
+      err = -EINVAL;
+      goto reply_no_propose;
+    }
     if (profile == "default") {
       if (!osdmap.has_erasure_code_profile(profile)) {
 	if (pending_inc.has_erasure_code_profile(profile)) {
@@ -14672,7 +14725,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     int64_t newmax;
     if (!cmd_getval(cmdmap, "newmax", newmax)) {
       ss << "unable to parse 'newmax' value '"
-         << cmd_vartype_stringify(cmdmap.at("newmax")) << "'";
+         << cmd_vartype_stringify(cmdmap, "newmax") << "'";
       err = -EINVAL;
       goto reply_no_propose;
     }
@@ -14714,7 +14767,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     double n;
     if (!cmd_getval(cmdmap, "ratio", n)) {
       ss << "unable to parse 'ratio' value '"
-         << cmd_vartype_stringify(cmdmap.at("ratio")) << "'";
+         << cmd_vartype_stringify(cmdmap, "ratio") << "'";
       err = -EINVAL;
       goto reply_no_propose;
     }
@@ -15398,7 +15451,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     if (prefix == "osd primary-temp") {
       if (!cmd_getval(cmdmap, "id", osd)) {
         ss << "unable to parse 'id' value '"
-           << cmd_vartype_stringify(cmdmap.at("id")) << "'";
+           << cmd_vartype_stringify(cmdmap, "id") << "'";
         err = -EINVAL;
         goto reply_no_propose;
       }
@@ -15624,7 +15677,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
         vector<int64_t> id_vec;
         if (!cmd_getval(cmdmap, "id", id_vec)) {
           ss << "unable to parse 'id' value(s) '"
-             << cmd_vartype_stringify(cmdmap.at("id")) << "'";
+             << cmd_vartype_stringify(cmdmap, "id") << "'";
           err = -EINVAL;
           goto reply_no_propose;
         }
@@ -15684,7 +15737,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
         vector<int64_t> id_vec;
         if (!cmd_getval(cmdmap, "id", id_vec)) {
           ss << "unable to parse 'id' value(s) '"
-             << cmd_vartype_stringify(cmdmap.at("id")) << "'";
+             << cmd_vartype_stringify(cmdmap, "id") << "'";
           err = -EINVAL;
           goto reply_no_propose;
         }
@@ -15762,7 +15815,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
 	int64_t id;
 	if (!cmd_getval(cmdmap, "id", id)) {
 	  ss << "invalid osd id value '"
-             << cmd_vartype_stringify(cmdmap.at("id")) << "'";
+             << cmd_vartype_stringify(cmdmap, "id") << "'";
 	  err = -EINVAL;
 	  goto reply_no_propose;
 	}
@@ -15846,14 +15899,14 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     int64_t id;
     if (!cmd_getval(cmdmap, "id", id)) {
       ss << "invalid osd id value '"
-         << cmd_vartype_stringify(cmdmap.at("id")) << "'";
+         << cmd_vartype_stringify(cmdmap, "id") << "'";
       err = -EINVAL;
       goto reply_no_propose;
     }
     double w;
     if (!cmd_getval(cmdmap, "weight", w)) {
       ss << "unable to parse 'weight' value '"
-	 << cmd_vartype_stringify(cmdmap.at("weight")) << "'";
+	 << cmd_vartype_stringify(cmdmap, "weight") << "'";
       err = -EINVAL;
       goto reply_no_propose;
     }
@@ -15887,14 +15940,14 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     int64_t id;
     if (!cmd_getval(cmdmap, "id", id)) {
       ss << "unable to parse osd id value '"
-         << cmd_vartype_stringify(cmdmap.at("id")) << "'";
+         << cmd_vartype_stringify(cmdmap, "id") << "'";
       err = -EINVAL;
       goto reply_no_propose;
     }
     double w;
     if (!cmd_getval(cmdmap, "weight", w)) {
       ss << "unable to parse weight value '"
-         << cmd_vartype_stringify(cmdmap.at("weight")) << "'";
+         << cmd_vartype_stringify(cmdmap, "weight") << "'";
       err = -EINVAL;
       goto reply_no_propose;
     }
@@ -15921,7 +15974,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     err = parse_reweights(cct, cmdmap, osdmap, &weights);
     if (err) {
       ss << "unable to parse 'weights' value '"
-         << cmd_vartype_stringify(cmdmap.at("weights")) << "'";
+         << cmd_vartype_stringify(cmdmap, "weights") << "'";
       goto reply_no_propose;
     }
     pending_inc.new_weight.insert(weights.begin(), weights.end());
@@ -15933,7 +15986,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     int64_t id;
     if (!cmd_getval(cmdmap, "id", id)) {
       ss << "unable to parse osd id value '"
-         << cmd_vartype_stringify(cmdmap.at("id")) << "'";
+         << cmd_vartype_stringify(cmdmap, "id") << "'";
       err = -EINVAL;
       goto reply_no_propose;
     }
@@ -15992,7 +16045,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
 	ss << "no osd id specified";
       } else {
 	ss << "unable to parse osd id value '"
-	   << cmd_vartype_stringify(cmdmap.at("id")) << "";
+	   << cmd_vartype_stringify(cmdmap, "id") << "";
       }
       err = -EINVAL;
       goto reply_no_propose;
@@ -17649,7 +17702,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     int64_t size = 0;
     if (!cmd_getval(cmdmap, "size", size)) {
       ss << "unable to parse 'size' value '"
-         << cmd_vartype_stringify(cmdmap.at("size")) << "'";
+         << cmd_vartype_stringify(cmdmap, "size") << "'";
       err = -EINVAL;
       goto reply_no_propose;
     }
