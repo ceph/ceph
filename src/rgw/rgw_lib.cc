@@ -60,7 +60,11 @@ namespace rgw {
     C_InitTimeout() {}
     void finish(int r) override {
       derr << "Initialization timeout, failed to initialize" << dendl;
-      exit(1);
+      // exit() would run static destructors (e.g. the global mempool
+      // shards) while messenger and other threads still use them, so
+      // the process can crash instead of exiting with status 1.
+      g_ceph_context->_log->flush();
+      _exit(1);
     }
   };
 
