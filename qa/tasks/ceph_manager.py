@@ -32,6 +32,7 @@ from tasks.thrasher import Thrasher
 
 
 DEFAULT_CONF_PATH = '/etc/ceph/ceph.conf'
+CRUSH_ITEM_NONE = 0x7fffffff
 
 log = logging.getLogger(__name__)
 
@@ -1111,7 +1112,15 @@ class OSDThrasher(Thrasher):
                 # Choose a random PG and kill OSDs until only min_size remain
                 most_killable = min(len(self.live_osds) - minup, m)
                 self.log("chose to kill {n} OSDs".format(n=most_killable))
-                acting_set = self.get_rand_pg_acting_set(pool_id)
+                acting_set = self.get_rand_pg_acting_set(pool_id) or []
+                # A PG of a pool created since the last recovery may not have
+                # its whole acting set yet; killing OSDs of it tests nothing.
+                if (len(acting_set) != pool_json['size'] or
+                        CRUSH_ITEM_NONE in acting_set):
+                    self.log("acting set {a} is not complete, skipping pool {p}".format(
+                        a=acting_set, p=pool))
+                    time.sleep(5)
+                    continue
                 assert most_killable < len(acting_set)
                 # kill the selected osds first, then mark them out. This makes
                 # the error inject a single 'atomic' failure. It simulates what
