@@ -317,7 +317,7 @@ JWT (access token) by the IDP
 
     import boto3
     import json
-    from nose.tools import eq_ as eq
+    from botocore.exceptions import ClientError
 
     access_key = 'TESTER'
     secret_key = 'test123'
@@ -372,7 +372,7 @@ JWT (access token) by the IDP
         )
         print (role_response)
     except ClientError as e:
-        if e.response['Code'] == 'NoSuchEntity':
+        if e.response['Error']['Code'] == 'NoSuchEntity':
             print ("\n Creating Role \n")
             tags_list = [
                 {'Key':'Department','Value':'Engineering'},
@@ -421,7 +421,7 @@ JWT (access token) by the IDP
     tags = 'Department=Engineering'
     key = "test-1.txt"
     s3_put_obj = s3client2.put_object(Body=bucket_body, Bucket=bucket_name, Key=key, Tagging=tags)
-    eq(s3_put_obj['ResponseMetadata']['HTTPStatusCode'],200)
+    assert s3_put_obj['ResponseMetadata']['HTTPStatusCode'] == 200
 
     s3_get_obj = s3client2.get_object(Bucket=bucket_name, Key=key)
-    eq(s3_get_obj['ResponseMetadata']['HTTPStatusCode'],200)
+    assert s3_get_obj['ResponseMetadata']['HTTPStatusCode'] == 200

@@ -92,7 +92,7 @@ A sample python script to demonstrate the above is given below:
    path = '/v1/your-bucket/your-object'
    key = 'secret'
    hmac_body = '%s\n%s\n%s' % (method, expires, path)
-   sig = hmac.new(key, hmac_body, sha1).hexdigest()
+   sig = hmac.new(key.encode(), hmac_body.encode(), sha1).hexdigest()
    rest_uri = "{host}{path}?temp_url_sig={sig}&temp_url_expires={expires}".format(
 		host=host, path=path, sig=sig, expires=expires)
    print(rest_uri)
