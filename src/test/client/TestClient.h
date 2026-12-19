@@ -146,6 +146,12 @@ public:
     int link(const char *oldpath, const char *newpath, const UserPerm& perm, std::string alternate_name) {
       return do_link(oldpath, newpath, perm, std::move(alternate_name));
     }
+
+    // try_lock/unlock for tests: ceph_mutex_is_locked_by_me() is always true
+    // when CEPH_DEBUG_MUTEX is off, so ownership must be probed this way.
+    bool client_lock_try_lock() { return client_lock.try_lock(); }
+
+    void client_lock_unlock() { client_lock.unlock(); }
     int openat(int dirfd, const char *path, int flags, const UserPerm& perms,
                mode_t mode, int stripe_unit, int stripe_count,
                int object_size, const char *data_pool, std::string alternate_name) {
