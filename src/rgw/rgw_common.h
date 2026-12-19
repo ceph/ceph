@@ -1738,7 +1738,7 @@ struct perm_state_base {
   const RGWBucketInfo bucket_info;
   rgw::s3::ObjectOwnership bucket_object_ownership;
   int perm_mask;
-  bool defer_to_bucket_acls;
+  uint8_t defer_to_bucket_acls; // 0 or an RGW_DEFER_TO_BUCKET_ACLS_* mode
   PublicAccessBlockConfiguration public_access_block;
 
   perm_state_base(CephContext *_cct,
@@ -1747,7 +1747,7 @@ struct perm_state_base {
                   const RGWBucketInfo& _bucket_info,
                   rgw::s3::ObjectOwnership bucket_object_ownership,
                   int _perm_mask,
-                  bool _defer_to_bucket_acls,
+                  uint8_t _defer_to_bucket_acls,
                   PublicAccessBlockConfiguration _public_access_block = {}) :
                                                 cct(_cct),
                                                 env(_env),
@@ -1778,7 +1778,7 @@ struct perm_state : public perm_state_base {
              const RGWBucketInfo& _bucket_info,
              rgw::s3::ObjectOwnership bucket_object_ownership,
              int _perm_mask,
-             bool _defer_to_bucket_acls,
+             uint8_t _defer_to_bucket_acls,
              const char *_referer,
              bool _request_payer) : perm_state_base(_cct,
                                                     _env,

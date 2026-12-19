@@ -1,0 +1,14 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          With `rgw_defer_to_bucket_acls = full_control`, a bucket's ACL again
+          grants access to the bucket's objects only to users that hold
+          FULL_CONTROL on the bucket. Since Octopus that setting behaved as
+          `recurse`: a bucket grant of one permission, such as READ, allowed that
+          permission on every object in the bucket whatever the object's ACL said.
+          Set `recurse` to keep that behavior. In the `full_control` mode, a
+          subuser, or another identity limited to less than full control, no
+          longer gains object access through its user's FULL_CONTROL grant on the
+          bucket.
