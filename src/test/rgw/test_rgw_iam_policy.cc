@@ -1864,3 +1864,216 @@ TEST_F(ConditionTest, KeystoneUserIdStringEquals)
   EXPECT_TRUE(cond.eval({{key, "user-123"}}, nullptr));
   EXPECT_FALSE(cond.eval({{key, "user-456"}}, nullptr));
 }
+
+class IsPublicTest : public ::testing::Test {
+protected:
+  intrusive_ptr<CephContext> cct;
+  const string tenant = "tenant";
+
+  IsPublicTest() {
+    cct.reset(new CephContext(CEPH_ENTITY_TYPE_CLIENT), false);
+  }
+
+  static string statement(const string& effect, const string& principal,
+                          const string& condition = "") {
+    string s = R"({"Effect": ")" + effect + R"(", "Principal": )" + principal +
+               R"(, "Action": "s3:GetObject", "Resource": "arn:aws:s3:::bucket/*")";
+    if (!condition.empty()) {
+      s += R"(, "Condition": )" + condition;
+    }
+    return s + "}";
+  }
+
+  static string allow_all(const string& condition = "") {
+    return statement("Allow", R"("*")", condition);
+  }
+
+  bool policy_is_public(const string& statements) {
+    const Policy p(cct.get(), &tenant,
+                   R"({"Version": "2012-10-17", "Statement": [)" + statements + "]}",
+                   true);
+    return rgw::IAM::is_public(p, nullptr);
+  }
+
+  bool is_public_with(const string& condition) {
+    return policy_is_public(allow_all(condition));
+  }
+};
+
+TEST_F(IsPublicTest, PrincipalAndEffect)
+{
+  const string fixed_vpce = R"({"StringEquals": {"aws:SourceVpce": "vpce-1"}})";
+  const string fixed_ip = R"({"IpAddress": {"aws:SourceIp": "10.0.0.0/32"}})";
+
+  EXPECT_TRUE(policy_is_public(allow_all()));
+  EXPECT_TRUE(policy_is_public(statement("Allow", R"({"AWS": "*"})")));
+  EXPECT_TRUE(policy_is_public(statement(
+      "Allow", R"({"AWS": ["arn:aws:iam::tenant:user/alice", "*"]})")));
+  EXPECT_FALSE(policy_is_public(statement(
+      "Allow", R"({"AWS": "arn:aws:iam::tenant:user/alice"})")));
+  EXPECT_FALSE(policy_is_public(statement("Deny", R"("*")")));
+  EXPECT_FALSE(policy_is_public(statement(
+      "Deny", R"("*")", R"({"Bool": {"aws:SecureTransport": "true"}})")));
+
+  EXPECT_TRUE(policy_is_public(allow_all(fixed_vpce) + ", " + allow_all()));
+  EXPECT_FALSE(policy_is_public(allow_all(fixed_vpce) + ", " + allow_all(fixed_ip)));
+}
+
+TEST_F(IsPublicTest, SecureTransportOnly)
+{
+  EXPECT_TRUE(is_public_with(R"({"Bool": {"aws:SecureTransport": "true"}})"));
+}
+
+TEST_F(IsPublicTest, FixedSourceAddress)
+{
+  EXPECT_FALSE(is_public_with(R"({"IpAddress": {"aws:SourceIp": "1.1.1.1/32"}})"));
+  EXPECT_FALSE(is_public_with(R"({"StringEquals": {"aws:SourceIp": "1.1.1.1"}})"));
+}
+
+TEST_F(IsPublicTest, KeysOutsideTheList)
+{
+  EXPECT_TRUE(is_public_with(R"({"Bool": {"aws:SecureTransport": "false"}})"));
+  EXPECT_TRUE(is_public_with(R"({"StringEquals": {"aws:username": "alice"}})"));
+  EXPECT_TRUE(is_public_with(
+      R"({"StringEquals": {"aws:PrincipalArn": "arn:aws:iam::tenant:user/alice"}})"));
+  EXPECT_TRUE(is_public_with(
+      R"({"StringEquals": {"s3:x-amz-server-side-encryption-aws-kms-key-id": "secret"}})"));
+  EXPECT_TRUE(is_public_with(
+      R"({"StringEquals": {"s3:x-amz-server-side-encryption-aws-kms-key-id": "other"}})"));
+  EXPECT_TRUE(is_public_with(R"({"Null": {"aws:SourceVpce": "false"}})"));
+  EXPECT_TRUE(is_public_with(R"({"Null": {"aws:SourceVpce": "true"}})"));
+}
+
+TEST_F(IsPublicTest, ListedKeysWithFixedValues)
+{
+  EXPECT_FALSE(is_public_with(R"({"StringEquals": {"aws:PrincipalOrgID": "o-123"}})"));
+  EXPECT_FALSE(is_public_with(R"({"StringEquals": {"aws:SourceIp": "10.0.0.1"}})"));
+  EXPECT_FALSE(is_public_with(
+      R"({"ArnEquals": {"aws:SourceArn": "arn:aws:s3:::source"}})"));
+  EXPECT_FALSE(is_public_with(
+      R"({"StringEquals": {"aws:SourceVpc": "vpc-91237329"}})"));
+  EXPECT_FALSE(is_public_with(R"({"StringEquals": {"aws:SourceVpce": "vpce-1"}})"));
+  EXPECT_FALSE(is_public_with(
+      R"({"StringEquals": {"aws:SourceOwner": "123456789012"}})"));
+  EXPECT_FALSE(is_public_with(
+      R"({"StringEquals": {"aws:SourceAccount": "123456789012"}})"));
+  EXPECT_FALSE(is_public_with(R"({"StringEquals": {"aws:userid": "alice"}})"));
+  EXPECT_FALSE(is_public_with(
+      R"({"ArnEquals": {"s3:DataAccessPointArn": "arn:aws:s3:us-west-2:123456789012:accesspoint/ap"}})"));
+  EXPECT_FALSE(is_public_with(
+      R"({"StringEquals": {"s3:DataAccessPointAccount": "123456789012"}})"));
+  EXPECT_FALSE(is_public_with(
+      R"({"StringEquals": {"keystone:userid": "0123456789abcdef0123456789abcdef"}})"));
+  EXPECT_FALSE(is_public_with(R"({"StringEquals": {"keystone:role": "reader"}})"));
+
+  EXPECT_FALSE(is_public_with(
+      R"({"StringEqualsIgnoreCase": {"aws:SourceVpce": "vpce-1"}})"));
+  EXPECT_FALSE(is_public_with(R"({"StringLike": {"aws:SourceVpce": "vpce-1"}})"));
+  EXPECT_FALSE(is_public_with(
+      R"({"ForAnyValue:StringEquals": {"aws:SourceVpce": "vpce-1"}})"));
+  EXPECT_FALSE(is_public_with(
+      R"({"ForAnyValue:StringEqualsIgnoreCase": {"aws:SourceVpce": "vpce-1"}})"));
+  EXPECT_FALSE(is_public_with(
+      R"({"ForAnyValue:StringLike": {"aws:SourceVpce": "vpce-1"}})"));
+  EXPECT_FALSE(is_public_with(
+      R"({"ArnLike": {"aws:SourceArn": "arn:aws:s3:::source"}})"));
+  EXPECT_FALSE(is_public_with(
+      R"({"StringEquals": {"aws:SourceVpce": ["vpce-1", "vpce-2"]}})"));
+  EXPECT_FALSE(is_public_with(R"({"StringEquals": {"AWS:SOURCEVPCE": "vpce-1"}})"));
+}
+
+TEST_F(IsPublicTest, ListedKeysWithWildcardsOrVariables)
+{
+  EXPECT_TRUE(is_public_with(R"({"StringLike": {"aws:SourceVpc": "vpc-*"}})"));
+  EXPECT_TRUE(is_public_with(R"({"ArnLike": {"aws:SourceArn": "arn:aws:s3:::*"}})"));
+  EXPECT_TRUE(is_public_with(R"({"StringEquals": {"aws:SourceVpce": "vpce-?"}})"));
+  EXPECT_TRUE(is_public_with(
+      R"({"StringEquals": {"aws:SourceAccount": "${aws:username}"}})"));
+  EXPECT_TRUE(is_public_with(
+      R"({"StringEquals": {"aws:SourceVpce": ["vpce-1", "vpce-*"]}})"));
+  EXPECT_TRUE(is_public_with(R"({"StringLike": {"aws:userid": "ROLEID:*"}})"));
+}
+
+TEST_F(IsPublicTest, AccessPointArn)
+{
+  EXPECT_FALSE(is_public_with(
+      R"({"ArnLike": {"s3:DataAccessPointArn": "arn:aws:s3:us-west-2:123456789012:accesspoint/*"}})"));
+  EXPECT_TRUE(is_public_with(
+      R"({"ArnLike": {"s3:DataAccessPointArn": "arn:aws:s3:us-west-2:*:accesspoint/*"}})"));
+  EXPECT_TRUE(is_public_with(
+      R"({"ArnLike": {"s3:DataAccessPointArn": "arn:aws:s3:*:123456789012:accesspoint/*"}})"));
+  EXPECT_TRUE(is_public_with(
+      R"({"ArnLike": {"s3:DataAccessPointArn": "arn:aws:s3:us-west-2::accesspoint/*"}})"));
+  EXPECT_TRUE(is_public_with(
+      R"({"ArnLike": {"s3:DataAccessPointArn": "arn:aws:s3:us-west-2:123456789012:accesspoint/${aws:username}"}})"));
+  EXPECT_TRUE(is_public_with(
+      R"({"ArnLike": {"s3:DataAccessPointArn": "arn:aws:s3:us-west-2:123456789012:*"}})"));
+}
+
+TEST_F(IsPublicTest, AnonymousUserId)
+{
+  EXPECT_TRUE(is_public_with(R"({"StringEquals": {"aws:userid": "anonymous"}})"));
+  EXPECT_TRUE(is_public_with(R"({"StringEquals": {"aws:UserId": "anonymous"}})"));
+  EXPECT_TRUE(is_public_with(
+      R"({"StringEqualsIgnoreCase": {"aws:userid": "ANONYMOUS"}})"));
+  EXPECT_TRUE(is_public_with(
+      R"({"StringEquals": {"aws:userid": ["alice", "anonymous"]}})"));
+}
+
+TEST_F(IsPublicTest, SourceIpBlocks)
+{
+  for (const char* block : {"10.0.0.0/32", "1.0.0.0/8", "10.0.0.0/8",
+                            "192.168.0.0/16", "2001:db8::/32", "2001:db8::1",
+                            "::ffff:10.0.0.0/104", "::1.1.1.1/128"}) {
+    EXPECT_FALSE(is_public_with(
+        R"({"IpAddress": {"aws:SourceIp": ")" + string(block) + R"("}})"))
+        << block;
+  }
+  for (const char* block : {"0.0.0.0/0", "0.0.0.0/1", "128.0.0.0/1",
+                            "10.0.0.0/7", "::/0", "2001:db8::/31", "::/32",
+                            "::ffff:0.0.0.0/96", "not-an-address"}) {
+    EXPECT_TRUE(is_public_with(
+        R"({"IpAddress": {"aws:SourceIp": ")" + string(block) + R"("}})"))
+        << block;
+  }
+  EXPECT_FALSE(is_public_with(
+      R"({"IpAddress": {"aws:SourceIp": ["10.0.0.1/32", "10.0.0.2/32"]}})"));
+  EXPECT_TRUE(is_public_with(
+      R"({"IpAddress": {"aws:SourceIp": ["10.0.0.1/32", "0.0.0.0/0"]}})"));
+
+  // ::/32 admits IPv4 sources, which is why it is not a narrow block.
+  const string key = "aws:SourceIp";
+  Condition v4_compatible{TokenID::IpAddress, key.data(), key.size(), false};
+  v4_compatible.vals.push_back("::/32");
+  EXPECT_TRUE(v4_compatible.eval({{key, "203.0.113.7"}}, nullptr));
+}
+
+TEST_F(IsPublicTest, OperatorsThatDoNotLimit)
+{
+  EXPECT_TRUE(is_public_with(R"({"StringNotEquals": {"aws:SourceVpce": "vpce-1"}})"));
+  EXPECT_TRUE(is_public_with(R"({"StringNotLike": {"aws:SourceVpc": "vpc-1"}})"));
+  EXPECT_TRUE(is_public_with(
+      R"({"ArnNotEquals": {"aws:SourceArn": "arn:aws:s3:::source"}})"));
+  EXPECT_TRUE(is_public_with(R"({"NotIpAddress": {"aws:SourceIp": "1.1.1.1/32"}})"));
+  EXPECT_TRUE(is_public_with(R"({"NotIpAddress": {"aws:SourceIp": "10.0.0.0/8"}})"));
+  EXPECT_TRUE(is_public_with(
+      R"({"StringEqualsIfExists": {"aws:SourceVpce": "vpce-1"}})"));
+  EXPECT_TRUE(is_public_with(
+      R"({"IpAddressIfExists": {"aws:SourceIp": "10.0.0.0/8"}})"));
+  EXPECT_TRUE(is_public_with(
+      R"({"ForAllValues:StringEquals": {"aws:SourceVpce": "vpce-1"}})"));
+}
+
+TEST_F(IsPublicTest, MixedConditions)
+{
+  EXPECT_FALSE(is_public_with(R"({"Bool": {"aws:SecureTransport": "true"},
+                                  "StringEquals": {"aws:SourceVpce": "vpce-1"}})"));
+  EXPECT_FALSE(is_public_with(R"({"IpAddress": {"aws:SourceIp": "10.0.0.0/8"},
+                                  "Bool": {"aws:SecureTransport": "true"}})"));
+  EXPECT_FALSE(is_public_with(
+      R"({"StringEquals": {"aws:SourceVpce": "vpce-1", "aws:Referer": "r"}})"));
+  EXPECT_FALSE(is_public_with(R"({"StringNotEquals": {"aws:SourceVpce": "vpce-1"},
+                                  "StringEquals": {"aws:SourceAccount": "123"}})"));
+  EXPECT_TRUE(is_public_with(R"({"NotIpAddress": {"aws:SourceIp": "10.0.0.0/8"},
+                                 "StringLike": {"aws:SourceVpc": "vpc-*"}})"));
+}
