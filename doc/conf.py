@@ -205,6 +205,8 @@ graphviz_output_format = 'svg'
 linkcheck_exclude_documents = [r'releases/.*']
 # GitHub adds its heading and line anchors with JavaScript.
 linkcheck_anchors_ignore_for_url = [r'https?://github\.com/']
+# Retry so that one dropped connection doesn't fail the weekly run.
+linkcheck_retries = 3
 # Sphinx's default user agent poses as Firefox. tracker.ceph.com, SourceForge,
 # and others answer that with 403, and wiki.samba.org with an endless 429.
 user_agent = f'Sphinx/{sphinx.__version__} (+https://docs.ceph.com)'
