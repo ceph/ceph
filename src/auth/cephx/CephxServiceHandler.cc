@@ -374,9 +374,10 @@ int CephxServiceHandler::handle_request(
 
       bufferlist tmp_bl;
       CephXServiceTicketInfo auth_ticket_info;
+      const AuthTicketKeyStore auth_keys(*key_server);
       // note: no challenge here.
       if (!cephx_verify_authorizer(
-	    cct, *key_server, indata, 0, auth_ticket_info, nullptr,
+	    cct, auth_keys, indata, 0, auth_ticket_info, nullptr,
 	    nullptr,
 	    &tmp_bl)) {
         ret = -EACCES;
