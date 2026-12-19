@@ -1,0 +1,14 @@
+release-notes:
+  section:
+    build:
+      notes:
+        - highlight: true
+          text: |
+            Release notes are now one YAML file for each change in
+            `ReleaseNotes/next/`, and `PendingReleaseNotes` is gone. See
+            [Release Notes](https://docs.ceph.com/en/latest/dev/release-notes/).
+            The new man page `ceph-news(7)` in the `ceph-common` package shows
+            the release notes. The build now needs the Python module
+            `markdown-it-py` (package `python3-markdown-it` or
+            `python3dist(markdown-it-py)`) when `WITH_MANPAGE` is `ON`, the
+            default.

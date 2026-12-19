@@ -1,0 +1,8 @@
+release-notes:
+  section:
+    cephfs:
+      notes:
+        - |
+          Setting subvolumegroup pins on the default group i.e. `_nogroup`
+          is now allowed. It can be done by providing `_nogroup` as the group name.
+          `ceph fs subvolumegroup pin <vol_name> _nogroup <pin_type> <pin_setting>`
