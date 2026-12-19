@@ -1095,8 +1095,10 @@ options:
   long_desc: How many inodes of caps deferred by mds_rejoin_defer_readonly_caps
     are loaded at a time in the background once the rank is active. 0
     loads them only on demand, or 100 at a time while an export or a
-    stopping rank waits for them.
-  default: 1000
+    stopping rank waits for them. Each load also attaches the deferred caps
+    of the other inodes in the dirfrag it reads, so a larger value shortens
+    the load only a little and raises the latency of other requests.
+  default: 100
   services:
   - mds
   see_also:
