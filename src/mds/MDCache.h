@@ -1813,7 +1813,7 @@ private:
    */
   void quiesce_overdrive_export_async(CDir* dir);
   /**
-   * Return true if this rank is in up:stopping, the last
+   * Return true if this rank is in up:draining or up:stopping, the last
    * shutdown_pass() reached its steps after the exports (see
    * is_shutdown_exported()), the rank has no import in progress, and:
    * - on the root rank: it has no unclosed client session. The root rank

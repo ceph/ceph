@@ -440,11 +440,12 @@ public:
 
   /**
    * Calculate the quiesce db cluster from the daemons in this map. The
-   * members are the daemons in up:active, and the daemons
+   * members are the daemons in up:active and up:draining, and the daemons
    * in up:stopping that quiesce their metadata (see
-   * mds_info_t::quiesces_when_stopping()). The leader is the member in
-   * up:active with the lowest rank. If no member is up:active, the leader
-   * is the member in up:stopping with the lowest rank.
+   * mds_info_t::quiesces_when_stopping()). The leader is the member with
+   * the active role (see state_has_active_role()) and the lowest rank. If
+   * no member has the active role, the leader is the member in up:draining
+   * or up:stopping with the lowest rank.
    *
    * The result depends only on this map. The monitor does not calculate
    * the cluster again for a map that did not change.
