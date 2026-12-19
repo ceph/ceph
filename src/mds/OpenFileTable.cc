@@ -371,16 +371,18 @@ void OpenFileTable::_reset_states() {
   loaded_anchor_map.clear();
   kept_anchors.clear();
   num_kept_keys = 0;
+  writeable_flags_valid = true;
 }
 
 void OpenFileTable::_encode_header(bufferlist &bl, int j_state)
 {
   std::string_view magic = CEPH_FS_ONDISK_MAGIC;
   encode(magic, bl);
-  ENCODE_START(1, 1, bl);
+  ENCODE_START(2, 1, bl);
   encode(omap_version, bl);
   encode(omap_num_objs, bl);
   encode((__u8)j_state, bl);
+  encode(writeable_flags_valid, bl);
   ENCODE_FINISH(bl);
 }
 
@@ -414,6 +416,8 @@ void OpenFileTable::_commit_finish(int r, uint64_t log_seq, MDSContext *fin)
   ceph_assert(log_seq >= committed_log_seq);
   committed_log_seq = log_seq;
   num_pending_commit--;
+  // anchor_map and the kept anchors are on disk now, flags included
+  writeable_flags_valid = true;
 
   {
     // segments before log_seq are covered
@@ -884,7 +888,8 @@ void OpenFileTable::_recover_finish(int r)
     _reset_states();
   } else {
     dout(1) << __func__ << ": load complete, " << loaded_anchor_map.size()
-	    << " anchors" << dendl;
+	    << " anchors" << (writeable_flags_valid ? "" : ", writeable flags unknown")
+	    << dendl;
   }
 
   journal_state = JOURNAL_NONE;
@@ -963,6 +968,7 @@ void OpenFileTable::_load_finish(int op_r, int header_r, int values_r,
       version_t version;
       unsigned num_objs;
       __u8 jstate;
+      bool flags_valid = false;
 
       if (header_bl.length() == 13) {
 	// obsolete format.
@@ -977,10 +983,12 @@ void OpenFileTable::_load_finish(int op_r, int header_r, int values_r,
 	  throw buffer::malformed_input(css->str());
 	}
 
-	DECODE_START(1, p);
+	DECODE_START(2, p);
 	decode(version, p);
 	decode(num_objs, p);
 	decode(jstate, p);
+	if (struct_v >= 2)
+	  decode(flags_valid, p);
 	DECODE_FINISH(p);
       }
 
@@ -998,9 +1006,11 @@ void OpenFileTable::_load_finish(int op_r, int header_r, int values_r,
       if (version > omap_version) {
 	omap_version = version;
 	journal_state = jstate;
+	writeable_flags_valid = flags_valid;
       } else if (version == omap_version) {
 	if (jstate > journal_state)
 	  journal_state = jstate;
+	writeable_flags_valid = writeable_flags_valid && flags_valid;
       }
 
       // Object headers are not updated atomically. A commit that changes
@@ -1141,7 +1151,8 @@ void OpenFileTable::_load_finish(int op_r, int header_r, int values_r,
   journal_state = JOURNAL_NONE;
   err = 0;
   dout(1) << __func__ << ": load complete, " << loaded_anchor_map.size()
-	  << " anchors" << dendl;
+	  << " anchors" << (writeable_flags_valid ? "" : ", writeable flags unknown")
+	  << dendl;
 out:
 
   if (err < 0)
@@ -1349,8 +1360,8 @@ void OpenFileTable::_prefetch_inodes()
       // load file inodes for MDCache::identify_files_to_recover(); with
       // deferred caps, only those a writer may hold a client range on
       // and those whose reconnected caps are loaded anyway
-      if (mdcache->is_deferring_caps() && !anchor.client_writeable &&
-	  !mdcache->rejoin_has_cap_reconnect(ino)) {
+      if (mdcache->is_deferring_caps() && writeable_flags_valid &&
+	  !anchor.client_writeable && !mdcache->rejoin_has_cap_reconnect(ino)) {
 	num_skipped++;
 	continue;
       }

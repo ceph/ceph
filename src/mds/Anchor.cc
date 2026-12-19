@@ -69,6 +69,12 @@ std::list<Anchor> Anchor::generate_test_instances()
   ls.back().dirino = 2;
   ls.back().d_name = "hello";
   ls.back().d_type = DT_DIR;
+  ls.emplace_back();
+  ls.back().ino = 3;
+  ls.back().dirino = 2;
+  ls.back().d_name = "file";
+  ls.back().d_type = DT_REG;
+  ls.back().client_writeable = true;
   return ls;
 }
 

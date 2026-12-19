@@ -184,6 +184,10 @@ protected:
   unsigned num_kept_keys = 0;
   void keep_anchor(inodeno_t ino);
   void put_kept_anchor(inodeno_t ino);
+
+  // whether the client_writeable flags in the table are accurate; an older
+  // version does not maintain them
+  bool writeable_flags_valid = true;
 };
 
 #endif
