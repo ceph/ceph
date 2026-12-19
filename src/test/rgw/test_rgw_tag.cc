@@ -14,7 +14,7 @@ static bufferlist encode_tags(const RGWObjTags& tags) {
 }
 
 // Helper: store a raw plain-text string into a bufferlist the way
-// rgw_get_request_metadata() does: bl.append(str.c_str(), str.size() + 1)
+// rgw_get_request_metadata() does: the string's bytes
 // (includes trailing null byte)
 static bufferlist plain_text_bl(const string& s) {
   bufferlist bl;

@@ -326,6 +326,10 @@ target_link_libraries(unittest_rgw_iam_policy
   ${CRYPTO_LIBS}
   )
 
+add_executable(unittest_rgw_request_metadata test_rgw_request_metadata.cc)
+add_ceph_unittest(unittest_rgw_request_metadata)
+target_link_libraries(unittest_rgw_request_metadata ${rgw_libs})
+
 add_executable(unittest_rgw_keystone test_rgw_keystone.cc)
 add_ceph_unittest(unittest_rgw_keystone)
 target_link_libraries(unittest_rgw_keystone ${rgw_libs})
