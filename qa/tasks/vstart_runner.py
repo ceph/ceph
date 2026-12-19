@@ -216,6 +216,9 @@ class LocalRemoteProcess(object):
 
         self.check_status = check_status
         self.exitstatus = self.returncode = None
+        # set by LocalRemote._do_run() for a command started with
+        # stdin=PIPE, see wait()
+        self.keep_stdin_open = False
 
     def _write_stdout(self, out):
         if isinstance(self.stdout, StringIO):
@@ -254,7 +257,25 @@ class LocalRemoteProcess(object):
             else:
                 return
 
-        out, err = self.subproc.communicate(timeout=timeout)
+        # A command started with stdin=PIPE keeps its stdin open until it
+        # exits, as it does on a teuthology remote: the caller closes it when
+        # the command is to see EOF.  communicate() would close it at once,
+        # and a command run under stdin-killer, as run_python() does, is then
+        # killed 5 seconds later.
+        stdin = None
+        if self.keep_stdin_open and self.subproc.stdin is not None:
+            stdin, self.subproc.stdin = self.subproc.stdin, None
+        try:
+            out, err = self.subproc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            if stdin is not None:
+                self.subproc.stdin = stdin
+            raise
+        if stdin is not None:
+            try:
+                stdin.close()
+            except OSError:
+                pass
         out = self._handle_subprocess_output(out, self.stdout)
         err = self._handle_subprocess_output(err, self.stderr)
         self._write_stdout(out)
@@ -512,6 +533,8 @@ sudo() {
             args, subproc, check_status,
             stdout, stderr, usr_args
         )
+        proc.keep_stdin_open = stdin is not None and \
+            (stdin == subprocess.PIPE or stdin == PIPE)
 
         if wait:
             proc.wait(timeout)
