@@ -5829,6 +5829,7 @@ MDCache::erase_deferred_caps(std::map<inodeno_t,deferred_cap_set_t>::iterator p)
     ceph_assert(deferred_no_parent > 0);
     deferred_no_parent--;
   }
+  open_file_table.release_kept_anchor(p->first);
   for (auto& [client, icr] : p->second.caps)
     adjust_deferred_caps(client, -1);
   p = deferred_caps.erase(p);
@@ -5913,6 +5914,14 @@ void MDCache::remove_client_deferred_caps(Session *session)
   }
   ceph_assert(session->num_deferred_caps == 0);
   deferred_realm_seq.erase(client);
+}
+
+bool MDCache::is_deferred_anchor(inodeno_t ino, inodeno_t dirino,
+				 std::string_view dname) const
+{
+  auto p = deferred_caps.find(ino);
+  return p != deferred_caps.end() && p->second.dirino == dirino &&
+	 p->second.dname == dname;
 }
 
 // record where cached ancestors are, for has_deferred_caps_under()

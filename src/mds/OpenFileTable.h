@@ -31,6 +31,8 @@
 #include "include/object.h"
 #include "include/types.h" // for version_t
 
+#include "Anchor.h"
+
 namespace TOPNSPC::common { class PerfCounters; }
 struct inode_backpointer_t;
 class Context;
@@ -38,9 +40,7 @@ class CDir;
 class CInode;
 class MDSContext;
 class MDSRank;
-class Anchor;
-class OpenedAnchor;
-class RecoveredAnchor;
+class CDentry;
 
 struct ObjectOperation;
 
@@ -56,6 +56,9 @@ public:
   void remove_dirfrag(CDir *dir);
   void notify_clientwriteable(CInode *in);
   const RecoveredAnchor *get_loaded_anchor(inodeno_t ino) const;
+  void release_kept_anchor(inodeno_t ino);
+  bool has_kept_anchors() const { return !kept_anchors.empty(); }
+  void notify_kept_link(CInode *in, CDentry *dn);
   void notify_link(CInode *in);
   void notify_unlink(CInode *in);
   bool is_any_dirty() const { return !dirty_items.empty(); }
@@ -168,6 +171,19 @@ protected:
   std::unique_ptr<TOPNSPC::common::PerfCounters> logger;
 
   std::map<uint64_t, std::vector<Context*>> waiting_for_commit;
+
+  // anchors of inodes with deferred caps, and of their ancestors, kept in
+  // the table (not loaded, so not in anchor_map) until the caps are attached
+  struct KeptAnchor {
+    RecoveredAnchor anchor; // omap_idx < 0: the key is not ours (live or removed)
+    unsigned nref = 0;      // kept children, plus one if self
+    bool self = false;
+    inodeno_t parent = 0;   // kept parent we hold a ref on
+  };
+  std::map<inodeno_t, KeptAnchor> kept_anchors;
+  unsigned num_kept_keys = 0;
+  void keep_anchor(inodeno_t ino);
+  void put_kept_anchor(inodeno_t ino);
 };
 
 #endif
