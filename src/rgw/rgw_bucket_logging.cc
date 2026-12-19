@@ -1,12 +1,14 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
 // vim: ts=8 sw=2 sts=2 expandtab ft=cpp
 
+#include <cerrno>
 #include <time.h>
 #include <random>
 #include <thread>
 #include <boost/asio/steady_timer.hpp>
 #include <fmt/chrono.h>
 #include "common/ceph_time.h"
+#include "common/config.h"
 #include "rgw_bucket_logging.h"
 #include "rgw_bucket_logging_types.h"
 #include "rgw_xml.h"
@@ -924,6 +926,9 @@ int update_bucket_logging_sources(const DoutPrefixProvider* dpp, std::unique_ptr
   return retry_raced_bucket_write(dpp, bucket.get(), [dpp, &bucket, &src_bucket_id, add, y] {
     auto& attrs = bucket->get_attrs();
     auto iter = attrs.find(RGW_ATTR_BUCKET_LOGGING_SOURCES);
+    const auto max_attr_size =
+      g_conf().get_val<Option::size_t>("rgw_max_attr_size");
+
     if (iter == attrs.end()) {
       if (!add) {
         ldpp_dout(dpp, 20) << "INFO: no logging sources attribute '" << RGW_ATTR_BUCKET_LOGGING_SOURCES
@@ -933,25 +938,41 @@ int update_bucket_logging_sources(const DoutPrefixProvider* dpp, std::unique_ptr
       source_buckets sources{src_bucket_id};
       bufferlist bl;
       ceph::encode(sources, bl);
+      if (max_attr_size > 0 && bl.length() > max_attr_size) {
+        ldpp_dout(dpp, 1) << "ERROR: encoded logging sources attribute ("
+          << bl.length() << " bytes) exceeds rgw_max_attr_size ("
+          << max_attr_size << ") for bucket '" << bucket->get_key() << "'" << dendl;
+        return -ENOSPC;
+      }
       attrs.insert(std::make_pair(RGW_ATTR_BUCKET_LOGGING_SOURCES, std::move(bl)));
       return bucket->merge_and_store_attrs(dpp, attrs, y);
     }
     try {
       source_buckets sources;
       ceph::decode(sources, iter->second);
-      if ((add && sources.insert(src_bucket_id).second) ||
-          (!add && sources.erase(src_bucket_id) > 0)) {
-        bufferlist bl;
-        ceph::encode(sources, bl);
-        iter->second = std::move(bl);
-        return bucket->merge_and_store_attrs(dpp, attrs, y);
+      if (add) {
+        if (!sources.insert(src_bucket_id).second) {
+          // already present
+          return 0;
+        }
+      } else if (sources.erase(src_bucket_id) == 0) {
+        return 0;
       }
+      bufferlist bl;
+      ceph::encode(sources, bl);
+      if (max_attr_size > 0 && bl.length() > max_attr_size) {
+        ldpp_dout(dpp, 1) << "ERROR: encoded logging sources attribute ("
+          << bl.length() << " bytes) exceeds rgw_max_attr_size ("
+          << max_attr_size << ") for bucket '" << bucket->get_key() << "'" << dendl;
+        return -ENOSPC;
+      }
+      iter->second = std::move(bl);
+      return bucket->merge_and_store_attrs(dpp, attrs, y);
     } catch (buffer::error& err) {
       ldpp_dout(dpp, 5) << "WARNING: failed to decode logging sources attribute '" << RGW_ATTR_BUCKET_LOGGING_SOURCES
         << "' for bucket '" << bucket->get_key() << "' when updating logging sources. error: " << err.what() << dendl;
+      return -EIO;
     }
-    // no change
-    return 0;
   }, y);
 }
 
