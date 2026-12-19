@@ -1659,7 +1659,7 @@ void RGWRESTOp::send_response()
 
 int RGWRESTOp::verify_permission(optional_yield)
 {
-  return check_caps(s->user->get_info().caps);
+  return check_caps(get_request_caps(s));
 }
 
 RGWOp* RGWHandler_REST::get_op(void)

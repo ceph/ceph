@@ -936,7 +936,7 @@ int RGWGetObj_ObjStore_S3::verify_requester(const rgw::auth::StrategyRegistry& a
 {
   int ret = -EINVAL;
   ret = RGWOp::verify_requester(auth_registry, y);
-  if(!s->user->get_caps().check_cap("amz-cache", RGW_CAP_READ) && !ret && s->info.env->exists("HTTP_X_AMZ_CACHE"))
+  if(!get_request_caps(s).check_cap("amz-cache", RGW_CAP_READ) && !ret && s->info.env->exists("HTTP_X_AMZ_CACHE"))
     ret = override_range_hdr(auth_registry, y);
   return ret;
 }

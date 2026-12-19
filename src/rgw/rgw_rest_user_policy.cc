@@ -100,7 +100,7 @@ int RGWRestUserPolicy::verify_permission(optional_yield y)
   }
 
   // admin caps are required for non-account users
-  if (check_caps(s->user->get_caps()) == 0) {
+  if (check_caps(get_request_caps(s)) == 0) {
     return 0;
   }
 

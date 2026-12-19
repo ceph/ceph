@@ -1344,6 +1344,15 @@ bool is_capped_identity(uint32_t perm_mask,
          is_capped_local_identity(perm_mask, identity);
 }
 
+const RGWUserCaps& get_request_caps(const req_state* s)
+{
+  static const RGWUserCaps no_caps;
+  if (s->auth.identity && rgw::auth::is_limited_key(*s->auth.identity)) {
+    return no_caps;
+  }
+  return s->user->get_caps();
+}
+
 bool verify_owner_permission(const rgw::auth::Identity& identity,
                              uint32_t perm_mask,
                              const rgw_owner& owner, uint32_t perm)

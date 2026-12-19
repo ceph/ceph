@@ -2623,11 +2623,11 @@ public:
   RGWGetObjLayout() {
   }
 
-  int check_caps(RGWUserCaps& caps) {
+  int check_caps(const RGWUserCaps& caps) {
     return caps.check_cap("admin", RGW_CAP_READ);
   }
   int verify_permission(optional_yield) override {
-    return check_caps(s->user->get_info().caps);
+    return check_caps(get_request_caps(s));
   }
   void pre_exec() override;
   void execute(optional_yield y) override;

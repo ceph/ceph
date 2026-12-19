@@ -803,3 +803,39 @@ TEST(UserPrivileges, SystemRequestNeedsFullControl)
     EXPECT_EQ(c.system, apl.is_admin()) << c.subuser;
   }
 }
+
+// The admin capabilities of a user are used by its own keys and a full
+// subuser's; a key of a subuser below full control and a session token
+// issued to one use none. A Keystone token keeps its project user's caps.
+TEST(UserPrivileges, AdminCapsNeedFullControl)
+{
+  boost::intrusive_ptr<CephContext> cct(
+      new CephContext(CEPH_ENTITY_TYPE_CLIENT), false);
+  RGWUserInfo info = make_user_with_subusers("cap");
+  ASSERT_EQ(0, info.caps.add_from_string("users=*;buckets=read"));
+  struct Case { uint32_t mask; uint32_t type; bool caps; };
+  for (const Case& c : {Case{RGW_PERM_FULL_CONTROL, TYPE_RGW, true},
+                        Case{RGW_PERM_FULL_CONTROL, TYPE_KEYSTONE, true},
+                        Case{RGW_PERM_READ, TYPE_RGW, false},
+                        Case{RGW_PERM_WRITE, TYPE_RGW, false},
+                        Case{RGW_PERM_READ | RGW_PERM_WRITE, TYPE_RGW, false},
+                        Case{RGW_PERM_NONE, TYPE_RGW, false},
+                        Case{RGW_PERM_READ, TYPE_LDAP, false},
+                        Case{RGW_PERM_READ, TYPE_ROOT, false},
+                        Case{RGW_PERM_READ | RGW_PERM_READ_ACP,
+                             TYPE_KEYSTONE, true},
+                        Case{RGW_PERM_NONE, TYPE_KEYSTONE, true}}) {
+    RGWProcessEnv penv;
+    RGWEnv env;
+    req_state s(cct.get(), penv, &env, 0);
+    std::unique_ptr<rgw::sal::User> user = std::make_unique<MemoryUser>(info);
+    s.set_user(user);
+    s.auth.identity = std::make_unique<CappedKeystoneIdentity>(
+        "cap", c.mask, c.type, false, c.type == TYPE_ROOT);
+    const int expected = c.caps ? 0 : -EPERM;
+    EXPECT_EQ(expected, get_request_caps(&s).check_cap("users", RGW_CAP_WRITE))
+        << c.mask << " " << c.type;
+    EXPECT_EQ(expected, get_request_caps(&s).check_cap("buckets", RGW_CAP_READ))
+        << c.mask << " " << c.type;
+  }
+}

@@ -1821,6 +1821,12 @@ bool is_capped_local_identity(uint32_t perm_mask,
 bool is_capped_identity(uint32_t perm_mask,
                         const rgw::auth::Identity& identity);
 
+/* The admin capabilities that a request may use. They are its user's, and
+ * belong to the user's full control as the admin and system flags do: a key
+ * of a subuser below full, or a session token issued to one, uses none of
+ * them (rgw::auth::is_limited_key()). */
+const RGWUserCaps& get_request_caps(const req_state* s);
+
 /* Can this owner perform this operation?
  *
  * Returns true when the identity owns the resource and its permission mask
