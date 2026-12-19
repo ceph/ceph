@@ -168,9 +168,12 @@ void LCFilter_S3::decode_xml(XMLObj *obj)
 
   RGWXMLDecoder::decode_xml("ObjectSizeGreaterThan", size_gt, o, false);
   RGWXMLDecoder::decode_xml("ObjectSizeLessThan", size_lt, o, false);
-  if (has_size_gt() && has_size_lt() &&
-      (size_lt <= size_gt)) {
-    throw RGWXMLDecoder::err("Filter maximum object size must be larger than the minimum object size");
+  // size_gt/size_lt are strings, but a lexicographic comparison would reject
+  // valid ranges such as GreaterThan=9, LessThan=10.
+  if (has_size_gt() && has_size_lt() && (get_size_lt() <= get_size_gt())) {
+    throw RGWXMLDecoder::err(
+        "Filter maximum object size must be larger than the minimum object "
+        "size");
   }
 
   obj_tags.clear(); // why is this needed?
