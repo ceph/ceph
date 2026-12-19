@@ -586,6 +586,12 @@ void Mirror::update_fs_mirrors() {
         auto ctx = std::move(mirror_action.action_ctxs.front());
         mirror_action.action_ctxs.pop_front();
         ctx->complete(0);
+      } else if (!failed_restart && !blocklisted_restart && mirror_action.mirroring_enabled
+                 && mirror_action.fs_mirror && !mirror_action.action_in_progress
+                 && !_is_restarting(filesystem) && !mirror_action.fs_mirror->is_failed()
+                 && mirror_action.fs_mirror->need_share_peer_reload()) {
+        // after the queued actions, so that a pending disable goes first
+        mirror_action.fs_mirror->reload_share_peers();
       }
     }
   }

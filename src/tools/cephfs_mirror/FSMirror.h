@@ -35,6 +35,17 @@ public:
   void add_peer(const Peer &peer);
   void remove_peer(const Peer &peer);
 
+  // per-share peers live in the mirror object, not the fs map. they are
+  // reloaded by Mirror's update task when the mirroring module notifies a
+  // change, after a rewatch (notifies may have been missed), and once at start
+  void share_peers_changed() {
+    m_reload_share_peers = true;
+  }
+  bool need_share_peer_reload() const {
+    return m_reload_share_peers;
+  }
+  void reload_share_peers();
+
   bool is_stopping() {
     std::scoped_lock locker(m_lock);
     return m_stopping;
@@ -117,8 +128,8 @@ private:
       : fs_mirror(fs_mirror) {
     }
 
-    void acquire_directory(std::string_view dir_path) override {
-      fs_mirror->handle_acquire_directory(dir_path);
+    void acquire_directory(std::string_view dir_path, std::string_view peer_uuid) override {
+      fs_mirror->handle_acquire_directory(dir_path, peer_uuid);
     }
 
     void release_directory(std::string_view dir_path, bool purging) override {
@@ -152,8 +163,12 @@ private:
   ceph::mutex m_lock = ceph::make_mutex("cephfs::mirror::fs_mirror");
   SnapListener m_snap_listener;
   TimestampListener m_ts_listener;
-  std::set<std::string, std::less<>> m_directories;
-  Peers m_all_peers;
+  // mirrored directories, each with the uuid of the per-share peer it is
+  // mapped to; an empty uuid means the legacy peer
+  std::map<std::string, std::string, std::less<>> m_directories;
+  Peers m_all_peers; // legacy peers, from the fs map
+  Peers m_share_peers; // per-share peers with a running replayer
+  std::atomic<bool> m_reload_share_peers{true};
   std::map<Peer, std::unique_ptr<PeerReplayer>> m_peer_replayers;
 
   RadosRef m_cluster;
@@ -177,6 +192,16 @@ private:
 
   int init_replayer(PeerReplayer *peer_replayer);
   void shutdown_replayer(PeerReplayer *peer_replayer);
+
+  // whether a directory mapped to peer_uuid (empty: the legacy peer) goes to
+  // the replayer of peer; call with m_lock held
+  bool routes_to(const Peer &peer, std::string_view peer_uuid) const {
+    return peer_uuid.empty() ? m_all_peers.count(peer) > 0 : peer.uuid == peer_uuid;
+  }
+  // start the replayer of peer with the directories routed to it; call with
+  // m_lock held
+  bool start_replayer(const Peer &peer);
+  int load_share_peers(Peers *peers);
   void cleanup();
 
   void init_instance_watcher(Context *on_finish);
@@ -193,7 +218,7 @@ private:
   void shutdown_instance_watcher();
   void handle_shutdown_instance_watcher(int r);
 
-  void handle_acquire_directory(std::string_view dir_path);
+  void handle_acquire_directory(std::string_view dir_path, std::string_view peer_uuid);
   void handle_release_directory(std::string_view dir_path, bool purging);
 
   void remove_persisted_sync_stats_by_prefix(std::string_view prefix);
