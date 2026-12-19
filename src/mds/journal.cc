@@ -1363,21 +1363,21 @@ void EMetaBlob::replay(MDSRank *mds, LogSegmentRef const& logseg, int type, MDPe
 	dn->set_version(fb.dnv);
 	if (fb.is_dirty()) dn->_mark_dirty(logseg);
 	dout(10) << "EMetaBlob.replay added (full) " << *dn << dendl;
-        dn->set_alternate_name(mempool::mds_co::string(fb.alternate_name));
       } else {
 	dn->set_version(fb.dnv);
 	if (fb.is_dirty()) dn->_mark_dirty(logseg);
 	dout(10) << "EMetaBlob.replay for [" << fb.dnfirst << "," << fb.dnlast << "] had " << *dn << dendl;
 	dn->first = fb.dnfirst;
 	ceph_assert(dn->last == fb.dnlast);
-
-        // check to see if dn altname is not set yet and journal has value
-        // this will occur when a crash happens during setting xattr ceph.alternate_name
-        if (dn->get_alternate_name().empty() && !fb.alternate_name.empty()) {
-          dn->set_alternate_name(mempool::mds_co::string(fb.alternate_name));
-        }
       }
-      ceph_assert(dn->get_alternate_name() == fb.alternate_name);
+      // The fullbit has the alternate_name the MDS set when it used the
+      // dentry again (create, link, rename) or when a client set
+      // ceph.alternate_name. A nullbit has none, so a dentry that replay
+      // unlinked has no alternate_name or the one of the old name.
+      if (dn->get_alternate_name() != fb.alternate_name) {
+        dout(10) << "EMetaBlob.replay updating alternate_name on " << *dn << dendl;
+        dn->set_alternate_name(mempool::mds_co::string(fb.alternate_name));
+      }
       if (lump.is_importing())
 	dn->mark_auth();
 
