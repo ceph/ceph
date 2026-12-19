@@ -1657,6 +1657,10 @@ public:
   void do_rule(int rule, int x, std::vector<int>& out, int maxout,
 	       const WeightVector& weight,
 	       uint64_t choose_args_index) const {
+    if (maxout <= 0) {
+      out.clear();
+      return;
+    }
     std::vector<int> rawout(maxout);
     std::vector<char> work(crush_work_size(crush, maxout));
     crush_init_workspace(crush, std::data(work));
