@@ -2606,6 +2606,29 @@ extern "C" void ceph_set_uuid(class ceph_mount_info *cmount, const char *uuid)
   cmount->get_client()->set_uuid(std::string(uuid));
 }
 
+extern "C" int ceph_set_alternate_name_visible(class ceph_mount_info *cmount,
+					       int visible)
+{
+  if (!cmount->is_initialized()) {
+    int ret = cmount->init();
+    if (ret != 0)
+      return ret;
+  }
+  cmount->get_client()->set_alternate_name_visible(visible != 0);
+  return 0;
+}
+
+extern "C" int ceph_set_fscrypt_as(class ceph_mount_info *cmount, int enabled)
+{
+  if (!cmount->is_initialized()) {
+    int ret = cmount->init();
+    if (ret != 0)
+      return ret;
+  }
+  cmount->get_client()->set_fscrypt_as(enabled != 0);
+  return 0;
+}
+
 extern "C" int ceph_start_reclaim(class ceph_mount_info *cmount,
 				  const char *uuid, unsigned flags)
 {

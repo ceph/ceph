@@ -447,6 +447,13 @@ public:
 
   void set_uuid(const std::string& uuid);
   void set_session_timeout(unsigned timeout);
+  /**
+   * Per-mount overrides for alternate_name / fscrypt semantics.
+   * These set Client members directly and are not applied via shared
+   * cct->_conf (important for LibCephFS mounts that share mgr's CephContext).
+   */
+  void set_alternate_name_visible(bool visible);
+  void set_fscrypt_as(bool as);
   int start_reclaim(const std::string& uuid, unsigned flags,
 		    const std::string& fs_name);
   void finish_reclaim();
@@ -1150,6 +1157,9 @@ public:
 
   bool get_fscrypt_as() const {
     return fscrypt_as;
+  }
+  bool get_alternate_name_visible() const {
+    return alternate_name_visible;
   }
 
   /* timer_lock for 'timer' */
@@ -2499,6 +2509,7 @@ private:
   std::ofstream traceout;
 
   bool fscrypt_as;
+  bool fscrypt_as_overridden = false;
 
   ceph::condition_variable mount_cond, sync_cond;
 
@@ -2546,6 +2557,7 @@ private:
   bool is_fuse = false;
   bool client_permissions;
   bool alternate_name_visible;
+  bool alternate_name_visible_overridden = false;
   bool fuse_default_permissions;
   bool respect_subvolume_snapshot_visibility;
 

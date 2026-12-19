@@ -3195,6 +3195,38 @@ cdef class LibCephFS(object):
         with nogil:
             ceph_set_session_timeout(self.cluster, _timeout)
 
+    def set_alternate_name_visible(self, visible):
+        """
+        Per-mount alternate_name visibility. Does not change shared cct conf.
+
+        Call after init(). Pins the value against later conf changes on a
+        shared CephContext (e.g. mgr LibCephFS mounts).
+        """
+        cdef:
+            int _visible = 1 if visible else 0
+            int ret
+
+        with nogil:
+            ret = ceph_set_alternate_name_visible(self.cluster, _visible)
+        if ret < 0:
+            raise make_ex(ret, "error in set_alternate_name_visible")
+
+    def set_fscrypt_as(self, enabled):
+        """
+        Per-mount fscrypt access semantics. Does not change shared cct conf.
+
+        Call after init(). Pins the value against later conf changes on a
+        shared CephContext (e.g. mgr LibCephFS mounts).
+        """
+        cdef:
+            int _enabled = 1 if enabled else 0
+            int ret
+
+        with nogil:
+            ret = ceph_set_fscrypt_as(self.cluster, _enabled)
+        if ret < 0:
+            raise make_ex(ret, "error in set_fscrypt_as")
+
     def get_layout(self, fd):
         """
         Get the file layout from an open file descriptor.

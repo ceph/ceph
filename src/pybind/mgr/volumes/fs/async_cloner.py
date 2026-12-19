@@ -7,7 +7,7 @@ from contextlib import contextmanager
 from typing import Optional
 
 import cephfs
-from mgr_util import lock_timeout_log
+from mgr_util import lock_timeout_log, CephfsConnectionPool
 
 from .async_job import AsyncJobs
 from .exception import IndexException, MetadataMgrException, OpSmException, VolumeException, \
@@ -183,7 +183,11 @@ def set_quota_on_clone(fs_handle, clone_volumes_pair):
              raise VolumeException(-e.args[0], e.args[1])
 
 def do_clone(fs_client, volspec, volname, groupname, subvolname, should_cancel):
-    with open_volume_lockless(fs_client, volname) as fs_handle:
+    # cptree must run on a ciphertext mount (visible=true, fscrypt_as=false)
+    # so it can copy alternate_name / fscrypt xattrs without the client minting
+    # new ones. Ordinary volumes ops use MODE_NORMAL instead.
+    with open_volume_lockless(fs_client, volname,
+                              mode=CephfsConnectionPool.MODE_CLONE) as fs_handle:
         with open_clone_subvol_pair_in_group(fs_client.mgr, fs_handle, volspec,
                 volname, groupname, subvolname, lockless=False) as \
                 (subvol0, subvol1, subvol2):
