@@ -799,6 +799,8 @@ private:
   void open_deferred_caps_inodes();
   void deferred_ino_opened(inodeno_t ino, int ret, MDSContext *fin);
   void remove_client_deferred_caps(Session *session);
+  bool is_deferred_anchor(inodeno_t ino, inodeno_t dirino,
+			  std::string_view dname) const;
 
   void rejoin_open_ino_finish(inodeno_t ino, int ret);
   void rejoin_prefetch_ino_finish(inodeno_t ino, int ret);

@@ -633,6 +633,8 @@ void CDir::link_inode_work( CDentry *dn, CInode *in)
 
   if (in->state_test(CInode::STATE_TRACKEDBYOFT))
     mdcache->open_file_table.notify_link(in);
+  else if (mdcache->open_file_table.has_kept_anchors() && dn->last == CEPH_NOSNAP)
+    mdcache->open_file_table.notify_kept_link(in, dn);
   if (mdcache->has_deferred_parents() && dn->last == CEPH_NOSNAP)
     mdcache->note_deferred_parent_link(in, dn);
   if (in->is_any_caps())
