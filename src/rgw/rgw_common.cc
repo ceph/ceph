@@ -30,6 +30,7 @@
 #include "rgw_crypt_sanitize.h"
 #include "rgw_bucket_sync.h"
 #include "rgw_sync_policy.h"
+#include "rgw_url.h"
 
 #include <sstream>
 
@@ -863,22 +864,8 @@ int NameVal::parse()
 
 int RGWHTTPArgs::parse(const DoutPrefixProvider *dpp)
 {
-  int pos = 0;
-  bool end = false;
-
-  if (str.empty())
-    return 0;
-
-  if (str[pos] == '?')
-    pos++;
-
-  while (!end) {
-    int fpos = str.find('&', pos);
-    if (fpos  < pos) {
-       end = true;
-       fpos = str.size();
-    }
-    std::string nameval = url_decode(str.substr(pos, fpos - pos), true);
+  rgw::for_each_query_param(str, [this, dpp] (std::string_view param) {
+    std::string nameval = url_decode(param, true);
     NameVal nv(std::move(nameval));
     int ret = nv.parse();
     if (ret >= 0) {
@@ -893,22 +880,12 @@ int RGWHTTPArgs::parse(const DoutPrefixProvider *dpp)
         });
       }
       string& val = nv.get_val();
-      static constexpr std::initializer_list<const char*>
-          sensitive_keyword_list = {"password"};
-      bool is_sensitive = false;
-      for (const auto& key : sensitive_keyword_list) {
-        if (name.find(key) != std::string::npos) {
-          is_sensitive = true;
-          break;
-        }
-      }
-      ldpp_dout(dpp, 10) << "name: " << name
-                         << " val: " << (is_sensitive ? "****" : val) << dendl;
+      ldpp_dout(dpp, 10) << "name: " << name << " val: "
+                         << (rgw::is_sensitive_query_param(name) ? "****" : val)
+                         << dendl;
       append(name, val);
     }
-
-    pos = fpos + 1;
-  }
+  });
 
   return 0;
 }

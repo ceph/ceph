@@ -449,6 +449,94 @@ TEST_F(DisableSignatureUrl, OptionOffDeniesNothing)
             run({{"HTTP_AUTHORIZATION", V4_HEADER}}, V4_QUERY_NO_SIG));
 }
 
+/* RGWHTTPArgs::parse() splits a query with rgw::for_each_query_param(),
+ * which the log redaction shares. These pin what parse() produced before it
+ * did: one leading '?' skipped, every '&' a separator, each part url-decoded
+ * before it is split at its first '='. */
+using arg_map = std::map<std::string, std::string>;
+
+struct ParsedArgs {
+  arg_map params;
+  arg_map sys_params;
+  arg_map sub_resources;
+};
+
+ParsedArgs
+parse_args(const std::string& query)
+{
+  NoDoutPrefix dpp(g_ceph_context, ceph_subsys_rgw);
+  RGWHTTPArgs args;
+  args.set(query);
+  EXPECT_EQ(0, args.parse(&dpp));
+  return {args.get_params(), args.get_sys_params(), args.get_sub_resources()};
+}
+
+TEST(RGWHTTPArgsParse, Empty)
+{
+  const auto a = parse_args("");
+  EXPECT_EQ(arg_map{}, a.params);
+  EXPECT_EQ(arg_map{}, a.sys_params);
+  EXPECT_EQ(arg_map{}, a.sub_resources);
+}
+
+TEST(RGWHTTPArgsParse, LoneQuestionMark)
+{
+  const auto a = parse_args("?");
+  EXPECT_EQ((arg_map{{"", ""}}), a.params);
+  EXPECT_EQ(arg_map{}, a.sys_params);
+  EXPECT_EQ(arg_map{}, a.sub_resources);
+}
+
+TEST(RGWHTTPArgsParse, OnlyOneLeadingQuestionMarkIsSkipped)
+{
+  const auto a = parse_args("??a=1&&b");
+  EXPECT_EQ((arg_map{{"?a", "1"}, {"", ""}, {"b", ""}}), a.params);
+  EXPECT_EQ(arg_map{}, a.sys_params);
+  EXPECT_EQ(arg_map{}, a.sub_resources);
+}
+
+TEST(RGWHTTPArgsParse, ValueKeepsLaterEquals)
+{
+  EXPECT_EQ((arg_map{{"a", "1=2"}}), parse_args("a=1=2").params);
+}
+
+TEST(RGWHTTPArgsParse, EncodedEqualsEndsTheName)
+{
+  EXPECT_EQ((arg_map{{"secret-key", "x"}}), parse_args("secret-key%3Dx").params);
+}
+
+TEST(RGWHTTPArgsParse, SubResourcesAndSysParams)
+{
+  const auto a = parse_args("acl&key&rgwx-zonegroup=z&X-Amz-Date=d&uid=u1");
+  EXPECT_EQ((arg_map{{"acl", ""}, {"key", ""}, {"x-amz-date", "d"}, {"uid", "u1"}}),
+            a.params);
+  EXPECT_EQ((arg_map{{"rgwx-zonegroup", "z"}}), a.sys_params);
+  EXPECT_EQ((arg_map{{"acl", ""}, {"key", ""}}), a.sub_resources);
+}
+
+/* The canonical request is logged with secret values masked; the hash must
+ * still cover the request as the client signed it. */
+TEST(SigV4CanonicalRequest, HashCoversTheUnmaskedRequest)
+{
+  auto& subsys = g_ceph_context->_conf->subsys;
+  const auto old_log = subsys.get_log_level(ceph_subsys_rgw);
+  subsys.set_log_level(ceph_subsys_rgw, 10); // build the masked log line too
+
+  NoDoutPrefix dpp(g_ceph_context, ceph_subsys_rgw);
+  const std::string qs = "access-key=AKID&secret-key=s3cr3t&uid=u1";
+  const std::string hdrs = "host:rgw\nx-amz-date:20261201T000000Z\n"
+                           "x-amz-security-token:c2Vzc2lvbg==\n";
+  const std::string signed_hdrs = "host;x-amz-date;x-amz-security-token";
+  const auto hash = rgw::auth::s3::get_v4_canon_req_hash(
+      g_ceph_context, "PUT", "/admin/user", qs, hdrs, signed_hdrs,
+      "UNSIGNED-PAYLOAD", &dpp);
+  const std::string req = "PUT\n/admin/user\n" + qs + "\n" + hdrs + "\n" +
+                          signed_hdrs + "\nUNSIGNED-PAYLOAD";
+  EXPECT_EQ(calc_hash_sha256(req).to_str(), hash.to_str());
+
+  subsys.set_log_level(ceph_subsys_rgw, old_log);
+}
+
 } // anonymous namespace
 
 int
