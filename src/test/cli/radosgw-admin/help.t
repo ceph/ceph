@@ -8,7 +8,7 @@
     user rm                          remove user
     user suspend                     suspend a user
     user enable                      re-enable user after suspension
-    user check                       check user info
+    user check                       check user's bucket list vs metadata
     user stats                       show user stats as accounted by quota subsystem
     user list                        list users
     user policy attach               attach a managed policy

@@ -125,11 +125,38 @@ void check_bad_owner_bucket_mapping(rgw::sal::Driver* driver,
     }
 
     for (const auto& ent : listing.buckets) {
+      rgw_bucket list_bucket = ent.bucket;
+      if (list_bucket.tenant.empty()) {
+        list_bucket.tenant = tenant;
+      }
+
       std::unique_ptr<rgw::sal::Bucket> bucket;
       int r = driver->load_bucket(dpp, rgw_bucket(tenant, ent.bucket.name),
                                   &bucket, y);
       if (r < 0) {
-        ldpp_dout(dpp, 0) << "could not get bucket info for bucket=" << bucket << dendl;
+        ldpp_dout(dpp, 0) << "could not get bucket info for bucket="
+                          << list_bucket << ": " << cpp_strerror(-r) << dendl;
+#ifdef WITH_RADOSGW_RADOS
+        if (fix && r == -ENOENT) {
+          auto *rados_store = dynamic_cast<rgw::sal::RadosStore*>(driver);
+          if (!rados_store) {
+            cerr << "cannot fix ghost bucket list entry on non-rados driver"
+                 << std::endl;
+          } else {
+            cout << "ghost bucket in user list (no bucket metadata): "
+                 << list_bucket << std::endl;
+            cout << "removing list entry" << std::endl;
+            librados::Rados& rados =
+                *rados_store->getRados()->get_rados_handle();
+            int ur = rados_store->ctl()->bucket->unlink_bucket(
+                rados, owner, list_bucket, y, dpp, false);
+            if (ur < 0) {
+              cerr << "failed to remove ghost list entry: "
+                   << cpp_strerror(-ur) << std::endl;
+            }
+          }
+        }
+#endif
         continue;
       }
 

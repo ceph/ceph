@@ -49,7 +49,9 @@ as follows:
   Re-enable user after suspension.
 
 :command:`user check`
-  Check user info.
+  Check that each bucket in a user's bucket list has resolvable metadata.
+  With :option:`--fix`, remove list entries that refer to buckets with no
+  entrypoint (ghost entries), and fix owner mismatches by relinking buckets.
 
 :command:`user stats`
   Show user stats as accounted by the quota subsystem.
