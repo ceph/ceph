@@ -1,0 +1,12 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          With `rgw_config_store = json`, the zone, zonegroup and period
+          configuration in the `rgw_json_config` file now take effect. The file
+          used to be read only for errors, and the gateway ran with zone and zonegroup
+          `default` and their `default.rgw.*` pools whatever it said. A zone named
+          in the file now uses pools named after it unless the file sets them, and a
+          file whose zonegroup does not match its zone now stops start-up. Check that
+          the file describes the zone the gateway should run before upgrading.

@@ -37,7 +37,8 @@ struct DecodedConfig {
   }
 };
 
-static void parse_config(const DoutPrefixProvider* dpp, const char* filename)
+static DecodedConfig parse_config(const DoutPrefixProvider* dpp,
+                                  const char* filename)
 {
   bufferlist bl;
   std::string errmsg;
@@ -61,6 +62,7 @@ static void parse_config(const DoutPrefixProvider* dpp, const char* filename)
     ldpp_dout(dpp, 0) << "failed to decode JSON input: " << e.what() << dendl;
     throw std::system_error(make_error_code(std::errc::invalid_argument));
   }
+  return config;
 }
 
 void sanity_check_config(const DoutPrefixProvider* dpp, DecodedConfig& config)
@@ -167,8 +169,7 @@ auto create_json_config_store(const DoutPrefixProvider* dpp,
                               const std::string& filename)
     -> std::unique_ptr<ConfigStore>
 {
-  DecodedConfig config;
-  parse_config(dpp, filename.c_str());
+  DecodedConfig config = parse_config(dpp, filename.c_str());
   sanity_check_config(dpp, config);
   return create_immutable_config_store(dpp, config.zonegroup, config.zone,
                                        config.period_config);
