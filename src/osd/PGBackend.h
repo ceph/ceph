@@ -189,6 +189,12 @@ typedef std::shared_ptr<const OSDMap> OSDMapRef;
      virtual const std::map<hobject_t, std::set<pg_shard_t>> &get_missing_loc_shards()
        const = 0;
 
+     // A speculative pull is not a verified MissingLoc source.
+     virtual std::optional<pg_shard_t> get_backfill_probe(
+       const hobject_t&) const {
+       return std::nullopt;
+     }
+
      virtual const pg_missing_tracker_t &get_local_missing() const = 0;
      virtual void add_local_next_event(const pg_log_entry_t& e) = 0;
      virtual const std::map<pg_shard_t, pg_missing_t> &get_shard_missing()
