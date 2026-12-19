@@ -197,6 +197,8 @@ private:
   void _execute_item(const PurgeItem &item, uint64_t expire_to);
   void _execute_item_complete(uint64_t expire_to);
 
+  // hand the error to on_error, once
+  void _fail(int r);
   void _go_readonly(int r);
 
   CephContext *cct;

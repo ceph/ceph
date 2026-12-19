@@ -914,7 +914,10 @@ void MDSRankDispatcher::shutdown()
   // shut down cache
   mdcache->shutdown();
 
+  // its finisher may be waiting for mds_lock (the error handler)
+  mds_lock.unlock();
   purge_queue.shutdown();
+  mds_lock.lock();
 
   // shutdown metrics handler/updater -- this is ok even if it was not
   // inited.
