@@ -73,32 +73,33 @@
               >Yes, I am sure.</cds-checkbox
             >
           } @else {
-            <p class="cds--type-body-01">
-              @if (bodyContext?.deletionMessage) {
-                <span [innerHTML]="bodyContext.deletionMessage"></span>
-              } @else if (hasAssociatedResources) {
-                <ng-container i18n>
-                  Deleting <strong>{{ itemNames[0] }}</strong> will remove all associated
-                  {{ itemDescription }}. This action cannot be undone.
-                </ng-container>
-              } @else {
-                <ng-container i18n>
-                  Deleting <strong>{{ itemNames[0] }}</strong> permanently deletes the pool. This
-                  action cannot be undone.
-                </ng-container>
-              }
-            </p>
+            @if (bodyContext?.deletionMessage || hasAssociatedResources || !hideDefaultWarning) {
+              <p class="cds--type-body-01">
+                @if (bodyContext?.deletionMessage) {
+                  <span [innerHTML]="bodyContext.deletionMessage"></span>
+                } @else if (hasAssociatedResources) {
+                  <ng-container i18n>
+                    Deleting <strong>{{ itemNames[0] }}</strong> will remove all associated
+                    {{ itemDescription }}. This action cannot be undone.
+                  </ng-container>
+                } @else {
+                  <ng-container i18n>
+                    Deleting <strong>{{ itemNames[0] }}</strong> is permanent and cannot be undone.
+                  </ng-container>
+                }
+              </p>
+            }
             <ng-template #labelTemplate>
               <span
                 i18n
                 class="cds--type-label-01"
-                >Type <strong>{{ itemNames[0] }}</strong> to confirm (required)</span
+                >Type <strong>{{ confirmationText }}</strong> to confirm (required)</span
               >
             </ng-template>
             <cds-text-label
               [labelTemplate]="labelTemplate"
               labelInputID="resource_name"
-              [cdRequiredField]="'Type ' + itemNames[0] + ' to confirm'"
+              [cdRequiredField]="'Type ' + confirmationText + ' to confirm'"
               [invalid]="
                 !deletionForm.controls.confirmInput.valid &&
                 deletionForm.controls.confirmInput.touched

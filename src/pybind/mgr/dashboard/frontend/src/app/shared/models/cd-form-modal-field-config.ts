@@ -5,7 +5,7 @@ export class CdFormModalFieldConfig {
   name: string;
   // 'binary' will use cdDimlessBinary directive on input element
   // 'select' will use select element
-  type: 'number' | 'text' | 'binary' | 'select' | 'select-badges';
+  type: 'number' | 'text' | 'binary' | 'select' | 'select-badges' | 'checkbox';
   label?: string;
   required?: boolean;
   value?: any;
@@ -34,5 +34,11 @@ export class CdFormModalFieldConfig {
     // customBadges: boolean;
     // options: Array<SelectOption>;
     // messages: SelectMessages;
+    //
+    // 'checkbox':
+    // -----------
+    // helperText?: string;
+    // checkedWarning?: string; shown as a warning alert while checked
+    // checkedWarningTitle?: string; title of that alert, defaults to 'Warning'
   };
 }
