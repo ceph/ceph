@@ -51,6 +51,7 @@
 #include "crimson/osd/recovery_backend.h"
 #include "crimson/osd/object_context_loader.h"
 #include "crimson/osd/scrub/pg_scrubber.h"
+#include "crimson/osd/send_in_order.h"
 
 class MQuery;
 class OSDMap;
@@ -167,12 +168,10 @@ public:
   }
   void send_message_osd_cluster(std::vector<std::pair<int, Message*>>& messages,
 				epoch_t from_epoch) override final {
-    std::ignore = seastar::do_with(std::move(messages),
-                                   [this, from_epoch](auto&& messages) {
-      return seastar::do_for_each(messages, [this, from_epoch] (auto&& im) {
-        auto& [osd_id, msg] = im;
-        return shard_services.send_to_osd(osd_id, MessageURef{msg}, from_epoch);
-      });
+    // ECCommon sends an op's sub-writes as one batch; the whole batch must go
+    // out before the next op's, see send_all_in_order()
+    send_all_in_order(messages, [this, from_epoch](int osd_id, Message* msg) {
+      return shard_services.send_to_osd(osd_id, MessageURef{msg}, from_epoch);
     });
   }
   void send_message_osd_cluster(
