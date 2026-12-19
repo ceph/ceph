@@ -293,6 +293,7 @@ void RGWBucketSyncFlowManager::pipe_rules::insert(const rgw_sync_bucket_pipe& pi
 
 bool RGWBucketSyncFlowManager::pipe_rules::find_basic_info_without_tags(const rgw_obj_key& key,
                                                                         std::optional<rgw_user> *user,
+                                                                        std::optional<string> *role_id,
                                                                         std::optional<rgw_user> *acl_translation_owner,
                                                                         std::optional<string> *storage_class,
                                                                         rgw_sync_pipe_params::Mode *mode,
@@ -352,6 +353,7 @@ bool RGWBucketSyncFlowManager::pipe_rules::find_basic_info_without_tags(const rg
   }
 
   std::optional<rgw_user> _user;
+  std::optional<string> _role_id;
   std::optional<rgw_sync_pipe_acl_translation> _acl_translation;
   std::optional<string> _storage_class;
   rgw_sync_pipe_params::Mode _mode{rgw_sync_pipe_params::Mode::MODE_SYSTEM};
@@ -363,17 +365,19 @@ bool RGWBucketSyncFlowManager::pipe_rules::find_basic_info_without_tags(const rg
     const rgw_sync_pipe_params& rule_params = iter->second->params;
     if (first_iter) {
       _user = rule_params.user;
+      _role_id = rule_params.role_id;
       _acl_translation = rule_params.dest.acl_translation;
       _storage_class = rule_params.dest.storage_class;
       _mode = rule_params.mode;
       first_iter = false;
     } else {
-      // note: three of these == operators are comparing std::optional
+      // note: four of these == operators are comparing std::optional
       // against std::optional; as one would expect they are equal a)
       // if both do not contain values or b) if both do and those
       // contained values are the same
       const bool conflict =
 	!(_user == rule_params.user &&
+	  _role_id == rule_params.role_id &&
 	  _acl_translation == rule_params.dest.acl_translation &&
 	  _storage_class == rule_params.dest.storage_class &&
 	  _mode == rule_params.mode);
@@ -385,6 +389,7 @@ bool RGWBucketSyncFlowManager::pipe_rules::find_basic_info_without_tags(const rg
   }
 
   *user = _user;
+  *role_id = _role_id;
   if (_acl_translation) {
     *acl_translation_owner = _acl_translation->owner;
   }

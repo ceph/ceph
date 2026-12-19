@@ -860,6 +860,8 @@ class RGWUserPermHandler {
   rgw::sal::Driver *driver;
   CephContext *cct;
   rgw_user uid;
+  // for replication rule with an IAM role.
+  std::optional<std::string> role_id;
 
   struct _info {
     rgw::IAM::Environment env;
@@ -880,6 +882,7 @@ class RGWUserPermHandler {
     CephContext *cct;
 
     rgw_user uid;
+    std::optional<std::string> role_id;
     std::shared_ptr<RGWUserPermHandler::_info> info;
 
     int ret{0};
@@ -888,8 +891,10 @@ class RGWUserPermHandler {
                                         driver(handler->driver),
                                         cct(handler->cct),
                                         uid(handler->uid),
+                                        role_id(handler->role_id),
                                         info(handler->info) {}
     int operate() override;
+    int init_role();
   };
 
 public:
@@ -909,6 +914,28 @@ public:
                                                                 _sync_env->driver,
                                                                 _sync_env->cct,
                                                                 _uid) {}
+
+  // check permissions as the IAM role of a replication rule
+  RGWUserPermHandler(const DoutPrefixProvider *_dpp,
+                     rgw::sal::Driver *_driver,
+                     CephContext *_cct,
+                     const std::string& _role_id) : dpp(_dpp),
+                                                    driver(_driver),
+                                                    cct(_cct),
+                                                    role_id(_role_id) {
+    info = std::make_shared<_info>();
+    init_action = std::make_shared<Init>(this);
+  }
+
+  RGWUserPermHandler(RGWDataSyncEnv *_sync_env,
+                     const std::string& _role_id) : RGWUserPermHandler(_sync_env->dpp,
+                                                                       _sync_env->driver,
+                                                                       _sync_env->cct,
+                                                                       _role_id) {}
+
+  std::string identity_str() const {
+    return role_id ? "role_id=" + *role_id : "uid=" + uid.to_str();
+  }
 
   RGWCoroutine *init_cr(RGWDataSyncEnv *sync_env) {
     return new RGWGenericAsyncCR(sync_env->cct,

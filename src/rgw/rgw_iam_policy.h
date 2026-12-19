@@ -192,6 +192,7 @@ enum action_t {
   iamSimulateCustomPolicy,
   iamSimulatePrincipalPolicy,
   iamGetAccountSummary,
+  iamPassRole,
   iamAll,
 
   stsAssumeRole,
