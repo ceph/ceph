@@ -699,7 +699,7 @@ struct LogNode
   }
   ~LogNode() {}
 
-  CachedExtentRef duplicate_for_write(Transaction&) final {
+  CachedExtentRef duplicate_for_write(Transaction&) final override {
     assert(delta_buffer.empty());
     return CachedExtentRef(new LogNode(*this));
   }
@@ -845,7 +845,7 @@ struct LogNode
     const std::optional<std::string> &last,
     std::map<std::string, bufferlist> &kvs);
 
-  std::ostream &print_detail_l(std::ostream &out) const final;
+  std::ostream &print_detail_l(std::ostream &out) const final override;
 
   laddr_t get_dup_head_addr() const {
     return this->get_dup_head();
@@ -899,7 +899,7 @@ struct LogNode
     return (iter->get_chunk_idx() >= 1 && iter->get_key_view() == key);
   }
 
-  void prepare_commit(Transaction &t) final {
+  void prepare_commit(Transaction &t) final override {
     if (is_rewrite_transaction(t.get_src())) {
       return;
     }
@@ -908,7 +908,7 @@ struct LogNode
     assert(delta_buffer.empty());
   }
 
-  void on_fully_loaded() final {
+  void on_fully_loaded() final override {
     this->set_layout_buf(this->get_bptr().c_str(), this->get_bptr().length());
   }
 
