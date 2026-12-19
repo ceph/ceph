@@ -264,6 +264,21 @@ void BitVector<_b>::resize(uint64_t size) {
 
 template <uint8_t _b>
 void BitVector<_b>::resize(uint64_t size, bool zero) {
+  if (zero && size > m_size && (m_size % ELEMENTS_PER_BLOCK) != 0 &&
+      m_data.length() > 0) {
+    uint8_t keep_bits = (m_size % ELEMENTS_PER_BLOCK) * _b;
+    uint8_t keep_mask = static_cast<uint8_t>(~((1u << (8 - keep_bits)) - 1));
+    const auto& tail_ptr = m_data.buffers().back();
+    char last = tail_ptr[tail_ptr.length() - 1];
+    char masked = static_cast<char>(static_cast<uint8_t>(last) & keep_mask);
+    if (masked != last) {
+      bufferlist tail_bl;
+      tail_bl.append(masked);
+      m_data.splice(m_data.length() - 1, 1);
+      m_data.claim_append(tail_bl);
+    }
+  }
+
   uint64_t buffer_size = (size + ELEMENTS_PER_BLOCK - 1) / ELEMENTS_PER_BLOCK;
   if (buffer_size > m_data.length()) {
     if (zero) {

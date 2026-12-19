@@ -1231,6 +1231,31 @@ TEST_P(TestClsRbd, object_map_resize)
   ASSERT_EQ(0, object_map_load(&ioctx, oid, &osd_bit_vector));
   ASSERT_EQ(ref_bit_vector, osd_bit_vector);
 
+  // Grow to a non-byte-aligned size with non-zero default, shrink to a
+  // smaller non-byte-aligned size (leaving stale non-zero bits in the last
+  // byte), then grow with OBJECT_NONEXISTENT (0).
+  ref_bit_vector.resize(34);
+  ref_bit_vector[32] = 2;
+  ref_bit_vector[33] = 2;
+  librados::ObjectWriteOperation op5;
+  object_map_resize(&op5, ref_bit_vector.size(), 2);
+  ASSERT_EQ(0, ioctx.operate(oid, &op5));
+
+  ref_bit_vector.resize(33);
+  librados::ObjectWriteOperation op6;
+  object_map_resize(&op6, ref_bit_vector.size(), 2);
+  ASSERT_EQ(0, ioctx.operate(oid, &op6));
+
+  ref_bit_vector.resize(40);
+  librados::ObjectWriteOperation op7;
+  object_map_resize(&op7, ref_bit_vector.size(), OBJECT_NONEXISTENT);
+  ASSERT_EQ(0, ioctx.operate(oid, &op7));
+
+  ASSERT_EQ(0, object_map_load(&ioctx, oid, &osd_bit_vector));
+  ASSERT_EQ(ref_bit_vector, osd_bit_vector);
+  for (uint64_t i = 33; i < 40; ++i) {
+    ASSERT_EQ(OBJECT_NONEXISTENT, osd_bit_vector[i]);
+  }
 }
 
 TEST_P(TestClsRbd, object_map_update)
