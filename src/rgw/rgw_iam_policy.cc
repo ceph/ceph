@@ -104,6 +104,7 @@ static const actpair actpairs[] =
  { "s3:GetBucketObjectLockConfiguration", s3GetBucketObjectLockConfiguration },
  { "s3:GetPublicAccessBlock", s3GetPublicAccessBlock },
  { "s3:GetObjectAcl", s3GetObjectAcl },
+ { "s3:GetIncompleteUpload", s3GetIncompleteUpload },
  { "s3:GetObject", s3GetObject },
  { "s3:GetObjectAttributes", s3GetObjectAttributes },
  { "s3:GetObjectVersionAttributes", s3GetObjectVersionAttributes },
@@ -1407,6 +1408,9 @@ Effect Statement::eval_conditions(const Environment& e,
 
 std::string_view action_bit_string(action_t action) {
   switch (action) {
+  case s3GetIncompleteUpload:
+    return "s3:GetIncompleteUpload";
+
   case s3GetObject:
     return "s3:GetObject";
 

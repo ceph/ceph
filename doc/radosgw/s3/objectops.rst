@@ -306,6 +306,128 @@ The following HTTP response may be returned:
 | **404**       | NoSuchUpload   | Specified upload-id does not match any initiated upload on this object   |
 +---------------+----------------+--------------------------------------------------------------------------+
 
+.. _radosgw-s3-get-part:
+
+Get Object Part
+---------------
+
+GetPart retrieves a single part of an in-progress or completed multipart
+upload. While the upload is in progress, you can retrieve a part as soon
+as that part finishes uploading.
+
+For a completed upload, the part numbers must be consecutive from 1
+through N, and RGW must have stored the multipart upload ID in the
+object metadata at completion.
+
+Syntax
+~~~~~~
+
+::
+
+    GET /{bucket}/{object}?part&partNumber={PartNumber}&uploadId={UploadId} HTTP/1.1
+
+Query Parameters
+~~~~~~~~~~~~~~~~
+
++------------------+---------------------------------------------------------------------+---------------+------------+
+| Name             | Description                                                         | Type          | Required   |
++==================+=====================================================================+===============+============+
+| **part**         | Selects the GetPart operation. Specify it without a value.          | Subresource   | Yes        |
++------------------+---------------------------------------------------------------------+---------------+------------+
+| **partNumber**   | The number of the part to retrieve, from 1 through 10000.           | Integer       | Yes        |
++------------------+---------------------------------------------------------------------+---------------+------------+
+| **uploadId**     | The ID returned when the multipart upload was initiated.            | String        | Yes        |
++------------------+---------------------------------------------------------------------+---------------+------------+
+
+Permissions
+~~~~~~~~~~~
+
+For both upload states, you need ``s3:GetObject`` for an unversioned
+object or upload, or ``s3:GetObjectVersion`` for a versioned object or
+upload. If the upload is ``IN_PROGRESS``, you also need
+``s3:GetIncompleteUpload``.
+
+Request Headers
+~~~~~~~~~~~~~~~
+
++----------------------------------+---------------------------------------------------+----------------------------+-------------+
+| Name                             | Description                                       | Valid Values               | Required    |
++==================================+===================================================+============================+=============+
+| **Range**                        | Retrieves a single byte range relative to the     | For example,               | No          |
+|                                  | start of the part. RGW rejects multiple ranges.   | ``bytes=0-99``             |             |
++----------------------------------+---------------------------------------------------+----------------------------+-------------+
+| **x-amz-checksum-mode**          | Returns the stored checksum for the part, if      | ``ENABLED``                | No          |
+|                                  | available.                                        |                            |             |
++----------------------------------+---------------------------------------------------+----------------------------+-------------+
+| **x-amz-request-payer**          | Confirms that the requester agrees to pay for the | ``requester``              | For         |
+|                                  | request.                                          |                            | Requester   |
+|                                  |                                                   |                            | Pays        |
++----------------------------------+---------------------------------------------------+----------------------------+-------------+
+| **x-amz-expected-bucket-owner**  | Fails with ``403 AccessDenied`` if the bucket     | Bucket owner ID            | No          |
+|                                  | owner differs from the specified owner.           |                            |             |
++----------------------------------+---------------------------------------------------+----------------------------+-------------+
+
+The bucket owner can omit ``x-amz-request-payer`` even when Requester
+Pays is enabled.
+
+GetPart does not support server-side encryption with customer-provided
+keys (SSE-C). RGW returns ``400 InvalidArgument`` for SSE-C requests or
+when you send server-side encryption request headers to read an
+encrypted part.
+
+Response Headers
+~~~~~~~~~~~~~~~~
+
++----------------------------------------+-------------------------------------------------------------------------------------+
+| Name                                   | Description                                                                         |
++========================================+=====================================================================================+
+| **ETag**                               | The entity tag of the requested part.                                               |
++----------------------------------------+-------------------------------------------------------------------------------------+
+| **Content-Length**                     | The number of bytes in the response body.                                           |
++----------------------------------------+-------------------------------------------------------------------------------------+
+| **Content-Range**                      | For ``206 Partial Content``, the returned byte range and the full size of the part. |
++----------------------------------------+-------------------------------------------------------------------------------------+
+| **Accept-Ranges**                      | ``bytes`` indicates support for byte ranges.                                        |
++----------------------------------------+-------------------------------------------------------------------------------------+
+| **x-amz-multipart-upload-status**      | ``IN_PROGRESS`` or ``COMPLETED``.                                                   |
++----------------------------------------+-------------------------------------------------------------------------------------+
+| **x-amz-storage-class**                | The storage class of the upload or completed object.                                |
++----------------------------------------+-------------------------------------------------------------------------------------+
+| **x-amz-version-id**                   | The version ID of the completed object, if applicable.                              |
++----------------------------------------+-------------------------------------------------------------------------------------+
+| ``x-amz-server-side-encryption*``      | The server-side encryption algorithm and applicable KMS key and bucket key          |
+|                                        | settings.                                                                           |
++----------------------------------------+-------------------------------------------------------------------------------------+
+| ``x-amz-checksum-*``                   | The checksum of the part, if requested and available.                               |
++----------------------------------------+-------------------------------------------------------------------------------------+
+| **x-amz-request-charged**              | ``requester`` if the requester was charged for the request.                         |
++----------------------------------------+-------------------------------------------------------------------------------------+
+
+HTTP Errors
+~~~~~~~~~~~
+
++---------------+---------------------+--------------------------------------------------------------------------------+
+| HTTP Status   | Status Code         | Description                                                                    |
++===============+=====================+================================================================================+
+| **400**       | InvalidArgument     | A required parameter is missing or invalid, the request specifies multiple     |
+|               |                     | ranges, or the encryption headers are unsupported.                             |
++---------------+---------------------+--------------------------------------------------------------------------------+
+| **403**       | AccessDenied        | The requester lacks permission or the expected bucket owner does not match.    |
++---------------+---------------------+--------------------------------------------------------------------------------+
+| **403**       | InvalidObjectState  | The completed object uses the ``GLACIER``, ``DEEP_ARCHIVE``, or                |
+|               |                     | ``INTELLIGENT_TIERING`` storage class.                                         |
++---------------+---------------------+--------------------------------------------------------------------------------+
+| **404**       | NoSuchBucket        | The specified bucket does not exist.                                           |
++---------------+---------------------+--------------------------------------------------------------------------------+
+| **404**       | NoSuchUpload        | No in-progress upload or eligible completed object matches the upload ID and   |
+|               |                     | object key.                                                                    |
++---------------+---------------------+--------------------------------------------------------------------------------+
+| **404**       | NoSuchPart          | The specified part has not been uploaded or is missing from the completed      |
+|               |                     | upload.                                                                        |
++---------------+---------------------+--------------------------------------------------------------------------------+
+| **416**       | InvalidRange        | The requested byte range cannot be satisfied for this part.                    |
++---------------+---------------------+--------------------------------------------------------------------------------+
+
 List Multipart Upload Parts
 ---------------------------
 

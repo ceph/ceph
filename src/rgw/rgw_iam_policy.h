@@ -55,6 +55,7 @@ enum action_t {
   s3DeleteObject,
   s3DeleteObjectVersion,
   s3ListMultipartUploadParts,
+  s3GetIncompleteUpload,
   s3AbortMultipartUpload,
   s3GetObjectTorrent,
   s3GetObjectVersionTorrent,
@@ -276,6 +277,7 @@ namespace {
 // modify this function.
 inline int op_to_perm(std::uint64_t op) {
   switch (op) {
+  case s3GetIncompleteUpload:
   case s3GetObject:
   case s3GetObjectTorrent:
   case s3GetObjectVersion:

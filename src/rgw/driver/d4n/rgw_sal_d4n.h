@@ -155,6 +155,16 @@ class D4NFilterObject : public FilterObject {
 
   public:
     struct D4NFilterReadOp : FilterReadOp {
+      bool reading_part{false};
+
+      int prepare_part(const DoutPrefixProvider* dpp, optional_yield y,
+                       uint32_t number, const RGWUploadPartInfo* active,
+                       Attrs& attrs, uint64_t& size) override
+      {
+        reading_part = true;
+        return next->prepare_part(dpp, y, number, active, attrs, size);
+      }
+
       public:
 	class D4NFilterGetCB: public RGWGetDataCB {
 	  private:
