@@ -144,6 +144,36 @@ TEST(pgmap, dump_object_stat_sum_1)
   ASSERT_EQ(stringify(byte_u_t(0)), tbl.get(0, col++));
 }
 
+// an osd id is never narrowed to an int on its way to the vector
+TEST(pgmap, get_last_osd_stat_seq_wide_id)
+{
+  PGMapDigest digest;
+  digest.osd_last_seq = {5, 7};
+  ASSERT_EQ(5u, digest.get_last_osd_stat_seq(0));
+  ASSERT_EQ(7u, digest.get_last_osd_stat_seq(1));
+  // 0, 1 and 0 again when truncated to 32 bits
+  EXPECT_EQ(0u, digest.get_last_osd_stat_seq(4294967296LL));
+  EXPECT_EQ(0u, digest.get_last_osd_stat_seq(4294967297LL));
+  EXPECT_EQ(0u, digest.get_last_osd_stat_seq(INT64_MIN));
+}
+
+// an id outside the vector, on either side, reads as "no stats yet"
+TEST(pgmap, get_last_osd_stat_seq_out_of_range)
+{
+  PGMapDigest digest;
+  digest.osd_last_seq = {5, 7};
+  EXPECT_EQ(0u, digest.get_last_osd_stat_seq(2));
+  EXPECT_EQ(0u, digest.get_last_osd_stat_seq(INT32_MAX));
+  EXPECT_EQ(0u, digest.get_last_osd_stat_seq(INT64_MAX));
+  EXPECT_EQ(0u, digest.get_last_osd_stat_seq(-1));
+  EXPECT_EQ(0u, digest.get_last_osd_stat_seq(INT32_MIN));
+  EXPECT_EQ(0u, digest.get_last_osd_stat_seq(4294967295LL));
+
+  PGMapDigest empty;
+  EXPECT_EQ(0u, empty.get_last_osd_stat_seq(0));
+  EXPECT_EQ(0u, empty.get_last_osd_stat_seq(-1));
+}
+
 // with table, without formatter, verbose = false, empty, avail = 0
 TEST(pgmap, dump_object_stat_sum_2)
 {
