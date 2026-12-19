@@ -24,6 +24,7 @@
 #include <condition_variable>
 #include <list>
 #include <mutex>
+#include <set>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -190,9 +191,9 @@ private:
   // no other data, and shutdown() joins the thread
   std::atomic<bool> m_shutdown = false;
 
-  bool in_hook = false;
+  std::multiset<const AdminSocketHook*> running_hooks;
   std::condition_variable in_hook_cond;
-  std::mutex lock;  // protects `hooks`
+  std::mutex lock;  // protects `hooks` and `running_hooks`
   std::unique_ptr<AdminSocketHook> version_hook;
   std::unique_ptr<AdminSocketHook> help_hook;
   std::unique_ptr<AdminSocketHook> getdescs_hook;
