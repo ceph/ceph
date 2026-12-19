@@ -488,6 +488,43 @@ TEST(CephArgParse, env_to_vec) {
   }
 }
 
+TEST(CephArgParse, ceph_id_env) {
+  std::string cluster, conf_file_list;
+  {
+    unsetenv("CEPH_ID");
+    std::vector<const char*> args;
+    auto iparams = ceph_argparse_early_args(args, CEPH_ENTITY_TYPE_CLIENT,
+					    &cluster, &conf_file_list);
+    EXPECT_EQ(string("admin"), iparams.name.get_id());
+  }
+  {
+    setenv("CEPH_ID", "myclient", 1);
+    std::vector<const char*> args;
+    auto iparams = ceph_argparse_early_args(args, CEPH_ENTITY_TYPE_CLIENT,
+					    &cluster, &conf_file_list);
+    EXPECT_EQ(string("myclient"), iparams.name.get_id());
+    unsetenv("CEPH_ID");
+  }
+  {
+    setenv("CEPH_ID", "fromenv", 1);
+    const char* argv[] = { "--id", "fromargv", NULL };
+    VectorContainer args(argv);
+    auto iparams = ceph_argparse_early_args(args.arr, CEPH_ENTITY_TYPE_CLIENT,
+					    &cluster, &conf_file_list);
+    EXPECT_EQ(string("fromargv"), iparams.name.get_id());
+    unsetenv("CEPH_ID");
+  }
+  {
+    // CEPH_ID must not override server entity ids
+    setenv("CEPH_ID", "shouldignore", 1);
+    std::vector<const char*> args;
+    auto iparams = ceph_argparse_early_args(args, CEPH_ENTITY_TYPE_OSD,
+					    &cluster, &conf_file_list);
+    EXPECT_EQ(string("admin"), iparams.name.get_id());
+    unsetenv("CEPH_ID");
+  }
+}
+
 TEST(CephArgParse, parse_ip_port_vec) {
   struct {
     const char *from;
