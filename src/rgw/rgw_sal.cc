@@ -96,6 +96,7 @@ rgw::sal::Driver* DriverManager::init_storage_provider(const DoutPrefixProvider*
 						     bool run_bucket_logging_thread,
 						     bool use_cache,
 						     bool use_gc,
+						     bool use_restore,
 						     bool background_tasks,
 						    optional_yield y, rgw::sal::ConfigStore* cfgstore, bool admin)
 {
@@ -109,6 +110,7 @@ rgw::sal::Driver* DriverManager::init_storage_provider(const DoutPrefixProvider*
     if ((*rados).set_use_cache(use_cache)
                 .set_use_datacache(false)
                 .set_use_gc(use_gc)
+                .set_use_restore(use_restore)
                 .set_run_gc_thread(use_gc_thread)
                 .set_run_lc_thread(use_lc_thread)
 		.set_run_restore_thread(use_restore_thread)

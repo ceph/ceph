@@ -2030,6 +2030,7 @@ public:
 				      bool run_reshard_thread,
 				      bool run_notification_thread,
 				      bool run_bucket_logging_thread,
+				      bool use_restore,
 				      bool background_tasks,
 				      optional_yield y,
               rgw::sal::ConfigStore* cfgstore,
@@ -2046,7 +2047,7 @@ public:
 						   run_reshard_thread,
                run_notification_thread,
 				                   run_bucket_logging_thread,
-						   use_cache, use_gc,
+						   use_cache, use_gc, use_restore,
 						   background_tasks, y, cfgstore, admin);
     return driver;
   }
@@ -2077,7 +2078,7 @@ public:
                                                 bool run_notification_thread,
                                                 bool run_bucket_logging_thread,
 						bool use_metadata_cache,
-						bool use_gc, bool background_tasks,
+						bool use_gc, bool use_restore, bool background_tasks,
 						optional_yield y, rgw::sal::ConfigStore* cfgstore, bool admin);
   /** Initialize a new raw Driver */
   static rgw::sal::Driver* init_raw_storage_provider(const DoutPrefixProvider* dpp,
