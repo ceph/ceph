@@ -162,6 +162,13 @@ protected:
   // election) to reset last_beacon timeouts
   ceph::mono_time last_tick = ceph::mono_clock::zero();
 
+  // next beacon deadline, so that a silent MDS is failed at its grace
+  // rather than at the next mon tick
+  ceph::mono_time next_beacon_deadline = ceph::mono_clock::zero();
+  Context *beacon_timer = nullptr;
+  void schedule_beacon_check();
+  void on_shutdown() override;
+
 private:
   time last_fsmap_struct_flush = clock::zero();
   bool check_fsmap_struct_version = true;

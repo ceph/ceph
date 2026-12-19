@@ -1001,6 +1001,7 @@ void Server::_session_logged(Session *session, uint64_t state_seq, bool open, ve
 	     session->is_killing()) {
     // kill any lingering capabilities, leases, requests
     bool killing = session->is_killing();
+    mdcache->remove_client_deferred_caps(session);
     while (!session->caps.empty()) {
       Capability *cap = session->caps.front();
       CInode *in = cap->get_inode();
@@ -1846,7 +1847,7 @@ void Server::update_required_client_features()
 
 void Server::reconnect_gather_finish()
 {
-  dout(7) << "reconnect_gather_finish.  failed on " << failed_reconnects << " clients" << dendl;
+  dout(1) << "reconnect_gather_finish.  failed on " << failed_reconnects << " clients" << dendl;
   ceph_assert(reconnect_done);
 
   if (!mds->snapclient->is_synced()) {
@@ -2013,7 +2014,7 @@ std::pair<bool, uint64_t> Server::recall_client_state(MDSGatherBuilder* gather, 
   /* trim caps of sessions with the most caps first */
   std::multimap<uint64_t, Session*> caps_session;
   auto f = [&caps_session, enforce_max, enforce_liveness, trim, max_caps_per_client, cache_liveness_magnitude](auto& s) {
-    auto num_caps = s->caps.size();
+    auto num_caps = s->get_num_caps();
     auto cache_liveness = s->get_session_cache_liveness();
     if (trim || (enforce_max && num_caps > max_caps_per_client) || (enforce_liveness && cache_liveness < (num_caps>>cache_liveness_magnitude))) {
       caps_session.emplace(std::piecewise_construct, std::forward_as_tuple(num_caps), std::forward_as_tuple(s));

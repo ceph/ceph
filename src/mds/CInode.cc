@@ -3494,11 +3494,8 @@ bool CInode::try_drop_loner()
     set_loner_cap(-1);
     return true;
   }
-  auto fs_name = mdcache->mds->get_mds_map()->get_fs_name();
-  std::string path;
-  make_path_string(path, true);
   auto session = mdcache->mds->sessionmap.get_session(entity_name_t::CLIENT(cap->get_client().v));
-  bool has_qtine_auth_caps = session->auth_caps.quarantine_access_in_caps(fs_name, path);
+  bool has_qtine_auth_caps = this->has_qtine_auth_caps(session);
 
   int other_allowed = get_caps_allowed_by_type(has_qtine_auth_caps, CAP_ANY);
   if (!cap ||
@@ -3794,15 +3791,22 @@ int CInode::get_caps_careful(bool has_qtine_auth_caps) const
   );
 }
 
+bool CInode::has_qtine_auth_caps(const Session *session) const
+{
+  auto fs_name = mdcache->mds->get_mds_map()->get_fs_name();
+  // building the path is costly and almost no session has quarantine access
+  if (!session->auth_caps.has_quarantine_access(fs_name))
+    return false;
+  std::string path;
+  make_path_string(path, true);
+  return session->auth_caps.quarantine_access_in_caps(fs_name, path);
+}
+
 int CInode::get_xlocker_mask(client_t client) const
 {
   Session *session = mdcache->mds->sessionmap.get_session(entity_name_t::CLIENT(client.v));
-  auto fs_name = mdcache->mds->get_mds_map()->get_fs_name();
-  std::string path;
-  make_path_string(path, true);
-  bool has_qtine_auth_caps = session->auth_caps.quarantine_access_in_caps(fs_name, path);
 
-  return get_caps_quarantine_mask(has_qtine_auth_caps) & get_caps_quiesce_mask() & (
+  return get_caps_quarantine_mask(has_qtine_auth_caps(session)) & get_caps_quiesce_mask() & (
     (filelock.gcaps_xlocker_mask(client) << CEPH_CAP_SFILE) |
     (authlock.gcaps_xlocker_mask(client) << CEPH_CAP_SAUTH) |
     (xattrlock.gcaps_xlocker_mask(client) << CEPH_CAP_SXATTR) |
@@ -3815,11 +3819,7 @@ int CInode::get_caps_allowed_for_client(Session *session, Capability *cap,
 {
   client_t client = session->get_client();
   int allowed;
-  std::string path;
-
-  make_path_string(path, true);
-  auto fs_name = mdcache->mds->get_mds_map()->get_fs_name();
-  bool has_qtine_auth_caps = session->auth_caps.quarantine_access_in_caps(fs_name, path);
+  bool has_qtine_auth_caps = this->has_qtine_auth_caps(session);
 
   if (client == get_loner()) {
     // as the loner, we get the loner_caps AND any xlocker_caps for things we have xlocked
@@ -3957,6 +3957,7 @@ void CInode::mark_clientwriteable()
     if (num_caps_notable == 0)
       mdcache->open_file_table.add_inode(this);
     state_set(STATE_CLIENTWRITEABLE);
+    mdcache->open_file_table.notify_clientwriteable(this);
   }
 }
 
@@ -3966,6 +3967,7 @@ void CInode::clear_clientwriteable()
     if (num_caps_notable == 0)
       mdcache->open_file_table.remove_inode(this);
     state_clear(STATE_CLIENTWRITEABLE);
+    mdcache->open_file_table.notify_clientwriteable(this);
   }
 }
 
@@ -4206,10 +4208,7 @@ int CInode::encode_inodestat(bufferlist& bl, Session *session,
      * tracks caps per-snap and the mds does either per-interval or
      * multiversion.
      */
-    auto fs_name = mdcache->mds->get_mds_map()->get_fs_name();
-    std::string path;
-    make_path_string(path, true);
-    bool has_qtine_auth_caps = session->auth_caps.quarantine_access_in_caps(fs_name, path);
+    bool has_qtine_auth_caps = this->has_qtine_auth_caps(session);
 
     ecap.caps = valid ? get_caps_allowed_by_type(has_qtine_auth_caps, CAP_ANY) : CEPH_STAT_CAP_INODE;
     if (last == CEPH_NOSNAP || is_any_caps())

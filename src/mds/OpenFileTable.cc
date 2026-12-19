@@ -99,15 +99,25 @@ void OpenFileTable::get_ref(CInode *in, frag_t fg)
 				  (dn ? dn->get_name() : string()), in->d_type(), 1));
     ceph_assert(ret.second == true);
     in->state_set(CInode::STATE_TRACKEDBYOFT);
+    ret.first->second.client_writeable = in->state_test(CInode::STATE_CLIENTWRITEABLE);
 
     if (fg != -1U)
       ret.first->second.frags.insert(fg);
 
-    auto ret1 = dirty_items.emplace(in->ino(), (int)DIRTY_NEW);
-    if (!ret1.second) {
-      int omap_idx = ret1.first->second;
-      ceph_assert(omap_idx >= 0);
-      ret.first->second.omap_idx = omap_idx;
+    auto k = kept_anchors.find(in->ino());
+    if (k != kept_anchors.end() && k->second.anchor.omap_idx >= 0) {
+      // the kept anchor's key becomes this one's
+      ret.first->second.omap_idx = k->second.anchor.omap_idx;
+      k->second.anchor.omap_idx = -1;
+      --num_kept_keys;
+      dirty_items[in->ino()] = DIRTY_NEW;
+    } else {
+      auto ret1 = dirty_items.emplace(in->ino(), (int)DIRTY_NEW);
+      if (!ret1.second) {
+	int omap_idx = ret1.first->second;
+	ceph_assert(omap_idx >= 0);
+	ret.first->second.omap_idx = omap_idx;
+      }
     }
 
     in = pin;
@@ -154,8 +164,23 @@ void OpenFileTable::put_ref(CInode *in, frag_t fg)
     }
 
     int omap_idx = p->second.omap_idx;
+    auto k = omap_idx >= 0 ? kept_anchors.find(in->ino()) : kept_anchors.end();
+    if (k != kept_anchors.end() &&
+	(k->second.anchor.dirino != p->second.dirino ||
+	 k->second.anchor.d_name != p->second.d_name))
+      k = kept_anchors.end();
     anchor_map.erase(p);
     in->state_clear(CInode::STATE_TRACKEDBYOFT);
+
+    if (k != kept_anchors.end()) {
+      ceph_assert(k->second.anchor.omap_idx < 0);
+      k->second.anchor.omap_idx = omap_idx;
+      ++num_kept_keys;
+      dirty_items[in->ino()] = DIRTY_UNDEF;
+      in = pin;
+      fg = -1U;
+      continue;
+    }
 
     auto ret = dirty_items.emplace(in->ino(), omap_idx);
     if (!ret.second) {
@@ -199,6 +224,98 @@ void OpenFileTable::remove_dirfrag(CDir *dir)
   ceph_assert(dir->state_test(CDir::STATE_TRACKEDBYOFT));
   dir->state_clear(CDir::STATE_TRACKEDBYOFT);
   put_ref(dir->get_inode(), dir->get_frag());
+}
+
+void OpenFileTable::notify_clientwriteable(CInode *in)
+{
+  auto p = anchor_map.find(in->ino());
+  if (p == anchor_map.end())
+    return;
+  bool writeable = in->state_test(CInode::STATE_CLIENTWRITEABLE);
+  if (p->second.client_writeable == writeable)
+    return;
+  dout(10) << __func__ << " " << writeable << " " << *in << dendl;
+  p->second.client_writeable = writeable;
+  dirty_items.emplace(in->ino(), (int)DIRTY_UNDEF);
+}
+
+const RecoveredAnchor *OpenFileTable::get_loaded_anchor(inodeno_t ino) const
+{
+  auto p = loaded_anchor_map.find(ino);
+  return p == loaded_anchor_map.end() ? nullptr : &p->second;
+}
+
+// keep a loaded anchor, and those of its ancestors that are not in anchor_map
+void OpenFileTable::keep_anchor(inodeno_t ino)
+{
+  KeptAnchor *child = nullptr;
+  while (ino != inodeno_t(0) && !anchor_map.count(ino)) {
+    auto k = kept_anchors.find(ino);
+    if (k != kept_anchors.end()) {
+      k->second.nref++;
+      if (child)
+	child->parent = ino;
+      else
+	k->second.self = true;
+      return;
+    }
+    auto q = loaded_anchor_map.find(ino);
+    if (q == loaded_anchor_map.end())
+      return;
+    auto& ka = kept_anchors[ino];
+    ka.anchor = q->second;
+    ka.nref = 1;
+    if (child)
+      child->parent = ino;
+    else
+      ka.self = true;
+    ++num_kept_keys;
+    child = &ka;
+    ino = q->second.dirino;
+  }
+}
+
+void OpenFileTable::put_kept_anchor(inodeno_t ino)
+{
+  while (ino != inodeno_t(0)) {
+    auto k = kept_anchors.find(ino);
+    ceph_assert(k != kept_anchors.end());
+    ceph_assert(k->second.nref > 0);
+    if (--k->second.nref)
+      return;
+    if (k->second.anchor.omap_idx >= 0) {
+      dirty_items[ino] = k->second.anchor.omap_idx;
+      --num_kept_keys;
+    }
+    ino = k->second.parent;
+    kept_anchors.erase(k);
+  }
+}
+
+// the deferred caps of ino are attached or gone
+void OpenFileTable::release_kept_anchor(inodeno_t ino)
+{
+  auto k = kept_anchors.find(ino);
+  if (k == kept_anchors.end() || !k->second.self)
+    return;
+  dout(10) << __func__ << " " << ino << dendl;
+  k->second.self = false;
+  put_kept_anchor(ino);
+}
+
+// a kept anchor that no longer says where the inode is goes away
+void OpenFileTable::notify_kept_link(CInode *in, CDentry *dn)
+{
+  auto k = kept_anchors.find(in->ino());
+  if (k == kept_anchors.end() || k->second.anchor.omap_idx < 0)
+    return;
+  if (k->second.anchor.dirino == dn->get_dir()->ino() &&
+      k->second.anchor.d_name == dn->get_name())
+    return;
+  dout(10) << __func__ << " " << *in << " moved, dropping its kept anchor" << dendl;
+  dirty_items[in->ino()] = k->second.anchor.omap_idx;
+  k->second.anchor.omap_idx = -1;
+  --num_kept_keys;
 }
 
 void OpenFileTable::notify_link(CInode *in)
@@ -252,16 +369,20 @@ void OpenFileTable::_reset_states() {
   journal_state = JOURNAL_NONE;
   loaded_journals.clear();
   loaded_anchor_map.clear();
+  kept_anchors.clear();
+  num_kept_keys = 0;
+  writeable_flags_valid = true;
 }
 
 void OpenFileTable::_encode_header(bufferlist &bl, int j_state)
 {
   std::string_view magic = CEPH_FS_ONDISK_MAGIC;
   encode(magic, bl);
-  ENCODE_START(1, 1, bl);
+  ENCODE_START(2, 1, bl);
   encode(omap_version, bl);
   encode(omap_num_objs, bl);
   encode((__u8)j_state, bl);
+  encode(writeable_flags_valid, bl);
   ENCODE_FINISH(bl);
 }
 
@@ -295,9 +416,12 @@ void OpenFileTable::_commit_finish(int r, uint64_t log_seq, MDSContext *fin)
   ceph_assert(log_seq >= committed_log_seq);
   committed_log_seq = log_seq;
   num_pending_commit--;
+  // anchor_map and the kept anchors are on disk now, flags included
+  writeable_flags_valid = true;
 
   {
-    auto last = waiting_for_commit.upper_bound(log_seq);
+    // segments before log_seq are covered
+    auto last = waiting_for_commit.lower_bound(log_seq);
     for (auto it = waiting_for_commit.begin(); it != last; it++) {
       finish_contexts(g_ceph_context, it->second);
     }
@@ -510,8 +634,21 @@ void OpenFileTable::commit(MDSContext *c, uint64_t log_seq, int op_prio)
     char key[32];
     int len = snprintf(key, sizeof(key), "%llx", (unsigned long long)ino.val);
 
-    int omap_idx;
+    const Anchor *anchor = nullptr;
     if (p != anchor_map.end()) {
+      anchor = &p->second;
+    } else if (state == DIRTY_UNDEF) {
+      // a kept anchor took its key back from a removed one
+      auto k = kept_anchors.find(ino);
+      ceph_assert(k != kept_anchors.end());
+      ceph_assert(k->second.anchor.omap_idx >= 0);
+      anchor = &k->second.anchor;
+    }
+
+    int omap_idx;
+    if (p == anchor_map.end() && anchor) {
+      omap_idx = anchor->omap_idx;
+    } else if (p != anchor_map.end()) {
       omap_idx = p->second.omap_idx;
       if (omap_idx < 0) {
 	ceph_assert(state == DIRTY_NEW);
@@ -548,9 +685,9 @@ void OpenFileTable::commit(MDSContext *c, uint64_t log_seq, int op_prio)
       journal_func(omap_idx);
       ctl.write_size = 0;
     }
-    if (p != anchor_map.end()) {
+    if (anchor) {
       bufferlist bl;
-      encode(p->second, bl);
+      encode(*anchor, bl);
       encode((__u32)0, bl); // frags set was encoded here
 
       ctl.write_size += bl.length() + len + 2 * sizeof(__u32);
@@ -565,6 +702,16 @@ void OpenFileTable::commit(MDSContext *c, uint64_t log_seq, int op_prio)
 
   if (first_commit) {
     for (auto& [ino, anchor] : loaded_anchor_map) {
+      if (anchor.d_type != DT_DIR &&
+	  mds->mdcache->is_deferred_anchor(ino, anchor.dirino, anchor.d_name))
+	keep_anchor(ino);
+    }
+    if (!kept_anchors.empty())
+      dout(1) << __func__ << ": keeping " << kept_anchors.size()
+	      << " anchors of inodes with deferred caps" << dendl;
+    for (auto& [ino, anchor] : loaded_anchor_map) {
+      if (kept_anchors.count(ino))
+	continue;
       char key[32];
       int len = snprintf(key, sizeof(key), "%llx", (unsigned long long)ino.val);
 
@@ -599,7 +746,7 @@ void OpenFileTable::commit(MDSContext *c, uint64_t log_seq, int op_prio)
       if (omap_num_items[i] > 0)
 	used_objs = i + 1;
     }
-    ceph_assert(total_items == anchor_map.size());
+    ceph_assert(total_items == anchor_map.size() + num_kept_keys);
     // adjust omap object count
     if (used_objs < omap_num_objs) {
       omap_num_objs = used_objs;
@@ -740,7 +887,9 @@ void OpenFileTable::_recover_finish(int r)
     derr << __func__ << " got " << cpp_strerror(r) << dendl;
     _reset_states();
   } else {
-    dout(10) << __func__ << ": load complete" << dendl;
+    dout(1) << __func__ << ": load complete, " << loaded_anchor_map.size()
+	    << " anchors" << (writeable_flags_valid ? "" : ", writeable flags unknown")
+	    << dendl;
   }
 
   journal_state = JOURNAL_NONE;
@@ -819,6 +968,7 @@ void OpenFileTable::_load_finish(int op_r, int header_r, int values_r,
       version_t version;
       unsigned num_objs;
       __u8 jstate;
+      bool flags_valid = false;
 
       if (header_bl.length() == 13) {
 	// obsolete format.
@@ -833,10 +983,12 @@ void OpenFileTable::_load_finish(int op_r, int header_r, int values_r,
 	  throw buffer::malformed_input(css->str());
 	}
 
-	DECODE_START(1, p);
+	DECODE_START(2, p);
 	decode(version, p);
 	decode(num_objs, p);
 	decode(jstate, p);
+	if (struct_v >= 2)
+	  decode(flags_valid, p);
 	DECODE_FINISH(p);
       }
 
@@ -854,9 +1006,11 @@ void OpenFileTable::_load_finish(int op_r, int header_r, int values_r,
       if (version > omap_version) {
 	omap_version = version;
 	journal_state = jstate;
+	writeable_flags_valid = flags_valid;
       } else if (version == omap_version) {
 	if (jstate > journal_state)
 	  journal_state = jstate;
+	writeable_flags_valid = writeable_flags_valid && flags_valid;
       }
 
       // Object headers are not updated atomically. A commit that changes
@@ -996,7 +1150,9 @@ void OpenFileTable::_load_finish(int op_r, int header_r, int values_r,
 
   journal_state = JOURNAL_NONE;
   err = 0;
-  dout(10) << __func__ << ": load complete" << dendl;
+  dout(1) << __func__ << ": load complete, " << loaded_anchor_map.size()
+	  << " anchors" << (writeable_flags_valid ? "" : ", writeable flags unknown")
+	  << dendl;
 out:
 
   if (err < 0)
@@ -1078,6 +1234,7 @@ void OpenFileTable::_open_ino_finish(inodeno_t ino, int r)
 	_prefetch_inodes();
       }
     } else if (prefetch_state == FILE_INODES) {
+      dout(1) << "prefetch done" << dendl;
       prefetch_state = DONE;
       logseg_destroyed_inos.clear();
       destroyed_inos_set.clear();
@@ -1133,6 +1290,7 @@ void OpenFileTable::_prefetch_dirfrags()
     }
   }
 
+  dout(1) << __func__ << ": fetching " << fetch_queue.size() << " dirfrags" << dendl;
   MDSGatherBuilder gather(g_ceph_context);
   int num_opening_dirfrags = 0;
   for (const auto& dir : fetch_queue) {
@@ -1181,6 +1339,7 @@ void OpenFileTable::_prefetch_inodes()
 
   mdcache->open_ino_batch_start();
 
+  unsigned num_skipped = 0;
   for (auto& [ino, anchor] : loaded_anchor_map) {
     if (destroyed_inos_set.count(ino))
 	continue;
@@ -1198,7 +1357,14 @@ void OpenFileTable::_prefetch_inodes()
     } else {
       if (prefetch_state != FILE_INODES)
 	continue;
-      // load all file inodes for MDCache::identify_files_to_recover()
+      // load file inodes for MDCache::identify_files_to_recover(); with
+      // deferred caps, only those a writer may hold a client range on
+      // and those whose reconnected caps are loaded anyway
+      if (mdcache->is_deferring_caps() && writeable_flags_valid &&
+	  !anchor.client_writeable && !mdcache->rejoin_has_cap_reconnect(ino)) {
+	num_skipped++;
+	continue;
+      }
     }
     CInode *in = mdcache->get_inode(ino);
     if (in)
@@ -1222,6 +1388,8 @@ void OpenFileTable::_prefetch_inodes()
 
   mdcache->open_ino_batch_submit();
 
+  dout(1) << __func__ << " state " << prefetch_state << ": opening "
+	  << num_opening_inodes - 1 << " inodes, skipped " << num_skipped << dendl;
   _open_ino_finish(inodeno_t(0), 0);
 }
 
