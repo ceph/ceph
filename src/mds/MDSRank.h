@@ -282,6 +282,10 @@ class MDSRank {
     // >>>
     void suicide();
     void respawn();
+    // stop only this daemon if possible, else respawn(); may return
+    void restart();
+    std::function<void()> restart_hook;
+    bool can_restart_alone() const;
     // <<<
 
     /**

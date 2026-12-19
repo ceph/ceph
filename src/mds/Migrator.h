@@ -201,6 +201,9 @@ public:
   // send the IMPORT of a cap imported lazily before anything else about it
   void flush_lazy_cap_import(CInode *in, Capability *cap);
   void drain_lazy_cap_imports();
+  // no co-located export or lazy cap import in the process within the route ttl
+  static bool colocated_quiet();
+  static void mark_colocated_busy();
   // on the exporter: ask the rank an inode moved to, whose clients may not
   // know yet, to tell this client about its cap now
   bool route_lazy_cap(inodeno_t ino, client_t client, bool sync=false);

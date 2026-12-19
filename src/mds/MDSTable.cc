@@ -168,7 +168,7 @@ void MDSTable::load_2(int r, bufferlist& bl, Context *onfinish)
   ceph_assert(is_opening());
   state = STATE_ACTIVE;
   if (r == -EBLOCKLISTED) {
-    mds->respawn();
+    mds->restart();
     return;
   }
   if (r < 0) {

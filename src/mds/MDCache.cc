@@ -179,6 +179,10 @@ namespace {
 // all ranks in this process share the mds_co mempool
 std::atomic<unsigned> process_caches{0};
 std::atomic<uint64_t> process_cache_items{0};
+// mds_co bytes of ranks that were shut down but not deleted
+std::atomic<uint64_t> process_left_bytes{0};
+// caches in the process, including those of ranks shut down
+std::atomic<unsigned> process_cache_objects{0};
 }
 
 MDCache::MDCache(MDSRank *m, PurgeQueue &purge_queue_) :
@@ -193,6 +197,7 @@ MDCache::MDCache(MDSRank *m, PurgeQueue &purge_queue_) :
   quiesce_sleep(g_conf().get_val<std::chrono::milliseconds>("mds_cache_quiesce_sleep"))
 {
   ++process_caches;
+  ++process_cache_objects;
   migrator.reset(new Migrator(mds, this));
 
   max_dir_commit_size = g_conf()->mds_dir_max_commit_size ?
@@ -225,8 +230,9 @@ MDCache::MDCache(MDSRank *m, PurgeQueue &purge_queue_) :
 
 MDCache::~MDCache() 
 {
-  process_cache_items -= cache_items;
-  --process_caches;
+  leave_process_budget();
+  process_left_bytes -= left_bytes;
+  --process_cache_objects;
   if (logger) {
     mds->cct->get_perfcounters_collection()->remove(logger.get());
   }
@@ -234,9 +240,29 @@ MDCache::~MDCache()
     upkeeper.join();
 }
 
+void MDCache::leave_process_budget()
+{
+  if (!in_process_budget)
+    return;
+  in_process_budget = false;
+  process_cache_items -= cache_items;
+  --process_caches;
+}
+
+bool MDCache::can_leave_cache_behind() const
+{
+  uint64_t limit =
+    g_conf().get_val<Option::size_t>("mds_process_cache_memory_limit");
+  if (limit == 0)
+    limit = g_conf().get_val<Option::size_t>("mds_cache_memory_limit");
+  return process_left_bytes + cache_size() <= limit;
+}
+
 uint64_t MDCache::cache_size() const
 {
   uint64_t bytes = mempool::get_pool(mempool::mds_co::id).allocated_bytes();
+  uint64_t left = process_left_bytes;
+  bytes = bytes > left ? bytes - left : 0;
   unsigned caches = process_caches;
   if (caches <= 1)
     return bytes;
@@ -251,6 +277,8 @@ uint64_t MDCache::cache_size() const
 
 void MDCache::update_cache_share()
 {
+  if (!in_process_budget)
+    return;
   uint64_t n = lru.lru_get_size() + bottom_lru.lru_get_size();
   if (n >= cache_items)
     process_cache_items += n - cache_items;
@@ -368,6 +396,12 @@ void MDCache::log_stat()
 
 bool MDCache::shutdown()
 {
+  // until this cache is deleted, its memory is not the other ranks'
+  if (in_process_budget && process_caches > 1) {
+    left_bytes = cache_size();
+    process_left_bytes += left_bytes;
+  }
+  leave_process_budget();
   {
     std::scoped_lock lock(upkeep_mutex);
     upkeep_trim_shutdown = true;
@@ -8285,7 +8319,7 @@ void MDCache::check_memory_usage()
   update_cache_share();
 
   // check client caps; CInode::count() covers every rank in the process
-  if (process_caches == 1)
+  if (process_cache_objects == 1)
     ceph_assert(CInode::count() == inode_map.size() + snap_inode_map.size() + num_shadow_inodes);
   double caps_per_inode = 0.0;
   if (CInode::count())

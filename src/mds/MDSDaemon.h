@@ -17,6 +17,7 @@
 #define CEPH_MDS_H
 
 #include <string_view>
+#include <thread>
 
 #include "common/admin_finisher.h" // for asok_finisher
 #include "common/LogClient.h"
@@ -79,6 +80,12 @@ class MDSDaemon : public Dispatcher {
 
   int orig_argc;
   const char **orig_argv;
+
+  // several daemons in the process: restart() replaces only this one
+  bool restart_alone = false;
+  void restart();
+  bool is_restarting() const { return restart_thread.joinable(); }
+  void join_restart_thread() { restart_thread.join(); }
 
 
  protected:
@@ -154,6 +161,7 @@ class MDSDaemon : public Dispatcher {
   bool parse_caps(const AuthCapsInfo&, MDSAuthCaps&);
 
   mono_time starttime = mono_clock::zero();
+  std::thread restart_thread;
 };
 
 #endif

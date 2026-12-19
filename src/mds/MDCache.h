@@ -245,6 +245,8 @@ class MDCache {
   }
   uint64_t cache_size(void) const;
   void update_cache_share();
+  // whether the process can keep this cache if it is shut down, not deleted
+  bool can_leave_cache_behind() const;
   bool cache_overfull(void) const {
     return cache_size() > cache_memory_limit*cache_health_threshold;
   }
@@ -1196,6 +1198,9 @@ private:
 
   // dentries in this rank's LRUs, as last added to the process total
   uint64_t cache_items = 0;
+  bool in_process_budget = true;
+  uint64_t left_bytes = 0;
+  void leave_process_budget();
 
   // -- my cache --
   LRU lru;   // dentry lru for expiring items from cache

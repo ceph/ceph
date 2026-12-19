@@ -20,7 +20,9 @@
 
 #include <iostream>
 #include <memory>
+#include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <fmt/format.h>
@@ -36,6 +38,7 @@
 #include "common/debug.h"
 #include "common/strtol.h"
 #include "common/numa.h"
+#include "common/perf_counters_collection.h"
 
 #include "mon/MonMap.h"
 #include "mds/MDSDaemon.h"
@@ -122,12 +125,22 @@ struct MDSInstance {
   std::unique_ptr<MonClient> monc;
   MDSDaemon *mds = nullptr;
   std::unique_ptr<ConfigForwarder> conf_fwd;
+  // perf counters of the context before the daemon added its own
+  std::set<PerfCounters*> counters_before;
+  std::thread runner;
 };
 static std::vector<MDSInstance> instances;
+// guards the daemon and messenger pointers of instances, and stopping
+static ceph::mutex instances_lock = ceph::make_mutex("ceph_mds::instances");
+static bool process_stopping = false;
+static int orig_argc;
+static const char **orig_argv;
 
 
 static void handle_mds_signal(int signum)
 {
+  std::lock_guard l(instances_lock);
+  process_stopping = true;
   for (auto& i : instances) {
     if (i.mds)
       i.mds->handle_signal(signum);
@@ -211,6 +224,90 @@ static Messenger *make_messenger(CephContext *cct)
     return nullptr;
   }
   return msgr;
+}
+
+static std::set<PerfCounters*> registered_counters(CephContext *cct)
+{
+  std::set<PerfCounters*> counters;
+  cct->get_perfcounters_collection()->with_counters([&](const auto& m) {
+    for (const auto& [path, ref] : m)
+      counters.insert(ref.perf_counters);
+  });
+  return counters;
+}
+
+static MDSDaemon *make_daemon(MDSInstance& i, ceph::async::io_context_pool& ctxpool)
+{
+  i.counters_before = registered_counters(i.cct);
+  i.msgr->start();
+  auto mds = new MDSDaemon(i.cct->_conf->name.get_id(), i.msgr, i.monc.get(),
+                           ctxpool);
+  // in case we have to respawn...
+  mds->orig_argc = orig_argc;
+  mds->orig_argv = orig_argv;
+  mds->restart_alone = instances.size() > 1;
+  return mds;
+}
+
+// wait for the daemon to stop; if it restarts alone, start a new one
+static void run_instance(MDSInstance& i, ceph::async::io_context_pool& ctxpool)
+{
+  while (true) {
+    i.msgr->wait();
+    MDSDaemon *old = i.mds;
+    {
+      std::lock_guard l(old->mds_lock);
+      if (!old->is_restarting())
+        return;
+    }
+    old->join_restart_thread();
+    old->mds_lock.lock();
+    old->mds_lock.unlock();
+
+    std::unique_lock l(instances_lock);
+    if (process_stopping)
+      return;
+    Messenger *old_msgr = i.msgr;
+    auto old_monc = std::move(i.monc);
+    i.mds = nullptr;
+    i.msgr = nullptr;
+    l.unlock();
+
+    std::string name = i.cct->_conf->name.to_str();
+    if (old->is_clean_shutdown()) {
+      delete old;
+      delete old_msgr;
+      old_monc.reset();
+    } else {
+      // a failed rank's cache cannot be freed: keep it, minus its counters
+      auto now = registered_counters(i.cct);
+      for (auto c : now) {
+        if (!i.counters_before.count(c))
+          i.cct->get_perfcounters_collection()->remove(c);
+      }
+      (void)old_monc.release();
+      dout(0) << name << ": left the stopped rank's cache behind" << dendl;
+    }
+
+    Messenger *msgr = make_messenger(i.cct);
+    auto monc = std::make_unique<MonClient>(i.cct, ctxpool);
+    if (!msgr || monc->build_initial_monmap() < 0) {
+      derr << name << ": cannot start again" << dendl;
+      delete msgr;
+      return;
+    }
+    i.msgr = msgr;
+    i.monc = std::move(monc);
+    MDSDaemon *mds = make_daemon(i, ctxpool);
+    dout(0) << name << ": starting again at " << msgr->get_myaddrs() << dendl;
+    if (mds->init() < 0) {
+      derr << name << ": failed to start again" << dendl;
+    }
+    l.lock();
+    i.mds = mds;
+    if (process_stopping)
+      mds->handle_signal(SIGTERM);
+  }
 }
 
 int main(int argc, const char **argv)
@@ -333,14 +430,10 @@ int main(int argc, const char **argv)
   global_init_chdir(g_ceph_context);
 
   // start mds
-  for (auto& i : instances) {
-    i.msgr->start();
-    i.mds = new MDSDaemon(i.cct->_conf->name.get_id(), i.msgr, i.monc.get(),
-                          ctxpool);
-    // in case we have to respawn...
-    i.mds->orig_argc = argc;
-    i.mds->orig_argv = argv;
-  }
+  orig_argc = argc;
+  orig_argv = argv;
+  for (auto& i : instances)
+    i.mds = make_daemon(i, ctxpool);
 
   if (g_conf()->daemonize) {
     global_init_postfork_finish(g_ceph_context);
@@ -366,7 +459,9 @@ int main(int argc, const char **argv)
     kill(getpid(), SIGTERM);
 
   for (auto& i : instances)
-    i.msgr->wait();
+    i.runner = std::thread(run_instance, std::ref(i), std::ref(ctxpool));
+  for (auto& i : instances)
+    i.runner.join();
 
   unregister_async_signal_handler(SIGHUP, handle_mds_sighup);
   unregister_async_signal_handler(SIGINT, handle_mds_signal);
@@ -378,8 +473,10 @@ int main(int argc, const char **argv)
   // yuck: grab the mds lock, so we can be sure that whoever in *mds
   // called shutdown finishes what they were doing.
   for (auto& i : instances) {
-    i.mds->mds_lock.lock();
-    i.mds->mds_lock.unlock();
+    if (i.mds) {
+      i.mds->mds_lock.lock();
+      i.mds->mds_lock.unlock();
+    }
   }
 
   pidfile_remove();
@@ -387,7 +484,7 @@ int main(int argc, const char **argv)
   // only delete if it was a clean shutdown (to aid memory leak
   // detection, etc.).  don't bother if it was a suicide.
   for (auto& i : instances) {
-    if (i.mds->is_clean_shutdown()) {
+    if (i.mds && i.mds->is_clean_shutdown()) {
       delete i.mds;
       delete i.msgr;
       i.monc.reset();

@@ -493,6 +493,24 @@ std::shared_ptr<LocalExportBundle> take_local_export(const local_export_key& k)
 }
 }
 
+namespace {
+// until when a co-located export assumes the ranks of the process fail together
+std::atomic<ceph::coarse_mono_clock::rep> colocated_busy_until{0};
+}
+
+void Migrator::mark_colocated_busy()
+{
+  auto until = ceph::coarse_mono_clock::now() + ceph::make_timespan(
+    g_conf().get_val<double>("mds_export_colocated_lazy_caps_route_ttl"));
+  colocated_busy_until = until.time_since_epoch().count();
+}
+
+bool Migrator::colocated_quiet()
+{
+  return ceph::coarse_mono_clock::now().time_since_epoch().count() >
+         colocated_busy_until;
+}
+
 void Migrator::export_cancel_finish(export_state_iterator& it)
 {
   CDir *dir = it->first;
@@ -1785,8 +1803,10 @@ void Migrator::export_go_synced(CDir *dir, uint64_t tid)
   if (g_conf().get_val<bool>("mds_export_colocated_by_reference") &&
       mds->is_colocated(dest)) {
     local = std::make_shared<LocalExportBundle>();
+    // a stopping rank leaves before the importer could announce the caps
     local->lazy_caps = it->second.lazy_caps =
-      g_conf().get_val<bool>("mds_export_colocated_lazy_caps");
+      g_conf().get_val<bool>("mds_export_colocated_lazy_caps") &&
+      !mds->is_stopping();
     req->local = true;
   }
   encoding_local = local.get();
@@ -1803,6 +1823,7 @@ void Migrator::export_go_synced(CDir *dir, uint64_t tid)
     std::lock_guard l(local_exports_lock);
     local_exports[{mds->get_metadata_pool(), mds->get_nodeid(),
                    dir->dirfrag(), it->second.tid}] = std::move(local);
+    mark_colocated_busy();
   }
   encode(exported_client_map, req->client_map, mds->mdsmap->get_up_features());
   encode(exported_client_metadata_map, req->client_map);
@@ -2418,6 +2439,8 @@ void Migrator::export_finish(CDir *dir)
   MDSContext::vec finished;
   finish_export_dir(dir, it->second.peer,
 		    it->second.peer_imported, finished, &num_dentries);
+  if (it->second.lazy_caps || it->second.num_moved)
+    mark_colocated_busy();
   if (it->second.lazy_caps && !it->second.moved_caps.empty()) {
     auto now = ceph::coarse_mono_clock::now();
     expire_lazy_cap_routes(now);
@@ -3823,6 +3846,7 @@ void Migrator::flush_lazy_cap_import(CInode *in, Capability *cap)
 void Migrator::drain_lazy_cap_imports()
 {
   lazy_cap_drain_queued = false;
+  mark_colocated_busy();
   uint64_t batch =
     g_conf().get_val<uint64_t>("mds_export_colocated_lazy_caps_batch");
   auto end = ceph::mono_clock::now() + ceph::make_timespan(

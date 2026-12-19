@@ -130,7 +130,7 @@ class C_MDL_WriteError : public MDSIOContextBase {
     // g_conf()->mds_action_on_write_error.
     if (r == -EBLOCKLISTED) {
       derr << "we have been blocklisted (fenced), respawning..." << dendl;
-      mds->respawn();
+      mds->restart();
     } else {
       derr << "unhandled error " << cpp_strerror(r) << ", shutting down..." << dendl;
       // Although it's possible that this could be something transient,

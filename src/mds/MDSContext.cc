@@ -123,7 +123,7 @@ void MDSIOContextBase::complete_locked(int r) {
   // respawn it.
   if (r == -EBLOCKLISTED || r == -ETIMEDOUT) {
     derr << "MDSIOContextBase: failed with " << r << ", restarting..." << dendl;
-    mds->respawn();
+    mds->restart();
   } else {
     MDSContext::complete(r);
   }

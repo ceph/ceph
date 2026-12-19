@@ -487,9 +487,9 @@ MDSRank::MDSRank(
     boost::asio::io_context& ioc) :
     cct(msgr->cct), mds_lock(mds_lock_), clog(clog_),
     timer(timer_), mdsmap(mdsmap_),
-    objecter(new Objecter(g_ceph_context, msgr, monc_, ioc)),
+    objecter(new Objecter(msgr->cct, msgr, monc_, ioc)),
     damage_table(whoami_), sessionmap(this),
-    op_tracker(g_ceph_context, g_conf()->mds_enable_op_tracker,
+    op_tracker(msgr->cct, g_conf()->mds_enable_op_tracker,
                g_conf()->osd_num_op_tracker_shard),
     phase_tracker(msgr->cct, mds_lock_),
     progress_thread(this), whoami(whoami_),
@@ -892,6 +892,11 @@ void MDSRankDispatcher::shutdown()
 
   dout(1) << __func__ << ": shutting down rank " << whoami << dendl;
 
+  {
+    std::lock_guard l(colocated_lock);
+    colocated_ranks.erase(this);
+  }
+
   g_conf().remove_observer(this);
 
   timer.shutdown();
@@ -936,6 +941,9 @@ void MDSRankDispatcher::shutdown()
 
   // the quiesce db membership is
   // managed by the mds map update, no need to address that here
+  // a daemon restarted alone may never be deleted
+  if (quiesce_db_manager)
+    quiesce_db_manager->shutdown();
   if (quiesce_agent) {
     // reset any tracked roots
     quiesce_agent->shutdown();
@@ -1017,6 +1025,21 @@ void MDSRank::respawn()
   }
 }
 
+void MDSRank::restart()
+{
+  if (restart_hook)
+    restart_hook();
+  else
+    respawn();
+}
+
+bool MDSRank::can_restart_alone() const
+{
+  // false if co-located peers assume we fail together, or the cache is too big
+  return Migrator::colocated_quiet() &&
+         mdcache->can_leave_cache_behind();
+}
+
 void MDSRank::abort(std::string_view msg)
 {
   monc->flush_log();
@@ -1055,7 +1078,7 @@ void MDSRank::handle_write_error(int err)
 {
   if (err == -EBLOCKLISTED) {
     derr << "we have been blocklisted (fenced), respawning..." << dendl;
-    respawn();
+    restart();
     return;
   }
 

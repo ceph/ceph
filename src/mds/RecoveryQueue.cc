@@ -192,7 +192,7 @@ void RecoveryQueue::_recovered(CInode *in, int r, uint64_t size, utime_t mtime)
   if (r != 0) {
     dout(0) << "recovery error! " << r << dendl;
     if (r == -EBLOCKLISTED) {
-      mds->respawn();
+      mds->restart();
       return;
     } else {
       // Something wrong on the OSD side trying to recover the size
