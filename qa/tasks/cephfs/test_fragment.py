@@ -433,7 +433,7 @@ for (killpoint, rank) in DIRFRAG_KILLPOINTS:
 
 class TestRootDirfrags(CephFSTestCase):
     """
-    A fragmented root directory. The MDS can split and merge
+    A fragmented root directory with no drain. The MDS can split and merge
     the root, and export a dirfrag of the root, only when the MDSMap has the
     incompat feature 13 "fragmented root directory".
 

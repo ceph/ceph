@@ -639,24 +639,24 @@ def client_asok_answers(mount, timeout=30):
 def check_lookup_with_no_up_rank(test, mount, stop_ranks):
     """
     That a lookup does not loop with the client_lock held when the client
-    chooses a rank that has stopped from its replica map and no rank is
-    up.
+    chooses a rank that has stopped (or drained) from its replica map and
+    no rank is up.
 
     The replica map of a directory has the auth rank and the ranks with a
     replica. Pin /repmap to rank 1 and /repmap/sub to rank 2: rank 1 keeps
     a replica of the dirfrag of /repmap/sub, so a reply of rank 2 gives the
     client the replica map {1, 2} with no rank that can come back. Then
-    stop_ranks() stops ranks 1 and 2, and "fs fail" leaves no rank up. A
-    lookup in /repmap/sub chooses rank 1 or 2 from the replica map. Before
-    the fix, the client then looped with no wait: it did not process the
-    next MDSMap, its admin socket did not answer, and the lookup did not
+    stop_ranks() stops or drains ranks 1 and 2, and "fs fail" leaves no rank
+    up. A lookup in /repmap/sub chooses rank 1 or 2 from the replica map.
+    Before the fix, the client then looped with no wait: it did not process
+    the next MDSMap, its admin socket did not answer, and the lookup did not
     end.
 
-    The test shows the rule that removes a stopped rank from the replica
-    map. The client removes ranks 1 and 2, chooses rank 0 from the caps of
-    the directory, and waits for an MDSMap in which rank 0 is active. The
-    test does not reach the wait for a target rank that has stopped when
-    no rank is up (Client::make_request()).
+    The test shows the rule that removes a stopped (or drained) rank from
+    the replica map. The client removes ranks 1 and 2, chooses rank 0 from
+    the caps of the directory, and waits for an MDSMap in which rank 0 is
+    active. The test does not reach the wait for a target rank that has
+    stopped when no rank is up (Client::make_request()).
 
     The file system must have 3 active ranks. The test uses the admin
     socket of ceph-fuse: it skips a mount that is not a FuseMount.
