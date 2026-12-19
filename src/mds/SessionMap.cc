@@ -106,6 +106,16 @@ SessionMap::~SessionMap()
   delete logger;
 }
 
+void SessionMap::discard()
+{
+  for (auto& [name, s] : session_map) {
+    s->item_session_list.remove_myself();
+    s->requests.clear_list();
+    s->put();
+  }
+  session_map.clear();
+}
+
 void SessionMap::register_perfcounters()
 {
   PerfCountersBuilder plb(mds->cct, "mds_sessions",

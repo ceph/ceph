@@ -1031,6 +1031,12 @@ void MDSDaemon::suicide()
   }
 }
 
+void MDSDaemon::discard_rank()
+{
+  if (mds_rank)
+    mds_rank->discard_state();
+}
+
 void MDSDaemon::restart()
 {
   ceph_assert(ceph_mutex_is_locked_by_me(mds_lock));

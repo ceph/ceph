@@ -179,8 +179,6 @@ namespace {
 // all ranks in this process share the mds_co mempool
 std::atomic<unsigned> process_caches{0};
 std::atomic<uint64_t> process_cache_items{0};
-// mds_co bytes of ranks that were shut down but not deleted
-std::atomic<uint64_t> process_left_bytes{0};
 // caches in the process, including those of ranks shut down
 std::atomic<unsigned> process_cache_objects{0};
 }
@@ -231,13 +229,124 @@ MDCache::MDCache(MDSRank *m, PurgeQueue &purge_queue_) :
 MDCache::~MDCache() 
 {
   leave_process_budget();
-  process_left_bytes -= left_bytes;
   --process_cache_objects;
   if (logger) {
     mds->cct->get_perfcounters_collection()->remove(logger.get());
   }
   if (upkeeper.joinable())
     upkeeper.join();
+}
+
+void MDCache::discard_cache()
+{
+  dout(1) << __func__ << " " << inode_map.size() << " inodes, "
+          << active_requests.size() << " requests" << dendl;
+  for (auto& [rid, mdr] : active_requests) {
+    mdr->item_session_request.remove_myself();
+    mdr->discard();
+  }
+  active_requests.clear();
+
+  std::vector<CInode*> inodes;
+  inodes.reserve(inode_map.size() + snap_inode_map.size());
+  for (auto& p : inode_map)
+    inodes.push_back(p.second);
+  for (auto& p : snap_inode_map)
+    inodes.push_back(p.second);
+
+  for (CInode *in : inodes) {
+    for (auto& [client, cap] : in->client_caps) {
+      while (!cap.lock_caches.empty()) {
+        MDLockCache *lc = cap.lock_caches.front();
+        lc->item_cap_lock_cache.remove_myself();
+        if (lc->items_lock) {
+          for (size_t i = 0; i < lc->locks.size(); ++i)
+            lc->items_lock[i].item_lock.remove_myself();
+        }
+        if (lc->items_dir) {
+          for (size_t i = 0; i < lc->auth_pinned_dirfrags.size(); ++i)
+            lc->items_dir[i].item_dir.remove_myself();
+        }
+        lc->discard();
+        lc->put();
+      }
+      cap.item_session_caps.remove_myself();
+      cap.item_snaprealm_caps.remove_myself();
+      cap.item_revoking_caps.remove_myself();
+      cap.item_client_revoking_caps.remove_myself();
+    }
+    in->client_caps.clear();
+  }
+
+  for (CInode *in : inodes) {
+    for (auto& [fg, dir] : in->dirfrags) {
+      for (auto& [key, dn] : dir->items) {
+        while (!dn->client_leases.empty()) {
+          ClientLease *l = &*dn->client_leases.begin();
+          l->item_lease.remove_myself();
+          l->item_session_lease.remove_myself();
+          dn->client_leases.erase(dn->client_leases.begin());
+          delete l;
+        }
+        dn->item_dirty.remove_myself();
+        dn->item_dir_dirty.remove_myself();
+        dn->item_stray.remove_myself();
+        dn->item_scrub.remove_myself();
+        dn->batch_ops.clear();
+        dn->discard_waiters();
+        delete dn;
+      }
+      dir->items.clear();
+      dir->item_dirty.remove_myself();
+      dir->item_new.remove_myself();
+      dir->item_scrub.remove_myself();
+      dir->dirty_rstat_inodes.clear_list();
+      dir->dirty_dentries.clear_list();
+      dir->lock_caches_with_auth_pins.clear_list();
+      dir->freezing_inodes.clear_list();
+      dir->pop_lru_subdirs.clear_list();
+      dir->discard_waiters();
+      delete dir;
+    }
+    in->dirfrags.clear();
+
+    in->dirty_rstat_item.remove_myself();
+    in->item_dirty.remove_myself();
+    in->item_caps.remove_myself();
+    in->item_open_file.remove_myself();
+    in->item_dirty_parent.remove_myself();
+    in->item_dirty_dirfrag_dir.remove_myself();
+    in->item_dirty_dirfrag_nest.remove_myself();
+    in->item_dirty_dirfrag_dirfragtree.remove_myself();
+    in->item_to_flush.remove_myself();
+    in->item_pop_lru.remove_myself();
+    in->item_freezing_inode.remove_myself();
+    in->item_scrub.remove_myself();
+    in->dirfragtreelock.discard();
+    in->filelock.discard();
+    in->nestlock.discard();
+    in->batch_ops.clear();
+    in->num_projected_srnodes = 0;
+    in->num_caps_notable = 0;
+    in->num_subtree_roots = 0;
+    in->num_exporting_dirs = 0;
+    if (in->snaprealm) {
+      in->snaprealm->parent = nullptr;
+      in->snaprealm->open_children.clear();
+    }
+    in->discard_waiters();
+  }
+  for (CInode *in : inodes)
+    delete in;
+
+  inode_map.clear();
+  snap_inode_map.clear();
+  base_inodes.clear();
+  subtrees.clear();
+  root = nullptr;
+  myin = nullptr;
+  for (auto& s : strays)
+    s = nullptr;
 }
 
 void MDCache::leave_process_budget()
@@ -249,20 +358,9 @@ void MDCache::leave_process_budget()
   --process_caches;
 }
 
-bool MDCache::can_leave_cache_behind() const
-{
-  uint64_t limit =
-    g_conf().get_val<Option::size_t>("mds_process_cache_memory_limit");
-  if (limit == 0)
-    limit = g_conf().get_val<Option::size_t>("mds_cache_memory_limit");
-  return process_left_bytes + cache_size() <= limit;
-}
-
 uint64_t MDCache::cache_size() const
 {
   uint64_t bytes = mempool::get_pool(mempool::mds_co::id).allocated_bytes();
-  uint64_t left = process_left_bytes;
-  bytes = bytes > left ? bytes - left : 0;
   unsigned caches = process_caches;
   if (caches <= 1)
     return bytes;
@@ -396,11 +494,6 @@ void MDCache::log_stat()
 
 bool MDCache::shutdown()
 {
-  // until this cache is deleted, its memory is not the other ranks'
-  if (in_process_budget && process_caches > 1) {
-    left_bytes = cache_size();
-    process_left_bytes += left_bytes;
-  }
   leave_process_budget();
   {
     std::scoped_lock lock(upkeep_mutex);

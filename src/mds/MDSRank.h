@@ -284,6 +284,8 @@ class MDSRank {
     void respawn();
     // stop only this daemon if possible, else respawn(); may return
     void restart();
+    // free the state of a rank that was shut down after a failure
+    void discard_state();
     std::function<void()> restart_hook;
     bool can_restart_alone() const;
     // <<<

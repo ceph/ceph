@@ -941,7 +941,6 @@ void MDSRankDispatcher::shutdown()
 
   // the quiesce db membership is
   // managed by the mds map update, no need to address that here
-  // a daemon restarted alone may never be deleted
   if (quiesce_db_manager)
     quiesce_db_manager->shutdown();
   if (quiesce_agent) {
@@ -1035,9 +1034,20 @@ void MDSRank::restart()
 
 bool MDSRank::can_restart_alone() const
 {
-  // false if co-located peers assume we fail together, or the cache is too big
-  return Migrator::colocated_quiet() &&
-         mdcache->can_leave_cache_behind();
+  // false if co-located peers assume we fail together
+  return Migrator::colocated_quiet();
+}
+
+void MDSRank::discard_state()
+{
+  ceph_assert(stopping);
+  mdcache->join_upkeeper();
+  std::lock_guard l(mds_lock);
+  MDSIOContextBase::untrack(this);
+  mdcache->discard_cache();
+  if (scrubstack)
+    scrubstack->discard();
+  sessionmap.discard();
 }
 
 void MDSRank::abort(std::string_view msg)

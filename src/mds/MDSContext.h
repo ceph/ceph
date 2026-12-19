@@ -110,6 +110,8 @@ public:
   static bool check_ios_in_flight(ceph::coarse_mono_time cutoff,
 				  std::string& slow_count,
 				  ceph::coarse_mono_time& oldest);
+  // stop tracking the IOs of a rank torn down; they never complete
+  static void untrack(MDSRank *mds);
 protected:
   // complete() for a caller that already holds mds_lock
   void complete_locked(int r);

@@ -67,6 +67,8 @@ class MDSDaemon : public Dispatcher {
    * such that deleting xlists doesn't assert.
    */
   bool is_clean_shutdown();
+  // free a rank that was shut down after a failure, so the daemon can be deleted
+  void discard_rank();
 
   /* Global MDS lock: every time someone takes this, they must
    * also check the `stopping` flag.  If stopping is true, you

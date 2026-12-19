@@ -305,6 +305,9 @@ class MDSCacheObject {
   // ordering
   virtual bool is_lt(const MDSCacheObject *r) const = 0;
 
+  // for a rank torn down: forget the waiters, which never run
+  void discard_waiters() { waiting.clear(); }
+
   // state
  protected:
   __u32 state = 0;     // state bits

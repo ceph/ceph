@@ -20,8 +20,8 @@
 
 #include <iostream>
 #include <memory>
-#include <set>
 #include <string>
+#include <set>
 #include <thread>
 #include <vector>
 
@@ -38,7 +38,6 @@
 #include "common/debug.h"
 #include "common/strtol.h"
 #include "common/numa.h"
-#include "common/perf_counters_collection.h"
 
 #include "mon/MonMap.h"
 #include "mds/MDSDaemon.h"
@@ -125,8 +124,6 @@ struct MDSInstance {
   std::unique_ptr<MonClient> monc;
   MDSDaemon *mds = nullptr;
   std::unique_ptr<ConfigForwarder> conf_fwd;
-  // perf counters of the context before the daemon added its own
-  std::set<PerfCounters*> counters_before;
   std::thread runner;
 };
 static std::vector<MDSInstance> instances;
@@ -226,19 +223,8 @@ static Messenger *make_messenger(CephContext *cct)
   return msgr;
 }
 
-static std::set<PerfCounters*> registered_counters(CephContext *cct)
-{
-  std::set<PerfCounters*> counters;
-  cct->get_perfcounters_collection()->with_counters([&](const auto& m) {
-    for (const auto& [path, ref] : m)
-      counters.insert(ref.perf_counters);
-  });
-  return counters;
-}
-
 static MDSDaemon *make_daemon(MDSInstance& i, ceph::async::io_context_pool& ctxpool)
 {
-  i.counters_before = registered_counters(i.cct);
   i.msgr->start();
   auto mds = new MDSDaemon(i.cct->_conf->name.get_id(), i.msgr, i.monc.get(),
                            ctxpool);
@@ -274,20 +260,11 @@ static void run_instance(MDSInstance& i, ceph::async::io_context_pool& ctxpool)
     l.unlock();
 
     std::string name = i.cct->_conf->name.to_str();
-    if (old->is_clean_shutdown()) {
-      delete old;
-      delete old_msgr;
-      old_monc.reset();
-    } else {
-      // a failed rank's cache cannot be freed: keep it, minus its counters
-      auto now = registered_counters(i.cct);
-      for (auto c : now) {
-        if (!i.counters_before.count(c))
-          i.cct->get_perfcounters_collection()->remove(c);
-      }
-      (void)old_monc.release();
-      dout(0) << name << ": left the stopped rank's cache behind" << dendl;
-    }
+    if (!old->is_clean_shutdown())
+      old->discard_rank();
+    delete old;
+    delete old_msgr;
+    old_monc.reset();
 
     Messenger *msgr = make_messenger(i.cct);
     auto monc = std::make_unique<MonClient>(i.cct, ctxpool);
