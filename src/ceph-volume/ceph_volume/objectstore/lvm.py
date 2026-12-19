@@ -261,6 +261,17 @@ class Lvm(BaseObjectStore):
         if not (disk.is_partition(device_name) or disk.is_device(device_name)):
             return None
 
+        # Partitions are consumed directly: no LV is created on them. The block
+        # LV must still record the partition PARTUUID, or `lvm activate` cannot
+        # restore block.db / block.wal. bluefs-bdev-expand then opens the data
+        # device as BlueFS DB and aborts decoding a non-super at offset 4096.
+        if disk.is_partition(device_name):
+            part_uuid = self.get_ptuuid(device_name)
+            tags[f"ceph.{device_type}_uuid"] = part_uuid
+            tags[f"ceph.{device_type}_device"] = device_name
+            self.tags.update(tags)
+            return device_name
+
         lv_type = f"osd-{device_type}"
         name_uuid = system.generate_uuid()
 
@@ -275,7 +286,7 @@ class Lvm(BaseObjectStore):
             "tags": tags,
         }
 
-        lv = None if disk.is_partition(device_name) else api.create_lv(**kwargs)
+        lv = api.create_lv(**kwargs)
 
         if lv is not None:
             tags.update(

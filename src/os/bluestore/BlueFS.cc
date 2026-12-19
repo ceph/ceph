@@ -1365,7 +1365,13 @@ int BlueFS::_open_super()
     return r;
 
   auto p = bl.cbegin();
-  decode(super, p);
+  try {
+    decode(super, p);
+  } catch (ceph::buffer::error& e) {
+    derr << __func__ << " failed to decode bluefs super: " << e.what()
+         << dendl;
+    return -EIO;
+  }
   {
     bufferlist t;
     t.substr_of(bl, 0, p.get_off());
