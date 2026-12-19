@@ -10,6 +10,7 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <unordered_map>
 
 class MonSession;
 struct Subscription;
@@ -53,6 +54,12 @@ public:
 
   bool preprocess_command(MonOpRequestRef op);
   bool prepare_command(MonOpRequestRef op);
+
+  static void format_entity_config(
+    const std::map<std::string, std::string, std::less<>>& config,
+    const std::unordered_map<std::string, ConfigMap::ValueSource>& src,
+    ceph::Formatter *f,
+    ceph::buffer::list *odata);
 
   void handle_get_config(MonOpRequestRef op);
 
