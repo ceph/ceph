@@ -3641,9 +3641,16 @@ void Locker::handle_client_caps(const cref_t<MClientCaps> &m)
   cap = head_in->get_client_cap(client);
   if (!cap) {
     dout(7) << "handle_client_caps no cap for client." << client << " on " << *head_in << dendl;
-    if (!head_in->is_auth())
-      mdcache->migrator->route_lazy_cap(m->get_ino(), client,
-                                        m->get_dirty() && (m->flags & MClientCaps::FLAG_SYNC));
+    if (!head_in->is_auth()) {
+      bool sync = m->get_dirty() && (m->flags & MClientCaps::FLAG_SYNC);
+      inodeno_t ino = m->get_ino();
+      // the client sends it again to the new auth without the sync flag
+      if (!mdcache->migrator->route_lazy_cap(ino, client, sync) && sync)
+        mds->call_colocated(head_in->authority().first,
+                            [ino, client](MDSRank *peer) {
+          peer->mdcache->migrator->kick_lazy_cap(ino, client, true);
+        });
+    }
     return;
   }  
   ceph_assert(cap);

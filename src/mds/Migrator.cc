@@ -83,7 +83,7 @@
 #include "common/config.h"
 
 
-#define dout_context g_ceph_context
+#define dout_context mds_dout_cct(mds)
 #define dout_subsys ceph_subsys_mds
 #undef dout_prefix
 #define dout_prefix *_dout << "mds." << mds->get_nodeid() << ".mig " << __func__ << " "
@@ -3340,6 +3340,8 @@ void Migrator::import_reverse_final(CDir *dir)
   if (it->second.colocated)
     colocated_release(1);
   import_state.erase(it);
+  if (import_state.empty())
+    lazy_cap_kicked.clear();
 
   // send pending import_maps?
   mdcache->maybe_send_pending_resolves();
@@ -3457,7 +3459,10 @@ void Migrator::import_finish(CDir *dir, bool notify, bool last)
 			    q->second.mseq - 1, it->second.peer});
 	  ceph_assert(added);
 	  cap->mark_lazy_import();
-	  lazy_cap_queue.emplace_back(in, q->first);
+	  if (lazy_cap_kicked.erase({in->ino(), q->first}))
+	    lazy_cap_queue.emplace_front(in, q->first);
+	  else
+	    lazy_cap_queue.emplace_back(in, q->first);
 	  in->get(CInode::PIN_IMPORTINGCAPS);
 	  continue;
 	}
@@ -3507,6 +3512,8 @@ void Migrator::import_finish(CDir *dir, bool notify, bool last)
   // clear import state (we're done!)
   MutationRef mut = it->second.mut;
   import_state.erase(it);
+  if (import_state.empty())
+    lazy_cap_kicked.clear();
 
   mds->mdlog->submit_entry(new EImportFinish(dir, true));
 
@@ -4005,6 +4012,8 @@ void Migrator::kick_lazy_cap(inodeno_t ino, client_t client, bool sync)
     double ttl = g_conf().get_val<double>("mds_export_colocated_lazy_caps_route_ttl");
     lazy_cap_sync[{ino, client}] =
       now + ceph::make_timespan(ttl);
+    // in case its update came first and waits in the log
+    mds->mdlog->flush();
   }
   CInode *in = mdcache->get_inode(ino);
   if (!in)
@@ -4012,6 +4021,8 @@ void Migrator::kick_lazy_cap(inodeno_t ino, client_t client, bool sync)
   Capability *cap = in->get_client_cap(client);
   if (cap && cap->is_lazy_import())
     flush_lazy_cap_import(in, cap);
+  else if (cap && cap->is_importing())
+    lazy_cap_kicked.emplace(ino, client);
 }
 
 // An import from a rank in this process may leave out of EImportStart what
