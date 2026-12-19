@@ -24,6 +24,8 @@
 #include <stdlib.h>
 #include <time.h>
 #include <unistd.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
 
 #include <boost/random/binomial_distribution.hpp>
 #include <boost/random/mersenne_twister.hpp>
@@ -1179,6 +1181,71 @@ TEST_P(MessengerTest, SimpleMsgr2Test) {
   }
   srv_dispatcher.loopback = false;
   ASSERT_EQ(1U, static_cast<Session*>(conn->get_priv().get())->get_count());
+  client_msgr->shutdown();
+  client_msgr->wait();
+  server_msgr->shutdown();
+  server_msgr->wait();
+}
+
+TEST_P(MessengerTest, PublicAddrsShorterThanBindAddrsTest) {
+  // ceph-mon binds a v2 and a v1 address for a public_bind_addr without
+  // a port, also when its monmap entry lists a v2 address only
+  FakeDispatcher cli_dispatcher(false), srv_dispatcher(true);
+  int fds[2];
+  in_port_t ports[2];
+  for (int i = 0; i < 2; i++) {
+    fds[i] = ::socket(AF_INET, SOCK_STREAM, 0);
+    ASSERT_LE(0, fds[i]);
+    sockaddr_in sin = {};
+    sin.sin_family = AF_INET;
+    sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t len = sizeof(sin);
+    ASSERT_EQ(0, ::bind(fds[i], reinterpret_cast<sockaddr*>(&sin), len));
+    ASSERT_EQ(0, ::getsockname(fds[i], reinterpret_cast<sockaddr*>(&sin), &len));
+    ports[i] = ntohs(sin.sin_port);
+  }
+  ::close(fds[0]);
+  ::close(fds[1]);
+  entity_addr_t v2_addr, v1_addr;
+  v2_addr.parse("v2:127.0.0.1");
+  v2_addr.set_port(ports[0]);
+  v1_addr.parse("v1:127.0.0.1");
+  v1_addr.set_port(ports[1]);
+  entity_addrvec_t bind_addrs;
+  bind_addrs.v.push_back(v2_addr);
+  bind_addrs.v.push_back(v1_addr);
+  ASSERT_EQ(0, server_msgr->bindv(bind_addrs, entity_addrvec_t(v2_addr)));
+  server_msgr->add_dispatcher_head(&srv_dispatcher);
+  server_msgr->start();
+  ASSERT_EQ(1u, server_msgr->get_myaddrs().v.size());
+  ASSERT_TRUE(server_msgr->get_myaddrs().front().is_msgr2());
+
+  // nothing listens on the bind address that no public address stands for
+  {
+    int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    ASSERT_LE(0, fd);
+    const sockaddr_in& sin = v1_addr.in4_addr();
+    int r = ::connect(fd, reinterpret_cast<const sockaddr*>(&sin), sizeof(sin));
+    int err = errno;
+    ::close(fd);
+    ASSERT_EQ(-1, r);
+    ASSERT_EQ(ECONNREFUSED, err);
+  }
+
+  // the advertised address still answers
+  client_msgr->add_dispatcher_head(&cli_dispatcher);
+  client_msgr->start();
+  ConnectionRef conn = client_msgr->connect_to(server_msgr->get_mytype(),
+					       server_msgr->get_myaddrs());
+  {
+    MPing *m = new MPing();
+    ASSERT_EQ(conn->send_message(m), 0);
+    std::unique_lock l{cli_dispatcher.lock};
+    cli_dispatcher.cond.wait(l, [&] { return cli_dispatcher.got_new; });
+    cli_dispatcher.got_new = false;
+  }
+  ASSERT_TRUE(conn->is_connected());
+  ASSERT_EQ(1u, static_cast<Session*>(conn->get_priv().get())->get_count());
   client_msgr->shutdown();
   client_msgr->wait();
   server_msgr->shutdown();
