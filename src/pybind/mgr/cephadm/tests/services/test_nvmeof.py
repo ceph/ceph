@@ -388,6 +388,32 @@ timeout = 1.0\n"""
             assert len(cephadm_module.spec_store.get_by_service_type('nvmeof')) == 1
 
     @patch("cephadm.serve.CephadmServe._run_cephadm", _run_cephadm('{}'))
+    def test_reject_clearing_nvmeof_group_on_existing_service(
+            self, cephadm_module: CephadmOrchestrator):
+        cephadm_module.mock_store_set('_ceph_get', 'osd_map', {
+            'pools': [
+                {'pool': 1, 'pool_name': 'nvmeof', 'type': 1},
+            ]
+        })
+        with_group = NvmeofServiceSpec(
+            service_id='nvmeof.mygroup1',
+            group='mygroup1',
+            pool='nvmeof'
+        )
+        without_group = NvmeofServiceSpec(
+            service_id='nvmeof.mygroup1',
+            group='',
+            pool='nvmeof'
+        )
+        with with_host(cephadm_module, 'test'):
+            cephadm_module._apply_service_spec(with_group)
+            with pytest.raises(
+                OrchestratorError,
+                match="Cannot change NVMe-oF group from 'mygroup1' to ''"
+            ):
+                cephadm_module._apply_service_spec(without_group)
+
+    @patch("cephadm.serve.CephadmServe._run_cephadm", _run_cephadm('{}'))
     def test_validate_service_id_matches_group_on_apply(self, cephadm_module: CephadmOrchestrator):
         cephadm_module.mock_store_set('_ceph_get', 'osd_map', {
             'pools': [
