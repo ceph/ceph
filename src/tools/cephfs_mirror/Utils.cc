@@ -6,6 +6,7 @@
 #include "common/common_init.h"
 #include "common/debug.h"
 #include "common/errno.h"
+#include "include/scope_guard.h"
 
 #include "Utils.h"
 
@@ -101,6 +102,13 @@ int mount(RadosRef cluster, const Filesystem &filesystem, bool cross_check_fscid
     derr << ": mount error: " << cpp_strerror(r) << dendl;
     return r;
   }
+  // the handle holds a ref on the CephContext: leaking it on an error
+  // exit leaks the context and its threads.
+  auto release_cmi = make_scope_guard([&cmi] {
+    if (cmi) {
+      ceph_release(cmi);
+    }
+  });
 
   r = ceph_conf_set(cmi, "client_mount_uid", "0");
   if (r < 0) {
@@ -159,6 +167,7 @@ int mount(RadosRef cluster, const Filesystem &filesystem, bool cross_check_fscid
   dout(10) << ": mounted filesystem=" << filesystem << dendl;
 
   *mount = cmi;
+  cmi = nullptr; // the caller owns the handle now
   return 0;
 }
 

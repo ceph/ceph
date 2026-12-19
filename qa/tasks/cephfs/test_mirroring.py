@@ -2391,6 +2391,60 @@ class TestMirroring(CephFSTestCase):
         else:
             raise RuntimeError('expected admin socket to be unavailable')
 
+    def test_mirroring_mount_failure_no_context_leak(self):
+        """Test that failed FSMirror mounts do not leak a CephContext each
+
+        https://tracker.ceph.com/issues/84524: mount() did not release its
+        handle on error, so each failed init kept the CephContext from
+        connect() and that context's threads, one of them named "service".
+        """
+        # retry fast: about 5s per failed init instead of about 32s
+        self.config_set('client.mirror',
+                        'cephfs_mirror_restart_mirror_on_failure_interval', 1)
+        self.addCleanup(self.config_rm, 'client.mirror',
+                        'cephfs_mirror_restart_mirror_on_failure_interval')
+        self.config_set('client.mirror', 'cephfs_mirror_mount_timeout', 2)
+        self.addCleanup(self.config_rm, 'client.mirror',
+                        'cephfs_mirror_mount_timeout')
+
+        # get_mirror_daemon_pid() runs in mount_a's mountpoint, so read the
+        # pid before unmounting
+        pid = self.get_mirror_daemon_pid()
+
+        def service_threads():
+            p = self.mount_a.client_remote.run(
+                args=['sh', '-c', f'cat /proc/{pid}/task/*/comm'],
+                stdout=StringIO(), check_status=False,
+                label='cephfs-mirror thread names')
+            names = p.stdout.getvalue().split()
+            self.assertIn('cephfs-mirror', names, f'cephfs-mirror pid {pid} is gone')
+            return names.count('service')
+
+        def enable_failures():
+            res = self.mirror_daemon_command('counter dump', 'counter', 'dump')
+            return res[TestMirroring.PERF_COUNTER_KEY_NAME_CEPHFS_MIRROR][0]['counters']['mirror_enable_failures']
+
+        service_before = service_threads()
+        failures_before = enable_failures()
+
+        # no active MDS, so every FSMirror init fails in mount()
+        self.mount_a.umount_wait()
+        self.fs.fail()
+        self.run_ceph_cmd("fs", "snapshot", "mirror", "enable", self.primary_fs_name)
+        try:
+            with safe_while(sleep=5, tries=40,
+                            action='wait for 5 failed FSMirror inits') as proceed:
+                while proceed():
+                    if enable_failures() - failures_before >= 5:
+                        break
+            # +1 allows for an init in progress; a leak adds one per failure
+            service_after = service_threads()
+            self.assertLessEqual(service_after, service_before + 1,
+                                 f'"service" threads went from {service_before} to '
+                                 f'{service_after} over 5+ failed inits')
+        finally:
+            self.run_ceph_cmd("fs", "snapshot", "mirror", "disable", self.primary_fs_name)
+
     def test_cephfs_mirror_peer_bootstrap(self):
         """Test importing peer bootstrap token"""
         self.enable_mirroring(self.primary_fs_name, self.primary_fs_id)
