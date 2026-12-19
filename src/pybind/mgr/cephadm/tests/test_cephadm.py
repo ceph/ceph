@@ -165,6 +165,19 @@ def osd_daemons(hostname: str, *osd_ids: int) -> List[DaemonDescription]:
 
 
 @contextmanager
+def reject_inventory_save(cephadm_module: CephadmOrchestrator):
+    orig_set_store = cephadm_module._ceph_set_store
+
+    def set_store(key, val):
+        if key == 'inventory':
+            return (-errno.EFBIG, 'error: entry size limited to 65536 bytes')
+        return orig_set_store(key, val)
+
+    with mock.patch.object(cephadm_module, '_ceph_set_store', side_effect=set_store):
+        yield
+
+
+@contextmanager
 def maintenance_host(cephadm_module: CephadmOrchestrator, hostname: str = 'host1',
                      daemons: Tuple[str, ...] = ('osd.0',)):
     """Yield the host record and the remote and monitor command mocks."""
@@ -282,6 +295,32 @@ class TestCephadm(object):
 
             assert wait(cephadm_module, cephadm_module.get_hosts()) == [HostSpec('test', '1::4')]
         assert wait(cephadm_module, cephadm_module.get_hosts()) == []
+
+    @mock.patch("cephadm.serve.CephadmServe._run_cephadm", _run_cephadm('[]'))
+    def test_add_host_inventory_save_rejected(self, cephadm_module):
+        with reject_inventory_save(cephadm_module), \
+                mock.patch("cephadm.utils.resolve_ip", return_value='1::4'):
+            with pytest.raises(OrchestratorError, match='Failed to save host inventory'):
+                wait(cephadm_module, cephadm_module.add_host(HostSpec('test')))
+        assert 'test' not in cephadm_module.inventory
+        assert wait(cephadm_module, cephadm_module.get_hosts()) == []
+
+    @mock.patch("cephadm.serve.CephadmServe._run_cephadm", _run_cephadm('[]'))
+    def test_add_label_inventory_save_rejected(self, cephadm_module):
+        with with_host(cephadm_module, 'test'):
+            with reject_inventory_save(cephadm_module):
+                with pytest.raises(OrchestratorError, match='Failed to save host inventory'):
+                    wait(cephadm_module, cephadm_module.add_host_label('test', 'foo'))
+            assert not cephadm_module.inventory.has_label('test', 'foo')
+            assert json.loads(cephadm_module.get_store('inventory'))['test']['labels'] == []
+
+    def test_inventory_load_save_rejected(self):
+        # a stored hostname addr is replaced by an IP on load, which saves the inventory
+        inv = {'test': {'hostname': 'test', 'addr': 'test', 'labels': [], 'status': ''}}
+        with mock.patch('mgr_module.MgrModule.check_set_store',
+                        side_effect=MonCommandFailed('entry size limited')):
+            with with_cephadm_module(store={'inventory': json.dumps(inv)}) as m:
+                assert 'test' in m.inventory
 
     @mock.patch("cephadm.serve.CephadmServe._run_cephadm", _run_cephadm('[]'))
     @mock.patch("cephadm.utils.resolve_ip")

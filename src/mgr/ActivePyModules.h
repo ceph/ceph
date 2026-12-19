@@ -167,7 +167,7 @@ public:
       const std::string &key, std::string *val) const;
   PyObject *get_store_prefix(const std::string &module_name,
 			      const std::string &prefix) const;
-  void set_store(const std::string &module_name,
+  std::pair<int, std::string> set_store(const std::string &module_name,
       const std::string &key, const std::optional<std::string> &val);
 
   bool get_config(const std::string &module_name,
