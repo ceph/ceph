@@ -17,6 +17,7 @@
 #include "OSDMonitor.h"
 #include "MDSMonitor.h"
 #include "MgrStatMonitor.h"
+#include "MonMap.h"
 #include "Monitor.h"
 #include "Paxos.h"
 #include "mds/cephfs_features.h"
@@ -39,6 +40,284 @@ using std::ostream;
 
 
 static const auto& APP_NAME_CEPHFS = pg_pool_t::APPLICATION_NAME_CEPHFS;
+
+class DrainHandler : public FileSystemCommandHandler
+{
+public:
+  DrainHandler()
+    : FileSystemCommandHandler("fs drain")
+  {}
+
+  int handle(
+      Monitor *mon,
+      FSMap& fsmap,
+      MonOpRequestRef op,
+      const cmdmap_t& cmdmap,
+      ostream &ss) override
+  {
+    /* A monitor older than min_mon_release is never in the quorum, so
+     * each quorum has the Vampire features. The store then keeps rank 0 in
+     * up:draining: with older features, MDSMap::mds_info_t::
+     * get_state_for_features() encodes rank 0 in up:draining as up:active,
+     * and rank 0 in the drained set would then break FSMap::sanity().
+     */
+    if (mon->monmap->min_mon_release < ceph_release_t::vampire) {
+      ss << "all monitors must run vampire or later to drain a rank "
+         << "(min_mon_release is " << mon->monmap->min_mon_release << ")";
+      return -EPERM;
+    }
+
+    string fs_name;
+    if (!cmd_getval(cmdmap, "fs_name", fs_name) || fs_name.empty()) {
+      ss << "Missing filesystem name";
+      return -EINVAL;
+    }
+
+    auto* fsp = fsmap.get_filesystem(fs_name);
+    if (fsp == nullptr) {
+      ss << "Not found: '" << fs_name << "'";
+      return -ENOENT;
+    }
+    const auto fscid = fsp->get_fscid();
+    const auto& mds_map = fsp->get_mds_map();
+
+    int64_t r;
+    // The client checks the range of the signature, but the monitor does
+    // not: check it here, before the narrowing to mds_rank_t.
+    if (!cmd_getval(cmdmap, "rank", r) || r < 0 || r >= MAX_MDS) {
+      ss << "Invalid rank";
+      return -EINVAL;
+    }
+    const mds_rank_t rank = mds_rank_t(r);
+
+    if (mds_map.is_dne(rank)) {
+      ss << "rank " << rank << " does not exist in file system " << fs_name;
+      return -ENOENT;
+    }
+    if (mds_map.is_drained(rank)) {
+      if (mds_map.is_drain_requested(rank)) {
+        ss << "rank " << rank << " of file system " << fs_name
+           << " is already drained";
+      } else {
+        /* The drain was cleared, but no standby took the rank yet. The
+         * rank has no metadata: hold it again.
+         */
+        fsmap.drain(fscid, rank);
+        ss << "rank " << rank << " of file system " << fs_name
+           << " is drained; no standby daemon will start it until"
+           << " 'ceph fs clear-drain'";
+      }
+      return 0;
+    }
+    if (mds_map.is_drain_requested(rank)) {
+      ss << "rank " << rank << " of file system " << fs_name
+         << " is already draining";
+      return 0;
+    }
+
+    const auto state = mds_map.get_state(rank);
+    if (state == MDSMap::STATE_STOPPING) {
+      ss << "rank " << rank << " is up:stopping: the rank leaves the file"
+         << " system, a drain is not necessary";
+      return -EBUSY;
+    }
+    if (state == MDSMap::STATE_CREATING ||
+        state == MDSMap::STATE_STARTING) {
+      ss << "rank " << rank << " is " << ceph_mds_state_name(state)
+         << "; retry when the rank is active";
+      return -EBUSY;
+    }
+
+    /* The other ranks must know the drain sets: they must not send
+     * metadata to a rank that drains.
+     */
+    for (const auto& [gid, info] : mds_map.get_mds_info()) {
+      if (!info.can_drain()) {
+        ss << info.human_name() << " does not support draining a rank:"
+           << " all MDS daemons of file system " << fs_name
+           << " must run vampire or later";
+        return -EOPNOTSUPP;
+      }
+    }
+
+    /* The root rank drains when the MDS moves the dirfrags of the root
+     * directory to other ranks. Without the incompat feature, the MDS
+     * does not fragment the root, and the drain never finishes.
+     */
+    const auto& root_dirfrags = MDS_FEATURE_INCOMPAT_ROOT_DIRFRAGS;
+    if (rank == mds_map.get_root() &&
+        !mds_map.compat.incompat.contains(root_dirfrags)) {
+      ss << "cannot drain rank " << rank << ": rank " << rank << " drains by"
+         << " moving the dirfrags of the root directory to other ranks, but"
+         << " file system " << fs_name << " does not have the incompat"
+         << " feature \"" << root_dirfrags.name << "\" (" << root_dirfrags.id
+         << "). The monitor adds the feature when it starts a standby"
+         << " daemon of this release while the file system is down, or while"
+         << " standby-replay is off and the file system has one rank or no"
+         << " daemon up";
+      return -EOPNOTSUPP;
+    }
+
+    /* The metadata of the rank must go to a rank that can take metadata:
+     * see MDSMap::have_drain_target(). A rank at or above max_mds stops.
+     */
+    if (!mds_map.have_drain_target(mds_map.get_max_mds(), rank)) {
+      ss << "cannot drain rank " << rank << ": no other rank of file system "
+         << fs_name << " can take its metadata (such a rank is below max_mds,"
+         << " and it is not damaged, stopping, draining or drained)";
+      return -EINVAL;
+    }
+
+    /* A rank must not stop above a rank other than 0 that drains or is
+     * drained: see MDSMap::stops_above_drain().
+     */
+    std::set<mds_rank_t> stops;
+    if (rank != 0 &&
+        mds_map.stops_above_drain(mds_map.get_max_mds(), rank, &stops)) {
+      ss << "cannot drain rank " << rank << ": rank(s) " << stops
+         << " stop or must stop (max_mds is " << mds_map.get_max_mds()
+         << "); retry when they are stopped";
+      return -EBUSY;
+    }
+
+    fsmap.drain(fscid, rank);
+    mon->mdsmon()->maybe_drain_ranks(fsmap, fsmap.get_filesystem(fscid));
+
+    std::set<mds_rank_t> damaged;
+    mds_map.get_damaged_mds_set(damaged);
+    ss << "rank " << rank << " of file system " << fs_name;
+    if (damaged.count(rank)) {
+      // see MDSMonitor::maybe_drain_ranks(): the rank drains when it is up
+      ss << " is in the draining set; it is damaged, and it drains when a"
+         << " standby daemon takes it after 'ceph mds repaired'";
+      if (!mds_map.joinable()) {
+        // for example after "fs fail"
+        ss << ", and no standby daemon takes it while the file system is"
+           << " not joinable";
+      }
+      return 0;
+    } else if (!mds_map.is_up(rank)) {
+      if (mds_map.joinable()) {
+        ss << " is in the draining set; it is failed, and it drains when a"
+           << " standby daemon takes it";
+      } else {
+        // for example after "fs fail"
+        ss << " is in the draining set; it is failed, and no standby daemon"
+           << " takes it while the file system is not joinable";
+      }
+      return 0;
+    }
+    ss << " is draining";
+    if (rank == 0) {
+      ss << "; rank 0 keeps its daemon in up:draining and moves the"
+         << " dirfrags of the root directory to the other ranks";
+    }
+    return 0;
+  }
+};
+
+class ClearDrainHandler : public FileSystemCommandHandler
+{
+public:
+  ClearDrainHandler()
+    : FileSystemCommandHandler("fs clear-drain")
+  {}
+
+  int handle(
+      Monitor *mon,
+      FSMap& fsmap,
+      MonOpRequestRef op,
+      const cmdmap_t& cmdmap,
+      ostream &ss) override
+  {
+    string fs_name;
+    if (!cmd_getval(cmdmap, "fs_name", fs_name) || fs_name.empty()) {
+      ss << "Missing filesystem name";
+      return -EINVAL;
+    }
+
+    auto* fsp = fsmap.get_filesystem(fs_name);
+    if (fsp == nullptr) {
+      ss << "Not found: '" << fs_name << "'";
+      return -ENOENT;
+    }
+    const auto fscid = fsp->get_fscid();
+    const auto& mds_map = fsp->get_mds_map();
+
+    int64_t r;
+    // The client checks the range of the signature, but the monitor does
+    // not: check it here, before the narrowing to mds_rank_t.
+    if (!cmd_getval(cmdmap, "rank", r) || r < 0 || r >= MAX_MDS) {
+      ss << "Invalid rank";
+      return -EINVAL;
+    }
+    const mds_rank_t rank = mds_rank_t(r);
+
+    /* What starts or stops the rank when it is drained and not held: see
+     * MDSMonitor::maybe_resize_cluster() and the health warning
+     * FS_WITH_DRAINING_RANK.
+     */
+    auto next = [&mds_map, rank]() -> std::string {
+      if (rank >= mds_map.get_max_mds()) {
+        return "max_mds is " + std::to_string(mds_map.get_max_mds()) +
+               ", the monitor stops the rank when it is the highest rank";
+      } else if (mds_map.test_flag(CEPH_MDSMAP_NOT_JOINABLE)) {
+        return "no standby daemon starts it while the file system is not"
+               " joinable";
+      }
+      return "a standby daemon will start it";
+    };
+
+    /* Rank 0 keeps its daemon: FSMap::clear_drain() moves the daemon from
+     * up:draining to up:active, also when rank 0 is drained.
+     */
+    if (rank == 0) {
+      ss << "rank 0 of file system " << fs_name;
+      if (!mds_map.is_drain_requested(rank)) {
+        ss << " is not draining";
+        return 0;
+      }
+      if (mds_map.is_drained(rank)) {
+        ss << " is drained and no longer held";
+      } else {
+        ss << " is no longer draining";
+      }
+      if (mds_map.is_up(rank) &&
+          mds_map.get_state(rank) == MDSMap::STATE_DRAINING) {
+        ss << "; " << mds_map.get_info(rank).human_name()
+           << " goes back to up:active";
+      }
+      fsmap.clear_drain(fscid, rank);
+      return 0;
+    }
+
+    if (!mds_map.is_drain_requested(rank)) {
+      ss << "rank " << rank << " of file system " << fs_name;
+      if (mds_map.is_drained(rank)) {
+        ss << " is drained and not held; " << next();
+      } else if (mds_map.is_draining(rank)) {
+        // the drain was cleared, but the daemon finishes it
+        ss << " is not in the draining set; its daemon is in up:draining"
+           << " and will finish draining; then " << next();
+      } else {
+        ss << " is not draining";
+      }
+      return 0;
+    }
+
+    ss << "rank " << rank << " of file system " << fs_name;
+    if (mds_map.is_drained(rank)) {
+      ss << " is drained and no longer held; " << next();
+    } else if (mds_map.is_draining(rank)) {
+      ss << " will finish draining; then " << next();
+    } else {
+      ss << " is no longer draining";
+    }
+
+    fsmap.clear_drain(fscid, rank);
+    return 0;
+  }
+};
 
 class FlagSetHandler : public FileSystemCommandHandler
 {
@@ -455,6 +734,39 @@ int FileSystemCommandHandler::set_val(Monitor *mon, FSMap& fsmap, MonOpRequestRe
         return -EINVAL;
       }
 
+      {
+        /* The ranks that drain, and the ranks that stop because of the
+         * new max_mds, need a rank that takes their metadata. A daemon in
+         * up:draining finishes its drain also after "fs clear-drain".
+         */
+        const auto& mds_map = fsp->get_mds_map();
+        std::set<mds_rank_t> drains;
+        mds_map.get_draining_or_drained_mds_set(drains);
+        mds_map.get_mds_set(drains, MDSMap::STATE_DRAINING);
+        if (!drains.empty() && !mds_map.have_drain_target(n)) {
+          ss << "cannot set max_mds to " << n << ": rank(s) " << drains
+             << " drain or are drained, and no rank below " << n
+             << " can take metadata (such a rank is not damaged, stopping,"
+             << " draining or drained)";
+          if (n > mds_map.get_max_mds()) {
+            // the new ranks start only after this command
+            ss << "; a new rank does not count; repair a damaged rank or"
+               << " clear a drain first ('ceph fs clear-drain')";
+          } else {
+            ss << "; clear a drain first ('ceph fs clear-drain')";
+          }
+          return -EBUSY;
+        }
+        std::set<mds_rank_t> stops, held;
+        if (mds_map.stops_above_drain(n, MDS_RANK_NONE, &stops, &held)) {
+          ss << "cannot set max_mds to " << n << ": rank(s) " << stops
+             << " must stop, and lower rank(s) " << held << " drain or are"
+             << " drained; clear the drain ('ceph fs clear-drain') and wait"
+             << " until the rank is active";
+          return -EBUSY;
+        }
+      }
+
       modify_filesystem(fsmap, fsv,
           [n](auto&& fs)
       {
@@ -621,6 +933,20 @@ int FileSystemCommandHandler::set_val(Monitor *mon, FSMap& fsmap, MonOpRequestRe
         return 0;
       }
 
+      /* All ranks stop. A rank must not stop above a rank other than 0
+       * that drains or is drained.
+       */
+      std::set<mds_rank_t> stops, held;
+      if (is_down &&
+          fsp->get_mds_map().stops_above_drain(0, MDS_RANK_NONE, &stops,
+                                               &held)) {
+        ss << ": cannot set down to true: rank(s) " << stops
+           << " must stop, and lower rank(s) " << held << " drain or are"
+           << " drained; clear the drain ('ceph fs clear-drain') and wait"
+           << " until the rank is active, or use 'ceph fs fail'";
+        return -EBUSY;
+      }
+
       modify_filesystem(fsmap, fsv,
           [is_down](auto&& fs)
       {
@@ -637,6 +963,19 @@ int FileSystemCommandHandler::set_val(Monitor *mon, FSMap& fsmap, MonOpRequestRe
 
       if (is_down) {
 	ss << " marked down. ";
+
+	/* All ranks stop, so no rank can take the metadata of a rank that
+	 * drains. Clear the drain requests: a rank in up:draining finishes
+	 * its drain, and then each drained rank stops.
+	 */
+	std::set<mds_rank_t> drains;
+	fsp->get_mds_map().get_draining_mds_set(drains);
+	if (!drains.empty()) {
+	  for (const auto& rank : drains) {
+	    fsmap.clear_drain(fsp->get_fscid(), rank);
+	  }
+	  ss << "Cleared the drain of rank(s) " << drains << ". ";
+	}
       } else {
 	ss << " marked up, max_mds = " << fsp->get_mds_map().get_max_mds();
       }
@@ -1916,6 +2255,8 @@ FileSystemCommandHandler::load(Paxos *paxos)
 
   handlers.push_back(std::make_shared<SetHandler>());
   handlers.push_back(std::make_shared<FailHandler>());
+  handlers.push_back(std::make_shared<DrainHandler>());
+  handlers.push_back(std::make_shared<ClearDrainHandler>());
   handlers.push_back(std::make_shared<FlagSetHandler>());
   handlers.push_back(std::make_shared<CompatSetHandler>());
   handlers.push_back(std::make_shared<RequiredClientFeaturesHandler>());

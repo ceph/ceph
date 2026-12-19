@@ -744,6 +744,36 @@ public:
     return is_clientreplay(m) || is_active(m) || is_stopping_or_draining(m);
   }
   /**
+   * Return true if a rank can take the metadata of the ranks that drain or
+   * stop. Such a rank is up or failed, is not `except`, is below `max_mds`,
+   * is not in the draining set or the drained set, and is not damaged. If
+   * the rank has a daemon, the daemon is not up:stopping or up:draining. A
+   * failed rank and a rank in a recovery state count: they come back.
+   */
+  bool have_drain_target(mds_rank_t max_mds,
+                         mds_rank_t except = MDS_RANK_NONE) const;
+  /**
+   * Return true if, with the new `max_mds` and the new drain of rank
+   * `drain` (or MDS_RANK_NONE), a rank stops above a rank other than 0
+   * that drains or is drained. A rank drains if it is in the draining set
+   * or if its daemon is in up:draining, also after "fs clear-drain". A
+   * rank that stops is in "in", is at or above `max_mds` and is not
+   * drained. The monitor refuses a command that makes this true. If
+   * `stops` and `drains` are given, add the ranks that stop and the lower
+   * ranks that drain or are drained.
+   */
+  bool stops_above_drain(mds_rank_t max_mds,
+                         mds_rank_t drain = MDS_RANK_NONE,
+                         std::set<mds_rank_t>* stops = nullptr,
+                         std::set<mds_rank_t>* drains = nullptr) const;
+  /**
+   * Return true if the daemon of rank 0 can report the end of its drain
+   * with down:drained (see FSMap::drained()): the daemon is in
+   * up:draining, and rank 0 is in the draining set. A report that comes
+   * after "fs clear-drain" does not meet this.
+   */
+  bool can_rank0_report_drained() const;
+  /**
    * True if a rank in this state is up and in: it replays, recovers or
    * serves metadata.
    */
@@ -828,6 +858,14 @@ public:
    */
   static bool state_transition_valid(DaemonState prev, DaemonState next,
                                      mds_rank_t rank);
+  /**
+   * Return true if the monitor accepts a beacon of a daemon of rank `rank`
+   * that requests the change from `prev` to `next`. Only
+   * FSMap::clear_drain() moves rank 0 from up:draining to up:active: a
+   * beacon cannot request this change.
+   */
+  static bool beacon_transition_valid(DaemonState prev, DaemonState next,
+                                      mds_rank_t rank);
 
   CompatSet compat;
 protected:
