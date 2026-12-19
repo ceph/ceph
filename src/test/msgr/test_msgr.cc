@@ -35,6 +35,7 @@
 #define MSG_POLICY_UNIT_TESTING
 
 #include "common/ceph_argparse.h"
+#include "common/common_init.h"
 #include "common/ceph_mutex.h"
 #include "global/global_init.h"
 #include "messages/MCommand.h"
@@ -529,6 +530,161 @@ TEST_P(MessengerTest, ConnectionRaceReuseBannerTest) {
   EXPECT_EQ(cli_interceptor->count_step(c2s.get(), Interceptor::STEP::START_CLIENT_BANNER_EXCHANGE), 1u);
   EXPECT_EQ(cli_interceptor->count_step(c2s.get(), Interceptor::STEP::SEND_RECONNECT), 0u);
   EXPECT_EQ(cli_interceptor->count_step(c2s.get(), Interceptor::STEP::READY), 1u);
+
+  client_msgr->shutdown();
+  client_msgr->wait();
+  server_msgr->shutdown();
+  server_msgr->wait();
+}
+
+/**
+ * Scenario (a connection race between two lossless peers, A = server_msgr,
+ * B = client_msgr, A's address is the lower one):
+ *    - B connects to A and sends client_ident on its socket
+ *    - A connects to B at the same time; B accepts it, the race is won
+ *      by A, and B moves its own connection onto A's socket
+ *    - A's connection is established and is reading B's messages, held
+ *      in THROTTLE_MESSAGE by A's message throttle
+ *    - only now A handles the client_ident B sent on its first socket:
+ *      an older global_seq and another cookie than A's session
+ * The late attempt is stale and must be rejected.  A's established
+ * session must survive with the messages queued on both sides.
+ */
+TEST_P(MessengerTest, ConnectionRaceStaleIdentThrottledTest) {
+  // The paused accept below holds its msgr worker while four other
+  // connection steps have to go on.  Run this race on a context of its
+  // own with enough workers that none of them shares the paused one.
+  CephInitParameters iparams(CEPH_ENTITY_TYPE_CLIENT);
+  boost::intrusive_ptr<CephContext> cct{
+    common_preinit(iparams, CODE_ENVIRONMENT_UTILITY,
+                   CINIT_FLAG_NO_DEFAULT_CONFIG_FILE |
+                   CINIT_FLAG_NO_DAEMON_ACTIONS), false};
+  cct->_conf.set_val("auth_cluster_required", "none");
+  cct->_conf.set_val("auth_service_required", "none");
+  cct->_conf.set_val("auth_client_required", "none");
+  cct->_conf.set_val("keyring", "/dev/null");
+  cct->_conf.set_val("ms_max_backoff", "1");
+  cct->_conf.set_val("ms_async_op_threads", "8");
+  cct->_conf.set_val("debug_ms",
+                     g_ceph_context->_conf.get_val<std::string>("debug_ms"));
+  cct->_conf.apply_changes(nullptr);
+  common_init_finish(cct.get());
+  if (auto& f = g_ceph_context->_conf->log_file; !f.empty()) {
+    cct->_log->set_log_file(f + ".race");
+    cct->_log->reopen_log_file();
+  }
+  DummyAuthClientServer auth(cct.get());
+  auth.auth_registry.refresh_config();
+
+  std::unique_ptr<Messenger> server_msgr{
+    Messenger::create(cct.get(), GetParam(), entity_name_t::OSD(0),
+                      "server", getpid())};
+  std::unique_ptr<Messenger> client_msgr{
+    Messenger::create(cct.get(), GetParam(), entity_name_t::CLIENT(-1),
+                      "client", getpid())};
+  server_msgr->set_default_policy(Messenger::Policy::stateless_server(0));
+  client_msgr->set_default_policy(Messenger::Policy::lossy_client(0));
+  for (auto msgr : {server_msgr.get(), client_msgr.get()}) {
+    msgr->set_auth_client(&auth);
+    msgr->set_auth_server(&auth);
+  }
+  server_msgr->set_require_authorizer(false);
+
+  FakeDispatcher cli_dispatcher(false), srv_dispatcher(false);
+
+  auto cli_interceptor = std::make_unique<TestInterceptor>();
+  auto srv_interceptor = std::make_unique<TestInterceptor>();
+
+  // server_msgr reads at most one message from the client at a time
+  Throttle msg_throttle(g_ceph_context, "stale_ident_msgs", 1);
+
+  server_msgr->set_policy(entity_name_t::TYPE_CLIENT,
+                          Messenger::Policy::lossless_peer(0));
+  server_msgr->set_policy_throttlers(entity_name_t::TYPE_CLIENT,
+                                     nullptr, &msg_throttle);
+  server_msgr->interceptor = srv_interceptor.get();
+
+  client_msgr->set_policy(entity_name_t::TYPE_OSD,
+                          Messenger::Policy::lossless_peer(0));
+  client_msgr->interceptor = cli_interceptor.get();
+
+  entity_addr_t bind_addr;
+  bind_addr.parse("v2:127.0.0.1:3300");
+  server_msgr->bind(bind_addr);
+  server_msgr->add_dispatcher_head(&srv_dispatcher);
+  server_msgr->start();
+
+  bind_addr.parse("v2:127.0.0.1:3301");
+  client_msgr->bind(bind_addr);
+  client_msgr->add_dispatcher_head(&cli_dispatcher);
+  client_msgr->start();
+
+  // B's attempt takes its global_seq first and stops before client_ident
+  cli_interceptor->breakpoint(Interceptor::STEP::SEND_CLIENT_IDENTITY);
+  ConnectionRef c2s = client_msgr->connect_to(server_msgr->get_mytype(),
+                                              server_msgr->get_myaddrs());
+  ASSERT_EQ(c2s->send_message(new MPing()), 0);
+  ASSERT_EQ(c2s->send_message(new MPing()), 0);
+  cli_interceptor->wait(Interceptor::STEP::SEND_CLIENT_IDENTITY, c2s.get());
+  cli_interceptor->remove_bp(Interceptor::STEP::SEND_CLIENT_IDENTITY);
+
+  // A stops before it handles B's late client_ident against its session
+  srv_interceptor->breakpoint(Interceptor::STEP::HANDLE_EXISTING_CONNECTION);
+
+  ConnectionRef s2c = server_msgr->connect_to(client_msgr->get_mytype(),
+                                              client_msgr->get_myaddrs());
+  ASSERT_EQ(s2c->send_message(new MPing()), 0);
+
+  // A's messages stay in A's throttle until the stale attempt is handled
+  ASSERT_TRUE(msg_throttle.get_or_fail(1));
+
+  // B sends client_ident on its first socket, then accepts A's attempt,
+  // which wins the race and takes over B's connection
+  cli_interceptor->proceed(Interceptor::STEP::SEND_CLIENT_IDENTITY,
+                           Interceptor::ACTION::CONTINUE);
+  srv_interceptor->wait(Interceptor::STEP::HANDLE_EXISTING_CONNECTION);
+  srv_interceptor->remove_bp(Interceptor::STEP::HANDLE_EXISTING_CONNECTION);
+
+  {
+    std::unique_lock l{cli_dispatcher.lock};
+    ASSERT_TRUE(cli_dispatcher.cond.wait_for(l, std::chrono::seconds(30), [&] {
+      return cli_dispatcher.got_new;
+    }));
+    cli_dispatcher.got_new = false;
+  }
+  ASSERT_TRUE(s2c->is_connected());
+  ASSERT_EQ(1u, static_cast<Session*>(c2s->get_priv().get())->get_count());
+
+  // let A read B's first message into THROTTLE_MESSAGE
+  usleep(500 * 1000);
+  ASSERT_EQ(s2c->send_message(new MPing()), 0);
+
+  // A handles the late client_ident while its session is established
+  srv_interceptor->proceed(Interceptor::STEP::HANDLE_EXISTING_CONNECTION,
+                           Interceptor::ACTION::CONTINUE);
+  usleep(500 * 1000);
+  msg_throttle.put(1);
+
+  auto count_of = [](const ConnectionRef& con) -> uint64_t {
+    auto priv = con->get_priv();
+    auto s = static_cast<Session*>(priv.get());
+    return s ? s->get_count() : 0;
+  };
+  for (int i = 0; i < 300; i++) {
+    if (count_of(s2c) == 2u && count_of(c2s) == 2u)
+      break;
+    usleep(100 * 1000);
+  }
+
+  // A's session survived and nothing was lost on either side
+  EXPECT_TRUE(s2c->is_connected());
+  EXPECT_EQ(2u, count_of(s2c));
+  EXPECT_TRUE(c2s->is_connected());
+  EXPECT_EQ(2u, count_of(c2s));
+  {
+    std::lock_guard l{cli_dispatcher.lock};
+    EXPECT_FALSE(cli_dispatcher.got_remote_reset);
+  }
 
   client_msgr->shutdown();
   client_msgr->wait();

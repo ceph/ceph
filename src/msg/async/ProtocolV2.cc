@@ -2521,6 +2521,7 @@ CtPtr ProtocolV2::handle_client_ident(ceph::bufferlist &payload)
     }
 
     if (existing) {
+      INTERCEPT(21);
       return handle_existing_connection(existing);
     }
   }
