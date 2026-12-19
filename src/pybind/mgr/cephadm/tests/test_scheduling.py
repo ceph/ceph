@@ -921,8 +921,15 @@ def test_node_assignment(service_type, placement, hosts, daemons, rank_map, post
     elif service_type == 'nfs':
         service_id = 'mynfs'
         allow_colo = True
+        # Check if this is a TSM test by looking for TSM port (36369) in expected output
+        if expected and any('36369' in str(e) for e in expected):
+            # TSM enabled test case
+            spec = NFSServiceSpec(service_type=service_type,
+                                  service_id=service_id,
+                                  placement=placement,
+                                  enable_tsm=True)
         # Check if this is the custom ports test by looking at expected ports
-        if expected and any('3049' in str(e) for e in expected):
+        elif expected and any('3049' in str(e) for e in expected):
             # Custom colocation ports test case
             # First daemon uses base ports (port, monitoring_port, cluster_qos_port)
             # colocation_ports defines ADDITIONAL daemons only
