@@ -457,7 +457,9 @@ TEST_P(TestClsLock, TestExclusiveEphemeralStealEphemeral) {
 
   // l1 is expired, l2 can take; l2 is also exclusive_ephemeral
   Lock l2(lock_name1);
-  l2.set_duration(utime_t(3, 0));
+  // l2 must not expire while the test waits for it: under OSD thrashing a
+  // request can be blocked for several seconds while PGs re-peer
+  l2.set_duration(utime_t(30, 0));
   ASSERT_EQ(0, l2.lock_exclusive_ephemeral(&ioctx, oid1));
   sleep(1);
   ASSERT_EQ(0, l2.unlock(&ioctx, oid1));
@@ -481,7 +483,9 @@ TEST_P(TestClsLock, TestExclusiveEphemeralStealExclusive) {
 
   // l1 is expired, l2 can take; l2 is exclusive (but not ephemeral)
   Lock l2(lock_name1);
-  l2.set_duration(utime_t(3, 0));
+  // l2 must not expire while the test waits for it: under OSD thrashing a
+  // request can be blocked for several seconds while PGs re-peer
+  l2.set_duration(utime_t(30, 0));
   ASSERT_EQ(0, l2.lock_exclusive(&ioctx, oid1));
   sleep(1);
   ASSERT_EQ(0, l2.unlock(&ioctx, oid1));
@@ -517,7 +521,9 @@ TEST_P(TestClsLock, TestExclusiveEphemeralExpiredReadOnly) {
 
   // the next lock replaces the expired one, and its unlock removes the object
   Lock l2(lock_name1);
-  l2.set_duration(utime_t(3, 0));
+  // l2 must not expire while the test waits for it: under OSD thrashing a
+  // request can be blocked for several seconds while PGs re-peer
+  l2.set_duration(utime_t(30, 0));
   ASSERT_EQ(0, l2.lock_exclusive_ephemeral(&ioctx, oid1));
   ASSERT_EQ(0, l2.unlock(&ioctx, oid1));
   ASSERT_EQ(-ENOENT, ioctx.stat(oid1, &size, &mod_time));
