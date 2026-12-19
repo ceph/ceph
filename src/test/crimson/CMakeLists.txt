@@ -157,6 +157,18 @@ target_link_libraries(
 add_ceph_unittest(unittest-crimson-scrub
   --memory 256M --smp 1)
 
+add_executable(unittest-crimson-ec-read-reply
+  test_ec_read_reply.cc
+  ${PROJECT_SOURCE_DIR}/src/crimson/osd/ec_read_reply.cc
+  ${PROJECT_SOURCE_DIR}/src/osd/ECUtil.cc)
+target_link_libraries(
+  unittest-crimson-ec-read-reply
+  crimson
+  crimson-common
+  crimson::gtest)
+add_ceph_unittest(unittest-crimson-ec-read-reply
+  --memory 256M --smp 1)
+
 add_executable(unittest-crimson-watch-notify
   test_watch_notify.cc
   ${PROJECT_SOURCE_DIR}/src/crimson/osd/watch.cc)
