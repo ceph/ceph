@@ -278,6 +278,17 @@ def test_orch_ls_export_last_success_unknown_service(_describe_service):
     assert out.stderr == "Unknown service 'nope'"
 
 
+@mock.patch("orchestrator.OrchestratorCli.remove_osds_status", return_value=OrchResult([]))
+def test_osd_rm_status_empty(_remove_osds_status):
+    m = OrchestratorCli('orchestrator', 0, 0)
+    cmd = {'prefix': 'orch osd rm status'}
+    r = m._handle_command(None, cmd)
+    assert r == HandleCommandResult(stdout='No OSD remove/replace operations reported')
+
+    r = m._handle_command(None, dict(cmd, format='json'))
+    assert r == HandleCommandResult(stdout='[]')
+
+
 dlist = OrchResult([DaemonDescription(daemon_type="osd", daemon_id="1"), DaemonDescription(
     daemon_type="osd", daemon_id="10"), DaemonDescription(daemon_type="osd", daemon_id="2")])
 

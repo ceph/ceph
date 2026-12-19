@@ -1705,11 +1705,10 @@ Usage:
         raise_if_exception(completion)
         report = completion.result
 
-        if not report:
-            return HandleCommandResult(stdout="No OSD remove/replace operations reported")
-
         if format != Format.plain:
             out = to_format(report, format, many=True, cls=None)
+        elif not report:
+            out = "No OSD remove/replace operations reported"
         else:
             table = PrettyTable(
                 ['OSD', 'HOST', 'STATE', 'PGS', 'REPLACE', 'FORCE', 'ZAP',
