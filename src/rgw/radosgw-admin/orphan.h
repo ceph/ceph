@@ -250,7 +250,8 @@ class RGWRadosList {
 
   rgw::sal::RadosStore* store;
 
-  uint16_t max_concurrent_ios;
+  size_t max_head_stats;
+  size_t max_part_reads;
   uint64_t stale_secs;
   std::string tenant_name;
 
@@ -265,15 +266,21 @@ class RGWRadosList {
   int pop_and_handle_stat_op(const DoutPrefixProvider *dpp,
                              RGWObjectCtx& obj_ctx,
 			     std::deque<RGWRados::Object::Stat>& ops);
+  int process_incomplete_upload(const DoutPrefixProvider *dpp,
+                                const std::string& bucket_name,
+                                rgw::sal::MultipartUpload& upload,
+                                optional_yield y);
 
 public:
 
   RGWRadosList(rgw::sal::RadosStore* _store,
-	       int _max_ios,
+               size_t _max_head_stats,
+               size_t _max_part_reads,
 	       uint64_t _stale_secs,
 	       const std::string& _tenant_name) :
     store(_store),
-    max_concurrent_ios(_max_ios),
+    max_head_stats(_max_head_stats),
+    max_part_reads(_max_part_reads),
     stale_secs(_stale_secs),
     tenant_name(_tenant_name),
     include_rgw_obj_name(false)
