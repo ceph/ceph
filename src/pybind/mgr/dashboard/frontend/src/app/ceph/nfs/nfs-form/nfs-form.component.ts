@@ -9,8 +9,16 @@ import {
 import { ActivatedRoute, Router } from '@angular/router';
 
 import _ from 'lodash';
-import { forkJoin, Observable, of } from 'rxjs';
-import { catchError, debounceTime, distinctUntilChanged, map, mergeMap } from 'rxjs/operators';
+import { concat, forkJoin, Observable, of } from 'rxjs';
+import {
+  catchError,
+  debounceTime,
+  distinctUntilChanged,
+  last,
+  map,
+  mergeMap,
+  shareReplay
+} from 'rxjs/operators';
 
 import { RGW_USER_EXPORT_PATH, SUPPORTED_FSAL } from '~/app/ceph/nfs/models/nfs.fsal';
 import { Directory, NfsService } from '~/app/shared/api/nfs.service';
@@ -31,10 +39,17 @@ import { NfsFormClientComponent } from '../nfs-form-client/nfs-form-client.compo
 import { getFsalFromRoute, getPathfromFsal } from '../utils';
 import { CephfsSubvolumeService } from '~/app/shared/api/cephfs-subvolume.service';
 import { CephfsSubvolumeGroupService } from '~/app/shared/api/cephfs-subvolume-group.service';
+import { CephfsSubvolume } from '~/app/shared/models/cephfs-subvolume.model';
+import { CephfsSubvolumeGroup } from '~/app/shared/models/cephfs-subvolume-group.model';
 import { RgwUserService } from '~/app/shared/api/rgw-user.service';
 import { RgwExportType } from '../nfs-list/nfs-list.component';
 import { DEFAULT_SUBVOLUME_GROUP } from '~/app/shared/constants/cephfs.constant';
-import { NFSCluster, NFSClusterOption } from '../models/nfs.model';
+import { NFSCluster, NFSClusterOption, NfsClient, NfsFormModel } from '../models/nfs.model';
+import { NfsRateLimitComponent } from '../nfs-rate-limit/nfs-rate-limit.component';
+import { NotificationType } from '~/app/shared/enum/notification-type.enum';
+import { NotificationService } from '~/app/shared/services/notification.service';
+import { TaskManagerService } from '~/app/shared/services/task-manager.service';
+import { NFSBwIopConfig, NfsType, RateLimitType } from '../models/nfs-cluster-config';
 
 @Component({
   selector: 'cd-nfs-form',
@@ -50,7 +65,9 @@ export class NfsFormComponent extends CdForm implements OnInit {
     RGW_BUCKET_CREATE: '/rgw/bucket/create'
   };
 
-  clients: any[] = [];
+  @ViewChild(NfsRateLimitComponent, { static: false })
+  nfsRateLimitComponent!: NfsRateLimitComponent;
+  clients: NfsClient[] = [];
 
   permission: Permission;
   nfsForm: CdFormGroup;
@@ -62,28 +79,30 @@ export class NfsFormComponent extends CdForm implements OnInit {
   allClusters: NFSClusterOption[] = null;
   icons = Icons;
 
-  allFsNames: any[] = null;
+  allFsNames: string[] = null;
 
-  allRGWUsers: any[] = null;
+  allRGWUsers: string[] = null;
 
   storageBackend: SUPPORTED_FSAL;
   storageBackendError: string = null;
 
   defaultAccessType = { RGW: 'RO' };
-  nfsAccessType: any[] = [];
-  nfsSquash: any[] = [];
+  nfsAccessType: { value: string; help: string }[] = [];
+  nfsSquash: string[] = [];
 
   action: string;
   resource: string;
-
-  allsubvolgrps: any[] = [];
-  allsubvols: any[] = [];
+  nfsType = NfsType;
+  allsubvolgrps: CephfsSubvolumeGroup[] = [];
+  allsubvols: CephfsSubvolume[] = [];
 
   selectedFsName: string = '';
   selectedSubvolGroup: string = '';
   selectedSubvol: string = '';
   selectedClusterId: string = '';
   defaultSubVolGroup = DEFAULT_SUBVOLUME_GROUP;
+  exportAllConfig: NFSBwIopConfig;
+  clusterAllConfig: NFSBwIopConfig;
 
   pathDataSource = (text$: Observable<string>) => {
     return text$.pipe(
@@ -114,7 +133,9 @@ export class NfsFormComponent extends CdForm implements OnInit {
     private rgwSiteService: RgwSiteService,
     private formBuilder: CdFormBuilder,
     private taskWrapper: TaskWrapperService,
-    public actionLabels: ActionLabelsI18n
+    private taskManagerService: TaskManagerService,
+    public actionLabels: ActionLabelsI18n,
+    private notificationService: NotificationService
   ) {
     super();
     this.permission = this.authStorageService.getPermissions().pool;
@@ -126,13 +147,12 @@ export class NfsFormComponent extends CdForm implements OnInit {
     this.nfsAccessType = this.nfsService.nfsAccessType;
     this.nfsSquash = Object.keys(this.nfsService.nfsSquash);
     this.createForm();
-    const promises: Observable<any>[] = [this.nfsService.listClusters(true)];
 
-    if (this.storageBackend === SUPPORTED_FSAL.RGW) {
-      promises.push(this.rgwSiteService.get('realms'));
-    } else {
-      promises.push(this.nfsService.filesystems());
-    }
+    const clusters$ = this.nfsService.listClusters(true) as Observable<NFSCluster[]>;
+    const fsals$ =
+      this.storageBackend === SUPPORTED_FSAL.RGW
+        ? this.rgwSiteService.get('realms')
+        : this.nfsService.filesystems();
 
     if (this.router.url.startsWith(`/${getPathfromFsal(this.storageBackend)}/nfs/edit`)) {
       this.isEdit = true;
@@ -152,8 +172,12 @@ export class NfsFormComponent extends CdForm implements OnInit {
               this.setUsers();
             }
           }
-          promises.push(this.nfsService.get(this.cluster_id, this.export_id));
-          this.getData(promises);
+          this.getData(
+            clusters$,
+            fsals$,
+            this.nfsService.get(this.cluster_id, this.export_id),
+            this.nfsService.getClusterBandwidthOpsConfig(this.cluster_id)
+          );
         }
       );
       this.nfsForm.get('cluster_id').disable();
@@ -176,23 +200,41 @@ export class NfsFormComponent extends CdForm implements OnInit {
           }
         }
       );
-
       if (this.storageBackend === SUPPORTED_FSAL.RGW) {
-        this.nfsForm.get('rgw_export_type').setValue('bucket');
+        this.nfsForm.get('rgw_export_type').setValue(RgwExportType.BUCKET);
         this.setBucket();
       }
-      this.getData(promises);
+      this.getData(clusters$, fsals$);
     }
   }
 
-  getData(promises: Observable<any>[]) {
-    forkJoin(promises).subscribe((data: any[]) => {
-      this.resolveClusters(data[0]);
-      this.resolveFsals(data[1]);
-      if (data[2]) {
-        this.resolveModel(data[2]);
+  getData(
+    clusters: Observable<NFSCluster[]>,
+    fsals: Observable<any>,
+    exportData: Observable<NfsFormModel | null> = of(null),
+    clusterConfig: Observable<NFSBwIopConfig | null> = of(null)
+  ) {
+    forkJoin([clusters, fsals, exportData, clusterConfig]).subscribe(
+      ([clusterList, fsalList, exportModel, qosConfig]) => {
+        this.resolveClusters(clusterList);
+        this.resolveFsals(fsalList);
+        if (exportModel) {
+          this.resolveModel(exportModel);
+          if (exportModel.pseudo) {
+            this.getExportData(exportModel.pseudo);
+          }
+        }
+        if (qosConfig) {
+          this.clusterAllConfig = qosConfig;
+        }
+        this.loadingReady();
       }
-      this.loadingReady();
+    );
+  }
+
+  getExportData(pseudoPath: string) {
+    this.nfsService.getExportBandwidthOpsConfig(this.cluster_id, pseudoPath).subscribe((obj) => {
+      this.exportAllConfig = obj;
     });
   }
 
@@ -225,14 +267,14 @@ export class NfsFormComponent extends CdForm implements OnInit {
     (subvolgrp === this.defaultSubVolGroup
       ? this.subvolService.get(fs_name)
       : this.subvolService.get(fs_name, subvolgrp)
-    ).subscribe((data: any) => {
+    ).subscribe((data: CephfsSubvolume[]) => {
       this.allsubvols = data;
     });
     this.setUpVolumeValidation();
   }
 
   getSubVolGrp(fs_name: string) {
-    this.subvolgrpService.get(fs_name).subscribe((data: any) => {
+    this.subvolgrpService.get(fs_name).subscribe((data: CephfsSubvolumeGroup[]) => {
       this.allsubvolgrps = data;
     });
   }
@@ -242,9 +284,9 @@ export class NfsFormComponent extends CdForm implements OnInit {
     const subvolGroup = this.nfsForm.getValue('subvolume_group');
 
     return new Promise<void>((resolve, reject) => {
-      if (subvolGroup == this.defaultSubVolGroup) {
+      if (subvolGroup === this.defaultSubVolGroup) {
         this.updatePath('/volumes/' + this.defaultSubVolGroup);
-      } else if (subvolGroup != '') {
+      } else if (subvolGroup !== '') {
         this.subvolgrpService
           .info(fsName, subvolGroup)
           .pipe(map((data) => data['path']))
@@ -407,35 +449,32 @@ export class NfsFormComponent extends CdForm implements OnInit {
     });
   }
 
-  resolveModel(res: any) {
+  resolveModel(res: NfsFormModel) {
     if (res.fsal.name === 'CEPH') {
       res.sec_label_xattr = res.fsal.sec_label_xattr;
     }
 
-    res.protocolNfsv4 = res.protocols.indexOf(4) !== -1;
-    res.protocolNfsv3 = res.protocols.indexOf(3) !== -1;
+    const protocols = res.protocols ?? [];
+    const transports = res.transports ?? [];
+
+    res.protocolNfsv4 = protocols.indexOf(4) !== -1;
+    res.protocolNfsv3 = protocols.indexOf(3) !== -1;
     delete res.protocols;
 
-    res.transportTCP = res.transports.indexOf('TCP') !== -1;
-    res.transportUDP = res.transports.indexOf('UDP') !== -1;
-    res.transportRDMA = res.transports.indexOf('RDMA') !== -1;
+    res.transportTCP = transports.indexOf('TCP') !== -1;
+    res.transportUDP = transports.indexOf('UDP') !== -1;
+    res.transportRDMA = transports.indexOf('RDMA') !== -1;
     delete res.transports;
 
     Object.entries(this.nfsService.nfsSquash).forEach(([key, value]) => {
-      if (value.includes(res.squash)) {
+      if (res.squash && value.includes(res.squash)) {
         res.squash = key;
       }
     });
 
-    res.clients.forEach((client: any) => {
-      let addressStr = '';
-      client.addresses.forEach((address: string) => {
-        addressStr += address + ', ';
-      });
-      if (addressStr.length >= 2) {
-        addressStr = addressStr.substring(0, addressStr.length - 2);
-      }
-      client.addresses = addressStr;
+    res.clients.forEach((client: NfsClient) => {
+      const addresses = Array.isArray(client.addresses) ? client.addresses : [client.addresses];
+      client.addresses = addresses.join(', ');
     });
 
     this.nfsForm.patchValue(res);
@@ -443,7 +482,7 @@ export class NfsFormComponent extends CdForm implements OnInit {
     this.clients = res.clients;
 
     if (this.isEdit) {
-      if (res?.fsal?.name === SUPPORTED_FSAL.CEPH && res?.path) {
+      if (res?.fsal?.name === SUPPORTED_FSAL.CEPH && res?.path && res.fsal.fs_name) {
         this.getSubVolGrp(res.fsal.fs_name);
         this.resolveCephfsPath(res.path, res.fsal.fs_name);
       }
@@ -475,12 +514,14 @@ export class NfsFormComponent extends CdForm implements OnInit {
       cluster_id: cluster.name,
       enable_rdma: cluster.enable_rdma ?? false
     }));
-    if (!this.isEdit && this.selectedClusterId) {
-      const target = this.allClusters.find((c) => c.cluster_id === this.selectedClusterId);
-      if (target) {
-        this.nfsForm.get('cluster_id').setValue(target.cluster_id);
-        this.nfsForm.get('transportRDMA').setValue(target.enable_rdma);
-      }
+    if (!this.isEdit && this.allClusters.length > 0) {
+      const preselected =
+        this.selectedClusterId &&
+        this.allClusters.find((c) => c.cluster_id === this.selectedClusterId);
+      this.nfsForm
+        .get('cluster_id')
+        .setValue(preselected ? preselected.cluster_id : this.allClusters[0].cluster_id);
+      this.registerClusterIdChange(this.nfsForm.getValue('cluster_id'));
     }
   }
 
@@ -511,7 +552,12 @@ export class NfsFormComponent extends CdForm implements OnInit {
       this.nfsForm.patchValue({
         subvolume_group: this.selectedSubvolGroup
       });
-      this.getSubVol();
+      (this.selectedSubvolGroup === this.defaultSubVolGroup
+        ? this.subvolService.get(this.selectedFsName)
+        : this.subvolService.get(this.selectedFsName, this.selectedSubvolGroup)
+      ).subscribe((data: CephfsSubvolume[]) => {
+        this.allsubvols = data;
+      });
     }
     if (!_.isEmpty(this.selectedSubvol)) {
       this.nfsForm.patchValue({
@@ -521,7 +567,7 @@ export class NfsFormComponent extends CdForm implements OnInit {
     }
   }
 
-  resolveFilesystems(filesystems: any[]) {
+  resolveFilesystems(filesystems: string[]) {
     this.allFsNames = filesystems;
     if (!this.isEdit) {
       this.resolveRouteParams();
@@ -555,7 +601,7 @@ export class NfsFormComponent extends CdForm implements OnInit {
     this.nfsForm.get('fsal.user_id').enable();
     this.nfsForm.get('path').setValue('');
     this.nfsForm.get('path').disable();
-    this.rgwUserService.list().subscribe((users: any) => {
+    this.rgwUserService.list().subscribe((users: string[]) => {
       this.allRGWUsers = users;
     });
   }
@@ -597,13 +643,11 @@ export class NfsFormComponent extends CdForm implements OnInit {
     }
   }
 
-  getAccessTypeHelp(accessType: string) {
-    const accessTypeItem = this.nfsAccessType.find((currentAccessTypeItem) => {
-      if (accessType === currentAccessTypeItem.value) {
-        return currentAccessTypeItem;
-      }
-    });
-    return _.isObjectLike(accessTypeItem) ? accessTypeItem.help : '';
+  getAccessTypeHelp(accessType: string): string {
+    const accessTypeItem = this.nfsAccessType.find(
+      (currentAccessTypeItem) => accessType === currentAccessTypeItem.value
+    );
+    return accessTypeItem?.help ?? '';
   }
 
   getId() {
@@ -616,7 +660,7 @@ export class NfsFormComponent extends CdForm implements OnInit {
     return '';
   }
 
-  private getPathTypeahead(path: any) {
+  private getPathTypeahead(path: string) {
     if (!_.isString(path) || path === '/') {
       return of([]);
     }
@@ -630,7 +674,7 @@ export class NfsFormComponent extends CdForm implements OnInit {
     );
   }
 
-  private getBucketTypeahead(path: string): Observable<any> {
+  private getBucketTypeahead(path: string): Observable<string[]> {
     if (_.isString(path) && path !== '/' && path !== '') {
       return this.rgwBucketService.list().pipe(
         map((bucketList) =>
@@ -644,34 +688,139 @@ export class NfsFormComponent extends CdForm implements OnInit {
       return of([]);
     }
   }
+  childCompErrorHandler(control: CdFormGroup) {
+    this.nfsForm.addControl('rateLimit', control);
+  }
 
   submitAction() {
-    let action: Observable<any>;
     const requestModel = this.buildRequest();
-
-    if (this.isEdit) {
-      action = this.taskWrapper.wrapTaskAroundCall({
-        task: new FinishedTask('nfs/edit', {
+    const clusterId = requestModel.cluster_id;
+    const pseudoPath = requestModel.pseudo;
+    const bandwidth = this.nfsRateLimitComponent?.getRateLimitFormValue();
+    const iops = this.nfsRateLimitComponent?.getRateLimitOpsFormValue();
+    const task = this.isEdit
+      ? new FinishedTask('nfs/edit', {
           cluster_id: this.cluster_id,
           export_id: _.parseInt(this.export_id)
-        }),
-        call: this.nfsService.update(this.cluster_id, _.parseInt(this.export_id), requestModel)
-      });
-    } else {
-      action = this.taskWrapper.wrapTaskAroundCall({
-        task: new FinishedTask('nfs/create', {
+        })
+      : new FinishedTask('nfs/create', {
           path: requestModel.path,
-          fsal: requestModel.fsal,
+          fsal: requestModel.fsal.name,
           cluster_id: requestModel.cluster_id
-        }),
-        call: this.nfsService.create(requestModel)
-      });
-    }
+        });
+    // shareReplay so we can read HTTP status; wrapper does not emit next.
+    const call = (
+      this.isEdit
+        ? this.nfsService.update(this.cluster_id, _.parseInt(this.export_id), requestModel)
+        : this.nfsService.create(requestModel)
+    ).pipe(shareReplay(1));
 
-    action.subscribe({
-      error: (errorResponse: CdHttpErrorResponse) => this.setFormErrors(errorResponse),
-      complete: () => this.router.navigate([`/${getPathfromFsal(this.storageBackend)}/nfs`])
+    this.taskWrapper.wrapTaskAroundCall({ task, call }).subscribe({
+      error: (errorResponse: CdHttpErrorResponse) => this.setFormErrors(errorResponse)
     });
+
+    call.subscribe({
+      next: (resp) => {
+        if (resp?.status === 202) {
+          this.taskManagerService.subscribe(task.name, task.metadata, (finished: FinishedTask) => {
+            if (finished.success) {
+              this.applyRateLimitsAfterExport(clusterId, pseudoPath, bandwidth, iops);
+            } else {
+              this.handleSubmitError();
+            }
+          });
+        } else {
+          this.applyRateLimitsAfterExport(clusterId, pseudoPath, bandwidth, iops);
+        }
+      }
+    });
+  }
+
+  private applyRateLimitsAfterExport(
+    clusterId: string,
+    pseudoPath: string,
+    bandwidth: NFSBwIopConfig,
+    iops: NFSBwIopConfig
+  ): void {
+    const rateLimitCalls: Observable<unknown>[] = [];
+    if (
+      bandwidth &&
+      ((bandwidth.enable_qos && this.clusterAllConfig?.enable_bw_control) ||
+        (!bandwidth.enable_qos && this.exportAllConfig?.enable_bw_control))
+    ) {
+      rateLimitCalls.push(
+        this.buildRateLimitCall(RateLimitType.Bandwidth, clusterId, pseudoPath, bandwidth)
+      );
+    }
+    if (
+      iops &&
+      ((iops.enable_ops && this.clusterAllConfig?.enable_iops_control) ||
+        (!iops.enable_ops && this.exportAllConfig?.enable_iops_control))
+    ) {
+      rateLimitCalls.push(this.buildRateLimitCall(RateLimitType.Iops, clusterId, pseudoPath, iops));
+    }
+    if (rateLimitCalls.length > 0) {
+      concat(...rateLimitCalls)
+        .pipe(last())
+        .subscribe({
+          error: () => {
+            this.notificationService.show(
+              NotificationType.error,
+              $localize`Export saved, but some rate limit updates failed. Some changes may already be applied; reload the export before retrying.`
+            );
+            this.handleSubmitError();
+          },
+          complete: () => {
+            this.handleSubmitComplete($localize`Update Rate Limit For Export`);
+            this.navigateToClusterOverview(clusterId);
+          }
+        });
+    } else {
+      this.navigateToClusterOverview(clusterId);
+    }
+  }
+
+  private navigateToClusterOverview(clusterId?: string): void {
+    const id = clusterId || this.cluster_id || this.nfsForm.getValue('cluster_id');
+    const base = `/${getPathfromFsal(this.storageBackend)}/nfs`;
+    this.router.navigate(id ? [`${base}/cluster`, id] : [base]);
+  }
+
+  private buildRateLimitCall(
+    type: RateLimitType,
+    cluster_id: string,
+    pseudo_path: string,
+    rateLimit: NFSBwIopConfig
+  ): Observable<unknown> {
+    if (type === RateLimitType.Bandwidth) {
+      const rateLimitObj: NFSBwIopConfig = {
+        ...rateLimit,
+        pseudo_path,
+        disable_qos: !rateLimit.enable_qos,
+        cluster_id
+      };
+      delete rateLimitObj.enable_qos;
+      delete rateLimitObj.qos_type;
+      return this.nfsService.enableQosForExports(rateLimitObj);
+    } else {
+      const rateLimitObj: NFSBwIopConfig = {
+        ...rateLimit,
+        pseudo_path,
+        disable_ops: !rateLimit.enable_ops,
+        cluster_id
+      };
+      delete rateLimitObj.enable_ops;
+      delete rateLimitObj.qos_type;
+      return this.nfsService.enableQosOpsForExports(rateLimitObj);
+    }
+  }
+
+  private handleSubmitError() {
+    this.nfsForm.setErrors({ cdSubmitButton: true });
+  }
+
+  private handleSubmitComplete(notificationTitle: string) {
+    this.notificationService.show(NotificationType.success, notificationTitle);
   }
 
   private setFormErrors(errorResponse: CdHttpErrorResponse) {
@@ -686,8 +835,8 @@ export class NfsFormComponent extends CdForm implements OnInit {
     this.nfsForm.setErrors({ cdSubmitButton: true });
   }
 
-  private buildRequest() {
-    const requestModel: any = _.cloneDeep(this.nfsForm.getRawValue());
+  private buildRequest(): NfsFormModel {
+    const requestModel = _.cloneDeep(this.nfsForm.getRawValue()) as NfsFormModel;
     if (this.isEdit) {
       requestModel.export_id = _.parseInt(this.export_id);
       requestModel.path = this.nfsForm.get('path').value;
@@ -737,7 +886,7 @@ export class NfsFormComponent extends CdForm implements OnInit {
     }
     delete requestModel.transportRDMA;
 
-    requestModel.clients.forEach((client: any) => {
+    requestModel.clients.forEach((client: NfsClient) => {
       if (_.isString(client.addresses)) {
         client.addresses = _(client.addresses)
           .split(/[ ,]+/)
@@ -763,7 +912,7 @@ export class NfsFormComponent extends CdForm implements OnInit {
       requestModel.fsal.sec_label_xattr = requestModel.sec_label_xattr;
     }
     delete requestModel.sec_label_xattr;
-
+    delete requestModel.rateLimit;
     return requestModel;
   }
 
@@ -782,5 +931,12 @@ export class NfsFormComponent extends CdForm implements OnInit {
         catchError(() => of({ pathNameNotAllowed: true }))
       );
     };
+  }
+
+  registerClusterIdChange(value: string) {
+    this.clusterChangeHandler();
+    this.nfsService.getClusterBandwidthOpsConfig(value).subscribe((clusterData: NFSBwIopConfig) => {
+      this.clusterAllConfig = clusterData;
+    });
   }
 }

@@ -80,14 +80,14 @@ describe('NfsClusterComponent', () => {
       ]);
     });
 
-    it('should render Status with the status class mapping', () => {
+    it('should render Status with an icon and text', () => {
       const statusColumn = component.columns.find((column) => column.prop === 'status');
       expect(statusColumn.cellTemplate).toBeTruthy();
       expect(statusColumn.customTemplateConfig.map).toEqual({
-        Running: { class: 'tag-success' },
-        Degraded: { class: 'tag-warning' },
-        Stopped: { class: 'tag-danger' },
-        Unknown: { class: 'tag-default' }
+        Running: { status: 'success' },
+        Degraded: { status: 'warning' },
+        Stopped: { status: 'danger' },
+        Unknown: { status: 'info' }
       });
     });
   });
@@ -161,7 +161,7 @@ describe('NfsClusterComponent', () => {
       );
     });
 
-    it('should show a dash when no backends are running', async () => {
+    it('should mark status Stopped when no backends are running', async () => {
       await expectClusterRows(
         [
           {
@@ -173,11 +173,11 @@ describe('NfsClusterComponent', () => {
           } as NFSCluster
         ],
         [],
-        [{ name: 'cluster1', status: '-' }]
+        [{ name: 'cluster1', status: 'Stopped' }]
       );
     });
 
-    it('should show a dash when backends are missing', async () => {
+    it('should mark status Unknown when backends are missing', async () => {
       await expectClusterRows(
         [
           {
@@ -190,8 +190,16 @@ describe('NfsClusterComponent', () => {
         ],
         [],
         [
-          { name: 'cluster1', status: '-', eventsLink: ['/services', 'nfs.cluster1', 'events'] },
-          { name: 'cluster2', status: '-', eventsLink: ['/services', 'nfs.cluster2', 'events'] }
+          {
+            name: 'cluster1',
+            status: 'Unknown',
+            eventsLink: ['/services', 'nfs.cluster1', 'events']
+          },
+          {
+            name: 'cluster2',
+            status: 'Unknown',
+            eventsLink: ['/services', 'nfs.cluster2', 'events']
+          }
         ]
       );
     });
