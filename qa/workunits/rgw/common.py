@@ -165,6 +165,15 @@ def upload_object(client, bucket_name, object_key, body, extra_args):
         client.put_object(Bucket=bucket_name, Key=object_key, Body=body,
                           **extra_args)
 
+def has_pending_write(bucket_name, object_key):
+    """
+    True if a write to the key has a pending bucket index entry: one that
+    it prepared and has not completed or canceled yet.
+    """
+    out = exec_cmd(f'radosgw-admin bi list --bucket={bucket_name} --object={object_key}')
+    entries = json.loads(out.replace(b'\x80', b'0x80'))
+    return any(e['entry'].get('pending_map') for e in entries)
+
 def put_objects(bucket, key_list):
     objs = []
     for key in key_list:
