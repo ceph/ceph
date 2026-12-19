@@ -9,6 +9,8 @@
  */
 
 #include "gtest/gtest.h"
+#include "ceph_release.h"
+#include "common/ceph_strings.h"
 #include "mon/OSDMonitor.h"
 #include "osd/OSDMap.h"
 #include "osd/osd_types.h"
@@ -1440,10 +1442,13 @@ TEST_F(OSDMonitorProfileCopyNameTest, OtherContents) {
   EXPECT_EQ("pool-k2-m2-2", copy_name("pool-k2-m2"));
 }
 
-// Test the commit hint names the command and the release
+// Test the commit hint names the command and the release that brings pool
+// migration, which the build chooses
 TEST(OSDMonitorUpgradeHintTest, NamesCommandAndRelease) {
-  EXPECT_EQ("the upgrade is committed with 'ceph osd require-osd-release "
-            "vampire'", OSDMonitor::num_zones_upgrade_hint());
+  EXPECT_EQ(std::string("the upgrade is committed with 'ceph osd "
+                        "require-osd-release ") +
+              ceph_release_name(CEPH_POOL_MIGRATION_RELEASE) + "'",
+            OSDMonitor::num_zones_upgrade_hint());
 }
 
 class OSDMonitorCrushRuleSuitsPoolTest
