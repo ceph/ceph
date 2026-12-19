@@ -822,53 +822,6 @@ int JournalTool::recover_dentries(
     // all hardlinks we find.
     version_t old_fnode_version = 0;
 
-    // Update fnode in omap header of dirfrag object
-    bool write_fnode = false;
-    bufferlist old_fnode_bl;
-    r = input.omap_get_header(frag_oid.name, &old_fnode_bl);
-    if (r == -ENOENT) {
-      // Creating dirfrag from scratch
-      dout(4) << "failed to read OMAP header from directory fragment "
-        << frag_oid.name << " " << cpp_strerror(r) << dendl;
-      write_fnode = true;
-      // Note: creating the dirfrag *without* a backtrace, relying on
-      // MDS to regenerate backtraces on read or in FSCK
-    } else if (r == 0) {
-      // Conditionally update existing omap header
-      fnode_t old_fnode;
-      auto old_fnode_iter = old_fnode_bl.cbegin();
-      try {
-        old_fnode.decode(old_fnode_iter);
-        dout(4) << "frag " << frag_oid.name << " fnode old v" <<
-          old_fnode.version << " vs new v" << lump.fnode->version << dendl;
-        old_fnode_version = old_fnode.version;
-        write_fnode = old_fnode_version < lump.fnode->version;
-      } catch (const buffer::error &err) {
-        dout(1) << "frag " << frag_oid.name
-                << " is corrupt, overwriting" << dendl;
-        write_fnode = true;
-      }
-    } else {
-      // Unexpected error
-      dout(4) << "failed to read OMAP header from directory fragment "
-        << frag_oid.name << " " << cpp_strerror(r) << dendl;
-      return r;
-    }
-
-    if ((other_pool || write_fnode) && !dry_run) {
-      dout(4) << "writing fnode to omap header" << dendl;
-      bufferlist fnode_bl;
-      lump.fnode->encode(fnode_bl);
-      if (!other_pool || frag.ino >= MDS_INO_SYSTEM_BASE) {
-	r = output.omap_set_header(frag_oid.name, fnode_bl);
-      }
-      if (r != 0) {
-        derr << "Failed to write fnode for frag object "
-             << frag_oid.name << dendl;
-        return r;
-      }
-    }
-
     std::set<std::string> read_keys;
 
     // Compose list of potentially-existing dentries we would like to fetch
@@ -896,16 +849,76 @@ int JournalTool::recover_dentries(
       read_keys.insert(key);
     }
 
-    // Perform bulk read of existing dentries
+    // Read the fnode in the omap header of the dirfrag object and the
+    // existing dentries in one operation: a journal holds millions of
+    // lumps, and each round trip to the OSD counts.
+    bool write_fnode = false;
+    bufferlist old_fnode_bl;
     std::map<std::string, bufferlist> read_vals;
-    r = input.omap_get_vals_by_keys(frag_oid.name, read_keys, &read_vals);
-    if (r == -ENOENT && other_pool) {
-      r = output.omap_get_vals_by_keys(frag_oid.name, read_keys, &read_vals);
+    {
+      librados::ObjectReadOperation rop;
+      int header_r = 0, vals_r = 0;
+      rop.omap_get_header(&old_fnode_bl, &header_r);
+      rop.omap_get_vals_by_keys(read_keys, &read_vals, &vals_r);
+      r = input.operate(frag_oid.name, &rop, nullptr);
+      if (r == 0 && header_r < 0)
+        r = header_r;
+      if (r == 0 && vals_r < 0)
+        r = vals_r;
     }
-    if (r != 0) {
+    if (r == -ENOENT) {
+      // Creating dirfrag from scratch
+      dout(4) << "failed to read OMAP header from directory fragment "
+        << frag_oid.name << " " << cpp_strerror(r) << dendl;
+      write_fnode = true;
+      read_vals.clear();
+      // Note: creating the dirfrag *without* a backtrace, relying on
+      // MDS to regenerate backtraces on read or in FSCK
+      r = 0;
+      if (other_pool) {
+        r = output.omap_get_vals_by_keys(frag_oid.name, read_keys, &read_vals);
+        if (r == -ENOENT) {
+          read_vals.clear();
+          r = 0;
+        }
+      }
+      if (r != 0) {
+        derr << "unexpected error reading fragment object "
+             << frag_oid.name << ": " << cpp_strerror(r) << dendl;
+        return r;
+      }
+    } else if (r == 0) {
+      // Conditionally update existing omap header
+      fnode_t old_fnode;
+      auto old_fnode_iter = old_fnode_bl.cbegin();
+      try {
+        old_fnode.decode(old_fnode_iter);
+        dout(4) << "frag " << frag_oid.name << " fnode old v" <<
+          old_fnode.version << " vs new v" << lump.fnode->version << dendl;
+        old_fnode_version = old_fnode.version;
+        write_fnode = old_fnode_version < lump.fnode->version;
+      } catch (const buffer::error &err) {
+        dout(1) << "frag " << frag_oid.name
+                << " is corrupt, overwriting" << dendl;
+        write_fnode = true;
+      }
+    } else {
+      // Unexpected error
       derr << "unexpected error reading fragment object "
            << frag_oid.name << ": " << cpp_strerror(r) << dendl;
       return r;
+    }
+
+    // Write the fnode, new and changed dentries and the removal of null
+    // dentries in one operation as well
+    librados::ObjectWriteOperation wop;
+    if ((other_pool || write_fnode) && !dry_run) {
+      dout(4) << "writing fnode to omap header" << dendl;
+      bufferlist fnode_bl;
+      lump.fnode->encode(fnode_bl);
+      if (!other_pool || frag.ino >= MDS_INO_SYSTEM_BASE) {
+	wop.omap_set_header(fnode_bl);
+      }
     }
 
     // Compose list of dentries we will write back
@@ -1113,20 +1126,19 @@ int JournalTool::recover_dentries(
 
     // Write back any new/changed dentries
     if (!write_vals.empty()) {
-      r = output.omap_set(frag_oid.name, write_vals);
-      if (r != 0) {
-	derr << "error writing dentries to " << frag_oid.name
-	     << ": " << cpp_strerror(r) << dendl;
-	return r;
-      }
+      wop.omap_set(write_vals);
     }
 
     // remove any null dentries
     if (!null_vals.empty()) {
-      r = output.omap_rm_keys(frag_oid.name, null_vals);
+      wop.omap_rm_keys(null_vals);
+    }
+
+    if (wop.size() > 0) {
+      r = output.operate(frag_oid.name, &wop);
       if (r != 0) {
-	derr << "error removing dentries from " << frag_oid.name
-	  << ": " << cpp_strerror(r) << dendl;
+	derr << "error writing fnode and dentries to " << frag_oid.name
+	     << ": " << cpp_strerror(r) << dendl;
 	return r;
       }
     }
