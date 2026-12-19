@@ -732,6 +732,108 @@ ln dir_1/original dir_2/linkto
         self.wait_until_true(lambda: self.fs.data_objects_absent(ino, size),
                              timeout=60, period=2)
 
+    def test_stop_with_hard_link_load(self):
+        """
+        That no MDS aborts while ranks stop and start again under a load of
+        hard links. Clients make a file, make a hard link to it, and unlink
+        the primary name, in directories of rank 1. Rank 1 renames the
+        stray of each unlinked primary name into its remote link, and the
+        stop of rank 1 exports these inodes. Then max_mds goes from 2 to 1
+        and back, in 5 cycles.
+
+        Before, rank 0 could expire an inode that a rename still exported,
+        and abort in MDCache::expire_recursive(). The test is probabilistic:
+        without the correction, it does not fail in each run.
+        """
+        load = dedent("""
+            import os, sys
+            d, stop = sys.argv[1], sys.argv[2]
+            pid = os.getpid()
+            i = 0
+            err = 0
+            errs_in_sequence = 0
+            while not os.path.exists(stop) and os.path.isdir(d):
+                h = "%s/h.%d.%d" % (d, pid, i)
+                link = "%s/l.%d.%d" % (d, pid, i)
+                try:
+                    with open(h, "w") as f:
+                        f.write("%d %d" % (pid, i))
+                    os.link(h, link)
+                    os.unlink(h)
+                    if i % 10 != 0:
+                        os.unlink(link)
+                    errs_in_sequence = 0
+                except OSError as e:
+                    print("error: %s" % e, file=sys.stderr)
+                    err += 1
+                    errs_in_sequence += 1
+                    if errs_in_sequence >= 20:
+                        break
+                i += 1
+            print("ops=%d err=%d" % (i, err))
+            """)
+        self.fs.set_max_mds(2)
+        status = self.fs.wait_for_daemons()
+        gid0 = self.fs.get_rank(rank=0, status=status)['gid']
+        dirs = [f"hl{n}" for n in range(6)]
+        # an export pin moves only a directory with entries
+        self.mount_a.run_shell_payload(
+            " && ".join(f"mkdir {d} && touch {d}/keep" for d in dirs))
+        script = self.mount_a.client_remote.mktemp(data=load)
+
+        def on_rank1(d):
+            # The load can fragment a directory, so it can be more than one
+            # subtree. A dirfrag that is still in a subtree of rank 0 is not
+            # examined, so a load can start before the last dirfrag moves.
+            subtrees = self._get_subtrees(rank="all", path=f"/{d}")
+            return bool(subtrees) and \
+                all(s['auth_first'] == 1 for s in subtrees)
+
+        for cycle in range(5):
+            log.info(f"cycle {cycle}")
+            for d in dirs:
+                self.mount_a.setfattr(d, "ceph.dir.pin", "1")
+            self.wait_until_true(lambda: all(map(on_rank1, dirs)),
+                                 timeout=120)
+            self.mount_a.run_shell_payload("rm -f stop_hl")
+            loads = [self.mount_a.run_shell_payload(
+                f"python3 {script} {d} stop_hl", wait=False)
+                for d in dirs for _ in range(2)]
+            try:
+                time.sleep(8)
+                start = time.monotonic()
+                self.fs.set_max_mds(1)
+                # The loads continue during the stop: the race needs them.
+                # Then a stop can take some minutes.
+                self.wait_until_true(lambda: self._is_stopped(1),
+                                     timeout=600)
+                log.info(f"cycle {cycle}: rank 1 stopped in "
+                         f"{time.monotonic() - start:.1f} s")
+            finally:
+                # Stop the loads also when the test fails, before tearDown
+                # unmounts the client.
+                self.mount_a.run_shell_payload("touch stop_hl", timeout=30,
+                                               check_status=False)
+                self.wait_until_true(
+                    lambda: all(p.finished for p in loads), timeout=60)
+            for p in loads:
+                p.wait()
+                out = p.stdout.getvalue().strip()
+                log.info(f"load: {out}")
+                self.assertRegex(out, r"^ops=[1-9][0-9]* err=0$")
+            self.assertEqual(self.fs.get_rank(rank=0)['gid'], gid0)
+            self.mount_a.run_shell_payload(
+                "for f in hl*/l.*; do n=${f##*/l.}; "
+                "test \"$(cat $f)\" = \"${n%.*} ${n##*.}\" || exit 1; done")
+            # Each cycle starts with the directories of the first cycle: only
+            # "keep" stays.
+            self.mount_a.run_shell_payload(
+                f"find {' '.join(dirs)} -type f ! -name keep -delete")
+            self.fs.set_max_mds(2)
+            status = self.fs.wait_for_daemons()
+            self.assertEqual(
+                self.fs.get_rank(rank=0, status=status)['gid'], gid0)
+
     def test_migration_on_shutdown_target_fails(self):
         """
         That when mds.0 fails before replying to a stray migration from a
