@@ -1526,6 +1526,42 @@ TEST(LibCephFS, LlreadvLlwritev) {
   ceph_shutdown(cmount);
 }
 
+TEST(LibCephFS, LlGetStripeOsd) {
+  struct ceph_mount_info *cmount;
+  ASSERT_EQ(ceph_create(&cmount, NULL), 0);
+  ASSERT_EQ(ceph_conf_read_file(cmount, NULL), 0);
+  ASSERT_EQ(0, ceph_conf_parse_env(cmount, NULL));
+  ASSERT_EQ(do_ceph_mount(cmount, NULL), 0);
+
+  char filename[256];
+  sprintf(filename, "test_llgetstripeosd%u", getpid());
+
+  Inode *root, *file;
+  ASSERT_EQ(ceph_ll_lookup_root(cmount, &root), 0);
+
+  Fh *fh;
+  struct ceph_statx stx;
+  UserPerm *perms = ceph_mount_perms(cmount);
+  ASSERT_EQ(ceph_ll_create(cmount, root, filename, 0666,
+		    O_RDWR|O_CREAT|O_TRUNC, &file, &fh, &stx, 0, 0, perms), 0);
+
+  // the OSD comes from the layout the caller passes in
+  struct ceph_file_layout layout;
+  ASSERT_EQ(ceph_ll_file_layout(cmount, file, &layout), 0u);
+  ASSERT_GE(ceph_ll_get_stripe_osd(cmount, file, 0, &layout), 0);
+  ASSERT_GE(ceph_ll_get_stripe_osd(cmount, file, 1000, &layout), 0);
+
+  // a zeroed layout is rejected instead of dividing by zero
+  memset(&layout, 0, sizeof(layout));
+  ASSERT_EQ(ceph_ll_get_stripe_osd(cmount, file, 0, &layout), -EINVAL);
+
+  ceph_ll_close(cmount, fh);
+  ceph_ll_unlink(cmount, root, filename, perms);
+  ceph_ll_put(cmount, file);
+  ceph_ll_put(cmount, root);
+  ceph_shutdown(cmount);
+}
+
 TEST(LibCephFS, StripeUnitGran) {
   struct ceph_mount_info *cmount;
   ASSERT_EQ(ceph_create(&cmount, NULL), 0);
