@@ -2,6 +2,10 @@
  The Ceph Community
 ====================
 
+.. meta::
+   :description: The Ceph mailing lists to ask the community for help, ceph-users for operational issues and ceph-devel for bugs, development packages and your own builds, with the ceph report output to attach.
+   :ceph-page-type: reference
+
 Ceph-users email list
 =====================
 

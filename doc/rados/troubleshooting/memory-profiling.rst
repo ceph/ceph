@@ -2,6 +2,10 @@
  Memory Profiling
 ==================
 
+.. meta::
+   :description: Profile the memory of Ceph Monitors, OSDs, MDS and RGW daemons with the TCMalloc heap profiler: start and stop it, print stats, dump and compare heaps, release memory, or use Valgrind Massif.
+   :ceph-page-type: procedure
+
 Ceph Monitor, OSD, MDS, and RGW can report ``TCMalloc`` heap profiles. Install
 ``google-perftools`` if you want to generate these. Your OS distribution might
 package this under a different name (for example, ``gperftools``), and your OS
