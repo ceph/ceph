@@ -1,4 +1,5 @@
 import logging
+from contextlib import closing
 
 from nose import SkipTest
 from nose.tools import assert_not_equal, assert_equal
@@ -335,6 +336,66 @@ def test_az_archive_zone_double_object_replication_versioning():
     # check last versions' etags
     p10 = objs[0]['foo']['etag'] == latest_obj_az_etag
     assert_equal(p10, True)
+
+
+def _archive_null_version(suspended):
+    zones, archives = init_env()
+    source = next(z for z in zones if z.zone == get_realm().meta_master_zone())
+    archive = archives[0]
+    bucket = gen_bucket_name()
+    obj = dict(Bucket=bucket, Key='legacy')
+    client = source.s3_client
+    client.create_bucket(Bucket=bucket)
+    if suspended:
+        for status in ('Enabled', 'Suspended'):
+            client.put_bucket_versioning(
+                Bucket=bucket, VersioningConfiguration={'Status': status})
+
+    client.put_object(**obj, Body=b'first')
+    zone_meta_checkpoint(archive.zone)
+    zone_bucket_checkpoint(archive.zone, source.zone, bucket)
+    original = archive.s3_client.head_object(**obj)['VersionId']
+    assert_not_equal(original, 'null')
+    return source, archive, obj, original
+
+
+def _check_archive_versions(client, obj, original):
+    versions = client.list_object_versions(Bucket=obj['Bucket'])['Versions']
+    assert_equal(len(versions), 2)
+    latest = client.head_object(**obj)['VersionId']
+    assert_not_equal(latest, original)
+    assert_not_equal(latest, 'null')
+    return latest
+
+
+def test_az_suspended_null_version_overwrite():
+    """Each overwrite of a suspended null version gets its own archive ID."""
+    source, archive, obj, original = _archive_null_version(suspended=True)
+    source.s3_client.put_object(**obj, Body=b'second')
+    zone_bucket_checkpoint(archive.zone, source.zone, obj['Bucket'])
+
+    client = archive.s3_client
+    latest = _check_archive_versions(client, obj, original)
+    for version, data in ((original, b'first'), (latest, b'second')):
+        response = client.get_object(**obj, VersionId=version)
+        with closing(response['Body']) as body:
+            assert_equal(body.read(), data)
+
+
+def test_az_current_null_version_tagging():
+    """Tagging the null version after enabling versioning preserves the original."""
+    source, archive, obj, original = _archive_null_version(suspended=False)
+    source.s3_client.put_bucket_versioning(
+        Bucket=obj['Bucket'], VersioningConfiguration={'Status': 'Enabled'})
+    tags = [{'Key': 'stage', 'Value': 'reviewed'}]
+    source.s3_client.put_object_tagging(
+        **obj, VersionId='null', Tagging={'TagSet': tags})
+    zone_bucket_checkpoint(archive.zone, source.zone, obj['Bucket'])
+
+    client = archive.s3_client
+    latest = _check_archive_versions(client, obj, original)
+    assert_equal(client.get_object_tagging(**obj, VersionId=latest)['TagSet'], tags)
+    assert_equal(client.get_object_tagging(**obj, VersionId=original)['TagSet'], [])
 
 
 def test_az_deleted_object_replication():
