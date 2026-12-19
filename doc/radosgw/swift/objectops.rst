@@ -2,6 +2,10 @@
  Object Operations
 ===================
 
+.. meta::
+   :description: The Ceph Object Gateway (RGW) Swift API object requests: create, copy, get and delete an object, and get or update its metadata, with their syntax and headers.
+   :ceph-page-type: reference
+
 An object is a container for storing data and metadata. A container may
 have many objects, but the object names must be unique. This API enables a 
 client to create an object, set access controls and metadata, retrieve an 

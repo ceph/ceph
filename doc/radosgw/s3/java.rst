@@ -3,6 +3,10 @@
 Java S3 Examples
 ================
 
+.. meta::
+   :description: The Java code examples for the Ceph Object Gateway S3 API with the AWS Java SDK: build a client, list, create and delete buckets, upload, download and delete objects, set ACLs, and presign URLs.
+   :ceph-page-type: reference
+
 Prerequisites
 -------------
 

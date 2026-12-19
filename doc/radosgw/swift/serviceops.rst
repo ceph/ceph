@@ -2,6 +2,10 @@
  Service Operations
 ====================
 
+.. meta::
+   :description: The Ceph Object Gateway (RGW) Swift API request that lists the containers of an account, with its syntax, request parameters and response fields.
+   :ceph-page-type: reference
+
 To retrieve data about our Swift-compatible service, you may execute ``GET`` 
 requests using the ``X-Storage-Url`` value retrieved during authentication. 
 

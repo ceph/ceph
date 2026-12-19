@@ -3,6 +3,10 @@
 Ruby `AWS::SDK`_ Examples (aws-sdk gem ~>2)
 ===========================================
 
+.. meta::
+   :description: The Ruby code examples for the Ceph Object Gateway S3 API with the aws-sdk or aws-s3 gem: connect, create, list and delete buckets, even non-empty ones, manage objects and ACLs, and get download URLs.
+   :ceph-page-type: reference
+
 Settings
 ---------------------
 
