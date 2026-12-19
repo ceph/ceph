@@ -166,7 +166,10 @@ void ClusterWatcher::read_pool_peers(PoolPeers *pool_peers)
       }
     }
 
-    if (m_service_pools[pool_id] != service_daemon::CALLOUT_ID_NONE) {
+    // keep the callout if the peer's config-key couldn't be used. The peer is
+    // still passed on since it might be configured in a local ceph.conf.
+    if (r >= 0 &&
+        m_service_pools[pool_id] != service_daemon::CALLOUT_ID_NONE) {
       m_service_daemon->remove_callout(pool_id, m_service_pools[pool_id]);
       m_service_pools[pool_id] = service_daemon::CALLOUT_ID_NONE;
     }
@@ -206,7 +209,7 @@ int ClusterWatcher::resolve_peer_site_config_keys(int64_t pool_id,
 
   bufferlist out_bl;
   int r = m_cluster->mon_command(std::move(cmd), {}, &out_bl, nullptr);
-  if (r == -ENOENT || out_bl.length() == 0) {
+  if (r == -ENOENT) {
     return 0;
   } else if (r < 0) {
     derr << "error reading mirroring peer config for pool " << pool_name << ": "
@@ -216,6 +219,8 @@ int ClusterWatcher::resolve_peer_site_config_keys(int64_t pool_id,
       service_daemon::CALLOUT_LEVEL_WARNING,
       "mirroring peer config-key query failed");
     return r;
+  } else if (out_bl.length() == 0) {
+    return 0;
   }
 
   bool json_valid = false;
@@ -241,6 +246,7 @@ int ClusterWatcher::resolve_peer_site_config_keys(int64_t pool_id,
       pool_id, m_service_pools[pool_id],
       service_daemon::CALLOUT_LEVEL_WARNING,
       "mirroring peer config-key decode failed");
+    return -EINVAL;
   }
 
   return 0;
