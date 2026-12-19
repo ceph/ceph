@@ -282,6 +282,17 @@ public:
     ASSERT_EQ(0, m_rbd.mirror_mode_set(m_ioctx, RBD_MIRROR_MODE_DISABLED));
   }
 
+  void remove_mirror_images(std::list<librbd::Image>& images,
+                            const std::list<std::string>& image_names) {
+    for (auto &image : images) {
+      ASSERT_EQ(0, image.close());
+    }
+    for (auto &image_name : image_names) {
+      ASSERT_EQ(0, m_rbd.remove(m_ioctx, image_name.c_str()));
+    }
+    ASSERT_EQ(0, m_rbd.mirror_mode_set(m_ioctx, RBD_MIRROR_MODE_DISABLED));
+  }
+
   void setup_images_with_mirror_mode(rbd_mirror_mode_t mirror_mode,
                                         std::vector<uint64_t>& features_vec) {
 
@@ -837,6 +848,13 @@ TEST_F(TestMirroring, MirrorStatusList) {
   ASSERT_EQ(0, m_rbd.mirror_image_global_status_list(m_ioctx, last_read, 4096,
                                                      &images));
   ASSERT_EQ(0U, images.size());
+
+  for (size_t id = 1; id <= features_vec.size(); ++id) {
+    std::stringstream img_name("img_");
+    img_name << id;
+    ASSERT_EQ(0, m_rbd.remove(m_ioctx, img_name.str().c_str()));
+  }
+  ASSERT_EQ(0, m_rbd.mirror_mode_set(m_ioctx, RBD_MIRROR_MODE_DISABLED));
 }
 
 TEST_F(TestMirroring, RemoveBootstrapped)
@@ -942,6 +960,8 @@ TEST_F(TestMirroring, AioPromoteDemote) {
                                              sizeof(mirror_image)));
     ASSERT_TRUE(mirror_image.primary);
   }
+
+  remove_mirror_images(images, image_names);
 }
 
 TEST_F(TestMirroring, AioGetInfo) {
@@ -987,6 +1007,8 @@ TEST_F(TestMirroring, AioGetInfo) {
     ASSERT_EQ(RBD_MIRROR_IMAGE_ENABLED, info.state);
     ASSERT_TRUE(info.primary);
   }
+
+  remove_mirror_images(images, image_names);
 }
 
 TEST_F(TestMirroring, AioGetStatus) {
@@ -1040,6 +1062,8 @@ TEST_F(TestMirroring, AioGetStatus) {
     ASSERT_FALSE(local_status.up);
     ASSERT_EQ(0, local_status.last_update);
   }
+
+  remove_mirror_images(images, image_names);
 }
 
 TEST_F(TestMirroring, SiteName) {
