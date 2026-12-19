@@ -112,8 +112,27 @@ do_umountall() {
     num_of_ceph_mdss=$(ps -e | grep \ ceph-mds$ | wc -l)
     if test $num_of_ceph_mdss -ne 0; then
         CEPH_FUSE_MNTS=$("${CEPH_BIN}"/ceph -c $conf_fn tell mds.* client ls 2>/dev/null | grep mount_point | tr -d '",' | awk '{print $2}')
-        [ -n "$CEPH_FUSE_MNTS" ] && sudo umount -f $CEPH_FUSE_MNTS
     fi
+
+    #An evicted (blocklisted) ceph-fuse client has no MDS session, so
+    #"client ls" does not report it, yet its mount still hangs df and
+    #umount once the cluster is gone. Ask the admin socket of every
+    #client of this cluster for its mount point as well.
+    local asok_dir asok asok_sudo mnt
+    asok_dir=$(dirname "$("${CEPH_BIN}"/ceph-conf -c $conf_fn --name client.admin --show-config-value admin_socket 2>/dev/null)")
+    for asok in "$asok_dir"/client.*.asok; do
+        [ -S "$asok" ] || continue
+        #ceph-fuse usually runs as root, which owns its socket
+        asok_sudo=
+        [ -w "$asok" ] || asok_sudo=sudo
+        mnt=$($asok_sudo timeout 10 "${CEPH_BIN}"/ceph --admin-daemon "$asok" status 2>/dev/null | jq -r '.metadata.mount_point // empty' 2>/dev/null)
+        if [ -n "$mnt" ] && findmnt -n -t fuse.ceph-fuse "$mnt" >/dev/null 2>&1; then
+            CEPH_FUSE_MNTS="$CEPH_FUSE_MNTS $mnt"
+        fi
+    done
+
+    CEPH_FUSE_MNTS=$(echo $CEPH_FUSE_MNTS | tr ' ' '\n' | sort -u)
+    [ -n "$CEPH_FUSE_MNTS" ] && sudo umount -f $CEPH_FUSE_MNTS
 }
 
 usage="usage: $0 [all] [mon] [mds] [osd] [rgw] [nfs] [--crimson] [--cephadm]\n"
