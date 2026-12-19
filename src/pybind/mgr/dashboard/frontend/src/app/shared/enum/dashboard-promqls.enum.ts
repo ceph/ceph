@@ -1,14 +1,3 @@
-export enum UtilizationCardQueries {
-  USEDCAPACITY = 'ceph_cluster_total_used_bytes',
-  WRITEIOPS = 'sum(rate(ceph_pool_wr[1m]))',
-  READIOPS = 'sum(rate(ceph_pool_rd[1m]))',
-  READLATENCY = 'avg_over_time(ceph_osd_apply_latency_ms[1m])',
-  WRITELATENCY = 'avg_over_time(ceph_osd_commit_latency_ms[1m])',
-  READCLIENTTHROUGHPUT = 'sum(rate(ceph_pool_rd_bytes[1m]))',
-  WRITECLIENTTHROUGHPUT = 'sum(rate(ceph_pool_wr_bytes[1m]))',
-  RECOVERYBYTES = 'sum(rate(ceph_osd_recovery_bytes[1m]))'
-}
-
 export enum CapacityCardQueries {
   OSD_NEARFULL = 'ceph_osd_nearfull_ratio',
   OSD_FULL = 'ceph_osd_full_ratio'
@@ -66,7 +55,9 @@ export const AllStoragetypesQueries = {
 
   WRITECLIENTTHROUGHPUT: `sum(rate(ceph_osd_op_w_in_bytes[1m]))`,
 
-  READLATENCY: 'avg_over_time(ceph_osd_apply_latency_ms[1m])',
+  READLATENCY:
+    '1000 * sum(rate(ceph_osd_op_r_latency_sum[1m])) / sum(rate(ceph_osd_op_r_latency_count[1m]))',
 
-  WRITELATENCY: 'avg_over_time(ceph_osd_commit_latency_ms[1m])'
+  WRITELATENCY:
+    '1000 * sum(rate(ceph_osd_op_w_latency_sum[1m])) / sum(rate(ceph_osd_op_w_latency_count[1m]))'
 };

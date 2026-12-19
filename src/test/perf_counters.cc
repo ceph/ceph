@@ -259,6 +259,26 @@ static void counters_readavg_test(std::shared_ptr<PerfCounters> fake_pf) {
   }
 }
 
+TEST(PerfCounters, interval_average_uses_elapsed_time_per_sample) {
+  auto counters = setup_test_perfcounter3(g_ceph_context);
+  const int index = TEST_PERFCOUNTERS3_ELEMENT_READ;
+  PerfCounters::avg_tracker<uint64_t> tracker;
+  auto sample = [&] {
+    tracker.consume_next(counters->get_tavg_ns(index));
+    return tracker.current_avg();
+  };
+
+  EXPECT_EQ(0u, sample());
+  counters->tinc(index, std::chrono::milliseconds(20));
+  counters->tinc(index, std::chrono::milliseconds(32));
+  EXPECT_EQ(26000000u, sample());
+  EXPECT_EQ(0u, sample());
+  counters->tinc(index, std::chrono::milliseconds(7));
+  EXPECT_EQ(7000000u, sample());
+  counters->reset();
+  EXPECT_EQ(0u, sample());
+}
+
 TEST(PerfCounters, read_avg) {
   std::shared_ptr<PerfCounters> fake_pf = setup_test_perfcounter3(g_ceph_context);
 
