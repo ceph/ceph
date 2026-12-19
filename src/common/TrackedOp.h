@@ -358,6 +358,18 @@ public:
     warn_interval_multiplier = 0;
   }
 
+  /// true when this op's next slow op warning is due: complaint_time after
+  /// it was initiated, then 2, 4, 8... times complaint_time
+  bool slow_warn_due(utime_t now, double complaint_time) const {
+    return warn_interval_multiplier &&
+      get_initiated() + complaint_time * warn_interval_multiplier < now;
+  }
+
+  /// put off this op's next slow op warning: call after logging one
+  void slow_warn_backoff() {
+    warn_interval_multiplier *= 2;
+  }
+
   std::string state_string() const {
     std::lock_guard l(lock);
     return _get_state_string();
