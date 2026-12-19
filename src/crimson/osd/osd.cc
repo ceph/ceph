@@ -801,6 +801,10 @@ seastar::future<> OSD::_send_boot()
   if (ret == 0) {
     m->metadata["osd_objectstore"] = type;
   }
+  // devices, device_ids and device_paths, which "ceph device ls" and the
+  // devicehealth module need
+  auto device_metadata = co_await store.get_device_metadata();
+  m->metadata.insert(device_metadata.begin(), device_metadata.end());
   auto data_backend = co_await store.get_data_backend_type_name();
   if (!data_backend.empty()) {
     m->metadata["seastore_data_backend"] = data_backend;

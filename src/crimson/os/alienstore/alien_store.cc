@@ -9,6 +9,7 @@
 #include <iterator>
 #include <limits>
 #include <map>
+#include <set>
 #include <string_view>
 #include <boost/algorithm/string/trim.hpp>
 #include <boost/iterator/counting_iterator.hpp>
@@ -20,6 +21,7 @@
 #include <seastar/core/reactor.hh>
 #include <seastar/core/resource.hh>
 
+#include "common/blkdev.h"
 #include "common/ceph_context.h"
 #include "global/global_context.h"
 #include "include/Context.h"
@@ -621,6 +623,32 @@ seastar::future<std::string> AlienStore::get_default_device_class()
       return store->get_default_device_class();
     }).then([] (std::string device_class) {
       return seastar::make_ready_future<std::string>(device_class);
+    });
+  });
+}
+
+seastar::future<std::map<std::string, std::string>>
+AlienStore::get_device_metadata()
+{
+  logger().debug("{}", __func__);
+  assert(tp);
+  using metadata_t = std::map<std::string, std::string>;
+  return op_gates.simple_dispatch("get_device_metadata", [this] {
+    // as the classic OSD::_collect_metadata(); the device ids and paths come
+    // from sysfs and udev, so they are looked up on the alien threads too
+    return tp->submit([this] {
+      std::set<std::string> devnames;
+      store->get_devices(&devnames);
+      metadata_t metadata;
+      metadata_t errs;
+      ::get_device_metadata(devnames, &metadata, &errs);
+      return std::make_pair(std::move(metadata), std::move(errs));
+    }).then([] (std::pair<metadata_t, metadata_t> result) {
+      auto& [metadata, errs] = result;
+      for (const auto& [dev, err] : errs) {
+        logger().info("get_device_metadata: {}: {}", dev, err);
+      }
+      return seastar::make_ready_future<metadata_t>(std::move(metadata));
     });
   });
 }
