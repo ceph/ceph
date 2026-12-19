@@ -660,3 +660,10 @@ public:
   };
 };
 WRITE_CLASS_ENCODER(RGWObjManifest)
+
+/* Decodes the manifest of the head object read for key, from bl (null when
+ * the head has none). Returns -ENOENT, with manifest empty, when the head was
+ * written for another key (rgw_obj_key::is_other_head()), and -EIO when the
+ * manifest does not decode but the head may be key's. */
+int rgw_decode_head_manifest(const rgw_obj_key& key, const bufferlist* bl,
+                             std::optional<RGWObjManifest>& manifest);

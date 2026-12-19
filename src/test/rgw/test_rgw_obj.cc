@@ -141,6 +141,143 @@ TEST(TestRGWObj, no_underscore) {
   test_obj("obj", "ns", "v1");
 }
 
+TEST(TestRGWObj, shared_head) {
+  const rgw_obj_key a("b_c", "a");
+  const rgw_obj_key b("c", "a_b");
+  ASSERT_EQ(a.get_oid(), b.get_oid());
+  ASSERT_TRUE(rgw_obj_key::same_head(a, b));
+  ASSERT_TRUE(a.may_share_head());
+  ASSERT_TRUE(b.may_share_head());
+
+  rgw_obj_key parsed;
+  ASSERT_TRUE(rgw_obj_key::parse_raw_oid(b.get_oid(), &parsed));
+  ASSERT_EQ(a.name, parsed.name);
+  ASSERT_EQ(a.instance, parsed.instance);
+
+  // a name that starts with '_' has its own locator
+  const rgw_obj_key c("_c", "a");
+  const rgw_obj_key d("c", "a_");
+  ASSERT_EQ(c.get_oid(), d.get_oid());
+  ASSERT_FALSE(rgw_obj_key::same_head(c, d));
+  ASSERT_FALSE(c.may_share_head());
+
+  ASSERT_FALSE(rgw_obj_key("c", "a").may_share_head());
+  ASSERT_FALSE(rgw_obj_key("b_c", "").may_share_head());
+  ASSERT_FALSE(rgw_obj_key("b_c", "null").may_share_head());
+  ASSERT_FALSE(rgw_obj_key("b_c", "a", "ns").may_share_head());
+  ASSERT_FALSE(rgw_obj_key::same_head(rgw_obj_key("c", "a"),
+                                      rgw_obj_key("c", "b")));
+}
+
+TEST(TestRGWObj, other_head_with_underscore_instance) {
+  // the head must record the requested name
+  const rgw_obj_key k("c", "a_b");
+  const rgw_obj_key put("c", "a_b");
+  const rgw_obj_key completed("c", "");     // CompleteMultipartUpload
+  const rgw_obj_key part_with_id("c", "z"); // UploadPart?versionId=z
+  ASSERT_FALSE(k.is_other_head(&put));
+  ASSERT_FALSE(k.is_other_head(&completed));
+  ASSERT_FALSE(k.is_other_head(&part_with_id));
+
+  const rgw_obj_key alias_put("b_c", "a");
+  const rgw_obj_key alias_completed("b_c", "");
+  const rgw_obj_key unnamed("", "");
+  ASSERT_TRUE(k.is_other_head(&alias_put));
+  ASSERT_TRUE(k.is_other_head(&alias_completed));
+  ASSERT_TRUE(k.is_other_head(&unnamed));
+  ASSERT_TRUE(k.is_other_head(nullptr));
+
+  // a name with its own locator is held to the same proof
+  const rgw_obj_key lead("_c", "a_b");
+  ASSERT_FALSE(lead.is_other_head(&lead));
+  ASSERT_TRUE(lead.is_other_head(nullptr));
+
+  // keys outside the object namespace, and null instances, are not checked
+  ASSERT_FALSE(rgw_obj_key("c", "a_b", "ns").is_other_head(nullptr));
+  ASSERT_FALSE(rgw_obj_key("c", "null").is_other_head(nullptr));
+  ASSERT_FALSE(rgw_obj_key("c", "").is_other_head(nullptr));
+}
+
+TEST(TestRGWObj, other_head_without_underscore_instance) {
+  // a head is another key's only if it records another key with the same head
+  const rgw_obj_key k("b_c", "a");
+  const rgw_obj_key own_put("b_c", "a");
+  const rgw_obj_key own_completed("b_c", "");
+  const rgw_obj_key other_put("c", "a_b");
+  ASSERT_FALSE(k.is_other_head(&own_put));
+  ASSERT_FALSE(k.is_other_head(&own_completed));
+  ASSERT_TRUE(k.is_other_head(&other_put));
+
+  // a completion records no instance, so its head is not recognized here
+  const rgw_obj_key other_completed("c", "");
+  ASSERT_FALSE(k.is_other_head(&other_completed));
+  // a copy made by a release that kept the source's head in the manifest
+  const rgw_obj_key copy_source("c", "x");
+  ASSERT_FALSE(k.is_other_head(&copy_source));
+  const rgw_obj_key unnamed("", "");
+  ASSERT_FALSE(k.is_other_head(&unnamed));
+  ASSERT_FALSE(k.is_other_head(nullptr));
+
+  ASSERT_FALSE(rgw_obj_key("c", "a").is_other_head(&copy_source));
+}
+
+static bufferlist encode_head_manifest(const rgw_obj_key& written_for,
+                                       bool completed)
+{
+  test_rgw_env env;
+  rgw_bucket b;
+  test_rgw_init_bucket(&b, "buck");
+  RGWObjManifest m;
+  if (completed) {
+    // a part's manifest records its UploadPart target, and the completed
+    // object's manifest starts as a copy of the first part's
+    RGWObjManifest part;
+    part.set_multipart_part_rule(4 * 1024 * 1024, 1);
+    part.set_head(env.zonegroup.default_placement, rgw_obj(b, written_for), 0);
+    EXPECT_EQ(0, m.append(nullptr, part, env.zonegroup, env.zone_params));
+  } else {
+    m.set_head(env.zonegroup.default_placement, rgw_obj(b, written_for), 0);
+  }
+  bufferlist bl;
+  encode(m, bl);
+  return bl;
+}
+
+TEST(TestRGWObj, head_manifest) {
+  std::optional<RGWObjManifest> m;
+  const bufferlist put = encode_head_manifest(rgw_obj_key("c", "a_b"), false);
+  const bufferlist completed = encode_head_manifest(rgw_obj_key("c", ""), true);
+  const bufferlist alias_put = encode_head_manifest(rgw_obj_key("b_c", "a"), false);
+  const bufferlist alias_completed = encode_head_manifest(rgw_obj_key("b_c", ""), true);
+  bufferlist garbage;
+  garbage.append("not a manifest");
+
+  const rgw_obj_key k("c", "a_b");
+  ASSERT_EQ(0, rgw_decode_head_manifest(k, &put, m));
+  ASSERT_TRUE(m.has_value());
+  ASSERT_EQ(0, rgw_decode_head_manifest(k, &completed, m));
+  ASSERT_TRUE(m.has_value());
+  ASSERT_EQ("c", m->get_obj().key.name);
+  ASSERT_EQ(-ENOENT, rgw_decode_head_manifest(k, &alias_put, m));
+  ASSERT_FALSE(m.has_value());
+  ASSERT_EQ(-ENOENT, rgw_decode_head_manifest(k, &alias_completed, m));
+  ASSERT_FALSE(m.has_value());
+  // no manifest, or one that does not decode, proves nothing
+  ASSERT_EQ(-ENOENT, rgw_decode_head_manifest(k, nullptr, m));
+  ASSERT_FALSE(m.has_value());
+  ASSERT_EQ(-ENOENT, rgw_decode_head_manifest(k, &garbage, m));
+  ASSERT_FALSE(m.has_value());
+
+  const rgw_obj_key alias("b_c", "a");
+  ASSERT_EQ(-ENOENT, rgw_decode_head_manifest(alias, &put, m));
+  ASSERT_EQ(0, rgw_decode_head_manifest(alias, &alias_put, m));
+  ASSERT_EQ(0, rgw_decode_head_manifest(alias, &alias_completed, m));
+  ASSERT_EQ(0, rgw_decode_head_manifest(alias, nullptr, m));
+  ASSERT_FALSE(m.has_value());
+  ASSERT_EQ(-EIO, rgw_decode_head_manifest(alias, &garbage, m));
+  ASSERT_FALSE(m.has_value());
+}
+
 template <class T>
 void dump(JSONFormatter& f, const string& name, const T& entity)
 {

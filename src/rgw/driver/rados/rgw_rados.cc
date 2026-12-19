@@ -3447,6 +3447,12 @@ int RGWRados::Object::Write::_do_write_meta(uint64_t size, uint64_t accounted_si
 
   rgw_obj& obj = target->get_obj();
 
+  if (state->other_head) {
+    ldpp_dout(rctx.dpp, 5) << "ERROR: " << __func__ << "(): head of " << obj
+        << " belongs to another object, refusing to replace it" << dendl;
+    return -EINVAL;
+  }
+
   if (obj.get_oid().empty()) {
     ldpp_dout(rctx.dpp, 0) << "ERROR: " << __func__ << "(): cannot write object with empty name" << dendl;
     return -EIO;
@@ -7204,7 +7210,9 @@ int RGWRados::Object::Delete::delete_obj(optional_yield y,
   }
 
   if (!state->exists) {
-    if (!force) {
+    // force removes index entries without a head, but never a head that
+    // was written for another object
+    if (!force || state->other_head) {
       target->invalidate_state();
       return -ENOENT;
     } else {
@@ -7259,7 +7267,7 @@ int RGWRados::Object::Delete::delete_obj(optional_yield y,
   }
 
   if (!state->exists) {
-    if (!force) {
+    if (!force || state->other_head) {
       target->invalidate_state();
       return -ENOENT;
     } else {
@@ -7574,21 +7582,38 @@ int RGWRados::get_obj_state_impl(const DoutPrefixProvider *dpp, RGWObjectCtx *oc
     s->tail_tag = iter->second;
   }
 
-  if (iter = s->attrset.find(RGW_ATTR_MANIFEST); iter != s->attrset.end()) {
-    bufferlist manifest_bl = iter->second;
-    auto miter = manifest_bl.cbegin();
-    try {
-      sm->manifest.emplace();
-      decode(*sm->manifest, miter);
-      sm->manifest->set_head(bucket_info.placement_rule, obj, s->size); /* patch manifest to reflect the head we just read, some manifests might be
+  bufferlist manifest_bl;
+  iter = s->attrset.find(RGW_ATTR_MANIFEST);
+  if (iter != s->attrset.end()) {
+    manifest_bl = iter->second;
+  }
+  r = rgw_decode_head_manifest(obj.key,
+                               iter != s->attrset.end() ? &manifest_bl : nullptr,
+                               sm->manifest);
+  if (r == -ENOENT) {
+    ldpp_dout(dpp, 5) << "NOTICE: head of " << obj << " was written for "
+        "another object, treating it as absent" << dendl;
+    s->attrset.clear();
+    s->data.clear();
+    s->size = 0;
+    s->accounted_size = 0;
+    s->obj_tag.clear();
+    s->tail_tag.clear();
+    s->shadow_obj.clear();
+    s->exists = false;
+    s->other_head = true;
+    return 0;
+  }
+  if (r < 0) {
+    ldpp_dout(dpp, 0) << "ERROR: couldn't decode manifest" << dendl;
+    return -EIO;
+  }
+  if (sm->manifest) {
+    sm->manifest->set_head(bucket_info.placement_rule, obj, s->size); /* patch manifest to reflect the head we just read, some manifests might be
                                              broken due to old bugs */
-      s->size = sm->manifest->get_obj_size();
-      if (!compressed)
-        s->accounted_size = s->size;
-    } catch (buffer::error& err) {
-      ldpp_dout(dpp, 0) << "ERROR: couldn't decode manifest" << dendl;
-      return -EIO;
-    }
+    s->size = sm->manifest->get_obj_size();
+    if (!compressed)
+      s->accounted_size = s->size;
     ldpp_dout(dpp, 10) << "manifest: total_size = " << sm->manifest->get_obj_size() << dendl;
     if (cct->_conf->subsys.should_gather<ceph_subsys_rgw, 20>() && \
 	sm->manifest->has_explicit_objs()) {
