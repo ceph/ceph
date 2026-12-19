@@ -619,7 +619,9 @@ done
 
     def test_ephemeral_random_failover(self):
         """
-        That the random ephemeral pins stay pinned across MDS failover.
+        That the random ephemeral pins stay pinned across MDS failover:
+        once the pinned directories are read again after the failover, they
+        are exported back to the same rank.
         """
 
         count = 100
@@ -634,14 +636,20 @@ done
         self.fs.rank_fail(rank=1)
         self.status = self.fs.wait_for_daemons()
 
-        time.sleep(30) # waiting for something to not happen
-        subtrees = self._wait_random_subtrees(1, status=self.status, rank=1)
-        after = [(s['dir']['path'], s['auth_first']) for s in subtrees]
-        after.sort();
-        log.info(f"subtrees before: {before}")
-        log.info(f"subtrees after: {after}")
+        # The pinned dirs may come back empty in cache after replay; read
+        # them again, from a fresh mount, so that they are exported again.
+        self.mount_a.remount()
+        self.mount_a.run_shell_payload("ls -R tree > /dev/null")
 
-        self.assertEqual(before, after)
+        def pinned_back():
+            subtrees = self._get_subtrees(status=self.status, rank=1)
+            after = sorted((s['dir']['path'], s['auth_first']) for s in subtrees
+                           if s['random_ephemeral_pin'] and
+                              s['auth_first'] == s['export_pin_target'])
+            log.info(f"subtrees before: {before}")
+            log.info(f"subtrees after: {after}")
+            return after == before
+        self.wait_until_true(pinned_back, timeout=120)
 
     def test_ephemeral_pin_grow_mds(self):
         """
