@@ -10,6 +10,7 @@
 #include "include/rados/librados.hpp"
 #include "cls/rbd/cls_rbd_types.h"
 #include "librbd/Types.h"
+#include <map>
 #include <string>
 
 class Context;
@@ -62,7 +63,10 @@ private:
   /**
    * @verbatim
    *
-   * <start>  * * * * * * * * * * * * * * * * * * * * * * * * * * * *
+   * <start>
+   *    |
+   *    v
+   * GET_POOL_METADATA  * * * * * * * * * * * * * * * * * * * * * * *
    *    |                                                           *
    *    | (non-clone)                                               *
    *    |\------------> CREATE_IMAGE ---------------------\         * (error)
@@ -101,6 +105,8 @@ private:
   // pick the data pool and handed to CreateRequest / CloneRequest, which
   // keep a reference to it until they complete
   ConfigProxy m_config;
+  librados::IoCtx m_pool_metadata_io_ctx;
+  std::map<std::string, bufferlist> m_pool_metadata;
 
   librados::IoCtx m_remote_parent_io_ctx;
   ImageCtxT *m_remote_parent_image_ctx = nullptr;
@@ -113,6 +119,10 @@ private:
   std::string m_parent_global_image_id;
   std::string m_parent_pool_name;
   int m_ret_val = 0;
+
+  void get_pool_metadata();
+  void handle_get_pool_metadata(int r);
+  void apply_pool_overrides();
 
   void create_image();
   void handle_create_image(int r);

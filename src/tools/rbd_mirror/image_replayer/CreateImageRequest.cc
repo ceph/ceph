@@ -6,6 +6,7 @@
 #include "OpenImageRequest.h"
 #include "common/debug.h"
 #include "common/errno.h"
+#include "include/rbd_types.h"
 #include "cls/rbd/cls_rbd_client.h"
 #include "librbd/ImageCtx.h"
 #include "librbd/ImageState.h"
@@ -15,6 +16,7 @@
 #include "librbd/asio/ContextWQ.h"
 #include "librbd/image/CreateRequest.h"
 #include "librbd/image/CloneRequest.h"
+#include "librbd/image/GetMetadataRequest.h"
 #include "tools/rbd_mirror/PoolMetaCache.h"
 #include "tools/rbd_mirror/Types.h"
 #include "tools/rbd_mirror/Threads.h"
@@ -62,16 +64,47 @@ CreateImageRequest<I>::CreateImageRequest(
 
 template <typename I>
 void CreateImageRequest<I>::send() {
+  get_pool_metadata();
+}
+
+template <typename I>
+void CreateImageRequest<I>::get_pool_metadata() {
+  dout(10) << dendl;
+
   // A pool-level setting ("rbd config pool set") is stored in the pool, not
   // in the daemon's config, so apply the overrides to our own copy, the same
   // way librbd does when it creates an image. The shared config of the pool
   // replayer cannot take them: it is already running and rejects options
   // that cannot change at runtime, such as rbd_default_data_pool or
-  // rbd_journal_pool. This reads the pool metadata synchronously, so do it
-  // before taking any image lock.
-  librbd::api::Config<>::apply_pool_overrides(m_local_io_ctx, &m_config);
+  // rbd_journal_pool. The overrides live in the default namespace of the
+  // pool, whatever namespace the image is mirrored in.
+  m_pool_metadata_io_ctx.dup(m_local_io_ctx);
+  m_pool_metadata_io_ctx.set_namespace("");
 
-  int r = validate_parent();
+  using klass = CreateImageRequest<I>;
+  Context *ctx = create_context_callback<
+    klass, &klass::handle_get_pool_metadata>(this);
+  auto req = librbd::image::GetMetadataRequest<I>::create(
+    m_pool_metadata_io_ctx, RBD_INFO, true,
+    librbd::ImageCtx::METADATA_CONF_PREFIX,
+    librbd::ImageCtx::METADATA_CONF_PREFIX, 0U, &m_pool_metadata, ctx);
+  req->send();
+}
+
+template <typename I>
+void CreateImageRequest<I>::handle_get_pool_metadata(int r) {
+  dout(10) << "r=" << r << dendl;
+
+  if (r < 0) {
+    // like librbd, create the image with the daemon's config rather than
+    // failing the bootstrap
+    derr << "failed to read pool config overrides: " << cpp_strerror(r)
+         << dendl;
+  } else {
+    apply_pool_overrides();
+  }
+
+  r = validate_parent();
   if (r < 0) {
     error(r);
     return;
@@ -81,6 +114,25 @@ void CreateImageRequest<I>::send() {
     create_image();
   } else {
     get_parent_global_image_id();
+  }
+}
+
+template <typename I>
+void CreateImageRequest<I>::apply_pool_overrides() {
+  for (auto& [key, value] : m_pool_metadata) {
+    std::string config_key;
+    if (!librbd::util::is_metadata_config_override(key, &config_key) ||
+        !librbd::api::Config<>::is_option_name(m_pool_metadata_io_ctx,
+                                               config_key)) {
+      continue;
+    }
+
+    std::string config_value{value.c_str(), value.length()};
+    int r = m_config.set_val(config_key, config_value);
+    if (r < 0) {
+      derr << "failed to override pool config " << config_key << "="
+           << config_value << ": " << cpp_strerror(r) << dendl;
+    }
   }
 }
 
