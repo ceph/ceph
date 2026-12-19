@@ -394,6 +394,7 @@ BuildRequires:  gcc-toolset-%{gts_version}-libubsan-devel
 BuildRequires:  gcc-toolset-%{gts_version}-libasan-devel
 %endif
 %endif
+BuildRequires:	python3dist(markdown-it-py)
 BuildRequires:	python3dist(prettytable)
 BuildRequires:	python3dist(pyyaml)
 BuildRequires:	python3dist(sphinx)
