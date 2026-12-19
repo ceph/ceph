@@ -800,6 +800,67 @@ TEST(RGWCksum, CtorUnarmor)
   ASSERT_EQ(armored_text1, cksum2.to_armor());
 }
 
+TEST(RGWCksum, TrailerSelectsAlgorithm)
+{
+  for (const char* name : {"x-amz-checksum-crc32", "X-Amz-Checksum-Crc32",
+                           "X-AMZ-CHECKSUM-CRC32"}) {
+    RGWEnv env;
+    env.set("HTTP_X_AMZ_TRAILER", name);
+    auto hdr = rgw::putobj::cksum_algorithm_hdr(env);
+    ASSERT_NE(nullptr, hdr.second) << name;
+    EXPECT_STREQ("HTTP_X_AMZ_CHECKSUM_ALGORITHM", hdr.first) << name;
+    EXPECT_STREQ("CRC32", hdr.second) << name;
+  }
+}
+
+TEST(RGWCksum, TrailerSelectsAlgorithmAfterOtherTrailer)
+{
+  RGWEnv env;
+  env.set("HTTP_X_AMZ_TRAILER", "X-Amz-Meta-Note,X-Amz-Checksum-Sha256");
+  auto hdr = rgw::putobj::cksum_algorithm_hdr(env);
+  ASSERT_NE(nullptr, hdr.second);
+  EXPECT_STREQ("SHA256", hdr.second);
+}
+
+TEST(RGWCksum, TrailerWithoutChecksum)
+{
+  RGWEnv env;
+  env.set("HTTP_X_AMZ_TRAILER", "X-Amz-Meta-Note");
+  auto hdr = rgw::putobj::cksum_algorithm_hdr(env);
+  EXPECT_EQ(nullptr, hdr.first);
+  EXPECT_EQ(nullptr, hdr.second);
+}
+
+TEST(RGWCksum, TrailerChecksumIsVerified)
+{
+  DigestVariant dv = rgw::cksum::digest_factory(cksum::Type::crc32);
+  Digest* digest = get_digest(dv);
+  ASSERT_NE(digest, nullptr);
+  digest->Update((const unsigned char *) lorem.c_str(), lorem.length());
+  const std::string good =
+    rgw::cksum::finalize_digest(digest, cksum::Type::crc32).to_armor();
+  const std::string bad = "AAAAAA==";
+  ASSERT_NE(good, bad);
+
+  for (const char* name : {"x-amz-checksum-crc32", "X-Amz-Checksum-Crc32"}) {
+    for (const auto& value : {good, bad}) {
+      RGWEnv env;
+      env.set("HTTP_X_AMZ_TRAILER", name);
+      auto filter = rgw::putobj::RGWPutObj_Cksum::Factory(
+        nullptr, env, cksum::Type::none, 0);
+      ASSERT_TRUE(filter) << name;
+      ASSERT_EQ(cksum::Type::crc32, filter->type()) << name;
+      filter->digest()->Update((const unsigned char *) lorem.c_str(),
+                               lorem.length());
+      /* the aws-chunked decoder stores the trailer's value under the
+       * name's HTTP_ form */
+      env.set("HTTP_X_AMZ_CHECKSUM_CRC32", value);
+      EXPECT_EQ(value == good, std::get<0>(filter->verify(env)))
+        << name << " " << value;
+    }
+  }
+}
+
 } /* namespace */
 
 using cksum_3tuple
