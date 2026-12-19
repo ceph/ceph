@@ -188,6 +188,8 @@ class MgrModules(RESTController):
         # Workaround a possible bug in the Ceph Mgr implementation.
         # Various fields (e.g. default_value, min, max) are always
         # returned as a string.
+        # Copy first: mgr.get('mgr_map') may return shared cached objects.
+        options = {name: dict(opt) for name, opt in options.items()}
         for option in options.values():
             if option['type'] == 'str':
                 if option['default_value'] == 'None':  # This is Python None
