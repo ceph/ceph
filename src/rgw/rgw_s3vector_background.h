@@ -85,6 +85,9 @@ namespace rgw::s3vector {
     int max_concurrent = 0;
     int duration_ms = 0;
     std::string result;
+    // Tier executed by a FINISH event (e.g. "INSERT_APPEND", "INSERT_APPEND+COMPACT");
+    // empty for other event types and for runs that were skipped before a tier was chosen.
+    std::string tier;
     // How many consecutive occurrences of this event were coalesced into one
     // ring entry. Always >= 1; > 1 means repeated (e.g. LOCK_REFRESH).
     uint32_t repeat_count = 1;

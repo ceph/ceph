@@ -1,12 +1,21 @@
 [workspace]
+# lancedb-c is vendored as a git submodule and, since lancedb-c a796bb3, declares
+# its OWN [workspace] (for its examples). A package that is a workspace root cannot
+# also be a member of this workspace, so it is excluded here and consumed purely as a
+# path dependency by rgw-lancedb (rgw-lancedb/Cargo.toml: lancedb-c = { path = "../lancedb-c" }).
 members = [
-    "lancedb-c",
     "lancedb-rgw-store",
     "rgw-lancedb",
 ]
+exclude = ["lancedb-c"]
 resolver = "3"
 
 # prevent pulling in all debug info for lancedb dependencies
 [profile.dev.package."*"]
-opt-level = 2
+opt-level = 1
 debug = false
+
+# lance-index 15 monomorphizes/inlines into >300GB of LLVM IR at opt-level>=1;
+# build it unoptimized (runtime index-build is slower but it compiles in a few GB).
+[profile.dev.package.lance-index]
+opt-level = 0
