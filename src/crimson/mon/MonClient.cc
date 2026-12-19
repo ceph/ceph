@@ -101,6 +101,10 @@ public:
   seastar::future<> renew_rotating_keyring();
 
   crimson::net::ConnectionRef get_conn();
+  // whether the mon accepted this connection's authentication
+  bool is_authenticated() const {
+    return authenticated;
+  }
 
 private:
   std::unique_ptr<AuthClientHandler> create_auth(crimson::auth::method_t,
@@ -116,6 +120,7 @@ private:
 
 private:
   bool closed = false;
+  bool authenticated = false;
   seastar::shared_promise<Ref<MAuthReply>> auth_reply;
   // v2
   using clock_t = seastar::lowres_system_clock;
@@ -373,6 +378,7 @@ Connection::handle_auth_done(uint64_t new_global_id,
   CryptoKey session_key;
   secret_t connection_secret;
   int r = auth->handle_response(0, p, &session_key, &connection_secret);
+  authenticated = (r == 0);
   conn->set_last_keepalive_ack(auth_start);
   if (auth_done) {
     auth_done->set_value(auth_result_t::success);
@@ -704,12 +710,19 @@ Client::get_auth_request(crimson::net::Connection &conn,
     }
     return (*found)->get_auth_request(entity_name, want_keys);
   } else {
-    // generate authorizer
-    if (!active_con) {
-      logger().error(" but no auth handler is set up");
+    // generate authorizer, with the auth handler of the latest mon session
+    // that authenticated: between mon sessions (hunting), that of the last
+    // one, as the classic MonClient does with its `auth` member.
+    if (!auth_con) {
+      logger().error("get_auth_request: no mon session has authenticated,"
+                     " cannot build an authorizer for {}", conn);
       throw crimson::auth::error("no auth available");
     }
-    auto authorizer = active_con->get_authorizer(conn.get_peer_type());
+    if (!active_con) {
+      logger().info("get_auth_request: no mon session, building the"
+                    " authorizer for {} from the last session", conn);
+    }
+    auto authorizer = auth_con->get_authorizer(conn.get_peer_type());
     if (!authorizer) {
       logger().error("failed to build_authorizer for type {}",
                      ceph_entity_type_name(conn.get_peer_type()));
@@ -743,8 +756,10 @@ ceph::bufferlist Client::handle_auth_reply_more(crimson::net::Connection &conn,
     return reply;
   } else {
     // authorizer challenges
-    if (!active_con || !auth_meta.authorizer) {
-      logger().error("no authorizer?");
+    // the authorizer holds what the challenge needs: it does not depend on
+    // the mon session
+    if (!auth_meta.authorizer) {
+      logger().error("handle_auth_reply_more: no authorizer for {}", conn);
       throw crimson::auth::error("no auth available");
     }
     auth_meta.authorizer->add_challenge(&cct, bl);
@@ -872,14 +887,25 @@ seastar::future<> Client::handle_subscribe_ack(Ref<MMonSubscribeAck> m)
 
 Client::get_version_t Client::get_version(const std::string& map)
 {
-  auto m = crimson::make_message<MMonGetVersion>();
   auto tid = ++last_version_req_id;
-  m->handle = tid;
-  m->what = map;
   auto& req = version_reqs[tid];
-  return send_message(std::move(m)).then([&req] {
-    return req.get_future();
-  });
+  req.what = map;
+  auto result = req.result.get_future();
+  // with no session yet, on_session_opened() sends it
+  if (active_con && ready_to_send) {
+    send_version_req(tid, map);
+  }
+  return result;
+}
+
+void Client::send_version_req(ceph_tid_t tid, const std::string& what)
+{
+  auto m = crimson::make_message<MMonGetVersion>();
+  m->handle = tid;
+  m->what = what;
+  // as on_session_opened() does for the other messages: a message lost with
+  // the session is not an error here
+  std::ignore = active_con->get_conn()->send(std::move(m));
 }
 
 seastar::future<>
@@ -887,7 +913,7 @@ Client::handle_get_version_reply(Ref<MMonGetVersionReply> m)
 {
   if (auto found = version_reqs.find(m->handle);
       found != version_reqs.end()) {
-    auto& result = found->second;
+    auto& result = found->second.result;
     logger().trace("{}: {} returns {}",
                  __func__, m->handle, m->version);
     result.set_value(std::make_tuple(m->version, m->oldest_version));
@@ -979,8 +1005,15 @@ seastar::future<> Client::authenticate()
 seastar::future<> Client::_wipe_secrets_and_tickets()
 {
   logger().info("{} wiping rotating secrets and invalidating tickets", __func__);
-  if (active_con) {
+  if (auth_con) {
+    auth_con->_wipe_secrets_and_tickets();
+  }
+  if (active_con && active_con != auth_con) {
     active_con->_wipe_secrets_and_tickets();
+  }
+  if (!active_con) {
+    // hunting: the next session authenticates afresh
+    return seastar::now();
   }
   return _check_auth_tickets();
 }
@@ -998,7 +1031,11 @@ seastar::future<> Client::stop()
   if (active_con) {
     active_con->close();
   }
-  return fut;
+  return fut.finally([this] {
+    // after the gates are closed, so that no reopen_session() can set it
+    // again
+    auth_con = nullptr;
+  });
 }
 
 static entity_addr_t choose_client_addr(
@@ -1097,6 +1134,9 @@ void Client::_finish_auth(const entity_addr_t& peer)
   // be set atfer finishing the MAuth exchange and draining out
   // the `pending_messages` queue.
   active_con = std::move(*found);
+  if (active_con->is_authenticated()) {
+    auth_con = active_con;
+  }
   *found = nullptr;
   for (auto& conn : pending_conns) {
     if (conn) {
@@ -1146,6 +1186,19 @@ seastar::future<> Client::on_session_opened()
     }
     pending_messages.clear();
     ready_to_send = true;
+    // The mon answers a version request on the session it came on, so one
+    // sent on an earlier session and not answered was lost with it. The
+    // classic MonClient fails those with session_reset, and its OSD asks
+    // again from ms_handle_connect(). Send them again instead: their callers
+    // (OSD::start_boot(), OSD::wait_for_latest_osdmap()) wait for the reply.
+    for (const auto& [tid, req] : version_reqs) {
+      logger().info("{}: sending the {} version request {} again",
+                    __func__, req.what, tid);
+      send_version_req(tid, req.what);
+    }
+    if (session_opened_handler) {
+      session_opened_handler();
+    }
     return sub.reload() ? renew_subs() : seastar::now();
   }).then([this] {
     if (!active_con) {

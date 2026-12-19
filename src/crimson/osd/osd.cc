@@ -671,6 +671,7 @@ seastar::future<> OSD::start()
       }))
   ).then_unpack([this, FNAME] {
     DEBUG("starting mon and mgr clients");
+    monc->set_session_opened_handler([this] { on_mon_session_opened(); });
     return seastar::when_all_succeed(monc->start(),
                                      mgrc->start());
   }).then_unpack([this, FNAME] {    
@@ -762,6 +763,40 @@ seastar::future<> OSD::_preboot(version_t oldest, version_t newest)
   }
 }
 
+void OSD::on_mon_session_opened()
+{
+  LOG_PREFIX(OSD::on_mon_session_opened);
+  // MonClient runs on the primary core, as the OSD state does
+  ceph_assert(seastar::this_shard_id() == PRIMARY_CORE);
+  // As the classic OSD::ms_handle_connect(): the MOSDBoot may have been lost
+  // with the previous session, and the mon ignores a duplicate. In preboot,
+  // MonClient sends the version request of start_boot() again itself.
+  if (pg_shard_manager.is_booting()) {
+    INFO("new mon session while booting, sending the boot again");
+    gate.dispatch_in_background("resend_boot", *this, [this] {
+      return _send_boot();
+    });
+  } else if (!pg_shard_manager.is_initializing() &&
+             !pg_shard_manager.is_preboot() &&
+             !pg_shard_manager.is_prestop() &&
+             !pg_shard_manager.is_stopping()) {
+    // As the classic OSD::ms_handle_connect(): the reports that are sent only
+    // once (up_thru, pg_temp, pg_created, ready to merge, failures) may have
+    // been lost with the previous session, and the mon never asks for them.
+    // send_reports_again() is forwarded to the singleton (not queued with an
+    // orderer): it is one call that sends in its own order, and the failures
+    // and the beacon below wait for its future.
+    gate.dispatch_in_background("resend_mon_reports", *this, [this] {
+      return get_shard_services().send_reports_again(
+      ).then([this] {
+        return heartbeat->send_failures_again();
+      }).then([this] {
+        return send_beacon();
+      });
+    });
+  }
+}
+
 seastar::future<> OSD::_send_boot()
 {
   LOG_PREFIX(OSD::_send_boot);
@@ -808,6 +843,11 @@ seastar::future<> OSD::_send_boot()
   auto cache_backend = co_await store.get_cache_backend_type_name();
   if (!cache_backend.empty()) {
     m->metadata["seastore_cache_backend"] = cache_backend;
+  }
+  if (!pg_shard_manager.is_booting()) {
+    // a boot sent before this one was answered, or we are stopping
+    INFO("no longer booting, not sending the boot");
+    co_return;
   }
   co_await monc->send_message(std::move(m));
 }
@@ -1619,6 +1659,9 @@ seastar::future<> OSD::committed_osd_maps(
   // Drop merge-ready bookkeeping for PGs removed by the map we just
   // consumed, mirroring classic OSD::consume_map().
   co_await get_shard_services().prune_sent_ready_to_merge();
+  // Forget the created PGs of pools that are no longer creating, as classic
+  // OSD::consume_map() does: a new mon session sends the rest again.
+  co_await get_shard_services().prune_pg_created();
 
   if (osdmap->is_up(whoami)) {
     const auto up_from = osdmap->get_up_from(whoami);
