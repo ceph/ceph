@@ -816,6 +816,12 @@ void rgw_usage_data::dump(Formatter *f) const
   f->dump_int("successful_ops", successful_ops);
 }
 
+void rgw_usage_account_data::dump(Formatter* f) const
+{
+  encode_json("categories", categories, f);
+  encode_json("s3select", s3select, f);
+}
+
 list<rgw_usage_log_info> rgw_usage_log_info::generate_test_instances()
 {
   list<rgw_usage_log_info> o;
@@ -886,6 +892,7 @@ void rgw_usage_log_entry::dump(Formatter *f) const
   f->dump_unsigned("bytes_processed", s3select_usage.bytes_processed);
   f->dump_unsigned("bytes_returned", s3select_usage.bytes_returned);
   f->close_section();
+  encode_json("account_usage", account_usage, f);
 }
 
 list<rgw_usage_log_entry> rgw_usage_log_entry::generate_test_instances()
@@ -904,6 +911,8 @@ list<rgw_usage_log_entry> rgw_usage_log_entry::generate_test_instances()
   entry.total_usage.successful_ops = usage_data.successful_ops;
   entry.usage_map["get_obj"] = usage_data;
   entry.s3select_usage = s3select_usage_data;
+  entry.account_usage["RGW12345678901234567"] = {
+      entry.usage_map, s3select_usage_data};
   o.push_back(std::move(entry));
   o.emplace_back();
   return o;
