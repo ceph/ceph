@@ -31,7 +31,7 @@
             <a
               class="cds--link cds--type-body-compact-01"
               routerLink="/rgw/daemon"
-              >{{ rgwDaemonCount }}</a
+              >{{ rgwDaemonCount ?? '—' }}</a
             >
           </div>
           <div class="rgw-overview-grid__item">
@@ -79,7 +79,7 @@
             <a
               class="cds--link cds--type-body-compact-01"
               routerLink="/rgw/bucket"
-              >{{ rgwBucketCount }}</a
+              >{{ rgwBucketCount ?? '—' }}</a
             >
           </div>
           <div class="rgw-overview-grid__item">
@@ -91,7 +91,7 @@
             <a
               class="cds--link cds--type-body-compact-01"
               routerLink="/rgw/user"
-              >{{ UserCount }}</a
+              >{{ UserCount ?? '—' }}</a
             >
           </div>
           <div class="rgw-overview-grid__item">
@@ -100,7 +100,7 @@
               i18n
               >Object</span
             >
-            <span class="cds--type-body-compact-01">{{ objectCount }}</span>
+            <span class="cds--type-body-compact-01">{{ objectCount ?? '—' }}</span>
           </div>
           <div class="rgw-overview-grid__item">
             <span
@@ -108,7 +108,9 @@
               i18n
               >Used Capacity</span
             >
-            <span class="cds--type-body-compact-01">{{ totalPoolUsedBytes | dimlessBinary }}</span>
+            <span class="cds--type-body-compact-01">{{
+              totalPoolUsedBytes === null ? '—' : (totalPoolUsedBytes | dimlessBinary)
+            }}</span>
           </div>
           <div class="rgw-overview-grid__item">
             <span
@@ -116,7 +118,9 @@
               i18n
               >Average Object Size</span
             >
-            <span class="cds--type-body-compact-01">{{ averageObjectSize | dimlessBinary }}</span>
+            <span class="cds--type-body-compact-01">{{
+              averageObjectSize === null ? '—' : (averageObjectSize | dimlessBinary)
+            }}</span>
           </div>
         </div>
       </cd-productive-card>
