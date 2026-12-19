@@ -4,9 +4,6 @@ import { Injectable } from '@angular/core';
 import { of as observableOf } from 'rxjs';
 import { mergeMap } from 'rxjs/operators';
 
-import { cdEncode } from '../decorators/cd-encode';
-
-@cdEncode
 @Injectable({
   providedIn: 'root'
 })
@@ -20,10 +17,12 @@ export class PerformanceCounterService {
   }
 
   get(service_type: string, service_id: string) {
-    return this.http.get(`${this.url}/${service_type}/${service_id}`).pipe(
-      mergeMap((resp: any) => {
-        return observableOf(resp['counters']);
-      })
-    );
+    return this.http
+      .get(`${this.url}/${encodeURIComponent(service_type)}/${encodeURIComponent(service_id)}`)
+      .pipe(
+        mergeMap((resp: any) => {
+          return observableOf(resp['counters']);
+        })
+      );
   }
 }
