@@ -32,6 +32,7 @@ using namespace std;
 
 const string reshard_oid_prefix = "reshard.";
 const string reshard_lock_name = "reshard_process";
+const string reshard_block_cookie = "reshard-block";
 const string bucket_instance_lock_name = "bucket_instance_lock";
 
 // key reduction values; NB maybe expose some in options
@@ -945,6 +946,105 @@ int RGWBucketReshard::cancel(const DoutPrefixProvider* dpp, optional_yield y)
 
   reshard_lock.unlock();
   return ret;
+}
+
+// finds the client holding the block, if any
+static int get_reshard_block_locker(const DoutPrefixProvider* dpp,
+                                    librados::IoCtx* ioctx,
+                                    const std::string& oid,
+                                    std::optional<entity_name_t>* locker)
+{
+  std::map<rados::cls::lock::locker_id_t, rados::cls::lock::locker_info_t> lockers;
+  ClsLockType type = ClsLockType::NONE;
+  std::string tag;
+  int ret = rados::cls::lock::get_lock_info(ioctx, oid, reshard_lock_name,
+                                            &lockers, &type, &tag);
+  if (ret == -ENOENT) {
+    // no lock object, so no lock
+    return 0;
+  }
+  if (ret < 0) {
+    ldpp_dout(dpp, -1) << "ERROR: failed to get reshard lock info for " << oid
+        << ": " << cpp_strerror(-ret) << dendl;
+    return ret;
+  }
+  for (const auto& [id, info] : lockers) {
+    if (id.cookie == reshard_block_cookie) {
+      *locker = id.locker;
+      break;
+    }
+  }
+  return 0;
+}
+
+int RGWBucketReshard::block(const DoutPrefixProvider* dpp)
+{
+  if (bucket_info.layout.resharding != rgw::BucketReshardState::None) {
+    ldpp_dout(dpp, -1) << "ERROR: bucket is resharding" << dendl;
+    return -EBUSY;
+  }
+
+  auto& ioctx = store->getRados()->reshard_pool_ctx;
+  const std::string oid = bucket_info.bucket.get_key(':');
+
+  // no duration, so the lock never expires
+  rados::cls::lock::Lock l(reshard_lock_name);
+  l.set_cookie(reshard_block_cookie);
+  int ret = l.lock_exclusive(&ioctx, oid);
+  if (ret == -EBUSY) {
+    // already blocked from another process, or a reshard holds the lock
+    std::optional<entity_name_t> locker;
+    ret = get_reshard_block_locker(dpp, &ioctx, oid, &locker);
+    if (ret < 0) {
+      return ret;
+    }
+    return locker ? 0 : -EBUSY;
+  }
+  if (ret == -EEXIST) {
+    // already blocked from this process
+    return 0;
+  }
+  if (ret < 0) {
+    ldpp_dout(dpp, -1) << "ERROR: failed to take reshard lock on " << oid
+        << ": " << cpp_strerror(-ret) << dendl;
+  }
+  return ret;
+}
+
+int RGWBucketReshard::unblock(const DoutPrefixProvider* dpp)
+{
+  auto& ioctx = store->getRados()->reshard_pool_ctx;
+  const std::string oid = bucket_info.bucket.get_key(':');
+
+  // the block was taken by another process, so break it, not unlock
+  std::optional<entity_name_t> locker;
+  int ret = get_reshard_block_locker(dpp, &ioctx, oid, &locker);
+  if (ret < 0 || !locker) {
+    return ret;
+  }
+  ret = rados::cls::lock::break_lock(&ioctx, oid, reshard_lock_name,
+                                     reshard_block_cookie, *locker);
+  if (ret == -ENOENT) {
+    // released concurrently
+    return 0;
+  }
+  if (ret < 0) {
+    ldpp_dout(dpp, -1) << "ERROR: failed to break reshard lock on " << oid
+        << ": " << cpp_strerror(-ret) << dendl;
+  }
+  return ret;
+}
+
+int RGWBucketReshard::is_blocked(const DoutPrefixProvider* dpp, bool* blocked)
+{
+  std::optional<entity_name_t> locker;
+  int ret = get_reshard_block_locker(dpp, &store->getRados()->reshard_pool_ctx,
+                                     bucket_info.bucket.get_key(':'), &locker);
+  if (ret < 0) {
+    return ret;
+  }
+  *blocked = locker.has_value();
+  return 0;
 }
 
 RGWBucketReshardLock::RGWBucketReshardLock(rgw::sal::RadosStore* _store,

@@ -203,6 +203,9 @@
     reshard status                   read bucket resharding status
     reshard process                  process of scheduled reshard jobs
     reshard cancel                   cancel resharding a bucket
+    reshard block                    block resharding of a bucket
+    reshard unblock                  allow resharding of a bucket again
+    reshard block status             show whether resharding of a bucket is blocked
     reshard stale-instances list     list stale-instances from bucket resharding
     reshard stale-instances delete   cleanup stale-instances from bucket resharding
     reshardlog list                  list bucket resharding log
