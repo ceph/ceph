@@ -7,6 +7,7 @@ To extract the inventory (in csv format) use the command:
    grep '^ *# TESTCASE' | sed 's/^ *# TESTCASE //'
 
 """
+import json
 import logging
 
 import requests
@@ -755,6 +756,71 @@ def task(ctx, config):
 
     # TESTCASE 'user-renable3','user','enable','reenabled user','can write objects'
     connection.put_object(Bucket=bucket_name, Key='six', Body='six')
+
+    # TESTCASE 'user-suspend-postobj','user','suspend','suspended user','cannot write objects through a POST form'
+    postobj_owner = 'postobj-owner'
+    postobj_writer = 'postobj-writer'
+    postobj_bucket = 'postobj-bucket'
+    postobj_conns = {}
+    for uid in (postobj_owner, postobj_writer):
+        (ret, out) = rgwadmin_rest(endpoint, admin_creds, ['user', 'create'], {'uid' : uid, 'display-name' : uid})
+        assert ret == 200
+        postobj_conns[uid] = boto3.client(service_name='s3',
+                                          aws_access_key_id=out['keys'][0]['access_key'],
+                                          aws_secret_access_key=out['keys'][0]['secret_key'],
+                                          endpoint_url=endpoint.url(),
+                                          use_ssl=False)
+    owner_conn = postobj_conns[postobj_owner]
+    writer_conn = postobj_conns[postobj_writer]
+
+    # the bucket is not the writer's, so suspending the writer leaves it enabled
+    owner_conn.create_bucket(Bucket=postobj_bucket)
+    owner_conn.put_bucket_policy(Bucket=postobj_bucket, Policy=json.dumps({
+        'Version': '2012-10-17',
+        'Statement': [{
+            'Effect': 'Allow',
+            'Principal': {'AWS': ['arn:aws:iam:::user/' + postobj_writer]},
+            'Action': 's3:PutObject',
+            'Resource': 'arn:aws:s3:::' + postobj_bucket + '/*'
+        }]
+    }))
+
+    def post_object_form(key):
+        form = writer_conn.generate_presigned_post(Bucket=postobj_bucket, Key=key)
+        return requests.post(endpoint.url() + postobj_bucket, data=form['fields'],
+                             files={'file': ('file', key)})
+
+    r = post_object_form('before-suspend')
+    assert r.status_code == 204
+
+    (ret, out) = rgwadmin_rest(endpoint, admin_creds, ['user', 'modify'], {'uid' : postobj_writer, 'suspended' : True})
+    assert ret == 200
+
+    try:
+        writer_conn.put_object(Bucket=postobj_bucket, Key='suspended-put', Body='suspended-put')
+    except ClientError as e:
+        assert e.response['Error']['Code'] == 'UserSuspended'
+    else:
+        assert False, 'a suspended user wrote an object with PutObject'
+
+    r = post_object_form('suspended-post')
+    assert r.status_code == 403
+    assert '<Code>UserSuspended</Code>' in r.text
+
+    listed = owner_conn.list_objects(Bucket=postobj_bucket)
+    assert [o['Key'] for o in listed['Contents']] == ['before-suspend']
+
+    # TESTCASE 'user-renable-postobj','user','enable','reenabled user','can write objects through a POST form'
+    (ret, out) = rgwadmin_rest(endpoint, admin_creds, ['user', 'modify'], {'uid' : postobj_writer, 'suspended' : 'false'})
+    assert ret == 200
+
+    r = post_object_form('after-enable')
+    assert r.status_code == 204
+
+    (ret, out) = rgwadmin_rest(endpoint, admin_creds, ['user', 'rm'], {'uid' : postobj_owner, 'purge-data' : True})
+    assert ret == 200
+    (ret, out) = rgwadmin_rest(endpoint, admin_creds, ['user', 'rm'], {'uid' : postobj_writer})
+    assert ret == 200
 
     # TESTCASE 'garbage-list', 'garbage', 'list', 'get list of objects ready for garbage collection'
 
