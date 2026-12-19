@@ -1431,7 +1431,7 @@ class TestQuiesceStoppingRank(CephFSTestCase):
     set leaves, and the set stays QUIESCED.
     """
 
-    CLIENTS_REQUIRED = 1
+    CLIENTS_REQUIRED = 2
     MDSS_REQUIRED = 3
 
     # A writer that is not below a quiesce root can wait some seconds for
@@ -1848,3 +1848,136 @@ class TestQuiesceStoppingRank(CephFSTestCase):
         self.mount_a.umount_wait()
         self.mount_a.mount_wait()
         self.mount_a.run_shell_payload("test $(cat d/f10) = 10 && touch d/new")
+
+    # new sessions with a held stopping rank
+
+    def _remount_b(self):
+        self.mount_b.umount_wait()
+        self.mount_b.mount_wait()
+
+    def _touch_b(self, path, limit=30):
+        """
+        Create the file `path` on mount_b, and wait at most `limit` seconds
+        until the create ends. Return the time that it took. "timeout"
+        cannot stop a request that waits in FUSE, so the create runs in the
+        background: a create that does not end makes the test fail and not
+        hang.
+        """
+        start = time.time()
+        p = self.mount_b.run_shell(["touch", path], wait=False,
+                                   check_status=False)
+        while not p.finished and time.time() - start < limit:
+            time.sleep(0.5)
+        took = time.time() - start
+        self.assertTrue(p.finished, f"create of {path} did not end in {limit}s")
+        p.wait()
+        self.assertEqual(p.exitstatus, 0, f"create of {path} failed")
+        return took
+
+    def _hold_stopping(self):
+        """
+        Pin /a to rank 2, quiesce /a/q and stop rank 2. Rank 2 cannot export
+        /a, so it stays in up:stopping until the release of the returned
+        quiesce set.
+        """
+        self.fs.set_max_mds(3)
+        self.fs.wait_for_daemons()
+        self._make_dir("a/q", files=1)
+        self._make_dir("a/other", files=1)
+        self._pin("a", 2)
+        self._quiesce("/a/q", "hold")
+        self.fs.set_max_mds(2)
+        self.wait_until_true(lambda: self._rank_state(2) == "up:stopping",
+                             timeout=60, period=1)
+        return "hold"
+
+    def test_new_session_on_held_stopping_rank(self):
+        """
+        A rank other than 0 in up:stopping accepts a new client session
+        while it has a subtree. A quiesce set on /a/q holds rank 2 in
+        up:stopping. A new mount creates a file in /a/other. Only the auth
+        rank of the directory, rank 2, can do the create: an active rank
+        forwards the request to rank 2, and the client opens a session with
+        rank 2. The create ends, rank 2 lists the session, and a create
+        below the quiesce root waits until the release. Then rank 2 stops
+        while the client is still mounted: the rank closes the late session
+        at the end of the stop. The client then reads and writes.
+
+        Before, rank 2 dropped the session open request, and the create
+        waited until the end of the stop. A lookup is not sufficient: an
+        active rank with a replica of the dentry replies to it.
+        """
+        hold = self._hold_stopping()
+
+        self._remount_b()
+        took = self._touch_b("a/other/new")
+        log.info(f"create took {took:.1f}s")
+        self.assertEqual(self._rank_state(2), "up:stopping")
+        client_id = self.mount_b.get_global_id()
+        sessions = self.fs.rank_asok(['session', 'ls'], rank=2)
+        self.assertIn(client_id, [s['id'] for s in sessions])
+
+        touch = self.mount_b.run_shell_payload("touch a/q/new", wait=False)
+        time.sleep(10)
+        self.assertFalse(touch.finished, "a create below the root was done")
+        self.assertEqual(self._rank_state(2), "up:stopping")
+
+        self.assertEqual(self._release(hold), "RELEASED")
+        self.wait_until_true(lambda: touch.finished, timeout=60, period=1)
+        touch.wait()
+        self._wait_stopped(2)
+        self.mount_b.run_shell_payload(
+            "test $(cat a/other/f1) = 1 && test -e a/q/new && "
+            "test -e a/other/new && "
+            "echo 2 > a/other/f2 && test $(cat a/other/f2) = 2")
+
+    def test_mount_loop_does_not_hold_stop(self):
+        """
+        New mounts and unmounts in a loop, each with a create in a
+        directory of the stopping rank, from the release of the set that
+        holds the rank to the end of the stop. Each create ends in 30 s,
+        and the stop ends in 300 s: a loop of mounts and unmounts during
+        the hold and after the release does not hold the stop. The test
+        does not show that a mount of the loop opens a session with the
+        rank: after the release, the creates can go to the new auth rank of
+        the directory, and each mount closes its session at the unmount.
+        test_new_session_on_held_stopping_rank shows that the rank closes a
+        late session.
+
+        Before the release, one more mount does a create while the quiesce
+        set holds the rank in up:stopping. The create is outside the
+        quiesce root. The test asserts that the rank is still in
+        up:stopping after that create ended: a create does not wait for the
+        end of the stop.
+
+        The test uses a create and not a lookup: only the auth rank of the
+        directory can do a create, and an active rank with a replica of
+        the dentry can reply to a lookup (see
+        test_new_session_on_held_stopping_rank).
+        """
+        hold = self._hold_stopping()
+
+        # The set holds rank 2 in up:stopping until the release, so the
+        # result does not depend on the time that the create takes.
+        self._remount_b()
+        took = self._touch_b("a/other/first")
+        state = self._rank_state(2)
+        log.info(f"mount before the release: create took {took:.1f}s, "
+                 f"rank 2 is {state}")
+        self.assertEqual(state, "up:stopping",
+                         "the quiesce set did not hold the rank")
+
+        self.assertEqual(self._release(hold), "RELEASED")
+        start = time.time()
+        n = 0
+        while not self._stopped(2):
+            self.assertLess(time.time() - start, 300,
+                            f"rank 2 did not stop after {n} mounts")
+            self._remount_b()
+            took = self._touch_b(f"a/other/loop{n}")
+            log.info(f"mount {n}: create took {took:.1f}s")
+            n += 1
+        log.info(f"rank 2 stopped {time.time() - start:.1f}s after the "
+                 f"release, after {n} mounts")
+        self.mount_b.run_shell_payload(
+            "test $(cat a/other/f1) = 1 && test -e a/other/first")
