@@ -273,23 +273,21 @@
               <div class="form-item">
                 <cds-combo-box
                   cdComboBoxSearchReset
-                  type="multi"
+                  type="single"
+                  itemValueKey="content"
                   selectionFeedback="top-after-reopen"
                   label="Label"
                   for="label"
                   name="label"
                   formControlName="label"
                   id="label"
-                  placeholder="Select labels..."
+                  placeholder="Select a label..."
                   [appendInline]="true"
                   [items]="data.labels"
                   i18n-placeholder
-                  (selected)="multiSelector($event, 'label')"
                   [invalid]="form.controls.label.invalid && form.controls.label.dirty"
                   [invalidText]="labelError"
                   cdRequiredField="Label"
-                  cdDynamicInputCombobox
-                  (updatedItems)="data.labels = $event"
                   i18n
                 >
                   <cds-dropdown-list></cds-dropdown-list>
@@ -311,6 +309,7 @@
                 <cds-combo-box
                   cdComboBoxSearchReset
                   type="multi"
+                  itemValueKey="content"
                   selectionFeedback="top-after-reopen"
                   label="Hosts"
                   for="hosts"
@@ -321,7 +320,6 @@
                   i18n-placeholder
                   [appendInline]="true"
                   [items]="data.hosts"
-                  (selected)="multiSelector($event, 'hosts')"
                   i18n
                 >
                   <cds-dropdown-list></cds-dropdown-list>
