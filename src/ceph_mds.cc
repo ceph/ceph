@@ -19,6 +19,7 @@
 #include <pthread.h>
 
 #include <iostream>
+#include <map>
 #include <string>
 
 #include "common/async/context_pool.h"
@@ -95,7 +96,15 @@ int main(int argc, const char **argv)
     exit(0);
   }
 
-  auto cct = global_init(NULL, args,
+  // Set MDS-specific defaults. A value from the user configuration
+  // overrides these defaults.
+  std::map<std::string,std::string> defaults = {
+    // Process the OSD replies on the per-session strand of the Objecter.
+    // This keeps the messenger thread free for other messages.
+    { "objecter_dispatch_to_session_strand", "true" },
+  };
+
+  auto cct = global_init(&defaults, args,
 			 CEPH_ENTITY_TYPE_MDS, CODE_ENVIRONMENT_DAEMON, 0);
   ceph_heap_profiler_init();
 

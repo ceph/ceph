@@ -1,0 +1,5 @@
+overrides:
+  ceph:
+    conf:
+      mds:
+        objecter_dispatch_to_session_strand: false
