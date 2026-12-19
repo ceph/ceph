@@ -183,7 +183,9 @@ added. For example:
 
 Instead of printing log lines as they are added, you might want to print only
 the most recent lines. Run ``ceph log last [n]`` to see the most recent ``n``
-lines from the cluster log.
+lines from the cluster log. You can also filter by severity and channel, for
+example ``ceph log last 100 warn cephadm``. Keep ``last`` immediately after
+``log``; forms such as ``ceph log 100 last`` are invalid.
 
 Monitoring Health Checks
 ========================
