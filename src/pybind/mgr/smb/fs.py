@@ -9,7 +9,7 @@ import time
 import cephfs
 from mgr_util import CephfsClient, Module_T, open_filesystem
 
-from .proto import MonCommandIssuer
+from .proto import CephFSSubvolumeResolutionError, MonCommandIssuer
 
 log = logging.getLogger(__name__)
 
@@ -45,10 +45,6 @@ class FileSystemAuthorizer:
         if ret != 0:
             raise AuthorizationGrantError(status)
         log.info('Authorization request success: %r', status)
-
-
-class CephFSSubvolumeResolutionError(KeyError):
-    pass
 
 
 class _FSHandle:
