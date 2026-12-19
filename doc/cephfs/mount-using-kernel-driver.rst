@@ -92,7 +92,7 @@ conf file. For example:
 
 .. prompt:: bash #
 
-   mount -t ceph cephuser@.cephfs=/ -o secret=AQATSKdNGBnwLhAAnNDKnH65FmVKpXZJVasUeQ==
+   mount -t ceph cephuser@.cephfs=/ /mnt/mycephfs -o secret=AQATSKdNGBnwLhAAnNDKnH65FmVKpXZJVasUeQ==
 
 .. note:: Note that the dot (``.`` in the string ``cephuser@.cephfs``) must be
    a part of the device string.

@@ -34,7 +34,7 @@ Ceph Monitor resides.
    standard location::
 
     # on client host
-    mkdir -p -m 755 /etc/ceph
+    sudo mkdir -p -m 755 /etc/ceph
     ssh {user}@{mon-host} "sudo ceph config generate-minimal-conf" | sudo tee /etc/ceph/ceph.conf
 
    Alternatively, you may copy the conf file. But the above method generates
@@ -43,7 +43,7 @@ Ceph Monitor resides.
 
 #. Ensure that the conf has appropriate permissions::
 
-    chmod 644 /etc/ceph/ceph.conf
+    sudo chmod 644 /etc/ceph/ceph.conf
 
 #. Create a CephX user and get its secret key::
 
@@ -64,7 +64,7 @@ Ceph Monitor resides.
 
 #. Ensure that the keyring has appropriate permissions::
 
-    chmod 600 /etc/ceph/ceph.client.foo.keyring
+    sudo chmod 600 /etc/ceph/ceph.client.foo.keyring
 
 .. note:: There might be few more prerequisites for kernel and FUSE mounts
    individually, please check respective mount documents.
