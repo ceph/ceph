@@ -144,13 +144,31 @@ def check_container_engine(ctx: CephadmContext) -> ContainerEngine:
             )
         )
     elif isinstance(engine, Podman):
-        engine.get_version(ctx)
-        if engine.version < MIN_PODMAN_VERSION:
-            raise Error(
-                'podman version %d.%d.%d or later is required'
-                % MIN_PODMAN_VERSION
-            )
+        probe_container_engine(ctx)
     return engine
+
+
+def probe_container_engine(ctx: CephadmContext) -> None:
+    """Load the podman version when host preparation was skipped.
+
+    ``Podman.version`` raises until ``get_version()`` has been called.
+    ``prepare_host`` is what normally does that. ``bootstrap
+    --skip-prepare-host`` skips it, so the next container setup fails
+    with "Please call `get_version` first".
+    """
+    engine = getattr(ctx, 'container_engine', None)
+    if not isinstance(engine, Podman):
+        return
+    try:
+        version = engine.version
+    except RuntimeError:
+        engine.get_version(ctx)
+        version = engine.version
+    if version < MIN_PODMAN_VERSION:
+        raise Error(
+            'podman version %d.%d.%d or later is required'
+            % MIN_PODMAN_VERSION
+        )
 
 
 def _parse_podman_version(version_str):
