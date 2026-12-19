@@ -245,7 +245,7 @@ class CephfsConnectionPool(object):
             self.fs.conf_set("client_respect_subvolume_snapshot_visibility",
                              "false")
             # Read and write ciphertext. Do not mint a new fscrypt nonce or
-            # alternate_name; cptree copies those from the source inode.
+            # alternate_name; fcopyfile() copies those from the source.
             self.fs.conf_set("client_fscrypt_as", "false")
             self.fs.conf_set("client_alternate_name_visible", "true")
             logger.debug("CephFS initializing...")
