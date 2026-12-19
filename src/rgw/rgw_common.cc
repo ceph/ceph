@@ -439,11 +439,21 @@ void req_info::init_meta_info(const DoutPrefixProvider *dpp, bool *found_bad_met
   x_meta_map.clear();
   crypt_attribute_map.clear();
 
+  /* Only Swift files the other prefixes under the x-amz- name. On any other
+   * API a renamed header would reach every x-amz- consumer of x_meta_map
+   * while SigV4's unsigned-header check and the raw HTTP_X_AMZ_* directive
+   * reads never see it, and SigV2 would sign it as the x-amz- header it
+   * replaces. */
+  const bool alt_prefixes = prot_flags & RGW_REST_SWIFT;
+
   for (const auto& kv: env->get_map()) {
     const char *prefix;
     const string& header_name = kv.first;
     const string& val = kv.second;
     for (int prefix_num = 0; (prefix = meta_prefixes[prefix_num].str) != NULL; prefix_num++) {
+      if (prefix_num > 0 && !alt_prefixes) {
+        break;
+      }
       int len = meta_prefixes[prefix_num].len;
       const char *p = header_name.c_str();
       if (strncmp(p, prefix, len) == 0) {
