@@ -331,18 +331,35 @@ int RGWSI_BucketIndex_RADOS::open_bucket_index_shard(const DoutPrefixProvider *d
   return 0;
 }
 
-struct IndexHeadReader : rgwrados::shard_io::RadosReader {
+struct IndexHeadReader : rgwrados::shard_io::Reader {
+  librados::IoCtx& ioctx;
+  neorados::RADOS* stats_client;
   std::map<int, bufferlist>& buffers;
 
   IndexHeadReader(const DoutPrefixProvider& dpp,
                   boost::asio::any_io_executor ex,
                   librados::IoCtx& ioctx,
-                  std::map<int, bufferlist>& buffers)
-    : RadosReader(dpp, std::move(ex), ioctx), buffers(buffers)
+                  std::map<int, bufferlist>& buffers,
+                  neorados::RADOS* stats_client = nullptr)
+    : Reader(dpp, std::move(ex)), ioctx(ioctx),
+      stats_client(stats_client), buffers(buffers)
   {}
-  void prepare_read(int shard, librados::ObjectReadOperation& op) override {
+  void read(int shard, const std::string& object,
+            rgwrados::shard_io::detail::ReadHandler&& handler) override {
     auto& bl = buffers[shard];
+    if (stats_client) {
+      // Keep the resolved placement and namespace, but avoid queuing each
+      // header read behind large writes on the data client's byte throttle.
+      neorados::IOContext ioc{ioctx.get_id(), ioctx.get_namespace()};
+      stats_client->execute(object, std::move(ioc),
+                            neorados::ReadOp{}.get_omap_header(&bl),
+                            nullptr, std::move(handler));
+      return;
+    }
+    librados::ObjectReadOperation op;
     op.omap_get_header(&bl, nullptr);
+    librados::async_operate(get_executor(), ioctx, object, std::move(op),
+                            0, nullptr, std::move(handler));
   }
   Result on_complete(int, boost::system::error_code ec) override {
     // ignore ENOENT
@@ -363,7 +380,8 @@ int RGWSI_BucketIndex_RADOS::cls_bucket_head(const DoutPrefixProvider *dpp,
                                              int shard_id,
                                              vector<rgw_bucket_dir_header> *headers,
                                              map<int, string> *bucket_instance_ids,
-                                             optional_yield y)
+                                             optional_yield y,
+                                             neorados::RADOS* stats_client)
 {
   librados::IoCtx index_pool;
   map<int, string> oids;
@@ -380,7 +398,7 @@ int RGWSI_BucketIndex_RADOS::cls_bucket_head(const DoutPrefixProvider *dpp,
     // run on the coroutine's executor and suspend until completion
     auto yield = y.get_yield_context();
     auto ex = yield.get_executor();
-    auto reader = IndexHeadReader{*dpp, ex, index_pool, buffers};
+    auto reader = IndexHeadReader{*dpp, ex, index_pool, buffers, stats_client};
 
     rgwrados::shard_io::async_reads(reader, oids, max_aio, yield[ec]);
   } else {

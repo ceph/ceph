@@ -70,7 +70,7 @@ public:
                       int shard_id,
                       std::vector<rgw_bucket_dir_header> *headers,
                       std::map<int, std::string> *bucket_instance_ids,
-                      optional_yield y);
+                      optional_yield y, neorados::RADOS* stats_client = nullptr);
 
   librados::Rados* rados{nullptr};
 
