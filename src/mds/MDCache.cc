@@ -989,12 +989,111 @@ bool MDCache::allows_root_dirfrags() const
   return mds->mdsmap->compat.incompat.contains(MDS_FEATURE_INCOMPAT_ROOT_DIRFRAGS);
 }
 
+bool MDCache::is_root_rank_draining() const
+{
+  return mds->mdsmap->is_drain_requested(mds->mdsmap->get_root()) &&
+         allows_root_dirfrags();
+}
+
 mds_rank_t MDCache::get_root_export_pin() const
 {
+  /* The drain does not depend on mds_export_ephemeral_distributed: that
+   * option is for the ceph.dir.pin.distributed vxattr.
+   */
+  if (is_root_rank_draining())
+    return MDS_RANK_EPHEMERAL_DIST;
   const mds_rank_t root_rank = mds->mdsmap->get_root();
   if (mds->get_nodeid() != root_rank)
     return root_rank;
   return MDS_RANK_NONE;
+}
+
+void MDCache::root_dirfrag_imported(CDir *dir)
+{
+  ceph_assert(dir->get_inode() == root);
+  /* The replay of an EImportFinish does not request the merge, as in
+   * handle_mdsmap(): a standby-replay daemon would keep the request after
+   * the active daemon merged the root.
+   */
+  if (mds->is_any_replay())
+    return;
+  if (mds->get_nodeid() == mds->mdsmap->get_root() &&
+      !mds->mdsmap->is_drain_requested(mds->get_nodeid()) &&
+      !root_merge_pending) {
+    dout(10) << __func__ << ": " << *dir << " came back to the root rank: "
+             << "request the merge of the root" << dendl;
+    root_merge_pending = true;
+  }
+  /* An import can end in the resolve, for example an ambiguous import of
+   * the rank (finish_ambiguous_import()). Then the tick starts the merge
+   * when the rank is active.
+   */
+  maybe_merge_root_dirfrags();
+}
+
+void MDCache::maybe_merge_root_dirfrags()
+{
+  if (!root_merge_pending)
+    return;
+  if (mds->get_nodeid() != mds->mdsmap->get_root()) {
+    root_merge_pending = false;
+    return;
+  }
+  /* Only a rank with the active role journals the merge. A rank in
+   * recovery or in up:stopping keeps the request: the tick of the active
+   * rank tries again.
+   */
+  if (!mds->has_active_role())
+    return;
+  if (!root || !root->is_auth() || is_root_rank_draining())
+    return;
+  if (root->dirfragtree.is_leaf(frag_t())) {
+    dout(10) << __func__ << ": the root has one dirfrag" << dendl;
+    root_merge_pending = false;
+    return;
+  }
+  /* Wait while a fragment operation on the root runs, also a merge that
+   * this function started. The operation can stop before the merge, for
+   * example for a quiesce. Then the root has more than one dirfrag, and
+   * this function tries again.
+   */
+  auto it = fragments.lower_bound(dirfrag_t(root->ino(), 0));
+  if (it != fragments.end() && it->first.ino == root->ino()) {
+    dout(10) << __func__ << ": waiting for the fragment operation on "
+             << it->first << dendl;
+    return;
+  }
+  auto&& [complete, dirs] = root->get_dirfrags_under(frag_t());
+  if (!complete) {
+    dout(10) << __func__ << ": not all dirfrags of the root are in cache"
+             << dendl;
+    return;
+  }
+  uint64_t entries = 0;
+  for (const auto& dir : dirs) {
+    if (!dir->is_auth() || dir->is_frozen() || dir->is_freezing()) {
+      dout(10) << __func__ << ": waiting for " << *dir << dendl;
+      return;
+    }
+    entries += dir->get_frag_size();
+  }
+  if (entries >= (uint64_t)g_conf().get_val<int64_t>("mds_bal_split_size")) {
+    /* The root would split again. Use the merge rules of the balancer,
+     * like for other directories.
+     */
+    dout(10) << __func__ << ": the root has " << entries << " entries, "
+             << "the size rules of the balancer apply" << dendl;
+    root_merge_pending = false;
+    for (const auto& dir : dirs)
+      mds->balancer->maybe_fragment(dir, false);
+    return;
+  }
+  dout(10) << __func__ << ": merging the " << dirs.size() << " dirfrags of "
+           << "the root, " << entries << " entries" << dendl;
+  /* Keep the request until the root has one dirfrag. merge_dir() does
+   * not start the merge if, for example, the root inode is quiesced.
+   */
+  merge_dir(root, frag_t());
 }
 
 void MDCache::queue_root_journal_flush(std::string_view reason)
@@ -3527,8 +3626,8 @@ void MDCache::handle_resolve(const cref_t<MMDSResolve> &m)
   /* After a journal reset of the root rank, the root rank claims each leaf
    * of the root (EResetJournal::replay()). A rank with an intact journal
    * can claim the same dirfrags, for example after "export dir" moved a
-   * dirfrag of the root to that rank. The rank whose journal claims a
-   * dirfrag of the root keeps it:
+   * dirfrag of the root to that rank, or after a drain of the root rank.
+   * The rank whose journal claims a dirfrag of the root keeps it:
    * - The claims of the root rank on dirfrags of the root inode go to
    *   apply_root_rank_claim(). It does not change a dirfrag of the root
    *   that another rank owns. A rank in up:resolve applies these claims
@@ -4158,6 +4257,10 @@ void MDCache::finish_ambiguous_import(dirfrag_t df)
   // adjust dir_auth, import maps
   adjust_bounded_subtree_auth(dir, bounds, mds->get_nodeid());
   try_subtree_merge(dir);
+
+  if (dir->get_inode()->is_root()) {
+    root_dirfrag_imported(dir);
+  }
 }
 
 void MDCache::remove_inode_recursive(CInode *in)
@@ -9070,6 +9173,71 @@ void MDCache::drain_root_rank_pass()
     ++num_exports;
   }
   dout(5) << __func__ << " queued " << num_exports << " exports" << dendl;
+
+  /* MDBalancer::handle_export_pins() sends a root dirfrag only to the rank
+   * of its hash. That rank can be a rank that is not in the MDSMap, for
+   * example when max_mds is larger than the number of ranks. Send such a
+   * dirfrag to the rank of get_shutdown_fallback_target(), with a key from
+   * the inode number and the frag (as in hash_into_rank_bucket()), so that
+   * these dirfrags go to different ranks. The importer keeps the dirfrag
+   * until the rank of its hash exists, and then sends it there. Do not do
+   * this for a failed rank: it comes back.
+   */
+  std::vector<std::pair<CDir*, mds_rank_t>> no_rank_frags;
+  for (auto& [dir, bounds] : subtrees) {
+    if (!dir->is_auth() || dir->get_inode() != root)
+      continue;
+    if (dir->get_frag().bits() < get_ephemeral_dist_frag_bits())
+      continue;
+    const mds_rank_t pin = dir->get_export_pin();
+    if (pin < 0 || mds->mdsmap->is_in(pin))
+      continue;
+    if (dir->is_frozen() ||
+        dir->is_freezing() ||
+        dir->is_ambiguous_dir_auth() ||
+        dir->state_test(CDir::STATE_EXPORTING))
+      continue;
+    no_rank_frags.emplace_back(dir, pin);
+  }
+  for (const auto& [dir, pin] : no_rank_frags) {
+    uint64_t key = rjhash64(dir->ino());
+    if (dir->get_frag())
+      key = rjhash64(key + rjhash64(dir->get_frag().value()));
+    const mds_rank_t dest = get_shutdown_fallback_target(key);
+    if (dest == MDS_RANK_NONE) {
+      dout(5) << "no rank can take " << *dir << dendl;
+      continue;
+    }
+    dout(5) << "draining " << *dir << " to mds." << dest
+            << ": mds." << pin << " does not exist" << dendl;
+    migrator->export_dir_nicely(dir, dest);
+  }
+
+  /* Request down:drained in up:draining when rank 0 has no root dirfrag
+   * and no other subtree with entries. The monitor adds rank 0 to the
+   * drained set and keeps this daemon in up:draining. The drained set is
+   * the flag: when the MDSMap shows rank 0 in it, MDSRank::handle_mds_map()
+   * sets the wanted state back to up:draining. The request gives the state
+   * at one time. The pass does not examine an import in progress, and rank
+   * 0 keeps a subtree with no entries, so rank 0 can be the auth of entries
+   * again after the request. The next passes export them, and rank 0 stays
+   * in the drained set.
+   */
+  if (!mds->is_draining() ||
+      mds->mdsmap->is_drained(whoami) ||
+      mds->get_want_state() == MDSMap::STATE_DRAINED)
+    return;
+  for (auto& [dir, bounds] : subtrees) {
+    if (!dir->is_auth() || dir->get_inode()->is_mdsdir())
+      continue;
+    if (dir->get_inode() == root || dir->get_frag_size() > 0) {
+      dout(10) << __func__ << " not drained: " << *dir << dendl;
+      return;
+    }
+  }
+  dout(2) << __func__ << " all dirfrags of / are on other ranks, requesting "
+          << ceph_mds_state_name(MDSMap::STATE_DRAINED) << dendl;
+  mds->request_state(MDSMap::STATE_DRAINED);
 }
 
 bool MDCache::shutdown_export_strays()
@@ -15958,6 +16126,31 @@ void MDCache::handle_mdsmap(const MDSMap &mdsmap, const MDSMap &oldmap) {
     migrate.assign(export_ephemeral_pins.begin(), export_ephemeral_pins.end());
     for (auto& in : migrate) {
       in->maybe_export_pin();
+    }
+  }
+
+  /* The dirfrags of the root leave the root rank while it drains, and
+   * come back when the drain is cleared (see get_root_export_pin()). Set or
+   * clear the distributed ephemeral pin of the root on each rank.
+   */
+  const bool root_draining = mdsmap.is_drain_requested(mdsmap.get_root());
+  if (root_draining != oldmap.is_drain_requested(oldmap.get_root()) && root) {
+    dout(10) << "drain of the root rank " << (root_draining ? "set" : "cleared")
+             << ", checking the export pin of " << *root << dendl;
+    root->maybe_export_pin(true);
+    if (root_draining) {
+      root_merge_pending = false;
+    } else {
+      /* A daemon in up:replay or up:standby-replay does not request the
+       * merge. It cannot journal the merge, and a standby-replay daemon
+       * would keep the request after the active daemon merged the root.
+       * A daemon in a later recovery state keeps the request for the
+       * tick of the active rank.
+       */
+      if (!mds->is_any_replay()) {
+        root_merge_pending = true;
+        maybe_merge_root_dirfrags();
+      }
     }
   }
 }

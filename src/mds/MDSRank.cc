@@ -773,6 +773,10 @@ void MDSRankDispatcher::tick()
     if (whoami == 0 && mdsmap->is_drain_requested(whoami)) {
       mdcache->drain_root_rank_pass();
     }
+    /* Merge the dirfrags of the root after the drain of rank 0. Do this
+     * before the cancel of a stale fragment freeze, for the same reason.
+     */
+    mdcache->maybe_merge_root_dirfrags();
     mdcache->find_stale_fragment_freeze();
     mdcache->migrator->find_stale_export_freeze();
 
@@ -2740,6 +2744,18 @@ void MDSRankDispatcher::handle_mds_map(
       !mdsmap->is_drain_requested(whoami)) {
     dout(2) << "drain of rank " << whoami << " cleared" << dendl;
     mdcache->migrator->clear_export_queue();
+  }
+
+  /* Rank 0 requests down:drained at the end of its drain (see
+   * MDCache::drain_root_rank_pass()). The monitor adds rank 0 to the
+   * drained set and keeps this daemon in up:draining. When the map shows
+   * rank 0 in the drained set, stop the request.
+   */
+  if (whoami == 0 && is_draining() && mdsmap->is_drained(whoami) &&
+      get_want_state() == MDSMap::STATE_DRAINED) {
+    dout(2) << "rank " << whoami << " is drained, staying "
+            << ceph_mds_state_name(state) << dendl;
+    beacon.set_want_state(*mdsmap, MDSMap::STATE_DRAINING);
   }
 
   // RESOLVE
