@@ -10,7 +10,10 @@ import { ActionLabelsI18n, SucceededActionLabelsI18n } from '~/app/shared/consta
 import { CellTemplate } from '~/app/shared/enum/cell-template.enum';
 import { Icons } from '~/app/shared/enum/icons.enum';
 import { NotificationType } from '~/app/shared/enum/notification-type.enum';
-import { AlertmanagerSilence } from '~/app/shared/models/alertmanager-silence';
+import {
+  AlertmanagerSilence,
+  AlertmanagerSilenceMatcher
+} from '~/app/shared/models/alertmanager-silence';
 import { CdTableAction } from '~/app/shared/models/cd-table-action';
 import { CdTableColumn } from '~/app/shared/models/cd-table-column';
 import { CdTableSelection } from '~/app/shared/models/cd-table-selection';
@@ -49,6 +52,7 @@ export class SilenceListComponent extends PrometheusListHelper {
   sorts: CdSortPropDir[] = [{ prop: 'endsAt', dir: CdSortDirection.desc }];
   rules: PrometheusRule[];
   visited: boolean;
+  expandedRowDetails: Omit<AlertmanagerSilence, 'matchers'> & { matchers: string[] };
 
   constructor(
     private authStorageService: AuthStorageService,
@@ -178,6 +182,25 @@ export class SilenceListComponent extends PrometheusListHelper {
 
   updateSelection(selection: CdTableSelection) {
     this.selection = selection;
+  }
+
+  setExpandedRow(expandedRow: AlertmanagerSilence) {
+    super.setExpandedRow(expandedRow);
+    // The key-value table would render each matcher object as raw JSON, so
+    // show them in the label matcher syntax used by Prometheus and
+    // Alertmanager instead, e.g. `severity=~"critical|warning"`.
+    this.expandedRowDetails = expandedRow && {
+      ...expandedRow,
+      matchers: expandedRow.matchers?.map((matcher) => this.formatMatcher(matcher))
+    };
+  }
+
+  private formatMatcher(matcher: AlertmanagerSilenceMatcher): string {
+    // Silences created before Alertmanager knew about negative matchers
+    // don't carry `isEqual`, and those always match on equality.
+    const negated = matcher.isEqual === false;
+    const operator = matcher.isRegex ? (negated ? '!~' : '=~') : negated ? '!=' : '=';
+    return `${matcher.name}${operator}"${matcher.value}"`;
   }
 
   private loadRulesAndMatchAlerts(silences: AlertmanagerSilence[]) {
