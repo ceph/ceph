@@ -274,6 +274,15 @@ to-do lists, etc. The PR title and description should give readers a high-level
 notion of what the PR is about, quickly enabling them to decide whether they
 should take a closer look.
 
+The template starts the description with three short lines: what reviewers
+need to know (the problem, the change and where the risk is), what changes for
+users and why, and how the change was tested. Keep them short; long
+descriptions tend not to be read. The line for users is not a release note:
+it records the author's intent as a short user story, which the release notes,
+written for many PRs at once, can draw on. Longer context goes in the
+collapsed "Details" section, in the commit messages, which stay with the code,
+or in the tracker ticket.
+
 
 Flag your changes for backport
 ------------------------------
