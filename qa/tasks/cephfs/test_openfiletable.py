@@ -83,6 +83,28 @@ class OpenFileTable(CephFSTestCase):
         self.assertTrue(omap_total_removes == 1)
         self.assertTrue(omap_total_kv_pairs == 1)
 
+    def test_perf_counters_steady_state(self):
+        """
+        Commits that need no journal, only one object write and no change in
+        the object count take a fast path, which must update the counters
+        too.
+        """
+        def kv_pairs(count):
+            self.fs.rank_asok(["flush", "journal"])
+            return self._check_oft_counter('omap_total_kv_pairs', count)
+
+        # the first commit creates mds0_openfiles.0 and takes the slow path
+        p1 = self.mount_a.open_background("steady_state_file1")
+        self.wait_until_true(lambda: kv_pairs(1), timeout=60)
+
+        # the object count stays the same now: fast path
+        p2 = self.mount_a.open_background("steady_state_file2")
+        self.wait_until_true(lambda: kv_pairs(2), timeout=60)
+
+        self.mount_a.kill_background(p2)
+        self.wait_until_true(lambda: kv_pairs(1), timeout=60)
+        self.mount_a.kill_background(p1)
+
     def _list_omap_keys(self, obj):
         out = self.fs.radosmo(["listomapkeys", obj], stdout=StringIO())
         return [k for k in out.strip().split('\n') if k]
