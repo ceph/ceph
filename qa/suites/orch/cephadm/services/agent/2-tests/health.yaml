@@ -1,0 +1,10 @@
+overrides:
+  ceph:
+    log-ignorelist:
+      # raised on purpose by these tests
+      - CEPHADM_AGENT_DOWN
+      - CEPHADM_FAILED_DAEMON
+tasks:
+- cephfs_test_runner:
+    modules:
+      - tasks.cephadm_cases.services.agent.test_health.TestAgentHealth

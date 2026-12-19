@@ -184,6 +184,9 @@ class AgentMetadataStats:
             self._stale_drop_max_age_s = 0.0
             self._reports_with_nonempty_ls = 0
             self._reports_with_devices = 0
+            self._compressed_reports = 0
+            self._report_body_bytes = 0
+            self._report_wire_bytes = 0
             self._first_contact_reports = 0
             self._stale_ack_reports = 0
             self._node_proxy_requests = 0
@@ -341,6 +344,17 @@ class AgentMetadataStats:
                 self._reports_with_nonempty_ls += 1
             if data.get('volume'):
                 self._reports_with_devices += 1
+
+    def record_report_body(self, body_size: int, compressed_size: Optional[int] = None) -> None:
+        """Count a readable report body: its size as parsed and, when it
+        came compressed, its size on the wire (else the same)."""
+        with self._lock:
+            self._report_body_bytes += body_size
+            if compressed_size is None:
+                self._report_wire_bytes += body_size
+            else:
+                self._compressed_reports += 1
+                self._report_wire_bytes += compressed_size
 
     def record_report_state(self, first_contact: bool, stale_ack: bool) -> None:
         with self._lock:
@@ -505,6 +519,9 @@ class AgentMetadataStats:
                     'stale_drop_max_age_s': round(self._stale_drop_max_age_s, 3),
                     'with_nonempty_ls': self._reports_with_nonempty_ls,
                     'with_devices': self._reports_with_devices,
+                    'compressed': self._compressed_reports,
+                    'body_bytes': self._report_body_bytes,
+                    'wire_bytes': self._report_wire_bytes,
                     'first_contact': self._first_contact_reports,
                     'stale_ack': self._stale_ack_reports,
                     'recent_processed_rate': processed_rate,
@@ -581,6 +598,8 @@ class AgentMetadataStats:
             f"  stale max age:      {reports['stale_drop_max_age_s']:.3f} s",
             f"  non-empty ls:      {reports['with_nonempty_ls']}",
             f"  with devices:       {reports['with_devices']}",
+            f"  compressed:         {reports['compressed']}",
+            f"  body/wire bytes:    {reports['body_bytes']}/{reports['wire_bytes']}",
             f"  first contact:      {reports['first_contact']}",
             f"  stale ack:          {reports['stale_ack']}",
             '',

@@ -526,3 +526,49 @@ def test_unreadable_body_counts_as_failed_request() -> None:
     result = stats.snapshot('mgr.a')
     assert result['reports']['bad_metadata'] == 1
     assert result['request_latency']['errors'] == 1
+
+
+def test_report_bodies_count_compression_and_sizes() -> None:
+    stats = AgentMetadataStats()
+    stats.record_report_body(1000)
+    stats.record_report_body(4000, compressed_size=800)
+
+    reports = stats.snapshot('mgr.a')['reports']
+    assert reports['compressed'] == 1
+    assert reports['body_bytes'] == 5000
+    assert reports['wire_bytes'] == 1800
+    assert 'compressed:         1' in stats.format_plain('mgr.a')
+
+    stats.reset()
+    reports = stats.snapshot('mgr.a')['reports']
+    assert (reports['compressed'], reports['body_bytes'], reports['wire_bytes']) == (0, 0, 0)
+
+
+def test_get_data_records_compressed_and_plain_bodies() -> None:
+    import cherrypy
+    import gzip
+    from cephadm.agent import HostData
+    from cephadm.cherrypy_compression_in import CompressionDecoderTool
+
+    stats = AgentMetadataStats()
+    mgr = MagicMock()
+    mgr.agent_metadata_stats = stats
+    host_data = HostData(mgr)
+    body = json.dumps({'host': 'host1', 'ls': [{'name': 'osd.0'}] * 50}).encode()
+
+    gz = gzip.compress(body)
+    req = SimpleNamespace(headers={'Content-Encoding': 'gzip'}, rfile=io.BytesIO(gz),
+                          remote=SimpleNamespace(ip='10.0.0.1'), body=None)
+    with patch.object(cherrypy, 'request', req), patch.object(cherrypy, 'log'):
+        CompressionDecoderTool()()
+        assert host_data.get_data()['host'] == 'host1'
+
+    req = SimpleNamespace(headers={}, body=io.BytesIO(body),
+                          remote=SimpleNamespace(ip='10.0.0.2'))
+    with patch.object(cherrypy, 'request', req):
+        assert host_data.get_data()['host'] == 'host1'
+
+    reports = stats.snapshot('mgr.a')['reports']
+    assert reports['compressed'] == 1
+    assert reports['body_bytes'] == 2 * len(body)
+    assert reports['wire_bytes'] == len(gz) + len(body)
