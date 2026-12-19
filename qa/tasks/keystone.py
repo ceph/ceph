@@ -44,6 +44,13 @@ def run_in_keystone_venv(ctx, client, args, **kwargs):
                             run.Raw('&&')
                         ] + args, **kwargs)
 
+def get_constraints_url(cconf):
+    version = cconf.get('force-branch', 'master')
+    if '/' in version:
+        # split stable/<version> to <version>
+        version = str(version).split('/')[1]
+    return f"https://releases.openstack.org/constraints/upper/{version}"
+
 def get_keystone_venved_cmd(ctx, cmd, args, env=[]):
     kbindir = get_keystone_dir(ctx) + '/.tox/venv/bin/'
     return env + [ kbindir + cmd ] + args
@@ -183,7 +190,7 @@ def setup_venv(ctx, config):
     """
     assert isinstance(config, dict)
     log.info('Setting up virtualenv for keystone...')
-    for (client, _) in config.items():
+    for (client, cconf) in config.items():
         run_in_keystone_dir(ctx, client,
             ['sed', '-i', 's/usedevelop.*/usedevelop=false/g', 'tox.ini'])
 
@@ -194,8 +201,12 @@ def setup_venv(ctx, config):
                 'tox', '-e', 'venv', '--notest'
             ])
 
+        # use the same constraints as tox: without them, pip upgrades
+        # cryptography past what the pinned pyOpenSSL supports, which breaks
+        # 'import eventlet' (and so oslo.service) in keystone-manage
         run_in_keystone_venv(ctx, client,
             [   'pip', 'install',
+                f'-c{get_constraints_url(cconf)}',
                 'python-openstackclient', 'uwsgi',
             ])
     try:
