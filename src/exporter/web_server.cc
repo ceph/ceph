@@ -4,6 +4,7 @@
 #include "global/global_init.h"
 #include "global/global_context.h"
 #include "exporter/DaemonMetricCollector.h"
+#include "exporter/http_util.h"
 
 #include <boost/asio/ip/tcp.hpp>
 #include <boost/asio/ssl.hpp>   // SSL/TLS
@@ -64,7 +65,17 @@ protected:
       response_.body() = body;
       break;
     }
+    compress_response();
     write_response();
+  }
+
+  // Compress the response body if the client requested a supported
+  // content coding via Accept-Encoding.
+  void compress_response() {
+    auto accept_encoding = request_[http::field::accept_encoding];
+    compress_http_response(
+        std::string_view(accept_encoding.data(), accept_encoding.size()),
+        response_);
   }
 
   // Construct a response message based on the request target
