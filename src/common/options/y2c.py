@@ -117,6 +117,9 @@ def set_min_max(mi, ma, typ):
             return f'.set_min_max({min_v}, {max_v}ULL)\n'
         elif isinstance(min_v, int) and isinstance(max_v, str):
             return f'.set_min_max({min_v}ULL, {max_v})\n'
+        elif (typ == 'uint' and isinstance(min_v, int) and isinstance(max_v, int) and
+              (min_v > 0x7fffffff or max_v > 0x7fffffff)):
+            return f'.set_min_max({min_v}ULL, {max_v}ULL)\n'
         else:
             return f'.set_min_max({min_v}, {max_v})\n'
     if mi is not None:

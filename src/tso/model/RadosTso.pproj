@@ -1,0 +1,13 @@
+<Project>
+  <ProjectName>RadosTso</ProjectName>
+  <InputFiles>
+    <PFile>./PSrc/Types.p</PFile>
+    <PFile>./PSrc/TSOMonitor.p</PFile>
+    <PFile>./PSrc/TSOServer.p</PFile>
+    <PFile>./PSrc/TSOClient.p</PFile>
+    <PFile>./PSpec/SafetySpecs.p</PFile>
+    <PFile>./PTst/TestDriver.p</PFile>
+    <PFile>./PTst/TestCases.p</PFile>
+  </InputFiles>
+  <OutputDir>./PGenerated/</OutputDir>
+</Project>

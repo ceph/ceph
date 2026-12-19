@@ -8,6 +8,8 @@ install(FILES
   rados/rados_types.hpp
   rados/librados_fwd.hpp
   rados/librados.hpp
+  rados/librados_tso.h
+  rados/librados_tso.hpp
   buffer.h
   buffer_fwd.h
   inline_memory.h
