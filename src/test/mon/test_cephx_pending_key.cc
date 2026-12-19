@@ -1,6 +1,8 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
 // vim: ts=8 sw=2 sts=2 expandtab
 
+#include <filesystem>
+#include <memory>
 #include <set>
 #include <string>
 
@@ -10,6 +12,11 @@
 #include "common/ceph_context.h"
 #include "global/global_context.h"
 #include "gtest/gtest.h"
+#include "mon/MonMap.h"
+#include "mon/Monitor.h"
+#include "mon/MonitorDBStore.h"
+#include "msg/Messenger.h"
+#include "test/osd/MockConnection.h"
 
 namespace {
 
@@ -144,4 +151,97 @@ TEST_F(CephxPendingKey, pending_key_with_disallowed_cipher)
   add_entity(make_key(CEPH_CRYPTO_AES256KRB5), pending);
   EXPECT_EQ(-EACCES, login(pending).ret);
   EXPECT_TRUE(ks.get_used_pending_keys().empty());
+}
+
+// A monitor that verifies the authorizer of an incoming connection.
+class MonAuthorizer : public ::testing::Test {
+protected:
+  CephContext* cct = g_ceph_context;
+  std::string store_path;
+  std::unique_ptr<MonitorDBStore> store;
+  MonMap monmap;
+  std::unique_ptr<Messenger> messenger;
+  std::unique_ptr<Monitor> mon;
+
+  void SetUp() override {
+    // only daemons verify authorizers
+    cct->_set_module_type(CEPH_ENTITY_TYPE_MON);
+
+    EntityName mon_name;
+    mon_name.set_type(CEPH_ENTITY_TYPE_MON);
+    CryptoKey mon_key;
+    ASSERT_EQ(0, mon_key.create(cct, CEPH_CRYPTO_AES));
+    // the monitor offers cephx only if the config holds a key
+    cct->_conf._clear_safe_to_start_threads();  // so we can set configs
+    ASSERT_EQ(0, cct->_conf.set_val("key", mon_key.encode_base64()));
+    cct->_conf.set_safe_to_start_threads();
+
+    char path[] = "/tmp/ceph-mon-authorizer-XXXXXX";
+    ASSERT_NE(nullptr, mkdtemp(path));
+    store_path = path;
+    store = std::make_unique<MonitorDBStore>(store_path);
+    std::ostringstream errors;
+    ASSERT_EQ(0, store->create_and_open(errors)) << errors.str();
+    messenger.reset(Messenger::create_client_messenger(cct, "mon-authorizer"));
+    mon = std::make_unique<Monitor>(
+        cct, "a", store.get(), messenger.get(), nullptr, &monmap);
+    mon->keyring.add(mon_name, mon_key);
+    KeyServerData::Incremental inc;
+    inc.op = KeyServerData::AUTH_INC_SET_ROTATING;
+    ASSERT_TRUE(mon->prepare_rotating_update(inc.rotating_bl, false));
+    mon->apply_data_incremental(inc);
+  }
+
+  void TearDown() override {
+    mon.reset();
+    messenger.reset();
+    if (store) {
+      store->close();
+      store.reset();
+    }
+    if (!store_path.empty()) {
+      std::filesystem::remove_all(store_path);
+    }
+    cct->_conf.rm_val("key");
+    cct->_set_module_type(CEPH_ENTITY_TYPE_CLIENT);
+  }
+
+  // the handshake the monitor starts towards a `service` peer, answered by
+  // the monitor itself
+  int handshake(int service) {
+    AuthClient& client = *mon;
+    AuthServer& server = *mon;
+    ConnectionRef out = ceph::make_ref<MockConnection>();
+    out->set_peer_type(service);
+    ConnectionRef in = ceph::make_ref<MockConnection>();
+    in->set_peer_type(CEPH_ENTITY_TYPE_MON);
+    AuthConnectionMeta out_meta, in_meta;
+    uint32_t method = 0;
+    std::vector<uint32_t> modes;
+    ceph::bufferlist request, reply;
+    EXPECT_EQ(0, client.get_auth_request(
+        out.get(), &out_meta, &method, &modes, &request));
+    int r = server.handle_auth_request(
+        in.get(), &in_meta, false, method, request, &reply);
+    if (r == 0) {
+      // the verifier sent a challenge
+      EXPECT_EQ(0, client.handle_auth_reply_more(
+          out.get(), &out_meta, reply, &request));
+      reply.clear();
+      r = server.handle_auth_request(
+          in.get(), &in_meta, true, method, request, &reply);
+    }
+    return r;
+  }
+};
+
+TEST_F(MonAuthorizer, accept_mon_authorizer)
+{
+  EXPECT_EQ(1, handshake(CEPH_ENTITY_TYPE_MON));
+}
+
+// an authorizer for another service is sealed with that service's key
+TEST_F(MonAuthorizer, reject_mgr_authorizer)
+{
+  EXPECT_EQ(-EACCES, handshake(CEPH_ENTITY_TYPE_MGR));
 }
