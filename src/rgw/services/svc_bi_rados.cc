@@ -160,7 +160,7 @@ static void get_bucket_index_objects(const string& bucket_oid_base,
         }
       }
     } else {
-      if (std::cmp_greater(shard_id, num_shards)) {
+      if (!rgw::is_valid_bucket_index_shard(shard_id, num_shards)) {
         return;
       } else {
         if (gen_id) {
@@ -193,7 +193,7 @@ static void get_bucket_instance_ids(const RGWBucketInfo& bucket_info,
         (*result)[i] = plain_id + buf;
       }
     } else {
-      if (shard_id > num_shards) {
+      if (!rgw::is_valid_bucket_index_shard(shard_id, num_shards)) {
         return;
       }
       snprintf(buf, sizeof(buf), ":%d", shard_id);
@@ -211,6 +211,13 @@ int RGWSI_BucketIndex_RADOS::open_bucket_index(const DoutPrefixProvider *dpp,
                                                map<int, string> *bucket_instance_ids)
 {
   int shard_id = _shard_id.value_or(-1);
+  const uint32_t num_shards = idx_layout.layout.normal.num_shards;
+  if (!rgw::is_valid_bucket_index_shard(shard_id, num_shards)) {
+    ldpp_dout(dpp, 0) << "ERROR: invalid bucket index shard_id=" << shard_id
+                   << " num_shards=" << num_shards << dendl;
+    return -EINVAL;
+  }
+
   string bucket_oid_base;
   int ret = open_bucket_index_base(dpp, bucket_info, index_pool, &bucket_oid_base);
   if (ret < 0) {
@@ -219,11 +226,10 @@ int RGWSI_BucketIndex_RADOS::open_bucket_index(const DoutPrefixProvider *dpp,
     return ret;
   }
 
-  get_bucket_index_objects(bucket_oid_base, idx_layout.layout.normal.num_shards,
+  get_bucket_index_objects(bucket_oid_base, num_shards,
                            idx_layout.gen, bucket_objs, shard_id);
   if (bucket_instance_ids) {
-    get_bucket_instance_ids(bucket_info, idx_layout.layout.normal.num_shards,
-                            shard_id, bucket_instance_ids);
+    get_bucket_instance_ids(bucket_info, num_shards, shard_id, bucket_instance_ids);
   }
   return 0;
 }

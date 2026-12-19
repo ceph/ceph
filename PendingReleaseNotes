@@ -131,6 +131,11 @@
 
 * RGW: ``radosgw-admin bilog trim`` no longer accepts ``--start-marker``, since
   FIFO-backed bilogs can only be trimmed from the front.
+
+* RGW: ``radosgw-admin`` commands that open a specific bucket index shard
+  (for example ``bilog list`` and ``bilog trim`` with ``--shard-id``) now reject
+  out-of-range shard ids with EINVAL instead of treating them as valid.
+
 * RGW: S3 Select is deprecated. The default value of ``rgw_disable_s3select``
   changed from ``false`` to ``true``.
 * RGW: CopyObject now applies the destination bucket's default encryption
