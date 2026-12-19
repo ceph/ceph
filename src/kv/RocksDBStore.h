@@ -324,6 +324,12 @@ public:
 
     explicit RocksDBTransactionImpl(RocksDBStore *_db);
   private:
+    // Prefixes this batch has put or merged keys under. A DB iterator cannot
+    // see those keys, so a range delete under one of them uses DeleteRange.
+    std::vector<std::string> written_prefixes;
+    void note_written(const std::string &prefix);
+    bool wrote_under(const std::string &prefix) const;
+
     void put_bat(
       rocksdb::WriteBatch& bat,
       rocksdb::ColumnFamilyHandle *cf,
