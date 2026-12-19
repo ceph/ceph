@@ -119,7 +119,10 @@ rank must reconnect during this time, configurable via
 
 The MDS enters this state from ``up:reconnect``. In this state, the MDS is
 rejoining the MDS cluster cache. In particular, all inter-MDS locks on metadata
-are reestablished.
+are reestablished. The MDS also loads the inodes of the capabilities that
+clients reconnected, except those of clean read-only capabilities if
+``mds_rejoin_defer_readonly_caps`` is enabled: these are attached when their
+inodes are loaded later.
 
 If there are no known client requests to be replayed, the MDS directly becomes
 ``up:active`` from this state.
