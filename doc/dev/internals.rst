@@ -211,6 +211,7 @@ Performance
    perf_histograms
    cpu-profiler
    cputrace
+   radostrace
 
 Platform-Specific
 =================

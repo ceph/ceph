@@ -83,6 +83,11 @@
 %endif
 %endif
 %bcond_without crimson
+%ifarch x86_64 aarch64
+%bcond_without ebpf_trace
+%else
+%bcond_with ebpf_trace
+%endif
 %if 0%{?suse_version} || 0%{?openEuler}
 %bcond_with jaeger
 %else
@@ -238,6 +243,11 @@ BuildRequires:	gperf
 BuildRequires:  cmake > 3.5
 %if %{with radosgw_fdb}
 BuildRequires:  foundationdb-clients >= 7.3
+%endif
+%if %{with ebpf_trace}
+BuildRequires:  clang
+BuildRequires:  pkgconfig(libdw)
+BuildRequires:  pkgconfig(libelf)
 %endif
 BuildRequires:	pkgconfig(fuse3)
 BuildRequires:	git
@@ -1803,6 +1813,11 @@ cmake .. \
     -DWITH_LTTNG:BOOL=OFF \
     -DWITH_BABELTRACE:BOOL=OFF \
 %endif
+%if %{with ebpf_trace}
+    -DWITH_EBPF_TRACE:BOOL=ON \
+%else
+    -DWITH_EBPF_TRACE:BOOL=OFF \
+%endif
     $CEPH_EXTRA_CMAKE_ARGS \
 %if 0%{with ocf}
     -DWITH_OCF:BOOL=ON \
@@ -2131,6 +2146,9 @@ exit 0
 %{_bindir}/cephfs-tool
 %{_bindir}/crushdiff
 %{_bindir}/rados
+%if %{with ebpf_trace}
+%{_bindir}/radostrace
+%endif
 %{_bindir}/radosgw-admin
 %{_bindir}/rbd
 %{_bindir}/rbd-replay
@@ -2165,6 +2183,9 @@ exit 0
 %{_mandir}/man8/crushdiff.8*
 %{_mandir}/man8/mount.ceph.8*
 %{_mandir}/man8/rados.8*
+%if %{with ebpf_trace}
+%{_mandir}/man8/radostrace.8*
+%endif
 %{_mandir}/man8/radosgw-admin.8*
 %{_mandir}/man8/rbd.8*
 %{_mandir}/man8/rbdmap.8*
