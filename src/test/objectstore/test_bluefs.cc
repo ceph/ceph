@@ -1706,6 +1706,65 @@ TEST(BlueFS, test_wal_read_after_rollback_to_v1) {
 }
 
 
+TEST(BlueFS, test_wal_encoding_kept_when_option_unset_79448) {
+  SKIP_IF_NO_LIBAIO();
+  // An offline tool does not load the monitor's config database. With
+  // bluefs_wal_envelope_mode left at its default it must keep the store's
+  // WAL encoding rather than switch new WAL files to envelope mode.
+  uint64_t size_wal = 1048576 * 64;
+  TempBdev bdev_wal{size_wal};
+  uint64_t size_db = 1048576 * 128;
+  TempBdev bdev_db{size_db};
+  uint64_t size_slow = 1048576 * 256;
+  TempBdev bdev_slow{size_slow};
+
+  ConfSaver conf(g_ceph_context->_conf);
+  conf.SetVal("bluefs_min_flush_size", "65536");
+  conf.SetVal("bluefs_wal_envelope_mode", "false");
+  conf.ApplyChanges();
+  ASSERT_TRUE(g_ceph_context->_conf->no_mon_config);
+
+  BlueFS fs(g_ceph_context);
+  ASSERT_EQ(0, fs.add_block_device(BlueFS::BDEV_WAL,  bdev_wal.path,  false));
+  ASSERT_EQ(0, fs.add_block_device(BlueFS::BDEV_DB,   bdev_db.path,   false));
+  ASSERT_EQ(0, fs.add_block_device(BlueFS::BDEV_SLOW, bdev_slow.path, false));
+  uuid_d fsid;
+  ASSERT_EQ(0, fs.mkfs(fsid, { BlueFS::BDEV_DB, true, true }));
+
+  string dir_db = "db.wal";
+  auto new_wal_encoding = [&](const string& name) {
+    BlueFS::FileWriter *writer = nullptr;
+    EXPECT_EQ(0, fs.open_for_write(dir_db, name, &writer, false));
+    EXPECT_NE(nullptr, writer);
+    auto encoding = writer->file->fnode.encoding;
+    fs.close_writer(writer);
+    return encoding;
+  };
+
+  ASSERT_EQ(0, fs.mount());
+  ASSERT_EQ(0, fs.mkdir(dir_db));
+  EXPECT_EQ(bluefs_node_encoding::PLAIN, new_wal_encoding("wal1.log"));
+  fs.umount();
+
+  // option back at its compiled-in default (true): the plain store stays plain
+  ASSERT_EQ(0, g_ceph_context->_conf.rm_val("bluefs_wal_envelope_mode"));
+  ASSERT_EQ(0, fs.mount());
+  EXPECT_EQ(bluefs_node_encoding::PLAIN, new_wal_encoding("wal2.log"));
+  fs.umount();
+
+  // an explicit setting still wins
+  g_ceph_context->_conf.set_val("bluefs_wal_envelope_mode", "true");
+  ASSERT_EQ(0, fs.mount());
+  EXPECT_EQ(bluefs_node_encoding::ENVELOPE, new_wal_encoding("wal3.log"));
+  fs.umount();
+
+  // and a store that already uses envelope mode keeps using it
+  ASSERT_EQ(0, g_ceph_context->_conf.rm_val("bluefs_wal_envelope_mode"));
+  ASSERT_EQ(0, fs.mount());
+  EXPECT_EQ(bluefs_node_encoding::ENVELOPE, new_wal_encoding("wal4.log"));
+  fs.umount();
+}
+
 TEST(BlueFS, test_truncate_stable_53129) {
   SKIP_IF_NO_LIBAIO();
 
