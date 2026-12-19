@@ -5636,11 +5636,13 @@ void OSDMonitor::tick()
   load_osdmap_manifest();
 
   // always tune priority cache manager memory on leader and peons
+  bool balanced = false;
   if (ceph_using_tcmalloc() && mon_memory_autotune) {
     std::lock_guard l(balancer_lock);
     if (pcm != nullptr) {
       pcm->tune_memory();
       pcm->balance();
+      balanced = true;
       _set_new_cache_sizes();
       dout(10) << "tick balancer "
                << " inc cache_bytes: " << inc_cache->get_cache_bytes()
@@ -5654,6 +5656,15 @@ void OSDMonitor::tick()
                << " full used_bytes: " << full_cache->_get_used_bytes()
                << " full num_osdmaps: " << full_cache->_get_num_osdmaps()
                << dendl;
+    }
+  }
+  if (!balanced) {
+    // without the Manager's balance() nothing calls commit_cache_size(),
+    // which is where the rocksdb block cache publishes its perf counters.
+    // Ask the store: rocksdb_binned_kv_cache is set only by autotune.
+    std::lock_guard l(balancer_lock);
+    if (auto kv_cache = mon.store->get_priority_cache(); kv_cache) {
+      kv_cache->update_perf_counters();
     }
   }
 

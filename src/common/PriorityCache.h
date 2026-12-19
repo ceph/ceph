@@ -105,6 +105,11 @@ namespace PriorityCache {
     // Rotate the bins
     virtual void shift_bins() = 0;
 
+    // Publish the cache's own perf counters, for caches that keep them. The
+    // Manager's tuning does this through commit_cache_size(); an owner that
+    // runs without a Manager calls it instead.
+    virtual void update_perf_counters() {}
+
     // Import user bins (from PRI1 to LAST-1)
     virtual void import_bins(const std::vector<uint64_t> &bins) = 0;
 
