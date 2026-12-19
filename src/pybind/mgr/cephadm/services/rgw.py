@@ -580,6 +580,11 @@ class RgwService(CephService):
         self.mgr.check_mon_command({
             'prefix': 'config rm',
             'who': utils.name_to_config_section(service_name),
+            'name': 'rgw_zonegroup',
+        })
+        self.mgr.check_mon_command({
+            'prefix': 'config rm',
+            'who': utils.name_to_config_section(service_name),
             'name': 'rgw_zone',
         })
         self.mgr.check_mon_command({
