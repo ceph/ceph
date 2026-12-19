@@ -2162,6 +2162,9 @@ function test_mon_osd()
 
   ceph osd create $uuid 0 2>&1 | grep 'EINVAL'
   ceph osd create $uuid $((max_osd - 1)) 2>&1 | grep 'EINVAL'
+  ceph osd create $uuid 2147483648 2>&1 | grep 'EINVAL'
+  local mon_max_osd=$(ceph config get mon mon_max_osd)
+  ceph osd create $uuid $mon_max_osd 2>&1 | grep 'EINVAL'
 
   id=`ceph osd create $uuid $max_osd`
   [ "$id" = "$max_osd" ]

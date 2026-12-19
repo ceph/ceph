@@ -12534,6 +12534,25 @@ out:
     pending_inc.new_uuid[*new_id] = uuid;
 }
 
+int OSDMonitor::check_osd_id_limits(const int64_t id, stringstream& ss) const
+{
+  // the caller passes the id on as an int32_t, and max_osd becomes id + 1
+  if (id >= std::numeric_limits<int32_t>::max()) {
+    ss << "invalid OSD id " << id << "; must be lower than "
+       << std::numeric_limits<int32_t>::max() << ".";
+    return -EINVAL;
+  }
+  // a new id raises max_osd to id + 1, which `osd setmaxosd` does not
+  // allow past mon_max_osd
+  if (id >= osdmap.get_max_osd() && id >= g_conf()->mon_max_osd) {
+    ss << "invalid OSD id " << id << "; must be lower than mon_max_osd ("
+       << g_conf()->mon_max_osd << ") or than max_osd ("
+       << osdmap.get_max_osd() << ").";
+    return -EINVAL;
+  }
+  return 0;
+}
+
 int OSDMonitor::validate_osd_create(
     const int32_t id,
     const uuid_d& uuid,
@@ -12674,19 +12693,8 @@ int OSDMonitor::prepare_command_osd_new(
     ss << "invalid OSD id; must be greater or equal than zero.";
     return -EINVAL;
   }
-  // the id is an int32_t from here on, and max_osd becomes id + 1
-  if (id >= std::numeric_limits<int32_t>::max()) {
-    ss << "invalid OSD id " << id << "; must be lower than "
-       << std::numeric_limits<int32_t>::max() << ".";
-    return -EINVAL;
-  }
-  // a new id raises max_osd to id + 1, which `osd setmaxosd` does not
-  // allow past mon_max_osd
-  if (id >= osdmap.get_max_osd() && id >= g_conf()->mon_max_osd) {
-    ss << "invalid OSD id " << id << "; must be lower than mon_max_osd ("
-       << g_conf()->mon_max_osd << ") or than max_osd ("
-       << osdmap.get_max_osd() << ").";
-    return -EINVAL;
+  if (int r = check_osd_id_limits(id, ss); r < 0) {
+    return r;
   }
 
   // are we running an `osd create`-like command, or recreating
@@ -16206,6 +16214,10 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       // we only care about the id if we also have the uuid, to
       // ensure the operation's idempotency.
       id = cmd_id;
+    }
+    err = check_osd_id_limits(id, ss);
+    if (err < 0) {
+      goto reply_no_propose;
     }
 
     int32_t new_id = -1;
