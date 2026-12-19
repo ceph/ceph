@@ -388,6 +388,13 @@ target_include_directories(unittest_rgw_arn
   SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/src/rgw")
 target_link_libraries(unittest_rgw_arn ${rgw_libs})
 
+# unittest_rgw_acl_owner
+add_executable(unittest_rgw_acl_owner test_rgw_acl_owner.cc)
+add_ceph_unittest(unittest_rgw_acl_owner)
+target_include_directories(unittest_rgw_acl_owner
+  SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/src/rgw")
+target_link_libraries(unittest_rgw_acl_owner ${rgw_libs})
+
 # unittest_rgw_kms
 add_executable(unittest_rgw_kms test_rgw_kms.cc)
 add_ceph_unittest(unittest_rgw_kms)
