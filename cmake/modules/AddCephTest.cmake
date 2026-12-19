@@ -153,7 +153,7 @@ function(add_tox_test name)
   list(APPEND tox_test run-tox-${name})
 endfunction()
 
-# Helper for adding new tests built with Catch2:
+# Helper for adding Catch2 tests with explicit EXTRA_LIBS dependencies:
 function(add_catch2_test test_name)
 if(NOT WITH_CATCH2)
   return()
@@ -169,10 +169,7 @@ cmake_parse_arguments(PARSE_ARGV 0 catch2_opt
  add_executable(unittest_${test_name}
  test_${test_name}.cc)
 
-SET(tl_libs
-  librados
-  ceph-common
-  ${EXTRALIBS})
+SET(tl_libs Catch2::Catch2)
 
 SET(tl_incs
   SYSTEM PRIVATE ${CMAKE_SOURCE_DIR})
@@ -185,13 +182,10 @@ if(DEFINED catch2_opt_EXTRA_INCS)
   LIST(APPEND tl_incs ${catch2_opt_EXTRA_INCS})
 endif()
 
-if(${catch2_opt_NO_CATCH2_MAIN})
-  LIST(APPEND tl_libs Catch2::Catch2)
-else()
+if(NOT catch2_opt_NO_CATCH2_MAIN)
   # Accept the gtest XML flag used by the Windows test runner.
   target_sources(unittest_${test_name}
     PRIVATE ${CMAKE_SOURCE_DIR}/src/test/catch2_compat_main.cc)
-  LIST(APPEND tl_libs Catch2::Catch2)
 endif()
 
 target_link_libraries(unittest_${test_name} 
@@ -200,6 +194,7 @@ target_link_libraries(unittest_${test_name}
 target_include_directories(unittest_${test_name}
   ${tl_incs})
 
-add_ceph_unittest(unittest_${test_name})
+add_ceph_test(unittest_${test_name}
+  "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/unittest_${test_name}")
 
 endfunction()
