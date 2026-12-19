@@ -150,6 +150,13 @@ add_executable(unittest_rgw_zone test_rgw_zone.cc)
 add_ceph_unittest(unittest_rgw_zone)
 target_link_libraries(unittest_rgw_zone ${rgw_libs})
 
+# unittest_rgw_json_config_store
+add_executable(unittest_rgw_json_config_store
+  test_rgw_json_config_store.cc
+  $<TARGET_OBJECTS:unit-main>)
+add_ceph_unittest(unittest_rgw_json_config_store)
+target_link_libraries(unittest_rgw_json_config_store ${rgw_libs})
+
 # unittest_rgw_compression
 add_executable(unittest_rgw_compression
   test_rgw_compression.cc
