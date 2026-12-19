@@ -429,12 +429,6 @@ bool Locker::acquire_locks(const MDRequestRef& mdr,
     }
     
     if (!object->is_auth()) {
-      if (mdr->lock_cache) { // debug
-	ceph_assert(mdr->lock_cache->opcode == CEPH_MDS_OP_UNLINK);
-	CDentry *dn = mdr->dn[0].back();
-	ceph_assert(dn->get_projected_linkage()->is_remote());
-      }
-
       if (object->is_ambiguous_auth()) {
 	// wait
 	dout(10) << " ambiguous auth, waiting to authpin " << *object << dendl;
@@ -453,7 +447,6 @@ bool Locker::acquire_locks(const MDRequestRef& mdr,
       if (mdr->lock_cache) {
 	CDir *dir;
 	if (CInode *in = dynamic_cast<CInode*>(object)) {
-	  ceph_assert(!in->is_frozen_inode() && !in->is_frozen_auth_pin());
 	  dir = in->get_projected_parent_dir();
 	} else if (CDentry *dn = dynamic_cast<CDentry*>(object)) {
 	  dir = dn->get_dir();
@@ -463,12 +456,6 @@ bool Locker::acquire_locks(const MDRequestRef& mdr,
 	if (dir->get_inode() == mdr->lock_cache->get_dir_inode()) {
 	  // forcibly auth pin if there is lock cache on parent dir
 	  continue;
-	}
-
-	{ // debug
-	  ceph_assert(mdr->lock_cache->opcode == CEPH_MDS_OP_UNLINK);
-	  CDentry *dn = mdr->dn[0].back();
-	  ceph_assert(dn->get_projected_linkage()->is_remote());
 	}
       }
 
@@ -1126,7 +1113,8 @@ void Locker::create_lock_cache(const MDRequestRef& mdr, CInode *diri, file_layou
   }
 
   int cap_bit = MDLockCache::get_cap_bit_for_lock_cache(opcode);
-  if (!(cap->issued() & cap_bit)) {
+  if (!(cap->issued() & cap_bit) &&
+      !g_conf().get_val<bool>("mds_inject_lock_cache_skip_cap_check")) {
     dout(10) << " client cap lacks rights for lock cache: " << ccap_string(cap_bit) << dendl;
     return;
   }
@@ -1537,6 +1525,8 @@ bool Locker::eval(CInode *in, int mask, bool caps_imported)
     eval_any(&in->nestlock, &need_issue, &finishers, caps_imported);
   if (mask & CEPH_LOCK_IFLOCK)
     eval_any(&in->flocklock, &need_issue, &finishers, caps_imported);
+  if (mask & CEPH_LOCK_ISNAP)
+    eval_any(&in->snaplock, &need_issue, &finishers, caps_imported);
   if (mask & CEPH_LOCK_IPOLICY)
     eval_any(&in->policylock, &need_issue, &finishers, caps_imported);
   // LocalLocks should not be eval'd
@@ -1895,10 +1885,23 @@ bool Locker::rdlock_try_set(MutationImpl::LockOpVec& lov, const MDRequestRef& md
   for (const auto& p : lov) {
     auto lock = p.lock;
     ceph_assert(p.is_rdlock());
-    if (!mdr->is_rdlocked(lock) && !rdlock_try(lock, mdr->get_client())) {
-      lock->add_waiter(SimpleLock::WAIT_STABLE|SimpleLock::WAIT_RD,
-                       new C_MDS_RetryRequest(mdcache, mdr));
-      goto failed;
+    if (mdr->is_rdlocked(lock))
+      continue;
+
+    if (!lock->can_rdlock(mdr->get_client())) {
+      MDSCacheObject *object = lock->get_parent();
+      if (object->is_auth() && !object->can_auth_pin()) {
+	object->add_waiter(MDSCacheObject::WAIT_UNFREEZE,
+			   new C_MDS_RetryRequest(mdcache, mdr));
+	goto failed;
+      }
+
+      _rdlock_kick(lock, false);
+      if (!lock->can_rdlock(mdr->get_client())) {
+	lock->add_waiter(SimpleLock::WAIT_STABLE|SimpleLock::WAIT_RD,
+			 new C_MDS_RetryRequest(mdcache, mdr));
+	goto failed;
+      }
     }
     lock->get_rdlock();
     mdr->emplace_lock(lock, MutationImpl::LockOp::RDLOCK);

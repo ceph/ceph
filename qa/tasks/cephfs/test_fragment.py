@@ -417,6 +417,40 @@ class TestFragmentation(CephFSTestCase):
     def _run_dir_frag(self, killpoint):
         self._test_oversize(killpoint=killpoint)
 
+class TestLockCacheStrayFreezing(CephFSTestCase):
+    MDSS_REQUIRED = 1
+    CLIENTS_REQUIRED = 1
+
+    def _set_mds_config(self, key, value):
+        self.config_set('mds', key, value)
+        self.addCleanup(self.cluster_cmd, f"config rm mds {key}")
+
+    def test_unlink_with_lock_cache_stray_freezing(self):
+        """
+        That an unlink that uses a lock cache waits when it cannot auth pin
+        the stray dentry because the stray directory is freezing for a
+        fragmentation.  A debug assertion that such an unlink always has a
+        remote dentry used to crash the MDS.
+
+        Lock caches are only created for clients that do asynchronous
+        directory operations, so the test lets ceph-fuse get one.
+        """
+        status = self.fs.wait_for_daemons()
+        rank0 = self.fs.get_rank(rank=0, status=status)
+        self._set_mds_config('mds_inject_lock_cache_skip_cap_check', True)
+        self._set_mds_config('mds_inject_fragment_freeze_hold', 15)
+
+        # the first unlink creates the lock cache of d
+        self.mount_a.run_shell_payload("mkdir d && touch d/f{0..9} && rm d/f0")
+        for i in range(10):
+            self.fs.rank_tell(['dirfrag', 'split', f'~mdsdir/stray{i}', '0/0', '1'],
+                              rank=0, status=status)
+        self.mount_a.run_shell(["rm", "d/f1"], timeout=60)
+
+        self.assertTrue(self.fs.mds_is_running(rank0['name']))
+        self.assertEqual(rank0['gid'], self.fs.get_rank(rank=0)['gid'])
+
+
 def make_test_killpoints(killpoint):
     def test_export_killpoints(self):
         self.init = False
