@@ -3948,3 +3948,176 @@ tests:
           documentation: https://docs.ceph.com/en/latest/rados/operations/health-checks#bluestore-fragmentation
           summary: BlueStore free space fragmentation is high on cluster mycluster
           description: "3 OSD(s) experiencing high free space fragmentation of BlueStore. High free-space fragmentation can degrade write performance."
+
+# Dynamic message propagation in a dedicated alert (message label present)
+ - interval: 1m
+   input_series:
+    - series: 'ceph_health_detail{name="POOL_FULL", cluster="mycluster", message="pool rbd is full (no space)", severity="HEALTH_ERR"}'
+      values: '1 1 1 1 1 1 1 1 1'
+   alert_rule_test:
+    - eval_time: 5m
+      alertname: CephPoolFull
+      exp_alerts:
+      - exp_labels:
+          name: POOL_FULL
+          severity: critical
+          cluster: mycluster
+          type: ceph_default
+          oid: 1.3.6.1.4.1.50495.1.2.1.9.1
+          message: "pool rbd is full (no space)"
+        exp_annotations:
+          documentation: https://docs.ceph.com/en/latest/rados/operations/health-checks#pool-full
+          summary: Pool is full - writes are blocked on cluster mycluster
+          description: "pool rbd is full (no space). A pool has reached its MAX quota, or OSDs supporting the pool have reached the FULL threshold. Until this is resolved, writes to the pool will be blocked. Pool Breakdown (top 5) Increase the pool's quota, or add capacity to the cluster first then increase the pool's quota (e.g. ceph osd pool set quota <pool_name> max_bytes <bytes>)"
+
+# Dynamic message propagation: one alert per detail message (multiple OSDs down)
+ - interval: 1m
+   input_series:
+    - series: 'ceph_health_detail{name="OSD_DOWN", cluster="mycluster", message="osd.0 (root=default,host=ceph-osd-1) is down", severity="HEALTH_WARN"}'
+      values: '1 1 1 1 1 1 1 1 1 1 1 1'
+    - series: 'ceph_health_detail{name="OSD_DOWN", cluster="mycluster", message="osd.1 (root=default,host=ceph-osd-2) is down", severity="HEALTH_WARN"}'
+      values: '1 1 1 1 1 1 1 1 1 1 1 1'
+    - series: 'ceph_osd_up{ceph_daemon="osd.0", cluster="mycluster"}'
+      values: '0 0 0 0 0 0 0 0 0 0 0 0'
+    - series: 'ceph_osd_up{ceph_daemon="osd.1", cluster="mycluster"}'
+      values: '0 0 0 0 0 0 0 0 0 0 0 0'
+    - series: 'ceph_osd_metadata{ceph_daemon="osd.0", hostname="ceph-osd-1", cluster="mycluster"}'
+      values: '1 1 1 1 1 1 1 1 1 1 1 1'
+    - series: 'ceph_osd_metadata{ceph_daemon="osd.1", hostname="ceph-osd-2", cluster="mycluster"}'
+      values: '1 1 1 1 1 1 1 1 1 1 1 1'
+   alert_rule_test:
+    - eval_time: 10m
+      alertname: CephOSDDown
+      exp_alerts:
+      - exp_labels:
+          name: OSD_DOWN
+          severity: warning
+          cluster: mycluster
+          type: ceph_default
+          oid: 1.3.6.1.4.1.50495.1.2.1.4.2
+          message: osd.0 (root=default,host=ceph-osd-1) is down
+        exp_annotations:
+          documentation: https://docs.ceph.com/en/latest/rados/operations/health-checks#osd-down
+          summary: An OSD has been marked down on cluster mycluster
+          description: "osd.0 (root=default,host=ceph-osd-1) is down. 2 OSDs down for over 5mins. The following OSDs are down: - osd.0 on ceph-osd-1 - osd.1 on ceph-osd-2"
+      - exp_labels:
+          name: OSD_DOWN
+          severity: warning
+          cluster: mycluster
+          type: ceph_default
+          oid: 1.3.6.1.4.1.50495.1.2.1.4.2
+          message: osd.1 (root=default,host=ceph-osd-2) is down
+        exp_annotations:
+          documentation: https://docs.ceph.com/en/latest/rados/operations/health-checks#osd-down
+          summary: An OSD has been marked down on cluster mycluster
+          description: "osd.1 (root=default,host=ceph-osd-2) is down. 2 OSDs down for over 5mins. The following OSDs are down: - osd.0 on ceph-osd-1 - osd.1 on ceph-osd-2"
+
+# Generic fallback alert: unmapped health check fires with dynamic summary/description
+ - interval: 1m
+   input_series:
+    - series: 'ceph_health_detail{name="OSDMAP_FLAGS", cluster="mycluster", message="noout flag(s) set", severity="HEALTH_WARN"}'
+      values: '0 0 1 1 1 1 1 1 1 1 1 1 1'
+   alert_rule_test:
+    - eval_time: 1m
+      alertname: CephHealthCheckGeneric
+      exp_alerts:
+    - eval_time: 10m
+      alertname: CephHealthCheckGeneric
+      exp_alerts:
+      - exp_labels:
+          name: OSDMAP_FLAGS
+          severity: warning
+          cluster: mycluster
+          type: ceph_default
+          message: noout flag(s) set
+        exp_annotations:
+          documentation: https://docs.ceph.com/en/latest/rados/operations/health-checks/
+          summary: Ceph health check OSDMAP_FLAGS is active on cluster mycluster
+          description: "noout flag(s) set. Please check 'ceph health detail' for more information."
+
+# Generic fallback alert: empty message falls back to the check name
+ - interval: 1m
+   input_series:
+    - series: 'ceph_health_detail{name="NEW_UNKNOWN_CHECK", cluster="mycluster", message="", severity="HEALTH_WARN"}'
+      values: '1 1 1 1 1 1 1 1 1'
+   alert_rule_test:
+    - eval_time: 5m
+      alertname: CephHealthCheckGeneric
+      exp_alerts:
+      - exp_labels:
+          name: NEW_UNKNOWN_CHECK
+          severity: warning
+          cluster: mycluster
+          type: ceph_default
+        exp_annotations:
+          documentation: https://docs.ceph.com/en/latest/rados/operations/health-checks/
+          summary: Ceph health check NEW_UNKNOWN_CHECK is active on cluster mycluster
+          description: "Health check NEW_UNKNOWN_CHECK is active. Please check 'ceph health detail' for more information."
+
+# Generic fallback alert: multiple detail messages of an unmapped check produce one alert each
+ - interval: 1m
+   input_series:
+    - series: 'ceph_health_detail{name="OSD_SLOW_PING_TIME", cluster="mycluster", message="Slow heartbeat on osd.0", severity="HEALTH_WARN"}'
+      values: '1 1 1 1 1 1 1 1 1'
+    - series: 'ceph_health_detail{name="OSD_SLOW_PING_TIME", cluster="mycluster", message="Slow heartbeat on osd.1", severity="HEALTH_WARN"}'
+      values: '1 1 1 1 1 1 1 1 1'
+   alert_rule_test:
+    - eval_time: 5m
+      alertname: CephHealthCheckGeneric
+      exp_alerts:
+      - exp_labels:
+          name: OSD_SLOW_PING_TIME
+          severity: warning
+          cluster: mycluster
+          type: ceph_default
+          message: Slow heartbeat on osd.0
+        exp_annotations:
+          documentation: https://docs.ceph.com/en/latest/rados/operations/health-checks/
+          summary: Ceph health check OSD_SLOW_PING_TIME is active on cluster mycluster
+          description: "Slow heartbeat on osd.0. Please check 'ceph health detail' for more information."
+      - exp_labels:
+          name: OSD_SLOW_PING_TIME
+          severity: warning
+          cluster: mycluster
+          type: ceph_default
+          message: Slow heartbeat on osd.1
+        exp_annotations:
+          documentation: https://docs.ceph.com/en/latest/rados/operations/health-checks/
+          summary: Ceph health check OSD_SLOW_PING_TIME is active on cluster mycluster
+          description: "Slow heartbeat on osd.1. Please check 'ceph health detail' for more information."
+
+# Generic fallback alert must not fire for checks that have a dedicated rule
+ - interval: 1m
+   input_series:
+    - series: 'ceph_health_detail{name="OSD_NEARFULL", cluster="mycluster", message="1 nearfull osd(s)", severity="HEALTH_WARN"}'
+      values: '1 1 1 1 1 1 1 1 1'
+    - series: 'ceph_health_detail{name="MON_CLOCK_SKEW", cluster="mycluster", message="clock skew detected on mon.b", severity="HEALTH_WARN"}'
+      values: '1 1 1 1 1 1 1 1 1'
+   alert_rule_test:
+    - eval_time: 8m
+      alertname: CephHealthCheckGeneric
+      exp_alerts:
+    - eval_time: 8m
+      alertname: CephOSDNearFull
+      exp_alerts:
+      - exp_labels:
+          name: OSD_NEARFULL
+          severity: warning
+          cluster: mycluster
+          type: ceph_default
+          oid: 1.3.6.1.4.1.50495.1.2.1.4.3
+          message: 1 nearfull osd(s)
+        exp_annotations:
+          documentation: https://docs.ceph.com/en/latest/rados/operations/health-checks#osd-nearfull
+          summary: OSD(s) running low on free space (NEARFULL) on cluster mycluster
+          description: "1 nearfull osd(s). One or more OSDs have reached the NEARFULL threshold. Use 'ceph health detail' and 'ceph osd df' to identify the problem. To resolve, add capacity to the affected OSD's failure domain, restore down/out OSDs, or delete unwanted data."
+
+# Generic fallback alert must not fire for an inactive (value 0) health check
+ - interval: 1m
+   input_series:
+    - series: 'ceph_health_detail{name="OSDMAP_FLAGS", cluster="mycluster", message="noout flag(s) set", severity="HEALTH_WARN"}'
+      values: '0 0 0 0 0 0 0 0 0'
+   alert_rule_test:
+    - eval_time: 5m
+      alertname: CephHealthCheckGeneric
+      exp_alerts:

@@ -31,9 +31,9 @@ export class PrometheusAlertFormatter {
           status: _.isObject(alert.status)
             ? (alert as AlertmanagerAlert).status.state
             : this.getPrometheusNotificationStatus(alert as AlertmanagerNotificationAlert),
-          name: alert.labels.alertname,
+          name: alert.labels?.alertname,
           url: alert.generatorURL,
-          description: alert.annotations.description,
+          description: alert.annotations?.description,
           fingerprint: _.isObject(alert.status) && (alert as AlertmanagerAlert).fingerprint,
           labels: alert.labels
         };
@@ -98,8 +98,14 @@ export class PrometheusAlertFormatter {
     return NotificationType[_.findKey(types, (type: any) => type.includes(status))];
   }
 
-  private appendSourceLink(alert: PrometheusCustomAlert, message: string): string {
-    return `${message} <a href="${alert.url}" target="_blank"><svg cdsIcon="${Icons.lineChart}" size="${Icons.size16}" ></svg></a>`;
+  private appendSourceLink(alert: PrometheusCustomAlert, message?: string): string {
+    const text = message ?? '';
+    if (!alert?.url) {
+      return text;
+    }
+    return text
+      ? `${text} <a href="${alert.url}" target="_blank"><svg cdsIcon="${Icons.lineChart}" size="${Icons.size16}" ></svg></a>`
+      : `<a href="${alert.url}" target="_blank"><svg cdsIcon="${Icons.lineChart}" size="${Icons.size16}" ></svg></a>`;
   }
 
   private mapStatusToSeverity(status: string): string {

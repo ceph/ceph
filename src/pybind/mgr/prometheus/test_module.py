@@ -135,24 +135,26 @@ class HealthDetailTest(TestCase):
             'health_status': Metric('gauge', 'health_status', ''),
             'health_detail': Metric('untyped', 'health_detail', '', HEALTHCHECK_DETAIL),
         }
-        self.module._process_health_checks_with_message = (
-            Module._process_health_checks_with_message.__get__(self.module)
+        self.module._extract_health_check_messages = (
+            Module._extract_health_check_messages.__get__(self.module)
         )
         self.module.get_health = Module.get_health.__get__(self.module)
 
-    def test_bluestore_free_fragmentation_summary_with_details(self):
+    # ------------------------------------------------------------------
+    # Multi-detail checks (generic: each detail entry → one series)
+    # ------------------------------------------------------------------
+
+    def test_multi_detail_check_emits_per_entry(self):
+        """OSD_DOWN with multiple detail entries emits one series per entry."""
         health_data = {
             'status': 'HEALTH_WARN',
             'checks': {
-                'BLUESTORE_FREE_FRAGMENTATION': {
+                'OSD_DOWN': {
                     'severity': 'HEALTH_WARN',
-                    'summary': {
-                        'message': '2 OSD(s) experiencing high free space fragmentation of BlueStore',
-                        'count': 2
-                    },
+                    'summary': {'message': '2 osds down', 'count': 2},
                     'detail': [
-                        {'message': ' osd.4 0.301470'},
-                        {'message': ' osd.15 0.309722'}
+                        {'message': 'osd.0 is down'},
+                        {'message': 'osd.3 is down'},
                     ]
                 }
             }
@@ -160,184 +162,22 @@ class HealthDetailTest(TestCase):
         self.module.get.return_value = {'json': json.dumps(health_data)}
         self.module.get_health()
 
-        expected_labels = (
-            'BLUESTORE_FREE_FRAGMENTATION',
-            'HEALTH_WARN',
-            '2 OSD(s) experiencing high free space fragmentation of BlueStore. Affected OSDs: osd.4 0.301470, osd.15 0.309722'
-        )
         self.assertEqual(
-            self.module.metrics['health_detail'].value.get(expected_labels),
+            self.module.metrics['health_detail'].value.get(('OSD_DOWN', 'HEALTH_WARN', 'osd.0 is down')),
             1
         )
+        self.assertEqual(
+            self.module.metrics['health_detail'].value.get(('OSD_DOWN', 'HEALTH_WARN', 'osd.3 is down')),
+            1
+        )
+        # Summary message must NOT be emitted when details are present
         self.assertNotIn(
-            ('BLUESTORE_FREE_FRAGMENTATION', 'HEALTH_WARN', 'osd.4 0.301470'),
+            ('OSD_DOWN', 'HEALTH_WARN', '2 osds down'),
             self.module.metrics['health_detail'].value
         )
 
-    def test_bluestore_free_fragmentation_summary_without_details(self):
-        health_data = {
-            'status': 'HEALTH_WARN',
-            'checks': {
-                'BLUESTORE_FREE_FRAGMENTATION': {
-                    'severity': 'HEALTH_WARN',
-                    'summary': {
-                        'message': '3 OSD(s) experiencing high free space fragmentation of BlueStore',
-                        'count': 3
-                    }
-                }
-            }
-        }
-        self.module.get.return_value = {'json': json.dumps(health_data)}
-        self.module.get_health()
-
-        expected_labels = (
-            'BLUESTORE_FREE_FRAGMENTATION',
-            'HEALTH_WARN',
-            '3 OSD(s) experiencing high free space fragmentation of BlueStore'
-        )
-        self.assertEqual(
-            self.module.metrics['health_detail'].value.get(expected_labels),
-            1
-        )
-
-    def test_bluestore_string_summary(self):
-        health_data = {
-            'status': 'HEALTH_WARN',
-            'checks': {
-                'BLUESTORE_FREE_FRAGMENTATION': {
-                    'severity': 'HEALTH_WARN',
-                    'summary': '3 OSD(s) experiencing high free space fragmentation of BlueStore',
-                    'detail': [
-                        {'message': 'osd.0 0.000089'}
-                    ]
-                }
-            }
-        }
-        self.module.get.return_value = {'json': json.dumps(health_data)}
-        self.module.get_health()
-
-        expected_labels = (
-            'BLUESTORE_FREE_FRAGMENTATION',
-            'HEALTH_WARN',
-            '3 OSD(s) experiencing high free space fragmentation of BlueStore. Affected OSDs: osd.0 0.000089'
-        )
-        self.assertEqual(
-            self.module.metrics['health_detail'].value.get(expected_labels),
-            1
-        )
-
-    def test_bluestore_empty_or_missing_summary(self):
-        health_data = {
-            'status': 'HEALTH_WARN',
-            'checks': {
-                'BLUESTORE_FREE_FRAGMENTATION': {
-                    'severity': 'HEALTH_WARN',
-                    'summary': {}
-                }
-            }
-        }
-        self.module.get.return_value = {'json': json.dumps(health_data)}
-        self.module.get_health()
-
-        self.assertNotIn(
-            ('BLUESTORE_FREE_FRAGMENTATION', 'HEALTH_WARN', ''),
-            self.module.metrics['health_detail'].value
-        )
-
-    def test_generic_health_check_without_message(self):
-        health_data = {
-            'status': 'HEALTH_WARN',
-            'checks': {
-                'OSD_DOWN': {
-                    'severity': 'HEALTH_WARN',
-                    'summary': {
-                        'message': '1 osds down',
-                        'count': 1
-                    }
-                }
-            }
-        }
-        self.module.get.return_value = {'json': json.dumps(health_data)}
-        self.module.get_health()
-
-        expected_labels = ('OSD_DOWN', 'HEALTH_WARN', '')
-        self.assertEqual(
-            self.module.metrics['health_detail'].value.get(expected_labels),
-            1
-        )
-
-    def test_string_summary(self):
-        health_data = {
-            'status': 'HEALTH_WARN',
-            'checks': {
-                'MON_CLOCK_SKEW': {
-                    'severity': 'HEALTH_WARN',
-                    'summary': 'clock skew detected'
-                }
-            }
-        }
-        self.module.get.return_value = {'json': json.dumps(health_data)}
-        self.module.get_health()
-
-        expected_labels = ('MON_CLOCK_SKEW', 'HEALTH_WARN', '')
-        self.assertEqual(
-            self.module.metrics['health_detail'].value.get(expected_labels),
-            1
-        )
-
-    def test_empty_or_missing_summary(self):
-        health_data = {
-            'status': 'HEALTH_WARN',
-            'checks': {
-                'CHECK_EMPTY_SUMMARY': {
-                    'severity': 'HEALTH_WARN',
-                    'summary': {}
-                },
-                'CHECK_NO_SUMMARY': {
-                    'severity': 'HEALTH_WARN'
-                }
-            }
-        }
-        self.module.get.return_value = {'json': json.dumps(health_data)}
-        self.module.get_health()
-
-        self.assertEqual(
-            self.module.metrics['health_detail'].value.get(('CHECK_EMPTY_SUMMARY', 'HEALTH_WARN', '')),
-            1
-        )
-        self.assertEqual(
-            self.module.metrics['health_detail'].value.get(('CHECK_NO_SUMMARY', 'HEALTH_WARN', '')),
-            1
-        )
-
-    def test_inactive_health_check(self):
-        # First active
-        active_health = {
-            'status': 'HEALTH_WARN',
-            'checks': {
-                'OSD_DOWN': {
-                    'severity': 'HEALTH_WARN',
-                    'summary': {'message': '1 osds down'}
-                }
-            }
-        }
-        self.module.get.return_value = {'json': json.dumps(active_health)}
-        self.module.get_health()
-
-        # Then recovered / OK
-        recovered_health = {
-            'status': 'HEALTH_OK',
-            'checks': {}
-        }
-        self.module.get.return_value = {'json': json.dumps(recovered_health)}
-        self.module.get_health()
-
-        self.assertEqual(
-            self.module.metrics['health_detail'].value.get(('OSD_DOWN', 'HEALTH_WARN', '')),
-            0
-        )
-
-    def test_cert_checks_preserved(self):
+    def test_cert_checks_detail_entries(self):
+        """CEPHADM_CERT_ERROR with multiple detail entries still works generically."""
         health_data = {
             'status': 'HEALTH_ERR',
             'checks': {
@@ -355,13 +195,311 @@ class HealthDetailTest(TestCase):
         self.module.get_health()
 
         self.assertEqual(
-            self.module.metrics['health_detail'].value.get(('CEPHADM_CERT_ERROR', 'HEALTH_ERR', 'Certificate expired on host1')),
+            self.module.metrics['health_detail'].value.get(
+                ('CEPHADM_CERT_ERROR', 'HEALTH_ERR', 'Certificate expired on host1')),
             1
         )
         self.assertEqual(
-            self.module.metrics['health_detail'].value.get(('CEPHADM_CERT_ERROR', 'HEALTH_ERR', 'Certificate expired on host2')),
+            self.module.metrics['health_detail'].value.get(
+                ('CEPHADM_CERT_ERROR', 'HEALTH_ERR', 'Certificate expired on host2')),
             1
         )
+
+    def test_detail_whitespace_stripped(self):
+        """Detail messages with leading/trailing whitespace are stripped."""
+        health_data = {
+            'status': 'HEALTH_WARN',
+            'checks': {
+                'BLUESTORE_FREE_FRAGMENTATION': {
+                    'severity': 'HEALTH_WARN',
+                    'summary': {'message': '2 OSD(s) with fragmentation'},
+                    'detail': [
+                        {'message': ' osd.4 0.301470'},
+                        {'message': ' osd.15 0.309722'},
+                    ]
+                }
+            }
+        }
+        self.module.get.return_value = {'json': json.dumps(health_data)}
+        self.module.get_health()
+
+        self.assertEqual(
+            self.module.metrics['health_detail'].value.get(
+                ('BLUESTORE_FREE_FRAGMENTATION', 'HEALTH_WARN', 'osd.4 0.301470')),
+            1
+        )
+        self.assertEqual(
+            self.module.metrics['health_detail'].value.get(
+                ('BLUESTORE_FREE_FRAGMENTATION', 'HEALTH_WARN', 'osd.15 0.309722')),
+            1
+        )
+
+    # ------------------------------------------------------------------
+    # Summary-only checks (no detail list → fall back to summary message)
+    # ------------------------------------------------------------------
+
+    def test_summary_only_dict_summary(self):
+        """Check with no detail list falls back to dict summary message."""
+        health_data = {
+            'status': 'HEALTH_WARN',
+            'checks': {
+                'OSD_DOWN': {
+                    'severity': 'HEALTH_WARN',
+                    'summary': {'message': '1 osds down', 'count': 1}
+                }
+            }
+        }
+        self.module.get.return_value = {'json': json.dumps(health_data)}
+        self.module.get_health()
+
+        self.assertEqual(
+            self.module.metrics['health_detail'].value.get(('OSD_DOWN', 'HEALTH_WARN', '1 osds down')),
+            1
+        )
+
+    def test_summary_only_string_summary(self):
+        """Check with a plain string summary falls back to that string."""
+        health_data = {
+            'status': 'HEALTH_WARN',
+            'checks': {
+                'MON_CLOCK_SKEW': {
+                    'severity': 'HEALTH_WARN',
+                    'summary': 'clock skew detected'
+                }
+            }
+        }
+        self.module.get.return_value = {'json': json.dumps(health_data)}
+        self.module.get_health()
+
+        self.assertEqual(
+            self.module.metrics['health_detail'].value.get(
+                ('MON_CLOCK_SKEW', 'HEALTH_WARN', 'clock skew detected')),
+            1
+        )
+
+    def test_summary_without_details_uses_summary(self):
+        """BLUESTORE check without detail list emits summary message (no concatenation)."""
+        health_data = {
+            'status': 'HEALTH_WARN',
+            'checks': {
+                'BLUESTORE_FREE_FRAGMENTATION': {
+                    'severity': 'HEALTH_WARN',
+                    'summary': {
+                        'message': '3 OSD(s) experiencing high free space fragmentation',
+                        'count': 3
+                    }
+                }
+            }
+        }
+        self.module.get.return_value = {'json': json.dumps(health_data)}
+        self.module.get_health()
+
+        self.assertEqual(
+            self.module.metrics['health_detail'].value.get(
+                ('BLUESTORE_FREE_FRAGMENTATION', 'HEALTH_WARN',
+                 '3 OSD(s) experiencing high free space fragmentation')),
+            1
+        )
+
+    # ------------------------------------------------------------------
+    # Empty / missing summary and detail
+    # ------------------------------------------------------------------
+
+    def test_empty_dict_summary_no_detail(self):
+        """Check with empty dict summary and no detail emits empty-message series."""
+        health_data = {
+            'status': 'HEALTH_WARN',
+            'checks': {
+                'CHECK_EMPTY_SUMMARY': {
+                    'severity': 'HEALTH_WARN',
+                    'summary': {}
+                }
+            }
+        }
+        self.module.get.return_value = {'json': json.dumps(health_data)}
+        self.module.get_health()
+
+        self.assertEqual(
+            self.module.metrics['health_detail'].value.get(
+                ('CHECK_EMPTY_SUMMARY', 'HEALTH_WARN', '')),
+            1
+        )
+
+    def test_no_summary_key(self):
+        """Check with no 'summary' key at all emits empty-message series."""
+        health_data = {
+            'status': 'HEALTH_WARN',
+            'checks': {
+                'CHECK_NO_SUMMARY': {
+                    'severity': 'HEALTH_WARN'
+                }
+            }
+        }
+        self.module.get.return_value = {'json': json.dumps(health_data)}
+        self.module.get_health()
+
+        self.assertEqual(
+            self.module.metrics['health_detail'].value.get(
+                ('CHECK_NO_SUMMARY', 'HEALTH_WARN', '')),
+            1
+        )
+
+    def test_detail_with_blank_messages_falls_back_to_summary(self):
+        """Detail list containing only whitespace entries falls back to summary."""
+        health_data = {
+            'status': 'HEALTH_WARN',
+            'checks': {
+                'SOME_CHECK': {
+                    'severity': 'HEALTH_WARN',
+                    'summary': {'message': 'something is wrong'},
+                    'detail': [{'message': '  '}, {'message': ''}]
+                }
+            }
+        }
+        self.module.get.return_value = {'json': json.dumps(health_data)}
+        self.module.get_health()
+
+        self.assertEqual(
+            self.module.metrics['health_detail'].value.get(
+                ('SOME_CHECK', 'HEALTH_WARN', 'something is wrong')),
+            1
+        )
+
+    # ------------------------------------------------------------------
+    # Dynamic message transitions
+    # ------------------------------------------------------------------
+
+    def test_dynamic_message_change_zeros_stale_series(self):
+        """When detail messages change, previous series are set to 0."""
+        # First scrape: osd.0 down
+        health_v1 = {
+            'status': 'HEALTH_WARN',
+            'checks': {
+                'OSD_DOWN': {
+                    'severity': 'HEALTH_WARN',
+                    'summary': {'message': '1 osds down'},
+                    'detail': [{'message': 'osd.0 is down'}]
+                }
+            }
+        }
+        self.module.get.return_value = {'json': json.dumps(health_v1)}
+        self.module.get_health()
+
+        self.assertEqual(
+            self.module.metrics['health_detail'].value.get(
+                ('OSD_DOWN', 'HEALTH_WARN', 'osd.0 is down')),
+            1
+        )
+
+        # Second scrape: osd.0 recovered, osd.3 now down
+        health_v2 = {
+            'status': 'HEALTH_WARN',
+            'checks': {
+                'OSD_DOWN': {
+                    'severity': 'HEALTH_WARN',
+                    'summary': {'message': '1 osds down'},
+                    'detail': [{'message': 'osd.3 is down'}]
+                }
+            }
+        }
+        self.module.get.return_value = {'json': json.dumps(health_v2)}
+        self.module.get_health()
+
+        # osd.3 is now active
+        self.assertEqual(
+            self.module.metrics['health_detail'].value.get(
+                ('OSD_DOWN', 'HEALTH_WARN', 'osd.3 is down')),
+            1
+        )
+        # osd.0 series must be zeroed out
+        self.assertEqual(
+            self.module.metrics['health_detail'].value.get(
+                ('OSD_DOWN', 'HEALTH_WARN', 'osd.0 is down')),
+            0
+        )
+
+    def test_check_recovery_zeros_active_series(self):
+        """When a check resolves, all previously active series are set to 0."""
+        active_health = {
+            'status': 'HEALTH_WARN',
+            'checks': {
+                'OSD_DOWN': {
+                    'severity': 'HEALTH_WARN',
+                    'summary': {'message': '1 osds down'},
+                    'detail': [{'message': 'osd.0 is down'}]
+                }
+            }
+        }
+        self.module.get.return_value = {'json': json.dumps(active_health)}
+        self.module.get_health()
+
+        recovered_health = {'status': 'HEALTH_OK', 'checks': {}}
+        self.module.get.return_value = {'json': json.dumps(recovered_health)}
+        self.module.get_health()
+
+        self.assertEqual(
+            self.module.metrics['health_detail'].value.get(
+                ('OSD_DOWN', 'HEALTH_WARN', 'osd.0 is down')),
+            0
+        )
+
+    def test_check_recovery_zeros_summary_series(self):
+        """Recovery also zeros a summary-fallback series (no detail entries)."""
+        active_health = {
+            'status': 'HEALTH_WARN',
+            'checks': {
+                'OSD_DOWN': {
+                    'severity': 'HEALTH_WARN',
+                    'summary': {'message': '1 osds down'}
+                }
+            }
+        }
+        self.module.get.return_value = {'json': json.dumps(active_health)}
+        self.module.get_health()
+
+        self.assertEqual(
+            self.module.metrics['health_detail'].value.get(
+                ('OSD_DOWN', 'HEALTH_WARN', '1 osds down')),
+            1
+        )
+
+        recovered_health = {'status': 'HEALTH_OK', 'checks': {}}
+        self.module.get.return_value = {'json': json.dumps(recovered_health)}
+        self.module.get_health()
+
+        self.assertEqual(
+            self.module.metrics['health_detail'].value.get(
+                ('OSD_DOWN', 'HEALTH_WARN', '1 osds down')),
+            0
+        )
+
+    # ------------------------------------------------------------------
+    # Cardinality cap
+    # ------------------------------------------------------------------
+
+    def test_detail_capped_at_max(self):
+        """Detail list longer than HEALTH_DETAIL_MAX_MESSAGES is truncated."""
+        from prometheus.module import HEALTH_DETAIL_MAX_MESSAGES
+        detail = [{'message': f'osd.{i} is down'} for i in range(HEALTH_DETAIL_MAX_MESSAGES + 10)]
+        health_data = {
+            'status': 'HEALTH_WARN',
+            'checks': {
+                'OSD_DOWN': {
+                    'severity': 'HEALTH_WARN',
+                    'summary': {'message': 'many osds down'},
+                    'detail': detail,
+                }
+            }
+        }
+        self.module.get.return_value = {'json': json.dumps(health_data)}
+        self.module.get_health()
+
+        active_series = {
+            k: v
+            for k, v in self.module.metrics['health_detail'].value.items()
+            if k[0] == 'OSD_DOWN' and v == 1
+        }
+        self.assertEqual(len(active_series), HEALTH_DETAIL_MAX_MESSAGES)
 
 
 class ThreadSafeLRUCacheDictTest(TestCase):
