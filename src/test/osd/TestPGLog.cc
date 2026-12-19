@@ -2106,6 +2106,31 @@ TEST_F(PGLogTest, olog_tail_gt_log_tail_split2) {
   run_test_case(t);
 }
 
+// The log length a PG keeps from its share of the OSD's budget
+// (OSDService and crimson's PG::get_target_pg_log_entries()).
+TEST(PGLogTargetEntries, bound_target_log_entries) {
+  // within the bounds: the share itself
+  EXPECT_EQ(3000u, PGLog::bound_target_log_entries(3000, 250, 10000));
+  // above osd_max_pg_log_entries
+  EXPECT_EQ(10000u, PGLog::bound_target_log_entries(300000, 250, 10000));
+  // below osd_min_pg_log_entries
+  EXPECT_EQ(250u, PGLog::bound_target_log_entries(100, 250, 10000));
+  EXPECT_EQ(250u, PGLog::bound_target_log_entries(0, 250, 10000));
+  // osd_min_pg_log_entries above osd_max_pg_log_entries, as
+  // qa/tasks/lost_unfound.py sets it: the minimum wins, whatever the share
+  EXPECT_EQ(100000000u,
+            PGLog::bound_target_log_entries(3000, 100000000, 10000));
+  EXPECT_EQ(100000000u,
+            PGLog::bound_target_log_entries(300000, 100000000, 10000));
+  EXPECT_EQ(100000000u,
+            PGLog::bound_target_log_entries(0, 100000000, 10000));
+  // a share above both: every std::clamp() implementation returns the maximum
+  EXPECT_EQ(100000000u,
+            PGLog::bound_target_log_entries(200000000, 100000000, 10000));
+  // min == max
+  EXPECT_EQ(500u, PGLog::bound_target_log_entries(3000, 500, 500));
+}
+
 TEST_F(PGLogTest, filter_log_1) {
   {
     clear();
