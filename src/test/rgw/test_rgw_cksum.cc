@@ -418,6 +418,61 @@ TEST(RGWCksum, DigestBL)
   } /* for t1, ... */
 }
 
+/* a stored rgw::cksum::Cksum record with the given type id and digest size */
+static buffer::list encode_cksum_record(uint16_t type, uint16_t size, char fill)
+{
+  buffer::list bl;
+  ENCODE_START(2, 1, bl);
+  encode(type, bl);
+  encode(size, bl);
+  bl.append(std::string(size, fill));
+  encode(Cksum::FLAG_V2, bl);
+  ENCODE_FINISH(bl);
+  return bl;
+}
+
+TEST(RGWCksum, DecodeRejectsBadTypeOrSize)
+{
+  /* a well-formed record decodes */
+  {
+    auto bl = encode_cksum_record(uint16_t(Type::crc32), 4, 'a');
+    Cksum cksum;
+    auto iter = bl.cbegin();
+    ASSERT_NO_THROW(decode(cksum, iter));
+    ASSERT_EQ(cksum.type, Type::crc32);
+    ASSERT_EQ(cksum.raw(), "aaaa");
+  }
+  /* a digest longer than the digest array */
+  {
+    auto bl = encode_cksum_record(uint16_t(Type::crc32), 200, 'a');
+    Cksum cksum;
+    auto iter = bl.cbegin();
+    ASSERT_THROW(decode(cksum, iter), buffer::malformed_input);
+  }
+  /* a digest shorter than its type's digest size */
+  for (uint16_t size : {0, 2, 63}) {
+    auto bl = encode_cksum_record(uint16_t(Type::sha512), size, 'a');
+    Cksum cksum;
+    auto iter = bl.cbegin();
+    ASSERT_THROW(decode(cksum, iter), buffer::malformed_input);
+  }
+  /* a digest that fits the array but not its type */
+  {
+    auto bl = encode_cksum_record(uint16_t(Type::crc32), Cksum::max_digest_size,
+				  'a');
+    Cksum cksum;
+    auto iter = bl.cbegin();
+    ASSERT_THROW(decode(cksum, iter), buffer::malformed_input);
+  }
+  /* a type id past the checksum table */
+  for (uint16_t type : {uint16_t(Type::COUNT), uint16_t(0xffff)}) {
+    auto bl = encode_cksum_record(type, 4, 'a');
+    Cksum cksum;
+    auto iter = bl.cbegin();
+    ASSERT_THROW(decode(cksum, iter), buffer::malformed_input);
+  }
+}
+
 TEST(RGWCksum, CRC64NVME1)
 {
   /* from SPDK crc64_ut.c */
