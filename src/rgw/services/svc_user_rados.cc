@@ -255,6 +255,19 @@ public:
       }
     }
 
+    // accounts share the email index with users, and complete() would
+    // overwrite an account's entry with this user's
+    if (!info.user_email.empty() &&
+        (!old_info || !boost::iequals(info.user_email, old_info->user_email))) {
+      RGWUID owner;
+      int r = svc.user->read_email_index(dpp, y, info.user_email, owner);
+      if (r >= 0 && rgw::account::validate_id(owner.id)) {
+        ldpp_dout(dpp, 0) << "WARNING: can't store user info, email "
+            << info.user_email << " belongs to account " << owner.id << dendl;
+        return -ERR_EMAIL_EXIST;
+      }
+    }
+
     if (account_users_link(&info) &&
         account_users_link(&info) != account_users_link(old_info)) {
       if (info.display_name.empty()) {
@@ -510,9 +523,30 @@ int RGWSI_User_RADOS::remove_email_index(const DoutPrefixProvider *dpp,
   }
   std::string oid = email;
   boost::to_lower(oid);
-  rgw_raw_obj obj(svc.zone->get_zone_params().user_email_pool, oid);
-  auto sysobj = svc.sysobj->get_obj(obj);
-  return sysobj.wop().remove(dpp, y);
+  const rgw_pool& pool = svc.zone->get_zone_params().user_email_pool;
+
+  bufferlist bl;
+  RGWObjVersionTracker objv;
+  int r = rgw_get_system_obj(svc.sysobj, pool, oid, bl, &objv, nullptr, y, dpp);
+  if (r < 0) {
+    return r;
+  }
+  try {
+    RGWUID uid;
+    auto iter = bl.cbegin();
+    decode(uid, iter);
+    // leave an account's entry alone. an entry that names another user is
+    // still removed: after a user rename it names the old uid, because
+    // PutOperation::complete() rewrites it only when the address changes
+    if (rgw::account::validate_id(uid.id)) {
+      ldpp_dout(dpp, 10) << "not removing email index " << oid
+          << ", it names account " << uid.id << dendl;
+      return 0;
+    }
+  } catch (const buffer::error&) {
+    // an undecodable entry names nobody, remove it
+  }
+  return rgw_delete_system_obj(dpp, svc.sysobj, pool, oid, &objv, y);
 }
 
 int RGWSI_User_RADOS::remove_swift_name_index(const DoutPrefixProvider *dpp,

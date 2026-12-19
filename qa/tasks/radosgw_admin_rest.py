@@ -1142,3 +1142,37 @@ def task(ctx, config):
     # checking remove account access
     (ret, out) = rgwadmin_rest(endpoint, admin_creds, ['account', 'rm'], {'id' : account_id})
     assert ret == 200
+
+    # TESTCASE 'account-email-unique' 'user' 'create/modify' 'a user cannot take an account email' 'fails'
+    account_email = 'account@example.com'
+    email_user = 'email-user'
+    (ret, out) = rgwadmin_rest(endpoint, admin_creds, ['account', 'post'], {'id' : account_id, 'name': account_id, 'email': account_email})
+    assert ret == 200
+
+    (ret, out) = rgwadmin_rest(endpoint, admin_creds, ['user', 'create'], {'uid' : email_user, 'display-name' : email_user, 'email' : account_email})
+    assert ret == 409
+    assert out['Code'] == 'EmailExists'
+
+    (ret, out) = rgwadmin_rest(endpoint, admin_creds, ['user', 'create'], {'uid' : email_user, 'display-name' : email_user})
+    assert ret == 200
+    (ret, out) = rgwadmin_rest(endpoint, admin_creds, ['user', 'modify'], {'uid' : email_user, 'email' : account_email.upper()})
+    assert ret == 409
+    assert out['Code'] == 'EmailExists'
+
+    # the account is still found by its email: PUT /admin/account is account
+    # modify, which selects the account by email when no id or name is given
+    (ret, out) = rgwadmin_rest(endpoint, admin_creds, ['account', 'set'], {'email' : account_email, 'max-users' : 10})
+    assert ret == 200
+    assert out['id'] == account_id
+
+    # TESTCASE 'account-email-release' 'account' 'rm' 'removing the account and then the user releases the email' 'succeeds'
+    (ret, out) = rgwadmin_rest(endpoint, admin_creds, ['account', 'rm'], {'id' : account_id})
+    assert ret == 200
+    (ret, out) = rgwadmin_rest(endpoint, admin_creds, ['user', 'modify'], {'uid' : email_user, 'email' : account_email})
+    assert ret == 200
+    (ret, out) = rgwadmin_rest(endpoint, admin_creds, ['user', 'rm'], {'uid' : email_user})
+    assert ret == 200
+    (ret, out) = rgwadmin_rest(endpoint, admin_creds, ['account', 'post'], {'id' : account_id, 'name': account_id, 'email': account_email})
+    assert ret == 200
+    (ret, out) = rgwadmin_rest(endpoint, admin_creds, ['account', 'rm'], {'id' : account_id})
+    assert ret == 200
