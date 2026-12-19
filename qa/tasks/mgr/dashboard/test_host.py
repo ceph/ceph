@@ -21,6 +21,7 @@ class HostControllerTest(DashboardTestCase):
     def tearDownClass(cls):
         cmd = ['test_orchestrator', 'load_data', '-i', '-']
         cls.mgr_cluster.mon_manager.raw_cluster_cmd_result(*cmd, stdin='{}')
+        super(HostControllerTest, cls).tearDownClass()
 
     @property
     def test_data_inventory(self):
