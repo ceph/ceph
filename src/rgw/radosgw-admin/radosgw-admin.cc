@@ -256,6 +256,7 @@ void usage()
   cout << "  zonegroup add                    add a zone to a zonegroup\n";
   cout << "  zonegroup create                 create a new zone group info\n";
   cout << "  zonegroup default                set default zone group\n";
+  cout << "  zonegroup default rm             clear the realm's default zonegroup\n";
   cout << "  zonegroup delete                 delete a zone group info\n";
   cout << "  zonegroup get                    show zone group info\n";
   cout << "  zonegroup modify                 modify an existing zonegroup\n";
@@ -270,6 +271,8 @@ void usage()
   cout << "  zonegroup placement rm           remove a placement target from a zonegroup\n";
   cout << "  zonegroup placement default      set a zonegroup's default placement target\n";
   cout << "  zone create                      create a new zone\n";
+  cout << "  zone default                     set default zone\n";
+  cout << "  zone default rm                  clear the realm's default zone\n";
   cout << "  zone delete                      remove a zone\n";
   cout << "  zone get                         show zone cluster params\n";
   cout << "  zone modify                      modify an existing zone\n";
@@ -723,6 +726,7 @@ static SimpleCmd::Commands all_cmds = {
   { "zonegroup add", OPT::ZONEGROUP_ADD },
   { "zonegroup create", OPT::ZONEGROUP_CREATE },
   { "zonegroup default", OPT::ZONEGROUP_DEFAULT },
+  { "zonegroup default rm", OPT::ZONEGROUP_DEFAULT_RM },
   { "zonegroup delete", OPT::ZONEGROUP_DELETE },
   { "zonegroup get", OPT::ZONEGROUP_GET },
   { "zonegroup modify", OPT::ZONEGROUP_MODIFY },
@@ -747,6 +751,7 @@ static SimpleCmd::Commands all_cmds = {
   { "zones list", OPT::ZONE_LIST },
   { "zone rename", OPT::ZONE_RENAME },
   { "zone default", OPT::ZONE_DEFAULT },
+  { "zone default rm", OPT::ZONE_DEFAULT_RM },
 #ifdef WITH_RADOSGW_RADOS
   { "zone placement add", OPT::ZONE_PLACEMENT_ADD },
 #endif
@@ -4436,6 +4441,7 @@ try
 			 OPT::ZONEGROUP_DELETE,
 			 OPT::ZONEGROUP_GET, OPT::ZONEGROUP_LIST,
 			 OPT::ZONEGROUP_SET, OPT::ZONEGROUP_DEFAULT,
+			 OPT::ZONEGROUP_DEFAULT_RM,
 			 OPT::ZONEGROUP_RENAME, OPT::ZONEGROUP_MODIFY,
 			 OPT::ZONEGROUP_REMOVE,
 			 OPT::ZONEGROUP_PLACEMENT_ADD, OPT::ZONEGROUP_PLACEMENT_RM,
@@ -4445,6 +4451,7 @@ try
 			 OPT::ZONE_CREATE, OPT::ZONE_DELETE,
 			 OPT::ZONE_GET, OPT::ZONE_SET, OPT::ZONE_RENAME,
 			 OPT::ZONE_LIST, OPT::ZONE_MODIFY, OPT::ZONE_DEFAULT,
+			 OPT::ZONE_DEFAULT_RM,
 #ifdef WITH_RADOSGW_RADOS
 			 OPT::ZONE_PLACEMENT_ADD, 
 #endif
@@ -5614,6 +5621,30 @@ try
 	  cerr << "failed to set zonegroup as default: " << cpp_strerror(-ret) << std::endl;
 	  return -ret;
 	}
+      }
+      break;
+    case OPT::ZONEGROUP_DEFAULT_RM:
+    case OPT::ZONE_DEFAULT_RM:
+      {
+        RGWRealm realm;
+        int ret = rgw::read_realm(dpp(), null_yield, cfgstore.get(),
+                                  realm_id, realm_name, realm);
+        if (ret < 0) {
+          cerr << "failed to load realm: " << cpp_strerror(-ret) << std::endl;
+          return -ret;
+        }
+
+        const bool zone = opt_cmd == OPT::ZONE_DEFAULT_RM;
+        if (zone) {
+          ret = cfgstore->delete_default_zone_id(dpp(), null_yield, realm.id);
+        } else {
+          ret = cfgstore->delete_default_zonegroup_id(dpp(), null_yield, realm.id);
+        }
+        if (ret < 0) {
+          cerr << "failed to remove default " << (zone ? "zone" : "zonegroup")
+               << ": " << cpp_strerror(-ret) << std::endl;
+          return -ret;
+        }
       }
       break;
     case OPT::ZONEGROUP_DELETE:
