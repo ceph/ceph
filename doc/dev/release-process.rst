@@ -197,6 +197,21 @@ Packages take hours to build. Use those hours to create the Release Notes and An
 
 See `the Ceph Tracker wiki page that explains how to write the release notes <https://tracker.ceph.com/projects/ceph-releases/wiki/HOWTO_write_the_release_notes>`_.
 
+The developers write the "Notable Changes" as note files in
+``ReleaseNotes/next/``. The step that makes the release tag commit runs
+``ReleaseNotes/generate-release-doc.py release vX.Y.Z``. That command merges
+the note files into ``ReleaseNotes/release/vX.Y.Z.yaml`` and deletes the note
+files. It writes no other file. Make the text for the e-mail and the
+Markdown for the blog from the merged note file. After the release, copy the
+merged note file to ``main`` with the ``import`` command, and show the notes
+in ``doc/releases/`` with the directive ``ceph-release-notes``. See
+:ref:`dev-release-notes` for the full procedure:
+
+.. prompt:: bash $
+
+   ReleaseNotes/generate-release-doc.py generate ReleaseNotes/release/vX.Y.Z.yaml -f text -o notes.txt
+   ReleaseNotes/generate-release-doc.py generate ReleaseNotes/release/vX.Y.Z.yaml -f md -o notes.md
+
 .. _Signing and Publishing the Build:
 
 4. Signing and Publishing the Build
