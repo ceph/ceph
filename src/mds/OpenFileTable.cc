@@ -585,6 +585,12 @@ void OpenFileTable::commit(MDSContext *c, uint64_t log_seq, int op_prio)
   }
 
   size_t total_items = 0;
+  auto update_perf_counters = [&](uint64_t updates, uint64_t removes) {
+    logger->set(l_oft_omap_total_objs, omap_num_objs);
+    logger->set(l_oft_omap_total_kv_pairs, total_items);
+    logger->inc(l_oft_omap_total_updates, updates);
+    logger->inc(l_oft_omap_total_removes, removes);
+  };
   {
     unsigned used_objs = 1;
     std::vector<unsigned> objs_to_write;
@@ -613,6 +619,8 @@ void OpenFileTable::commit(MDSContext *c, uint64_t log_seq, int op_prio)
       ceph_assert(!gather.has_subs());
 
       unsigned omap_idx = objs_to_write.empty() ? 0 : objs_to_write.front();
+      auto& ctl = omap_updates.at(omap_idx);
+      update_perf_counters(ctl.to_update.size(), ctl.to_remove.size());
       create_op_func(omap_idx, true);
       submit_ops_func();
       return;
@@ -690,10 +698,7 @@ void OpenFileTable::commit(MDSContext *c, uint64_t log_seq, int op_prio)
   } else {
     submit_ops_func();
   }
-  logger->set(l_oft_omap_total_objs, omap_num_objs);
-  logger->set(l_oft_omap_total_kv_pairs, total_items);
-  logger->inc(l_oft_omap_total_updates, total_updates);
-  logger->inc(l_oft_omap_total_removes, total_removes);
+  update_perf_counters(total_updates, total_removes);
 }
 
 class C_IO_OFT_Load : public MDSIOContextBase {
