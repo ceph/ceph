@@ -1139,6 +1139,33 @@ done
             lambda: set(self._dirfrag_auth("/tree/a/big").values()) == prank,
             timeout=150)
 
+    def test_ephemeral_pin_dist_tree_min_entries_from_zero(self):
+        """
+        That setting mds_export_ephemeral_fragtree_min_entries from 0 to
+        above the size of a distributed directory gathers it back after the
+        auth of its inode failed over: the daemon that takes the rank over
+        sends its decision on the size to the other ranks in its rejoin acks
+        only, while its filelock does not move, and has to send them the new
+        one.
+        """
+
+        path = "/tree/a/big"
+        # no scatter nudge moves the filelock of the directory
+        _config_set_tmp(self, 'mds_scatter_nudge_interval', 3600)
+        self._setup_big_dir(tree="tree")
+        self._wait_dist_stable(path, 3)
+        prank = set(self._dirfrag_auth("/tree/a").values())
+        self.assertEqual(len(prank), 1)
+        self.fs.rank_fail(rank=prank.pop())
+        self.status = self.fs.wait_for_daemons()
+        self._wait_dist_stable(path, 3)
+        prank = set(self._dirfrag_auth("/tree/a").values())
+        _config_set_tmp(self, 'mds_export_ephemeral_fragtree_min_entries', 100000)
+        self._wait_no_dist_tree(path, timeout=60)
+        self.wait_until_true(
+            lambda: set(self._dirfrag_auth(path).values()) == prank,
+            timeout=150)
+
     def test_ephemeral_pin_dist_tree_min_entries_importer(self):
         """
         That only the auth of a directory decides from its size whether a
