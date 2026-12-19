@@ -519,8 +519,7 @@ public:
   bool is_followable(mds_rank_t r) const;
   bool is_laggy_gid(mds_gid_t gid) const;
 
-  // degraded = some recovery in process.  fixes active membership and
-  // recovery_set.
+  // A missing, damaged or recovering rank prevents resizing the MDS cluster.
   bool is_degraded() const;
   bool is_any_failed() const {
     return !failed.empty();

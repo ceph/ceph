@@ -209,16 +209,28 @@ other daemons, please see :ref:`health-checks`.
     when the configured value mismatches the number of standby(-replay) MDS daemons
     available.
 
+.. _cephfs-fs-degraded:
+
 ``FS_DEGRADED``
 ----------------------------
 
   Message
-    "Some MDS ranks have been marked failed or damaged"
+    "1 filesystem is degraded"
 
   Description
-    When one or more MDS rank ends up in failed or damaged state due to
-    an unrecoverable error. The file system may be partially or fully
-    unavailable when one (or more) ranks are offline.
+    One or more MDS ranks have failed, are damaged, are recovering, or
+    have no assigned daemon. Clients may stall on metadata operations.
+    The affected file system cannot be quiesced. While any file system
+    is degraded, ``ceph mds ok-to-stop`` returns ``EBUSY`` for all MDS
+    daemons in the cluster.
+
+    After ``ceph mds rmfailed``, check ``ceph fs dump`` for a rank listed
+    in ``in`` but absent from ``up``, ``failed``, and ``damaged``. Even if
+    ``ceph status`` counts the file system as ``recovering``, a standby
+    cannot take over that rank automatically. The monitors suspend resizing
+    until an administrator restores the MDS map. See
+    :ref:`disaster-recovery-experts` before considering a map reset, which
+    can cause data loss.
 
 ``MDS_UP_LESS_THAN_MAX``
 ----------------------------

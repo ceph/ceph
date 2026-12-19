@@ -467,7 +467,10 @@ file system.
 
     ceph mds rmfailed
 
-This removes a rank from the failed set.
+This removes a rank from the ``failed`` set but leaves it in the ``in`` set.
+A standby can no longer take over the rank automatically. The file system
+remains :ref:`degraded <cephfs-fs-degraded>` and the monitors suspend
+resizing until an administrator restores the MDS map.
 
 ::
 
