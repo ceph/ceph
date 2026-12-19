@@ -15,6 +15,11 @@ extern rgw_http_errors rgw_http_sts_errors;
 
 extern rgw_http_errors rgw_http_iam_errors;
 
+/// The Message to send for an error: its own message if it has one, else a
+/// description of its S3 error code, else the code itself. Swift errors keep
+/// their own message, even if empty.
+std::string_view rgw_error_message(const rgw_err& err, int prot_flags);
+
 static inline int rgw_http_error_to_errno(int http_err)
 {
   if (http_err >= 200 && http_err <= 299)
