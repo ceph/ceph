@@ -67,7 +67,7 @@ your question.
 
 
 .. _Blog: https://ceph.io/en/news/blog/
-.. _Ceph Slack Invite: https://join.slack.com/t/ceph-storage/shared_invite/zt-3rnjcbcwx-xaXanGXV6B8eo58e69Tjlw
+.. _Ceph Slack Invite: https://join.slack.com/t/ceph-storage/shared_invite/zt-3jlvf8f6e-45tyKGpqkkfcC9feAUpgfQ
 .. _User Subscribe: https://lists.ceph.io/postorius/lists/ceph-users.ceph.io/
 .. _User Archives: https://lists.ceph.io/hyperkitty/list/ceph-users@ceph.io/
 .. _Devel Subscribe: https://lists.ceph.io/postorius/lists/dev.ceph.io/
