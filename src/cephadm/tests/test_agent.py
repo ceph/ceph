@@ -1261,3 +1261,63 @@ class TestVersionStatusUpdaterAgent:
 
         _gav.assert_not_called()
         assert val.get('version') is None
+
+
+class TestAgentTlsPolicy:
+    """Unit tests for OpenSSL TLS policy configuration in the cephadm agent."""
+
+    def tearDown(self):
+        _cephadm._apply_openssl_tls_policy('', '', '', '', '')
+
+    def test_apply_openssl_tls_policy_valid_invalid_and_restore(self):
+        try:
+            assert _cephadm._apply_openssl_tls_policy(
+                'secp384r1', 'TLS_AES_256_GCM_SHA384',
+                'ECDHE-ECDSA-AES256-GCM-SHA384', 'ecdsa_secp384r1_sha384', 'TLSv1.3'
+            ) is True
+            assert _cephadm._apply_openssl_tls_policy('not_a_valid_group', '', '', '', '') is False
+            assert _cephadm._apply_openssl_tls_policy('', 'NOT_A_VALID_CIPHERSUITE', '', '', '') is False
+            assert _cephadm._apply_openssl_tls_policy('', '', 'NOT_A_VALID_CIPHER', '', '') is False
+            assert _cephadm._apply_openssl_tls_policy('', '', '', 'not_a_valid_sigalg', '') is False
+            assert _cephadm._apply_openssl_tls_policy('', '', '', '', 'TLSv1.0') is False
+            assert _cephadm._apply_openssl_tls_policy(
+                'secp384r1\nMinProtocol = TLSv1', '', '', '', ''
+            ) is False
+            assert _cephadm._apply_openssl_tls_policy('', '', '', '', '') is True
+        finally:
+            _cephadm._apply_openssl_tls_policy('', '', '', '', '')
+
+    def test_agent_apply_tls_policy_rebuilds_contexts_and_triggers_reload(self):
+        with with_cephadm_ctx([]) as ctx:
+            agent = _cephadm.CephadmAgent(ctx, FSID, AGENT_ID)
+            orig_ctx = agent.ssl_ctx
+            agent.mgr_listener._listen_socket = mock.MagicMock()
+            try:
+                agent.apply_tls_policy(
+                    'secp384r1', 'TLS_AES_256_GCM_SHA384', '', 'ecdsa_secp384r1_sha384', 'TLSv1.3'
+                )
+                assert agent.tls_groups == 'secp384r1'
+                assert agent.tls_ciphersuites == 'TLS_AES_256_GCM_SHA384'
+                assert agent.tls_sigalgs == 'ecdsa_secp384r1_sha384'
+                assert agent.tls_min_version == 'TLSv1.3'
+                assert agent.ssl_ctx is not orig_ctx
+                assert agent.mgr_listener._reload_ssl is True
+
+                # Re-applying identical values is a no-op
+                agent.mgr_listener._reload_ssl = False
+                cur_ctx = agent.ssl_ctx
+                agent.apply_tls_policy(
+                    'secp384r1', 'TLS_AES_256_GCM_SHA384', '', 'ecdsa_secp384r1_sha384', 'TLSv1.3'
+                )
+                assert agent.ssl_ctx is cur_ctx
+                assert agent.mgr_listener._reload_ssl is False
+
+                # Invalid update is rejected without mutating state
+                agent.apply_tls_policy(
+                    'secp384r1', 'NOT_A_VALID_CIPHERSUITE', '', 'ecdsa_secp384r1_sha384', 'TLSv1.3'
+                )
+                assert agent.tls_ciphersuites == 'TLS_AES_256_GCM_SHA384'
+                assert agent.ssl_ctx is cur_ctx
+                assert agent.mgr_listener._reload_ssl is False
+            finally:
+                agent.apply_tls_policy('', '', '', '', '')
