@@ -2578,6 +2578,20 @@ TEST(BufferList, crc32c) {
   EXPECT_EQ((unsigned)0x5FA5C0CC, crc);
 }
 
+TEST(BufferList, verify_cached_crc) {
+  char data[4096];
+  memset(data, 'a', sizeof(data));
+  bufferlist bl;
+  bl.append(buffer::create_static(sizeof(data), data));
+  EXPECT_TRUE(bl.verify_cached_crc());  // nothing cached
+  bl.crc32c(-1);
+  EXPECT_TRUE(bl.verify_cached_crc());
+  bl.begin().get_current_ptr().copy_in(0, 1, "b", false);  // keeps the cache
+  EXPECT_FALSE(bl.verify_cached_crc());
+  bl.invalidate_crc();
+  EXPECT_TRUE(bl.verify_cached_crc());
+}
+
 TEST(BufferList, crc32c_append) {
   bufferlist bl1;
   bufferlist bl2;
