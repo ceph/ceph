@@ -4485,3 +4485,106 @@ INSTANTIATE_TEST_SUITE_P(
     std::make_pair<int, int>(3, 0)  // chooseleaf firstn 3 osd
   )
 );
+
+// A PG of a replicated pool over zones whose upmap puts more than its share
+// in one zone cannot peer, so clean_pg_upmaps cancels the upmap, as it does
+// one that splits an erasure coded pool's zone block.
+TEST_F(OSDMapTest, ReplicatedUpmapKeepsZoneShares) {
+  set_up_map(16);
+  // 2 datacenters of 4 hosts with 2 OSDs each
+  for (int i = 0; i < 16; i++) {
+    vector<string> move_to = {"root=default",
+                              "datacenter=dc-" + to_string(i / 8),
+                              "host=host-" + to_string(i / 2)};
+    ASSERT_EQ(0, crush_move(osdmap, "osd." + to_string(i), move_to));
+  }
+  CrushWrapper crush;
+  get_crush(osdmap, crush);
+  const int datacenter = crush.get_type_id("datacenter");
+  const int host = crush.get_type_id("host");
+  int rno = 0;
+  while (crush.rule_exists(rno)) {
+    ++rno;
+  }
+  crush_rule *rule = crush_make_rule(4, pg_pool_t::TYPE_REPLICATED);
+  crush_rule_set_step(rule, 0, CRUSH_RULE_TAKE, crush.get_item_id("default"), 0);
+  crush_rule_set_step(rule, 1, CRUSH_RULE_CHOOSE_FIRSTN, 2, datacenter);
+  crush_rule_set_step(rule, 2, CRUSH_RULE_CHOOSELEAF_FIRSTN, 2, host);
+  crush_rule_set_step(rule, 3, CRUSH_RULE_EMIT, 0, 0);
+  ASSERT_LE(0, crush_add_rule(crush.get_crush_map(), rule, rno));
+  crush.set_rule_name(rno, "zones");
+  int64_t pool;
+  {
+    OSDMap::Incremental inc(osdmap.get_epoch() + 1);
+    inc.crush.clear();
+    crush.encode(inc.crush, CEPH_FEATURES_SUPPORTED_DEFAULT);
+    inc.new_pool_max = osdmap.get_pool_max();
+    pool = ++inc.new_pool_max;
+    pg_pool_t empty;
+    pg_pool_t *p = inc.get_new_pool(pool, &empty);
+    p->type = pg_pool_t::TYPE_REPLICATED;
+    p->size = 4;
+    p->min_size = 2;
+    p->num_zones = 2;
+    p->replica = 2;
+    p->peering_crush_bucket_count = 2;
+    p->peering_crush_bucket_target = 2;
+    p->peering_crush_bucket_barrier = datacenter;
+    p->crush_rule = rno;
+    p->set_pg_num(8);
+    p->set_pgp_num(8);
+    p->set_flag(pg_pool_t::FLAG_HASHPSPOOL);
+    inc.new_pool_names[pool] = "zones";
+    osdmap.apply_incremental(inc);
+  }
+  const pg_t pgid = osdmap.raw_pg_to_pg(pg_t(0, pool));
+  auto kept_after = [&](const std::function<void(OSDMap::Incremental&)>& change) {
+    OSDMap tmp;
+    tmp.deepish_copy_from(osdmap);
+    OSDMap::Incremental inc(tmp.get_epoch() + 1);
+    change(inc);
+    tmp.apply_incremental(inc);
+    OSDMap::Incremental clean(tmp.get_epoch() + 1);
+    clean_pg_upmaps(g_ceph_context, tmp, clean);
+    tmp.apply_incremental(clean);
+    return tmp.have_pg_upmaps(pgid);
+  };
+  auto set_upmap = [&](OSDMap::Incremental& inc, const vector<int32_t>& upmap) {
+    inc.new_pg_upmap[pgid] =
+      mempool::osdmap::vector<int32_t>(upmap.begin(), upmap.end());
+  };
+  auto kept = [&](const vector<int32_t>& upmap) {
+    return kept_after([&](auto& inc) { set_upmap(inc, upmap); });
+  };
+  EXPECT_TRUE(kept({0, 2, 8, 10}));
+  EXPECT_TRUE(kept({8, 0, 10, 2}));
+  EXPECT_FALSE(kept({0, 2, 4, 6}));
+  EXPECT_FALSE(kept({0, 2, 4, 8}));
+
+  // pg_upmap_items that moves one replica to an unused host
+  vector<int> raw;
+  int raw_primary;
+  osdmap.pg_to_raw_osds(pgid, &raw, &raw_primary);
+  ASSERT_EQ(4u, raw.size());
+  const int from = raw[0];
+  for (const int dc : {0, 1}) {
+    int to = dc * 8;
+    while (std::any_of(raw.begin(), raw.end(),
+                       [&](int osd) { return osd / 2 == to / 2; })) {
+      to += 2;
+    }
+    const bool same_zone = dc == from / 8;
+    EXPECT_EQ(same_zone, kept_after([&](auto& inc) {
+      inc.new_pg_upmap_items[pgid] = {{from, to}};
+    })) << "osd." << from << " to osd." << to << " raw " << raw;
+  }
+
+  // With num_zones 1 there are no zone shares to keep
+  for (const vector<int32_t>& upmap : {vector<int32_t>{0, 2, 4, 6},
+                                       vector<int32_t>{0, 2, 4, 8}}) {
+    EXPECT_TRUE(kept_after([&](auto& inc) {
+      inc.get_new_pool(pool, osdmap.get_pg_pool(pool))->num_zones = 1;
+      set_upmap(inc, upmap);
+    })) << upmap;
+  }
+}
