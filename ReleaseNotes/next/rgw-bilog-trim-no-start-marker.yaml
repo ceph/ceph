@@ -1,0 +1,7 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          `radosgw-admin bilog trim` no longer accepts `--start-marker`, since
+          FIFO-backed bilogs can only be trimmed from the front.

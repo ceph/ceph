@@ -1,0 +1,7 @@
+release-notes:
+  section:
+    libcephsqlite:
+      notes:
+        - |
+          Concurrent readers is now supported. The VFS implements the
+          full sqlite3 locking protocol.

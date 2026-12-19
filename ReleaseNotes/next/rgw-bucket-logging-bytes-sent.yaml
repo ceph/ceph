@@ -1,0 +1,7 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          The "Bytes Sent" field is always set to "-" when bucket-logging is enabled
+          in Standard mode.
