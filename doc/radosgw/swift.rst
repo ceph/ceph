@@ -6,6 +6,25 @@
 
 Ceph supports a RESTful API that is compatible with the basic data access model of the `Swift API`_.
 
+.. _radosgw-swift-enable:
+
+Enabling the Swift API
+----------------------
+
+The Ceph Object Gateway serves the Swift API only when
+:confval:`rgw_enable_apis` includes ``swift``, and its built-in TempAuth
+authentication only when it includes ``swift_auth``. The default list
+includes neither. To serve both, set :confval:`rgw_enable_apis` to the
+default list with ``swift`` and ``swift_auth`` added, for example:
+
+.. prompt:: bash #
+
+   ceph config set client.rgw rgw_enable_apis "s3, s3control, s3website, swift, swift_auth, admin, sts, iam, notifications, s3vectors"
+
+The gateways read :confval:`rgw_enable_apis` at startup, so restart them after
+changing it. Gateways whose Swift clients authenticate only through
+:ref:`Keystone <radosgw-keystone>` do not need ``swift_auth``.
+
 API
 ---
 
