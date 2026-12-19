@@ -17308,6 +17308,18 @@ int Client::_rename(Inode *fromdir, const char *fromname, Inode *todir, const ch
     }
   }
 
+  if (should_check_perms() &&
+    wdr_from.target &&
+    S_ISDIR(wdr_from.target->mode) &&
+    wdr_from.diri != wdr_to.diri) {
+    int rc = _getattr_for_perm(wdr_from.target, perm);
+    if (rc < 0)
+      return rc;
+    rc = inode_permission(wdr_from.target, perm, CLIENT_MAY_WRITE);
+    if (rc < 0)
+      return rc;   /* EACCES */
+  }
+
   // don't allow cross-quota renames
   if (cct->_conf.get_val<bool>("client_quota") && wdr_from.diri != wdr_to.diri) {
     Inode *fromdir_root =
