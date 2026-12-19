@@ -513,7 +513,8 @@ def check_buckets_sync_disabled(zonegroup, buckets):
     given buckets from any other zone, ie that bucket sync is disabled.
     this polls because it can take a few seconds for the disabled state to
     propagate via metadata sync """
-    active_states = ('full-sync', 'incremental-sync')
+    # retry on 'error': a source error can be transient
+    active_states = ('full-sync', 'incremental-sync', 'error')
     zones = zonegroup.zones
     for _ in range(config.checkpoint_retries):
         still_syncing = False
@@ -2780,7 +2781,7 @@ def test_zap_init_bucket_sync_run():
 
     zonegroup_bucket_checkpoint(zonegroup_conns, bucket.name)
 
-def get_bucket_sync_state(zone, source_zone, bucket_name):
+def get_bucket_sync_status(zone, source_zone, bucket_name):
     cmd = ['bucket', 'sync', 'status'] + zone.zone_args()
     cmd += ['--bucket', bucket_name]
     cmd += ['--source-zone', source_zone.name]
@@ -2788,22 +2789,21 @@ def get_bucket_sync_state(zone, source_zone, bucket_name):
     status_json, retcode = zone.cluster.admin(cmd, check_retcode=False, read_only=True)
     if retcode != 0:
         return None
-    status = json.loads(status_json)
+    return json.loads(status_json)
+
+def get_bucket_sync_state(zone, source_zone, bucket_name):
+    status = get_bucket_sync_status(zone, source_zone, bucket_name)
+    if status is None:
+        return None
     sources = status.get('sources', [])
     if not sources:
         return None
-    # 'status' field is set for non-incremental states. It is absent
-    # when the bucket is in incremental sync.
-    source_status = sources[0].get('status', '')
-    if not source_status:
-        return 'incremental-sync'
-    if source_status.startswith('full sync'):
-        return 'full-sync'
-    if source_status.startswith('init'):
-        return 'init'
-    if source_status.startswith('stopped'):
-        return 'stopped'
-    return source_status
+    source = sources[0]
+    if 'error' in source:
+        return 'error'
+    assert 'sync_state' in source, \
+        'missing sync_state in bucket sync status: %r' % source
+    return source['sync_state']
 
 @attr('bucket_sync_disable')
 def test_bucket_sync_run_during_full_sync():
@@ -2854,6 +2854,26 @@ def test_bucket_sync_run_during_full_sync():
         f'Expected incremental-sync after bucket sync run, got: {state}'
 
     zonegroup_bucket_checkpoint(zonegroup_conns, bucket.name)
+
+    # 8. A caught-up bucket reports the query time as its oldest applied
+    # marker timestamp.
+    status = get_bucket_sync_status(secondary.zone, primary.zone, bucket.name)
+    assert status, 'bucket sync status failed'
+    assert status.get('sources'), f'no source in bucket sync status: {status}'
+    source = status['sources'][0]
+    assert source.get('sync_state') == 'incremental-sync', \
+        f'bucket is not in incremental sync: {source}'
+    assert not source['behind_shards'], f'bucket is behind: {source}'
+    timestamp = source.get('oldest_applied_marker_timestamp')
+    assert timestamp, \
+        f'missing oldest_applied_marker_timestamp in bucket sync status: {source}'
+    # both come from the radosgw-admin host's clock; current_time is taken
+    # just after the timestamp and truncated to seconds
+    applied = dateutil.parser.isoparse(timestamp).timestamp()
+    now = dateutil.parser.isoparse(status['current_time']).timestamp()
+    assert now - 2 <= applied < now + 1, \
+        f'oldest_applied_marker_timestamp {timestamp} is not the query time ' \
+        f'{status["current_time"]}'
 
 def test_list_bucket_key_marker_encoding():
     zonegroup = realm.master_zonegroup()
