@@ -180,7 +180,7 @@ cluster. The **consistent hash** also minimizes redistribution when the MDS
 cluster grows or shrinks. So, growing an MDS cluster may automatically increase
 your metadata throughput with no other administrative intervention.
 
-Presently, there are two types of ephemeral pinning:
+Presently, there are three types of ephemeral pinning:
 
 **Distributed Ephemeral Pins**: This policy causes a directory to fragment
 (even well below the normal fragmentation thresholds) and distribute its
@@ -220,10 +220,62 @@ with nothing to indicate that the setting had no effect. Thousands of
 sub-directories are needed before ``.01`` pins a useful number. For smaller
 trees, prefer a distributed ephemeral pin or an explicit pin.
 
-Both random and distributed ephemeral pin policies are off by default in
-Octopus. The features may be enabled via the
+**Fragtree Ephemeral Pins**: A distributed ephemeral pin spreads only the
+fragments (see :doc:`dirfrags`) of the directory it is set on. To spread large
+directories deeper in a tree, such as a shared directory that many clients
+create files in, set ``ceph.dir.pin.fragtree`` on a directory above them:
+
+.. prompt:: bash #
+
+    setfattr -n ceph.dir.pin.fragtree -v 1 /cephfs/scratch
+
+The fragments of every fragmented directory below ``/cephfs/scratch`` (see
+:confval:`mds_bal_split_size`) are then distributed across the ranks.
+Directories that are not fragmented stay with their parent. A fragment keeps
+its rank when its directory splits further, but most fragments move when
+``max_mds`` changes. A closer export pin, distributed ephemeral pin or random
+ephemeral pin takes precedence, following the rule of the closest parent
+described below. Set the attribute to 0 or remove it to clear the policy.
+
+An export pin or a distributed ephemeral pin on the directory of the policy
+takes precedence over it. Like the other pins, the policy uses every rank
+below ``max_mds``. A ``ceph.dir.bal.mask`` on a directory below the policy
+takes precedence for that directory and everything below it (see
+:ref:`ceph.dir.bal.mask <bal-rank-mask>`).
+
+Each fragment placed on a rank other than its parent's is a subtree of its
+own. To avoid many small subtrees,
+:confval:`mds_export_ephemeral_fragtree_min_entries` sets how many entries a
+directory needs before it is distributed (by default 0: every fragmented
+directory is). A distributed directory goes back to the rank of its parent
+when it shrinks below :confval:`mds_export_ephemeral_fragtree_gather_ratio` of
+that number.
+
+Spreading one directory over several ranks helps workloads with many clients
+working in it. A single client gains little.
+
+.. note:: ``ceph-fuse`` clients need the fix for
+   https://tracker.ceph.com/issues/81952 to work well in a directory spread over
+   several ranks, by this policy or by a distributed ephemeral pin.
+   ``libcephfs`` applications need it too, and should not ask for the ``Fs``
+   cap (size, times, blocks or link count) when they look up such a directory
+   with ``ceph_ll_lookup()``. Kernel clients need the MDS side of that fix for
+   fast unlinks in such a directory.
+
+The ranks do not replicate, for read load, the fragments of a directory that a
+distributed ephemeral pin or a fragtree policy spreads: those fragments are
+already on different ranks. Fragments of other hot directories can be
+replicated; a replica answers the reads that clients send to it, and fetches
+a dentry it does not hold from the auth rank after
+:confval:`mds_bal_replica_discover_reads` reads of it. To keep the fragments of
+randomly pinned directories from being replicated, which helps workloads that
+read each file once or twice and then remove it, set
+:confval:`mds_bal_skip_replicate_ephemeral_random`.
+
+The random and distributed ephemeral pin policies are enabled by the
 ``mds_export_ephemeral_random`` and ``mds_export_ephemeral_distributed``
-configuration options.
+configuration options, both on by default (they were off by default in
+Octopus); the fragtree policy follows ``mds_export_ephemeral_distributed``.
 
 Ephemeral pins may override parent export pins and vice versa. What determines
 which policy is followed is the rule of the closest parent: if a closer parent
@@ -485,6 +537,18 @@ distributes the unpinned subtrees of the root ``/`` directory from ``0`` to ``5`
 
 The ``/usr/share/images`` directory will be pinned to rank 1, while the ``/usr/share/images/jpg``
 directory may be dynamically split into rank 2 and 3.
+
+The same holds for a ``ceph.dir.pin.fragtree`` policy (see
+:ref:`cephfs-ephemeral-pinning`). For example:
+
+::
+
+    setfattr -n ceph.dir.pin.fragtree -v 1 /scratch
+    setfattr -n ceph.dir.bal.mask -v 2,3 /scratch/build
+
+The fragments of the large directories below ``/scratch`` are distributed
+over all the ranks, except below ``/scratch/build``, which may be balanced
+over ranks 2 and 3.
 
 While ``ceph.dir.bal.mask`` functions similarly to ``ceph.dir.pin`` when it has only one MDS rank,
 its distinct advantage lies in its flexibility.
