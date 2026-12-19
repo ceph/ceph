@@ -427,7 +427,9 @@ int AtomicObjectProcessor::complete(
   r = obj_op.write_meta(actual_size, accounted_size, attrs, rctx,
                         writer.get_trace(), flags & rgw::sal::FLAG_LOG_OP);
   if (r < 0) {
-    if (r == -ETIMEDOUT) {
+    // also keep the written objects when only the data log write failed: the
+    // head and its index entry are committed and refer to them
+    if (r == -ETIMEDOUT || obj_op.meta.datalog_failed) {
       // The head object write may eventually succeed, clear the set of objects for deletion. if it
       // doesn't ever succeed, we'll orphan any tail objects as if we'd crashed before that write
       writer.clear_written();
@@ -836,7 +838,9 @@ int AppendObjectProcessor::complete(
 			attrs, rctx, writer.get_trace(),
 			flags & rgw::sal::FLAG_LOG_OP);
   if (r < 0) {
-      if (r == -ETIMEDOUT) {
+      // also keep the written objects when only the data log write failed: the
+      // head and its index entry are committed and refer to them
+      if (r == -ETIMEDOUT || obj_op.meta.datalog_failed) {
       // The head object write may eventually succeed, clear the set of objects for deletion. if it
       // doesn't ever succeed, we'll orphan any tail objects as if we'd crashed before that write
       writer.clear_written();
