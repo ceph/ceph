@@ -581,6 +581,8 @@ public:
   ~SessionMap() override;
 
   uint64_t set_state(Session *session, int state);
+  // drop the sessions of a rank torn down, without journaling
+  void discard();
   void update_average_session_age();
 
   void register_perfcounters();

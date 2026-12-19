@@ -18,6 +18,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <string_view>
 
 #include "common/admin_socket.h" // for asok_finisher
@@ -281,6 +282,12 @@ class MDSRank {
     // >>>
     void suicide();
     void respawn();
+    // stop only this daemon if possible, else respawn(); may return
+    void restart();
+    // free the state of a rank that was shut down after a failure
+    void discard_state();
+    std::function<void()> restart_hook;
+    bool can_restart_alone() const;
     // <<<
 
     /**
@@ -386,6 +393,10 @@ class MDSRank {
     void dump_status(Formatter *f) const;
 
     void hit_export_target(mds_rank_t rank, double amount=-1.0);
+    // whether that rank's daemon runs in this process
+    bool is_colocated(mds_rank_t rank) const;
+    // run fn under the lock of a rank in this process; false if there is none
+    bool call_colocated(mds_rank_t rank, std::function<void(MDSRank*)> fn);
     bool is_export_target(mds_rank_t rank) {
       const std::set<mds_rank_t>& map_targets = mdsmap->get_mds_info(get_nodeid()).export_targets;
       return map_targets.count(rank);
@@ -745,5 +756,10 @@ public:
   // Call into me from MDS::ms_dispatch
   bool ms_dispatch(const cref_t<Message> &m);
 };
+
+// dout of a rank goes to the log of its own daemon
+inline CephContext *mds_dout_cct(const MDSRank *mds) {
+  return mds ? mds->cct : g_ceph_context;
+}
 
 #endif // MDS_RANK_H_

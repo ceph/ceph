@@ -17,6 +17,7 @@
 #ifndef CEPH_CDIR_H
 #define CEPH_CDIR_H
 
+#include <atomic>
 #include <iosfwd>
 #include <list>
 #include <map>
@@ -391,6 +392,10 @@ public:
                              mempool::mds_co::string alternate_name,
 			     snapid_t first=2, snapid_t last=CEPH_NOSNAP);
   void remove_dentry( CDentry *dn );         // delete dentry
+  // move a dentry and what hangs below it to a dir of another rank in this
+  // process; the caller handles the LRU and dirty lists
+  void detach_dentry_for_move(CDentry *dn);
+  void attach_moved_dentry(CDentry *dn);
   void link_remote_inode( CDentry *dn, inodeno_t ino, unsigned char d_type);
   void link_remote_inode( CDentry *dn, CInode *in );
   void link_primary_inode( CDentry *dn, CInode *in );
@@ -731,8 +736,9 @@ protected:
   mempool::mds_co::compact_set<mempool::mds_co::string> stale_items;
 
   // lock nesting, freeze
-  static int num_frozen_trees;
-  static int num_freezing_trees;
+  // over all ranks in the process
+  static std::atomic<int> num_frozen_trees;
+  static std::atomic<int> num_freezing_trees;
 
   // freezing/frozen inodes in this dirfrag
   int num_frozen_inodes = 0;

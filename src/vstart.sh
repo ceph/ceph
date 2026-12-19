@@ -137,6 +137,7 @@ fi
 [ -z "$CEPH_NUM_MGR" ] && CEPH_NUM_MGR=1
 [ -z "$CEPH_NUM_FS"  ] && CEPH_NUM_FS=1
 [ -z "$CEPH_MAX_MDS" ] && CEPH_MAX_MDS=1
+[ -z "$MDS_INSTANCES" ] && MDS_INSTANCES=1
 [ -z "$CEPH_NUM_RGW" ] && CEPH_NUM_RGW=0
 [ -z "$GANESHA_DAEMON_NUM" ] && GANESHA_DAEMON_NUM=0
 
@@ -1514,6 +1515,20 @@ create_fs_volume() {
     fi
 }
 
+# mds keys for the daemons a ceph-mds process named $1 runs
+add_mds_keys() {
+    local name=$1 caps_osd=$2 i id
+    for ((i = 0; i < MDS_INSTANCES; i++)); do
+        id=$name
+        [ $i -gt 0 ] && id=$name.$i
+        prun mkdir -p "$CEPH_DEV_DIR/mds.$id"
+        prun $SUDO "$CEPH_BIN/ceph-authtool" --create-keyring --gen-key \
+             --name="mds.$id" "$CEPH_DEV_DIR/mds.$id/keyring"
+        ceph_adm -i "$CEPH_DEV_DIR/mds.$id/keyring" auth add "mds.$id" \
+                 mon 'allow profile mds' osd "$caps_osd" mds 'allow' mgr 'allow profile mds'
+    done
+}
+
 start_mds() {
     local mds=0
     for name in a b c d e f g h i j k l m n o p
@@ -1522,28 +1537,24 @@ start_mds() {
         mds=$(($mds + 1))
 
         if [ "$new" -eq 1 ]; then
-            prun mkdir -p "$CEPH_DEV_DIR/mds.$name"
-            key_fn=$CEPH_DEV_DIR/mds.$name/keyring
             wconf <<EOF
 [mds.$name]
         host = $HOSTNAME
+        mds instances = $MDS_INSTANCES
 EOF
             if [ "$standby" -eq 1 ]; then
                 mkdir -p $CEPH_DEV_DIR/mds.${name}s
                 wconf <<EOF
         mds standby for rank = $mds
 [mds.${name}s]
+        mds instances = $MDS_INSTANCES
         mds standby replay = true
         mds standby for name = ${name}
 EOF
             fi
-            prun $SUDO "$CEPH_BIN/ceph-authtool" --create-keyring --gen-key --name="mds.$name" "$key_fn"
-            ceph_adm -i "$key_fn" auth add "mds.$name" mon 'allow profile mds' osd 'allow rw tag cephfs *=*' mds 'allow' mgr 'allow profile mds'
+            add_mds_keys $name 'allow rw tag cephfs *=*'
             if [ "$standby" -eq 1 ]; then
-                prun $SUDO "$CEPH_BIN/ceph-authtool" --create-keyring --gen-key --name="mds.${name}s" \
-                     "$CEPH_DEV_DIR/mds.${name}s/keyring"
-                ceph_adm -i "$CEPH_DEV_DIR/mds.${name}s/keyring" auth add "mds.${name}s" \
-                             mon 'allow profile mds' osd 'allow *' mds 'allow' mgr 'allow profile mds'
+                add_mds_keys ${name}s 'allow *'
             fi
         fi
 

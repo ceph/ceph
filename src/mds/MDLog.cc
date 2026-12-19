@@ -16,6 +16,7 @@
 #include "MDLog.h"
 #include "MDSRank.h"
 #include "MDCache.h"
+#include "Migrator.h"
 #include "LogEvent.h"
 #include "MDSContext.h"
 
@@ -36,7 +37,7 @@
 #include "common/errno.h"
 #include "include/ceph_assert.h"
 
-#define dout_context g_ceph_context
+#define dout_context mds_dout_cct(mds)
 #define dout_subsys ceph_subsys_mds
 #undef dout_prefix
 #define dout_prefix *_dout << "mds." << mds->get_nodeid() << ".log "
@@ -71,7 +72,7 @@ MDLog::~MDLog()
 {
   if (journaler) { delete journaler; journaler = 0; }
   if (logger) {
-    g_ceph_context->get_perfcounters_collection()->remove(logger);
+    mds->cct->get_perfcounters_collection()->remove(logger);
     delete logger;
     logger = 0;
   }
@@ -79,7 +80,7 @@ MDLog::~MDLog()
 
 void MDLog::create_logger()
 {
-  PerfCountersBuilder plb(g_ceph_context, "mds_log", l_mdl_first, l_mdl_last);
+  PerfCountersBuilder plb(mds->cct, "mds_log", l_mdl_first, l_mdl_last);
 
   plb.add_u64_counter(l_mdl_evadd, "evadd", "Events submitted", "subm",
                       PerfCountersBuilder::PRIO_INTERESTING);
@@ -111,7 +112,7 @@ void MDLog::create_logger()
 
   // logger
   logger = plb.create_perf_counters();
-  g_ceph_context->get_perfcounters_collection()->add(logger);
+  mds->cct->get_perfcounters_collection()->add(logger);
 }
 
 void MDLog::set_write_iohint(unsigned iohint_flags)
@@ -130,7 +131,7 @@ class C_MDL_WriteError : public MDSIOContextBase {
     // g_conf()->mds_action_on_write_error.
     if (r == -EBLOCKLISTED) {
       derr << "we have been blocklisted (fenced), respawning..." << dendl;
-      mds->respawn();
+      mds->restart();
     } else {
       derr << "unhandled error " << cpp_strerror(r) << ", shutting down..." << dendl;
       // Although it's possible that this could be something transient,
@@ -1048,6 +1049,14 @@ void MDLog::_trim_expired_segments(auto& locker, MDSContext* ctx)
 {
   ceph_assert(ceph_mutex_is_locked_by_me(submit_mutex));
   ceph_assert(locker.owns_lock());
+
+  if (mds->mdcache && mds->mdcache->migrator->holds_log_trim()) {
+    dout(10) << __func__ << ": a co-located importer has not journaled our"
+             << " handover yet, not trimming" << dendl;
+    locker.unlock();
+    write_head(ctx);
+    return;
+  }
 
   // trim expired segments?
   uint64_t end = 0;

@@ -31,6 +31,13 @@ public:
     ceph_assert(!_more);
   }
 
+  void discard() {
+    if (_more) {
+      _more->item_updated.remove_myself();
+      _more.reset();
+    }
+  }
+
   bool is_scatterlock() const override {
     return true;
   }

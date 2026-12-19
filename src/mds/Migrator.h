@@ -24,7 +24,9 @@
 #include "Mutation.h" // for MDRequestRef
 #include "LogSegmentRef.h"
 
+#include <deque>
 #include <map>
+#include <unordered_map>
 #include <list>
 #include <set>
 #include <string_view>
@@ -51,6 +53,9 @@ class CInode;
 class CDentry;
 class Session;
 class EImportStart;
+
+struct LocalExportBundle;
+struct LocalMovedDentry;
 
 class Migrator {
 public:
@@ -193,6 +198,23 @@ public:
 
   void export_caps(CInode *in);
 
+  // send the IMPORT of a cap imported lazily before anything else about it
+  void flush_lazy_cap_import(CInode *in, Capability *cap);
+  void drain_lazy_cap_imports();
+  // no co-located move in the process that one rank's failure could lose
+  static bool colocated_quiet();
+  // objects handed to a co-located importer that has not journaled them yet
+  // are clean here: our log must keep their updates until it has
+  bool holds_log_trim() const { return log_trim_holds > 0; }
+  static void colocated_hold();
+  static void colocated_release(int n);
+  void flush_lazy_cap_clients();
+  // on the exporter: ask the rank an inode moved to, whose clients may not
+  // know yet, to tell this client about its cap now
+  bool route_lazy_cap(inodeno_t ino, client_t client, bool sync=false);
+  void kick_lazy_cap(inodeno_t ino, client_t client, bool sync);
+  bool take_lazy_cap_sync(inodeno_t ino, client_t client);
+
   void decode_import_inode(CDentry *dn, bufferlist::const_iterator& blp,
 			   mds_rank_t oldauth, LogSegmentRef const& ls,
 			   std::map<CInode*, std::map<client_t,Capability::Export> >& cap_imports,
@@ -203,6 +225,23 @@ public:
 				const std::map<client_t,std::pair<Session*,uint64_t> >& smap,
 				const std::map<client_t,Capability::Export> &export_map,
 				std::map<client_t,Capability::Import> &import_map);
+  // set while an export to, or an import from, a rank in this process is
+  // encoded or decoded
+  LocalExportBundle *encoding_local = nullptr;
+  const LocalExportBundle *decoding_local = nullptr;
+  // inodes moved in whose caps are announced to clients lazily
+  std::set<CInode*> *decoding_lazy_caps = nullptr;
+  // the import being decoded leaves clean dentries out of EImportStart
+  bool import_journal_dirty_only = false;
+  bool import_needs_journal(CDentry *dn, mds_rank_t oldauth);
+  bool can_move_dentry(CDentry *dn);
+  void move_out_dentry(CDentry *dn, LocalMovedDentry& m,
+                       std::map<client_t,entity_inst_t>& exported_client_map,
+                       std::map<client_t,client_metadata_t>& exported_client_metadata_map);
+  CDentry *move_in_dentry(CDir *dir, const LocalMovedDentry& m,
+                          LogSegmentRef const& ls,
+                          std::map<CInode*, std::map<client_t,Capability::Export> >& peer_exports);
+
   void decode_import_dir(bufferlist::const_iterator& blp,
 			mds_rank_t oldauth,
 			CDir *import_root,
@@ -235,6 +274,8 @@ protected:
   struct import_state_t;
 
   typedef std::map<CDir*, export_state_t>::iterator export_state_iterator;
+  // the export being encoded, while it moves objects to a co-located rank
+  export_state_t *encoding_state = nullptr;
 
   friend class C_MDC_ExportFreeze;
   friend class C_MDS_ExportFinishLogged;
@@ -247,6 +288,46 @@ protected:
   friend class C_MDS_ImportDirLoggedStart;
   friend class C_MDS_ImportDirLoggedFinish;
   friend class C_M_LoggedImportCaps;
+  friend class C_M_DrainLazyCaps;
+
+  struct lazy_cap_peer_t {
+    uint64_t cap_id;
+    ceph_seq_t seq;
+    ceph_seq_t mseq;
+    mds_rank_t peer;
+  };
+  // caps imported from a rank in this process whose clients still hold the
+  // exporter's cap; each entry pins its inode
+  std::map<std::pair<CInode*, client_t>, lazy_cap_peer_t> lazy_cap_peers;
+  std::deque<std::pair<CInode*, client_t>> lazy_cap_queue;
+  bool lazy_cap_drain_queued = false;
+  // clients without a session here that an exporter was asked to tell
+  std::set<client_t> lazy_cap_session_asked;
+  // clients sent lazy IMPORTs since the last session flush
+  std::set<client_t> lazy_cap_clients;
+  // co-located imports whose clients have yet to read their IMPORTs
+  int lazy_unsafe_imports = 0;
+  int log_trim_holds = 0;
+  // of those, the ones in a session flush
+  int lazy_unsafe_flushing = 0;
+  bool lazy_flush_retry = false;
+  friend class C_M_LazyClientsFlushed;
+  friend class C_M_FlushLazyClients;
+  struct lazy_cap_route_t {
+    mds_rank_t rank;
+    ceph::coarse_mono_time expires;
+  };
+  std::unordered_map<inodeno_t, lazy_cap_route_t> lazy_cap_routes;
+  std::deque<std::pair<ceph::coarse_mono_time, inodeno_t>> lazy_cap_route_expiry;
+  void expire_lazy_cap_routes(ceph::coarse_mono_time now);
+  // a client's cap flush with FLAG_SYNC that the exporter dropped: the
+  // client sends it again after the import, without the flag
+  std::map<std::pair<inodeno_t, client_t>, ceph::coarse_mono_time> lazy_cap_sync;
+  // caps kicked while their import was not finished: announced first
+  std::set<std::pair<inodeno_t, client_t>> lazy_cap_kicked;
+  void queue_lazy_cap_drain();
+  void send_lazy_cap_import(CInode *in, Capability *cap,
+                            const lazy_cap_peer_t& p);
 
   void handle_export_discover_ack(const cref_t<MExportDirDiscoverAck> &m);
   void export_frozen(CDir *dir, uint64_t tid);
@@ -300,6 +381,7 @@ protected:
   std::map<CDir*, export_state_t>  export_state;
 
   uint64_t total_exporting_size = 0;
+  bool queued_export_running = false;
   unsigned num_locking_exports = 0; // exports in locking state (approx_size == 0)
 
   std::list<std::pair<dirfrag_t,mds_rank_t> >  export_queue;

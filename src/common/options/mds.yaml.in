@@ -44,6 +44,151 @@ options:
   - mds
   flags:
   - startup
+- name: mds_instances
+  type: uint
+  level: dev
+  desc: Number of MDS daemons to run in one ceph-mds process
+  long_desc: The ceph-mds process runs this many MDS daemons. The first is
+    named by -i; the others add .1, .2, ... to that name and need their own
+    keyrings. Each daemon has its own address, monitor session and rank (or
+    standby), and they share the process' memory.
+  default: 1
+  min: 1
+  services:
+  - mds
+  flags:
+  - startup
+- name: mds_process_cache_memory_limit
+  type: size
+  level: dev
+  desc: Cache memory budget shared by the MDS daemons of one ceph-mds process
+  long_desc: With mds_instances greater than 1 and this set, each daemon's
+    cache limit is an equal part of this budget instead of
+    mds_cache_memory_limit. 0 means each daemon uses mds_cache_memory_limit.
+  default: 0
+  services:
+  - mds
+  see_also:
+  - mds_instances
+  - mds_cache_memory_limit
+  flags:
+  - runtime
+- name: mds_import_colocated_journal_dirty_only
+  type: bool
+  level: dev
+  desc: Leave clean dentries out of EImportStart when the exporting MDS runs
+    in the same ceph-mds process
+  long_desc: Clean files without client caps that no MDS outside the process
+    replicates are read back from the metadata pool after a crash instead of
+    being journaled again on every import.
+  default: true
+  services:
+  - mds
+  see_also:
+  - mds_instances
+  flags:
+  - runtime
+- name: mds_export_colocated_move
+  type: bool
+  level: dev
+  desc: Move file dentries and inodes of an export into the cache of an
+    importing MDS that runs in the same ceph-mds process
+  long_desc: Objects no other rank replicates are unlinked from the exporter's
+    cache and linked into the importer's instead of being encoded, decoded and
+    left behind as replicas. Directories and objects with snapshot, scrub or
+    recovery state are still encoded.
+  default: true
+  services:
+  - mds
+  see_also:
+  - mds_export_colocated_by_reference
+  flags:
+  - runtime
+- name: mds_export_colocated_lazy_caps
+  type: bool
+  level: dev
+  desc: Tell clients about the caps of moved inodes after a co-located import
+  long_desc: The importer sends the cap IMPORT messages for inodes moved from a
+    rank in the same process in batches after the import has finished,
+    instead of the exporter and importer sending EXPORT and IMPORT messages
+    while the subtree is frozen. A cap is announced at once when the importer
+    needs to send its client anything else about it.
+  default: true
+  services:
+  - mds
+  see_also:
+  - mds_export_colocated_move
+  flags:
+  - runtime
+- name: mds_export_colocated_lazy_caps_batch
+  type: uint
+  level: dev
+  desc: Number of lazily imported caps announced to clients at a time
+  default: 4096
+  min: 1
+  services:
+  - mds
+  see_also:
+  - mds_export_colocated_lazy_caps
+  flags:
+  - runtime
+- name: mds_export_colocated_lazy_caps_route_ttl
+  type: float
+  level: dev
+  desc: Seconds the exporter passes cap messages for moved inodes to the
+    co-located importer
+  long_desc: A client that has not been told yet that a cap moved sends its
+    cap messages to the exporter, which asks the importer to tell the client
+    at once; the client then sends them again to the importer.
+  default: 60
+  services:
+  - mds
+  see_also:
+  - mds_export_colocated_lazy_caps
+  flags:
+  - runtime
+- name: mds_export_colocated_lazy_caps_interval
+  type: float
+  level: dev
+  desc: Seconds between batches of lazily imported caps
+  long_desc: The rank's lock is free in between for client requests. With 0
+    the next batch still waits for the lock behind the requests already
+    waiting for it.
+  default: 0.005
+  min: 0
+  services:
+  - mds
+  see_also:
+  - mds_export_colocated_lazy_caps
+  flags:
+  - runtime
+- name: mds_export_colocated_lazy_caps_slice
+  type: float
+  level: dev
+  desc: Seconds a batch of lazily imported caps may hold the rank's lock
+  long_desc: A batch ends after mds_export_colocated_lazy_caps_batch caps or
+    after this time, whichever comes first.
+  default: 0.005
+  services:
+  - mds
+  see_also:
+  - mds_export_colocated_lazy_caps
+  flags:
+  - runtime
+- name: mds_export_colocated_by_reference
+  type: bool
+  level: dev
+  desc: Hand the inodes of an export over by reference when the importing
+    MDS runs in the same ceph-mds process
+  long_desc: The importer shares the exporter's immutable inode, xattr and
+    old inode data instead of decoding a copy from the MExportDir message.
+  default: true
+  services:
+  - mds
+  see_also:
+  - mds_instances
+  flags:
+  - runtime
 - name: mds_data
   type: str
   level: advanced

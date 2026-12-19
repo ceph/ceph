@@ -30,7 +30,7 @@
  * SnapRealm
  */
 
-#define dout_context g_ceph_context
+#define dout_context mds_dout_cct(mdcache ? mdcache->mds : nullptr)
 #define dout_subsys ceph_subsys_mds
 #undef dout_prefix
 #define dout_prefix _prefix(_dout, mdcache->mds->get_nodeid(), inode, srnode.seq, this)

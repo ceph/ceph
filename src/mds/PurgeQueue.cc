@@ -158,20 +158,24 @@ PurgeQueue::PurgeQueue(
   ceph_assert(cct != nullptr);
   ceph_assert(on_error != nullptr);
   ceph_assert(objecter != nullptr);
-  journaler.set_write_error_handler(on_error);
+  // on_error runs once: a purge and a journal write may both fail
+  journaler.set_write_error_handler(new LambdaContext([this](int r) {
+    std::lock_guard l(lock);
+    _fail(r);
+  }));
 }
 
 PurgeQueue::~PurgeQueue()
 {
   if (logger) {
-    g_ceph_context->get_perfcounters_collection()->remove(logger.get());
+    cct->get_perfcounters_collection()->remove(logger.get());
   }
   delete on_error;
 }
 
 void PurgeQueue::create_logger()
 {
-  PerfCountersBuilder pcb(g_ceph_context, "purge_queue", l_pq_first, l_pq_last);
+  PerfCountersBuilder pcb(cct, "purge_queue", l_pq_first, l_pq_last);
 
   pcb.add_u64_counter(l_pq_executed_ops, "pq_executed_ops", "Purge queue ops executed",
                       "puro", PerfCountersBuilder::PRIO_INTERESTING);
@@ -186,7 +190,7 @@ void PurgeQueue::create_logger()
   pcb.add_u64(l_pq_item_in_journal, "pq_item_in_journal", "Purge item left in journal");
 
   logger.reset(pcb.create_perf_counters());
-  g_ceph_context->get_perfcounters_collection()->add(logger.get());
+  cct->get_perfcounters_collection()->add(logger.get());
 }
 
 void PurgeQueue::init()
@@ -232,10 +236,12 @@ void PurgeQueue::activate()
 
 void PurgeQueue::shutdown()
 {
-  std::lock_guard l(lock);
-
-  journaler.shutdown();
-  timer.shutdown();
+  {
+    std::lock_guard l(lock);
+    journaler.shutdown();
+    timer.shutdown();
+  }
+  // its contexts take the lock
   finisher.stop();
 }
 
@@ -460,13 +466,20 @@ bool PurgeQueue::_can_consume()
   }
 }
 
+void PurgeQueue::_fail(int r)
+{
+  if (on_error) {
+    finisher.queue(on_error, r);
+    on_error = nullptr;
+  }
+}
+
 void PurgeQueue::_go_readonly(int r)
 {
   if (readonly) return;
   dout(1) << "going readonly because internal IO failed: " << strerror(-r) << dendl;
   readonly = true;
-  finisher.queue(on_error, r);
-  on_error = nullptr;
+  _fail(r);
   journaler.set_readonly();
   finish_contexts(g_ceph_context, waiting_for_recovery, r);
 }
@@ -606,8 +619,7 @@ void PurgeQueue::_commit_ops(int r, const std::vector<PurgeItemCommitOp>& ops_ve
     std::lock_guard l(lock);
 
     if (r == -EBLOCKLISTED) {
-      finisher.queue(on_error, r);
-      on_error = nullptr;
+      _fail(r);
       return;
     }
 
