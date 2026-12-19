@@ -3,6 +3,10 @@
 CephFS Administrative commands
 ==============================
 
+.. meta::
+   :description: The ceph fs and ceph mds commands that create, list, change, rename, swap, take down and remove CephFS file systems and control MDS daemons, with max_file_size and required client features.
+   :ceph-page-type: reference
+
 File Systems
 ------------
 

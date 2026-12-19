@@ -4,6 +4,10 @@
 MDS Quality of Service (QoS)
 ============================
 
+.. meta::
+   :description: Enable the MDS dmClock QoS scheduler, new and off by default, to throttle CephFS metadata requests per subvolume, and set, inspect and remove each subvolume's reservation, weight and limit.
+   :ceph-page-type: procedure
+
 The Metadata Server can throttle client metadata requests using the
 dmClock scheduler, the same algorithm family used by the OSD mClock
 scheduler. When the feature is enabled, each CephFS subvolume receives

@@ -3,6 +3,11 @@
 ==========================
 Snapshot Scheduling Module
 ==========================
+
+.. meta::
+   :description: Schedule CephFS snapshots with the snap_schedule Manager module: enable it, add, list and remove schedules and retention policies, and activate or deactivate schedules.
+   :ceph-page-type: procedure
+
 This module implements scheduled snapshots for CephFS.
 It provides a user interface to add, query and remove snapshots schedules and
 retention policies, as well as a scheduler that takes the snapshots and prunes

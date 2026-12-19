@@ -4,6 +4,10 @@
 NFS Service
 ===========
 
+.. meta::
+   :description: Deploy NFS-Ganesha directly as the cephadm nfs service, set its specification for ID mapping, logging, RDMA, caching, colocation and TLS, and add ingress for high availability.
+   :ceph-page-type: procedure
+
 .. note:: Only the NFSv4 protocol is supported.
 
 The simplest way to manage NFS is via the ``ceph nfs cluster ...``

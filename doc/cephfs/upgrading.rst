@@ -3,6 +3,10 @@
 Upgrading the MDS Cluster
 =========================
 
+.. meta::
+   :description: Upgrade the MDS daemons of a CephFS cluster in the right order: turn off standby-replay, reduce each file system to one rank, upgrade and restart each MDS, then restore max_mds.
+   :ceph-page-type: procedure
+
 Currently the MDS cluster does not have built-in versioning or file system
 flags to support seamless upgrades of the MDSs without potentially causing
 assertions or other faults due to incompatible messages or other functional

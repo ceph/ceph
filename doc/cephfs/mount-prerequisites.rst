@@ -1,6 +1,10 @@
 Mount CephFS: Prerequisites
 ===========================
 
+.. meta::
+   :description: Prepare a client host to mount CephFS with the kernel driver or FUSE: choose a client, then generate a minimal ceph.conf and a CephX user keyring on the host.
+   :ceph-page-type: procedure
+
 You can use CephFS by mounting the file system on a machine or by using
 :ref:`cephfs-shell <cephfs-shell>`. A system mount can be performed using
 :ref:`the kernel driver <cephfs_mount_using_kernel_driver>` as well as
