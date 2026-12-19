@@ -1,0 +1,41 @@
+# The section list of the release notes. Each item is "key: Title". A note
+# file gives the key, and the compiled document shows the title.
+#
+# To add a section, add one line "key: Title" in the sort order of the
+# keys. Use lowercase letters, digits, "_" and "-" in the key. Give each
+# section a different title. Do not use the key "highlights" or the titles
+# "Highlights" and "Links". Run "ReleaseNotes/generate-release-doc.py check"
+# before you commit.
+sections:
+  bluestore: BlueStore
+  # The build, the packages and the supported platforms.
+  build: Build / Packaging
+  ceph-volume: ceph-volume
+  # cephadm and the orchestrator interface.
+  cephadm: Cephadm
+  # CephFS, the MDS, the clients, cephfs-mirror and the CephFS modules of
+  # the Manager.
+  cephfs: CephFS
+  cephx: cephx
+  crimson: Crimson
+  dashboard: Dashboard
+  # The tools and the procedures for developers.
+  development: Development
+  libcephsqlite: libcephsqlite
+  # The Manager and the modules that have no section of their own.
+  mgr: MGR
+  mon: Monitor
+  # The alerts, Prometheus and Grafana.
+  monitoring: Monitoring
+  nfs: NFS
+  nvmeof: NVMe-oF
+  osd: OSD
+  # RADOS as a whole: pools, placement groups, erasure coding, librados.
+  rados: RADOS
+  # RBD, librbd and rbd-mirror.
+  rbd: RBD
+  rgw: RGW
+  rook: Rook
+  security: Security
+  smb: SMB
+  telemetry: Telemetry

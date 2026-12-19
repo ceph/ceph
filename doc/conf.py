@@ -138,6 +138,7 @@ extensions = [
     'breathe',
     'ceph_commands',
     'ceph_releases',
+    'ceph_release_notes',
     'ceph_confval',
     'sphinxcontrib.mermaid',
     'sphinxcontrib.openapi',

@@ -134,6 +134,7 @@ After dev freeze
 ================
 
 - [x] create branch for new release
+- [ ] in the same step as the creation of the branch, on ``main``, run ``git rm --ignore-unmatch 'ReleaseNotes/next/*.yaml' 'ReleaseNotes/next/*.yml'`` and commit. These notes belong to the new release branch. See :ref:`dev-release-notes` for a late deletion.
 - [x] open the Branch Protection settings of the Ceph repo.  Duplicate settings to the new release branch.
 - [x] create vX.3.0 annotated tag on ``main`` so upgrades from new release to main are not wrongly considered downgrades.
 - [x] remove ``doc/releases/*.rst``. This should leave behind ``doc/releases/releases.yml`` which is used for doc building purposes. See also commit 33d63c3 ("doc: remove release notes for release branch") for details.
@@ -155,6 +156,8 @@ First stable release
 ====================
 
 - [x] src/ceph_release: change type `stable`
+- [ ] make sure that the tag commit has ``ReleaseNotes/release/vX.2.0.yaml``, and no note file in ``ReleaseNotes/next/``. The step that makes the tag commit runs ``ReleaseNotes/generate-release-doc.py release vX.2.0``. Then make the e-mail text and the blog Markdown with ``generate ReleaseNotes/release/vX.2.0.yaml``. See :ref:`dev-release-notes`.
+- [ ] after the tag, copy ``ReleaseNotes/release/vX.2.0.yaml`` to ``main`` with ``ReleaseNotes/generate-release-doc.py import vX.2.0``, and add ``.. ceph-release-notes:: vX.2.0`` to ``doc/releases/<name>.rst``. See :ref:`dev-release-notes`.
 - [x] generate new object corpus for encoding/decoding tests - see :doc:`corpus`
 - [x] src/cephadm/cephadmlib/constants.py: update `LATEST_STABLE_RELEASE`
 - [x] src/cephadm/cephadmlib/constants.py: set DEFAULT_IMAGE 'quay.io/ceph/ceph:vX' (e.g. v21 for Umbrella)
