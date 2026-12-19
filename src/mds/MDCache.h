@@ -102,6 +102,8 @@ enum {
   l_mdc_strays_reintegrated,
   // How many strays have been migrated?
   l_mdc_strays_migrated,
+  // How many stray migrations were not done, because the target rank stops?
+  l_mdc_strays_migration_deferred,
 
   // How many inode sizes currently being recovered
   l_mdc_num_recovering_processing,

@@ -14259,6 +14259,9 @@ void MDCache::register_perfcounters()
                         "Stray dentries reintegrated");
     pcb.add_u64_counter(l_mdc_strays_migrated, "strays_migrated",
                         "Stray dentries migrated");
+    pcb.add_u64_counter(l_mdc_strays_migration_deferred,
+                        "strays_migration_deferred",
+                        "Stray dentries not migrated to a stopping rank");
 
     // low prio internal request stats
     pcb.add_u64_counter(l_mdss_ireq_quiesce_path, "ireq_quiesce_path",
