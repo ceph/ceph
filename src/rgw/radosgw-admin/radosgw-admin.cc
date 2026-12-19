@@ -292,7 +292,7 @@ void usage()
   cout << "  pools list                       list placement active set\n";
   cout << "  policy                           read bucket/object policy\n";
   cout << "  log list                         list log objects\n";
-  cout << "  log show                         dump a log from specific object or (bucket + date + bucket-id)\n";
+  cout << "  log show                         dump a log from --object or --date [--bucket] [--bucket-id]\n";
   cout << "                                   (NOTE: required to specify formatting of date to \"YYYY-MM-DD-hh\")\n";
   cout << "  log rm                           remove log object\n";
   cout << "  usage show                       show usage (by user, by bucket, date range)\n";
@@ -8223,8 +8223,8 @@ try
   }
 
   if (opt_cmd == OPT::LOG_SHOW || opt_cmd == OPT::LOG_RM) {
-    if (object.empty() && (date.empty() || bucket_name.empty() || bucket_id.empty())) {
-      cerr << "specify an object or a date, bucket and bucket-id" << std::endl;
+    if (object.empty() && date.empty()) {
+      cerr << "specify --object, or --date (with optional --bucket and --bucket-id)" << std::endl;
       exit(1);
     }
 

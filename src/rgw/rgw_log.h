@@ -314,3 +314,7 @@ void rgw_log_usage_init(CephContext* cct, rgw::sal::Driver* driver);
 void rgw_log_usage_finalize();
 void rgw_format_ops_log_entry(struct rgw_log_entry& entry,
 			      ceph::Formatter *formatter);
+std::string render_log_object_name(const std::string& format,
+				   struct tm *dt,
+				   const std::string& bucket_id,
+				   const std::string& bucket_name);
