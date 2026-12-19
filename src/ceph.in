@@ -619,9 +619,9 @@ def do_command(parsed_args, target, cmdargs, sigdict, inbuf, verbose):
                 # Don't print here if it's not a polling command
                 break
             if ret:
-                ret = abs(ret)
-                print('Error: {0} {1}'.format(ret, errno.errorcode.get(ret, 'Unknown')),
-                        file=sys.stderr)
+                # leave the error to the caller, which prints it as
+                # "Error <errno>: <outs>" like any other failed command and
+                # exits with that errno
                 break
             if outbuf:
                 print(outbuf.decode('utf-8'))
@@ -633,8 +633,8 @@ def do_command(parsed_args, target, cmdargs, sigdict, inbuf, verbose):
         except KeyboardInterrupt:
             print('Interrupted')
             return errno.EINTR, '', ''
-    if ret == errno.ETIMEDOUT:
-        ret = -ret
+    if abs(ret) == errno.ETIMEDOUT:
+        ret = -errno.ETIMEDOUT
         if not outs:
             outs = ("Connection timed out. Please check the client's " +
                     "permission and connection.")
