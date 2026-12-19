@@ -2490,7 +2490,6 @@ void Migrator::export_finish(CDir *dir)
     }
   }
   it->second.moved_caps.clear();
-  num_dentries += it->second.num_moved;
   finished.insert(finished.end(), it->second.moved_waiters.begin(),
                   it->second.moved_waiters.end());
   it->second.moved_waiters.clear();
@@ -2545,6 +2544,7 @@ void Migrator::export_finish(CDir *dir)
   mdcache->show_subtrees();
   audit();
 
+  // moved dentries left this cache: counting them would trim as many others
   mdcache->trim(num_dentries); // try trimming exported dentries
 
   // send pending import_maps?
