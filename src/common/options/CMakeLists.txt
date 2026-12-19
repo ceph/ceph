@@ -1,4 +1,4 @@
-set(common_options_srcs build_options.cc)
+set(generated_options_srcs)
 set(legacy_options_headers)
 set(options_yamls)
 
@@ -38,9 +38,10 @@ function(add_options name)
       --output ${cc_file}
       --legacy ${h_file}
       --name ${name}
-      DEPENDS ${yaml_file})
-  list(APPEND common_options_srcs ${cc_file})
-  set(common_options_srcs ${common_options_srcs} PARENT_SCOPE)
+    DEPENDS ${yaml_file} ${CMAKE_CURRENT_SOURCE_DIR}/y2c.py
+    VERBATIM)
+  list(APPEND generated_options_srcs ${cc_file})
+  set(generated_options_srcs ${generated_options_srcs} PARENT_SCOPE)
   list(APPEND legacy_options_headers ${h_file})
   set(legacy_options_headers ${legacy_options_headers} PARENT_SCOPE)
 endfunction()
@@ -104,12 +105,14 @@ if(WITH_RADOSGW_LUA_PACKAGES)
 endif()
 add_options(rgw)
 
-add_library(common-options-objs OBJECT
-  ${common_options_srcs})
+add_custom_target(generate-options
+  DEPENDS ${generated_options_srcs} ${legacy_options_headers})
+
 add_library(legacy-option-headers INTERFACE)
-target_sources(legacy-option-headers
-  PRIVATE
-    ${legacy_options_headers})
+add_dependencies(legacy-option-headers generate-options)
+
+add_library(common-options-objs OBJECT build_options.cc ${generated_options_srcs})
+target_link_libraries(common-options-objs PRIVATE legacy-option-headers)
 
 include(AddCephTest)
 add_ceph_test(validate-options
