@@ -77,8 +77,11 @@ public:
   ~Mgr();
   void shutdown();
 
+  // True only once every module has finished loading.
   bool is_initialized() const {return initialized;}
-  bool exceeded_initialization_expiration();
+  // True once module loading has overrun `mgr_module_load_expiration`. Does
+  // not imply is_initialized() - the modules are still pending.
+  bool exceeded_initialization_expiration() const;
   entity_addrvec_t get_server_addrs() const {
     return server.get_myaddrs();
   }
