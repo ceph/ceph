@@ -157,11 +157,12 @@ Clients must request new temporary credentials.
 Examples
 ========
 
-#. In order to get the example to work, make sure that the user ``TESTER`` has the ``roles`` capability assigned:
+#. In order to get the example to work, make sure that the user ``TESTER`` has
+   the ``roles`` and ``oidc-provider`` capabilities assigned:
 
    .. prompt:: bash #
 
-    radosgw-admin caps add --uid="TESTER" --caps="roles=*"
+    radosgw-admin caps add --uid="TESTER" --caps="roles=*;oidc-provider=*"
 
 #. The following is an example of the AssumeRole API call, which shows steps to create a role, assign a policy to it
    (that allows access to S3 resources), assuming a role to get temporary credentials and accessing S3 resources using

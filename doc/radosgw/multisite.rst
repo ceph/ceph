@@ -324,13 +324,19 @@ Delete Default Zonegroup and Zone
       no data. DO NOT DELETE the ``default`` pools if you are already using
       them to store data.
 
+   Pool deletion is disabled by default. To delete the pools, first set
+   :confval:`mon_allow_pool_delete` to ``true``, and set it back to ``false``
+   afterward:
+
    .. prompt:: bash #
    
+      ceph config set mon mon_allow_pool_delete true
       ceph osd pool rm default.rgw.control default.rgw.control --yes-i-really-really-mean-it
       ceph osd pool rm default.rgw.data.root default.rgw.data.root --yes-i-really-really-mean-it
       ceph osd pool rm default.rgw.gc default.rgw.gc --yes-i-really-really-mean-it
       ceph osd pool rm default.rgw.log default.rgw.log --yes-i-really-really-mean-it
       ceph osd pool rm default.rgw.users.uid default.rgw.users.uid --yes-i-really-really-mean-it
+      ceph config set mon mon_allow_pool_delete false
 
 Create a System User
 --------------------
@@ -492,15 +498,20 @@ Delete the default zone if needed:
 
    radosgw-admin zone delete --rgw-zone=default
 
-Finally, delete the default pools in your Ceph storage cluster if needed:
+Finally, delete the default pools in your Ceph storage cluster if needed. Pool
+deletion is disabled by default. To delete the pools, first set
+:confval:`mon_allow_pool_delete` to ``true``, and set it back to ``false``
+afterward:
 
 .. prompt:: bash #
 
+   ceph config set mon mon_allow_pool_delete true
    ceph osd pool rm default.rgw.control default.rgw.control --yes-i-really-really-mean-it
    ceph osd pool rm default.rgw.data.root default.rgw.data.root --yes-i-really-really-mean-it
    ceph osd pool rm default.rgw.gc default.rgw.gc --yes-i-really-really-mean-it
    ceph osd pool rm default.rgw.log default.rgw.log --yes-i-really-really-mean-it
    ceph osd pool rm default.rgw.users.uid default.rgw.users.uid --yes-i-really-really-mean-it
+   ceph config set mon mon_allow_pool_delete false
    
 Updating the Ceph Configuration File
 ------------------------------------
@@ -548,7 +559,7 @@ the following form:
 
 .. prompt:: bash #
 
-   ceph orch apply rgw <name> --realm=<realm> --zone=<zone> --placement --port
+   ceph orch apply rgw <name> --realm=<realm> --zone=<zone> --placement="<num-daemons> [<host1> ...]" --port=<port>
 
 Checking Synchronization Status
 -------------------------------
@@ -1614,7 +1625,7 @@ instance.
 +-------------------------------------+-----------------------------------+---------+-----------------------+
 | ``rgw_zone_root_pool``              | The root pool for the zone.       | String  | ``.rgw.root``         |
 +-------------------------------------+-----------------------------------+---------+-----------------------+
-| ``rgw_default_zone_group_info_oid`` | The OID for storing the default   | String  | ``default.zonegroup`` |
+| ``rgw_default_zonegroup_info_oid``  | The OID for storing the default   | String  | ``default.zonegroup`` |
 |                                     | zonegroup. We do not recommend    |         |                       |
 |                                     | changing this setting.            |         |                       |
 +-------------------------------------+-----------------------------------+---------+-----------------------+

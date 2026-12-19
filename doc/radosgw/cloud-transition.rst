@@ -350,6 +350,11 @@ For example:
                                               --storage-class CLOUDTIER \
                                               --tier-config-rm=target_path
 
+.. warning:: Objects already transitioned to a cloud storage class cannot be
+   restored after the storage class is removed, and lifecycle rules that
+   transition objects to it fail. Remove a cloud storage class only when no
+   object and no lifecycle rule uses it.
+
 The storage class can be removed using the following command:
 
 .. prompt:: bash #
