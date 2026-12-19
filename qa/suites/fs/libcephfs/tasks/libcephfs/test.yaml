@@ -16,3 +16,8 @@ tasks:
     clients:
       client.0:
         - libcephfs/test.sh
+    env:
+      # number of files LibCephFS.DirLs creates (random otherwise). Needs
+      # to be above split size * mds_bal_fragment_fast_factor so that the
+      # directory always gets split for the dir_split check.
+      LIBCEPHFS_RAND: "1024"
