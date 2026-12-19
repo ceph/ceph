@@ -259,6 +259,9 @@ MESSAGE(MExportCaps)
 #include "messages/MExportCapsAck.h"
 MESSAGE(MExportCapsAck)
 
+#include "messages/MExportCapsCancel.h"
+MESSAGE(MExportCapsCancel)
+
 #include "messages/MExportDir.h"
 MESSAGE(MExportDir)
 
