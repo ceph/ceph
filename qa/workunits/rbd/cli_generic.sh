@@ -2032,6 +2032,7 @@ test_tasks_removed_pool() {
     for i in {1..5}; do
         ceph rbd task add flatten rbd2/dummy$i
     done
+    test "$(ceph rbd task list)" != "[]"
     ceph osd pool delete rbd2 rbd2 --yes-i-really-really-mean-it
 
     # queue flatten on another image and check that it completes
