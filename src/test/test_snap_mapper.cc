@@ -1009,6 +1009,54 @@ TEST_F(SnapMapperTest, CheckRawKeyFormat) {
   }
 }
 
+// Which keys belong to the objects of a PG? (the keys are the ones
+// verified by CheckObjectKeyFormat and CheckRawKeyFormat, above)
+TEST(SnapMapperKeys, KeyOfObjects) {
+  // the object: pool 20, hash 0x01234567, on shard 1
+  const std::string object_key{
+    "OBJ_.1_0000000000000014.76543210.14.test%uobject.."};
+  const std::string raw_key{
+    "SNA_20_0000000000000019_.1_0000000000000014.76543210.14.test%uobject.."};
+  const shard_id_t shard{1};
+
+  // <split bits, PG seed, is the object in that PG?>
+  const std::vector<std::tuple<uint32_t, uint32_t, bool>> pgs({
+      {0, 0x0, true},
+      {4, 0x7, true},
+      {4, 0x3, false},
+      {5, 0x07, true},   // a parent PG, after a split ...
+      {5, 0x17, false},  // ... and its child
+      {6, 0x27, true},
+      {6, 0x07, false}
+    });
+  for (const auto& [bits, seed, expected] : pgs) {
+    const auto prefixes =
+      SnapMapper::make_object_prefixes(bits, seed, 20, shard);
+    EXPECT_EQ(expected, SnapMapper::is_key_under_prefixes(object_key, prefixes))
+      << "bits " << bits << " seed " << seed;
+    EXPECT_EQ(expected, SnapMapper::is_key_under_prefixes(raw_key, prefixes))
+      << "bits " << bits << " seed " << seed;
+  }
+
+  // another shard, or another pool
+  EXPECT_FALSE(SnapMapper::is_key_under_prefixes(
+    raw_key, SnapMapper::make_object_prefixes(4, 0x7, 20, shard_id_t{2})));
+  EXPECT_FALSE(SnapMapper::is_key_under_prefixes(
+    raw_key, SnapMapper::make_object_prefixes(
+      4, 0x7, 20, shard_id_t::NO_SHARD)));
+  EXPECT_FALSE(SnapMapper::is_key_under_prefixes(
+    object_key, SnapMapper::make_object_prefixes(4, 0x7, 21, shard)));
+
+  // not the keys of an object
+  const auto prefixes = SnapMapper::make_object_prefixes(0, 0, 20, shard);
+  EXPECT_FALSE(SnapMapper::is_key_under_prefixes("", prefixes));
+  EXPECT_FALSE(SnapMapper::is_key_under_prefixes("SNA_20", prefixes));
+  EXPECT_FALSE(SnapMapper::is_key_under_prefixes(
+    "SNA_20_000000000000019_.1_0000000000000014.76543210.14.o..", prefixes));
+  EXPECT_FALSE(SnapMapper::is_key_under_prefixes(
+    "PSN__20_0000000000000019", prefixes));
+}
+
 // Check make_purged_snap_key against current format to detect accidental changes
 // in encoding
 TEST_F(SnapMapperTest, CheckMakePurgedSnapKeyFormat) {
