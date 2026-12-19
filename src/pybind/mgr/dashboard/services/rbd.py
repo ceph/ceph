@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 # pylint: disable=unused-argument
 import errno
+import json
 import logging
 import math
 from enum import IntEnum
@@ -45,16 +46,36 @@ class MIRROR_IMAGE_MODE(IntEnum):
     snapshot = rbd.RBD_MIRROR_IMAGE_MODE_SNAPSHOT
 
 
-def _rbd_support_command(prefix: str, **kwargs):
-    # Go through the rbd_support CLI commands rather than calling the
-    # module's methods with mgr.remote(): the commands are a stable
-    # interface across releases, and a non-zero return code (e.g. EAGAIN
-    # while rbd_support is still starting up) is raised here instead of
-    # being handed back in a tuple that the callers never checked.
+# the rbd_support methods behind the commands the dashboard runs
+_RBD_SUPPORT_METHODS = {
+    'rbd mirror snapshot schedule add': 'mirror_snapshot_schedule_add',
+    'rbd mirror snapshot schedule remove': 'mirror_snapshot_schedule_remove',
+    'rbd mirror snapshot schedule list': 'mirror_snapshot_schedule_list',
+    'rbd mirror snapshot schedule status': 'mirror_snapshot_schedule_status',
+}
+
+
+def _rbd_support_command(prefix: str, to_json: bool = True, **kwargs):
+    # rbd_support limits these commands to the pools and namespaces of the
+    # client's Manager caps. Sent through a monitor, a command reaches it with
+    # the monitor's session, which has no Manager caps, and is refused, so
+    # call the method behind the command with mgr.remote(): such a call has
+    # no client to limit. A non-zero return code (e.g. EAGAIN while
+    # rbd_support is still starting up) is raised here.
+    kwargs = {k: v for k, v in kwargs.items() if v is not None}
     try:
-        return CephService.send_command('mon', prefix, **kwargs)
-    except SendCommandError as e:
+        r, outb, outs = mgr.remote('rbd_support', _RBD_SUPPORT_METHODS[prefix], **kwargs)
+    except (ImportError, RuntimeError) as e:
         raise DashboardException(e, component='rbd_support')
+    if r != 0:
+        raise DashboardException(SendCommandError(outs, prefix, kwargs, r),
+                                 component='rbd_support')
+    if not to_json:
+        return outb
+    try:
+        return json.loads(outb or outs)
+    except ValueError:
+        return outb
 
 
 def format_bitmask(features):
