@@ -20,6 +20,7 @@
 #include "test/librados_test_stub/MockTestMemIoCtxImpl.h"
 #include "test/librbd/mock/MockImageCtx.h"
 #include "test/librbd/test_support.h"
+#include <memory>
 
 namespace librbd {
 namespace {
@@ -591,10 +592,19 @@ TEST_F(TestMockDeepCopyObjectCopyRequest, ReadError) {
   expect_test_features(mock_dst_image_ctx);
   expect_get_object_count(mock_dst_image_ctx);
 
+  SnapMap snap_map;
+  util::compute_snap_map(mock_dst_image_ctx.cct, 0, CEPH_NOSNAP,
+                         m_dst_snap_ids, m_snap_seqs, &snap_map);
+  auto shared_snap_map = std::make_shared<const SnapMap>(std::move(snap_map));
+  std::weak_ptr<const SnapMap> weak_snap_map = shared_snap_map;
+
   C_SaferCond ctx;
-  MockObjectCopyRequest *request = create_request(mock_src_image_ctx,
-                                                  mock_dst_image_ctx, 0,
-                                                  CEPH_NOSNAP, 0, 0, &ctx);
+  expect_get_object_name(mock_dst_image_ctx);
+  auto request = MockObjectCopyRequest::create(
+    &mock_src_image_ctx, &mock_dst_image_ctx, 0, 0, shared_snap_map, 0, 0,
+    nullptr, &ctx);
+  shared_snap_map.reset();
+  EXPECT_FALSE(weak_snap_map.expired());
 
   InSequence seq;
   expect_list_snaps(mock_src_image_ctx, 0);
@@ -603,6 +613,7 @@ TEST_F(TestMockDeepCopyObjectCopyRequest, ReadError) {
 
   request->send();
   ASSERT_EQ(-EINVAL, ctx.wait());
+  EXPECT_TRUE(weak_snap_map.expired());
 }
 
 TEST_F(TestMockDeepCopyObjectCopyRequest, WriteError) {

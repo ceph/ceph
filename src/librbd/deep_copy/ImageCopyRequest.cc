@@ -12,6 +12,7 @@
 #include "osdc/Striper.h"
 
 #include <shared_mutex> // for std::shared_lock
+#include <utility>
 
 #define dout_subsys ceph_subsys_rbd
 #undef dout_prefix
@@ -52,18 +53,20 @@ ImageCopyRequest<I>::ImageCopyRequest(I *src_image_ctx, I *dst_image_ctx,
 
 template <typename I>
 void ImageCopyRequest<I>::send() {
+  SnapMap snap_map;
   m_dst_image_ctx->image_lock.lock_shared();
   util::compute_snap_map(m_dst_image_ctx->cct, m_src_snap_id_start,
                          m_src_snap_id_end, m_dst_image_ctx->snaps, m_snap_seqs,
-                         &m_snap_map);
+                         &snap_map);
   m_dst_image_ctx->image_lock.unlock_shared();
 
-  if (m_snap_map.empty()) {
+  if (snap_map.empty()) {
     lderr(m_cct) << "failed to map snapshots within boundary" << dendl;
     finish(-EINVAL);
     return;
   }
 
+  m_snap_map = std::make_shared<const SnapMap>(std::move(snap_map));
   compute_diff();
 }
 
