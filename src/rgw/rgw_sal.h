@@ -468,6 +468,20 @@ class Driver {
                                  std::string_view marker,
                                  uint32_t max_items,
                                  UserList& listing) = 0;
+    /** Add a user entry to a group's member index. */
+    virtual int add_group_user(const DoutPrefixProvider* dpp,
+                               optional_yield y,
+                               std::string_view group_id,
+                               const RGWUserInfo& user) {
+      return -ENOTSUP;
+    }
+    /** Remove a user entry from a group's member index. */
+    virtual int remove_group_user(const DoutPrefixProvider* dpp,
+                                  optional_yield y,
+                                  std::string_view group_id,
+                                  std::string_view user_name) {
+      return -ENOTSUP;
+    }
     /** Count the number of groups belonging to the given account. */
     virtual int count_account_groups(const DoutPrefixProvider* dpp,
                                      optional_yield y,

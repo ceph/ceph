@@ -345,6 +345,22 @@ int FilterDriver::list_group_users(const DoutPrefixProvider* dpp,
   return next->list_group_users(dpp, y, tenant, id, marker, max_items, listing);
 }
 
+int FilterDriver::add_group_user(const DoutPrefixProvider* dpp,
+                                 optional_yield y,
+                                 std::string_view group_id,
+                                 const RGWUserInfo& user)
+{
+  return next->add_group_user(dpp, y, group_id, user);
+}
+
+int FilterDriver::remove_group_user(const DoutPrefixProvider* dpp,
+                                    optional_yield y,
+                                    std::string_view group_id,
+                                    std::string_view user_name)
+{
+  return next->remove_group_user(dpp, y, group_id, user_name);
+}
+
 int FilterDriver::count_account_groups(const DoutPrefixProvider* dpp,
                                        optional_yield y,
                                        std::string_view account_id,
