@@ -59,6 +59,7 @@ everything else about setting options, see :ref:`configuring-ceph`.
 .. confval:: mds_bal_fragment_interval
 .. confval:: mds_bal_fragment_fast_factor
 .. confval:: mds_bal_fragment_size_max
+.. confval:: mds_bal_fragment_root
 .. confval:: mds_bal_idle_threshold
 .. confval:: mds_replay_interval
 .. confval:: mds_min_caps_per_client
