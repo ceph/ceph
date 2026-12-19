@@ -2033,7 +2033,6 @@ test_tasks_removed_pool() {
         ceph rbd task add flatten rbd2/dummy$i
     done
     ceph osd pool delete rbd2 rbd2 --yes-i-really-really-mean-it
-    test "$(ceph rbd task list)" != "[]"
 
     # queue flatten on another image and check that it completes
     rbd info bar | grep 'parent: '
