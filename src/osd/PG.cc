@@ -2034,6 +2034,22 @@ bool PG::can_discard_op(OpRequestRef& op)
     // changed since the send epoch, we got it, and we're primary, it won't
     // have resent even if the interval did change as it sent it to the primary
     // (us).
+    //
+    // Clients resend on an interval change only if they see one: if only the
+    // up set changed, neither the Objecter nor the kernel client does, and
+    // the read would hang.  Tell the client to go to the primary.  If it did
+    // resend, it ignores this reply, because the attempt does not match; the
+    // attempt is only known once the message is decoded completely.
+    dout(7) << __func__ << " replica read sent in " << m->get_map_epoch()
+	    << ", before the interval since "
+	    << info.history.same_interval_since
+	    << ", failing with EAGAIN " << *m << dendl;
+    auto nm = static_cast<MOSDOp*>(op->get_nonconst_req());
+    if (nm->finish_decode()) {
+      op->reset_desc();
+      nm->clear_payload();
+    }
+    osd->reply_op_error(op, -EAGAIN);
     return true;
   }
 
