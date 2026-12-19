@@ -4,6 +4,7 @@ but also a compounded ("single call") helper to do them in order. Some plugins
 may want to change some part of the process, while others might want to consume
 the single-call helper
 """
+import base64
 import os
 import logging
 import json
@@ -27,9 +28,9 @@ def create_key():
 
 def write_keyring(osd_id, secret, keyring_name='keyring', name=None):
     """
-    Create a keyring file with the ``ceph-authtool`` utility. Constructs the
-    path over well-known conventions for the OSD, and allows any other custom
-    ``name`` to be set.
+    Create a keyring file holding the key ``secret`` for ``name``. Constructs
+    the path over well-known conventions for the OSD, and allows any other
+    custom ``name`` to be set.
 
     :param osd_id: The ID for the OSD to be used
     :param secret: The key to be added as (as a string)
@@ -41,14 +42,20 @@ def write_keyring(osd_id, secret, keyring_name='keyring', name=None):
     osd_keyring = '/var/lib/ceph/osd/%s-%s/%s' % (conf.cluster, osd_id, keyring_name)
     name = name or 'osd.%s' % str(osd_id)
     mlogger.info(f'Creating keyring file for {name}')
-    process.call(
-        [
-            'ceph-authtool', osd_keyring,
-            '--create-keyring',
-            '--name', name,
-            '--add-key', secret
-        ],
-        logfile_verbose=False)
+    try:
+        key = base64.b64decode(secret, validate=True)
+    except ValueError:
+        key = b''
+    if not key:
+        raise RuntimeError('Unable to decode the key for %s' % name)
+    # This is the text that ceph-authtool --create-keyring --add-key writes,
+    # opened as it opens the file. It is not made by ceph-authtool because
+    # that takes the key on its command line, which any local user can read
+    # while it runs.
+    fd = os.open(osd_keyring,
+                 os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_CLOEXEC, 0o600)
+    with os.fdopen(fd, 'w') as keyring:
+        keyring.write('[%s]\n\tkey = %s\n' % (name, secret))
     system.chown(osd_keyring)
 
 

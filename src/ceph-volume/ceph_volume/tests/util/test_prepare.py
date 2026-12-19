@@ -1,3 +1,5 @@
+import os
+import stat
 import pytest
 from textwrap import dedent
 import json
@@ -45,6 +47,65 @@ class TestOSDIDAvailable(object):
         monkeypatch.setattr('ceph_volume.process.call', lambda *a, **kw: (stdout, '', 0))
         result = prepare.osd_id_available(0)
         assert result
+
+
+class TestWriteKeyring(object):
+
+    # base64 of a well-formed key: type 1, 16 bytes of secret
+    KEY = 'AQAAAAAAAAAAABAAc3ludGhldGljLWtleS0wMQ=='
+
+    @pytest.fixture
+    def written(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(conf, 'cluster', 'ceph')
+        commands = []
+        chowned = []
+
+        def call(command, **kw):
+            commands.append(command)
+            return [], [], 0
+
+        monkeypatch.setattr('ceph_volume.process.call', call)
+        monkeypatch.setattr(system, 'chown', lambda path, **kw: chowned.append(path))
+        real_open = prepare.os.open
+
+        def os_open(path, flags, mode=0o777, **kw):
+            # the OSD directory is replaced by tmp_path
+            if path.startswith('/var/lib/ceph/osd/ceph-1/'):
+                path = str(tmp_path / os.path.basename(path))
+            return real_open(path, flags, mode, **kw)
+
+        monkeypatch.setattr(prepare.os, 'open', os_open)
+        return commands, chowned, tmp_path
+
+    @pytest.mark.parametrize('kwargs, keyring_name, name', [
+        ({}, 'keyring', 'osd.1'),
+        ({'keyring_name': 'lockbox.keyring', 'name': 'client.osd-lockbox.fsid'},
+         'lockbox.keyring', 'client.osd-lockbox.fsid'),
+    ])
+    def test_key_is_not_on_a_command_line(self, written, kwargs, keyring_name, name):
+        commands, chowned, tmp_path = written
+        prepare.write_keyring('1', self.KEY, **kwargs)
+        assert [c for c in commands if any(self.KEY in arg for arg in c)] == []
+        keyring = tmp_path / keyring_name
+        assert keyring.read_text() == '[%s]\n\tkey = %s\n' % (name, self.KEY)
+        assert stat.S_IMODE(keyring.stat().st_mode) == 0o600
+        assert chowned == ['/var/lib/ceph/osd/ceph-1/%s' % keyring_name]
+
+    def test_replaces_the_contents_of_an_existing_keyring(self, written):
+        commands, chowned, tmp_path = written
+        (tmp_path / 'keyring').write_text('[osd.1]\n\tkey = an older, longer key\n')
+        prepare.write_keyring('1', self.KEY)
+        assert (tmp_path / 'keyring').read_text() == '[osd.1]\n\tkey = %s\n' % self.KEY
+
+    @pytest.mark.parametrize('secret', [
+        '', 'not a key', KEY + '\n\tcaps mon = "allow *"', KEY[:-1]])
+    def test_refuses_key_that_does_not_decode(self, written, secret):
+        commands, chowned, tmp_path = written
+        with pytest.raises(RuntimeError):
+            prepare.write_keyring('1', secret)
+        assert commands == []
+        assert chowned == []
+        assert os.listdir(str(tmp_path)) == []
 
 
 class TestFormatDevice(object):
