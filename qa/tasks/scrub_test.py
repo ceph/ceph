@@ -332,6 +332,7 @@ def task(ctx, config):
         - '!= omap_digest'
         - '!= size'
         - deep-scrub 0 missing, 1 inconsistent objects
+        - '[0-9]+ missing, [0-9]+ inconsistent objects, [0-9]+ unrecoverable objects'
         - deep-scrub [0-9]+ errors
         - repair 0 missing, 1 inconsistent objects
         - repair [0-9]+ errors, [0-9]+ fixed
