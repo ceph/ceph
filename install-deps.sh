@@ -394,6 +394,7 @@ if [ x$(uname)x = xFreeBSDx ]; then
         textproc/libxml2 \
         textproc/xmlstarlet \
         textproc/jq \
+        textproc/py-markdown-it-py \
         textproc/py-sphinx \
         emulators/fuse \
         java/junit \
