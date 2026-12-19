@@ -11,7 +11,7 @@ import { NfsClusterResourceSidebarComponent } from './nfs-cluster-resource-sideb
 import { NfsFormComponent } from './nfs-form/nfs-form.component';
 import { NFS_PAGE_HEADER } from './nfs.constants';
 
-export const nfsClusterChildRoutes: Routes = [
+const nfsClusterChildRoutes: Routes = [
   { path: '', component: NfsClusterComponent, data: { pageHeader: NFS_PAGE_HEADER } },
   {
     // Must stay ahead of :cluster_id so "create" is not treated as a cluster id.

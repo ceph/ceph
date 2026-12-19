@@ -1,6 +1,6 @@
 import { Component, Input, OnChanges } from '@angular/core';
 
-export type OverviewValue = string | number | boolean | null | undefined;
+type OverviewValue = string | number | boolean | null | undefined;
 
 export interface OverviewField {
   /* Human-readable label shown for the field. */

@@ -2,7 +2,7 @@ export interface Lifecycle {
   LifecycleConfiguration: LifecycleConfiguration;
 }
 
-export interface LifecycleConfiguration {
+interface LifecycleConfiguration {
   Rule: Rule[];
 }
 
@@ -14,13 +14,13 @@ export interface Rule {
   Filter?: Filter;
 }
 
-export interface Filter {
+interface Filter {
   And?: And;
   Prefix?: string;
   Tag?: Tag | Tag[];
 }
 
-export interface And {
+interface And {
   Prefix: string;
   Tag: Tag | Tag[];
 }
@@ -30,7 +30,7 @@ export interface Tag {
   Value: string;
 }
 
-export interface Transition {
+interface Transition {
   Days: string;
   StorageClass: string;
 }
