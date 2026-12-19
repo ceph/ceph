@@ -54,6 +54,26 @@ def _shell(ctx, cluster_name, remote, args, extra_cephadm_args=[], **kwargs):
     )
 
 
+def _dump_cluster_state(ctx, cluster_name):
+    """
+    Best-effort dump of cluster/orchestrator state to the teuthology log on
+    failure, before teardown disables cephadm and stops daemons. Never raises.
+    """
+    remote = getattr(ctx.ceph[cluster_name], 'bootstrap_remote', None)
+    if remote is None:
+        return
+    log.info('Dumping cluster state for debugging...')
+    for cmd in (['ceph', 'health', 'detail'],
+                ['ceph', '-s'],
+                ['ceph', 'orch', 'ls'],
+                ['ceph', 'orch', 'ps']):
+        try:
+            _shell(ctx, cluster_name, remote, ['timeout', '60'] + cmd,
+                   check_status=False)
+        except Exception:
+            log.exception(f'failed to run {" ".join(cmd)}')
+
+
 def _cephadm_remotes(ctx, log_excluded=False):
     out = []
     for remote, roles in ctx.cluster.remotes.items():
@@ -2163,6 +2183,17 @@ def task(ctx, config):
     log.info('Cluster image is %s' % ctx.ceph[cluster_name].image)
 
 
+    @contextlib.contextmanager
+    def dump_on_setup_failure():
+        # A later manager can fail during __enter__, before the task body runs.
+        try:
+            yield
+        except Exception:
+            if not setup_complete:
+                _dump_cluster_state(ctx, cluster_name)
+            raise
+
+    setup_complete = False
     with contextutil.nested(
             #if the cluster is already bootstrapped bypass corresponding methods
             lambda: _bypass() if (ctx.ceph[cluster_name].bootstrapped) \
@@ -2178,6 +2209,7 @@ def task(ctx, config):
                               else setup_ca_signed_keys(ctx, config),
             lambda: _bypass() if (ctx.ceph[cluster_name].bootstrapped) \
                               else ceph_bootstrap(ctx, config),
+            dump_on_setup_failure,
             lambda: crush_setup(ctx=ctx, config=config),
             lambda: ceph_mons(ctx=ctx, config=config),
             lambda: distribute_config_and_admin_keyring(ctx=ctx, config=config),
@@ -2199,12 +2231,23 @@ def task(ctx, config):
             lambda: watchdog_setup(ctx=ctx, config=config),
             lambda: conf_epoch(ctx=ctx, config=config),
     ):
+        setup_complete = True
         try:
             if config.get('wait-for-healthy', True):
                 healthy(ctx=ctx, config=config)
 
             log.info('Setup complete, yielding')
             yield
+
+        except Exception:
+            _dump_cluster_state(ctx, cluster_name)
+            raise
+
+        else:
+            # run_tasks records later task failures in the summary and can
+            # unwind this manager without passing an exception to yield.
+            if ctx.summary.get('success') is False:
+                _dump_cluster_state(ctx, cluster_name)
 
         finally:
             log.info('Teardown begin')
@@ -2238,7 +2281,7 @@ def task(ctx, config):
                             )
                             if r.exitstatus:
                                 log.warning("'ceph orch ps' command failed with error code {}. Stopping test...".format(r))
-                                return
+                                break
                             try:
                                 daemons = json.loads(r.stdout.getvalue())
                                 if not daemons:
