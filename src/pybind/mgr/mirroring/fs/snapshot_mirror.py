@@ -711,7 +711,7 @@ class FSSnapshotMirror:
                     try:
                         log.debug(f'cleaning up config-key for {peer_uuid}')
                         self.config_set(config_key)
-                    except:
+                    except Exception:
                         pass
                     raise Exception(-errno.EINVAL)
                 return 0, json.dumps({}), ''
@@ -788,7 +788,7 @@ class FSSnapshotMirror:
         try:
             token_str = base64.b64decode(token)
             token_dct = json.loads(token_str.decode('utf-8'))
-        except:
+        except (ValueError, json.JSONDecodeError, KeyError, UnicodeDecodeError):
             return -errno.EINVAL, '', 'failed to parse token'
         client_name = token_dct.pop('user')
         cluster_name = token_dct.pop('site_name')

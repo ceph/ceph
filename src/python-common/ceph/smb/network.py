@@ -15,7 +15,7 @@ def to_network(
 ) -> IPNetwork:
     """Parse and convert an IP address or IP network string into a network
     object so that calling code only needs to manage network objects (vs
-    seperate address and network objects). The input values may be for either
+    separate address and network objects). The input values may be for either
     IPv4 or IPv6.
     If the input value is an address rather than a network the resulting
     network object will have a prefixlen value equal to the length of the

@@ -1707,7 +1707,7 @@ def json_command(cluster,
             try:
                 osdtarg.valid(osdtarget)
                 target = ('osd', osdtarg.nameid)
-            except:
+            except Exception:
                 # use the target we were originally given
                 pass
         ret, outbuf, outs = send_command_retry(cluster,
