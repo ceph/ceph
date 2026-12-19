@@ -1054,6 +1054,14 @@ int RGWPutObj_ObjStore::get_data(bufferlist& bl)
 
     const auto read_len  = recv_body(s, bp.c_str(), cl);
     if (read_len < 0) {
+      // The beast frontend reports a peer that closed before the message
+      // finished as ECONNRESET. That is the same incomplete body
+      // RGWPutObj::execute reports as RequestTimeout when the read
+      // returns short without an error. Leaving it as ENOENT (the raw
+      // partial_message value) made S3 answer 404 NoSuchKey.
+      if (read_len == -ECONNRESET) {
+        return -ERR_REQUEST_TIMEOUT;
+      }
       return read_len;
     }
 
