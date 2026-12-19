@@ -624,9 +624,9 @@ def do_command(parsed_args, target, cmdargs, sigdict, inbuf, verbose):
                         file=sys.stderr)
                 break
             if outbuf:
-                print(outbuf.decode('utf-8'))
+                print(outbuf.decode('utf-8'), flush=True)
             if outs:
-                print(outs, file=sys.stderr)
+                print(outs, file=sys.stderr, flush=True)
             if parsed_args.period <= 0:
                 break
             sleep(parsed_args.period)
