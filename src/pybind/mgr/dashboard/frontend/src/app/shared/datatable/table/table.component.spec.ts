@@ -2,6 +2,7 @@ import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { FormsModule, ReactiveFormsModule } from '@angular/forms';
 import { By } from '@angular/platform-browser';
 import { BrowserAnimationsModule } from '@angular/platform-browser/animations';
+import { ActivatedRoute, Router } from '@angular/router';
 import { RouterTestingModule } from '@angular/router/testing';
 
 import { NgbDropdownModule, NgbTooltipModule } from '@ng-bootstrap/ng-bootstrap';
@@ -1057,6 +1058,135 @@ describe('TableComponent', () => {
       component.model.expandRow(3, true);
       expect(component.selection.selected).toEqual([component.data[2]]);
       expect(component.expanded).toEqual(component.data[3]);
+    });
+  });
+
+  describe('URL synchronization', () => {
+    let router: Router;
+    let route: any;
+
+    beforeEach(() => {
+      router = TestBed.inject(Router);
+      route = TestBed.inject(ActivatedRoute);
+      spyOn(router, 'navigate');
+
+      component.columns = [
+        { prop: 'a', name: 'Index', filterable: true, filterQueryParam: 'idx' },
+        { prop: 'c', name: 'Odd?', filterable: true, filterQueryParam: 'odd' }
+      ];
+      component.data = createFakeData(10);
+    });
+
+    it('should initialize search and column filters from query parameters', () => {
+      component.ngOnInit();
+      component.applyUrlParams({ idx: '3' });
+
+      const idxFilter = component.columnFilters.find((f) => f.column.name === 'Index');
+      expect(idxFilter?.value?.raw).toBe('3');
+      expect(component.rows.length).toBe(1);
+      expect(component.rows[0].a).toBe(3);
+    });
+
+    it('should update URL query parameters when a filter is submitted', () => {
+      component.ngOnInit();
+      const filter = component.columnFilters.find((f) => f.column.name === 'Index');
+      component.onChangeFilter('5', filter);
+      component.onSubmitFilter();
+
+      expect(router.navigate).toHaveBeenCalledWith(
+        [],
+        expect.objectContaining({
+          queryParams: expect.objectContaining({ idx: '5' }),
+          queryParamsHandling: 'merge',
+          replaceUrl: true
+        })
+      );
+    });
+
+    it('should update URL query parameters when a filter is removed', () => {
+      route.snapshot.queryParams = { idx: '5' };
+      component.ngOnInit();
+      const filter = component.columnFilters.find((f) => f.column.name === 'Index');
+      filter.value = { raw: '5', formatted: '5' };
+      component.onRemoveFilter({
+        isCustom: false,
+        id: 'std_Index',
+        name: 'Index',
+        value: '5',
+        original: filter
+      });
+
+      expect(router.navigate).toHaveBeenCalledWith(
+        [],
+        expect.objectContaining({
+          queryParams: expect.objectContaining({ idx: null }),
+          queryParamsHandling: 'merge',
+          replaceUrl: true
+        })
+      );
+    });
+
+    it('should clear URL query parameters when all filters are cleared', () => {
+      route.snapshot.queryParams = { idx: '5', odd: 'true' };
+      component.ngOnInit();
+      const filter = component.columnFilters.find((f) => f.column.name === 'Index');
+      filter.value = { raw: '5', formatted: '5' };
+      component.onClearFilters();
+
+      expect(router.navigate).toHaveBeenCalledWith(
+        [],
+        expect.objectContaining({
+          queryParams: expect.objectContaining({ idx: null, odd: null }),
+          queryParamsHandling: 'merge',
+          replaceUrl: true
+        })
+      );
+    });
+
+    it('should update URL query parameters when search is cleared', () => {
+      route.snapshot.queryParams = { search: 'test' };
+      component.ngOnInit();
+      component.search = 'test';
+      component.onClearSearch();
+
+      expect(router.navigate).toHaveBeenCalledWith(
+        [],
+        expect.objectContaining({
+          queryParams: expect.objectContaining({ search: null }),
+          queryParamsHandling: 'merge',
+          replaceUrl: true
+        })
+      );
+    });
+
+    it('should not update URL when urlSync is false', () => {
+      component.urlSync = false;
+      component.ngOnInit();
+      const filter = component.columnFilters.find((f) => f.column.name === 'Index');
+      component.onChangeFilter('5', filter);
+      component.onSubmitFilter();
+
+      expect(router.navigate).not.toHaveBeenCalled();
+    });
+    it('should not wipe incoming query parameters when data arrives before ngOnInit', () => {
+      // ngOnChanges() runs before ngOnInit() and calls updateFilter() with no filters yet.
+      component.updateFilter();
+      expect(router.navigate).not.toHaveBeenCalled();
+
+      component.ngOnInit();
+      component.applyUrlParams({ idx: '3' });
+      expect(component.columnFilters.find((f) => f.column.name === 'Index')?.value?.raw).toBe('3');
+    });
+
+    it('should filter rows and update totalDataLength in serverSide mode when column filter is applied', () => {
+      component.serverSide = true;
+      component.count = 10;
+      component.ngOnInit();
+      component.applyUrlParams({ idx: '3' });
+
+      expect(component.rows.length).toBe(1);
+      expect(component.rows[0].a).toBe(3);
+      expect(component.model.totalDataLength).toBe(1);
     });
   });
 });

@@ -1,5 +1,4 @@
 import { Component, Inject, OnDestroy, OnInit, TemplateRef, ViewChild } from '@angular/core';
-import { ActivatedRoute } from '@angular/router';
 
 import { Subscription } from 'rxjs';
 import { filter, first } from 'rxjs/operators';
@@ -57,6 +56,7 @@ export class ActiveAlertListComponent extends PrometheusListHelper implements On
     {
       name: $localize`State`,
       prop: 'status.state',
+      filterQueryParam: 'state',
       filterOptions: [$localize`All`, $localize`Active`, $localize`Suppressed`],
       filterInitValue: $localize`Active`,
       filterPredicate: (row, value) => {
@@ -69,6 +69,7 @@ export class ActiveAlertListComponent extends PrometheusListHelper implements On
     {
       name: $localize`Severity`,
       prop: 'labels.severity',
+      filterQueryParam: 'severity',
       filterOptions: [SeverityMap['all'], SeverityMap['warning'], SeverityMap['critical']],
       filterInitValue: SeverityMap['all'],
       filterPredicate: (row, value) => {
@@ -85,7 +86,6 @@ export class ActiveAlertListComponent extends PrometheusListHelper implements On
     private authStorageService: AuthStorageService,
     public prometheusAlertService: PrometheusAlertService,
     private urlBuilder: URLBuilderService,
-    private route: ActivatedRoute,
     private docService: DocService,
     @Inject(PrometheusService) prometheusService: PrometheusService
   ) {
@@ -202,18 +202,6 @@ export class ActiveAlertListComponent extends PrometheusListHelper implements On
       );
     });
     this.prometheusAlertService.getGroupedAlerts(true);
-    this.route.queryParams.subscribe((params) => {
-      const severity = params['severity'];
-      this.filters[1].filterInitValue = SeverityMap[severity];
-      if (params['search']) {
-        setTimeout(() => {
-          if (this.table) {
-            this.table.search = params['search'];
-            this.table.updateFilter();
-          }
-        });
-      }
-    });
   }
 
   ngOnDestroy() {

@@ -53,4 +53,38 @@ describe('OSDs page', () => {
       });
     });
   });
+
+  describe('URL-based filtering and table filter synchronization', () => {
+    it('should apply status filter from URL query parameter and filter rows', () => {
+      osds.navigateToWithParams('status=down');
+      osds.expectFilterTag('Status=down');
+      cy.location('hash').should('include', 'status=down');
+      osds.expectTableCount('total', 0);
+    });
+
+    it('should apply host filter from URL query parameter and show matching rows', () => {
+      osds.navigateToWithParams('host=cephalobox');
+      osds.expectFilterTag('Host=cephalobox');
+      cy.location('hash').should('include', 'host=cephalobox');
+      osds.getTableRows().should('have.length.gte', 1);
+    });
+
+    it('should support combined URL filters', () => {
+      osds.navigateToWithParams('status=up&device_class=hdd');
+      osds.expectFilterTag('Status=up');
+      osds.expectFilterTag('Device class=hdd');
+      cy.location('hash').should('include', 'status=up');
+      cy.location('hash').should('include', 'device_class=hdd');
+      osds.getTableRows().should('have.length.gte', 1);
+    });
+
+    it('should synchronize URL when clearing filters', () => {
+      osds.navigateToWithParams('status=down');
+      osds.expectFilterTag('Status=down');
+      osds.clearFilters();
+      cy.get('.filter-tags cds-tag-filter').should('not.exist');
+      cy.location('hash').should('not.include', 'status=down');
+      osds.getTableRows().should('have.length.gte', 1);
+    });
+  });
 });
