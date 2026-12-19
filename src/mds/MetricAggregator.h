@@ -90,6 +90,7 @@ private:
   void update_rank_perf_metrics(mds_rank_t rank, const RankPerfMetrics& metrics);
   void remove_rank_perf_metrics_for_rank(mds_rank_t rank);
 
+  bool remove_client_perf_counters(const entity_inst_t &client, mds_rank_t rank);
   void cull_metrics_for_rank(mds_rank_t rank);
 
   void ping_all_active_ranks();
