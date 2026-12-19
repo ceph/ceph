@@ -1688,14 +1688,15 @@ class FilesystemBase(MDSClusterBase):
         else:
             return True
 
-    def list_dirfrag(self, dir_ino):
+    def list_dirfrag(self, dir_ino, frag=0):
         """
         Read the named object and return the list of omap keys
 
+        :param frag: the encoded frag_t of the dirfrag, 0 for the root frag
         :return a list of 0 or more strings
         """
 
-        dirfrag_obj_name = "{0:x}.00000000".format(dir_ino)
+        dirfrag_obj_name = "{0:x}.{1:08x}".format(dir_ino, frag)
 
         try:
             key_list_str = self.radosmo(["listomapkeys", dirfrag_obj_name], stdout=StringIO())
