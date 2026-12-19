@@ -6090,9 +6090,9 @@ void MDCache::export_remaining_imported_caps()
     for (auto q = p->second.begin(); q != p->second.end(); ++q) {
       Session *session = mds->sessionmap.get_session(entity_name_t::CLIENT(q->first.v));
       if (session) {
-	// mark client caps stale.
+	// mark client caps stale; the client ignores an export of another cap id
 	auto stale = make_message<MClientCaps>(CEPH_CAP_OP_EXPORT, p->first,
-					       0, 0, 0,
+					       0, q->second.begin()->second.capinfo.cap_id, 0,
 					       mds->get_osd_epoch_barrier());
 	stale->set_cap_peer(0, 0, 0, -1, 0);
 	mds->send_message_client_counted(stale, q->first);
