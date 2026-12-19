@@ -1660,6 +1660,9 @@ protected:
   off_t last_ofs;
 
   std::string version_id;
+  // version of the source object that was copied, for
+  // x-amz-copy-source-version-id; empty if the source bucket isn't versioned
+  std::string copy_source_version_id;
   uint64_t olh_epoch;
 
   boost::optional<ceph::real_time> delete_at;
