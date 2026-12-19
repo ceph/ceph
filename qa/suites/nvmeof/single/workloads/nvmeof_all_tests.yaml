@@ -1,0 +1,130 @@
+watchdog:
+  daemon_timeout: 600
+
+tasks:
+- nvmeof:
+    installer: host.a
+    gw_image: default # "default" is the image cephadm defaults to; change to test specific nvmeof images, example "latest"
+    rbd:
+      pool_name: mypool
+      image_name_prefix: myimage
+    gateway_config:
+      subsystems_count: 3
+      namespaces_count: 20
+      cli_image: quay.io/ceph/nvmeof-cli:devel
+      create_mtls_secrets: true
+
+- cephadm.wait_for_service:
+    service: nvmeof.mypool.mygroup0
+    refresh: True
+
+- workunit:
+    no_coverage_and_limits: true
+    clients:
+      client.0:
+        - nvmeof/setup_subsystem.sh
+        - nvmeof/basic_tests.sh
+    env:
+      RBD_POOL: mypool
+      RBD_IMAGE_PREFIX: myimage
+      NVMEOF_NATIVE_CLI: 'true'
+
+# 1. nvmeof_cli_test
+# enable the SPDK cross namespace copy (CNC) feature, off by default, for cross_namespace_copy_test.sh
+- exec:
+    host.a:
+      - ceph orch ls nvmeof --export > /tmp/nvmeof-orig.yaml
+      - cp /tmp/nvmeof-orig.yaml /tmp/nvmeof-cnc.yaml
+      - "sed -i -e '/^  cnc_enable:/d' -e '/^  cnc_rate_limiter_bytes:/a\\  cnc_enable: true' /tmp/nvmeof-cnc.yaml"
+      - "grep -q '^  cnc_enable: true' /tmp/nvmeof-cnc.yaml"
+      - cat /tmp/nvmeof-cnc.yaml
+      - ceph orch ls
+      - ceph orch apply -i /tmp/nvmeof-cnc.yaml
+
+- nvmeof.redeploy_and_wait:
+    service: nvmeof.mypool.mygroup0
+
+- workunit:
+    no_coverage_and_limits: true
+    timeout: 60m
+    clients:
+      client.0:
+        - nvmeof/fio_test.sh --rbd_iostat
+      client.1:
+        - nvmeof/basic_tests.sh
+        - nvmeof/add_delete_test.sh
+        - nvmeof/cross_namespace_copy_test.sh
+        - nvmeof/controller_get_io_statistics_test.sh
+    env:
+      NVMEOF_POOL: mypool
+      RBD_POOL: mypool
+      IOSTAT_INTERVAL: '10'
+      RUNTIME: '120'
+      NEW_NAMESPACES_COUNT: '5'
+
+- workunit:
+    no_coverage_and_limits: true
+    timeout: 30m
+    clients:
+      client.2:
+        - nvmeof/auto_listener_test.sh
+
+# 2. nvmeof_mtls
+- workunit:
+    no_coverage_and_limits: true
+    timeout: 30m
+    clients:
+      client.0:
+        - nvmeof/mtls_test.sh
+
+# 3. nvmeof_scalability
+- workunit:
+    no_coverage_and_limits: true
+    timeout: 30m
+    clients:
+      client.0:
+        - nvmeof/fio_test.sh
+      client.3:
+        - nvmeof/scalability_test.sh nvmeof.a,nvmeof.b
+        - nvmeof/scalability_test.sh nvmeof.b,nvmeof.c,nvmeof.d
+        - nvmeof/scalability_test.sh nvmeof.b,nvmeof.c
+    env:
+      NVMEOF_POOL: mypool
+      RBD_POOL: mypool
+      SCALING_DELAYS: '100'
+      RUNTIME: '1200'
+
+# 4. nvmeof_stretch_cluster
+- workunit:
+    no_coverage_and_limits: true
+    timeout: 30m
+    clients:
+      client.0:
+        - nvmeof/stretch_cluster_test.sh
+    env:
+      RBD_POOL: mypool
+
+# 5. nvmeof thrash
+- nvmeof.thrash:
+    checker_host: 'client.0'
+    switch_thrashers: True
+
+- mon_thrash:
+    revive_delay: 60
+    thrash_delay: 60
+    thrash_many: true
+    switch_thrashers: True
+    logger: '[nvmeof.thrasher.mon_thrasher]'
+
+- workunit:
+    no_coverage_and_limits: true
+    timeout: 60m
+    clients:
+      client.0:
+        - nvmeof/fio_test.sh --random_devices 32
+    env:
+      RBD_POOL: mypool
+      NVMEOF_POOL: mypool
+      NVMEOF_GROUP: mygroup0
+      IOSTAT_INTERVAL: '10'
+      RUNTIME: '1200'

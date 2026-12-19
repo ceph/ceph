@@ -253,6 +253,7 @@ echo "[nvmeof.add_delete] Host add/delete testing passed!"
 
 echo "[nvmeof.add_delete] Connected host deletion testing.."
 
+ensure_hostnqn_file
 LOCAL_HOST_NQN=$(cat /etc/nvme/hostnqn)
 dummy_subsystem_nqn="${NVMEOF_SUBSYSTEMS_PREFIX}dummy1"
 
