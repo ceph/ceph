@@ -984,6 +984,19 @@ MDSCacheObject *MDCache::get_object(const MDSCacheObjectInfo &info)
 }
 
 
+bool MDCache::allows_root_dirfrags() const
+{
+  return mds->mdsmap->compat.incompat.contains(MDS_FEATURE_INCOMPAT_ROOT_DIRFRAGS);
+}
+
+mds_rank_t MDCache::get_root_export_pin() const
+{
+  const mds_rank_t root_rank = mds->mdsmap->get_root();
+  if (mds->get_nodeid() != root_rank)
+    return root_rank;
+  return MDS_RANK_NONE;
+}
+
 void MDCache::queue_root_journal_flush(std::string_view reason)
 {
   if (!g_conf().get_val<bool>("mds_flush_journal_after_root_fragment")) {
@@ -12628,8 +12641,10 @@ bool MDCache::can_fragment(CInode *diri, const std::vector<CDir*>& dirs)
       return false;
     }
   }
-  if (diri->ino() == CEPH_INO_ROOT) {
-    dout(7) << "can_fragment: i won't fragment root direcory" << dendl;
+  if (diri->is_root() && !allows_root_dirfrags()) {
+    dout(7) << "can_fragment: i won't fragment root directory: the file "
+               "system does not have the incompat feature "
+            << MDS_FEATURE_INCOMPAT_ROOT_DIRFRAGS << dendl;
     return false;
   }
 

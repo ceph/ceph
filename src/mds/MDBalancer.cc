@@ -95,6 +95,7 @@ MDBalancer::MDBalancer(MDSRank *m, Messenger *msgr, MonClient *monc) :
   bal_fragment_dirs = g_conf().get_val<bool>("mds_bal_fragment_dirs");
   bal_fragment_fast_factor = g_conf().get_val<double>("mds_bal_fragment_fast_factor");
   bal_fragment_interval = g_conf().get_val<int64_t>("mds_bal_fragment_interval");
+  bal_fragment_root = g_conf().get_val<bool>("mds_bal_fragment_root");
   bal_interval = g_conf().get_val<int64_t>("mds_bal_interval");
   bal_max_until = g_conf().get_val<int64_t>("mds_bal_max_until");
   bal_merge_size = g_conf().get_val<int64_t>("mds_bal_merge_size");
@@ -121,6 +122,8 @@ void MDBalancer::handle_conf_change(const std::set<std::string>& changed, const 
     bal_fragment_fast_factor = g_conf().get_val<double>("mds_bal_fragment_fast_factor");
   if (changed.count("mds_bal_fragment_interval"))
     bal_fragment_interval = g_conf().get_val<int64_t>("mds_bal_fragment_interval");
+  if (changed.count("mds_bal_fragment_root"))
+    bal_fragment_root = g_conf().get_val<bool>("mds_bal_fragment_root");
   if (changed.count("mds_bal_interval"))
     bal_interval = g_conf().get_val<int64_t>("mds_bal_interval");
   if (changed.count("mds_bal_max_until"))
@@ -214,7 +217,9 @@ void MDBalancer::handle_export_pins(void)
     ceph_assert(in->is_dir());
 
     mds_rank_t export_pin = in->get_export_pin(false);
-    if (export_pin == MDS_RANK_NONE && in->has_bal_rank_mask()) {
+    // the root gets no MDS_RANK_MASK (see CInode::maybe_export_pin())
+    if (export_pin == MDS_RANK_NONE && in->has_bal_rank_mask() &&
+        !in->is_root()) {
       export_pin = MDS_RANK_MASK;
     }
     in->check_pin_policy(export_pin);
@@ -1506,9 +1511,15 @@ void MDBalancer::hit_inode(CInode *in, int type)
 void MDBalancer::maybe_fragment(CDir *dir, bool hot)
 {
   // split/merge
+  // not mdsdir, and the root only if the file system allows it and
+  // mds_bal_fragment_root is true. "dirfrag split" and "dirfrag merge"
+  // do not come here.
+  const bool can_fragment_base = dir->inode->is_root() &&
+                                 mds->mdcache->allows_root_dirfrags() &&
+                                 bal_fragment_root;
   if (bal_fragment_dirs && bal_fragment_interval > 0 &&
       dir->is_auth() &&
-      !dir->inode->is_base() &&  // not root/mdsdir (for now at least)
+      (!dir->inode->is_base() || can_fragment_base) &&
       !dir->inode->is_stray()) { // not straydir
 
     // split
