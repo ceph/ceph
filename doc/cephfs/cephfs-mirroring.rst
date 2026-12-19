@@ -12,7 +12,7 @@ the source snapshot.
 Requirements
 ------------
 
-The primary (local) and secondary (remote) Ceph cluster versions should be Pacific or later.
+The primary (local) and secondary (remote) Ceph cluster versions must be Pacific or later.
 
 .. _cephfs_mirroring_creating_users:
 
@@ -61,7 +61,7 @@ For example, to deploy three ``cephfs-mirror`` daemons on different hosts:
 
 .. prompt:: bash $
 
-   ceph orch apply cephfs-mirror --placement="3 host1,host2,host3"
+   ceph orch apply cephfs-mirror --placement="3 host1 host2 host3"
 
 Multiple ``cephfs-mirror`` daemons may be deployed for concurrent
 synchronization and high availability. Mirror daemons share the synchronization
