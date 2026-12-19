@@ -13148,7 +13148,8 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
   bool osdid_present = false;
   if (prefix != "osd pg-temp" &&
       prefix != "osd pg-upmap" &&
-      prefix != "osd pg-upmap-items") {  // avoid commands with non-int id arg
+      prefix != "osd pg-upmap-items" &&
+      prefix != "osd pg-upmap-items-many") {  // avoid commands with non-int id arg
     osdid_present = cmd_getval(cmdmap, "id", osdid);
   }
   if (osdid_present) {
@@ -15474,10 +15475,189 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       temp.clear();
     }
     goto update;
+  } else if (prefix == "osd rm-pg-upmap-items") {
+    if (osdmap.require_min_compat_client < ceph_release_t::luminous) {
+      ss << "min_compat_client "
+	 << osdmap.require_min_compat_client
+	 << " < luminous, which is required for pg-upmap. "
+         << "Try 'ceph osd set-require-min-compat-client luminous' "
+         << "before using the new interface";
+      err = -EPERM;
+      goto reply_no_propose;
+    }
+    err = check_cluster_features(CEPH_FEATUREMASK_OSDMAP_PG_UPMAP, ss);
+    if (err == -EAGAIN)
+      goto wait;
+    if (err < 0)
+      goto reply_no_propose;
+
+    vector<string> pgid_strs;
+    if (!cmd_getval(cmdmap, "pgid", pgid_strs) || pgid_strs.empty()) {
+      ss << "unable to parse 'pgid' value(s)";
+      err = -EINVAL;
+      goto reply_no_propose;
+    }
+
+    ss << "clear pg_upmap_items mapping for ";
+    bool first_pgid = true;
+    for (auto& pgidstr : pgid_strs) {
+      pg_t pgid;
+      if (!pgid.parse(pgidstr.c_str())) {
+        ss << "invalid pgid '" << pgidstr << "'";
+        err = -EINVAL;
+        goto reply_no_propose;
+      }
+      if (!osdmap.pg_exists(pgid)) {
+        ss << "pgid '" << pgid << "' does not exist";
+        err = -ENOENT;
+        goto reply_no_propose;
+      }
+      if (pending_inc.old_pools.count(pgid.pool())) {
+        ss << "pool of " << pgid << " is pending removal";
+        err = -ENOENT;
+        goto reply_no_propose;
+      }
+      if (pending_inc.new_pg_upmap_items.count(pgid) ||
+          pending_inc.old_pg_upmap_items.count(pgid)) {
+        goto wait;
+      }
+      pending_inc.old_pg_upmap_items.insert(pgid);
+      if (!first_pgid) {
+        ss << ",";
+      }
+      ss << pgid;
+      first_pgid = false;
+    }
+    goto update;
+  } else if (prefix == "osd pg-upmap-items-many") {
+    if (osdmap.require_min_compat_client < ceph_release_t::luminous) {
+      ss << "min_compat_client "
+	 << osdmap.require_min_compat_client
+	 << " < luminous, which is required for pg-upmap. "
+         << "Try 'ceph osd set-require-min-compat-client luminous' "
+         << "before using the new interface";
+      err = -EPERM;
+      goto reply_no_propose;
+    }
+    err = check_cluster_features(CEPH_FEATUREMASK_OSDMAP_PG_UPMAP, ss);
+    if (err == -EAGAIN)
+      goto wait;
+    if (err < 0)
+      goto reply_no_propose;
+
+    vector<string> specs;
+    if (!cmd_getval(cmdmap, "spec", specs) || specs.empty()) {
+      ss << "unable to parse 'spec' value(s)";
+      err = -EINVAL;
+      goto reply_no_propose;
+    }
+
+    ss << "set pg_upmap_items mapping for ";
+    bool first_spec = true;
+    for (auto& spec : specs) {
+      std::istringstream iss(spec);
+      string pgidstr;
+      if (!(iss >> pgidstr)) {
+        ss << "invalid spec '" << spec << "'";
+        err = -EINVAL;
+        goto reply_no_propose;
+      }
+      pg_t pgid;
+      if (!pgid.parse(pgidstr.c_str())) {
+        ss << "invalid pgid in spec '" << spec << "'";
+        err = -EINVAL;
+        goto reply_no_propose;
+      }
+      if (!osdmap.pg_exists(pgid)) {
+        ss << "pgid '" << pgid << "' does not exist";
+        err = -ENOENT;
+        goto reply_no_propose;
+      }
+      if (pending_inc.old_pools.count(pgid.pool())) {
+        ss << "pool of " << pgid << " is pending removal";
+        err = -ENOENT;
+        goto reply_no_propose;
+      }
+      if (pending_inc.new_pg_upmap_items.count(pgid) ||
+          pending_inc.old_pg_upmap_items.count(pgid)) {
+        goto wait;
+      }
+
+      vector<int64_t> id_vec;
+      int64_t id;
+      while (iss >> id) {
+        id_vec.push_back(id);
+      }
+      if (id_vec.empty() || id_vec.size() % 2) {
+        ss << "expected pairs of osd ids in spec '" << spec << "'";
+        err = -EINVAL;
+        goto reply_no_propose;
+      }
+
+      int pool_size = osdmap.get_pg_pool_size(pgid);
+      if ((int)(id_vec.size() / 2) > pool_size) {
+        ss << "num of osd pairs (" << id_vec.size() / 2 <<") > pool size ("
+           << pool_size << ") for " << pgid;
+        err = -EINVAL;
+        goto reply_no_propose;
+      }
+
+      vector<pair<int32_t,int32_t>> new_pg_upmap_items;
+      ostringstream items;
+      items << "[";
+      for (auto p = id_vec.begin(); p != id_vec.end(); ++p) {
+        int from = *p++;
+        int to = *p;
+        if (from == to) {
+          ss << "from osd." << from << " == to osd." << to << " for " << pgid << ", ";
+          continue;
+        }
+        if (!osdmap.exists(from)) {
+          ss << "osd." << from << " does not exist";
+          err = -ENOENT;
+          goto reply_no_propose;
+        }
+        if (to != CRUSH_ITEM_NONE && !osdmap.exists(to)) {
+          ss << "osd." << to << " does not exist";
+          err = -ENOENT;
+          goto reply_no_propose;
+        }
+        pair<int32_t,int32_t> entry = make_pair(from, to);
+        auto it = std::find(new_pg_upmap_items.begin(),
+                            new_pg_upmap_items.end(), entry);
+        if (it != new_pg_upmap_items.end()) {
+          ss << "osd." << from << " -> osd." << to << " already exists for "
+             << pgid << ", ";
+          continue;
+        }
+        new_pg_upmap_items.push_back(entry);
+        items << from << "->" << to << ",";
+      }
+      string out(items.str());
+      if (out.size() > 1) {
+        out.resize(out.size() - 1);
+      }
+      out += "]";
+
+      if (new_pg_upmap_items.empty()) {
+        ss << "no valid upmap items(pairs) in spec '" << spec << "'";
+        err = -EINVAL;
+        goto reply_no_propose;
+      }
+
+      pending_inc.new_pg_upmap_items[pgid] =
+        mempool::osdmap::vector<pair<int32_t,int32_t>>(
+          new_pg_upmap_items.begin(), new_pg_upmap_items.end());
+      if (!first_spec) {
+        ss << "; ";
+      }
+      ss << pgid << " " << out;
+      first_spec = false;
+    }
+    goto update;
   } else if (prefix == "osd pg-upmap" ||
              prefix == "osd rm-pg-upmap" ||
              prefix == "osd pg-upmap-items" ||
-             prefix == "osd rm-pg-upmap-items" ||
 	     prefix == "osd pg-upmap-primary" ||
 	     prefix == "osd rm-pg-upmap-primary" ||
 	     prefix == "osd rm-pg-upmap-primary-all") {
@@ -15485,7 +15665,6 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       OP_PG_UPMAP,
       OP_RM_PG_UPMAP,
       OP_PG_UPMAP_ITEMS,
-      OP_RM_PG_UPMAP_ITEMS,
       OP_PG_UPMAP_PRIMARY,
       OP_RM_PG_UPMAP_PRIMARY,
       OP_RM_PG_UPMAP_PRIMARY_ALL,
@@ -15497,8 +15676,6 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       upmap_option = OP_RM_PG_UPMAP;
     } else if (prefix == "osd pg-upmap-items") {
       upmap_option = OP_PG_UPMAP_ITEMS;
-    } else if (prefix == "osd rm-pg-upmap-items") {
-      upmap_option = OP_RM_PG_UPMAP_ITEMS;
     } else if (prefix == "osd pg-upmap-primary") {
       upmap_option = OP_PG_UPMAP_PRIMARY;
     } else if (prefix == "osd rm-pg-upmap-primary") {
@@ -15515,8 +15692,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     switch (upmap_option) {
     case OP_PG_UPMAP: 		// fall through
     case OP_RM_PG_UPMAP:	// fall through
-    case OP_PG_UPMAP_ITEMS:	// fall through
-    case OP_RM_PG_UPMAP_ITEMS:
+    case OP_PG_UPMAP_ITEMS:
       min_release = ceph_release_t::luminous;
       min_feature = CEPH_FEATUREMASK_OSDMAP_PG_UPMAP;
       feature_name = "pg-upmap";
@@ -15559,7 +15735,6 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
     case OP_PG_UPMAP:
     case OP_RM_PG_UPMAP:
     case OP_PG_UPMAP_ITEMS:
-    case OP_RM_PG_UPMAP_ITEMS:
     case OP_PG_UPMAP_PRIMARY:
     case OP_RM_PG_UPMAP_PRIMARY:
       err = parse_pgid(cmdmap, ss, pgid);
@@ -15602,8 +15777,7 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
 	}
       }
       // fall through
-    case OP_PG_UPMAP_ITEMS:     // fall through
-    case OP_RM_PG_UPMAP_ITEMS:  // fall through
+    case OP_PG_UPMAP_ITEMS:
       if (pending_inc.new_pg_upmap_items.count(pgid) ||
           pending_inc.old_pg_upmap_items.count(pgid)) {
         dout(10) << __func__ << " waiting for pending update on "
@@ -15747,13 +15921,6 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
           mempool::osdmap::vector<pair<int32_t,int32_t>>(
           new_pg_upmap_items.begin(), new_pg_upmap_items.end());
         ss << "set " << pgid << " pg_upmap_items mapping to " << out;
-      }
-      break;
-
-    case OP_RM_PG_UPMAP_ITEMS:
-      {
-        pending_inc.old_pg_upmap_items.insert(pgid);
-        ss << "clear " << pgid << " pg_upmap_items mapping";
       }
       break;
 
