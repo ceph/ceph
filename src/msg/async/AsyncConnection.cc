@@ -680,6 +680,38 @@ void AsyncConnection::_stop() {
   center->dispatch_event_external(EventCallbackRef(new C_clean_handler(this)));
 }
 
+// checks if this connection may reuse the existing session
+bool AsyncConnection::may_take_over(const AsyncConnection& existing)
+{
+  // no auth, so there is no identity to check
+  if (protocol->auth_meta->auth_method == CEPH_AUTH_NONE) {
+    return true;
+  }
+
+  // the entity type this peer authenticated as must be the peer type of
+  // the existing session
+  if (static_cast<int>(peer_name.get_type()) == existing.get_peer_type()) {
+    // A session we initiated ourselves has no peer_name and peer_global_id,
+    // only the accepting side records them. Thus we can only check if the
+    // type matched.
+    if (existing.peer_name == EntityName() && existing.peer_global_id == 0) {
+      return true;
+    }
+    // all other sessions were accepted, so the name and the global id are
+    // known and must match
+    if (peer_name == existing.peer_name &&
+        peer_global_id == existing.peer_global_id) {
+      return true;
+    }
+  }
+  ldout(async_msgr->cct, 1) << __func__ << " existing " << &existing
+      << " belongs to " << ceph_entity_type_name(existing.get_peer_type())
+      << " " << existing.peer_name << " gid " << existing.peer_global_id
+      << ", this connection authenticated as " << peer_name
+      << " gid " << peer_global_id << dendl;
+  return false;
+}
+
 bool AsyncConnection::is_queued() const {
   return outgoing_bl.length();
 }
