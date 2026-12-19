@@ -62,6 +62,9 @@ class Client : public crimson::net::Dispatcher,
   bool ready_to_send = false;
   seastar::shared_ptr<Connection> active_con;
   std::vector<seastar::shared_ptr<Connection>> pending_conns;
+  // set when _finish_auth() makes a pending connection the active one, and
+  // taken by the one reopen_session() that then opens its session
+  bool session_to_open = false;
   seastar::timer<seastar::lowres_clock> timer;
 
   crimson::net::Messenger& msgr;
@@ -198,7 +201,10 @@ private:
   seastar::future<bool> reopen_session(int rank);
   std::vector<unsigned> get_random_mons(unsigned n) const;
   seastar::future<> _add_conn(unsigned rank, uint64_t global_id);
-  void _finish_auth(const entity_addr_t& peer);
+  void _finish_auth(const seastar::shared_ptr<Connection>& mc);
+  // the pending mon connection that owns conn, if any
+  std::vector<seastar::shared_ptr<Connection>>::iterator
+  find_pending_conn(const crimson::net::Connection& conn);
   crimson::common::gate_per_shard gates;
 
   // messages that are waiting for the active_con to be available
