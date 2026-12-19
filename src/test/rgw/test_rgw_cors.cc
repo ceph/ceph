@@ -4,6 +4,9 @@
 #include "gtest/gtest.h"
 
 #include "rgw_cors.h"
+#include "rgw_common.h"
+
+#include <cerrno>
 
 using namespace std;
 
@@ -70,4 +73,34 @@ TEST(RGWCORS, HostNameRuleStillOriginOnly)
 
   auto it_first = cfg.get_rules().begin();
   EXPECT_EQ(cfg.host_name_rule("https://app.example"), &(*it_first));
+}
+
+TEST(RGWCORS, RemoveUndecodableAttribute)
+{
+  RGWCORSConfiguration cfg;
+  bufferlist encoded;
+  cfg.encode(encoded);
+  ASSERT_GT(encoded.length(), 1u);
+
+  bufferlist truncated;
+  truncated.append(encoded.c_str(), 1);
+  auto p = truncated.cbegin();
+  EXPECT_THROW(cfg.decode(p), ceph::buffer::error);
+
+  map<string, bufferlist> attrs;
+  bufferlist other;
+  other.append("keep");
+  attrs.emplace(RGW_ATTR_ACL, std::move(other));
+  attrs.emplace(RGW_ATTR_CORS, std::move(truncated));
+
+  EXPECT_EQ(0, rgw_remove_cors_attribute(attrs));
+  EXPECT_EQ(attrs.end(), attrs.find(RGW_ATTR_CORS));
+  EXPECT_NE(attrs.end(), attrs.find(RGW_ATTR_ACL));
+  EXPECT_EQ(-ENOENT, rgw_remove_cors_attribute(attrs));
+}
+
+TEST(RGWCORS, RemoveMissingAttribute)
+{
+  map<string, bufferlist> attrs;
+  EXPECT_EQ(-ENOENT, rgw_remove_cors_attribute(attrs));
 }
