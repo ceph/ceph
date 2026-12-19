@@ -1,0 +1,8 @@
+# The Python modules of generate-release-doc.py and of its tests, with exact
+# versions. The CI workflow and the developers install them with this command:
+#     pip install -r ReleaseNotes/requirements.txt
+# These versions need Python 3.10 or later.
+PyYAML==6.0.5
+docutils==0.21.2
+markdown-it-py==4.4.0
+pytest==9.2.0
