@@ -81,16 +81,31 @@ TEST(PyUtil, IntTypeExtremes)
   Py_DECREF(int_obj_min);
 }
 
-/*TODO: Also need to test/fix other type mismatches 
-  Commented out until Tracker 74181 is resolved
-  Causes a segfault since there is no guard against bad input
 TEST(PyUtil, IntTypeMismatch)
 {
   PyObject* int_obj = get_python_typed_option_value(Option::TYPE_INT, "abc");
-  ASSERT_TRUE(PyLong_Check(int_obj));
-  Py_DECREF(int_obj);
+  ASSERT_EQ(int_obj, nullptr);
+  ASSERT_TRUE(PyErr_ExceptionMatches(PyExc_ValueError));
+  PyErr_Clear();
 }
-*/
+
+TEST(PyUtil, FloatTypeMismatch)
+{
+  PyObject* float_obj =
+      get_python_typed_option_value(Option::TYPE_FLOAT, "abc");
+  ASSERT_EQ(float_obj, nullptr);
+  ASSERT_TRUE(PyErr_ExceptionMatches(PyExc_ValueError));
+  PyErr_Clear();
+}
+
+TEST(PyUtil, FloatTypeInvalidUtf8)
+{
+  PyObject* float_obj =
+      get_python_typed_option_value(Option::TYPE_FLOAT, "1.5\xff");
+  ASSERT_EQ(float_obj, nullptr);
+  ASSERT_TRUE(PyErr_ExceptionMatches(PyExc_UnicodeDecodeError));
+  PyErr_Clear();
+}
 /* End Negative Tests */
 
 int
