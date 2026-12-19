@@ -199,6 +199,17 @@ describe('ConfigOptionComponent', () => {
     expect(component).toBeTruthy();
   });
 
+  it('should reset a boolean option when its reset button is clicked', () => {
+    spyOn(component, 'resetValue');
+    fixture.detectChanges();
+    const optionName = 'rbd_discard_on_zeroed_write_same';
+    const input = fixture.nativeElement.querySelector(`#${optionName}`);
+    const button = input.closest('.cd-col-form-input').querySelector('button');
+    expect(button).toBeTruthy();
+    button.click();
+    expect(component.resetValue).toHaveBeenCalledWith(optionName);
+  });
+
   describe('optionNameToText', () => {
     it('should format config option names correctly', () => {
       const configOptionNames = {
