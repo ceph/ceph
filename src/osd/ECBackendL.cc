@@ -1000,7 +1000,7 @@ void ECBackendL::handle_sub_write(
   dout(30) << __func__ << " missing before " << get_parent()->get_log().get_missing().get_items() << dendl;
   // flag set to true during async recovery
   bool async = false;
-  pg_missing_tracker_t pmissing = get_parent()->get_local_missing();
+  const pg_missing_tracker_t &pmissing = get_parent()->get_local_missing();
   if (pmissing.is_missing(op.soid)) {
     async = true;
     dout(30) << __func__ << " is_missing " << pmissing.is_missing(op.soid) << dendl;
