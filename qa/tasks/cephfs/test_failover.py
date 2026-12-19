@@ -5,6 +5,7 @@ import logging
 import operator
 from random import randint, choice
 from json import loads as json_loads
+from datetime import datetime
 
 from tasks.cephfs.cephfs_test_case import CephFSTestCase
 from teuthology.exceptions import CommandFailedError
@@ -619,6 +620,142 @@ class TestFailover(CephFSTestCase):
         self.mount_a.mount()
         self.mount_a.wait_until_mounted()
         self.mount_a.run_shell(["stat", "rejoin-file"])
+
+
+class TestMonRecoverySteps(CephFSTestCase):
+    """
+    How fast the mon records the steps of a rank's recovery and fails a
+    silent MDS. Each check compares times between FSMap epochs (their btime,
+    taken on the mon), so the test runner's own latency does not count.
+    """
+    CLIENTS_REQUIRED = 1
+    MDSS_REQUIRED = 3
+
+    @staticmethod
+    def _btime(status):
+        m = re.match(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)[.:](\d+)", status['btime'])
+        t = datetime.strptime(m.group(1), "%Y-%m-%dT%H:%M:%S")
+        return t.timestamp() + float("0." + m.group(2))
+
+    def _history(self, first, last):
+        """
+        [(epoch, btime, {rank: (gid, state)})] of this file system for the
+        FSMap epochs first..last.
+        """
+        history = []
+        for epoch in range(first, last + 1):
+            status = self.fs.status(epoch=epoch)
+            ranks = {}
+            for info in status.get_fsmap(self.fs.id)['mdsmap']['info'].values():
+                if info['rank'] >= 0:
+                    ranks[info['rank']] = (info['gid'], info['state'])
+            history.append((epoch, self._btime(status), ranks))
+            log.debug(f"e{epoch} {history[-1][1]:.3f} {ranks}")
+        return history
+
+    @staticmethod
+    def _first(history, pred):
+        for epoch, btime, ranks in history:
+            if pred(ranks):
+                return epoch, btime
+        raise RuntimeError("no such epoch")
+
+    def test_recovery_steps_one_rank(self):
+        """
+        That the steps of a recovering rank do not wait for
+        paxos_propose_interval.
+        """
+        interval = 10
+        self.config_set("mon", "paxos_propose_interval", interval)
+
+        status = self.fs.wait_for_daemons()
+        first = status['epoch']
+        old_gid = self.fs.get_rank(rank=0, status=status)['gid']
+        self.fs.rank_fail(rank=0)
+        status = self.fs.wait_for_daemons(timeout=180)
+        new_gid = self.fs.get_rank(rank=0, status=status)['gid']
+        self.assertNotEqual(old_gid, new_gid)
+
+        history = self._history(first, status['epoch'])
+        _, reconnect = self._first(history, lambda r: r.get(0) == (new_gid, 'up:reconnect'))
+        _, active = self._first(history, lambda r: r.get(0) == (new_gid, 'up:active'))
+        log.info(f"reconnect -> active: {active - reconnect:.2f}s")
+        # each of the two or three steps would wait ~interval
+        self.assertLess(active - reconnect, interval / 2)
+
+    def test_recovery_steps_all_ranks(self):
+        """
+        That ranks recovering together all reach up:active without waiting
+        for their periodic beacons.
+        """
+        beacon_interval = 30
+        self.config_set("global", "mds_beacon_interval", beacon_interval)
+        self.config_set("global", "mds_beacon_grace", beacon_interval * 4)
+        self.mount_a.umount_wait()
+
+        self.fs.set_max_mds(3)
+        self.fs.wait_for_daemons()
+        self.fs.fail()
+        # the beacon interval is read when the daemon starts
+        self.mds_cluster.mds_restart()
+        n = len(self.mds_cluster.mds_ids)
+        self.wait_until_true(
+            lambda: len(self.mds_cluster.get_standby_daemons()) == n, timeout=60)
+
+        first = self.fs.status()['epoch']
+        self.fs.set_joinable()
+        status = self.fs.wait_for_daemons(timeout=beacon_interval * 10)
+
+        history = self._history(first, status['epoch'])
+        _, assigned = self._first(history, lambda r: len(r) == 3)
+        last, active = self._first(
+            history, lambda r: len(r) == 3 and all(s == 'up:active' for _, s in r.values()))
+        log.info(f"3 ranks assigned -> all active: {active - assigned:.2f}s, "
+                 f"{last - history[0][0]} epochs")
+        self.assertLess(active - assigned, beacon_interval * 0.8)
+
+    def test_beacon_grace(self):
+        """
+        That the mon fails a silent MDS when its beacon grace expires: not
+        before, and not only at the mon's next tick.
+        """
+        grace = 30
+        tick = 20
+        beacon_interval = float(self.get_ceph_cmd_stdout(
+            "config", "get", "mon", "mds_beacon_interval").strip())
+        self.assertLess(tick, grace - beacon_interval)
+        self.config_set("global", "mds_beacon_grace", grace)
+        self.config_set("mon", "mon_tick_interval", tick)
+        quorum = json_loads(self.get_ceph_cmd_stdout("quorum_status", "--format=json"))
+        leader = quorum['quorum_leader_name']
+        for key, value in (("mds_beacon_grace", grace), ("mon_tick_interval", tick)):
+            got = json_loads(self.get_ceph_cmd_stdout(
+                "tell", f"mon.{leader}", "config", "get", key))[key]
+            if float(got) != value:
+                self.skipTest(f"{key} is {got} on mon.{leader} (set in ceph.conf?)")
+        # a young quorum defers the failure by mds_beacon_mon_down_grace
+        down_grace = float(self.get_ceph_cmd_stdout(
+            "config", "get", "mon", "mds_beacon_mon_down_grace").strip())
+        time.sleep(max(6, down_grace - quorum['quorum_age'] - grace + 5))
+
+        status = self.fs.wait_for_daemons()
+        rank0 = self.fs.get_rank(rank=0, status=status)
+        # a fresh epoch, committed before the MDS goes silent
+        self.fs.set_session_timeout(61)
+        marker = self.fs.status()
+        self.fs.mds_signal(rank0['name'], signal.SIGSTOP)
+        self.addCleanup(self.fs.mds_signal, rank0['name'], signal.SIGCONT)
+
+        self.wait_until_true(
+            lambda: self.fs.get_rank(rank=0)['gid'] != rank0['gid'],
+            timeout=grace + tick + 30)
+        history = self._history(marker['epoch'], self.fs.status()['epoch'])
+        _, failed = self._first(history, lambda r: r.get(0, (None,))[0] != rank0['gid'])
+        delay = failed - self._btime(marker)
+        log.info(f"failed {delay:.2f}s after the marker epoch")
+        # the last beacon came at most one interval before the marker
+        self.assertGreaterEqual(delay, grace - beacon_interval - 1)
+        self.assertLess(delay, grace + 5)
 
 
 class TestStandbyReplay(CephFSTestCase):
