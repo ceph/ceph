@@ -12,6 +12,7 @@ overrides:
       - Metadata damage detected
       - inconsistent rstat on inode
       - Error recovering journal
+      - Error loading MDS rank
 tasks:
   - cephfs_test_runner:
       modules:
