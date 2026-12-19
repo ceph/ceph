@@ -16,7 +16,7 @@ void cls_version_set(librados::ObjectWriteOperation& op, obj_version& ver);
 /* increase anyway */
 void cls_version_inc(librados::ObjectWriteOperation& op);
 
-/* conditional increase, return -EAGAIN if condition fails */
+/* conditional increase, return -ECANCELED if condition fails */
 void cls_version_inc(librados::ObjectWriteOperation& op, obj_version& ver, VersionCond cond);
 
 void cls_version_read(librados::ObjectReadOperation& op, obj_version *objv);
