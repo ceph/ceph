@@ -5834,6 +5834,9 @@ MDCache::erase_deferred_caps(std::map<inodeno_t,deferred_cap_set_t>::iterator p)
     adjust_deferred_caps(client, -1);
   p = deferred_caps.erase(p);
   if (deferred_caps.empty()) {
+    // the last one may go through any path: a background open, a dirfrag
+    // load, a request, a release or a closed session
+    dout(1) << "all deferred caps attached or dropped" << dendl;
     deferred_parent.clear();
     deferred_caps_open_forced = false;
     ceph_assert(deferred_dirs.empty());
@@ -6267,8 +6270,6 @@ void MDCache::deferred_ino_opened(inodeno_t ino, int ret, MDSContext *fin)
 	new LambdaContext([this](int) {
 	  open_deferred_caps_inodes();
 	})));
-    } else if (!deferred_caps_opening && deferred_caps.empty()) {
-      dout(1) << "open_deferred_caps_inodes: all deferred caps attached" << dendl;
     }
   }
 }
@@ -6315,8 +6316,6 @@ void MDCache::open_deferred_caps_inodes()
   dout(10) << __func__ << " started " << started << ", opening "
 	   << deferred_caps_opening << ", " << deferred_caps.size()
 	   << " inodes left" << dendl;
-  if (deferred_caps.empty() && !deferred_caps_opening)
-    dout(1) << __func__ << ": all deferred caps attached" << dendl;
 }
 
 bool MDCache::update_deferred_cap_wanted(inodeno_t ino, client_t client,
