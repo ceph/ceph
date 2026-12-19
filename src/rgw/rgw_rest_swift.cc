@@ -693,8 +693,17 @@ void RGWStatBucket_ObjStore_SWIFT::send_response()
   dump_start(s);
 }
 
+/* Whether a request sets the container's ACL: either header, an empty value
+ * included. */
+static bool sets_container_acl(const req_state* const s)
+{
+  return s->info.env->exists("HTTP_X_CONTAINER_READ") ||
+         s->info.env->exists("HTTP_X_CONTAINER_WRITE");
+}
+
 static int get_swift_container_settings(req_state * const s,
                                         rgw::sal::Driver*  const driver,
+                                        const ACLOwner& owner,
                                         RGWAccessControlPolicy& policy,
                                         bool * const has_policy,
                                         uint32_t * rw_mask,
@@ -706,9 +715,9 @@ static int get_swift_container_settings(req_state * const s,
 
   *has_policy = false;
 
-  if (read_list || write_list) {
+  if (sets_container_acl(s)) {
     int r = rgw::swift::create_container_policy(s, driver,
-                                                s->owner,
+                                                owner,
                                                 read_list,
                                                 write_list,
                                                 *rw_mask,
@@ -811,8 +820,9 @@ static int get_swift_versioning_settings(
 
 int RGWCreateBucket_ObjStore_SWIFT::get_params(optional_yield y)
 {
-  int r = get_swift_container_settings(s, driver, policy, &has_policy,
-				       &policy_rw_mask, &cors_config, &has_cors);
+  int r = get_swift_container_settings(s, driver, s->owner, policy,
+                                       &has_policy, &policy_rw_mask,
+                                       &cors_config, &has_cors);
   if (r < 0) {
     return r;
   }
@@ -1215,8 +1225,18 @@ int RGWPutMetadataBucket_ObjStore_SWIFT::get_params(optional_yield y)
     return -EINVAL;
   }
 
-  int r = get_swift_container_settings(s, driver, policy, &has_policy,
-				       &policy_rw_mask, &cors_config, &has_cors);
+  /* The new ACL belongs to the bucket's owner as bucket info records it,
+   * whoever sends it, and not to the owner that the stored ACL names, which
+   * may differ. */
+  ACLOwner owner;
+  owner.id = s->bucket->get_owner();
+  if (s->bucket_owner.id == owner.id) {
+    owner.display_name = s->bucket_owner.display_name;
+  }
+
+  int r = get_swift_container_settings(s, driver, owner, policy, &has_policy,
+                                       &policy_rw_mask, &cors_config,
+                                       &has_cors);
   if (r < 0) {
     return r;
   }
@@ -1226,6 +1246,11 @@ int RGWPutMetadataBucket_ObjStore_SWIFT::get_params(optional_yield y)
   placement_rule.init(s->info.env->get("HTTP_X_STORAGE_POLICY", ""), s->info.storage_class);
 
   return get_swift_versioning_settings(s, swift_ver_location);
+}
+
+bool RGWPutMetadataBucket_ObjStore_SWIFT::sets_acl() const
+{
+  return sets_container_acl(s);
 }
 
 void RGWPutMetadataBucket_ObjStore_SWIFT::send_response()
