@@ -18,6 +18,7 @@ if(WITH_MGR)
     DaemonServer.cc
     DaemonState.cc
     Gil.cc
+    gil_holder.c
     Mgr.cc
     mgr_perf_counters.cc
     MgrStandby.cc
