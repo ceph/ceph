@@ -1,5 +1,6 @@
 #include "ProgressTracker.h"
 
+#include <algorithm>
 #include <fmt/format.h>
 #include <sys/ioctl.h>
 
@@ -80,7 +81,9 @@ ProgressTracker::ProgressTracker(std::string_view operation_name) :
 {}
 
 ProgressTracker::~ProgressTracker() {
+  if (started && !finished) {
     display_final_summary();
+  }
 }
 
 void
@@ -114,9 +117,10 @@ ProgressTracker::set_total(uint64_t total)
 void
 ProgressTracker::display_progress() const
 {
-  auto processed = processed_items.load();
   auto total = total_items.load();
-  if (!started || !total || (processed > total)) {
+  // Keep updating even if processed briefly overshoots total (e.g. stale
+  // pool stats). Percent is clamped in get_progress_percent().
+  if (!started || !total) {
     return;
   }
   const time_point now = clock::now();
@@ -170,6 +174,18 @@ ProgressTracker::get_completed_status() const
   return fmt::format(
       "{} items in {}s (avg: {} items/sec)", final_processed, duration.count(),
       avg_rate);
+}
+
+std::string
+ProgressTracker::get_failed_status(std::string_view error_message) const
+{
+  auto now = std::chrono::steady_clock::now();
+  auto duration =
+      std::chrono::duration_cast<std::chrono::seconds>(now - start_time);
+  uint64_t final_processed = processed_items.load();
+  return fmt::format(
+      "failed: {} (processed {} items in {}s)", error_message, final_processed,
+      duration.count());
 }
 
 void
@@ -298,14 +314,30 @@ ProgressTracker::display_progress_internal() const
 void
 ProgressTracker::display_final_summary() const
 {
-  if (!started) {
+  if (!started || finished) {
     return;
   }
 
   std::lock_guard<std::mutex> lock(display_mutex);
+  finished = true;
   std::string completed_status = get_completed_status();
   write_console_line(fmt::format("Completed {}! Processed {}", operation_name, completed_status), false);
   update_ceph_progress_internal(completed_status, 100.0, true);
+}
+
+void
+ProgressTracker::fail(std::string_view error_message) const
+{
+  if (!started || finished) {
+    return;
+  }
+
+  std::lock_guard<std::mutex> lock(display_mutex);
+  finished = true;
+  std::string failed_status = get_failed_status(error_message);
+  write_console_line(fmt::format("Failed {}! {}", operation_name, failed_status), false);
+  // Keep the current percent (not 100) so ceph -s does not look successful.
+  update_ceph_progress_internal(failed_status, get_progress_percent(), true);
 }
 
 float
@@ -317,9 +349,10 @@ ProgressTracker::get_progress_percent() const
   }
 
   uint64_t current_processed = processed_items.load();
-  return (static_cast<float>(current_processed) /
-          static_cast<float>(current_total)) *
-         100.0f;
+  float percent = (static_cast<float>(current_processed) /
+                   static_cast<float>(current_total)) *
+                  100.0f;
+  return std::min(percent, 100.0f);
 }
 
 std::chrono::seconds
