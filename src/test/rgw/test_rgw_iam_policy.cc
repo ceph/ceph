@@ -745,6 +745,143 @@ TEST_F(PolicyTest, Eval7) {
             Effect::Pass);
 }
 
+// The text of a policy with one statement on example_bucket's objects, in
+// which `key` is the string `value`. A Principal or NotPrincipal statement
+// also names the action s3:GetObject.
+static string one_statement_policy(const string& effect, const string& key,
+                                   const string& value)
+{
+  string action;
+  if (key == "Principal" || key == "NotPrincipal") {
+    action = R"("Action": "s3:GetObject", )";
+  }
+  return R"({"Version": "2012-10-17", "Statement": {"Effect": ")" + effect +
+    R"(", ")" + key + R"(": ")" + value + R"(", )" + action +
+    R"("Resource": "arn:aws:s3:::example_bucket/*"}})";
+}
+
+// A token is the wildcard only when it is "*" in full. A token that starts
+// with '*' is a pattern in Action and NotAction ("*:GetObject" is GetObject
+// in every service), and a bare Principal or NotPrincipal string other than
+// "*" is refused.
+TEST_F(PolicyTest, ParseActionStar) {
+  boost::optional<Policy> p;
+
+  ASSERT_NO_THROW(p = Policy(cct.get(), &arbitrary_tenant,
+                             one_statement_policy("Allow", "Action", "*"),
+                             true));
+  EXPECT_EQ(p->statements[0].action, allValue);
+
+  ASSERT_NO_THROW(p = Policy(cct.get(), &arbitrary_tenant,
+                             one_statement_policy("Allow", "Action",
+                                                  "*:GetObject"),
+                             true));
+  Action_t act;
+  act[s3GetObject] = 1;
+  act[s3objectlambdaGetObject] = 1;
+  EXPECT_EQ(p->statements[0].action, act);
+
+  // without a ':' the pattern matches no action name
+  EXPECT_THROW(p = Policy(cct.get(), &arbitrary_tenant,
+                          one_statement_policy("Allow", "Action",
+                                               "*GetObject"),
+                          true),
+               rgw::IAM::PolicyParseException);
+}
+
+TEST_F(PolicyTest, EvalActionStar) {
+  Environment e;
+  boost::optional<Principal> principal;
+  ARN arn(Partition::aws, Service::s3,
+          "", arbitrary_tenant, "example_bucket/myobject");
+
+  auto all = Policy(cct.get(), &arbitrary_tenant,
+                    one_statement_policy("Allow", "Action", "*"), true);
+  EXPECT_EQ(all.eval(e, none, s3GetObject, arn, principal), Effect::Allow);
+  EXPECT_EQ(all.eval(e, none, s3GetObjectAcl, arn, principal),
+            Effect::Allow);
+
+  auto allow = Policy(cct.get(), &arbitrary_tenant,
+                      one_statement_policy("Allow", "Action", "*:GetObject"),
+                      true);
+  EXPECT_EQ(allow.eval(e, none, s3GetObject, arn, principal), Effect::Allow);
+  EXPECT_EQ(allow.eval(e, none, s3GetObjectAcl, arn, principal),
+            Effect::Pass);
+
+  auto deny = Policy(cct.get(), &arbitrary_tenant,
+                     one_statement_policy("Deny", "Action", "*:GetObject"),
+                     true);
+  EXPECT_EQ(deny.eval(e, none, s3GetObject, arn, principal), Effect::Deny);
+  EXPECT_EQ(deny.eval(e, none, s3GetObjectAcl, arn, principal),
+            Effect::Pass);
+}
+
+TEST_F(PolicyTest, ParseNotActionStar) {
+  boost::optional<Policy> p;
+
+  ASSERT_NO_THROW(p = Policy(cct.get(), &arbitrary_tenant,
+                             one_statement_policy("Deny", "NotAction", "*"),
+                             true));
+  EXPECT_EQ(p->statements[0].notaction, allValue);
+
+  ASSERT_NO_THROW(p = Policy(cct.get(), &arbitrary_tenant,
+                             one_statement_policy("Deny", "NotAction",
+                                                  "*:GetObject"),
+                             true));
+  NotAction_t notact;
+  notact[s3GetObject] = 1;
+  notact[s3objectlambdaGetObject] = 1;
+  EXPECT_EQ(p->statements[0].notaction, notact);
+
+  EXPECT_THROW(p = Policy(cct.get(), &arbitrary_tenant,
+                          one_statement_policy("Deny", "NotAction",
+                                               "*GetObject"),
+                          true),
+               rgw::IAM::PolicyParseException);
+}
+
+TEST_F(PolicyTest, ParsePrincipalStar) {
+  boost::optional<Policy> p;
+
+  ASSERT_NO_THROW(p = Policy(cct.get(), &arbitrary_tenant,
+                             one_statement_policy("Allow", "Principal", "*"),
+                             true));
+  ASSERT_EQ(p->statements[0].princ.size(), 1U);
+  EXPECT_EQ(*p->statements[0].princ.begin(), Principal::wildcard());
+
+  EXPECT_THROW(p = Policy(cct.get(), &arbitrary_tenant,
+                          one_statement_policy("Allow", "Principal",
+                                               "arn:aws:iam::123:user/bob"),
+                          true),
+               rgw::IAM::PolicyParseException);
+  EXPECT_THROW(p = Policy(cct.get(), &arbitrary_tenant,
+                          one_statement_policy("Allow", "Principal",
+                                               "*arn:aws:iam::123:user/bob"),
+                          true),
+               rgw::IAM::PolicyParseException);
+}
+
+TEST_F(PolicyTest, ParseNotPrincipalStar) {
+  boost::optional<Policy> p;
+
+  ASSERT_NO_THROW(p = Policy(cct.get(), &arbitrary_tenant,
+                             one_statement_policy("Deny", "NotPrincipal", "*"),
+                             true));
+  ASSERT_EQ(p->statements[0].noprinc.size(), 1U);
+  EXPECT_EQ(*p->statements[0].noprinc.begin(), Principal::wildcard());
+
+  EXPECT_THROW(p = Policy(cct.get(), &arbitrary_tenant,
+                          one_statement_policy("Deny", "NotPrincipal",
+                                               "arn:aws:iam::123:user/bob"),
+                          true),
+               rgw::IAM::PolicyParseException);
+  EXPECT_THROW(p = Policy(cct.get(), &arbitrary_tenant,
+                          one_statement_policy("Deny", "NotPrincipal",
+                                               "*arn:aws:iam::123:user/bob"),
+                          true),
+               rgw::IAM::PolicyParseException);
+}
+
 
 class ManagedPolicyTest : public ::testing::Test {
 protected:
