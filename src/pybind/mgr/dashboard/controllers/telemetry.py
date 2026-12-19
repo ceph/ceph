@@ -232,7 +232,7 @@ class Telemetry(RESTController):
                     code='telemetry_invalid_channel',
                     component='telemetry',
                     msg=f'Invalid channels {invalid}, available: {TELEMETRY_CHANNELS}')
-        return mgr.remote('telemetry', 'get_report_locked', 'all', channels)
+        return mgr.remote('telemetry', 'get_preview_report_locked', 'all', channels)
 
     def singleton_set(self, enable=True, license_name=None):
         """
