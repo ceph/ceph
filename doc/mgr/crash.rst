@@ -47,6 +47,16 @@ directories are named by time and date and a randomly-generated UUID, and
 contain a metadata file 'meta' and a recent log file, with a "crash_id" that
 is the same.
 
+A daemon writes the crash dump in its ``crash_handler`` thread. The thread
+that crashed waits for the dump at most
+:confval:`fatal_signal_handler_timeout` seconds, and then ends the process.
+If the dump is not complete at that time, the crashed thread writes the raw
+stack frames to stderr, and the crash directory has no complete entry. A
+daemon that crashes before the ``crash_handler`` thread starts, or after it
+stops, writes only the first line and the raw stack frames to stderr. It
+writes no crash dump. If the ``crash_handler`` thread crashes during the
+dump, the crashed thread writes the raw stack frames at once.
+
 These crashes can be automatically submitted and persisted in the monitors'
 storage by using ``ceph-crash.service``.
 It watches the crashdump directory and uploads them with ``ceph crash post``.

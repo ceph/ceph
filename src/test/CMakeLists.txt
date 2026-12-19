@@ -831,6 +831,13 @@ add_executable(unittest_signals
   )
 add_ceph_unittest(unittest_signals)
 target_link_libraries(unittest_signals global)
+
+# unittest_fatal_signal has its own main() and replaces operator new
+add_executable(unittest_fatal_signal
+  fatal_signal.cc
+  )
+add_ceph_unittest(unittest_fatal_signal)
+target_link_libraries(unittest_fatal_signal global ${CMAKE_DL_LIBS})
 endif()
 
 # unittest_simple_spin

@@ -21,6 +21,7 @@
 #include "common/Finisher.h"
 #include "common/Timer.h"
 #include "common/LogClient.h"
+#include "global/signal_handler.h"
 
 #include "mon/MonClient.h"
 #include "osdc/Objecter.h"
@@ -71,6 +72,10 @@ protected:
   void send_beacon();
 
   bool available_in_map;
+
+  ceph::async_signal::registration sighup_registration;
+  ceph::async_signal::registration sigterm_registration;
+  ceph::async_signal::registration sigint_registration;
 
 public:
   MgrStandby(int argc, const char **argv);

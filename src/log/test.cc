@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include "log/Log.h"
+#include "log/TrackedLock.h"
 #include "common/Clock.h"
 #include "include/coredumpctl.h"
 #include "SubsystemMap.h"
@@ -15,8 +16,336 @@
 
 #include <limits.h>
 
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <fstream>
+#include <future>
+#include <mutex>
+#include <system_error>
+#include <thread>
+
+#include <fmt/format.h>
+
 using namespace std;
 using namespace ceph::logging;
+
+// A Log that can stop a flush in _flush(). _flush() runs with
+// m_flush_mutex held, so a stopped thread holds a log lock.
+class GatedLog : public Log {
+public:
+  using Log::Log;
+
+  // Make the next calls of _flush() wait until open().
+  void close() {
+    std::scoped_lock l(m_gate_mutex);
+    m_closed = true;
+  }
+
+  void open() {
+    std::scoped_lock l(m_gate_mutex);
+    m_closed = false;
+    m_gate_cond.notify_all();
+  }
+
+  // Wait until a thread waits in _flush(). Return that thread.
+  pthread_t wait_for_stopped() {
+    std::unique_lock l(m_gate_mutex);
+    m_gate_cond.wait(l, [this] { return m_stopped != 0; });
+    return m_stopped;
+  }
+
+protected:
+  void _flush(EntryVector& q, bool crash) override {
+    {
+      std::unique_lock l(m_gate_mutex);
+      if (m_closed) {
+        m_stopped = pthread_self();
+        m_gate_cond.notify_all();
+        m_gate_cond.wait(l, [this] { return !m_closed; });
+        m_stopped = 0;
+      }
+    }
+    Log::_flush(q, crash);
+  }
+
+private:
+  std::mutex m_gate_mutex;
+  std::condition_variable m_gate_cond;
+  bool m_closed = false;
+  pthread_t m_stopped = 0;
+};
+
+// An entry that asks the log if the calling thread holds a log lock.
+// submit_entry() reads the text of the entry with m_queue_mutex held.
+class ProbeEntry : public Entry {
+public:
+  ProbeEntry(Log& log) : Entry(1, 1), m_log(log) {}
+
+  std::string_view strv() const override {
+    if (!m_probed) {
+      m_probed = true;
+      m_inside = m_log.is_inside_log_lock();
+    }
+    return "probe";
+  }
+  std::size_t size() const override {
+    return strv().size();
+  }
+
+  bool probed() const { return m_probed; }
+  bool inside() const { return m_inside; }
+
+private:
+  Log& m_log;
+  mutable bool m_probed = false;
+  mutable bool m_inside = false;
+};
+
+#ifdef __linux__
+// Wait until the thread tid sleeps in the kernel. Return false if the
+// thread ends or does not sleep in 60 seconds.
+static bool wait_until_sleeping(pid_t tid)
+{
+  const auto path = fmt::format("/proc/self/task/{}/stat", tid);
+  const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+  while (std::chrono::steady_clock::now() < end) {
+    std::ifstream f(path);
+    std::string stat;
+    if (!std::getline(f, stat)) {
+      // the thread ended
+      return false;
+    }
+    // The state is the first field after the name: "tid (name) S ..."
+    auto pos = stat.rfind(')');
+    if (pos != std::string::npos && pos + 2 < stat.size() &&
+        stat[pos + 2] == 'S') {
+      return true;
+    }
+    usleep(1000);
+  }
+  return false;
+}
+
+// A thread that waits for space in the queue of submit_entry() must be
+// inside the log lock when it adds its entry, also when a different
+// thread took the lock during the wait.
+TEST(Log, InsideLogLockAfterSubmitWait)
+{
+  SubsystemMap subs;
+  subs.set_log_level(1, 20);
+  subs.set_gather_level(1, 10);
+  GatedLog log(&subs);
+  log.start();
+
+  // Stop the log thread in its flush of a first entry.
+  log.close();
+  log.submit_entry(MutableEntry(1, 1));
+  log.wait_for_stopped();
+
+  // Fill the queue. Then the next submit_entry() must wait.
+  log.set_max_new(0);
+  log.submit_entry(MutableEntry(1, 1));
+
+  std::atomic<pid_t> waiter_tid = 0;
+  bool probed = false;
+  bool inside = false;
+  std::thread waiter([&] {
+    ProbeEntry e(log);
+    waiter_tid = ceph_gettid();
+    log.submit_entry(std::move(e));
+    probed = e.probed();
+    inside = e.inside();
+  });
+
+  // The waiter can only sleep in the wait of submit_entry(): no other
+  // thread holds m_queue_mutex.
+  pid_t tid;
+  while ((tid = waiter_tid.load()) == 0) {
+    usleep(1000);
+  }
+  const bool sleeping = wait_until_sleeping(tid);
+  EXPECT_TRUE(sleeping) << "the waiter did not wait in submit_entry()";
+
+  // The log thread takes m_queue_mutex, empties the queue and wakes the
+  // waiter.
+  log.open();
+  waiter.join();
+
+  EXPECT_TRUE(probed);
+  EXPECT_TRUE(inside);
+
+  log.flush();
+  log.stop();
+}
+#endif // __linux__
+
+TEST(TrackedLock, RecordsHolder)
+{
+  TrackedMutex m;
+  EXPECT_FALSE(m.is_held_by(pthread_self()));
+  {
+    TrackedLock l(m);
+    EXPECT_TRUE(m.is_held_by(pthread_self()));
+    EXPECT_FALSE(m.is_held_by(pthread_t(0)));
+  }
+  EXPECT_FALSE(m.is_held_by(pthread_self()));
+  // 0 means "no holder", but no thread is 0
+  EXPECT_FALSE(m.is_held_by(pthread_t(0)));
+}
+
+// Make a thread that holds m with a TrackedLock until release is set.
+static std::thread hold_in_thread(TrackedMutex& m,
+                                  std::promise<pthread_t>& locked,
+                                  std::shared_future<void> release)
+{
+  return std::thread([&m, &locked, release] {
+    TrackedLock l(m);
+    locked.set_value(pthread_self());
+    release.wait();
+  });
+}
+
+TEST(TrackedLock, UnlockAndLock)
+{
+  TrackedMutex m;
+  TrackedLock l(m);
+
+  l.unlock();
+  EXPECT_FALSE(m.is_held_by(pthread_self()));
+
+  // A different thread can take the mutex while l is unlocked.
+  std::promise<pthread_t> locked;
+  std::promise<void> release;
+  auto t = hold_in_thread(m, locked, release.get_future().share());
+  pthread_t other = locked.get_future().get();
+  EXPECT_TRUE(m.is_held_by(other));
+  EXPECT_FALSE(m.is_held_by(pthread_self()));
+  release.set_value();
+  t.join();
+  EXPECT_FALSE(m.is_held_by(other));
+
+  l.lock();
+  EXPECT_TRUE(m.is_held_by(pthread_self()));
+}
+
+TEST(TrackedLock, UnlockedLockKeepsOtherHolder)
+{
+  TrackedMutex m;
+  std::promise<pthread_t> locked;
+  std::promise<void> release;
+  std::thread t;
+  pthread_t other = 0;
+  {
+    TrackedLock l(m);
+    l.unlock();
+    t = hold_in_thread(m, locked, release.get_future().share());
+    other = locked.get_future().get();
+    // l goes out of scope without the mutex
+  }
+  EXPECT_TRUE(m.is_held_by(other));
+  release.set_value();
+  t.join();
+  EXPECT_FALSE(m.is_held_by(other));
+}
+
+// A call in the wrong state must throw and must not change the holder.
+TEST(TrackedLock, MisuseKeepsHolder)
+{
+  TrackedMutex m;
+  std::condition_variable cond;
+  std::promise<pthread_t> locked;
+  std::promise<void> release;
+  TrackedLock l(m);
+  l.unlock();
+
+  auto t = hold_in_thread(m, locked, release.get_future().share());
+  pthread_t other = locked.get_future().get();
+  EXPECT_TRUE(m.is_held_by(other));
+  // l does not hold the mutex
+  EXPECT_THROW(l.unlock(), std::system_error);
+  EXPECT_TRUE(m.is_held_by(other));
+  EXPECT_THROW(l.wait(cond), std::system_error);
+  EXPECT_TRUE(m.is_held_by(other));
+  EXPECT_FALSE(m.is_held_by(pthread_self()));
+  release.set_value();
+  t.join();
+
+  l.lock();
+  // l holds the mutex
+  EXPECT_THROW(l.lock(), std::system_error);
+  EXPECT_TRUE(m.is_held_by(pthread_self()));
+}
+
+// The holder must name the waiting thread again after the wait, also
+// when a different thread took and released the mutex during the wait.
+TEST(TrackedLock, HolderAfterWait)
+{
+  TrackedMutex m;
+  std::condition_variable cond;
+  bool done = false;
+  bool other_was_holder = false;
+  pthread_t other = 0;
+
+  TrackedLock l(m);
+  // The thread can take m only while this thread waits.
+  std::thread t([&] {
+    TrackedLock lt(m);
+    other = pthread_self();
+    other_was_holder = m.is_held_by(other);
+    done = true;
+    cond.notify_all();
+  });
+  while (!done) {
+    l.wait(cond);
+  }
+  EXPECT_TRUE(m.is_held_by(pthread_self()));
+  EXPECT_TRUE(other_was_holder);
+  l.unlock();
+  t.join();
+  EXPECT_FALSE(m.is_held_by(pthread_self()));
+}
+
+// is_inside_log_lock(pthread_t) must name only the thread that holds a
+// log lock, and only while it holds the lock.
+TEST(Log, InsideLogLockOfOtherThread)
+{
+  SubsystemMap subs;
+  GatedLog log(&subs);
+
+  // A thread that waits and holds no log lock.
+  std::promise<void> release_idle;
+  std::thread idle([f = release_idle.get_future()] { f.wait(); });
+
+  // Stop a thread in flush(), with m_flush_mutex held.
+  log.close();
+  std::promise<void> flushed;
+  std::promise<void> release_flusher;
+  std::thread flusher([&, f = release_flusher.get_future()] {
+    log.flush();
+    flushed.set_value();
+    f.wait();
+  });
+  pthread_t inside = log.wait_for_stopped();
+  EXPECT_EQ(flusher.native_handle(), inside);
+
+  EXPECT_TRUE(log.is_inside_log_lock(inside));
+  EXPECT_FALSE(log.is_inside_log_lock(pthread_self()));
+  EXPECT_FALSE(log.is_inside_log_lock());
+  EXPECT_FALSE(log.is_inside_log_lock(idle.native_handle()));
+  EXPECT_FALSE(log.is_inside_log_lock(pthread_t(0)));
+
+  // The thread leaves the lock and stays alive.
+  log.open();
+  flushed.get_future().wait();
+  EXPECT_FALSE(log.is_inside_log_lock(inside));
+  EXPECT_FALSE(log.is_inside_log_lock(pthread_self()));
+
+  release_flusher.set_value();
+  flusher.join();
+  release_idle.set_value();
+  idle.join();
+}
 
 TEST(Log, Simple)
 {
