@@ -1,6 +1,7 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
 // vim: ts=8 sw=2 sts=2 expandtab ft=cpp
 
+#include <cerrno>
 #include <lua.hpp>
 #include "services/svc_zone.h"
 #include "rgw_lua_utils.h"
@@ -301,7 +302,13 @@ int install_packages(const DoutPrefixProvider *dpp, rgw::sal::Driver* driver,
       failed_packages.insert(package);
     }
   }
-  
+
+  // Surface per-package luarocks failures to script-package reload acks so
+  // radosgw-admin does not report success when an RGW could not install rocks.
+  if (!failed_packages.empty()) {
+    return -EIO;
+  }
+
   return 0;
 }
 
