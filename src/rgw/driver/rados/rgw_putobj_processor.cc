@@ -249,7 +249,13 @@ RadosWriter::~RadosWriter()
   if (need_to_remove_head) {
     std::string version_id;
     ldpp_dout(dpp, 5) << "NOTE: we are going to process the head obj (" << *raw_head << ")" << dendl;
-    int r = store->delete_obj(dpp, obj_ctx, bucket_info, head_obj, 0, y, 0);
+    RGWRados::Object del_target(store, bucket_info, obj_ctx, head_obj);
+    RGWRados::Object::Delete del_op(&del_target);
+    del_op.params.bucket_owner = bucket_info.owner;
+    // a head that this writer created is added to the quota stats only when
+    // its meta is written, so subtract it only if that happened
+    del_op.params.update_quota_stats = head_accounted;
+    int r = del_op.delete_obj(y, dpp, true, false, false);
     if (r < 0 && r != -ENOENT) {
       ldpp_dout(dpp, 0) << "WARNING: failed to remove obj (" << *raw_head << "), leaked" << dendl;
     }
@@ -575,6 +581,11 @@ int MultipartObjectProcessor::complete(
                         writer.get_trace(), flags & rgw::sal::FLAG_LOG_OP);
   if (r < 0)
     return r;
+  if (!obj_op.meta.canceled) {
+    // the part is counted now, but the steps below can still fail and leave
+    // its head to the writer's cleanup
+    writer.set_head_accounted();
+  }
 
   RGWUploadPartInfo info;
   string p = "part.";
