@@ -953,12 +953,15 @@ options:
   desc: propose the state changes of a recovering MDS rank at once
   long_desc: Record each step of an MDS rank's recovery (resolve, reconnect,
     rejoin, clientreplay, active) in the FSMap without waiting for
-    paxos_propose_interval. Clients of the rank wait for every step.
+    paxos_propose_interval. Clients of the rank wait for every step. Steps
+    reported within paxos_min_wait of each other, as by ranks that recover
+    together, go into the same FSMap epoch.
   default: true
   services:
   - mon
   see_also:
   - paxos_propose_interval
+  - paxos_min_wait
   flags:
   - runtime
 - name: mon_mds_beacon_timer

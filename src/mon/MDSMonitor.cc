@@ -249,6 +249,7 @@ void MDSMonitor::encode_pending(MonitorDBStore::TransactionRef t)
     pending.sanity(true);
   }
   pending.set_btime();
+  cancel_timer(recovery_propose_timer);
 
   // apply to paxos
   ceph_assert(get_last_committed() + 1 == pending.get_epoch());
@@ -891,7 +892,7 @@ bool MDSMonitor::prepare_beacon(MonOpRequestRef op)
            state == MDSMap::STATE_CLIENTREPLAY ||
            state == MDSMap::STATE_ACTIVE) &&
           g_conf().get_val<bool>("mon_mds_recovery_immediate_propose")) {
-        force_immediate_propose();
+        schedule_recovery_propose();
       }
 
       // Made it through special cases and validations, record the
@@ -2625,6 +2626,23 @@ void MDSMonitor::schedule_beacon_check()
     }});
 }
 
+// ranks that recover together report each step within a few ms: gather
+// them for paxos_min_wait instead of committing one map per rank
+void MDSMonitor::schedule_recovery_propose()
+{
+  if (recovery_propose_timer) {
+    return;
+  }
+  recovery_propose_timer = mon.timer.add_event_after(
+    g_conf()->paxos_min_wait,
+    new C_MonContext{&mon, [this](int r) {
+      recovery_propose_timer = nullptr;
+      if (r >= 0 && is_leader() && is_writeable()) {
+        propose_pending();
+      }
+    }});
+}
+
 void MDSMonitor::cancel_timer(Context*& timer)
 {
   if (timer) {
@@ -2636,6 +2654,7 @@ void MDSMonitor::cancel_timer(Context*& timer)
 void MDSMonitor::on_shutdown()
 {
   cancel_timer(beacon_timer);
+  cancel_timer(recovery_propose_timer);
 }
 
 MDSMonitor::MDSMonitor(Monitor &mn, Paxos &p, string service_name)
@@ -2651,6 +2670,7 @@ void MDSMonitor::on_restart()
   last_beacon.clear();
   next_beacon_deadline = mono_clock::zero();
   cancel_timer(beacon_timer);
+  cancel_timer(recovery_propose_timer);
 }
 
 boost::optional<const entity_addrvec_t&>
