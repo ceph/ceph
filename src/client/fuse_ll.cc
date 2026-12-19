@@ -36,6 +36,7 @@
 #include "common/debug.h"
 #include "common/errno.h"
 #include "common/safe_io.h"
+#include "global/global_init.h"
 #include "include/types.h"
 #include "Client.h"
 #include "Fh.h"
@@ -1501,12 +1502,10 @@ static void do_init(void *data, fuse_conn_info *conn)
 	   << cpp_strerror(err) << dendl;
       ceph_abort();
     }
-    //cout << "fuse init done signaling on fd " << fd_on_success << std::endl;
 
-    // close stdout, etc.
-    ::close(0);
-    ::close(1);
-    ::close(2);
+    // Keep the standard descriptors reserved so libfuse cannot reuse
+    // stderr for an internal pipe. The postfork start step handled stdin.
+    global_init_postfork_finish(client->cct);
   }
 }
 
