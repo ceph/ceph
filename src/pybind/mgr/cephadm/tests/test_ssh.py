@@ -23,6 +23,7 @@ from ceph.deployment.hostspec import HostSpec
 
 from cephadm import CephadmOrchestrator
 from cephadm.serve import CephadmServe
+from cephadm.ssh import HostConnectionError
 from cephadm.tests.fixtures import with_host, wait, async_side_effect
 from cephadm.utils import cephadmNoImage
 from orchestrator import OrchestratorError
@@ -918,3 +919,117 @@ class TestRunCephadmTiming:
         [line] = self._timing_lines(caplog)
         assert line.startswith('check-host on new1 (10.0.0.1) (cancelled) took ')
         assert '(connect ' in line
+
+
+class TestSSHSecurityPolicy:
+    def test_named_profiles_and_strict_custom_gating(self, cephadm_module, caplog):
+        caplog.set_level(logging.WARNING, logger='cephadm.ssh')
+        cephadm_module.ssh_kex_algs = 'curve25519-sha256'
+
+        # Default ignores custom ssh_* options with a warning
+        cephadm_module.get_tls_policy = mock.MagicMock(return_value={'profile': 'default'})
+        pol = cephadm_module.ssh.resolve_ssh_policy(warn_ignored=True)
+        assert pol.profile == 'default'
+        assert pol.kex_algs == ()
+        assert 'ignored' in caplog.text
+
+        # fips-140-3 enforces FIPS algorithms and ignores custom ssh_* options
+        cephadm_module.get_tls_policy = mock.MagicMock(return_value={'profile': 'fips-140-3'})
+        pol = cephadm_module.ssh.resolve_ssh_policy()
+        assert pol.kex_algs == ('ecdh-sha2-nistp384', 'ecdh-sha2-nistp256')
+        assert 'aes256-gcm@openssh.com' in pol.encryption_algs
+        assert 'ecdsa-sha2-nistp384-cert-v01@openssh.com' in pol.server_host_key_algs
+        assert 'ecdsa-sha2-nistp384-cert-v01@openssh.com' not in pol.signature_algs
+
+        # cnsa-2.0 enforces ML-KEM-1024 hybrid KEX + AES-256-GCM + P-384/RSA-SHA2-512
+        cephadm_module.get_tls_policy = mock.MagicMock(return_value={'profile': 'cnsa-2.0'})
+        pol = cephadm_module.ssh.resolve_ssh_policy()
+        assert pol.kex_algs == ('mlkem1024nistp384-sha384',)
+        assert pol.encryption_algs == ('aes256-gcm@openssh.com',)
+        assert pol.signature_algs == ('ecdsa-sha2-nistp384', 'rsa-sha2-512')
+        assert 'ecdsa-sha2-nistp384-cert-v01@openssh.com' in pol.server_host_key_algs
+
+        # custom honors ssh_* module options and strips cert suffixes from signature_algs
+        cephadm_module.get_tls_policy = mock.MagicMock(return_value={'profile': 'custom'})
+        cephadm_module.ssh_kex_algs = 'mlkem1024nistp384-sha384, ecdh-sha2-nistp384'
+        cephadm_module.ssh_ciphers = 'aes256-gcm@openssh.com'
+        cephadm_module.ssh_macs = 'hmac-sha2-512-etm@openssh.com'
+        cephadm_module.ssh_host_key_algs = 'ecdsa-sha2-nistp384,ecdsa-sha2-nistp384-cert-v01@openssh.com'
+        pol = cephadm_module.ssh.resolve_ssh_policy()
+        assert pol.kex_algs == ('mlkem1024nistp384-sha384', 'ecdh-sha2-nistp384')
+        assert pol.encryption_algs == ('aes256-gcm@openssh.com',)
+        assert pol.mac_algs == ('hmac-sha2-512-etm@openssh.com',)
+        assert pol.server_host_key_algs == (
+            'ecdsa-sha2-nistp384',
+            'ecdsa-sha2-nistp384-cert-v01@openssh.com',
+        )
+        assert pol.signature_algs == ('ecdsa-sha2-nistp384',)
+
+        # Unrecognized profile fails closed
+        cephadm_module.get_tls_policy = mock.MagicMock(return_value={'profile': 'bogus-profile'})
+        with pytest.raises(ValueError, match='Unrecognized security_profile'):
+            cephadm_module.ssh.resolve_ssh_policy()
+
+    def test_connect_passes_policy_options_and_rejects_noncompliant_keys(self, cephadm_module):
+        cephadm_module.ssh_user = 'root'
+        cephadm_module.ssh_config_fname = '/dev/null'
+        cephadm_module.ssh._client_keys = None
+
+        # ED25519 rejected under fips-140-3
+        cephadm_module.get_tls_policy = mock.MagicMock(return_value={'profile': 'fips-140-3'})
+        cephadm_module.ssh_pub = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAItest ceph-fsid'
+        with pytest.raises(HostConnectionError, match='ED25519'):
+            cephadm_module.wait_async(cephadm_module.ssh._connect('host1', '10.0.0.1'))
+
+        # P-256 rejected under cnsa-2.0
+        cephadm_module.get_tls_policy = mock.MagicMock(return_value={'profile': 'cnsa-2.0'})
+        cephadm_module.ssh_pub = 'ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTY= ceph-fsid'
+        with pytest.raises(HostConnectionError, match='P-256'):
+            cephadm_module.wait_async(cephadm_module.ssh._connect('host1', '10.0.0.1'))
+
+        # P-384 succeeds and passes CNSA 2.0 algorithms to SSHClientConnectionOptions
+        cephadm_module.ssh_pub = 'ecdsa-sha2-nistp384 AAAAE2VjZHNhLXNoYTItbmlzdHAzODQ= ceph-fsid'
+        fake_conn = mock.MagicMock()
+        with mock.patch('cephadm.ssh.asyncssh.SSHClientConnectionOptions') as mock_opts, \
+             mock.patch('cephadm.ssh.asyncssh.connect', new=mock.AsyncMock(return_value=fake_conn)):
+            conn = cephadm_module.wait_async(cephadm_module.ssh._connect('host1', '10.0.0.1'))
+            assert conn is fake_conn
+            _, kwargs = mock_opts.call_args
+            assert kwargs['kex_algs'] == ('mlkem1024nistp384-sha384',)
+            assert kwargs['encryption_algs'] == ('aes256-gcm@openssh.com',)
+            assert kwargs['signature_algs'] == ('ecdsa-sha2-nistp384', 'rsa-sha2-512')
+
+    def test_generate_key_selects_ecdsa384_under_named_profiles(self, cephadm_module):
+        for profile in ('fips-140-3', 'cnsa-2.0-transitional', 'cnsa-2.0'):
+            cephadm_module.ssh_pub = None
+            cephadm_module.ssh_key = None
+            cephadm_module.get_tls_policy = mock.MagicMock(return_value={'profile': profile})
+            recorded = []
+
+            def fake_keygen(args):
+                recorded.append(args)
+                path = args[args.index('-f') + 1]
+                with open(path, 'w') as f:
+                    f.write('PRIVATE')
+                with open(path + '.pub', 'w') as f:
+                    f.write('ecdsa-sha2-nistp384 AAAA ceph-test')
+
+            with mock.patch('cephadm.module.subprocess.check_call', side_effect=fake_keygen), \
+                 mock.patch.object(cephadm_module.ssh, '_reconfig_ssh'):
+                rc, _, _ = cephadm_module._generate_key()
+            assert rc == 0
+            assert ['-t', 'ecdsa', '-b', '384'] == recorded[0][1:5]
+
+    def test_config_notify_resets_ssh_cons_on_policy_change(self, cephadm_module):
+        cephadm_module.get_tls_policy = mock.MagicMock(return_value={'profile': 'default'})
+        cephadm_module.config_notify()
+
+        with mock.patch.object(cephadm_module.ssh, '_reset_cons') as mock_reset:
+            # Unchanged policy does not drop connections
+            cephadm_module.config_notify()
+            mock_reset.assert_not_called()
+
+            # Switching to fips-140-3 drops cached SSH connections
+            cephadm_module.get_tls_policy = mock.MagicMock(return_value={'profile': 'fips-140-3'})
+            cephadm_module.config_notify()
+            mock_reset.assert_called_once()
