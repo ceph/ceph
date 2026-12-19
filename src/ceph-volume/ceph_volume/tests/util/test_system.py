@@ -57,6 +57,116 @@ class TestMkdirP(object):
         system.mkdir_p(path, chown=False)
         assert os.path.isdir(path)
 
+    def test_chowns_symlink_itself(self, monkeypatch, tmpdir):
+        monkeypatch.setattr(system, 'get_ceph_user_ids', lambda: (167, 167))
+        calls = []
+        monkeypatch.setattr(system.os, 'chown',
+                            lambda *a, **kw: calls.append((a, kw)))
+        target = os.path.join(str(tmpdir), 'target')
+        os.mkdir(target)
+        link = os.path.join(str(tmpdir), 'link')
+        os.symlink(target, link)
+        system.mkdir_p(link)
+        assert calls == [((link, 167, 167), {'follow_symlinks': False})]
+
+
+class TestChown(object):
+
+    def _setup(self, monkeypatch, fake_run, tmpdir):
+        monkeypatch.setattr(system, 'get_ceph_user_ids', lambda: (167, 167))
+        target = os.path.join(str(tmpdir), 'target')
+        os.mkdir(target)
+        link = os.path.join(str(tmpdir), 'link')
+        os.symlink(target, link)
+        return target, link
+
+    def test_resolves_symlink_by_default(self, monkeypatch, fake_run, tmpdir):
+        target, link = self._setup(monkeypatch, fake_run, tmpdir)
+        system.chown(link)
+        assert [c['args'][0] for c in fake_run.calls] == [
+            ['chown', '-h', 'ceph:ceph', link],
+            ['chown', '-R', 'ceph:ceph', target]]
+
+    def test_does_not_resolve_symlink_without_follow(self, monkeypatch, fake_run, tmpdir):
+        target, link = self._setup(monkeypatch, fake_run, tmpdir)
+        system.chown(link, follow_symlinks=False)
+        assert [c['args'][0] for c in fake_run.calls] == [
+            ['chown', '-h', 'ceph:ceph', link]]
+
+    def test_directory_without_follow(self, monkeypatch, fake_run, tmpdir):
+        target, link = self._setup(monkeypatch, fake_run, tmpdir)
+        system.chown(target, follow_symlinks=False)
+        assert [c['args'][0] for c in fake_run.calls] == [
+            ['chown', '-R', 'ceph:ceph', target]]
+
+
+class TestWriteFileNofollow(object):
+
+    def test_creates_file(self, tmpdir):
+        system.write_file_nofollow(str(tmpdir), 'keyring', b'data\n')
+        path = os.path.join(str(tmpdir), 'keyring')
+        with open(path, 'rb') as f:
+            assert f.read() == b'data\n'
+        assert os.stat(path).st_mode & 0o777 == 0o600
+        assert os.listdir(str(tmpdir)) == ['keyring']
+
+    def test_replaces_regular_file(self, tmpdir):
+        path = os.path.join(str(tmpdir), 'keyring')
+        with open(path, 'w') as f:
+            f.write('old contents that are longer\n')
+        system.write_file_nofollow(str(tmpdir), 'keyring', b'new\n')
+        with open(path, 'rb') as f:
+            assert f.read() == b'new\n'
+
+    def test_replaces_symlink_without_following_it(self, tmpdir):
+        target = os.path.join(str(tmpdir), 'target')
+        with open(target, 'w') as f:
+            f.write('unchanged\n')
+        osd_dir = os.path.join(str(tmpdir), 'osd')
+        os.mkdir(osd_dir)
+        os.symlink(target, os.path.join(osd_dir, 'keyring'))
+        system.write_file_nofollow(osd_dir, 'keyring', b'new\n')
+        assert not os.path.islink(os.path.join(osd_dir, 'keyring'))
+        with open(os.path.join(osd_dir, 'keyring'), 'rb') as f:
+            assert f.read() == b'new\n'
+        with open(target) as f:
+            assert f.read() == 'unchanged\n'
+
+    def test_does_not_create_target_of_dangling_symlink(self, tmpdir):
+        target = os.path.join(str(tmpdir), 'absent')
+        osd_dir = os.path.join(str(tmpdir), 'osd')
+        os.mkdir(osd_dir)
+        os.symlink(target, os.path.join(osd_dir, 'keyring'))
+        system.write_file_nofollow(osd_dir, 'keyring', b'new\n')
+        assert not os.path.lexists(target)
+        assert os.path.isfile(os.path.join(osd_dir, 'keyring'))
+
+    def test_replaces_stale_temporary_symlink(self, tmpdir):
+        target = os.path.join(str(tmpdir), 'absent')
+        osd_dir = os.path.join(str(tmpdir), 'osd')
+        os.mkdir(osd_dir)
+        os.symlink(target, os.path.join(osd_dir, '.keyring.tmp'))
+        system.write_file_nofollow(osd_dir, 'keyring', b'new\n')
+        assert not os.path.lexists(target)
+        assert os.listdir(osd_dir) == ['keyring']
+
+    def test_refuses_symlinked_directory(self, tmpdir):
+        real_dir = os.path.join(str(tmpdir), 'real')
+        os.mkdir(real_dir)
+        link = os.path.join(str(tmpdir), 'osd')
+        os.symlink(real_dir, link)
+        with pytest.raises(OSError):
+            system.write_file_nofollow(link, 'keyring', b'new\n')
+        assert os.listdir(real_dir) == []
+
+    def test_sets_owner(self, tmpdir, monkeypatch):
+        calls = []
+        monkeypatch.setattr(system.os, 'fchown',
+                            lambda fd, uid, gid: calls.append((uid, gid)))
+        system.write_file_nofollow(str(tmpdir), 'keyring', b'new\n',
+                                   owner=(167, 167))
+        assert calls == [(167, 167)]
+
 
 @pytest.fixture
 def fake_proc(tmpdir, monkeypatch):

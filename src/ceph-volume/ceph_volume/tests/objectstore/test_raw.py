@@ -201,11 +201,14 @@ class TestRaw:
         m_exists.side_effect = lambda path: True
         m_create_osd_path.return_value = MagicMock()
         m_unlink.return_value = MagicMock()
-        monkeypatch.setattr(system, 'chown', lambda path: 0)
+        chowns = []
+        monkeypatch.setattr(system, 'chown',
+                            lambda path, **kw: chowns.append((path, kw)))
         monkeypatch.setattr(system, 'path_is_mounted', lambda path: 0)
         self.raw_bs.osd_id = '1'
         self.raw_bs.osd_fsid = 'test-fsid'
         self.raw_bs._activate()
+        assert chowns == [('/var/lib/ceph/osd/ceph-1', {'follow_symlinks': False})] * 2
         calls = [call('/var/lib/ceph/osd/ceph-1/block'),
                  call('/var/lib/ceph/osd/ceph-1/block.db'),
                  call('/var/lib/ceph/osd/ceph-1/block.wal')]
@@ -216,6 +219,43 @@ class TestRaw:
         assert m_unlink.mock_calls == calls
         assert m_exists.mock_calls == calls
         assert m_create_osd_path.mock_calls == [call('1', tmpfs=True)]
+
+    @patch('ceph_volume.conf.cluster', 'ceph')
+    @patch(
+        'ceph_volume.objectstore.raw.RawOsdCryptMappers.backing_device_path',
+        return_value='',
+    )
+    @patch('ceph_volume.objectstore.raw.prepare_utils.create_osd_path')
+    @patch('ceph_volume.objectstore.raw.process.run')
+    @patch('os.unlink')
+    @patch('os.path.lexists', Mock(return_value=True))
+    def test__activate_refuses_linked_osd_path(self,
+                                               m_unlink,
+                                               m_run,
+                                               m_create_osd_path,
+                                               m_backing_device_path,
+                                               monkeypatch,
+                                               fake_call,
+                                               factory):
+        # a link at the OSD path to a mount point: path_is_mounted() is true
+        chowns = []
+        monkeypatch.setattr(system, 'chown',
+                            lambda path, **kw: chowns.append(path))
+        monkeypatch.setattr(system, 'path_is_mounted', lambda path: True)
+        monkeypatch.setattr('ceph_volume.util.prepare.os.path.islink',
+                            lambda path: path == '/var/lib/ceph/osd/ceph-1')
+        self.raw_bs.args = factory(no_tmpfs=True)
+        self.raw_bs.block_device_path = '/dev/sda'
+        self.raw_bs.db_device_path = ''
+        self.raw_bs.wal_device_path = ''
+        self.raw_bs.osd_id = '1'
+        self.raw_bs.osd_fsid = 'test-fsid'
+        with pytest.raises(RuntimeError):
+            self.raw_bs._activate()
+        assert m_unlink.mock_calls == []
+        assert chowns == []
+        assert m_run.mock_calls == []
+        assert m_create_osd_path.mock_calls == []
 
     def test_activate_raises_exception(self,
                                        is_root,
