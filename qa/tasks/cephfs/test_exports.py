@@ -2,6 +2,8 @@ import logging
 import random
 import signal
 import time
+from io import StringIO
+from textwrap import dedent
 from tasks.cephfs.fuse_mount import FuseMount
 from tasks.cephfs.cephfs_test_case import CephFSTestCase
 from teuthology.exceptions import CommandFailedError
@@ -194,6 +196,139 @@ class TestExportPin(CephFSTestCase):
         self.mount_a.run_shell_payload("mv 9/8 1/2")
         self._wait_subtrees([('/1', 1), ("/1/2/8", 0)], status=self.status, rank=0)
 
+    def test_stop_with_no_writer_gap(self):
+        """
+        That a client that writes in directories of a stopping rank does
+        not wait for that rank at the end of the stop. The rank closes the
+        session of the client, and the client sends its next requests to
+        the new auth rank. From the close to 3 s after the rank stopped,
+        the longest time with no create is less than 1 s. Before, the
+        client opened a new session with the stopping rank and waited
+        until the MDSMap showed that the rank stopped: the gap was as long
+        as the time from the close to the end of the stop (2 s or more in
+        the runs). With the correction the longest gaps were 0.05 s to
+        0.06 s.
+
+        The test finds the time of the close with a tight poll of the
+        sessions of the rank. The window starts at the start of the last
+        poll that saw a session, or directly before the stop command if
+        no poll saw a session. It can start early by the duration of two
+        polls, but not late. The test can detect a gap of 1 s or more that
+        starts at the close or later. It cannot detect a shorter gap, or a
+        wait of the writers before the close: the export of the subtrees
+        of the rank can make such a wait. If the two polls take more than
+        0.5 s, the window starts at the end of the first poll that saw no
+        session, and the test logs a warning. Then the test can miss a gap
+        shorter than 1 s plus the duration of the two polls.
+
+        The test runs only with ceph-fuse.
+        """
+        if not isinstance(self.mount_a, FuseMount):
+            self.skipTest("the kernel client has no fix for the wait at the "
+                          "end of a stop")
+        writer_script = dedent("""
+            import os, sys, time
+            d = sys.argv[1]
+            stop = os.path.join(d, "stop")
+            i = 0
+            with open(os.path.join(d, "progress"), "a") as progress:
+                while not os.path.exists(stop):
+                    with open(os.path.join(d, "w%d" % i), "w") as f:
+                        f.write(str(i))
+                    progress.write("%f\\n" % time.time())
+                    progress.flush()
+                    i += 1
+                    time.sleep(0.05)
+            """)
+        dirs = ["gap0", "gap1"]
+        for d in dirs:
+            self.mount_a.run_shell_payload(f"mkdir {d} && touch {d}/keep")
+            self.mount_a.setfattr(d, "ceph.dir.pin", "2")
+            self._wait_subtrees([(f"/{d}", 2)], rank=2, path=f"/{d}")
+        name = self.fs.get_rank(rank=2)['name']
+
+        def open_sessions():
+            try:
+                sessions = self.fs.mds_asok(['session', 'ls'], mds_id=name)
+            except CommandFailedError:
+                return None
+            return len([s for s in sessions
+                        if s['state'] in ("open", "opening", "stale")])
+
+        script = self.mount_a.client_remote.mktemp(data=writer_script)
+        writers = [self.mount_a.run_shell_payload(f"python3 {script} {d}",
+                                                  wait=False)
+                   for d in dirs]
+        t_down = None
+        try:
+            self.wait_until_true(lambda: (open_sessions() or 0) > 0,
+                                 timeout=30)
+            time.sleep(3)
+            # Poll only the sessions of rank 2, with no sleep, to find the
+            # time of the close. "seen" is the last poll that saw a session
+            # (at first the time directly before the stop command) and
+            # "zero" the first poll that saw none (or no rank).
+            self.assertTrue(open_sessions(), "rank 2 has no session")
+            begin = time.time()
+            seen = (begin, begin)
+            self.fs.set_max_mds(2)
+            deadline = time.time() + 120
+            while True:
+                self.assertLess(time.time(), deadline,
+                                "rank 2 did not close the sessions")
+                begin = time.time()
+                count = open_sessions()
+                end = time.time()
+                if not count:
+                    zero = (begin, end)
+                    break
+                seen = (begin, end)
+            while 2 in self.fs.get_mds_map()['in']:
+                self.assertLess(time.time(), deadline, "rank 2 did not stop")
+                time.sleep(0.2)
+            t_down = time.time()
+            time.sleep(3)
+        finally:
+            self.mount_a.run_shell_payload(
+                " ; ".join(f"touch {d}/stop" for d in dirs), timeout=30,
+                check_status=False)
+            self.wait_until_true(lambda: all(w.finished for w in writers),
+                                 timeout=60)
+        self.assertIsNotNone(t_down, "rank 2 did not stop")
+        # The close came after the start of the last poll that saw a
+        # session, and before the end of the first poll that saw none.
+        uncertainty = zero[1] - seen[0]
+        log.info(f"close of the sessions: uncertainty {uncertainty:.2f}s "
+                 f"(polls of {seen[1] - seen[0]:.2f}s and "
+                 f"{zero[1] - zero[0]:.2f}s)")
+        if uncertainty <= 0.5:
+            t_close = seen[0]
+        else:
+            # The window can include a wait of the writers before the
+            # close: start it after the first poll that saw no session.
+            t_close = zero[1]
+            log.warning(f"slow polls: the window starts {uncertainty:.2f}s "
+                        f"after the start of the last poll that saw a "
+                        f"session; the test can miss a gap shorter than "
+                        f"{1 + uncertainty:.2f}s")
+        # The writers record the time of the client host. Compare it with
+        # the local time in the middle of the call.
+        before = time.time()
+        p = self.mount_a.client_remote.run(args=["date", "+%s.%N"],
+                                           stdout=StringIO())
+        skew = (float(p.stdout.getvalue().strip())
+                - (before + time.time()) / 2)
+        start, end = t_close + skew, t_down + skew + 3
+        for d, w in zip(dirs, writers):
+            w.wait()
+            times = [float(t) for t in
+                     self.mount_a.read_file(f"{d}/progress").split()]
+            points = [start] + [t for t in times if start < t < end] + [end]
+            gap = max(b - a for a, b in zip(points, points[1:]))
+            log.info(f"{d}: longest gap {gap:.2f}s after the close of the "
+                     f"sessions")
+            self.assertLess(gap, 1.0)
+
     def test_getfattr(self):
         # pin /1 to rank 0
         self.mount_a.setfattr("1", "ceph.dir.pin", "1")
@@ -259,6 +394,37 @@ done
         self.assertLessEqual(getlrg()-1, lrg) # at most one ESubtree separating events
         self.assertLess(time.time()-start, 120)
 
+    def test_stop_with_minor_last_segment(self):
+        """
+        That a rank stops when its log ends in a minor segment.
+
+        With mds_log_events_per_segment=2 and no mds_debug_subtrees, the
+        log of a stopping rank often ended in a minor segment after the
+        last subtree map. The rank could not trim it, and it stayed in
+        up:stopping with "still >1 segments, waiting for log to trim".
+        """
+        for key, value in (('mds_debug_subtrees', 'false'),
+                           ('mds_log_events_per_segment', '2')):
+            self.config_set('mds', key, value)
+            self.addCleanup(self.config_rm, 'mds', key)
+        for cycle in range(3):
+            log.info(f"cycle {cycle}")
+            path = f"minor{cycle}"
+            # an export pin moves only a directory with entries
+            self.mount_a.run_shell_payload(f"mkdir {path} && touch {path}/keep")
+            self.mount_a.setfattr(path, "ceph.dir.pin", "2")
+            self._wait_subtrees([(f"/{path}", 2)], rank=2, path=f"/{path}")
+            self.mount_a.run_shell_payload(
+                f"for i in $(seq 1 20); do echo $i > {path}/f$i; done && "
+                f"for i in $(seq 2 2 20); do rm {path}/f$i; done")
+            self.fs.set_max_mds(2)
+            self.wait_until_true(
+                lambda: 2 not in self.fs.get_mds_map()['in'], timeout=180)
+            self.fs.set_max_mds(3)
+            self.fs.wait_for_daemons()
+        self.mount_a.run_shell_payload(
+            "test $(cat minor0/f19) = 19 && test $(cat minor2/f1) = 1")
+
     def test_export_pin_cache_drop(self):
         """
         That the export pin does not prevent empty (nothing in cache) subtree merging.
@@ -272,6 +438,58 @@ done
             self.fs.ranks_tell(["cache", "drop"], status=self.status)
         # drop cache multiple times to clear replica pins
         self._wait_subtrees([], status=self.status, action=_drop)
+
+    def test_stop_ends_soon_after_session_close(self):
+        """
+        That a stopping rank ends soon after it closes the sessions of its
+        clients: the time from the close of the sessions to the MDSMap that
+        shows the rank stopped is less than 10 s, while a client writes in a
+        directory that leaves the rank. Before, each step of the stop after
+        the close waited for the next tick of the rank: about 20 s in all.
+        """
+        self.mount_a.run_shell_payload("mkdir soon && touch soon/keep")
+        self.mount_a.setfattr("soon", "ceph.dir.pin", "2")
+        self._wait_subtrees([("/soon", 2)], rank=2, path="/soon")
+        name = self.fs.get_rank(rank=2)['name']
+
+        def open_sessions():
+            try:
+                sessions = self.fs.mds_asok(['session', 'ls'], mds_id=name)
+            except CommandFailedError:
+                return None
+            return len([s for s in sessions
+                        if s['state'] in ("open", "opening", "stale")])
+
+        writer = self.mount_a.run_shell_payload(
+            "i=0; while ! test -f stop_soon && test -d soon; do "
+            "echo $i > soon/f$((i % 20)); i=$((i + 1)); sleep 0.05; done",
+            wait=False)
+        t_close = t_down = None
+        try:
+            self.wait_until_true(lambda: (open_sessions() or 0) > 0,
+                                 timeout=30)
+            self.fs.set_max_mds(2)
+            deadline = time.time() + 120
+            t_poll = time.time()
+            while time.time() < deadline:
+                if 2 not in self.fs.get_mds_map()['in']:
+                    t_down = time.time()
+                    # the close came after the last poll of the sessions
+                    t_close = t_close or t_poll
+                    break
+                t_poll = time.time()
+                if t_close is None and open_sessions() == 0:
+                    t_close = t_poll
+                time.sleep(0.2)
+        finally:
+            self.mount_a.run_shell_payload("touch stop_soon", timeout=30,
+                                           check_status=False)
+            self.wait_until_true(lambda: writer.finished, timeout=60)
+        self.assertIsNotNone(t_down, "rank 2 did not stop")
+        log.info(f"rank 2 stopped {t_down - t_close:.1f}s after the close "
+                 f"of the sessions")
+        self.assertLess(t_down - t_close, 10)
+        writer.wait()
 
     def test_open_file(self):
         """
@@ -335,6 +553,169 @@ done
         self.mount_a.umount_wait(force=True)
 
         self.assertTrue(success, "open operation failed")
+
+    def test_stop_with_one_event_per_segment(self):
+        """
+        That a rank stops with mds_log_events_per_segment=1.
+
+        Before, a segment with only its boundary event was full, so each
+        boundary event (subtree map, ELid) was followed at once by an
+        ESegment. The last segment of a stopping rank was then always a
+        minor segment. The rank stayed in up:stopping with "still >1
+        segments, waiting for log to trim".
+        """
+        self.config_set('mds', 'mds_log_events_per_segment', '1')
+        self.addCleanup(self.config_rm, 'mds', 'mds_log_events_per_segment')
+        for rank in (1, 2):
+            path = f"one{rank}"
+            # an export pin moves only a directory with entries
+            self.mount_a.run_shell_payload(f"mkdir {path} && touch {path}/keep")
+            self.mount_a.setfattr(path, "ceph.dir.pin", str(rank))
+            self._wait_subtrees([(f"/{path}", rank)], rank=rank,
+                                path=f"/{path}")
+            self.mount_a.run_shell_payload(
+                f"for i in $(seq 1 20); do echo $i > {path}/f$i; done")
+        self.fs.set_max_mds(2)
+        self.wait_until_true(lambda: 2 not in self.fs.get_mds_map()['in'],
+                             timeout=180)
+        self.fs.wait_for_daemons()
+        self.mount_a.run_shell_payload(
+            "test $(cat one1/f20) = 20 && test $(cat one2/f20) = 20")
+
+    def test_lookup_stopped_rank_no_up_rank(self):
+        """
+        That a lookup does not loop when the client chooses a stopped rank
+        from its replica map and no rank is up. The test shows the removal
+        of the stopped rank from the replica map. See
+        check_lookup_with_no_up_rank().
+        """
+        def stop_ranks():
+            self.fs.set_max_mds(1)
+            self.wait_until_true(
+                lambda: self.fs.get_mds_map()['in'] == [0], timeout=180)
+        check_lookup_with_no_up_rank(self, self.mount_a, stop_ranks)
+
+
+LOOKUP_SCRIPT = dedent("""
+    import os, sys, time
+    d, tmp = sys.argv[1], sys.argv[2]
+    fd = os.open(d, os.O_RDONLY | os.O_DIRECTORY)
+    open(os.path.join(tmp, "opened"), "w").close()
+    while not os.path.exists(os.path.join(tmp, "go")):
+        time.sleep(0.1)
+    try:
+        os.stat("absent", dir_fd=fd)
+    except FileNotFoundError:
+        pass
+    open(os.path.join(tmp, "done"), "w").close()
+    """)
+
+
+def client_replica_ranks(mount, ino):
+    """
+    Return the set of ranks in the replica map ("frag_repmap") of the client
+    for the directory ino.
+    """
+    ranks = set()
+    for entry in mount.admin_socket(['dump_cache'])['cache']:
+        if 'dir_hashed' in entry and int(entry['ino'], 16) == ino:
+            for frag in entry.get('dirfrags', []):
+                ranks.update(frag['repmap'])
+    return ranks
+
+
+def client_asok_answers(mount, timeout=30):
+    """
+    Return True if the admin socket of the client answers "status" in
+    timeout seconds. The command takes the client_lock.
+    """
+    p = mount.client_remote.run(
+        args=['timeout', str(timeout), 'sudo', mount._prefix + 'ceph',
+              '--admin-daemon', mount.find_admin_socket(), 'status'],
+        stdout=StringIO(), stderr=StringIO(), check_status=False)
+    return p.exitstatus == 0
+
+
+def check_lookup_with_no_up_rank(test, mount, stop_ranks):
+    """
+    That a lookup does not loop with the client_lock held when the client
+    chooses a rank that has stopped (or drained) from its replica map and
+    no rank is up.
+
+    The replica map of a directory has the auth rank and the ranks with a
+    replica. Pin /repmap to rank 1 and /repmap/sub to rank 2: rank 1 keeps
+    a replica of the dirfrag of /repmap/sub, so a reply of rank 2 gives the
+    client the replica map {1, 2} with no rank that can come back. Then
+    stop_ranks() stops or drains ranks 1 and 2, and "fs fail" leaves no rank
+    up. A lookup in /repmap/sub chooses rank 1 or 2 from the replica map.
+    Before the fix, the client then looped with no wait: it did not process
+    the next MDSMap, its admin socket did not answer, and the lookup did not
+    end.
+
+    The test shows the rule that removes a stopped (or drained) rank from
+    the replica map. The client removes ranks 1 and 2, chooses rank 0 from
+    the caps of the directory, and waits for an MDSMap in which rank 0 is
+    active. The test does not reach the wait for a target rank that has
+    stopped when no rank is up (Client::make_request()).
+
+    The file system must have 3 active ranks. The test uses the admin
+    socket of ceph-fuse: it skips a mount that is not a FuseMount.
+    """
+    if not isinstance(mount, FuseMount):
+        test.skipTest("the test uses the admin socket of ceph-fuse")
+    mount.run_shell_payload("mkdir -p repmap/sub && touch repmap/sub/keep")
+    mount.setfattr("repmap", "ceph.dir.pin", "1")
+    test._wait_subtrees([('/repmap', 1)], rank=1, path='/repmap')
+    mount.setfattr("repmap/sub", "ceph.dir.pin", "2")
+    test._wait_subtrees([('/repmap', 1), ('/repmap/sub', 2)], rank=1,
+                        path='/repmap')
+    ino = mount.path_to_ino("repmap/sub")
+
+    # A create goes to rank 2, the auth rank. Its reply has the replica map.
+    files = iter(range(1000))
+    def replica_map_filled():
+        mount.run_shell_payload(f"touch repmap/sub/f{next(files)}")
+        return client_replica_ranks(mount, ino) == {1, 2}
+    test.wait_until_true(replica_map_filled, timeout=60)
+
+    stop_ranks()
+    # The client changes the replica map only from a reply of the auth rank
+    # for the directory. No request went to the directory since the creates.
+    test.assertEqual(client_replica_ranks(mount, ino), {1, 2})
+
+    tmp = mount.client_remote.mkdtemp()
+    script = mount.client_remote.mktemp(data=LOOKUP_SCRIPT)
+    lookup = mount.run_shell_payload(f"python3 {script} repmap/sub {tmp}",
+                                     wait=False)
+
+    def marker(name):
+        p = mount.client_remote.run(args=['test', '-e', f"{tmp}/{name}"],
+                                    check_status=False)
+        return p.exitstatus == 0
+    test.wait_until_true(lambda: marker("opened"), timeout=30)
+
+    test.fs.fail()
+    test.wait_until_true(lambda: not test.fs.get_mds_map()['up'], timeout=60)
+    mount.client_remote.run(args=['touch', f"{tmp}/go"])
+
+    # The lookup waits for an MDSMap with an up rank. Meanwhile the client
+    # must process other work.
+    time.sleep(5)
+    test.assertFalse(lookup.finished)
+    test.assertTrue(client_asok_answers(mount),
+                    "the client admin socket does not answer")
+
+    test.fs.set_joinable(True)
+    def rank0_active():
+        mds_map = test.fs.get_mds_map()
+        return any(info['rank'] == 0 and info['state'] == 'up:active'
+                   for info in mds_map['info'].values())
+    test.wait_until_true(rank0_active, timeout=120)
+    test.wait_until_true(lambda: lookup.finished, timeout=60)
+    lookup.wait()
+    test.assertTrue(marker("done"))
+    test.assertTrue(client_asok_answers(mount))
+
 
 class TestEphemeralPins(CephFSTestCase):
     MDSS_REQUIRED = 3
@@ -1400,6 +1781,108 @@ class TestBalMask(CephFSTestCase):
         self.fs.set_max_mds(3)
         self.status = self.fs.wait_for_daemons()
         self._wait_subtrees([('/1', 2)], status=self.status)
+
+    def test_mds_shrink_one_export(self):
+        """
+        That a rank that stops sends a directory with a ceph.dir.bal.mask
+        directly to a rank of the mask. The directory /1 has the mask "1,2"
+        and is on rank 2, and rank 2 stops. The directory goes to rank 1,
+        and rank 0 does not import it on the way.
+        """
+
+        self.mount_a.run_shell_payload(
+            "for i in $(seq 1 10); do echo $i > 1/f$i; done")
+        self.mount_a.setfattr("1", "ceph.dir.bal.mask", "2")
+        self._wait_xattrs(self.mount_a, "1", "ceph.dir.bal.mask", "2")
+        self._wait_subtrees([('/1', 2)], status=self.status)
+
+        # rank 2 is in the new mask: the directory stays on rank 2
+        self.mount_a.setfattr("1", "ceph.dir.bal.mask", "1,2")
+        self._wait_xattrs(self.mount_a, "1", "ceph.dir.bal.mask", "1,2")
+        # Rank 2 reads the mask from its replica of the inode of /1. Wait
+        # until the replica has the new mask before the stop.
+        ino = self.mount_a.path_to_ino("1")
+
+        def replica_mask():
+            inode = self.fs.rank_asok(['dump', 'inode', str(ino)], rank=2,
+                                      status=self.status)
+            for x in inode.get('xattrs', []):
+                if x['key'] == "ceph.dir.bal.mask":
+                    return x['val']
+            return None
+        self.wait_until_equal(replica_mask, "1,2", timeout=60)
+        self._wait_subtrees([('/1', 2)], status=self.status)
+
+        def imported(rank):
+            return self.fs.rank_asok(['perf', 'dump', 'mds'], rank=rank,
+                                     status=self.status)['mds']['imported']
+        imported0 = imported(0)
+
+        self.fs.set_max_mds(2)
+        self.status = self.fs.wait_for_daemons()
+        self._wait_subtrees([('/1', 1)], status=self.status)
+        self.assertEqual(imported(0) - imported0, 0,
+                         "rank 0 imported /1 before rank 1")
+        self.mount_a.run_shell_payload("test $(cat 1/f10) = 10")
+
+    def test_mds_shrink_no_mask_one_export(self):
+        """
+        That a rank that stops sends a directory with no ceph.dir.bal.mask
+        directly to rank 0 when max_mds goes from 3 to 1: the default mask
+        then has only rank 0. The directory /x/y is on rank 2, and its
+        parent directory /x is on rank 1. Rank 0 imports /x/y one time,
+        and rank 1 does not import it on the way.
+
+        Rank 1 runs with mds_bal_export_pin false, so that
+        MDBalancer::handle_rank_mask() of rank 1 does not send /x to rank 0
+        before the stop of rank 2. Rank 2 stays up:active until the monitor
+        stops it, and its handle_rank_mask() can then send /x/y to rank 0
+        before the stop. Thus rank 2 runs with mds_max_export_size 0 until
+        it is in up:stopping. Its exports then stay in the export queue,
+        and each pass of the stop clears this queue. Only the stop selects
+        the destination of /x/y.
+        """
+
+        self.mount_a.run_shell_payload(
+            "mkdir -p x/y && touch x/f && "
+            "for i in $(seq 1 10); do echo $i > x/y/f$i; done")
+        self.fs.rank_asok(['config', 'set', 'mds_bal_export_pin', 'false'],
+                          rank=1, status=self.status)
+        self.fs.rank_asok(['export', 'dir', '/x', '1'], rank=0,
+                          status=self.status)
+        self._wait_subtrees([('/x', 1)], status=self.status, rank="all")
+        self.fs.rank_asok(['export', 'dir', '/x/y', '2'], rank=1,
+                          status=self.status)
+        self._wait_subtrees([('/x', 1), ('/x/y', 2)], status=self.status,
+                            rank="all")
+
+        def imported(rank):
+            return self.fs.rank_asok(['perf', 'dump', 'mds'], rank=rank,
+                                     status=self.status)['mds']['imported']
+        imported0 = imported(0)
+        imported1 = imported(1)
+
+        def rank2_asok(cmd):
+            return self.fs.rank_asok(cmd, rank=2, status=self.status)
+        size = rank2_asok(['config', 'get',
+                           'mds_max_export_size'])['mds_max_export_size']
+        rank2_asok(['config', 'set', 'mds_max_export_size', '0'])
+        self.fs.set_max_mds(1)
+        # MDBalancer::tick() does not run on a rank in up:stopping.
+        self.wait_until_true(
+            lambda: rank2_asok(['status'])['state'] == 'up:stopping',
+            timeout=60, period=0.5)
+        rank2_asok(['config', 'set', 'mds_max_export_size', size])
+        # The monitor stops rank 1 only after rank 2 is stopped.
+        self.wait_until_true(lambda: 2 in self.fs.get_mds_map()['stopped'],
+                             timeout=120, period=0.5)
+        self.assertEqual(imported(1) - imported1, 0,
+                         "rank 1 imported /x/y before rank 0")
+        self.status = self.fs.wait_for_daemons()
+        # /x/y from rank 2 and /x from rank 1
+        self.assertEqual(imported(0) - imported0, 2,
+                         "rank 0 did not import /x/y and /x one time each")
+        self.mount_a.run_shell_payload("test $(cat x/y/f10) = 10")
 
     def test_mds_grow(self):
         """

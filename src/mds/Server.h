@@ -404,6 +404,13 @@ public:
   void journal_quarantine_inode(MDRequestRef const& mdr, CInode *cur, unsigned qtine_op, QtineMgr qtine_mgr);
 
 private:
+  /**
+   * Return true if this rank drops a session open request: a rank in
+   * up:stopping or up:draining that is the root rank, that capped its log,
+   * or for which MDCache::has_auth_subtree_except_mdsdir() is false.
+   */
+  bool drops_session_open() const;
+
   friend class MDSContinuation;
   friend class ServerContext;
   friend class ServerLogContext;

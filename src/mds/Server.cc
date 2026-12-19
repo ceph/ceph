@@ -336,7 +336,7 @@ void Server::dispatch(const cref_t<Message> &m)
   bool sessionclosed_isok = replay_unsafe_with_closed_session;
   // active?
   // handle_peer_request()/handle_client_session() will wait if necessary
-  if (m->get_type() == CEPH_MSG_CLIENT_REQUEST && !mds->is_active()) {
+  if (m->get_type() == CEPH_MSG_CLIENT_REQUEST && !mds->has_active_role()) {
     const auto &req = ref_cast<MClientRequest>(m);
     // requests from another mds have no session, they wait for active below
     if (!req->get_source().is_mds() &&
@@ -385,7 +385,7 @@ void Server::dispatch(const cref_t<Message> &m)
     }
 
     bool wait_for_active = true;
-    if (mds->is_stopping()) {
+    if (mds->is_stopping_or_draining()) {
       wait_for_active = false;
     } else if (mds->is_clientreplay()) {
       if (req->is_queued_for_replay()) {
@@ -598,6 +598,40 @@ void Server::handle_client_reclaim(const cref_t<MClientReclaim> &m)
   }
 }
 
+/* A rank that leaves (MDSRank::is_leaving()) serves its clients while it
+ * has metadata, also while a quiesce set keeps a subtree on the rank. Thus
+ * a rank other than the root rank accepts a new session while it has an auth
+ * subtree other than its MDS directory
+ * (MDCache::has_auth_subtree_except_mdsdir()). The dirfrag of an unlinked
+ * directory in a stray directory does not count: no client gets to it by a
+ * path. While only such a dirfrag is left, the rank drops each session open
+ * request and keeps the sessions that are open, until the dirfrag leaves.
+ * MDCache::shutdown_pass() closes the sessions only when no auth subtree is
+ * left, so a session that opens late does not hold the stop or the drain.
+ * MDCache::is_leaving_with_nothing_to_quiesce() uses the same subtree test.
+ *
+ * shutdown_pass() caps the log only when no subtree other than the MDS
+ * directory is left, so the subtree test is false after the cap. The test
+ * of the cap keeps a session open out of the journal also if a later
+ * change breaks that order: a journal entry after the cap aborts the
+ * daemon.
+ *
+ * The root rank in up:stopping always drops the request. It stops only as
+ * the last rank, and it always has the root subtree: new sessions could
+ * stop "fs set down true" from ending. The root rank in up:draining does
+ * not leave: it has the active role and accepts the request.
+ */
+bool Server::drops_session_open() const
+{
+  if (!mds->is_leaving())
+    return false;
+  if (mds->get_nodeid() == mds->mdsmap->get_root())
+    return true;
+  if (mdlog->is_capped())
+    return true;
+  return !mdcache->has_auth_subtree_except_mdsdir();
+}
+
 void Server::handle_client_session(const cref_t<MClientSession> &m)
 {
   version_t pv;
@@ -668,7 +702,7 @@ void Server::handle_client_session(const cref_t<MClientSession> &m)
 	session->is_killing() ||
 	terminating_sessions) {
       if (m->supported_features.test(CEPHFS_FEATURE_NOTIFY_SESSION_STATE)) {
-	if (session->is_open() && !mds->is_stopping()) {
+	if (session->is_open() && !drops_session_open()) {
           dout(10) << "currently already opened" << dendl;
 
           auto reply = make_message<MClientSession>(CEPH_SESSION_OPEN,
@@ -689,8 +723,9 @@ void Server::handle_client_session(const cref_t<MClientSession> &m)
     }
     ceph_assert(session->is_closed() || session->is_closing());
 
-    if (mds->is_stopping()) {
-      dout(10) << "mds is stopping, dropping open req" << dendl;
+    if (drops_session_open()) {
+      dout(10) << "mds is stopping or draining and accepts no new session, "
+               << "dropping open req" << dendl;
       return;
     }
 
@@ -883,7 +918,8 @@ void Server::handle_client_session(const cref_t<MClientSession> &m)
     break;
 
   case CEPH_SESSION_REQUEST_FLUSH_MDLOG:
-    if (mds->is_active())
+    // A rank in up:draining serves its clients until the end of the drain.
+    if (mds->is_active() || mds->is_draining())
       mdlog->flush();
     break;
 
@@ -939,7 +975,7 @@ void Server::_session_logged(Session *session, uint64_t state_seq, bool open, ve
       ceph_assert(ls);
       session->info.prealloc_inos.subtract(inos_to_purge);
       ls->purging_inodes.insert(inos_to_purge);
-      if (mds->is_clientreplay() || mds->is_active() || mds->is_stopping())
+      if (mds->is_clientreplay() || mds->is_active() || mds->is_stopping_or_draining())
 	mdcache->purge_inodes(inos_to_purge, ls);
     }
 
@@ -2767,18 +2803,27 @@ void Server::handle_client_reply(const cref_t<MClientReply> &reply)
   }
 
   // a stopping mds waits for each stray it migrates, see
-  // MDCache::shutdown_export_strays(). -EAGAIN comes from
-  // MDCache::request_forward(): the rename was not done, so migrate
-  // the stray again.
+  // MDCache::shutdown_export_strays(). A negative result tells that the
+  // rename was not done, so migrate the stray again. -EAGAIN comes from
+  // MDCache::request_forward(): migrate the stray again at once. Another
+  // error can stay for some time, for example -ENOSPC from a full
+  // stray dirfrag of the target. Then migrate the stray again in a
+  // later MDCache::shutdown_pass(), so that the two ranks do not send the
+  // request and the error with no pause.
   inodeno_t again;
   bool retry = false;
-  if (reply->get_result() == -EAGAIN && mds->is_stopping()) {
+  int r = reply->get_result();
+  if (r < 0 && mds->is_leaving()) {
     auto req = dynamic_cast<StrayManager::StrayEvalRequest*>(it->second.get());
     if (req) {
       auto dnl = req->dentry->get_projected_linkage();
       if (dnl->is_primary()) {
 	again = dnl->get_inode()->ino();
 	retry = true;
+	if (r != -EAGAIN) {
+	  dout(5) << " rename of stray " << again << " failed: "
+		  << cpp_strerror(r) << ", try again in a later pass" << dendl;
+	}
       }
     }
   }
@@ -2787,7 +2832,7 @@ void Server::handle_client_reply(const cref_t<MClientReply> &reply)
   mds->internal_client_requests.erase(it);
 
   if (retry)
-    mdcache->shutdown_export_stray_finish(again);
+    mdcache->shutdown_export_stray_finish(again, r == -EAGAIN);
 }
 
 void Server::handle_osd_map()
@@ -3035,7 +3080,7 @@ void Server::handle_peer_request(const cref_t<MMDSPeerRequest> &m)
     m->straybl.clear();
   }
 
-  if (!mds->is_clientreplay() && !mds->is_active() && !mds->is_stopping()) {
+  if (!mds->is_clientreplay() && !mds->is_active() && !mds->is_stopping_or_draining()) {
     dout(3) << "not clientreplay|active yet, waiting" << dendl;
     mds->wait_for_replay(new C_MDS_RetryMessage(mds, m));
     return;
@@ -3121,7 +3166,7 @@ void Server::handle_peer_request_reply(const cref_t<MMDSPeerRequest> &m)
 {
   mds_rank_t from = mds_rank_t(m->get_source().num());
   
-  if (!mds->is_clientreplay() && !mds->is_active() && !mds->is_stopping()) {
+  if (!mds->is_clientreplay() && !mds->is_active() && !mds->is_stopping_or_draining()) {
     metareqid_t r = m->get_reqid();
     if (!mdcache->have_uncommitted_leader(r, from)) {
       dout(10) << "handle_peer_request_reply ignoring peer reply from mds."
@@ -10103,6 +10148,16 @@ void Server::_rename_finish(const MDRequestRef& mdr, CDentry *srcdn, CDentry *de
 
   ceph_assert(g_conf()->mds_kill_rename_at != 7);
 
+  // A stray that another rank migrated to us (migrate_stray()) loses its
+  // state bits on the way. Set them as prepare_stray_dentry() and
+  // scan_stray_dir() do, so that the stray is evaluated again when it loses
+  // a reference, e.g. when a client closes the unlinked file.
+  if (destdnl->is_primary() && destdn->get_dir()->get_inode()->is_stray()) {
+    destdn->state_set(CDentry::STATE_STRAY);
+    if (in->is_auth() && in->get_inode()->nlink == 0)
+      in->state_set(CInode::STATE_ORPHAN);
+  }
+
   // clean up?
   // evaluate stray before dropping locks to avoid racing with
   // concurrent link/unlink requests that may modify nlink.
@@ -11242,7 +11297,7 @@ void Server::_commit_peer_rename(const MDRequestRef& mdr, int r,
     }
   }
 
-  if (migrated_stray && mds->is_stopping())
+  if (migrated_stray && mds->is_leaving())
     mdcache->shutdown_export_stray_finish(migrated_stray);
 }
 

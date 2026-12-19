@@ -1098,10 +1098,22 @@ class FilesystemBase(MDSClusterBase):
     def get_usage(self):
         return self._df()['stats']['total_used_bytes']
 
+    @staticmethod
+    def _has_active_role(mds_status):
+        """
+        True if the daemon is up:active, or holds rank 0 in up:draining.
+        Rank 0 keeps the root inode when it drains: its daemon stays in
+        up:draining and does all the work of up:active.
+        """
+        return (mds_status['state'] == "up:active" or
+                (mds_status['state'] == "up:draining" and
+                 mds_status['rank'] == 0))
+
     def are_daemons_healthy(self, status=None, skip_max_mds_check=False):
         """
         Return true if all daemons are in one of active, standby, standby-replay, and
-        at least max_mds daemons are in 'active'.
+        at least max_mds daemons are in 'active'. The daemon of rank 0 in
+        up:draining counts as active.
 
         Unlike most of Filesystem, this function is tolerant of new-style `fs`
         commands being missing, because we are part of the ceph installation
@@ -1127,11 +1139,11 @@ class FilesystemBase(MDSClusterBase):
             raise FSDamaged(self.id, damaged)
 
         for mds_id, mds_status in mds_map['info'].items():
-            if mds_status['state'] not in ["up:active", "up:standby", "up:standby-replay"]:
+            if self._has_active_role(mds_status):
+                active_count += 1
+            elif mds_status['state'] not in ["up:standby", "up:standby-replay"]:
                 log.warning("Unhealthy mds state {0}:{1}".format(mds_id, mds_status['state']))
                 return False
-            elif mds_status['state'] == 'up:active':
-                active_count += 1
 
         log.debug("are_daemons_healthy: {0}/{1}".format(
             active_count, mds_map['max_mds']
@@ -1144,7 +1156,7 @@ class FilesystemBase(MDSClusterBase):
             elif active_count == mds_map['max_mds']:
                 # The MDSMap says these guys are active, but let's check they really are
                 for mds_id, mds_status in mds_map['info'].items():
-                    if mds_status['state'] == 'up:active':
+                    if self._has_active_role(mds_status):
                         try:
                             daemon_status = self.mds_tell(["status"], mds_id=mds_status['name'])
                         except CommandFailedError as cfe:
@@ -1155,7 +1167,7 @@ class FilesystemBase(MDSClusterBase):
                                 # MDS not even running
                                 return False
 
-                        if daemon_status['state'] != 'up:active':
+                        if daemon_status['state'] != mds_status['state']:
                             # MDS hasn't taken the latest map yet
                             return False
 
@@ -1688,14 +1700,35 @@ class FilesystemBase(MDSClusterBase):
         else:
             return True
 
-    def list_dirfrag(self, dir_ino):
+    @staticmethod
+    def dirfrag_obj_name(dir_ino, frag=None):
+        """
+        Return the name of the object of a dirfrag in the metadata pool.
+
+        :param frag: a leaf from dirfrag_leaves(), or None for the dirfrag 0/0
+        """
+        enc = 0 if frag is None else (frag['bits'] << 24) | frag['value']
+        return "{0:x}.{1:08x}".format(dir_ino, enc)
+
+    def dirfrag_leaves(self, path, rank=0):
+        """
+        Return the leaves of the fragment tree of the directory at `path`,
+        as MDS rank `rank` knows it. Use the auth rank of the directory inode,
+        for example rank 0 for the root directory.
+
+        :return a list of dicts like {"value": 0, "bits": 3, "str": "0/3"}
+        """
+        return self.rank_tell(["dirfrag", "ls", path], rank=rank)
+
+    def list_dirfrag(self, dir_ino, frag=None):
         """
         Read the named object and return the list of omap keys
 
+        :param frag: a leaf from dirfrag_leaves(), or None for the dirfrag 0/0
         :return a list of 0 or more strings
         """
 
-        dirfrag_obj_name = "{0:x}.00000000".format(dir_ino)
+        dirfrag_obj_name = self.dirfrag_obj_name(dir_ino, frag)
 
         try:
             key_list_str = self.radosmo(["listomapkeys", dirfrag_obj_name], stdout=StringIO())

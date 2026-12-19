@@ -85,7 +85,11 @@ class JournalTool : public MDSUtility
     // Backing store helpers
     void encode_fullbit_as_inode(
         const EMetaBlob::fullbit &fb,
-        bufferlist *out_bl);
+        bufferlist *out_bl,
+        const fragtree_t *dirfragtree = nullptr);
+    int read_output_dirfragtree(
+        const std::string &oid,
+        fragtree_t *dirfragtree);
     int consume_inos(const std::set<inodeno_t> &inos);
 
     //validate type

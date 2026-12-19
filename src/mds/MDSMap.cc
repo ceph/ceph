@@ -79,6 +79,7 @@ CompatSet MDSMap::get_compat_set_all() {
   feature_incompat.insert(MDS_FEATURE_INCOMPAT_SNAPREALM_V2);
   feature_incompat.insert(MDS_FEATURE_INCOMPAT_MINORLOGSEGMENTS);
   feature_incompat.insert(MDS_FEATURE_INCOMPAT_QUIESCE_SUBVOLUMES);
+  feature_incompat.insert(MDS_FEATURE_INCOMPAT_ROOT_DIRFRAGS);
 
   return CompatSet(feature_compat, feature_ro_compat, feature_incompat);
 }
@@ -98,6 +99,7 @@ CompatSet MDSMap::get_compat_set_default() {
   feature_incompat.insert(MDS_FEATURE_INCOMPAT_SNAPREALM_V2);
   feature_incompat.insert(MDS_FEATURE_INCOMPAT_MINORLOGSEGMENTS);
   feature_incompat.insert(MDS_FEATURE_INCOMPAT_QUIESCE_SUBVOLUMES);
+  feature_incompat.insert(MDS_FEATURE_INCOMPAT_ROOT_DIRFRAGS);
 
   return CompatSet(feature_compat, feature_ro_compat, feature_incompat);
 }
@@ -238,6 +240,14 @@ void MDSMap::dump(Formatter *f) const
   for (set<mds_rank_t>::const_iterator p = stopped.begin(); p != stopped.end(); ++p)
     f->dump_int("mds", *p);
   f->close_section();
+  f->open_array_section("draining");
+  for (const auto& r : draining)
+    f->dump_int("mds", r);
+  f->close_section();
+  f->open_array_section("drained");
+  for (const auto& r : drained)
+    f->dump_int("mds", r);
+  f->close_section();
   f->open_object_section("info");
   for (const auto& [gid, info] : mds_info) {
     char s[25]; // 'gid_' + len(str(ULLONG_MAX)) + '\0'
@@ -293,6 +303,15 @@ std::list<MDSMap> MDSMap::generate_test_instances()
   m.session_timeout = 61;
   m.session_autoclose = 301;
   m.max_file_size = 1<<24;
+  ls.push_back(m);
+
+  // a map with a draining rank, a held drained rank and a drained rank
+  // that waits for a standby
+  m.max_mds = 4;
+  m.in = {0, 1, 2, 3};
+  m.failed = {0, 1};
+  m.draining = {1, 2};
+  m.drained = {2, 3};
   ls.push_back(std::move(m));
 
   return ls;
@@ -322,7 +341,9 @@ void MDSMap::print(ostream& out) const
       << "up\t" << up << "\n"
       << "failed\t" << failed << "\n"
       << "damaged\t" << damaged << "\n"
-      << "stopped\t" << stopped << "\n";
+      << "stopped\t" << stopped << "\n"
+      << "draining\t" << draining << "\n"
+      << "drained\t" << drained << "\n";
   out << "data_pools\t" << data_pools << "\n";
   out << "metadata_pool\t" << metadata_pool << "\n";
   out << "inline_data\t" << (inline_data_enabled ? "enabled" : "disabled") << "\n";
@@ -406,6 +427,16 @@ void MDSMap::print_summary(Formatter *f, ostream *out) const
       f->dump_unsigned("damaged", damaged.size());
     } else {
       *out << ", " << damaged.size() << " damaged";
+    }
+  }
+
+  // Rank 0 keeps its daemon when it is drained: count only the drained
+  // ranks with no daemon, like the failed and damaged ranks.
+  if (const auto num_drained = get_num_drained_down_mds(); num_drained > 0) {
+    if (f) {
+      f->dump_unsigned("drained", num_drained);
+    } else {
+      *out << ", " << num_drained << " drained";
     }
   }
   //if (stopped.size())
@@ -593,6 +624,74 @@ void MDSMap::get_health_checks(health_check_map_t *checks) const
     check.detail.push_back(css->str());
   }
 
+  // FS_WITH_DRAINING_RANK
+  /* A rank whose drain was cleared while its daemon is in up:draining is
+   * in no drain set, but the daemon finishes the drain first.
+   */
+  std::set<mds_rank_t> ranks;
+  get_draining_or_drained_mds_set(ranks);
+  get_mds_set(ranks, STATE_DRAINING);
+  if (!ranks.empty()) {
+    /* MDSMonitor sets %num% to the number of detail lines. There is one
+     * detail line for each rank, so the summary counts ranks.
+     */
+    health_check_t& check = checks->add(
+      "FS_WITH_DRAINING_RANK", HEALTH_WARN,
+      "%num% MDS rank%plurals% %isorare% draining or drained", ranks.size());
+    for (const auto& rank : ranks) {
+      CachedStackStringStream css;
+      *css << "fs " << fs_name << " rank " << rank;
+      if (!is_drain_requested(rank) && !is_drained(rank)) {
+        // the drain was cleared: the daemon is in up:draining
+        *css << " finishes its drain";
+        if (rank >= get_max_mds()) {
+          // MDSMonitor::maybe_resize_cluster() stops the drained rank
+          *css << "; max_mds is " << get_max_mds() << ", the monitor will"
+               << " then stop the rank when it is the highest rank";
+        } else if (!joinable()) {
+          *css << "; no standby daemon will then start the rank while the"
+               << " file system is not joinable";
+        } else {
+          *css << "; a standby daemon will then start the rank";
+        }
+      } else if (rank == 0 && is_drained(rank)) {
+        // rank 0 keeps its daemon in up:draining when it is drained
+        *css << " is drained and its daemon mds." << get_info(rank).name
+             << " stays up:draining; run 'ceph mds fail " << fs_name
+             << ":0' to replace the daemon, or 'ceph fs clear-drain "
+             << fs_name << " 0' to end the drain";
+      } else if (is_drained(rank) && rank >= get_max_mds()) {
+        // MDSMonitor::maybe_resize_cluster() stops it, also if it is held
+        *css << " is drained; max_mds is " << get_max_mds()
+             << ", the monitor stops the rank when it is the highest rank";
+      } else if (is_drained(rank) && is_drain_requested(rank)) {
+        *css << " is drained and held; run 'ceph fs clear-drain " << fs_name
+             << " " << rank << "' to start it again";
+      } else if (is_drained(rank) && !joinable()) {
+        // MDSMonitor::maybe_resize_cluster() starts no rank
+        *css << " is drained; no standby daemon starts it while the file "
+                "system is not joinable";
+      } else if (is_drained(rank)) {
+        *css << " is drained; a standby daemon will start it";
+      } else if (!is_up(rank)) {
+        // for example a failed or damaged rank: it does not drain now
+        *css << " is in the draining set and has no daemon";
+      } else if (is_stopping(rank)) {
+        // MDSMonitor::maybe_resize_cluster() stops the highest rank when it
+        // is up:active, also if it is in the draining set
+        *css << " is in the draining set and is stopping; max_mds is "
+             << get_max_mds();
+      } else if (is_active(rank) && !get_info(rank).can_drain()) {
+        // MDSMonitor::maybe_drain_ranks() cannot start the drain
+        *css << " is in the draining set, but daemon mds."
+             << get_info(rank).name << " does not support a drain";
+      } else {
+        *css << " is draining";
+      }
+      check.detail.push_back(css->str());
+    }
+  }
+
   // MDS_ALL_DOWN
   if ((mds_rank_t)get_num_up_mds() == 0 && get_max_mds() > 0) {
     health_check_t &check = checks->add(
@@ -623,6 +722,21 @@ void MDSMap::get_health_checks(health_check_map_t *checks) const
   }
 }
 
+MDSMap::DaemonState MDSMap::mds_info_t::get_state_for_features(uint64_t features) const
+{
+  /* Peers older than Vampire do not know up:draining. A draining daemon
+   * does the same work as a stopping daemon, so they see up:stopping. With
+   * up:stopping, old clients continue to send requests to the rank and old
+   * MDS daemons continue to treat the rank as a metadata participant.
+   * Rank 0 in up:draining does all the work of up:active, so they see
+   * up:active.
+   */
+  if (state == STATE_DRAINING && !has_vampire_features(features)) {
+    return state_has_active_role(state, rank) ? STATE_ACTIVE : STATE_STOPPING;
+  }
+  return state;
+}
+
 void MDSMap::mds_info_t::encode_versioned(bufferlist& bl, uint64_t features) const
 {
   __u8 v = 10;
@@ -634,7 +748,7 @@ void MDSMap::mds_info_t::encode_versioned(bufferlist& bl, uint64_t features) con
   encode(name, bl);
   encode(rank, bl);
   encode(inc, bl);
-  encode((int32_t)state, bl);
+  encode((int32_t)get_state_for_features(features), bl);
   encode(state_seq, bl);
   if (v < 8) {
     encode(addrs.legacy_addr(), bl, features);
@@ -666,7 +780,7 @@ void MDSMap::mds_info_t::encode_unversioned(bufferlist& bl) const
   encode(name, bl);
   encode(rank, bl);
   encode(inc, bl);
-  encode((int32_t)state, bl);
+  encode((int32_t)get_state_for_features(0), bl);
   encode(state_seq, bl);
   encode(addrs.legacy_addr(), bl, 0);
   encode(laggy_since, bl);
@@ -814,7 +928,7 @@ void MDSMap::encode(bufferlist& bl, uint64_t features) const
   encode(data_pools, bl);
   encode(cas_pool, bl);
 
-  __u16 ev = 20;
+  __u16 ev = 21;
   encode(ev, bl);
   encode(compat, bl);
   encode(metadata_pool, bl);
@@ -846,6 +960,8 @@ void MDSMap::encode(bufferlist& bl, uint64_t features) const
   encode(qdb_cluster_leader, bl);
   encode(qdb_cluster_members, bl);
   encode(standby_enable_host_anti_affinity, bl);
+  encode(draining, bl);
+  encode(drained, bl);
   ENCODE_FINISH(bl);
 }
 
@@ -1010,6 +1126,11 @@ void MDSMap::decode(bufferlist::const_iterator& p)
     decode(standby_enable_host_anti_affinity, p);
   }
 
+  if (ev >= 21) {
+    decode(draining, p);
+    decode(drained, p);
+  }
+
   /* All MDS since at least v14.0.0 understand INLINE */
   /* TODO: remove after R is released */
   compat.incompat.insert(MDS_FEATURE_INCOMPAT_INLINE);
@@ -1057,7 +1178,10 @@ MDSMap::availability_t MDSMap::is_cluster_available() const
     }
   }
 
-  if (get_num_mds(CEPH_MDS_STATE_ACTIVE) > 0) {
+  // Rank 0 in up:draining has the active role (see state_has_active_role())
+  if (std::any_of(mds_info.begin(), mds_info.end(), [](const auto& p) {
+        return p.second.has_active_role();
+      })) {
     // Nobody looks stuck, so indicate to client they should go ahead
     // and try mounting if anybody is active.  This may include e.g.
     // one MDS failing over and another active: the client should
@@ -1101,7 +1225,8 @@ const MDSMap::mds_info_t& MDSMap::get_info_gid(mds_gid_t gid) const noexcept {
   return mds_info.at(gid);
 }
 
-bool MDSMap::state_transition_valid(DaemonState prev, DaemonState next)
+bool MDSMap::state_transition_valid(DaemonState prev, DaemonState next,
+                                    mds_rank_t rank)
 {
   if (next == prev)
     return true;
@@ -1128,14 +1253,29 @@ bool MDSMap::state_transition_valid(DaemonState prev, DaemonState next)
     // Except...
     if (prev == MDSMap::STATE_REJOIN &&
         (next == MDSMap::STATE_ACTIVE ||    // No need to do client replay
-         next == MDSMap::STATE_STOPPED)) {  // no subtrees
+         next == MDSMap::STATE_STOPPED ||   // no subtrees
+         next == MDSMap::STATE_DRAINED)) {  // no subtrees, rank draining
       return true;         
+    }
+    if ((prev == MDSMap::STATE_REJOIN || prev == MDSMap::STATE_CLIENTREPLAY) &&
+        next == MDSMap::STATE_DRAINING) {
+      // The monitor sets up:draining in place of up:active when the rank
+      // is in MDSMap::draining.
+      return true;
     }
     return next == prev + 1;
   } else if (prev == MDSMap::STATE_ACTIVE) {
-    return next == MDSMap::STATE_STOPPING;
+    return next == MDSMap::STATE_STOPPING ||
+           next == MDSMap::STATE_DRAINING;
   } else if (prev == MDSMap::STATE_STOPPING) {
     return next == MDSMap::STATE_STOPPED;
+  } else if (prev == MDSMap::STATE_DRAINING) {
+    // A rank that drains always finishes, also when the drain is cleared.
+    // Rank 0 has the active role in up:draining (see
+    // state_has_active_role()): it goes back to up:active when the drain
+    // is cleared.
+    return next == MDSMap::STATE_DRAINED ||
+           (next == MDSMap::STATE_ACTIVE && rank == 0);
   } else {
     derr << __func__ << ": Unknown prev state "
          << ceph_mds_state_name(prev) << "(" << prev << ")" << dendl;
@@ -1143,12 +1283,22 @@ bool MDSMap::state_transition_valid(DaemonState prev, DaemonState next)
   }
 }
 
+bool MDSMap::beacon_transition_valid(DaemonState prev, DaemonState next,
+                                     mds_rank_t rank)
+{
+  if (prev == STATE_DRAINING && next == STATE_ACTIVE) {
+    return false;
+  }
+  return state_transition_valid(prev, next, rank);
+}
+
 bool MDSMap::check_health(mds_rank_t standby_daemon_count)
 {
   std::set<mds_rank_t> standbys;
   get_standby_replay_mds_set(standbys);
+  // rank 0 in up:draining serves clients like an active rank
   std::set<mds_rank_t> actives;
-  get_active_mds_set(actives);
+  get_active_role_mds_set(actives);
   mds_rank_t standbys_avail = (mds_rank_t)standbys.size()+standby_daemon_count;
 
   /* If there are standby daemons available/replaying and
@@ -1238,7 +1388,7 @@ void MDSMap::get_recovery_mds_set(std::set<mds_rank_t>& s) const {
   for (const auto& p : damaged)
     s.insert(p);
   for (const auto& p : mds_info)
-    if (p.second.state >= STATE_REPLAY && p.second.state <= STATE_STOPPING)
+    if (is_up_and_in_state(p.second.state))
       s.insert(p.second.rank);
 }
 
@@ -1246,7 +1396,7 @@ void MDSMap::get_mds_set_lower_bound(std::set<mds_rank_t>& s, DaemonState first)
   for (std::map<mds_gid_t, mds_info_t>::const_iterator p = mds_info.begin();
        p != mds_info.end();
        ++p)
-    if (p->second.state >= first && p->second.state <= STATE_STOPPING)
+    if (p->second.state >= first && is_up_and_in_state(p->second.state))
       s.insert(p->second.rank);
 }
 
@@ -1279,6 +1429,53 @@ bool MDSMap::is_followable(mds_rank_t r) const {
   return false;
 }
 
+void MDSMap::calc_quiesce_db_cluster(mds_gid_t &leader, std::unordered_set<mds_gid_t> &members) const
+{
+  leader = MDS_GID_NONE;
+  members.clear();
+
+  const mds_info_t* best = nullptr;
+  // A daemon with the active role (see state_has_active_role()) is a
+  // better leader than a daemon in up:draining or up:stopping: such a
+  // daemon leaves the cluster when its rank is drained or stopped. Rank 0
+  // in up:draining does not leave.
+  auto better_leader = [](const mds_info_t& l, const mds_info_t* r) {
+    if (r == nullptr)
+      return true;
+    const bool l_active = l.has_active_role();
+    const bool r_active = r->has_active_role();
+    if (l_active != r_active)
+      return l_active;
+    return l.rank < r->rank;
+  };
+
+  for (const auto& [gid, info] : mds_info) {
+    if (info.rank == MDS_RANK_NONE)
+      continue;
+    /* A daemon in up:draining or up:stopping serves clients until it has
+     * exported its metadata, so it must quiesce its metadata. A daemon of
+     * an older release in up:stopping is not a member: it resets its
+     * quiesce agent, and its inactive responder acknowledges a quiesce
+     * without the roots. The leader counts a root that an ack does not list
+     * as QUIESCING, so such a member keeps each set in QUIESCING until the
+     * timeout. Only a daemon of this release can be in up:draining (see
+     * mds_info_t::can_drain()).
+     */
+    const bool member =
+      info.state == STATE_ACTIVE ||
+      info.state == STATE_DRAINING ||
+      (info.state == STATE_STOPPING && info.quiesces_when_stopping());
+    if (!member)
+      continue;
+    members.insert(gid);
+    if (better_leader(info, best))
+      best = &info;
+  }
+
+  if (best)
+    leader = best->global_id;
+}
+
 bool MDSMap::is_laggy_gid(mds_gid_t gid) const {
   auto it = mds_info.find(gid);
   return it == mds_info.end() ? false : it->second.laggy();
@@ -1292,6 +1489,74 @@ bool MDSMap::is_degraded() const {
       return true;
   }
   return false;
+}
+
+bool MDSMap::have_drain_target(mds_rank_t max_mds, mds_rank_t except) const
+{
+  for (const auto& rank : in) {
+    // A rank with no daemon that is not failed (for example after "mds
+    // rmfailed") gets a daemon only when max_mds grows.
+    if (!is_in(rank)) {
+      continue;
+    }
+    if (rank == except || rank >= max_mds) {
+      continue;
+    }
+    if (is_draining_or_drained(rank) || damaged.count(rank)) {
+      continue;
+    }
+    // get_state() is STATE_NULL for a rank with no daemon
+    if (is_stopping_or_draining(rank)) {
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
+
+bool MDSMap::stops_above_drain(mds_rank_t max_mds, mds_rank_t drain,
+                               std::set<mds_rank_t>* stops,
+                               std::set<mds_rank_t>* drains) const
+{
+  std::set<mds_rank_t> held(draining);
+  held.insert(drained.begin(), drained.end());
+  if (drain != MDS_RANK_NONE) {
+    held.insert(drain);
+  }
+  // A daemon in up:draining finishes its drain also after "fs clear-drain"
+  get_mds_set(held, STATE_DRAINING);
+  held.erase(mds_rank_t(0));
+  if (held.empty()) {
+    return false;
+  }
+  const mds_rank_t lowest = *held.begin();
+
+  std::set<mds_rank_t> s;
+  for (const auto& rank : in) {
+    if (rank > lowest && rank >= max_mds && !is_drained(rank)) {
+      s.insert(rank);
+    }
+  }
+  if (s.empty()) {
+    return false;
+  }
+  if (stops) {
+    stops->insert(s.begin(), s.end());
+  }
+  if (drains) {
+    const mds_rank_t highest = *s.rbegin();
+    for (const auto& rank : held) {
+      if (rank < highest) {
+        drains->insert(rank);
+      }
+    }
+  }
+  return true;
+}
+
+bool MDSMap::can_rank0_report_drained() const
+{
+  return is_draining(mds_rank_t(0)) && is_drain_requested(mds_rank_t(0));
 }
 
 bool MDSMap::have_inst(mds_rank_t m) const {

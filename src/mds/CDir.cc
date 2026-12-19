@@ -556,6 +556,12 @@ void CDir::remove_dentry(CDentry *dn)
     mdcache->bottom_lru.lru_remove(dn);
   else
     mdcache->lru.lru_remove(dn);
+
+  /* A stray dentry can wait for a delayed evaluation (see
+   * StrayManager::queue_delayed()), also after it became null.
+   */
+  if (dn->item_stray.is_on_list())
+    mdcache->dequeue_delayed_stray(dn);
   delete dn;
 
   // unpin?
@@ -2038,6 +2044,15 @@ CDentry *CDir::_load_dentry(
 	  mdcache->insert_taken_inos(in->ino());
           dn = add_primary_dentry(dname, in, std::move(alternate_name), first, last); // link
         }
+        if (inode->is_stray()) {
+          // A stray that was trimmed from the cache and is loaded again.
+          // Mark it as scan_stray_dir() marks what it finds when the rank
+          // starts, or nothing evaluates it when its last reference is
+          // dropped.
+          dn->state_set(CDentry::STATE_STRAY);
+          if (in->get_inode()->nlink == 0)
+            in->state_set(CInode::STATE_ORPHAN);
+        }
         dout(12) << "_fetched  got " << *dn << " " << *in << dendl;
 
         if (in->get_inode()->is_dirty_rstat())
@@ -3161,7 +3176,10 @@ bool CDir::can_rep() const
   if (!is_rep()) 
     return true;
 
-  unsigned mds_num = mdcache->mds->get_mds_map()->get_num_mds(MDSMap::STATE_ACTIVE);
+  // count rank 0 in up:draining, like MDCache::send_dir_updates()
+  std::set<mds_rank_t> active;
+  mdcache->mds->get_mds_map()->get_active_role_mds_set(active);
+  unsigned mds_num = active.size();
   if ((mds_num - 1) > get_replicas().size()) 
     return true;
   

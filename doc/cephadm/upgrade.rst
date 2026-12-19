@@ -163,6 +163,11 @@ online and that your cluster is healthy by running the following command:
 
    ceph -s
 
+If the health warning ``FS_WITH_DRAINING_RANK`` occurs, clear each drain and
+wait until each rank is ``up:active`` before you start the upgrade (see
+:ref:`cephfs-drain`). This also applies to rank 0. While rank 0 drains or is
+drained, its MDS daemon is in ``up:draining``, and the upgrade waits for it.
+
 To upgrade to a specific release, run a command of the following form:
 
 .. prompt:: bash #

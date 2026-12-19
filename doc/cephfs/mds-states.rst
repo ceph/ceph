@@ -78,10 +78,42 @@ and enters the MDS cluster.
     up:stopping
 
 When a rank is stopped, the Monitors command an active MDS to enter the
-``up:stopping`` state. In this state, the MDS accepts no new client
-connections, migrates all subtrees to other ranks in the file system, flush its
-metadata journal, and, if the last rank (0), evict all clients and shutdown
-(see also :ref:`cephfs-administration`).
+``up:stopping`` state. In this state, the MDS of a rank other than 0 continues
+to serve its clients, and it accepts a new client session while it owns a
+subtree that is not a removed directory. It migrates all subtrees to other
+ranks, closes its client sessions, and flushes its metadata journal. Rank 0
+stops only as the last rank: it accepts no new client session, evicts all
+clients, and shuts down (see also :ref:`cephfs-administration`).
+
+
+::
+
+    up:draining
+
+The Monitors command an MDS to enter the ``up:draining`` state when an
+operator drains its rank with ``ceph fs drain`` (see also
+:ref:`cephfs-drain`). An MDS that takes a rank in the draining set after a
+failure goes through the recovery states and then enters ``up:draining``, not
+``up:active``. In this state, the MDS continues to serve its clients. While
+it owns a subtree that is not a removed directory, it also accepts new client
+sessions (see also :ref:`cephfs-drain`). It migrates all subtrees to other
+ranks, closes its client sessions, and flushes its metadata journal, like a
+stopping MDS. Then it sends ``down:drained`` to the Monitors, not
+``down:stopped``.
+
+Rank 0 is different, because it keeps the inode of the root directory. Rank 0
+in ``up:draining`` does all the work of ``up:active``: it serves clients,
+accepts new client sessions, and stays the leader of the quiesce database
+cluster. It migrates the dirfrags of the root directory and its other
+subtrees to other ranks, but it does not close its client sessions and does
+not flush its journal. When rank 0 owns no dirfrag of the root directory and
+no other subtree with entries, the Monitors add rank 0 to the drained set.
+Its MDS stays in ``up:draining``. When the operator clears the drain, the MDS
+of rank 0 goes back to ``up:active``. Only rank 0 can go from ``up:draining``
+to ``up:active`` (see also :ref:`cephfs-drain-rank-0`).
+
+Clients and MDS daemons older than the Vampire release see ``up:draining`` as
+``up:stopping``. They see rank 0 in ``up:draining`` as ``up:active``.
 
 
 ::
@@ -202,6 +234,41 @@ No MDS actually holds this state. Instead, it is applied to the rank in the file
 
 The rank has been stopped by reducing ``max_mds`` (see also :ref:`cephfs-multimds`).
 
+
+::
+
+    down:drained
+
+No MDS actually holds this state. Instead, it is applied to the rank in the
+file system. For example:
+
+::
+
+    $ ceph fs dump
+    ...
+    max_mds 2
+    in      0,1
+    up      {0=4123}
+    failed
+    damaged
+    stopped
+    draining        1
+    drained 1
+    ...
+
+Rank 1 finished its drain (see also :ref:`cephfs-drain`). The rank is still
+``in``, but no MDS holds it. The rank has no metadata and an empty journal. A
+drained rank is not failed, so the file system is not degraded. Rank 1 is also
+in the draining set, so no standby MDS takes the rank. After the operator runs
+``ceph fs clear-drain``, the rank is only in the drained set. Then the
+Monitors give the rank to a standby MDS, which starts the rank in
+``up:starting``. If the rank fails in ``up:starting`` while a higher rank is
+``in``, the rank becomes drained again.
+
+Rank 0 never goes to ``down:drained``. When the drain of rank 0 ends, rank 0
+is in the drained set, but its MDS stays in ``up:draining``. Rank 0 leaves the
+drained set when the operator clears the drain or when its MDS fails.
+
 State Diagram
 -------------
 
@@ -213,7 +280,7 @@ Color
 - Green: MDS is active.
 - Orange: MDS is in transient state trying to become active.
 - Red: MDS is indicating a state that causes the rank to be marked failed.
-- Purple: MDS and rank is stopping.
+- Purple: MDS and rank is stopping or draining.
 - Black: MDS is indicating a state that causes the rank to be marked damaged.
 
 Shape
@@ -226,5 +293,6 @@ Lines
 ~~~~~
 
 - A double-lined shape indicates the rank is "in".
+- A line with the label ``rank 0`` is a transition of rank 0 only.
 
 .. graphviz:: mds-state-diagram.dot

@@ -102,6 +102,9 @@ enum {
   l_mdc_strays_reintegrated,
   // How many strays have been migrated?
   l_mdc_strays_migrated,
+  // How many stray migrations were not done, because the target rank stops
+  // or drains?
+  l_mdc_strays_migration_deferred,
 
   // How many inode sizes currently being recovered
   l_mdc_num_recovering_processing,
@@ -282,6 +285,62 @@ class MDCache {
     return export_ephemeral_random_config;
   }
 
+  /**
+   * Return true if the file system allows dirfrags of the root directory:
+   * the MDSMap has the incompat feature "fragmented root directory". An
+   * MDS daemon without this feature cannot recover a rank of a file system
+   * with a fragmented root.
+   */
+  bool allows_root_dirfrags() const;
+  /**
+   * Get the export pin of the root directory. The MDS sets it: the root
+   * has no export pin of an operator. Each dirfrag of the root belongs on
+   * the root rank. While the root rank is in the draining set, the root
+   * is like a directory with a distributed ephemeral pin: each dirfrag
+   * goes to the rank of hash_into_rank_bucket(), which is never a
+   * draining rank.
+   *
+   * @returns MDS_RANK_EPHEMERAL_DIST while the root rank drains, else the
+   * root rank on the other ranks and MDS_RANK_NONE on the root rank
+   */
+  mds_rank_t get_root_export_pin() const;
+  /**
+   * Return true if the root rank is in the draining set and the file
+   * system allows dirfrags of the root: the dirfrags of the root go to
+   * the other ranks.
+   */
+  bool is_root_rank_draining() const;
+  /**
+   * The rank completed the import of the dirfrag `dir` of the root. On
+   * the root rank, when the drain of the root rank is not requested, this
+   * is the end of a drain cycle: request the merge of the root. This also
+   * covers a daemon that took the root rank after "fs clear-drain <fs> 0"
+   * and did not see the map that cleared the drain. A root that the root
+   * rank owns completely at its start is not merged here: the balancer
+   * rules for size apply to it. A daemon in up:replay or
+   * up:standby-replay does not request the merge.
+   */
+  void root_dirfrag_imported(CDir *dir);
+  /**
+   * After the drain of the root rank is cleared, merge the dirfrags of
+   * the root on the root rank. Wait until all dirfrags of the root are
+   * back on the root rank, then merge them into one dirfrag. If the root
+   * has mds_bal_split_size entries or more, let the balancer merge the
+   * dirfrags like for other directories. The root rank calls this on each
+   * tick and when it imports a dirfrag of the root, until the root has one
+   * dirfrag. A merge can stop before it is done, for example for a
+   * quiesce: then the next call starts a new merge. Only an active rank
+   * starts the merge.
+   */
+  void maybe_merge_root_dirfrags();
+  /**
+   * Queue a flush of the journal because the dirfrags of the root changed
+   * (see MDSRank::queue_journal_flush()). Do nothing when
+   * mds_flush_journal_after_root_fragment is false: then a test can keep
+   * the fragment tree of the root only in the journal.
+   */
+  void queue_root_journal_flush(std::string_view reason);
+
   bool get_symlink_recovery(void) const {
     return symlink_recovery;
   }
@@ -344,6 +403,11 @@ class MDCache {
   void drop_stray_requests_to(mds_rank_t who)
   {
     stray_manager.drop_requests_to(who);
+  }
+
+  void dequeue_delayed_stray(CDentry *dn)
+  {
+    stray_manager.dequeue_delayed(dn);
   }
 
   void _send_discover(discover_info_t& dis);
@@ -675,6 +739,15 @@ private:
     }
   }
   void add_quiesce(CInode* parent, CInode* in);
+  /**
+   * Return true if dir is on the path of a live quiesce_path request of
+   * this rank: dir is a parent dirfrag of the quiesce root or of one of
+   * its ancestors. The request keeps an auth pin on each dentry of the
+   * path until the set is released. An export or a fragment operation of
+   * dir cannot freeze, and the dirfrags that freeze block the other
+   * requests in them.
+   */
+  bool is_on_quiesce_path(const CDir* dir);
 
   struct LockPathConfig {
     using Lifetime = std::chrono::milliseconds;
@@ -878,11 +951,84 @@ private:
 
   void shutdown_start();
   void shutdown_check();
-  bool shutdown_pass();
+  /* Run one pass of the stop or the drain of this rank. Return true when
+   * the rank can finish. If show_state is false, do not dump the cache
+   * and the subtrees at a high debug level.
+   */
+  bool shutdown_pass(bool show_state);
+  /* True if the last shutdown_pass() found that all subtrees and strays
+   * left this rank. Then the remaining steps close the client sessions,
+   * trim the log and empty the cache. Each pass sets the value again.
+   */
+  bool is_shutdown_exported() const {
+    return shutdown_exported;
+  }
+  /**
+   * Return true if this rank is the auth of a subtree, or one of the two
+   * auths of a subtree that it exports, other than an MDS directory and
+   * other than a dirfrag of a directory in a stray directory. Such a
+   * directory is unlinked, and no path from the root gets to it. If the
+   * inode of the dirfrag has no parent dentry, the subtree counts.
+   */
+  bool has_auth_subtree_except_mdsdir() const;
+  /**
+   * Export the subtrees of rank 0 while it is in the draining set, except
+   * the dirfrags of the root directory and the MDS directory of rank 0.
+   * Rank 0 keeps the active role and runs this pass on each tick.
+   *
+   * MDBalancer::handle_export_pins() moves the dirfrags of the root (see
+   * get_root_export_pin()). When rank 0 is in up:draining and has no root
+   * dirfrag and no other subtree with entries, request down:drained: the
+   * monitor adds rank 0 to the drained set and keeps its daemon.
+   */
+  void drain_root_rank_pass();
+  /**
+   * Return true if MDBalancer::handle_export_pins() can export the
+   * ephemerally pinned directory to the rank of its pin: that rank has
+   * the active role, it is not this rank, and it is not in the draining or
+   * drained set.
+   */
+  bool can_export_to_ephemeral_pin(const CDir *dir) const;
+  /**
+   * Get the destination of a subtree that this rank exports while it
+   * stops or drains. A rank can take metadata if it has the active role
+   * (see MDSMap::state_has_active_role()), it is not this rank, and it is
+   * not in the draining set or the drained set.
+   * Select, in this order:
+   *
+   * 1. If mds_bal_export_pin is true and the subtree has a
+   *    ceph.dir.bal.mask or bal_rank_mask (also the default mask), a rank
+   *    of the mask that is lower than max_mds and can take metadata: the
+   *    rank of the parent directory if the mask has it, else one rank of
+   *    the mask (see MDSMap::get_active_import_rank()).
+   * 2. The rank of the parent directory, if it can take metadata.
+   * 3. The rank of get_shutdown_fallback_target().
+   *
+   * A rank in up:stopping selects the lowest rank in steps 1 and 3. A rank
+   * that drains selects by rjhash64() of the inode number.
+   *
+   * @returns MDS_RANK_NONE if no rank can take metadata
+   */
+  mds_rank_t get_shutdown_export_target(CDir *dir) const;
+  /**
+   * Get a rank that is lower than max_mds and can take metadata, by the
+   * index `key` modulo the number of such ranks. If there is no such rank,
+   * get the lowest active rank that is not this rank and is not in the
+   * draining set or the drained set.
+   *
+   * @returns MDS_RANK_NONE if no rank can take metadata
+   */
+  mds_rank_t get_shutdown_fallback_target(uint64_t key) const;
   bool shutdown();                    // clear cache (ie at shutodwn)
   bool shutdown_export_strays();
-  void shutdown_export_stray_finish(inodeno_t ino) {
-    if (shutdown_exporting_strays.erase(ino))
+  /**
+   * Remove the inode from the set of strays that this rank migrates.
+   *
+   * @param now if true, start a migration of the next strays at once.
+   *            Else the next shutdown_pass() starts it.
+   */
+  void shutdown_export_stray_finish(inodeno_t ino, bool now=true) {
+    if (shutdown_exporting_strays.erase(ino) && now)
       shutdown_export_strays();
   }
 
@@ -1346,6 +1492,12 @@ private:
   void set_readonly() { readonly = true; }
 
   void handle_resolve(const cref_t<MMDSResolve> &m);
+  bool is_root_dirfrag_of_other_rank(CDir *dir) const;
+  void apply_root_rank_claim(dirfrag_t df, const std::vector<dirfrag_t>& bounds,
+                             bool replay);
+  void give_up_root_dirfrag(CDir *dir, const std::vector<dirfrag_t>& bounds,
+                            mds_rank_t to);
+  void mark_root_fragtree_dirty(const fragtree_t& old_fragtree);
   void handle_resolve_ack(const cref_t<MMDSResolveAck> &m);
   void process_delayed_resolve();
   void discard_delayed_resolve(mds_rank_t who);
@@ -1397,6 +1549,11 @@ private:
 			    bool discover, bool want_xlocked, mds_rank_t *hint);
   void open_ino_finish(inodeno_t ino, open_ino_info_t& info, int err);
   void do_open_ino(inodeno_t ino, open_ino_info_t& info, int err);
+  /**
+   * Get the ranks that can have an inode in their cache: the ranks that
+   * are in, except the drained ranks.
+   */
+  void get_ino_peer_set(std::set<mds_rank_t>& s) const;
   void do_open_ino_peer(inodeno_t ino, open_ino_info_t& info);
   void handle_open_ino(const cref_t<MMDSOpenIno> &m, int err=0);
   void handle_open_ino_reply(const cref_t<MMDSOpenInoReply> &m);
@@ -1447,6 +1604,9 @@ private:
 
   // -- requests --
   std::unordered_map<metareqid_t, MDRequestRef> active_requests;
+  // the root inode of each live CEPH_MDS_OP_QUIESCE_PATH request that
+  // found its root (see is_on_quiesce_path())
+  std::map<metareqid_t, inodeno_t> quiesce_path_roots;
 
   // -- recovery --
   std::set<mds_rank_t> recovery_set;
@@ -1456,6 +1616,11 @@ private:
   std::map<dirfrag_t, std::vector<dirfrag_t> > my_ambiguous_imports;
   // from MMDSResolves
   std::map<mds_rank_t, std::map<dirfrag_t, std::vector<dirfrag_t> > > other_ambiguous_imports;
+  // claims of the root rank on dirfrags of the root inode; a rank in
+  // up:resolve applies them when it has the claims of all ranks
+  std::map<dirfrag_t, std::vector<dirfrag_t>> root_rank_claims;
+  // the root rank: the fragment tree of the root at resolve_start()
+  std::optional<fragtree_t> root_fragtree_at_resolve_start;
 
   std::map<CInode*, int> uncommitted_peer_rename_olddir;  // peer: preserve the non-auth dir until seeing commit.
   std::map<CInode*, int> uncommitted_peer_unlink;  // peer: preserve the unlinked inode until seeing commit.
@@ -1634,6 +1799,52 @@ private:
   void rollback_uncommitted_fragment(dirfrag_t basedirfrag, frag_vec_t&& old_frags);
 
   void quiesce_overdrive_fragmenting_async(CDir* dir);
+  /**
+   * Cancel each export and each fragment operation that is not frozen yet
+   * and that freezes a dirfrag of the path of the quiesce root in. Look
+   * at each dirfrag from the parent dirfrag of in up to the root
+   * directory.
+   */
+  void quiesce_overdrive_path(CInode* in);
+  /**
+   * If dir is in a tree that freezes for an export, cancel that export if
+   * it is not frozen yet. Do it asynchronously: the caller can be on the
+   * unfreeze waiter list.
+   */
+  void quiesce_overdrive_export_async(CDir* dir);
+  /**
+   * Return true if this rank is in up:draining or up:stopping, the last
+   * shutdown_pass() reached its steps after the exports (see
+   * is_shutdown_exported()), the rank has no import in progress, and:
+   * - on the root rank: it has no unclosed client session. The root rank
+   *   stops as the last rank, so no client and no other rank can change
+   *   metadata then.
+   * - on each other rank: it has no auth subtree other than its MDS
+   *   directory and the dirfrags of unlinked directories (see
+   *   has_auth_subtree_except_mdsdir()). Then it has no metadata below a
+   *   quiesce root.
+   * On such a rank, a quiesce protects nothing that can change.
+   *
+   * With `root_path` (the caller has a path from the root inode), a rank
+   * other than the root rank also needs no shutdown_exported if the root
+   * inode is not in its cache and it has no client session. Then it has
+   * no metadata and no replica below the root, and it gave no cap on a
+   * stray, also while it migrates a stray.
+   */
+  bool is_leaving_with_nothing_to_quiesce(bool root_path = false) const;
+  /**
+   * Drop what the quiesce_path request mdr holds: its quiesce_inode
+   * requests, its locks, its auth pins, its cache pins and its record in
+   * quiesce_path_roots. Keep mdr in active_requests: the quiesce agent
+   * cancels it with its request id at the release. Return false, and drop
+   * nothing, while mdr waits for a peer.
+   */
+  bool quiesce_path_drop_holds(const MDRequestRef& mdr);
+  /**
+   * On a rank for which is_leaving_with_nothing_to_quiesce() is true, drop
+   * what each complete quiesce_path request holds.
+   */
+  void shutdown_drop_quiesce_holds();
   void dispatch_quiesce_path(const MDRequestRef& mdr);
   void dispatch_quiesce_inode(const MDRequestRef& mdr);
 
@@ -1653,6 +1864,9 @@ private:
   unsigned export_ephemeral_dist_frag_bits;
   bool bal_export_pin;
 
+  // the drain of the root rank was cleared, merge the root dirfrags
+  bool root_merge_pending = false;
+
   // Stores the symlink target on the file object's head
   bool symlink_recovery;
   enum dirfrag_killpoint kill_dirfrag_at;
@@ -1661,6 +1875,7 @@ private:
   RecoveryQueue recovery_queue;
 
   // shutdown
+  bool shutdown_exported = false;
   std::set<inodeno_t> shutdown_exporting_strays;
   std::pair<dirfrag_t, std::string> shutdown_export_next;
 

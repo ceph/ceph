@@ -16,8 +16,9 @@ from textwrap import dedent
 
 from teuthology.exceptions import CommandFailedError
 from teuthology import contextutil
-from tasks.cephfs.filesystem import FSDamaged
+from tasks.cephfs.filesystem import FSDamaged, ROOT_INO
 from tasks.cephfs.cephfs_test_case import CephFSTestCase, for_teuthology
+from tasks.cephfs.fragmented_root import FragmentedRoot
 
 log = logging.getLogger(__name__)
 
@@ -455,13 +456,134 @@ class NonDefaultLayout(Workload):
         self.assert_equal(st['st_size'], self._initial_state['st_size'])
 
 
+class FragmentedRootWorkload(Workload):
+    """
+    Files and directories in a fragmented root directory. The damage removes
+    the inode object of the root, which is the only place that holds the
+    fragment tree of the root. "init" writes a new root inode.
+    """
+    def __init__(self, test, filesystem, mount):
+        super(FragmentedRootWorkload, self).__init__(filesystem, mount)
+        self._test = test
+        self._root = FragmentedRoot(filesystem, mount)
+
+    def write(self):
+        self._root.write()
+        self._root.split()
+
+    def flush(self):
+        super(FragmentedRootWorkload, self).flush()
+        self._initial_state = self._root.check_spread(self._test)
+
+    def damage(self):
+        self._filesystem.radosm(["rm", "1.00000000.inode"])
+
+    def scrub(self):
+        self._root.scrub(self._test)
+
+    def validate(self):
+        # The root keeps its leaves
+        leaves = self._filesystem.dirfrag_leaves("/")
+        self.assert_equal(sorted(f['str'] for f in leaves),
+                          sorted(f['str'] for f in self._root.leaves))
+        self._root.validate(self._test)
+        self._root.check_new_files(self._test)
+        return self._errors
+
+
+class FragmentedRootLostLeaves(FragmentedRootWorkload):
+    """
+    Files and directories in a fragmented root directory. The damage removes
+    all leaf dirfrag objects of the root, and keeps the root inode object.
+    """
+    def damage(self):
+        for leaf in self._root.leaves:
+            obj = self._filesystem.dirfrag_obj_name(ROOT_INO, leaf)
+            self._filesystem.radosm(["rm", obj])
+
+
+class FragmentedRootLostLeaf(FragmentedRootWorkload):
+    """
+    Files and directories in a fragmented root directory. The damage removes
+    one leaf dirfrag object of the root that holds entries of the workload.
+    """
+    def damage(self):
+        leaf_str = self._initial_state[self._root.files[0]]
+        leaf = [f for f in self._root.leaves if f['str'] == leaf_str][0]
+        obj = self._filesystem.dirfrag_obj_name(ROOT_INO, leaf)
+        log.info(f"removing dirfrag {leaf_str} of the root: {obj}")
+        self._filesystem.radosm(["rm", obj])
+
+
+class FragmentedRootCorruptInode(FragmentedRootWorkload):
+    """
+    Files and directories in a fragmented root directory. The damage
+    truncates the inode object of the root, so that it is corrupt.
+    """
+    def damage(self):
+        self._filesystem.radosm(["truncate", "1.00000000.inode", "0"])
+
+
+class FragmentedRootBacktraceless(FragmentedRootWorkload):
+    """
+    Files and directories in a fragmented root directory, and a file with
+    data but no backtrace. Only the journal has the dentry of the file, and
+    the journal reset drops it. "scan_inodes" then links the file into
+    lost+found, and must write the dentry of lost+found into the leaf of
+    the root that holds the name "lost+found".
+    """
+    def write(self):
+        super(FragmentedRootBacktraceless, self).write()
+        fs = self._filesystem
+        # The expiry of a log segment writes the backtraces: keep all
+        # segments. vstart_runner.py sets mds_log_max_segments to 10.
+        fs.rank_tell(["config", "set", "mds_log_max_segments", "100000"])
+        # Let the MDS put a directory named lost+found into the root, and
+        # read the leaf that it uses
+        self._mount.run_shell(["mkdir", "lost+found"])
+        fs.rank_tell(["flush", "journal"])
+        self._lost_found_leaves = [
+            leaf for leaf, names in self._root.leaf_entries().items()
+            if "lost+found" in (names or [])]
+        log.info(f"leaf of lost+found: {self._lost_found_leaves}")
+        self._mount.run_shell(["rmdir", "lost+found"])
+        fs.rank_tell(["flush", "journal"])
+        # Only the journal has the dentries of lostdir and of its file
+        self._mount.run_shell_payload(
+            "mkdir lostdir && echo lost_data > lostdir/lost_file && "
+            "sync lostdir/lost_file")
+        self._lost_ino = self._mount.path_to_ino("lostdir/lost_file")
+
+    def flush(self):
+        # Do not flush the journal: the file must have no backtrace. The
+        # write flushed the entries of the root.
+        self._initial_state = self._root.check_spread(self._test)
+
+    def validate(self):
+        self.assert_equal(len(self._lost_found_leaves), 1)
+        entries = self._root.leaf_entries()
+        holders = [leaf for leaf, names in entries.items()
+                   if "lost+found" in (names or [])]
+        self.assert_equal(holders, self._lost_found_leaves)
+        self.assert_true("lostdir" not in self._mount.ls(sudo=True))
+        ino_name = "%x" % self._lost_ino
+        self.assert_equal(self._mount.ls("lost+found", sudo=True), [ino_name])
+        out = self._mount.run_shell(["sudo", "cat", f"lost+found/{ino_name}"])
+        self.assert_equal(out.stdout.getvalue(), "lost_data\n")
+        return super(FragmentedRootBacktraceless, self).validate()
+
+
 class TestDataScan(CephFSTestCase):
     MDSS_REQUIRED = 2
 
-    def _rebuild_metadata(self, workload, workers=1, unmount=True):
+    def _rebuild_metadata(self, workload, workers=1, unmount=True,
+                          force_init=True, scan_frags=False, before_init=None):
         """
         That when all objects in metadata pool are removed, we can rebuild a metadata pool
         based on the contents of a data pool, and a client can see and read our files.
+
+        :param before_init: a function to call after the journal reset and
+                            before "init"
         """
 
         # First, inject some files
@@ -500,8 +622,17 @@ class TestDataScan(CephFSTestCase):
 
         # Run the recovery procedure
         self.fs.journal_tool(["journal", "reset", "--force", "--yes-i-really-really-mean-it"], 0)
-        self.fs.data_scan(["init", "--force-init"])
+        if before_init is not None:
+            before_init()
+        if force_init:
+            self.fs.data_scan(["init", "--force-init"])
+        else:
+            self.fs.data_scan(["init"])
         self.fs.data_scan(["scan_extents"], worker_count=workers)
+        # scan_inodes needs a fragment tree of the root that agrees with the
+        # dirfrag objects of the root: scan_frags repairs it
+        if scan_frags:
+            self.fs.data_scan(["scan_frags"])
         self.fs.data_scan(["scan_inodes"], worker_count=workers)
         self.fs.data_scan(["scan_links"])
         self.fs.data_scan(["cleanup"], worker_count=workers)
@@ -567,6 +698,92 @@ class TestDataScan(CephFSTestCase):
 
     def test_stashed_layout(self):
         self._rebuild_metadata(StripedStashedLayout(self.fs, self.mount_a))
+
+    def test_rebuild_fragmented_root(self):
+        """
+        That "init" gives a new root inode the fragment tree of the dirfrag
+        objects of a fragmented root, so that all entries of the root stay
+        reachable.
+        """
+        FragmentedRoot.configure(self)
+        self._rebuild_metadata(
+            FragmentedRootWorkload(self, self.fs, self.mount_a))
+
+    def test_rebuild_fragmented_root_backtraceless(self):
+        """
+        That "scan_inodes" links a file with no backtrace into lost+found
+        in a fragmented root: the dentry of lost+found goes into the leaf
+        of the root that holds its name, and the file is readable.
+        """
+        FragmentedRoot.configure(self)
+        self._rebuild_metadata(
+            FragmentedRootBacktraceless(self, self.fs, self.mount_a))
+
+    def test_rebuild_fragmented_root_corrupt_inode(self):
+        """
+        That "scan_frags" does not stop when the inode object of the root is
+        corrupt: it tells the operator to run "init --force-init", and
+        repairs the other dirfrags. Then the recovery procedure recovers
+        all entries of a fragmented root.
+        """
+        FragmentedRoot.configure(self)
+
+        def scan_frags_first():
+            # Read stderr: run the tool directly. Do not check the exit
+            # status: forall_objects() drops the error of the handler, so
+            # the status is 0 now. A correction of forall_objects() can make
+            # it an error. The messages below are the result of the test.
+            p = self.fs.tool_remote.run(
+                args=[os.path.join(self.fs._prefix, "cephfs-data-scan"),
+                      "--debug-mds=1", "scan_frags"],
+                stdout=StringIO(), stderr=StringIO(), check_status=False)
+            err = p.stderr.getvalue()
+            log.info(f"scan_frags: exit status {p.exitstatus}, "
+                     f"stderr: {err}")
+            self.assertIn("Root directory: the inode object 1.00000000.inode"
+                          " is missing or corrupt", err)
+            self.assertIn("The fragment tree of the root directory was not"
+                          " examined.", err)
+            self.assertIn("(use 'init --force-init' if the object is"
+                          " corrupt)", err)
+            # The injection of a directory of the root uses the dirfrag
+            # 0/0, which has no fnode. scan_frags cannot repair the tree
+            # without the root inode: the message names init.
+            self.assertIn("Root directory: cannot inject into dirfrag *:"
+                          " the object 1.00000000 has no fnode. The inode"
+                          " object 1.00000000.inode is missing or corrupt",
+                          err)
+            self.assertIn("Run 'cephfs-data-scan init --force-init' to write"
+                          " a new root inode with the fragment tree of the"
+                          " dirfrag objects, then run this command again.",
+                          err)
+            self.assertNotIn("Run 'cephfs-data-scan scan_frags' to repair the"
+                             " dirfrags", err)
+
+        self._rebuild_metadata(
+            FragmentedRootCorruptInode(self, self.fs, self.mount_a),
+            before_init=scan_frags_first)
+
+    def test_rebuild_fragmented_root_lost_leaves(self):
+        """
+        That the tools recover the entries of a fragmented root into the
+        right dirfrags when all dirfrag objects of the root are lost, and
+        the root inode object stays.
+        """
+        FragmentedRoot.configure(self)
+        self._rebuild_metadata(
+            FragmentedRootLostLeaves(self, self.fs, self.mount_a),
+            force_init=False, scan_frags=True)
+
+    def test_rebuild_fragmented_root_lost_leaf(self):
+        """
+        That "init --force-init" keeps a leaf of a fragmented root when its
+        dirfrag object is lost, and that the tools recover the entries of
+        that leaf.
+        """
+        FragmentedRoot.configure(self)
+        self._rebuild_metadata(
+            FragmentedRootLostLeaf(self, self.fs, self.mount_a))
 
     def _dirfrag_keys(self, object_id):
         keys_str = self.fs.radosmo(["listomapkeys", object_id], stdout=StringIO())
@@ -670,6 +887,1338 @@ class TestDataScan(CephFSTestCase):
 
         # Remove the whole 'sudbdir' directory
         self.mount_a.run_shell(["rm", "-rf", "subdir/"])
+
+    def _split_dirfrag(self, path, frag="0/0", bits=1, rank=0):
+        """
+        Split the dirfrag `frag` of the directory at `path` by `bits` on
+        `rank`, the auth of the directory, and wait until the split ends.
+        "dirfrag split" returns before the fragment tree changes, and the
+        fragment tree changes before the end of the operation (the counter
+        dir_split).
+        """
+        def leaves():
+            return len(self.fs.rank_tell(["dirfrag", "ls", path], rank=rank))
+
+        def splits():
+            return self.fs.rank_asok(['perf', 'dump', 'mds'],
+                                     rank=rank)['mds']['dir_split']
+        count = leaves() - 1 + 2 ** bits
+        before = splits()
+        self.fs.rank_tell(["dirfrag", "split", path, frag, str(bits)],
+                          rank=rank)
+        self.wait_until_true(
+            lambda: leaves() == count and splits() > before, timeout=30)
+
+    def test_fragmented_injection_in_fragmented_parent(self):
+        """
+        That when injecting a dentry into a fragmented directory whose parent
+        directory is also fragmented, we put it in the right fragment. The
+        dentry of the directory is not in the dirfrag 0/0 of the parent, so
+        the tool must get the fragment tree of the parent from its dentry.
+        """
+
+        file_count = 100
+
+        # Make sure and disable dirfrag auto merging and splitting
+        for key, value in (("mds_bal_merge_size", 0),
+                           ("mds_bal_split_size", 100 * file_count)):
+            self.config_set('mds', key, value)
+            self.addCleanup(self.config_rm, 'mds', key)
+
+        # Create the directory /a/b of `file_count` files, each named after
+        # its decimal number and containing the string of its decimal number
+        self.mount_a.run_shell_payload(
+            f"mkdir -p a/b && for n in $(seq 0 {file_count - 1}); do "
+            f"printf %s $n > a/b/$n; done && sync")
+        a_ino = self.mount_a.path_to_ino("a")
+        b_ino = self.mount_a.path_to_ino("a/b")
+
+        # Only one MDS should be active!
+        self.assertEqual(len(self.fs.get_active_names()), 1)
+        mds_id = self.fs.get_active_names()[0]
+
+        # Fragment the parent /a, then /a/b
+        for path in ("/a", "/a/b"):
+            self._split_dirfrag(path)
+
+        # Flush journal and stop MDS
+        self.mount_a.umount_wait()
+        self.fs.mds_asok(["flush", "journal"], mds_id=mds_id)
+        self.fs.fail()
+
+        # A 1 bit split gives the objects <inode>.01000000 and
+        # <inode>.01800000. The dentry of b is not in the dirfrag 0/0 of a.
+        self.assertEqual(self._dirfrag_keys("{0:x}.00000000".format(a_ino)),
+                         [])
+        a_keys = (self._dirfrag_keys("{0:x}.01000000".format(a_ino)) +
+                  self._dirfrag_keys("{0:x}.01800000".format(a_ino)))
+        self.assertEqual(a_keys, ["b_head"])
+
+        # Pick a dentry of b and wipe out its key
+        frag_obj_id = "{0:x}.01000000".format(b_ino)
+        keys = self._dirfrag_keys(frag_obj_id)
+        victim_key = keys[7]  # arbitrary choice
+        log.info("victim_key={0}".format(victim_key))
+        victim_dentry = victim_key.split("_head")[0]
+        self.fs.radosm(["rmomapkey", frag_obj_id, victim_key])
+
+        # Run data-scan, observe that it inserts our dentry back into the
+        # correct fragment of b, and not into the dirfrag 0/0 of b
+        self.fs.data_scan(["scan_extents"])
+        self.fs.data_scan(["scan_inodes"])
+        self.fs.data_scan(["scan_links"])
+        self.assertIn(victim_key, self._dirfrag_keys(frag_obj_id))
+        self.assertEqual(self._dirfrag_keys("{0:x}.00000000".format(b_ino)),
+                         [])
+
+        # Start the filesystem and check that the dentry we deleted is now
+        # once again visible and points to the correct file data. Use sudo
+        # because cephfs-data-scan will reinsert the dentry with root
+        # ownership, it can't know the real owner.
+        self.fs.set_joinable()
+        self.fs.wait_for_daemons()
+        self.mount_a.mount_wait()
+        out = self.mount_a.run_shell_payload(
+            f"sudo cat a/b/{victim_dentry}",
+            omit_sudo=False).stdout.getvalue().strip()
+        self.assertEqual(out, victim_dentry)
+
+    def test_fragmented_root_injection(self):
+        """
+        That when injecting dentries into a fragmented root directory, we put
+        each one into the dirfrag of the root that its name belongs to. Also
+        for a dentry in a fragmented directory in the root: the tool finds
+        the fragment tree of that directory in a dirfrag of the root.
+        """
+        FragmentedRoot.configure(self)
+        self.config_set('mds', 'mds verify scatter', False)
+        self.config_set('mds', 'mds debug scatterstat', False)
+
+        root = FragmentedRoot(self.fs, self.mount_a)
+        root.write()
+        self.mount_a.run_shell_payload(
+            "mkdir subdir && for n in $(seq 0 19); do echo $n > subdir/$n; done")
+        sub_ino = self.mount_a.path_to_ino("subdir")
+        root.split()
+        self._split_dirfrag("/subdir")
+
+        self.mount_a.umount_wait()
+        self.fs.rank_tell(["flush", "journal"])
+        leaf_of = root.check_spread(self)
+        self.fs.fail()
+
+        # Remove the dentries of a file and of a directory of the root, and
+        # the dentry of a file in the dirfrag 1/1 of the fragmented directory
+        victims = [root.files[7], root.dirs[3]]
+        victim_objs = {}
+        for name in victims:
+            leaf = [f for f in root.leaves if f['str'] == leaf_of[name]][0]
+            obj = self.fs.dirfrag_obj_name(ROOT_INO, leaf)
+            victim_objs[name] = obj
+            log.info(f"removing {name} from {obj}")
+            self.fs.radosm(["rmomapkey", obj, f"{name}_head"])
+        sub_frag_obj = "{0:x}.01800000".format(sub_ino)
+        sub_victim_key = self._dirfrag_keys(sub_frag_obj)[0]
+        sub_victim = sub_victim_key.split("_head")[0]
+        log.info(f"removing subdir/{sub_victim} from {sub_frag_obj}")
+        self.fs.radosm(["rmomapkey", sub_frag_obj, sub_victim_key])
+
+        # The entries are gone
+        self.fs.set_joinable()
+        self.fs.wait_for_daemons()
+        self.mount_a.mount_wait()
+        ls = self.mount_a.ls()
+        for name in victims:
+            self.assertNotIn(name, ls)
+        self.assertNotIn(sub_victim, self.mount_a.ls("subdir"))
+        self.mount_a.umount_wait()
+        self.fs.fail()
+
+        # The tools inject each dentry into the dirfrag that it came from
+        self.fs.data_scan(["scan_extents"])
+        self.fs.data_scan(["scan_inodes"])
+        self.fs.data_scan(["scan_links"])
+        for name in victims:
+            self.assertIn(f"{name}_head", self._dirfrag_keys(victim_objs[name]))
+        self.assertEqual(self.fs.list_dirfrag(ROOT_INO), [])
+        self.assertIn(sub_victim_key, self._dirfrag_keys(sub_frag_obj))
+        self.assertNotIn(sub_victim_key,
+                         self._dirfrag_keys("{0:x}.00000000".format(sub_ino)))
+
+        self.fs.set_joinable()
+        self.fs.wait_for_daemons()
+        self.assertEqual(
+            sorted(f['str'] for f in self.fs.dirfrag_leaves("/")),
+            sorted(f['str'] for f in root.leaves))
+        root.scrub(self)
+        self.mount_a.mount_wait()
+        root.validate(self)
+        out = self.mount_a.run_shell(["sudo", "cat", f"subdir/{sub_victim}"])
+        self.assertEqual(out.stdout.getvalue().strip(), sub_victim)
+        root.check_new_files(self)
+
+    def test_scan_frags_root_fragtree(self):
+        """
+        That "scan_frags" repairs a fragment tree of the root that does not
+        agree with the dirfrag objects of the root: here the root inode
+        object is older than a split of a dirfrag of the root.
+        """
+        FragmentedRoot.configure(self)
+        self.config_set('mds', 'mds verify scatter', False)
+        self.config_set('mds', 'mds debug scatterstat', False)
+
+        root = FragmentedRoot(self.fs, self.mount_a, bits=2)
+        root.write()
+        root.split()
+        self.mount_a.umount_wait()
+        self.fs.rank_tell(["flush", "journal"])
+        leaf_of = root.check_spread(self)
+
+        # Keep a copy of the root inode object with the fragment tree of 4
+        # leaves. The name has no dot: the tools ignore the object.
+        saved = "saved_root_inode"
+        self.fs.radosm(["cp", "1.00000000.inode", saved])
+
+        # Split a leaf of the root that holds entries of the workload. The
+        # MDS removes the object of the old leaf.
+        old_leaf = leaf_of[root.files[0]]
+        self._split_dirfrag("/", old_leaf)
+        self.fs.rank_tell(["flush", "journal"])
+        new_leaves = self.fs.dirfrag_leaves("/")
+        log.info(f"leaves after the split of {old_leaf}: "
+                 f"{[f['str'] for f in new_leaves]}")
+        self.assertEqual(len(new_leaves), 5)
+        self.fs.fail()
+
+        # Put back the old root inode object, and reset the journal so that
+        # the MDS does not correct the fragment tree from the journal
+        self.fs.radosm(["cp", saved, "1.00000000.inode"])
+        self.fs.radosm(["rm", saved])
+        self.fs.journal_tool(["journal", "reset", "--yes-i-really-really-mean-it"], 0)
+        self.fs.table_tool([self.fs.name + ":0", "reset", "session"])
+
+        # The MDS does not find the dirfrag of the old leaf
+        self.fs.set_joinable()
+        def is_marked_damaged():
+            return 0 in self.fs.get_mds_map()['damaged']
+        self.wait_until_true(is_marked_damaged, 60)
+        self.fs.fail()
+
+        self.fs.data_scan(["scan_frags"])
+
+        self.run_ceph_cmd('mds', 'repaired', '0')
+        self.fs.set_joinable()
+        self.fs.wait_for_daemons()
+        self.assertEqual(
+            sorted(f['str'] for f in self.fs.dirfrag_leaves("/")),
+            sorted(f['str'] for f in new_leaves))
+        root.scrub(self)
+        self.mount_a.mount_wait()
+        root.validate(self)
+        root.check_new_files(self)
+
+    def _data_scan_status(self, args):
+        """
+        Run cephfs-data-scan with `args`. Do not fail if the tool fails.
+
+        :return (exit status, stderr)
+        """
+        p = self.fs.tool_remote.run(
+            args=[os.path.join(self.fs._prefix, "cephfs-data-scan"),
+                  "--debug-mds=1"] + args,
+            stdout=StringIO(), stderr=StringIO(), check_status=False)
+        err = p.stderr.getvalue()
+        log.info(f"cephfs-data-scan {args}: exit status {p.exitstatus}, "
+                 f"stderr: {err}")
+        return p.exitstatus, err
+
+    def _root_dirfrag_objects(self):
+        """
+        Return {object name: (omap keys, omap header)} for each dirfrag
+        object 1.<frag> of the root in the metadata pool.
+        """
+        out = self.fs.radosmo(["ls"], stdout=StringIO())
+        result = {}
+        for obj in sorted(out.split()):
+            if not obj.startswith("1.") or obj.endswith(".inode"):
+                continue
+            header = self.fs.radosmo(["getomapheader", obj],
+                                     stdout=StringIO())
+            result[obj] = (self._dirfrag_keys(obj), header)
+        return result
+
+    @staticmethod
+    def _frag_str(leaf):
+        """
+        Return a leaf from dirfrag_leaves() as the tools print it, for
+        example "*" or "010*".
+        """
+        bits = leaf['bits']
+        if bits == 0:
+            return "*"
+        return format(leaf['value'] >> (24 - bits), f"0{bits}b") + "*"
+
+    def _stale_root_inode(self, root, merge):
+        """
+        Write the workload of `root`, and make the root inode object older
+        than the dirfrag objects of the root: keep a copy of the object, do
+        a fragment operation on the root, and put the copy back with the
+        file system failed. Then reset the journal and the sessions. This is
+        the state after the loss of the journal of rank 0 before the rank
+        wrote the root inode object.
+
+        :param merge: if True, split the root and then merge it (a lost
+                      merge): the root inode object has the leaves of the
+                      split, and only the object 1.00000000 exists. If
+                      False, split the root (a lost split): the root inode
+                      object has the leaf 0/0, and 1.00000000 has no fnode.
+        :return {name: leaf string} for the names of the workload on disk
+        """
+        root.write()
+        if merge:
+            root.split()
+        self.mount_a.umount_wait()
+        self.fs.rank_tell(["flush", "journal"])
+        if merge:
+            root.check_spread(self)
+
+        # The name has no dot: the tools ignore the object.
+        saved = "saved_root_inode"
+        self.fs.radosm(["cp", "1.00000000.inode", saved])
+        old_leaves = sorted(root.inode_object_leaves())
+
+        if merge:
+            self.fs.rank_tell(["dirfrag", "merge", "/", "0/0"])
+            self.wait_until_true(
+                lambda: [f['str'] for f in self.fs.dirfrag_leaves("/")] ==
+                ["0/0"], 60)
+            new_leaves = ["0/0"]
+        else:
+            root.split()
+            new_leaves = sorted(f['str'] for f in root.leaves)
+        self.fs.rank_tell(["flush", "journal"])
+        self.assertEqual(sorted(root.inode_object_leaves()), new_leaves)
+        if merge:
+            # The MDS removes the objects of the old leaves
+            self.wait_until_true(
+                lambda: sorted(self._root_dirfrag_objects()) ==
+                ["1.00000000"], 30)
+            leaf_of = {n: "0/0" for n in root.names}
+            self.assertEqual(
+                sorted(self._dirfrag_keys("1.00000000")),
+                sorted(f"{n}_head" for n in root.names))
+        else:
+            leaf_of = root.check_spread(self)
+        self.fs.fail()
+
+        self.fs.radosm(["cp", saved, "1.00000000.inode"])
+        self.fs.radosm(["rm", saved])
+        self.assertEqual(sorted(root.inode_object_leaves()), old_leaves)
+        self.fs.journal_tool(["journal", "reset", "--yes-i-really-really-mean-it"], 0)
+        self.fs.table_tool([self.fs.name + ":0", "reset", "session"])
+        return leaf_of
+
+    def _check_stale_root_inode_recovery(self, root, leaf_of, new_leaves):
+        """
+        Run "scan_inodes" and "scan_links" after "scan_frags" repaired the
+        root, and check that each entry of the root is in its dirfrag
+        object, and is visible after the restart.
+        """
+        self.fs.data_scan(["scan_inodes"])
+        self.fs.data_scan(["scan_links"])
+        objs = self._root_dirfrag_objects()
+        for name, leaf_str in leaf_of.items():
+            leaf = [f for f in new_leaves if f['str'] == leaf_str][0]
+            obj = self.fs.dirfrag_obj_name(ROOT_INO, leaf)
+            self.assertIn(f"{name}_head", objs[obj][0])
+
+        self.fs.set_joinable()
+        self.fs.wait_for_daemons()
+        self.assertEqual(
+            sorted(f['str'] for f in self.fs.dirfrag_leaves("/")),
+            sorted(f['str'] for f in new_leaves))
+        root.scrub(self)
+        self.mount_a.mount_wait()
+        root.validate(self)
+        root.check_new_files(self)
+
+    def test_scan_inodes_stale_root_fragtree_lost_merge(self):
+        """
+        That "scan_inodes" stops before any injection when the fragment tree
+        in the root inode object is older than the dirfrag objects of the
+        root, here after a lost merge. Before, "scan_inodes" created a blank
+        object for each leaf of the old fragment tree and injected there,
+        "scan_links" removed these dentries, and the root was empty. That a
+        worker of "scan_frags" other than worker 0 does not repair the root
+        and does not inject. That "scan_frags" before "scan_inodes" then
+        recovers each entry of the root.
+        """
+        FragmentedRoot.configure(self)
+        self.config_set('mds', 'mds verify scatter', False)
+        self.config_set('mds', 'mds debug scatterstat', False)
+
+        root = FragmentedRoot(self.fs, self.mount_a)
+        leaf_of = self._stale_root_inode(root, merge=True)
+        old_leaves = sorted(root.inode_object_leaves())
+        self.assertEqual(len(old_leaves), 8)
+
+        # Remove a file and a directory from the root: scan_inodes must
+        # inject them again
+        for name in (root.files[0], root.dirs[0]):
+            self.fs.radosm(["rmomapkey", "1.00000000", f"{name}_head"])
+
+        self.fs.data_scan(["scan_extents"])
+        before = self._root_dirfrag_objects()
+        status, err = self._data_scan_status(["scan_inodes"])
+        # A refusal returns -EIO: the exit status is 251. A status above
+        # 128 looks like the death of the tool by a signal.
+        self.assertEqual(status, 251)
+        self.assertIn("Root directory: the object 1.03000000 of leaf 000*"
+                      " does not exist.", err)
+        self.assertIn("Root directory: 8 of 8 leaves of fragment tree"
+                      " fragtree_t(*^3) in 1.00000000.inode have no readable"
+                      " dirfrag object. Run 'cephfs-data-scan scan_frags' to"
+                      " repair the fragment tree and the dirfrags of the root"
+                      " directory.", err)
+        self.assertIn("scan_inodes: the root directory is not ready for"
+                      " injections.", err)
+        self.assertIn("No entry was injected.", err)
+        self.assertEqual(self._root_dirfrag_objects(), before)
+
+        # Only worker 0 of scan_frags repairs the root. Another worker
+        # does not inject while the root is not repaired.
+        status, err = self._data_scan_status(
+            ["scan_frags", "--worker_n", "1", "--worker_m", "2"])
+        self.assertEqual(status, 251)
+        self.assertIn("scan_frags worker 1: the root directory is not ready"
+                      " for injections. Worker 0 repairs it first.", err)
+        self.assertEqual(self._root_dirfrag_objects(), before)
+        self.assertEqual(sorted(root.inode_object_leaves()), old_leaves)
+
+        out = self.fs.data_scan(
+            ["scan_frags", "--worker_n", "0", "--worker_m", "2"])
+        self.assertIn("Root directory: fragment tree fragtree_t(*^3) does"
+                      " not agree with the 1 dirfrag objects, writing"
+                      " fragment tree fragtree_t()", out)
+        self.assertEqual(root.inode_object_leaves(), ["0/0"])
+        self.fs.data_scan(
+            ["scan_frags", "--worker_n", "1", "--worker_m", "2"])
+
+        self._check_stale_root_inode_recovery(
+            root, leaf_of, [{'value': 0, 'bits': 0, 'str': "0/0"}])
+
+    def test_scan_inodes_stale_root_fragtree_lost_split(self):
+        """
+        That "scan_inodes" stops before any injection when the fragment tree
+        in the root inode object is older than the dirfrag objects of the
+        root, here after a lost split: the object 1.00000000 has no fnode.
+        That "scan_frags" before "scan_inodes" then recovers each entry of
+        the root into the leaf that it came from.
+        """
+        FragmentedRoot.configure(self)
+        self.config_set('mds', 'mds verify scatter', False)
+        self.config_set('mds', 'mds debug scatterstat', False)
+
+        root = FragmentedRoot(self.fs, self.mount_a)
+        leaf_of = self._stale_root_inode(root, merge=False)
+        self.assertEqual(root.inode_object_leaves(), ["0/0"])
+
+        # Remove a file and a directory from their leaves: scan_inodes must
+        # inject them again
+        for name in (root.files[0], root.dirs[0]):
+            leaf = [f for f in root.leaves if f['str'] == leaf_of[name]][0]
+            obj = self.fs.dirfrag_obj_name(ROOT_INO, leaf)
+            self.fs.radosm(["rmomapkey", obj, f"{name}_head"])
+
+        self.fs.data_scan(["scan_extents"])
+        before = self._root_dirfrag_objects()
+        status, err = self._data_scan_status(["scan_inodes"])
+        self.assertNotEqual(status, 0)
+        self.assertIn("Root directory: the object 1.00000000 of leaf *"
+                      " has no fnode.", err)
+        self.assertIn("Root directory: 1 of 1 leaves of fragment tree"
+                      " fragtree_t() in 1.00000000.inode have no readable"
+                      " dirfrag object. Run 'cephfs-data-scan scan_frags'",
+                      err)
+        self.assertIn("No entry was injected.", err)
+        self.assertEqual(self._root_dirfrag_objects(), before)
+
+        out = self.fs.data_scan(["scan_frags"])
+        # The tool splits by one bit at a time: compare the leaves
+        self.assertIn("Root directory: fragment tree fragtree_t() does not"
+                      " agree with the 8 dirfrag objects, writing fragment"
+                      " tree", out)
+        self.assertEqual(sorted(root.inode_object_leaves()),
+                         sorted(f['str'] for f in root.leaves))
+        self._check_stale_root_inode_recovery(root, leaf_of, root.leaves)
+
+    def _scan_frags_corrupt_and_lost_leaf(self, bits, readable_parent):
+        """
+        Corrupt the fnode of a leaf of the root that holds entries, remove
+        the object of its sibling leaf, and run "scan_frags": the tool must
+        keep the leaf with the corrupt fnode.
+
+        :param bits: the number of bits of the split of the root
+        :param readable_parent: if True, give the dirfrag above the two
+                                leaves a readable fnode, as
+                                "cephfs-journal-tool event
+                                recover_dentries" can write it
+        """
+        FragmentedRoot.configure(self)
+        self.config_set('mds', 'mds verify scatter', False)
+        self.config_set('mds', 'mds debug scatterstat', False)
+
+        root = FragmentedRoot(self.fs, self.mount_a, bits=bits)
+        root.write()
+        root.split()
+        self.mount_a.umount_wait()
+        self.fs.rank_tell(["flush", "journal"])
+        leaf_of = root.check_spread(self)
+        leaves = sorted(f['str'] for f in root.leaves)
+
+        # The tool examines the leaves from the highest value down. Corrupt
+        # a leaf whose last bit is 0: then the tool reaches the lost sibling
+        # first.
+        leaf_by_str = {f['str']: f for f in root.leaves}
+        last_bit = 1 << (24 - bits)
+        name = [n for n in root.files
+                if not leaf_by_str[leaf_of[n]]['value'] & last_bit][0]
+        leaf = leaf_by_str[leaf_of[name]]
+        bit = 1 << (24 - leaf['bits'])
+        sibling = {'value': leaf['value'] ^ bit, 'bits': leaf['bits']}
+        parent = {'value': leaf['value'] & ~bit, 'bits': leaf['bits'] - 1}
+        corrupt_obj = self.fs.dirfrag_obj_name(ROOT_INO, leaf)
+        sibling_obj = self.fs.dirfrag_obj_name(ROOT_INO, sibling)
+        parent_obj = self.fs.dirfrag_obj_name(ROOT_INO, parent)
+        self.fs.fail()
+
+        if readable_parent:
+            tmp = self.fs.tool_remote.run(
+                args=["mktemp"], stdout=StringIO()).stdout.getvalue().strip()
+            self.addCleanup(self.fs.tool_remote.run, args=["rm", "-f", tmp])
+            self.fs.radosm(["getomapheader", sibling_obj, tmp])
+            self.fs.radosm(["setomapheader", parent_obj, "--input-file", tmp])
+        log.info(f"corrupting {corrupt_obj}, removing {sibling_obj}")
+        self.fs.radosm(["setomapheader", corrupt_obj, "junk"])
+        self.fs.radosm(["rm", sibling_obj])
+        before = self._root_dirfrag_objects()
+
+        status, err = self._data_scan_status(["scan_frags"])
+        self.assertNotEqual(status, 0)
+        if readable_parent:
+            # The tree of the dirfrag objects has the leaf 0/0
+            self.assertIn("Root directory: a leaf of fragment tree"
+                          " fragtree_t(*^1) has a corrupt fnode, and fragment"
+                          " tree fragtree_t() of the dirfrag objects does"
+                          " not have that leaf. Select one of two repairs.",
+                          err)
+            self.assertIn("'cephfs-data-scan init --force-init' writes a new"
+                          " root inode with fragment tree fragtree_t()", err)
+        else:
+            self.assertIn(f"Dirfrag {self._frag_str(leaf)} of 0x1 has a"
+                          f" corrupt fnode. Run 'cephfs-data-scan scan_frags"
+                          f" --force-corrupt' to overwrite it.", err)
+        self.assertEqual(sorted(root.inode_object_leaves()), leaves)
+        # The tool examines each leaf before it writes: the lost leaf is
+        # not created either
+        objs = self._root_dirfrag_objects()
+        self.assertEqual(objs, before)
+        self.assertNotIn(sibling_obj, objs)
+
+        out = self.fs.data_scan(["scan_frags", "--force-corrupt"])
+        if readable_parent:
+            self.assertIn(f"Root directory: dirfrag {self._frag_str(leaf)}"
+                          f" has a corrupt fnode, but it is not a leaf of"
+                          f" fragment tree fragtree_t() of the dirfrag"
+                          f" objects", out)
+        self.assertEqual(sorted(root.inode_object_leaves()), leaves)
+        objs = self._root_dirfrag_objects()
+        if readable_parent:
+            self.assertEqual(objs[parent_obj], before[parent_obj])
+        else:
+            self.assertNotIn(parent_obj, objs)
+        self.assertIn(f"{name}_head", objs[corrupt_obj][0])
+
+        # The entries of the lost leaf come back from the data pool
+        self.fs.data_scan(["scan_extents"])
+        self.fs.data_scan(["scan_inodes"])
+        self.fs.data_scan(["scan_links"])
+
+        self.fs.set_joinable()
+        self.fs.wait_for_daemons()
+        self.assertEqual(
+            sorted(f['str'] for f in self.fs.dirfrag_leaves("/")), leaves)
+        root.scrub(self)
+        self.mount_a.mount_wait()
+        root.validate(self)
+        root.check_new_files(self)
+
+    def test_scan_frags_root_corrupt_and_lost_leaf(self):
+        """
+        That "scan_frags" keeps a leaf of the root with a corrupt fnode when
+        the sibling leaf is lost. Before, the tool used the parent of the
+        two leaves as a leaf, wrote a blank dirfrag for it without
+        --force-corrupt, and the entries of the corrupt leaf were lost.
+        Now the tool stops without --force-corrupt, and with it the tool
+        writes a new fnode and keeps the entries of the leaf.
+        """
+        self._scan_frags_corrupt_and_lost_leaf(bits=3, readable_parent=False)
+
+    def test_scan_frags_root_corrupt_and_lost_leaf_readable_parent(self):
+        """
+        As test_scan_frags_root_corrupt_and_lost_leaf, but the root has only
+        the two leaves, and the object 1.00000000 above them has a readable
+        fnode. The search of the dirfrag objects stops at 1.00000000. Before,
+        the tool then wrote the fragment tree with the single leaf 0/0
+        without --force-corrupt: the entries of the corrupt leaf were hidden.
+        """
+        self._scan_frags_corrupt_and_lost_leaf(bits=1, readable_parent=True)
+
+    def test_scan_frags_lost_split_corrupt_parent(self):
+        """
+        That "scan_frags" names the two repairs and changes nothing after a
+        lost split when the object 1.00000000, the only leaf of the fragment
+        tree in the root inode object, has a corrupt fnode, and the leaves of
+        the split hold the live dentries. "scan_frags --force-corrupt" keeps
+        the fragment tree with the leaf 0/0 and hides the leaves of the
+        split. Before, the message named only that command. That
+        "init --force-init" writes a root inode with the fragment tree of the
+        leaves of the split, and that each entry of the root then stays.
+        """
+        FragmentedRoot.configure(self)
+        self.config_set('mds', 'mds verify scatter', False)
+        self.config_set('mds', 'mds debug scatterstat', False)
+
+        root = FragmentedRoot(self.fs, self.mount_a)
+        self._stale_root_inode(root, merge=False)
+        self.assertEqual(root.inode_object_leaves(), ["0/0"])
+        self.fs.radosm(["setomapheader", "1.00000000", "junk"])
+
+        before = self._root_dirfrag_objects()
+        status, err = self._data_scan_status(["scan_frags"])
+        self.assertNotEqual(status, 0)
+        # The tool splits by one bit at a time: do not compare the text of
+        # the new fragment tree
+        self.assertIn("Root directory: a leaf of fragment tree fragtree_t()"
+                      " has a corrupt fnode, and fragment tree fragtree_t(*^1",
+                      err)
+        self.assertIn("of the dirfrag objects does not have that leaf. Select"
+                      " one of two repairs. 'cephfs-data-scan scan_frags"
+                      " --force-corrupt' keeps fragment tree fragtree_t()"
+                      " and writes a new fnode", err)
+        self.assertIn("'cephfs-data-scan init --force-init' writes a new"
+                      " root inode with fragment tree fragtree_t(*^1", err)
+        self.assertIn("(add --force-corrupt if a leaf of this tree has a"
+                      " corrupt fnode): the MDS then reads only the dentries"
+                      " of the leaves of this tree, not the other dirfrag"
+                      " objects, and the new root inode does not keep the"
+                      " attributes and the snapshots of the old root inode."
+                      " Nothing was changed.", err)
+        self.assertEqual(root.inode_object_leaves(), ["0/0"])
+        self.assertEqual(self._root_dirfrag_objects(), before)
+
+        self.fs.data_scan(["init", "--force-init"])
+        self.assertEqual(sorted(root.inode_object_leaves()),
+                         sorted(f['str'] for f in root.leaves))
+        self.assertEqual(self._root_dirfrag_objects(), before)
+        self.fs.data_scan(["scan_links"])
+
+        self.fs.set_joinable()
+        self.fs.wait_for_daemons()
+        self.assertEqual(
+            sorted(f['str'] for f in self.fs.dirfrag_leaves("/")),
+            sorted(f['str'] for f in root.leaves))
+        root.scrub(self)
+        self.mount_a.mount_wait()
+        root.validate(self)
+        root.check_new_files(self)
+
+    def test_scan_inodes_unfragmented_root_lost_dirfrag(self):
+        """
+        That "scan_inodes" stops before any injection when the object
+        1.00000000 of a root that is not fragmented is lost, and the root
+        inode object stays. Before, "scan_inodes" created a blank object.
+        That "scan_frags" creates the object, and that "scan_inodes" and
+        "scan_links" then recover each entry of the root.
+        """
+        FragmentedRoot.configure(self)
+        self.config_set('mds', 'mds verify scatter', False)
+        self.config_set('mds', 'mds debug scatterstat', False)
+
+        root = FragmentedRoot(self.fs, self.mount_a)
+        root.write()
+        self.mount_a.umount_wait()
+        self.fs.rank_tell(["flush", "journal"])
+        self.assertEqual(sorted(self._dirfrag_keys("1.00000000")),
+                         sorted(f"{n}_head" for n in root.names))
+        self.fs.fail()
+
+        self.fs.radosm(["rm", "1.00000000"])
+        self.fs.journal_tool(["journal", "reset", "--yes-i-really-really-mean-it"], 0)
+        self.fs.table_tool([self.fs.name + ":0", "reset", "session"])
+
+        self.fs.data_scan(["scan_extents"])
+        status, err = self._data_scan_status(["scan_inodes"])
+        self.assertNotEqual(status, 0)
+        self.assertIn("Root directory: the object 1.00000000 of leaf *"
+                      " does not exist.", err)
+        self.assertIn("Root directory: 1 of 1 leaves of fragment tree"
+                      " fragtree_t() in 1.00000000.inode have no readable"
+                      " dirfrag object. Run 'cephfs-data-scan scan_frags'",
+                      err)
+        self.assertIn("No entry was injected.", err)
+        self.assertEqual(self._root_dirfrag_objects(), {})
+
+        # The entries of the lost object come back only from scan_inodes:
+        # scan_links names the full order of the commands
+        status, err = self._data_scan_status(["scan_links"])
+        self.assertNotEqual(status, 0)
+        self.assertIn("scan_links: the fragment tree of the root directory"
+                      " does not agree with its dirfrag objects, and the"
+                      " object of a leaf does not exist. If that object is"
+                      " lost, only 'scan_extents' and 'scan_inodes' recover"
+                      " its entries: run 'cephfs-data-scan scan_frags', then"
+                      " 'scan_extents' and 'scan_inodes', then 'scan_links'"
+                      " again. Nothing was changed.", err)
+        self.assertEqual(self._root_dirfrag_objects(), {})
+
+        out = self.fs.data_scan(["scan_frags"])
+        self.assertIn("Created blank dirfrag * of 0x1", out)
+        self.assertEqual(root.inode_object_leaves(), ["0/0"])
+        self.fs.data_scan(["scan_inodes"])
+        self.fs.data_scan(["scan_links"])
+        keys = self._dirfrag_keys("1.00000000")
+        for name in root.names:
+            self.assertIn(f"{name}_head", keys)
+
+        self.fs.set_joinable()
+        self.fs.wait_for_daemons()
+        root.scrub(self)
+        self.mount_a.mount_wait()
+        root.validate(self)
+        root.check_new_files(self)
+
+    def test_scan_inodes_old_dentry_of_root_dir(self):
+        """
+        That "scan_inodes" reads the fragment tree of a directory of a
+        fragmented root from the leaf of the root that holds the dentry of
+        the directory. The object 1.00000000 is not a leaf, and holds an
+        old dentry of the directory with the fragment tree from before a
+        split of the directory, as "cephfs-journal-tool event
+        recover_dentries" can write it. Before, the tool read the dentry in
+        1.00000000 first, and injected a file of the directory into a
+        dirfrag that is not a leaf of the directory.
+        """
+        FragmentedRoot.configure(self)
+        self.config_set('mds', 'mds verify scatter', False)
+        self.config_set('mds', 'mds debug scatterstat', False)
+
+        root = FragmentedRoot(self.fs, self.mount_a)
+        root.write()
+        self.mount_a.run_shell_payload(
+            "mkdir subdir && for n in $(seq 0 19); do echo $n > subdir/$n; done")
+        sub_ino = self.mount_a.path_to_ino("subdir")
+        root.split()
+        self.mount_a.umount_wait()
+        self.fs.rank_tell(["flush", "journal"])
+        root.check_spread(self)
+        sub_leaf = [f for f in root.leaves
+                    if "subdir" in (root.leaf_entries([f])[f['str']] or [])][0]
+        sub_leaf_obj = self.fs.dirfrag_obj_name(ROOT_INO, sub_leaf)
+
+        # Keep the dentry of subdir with the fragment tree 0/0 of subdir
+        tmp_dentry = self.fs.tool_remote.run(
+            args=["mktemp"], stdout=StringIO()).stdout.getvalue().strip()
+        tmp_header = self.fs.tool_remote.run(
+            args=["mktemp"], stdout=StringIO()).stdout.getvalue().strip()
+        self.addCleanup(self.fs.tool_remote.run,
+                        args=["rm", "-f", tmp_dentry, tmp_header])
+        self.fs.radosm(["getomapval", sub_leaf_obj, "subdir_head", tmp_dentry])
+        self.fs.radosm(["getomapheader", sub_leaf_obj, tmp_header])
+
+        self._split_dirfrag("/subdir")
+        self.fs.rank_tell(["flush", "journal"])
+        self.fs.fail()
+
+        # The old dentry goes into 1.00000000, with an fnode
+        self.fs.radosm(["setomapheader", "1.00000000", "--input-file",
+                        tmp_header])
+        self.fs.radosm(["setomapval", "1.00000000", "subdir_head",
+                        "--input-file", tmp_dentry])
+
+        # Remove the dentry of a file in the dirfrag 1* of subdir
+        sub_frag_obj = "{0:x}.01800000".format(sub_ino)
+        victim_key = self._dirfrag_keys(sub_frag_obj)[0]
+        victim = victim_key.split("_head")[0]
+        log.info(f"removing subdir/{victim} from {sub_frag_obj}")
+        self.fs.radosm(["rmomapkey", sub_frag_obj, victim_key])
+
+        self.fs.data_scan(["scan_extents"])
+        self.fs.data_scan(["scan_inodes"])
+        self.assertIn(victim_key, self._dirfrag_keys(sub_frag_obj))
+        self.assertNotIn(victim_key,
+                         self._dirfrag_keys("{0:x}.00000000".format(sub_ino)))
+        self.fs.data_scan(["scan_links"])
+
+        self.fs.set_joinable()
+        self.fs.wait_for_daemons()
+        root.scrub(self)
+        self.mount_a.mount_wait()
+        root.validate(self)
+        out = self.mount_a.run_shell(["sudo", "cat", f"subdir/{victim}"])
+        self.assertEqual(out.stdout.getvalue().strip(), victim)
+
+    def test_scan_links_root_dirfrag_not_leaf(self):
+        """
+        That "scan_links" ignores a dirfrag object of the root that is not a
+        leaf of the fragment tree of the root, and keeps each live dentry in
+        the leaves. Here the object 1.00000000 and the objects of the other
+        dirfrags above the leaves get an fnode and a copy of a dentry of
+        each leaf below them, as "cephfs-journal-tool event recover_dentries"
+        writes the events from before a split or a merge. A copy has the
+        same inode and version as the live dentry. Before, the dentry in the
+        object that came first in the pool listing stayed, and the tool
+        removed the other dentries: then a live dentry in a leaf was lost if
+        an object above the leaf came first.
+        """
+        FragmentedRoot.configure(self)
+        root = FragmentedRoot(self.fs, self.mount_a)
+        root.write()
+        root.split()
+        self.mount_a.umount_wait()
+        self.fs.rank_tell(["flush", "journal"])
+        leaf_of = root.check_spread(self)
+        self.fs.fail()
+
+        # One file of each leaf that holds files of the workload
+        copies = {}
+        for name in root.files:
+            copies.setdefault(leaf_of[name], name)
+        self.assertGreater(len(copies), 1)
+        leaves = {f['str']: f for f in root.leaves}
+        header_obj = self.fs.dirfrag_obj_name(
+            ROOT_INO, leaves[sorted(copies)[0]])
+
+        # The dirfrags above the leaves, and the copies for each of them
+        above = {}
+        for bits in range(root.bits):
+            for n in range(2 ** bits):
+                frag = {'value': n << (24 - bits), 'bits': bits}
+                names = [name for leaf_str, name in copies.items()
+                         if bits == 0 or leaves[leaf_str]['value'] >>
+                         (24 - bits) == n]
+                if names:
+                    above[self.fs.dirfrag_obj_name(ROOT_INO, frag)] = \
+                        (frag, sorted(names))
+
+        tmp = self.fs.tool_remote.run(
+            args=["mktemp"], stdout=StringIO()).stdout.getvalue().strip()
+        self.addCleanup(self.fs.tool_remote.run, args=["rm", "-f", tmp])
+        self.fs.radosm(["getomapheader", header_obj, tmp])
+        for obj in above:
+            self.fs.radosm(["setomapheader", obj, "--input-file", tmp])
+        for leaf_str, name in copies.items():
+            obj = self.fs.dirfrag_obj_name(ROOT_INO, leaves[leaf_str])
+            self.fs.radosm(["getomapval", obj, f"{name}_head", tmp])
+            for above_obj, (frag, names) in above.items():
+                if name in names:
+                    self.fs.radosm(["setomapval", above_obj, f"{name}_head",
+                                    "--input-file", tmp])
+        log.info(f"copies of dentries in the objects above the leaves: "
+                 f"{ {o: n for o, (f, n) in above.items()} }")
+        log.info(f"order of the pool listing: "
+                 f"{self.fs.radosmo(['ls'], stdout=StringIO()).split()}")
+
+        before = self._root_dirfrag_objects()
+        status, err = self._data_scan_status(["scan_links"])
+        self.assertEqual(status, 0)
+        for obj, (frag, names) in above.items():
+            self.assertIn(f"scan_links: ignoring the object {obj} with"
+                          f" {len(names)} dentries: dirfrag"
+                          f" {self._frag_str(frag)} is not a leaf of the"
+                          f" fragment tree fragtree_t(*^3) of the root"
+                          f" directory.", err)
+        self.assertNotIn("Remove duplicated ino", err)
+        # Nothing changed, also not in the objects above the leaves
+        self.assertEqual(self._root_dirfrag_objects(), before)
+
+        self.fs.set_joinable()
+        self.fs.wait_for_daemons()
+        self.assertEqual(
+            sorted(f['str'] for f in self.fs.dirfrag_leaves("/")),
+            sorted(f['str'] for f in root.leaves))
+        root.scrub(self)
+        self.mount_a.mount_wait()
+        root.validate(self)
+        root.check_new_files(self)
+
+    def _write_link_and_snapshot(self):
+        """
+        Write a file "hl_file" in the root with a hard link "hl_dir/hl_link",
+        and a directory "snap_dir" in the root with a file "f" and a
+        snapshot "s1".
+
+        :return (inode number of hl_file, inode number of hl_dir)
+        """
+        self.fs.set_allow_new_snaps(True)
+        self.mount_a.run_shell_payload(
+            "echo hl > hl_file && mkdir hl_dir && ln hl_file hl_dir/hl_link"
+            " && mkdir snap_dir && echo s > snap_dir/f"
+            " && mkdir snap_dir/.snap/s1")
+        return (self.mount_a.path_to_ino("hl_file"),
+                self.mount_a.path_to_ino("hl_dir"))
+
+    def _snap_table(self):
+        """
+        Return the snapshots in the snap table as (snapid, ino, name).
+        """
+        table = json.loads(self.fs.table_tool(
+            [self.fs.name + ":0", "show", "snap"]))
+        return sorted((s['snapid'], s['ino'], s['name'])
+                      for s in table['snapserver']['snaps'])
+
+    def _check_link_and_snapshot(self):
+        """
+        Check the hard link and the snapshot of _write_link_and_snapshot()
+        through the client.
+        """
+        self.assertEqual(self.mount_a.ls("hl_dir", sudo=True), ["hl_link"])
+        out = self.mount_a.run_shell(["sudo", "cat", "hl_dir/hl_link"])
+        self.assertEqual(out.stdout.getvalue(), "hl\n")
+        self.assertEqual(self.mount_a.path_to_nlink("hl_file"), 2)
+        self.assertEqual(self.mount_a.ls("snap_dir/.snap", sudo=True), ["s1"])
+        out = self.mount_a.run_shell(["sudo", "cat", "snap_dir/.snap/s1/f"])
+        self.assertEqual(out.stdout.getvalue(), "s\n")
+
+    def _restart_and_check_link_and_snapshot(self, root):
+        """
+        Start the file system, and check the leaves of the root, each entry
+        of `root`, the hard link and the snapshot.
+        """
+        self.fs.set_joinable()
+        self.fs.wait_for_daemons()
+        self.assertEqual(
+            sorted(f['str'] for f in self.fs.dirfrag_leaves("/")),
+            sorted(f['str'] for f in root.leaves))
+        root.scrub(self)
+        self.mount_a.mount_wait()
+        root.validate(self)
+        self._check_link_and_snapshot()
+        root.check_new_files(self)
+
+    def test_scan_links_stale_root_fragtree_lost_split(self):
+        """
+        That "scan_links" changes nothing and fails when a leaf of the
+        fragment tree in the root inode object has no readable fnode, here
+        after a lost split: the tree has the leaf 0/0, and the leaves of the
+        split hold the live dentries. Before, the tool ignored the leaves of
+        the split, removed a hard link to a file of the root as a remote
+        dentry with no primary dentry, and removed the snapshot of a
+        directory of the root from the snap table. That "scan_frags" and
+        then "scan_links" keep the hard link and the snapshot.
+        """
+        FragmentedRoot.configure(self)
+        self.config_set('mds', 'mds verify scatter', False)
+        self.config_set('mds', 'mds debug scatterstat', False)
+
+        root = FragmentedRoot(self.fs, self.mount_a)
+        _, hl_dir_ino = self._write_link_and_snapshot()
+        hl_dir_obj = "{0:x}.00000000".format(hl_dir_ino)
+        self._stale_root_inode(root, merge=False)
+        self.assertEqual(root.inode_object_leaves(), ["0/0"])
+
+        links = self._dirfrag_keys(hl_dir_obj)
+        self.assertEqual(links, ["hl_link_head"])
+        snaps = self._snap_table()
+        self.assertEqual([s[2] for s in snaps], ["s1"])
+        before = self._root_dirfrag_objects()
+        status, err = self._data_scan_status(["scan_links"])
+        # A refusal returns -EIO: the exit status is 251. A status above
+        # 128 looks like the death of the tool by a signal.
+        self.assertEqual(status, 251)
+        self.assertIn("Root directory: the object 1.00000000 of leaf *"
+                      " has no fnode.", err)
+        self.assertIn("Root directory: 1 of 1 leaves of fragment tree"
+                      " fragtree_t() in 1.00000000.inode have no readable"
+                      " dirfrag object. Run 'cephfs-data-scan scan_frags'",
+                      err)
+        self.assertIn("scan_links: the fragment tree of the root directory"
+                      " does not agree with its dirfrag objects. Repair it,"
+                      " then run 'scan_links' again. Nothing was changed.",
+                      err)
+        self.assertNotIn("Bad remote link dentry", err)
+        self.assertEqual(self._dirfrag_keys(hl_dir_obj), links)
+        self.assertEqual(self._snap_table(), snaps)
+        self.assertEqual(self._root_dirfrag_objects(), before)
+        self.assertEqual(root.inode_object_leaves(), ["0/0"])
+
+        self.fs.data_scan(["scan_frags"])
+        self.assertEqual(sorted(root.inode_object_leaves()),
+                         sorted(f['str'] for f in root.leaves))
+        status, err = self._data_scan_status(["scan_links"])
+        self.assertEqual(status, 0)
+        self.assertNotIn("Bad remote link dentry", err)
+        self.assertEqual(self._dirfrag_keys(hl_dir_obj), links)
+        self.assertEqual(self._snap_table(), snaps)
+
+        self._restart_and_check_link_and_snapshot(root)
+
+    def test_scan_links_live_dentries_not_in_leaf(self):
+        """
+        That "scan_links" keeps a hard link, a snapshot and the inode
+        numbers of live dentries in the object 1.00000000 when the fragment
+        tree in the root inode object is older and each of its leaves has a
+        readable fnode, for example after a merge whose removal of the
+        objects of the old leaves did not finish. The tool ignores
+        1.00000000, which is not a leaf of that tree. Before, the tool
+        removed the hard link, removed the snapshot from the snap table,
+        and the inode table did not count the inodes of 1.00000000.
+        """
+        FragmentedRoot.configure(self)
+        self.config_set('mds', 'mds verify scatter', False)
+        self.config_set('mds', 'mds debug scatterstat', False)
+
+        root = FragmentedRoot(self.fs, self.mount_a)
+        root.write()
+        hl_ino, hl_dir_ino = self._write_link_and_snapshot()
+        hl_dir_obj = "{0:x}.00000000".format(hl_dir_ino)
+        # The inode with the highest number
+        self.mount_a.run_shell(["touch", "last_file"])
+        last_ino = self.mount_a.path_to_ino("last_file")
+        root.split()
+        self.mount_a.umount_wait()
+        self.fs.rank_tell(["flush", "journal"])
+        root.check_spread(self)
+        self.fs.fail()
+
+        # Move the dentries of three entries of the root from their leaves
+        # into 1.00000000, and give 1.00000000 an fnode
+        tmp = self.fs.tool_remote.run(
+            args=["mktemp"], stdout=StringIO()).stdout.getvalue().strip()
+        self.addCleanup(self.fs.tool_remote.run, args=["rm", "-f", tmp])
+        entries = root.leaf_entries()
+        leaves = {f['str']: f for f in root.leaves}
+        moved = {}
+        for name in ("hl_file", "snap_dir", "last_file"):
+            leaf_str = [leaf for leaf, names in entries.items()
+                        if name in (names or [])][0]
+            obj = self.fs.dirfrag_obj_name(ROOT_INO, leaves[leaf_str])
+            moved[name] = obj
+            if len(moved) == 1:
+                self.fs.radosm(["getomapheader", obj, tmp])
+                self.fs.radosm(["setomapheader", "1.00000000",
+                                "--input-file", tmp])
+            self.fs.radosm(["getomapval", obj, f"{name}_head", tmp])
+            self.fs.radosm(["setomapval", "1.00000000", f"{name}_head",
+                            "--input-file", tmp])
+            self.fs.radosm(["rmomapkey", obj, f"{name}_head"])
+        log.info(f"moved into 1.00000000 from: {moved}")
+        # scan_links writes a new inode table. The journal must not release
+        # inode numbers into it again.
+        self.fs.radosm(["rm", "mds0_inotable"])
+        self.fs.journal_tool(["journal", "reset", "--yes-i-really-really-mean-it"], 0)
+        self.fs.table_tool([self.fs.name + ":0", "reset", "session"])
+
+        links = self._dirfrag_keys(hl_dir_obj)
+        self.assertEqual(links, ["hl_link_head"])
+        snaps = self._snap_table()
+        self.assertEqual([s[2] for s in snaps], ["s1"])
+        before = self._root_dirfrag_objects()
+        status, err = self._data_scan_status(["scan_links"])
+        self.assertEqual(status, 0)
+        self.assertIn("scan_links: ignoring the object 1.00000000 with 3"
+                      " dentries: dirfrag * is not a leaf of the fragment"
+                      " tree fragtree_t(*^3) of the root directory.", err)
+        self.assertIn(f"Remote link dentry {hl_dir_ino:#x}/hl_link: the"
+                      f" primary dentry of ino {hl_ino:#x} is only in a"
+                      f" dirfrag object of the root directory that is not a"
+                      f" leaf. Keeping the remote dentry.", err)
+        self.assertNotIn("Bad remote link dentry", err)
+        self.assertEqual(self._dirfrag_keys(hl_dir_obj), links)
+        self.assertEqual(self._snap_table(), snaps)
+        self.assertEqual(self._root_dirfrag_objects(), before)
+        inotable = json.loads(self.fs.table_tool(
+            [self.fs.name + ":0", "show", "inode"]))
+        self.assertGreater(
+            inotable['0']['data']['inotable']['free'][0]['start'], last_ino)
+
+        # Put the dentries back into their leaves: the MDS reads only the
+        # leaves
+        for name, obj in moved.items():
+            self.fs.radosm(["getomapval", "1.00000000", f"{name}_head", tmp])
+            self.fs.radosm(["setomapval", obj, f"{name}_head",
+                            "--input-file", tmp])
+            self.fs.radosm(["rmomapkey", "1.00000000", f"{name}_head"])
+
+        self._restart_and_check_link_and_snapshot(root)
+
+    def _move_into_root_parent(self, root, name, tmp):
+        """
+        Move the dentry `name` of the root from its leaf into the object
+        1.00000000, and give 1.00000000 the fnode of that leaf. Do this
+        with the file system failed.
+
+        :param tmp: a temporary file on the tool host
+        :return the name of the object of the leaf
+        """
+        leaves = {f['str']: f for f in root.leaves}
+        leaf_str = [leaf for leaf, names in root.leaf_entries().items()
+                    if name in (names or [])][0]
+        obj = self.fs.dirfrag_obj_name(ROOT_INO, leaves[leaf_str])
+        self.fs.radosm(["getomapheader", obj, tmp])
+        self.fs.radosm(["setomapheader", "1.00000000", "--input-file", tmp])
+        self.fs.radosm(["getomapval", obj, f"{name}_head", tmp])
+        self.fs.radosm(["setomapval", "1.00000000", f"{name}_head",
+                        "--input-file", tmp])
+        self.fs.radosm(["rmomapkey", obj, f"{name}_head"])
+        log.info(f"moved {name} into 1.00000000 from {obj}")
+        return obj
+
+    def _move_back_from_root_parent(self, name, obj, tmp):
+        """
+        Move the dentry `name` from the object 1.00000000 back into the
+        object `obj` of its leaf: the MDS reads only the leaves.
+        """
+        self.fs.radosm(["getomapval", "1.00000000", f"{name}_head", tmp])
+        self.fs.radosm(["setomapval", obj, f"{name}_head",
+                        "--input-file", tmp])
+        self.fs.radosm(["rmomapkey", "1.00000000", f"{name}_head"])
+
+    def test_scan_links_remote_dentry_not_in_leaf(self):
+        """
+        That "scan_links" does not set the link count of a file below the
+        number of its dentries in the leaves of the root and in the object
+        1.00000000, which is not a leaf. Here the hard link "hl_root" in the
+        root to the file "hl_d/f" is only in 1.00000000, and each leaf of the
+        fragment tree has a readable fnode. Before, the tool counted only the
+        dentries of the leaves, and wrote the link count 1. After a later
+        repair of the fragment tree, the removal of "hl_d/f" then purged the
+        file of the hard link.
+        """
+        FragmentedRoot.configure(self)
+        self.config_set('mds', 'mds verify scatter', False)
+        self.config_set('mds', 'mds debug scatterstat', False)
+
+        root = FragmentedRoot(self.fs, self.mount_a)
+        root.write()
+        self.mount_a.run_shell_payload(
+            "mkdir hl_d && echo f > hl_d/f && ln hl_d/f hl_root")
+        self.assertEqual(self.mount_a.path_to_nlink("hl_d/f"), 2)
+        root.split()
+        self.mount_a.umount_wait()
+        self.fs.rank_tell(["flush", "journal"])
+        root.check_spread(self)
+        self.fs.fail()
+
+        tmp = self.fs.tool_remote.run(
+            args=["mktemp"], stdout=StringIO()).stdout.getvalue().strip()
+        self.addCleanup(self.fs.tool_remote.run, args=["rm", "-f", tmp])
+        obj = self._move_into_root_parent(root, "hl_root", tmp)
+
+        before = self._root_dirfrag_objects()
+        status, err = self._data_scan_status(["scan_links"])
+        self.assertEqual(status, 0)
+        self.assertIn("scan_links: ignoring the object 1.00000000 with 1"
+                      " dentries: dirfrag * is not a leaf of the fragment"
+                      " tree fragtree_t(*^3) of the root directory.", err)
+        self.assertNotIn("Bad nlink", err)
+        self.assertEqual(self._root_dirfrag_objects(), before)
+
+        self._move_back_from_root_parent("hl_root", obj, tmp)
+        self.fs.set_joinable()
+        self.fs.wait_for_daemons()
+        self.mount_a.mount_wait()
+        self.assertEqual(self.mount_a.path_to_nlink("hl_d/f"), 2)
+        out = self.mount_a.run_shell(["sudo", "cat", "hl_root"])
+        self.assertEqual(out.stdout.getvalue(), "f\n")
+        root.scrub(self)
+        root.validate(self)
+        root.check_new_files(self)
+
+    def _scan_links_bad_dentry_not_in_leaf(self, bad_type):
+        """
+        The test of test_scan_links_bad_dentry_not_in_leaf().
+
+        :param bad_type: if True, a dentry that does not decode has the
+                         dentry type 'X'. If False, it is "junk".
+        """
+        FragmentedRoot.configure(self)
+        self.config_set('mds', 'mds verify scatter', False)
+        self.config_set('mds', 'mds debug scatterstat', False)
+
+        root = FragmentedRoot(self.fs, self.mount_a)
+        root.write()
+        hl_ino, hl_dir_ino = self._write_link_and_snapshot()
+        hl_dir_obj = "{0:x}.00000000".format(hl_dir_ino)
+        # Two files with a hard link each. The test removes the hard links
+        # below: the link counts are then too high.
+        self.mount_a.run_shell_payload(
+            "mkdir nl_d && echo g > nl_d/g && ln nl_d/g nl_d/g_link"
+            " && echo h > nl_d/h && ln nl_d/h nl_d/h_link")
+        nl_d_obj = "{0:x}.00000000".format(self.mount_a.path_to_ino("nl_d"))
+        root.split()
+        self.mount_a.umount_wait()
+        self.fs.rank_tell(["flush", "journal"])
+        root.check_spread(self)
+        self.fs.fail()
+
+        def mktemp():
+            path = self.fs.tool_remote.run(
+                args=["mktemp"], stdout=StringIO()).stdout.getvalue().strip()
+            self.addCleanup(self.fs.tool_remote.run, args=["rm", "-f", path])
+            return path
+
+        tmp = mktemp()
+        # {name: (object of the leaf, file with the dentry that decodes)}
+        moved = {}
+        for name in ("hl_file", "snap_dir"):
+            obj = self._move_into_root_parent(root, name, tmp)
+            saved = mktemp()
+            self.fs.radosm(["getomapval", "1.00000000", f"{name}_head", saved])
+            if bad_type:
+                # The value of a dentry starts with the first snapid (8
+                # bytes) and the dentry type
+                self.fs.tool_remote.run(args=["cp", saved, tmp])
+                out = self.fs.tool_remote.run(
+                    args=["dd", f"if={tmp}", "bs=1", "skip=8", "count=1",
+                          "status=none"], stdout=StringIO())
+                self.assertIn(out.stdout.getvalue(), ("I", "i"))
+                self.fs.tool_remote.run(args=[
+                    "sh", "-c", f"printf X | dd of={tmp} bs=1 seek=8 count=1"
+                    " conv=notrunc status=none"])
+                self.fs.radosm(["setomapval", "1.00000000", f"{name}_head",
+                                "--input-file", tmp])
+            else:
+                self.fs.radosm(["setomapval", "1.00000000", f"{name}_head",
+                                "junk"])
+            moved[name] = (obj, saved)
+        nl_links = {}
+        for name in ("g_link", "h_link"):
+            saved = mktemp()
+            self.fs.radosm(["getomapval", nl_d_obj, f"{name}_head", saved])
+            self.fs.radosm(["rmomapkey", nl_d_obj, f"{name}_head"])
+            nl_links[name] = saved
+
+        links = self._dirfrag_keys(hl_dir_obj)
+        self.assertEqual(links, ["hl_link_head"])
+        snaps = self._snap_table()
+        self.assertEqual([s[2] for s in snaps], ["s1"])
+        before = self._root_dirfrag_objects()
+        status, err = self._data_scan_status(["scan_links"])
+        self.assertEqual(status, 0)
+        for name in moved:
+            self.assertIn(f"scan_links: cannot decode the dentry {name} in"
+                          f" the object 1.00000000, which is not a leaf of"
+                          f" the fragment tree of the root directory ("
+                          f"{'unknown dentry type 0x58' if bad_type else ''}",
+                          err)
+        self.assertIn(f"Remote link dentry {hl_dir_ino:#x}/hl_link: no"
+                      f" primary dentry of ino {hl_ino:#x} was found, but a"
+                      f" dentry in a dirfrag object of the root directory"
+                      f" that is not a leaf does not decode. Keeping the"
+                      f" remote dentry.", err)
+        self.assertNotIn("Bad remote link dentry", err)
+        self.assertIn(f"scan_links: a dentry in a dirfrag object of the root"
+                      f" directory that is not a leaf does not decode."
+                      f" Keeping the snapshots of the snap table that no"
+                      f" other dentry refers to: {snaps[0][0]}.", err)
+        self.assertNotIn("Bad nlink", err)
+        # One line for the run, not one line for each inode
+        self.assertEqual(err.count(
+            "scan_links: a dentry in a dirfrag object of the root directory"
+            " that is not a leaf does not decode. Link counts that are too"
+            " high are not lowered in this run"), 1)
+        self.assertEqual(self._dirfrag_keys(hl_dir_obj), links)
+        self.assertEqual(self._snap_table(), snaps)
+        self.assertEqual(self._root_dirfrag_objects(), before)
+
+        # Put the dentries that decode back into their leaves
+        for name, (obj, saved) in moved.items():
+            self.fs.radosm(["setomapval", obj, f"{name}_head",
+                            "--input-file", saved])
+            self.fs.radosm(["rmomapkey", "1.00000000", f"{name}_head"])
+        # Put the hard links back: the link counts that stayed are correct
+        for name, saved in nl_links.items():
+            self.fs.radosm(["setomapval", nl_d_obj, f"{name}_head",
+                            "--input-file", saved])
+        self._restart_and_check_link_and_snapshot(root)
+        for name in ("g", "h"):
+            self.assertEqual(self.mount_a.path_to_nlink(f"nl_d/{name}"), 2)
+            out = self.mount_a.run_shell(["sudo", "cat", f"nl_d/{name}_link"])
+            self.assertEqual(out.stdout.getvalue(), f"{name}\n")
+
+    def test_scan_links_bad_dentry_not_in_leaf(self):
+        """
+        That "scan_links" keeps a remote dentry with no primary dentry in
+        the leaves when a dentry in the object 1.00000000, which is not a
+        leaf of the root, does not decode: that dentry can be the primary
+        dentry. Here the primary dentry of "hl_file" is only in 1.00000000,
+        and it does not decode. Before, the tool skipped that dentry with no
+        message, and removed the hard link "hl_dir/hl_link". That the snap
+        table keeps the snapshot of "snap_dir", whose primary dentry is also
+        only in 1.00000000 and does not decode. Before, the tool removed
+        that snapshot from the snap table. That the tool does not lower a
+        link count that is too high in that run: the dentry that does not
+        decode can be a hard link. Before, the tool lowered it.
+        """
+        self._scan_links_bad_dentry_not_in_leaf(bad_type=False)
+
+    def test_scan_links_unknown_dentry_type_not_in_leaf(self):
+        """
+        As test_scan_links_bad_dentry_not_in_leaf, but the dentries in the
+        object 1.00000000 have a dentry type that the tool does not know.
+        Before, the tool skipped these dentries with no message, as if they
+        were not primary dentries.
+        """
+        self._scan_links_bad_dentry_not_in_leaf(bad_type=True)
+
+    def test_scan_links_corrupt_root_inode(self):
+        """
+        That "scan_links" examines each dirfrag object of a fragmented root
+        when the root inode object does not decode, prints a message, and
+        removes nothing live: a hard link to a file of the root and the
+        snapshot of a directory of the root stay. That "init --force-init"
+        then writes a root inode with the fragment tree of the dirfrag
+        objects.
+        """
+        FragmentedRoot.configure(self)
+        self.config_set('mds', 'mds verify scatter', False)
+        self.config_set('mds', 'mds debug scatterstat', False)
+
+        root = FragmentedRoot(self.fs, self.mount_a)
+        root.write()
+        _, hl_dir_ino = self._write_link_and_snapshot()
+        hl_dir_obj = "{0:x}.00000000".format(hl_dir_ino)
+        root.split()
+        self.mount_a.umount_wait()
+        self.fs.rank_tell(["flush", "journal"])
+        root.check_spread(self)
+        self.fs.fail()
+        self.fs.radosm(["truncate", "1.00000000.inode", "0"])
+
+        links = self._dirfrag_keys(hl_dir_obj)
+        self.assertEqual(links, ["hl_link_head"])
+        snaps = self._snap_table()
+        self.assertEqual([s[2] for s in snaps], ["s1"])
+        before = self._root_dirfrag_objects()
+        status, err = self._data_scan_status(["scan_links"])
+        self.assertEqual(status, 0)
+        self.assertIn("scan_links: cannot read the inode object"
+                      " 1.00000000.inode of the root directory (", err)
+        self.assertIn("The fragment tree of the root directory is not known:"
+                      " each dirfrag object of the root directory is"
+                      " examined.", err)
+        self.assertNotIn("scan_links: ignoring the object", err)
+        self.assertNotIn("Bad remote link dentry", err)
+        self.assertEqual(self._dirfrag_keys(hl_dir_obj), links)
+        self.assertEqual(self._snap_table(), snaps)
+        self.assertEqual(self._root_dirfrag_objects(), before)
+
+        self.fs.data_scan(["init", "--force-init"])
+        self.assertEqual(sorted(root.inode_object_leaves()),
+                         sorted(f['str'] for f in root.leaves))
+
+        self._restart_and_check_link_and_snapshot(root)
 
     @for_teuthology
     def test_parallel_execution(self):

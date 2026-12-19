@@ -399,6 +399,18 @@ COMMAND("fs fail "
         "name=yes_i_really_mean_it,type=CephBool,req=false",
 	"bring the file system down and all of its ranks",
 	"fs", "rw")
+COMMAND("fs drain "
+	"name=fs_name,type=CephString "
+	"name=rank,type=CephInt,range=0|255",
+	"move the metadata of an MDS rank to other ranks, then remove its "
+	"daemon; the rank stays drained until 'fs clear-drain'; rank 0 "
+	"stays active",
+	"fs", "rw")
+COMMAND("fs clear-drain "
+	"name=fs_name,type=CephString "
+	"name=rank,type=CephInt,range=0|255",
+	"clear the drain of an MDS rank so that a daemon can hold it again",
+	"fs", "rw")
 COMMAND("fs rm "
 	"name=fs_name,type=CephString "
 	"name=yes_i_really_mean_it,type=CephBool,req=false",

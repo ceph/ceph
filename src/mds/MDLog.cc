@@ -387,7 +387,7 @@ LogSegmentRef const& MDLog::_start_new_segment(SegmentBoundary* sb)
   dout(20) << __func__ << ": starting new segment " << *ls << dendl;
 
   // Adjust to next stray dir
-  if (!mds->is_stopping()) {
+  if (!mds->is_leaving()) {
     mds->mdcache->advance_stray();
   }
   return segments[event_seq];
@@ -449,12 +449,19 @@ void MDLog::_segment_upkeep()
   ceph_assert(ceph_mutex_is_locked_by_me(submit_mutex));
   uint64_t period = journaler->get_layout_period();
   auto ls = get_current_segment();
+  /* Each segment starts with its boundary event. Do not end a segment
+   * that has only that event. Else, with mds_log_events_per_segment=1,
+   * each boundary event starts a new segment at once, and the last
+   * segment of a stopping rank is always a minor segment.
+   */
+  const bool segment_full = ls->num_events >= events_per_segment &&
+                            ls->num_events > 1;
   // start a new segment?
   if (minor_segments_since_last_major_segment > minor_segments_per_major_segment) {
     dout(10) << __func__ << ": starting new major segment, current " << *ls << dendl;
     auto sle = mds->mdcache->create_subtree_map();
     _submit_entry(sle, NULL);
-  } else if (ls->end/period != ls->offset/period || ls->num_events >= events_per_segment) {
+  } else if (ls->end/period != ls->offset/period || segment_full) {
     dout(10) << __func__ << ": starting new segment, current " << *ls << dendl;
     auto sb = new ESegment();
     _submit_entry(sb, nullptr);
@@ -629,9 +636,7 @@ void MDLog::_submit_thread()
       uint64_t write_pos = journaler->get_write_pos();
 
       le->set_start_off(write_pos);
-      if (dynamic_cast<SegmentBoundary*>(le)) {
-	ls->offset = write_pos;
-      }
+      const bool is_boundary = dynamic_cast<SegmentBoundary*>(le) != nullptr;
 
       if (bl.length() >= event_large_threshold.load()) {
         dout(5) << "large event detected!" << dendl;
@@ -643,7 +648,20 @@ void MDLog::_submit_thread()
 
       // journal it.
       const uint64_t new_write_pos = journaler->append_entry(bl);  // bl is destroyed.
+
+      /* _segment_upkeep() and the trim functions read the offset and the
+       * end of the segment with submit_mutex locked. Set both values
+       * together, with the lock. A new segment has offset and end -1.
+       * Without the lock, _segment_upkeep() can see the new offset with
+       * the end -1. Then it starts a new minor segment that is not
+       * necessary.
+       */
+      locker.lock();
+      if (is_boundary) {
+        ls->offset = write_pos;
+      }
       ls->end = new_write_pos;
+      locker.unlock();
 
       MDSLogContextBase *fin;
       if (data.fin) {
@@ -813,7 +831,7 @@ void MDLog::log_trim_upkeep(void) {
 
   std::unique_lock mds_lock(mds->mds_lock);
   while (!upkeep_log_trim_shutdown.load()) {
-    if (mds->is_active() || mds->is_stopping()) {
+    if (mds->is_active() || mds->is_stopping_or_draining()) {
       MDSPhaseTracker::Timer phase_timer(&mds->phase_tracker, l_mdsp_log_trim);
       trim();
     }

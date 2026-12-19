@@ -2385,6 +2385,9 @@ private:
   int _posix_acl_permission(const InodeRef& in, const UserPerm& perms, unsigned want);
 
   mds_rank_t _get_random_up_mds() const;
+  // a random rank with the active role (up:active, or rank 0 in
+  // up:draining), if possible not in the draining set, or MDS_RANK_NONE
+  mds_rank_t _get_random_active_mds() const;
 
   int _ll_getattr(Inode *in, int caps, const UserPerm& perms);
   int _lookup_parent(Inode *in, const UserPerm& perms, Inode **parent=NULL);

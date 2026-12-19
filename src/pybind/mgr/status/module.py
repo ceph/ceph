@@ -89,6 +89,10 @@ class Module(MgrModule):
                     laggy = "laggy_since" in info
 
                     state = info['state'].split(":")[1]
+                    # Rank 0 keeps its daemon in up:draining when it is
+                    # drained, and it continues to serve clients.
+                    if rank in mdsmap.get("drained", []):
+                        state = "drained"
                     if laggy:
                         state += "(laggy)"
                     if state == "active" and not laggy:
@@ -101,7 +105,9 @@ class Module(MgrModule):
                     # progress
                     activity = ""
 
-                    if state == "active":
+                    # a draining or drained rank with a daemon continues
+                    # to serve client requests
+                    if state in ("active", "draining", "drained"):
                         rate = self.get_rate("mds", info['name'],
                                              "mds_server.handle_client_request")
                         if output_format not in ('json', 'json-pretty'):
@@ -116,7 +122,7 @@ class Module(MgrModule):
                             'rank': rank,
                             'name': info['name'],
                             'state': state,
-                            'rate': rate if state == "active" else "0",
+                            'rate': rate if state in ("active", "draining", "drained") else "0",
                             'dns': dns,
                             'inos': inos,
                             'dirs': dirs,
@@ -132,14 +138,23 @@ class Module(MgrModule):
                             mgr_util.format_dimless(caps, 5)
                         ])
                 else:
+                    # A drained rank stays "in", but it has no daemon until
+                    # the drain is cleared and a standby daemon starts it.
+                    # It is not failed.
+                    if rank in mdsmap.get("drained", []):
+                        state = "drained"
+                        c_state = mgr_util.colorize(state, mgr_util.YELLOW)
+                    else:
+                        state = "failed"
+                        c_state = state
                     if output_format in ('json', 'json-pretty'):
                         json_output['mdsmap'].append({
                             'rank': rank,
-                            'state': "failed"
+                            'state': state
                         })
                     else:
                         rank_table.add_row([
-                            rank, "failed", "", "", "", "", "", ""
+                            rank, c_state, "", "", "", "", "", ""
                         ])
 
             # Find the standby replays
