@@ -253,6 +253,11 @@ void Migrator::export_empty_import(CDir *dir)
     dout(7) << " root" << dendl;
     return;
   }
+  // its dentries are not loaded, but clients hold caps under it
+  if (mdcache->has_deferred_caps_under(dir)) {
+    dout(7) << " deferred caps under it" << dendl;
+    return;
+  }
   
   mds_rank_t dest = dir->inode->authority().first;
   //if (mds->is_shutting_down()) dest = 0;  // this is more efficient.
