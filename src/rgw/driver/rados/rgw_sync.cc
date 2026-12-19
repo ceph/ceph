@@ -886,17 +886,17 @@ class RGWFetchAllMetaCR : public RGWCoroutine {
 
   string marker;
 
-  map<uint32_t, rgw_meta_sync_marker>& markers;
+  rgw_meta_sync_status& sync_status;
 
   RGWSyncTraceNodeRef tn;
 
 public:
   RGWFetchAllMetaCR(RGWMetaSyncEnv *_sync_env, int _num_shards,
-                    map<uint32_t, rgw_meta_sync_marker>& _markers,
+                    rgw_meta_sync_status& _sync_status,
                     RGWSyncTraceNodeRef& _tn_parent) : RGWCoroutine(_sync_env->cct), sync_env(_sync_env),
 						      num_shards(_num_shards),
 						      ret_status(0), lease_cr(nullptr), lease_stack(nullptr),
-                                                      lost_lock(false), failed(false), markers(_markers) {
+                                                      lost_lock(false), failed(false), sync_status(_sync_status) {
     tn = sync_env->sync_tracer->add_node(_tn_parent, "fetch_all_meta");
   }
 
@@ -952,6 +952,15 @@ public:
         }
         set_sleeping(true);
         yield;
+      }
+      // another gateway may have built the maps since run_sync()'s read
+      yield call(new RGWReadSyncStatusCoroutine(sync_env, &sync_status));
+      if (retcode < 0 || sync_status.sync_info.state != rgw_meta_sync_info::StateBuildingFullSyncMaps) {
+        ret_status = retcode < 0 ? -EIO : -EBUSY;
+        tn->log(1, SSTR("not building full sync maps (r=" << retcode << " state=" << sync_status.sync_info.state << ")"));
+        yield lease_cr->go_down();
+        drain_all();
+        return set_cr_error(ret_status);
       }
       entries_index.reset(new RGWShardedOmapCRManager(sync_env->async_rados, sync_env->store, this, num_shards,
                                                       sync_env->store->svc()->zone->get_zone_params().log_pool,
@@ -1023,8 +1032,12 @@ public:
           failed = true;
         }
       }
-      if (!failed) {
-        for (map<uint32_t, rgw_meta_sync_marker>::iterator iter = markers.begin(); iter != markers.end(); ++iter) {
+      if (!lease_cr->is_locked()) {
+        tn->log(1, "lease is lost, not writing the full sync markers");
+        lost_lock = true;
+      }
+      if (!failed && !lost_lock) {
+        for (auto iter = sync_status.sync_markers.begin(); iter != sync_status.sync_markers.end(); ++iter) {
           int shard_id = (int)iter->first;
           rgw_meta_sync_marker& marker = iter->second;
           marker.total_entries = entries_index->get_total_entries(shard_id);
@@ -1034,7 +1047,34 @@ public:
         }
       }
 
-      drain_all_but_stack(lease_stack.get()); /* the lease cr still needs to run */
+      /* the lease cr still needs to run */
+      drain_all_but_stack_cb(lease_stack.get(),
+                             [this](uint64_t stack_id, int ret) {
+                               if (ret < 0) {
+                                 failed = true;
+                               }
+                             });
+
+      // store StateSync under the lease so no other gateway rebuilds the maps
+      if (!failed && !lost_lock && ret_status >= 0) {
+        if (!lease_cr->is_locked()) {
+          tn->log(1, "lease is lost, not storing StateSync");
+          lost_lock = true;
+        } else {
+          tn->log(20, "store sync info");
+          sync_status.sync_info.state = rgw_meta_sync_info::StateSync;
+          yield call(new RGWSimpleRadosWriteCR<rgw_meta_sync_info>(
+              dpp, sync_env->store,
+              rgw_raw_obj(
+                  sync_env->store->svc()->zone->get_zone_params().log_pool,
+                  sync_env->status_oid()),
+              sync_status.sync_info));
+          if (retcode < 0) {
+            tn->log(0, SSTR("ERROR: failed to update sync status (r=" << retcode << ")"));
+            ret_status = retcode;
+          }
+        }
+      }
 
       yield lease_cr->go_down();
 
@@ -2263,14 +2303,6 @@ int RGWRemoteMetaLog::init_sync_status(const DoutPrefixProvider *dpp)
   return run(dpp, new RGWInitSyncStatusCoroutine(&sync_env, sync_info));
 }
 
-int RGWRemoteMetaLog::store_sync_info(const DoutPrefixProvider *dpp, const rgw_meta_sync_info& sync_info)
-{
-  tn->log(20, "store sync info");
-  return run(dpp, new RGWSimpleRadosWriteCR<rgw_meta_sync_info>(dpp, store,
-                                                           rgw_raw_obj(store->svc()->zone->get_zone_params().log_pool, sync_env.status_oid()),
-                                                           sync_info));
-}
-
 // return a cursor to the period at our sync position
 static RGWPeriodHistory::Cursor get_period_at(const DoutPrefixProvider *dpp,
                                               rgw::sal::RadosStore* store,
@@ -2427,7 +2459,7 @@ int RGWRemoteMetaLog::run_sync(const DoutPrefixProvider *dpp, optional_yield y, 
     switch ((rgw_meta_sync_info::SyncState)sync_status.sync_info.state) {
       case rgw_meta_sync_info::StateBuildingFullSyncMaps:
         tn->log(20, "building full sync maps");
-        r = run(dpp, new RGWFetchAllMetaCR(&sync_env, num_shards, sync_status.sync_markers, tn));
+        r = run(dpp, new RGWFetchAllMetaCR(&sync_env, num_shards, sync_status, tn));
         if (r == -EBUSY || r == -EIO) {
           backoff.backoff_sleep();
           continue;
@@ -2435,13 +2467,6 @@ int RGWRemoteMetaLog::run_sync(const DoutPrefixProvider *dpp, optional_yield y, 
         backoff.reset();
         if (r < 0) {
           tn->log(0, SSTR("ERROR: failed to fetch all metadata keys (r=" << r << ")"));
-          return r;
-        }
-
-        sync_status.sync_info.state = rgw_meta_sync_info::StateSync;
-        r = store_sync_info(dpp, sync_status.sync_info);
-        if (r < 0) {
-          tn->log(0, SSTR("ERROR: failed to update sync status (r=" << r << ")"));
           return r;
         }
         /* fall through */
