@@ -4,41 +4,55 @@
  Placement Groups
 ==================
 
-Placement groups (PGs) are subsets of each logical Ceph pool. Placement groups
-perform the function of placing objects (as a group) into OSDs. Ceph manages
-data internally at placement-group granularity: this scales better than would
-managing individual RADOS objects. A cluster that has a larger number of
-placement groups (for example, 150 per OSD) is better balanced than an
-otherwise identical cluster with a smaller number of placement groups.
+.. meta::
+   :description: Manage placement groups: let the autoscaler size each pool, choose and set pg_num by hand, inspect PGs, scrub them, and prioritize their recovery.
+   :ceph-page-type: procedure
 
-Ceph’s internal RADOS objects are each mapped to a specific placement group,
-and each placement group belongs to exactly one Ceph pool.
+:term:`Placement groups (PGs) <Placement Groups (PGs)>` are subsets of each
+logical Ceph pool. Ceph places objects on OSDs by PG. Each RADOS object maps
+to one PG, and each PG belongs to exactly one pool. Cluster administrators
+use these tasks to let the autoscaler size pools, choose and set ``pg_num``,
+inspect and scrub PGs, prioritize recovery, and handle unfound objects.
 
-See Sage Weil's blog post `New in Nautilus: PG merging and autotuning
-<https://ceph.io/en/news/blog/2019/new-in-nautilus-pg-merging-and-autotuning/>`_
-for more information about the relationship of placement groups to pools and to
-objects.
+Prerequisites
+=============
+
+- A running Ceph cluster.
+- A host where the ``ceph`` command can reach the cluster with the
+  ``client.admin`` keyring or another keyring with administrator
+  capabilities. The ``ceph`` commands on this page run as ``root`` on that
+  host.
+- Nothing needs to be enabled first: the ``pg_autoscaler`` Manager module is
+  always on and cannot be disabled.
 
 .. _pg-autoscaler:
 
 Autoscaling placement groups
 ============================
 
-Placement groups (PGs) are an internal implementation detail of how Ceph
-distributes data. Autoscaling provides a way to manage PGs, and especially to
-manage the number of PGs present in different pools.  When *pg-autoscaling* is
-enabled, the cluster makes recommendations or automatic
-adjustments with respect to the number of PGs for each pool (``pgp_num``) in
-accordance with observed and expected pool utilization.
+The autoscaler manages the number of PGs in each pool. When autoscaling is
+enabled, the cluster recommends or makes changes to the number of PGs of each
+pool (``pg_num``) in line with observed and expected pool utilization.
 
-Each pool has a ``pg_autoscale_mode`` property that can be set to ``off``,
-``on``, or ``warn``:
+Each pool has a ``pg_autoscale_mode`` property that is set to one of the
+following modes:
 
-* ``off``: Disable autoscaling for this pool. It is up to the administrator to
-  choose an appropriate ``pg_num`` for each pool. For more information, see
-  :ref:`choosing-number-of-placement-groups`.
-* ``on``: Enable automated adjustments of the PG count for the given pool.
-* ``warn``: Raise health checks when the PG count is in need of adjustment.
+.. list-table::
+   :header-rows: 1
+   :widths: 15 85
+
+   * - Mode
+     - Effect
+   * - ``off``
+     - Autoscaling is disabled for the pool. The administrator chooses an
+       appropriate ``pg_num`` for each pool. See
+       :ref:`choosing-number-of-placement-groups`.
+   * - ``on``
+     - The autoscaler adjusts the PG count of the pool automatically.
+   * - ``warn``
+     - The autoscaler changes nothing. When the PG count needs adjustment,
+       the autoscaler raises the ``POOL_TOO_FEW_PGS`` or ``POOL_TOO_MANY_PGS``
+       health check.
 
 To set the autoscaling mode for an existing pool, run a command of the
 following form:
@@ -47,24 +61,28 @@ following form:
 
    ceph osd pool set <pool-name> pg_autoscale_mode <mode>
 
-For example, to enable autoscaling on pool ``foo``, run the following command:
+For example, to enable autoscaling on pool ``pool1701``, run the following
+command:
 
 .. prompt:: bash #
 
-   ceph osd pool set foo pg_autoscale_mode on
+   ceph osd pool set pool1701 pg_autoscale_mode on
 
-There is also a central config ``pg_autoscale_mode`` option that controls the
-autoscale mode for pools that are created
-after the initial setup of the cluster. To change this setting, run a command
-of the following form:
+The command prints ``set pool <pool-id> pg_autoscale_mode to on``.
+
+The :confval:`osd_pool_default_pg_autoscale_mode` option sets the autoscale
+mode of pools that are created after the initial setup of the cluster. To
+change it, run a command of the following form:
 
 .. prompt:: bash #
 
    ceph config set global osd_pool_default_pg_autoscale_mode <mode>
 
-You can disable or enable the autoscaler for all pools with the ``noautoscale``
-flag. By default, this flag is set to ``off``, but you can set it to ``on`` by
-running the following command:
+To disable or enable the autoscaler for all pools, use the ``noautoscale``
+flag. The flag is ``off`` by default. Setting the flag also sets
+``osd_pool_default_pg_autoscale_mode`` to ``off``, and unsetting it sets
+that option to ``on``, so a custom default mode is replaced. To set the flag
+to ``on``, run the following command:
 
 .. prompt:: bash #
 
@@ -82,6 +100,8 @@ To get the current value of the flag, run the following command:
 
    ceph osd pool get noautoscale
 
+The command prints ``noautoscale is on`` or ``noautoscale is off``.
+
 Viewing PG scaling recommendations
 ----------------------------------
 
@@ -92,45 +112,49 @@ PG count, run the following command:
 
    ceph osd pool autoscale-status
 
-The output will resemble the following::
+The output resembles the following::
 
    POOL    SIZE  TARGET SIZE  RATE  RAW CAPACITY   RATIO  FINAL RATIO  TARGET RATIO  EFFECTIVE RATIO BIAS PG_NUM  NEW PG_NUM  AUTOSCALE BULK
-   a     12900M                3.0        82431M  0.4695       0.2560                                          8         128  warn      True
+   a     12900M                3.0        82431M  0.4695       0.2560                                 1.0      8         128  warn      True
    c         0                 3.0        82431M  0.0000       0.1280        0.2000           0.9884  1.0      1          64  warn      True
-   b         0        953.6M   3.0        82431M  0.0347       0.0640                                          8              warn      False
+   b         0        953.6M   3.0        82431M  0.0347       0.0640                                 1.0      8              warn      False
 
-- **POOL** is the name of the pool. 
+If the command prints no output at all, see `Troubleshooting`_.
 
-- **SIZE** is the amount of data stored in the pool. 
-  
+- **POOL** is the name of the pool.
+
+- **SIZE** is the amount of data stored in the pool.
+
 - **TARGET SIZE** (if present) is the amount of data that is expected to be
   stored in the pool, as specified by the administrator. The system uses the
   greater of **SIZE** and **TARGET SIZE** for its calculations.
 
-- **RATE** is the space amplification factor for the pool that indicates how much raw storage
-  capacity is consumed for a given amount of user data. For example, a three-replica pool
-  will show a value of 3.0, and a ``k=4 m=2`` erasure-coded pool will have a value of 1.5.
+- **RATE** is the space amplification factor for the pool that indicates how
+  much raw storage capacity is consumed for a given amount of user data. For
+  example, a three-replica pool will show a value of 3.0, and a ``k=4 m=2``
+  erasure-coded pool will have a value of 1.5.
 
 - **RAW CAPACITY** is the total amount of raw storage capacity on the specific
   OSDs available to the pool. Note that in many cases this capacity is shared
   among multiple pools.
 
 - **RATIO** is the ratio of (1) the storage consumed by the pool to (2) the
-  total raw storage capacity. In other words, RATIO is defined as 
-  (SIZE * RATE) / RAW CAPACITY and may be thought of as a fullness percentage.
+  total raw storage capacity. In other words, RATIO is defined as
+  (SIZE * RATE) / RAW CAPACITY and can be thought of as a fullness percentage.
 
-- **FINAL RATIO** is the ratio of (1) the expected number of PGs allocated to the
-  pool to (2) the total target PG budget. FINAL RATIO is defined as
-  (FINAL_POOL_PG_TARGET * RATE) / TOTAL PG BUDGET where FINAL_POOL_PG_TARGET = NEW PG_NUM (if present)
-  or PG_NUM otherwise. FINAL RATIO may be thought of as the target utilization percentage.
+- **FINAL RATIO** is the ratio of (1) the expected number of PGs allocated to
+  the pool to (2) the total target PG budget. FINAL RATIO is defined as
+  (FINAL_POOL_PG_TARGET * RATE) / TOTAL PG BUDGET where
+  FINAL_POOL_PG_TARGET = NEW PG_NUM (if present) or PG_NUM otherwise.
+  FINAL RATIO can be thought of as the target utilization percentage.
+  Tentacle 20.2.4 and earlier Tentacle releases do not show this column.
 
 - **TARGET RATIO** (if present) is the ratio of the expected storage of this
-  pool relative to the expected storage of all other pools
-  that have target ratios set.  If both ``target_size_bytes`` and
-  ``target_size_ratio`` are specified, then ``target_size_ratio`` takes
-  precedence.  Note that when the BIAS value is other than 1, notably for
-  CephFS metadata and RGW index pools, the target ratio is best left alone,
-  as adjusting both can result in inappropriate ``pg_num`` values via double-dipping.
+  pool relative to the expected storage of all other pools that have target
+  ratios set. When the BIAS value is other than 1, notably for CephFS
+  metadata and RGW index pools, leave the target ratio alone: setting both
+  applies the same adjustment twice and can result in inappropriate
+  ``pg_num`` values. See **BIAS** below.
 
 - **EFFECTIVE RATIO** is the result of making two adjustments to the target
   ratio:
@@ -155,20 +179,20 @@ The output will resemble the following::
 - **PG_NUM** is either the current number of PGs associated with the pool or,
   if a ``pg_num`` change is in progress, the target value.
 
-- **NEW PG_NUM** (if present) is the value that the system recommends that the
-  ``pg_num`` of the pool should be. It is always a power of two, and it
-  is present only if the recommended value varies from the current value by
-  more than the scaling threshold. This threshold defaults to the configured
-  factor of ``3``. While scaling down uses only the configured factor, the
-  threshold is dynamically reduced when scaling up: it is set to 1.0 if the
-  recommended NEW PG_NUM is 512 or 1024, and to 2.0 if the recommended
-  NEW PG_NUM is 2048.
-  To adjust this multiple (in the following example, it is changed
-  to ``2``), run a command of the following form:
+- **NEW PG_NUM** (if present) is the value that the system recommends for the
+  ``pg_num`` of the pool. It is always a power of two, and it is present only
+  if the recommended value differs from the current value by more than the
+  scaling threshold. The threshold defaults to a factor of ``3``. Scaling
+  down uses only this configured factor. In Tentacle 20.2.1 and later
+  Tentacle releases, and in Umbrella and later, the threshold is lowered when
+  scaling up: it is set to 1.0 if the recommended NEW PG_NUM is 512 or 1024,
+  and to 2.0 if the recommended NEW PG_NUM is 2048.
+  To change the threshold (in the following example, to ``2``), run the
+  following command:
 
   .. prompt:: bash #
 
-     ceph osd pool set threshold 2.0
+     ceph config set mgr mgr/pg_autoscaler/threshold 2.0
 
   .. note::
 
@@ -190,52 +214,30 @@ The output will resemble the following::
   hand, a pool that is not ``bulk`` is expected to be small (for example, a
   ``.mgr`` pool or a meta pool).
 
-.. note::
-
-   If the ``ceph osd pool autoscale-status`` command returns no output at all,
-   there is probably at least one pool that spans multiple CRUSH roots.  This
-   'spanning pool' issue can happen in scenarios like the following:
-   when a new deployment auto-creates the ``.mgr`` pool on the ``default``
-   CRUSH root, subsequent pools are created with rules that constrain them to a
-   specific shadow CRUSH tree. For example, if you create an RBD metadata pool
-   that is constrained to ``deviceclass = ssd`` and an RBD data pool that is
-   constrained to ``deviceclass = hdd``, you will encounter this issue. To
-   remedy this issue, constrain the spanning pool to only one device class. In
-   the above scenario, there is likely to be a ``replicated-ssd`` CRUSH rule in
-   effect, and the ``.mgr`` pool can be constrained to ``ssd`` devices by
-   running the following commands:
-
-   .. prompt:: bash #
-
-      ceph osd pool set .mgr crush_rule replicated-ssd
-
-   This intervention will result in a small amount of backfill, but
-   typically this is not disruptive and completes quickly.
-
-
 Automated scaling
 -----------------
 
 In the simplest approach to automated scaling, the cluster is allowed to
-automatically scale each pool's ``pg_num`` in accordance with usage. Ceph considers the
-total available storage, the target number of PG replicas for each OSD,
-and how much data is stored in each pool, then apportions PGs accordingly.
-The system is conservative with its approach, making changes to a pool only
-when the current number of PGs (``pg_num``) varies by more than the scaling threshold
-from the recommended number. When scaling down, only this configured factor is used.
-However, when scaling up, the threshold is dynamically reduced: it's automatically
-set to 1.0 when the recommended NEW PG_NUM is 512 or 1024, and to 2.0 when it is 2048.
+automatically scale each pool's ``pg_num`` in accordance with usage. Ceph
+considers the total available storage, the target number of PG replicas for
+each OSD, and how much data is stored in each pool, then apportions PGs
+accordingly. The autoscaler changes a pool's ``pg_num`` only when the
+recommended value differs from the current one by more than the scaling
+threshold. See **NEW PG_NUM** in `Viewing PG scaling recommendations`_.
 
-The target number of PGs per OSD is determined by the ``mon_target_pg_per_osd``
-parameter (default: 100), which can be adjusted by running the following
+If the Manager log reports that a pool ``won't scale due to overlapping
+roots``, see `Troubleshooting`_.
+
+The target number of PG replicas for each OSD is set by
+:confval:`mon_target_pg_per_osd`. Its default is 200 in Umbrella and later,
+and 100 in Tentacle and Squid. For all but the very smallest deployments a
+value of 200 is recommended. A value above 500 might result in excessive
+peering traffic and RAM usage. To change the target, run the following
 command:
 
 .. prompt:: bash #
 
-   ceph config set global mon_target_pg_per_osd 100
-
-For all but the very smallest deployments a value of 200 is recommended.
-A value above 500 may result in excessive peering traffic and RAM usage.
+   ceph config set global mon_target_pg_per_osd 200
 
 .. _overlapping_crush_roots:
 
@@ -271,59 +273,70 @@ OSD membership:
 
 The PG target allocation for each root is calculated as follows:
 
-- Root -1: pg_target = 600 = (300 / 2 roots for OSD 0) + (300 / 2 roots for OSD 1) + (300 / 2 roots for OSD 2) + (300 / 2 roots for OSD 3)
-- Root -2: pg_target = 300 = (300 / 2 roots for OSD 0) + (300 / 2 roots for OSD 1)
-- Root -3: pg_target = 300 = (300 / 2 roots for OSD 2) + (300 / 2 roots for OSD 3)
+- Root -1: pg_target = 600 = (300 / 2 roots for OSD 0) +
+  (300 / 2 roots for OSD 1) + (300 / 2 roots for OSD 2) +
+  (300 / 2 roots for OSD 3)
+- Root -2: pg_target = 300 = (300 / 2 roots for OSD 0) +
+  (300 / 2 roots for OSD 1)
+- Root -3: pg_target = 300 = (300 / 2 roots for OSD 2) +
+  (300 / 2 roots for OSD 3)
+
+Tentacle 20.2.5 and later Tentacle releases use this budget. Umbrella 21.2.0,
+Tentacle 20.2.4 and earlier, and Squid do not: they skip pools whose CRUSH
+roots overlap and do not scale them (see `Troubleshooting`_).
 
 .. _allocation_algorithm:
 
 Allocation Algorithm
 ~~~~~~~~~~~~~~~~~~~~
 
+Umbrella and later, and Tentacle 20.2.5 and later Tentacle releases, use this
+algorithm.
+
 The autoscaler sets each pool's ``final_pool_pg_target`` to be rounded to the
-nearest power of two while ensuring that the number of PGs to be placed on each OSD
-will not cause its PG replicas to exceed ``mon_target_pg_per_osd``. Pools with the same
-configuration values (``pg_target``, replication size, bias, bulk, autoscale enabled) are
-treated as a group and rounded in the same direction, even if a subset of them
-could be rounded up for better utilization. This is to prefer fairness over
-greed. The allocation algorithm performs four passess
+nearest power of two while ensuring that the number of PGs to be placed on
+each OSD will not cause its PG replicas to exceed ``mon_target_pg_per_osd``.
+Pools with the same configuration values (``pg_target``, replication size,
+bias, bulk, autoscale enabled) are treated as a group and rounded in the same
+direction, even if a subset of them could be rounded up for better
+utilization. This is to prefer fairness over greed. The allocation algorithm
+performs four passes:
 
-First pass (Non-autoscale pools): Non-autoscale pools
-are not rounded to a power of two but their ``pg_num_target`` is subtracted
-from the budget.
+#. Non-autoscale pools: Ceph does not round these pools to a power of two,
+   but subtracts their ``pg_num_target`` from the budget.
 
-Second pass (Non-bulk pools):  Non-bulk pools have target PGs calculated
-from their ``capacity_ratio = max(acutal data, or target size)``.
+#. Non-bulk pools: Ceph calculates the target PGs of these pools from their
+   ``capacity_ratio = max(actual data, or target size)``.
 
-Third pass (Bulk Pools): For all bulk pools with ``capacity_ratio > even_ratio``
-where ``even_ratio = pg_left / # bulk pools``, calculate target PGs from the ``capacity ratio``
+#. Bulk pools: for all bulk pools with ``capacity_ratio > even_ratio``, where
+   ``even_ratio = 1 / (# pools remaining)``, Ceph calculates the target PGs
+   from the ``capacity ratio``.
 
-Fourth pass (Leftover Bulk Pools): Distribute remaining PGs to even pools
-where final_ratio = 1 / (# pools remaining)
-
+#. Leftover bulk pools: Ceph distributes the remaining PGs evenly to the
+   remaining pools, where ``final_ratio = 1 / (# pools remaining)``.
 
 For example:
 
 .. prompt:: bash #
 
    ceph config set global mon_target_pg_per_osd 250
+   ceph osd pool create pool1701
+   ceph osd pool create pool1702
+   ceph osd pool create pool1703
+   ceph osd pool set pool1701 target_size_ratio 0.4
+   ceph osd pool set pool1702 target_size_ratio 0.3
+   ceph osd pool set pool1703 target_size_ratio 0.3
 
-   ceph osd pool create data1
-   ceph osd pool create data2
-   ceph osd pool create data3
-
-   ceph osd pool set data1 target_size_ratio 0.4
-   ceph osd pool set data2 target_size_ratio 0.3
-   ceph osd pool set data3 target_size_ratio 0.3
-
-4 OSDs with replication size 3. There are a total of 1000 PGs. 0.4 * 1000 = 400. 400 / 3 = 133.33.
-Rounded to the nearest power of two, this becomes 128. Pool ``data1`` ``final_pool_pg_target = 128``.
-1000 - (128 * 3) =  616. Since ``data2`` and ``data3`` both have ``pg_target = 0.3 * 1000 = 300`` and
-the same (``pg_target``, replication size, bias, is bulk, is autoscale enabled), they are
-treated as a group. 616 / 2 / 3 = 102.677. They must both be rounded down to 64 since rounding up
-to 128 would exceed the budget. This algorithm prefers fairness over greed since if it were greedy,
-one pool could be allocated 128 PGs and the other 64 PGs, which would still meet the budget  (64 * 3 + 128 * 3 = 576 < 616)
-
+There are 4 OSDs with replication size 3, so the budget is 1000 PG replicas.
+0.4 * 1000 = 400. 400 / 3 = 133.33. Rounded to the nearest power of two, this
+becomes 128, so pool ``pool1701`` has ``final_pool_pg_target = 128``.
+1000 - (128 * 3) = 616. Since ``pool1702`` and ``pool1703`` both have
+``pg_target = 0.3 * 1000 = 300`` and the same (``pg_target``, replication
+size, bias, is bulk, is autoscale enabled), they are treated as a group.
+616 / 2 / 3 = 102.67. They must both be rounded down to 64, since rounding up
+to 128 would exceed the budget. This algorithm prefers fairness over greed: if
+it were greedy, one pool could be allocated 128 PGs and the other 64 PGs,
+which would still meet the budget (64 * 3 + 128 * 3 = 576 < 616).
 
 .. _managing_bulk_flagged_pools:
 
@@ -332,25 +345,27 @@ Managing pools that are flagged with ``bulk``
 
 If a pool is flagged ``bulk``, then the autoscaler starts the pool with a full
 complement of PGs and then scales down the number of PGs only if the usage
-ratio across the pool is uneven.  However, if a pool is not flagged ``bulk``,
-then the autoscaler starts the pool with minimal PGs and creates additional PGs
-only if there is more usage in the pool. This flag should be used with care,
-as it may not have the results one would think.
+ratio across the pool is uneven. However, if a pool is not flagged ``bulk``,
+then the autoscaler starts the pool with minimal PGs and creates additional
+PGs only if there is more usage in the pool. Use this flag with care: its
+effect might not be what you expect.
 
-To create a pool that will be flagged ``bulk``, run the following command:
+To create a pool that will be flagged ``bulk``, run a command of the
+following form:
 
 .. prompt:: bash #
 
    ceph osd pool create <pool-name> --bulk
 
-To set or unset the ``bulk`` flag of an existing pool, run the following
-command:
+To set or unset the ``bulk`` flag of an existing pool, run a command of the
+following form:
 
 .. prompt:: bash #
 
    ceph osd pool set <pool-name> bulk <true/false/1/0>
 
-To get the ``bulk`` flag of an existing pool, run the following command:
+To get the ``bulk`` flag of an existing pool, run a command of the following
+form:
 
 .. prompt:: bash #
 
@@ -367,40 +382,41 @@ a small number of PGs. However, in some cases, cluster administrators know
 which pools are likely to consume most of the system capacity in the long run.
 When Ceph is provided with this information, a more appropriate number of PGs
 can be used from the beginning, obviating subsequent changes in ``pg_num`` and
-the associated overhead cost of relocating data. This also helps with performance
-and data uniformity by ensuring that PGs are placed on all available OSDs.
+the associated overhead cost of relocating data. This also helps with
+performance and data uniformity by ensuring that PGs are placed on all
+available OSDs.
 
-The *target size* of a pool can be specified in two ways: either in relation to
-the absolute size (in bytes) of the pool, or as a weight relative to all other
-pools that have ``target_size_ratio`` set.
+The *target size* of a pool can be specified in two ways, each a pool
+property. Set it on an existing pool with ``ceph osd pool set``, or with an
+option of ``ceph osd pool create`` when you create the pool:
 
-For example, to tell the system that ``mypool`` is expected to consume 100 TB,
-run the following command:
+.. list-table::
+   :header-rows: 1
+   :widths: 18 30 34 18
 
-.. prompt:: bash #
+   * - Property
+     - What it states
+     - Set on an existing pool
+     - Set at creation
+   * - ``target_size_bytes``
+     - The absolute size (in bytes) that the pool is expected to consume.
+     - ``ceph osd pool set pool1701 target_size_bytes 100T``
+     - ``--target-size-bytes <bytes>``
+   * - ``target_size_ratio``
+     - A weight relative to all other pools that have ``target_size_ratio``
+       set.
+     - ``ceph osd pool set pool1701 target_size_ratio 1.0``
+     - ``--target-size-ratio <ratio>``
 
-   ceph osd pool set mypool target_size_bytes 100T
+For example, ``target_size_bytes 100T`` tells the system that ``pool1701`` is
+expected to consume 100 TiB. With ``target_size_ratio 1.0``, if ``pool1701`` is
+the only pool in the cluster, then it is expected to use 100% of the total
+cluster capacity. However, if the cluster contains a second pool that has
+``target_size_ratio`` set to 1.0, then both pools are expected to use 50% of
+the total cluster capacity.
 
-Alternatively, to tell the system that ``mypool`` is expected to consume a
-ratio of 1.0 relative to other pools that have ``target_size_ratio`` set,
-adjust the ``target_size_ratio`` setting of ``my pool`` by running the
-following command:
-
-.. prompt:: bash # 
-
-   ceph osd pool set mypool target_size_ratio 1.0
-
-If `mypool` is the only pool in the cluster, then it is expected to use 100% of
-the total cluster capacity. However, if the cluster contains a second pool that
-has ``target_size_ratio`` set to 1.0, then both pools are expected to use 50%
-of the total cluster capacity.
-
-The ``ceph osd pool create`` command has two command-line options that can be
-used to set the target size of a pool at creation time: ``--target-size-bytes
-<bytes>`` and ``--target-size-ratio <ratio>``.
-
-Note that if the target-size values that have been specified are impossible
-(for example, a capacity larger than the total cluster), then a health check
+If the target-size values that have been specified are impossible (for
+example, a capacity larger than the total cluster), then a health check
 (``POOL_TARGET_SIZE_BYTES_OVERCOMMITTED``) will be raised.
 
 If both ``target_size_ratio`` and ``target_size_bytes`` are specified for a
@@ -422,31 +438,34 @@ for a pool.
 Setting a Minimum Number of PGs or a Maximum Number of PGs
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-If a minimum is set on a pool, then Ceph will not itself reduce (nor recommend that you
-reduce) the ``pg_num`` for that pool to a value below the configured value. Setting a
-minimum serves to establish a lower bound on the amount of parallelism enjoyed
-by a client during I/O, even if a pool is mostly empty. 
+Each bound is a pool property. Set it on an existing pool with
+``ceph osd pool set``, or with an option of ``ceph osd pool create`` when you
+create the pool:
 
-If a maximum is set, then Ceph will not itself increase (or recommend that you
-increase) the number of PGs to a value above the configured value.
+.. list-table::
+   :header-rows: 1
+   :widths: 14 36 32 18
 
-To set the minimum number of PGs for a pool, run a command of the following
-form:
+   * - Bound
+     - What Ceph does
+     - Set on an existing pool
+     - Set at creation
+   * - ``pg_num_min``
+     - Ceph does not itself reduce the ``pg_num`` of the pool (nor recommend
+       that you reduce it) below this value. A minimum sets a lower bound on
+       the parallelism that a client gets during I/O, even if the pool is
+       mostly empty.
+     - ``ceph osd pool set <pool-name> pg_num_min <num>``
+     - ``--pg-num-min <num>``
+   * - ``pg_num_max``
+     - Ceph does not itself increase the number of PGs of the pool (nor
+       recommend that you increase it) above this value.
+     - ``ceph osd pool set <pool-name> pg_num_max <num>``
+     - ``--pg-num-max <num>``
 
-.. prompt:: bash #
-
-   ceph osd pool set <pool-name> pg_num_min <num>
-
-To set the maximum number of PGs for a pool, run a command of the following
-form:
-
-.. prompt:: bash #
-
-   ceph osd pool set <pool-name> pg_num_max <num>
-
-In addition, the ``ceph osd pool create`` command has two command-line options
-that can be used to specify the minimum or maximum PG count of a pool at
-creation time: ``--pg-num-min <num>`` and ``--pg-num-max <num>``.
+On an existing pool, the Monitors refuse a ``pg_num_min`` above the pool's
+``pg_num`` and a ``pg_num_max`` below it, with a message such as
+``specified pg_num_min <num> > pg_num <pg-num>``. Change ``pg_num`` first.
 
 .. _preselection:
 
@@ -458,41 +477,43 @@ preselect the value of the ``pg_num`` parameter:
 
 .. prompt:: bash #
 
-   ceph osd pool create {pool-name} [pg_num]
+   ceph osd pool create <pool-name> [<pg-num>]
 
 If you opt not to specify ``pg_num`` in this command, the cluster uses the PG
 autoscaler to automatically configure the parameter in accordance with the
-amount of data that is stored in the pool (see :ref:`pg-autoscaler` above).
+amount of data that is stored in the pool (see :ref:`pg-autoscaler`).
 
-However, your decision of whether or not to specify ``pg_num`` at creation time
-has no effect on whether the parameter will be automatically tuned by the
-cluster afterwards. As seen above, autoscaling of PGs is enabled or disabled by
-running a command of the following form:
-    
-.. prompt:: bash #
+Specifying ``pg_num`` at creation does not turn autoscaling off: the pool's
+``pg_autoscale_mode`` decides whether the autoscaler tunes ``pg_num``
+afterwards. To change the mode, see :ref:`pg-autoscaler`.
 
-   ceph osd pool set {pool-name} pg_autoscale_mode (on|off|warn)
-
-Without the balancer, the suggested (but not default) target for most clusters is
-200 PG replicas on each OSD. With the balancer on and default values, an initial
-result of roughly 50-70  PG replicas on each OSD is expected.  This is the value
-reported under the ``PGS`` column in the output of ``ceph df`` and is notably
-not the cluster's total number of PGs divided by the number of OSDs.
+Without the balancer, the suggested target for most clusters is 200 PG
+replicas on each OSD. For the default of :confval:`mon_target_pg_per_osd` in
+each release, see `Automated scaling`_. With the balancer on and
+default values, an initial result of roughly 50-70 PG replicas on each OSD is
+expected. This is the value reported under the ``PGS`` column in the output
+of ``ceph osd df`` and is notably not the cluster's total number of PGs
+divided by the number of OSDs.
 
 The autoscaler attempts to satisfy the following conditions:
 
-- The number of PG replicas per OSD should be proportional to the amount of data in the
-  pool.
-- There should by default be 50-100 PGs per pool, taking into account the replication
-  overhead or erasure-coding fan-out of each PG's replicas across OSDs.
+- The number of PG replicas per OSD should be proportional to the amount of
+  data in the pool.
+- There should by default be 50-100 PGs per pool, taking into account the
+  replication overhead or erasure-coding fan-out of each PG's replicas across
+  OSDs.
 
 Use of Placement Groups
 =======================
 
-A placement group aggregates objects within a pool. The tracking of RADOS
-object placement and object metadata on a per-object basis is computationally
-expensive. It would be infeasible for a system with millions of RADOS
-objects to efficiently track placement on a per-object basis.
+Ceph manages data internally at placement-group granularity: this scales
+better than managing individual RADOS objects would. A placement group
+aggregates objects within a pool. The tracking of RADOS object placement and
+object metadata on a per-object basis is computationally expensive. It would
+be infeasible for a system with millions of RADOS objects to efficiently track
+placement on a per-object basis. A cluster that has a larger number of PGs
+(for example, 150 per OSD) is better balanced than an otherwise identical
+cluster with a smaller number of PGs.
 
 .. ditaa::
            /-----\  /-----\  /-----\  /-----\  /-----\
@@ -557,14 +578,14 @@ from the old ones.
 Factors Relevant To Specifying pg_num
 =====================================
 
-Performance and even data distribution across
-OSDs weigh in favor of a higher number of PGs. Conserving CPU resources and
-minimizing memory usage weigh in favor of a lower number of PGs.
-The latter was more of a concern with the Filestore back end, which has since
-been removed, so modern clusters with BlueStore OSDs can favor the former by
-configuring a value of 200-250 for ``mon_target_pg_per_osd`` and
-500 for ``mon_max_pg_per_osd``.  Note that the latter is only a failsafe
-and does not itself influence ``pg_num`` calculations.
+Performance and even data distribution across OSDs weigh in favor of a higher
+number of PGs. Conserving CPU resources and minimizing memory usage weigh in
+favor of a lower number of PGs. Clusters can favor the former by configuring a
+value of 200-250 for :confval:`mon_target_pg_per_osd` and 500 for
+``mon_max_pg_per_osd``. Note that the latter is only a failsafe and does not
+itself influence ``pg_num`` calculations. The default of
+``mon_max_pg_per_osd`` is 500 in Umbrella and later and 250 in Tentacle and
+Squid, so this advice changes its value only in Tentacle and Squid.
 
 .. _data durability:
 
@@ -572,10 +593,10 @@ Data durability
 ---------------
 
 When an OSD fails, the risk of data loss is increased until replication of the
-data it hosted is restored to the configured level. To illustrate this point,
-let's imagine a scenario that results in permanent data loss in a single PG:
+data it hosted is restored to the configured level. For example, the following
+sequence of events results in permanent data loss in a single PG:
 
-#. The OSD fails and all copies of the object that it contains are lost.  For
+#. The OSD fails and all copies of the object that it contains are lost. For
    each object within the PG, the number of its replicas suddenly drops from
    three to two.
 
@@ -597,7 +618,7 @@ EC pools with ``m=1`` are risky and generally not recommended.
 
 In a cluster containing 10 OSDs and 512 PGs in a three-replica pool, CRUSH
 will place each PG on three OSDs.  Ultimately, each OSD hosts :math:`\frac{(512 *
-3)}{10} = ~150` PGs. So when one OSD fails in the above scenario,
+3)}{10} \approx 150` PGs. So when one OSD fails in the above scenario,
 recovery will be triggered for all ~150 PGs that were placed on that OSD.
 
 The 150 PGs to be recovered are likely to be evenly distributed
@@ -618,13 +639,14 @@ Whether there are 128 PGs per OSD or 8192 PGs per OSD, the recovery will be no
 slower or faster.
 
 However, an increase in the number of OSDs can increase the speed of recovery.
-Suppose our Ceph cluster is expanded from 10 OSDs to 20 OSDs.  Each OSD now
+Suppose our Ceph cluster is expanded from 10 OSDs to 20 OSDs. Each OSD now
 participates in only ~75 PGs rather than ~150 PGs. All 19 remaining OSDs will
 still be required to replicate the same number of objects in order to recover.
 But instead of there being only 10 OSDs that have to copy ~100 GB each, there
 are now 20 OSDs that have to copy only 50 GB each. If the network had
-previously been a bottleneck, recovery now happens twice as fast since the
-per-OSD limit on the number of parallel recovery operations is larger.
+previously been a bottleneck, recovery now happens twice as fast since twice
+as many OSDs share the work, each within its own limit on the number of
+parallel recovery operations.
 
 Similarly, suppose that our cluster grows to 40 OSDs. Each OSD will host only
 ~38 PGs. And if an OSD dies, recovery will take place faster than before unless
@@ -636,7 +658,7 @@ there were only 40 OSDs. For this reason, the number of PGs should be
 increased.
 
 No matter how brief the recovery time is, there is always a chance that an
-additional OSD will fail while recovery is in progress.  Consider the cluster
+additional OSD will fail while recovery is in progress. Consider the cluster
 with 10 OSDs described above: if any of the OSDs fail, then :math:`\approx 17`
 (approximately 150 divided by 9) PGs will have only one remaining copy. And if
 any of the 8 remaining OSDs fail, then 2 (approximately 17 divided by 8) PGs
@@ -648,10 +670,10 @@ would be damaged by the loss of three OSDs significantly decreases. The loss of
 a second OSD degrades only approximately :math:`4` or (:math:`\frac{75}{19}`)
 PGs rather than :math:`\approx 17` PGs, and the loss of a third OSD results in
 data loss only if it is one of the 4 OSDs that contains the remaining copy.
-This means -- assuming that the probability of losing one OSD during recovery
-is 0.0001% -- that the probability of data loss when three OSDs are lost is
-:math:`\approx 17 \times 10 \times 0.0001%` in the cluster with 10 OSDs, and
-only :math:`\approx 4 \times 20 \times 0.0001%` in the cluster with 20 OSDs.
+This means, assuming that the probability of losing one OSD during recovery
+is 0.0001%, that the probability of data loss when three OSDs are lost is
+:math:`\approx 17 \times 10 \times 0.0001\%` in the cluster with 10 OSDs, and
+only :math:`\approx 4 \times 20 \times 0.0001\%` in the cluster with 20 OSDs.
 
 In summary, the greater the number of OSDs, the faster the recovery and the
 lower the risk of permanently losing a PG due to cascading failures. As far as
@@ -670,29 +692,30 @@ Object distribution within a pool
 ---------------------------------
 
 Under ideal conditions, objects are evenly distributed across PGs. Because
-CRUSH computes the PG for each object but does not know how much data is stored
+CRUSH maps each PG to OSDs but does not know how much data is stored
 in each OSD associated with the PG, the ratio between the number of PGs and the
 number of OSDs can have a significant influence on data distribution.
 
 For example, suppose that there is only a single PG for ten OSDs in a
 three-replica pool. In that case, only three OSDs would be used because CRUSH
-would have no other option. However, if more PGs are available, RADOS objects are
-more likely to be evenly distributed across OSDs.  CRUSH makes every effort to
-distribute OSDs evenly across all existing PGs.
+would have no other option. However, if more PGs are available, RADOS objects
+are more likely to be evenly distributed across OSDs. CRUSH makes every effort
+to distribute OSDs evenly across all existing PGs.
 
 As long as there are one or two orders of magnitude more PGs than OSDs, the
-distribution is likely to be even. For example: 256 PGs for 3 OSDs, 512 PGs for
-10 OSDs, or 1024 PGs for 10 OSDs.
+distribution is likely to be even. For example: 128 PGs for 3 OSDs, 512 PGs for
+10 OSDs, or 1024 PGs for 20 OSDs.
 
 However, uneven data distribution can emerge due to factors other than the
 ratio of PGs to OSDs. For example, since CRUSH does not take into account the
 size of the RADOS objects, the presence of a few very large RADOS objects can
 create an imbalance. Suppose that one million 4 KB RADOS objects totaling 4 GB
-are evenly distributed among 1024 PGs on 10 OSDs. These RADOS objects will
-consume 4 GB / 10 = 400 MB on each OSD. If a single 400 MB RADOS object is then
-added to the pool, the three OSDs supporting the PG in which the RADOS object
-has been placed will each be filled with 400 MB + 400 MB = 800 MB but the seven
-other OSDs will still contain only 400 MB.
+are evenly distributed among 512 PGs on 10 OSDs in a three-replica pool.
+These RADOS objects will consume 3 x 4 GB / 10 = 1.2 GB on each OSD. If a
+single 400 MB RADOS object is then added to the pool, the three OSDs
+supporting the PG in which the RADOS object has been placed will each be
+filled with 1.2 GB + 400 MB = 1.6 GB but the seven other OSDs will still
+contain only 1.2 GB.
 
 .. _resource usage:
 
@@ -700,9 +723,9 @@ Memory, CPU and network usage
 -----------------------------
 
 Every PG in the cluster imposes memory, network, and CPU demands upon OSDs and
-Monitors. These needs must be met at all times and are increased during recovery.
-Indeed, one of the main reasons PGs were developed was to decrease this overhead
-by aggregating RADOS objects into sets of a manageable size.
+Monitors. These needs must be met at all times and are increased during
+recovery. One of the chief reasons PGs were developed was to decrease this
+overhead by aggregating RADOS objects into sets of a manageable size.
 
 For this reason, limiting the number of PGs saves significant resources.
 
@@ -716,16 +739,17 @@ Choosing the Number of PGs
    with the ``target_size_bytes`` or ``target_size_ratio`` pool properties. For
    more information, see :ref:`pg-autoscaler`.
 
-If you have more than 50 OSDs, we recommend approximately 100-250 PG replicas per OSD in
-order to balance resource usage, data durability, and data distribution. If you
-have fewer than 50 OSDs, follow the guidance in the `preselection`_ section.
-For a single pool, use the following formula to get a baseline value:
+If you have more than 50 OSDs, we recommend approximately 100-250 PG replicas
+per OSD in order to balance resource usage, data durability, and data
+distribution. If you have fewer than 50 OSDs, follow the guidance in the
+`preselection`_ section. For a single pool, use the following formula to get
+a baseline value:
 
   Total PGs = :math:`\frac{OSDs \times 100}{pool \: size}`
 
 Here **pool size** is either the number of replicas for replicated pools or the
-K+M sum for erasure-coded pools. To retrieve this sum, run the command ``ceph
-osd erasure-code-profile get``.
+K+M sum for erasure-coded pools. To retrieve this sum, run the command
+``ceph osd erasure-code-profile get <profile-name>``.
 
 Next, check whether the resulting baseline value is consistent with the way you
 designed your Ceph cluster to maximize `data durability`_ and `object
@@ -751,20 +775,21 @@ a reasonable total number of PGs. It is important to find a number that
 provides reasonably low variance per OSD without taxing system resources or
 making the peering process too slow.
 
-For example, suppose you have a cluster of 10 pools, each with 512 PGs on 10
-OSDs. That amounts to 5,120 PGs distributed across 10 OSDs, or 512 PGs per OSD.
-This cluster will not use too many resources. However, in a cluster of 1,000
-pools, each with 512 PGs on 10 OSDs, the OSDs will have to handle ~50,000 PGs
-each. This cluster will require significantly more resources and significantly
-more time for peering.
-
+For example, suppose you have a cluster of 10 pools, each with 64 PGs on 10
+OSDs. That amounts to 640 PGs distributed across 10 OSDs, or 64 PGs per OSD
+(192 PG replicas per OSD in three-replica pools). This cluster will not use
+too many resources. However, in a cluster of 1,000 pools, each with 64 PGs on
+10 OSDs, the OSDs would have to handle ~6,400 PGs each. Such a cluster would
+require significantly more resources and significantly more time for peering,
+and with default settings the Monitors refuse to create pools past the
+``mon_max_pg_per_osd`` limit.
 
 .. _setting the number of placement groups:
 
 Setting the Number of PGs
 =========================
 
-:ref:`Placement Group Link <pgcalc>`
+To work out ``pg_num`` for several pools at once, see :ref:`pgcalc`.
 
 Setting the initial number of PGs in a pool is done implicitly or explicitly
 at the time a pool is created. See :ref:`createpool` for details.
@@ -773,33 +798,33 @@ However, after a pool is created, if the ``pg_autoscaler`` is not being
 used to manage ``pg_num`` values, you can change the number of PGs by running a
 command of the following form:
 
-.. prompt:: bash # 
+.. prompt:: bash #
 
-   ceph osd pool set {pool-name} pg_num {pg_num}
+   ceph osd pool set <pool-name> pg_num <pg-num>
 
-Since the Nautilus release, Ceph automatically and incrementally steps ``pgp_num`` for a pool
-whenever ``pg_num`` is changed, either by the PG autoscaler or manually. Admins
-generally do not need to touch ``pgp_num`` directly, but can monitor progress
-with ``watch ceph osd pool ls detail``. When ``pg_num`` is changed, the value
+The command prints ``set pool <pool-id> pg_num to <pg-num>``, or nothing if
+the pool's ``pg_num`` is already set to that value.
+
+Ceph automatically and incrementally steps ``pgp_num`` toward ``pg_num``
+whenever ``pg_num`` is changed, either by the PG autoscaler or by hand, as
+long as ``pgp_num`` was equal to ``pg_num`` before the change, so
+administrators generally do not need to touch ``pgp_num`` directly. The value
 of ``pgp_num`` is stepped slowly so that the cost of splitting or merging PGs
-is amortized over time to minimize performance impact.
+is amortized over time to minimize performance impact. Increasing ``pg_num``
+for a pool splits some PGs in that pool, but data is not migrated to the new
+PGs by backfill operations until the pool's ``pgp_num`` is increased. This
+process therefore manifests as periods of remapping of PGs and of backfill,
+which is expected behavior. To monitor progress, use
+``watch ceph osd pool ls detail``.
 
-Increasing ``pg_num`` for a pool splits some PGs in that pool, but data will not be
-migrated to the new PGs via backfill operations until the pool's ``pgp_num`` is increased. 
-
-It is possible but rarely appropriate to manually set the ``pgp_num`` parameter. The ``pgp_num``
-parameter should be equal to the ``pg_num`` parameter. To increase the number
-of PGs for placement, run a command of the following form:
+It is possible but rarely appropriate to set the ``pgp_num`` parameter by
+hand. The ``pgp_num`` parameter should be equal to the ``pg_num`` parameter.
+To increase the number of PGs for placement, run a command of the following
+form:
 
 .. prompt:: bash #
 
-   ceph osd pool set {pool-name} pgp_num {pgp_num}
-
-If you decrease or increase ``pg_num`` for a pool, then ``pgp_num`` is adjusted
-automatically. In releases of Ceph beginning with Nautilus,
-when the ``pg_autoscaler`` is not used, ``pgp_num`` is automatically stepped to
-match ``pg_num``. This process manifests as periods of remapping of PGs and of
-backfill, which is expected behavior.
+   ceph osd pool set <pool-name> pgp_num <pgp-num>
 
 .. _rados_ops_pgs_get_pg_num:
 
@@ -810,8 +835,9 @@ To get the number of PGs in a pool, run a command of the following form:
 
 .. prompt:: bash #
 
-   ceph osd pool get {pool-name} pg_num
+   ceph osd pool get <pool-name> pg_num
 
+The command prints ``pg_num: <n>``.
 
 Get a Cluster's PG Statistics
 =============================
@@ -821,10 +847,10 @@ form:
 
 .. prompt:: bash #
 
-   ceph pg dump [--format {format}]
+   ceph pg dump [--format <format>]
 
-Valid formats are ``plain`` (default) and ``json``.
-
+Valid formats are ``plain`` (default), ``json``, ``json-pretty``, ``xml`` and
+``xml-pretty``.
 
 Get Statistics for Stuck PGs
 ============================
@@ -834,23 +860,40 @@ command of the following form:
 
 .. prompt:: bash #
 
-   ceph pg dump_stuck inactive|unclean|stale|undersized|degraded [--format <format>] [-t|--threshold <seconds>]
+   ceph pg dump_stuck [inactive|unclean|stale|undersized|degraded ...] [--format <format>] [--threshold <seconds>]
 
-- **Inactive** PGs cannot process reads or writes because they are waiting for
-  enough OSDs with the most up-to-date data to come ``up`` and ``in``.
+The states are:
 
-- **Undersized** PGs contain objects that have not been replicated the desired
-  number of times. Under normal conditions, it can be assumed that these PGs
-  are recovering.
+.. list-table::
+   :header-rows: 1
+   :widths: 18 82
 
-- **Stale** PGs are in an unknown state -- the OSDs that host them have not
-  reported to the monitor cluster for a certain period of time (determined by
-  ``mon_osd_report_timeout``).
+   * - State
+     - Meaning
+   * - ``inactive``
+     - The PG cannot process reads or writes because it is waiting for enough
+       OSDs with the most up-to-date data to come ``up`` and ``in``.
+   * - ``unclean``
+     - The PG is not clean: Ceph has not replicated all objects in the PG
+       the correct number of times.
+   * - ``stale``
+     - The PG is in an unknown state: its primary OSD has been marked
+       ``down`` and no OSD has reported on the PG since. An OSD that has not
+       reported to the Monitors for :confval:`mon_osd_report_timeout` is
+       marked ``down``.
+   * - ``undersized``
+     - The acting set of the PG has fewer OSDs than the size of the pool.
+       Under normal conditions, it can be assumed that these PGs are
+       recovering.
+   * - ``degraded``
+     - Ceph has not yet replicated some objects in the PG the correct number
+       of times.
 
-Valid formats are ``plain`` (default) and ``json``. The threshold defines the
-minimum number of seconds the PG is stuck before it is included in the returned
-statistics (default: 300).
-
+If no state is given, the command lists ``unclean`` PGs. Valid formats are
+``plain`` (default), ``json``, ``json-pretty``, ``xml`` and ``xml-pretty``.
+The threshold defines the minimum number of seconds the PG is stuck before it
+is included in the returned statistics. It defaults to the value of
+:confval:`mon_pg_stuck_threshold`, 60 seconds.
 
 Get a PG Map
 ============
@@ -859,21 +902,18 @@ To get the PG map for a particular PG, run a command of the following form:
 
 .. prompt:: bash #
 
-   ceph pg map {pg-id}
+   ceph pg map <pg-id>
 
-For example: 
+For example:
 
 .. prompt:: bash #
 
    ceph pg map 1.6c
 
-Ceph will return the PG map, the PG, and the OSD status. The output resembles
-the following:
-
-.. prompt:: bash #
+The command prints the OSD map epoch, the PG ID and the PG that it maps to,
+and the up and acting sets. The output resembles the following::
 
    osdmap e13 pg 1.6c (1.6c) -> up [1,0] acting [1,0]
-
 
 Get a PG's Statistics
 =====================
@@ -882,57 +922,56 @@ To see statistics for a particular PG, run a command of the following form:
 
 .. prompt:: bash #
 
-   ceph pg {pg-id} query
+   ceph pg <pg-id> query
+
+The command prints, in JSON, the state of the PG, its up and acting sets, its
+statistics and its recovery state.
 
 Scrub a PG
 ==========
 
-To force an immediate scrub of a PG, run a command of the following form:
+To scrub one PG, or every PG of a pool, run one of the following commands:
 
-.. prompt:: bash #
+.. list-table::
+   :header-rows: 1
+   :widths: 45 55
 
-   ceph tell {pg-id} scrub
+   * - Command
+     - What it does
+   * - ``ceph tell <pg-id> scrub``
+     - Forces an immediate shallow scrub of the PG.
+   * - ``ceph tell <pg-id> deep-scrub``
+     - Forces an immediate deep scrub of the PG.
+   * - ``ceph tell <pg-id> schedule-scrub``
+     - Moves the PG's last scrub time stamp back so that a regular scrub of
+       the PG falls due. The scrub then runs under the usual scheduling
+       rules. Meant for testing.
+   * - ``ceph tell <pg-id> schedule-deep-scrub``
+     - Moves the PG's last deep scrub time stamp back so that a regular deep
+       scrub of the PG falls due. The scrub then runs under the usual
+       scheduling rules. Meant for testing.
+   * - ``ceph osd pool scrub <pool-name>``
+     - Scrubs all PGs of the pool.
+   * - ``ceph osd pool deep-scrub <pool-name>``
+     - Deep-scrubs all PGs of the pool.
 
-or
+Ceph checks the primary and replica OSDs and generates a catalog of all
+objects in the PG. For each object, Ceph compares all instances of the object
+(in the primary and replica OSDs) to ensure that they are consistent. Shallow
+scrubs compare only object metadata. Deep scrubs compare the contents of the
+objects as well. If the replicas all match, a final semantic sweep takes place
+to ensure that all snapshot-related object metadata is consistent. Errors are
+reported in logs.
 
-.. prompt:: bash #
+Scrubs started with ``ceph tell <pg-id> scrub`` or
+``ceph tell <pg-id> deep-scrub`` are deemed high priority, and are performed
+immediately. Such scrubs are not subject to any day-of-week or time-of-day
+restrictions that are in effect for regular, periodic scrubs. They are not
+limited by :confval:`osd_max_scrubs`, and are not required to wait for their
+replicas' scrub resources.
 
-   ceph tell {pg-id} deep-scrub
-
-Ceph checks the primary and replica OSDs and generates a catalog of all objects in
-the PG. For each object, Ceph compares all instances of the object (in the primary
-and replica OSDs) to ensure that they are consistent. For shallow scrubs (initiated
-by the first command format), only object metadata is compared. Deep scrubs
-(initiated by the second command format) compare the contents of the objects as well.
-If the replicas all match, a final semantic sweep takes place to ensure that all
-snapshot-related object metadata is consistent.  Errors are reported in logs.
-
-Scrubs initiated using the command format above are deemed high priority, and
-are performed immediately. Such scrubs are not subject to any day-of-week or
-time-of-day restrictions that are in effect for regular, periodic, scrubs.
-They are not limited by 'osd_max_scrubs', and are not required to wait for
-their replicas' scrub resources.
-
-A second command format exists for initiating a scrub as-if it were a regular
-scrub. This command format is as follows:
-
-.. prompt:: bash #
-
-   ceph tell {pg-id} schedule-scrub
-
-or
-
-.. prompt:: bash #
-
-   ceph tell {pg-id} schedule-deep-scrub
-
-
-To scrub all PGs from a specific pool, run a command of the following form:
-
-.. prompt:: bash #
-
-   ceph osd pool scrub {pool-name}
-
+To confirm that a scrub has finished, check ``last_scrub_stamp`` or
+``last_deep_scrub_stamp`` in the output of ``ceph pg <pg-id> query``.
 
 Prioritize backfill/recovery of PG(s)
 =====================================
@@ -943,82 +982,91 @@ backfill, but the data in some PGs is more important than the data in others
 and other PGs are used by inactive machines and hold data that is less
 relevant). In that case, you might want to prioritize recovery or backfill of
 the PGs with especially important data so that the performance of the cluster
-and the availability of their data are restored sooner. To designate specific
-PG(s) as prioritized during recovery, run a command of the following form:
+and the availability of their data are restored sooner.
 
-.. prompt:: bash #
+To prioritize specific PGs, or to cancel their priority, run one of the
+following commands with one or more PG IDs:
 
-   ceph pg force-recovery {pg-id} [{pg-id #2}] [{pg-id #3} ...]
+.. list-table::
+   :header-rows: 1
+   :widths: 50 50
 
-To mark specific PG(s) as prioritized during backfill, run a command of the
-following form:
+   * - Command
+     - Effect
+   * - ``ceph pg force-recovery <pg-id> [<pg-id> ...]``
+     - Marks the PGs as prioritized during recovery.
+   * - ``ceph pg force-backfill <pg-id> [<pg-id> ...]``
+     - Marks the PGs as prioritized during backfill.
+   * - ``ceph pg cancel-force-recovery <pg-id> [<pg-id> ...]``
+     - Removes the ``force`` flag for recovery from the PGs, for example
+       when you have prioritized the wrong PGs.
+   * - ``ceph pg cancel-force-backfill <pg-id> [<pg-id> ...]``
+     - Removes the ``force`` flag for backfill from the PGs.
 
-.. prompt:: bash #
+The force commands instruct Ceph to perform recovery or backfill on the
+specified PGs before processing the other PGs. Prioritization does not
+interrupt current backfills or recovery, but places the specified PGs at the
+top of the queue so that they will be acted upon next. The cancel commands
+remove the ``force`` flag from the specified PGs, so that the PGs will be
+processed in their usual order. As in the case of adding the ``force`` flag,
+this affects only those PGs that are still queued but does not affect PGs
+currently undergoing recovery. The ``force`` flag is cleared automatically
+after recovery or backfill of the PGs is complete.
 
-   ceph pg force-backfill {pg-id} [{pg-id #2}] [{pg-id #3} ...]
+On success, each command prints a line of the form
+``instructing pg(s) [<pg-id>] on osd.<n> to force-recovery;``, with the name
+of the command that was run in place of ``force-recovery``. A PG that needs no
+change is named instead, for example ``pg <pg-id> doesn't require recovery;``.
+While the ``force`` flag is set, the state of the PG includes
+``forced_recovery`` or ``forced_backfill`` (see :doc:`pg-states`).
 
-These commands instruct Ceph to perform recovery or backfill on the specified
-PGs before processing the other PGs. Prioritization does not interrupt current
-backfills or recovery, but places the specified PGs at the top of the queue so
-that they will be acted upon next.  If you change your mind or realize that you
-have prioritized the wrong PGs, run one or both of the following commands:
+.. warning:: The pool-wide commands in the following table can break the
+   order of Ceph's internal priority computations, so use them with caution.
 
-.. prompt:: bash #
-
-   ceph pg cancel-force-recovery {pg-id} [{pg-id #2}] [{pg-id #3} ...]
-   ceph pg cancel-force-backfill {pg-id} [{pg-id #2}] [{pg-id #3} ...]
-
-These commands remove the ``force`` flag from the specified PGs, so that the
-PGs will be processed in their usual order. As in the case of adding the
-``force`` flag, this affects only those PGs that are still queued but does not
-affect PGs currently undergoing recovery.
-
-The ``force`` flag is cleared automatically after recovery or backfill of the
-PGs is complete.
-
-Similarly, to instruct Ceph to prioritize all PGs from a specified pool (that
-is, to perform recovery or backfill on those PGs first), run one or both of the
+To prioritize all PGs of a pool (that is, to perform recovery or backfill on
+those PGs first), or to revert to the default order, run one of the
 following commands:
 
+.. list-table::
+   :header-rows: 1
+   :widths: 50 50
+
+   * - Command
+     - Effect
+   * - ``ceph osd pool force-recovery <pool-name> [<pool-name> ...]``
+     - Prioritizes recovery of all PGs of the pools.
+   * - ``ceph osd pool force-backfill <pool-name> [<pool-name> ...]``
+     - Prioritizes backfill of all PGs of the pools.
+   * - ``ceph osd pool cancel-force-recovery <pool-name> [<pool-name> ...]``
+     - Reverts recovery of the PGs of the pools to the default order.
+   * - ``ceph osd pool cancel-force-backfill <pool-name> [<pool-name> ...]``
+     - Reverts backfill of the PGs of the pools to the default order.
+
+If you have multiple pools that are currently sharing the same underlying
+OSDs, and if the data held by certain pools is more important than the data
+held by other pools, then we recommend that you arrange a custom
+recovery/backfill priority for all pools with ``recovery_priority``. The
+value must be between -10 and 10, and a pool with a negative value has a lower
+priority than any new pool. To set it, run a command of the following form:
+
 .. prompt:: bash #
 
-   ceph osd pool force-recovery {pool-name}
-   ceph osd pool force-backfill {pool-name}
+   ceph osd pool set <pool-name> recovery_priority <value>
 
-These commands can also be cancelled. To revert to the default order, run one
-or both of the following commands:
-
-.. prompt:: bash #
-
-   ceph osd pool cancel-force-recovery {pool-name}
-   ceph osd pool cancel-force-backfill {pool-name}
-
-.. warning:: These commands can break the order of Ceph's internal priority
-   computations, so use them with caution! If you have multiple pools that are
-   currently sharing the same underlying OSDs, and if the data held by certain
-   pools is more important than the data held by other pools, then we recommend
-   that you run a command of the following form to arrange a custom
-   recovery/backfill priority for all pools:
-
-.. prompt:: bash #
-
-   ceph osd pool set {pool-name} recovery_priority {value}
-
-For example, if you have twenty pools, you could make the most important pool  
-priority ``20``, and the next most important pool priority ``19``, and so on.  
+For example, if you have ten pools, you could make the most important pool
+priority ``10``, the next most important pool priority ``9``, and so on.
 
 Another option is to set the recovery/backfill priority for only a proper
-subset of pools. In such a scenario, three important pools might (all) be
+subset of pools. In such a scenario, three important pools might all be
 assigned priority ``1`` and all other pools would be left without an assigned
-recovery/backfill priority.  Another possibility is to select three important
+recovery/backfill priority. Another possibility is to select three important
 pools and set their recovery/backfill priorities to ``3``, ``2``, and ``1``
 respectively.
 
-.. important:: Numbers of greater value have higher priority than numbers of
-   lesser value when using ``ceph osd pool set {pool-name} recovery_priority
-   {value}`` to set their recovery/backfill priority. For example, a pool with
-   the recovery/backfill priority ``30`` has a higher priority than a pool with
-   the recovery/backfill priority ``15``.
+Numbers of greater value have higher priority than numbers of lesser value.
+For example, a pool with the recovery/backfill priority ``10`` has a higher
+priority than a pool with the recovery/backfill priority ``5``. For the
+setting, see :ref:`recovery_priority <recovery_priority>`.
 
 Reverting Lost RADOS Objects
 ============================
@@ -1033,19 +1081,165 @@ objects. This situation can arise when rare and unusual combinations of
 failures allow the cluster to learn about writes that were performed before the
 writes themselves were recovered.
 
-The command to mark a RADOS object ``lost`` has only one supported option:
-``revert``. The ``revert`` option will either roll back to a previous version
-of the RADOS object (if it is old enough to have a previous version) or forget
-about it entirely (if it is too new to have a previous version). To mark the
-"unfound" objects ``lost``, run a command of the following form:
-
+To see the unfound objects of a PG first, run a command of the following form:
 
 .. prompt:: bash #
 
-   ceph pg {pg-id} mark_unfound_lost revert|delete
+   ceph pg <pg-id> list_unfound
 
-.. important:: Use this feature with caution. It might confuse applications
-   that expect the object(s) to exist.
+The command to mark RADOS objects ``lost`` has two modes:
+
+- ``revert`` either rolls back to a previous version of the RADOS object (if
+  it is old enough to have a previous version) or forgets about it entirely
+  (if it is too new to have a previous version). Erasure-coded pools do not
+  accept ``revert``.
+- ``delete`` removes the unfound objects.
+
+.. warning:: Use this feature with caution. ``delete`` removes the unfound
+   objects, and either mode might confuse applications that expect the
+   objects to exist.
+
+To mark the "unfound" objects ``lost``, run a command of the following form:
+
+.. prompt:: bash #
+
+   ceph pg <pg-id> mark_unfound_lost revert|delete
+
+The command prints ``pg has <n> objects unfound and apparently lost marking``,
+or ``pg has no unfound objects`` if the PG has none.
+
+For the full procedure, see :ref:`failures-osd-unfound`.
+
+Verification
+============
+
+- Check each pool's autoscale mode, its ``bulk`` flag and any pending change
+  of its PG count:
+
+  .. prompt:: bash #
+
+     ceph osd pool autoscale-status
+
+  The ``AUTOSCALE`` column shows the pool's mode and the ``BULK`` column its
+  flag. ``NEW PG_NUM`` is empty unless the recommended ``pg_num`` differs
+  from the current one by more than the scaling threshold.
+
+- Check the number of PGs of a pool:
+
+  .. prompt:: bash #
+
+     ceph osd pool get <pool-name> pg_num
+
+  The command prints ``pg_num: <n>``.
+
+- Check the ``noautoscale`` flag:
+
+  .. prompt:: bash #
+
+     ceph osd pool get noautoscale
+
+  The command prints ``noautoscale is on`` or ``noautoscale is off``.
+
+- Check the autoscale mode of a pool:
+
+  .. prompt:: bash #
+
+     ceph osd pool get <pool-name> pg_autoscale_mode
+
+  The command prints ``pg_autoscale_mode: <mode>``.
+
+Troubleshooting
+===============
+
+- **"ceph osd pool autoscale-status" prints no output at all, or leaves
+  pools out.** In Umbrella 21.2.0, Tentacle 20.2.4 and earlier, and Squid,
+  the autoscaler skips pools whose CRUSH roots overlap, and the Manager log
+  shows "pool <pool-name> won't scale due to overlapping roots: <roots>" and
+  "pool <pool-id> contains an overlapping root <root-id>... skipping
+  scaling". There is probably at least one pool that spans multiple CRUSH
+  roots. This "spanning pool" issue can happen when a new deployment
+  auto-creates the ``.mgr`` pool on the ``default`` CRUSH root, and
+  subsequent pools are created with rules that constrain them to a specific
+  shadow CRUSH tree (see :ref:`device_classes`). For example, an RBD metadata
+  pool that is constrained to
+  ``deviceclass = ssd`` and an RBD data pool that is constrained to
+  ``deviceclass = hdd`` cause this issue. To remedy it, constrain the
+  spanning pool to only one device class. In this scenario, a CRUSH rule that
+  selects only ``ssd`` devices is likely to be in effect (one named
+  ``replicated-ssd`` is often present). The change results in a small amount
+  of backfill, but typically this is not disruptive and completes quickly. To
+  constrain the ``.mgr`` pool to ``ssd`` devices, run a command of the
+  following form, where ``rule1701`` is the name of that rule:
+
+  .. prompt:: bash #
+
+     ceph osd pool set .mgr crush_rule rule1701
+
+- **"threshold cannot be set less than 1.0" from
+  "ceph osd pool set threshold".** The scaling threshold must be at least
+  1.0. Set a value of 1.0 or more. The
+  ``ceph config set mgr mgr/pg_autoscaler/threshold`` command does not check
+  this minimum and accepts a lower value without an error, so give it a
+  value of 1.0 or more as well.
+
+- **"pool recovery_priority must be between -10 and 10".** The value given
+  to ``ceph osd pool set <pool-name> recovery_priority`` is out of range.
+  Give a value from -10 to 10.
+
+- **"mode must be 'delete' for ec pool".** ``mark_unfound_lost revert`` was
+  run on a PG of an erasure-coded pool, which accepts only ``delete``. Use
+  ``ceph pg <pg-id> mark_unfound_lost delete``, which removes the unfound
+  objects for good.
+
+- **"pg has <n> unfound objects but we haven't probed all sources, not
+  marking lost".** Ceph has not yet queried every possible location of the
+  unfound objects. See :ref:`failures-osd-unfound`.
+
+- **"... for this pool would result in <n> cumulative PGs ..." from
+  "ceph osd pool set <pool-name> pg_num".** The new ``pg_num`` would place
+  more PG replicas on each OSD than ``mon_max_pg_per_osd`` allows. Choose a
+  smaller ``pg_num`` (see `Choosing the Number of PGs`_), or raise
+  ``mon_max_pg_per_osd`` (see `Factors Relevant To Specifying pg_num`_).
+
+- **"specified pg_num <n> < pg_num_min <m>".** The value given is below the
+  pool's ``pg_num_min``. Give a value of at least ``pg_num_min``, or lower
+  the bound first (see `Setting a Minimum Number of PGs or a Maximum Number
+  of PGs`_).
+
+- **The autoscaler changes nothing.** While the ``noautoscale`` flag or the
+  ``norecover`` flag is set, the autoscaler makes no changes. Unset the flag
+  with ``ceph osd pool unset noautoscale``, or, once the work that needed
+  ``norecover`` is finished, with ``ceph osd unset norecover``.
+
+- **The health check POOL_TOO_FEW_PGS ("<n> pools have too few placement
+  groups") or POOL_TOO_MANY_PGS ("<n> pools have too many placement
+  groups"), with "Pool <pool-name> has <n> placement groups, should have
+  <m>".** The pool is in ``warn`` mode, so the autoscaler reports the
+  recommended ``pg_num`` but does not set it. Set the pool's mode to ``on``
+  (see `Autoscaling placement groups`_), or set ``pg_num`` by hand (see
+  `Setting the Number of PGs`_). See :ref:`health-checks`.
+
+Next Steps
+==========
+
+- Create a pool. See :ref:`createpool`.
+- Balance PGs across OSDs. See :ref:`balancer`.
+- Watch PG states. See :ref:`rados_operations_monitoring_osd_pg`.
+- Find and recover unfound objects. See :ref:`failures-osd-unfound`.
+
+Additional Resources
+====================
+
+- :ref:`pgcalc`
+- :ref:`rados_pools`
+- :ref:`rados_config_pool_pg_crush_ref`
+- :ref:`health-checks`
+- :doc:`pg-states`
+- :ref:`rados_operations_pg_concepts`
+- :doc:`control`
+- :ref:`rados-crush-map`
+- `New in Nautilus: PG merging and autotuning
+  <https://ceph.io/en/news/blog/2019/new-in-nautilus-pg-merging-and-autotuning/>`_
 
 
 .. toctree::
