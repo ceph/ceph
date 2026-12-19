@@ -535,8 +535,8 @@ static int init_target_layout(rgw::sal::RadosStore* store,
   return 0;
 } // init_target_layout
 
-// delete the bucket index shards associated with the target layout and remove
-// it from the bucket instance metadata
+// remove the target layout from the bucket instance metadata, then delete the
+// bucket index shards associated with it
 static int revert_target_layout(rgw::sal::RadosStore* store,
                                 RGWBucketInfo& bucket_info,
 				std::map<std::string, bufferlist>& bucket_attrs,
@@ -544,23 +544,16 @@ static int revert_target_layout(rgw::sal::RadosStore* store,
                                 const DoutPrefixProvider* dpp, optional_yield y)
 {
   auto prev = bucket_info.layout; // make a copy for cleanup
+  // the target layout this call is reverting. if the bucket instance
+  // metadata moves on (the reshard commits, or someone else cancels it),
+  // this target is no longer ours to delete.
+  const auto target = *prev.target_index;
 
-  // remove target index shard objects
-  int ret = store->svc()->bi->clean_index(dpp, y, bucket_info, *prev.target_index);
-  if (ret < 0) {
-    ldpp_dout(dpp, 1) << "WARNING: " << __func__ << " failed to remove "
-        "target index with: " << cpp_strerror(ret) << dendl;
-    ret = 0; // non-fatal error
-  }
-  // trim the reshard log entries written in logrecord state
-  ret = store->svc()->bi_rados->trim_reshard_log(dpp, y, bucket_info);
-  if (ret < 0) {
-    ldpp_dout(dpp, 1) << "WARNING: " << __func__ << " failed to trim "
-        "reshard log entries: " << cpp_strerror(ret) << dendl;
-    ret = 0; // non-fatal error
-  }
-
-  // retry in case of racing writes to the bucket instance metadata
+  // revert the bucket instance metadata before removing any shard objects.
+  // the version check of put_bucket_instance_info() is what proves this
+  // revert still owns the reshard. deleting the target shards first would
+  // destroy an index that a racing reshard commit has just made current.
+  int ret = 0;
   static constexpr auto max_retries = 10;
   int tries = 0;
   do {
@@ -614,8 +607,23 @@ static int revert_target_layout(rgw::sal::RadosStore* store,
     bucket_info.layout = std::move(prev);  // restore in-memory layout
     return ret;
   }
+
+  // the bucket instance metadata no longer references the target layout, so
+  // its shard objects can be removed. failures are non-fatal: an orphaned
+  // index object is recoverable, a deleted index is not.
+  ret = store->svc()->bi->clean_index(dpp, y, bucket_info, target);
+  if (ret < 0) {
+    ldpp_dout(dpp, 1) << "WARNING: " << __func__ << " failed to remove "
+        "target index with: " << cpp_strerror(ret) << dendl;
+  }
+  // trim the reshard log entries written in logrecord state
+  ret = store->svc()->bi_rados->trim_reshard_log(dpp, y, bucket_info);
+  if (ret < 0) {
+    ldpp_dout(dpp, 1) << "WARNING: " << __func__ << " failed to trim "
+        "reshard log entries: " << cpp_strerror(ret) << dendl;
+  }
   return 0;
-} // remove_target_layout
+} // revert_target_layout
 
 static int init_reshard(rgw::sal::RadosStore* store,
                         RGWBucketInfo& bucket_info,
