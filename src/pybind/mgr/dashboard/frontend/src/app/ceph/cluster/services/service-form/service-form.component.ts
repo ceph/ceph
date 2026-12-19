@@ -134,6 +134,9 @@ export class ServiceFormComponent extends CdForm implements OnInit {
   hostsAndLabels$: Observable<{ hosts: { content: string }[]; labels: { content: string }[] }>;
   currentCertificate: CephServiceCertificate = null;
   currentSpecCertificateSource: string = null;
+  // Holds the original service spec while editing, so that toggling `unmanaged`
+  // preserves the existing spec instead of rebuilding (and stripping) it.
+  originalServiceSpec: Record<string, any> | null = null;
 
   constructor(
     public actionLabels: ActionLabelsI18n,
@@ -781,6 +784,9 @@ export class ServiceFormComponent extends CdForm implements OnInit {
       this.cephServiceService
         .list(new HttpParams({ fromObject: { limit: -1, offset: 0 } }), this.serviceName)
         .observable.subscribe((response: CephServiceSpec[]) => {
+          // Keep the original spec so that, on save, toggling `unmanaged`
+          // preserves it as-is instead of rebuilding it from the form.
+          this.originalServiceSpec = response[0];
           const formKeys = ['service_type', 'service_id', 'unmanaged'];
           formKeys.forEach((keys) => {
             this.serviceForm.get(keys).setValue(response[0][keys]);
@@ -800,7 +806,10 @@ export class ServiceFormComponent extends CdForm implements OnInit {
           if (response[0].spec?.certificate_source) {
             this.currentSpecCertificateSource = response[0].spec.certificate_source;
           }
-          if (!response[0]['unmanaged']) {
+          // Always populate placement/count/hosts from the spec, even for
+          // unmanaged services, so the values are shown if the user unticks
+          // `unmanaged`.
+          if (response[0]['placement']) {
             const placementKey = Object.keys(response[0]['placement'])[0];
             let placementValue: string;
             ['hosts', 'label'].indexOf(placementKey) >= 0
@@ -1804,9 +1813,33 @@ export class ServiceFormComponent extends CdForm implements OnInit {
           break;
       }
     }
+    // When editing an unmanaged service, don't rebuild (and strip) the spec from
+    // the form. Preserve the existing spec, flip `unmanaged` to true, and merge
+    // back only the values the user can still edit while unmanaged, so that
+    // pausing management keeps the rest of the service's yml spec intact.
+    let specToSubmit: object = serviceSpec;
+    if (this.editing && values['unmanaged'] && this.originalServiceSpec) {
+      const preservedSpec = _.cloneDeep(this.originalServiceSpec);
+      // These keys are not part of the service spec accepted by the orchestrator.
+      delete preservedSpec['status'];
+      delete preservedSpec['events'];
+      delete preservedSpec['certificate'];
+      preservedSpec['unmanaged'] = true;
+      // The service-specific fields built above (before the `if (!unmanaged)`
+      // block) remain editable while unmanaged. Merge them into the preserved
+      // spec's nested `spec` so those edits aren't discarded. Placement and any
+      // fields not represented by the form are retained from the original spec.
+      const baseKeys = ['service_type', 'service_id', 'service_name', 'placement', 'unmanaged'];
+      const editedSpecFields = _.omit(serviceSpec, baseKeys);
+      if (!_.isEmpty(editedSpecFields)) {
+        preservedSpec['spec'] = { ...(preservedSpec['spec'] || {}), ...editedSpecFields };
+      }
+      specToSubmit = preservedSpec;
+    }
+
     const apiCall$ = this.editing
-      ? this.cephServiceService.update(serviceSpec)
-      : this.cephServiceService.create(serviceSpec);
+      ? this.cephServiceService.update(specToSubmit)
+      : this.cephServiceService.create(specToSubmit);
 
     this.taskWrapperService
       .wrapTaskAroundCall({
