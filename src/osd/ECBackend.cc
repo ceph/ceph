@@ -1267,7 +1267,8 @@ int ECBackend::objects_read_sync(
     }
   });
 
-  objects_read_async(hoid, object_size, to_read, on_finish, true);
+  objects_read_async(hoid, object_size, to_read, on_finish,
+                     get_parent()->get_pool().fast_read);
 
   // If the async read is not yet complete, yield and wait for it to complete
   if (!state->done) {
