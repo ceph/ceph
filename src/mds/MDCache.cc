@@ -5835,6 +5835,7 @@ MDCache::erase_deferred_caps(std::map<inodeno_t,deferred_cap_set_t>::iterator p)
   p = deferred_caps.erase(p);
   if (deferred_caps.empty()) {
     deferred_parent.clear();
+    deferred_caps_open_forced = false;
     ceph_assert(deferred_dirs.empty());
     ceph_assert(num_deferred_caps == 0);
   }
@@ -6209,10 +6210,22 @@ bool MDCache::open_deferred_ino(inodeno_t ino, MDSContext *fin)
 unsigned MDCache::deferred_caps_open_max() const
 {
   unsigned max = g_conf().get_val<uint64_t>("mds_rejoin_deferred_caps_open_max");
-  // stopping exports every subtree: load them all
-  if (!max && mds->is_stopping())
+  // an export waits for them, or stopping exports every subtree
+  if (!max && (deferred_caps_open_forced || mds->is_stopping()))
     max = 100;
   return max;
+}
+
+void MDCache::kick_deferred_caps_open()
+{
+  if (deferred_caps.empty() || deferred_caps_open_forced)
+    return;
+  deferred_caps_open_forced = true;
+  if (!g_conf().get_val<uint64_t>("mds_rejoin_deferred_caps_open_max")) {
+    dout(1) << __func__ << ": an export waits for " << deferred_caps.size()
+	    << " deferred inodes, loading them" << dendl;
+    open_deferred_caps_inodes();
+  }
 }
 
 void MDCache::deferred_ino_opened(inodeno_t ino, int ret, MDSContext *fin)
