@@ -400,7 +400,9 @@ export class HostsComponent extends ListWithDetails implements OnDestroy, OnInit
         const totalMemoryBytes = this.hostService.getTotalMemoryBytes(hostFacts);
         const rawCapacityBytes = this.hostService.getRawCapacityBytes(hostFacts);
 
-        hostKey['cpu_cores_total'] = this.hostService.getTotalCpuCores(hostFacts);
+        hostKey['cpu_cores_total'] = this.emptyPipe.transform(
+          this.hostService.getTotalCpuCores(hostFacts)
+        );
         hostKey['memory_total_bytes'] = this.emptyPipe.transform(totalMemoryBytes);
         hostKey['raw_capacity'] = this.emptyPipe.transform(rawCapacityBytes);
       });
