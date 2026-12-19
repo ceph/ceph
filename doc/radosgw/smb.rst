@@ -1,6 +1,10 @@
 SMB
 ===
 
+.. meta::
+   :description: What the rgw-smb frontend of the Ceph Object Gateway (RGW) is, which file operations it supports over SMB, and how rgw_smb_frontends adds a Beast frontend for S3 and Swift.
+   :ceph-page-type: concept
+
 Ceph Object Gateway namespaces can be shared via SMB,
 alongside the traditional HTTP access protocols (S3 and Swift).
 
