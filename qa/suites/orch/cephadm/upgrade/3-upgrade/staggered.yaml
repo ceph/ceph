@@ -20,7 +20,19 @@ tasks:
       - ceph osd pool create foo
       - rbd pool init foo
       - ceph orch apply iscsi foo u p
+      # nvmeof uses the same pool; it is ahead of iscsi in CEPH_UPGRADE_ORDER
+      - ceph orch apply nvmeof --pool foo --group default
       - sleep 180
+      - |
+        set -ex
+        for i in $(seq 60); do
+          ceph orch ps --daemon-type nvmeof -f json \
+            | jq -e 'length > 0 and all(.status_desc == "running")' >/dev/null && break
+          ceph orch ps --daemon-type nvmeof || true
+          sleep 10
+        done
+        ceph orch ps --daemon-type nvmeof -f json \
+          | jq -e 'length > 0 and all(.status_desc == "running")'
       - ceph config set mon mon_warn_on_insecure_global_id_reclaim false --force
       - ceph config set mon mon_warn_on_insecure_global_id_reclaim_allowed false --force
       - ceph config set global log_to_journald false --force
@@ -157,6 +169,19 @@ tasks:
       # `ceph versions` might not get updated immediately for rgw so retry this
       - time timeout 60 bash -c "until ceph versions | jq -e '.rgw | length == 1'; do sleep 2; done"
       - ceph versions | jq -e '.rgw | keys' | grep $sha1
+      - ceph orch upgrade status
+      - ceph health detail
+      # nvmeof is ahead of iscsi; iscsi still uses the ceph image so this pass
+      # must redeploy nvmeof while leftover ceph-image daemons exist
+      - ceph orch ps --daemon-type nvmeof
+      - ceph orch ps --daemon-type iscsi
+      - ceph orch upgrade start --image quay.ceph.io/ceph-ci/ceph:$sha1 --daemon-types nvmeof
+      - while ceph orch upgrade status | jq '.in_progress' | grep true && ! ceph orch upgrade status | jq '.message' | grep Error ; do ceph orch ps ; ceph versions ; ceph orch upgrade status ; sleep 30 ; done
+      - ceph orch ps --daemon-type nvmeof
+      - ceph orch ps --daemon-type nvmeof -f json | jq -e 'length > 0 and all(.status_desc == "running")'
+      # leftover iscsi (ceph image) must still not be fully upgraded
+      - ceph versions | jq -e '.overall | length == 2'
+      - ceph orch ps --daemon-type iscsi -f json | jq -e --arg s "$sha1" 'map(.container_image_name // "") | any(endswith($s) | not)'
       - ceph orch upgrade status
       - ceph health detail
       # run upgrade one more time with no filter parameters to make sure anything left gets upgraded
