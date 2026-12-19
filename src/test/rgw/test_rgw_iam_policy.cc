@@ -215,6 +215,38 @@ TEST_F(PolicyTest, Eval1) {
 
 }
 
+TEST_F(PolicyTest, RoleApplierPolicyParseFailure) {
+  // a role or session policy that does not parse denies the request
+  using rgw::auth::RoleApplier;
+  const NoDoutPrefix dpp(cct.get(), ceph_subsys_rgw);
+  const string unparsable = R"({"Version": "2012-10-17", "Statement": 0})";
+
+  auto apply = [&] (const RoleApplier::Role& role,
+		    const RoleApplier::TokenAttrs& token) {
+    RGWProcessEnv penv;
+    RGWEnv env;
+    req_state s(cct.get(), penv, &env, 0);
+    RoleApplier(cct.get(), nullptr, role, token).modify_request_state(&dpp, &s);
+    return s.iam_identity_policies.size() + s.session_policies.size();
+  };
+
+  RoleApplier::Role role;
+  role.id = "id";
+  role.name = "name";
+  role.tenant = arbitrary_tenant;
+  role.inline_policies = {example1};
+  RoleApplier::TokenAttrs token;
+  token.token_policy = example1;
+  EXPECT_EQ(apply(role, token), 2u);
+
+  role.inline_policies = {example1, unparsable};
+  EXPECT_THROW(apply(role, token), int);
+
+  role.inline_policies = {example1};
+  token.token_policy = unparsable;
+  EXPECT_THROW(apply(role, token), int);
+}
+
 TEST_F(PolicyTest, Parse2) {
   boost::optional<Policy> p;
 
