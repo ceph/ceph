@@ -1,0 +1,5177 @@
+{
+  "schema_version": 1,
+  "services": {
+    "iam": {
+      "operation_count": 210,
+      "operations": {
+        "AcceptDelegationRequest": {
+          "errors": {
+            "ConcurrentModification": 409,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "AcceptDelegationRequest",
+          "required_inputs": [
+            "DelegationRequestId"
+          ]
+        },
+        "AcquireRole": {
+          "errors": {
+            "ConcurrentModification": 409,
+            "EntityAlreadyExists": 409,
+            "InvalidInput": 400,
+            "LimitExceeded": 409,
+            "MalformedPolicyDocument": 400,
+            "NameConflict": 409,
+            "NoSuchEntity": 404,
+            "RoleModified": 409,
+            "RoleTemplateDisabled": 400,
+            "ServiceFailure": 500
+          },
+          "name": "AcquireRole",
+          "required_inputs": [
+            "TemplateArn"
+          ]
+        },
+        "AddClientIDToOpenIDConnectProvider": {
+          "errors": {
+            "ConcurrentModification": 409,
+            "InvalidInput": 400,
+            "LimitExceeded": 409,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "AddClientIDToOpenIDConnectProvider",
+          "required_inputs": [
+            "ClientID",
+            "OpenIDConnectProviderArn"
+          ]
+        },
+        "AddRoleToInstanceProfile": {
+          "errors": {
+            "EntityAlreadyExists": 409,
+            "LimitExceeded": 409,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500,
+            "UnmodifiableEntity": 400
+          },
+          "name": "AddRoleToInstanceProfile",
+          "required_inputs": [
+            "InstanceProfileName",
+            "RoleName"
+          ]
+        },
+        "AddUserToGroup": {
+          "errors": {
+            "LimitExceeded": 409,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "AddUserToGroup",
+          "required_inputs": [
+            "GroupName",
+            "UserName"
+          ]
+        },
+        "AssociateDelegationRequest": {
+          "errors": {
+            "ConcurrentModification": 409,
+            "InvalidInput": 400,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "AssociateDelegationRequest",
+          "required_inputs": [
+            "DelegationRequestId"
+          ]
+        },
+        "AttachGroupPolicy": {
+          "errors": {
+            "InvalidInput": 400,
+            "LimitExceeded": 409,
+            "NoSuchEntity": 404,
+            "PolicyNotAttachable": 400,
+            "ServiceFailure": 500
+          },
+          "name": "AttachGroupPolicy",
+          "required_inputs": [
+            "GroupName",
+            "PolicyArn"
+          ]
+        },
+        "AttachRolePolicy": {
+          "errors": {
+            "InvalidInput": 400,
+            "LimitExceeded": 409,
+            "NoSuchEntity": 404,
+            "PolicyNotAttachable": 400,
+            "ServiceFailure": 500,
+            "UnmodifiableEntity": 400
+          },
+          "name": "AttachRolePolicy",
+          "required_inputs": [
+            "PolicyArn",
+            "RoleName"
+          ]
+        },
+        "AttachUserPolicy": {
+          "errors": {
+            "InvalidInput": 400,
+            "LimitExceeded": 409,
+            "NoSuchEntity": 404,
+            "PolicyNotAttachable": 400,
+            "ServiceFailure": 500
+          },
+          "name": "AttachUserPolicy",
+          "required_inputs": [
+            "PolicyArn",
+            "UserName"
+          ]
+        },
+        "ChangePassword": {
+          "errors": {
+            "EntityTemporarilyUnmodifiable": 409,
+            "InvalidUserType": 400,
+            "LimitExceeded": 409,
+            "NoSuchEntity": 404,
+            "PasswordPolicyViolation": 400,
+            "ServiceFailure": 500
+          },
+          "name": "ChangePassword",
+          "required_inputs": [
+            "NewPassword",
+            "OldPassword"
+          ]
+        },
+        "CreateAccessKey": {
+          "errors": {
+            "LimitExceeded": 409,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "CreateAccessKey",
+          "required_inputs": []
+        },
+        "CreateAccountAlias": {
+          "errors": {
+            "ConcurrentModification": 409,
+            "EntityAlreadyExists": 409,
+            "LimitExceeded": 409,
+            "ServiceFailure": 500
+          },
+          "name": "CreateAccountAlias",
+          "required_inputs": [
+            "AccountAlias"
+          ]
+        },
+        "CreateDelegationRequest": {
+          "errors": {
+            "ConcurrentModification": 409,
+            "EntityAlreadyExists": 409,
+            "InvalidInput": 400,
+            "LimitExceeded": 409,
+            "ServiceFailure": 500
+          },
+          "name": "CreateDelegationRequest",
+          "required_inputs": [
+            "Description",
+            "NotificationChannel",
+            "Permissions",
+            "RequestorWorkflowId",
+            "SessionDuration"
+          ]
+        },
+        "CreateGroup": {
+          "errors": {
+            "EntityAlreadyExists": 409,
+            "LimitExceeded": 409,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "CreateGroup",
+          "required_inputs": [
+            "GroupName"
+          ]
+        },
+        "CreateInstanceProfile": {
+          "errors": {
+            "ConcurrentModification": 409,
+            "EntityAlreadyExists": 409,
+            "InvalidInput": 400,
+            "LimitExceeded": 409,
+            "ServiceFailure": 500
+          },
+          "name": "CreateInstanceProfile",
+          "required_inputs": [
+            "InstanceProfileName"
+          ]
+        },
+        "CreateLoginProfile": {
+          "errors": {
+            "EntityAlreadyExists": 409,
+            "LimitExceeded": 409,
+            "NoSuchEntity": 404,
+            "PasswordPolicyViolation": 400,
+            "ServiceFailure": 500
+          },
+          "name": "CreateLoginProfile",
+          "required_inputs": []
+        },
+        "CreateOpenIDConnectProvider": {
+          "errors": {
+            "ConcurrentModification": 409,
+            "EntityAlreadyExists": 409,
+            "InvalidInput": 400,
+            "LimitExceeded": 409,
+            "OpenIdIdpCommunicationError": 400,
+            "ServiceFailure": 500
+          },
+          "name": "CreateOpenIDConnectProvider",
+          "required_inputs": [
+            "Url"
+          ]
+        },
+        "CreatePolicy": {
+          "errors": {
+            "ConcurrentModification": 409,
+            "EntityAlreadyExists": 409,
+            "InvalidInput": 400,
+            "LimitExceeded": 409,
+            "MalformedPolicyDocument": 400,
+            "ServiceFailure": 500
+          },
+          "name": "CreatePolicy",
+          "required_inputs": [
+            "PolicyDocument",
+            "PolicyName"
+          ]
+        },
+        "CreatePolicyVersion": {
+          "errors": {
+            "InvalidInput": 400,
+            "LimitExceeded": 409,
+            "MalformedPolicyDocument": 400,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "CreatePolicyVersion",
+          "required_inputs": [
+            "PolicyArn",
+            "PolicyDocument"
+          ]
+        },
+        "CreateRole": {
+          "errors": {
+            "ConcurrentModification": 409,
+            "EntityAlreadyExists": 409,
+            "InvalidInput": 400,
+            "LimitExceeded": 409,
+            "MalformedPolicyDocument": 400,
+            "ServiceFailure": 500
+          },
+          "name": "CreateRole",
+          "required_inputs": [
+            "AssumeRolePolicyDocument",
+            "RoleName"
+          ]
+        },
+        "CreateSAMLProvider": {
+          "errors": {
+            "ConcurrentModification": 409,
+            "EntityAlreadyExists": 409,
+            "InvalidInput": 400,
+            "LimitExceeded": 409,
+            "ServiceFailure": 500
+          },
+          "name": "CreateSAMLProvider",
+          "required_inputs": [
+            "Name",
+            "SAMLMetadataDocument"
+          ]
+        },
+        "CreateServiceLinkedRole": {
+          "errors": {
+            "InvalidInput": 400,
+            "LimitExceeded": 409,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "CreateServiceLinkedRole",
+          "required_inputs": [
+            "AWSServiceName"
+          ]
+        },
+        "CreateServiceSpecificCredential": {
+          "errors": {
+            "LimitExceeded": 409,
+            "NoSuchEntity": 404,
+            "NotSupportedService": 404
+          },
+          "name": "CreateServiceSpecificCredential",
+          "required_inputs": [
+            "ServiceName",
+            "UserName"
+          ]
+        },
+        "CreateUser": {
+          "errors": {
+            "ConcurrentModification": 409,
+            "EntityAlreadyExists": 409,
+            "InvalidInput": 400,
+            "LimitExceeded": 409,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "CreateUser",
+          "required_inputs": [
+            "UserName"
+          ]
+        },
+        "CreateVirtualMFADevice": {
+          "errors": {
+            "ConcurrentModification": 409,
+            "EntityAlreadyExists": 409,
+            "InvalidInput": 400,
+            "LimitExceeded": 409,
+            "ServiceFailure": 500
+          },
+          "name": "CreateVirtualMFADevice",
+          "required_inputs": [
+            "VirtualMFADeviceName"
+          ]
+        },
+        "CreateWorkloadIdentityProvider": {
+          "errors": {
+            "ConcurrentModification": 409,
+            "EntityAlreadyExists": 409,
+            "InvalidInput": 400,
+            "LimitExceeded": 409,
+            "ServiceFailure": 500
+          },
+          "name": "CreateWorkloadIdentityProvider",
+          "required_inputs": [
+            "ProviderName",
+            "Scheme"
+          ]
+        },
+        "CreateWorkloadIdentityProviderOutboundSigner": {
+          "errors": {
+            "ConcurrentModification": 409,
+            "EntityAlreadyExists": 409,
+            "InvalidInput": 400,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "CreateWorkloadIdentityProviderOutboundSigner",
+          "required_inputs": [
+            "OutboundSigner",
+            "WorkloadIdentityProviderArn"
+          ]
+        },
+        "CreateWorkloadIdentityTemplate": {
+          "errors": {
+            "ConcurrentModification": 409,
+            "EntityAlreadyExists": 409,
+            "InvalidInput": 400,
+            "LimitExceeded": 409,
+            "MalformedPolicyDocument": 400,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "CreateWorkloadIdentityTemplate",
+          "required_inputs": []
+        },
+        "DeactivateMFADevice": {
+          "errors": {
+            "ConcurrentModification": 409,
+            "EntityTemporarilyUnmodifiable": 409,
+            "LimitExceeded": 409,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "DeactivateMFADevice",
+          "required_inputs": [
+            "SerialNumber"
+          ]
+        },
+        "DeleteAccessKey": {
+          "errors": {
+            "LimitExceeded": 409,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "DeleteAccessKey",
+          "required_inputs": [
+            "AccessKeyId"
+          ]
+        },
+        "DeleteAccountAlias": {
+          "errors": {
+            "ConcurrentModification": 409,
+            "LimitExceeded": 409,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "DeleteAccountAlias",
+          "required_inputs": [
+            "AccountAlias"
+          ]
+        },
+        "DeleteAccountPasswordPolicy": {
+          "errors": {
+            "LimitExceeded": 409,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "DeleteAccountPasswordPolicy",
+          "required_inputs": []
+        },
+        "DeleteGroup": {
+          "errors": {
+            "DeleteConflict": 409,
+            "LimitExceeded": 409,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "DeleteGroup",
+          "required_inputs": [
+            "GroupName"
+          ]
+        },
+        "DeleteGroupPolicy": {
+          "errors": {
+            "LimitExceeded": 409,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "DeleteGroupPolicy",
+          "required_inputs": [
+            "GroupName",
+            "PolicyName"
+          ]
+        },
+        "DeleteInstanceProfile": {
+          "errors": {
+            "DeleteConflict": 409,
+            "LimitExceeded": 409,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "DeleteInstanceProfile",
+          "required_inputs": [
+            "InstanceProfileName"
+          ]
+        },
+        "DeleteLoginProfile": {
+          "errors": {
+            "EntityTemporarilyUnmodifiable": 409,
+            "LimitExceeded": 409,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "DeleteLoginProfile",
+          "required_inputs": []
+        },
+        "DeleteOpenIDConnectProvider": {
+          "errors": {
+            "ConcurrentModification": 409,
+            "InvalidInput": 400,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "DeleteOpenIDConnectProvider",
+          "required_inputs": [
+            "OpenIDConnectProviderArn"
+          ]
+        },
+        "DeletePolicy": {
+          "errors": {
+            "DeleteConflict": 409,
+            "InvalidInput": 400,
+            "LimitExceeded": 409,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "DeletePolicy",
+          "required_inputs": [
+            "PolicyArn"
+          ]
+        },
+        "DeletePolicyVersion": {
+          "errors": {
+            "DeleteConflict": 409,
+            "InvalidInput": 400,
+            "LimitExceeded": 409,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "DeletePolicyVersion",
+          "required_inputs": [
+            "PolicyArn",
+            "VersionId"
+          ]
+        },
+        "DeleteRole": {
+          "errors": {
+            "ConcurrentModification": 409,
+            "DeleteConflict": 409,
+            "LimitExceeded": 409,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500,
+            "UnmodifiableEntity": 400
+          },
+          "name": "DeleteRole",
+          "required_inputs": [
+            "RoleName"
+          ]
+        },
+        "DeleteRolePermissionsBoundary": {
+          "errors": {
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500,
+            "UnmodifiableEntity": 400
+          },
+          "name": "DeleteRolePermissionsBoundary",
+          "required_inputs": [
+            "RoleName"
+          ]
+        },
+        "DeleteRolePolicy": {
+          "errors": {
+            "LimitExceeded": 409,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500,
+            "UnmodifiableEntity": 400
+          },
+          "name": "DeleteRolePolicy",
+          "required_inputs": [
+            "PolicyName",
+            "RoleName"
+          ]
+        },
+        "DeleteSAMLProvider": {
+          "errors": {
+            "ConcurrentModification": 409,
+            "InvalidInput": 400,
+            "LimitExceeded": 409,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "DeleteSAMLProvider",
+          "required_inputs": [
+            "SAMLProviderArn"
+          ]
+        },
+        "DeleteSSHPublicKey": {
+          "errors": {
+            "NoSuchEntity": 404
+          },
+          "name": "DeleteSSHPublicKey",
+          "required_inputs": [
+            "SSHPublicKeyId",
+            "UserName"
+          ]
+        },
+        "DeleteServerCertificate": {
+          "errors": {
+            "DeleteConflict": 409,
+            "LimitExceeded": 409,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "DeleteServerCertificate",
+          "required_inputs": [
+            "ServerCertificateName"
+          ]
+        },
+        "DeleteServiceLinkedRole": {
+          "errors": {
+            "LimitExceeded": 409,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "DeleteServiceLinkedRole",
+          "required_inputs": [
+            "RoleName"
+          ]
+        },
+        "DeleteServiceSpecificCredential": {
+          "errors": {
+            "NoSuchEntity": 404
+          },
+          "name": "DeleteServiceSpecificCredential",
+          "required_inputs": [
+            "ServiceSpecificCredentialId"
+          ]
+        },
+        "DeleteSigningCertificate": {
+          "errors": {
+            "ConcurrentModification": 409,
+            "LimitExceeded": 409,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "DeleteSigningCertificate",
+          "required_inputs": [
+            "CertificateId"
+          ]
+        },
+        "DeleteUser": {
+          "errors": {
+            "ConcurrentModification": 409,
+            "DeleteConflict": 409,
+            "LimitExceeded": 409,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "DeleteUser",
+          "required_inputs": [
+            "UserName"
+          ]
+        },
+        "DeleteUserPermissionsBoundary": {
+          "errors": {
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "DeleteUserPermissionsBoundary",
+          "required_inputs": [
+            "UserName"
+          ]
+        },
+        "DeleteUserPolicy": {
+          "errors": {
+            "LimitExceeded": 409,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "DeleteUserPolicy",
+          "required_inputs": [
+            "PolicyName",
+            "UserName"
+          ]
+        },
+        "DeleteVirtualMFADevice": {
+          "errors": {
+            "ConcurrentModification": 409,
+            "DeleteConflict": 409,
+            "LimitExceeded": 409,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "DeleteVirtualMFADevice",
+          "required_inputs": [
+            "SerialNumber"
+          ]
+        },
+        "DeleteWorkloadIdentityProvider": {
+          "errors": {
+            "ConcurrentModification": 409,
+            "DeleteConflict": 409,
+            "InvalidInput": 400,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "DeleteWorkloadIdentityProvider",
+          "required_inputs": [
+            "WorkloadIdentityProviderArn"
+          ]
+        },
+        "DeleteWorkloadIdentityProviderOutboundSigner": {
+          "errors": {
+            "ConcurrentModification": 409,
+            "InvalidInput": 400,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "DeleteWorkloadIdentityProviderOutboundSigner",
+          "required_inputs": [
+            "OutboundSigner",
+            "WorkloadIdentityProviderArn"
+          ]
+        },
+        "DeleteWorkloadIdentityProviderResourcePolicy": {
+          "errors": {
+            "ConcurrentModification": 409,
+            "InvalidInput": 400,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "DeleteWorkloadIdentityProviderResourcePolicy",
+          "required_inputs": [
+            "WorkloadIdentityProviderArn"
+          ]
+        },
+        "DeleteWorkloadIdentityTemplate": {
+          "errors": {
+            "ConcurrentModification": 409,
+            "InvalidInput": 400,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "DeleteWorkloadIdentityTemplate",
+          "required_inputs": [
+            "WorkloadIdentityTemplateArn"
+          ]
+        },
+        "DeleteWorkloadIdentityTemplateAttestationPolicy": {
+          "errors": {
+            "ConcurrentModification": 409,
+            "InvalidInput": 400,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "DeleteWorkloadIdentityTemplateAttestationPolicy",
+          "required_inputs": [
+            "WorkloadIdentityTemplateArn"
+          ]
+        },
+        "DetachGroupPolicy": {
+          "errors": {
+            "InvalidInput": 400,
+            "LimitExceeded": 409,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "DetachGroupPolicy",
+          "required_inputs": [
+            "GroupName",
+            "PolicyArn"
+          ]
+        },
+        "DetachRolePolicy": {
+          "errors": {
+            "InvalidInput": 400,
+            "LimitExceeded": 409,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500,
+            "UnmodifiableEntity": 400
+          },
+          "name": "DetachRolePolicy",
+          "required_inputs": [
+            "PolicyArn",
+            "RoleName"
+          ]
+        },
+        "DetachUserPolicy": {
+          "errors": {
+            "InvalidInput": 400,
+            "LimitExceeded": 409,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "DetachUserPolicy",
+          "required_inputs": [
+            "PolicyArn",
+            "UserName"
+          ]
+        },
+        "DisableOrganizationLevelResources": {
+          "errors": {
+            "CallerIsNotManagementAccountException": 400,
+            "OrganizationLevelResourcesExistException": 400,
+            "OrganizationNotFoundException": 400,
+            "OrganizationNotInAllFeaturesModeException": 400,
+            "ServiceAccessNotEnabledException": 400,
+            "ServiceFailure": 500
+          },
+          "name": "DisableOrganizationLevelResources",
+          "required_inputs": []
+        },
+        "DisableOrganizationsRootCredentialsManagement": {
+          "errors": {
+            "AccountNotManagementOrDelegatedAdministratorException": 400,
+            "OrganizationNotFoundException": 400,
+            "OrganizationNotInAllFeaturesModeException": 400,
+            "ServiceAccessNotEnabledException": 400
+          },
+          "name": "DisableOrganizationsRootCredentialsManagement",
+          "required_inputs": []
+        },
+        "DisableOrganizationsRootSessions": {
+          "errors": {
+            "AccountNotManagementOrDelegatedAdministratorException": 400,
+            "OrganizationNotFoundException": 400,
+            "OrganizationNotInAllFeaturesModeException": 400,
+            "ServiceAccessNotEnabledException": 400
+          },
+          "name": "DisableOrganizationsRootSessions",
+          "required_inputs": []
+        },
+        "DisableOutboundWebIdentityFederation": {
+          "errors": {
+            "FeatureDisabled": 404
+          },
+          "name": "DisableOutboundWebIdentityFederation",
+          "required_inputs": []
+        },
+        "DisableWorkloadIdentityProviderOutboundSigner": {
+          "errors": {
+            "ConcurrentModification": 409,
+            "InvalidInput": 400,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "DisableWorkloadIdentityProviderOutboundSigner",
+          "required_inputs": [
+            "SignerType",
+            "WorkloadIdentityProviderArn"
+          ]
+        },
+        "EnableMFADevice": {
+          "errors": {
+            "ConcurrentModification": 409,
+            "EntityAlreadyExists": 409,
+            "EntityTemporarilyUnmodifiable": 409,
+            "InvalidAuthenticationCode": 403,
+            "LimitExceeded": 409,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "EnableMFADevice",
+          "required_inputs": [
+            "AuthenticationCode1",
+            "AuthenticationCode2",
+            "SerialNumber",
+            "UserName"
+          ]
+        },
+        "EnableOrganizationLevelResources": {
+          "errors": {
+            "CallerIsNotManagementAccountException": 400,
+            "OrganizationNotFoundException": 400,
+            "OrganizationNotInAllFeaturesModeException": 400,
+            "ServiceAccessNotEnabledException": 400,
+            "ServiceFailure": 500
+          },
+          "name": "EnableOrganizationLevelResources",
+          "required_inputs": []
+        },
+        "EnableOrganizationsRootCredentialsManagement": {
+          "errors": {
+            "AccountNotManagementOrDelegatedAdministratorException": 400,
+            "CallerIsNotManagementAccountException": 400,
+            "OrganizationNotFoundException": 400,
+            "OrganizationNotInAllFeaturesModeException": 400,
+            "ServiceAccessNotEnabledException": 400
+          },
+          "name": "EnableOrganizationsRootCredentialsManagement",
+          "required_inputs": []
+        },
+        "EnableOrganizationsRootSessions": {
+          "errors": {
+            "AccountNotManagementOrDelegatedAdministratorException": 400,
+            "CallerIsNotManagementAccountException": 400,
+            "OrganizationNotFoundException": 400,
+            "OrganizationNotInAllFeaturesModeException": 400,
+            "ServiceAccessNotEnabledException": 400
+          },
+          "name": "EnableOrganizationsRootSessions",
+          "required_inputs": []
+        },
+        "EnableOutboundWebIdentityFederation": {
+          "errors": {
+            "FeatureEnabled": 409
+          },
+          "name": "EnableOutboundWebIdentityFederation",
+          "required_inputs": []
+        },
+        "EnableWorkloadIdentityProviderOutboundSigner": {
+          "errors": {
+            "ConcurrentModification": 409,
+            "InvalidInput": 400,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "EnableWorkloadIdentityProviderOutboundSigner",
+          "required_inputs": [
+            "SignerType",
+            "WorkloadIdentityProviderArn"
+          ]
+        },
+        "GenerateCredentialReport": {
+          "errors": {
+            "LimitExceeded": 409,
+            "ServiceFailure": 500
+          },
+          "name": "GenerateCredentialReport",
+          "required_inputs": []
+        },
+        "GenerateOrganizationsAccessReport": {
+          "errors": {
+            "ReportGenerationLimitExceeded": 409
+          },
+          "name": "GenerateOrganizationsAccessReport",
+          "required_inputs": [
+            "EntityPath"
+          ]
+        },
+        "GenerateServiceLastAccessedDetails": {
+          "errors": {
+            "InvalidInput": 400,
+            "NoSuchEntity": 404
+          },
+          "name": "GenerateServiceLastAccessedDetails",
+          "required_inputs": [
+            "Arn"
+          ]
+        },
+        "GetAccessKeyLastUsed": {
+          "errors": {},
+          "name": "GetAccessKeyLastUsed",
+          "required_inputs": [
+            "AccessKeyId"
+          ]
+        },
+        "GetAccountAuthorizationDetails": {
+          "errors": {
+            "ServiceFailure": 500
+          },
+          "name": "GetAccountAuthorizationDetails",
+          "required_inputs": []
+        },
+        "GetAccountPasswordPolicy": {
+          "errors": {
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "GetAccountPasswordPolicy",
+          "required_inputs": []
+        },
+        "GetAccountProperties": {
+          "errors": {
+            "InvalidInput": 400,
+            "ServiceFailure": 500
+          },
+          "name": "GetAccountProperties",
+          "required_inputs": []
+        },
+        "GetAccountSummary": {
+          "errors": {
+            "ServiceFailure": 500
+          },
+          "name": "GetAccountSummary",
+          "required_inputs": []
+        },
+        "GetContextKeysForCustomPolicy": {
+          "errors": {
+            "InvalidInput": 400
+          },
+          "name": "GetContextKeysForCustomPolicy",
+          "required_inputs": [
+            "PolicyInputList"
+          ]
+        },
+        "GetContextKeysForPrincipalPolicy": {
+          "errors": {
+            "InvalidInput": 400,
+            "NoSuchEntity": 404
+          },
+          "name": "GetContextKeysForPrincipalPolicy",
+          "required_inputs": [
+            "PolicySourceArn"
+          ]
+        },
+        "GetCredentialReport": {
+          "errors": {
+            "ReportExpired": 410,
+            "ReportInProgress": 404,
+            "ReportNotPresent": 410,
+            "ServiceFailure": 500
+          },
+          "name": "GetCredentialReport",
+          "required_inputs": []
+        },
+        "GetDelegationRequest": {
+          "errors": {
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "GetDelegationRequest",
+          "required_inputs": [
+            "DelegationRequestId"
+          ]
+        },
+        "GetGroup": {
+          "errors": {
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "GetGroup",
+          "required_inputs": [
+            "GroupName"
+          ]
+        },
+        "GetGroupPolicy": {
+          "errors": {
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "GetGroupPolicy",
+          "required_inputs": [
+            "GroupName",
+            "PolicyName"
+          ]
+        },
+        "GetHumanReadableSummary": {
+          "errors": {
+            "InvalidInput": 400,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "GetHumanReadableSummary",
+          "required_inputs": [
+            "EntityArn"
+          ]
+        },
+        "GetInstanceProfile": {
+          "errors": {
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "GetInstanceProfile",
+          "required_inputs": [
+            "InstanceProfileName"
+          ]
+        },
+        "GetLoginProfile": {
+          "errors": {
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "GetLoginProfile",
+          "required_inputs": []
+        },
+        "GetMFADevice": {
+          "errors": {
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "GetMFADevice",
+          "required_inputs": [
+            "SerialNumber"
+          ]
+        },
+        "GetOpenIDConnectProvider": {
+          "errors": {
+            "InvalidInput": 400,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "GetOpenIDConnectProvider",
+          "required_inputs": [
+            "OpenIDConnectProviderArn"
+          ]
+        },
+        "GetOrganizationsAccessReport": {
+          "errors": {
+            "NoSuchEntity": 404
+          },
+          "name": "GetOrganizationsAccessReport",
+          "required_inputs": [
+            "JobId"
+          ]
+        },
+        "GetOutboundWebIdentityFederationInfo": {
+          "errors": {
+            "FeatureDisabled": 404
+          },
+          "name": "GetOutboundWebIdentityFederationInfo",
+          "required_inputs": []
+        },
+        "GetPolicy": {
+          "errors": {
+            "InvalidInput": 400,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "GetPolicy",
+          "required_inputs": [
+            "PolicyArn"
+          ]
+        },
+        "GetPolicyVersion": {
+          "errors": {
+            "InvalidInput": 400,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "GetPolicyVersion",
+          "required_inputs": [
+            "PolicyArn",
+            "VersionId"
+          ]
+        },
+        "GetRole": {
+          "errors": {
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "GetRole",
+          "required_inputs": [
+            "RoleName"
+          ]
+        },
+        "GetRolePolicy": {
+          "errors": {
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "GetRolePolicy",
+          "required_inputs": [
+            "PolicyName",
+            "RoleName"
+          ]
+        },
+        "GetRoleTemplateVersion": {
+          "errors": {
+            "InvalidInput": 400,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "GetRoleTemplateVersion",
+          "required_inputs": [
+            "TemplateArn"
+          ]
+        },
+        "GetSAMLProvider": {
+          "errors": {
+            "InvalidInput": 400,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "GetSAMLProvider",
+          "required_inputs": [
+            "SAMLProviderArn"
+          ]
+        },
+        "GetSSHPublicKey": {
+          "errors": {
+            "NoSuchEntity": 404,
+            "UnrecognizedPublicKeyEncoding": 400
+          },
+          "name": "GetSSHPublicKey",
+          "required_inputs": [
+            "Encoding",
+            "SSHPublicKeyId",
+            "UserName"
+          ]
+        },
+        "GetServerCertificate": {
+          "errors": {
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "GetServerCertificate",
+          "required_inputs": [
+            "ServerCertificateName"
+          ]
+        },
+        "GetServiceLastAccessedDetails": {
+          "errors": {
+            "InvalidInput": 400,
+            "NoSuchEntity": 404
+          },
+          "name": "GetServiceLastAccessedDetails",
+          "required_inputs": [
+            "JobId"
+          ]
+        },
+        "GetServiceLastAccessedDetailsWithEntities": {
+          "errors": {
+            "InvalidInput": 400,
+            "NoSuchEntity": 404
+          },
+          "name": "GetServiceLastAccessedDetailsWithEntities",
+          "required_inputs": [
+            "JobId",
+            "ServiceNamespace"
+          ]
+        },
+        "GetServiceLinkedRoleDeletionStatus": {
+          "errors": {
+            "InvalidInput": 400,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "GetServiceLinkedRoleDeletionStatus",
+          "required_inputs": [
+            "DeletionTaskId"
+          ]
+        },
+        "GetUser": {
+          "errors": {
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "GetUser",
+          "required_inputs": []
+        },
+        "GetUserPolicy": {
+          "errors": {
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "GetUserPolicy",
+          "required_inputs": [
+            "PolicyName",
+            "UserName"
+          ]
+        },
+        "GetWorkloadIdentityProvider": {
+          "errors": {
+            "InvalidInput": 400,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "GetWorkloadIdentityProvider",
+          "required_inputs": [
+            "WorkloadIdentityProviderArn"
+          ]
+        },
+        "GetWorkloadIdentityProviderDeletionStatus": {
+          "errors": {
+            "InvalidInput": 400,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "GetWorkloadIdentityProviderDeletionStatus",
+          "required_inputs": [
+            "DeletionTaskId"
+          ]
+        },
+        "GetWorkloadIdentityProviderResourcePolicy": {
+          "errors": {
+            "InvalidInput": 400,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "GetWorkloadIdentityProviderResourcePolicy",
+          "required_inputs": [
+            "WorkloadIdentityProviderArn"
+          ]
+        },
+        "GetWorkloadIdentityTemplate": {
+          "errors": {
+            "InvalidInput": 400,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "GetWorkloadIdentityTemplate",
+          "required_inputs": [
+            "WorkloadIdentityTemplateArn"
+          ]
+        },
+        "GetWorkloadIdentityTemplateAttestationPolicy": {
+          "errors": {
+            "InvalidInput": 400,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "GetWorkloadIdentityTemplateAttestationPolicy",
+          "required_inputs": [
+            "WorkloadIdentityTemplateArn"
+          ]
+        },
+        "ListAccessKeys": {
+          "errors": {
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "ListAccessKeys",
+          "required_inputs": []
+        },
+        "ListAccountAliases": {
+          "errors": {
+            "ServiceFailure": 500
+          },
+          "name": "ListAccountAliases",
+          "required_inputs": []
+        },
+        "ListAttachedGroupPolicies": {
+          "errors": {
+            "InvalidInput": 400,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "ListAttachedGroupPolicies",
+          "required_inputs": [
+            "GroupName"
+          ]
+        },
+        "ListAttachedRolePolicies": {
+          "errors": {
+            "InvalidInput": 400,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "ListAttachedRolePolicies",
+          "required_inputs": [
+            "RoleName"
+          ]
+        },
+        "ListAttachedUserPolicies": {
+          "errors": {
+            "InvalidInput": 400,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "ListAttachedUserPolicies",
+          "required_inputs": [
+            "UserName"
+          ]
+        },
+        "ListDelegationRequests": {
+          "errors": {
+            "InvalidInput": 400,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "ListDelegationRequests",
+          "required_inputs": []
+        },
+        "ListEntitiesForPolicy": {
+          "errors": {
+            "InvalidInput": 400,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "ListEntitiesForPolicy",
+          "required_inputs": [
+            "PolicyArn"
+          ]
+        },
+        "ListGroupPolicies": {
+          "errors": {
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "ListGroupPolicies",
+          "required_inputs": [
+            "GroupName"
+          ]
+        },
+        "ListGroups": {
+          "errors": {
+            "ServiceFailure": 500
+          },
+          "name": "ListGroups",
+          "required_inputs": []
+        },
+        "ListGroupsForUser": {
+          "errors": {
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "ListGroupsForUser",
+          "required_inputs": [
+            "UserName"
+          ]
+        },
+        "ListInstanceProfileTags": {
+          "errors": {
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "ListInstanceProfileTags",
+          "required_inputs": [
+            "InstanceProfileName"
+          ]
+        },
+        "ListInstanceProfiles": {
+          "errors": {
+            "ServiceFailure": 500
+          },
+          "name": "ListInstanceProfiles",
+          "required_inputs": []
+        },
+        "ListInstanceProfilesForRole": {
+          "errors": {
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "ListInstanceProfilesForRole",
+          "required_inputs": [
+            "RoleName"
+          ]
+        },
+        "ListMFADeviceTags": {
+          "errors": {
+            "InvalidInput": 400,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "ListMFADeviceTags",
+          "required_inputs": [
+            "SerialNumber"
+          ]
+        },
+        "ListMFADevices": {
+          "errors": {
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "ListMFADevices",
+          "required_inputs": []
+        },
+        "ListOpenIDConnectProviderTags": {
+          "errors": {
+            "InvalidInput": 400,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "ListOpenIDConnectProviderTags",
+          "required_inputs": [
+            "OpenIDConnectProviderArn"
+          ]
+        },
+        "ListOpenIDConnectProviders": {
+          "errors": {
+            "ServiceFailure": 500
+          },
+          "name": "ListOpenIDConnectProviders",
+          "required_inputs": []
+        },
+        "ListOrganizationsFeatures": {
+          "errors": {
+            "AccountNotManagementOrDelegatedAdministratorException": 400,
+            "OrganizationNotFoundException": 400,
+            "OrganizationNotInAllFeaturesModeException": 400,
+            "ServiceAccessNotEnabledException": 400
+          },
+          "name": "ListOrganizationsFeatures",
+          "required_inputs": []
+        },
+        "ListPolicies": {
+          "errors": {
+            "ServiceFailure": 500
+          },
+          "name": "ListPolicies",
+          "required_inputs": []
+        },
+        "ListPoliciesGrantingServiceAccess": {
+          "errors": {
+            "InvalidInput": 400,
+            "NoSuchEntity": 404
+          },
+          "name": "ListPoliciesGrantingServiceAccess",
+          "required_inputs": [
+            "Arn",
+            "ServiceNamespaces"
+          ]
+        },
+        "ListPolicyTags": {
+          "errors": {
+            "InvalidInput": 400,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "ListPolicyTags",
+          "required_inputs": [
+            "PolicyArn"
+          ]
+        },
+        "ListPolicyVersions": {
+          "errors": {
+            "InvalidInput": 400,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "ListPolicyVersions",
+          "required_inputs": [
+            "PolicyArn"
+          ]
+        },
+        "ListRolePolicies": {
+          "errors": {
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "ListRolePolicies",
+          "required_inputs": [
+            "RoleName"
+          ]
+        },
+        "ListRoleTags": {
+          "errors": {
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "ListRoleTags",
+          "required_inputs": [
+            "RoleName"
+          ]
+        },
+        "ListRoles": {
+          "errors": {
+            "ServiceFailure": 500
+          },
+          "name": "ListRoles",
+          "required_inputs": []
+        },
+        "ListSAMLProviderTags": {
+          "errors": {
+            "InvalidInput": 400,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "ListSAMLProviderTags",
+          "required_inputs": [
+            "SAMLProviderArn"
+          ]
+        },
+        "ListSAMLProviders": {
+          "errors": {
+            "ServiceFailure": 500
+          },
+          "name": "ListSAMLProviders",
+          "required_inputs": []
+        },
+        "ListSSHPublicKeys": {
+          "errors": {
+            "NoSuchEntity": 404
+          },
+          "name": "ListSSHPublicKeys",
+          "required_inputs": []
+        },
+        "ListServerCertificateTags": {
+          "errors": {
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "ListServerCertificateTags",
+          "required_inputs": [
+            "ServerCertificateName"
+          ]
+        },
+        "ListServerCertificates": {
+          "errors": {
+            "ServiceFailure": 500
+          },
+          "name": "ListServerCertificates",
+          "required_inputs": []
+        },
+        "ListServiceSpecificCredentials": {
+          "errors": {
+            "NoSuchEntity": 404,
+            "NotSupportedService": 404
+          },
+          "name": "ListServiceSpecificCredentials",
+          "required_inputs": []
+        },
+        "ListSigningCertificates": {
+          "errors": {
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "ListSigningCertificates",
+          "required_inputs": []
+        },
+        "ListUserPolicies": {
+          "errors": {
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "ListUserPolicies",
+          "required_inputs": [
+            "UserName"
+          ]
+        },
+        "ListUserTags": {
+          "errors": {
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "ListUserTags",
+          "required_inputs": [
+            "UserName"
+          ]
+        },
+        "ListUsers": {
+          "errors": {
+            "ServiceFailure": 500
+          },
+          "name": "ListUsers",
+          "required_inputs": []
+        },
+        "ListVirtualMFADevices": {
+          "errors": {},
+          "name": "ListVirtualMFADevices",
+          "required_inputs": []
+        },
+        "ListWorkloadIdentityProviderOutboundSigners": {
+          "errors": {
+            "InvalidInput": 400,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "ListWorkloadIdentityProviderOutboundSigners",
+          "required_inputs": [
+            "WorkloadIdentityProviderArn"
+          ]
+        },
+        "ListWorkloadIdentityProviderTags": {
+          "errors": {
+            "InvalidInput": 400,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "ListWorkloadIdentityProviderTags",
+          "required_inputs": [
+            "WorkloadIdentityProviderArn"
+          ]
+        },
+        "ListWorkloadIdentityProviders": {
+          "errors": {
+            "InvalidInput": 400,
+            "ServiceFailure": 500
+          },
+          "name": "ListWorkloadIdentityProviders",
+          "required_inputs": []
+        },
+        "ListWorkloadIdentityTemplateTags": {
+          "errors": {
+            "InvalidInput": 400,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "ListWorkloadIdentityTemplateTags",
+          "required_inputs": [
+            "WorkloadIdentityTemplateArn"
+          ]
+        },
+        "ListWorkloadIdentityTemplates": {
+          "errors": {
+            "InvalidInput": 400,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "ListWorkloadIdentityTemplates",
+          "required_inputs": [
+            "WorkloadIdentityProviderArn"
+          ]
+        },
+        "PutAccountProperties": {
+          "errors": {
+            "ConcurrentModification": 409,
+            "InvalidInput": 400,
+            "ServiceFailure": 500
+          },
+          "name": "PutAccountProperties",
+          "required_inputs": [
+            "Properties"
+          ]
+        },
+        "PutGroupPolicy": {
+          "errors": {
+            "LimitExceeded": 409,
+            "MalformedPolicyDocument": 400,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "PutGroupPolicy",
+          "required_inputs": [
+            "GroupName",
+            "PolicyDocument",
+            "PolicyName"
+          ]
+        },
+        "PutRolePermissionsBoundary": {
+          "errors": {
+            "InvalidInput": 400,
+            "NoSuchEntity": 404,
+            "PolicyNotAttachable": 400,
+            "ServiceFailure": 500,
+            "UnmodifiableEntity": 400
+          },
+          "name": "PutRolePermissionsBoundary",
+          "required_inputs": [
+            "PermissionsBoundary",
+            "RoleName"
+          ]
+        },
+        "PutRolePolicy": {
+          "errors": {
+            "LimitExceeded": 409,
+            "MalformedPolicyDocument": 400,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500,
+            "UnmodifiableEntity": 400
+          },
+          "name": "PutRolePolicy",
+          "required_inputs": [
+            "PolicyDocument",
+            "PolicyName",
+            "RoleName"
+          ]
+        },
+        "PutUserPermissionsBoundary": {
+          "errors": {
+            "InvalidInput": 400,
+            "NoSuchEntity": 404,
+            "PolicyNotAttachable": 400,
+            "ServiceFailure": 500
+          },
+          "name": "PutUserPermissionsBoundary",
+          "required_inputs": [
+            "PermissionsBoundary",
+            "UserName"
+          ]
+        },
+        "PutUserPolicy": {
+          "errors": {
+            "LimitExceeded": 409,
+            "MalformedPolicyDocument": 400,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "PutUserPolicy",
+          "required_inputs": [
+            "PolicyDocument",
+            "PolicyName",
+            "UserName"
+          ]
+        },
+        "PutWorkloadIdentityProviderResourcePolicy": {
+          "errors": {
+            "ConcurrentModification": 409,
+            "InvalidInput": 400,
+            "LimitExceeded": 409,
+            "MalformedPolicyDocument": 400,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "PutWorkloadIdentityProviderResourcePolicy",
+          "required_inputs": [
+            "PolicyDocument",
+            "WorkloadIdentityProviderArn"
+          ]
+        },
+        "PutWorkloadIdentityTemplateAttestationPolicy": {
+          "errors": {
+            "ConcurrentModification": 409,
+            "InvalidInput": 400,
+            "LimitExceeded": 409,
+            "MalformedPolicyDocument": 400,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "PutWorkloadIdentityTemplateAttestationPolicy",
+          "required_inputs": [
+            "AttestationPolicy",
+            "WorkloadIdentityTemplateArn"
+          ]
+        },
+        "RejectDelegationRequest": {
+          "errors": {
+            "ConcurrentModification": 409,
+            "InvalidInput": 400,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "RejectDelegationRequest",
+          "required_inputs": [
+            "DelegationRequestId"
+          ]
+        },
+        "RemoveClientIDFromOpenIDConnectProvider": {
+          "errors": {
+            "ConcurrentModification": 409,
+            "InvalidInput": 400,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "RemoveClientIDFromOpenIDConnectProvider",
+          "required_inputs": [
+            "ClientID",
+            "OpenIDConnectProviderArn"
+          ]
+        },
+        "RemoveRoleFromInstanceProfile": {
+          "errors": {
+            "LimitExceeded": 409,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500,
+            "UnmodifiableEntity": 400
+          },
+          "name": "RemoveRoleFromInstanceProfile",
+          "required_inputs": [
+            "InstanceProfileName",
+            "RoleName"
+          ]
+        },
+        "RemoveUserFromGroup": {
+          "errors": {
+            "LimitExceeded": 409,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "RemoveUserFromGroup",
+          "required_inputs": [
+            "GroupName",
+            "UserName"
+          ]
+        },
+        "ResetServiceSpecificCredential": {
+          "errors": {
+            "NoSuchEntity": 404
+          },
+          "name": "ResetServiceSpecificCredential",
+          "required_inputs": [
+            "ServiceSpecificCredentialId"
+          ]
+        },
+        "ResyncMFADevice": {
+          "errors": {
+            "ConcurrentModification": 409,
+            "InvalidAuthenticationCode": 403,
+            "LimitExceeded": 409,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "ResyncMFADevice",
+          "required_inputs": [
+            "AuthenticationCode1",
+            "AuthenticationCode2",
+            "SerialNumber",
+            "UserName"
+          ]
+        },
+        "SendDelegationToken": {
+          "errors": {
+            "ConcurrentModification": 409,
+            "InvalidInput": 400,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "SendDelegationToken",
+          "required_inputs": [
+            "DelegationRequestId"
+          ]
+        },
+        "SetDefaultPolicyVersion": {
+          "errors": {
+            "InvalidInput": 400,
+            "LimitExceeded": 409,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "SetDefaultPolicyVersion",
+          "required_inputs": [
+            "PolicyArn",
+            "VersionId"
+          ]
+        },
+        "SetSecurityTokenServicePreferences": {
+          "errors": {
+            "ServiceFailure": 500
+          },
+          "name": "SetSecurityTokenServicePreferences",
+          "required_inputs": [
+            "GlobalEndpointTokenVersion"
+          ]
+        },
+        "SimulateCustomPolicy": {
+          "errors": {
+            "InvalidInput": 400,
+            "PolicyEvaluation": 500
+          },
+          "name": "SimulateCustomPolicy",
+          "required_inputs": [
+            "ActionNames",
+            "PolicyInputList"
+          ]
+        },
+        "SimulatePrincipalPolicy": {
+          "errors": {
+            "InvalidInput": 400,
+            "NoSuchEntity": 404,
+            "PolicyEvaluation": 500
+          },
+          "name": "SimulatePrincipalPolicy",
+          "required_inputs": [
+            "ActionNames",
+            "PolicySourceArn"
+          ]
+        },
+        "TagInstanceProfile": {
+          "errors": {
+            "ConcurrentModification": 409,
+            "InvalidInput": 400,
+            "LimitExceeded": 409,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "TagInstanceProfile",
+          "required_inputs": [
+            "InstanceProfileName",
+            "Tags"
+          ]
+        },
+        "TagMFADevice": {
+          "errors": {
+            "ConcurrentModification": 409,
+            "InvalidInput": 400,
+            "LimitExceeded": 409,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "TagMFADevice",
+          "required_inputs": [
+            "SerialNumber",
+            "Tags"
+          ]
+        },
+        "TagOpenIDConnectProvider": {
+          "errors": {
+            "ConcurrentModification": 409,
+            "InvalidInput": 400,
+            "LimitExceeded": 409,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "TagOpenIDConnectProvider",
+          "required_inputs": [
+            "OpenIDConnectProviderArn",
+            "Tags"
+          ]
+        },
+        "TagPolicy": {
+          "errors": {
+            "ConcurrentModification": 409,
+            "InvalidInput": 400,
+            "LimitExceeded": 409,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "TagPolicy",
+          "required_inputs": [
+            "PolicyArn",
+            "Tags"
+          ]
+        },
+        "TagRole": {
+          "errors": {
+            "ConcurrentModification": 409,
+            "InvalidInput": 400,
+            "LimitExceeded": 409,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "TagRole",
+          "required_inputs": [
+            "RoleName",
+            "Tags"
+          ]
+        },
+        "TagSAMLProvider": {
+          "errors": {
+            "ConcurrentModification": 409,
+            "InvalidInput": 400,
+            "LimitExceeded": 409,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "TagSAMLProvider",
+          "required_inputs": [
+            "SAMLProviderArn",
+            "Tags"
+          ]
+        },
+        "TagServerCertificate": {
+          "errors": {
+            "ConcurrentModification": 409,
+            "InvalidInput": 400,
+            "LimitExceeded": 409,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "TagServerCertificate",
+          "required_inputs": [
+            "ServerCertificateName",
+            "Tags"
+          ]
+        },
+        "TagUser": {
+          "errors": {
+            "ConcurrentModification": 409,
+            "InvalidInput": 400,
+            "LimitExceeded": 409,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "TagUser",
+          "required_inputs": [
+            "Tags",
+            "UserName"
+          ]
+        },
+        "TagWorkloadIdentityProvider": {
+          "errors": {
+            "ConcurrentModification": 409,
+            "InvalidInput": 400,
+            "LimitExceeded": 409,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "TagWorkloadIdentityProvider",
+          "required_inputs": [
+            "Tags",
+            "WorkloadIdentityProviderArn"
+          ]
+        },
+        "TagWorkloadIdentityTemplate": {
+          "errors": {
+            "ConcurrentModification": 409,
+            "InvalidInput": 400,
+            "LimitExceeded": 409,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "TagWorkloadIdentityTemplate",
+          "required_inputs": [
+            "Tags",
+            "WorkloadIdentityTemplateArn"
+          ]
+        },
+        "UntagInstanceProfile": {
+          "errors": {
+            "ConcurrentModification": 409,
+            "InvalidInput": 400,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "UntagInstanceProfile",
+          "required_inputs": [
+            "InstanceProfileName",
+            "TagKeys"
+          ]
+        },
+        "UntagMFADevice": {
+          "errors": {
+            "ConcurrentModification": 409,
+            "InvalidInput": 400,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "UntagMFADevice",
+          "required_inputs": [
+            "SerialNumber",
+            "TagKeys"
+          ]
+        },
+        "UntagOpenIDConnectProvider": {
+          "errors": {
+            "ConcurrentModification": 409,
+            "InvalidInput": 400,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "UntagOpenIDConnectProvider",
+          "required_inputs": [
+            "OpenIDConnectProviderArn",
+            "TagKeys"
+          ]
+        },
+        "UntagPolicy": {
+          "errors": {
+            "ConcurrentModification": 409,
+            "InvalidInput": 400,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "UntagPolicy",
+          "required_inputs": [
+            "PolicyArn",
+            "TagKeys"
+          ]
+        },
+        "UntagRole": {
+          "errors": {
+            "ConcurrentModification": 409,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "UntagRole",
+          "required_inputs": [
+            "RoleName",
+            "TagKeys"
+          ]
+        },
+        "UntagSAMLProvider": {
+          "errors": {
+            "ConcurrentModification": 409,
+            "InvalidInput": 400,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "UntagSAMLProvider",
+          "required_inputs": [
+            "SAMLProviderArn",
+            "TagKeys"
+          ]
+        },
+        "UntagServerCertificate": {
+          "errors": {
+            "ConcurrentModification": 409,
+            "InvalidInput": 400,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "UntagServerCertificate",
+          "required_inputs": [
+            "ServerCertificateName",
+            "TagKeys"
+          ]
+        },
+        "UntagUser": {
+          "errors": {
+            "ConcurrentModification": 409,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "UntagUser",
+          "required_inputs": [
+            "TagKeys",
+            "UserName"
+          ]
+        },
+        "UntagWorkloadIdentityProvider": {
+          "errors": {
+            "ConcurrentModification": 409,
+            "InvalidInput": 400,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "UntagWorkloadIdentityProvider",
+          "required_inputs": [
+            "TagKeys",
+            "WorkloadIdentityProviderArn"
+          ]
+        },
+        "UntagWorkloadIdentityTemplate": {
+          "errors": {
+            "ConcurrentModification": 409,
+            "InvalidInput": 400,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "UntagWorkloadIdentityTemplate",
+          "required_inputs": [
+            "TagKeys",
+            "WorkloadIdentityTemplateArn"
+          ]
+        },
+        "UpdateAccessKey": {
+          "errors": {
+            "InvalidInput": 400,
+            "LimitExceeded": 409,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "UpdateAccessKey",
+          "required_inputs": [
+            "AccessKeyId",
+            "Status"
+          ]
+        },
+        "UpdateAccountPasswordPolicy": {
+          "errors": {
+            "LimitExceeded": 409,
+            "MalformedPolicyDocument": 400,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "UpdateAccountPasswordPolicy",
+          "required_inputs": []
+        },
+        "UpdateAssumeRolePolicy": {
+          "errors": {
+            "LimitExceeded": 409,
+            "MalformedPolicyDocument": 400,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500,
+            "UnmodifiableEntity": 400
+          },
+          "name": "UpdateAssumeRolePolicy",
+          "required_inputs": [
+            "PolicyDocument",
+            "RoleName"
+          ]
+        },
+        "UpdateDelegationRequest": {
+          "errors": {
+            "ConcurrentModification": 409,
+            "InvalidInput": 400,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "UpdateDelegationRequest",
+          "required_inputs": [
+            "DelegationRequestId"
+          ]
+        },
+        "UpdateGroup": {
+          "errors": {
+            "EntityAlreadyExists": 409,
+            "LimitExceeded": 409,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "UpdateGroup",
+          "required_inputs": [
+            "GroupName"
+          ]
+        },
+        "UpdateLoginProfile": {
+          "errors": {
+            "EntityTemporarilyUnmodifiable": 409,
+            "InvalidInput": 400,
+            "LimitExceeded": 409,
+            "NoSuchEntity": 404,
+            "PasswordPolicyViolation": 400,
+            "ServiceFailure": 500
+          },
+          "name": "UpdateLoginProfile",
+          "required_inputs": [
+            "UserName"
+          ]
+        },
+        "UpdateOpenIDConnectProvider": {
+          "errors": {
+            "ConcurrentModification": 409,
+            "InvalidInput": 400,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "UpdateOpenIDConnectProvider",
+          "required_inputs": [
+            "OpenIDConnectProviderArn"
+          ]
+        },
+        "UpdateOpenIDConnectProviderThumbprint": {
+          "errors": {
+            "ConcurrentModification": 409,
+            "InvalidInput": 400,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "UpdateOpenIDConnectProviderThumbprint",
+          "required_inputs": [
+            "OpenIDConnectProviderArn",
+            "ThumbprintList"
+          ]
+        },
+        "UpdateRole": {
+          "errors": {
+            "InvalidInput": 400,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500,
+            "UnmodifiableEntity": 400
+          },
+          "name": "UpdateRole",
+          "required_inputs": [
+            "RoleName"
+          ]
+        },
+        "UpdateRoleDescription": {
+          "errors": {
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500,
+            "UnmodifiableEntity": 400
+          },
+          "name": "UpdateRoleDescription",
+          "required_inputs": [
+            "Description",
+            "RoleName"
+          ]
+        },
+        "UpdateSAMLProvider": {
+          "errors": {
+            "ConcurrentModification": 409,
+            "InvalidInput": 400,
+            "LimitExceeded": 409,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "UpdateSAMLProvider",
+          "required_inputs": [
+            "SAMLProviderArn"
+          ]
+        },
+        "UpdateSSHPublicKey": {
+          "errors": {
+            "InvalidInput": 400,
+            "NoSuchEntity": 404
+          },
+          "name": "UpdateSSHPublicKey",
+          "required_inputs": [
+            "SSHPublicKeyId",
+            "Status",
+            "UserName"
+          ]
+        },
+        "UpdateServerCertificate": {
+          "errors": {
+            "EntityAlreadyExists": 409,
+            "LimitExceeded": 409,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "UpdateServerCertificate",
+          "required_inputs": [
+            "ServerCertificateName"
+          ]
+        },
+        "UpdateServiceSpecificCredential": {
+          "errors": {
+            "NoSuchEntity": 404
+          },
+          "name": "UpdateServiceSpecificCredential",
+          "required_inputs": [
+            "ServiceSpecificCredentialId",
+            "Status"
+          ]
+        },
+        "UpdateSigningCertificate": {
+          "errors": {
+            "InvalidInput": 400,
+            "LimitExceeded": 409,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "UpdateSigningCertificate",
+          "required_inputs": [
+            "CertificateId",
+            "Status"
+          ]
+        },
+        "UpdateUser": {
+          "errors": {
+            "ConcurrentModification": 409,
+            "EntityAlreadyExists": 409,
+            "EntityTemporarilyUnmodifiable": 409,
+            "LimitExceeded": 409,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "UpdateUser",
+          "required_inputs": [
+            "UserName"
+          ]
+        },
+        "UpdateWorkloadIdentityProviderOutboundSigner": {
+          "errors": {
+            "ConcurrentModification": 409,
+            "InvalidInput": 400,
+            "LimitExceeded": 409,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "UpdateWorkloadIdentityProviderOutboundSigner",
+          "required_inputs": [
+            "OutboundSigner",
+            "WorkloadIdentityProviderArn"
+          ]
+        },
+        "UploadSSHPublicKey": {
+          "errors": {
+            "DuplicateSSHPublicKey": 400,
+            "InvalidPublicKey": 400,
+            "LimitExceeded": 409,
+            "NoSuchEntity": 404,
+            "UnrecognizedPublicKeyEncoding": 400
+          },
+          "name": "UploadSSHPublicKey",
+          "required_inputs": [
+            "SSHPublicKeyBody",
+            "UserName"
+          ]
+        },
+        "UploadServerCertificate": {
+          "errors": {
+            "ConcurrentModification": 409,
+            "EntityAlreadyExists": 409,
+            "InvalidInput": 400,
+            "KeyPairMismatch": 400,
+            "LimitExceeded": 409,
+            "MalformedCertificate": 400,
+            "ServiceFailure": 500
+          },
+          "name": "UploadServerCertificate",
+          "required_inputs": [
+            "CertificateBody",
+            "PrivateKey",
+            "ServerCertificateName"
+          ]
+        },
+        "UploadSigningCertificate": {
+          "errors": {
+            "ConcurrentModification": 409,
+            "DuplicateCertificate": 409,
+            "EntityAlreadyExists": 409,
+            "InvalidCertificate": 400,
+            "LimitExceeded": 409,
+            "MalformedCertificate": 400,
+            "NoSuchEntity": 404,
+            "ServiceFailure": 500
+          },
+          "name": "UploadSigningCertificate",
+          "required_inputs": [
+            "CertificateBody"
+          ]
+        }
+      },
+      "protocol": "awsQuery",
+      "repo_path": "models/iam/service/2010-05-08/iam-2010-05-08.json",
+      "service_id": "com.amazonaws.iam#AWSIdentityManagementV20100508",
+      "version": "2010-05-08"
+    },
+    "s3": {
+      "operation_count": 115,
+      "operations": {
+        "AbortMultipartUpload": {
+          "conditional_headers": [
+            "x-amz-if-match-initiated-time"
+          ],
+          "errors": {
+            "NoSuchUpload": 404
+          },
+          "headers": [
+            "x-amz-expected-bucket-owner",
+            "x-amz-if-match-initiated-time",
+            "x-amz-request-payer"
+          ],
+          "http_code": 204,
+          "method": "DELETE",
+          "name": "AbortMultipartUpload",
+          "path": "/{Bucket}/{Key+}",
+          "query_params": {
+            "uploadId": true
+          },
+          "subresources": [],
+          "target": "object",
+          "uri": "/{Bucket}/{Key+}?x-id=AbortMultipartUpload"
+        },
+        "CompleteMultipartUpload": {
+          "conditional_headers": [
+            "If-Match",
+            "If-None-Match"
+          ],
+          "errors": {},
+          "headers": [
+            "If-Match",
+            "If-None-Match",
+            "x-amz-checksum-crc32",
+            "x-amz-checksum-crc32c",
+            "x-amz-checksum-crc64nvme",
+            "x-amz-checksum-md5",
+            "x-amz-checksum-sha1",
+            "x-amz-checksum-sha256",
+            "x-amz-checksum-sha512",
+            "x-amz-checksum-type",
+            "x-amz-checksum-xxhash128",
+            "x-amz-checksum-xxhash3",
+            "x-amz-checksum-xxhash64",
+            "x-amz-expected-bucket-owner",
+            "x-amz-mp-object-size",
+            "x-amz-request-payer",
+            "x-amz-server-side-encryption-customer-algorithm",
+            "x-amz-server-side-encryption-customer-key",
+            "x-amz-server-side-encryption-customer-key-MD5"
+          ],
+          "http_code": 200,
+          "method": "POST",
+          "name": "CompleteMultipartUpload",
+          "path": "/{Bucket}/{Key+}",
+          "query_params": {
+            "uploadId": true
+          },
+          "subresources": [],
+          "target": "object",
+          "uri": "/{Bucket}/{Key+}"
+        },
+        "CopyObject": {
+          "conditional_headers": [
+            "If-Match",
+            "If-None-Match",
+            "x-amz-copy-source-if-match",
+            "x-amz-copy-source-if-modified-since",
+            "x-amz-copy-source-if-none-match",
+            "x-amz-copy-source-if-unmodified-since"
+          ],
+          "errors": {
+            "ObjectNotInActiveTierError": 403
+          },
+          "headers": [
+            "Cache-Control",
+            "Content-Disposition",
+            "Content-Encoding",
+            "Content-Language",
+            "Content-Type",
+            "Expires",
+            "If-Match",
+            "If-None-Match",
+            "x-amz-acl",
+            "x-amz-checksum-algorithm",
+            "x-amz-copy-source",
+            "x-amz-copy-source-if-match",
+            "x-amz-copy-source-if-modified-since",
+            "x-amz-copy-source-if-none-match",
+            "x-amz-copy-source-if-unmodified-since",
+            "x-amz-copy-source-server-side-encryption-customer-algorithm",
+            "x-amz-copy-source-server-side-encryption-customer-key",
+            "x-amz-copy-source-server-side-encryption-customer-key-MD5",
+            "x-amz-expected-bucket-owner",
+            "x-amz-grant-full-control",
+            "x-amz-grant-read",
+            "x-amz-grant-read-acp",
+            "x-amz-grant-write-acp",
+            "x-amz-metadata-directive",
+            "x-amz-object-annotation-directive",
+            "x-amz-object-lock-event-hold",
+            "x-amz-object-lock-event-hold-duration-days",
+            "x-amz-object-lock-event-hold-duration-years",
+            "x-amz-object-lock-legal-hold",
+            "x-amz-object-lock-mode",
+            "x-amz-object-lock-retain-until-date",
+            "x-amz-request-payer",
+            "x-amz-server-side-encryption",
+            "x-amz-server-side-encryption-aws-kms-key-id",
+            "x-amz-server-side-encryption-bucket-key-enabled",
+            "x-amz-server-side-encryption-context",
+            "x-amz-server-side-encryption-customer-algorithm",
+            "x-amz-server-side-encryption-customer-key",
+            "x-amz-server-side-encryption-customer-key-MD5",
+            "x-amz-source-expected-bucket-owner",
+            "x-amz-storage-class",
+            "x-amz-tagging",
+            "x-amz-tagging-directive",
+            "x-amz-website-redirect-location"
+          ],
+          "http_code": 200,
+          "method": "PUT",
+          "name": "CopyObject",
+          "path": "/{Bucket}/{Key+}",
+          "query_params": {},
+          "subresources": [],
+          "target": "object",
+          "uri": "/{Bucket}/{Key+}?x-id=CopyObject"
+        },
+        "CreateBucket": {
+          "conditional_headers": [],
+          "errors": {
+            "BucketAlreadyExists": 409,
+            "BucketAlreadyOwnedByYou": 409
+          },
+          "headers": [
+            "x-amz-acl",
+            "x-amz-bucket-namespace",
+            "x-amz-bucket-object-lock-enabled",
+            "x-amz-grant-full-control",
+            "x-amz-grant-read",
+            "x-amz-grant-read-acp",
+            "x-amz-grant-write",
+            "x-amz-grant-write-acp",
+            "x-amz-object-ownership"
+          ],
+          "http_code": 200,
+          "method": "PUT",
+          "name": "CreateBucket",
+          "path": "/{Bucket}",
+          "query_params": {},
+          "subresources": [],
+          "target": "bucket",
+          "uri": "/{Bucket}"
+        },
+        "CreateBucketMetadataConfiguration": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [
+            "Content-MD5",
+            "x-amz-expected-bucket-owner",
+            "x-amz-sdk-checksum-algorithm"
+          ],
+          "http_code": 200,
+          "method": "POST",
+          "name": "CreateBucketMetadataConfiguration",
+          "path": "/{Bucket}",
+          "query_params": {},
+          "subresources": [
+            "metadataConfiguration"
+          ],
+          "target": "bucket",
+          "uri": "/{Bucket}?metadataConfiguration"
+        },
+        "CreateBucketMetadataTableConfiguration": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [
+            "Content-MD5",
+            "x-amz-expected-bucket-owner",
+            "x-amz-sdk-checksum-algorithm"
+          ],
+          "http_code": 200,
+          "method": "POST",
+          "name": "CreateBucketMetadataTableConfiguration",
+          "path": "/{Bucket}",
+          "query_params": {},
+          "subresources": [
+            "metadataTable"
+          ],
+          "target": "bucket",
+          "uri": "/{Bucket}?metadataTable"
+        },
+        "CreateMultipartUpload": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [
+            "Cache-Control",
+            "Content-Disposition",
+            "Content-Encoding",
+            "Content-Language",
+            "Content-Type",
+            "Expires",
+            "x-amz-acl",
+            "x-amz-checksum-algorithm",
+            "x-amz-checksum-type",
+            "x-amz-expected-bucket-owner",
+            "x-amz-grant-full-control",
+            "x-amz-grant-read",
+            "x-amz-grant-read-acp",
+            "x-amz-grant-write-acp",
+            "x-amz-object-lock-event-hold",
+            "x-amz-object-lock-event-hold-duration-days",
+            "x-amz-object-lock-event-hold-duration-years",
+            "x-amz-object-lock-legal-hold",
+            "x-amz-object-lock-mode",
+            "x-amz-object-lock-retain-until-date",
+            "x-amz-request-payer",
+            "x-amz-server-side-encryption",
+            "x-amz-server-side-encryption-aws-kms-key-id",
+            "x-amz-server-side-encryption-bucket-key-enabled",
+            "x-amz-server-side-encryption-context",
+            "x-amz-server-side-encryption-customer-algorithm",
+            "x-amz-server-side-encryption-customer-key",
+            "x-amz-server-side-encryption-customer-key-MD5",
+            "x-amz-storage-class",
+            "x-amz-tagging",
+            "x-amz-website-redirect-location"
+          ],
+          "http_code": 200,
+          "method": "POST",
+          "name": "CreateMultipartUpload",
+          "path": "/{Bucket}/{Key+}",
+          "query_params": {},
+          "subresources": [
+            "uploads"
+          ],
+          "target": "object",
+          "uri": "/{Bucket}/{Key+}?uploads"
+        },
+        "CreateSession": {
+          "conditional_headers": [],
+          "errors": {
+            "NoSuchBucket": 404
+          },
+          "headers": [
+            "x-amz-create-session-mode",
+            "x-amz-server-side-encryption",
+            "x-amz-server-side-encryption-aws-kms-key-id",
+            "x-amz-server-side-encryption-bucket-key-enabled",
+            "x-amz-server-side-encryption-context"
+          ],
+          "http_code": 200,
+          "method": "GET",
+          "name": "CreateSession",
+          "path": "/{Bucket}",
+          "query_params": {},
+          "subresources": [
+            "session"
+          ],
+          "target": "bucket",
+          "uri": "/{Bucket}?session"
+        },
+        "DeleteBucket": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [
+            "x-amz-expected-bucket-owner"
+          ],
+          "http_code": 204,
+          "method": "DELETE",
+          "name": "DeleteBucket",
+          "path": "/{Bucket}",
+          "query_params": {},
+          "subresources": [],
+          "target": "bucket",
+          "uri": "/{Bucket}"
+        },
+        "DeleteBucketAnalyticsConfiguration": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [
+            "x-amz-expected-bucket-owner"
+          ],
+          "http_code": 204,
+          "method": "DELETE",
+          "name": "DeleteBucketAnalyticsConfiguration",
+          "path": "/{Bucket}",
+          "query_params": {
+            "id": true
+          },
+          "subresources": [
+            "analytics"
+          ],
+          "target": "bucket",
+          "uri": "/{Bucket}?analytics"
+        },
+        "DeleteBucketCors": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [
+            "x-amz-expected-bucket-owner"
+          ],
+          "http_code": 204,
+          "method": "DELETE",
+          "name": "DeleteBucketCors",
+          "path": "/{Bucket}",
+          "query_params": {},
+          "subresources": [
+            "cors"
+          ],
+          "target": "bucket",
+          "uri": "/{Bucket}?cors"
+        },
+        "DeleteBucketEncryption": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [
+            "x-amz-expected-bucket-owner"
+          ],
+          "http_code": 204,
+          "method": "DELETE",
+          "name": "DeleteBucketEncryption",
+          "path": "/{Bucket}",
+          "query_params": {},
+          "subresources": [
+            "encryption"
+          ],
+          "target": "bucket",
+          "uri": "/{Bucket}?encryption"
+        },
+        "DeleteBucketIntelligentTieringConfiguration": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [
+            "x-amz-expected-bucket-owner"
+          ],
+          "http_code": 204,
+          "method": "DELETE",
+          "name": "DeleteBucketIntelligentTieringConfiguration",
+          "path": "/{Bucket}",
+          "query_params": {
+            "id": true
+          },
+          "subresources": [
+            "intelligent-tiering"
+          ],
+          "target": "bucket",
+          "uri": "/{Bucket}?intelligent-tiering"
+        },
+        "DeleteBucketInventoryConfiguration": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [
+            "x-amz-expected-bucket-owner"
+          ],
+          "http_code": 204,
+          "method": "DELETE",
+          "name": "DeleteBucketInventoryConfiguration",
+          "path": "/{Bucket}",
+          "query_params": {
+            "id": true
+          },
+          "subresources": [
+            "inventory"
+          ],
+          "target": "bucket",
+          "uri": "/{Bucket}?inventory"
+        },
+        "DeleteBucketLifecycle": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [
+            "x-amz-expected-bucket-owner"
+          ],
+          "http_code": 204,
+          "method": "DELETE",
+          "name": "DeleteBucketLifecycle",
+          "path": "/{Bucket}",
+          "query_params": {},
+          "subresources": [
+            "lifecycle"
+          ],
+          "target": "bucket",
+          "uri": "/{Bucket}?lifecycle"
+        },
+        "DeleteBucketMetadataConfiguration": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [
+            "x-amz-expected-bucket-owner"
+          ],
+          "http_code": 204,
+          "method": "DELETE",
+          "name": "DeleteBucketMetadataConfiguration",
+          "path": "/{Bucket}",
+          "query_params": {},
+          "subresources": [
+            "metadataConfiguration"
+          ],
+          "target": "bucket",
+          "uri": "/{Bucket}?metadataConfiguration"
+        },
+        "DeleteBucketMetadataTableConfiguration": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [
+            "x-amz-expected-bucket-owner"
+          ],
+          "http_code": 204,
+          "method": "DELETE",
+          "name": "DeleteBucketMetadataTableConfiguration",
+          "path": "/{Bucket}",
+          "query_params": {},
+          "subresources": [
+            "metadataTable"
+          ],
+          "target": "bucket",
+          "uri": "/{Bucket}?metadataTable"
+        },
+        "DeleteBucketMetricsConfiguration": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [
+            "x-amz-expected-bucket-owner"
+          ],
+          "http_code": 204,
+          "method": "DELETE",
+          "name": "DeleteBucketMetricsConfiguration",
+          "path": "/{Bucket}",
+          "query_params": {
+            "id": true
+          },
+          "subresources": [
+            "metrics"
+          ],
+          "target": "bucket",
+          "uri": "/{Bucket}?metrics"
+        },
+        "DeleteBucketOwnershipControls": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [
+            "x-amz-expected-bucket-owner"
+          ],
+          "http_code": 204,
+          "method": "DELETE",
+          "name": "DeleteBucketOwnershipControls",
+          "path": "/{Bucket}",
+          "query_params": {},
+          "subresources": [
+            "ownershipControls"
+          ],
+          "target": "bucket",
+          "uri": "/{Bucket}?ownershipControls"
+        },
+        "DeleteBucketPolicy": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [
+            "x-amz-expected-bucket-owner"
+          ],
+          "http_code": 204,
+          "method": "DELETE",
+          "name": "DeleteBucketPolicy",
+          "path": "/{Bucket}",
+          "query_params": {},
+          "subresources": [
+            "policy"
+          ],
+          "target": "bucket",
+          "uri": "/{Bucket}?policy"
+        },
+        "DeleteBucketReplication": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [
+            "x-amz-expected-bucket-owner"
+          ],
+          "http_code": 204,
+          "method": "DELETE",
+          "name": "DeleteBucketReplication",
+          "path": "/{Bucket}",
+          "query_params": {},
+          "subresources": [
+            "replication"
+          ],
+          "target": "bucket",
+          "uri": "/{Bucket}?replication"
+        },
+        "DeleteBucketTagging": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [
+            "x-amz-expected-bucket-owner"
+          ],
+          "http_code": 204,
+          "method": "DELETE",
+          "name": "DeleteBucketTagging",
+          "path": "/{Bucket}",
+          "query_params": {},
+          "subresources": [
+            "tagging"
+          ],
+          "target": "bucket",
+          "uri": "/{Bucket}?tagging"
+        },
+        "DeleteBucketWebsite": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [
+            "x-amz-expected-bucket-owner"
+          ],
+          "http_code": 204,
+          "method": "DELETE",
+          "name": "DeleteBucketWebsite",
+          "path": "/{Bucket}",
+          "query_params": {},
+          "subresources": [
+            "website"
+          ],
+          "target": "bucket",
+          "uri": "/{Bucket}?website"
+        },
+        "DeleteObject": {
+          "conditional_headers": [
+            "If-Match",
+            "x-amz-if-match-last-modified-time",
+            "x-amz-if-match-size"
+          ],
+          "errors": {},
+          "headers": [
+            "If-Match",
+            "x-amz-bypass-governance-retention",
+            "x-amz-expected-bucket-owner",
+            "x-amz-if-match-last-modified-time",
+            "x-amz-if-match-size",
+            "x-amz-mfa",
+            "x-amz-request-payer"
+          ],
+          "http_code": 204,
+          "method": "DELETE",
+          "name": "DeleteObject",
+          "path": "/{Bucket}/{Key+}",
+          "query_params": {
+            "versionId": false
+          },
+          "subresources": [],
+          "target": "object",
+          "uri": "/{Bucket}/{Key+}?x-id=DeleteObject"
+        },
+        "DeleteObjectAnnotation": {
+          "conditional_headers": [
+            "x-amz-object-if-match"
+          ],
+          "errors": {
+            "NoSuchBucket": 404,
+            "NoSuchKey": 404
+          },
+          "headers": [
+            "x-amz-expected-bucket-owner",
+            "x-amz-object-if-match",
+            "x-amz-request-payer"
+          ],
+          "http_code": 204,
+          "method": "DELETE",
+          "name": "DeleteObjectAnnotation",
+          "path": "/{Bucket}/{Key+}",
+          "query_params": {
+            "annotationName": true,
+            "versionId": false
+          },
+          "subresources": [
+            "annotation"
+          ],
+          "target": "object",
+          "uri": "/{Bucket}/{Key+}?annotation"
+        },
+        "DeleteObjectTagging": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [
+            "x-amz-expected-bucket-owner"
+          ],
+          "http_code": 204,
+          "method": "DELETE",
+          "name": "DeleteObjectTagging",
+          "path": "/{Bucket}/{Key+}",
+          "query_params": {
+            "versionId": false
+          },
+          "subresources": [
+            "tagging"
+          ],
+          "target": "object",
+          "uri": "/{Bucket}/{Key+}?tagging"
+        },
+        "DeleteObjects": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [
+            "x-amz-bypass-governance-retention",
+            "x-amz-expected-bucket-owner",
+            "x-amz-mfa",
+            "x-amz-request-payer",
+            "x-amz-sdk-checksum-algorithm"
+          ],
+          "http_code": 200,
+          "method": "POST",
+          "name": "DeleteObjects",
+          "path": "/{Bucket}",
+          "query_params": {},
+          "subresources": [
+            "delete"
+          ],
+          "target": "bucket",
+          "uri": "/{Bucket}?delete"
+        },
+        "DeletePublicAccessBlock": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [
+            "x-amz-expected-bucket-owner"
+          ],
+          "http_code": 204,
+          "method": "DELETE",
+          "name": "DeletePublicAccessBlock",
+          "path": "/{Bucket}",
+          "query_params": {},
+          "subresources": [
+            "publicAccessBlock"
+          ],
+          "target": "bucket",
+          "uri": "/{Bucket}?publicAccessBlock"
+        },
+        "GetBucketAbac": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [
+            "x-amz-expected-bucket-owner"
+          ],
+          "http_code": 200,
+          "method": "GET",
+          "name": "GetBucketAbac",
+          "path": "/{Bucket}",
+          "query_params": {},
+          "subresources": [
+            "abac"
+          ],
+          "target": "bucket",
+          "uri": "/{Bucket}?abac"
+        },
+        "GetBucketAccelerateConfiguration": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [
+            "x-amz-expected-bucket-owner",
+            "x-amz-request-payer"
+          ],
+          "http_code": 200,
+          "method": "GET",
+          "name": "GetBucketAccelerateConfiguration",
+          "path": "/{Bucket}",
+          "query_params": {},
+          "subresources": [
+            "accelerate"
+          ],
+          "target": "bucket",
+          "uri": "/{Bucket}?accelerate"
+        },
+        "GetBucketAcl": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [
+            "x-amz-expected-bucket-owner"
+          ],
+          "http_code": 200,
+          "method": "GET",
+          "name": "GetBucketAcl",
+          "path": "/{Bucket}",
+          "query_params": {},
+          "subresources": [
+            "acl"
+          ],
+          "target": "bucket",
+          "uri": "/{Bucket}?acl"
+        },
+        "GetBucketAnalyticsConfiguration": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [
+            "x-amz-expected-bucket-owner"
+          ],
+          "http_code": 200,
+          "method": "GET",
+          "name": "GetBucketAnalyticsConfiguration",
+          "path": "/{Bucket}",
+          "query_params": {
+            "id": true
+          },
+          "subresources": [
+            "analytics"
+          ],
+          "target": "bucket",
+          "uri": "/{Bucket}?analytics&x-id=GetBucketAnalyticsConfiguration"
+        },
+        "GetBucketCors": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [
+            "x-amz-expected-bucket-owner"
+          ],
+          "http_code": 200,
+          "method": "GET",
+          "name": "GetBucketCors",
+          "path": "/{Bucket}",
+          "query_params": {},
+          "subresources": [
+            "cors"
+          ],
+          "target": "bucket",
+          "uri": "/{Bucket}?cors"
+        },
+        "GetBucketDefaultStorageClass": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [
+            "x-amz-expected-bucket-owner"
+          ],
+          "http_code": 200,
+          "method": "GET",
+          "name": "GetBucketDefaultStorageClass",
+          "path": "/{Bucket}",
+          "query_params": {},
+          "subresources": [
+            "default-storage-class"
+          ],
+          "target": "bucket",
+          "uri": "/{Bucket}?default-storage-class"
+        },
+        "GetBucketEncryption": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [
+            "x-amz-expected-bucket-owner"
+          ],
+          "http_code": 200,
+          "method": "GET",
+          "name": "GetBucketEncryption",
+          "path": "/{Bucket}",
+          "query_params": {},
+          "subresources": [
+            "encryption"
+          ],
+          "target": "bucket",
+          "uri": "/{Bucket}?encryption"
+        },
+        "GetBucketIntelligentTieringConfiguration": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [
+            "x-amz-expected-bucket-owner"
+          ],
+          "http_code": 200,
+          "method": "GET",
+          "name": "GetBucketIntelligentTieringConfiguration",
+          "path": "/{Bucket}",
+          "query_params": {
+            "id": true
+          },
+          "subresources": [
+            "intelligent-tiering"
+          ],
+          "target": "bucket",
+          "uri": "/{Bucket}?intelligent-tiering&x-id=GetBucketIntelligentTieringConfiguration"
+        },
+        "GetBucketInventoryConfiguration": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [
+            "x-amz-expected-bucket-owner"
+          ],
+          "http_code": 200,
+          "method": "GET",
+          "name": "GetBucketInventoryConfiguration",
+          "path": "/{Bucket}",
+          "query_params": {
+            "id": true
+          },
+          "subresources": [
+            "inventory"
+          ],
+          "target": "bucket",
+          "uri": "/{Bucket}?inventory&x-id=GetBucketInventoryConfiguration"
+        },
+        "GetBucketLifecycleConfiguration": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [
+            "x-amz-expected-bucket-owner"
+          ],
+          "http_code": 200,
+          "method": "GET",
+          "name": "GetBucketLifecycleConfiguration",
+          "path": "/{Bucket}",
+          "query_params": {},
+          "subresources": [
+            "lifecycle"
+          ],
+          "target": "bucket",
+          "uri": "/{Bucket}?lifecycle"
+        },
+        "GetBucketLocation": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [
+            "x-amz-expected-bucket-owner"
+          ],
+          "http_code": 200,
+          "method": "GET",
+          "name": "GetBucketLocation",
+          "path": "/{Bucket}",
+          "query_params": {},
+          "subresources": [
+            "location"
+          ],
+          "target": "bucket",
+          "uri": "/{Bucket}?location"
+        },
+        "GetBucketLogging": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [
+            "x-amz-expected-bucket-owner"
+          ],
+          "http_code": 200,
+          "method": "GET",
+          "name": "GetBucketLogging",
+          "path": "/{Bucket}",
+          "query_params": {},
+          "subresources": [
+            "logging"
+          ],
+          "target": "bucket",
+          "uri": "/{Bucket}?logging"
+        },
+        "GetBucketMetadataConfiguration": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [
+            "x-amz-expected-bucket-owner"
+          ],
+          "http_code": 200,
+          "method": "GET",
+          "name": "GetBucketMetadataConfiguration",
+          "path": "/{Bucket}",
+          "query_params": {},
+          "subresources": [
+            "metadataConfiguration"
+          ],
+          "target": "bucket",
+          "uri": "/{Bucket}?metadataConfiguration"
+        },
+        "GetBucketMetadataTableConfiguration": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [
+            "x-amz-expected-bucket-owner"
+          ],
+          "http_code": 200,
+          "method": "GET",
+          "name": "GetBucketMetadataTableConfiguration",
+          "path": "/{Bucket}",
+          "query_params": {},
+          "subresources": [
+            "metadataTable"
+          ],
+          "target": "bucket",
+          "uri": "/{Bucket}?metadataTable"
+        },
+        "GetBucketMetricsConfiguration": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [
+            "x-amz-expected-bucket-owner"
+          ],
+          "http_code": 200,
+          "method": "GET",
+          "name": "GetBucketMetricsConfiguration",
+          "path": "/{Bucket}",
+          "query_params": {
+            "id": true
+          },
+          "subresources": [
+            "metrics"
+          ],
+          "target": "bucket",
+          "uri": "/{Bucket}?metrics&x-id=GetBucketMetricsConfiguration"
+        },
+        "GetBucketNotificationConfiguration": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [
+            "x-amz-expected-bucket-owner"
+          ],
+          "http_code": 200,
+          "method": "GET",
+          "name": "GetBucketNotificationConfiguration",
+          "path": "/{Bucket}",
+          "query_params": {},
+          "subresources": [
+            "notification"
+          ],
+          "target": "bucket",
+          "uri": "/{Bucket}?notification"
+        },
+        "GetBucketOwnershipControls": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [
+            "x-amz-expected-bucket-owner"
+          ],
+          "http_code": 200,
+          "method": "GET",
+          "name": "GetBucketOwnershipControls",
+          "path": "/{Bucket}",
+          "query_params": {},
+          "subresources": [
+            "ownershipControls"
+          ],
+          "target": "bucket",
+          "uri": "/{Bucket}?ownershipControls"
+        },
+        "GetBucketPolicy": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [
+            "x-amz-expected-bucket-owner"
+          ],
+          "http_code": 200,
+          "method": "GET",
+          "name": "GetBucketPolicy",
+          "path": "/{Bucket}",
+          "query_params": {},
+          "subresources": [
+            "policy"
+          ],
+          "target": "bucket",
+          "uri": "/{Bucket}?policy"
+        },
+        "GetBucketPolicyStatus": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [
+            "x-amz-expected-bucket-owner"
+          ],
+          "http_code": 200,
+          "method": "GET",
+          "name": "GetBucketPolicyStatus",
+          "path": "/{Bucket}",
+          "query_params": {},
+          "subresources": [
+            "policyStatus"
+          ],
+          "target": "bucket",
+          "uri": "/{Bucket}?policyStatus"
+        },
+        "GetBucketReplication": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [
+            "x-amz-expected-bucket-owner"
+          ],
+          "http_code": 200,
+          "method": "GET",
+          "name": "GetBucketReplication",
+          "path": "/{Bucket}",
+          "query_params": {},
+          "subresources": [
+            "replication"
+          ],
+          "target": "bucket",
+          "uri": "/{Bucket}?replication"
+        },
+        "GetBucketRequestPayment": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [
+            "x-amz-expected-bucket-owner"
+          ],
+          "http_code": 200,
+          "method": "GET",
+          "name": "GetBucketRequestPayment",
+          "path": "/{Bucket}",
+          "query_params": {},
+          "subresources": [
+            "requestPayment"
+          ],
+          "target": "bucket",
+          "uri": "/{Bucket}?requestPayment"
+        },
+        "GetBucketTagging": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [
+            "x-amz-expected-bucket-owner"
+          ],
+          "http_code": 200,
+          "method": "GET",
+          "name": "GetBucketTagging",
+          "path": "/{Bucket}",
+          "query_params": {},
+          "subresources": [
+            "tagging"
+          ],
+          "target": "bucket",
+          "uri": "/{Bucket}?tagging"
+        },
+        "GetBucketVersioning": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [
+            "x-amz-expected-bucket-owner"
+          ],
+          "http_code": 200,
+          "method": "GET",
+          "name": "GetBucketVersioning",
+          "path": "/{Bucket}",
+          "query_params": {},
+          "subresources": [
+            "versioning"
+          ],
+          "target": "bucket",
+          "uri": "/{Bucket}?versioning"
+        },
+        "GetBucketWebsite": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [
+            "x-amz-expected-bucket-owner"
+          ],
+          "http_code": 200,
+          "method": "GET",
+          "name": "GetBucketWebsite",
+          "path": "/{Bucket}",
+          "query_params": {},
+          "subresources": [
+            "website"
+          ],
+          "target": "bucket",
+          "uri": "/{Bucket}?website"
+        },
+        "GetObject": {
+          "conditional_headers": [
+            "If-Match",
+            "If-Modified-Since",
+            "If-None-Match",
+            "If-Unmodified-Since"
+          ],
+          "errors": {
+            "InvalidObjectState": 403,
+            "NoSuchKey": 404
+          },
+          "headers": [
+            "If-Match",
+            "If-Modified-Since",
+            "If-None-Match",
+            "If-Unmodified-Since",
+            "Range",
+            "x-amz-checksum-mode",
+            "x-amz-expected-bucket-owner",
+            "x-amz-request-payer",
+            "x-amz-server-side-encryption-customer-algorithm",
+            "x-amz-server-side-encryption-customer-key",
+            "x-amz-server-side-encryption-customer-key-MD5"
+          ],
+          "http_code": 200,
+          "method": "GET",
+          "name": "GetObject",
+          "path": "/{Bucket}/{Key+}",
+          "query_params": {
+            "partNumber": false,
+            "response-cache-control": false,
+            "response-content-disposition": false,
+            "response-content-encoding": false,
+            "response-content-language": false,
+            "response-content-type": false,
+            "response-expires": false,
+            "versionId": false
+          },
+          "subresources": [],
+          "target": "object",
+          "uri": "/{Bucket}/{Key+}?x-id=GetObject"
+        },
+        "GetObjectAcl": {
+          "conditional_headers": [],
+          "errors": {
+            "NoSuchKey": 404
+          },
+          "headers": [
+            "x-amz-expected-bucket-owner",
+            "x-amz-request-payer"
+          ],
+          "http_code": 200,
+          "method": "GET",
+          "name": "GetObjectAcl",
+          "path": "/{Bucket}/{Key+}",
+          "query_params": {
+            "versionId": false
+          },
+          "subresources": [
+            "acl"
+          ],
+          "target": "object",
+          "uri": "/{Bucket}/{Key+}?acl"
+        },
+        "GetObjectAnnotation": {
+          "conditional_headers": [],
+          "errors": {
+            "NoSuchAnnotation": 404,
+            "NoSuchBucket": 404,
+            "NoSuchKey": 404
+          },
+          "headers": [
+            "x-amz-checksum-mode",
+            "x-amz-expected-bucket-owner",
+            "x-amz-request-payer"
+          ],
+          "http_code": 200,
+          "method": "GET",
+          "name": "GetObjectAnnotation",
+          "path": "/{Bucket}/{Key+}",
+          "query_params": {
+            "annotationName": true,
+            "versionId": false
+          },
+          "subresources": [
+            "annotation"
+          ],
+          "target": "object",
+          "uri": "/{Bucket}/{Key+}?annotation&x-id=GetObjectAnnotation"
+        },
+        "GetObjectAttributes": {
+          "conditional_headers": [],
+          "errors": {
+            "NoSuchKey": 404
+          },
+          "headers": [
+            "x-amz-expected-bucket-owner",
+            "x-amz-max-parts",
+            "x-amz-object-attributes",
+            "x-amz-part-number-marker",
+            "x-amz-request-payer",
+            "x-amz-server-side-encryption-customer-algorithm",
+            "x-amz-server-side-encryption-customer-key",
+            "x-amz-server-side-encryption-customer-key-MD5"
+          ],
+          "http_code": 200,
+          "method": "GET",
+          "name": "GetObjectAttributes",
+          "path": "/{Bucket}/{Key+}",
+          "query_params": {
+            "versionId": false
+          },
+          "subresources": [
+            "attributes"
+          ],
+          "target": "object",
+          "uri": "/{Bucket}/{Key+}?attributes"
+        },
+        "GetObjectLegalHold": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [
+            "x-amz-expected-bucket-owner",
+            "x-amz-request-payer"
+          ],
+          "http_code": 200,
+          "method": "GET",
+          "name": "GetObjectLegalHold",
+          "path": "/{Bucket}/{Key+}",
+          "query_params": {
+            "versionId": false
+          },
+          "subresources": [
+            "legal-hold"
+          ],
+          "target": "object",
+          "uri": "/{Bucket}/{Key+}?legal-hold"
+        },
+        "GetObjectLockConfiguration": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [
+            "x-amz-expected-bucket-owner"
+          ],
+          "http_code": 200,
+          "method": "GET",
+          "name": "GetObjectLockConfiguration",
+          "path": "/{Bucket}",
+          "query_params": {},
+          "subresources": [
+            "object-lock"
+          ],
+          "target": "bucket",
+          "uri": "/{Bucket}?object-lock"
+        },
+        "GetObjectRetention": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [
+            "x-amz-expected-bucket-owner",
+            "x-amz-request-payer"
+          ],
+          "http_code": 200,
+          "method": "GET",
+          "name": "GetObjectRetention",
+          "path": "/{Bucket}/{Key+}",
+          "query_params": {
+            "versionId": false
+          },
+          "subresources": [
+            "retention"
+          ],
+          "target": "object",
+          "uri": "/{Bucket}/{Key+}?retention"
+        },
+        "GetObjectTagging": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [
+            "x-amz-expected-bucket-owner",
+            "x-amz-request-payer"
+          ],
+          "http_code": 200,
+          "method": "GET",
+          "name": "GetObjectTagging",
+          "path": "/{Bucket}/{Key+}",
+          "query_params": {
+            "versionId": false
+          },
+          "subresources": [
+            "tagging"
+          ],
+          "target": "object",
+          "uri": "/{Bucket}/{Key+}?tagging"
+        },
+        "GetObjectTorrent": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [
+            "x-amz-expected-bucket-owner",
+            "x-amz-request-payer"
+          ],
+          "http_code": 200,
+          "method": "GET",
+          "name": "GetObjectTorrent",
+          "path": "/{Bucket}/{Key+}",
+          "query_params": {},
+          "subresources": [
+            "torrent"
+          ],
+          "target": "object",
+          "uri": "/{Bucket}/{Key+}?torrent"
+        },
+        "GetPart": {
+          "conditional_headers": [],
+          "errors": {
+            "InvalidObjectState": 403,
+            "NoSuchBucket": 404,
+            "NoSuchPart": 404,
+            "NoSuchUpload": 404
+          },
+          "headers": [
+            "Range",
+            "x-amz-checksum-mode",
+            "x-amz-expected-bucket-owner",
+            "x-amz-request-payer"
+          ],
+          "http_code": 200,
+          "method": "GET",
+          "name": "GetPart",
+          "path": "/{Bucket}/{Key+}",
+          "query_params": {
+            "partNumber": true,
+            "uploadId": true
+          },
+          "subresources": [
+            "part"
+          ],
+          "target": "object",
+          "uri": "/{Bucket}/{Key+}?part"
+        },
+        "GetPublicAccessBlock": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [
+            "x-amz-expected-bucket-owner"
+          ],
+          "http_code": 200,
+          "method": "GET",
+          "name": "GetPublicAccessBlock",
+          "path": "/{Bucket}",
+          "query_params": {},
+          "subresources": [
+            "publicAccessBlock"
+          ],
+          "target": "bucket",
+          "uri": "/{Bucket}?publicAccessBlock"
+        },
+        "HeadBucket": {
+          "conditional_headers": [],
+          "errors": {
+            "NotFound": null
+          },
+          "headers": [
+            "x-amz-expected-bucket-owner"
+          ],
+          "http_code": 200,
+          "method": "HEAD",
+          "name": "HeadBucket",
+          "path": "/{Bucket}",
+          "query_params": {},
+          "subresources": [],
+          "target": "bucket",
+          "uri": "/{Bucket}"
+        },
+        "HeadObject": {
+          "conditional_headers": [
+            "If-Match",
+            "If-Modified-Since",
+            "If-None-Match",
+            "If-Unmodified-Since"
+          ],
+          "errors": {
+            "NotFound": null
+          },
+          "headers": [
+            "If-Match",
+            "If-Modified-Since",
+            "If-None-Match",
+            "If-Unmodified-Since",
+            "Range",
+            "x-amz-checksum-mode",
+            "x-amz-expected-bucket-owner",
+            "x-amz-request-payer",
+            "x-amz-server-side-encryption-customer-algorithm",
+            "x-amz-server-side-encryption-customer-key",
+            "x-amz-server-side-encryption-customer-key-MD5"
+          ],
+          "http_code": 200,
+          "method": "HEAD",
+          "name": "HeadObject",
+          "path": "/{Bucket}/{Key+}",
+          "query_params": {
+            "partNumber": false,
+            "response-cache-control": false,
+            "response-content-disposition": false,
+            "response-content-encoding": false,
+            "response-content-language": false,
+            "response-content-type": false,
+            "response-expires": false,
+            "versionId": false
+          },
+          "subresources": [],
+          "target": "object",
+          "uri": "/{Bucket}/{Key+}"
+        },
+        "ListBucketAnalyticsConfigurations": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [
+            "x-amz-expected-bucket-owner"
+          ],
+          "http_code": 200,
+          "method": "GET",
+          "name": "ListBucketAnalyticsConfigurations",
+          "path": "/{Bucket}",
+          "query_params": {
+            "continuation-token": false
+          },
+          "subresources": [
+            "analytics"
+          ],
+          "target": "bucket",
+          "uri": "/{Bucket}?analytics&x-id=ListBucketAnalyticsConfigurations"
+        },
+        "ListBucketIntelligentTieringConfigurations": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [
+            "x-amz-expected-bucket-owner"
+          ],
+          "http_code": 200,
+          "method": "GET",
+          "name": "ListBucketIntelligentTieringConfigurations",
+          "path": "/{Bucket}",
+          "query_params": {
+            "continuation-token": false
+          },
+          "subresources": [
+            "intelligent-tiering"
+          ],
+          "target": "bucket",
+          "uri": "/{Bucket}?intelligent-tiering&x-id=ListBucketIntelligentTieringConfigurations"
+        },
+        "ListBucketInventoryConfigurations": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [
+            "x-amz-expected-bucket-owner"
+          ],
+          "http_code": 200,
+          "method": "GET",
+          "name": "ListBucketInventoryConfigurations",
+          "path": "/{Bucket}",
+          "query_params": {
+            "continuation-token": false
+          },
+          "subresources": [
+            "inventory"
+          ],
+          "target": "bucket",
+          "uri": "/{Bucket}?inventory&x-id=ListBucketInventoryConfigurations"
+        },
+        "ListBucketMetricsConfigurations": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [
+            "x-amz-expected-bucket-owner"
+          ],
+          "http_code": 200,
+          "method": "GET",
+          "name": "ListBucketMetricsConfigurations",
+          "path": "/{Bucket}",
+          "query_params": {
+            "continuation-token": false
+          },
+          "subresources": [
+            "metrics"
+          ],
+          "target": "bucket",
+          "uri": "/{Bucket}?metrics&x-id=ListBucketMetricsConfigurations"
+        },
+        "ListBuckets": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [],
+          "http_code": 200,
+          "method": "GET",
+          "name": "ListBuckets",
+          "path": "/",
+          "query_params": {
+            "bucket-region": false,
+            "continuation-token": false,
+            "max-buckets": false,
+            "prefix": false
+          },
+          "subresources": [],
+          "target": "service",
+          "uri": "/?x-id=ListBuckets"
+        },
+        "ListDirectoryBuckets": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [],
+          "http_code": 200,
+          "method": "GET",
+          "name": "ListDirectoryBuckets",
+          "path": "/",
+          "query_params": {
+            "continuation-token": false,
+            "max-directory-buckets": false
+          },
+          "subresources": [],
+          "target": "service",
+          "uri": "/?x-id=ListDirectoryBuckets"
+        },
+        "ListMultipartUploads": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [
+            "x-amz-expected-bucket-owner",
+            "x-amz-request-payer"
+          ],
+          "http_code": 200,
+          "method": "GET",
+          "name": "ListMultipartUploads",
+          "path": "/{Bucket}",
+          "query_params": {
+            "delimiter": false,
+            "encoding-type": false,
+            "key-marker": false,
+            "max-uploads": false,
+            "prefix": false,
+            "upload-id-marker": false
+          },
+          "subresources": [
+            "uploads"
+          ],
+          "target": "bucket",
+          "uri": "/{Bucket}?uploads"
+        },
+        "ListObjectAnnotations": {
+          "conditional_headers": [],
+          "errors": {
+            "InvalidPrefix": 400,
+            "NoSuchBucket": 404,
+            "NoSuchKey": 404
+          },
+          "headers": [
+            "x-amz-expected-bucket-owner",
+            "x-amz-request-payer"
+          ],
+          "http_code": 200,
+          "method": "GET",
+          "name": "ListObjectAnnotations",
+          "path": "/{Bucket}/{Key+}",
+          "query_params": {
+            "annotation-prefix": false,
+            "continuation-token": false,
+            "max-annotation-results": false,
+            "versionId": false
+          },
+          "subresources": [
+            "annotation"
+          ],
+          "target": "object",
+          "uri": "/{Bucket}/{Key+}?annotation&x-id=ListObjectAnnotations"
+        },
+        "ListObjectVersions": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [
+            "x-amz-expected-bucket-owner",
+            "x-amz-optional-object-attributes",
+            "x-amz-request-payer"
+          ],
+          "http_code": 200,
+          "method": "GET",
+          "name": "ListObjectVersions",
+          "path": "/{Bucket}",
+          "query_params": {
+            "delimiter": false,
+            "encoding-type": false,
+            "key-marker": false,
+            "max-keys": false,
+            "prefix": false,
+            "version-id-marker": false
+          },
+          "subresources": [
+            "versions"
+          ],
+          "target": "bucket",
+          "uri": "/{Bucket}?versions"
+        },
+        "ListObjects": {
+          "conditional_headers": [],
+          "errors": {
+            "NoSuchBucket": 404
+          },
+          "headers": [
+            "x-amz-expected-bucket-owner",
+            "x-amz-optional-object-attributes",
+            "x-amz-request-payer"
+          ],
+          "http_code": 200,
+          "method": "GET",
+          "name": "ListObjects",
+          "path": "/{Bucket}",
+          "query_params": {
+            "delimiter": false,
+            "encoding-type": false,
+            "marker": false,
+            "max-keys": false,
+            "prefix": false
+          },
+          "subresources": [],
+          "target": "bucket",
+          "uri": "/{Bucket}"
+        },
+        "ListObjectsV2": {
+          "conditional_headers": [],
+          "errors": {
+            "NoSuchBucket": 404
+          },
+          "headers": [
+            "x-amz-expected-bucket-owner",
+            "x-amz-optional-object-attributes",
+            "x-amz-request-payer"
+          ],
+          "http_code": 200,
+          "method": "GET",
+          "name": "ListObjectsV2",
+          "path": "/{Bucket}",
+          "query_params": {
+            "continuation-token": false,
+            "delimiter": false,
+            "encoding-type": false,
+            "fetch-owner": false,
+            "max-keys": false,
+            "prefix": false,
+            "start-after": false
+          },
+          "subresources": [
+            "list-type=2"
+          ],
+          "target": "bucket",
+          "uri": "/{Bucket}?list-type=2"
+        },
+        "ListParts": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [
+            "x-amz-expected-bucket-owner",
+            "x-amz-request-payer",
+            "x-amz-server-side-encryption-customer-algorithm",
+            "x-amz-server-side-encryption-customer-key",
+            "x-amz-server-side-encryption-customer-key-MD5"
+          ],
+          "http_code": 200,
+          "method": "GET",
+          "name": "ListParts",
+          "path": "/{Bucket}/{Key+}",
+          "query_params": {
+            "max-parts": false,
+            "part-number-marker": false,
+            "uploadId": true
+          },
+          "subresources": [],
+          "target": "object",
+          "uri": "/{Bucket}/{Key+}?x-id=ListParts"
+        },
+        "PutBucketAbac": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [
+            "Content-MD5",
+            "x-amz-expected-bucket-owner",
+            "x-amz-sdk-checksum-algorithm"
+          ],
+          "http_code": 200,
+          "method": "PUT",
+          "name": "PutBucketAbac",
+          "path": "/{Bucket}",
+          "query_params": {},
+          "subresources": [
+            "abac"
+          ],
+          "target": "bucket",
+          "uri": "/{Bucket}?abac"
+        },
+        "PutBucketAccelerateConfiguration": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [
+            "x-amz-expected-bucket-owner",
+            "x-amz-sdk-checksum-algorithm"
+          ],
+          "http_code": 200,
+          "method": "PUT",
+          "name": "PutBucketAccelerateConfiguration",
+          "path": "/{Bucket}",
+          "query_params": {},
+          "subresources": [
+            "accelerate"
+          ],
+          "target": "bucket",
+          "uri": "/{Bucket}?accelerate"
+        },
+        "PutBucketAcl": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [
+            "Content-MD5",
+            "x-amz-acl",
+            "x-amz-expected-bucket-owner",
+            "x-amz-grant-full-control",
+            "x-amz-grant-read",
+            "x-amz-grant-read-acp",
+            "x-amz-grant-write",
+            "x-amz-grant-write-acp",
+            "x-amz-sdk-checksum-algorithm"
+          ],
+          "http_code": 200,
+          "method": "PUT",
+          "name": "PutBucketAcl",
+          "path": "/{Bucket}",
+          "query_params": {},
+          "subresources": [
+            "acl"
+          ],
+          "target": "bucket",
+          "uri": "/{Bucket}?acl"
+        },
+        "PutBucketAnalyticsConfiguration": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [
+            "x-amz-expected-bucket-owner"
+          ],
+          "http_code": 200,
+          "method": "PUT",
+          "name": "PutBucketAnalyticsConfiguration",
+          "path": "/{Bucket}",
+          "query_params": {
+            "id": true
+          },
+          "subresources": [
+            "analytics"
+          ],
+          "target": "bucket",
+          "uri": "/{Bucket}?analytics"
+        },
+        "PutBucketCors": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [
+            "Content-MD5",
+            "x-amz-expected-bucket-owner",
+            "x-amz-sdk-checksum-algorithm"
+          ],
+          "http_code": 200,
+          "method": "PUT",
+          "name": "PutBucketCors",
+          "path": "/{Bucket}",
+          "query_params": {},
+          "subresources": [
+            "cors"
+          ],
+          "target": "bucket",
+          "uri": "/{Bucket}?cors"
+        },
+        "PutBucketDefaultStorageClass": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [
+            "Content-MD5",
+            "x-amz-expected-bucket-owner",
+            "x-amz-sdk-checksum-algorithm"
+          ],
+          "http_code": 200,
+          "method": "PUT",
+          "name": "PutBucketDefaultStorageClass",
+          "path": "/{Bucket}",
+          "query_params": {},
+          "subresources": [
+            "default-storage-class"
+          ],
+          "target": "bucket",
+          "uri": "/{Bucket}?default-storage-class"
+        },
+        "PutBucketEncryption": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [
+            "Content-MD5",
+            "x-amz-expected-bucket-owner",
+            "x-amz-sdk-checksum-algorithm"
+          ],
+          "http_code": 200,
+          "method": "PUT",
+          "name": "PutBucketEncryption",
+          "path": "/{Bucket}",
+          "query_params": {},
+          "subresources": [
+            "encryption"
+          ],
+          "target": "bucket",
+          "uri": "/{Bucket}?encryption"
+        },
+        "PutBucketIntelligentTieringConfiguration": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [
+            "x-amz-expected-bucket-owner"
+          ],
+          "http_code": 200,
+          "method": "PUT",
+          "name": "PutBucketIntelligentTieringConfiguration",
+          "path": "/{Bucket}",
+          "query_params": {
+            "id": true
+          },
+          "subresources": [
+            "intelligent-tiering"
+          ],
+          "target": "bucket",
+          "uri": "/{Bucket}?intelligent-tiering"
+        },
+        "PutBucketInventoryConfiguration": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [
+            "x-amz-expected-bucket-owner"
+          ],
+          "http_code": 200,
+          "method": "PUT",
+          "name": "PutBucketInventoryConfiguration",
+          "path": "/{Bucket}",
+          "query_params": {
+            "id": true
+          },
+          "subresources": [
+            "inventory"
+          ],
+          "target": "bucket",
+          "uri": "/{Bucket}?inventory"
+        },
+        "PutBucketLifecycleConfiguration": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [
+            "x-amz-expected-bucket-owner",
+            "x-amz-sdk-checksum-algorithm",
+            "x-amz-transition-default-minimum-object-size"
+          ],
+          "http_code": 200,
+          "method": "PUT",
+          "name": "PutBucketLifecycleConfiguration",
+          "path": "/{Bucket}",
+          "query_params": {},
+          "subresources": [
+            "lifecycle"
+          ],
+          "target": "bucket",
+          "uri": "/{Bucket}?lifecycle"
+        },
+        "PutBucketLogging": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [
+            "Content-MD5",
+            "x-amz-expected-bucket-owner",
+            "x-amz-sdk-checksum-algorithm"
+          ],
+          "http_code": 200,
+          "method": "PUT",
+          "name": "PutBucketLogging",
+          "path": "/{Bucket}",
+          "query_params": {},
+          "subresources": [
+            "logging"
+          ],
+          "target": "bucket",
+          "uri": "/{Bucket}?logging"
+        },
+        "PutBucketMetricsConfiguration": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [
+            "x-amz-expected-bucket-owner"
+          ],
+          "http_code": 200,
+          "method": "PUT",
+          "name": "PutBucketMetricsConfiguration",
+          "path": "/{Bucket}",
+          "query_params": {
+            "id": true
+          },
+          "subresources": [
+            "metrics"
+          ],
+          "target": "bucket",
+          "uri": "/{Bucket}?metrics"
+        },
+        "PutBucketNotificationConfiguration": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [
+            "x-amz-expected-bucket-owner",
+            "x-amz-skip-destination-validation"
+          ],
+          "http_code": 200,
+          "method": "PUT",
+          "name": "PutBucketNotificationConfiguration",
+          "path": "/{Bucket}",
+          "query_params": {},
+          "subresources": [
+            "notification"
+          ],
+          "target": "bucket",
+          "uri": "/{Bucket}?notification"
+        },
+        "PutBucketOwnershipControls": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [
+            "Content-MD5",
+            "x-amz-expected-bucket-owner",
+            "x-amz-sdk-checksum-algorithm"
+          ],
+          "http_code": 200,
+          "method": "PUT",
+          "name": "PutBucketOwnershipControls",
+          "path": "/{Bucket}",
+          "query_params": {},
+          "subresources": [
+            "ownershipControls"
+          ],
+          "target": "bucket",
+          "uri": "/{Bucket}?ownershipControls"
+        },
+        "PutBucketPolicy": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [
+            "Content-MD5",
+            "x-amz-confirm-remove-self-bucket-access",
+            "x-amz-expected-bucket-owner",
+            "x-amz-sdk-checksum-algorithm"
+          ],
+          "http_code": 200,
+          "method": "PUT",
+          "name": "PutBucketPolicy",
+          "path": "/{Bucket}",
+          "query_params": {},
+          "subresources": [
+            "policy"
+          ],
+          "target": "bucket",
+          "uri": "/{Bucket}?policy"
+        },
+        "PutBucketReplication": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [
+            "Content-MD5",
+            "x-amz-bucket-object-lock-token",
+            "x-amz-expected-bucket-owner",
+            "x-amz-sdk-checksum-algorithm"
+          ],
+          "http_code": 200,
+          "method": "PUT",
+          "name": "PutBucketReplication",
+          "path": "/{Bucket}",
+          "query_params": {},
+          "subresources": [
+            "replication"
+          ],
+          "target": "bucket",
+          "uri": "/{Bucket}?replication"
+        },
+        "PutBucketRequestPayment": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [
+            "Content-MD5",
+            "x-amz-expected-bucket-owner",
+            "x-amz-sdk-checksum-algorithm"
+          ],
+          "http_code": 200,
+          "method": "PUT",
+          "name": "PutBucketRequestPayment",
+          "path": "/{Bucket}",
+          "query_params": {},
+          "subresources": [
+            "requestPayment"
+          ],
+          "target": "bucket",
+          "uri": "/{Bucket}?requestPayment"
+        },
+        "PutBucketTagging": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [
+            "Content-MD5",
+            "x-amz-expected-bucket-owner",
+            "x-amz-sdk-checksum-algorithm"
+          ],
+          "http_code": 200,
+          "method": "PUT",
+          "name": "PutBucketTagging",
+          "path": "/{Bucket}",
+          "query_params": {},
+          "subresources": [
+            "tagging"
+          ],
+          "target": "bucket",
+          "uri": "/{Bucket}?tagging"
+        },
+        "PutBucketVersioning": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [
+            "Content-MD5",
+            "x-amz-expected-bucket-owner",
+            "x-amz-mfa",
+            "x-amz-sdk-checksum-algorithm"
+          ],
+          "http_code": 200,
+          "method": "PUT",
+          "name": "PutBucketVersioning",
+          "path": "/{Bucket}",
+          "query_params": {},
+          "subresources": [
+            "versioning"
+          ],
+          "target": "bucket",
+          "uri": "/{Bucket}?versioning"
+        },
+        "PutBucketWebsite": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [
+            "Content-MD5",
+            "x-amz-expected-bucket-owner",
+            "x-amz-sdk-checksum-algorithm"
+          ],
+          "http_code": 200,
+          "method": "PUT",
+          "name": "PutBucketWebsite",
+          "path": "/{Bucket}",
+          "query_params": {},
+          "subresources": [
+            "website"
+          ],
+          "target": "bucket",
+          "uri": "/{Bucket}?website"
+        },
+        "PutObject": {
+          "conditional_headers": [
+            "If-Match",
+            "If-None-Match"
+          ],
+          "errors": {
+            "EncryptionTypeMismatch": 400,
+            "InvalidRequest": 400,
+            "InvalidWriteOffset": 400,
+            "TooManyParts": 400
+          },
+          "headers": [
+            "Cache-Control",
+            "Content-Disposition",
+            "Content-Encoding",
+            "Content-Language",
+            "Content-Length",
+            "Content-MD5",
+            "Content-Type",
+            "Expires",
+            "If-Match",
+            "If-None-Match",
+            "x-amz-acl",
+            "x-amz-checksum-crc32",
+            "x-amz-checksum-crc32c",
+            "x-amz-checksum-crc64nvme",
+            "x-amz-checksum-md5",
+            "x-amz-checksum-sha1",
+            "x-amz-checksum-sha256",
+            "x-amz-checksum-sha512",
+            "x-amz-checksum-xxhash128",
+            "x-amz-checksum-xxhash3",
+            "x-amz-checksum-xxhash64",
+            "x-amz-expected-bucket-owner",
+            "x-amz-grant-full-control",
+            "x-amz-grant-read",
+            "x-amz-grant-read-acp",
+            "x-amz-grant-write-acp",
+            "x-amz-object-lock-event-hold",
+            "x-amz-object-lock-event-hold-duration-days",
+            "x-amz-object-lock-event-hold-duration-years",
+            "x-amz-object-lock-legal-hold",
+            "x-amz-object-lock-mode",
+            "x-amz-object-lock-retain-until-date",
+            "x-amz-request-payer",
+            "x-amz-sdk-checksum-algorithm",
+            "x-amz-server-side-encryption",
+            "x-amz-server-side-encryption-aws-kms-key-id",
+            "x-amz-server-side-encryption-bucket-key-enabled",
+            "x-amz-server-side-encryption-context",
+            "x-amz-server-side-encryption-customer-algorithm",
+            "x-amz-server-side-encryption-customer-key",
+            "x-amz-server-side-encryption-customer-key-MD5",
+            "x-amz-storage-class",
+            "x-amz-tagging",
+            "x-amz-website-redirect-location",
+            "x-amz-write-offset-bytes"
+          ],
+          "http_code": 200,
+          "method": "PUT",
+          "name": "PutObject",
+          "path": "/{Bucket}/{Key+}",
+          "query_params": {},
+          "subresources": [],
+          "target": "object",
+          "uri": "/{Bucket}/{Key+}?x-id=PutObject"
+        },
+        "PutObjectAcl": {
+          "conditional_headers": [],
+          "errors": {
+            "NoSuchKey": 404
+          },
+          "headers": [
+            "Content-MD5",
+            "x-amz-acl",
+            "x-amz-expected-bucket-owner",
+            "x-amz-grant-full-control",
+            "x-amz-grant-read",
+            "x-amz-grant-read-acp",
+            "x-amz-grant-write",
+            "x-amz-grant-write-acp",
+            "x-amz-request-payer",
+            "x-amz-sdk-checksum-algorithm"
+          ],
+          "http_code": 200,
+          "method": "PUT",
+          "name": "PutObjectAcl",
+          "path": "/{Bucket}/{Key+}",
+          "query_params": {
+            "versionId": false
+          },
+          "subresources": [
+            "acl"
+          ],
+          "target": "object",
+          "uri": "/{Bucket}/{Key+}?acl"
+        },
+        "PutObjectAnnotation": {
+          "conditional_headers": [
+            "x-amz-object-if-match"
+          ],
+          "errors": {
+            "AnnotationLimitExceeded": 400,
+            "AnnotationNameTooLong": 400,
+            "InvalidAnnotationName": 400,
+            "InvalidRequest": 400,
+            "NoSuchBucket": 404,
+            "NoSuchKey": 404,
+            "UnsupportedMediaType": 415
+          },
+          "headers": [
+            "Content-MD5",
+            "x-amz-checksum-crc32",
+            "x-amz-checksum-crc32c",
+            "x-amz-checksum-crc64nvme",
+            "x-amz-checksum-md5",
+            "x-amz-checksum-sha1",
+            "x-amz-checksum-sha256",
+            "x-amz-checksum-sha512",
+            "x-amz-checksum-xxhash128",
+            "x-amz-checksum-xxhash3",
+            "x-amz-checksum-xxhash64",
+            "x-amz-expected-bucket-owner",
+            "x-amz-object-if-match",
+            "x-amz-request-payer",
+            "x-amz-sdk-checksum-algorithm"
+          ],
+          "http_code": 200,
+          "method": "PUT",
+          "name": "PutObjectAnnotation",
+          "path": "/{Bucket}/{Key+}",
+          "query_params": {
+            "annotationName": true,
+            "versionId": false
+          },
+          "subresources": [
+            "annotation"
+          ],
+          "target": "object",
+          "uri": "/{Bucket}/{Key+}?annotation"
+        },
+        "PutObjectLegalHold": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [
+            "Content-MD5",
+            "x-amz-expected-bucket-owner",
+            "x-amz-request-payer",
+            "x-amz-sdk-checksum-algorithm"
+          ],
+          "http_code": 200,
+          "method": "PUT",
+          "name": "PutObjectLegalHold",
+          "path": "/{Bucket}/{Key+}",
+          "query_params": {
+            "versionId": false
+          },
+          "subresources": [
+            "legal-hold"
+          ],
+          "target": "object",
+          "uri": "/{Bucket}/{Key+}?legal-hold"
+        },
+        "PutObjectLockConfiguration": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [
+            "Content-MD5",
+            "x-amz-bucket-object-lock-token",
+            "x-amz-expected-bucket-owner",
+            "x-amz-request-payer",
+            "x-amz-sdk-checksum-algorithm"
+          ],
+          "http_code": 200,
+          "method": "PUT",
+          "name": "PutObjectLockConfiguration",
+          "path": "/{Bucket}",
+          "query_params": {},
+          "subresources": [
+            "object-lock"
+          ],
+          "target": "bucket",
+          "uri": "/{Bucket}?object-lock"
+        },
+        "PutObjectRetention": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [
+            "Content-MD5",
+            "x-amz-bypass-governance-retention",
+            "x-amz-expected-bucket-owner",
+            "x-amz-request-payer",
+            "x-amz-sdk-checksum-algorithm"
+          ],
+          "http_code": 200,
+          "method": "PUT",
+          "name": "PutObjectRetention",
+          "path": "/{Bucket}/{Key+}",
+          "query_params": {
+            "versionId": false
+          },
+          "subresources": [
+            "retention"
+          ],
+          "target": "object",
+          "uri": "/{Bucket}/{Key+}?retention"
+        },
+        "PutObjectTagging": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [
+            "Content-MD5",
+            "x-amz-expected-bucket-owner",
+            "x-amz-request-payer",
+            "x-amz-sdk-checksum-algorithm"
+          ],
+          "http_code": 200,
+          "method": "PUT",
+          "name": "PutObjectTagging",
+          "path": "/{Bucket}/{Key+}",
+          "query_params": {
+            "versionId": false
+          },
+          "subresources": [
+            "tagging"
+          ],
+          "target": "object",
+          "uri": "/{Bucket}/{Key+}?tagging"
+        },
+        "PutPublicAccessBlock": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [
+            "Content-MD5",
+            "x-amz-expected-bucket-owner",
+            "x-amz-sdk-checksum-algorithm"
+          ],
+          "http_code": 200,
+          "method": "PUT",
+          "name": "PutPublicAccessBlock",
+          "path": "/{Bucket}",
+          "query_params": {},
+          "subresources": [
+            "publicAccessBlock"
+          ],
+          "target": "bucket",
+          "uri": "/{Bucket}?publicAccessBlock"
+        },
+        "RenameObject": {
+          "conditional_headers": [
+            "If-Match",
+            "If-Modified-Since",
+            "If-None-Match",
+            "If-Unmodified-Since",
+            "x-amz-rename-source-if-match",
+            "x-amz-rename-source-if-modified-since",
+            "x-amz-rename-source-if-none-match",
+            "x-amz-rename-source-if-unmodified-since"
+          ],
+          "errors": {
+            "IdempotencyParameterMismatch": 400
+          },
+          "headers": [
+            "If-Match",
+            "If-Modified-Since",
+            "If-None-Match",
+            "If-Unmodified-Since",
+            "x-amz-client-token",
+            "x-amz-rename-source",
+            "x-amz-rename-source-if-match",
+            "x-amz-rename-source-if-modified-since",
+            "x-amz-rename-source-if-none-match",
+            "x-amz-rename-source-if-unmodified-since"
+          ],
+          "http_code": 200,
+          "method": "PUT",
+          "name": "RenameObject",
+          "path": "/{Bucket}/{Key+}",
+          "query_params": {},
+          "subresources": [
+            "renameObject"
+          ],
+          "target": "object",
+          "uri": "/{Bucket}/{Key+}?renameObject"
+        },
+        "RestoreObject": {
+          "conditional_headers": [],
+          "errors": {
+            "ObjectAlreadyInActiveTierError": 403
+          },
+          "headers": [
+            "x-amz-expected-bucket-owner",
+            "x-amz-request-payer",
+            "x-amz-sdk-checksum-algorithm"
+          ],
+          "http_code": 200,
+          "method": "POST",
+          "name": "RestoreObject",
+          "path": "/{Bucket}/{Key+}",
+          "query_params": {
+            "versionId": false
+          },
+          "subresources": [
+            "restore"
+          ],
+          "target": "object",
+          "uri": "/{Bucket}/{Key+}?restore"
+        },
+        "SelectObjectContent": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [
+            "x-amz-expected-bucket-owner",
+            "x-amz-server-side-encryption-customer-algorithm",
+            "x-amz-server-side-encryption-customer-key",
+            "x-amz-server-side-encryption-customer-key-MD5"
+          ],
+          "http_code": 200,
+          "method": "POST",
+          "name": "SelectObjectContent",
+          "path": "/{Bucket}/{Key+}",
+          "query_params": {},
+          "subresources": [
+            "select",
+            "select-type=2"
+          ],
+          "target": "object",
+          "uri": "/{Bucket}/{Key+}?select&select-type=2"
+        },
+        "UpdateBucketMetadataAnnotationTableConfiguration": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [
+            "Content-MD5",
+            "x-amz-expected-bucket-owner",
+            "x-amz-sdk-checksum-algorithm"
+          ],
+          "http_code": 200,
+          "method": "PUT",
+          "name": "UpdateBucketMetadataAnnotationTableConfiguration",
+          "path": "/{Bucket}",
+          "query_params": {},
+          "subresources": [
+            "metadataAnnotationTable"
+          ],
+          "target": "bucket",
+          "uri": "/{Bucket}?metadataAnnotationTable"
+        },
+        "UpdateBucketMetadataInventoryTableConfiguration": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [
+            "Content-MD5",
+            "x-amz-expected-bucket-owner",
+            "x-amz-sdk-checksum-algorithm"
+          ],
+          "http_code": 200,
+          "method": "PUT",
+          "name": "UpdateBucketMetadataInventoryTableConfiguration",
+          "path": "/{Bucket}",
+          "query_params": {},
+          "subresources": [
+            "metadataInventoryTable"
+          ],
+          "target": "bucket",
+          "uri": "/{Bucket}?metadataInventoryTable"
+        },
+        "UpdateBucketMetadataJournalTableConfiguration": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [
+            "Content-MD5",
+            "x-amz-expected-bucket-owner",
+            "x-amz-sdk-checksum-algorithm"
+          ],
+          "http_code": 200,
+          "method": "PUT",
+          "name": "UpdateBucketMetadataJournalTableConfiguration",
+          "path": "/{Bucket}",
+          "query_params": {},
+          "subresources": [
+            "metadataJournalTable"
+          ],
+          "target": "bucket",
+          "uri": "/{Bucket}?metadataJournalTable"
+        },
+        "UpdateObjectEncryption": {
+          "conditional_headers": [],
+          "errors": {
+            "AccessDenied": 403,
+            "InvalidRequest": 400,
+            "NoSuchKey": 404
+          },
+          "headers": [
+            "Content-MD5",
+            "x-amz-expected-bucket-owner",
+            "x-amz-request-payer",
+            "x-amz-sdk-checksum-algorithm"
+          ],
+          "http_code": 200,
+          "method": "PUT",
+          "name": "UpdateObjectEncryption",
+          "path": "/{Bucket}/{Key+}",
+          "query_params": {
+            "versionId": false
+          },
+          "subresources": [
+            "encryption"
+          ],
+          "target": "object",
+          "uri": "/{Bucket}/{Key+}?encryption"
+        },
+        "UploadPart": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [
+            "Content-Length",
+            "Content-MD5",
+            "x-amz-checksum-crc32",
+            "x-amz-checksum-crc32c",
+            "x-amz-checksum-crc64nvme",
+            "x-amz-checksum-md5",
+            "x-amz-checksum-sha1",
+            "x-amz-checksum-sha256",
+            "x-amz-checksum-sha512",
+            "x-amz-checksum-xxhash128",
+            "x-amz-checksum-xxhash3",
+            "x-amz-checksum-xxhash64",
+            "x-amz-expected-bucket-owner",
+            "x-amz-request-payer",
+            "x-amz-sdk-checksum-algorithm",
+            "x-amz-server-side-encryption-customer-algorithm",
+            "x-amz-server-side-encryption-customer-key",
+            "x-amz-server-side-encryption-customer-key-MD5"
+          ],
+          "http_code": 200,
+          "method": "PUT",
+          "name": "UploadPart",
+          "path": "/{Bucket}/{Key+}",
+          "query_params": {
+            "partNumber": true,
+            "uploadId": true
+          },
+          "subresources": [],
+          "target": "object",
+          "uri": "/{Bucket}/{Key+}?x-id=UploadPart"
+        },
+        "UploadPartCopy": {
+          "conditional_headers": [
+            "x-amz-copy-source-if-match",
+            "x-amz-copy-source-if-modified-since",
+            "x-amz-copy-source-if-none-match",
+            "x-amz-copy-source-if-unmodified-since"
+          ],
+          "errors": {},
+          "headers": [
+            "x-amz-copy-source",
+            "x-amz-copy-source-if-match",
+            "x-amz-copy-source-if-modified-since",
+            "x-amz-copy-source-if-none-match",
+            "x-amz-copy-source-if-unmodified-since",
+            "x-amz-copy-source-range",
+            "x-amz-copy-source-server-side-encryption-customer-algorithm",
+            "x-amz-copy-source-server-side-encryption-customer-key",
+            "x-amz-copy-source-server-side-encryption-customer-key-MD5",
+            "x-amz-expected-bucket-owner",
+            "x-amz-request-payer",
+            "x-amz-server-side-encryption-customer-algorithm",
+            "x-amz-server-side-encryption-customer-key",
+            "x-amz-server-side-encryption-customer-key-MD5",
+            "x-amz-source-expected-bucket-owner"
+          ],
+          "http_code": 200,
+          "method": "PUT",
+          "name": "UploadPartCopy",
+          "path": "/{Bucket}/{Key+}",
+          "query_params": {
+            "partNumber": true,
+            "uploadId": true
+          },
+          "subresources": [],
+          "target": "object",
+          "uri": "/{Bucket}/{Key+}?x-id=UploadPartCopy"
+        },
+        "WriteGetObjectResponse": {
+          "conditional_headers": [],
+          "errors": {},
+          "headers": [
+            "Content-Length",
+            "x-amz-fwd-error-code",
+            "x-amz-fwd-error-message",
+            "x-amz-fwd-header-Cache-Control",
+            "x-amz-fwd-header-Content-Disposition",
+            "x-amz-fwd-header-Content-Encoding",
+            "x-amz-fwd-header-Content-Language",
+            "x-amz-fwd-header-Content-Range",
+            "x-amz-fwd-header-Content-Type",
+            "x-amz-fwd-header-ETag",
+            "x-amz-fwd-header-Expires",
+            "x-amz-fwd-header-Last-Modified",
+            "x-amz-fwd-header-accept-ranges",
+            "x-amz-fwd-header-x-amz-checksum-crc32",
+            "x-amz-fwd-header-x-amz-checksum-crc32c",
+            "x-amz-fwd-header-x-amz-checksum-crc64nvme",
+            "x-amz-fwd-header-x-amz-checksum-md5",
+            "x-amz-fwd-header-x-amz-checksum-sha1",
+            "x-amz-fwd-header-x-amz-checksum-sha256",
+            "x-amz-fwd-header-x-amz-checksum-sha512",
+            "x-amz-fwd-header-x-amz-checksum-xxhash128",
+            "x-amz-fwd-header-x-amz-checksum-xxhash3",
+            "x-amz-fwd-header-x-amz-checksum-xxhash64",
+            "x-amz-fwd-header-x-amz-delete-marker",
+            "x-amz-fwd-header-x-amz-expiration",
+            "x-amz-fwd-header-x-amz-missing-meta",
+            "x-amz-fwd-header-x-amz-mp-parts-count",
+            "x-amz-fwd-header-x-amz-object-lock-legal-hold",
+            "x-amz-fwd-header-x-amz-object-lock-mode",
+            "x-amz-fwd-header-x-amz-object-lock-retain-until-date",
+            "x-amz-fwd-header-x-amz-replication-status",
+            "x-amz-fwd-header-x-amz-request-charged",
+            "x-amz-fwd-header-x-amz-restore",
+            "x-amz-fwd-header-x-amz-server-side-encryption",
+            "x-amz-fwd-header-x-amz-server-side-encryption-aws-kms-key-id",
+            "x-amz-fwd-header-x-amz-server-side-encryption-bucket-key-enabled",
+            "x-amz-fwd-header-x-amz-server-side-encryption-customer-algorithm",
+            "x-amz-fwd-header-x-amz-server-side-encryption-customer-key-MD5",
+            "x-amz-fwd-header-x-amz-storage-class",
+            "x-amz-fwd-header-x-amz-tagging-count",
+            "x-amz-fwd-header-x-amz-version-id",
+            "x-amz-fwd-status",
+            "x-amz-request-route",
+            "x-amz-request-token"
+          ],
+          "http_code": 200,
+          "method": "POST",
+          "name": "WriteGetObjectResponse",
+          "path": "/WriteGetObjectResponse",
+          "query_params": {},
+          "subresources": [],
+          "target": "service",
+          "uri": "/WriteGetObjectResponse"
+        }
+      },
+      "protocol": "restXml",
+      "repo_path": "models/s3/service/2006-03-01/s3-2006-03-01.json",
+      "service_id": "com.amazonaws.s3#AmazonS3",
+      "version": "2006-03-01"
+    },
+    "sts": {
+      "operation_count": 15,
+      "operations": {
+        "AssumeRole": {
+          "errors": {
+            "ExpiredTokenException": 400,
+            "InvalidContextAssertion": 400,
+            "MalformedPolicyDocument": 400,
+            "PackedPolicyTooLarge": 400,
+            "RegionDisabledException": 403
+          },
+          "name": "AssumeRole",
+          "required_inputs": [
+            "RoleArn",
+            "RoleSessionName"
+          ]
+        },
+        "AssumeRoleWithSAML": {
+          "errors": {
+            "ExpiredTokenException": 400,
+            "IDPRejectedClaim": 403,
+            "InvalidIdentityToken": 400,
+            "MalformedPolicyDocument": 400,
+            "PackedPolicyTooLarge": 400,
+            "RegionDisabledException": 403
+          },
+          "name": "AssumeRoleWithSAML",
+          "required_inputs": [
+            "PrincipalArn",
+            "RoleArn",
+            "SAMLAssertion"
+          ]
+        },
+        "AssumeRoleWithWebIdentity": {
+          "errors": {
+            "ExpiredTokenException": 400,
+            "IDPCommunicationError": 400,
+            "IDPRejectedClaim": 403,
+            "InvalidIdentityToken": 400,
+            "MalformedPolicyDocument": 400,
+            "PackedPolicyTooLarge": 400,
+            "RegionDisabledException": 403
+          },
+          "name": "AssumeRoleWithWebIdentity",
+          "required_inputs": [
+            "RoleArn",
+            "WebIdentityToken"
+          ]
+        },
+        "AssumeRoot": {
+          "errors": {
+            "ExpiredTokenException": 400,
+            "RegionDisabledException": 403
+          },
+          "name": "AssumeRoot",
+          "required_inputs": [
+            "TargetPrincipal",
+            "TaskPolicyArn"
+          ]
+        },
+        "DecodeAuthorizationMessage": {
+          "errors": {
+            "InvalidAuthorizationMessageException": 400
+          },
+          "name": "DecodeAuthorizationMessage",
+          "required_inputs": [
+            "EncodedMessage"
+          ]
+        },
+        "GetAccessKeyInfo": {
+          "errors": {},
+          "name": "GetAccessKeyInfo",
+          "required_inputs": [
+            "AccessKeyId"
+          ]
+        },
+        "GetCallerIdentity": {
+          "errors": {},
+          "name": "GetCallerIdentity",
+          "required_inputs": []
+        },
+        "GetCertificate": {
+          "errors": {
+            "MalformedCertificateSigningRequestException": 400,
+            "RegionalSignerUnavailableException": 404,
+            "SignerNotConfiguredException": 404
+          },
+          "name": "GetCertificate",
+          "required_inputs": [
+            "CertificateSigningRequest"
+          ]
+        },
+        "GetDelegatedAccessToken": {
+          "errors": {
+            "ExpiredTradeInTokenException": 400,
+            "PackedPolicyTooLarge": 400,
+            "RegionDisabledException": 403
+          },
+          "name": "GetDelegatedAccessToken",
+          "required_inputs": [
+            "TradeInToken"
+          ]
+        },
+        "GetFederationToken": {
+          "errors": {
+            "MalformedPolicyDocument": 400,
+            "PackedPolicyTooLarge": 400,
+            "RegionDisabledException": 403
+          },
+          "name": "GetFederationToken",
+          "required_inputs": [
+            "Name"
+          ]
+        },
+        "GetScopedCredentials": {
+          "errors": {
+            "InsufficientSessionLifetime": 400,
+            "InvalidSubjectCredentials": 400,
+            "MalformedPolicyDocument": 400,
+            "PackedPolicyTooLarge": 400
+          },
+          "name": "GetScopedCredentials",
+          "required_inputs": []
+        },
+        "GetSessionToken": {
+          "errors": {
+            "RegionDisabledException": 403
+          },
+          "name": "GetSessionToken",
+          "required_inputs": []
+        },
+        "GetTrustBundles": {
+          "errors": {
+            "ResourceNotFoundException": 404
+          },
+          "name": "GetTrustBundles",
+          "required_inputs": [
+            "ProviderArn"
+          ]
+        },
+        "GetWebIdentityToken": {
+          "errors": {
+            "JWTPayloadSizeExceededException": 400,
+            "OutboundWebIdentityFederationDisabledException": 403,
+            "RegionalSignerUnavailableException": 404,
+            "SessionDurationEscalationException": 403,
+            "SignerNotConfiguredException": 404
+          },
+          "name": "GetWebIdentityToken",
+          "required_inputs": [
+            "Audience",
+            "SigningAlgorithm"
+          ]
+        },
+        "IssueWorkloadIdentityContext": {
+          "errors": {
+            "InvalidAttestationDocument": 400,
+            "InvalidWorkloadIdentityConfiguration": 400
+          },
+          "name": "IssueWorkloadIdentityContext",
+          "required_inputs": [
+            "AttestationDocument"
+          ]
+        }
+      },
+      "protocol": "awsQuery",
+      "repo_path": "models/sts/service/2011-06-15/sts-2011-06-15.json",
+      "service_id": "com.amazonaws.sts#AWSSecurityTokenServiceV20110615",
+      "version": "2011-06-15"
+    }
+  },
+  "source": {
+    "commit_date": "2026-12-08T19:03:31Z",
+    "commit_sha": "8f2baf9e71af5891fb864286b42f19c4ad93a44a",
+    "ref": "main",
+    "repo": "aws/api-models-aws"
+  }
+}

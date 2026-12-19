@@ -5,6 +5,9 @@ setup(
     name='s3tests',
     version='0.0.1',
     packages=find_packages(),
+    package_data={
+        's3tests.smithy': ['aws_models_snapshot.json'],
+    },
 
     author='Tommi Virtanen',
     author_email='tommi.virtanen@dreamhost.com',
