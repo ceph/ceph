@@ -3798,6 +3798,8 @@ void PeeringState::proc_master_log(
 
   const pg_log_entry_t* head_log_entry = nullptr;
   bool invalidate_stats = false;
+  // the stats of a peer at olog.head are taken instead of those of 'from'
+  bool stats_from_peer_at_head = false;
 
   // For partial writes we may be able to keep some of the divergent entries
   if (pool.info.allows_ecoptimizations() && (olog.head < pg_log.get_head())) {
@@ -3932,6 +3934,7 @@ void PeeringState::proc_master_log(
             head_log_entry->is_written_shard(pool.info.get_relative_shard(shard.shard))))) {
         oinfo.stats = my_info.stats;
         invalidate_stats = false;
+        stats_from_peer_at_head = true;
         psdout(10) << "keeping stats for " << shard
                    << " (wanted last update: " << olog.head
                    << ", stats version: " << my_info.stats.version
@@ -3959,6 +3962,13 @@ void PeeringState::proc_master_log(
     }
   }
 
+  // merge_log() replaces our stats with the stats of the shard we take the
+  // log from. Remember our own values of the members it may have to keep
+  // (a default constructed pg_stat_t, so that nothing is allocated).
+  pg_stat_t own_stats;
+  own_stats.version = info.stats.version;
+  own_stats.copy_primary_maintained_stats(info.stats);
+
   // merge log into our own log to build master log.  no need to
   // make any adjustments to their missing map; we are taking their
   // log to be authoritative (i.e., their entries are by definitely
@@ -3970,6 +3980,22 @@ void PeeringState::proc_master_log(
       (!head_log_entry ||
        !head_log_entry->is_written_shard(pool.info.get_relative_shard(from.shard))))){
     invalidate_stats = true;
+  }
+
+  // The stats we have just taken are known to be stale (e.g. those of a
+  // nonprimary shard that partial writes skipped). The forced scrub that
+  // follows fixes the object and byte counts, but not the members only
+  // the primary maintains. Keep our own values of these if our stats are
+  // more recent. Not if the stats of a peer at olog.head were taken: they
+  // are correct, while ours may include entries that are rolled back.
+  if (invalidate_stats && info.last_backfill.is_max() &&
+      !stats_from_peer_at_head &&
+      own_stats.version > info.stats.version) {
+    psdout(10) << "keeping own primary maintained stats"
+	       << " (own stats version " << own_stats.version
+	       << ", taken stats version " << info.stats.version << ")"
+	       << dendl;
+    info.stats.copy_primary_maintained_stats(own_stats);
   }
 
   info.stats.stats_invalid |= invalidate_stats;
