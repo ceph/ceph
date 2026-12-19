@@ -1110,6 +1110,35 @@ TEST(LibCephFS, StatfsQuota) {
   ceph_shutdown(cmount);
 }
 
+TEST(LibCephFS, StatfsNoClientQuota) {
+  struct ceph_mount_info *cmount;
+  ASSERT_EQ(ceph_create(&cmount, NULL), 0);
+  ASSERT_EQ(ceph_conf_read_file(cmount, NULL), 0);
+  ASSERT_EQ(0, ceph_conf_parse_env(cmount, NULL));
+  ASSERT_EQ(0, ceph_conf_set(cmount, "client_quota", "false"));
+  ASSERT_EQ(ceph_mount(cmount, NULL), 0);
+
+  char dir[64], file[128];
+  sprintf(dir, "statfs_noquota_dir_%d", getpid());
+  sprintf(file, "%s/file", dir);
+  ASSERT_EQ(0, ceph_mkdir(cmount, dir, 0777));
+  // a quota on the directory must not matter with client_quota disabled
+  ASSERT_EQ(0, ceph_setxattr(cmount, dir, "ceph.quota.max_bytes", "1G", 2, 0));
+  int fd = ceph_open(cmount, file, O_CREAT|O_RDWR, 0666);
+  ASSERT_GT(fd, 0);
+  ceph_close(cmount, fd);
+
+  struct statvfs stvbuf;
+  ASSERT_EQ(0, ceph_statfs(cmount, "/", &stvbuf));
+  ASSERT_GT(stvbuf.f_files, 0u);
+  ASSERT_EQ(0, ceph_statfs(cmount, file, &stvbuf));
+  ASSERT_GT(stvbuf.f_files, 0u);
+
+  ASSERT_EQ(0, ceph_unlink(cmount, file));
+  ASSERT_EQ(0, ceph_rmdir(cmount, dir));
+  ceph_shutdown(cmount);
+}
+
 TEST(LibCephFS, Symlinks) {
   struct ceph_mount_info *cmount;
   ASSERT_EQ(ceph_create(&cmount, NULL), 0);
