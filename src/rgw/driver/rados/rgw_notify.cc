@@ -65,6 +65,7 @@ auto make_stack_allocator() {
 }
 
 const std::string Q_LIST_OBJECT_NAME = "queues_list_object";
+constexpr auto stale_reservations_period = std::chrono::seconds(120); // 120s
 
 struct PublishCommitCompleteArg {
     PublishCommitCompleteArg(const std::string& _queue_name, CephContext* _cct)
@@ -95,7 +96,6 @@ class Manager : public DoutPrefixProvider {
   boost::asio::io_context io_context;
   boost::asio::executor_work_guard<Executor> work_guard;
   std::thread worker;
-  static constexpr auto stale_reservations_period = std::chrono::seconds(120); // 120s
   static constexpr auto reservations_cleanup_period = std::chrono::seconds(30); // 30s
   queues_persistency_tracker topics_persistency_tracker;
   const SiteConfig& site;
@@ -1287,6 +1287,40 @@ int publish_commit(rgw::sal::Object* obj,
           return ret;
         }
       }
+      const auto age = ceph::coarse_mono_clock::now() - res.reserve_time;
+      if (bl.length() <= res.size && age > stale_reservations_period / 2) {
+        // the reservation may have expired. reserve again before aborting
+        // it, and keep it if that fails, as it may still be there
+        cls_2pc_reservation::id_t new_id = cls_2pc_reservation::NO_ID;
+        buffer::list obl;
+        int rval;
+        librados::ObjectWriteOperation op;
+        cls_2pc_queue_reserve(op, bl.length(), 1, &obl, &rval);
+        auto ret = rgw_rados_operate(
+            dpp, res.store->getRados()->get_notif_pool_ctx(), shard_name,
+            std::move(op), res.yield, librados::OPERATION_RETURNVEC);
+        if (ret >= 0) {
+          ret = cls_2pc_queue_reserve_result(obl, new_id);
+        }
+        if (ret < 0) {
+          ldpp_dout(dpp, 5) << "WARNING: failed to renew reservation: "
+                            << topic.res_id << " on queue: " << shard_name
+                            << ". error: " << ret << dendl;
+        } else {
+          // this does nothing if the old reservation has expired
+          op = librados::ObjectWriteOperation();
+          cls_2pc_queue_abort(op, topic.res_id);
+          ret = rgw_rados_operate(
+              dpp, res.store->getRados()->get_notif_pool_ctx(), shard_name,
+              std::move(op), res.yield);
+          if (ret < 0) {
+            ldpp_dout(dpp, 5) << "WARNING: failed to abort reservation: "
+                              << topic.res_id << " on queue: " << shard_name
+                              << ". error: " << ret << dendl;
+          }
+          topic.res_id = new_id;
+        }
+      }
       std::vector<buffer::list> bl_data_vec{std::move(bl)};
       librados::ObjectWriteOperation op;
       cls_2pc_queue_commit(op, bl_data_vec, topic.res_id);
@@ -1428,6 +1462,7 @@ reservation_t::reservation_t(const DoutPrefixProvider* _dpp,
   user_id(to_string(_s->owner.id)),
   user_tenant(_s->user->get_id().tenant),
   req_id(_s->trans_id),
+  reserve_time(ceph::coarse_mono_clock::now()),
   yield(y)
 {
   filter_amz_meta(x_meta_map, _s->info.x_meta_map);
@@ -1449,6 +1484,7 @@ reservation_t::reservation_t(const DoutPrefixProvider* _dpp,
     user_id(_user_id),
     user_tenant(_user_tenant),
     req_id(_req_id),
+    reserve_time(ceph::coarse_mono_clock::now()),
     yield(y)
 {}
 
