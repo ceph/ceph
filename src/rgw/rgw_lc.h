@@ -178,6 +178,7 @@ enum class LCFlagType : uint16_t
   none = 0,
   ArchiveZone,
   Filter,
+  BackupZone,
 };
 
 class LCFlag {
@@ -203,10 +204,11 @@ class LCFilter
     }
    }
 
-   static constexpr std::array<LCFlag, 3> filter_flags = {
+   static constexpr std::array<LCFlag, 4> filter_flags = {
      LCFlag(LCFlagType::none, "none"),
      LCFlag(LCFlagType::ArchiveZone, "ArchiveZone"),
      LCFlag(LCFlagType::Filter, "Filter"),
+     LCFlag(LCFlagType::BackupZone, "BackupZone"),
    };
 
 protected:
@@ -620,6 +622,12 @@ class LCObjsLister {
   obj_iter_type obj_iter;
   rgw_bucket_dir_entry pre_obj;
   uint64_t num_noncurrent{0};
+  /* noncurrent entries of the current name that are not delete markers */
+  uint64_t num_noncurrent_versions{0};
+  /* the head (current entry) of the current name is a delete marker,
+   * i.e., the object was removed */
+  bool head_is_dm{false};
+  ceph::real_time head_dm_mtime;
   int64_t delay_ms;
   int64_t page_index{-1};
   bool stopped_mid_obj{false};
@@ -656,6 +664,11 @@ class LCObjsLister {
   boost::optional<std::string> next_key_name() const;
 
   uint64_t get_num_noncurrent() const noexcept { return num_noncurrent; }
+  uint64_t get_num_noncurrent_versions() const noexcept {
+    return num_noncurrent_versions;
+  }
+  bool get_head_is_dm() const noexcept { return head_is_dm; }
+  ceph::real_time get_head_dm_mtime() const noexcept { return head_dm_mtime; }
 
   // the object whose remaining versions the last next() skipped; the
   // versions of it that were already returned must not be processed either
