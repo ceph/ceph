@@ -35,8 +35,8 @@ Active Phase:
 
 Idle Phase:
 
-- Entered when no spillover files are found
-- When no spillover files remain, the cleaner enters a longer sleep period controlled by :confval:`bluefs_spillover_idle_time` before performing the next scan.
+- When a scan migrates no files, the cleaner waits for the interval set by
+  :confval:`bluefs_spillover_idle_time` before scanning again.
 
 Configuration
 =============
@@ -62,11 +62,36 @@ resource consumption.
 Migration behavior
 ==================
 
-Files are migrated incrementally rather than moving an entire file at
-once. This helps limit memory consumption and reduce latency spikes.
+The cleaner skips files open for writing and files that still have extents
+in the WAL. It allocates space for an entire file on the DB device
+before copying in bounded chunks. For ordinary files it copies only through
+the last block containing file data. It keeps the old extents until the new
+mapping has been committed to the BlueFS log.
 
-Migration is attempted only when sufficient free space exists on the
-DB device.
+Adaptive volume selection
+-------------------------
+
+Set :confval:`bluestore_volume_selection_policy` to ``adaptive`` and restart
+the OSD to prefer the dedicated DB device for SSTs at every RocksDB level,
+including files in ``db.slow``. If an allocation would leave too little DB
+space for the RocksDB WAL, BlueFS uses the slow device. The cleaner uses the same
+test when it allocates DB space for a file it is moving back. If enabled, it
+can return spillover files to DB as space becomes available.
+
+BlueFS tracks the largest combined allocation of all WAL files and the
+largest combined allocation of WAL extents outside the WAL device. The DB
+target covers the greater of that observed spillover and the portion of peak
+WAL allocation that cannot fit on the WAL device. When the WAL device has
+less than one RocksDB write buffer free, the target is at least one write
+buffer. BlueFS subtracts WAL extents already on DB from the target to get the
+remaining reserve. There is no disk format change. On restart, BlueFS
+rebuilds WAL usage from the journal; history no longer in the journal is not
+restored. WAL files and the BlueFS log can use the reserved space. If there is
+no dedicated DB device, BlueFS still prefers the WAL device for these files
+and does not reserve space on the main device.
+
+``bluefs stats`` reports the current and peak allocated bytes for WAL files.
+``bluefs stats reset`` resets the WAL peak to its current usage.
 
 Admin Commands
 ==============
