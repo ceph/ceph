@@ -1,3 +1,4 @@
+import json
 import pytest
 from unittest.mock import call, patch, MagicMock
 
@@ -7,8 +8,9 @@ from cephadm.services.rgw import RgwService
 from cephadm.services.service_registry import service_registry
 from cephadm.services.cephadmservice import CephadmDaemonDeploySpec, DaemonDeployContext
 from cephadm.module import CephadmOrchestrator
+from cephadm.serve import CephadmServe
 from ceph.deployment.service_spec import RGWSpec, CertificateSource, PlacementSpec
-from cephadm.tests.fixtures import with_host, with_service, _run_cephadm
+from cephadm.tests.fixtures import wait, with_host, with_service, _run_cephadm
 from cephadm.tlsobject_types import TLSCredentials
 
 
@@ -250,6 +252,70 @@ class TestRGWService:
                     'key': 'rgw_run_sync_thread',
                 })
                 assert f == ('false' if disable_sync_traffic else 'true')
+
+    @pytest.mark.parametrize('compression', ['hw', 'sw'])
+    @patch("cephadm.serve.CephadmServe._run_cephadm", _run_cephadm('{}'))
+    def test_rgw_removing_qat_clears_daemon_config(
+            self, compression, cephadm_module: CephadmOrchestrator):
+        with with_host(cephadm_module, 'host1'):
+            enabled = RGWSpec(
+                service_id='foo',
+                placement=PlacementSpec(hosts=['host1']),
+                qat={'compression': compression},
+            )
+            with with_service(cephadm_module, enabled) as dds:
+                who = f'client.{dds[0]}'
+                _, value, _ = cephadm_module.check_mon_command({
+                    'prefix': 'config get',
+                    'who': who,
+                    'key': 'qat_compressor_enabled',
+                })
+                assert value == 'true'
+
+                disabled = RGWSpec(
+                    service_id='foo',
+                    placement=PlacementSpec(hosts=['host1']),
+                )
+                wait(cephadm_module, cephadm_module.apply([disabled]))
+                wait(cephadm_module, cephadm_module.daemon_action(
+                    'redeploy', dds[0]))
+                CephadmServe(cephadm_module)._check_daemons()
+
+                _, value, _ = cephadm_module.check_mon_command({
+                    'prefix': 'config get',
+                    'who': who,
+                    'key': 'qat_compressor_enabled',
+                })
+                assert value is None
+
+                _, config_dump, _ = cephadm_module.check_mon_command({
+                    'prefix': 'config dump',
+                    'format': 'json',
+                })
+                assert not any(
+                    entry['section'] == who
+                    and entry['name'] == 'qat_compressor_enabled'
+                    for entry in json.loads(config_dump)
+                )
+
+    @patch("cephadm.serve.CephadmServe._run_cephadm", _run_cephadm('{}'))
+    def test_rgw_without_qat_preserves_inherited_config(
+            self, cephadm_module: CephadmOrchestrator):
+        cephadm_module.check_mon_command({
+            'prefix': 'config set',
+            'who': 'client.rgw',
+            'name': 'qat_compressor_enabled',
+            'value': 'true',
+        })
+
+        with with_host(cephadm_module, 'host1'):
+            with with_service(cephadm_module, RGWSpec(service_id='foo')) as dds:
+                _, value, _ = cephadm_module.check_mon_command({
+                    'prefix': 'config get',
+                    'who': f'client.{dds[0]}',
+                    'key': 'qat_compressor_enabled',
+                })
+                assert value == 'true'
 
     @pytest.mark.parametrize(
         "legacy_pem",
