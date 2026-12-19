@@ -323,6 +323,16 @@ public:
     return false;
   }
 
+  bool has_quarantine_access(std::string_view fs_name) const {
+    for (const MDSCapGrant& g : grants) {
+      if (g.match.match_fs(fs_name) &&
+          (g.spec.allow_qtine_access() || g.spec.allow_qtine_prime_access())) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   bool quarantine_access_in_caps(std::string_view fs_name, std::string_view path) const {
     for (const MDSCapGrant& g : grants) {
       if (g.match.match_fs(fs_name)) {

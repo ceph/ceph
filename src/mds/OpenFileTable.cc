@@ -740,7 +740,8 @@ void OpenFileTable::_recover_finish(int r)
     derr << __func__ << " got " << cpp_strerror(r) << dendl;
     _reset_states();
   } else {
-    dout(10) << __func__ << ": load complete" << dendl;
+    dout(1) << __func__ << ": load complete, " << loaded_anchor_map.size()
+	    << " anchors" << dendl;
   }
 
   journal_state = JOURNAL_NONE;
@@ -996,7 +997,8 @@ void OpenFileTable::_load_finish(int op_r, int header_r, int values_r,
 
   journal_state = JOURNAL_NONE;
   err = 0;
-  dout(10) << __func__ << ": load complete" << dendl;
+  dout(1) << __func__ << ": load complete, " << loaded_anchor_map.size()
+	  << " anchors" << dendl;
 out:
 
   if (err < 0)
@@ -1078,6 +1080,7 @@ void OpenFileTable::_open_ino_finish(inodeno_t ino, int r)
 	_prefetch_inodes();
       }
     } else if (prefetch_state == FILE_INODES) {
+      dout(1) << "prefetch done" << dendl;
       prefetch_state = DONE;
       logseg_destroyed_inos.clear();
       destroyed_inos_set.clear();
@@ -1133,6 +1136,7 @@ void OpenFileTable::_prefetch_dirfrags()
     }
   }
 
+  dout(1) << __func__ << ": fetching " << fetch_queue.size() << " dirfrags" << dendl;
   MDSGatherBuilder gather(g_ceph_context);
   int num_opening_dirfrags = 0;
   for (const auto& dir : fetch_queue) {
@@ -1222,6 +1226,8 @@ void OpenFileTable::_prefetch_inodes()
 
   mdcache->open_ino_batch_submit();
 
+  dout(1) << __func__ << " state " << prefetch_state << ": opening "
+	  << num_opening_inodes - 1 << " inodes" << dendl;
   _open_ino_finish(inodeno_t(0), 0);
 }
 

@@ -245,7 +245,25 @@ void Beacon::notify_mdsmap(const MDSMap &mdsmap)
 {
   std::unique_lock lock(mutex);
 
+  const epoch_t old_epoch = epoch;
   _notify_mdsmap(mdsmap);
+
+  // the mon ignores a requested state from a beacon with an older epoch
+  if (epoch > old_epoch &&
+      (want_state == MDSMap::STATE_RESOLVE ||
+       want_state == MDSMap::STATE_RECONNECT ||
+       want_state == MDSMap::STATE_REJOIN ||
+       want_state == MDSMap::STATE_CLIENTREPLAY ||
+       want_state == MDSMap::STATE_ACTIVE)) {
+    const mds_gid_t gid(monc->get_global_id());
+    const auto state = mdsmap.get_state_gid(gid);
+    if (state != MDSMap::STATE_NULL && state != want_state) {
+      dout(5) << __func__ << ": map e" << epoch << " still shows "
+              << ceph_mds_state_name(state) << ", asking again for "
+              << ceph_mds_state_name(want_state) << dendl;
+      _send();
+    }
+  }
 }
 
 void Beacon::_notify_mdsmap(const MDSMap &mdsmap)

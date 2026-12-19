@@ -2486,11 +2486,7 @@ Capability* Locker::issue_new_caps(CInode *in,
     // [auth] twiddle mode?
     eval(in, CEPH_CAP_LOCKS);
 
-    std::string path;
-    auto fs_name = mds->get_mds_map()->get_fs_name();
-    in->make_path_string(path, true);
-
-    bool has_qtine_auth_caps = session->auth_caps.quarantine_access_in_caps(fs_name, path);
+    bool has_qtine_auth_caps = in->has_qtine_auth_caps(session);
     AllowedCapsCache caps_cache;
     int allowed = get_allowed_caps(has_qtine_auth_caps, in, cap, caps_cache);
 
@@ -2609,13 +2605,10 @@ int Locker::issue_caps(CInode *in, Capability *only_cap)
     it = in->client_caps.find(only_cap->get_client());
   else
     it = in->client_caps.begin();
-  auto fs_name = mds->get_mds_map()->get_fs_name();
-  std::string path;
-  in->make_path_string(path, true);
   for (; it != in->client_caps.end(); ++it) {
     Capability *cap = &it->second;
     Session *session = mds->sessionmap.get_session(entity_name_t::CLIENT(it->first.v));
-    bool has_qtine_auth_caps = session->auth_caps.quarantine_access_in_caps(fs_name, path);
+    bool has_qtine_auth_caps = in->has_qtine_auth_caps(session);
     int allowed = get_allowed_caps(has_qtine_auth_caps, in, cap, caps_cache);
     int pending = cap->pending();
     int wanted = cap->wanted();
@@ -2710,11 +2703,7 @@ int Locker::issue_caps(CInode *in, Capability *only_cap)
                                          cap->get_last_issue(),
 					 mds->get_osd_epoch_barrier());
       if (in->is_under_quarantine()) {
-        auto *session = cap->get_session();
-        std::string_view fs_name = mds->mdsmap->get_fs_name();
-        std::string path;
-        in->make_path_string(path, true);
-        bool has_qtine_caps = session->auth_caps.quarantine_access_in_caps(fs_name, path);
+        bool has_qtine_caps = in->has_qtine_auth_caps(cap->get_session());
         m->set_errno(has_qtine_caps ? 0 : -EQUARANTINED);
       }
       in->encode_cap_message(m, cap);
