@@ -380,10 +380,10 @@ void KVMonitor::do_osd_destroy(int32_t id, uuid_d& uuid)
   for (auto& prefix : { dmcrypt_prefix, daemon_prefix }) {
     KeyValueDB::Iterator iter = mon.store->get_iterator(KV_PREFIX);
     iter->lower_bound(prefix);
-    if (iter->key().find(prefix) != 0) {
-      break;
+    while (iter->valid() && iter->key().find(prefix) == 0) {
+      pending[iter->key()].reset();
+      iter->next();
     }
-    pending[iter->key()].reset();
   }
 
   propose_pending();
@@ -392,42 +392,71 @@ void KVMonitor::do_osd_destroy(int32_t id, uuid_d& uuid)
 int KVMonitor::validate_osd_new(
   const uuid_d& uuid,
   const string& dmcrypt_key,
+  const string& dmcrypt_management_key,
   stringstream& ss)
 {
-  string dmcrypt_prefix = _get_dmcrypt_prefix(uuid, "luks");
-  bufferlist value;
-  value.append(dmcrypt_key);
-  
-  if (mon.store->exists(KV_PREFIX, dmcrypt_prefix)) {
+  // 0: secret is requested and not stored yet.
+  // EEXIST: stored value matches the request, or both sides are absent.
+  // -EEXIST / other negative: mismatch or store error.
+  auto check = [&](const string& name,
+                   const string& requested,
+                   const char* what) -> int {
+    string key = _get_dmcrypt_prefix(uuid, name);
+    const bool present = !requested.empty();
+    if (!mon.store->exists(KV_PREFIX, key)) {
+      return present ? 0 : EEXIST;
+    }
     bufferlist existing_value;
-    int err = mon.store->get(KV_PREFIX, dmcrypt_prefix, existing_value);
+    int err = mon.store->get(KV_PREFIX, key, existing_value);
     if (err < 0) {
-      dout(10) << __func__ << " unable to get dm-crypt key from store (r = "
-               << err << ")" << dendl;
+      dout(10) << __func__ << " unable to get " << what
+               << " from store (r = " << err << ")" << dendl;
       return err;
     }
-    if (existing_value.contents_equal(value)) {
-      // both values match; this will be an idempotent op.
-      return EEXIST;
+    if (present) {
+      bufferlist value;
+      value.append(requested);
+      if (existing_value.contents_equal(value)) {
+        return EEXIST;
+      }
     }
-    ss << "dm-crypt key already exists and does not match";
+    ss << what << " already exists and does not match";
     return -EEXIST;
+  };
+
+  int luks_err = check("luks", dmcrypt_key, "dm-crypt key");
+  if (luks_err < 0) {
+    return luks_err;
+  }
+  int admin_err = check("management", dmcrypt_management_key, "dm-crypt management key");
+  if (admin_err < 0) {
+    return admin_err;
+  }
+  if (luks_err == EEXIST && admin_err == EEXIST) {
+    return EEXIST;
   }
   return 0;
 }
 
 void KVMonitor::do_osd_new(
   const uuid_d& uuid,
-  const string& dmcrypt_key)
+  const string& dmcrypt_key,
+  const string& dmcrypt_management_key)
 {
   ceph_assert(paxos.is_plugged());
   ceph_assert(is_writeable());
+  ceph_assert(!dmcrypt_key.empty() || !dmcrypt_management_key.empty());
 
-  string dmcrypt_key_prefix = _get_dmcrypt_prefix(uuid, "luks");
-  bufferlist dmcrypt_key_value;
-  dmcrypt_key_value.append(dmcrypt_key);
-
-  pending[dmcrypt_key_prefix] = dmcrypt_key_value;
+  auto enqueue = [&](const char* name, const string& value) {
+    if (value.empty()) {
+      return;
+    }
+    bufferlist bl;
+    bl.append(value);
+    pending[_get_dmcrypt_prefix(uuid, name)] = bl;
+  };
+  enqueue("luks", dmcrypt_key);
+  enqueue("management", dmcrypt_management_key);
 
   propose_pending();
 }

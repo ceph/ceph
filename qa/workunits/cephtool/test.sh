@@ -1439,6 +1439,9 @@ function gen_secrets_file()
   #  cephx - only cephx
   #  no_cephx - lockbox and dm-crypt, no cephx
   #  no_lockbox - dm-crypt and cephx, no lockbox
+  #  admin - cephx, lockbox, dm-crypt, and a management secret
+  #  admin_only - cephx, lockbox, and a management secret (no dm-crypt key)
+  #  admin_no_lockbox - cephx and a management secret, no lockbox
   #  empty - empty file
   #  empty_json - correct json, empty map
   #  bad_json - bad json :)
@@ -1466,6 +1469,7 @@ function gen_secrets_file()
   cephx_secret="\"cephx_secret\": \"$(ceph-authtool --gen-print-key)\""
   lb_secret="\"cephx_lockbox_secret\": \"$(ceph-authtool --gen-print-key)\""
   dmcrypt_key="\"dmcrypt_key\": \"$(ceph-authtool --gen-print-key)\""
+  dmcrypt_management_key="\"dmcrypt_management_key\": \"$(ceph-authtool --gen-print-key)\""
 
   if [[ "$t" == "all" ]]; then
     echo "$cephx_secret,$lb_secret,$dmcrypt_key" >> $fn
@@ -1475,6 +1479,12 @@ function gen_secrets_file()
     echo "$lb_secret,$dmcrypt_key" >> $fn
   elif [[ "$t" == "no_lockbox" ]]; then
     echo "$cephx_secret,$dmcrypt_key" >> $fn
+  elif [[ "$t" == "admin" ]]; then
+    echo "$cephx_secret,$lb_secret,$dmcrypt_key,$dmcrypt_management_key" >> $fn
+  elif [[ "$t" == "admin_only" ]]; then
+    echo "$cephx_secret,$lb_secret,$dmcrypt_management_key" >> $fn
+  elif [[ "$t" == "admin_no_lockbox" ]]; then
+    echo "$cephx_secret,$dmcrypt_management_key" >> $fn
   else
     echo "unknown gen_secrets_file() type \'$fn\'"
     return 1
@@ -1567,6 +1577,9 @@ function test_mon_osd_create_destroy()
   s=$(cat $all_secrets | jq '.cephx_lockbox_secret')
   [[ $k == $s ]]
   ceph config-key exists dm-crypt/osd/$uuid/luks
+  ceph auth get client.osd-lockbox.$uuid | grep "dm-crypt/osd/$uuid/luks"
+  expect_false bash -c "ceph auth get client.osd-lockbox.$uuid | grep -q /management"
+  expect_false ceph config-key exists dm-crypt/osd/$uuid/management
 
   osds=$(ceph osd ls)
   id2=$(ceph osd new $uuid2 -i $cephx_only)
@@ -1611,8 +1624,50 @@ function test_mon_osd_create_destroy()
   expect_false ceph auth get-key client.osd-lockbox.$uuid
   expect_false ceph config-key exists dm-crypt/osd/$uuid/luks
 
+  # optional dm-crypt management secret, such as an OPAL Admin1 PIN
+  admin_secrets=$(gen_secrets_file "admin")
+  admin_only=$(gen_secrets_file "admin_only")
+  admin_no_lockbox=$(gen_secrets_file "admin_no_lockbox")
+  bad_admin=$(mktemp $TEMP_DIR/secret.XXXXXX)
+  jq '.dmcrypt_management_key = "not-the-stored-secret"' "$admin_secrets" > "$bad_admin"
+
+  uuid_admin=$(uuidgen)
+  ceph osd new $uuid_admin -i $admin_no_lockbox 2>&1 | grep 'EINVAL'
+
+  id_admin=$(ceph osd new $uuid_admin -i $admin_secrets)
+  ceph config-key exists dm-crypt/osd/$uuid_admin/luks
+  ceph config-key exists dm-crypt/osd/$uuid_admin/management
+  got=$(ceph config-key get dm-crypt/osd/$uuid_admin/management)
+  want=$(jq -r '.dmcrypt_management_key' "$admin_secrets")
+  [[ "$got" == "$want" ]]
+  ceph auth get client.osd-lockbox.$uuid_admin | grep "dm-crypt/osd/$uuid_admin/luks"
+  ceph auth get client.osd-lockbox.$uuid_admin | grep "dm-crypt/osd/$uuid_admin/management"
+  id_admin2=$(ceph osd new $uuid_admin -i $admin_secrets)
+  [[ "$id_admin2" == "$id_admin" ]]
+  ceph osd new $uuid_admin -i $bad_admin 2>&1 | grep 'EEXIST'
+
+  uuid_admin_only=$(uuidgen)
+  id_admin_only=$(ceph osd new $uuid_admin_only -i $admin_only)
+  expect_false ceph config-key exists dm-crypt/osd/$uuid_admin_only/luks
+  ceph config-key exists dm-crypt/osd/$uuid_admin_only/management
+  got=$(ceph config-key get dm-crypt/osd/$uuid_admin_only/management)
+  want=$(jq -r '.dmcrypt_management_key' "$admin_only")
+  [[ "$got" == "$want" ]]
+  ceph auth get client.osd-lockbox.$uuid_admin_only | grep "dm-crypt/osd/$uuid_admin_only/management"
+  expect_false bash -c "ceph auth get client.osd-lockbox.$uuid_admin_only | grep -q /luks"
+
+  ceph osd purge osd.$id_admin --yes-i-really-mean-it
+  expect_false ceph config-key exists dm-crypt/osd/$uuid_admin/luks
+  expect_false ceph config-key exists dm-crypt/osd/$uuid_admin/management
+  expect_false ceph auth get-key client.osd-lockbox.$uuid_admin
+
+  ceph osd purge osd.$id_admin_only --yes-i-really-mean-it
+  expect_false ceph config-key exists dm-crypt/osd/$uuid_admin_only/management
+  expect_false ceph auth get-key client.osd-lockbox.$uuid_admin_only
+
   rm $empty_secrets $empty_json $all_secrets $cephx_only \
-     $no_cephx $no_lockbox $bad_json
+     $no_cephx $no_lockbox $bad_json \
+     $admin_secrets $admin_only $admin_no_lockbox $bad_admin
 
   for i in $(ceph osd ls); do
     [[ "$i" != "$id" ]]
