@@ -40,6 +40,8 @@ everything else about setting options, see :ref:`configuring-ceph`.
 .. confval:: mds_decay_halflife
 .. confval:: mds_beacon_interval
 .. confval:: mds_beacon_grace
+.. confval:: mon_mds_beacon_timer
+.. confval:: mon_mds_recovery_immediate_propose
 .. confval:: mon_mds_blocklist_interval
 .. confval:: mds_reconnect_timeout
 .. confval:: mds_tick_interval

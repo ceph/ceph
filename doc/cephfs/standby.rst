@@ -62,7 +62,23 @@ Managing failover
 If an MDS daemon stops communicating with the cluster's Monitors, the Monitors
 will wait ``mds_beacon_grace`` seconds (default 15) before marking the daemon as
 *laggy*.  If a standby MDS is available, the Monitor will immediately replace the
-laggy daemon.
+laggy daemon. The Monitors act when the grace of the daemon's last beacon
+expires, not at their next periodic check (``mon_tick_interval``), unless
+:confval:`mon_mds_beacon_timer` is turned off. ``mds_beacon_grace`` must be
+larger than ``mds_beacon_interval`` plus ``mon_tick_interval``, otherwise the
+Monitors may never mark a silent daemon as laggy.
+
+A daemon that stops cleanly (for example on ``SIGTERM`` or during an upgrade)
+tells the Monitors at once, and ``ceph mds fail`` takes effect at once: neither
+waits for ``mds_beacon_grace``.
+
+While a rank recovers, its clients wait for each of its steps (``replay``,
+``resolve``, ``reconnect``, ``rejoin``, ``clientreplay``, ``active``; see
+:doc:`/cephfs/mds-states`). The Monitors record each step in the FSMap without
+the usual delay of ``paxos_propose_interval`` (default 1 second): steps that
+arrive within ``paxos_min_wait`` (default 0.05 seconds) of each other, as from
+ranks that recover together, share one FSMap epoch.
+:confval:`mon_mds_recovery_immediate_propose` turns this off.
 
 Each file system may specify a minimum number of standby daemons in order to be
 considered healthy. This number includes daemons in the ``standby-replay`` state

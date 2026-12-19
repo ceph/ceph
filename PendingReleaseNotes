@@ -1,5 +1,15 @@
 >=22.0.0
 
+* CephFS: MDS failovers pause clients for less time. The Monitors record each
+  recovery step of an MDS rank (resolve, reconnect, rejoin, clientreplay,
+  active) without waiting for ``paxos_propose_interval``, which used to add
+  up to a second per step; steps of ranks that recover together share one
+  FSMap epoch. The new ``mon_mds_recovery_immediate_propose`` option (default
+  true) restores the old behaviour. An MDS that stops sending beacons is now
+  failed when ``mds_beacon_grace`` expires, instead of at the Monitors' next
+  tick up to ``mon_tick_interval`` (5 s) later; ``mon_mds_beacon_timer``
+  (default true) restores the old behaviour.
+
 * CephFS: The new ``client_reconnect_stale_interval`` option sets how often a
   client with ``client_reconnect_stale`` may reconnect by itself after being
   blocklisted: it used to be a fixed 30 minutes, which stays the default, and 0
