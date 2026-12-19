@@ -1,4 +1,4 @@
-import { And, Then, When } from 'cypress-cucumber-preprocessor/steps';
+import { DataTable, Then, When } from '@badeball/cypress-cucumber-preprocessor';
 
 const expandedRow = () => cy.get('[data-testid="datatable-row-detail"]');
 
@@ -49,7 +49,7 @@ When('I select a row {string} in the expanded row', (row: string) => {
 /**
  * Waits for an expanded-row cd-table to finish loading before row search/selection.
  */
-And('the table in the expanded row is ready', () => {
+Then('the table in the expanded row is ready', () => {
   expandedRow().within(() => {
     cy.get('cd-loading-panel').should('not.exist');
     cy.get('cd-table').should('exist');
@@ -84,14 +84,14 @@ Then('I should not see a row with {string} in the expanded row', (row: string) =
   });
 });
 
-Then('I should see rows with following entries', (entries) => {
-  entries.hashes().forEach((entry: any) => {
+Then('I should see rows with following entries', (entries: DataTable) => {
+  entries.hashes().forEach((entry) => {
     cy.get('.cds--search-input').first().clear().type(entry.hostname);
     cy.contains(`[cdstablerow] [cdstabledata]`, entry.hostname).should('exist');
   });
 });
 
-And('I should see row {string} have {string}', (row: string, options: string) => {
+Then('I should see row {string} have {string}', (row: string, options: string) => {
   if (options) {
     cy.get('.cds--search-input').first().clear().type(row);
     for (const option of options.split(',')) {
@@ -100,7 +100,7 @@ And('I should see row {string} have {string}', (row: string, options: string) =>
   }
 });
 
-And('I should see row {string} of the expanded row to have a usage bar', (row: string) => {
+Then('I should see row {string} of the expanded row to have a usage bar', (row: string) => {
   cy.get('[data-testid="datatable-row-detail"]').within(() => {
     cy.get('.cds--search-input').first().clear().type(row);
     cy.contains(`[cdstablerow] [cdstabledata]`, row).should('exist');
@@ -108,7 +108,7 @@ And('I should see row {string} of the expanded row to have a usage bar', (row: s
   });
 });
 
-And('I should see row {string} does not have {string}', (row: string, options: string) => {
+Then('I should see row {string} does not have {string}', (row: string, options: string) => {
   if (options) {
     cy.get('.cds--search-input').first().clear().type(row);
     for (const option of options.split(',')) {
@@ -124,7 +124,7 @@ Then('I should see a row with {string} in the expanded row', (row: string) => {
   });
 });
 
-And('I should see row {string} have {string} on this tab', (row: string, options: string) => {
+Then('I should see row {string} have {string} on this tab', (row: string, options: string) => {
   if (options) {
     cy.get('cd-table').should('exist');
     cy.get('.no-data');

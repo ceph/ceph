@@ -1,4 +1,4 @@
-import { And, Given, Then, When } from 'cypress-cucumber-preprocessor/steps';
+import { Given, Then, When } from '@badeball/cypress-cucumber-preprocessor';
 
 import { UrlsCollection } from './urls.po';
 
@@ -17,7 +17,7 @@ Then('I should be on the {string} page', (page: string) => {
   cy.get(urlsCollection.pages[page].id).should('exist');
 });
 
-And('I should see a button to {string}', (button: string) => {
+Then('I should see a button to {string}', (button: string) => {
   cy.get(`[aria-label="${button}"]`).should('be.visible');
 });
 
@@ -43,12 +43,12 @@ Then('I should not see the carbon modal', () => {
   cy.get('cds-modal').should('not.exist');
 });
 
-And('I go to the {string} tab', (names: string) => {
+Then('I go to the {string} tab', (names: string) => {
   for (const name of names.split(', ')) {
     cy.contains('.nav.nav-tabs a', name).click();
   }
 });
 
-And('I wait for {string} seconds', (seconds: number) => {
+Then('I wait for {string} seconds', (seconds: number) => {
   cy.wait(seconds * 1000);
 });
