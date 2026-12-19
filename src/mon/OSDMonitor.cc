@@ -15618,6 +15618,11 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
       ceph_abort_msg("invalid upmap option");
     }
 
+    // Success messages go here, and from here into rdata (stdout). Anything
+    // written to ss ends up in the command's status string, which the client
+    // always prints to stderr.
+    ostringstream oss;
+
     switch (upmap_option) {
     case OP_PG_UPMAP:
       {
@@ -15797,7 +15802,8 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
 	int pool_size = osdmap.get_pg_pool_size(pgid);
 	if (osdmap.crush->verify_upmap(cct, osdmap.get_pg_pool_crush_rule(pgid),
 	    pool_size, new_acting) >= 0) {
-          ss << "change primary for pg " << pgid << " to osd." << id;
+	  oss << "change primary for pg " << pgid << " to osd." << id << "\n";
+	  rdata.append(oss.str());
 	}
 	else {
 	  ss << "can't change primary for pg " << pgid << " to osd." << id
@@ -18059,7 +18065,8 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
 
  update:
   getline(ss, rs);
-  wait_for_commit(op, new Monitor::C_Command(mon, op, 0, rs,
+  // rdata is the stdout payload; it stays empty for commands that only set ss.
+  wait_for_commit(op, new Monitor::C_Command(mon, op, 0, rs, rdata,
 				    get_last_committed() + 1));
   return true;
 
