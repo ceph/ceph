@@ -3,6 +3,7 @@ import { TestBed } from '@angular/core/testing';
 
 import { configureTestBed, RgwHelper } from '~/testing/unit-test-helper';
 import { RgwBucketService } from './rgw-bucket.service';
+import { RgwTopicService } from './rgw-topic.service';
 
 describe('RgwBucketService', () => {
   let service: RgwBucketService;
@@ -221,6 +222,27 @@ describe('RgwBucketService', () => {
     const req = httpTesting.expectOne(`api/rgw/bucket/missing?${RgwHelper.DAEMON_QUERY_PARAM}`);
     req.flush({ detail: 'NoSuchBucket' }, { status: 404, statusText: 'Not Found' });
     expect(result).toBe(false);
+  });
+
+  it('should invalidate cached topics when notifications change', () => {
+    const topicService = TestBed.inject(RgwTopicService);
+    const invalidateCache = jest.spyOn(topicService, 'invalidateCache');
+
+    service.setNotification('bucket1', '{}', 'owner').subscribe();
+    const setReq = httpTesting.expectOne((req) =>
+      req.url.startsWith('api/rgw/bucket/notification')
+    );
+    expect(setReq.request.method).toBe('PUT');
+    setReq.flush(null);
+    expect(invalidateCache).toHaveBeenCalledTimes(1);
+
+    service.deleteNotification('bucket1', 'notif-1').subscribe();
+    const deleteReq = httpTesting.expectOne((req) =>
+      req.url.startsWith('api/rgw/bucket/notification')
+    );
+    expect(deleteReq.request.method).toBe('DELETE');
+    deleteReq.flush(null);
+    expect(invalidateCache).toHaveBeenCalledTimes(2);
   });
 
   it('should convert lock retention period to days', () => {

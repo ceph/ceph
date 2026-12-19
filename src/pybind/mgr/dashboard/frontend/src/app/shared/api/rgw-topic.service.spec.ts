@@ -49,4 +49,32 @@ describe('RgwTopicService', () => {
     const req = httpTesting.expectOne(`api/rgw/topic/foo`);
     expect(req.request.method).toBe('DELETE');
   });
+
+  it('should leave subscribed buckets off the topic request', () => {
+    service.getTopic('foo').subscribe();
+    httpTesting.expectOne('api/rgw/topic/foo').flush({ name: 'foo' });
+    httpTesting.expectNone('api/rgw/topic/foo/subscribed_buckets');
+  });
+
+  it('should request subscribed buckets separately and reuse the cached response', () => {
+    const seen: Array<string[] | null> = [];
+    service.getSubscribedBuckets('foo').subscribe((buckets) => seen.push(buckets));
+    const req = httpTesting.expectOne('api/rgw/topic/foo/subscribed_buckets');
+    expect(req.request.method).toBe('GET');
+    req.flush(['bucket-1']);
+
+    service.getSubscribedBuckets('foo').subscribe((buckets) => seen.push(buckets));
+    httpTesting.expectNone('api/rgw/topic/foo/subscribed_buckets');
+    expect(seen).toEqual([['bucket-1'], ['bucket-1']]);
+  });
+
+  it('should refetch subscribed buckets after the topic cache is invalidated', () => {
+    service.getSubscribedBuckets('foo').subscribe();
+    httpTesting.expectOne('api/rgw/topic/foo/subscribed_buckets').flush(['bucket-1']);
+
+    service.invalidateCache();
+
+    service.getSubscribedBuckets('foo').subscribe();
+    httpTesting.expectOne('api/rgw/topic/foo/subscribed_buckets').flush(['bucket-2']);
+  });
 });
