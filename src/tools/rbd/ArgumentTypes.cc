@@ -197,41 +197,51 @@ void add_pool_options(boost::program_options::options_description *pos,
   }
 }
 
+static void add_image_name_options(po::options_description *opt,
+                                   ArgumentModifier modifier,
+                                   bool literal_name_supported) {
+  add_pool_option(opt, modifier);
+  add_namespace_option(opt, modifier);
+  add_image_option(opt, modifier);
+  if (literal_name_supported && modifier != ARGUMENT_MODIFIER_DEST) {
+    opt->add_options()
+      (LITERAL_IMAGE_NAME.c_str(), po::value<std::string>(),
+       "literal image name (without pool, namespace, or snapshot)");
+  }
+}
+
 void add_image_spec_options(po::options_description *pos,
                             po::options_description *opt,
-                            ArgumentModifier modifier) {
+                            ArgumentModifier modifier,
+                            bool literal_name_supported) {
   pos->add_options()
     ((get_name_prefix(modifier) + IMAGE_SPEC).c_str(),
      (get_description_prefix(modifier) + "image specification\n" +
       "(example: [<pool-name>/[<namespace>/]]<image-name>)").c_str());
-  add_pool_option(opt, modifier);
-  add_namespace_option(opt, modifier);
-  add_image_option(opt, modifier);
+  add_image_name_options(opt, modifier, literal_name_supported);
 }
 
 void add_snap_spec_options(po::options_description *pos,
                            po::options_description *opt,
-                           ArgumentModifier modifier) {
+                           ArgumentModifier modifier,
+                           bool literal_name_supported) {
   pos->add_options()
     ((get_name_prefix(modifier) + SNAPSHOT_SPEC).c_str(),
      (get_description_prefix(modifier) + "snapshot specification\n" +
       "(example: [<pool-name>/[<namespace>/]]<image-name>@<snap-name>)").c_str());
-  add_pool_option(opt, modifier);
-  add_namespace_option(opt, modifier);
-  add_image_option(opt, modifier);
+  add_image_name_options(opt, modifier, literal_name_supported);
   add_snap_option(opt, modifier);
 }
 
 void add_image_or_snap_spec_options(po::options_description *pos,
                                     po::options_description *opt,
-                                    ArgumentModifier modifier) {
+                                    ArgumentModifier modifier,
+                                    bool literal_name_supported) {
   pos->add_options()
     ((get_name_prefix(modifier) + IMAGE_OR_SNAPSHOT_SPEC).c_str(),
      (get_description_prefix(modifier) + "image or snapshot specification\n" +
       "(example: [<pool-name>/[<namespace>/]]<image-name>[@<snap-name>])").c_str());
-  add_pool_option(opt, modifier);
-  add_namespace_option(opt, modifier);
-  add_image_option(opt, modifier);
+  add_image_name_options(opt, modifier, literal_name_supported);
   add_snap_option(opt, modifier);
 }
 

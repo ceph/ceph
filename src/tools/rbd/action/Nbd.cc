@@ -312,7 +312,7 @@ int execute_list_deprecated(const po::variables_map &vm,
 void get_map_arguments_deprecated(po::options_description *positional,
                                   po::options_description *options) {
   at::add_image_or_snap_spec_options(positional, options,
-                                     at::ARGUMENT_MODIFIER_NONE);
+                                     at::ARGUMENT_MODIFIER_NONE, false);
   options->add_options()
     ("read-only", po::bool_switch(), "map read-only")
     ("exclusive", po::bool_switch(), "forbid writes by other clients")

@@ -7,6 +7,25 @@
   last stripe unit of an object to be improperly overwritten with zeros. Fast EC
   pools, Replicated pools, krbd, and RGW were not affected.
 
+* RBD: The ``rbd`` CLI accepts ``--image-name <name>`` when running the
+  following commands and their aliases: ``bench``, ``children``, ``clone``,
+  ``config image get``, ``config image list``, ``config image remove``,
+  ``config image set``, ``copy``, ``deep copy``, ``diff``, ``disk-usage``,
+  ``encryption format``, ``export``, ``export-diff``, ``feature disable``,
+  ``feature enable``, ``flatten``, ``image-meta get``, ``image-meta list``,
+  ``image-meta remove``, ``image-meta set``, ``import-diff``, ``info``,
+  ``lock add``, ``lock list``, ``lock remove``, ``migration abort``,
+  ``migration commit``, ``migration execute``, ``mirror image demote``,
+  ``mirror image disable``, ``mirror image enable``, ``mirror image promote``,
+  ``mirror image resync``, ``mirror image snapshot``, ``mirror image status``,
+  ``object-map check``, ``object-map rebuild``, ``persistent-cache flush``,
+  ``persistent-cache invalidate``, ``remove``, ``rename``, ``resize``,
+  ``snap create``, ``snap limit clear``, ``snap limit set``, ``snap list``,
+  ``snap protect``, ``snap purge``, ``snap remove``, ``snap rollback``,
+  ``snap unprotect``, ``sparsify``, ``status``, ``trash move``, and ``watch``.
+  Use this option to address existing images with ``@`` in their names.
+  Specify any pool, namespace, or snapshot with separate options.
+
 * CephFS: The new ``client_reconnect_stale_interval`` option sets how often a
   client with ``client_reconnect_stale`` may reconnect by itself after being
   blocklisted: it used to be a fixed 30 minutes, which stays the default, and 0
