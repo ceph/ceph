@@ -1,8 +1,12 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
 // vim: ts=8 sw=2 sts=2 expandtab ft=cpp
 
+#include <atomic>
+
 #include "rgw_compression.h"
 #include "rgw_range_projection.h"
+#include "rgw_zone_types.h"
+#include "common/split.h"
 
 #define dout_subsys ceph_subsys_rgw
 
@@ -38,6 +42,93 @@ int rgw_compression_info_from_attrset(const map<string, bufferlist>& attrs,
     return 0;
   }
   return rgw_compression_info_from_attr(value->second, need_decompress, cs_info);
+}
+
+static bool sync_compression_type_usable(CephContext* cct, const std::string& type)
+{
+  // there's nothing to match without a fixed type
+  if (type.empty() || type == "none" || type == "random") {
+    return false;
+  }
+  // plugins don't come and go at runtime, so whether each one loads is
+  // checked once per process
+  static ceph::mutex lock = ceph::make_mutex("rgw_sync_compression_types");
+  static std::map<std::string, bool, std::less<>> loadable;
+  std::lock_guard l{lock};
+  auto [i, inserted] = loadable.try_emplace(type, false);
+  if (inserted) {
+    i->second = static_cast<bool>(Compressor::create(cct, type));
+  }
+  return i->second;
+}
+
+// the list goes in the request line, which mustn't outgrow the frontend's
+// header limit (16k in beast), or the request fails without a fallback. the
+// cap is on the raw string, leaving room for up to 3x url encoding and the key
+static constexpr size_t RGW_SYNC_COMPRESSION_TYPES_MAX_LEN = 2048;
+
+std::string rgw_sync_compression_types(CephContext* cct,
+                                       const RGWZonePlacementInfo& placement,
+                                       const std::string& default_storage_class,
+                                       const std::optional<std::string>& storage_class)
+{
+  std::string types;
+  auto add = [cct, &types] (std::string_view sc, const std::string& type) {
+    if (!sync_compression_type_usable(cct, type)) {
+      return;
+    }
+    if (!types.empty()) {
+      types += ',';
+    }
+    types.append(sc).append(":").append(type);
+  };
+  if (storage_class) {
+    // an empty storage class from sync policy means the bucket's default
+    add("*", placement.get_compression_type(storage_class->empty() ?
+                                            default_storage_class : *storage_class));
+    return types;
+  }
+  add("", placement.get_compression_type(default_storage_class));
+  for (const auto& [sc, storage] : placement.storage_classes.get_all()) {
+    // the separators can't be escaped, and "*" stands for every class
+    if (sc.empty() || sc == "*" || sc.find_first_of(",:") != sc.npos) {
+      continue;
+    }
+    add(sc, storage.compression_type.value_or(""));
+  }
+  if (types.size() > RGW_SYNC_COMPRESSION_TYPES_MAX_LEN) {
+    // this runs for every synced object, so warn once per process
+    static std::atomic<bool> warned = false;
+    if (!warned.exchange(true)) {
+      ldout(cct, 0) << "WARNING: not advertising sync compression types, so "
+          "objects sync decompressed: the list is " << types.size()
+          << " bytes, over the limit of " << RGW_SYNC_COMPRESSION_TYPES_MAX_LEN
+          << dendl;
+    } else {
+      ldout(cct, 20) << "not advertising sync compression types: the list is "
+          << types.size() << " bytes" << dendl;
+    }
+    return {};
+  }
+  return types;
+}
+
+bool rgw_sync_compression_type_matches(std::string_view types,
+                                       std::string_view storage_class,
+                                       std::string_view compression_type)
+{
+  for (std::string_view entry : ceph::split(types, ",")) {
+    const auto pos = entry.find(':');
+    if (pos == entry.npos) {
+      continue;
+    }
+    const auto sc = entry.substr(0, pos);
+    if ((sc == storage_class || sc == "*") &&
+        entry.substr(pos + 1) == compression_type) {
+      return true;
+    }
+  }
+  return false;
 }
 
 //------------RGWPutObj_Compress---------------
