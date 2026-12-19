@@ -70,6 +70,41 @@ def test_upgrade_start(cephadm_module: CephadmOrchestrator):
 
 
 @mock.patch("cephadm.serve.CephadmServe._run_cephadm", _run_cephadm('{}'))
+def test_upgrade_start_again_clears_failure(cephadm_module: CephadmOrchestrator):
+    # Re-running 'upgrade start' with the same image resumes an upgrade that
+    # paused on a failure. The old error and its health warning must go away,
+    # otherwise 'upgrade status' keeps reporting it while daemons upgrade.
+    with with_host(cephadm_module, 'test'):
+        with with_host(cephadm_module, 'test2'):
+            with with_service(cephadm_module, ServiceSpec('mgr', placement=PlacementSpec(count=2)), status_running=True):
+                assert wait(cephadm_module, cephadm_module.upgrade_start(
+                    'image_id', None)) == 'Initiating upgrade to image_id'
+
+                cephadm_module.upgrade._fail_upgrade('UPGRADE_FAILED_PULL', {
+                    'severity': 'warning',
+                    'summary': 'Upgrade: failed to pull target image',
+                    'count': 1,
+                    'detail': ['failed to pull image_id on host test'],
+                })
+                status = wait(cephadm_module, cephadm_module.upgrade_status())
+                assert status.is_paused
+                assert status.message.startswith('Error: UPGRADE_FAILED_PULL')
+                assert 'UPGRADE_FAILED_PULL' in cephadm_module.health_checks
+
+                assert wait(cephadm_module, cephadm_module.upgrade_start(
+                    'image_id', None)) == 'Resumed upgrade to image_id'
+
+                status = wait(cephadm_module, cephadm_module.upgrade_status())
+                assert not status.is_paused
+                assert not status.message.startswith('Error')
+                assert not cephadm_module.upgrade.upgrade_state.error
+                assert 'UPGRADE_FAILED_PULL' not in cephadm_module.health_checks
+
+                assert wait(cephadm_module, cephadm_module.upgrade_stop()
+                            ) == 'Stopped upgrade to image_id'
+
+
+@mock.patch("cephadm.serve.CephadmServe._run_cephadm", _run_cephadm('{}'))
 def test_upgrade_start_hosts_mutually_exclusive_with_bucket(cephadm_module: CephadmOrchestrator):
     with with_host(cephadm_module, 'test'):
         with with_host(cephadm_module, 'test2'):
