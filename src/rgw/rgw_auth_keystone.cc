@@ -76,6 +76,11 @@ admin_token_retry:
   int ret = rgw::keystone::Service::get_admin_token(dpp, token_cache, config,
                                                     y, admin_token, admin_token_cached);
   if (ret < 0) {
+    /* Preserve a Keystone rate limit. Other admin-token failures stay
+     * EINVAL, matching the previous behavior. */
+    if (ret == -ERR_TOO_MANY_REQUESTS) {
+      throw ret;
+    }
     throw -EINVAL;
   }
 
@@ -118,6 +123,12 @@ admin_token_retry:
     ldpp_dout(dpp, 5) << "Failed keystone auth from " << url << " with "
                   << validate.get_http_status() << dendl;
     return boost::none;
+  }
+  if (int rl = rgw::keystone::rate_limit_errno(validate.get_http_status());
+      rl < 0) {
+    ldpp_dout(dpp, 2) << "keystone rate limit (HTTP 429) from " << url
+                      << ": " << token_body_bl.c_str() << dendl;
+    throw rl;
   }
   // throw any other http or connection errors
   if (ret < 0) {
@@ -324,7 +335,16 @@ TokenEngine::authenticate(const DoutPrefixProvider* dpp,
       /* Service token was not found in cache. Go to Keystone for validating
        * the token. The allow_expired here must always be false. */
       ceph_assert(allow_expired == false);
-      st = get_from_keystone(dpp, service_token, allow_expired, y);
+      try {
+        st = get_from_keystone(dpp, service_token, allow_expired, y);
+      } catch (const int err) {
+        /* Reject so a later engine cannot replace the 429, and so Swift
+         * anonymous auth is not tried for a rate-limited token. */
+        if (err == -ERR_TOO_MANY_REQUESTS) {
+          return result_t::reject(err);
+        }
+        throw;
+      }
 
       if (! st) {
         return result_t::deny(-EACCES);
@@ -364,7 +384,14 @@ TokenEngine::authenticate(const DoutPrefixProvider* dpp,
   /* Token not in cache. Go to the Keystone for validation. This happens even
    * for the legacy PKI/PKIz token types. That's it, after the PKI/PKIz
    * RadosGW-side validation has been removed, we always ask Keystone. */
-  t = get_from_keystone(dpp, token, allow_expired, y);
+  try {
+    t = get_from_keystone(dpp, token, allow_expired, y);
+  } catch (const int err) {
+    if (err == -ERR_TOO_MANY_REQUESTS) {
+      return result_t::reject(err);
+    }
+    throw;
+  }
   if (! t) {
     return result_t::deny(-EACCES);
   }
@@ -444,6 +471,9 @@ EC2Engine::get_from_keystone(const DoutPrefixProvider* dpp, const std::string_vi
   if (ret < 0) {
     ldpp_dout(dpp, 2) << "s3 keystone: cannot get token for keystone access"
                   << dendl;
+    if (ret == -ERR_TOO_MANY_REQUESTS) {
+      return std::make_pair(boost::none, ret);
+    }
     throw ret;
   }
 
@@ -487,6 +517,13 @@ EC2Engine::get_from_keystone(const DoutPrefixProvider* dpp, const std::string_vi
   } else if (validate.get_http_status() ==
           decltype(validate)::HTTP_STATUS_NOTFOUND) {
     return std::make_pair(boost::none, -ERR_INVALID_ACCESS_KEY);
+  } else if (int rl = rgw::keystone::rate_limit_errno(validate.get_http_status());
+             rl < 0) {
+    /* Not an unknown access key. authenticate() rejects this so a later
+     * engine does not report InvalidAccessKeyId or cache a negative user. */
+    ldpp_dout(dpp, 2) << "s3 keystone: rate limited (HTTP 429): "
+                      << token_body_bl.c_str() << dendl;
+    return std::make_pair(boost::none, rl);
   }
   // throw any other http or connection errors
   if (ret < 0) {
@@ -559,6 +596,12 @@ auto EC2Engine::get_secret_from_keystone(const DoutPrefixProvider* dpp,
   if (secret.get_http_status() ==
           decltype(secret)::HTTP_STATUS_NOTFOUND) {
     return make_pair(boost::none, -ERR_INVALID_ACCESS_KEY);
+  }
+  if (int rl = rgw::keystone::rate_limit_errno(secret.get_http_status());
+      rl < 0) {
+    ldpp_dout(dpp, 2) << "s3 keystone: rate limited (HTTP 429) while "
+                      << "fetching secret: " << token_body_bl.c_str() << dendl;
+    return make_pair(boost::none, rl);
   }
   // return any other http or connection errors
   if (ret < 0) {
@@ -742,6 +785,12 @@ rgw::auth::Engine::result_t EC2Engine::authenticate(
   auto [t, secret_key, failure_reason] =
     get_access_token(dpp, access_key_id, string_to_sign,
                      signature, signature_factory, ignore_signature, y);
+  /* Reject a Keystone 429 before any later engine can replace it with
+   * InvalidAccessKeyId, and before the local engine caches a negative
+   * user lookup for this access key. */
+  if (failure_reason == -ERR_TOO_MANY_REQUESTS) {
+    return result_t::reject(failure_reason);
+  }
   if (! t) {
     if (failure_reason == -ERR_SIGNATURE_NO_MATCH) {
       // we looked up a secret but it didn't generate the same signature as

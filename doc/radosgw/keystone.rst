@@ -283,6 +283,20 @@ policies and idenitity policies with ``StringEquals``, ``StringNotEquals`` etc.
 
 See :doc:`bucketpolicy` for list of supported condition keys.
 
+Keystone rate limiting
+----------------------
+
+When Keystone, or a proxy in front of it, answers HTTP ``429 Too Many
+Requests`` during token or EC2 credential checks, the gateway returns
+``429`` to the client. S3 responses use the error code ``TooManyRequests``.
+Swift responses use ``Too Many Requests``. The same request is not reported
+as ``403 InvalidAccessKeyId`` or ``500 InternalError``, and the gateway does
+not treat the access key as unknown.
+
+Clients should retry. This is separate from the object gateway's own user
+and bucket rate limits, which still respond with ``503`` and S3 error code
+``SlowDown``.
+
 Service Token Support
 ---------------------
 

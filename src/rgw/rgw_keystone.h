@@ -30,6 +30,18 @@ static inline std::string rgw_get_token_id(const std::string& token)
 namespace rgw {
 namespace keystone {
 
+/* Keystone, or a proxy in front of it, answers HTTP 429 when it
+ * rate-limits. That is not an authentication failure.
+ * rgw_http_error_to_errno() would otherwise turn it into
+ * ERR_INTERNAL_ERROR. Returns 0 when the status is not a rate limit. */
+inline int rate_limit_errno(long http_status) noexcept
+{
+  if (http_status == RGWHTTPClient::HTTP_STATUS_TOO_MANY_REQUESTS) {
+    return -ERR_TOO_MANY_REQUESTS;
+  }
+  return 0;
+}
+
 class Config {
 protected:
   Config() = default;
