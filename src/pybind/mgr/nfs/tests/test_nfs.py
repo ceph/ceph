@@ -1313,6 +1313,58 @@ NFS_CORE_PARAM {
     def test_create_export_cephfs_with_invalid_cmount_path(self):
         self._do_mock_test(self._do_test_create_export_cephfs_with_invalid_cmount_path)
 
+    def test_create_export_cephfs_with_sibling_cmount_path(self):
+        self._do_mock_test(self._do_test_create_export_cephfs_with_sibling_cmount_path)
+
+    def test_mds_cap_path_quoted_when_needed(self):
+        """An export's own path is its default cmount_path and so ends up in
+        the MDS cap of its user, where only [a-zA-Z0-9_./-] parses unquoted.
+        """
+        from nfs.export import _mds_cap_path
+
+        assert _mds_cap_path('/volumes/_nogroup/sub1') == '/volumes/_nogroup/sub1'
+        assert _mds_cap_path('/team files') == '"/team files"'
+
+    def test_mds_cap_path_rejects_quote(self):
+        """A quote in a path would close the quoted path of the cap early.
+
+        The rest of the name would then be read as further grants, so a
+        directory named to carry one, exported by an admin who never looks at
+        the name, would hand its client the caps it names.
+        """
+        from nfs.exception import NFSInvalidOperation
+        from nfs.export import _mds_cap_path
+
+        with pytest.raises(NFSInvalidOperation) as e:
+            _mds_cap_path('/volumes/sub", allow rw path="/')
+        assert 'cannot contain a double quote' in str(e.value)
+
+    def test_create_export_cephfs_default_cmount_path(self):
+        self._do_mock_test(self._do_test_create_export_cephfs_default_cmount_path)
+
+    def test_apply_export_cephfs_default_cmount_path(self):
+        self._do_mock_test(self._do_test_apply_export_cephfs_default_cmount_path)
+
+    def test_apply_export_cephfs_keeps_existing_cmount_path(self):
+        self._do_mock_test(self._do_test_apply_export_cephfs_keeps_existing_cmount_path)
+
+    def test_create_export_cephfs_default_cmount_path_skips_client_pool(self):
+        self._do_mock_test(
+            self._do_test_create_export_cephfs_default_cmount_path_skips_client_pool,
+            clients_per_pool=3)
+
+    def test_apply_export_cephfs_path_change_follows_default_cmount_path(self):
+        self._do_mock_test(
+            self._do_test_apply_export_cephfs_path_change_follows_default_cmount_path)
+
+    def test_apply_export_cephfs_without_stored_cmount_path(self):
+        self._do_mock_test(self._do_test_apply_export_cephfs_without_stored_cmount_path)
+
+    def test_create_export_cephfs_root_cmount_path_joins_client_pool(self):
+        self._do_mock_test(
+            self._do_test_create_export_cephfs_root_cmount_path_joins_client_pool,
+            clients_per_pool=3)
+
     def _do_test_create_export_cephfs(self):
         nfs_mod = Module('nfs', '', '')
         conf = ExportMgr(nfs_mod)
@@ -1673,6 +1725,300 @@ EXPORT {
                 cmount_path='/invalid',
                 )
         assert "Invalid cmount_path: '/invalid'" in str(e.value)
+
+    def _do_test_create_export_cephfs_with_sibling_cmount_path(self):
+        """A client mounted at /team cannot serve the sibling /team2."""
+        nfs_mod = Module('nfs', '', '')
+        conf = ExportMgr(nfs_mod)
+
+        with pytest.raises(Exception) as e:
+            conf.create_export(
+                fsal_type='cephfs',
+                cluster_id=self.cluster_id,
+                fs_name='myfs',
+                path='/team2',
+                pseudo_path='/team2',
+                read_only=False,
+                squash='none',
+                cmount_path='/team',
+            )
+        assert "Invalid cmount_path: '/team'" in str(e.value)
+
+    def _do_test_create_export_cephfs_default_cmount_path(self):
+        """An export that asks for no cmount_path gets a client of its own.
+
+        One root mounted client shared by every export of a filesystem is
+        reachable, through a forged file handle, by the NFS clients of any one
+        of those exports, so an export defaults to being mounted and cephx
+        restricted at its own path instead.
+        """
+        from nfs.export import get_user_id
+
+        nfs_mod = Module('nfs', '', '')
+        conf = ExportMgr(nfs_mod)
+
+        created: List = []
+        with mock.patch.object(conf, '_create_user_key',
+                               side_effect=self._create_key_mock(created)):
+            for pseudo, path in (('/sub1', '/volumes/_nogroup/sub1/uuid1'),
+                                 ('/sub2', '/volumes/_nogroup/sub2/uuid2')):
+                conf.create_export(
+                    fsal_type='cephfs',
+                    cluster_id=self.cluster_id,
+                    fs_name='myfs',
+                    path=path,
+                    pseudo_path=pseudo,
+                    read_only=False,
+                    squash='none',
+                )
+
+        first = conf._fetch_export(self.cluster_id, '/sub1')
+        second = conf._fetch_export(self.cluster_id, '/sub2')
+        assert first.fsal.cmount_path == '/volumes/_nogroup/sub1/uuid1'
+        assert second.fsal.cmount_path == '/volumes/_nogroup/sub2/uuid2'
+        # Separate cmount_paths mean separate CephX users...
+        assert first.fsal.user_id == f'nfs.{get_user_id(self.cluster_id, "myfs", first.path)}'
+        assert second.fsal.user_id == f'nfs.{get_user_id(self.cluster_id, "myfs", second.path)}'
+        assert first.fsal.user_id != second.fsal.user_id
+        # ...each of them restricted by its MDS caps to its own export path.
+        assert created == [
+            (first.fsal.user_id, '/volumes/_nogroup/sub1/uuid1', 'myfs'),
+            (second.fsal.user_id, '/volumes/_nogroup/sub2/uuid2', 'myfs'),
+        ]
+
+    def _do_test_apply_export_cephfs_default_cmount_path(self):
+        """An applied export without a cmount_path gets its own path too.
+
+        This is the path OpenStack Manila and the other callers that write a
+        whole export dict take.
+        """
+        from nfs.export import get_user_id
+
+        nfs_mod = Module('nfs', '', '')
+        conf = ExportMgr(nfs_mod)
+
+        r = conf.apply_export(self.cluster_id, json.dumps({
+            'path': '/volumes/_nogroup/sub1/uuid1',
+            'pseudo': '/sub1',
+            'cluster_id': self.cluster_id,
+            'squash': 'none',
+            'fsal': {'name': 'CEPH', 'fs_name': 'myfs'},
+        }))
+        assert len(r.changes) == 1
+
+        export = conf._fetch_export(self.cluster_id, '/sub1')
+        assert export.fsal.cmount_path == '/volumes/_nogroup/sub1/uuid1'
+        assert export.fsal.user_id == \
+            f'nfs.{get_user_id(self.cluster_id, "myfs", export.path)}'
+
+    def _do_test_apply_export_cephfs_keeps_existing_cmount_path(self):
+        """Updating an export leaves the client it already mounts on alone.
+
+        Exports created before per-export clients, or sharing one on purpose,
+        keep their cmount_path when re-applied without one, so an update does
+        not move them to a different CephX user behind the admin's back.
+        """
+        nfs_mod = Module('nfs', '', '')
+        conf = ExportMgr(nfs_mod)
+
+        conf.create_export(
+            fsal_type='cephfs',
+            cluster_id=self.cluster_id,
+            fs_name='myfs',
+            path='/volumes/_nogroup/sub1/uuid1',
+            pseudo_path='/sub1',
+            read_only=False,
+            squash='none',
+            cmount_path='/',
+        )
+        before = conf._fetch_export(self.cluster_id, '/sub1')
+        assert before.fsal.cmount_path == '/'
+
+        r = conf.apply_export(self.cluster_id, json.dumps({
+            'path': '/volumes/_nogroup/sub1/uuid1',
+            'pseudo': '/sub1',
+            'cluster_id': self.cluster_id,
+            'access_type': 'RO',
+            'squash': 'none',
+            'fsal': {'name': 'CEPH', 'fs_name': 'myfs'},
+        }))
+        assert len(r.changes) == 1
+
+        after = conf._fetch_export(self.cluster_id, '/sub1')
+        assert after.access_type == 'RO'
+        assert after.fsal.cmount_path == '/'
+        assert after.fsal.user_id == before.fsal.user_id
+
+    def _do_test_create_export_cephfs_default_cmount_path_skips_client_pool(self):
+        """A client pool is shared too, so it takes an explicit cmount_path.
+
+        Pool users are mounted at / and carry mds 'allow rw path=/', which is
+        the very sharing an export must opt into, so a cluster asking for a
+        client pool no longer pulls exports into one by default.
+        """
+        from nfs.export import get_user_id
+        from nfs.utils import ceph_users_obj_name
+
+        nfs_mod = Module('nfs', '', '')
+        conf = ExportMgr(nfs_mod)
+
+        created: List = []
+        with mock.patch.object(conf, '_create_user_key',
+                               side_effect=self._create_key_mock(created)):
+            conf.create_export(
+                fsal_type='cephfs',
+                cluster_id=self.cluster_id,
+                fs_name='myfs',
+                path='/volumes/_nogroup/sub1/uuid1',
+                pseudo_path='/sub1',
+                read_only=False,
+                squash='none',
+            )
+
+        export = conf._fetch_export(self.cluster_id, '/sub1')
+        assert export.fsal.cmount_path == '/volumes/_nogroup/sub1/uuid1'
+        assert export.fsal.user_id == \
+            f'nfs.{get_user_id(self.cluster_id, "myfs", export.path)}'
+        assert created == [
+            (export.fsal.user_id, '/volumes/_nogroup/sub1/uuid1', 'myfs')]
+        # No pool was provisioned, so nothing holds root capable users.
+        assert conf._rados(self.cluster_id).read_obj(
+            ceph_users_obj_name(self.cluster_id)) is None
+
+    def _do_test_apply_export_cephfs_path_change_follows_default_cmount_path(self):
+        """Moving an export with a client of its own moves the client too.
+
+        An update inherits the cmount_path of the export it replaces, but a
+        client mounted at the path being left behind cannot serve the new one,
+        so the moved export gets a client at the path it moves to. The two
+        paths here share a prefix, which is as far apart as two paths can look
+        to a containment check that does not mind directory boundaries.
+        """
+        from nfs.export import get_user_id
+
+        nfs_mod = Module('nfs', '', '')
+        conf = ExportMgr(nfs_mod)
+
+        conf.create_export(
+            fsal_type='cephfs',
+            cluster_id=self.cluster_id,
+            fs_name='myfs',
+            path='/volumes/_nogroup/sub1/uuid1',
+            pseudo_path='/sub1',
+            read_only=False,
+            squash='none',
+        )
+        before = conf._fetch_export(self.cluster_id, '/sub1')
+        assert before.fsal.cmount_path == '/volumes/_nogroup/sub1/uuid1'
+
+        r = conf.apply_export(self.cluster_id, json.dumps({
+            'path': '/volumes/_nogroup/sub1/uuid12',
+            'pseudo': '/sub1',
+            'cluster_id': self.cluster_id,
+            'squash': 'none',
+            'fsal': {'name': 'CEPH', 'fs_name': 'myfs'},
+        }))
+        assert r.changes == [{'pseudo': '/sub1', 'state': 'updated'}]
+
+        after = conf._fetch_export(self.cluster_id, '/sub1')
+        assert after.path == '/volumes/_nogroup/sub1/uuid12'
+        assert after.fsal.cmount_path == '/volumes/_nogroup/sub1/uuid12'
+        assert after.fsal.user_id == \
+            f'nfs.{get_user_id(self.cluster_id, "myfs", after.path)}'
+        assert after.fsal.user_id != before.fsal.user_id
+
+    def _do_test_apply_export_cephfs_without_stored_cmount_path(self):
+        """An export written before cmount_path existed gets its own client.
+
+        Such an export carries no cmount_path at all, so there is none to
+        inherit and the first update after the upgrade hands it a client of
+        its own, restricted to its path, rather than the root mounted one it
+        had. Its old CephX user is left behind.
+        """
+        from nfs.export import get_user_id
+        from nfs.utils import conf_obj_name, export_obj_name
+
+        nfs_mod = Module('nfs', '', '')
+        conf = ExportMgr(nfs_mod)
+
+        conf.create_export(
+            fsal_type='cephfs',
+            cluster_id=self.cluster_id,
+            fs_name='myfs',
+            path='/volumes/_nogroup/sub1/uuid1',
+            pseudo_path='/sub1',
+            read_only=False,
+            squash='none',
+            cmount_path='/',
+        )
+        # Rewrite it the way a cluster that predates cmount_path stored it.
+        stored = conf._fetch_export(self.cluster_id, '/sub1')
+        stored.fsal.cmount_path = None
+        conf._rados(self.cluster_id).update_obj(
+            format_block(stored.to_export_block()),
+            export_obj_name(stored.export_id),
+            conf_obj_name(self.cluster_id))
+        conf = ExportMgr(nfs_mod)
+        before = conf._fetch_export(self.cluster_id, '/sub1')
+        assert before.fsal.cmount_path is None
+
+        r = conf.apply_export(self.cluster_id, json.dumps({
+            'path': '/volumes/_nogroup/sub1/uuid1',
+            'pseudo': '/sub1',
+            'cluster_id': self.cluster_id,
+            'access_type': 'RO',
+            'squash': 'none',
+            'fsal': {'name': 'CEPH', 'fs_name': 'myfs'},
+        }))
+        assert r.changes == [{'pseudo': '/sub1', 'state': 'updated'}]
+
+        after = conf._fetch_export(self.cluster_id, '/sub1')
+        assert after.access_type == 'RO'
+        assert after.fsal.cmount_path == '/volumes/_nogroup/sub1/uuid1'
+        assert after.fsal.user_id == \
+            f'nfs.{get_user_id(self.cluster_id, "myfs", after.path)}'
+        assert after.fsal.user_id != before.fsal.user_id
+
+    def _do_test_create_export_cephfs_root_cmount_path_joins_client_pool(self):
+        """An export of a subvolume joins a pool once it asks for /.
+
+        This is how a client pool is used now that an export does not mount
+        at / unless it says so.
+        """
+        from nfs.export import get_pool_user_id
+        from nfs.ganesha_conf import CephUsers
+        from nfs.utils import ceph_users_obj_name
+
+        nfs_mod = Module('nfs', '', '')
+        conf = ExportMgr(nfs_mod)
+
+        created: List = []
+        with mock.patch.object(conf, '_create_user_key',
+                               side_effect=self._create_key_mock(created)):
+            conf.create_export(
+                fsal_type='cephfs',
+                cluster_id=self.cluster_id,
+                fs_name='myfs',
+                path='/volumes/_nogroup/sub1/uuid1',
+                pseudo_path='/sub1',
+                read_only=False,
+                squash='none',
+                cmount_path='/',
+            )
+
+        export = conf._fetch_export(self.cluster_id, '/sub1')
+        assert export.fsal.cmount_path == '/'
+        # The export carries slot 0 of the pool and the pool users are the
+        # root mounted ones, not ones restricted to the export's path.
+        assert export.fsal.user_id == get_pool_user_id(self.cluster_id, 'myfs', 0)
+        assert created == [
+            (get_pool_user_id(self.cluster_id, 'myfs', i), '/', 'myfs')
+            for i in range(3)]
+
+        raw = conf._rados(self.cluster_id).read_obj(
+            ceph_users_obj_name(self.cluster_id))
+        assert raw is not None
+        assert len(CephUsers.from_raw(raw).users_for_fs('myfs')) == 3
 
     def _do_test_cluster_ls(self):
         nfs_mod = Module('nfs', '', '')
