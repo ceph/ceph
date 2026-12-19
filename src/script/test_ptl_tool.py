@@ -220,6 +220,38 @@ def test_merge_pr_or_abort_conflict_abort_fails(ptl_tool, caplog):
     )
 
 # ---------------------------------------------------------------------------
+# check_pr_not_merged_or_closed(): --prs must refuse a PR number GitHub
+# already reports as merged or closed-without-merge (tracker #84010)
+# ---------------------------------------------------------------------------
+
+def test_check_pr_not_merged_or_closed_passes_on_open_pr(ptl_tool):
+    """An open, unmerged PR should not raise."""
+    response = {"merged": False, "state": "open"}
+    ptl_tool.check_pr_not_merged_or_closed(123, response)  # no exception
+
+
+def test_check_pr_not_merged_or_closed_rejects_merged_pr(ptl_tool, caplog):
+    response = {
+        "merged": True,
+        "state": "closed",
+        "merged_at": "2026-01-01T00:00:00Z",
+        "merge_commit_sha": "deadbeef",
+    }
+    with caplog.at_level(logging.ERROR, logger=ptl_tool.log.name):
+        with pytest.raises(SystemExit):
+            ptl_tool.check_pr_not_merged_or_closed(456, response)
+    assert any("456" in r.message and "already merged" in r.message for r in caplog.records)
+
+
+def test_check_pr_not_merged_or_closed_rejects_closed_unmerged_pr(ptl_tool, caplog):
+    response = {"merged": False, "state": "closed"}
+    with caplog.at_level(logging.ERROR, logger=ptl_tool.log.name):
+        with pytest.raises(SystemExit):
+            ptl_tool.check_pr_not_merged_or_closed(789, response)
+    assert any("789" in r.message and "closed" in r.message for r in caplog.records)
+
+
+# ---------------------------------------------------------------------------
 # ensure_clean_checkout(): leftover in-progress merges from previous runs
 # must be detected and automatically cleaned up before any operations begin
 # ---------------------------------------------------------------------------
