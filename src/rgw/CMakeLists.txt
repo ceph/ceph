@@ -180,7 +180,8 @@ if(WITH_RADOSGW_LANCEDB)
     rgw_s3vector.cc
     rgw_s3vector_filter.cc
     rgw_s3vector_parse.cc
-    rgw_s3vector_background.cc)
+    rgw_s3vector_background.cc
+    rgw_vector_bucket_admin.cc)
 endif()
 
 if(WITH_RADOSGW_AMQP_ENDPOINT)
