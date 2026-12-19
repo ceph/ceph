@@ -199,6 +199,12 @@ describe('ConfigOptionComponent', () => {
     expect(component).toBeTruthy();
   });
 
+  it('should show a reset button for every option', () => {
+    fixture.detectChanges();
+    const buttons = fixture.nativeElement.querySelectorAll('button');
+    expect(buttons).toHaveLength(9);
+  });
+
   describe('optionNameToText', () => {
     it('should format config option names correctly', () => {
       const configOptionNames = {
