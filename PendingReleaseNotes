@@ -125,6 +125,10 @@
   enable it. ``rgw_heap_release_bytes`` (64 MiB by default) sets how much it
   tries to return each time; a pass is skipped while less than that is free.
 
+* RGW: ``radosgw-admin bilog autotrim`` accepts an optional ``--bucket`` to run
+  integrated bilog trim for a single bucket instance instead of a global trim
+  pass over many instances.
+
 * RGW: ``radosgw-admin bilog trim`` without ``--end-marker`` now requires
   ``--yes-i-really-mean-it``, because such a trim has no upper bound and can
   remove bilog entries that other zones have not synced yet.
