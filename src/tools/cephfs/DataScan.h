@@ -208,11 +208,16 @@ class MetadataDriver : public RecoveryDriver, public MetadataTool
      * Work out which fragment of a directory should contain a named
      * dentry, recursing up the trace as necessary to retrieve
      * fragtrees.
+     *
+     * @param depth the number of recursive calls before this call. The
+     *              recursion stops at a limit, because old backtraces can
+     *              make a loop.
      */
     int get_frag_of(
         inodeno_t dirino,
         const std::string &dname,
-        frag_t *result_ft);
+        frag_t *result_ft,
+        unsigned depth = 0);
 
   public:
 
