@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <array>
 #include <iterator>
 #include <memory>
 #include <optional>
@@ -390,6 +391,39 @@ enum class SignatureFlavor {
   BARE_HEX,
   NAMED_BASE64
 };
+
+// The digest algorithms accepted for swift tempurl and formpost signatures.
+// The same list drives the signature helper lookup for both the bare-hex
+// and the "name:base64" signature forms, and the "allowed_digests" reported
+// by the /info API.
+template <typename... HMACs>
+struct digest_list {
+  static constexpr std::array names{signature_hash_name<HMACs>...};
+
+  // falls back to a Base instance (the "bad signature" helper) if x is no
+  // known signature format
+  template <typename Base, template <typename, SignatureFlavor> class Helper>
+  static std::unique_ptr<Base> make(std::string_view x) {
+    std::unique_ptr<Base> h;
+    const size_t pos = x.find(':');
+    if (pos == x.npos) {
+      (void)((x.size() == signature_hash_size<HMACs> * 2 &&
+              (h = std::make_unique<Helper<HMACs, SignatureFlavor::BARE_HEX>>())) || ...);
+    } else {
+      const auto type = x.substr(0, pos);
+      (void)((type == signature_hash_name<HMACs> &&
+              (h = std::make_unique<Helper<HMACs, SignatureFlavor::NAMED_BASE64>>())) || ...);
+    }
+    if (!h) {
+      h = std::make_unique<Base>();
+    }
+    return h;
+  }
+};
+
+using swift_digests = digest_list<ceph::crypto::HMACSHA1,
+                                  ceph::crypto::HMACSHA256,
+                                  ceph::crypto::HMACSHA512>;
 
 template <typename HASHFLAVOR, SignatureFlavor SIGNATUREFLAVOR>
 class FormatSignature {
