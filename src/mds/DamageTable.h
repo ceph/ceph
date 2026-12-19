@@ -183,6 +183,12 @@ class DamageTable
 
     bool is_dirfrag_damaged(const CDir *dir_frag) const;
 
+    /**
+     * Whether a dentry of this dirfrag was found damaged: the dirfrag is
+     * then complete in the cache without it.
+     */
+    bool has_dentry_damage(const CDir *dir_frag) const;
+
     bool is_remote_damaged(const inodeno_t ino) const;
 
     void dump(Formatter *f) const;

@@ -334,6 +334,13 @@ bool DamageTable::is_dirfrag_damaged(
       DirFragIdent(dir_frag->inode->ino(), dir_frag->frag)) > 0;
 }
 
+bool DamageTable::has_dentry_damage(const CDir *dir_frag) const
+{
+  auto it = dentries.find(
+      DirFragIdent(dir_frag->inode->ino(), dir_frag->frag));
+  return it != dentries.end() && !it->second.empty();
+}
+
 bool DamageTable::is_remote_damaged(
     const inodeno_t ino) const
 {
