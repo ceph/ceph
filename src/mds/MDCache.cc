@@ -10588,7 +10588,14 @@ void MDCache::find_ino_peers(inodeno_t ino, MDSContext *c,
     return;
   }
   ceph_assert(!in);
-  
+
+  if (has_deferred_caps() &&
+      open_deferred_ino(ino, new MDSInternalContextWrapper(mds,
+	new LambdaContext([c](int r) {
+	  c->complete(r >= 0 ? 0 : -ESTALE);
+	}))))
+    return;
+
   ceph_tid_t tid = ++find_ino_peer_last_tid;
   find_ino_peer_info_t& fip = find_ino_peer[tid];
   fip.ino = ino;
