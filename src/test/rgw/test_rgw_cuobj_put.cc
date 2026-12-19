@@ -17,6 +17,7 @@
 #include "rgw_client_io.h"
 #include "rgw_cuobj.h"
 #include "rgw_process_env.h"
+#include "rgw_auth_s3.h"
 #include "rgw_rest_s3.h"
 #include "rgw_sal_filter.h"
 #include "rgw_tracer.h"
@@ -39,6 +40,7 @@ struct FakeRdma {
   unsigned processes = 0;
   unsigned completes = 0;
   std::string stored;
+  std::string descriptor;
   std::vector<std::string> events;
 
   void reset() {
@@ -47,6 +49,7 @@ struct FakeRdma {
     process_error = complete_error = 0;
     acquisitions = reads = releases = prepares = processes = completes = 0;
     stored.clear();
+    descriptor.clear();
     events.clear();
     buffer.ptr = data.data();
     buffer.size = data.size();
@@ -176,6 +179,8 @@ protected:
   std::unique_ptr<req_state> state;
   std::unique_ptr<TestPut> op;
 
+  virtual const char* token_header() const { return "HTTP_X_AMZ_RDMA_TOKEN"; }
+
   void SetUp() override {
     rdma.reset();
     ASSERT_EQ(0, RGWCuObjServer::init(g_ceph_context));
@@ -183,7 +188,7 @@ protected:
     penv.site = site.get();
     ASSERT_EQ(0, client.init(g_ceph_context));
     client.env.set("REQUEST_METHOD", "PUT");
-    client.env.set("HTTP_X_AMZ_RDMA_TOKEN", "1234:4:1:0:1:0:0");
+    client.env.set(token_header(), "1234:4:1:0:1:0:0");
     state = std::make_unique<req_state>(g_ceph_context, penv, &client.env, 0);
     state->cio = &io;
     state->formatter = ceph::Formatter::create("xml");
@@ -228,6 +233,73 @@ protected:
   }
 };
 
+TEST_F(CuObjPut, AnonymousRequestsCannotUseRdmaInfo)
+{
+  using namespace rgw::auth::s3;
+  using Status = rgw::auth::Engine::result_t::Status;
+  auto* cct = g_ceph_context;
+  const rgw::auth::ImplicitTenants tenants(cct->_conf);
+  AWSAuthStrategy<AWSGeneralAbstractor, true> strategy(cct, tenants, &driver);
+  S3AnonymousEngine engine(cct, &strategy);
+  ASSERT_EQ(Status::GRANTED,
+            engine.authenticate(state.get(), state.get(), null_yield).get_status());
+  client.env.set("HTTP_X_RDMA_INFO", "1234:4:1:0:1:0:0");
+  EXPECT_EQ(Status::DENIED,
+            engine.authenticate(state.get(), state.get(), null_yield).get_status());
+}
+
+class CuObjPutHeader : public CuObjPut,
+                      public ::testing::WithParamInterface<const char*> {
+  const char* token_header() const override { return GetParam(); }
+};
+
+TEST_P(CuObjPutHeader, EmptyHttpBodyStoresTheRdmaPayload)
+{
+  state->length = "0";
+  state->content_length = 0;
+  ASSERT_EQ(0, op->get_params(null_yield));
+  op->execute(null_yield);
+  ASSERT_EQ(0, op->get_ret());
+  EXPECT_EQ(rdma.descriptor, "1234:4:1:0:1:0:0");
+  EXPECT_EQ(rdma.reads, 1);
+  EXPECT_EQ(rdma.stored, "abcd");
+  EXPECT_EQ(state->obj_size, 4);
+  op->complete();
+  EXPECT_EQ(client.statuses, std::vector<int>({200}));
+  EXPECT_EQ(client.headers.at("x-amz-rdma-reply"), "200");
+  EXPECT_EQ(client.headers.at("x-amz-rdma-bytes-transferred"), "4");
+  EXPECT_EQ(rdma.events, std::vector<std::string>(
+      {"rdma_complete", "storage_complete", "http_status"}));
+}
+
+TEST_P(CuObjPutHeader, UnavailableCuObjectDoesNotAcceptAnEmptyPut)
+{
+  RGWCuObjServer::shutdown();
+  EXPECT_EQ(-ERR_INTERNAL_ERROR, op->get_params(null_yield));
+  EXPECT_EQ(rdma.acquisitions, 0);
+  EXPECT_EQ(rdma.reads, 0);
+  EXPECT_EQ(rdma.completes, 0);
+}
+
+TEST_P(CuObjPutHeader, EmptyTokenIsRejected)
+{
+  client.env.set(GetParam(), "");
+  EXPECT_EQ(-EINVAL, op->get_params(null_yield));
+  EXPECT_EQ(state->err.message, "The RDMA descriptor must not be empty.");
+  EXPECT_EQ(rdma.reads, 0);
+}
+
+TEST_F(CuObjPut, ConflictingAliasesAreRejected)
+{
+  client.env.set("HTTP_X_RDMA_INFO", "5678:4:1:0:1:0:0");
+  EXPECT_EQ(-EINVAL, op->get_params(null_yield));
+  EXPECT_EQ(state->err.message, "x-amz-rdma-token and x-rdma-info must match.");
+  EXPECT_EQ(rdma.reads, 0);
+}
+
+INSTANTIATE_TEST_SUITE_P(RequestHeaders, CuObjPutHeader,
+                        ::testing::Values("HTTP_X_AMZ_RDMA_TOKEN", "HTTP_X_RDMA_INFO"));
+
 class CuObjPutReadFailure : public CuObjPut,
                           public ::testing::WithParamInterface<ssize_t> {};
 
@@ -270,14 +342,6 @@ TEST_F(CuObjPut, CompleteReadCommitsThePayloadBeforeSuccess)
   EXPECT_EQ(client.headers.at("x-amz-rdma-bytes-transferred"), "4");
   EXPECT_EQ(rdma.events, std::vector<std::string>(
       {"rdma_complete", "storage_complete", "http_status"}));
-}
-
-TEST_F(CuObjPut, TokenWithoutCuObjectFailsWith500)
-{
-  RGWCuObjServer::shutdown(); // library absent or init failed
-  EXPECT_EQ(op->get_params(null_yield), -ERR_INTERNAL_ERROR);
-  EXPECT_EQ(rdma.acquisitions, 0);
-  EXPECT_EQ(rdma.reads, 0);
 }
 
 TEST_F(CuObjPut, InvalidDescriptorSizeReturnsInvalidArgument)
@@ -365,11 +429,12 @@ size_t RGWCuObjServer::parse_rdma_descriptor_size(const std::string&) {
 }
 ssize_t RGWCuObjServer::rdma_read_from_client(const std::string&, RDMABufEntry* buffer,
                                             uint64_t offset, size_t size,
-                                            const std::string&) {
+                                            const std::string& descriptor) {
   EXPECT_EQ(buffer, &rdma.buffer);
   EXPECT_EQ(offset, 0);
   EXPECT_EQ(size, rdma.descriptor_size);
   ++rdma.reads;
+  rdma.descriptor = descriptor;
   rdma.events.push_back("rdma_complete");
   return rdma.result;
 }
