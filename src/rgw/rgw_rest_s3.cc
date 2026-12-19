@@ -4080,6 +4080,18 @@ int RGWCopyObj_ObjStore_S3::get_params(optional_yield y)
     obj_legal_hold = new RGWObjectLegalHold(obj_legal_hold_str);
   }
 
+  const char *cksum_algorithm =
+      s->info.env->get("HTTP_X_AMZ_CHECKSUM_ALGORITHM");
+  if (cksum_algorithm) {
+    req_cksum_type = rgw::cksum::parse_cksum_type(cksum_algorithm);
+    if (req_cksum_type == rgw::cksum::Type::none ||
+        !rgw::cksum::Cksum::checksums[uint16_t(req_cksum_type)].aws()) {
+      s->err.message = "invalid x-amz-checksum-algorithm value";
+      ldpp_dout(this, 0) << s->err.message << dendl;
+      return -EINVAL;
+    }
+  }
+
   if_mod = s->info.env->get("HTTP_X_AMZ_COPY_SOURCE_IF_MODIFIED_SINCE");
   if_unmod = s->info.env->get("HTTP_X_AMZ_COPY_SOURCE_IF_UNMODIFIED_SINCE");
   if_match = s->info.env->get("HTTP_X_AMZ_COPY_SOURCE_IF_MATCH");
@@ -4209,6 +4221,22 @@ void RGWCopyObj_ObjStore_S3::send_response()
     dump_time_exact_seconds(s, "LastModified", mtime);
     if (!etag.empty()) {
       s->formatter->dump_format("ETag", "\"%s\"",etag.c_str());
+    }
+    if (result_cksum && result_cksum->aws()) {
+      const bool is_multipart = result_parts_count
+          ? *result_parts_count > 0
+          : result_cksum->composite();
+      auto [cksum_flags, cksum_type] =
+          rgw::cksum::get_checksum_type(*result_cksum, is_multipart);
+      std::string armored_cksum = result_cksum->to_armor();
+      if (cksum_flags == rgw::cksum::Cksum::FLAG_COMPOSITE &&
+          result_parts_count && *result_parts_count > 0) {
+        armored_cksum = fmt::format("{}-{}", armored_cksum,
+                                    *result_parts_count);
+      }
+      s->formatter->dump_string("ChecksumType", cksum_type);
+      s->formatter->dump_string(result_cksum->element_name(),
+                                armored_cksum);
     }
     s->formatter->close_section();
     rgw_flush_formatter_and_reset(s, s->formatter);

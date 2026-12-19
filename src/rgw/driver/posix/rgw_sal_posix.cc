@@ -3325,6 +3325,11 @@ int POSIXObject::copy_object(const ACLOwner& owner,
                       << ": decrypting or encrypting the data is not supported" << dendl;
     return -ERR_NOT_IMPLEMENTED;
   }
+  if (dp_factory && dp_factory->need_cksum()) {
+    ldpp_dout(dpp, 0) << "ERROR: cannot copy " << get_name()
+                      << ": recomputing a checksum is not supported" << dendl;
+    return -ERR_NOT_IMPLEMENTED;
+  }
 
   int ret;
   POSIXBucket *db = static_cast<POSIXBucket*>(dest_bucket);
@@ -3391,6 +3396,11 @@ int POSIXObject::copy_object(const ACLOwner& owner,
     /* Keep tags if not set */
     if (!attrs[RGW_ATTR_ETAG].length()) {
       attrs[RGW_ATTR_ETAG] = src_attrs[RGW_ATTR_ETAG];
+    }
+    // the checksum describes the data, which the copy does not change
+    if (auto citer = src_attrs.find(RGW_ATTR_CKSUM);
+        citer != src_attrs.end()) {
+      attrs[RGW_ATTR_CKSUM] = citer->second;
     }
     if (!attrs[RGW_ATTR_TAIL_TAG].length() &&
 	rgw::sal::get_attr(src_attrs, RGW_ATTR_TAIL_TAG, tt)) {
