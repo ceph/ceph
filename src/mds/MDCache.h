@@ -129,6 +129,11 @@ enum {
 
   l_mdc_cache_trim_throttle,
 
+  // reconnected caps whose inodes rejoin did not load
+  l_mdc_deferred_caps,
+  l_mdc_deferred_caps_attached,
+  l_mdc_deferred_caps_dropped,
+
   l_mdc_last,
 };
 
@@ -793,6 +798,7 @@ private:
   bool release_deferred_cap(inodeno_t ino, client_t client, uint64_t cap_id);
   void open_deferred_caps_inodes();
   void deferred_ino_opened(inodeno_t ino, int ret, MDSContext *fin);
+  void remove_client_deferred_caps(Session *session);
 
   void rejoin_open_ino_finish(inodeno_t ino, int ret);
   void rejoin_prefetch_ino_finish(inodeno_t ino, int ret);
@@ -1510,7 +1516,13 @@ private:
   inodeno_t deferred_caps_open_next = 0;
   unsigned deferred_caps_opening = 0;
   bool deferred_caps_refill_queued = false;
+  uint64_t num_deferred_caps = 0;
   void defer_clean_cap_imports();
+  void add_deferred_cap(deferred_cap_set_t& dc, client_t client,
+			cap_reconnect_t&& icr);
+  std::map<client_t,cap_reconnect_t>
+    take_deferred_caps(std::map<inodeno_t,deferred_cap_set_t>::iterator p);
+  void adjust_deferred_caps(client_t client, int64_t n);
   std::map<inodeno_t,deferred_cap_set_t>::iterator
     erase_deferred_caps(std::map<inodeno_t,deferred_cap_set_t>::iterator p);
   void record_deferred_ancestors(CInode *in);

@@ -5779,13 +5779,14 @@ void MDCache::defer_clean_cap_imports()
 
     auto& dc = deferred_caps[ino];
     for (auto& [client, by_rank] : p->second) {
-      auto& icr = dc.caps[client] = std::move(by_rank.begin()->second);
+      auto& icr = by_rank.begin()->second;
       // keep a parent hint for open_ino
       if (anchor &&
 	  (!icr.capinfo.pathbase || icr.path.find('/') != std::string::npos)) {
 	icr.capinfo.pathbase = anchor->dirino;
 	icr.path = anchor->d_name;
       }
+      add_deferred_cap(dc, client, std::move(icr));
     }
     if (anchor) {
       dc.dirino = anchor->dirino;
@@ -5827,12 +5828,75 @@ MDCache::erase_deferred_caps(std::map<inodeno_t,deferred_cap_set_t>::iterator p)
     ceph_assert(deferred_no_parent > 0);
     deferred_no_parent--;
   }
+  for (auto& [client, icr] : p->second.caps)
+    adjust_deferred_caps(client, -1);
   p = deferred_caps.erase(p);
   if (deferred_caps.empty()) {
     deferred_parent.clear();
     ceph_assert(deferred_dirs.empty());
+    ceph_assert(num_deferred_caps == 0);
   }
   return p;
+}
+
+void MDCache::adjust_deferred_caps(client_t client, int64_t n)
+{
+  ceph_assert(n > 0 || num_deferred_caps >= (uint64_t)-n);
+  num_deferred_caps += n;
+  if (logger)
+    logger->set(l_mdc_deferred_caps, num_deferred_caps);
+  Session *session = mds->sessionmap.get_session(entity_name_t::CLIENT(client.v));
+  if (session) {
+    ceph_assert(n > 0 || session->num_deferred_caps >= (uint64_t)-n);
+    session->num_deferred_caps += n;
+  }
+}
+
+void MDCache::add_deferred_cap(deferred_cap_set_t& dc, client_t client,
+			       cap_reconnect_t&& icr)
+{
+  dc.caps[client] = std::move(icr);
+  adjust_deferred_caps(client, 1);
+}
+
+std::map<client_t,cap_reconnect_t>
+MDCache::take_deferred_caps(std::map<inodeno_t,deferred_cap_set_t>::iterator p)
+{
+  std::map<client_t,cap_reconnect_t> caps;
+  caps.swap(p->second.caps);
+  for (auto& [client, icr] : caps)
+    adjust_deferred_caps(client, -1);
+  erase_deferred_caps(p);
+  return caps;
+}
+
+// the client's session is closing: its caps go with it
+void MDCache::remove_client_deferred_caps(Session *session)
+{
+  if (!session->num_deferred_caps)
+    return;
+  client_t client = session->get_client();
+  uint64_t n = session->num_deferred_caps;
+  dout(10) << __func__ << " client." << client << " " << n << " caps" << dendl;
+  int count = 0;
+  for (auto p = deferred_caps.begin(); p != deferred_caps.end(); ) {
+    if (!(++count % mds->heartbeat_reset_grace()))
+      mds->heartbeat_reset();
+    auto q = p->second.caps.find(client);
+    if (q == p->second.caps.end()) {
+      ++p;
+      continue;
+    }
+    p->second.caps.erase(q);
+    adjust_deferred_caps(client, -1);
+    if (logger)
+      logger->inc(l_mdc_deferred_caps_dropped);
+    if (p->second.caps.empty())
+      p = erase_deferred_caps(p);
+    else
+      ++p;
+  }
+  ceph_assert(session->num_deferred_caps == 0);
 }
 
 // record where cached ancestors are, for has_deferred_caps_under()
@@ -5914,15 +5978,17 @@ void MDCache::check_deferred_caps_auth()
     }
     dout(10) << __func__ << " not deferring " << p->first << " " << p->second.dirino
 	     << "/" << p->second.dname << (in ? " in cache" : "") << dendl;
-    for (auto& [client, icr] : p->second.caps) {
+    inodeno_t ino = p->first;
+    ++p;
+    auto caps = take_deferred_caps(std::prev(p));
+    for (auto& [client, icr] : caps) {
       if (in && !in->is_auth()) {
-	rejoin_export_caps(p->first, client, icr, in->authority().first, true);
+	rejoin_export_caps(ino, client, icr, in->authority().first, true);
 	exported++;
       } else {
-	cap_imports[p->first][client][MDS_RANK_NONE] = std::move(icr);
+	cap_imports[ino][client][MDS_RANK_NONE] = std::move(icr);
       }
     }
-    p = erase_deferred_caps(p);
   }
   dout(1) << __func__ << ": deferring " << deferred_caps.size() << " of "
 	  << total << " (" << total - deferred_caps.size()
@@ -6009,8 +6075,7 @@ void MDCache::attach_deferred_caps(CInode *in)
     dout(0) << __func__ << " non-auth " << *in << dendl;
     return;
   }
-  auto caps = std::move(p->second.caps);
-  erase_deferred_caps(p);
+  auto caps = take_deferred_caps(p);
 
   if (defer_caps_state == DEFER_CAPS_REJOIN) {
     // rejoin has not attached caps yet: let it do these too
@@ -6029,10 +6094,15 @@ void MDCache::attach_deferred_caps(CInode *in)
 	session->is_killing()) {
       dout(10) << __func__ << " no open session for client." << client
 	       << ", dropping cap on " << *in << dendl;
+      if (logger)
+	logger->inc(l_mdc_deferred_caps_dropped);
       continue;
     }
+    // a stale session gets a stale cap, as if it had been attached in rejoin
     Capability *cap = in->reconnect_cap(client, icr, session);
     attached = true;
+    if (logger)
+      logger->inc(l_mdc_deferred_caps_attached);
     dout(10) << __func__ << " client." << client
 	     << " issued " << ccap_string(cap->issued())
 	     << " wanted " << ccap_string(cap->wanted()) << " on " << *in << dendl;
@@ -6123,7 +6193,10 @@ void MDCache::deferred_ino_opened(inodeno_t ino, int ret, MDSContext *fin)
       // gone (or, unexpectedly, another rank's): drop the client caps
       dout(1) << __func__ << " " << ino << " ret " << ret
 	      << ", dropping " << p->second.caps.size() << " deferred caps" << dendl;
-      for (auto& [client, icr] : p->second.caps) {
+      auto caps = take_deferred_caps(p);
+      for (auto& [client, icr] : caps) {
+	if (logger)
+	  logger->inc(l_mdc_deferred_caps_dropped);
 	if (mds->sessionmap.get_session(entity_name_t::CLIENT(client.v))) {
 	  auto stale = make_message<MClientCaps>(CEPH_CAP_OP_EXPORT, ino, 0,
 						 icr.capinfo.cap_id, 0,
@@ -6132,7 +6205,6 @@ void MDCache::deferred_ino_opened(inodeno_t ino, int ret, MDSContext *fin)
 	  mds->send_message_client_counted(stale, client);
 	}
       }
-      erase_deferred_caps(p);
     }
   }
 
@@ -6229,6 +6301,7 @@ bool MDCache::release_deferred_cap(inodeno_t ino, client_t client, uint64_t cap_
     return false;
   dout(10) << __func__ << " " << ino << " client." << client << dendl;
   p->second.caps.erase(q);
+  adjust_deferred_caps(client, -1);
   if (p->second.caps.empty())
     erase_deferred_caps(p);
   return true;
@@ -14797,6 +14870,13 @@ void MDCache::register_perfcounters()
     pcb.add_u64_counter(l_mdc_cache_trim_throttle, "cache_trim_throttle",
                         "Cache trim throttle counter", "ctt",
                         PerfCountersBuilder::PRIO_INTERESTING);
+
+    pcb.add_u64(l_mdc_deferred_caps, "deferred_caps",
+                "Reconnected caps whose inodes are not loaded yet");
+    pcb.add_u64_counter(l_mdc_deferred_caps_attached, "deferred_caps_attached",
+                        "Deferred caps attached to their loaded inodes");
+    pcb.add_u64_counter(l_mdc_deferred_caps_dropped, "deferred_caps_dropped",
+                        "Deferred caps dropped (inode gone or session closed)");
 
     logger.reset(pcb.create_perf_counters());
     g_ceph_context->get_perfcounters_collection()->add(logger.get());
