@@ -154,6 +154,8 @@ struct Migrator::import_state_t {
   std::map<client_t,std::pair<Session*,uint64_t> > session_map;
   std::map<CInode*, std::map<client_t,Capability::Export> > peer_exports;
   std::set<CInode*> lazy_caps;
+  // holds a colocated_hold() from the exporter's bundle
+  bool colocated = false;
   MutationRef mut;
 };
 
@@ -494,28 +496,33 @@ std::shared_ptr<LocalExportBundle> take_local_export(const local_export_key& k)
 }
 
 namespace {
-// until when a co-located export assumes the ranks of the process fail together
-std::atomic<ceph::coarse_mono_clock::rep> colocated_busy_until{0};
+// co-located moves from the bundle until the importer's clients read their
+// caps: until then only the whole process may fail
+std::atomic<int> colocated_unsafe{0};
 }
 
-void Migrator::mark_colocated_busy()
+void Migrator::colocated_hold()
 {
-  auto until = ceph::coarse_mono_clock::now() + ceph::make_timespan(
-    g_conf().get_val<double>("mds_export_colocated_lazy_caps_route_ttl"));
-  colocated_busy_until = until.time_since_epoch().count();
+  ++colocated_unsafe;
+}
+
+void Migrator::colocated_release(int n)
+{
+  ceph_assert(colocated_unsafe >= n);
+  colocated_unsafe -= n;
 }
 
 bool Migrator::colocated_quiet()
 {
-  return ceph::coarse_mono_clock::now().time_since_epoch().count() >
-         colocated_busy_until;
+  return colocated_unsafe == 0;
 }
 
 void Migrator::export_cancel_finish(export_state_iterator& it)
 {
   CDir *dir = it->first;
-  take_local_export({mds->get_metadata_pool(), mds->get_nodeid(),
-                     dir->dirfrag(), it->second.tid});
+  if (take_local_export({mds->get_metadata_pool(), mds->get_nodeid(),
+                         dir->dirfrag(), it->second.tid}))
+    colocated_release(1);
   bool unpin = (it->second.state == EXPORT_CANCELLING);
   auto parent = std::move(it->second.parent);
 
@@ -1823,7 +1830,7 @@ void Migrator::export_go_synced(CDir *dir, uint64_t tid)
     std::lock_guard l(local_exports_lock);
     local_exports[{mds->get_metadata_pool(), mds->get_nodeid(),
                    dir->dirfrag(), it->second.tid}] = std::move(local);
-    mark_colocated_busy();
+    colocated_hold();
   }
   encode(exported_client_map, req->client_map, mds->mdsmap->get_up_features());
   encode(exported_client_metadata_map, req->client_map);
@@ -2439,8 +2446,6 @@ void Migrator::export_finish(CDir *dir)
   MDSContext::vec finished;
   finish_export_dir(dir, it->second.peer,
 		    it->second.peer_imported, finished, &num_dentries);
-  if (it->second.lazy_caps || it->second.num_moved)
-    mark_colocated_busy();
   if (it->second.lazy_caps && !it->second.moved_caps.empty()) {
     auto now = ceph::coarse_mono_clock::now();
     expire_lazy_cap_routes(now);
@@ -3023,6 +3028,7 @@ void Migrator::handle_export_dir(const cref_t<MExportDir> &m)
     local = take_local_export({mds->get_metadata_pool(), oldauth,
                                m->dirfrag, m->get_tid()});
     ceph_assert(local);
+    it->second.colocated = true;
   }
   decoding_local = local.get();
   if (local && local->lazy_caps)
@@ -3331,6 +3337,8 @@ void Migrator::import_reverse_final(CDir *dir)
   ceph_assert(it != import_state.end());
 
   MutationRef mut = it->second.mut;
+  if (it->second.colocated)
+    colocated_release(1);
   import_state.erase(it);
 
   // send pending import_maps?
@@ -3486,6 +3494,15 @@ void Migrator::import_finish(CDir *dir, bool notify, bool last)
   it->second.peer_exports.swap(peer_exports);
   std::set<CInode*> lazy_caps;
   it->second.lazy_caps.swap(lazy_caps);
+  if (it->second.colocated) {
+    // safe once the clients have read the IMPORTs of its lazy caps
+    if (lazy_caps.empty()) {
+      colocated_release(1);
+    } else {
+      ++lazy_unsafe_imports;
+      flush_lazy_cap_clients();
+    }
+  }
 
   // clear import state (we're done!)
   MutationRef mut = it->second.mut;
@@ -3799,6 +3816,7 @@ void Migrator::send_lazy_cap_import(CInode *in, Capability *cap,
                                     const lazy_cap_peer_t& p)
 {
   cap->clear_lazy_import();
+  lazy_cap_clients.insert(cap->get_client());
   Session *session = cap->get_session();
   // one EXPORT per client makes it open a session; the IMPORTs wait for it
   if (session->get_connection()) {
@@ -3846,7 +3864,6 @@ void Migrator::flush_lazy_cap_import(CInode *in, Capability *cap)
 void Migrator::drain_lazy_cap_imports()
 {
   lazy_cap_drain_queued = false;
-  mark_colocated_busy();
   uint64_t batch =
     g_conf().get_val<uint64_t>("mds_export_colocated_lazy_caps_batch");
   auto end = ceph::mono_clock::now() + ceph::make_timespan(
@@ -3878,10 +3895,66 @@ void Migrator::drain_lazy_cap_imports()
   }
   dout(7) << "announced " << sent << " caps, " << lazy_cap_queue.size()
           << " queued" << dendl;
-  if (!lazy_cap_queue.empty())
+  if (!lazy_cap_queue.empty()) {
     queue_lazy_cap_drain();
-  else
+  } else {
     lazy_cap_session_asked.clear();
+    flush_lazy_cap_clients();
+  }
+}
+
+class C_M_LazyClientsFlushed : public MigratorContext {
+  int n;
+public:
+  C_M_LazyClientsFlushed(Migrator *m, int n) : MigratorContext(m), n(n) {}
+  void finish(int r) override {
+    mig->lazy_unsafe_flushing -= n;
+    Migrator::colocated_release(n);
+  }
+};
+
+class C_M_FlushLazyClients : public MigratorContext {
+public:
+  explicit C_M_FlushLazyClients(Migrator *m) : MigratorContext(m) {}
+  void finish(int r) override {
+    mig->lazy_flush_retry = false;
+    mig->flush_lazy_cap_clients();
+  }
+};
+
+void Migrator::flush_lazy_cap_clients()
+{
+  if (!lazy_unsafe_imports || !lazy_cap_queue.empty() || lazy_flush_retry)
+    return;
+  std::set<client_t> clients;
+  for (auto c : lazy_cap_clients) {
+    Session *s = mds->sessionmap.get_session(entity_name_t::CLIENT(c.v));
+    if (!s || !s->is_open())
+      continue;
+    if (!s->get_connection()) {
+      // its IMPORTs wait for it to connect
+      dout(10) << "client." << c << " has no connection yet" << dendl;
+      lazy_flush_retry = true;
+      mds->timer.add_event_after(1.0, new C_M_FlushLazyClients(this));
+      return;
+    }
+    clients.insert(c);
+  }
+  int n = lazy_unsafe_imports;
+  lazy_unsafe_imports = 0;
+  lazy_unsafe_flushing += n;
+  lazy_cap_clients.clear();
+  dout(7) << "flushing " << clients.size() << " client sessions for " << n
+          << " co-located imports" << dendl;
+  MDSGatherBuilder gather(g_ceph_context);
+  mds->server->flush_client_sessions(clients, gather);
+  auto fin = new C_M_LazyClientsFlushed(this, n);
+  if (gather.has_subs()) {
+    gather.set_finisher(fin);
+    gather.activate();
+  } else {
+    fin->complete(0);
+  }
 }
 
 void Migrator::expire_lazy_cap_routes(ceph::coarse_mono_time now)
@@ -4475,7 +4548,11 @@ Migrator::Migrator(MDSRank *m, MDCache *c) : mds(m), mdcache(c) {
   inject_session_race = g_conf().get_val<bool>("mds_inject_migrator_session_race");
 }
 
-Migrator::~Migrator() noexcept = default;
+Migrator::~Migrator() noexcept
+{
+  // a rank torn down after a failure got here only if it held none
+  colocated_release(lazy_unsafe_imports + lazy_unsafe_flushing);
+}
 
 void Migrator::handle_conf_change(const std::set<std::string>& changed, const MDSMap& mds_map)
 {

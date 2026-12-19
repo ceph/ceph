@@ -201,9 +201,11 @@ public:
   // send the IMPORT of a cap imported lazily before anything else about it
   void flush_lazy_cap_import(CInode *in, Capability *cap);
   void drain_lazy_cap_imports();
-  // no co-located export or lazy cap import in the process within the route ttl
+  // no co-located move in the process that one rank's failure could lose
   static bool colocated_quiet();
-  static void mark_colocated_busy();
+  static void colocated_hold();
+  static void colocated_release(int n);
+  void flush_lazy_cap_clients();
   // on the exporter: ask the rank an inode moved to, whose clients may not
   // know yet, to tell this client about its cap now
   bool route_lazy_cap(inodeno_t ino, client_t client, bool sync=false);
@@ -297,6 +299,15 @@ protected:
   bool lazy_cap_drain_queued = false;
   // clients without a session here that an exporter was asked to tell
   std::set<client_t> lazy_cap_session_asked;
+  // clients sent lazy IMPORTs since the last session flush
+  std::set<client_t> lazy_cap_clients;
+  // co-located imports whose clients have yet to read their IMPORTs
+  int lazy_unsafe_imports = 0;
+  // of those, the ones in a session flush
+  int lazy_unsafe_flushing = 0;
+  bool lazy_flush_retry = false;
+  friend class C_M_LazyClientsFlushed;
+  friend class C_M_FlushLazyClients;
   struct lazy_cap_route_t {
     mds_rank_t rank;
     ceph::coarse_mono_time expires;

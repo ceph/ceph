@@ -1048,7 +1048,8 @@ void MDSDaemon::restart()
   if (mds_rank && mds_rank->get_want_state() != MDSMap::STATE_STOPPED &&
       !mds_rank->can_restart_alone()) {
     dout(1) << "restart: rank " << mds_rank->get_nodeid()
-            << " cannot be torn down alone, respawning the process" << dendl;
+            << " has co-located moves its peers rely on, respawning the process"
+            << dendl;
     respawn();
   }
   dout(1) << "restart: stopping this daemon only, the process starts a new one"
