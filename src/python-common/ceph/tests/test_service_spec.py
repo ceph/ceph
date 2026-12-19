@@ -418,6 +418,35 @@ def test_rgw_metrics_push_json_roundtrip():
     assert restored.metrics_push_timeout == 120
 
 
+@pytest.mark.parametrize("spec_json, fields", [
+    ({'service_type': 'grafana', 'spec': {'ssl': False}}, ['ssl']),
+    ({'service_type': 'prometheus', 'spec': {'ssl': False}}, ['ssl']),
+    ({'service_type': 'alertmanager', 'spec': {'ssl': False}}, ['ssl']),
+    ({'service_type': 'mgmt-gateway', 'spec': {'ssl': False}}, ['ssl']),
+    ({'service_type': 'nvmeof', 'service_id': 'pool.group',
+      'spec': {'pool': 'pool', 'group': 'group',
+               'enable_prometheus_exporter': False,
+               'enable_monitor_client': False,
+               'rbd_with_crc32c': False}},
+     ['enable_prometheus_exporter', 'enable_monitor_client', 'rbd_with_crc32c']),
+])
+def test_false_overriding_true_default_survives_roundtrip(spec_json, fields):
+    spec = ServiceSpec.from_json(spec_json)
+    serialized = spec.to_json()
+    for field in fields:
+        assert serialized['spec'][field] is False
+    restored = ServiceSpec.from_json(json.loads(json.dumps(serialized)))
+    for field in fields:
+        assert getattr(restored, field) is False
+    assert restored == spec
+
+
+def test_falsy_value_with_falsy_default_is_omitted():
+    spec = ServiceSpec.from_json({'service_type': 'alertmanager'})
+    assert spec.only_bind_port_on_networks is False
+    assert 'only_bind_port_on_networks' not in spec.to_json().get('spec', {})
+
+
 def test_osd_unmanaged():
     osd_spec = {"placement": {"host_pattern": "*"},
                 "service_id": "all-available-devices",

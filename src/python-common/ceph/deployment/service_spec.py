@@ -6,7 +6,8 @@ import shlex
 from enum import Enum
 from collections import OrderedDict
 from contextlib import contextmanager
-from functools import wraps
+from functools import lru_cache, wraps
+import inspect
 from ipaddress import (
     IPv4Network,
     IPv6Network,
@@ -18,6 +19,7 @@ from typing import (
     Any,
     Callable,
     Dict,
+    FrozenSet,
     Iterable,
     Iterator,
     List,
@@ -1221,6 +1223,24 @@ class ServiceSpec(object):
     def is_using_certificates_source(self, source: CertificateSource) -> bool:
         return getattr(self, 'ssl', False) is True and self.certificate_source == source.value
 
+    @classmethod
+    @lru_cache(maxsize=None)
+    def _truthy_init_defaults(cls) -> FrozenSet[str]:
+        # Names of the __init__ parameters whose default is truthy (e.g.
+        # ``ssl: bool = True``). For these, a falsy value set by the user is
+        # a real choice and has to be serialized: leaving it out would make
+        # from_json() fall back to the truthy default.
+        params = inspect.signature(cls.__init__).parameters.values()
+        return frozenset(
+            p.name for p in params
+            if p.default is not inspect.Parameter.empty and p.default
+        )
+
+    def _keep_in_json(self, key: str, val: Any) -> bool:
+        if val:
+            return True
+        return val is not None and key in self._truthy_init_defaults()
+
     def to_json(self):
         # type: () -> OrderedDict[str, Any]
         ret: OrderedDict[str, Any] = OrderedDict()
@@ -1251,7 +1271,7 @@ class ServiceSpec(object):
                 continue
             if hasattr(val, 'to_json'):
                 val = val.to_json()
-            if val:
+            if self._keep_in_json(key, val):
                 c[key] = val
 
         if getattr(self, 'termination_grace_period_seconds', None) is not None:
@@ -1260,7 +1280,7 @@ class ServiceSpec(object):
         if self.service_type in self.REQUIRES_CERTIFICATES:
 
             tls: TLSBlock = {}
-            if self.ssl:
+            if self.ssl is not None and self._keep_in_json('ssl', self.ssl):
                 tls['ssl'] = self.ssl
             if self.certificate_source:
                 tls['certificate_source'] = self.certificate_source
