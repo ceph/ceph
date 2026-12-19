@@ -959,6 +959,7 @@ void Migrator::export_dir(CDir *dir, mds_rank_t dest)
     return;
   } else if (mdcache->has_deferred_caps_under(dir)) {
     dout(7) << "Cannot export to mds." << dest << " " << *dir << ": deferred caps not attached yet" << dendl;
+    mdcache->kick_deferred_caps_open();
     return;
   }
 

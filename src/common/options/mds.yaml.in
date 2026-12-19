@@ -1076,10 +1076,13 @@ options:
     clean and read-only (no write, buffer, exclusive or lazyio caps issued
     or wanted, no file locks, nothing to flush). Each such cap is attached
     when its inode is loaded, by a client request or cap message, by any
-    other access, or by the background load after the rank is active. With
-    several active ranks, only inodes that the open file table places in a
-    subtree of the recovering rank are deferred, and such a subtree is not
-    exported until their caps are attached.
+    other access, or by the background load after the rank is active. A
+    deferred cap counts in its session's caps (num_caps in session ls, cap
+    recall, mds_max_caps_per_client), and the deferred_caps counter of
+    mds_cache shows how many are left. With several active ranks, only
+    inodes that the open file table places in a subtree of the recovering
+    rank are deferred, and such a subtree is not exported until their caps
+    are attached.
   default: false
   services:
   - mds
@@ -1091,7 +1094,8 @@ options:
   desc: inodes of deferred caps loaded in parallel after the rank is active
   long_desc: How many inodes of caps deferred by mds_rejoin_defer_readonly_caps
     are loaded at a time in the background once the rank is active. 0
-    loads them only on demand.
+    loads them only on demand, or 100 at a time while an export or a
+    stopping rank waits for them.
   default: 1000
   services:
   - mds

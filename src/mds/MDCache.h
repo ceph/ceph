@@ -799,6 +799,7 @@ private:
   void open_deferred_caps_inodes();
   void deferred_ino_opened(inodeno_t ino, int ret, MDSContext *fin);
   void remove_client_deferred_caps(Session *session);
+  void kick_deferred_caps_open();
   bool is_deferred_anchor(inodeno_t ino, inodeno_t dirino,
 			  std::string_view dname) const;
 
@@ -1518,6 +1519,7 @@ private:
   inodeno_t deferred_caps_open_next = 0;
   unsigned deferred_caps_opening = 0;
   bool deferred_caps_refill_queued = false;
+  bool deferred_caps_open_forced = false;
   uint64_t num_deferred_caps = 0;
   // client -> snap realm -> newest seq the client may know of
   std::map<client_t,std::map<inodeno_t,snapid_t>> deferred_realm_seq;
