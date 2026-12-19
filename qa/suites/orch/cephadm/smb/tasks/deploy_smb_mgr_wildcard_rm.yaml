@@ -1,0 +1,103 @@
+roles:
+# Coverage for smb share/cluster wildcard and recursive remove (#76674)
+- - host.a
+  - mon.a
+  - mgr.x
+  - osd.0
+  - osd.1
+  - client.0
+- - host.b
+  - cephadm.exclude
+overrides:
+  ceph:
+    log-only-match:
+      - CEPHADM_
+tasks:
+- smb.configure_samba_client_container:
+    role: host.b
+- cephadm:
+    single_host_defaults: true
+
+- cephadm.shell:
+    host.a:
+      - ceph fs volume create cephfs
+- cephadm.wait_for_service:
+    service: mds.cephfs
+
+- cephadm.shell:
+    host.a:
+      - cmd: ceph fs subvolumegroup create cephfs smb
+      - cmd: ceph fs subvolume create cephfs sv1 --group-name=smb --protocols=smb
+      - cmd: ceph fs subvolume create cephfs sv2 --group-name=smb --protocols=smb
+      - cmd: ceph mgr module enable smb
+      - cmd: sleep 30
+      # Two clusters colocated via distinct SMB ports
+      - cmd: ceph smb apply -i -
+        stdin: |
+          # --- Begin Embedded YAML
+          - resource_type: ceph.smb.cluster
+            cluster_id: modwc1
+            auth_mode: user
+            user_group_settings:
+              - {source_type: resource, ref: ugwc}
+            placement:
+              count: 1
+          - resource_type: ceph.smb.cluster
+            cluster_id: modwc2
+            auth_mode: user
+            user_group_settings:
+              - {source_type: resource, ref: ugwc}
+            custom_ports:
+              smb: 4455
+              smbmetrics: 9909
+            placement:
+              count: 1
+          - resource_type: ceph.smb.usersgroups
+            users_groups_id: ugwc
+            values:
+              users:
+                - {name: user1, password: t3stP4ss1}
+              groups: []
+          - resource_type: ceph.smb.share
+            cluster_id: modwc1
+            share_id: share1
+            cephfs:
+              volume: cephfs
+              subvolumegroup: smb
+              subvolume: sv1
+              path: /
+          - resource_type: ceph.smb.share
+            cluster_id: modwc1
+            share_id: share2
+            cephfs:
+              volume: cephfs
+              subvolumegroup: smb
+              subvolume: sv2
+              path: /
+          - resource_type: ceph.smb.share
+            cluster_id: modwc2
+            share_id: shareA
+            cephfs:
+              volume: cephfs
+              subvolumegroup: smb
+              subvolume: sv1
+              path: /
+          # --- End Embedded YAML
+- cephadm.wait_for_service:
+    service: smb.modwc1
+- cephadm.wait_for_service:
+    service: smb.modwc2
+
+- cephadm.shell:
+    host.a:
+      # Wildcard share remove on modwc1 only
+      - cmd: ceph smb share rm modwc1 'share*' --wildcard
+      - cmd: 'test "$(ceph smb share ls modwc1 --format=json)" = "[]"'
+      - cmd: ceph smb share ls modwc2 --format=yaml | grep -qx -- '- shareA'
+      # Recursive + wildcard cluster remove cleans remaining shares too
+      - cmd: ceph smb cluster rm 'modwc*' --wildcard --recursive
+      - cmd: 'test "$(ceph smb cluster ls --format=json)" = "[]"'
+- cephadm.wait_for_service_not_present:
+    service: smb.modwc1
+- cephadm.wait_for_service_not_present:
+    service: smb.modwc2
