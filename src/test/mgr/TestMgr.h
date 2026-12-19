@@ -6,14 +6,22 @@
 #include <cassert>
 
 #include "common/async/context_pool.h"
+#include "common/Finisher.h"
+#include "common/LogClient.h"
 #include "common/TrackedOp.h"
 #include "global/global_context.h"
 #include "global/global_init.h"
 #include "gtest/gtest.h"
+#include "messages/MMgrReport.h"
 #include "messages/MOSDMap.h"
 #include "messages/MPGStats.h"
 #include "mgr/ClusterState.h"
+#include "mgr/DaemonServer.h"
 #include "mgr/DaemonState.h"
+#include "mgr/PyModule.h"
+#include "mgr/PyModuleRegistry.h"
+#include "mgr/ThreadMonitor.h"
+#include "mgr/Types.h"
 #include "mon/MgrMap.h"
 #include "mon/MonClient.h"
 #include "msg/Messenger.h"
@@ -210,6 +218,182 @@ struct PythonEnv : public ::testing::Environment {
   }
 };
 
+class MgrStandbyTestHelper : public TestMgr {
+public:
+  LogChannelRef clog;
+  std::unique_ptr<PyModuleRegistry> py_registry;
+
+  void SetUp() override {
+    TestMgr::SetUp();
+    clog = std::make_shared<LogChannel>(cct.get(), nullptr, "cluster");
+    py_registry = std::make_unique<PyModuleRegistry>(clog);
+  }
+
+  void TearDown() override {
+    py_registry.reset();
+    clog.reset();
+    TestMgr::TearDown();
+  }
+};
+
+using StandbyPyModulesTestHelper = MgrStandbyTestHelper;
+
+class PyModuleRegistryTestHelper : public ::testing::Test {
+public:
+  static inline boost::intrusive_ptr<CephContext> cct;
+  LogChannelRef clog;
+  std::unique_ptr<PyModuleRegistry> registry;
+
+  static void SetUpTestSuite() {
+    if (!cct) {
+      std::vector<const char*> args = {"unittest_pymoduleregistry"};
+      cct = global_init(
+          nullptr, args, CEPH_ENTITY_TYPE_CLIENT, CODE_ENVIRONMENT_UTILITY,
+          CINIT_FLAG_NO_DEFAULT_CONFIG_FILE);
+      common_init_finish(cct.get());
+    }
+  }
+
+  void SetUp() override {
+    clog = std::make_shared<LogChannel>(cct.get(), nullptr, "cluster");
+    registry = std::make_unique<PyModuleRegistry>(clog);
+  }
+
+  void TearDown() override {
+    registry.reset();
+    clog.reset();
+  }
+};
+
+class ThreadMonitorTestHelper : public ::testing::Test {
+public:
+  static inline boost::intrusive_ptr<CephContext> cct;
+  std::unique_ptr<ThreadMonitor> thread_monitor;
+
+  static void SetUpTestSuite() {
+    if (!cct) {
+      std::vector<const char*> args = {"unittest_threadmonitor"};
+      cct = global_init(
+          nullptr, args, CEPH_ENTITY_TYPE_CLIENT, CODE_ENVIRONMENT_UTILITY,
+          CINIT_FLAG_NO_DEFAULT_CONFIG_FILE);
+      common_init_finish(cct.get());
+      // Keep the monitoring loop's sleep short so stop_monitoring() returns
+      // quickly. No ThreadMonitor observer exists yet, so this does not start it.
+      cct->_conf.set_val("mgr_module_monitor_interval", "1");
+      cct->_conf.apply_changes(nullptr);
+    }
+  }
+
+  void SetUp() override {
+    thread_monitor = std::make_unique<ThreadMonitor>(cct.get());
+  }
+
+  void TearDown() override {
+    thread_monitor.reset();
+  }
+};
+
+class DaemonPerfCountersTestHelper : public ::testing::Test {
+public:
+  PerfCounterTypes types;
+  std::unique_ptr<DaemonPerfCounters> perf_counters;
+
+  void SetUp() override {
+    perf_counters = std::make_unique<DaemonPerfCounters>(types);
+  }
+
+  void TearDown() override {
+    perf_counters.reset();
+    types.clear();
+  }
+};
+
+class MockMetricListener : public MetricListener {
+public:
+  int update_count = 0;
+
+  void handle_query_updated() override {
+    update_count++;
+  }
+};
+
+class MetricCollectorTestHelper : public ::testing::Test {
+public:
+  static inline boost::intrusive_ptr<CephContext> cct;
+
+  static void SetUpTestSuite() {
+    if (!cct) {
+      std::vector<const char*> args = {"unittest_metriccollector"};
+      cct = global_init(
+          nullptr, args, CEPH_ENTITY_TYPE_CLIENT, CODE_ENVIRONMENT_UTILITY,
+          CINIT_FLAG_NO_DEFAULT_CONFIG_FILE);
+      common_init_finish(cct.get());
+    }
+  }
+};
+
+class DaemonServerTestHelper : public TestMgr {
+public:
+  LogChannelRef clog;
+  LogChannelRef audit_clog;
+  std::unique_ptr<PyModuleRegistry> py_registry;
+  std::unique_ptr<DaemonStateIndex> daemon_state_index;
+  std::unique_ptr<Finisher> finisher;
+  std::unique_ptr<DaemonServer> daemon_server;
+
+  void SetUp() override {
+    TestMgr::SetUp();
+    clog = std::make_shared<LogChannel>(cct.get(), nullptr, "cluster");
+    audit_clog = std::make_shared<LogChannel>(cct.get(), nullptr, "audit");
+    daemon_state_index = std::make_unique<DaemonStateIndex>();
+    py_registry = std::make_unique<PyModuleRegistry>(clog);
+    finisher = std::make_unique<Finisher>(cct.get(), "test_finisher", "test_fin");
+    finisher->start();
+    daemon_server = std::make_unique<DaemonServer>(
+        mc.get(),
+        *finisher,
+        *daemon_state_index,
+        *cs,
+        *py_registry,
+        clog,
+        audit_clog);
+  }
+
+  void TearDown() override {
+    daemon_server.reset();
+    py_registry.reset();
+    if (finisher) {
+      finisher->stop();
+      finisher.reset();
+    }
+    daemon_state_index.reset();
+    audit_clog.reset();
+    clog.reset();
+    TestMgr::TearDown();
+  }
+};
+
+class MgrTestHelper : public TestMgr {
+public:
+  LogChannelRef clog;
+  LogChannelRef audit_clog;
+  std::unique_ptr<PyModuleRegistry> py_registry;
+
+  void SetUp() override {
+    TestMgr::SetUp();
+    clog = std::make_shared<LogChannel>(cct.get(), nullptr, "cluster");
+    audit_clog = std::make_shared<LogChannel>(cct.get(), nullptr, "audit");
+    py_registry = std::make_unique<PyModuleRegistry>(clog);
+  }
+
+  void TearDown() override {
+    py_registry.reset();
+    audit_clog.reset();
+    clog.reset();
+    TestMgr::TearDown();
+  }
+};
+
 class MgrOpRequestTestHelper : public ::testing::Test {
 public:
   static inline boost::intrusive_ptr<CephContext> cct;
@@ -231,5 +415,34 @@ public:
 
   void TearDown() override {
     tracker.reset();
+  }
+};
+
+class PyModuleRunnerTestHelper : public TestMgr {
+public:
+  PyThreadState *save_ts = nullptr;
+
+  void SetUp() override {
+    TestMgr::SetUp();
+    // The thread state of the interpreter that is current for this test run.
+    // It is taken per SetUp() so that it never outlives a PythonEnv teardown.
+    save_ts = PyEval_SaveThread();
+  }
+
+  void TearDown() override {
+    if (save_ts) {
+      PyEval_RestoreThread(save_ts);
+      save_ts = nullptr;
+    }
+    TestMgr::TearDown();
+  }
+
+  std::shared_ptr<PyModule> make_test_module(const std::string& name) {
+    auto mod = std::make_shared<PyModule>(name);
+    // ~PyModule() calls Py_EndInterpreter() when use_main_interpreter is true
+    // (see PyModule.cc). save_ts is the main interpreter, so that would abort.
+    mod->use_main_interpreter = false;
+    mod->pMyThreadState.set(save_ts);
+    return mod;
   }
 };
