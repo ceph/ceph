@@ -52,7 +52,7 @@ def test_agent_message_uses_shared_client_context():
         thread = AgentMessageThread(host, 1234, {'counter': 1}, mgr)
         with patch.object(mgr.cert_mgr, 'generate_cert') as generate_cert, \
                 patch.object(agent, 'get_client_ssl_context', return_value=ctx) as get_ctx, \
-                patch('cephadm.agent.socket.socket', side_effect=OSError('no network in tests')):
+                patch('cephadm.agent.socket.create_connection', side_effect=OSError('no network in tests')):
             thread.run()
         get_ctx.assert_called_once()
         generate_cert.assert_not_called()
