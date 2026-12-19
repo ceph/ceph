@@ -28,7 +28,7 @@
 #include "include/utime.h"
 #include "include/str_list.h"
 
-#include "rgw_sal_rados.h"
+#include "sal/drivers/rados/rgw_sal_rados.h"
 
 class RGWSI_Zone;
 class RGWBucketInfo;

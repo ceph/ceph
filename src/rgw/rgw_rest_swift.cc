@@ -28,7 +28,7 @@
 #include "rgw_process.h"
 
 #include "rgw_zone.h"
-#include "rgw_sal.h"
+#include "sal/rgw_sal.h"
 
 #include "services/svc_zone.h"
 

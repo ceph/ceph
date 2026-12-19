@@ -17,7 +17,7 @@
 #include <vector>
 #include <string>
 #include "rgw_common.h"
-#include "rgw_sal.h"
+#include "sal/rgw_sal.h"
 
 namespace rgw::restore {
 

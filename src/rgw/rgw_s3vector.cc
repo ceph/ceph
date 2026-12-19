@@ -17,7 +17,7 @@
 #include <set>
 #include "rgw_s3vector_background.h"
 #include "rgw_s3vector_filter.h"
-#include "rgw/rgw_sal.h"
+#include "rgw/sal/rgw_sal.h"
 #include "rgw/rgw_op.h"
 
 #ifdef WITH_RADOSGW_LANCEDB

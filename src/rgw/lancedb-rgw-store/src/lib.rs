@@ -25,7 +25,7 @@
 //!
 //! ```
 
-/// FFI bindings to Ceph's rgw_sal_wrapper.cc
+/// FFI bindings to Ceph's sal/bindings/rgw_sal_wrapper.cc
 pub mod ffi;
 mod provider;
 mod store;

@@ -19,7 +19,7 @@
 
 #include <memory>
 #include "driver/rados/rgw_service.h"
-#include "rgw_sal_fwd.h"
+#include "sal/fwd.h"
 
 class RGWMetadataLister;
 struct RGWUID;

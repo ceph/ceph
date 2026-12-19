@@ -20,7 +20,7 @@
 #include <boost/intrusive_ptr.hpp>
 #include "include/rados/librados_fwd.hpp"
 #include "common/ceph_time.h"
-#include "rgw_sal_fwd.h"
+#include "sal/fwd.h"
 
 class DoutPrefixProvider;
 class optional_yield;

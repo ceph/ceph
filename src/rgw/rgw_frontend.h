@@ -16,7 +16,7 @@
 
 #include "rgw_auth_registry.h"
 #ifdef WITH_RADOSGW_RADOS
-#include "rgw_sal_rados.h"
+#include "sal/drivers/rados/rgw_sal_rados.h"
 #endif
 
 #define dout_context g_ceph_context

@@ -7,7 +7,7 @@
 #include "common/async/yield_context.h"
 
 #include "rgw_arn.h"
-#include "rgw_role.h"
+#include "sal/role.h"
 #include "rgw_rest.h"
 
 class RGWRestRole : public RGWRESTOp {

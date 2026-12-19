@@ -2,7 +2,7 @@
 // vim: ts=8 sw=2 sts=2 expandtab ft=cpp
 
 #include "rgw_rest_conn.h"
-#include "rgw_sal.h"
+#include "sal/rgw_sal.h"
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/ip/tcp.hpp>
 

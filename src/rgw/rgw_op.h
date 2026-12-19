@@ -40,14 +40,14 @@
 #include "rgw_dmclock.h"
 
 struct rgw_crypt_src_identity;
-#include "rgw_sal.h"
+#include "sal/rgw_sal.h"
 #include "driver/rados/rgw_user.h"
 #include "rgw_bucket.h"
 #include "rgw_acl.h"
 #include "rgw_cors.h"
 #include "rgw_quota.h"
 #include "rgw_putobj.h"
-#include "rgw_sal.h"
+#include "sal/rgw_sal.h"
 #include "rgw_compression_types.h"
 #include "rgw_log.h"
 

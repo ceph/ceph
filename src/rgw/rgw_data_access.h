@@ -7,7 +7,7 @@
 #include "include/types.h"
 #include "common/ceph_time.h"
 #include "rgw_common.h"
-#include "rgw_sal_fwd.h"
+#include "sal/fwd.h"
 
 class RGWDataAccess
 {

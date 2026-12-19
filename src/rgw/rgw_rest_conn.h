@@ -7,7 +7,7 @@
 #include "common/ceph_json.h"
 #include "common/RefCountedObj.h"
 #include "include/common_fwd.h"
-#include "rgw_sal_fwd.h"
+#include "sal/fwd.h"
 
 #include <atomic>
 #include <boost/asio/ip/address.hpp>

@@ -8,8 +8,8 @@
 #include "rgw_auth.h"
 #include "rgw_auth_filters.h"
 #include "rgw_rest.h"
-#include "rgw_role.h"
-#include "rgw_sal.h"
+#include "sal/role.h"
+#include "sal/rgw_sal.h"
 #include "rgw_xml.h"
 
 

@@ -8,7 +8,7 @@
 #include "rgw_zone.h"
 #include "rgw_realm_watcher.h"
 #include "rgw_meta_sync_status.h"
-#include "rgw_sal_config.h"
+#include "sal/config.h"
 #include "rgw_string.h"
 
 #include "services/svc_zone.h"

@@ -7,7 +7,7 @@
 #include "rgw_http_errors.h"
 #include "common/ceph_json.h"
 #include "common/errno.h"
-#include "rgw_sal_config.h"
+#include "sal/config.h"
 
 #include "services/svc_zone.h"
 

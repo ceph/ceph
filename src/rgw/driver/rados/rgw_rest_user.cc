@@ -7,7 +7,7 @@
 #include "rgw_user.h"
 #include "rgw_process_env.h"
 #include "rgw_rest_user.h"
-#include "rgw_sal.h"
+#include "sal/rgw_sal.h"
 
 #include "include/str_list.h"
 #include "include/ceph_assert.h"

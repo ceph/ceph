@@ -4,7 +4,7 @@
 #include "services/svc_zone.h"
 #include "rgw_account.h"
 #include "rgw_b64.h"
-#include "rgw_sal.h"
+#include "sal/rgw_sal.h"
 #include "rgw_pubsub.h"
 #include "rgw_string.h"
 #include "rgw_xml.h"

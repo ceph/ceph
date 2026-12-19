@@ -19,7 +19,7 @@
 #include <optional>
 #include <string>
 #include "include/encoding.h"
-#include "rgw_sal_fwd.h"
+#include "sal/fwd.h"
 
 class XMLObj;
 namespace ceph { class Formatter; }

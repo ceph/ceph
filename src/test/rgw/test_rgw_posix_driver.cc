@@ -12,7 +12,7 @@
  * Foundation.  See file COPYING.
  */
 
-#include "rgw_sal_posix.h"
+#include "sal/drivers/posix/rgw_sal_posix.h"
 #include <gtest/gtest.h>
 #include <iostream>
 #include <filesystem>

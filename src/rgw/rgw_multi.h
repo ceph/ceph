@@ -8,7 +8,7 @@
 #include "rgw_obj_types.h"
 #include "rgw_compression_types.h"
 #include "common/dout.h"
-#include "rgw_sal_fwd.h"
+#include "sal/fwd.h"
 
 #include "driver/rados/rgw_obj_manifest.h" // FIXME: subclass dependency
 
