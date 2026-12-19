@@ -508,6 +508,35 @@ namespace {
     }
     return addrs;
   }
+  /// The ports the per-core client listeners may bind (see
+  /// crimson_osd_core_listeners): the range dedicated to them, if one is
+  /// configured, or else the range all the messengers bind in. nullopt if
+  /// the dedicated range is misconfigured: falling back to the shared one
+  /// would take the very ports the dedicated range is there to spare.
+  std::optional<std::pair<uint32_t, uint32_t>> core_listeners_port_range() {
+    LOG_PREFIX(osd.cc:core_listeners_port_range);
+    const uint32_t shared_min = local_conf()->ms_bind_port_min;
+    const uint32_t shared_max = local_conf()->ms_bind_port_max;
+    const uint32_t min_port = local_conf().get_val<uint64_t>(
+      "crimson_osd_core_listeners_port_min");
+    const uint32_t max_port = local_conf().get_val<uint64_t>(
+      "crimson_osd_core_listeners_port_max");
+    if (min_port == 0 && max_port == 0) {
+      return std::make_pair(shared_min, shared_max);
+    }
+    if (min_port == 0 || min_port > max_port) {
+      ERROR("crimson_osd_core_listeners_port_min..max ({}..{}) is not a "
+            "port range: no per-core listeners", min_port, max_port);
+      return std::nullopt;
+    }
+    if (min_port <= shared_max && max_port >= shared_min) {
+      WARN("crimson_osd_core_listeners_port_min..max ({}..{}) overlaps "
+           "ms_bind_port_min..max ({}..{}): the per-core listeners may take "
+           "ports that the daemons of this host need",
+           min_port, max_port, shared_min, shared_max);
+    }
+    return std::make_pair(min_port, max_port);
+  }
   std::pair<entity_addrvec_t, bool>
   replace_unknown_addrs(entity_addrvec_t maybe_unknowns,
                         const entity_addrvec_t& knowns) {
@@ -699,6 +728,15 @@ seastar::future<> OSD::start()
   co_await start_cluster_lanes(osd_required);
   co_await heartbeat->start(pick_addresses(CEPH_PICK_ADDRESS_PUBLIC),
                             pick_addresses(CEPH_PICK_ADDRESS_CLUSTER));
+  if (local_conf().get_val<bool>("crimson_osd_core_listeners")) {
+    // optional, and best effort. When sharing the port range of all the
+    // messengers, they are bound only once those the OSD needs have their
+    // ports, so as not to take them. That does not protect the daemons
+    // starting later: hence the dedicated range.
+    if (const auto ports = core_listeners_port_range(); ports) {
+      co_await public_msgr->bind_core_listeners(ports->first, ports->second);
+    }
+  }
   // create the admin-socket server, and the objects that register
   // to handle incoming commands
   co_await start_asok_admin();
@@ -783,6 +821,12 @@ seastar::future<> OSD::_send_boot()
   INFO("hb_back_msgr: {}", hb_back_addrs);
   INFO("hb_front_msgr: {}", hb_front_addrs);
   INFO("cluster_msgr: {}", cluster_addrs);
+
+  // the public address is final by now, and so are the per-core
+  // addresses derived from it
+  auto core_addrs = public_msgr->get_core_addrs();
+  INFO("public_msgr core listeners: {}", core_addrs);
+  co_await pg_shard_manager.set_core_hints(std::move(core_addrs));
 
   auto m = crimson::make_message<MOSDBoot>(superblock,
                                   osdmap->get_epoch(),
