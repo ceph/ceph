@@ -22,7 +22,10 @@
  */
 
 #include <iostream> // for std::cout
+#include <string>
+#include <vector>
 
+#include "common/ceph_context.h"
 #include "common/config_proxy.h"
 #include "common/errno.h"
 #include "gtest/gtest.h"
@@ -261,6 +264,80 @@ TEST(md_config_t, set_val)
     std::chrono::seconds k = parse_timespan(s);
     cout << "rt: " << j.count() << " -> " << s << " -> " << k.count() << std::endl;
     EXPECT_EQ(j.count(), k.count());
+  }
+}
+
+// the names of the options that hold a value from the monitors
+static std::vector<std::string> taken_from_mon(const ConfigProxy& conf)
+{
+  std::vector<std::string> names;
+  conf.get_config_values().for_each([&](auto name, auto configs) {
+    if (configs.count(CONF_MON)) {
+      names.emplace_back(name);
+    }
+  });
+  return names;
+}
+
+TEST(md_config_t, apply_mon_config)
+{
+  // every option of the schema, with its default as the monitors' value: a
+  // value each option accepts, and no change to the context, so that no
+  // observer acts on it
+  std::map<std::string, std::string, std::less<>> schema;
+  for (const auto& o : ceph_options) {
+    schema.emplace(o.name, Option::to_str(o.value));
+  }
+  // by default the monitors' values are taken
+  {
+    boost::intrusive_ptr<CephContext> cct{
+      new CephContext(CEPH_ENTITY_TYPE_CLIENT), false};
+    auto& conf = cct->_conf;
+    ASSERT_EQ(0, conf.set_mon_vals(cct.get(), schema, nullptr));
+    EXPECT_GT(taken_from_mon(conf).size(), schema.size() / 2);
+  }
+  // without apply_mon_config no option of the schema is taken, at connect
+  // time or on a later update: neither is an option added to it later
+  {
+    boost::intrusive_ptr<CephContext> cct{
+      new CephContext(CEPH_ENTITY_TYPE_CLIENT), false};
+    auto& conf = cct->_conf;
+    ASSERT_EQ(0, conf.set_val("apply_mon_config", "false"));
+    for (int update = 0; update < 2; ++update) {
+      ASSERT_EQ(0, conf.set_mon_vals(cct.get(), schema, nullptr));
+      EXPECT_EQ(std::vector<std::string>{}, taken_from_mon(conf));
+    }
+    const std::map<std::string, std::string, std::less<>> from_mon = {
+      {"admin_socket", "/from-mon/asok"},
+      {"librados_thread_count", "32767"},
+      {"log_max_recent", "9223372036854775807"},
+      {"ms_type", "async+rdma"},
+      {"rados_osd_op_timeout", "10"},
+    };
+    ASSERT_EQ(0, conf.set_mon_vals(cct.get(), from_mon, nullptr));
+    EXPECT_EQ(std::vector<std::string>{}, taken_from_mon(conf));
+    EXPECT_EQ("", conf.get_val<std::string>("admin_socket"));
+    EXPECT_EQ(2u, conf.get_val<uint64_t>("librados_thread_count"));
+    EXPECT_EQ(500, conf.get_val<int64_t>("log_max_recent"));
+    EXPECT_EQ(0, conf.get_val<std::chrono::seconds>("rados_osd_op_timeout").count());
+  }
+  // turned off later, it drops the values taken before at the next update
+  {
+    boost::intrusive_ptr<CephContext> cct{
+      new CephContext(CEPH_ENTITY_TYPE_CLIENT), false};
+    auto& conf = cct->_conf;
+    const std::map<std::string, std::string, std::less<>> from_mon = {
+      {"rados_osd_op_timeout", "10"},
+      {"rbd_cache", "false"},
+    };
+    ASSERT_EQ(0, conf.set_mon_vals(cct.get(), from_mon, nullptr));
+    EXPECT_EQ(2u, taken_from_mon(conf).size());
+    EXPECT_FALSE(conf.get_val<bool>("rbd_cache"));
+    ASSERT_EQ(0, conf.set_val("apply_mon_config", "false"));
+    ASSERT_EQ(0, conf.set_mon_vals(cct.get(), from_mon, nullptr));
+    EXPECT_EQ(std::vector<std::string>{}, taken_from_mon(conf));
+    EXPECT_TRUE(conf.get_val<bool>("rbd_cache"));
+    EXPECT_EQ(0, conf.get_val<std::chrono::seconds>("rados_osd_op_timeout").count());
   }
 }
 

@@ -286,11 +286,24 @@ int md_config_t::set_mon_vals(CephContext *cct,
 {
   ignored_mon_values.clear();
 
+  // without apply_mon_config, take none of the values and drop those taken
+  // before, so that nothing the monitors send reaches this context
+  const bool apply = get_val<bool>(values, "apply_mon_config");
+  const map<string,string,less<>> none;
+  const auto& applied = apply ? kv : none;
+  if (!apply) {
+    for (auto& i : kv) {
+      ldout(cct, 10) << __func__ << " " << i.first
+                     << " ignored: apply_mon_config is false" << dendl;
+      ignored_mon_values.emplace(i);
+    }
+  }
+
   if (!config_cb) {
     ldout(cct, 4) << __func__ << " no callback set" << dendl;
   }
 
-  for (auto& i : kv) {
+  for (auto& i : applied) {
     if (config_cb) {
       if (config_cb(i.first, i.second)) {
 	ldout(cct, 4) << __func__ << " callback consumed " << i.first << dendl;
@@ -329,7 +342,7 @@ int md_config_t::set_mon_vals(CephContext *cct,
     if (config == configs.end()) {
       return;
     }
-    if (kv.find(name) != kv.end()) {
+    if (applied.find(name) != applied.end()) {
       return;
     }
     ldout(cct,10) << __func__ << " " << name
