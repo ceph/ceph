@@ -426,6 +426,17 @@ TEST_F(DisableSignatureUrl, PresignedV4ReplayedInHeaderDenied)
             run({{"HTTP_AUTHORIZATION", V4_HEADER}}, V4_QUERY_NO_SIG));
 }
 
+/* [REGRESSION] a query string made only of '&' separators has no
+ * parameters to canonicalize; it must not dereference end(). */
+TEST_F(SigV4CanonicalHeaders, EmptyQuerySeparators)
+{
+  RGWEnv env;
+  env.init(cct);
+  req_info info(cct, &env);
+  info.request_params = "&&&";
+  EXPECT_EQ("", rgw::auth::s3::get_v4_canonical_qs(info, false));
+}
+
 /* [INVARIANT] a presigned v4 url is denied. */
 TEST_F(DisableSignatureUrl, PresignedV4Denied)
 {
