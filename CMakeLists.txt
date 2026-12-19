@@ -870,6 +870,7 @@ add_subdirectory(src)
 
 add_subdirectory(qa)
 add_subdirectory(doc)
+add_subdirectory(ReleaseNotes)
 if(WITH_MANPAGE)
   add_subdirectory(man)
 endif(WITH_MANPAGE)

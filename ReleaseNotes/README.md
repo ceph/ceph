@@ -10,6 +10,9 @@ This directory holds the release notes of Ceph.
 - `generate-release-doc.py`: the script that checks the note files and
   compiles them into one document.
 - `requirements.txt`: the Python modules that the checks and the tests of this directory need.
+- `tox/` and `CMakeLists.txt`: the test `run-tox-release-notes` of
+  `make check`. It runs `generate-release-doc.py check` and the tests of
+  this directory.
 
 ## Add a note file
 
