@@ -405,6 +405,9 @@ OSDMap::OSDMap() : epoch(0),
 	     osd_addrs(std::make_shared<addrs_s>()),
 	     pg_temp(std::make_shared<PGTempMap>()),
 	     primary_temp(std::make_shared<mempool::osdmap::map<pg_t,int32_t>>()),
+	     pg_upmap(std::make_shared<pg_upmap_t>()),
+	     pg_upmap_items(std::make_shared<pg_upmap_items_t>()),
+	     pg_upmap_primaries(std::make_shared<pg_upmap_primaries_t>()),
 	     osd_uuid(std::make_shared<mempool::osdmap::vector<uuid_d>>()),
 	     cluster_snapshot_epoch(0),
 	     new_blocklist_entries(false),
@@ -2018,10 +2021,10 @@ uint64_t OSDMap::get_features(int entity_type, uint64_t *pmask) const
     features |= CEPH_FEATUREMASK_CRUSH_MSR;
   mask |= CEPH_FEATURES_CRUSH;
 
-  if (!pg_upmap.empty() || !pg_upmap_items.empty())
+  if (!pg_upmap->empty() || !pg_upmap_items->empty())
     features |= CEPH_FEATUREMASK_OSDMAP_PG_UPMAP;
   mask |= CEPH_FEATUREMASK_OSDMAP_PG_UPMAP;
-  if (!pg_upmap_primaries.empty())
+  if (!pg_upmap_primaries->empty())
     features |= CEPH_FEATUREMASK_SERVER_REEF;
   mask |= CEPH_FEATUREMASK_SERVER_REEF;
 
@@ -2361,12 +2364,12 @@ void OSDMap::clean_temps(CephContext *cct,
 
 void OSDMap::get_upmap_pgs(vector<pg_t> *upmap_pgs) const
 {
-  upmap_pgs->reserve(pg_upmap.size() + pg_upmap_items.size() + pg_upmap_primaries.size());
-  for (auto& p : pg_upmap)
+  upmap_pgs->reserve(pg_upmap->size() + pg_upmap_items->size() + pg_upmap_primaries->size());
+  for (auto& p : *pg_upmap)
     upmap_pgs->push_back(p.first);
-  for (auto& p : pg_upmap_items)
+  for (auto& p : *pg_upmap_items)
     upmap_pgs->push_back(p.first);
-  for (auto& p : pg_upmap_primaries)
+  for (auto& p : *pg_upmap_primaries)
     upmap_pgs->push_back(p.first);
 }
 
@@ -2457,8 +2460,8 @@ bool OSDMap::check_pg_upmaps(
 
     // okay, upmap is valid
     // continue to check if it is still necessary
-    auto i = pg_upmap.find(pg);
-    if (i != pg_upmap.end()) {
+    auto i = pg_upmap->find(pg);
+    if (i != pg_upmap->end()) {
       if (i->second == raw) {
         ldout(cct, 10) << __func__ << "removing redundant pg_upmap " << i->first << " "
                        << i->second << dendl;
@@ -2473,21 +2476,21 @@ bool OSDMap::check_pg_upmaps(
         continue;
       }
     }
-    auto j = pg_upmap_items.find(pg);
-    if (j != pg_upmap_items.end()) {
+    auto j = pg_upmap_items->find(pg);
+    if (j != pg_upmap_items->end()) {
       mempool::osdmap::vector<pair<int,int>> newmap;
       for (auto& p : j->second) {
 	auto osd_from = p.first;
 	auto osd_to = p.second;
         if (std::find(raw.begin(), raw.end(), osd_from) == raw.end()) {
           // cancel mapping if source osd does not exist anymore
-          ldout(cct, 20) << __func__ << " pg_upmap_items (source osd does not exist) " << pg_upmap_items << dendl;
+          ldout(cct, 20) << __func__ << " pg_upmap_items (source osd does not exist) " << *pg_upmap_items << dendl;
           continue;
         }
         if (osd_to != CRUSH_ITEM_NONE && osd_to < max_osd &&
             osd_to >= 0 && osd_weight[osd_to] == 0) {
           // cancel mapping if target osd is out
-          ldout(cct, 20) << __func__ << " pg_upmap_items (target osd is out) " << pg_upmap_items << dendl;
+          ldout(cct, 20) << __func__ << " pg_upmap_items (target osd is out) " << *pg_upmap_items << dendl;
           continue;
         }
         newmap.push_back(p);
@@ -2509,8 +2512,8 @@ bool OSDMap::check_pg_upmaps(
     }
     // Cancel any pg_upmap_primary mapping where the mapping is set
     //   to an OSD outside the raw set, or if the mapping is redundant
-    auto k = pg_upmap_primaries.find(pg);
-    if (k != pg_upmap_primaries.end()) {
+    auto k = pg_upmap_primaries->find(pg);
+    if (k != pg_upmap_primaries->end()) {
       auto curr_prim = k->second;
       bool valid_prim = false;
       for (auto osd : raw) {
@@ -2549,8 +2552,8 @@ void OSDMap::clean_pg_upmaps(
                      << dendl;
       pending_inc->new_pg_upmap.erase(i);
     }
-    auto j = pg_upmap.find(pg);
-    if (j != pg_upmap.end()) {
+    auto j = pg_upmap->find(pg);
+    if (j != pg_upmap->end()) {
       ldout(cct, 10) << __func__ << " cancel invalid pg_upmap entry "
                      << j->first << "->" << j->second
                      << dendl;
@@ -2564,8 +2567,8 @@ void OSDMap::clean_pg_upmaps(
 		     << dendl;
       pending_inc->new_pg_upmap_primary.erase(k);
     }
-    auto l = pg_upmap_primaries.find(pg);
-    if (l != pg_upmap_primaries.end()) {
+    auto l = pg_upmap_primaries->find(pg);
+    if (l != pg_upmap_primaries->end()) {
       ldout(cct, 10) << __func__ << " cancel invalid pg_upmap_primaries entry "
 	             << l->first << "->" << l->second
 		     << dendl;
@@ -2579,8 +2582,8 @@ void OSDMap::clean_pg_upmaps(
                      << dendl;
       pending_inc->new_pg_upmap_items.erase(p);
     }
-    auto q = pg_upmap_items.find(pg);
-    if (q != pg_upmap_items.end()) {
+    auto q = pg_upmap_items->find(pg);
+    if (q != pg_upmap_items->end()) {
       ldout(cct, 10) << __func__ << " cancel invalid "
                      << "pg_upmap_items entry "
                      << q->first << "->" << q->second
@@ -2604,8 +2607,8 @@ void OSDMap::clean_pg_upmaps(
                      << dendl;
       pending_inc->new_pg_upmap_primary.erase(k);
     }
-    auto l = pg_upmap_primaries.find(pg_prim);
-    if (l != pg_upmap_primaries.end()) {
+    auto l = pg_upmap_primaries->find(pg_prim);
+    if (l != pg_upmap_primaries->end()) {
       ldout(cct, 10) << __func__ << " cancel invalid pg_upmap_primaries entry "
                      << l->first << "->" << l->second
                      << dendl;
@@ -2836,24 +2839,32 @@ int OSDMap::apply_incremental(const Incremental &inc)
       (*primary_temp)[pg.first] = pg.second;
   }
 
-  for (auto& p : inc.new_pg_upmap) {
-    pg_upmap[p.first] = p.second;
+  if (!inc.new_pg_upmap.empty() || !inc.old_pg_upmap.empty()) {
+    auto& upmap = _mutate_pg_upmap();
+    for (auto& p : inc.new_pg_upmap) {
+      upmap[p.first] = p.second;
+    }
+    for (auto& pg : inc.old_pg_upmap) {
+      upmap.erase(pg);
+    }
   }
-  for (auto& pg : inc.old_pg_upmap) {
-    pg_upmap.erase(pg);
+  if (!inc.new_pg_upmap_items.empty() || !inc.old_pg_upmap_items.empty()) {
+    auto& upmap_items = _mutate_pg_upmap_items();
+    for (auto& p : inc.new_pg_upmap_items) {
+      upmap_items[p.first] = p.second;
+    }
+    for (auto& pg : inc.old_pg_upmap_items) {
+      upmap_items.erase(pg);
+    }
   }
-  for (auto& p : inc.new_pg_upmap_items) {
-    pg_upmap_items[p.first] = p.second;
-  }
-  for (auto& pg : inc.old_pg_upmap_items) {
-    pg_upmap_items.erase(pg);
-  }
-
-  for (auto& [pg, prim] : inc.new_pg_upmap_primary) {
-    pg_upmap_primaries[pg] = prim;
-  }
-  for (auto& pg : inc.old_pg_upmap_primary) {
-    pg_upmap_primaries.erase(pg);
+  if (!inc.new_pg_upmap_primary.empty() || !inc.old_pg_upmap_primary.empty()) {
+    auto& upmap_primaries = _mutate_pg_upmap_primaries();
+    for (auto& [pg, prim] : inc.new_pg_upmap_primary) {
+      upmap_primaries[pg] = prim;
+    }
+    for (auto& pg : inc.old_pg_upmap_primary) {
+      upmap_primaries.erase(pg);
+    }
   }
 
   // blocklist
@@ -3075,8 +3086,8 @@ int OSDMap::_pick_primary(const vector<int>& osds) const
 void OSDMap::_apply_upmap(const pg_pool_t& pi, pg_t raw_pg, vector<int> *raw) const
 {
   pg_t pg = pi.raw_pg_to_pg(raw_pg);
-  auto p = pg_upmap.find(pg);
-  if (p != pg_upmap.end()) {
+  auto p = pg_upmap->find(pg);
+  if (p != pg_upmap->end()) {
     // make sure targets aren't marked out
     for (auto osd : p->second) {
       if (osd != CRUSH_ITEM_NONE && osd < max_osd && osd >= 0 &&
@@ -3089,8 +3100,8 @@ void OSDMap::_apply_upmap(const pg_pool_t& pi, pg_t raw_pg, vector<int> *raw) co
     // continue to check and apply pg_upmap_items if any
   }
 
-  auto q = pg_upmap_items.find(pg);
-  if (q != pg_upmap_items.end()) {
+  auto q = pg_upmap_items->find(pg);
+  if (q != pg_upmap_items->end()) {
     // NOTE: this approach does not allow a bidirectional swap,
     // e.g., [[1,2],[2,1]] applied to [0,1,2] -> [0,2,1].
     for (auto& [osd_from, osd_to] : q->second) {
@@ -3117,8 +3128,8 @@ void OSDMap::_apply_upmap(const pg_pool_t& pi, pg_t raw_pg, vector<int> *raw) co
       }
     }
   }
-  auto r = pg_upmap_primaries.find(pg);
-  if (r != pg_upmap_primaries.end()) {
+  auto r = pg_upmap_primaries->find(pg);
+  if (r != pg_upmap_primaries->end()) {
     auto new_prim = r->second;	
     // Apply mapping only if new primary is not marked out and valid osd id
     if (new_prim != CRUSH_ITEM_NONE && new_prim < max_osd && new_prim >= 0 &&
@@ -3699,8 +3710,8 @@ void OSDMap::deepish_copy_from(const OSDMap& o) {
   // NOTE: this still references shared entity_addrvec_t's.
   osd_addrs.reset(new addrs_s(*o.osd_addrs));
 
-  // NOTE: we do not copy crush.  note that apply_incremental will
-  // allocate a new CrushWrapper, though.
+  // NOTE: we do not copy crush or pg_upmap*. apply_incremental() allocates
+  // a new CrushWrapper and copy-on-writes pg_upmap* only when modified.
 }
 
 // serialize, unserialize
@@ -3917,11 +3928,11 @@ void OSDMap::encode(ceph::buffer::list& bl, uint64_t features) const
     encode(erasure_code_profiles, bl);
 
     if (v >= 4) {
-      encode(pg_upmap, bl);
-      encode(pg_upmap_items, bl);
+      encode(*pg_upmap, bl);
+      encode(*pg_upmap_items, bl);
     } else {
-      ceph_assert(pg_upmap.empty());
-      ceph_assert(pg_upmap_items.empty());
+      ceph_assert(pg_upmap->empty());
+      ceph_assert(pg_upmap_items->empty());
     }
     if (v >= 6) {
       encode(crush_version, bl);
@@ -3935,9 +3946,9 @@ void OSDMap::encode(ceph::buffer::list& bl, uint64_t features) const
       encode(last_in_change, bl);
     }
     if (v >= 10) {
-      encode(pg_upmap_primaries, bl);
+      encode(*pg_upmap_primaries, bl);
     } else {
-      ceph_assert(pg_upmap_primaries.empty());
+      ceph_assert(pg_upmap_primaries->empty());
     }
     ENCODE_FINISH(bl); // client-usable data
   }
@@ -4257,13 +4268,14 @@ void OSDMap::decode(ceph::buffer::list::const_iterator& bl)
     }
     // version increased from 3 to 4 still in luminous, so same as above
     // applies.
+    auto new_pg_upmap = std::make_shared<pg_upmap_t>();
+    auto new_pg_upmap_items = std::make_shared<pg_upmap_items_t>();
     if (struct_v >= 4) {
-      decode(pg_upmap, bl);
-      decode(pg_upmap_items, bl);
-    } else {
-      pg_upmap.clear();
-      pg_upmap_items.clear();
+      decode(*new_pg_upmap, bl);
+      decode(*new_pg_upmap_items, bl);
     }
+    pg_upmap = std::move(new_pg_upmap);
+    pg_upmap_items = std::move(new_pg_upmap_items);
     // again, version increased from 5 to 6 still in luminous, so above
     // applies.
     if (struct_v >= 6) {
@@ -4279,11 +4291,11 @@ void OSDMap::decode(ceph::buffer::list::const_iterator& bl)
       decode(last_up_change, bl);
       decode(last_in_change, bl);
     }
+    auto new_pg_upmap_primaries = std::make_shared<pg_upmap_primaries_t>();
     if (struct_v >= 10) {
-      decode(pg_upmap_primaries, bl);
-    } else {
-      pg_upmap_primaries.clear();
+      decode(*new_pg_upmap_primaries, bl);
     }
+    pg_upmap_primaries = std::move(new_pg_upmap_primaries);
     DECODE_FINISH(bl); // client-usable data
   }
 
@@ -4627,7 +4639,7 @@ void OSDMap::dump(Formatter *f, CephContext *cct,
   f->close_section();
 
   f->open_array_section("pg_upmap");
-  for (auto& p : pg_upmap) {
+  for (auto& p : *pg_upmap) {
     f->open_object_section("mapping");
     f->dump_stream("pgid") << p.first;
     f->open_array_section("osds");
@@ -4640,7 +4652,7 @@ void OSDMap::dump(Formatter *f, CephContext *cct,
   f->close_section();
 
   f->open_array_section("pg_upmap_items");
-  for (auto& [pgid, mappings] : pg_upmap_items) {
+  for (auto& [pgid, mappings] : *pg_upmap_items) {
     f->open_object_section("mapping");
     f->dump_stream("pgid") << pgid;
     f->open_array_section("mappings");
@@ -4656,7 +4668,7 @@ void OSDMap::dump(Formatter *f, CephContext *cct,
   f->close_section();
 
   f->open_array_section("pg_upmap_primaries");
-  for (const auto& [pg, osd] : pg_upmap_primaries) {
+  for (const auto& [pg, osd] : *pg_upmap_primaries) {
     f->open_object_section("primary_mapping");
     f->dump_stream("pgid") << pg;
     f->dump_int("primary_osd", osd);
@@ -5052,14 +5064,14 @@ void OSDMap::print(CephContext *cct, ostream& out) const
   print_osds(out);
   out << std::endl;
 
-  for (auto& p : pg_upmap) {
+  for (auto& p : *pg_upmap) {
     out << "pg_upmap " << p.first << " " << p.second << "\n";
   }
-  for (auto& p : pg_upmap_items) {
+  for (auto& p : *pg_upmap_items) {
     out << "pg_upmap_items " << p.first << " " << p.second << "\n";
   }
 
-  for (auto& [pg, osd] : pg_upmap_primaries) {
+  for (auto& [pg, osd] : *pg_upmap_primaries) {
     out << "pg_upmap_primary " << pg << " " << osd << "\n";
   }
 
@@ -5899,7 +5911,7 @@ int OSDMap::balance_primaries(
 	prim_dist_scores[up_primary] -= 1;
 
 	// Update the mappings
-	tmp_osd_map.pg_upmap_primaries[pg] = curr_best_osd;
+	tmp_osd_map._mutate_pg_upmap_primaries()[pg] = curr_best_osd;
 	if (curr_best_osd == orig_prims[pg]) {
           pending_inc->new_pg_upmap_primary.erase(pg);
           prim_pgs_to_check[pg] = false;
@@ -5963,7 +5975,7 @@ void OSDMap::rm_all_upmap_prims(
         ldout(cct, 30) << __func__ << " Removing pending pg_upmap_prim for pg " << pg << dendl;
         pending_inc->new_pg_upmap_primary.erase(pg);
       }
-      if (pg_upmap_primaries.contains(pg)) {
+      if (pg_upmap_primaries->contains(pg)) {
         ldout(cct, 30) << __func__ << " Removing pg_upmap_prim for pg " << pg << dendl;
         pending_inc->old_pg_upmap_primary.insert(pg);
       }
@@ -5975,7 +5987,7 @@ void OSDMap::rm_all_upmap_prims(
   CephContext *cct,
   OSDMap::Incremental *pending_inc) const
 {
-  for (const auto& [pg, _] : pg_upmap_primaries) {
+  for (const auto& [pg, _] : *pg_upmap_primaries) {
     if (pending_inc->new_pg_upmap_primary.contains(pg)) {
         ldout(cct, 30) << __func__ << "Removing pending pg_upmap_prim for pg " << pg << dendl;
         pending_inc->new_pg_upmap_primary.erase(pg);
@@ -6471,8 +6483,8 @@ int OSDMap::calc_pg_upmaps(
 
       // try upmap
       for (auto pg : pgs) {
-        auto temp_it = tmp_osd_map.pg_upmap.find(pg);
-        if (temp_it != tmp_osd_map.pg_upmap.end()) {
+        auto temp_it = tmp_osd_map.pg_upmap->find(pg);
+        if (temp_it != tmp_osd_map.pg_upmap->end()) {
           // leave pg_upmap alone
           // it must be specified by admin since balancer does not
           // support pg_upmap yet
@@ -6484,8 +6496,8 @@ int OSDMap::calc_pg_upmaps(
         auto pg_pool_size = tmp_osd_map.get_pg_pool_size(pg);
         mempool::osdmap::vector<pair<int32_t,int32_t>> new_upmap_items;
         set<int> existing;
-        auto it = tmp_osd_map.pg_upmap_items.find(pg);
-        if (it != tmp_osd_map.pg_upmap_items.end()) {
+        auto it = tmp_osd_map.pg_upmap_items->find(pg);
+        if (it != tmp_osd_map.pg_upmap_items->end()) {
 	  auto& um_items = it->second;
           if (um_items.size() >= (size_t)pg_pool_size) {
             ldout(cct, 10) << " " << pg << " already has full-size pg_upmap_items "
@@ -6879,20 +6891,23 @@ int OSDMap::pack_upmap_results(
   // (so that the results are visible outside calc_pg_upmaps)
   //
   int num_changed = 0;
-  for (auto& i : to_unmap) {
-    ldout(cct, 10) << " unmap pg " << i << dendl;
-    ceph_assert(tmp_osd_map.pg_upmap_items.count(i));
-    tmp_osd_map.pg_upmap_items.erase(i);
-    pending_inc->old_pg_upmap_items.insert(i);
-    ++num_changed;
-  }
-  for (auto& [pg, um_items] : to_upmap) {
-    ldout(cct, 10) << " upmap pg " << pg
-                   << " new pg_upmap_items " << um_items
-                   << dendl;
-    tmp_osd_map.pg_upmap_items[pg] = um_items;
-    pending_inc->new_pg_upmap_items[pg] = um_items;
-    ++num_changed;
+  if (!to_unmap.empty() || !to_upmap.empty()) {
+    auto& upmap_items = tmp_osd_map._mutate_pg_upmap_items();
+    for (auto& i : to_unmap) {
+      ldout(cct, 10) << " unmap pg " << i << dendl;
+      ceph_assert(upmap_items.count(i));
+      upmap_items.erase(i);
+      pending_inc->old_pg_upmap_items.insert(i);
+      ++num_changed;
+    }
+    for (auto& [pg, um_items] : to_upmap) {
+      ldout(cct, 10) << " upmap pg " << pg
+                     << " new pg_upmap_items " << um_items
+                     << dendl;
+      upmap_items[pg] = um_items;
+      pending_inc->new_pg_upmap_items[pg] = um_items;
+      ++num_changed;
+    }
   }
 
   return num_changed; 
@@ -6941,8 +6956,8 @@ bool OSDMap::try_drop_remap_overfull(
   //
   const float osd_dev = osd_deviation.at(osd);
   for (auto pg : pgs) {
-    auto p = tmp_osd_map.pg_upmap_items.find(pg);
-    if (p == tmp_osd_map.pg_upmap_items.end())
+    auto p = tmp_osd_map.pg_upmap_items->find(pg);
+    if (p == tmp_osd_map.pg_upmap_items->end())
       continue;
     mempool::osdmap::vector<pair<int32_t,int32_t>> new_upmap_items;
     auto& pg_upmap_items = p->second;
@@ -7115,8 +7130,8 @@ OSDMap::candidates_by_osd_t OSDMap::build_candidates_by_osd(
   // build the candidates data structure
   //
   candidates_t candidates;
-  candidates.reserve(tmp_osd_map.pg_upmap_items.size());
-  for (auto& [pg, um_pair] : tmp_osd_map.pg_upmap_items) {
+  candidates.reserve(tmp_osd_map.pg_upmap_items->size());
+  for (auto& [pg, um_pair] : *tmp_osd_map.pg_upmap_items) {
     if (to_skip.count(pg))
       continue;
     if (!only_pools.empty() && !only_pools.count(pg.pool()))

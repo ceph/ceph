@@ -10504,7 +10504,7 @@ void OSDMonitor::clear_pool_mappings_of_size(const OSDMap& osdmap,
     }
   }
   if (new_size > old_size) {
-    for (const auto& [pgid, osds] : osdmap.pg_upmap) {
+    for (const auto& [pgid, osds] : osdmap.get_pg_upmap()) {
       if (pgid.pool() == pool) {
         inc.old_pg_upmap.insert(pgid);
       }
@@ -10514,7 +10514,7 @@ void OSDMonitor::clear_pool_mappings_of_size(const OSDMap& osdmap,
     });
     return;
   }
-  for (const auto& [pgid, osds] : osdmap.pg_upmap) {
+  for (const auto& [pgid, osds] : osdmap.get_pg_upmap()) {
     if (pgid.pool() == pool && osds.size() > new_size &&
         !inc.new_pg_upmap.contains(pgid) && !inc.old_pg_upmap.contains(pgid)) {
       inc.new_pg_upmap[pgid].assign(osds.begin(), osds.begin() + new_size);
@@ -18878,7 +18878,7 @@ int OSDMonitor::_prepare_remove_pool(
     }
   }
   // remove any pg_upmap mappings for this pool
-  for (auto& p : osdmap.pg_upmap) {
+  for (auto& p : osdmap.get_pg_upmap()) {
     if (p.first.pool() == pool) {
       dout(10) << __func__ << " " << pool
                << " removing obsolete pg_upmap "
@@ -18901,7 +18901,7 @@ int OSDMonitor::_prepare_remove_pool(
     }
   }
   // remove any pg_upmap_items mappings for this pool
-  for (auto& p : osdmap.pg_upmap_items) {
+  for (auto& p : osdmap.get_pg_upmap_items()) {
     if (p.first.pool() == pool) {
       dout(10) << __func__ << " " << pool
                << " removing obsolete pg_upmap_items " << p.first
@@ -18924,7 +18924,7 @@ int OSDMonitor::_prepare_remove_pool(
     }
   }
   // remove any old pg_upmap_primary mapping for this pool
-  for (auto& p : osdmap.pg_upmap_primaries) {
+  for (auto& p : osdmap.get_pg_upmap_primaries()) {
     if (p.first.pool() == pool) {
       dout(10) << __func__ << " " << pool
                << " removing obsolete pg_upmap_primaries " << p.first
@@ -18934,7 +18934,7 @@ int OSDMonitor::_prepare_remove_pool(
   }
 
   // remove any pending pg_upmap_primary mapping for this pool
-  for (auto& p : osdmap.pg_upmap_primaries) {
+  for (auto& p : osdmap.get_pg_upmap_primaries()) {
     if (p.first.pool() == pool) {
       dout(10) << __func__ << " " << pool
                << " removing pending pg_upmap_primaries " << p.first
