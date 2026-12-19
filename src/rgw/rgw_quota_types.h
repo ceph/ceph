@@ -25,6 +25,16 @@ static inline int64_t rgw_rounded_kb(int64_t bytes)
   return (bytes + 1023) / 1024;
 }
 
+/* false if kb * 1024 does not fit in an int64_t */
+static inline bool rgw_kb_to_bytes(int64_t kb, int64_t *bytes)
+{
+  if (kb > INT64_MAX / 1024 || kb < INT64_MIN / 1024) {
+    return false;
+  }
+  *bytes = kb * 1024;
+  return true;
+}
+
 class JSONObj;
 
 struct RGWQuotaInfo {
