@@ -372,7 +372,7 @@ void MDBalancer::tick()
   // balance?
   if (balance_automate
       && mds->get_nodeid() == 0
-      && mds->is_active()
+      && mds->has_active_role()
       && bal_interval > 0
       && chrono::duration_cast<chrono::seconds>(now - last_heartbeat).count() >= bal_interval
       && (num_bal_times || (bal_max_until >= 0 && mds->get_uptime().count() > bal_max_until))) {
@@ -666,7 +666,7 @@ void MDBalancer::handle_heartbeat(const cref_t<MHeartbeat> &m)
   mds_rank_t who = mds_rank_t(m->get_source().num());
   dout(25) << "=== got heartbeat " << m->get_beat() << " from " << m->get_source().num() << " " << m->get_load() << dendl;
 
-  if (!mds->is_active())
+  if (!mds->has_active_role())
     return;
 
   if (!mds->mdcache->is_open()) {
@@ -809,7 +809,7 @@ void MDBalancer::queue_split(const CDir *dir, bool fast)
       return;
     }
 
-    if (mds->is_stopping()) {
+    if (mds->is_leaving()) {
       // not a good time. This could have been (!mds->is_active())
       // or at least (mds->is_stopping() || mds->is_stopped()), but
       // is_stopped() is never true because an MDS respawns as soon as it's removed from the map;
@@ -872,7 +872,7 @@ void MDBalancer::queue_merge(CDir *dir)
     // starting one), and this context is the only one that erases it.
     merge_pending.erase(frag);
 
-    if (mds->is_stopping()) {
+    if (mds->is_leaving()) {
       // not a good time. This could have been (!mds->is_active())
       // or at least (mds->is_stopping() || mds->is_stopped()), but
       // is_stopped() is never true because an MDS respawns as soon as it's removed from the map;

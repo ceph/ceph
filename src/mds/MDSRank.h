@@ -234,6 +234,24 @@ class MDSRank {
     bool is_clientreplay() const { return state == MDSMap::STATE_CLIENTREPLAY; }
     bool is_active() const { return state == MDSMap::STATE_ACTIVE; }
     bool is_stopping() const { return state == MDSMap::STATE_STOPPING; }
+    bool is_draining() const { return state == MDSMap::STATE_DRAINING; }
+    /* The state is up:stopping or up:draining. Rank 0 in up:draining
+     * does not leave: use is_leaving() to test for a rank that leaves.
+     */
+    bool is_stopping_or_draining() const { return is_stopping() || is_draining(); }
+    /* The rank does all the work of up:active: up:active, or rank 0 in
+     * up:draining (see MDSMap::state_has_active_role()).
+     */
+    bool has_active_role() const {
+      return MDSMap::state_has_active_role(state, whoami);
+    }
+    /* The rank exports its metadata and leaves the cluster when it
+     * finishes: up:stopping, or up:draining of a rank other than 0 (see
+     * MDSMap::state_is_leaving()).
+     */
+    bool is_leaving() const {
+      return MDSMap::state_is_leaving(state, whoami);
+    }
     bool is_any_replay() const { return (is_replay() || is_standby_replay()); }
     bool is_stopped() const { return mdsmap->is_stopped(whoami); }
     bool is_cluster_degraded() const { return cluster_degraded; }
@@ -242,7 +260,7 @@ class MDSRank {
     bool is_active_lockless() const { return m_is_active.load(); }
 
     bool is_cache_trimmable() const {
-      return is_standby_replay() || is_clientreplay() || is_active() || is_stopping();
+      return is_standby_replay() || is_clientreplay() || is_active() || is_stopping_or_draining();
     }
 
     void handle_write_error(int err);
@@ -262,7 +280,7 @@ class MDSRank {
      * fragment tree, and the journals no longer have the old dirfrags.
      *
      * A rank that is not active yet starts the flush when it becomes
-     * active. A rank that stops does not flush. A call while a
+     * active. A rank that stops or drains does not flush. A call while a
      * flush runs causes one more flush after it, because the first flush
      * does not cover the new events.
      *
@@ -311,7 +329,7 @@ class MDSRank {
     void respawn();
     // <<<
 
-    /* Cancel the pending short pass of a stop (see
+    /* Cancel the pending short pass of a stop or a drain (see
      * shutdown_tick()). Call it with mds_lock held.
      */
     void cancel_shutdown_tick();
@@ -625,7 +643,8 @@ class MDSRank {
     void active_start();
     void stopping_start();
     void stopping_done();
-    /* Run MDCache::shutdown_pass(). Finish the stop when it
+    void draining_start();
+    /* Run MDCache::shutdown_pass(). Finish the stop or the drain when it
      * returns true and the purge queue is empty. tick() calls it with
      * from_tick true. After the subtrees and the strays left the rank,
      * also run the next call after SHUTDOWN_TICK_INTERVAL seconds, not
@@ -752,7 +771,7 @@ private:
 
     std::atomic_bool m_is_active = false; /* accessed outside mds_lock */
 
-    // seconds between the last passes of a stop
+    // seconds between the last passes of a stop or a drain
     static constexpr double SHUTDOWN_TICK_INTERVAL = 0.5;
     Context *shutdown_tick_event = nullptr;
 

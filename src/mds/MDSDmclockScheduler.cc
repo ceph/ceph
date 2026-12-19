@@ -84,7 +84,7 @@ void MDSDmclockScheduler::handle_client_request(const MDSReqRef &mds_req)
 
   if (mds->mds_dmclock_scheduler->default_conf.is_enabled() == true &&
       mds_req->get_orig_source().is_client() &&
-      mds->is_active() &&
+      mds->has_active_role() &&
       check_volume_info_updated(get_volume_id(mds->get_session(mds_req))) &&
       check_volume_info_validity(get_volume_id(mds->get_session(mds_req)))) {
     Cost cost = get_op_cost(mds_req->get_op());

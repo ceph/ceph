@@ -404,11 +404,13 @@ public:
    * Get a rank of `mask` that can take the metadata of a rank that stops or
    * drains: the rank is lower than max_mds, it is up:active, and it is not
    * in the draining set or the drained set. Return `prefer` if it fits.
-   * Else return the lowest rank that fits, or MDS_RANK_NONE if no rank
-   * fits.
+   * Else return the rank at the index `key` modulo the number of ranks
+   * that fit, in the order of the ranks. With `key` 0, this is the lowest
+   * rank that fits. Return MDS_RANK_NONE if no rank fits.
    */
   mds_rank_t get_active_import_rank(const max_mds_bitset_t& mask,
-                                    mds_rank_t prefer) const {
+                                    mds_rank_t prefer,
+                                    uint64_t key = 0) const {
     auto fits = [&](mds_rank_t r) {
       return r >= 0 && r < max_mds && r < MAX_MDS && mask.test(r) &&
              is_active(r) && !is_draining_or_drained(r);
@@ -416,12 +418,16 @@ public:
     if (fits(prefer)) {
       return prefer;
     }
+    std::vector<mds_rank_t> ranks;
     for (mds_rank_t r = 0; r < max_mds && r < MAX_MDS; ++r) {
       if (fits(r)) {
-        return r;
+        ranks.push_back(r);
       }
     }
-    return MDS_RANK_NONE;
+    if (ranks.empty()) {
+      return MDS_RANK_NONE;
+    }
+    return ranks[key % ranks.size()];
   }
 
   mds_rank_t get_tableserver() const { return tableserver; }

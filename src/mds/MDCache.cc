@@ -2192,7 +2192,7 @@ void MDCache::project_rstat_frag_to_inode(const nest_info_t& rstat,
 
 void MDCache::broadcast_quota_to_client(CInode *in, client_t exclude_ct, bool quota_change)
 {
-  if (!(mds->is_active() || mds->is_stopping()))
+  if (!(mds->is_active() || mds->is_stopping_or_draining()))
     return;
 
   if (!in->is_auth() || in->is_frozen())
@@ -3397,7 +3397,7 @@ void MDCache::handle_resolve(const cref_t<MMDSResolve> &m)
 
   // ambiguous peer requests?
   if (!m->peer_requests.empty()) {
-    if (mds->is_clientreplay() || mds->is_active() || mds->is_stopping()) {
+    if (mds->is_clientreplay() || mds->is_active() || mds->is_stopping_or_draining()) {
       for (auto p = m->peer_requests.begin(); p != m->peer_requests.end(); ++p) {
 	if (uncommitted_leaders.count(p->first) && !uncommitted_leaders[p->first].safe) {
 	  ceph_assert(!p->second.committing);
@@ -3474,7 +3474,7 @@ void MDCache::handle_resolve(const cref_t<MMDSResolve> &m)
 
   bool survivor = false;
   // am i a surviving ambiguous importer?
-  if (mds->is_clientreplay() || mds->is_active() || mds->is_stopping()) {
+  if (mds->is_clientreplay() || mds->is_active() || mds->is_stopping_or_draining()) {
     survivor = true;
     // check for any import success/failure (from this node)
     auto p = my_ambiguous_imports.begin();
@@ -3845,7 +3845,7 @@ void MDCache::handle_resolve_ack(const cref_t<MMDSResolveAck> &ack)
 
   if (ambiguous_peer_updates.count(from)) {
     ceph_assert(mds->mdsmap->is_clientreplay_or_active_or_stopping(from));
-    ceph_assert(mds->is_clientreplay() || mds->is_active() || mds->is_stopping());
+    ceph_assert(mds->is_clientreplay() || mds->is_active() || mds->is_stopping_or_draining());
   }
 
   for (const auto &p : ack->commit) {
@@ -4023,7 +4023,7 @@ void MDCache::disambiguate_other_imports()
 {
   dout(10) << "disambiguate_other_imports" << dendl;
 
-  bool recovering = !(mds->is_clientreplay() || mds->is_active() || mds->is_stopping());
+  bool recovering = !(mds->is_clientreplay() || mds->is_active() || mds->is_stopping_or_draining());
   // other nodes' ambiguous imports
   for (auto p = other_ambiguous_imports.begin();
        p != other_ambiguous_imports.end();
@@ -4958,7 +4958,7 @@ void MDCache::handle_cache_rejoin_weak(const cref_t<MMDSCacheRejoin> &weak)
   set<SimpleLock *> gather_locks;  // if survivor
   bool survivor = false;  // am i a survivor?
 
-  if (mds->is_clientreplay() || mds->is_active() || mds->is_stopping()) {
+  if (mds->is_clientreplay() || mds->is_active() || mds->is_stopping_or_draining()) {
     survivor = true;
     dout(10) << "i am a surivivor, and will ack immediately" << dendl;
     ack = make_message<MMDSCacheRejoin>(MMDSCacheRejoin::OP_ACK);
@@ -7685,7 +7685,7 @@ std::pair<bool, uint64_t> MDCache::trim(uint64_t count)
         }
       } else if (!diri->is_auth() && !diri->is_base() && dir->get_num_head_items() == 0) {
         if (dir->state_test(CDir::STATE_EXPORTING) ||
-           !(mds->is_active() || mds->is_stopping()) ||
+           !(mds->is_active() || mds->is_stopping_or_draining()) ||
            dir->is_freezing() || dir->is_frozen())
           continue;
 
@@ -7708,7 +7708,7 @@ std::pair<bool, uint64_t> MDCache::trim(uint64_t count)
   }
 
   // trim root?
-  if (mds->is_stopping() && root) {
+  if (mds->is_leaving() && root) {
     auto&& ls = root->get_dirfrags();
     for (const auto& dir : ls) {
       /* A rank other than the root rank exports its dirfrags of the root
@@ -7728,10 +7728,17 @@ std::pair<bool, uint64_t> MDCache::trim(uint64_t count)
     }
   }
 
+  /* Expire the replicas of the MDS directory of each rank that leaves the
+   * cluster, so that the rank can finish. Rank 0 in up:draining does not
+   * leave: keep the replicas of its MDS directory.
+   */
   std::set<mds_rank_t> stopping;
   mds->mdsmap->get_mds_set(stopping, MDSMap::STATE_STOPPING);
+  mds->mdsmap->get_mds_set(stopping, MDSMap::STATE_DRAINING);
   stopping.erase(mds->get_nodeid());
   for (auto rank : stopping) {
+    if (!mds->mdsmap->is_leaving(rank))
+      continue;
     CInode* mdsdir_in = get_inode(MDS_INO_MDSDIR(rank));
     if (!mdsdir_in)
       continue;
@@ -7763,7 +7770,7 @@ std::pair<bool, uint64_t> MDCache::trim(uint64_t count)
   }
 
   // Other rank's base inodes (when I'm stopping)
-  if (mds->is_stopping()) {
+  if (mds->is_leaving()) {
     for (auto p = base_inodes.begin();
          p != base_inodes.end();) {
       CInode *base_in = *p;
@@ -8721,27 +8728,42 @@ bool MDCache::shutdown_pass(bool show_state)
       if (dir->get_inode()->is_mdsdir() || !dir->is_auth())
 	continue;
       num_auth_subtree++;
+      /* MDBalancer::handle_export_pins() exports an ephemerally pinned
+       * directory to the rank of its pin. If that rank cannot take the
+       * directory (for example, max_mds is larger than the number of
+       * ranks), export the directory like the other subtrees. Else the
+       * rank never finishes.
+       */
       if (dir->is_frozen() ||
           dir->is_freezing() ||
           dir->is_ambiguous_dir_auth() ||
           dir->state_test(CDir::STATE_EXPORTING) ||
           (mds->mdsmap->get_max_mds() > 0 &&
-           dir->get_inode()->is_ephemerally_pinned())) {
+           dir->get_inode()->is_ephemerally_pinned() &&
+           can_export_to_ephemeral_pin(dir))) {
         continue;
       }
       ls.push_back(dir);
     }
 
     migrator->clear_export_queue();
-    // stopping mds does not call MDBalancer::tick()
+    // stopping or draining mds does not call MDBalancer::tick()
     mds->balancer->handle_export_pins();
-    /* MDBalancer::handle_rank_mask() does not run on a stopping rank.
-     * Update the bal_rank_mask of the MDSMap for
+    /* MDBalancer::handle_rank_mask() does not run on a stopping or
+     * draining rank. Update the bal_rank_mask of the MDSMap for
      * get_shutdown_export_target().
      */
     mds->mdsmap->update_num_mdss_in_rank_mask_bitset();
+    /* trim() above already sends the dirfrag of an unlinked directory in a
+     * stray directory to the rank of that stray directory, also if that
+     * rank is in the draining set (Migrator::export_dir()).
+     */
     for (const auto& dir : ls) {
       mds_rank_t dest = get_shutdown_export_target(dir);
+      if (dest == MDS_RANK_NONE) {
+	dout(5) << "no rank can take " << *dir << dendl;
+	continue;
+      }
       dout(5) << "sending " << *dir << " back to mds." << dest << dendl;
       migrator->export_dir_nicely(dir, dest);
       ceph_assert(kill_shutdown_at != KILL_SHUTDOWN_AT::SHUTDOWN_POSTONEEXPORT);
@@ -8914,8 +8936,18 @@ bool MDCache::shutdown_pass(bool show_state)
 
 mds_rank_t MDCache::get_shutdown_export_target(CDir *dir) const
 {
+  const auto& mdsmap = *mds->mdsmap;
+  const mds_rank_t whoami = mds->get_nodeid();
   CInode *diri = dir->get_inode();
   const mds_rank_t parent = diri->authority().first;
+  /* The key selects a rank when more than one rank fits. A rank in
+   * up:stopping uses 0, which selects the lowest rank, as before. A rank
+   * that drains uses a hash of the inode number of the directory
+   * (rjhash64()), so that its subtrees spread over the ranks and do not
+   * all go to rank 0. The result depends only on the inode number and on
+   * the MDSMap.
+   */
+  const uint64_t key = mds->is_stopping() ? 0 : rjhash64(dir->ino());
 
   /* Send a subtree with a mask directly to a rank of its mask. Else the
    * importer sends the subtree on (MDBalancer::handle_rank_mask()), and
@@ -8925,15 +8957,119 @@ mds_rank_t MDCache::get_shutdown_export_target(CDir *dir) const
   if (mds->balancer->get_bal_export_pin() && !diri->is_system()) {
     max_mds_bitset_t mask;
     if (mds->balancer->get_rank_mask_bitset(dir, mask) == 0) {
-      const mds_rank_t r = mds->mdsmap->get_active_import_rank(mask, parent);
+      const mds_rank_t r = mdsmap.get_active_import_rank(mask, parent, key);
       if (r != MDS_RANK_NONE)
         return r;
     }
   }
 
-  if (parent > 0 && !mds->mdsmap->is_active(parent))
-    return 0;
-  return parent;
+  if (parent >= 0 && parent != whoami && mdsmap.has_active_role(parent) &&
+      !mdsmap.is_draining_or_drained(parent))
+    return parent;
+  return get_shutdown_fallback_target(key);
+}
+
+mds_rank_t MDCache::get_shutdown_fallback_target(uint64_t key) const
+{
+  const auto& mdsmap = *mds->mdsmap;
+  max_mds_bitset_t all;
+  all.set();
+  const mds_rank_t r = mdsmap.get_active_import_rank(all, MDS_RANK_NONE, key);
+  if (r != MDS_RANK_NONE)
+    return r;
+
+  // no rank below max_mds can take metadata
+  std::set<mds_rank_t> active;
+  mdsmap.get_active_mds_set(active);
+  for (const auto& a : active) {
+    if (a != mds->get_nodeid() && !mdsmap.is_draining_or_drained(a))
+      return a;
+  }
+  return MDS_RANK_NONE;
+}
+
+bool MDCache::can_export_to_ephemeral_pin(const CDir *dir) const
+{
+  const mds_rank_t target = dir->get_export_pin();
+  return target >= 0 &&
+         target != mds->get_nodeid() &&
+         mds->mdsmap->has_active_role(target) &&
+         !mds->mdsmap->is_draining_or_drained(target);
+}
+
+void MDCache::drain_root_rank_pass()
+{
+  ceph_assert(mds->get_nodeid() == 0);
+  ceph_assert(mds->has_active_role());
+  ceph_assert(mds->mdsmap->is_drain_requested(mds->get_nodeid()));
+  dout(5) << __func__ << dendl;
+
+  const mds_rank_t whoami = mds->get_nodeid();
+  auto can_take = [this, whoami](mds_rank_t r) {
+    return r >= 0 &&
+           r != whoami &&
+           mds->mdsmap->has_active_role(r) &&
+           !mds->mdsmap->is_draining_or_drained(r);
+  };
+
+  /* The pass runs on each tick and queues the exports again: clear the
+   * queue so that it does not grow. MDBalancer::tick() handled the export
+   * pins before this pass. The clear drops each export that still waits in
+   * the queue, for example an export of MDBalancer::handle_rank_mask() or
+   * of the balancer (MDBalancer::try_rebalance()). Usually such an export
+   * has already started, and the pass skips its dirfrag.
+   */
+  migrator->clear_export_queue();
+  // update the bal_rank_mask of the MDSMap for get_shutdown_export_target()
+  mds->mdsmap->update_num_mdss_in_rank_mask_bitset();
+
+  // Export each subtree of rank 0, except the root dirfrags and ~mds0.
+  std::vector<CDir*> ls;
+  for (auto& [dir, bounds] : subtrees) {
+    if (!dir->is_auth() ||
+        dir->get_inode()->is_mdsdir() ||
+        dir->get_inode() == root)
+      continue;
+    ls.push_back(dir);
+  }
+
+  unsigned num_exports = 0;
+  for (const auto& dir : ls) {
+    // MDBalancer::handle_export_pins() exports an ephemerally pinned
+    // directory if the rank of its pin can take it.
+    if (dir->is_frozen() ||
+        dir->is_freezing() ||
+        dir->is_ambiguous_dir_auth() ||
+        dir->state_test(CDir::STATE_EXPORTING) ||
+        (mds->mdsmap->get_max_mds() > 0 &&
+         dir->get_inode()->is_ephemerally_pinned() &&
+         can_export_to_ephemeral_pin(dir))) {
+      continue;
+    }
+    /* An importer sends an empty directory back to the auth of its parent
+     * (see MDCache::trim), and an empty directory has no workload. Count
+     * the entries of the fnode: the cache can hold only some of them.
+     */
+    if (dir->get_frag_size() == 0)
+      continue;
+
+    /* Use the rank of the export pin if it can take the subtree. Else use
+     * the rank of get_shutdown_export_target(): a rank of the mask of the
+     * subtree, the rank of the parent directory, or a rank by a hash of
+     * the inode number.
+     */
+    mds_rank_t dest = dir->get_export_pin();
+    if (!can_take(dest))
+      dest = get_shutdown_export_target(dir);
+    if (dest == MDS_RANK_NONE) {
+      dout(5) << "no rank can take " << *dir << dendl;
+      continue;
+    }
+    dout(5) << "draining " << *dir << " to mds." << dest << dendl;
+    migrator->export_dir_nicely(dir, dest);
+    ++num_exports;
+  }
+  dout(5) << __func__ << " queued " << num_exports << " exports" << dendl;
 }
 
 bool MDCache::shutdown_export_strays()
@@ -8960,7 +9096,8 @@ bool MDCache::shutdown_export_strays()
   dout(10) << "shutdown_export_strays " << shutdown_export_next.first
 	   << " '" << shutdown_export_next.second << "'" << dendl;
 
-  bool mds0_active = mds->mdsmap->is_active(mds_rank_t(0));
+  // rank 0 in up:draining imports the strays like an active rank
+  bool mds0_active = mds->mdsmap->has_active_role(mds_rank_t(0));
   bool all_exported = false;
   bool reintegrating = false;
 
@@ -10142,10 +10279,23 @@ void MDCache::do_open_ino(inodeno_t ino, open_ino_info_t& info, int err)
   }
 }
 
+void MDCache::get_ino_peer_set(std::set<mds_rank_t>& s) const
+{
+  /* A drained rank with no daemon is in, but it has no metadata. Do not
+   * wait for its answer. Rank 0 keeps its daemon and its metadata when it
+   * is drained: ask it.
+   */
+  std::set<mds_rank_t> drained;
+  mds->mdsmap->get_mds_set(s);
+  mds->mdsmap->get_drained_down_mds_set(drained);
+  for (const auto& r : drained)
+    s.erase(r);
+}
+
 void MDCache::do_open_ino_peer(inodeno_t ino, open_ino_info_t& info)
 {
   set<mds_rank_t> all, active;
-  mds->mdsmap->get_mds_set(all);
+  get_ino_peer_set(all);
   if (mds->get_state() == MDSMap::STATE_REJOIN)
     mds->mdsmap->get_mds_set_lower_bound(active, MDSMap::STATE_REJOIN);
   else
@@ -10403,7 +10553,7 @@ void MDCache::find_ino_peers(inodeno_t ino, MDSContext *c,
 void MDCache::_do_find_ino_peer(find_ino_peer_info_t& fip)
 {
   set<mds_rank_t> all, active;
-  mds->mdsmap->get_mds_set(all);
+  get_ino_peer_set(all);
   mds->mdsmap->get_mds_set_lower_bound(active, MDSMap::STATE_CLIENTREPLAY);
 
   dout(10) << "_do_find_ino_peer " << fip.tid << " " << fip.ino
@@ -12110,7 +12260,7 @@ int MDCache::send_dir_updates(CDir *dir, bool bcast)
   set<mds_rank_t> who;
   if (bcast) {
     set<mds_rank_t> mds_set;
-    mds->get_mds_map()->get_active_mds_set(mds_set);
+    mds->get_mds_map()->get_active_role_mds_set(mds_set);
 
     set<mds_rank_t> replica_set;
     for (const auto &p : dir->get_replicas()) {
@@ -14734,7 +14884,8 @@ void MDCache::register_perfcounters()
                         "Stray dentries migrated");
     pcb.add_u64_counter(l_mdc_strays_migration_deferred,
                         "strays_migration_deferred",
-                        "Stray dentries not migrated to a stopping rank");
+                        "Stray dentries not migrated to a stopping or "
+                        "draining rank");
 
     // low prio internal request stats
     pcb.add_u64_counter(l_mdss_ireq_quiesce_path, "ireq_quiesce_path",
@@ -15859,7 +16010,7 @@ void MDCache::upkeep_main(void)
       }
       if (mds->is_cache_trimmable()) {
         dout(20) << "upkeep thread trimming cache; last trim " << since << " ago" << dendl;
-        bool active_with_clients = mds->is_active() || mds->is_clientreplay() || mds->is_stopping();
+        bool active_with_clients = mds->is_active() || mds->is_clientreplay() || mds->is_stopping_or_draining();
         if (active_with_clients) {
           MDSPhaseTracker::Timer phase_timer(&mds->phase_tracker, l_mdsp_client_leases);
           trim_client_leases();
