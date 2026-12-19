@@ -4,8 +4,10 @@
 #ifndef CEPH_MONCAP_H
 #define CEPH_MONCAP_H
 
+#include <cstddef>
 #include <map>
 #include <ostream>
+#include <regex>
 #include <string>
 #include <vector>
 
@@ -43,6 +45,25 @@ struct StringConstraint {
     MATCH_TYPE_PREFIX,
     MATCH_TYPE_REGEX
   };
+
+  // A regex constraint is not met by a longer argument, which is not
+  // matched at all; this bounds the time of one check. Built-in profiles
+  // constrain far shorter arguments: a bootstrap-rbd key's osd caps reach
+  // this length only at about 2,200 pool grants.
+  static constexpr std::size_t MAX_REGEX_ARG_LENGTH = 65536;
+
+  // libstdc++'s default std::regex executor backtracks: it recurses on the
+  // calling thread's stack for each character a repetition consumes, and in
+  // POSIX mode it tries every way an ambiguous pattern can split an
+  // argument that does not match. Its __polynomial flag selects its
+  // breadth-first executor, whose stack does not grow with the argument and
+  // whose time is linear in the argument's length.
+  static constexpr std::regex::flag_type REGEX_FLAGS =
+#ifdef __GLIBCXX__
+    std::regex::extended | std::regex_constants::__polynomial;
+#else
+    std::regex::extended;
+#endif
 
   MatchType match_type = MATCH_TYPE_NONE;
   std::string value;

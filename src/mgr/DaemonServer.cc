@@ -2360,10 +2360,15 @@ bool DaemonServer::_handle_command(
     // Validate ceph_version format. The pattern is generic and  matches
     // the upstream and downstream version formats. Note that the suffix
     // matches either the upstream Git format or the downstream OS format.
+    // std::regex_match() recurses for each character the pattern's
+    // repetitions consume, so a string far longer than any version is
+    // refused before it is matched.
+    constexpr std::size_t max_ceph_version_length = 256;
     std::regex ceph_version_pattern
       (R"(^(\d+)\.(\d+)\.(\d+)-(\d+)(-g[0-9a-f]+|\.el\d+[a-z]+)$)");
     std::smatch matches;
-    if (!std::regex_match(ceph_version, matches, ceph_version_pattern)) {
+    if (ceph_version.size() > max_ceph_version_length ||
+        !std::regex_match(ceph_version, matches, ceph_version_pattern)) {
       ss << "Invalid Ceph version (short) format. The format to use is the"
          << " same as 'ceph_version_short' found in OSD metadata."
          << " Examples: \"20.3.0-3803-g63ca1ffb5a2\", \"20.1.0-144.el9cp\".";

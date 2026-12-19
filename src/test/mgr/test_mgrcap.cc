@@ -286,6 +286,58 @@ TEST(MgrCap, CommandRegEx)
       nullptr, name, "", "", "abc", {{"arg", ""}}, true, true, true, {}));
 }
 
+// Without the breadth-first executor an argument near the bound would
+// overflow the stack, so the test first checks, where the library is
+// libstdc++, that REGEX_FLAGS selects that executor: without it that
+// assertion fails and ends the test before such an argument is tried.
+TEST(MgrCap, CommandRegExLongArgument)
+{
+#ifdef __GLIBCXX__
+  ASSERT_NE(0u, static_cast<unsigned>(MgrCapGrantConstraint::REGEX_FLAGS &
+                                      std::regex_constants::__polynomial));
+#endif
+  MgrCap cap;
+  ASSERT_TRUE(
+      cap.parse("allow command abc with arg regex \"^[0-9a-z.]*$\"", nullptr));
+  EntityName name;
+  name.from_str("client.foo");
+  auto allowed = [&](size_t len) {
+    return cap.is_capable(
+        nullptr, name, "", "", "abc", {{"arg", std::string(len, 'a')}}, true,
+        true, true, {});
+  };
+  const size_t max = MgrCapGrantConstraint::MAX_REGEX_ARG_LENGTH;
+  ASSERT_TRUE(allowed(max));
+  ASSERT_FALSE(allowed(max + 1));
+  ASSERT_FALSE(allowed(1 << 20));
+}
+
+// Matched breadth-first, an argument the pattern can split in many ways is
+// refused at once; the backtracking executor tries every split, and its
+// time grows exponentially with the argument's length. The first assertion
+// fails without the breadth-first executor and ends the test before such an
+// argument is tried.
+TEST(MgrCap, CommandRegExAmbiguous)
+{
+#ifndef __GLIBCXX__
+  GTEST_SKIP() << "the breadth-first executor is libstdc++'s";
+#else
+  ASSERT_NE(0u, static_cast<unsigned>(MgrCapGrantConstraint::REGEX_FLAGS &
+                                      std::regex_constants::__polynomial));
+  MgrCap cap;
+  ASSERT_TRUE(cap.parse("allow command abc with arg regex \"^(a|aa)*$\"",
+                        nullptr));
+  EntityName name;
+  name.from_str("client.foo");
+  auto allowed = [&](const std::string& arg) {
+    return cap.is_capable(nullptr, name, "", "", "abc", {{"arg", arg}}, true,
+                          true, true, {});
+  };
+  ASSERT_TRUE(allowed(std::string(100, 'a')));
+  ASSERT_FALSE(allowed(std::string(100, 'a') + "b"));
+#endif
+}
+
 TEST(MgrCap, Module)
 {
   MgrCap cap;
