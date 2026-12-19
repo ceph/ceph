@@ -385,19 +385,19 @@ class RgwService(CephService):
             'value': frontend
         })
 
-        if spec.rgw_user_counters_cache:
+        if spec.rgw_user_counters_cache is not None:
             ret, out, err = self.mgr.check_mon_command({
                 'prefix': 'config set',
                 'who': daemon_name,
                 'name': 'rgw_user_counters_cache',
-                'value': 'true',
+                'value': 'true' if spec.rgw_user_counters_cache else 'false',
             })
-        if spec.rgw_bucket_counters_cache:
+        if spec.rgw_bucket_counters_cache is not None:
             ret, out, err = self.mgr.check_mon_command({
                 'prefix': 'config set',
                 'who': daemon_name,
                 'name': 'rgw_bucket_counters_cache',
-                'value': 'true',
+                'value': 'true' if spec.rgw_bucket_counters_cache else 'false',
             })
 
         if spec.rgw_user_counters_cache_size:

@@ -8,7 +8,7 @@ from cephadm.services.service_registry import service_registry
 from cephadm.services.cephadmservice import CephadmDaemonDeploySpec, DaemonDeployContext
 from cephadm.module import CephadmOrchestrator
 from ceph.deployment.service_spec import RGWSpec, CertificateSource, PlacementSpec
-from cephadm.tests.fixtures import with_host, with_service, _run_cephadm
+from cephadm.tests.fixtures import wait, with_host, with_service, _run_cephadm
 from cephadm.tlsobject_types import TLSCredentials
 
 
@@ -250,6 +250,105 @@ class TestRGWService:
                     'key': 'rgw_run_sync_thread',
                 })
                 assert f == ('false' if disable_sync_traffic else 'true')
+
+    @pytest.mark.parametrize(
+        "user_cache, bucket_cache",
+        [
+            (True, True),
+            (False, False),
+            (True, False),
+            (False, True),
+        ]
+    )
+    @patch("cephadm.serve.CephadmServe._run_cephadm", _run_cephadm('{}'))
+    def test_rgw_counters_cache(self, user_cache, bucket_cache,
+                                cephadm_module: CephadmOrchestrator):
+        with with_host(cephadm_module, 'host1'):
+            s = RGWSpec(service_id="foo",
+                        rgw_user_counters_cache=user_cache,
+                        rgw_bucket_counters_cache=bucket_cache)
+            with with_service(cephadm_module, s) as dds:
+                who = f'client.{dds[0]}'
+                _, user_val, _ = cephadm_module.check_mon_command({
+                    'prefix': 'config get',
+                    'who': who,
+                    'key': 'rgw_user_counters_cache',
+                })
+                _, bucket_val, _ = cephadm_module.check_mon_command({
+                    'prefix': 'config get',
+                    'who': who,
+                    'key': 'rgw_bucket_counters_cache',
+                })
+                assert user_val == ('true' if user_cache else 'false')
+                assert bucket_val == ('true' if bucket_cache else 'false')
+
+    @patch("cephadm.serve.CephadmServe._run_cephadm", _run_cephadm('{}'))
+    def test_rgw_counters_cache_omitted_preserves_inherited_config(
+            self, cephadm_module: CephadmOrchestrator):
+        for key in ('rgw_user_counters_cache', 'rgw_bucket_counters_cache'):
+            cephadm_module.check_mon_command({
+                'prefix': 'config set',
+                'who': 'client.rgw',
+                'name': key,
+                'value': 'true',
+            })
+
+        with with_host(cephadm_module, 'host1'):
+            with with_service(cephadm_module, RGWSpec(service_id='foo')) as dds:
+                who = f'client.{dds[0]}'
+                for key in ('rgw_user_counters_cache', 'rgw_bucket_counters_cache'):
+                    _, value, _ = cephadm_module.check_mon_command({
+                        'prefix': 'config get',
+                        'who': who,
+                        'key': key,
+                    })
+                    assert value == 'true'
+
+    @patch("cephadm.serve.CephadmServe._run_cephadm", _run_cephadm('{}'))
+    def test_rgw_counters_cache_true_to_false(self, cephadm_module: CephadmOrchestrator):
+        """
+        Regression: prepare_create previously only issued config-set when the
+        counters_cache flags were truthy, so toggling the spec from true back
+        to false left the daemon config stuck at true.
+        """
+        with with_host(cephadm_module, 'host1'):
+            s = RGWSpec(service_id="foo",
+                        placement=PlacementSpec(hosts=['host1']),
+                        rgw_user_counters_cache=True,
+                        rgw_bucket_counters_cache=True)
+            with with_service(cephadm_module, s) as dds:
+                who = f'client.{dds[0]}'
+                for key in ('rgw_user_counters_cache', 'rgw_bucket_counters_cache'):
+                    _, val, _ = cephadm_module.check_mon_command({
+                        'prefix': 'config get',
+                        'who': who,
+                        'key': key,
+                    })
+                    assert val == 'true'
+
+                disabled = RGWSpec(service_id='foo',
+                                   placement=PlacementSpec(hosts=['host1']),
+                                   rgw_user_counters_cache=False,
+                                   rgw_bucket_counters_cache=False)
+                wait(cephadm_module, cephadm_module.apply([disabled]))
+                stored = cephadm_module.spec_store[disabled.service_name()].spec
+                assert stored.rgw_user_counters_cache is False
+                assert stored.rgw_bucket_counters_cache is False
+                service_registry.get_service('rgw').prepare_create(
+                    DaemonDeployContext(CephadmDaemonDeploySpec(
+                        host='host1',
+                        daemon_type='rgw',
+                        daemon_id=dds[0].split('.', 1)[1],
+                        service_name=s.service_name(),
+                    )))
+
+                for key in ('rgw_user_counters_cache', 'rgw_bucket_counters_cache'):
+                    _, val, _ = cephadm_module.check_mon_command({
+                        'prefix': 'config get',
+                        'who': who,
+                        'key': key,
+                    })
+                    assert val == 'false', f'Expected {key}=false after disable, got {val}'
 
     @pytest.mark.parametrize(
         "legacy_pem",
