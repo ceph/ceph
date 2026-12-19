@@ -11,6 +11,7 @@
 #include "librbd/ImageState.h"
 #include "librbd/internal.h"
 #include "librbd/Utils.h"
+#include "librbd/api/Config.h"
 #include "librbd/asio/ContextWQ.h"
 #include "librbd/image/CreateRequest.h"
 #include "librbd/image/CloneRequest.h"
@@ -55,11 +56,21 @@ CreateImageRequest<I>::CreateImageRequest(
     m_local_image_name(local_image_name), m_local_image_id(local_image_id),
     m_remote_image_ctx(remote_image_ctx),
     m_pool_meta_cache(pool_meta_cache),
-    m_mirror_image_mode(mirror_image_mode), m_on_finish(on_finish) {
+    m_mirror_image_mode(mirror_image_mode), m_on_finish(on_finish),
+    m_config(reinterpret_cast<CephContext*>(local_io_ctx.cct())->_conf) {
 }
 
 template <typename I>
 void CreateImageRequest<I>::send() {
+  // A pool-level setting ("rbd config pool set") is stored in the pool, not
+  // in the daemon's config, so apply the overrides to our own copy, the same
+  // way librbd does when it creates an image. The shared config of the pool
+  // replayer cannot take them: it is already running and rejects options
+  // that cannot change at runtime, such as rbd_default_data_pool or
+  // rbd_journal_pool. This reads the pool metadata synchronously, so do it
+  // before taking any image lock.
+  librbd::api::Config<>::apply_pool_overrides(m_local_io_ctx, &m_config);
+
   int r = validate_parent();
   if (r < 0) {
     error(r);
@@ -83,14 +94,11 @@ void CreateImageRequest<I>::create_image() {
 
   std::shared_lock image_locker{m_remote_image_ctx->image_lock};
 
-  auto& config{
-    reinterpret_cast<CephContext*>(m_local_io_ctx.cct())->_conf};
-
   librbd::ImageOptions image_options;
   populate_image_options(&image_options);
 
   auto req = librbd::image::CreateRequest<I>::create(
-    config, m_local_io_ctx, m_local_image_name, m_local_image_id,
+    m_config, m_local_io_ctx, m_local_image_name, m_local_image_id,
     m_remote_image_ctx->size, image_options, 0U, m_mirror_image_mode,
     m_global_image_id, m_remote_mirror_uuid, m_remote_image_ctx->op_work_queue,
     ctx);
@@ -281,15 +289,12 @@ void CreateImageRequest<I>::clone_image() {
   librbd::ImageOptions opts;
   populate_image_options(&opts);
 
-  auto& config{
-    reinterpret_cast<CephContext*>(m_local_io_ctx.cct())->_conf};
-
   using klass = CreateImageRequest<I>;
   Context *ctx = create_context_callback<
     klass, &klass::handle_clone_image>(this);
 
   librbd::image::CloneRequest<I> *req = librbd::image::CloneRequest<I>::create(
-    config, m_local_parent_io_ctx, m_local_parent_spec.image_id, snap_name,
+    m_config, m_local_parent_io_ctx, m_local_parent_spec.image_id, snap_name,
     snap_namespace, CEPH_NOSNAP, m_local_io_ctx, m_local_image_name,
     m_local_image_id, opts, m_mirror_image_mode, m_global_image_id,
     m_remote_mirror_uuid, m_remote_image_ctx->op_work_queue, ctx);
@@ -420,7 +425,8 @@ void CreateImageRequest<I>::populate_image_options(
   // 3. Don't set the data pool explicitly.
   std::string data_pool;
   librados::Rados local_rados(m_local_io_ctx);
-  auto default_data_pool = g_ceph_context->_conf.get_val<std::string>("rbd_default_data_pool");
+  auto default_data_pool = m_config.get_val<std::string>(
+    "rbd_default_data_pool");
   auto remote_md_pool = m_remote_image_ctx->md_ctx.get_pool_name();
   auto remote_data_pool = m_remote_image_ctx->data_ctx.get_pool_name();
 
