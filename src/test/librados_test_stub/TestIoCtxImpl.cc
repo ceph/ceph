@@ -168,12 +168,12 @@ int TestIoCtxImpl::exec_internal(const std::string& oid, TestClassHandler *handl
     return -EBLOCKLISTED;
   }
 
-  cls_method_cxx_call_t call = handler->get_method(cls, method);
-  if (call == NULL) {
+  TestClassHandler::SharedMethod call = handler->get_method(cls, method);
+  if (!call) {
     return -ENOSYS;
   }
 
-  return (*call)(reinterpret_cast<cls_method_context_t>(
+  return call->exec(reinterpret_cast<cls_method_context_t>(
     handler->get_method_context(this, oid, snap_id, snapc).get()), &inbl,
     outbl);
 }

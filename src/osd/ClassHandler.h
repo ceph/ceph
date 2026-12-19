@@ -20,7 +20,7 @@ public:
 
   struct ClassMethod {
     const std::string name;
-    using func_t = std::variant<cls_method_cxx_call_t, cls_method_call_t>;
+    using func_t = std::variant<cls_method_cxx_call_t, cls_method_ro_cxx_call_t, cls_method_call_t>;
     func_t func;
     int flags = 0;
     ClassData *cls = nullptr;
@@ -76,6 +76,9 @@ public:
     ClassMethod *register_cxx_method(const char *mname,
                                      int flags,
                                      cls_method_cxx_call_t func);
+    ClassMethod *register_cxx_method(const char *mname,
+                                     int flags,
+                                     cls_method_ro_cxx_call_t func);
     void unregister_method(ClassMethod *method);
 
     ClassFilter *register_cxx_filter(const std::string &filter_name,

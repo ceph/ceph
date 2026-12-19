@@ -35,7 +35,7 @@ static void get_index_time_prefix(const utime_t& ts,
   index = buf;
 }
 
-static void get_index(cls_method_context_t hctx,
+static void get_index(cls_method_ro_context_t hctx,
                       const utime_t& key_ts,
                       const string& key_ext,
                       string& index)
@@ -74,7 +74,7 @@ static void get_ext_index_key(const string& key_ext,
   ext_index->append(key_ext);
 }
 
-static int get_ext_index(cls_method_context_t hctx,
+static int get_ext_index(cls_method_ro_context_t hctx,
                          const string& ext_index,
                          string *index)
 {
@@ -242,7 +242,7 @@ static int cls_timeindex_add(cls_method_context_t hctx,
   return 0;
 }
 
-static int cls_timeindex_list(cls_method_context_t hctx,
+static int cls_timeindex_list(cls_method_ro_context_t hctx,
                               bufferlist * const in,
                               bufferlist * const out)
 {

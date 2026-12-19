@@ -95,7 +95,7 @@ int TestClassHandler::create(const std::string &name, cls_handle_t *handle) {
 
 int TestClassHandler::create_method(cls_handle_t hclass,
                                     const char *name,
-                                    cls_method_cxx_call_t class_call,
+                                    MethodCall class_call,
                                     cls_method_handle_t *handle) {
   Class *cls = reinterpret_cast<Class*>(hclass);
   if (cls->methods.find(name) != cls->methods.end()) {
@@ -110,12 +110,12 @@ int TestClassHandler::create_method(cls_handle_t hclass,
   return 0;
 }
 
-cls_method_cxx_call_t TestClassHandler::get_method(const std::string &cls,
-                                                   const std::string &method) {
+TestClassHandler::SharedMethod TestClassHandler::get_method(
+    const std::string &cls, const std::string &method) {
   Classes::iterator c_it = m_classes.find(cls);
   if (c_it == m_classes.end()) {
     std::cerr << "Failed to located class " << cls << std::endl;
-    return NULL;
+    return nullptr;
   }
 
   SharedClass scls = c_it->second;
@@ -123,9 +123,9 @@ cls_method_cxx_call_t TestClassHandler::get_method(const std::string &cls,
   if (m_it == scls->methods.end()) {
     std::cerr << "Failed to located class method" << cls << "." << method
               << std::endl;
-    return NULL;
+    return nullptr;
   }
-  return m_it->second->class_call;
+  return m_it->second;
 }
 
 TestClassHandler::SharedMethodContext TestClassHandler::get_method_context(

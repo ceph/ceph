@@ -186,7 +186,7 @@ static int chunk_put_ref(cls_method_context_t hctx,
   return 0;
 }
 
-static int references_chunk(cls_method_context_t hctx,
+static int references_chunk(cls_method_ro_context_t hctx,
 			    bufferlist *in, bufferlist *out)
 {
   auto in_iter = in->cbegin();
