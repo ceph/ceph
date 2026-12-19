@@ -109,6 +109,20 @@ public:
   virtual void write_ops_log_entry(rgw_log_entry& entry) const {};
 };
 
+/* Whether the identity holds none of its user's administrative privileges
+ * (the system flag, admin caps): its permission mask is below full control,
+ * as for a key of a subuser below full or a session token issued to one. A
+ * Keystone token, which names no subuser, is left to the Keystone role
+ * rules. */
+inline bool is_limited_key(const Identity& identity)
+{
+  if (identity.get_perm_mask() == RGW_PERM_FULL_CONTROL) {
+    return false;
+  }
+  return identity.get_identity_type() != TYPE_KEYSTONE ||
+         !identity.get_subuser().empty();
+}
+
 inline std::ostream& operator<<(std::ostream& out,
                                 const rgw::auth::Identity& id) {
   id.to_str(out);
@@ -744,12 +758,15 @@ protected:
   uint32_t perm_mask;
   const std::string access_key_id;
 
-  uint32_t get_perm_mask(const std::string& subuser_name,
-                         const RGWUserInfo &uinfo) const;
-
 public:
   static const std::string NO_SUBUSER;
   static const std::string NO_ACCESS_KEY;
+
+  /* The permission mask of a key of the user: the access level of the
+   * subuser the key names, none if that subuser no longer exists, and full
+   * control for the user's own keys. */
+  static uint32_t get_perm_mask(const std::string& subuser_name,
+                                const RGWUserInfo &uinfo);
 
   LocalApplier(CephContext* const cct,
                std::unique_ptr<rgw::sal::User> user,

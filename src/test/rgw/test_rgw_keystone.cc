@@ -14,6 +14,7 @@
  */
 
 #include <initializer_list>
+#include <memory>
 #include <optional>
 #include <string>
 
@@ -30,6 +31,11 @@
 #include "rgw_common.h"
 #include "rgw_iam_policy.h"
 #include "rgw_keystone.h"
+#include "rgw_log.h"
+#include "rgw_process_env.h"
+#include "rgw_sal_store.h"
+// after the sal headers: its templates use rgw::sal::Driver and User
+#include "rgw_auth_filters.h"
 
 using rgw::auth::Identity;
 using rgw::auth::Principal;
@@ -610,4 +616,190 @@ TEST(KeystoneOwnerCap, LocalSubuserOwnerCapped)
                               true /* owns */);
   EXPECT_TRUE(verify_owner_permission(full, RGW_PERM_FULL_CONTROL, owner,
                                       RGW_PERM_WRITE_ACP));
+}
+
+// ---------------------------------------------------------------------
+// Part 4: the privileges of a user need its full control.
+//
+// The admin and system flags are the user's, not its keys'. A key of a
+// subuser below full control, or a session token issued to one, does
+// not carry them, whatever its user holds.
+// ---------------------------------------------------------------------
+
+// A user record held in memory; nothing here reads or writes a store.
+class MemoryUser : public rgw::sal::StoreUser {
+  using StoreUser::StoreUser;
+  std::unique_ptr<User> clone() override {
+    return std::make_unique<MemoryUser>(*this);
+  }
+  int read_attrs(const DoutPrefixProvider*, optional_yield) override {
+    return -ENOTSUP;
+  }
+  int merge_and_store_attrs(const DoutPrefixProvider*, rgw::sal::Attrs&,
+                            optional_yield) override {
+    return -ENOTSUP;
+  }
+  int read_usage(const DoutPrefixProvider*, uint64_t, uint64_t, uint32_t,
+                 bool*, RGWUsageIter&,
+                 std::map<rgw_user_bucket, rgw_usage_log_entry>&) override {
+    return -ENOTSUP;
+  }
+  int trim_usage(const DoutPrefixProvider*, uint64_t, uint64_t,
+                 optional_yield) override {
+    return -ENOTSUP;
+  }
+  int load_user(const DoutPrefixProvider*, optional_yield) override {
+    return -ENOTSUP;
+  }
+  int store_user(const DoutPrefixProvider*, optional_yield, bool,
+                 RGWUserInfo*) override {
+    return -ENOTSUP;
+  }
+  int remove_user(const DoutPrefixProvider*, optional_yield) override {
+    return -ENOTSUP;
+  }
+  int verify_mfa(const std::string&, bool*, const DoutPrefixProvider*,
+                 optional_yield) override {
+    return -ENOTSUP;
+  }
+  int list_groups(const DoutPrefixProvider*, optional_yield, std::string_view,
+                  uint32_t, rgw::sal::GroupList&) override {
+    return -ENOTSUP;
+  }
+};
+
+// A user with one subuser of each access level: <id>:r, <id>:w, <id>:rw
+// and <id>:f.
+static RGWUserInfo make_user_with_subusers(const std::string& id)
+{
+  RGWUserInfo info;
+  info.user_id = rgw_user(id);
+  info.type = TYPE_RGW;
+  const std::pair<const char*, uint32_t> levels[] = {
+    {"r", RGW_PERM_READ}, {"w", RGW_PERM_WRITE},
+    {"rw", RGW_PERM_READ | RGW_PERM_WRITE}, {"f", RGW_PERM_FULL_CONTROL}};
+  for (const auto& [name, mask] : levels) {
+    RGWSubUser sub;
+    sub.name = id + ":" + name;
+    sub.perm_mask = mask;
+    info.subusers[sub.name] = sub;
+  }
+  return info;
+}
+
+// The identity of a key of the user: the user's own key when subuser is
+// empty, otherwise a key of that subuser; with token_mask, a session token
+// issued with that mask.
+static rgw::auth::LocalApplier make_local(
+    CephContext* cct, const RGWUserInfo& info, const std::string& subuser,
+    std::optional<uint32_t> token_mask = std::nullopt,
+    std::optional<RGWAccountInfo> account = std::nullopt)
+{
+  return rgw::auth::LocalApplier(
+      cct, std::make_unique<MemoryUser>(info), std::move(account), {},
+      subuser.empty() ? rgw::auth::LocalApplier::NO_SUBUSER : subuser,
+      token_mask, "access-key");
+}
+
+TEST(UserPrivileges, KeyMask)
+{
+  const RGWUserInfo info = make_user_with_subusers("par");
+  using rgw::auth::LocalApplier;
+  EXPECT_EQ(RGW_PERM_FULL_CONTROL, LocalApplier::get_perm_mask("", info));
+  EXPECT_EQ(RGW_PERM_FULL_CONTROL, LocalApplier::get_perm_mask("par:f", info));
+  EXPECT_EQ(RGW_PERM_READ, LocalApplier::get_perm_mask("par:r", info));
+  EXPECT_EQ(RGW_PERM_READ | RGW_PERM_WRITE,
+            LocalApplier::get_perm_mask("par:rw", info));
+  // a key that names a subuser that no longer exists gets nothing
+  EXPECT_EQ(RGW_PERM_NONE, LocalApplier::get_perm_mask("par:gone", info));
+}
+
+TEST(UserPrivileges, AdminAndSystemFlagsNeedFullControl)
+{
+  boost::intrusive_ptr<CephContext> cct(
+      new CephContext(CEPH_ENTITY_TYPE_CLIENT), false);
+  for (const bool system : {false, true}) {
+    RGWUserInfo info = make_user_with_subusers("par");
+    if (system) {
+      info.system = 1;
+    } else {
+      info.admin = 1;
+    }
+    EXPECT_TRUE(make_local(cct.get(), info, "").is_admin()) << system;
+    EXPECT_TRUE(make_local(cct.get(), info, "par:f").is_admin()) << system;
+    for (const char* sub : {"par:r", "par:w", "par:rw", "par:gone"}) {
+      EXPECT_FALSE(make_local(cct.get(), info, sub).is_admin())
+          << system << " " << sub;
+    }
+    // a session token keeps the mask it was issued with
+    EXPECT_FALSE(make_local(cct.get(), info, "", RGW_PERM_READ).is_admin())
+        << system;
+    EXPECT_TRUE(make_local(cct.get(), info, "",
+                           RGW_PERM_FULL_CONTROL).is_admin()) << system;
+  }
+  const RGWUserInfo plain = make_user_with_subusers("par");
+  EXPECT_FALSE(make_local(cct.get(), plain, "").is_admin());
+  EXPECT_FALSE(make_local(cct.get(), plain, "par:f").is_admin());
+}
+
+// The system flag and admin caps follow the key's own mask; Keystone tokens,
+// which name no subuser, keep answering by the Keystone role rules.
+TEST(UserPrivileges, LimitedKey)
+{
+  boost::intrusive_ptr<CephContext> cct(
+      new CephContext(CEPH_ENTITY_TYPE_CLIENT), false);
+  RGWUserInfo info = make_user_with_subusers("par");
+  EXPECT_FALSE(rgw::auth::is_limited_key(make_local(cct.get(), info, "")));
+  EXPECT_FALSE(rgw::auth::is_limited_key(make_local(cct.get(), info, "par:f")));
+  EXPECT_TRUE(rgw::auth::is_limited_key(make_local(cct.get(), info, "par:r")));
+  EXPECT_TRUE(rgw::auth::is_limited_key(
+      make_local(cct.get(), info, "", RGW_PERM_READ)));
+  // a subuser's key of a user that Keystone provisioned is a key too
+  info.type = TYPE_KEYSTONE;
+  EXPECT_TRUE(rgw::auth::is_limited_key(make_local(cct.get(), info, "par:r")));
+  // a Keystone token below full control (a project reader, an implicit-deny
+  // role) and an LDAP session token of a subuser
+  const CappedKeystoneIdentity reader("u", RGW_PERM_READ | RGW_PERM_READ_ACP,
+                                      TYPE_KEYSTONE);
+  EXPECT_FALSE(rgw::auth::is_limited_key(reader));
+  const CappedKeystoneIdentity deny("u", RGW_PERM_NONE, TYPE_KEYSTONE);
+  EXPECT_FALSE(rgw::auth::is_limited_key(deny));
+  const CappedKeystoneIdentity ldap_token("u", RGW_PERM_READ, TYPE_LDAP);
+  EXPECT_TRUE(rgw::auth::is_limited_key(ldap_token));
+}
+
+// A key of a system user makes a system request (radosgw then honors the
+// rgwx- parameters and the admin override); a key of one of its subusers
+// below full control makes an ordinary request.
+TEST(UserPrivileges, SystemRequestNeedsFullControl)
+{
+  boost::intrusive_ptr<CephContext> cct(
+      new CephContext(CEPH_ENTITY_TYPE_CLIENT), false);
+  const NoDoutPrefix ndp(cct.get(), ceph_subsys_rgw);
+  RGWUserInfo info = make_user_with_subusers("sys");
+  info.system = 1;
+  struct Case {
+    std::string subuser;
+    std::optional<uint32_t> token_mask;
+    bool system;
+  };
+  for (const Case& c : {Case{"", std::nullopt, true},
+                        Case{"sys:f", std::nullopt, true},
+                        Case{"sys:r", std::nullopt, false},
+                        Case{"sys:w", std::nullopt, false},
+                        Case{"sys:rw", std::nullopt, false},
+                        Case{"sys:gone", std::nullopt, false},
+                        Case{"", RGW_PERM_READ, false},
+                        Case{"", RGW_PERM_FULL_CONTROL, true}}) {
+    RGWProcessEnv penv;
+    RGWEnv env;
+    req_state s(cct.get(), penv, &env, 0);
+    auto apl = rgw::auth::add_sysreq(
+        cct.get(), nullptr, &s,
+        make_local(cct.get(), info, c.subuser, c.token_mask));
+    const auto user = apl.load_acct_info(&ndp);
+    apl.modify_request_state(&ndp, &s);
+    EXPECT_EQ(c.system, s.system_request) << c.subuser;
+    EXPECT_EQ(c.system, apl.is_admin()) << c.subuser;
+  }
 }

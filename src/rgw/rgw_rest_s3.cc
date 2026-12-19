@@ -7478,6 +7478,16 @@ rgw::auth::s3::LocalEngine::authenticate(
 
   aplptr_t apl;
 
+  // a key below full control (a subuser's) makes no system request, so it
+  // impersonates nobody
+  if (rgw::auth::LocalApplier::get_perm_mask(k.subuser, user->get_info()) !=
+      RGW_PERM_FULL_CONTROL) {
+    apl = apl_factory->create_apl_local(
+        cct, s, std::move(user), std::move(account), std::move(policies),
+        k.subuser, std::nullopt, access_key_id, false /* is_impersonating */);
+    return result_t::grant(std::move(apl), completer_factory(k.key));
+  }
+
   // if this is a system request and we have rgwx-perm-check-uid passed,
   // we do impersonation
   if (user->get_info().system) {
@@ -7628,6 +7638,13 @@ rgw::auth::s3::STSEngine::authenticate(
         return result_t::reject(-EPERM);
       }
       const RGWAccessKey& k = iter->second;
+      // a key below full control (a subuser's) makes no system request
+      if (rgw::auth::LocalApplier::get_perm_mask(k.subuser, user->get_info()) !=
+          RGW_PERM_FULL_CONTROL) {
+        ldpp_dout(dpp, 0) << "ERROR: the access key of a subuser below full "
+                             "control cannot forward a session token" << dendl;
+        return result_t::reject(-EPERM);
+      }
       secret_access_key = k.key;
       is_impersonating = true;
     } else {

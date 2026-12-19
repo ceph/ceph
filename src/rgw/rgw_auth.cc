@@ -1125,7 +1125,10 @@ uint32_t rgw::auth::LocalApplier::get_perms_from_aclspec(const DoutPrefixProvide
 
 bool rgw::auth::LocalApplier::is_admin() const
 {
-  return user_info.admin || user_info.system;
+  // the admin and system flags are the user's: a key below full control (a
+  // subuser's, or a session token issued to one) does not carry them
+  return (user_info.admin || user_info.system) &&
+         get_perm_mask() == RGW_PERM_FULL_CONTROL;
 }
 
 bool rgw::auth::LocalApplier::is_owner_of(const rgw_owner& o) const
@@ -1170,7 +1173,7 @@ void rgw::auth::LocalApplier::to_str(std::ostream& out) const {
 }
 
 uint32_t rgw::auth::LocalApplier::get_perm_mask(const std::string& subuser_name,
-                                                const RGWUserInfo &uinfo) const
+                                                const RGWUserInfo &uinfo)
 {
   if (! subuser_name.empty() && subuser_name != NO_SUBUSER) {
     const auto iter = uinfo.subusers.find(subuser_name);
