@@ -201,6 +201,15 @@ If successful, the response contains the requested information.
 :Description: A container for stats summary.
 :Type: Container
 
+``account_summary``
+
+:Description: A summary of usage attributed to RGW accounts, with ``account_id``,
+              ``categories``, and ``total`` for each account. This is a
+              breakdown of the same usage, not additional usage. It is omitted
+              when the summary is disabled or no matching records have account
+              attribution. See :ref:`rgw-show-usage` for attribution rules.
+:Type: Container
+
 ``total``
 
 :Description: A container for stats summary aggregated total.
