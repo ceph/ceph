@@ -651,24 +651,19 @@ class RgwBucket(RgwRESTController):
         :param daemon_name: RGW daemon identifier.
         :return: Modified result with owner names instead of IDs.
         """
-        # Get unique owner IDs from buckets
-        owner_ids = {bucket['owner'] for bucket in result}
-
-        # Get available account IDs
-        valid_accounts = set(RgwAccounts().get_accounts(daemon_name))
-
-        # Determine which owner IDs are valid and need querying
-        query_ids = owner_ids & valid_accounts
-
-        # Fetch account names for valid owner IDs
+        # Match rgw::account::validate_id() instead of running 'account list'.
+        owner_ids = {bucket.get('owner') for bucket in result}
         id_to_name = {}
-        for owner_id in query_ids:
+        for owner_id in owner_ids:
+            if not isinstance(owner_id, str) or not re.fullmatch(r'RGW[0-9]{17}', owner_id):
+                continue
             try:
                 account = self.proxy(daemon_name, 'GET', 'account', {'id': owner_id})
-                if 'name' in account:
-                    id_to_name[owner_id] = account['name']
-            except RequestException:
+            except DashboardException:
+                # Account names are optional. Keep the ID and the bucket statistics.
                 continue
+            if account.get('name'):
+                id_to_name[owner_id] = account['name']
 
         # Replace owner IDs with names in the bucket list
         for bucket in result:
