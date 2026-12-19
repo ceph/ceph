@@ -1329,6 +1329,14 @@ class CephadmServe:
         daemons_by_service: Dict[str, List[orchestrator.DaemonDescription]] = defaultdict(list)
         for d in daemons:
             daemons_by_service[d.service_name()].append(d)
+        # offline/maintenance hosts are unreachable: we cannot manage their
+        # daemons. Any action we can try (including removing the daemon) would
+        # fail on an offline host, while on a host in maintenance mode it would
+        # start daemons again. Scheduled actions are kept and run once the host
+        # is reachable again.
+        unreachable_hosts = {
+            h.hostname for h in self.mgr.cache.get_unreachable_hosts()
+        }
         for dd in daemons:
             # orphan?
             spec = self.mgr.spec_store.active_specs.get(dd.service_name(), None)
@@ -1336,9 +1344,7 @@ class CephadmServe:
             assert dd.daemon_type is not None
             assert dd.daemon_id is not None
 
-            # any action we can try will fail for a daemon on an offline host,
-            # including removing the daemon
-            if dd.hostname in self.mgr.offline_hosts:
+            if dd.hostname in unreachable_hosts:
                 continue
 
             if not spec and dd.daemon_type not in ['mon', 'mgr', 'osd']:

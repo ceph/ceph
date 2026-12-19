@@ -29,7 +29,7 @@ from ceph.deployment.tls_utils import (
 import string
 from typing import List, Dict, Optional, Callable, Tuple, TypeVar, \
     Any, Set, TYPE_CHECKING, cast, NamedTuple, Sequence, \
-    Awaitable, Iterator, Union
+    Awaitable, Iterable, Iterator, Union
 
 import datetime
 import os
@@ -3612,16 +3612,33 @@ Then run the following:
             f' (e.g. `ceph orch set-managed {service_name}`).'
         )
 
+    def _maintenance_noop_note(self, hostname: str) -> str:
+        """Note appended when an operation is scheduled for a daemon on a host
+        in maintenance mode. The operation is queued and only carried out
+        once maintenance is exited."""
+        return (f'NOTE: host {hostname} is in maintenance mode. The operation will'
+                f' take effect only after `ceph orch host maintenance exit {hostname}`.')
+
+    def _maintenance_noop_notes(self, hostnames: Iterable[str]) -> str:
+        """Return a (possibly empty) string of newline-prefixed notes for the
+        given hosts that are in maintenance mode."""
+        in_maintenance = self.inventory.get_host_with_state('maintenance')
+        return ''.join(f'\n{self._maintenance_noop_note(h)}'
+                       for h in hostnames if h in in_maintenance)
+
     def perform_service_action(self, action: str, service_name: str) -> List[str]:
         dds: List[DaemonDescription] = self.cache.get_daemons_by_service(service_name)
         if not dds:
             raise OrchestratorError(f'No daemons exist under service name "{service_name}".'
                                     + ' View currently running services using "ceph orch ls"')
         self.log.info('%s service %s' % (action.capitalize(), service_name))
-        return [
-            self._schedule_daemon_action(dd.name(), action)
-            for dd in dds
-        ]
+        in_maintenance = self.inventory.get_host_with_state('maintenance')
+        results: List[str] = []
+        for dd in dds:
+            results.append(self._schedule_daemon_action(dd.name(), action))
+            if dd.hostname in in_maintenance:
+                results.append(self._maintenance_noop_note(cast(str, dd.hostname)))
+        return results
 
     @handle_orch_error
     def service_action(self, action: str, service_name: str) -> List[str]:
@@ -3848,6 +3865,7 @@ Then run the following:
         note = self._unmanaged_noop_note(d.service_name())
         if note:
             msg += f'\n{note}'
+        msg += self._maintenance_noop_notes([d.hostname])
         return msg
 
     def daemon_is_self(self, daemon_type: str, daemon_id: str) -> bool:
@@ -5469,6 +5487,12 @@ Then run the following:
                 f' saved but daemon changes will take effect only when the'
                 f' service becomes managed'
                 f' (e.g. `ceph orch set-managed {spec.service_name()}`).'
+            )
+        # hosts pinned by the spec that are in maintenance mode get no
+        # daemons until maintenance is exited
+        if spec.placement.hosts:
+            msg += self._maintenance_noop_notes(
+                [h.hostname for h in spec.placement.hosts]
             )
         return msg
 
