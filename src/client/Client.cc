@@ -439,6 +439,8 @@ Client::Client(Messenger *m, MonClient *mc, Objecter *objecter_)
 
   injected_write_delay_secs = std::chrono::duration<int>(
     cct->_conf.get_val<std::chrono::seconds>("client_inject_write_delay_secs")).count();
+  injected_write_postwait_latency_ms =
+    cct->_conf.get_val<uint64_t>("client_inject_write_postwait_latency_ms");
 
   respect_subvolume_snapshot_visibility = cct->_conf.get_val<bool>(
     "client_respect_subvolume_snapshot_visibility");
@@ -12117,7 +12119,14 @@ retry:
     want = CEPH_CAP_FILE_CACHE | CEPH_CAP_FILE_LAZYIO;
   else
     want = CEPH_CAP_FILE_CACHE;
-  {
+  if (read_for_write) {
+    // WriteEncMgr::init() already holds Fr. Waiting in get_caps() for a
+    // reissue while we (and FSCrypt gate waiters) still hold Fr/Fw deadlocks
+    // with an Fs revoke. Take another Fr ref instead (only read_for_write
+    // caller is WriteEncMgr::read()).
+    get_cap_ref(in, CEPH_CAP_FILE_RD);
+    have = CEPH_CAP_FILE_RD | (in->caps_issued() & want);
+  } else {
     auto r = get_caps(f, CEPH_CAP_FILE_RD, want, &have, -1);
     if (r < 0) {
       rc = r;
@@ -12986,6 +12995,72 @@ Client::WriteEncMgr::WriteEncMgr(Client *clnt,
 
 Client::WriteEncMgr::~WriteEncMgr()
 {
+#if defined(__linux__)
+  // Safety net: prefer drop_fscrypt_write_gate from iofinish / error paths.
+  // May run without client_lock (Objecter put); never take the lock here.
+  drop_fscrypt_write_gate(false);
+#endif
+}
+
+void Client::WriteEncMgr::drop_fscrypt_write_gate(bool under_client_lock)
+{
+#if defined(__linux__)
+  if (!fscrypt_gate_held) {
+    return;
+  }
+  // Clear first so a concurrent put/destructor cannot double-release. The
+  // map entry stays inflight until release_fscrypt_write_gate runs.
+  fscrypt_gate_held = false;
+  if (under_client_lock) {
+    ceph_assert(ceph_mutex_is_locked_by_me(clnt->client_lock));
+    clnt->release_fscrypt_write_gate(in->ino);
+    return;
+  }
+  // ceph_mutex_is_locked_by_me is always true without CEPH_DEBUG_MUTEX, so
+  // bounce through the finisher instead of trying to detect lock ownership.
+  Client *c = clnt;
+  const inodeno_t ino = in->ino;
+  c->nonblocking_read_finisher.queue(make_lambda_context([c, ino](int) {
+    std::lock_guard l{c->client_lock};
+    c->release_fscrypt_write_gate(ino);
+  }));
+#endif
+}
+
+void Client::acquire_fscrypt_write_gate(inodeno_t ino)
+{
+  ceph_assert(ceph_mutex_is_locked_by_me(client_lock));
+  auto& gate = fscrypt_write_gates[ino];
+  if (!gate.inflight) {
+    gate.inflight = true;
+    return;
+  }
+  C_SaferCond cond("Client::acquire_fscrypt_write_gate");
+  gate.waiting.emplace_back([&cond]() { cond.complete(0); });
+  client_lock.unlock();
+  cond.wait();
+  client_lock.lock();
+  // Previous release left inflight=true for this waiter.
+}
+
+void Client::release_fscrypt_write_gate(inodeno_t ino)
+{
+  ceph_assert(ceph_mutex_is_locked_by_me(client_lock));
+  auto it = fscrypt_write_gates.find(ino);
+  if (it == fscrypt_write_gates.end()) {
+    return;
+  }
+  auto& gate = it->second;
+  if (!gate.waiting.empty()) {
+    auto next = std::move(gate.waiting.front());
+    gate.waiting.pop_front();
+    // inflight stays true for the next owner. Queue so Objecter/completion
+    // threads are not blocked by the next writer's get_caps / submit.
+    nonblocking_read_finisher.queue(
+        make_lambda_context([next = std::move(next)](int) mutable { next(); }));
+    return;
+  }
+  fscrypt_write_gates.erase(it);
 }
 
 int Client::WriteEncMgr::init()
@@ -13032,7 +13107,15 @@ int Client::WriteEncMgr::read(uint64_t off, uint64_t len, bufferlist *bl,
 int Client::WriteEncMgr::read_modify_write(Context *_iofinish)
 {
   get();
+  // Gate stays held through OSD write completion so a following RMW cannot
+  // read a stale block. Objecter completes without client_lock; async and
+  // error paths drop via finisher here. Sync success keeps the gate until
+  // _write_success() updates in->size (see Client::_write): otherwise the
+  // next waiter can RMW with a stale size and overwrite this write's bytes.
   iofinish = new LambdaContext([this, _iofinish](int r) {
+    if (async || r < 0) {
+      this->drop_fscrypt_write_gate(false);
+    }
     this->put();
     if(_iofinish) {
       _iofinish->complete(r);
@@ -13048,6 +13131,13 @@ int Client::WriteEncMgr::read_modify_write(Context *_iofinish)
 
 #if defined(__linux__)
   ceph_assert(ceph_mutex_is_locked_by_me(clnt->client_lock));
+
+  // Serialize encrypted RMW for classic sync and async. External holders
+  // (ZeroCopyClient) set fscrypt_gate_external after acquiring the same gate.
+  if (!fscrypt_gate_external) {
+    clnt->acquire_fscrypt_write_gate(in->ino);
+    fscrypt_gate_held = true;
+  }
 
   int r = 0;
 
@@ -13126,6 +13216,13 @@ done:
     if (finish_read_end_ctx) {
       finish_read_end_ctx->release();
     }
+  }
+
+  // Early RMW read failure never reaches is_ready_to_finish / do_try_finish.
+  // Put Fr from init() and drop the gate so we do not leak either.
+  if (r < 0 && !is_ready_to_finish) {
+    clnt->put_cap_ref(in, CEPH_CAP_FILE_RD);
+    drop_fscrypt_write_gate(true);
   }
 
   try_finish(r);
@@ -13208,12 +13305,26 @@ bool Client::WriteEncMgr::do_try_finish(int r)
     clnt->logger->tinc(l_c_fscrypt_enc_lat, mono_clock_now() - enc_start);
     if (r < 0) {
       ldout(cct, 0) << "failed to encrypt bl: r=" << r << dendl;
+    } else {
+      size = encbl.length();
     }
-
-    size = encbl.length();
   }
 
   clnt->put_cap_ref(in, CEPH_CAP_FILE_RD);
+
+  if (r < 0) {
+    // Do not call do_write() with plaintext after a failed RMW/encrypt.
+    // Drop under client_lock before completing iofinish (which would
+    // otherwise bounce the same release through the finisher).
+    update_write_params();
+    drop_fscrypt_write_gate(true);
+    if (iofinish) {
+      Context *fin = iofinish;
+      iofinish = nullptr;
+      fin->complete(r);
+    }
+    return true;
+  }
 
   update_write_params();
 
@@ -13537,6 +13648,14 @@ int64_t Client::_write(Fh *f, int64_t offset, uint64_t size, bufferlist bl,
 
     client_lock.unlock();
     r = cond_iofinish->wait();
+    // Widen the gap between OSD completion (and any early gate drop) and
+    // _write_success()'s in->size update. See client_inject_write_postwait_latency_ms.
+    if (auto postwait_ms = get_injected_write_postwait_latency_ms();
+	unlikely(postwait_ms > 0)) {
+      ldout(cct, 20) << __func__ << ": delaying " << postwait_ms
+		     << "ms after write wait" << dendl;
+      usleep(postwait_ms * 1000);
+    }
     client_lock.lock();
     put_cap_ref(in, CEPH_CAP_FILE_BUFFER);
     if (r < 0)
@@ -13549,6 +13668,10 @@ success:
   // do not get here if non-blocking caller (onfinish != nullptr)
   ldout(cct, 10) << " _write_filer_succeess" << dendl;
   r = _write_success(f, start, fpos, request_offset, request_size, enc_mgr->get_ofs(), enc_mgr->get_size(), in, enc_mgr->encrypted());
+  // Sync encrypted writers: drop the FSCrypt gate only after size /
+  // effective_size are updated. Async still drops from WriteEncMgr's
+  // iofinish (see read_modify_write).
+  enc_mgr->drop_fscrypt_write_gate(true);
   if (enc_mgr->encrypted()) {
     logger->tinc(l_c_fscrypt_wr_lat, mono_clock_now() - start);
   }
@@ -19673,6 +19796,7 @@ std::vector<std::string> Client::get_tracked_keys() const noexcept
     "client_deleg_timeout",
     "client_fscrypt_as",
     "client_inject_write_delay_secs",
+    "client_inject_write_postwait_latency_ms",
     "client_mount_timeout",
     "client_oc_max_dirty",
     "client_oc_max_dirty_age",
@@ -19741,6 +19865,10 @@ void Client::handle_conf_change(const ConfigProxy& conf,
   if (changed.count("client_inject_write_delay_secs")) {
     injected_write_delay_secs = std::chrono::duration<int>(
       cct->_conf.get_val<std::chrono::seconds>("client_inject_write_delay_secs")).count();
+  }
+  if (changed.count("client_inject_write_postwait_latency_ms")) {
+    injected_write_postwait_latency_ms =
+      cct->_conf.get_val<uint64_t>("client_inject_write_postwait_latency_ms");
   }
   if (changed.count("client_respect_subvolume_snapshot_visibility")) {
     respect_subvolume_snapshot_visibility = cct->_conf.get_val<bool>(

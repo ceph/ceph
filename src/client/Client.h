@@ -53,6 +53,8 @@
 
 #include <fstream>
 #include <atomic>
+#include <functional>
+#include <list>
 #include <locale>
 #include <map>
 #include <memory>
@@ -1559,6 +1561,9 @@ protected:
   int get_injected_write_delay_secs() const {
     return injected_write_delay_secs;
   }
+  uint64_t get_injected_write_postwait_latency_ms() const {
+    return injected_write_postwait_latency_ms;
+  }
 
 private:
   class C_Read_Finisher : public Context {
@@ -1867,6 +1872,12 @@ private:
 
     bool async;
 
+    /// True when this mgr acquired Client::fscrypt_write_gates for the inode.
+    /// Cleared after release. External holders set fscrypt_gate_external so
+    /// this mgr neither acquires nor releases.
+    bool fscrypt_gate_held = false;
+    bool fscrypt_gate_external = false;
+
 #if defined(__linux__)
     FSCryptFDataDencRef denc;
 #endif
@@ -1937,6 +1948,18 @@ private:
       return 0;
 #endif
     }
+
+    /// Caller already owns fscrypt_write_gates for this inode.
+    void set_fscrypt_gate_external() { fscrypt_gate_external = true; }
+
+    /**
+     * Drop fscrypt_write_gates ownership for this mgr.
+     * under_client_lock=true: release immediately (caller holds client_lock).
+     * under_client_lock=false: queue release on nonblocking_read_finisher.
+     * Do not branch on ceph_mutex_is_locked_by_me — it is always true
+     * without CEPH_DEBUG_MUTEX.
+     */
+    void drop_fscrypt_write_gate(bool under_client_lock);
 
     int read_modify_write(Context *iofinish);
 
@@ -2426,6 +2449,22 @@ private:
   // (C_Read_Sync_NonBlocking), which may wait for an MDS reply.
   Finisher nonblocking_read_finisher;
 
+  /**
+   * Per-inode gate serializing encrypted writers (classic sync/async; later
+   * ZeroCopy). Protected by client_lock. waiting entries are woken on
+   * nonblocking_read_finisher with client_lock released. Idle entries erase.
+   */
+  struct FSCryptWriteGate {
+    bool inflight = false;
+    std::list<std::function<void()>> waiting;
+  };
+  std::map<inodeno_t, FSCryptWriteGate> fscrypt_write_gates;
+
+  /// client_lock held. Blocks (drops lock) until this caller owns the gate.
+  void acquire_fscrypt_write_gate(inodeno_t ino);
+  /// client_lock held. Wake next waiter or erase the idle map entry.
+  void release_fscrypt_write_gate(inodeno_t ino);
+
   ceph::coarse_mono_time last_cap_renew;
 
   CommandHook m_command_hook;
@@ -2495,6 +2534,7 @@ private:
   ceph::coarse_mono_time last_auto_reconnect;
   std::chrono::seconds caps_release_delay, mount_timeout;
   int injected_write_delay_secs;
+  uint64_t injected_write_postwait_latency_ms = 0;
   // trace generation
   std::ofstream traceout;
 
