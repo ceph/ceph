@@ -269,3 +269,25 @@ TEST(ObjectLegalHold, EncodeDecode)
   decode(out, p);
   EXPECT_TRUE(out.is_enabled());
 }
+
+TEST(ObjectLockConfiguration, EmptyRuleClearsDefaultRetention)
+{
+  RGWObjectLock lock;
+  decode_xml_doc("ObjectLockConfiguration",
+                 lock_config_xml("Enabled", "<Rule></Rule>"), lock);
+  EXPECT_FALSE(lock.has_rule());
+}
+
+TEST(ObjectLockConfiguration, DisabledWithEmptyRuleClearsDefaultRetention)
+{
+  RGWObjectLock lock;
+  decode_xml_doc("ObjectLockConfiguration",
+                 lock_config_xml("Disabled", "<Rule></Rule>"), lock);
+  EXPECT_FALSE(lock.has_rule());
+}
+
+TEST(ObjectLockConfiguration, DisabledWithoutRuleRejected)
+{
+  EXPECT_TRUE(xml_doc_rejected<RGWObjectLock>("ObjectLockConfiguration",
+      lock_config_xml("Disabled", "")));
+}
