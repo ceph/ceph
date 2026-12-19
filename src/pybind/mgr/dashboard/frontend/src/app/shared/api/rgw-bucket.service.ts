@@ -122,6 +122,19 @@ export class RgwBucketService extends ApiClient {
     });
   }
 
+  statsPage(
+    limit: number,
+    @cdEncodeNot marker: string
+  ): Observable<{ buckets: Bucket[]; marker: string | null }> {
+    return this.rgwDaemonService.request((params: HttpParams) => {
+      params = params.set('limit', limit);
+      if (marker) {
+        params = params.set('marker', marker);
+      }
+      return this.http.get(`ui-${this.url}/stats_page`, { params });
+    });
+  }
+
   get(bucket: string, forceRefresh = false) {
     if (forceRefresh) {
       this.bucketDetailsCache.delete(bucket);

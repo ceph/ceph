@@ -2,6 +2,9 @@
   #table
   [autoReload]="false"
   [data]="buckets"
+  [class.cursor-pages]="!!pagination"
+  [limit]="pagination ? 0 : 10"
+  [searchPlaceholder]="pagination ? pageSearch : search"
   [columns]="columns"
   columnMode="flex"
   selectionType="single"
@@ -18,6 +21,15 @@
   >
   </cd-table-actions>
 </cd-table>
+@if (pagination) {
+  <cds-pagination
+    [model]="pagination"
+    [pagesUnknown]="true"
+    [showPageInput]="false"
+    [disabled]="table.loadingIndicator"
+    (selectPage)="getBucketList(undefined, $event)"
+  ></cds-pagination>
+}
 
 <ng-template
   #bucketNameTpl
