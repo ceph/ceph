@@ -48,7 +48,10 @@
                   [routerLink]="['/monitoring/active-alerts']"
                   [queryParams]="{ severity: b.key }"
                 >
-                  <cd-icon [type]="b.icon"></cd-icon>
+                  <cd-icon
+                    [type]="b.icon"
+                    [ariaLabel]="compact ? severityLabels[b.icon] : ''"
+                  ></cd-icon>
                   <span class="cds-ml-3">
                     @if (compact) {
                       {{ b.count }}

@@ -1,5 +1,9 @@
 <svg
   [cdsIcon]="icon"
   [size]="size"
+  [ariaLabel]="ariaLabel"
+  [attr.aria-label]="ariaLabel || null"
+  [attr.role]="ariaLabel ? 'img' : null"
+  [attr.aria-hidden]="ariaLabel ? null : 'true'"
   [ngClass]="!useDefault ? [type + '-icon', customClass] : []"
 ></svg>
