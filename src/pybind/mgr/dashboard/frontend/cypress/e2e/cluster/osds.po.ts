@@ -13,6 +13,36 @@ export class OSDsPageHelper extends PageHelper {
     status: 5
   };
 
+  getCreateButton() {
+    return cy.get('#osd-actions [data-testid="primary-action"][aria-label="Create"]');
+  }
+
+  /**
+   * Opens the Create OSDs form tearsheet.
+   * Prefers the Create button; falls back to the modal route when Create is
+   * disabled because earlier workflow steps already consumed eligible devices.
+   */
+  @PageHelper.restrictTo(pages.index.url)
+  openCreateTearsheet() {
+    this.getCreateButton().then(($btn) => {
+      if ($btn.is(':disabled')) {
+        cy.visit(pages.create.url);
+      } else {
+        cy.wrap($btn).click();
+      }
+    });
+    cy.get(pages.create.id).should('exist');
+    cy.get('[data-testid="osd-create-tearsheet-header"]').should('be.visible');
+    cy.location('hash').should('eq', '#/osd/(modal:create)');
+  }
+
+  closeCreateTearsheet() {
+    cy.get('cd-osd-form cd-tearsheet').contains('button', 'Cancel').click();
+    cy.get(pages.create.id).should('not.exist');
+    cy.get('cd-osd-list').should('exist');
+    cy.location('hash').should('eq', '#/osd');
+  }
+
   create(deviceType: 'hdd' | 'ssd', hostname?: string) {
     cy.get('cd-osd-form').within(() => {
       cy.get('cds-radio[value="manual"] input[type="radio"]').check({ force: true });
