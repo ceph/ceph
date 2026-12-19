@@ -9,12 +9,23 @@ radoslist_out=/tmp/radoslist.$$
 rados_ls_out=/tmp/rados_ls.$$
 diff_out=/tmp/diff.$$
 
-rgw_host="$(hostname --fqdn)"
-echo "INFO: fully qualified domain name: $rgw_host"
+# Prefer AWS_ENDPOINT_URL / RGW_HOST / url_file when available; otherwise the
+# local FQDN (historical default for this workunit).
+# shellcheck source=rgw_endpoint.sh
+. "${mydir}/rgw_endpoint.sh"
+if [ -z "${AWS_ENDPOINT_URL:-}" ]; then
+  if resolved=$(rgw_resolve_endpoint 2>/dev/null); then
+    export AWS_ENDPOINT_URL="$resolved"
+  fi
+fi
+if [ -z "${RGW_HOST:-}" ] && [ -z "${AWS_ENDPOINT_URL:-}" ]; then
+  RGW_HOST="$(hostname --fqdn)"
+  echo "INFO: fully qualified domain name: $RGW_HOST"
+fi
+export RGW_HOST="${RGW_HOST:-}"
 
 export RGW_ACCESS_KEY="0555b35654ad1656d804"
 export RGW_SECRET_KEY="h7GhxuBLTrlhVUyxSPUKUV8r/2EI4ngqJxD7iBdBYLhwluN30JaT3Q=="
-export RGW_HOST="${RGW_HOST:-$rgw_host}"
 
 # random argument determines if multipart is aborted or completed 50/50
 outcome=$((RANDOM % 2))

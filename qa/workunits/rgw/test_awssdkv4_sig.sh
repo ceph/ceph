@@ -23,16 +23,17 @@ then
        --email sigv4@example.com || echo "sigv4 maven user exists"
 fi
 
-if [ -z ${RGW_HTTP_ENDPOINT_URL} ]
-then
-  # TESTDIR and this block are meant for when this script is run in a teuthology environment
-  if [ -z ${TESTDIR} ]
-  then
-    echo "TESTDIR is not defined, cannot set RGW_HTTP_ENDPOINT_URL in teuthology"
-    exit
-  else
-    export RGW_HTTP_ENDPOINT_URL=$(cat ${TESTDIR}/url_file)
+mydir=$(dirname "$0")
+# shellcheck source=rgw_endpoint.sh
+. "${mydir}/rgw_endpoint.sh"
+
+# AWS_ENDPOINT_URL -> RGW_HOST -> ${TESTDIR}/url_file (see rgw_endpoint.sh / README.md)
+if [ -z "${RGW_HTTP_ENDPOINT_URL:-}" ]; then
+  if ! RGW_HTTP_ENDPOINT_URL=$(rgw_resolve_endpoint); then
+    echo "ERROR: could not resolve radosgw endpoint (set RGW_HTTP_ENDPOINT_URL, AWS_ENDPOINT_URL or RGW_HOST, or provide \${TESTDIR}/url_file)"
+    exit 1
   fi
+  export RGW_HTTP_ENDPOINT_URL
 fi
 
 if [ -z ${CEPH_ROOT} ]
