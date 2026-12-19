@@ -120,6 +120,22 @@ public:
 
   } availability_t;
 
+  /**
+   * Return true if a peer with these features runs Vampire or later.
+   * Bit 53 of SERVER_VAMPIRE was ERASURE_CODE_PLUGINS_V3, which peers of
+   * Luminous to Nautilus have: test SERVER_OCTOPUS too.
+   * The main branch defines SERVER_VAMPIRE before the Vampire release. A
+   * development build of an earlier commit of main also passes this test,
+   * although it can lack the behavior that a caller tests for.
+   * The two masks together test bits 53, 57, 28 and 16. This is the mask
+   * of bit 53 in incarnation 4 (CEPH_FEATURE_INCARNATION_4), so the test
+   * is equal to a test of a SERVER_VAMPIRE with incarnation 4.
+   */
+  static bool has_vampire_features(uint64_t features) {
+    return HAVE_FEATURE(features, SERVER_OCTOPUS) &&
+           HAVE_FEATURE(features, SERVER_VAMPIRE);
+  }
+
   struct mds_info_t {
     enum mds_flags : uint64_t {
       FROZEN = 1 << 0,
@@ -140,6 +156,19 @@ public:
 
     const entity_addrvec_t& get_addrs() const {
       return addrs;
+    }
+
+    /**
+     * Return true if the daemon quiesces its metadata in up:stopping. A
+     * daemon of an older release in up:stopping resets its quiesce agent,
+     * and its inactive responder acknowledges a quiesce without the roots.
+     * The leader counts a root that an ack does not list as QUIESCING, so
+     * such a member keeps each set in QUIESCING until the timeout. If the
+     * MDSMap is degraded, the responder reports each QUIESCING root as
+     * failed.
+     */
+    bool quiesces_when_stopping() const {
+      return has_vampire_features(mds_features);
     }
 
     void encode(ceph::buffer::list& bl, uint64_t features) const {
@@ -326,8 +355,11 @@ public:
 
   /**
    * Calculate the quiesce db cluster from the daemons in this map. The
-   * members are the daemons in up:active. The leader is the member with
-   * the lowest rank.
+   * members are the daemons in up:active, and the daemons
+   * in up:stopping that quiesce their metadata (see
+   * mds_info_t::quiesces_when_stopping()). The leader is the member in
+   * up:active with the lowest rank. If no member is up:active, the leader
+   * is the member in up:stopping with the lowest rank.
    *
    * The result depends only on this map. The monitor does not calculate
    * the cluster again for a map that did not change.
