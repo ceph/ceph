@@ -1228,6 +1228,13 @@ test_trash_purge_schedule() {
 
     rbd trash purge schedule add -p rbd 1d 2020-01-14T07:00+05:30
     rbd trash purge schedule ls -p rbd | grep 'every 1d starting at 2020-01-14 01:30:00'
+    # adding a schedule twice or removing one that does not exist is not
+    # an error, but it is reported
+    rbd trash purge schedule add -p rbd 1d 2020-01-14T07:00+05:30 2>&1 |
+        grep -F 'rbd: schedule already exists'
+    rbd trash purge schedule rm -p rbd 2d 2>&1 |
+        grep -F 'rbd: schedule does not exist'
+    test "$(rbd trash purge schedule ls -p rbd)" = 'every 1d starting at 2020-01-14 01:30:00'
     expect_fail rbd trash purge schedule ls
     rbd trash purge schedule ls -R | grep 'every 1d starting at 2020-01-14 01:30:00'
     rbd trash purge schedule ls -R -p rbd | grep 'every 1d starting at 2020-01-14 01:30:00'
@@ -1239,6 +1246,8 @@ test_trash_purge_schedule() {
     rbd trash purge schedule ls -p rbd2 -R | grep 'rbd2 *ns1 *every 2d'
     rbd trash purge schedule rm -p rbd2/ns1
     test "$(rbd trash purge schedule ls -p rbd2 -R --format json)" = "[]"
+    rbd trash purge schedule rm -p rbd2/ns1 2>&1 |
+        grep -F 'rbd: schedule does not exist'
 
     for i in `seq 12`; do
         test "$(rbd trash purge schedule status --format xml |
@@ -1575,6 +1584,15 @@ test_mirror_snapshot_schedule() {
     rbd mirror snapshot schedule ls -p rbd2 -R | grep 'rbd2 *ns1 *test1 *every 1m'
     expect_fail rbd mirror snapshot schedule ls -p rbd2/ns1
     rbd mirror snapshot schedule ls -p rbd2/ns1 -R | grep 'rbd2 *ns1 *test1 *every 1m'
+    test "$(rbd mirror snapshot schedule ls -p rbd2/ns1 --image test1)" = 'every 1m'
+    # adding a schedule twice or removing one that does not exist is not
+    # an error, but it is reported
+    rbd mirror snapshot schedule add -p rbd2/ns1 --image test1 1m 2>&1 |
+        grep -F 'rbd: schedule already exists'
+    rbd mirror snapshot schedule rm -p rbd2/ns1 --image test1 7h 2>&1 |
+        grep -F 'rbd: schedule does not exist'
+    rbd mirror snapshot schedule rm -p rbd2/ns1 2>&1 |
+        grep -F 'rbd: schedule does not exist'
     test "$(rbd mirror snapshot schedule ls -p rbd2/ns1 --image test1)" = 'every 1m'
 
     for i in `seq 12`; do
