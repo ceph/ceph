@@ -1277,10 +1277,27 @@ void PG::requeue_ops(list<OpRequestRef> &ls, OpWaitingList prev_queue)
   list<OpRequestRef> to_requeue;
   to_requeue.swap(ls);
 
-  for (list<OpRequestRef>::reverse_iterator i = to_requeue.rbegin();
-       i != to_requeue.rend();
-       ++i) {
-    requeue_op(*i, prev_queue);
+  // requeue_op() puts an op at the front of waiting_for_map and of the op
+  // queue. It appends the op to waiting_for_readable or waiting_for_coro_op
+  // when it comes from a waiting list that is examined before that gate, and
+  // prepends it otherwise. Walking the batch back to front keeps its order
+  // only where its ops are prepended, so walk it front to back when they are
+  // appended; this must match the choice requeue_op() makes.
+  const bool append_non_map = !waiting_for_readable.empty()
+    ? prev_queue < OpWaitingList::READABLE
+    : coro_op_in_flight && prev_queue < OpWaitingList::CORO;
+
+  for (auto i = to_requeue.rbegin(); i != to_requeue.rend(); ++i) {
+    if (!append_non_map || waiting_for_map.count((*i)->get_source())) {
+      requeue_op(*i, prev_queue);
+    }
+  }
+  if (append_non_map) {
+    for (const auto& op : to_requeue) {
+      if (!waiting_for_map.count(op->get_source())) {
+        requeue_op(op, prev_queue);
+      }
+    }
   }
 }
 
