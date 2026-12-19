@@ -8367,10 +8367,13 @@ bool MDCache::shutdown_pass(bool show_state)
     migrator->clear_export_queue();
     // stopping mds does not call MDBalancer::tick()
     mds->balancer->handle_export_pins();
+    /* MDBalancer::handle_rank_mask() does not run on a stopping rank.
+     * Update the bal_rank_mask of the MDSMap for
+     * get_shutdown_export_target().
+     */
+    mds->mdsmap->update_num_mdss_in_rank_mask_bitset();
     for (const auto& dir : ls) {
-      mds_rank_t dest = dir->get_inode()->authority().first;
-      if (dest > 0 && !mds->mdsmap->is_active(dest))
-	dest = 0;
+      mds_rank_t dest = get_shutdown_export_target(dir);
       dout(5) << "sending " << *dir << " back to mds." << dest << dendl;
       migrator->export_dir_nicely(dir, dest);
       ceph_assert(kill_shutdown_at != KILL_SHUTDOWN_AT::SHUTDOWN_POSTONEEXPORT);
@@ -8539,6 +8542,30 @@ bool MDCache::shutdown_pass(bool show_state)
   // done!
   dout(5) << "shutdown done." << dendl;
   return true;
+}
+
+mds_rank_t MDCache::get_shutdown_export_target(CDir *dir) const
+{
+  CInode *diri = dir->get_inode();
+  const mds_rank_t parent = diri->authority().first;
+
+  /* Send a subtree with a mask directly to a rank of its mask. Else the
+   * importer sends the subtree on (MDBalancer::handle_rank_mask()), and
+   * the subtree moves two times. If no rank of the mask fits, the importer
+   * keeps the subtree until a rank of the mask can take it.
+   */
+  if (mds->balancer->get_bal_export_pin() && !diri->is_system()) {
+    max_mds_bitset_t mask;
+    if (mds->balancer->get_rank_mask_bitset(dir, mask) == 0) {
+      const mds_rank_t r = mds->mdsmap->get_active_import_rank(mask, parent);
+      if (r != MDS_RANK_NONE)
+        return r;
+    }
+  }
+
+  if (parent > 0 && !mds->mdsmap->is_active(parent))
+    return 0;
+  return parent;
 }
 
 bool MDCache::shutdown_export_strays()

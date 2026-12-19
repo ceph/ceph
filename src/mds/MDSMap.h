@@ -345,6 +345,29 @@ public:
 
   const bool check_special_bal_rank_mask(std::string val, bal_rank_mask_type_t type) const;
 
+  /**
+   * Get a rank of `mask` that can take the metadata of a rank that stops:
+   * the rank is lower than max_mds and it is up:active. Return `prefer` if
+   * it fits. Else return the lowest rank that fits, or MDS_RANK_NONE if no
+   * rank fits.
+   */
+  mds_rank_t get_active_import_rank(const max_mds_bitset_t& mask,
+                                    mds_rank_t prefer) const {
+    auto fits = [&](mds_rank_t r) {
+      return r >= 0 && r < max_mds && r < MAX_MDS && mask.test(r) &&
+             is_active(r);
+    };
+    if (fits(prefer)) {
+      return prefer;
+    }
+    for (mds_rank_t r = 0; r < max_mds && r < MAX_MDS; ++r) {
+      if (fits(r)) {
+        return r;
+      }
+    }
+    return MDS_RANK_NONE;
+  }
+
   mds_rank_t get_tableserver() const { return tableserver; }
   mds_rank_t get_root() const { return root; }
 

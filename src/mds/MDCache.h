@@ -914,6 +914,15 @@ private:
    * inode of the dirfrag has no parent dentry, the subtree counts.
    */
   bool has_auth_subtree_except_mdsdir() const;
+  /**
+   * Get the destination of a subtree that this stopping rank exports. If
+   * the subtree has a ceph.dir.bal.mask or bal_rank_mask, select a rank of
+   * the mask that is active and lower than max_mds: the rank of the
+   * parent directory if the mask has it, else the lowest such rank. Else
+   * select the rank of the parent directory, or rank 0 if that rank is
+   * not active.
+   */
+  mds_rank_t get_shutdown_export_target(CDir *dir) const;
   bool shutdown();                    // clear cache (ie at shutodwn)
   bool shutdown_export_strays();
   /**
