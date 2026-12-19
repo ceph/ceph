@@ -2722,21 +2722,32 @@ CtPtr ProtocolV2::handle_existing_connection(const AsyncConnectionRef& existing)
   //   connection (exproto->peer_global_seq > peer_global_seq).
   // - Both sides present non-zero cookies and they differ, which strongly indicates
   //   a new client instance (exproto->client_cookie != client_cookie).
-  // - We only do this when the existing connection is not in a benign terminal/idle
-  //   state (READY or STANDBY); otherwise we might drop a healthy/idle connection.
+  // - We only do this when the existing session is not established: READY, the
+  //   states it passes through while reading a message (THROTTLE_MESSAGE ..
+  //   READ_MESSAGE_COMPLETE) and STANDBY all mean an established session, and
+  //   dropping it would discard the messages queued on it.  An established
+  //   session also has its own cookie, so in a connection race the cookie of
+  //   a stale attempt from the same peer differs from it as well; that attempt
+  //   is rejected as stale below.
   // Action:
   // Drop the existing connection in favor of the incoming one, then continue the
   // handshake on the new connection.
   if (exproto->peer_global_seq > peer_global_seq &&
     exproto->client_cookie && client_cookie &&
     exproto->client_cookie != client_cookie &&
-    exproto->state != READY && exproto->state != STANDBY) {
+    (exproto->state < READY || exproto->state > STANDBY)) {
+    static_assert(READY < THROTTLE_MESSAGE && THROTTLE_MESSAGE < THROTTLE_BYTES &&
+                  THROTTLE_BYTES < THROTTLE_DISPATCH_QUEUE &&
+                  THROTTLE_DISPATCH_QUEUE < THROTTLE_DONE &&
+                  THROTTLE_DONE < READ_MESSAGE_COMPLETE &&
+                  READ_MESSAGE_COMPLETE < STANDBY,
+                  "the established states must stay between READY and STANDBY");
     ldout(cct, 1) << __func__ << " client has clearly restarted (ex_peer_global_seq="
                   << exproto->peer_global_seq << " > peer_global_seq=" << peer_global_seq
                   << " && cookie changed: client_cookie=" << client_cookie << " != ex_client_cookie="
                   << exproto->client_cookie << "), "
                   << "existing connection state is " << get_state_name(exproto->state)
-                  << " (not READY or STANDBY), dropping existing_connection=" << existing
+                  << " (not established), dropping existing_connection=" << existing
                   << " in favor of new_connection=" << connection << dendl;
     existing->protocol->stop();
     existing->dispatch_queue->queue_reset(existing.get());
