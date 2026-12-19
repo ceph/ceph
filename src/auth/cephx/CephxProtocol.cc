@@ -63,6 +63,51 @@ void cephx_calc_client_server_challenge(CephContext *cct, CryptoKey& secret, uin
   *key = k;
 }
 
+bool cephx_full_response_required(CephContext *cct, uint32_t entity_type)
+{
+  // the same split between daemons and clients as for the
+  // signature and version checks in AuthMonitor
+  int64_t v = cct->_conf->cephx_require_version;
+  switch (entity_type) {
+  case CEPH_ENTITY_TYPE_MON:
+  case CEPH_ENTITY_TYPE_OSD:
+  case CEPH_ENTITY_TYPE_MDS:
+  case CEPH_ENTITY_TYPE_MGR:
+    v = std::max<int64_t>(v, cct->_conf->cephx_cluster_require_version);
+    break;
+  default:
+    v = std::max<int64_t>(v, cct->_conf->cephx_service_require_version);
+    break;
+  }
+  return v >= 3;
+}
+
+void cephx_calc_client_server_proof(CephContext *cct, const CryptoKey& secret,
+				    uint64_t server_challenge,
+				    uint64_t client_challenge,
+				    bufferlist *proof,
+				    uint64_t server_challenge_ext,
+				    uint64_t client_challenge_ext)
+{
+  proof->clear();
+  if (secret.get_type() == CEPH_CRYPTO_AES ||
+      secret.get_type() == CEPH_CRYPTO_NONE) {
+    return;
+  }
+
+  CephXChallengeBlob b;
+  b.server_challenge = server_challenge;
+  b.client_challenge = client_challenge;
+  bufferlist bl;
+  encode(b, bl);
+  if (server_challenge_ext) {
+    encode(server_challenge_ext, bl);
+    encode(client_challenge_ext, bl);
+  }
+  sha256_digest_t hash = secret.hmac_sha256(cct, bl);
+  proof->append(reinterpret_cast<const char*>(hash.v), hash.SIZE);
+}
+
 void CephXSessionAuthInfo::print(std::ostream& os) const
 {
   os << "session_auth_info("
@@ -590,8 +635,16 @@ bool cephx_verify_authorizer(CephContext *cct, const KeyStore& keys,
       c = new CephXAuthorizeChallenge;
       challenge->reset(c);
       cct->random()->get_bytes((char*)&c->server_challenge, sizeof(c->server_challenge));
+      // cephx_require_version 3: a 128-bit challenge, as from the monitor
+      if (cephx_full_response_required(cct,
+				       ticket_info.ticket.name.get_type())) {
+	do {
+	  cct->random()->get_bytes((char*)&c->server_challenge_ext,
+				   sizeof(c->server_challenge_ext));
+	} while (!c->server_challenge_ext);
+      }
       ldout(cct,10) << __func__ << ": adding server_challenge " << c->server_challenge
-		    << dendl;
+		    << " " << c->server_challenge_ext << dendl;
 
       encode_encrypt_enc_bl(cct, *c, ticket_info.session_key, CEPHX_KEY_USAGE_AUTHORIZE_CHALLENGE, *reply_bl, error);
       if (!error.empty()) {
@@ -604,6 +657,13 @@ bool cephx_verify_authorizer(CephContext *cct, const KeyStore& keys,
 		   << auth_msg.server_challenge_plus_one
 		   << " expecting " << c->server_challenge + 1 << dendl;
     if (c->server_challenge + 1 != auth_msg.server_challenge_plus_one) {
+      return false;
+    }
+    // a 128-bit challenge must be answered in full, even if
+    // cephx_require_version was lowered since it was sent
+    if (c->server_challenge_ext != auth_msg.server_challenge_ext) {
+      ldout(cct, 0) << __func__ << ": server_challenge_ext mismatch for "
+		    << ticket_info.ticket.name << dendl;
       return false;
     }
   }
@@ -686,6 +746,10 @@ bool CephXAuthorizer::add_challenge(CephContext *cct,
     }
     msg.have_challenge = true;
     msg.server_challenge_plus_one = ch.server_challenge + 1;
+    msg.server_challenge_ext = ch.server_challenge_ext;
+    ldout(cct, 10) << __func__ << " got authorizer challenge " << std::hex
+		   << ch.server_challenge << " " << ch.server_challenge_ext
+		   << std::dec << dendl;
   }
 
   std::string error;

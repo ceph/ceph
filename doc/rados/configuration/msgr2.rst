@@ -87,7 +87,7 @@ Similarly, two options control whether IPv4 and IPv6 addresses are used:
 Connection modes
 ----------------
 
-The v2 protocol supports two connection modes:
+The v2 protocol supports three connection modes:
 
 * *crc* mode provides:
 
@@ -118,6 +118,23 @@ The v2 protocol supports two connection modes:
   which is generally very fast on modern processors (e.g., faster than
   a SHA-256 cryptographic hash).
 
+* *secure-aes256* mode is *secure* mode with AES-256-GCM instead of
+  AES-128-GCM.  The frame format is the same; only the key is longer.
+  Use it where policy requires 256-bit keys for data in transit.
+  Unlike *secure* mode it also gives each direction its own key, so that
+  no AES-GCM nonce can be used twice under one key.
+
+  The stream key is sent to the peer encrypted with the CephX session
+  key, so for 256-bit strength end to end the CephX keys of the
+  entities involved must be ``aes256k`` keys as well (see
+  ``auth_allowed_ciphers``).  With legacy ``aes`` CephX keys the
+  effective strength stays at 128 bits.
+
+  Daemons that predate *secure-aes256* skip it in a mode list, so a
+  client configured with ``secure-aes256 secure crc`` still connects to
+  them with *secure* or *crc*.  Do not configure *secure-aes256* as the
+  only allowed mode until every daemon and client has been upgraded.
+
 Connection mode configuration options
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
@@ -134,6 +151,104 @@ secure) requirements on communication with the monitors.
 .. confval:: ms_mon_cluster_mode
 .. confval:: ms_mon_service_mode
 .. confval:: ms_mon_client_mode
+
+Forward secrecy
+^^^^^^^^^^^^^^^
+
+In *secure* and *secure-aes256* modes the stream key is derived from a
+connection secret that is sent encrypted with the CephX session key, and
+the session keys are in turn protected by the CephX keys of the
+entities.  Somebody who records the traffic and later obtains a CephX
+key can therefore decrypt the recorded traffic.
+
+With forward secrecy enabled, every secure connection additionally runs
+an ephemeral key exchange, and the stream key is derived from both the
+connection secret and the shared secret of that exchange.  The ephemeral
+keys are discarded as soon as the connection is established, so a later
+compromise of the CephX keys no longer reveals past traffic.  CephX
+still authenticates both ends; the key shares are covered by the msgr2
+pre-auth signature, so a man-in-the-middle cannot replace them.
+
+.. confval:: ms_pfs
+
+``prefer`` uses the key exchange with every peer that supports it and
+has a group in common, and falls back to the plain secure modes
+otherwise; ``require`` refuses secure connections without it.  *crc*
+connections are not affected.  Kernel clients use the ``ms_pfs`` mount
+and map option with the same values.
+
+Only ``require`` guarantees forward secrecy: with ``prefer`` or ``off``
+a connection can still run on the CephX secret alone, like a TLS 1.3
+pre-shared key without an ephemeral exchange (``psk_ke``).  Guidelines
+that accept that mode only for a limited time, such as BSI TR-02102-2,
+therefore need ``require``.  The default is ``off``; ``prefer`` adds the
+key exchange while older clients and daemons can still connect.
+
+Forward secrecy protects recorded traffic only.  Somebody who holds a
+CephX key can still impersonate that entity on new connections.
+
+.. confval:: ms_pfs_groups
+
+The key exchange groups are:
+
+* ``secp384r1mlkem1024`` (the default): the P-384 + ML-KEM-1024 hybrid
+  that TLS 1.3 also uses under the same name, built from FIPS-approved
+  algorithms only.
+* ``mlkem1024``: ML-KEM-1024 alone, the key establishment algorithm that
+  CNSA 2.0 names, for deployments that must not use a hybrid.
+* ``secp256r1mlkem768``: the P-256 + ML-KEM-768 hybrid of TLS 1.3, also
+  built from FIPS-approved algorithms only, for deployments that ask for
+  it by name; it costs less CPU than ``secp384r1mlkem1024`` but does not
+  meet CNSA 2.0.
+
+A hybrid stays secure as long as either of its halves does, so all
+groups also protect recorded traffic against a future quantum computer.
+All need OpenSSL 3.5 or later; groups that are not available are
+skipped, and with no group left ``prefer`` connects without a key
+exchange while ``require`` refuses secure connections.  Each group is
+checked once per process with a full key exchange, so a group that the
+OpenSSL configuration does not offer is skipped as well.
+The shared secret is combined with the CephX connection secret by
+CatKDF, the hybrid key combiner of ETSI TS 103 744 that BSI TR-02102-1
+recommends, with HKDF-SHA384 for ``secp384r1mlkem1024`` and HKDF-SHA256
+for ``secp256r1mlkem768``, as in their ETSI parameter sets, and for
+``mlkem1024`` HKDF-SHA384 in ``secure-aes256`` mode and HKDF-SHA256 in
+``secure`` mode.
+
+A client offers a key share of every group in its list, and a server
+picks the first group of its own list that the client offered, so the
+choice never costs an extra round trip.  The default,
+``secp384r1mlkem1024``, also suits FIPS deployments.  For CNSA 2.0, use
+``secure-aes256`` with ``mlkem1024`` (or ``secp384r1mlkem1024``, if a
+hybrid is accepted) and set :confval:`ms_pfs` to ``require``; note that
+the ``AUTH_SIGNATURE`` exchange that binds the handshake to the CephX
+session key still uses HMAC-SHA256.  BSI TR-02102 recommends ML-KEM only
+in a hybrid and names SecP256r1MLKEM768 and SecP384r1MLKEM1024 for TLS
+1.3; to follow it, use ``secure-aes256`` with ``secp384r1mlkem1024`` (or
+``secp256r1mlkem768``), set :confval:`ms_pfs` to
+``require``, and use only ``aes256k`` CephX keys.  New clusters allow
+only ``aes256k``, but clusters upgraded from older releases still allow
+the legacy ``aes`` cipher and use it for service tickets; remove it as
+described in :ref:`cephx-upgrade`.  Kernel clients support only
+``secp384r1mlkem1024``; the daemons must have it in their list to do
+the key exchange with them.
+
+Key update
+----------
+
+In the secure modes a connection replaces its stream key from time to
+time, if both ends support it: after it has encrypted
+``ms_key_update_bytes`` bytes with a key, or when the key is older than
+``ms_key_update_interval``.  Each direction is updated on its own, without
+a new handshake.  The new key is derived from the old one and a random
+salt with HKDF, as in the key update scheme of BSI TR-02102-1, and the old
+key is wiped, so traffic sent before a key update stays protected if a
+later key leaks, and the amount of data under one key stays bounded.
+Peers that do not support it (older releases and kernel clients, crimson
+OSDs) keep one key per connection.
+
+.. confval:: ms_key_update_bytes
+.. confval:: ms_key_update_interval
 
 
 Compression modes

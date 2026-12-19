@@ -19,6 +19,7 @@
 #define CEPH_ASYNCMESSENGER_H
 
 #include <map>
+#include <mutex>
 #include <optional>
 #include <unordered_map>
 
@@ -34,6 +35,7 @@
 #include "msg/DispatchQueue.h"
 #include "AsyncConnection.h"
 #include "Event.h"
+#include "msgr2_kex_config.h"
 
 #include "include/ceph_assert.h"
 #include "common/admin_socket.h"
@@ -253,6 +255,9 @@ private:
 
   /// overall lock used for AsyncMessenger data structures
   mutable ceph::mutex lock = ceph::make_mutex("AsyncMessenger::lock");
+
+  std::once_flag msgr2_kex_config_once;
+  std::optional<Msgr2KexConfig> msgr2_kex_config;
   // AsyncMessenger stuff
   /// approximately unique ID set by the Constructor for use in entity_addr_t
   uint64_t nonce;
@@ -396,6 +401,14 @@ public:
 
   uint64_t get_nonce() const {
     return nonce;
+  }
+
+  /// the key exchange and key update options, parsed on first use
+  const Msgr2KexConfig& get_msgr2_kex_config() {
+    std::call_once(msgr2_kex_config_once, [this] {
+      msgr2_kex_config.emplace(cct);
+    });
+    return *msgr2_kex_config;
   }
 
   /**

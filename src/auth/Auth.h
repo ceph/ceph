@@ -138,8 +138,10 @@ struct AuthConnectionMeta {
   bool is_mode_crc() const {
     return con_mode == CEPH_CON_MODE_CRC;
   }
+  /// true for every mode that encrypts the stream, whatever the cipher
   bool is_mode_secure() const {
-    return con_mode == CEPH_CON_MODE_SECURE;
+    return con_mode == CEPH_CON_MODE_SECURE ||
+           con_mode == CEPH_CON_MODE_SECURE_AES256;
   }
 
   CryptoKey session_key;           ///< per-ticket key
@@ -149,17 +151,35 @@ struct AuthConnectionMeta {
     case CEPH_CON_MODE_CRC:
       return 0;
     case CEPH_CON_MODE_SECURE:
+    case CEPH_CON_MODE_SECURE_AES256:
+      // key || rx nonce || tx nonce: 16 + 12 + 12 for AES-128-GCM and
+      // 32 + 12 + 12 for AES-256-GCM, both fit in 64 bytes
       return 16 * 4;
     }
     return 0;
   }
-  std::string connection_secret;   ///< per-connection key
+  /// per-connection key: the auth method's secret, mixed with the
+  /// ephemeral key exchange if any; wiped once the stream handlers are
+  /// set up, see wipe_connection_secret()
+  std::string connection_secret;
+  /// group of the ephemeral key exchange (PFS) that connection_secret was
+  /// mixed with, 0 if none; see crypto::onwire::KeyExchange
+  uint16_t key_exchange = 0;
 
   std::unique_ptr<AuthAuthorizer> authorizer;
   std::unique_ptr<AuthAuthorizerChallenge> authorizer_challenge;
 
   ///< set if msgr1 peer doesn't support CEPHX_V2
   bool skip_authorizer_challenge = false;
+
+  AuthConnectionMeta() = default;
+  ~AuthConnectionMeta();
+  AuthConnectionMeta(const AuthConnectionMeta&) = delete;
+  AuthConnectionMeta& operator=(const AuthConnectionMeta&) = delete;
+
+  /// zeroizes and clears connection_secret: the stream handlers keep
+  /// their own copy of the key, which the key update replaces
+  void wipe_connection_secret();
 };
 
 /*
