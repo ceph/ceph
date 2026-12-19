@@ -189,6 +189,7 @@ class PutOperation
   RGWObjVersionTracker ot;
   string err_msg;
   optional_yield y;
+  bool from_remote_zone;
 
   void set_err_msg(string msg) {
     if (!err_msg.empty()) {
@@ -205,10 +206,10 @@ public:
                const real_time& mtime,
                bool exclusive,
                map<string, bufferlist> *pattrs,
-               optional_yield y) :
+               optional_yield y, bool from_remote_zone) :
       svc(svc), rados(rados), info(info), old_info(old_info),
       objv_tracker(objv_tracker), mtime(mtime),
-      exclusive(exclusive), pattrs(pattrs), y(y) {
+      exclusive(exclusive), pattrs(pattrs), y(y), from_remote_zone(from_remote_zone) {
     ui.id = info.user_id.to_str();
   }
 
@@ -269,9 +270,12 @@ public:
       int r = rgwrados::users::get(dpp, y, rados, users,
                                    info.display_name, existing_uid);
       if (r >= 0 && existing_uid != info.user_id.id) {
+          // metadata sync: the primary zone is authoritative, so overwrite
+          if (!from_remote_zone) {
         ldpp_dout(dpp, 0) << "WARNING: can't store user info, display name "
             "already exists in account" << dendl;
         return -EEXIST;
+          }
       }
     }
 
@@ -433,7 +437,12 @@ public:
       // unlink the old name from its account
       const RGWZoneParams& zone = svc.zone->get_zone_params();
       const auto& users = rgwrados::account::get_users_obj(zone, old_info.account_id);
-      ret = rgwrados::users::remove(dpp, y, rados, users, old_info.display_name);
+      std::string existing_uid;
+      ret = rgwrados::users::get(dpp, y, rados, users, old_info.display_name, existing_uid);
+      // only unlink the name if it still belongs to this user.
+        if (existing_uid == old_info.user_id.id) {
+          ret = rgwrados::users::remove(dpp, y, rados, users, old_info.display_name);
+        }
       if (ret < 0 && ret != -ENOENT) {
         set_err_msg("ERROR: could not unlink from account " + old_info.account_id);
         return ret;
@@ -469,10 +478,10 @@ int RGWSI_User_RADOS::store_user_info(const RGWUserInfo& info,
                                 bool exclusive,
                                 map<string, bufferlist> *attrs,
                                 optional_yield y,
-                                const DoutPrefixProvider *dpp)
+                                const DoutPrefixProvider *dpp, bool from_remote_zone)
 {
   PutOperation op(svc, *rados, info, old_info, objv_tracker,
-                  mtime, exclusive, attrs, y);
+                  mtime, exclusive, attrs, y, from_remote_zone);
 
   int r = op.prepare(dpp);
   if (r < 0) {
