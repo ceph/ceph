@@ -150,7 +150,10 @@ class FSPerfStats(object):
     def __init__(self, module):
         self.module = module
         self.log = module.log
-        self.prev_rank0_gid = None
+        # GID of each file system's up:active rank 0 MDS, by fscid
+        self.rank0_gids = {}  # type: Dict[int, int]
+        # when a new up:active rank 0 MDS was last seen (monotonic)
+        self.ua_last_updated = 0.0
         self.mx_last_updated = 0.0
         # report processor thread
         self.report_processor = Thread(target=self.run)
@@ -209,49 +212,61 @@ class FSPerfStats(object):
                 self.client_metadata['metadata'], self.client_metadata['to_purge']))
 
     def notify_fsmap(self):
-        #Reregister the user queries when there is a new rank0 mds
+        # re-register the user queries when a file system has a new up:active
+        # rank 0 MDS
         with self.lock:
-            gid_state = FSPerfStats.get_rank0_mds_gid_state(self.module.get('fs_map'))
-            if not gid_state:
+            rank0_gids = FSPerfStats.get_rank0_mds_gids(self.module.get('fs_map'))
+            new_rank0 = any(gid != self.rank0_gids.get(fscid)
+                            for fscid, gid in rank0_gids.items())
+            if not new_rank0:
+                self.rank0_gids = rank0_gids
                 return
-            for value in gid_state:
-                rank0_gid, state = value
-                if (rank0_gid and rank0_gid != self.prev_rank0_gid and state == 'up:active'):
-                    #the new rank0 MDS is up:active
-                    ua_last_updated = time.monotonic()
-                    if (self.rqtimer and self.rqtimer.is_alive()):
-                        self.rqtimer.cancel()
-                    self.rqtimer = Timer(REREGISTER_TIMER_INTERVAL,
-                                         self.re_register_queries,
-                                         args=(rank0_gid, ua_last_updated,))
-                    self.rqtimer.start()
+            self.ua_last_updated = time.monotonic()
+            # a pending timer checks against the new time when it fires, so
+            # only one timer runs and none is ever canceled
+            if self.rqtimer is None:
+                self.start_rqtimer()
+            self.rank0_gids = rank0_gids
 
-    def re_register_queries(self, rank0_gid, ua_last_updated):
-        #reregister queries if the metrics are the latest. Otherwise reschedule the timer and
-        #wait for the empty metrics
+    def start_rqtimer(self):
+        # called with self.lock held
+        timer = Timer(REREGISTER_TIMER_INTERVAL, self.re_register_queries)
+        timer.start()
+        self.rqtimer = timer
+
+    def re_register_queries(self):
+        # re-register the queries once the metrics are newer than the new
+        # rank 0 MDS. Otherwise reschedule the timer and wait for them.
         with self.lock:
-            if self.mx_last_updated >= ua_last_updated:
+            self.rqtimer = None
+            if not self.user_queries:
+                # nothing to re-register. The new rank 0 MDS drops queries
+                # until it is ready for them, which it is by now, so a query
+                # registered from now on reaches it.
+                return
+            if self.mx_last_updated >= self.ua_last_updated:
                 self.log.debug("reregistering queries...")
                 self.module.reregister_mds_perf_queries()
-                self.prev_rank0_gid = rank0_gid
             else:
-                #reschedule the timer
-                self.rqtimer = Timer(REREGISTER_TIMER_INTERVAL,
-                                     self.re_register_queries, args=(rank0_gid, ua_last_updated,))
-                self.rqtimer.start()
+                self.start_rqtimer()
 
     @staticmethod
-    def get_rank0_mds_gid_state(fsmap):
-        gid_state = []
+    def get_rank0_mds_gids(fsmap):
+        # GID of each file system's up:active rank 0 MDS, by fscid. A
+        # standby-replay MDS that follows rank 0 also has rank 0.
+        rank0_gids = {}  # type: Dict[int, int]
+        rank0_found = False
         for fs in fsmap['filesystems']:
             mds_map = fs['mdsmap']
             if mds_map is not None:
                 for mds_id, mds_status in mds_map['info'].items():
                     if mds_status['rank'] == 0:
-                        gid_state.append([mds_status['gid'], mds_status['state']])
-        if gid_state:
-            return gid_state
-        logger.warn("No rank0 mds in the fsmap")
+                        rank0_found = True
+                        if mds_status['state'] == 'up:active':
+                            rank0_gids[fs['id']] = mds_status['gid']
+        if not rank0_found:
+            logger.warning("No rank0 mds in the fsmap")
+        return rank0_gids
 
     def update_client_meta(self):
         new_updates = {}
@@ -559,6 +574,11 @@ class FSPerfStats(object):
                 QUERY_LAST_REQUEST : datetime.now(),
                 }
             self.user_queries[filter_spec] = user_query
+            # a rank 0 MDS seen since the metrics were last fetched may have
+            # dropped this query: re-register once the metrics catch up
+            if (self.rqtimer is None
+                    and self.ua_last_updated > self.mx_last_updated):
+                self.start_rqtimer()
 
             self.q_cv.notify()
             self.r_cv.wait(5)
