@@ -71,6 +71,16 @@ using namespace std;
 #define MIN_REEXPORT 5  // will automatically reexport
 #define MIN_OFFLOAD 10   // point at which i stop trying, close enough
 
+/* Get the number of ranks that are in, less the drained ranks with no
+ * daemon. Such a rank is in, but it sends no load and gets no replicas.
+ * Rank 0 keeps its daemon when it is drained, so it counts.
+ */
+static unsigned get_num_in_not_drained(const MDSMap &mdsmap)
+{
+  std::set<mds_rank_t> drained;
+  mdsmap.get_drained_down_mds_set(drained);
+  return mdsmap.get_num_in_mds() - drained.size();
+}
 
 int MDBalancer::proc_message(const cref_t<Message> &m)
 {
@@ -152,7 +162,9 @@ void MDBalancer::handle_conf_change(const std::set<std::string>& changed, const 
 
 bool MDBalancer::test_rank_mask(mds_rank_t rank)
 {
-  return bal_rank_mask_bitset.test(rank);
+  // a rank that drains or is drained must not import metadata
+  return bal_rank_mask_bitset.test(rank) &&
+         !mds->mdsmap->is_draining_or_drained(rank);
 }
 
 void MDBalancer::handle_rank_mask(void)
@@ -160,7 +172,6 @@ void MDBalancer::handle_rank_mask(void)
   dout(20) << " start " << dendl;
   mds->mdsmap->update_num_mdss_in_rank_mask_bitset();
   const mds_rank_t whoami = mds->get_nodeid();
-  const mds_rank_t max_mds = mds->mdsmap->get_max_mds();
   std::vector<CDir*> authsubs = mds->mdcache->get_auth_subtrees();
   for (auto &cd : authsubs) {
     if (cd->inode->is_system() || cd->inode->is_root()) {
@@ -179,14 +190,11 @@ void MDBalancer::handle_rank_mask(void)
       continue;
     }
 
-    // not allowed here: send it to the lowest rank of its mask
-    mds_rank_t target = MDS_RANK_NONE;
-    for (mds_rank_t mds_rank = 0; mds_rank < max_mds && mds_rank < MAX_MDS; mds_rank++) {
-      if (rank_mask_bitset.test(mds_rank)) {
-        target = mds_rank;
-        break;
-      }
-    }
+    /* Not allowed here: send it to the lowest rank of its mask that can
+     * take metadata. If each rank of the mask drains or is drained, keep
+     * it here until a rank of the mask can take it.
+     */
+    const mds_rank_t target = mds->mdsmap->get_lowest_import_rank(rank_mask_bitset);
     if (target == MDS_RANK_NONE) {
       continue;
     }
@@ -224,7 +232,10 @@ void MDBalancer::handle_export_pins(void)
     }
     in->check_pin_policy(export_pin);
 
-    if (export_pin >= max_mds) {
+    if (export_pin >= max_mds ||
+        (export_pin >= 0 && mds->mdsmap->is_draining_or_drained(export_pin))) {
+      // MDCache::handle_mdsmap queues the pin again when the rank can
+      // take metadata
       dout(20) << " delay export_pin=" << export_pin << " on " << *in << dendl;
       in->state_clear(CInode::STATE_QUEUEDEXPORTPIN);
       q.erase(cur);
@@ -332,7 +343,8 @@ void MDBalancer::handle_export_pins(void)
       dout(25) << "auth tree " << *cd << " export_pin=" << export_pin << dendl;
 
     if (export_pin >= 0 && export_pin != mds->get_nodeid() &&
-	export_pin < mds->mdsmap->get_max_mds()) {
+	export_pin < mds->mdsmap->get_max_mds() &&
+	!mds->mdsmap->is_draining_or_drained(export_pin)) {
       mdcache->migrator->export_dir(cd, export_pin);
     }
   }
@@ -693,8 +705,11 @@ void MDBalancer::handle_heartbeat(const cref_t<MHeartbeat> &m)
     }
   }
 
-  // Keep the load of every rank, in my mask or not: prep_rebalance() and
-  // mantle_prep_rebalance() index mds_load by rank once it is complete.
+  // Keep the load of every rank, in my mask or not: the test below
+  // compares the size of mds_load with the number of ranks that are in
+  // and not drained, and mantle_prep_rebalance() gives Mantle the load of
+  // each rank.
+  // prep_rebalance() uses only the loads of the ranks of my mask.
   {
     auto em = mds_load.emplace(std::piecewise_construct, std::forward_as_tuple(who), std::forward_as_tuple(m->get_load()));
     if (!em.second) {
@@ -732,7 +747,11 @@ void MDBalancer::handle_heartbeat(const cref_t<MHeartbeat> &m)
 
   if (bal_rank_mask_bitset.any())
   {
-    unsigned cluster_size = mds->get_mds_map()->get_num_in_mds();
+    // wait for the load of each rank that is in, less the drained ranks
+    // with no daemon. A rank that leaves (up:stopping, or up:draining of a
+    // rank other than 0) does not answer the heartbeat, so the balancer
+    // does not run while such a rank is in.
+    unsigned cluster_size = get_num_in_not_drained(*mds->get_mds_map());
     if (mds_load.size() == cluster_size) {
       // let's go!
       //export_empties();  // no!
@@ -942,7 +961,6 @@ void MDBalancer::prep_rebalance(int beat)
       state.targets[rank] = 0.0;
     }
   } else {
-    int cluster_size = mds->get_mds_map()->get_num_in_mds();
     mds_rank_t whoami = mds->get_nodeid();
     rebalance_time = clock::now();
 
@@ -967,11 +985,14 @@ void MDBalancer::prep_rebalance(int beat)
 
     double total_load = 0.0;
     multimap<double,mds_rank_t> load_map;
-    for (mds_rank_t i=mds_rank_t(0); i < mds_rank_t(cluster_size); i++) {
-      if (test_rank_mask(i) == false) {
+    // Use the ranks that sent a load: a drained rank has no daemon.
+    unsigned num_importers = 0;
+    for (auto& [i, load] : mds_load) {
+      // Only the ranks of my mask count. A rank of my mask that drains
+      // counts too: it is an exporter with no target load.
+      if (!bal_rank_mask_bitset.test(i)) {
         continue;
       }
-      mds_load_t& load = mds_load.at(i);
 
       double l = load.mds_load(bal_mode) * load_fac;
       mds_meta_load[i] = l;
@@ -986,16 +1007,18 @@ void MDBalancer::prep_rebalance(int beat)
       total_load += l;
 
       load_map.insert(pair<double,mds_rank_t>( l, i ));
+      if (test_rank_mask(i))
+        ++num_importers;
     }
 
-    if (load_map.empty()) {
-      dout(7) << "no rank of my mask is in the cluster, doing nothing." << dendl;
+    if (num_importers == 0) {
+      dout(7) << "no rank of my mask can import metadata, doing nothing." << dendl;
       return;
     }
 
-    // target load: only the ranks of my mask that are in the cluster
-    // count, a mask may name ranks beyond it
-    target_load = total_load / (double)load_map.size();
+    // target load: only the ranks of my mask that sent a load and can
+    // import metadata count, a mask may name ranks beyond the cluster
+    target_load = total_load / (double)num_importers;
     dout(7) << "my load " << my_load
 	    << "   target " << target_load
 	    << "   total " << total_load
@@ -1034,7 +1057,7 @@ void MDBalancer::prep_rebalance(int beat)
     for (multimap<double,mds_rank_t>::iterator it = load_map.begin();
 	 it != load_map.end();
 	 ++it) {
-      if (it->first < target_load) {
+      if (it->first < target_load && test_rank_mask(it->second)) {
 	dout(15) << "   mds." << it->second << " is importer" << dendl;
 	importers.insert(pair<double,mds_rank_t>(it->first,it->second));
 	importer_set.insert(it->second);
@@ -1131,14 +1154,21 @@ int MDBalancer::mantle_prep_rebalance()
   }
 
   /* prepare for balancing */
-  int cluster_size = mds->get_mds_map()->get_num_in_mds();
   rebalance_time = clock::now();
   mds->mdcache->migrator->clear_export_queue();
+
+  /* Mantle indexes the metrics by rank. A drained rank is in, but it has
+   * no daemon and no load: give it an empty load.
+   */
+  int cluster_size = mds->get_mds_map()->get_num_in_mds();
 
   /* fill in the metrics for each mds by grabbing load struct */
   vector < map<string, double> > metrics (cluster_size);
   for (mds_rank_t i=mds_rank_t(0); i < mds_rank_t(cluster_size); i++) {
-    mds_load_t& load = mds_load.at(i);
+    mds_load_t load;
+    if (auto it = mds_load.find(i); it != mds_load.end()) {
+      load = it->second;
+    }
 
     metrics[i] = {{"auth.meta_load", load.auth.meta_load()},
                   {"all.meta_load", load.all.meta_load()},
@@ -1571,7 +1601,7 @@ void MDBalancer::hit_dir(CDir *dir, int type, double amount)
       if (dir_pop >= bal_replicate_threshold) {
 	// replicate
 	double rdp = dir->pop_me.get(META_POP_IRD).get();
-	rd_adj = rdp / mds->get_mds_map()->get_num_in_mds() - rdp;
+	rd_adj = rdp / get_num_in_not_drained(*mds->get_mds_map()) - rdp;
 	rd_adj /= 2.0;  // temper somewhat
 
 	dout(5) << "replicating dir " << *dir << " pop " << dir_pop << " .. rdp " << rdp << " adj " << rd_adj << dendl;
