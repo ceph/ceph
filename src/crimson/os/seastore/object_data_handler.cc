@@ -45,9 +45,13 @@ void ObjectDataBlock::apply_delta(const ceph::bufferlist &bl) {
   auto biter = bl.begin();
   decltype(delta) deltas;
   decode(deltas, biter);
+  if (deltas.empty()) {
+    return;
+  }
+  auto &bp = get_mutable_bptr();
   for (auto &&d : deltas) {
     auto iter = d.bl.cbegin();
-    iter.copy(d.len, get_bptr().c_str() + d.offset);
+    iter.copy(d.len, bp.c_str() + d.offset);
     modified_region.union_insert(d.offset, d.len);
   }
 }
@@ -267,6 +271,37 @@ ObjectDataHandler::delta_based_overwrite(
   odblock->overwrite(unaligned_offset, std::move(bl));
 }
 
+/**
+ * populate_extent_bptr
+ *
+ * Fill a freshly allocated data extent from the write's bufferlist.
+ *
+ * This copies, and must keep copying: `iter` walks memory owned by the
+ * *caller* of ObjectDataHandler::write().  Taking a bufferlist by value
+ * shares the underlying raws, it does not transfer ownership of the bytes,
+ * so the caller stays free to reuse or overwrite its buffer once the write
+ * has been issued -- the OSD's op bufferlist is owned by the message, and
+ * test harnesses slice their writes out of one long-lived model buffer.
+ *
+ * Adopting the slice here instead (zero-copy) makes the cached extent alias
+ * that memory, and a later caller-side write to it silently rewrites
+ * committed extent data behind seastore's back.  Nothing inside seastore can
+ * detect that: refcounting the raw does not help, because the mutation
+ * happens through the caller's own pointer and never enters the store.
+ *
+ * Zero-copy adoption is only sound when the source memory is owned by
+ * seastore itself and immutable for the extent's lifetime -- see
+ * CachedExtent::rewrite_adopt(), used for extent-to-extent copies.
+ */
+template <typename ExtentRef, typename IterT>
+static void populate_extent_bptr(
+  ExtentRef &extent,
+  IterT &iter)
+{
+  auto ext_len = extent->get_length();
+  iter.copy(ext_len, extent->get_mutable_bptr().c_str());
+}
+
 ObjectDataHandler::write_ret do_zero(
   context_t ctx,
   LBAMapping zero_pos,
@@ -296,7 +331,7 @@ ObjectDataHandler::write_ret do_zero(
     assert(extents.size() == 1);
     auto &extent = extents.back();
     auto iter = data.tailbl->cbegin();
-    iter.copy(extent->get_length(), extent->get_bptr().c_str());
+    populate_extent_bptr(extent, iter);
     zero_pos = co_await ctx.tm.get_pin(ctx.t, *extent
     ).handle_error_interruptible(
       crimson::ct_error::enospc::assert_failure("unexpected enospc"),
@@ -348,7 +383,7 @@ ObjectDataHandler::write_ret do_zero(
     assert(extents.size() == 1);
     auto &extent = extents.back();
     auto iter = data.headbl->cbegin();
-    iter.copy(extent->get_length(), extent->get_bptr().c_str());
+    populate_extent_bptr(extent, iter);
   }
   co_return;
 }
@@ -383,7 +418,7 @@ ObjectDataHandler::clone_ret do_clonerange(
     auto &extent = extents.back();
     assert(overwrite_range.aligned_begin == extent->get_laddr());
     auto iter = data.headbl->cbegin();
-    iter.copy(extent->get_length(), extent->get_bptr().c_str());
+    populate_extent_bptr(extent, iter);
     auto mapping = co_await ctx.tm.get_pin(ctx.t, *extent
     ).handle_error_interruptible(
       crimson::ct_error::enoent::assert_failure("unexpected enospc"),
@@ -439,7 +474,7 @@ ObjectDataHandler::clone_ret do_clonerange(
     assert((overwrite_range.aligned_end - ctx.tm.get_block_size()
       ).checked_to_laddr() == extent->get_laddr());
     auto iter = data.tailbl->cbegin();
-    iter.copy(extent->get_length(), extent->get_bptr().c_str());
+    populate_extent_bptr(extent, iter);
   }
 }
 
@@ -480,7 +515,7 @@ ObjectDataHandler::write_ret do_write(
 	  extent->get_laddr(),
 	  off);
       }
-      iter.copy(extent->get_length(), extent->get_bptr().c_str());
+      populate_extent_bptr(extent, iter);
       off = (off + extent->get_length()).checked_to_laddr();
       left -= extent->get_length();
     }
@@ -705,7 +740,7 @@ ObjectDataHandler::merge_into_mapping(
       bl.append_zero(overwrite_range.unaligned_len);
     }
     auto iter = bl.cbegin();
-    auto &ptr = maybe_indirect_extent.extent->get_bptr();
+    auto &ptr = maybe_indirect_extent.extent->get_mutable_bptr();
     iter.copy(bl.length(), ptr.c_str() + offset);
   });
 }
@@ -770,7 +805,7 @@ ObjectDataHandler::merge_into_pending_edge(
 	    extent_len_t>(edge_mapping.get_key())
 	: 0;
     auto iter = bl.cbegin();
-    auto &ptr = maybe_indirect_extent.extent->get_bptr();
+    auto &ptr = maybe_indirect_extent.extent->get_mutable_bptr();
     iter.copy(bl.length(), ptr.c_str() + offset);
     if (edge == edge_t::LEFT) {
       auto new_begin = edge_mapping.get_key() + edge_mapping.get_length();
