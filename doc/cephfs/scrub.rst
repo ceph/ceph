@@ -4,6 +4,10 @@
 Ceph File System Scrub
 ======================
 
+.. meta::
+   :description: Start a CephFS forward scrub with ceph tell on MDS rank 0, check its status, pause, resume or abort it, repair the damage it reports, evaluate strays and dump stray content.
+   :ceph-page-type: procedure
+
 CephFS provides the cluster admin (operator) to check consistency of a file system
 via a set of scrub commands. Scrub can be classified into two parts:
 

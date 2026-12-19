@@ -2,6 +2,10 @@
  Ceph File System I/O Path
 ===========================
 
+.. meta::
+   :description: How a CephFS client reads and writes file data: it gets read and write capabilities from the MDS, cache and buffer capabilities when it alone has the file open, then accesses RADOS directly.
+   :ceph-page-type: concept
+
 All file data in CephFS is stored as RADOS objects. CephFS clients can directly
 access RADOS to operate on file data. MDS only handles metadata operations.
 

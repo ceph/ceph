@@ -2,6 +2,10 @@
 LazyIO
 ======
 
+.. meta::
+   :description: Enable CephFS LazyIO, which relaxes cache coherency for HPC workloads and risks silent data corruption, with a client option, a kernel mount option or libcephfs, then propagate and synchronize data.
+   :ceph-page-type: procedure
+
 .. warning::
    LazyIO relaxes CephFS cache coherency. Applications might read stale data,
    and overlapping writes from different clients can produce undefined

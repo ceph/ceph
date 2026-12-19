@@ -1,6 +1,11 @@
 ==================================
 CephFS Dynamic Metadata Management
 ==================================
+
+.. meta::
+   :description: How CephFS spreads metadata across a cluster of MDS daemons with dynamic subtree partitioning, and the messages and journal entries that move a subtree from one MDS to another.
+   :ceph-page-type: concept
+
 Metadata operations usually take up more than 50 percent of all
 file system operations. Also the metadata scales in a more complex
 fashion when compared to scaling storage (which in turn scales I/O

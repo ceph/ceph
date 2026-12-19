@@ -1,6 +1,11 @@
 =================================
 CephFS Distributed Metadata Cache
 =================================
+
+.. meta::
+   :description: How the MDS acts as a distributed metadata cache for CephFS: client capabilities and their revocation, client metadata requests, distributed locks, and the authoritative MDS for each inode.
+   :ceph-page-type: concept
+
 While the data for inodes in a Ceph file system is stored in RADOS and
 accessed by the clients directly, inode metadata and directory
 information is managed by the Ceph metadata server (MDS). The MDS's

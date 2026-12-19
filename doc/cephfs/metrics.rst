@@ -3,6 +3,10 @@
 Metrics
 =======
 
+.. meta::
+   :description: The CephFS client, MDS rank and subvolume metrics exported as labeled perf counters, with their types and meanings, and how to read them with the counter dump command.
+   :ceph-page-type: reference
+
 CephFS uses :ref:`Perf Counters` to track metrics. The counters can be labeled (:ref:`Labeled Perf Counters`).
 
 Client Metrics

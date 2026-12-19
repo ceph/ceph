@@ -3,6 +3,10 @@
 Ceph file system client eviction
 ================================
 
+.. meta::
+   :description: Evict an unresponsive CephFS client by hand, see when the MDS evicts clients automatically, let an evicted client reconnect or remove it from the OSD blocklist, and make blocklisting less strict.
+   :ceph-page-type: procedure
+
 When a file system client is unresponsive or otherwise misbehaving, it
 may be necessary to forcibly terminate its access to the file system.  This
 process is called *eviction*.

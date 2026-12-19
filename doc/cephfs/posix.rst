@@ -2,6 +2,10 @@
  Differences from POSIX
 ========================
 
+.. meta::
+   :description: How CephFS departs from POSIX semantics: LazyIO, write atomicity, sparse files, shared mmap, atime, when other hosts see a change, fsync errors, appends from several hosts and file locks.
+   :ceph-page-type: concept
+
 CephFS aims to adhere to POSIX semantics wherever possible.  For
 example, in contrast to many other common network file systems like
 NFS, CephFS maintains strong cache coherency across clients.  The goal
