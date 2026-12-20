@@ -154,6 +154,7 @@ CephFS Concepts
     LazyIO <lazyio>
     Directory fragmentation <dirfrags>
     Multiple active MDS daemons <multimds>
+    Several MDS daemons in one process <colocated-ranks>
     Snapshots <snapshots>
     fscrypt <fscrypt>
 

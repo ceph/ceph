@@ -5,6 +5,14 @@
   blocklisted: it used to be a fixed 30 minutes, which stays the default, and 0
   now means no limit. The first such reconnect is always allowed.
 
+* CephFS: A ``ceph-mds`` process can run several MDS daemons with the new
+  developer option ``mds_instances`` (default 1). The extra daemons are named
+  ``<id>.1``, ``<id>.2``, ... and need their own keys. Exports between ranks of
+  the same process hand the metadata over in memory and journal less, and
+  ``mds_process_cache_memory_limit`` sets one cache budget for the process.
+  Failing one of these daemons restarts it alone; a crash of the process takes
+  all its ranks down. See doc/cephfs/colocated-ranks.rst.
+
 * RBD: The ``schedule_time`` field in the output of
   ``rbd mirror snapshot schedule status`` and
   ``rbd trash purge schedule status`` has been renamed to
