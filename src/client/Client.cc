@@ -1212,6 +1212,11 @@ void Client::_fragmap_remove_non_leaves(Inode *in)
       in->fragmap.erase(p++);
     else
       ++p;
+  for (auto p = in->frag_repmap.begin(); p != in->frag_repmap.end(); )
+    if (!in->dirfragtree.is_leaf(p->first))
+      p = in->frag_repmap.erase(p);
+    else
+      ++p;
 }
 
 void Client::_fragmap_remove_stopped_mds(Inode *in, mds_rank_t mds)
@@ -1221,6 +1226,14 @@ void Client::_fragmap_remove_stopped_mds(Inode *in, mds_rank_t mds)
       in->fragmap.erase(p++);
     else
       ++p;
+  for (auto p = in->frag_repmap.begin(); p != in->frag_repmap.end(); ) {
+    auto& ranks = p->second;
+    std::erase(ranks, mds);
+    if (ranks.empty())
+      p = in->frag_repmap.erase(p);
+    else
+      ++p;
+  }
 }
 
 Inode * Client::add_update_inode(InodeStat *st, utime_t from,
@@ -2202,6 +2215,8 @@ mds_rank_t Client::choose_target_mds(MetaRequest *req, Inode** phash_diri)
           auto& repmap = repmapit->second;
           auto r = ceph::util::generate_random_number<uint64_t>(0, repmap.size()-1);
           mds = repmap.at(r);
+          if (phash_diri)
+            *phash_diri = in;
         }
       } else {
         auto it = in->fragmap.find(fg);
