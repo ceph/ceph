@@ -510,9 +510,15 @@ class TestDeferredCapsMultiRank(DeferredCapsTestCase):
         let a second failover defer them again.
         """
         files = self._write_files(self.mount_b, 'p', 20)
+        # open before the export: after it, rank 0 keeps replicas and can
+        # answer the holder's lookups with caps of its own, and the opens
+        # never reach rank 1. Rank 1 gets the holder's caps with the export.
+        self._hold_open(self.mount_a, files)
         self._pin('p', 1)
         self._wait_subtrees([('/p', 1)], rank=1, path='/p')
-        self._hold_open(self.mount_a, files)
+        self.wait_until_true(
+            lambda: (self._session(self.mount_a, rank=1) or {}).get('num_caps', 0) >= len(files),
+            timeout=60)
         self._anchor_opens(rank=1)
         self._failover(rank=1)
         self.assertGreaterEqual(self._cache_perf(rank=1)['deferred_caps'], len(files))
