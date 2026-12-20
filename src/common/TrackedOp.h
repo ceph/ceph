@@ -45,7 +45,9 @@ class OpHistoryServiceThread : public Thread
 private:
   std::list<std::pair<utime_t, TrackedOpRef>> _external_queue;
   OpHistory* _ophistory;
-  mutable ceph::spinlock queue_spinlock;
+  // not a spinlock: under valgrind a spinning thread can keep the holder
+  // from running for minutes
+  ceph::mutex queue_lock = ceph::make_mutex("OpHistoryServiceThread::queue_lock");
   bool _break_thread;
 public:
   explicit OpHistoryServiceThread(OpHistory* parent)
@@ -54,9 +56,8 @@ public:
 
   void break_thread();
   void insert_op(const utime_t& now, TrackedOpRef op) {
-    queue_spinlock.lock();
+    std::lock_guard l(queue_lock);
     _external_queue.emplace_back(now, op);
-    queue_spinlock.unlock();
   }
 
   void *entry() override;
