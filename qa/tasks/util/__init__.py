@@ -17,6 +17,10 @@ def get_remote(ctx, cluster, service_type, service_id):
     try:
         (remote,) = ctx.cluster.only(_is_instance).remotes.keys()
     except ValueError:
+        # <id>.<n> is an extra MDS daemon of the ceph-mds of role mds.<id>
+        base, _, n = str(service_id).rpartition('.')
+        if service_type == 'mds' and n.isdigit() and base:
+            return get_remote(ctx, cluster, service_type, base)
         raise KeyError("Service {0}.{1}.{2} not found".format(cluster,
                                                               service_type,
                                                               service_id))

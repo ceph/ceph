@@ -76,6 +76,19 @@ def generate_caps(type_):
         yield capability
 
 
+def mds_instance_ids(config, id_):
+    """
+    The MDS daemons that the ceph-mds of role mds.<id_> runs: <id_>, then
+    <id_>.1 ... with mds_instances > 1.
+    """
+    n = 1
+    conf = config.get('conf', {})
+    for section in ('global', 'mds', f'mds.{id_}'):
+        for key in ('mds instances', 'mds_instances'):
+            n = int(conf.get(section, {}).get(key, n))
+    return [id_] + [f'{id_}.{i}' for i in range(1, n)]
+
+
 def update_archive_setting(ctx, key, value):
     """
     Add logs directory to job's info log file
@@ -1236,26 +1249,27 @@ def cluster(ctx, config):
     for remote, roles_for_host in mdss.remotes.items():
         for role in teuthology.cluster_roles_of_type(roles_for_host, 'mds',
                                                      cluster_name):
-            _, _, id_ = teuthology.split_role(role)
-            mds_dir = DATA_PATH.format(
-                type_='mds', cluster=cluster_name, id_=id_)
-            remote.run(
-                args=[
-                    'sudo',
-                    'mkdir',
-                    '-p',
-                    mds_dir,
-                    run.Raw('&&'),
-                    *authtool,
-                    '--create-keyring',
-                    '--gen-key',
-                    '--name=mds.{id}'.format(id=id_),
-                    mds_dir + '/keyring',
-                ],
-            )
-            remote.run(args=[
-                'sudo', 'chown', '-R', 'ceph:ceph', mds_dir
-            ])
+            _, _, role_id = teuthology.split_role(role)
+            for id_ in mds_instance_ids(config, role_id):
+                mds_dir = DATA_PATH.format(
+                    type_='mds', cluster=cluster_name, id_=id_)
+                remote.run(
+                    args=[
+                        'sudo',
+                        'mkdir',
+                        '-p',
+                        mds_dir,
+                        run.Raw('&&'),
+                        *authtool,
+                        '--create-keyring',
+                        '--gen-key',
+                        '--name=mds.{id}'.format(id=id_),
+                        mds_dir + '/keyring',
+                    ],
+                )
+                remote.run(args=[
+                    'sudo', 'chown', '-R', 'ceph:ceph', mds_dir
+                ])
 
     log.info('Running mkfs on osd nodes...')
 
@@ -1432,17 +1446,21 @@ def cluster(ctx, config):
             if type_ == 'mgr' and config.get('skip_mgr_daemons', False):
                 continue
             for role in teuthology.cluster_roles_of_type(roles_for_host, type_, cluster_name):
-                _, _, id_ = teuthology.split_role(role)
-                data = remote.read_file(
-                    os.path.join(
-                        DATA_PATH.format(
-                            type_=type_, id_=id_, cluster=cluster_name),
-                        'keyring',
-                    ),
-                    sudo=True,
-                )
-                keys.append((type_, id_, data))
-                keys_fp.write(data)
+                _, _, role_id = teuthology.split_role(role)
+                ids = [role_id]
+                if type_ == 'mds':
+                    ids = mds_instance_ids(config, role_id)
+                for id_ in ids:
+                    data = remote.read_file(
+                        os.path.join(
+                            DATA_PATH.format(
+                                type_=type_, id_=id_, cluster=cluster_name),
+                            'keyring',
+                        ),
+                        sudo=True,
+                    )
+                    keys.append((type_, id_, data))
+                    keys_fp.write(data)
 
     log.info('Adding keys to all mons...')
     writes = mons.run(
