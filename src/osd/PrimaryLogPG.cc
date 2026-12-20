@@ -7829,15 +7829,15 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 	    ctx->delta_stats.num_whiteouts--;
 	  if (coi.is_cache_pinned())
 	    ctx->delta_stats.num_objects_pinned--;
+	  // prepare_transaction() fills in the version after the ops ran
 	  ctx->log.push_back(
-	    pg_log_entry_t(pg_log_entry_t::DELETE, coid, ctx->at_version,
+	    pg_log_entry_t(pg_log_entry_t::DELETE, coid, eversion_t(),
 			   coi.version, 0, osd_reqid_t(), ctx->mtime, 0));
 	  t->add_obc(cobc);
 	  t->remove(coid);
 	  t->update_snaps(coid, std::move(old_snaps), std::set<snapid_t>());
 	  cobc->obs.exists = false;
 	  coi = object_info_t(coid);
-	  ctx->at_version.version++;
 	}
 	ss.clones.clear();
 	ss.clone_overlap.clear();
@@ -9725,6 +9725,11 @@ int PrimaryLogPG::prepare_transaction(OpContext *ctx)
   if (ctx->op->may_write() || ctx->op->may_cache()) {
     // an EC CALL can yield in do_osd_ops, so take the version after it
     ctx->at_version = get_next_version();
+    // entries the ops logged themselves (remove-clones) come first
+    for (auto& e : ctx->log) {
+      e.version = ctx->at_version;
+      ctx->at_version.version++;
+    }
     dout(10) << __func__ << " av " << ctx->at_version << dendl;
   }
   if (result < 0) {
