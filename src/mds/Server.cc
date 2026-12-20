@@ -7198,6 +7198,7 @@ struct Server::FileMigrate {
   bool precopying = false;
   bool precopied = false;
   bool precopy_failed = false;
+  std::vector<bool> precopy_wrote;  // heads the precopy put in the target
   uint64_t seen_change_attr = 0;
   utime_t seen_mtime;
   uint64_t seen_size = 0;
@@ -7735,12 +7736,33 @@ void Server::_file_migrate_copy_step(std::shared_ptr<FileMigrate> fm,
   } else {
     op.remove();  // no head: the last clone just has to be made
   }
+  const bool copies_head = src == CEPH_NOSNAP && head;
   auto fin = new C_OnFinisher(
-    new C_IO_Wrapper(mds, new LambdaContext([this, fm, i, k](int r) {
+    new C_IO_Wrapper(mds, new LambdaContext([this, fm, i, k, copies_head, oid,
+                                             snapc](int r) {
       ceph_assert(g_conf().get_val<int64_t>("mds_kill_file_migrate_at") != 1);
       if (fm->whole && (r == 0 || r == -ENOENT) &&
           k < fm->objects[i].clones.size()) {
         _file_migrate_copy_step(fm, i, k + 1);
+        return;
+      }
+      if (copies_head && fm->precopying && r == 0) {
+        if (fm->precopy_wrote.size() <= i)
+          fm->precopy_wrote.resize(i + 1);
+        fm->precopy_wrote[i] = true;
+      }
+      if (r == -ENOENT && copies_head && !fm->precopying &&
+          i < fm->precopy_wrote.size() && fm->precopy_wrote[i]) {
+        // gone since the precopy (a punched hole): so must the copy be, or
+        // the old data would come back
+        ObjectOperation rm;
+        rm.remove();
+        mds->objecter->mutate(oid, OSDMap::file_to_object_locator(fm->to), rm,
+                              snapc, ceph::real_clock::now(), 0,
+                              new C_OnFinisher(new C_IO_Wrapper(mds,
+                                new LambdaContext([this, fm](int r) {
+                                  _file_migrate_op_finish(fm, r == -ENOENT ? 0 : r);
+                                })), mds->finisher));
         return;
       }
       _file_migrate_op_finish(fm, r);
