@@ -14,6 +14,7 @@
 #include <thread>
 #include <atomic>
 #include <mutex>
+#include <condition_variable>
 #include <boost/algorithm/string.hpp>
 #include <boost/functional/hash.hpp>
 #include <boost/lockfree/queue.hpp>
@@ -546,9 +547,6 @@ typedef std::
         ConnectionList;
 typedef boost::lockfree::queue<message_wrapper_t*, boost::lockfree::fixed_sized<true>> MessageQueue;
 
-// Bound the extra delay before the manager picks up newly queued messages.
-constexpr auto max_kafka_idle_sleep = std::chrono::milliseconds(100);
-
 class Manager {
 public:
   const size_t max_connections;
@@ -556,7 +554,7 @@ public:
   const size_t max_queue;
 private:
   std::atomic<size_t> connection_count;
-  bool stopped;
+  std::atomic<bool> stopped;
   int read_timeout_ms;
   ConnectionList connections;
   MessageQueue messages;
@@ -564,6 +562,8 @@ private:
   std::atomic<size_t> dequeued;
   CephContext* const cct;
   mutable std::mutex connections_lock;
+  std::mutex work_lock;
+  std::condition_variable work_available;
   std::thread runner;
 
   // TODO use rd_kafka_produce_batch for better performance
@@ -662,7 +662,6 @@ private:
 
   void run() noexcept {
     ceph_pthread_setname("kafka_manager");
-    auto idle_sleep = std::chrono::milliseconds::zero();
     while (!stopped) {
 
       // publish all messages in the queue
@@ -680,6 +679,7 @@ private:
       }
 
       const auto read_timeout = cct->_conf->rgw_kafka_sleep_timeout;
+      bool has_pending_replies = false;
       // loop over all connections to read acks
       for (;conn_it != end_it;) {
         
@@ -697,23 +697,20 @@ private:
         }
 
         reply_count += rd_kafka_poll(conn->producer, read_timeout);
+        has_pending_replies |= rd_kafka_outq_len(conn->producer) > 0;
 
         // just increment the iterator
         ++conn_it;
       }
-      // sleep if no messages were received or published across all connection
-      if (send_count == 0 && reply_count == 0) {
-        const auto base_sleep = std::max(
-            std::chrono::milliseconds(1),
+      // Keep polling while deliveries are outstanding. Otherwise wait for new
+      // work, with a timeout to periodically check connections for idleness.
+      if (send_count == 0 && reply_count == 0 && !has_pending_replies) {
+        const auto idle_timeout = std::max(std::chrono::milliseconds(1),
             std::chrono::milliseconds(read_timeout) * 3);
-        const auto sleep_time = std::max(idle_sleep, base_sleep);
-        const auto max_idle_sleep = std::max(
-            base_sleep, max_kafka_idle_sleep);
-
-        std::this_thread::sleep_for(sleep_time);
-        idle_sleep = std::min(sleep_time * 2, max_idle_sleep);
-      } else {
-        idle_sleep = std::chrono::milliseconds::zero();
+        std::unique_lock lock(work_lock);
+        work_available.wait_for(lock, idle_timeout, [this] {
+          return stopped || !messages.empty();
+        });
       }
     }
   }
@@ -721,6 +718,18 @@ private:
   // used in the dtor for message cleanup
   static void delete_message(const message_wrapper_t* message) {
     delete message;
+  }
+
+  bool enqueue(message_wrapper_t* message) {
+    {
+      // Synchronize the push with the wait predicate to avoid missed wakeups.
+      std::lock_guard lock(work_lock);
+      if (!messages.push(message)) {
+        return false;
+      }
+    }
+    work_available.notify_one();
+    return true;
   }
 
 public:
@@ -752,7 +761,11 @@ public:
 
   // stop the main thread
   void stop() {
-    stopped = true;
+    {
+      std::lock_guard lock(work_lock);
+      stopped = true;
+    }
+    work_available.notify_all();
   }
 
   // connect to a broker, or reuse an existing connection if already connected
@@ -897,7 +910,7 @@ public:
     }
     auto message_wrapper =
         std::make_unique<message_wrapper_t>(conn_id, topic, message, nullptr);
-    if (messages.push(message_wrapper.get())) {
+    if (enqueue(message_wrapper.get())) {
       std::ignore = message_wrapper.release();
       ++queued;
       return 0;
@@ -914,7 +927,7 @@ public:
     }
     auto message_wrapper =
         std::make_unique<message_wrapper_t>(conn_id, topic, message, cb);
-    if (messages.push(message_wrapper.get())) {
+    if (enqueue(message_wrapper.get())) {
       std::ignore = message_wrapper.release();
       ++queued;
       return 0;
@@ -925,7 +938,7 @@ public:
   // dtor wait for thread to stop
   // then connection are cleaned-up
   ~Manager() {
-    stopped = true;
+    stop();
     runner.join();
     messages.consume_all(delete_message);
     std::for_each(connections.begin(), connections.end(), [](auto& conn_pair) {
