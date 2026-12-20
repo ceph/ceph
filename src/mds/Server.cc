@@ -1846,7 +1846,7 @@ void Server::update_required_client_features()
 
 void Server::reconnect_gather_finish()
 {
-  dout(7) << "reconnect_gather_finish.  failed on " << failed_reconnects << " clients" << dendl;
+  dout(1) << "reconnect_gather_finish.  failed on " << failed_reconnects << " clients" << dendl;
   ceph_assert(reconnect_done);
 
   if (!mds->snapclient->is_synced()) {
