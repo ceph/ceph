@@ -120,6 +120,22 @@
 * RGW: The default value of ``rgw_rest_conn_ip_fail_timeout_secs`` changed
   from ``2`` to ``30`` seconds.
 
+* OSD: When autotuning caches, BlueStore no longer returns all free TCMalloc
+  memory to the OS at once every ``osd_memory_cache_resize_interval``. Doing so
+  held TCMalloc's page heap lock, which blocks memory allocation in every OSD
+  thread, for up to tens of milliseconds each second on busy OSDs. Free memory
+  is now released in ``osd_memory_release_chunk_bytes`` pieces with
+  ``osd_memory_release_chunk_pause_us`` between them, and at most
+  ``osd_memory_release_max_bytes`` (default 256 MiB) per interval unless mapped
+  memory is above ``osd_memory_target``. While the memory in use is well below
+  ``osd_memory_target``, free memory up to
+  ``osd_memory_release_free_reserve_ratio`` (default 5%) of
+  ``osd_memory_target``, at most 512 MiB, is kept for reuse; less is kept as the
+  memory in use approaches the target, and none once the caches fill it, so
+  kept memory never takes the OSD above its target. To restore the previous
+  behavior, set both ``osd_memory_release_free_reserve_ratio`` and
+  ``osd_memory_release_max_bytes`` to 0.
+
 * RGW: RGW can now return free TCMalloc memory to the OS periodically. It is
   off by default. Set ``rgw_heap_release_interval`` to a number of seconds to
   enable it. ``rgw_heap_release_bytes`` (64 MiB by default) sets how much it

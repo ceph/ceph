@@ -14,6 +14,10 @@
  */
 
 #include "PriorityCache.h"
+
+#include <algorithm>
+#include <thread>
+
 #include "common/dout.h"
 #include "perfglue/heap_profiler.h"
 
@@ -66,12 +70,106 @@ namespace PriorityCache
     return val;
   }
 
+  // a - b, or 0 when b >= a.  The heap figures are read one after another
+  // while other threads allocate and free, so they need not be consistent
+  // with each other, and unsigned subtraction must not wrap around.
+  static uint64_t sub_or_zero(uint64_t a, uint64_t b)
+  {
+    return a > b ? a - b : 0;
+  }
+
+  // A numeric allocator property, or 0 if the allocator does not report it.
+  static uint64_t get_heap_property(const char *property)
+  {
+    size_t value = 0;
+    ceph_heap_get_numeric_property(property, &value);
+    return value;
+  }
+
+  // Asks the allocator to release bytes_to_release bytes in chunks, stopping
+  // early once free memory is down to free_to_keep, and returns the free
+  // memory left.
+  //
+  // The loop is bounded by the bytes requested rather than by what free
+  // memory appears to do, since other threads allocate and free
+  // concurrently.  tcmalloc releases whole spans: a request may release more
+  // than asked, and the excess is credited against later requests, which
+  // then release nothing.  Over a run of requests tcmalloc releases their sum
+  // minus the credit it started with plus the credit it ends with, so at most
+  // bytes_to_release plus one span.  A single span larger than the chunk is
+  // still released in one request, with the page heap lock held throughout;
+  // chunking cannot split it.
+  static uint64_t release_in_chunks(const HeapReleaseParams& params,
+                                    uint64_t bytes_to_release,
+                                    uint64_t free_to_keep)
+  {
+    uint64_t chunk = bytes_to_release;
+    if (params.chunk_bytes > 0) {
+      chunk = std::min(std::max(params.chunk_bytes, MIN_RELEASE_CHUNK),
+                       bytes_to_release);
+    }
+
+    uint64_t free_bytes = 0;
+    uint64_t requested_bytes = 0;
+    while (requested_bytes < bytes_to_release) {
+      uint64_t request_bytes = std::min(chunk,
+                                        bytes_to_release - requested_bytes);
+      ceph_heap_release_to_system(request_bytes);
+      requested_bytes += request_bytes;
+
+      free_bytes = get_heap_property("tcmalloc.pageheap_free_bytes");
+      if (free_bytes <= free_to_keep || requested_bytes >= bytes_to_release) {
+        break;
+      }
+      // Let threads waiting for the page heap lock get it before the next
+      // chunk; tcmalloc's spinlock is not fair, so without a pause the
+      // releasing thread just takes it again.  Pause after every chunk but
+      // the last: whether a request held the lock for long cannot be told
+      // reliably from the outside, and the pauses add at most
+      // (bytes_to_release / chunk - 1) * pause to this background thread.
+      if (params.pause.count() > 0) {
+        std::this_thread::sleep_for(params.pause);
+      }
+    }
+    return free_bytes;
+  }
+
+  uint64_t get_free_to_keep(const HeapReleaseParams& params, uint64_t target,
+                            uint64_t in_use)
+  {
+    uint64_t max_free_kept = std::min(
+      static_cast<uint64_t>(params.free_reserve_ratio * target),
+      MAX_FREE_RESERVE);
+    // Free memory may not fill the last max_free_kept below the target: if
+    // it did, mapped memory would reach the target, the autotuner would stop
+    // growing the caches, and the free memory would keep their space.
+    uint64_t cache_growth_margin = max_free_kept;
+    uint64_t headroom = sub_or_zero(target, in_use + cache_growth_margin);
+    return std::min(headroom, max_free_kept);
+  }
+
+  uint64_t get_bytes_to_release(const HeapReleaseParams& params,
+                                uint64_t target, uint64_t mapped,
+                                uint64_t free_bytes, uint64_t free_to_keep)
+  {
+    uint64_t excess_free = sub_or_zero(free_bytes, free_to_keep);
+    if (params.max_bytes == 0) {
+      return excess_free;
+    }
+    // Above the target, release at least the excess: otherwise the
+    // autotuner keeps shrinking the caches each interval while the free
+    // memory, not the caches, is what holds mapped memory above the target.
+    uint64_t overshoot = sub_or_zero(mapped, target);
+    return std::min(excess_free, std::max(params.max_bytes, overshoot));
+  }
+
   Manager::Manager(CephContext *c,
                    uint64_t min,
                    uint64_t max,
                    uint64_t target,
                    bool reserve_extra,
-		   const std::string& name) :
+		   const std::string& name,
+                   const HeapReleaseParams& release_params) :
       cct(c),
       caches{},
       min_mem(min),
@@ -79,7 +177,8 @@ namespace PriorityCache
       target_mem(target),
       tuned_mem(min),
       reserve_extra(reserve_extra),
-      name(name.empty() ? "prioritycache" : name)
+      name(name.empty() ? "prioritycache" : name),
+      release_params(release_params)
   {
     PerfCountersBuilder b(cct, this->name, MallocStats::M_FIRST, MallocStats::M_LAST);
 
@@ -122,7 +221,7 @@ namespace PriorityCache
     size_t unmapped = 0;
     uint64_t mapped = 0;
 
-    ceph_heap_release_free_memory();
+    release_free_memory();
     ceph_heap_get_numeric_property("generic.heap_size", &heap_size);
     ceph_heap_get_numeric_property("tcmalloc.pageheap_unmapped_bytes", &unmapped);
     mapped = heap_size - unmapped;
@@ -155,6 +254,40 @@ namespace PriorityCache
     logger->set(MallocStats::M_UNMAPPED_BYTES, unmapped);
     logger->set(MallocStats::M_HEAP_BYTES, heap_size);
     logger->set(MallocStats::M_CACHE_BYTES, new_size);
+  }
+
+  // Gives free heap memory back to the OS as HeapReleaseParams describes.
+  void Manager::release_free_memory()
+  {
+    if (release_params.release_all_at_once()) {
+      ceph_heap_release_free_memory();
+      return;
+    }
+
+    uint64_t free_bytes = get_heap_property("tcmalloc.pageheap_free_bytes");
+    uint64_t mapped = sub_or_zero(
+      get_heap_property("generic.heap_size"),
+      get_heap_property("tcmalloc.pageheap_unmapped_bytes"));
+    uint64_t in_use = sub_or_zero(mapped, free_bytes);
+    uint64_t free_to_keep = get_free_to_keep(release_params, target_mem,
+                                             in_use);
+    uint64_t bytes_to_release = get_bytes_to_release(release_params,
+                                                     target_mem, mapped,
+                                                     free_bytes, free_to_keep);
+    // Usually nothing is released below the target, and the page heap lock
+    // is not taken.
+    uint64_t free_after = free_bytes;
+    if (bytes_to_release > 0) {
+      free_after = release_in_chunks(release_params, bytes_to_release,
+                                     free_to_keep);
+    }
+
+    ldout(cct, 5) << __func__
+                  << " in use: " << in_use
+                  << " free: " << free_bytes
+                  << " free to keep: " << free_to_keep
+                  << " bytes to release: " << bytes_to_release
+                  << " free after: " << free_after << dendl;
   }
 
   void Manager::insert(const std::string& name, std::shared_ptr<PriCache> c,

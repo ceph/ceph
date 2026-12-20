@@ -4402,6 +4402,78 @@ options:
   default: 1
   see_also:
   - bluestore_cache_autotune
+- name: osd_memory_release_free_reserve_ratio
+  type: float
+  level: advanced
+  desc: Fraction of osd_memory_target, up to 512 MiB, that may stay free in the
+    TCMalloc page heap instead of being released to the OS when caches are resized.
+  long_desc: Each osd_memory_cache_resize_interval the OSD gives free heap memory
+    back to the OS. While the memory in use is well below osd_memory_target, free
+    memory up to this fraction of osd_memory_target (at most 512 MiB) is kept for
+    reuse, which avoids releasing and then faulting the same memory back in under
+    a steady load. Kept memory counts as mapped, so it never takes the OSD above
+    osd_memory_target. As the memory in use approaches osd_memory_target less is
+    kept, so that the caches can grow into the space, and an OSD whose caches fill
+    its target keeps none. Setting both this and osd_memory_release_max_bytes to 0
+    restores the previous behavior of releasing all free memory at once on every
+    resize; that mode ignores osd_memory_release_chunk_bytes and
+    osd_memory_release_chunk_pause_us.
+  default: 0.05
+  see_also:
+  - osd_memory_target
+  - osd_memory_release_max_bytes
+  - osd_memory_cache_resize_interval
+  min: 0
+  max: 1
+  flags:
+  - runtime
+- name: osd_memory_release_max_bytes
+  type: size
+  level: advanced
+  desc: Maximum amount of free heap memory released to the OS per cache resize
+  long_desc: 0 means no limit. When mapped memory is above osd_memory_target, at
+    least the excess is released even if it is larger. Setting both this and
+    osd_memory_release_free_reserve_ratio to 0 restores the previous behavior of
+    releasing all free memory at once on every resize, without chunking. To release
+    all free memory but in chunks, set osd_memory_release_free_reserve_ratio to 0
+    and this to a large value.
+  default: 256_M
+  see_also:
+  - osd_memory_release_free_reserve_ratio
+  - osd_memory_release_chunk_bytes
+  flags:
+  - runtime
+- name: osd_memory_release_chunk_bytes
+  type: size
+  level: dev
+  desc: Release free heap memory to the OS in pieces of this size
+  long_desc: TCMalloc holds its page heap lock, which blocks allocations in all
+    threads, for the whole of each release. Releasing in pieces with
+    osd_memory_release_chunk_pause_us between them lets other threads take the
+    lock between pieces. TCMalloc releases whole free spans, so a single free span
+    larger than a piece is still released at once. 0 releases in a single piece;
+    smaller non-zero values are raised to 1 MiB.
+  default: 8_M
+  see_also:
+  - osd_memory_release_chunk_pause_us
+  flags:
+  - runtime
+- name: osd_memory_release_chunk_pause_us
+  type: uint
+  level: dev
+  desc: Pause in microseconds between pieces of a free heap memory release
+  long_desc: Gives threads waiting for the TCMalloc page heap lock a chance to take
+    it between pieces. TCMalloc's lock is not fair, so without a pause the releasing
+    thread usually reacquires it immediately. The pause follows every piece but
+    the last, so a release pauses once less than the number of pieces it is split
+    into (the amount to release divided by the piece size).
+  default: 100
+  see_also:
+  - osd_memory_release_chunk_bytes
+  min: 0
+  max: 10000
+  flags:
+  - runtime
 - name: memstore_device_bytes
   type: size
   level: advanced

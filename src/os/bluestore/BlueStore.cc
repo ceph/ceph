@@ -1612,6 +1612,20 @@ uint64_t BlueStore::MempoolThread::MetaCache::_sum_bins(uint32_t start, uint32_t
 #undef dout_context
 #define dout_context store->cct
 
+static PriorityCache::HeapReleaseParams heap_release_params(CephContext *cct)
+{
+  PriorityCache::HeapReleaseParams p;
+  p.free_reserve_ratio =
+    cct->_conf.get_val<double>("osd_memory_release_free_reserve_ratio");
+  p.max_bytes =
+    cct->_conf.get_val<Option::size_t>("osd_memory_release_max_bytes");
+  p.chunk_bytes =
+    cct->_conf.get_val<Option::size_t>("osd_memory_release_chunk_bytes");
+  p.pause = std::chrono::microseconds(
+    cct->_conf.get_val<uint64_t>("osd_memory_release_chunk_pause_us"));
+  return p;
+}
+
 void *BlueStore::MempoolThread::entry()
 {
   std::unique_lock l{lock};
@@ -1635,7 +1649,8 @@ void *BlueStore::MempoolThread::entry()
   binned_kv_onode_cache = store->db->get_priority_cache(PREFIX_OBJ);
   if (store->cache_autotune && binned_kv_cache != nullptr) {
     pcm = std::make_shared<PriorityCache::Manager>(
-        store->cct, min, max, target, true, "bluestore-pricache");
+        store->cct, min, max, target, true, "bluestore-pricache",
+        heap_release_params(store->cct));
     pcm->insert("kv", binned_kv_cache, true);
     pcm->insert("meta", meta_cache, true);
     pcm->insert("data", data_cache, true);
@@ -1869,10 +1884,16 @@ void BlueStore::MempoolThread::_update_cache_settings()
   pcm->set_target_memory(target);
   pcm->set_min_memory(min);
   pcm->set_max_memory(max);
+  auto release = heap_release_params(store->cct);
+  pcm->set_heap_release_params(release);
 
   dout(5) << __func__  << " updated pcm target: " << target
                 << " pcm min: " << min
                 << " pcm max: " << max
+                << " release free reserve ratio: " << release.free_reserve_ratio
+                << " release max: " << release.max_bytes
+                << " chunk: " << release.chunk_bytes
+                << " pause: " << release.pause.count() << "us"
                 << dendl;
 }
 
@@ -1983,6 +2004,10 @@ std::vector<std::string> BlueStore::get_tracked_keys() const noexcept
     "osd_memory_base"s,
     "osd_memory_cache_min"s,
     "osd_memory_expected_fragmentation"s,
+    "osd_memory_release_free_reserve_ratio"s,
+    "osd_memory_release_max_bytes"s,
+    "osd_memory_release_chunk_bytes"s,
+    "osd_memory_release_chunk_pause_us"s,
     "bluestore_cache_autotune"s,
     "bluestore_cache_autotune_interval"s,
     "bluestore_cache_age_bin_interval"s,
@@ -2092,7 +2117,11 @@ void BlueStore::handle_conf_change(const ConfigProxy& conf,
   if (changed.count("osd_memory_target") ||
       changed.count("osd_memory_base") ||
       changed.count("osd_memory_cache_min") ||
-      changed.count("osd_memory_expected_fragmentation")) {
+      changed.count("osd_memory_expected_fragmentation") ||
+      changed.count("osd_memory_release_free_reserve_ratio") ||
+      changed.count("osd_memory_release_max_bytes") ||
+      changed.count("osd_memory_release_chunk_bytes") ||
+      changed.count("osd_memory_release_chunk_pause_us")) {
     _update_osd_memory_options();
   }
   if (changed.count("bluestore_allocator_lookup_policy")) {

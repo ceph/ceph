@@ -264,6 +264,27 @@ split by bytes held also applies when ``bluestore_cache_autotune`` is disabled.
 
 .. confval:: bluestore_cache_data_shard_weighted
 
+Each time it resizes the caches, BlueStore also returns free heap memory to
+the OS. TCMalloc blocks memory allocation in every OSD thread while it does
+this, so BlueStore releases free memory in pieces with a short pause between
+them, and releases at most a limited amount per resize unless mapped memory is
+above ``osd_memory_target``. While the memory in use is well below
+``osd_memory_target``, it also keeps some free memory for reuse instead of
+releasing it: up to ``osd_memory_release_free_reserve_ratio`` of
+``osd_memory_target``, and at most 512 MiB. Kept memory counts as mapped memory,
+so it never takes the OSD above ``osd_memory_target``. As the memory in use
+approaches ``osd_memory_target`` less free memory is kept, so that the caches can
+grow into the space, and an OSD whose caches fill its target keeps none. Setting
+both ``osd_memory_release_free_reserve_ratio`` and
+``osd_memory_release_max_bytes`` to 0 releases all free memory at once on every
+resize, as earlier releases did; in that mode the chunk size and pause are not
+used.
+
+.. confval:: osd_memory_release_free_reserve_ratio
+.. confval:: osd_memory_release_max_bytes
+.. confval:: osd_memory_release_chunk_bytes
+.. confval:: osd_memory_release_chunk_pause_us
+
 
 Manual Cache Sizing
 ===================
