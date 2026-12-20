@@ -4019,6 +4019,7 @@ void CInode::maybe_finish_clientrange_removal()
   bool was_wanted = wants_open_file_table();
   clientrange_removal_pending = false;
   update_open_file_table(was_wanted);
+  mdcache->open_file_table.notify_clientwriteable(this);
 }
 
 // =============================================
