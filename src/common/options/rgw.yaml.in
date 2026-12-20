@@ -5565,6 +5565,68 @@ options:
   default: true
   services:
   - rgw
+- name: rgw_s3vector_index_max_small_fragments_per_million
+  type: uint
+  level: advanced
+  desc: Extra small Lance fragments tolerated per 1,000,000 rows before COMPACT triggers
+  long_desc: Scales the small-fragment compaction threshold with table size so that large
+    tables compact LESS often. rgw_s3vector_index_max_small_fragments is an absolute floor;
+    the effective threshold is the larger of that floor and this value multiplied by the
+    table's row count divided by 1,000,000. Each COMPACT remaps the whole vector index, an
+    O(rows) rewrite whose cost grows with the table, while the per-fragment cost of a
+    PutVectors stays tiny, so allowing more small fragments to accumulate on a big table
+    trades a negligible query/put cost for far fewer expensive compactions. Below about one
+    million rows the absolute floor dominates, so small tables keep their previous behaviour.
+    Set to 0 to keep a flat absolute threshold (no scaling). Has no effect when
+    rgw_s3vector_index_max_small_fragments is 0 (the trigger is then disabled entirely).
+  default: 100
+  min: 0
+  services:
+  - rgw
+- name: rgw_s3vector_index_compact_cooldown_seconds
+  type: uint
+  level: advanced
+  desc: Suppress discretionary COMPACT for this many seconds after a long COMPACT
+  long_desc: A COMPACT whose wall time reaches rgw_s3vector_index_compact_cooldown_long_ms is
+    treated as an expensive O(rows) index remap. For this many seconds afterwards the
+    background worker skips the discretionary compaction paths (the piggy-back COMPACT, the
+    FRAGMENT_COMPACT tier, and the compact-before-rebuild step) for that index, so two
+    expensive remaps do not run back to back. Correctness-driven delete compactions
+    (DELETE_COMPACT / DELETE_MERGE_COMPACT) are never suppressed. Set to 0 to disable the
+    cooldown.
+  default: 300
+  min: 0
+  services:
+  - rgw
+- name: rgw_s3vector_index_compact_cooldown_long_ms
+  type: uint
+  level: advanced
+  desc: Wall time (milliseconds) at which a COMPACT counts as "long" for the cooldown
+  long_desc: A COMPACT that takes at least this many milliseconds opens the cooldown window
+    controlled by rgw_s3vector_index_compact_cooldown_seconds. Faster compactions (small
+    tables, little to merge) do not open a cooldown, so cheap fragment hygiene is never
+    delayed. Only meaningful when rgw_s3vector_index_compact_cooldown_seconds is non-zero.
+  default: 10000
+  min: 0
+  services:
+  - rgw
+- name: rgw_s3vector_index_prune_retention_seconds
+  type: uint
+  level: advanced
+  desc: Minimum age of an old table version that PRUNE may delete, in seconds
+  long_desc: After a COMPACT the superseded fragment files survive on disk as an old MVCC
+    version until PRUNE removes them. By default lancedb keeps every version for 7 days, so
+    disk is reclaimed only with a 7-day lag. S3 Vectors has no time-travel feature, so that
+    long retention is pure cost. This option passes an explicit older_than to the prune
+    action (lancedb_table_optimize_with_action) so versions older than this many seconds are
+    removed promptly, bounding disk amplification. It must stay above zero to protect readers
+    and in-flight compactions that still reference a recent version; the prune never deletes
+    unverified (possibly in-progress) files. Set to 0 to keep the lancedb default (7-day)
+    retention.
+  default: 3600
+  min: 0
+  services:
+  - rgw
 - name: rgw_s3vector_malloc_trim
   type: bool
   level: advanced

@@ -65,6 +65,16 @@ enum {
   l_rgw_s3v_bg_lock_lost,
   l_rgw_s3v_bg_lock_refresh_fail,
   l_rgw_s3v_bg_lock_bucket_load_fail,
+  // Per-tier operation wall-time (add_time_avg: sum + count ⇒ average and rate).
+  // Each measures the LanceDB call for one maintenance primitive, so an operator can
+  // see which tier dominates background cost as a table grows (growth model §4/§5).
+  l_rgw_s3v_bg_t_rebuild,
+  l_rgw_s3v_bg_t_retrain,
+  l_rgw_s3v_bg_t_compact,
+  l_rgw_s3v_bg_t_prune,
+  l_rgw_s3v_bg_t_append,
+  l_rgw_s3v_bg_t_merge,
+  l_rgw_s3v_bg_t_key_refresh,
   l_rgw_s3v_bg_last,
 };
 
@@ -251,6 +261,12 @@ private:
   // Protected by pending_mutex.
   std::unordered_map<table_name_t, int64_t,
                      boost::hash<table_name_t>> last_memory_alert_epoch_;
+  // Per-table epoch (seconds) until which discretionary compaction is suppressed after a
+  // long COMPACT (an O(rows) index remap). 0 / absent = no active cooldown. Protected by
+  // pending_mutex. See growth model §6-2 ("compact less at scale") and
+  // rgw_s3vector_index_compact_cooldown_seconds.
+  std::unordered_map<table_name_t, int64_t,
+                     boost::hash<table_name_t>> compact_cooldown_until_;
   // guards both `active_locks` together (updated as a pair when a build
   // starts/ends). A short-held plain mutex — never held across I/O.
   std::mutex active_builds_mutex;
@@ -955,8 +971,13 @@ private:
     const char* columns[] = {data_field};
     char* error_message = nullptr;
 
+    const auto _t_start = ceph::coarse_mono_clock::now();
     const LanceDBError result = lancedb_table_create_vector_index(
         table, columns, 1, index_type, &vec_config, &error_message);
+    if (perf_counters_) {
+      perf_counters_->tinc(l_rgw_s3v_bg_t_rebuild,
+                           ceph::coarse_mono_clock::now() - _t_start);
+    }
 
     if (result != LANCEDB_SUCCESS) {
       const bool permanent = (result == LANCEDB_LANCE ||
@@ -983,7 +1004,19 @@ private:
       opts.num_indices_to_merge = num_segments;
     }
     char* error_message = nullptr;
+    // Route the wall-time to the matching per-tier perf counter (RETRAIN / APPEND / MERGE).
+    int perf_id = -1;
+    switch (mode) {
+      case LANCEDB_REINDEX_RETRAIN: perf_id = l_rgw_s3v_bg_t_retrain; break;
+      case LANCEDB_REINDEX_APPEND:  perf_id = l_rgw_s3v_bg_t_append;  break;
+      case LANCEDB_REINDEX_MERGE:   perf_id = l_rgw_s3v_bg_t_merge;   break;
+      default: break;
+    }
+    const auto _t_start = ceph::coarse_mono_clock::now();
     const LanceDBError result = lancedb_table_optimize_indices(table, &opts, &error_message);
+    if (perf_counters_ && perf_id >= 0) {
+      perf_counters_->tinc(perf_id, ceph::coarse_mono_clock::now() - _t_start);
+    }
     if (result != LANCEDB_SUCCESS) {
       const bool permanent = (result == LANCEDB_LANCE ||
                               result == LANCEDB_INVALID_INPUT ||
@@ -1028,7 +1061,12 @@ private:
     opts.index_names = names;
     opts.num_index_names = 1;
     char* error_message = nullptr;
+    const auto _t_start = ceph::coarse_mono_clock::now();
     const LanceDBError result = lancedb_table_optimize_indices(table, &opts, &error_message);
+    if (perf_counters_) {
+      perf_counters_->tinc(l_rgw_s3v_bg_t_key_refresh,
+                           ceph::coarse_mono_clock::now() - _t_start);
+    }
     if (result != LANCEDB_SUCCESS) {
       ldpp_dout(this, 1) << "WARNING: s3vectors key index refresh failed (error_code=" << result
           << "): " << (error_message ? error_message : "unknown") << dendl;
@@ -1041,10 +1079,17 @@ private:
   // Run COMPACT to remove tombstoned fragment files left by delete operations.
   // Returns 0 on success, -EIO on failure (non-fatal: ghost rows remain but
   // are not a correctness issue, only a performance one).
-  int run_compact_table(LanceDBTable* table) {
+  // When `tn` is given and the compaction turns out to be "long" (growth model §6-2),
+  // open a cooldown window for that table so the discretionary compaction paths back off.
+  int run_compact_table(LanceDBTable* table, const table_name_t* tn = nullptr) {
     char* error_message = nullptr;
+    const auto _t_start = ceph::coarse_mono_clock::now();
     const LanceDBError result = lancedb_table_optimize(
         table, LANCEDB_OPTIMIZE_COMPACT, &error_message);
+    const auto _elapsed = ceph::coarse_mono_clock::now() - _t_start;
+    if (perf_counters_) {
+      perf_counters_->tinc(l_rgw_s3v_bg_t_compact, _elapsed);
+    }
     if (result != LANCEDB_SUCCESS) {
       ldpp_dout(this, 1) << "WARNING: lancedb_table_optimize(COMPACT) failed"
           << " (error_code=" << result << "): "
@@ -1052,28 +1097,74 @@ private:
       lancedb_free_string(error_message);
       return -EIO;
     }
+    // Record a cooldown window after an expensive (O(rows) remap) COMPACT so the router
+    // does not immediately compact the same table again.
+    if (tn) {
+      const uint64_t cooldown_sec =
+          cct->_conf.get_val<uint64_t>("rgw_s3vector_index_compact_cooldown_seconds");
+      const uint64_t long_ms =
+          cct->_conf.get_val<uint64_t>("rgw_s3vector_index_compact_cooldown_long_ms");
+      const int64_t dur_ms =
+          std::chrono::duration_cast<std::chrono::milliseconds>(_elapsed).count();
+      if (cooldown_sec > 0 &&
+          tier::compact_is_long(dur_ms, static_cast<int64_t>(long_ms))) {
+        const int64_t until = ceph::coarse_real_clock::to_time_t(
+                                  ceph::coarse_real_clock::now()) +
+                              static_cast<int64_t>(cooldown_sec);
+        std::lock_guard lg(pending_mutex);
+        compact_cooldown_until_[*tn] = until;
+        ldpp_dout(this, 10) << "INFO: COMPACT took " << dur_ms
+            << " ms (>= " << long_ms << "); discretionary compaction for this index "
+            << "on cooldown for " << cooldown_sec << "s" << dendl;
+      }
+    }
     return 0;
   }
 
   // Run PRUNE to delete old MVCC versions.  COMPACT writes a new version but the
   // previous version's fragment files survive on disk until PRUNE removes them.
-  // NOTE: lancedb-c's LANCEDB_OPTIMIZE_PRUNE passes older_than=None, which lancedb
-  // (0.33, table/optimize.rs) resolves to a 7-DAY retention.  So this call only
-  // removes versions older than 7 days; it does NOT reclaim the version COMPACT has
-  // just superseded.  Disk is therefore reclaimed with a 7-day lag until lancedb-c
-  // exposes an older_than parameter (follow-up, see the s3vector tier handoff doc).
-  // Non-fatal: a PRUNE failure leaves old files on disk but does not affect
-  // correctness or search performance.
+  // The default lancedb PRUNE keeps every version for 7 DAYS, so disk is reclaimed with a
+  // 7-day lag.  S3 Vectors has no time-travel, so that retention is pure cost; we therefore
+  // pass an explicit older_than (rgw_s3vector_index_prune_retention_seconds, default 1 h) via
+  // lancedb_table_optimize_with_action() so superseded versions are reclaimed promptly while
+  // still protecting recent versions and in-flight readers (delete_unverified stays false).
+  // A retention of 0 keeps the lancedb default (7-day) behaviour.  Non-fatal: a PRUNE failure
+  // leaves old files on disk but does not affect correctness or search performance.
   int run_prune_table(LanceDBTable* table) {
+    const uint64_t retention_sec =
+        cct->_conf.get_val<uint64_t>("rgw_s3vector_index_prune_retention_seconds");
+
+    LanceDBOptimizeConfig config = {};
+    config.action = LANCEDB_OPTIMIZE_PRUNE;
+    if (retention_sec > 0) {
+      config.prune.set_fields |= LANCEDB_PRUNE_OLDER_THAN;
+      // seconds → nanoseconds, guarding against overflow of int64_t.
+      config.prune.older_than_nanos =
+          static_cast<int64_t>(retention_sec) * 1000000000LL;
+    }
+    // delete_unverified is left 0 (false): never delete files newer than lancedb's safety
+    // margin for in-progress transactions.
+
+    LanceDBOptimizeStats stats = {};
     char* error_message = nullptr;
-    const LanceDBError result = lancedb_table_optimize(
-        table, LANCEDB_OPTIMIZE_PRUNE, &error_message);
+    const auto _t_start = ceph::coarse_mono_clock::now();
+    const LanceDBError result = lancedb_table_optimize_with_action(
+        table, &config, &stats, &error_message);
+    if (perf_counters_) {
+      perf_counters_->tinc(l_rgw_s3v_bg_t_prune,
+                           ceph::coarse_mono_clock::now() - _t_start);
+    }
     if (result != LANCEDB_SUCCESS) {
-      ldpp_dout(this, 1) << "WARNING: lancedb_table_optimize(PRUNE) failed"
+      ldpp_dout(this, 1) << "WARNING: lancedb_table_optimize_with_action(PRUNE) failed"
           << " (error_code=" << result << "): "
           << (error_message ? error_message : "unknown") << dendl;
       lancedb_free_string(error_message);
       return -EIO;
+    }
+    if (stats.has_prune) {
+      ldpp_dout(this, 10) << "INFO: PRUNE removed " << stats.prune.old_versions
+          << " old version(s), " << stats.prune.bytes_removed << " bytes (older_than="
+          << retention_sec << "s)" << dendl;
     }
     return 0;
   }
@@ -1180,6 +1271,7 @@ private:
     const double drift_retrain_threshold = cct->_conf.get_val<double>("rgw_s3vector_index_drift_retrain_ratio");
     const double drift_rebuild_threshold = cct->_conf.get_val<double>("rgw_s3vector_index_drift_rebuild_ratio");
     const uint64_t max_small_fragments   = cct->_conf.get_val<uint64_t>("rgw_s3vector_index_max_small_fragments");
+    const uint64_t max_small_frags_per_million = cct->_conf.get_val<uint64_t>("rgw_s3vector_index_max_small_fragments_per_million");
     const uint64_t memory_ceiling_mb     = cct->_conf.get_val<uint64_t>("rgw_s3vector_index_memory_ceiling_mb");
     const uint64_t key_refresh_rows      = cct->_conf.get_val<uint64_t>("rgw_s3vector_index_key_refresh_rows");
     const bool compact_before_rebuild    = cct->_conf.get_val<bool>("rgw_s3vector_index_compact_before_rebuild");
@@ -1309,9 +1401,31 @@ private:
     if (max_small_fragments > 0) {
       small_fragments = get_small_fragment_count(table);
     }
-    const bool fragment_trigger = small_fragments >= 0 &&
+    // Scale the threshold with table size so large tables compact LESS often (growth
+    // model §6-2): each COMPACT is an O(rows) index remap, while an extra small fragment
+    // costs a PutVectors ~0.13 ms. The absolute value is a floor.
+    const uint64_t effective_max_small_fragments =
+        tier::effective_max_small_fragments(max_small_fragments, total_rows_int,
+                                            max_small_frags_per_million);
+    // Discretionary compaction is suppressed for a while after a long (expensive) COMPACT.
+    // Gating via fragment_trigger covers all three discretionary paths at once (the
+    // FRAGMENT_COMPACT tier, the piggy-back COMPACT, and compact-before-rebuild), none of
+    // which should run during the cooldown. DELETE tiers do not depend on fragment_trigger.
+    int64_t compact_cooldown_until = 0;
+    {
+      std::lock_guard lg(pending_mutex);
+      if (auto it = compact_cooldown_until_.find(table_name);
+          it != compact_cooldown_until_.end()) {
+        compact_cooldown_until = it->second;
+      }
+    }
+    const int64_t now_epoch_for_cooldown =
+        ceph::coarse_real_clock::to_time_t(ceph::coarse_real_clock::now());
+    const bool compact_on_cooldown =
+        tier::in_compact_cooldown(now_epoch_for_cooldown, compact_cooldown_until);
+    const bool fragment_trigger = small_fragments >= 0 && !compact_on_cooldown &&
         tier::small_fragment_trigger(static_cast<uint64_t>(small_fragments),
-                                     max_small_fragments);
+                                     effective_max_small_fragments);
 
     // Key-index lag trigger (only read when the feature is enabled).
     int64_t key_uncovered = -1;
@@ -1591,7 +1705,7 @@ private:
         build_ret = tier::run_delete_merge_compact(
             [&] { return run_optimize_indices(table, LANCEDB_REINDEX_MERGE,
                                               static_cast<int>(num_segments)); },
-            [&] { return run_compact_table(table); },
+            [&] { return run_compact_table(table, &table_name); },
             [&] { return run_prune_table(table); },
             [&](int merge_ret) {
               ldpp_dout(this, 1) << "WARNING: s3vectors MERGE failed (ret=" << merge_ret
@@ -1600,10 +1714,10 @@ private:
             });
         break;
       case RebuildTier::DELETE_COMPACT:
-        build_ret = run_compact_table(table);
+        build_ret = run_compact_table(table, &table_name);
         if (build_ret == 0)
-          run_prune_table(table);  // best-effort: only removes versions older than the
-                                   // 7-day lancedb default retention (see run_prune_table)
+          run_prune_table(table);  // best-effort: removes versions older than
+                                   // rgw_s3vector_index_prune_retention_seconds (see run_prune_table)
         break;
 
       case RebuildTier::DRIFT_REBUILD:
@@ -1612,8 +1726,8 @@ private:
         if (tier::should_compact_before_rebuild(tier, fragment_trigger, compact_before_rebuild)) {
           ldpp_dout(this, 1) << "INFO: COMPACT before DRIFT_REBUILD for " << bucket_name << "."
               << index_name << " (small_fragments=" << small_fragments << " >= "
-              << max_small_fragments << ")" << dendl;
-          if (run_compact_table(table) == 0) {
+              << effective_max_small_fragments << ")" << dendl;
+          if (run_compact_table(table, &table_name) == 0) {
             compacted_first = true;
             run_prune_table(table);
             if (tier_label) {
@@ -1647,7 +1761,7 @@ private:
 
       case RebuildTier::INSERT_APPEND:
         // COMPACT is NOT run here unconditionally: it rewrites the tail fragment every
-        // cycle (write amplification; old files are kept for the 7-day PRUNE retention).
+        // cycle (write amplification; old files are reclaimed by the PRUNE retention).
         // The small-fragment trigger is honoured by the piggy-back step below.
         build_ret = run_optimize_indices(table, LANCEDB_REINDEX_APPEND);
         break;
@@ -1655,7 +1769,7 @@ private:
       case RebuildTier::FRAGMENT_COMPACT:
         // I/O hygiene: merge many small fragment files into fewer large ones.
         // No index change — only the data layer is reorganised.
-        build_ret = run_compact_table(table);
+        build_ret = run_compact_table(table, &table_name);
         if (build_ret == 0)
           run_prune_table(table);
         break;
@@ -1682,9 +1796,9 @@ private:
       ldpp_dout(this, 1) << "INFO: piggy-back COMPACT after tier=" << tier::tier_name(tier)
           << " for " << bucket_name << "." << index_name
           << " (small_fragments=" << small_fragments
-          << " >= " << max_small_fragments << ")" << dendl;
-      if (run_compact_table(table) == 0) {
-        run_prune_table(table);  // best-effort, 7-day retention (see run_prune_table)
+          << " >= " << effective_max_small_fragments << ")" << dendl;
+      if (run_compact_table(table, &table_name) == 0) {
+        run_prune_table(table);  // best-effort (see run_prune_table)
         if (tier_label) {
           *tier_label += "+COMPACT";
         }
@@ -2497,6 +2611,21 @@ public:
                         "Distributed lock refresh failures (transient)");
     pcb.add_u64_counter(l_rgw_s3v_bg_lock_bucket_load_fail, "lock_bucket_load_fail",
                         "Lock-storage bucket load failures that blocked a rebuild (major)");
+    // Per-tier operation durations (avg = sum/count; both are scraped).
+    pcb.add_time_avg(l_rgw_s3v_bg_t_rebuild, "tier_rebuild_time",
+                     "Wall time of a full vector-index build (INSERT_REBUILD / DRIFT_REBUILD)");
+    pcb.add_time_avg(l_rgw_s3v_bg_t_retrain, "tier_retrain_time",
+                     "Wall time of a DRIFT_RETRAIN (k-means re-run)");
+    pcb.add_time_avg(l_rgw_s3v_bg_t_compact, "tier_compact_time",
+                     "Wall time of a COMPACT (fragment merge + O(rows) index remap)");
+    pcb.add_time_avg(l_rgw_s3v_bg_t_prune, "tier_prune_time",
+                     "Wall time of a PRUNE (old-version removal)");
+    pcb.add_time_avg(l_rgw_s3v_bg_t_append, "tier_append_time",
+                     "Wall time of an INSERT_APPEND (index delta segment)");
+    pcb.add_time_avg(l_rgw_s3v_bg_t_merge, "tier_merge_time",
+                     "Wall time of a SEGMENT_MERGE / delete MERGE");
+    pcb.add_time_avg(l_rgw_s3v_bg_t_key_refresh, "tier_key_refresh_time",
+                     "Wall time of a key (BTREE) index refresh");
     perf_counters_ = pcb.create_perf_counters();
     cct->get_perfcounters_collection()->add(perf_counters_);
   }

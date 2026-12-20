@@ -307,8 +307,11 @@ TEST(S3VectorTierPiggyback, NeverWithoutFragmentTrigger) {
 }
 
 TEST(S3VectorTierPiggyback, RunsAfterTiersThatDoNotCompact) {
+  // DRIFT_RETRAIN is intentionally excluded (growth model §6-3): it keeps the
+  // fragment→index mapping, so pairing it with a COMPACT only drags the system's
+  // largest remap behind a 1-2 s retrain for no benefit.
   for (auto t : {RebuildTier::INSERT_APPEND, RebuildTier::SEGMENT_MERGE,
-                 RebuildTier::DRIFT_REBUILD, RebuildTier::DRIFT_RETRAIN,
+                 RebuildTier::DRIFT_REBUILD,
                  RebuildTier::INSERT_REBUILD}) {
     EXPECT_TRUE(should_piggyback_compact(t, true)) << tier_name(t);
   }
@@ -319,6 +322,50 @@ TEST(S3VectorTierPiggyback, NotForTiersThatAlreadyCompact) {
                  RebuildTier::FRAGMENT_COMPACT}) {
     EXPECT_FALSE(should_piggyback_compact(t, true)) << tier_name(t);
   }
+}
+
+// Growth model §6-3: stop the piggy-back COMPACT after DRIFT_RETRAIN.
+TEST(S3VectorTierPiggyback, NotForDriftRetrain) {
+  EXPECT_FALSE(should_piggyback_compact(RebuildTier::DRIFT_RETRAIN, true));
+  EXPECT_FALSE(should_piggyback_compact(RebuildTier::DRIFT_RETRAIN, false));
+}
+
+// ---- scale-relative small-fragment threshold (§6-2: compact less at scale) ------
+
+TEST(S3VectorTierScaleFragments, AbsoluteFloorBelowOneMillion) {
+  // per_million term is below the floor until ~1M rows, so small tables are unchanged.
+  EXPECT_EQ(100u, effective_max_small_fragments(100, 0, 100));
+  EXPECT_EQ(100u, effective_max_small_fragments(100, 500000, 100));   // 50 < 100
+  EXPECT_EQ(100u, effective_max_small_fragments(100, 1000000, 100));  // 100 == floor
+}
+
+TEST(S3VectorTierScaleFragments, GrowsWithTableSize) {
+  EXPECT_EQ(200u,  effective_max_small_fragments(100, 2000000, 100));   // 2M → 200
+  EXPECT_EQ(1000u, effective_max_small_fragments(100, 10000000, 100));  // 10M → 1000
+}
+
+TEST(S3VectorTierScaleFragments, DisabledKnobsKeepLegacyBehaviour) {
+  EXPECT_EQ(100u, effective_max_small_fragments(100, 10000000, 0));  // per_million=0 → flat
+  EXPECT_EQ(0u,   effective_max_small_fragments(0, 10000000, 100));  // base=0 → disabled
+  // base=0 must never be re-enabled by the relative term.
+  EXPECT_FALSE(small_fragment_trigger(5000, effective_max_small_fragments(0, 10000000, 100)));
+}
+
+// ---- compaction cooldown after a long COMPACT (§6-2) ----------------------------
+
+TEST(S3VectorTierCompactCooldown, LongCompactDetection) {
+  EXPECT_TRUE(compact_is_long(10000, 10000));   // at threshold
+  EXPECT_TRUE(compact_is_long(60000, 10000));
+  EXPECT_FALSE(compact_is_long(9999, 10000));
+  EXPECT_FALSE(compact_is_long(60000, 0));       // long_ms=0 disables
+}
+
+TEST(S3VectorTierCompactCooldown, WindowOpenAndElapsed) {
+  const int64_t now = 1000;
+  EXPECT_FALSE(in_compact_cooldown(now, 0));       // no window
+  EXPECT_TRUE(in_compact_cooldown(now, 1300));     // now < until
+  EXPECT_FALSE(in_compact_cooldown(now, 1000));    // now == until → elapsed
+  EXPECT_FALSE(in_compact_cooldown(now, 900));     // past
 }
 
 // Steady-ingest model: every cycle PutVectors adds small fragments and leaves

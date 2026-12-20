@@ -10,6 +10,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <optional>
 
@@ -148,11 +149,57 @@ inline bool small_fragment_trigger(uint64_t num_small_fragments,
   return max_small_fragments > 0 && num_small_fragments >= max_small_fragments;
 }
 
+// Scale-relative small-fragment threshold (growth model §6-2: "compact LESS at scale").
+// `base` is an absolute floor; above it the number of tolerated small fragments grows
+// with the table size, so a large table — where each COMPACT is an O(N) index remap —
+// compacts LESS often. The per-fragment PutVectors cost is tiny (~0.13 ms) while the
+// compaction cost grows with N, so letting fragments accumulate on big tables is the
+// intended trade. per_million is the extra small fragments tolerated per 1,000,000 rows.
+//   base == 0        → feature disabled (returns 0 so small_fragment_trigger stays off),
+//   per_million == 0 → flat absolute threshold (returns base, i.e. legacy behaviour),
+//   otherwise        → max(base, per_million * total_rows / 1e6).
+inline uint64_t effective_max_small_fragments(uint64_t base, uint64_t total_rows,
+                                              uint64_t per_million) {
+  if (base == 0) {
+    return 0;  // trigger disabled; relative scaling must never re-enable it
+  }
+  if (per_million == 0) {
+    return base;
+  }
+  const uint64_t relative = per_million * total_rows / 1000000ULL;
+  return std::max(base, relative);
+}
+
+// Compaction cooldown (growth model §6-2). A COMPACT that took a long time is an O(N)
+// index remap; running another discretionary compaction right after it roughly doubles
+// that cost for little benefit (fragments tolerate accumulation; queries barely feel
+// fragment count on a warm cache). compact_is_long() decides whether a just-finished
+// compaction was expensive enough to open a cooldown window; in_compact_cooldown()
+// reports whether that window is still open. Correctness-driven DELETE tiers are never
+// gated by this — only the discretionary paths (piggy-back, FRAGMENT_COMPACT, and
+// compact-before-rebuild, all keyed off fragment_trigger).
+//   long_ms <= 0 → no compaction is ever considered "long" (cooldown never opens).
+inline bool compact_is_long(int64_t duration_ms, int64_t long_ms) {
+  return long_ms > 0 && duration_ms >= long_ms;
+}
+
+// cooldown_until_epoch == 0 (or in the past) means no active cooldown.
+inline bool in_compact_cooldown(int64_t now_epoch, int64_t cooldown_until_epoch) {
+  return cooldown_until_epoch > 0 && now_epoch < cooldown_until_epoch;
+}
+
 // Piggy-back COMPACT. Under a steady PutVectors workload insert_trigger is true on
 // every cycle, so FRAGMENT_COMPACT (last in priority) can never be selected on its own.
 // To keep the number of small fragments bounded, every tier that does not compact by
 // itself runs COMPACT(+PRUNE) after it succeeds, but only when the small-fragment
 // trigger is set. Tiers that always compact (DELETE_*, FRAGMENT_COMPACT) are excluded.
+//
+// DRIFT_RETRAIN is also excluded (growth model §6-3): a RETRAIN keeps the fragment→index
+// mapping, so it gains nothing from being paired with a COMPACT, yet piggy-backing one
+// attaches the system's single largest remap (measured up to 355 s @10M) to a 1–2 s
+// retrain. Fragments it leaves are handled by the next cycle's FRAGMENT_COMPACT / piggy-
+// back under the (now scale-relative) threshold instead. This is the biggest single
+// expected background-cost win in the model.
 inline bool should_piggyback_compact(RebuildTier t, bool fragment_trigger) {
   if (!fragment_trigger) {
     return false;
@@ -162,6 +209,7 @@ inline bool should_piggyback_compact(RebuildTier t, bool fragment_trigger) {
     case RebuildTier::DELETE_MERGE_COMPACT:
     case RebuildTier::FRAGMENT_COMPACT:
     case RebuildTier::KEY_REFRESH:
+    case RebuildTier::DRIFT_RETRAIN:
       return false;
     default:
       return true;
