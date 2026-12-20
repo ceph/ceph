@@ -1,0 +1,12 @@
+overrides:
+  ceph:
+    cephfs:
+      max_mds: 3
+tasks:
+- exec:
+    mon.a:
+      - ceph fs set cephfs balance_automate true
+- workunit:
+    clients:
+      client.0:
+        - suites/fsstress.sh

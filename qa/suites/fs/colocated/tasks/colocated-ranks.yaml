@@ -1,0 +1,12 @@
+overrides:
+  ceph:
+    log-ignorelist:
+      - MDS_CLIENTS_LAGGY
+      - MDS_SLOW_REQUEST
+      - slow request
+      - evicting unresponsive client
+tasks:
+- cephfs_test_runner:
+    fail_on_skip: false
+    modules:
+      - tasks.cephfs.test_colocated_ranks
