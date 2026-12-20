@@ -16,6 +16,7 @@
 #ifndef SNAPMAPPER_H
 #define SNAPMAPPER_H
 
+#include <atomic>
 #include <cstring>
 #include <map>
 #include <set>
@@ -202,19 +203,37 @@ public:
 
     std::vector<std::tuple<int64_t, snapid_t, uint32_t, shard_id_t>> stray;
 
+    /// if set (by another thread) while run() is walking the keys, run()
+    /// stops early, and sets 'aborted'
+    const std::atomic<bool>* abort_requested;
+    /// true if run() stopped before scanning all the mapping keys: 'stray'
+    /// may then be incomplete
+    bool aborted{false};
+
     Scrubber(
       CephContext *cct,
       ObjectStore *store,
       ObjectStore::CollectionHandle& ch,
       ghobject_t mapping_hoid,
-      ghobject_t purged_snaps_hoid)
+      ghobject_t purged_snaps_hoid,
+      const std::atomic<bool>* abort_requested = nullptr)
       : cct(cct),
 	store(store),
 	ch(ch),
 	mapping_hoid(mapping_hoid),
-	purged_snaps_hoid(purged_snaps_hoid) {}
+	purged_snaps_hoid(purged_snaps_hoid),
+	abort_requested(abort_requested) {}
 
     void run();
+
+  private:
+    bool should_abort() {
+      if (abort_requested &&
+	  abort_requested->load(std::memory_order_relaxed)) {
+	aborted = true;
+      }
+      return aborted;
+    }
   };
 #endif
 
