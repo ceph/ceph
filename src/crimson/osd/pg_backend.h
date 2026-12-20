@@ -425,12 +425,17 @@ public:
     ceph::os::Transaction& trans,
     osd_op_params_t& osd_op_params,
     object_stat_sum_t& delta_stats);
-  interruptible_future<> omap_remove_range(
+  using omap_remove_ertr = crimson::errorator<crimson::ct_error::enoent>;
+  using omap_remove_iertr =
+    ::crimson::interruptible::interruptible_errorator<
+      ::crimson::osd::IOInterruptCondition,
+      omap_remove_ertr>;
+  omap_remove_iertr::future<> omap_remove_range(
     ObjectState& os,
     const OSDOp& osd_op,
     ceph::os::Transaction& trans,
     object_stat_sum_t& delta_stats);
-  interruptible_future<> omap_remove_key(
+  omap_remove_iertr::future<> omap_remove_key(
     ObjectState& os,
     const OSDOp& osd_op,
     ceph::os::Transaction& trans,
