@@ -972,8 +972,16 @@ class CInode : public MDSCacheObject, public InodeStoreBase, public Counter<CIno
 
   // client writeable
   bool is_clientwriteable() const { return state & STATE_CLIENTWRITEABLE; }
+  // what the open file table records: a client may write the inode, or a
+  // client range that is gone from the projected inode is still in the
+  // applied one (on disk until the update is journaled)
+  bool is_oft_clientwriteable() const {
+    return is_clientwriteable() || clientrange_removal_pending;
+  }
   void mark_clientwriteable();
-  void clear_clientwriteable();
+  // until_applied: the last client range was removed from a projected
+  // inode; keep the inode in the open file table until that is applied
+  void clear_clientwriteable(bool until_applied=false);
 
   // -- authority --
   mds_authority_t authority() const override;
@@ -1243,6 +1251,15 @@ protected:
   mempool::mds_co::compact_map<int32_t, int32_t> mds_caps_wanted;     // [auth] mds -> caps wanted
   int replica_caps_wanted = 0; // [replica] what i've requested from auth
   int num_caps_notable = 0;
+  bool clientrange_removal_pending = false;
+
+  // the inode's own reference in the open file table
+  bool wants_open_file_table() const {
+    return num_caps_notable > 0 || is_oft_clientwriteable();
+  }
+  void update_open_file_table(bool was_wanted);
+  bool has_unapplied_client_ranges() const;
+  void maybe_finish_clientrange_removal();
 
   ceph_lock_state_t *fcntl_locks = nullptr;
   ceph_lock_state_t *flock_locks = nullptr;

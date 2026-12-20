@@ -3071,7 +3071,7 @@ bool Locker::calc_new_client_ranges(CInode *in, uint64_t size, bool *max_increas
   }
   if (updated) {
     if (pi->client_ranges.empty())
-      in->clear_clientwriteable();
+      in->clear_clientwriteable(true);
     else
       in->mark_clientwriteable();
   }
@@ -4324,7 +4324,7 @@ bool Locker::_do_cap_update(CInode *in, Capability *cap,
     } else {
       pi.inode->client_ranges.erase(client);
       if (pi.inode->client_ranges.empty())
-	in->clear_clientwriteable();
+	in->clear_clientwriteable(true);
       if (cap)
 	cap->clear_clientwriteable();
     }

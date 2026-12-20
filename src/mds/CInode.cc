@@ -553,6 +553,8 @@ void CInode::pop_and_dirty_projected_inode(LogSegmentRef const& ls, const Mutati
   if (get_inode()->is_backtrace_updated())
     mark_dirty_parent(ls, pool_updated);
 
+  maybe_finish_clientrange_removal();
+
   if (pin_updated || bal_rank_mask_updated)
     maybe_export_pin(true);
 }
@@ -3936,17 +3938,21 @@ bool CInode::issued_caps_need_gather(SimpleLock *lock)
   return false;
 }
 
+void CInode::update_open_file_table(bool was_wanted)
+{
+  bool wanted = wants_open_file_table();
+  if (!was_wanted && wanted)
+    mdcache->open_file_table.add_inode(this);
+  else if (was_wanted && !wanted)
+    mdcache->open_file_table.remove_inode(this);
+}
+
 void CInode::adjust_num_caps_notable(int d)
 {
-  if (!is_clientwriteable()) {
-    if (!num_caps_notable && d > 0)
-      mdcache->open_file_table.add_inode(this);
-    else if (num_caps_notable > 0 && num_caps_notable == -d)
-      mdcache->open_file_table.remove_inode(this);
-  }
-
+  bool was_wanted = wants_open_file_table();
   num_caps_notable +=d;
   ceph_assert(num_caps_notable >= 0);
+  update_open_file_table(was_wanted);
 }
 
 void CInode::mark_clientwriteable()
@@ -3954,21 +3960,65 @@ void CInode::mark_clientwriteable()
   if (last != CEPH_NOSNAP)
     return;
   if (!state_test(STATE_CLIENTWRITEABLE)) {
-    if (num_caps_notable == 0)
+    if (!wants_open_file_table())
       mdcache->open_file_table.add_inode(this);
     state_set(STATE_CLIENTWRITEABLE);
     mdcache->open_file_table.notify_clientwriteable(this);
   }
 }
 
-void CInode::clear_clientwriteable()
+// a client range in the applied inode, or in a projected one that is not
+// the newest (the one whose last range was just removed)
+bool CInode::has_unapplied_client_ranges() const
 {
-  if (state_test(STATE_CLIENTWRITEABLE)) {
-    if (num_caps_notable == 0)
+  if (!get_inode()->client_ranges.empty())
+    return true;
+  for (auto p = projected_nodes.begin(); p != projected_nodes.end(); ++p) {
+    if (std::next(p) == projected_nodes.end())
+      break;
+    if (!p->inode->client_ranges.empty())
+      return true;
+  }
+  return false;
+}
+
+void CInode::clear_clientwriteable(bool until_applied)
+{
+  // the applied inode keeps the range on disk until the removal is
+  // journaled: keep the inode in the open file table until then
+  bool keep = until_applied && last == CEPH_NOSNAP &&
+	      has_unapplied_client_ranges();
+  if (state_test(STATE_CLIENTWRITEABLE) ||
+      clientrange_removal_pending != keep) {
+    bool was_wanted = wants_open_file_table();
+    bool wanted = num_caps_notable > 0 || keep;
+    clientrange_removal_pending = keep;
+    if (keep)
+      dout(10) << __func__ << " until the removal of the client range is applied" << dendl;
+    if (was_wanted && !wanted)
       mdcache->open_file_table.remove_inode(this);
+    else if (!was_wanted && wanted)
+      mdcache->open_file_table.add_inode(this);
     state_clear(STATE_CLIENTWRITEABLE);
     mdcache->open_file_table.notify_clientwriteable(this);
   }
+}
+
+// a projected removal of the last client range was applied
+void CInode::maybe_finish_clientrange_removal()
+{
+  if (!clientrange_removal_pending)
+    return;
+  for (auto& p : projected_nodes) {
+    if (!p.inode->client_ranges.empty())
+      return;
+  }
+  if (!get_inode()->client_ranges.empty())
+    return;
+  dout(10) << __func__ << " client range removal applied" << dendl;
+  bool was_wanted = wants_open_file_table();
+  clientrange_removal_pending = false;
+  update_open_file_table(was_wanted);
 }
 
 // =============================================
