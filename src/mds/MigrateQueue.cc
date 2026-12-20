@@ -1176,7 +1176,8 @@ bool MigrateQueue::_start_something()
   for (auto& dw : active) {
     if (dw->job->state != State::RUNNING || !dw->job->hold.empty())
       continue;
-    if (dw->next < dw->files.size()) {
+    // not before the scan is done: its last pass sorts the list
+    if (dw->scanned && dw->next < dw->files.size()) {
       _start_file(dw.get(), dw->files[dw->next++], 0, false);
       return true;
     }
