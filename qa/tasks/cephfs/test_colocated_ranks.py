@@ -25,14 +25,17 @@ WRITER = dedent("""
     d, stop, n = "{path}", "{stop}", {n}
     os.makedirs(d, exist_ok=True)
     v = 0
+    worst = 0
     while not os.path.exists(stop):
         v += 1
         for i in range(n):
+            t = time.monotonic()
             with open(os.path.join(d, f"v{{i}}"), "w") as f:
                 f.write(str(v))
+            worst = max(worst, time.monotonic() - t)
         # an export gives up while a client keeps the dir's locks busy
         time.sleep(0.5)
-    print(v)
+    print(v, worst)
 """)
 
 # fails if a file's version ever goes back: a stale read
@@ -41,13 +44,16 @@ READER = dedent("""
     d, stop, n = "{path}", "{stop}", {n}
     seen = [0] * n
     reads = 0
+    worst = 0
     while not os.path.exists(stop):
         for i in range(n):
+            t = time.monotonic()
             try:
                 with open(os.path.join(d, f"v{{i}}")) as f:
                     s = f.read()
             except FileNotFoundError:
                 continue
+            worst = max(worst, time.monotonic() - t)
             if not s:
                 continue
             v = int(s)
@@ -56,7 +62,7 @@ READER = dedent("""
                 sys.exit(1)
             seen[i] = v
             reads += 1
-    print(reads)
+    print(reads, worst)
 """)
 
 # creates, writes and unlinks files in <path> until <stop> exists, and
@@ -195,9 +201,15 @@ class TestColocatedRanks(CephFSTestCase):
         for rank in (1, 0, 1):
             self._move('d', rank)
             time.sleep(2)
-        versions, reads = self._stop(self.mount_a, writer, reader)
-        log.info(f"writer reached version {versions}, reader read {reads}")
+        w, r = self._stop(self.mount_a, writer, reader)
+        (versions, wworst), (reads, rworst) = w.split(), r.split()
+        log.info(f"writer reached version {versions}, reader read {reads}, "
+                 f"slowest open+write {wworst} s, open+read {rworst} s")
         self.assertGreater(int(reads), 0)
+        # nothing in an export may wait for the next tick
+        tick = float(self.fs.mds_asok(['config', 'get', 'mds_tick_interval'],
+                                      mds_id=self.proc)['mds_tick_interval'])
+        self.assertLess(max(float(wworst), float(rworst)), tick * 0.8)
         for i in range(50):
             self.assertEqual(self.mount_b.read_file(f'd/v/v{i}'), versions)
         self.assertEqual(len(self.mount_b.ls('d/bulk')), 2000)

@@ -1473,6 +1473,9 @@ void Migrator::handle_export_discover_ack(const cref_t<MExportDirDiscoverAck> &m
       mdcache->request_finish(mdr);
 
       dir->auth_unpin(this);
+      // unflushed log events hold auth_pins that block the freeze until tick
+      if (dir->is_freezing_tree())
+	mds->mdlog->flush();
       ceph_assert(g_conf()->mds_kill_export_at != 3);
 
     } else {

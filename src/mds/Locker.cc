@@ -3203,8 +3203,8 @@ bool Locker::check_inode_max_size(CInode *in, bool force_wrlock,
   wrlock_force(&in->filelock, mut);  // wrlock for duration of journal
   mut->auth_pin(in);
 
-  // make max_size _increase_ timely
-  if (max_increased)
+  // make max_size _increase_ timely; a freeze waits for our auth_pin
+  if (max_increased || in->is_freezing())
     mds->mdlog->flush();
 
   return true;
