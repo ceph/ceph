@@ -5721,7 +5721,7 @@ int RGWHandler_REST_S3::init_from_header(rgw::sal::Driver* driver,
   const char *p;
 
   if (*req_name == '?') {
-    p = req_name;
+    p = req_name + 1;
   } else {
     p = s->info.request_params.c_str();
   }

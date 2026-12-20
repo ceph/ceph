@@ -216,6 +216,22 @@ TEST(RGWHTTPArgsParse, AdminSubResourceRemoved)
   EXPECT_EQ((arg_map{{"quota", ""}}), args.get_sub_resources());
 }
 
+TEST(RGWHTTPArgsParse, LeadingQuestionMarkIsPartOfTheName)
+{
+  EXPECT_EQ((arg_map{{"?", ""}}), parse_args("?").params);
+  EXPECT_EQ((arg_map{{"??a", "1"}, {"b", ""}}), parse_args("??a=1&&b").params);
+}
+
+/* req_info takes the query after the first '?' of a request target; a
+ * second '?' starts the first parameter's name, as in the canonical query. */
+TEST(RGWHTTPArgsParse, QuestionMarkStartingTheQueryIsNotSkipped)
+{
+  expect_same_args("%3Facl=", "?acl=");
+  EXPECT_EQ((arg_map{{"?acl", ""}}), parse_args("?acl").params);
+  EXPECT_EQ(arg_map{}, parse_args("?acl").sub_resources);
+  expect_same_args("%3FversionId=v1", "?versionId=v1");
+}
+
 } // anonymous namespace
 
 int

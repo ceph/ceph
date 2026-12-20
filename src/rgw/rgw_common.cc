@@ -882,9 +882,6 @@ int RGWHTTPArgs::parse(const DoutPrefixProvider *dpp)
   if (str.empty())
     return 0;
 
-  if (str[pos] == '?')
-    pos++;
-
   while (!end) {
     int fpos = str.find('&', pos);
     if (fpos  < pos) {

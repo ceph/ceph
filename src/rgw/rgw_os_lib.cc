@@ -23,7 +23,7 @@ namespace rgw {
     /* skip request_params parsing, rgw_file should not be
      * seeing any */
     if (*req_name == '?') {
-      p = req_name;
+      p = req_name + 1;
     } else {
       p = s->info.request_params.c_str();
     }
