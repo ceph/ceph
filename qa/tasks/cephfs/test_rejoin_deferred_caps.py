@@ -5,6 +5,7 @@ of clean read-only caps; their caps are attached when the inodes are loaded.
 
 import logging
 import os
+import signal
 import time
 from io import StringIO
 from textwrap import dedent
@@ -342,6 +343,87 @@ class TestDeferredCaps(DeferredCapsTestCase):
         # the files are open, so the client keeps their caps
         self.mount_b.write_file('d/f0', 'v2')
         self.assertEqual(self.mount_a.read_file('d/f0'), 'v2')
+
+
+    def _dead_writer_extend(self, reader):
+        """
+        A client extends a file while the MDS cannot journal, and dies
+        together with the MDS. Its client range is removed from the
+        projected inode only; the open file table must keep the inode, or
+        rejoin does not load it and the size is not recovered.
+        """
+        mib = 1024 * 1024
+        self.mount_b.run_shell(['mkdir', 'rg'])
+        path = os.path.join(self.mount_b.hostfs_mntpt, 'rg', 'f')
+        flag = os.path.join(self.mount_b.hostfs_mntpt, '..', 'flag.')
+        for f in ('written', 'go', 'done'):
+            self.mount_b.client_remote.run(args=['rm', '-f', flag + f])
+        # one open for both writes, so that the writer keeps its client
+        # range when the reader opens the file
+        proc = self.mount_b._run_python(dedent(f"""
+            import os, time
+            def wait(f):
+                while not os.path.exists(f):
+                    time.sleep(0.5)
+            fd = os.open("{path}", os.O_WRONLY | os.O_CREAT, 0o644)
+            os.write(fd, b"a" * {8 * mib})
+            os.fsync(fd)
+            open("{flag}written", "w").close()
+            wait("{flag}go")
+            os.write(fd, b"b" * {4 * mib})
+            # the data only: a cap flush would wait for the journal
+            os.fdatasync(fd)
+            os.close(fd)
+            open("{flag}done", "w").close()
+            """))
+        self.mount_b.background_procs.append(proc)
+
+        def flagged(f):
+            return self.mount_b.client_remote.run(
+                args=['test', '-f', flag + f], check_status=False).exitstatus == 0
+        self.wait_until_true(lambda: flagged('written'), timeout=60)
+        ino = self.mount_b.path_to_ino('rg/f')
+        if reader:
+            self._hold_open(self.mount_a, ['rg/f'])
+        self._flush()
+
+        self.fs.rank_asok(['config', 'set', 'mds_log_pause', 'true'])
+        self.mount_b.client_remote.run(args=['touch', flag + 'go'])
+        # the writer is done, and the table has had time to commit
+        self.wait_until_true(lambda: flagged('done'), timeout=60)
+        time.sleep(15)
+
+        old = self.fs.get_rank(rank=0)['gid']
+        self._signal(self.mount_b, 'KILL', self.mount_b.get_client_pid())
+        self.fs.rank_signal(signal.SIGKILL, rank=0)
+        self.fs.rank_fail(rank=0)
+
+        def replaced():
+            try:
+                info = self.fs.get_rank(rank=0)
+            except RuntimeError:
+                return False
+            return info['gid'] != old and info['state'] == 'up:active'
+        # the killed writer holds up reconnect until it times out
+        self.wait_until_true(replaced, timeout=MDS_RESTART_GRACE * 3, period=1)
+
+        # the file recovery probes the data objects after the rank is up
+        def mds_size():
+            st = self.mount_a.stat('rg/f')
+            size = self.fs.rank_asok(['dump', 'inode', str(ino)])['size']
+            log.info(f"size: mds {size}, client {st['st_size']}")
+            return size
+        self.wait_until_true(lambda: mds_size() == 12 * mib, timeout=60, period=2)
+        self.assertEqual(self.mount_a.stat('rg/f')['st_size'], 12 * mib)
+        self.mount_b.kill_cleanup()
+        self.mount_b.mount_wait()
+        self.assertEqual(self.mount_b.stat('rg/f')['st_size'], 12 * mib)
+
+    def test_dead_writer_extend(self):
+        self._dead_writer_extend(reader=False)
+
+    def test_dead_writer_extend_reader(self):
+        self._dead_writer_extend(reader=True)
 
 
 class TestDeferredCapsMultiRank(DeferredCapsTestCase):
