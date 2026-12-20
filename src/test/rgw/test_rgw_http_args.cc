@@ -110,6 +110,71 @@ TEST(RGWHTTPArgsParse, WellFormedAdminQueries)
             parse_args("bucket=b1&object=o1").sub_resources);
 }
 
+TEST(RGWHTTPArgsParse, EncodedEqualsStaysInTheName)
+{
+  EXPECT_EQ((arg_map{{"secret-key=x", ""}}), parse_args("secret-key%3Dx").params);
+  EXPECT_EQ((arg_map{{"a", "1=2"}}), parse_args("a=1%3D2").params);
+}
+
+TEST(RGWHTTPArgsParse, EmptyParameterIsLeftOut)
+{
+  EXPECT_EQ((arg_map{{"a", ""}, {"b", "1"}}), parse_args("&a&&b=1&").params);
+}
+
+/* The parameters a request is served with must be the ones its SigV4
+ * signature covers. get_v4_canonical_qs() leaves out empty parameters, splits
+ * each parameter at its first '=', reads '+' as "%20" and decodes the name and
+ * the value apart, so two queries with one canonical query must parse into
+ * the same arguments. */
+std::string
+canonical_qs(const std::string& query, bool presigned = false)
+{
+  RGWEnv env;
+  env.init(g_ceph_context);
+  env.set("REQUEST_URI", "/bucket/obj?" + query);
+  req_info info(g_ceph_context, &env);
+  return rgw::auth::s3::get_v4_canonical_qs(info, presigned);
+}
+
+void
+expect_same_args(const std::string& signed_query,
+                 const std::string& sent_query)
+{
+  ASSERT_EQ(canonical_qs(signed_query), canonical_qs(sent_query));
+  const auto a = parse_args(signed_query);
+  const auto b = parse_args(sent_query);
+  EXPECT_EQ(a.params, b.params) << sent_query;
+  EXPECT_EQ(a.sys_params, b.sys_params) << sent_query;
+  EXPECT_EQ(a.sub_resources, b.sub_resources) << sent_query;
+}
+
+TEST(RGWHTTPArgsParse, MalformedEscapeKeepsTheParameter)
+{
+  expect_same_args("acl", "acl=%zz");
+  expect_same_args("tagging=", "tagging%4=");
+  expect_same_args("versionId=v1", "versionId%=v1");
+  expect_same_args("partNumber=1&uploadId=u1", "partNumber%=1&uploadId%=u1");
+  expect_same_args("prefix=p%2F", "prefix%=p%2F");
+  expect_same_args("caps&uid=u1&user-caps=usage%3Dread",
+                   "caps=%zz&uid=u1&user-caps=usage%3Dread");
+  EXPECT_EQ((arg_map{{"acl", ""}}), parse_args("acl=%zz").sub_resources);
+  EXPECT_EQ((arg_map{{"versionId", "v1"}}), parse_args("versionId%=v1").params);
+  // '+' is read as "%20", so a value that ends in "%+" holds an escape that is
+  // not hex and decodes to nothing, as in the canonical query
+  expect_same_args("x-amz-meta-a=", "x-amz-meta-a=v%+");
+  expect_same_args("prefix=", "prefix=p%2F%+");
+  EXPECT_EQ((arg_map{{"x-amz-meta-a", ""}}), parse_args("x-amz-meta-a=v%+").params);
+  EXPECT_EQ((arg_map{{"a b", "c d"}}), parse_args("a+b=c%20d").params);
+}
+
+TEST(RGWHTTPArgsParse, EncodedEqualsDoesNotSplit)
+{
+  expect_same_args("versionId%3Dv1=", "versionId%3Dv1");
+  expect_same_args("versionId=v2&versionId%3Dv1", "versionId%3Dv1&versionId=v2");
+  EXPECT_EQ((arg_map{{"versionId", "v2"}, {"versionId=v1", ""}}),
+            parse_args("versionId%3Dv1&versionId=v2").params);
+}
+
 } // anonymous namespace
 
 int

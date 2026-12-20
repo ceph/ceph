@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <iomanip>  // for std::setprecision, std::fixed
 #include <string>
+#include <boost/algorithm/string/replace.hpp>
 #include <boost/tokenizer.hpp>
 
 #include "common/ceph_json.h"
@@ -861,6 +862,18 @@ int NameVal::parse()
   return ret; 
 }
 
+// decode a query parameter's name or value as get_v4_canonical_qs() does:
+// '+' is read as "%20", then the text is url-decoded
+static std::string decode_query_component(const std::string& s)
+{
+  if (s.find('+') == std::string::npos) {
+    return url_decode(s);
+  }
+  std::string encoded = s;
+  boost::replace_all(encoded, "+", "%20");
+  return url_decode(encoded);
+}
+
 int RGWHTTPArgs::parse(const DoutPrefixProvider *dpp)
 {
   int pos = 0;
@@ -878,11 +891,18 @@ int RGWHTTPArgs::parse(const DoutPrefixProvider *dpp)
        end = true;
        fpos = str.size();
     }
-    std::string nameval = url_decode(str.substr(pos, fpos - pos), true);
-    NameVal nv(std::move(nameval));
+    // read the parameter as get_v4_canonical_qs() does, so that a request is
+    // served with the parameters its signature covers: an empty parameter is
+    // left out, and the name and the value are split at the first '=' and
+    // then decoded apart
+    if (fpos == pos) {
+      pos = fpos + 1;
+      continue;
+    }
+    NameVal nv(str.substr(pos, fpos - pos));
     int ret = nv.parse();
     if (ret >= 0) {
-      string& name = nv.get_name();
+      string name = decode_query_component(nv.get_name());
       if (name.find("X-Amz-") != string::npos) {
         std::for_each(name.begin(),
           name.end(),
@@ -892,7 +912,7 @@ int RGWHTTPArgs::parse(const DoutPrefixProvider *dpp)
             }
         });
       }
-      string& val = nv.get_val();
+      string val = decode_query_component(nv.get_val());
       static constexpr std::initializer_list<const char*>
           sensitive_keyword_list = {"password"};
       bool is_sensitive = false;
