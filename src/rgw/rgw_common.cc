@@ -1355,6 +1355,16 @@ bool is_capped_identity(uint32_t perm_mask,
          is_capped_local_identity(perm_mask, identity);
 }
 
+bool may_not_assume_role(uint32_t perm_mask,
+                         const rgw::auth::Identity& identity)
+{
+  if (is_capped_identity(perm_mask, identity)) {
+    return true;
+  }
+  return identity.get_account() &&
+         identity.get_perm_mask() != RGW_PERM_FULL_CONTROL;
+}
+
 const RGWUserCaps& get_request_caps(const req_state* s)
 {
   static const RGWUserCaps no_caps;

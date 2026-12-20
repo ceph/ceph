@@ -924,3 +924,31 @@ TEST(UserPrivileges, AccountRootGrantFollowsAccessLevel)
                                     boost::none, {}, {}, false)) << op;
   }
 }
+
+// No identity below full control assumes a role: a capped identity, and a
+// subuser below full of an account user or root, or a session token of one.
+// The users' own keys, full subusers and identities without a mask of their
+// own (roles are refused as role chaining, web identities) are not refused
+// here.
+TEST(UserPrivileges, AssumeRoleNeedsFullControl)
+{
+  struct Case { uint32_t mask; uint32_t type; bool in_account; bool refused; };
+  for (const Case& c : {Case{RGW_PERM_READ, TYPE_RGW, false, true},
+                        Case{RGW_PERM_READ | RGW_PERM_WRITE, TYPE_NONE, false, true},
+                        Case{RGW_PERM_READ, TYPE_LDAP, false, true},
+                        Case{RGW_PERM_READ | RGW_PERM_READ_ACP, TYPE_KEYSTONE,
+                             false, true},
+                        Case{RGW_PERM_READ, TYPE_RGW, true, true},
+                        Case{RGW_PERM_WRITE, TYPE_RGW, true, true},
+                        Case{RGW_PERM_NONE, TYPE_RGW, true, true},
+                        Case{RGW_PERM_READ, TYPE_ROOT, true, true},
+                        Case{RGW_PERM_FULL_CONTROL, TYPE_RGW, true, false},
+                        Case{RGW_PERM_FULL_CONTROL, TYPE_ROOT, true, false},
+                        Case{RGW_PERM_FULL_CONTROL, TYPE_RGW, false, false},
+                        Case{RGW_PERM_FULL_CONTROL, TYPE_KEYSTONE, false, false},
+                        Case{RGW_PERM_NONE, TYPE_WEB, false, false}}) {
+    const CappedKeystoneIdentity id("u", c.mask, c.type, false, c.in_account);
+    EXPECT_EQ(c.refused, may_not_assume_role(c.mask, id))
+        << c.mask << " " << c.type << " " << c.in_account;
+  }
+}

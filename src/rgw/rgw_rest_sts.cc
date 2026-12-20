@@ -1091,7 +1091,8 @@ int RGWSTSAssumeRole::verify_permission(optional_yield y)
     return -EPERM;
   }
   // A capped identity (a Keystone project reader, or a subuser below full
-  // control, or a session token of one) must not assume a role. AssumeRole
+  // control, or a session token of one) must not assume a role, and neither
+  // may a subuser below full control of an account user or root. AssumeRole
   // does not scope access, it replaces the identity with a role identity
   // (TYPE_ROLE) that has its own permissions and no perm_mask, so it would
   // remove the cap entirely; and a session of a role without an account
@@ -1099,7 +1100,7 @@ int RGWSTSAssumeRole::verify_permission(optional_yield y)
   // Refuse up front; the role's trust policy, evaluated below, can never
   // re-grant what the cap forbids. A trust policy that names a user also
   // matches its subusers.
-  if (s->auth.identity && is_capped_identity(s->perm_mask, *s->auth.identity)) {
+  if (s->auth.identity && may_not_assume_role(s->perm_mask, *s->auth.identity)) {
     ldpp_dout(this, 4) << "capped identity may not assume a role" << dendl;
     return -EPERM;
   }
