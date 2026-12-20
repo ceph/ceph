@@ -7805,6 +7805,12 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 	    result = -EIO;
 	    break;
 	  }
+	  // a chunked clone's references are counted against its neighbours,
+	  // which go with it
+	  if (cobc->obs.oi.has_manifest() && cobc->obs.oi.manifest.is_chunked()) {
+	    result = -EOPNOTSUPP;
+	    break;
+	  }
 	  if (!ctx->lock_manager.get_snaptrimmer_write(coid, cobc, false)) {
 	    result = -EBUSY;
 	    break;
@@ -7829,6 +7835,10 @@ int PrimaryLogPG::do_osd_ops(OpContext *ctx, vector<OSDOp>& ops)
 	    ctx->delta_stats.num_whiteouts--;
 	  if (coi.is_cache_pinned())
 	    ctx->delta_stats.num_objects_pinned--;
+	  if (coi.has_manifest()) {
+	    dec_all_refcount_manifest(coi, ctx);
+	    ctx->delta_stats.num_objects_manifest--;
+	  }
 	  // prepare_transaction() fills in the version after the ops ran
 	  ctx->log.push_back(
 	    pg_log_entry_t(pg_log_entry_t::DELETE, coid, eversion_t(),

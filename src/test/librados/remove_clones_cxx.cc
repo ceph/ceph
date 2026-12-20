@@ -516,6 +516,33 @@ TEST_P(RemoveClones, RefusesChunkedObject)
   expect_history("o", history, false);
 }
 
+// A chunked clone's chunk references are counted against its neighbours,
+// which remove-clones takes away with it, so it refuses rather than leak them.
+TEST_P(RemoveClones, RefusesChunkedClone)
+{
+  if (GetParam() != PoolType::REPLICATED) {
+    GTEST_SKIP() << "chunked objects are for replicated pools";
+  }
+  write_full_both("o", 'a');
+  bufferlist chunk = to_bl("chunk");
+  ASSERT_EQ(0, target.write_full("chunk", chunk));
+  {
+    ObjectReadOperation op;
+    op.set_chunk(0, 4096, target, "chunk", 0, CEPH_OSD_OP_FLAG_WITH_REFERENCE);
+    ASSERT_EQ(0, ioctx.operate("o", &op, nullptr, OPERATION_IGNORE_REDIRECT));
+  }
+  new_snap();
+  write_both("o", std::string(4096, 'b'), 8192);  // the clone keeps the chunk
+  {
+    ObjectWriteOperation op;
+    op.unset_manifest();
+    ASSERT_EQ(0, ioctx.operate("o", &op, OPERATION_IGNORE_REDIRECT));
+  }
+  ASSERT_EQ(1u, num_clones("o"));
+  EXPECT_EQ(-EOPNOTSUPP, move("o"));
+  EXPECT_EQ(1u, num_clones("o"));
+}
+
 // librados cannot name a clone in a write, because ObjectWriteOperation always
 // goes to the head.  The same op in a read operation can, and the OSD treats it
 // as the write it is, so this reaches do_op with a snapid.  do_op refuses every
