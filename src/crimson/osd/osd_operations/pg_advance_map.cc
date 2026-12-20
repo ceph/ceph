@@ -84,8 +84,19 @@ seastar::future<> PGAdvanceMap::start()
   }
   ceph_assert(std::cmp_less_equal(from, to));
 
-  for (epoch_t current_epoch = from; current_epoch < to; ++current_epoch) {
-    epoch_t next_epoch = current_epoch + 1;
+  // The store may lack some of the maps between 'from' and 'to': when the
+  // monitor has already trimmed the maps that follow our newest one, the
+  // OSD stores the maps it is sent, leaving a gap (see
+  // OSD::_handle_osd_map()). Skip the missing epochs, as the classic
+  // OSD::advance_pg() does. 'to' is our newest map, and is never skipped.
+  const auto stored_epochs = shard_services.get_stored_osdmap_epochs();
+  for (epoch_t next_epoch = from + 1; next_epoch <= to; ++next_epoch) {
+    if (next_epoch < to && !stored_epochs.contains(next_epoch)) {
+      DEBUG("{}: no map {} in the store, skipping it", *this, next_epoch);
+      continue;
+    }
+    // the PG's epoch: below next_epoch - 1 after a skipped gap
+    const epoch_t current_epoch = pg->get_osdmap_epoch();
     DEBUG("{}: start: getting map {}", *this, next_epoch);
     cached_map_t next_map = co_await shard_services.get_map(next_epoch);
     merge_result_t merge_result =
