@@ -4193,9 +4193,15 @@ CDentry *Migrator::move_in_dentry(CDir *dir, const LocalMovedDentry& m,
   return dn;
 }
 
+// a dirfrag never stored exists only in the journals: replay it whole
+bool Migrator::import_journal_full(const CDir *dir) const
+{
+  return !import_journal_dirty_only || dir->get_committed_version() == 0;
+}
+
 bool Migrator::import_needs_journal(CDentry *dn, mds_rank_t oldauth)
 {
-  if (!import_journal_dirty_only)
+  if (import_journal_full(dn->get_dir()))
     return true;
   auto outside = [this](const MDSCacheObject *o) {
     for (const auto& [r, nonce] : o->get_replicas()) {
@@ -4257,7 +4263,7 @@ void Migrator::decode_import_dir(bufferlist::const_iterator& blp,
 
   // add to journal entry
   if (le)
-    le->metablob.add_import_dir(dir, !import_journal_dirty_only);
+    le->metablob.add_import_dir(dir, import_journal_full(dir));
 
   // take all waiters on this dir
   // NOTE: a pass of imported data is guaranteed to get all of my waiters because

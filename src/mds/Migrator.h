@@ -234,6 +234,7 @@ public:
   // the import being decoded leaves clean dentries out of EImportStart
   bool import_journal_dirty_only = false;
   bool import_needs_journal(CDentry *dn, mds_rank_t oldauth);
+  bool import_journal_full(const CDir *dir) const;
   bool can_move_dentry(CDentry *dn);
   void move_out_dentry(CDentry *dn, LocalMovedDentry& m,
                        std::map<client_t,entity_inst_t>& exported_client_map,
