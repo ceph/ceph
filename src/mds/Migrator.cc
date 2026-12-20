@@ -14,6 +14,7 @@
  */
 
 #include "Migrator.h"
+#include "messages/MLock.h"
 
 #include <limits>
 #include <memory>
@@ -133,6 +134,8 @@ struct Migrator::export_state_t {
   utime_t last_cum_auth_pins_change;
   int last_cum_auth_pins = 0;
   int num_remote_waiters = 0; // number of remote authpin waiters
+  int scatter_waits = 0;  // times export_frozen waited for the auth to scatter
+  utime_t scatter_wait_start;
   std::shared_ptr<export_base_t> parent;
   // caps of the inodes moved to a co-located importer, for the EXPORT
   // messages, and the waiters taken off them
@@ -1564,6 +1567,61 @@ void Migrator::encode_export_prep_trace(bufferlist &final_bl, CDir *bound,
   ENCODE_FINISH(final_bl);
 }
 
+// a reader may have made the auth sync the lock since dispatch_export_dir
+bool Migrator::export_wait_scatter(CDir *dir, export_state_t& stat)
+{
+  CInode *diri = dir->get_inode();
+  if ((diri->is_auth() && diri->is_frozen()) || stat.scatter_waits >= 5 ||
+      mds->is_cluster_degraded())
+    return false;
+  ScatterLock *lock = nullptr;
+  for (auto l : {&diri->filelock, &diri->nestlock}) {
+    if (!l->can_wrlock(diri->get_loner())) {
+      lock = l;
+      break;
+    }
+  }
+  if (!lock)
+    return false;
+  auto now = ceph_clock_now();
+  if (stat.scatter_waits == 0)
+    stat.scatter_wait_start = now;
+  // the tree stays frozen while we wait: give up as before after 2 s
+  double left = 2.0 - (now - stat.scatter_wait_start);
+  if (left <= 0)
+    return false;
+  int gen = ++stat.scatter_waits;
+  dout(7) << "waiting for the auth to scatter " << *lock << " on " << *diri
+          << ", try " << gen << dendl;
+  mds->timer.add_event_after(left, new LambdaContext(
+    [this, dir, tid=stat.tid, gen](int) {
+      auto it = export_state.find(dir);
+      if (it == export_state.end() || it->second.tid != tid ||
+          it->second.state != EXPORT_FREEZING ||
+          it->second.scatter_waits != gen)
+        return;
+      dout(7) << "no scatter in time, canceling export of " << *dir << dendl;
+      export_try_cancel(dir);
+    }));
+  if (diri->is_auth()) {
+    lock->set_scatter_wanted();
+    if (lock->is_stable())
+      mds->locker->try_eval(lock, nullptr);
+  } else if (lock->is_stable()) {
+    mds->send_message_mds(make_message<MLock>(lock, LOCK_AC_REQSCATTER,
+                                              mds->get_nodeid()),
+                          diri->authority().first);
+  }
+  if (lock->can_wrlock(diri->get_loner())) {
+    // try_eval mixed it at once
+    mds->queue_waiter(new C_MDC_ExportFreeze(this, dir, stat.tid));
+    return true;
+  }
+  lock->add_waiter(SimpleLock::WAIT_STABLE,
+                   new C_MDC_ExportFreeze(this, dir, stat.tid));
+  return true;
+}
+
 void Migrator::export_frozen(CDir *dir, uint64_t tid)
 {
   dout(7) << *dir << dendl;
@@ -1583,6 +1641,8 @@ void Migrator::export_frozen(CDir *dir, uint64_t tid)
   CInode *diri = dir->get_inode();
   if ((diri->is_auth() && diri->is_frozen()) ||
       !export_try_grab_locks(dir, it->second.mut)) {
+    if (export_wait_scatter(dir, it->second))
+      return;
     dout(7) << "export_dir couldn't acquire all needed locks, failing. "
 	    << *dir << dendl;
     export_try_cancel(dir);
