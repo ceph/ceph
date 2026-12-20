@@ -6886,6 +6886,22 @@ void MDCache::purge_redirects(CInode *in, uint64_t size)
 }
 
 /*
+ * Remove what a file migration that did not finish copied to its target: the
+ * file's layout never pointed there, so nothing else would.  Only the heads:
+ * clones made there belong to live snapshots and go when those are trimmed.
+ */
+void MDCache::discard_migrate_copy(inodeno_t ino, const file_layout_t& to,
+                                   uint64_t num)
+{
+  if (!num)
+    return;
+  dout(10) << __func__ << " " << num << " objects of " << ino << " in pool "
+           << to.pool_id << " namespace '" << to.pool_ns << "'" << dendl;
+  filer.purge_range(ino, &to, SnapContext(), 0, num, ceph::real_clock::now(),
+                    CEPH_OSD_FLAG_IGNORE_REDIRECT, new LambdaContext([](int) {}));
+}
+
+/*
  * Clear the old pool of a file migration (see ceph.file.migrate in Server.cc).
  *
  * This runs once the new layout is journaled, with migrating_from in the same

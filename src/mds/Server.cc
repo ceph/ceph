@@ -7363,6 +7363,10 @@ void Server::_file_migrate_forget(const MDRequestRef& mdr)
 {
   for (auto it = file_migrates.begin(); it != file_migrates.end(); ++it) {
     if (it->second->mdr == mdr) {
+      // a finished migration is gone from the map before it replies
+      if (it->second->precopied)
+        mdcache->discard_migrate_copy(it->first, it->second->to,
+                                      it->second->num_copy);
       file_migrates.erase(it);
       return;
     }
@@ -7509,6 +7513,7 @@ void Server::_file_migrate_precopied(std::shared_ptr<FileMigrate> fm)
   ceph_assert(g_conf().get_val<int64_t>("mds_kill_file_migrate_at") != 5);
   if (fm->mdr->killed) {
     file_migrates.erase(fm->in->ino());
+    mdcache->discard_migrate_copy(fm->in->ino(), fm->to, fm->next);
     return;
   }
   // An object changing under copy-from fails it with ERANGE.  Whatever went
@@ -7527,6 +7532,8 @@ void Server::_file_migrate_wait_flush(std::shared_ptr<FileMigrate> fm)
   if (fm->mdr->killed) {
     dout(10) << __func__ << " request killed: " << *fm->mdr << dendl;
     file_migrates.erase(fm->in->ino());
+    if (fm->precopied)
+      mdcache->discard_migrate_copy(fm->in->ino(), fm->to, fm->num_copy);
     return;
   }
   CInode *cur = fm->in;
@@ -7799,6 +7806,9 @@ void Server::_file_migrate_op_finish(std::shared_ptr<FileMigrate> fm, int r)
   if (fm->mdr->killed) {
     dout(10) << __func__ << " request killed: " << *fm->mdr << dendl;
     file_migrates.erase(fm->in->ino());
+    if (fm->phase == FileMigrate::COPY || fm->precopied)
+      mdcache->discard_migrate_copy(fm->in->ino(), fm->to,
+                                    fm->phase == FileMigrate::COPY ? fm->next : fm->num_copy);
     return;
   }
   switch (fm->phase) {
@@ -7814,9 +7824,9 @@ void Server::_file_migrate_op_finish(std::shared_ptr<FileMigrate> fm, int r)
       _file_migrate_precopied(fm);
       return;
     }
-    // On error the new pool may hold copies; a retry overwrites them.
     if (fm->err) {
       file_migrates.erase(fm->in->ino());
+      mdcache->discard_migrate_copy(fm->in->ino(), fm->to, fm->next);
       _file_migrate_reply(fm->mdr, fm->err);
       return;
     }

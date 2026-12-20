@@ -966,6 +966,8 @@ private:
 
   // truncate
   void truncate_inode(CInode *in, LogSegmentRef const& ls);
+  void discard_migrate_copy(inodeno_t ino, const file_layout_t& to,
+                            uint64_t num);
   void purge_redirects(CInode *in, uint64_t size);
   static std::string migrate_namespace(uint32_t gen);
   struct MigrateCleanup;
