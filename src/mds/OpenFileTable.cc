@@ -99,7 +99,7 @@ void OpenFileTable::get_ref(CInode *in, frag_t fg)
 				  (dn ? dn->get_name() : string()), in->d_type(), 1));
     ceph_assert(ret.second == true);
     in->state_set(CInode::STATE_TRACKEDBYOFT);
-    ret.first->second.client_writeable = in->state_test(CInode::STATE_CLIENTWRITEABLE);
+    ret.first->second.client_writeable = in->is_oft_clientwriteable();
 
     if (fg != -1U)
       ret.first->second.frags.insert(fg);
@@ -231,7 +231,7 @@ void OpenFileTable::notify_clientwriteable(CInode *in)
   auto p = anchor_map.find(in->ino());
   if (p == anchor_map.end())
     return;
-  bool writeable = in->state_test(CInode::STATE_CLIENTWRITEABLE);
+  bool writeable = in->is_oft_clientwriteable();
   if (p->second.client_writeable == writeable)
     return;
   dout(10) << __func__ << " " << writeable << " " << *in << dendl;
