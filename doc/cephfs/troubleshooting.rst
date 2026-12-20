@@ -203,6 +203,13 @@ Do the following when restoring your file system:
   only the files that the open file table records for the recovering rank
   are deferred.
 
+  The open file table records which files clients may write, and rejoin
+  defers only the capabilities of files that the table does not mark as
+  writeable. A table written by an older release has no such marks, so the
+  first failover after an upgrade still loads every inode that the table
+  lists. Later failovers, after an MDS of this release has written the
+  table, defer those capabilities.
+
 * **Turn off clients.** Clients that reconnect to the newly ``up:active`` MDS
   can create new load on the file system just as it is becoming operational.
   This is often undesirable. Maintenance is often necessary before allowing

@@ -14,7 +14,7 @@
   attached yet in ``num_caps`` and shows them as ``num_deferred_caps``. The
   open file table now records which files clients may write; until an MDS
   of this release has written the table, rejoin still loads every file it
-  lists.
+  lists, so the first failover after the upgrade is not shortened.
 
 * RBD: The ``schedule_time`` field in the output of
   ``rbd mirror snapshot schedule status`` and
