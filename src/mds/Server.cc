@@ -4729,7 +4729,11 @@ void Server::handle_client_open(const MDRequestRef& mdr)
   if (!cur)
     return;
 
-  if (cur->is_frozen() || cur->state_test(CInode::STATE_EXPORTINGCAPS)) {
+  if (cur->is_frozen() || cur->state_test(CInode::STATE_EXPORTINGCAPS) ||
+      // the client may still hold the cap we lazily handed over: a new
+      // cap from this replica would clash with it, so open at the auth
+      (!cur->is_auth() && mdr->snapid == CEPH_NOSNAP &&
+       mdcache->migrator->route_lazy_cap(cur->ino(), mdr->get_client()))) {
     ceph_assert(!need_auth);
     mdr->locking_state &= ~(MutationImpl::PATH_LOCKED | MutationImpl::ALL_LOCKED);
     CInode *cur = rdlock_path_pin_ref(mdr, true);
