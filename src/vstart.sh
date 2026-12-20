@@ -296,6 +296,9 @@ options:
 	--require-osd-and-client-version: if supplied, do set-require-min-compat-client and require-osd-release to specified value
 	--use-crush-tunables: if supplied, set tunables to specified value
 	--reactor-backend: configre seastar reactor backend options like io_uring or linux-aio
+environment:
+	MDS_INSTANCES=<n>: run n MDS daemons in each ceph-mds process (default 1).
+	  MDS counts processes: MDS=2 MDS_INSTANCES=3 starts daemons a, a.1, a.2, b, b.1, b.2
 \n
 EOF
 
