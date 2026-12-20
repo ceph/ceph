@@ -136,6 +136,7 @@ struct Migrator::export_state_t {
   int num_remote_waiters = 0; // number of remote authpin waiters
   int scatter_waits = 0;  // times export_frozen waited for the auth to scatter
   utime_t scatter_wait_start;
+  bool prep_retried = false;  // a prep NACKed for locks was retried
   std::shared_ptr<export_base_t> parent;
   // caps of the inodes moved to a co-located importer, for the EXPORT
   // messages, and the waiters taken off them
@@ -1571,6 +1572,13 @@ void Migrator::encode_export_prep_trace(bufferlist &final_bl, CDir *bound,
 }
 
 // a reader may have made the auth sync the lock since dispatch_export_dir
+// the importer wrlocks its replica of diri, and a replica only in MIX
+bool Migrator::export_wrlockable(CInode *diri, ScatterLock *lock) const
+{
+  return lock->can_wrlock(diri->get_loner()) &&
+         (!diri->is_auth() || lock->get_state() == LOCK_MIX);
+}
+
 bool Migrator::export_wait_scatter(CDir *dir, export_state_t& stat)
 {
   CInode *diri = dir->get_inode();
@@ -1579,7 +1587,7 @@ bool Migrator::export_wait_scatter(CDir *dir, export_state_t& stat)
     return false;
   ScatterLock *lock = nullptr;
   for (auto l : {&diri->filelock, &diri->nestlock}) {
-    if (!l->can_wrlock(diri->get_loner())) {
+    if (!export_wrlockable(diri, l)) {
       lock = l;
       break;
     }
@@ -1643,6 +1651,8 @@ void Migrator::export_frozen(CDir *dir, uint64_t tid)
   // ok, try to grab all my locks.
   CInode *diri = dir->get_inode();
   if ((diri->is_auth() && diri->is_frozen()) ||
+      !export_wrlockable(diri, &diri->filelock) ||
+      !export_wrlockable(diri, &diri->nestlock) ||
       !export_try_grab_locks(dir, it->second.mut)) {
     if (export_wait_scatter(dir, it->second))
       return;
@@ -1760,6 +1770,21 @@ void Migrator::get_export_client_set(CInode *in, set<client_t>& client_set)
   }
 }
 
+void Migrator::export_retry(dirfrag_t df, mds_rank_t dest)
+{
+  dout(7) << "retrying export of " << df << " to mds." << dest << dendl;
+  mds->queue_waiter(new MDSInternalContextWrapper(mds,
+    new LambdaContext([this, df, dest](int) {
+      CDir *dir = mdcache->get_dirfrag(df);
+      if (!dir || !dir->is_auth() || export_state.count(dir))
+        return;
+      export_dir(dir, dest);
+      auto it = export_state.find(dir);
+      if (it != export_state.end())
+        it->second.prep_retried = true;
+    })));
+}
+
 void Migrator::handle_export_prep_ack(const cref_t<MExportDirPrepAck> &m)
 {
   CDir *dir = mdcache->get_dirfrag(m->get_dirfrag());
@@ -1782,7 +1807,12 @@ void Migrator::handle_export_prep_ack(const cref_t<MExportDirPrepAck> &m)
 
   if (!m->is_success()) {
     dout(7) << "peer couldn't acquire all needed locks or wasn't active, canceling" << dendl;
+    // our wrlock may hold up the peer's lock gather: drop it and retry once
+    bool retry = !it->second.prep_retried && !it->second.parent &&
+                 it->second.get_freeze_tree_time() < 2.0;
     export_try_cancel(dir, false);
+    if (retry)
+      export_retry(dir->dirfrag(), dest);
     return;
   }
 
