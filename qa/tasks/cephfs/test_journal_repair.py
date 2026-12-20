@@ -3,7 +3,7 @@
 Test our tools for recovering the content of damaged journals
 """
 
-from io import StringIO
+from io import BytesIO, StringIO
 import re
 import json
 import logging
@@ -751,3 +751,69 @@ wait
         log.info("Verifying that directory contents are readable...")
         dir_list = self.mount_a.run_shell(["ls", test_dir])
         self.assertIn("file_19", dir_list.stdout.getvalue().strip())
+
+    def test_recover_dentries_alternate_pool_null_dentry(self):
+        """
+        That recover_dentries into an alternate pool goes on past a null
+        dentry of a dirfrag that is not in that pool, and recovers the other
+        dirfrags of the same event.
+        """
+        self.mount_a.run_shell(["touch", "victim"])
+        victim_ino = self.mount_a.path_to_ino("victim")
+        # write the dentry to the root dirfrag object
+        self.fs.flush()
+        # the unlink journals a null dentry in the root dirfrag and the
+        # stray dentry of the file in the same event
+        self.mount_a.run_shell(["rm", "-f", "victim"])
+        self.mount_a.umount_wait()
+        self.fs.fail()
+
+        pool = "recovery_null_dn"
+        self.run_ceph_cmd("osd", "pool", "create", pool, "8")
+        self.addCleanup(self.run_ceph_cmd, "osd", "pool", "rm", pool, pool,
+                        "--yes-i-really-really-mean-it")
+        out = self.fs.journal_tool(["event", "recover_dentries", "summary",
+                                    "--alternate-pool", pool], 0)
+        self.assertIn("Errors: 0", out)
+
+        # the root is a system directory: no fnode is written for it in the
+        # alternate pool, so its null dentry is all there is to write
+        objs = self.fs.rados(["ls"], pool=pool,
+                             stdout=BytesIO()).stdout.getvalue().decode()
+        self.assertNotIn(f"{ROOT_INO:x}.00000000", objs.split())
+
+        key = f"{victim_ino:x}_head"
+        strays = [o for o in objs.split()
+                  if key in self.fs.rados(["listomapkeys", o], pool=pool,
+                                          stdout=BytesIO()).stdout.getvalue().decode().split()]
+        self.assertEqual(len(strays), 1, f"stray dentry {key} in {strays}")
+
+    def test_recover_dentries_alternate_pool_null_dentry_existing(self):
+        """
+        That recover_dentries into an alternate pool removes a null dentry
+        from a dirfrag that an earlier event wrote to that pool.
+        """
+        self.mount_a.run_shell(["touch", "victim"])
+        # write the dentry to the root dirfrag object but keep the event
+        # that created it in the journal: recovering it writes the dentry
+        # to the alternate pool, and the null dentry of the unlink, which
+        # is in the input pool, has to remove it there again.  Flushing the
+        # new file commits the dirfrag of its parent; flushing the root
+        # would only store the root inode.
+        self.fs.rank_tell(["flush_path", "/victim"])
+        self.mount_a.run_shell(["rm", "-f", "victim"])
+        self.mount_a.umount_wait()
+        self.fs.fail()
+
+        pool = "recovery_null_dn"
+        self.run_ceph_cmd("osd", "pool", "create", pool, "8")
+        self.addCleanup(self.run_ceph_cmd, "osd", "pool", "rm", pool, pool,
+                        "--yes-i-really-really-mean-it")
+        out = self.fs.journal_tool(["event", "recover_dentries", "summary",
+                                    "--alternate-pool", pool], 0)
+        self.assertIn("Errors: 0", out)
+
+        keys = self.fs.rados(["listomapkeys", f"{ROOT_INO:x}.00000000"],
+                             pool=pool,
+                             stdout=BytesIO()).stdout.getvalue().decode().split()
+        self.assertNotIn("victim_head", keys)
