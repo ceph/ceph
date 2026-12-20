@@ -546,6 +546,11 @@ add_executable(unittest_rgw_auth_sigv4 test_rgw_auth_sigv4.cc)
 add_ceph_unittest(unittest_rgw_auth_sigv4)
 target_link_libraries(unittest_rgw_auth_sigv4 ${rgw_libs} ${UNITTEST_LIBS})
 
+# unittest_rgw_http_args
+add_executable(unittest_rgw_http_args test_rgw_http_args.cc)
+add_ceph_unittest(unittest_rgw_http_args)
+target_link_libraries(unittest_rgw_http_args ${rgw_libs} ${UNITTEST_LIBS})
+
 # unittest_rgw_http_client
 add_executable(unittest_rgw_http_client test_rgw_http_client.cc)
 add_ceph_unittest(unittest_rgw_http_client)

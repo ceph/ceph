@@ -1,0 +1,126 @@
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab
+
+/*
+ * Ceph - scalable distributed file system
+ *
+ * Tests for RGWHTTPArgs::parse(), which reads the arguments that a request
+ * is served with from its query string.
+ *
+ * This is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License version 2.1, as published by the Free Software
+ * Foundation. See file COPYING.
+ *
+ */
+
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <iostream>
+#include <map>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include <boost/algorithm/string/predicate.hpp>
+
+#include "common/ceph_argparse.h"
+#include "common/ceph_context.h"
+#include "global/global_context.h"
+#include "global/global_init.h"
+
+#include "rgw_auth_s3.h"
+#include "rgw_common.h"
+
+namespace {
+
+using arg_map = std::map<std::string, std::string>;
+
+struct ParsedArgs {
+  arg_map params;
+  arg_map sys_params;
+  arg_map sub_resources;
+};
+
+ParsedArgs
+parse_args(const std::string& query)
+{
+  NoDoutPrefix dpp(g_ceph_context, ceph_subsys_rgw);
+  RGWHTTPArgs args;
+  args.set(query);
+  EXPECT_EQ(0, args.parse(&dpp));
+  return {args.get_params(), args.get_sys_params(), args.get_sub_resources()};
+}
+
+TEST(RGWHTTPArgsParse, ValueKeepsLaterEquals)
+{
+  EXPECT_EQ((arg_map{{"a", "1=2"}}), parse_args("a=1=2").params);
+}
+
+/* Queries in the forms that clients send, and that RGW sends when it forwards
+ * a request to the master zone, with the arguments they are served with. */
+TEST(RGWHTTPArgsParse, WellFormedS3Queries)
+{
+  EXPECT_EQ((arg_map{{"list-type", "2"}, {"prefix", "a/b c"}, {"delimiter", "/"}}),
+            parse_args("list-type=2&prefix=a%2Fb%20c&delimiter=%2F").params);
+  EXPECT_EQ((arg_map{{"partNumber", "1"}, {"uploadId", "2~a b+c"}}),
+            parse_args("partNumber=1&uploadId=2~a+b%2Bc").params);
+  const auto get = parse_args("versionId=v1&response-content-type=text%2Fplain");
+  EXPECT_EQ((arg_map{{"versionId", "v1"}, {"response-content-type", "text/plain"}}),
+            get.params);
+  EXPECT_EQ(get.params, get.sub_resources);
+  const auto presigned = parse_args(
+      "X-Amz-Algorithm=AWS4-HMAC-SHA256"
+      "&X-Amz-Credential=AKID%2F20261201%2Fus-east-1%2Fs3%2Faws4_request"
+      "&X-Amz-Date=20261201T000000Z&X-Amz-Expires=900"
+      "&X-Amz-SignedHeaders=host&X-Amz-Signature=0123abcd");
+  EXPECT_EQ((arg_map{{"x-amz-algorithm", "AWS4-HMAC-SHA256"},
+                     {"x-amz-credential", "AKID/20261201/us-east-1/s3/aws4_request"},
+                     {"x-amz-date", "20261201T000000Z"},
+                     {"x-amz-expires", "900"},
+                     {"x-amz-signedheaders", "host"},
+                     {"x-amz-signature", "0123abcd"}}),
+            presigned.params);
+}
+
+TEST(RGWHTTPArgsParse, WellFormedAdminQueries)
+{
+  const auto key = parse_args("key&uid=u1&subuser=s1&key-type=swift");
+  EXPECT_EQ((arg_map{{"key", ""}, {"uid", "u1"}, {"subuser", "s1"},
+                     {"key-type", "swift"}}),
+            key.params);
+  EXPECT_EQ((arg_map{{"key", ""}}), key.sub_resources);
+  const auto subuser = parse_args("subuser&uid=u1&subuser=s1");
+  EXPECT_EQ((arg_map{{"subuser", "s1"}, {"uid", "u1"}}), subuser.params);
+  EXPECT_EQ((arg_map{{"subuser", ""}}), subuser.sub_resources);
+  EXPECT_EQ((arg_map{{"caps", ""}, {"uid", "u1"}, {"user-caps", "usage=read"}}),
+            parse_args("caps&uid=u1&user-caps=usage%3Dread").params);
+  EXPECT_EQ((arg_map{{"policy", ""}}),
+            parse_args("policy&bucket=b1&object=o1").sub_resources);
+  EXPECT_EQ((arg_map{{"object", ""}}),
+            parse_args("object&bucket=b1&object=o1").sub_resources);
+  // forwarded to the master zone: one value per name, sorted by name, and an
+  // empty value written as the bare name
+  EXPECT_EQ((arg_map{{"key", ""}}),
+            parse_args("key&key-type=swift&subuser=s1&uid=u1").sub_resources);
+  EXPECT_EQ((arg_map{{"subuser", ""}}),
+            parse_args("key-type=swift&subuser=s1&uid=u1").sub_resources);
+  EXPECT_EQ((arg_map{{"object", ""}}),
+            parse_args("bucket=b1&object=o1").sub_resources);
+}
+
+} // anonymous namespace
+
+int
+main(int argc, char** argv)
+{
+  auto args = argv_to_vec(argc, argv);
+  auto cct = global_init(
+      nullptr, args, CEPH_ENTITY_TYPE_CLIENT, CODE_ENVIRONMENT_UTILITY,
+      CINIT_FLAG_NO_DEFAULT_CONFIG_FILE);
+  (void)cct;
+  common_init_finish(g_ceph_context);
+  ::testing::InitGoogleTest(&argc, argv);
+  return RUN_ALL_TESTS();
+}
