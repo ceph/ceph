@@ -13,3 +13,4 @@ overrides:
       - responding to mclientcaps
       - RECENT_CRASH
       - MON_DOWN
+      - \(OSDMAP_FLAGS\)
