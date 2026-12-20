@@ -175,6 +175,47 @@ TEST(RGWHTTPArgsParse, EncodedEqualsDoesNotSplit)
             parse_args("versionId%3Dv1&versionId=v2").params);
 }
 
+/* The admin API chooses an operation by the admin sub-resource given without
+ * a value; the same names can follow as arguments with a value. The order of
+ * the parameters must not change the operation. */
+TEST(RGWHTTPArgsParse, AdminSubResourceDoesNotDependOnOrder)
+{
+  expect_same_args("key&uid=u1&subuser=s1&key-type=swift",
+                   "subuser=s1&key&uid=u1&key-type=swift");
+  EXPECT_EQ((arg_map{{"key", ""}}),
+            parse_args("subuser=s1&key&uid=u1&key-type=swift").sub_resources);
+  EXPECT_EQ((arg_map{{"subuser", ""}}),
+            parse_args("subuser=s1&uid=u1&subuser").sub_resources);
+  EXPECT_EQ((arg_map{{"object", ""}}),
+            parse_args("bucket=b1&object=o1&object").sub_resources);
+  EXPECT_EQ((arg_map{{"policy", ""}}),
+            parse_args("object=o1&policy&bucket=b1").sub_resources);
+  // with no admin sub-resource given without a value, each one given is
+  // filed, as a forwarded request that carries only subuser=s1 needs
+  EXPECT_EQ((arg_map{{"subuser", ""}}),
+            parse_args("subuser=s1&uid=u1").sub_resources);
+  expect_same_args("caps&key&uid=u1", "key&caps&uid=u1");
+  EXPECT_EQ((arg_map{{"caps", ""}, {"key", ""}}),
+            parse_args("key&uid=u1&caps").sub_resources);
+  // a value that decodes to nothing is no value, as in the canonical query
+  expect_same_args("key&uid=u1&subuser=s1&key-type=swift",
+                   "key=x%+&uid=u1&subuser=s1&key-type=swift");
+  EXPECT_EQ((arg_map{{"key", ""}}),
+            parse_args("key=x%+&uid=u1&subuser=s1&key-type=swift").sub_resources);
+}
+
+TEST(RGWHTTPArgsParse, AdminSubResourceRemoved)
+{
+  NoDoutPrefix dpp(g_ceph_context, ceph_subsys_rgw);
+  RGWHTTPArgs args;
+  args.set("key&uid=u1&subuser=s1");
+  ASSERT_EQ(0, args.parse(&dpp));
+  args.remove("key");
+  EXPECT_EQ((arg_map{{"subuser", ""}}), args.get_sub_resources());
+  args.append("quota", "");
+  EXPECT_EQ((arg_map{{"quota", ""}}), args.get_sub_resources());
+}
+
 } // anonymous namespace
 
 int

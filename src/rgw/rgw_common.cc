@@ -933,6 +933,22 @@ int RGWHTTPArgs::parse(const DoutPrefixProvider *dpp)
   return 0;
 }
 
+namespace {
+// the admin API sub-resources, which choose an admin operation
+constexpr std::array<std::string_view, 9> admin_subresource_names = {
+  "subuser", "key", "caps", "index", "policy", "quota", "list", "object", "sync"
+};
+
+int admin_subresource_index(std::string_view name)
+{
+  const auto i = std::ranges::find(admin_subresource_names, name);
+  if (i == admin_subresource_names.end()) {
+    return -1;
+  }
+  return i - admin_subresource_names.begin();
+}
+} // anonymous namespace
+
 void RGWHTTPArgs::remove(const string& name)
 {
   auto val_iter = val_map.find(name);
@@ -948,6 +964,12 @@ void RGWHTTPArgs::remove(const string& name)
   auto subres_iter = sub_resources.find(name);
   if (subres_iter != std::end(sub_resources)) {
     sub_resources.erase(subres_iter);
+  }
+
+  if (const auto i = admin_subresource_index(name); i >= 0) {
+    admin_subresources &= ~(1u << i);
+    admin_subresources_without_value &= ~(1u << i);
+    file_admin_subresources();
   }
 }
 
@@ -995,18 +1017,31 @@ void RGWHTTPArgs::append(const string& name, const string& val)
       sub_resources[name] = val;
       has_resp_modifier = true;
     }
-  } else if  ((name.compare("subuser") == 0) ||
-              (name.compare("key") == 0) ||
-              (name.compare("caps") == 0) ||
-              (name.compare("index") == 0) ||
-              (name.compare("policy") == 0) ||
-              (name.compare("quota") == 0) ||
-              (name.compare("list") == 0) ||
-              (name.compare("object") == 0) ||
-              (name.compare("sync") == 0)) {
-    if (!admin_subresource_added) {
+  } else if (const auto i = admin_subresource_index(name); i >= 0) {
+    // the admin API names an operation with a parameter given without a
+    // value, as in "?key&uid=u1&subuser=s1", and some operations take the
+    // same names as arguments with a value. a SigV4 signature does not cover
+    // the order of the parameters, so the order must not choose the
+    // operation: file every name given without a value or, if each one has
+    // a value, every name given
+    admin_subresources |= 1u << i;
+    if (val.empty()) {
+      admin_subresources_without_value |= 1u << i;
+    }
+    file_admin_subresources();
+  }
+}
+
+void RGWHTTPArgs::file_admin_subresources()
+{
+  const auto filed = admin_subresources_without_value ?
+      admin_subresources_without_value : admin_subresources;
+  for (std::size_t i = 0; i < admin_subresource_names.size(); i++) {
+    const std::string name{admin_subresource_names[i]};
+    if (filed & (1u << i)) {
       sub_resources[name] = "";
-      admin_subresource_added = true;
+    } else {
+      sub_resources.erase(name);
     }
   }
 }

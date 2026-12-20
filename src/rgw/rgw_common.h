@@ -408,7 +408,12 @@ class RGWHTTPArgs {
   std::map<std::string, std::string> sys_val_map;
   std::map<std::string, std::string> sub_resources;
   bool has_resp_modifier = false;
-  bool admin_subresource_added = false;
+  // the admin API sub-resources given, and those of them given without a
+  // value, as bits indexed like admin_subresource_names in rgw_common.cc
+  uint16_t admin_subresources = 0;
+  uint16_t admin_subresources_without_value = 0;
+
+  void file_admin_subresources();
  public:
   RGWHTTPArgs() = default;
   explicit RGWHTTPArgs(const std::string& s, const DoutPrefixProvider *dpp) {
@@ -419,6 +424,8 @@ class RGWHTTPArgs {
   /** Set the arguments; as received */
   void set(const std::string& s) {
     has_resp_modifier = false;
+    admin_subresources = 0;
+    admin_subresources_without_value = 0;
     val_map.clear();
     sub_resources.clear();
     str = s;
