@@ -740,6 +740,7 @@ int SSDDriver::append_data(const DoutPrefixProvider* dpp, const::std::string& ke
 
     nbytes = fwrite(src.c_str(), 1, src.length(), cache_file);
     if (nbytes != src.length()) {
+        fclose(cache_file);
         ldpp_dout(dpp, 0) << "ERROR: append_data: fwrite has returned error: nbytes!=len, nbytes=" << nbytes << ", len=" << bl_data.length() << dendl;
         return -EIO;
     }
