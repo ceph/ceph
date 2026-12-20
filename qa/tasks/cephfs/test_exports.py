@@ -938,6 +938,7 @@ class TestExportToStoppingRank(CephFSTestCase):
         self.fs.set_var('balance_automate', False)
         self.status = self.fs.wait_for_daemons()
         self.mount_a.run_shell_payload('mkdir -p a/b && touch a/b/f')
+        self.ino_b = self.mount_a.path_to_ino('a/b')
 
     def _export_dir(self, path, source, target):
         self.fs.rank_asok(['export', 'dir', path, str(target)], rank=source, status=self.status)
@@ -947,6 +948,61 @@ class TestExportToStoppingRank(CephFSTestCase):
 
     def _export_states(self, rank):
         return self.fs.rank_asok(['dump_export_states'], rank=rank, status=self.status)
+
+    def _dump_inode(self, ino, rank):
+        return self.fs.rank_asok(['dump', 'inode', str(ino)], rank=rank,
+                                 status=self.status)
+
+    def _locks_of_b(self, rank):
+        """
+        The lock states and whether scattered stats are dirty of the inode
+        of 'b' on the given rank.
+        """
+        d = self._dump_inode(self.ino_b, rank)
+        # a lock in sync and not held dumps no state
+        states = {lock: d[lock].get('state', 'sync') for lock in
+                  ('filelock', 'nestlock', 'dirfragtreelock', 'snaplock')}
+        return states, d.get('pins', {}).get('dirtyscattered', 0) > 0
+
+    def _exporter_needs_no_auth(self):
+        """
+        That rank 0 can take the locks for exporting /a/b on its replica of
+        the inode of 'b' without asking rank 1, the auth of that inode.
+
+        The exporter wrlocks the filelock and the nestlock of the inode of
+        the subtree root, which a replica can do only in mix, and rdlocks
+        its dirfragtreelock and the snaplocks of it and its ancestors,
+        which it can do in sync.  For a wrlock in any other state it auth
+        pins the inode on rank 1, and for a rdlock it waits for rank 1 to
+        change the lock state, so with rank 1 paused it never sends the
+        export discover to rank 2.  The ancestors, 'a' and the root, have
+        their inodes in the root dirfrag, so rank 0 is their auth.
+        """
+        states, dirty = self._locks_of_b(0)
+        log.info(f"locks of 'b' on rank 0: {states} dirty scatter: {dirty}")
+        return not dirty and states == {'filelock': 'mix', 'nestlock': 'mix',
+                                        'dirfragtreelock': 'sync',
+                                        'snaplock': 'sync'}
+
+    def _locks_of_b_settled(self):
+        """
+        That neither rank has dirty scattered stats on the inode of 'b'
+        left to write back, which would take the scatterlocks of rank 1
+        out of mix (and then to sync, where they stay), and that rank 0
+        need not ask rank 1 for the export locks.
+        """
+        _, auth_dirty = self._locks_of_b(1)
+        return not auth_dirty and self._exporter_needs_no_auth()
+
+    def _pause_rank1(self, rank1):
+        self.fs.rank_freeze(True, rank=1)
+        self.fs.mds_signal(rank1['name'], signal.SIGSTOP)
+
+    def _resume_rank1(self, rank1):
+        self.fs.mds_signal(rank1['name'], signal.SIGCONT)
+        self.wait_until_true(lambda: 'laggy_since' not in self.fs.get_rank(rank=1),
+                             timeout=self.fs.beacon_timeout)
+        self.fs.rank_freeze(False, rank=1)
 
     def test_importer_stops_while_discovering(self):
         """
@@ -972,12 +1028,53 @@ class TestExportToStoppingRank(CephFSTestCase):
 
         rank1 = self.fs.get_rank(rank=1, status=self.status)
         rank2 = self.fs.get_rank(rank=2, status=self.status)
-        discovers = self._traverse_discover(2)
 
-        # pause rank 1 so that discovers sent to it are not replied back
-        self.fs.rank_freeze(True, rank=1)
-        self.fs.mds_signal(rank1['name'], signal.SIGSTOP)
+        # Rank 1 is paused to hold back the discover of rank 2, but the
+        # exporter must not need rank 1 itself, or the export stops before
+        # its discover is sent.  The export of /a/b by rank 1 leaves the
+        # scatterlocks of 'b' in mix, but a write back of scattered stats
+        # dirtied around the exports takes them out of mix.  Wait until
+        # nothing is left to write back and the states hold over a scatter
+        # nudge interval, and check them again with rank 1 paused, as only
+        # rank 1 changes them.  Exporting /a/b to rank 1 and back again
+        # brings them back to mix.
+        nudge = float(self.fs.rank_asok(['config', 'get', 'mds_scatter_nudge_interval'],
+                                        rank=0, status=self.status)
+                      ['mds_scatter_nudge_interval'])
+        hold = int(nudge) + 2
+        paused = False
         try:
+            for attempt in range(5):
+                if attempt > 0:
+                    self._export_dir('/a/b', 0, 1)
+                    self._wait_subtrees([('/a', 1)], status=self.status,
+                                        rank='all', path='/a')
+                    self._export_dir('/a/b', 1, 0)
+                    self._wait_subtrees([('/a', 1), ('/a/b', 0)],
+                                        status=self.status, rank='all',
+                                        path='/a')
+                try:
+                    self.wait_until_true_and_hold(self._locks_of_b_settled,
+                                                  timeout=hold + 30,
+                                                  success_hold_time=hold,
+                                                  period=1)
+                except RuntimeError:
+                    log.info(f"attempt {attempt}: the locks of 'b' did not settle")
+                    continue
+                # pause rank 1 so that discovers sent to it are not replied back
+                paused = True
+                self._pause_rank1(rank1)
+                # let lock messages that rank 1 sent before it stopped arrive
+                time.sleep(2)
+                if self._exporter_needs_no_auth():
+                    break
+                log.info(f"attempt {attempt}: the locks of 'b' changed")
+                self._resume_rank1(rank1)
+                paused = False
+            else:
+                self.fail("the exporter needs rank 1 for the locks of 'b'")
+
+            discovers = self._traverse_discover(2)
             self._export_dir('/a/b', 0, 2)
 
             # the importer must be waiting on a discover
@@ -998,10 +1095,8 @@ class TestExportToStoppingRank(CephFSTestCase):
             self.assertTrue(info['flags'] & 1, 'rank 1 is not frozen')
             self.fs.wait_for_state('up:stopping', rank=2, timeout=60)
         finally:
-            self.fs.mds_signal(rank1['name'], signal.SIGCONT)
-            self.wait_until_true(lambda: 'laggy_since' not in self.fs.get_rank(rank=1),
-                                 timeout=self.fs.beacon_timeout)
-            self.fs.rank_freeze(False, rank=1)
+            if paused:
+                self._resume_rank1(rank1)
 
         # rank 2 must finish stopping -- no crashes, not stuck in up:stopping
         def rank2_stopped():
