@@ -258,6 +258,116 @@ TEST(RGWHTTPArgsParse, LowerCasedNameDoesNotDependOnOrder)
             parse_args("X-Amz-Meta-A=2&X-Amz-Meta-A=1").params);
 }
 
+/* Parsing a query must give the arguments that parsing its canonical query
+ * gives; then two queries with one canonical query, which one signature
+ * covers, are served with the same arguments. Checked for every query of one
+ * or two parameters built from the names and values below; for each of those
+ * parameters with a '+' put at every position, alone and beside other
+ * parameters; for every order of three parameters from a set whose names
+ * collide; each with the canonical query of a header-signed and of a
+ * presigned request. A presigned canonical query leaves out X-Amz-Signature
+ * in any case, which the parser keeps for authentication, so arguments of
+ * that name are not compared. No parameter holds whitespace, which a request
+ * target cannot hold. */
+TEST(RGWHTTPArgsParse, SameCanonicalQuerySameArguments)
+{
+  const std::vector<std::string> names = {
+    "acl", "%61cl", "acl%", "acl%4", "acl%zz", "acl%+", "acl+", "+acl",
+    "%3Facl", "?acl", "versionId", "versionId%", "versionId%3Dv",
+    "versionId%3dv", "X-Amz-Meta-A", "x-amz-meta-a", "X-Amz-Meta-a",
+    "X-Amz-Meta-%41", "key", "%6Bey", "key%+", "subuser", "caps", "policy",
+    "object", "rgwx-uid", "a+b", "a%20b", "a%2Bb", "X-Amz-Signature",
+    "x-amz-signature", "X-AMZ-SIGNATURE"};
+  const std::vector<std::string> values = {
+    "", "=", "=v", "=%76", "=%zz", "=v%", "=v%2", "=%3D", "=a=b", "=+",
+    "=%2B", "=%+", "=v%+", "=+%", "=%2+", "=%+2", "=v+%2B+"};
+  const std::vector<std::string> partners = {
+    "key", "subuser=s1", "X-Amz-Meta-a=1", "acl=%zz"};
+  const std::vector<std::string> colliding = {
+    "X-Amz-Meta-a=1", "X-Amz-Meta-A=2", "x-amz-meta-a=3", "X-Amz-Meta-%41=4",
+    "key", "key=x%+", "subuser", "subuser=s1", "caps", "policy", "object",
+    "object=o1"};
+  std::vector<std::string> params;
+  for (const auto& n : names) {
+    for (const auto& v : values) {
+      params.push_back(n + v);
+    }
+  }
+  const auto no_signature = [] (arg_map m) {
+    std::erase_if(m, [] (const auto& kv) {
+      return boost::algorithm::iequals(kv.first, "x-amz-signature");
+    });
+    return m;
+  };
+  // a presigned query of X-Amz-Signature alone has an empty canonical query
+  const auto signature_only = [] (const std::string& query) {
+    std::string_view rest = query;
+    for (;;) {
+      const auto amp = rest.find('&');
+      const auto param = rest.substr(0, amp);
+      if (!boost::algorithm::iequals(param.substr(0, param.find('=')),
+                                     "X-Amz-Signature")) {
+        return false;
+      }
+      if (amp == std::string_view::npos) {
+        return true;
+      }
+      rest.remove_prefix(amp + 1);
+    }
+  };
+  long checked = 0;
+  long mismatches = 0;
+  const auto check = [&] (const std::string& query) {
+    for (const bool presigned : {false, true}) {
+      if (presigned && signature_only(query)) {
+        continue;
+      }
+      const auto canonical = canonical_qs(query, presigned);
+      auto a = parse_args(query);
+      auto b = parse_args(canonical);
+      if (presigned) {
+        a.params = no_signature(a.params);
+        b.params = no_signature(b.params);
+      }
+      ++checked;
+      if (a.params != b.params || a.sys_params != b.sys_params ||
+          a.sub_resources != b.sub_resources) {
+        if (++mismatches <= 5) {
+          ADD_FAILURE() << (presigned ? "presigned" : "header-signed")
+                        << " query \"" << query << "\" parses unlike its"
+                        << " canonical query \"" << canonical << "\"";
+        }
+      }
+    }
+  };
+  for (const auto& p : params) {
+    check(p);
+    for (const auto& q : params) {
+      check(p + "&" + q);
+    }
+    for (std::size_t i = 0; i <= p.size(); i++) {
+      const auto plus = p.substr(0, i) + "+" + p.substr(i);
+      check(plus);
+      for (const auto& q : partners) {
+        check(plus + "&" + q);
+        check(q + "&" + plus);
+      }
+    }
+  }
+  for (std::size_t i = 0; i < colliding.size(); i++) {
+    for (std::size_t j = 0; j < colliding.size(); j++) {
+      for (std::size_t k = 0; k < colliding.size(); k++) {
+        if (i != j && j != k && i != k) {
+          check(colliding[i] + "&" + colliding[j] + "&" + colliding[k]);
+        }
+      }
+    }
+  }
+  std::cout << "checked " << checked << " queries, " << mismatches
+            << " parsed unlike their canonical query" << std::endl;
+  EXPECT_EQ(0, mismatches);
+}
+
 } // anonymous namespace
 
 int
