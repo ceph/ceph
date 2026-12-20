@@ -1,0 +1,31 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          Query string parameters are now split and decoded the way the SigV4
+          canonical query splits and decodes them. Each parameter is split at its
+          first `=` before its name and value are URL-decoded, with `+` read as
+          `%20`. An empty parameter, as in `a&&b`, is left out. So an encoded `=`
+          (`%3D`) no longer ends a name. A malformed percent-escape no longer
+          discards the whole parameter. Instead, the name or value it is in
+          becomes empty (an escape that is not hex, or one followed by `+`) or
+          ends at the escape (an escape cut short). A `?` at the start of the
+          query string, as in `/bucket/obj??acl`, is part of the first parameter's
+          name.
+        - |
+          The query of an `x-amz-copy-source` header is read in the same way:
+          `obj??versionId=V` and `obj?versionId%3DV` now copy the current version.
+          So are the endpoint arguments of notification topics stored by earlier
+          releases: an argument whose value holds a malformed escape is now kept,
+          empty or cut, instead of being dropped.
+        - |
+          When two spellings of a query parameter name that RGW lower-cases, such
+          as `X-Amz-Meta-A` and `x-amz-meta-a`, are both given, the value of the
+          spelling that sorts last is used, whatever their order.
+        - |
+          An admin API request that names more than one admin sub-resource
+          (`subuser`, `key`, `caps`, `index`, `policy`, `quota`, `list`, `object`,
+          `sync`) is dispatched by the one given without a value, as in
+          `/admin/user?key&uid=u1&subuser=s1`, whatever the order of the
+          parameters.
