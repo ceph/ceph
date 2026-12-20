@@ -7702,7 +7702,7 @@ void Server::_file_migrate_start_copy(std::shared_ptr<FileMigrate> fm)
  * which makes the OSD turn what is there now into that clone.
  */
 void Server::_file_migrate_copy_step(std::shared_ptr<FileMigrate> fm,
-                                     uint64_t i, size_t k)
+                                     uint64_t i, size_t k, unsigned attempt)
 {
   object_t oid = file_object_t(fm->in->ino(), i);
   snapid_t src = CEPH_NOSNAP;
@@ -7738,9 +7738,15 @@ void Server::_file_migrate_copy_step(std::shared_ptr<FileMigrate> fm,
   }
   const bool copies_head = src == CEPH_NOSNAP && head;
   auto fin = new C_OnFinisher(
-    new C_IO_Wrapper(mds, new LambdaContext([this, fm, i, k, copies_head, oid,
-                                             snapc](int r) {
+    new C_IO_Wrapper(mds, new LambdaContext([this, fm, i, k, attempt,
+                                             copies_head, oid, snapc](int r) {
       ceph_assert(g_conf().get_val<int64_t>("mds_kill_file_migrate_at") != 1);
+      // the source changed under copy-get: with the lock held, only the
+      // MDS's own backtrace update of object 0 does that
+      if (r == -ERANGE && !fm->precopying && attempt < 3) {
+        _file_migrate_copy_step(fm, i, k, attempt + 1);
+        return;
+      }
       if (fm->whole && (r == 0 || r == -ENOENT) &&
           k < fm->objects[i].clones.size()) {
         _file_migrate_copy_step(fm, i, k + 1);

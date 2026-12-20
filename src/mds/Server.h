@@ -311,7 +311,7 @@ public:
   std::map<inodeno_t, std::shared_ptr<FileMigrate>> file_migrates;
   bool _file_migrate_find_versions(std::shared_ptr<FileMigrate> fm);
   void _file_migrate_copy_step(std::shared_ptr<FileMigrate> fm, uint64_t i,
-                               size_t k);
+                               size_t k, unsigned attempt = 0);
   void _file_migrate_start_copy(std::shared_ptr<FileMigrate> fm);
   void _file_migrate_issue(std::shared_ptr<FileMigrate> fm);
   void _file_migrate_op_finish(std::shared_ptr<FileMigrate> fm, int r);
