@@ -7374,6 +7374,21 @@ void Server::_file_migrate_forget(const MDRequestRef& mdr)
   }
 }
 
+// the MDS's writes ignore the full flags (FULL_FORCE), so check them here
+int Server::_file_migrate_check_full(int64_t pool)
+{
+  return mds->objecter->with_osdmap([pool](const OSDMap& o) {
+    const pg_pool_t *p = o.get_pg_pool(pool);
+    if (!p)
+      return -ENOENT;
+    if (p->has_flag(pg_pool_t::FLAG_FULL_QUOTA))
+      return -EDQUOT;
+    if (p->has_flag(pg_pool_t::FLAG_FULL))
+      return -ENOSPC;
+    return 0;
+  });
+}
+
 void Server::_file_migrate_reply(const MDRequestRef& mdr, int r)
 {
   if (!mdr->client_request) {
@@ -7396,6 +7411,13 @@ void Server::_file_migrate_begin(const MDRequestRef& mdr, CInode *cur,
 
   file_layout_t to = cur->get_projected_inode()->layout;
   to.pool_id = pool;
+
+  if (to.pool_id != cur->get_projected_inode()->layout.pool_id) {
+    if (int r = _file_migrate_check_full(pool); r < 0) {
+      _file_migrate_reply(mdr, r);
+      return;
+    }
+  }
 
   // Not with the file still being copied without a lock for someone else:
   // both write the same objects.
@@ -7852,6 +7874,8 @@ void Server::_file_migrate_op_finish(std::shared_ptr<FileMigrate> fm, int r)
       _file_migrate_precopied(fm);
       return;
     }
+    if (!fm->err)
+      fm->err = _file_migrate_check_full(fm->to.pool_id);  // filled meanwhile
     if (fm->err) {
       file_migrates.erase(fm->in->ino());
       mdcache->discard_migrate_copy(fm->in->ino(), fm->to, fm->next);

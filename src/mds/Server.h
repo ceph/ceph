@@ -304,6 +304,7 @@ public:
   void handle_client_dir_migrate(const MDRequestRef& mdr, CInode *cur,
                                  const std::string& value);
   void _file_migrate_begin(const MDRequestRef& mdr, CInode *cur, int64_t pool);
+  int _file_migrate_check_full(int64_t pool);
   void _file_migrate_forget(const MDRequestRef& mdr);
   void _file_migrate_reply(const MDRequestRef& mdr, int r);
   void _file_migrate_wait_flush(std::shared_ptr<FileMigrate> fm);
