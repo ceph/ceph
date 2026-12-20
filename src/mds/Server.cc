@@ -2193,6 +2193,8 @@ void Server::submit_mdlog_entry(LogEvent *le, MDSLogContextBase *fin, const MDRe
 void Server::respond_to_request(const MDRequestRef& mdr, int r)
 {
   mdr->result = r;
+  if (!file_migrates.empty())
+    _file_migrate_forget(mdr);
   if (mdr->client_request) {
     if (mdr->is_batch_head()) {
       dout(20) << __func__ << ": batch head " << *mdr << dendl;
@@ -7351,6 +7353,20 @@ void Server::dispatch_file_migrate(const MDRequestRef& mdr)
     return;
   }
   _file_migrate_begin(mdr, args->in, args->pool);
+}
+
+/*
+ * A request replies only once its copy is done, whatever the path: a
+ * precopied one can fail the checks it meets again when it is redispatched.
+ */
+void Server::_file_migrate_forget(const MDRequestRef& mdr)
+{
+  for (auto it = file_migrates.begin(); it != file_migrates.end(); ++it) {
+    if (it->second->mdr == mdr) {
+      file_migrates.erase(it);
+      return;
+    }
+  }
 }
 
 void Server::_file_migrate_reply(const MDRequestRef& mdr, int r)
