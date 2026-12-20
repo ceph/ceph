@@ -15,6 +15,9 @@ if TYPE_CHECKING:
 SCHEDULE_INTERVAL = "interval"
 SCHEDULE_START_TIME = "start_time"
 
+# (pool id or None for the global level, namespace or None for a pool level)
+AuthorizedFuncT = Callable[[Optional[str], Optional[str]], bool]
+
 
 class LevelSpec:
 
@@ -97,12 +100,15 @@ class LevelSpec:
         return LevelSpec(name, id, str(pool_id), namespace, None)
 
     @classmethod
-    def from_name(cls,
-                  module: 'Module',
-                  name: str,
-                  namespace_validator: Optional[Callable] = None,
-                  image_validator: Optional[Callable] = None,
-                  allow_image_level: bool = True) -> 'LevelSpec':
+    def parse_name(cls,
+                   name: str,
+                   allow_image_level: bool = True
+                   ) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+        """
+        Split a level name into its pool, namespace and image names
+        without looking any of them up. The namespace is None when the
+        name has no namespace part ('rbd/', 'rbd/image').
+        """
         # parse names like:
         # '', 'rbd/', 'rbd/ns/', 'rbd//image', 'rbd/image', 'rbd/ns/image'
         match = re.match(r'^(?:([^/]+)/(?:(?:([^/]*)/|)(?:([^/@]+))?)?)?$',
@@ -112,14 +118,25 @@ class LevelSpec:
         if match.group(3) and not allow_image_level:
             raise ValueError(
                 "invalid name {}: image level is not allowed".format(name))
+        return match.group(1), match.group(2), match.group(3)
+
+    @classmethod
+    def from_name(cls,
+                  module: 'Module',
+                  name: str,
+                  namespace_validator: Optional[Callable] = None,
+                  image_validator: Optional[Callable] = None,
+                  allow_image_level: bool = True) -> 'LevelSpec':
+        parsed_pool, parsed_namespace, parsed_image = cls.parse_name(
+            name, allow_image_level)
 
         id = ""
         pool_id = None
         namespace = None
         image_name = None
         image_id = None
-        if match.group(1):
-            pool_name = match.group(1)
+        if parsed_pool:
+            pool_name = parsed_pool
             try:
                 pool_id = module.rados.pool_lookup(pool_name)
                 if pool_id is None:
@@ -128,10 +145,10 @@ class LevelSpec:
                     raise ValueError("{} is not an RBD pool".format(pool_name))
                 pool_id = str(pool_id)
                 id += pool_id
-                if match.group(2) is not None or match.group(3):
+                if parsed_namespace is not None or parsed_image:
                     id += "/"
                     with module.rados.open_ioctx(pool_name) as ioctx:
-                        namespace = match.group(2) or ""
+                        namespace = parsed_namespace or ""
                         if namespace:
                             namespaces = rbd.RBD().namespace_list(ioctx)
                             if namespace not in namespaces:
@@ -142,8 +159,8 @@ class LevelSpec:
                             ioctx.set_namespace(namespace)
                             if namespace_validator:
                                 namespace_validator(ioctx)
-                        if match.group(3):
-                            image_name = match.group(3)
+                        if parsed_image:
+                            image_name = parsed_image
                             try:
                                 with rbd.Image(ioctx, image_name,
                                                read_only=True) as image:
@@ -587,7 +604,9 @@ class Schedules:
                 return True
         return False
 
-    def to_list(self, level_spec: LevelSpec) -> Dict[str, dict]:
+    def to_list(self,
+                level_spec: LevelSpec,
+                authorized: Optional[AuthorizedFuncT] = None) -> Dict[str, dict]:
         if level_spec.id in self.schedules:
             parent: Optional[LevelSpec] = level_spec
         else:
@@ -608,6 +627,8 @@ class Schedules:
         result = {}
         for level_spec_id, schedule in self.schedules.items():
             ls = self.level_specs[level_spec_id]
+            if authorized and not authorized(ls.pool_id, ls.namespace):
+                continue
             if ls == parent or ls == level_spec or ls.is_child_of(level_spec):
                 result[level_spec_id] = {
                     'name': schedule.name,

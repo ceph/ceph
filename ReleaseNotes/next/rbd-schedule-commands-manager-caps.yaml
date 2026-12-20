@@ -1,0 +1,31 @@
+release-notes:
+  section:
+    rbd:
+      notes:
+        - |
+          The `rbd mirror snapshot schedule` and `rbd trash purge schedule`
+          commands are now limited to the pool and namespace of the client's
+          `profile rbd` or `profile rbd-read-only` Manager cap. The `rbd task`
+          and `rbd perf image` commands already are. Outside the cap, `add` and
+          `remove` fail with `EACCES`. So do `list` and `status` of a pool,
+          namespace or image. For all pools, `list` and `status` show only the
+          schedules within the cap. A schedule for a whole pool requires a cap
+          with no `namespace` argument. A schedule for all pools requires a cap
+          with neither a `pool` nor a `namespace` argument.
+
+          A client that reaches these commands only through `allow command`
+          grants is now refused, as it already is for the `rbd task` commands.
+          Give it `profile rbd pool=<pool>` or
+          `profile rbd-read-only pool=<pool>` instead.
+
+          These commands are now refused when they are sent to a Monitor instead
+          of the Manager, for example with `mon_command()`. For all pools,
+          `list` and `status` sent that way show no schedules. Send the commands
+          to the Manager, as the `rbd` and `ceph` command-line tools and
+          `mgr_command()` do.
+
+          Schedules added before the upgrade stay and keep running. A client can
+          no longer remove one that its cap does not cover. After the upgrade,
+          list every schedule as an administrator with
+          `rbd trash purge schedule ls -R` and
+          `rbd mirror snapshot schedule ls -R`. Remove any that are not wanted.

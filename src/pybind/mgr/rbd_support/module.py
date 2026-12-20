@@ -9,17 +9,19 @@ import inspect
 import rados
 import rbd
 import traceback
-from typing import cast, Any, Callable, Optional, Tuple, TypeVar
+from typing import cast, Any, Callable, Dict, Optional, Tuple, TypeVar, Union
 
 from .cli import RBDSupportCLICommand
 
-from mgr_module import MgrModule, Option
-from threading import Thread, Event
+from mgr_module import HandleCommandResult, MgrModule, Option
+from threading import Thread, Event, local
 
-from .common import NotAuthorizedError
+from .common import NotAuthorizedError, authorize_level_request, \
+    get_rbd_pools, is_authorized_for_level
 from .mirror_snapshot_schedule import image_validator, namespace_validator, \
     LevelSpec, MirrorSnapshotScheduleHandler
 from .perf import PerfHandler, OSD_PERF_QUERY_COUNTERS
+from .schedule import AuthorizedFuncT
 from .task import TaskHandler
 from .trash_purge_schedule import TrashPurgeScheduleHandler
 
@@ -34,6 +36,20 @@ class ImageSortBy(enum.Enum):
 
 
 FuncT = TypeVar('FuncT', bound=Callable)
+
+
+def level_key(level_spec: str,
+              allow_image_level: bool) -> Tuple[Optional[str], Optional[str]]:
+    """
+    The pool and namespace a level is authorized on: no pool for the level of
+    all pools, no namespace for a pool level, and the default namespace ''
+    for an image named without one ('rbd/image').
+    """
+    pool_name, namespace, image_name = LevelSpec.parse_name(level_spec,
+                                                            allow_image_level)
+    if image_name and namespace is None:
+        namespace = ''
+    return pool_name, namespace
 
 
 def with_latest_osdmap(func: FuncT) -> FuncT:
@@ -86,6 +102,7 @@ class Module(MgrModule):
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super(Module, self).__init__(*args, **kwargs)
+        self.client_command = local()
         self.client_blocklisted = Event()
         self.module_ready = False
         self.init_handlers()
@@ -139,6 +156,53 @@ class Module(MgrModule):
         # shut down client and deregister it from MgrMap
         super().shutdown()
 
+    def _handle_command(self,
+                        inbuf: str,
+                        cmd: Dict[str, Any]) -> Union[HandleCommandResult,
+                                                      Tuple[int, str, str]]:
+        self.client_command.active = True
+        try:
+            return super()._handle_command(inbuf, cmd)
+        finally:
+            self.client_command.active = False
+
+    def _serving_client_command(self) -> bool:
+        # is_authorized() tests the caps of the client whose command is being
+        # handled. Other modules call the schedule methods through remote()
+        # with no client behind the call, and these are not tested.
+        return getattr(self.client_command, 'active', False)
+
+    def authorize_level_spec(self,
+                             level_spec: str,
+                             allow_image_level: bool = True) -> None:
+        """
+        Refuse a level outside the client's caps before any lookup.
+        """
+        if not self._serving_client_command():
+            return
+        authorize_level_request(self, *level_key(level_spec, allow_image_level))
+
+    def level_spec_filter(self,
+                          level_spec: str,
+                          allow_image_level: bool = True) -> Optional[AuthorizedFuncT]:
+        """
+        For list and status: refuse a pool, namespace or image level outside
+        the client's caps, and return a filter that keeps only the schedules
+        within them. The global level lists whatever the filter keeps.
+        """
+        if not self._serving_client_command():
+            return None
+        pool_name, namespace = level_key(level_spec, allow_image_level)
+        if pool_name is not None:
+            authorize_level_request(self, pool_name, namespace)
+        pools = get_rbd_pools(self)
+
+        def authorized(pool_id: Optional[str], namespace: Optional[str]) -> bool:
+            # a pool that is gone from the OSD map is asked as all pools
+            pool = pools.get(int(pool_id)) if pool_id else None
+            return is_authorized_for_level(self, pool, namespace)
+        return authorized
+
     @RBDSupportCLICommand.Write('rbd mirror snapshot schedule add')
     @with_latest_osdmap
     def mirror_snapshot_schedule_add(self,
@@ -148,6 +212,7 @@ class Module(MgrModule):
         """
         Add rbd mirror snapshot schedule
         """
+        self.authorize_level_spec(level_spec)
         spec = LevelSpec.from_name(self, level_spec, namespace_validator, image_validator)
         return self.mirror_snapshot_schedule.add_schedule(spec, interval, start_time)
 
@@ -160,6 +225,7 @@ class Module(MgrModule):
         """
         Remove rbd mirror snapshot schedule
         """
+        self.authorize_level_spec(level_spec)
         spec = LevelSpec.from_name(self, level_spec, namespace_validator, image_validator)
         return self.mirror_snapshot_schedule.remove_schedule(spec, interval, start_time)
 
@@ -170,8 +236,9 @@ class Module(MgrModule):
         """
         List rbd mirror snapshot schedule
         """
+        authorized = self.level_spec_filter(level_spec)
         spec = LevelSpec.from_name(self, level_spec, namespace_validator, image_validator)
-        return self.mirror_snapshot_schedule.list(spec)
+        return self.mirror_snapshot_schedule.list(spec, authorized)
 
     @RBDSupportCLICommand.Read('rbd mirror snapshot schedule status')
     @with_latest_osdmap
@@ -180,8 +247,9 @@ class Module(MgrModule):
         """
         Show rbd mirror snapshot schedule status
         """
+        authorized = self.level_spec_filter(level_spec)
         spec = LevelSpec.from_name(self, level_spec, namespace_validator, image_validator)
-        return self.mirror_snapshot_schedule.status(spec)
+        return self.mirror_snapshot_schedule.status(spec, authorized)
 
     @RBDSupportCLICommand.Read('rbd perf image stats')
     @with_latest_osdmap
@@ -288,6 +356,7 @@ class Module(MgrModule):
         """
         Add rbd trash purge schedule
         """
+        self.authorize_level_spec(level_spec, allow_image_level=False)
         spec = LevelSpec.from_name(self, level_spec, allow_image_level=False)
         return self.trash_purge_schedule.add_schedule(spec, interval, start_time)
 
@@ -300,6 +369,7 @@ class Module(MgrModule):
         """
         Remove rbd trash purge schedule
         """
+        self.authorize_level_spec(level_spec, allow_image_level=False)
         spec = LevelSpec.from_name(self, level_spec, allow_image_level=False)
         return self.trash_purge_schedule.remove_schedule(spec, interval, start_time)
 
@@ -310,8 +380,9 @@ class Module(MgrModule):
         """
         List rbd trash purge schedule
         """
+        authorized = self.level_spec_filter(level_spec, allow_image_level=False)
         spec = LevelSpec.from_name(self, level_spec, allow_image_level=False)
-        return self.trash_purge_schedule.list(spec)
+        return self.trash_purge_schedule.list(spec, authorized)
 
     @RBDSupportCLICommand.Read('rbd trash purge schedule status')
     @with_latest_osdmap
@@ -320,5 +391,6 @@ class Module(MgrModule):
         """
         Show rbd trash purge schedule status
         """
+        authorized = self.level_spec_filter(level_spec, allow_image_level=False)
         spec = LevelSpec.from_name(self, level_spec, allow_image_level=False)
-        return self.trash_purge_schedule.status(spec)
+        return self.trash_purge_schedule.status(spec, authorized)

@@ -9,7 +9,7 @@ from threading import Condition, Lock, Thread
 from typing import Any, Dict, List, Optional, Tuple
 
 from .common import get_rbd_pools
-from .schedule import LevelSpec, Schedules
+from .schedule import AuthorizedFuncT, LevelSpec, Schedules
 
 
 class TrashPurgeScheduleHandler:
@@ -254,17 +254,21 @@ class TrashPurgeScheduleHandler:
             self.rebuild_queue()
         return 0, "", ""
 
-    def list(self, level_spec: LevelSpec) -> Tuple[int, str, str]:
+    def list(self,
+             level_spec: LevelSpec,
+             authorized: Optional[AuthorizedFuncT] = None) -> Tuple[int, str, str]:
         self.log.debug(
             "TrashPurgeScheduleHandler: list: level_spec={}".format(
                 level_spec.name))
 
         with self.lock:
-            result = self.schedules.to_list(level_spec)
+            result = self.schedules.to_list(level_spec, authorized)
 
         return 0, json.dumps(result, indent=4, sort_keys=True), ""
 
-    def status(self, level_spec: LevelSpec) -> Tuple[int, str, str]:
+    def status(self,
+               level_spec: LevelSpec,
+               authorized: Optional[AuthorizedFuncT] = None) -> Tuple[int, str, str]:
         self.log.debug(
             "TrashPurgeScheduleHandler: status: level_spec={}".format(
                 level_spec.name))
@@ -274,6 +278,8 @@ class TrashPurgeScheduleHandler:
             for schedule_time in sorted(self.queue):
                 for pool_id, namespace in self.queue[schedule_time]:
                     if not level_spec.matches(pool_id, namespace):
+                        continue
+                    if authorized and not authorized(pool_id, namespace):
                         continue
                     pool_name = self.pools[pool_id][namespace]
                     scheduled.append({
