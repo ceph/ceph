@@ -35,6 +35,11 @@ struct early_config_t {
   std::string conf_file_list;
   CephInitParameters init_params{CEPH_ENTITY_TYPE_OSD};
 
+  /// reactors to place from the host topology (crimson_cpu_placement=auto)
+  uint64_t auto_cpu_num = 0;
+  bool auto_whole_cores = false;
+  std::string run_dir;
+
   std::vector<const char *> get_early_args() {
     return to_ptr_vector(early_args);
   }
@@ -55,22 +60,30 @@ private:
 public:
 
   void encode(ceph::buffer::list& bl) const {
-    ENCODE_START(1, 1, bl);
+    ENCODE_START(2, 1, bl);
     encode(early_args, bl);
     encode(ceph_args, bl);
     encode(cluster_name, bl);
     encode(conf_file_list, bl);
     encode(init_params, bl);
+    encode(auto_cpu_num, bl);
+    encode(auto_whole_cores, bl);
+    encode(run_dir, bl);
     ENCODE_FINISH(bl);
   }
 
   void decode(ceph::buffer::list::const_iterator& bl) {
-    DECODE_START(1, bl);
+    DECODE_START(2, bl);
     decode(early_args, bl);
     decode(ceph_args, bl);
     decode(cluster_name, bl);
     decode(conf_file_list, bl);
     decode(init_params, bl);
+    if (struct_v >= 2) {
+      decode(auto_cpu_num, bl);
+      decode(auto_whole_cores, bl);
+      decode(run_dir, bl);
+    }
     DECODE_FINISH(bl);
   }
 };
@@ -90,6 +103,10 @@ get_early_config(
   int argc,
   const char *argv[],
   std::vector<const char*> extra_args = {});
+
+/// with auto_cpu_num set, replace --smp with a --cpuset chosen from the
+/// host topology; the domain locks are held until the process exits
+void apply_cpu_placement(early_config_t& config);
 
 }
 
