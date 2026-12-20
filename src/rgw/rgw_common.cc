@@ -878,6 +878,8 @@ int RGWHTTPArgs::parse(const DoutPrefixProvider *dpp)
 {
   int pos = 0;
   bool end = false;
+  // the name, before lower-casing, that gave each argument its value
+  std::map<std::string, std::string> spellings;
 
   if (str.empty())
     return 0;
@@ -900,6 +902,7 @@ int RGWHTTPArgs::parse(const DoutPrefixProvider *dpp)
     int ret = nv.parse();
     if (ret >= 0) {
       string name = decode_query_component(nv.get_name());
+      string spelling = name;
       if (name.find("X-Amz-") != string::npos) {
         std::for_each(name.begin(),
           name.end(),
@@ -908,6 +911,15 @@ int RGWHTTPArgs::parse(const DoutPrefixProvider *dpp)
               c = ::tolower(static_cast<unsigned char>(c));
             }
         });
+      }
+      // two spellings of a name that lower-cases to one argument are two
+      // parameters in the canonical query, sorted by name. take the value of
+      // the spelling that sorts last, so that the order in which they are
+      // sent does not choose the value
+      auto [i, inserted] = spellings.try_emplace(name, spelling);
+      const bool later = inserted || !(spelling < i->second);
+      if (later) {
+        i->second = std::move(spelling);
       }
       string val = decode_query_component(nv.get_val());
       static constexpr std::initializer_list<const char*>
@@ -921,7 +933,9 @@ int RGWHTTPArgs::parse(const DoutPrefixProvider *dpp)
       }
       ldpp_dout(dpp, 10) << "name: " << name
                          << " val: " << (is_sensitive ? "****" : val) << dendl;
-      append(name, val);
+      if (later) {
+        append(name, val);
+      }
     }
 
     pos = fpos + 1;

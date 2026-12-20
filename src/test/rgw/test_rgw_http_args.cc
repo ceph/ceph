@@ -232,6 +232,32 @@ TEST(RGWHTTPArgsParse, QuestionMarkStartingTheQueryIsNotSkipped)
   expect_same_args("%3FversionId=v1", "?versionId=v1");
 }
 
+/* parse() lower-cases a name that holds X-Amz-, so two spellings of one
+ * name are one argument, while the canonical query keeps both parameters and
+ * sorts them by name. Their order must not choose the value. */
+TEST(RGWHTTPArgsParse, LowerCasedNameDoesNotDependOnOrder)
+{
+  expect_same_args("X-Amz-Meta-A=1&x-amz-meta-a=2",
+                   "x-amz-meta-a=2&X-Amz-Meta-A=1");
+  EXPECT_EQ((arg_map{{"x-amz-meta-a", "2"}}),
+            parse_args("x-amz-meta-a=2&X-Amz-Meta-A=1").params);
+  expect_same_args("X-Amz-Meta-A=1&X-Amz-Meta-a=2",
+                   "X-Amz-Meta-a=2&X-Amz-Meta-A=1");
+  // three spellings, in every order: the one that sorts last gives the value
+  std::vector<std::string> spellings = {"X-Amz-Meta-A=2", "X-Amz-Meta-a=1",
+                                        "x-amz-meta-a=3"};
+  do {
+    const auto q = spellings[0] + "&" + spellings[1] + "&" + spellings[2];
+    EXPECT_EQ((arg_map{{"x-amz-meta-a", "3"}}), parse_args(q).params) << q;
+  } while (std::next_permutation(spellings.begin(), spellings.end()));
+  // the canonical query keeps the order of the values of one name, and the
+  // last of them is the argument
+  EXPECT_EQ((arg_map{{"x-amz-meta-a", "2"}}),
+            parse_args("X-Amz-Meta-A=1&X-Amz-Meta-A=2").params);
+  EXPECT_EQ((arg_map{{"x-amz-meta-a", "1"}}),
+            parse_args("X-Amz-Meta-A=2&X-Amz-Meta-A=1").params);
+}
+
 } // anonymous namespace
 
 int
