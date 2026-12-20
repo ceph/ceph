@@ -6873,7 +6873,9 @@ void MDCache::purge_redirects(CInode *in, uint64_t size)
     for (uint32_t gen = 0; gen <= pi->migrate_gen; gen++) {
       file_layout_t old_layout = pi->layout;
       old_layout.pool_id = p;
-      old_layout.pool_ns = migrate_namespace(gen);
+      // a file with its own namespace never gets past generation 0
+      old_layout.pool_ns = gen == 0 && pi->migrate_gen == 0 ?
+        pi->layout.pool_ns : migrate_namespace(gen);
       if (p == pi->layout.pool_id && old_layout.pool_ns == pi->layout.pool_ns)
         continue;
       dout(10) << __func__ << " " << num << " objects in pool " << p
