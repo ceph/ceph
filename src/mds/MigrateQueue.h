@@ -257,7 +257,9 @@ private:
   void _tick_links();
   void _give_back();
   void _check_gone_ranks(Job& job);
-  std::string _clash(const std::string& path, int64_t pool) const;
+  bool _overlap(inodeno_t root, std::string path, const Job& job) const;
+  std::string _clash(inodeno_t root, const std::string& path,
+                     int64_t pool) const;
   void _handle_items(mds_rank_t from, const cref_t<MMDSMigrate>& m);
   void _handle_ack(mds_rank_t from, const cref_t<MMDSMigrate>& m);
   void _handle_report(mds_rank_t from, const cref_t<MMDSMigrate>& m);

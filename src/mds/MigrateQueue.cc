@@ -702,12 +702,6 @@ void MigrateQueue::enqueue(CInode *in, int64_t pool, Context *fin)
   in->make_path_string(path, true);
   if (path.empty())
     path = "/";
-  auto as_prefix = [](std::string p) {
-    if (p.back() != '/')
-      p += '/';
-    return p;
-  };
-  const std::string prefix = as_prefix(path);
   for (auto& [id, job] : jobs) {
     if (!job.open())
       continue;
@@ -716,9 +710,7 @@ void MigrateQueue::enqueue(CInode *in, int64_t pool, Context *fin)
       return;
     }
     // Nested jobs could pull a file back and forth.
-    const std::string other = as_prefix(job.path);
-    if (job.root == in->ino() || prefix.starts_with(other) ||
-        other.starts_with(prefix)) {
+    if (_overlap(in->ino(), path, job)) {
       dout(5) << __func__ << " " << path << " clashes with job " << id
               << " on " << job.path << dendl;
       fin->complete(-EBUSY);
@@ -1784,20 +1776,61 @@ void MigrateQueue::_check_gone_ranks(Job& job)
   }
 }
 
-// Two jobs on overlapping trees are a problem only if they pull apart.
-std::string MigrateQueue::_clash(const std::string& path, int64_t pool) const
+/*
+ * Whether a tree overlaps a job's.  The paths are those of when the jobs
+ * started, which a rename makes wrong, so the ancestry in cache comes first.
+ */
+bool MigrateQueue::_overlap(inodeno_t root, std::string path,
+                            const Job& job) const
 {
+  if (root == job.root)
+    return true;
+  // 1 if a is an ancestor of in, 0 if not, -1 if the cache cannot tell
+  auto under = [](CInode *in, inodeno_t a) {
+    while (in->ino() != a) {
+      CDir *dir = in->get_projected_parent_dir();
+      if (!dir)
+        return in->is_base() ? 0 : -1;
+      in = dir->get_inode();
+    }
+    return 1;
+  };
+  CInode *in = mds->mdcache->get_inode(root);
+  CInode *jin = mds->mdcache->get_inode(job.root);
+  int a = in ? under(in, job.root) : -1;
+  int b = jin ? under(jin, root) : -1;
+  if (a == 1 || b == 1)
+    return true;
+  if (a == 0 && b == 0)
+    return false;
+
   auto as_prefix = [](std::string p) {
     if (p.back() != '/')
       p += '/';
     return p;
   };
-  const std::string prefix = as_prefix(path);
+  std::string jpath = job.path;
+  if (in) {
+    path.clear();
+    in->make_path_string(path, true);
+  }
+  if (jin) {
+    jpath.clear();
+    jin->make_path_string(jpath, true);
+  }
+  const std::string x = as_prefix(path.empty() ? "/" : path);
+  const std::string y = as_prefix(jpath.empty() ? "/" : jpath);
+  return x.starts_with(y) || y.starts_with(x);
+}
+
+// Two jobs on overlapping trees are a problem only if they pull apart.
+std::string MigrateQueue::_clash(inodeno_t root, const std::string& path,
+                                 int64_t pool) const
+{
   for (const auto& [id, job] : jobs) {
     if (!job.open() || job.pool == pool)
       continue;
-    const std::string other = as_prefix(job.path);
-    if (prefix.starts_with(other) || other.starts_with(prefix))
+    if (_overlap(root, path, job))
       return "job " + std::to_string(id) + " of " + job.path + " to pool " +
              job.pool_name + " on mds." + std::to_string(mds->get_nodeid());
   }
@@ -1885,7 +1918,7 @@ void MigrateQueue::_handle_items(mds_rank_t from,
       return;
     }
     if (!job) {
-      const std::string clash = _clash(path, pool);
+      const std::string clash = _clash(root, path, pool);
       if (!clash.empty()) {
         dout(5) << "refusing " << *m << ": " << clash << dendl;
         _send_ack(from, m->origin, m->job, 0, -EBUSY, clash);
