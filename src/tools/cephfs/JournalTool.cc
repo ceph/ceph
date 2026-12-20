@@ -600,7 +600,7 @@ int JournalTool::main_event(std::vector<const char*> &argv)
     }
 
     // Remove consumed dentries from lost+found.
-    if (other_pool && !dry_run) {
+    if (other_pool && !dry_run && !consumed_inos.empty()) {
       std::set<std::string> found;
 
       for (auto i : consumed_inos) {
@@ -614,7 +614,22 @@ int JournalTool::main_event(std::vector<const char*> &argv)
       object_t frag_oid;
       frag_oid = InodeStore::get_object_name(CEPH_INO_LOST_AND_FOUND,
 					     frag_t(), "");
-      output.omap_rm_keys(frag_oid.name, found);
+      // lost+found is in the alternate pool only if a data scan put it
+      // there: check that it exists first, the OSD must not be asked to
+      // remove keys from a missing object
+      librados::ObjectWriteOperation op;
+      op.assert_exists();
+      op.omap_rm_keys(found);
+      int rm_r = output.operate(frag_oid.name, &op);
+      if (rm_r == -ENOENT) {
+	dout(4) << "no lost+found in the alternate pool" << dendl;
+      } else if (rm_r != 0) {
+	derr << "Error removing " << found.size() << " consumed dentries "
+	     << "from lost+found: " << cpp_strerror(rm_r) << dendl;
+	if (r == 0) {
+	  r = rm_r;
+	}
+      }
     }
   } else if (command == "splice") {
     r = js.scan();
@@ -912,12 +927,14 @@ int JournalTool::recover_dentries(
     // Write the fnode, new and changed dentries and the removal of null
     // dentries in one operation as well
     librados::ObjectWriteOperation wop;
+    bool wrote_fnode = false;
     if ((other_pool || write_fnode) && !dry_run) {
       dout(4) << "writing fnode to omap header" << dendl;
       bufferlist fnode_bl;
       lump.fnode->encode(fnode_bl);
       if (!other_pool || frag.ino >= MDS_INO_SYSTEM_BASE) {
 	wop.omap_set_header(fnode_bl);
+	wrote_fnode = true;
       }
     }
 
@@ -1130,12 +1147,27 @@ int JournalTool::recover_dentries(
     }
 
     // remove any null dentries
+    bool may_be_missing = false;
     if (!null_vals.empty()) {
+      // The null dentries were found in the input pool.  In an alternate
+      // pool the dirfrag object is missing when nothing in this operation
+      // creates it, and then there is nothing to remove: check that it
+      // exists first, the OSD must not be asked to remove keys from a
+      // missing object
+      if (other_pool && !wrote_fnode && write_vals.empty()) {
+	wop.assert_exists();
+	may_be_missing = true;
+      }
       wop.omap_rm_keys(null_vals);
     }
 
     if (wop.size() > 0) {
       r = output.operate(frag_oid.name, &wop);
+      if (r == -ENOENT && may_be_missing) {
+	dout(4) << "no " << frag_oid.name << " in the alternate pool, "
+		<< "no null dentries to remove" << dendl;
+	r = 0;
+      }
       if (r != 0) {
 	derr << "error writing fnode and dentries to " << frag_oid.name
 	     << ": " << cpp_strerror(r) << dendl;
