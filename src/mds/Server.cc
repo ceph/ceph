@@ -7199,6 +7199,8 @@ struct Server::FileMigrate {
   bool precopied = false;
   bool precopy_failed = false;
   std::vector<bool> precopy_wrote;  // heads the precopy put in the target
+  bool prescan = false;             // the precopy only looked
+  std::vector<bool> absent;         // objects missing when it looked
   uint64_t seen_change_attr = 0;
   utime_t seen_mtime;
   uint64_t seen_size = 0;
@@ -7512,21 +7514,34 @@ bool Server::_file_migrate_precopy(const MDRequestRef& mdr, CInode *cur,
   uint64_t min = g_conf().get_val<Option::size_t>("mds_file_migrate_precopy_min");
   if (pi->size < min || to.pool_id == pi->layout.pool_id ||
       !pi->fscrypt_auth.empty() || pi->inline_data.version != CEPH_INLINE_NONE ||
-      pi->is_truncating() || !pi->client_ranges.empty() ||
-      (cur->get_caps_wanted() & CEPH_CAP_ANY_FILE_WR))
+      pi->is_truncating())
     return false;
+  // a copy would be stale before the lock is taken; the holes are not
+  const bool writers = !pi->client_ranges.empty() ||
+                       (cur->get_caps_wanted() & CEPH_CAP_ANY_FILE_WR);
 
   auto fm = _file_migrate_new(mdr, cur, to);
   if (!fm)
     return true;
   fm->precopying = true;
+  fm->prescan = writers;
   fm->seen_change_attr = pi->change_attr;
   fm->seen_mtime = pi->mtime;
   fm->seen_size = pi->size;
   file_migrates[cur->ino()] = fm;
   mdr->pin(cur);
-  dout(10) << __func__ << " " << *cur << dendl;
-  _file_migrate_prepare(fm);
+  dout(10) << __func__ << " " << *cur << (writers ? " scan" : "") << dendl;
+  if (writers) {
+    uint64_t ever = std::max({pi->size, pi->get_max_size(), pi->max_size_ever});
+    fm->num_remove = Striper::get_num_objects(fm->from, ever);
+    fm->objects.resize(fm->num_remove);
+    fm->phase = FileMigrate::SCAN;
+    _file_migrate_issue(fm);
+    if (fm->in_flight == 0)
+      _file_migrate_precopied(fm);
+  } else {
+    _file_migrate_prepare(fm);
+  }
   return true;
 }
 
@@ -7578,14 +7593,22 @@ void Server::_file_migrate_wait_flush(std::shared_ptr<FileMigrate> fm)
                 pi->migrate_gen + (fm->gen > pi->migrate_gen ? 1 : 0) == fm->gen;
     if (same && fm->whole)
       same = _file_migrate_find_versions(fm) && versions == fm->versions;
-    if (same && !fm->fetching) {
+    if (same && !fm->fetching && !fm->prescan) {
       dout(10) << __func__ << " " << *cur << " did not change" << dendl;
       _file_migrate_copied(fm);
       return;
     }
     if (fm->fetching)
       return;
-    dout(10) << __func__ << " " << *cur << " changed: copying it again" << dendl;
+    if (same) {
+      dout(10) << __func__ << " " << *cur << " did not change: skipping "
+               << std::count(fm->absent.begin(), fm->absent.end(), true)
+               << " missing objects" << dendl;
+    } else {
+      dout(10) << __func__ << " " << *cur << " changed: copying it again" << dendl;
+      fm->absent.clear();
+    }
+    fm->prescan = false;
     fm->precopied = false;
     fm->whole = false;
     fm->versions.clear();
@@ -7806,6 +7829,8 @@ void Server::_file_migrate_issue(std::shared_ptr<FileMigrate> fm)
          fm->in_flight < FILE_MIGRATE_MAX_OPS) {
     uint64_t i = fm->next++;
     object_t oid = file_object_t(fm->in->ino(), i);
+    if (i < fm->absent.size() && fm->absent[i])
+      continue;
 
     if (fm->whole && fm->phase == FileMigrate::COPY && !fm->objects[i].exists)
       continue;  // nothing at any version
@@ -7828,6 +7853,7 @@ void Server::_file_migrate_issue(std::shared_ptr<FileMigrate> fm)
                 obj.clones.push_back(c);
             }
           } else if (r != -ENOENT) {
+            fm->objects[i].exists = true;  // in doubt, for the prescan
             fm->whole = false;
             fm->snaps_stay = true;
           }
@@ -7863,6 +7889,17 @@ void Server::_file_migrate_op_finish(std::shared_ptr<FileMigrate> fm, int r)
   }
   switch (fm->phase) {
   case FileMigrate::SCAN:
+    if (fm->prescan) {
+      fm->absent.resize(fm->objects.size());
+      for (size_t i = 0; i < fm->objects.size(); i++)
+        fm->absent[i] = !fm->objects[i].exists;
+      fm->objects.clear();
+      fm->whole = false;
+      fm->snaps_stay = false;
+      fm->num_remove = 0;
+      _file_migrate_precopied(fm);
+      return;
+    }
     fm->phase = FileMigrate::COPY;
     if (!fm->whole)
       fm->num_copy = fm->in->get_projected_inode()->size ?
