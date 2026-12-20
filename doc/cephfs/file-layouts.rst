@@ -303,7 +303,13 @@ file to another data pool, set the ``ceph.file.migrate.pool`` xattr on it:
 The pool must already be a data pool of the file system (see
 :ref:`adding-data-pool-to-file-system`), and the client needs the ``p`` flag.
 Only the pool changes: the inode number, the striping and the rest of the
-layout stay as they are.  Naming the pool the file is already in does nothing,
+layout stay as they are.  The exception is a move back into a pool where the file
+left redirects, which it does when its snapshots moved with it (see below): its
+objects then go into a namespace of their own (``pool_namespace`` reads
+``ceph_migrate_1``, then ``_2`` and so on), so that they cannot meet those
+redirects.  Clients whose
+capabilities are limited to a namespace need access to these too.  Such a
+move is refused for a file that already had a ``pool_namespace``.  Naming the pool the file is already in does nothing,
 and is not an error.
 
 This works on one regular file.  To move every file below a directory, see

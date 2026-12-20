@@ -115,10 +115,15 @@ class TestFileMigrate(CephFSTestCase):
         (mount or self.mount_a).setfattr(path, MIGRATE, pool)
 
     def _objects(self, pool, ino):
+        """The file's objects in every namespace, as ns/oid outside the default."""
         prefix = "%x." % ino
-        out = self.fs.rados(["ls"], pool=pool, stdout=StringIO())
-        return sorted(o for o in out.stdout.getvalue().split()
-                      if o.startswith(prefix))
+        out = self.fs.rados(["ls", "--all"], pool=pool, stdout=StringIO())
+        objs = []
+        for line in out.stdout.getvalue().splitlines():
+            ns, _, oid = line.partition("\t")
+            if oid.startswith(prefix):
+                objs.append("%s/%s" % (ns, oid) if ns else oid)
+        return sorted(objs)
 
     def _clones(self, pool, oid):
         """Snap ids of the clones of oid, except the head."""
@@ -194,6 +199,11 @@ class TestFileMigrate(CephFSTestCase):
         self._migrate(d + "/f", FAST)
         self.assertEqual(self._pool_of(d + "/f"), FAST)
         self._assert_reads(d + "/f", data)
+        # no redirects were left, so no namespace of its own; only the
+        # backtrace stays in the pool it left
+        self.assertEqual(self.mount_a.getfattr(
+            d + "/f", "ceph.file.layout.pool_namespace") or "", "")
+        self.wait_until_equal(lambda: self._objects(EC, ino), [first], 30)
 
     def test_same_pool_is_a_noop(self):
         d = self._dir("noop")
