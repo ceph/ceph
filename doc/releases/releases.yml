@@ -43,6 +43,8 @@ releases:
   squid:
     target_eol: 2026-12-02
     releases:
+      - version: 19.2.8
+        released: 2026-12-21
       - version: 19.2.7
         released: 2026-10-12
       - version: 19.2.6
