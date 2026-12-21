@@ -592,7 +592,7 @@ options:
   level: advanced
   desc: String to prefix log messages with when sent to stderr
   long_desc: This is useful in container environments when combined with mon_cluster_log_to_stderr.  The
-    mon log prefixes each line with the channel name (e.g., 'default', 'audit'), while
+    Monitor log prefixes each line with the channel name (e.g., 'default', 'audit'), while
     log_stderr_prefix can be set to 'debug '.
   see_also:
   - mon_cluster_log_to_stderr
@@ -1012,7 +1012,7 @@ options:
 - name: ms_mon_cluster_mode
   type: str
   level: basic
-  desc: Connection modes (crc, secure) for intra-mon connections in order of preference
+  desc: Connection modes (crc, secure) for intra-Monitor connections in order of preference
   fmt_desc: the connection mode (or permitted modes) to use between Monitors.
   default: secure crc
   see_also:
@@ -1026,7 +1026,7 @@ options:
 - name: ms_mon_service_mode
   type: str
   level: basic
-  desc: Allowed connection modes (crc, secure) for connections to mons
+  desc: Allowed connection modes (crc, secure) for connections to Monitors
   fmt_desc: A list of permitted modes for clients or
     other Ceph daemons to use when connecting to Monitors.
   default: secure crc
