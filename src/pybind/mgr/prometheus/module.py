@@ -19,7 +19,7 @@ from .cli import PrometheusCLICommand
 
 from mgr_module import MgrModule, MgrStandbyModule, PG_STATES, Option, ServiceInfoT, HandleCommandResult, _get_localized_key
 from mgr_util import get_default_addr, profile_method, build_url, test_port_allocation, PortAlreadyInUse, verify_tls_files
-from orchestrator import OrchestratorClientMixin, raise_if_exception, OrchestratorError
+from orchestrator import NoOrchestrator, OrchestratorClientMixin, raise_if_exception, OrchestratorError
 from rbd import RBD
 
 from typing import DefaultDict, Optional, Dict, Any, Set, cast, Tuple, Union, List, Callable, IO, TypeVar, Iterator
@@ -1333,6 +1333,8 @@ class Module(MgrModule, OrchestratorClientMixin):
                         service_name,
                     )
                 )
+        except NoOrchestrator as e:
+            self.log.debug(str(e))
         except Exception as e:
             self.log.error(f"Failed to collect cephadm daemon status: {e}")
 
