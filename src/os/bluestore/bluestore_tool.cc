@@ -1403,6 +1403,9 @@ int main(int argc, char **argv)
       cout << "reshard success" << std::endl;
     }
     bluestore.close_db_environment();
+    if (r < 0) {
+      exit(EXIT_FAILURE);
+    }
   } else if (action == "show-sharding") {
     BlueStore bluestore(cct.get(), path);
     KeyValueDB *db_ptr;
