@@ -45,8 +45,30 @@ void NVMeofGwMon::cleanup_pending_map()
 void NVMeofGwMon::on_restart()
 {
   dout(10) <<  "called " << dendl;
-  last_beacon.clear();
   last_beacon_check = ceph::coarse_mono_clock::now();
+  /*
+   * on_restart is called on every transition to electing/probing, several
+   * times in a row during an election storm. pending_map of a leader may
+   * contain decisions that were not committed yet (failover plan, etc.) and
+   * have side effects outside of this map (osd blocklist), so it is
+   * preserved while it is ahead of the committed map (pending_map.epoch >
+   * map.epoch): create_pending decides whether it is still valid. A peon
+   * (or a first start, or an already committed/stale pending map) is cleaned.
+   */
+  if (!mon.is_peon() && pending_map.epoch > map.epoch) {
+    // Same monitor stays the leader: beacon sequences and beacon timers are
+    // still valid. Just give the GWs a fresh grace period for the election.
+    dout(1) << "keep pending map, epoch " << pending_map.epoch
+             << " committed epoch " << map.epoch << dendl;
+    // nothing else triggers a proposal for the kept map, tick() does it
+    // (cleared by create_pending if the map turns out to be stale)
+    propose_kept_pending = true;
+    for (auto &i : last_beacon) {
+      i.second = last_beacon_check;
+    }
+    return;
+  }
+  last_beacon.clear();
   cleanup_pending_map();
   synchronize_last_beacon();
 }
@@ -120,6 +142,11 @@ void NVMeofGwMon::check_beacon_timeout(ceph::coarse_mono_clock::time_point now,
 
 void NVMeofGwMon::tick()
 {
+  if (mon.is_peon() && pending_map.epoch != 0) {
+    // leftover of a previous leadership (peon may reach bootstrap without
+    // on_restart seeing the peon role)
+    cleanup_pending_map();
+  }
   if (!is_active() || !mon.is_leader()) {
     dout(10) << "NVMeofGwMon leader : " << mon.is_leader()
 	     << "active : " << is_active()  << dendl;
@@ -172,6 +199,13 @@ void NVMeofGwMon::tick()
     }
     pending_map.track_deleting_gws(group_key, *subsystems, propose);
     _propose_pending |= propose;
+  }
+
+  if (propose_kept_pending) {
+    dout(4) << "propose preserved pending map, epoch " << pending_map.epoch
+            << dendl;
+    propose_kept_pending = false;
+    _propose_pending = true;
   }
 
   if (mon.get_quorum_mon_features().contains_all(ceph::features::mon::FEATURE_NVMEOF_BEACON_DIFF)) {
@@ -247,10 +281,24 @@ void NVMeofGwMon::restore_pending_map_info(NVMeofGwMap & tmp_map) {
 
 void NVMeofGwMon::create_pending()
 {
-  NVMeofGwMap tmp_map = pending_map;
-  pending_map = map;// deep copy of the object
-  restore_pending_map_info(tmp_map);
-  pending_map.epoch++;
+  if (pending_map.epoch == map.epoch + 1) {
+    /*
+     * The previous pending map of this leader was not committed (election
+     * restart / lost quorum before the proposal was accepted) and it is based
+     * on exactly the same committed map (same epoch => same content), so its
+     * decisions are still valid. Keep it instead of losing them.
+     * If it was committed meanwhile (even by paxos recovery), map.epoch is
+     * equal to pending_map.epoch and the regular path below is used.
+     */
+    dout(4) << "preserve uncommitted pending map, epoch " << pending_map.epoch
+            << " committed epoch " << map.epoch << dendl;
+  } else {
+    propose_kept_pending = false;
+    NVMeofGwMap tmp_map = pending_map;
+    pending_map = map;// deep copy of the object
+    restore_pending_map_info(tmp_map);
+    pending_map.epoch++;
+  }
   dout(10) << " pending " << pending_map  << dendl;
 }
 
@@ -271,6 +319,7 @@ void NVMeofGwMon::recreate_gw_epoch() {
 void NVMeofGwMon::encode_pending(MonitorDBStore::TransactionRef t)
 {
   dout(10) << dendl;
+  propose_kept_pending = false;
   ceph_assert(get_last_committed() + 1 == pending_map.epoch);
   bufferlist bl;
   uint64_t features = mon.get_quorum_con_features();
