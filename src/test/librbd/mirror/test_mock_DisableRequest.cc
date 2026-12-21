@@ -563,6 +563,40 @@ TEST_F(TestMockMirrorDisableRequest, SnapRemoveError) {
   ASSERT_EQ(-EPERM, ctx.wait());
 }
 
+TEST_F(TestMockMirrorDisableRequest, MirrorSnapRemoveError) {
+  librbd::ImageCtx *ictx;
+  ASSERT_EQ(0, open_image(m_image_name, &ictx));
+
+  MockTestImageCtx mock_image_ctx(*ictx);
+  for (uint64_t snap_id : {1, 2}) {
+    mock_image_ctx.snap_info.insert(
+      {snap_id, {"mirror snap " + stringify(snap_id),
+                 cls::rbd::MirrorSnapshotNamespace{}, 0, {},
+                 RBD_PROTECTION_STATUS_UNPROTECTED, 0, {}}});
+  }
+
+  expect_op_work_queue(mock_image_ctx);
+
+  InSequence seq;
+
+  MockGetInfoRequest mock_get_info_request;
+  expect_get_mirror_info(
+    mock_image_ctx, mock_get_info_request,
+    {cls::rbd::MIRROR_IMAGE_MODE_SNAPSHOT, "global id",
+     cls::rbd::MIRROR_IMAGE_STATE_ENABLED}, PROMOTION_STATE_PRIMARY, 0);
+  MockImageStateUpdateRequest mock_image_state_update_request;
+  expect_mirror_image_state_update(
+    mock_image_ctx, mock_image_state_update_request, 0);
+  // the error must be reported even if a later removal succeeds
+  expect_snap_remove(mock_image_ctx, "mirror snap 1", -EPERM);
+  expect_snap_remove(mock_image_ctx, "mirror snap 2", 0);
+
+  C_SaferCond ctx;
+  auto req = new MockDisableRequest(&mock_image_ctx, false, true, &ctx);
+  req->send();
+  ASSERT_EQ(-EPERM, ctx.wait());
+}
+
 TEST_F(TestMockMirrorDisableRequest, JournalClientUnregisterError) {
   REQUIRE_FEATURE(RBD_FEATURE_JOURNALING);
 

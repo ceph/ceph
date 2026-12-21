@@ -476,5 +476,48 @@ TEST_F(TestMockImageRemoveRequest, NotExistsV2) {
   ASSERT_EQ(-ENOENT, ctx.wait());
 }
 
+TEST_F(TestMockImageRemoveRequest, MirrorSnapshotRemains) {
+  REQUIRE_FORMAT_V2();
+
+  expect_op_work_queue(*m_mock_imctx);
+
+  // mirror snapshots are ignored by PreRemoveRequest, so one that outlives
+  // disabling mirroring has to be caught before the header is removed
+  m_mock_imctx->snap_info.insert(
+    {123, {"mirror snap", cls::rbd::MirrorSnapshotNamespace{}, 0, {},
+           RBD_PROTECTION_STATUS_UNPROTECTED, 0, {}}});
+
+  InSequence seq;
+  expect_state_open(*m_mock_imctx, 0);
+
+  MockPreRemoveRequest mock_pre_remove_request;
+  expect_pre_remove_image(*m_mock_imctx, mock_pre_remove_request, 0);
+
+  MockTrimRequest mock_trim_request;
+  expect_trim(*m_mock_imctx, mock_trim_request, 0);
+
+  MockDetachChildRequest mock_detach_child_request;
+  expect_detach_child(*m_mock_imctx, mock_detach_child_request, 0);
+
+  MockMirrorDisableRequest mock_mirror_disable_request;
+  expect_mirror_disable(*m_mock_imctx, mock_mirror_disable_request, 0);
+
+  expect_state_close(*m_mock_imctx);
+
+  MockJournalRemoveRequest mock_journal_remove_request;
+  EXPECT_CALL(mock_journal_remove_request, send()).Times(0);
+
+  C_SaferCond ctx;
+  librbd::NoOpProgressContext no_op;
+  ContextWQ op_work_queue;
+  MockRemoveRequest *req = MockRemoveRequest::create(
+    m_ioctx, m_image_name, "", true, false, no_op, &op_work_queue, &ctx);
+  req->send();
+  ASSERT_EQ(-ENOTEMPTY, ctx.wait());
+
+  // the image header must still be there
+  ASSERT_EQ(0, m_ioctx.stat(m_mock_imctx->header_oid, nullptr, nullptr));
+}
+
 } // namespace image
 } // namespace librbd

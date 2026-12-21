@@ -224,7 +224,9 @@ void RemoveRequest<I>::handle_disable_mirror(int r) {
   m_image_ctx->image_lock.lock_shared();
   if (!m_image_ctx->snap_info.empty()) {
     ldout(m_cct, 5) << "image has snapshots - not removing" << dendl;
-    m_ret_val = -ENOTEMPTY;
+    if (r == 0) {
+      r = -ENOTEMPTY;
+    }
   }
   m_image_ctx->image_lock.unlock_shared();
 
