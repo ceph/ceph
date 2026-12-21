@@ -20,6 +20,7 @@
 #include "common/ceph_context.h"
 #include "common/debug.h"
 #include "common/errno.h"
+#include "common/JSONFormatter.h"
 #include "common/perf_counters.h"
 #include "common/perf_counters_collection.h"
 #include "common/perf_counters_key.h"
@@ -580,15 +581,18 @@ int PeerReplayer::init() {
   auto remote_filesystem = Filesystem{0, m_peer.remote.fs_name};
 
   std::string key = peer_config_key(m_filesystem.fs_name, m_peer.uuid);
-  std::string cmd =
-    "{"
-      "\"prefix\": \"config-key get\", "
-      "\"key\": \"" + key + "\""
-    "}";
+  JSONFormatter f;
+  f.open_object_section("");
+  f.dump_string("prefix", "config-key get");
+  f.dump_string("key", key);
+  f.close_section();
+
+  std::ostringstream cmd;
+  f.flush(cmd);
 
   bufferlist out_bl;
 
-  int r = m_local_cluster->mon_command(std::move(cmd), {}, &out_bl, nullptr);
+  int r = m_local_cluster->mon_command(cmd.str(), {}, &out_bl, nullptr);
   dout(5) << ": mon command r=" << r << dendl;
   if (r < 0 && r != -ENOENT) {
     return r;
