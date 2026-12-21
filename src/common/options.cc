@@ -11,6 +11,8 @@
 // Helpers for validators
 #include "include/stringify.h"
 #include "include/common_fwd.h"
+#include <charconv>
+#include <string_view>
 #include <boost/algorithm/string.hpp>
 #include <boost/lexical_cast.hpp>
 #include <regex>
@@ -211,12 +213,24 @@ int Option::parse_value(
       return -EINVAL;
     }
   } else if (type == Option::TYPE_MILLISECS) {
-    try {
-      *out = std::chrono::milliseconds(std::stoull(val));
-    } catch (const std::logic_error& e) {
-      *error_message = e.what();
+    // a whole number of milliseconds, optionally followed by "ms"
+    std::string_view v = val;
+    v.remove_prefix(std::min(v.find_first_not_of(" \t"), v.size()));
+    uint64_t ms = 0;
+    auto [end, ec] = std::from_chars(v.data(), v.data() + v.size(), ms);
+    std::string_view rest(end, v.data() + v.size() - end);
+    rest.remove_prefix(std::min(rest.find_first_not_of(" \t"), rest.size()));
+    if (rest.starts_with("ms")) {
+      rest.remove_prefix(2);
+    }
+    rest.remove_prefix(std::min(rest.find_first_not_of(" \t"), rest.size()));
+    if (ec != std::errc{} || !rest.empty() ||
+        ms > uint64_t(std::chrono::milliseconds::max().count())) {
+      *error_message = "expected a whole number of milliseconds, got '" +
+                       val + "'";
       return -EINVAL;
     }
+    *out = std::chrono::milliseconds(ms);
   } else {
     ceph_abort();
   }
