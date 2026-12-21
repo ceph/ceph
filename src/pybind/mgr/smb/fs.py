@@ -1,6 +1,8 @@
-from typing import Dict, Iterator, List, Optional, Tuple
+from typing import TYPE_CHECKING, Dict, Iterator, List, Optional, Set, Tuple
 
 import contextlib
+import errno
+import json
 import logging
 import posixpath
 import stat
@@ -9,9 +11,12 @@ import time
 import cephfs
 from mgr_util import CephfsClient, Module_T, open_filesystem
 
-from .proto import MonCommandIssuer
+from .proto import MonCommandIssuer, Simplified
 
 log = logging.getLogger(__name__)
+
+if TYPE_CHECKING:
+    from .resources import Share
 
 
 class AuthorizationGrantError(ValueError):
@@ -48,6 +53,50 @@ class FileSystemAuthorizer:
 
 
 class CephFSSubvolumeResolutionError(KeyError):
+    def __init__(
+        self,
+        msg: str,
+        *,
+        resource: Optional['Share'] = None,
+        subvolume_id: str = '',
+        subvolumegroup: str = '',
+    ) -> None:
+        super().__init__(msg)
+        self.msg = msg
+        self.resource = resource
+        self.subvolume_id = subvolume_id
+        self.subvolumegroup = subvolumegroup
+
+    @property
+    def success(self) -> bool:
+        return False
+
+    def to_simplified(self) -> Simplified:
+        result: Simplified = {
+            'msg': self.msg,
+            'success': self.success,
+        }
+        if self.resource is not None:
+            result['cluster_id'] = self.resource.cluster_id
+            result['share_id'] = self.resource.share_id
+        if self.subvolume_id:
+            result['subvolume_id'] = self.subvolume_id
+        if self.subvolumegroup:
+            result['subvolumegroup'] = self.subvolumegroup
+
+        return result
+
+    def mgr_return_value(self) -> int:
+        return -errno.EAGAIN
+
+    def mgr_status_value(self) -> str:
+        return self.msg
+
+    def __str__(self) -> str:
+        return self.msg
+
+
+class MissingSubvolumeError(CephFSSubvolumeResolutionError):
     pass
 
 
@@ -68,12 +117,42 @@ class CephFSPathResolver:
         self._mgr = mgr
         self._cephfs_client = client or CephfsClient(mgr)
 
+    def _subvolume_names(self, volume: str, subvolumegroup: str) -> Set[str]:
+        """Return the names of the subvolumes in a volume (and group).
+        Raises CephFSSubvolumeResolutionError if they can not be listed.
+        """
+        cmd = {'prefix': 'fs subvolume ls', 'vol_name': volume}
+        if subvolumegroup:
+            cmd['group_name'] = subvolumegroup
+        ret, data, status = self._mgr.mon_command(cmd)
+        if ret != 0:
+            raise CephFSSubvolumeResolutionError(
+                status or f"Subvolume listing failed: {ret}"
+            )
+        try:
+            entries = json.loads(data)
+            if not isinstance(entries, list) or any(
+                not isinstance(entry, dict)
+                or not isinstance(entry.get('name'), str)
+                for entry in entries
+            ):
+                raise ValueError('invalid subvolume listing')
+        except (ValueError, TypeError) as err:
+            raise CephFSSubvolumeResolutionError(
+                'Invalid subvolume listing'
+            ) from err
+        return {entry['name'] for entry in entries}
+
     def resolve_subvolume_path(
         self, volume: str, subvolumegroup: str, subvolume: str
     ) -> str:
         """Given a volume, subvolumegroup, and subvolume, return the real path
         within the file system. subvolumegroup and subvolume may be empty strings
         when no subvolume is being used.
+
+        Raises MissingSubvolumeError only when the subvolume is confirmed not
+        to exist. Any other failure (including a transient mon error)
+        raises the generic CephFSSubvolumeResolutionError.
         """
         cmd = {
             'prefix': 'fs subvolume getpath',
@@ -85,8 +164,15 @@ class CephFSPathResolver:
         log.debug('Mapping subvolume to path: %r', cmd)
         ret, data, status = self._mgr.mon_command(cmd)
         if ret != 0:
-            raise CephFSSubvolumeResolutionError(status)
-        log.info('Mapped subvolume to path: %r', data)
+            msg = status or f"Subvolume resolution failed: {ret}"
+            if ret == -errno.ENOENT:
+                # ENOENT may also mean the volume or group is missing, so
+                # confirm against the subvolume listing before calling the
+                # subvolume missing.
+                names = self._subvolume_names(volume, subvolumegroup)
+                if subvolume not in names:
+                    raise MissingSubvolumeError(msg)
+            raise CephFSSubvolumeResolutionError(msg)
         return data.strip()
 
     def resolve(
