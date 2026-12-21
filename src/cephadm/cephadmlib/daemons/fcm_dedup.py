@@ -88,6 +88,11 @@ class FcmDedup(ContainerDaemonForm):
             self.daemon_id,
         )
         mounts['/dev'] = '/dev'
+        # The admin socket follows Ceph's $run_dir/$cluster-$name.asok
+        # convention. Mount the host's run dir, as for Ceph daemons, so
+        # `ceph daemon client.fcm-dedup.<N>` can reach it from the host and
+        # from sibling containers.
+        mounts[f'/var/run/ceph/{ctx.fsid}'] = '/var/run/ceph:z'
 
     def customize_process_args(
         self, ctx: CephadmContext, args: List[str]

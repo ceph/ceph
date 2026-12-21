@@ -5355,7 +5355,7 @@ Then run the following:
     @handle_orch_error
     def apply_rgw_gap_list(self, spec: ServiceSpec) -> str:
         return self._apply(spec)
-    
+
     @handle_orch_error
     def apply_fcm_dedup(self, spec: ServiceSpec) -> str:
         return self._apply(spec)
