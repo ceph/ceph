@@ -1995,7 +1995,7 @@ void RADOS::blocklist_add_(std::string client_address,
 			   std::optional<std::chrono::seconds> expire,
 			   SimpleOpComp c) {
   auto expire_arg = (expire ?
-    fmt::format(", \"expire\": \"{}.0\"", expire->count()) : std::string{});
+    fmt::format(", \"expire\": {}.0", expire->count()) : std::string{});
   impl->monclient.start_mon_command(
     { fmt::format("{{"
                   "\"prefix\": \"osd blocklist\", "
