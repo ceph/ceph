@@ -1,0 +1,16 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          The account field of a `Resource` or `NotResource` ARN in a policy is
+          now matched case-sensitively, as tenant names and account ids are
+          everywhere else.
+
+          A tenant whose name differs from another tenant's only in case is no
+          longer matched by that other tenant's identity policies, including
+          those whose resource is `*`. A `Resource` pattern no longer covers it,
+          and a `NotResource` pattern no longer excludes it.
+
+          A policy that names a tenant or an account id in a different case than
+          it was created with no longer applies to that tenant or account.
