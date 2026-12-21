@@ -139,6 +139,7 @@ Operations
 .. confval:: osd_snap_trim_sleep_hybrid
 .. confval:: osd_op_thread_timeout
 .. confval:: osd_op_complaint_time
+.. confval:: osd_pg_laggy_complaint_time
 .. confval:: osd_op_history_size
 .. confval:: osd_op_history_duration
 .. confval:: osd_op_log_threshold
