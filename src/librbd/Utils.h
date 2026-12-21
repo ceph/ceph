@@ -281,6 +281,18 @@ bool is_config_key_uri(const std::string& uri);
 int get_config_key(librados::Rados& rados, const std::string& uri,
                    std::string* value);
 
+// The config-key names that a migration source spec stored on an image in
+// this pool and namespace may refer to start with this prefix; it is empty
+// when no prefix can be formed for the namespace.
+std::string get_config_key_prefix(int64_t pool_id,
+                                  const std::string& pool_namespace);
+// Resolves a config:// reference of a migration source spec stored on an
+// image opened through io_ctx: the name must be the prefix of io_ctx's pool
+// and namespace followed by one name component, unless
+// rbd_migration_allow_any_config_key is set.
+int get_config_key(librados::IoCtx& io_ctx, const std::string& uri,
+                   std::string* value);
+
 } // namespace util
 } // namespace librbd
 

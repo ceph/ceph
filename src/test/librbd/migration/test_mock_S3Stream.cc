@@ -10,6 +10,8 @@
 #include "gtest/gtest.h"
 #include "gmock/gmock.h"
 #include "json_spirit/json_spirit.h"
+#include "test/librados_test_stub/MockTestMemIoCtxImpl.h"
+#include "test/librados_test_stub/MockTestMemRadosClient.h"
 #include <boost/algorithm/string/predicate.hpp>
 #include <boost/beast/http.hpp>
 
@@ -117,6 +119,15 @@ public:
         })));
   }
 
+  // a client the stream must not use: open() completes with EIO if it does
+  MockHttpClient* expect_no_http_client() {
+    auto mock_http_client = new MockHttpClient();
+    ON_CALL(*mock_http_client, open(_))
+      .WillByDefault(Invoke([](Context* ctx) { ctx->complete(-EIO); }));
+    EXPECT_CALL(*mock_http_client, open(_)).Times(0);
+    return mock_http_client;
+  }
+
   json_spirit::mObject json_object;
 };
 
@@ -139,6 +150,23 @@ TEST_F(TestMockMigrationS3Stream, OpenClose) {
   C_SaferCond ctx2;
   mock_http_stream.close(&ctx2);
   ASSERT_EQ(0, ctx2.wait());
+}
+
+TEST_F(TestMockMigrationS3Stream, OpenConfigKeyOutsidePrefix) {
+  MockTestImageCtx mock_image_ctx(*m_image_ctx);
+
+  auto& mock_rados_client =
+    *get_mock_io_ctx(mock_image_ctx.md_ctx).get_mock_rados_client();
+  EXPECT_CALL(mock_rados_client, mon_command(_, _, _, _)).Times(0);
+  auto mock_http_client = expect_no_http_client();
+
+  json_object["access_key"] = "config://rbd/s3/my_access_key";
+  MockS3Stream mock_s3_stream(&mock_image_ctx, json_object);
+
+  C_SaferCond ctx;
+  mock_s3_stream.open(&ctx);
+  ASSERT_EQ(-EPERM, ctx.wait());
+  delete mock_http_client;
 }
 
 TEST_F(TestMockMigrationS3Stream, GetSize) {

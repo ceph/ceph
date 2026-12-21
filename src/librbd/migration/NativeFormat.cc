@@ -283,8 +283,7 @@ int NativeFormat<I>::create_image_ctx(
       ldout(cct, 5) << "found mon host in source spec: " << mon_host << dendl;
       if (util::is_config_key_uri(secret_key)) {
         ldout(cct, 5) << "found key ref in source spec: " << secret_key << dendl;
-        librados::Rados dest_rados(dst_io_ctx);
-        r = util::get_config_key(dest_rados, secret_key, &secret_key);
+        r = util::get_config_key(dst_io_ctx, secret_key, &secret_key);
         if (r < 0) {
           lderr(cct) << "failed to retrieve secret key: " << cpp_strerror(r)
                      << dendl;
