@@ -2453,6 +2453,7 @@ void MDSRankDispatcher::handle_mds_map(
     if (oldstate == MDSMap::STATE_STANDBY_REPLAY) {
         dout(10) << "Monitor activated us! Deactivating replay loop" << dendl;
         ceph_assert (state == MDSMap::STATE_REPLAY);
+        mdlog->restart_replay_clock();
     } else {
       // did i just recover?
       if ((is_active() || is_clientreplay()) &&
