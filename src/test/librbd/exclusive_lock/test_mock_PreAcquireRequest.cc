@@ -53,10 +53,10 @@ public:
                   .WillOnce(CompleteContext(0, mock_image_ctx.image_ctx->op_work_queue));
   }
 
-  void expect_prepare_lock(MockTestImageCtx &mock_image_ctx) {
+  void expect_prepare_lock(MockTestImageCtx &mock_image_ctx, int r = 0) {
     EXPECT_CALL(*mock_image_ctx.state, prepare_lock(_))
-      .WillOnce(Invoke([](Context *on_ready) {
-                  on_ready->complete(0);
+      .WillOnce(Invoke([r](Context *on_ready) {
+                  on_ready->complete(r);
                 }));
   }
 
@@ -84,7 +84,26 @@ TEST_F(TestMockExclusiveLockPreAcquireRequest, Success) {
                                                              &ctx);
   req->send();
   ASSERT_EQ(0, ctx.wait());
- }
+}
+
+TEST_F(TestMockExclusiveLockPreAcquireRequest, PrepareLockShutdown) {
+  REQUIRE_FEATURE(RBD_FEATURE_EXCLUSIVE_LOCK);
+
+  librbd::ImageCtx *ictx;
+  ASSERT_EQ(0, open_image(m_image_name, &ictx));
+
+  MockTestImageCtx mock_image_ctx(*ictx);
+  expect_op_work_queue(mock_image_ctx);
+
+  InSequence seq;
+  expect_prepare_lock(mock_image_ctx, -ESHUTDOWN);
+
+  C_SaferCond ctx;
+  MockPreAcquireRequest *req = MockPreAcquireRequest::create(mock_image_ctx,
+                                                             &ctx);
+  req->send();
+  ASSERT_EQ(-ERESTART, ctx.wait());
+}
 
 } // namespace exclusive_lock
 } // namespace librbd
