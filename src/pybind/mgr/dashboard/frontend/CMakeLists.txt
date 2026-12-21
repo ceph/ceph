@@ -140,7 +140,6 @@ add_npm_command(
     ${node_modules_stamp}
     .browserslistrc
     angular.json
-    babel.config.js
     cd.js
     ngcc.config.js
     package.json
