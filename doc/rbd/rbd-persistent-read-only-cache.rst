@@ -297,7 +297,7 @@ Verification
   The output shows the daemon as ``active (running)``.
 
 - Check that the daemon's socket exists, at the path of
-  :confval:`immutable_object_cache_sock` (by default
+  :confval:`immutable_object_cache_sock` (
   ``/var/run/ceph/immutable_object_cache_sock``):
 
   .. prompt:: bash #

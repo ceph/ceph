@@ -848,7 +848,7 @@ The command prints nothing on success.
 
 .. tip:: You can enable journaling on all new images by default by adding
    ``rbd default features = 125`` to your Ceph configuration file (see
-   :confval:`rbd_default_features`). The value 125 is the default features
+   :confval:`rbd_default_features`). The value 125 is the features
    plus journaling (64), so every new image then records each write in its
    journal, and in a pool in ``pool`` mode every new image is mirrored.
 
@@ -890,7 +890,7 @@ non-primary image and removes the ones that were removed from the primary
 image. Changes to user snapshots therefore reach the secondary cluster with
 the next mirror-snapshot.
 
-The ``rbd_mirroring_max_mirroring_snapshots`` configuration option (default
+The :confval:`rbd_mirroring_max_mirroring_snapshots` configuration option (
 ``5``, minimum ``3``) limits only the number of mirror-snapshots on the
 primary image that a peer's ``rbd-mirror`` daemon has not yet finished with.
 It does not limit user snapshots, and it is not a retention setting. The limit
