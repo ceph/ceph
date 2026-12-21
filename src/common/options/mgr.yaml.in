@@ -67,9 +67,9 @@ options:
 - name: mgr_dispatch_throttle_bytes
   type: size
   level: advanced
-  desc: Limit total size of messages waiting in the mgr dispatch queue
-  long_desc: Sets the maximum total bytes of messages queued in the mgr dispatch
-    throttle. Overrides ms_dispatch_throttle_bytes for the mgr process. Should be
+  desc: Limit total size of messages waiting in the Manager dispatch queue
+  long_desc: Sets the maximum total bytes of messages queued in the Manager dispatch
+    throttle. Overrides ms_dispatch_throttle_bytes for the Manager process. Should be
     set to at least the sum of all per-type byte throttles (mgr_osd_bytes +
     mgr_mds_bytes + mgr_mon_bytes + mgr_client_bytes) to avoid the dispatch queue
     becoming a bottleneck before per-connection throttles engage.
@@ -321,12 +321,12 @@ options:
   type: bool
   default: true
   level: advanced
-  desc: Start modules in standby (redirect) mode when mgr is standby
+  desc: Start modules in standby (redirect) mode when the Manager is standby
   long_desc: By default, the standby modules will answer incoming requests with a
-    HTTP redirect to the active manager, allowing users to point their browser at any
-    mgr node and find their way to an active mgr.  However, this mode is problematic
+    HTTP redirect to the active Manager, allowing users to point their browser at any
+    Manager node and find their way to an active Manager.  However, this mode is problematic
     when using a load balancer because (1) the redirect locations are usually private
-    IPs and (2) the load balancer can't identify which mgr is the right one to send
+    IPs and (2) the load balancer can't identify which Manager is the right one to send
     traffic to. If a load balancer is being used, set this to false.
 - name: mgr_disabled_modules
   type: str
@@ -398,9 +398,9 @@ options:
   type: millisecs
   level: dev
   default: 20000
-  desc: Maximum number of milliseconds the active mgr is allowed to load the mgr modules before declaring availability.
-  long_desc: Maximum number of milliseconds the active mgr is allowed to load the mgr modules. If any modules are still
-    uninitialized after the expiration is exceeded, the mgr proceeds to declare availability, but a health error will be
+  desc: Maximum number of milliseconds the active Manager is allowed to load Manager modules before declaring availability.
+  long_desc: Maximum number of milliseconds the active Manager is allowed to load Manager modules. If any modules are still
+    uninitialized after the expiration is exceeded, the Manager proceeds to declare availability, but a health error will be
     issued indicating which modules didn't load in time.
   flags:
   - runtime
@@ -600,8 +600,8 @@ options:
 - name: mgr_stats_threshold
   type: int
   level: advanced
-  desc: Lowest perfcounter priority collected by mgr
-  long_desc: Daemons only set perf counter data to the manager daemon if the counter
+  desc: Lowest perfcounter priority collected by the Manager
+  long_desc: Daemons only set perf counter data to the Manager daemon if the counter
     has a priority higher than this.
   default: 5
   min: 0
