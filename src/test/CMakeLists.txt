@@ -913,6 +913,13 @@ add_executable(unittest_feature_set
 add_ceph_unittest(unittest_feature_set)
 target_link_libraries(unittest_feature_set ceph-common)
 
+# unittest_features_ext_local: local changes to the registry
+add_executable(unittest_features_ext_local
+  test_features_ext_local.cc
+  )
+add_ceph_unittest(unittest_features_ext_local)
+target_link_libraries(unittest_features_ext_local ceph-common)
+
 # unittest_crypto
 add_executable(unittest_crypto
   crypto.cc

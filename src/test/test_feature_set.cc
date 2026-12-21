@@ -524,10 +524,49 @@ TEST(features_ext, allocated_bits)
     ASSERT_NE('\0', name[0]) << b;
     ASSERT_TRUE(names.insert(name).second) << name;
   });
+  // a number has a name if the registry lists it, and is advertised if it
+  // also ships in this build's release or earlier
   for (unsigned b = 0; b < 64 * feature_set_t::max_blocks; ++b) {
-    EXPECT_EQ(supported.test(b), ceph_feature_ext_name(b) != nullptr) << b;
+    const auto release = ceph_feature_ext_release(b);
+    EXPECT_EQ(release != ceph_release_t::unknown,
+              ceph_feature_ext_name(b) != nullptr) << b;
+    EXPECT_EQ(release != ceph_release_t::unknown &&
+              static_cast<uint8_t>(release) <= CEPH_RELEASE,
+              supported.test(b)) << b;
   }
   EXPECT_EQ(nullptr, ceph_feature_ext_name(~0u));
+  EXPECT_EQ(ceph_release_t::unknown, ceph_feature_ext_release(~0u));
+}
+
+TEST(features_ext, releases)
+{
+  using ceph::features_ext::UNRELEASED;
+  EXPECT_EQ(ceph_release_t::vampire,
+            ceph_feature_ext_release(CEPH_FEATURE_EXT_DEV_TEST_A));
+  EXPECT_EQ(ceph_release_t::vampire,
+            ceph_feature_ext_release(CEPH_FEATURE_EXT_DEV_TEST_B));
+
+  // a build advertises the rows of its release and earlier ones
+  EXPECT_EQ(feature_set_t{},
+            ceph_features_ext_of_release(ceph_release_t::umbrella));
+  EXPECT_EQ((feature_set_t{CEPH_FEATURE_EXT_DEV_TEST_A,
+                           CEPH_FEATURE_EXT_DEV_TEST_B}),
+            ceph_features_ext_of_release(ceph_release_t::vampire));
+  EXPECT_TRUE(ceph_features_ext_of_release(UNRELEASED).contains(
+                ceph_features_ext_of_release(ceph_release_t::vampire)));
+  EXPECT_EQ(ceph_features_ext_supported(),
+            ceph_features_ext_of_release(
+              ceph::features_ext::build_release));
+  EXPECT_EQ(CEPH_RELEASE,
+            static_cast<int>(ceph::features_ext::build_release));
+
+  // test rows are never required by a release
+  for (auto peer : {ceph::features_ext::CLIENT, ceph::features_ext::MON,
+                    ceph::features_ext::OSD, ceph::features_ext::MDS,
+                    ceph::features_ext::MGR}) {
+    EXPECT_EQ(feature_set_t{},
+              ceph_features_ext_required_by_release(UNRELEASED, peer));
+  }
 }
 
 TEST(features_ext, grease)
