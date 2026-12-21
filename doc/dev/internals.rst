@@ -173,6 +173,7 @@ Messaging and Networking
 
    messenger
    msgr2
+   feature-registry
    network-protocol
    rados-client-protocol
    dpdk
