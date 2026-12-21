@@ -8,6 +8,8 @@
 #include "common/Cond.h"
 #include "common/dout.h"
 #include "common/errno.h"
+#include "common/escape.h"
+#include "common/JSONFormatter.h"
 #include "cls/rbd/cls_rbd_client.h"
 #include "librbd/AsioEngine.h"
 #include "librbd/ImageCtx.h"
@@ -32,7 +34,6 @@
 #include "librbd/mirror/snapshot/UnlinkPeerRequest.h"
 #include "librbd/mirror/snapshot/Utils.h"
 #include <boost/algorithm/string/trim.hpp>
-#include <boost/algorithm/string/replace.hpp>
 #include <boost/scope_exit.hpp>
 #include "json_spirit/json_spirit.h"
 
@@ -48,17 +49,29 @@ namespace api {
 
 namespace {
 
+std::string config_key_command(const std::string& prefix,
+                               const std::string& key,
+                               const std::string* value) {
+  JSONFormatter f;
+  f.open_object_section("");
+  f.dump_string("prefix", prefix);
+  f.dump_string("key", key);
+  if (value != nullptr) {
+    f.dump_string("val", *value);
+  }
+  f.close_section();
+
+  std::ostringstream cmd;
+  f.flush(cmd);
+  return cmd.str();
+}
+
 int get_config_key(librados::Rados& rados, const std::string& key,
                    std::string* value) {
-  std::string cmd =
-    "{"
-      "\"prefix\": \"config-key get\", "
-      "\"key\": \"" + key + "\""
-    "}";
-
   bufferlist out_bl;
 
-  int r = rados.mon_command(std::move(cmd), {}, &out_bl, nullptr);
+  int r = rados.mon_command(config_key_command("config-key get", key, nullptr),
+                            {}, &out_bl, nullptr);
   if (r == -EINVAL) {
     return -EOPNOTSUPP;
   } else if (r < 0 && r != -ENOENT) {
@@ -73,16 +86,9 @@ int set_config_key(librados::Rados& rados, const std::string& key,
                    const std::string& value) {
   std::string cmd;
   if (value.empty()) {
-    cmd = "{"
-            "\"prefix\": \"config-key rm\", "
-            "\"key\": \"" + key + "\""
-          "}";
+    cmd = config_key_command("config-key rm", key, nullptr);
   } else {
-    cmd = "{"
-            "\"prefix\": \"config-key set\", "
-            "\"key\": \"" + key + "\", "
-            "\"val\": \"" + value + "\""
-          "}";
+    cmd = config_key_command("config-key set", key, &value);
   }
   bufferlist out_bl;
 
@@ -169,19 +175,25 @@ int create_bootstrap_user(CephContext* cct, librados::Rados& rados,
   ldout(cct, 20) << "peer_client_id=" << *peer_client_id << dendl;
 
   // create peer client user
-  std::string cmd =
-    R"({)" \
-    R"(  "prefix": "auth get-or-create",)" \
-    R"(  "entity": "client.)" + *peer_client_id + R"(",)" \
-    R"(  "caps": [)" \
-    R"(    "mon", "profile rbd-mirror-peer",)" \
-    R"(    "osd", "profile rbd"],)" \
-    R"(  "format": "json")" \
-    R"(})";
+  JSONFormatter f;
+  f.open_object_section("");
+  f.dump_string("prefix", "auth get-or-create");
+  f.dump_string("entity", "client." + *peer_client_id);
+  f.open_array_section("caps");
+  f.dump_string("", "mon");
+  f.dump_string("", "profile rbd-mirror-peer");
+  f.dump_string("", "osd");
+  f.dump_string("", "profile rbd");
+  f.close_section();
+  f.dump_string("format", "json");
+  f.close_section();
+
+  std::ostringstream cmd;
+  f.flush(cmd);
 
   bufferlist out_bl;
 
-  r = rados.mon_command(std::move(cmd), {}, &out_bl, nullptr);
+  r = rados.mon_command(cmd.str(), {}, &out_bl, nullptr);
   if (r == -EINVAL) {
     ldout(cct, 5) << "caps mismatch for existing user" << dendl;
     return -EEXIST;
@@ -1403,15 +1415,16 @@ int Mirror<I>::peer_bootstrap_create(librados::IoCtx& io_ctx,
   std::string mon_host = get_mon_host(cct);
 
   // format the token response
+  JSONFormatter f;
+  f.open_object_section("");
+  f.dump_string("fsid", fsid);
+  f.dump_string("client_id", peer_client_id);
+  f.dump_string("key", cephx_key);
+  f.dump_string("mon_host", mon_host);
+  f.close_section();
+
   bufferlist token_bl;
-  token_bl.append(
-    R"({)" \
-      R"("fsid":")" + fsid + R"(",)" + \
-      R"("client_id":")" + peer_client_id + R"(",)" + \
-      R"("key":")" + cephx_key + R"(",)" + \
-      R"("mon_host":")" + \
-        boost::replace_all_copy(mon_host, "\"", "\\\"") + R"(")" + \
-    R"(})");
+  f.flush(token_bl);
   ldout(cct, 20) << "token=" << token_bl.to_str() << dendl;
 
   bufferlist base64_bl;
@@ -1916,8 +1929,8 @@ int Mirror<I>::peer_site_set_attributes(librados::IoCtx& io_ctx,
   std::stringstream ss;
   ss << "{";
   for (auto& pair : attributes) {
-    ss << "\\\"" << pair.first << "\\\": "
-       << "\\\"" << pair.second << "\\\"";
+    ss << "\"" << json_stream_escaper(pair.first) << "\": "
+       << "\"" << json_stream_escaper(pair.second) << "\"";
     if (&pair != &(*attributes.rbegin())) {
       ss << ", ";
     }

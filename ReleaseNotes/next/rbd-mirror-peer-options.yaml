@@ -27,6 +27,15 @@ release-notes:
           `rbd mirror pool peer bootstrap import` now refuses a token whose
           client id contains `/`. It also refuses a peer whose site name
           contains `/`.
+        - |
+          Mirroring peer attributes and site names that contain a double quote,
+          a backslash or a control character are now stored as given. Examples
+          are a key or a monitor address given to `rbd mirror pool peer add` or
+          the Dashboard, or read from a bootstrap token. Before, the monitor
+          refused the command that stored such a value, or read the command
+          differently. The monitor commands that the mirroring code sends are
+          now written without spaces between their members. The command text
+          that the audit log records shows this.
     rados:
       notes:
         - |
