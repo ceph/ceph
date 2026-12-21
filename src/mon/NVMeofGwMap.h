@@ -212,6 +212,8 @@ public:
   int blocklist_gw(
     const NvmeGwId &gw_id, const NvmeGroupKey& group_key,
     NvmeAnaGrpId ANA_groupid, epoch_t &epoch, bool failover);
+  // true if any nonce address of the GW is blocklisted in the committed OSDMap
+  bool gw_nonces_blocklisted(const NvmeGwMonState& gw_state) const;
 
   void encode(ceph::buffer::list &bl, uint64_t features) const  {
     using ceph::encode;

@@ -159,6 +159,26 @@ void NVMeofGwMon::tick()
   check_beacon_timeout(now, propose);
   _propose_pending |= propose;
 
+  // A failover decision made in a pending map can be lost in an election
+  // (also when another monitor becomes the leader), while its OSD blocklist
+  // was already committed. Such a GW is AVAILABLE in the map but its clients
+  // are blocklisted, so restore the fact that it is down from the OSDMap.
+  std::vector<std::pair<NvmeGwId, NvmeGroupKey>> blocklisted_gws;
+  for (auto &[group_key, gws_states]: pending_map.created_gws) {
+    for (auto &[gw_id, state]: gws_states) {
+      if (state.availability == gw_availability_t::GW_AVAILABLE &&
+          pending_map.gw_nonces_blocklisted(state)) {
+        blocklisted_gws.emplace_back(gw_id, group_key);
+      }
+    }
+  }
+  for (auto &[gw_id, group_key]: blocklisted_gws) {
+    dout(1) << "GW " << gw_id << " is AVAILABLE but its nonces are blocklisted,"
+            << " set it down" << dendl;
+    process_gw_down(gw_id, group_key, propose);
+  }
+  _propose_pending |= propose;
+
   BeaconSubsystems empty_subsystems;
   for (auto &[group_key, gws_states]: pending_map.created_gws) {
     BeaconSubsystems *subsystems = &empty_subsystems;
