@@ -766,6 +766,7 @@ SeaStore::mount_ertr::future<> SeaStore::test_mount()
   co_await seastar::do_for_each(shard_stores.local().mshard_stores, [](auto& mshard_store) {
     return mshard_store->mount_managers();
   });
+  mounted = true;
   INFO("done");
 }
 
@@ -825,6 +826,7 @@ Device::access_ertr::future<> SeaStore::_mount()
       return mshard_store->mount_managers();
     });
   });
+  mounted = true;
   INFO("done");
 }
 
@@ -850,6 +852,7 @@ seastar::future<> SeaStore::umount()
   INFO("...");
 
   ceph_assert(seastar::this_shard_id() == primary_core);
+  mounted = false;
   co_await shard_stores.invoke_on_all([](auto &local_store) {
     return seastar::do_for_each(local_store.mshard_stores, [](auto& mshard_store) {
       return mshard_store->umount().handle_error(
@@ -3644,6 +3647,33 @@ seastar::future<> SeaStore::Shard::write_meta(
   });
 }
 
+seastar::future<std::optional<std::string>>
+SeaStore::Shard::read_meta(const std::string& key)
+{
+  assert(store_active);
+  return seastar::do_with(
+    std::optional<std::string>(),
+    [this, &key](auto& ret) {
+    return repeat_eagain([this, &ret, &key] {
+      return transaction_manager->with_transaction_intr(
+        Transaction::src_t::READ,
+        "read_meta",
+        CACHE_HINT_NOCACHE,
+        [this, &ret, &key](auto& t) {
+          return transaction_manager->read_root_meta(
+            t, key
+          ).si_then([&ret](auto v) {
+            ret = std::move(v);
+          });
+        });
+    }).safe_then([&ret] {
+      return std::move(ret);
+    });
+  }).handle_error(
+    crimson::ct_error::assert_all("Invalid error in SeaStoreS::read_meta")
+  );
+}
+
 seastar::future<std::tuple<int, std::string>>
 SeaStore::read_meta(const std::string& key)
 {
@@ -3651,20 +3681,37 @@ SeaStore::read_meta(const std::string& key)
   DEBUG("key={} ...", key);
 
   ceph_assert(seastar::this_shard_id() == primary_core);
-  return mdstore->read_meta(key
-  ).safe_then([key, FNAME](auto v) {
-    if (v) {
-      DEBUG("key={}, value={}", key, *v);
-      return std::make_tuple(0, std::move(*v));
-    } else {
-      DEBUG("key={} coudln't find key:", key);
-      return std::make_tuple(-1, std::string(""));
-    }
-  }).handle_error(
-    crimson::ct_error::assert_all(
-      "Invalid error in SeaStore::read_meta"
-    )
-  );
+  return seastar::do_with(key, [this, FNAME](auto& key) {
+    return mdstore->read_meta(key
+    ).handle_error(
+      crimson::ct_error::assert_all(
+        "Invalid error in SeaStore::read_meta"
+      )
+    ).then([this, &key](auto v)
+        -> seastar::future<std::optional<std::string>> {
+      if (v) {
+        return seastar::make_ready_future<std::optional<std::string>>(
+          std::move(v));
+      }
+      // The meta file may be absent even though the key exists on disk, e.g.
+      // ceph-volume activate mounts a fresh tmpfs over the OSD data directory
+      // without re-priming the meta files (unlike bluestore's prime-osd-dir).
+      // Fall back to the authoritative on-disk root meta once mounted.
+      if (!mounted) {
+        return seastar::make_ready_future<std::optional<std::string>>(
+          std::nullopt);
+      }
+      return shard_stores.local().mshard_stores[0]->read_meta(key);
+    }).then([&key, FNAME](auto v) {
+      if (v) {
+        DEBUG("key={}, value={}", key, *v);
+        return std::make_tuple(0, std::move(*v));
+      } else {
+        DEBUG("key={} couldn't find key", key);
+        return std::make_tuple(-1, std::string(""));
+      }
+    });
+  });
 }
 
 seastar::future<std::string> SeaStore::get_default_device_class()
