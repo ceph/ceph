@@ -347,6 +347,17 @@ private:
     uint32_t new_bits  ///< [in] new split bits
     );
 
+  /**
+   * The key prefixes of the objects that belong to this PG. In a mapping
+   * key, the prefix follows the pool and the snap (see
+   * ceph::osd::purged_snaps::mapping_key_object()).
+   * Crimson keeps a snap-mapper object per PG, and that object may hold
+   * keys of objects that are no longer in the PG (following a PG split).
+   */
+  const std::set<std::string>& get_object_prefixes() const {
+    return prefixes;
+  }
+
   const std::set<std::string>::iterator get_prefix_itr() {
     return prefix_itr;
   }
