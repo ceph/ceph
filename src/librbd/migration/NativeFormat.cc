@@ -305,6 +305,9 @@ int NativeFormat<I>::create_image_ctx(
       }
     }
 
+    // the source cluster is administered separately: take no options from
+    // its monitors
+    remote_cct->_conf.set_val_or_die("apply_mon_config", "false");
     remote_cct->_conf.apply_changes(nullptr);
 
     rados_ptr.reset(new librados::Rados());
