@@ -581,6 +581,74 @@ TEST_F(PolicyTest, Eval4) {
             Effect::Pass);
 }
 
+TEST_F(PolicyTest, EvalNotResourceTenant) {
+  // an Allow with NotResource in a policy parsed for a tenant grants nothing
+  // in other tenants, as an Allow with Resource does not
+  const string tenant = "T2";
+  const string text = R"({
+    "Version": "2012-10-17",
+    "Statement": [{
+      "Effect": "Allow",
+      "Action": ["s3:GetObject", "sns:GetTopicAttributes"],
+      "NotResource": "arn:aws:s3:::secret/*"
+    }]
+  })";
+  auto p = Policy(cct.get(), &tenant, text, true);
+  Environment e;
+  boost::optional<Principal> principal;
+  const auto get = s3GetObject;
+  const auto topic = rgw::IAM::snsGetTopicAttributes;
+
+  const ARN own(Partition::aws, Service::s3, "", "T2", "bucket/key");
+  const ARN secret(Partition::aws, Service::s3, "", "T2", "secret/key");
+  const ARN own_topic(Partition::aws, Service::sns, "zg", "T2", "t");
+  EXPECT_EQ(p.eval(e, none, get, own, principal), Effect::Allow);
+  EXPECT_EQ(p.eval(e, none, get, secret, principal), Effect::Pass);
+  EXPECT_EQ(p.eval(e, none, topic, own_topic, principal), Effect::Allow);
+
+  const ARN other(Partition::aws, Service::s3, "", "t3", "bucket/key");
+  const ARN empty_tenant(Partition::aws, Service::s3, "", "", "bucket/key");
+  const ARN other_topic(Partition::aws, Service::sns, "zg", "t3", "t");
+  const ARN account_topic(Partition::aws, Service::sns, "zg",
+                          "RGW12345678901234567", "t");
+  EXPECT_EQ(p.eval(e, none, get, other, principal), Effect::Pass);
+  EXPECT_EQ(p.eval(e, none, get, empty_tenant, principal), Effect::Pass);
+  EXPECT_EQ(p.eval(e, none, topic, other_topic, principal), Effect::Pass);
+  EXPECT_EQ(p.eval(e, none, topic, account_topic, principal), Effect::Pass);
+
+  // the empty tenant
+  const string empty;
+  auto q = Policy(cct.get(), &empty, text, true);
+  EXPECT_EQ(q.eval(e, none, get, empty_tenant, principal), Effect::Allow);
+  EXPECT_EQ(q.eval(e, none, get, own, principal), Effect::Pass);
+
+  // a policy parsed without a tenant is not bound to one
+  auto u = Policy(cct.get(), nullptr, text, true);
+  EXPECT_EQ(u.eval(e, none, get, other, principal), Effect::Allow);
+}
+
+TEST_F(PolicyTest, EvalNotResourceTenantDeny) {
+  // a Deny with NotResource keeps applying to every tenant's resources
+  const string tenant = "T2";
+  const string text = R"({
+    "Version": "2012-10-17",
+    "Statement": [{
+      "Effect": "Deny",
+      "Action": "s3:GetObject",
+      "NotResource": "arn:aws:s3:::public/*"
+    }]
+  })";
+  auto p = Policy(cct.get(), &tenant, text, true);
+  Environment e;
+  boost::optional<Principal> principal;
+  const ARN pub(Partition::aws, Service::s3, "", "T2", "public/key");
+  const ARN own(Partition::aws, Service::s3, "", "T2", "bucket/key");
+  const ARN other(Partition::aws, Service::s3, "", "t3", "bucket/key");
+  EXPECT_EQ(p.eval(e, none, s3GetObject, pub, principal), Effect::Pass);
+  EXPECT_EQ(p.eval(e, none, s3GetObject, own, principal), Effect::Deny);
+  EXPECT_EQ(p.eval(e, none, s3GetObject, other, principal), Effect::Deny);
+}
+
 TEST_F(PolicyTest, Parse5) {
   boost::optional<Policy> p;
 
