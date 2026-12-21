@@ -149,6 +149,12 @@ if(WITH_BLUESTORE)
   add_ceph_unittest(unittest_bluestore_types)
   target_link_libraries(unittest_bluestore_types os global)
 
+  # ceph_bench_onode_cache
+  add_executable(ceph_bench_onode_cache
+    bench_onode_cache.cc
+    )
+  target_link_libraries(ceph_bench_onode_cache os global)
+
   # unittest_bdev
   add_executable(unittest_bdev
     test_bdev.cc
