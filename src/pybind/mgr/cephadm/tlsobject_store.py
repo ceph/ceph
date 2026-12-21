@@ -9,7 +9,9 @@ from typing import (Any,
                     Callable)
 import json
 import logging
+from threading import Lock
 
+from cephadm.keyed_lock import KeyedLock
 from cephadm.tlsobject_types import TLSObjectProtocol, TLSObjectException, TLSObjectScope, TLSObjectTarget
 
 
@@ -44,16 +46,33 @@ class TLSObjectStore():
     def __init__(self, mgr: 'CephadmOrchestrator',
                  tlsobject_class: Type[TLSObjectProtocol],
                  known_objects_names: Dict[TLSObjectScope, List[str]],
-                 cephadm_signed_obj_checker: Callable[[str], bool]) -> None:
+                 cephadm_signed_obj_checker: Callable[[str], bool],
+                 registry_lock: Optional[Lock] = None) -> None:
 
         self.mgr: CephadmOrchestrator = mgr
         self.cephadm_signed_object_checker = cephadm_signed_obj_checker
         self.tlsobject_class = tlsobject_class
+        # NOTE: the scope lists below are the *same* list objects as the
+        # caller's known_objects_names (CertMgr.known_certs / known_keys), not
+        # copies, so CertMgr and this class mutate one piece of state and must
+        # share one lock. The fallback is only for a standalone store (tests).
+        self._registry_lock = registry_lock if registry_lock is not None else Lock()
         self.service_scoped_objects = known_objects_names[TLSObjectScope.SERVICE]
         self.host_scoped_objects = known_objects_names[TLSObjectScope.HOST]
         self.global_scoped_objects = known_objects_names[TLSObjectScope.GLOBAL]
         self.store_prefix = f'{TLSOBJECT_STORE_PREFIX}{tlsobject_class.STORAGE_PREFIX}.'
         self.target_prefix = f'{TLSOBJECT_STORE_TARGET_PREFIX}{tlsobject_class.STORAGE_PREFIX}.'
+        # The per-target dict of one object name is shared by every service
+        # using that name (e.g. objects_by_name['rgw_ssl_cert']), so updating
+        # it and writing the matching mon store key must not interleave. Both
+        # are per target (see _set_target_store), so the lock is too: saving
+        # host A's cert does not wait for host B's blocking mon store write,
+        # which is the point of preparing daemons in parallel.
+        #
+        # Per target is enough: a SERVICE/HOST name's container is never
+        # replaced once created, and a GLOBAL name's single target (None) is
+        # also the key register_object_name() creates the container under.
+        self._target_locks: KeyedLock[Tuple[str, Optional[str]]] = KeyedLock()
         # initialize objects by name for the different scopes
         self.objects_by_name: Dict[str, Any] = {}
         for n in self.service_scoped_objects + self.host_scoped_objects:
@@ -109,27 +128,35 @@ class TLSObjectStore():
         Raises:
             ValueError: If an invalid scope is provided.
         """
-        if obj_name not in self.objects_by_name:
-            # Initialize an empty dictionary/TLSobj to track TLS objects for this obj_name
-            if scope in (TLSObjectScope.SERVICE, TLSObjectScope.HOST):
-                self.objects_by_name[obj_name] = {}
-            elif scope == TLSObjectScope.GLOBAL:
-                self.objects_by_name[obj_name] = self.tlsobject_class()
-            else:
+        with self._target_locks.hold((obj_name, None)):
+            if obj_name not in self.objects_by_name:
+                # Initialize an empty dictionary/TLSobj to track TLS objects for this obj_name
+                if scope in (TLSObjectScope.SERVICE, TLSObjectScope.HOST):
+                    self.objects_by_name[obj_name] = {}
+                elif scope == TLSObjectScope.GLOBAL:
+                    self.objects_by_name[obj_name] = self.tlsobject_class()
+                else:
+                    raise ValueError(f"Invalid TLSObjectScope '{scope}' for obj_name '{obj_name}'")
+                # Initialize an empty tombstone for the TLS object(s) in the store
+                self.ensure_tombstone(obj_name, scope)
+
+        # Add to the appropriate scope list. These lists are shared with
+        # CertMgr.known_certs/known_keys, so the registry lock guards them -
+        # taken after the lock above is released, never nested inside it.
+        with self._registry_lock:
+            if scope == TLSObjectScope.SERVICE and obj_name not in self.service_scoped_objects:
+                self.service_scoped_objects.append(obj_name)
+            elif scope == TLSObjectScope.HOST and obj_name not in self.host_scoped_objects:
+                self.host_scoped_objects.append(obj_name)
+            elif scope == TLSObjectScope.GLOBAL and obj_name not in self.global_scoped_objects:
+                self.global_scoped_objects.append(obj_name)
+            elif scope not in [TLSObjectScope.HOST, TLSObjectScope.SERVICE, TLSObjectScope.GLOBAL]:
                 raise ValueError(f"Invalid TLSObjectScope '{scope}' for obj_name '{obj_name}'")
-            # Initialize an empty tombstone for the TLS object(s) in the store
-            self.ensure_tombstone(obj_name, scope)
 
-        # Add to the appropriate scope list
-        if scope == TLSObjectScope.SERVICE and obj_name not in self.service_scoped_objects:
-            self.service_scoped_objects.append(obj_name)
-        elif scope == TLSObjectScope.HOST and obj_name not in self.host_scoped_objects:
-            self.host_scoped_objects.append(obj_name)
-        elif scope == TLSObjectScope.GLOBAL and obj_name not in self.global_scoped_objects:
-            self.global_scoped_objects.append(obj_name)
-        elif scope not in [TLSObjectScope.HOST, TLSObjectScope.SERVICE, TLSObjectScope.GLOBAL]:
-            raise ValueError(f"Invalid TLSObjectScope '{scope}' for obj_name '{obj_name}'")
-
+    # The two lookups below read the scope lists without the registry lock: a
+    # name is only ever appended, never moved between scopes or removed, so a
+    # concurrent registration can at worst make a lookup find a name it would
+    # otherwise have missed.
     def determine_tlsobject_target(self, obj_name: str, target: Optional[str]) -> TLSObjectTarget:
         if obj_name in self.service_scoped_objects:
             return TLSObjectTarget(service=target, host=None)
@@ -163,7 +190,17 @@ class TLSObjectStore():
     def get_tlsobject(self, obj_name: str,
                       service_name: Optional[str] = None,
                       host: Optional[str] = None) -> Optional[TLSObjectProtocol]:
+        """Look up one TLS object.
 
+        Reads are deliberately lock-free: a dict lookup returns either the
+        object a writer stored or the one it replaced, never a torn value, and
+        taking the target lock here would put every reader behind the mon
+        store write of a concurrent save. Callers that need a cert and its key
+        to be consistent with each other must serialize at a higher level: in
+        CertMgr every path that reads, writes, renews or removes a cert/key
+        pair holds the pair's lock (CertMgr._service_locks) around both
+        objects.
+        """
         self._validate_tlsobject_name(obj_name, service_name, host)
         scope, target = self.get_tlsobject_scope_and_target(obj_name, service_name, host)
         if scope == TLSObjectScope.GLOBAL:
@@ -181,14 +218,15 @@ class TLSObjectStore():
         self._validate_tlsobject_name(obj_name, service_name, host)
         tlsobject = self.tlsobject_class(tlsobject, user_made, editable)
         scope, target = self.get_tlsobject_scope_and_target(obj_name, service_name, host)
-        if scope in (TLSObjectScope.SERVICE, TLSObjectScope.HOST):
-            self.objects_by_name[obj_name][target] = tlsobject
-            self._set_target_store(obj_name, target, tlsobject)
-        elif scope == TLSObjectScope.GLOBAL:
-            self.objects_by_name[obj_name] = tlsobject
-            self._set_store(obj_name, self.tlsobject_class.to_json(tlsobject))
-        else:
-            logger.error(f'Trying to save TLS object name {obj_name} with a not-supported/unknown TLSObjectScope scope {scope.value}')
+        with self._target_locks.hold((obj_name, target)):
+            if scope in (TLSObjectScope.SERVICE, TLSObjectScope.HOST):
+                self.objects_by_name[obj_name][target] = tlsobject
+                self._set_target_store(obj_name, target, tlsobject)
+            elif scope == TLSObjectScope.GLOBAL:
+                self.objects_by_name[obj_name] = tlsobject
+                self._set_store(obj_name, self.tlsobject_class.to_json(tlsobject))
+            else:
+                logger.error(f'Trying to save TLS object name {obj_name} with a not-supported/unknown TLSObjectScope scope {scope.value}')
 
     def rm_tlsobject(self, obj_name: str, service_name: Optional[str] = None, host: Optional[str] = None) -> bool:
         """
@@ -225,18 +263,19 @@ class TLSObjectStore():
         """
         self._validate_tlsobject_name(obj_name, service_name, host)
         scope, target = self.get_tlsobject_scope_and_target(obj_name, service_name, host)
-        if scope in (TLSObjectScope.SERVICE, TLSObjectScope.HOST):
-            if obj_name in self.objects_by_name and target in self.objects_by_name[obj_name]:
-                del self.objects_by_name[obj_name][target]
-                self._set_target_store(obj_name, target, None)
+        with self._target_locks.hold((obj_name, target)):
+            if scope in (TLSObjectScope.SERVICE, TLSObjectScope.HOST):
+                if obj_name in self.objects_by_name and target in self.objects_by_name[obj_name]:
+                    del self.objects_by_name[obj_name][target]
+                    self._set_target_store(obj_name, target, None)
+                    return True
+            elif scope == TLSObjectScope.GLOBAL:
+                self.objects_by_name[obj_name] = self.tlsobject_class()
+                serialized_obj = self.tlsobject_class.to_json(self.objects_by_name[obj_name])
+                self._set_store(obj_name, serialized_obj)
                 return True
-        elif scope == TLSObjectScope.GLOBAL:
-            self.objects_by_name[obj_name] = self.tlsobject_class()
-            serialized_obj = self.tlsobject_class.to_json(self.objects_by_name[obj_name])
-            self._set_store(obj_name, serialized_obj)
-            return True
-        else:
-            raise TLSObjectException(f'Attempted to remove {self.tlsobject_class.__name__.lower()} for unknown obj_name {obj_name}')
+            else:
+                raise TLSObjectException(f'Attempted to remove {self.tlsobject_class.__name__.lower()} for unknown obj_name {obj_name}')
         return False
 
     def tlsobject_exists(self, obj_name: str) -> bool:
@@ -262,9 +301,10 @@ class TLSObjectStore():
             - target: The associated target (service_name, host, or None for global).
         """
         tlsobjects = []
-        for known_obj_name, value in self.objects_by_name.items():
+        # iterate over snapshots, other threads may save or remove objects
+        for known_obj_name, value in list(self.objects_by_name.items()):
             if isinstance(value, dict):  # Handle per-service or per-host TLS objects
-                for target, tlsobject in value.items():
+                for target, tlsobject in list(value.items()):
                     if tlsobject:
                         tlsobjects.append((known_obj_name, tlsobject, target))
             elif value:  # Handle Global TLS objects
