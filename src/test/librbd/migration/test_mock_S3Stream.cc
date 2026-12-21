@@ -169,6 +169,45 @@ TEST_F(TestMockMigrationS3Stream, OpenConfigKeyOutsidePrefix) {
   delete mock_http_client;
 }
 
+TEST_F(TestMockMigrationS3Stream, OpenAccessKeyControlCharacter) {
+  MockTestImageCtx mock_image_ctx(*m_image_ctx);
+
+  auto mock_http_client = expect_no_http_client();
+
+  json_object["access_key"] = "0555b35654ad\r\nX-Other: 1";
+  MockS3Stream mock_s3_stream(&mock_image_ctx, json_object);
+
+  C_SaferCond ctx;
+  mock_s3_stream.open(&ctx);
+  ASSERT_EQ(-EINVAL, ctx.wait());
+  delete mock_http_client;
+}
+
+TEST_F(TestMockMigrationS3Stream, OpenConfigKeyValueControlCharacter) {
+  MockTestImageCtx mock_image_ctx(*m_image_ctx);
+
+  auto& mock_rados_client =
+    *get_mock_io_ctx(mock_image_ctx.md_ctx).get_mock_rados_client();
+  EXPECT_CALL(mock_rados_client, mon_command(_, _, _, _))
+    .WillOnce(Invoke([](const std::vector<std::string>&, const bufferlist&,
+                        bufferlist* outbl, std::string*) {
+        outbl->append("line-1\nline-2");
+        return 0;
+      }));
+  auto mock_http_client = expect_no_http_client();
+
+  json_object["access_key"] = "config://" +
+    librbd::util::get_config_key_prefix(
+      mock_image_ctx.md_ctx.get_id(), mock_image_ctx.md_ctx.get_namespace()) +
+    "access";
+  MockS3Stream mock_s3_stream(&mock_image_ctx, json_object);
+
+  C_SaferCond ctx;
+  mock_s3_stream.open(&ctx);
+  ASSERT_EQ(-EINVAL, ctx.wait());
+  delete mock_http_client;
+}
+
 TEST_F(TestMockMigrationS3Stream, GetSize) {
   MockTestImageCtx mock_image_ctx(*m_image_ctx);
 

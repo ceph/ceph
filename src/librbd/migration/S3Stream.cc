@@ -20,6 +20,7 @@
 #include <fmt/chrono.h>
 #include <fmt/format.h>
 
+#include <algorithm>
 #include <time.h>
 
 namespace librbd {
@@ -111,6 +112,14 @@ void S3Stream<I>::open(Context* on_finish) {
       on_finish->complete(r);
       return;
     }
+  }
+
+  // the access key is sent as it is in the Authorization header
+  if (std::any_of(m_access_key.begin(), m_access_key.end(),
+                  [](unsigned char c) { return c < 0x20 || c == 0x7f; })) {
+    lderr(m_cct) << "access key holds a control character" << dendl;
+    on_finish->complete(-EINVAL);
+    return;
   }
 
   ldout(m_cct, 10) << "url=" << m_url << ", "
