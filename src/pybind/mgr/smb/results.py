@@ -298,11 +298,13 @@ class ResultGroup:
             else:
                 others.append(result)
         if match:
-            match.success = self.success
-            match.status = {} if match.status is None else match.status
-            match.status['additional_results'] = [
-                r.to_simplified() for r in others
-            ]
+            # The primary result reflects the requested resource operation;
+            # failures in supplemental results are reported separately.
+            if others:
+                match.status = {} if match.status is None else match.status
+                match.status['additional_results'] = [
+                    r.to_simplified() for r in others
+                ]
             return match
         raise ValueError('no matching result for resource found')
 
