@@ -23,6 +23,13 @@ usage() {
     exit 64
 }
 
+# Resolve the path once and hand the tools the resolved node.  Only a node
+# directly in /dev is accepted: /dev is root's, so no part of the resolved
+# path can change before the tools open it (readlink -f keeps a missing
+# last component and the directories of the path).  Block devices only:
+# that is all the device-health code asks about, and opening some
+# character devices has side effects (a hardware watchdog starts and stays
+# armed).
 check_dev() {
     case "$1" in
         /dev/*) ;;
@@ -31,8 +38,14 @@ check_dev() {
     case "$1" in
         *..*|*/./*|*' '*|*'	'*) echo "$0: refusing device path '$1'" >&2; exit 65 ;;
     esac
-    if [ ! -b "$1" ] && [ ! -c "$1" ]; then
-        echo "$0: '$1' is not a device node" >&2
+    dev=$(readlink -f -- "$1") || dev=
+    case "$dev" in
+        /dev/*/*|/dev/) echo "$0: refusing device path '$1'" >&2; exit 65 ;;
+        /dev/*) ;;
+        *) echo "$0: refusing device path '$1'" >&2; exit 65 ;;
+    esac
+    if [ ! -b "$dev" ]; then
+        echo "$0: '$1' is not a block device" >&2
         exit 66
     fi
 }
@@ -58,13 +71,13 @@ case "$mode" in
     smartctl)
         [ $# -eq 1 ] || usage
         check_dev "$1"
-        exec smartctl -x --json=o "$1"
+        exec smartctl -x --json=o "$dev"
         ;;
     nvme)
         [ $# -eq 2 ] || usage
         check_vendor "$1"
         check_dev "$2"
-        exec nvme "$1" smart-log-add --json "$2"
+        exec nvme "$1" smart-log-add --json "$dev"
         ;;
     *)
         usage
