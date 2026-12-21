@@ -160,6 +160,9 @@ PeeringState::PeeringState(
     missing_loc(spgid, this, dpp, cct),
     machine(this, cct, spgid, dpp, pl, &state_history)
 {
+  // advance_map() refreshes this on every map, but a PG created via
+  // handle_pg_create_info() may go active before any map is advanced.
+  readable_interval = pool.get_readable_interval(cct->_conf);
   machine.initiate();
 }
 
@@ -1343,6 +1346,16 @@ bool PeeringState::set_force_backfill(bool b)
 
 void PeeringState::schedule_renew_lease()
 {
+  if (readable_interval <= ceph::signedspan::zero()) {
+    // a zero interval would re-arm the renewal timer with no delay,
+    // flooding the replicas with MOSDPGLease messages
+    readable_interval = pool.get_readable_interval(cct->_conf);
+    if (readable_interval <= ceph::signedspan::zero()) {
+      readable_interval = std::chrono::seconds(1);
+    }
+    psdout(0) << "non-positive readable_interval; using "
+	      << readable_interval << dendl;
+  }
   pl->schedule_renew_lease(
     last_peering_reset,
     readable_interval / 2);
@@ -1923,7 +1936,7 @@ namespace {
 // positions that the zone holds.  Like calc_ec_acting, prefer up[i] and
 // acting[i] to strays.  Compared member by member, in order.  Not local to
 // calc_ec_acting_stretch(): GCC 13 cannot compare a local class with a
-// defaulted operator<=> inside std::pair.
+// defaulted operator<=> inside another class.
 struct zone_fit_t {
   unsigned up_or_acting = 0; // positions held by up[i] or acting[i]
   unsigned up = 0;           // positions held by up[i]
@@ -1937,6 +1950,16 @@ struct zone_fit_t {
             held_if_recoverable + o.held_if_recoverable, held + o.held,
             acting + o.acting};
   }
+};
+
+// How well a choice of CRUSH zones serves all the zone blocks.  Compared
+// member by member, in order.
+struct block_zones_score_t {
+  bool recoverable = false; // the served shards can recover the PG
+  bool writeable = false;   // the current served shards make acting writeable
+  zone_fit_t fit;           // summed over the blocks
+
+  auto operator<=>(const block_zones_score_t &) const = default;
 };
 } // anonymous namespace
 
@@ -2020,9 +2043,11 @@ void PeeringState::calc_ec_acting_stretch(
   };
   using block_holdings_t = map<int, map<int, zone_holding_t>>; // block -> zone
 
-  // Returns the CRUSH zone serving each block that is served.
+  // Returns the CRUSH zone serving each block that is served.  is_current
+  // tells which holders can count towards min_size.
   auto choose_block_zones = [&](const vector<vector<int>> &shard_holders,
-                                const vector<int> &cur_acting) {
+                                const vector<int> &cur_acting,
+                                auto is_current) {
     block_holdings_t holdings;
     for (unsigned i = 0; i < size; ++i) {
       auto &block = holdings[pool.info.get_shard_zone(shard_id_t(i))];
@@ -2059,9 +2084,9 @@ void PeeringState::calc_ec_acting_stretch(
     // its shards that no earlier block uses, and also leaving the block
     // unserved.  fit and served are the sums for the blocks before b.  Once
     // every block is decided, it keeps the first best choice: one whose
-    // shards can recover the PG, then the one with the highest fit.
-    using score_t = std::pair<bool, zone_fit_t>;
-    score_t best{};
+    // shards can recover the PG, then one whose current shards can make it
+    // writeable, then the one with the highest fit.
+    block_zones_score_t best;
     map<int, int> block_zone, trial;
     set<int> used_zones;
     std::function<void(block_holdings_t::const_iterator, const zone_fit_t &,
@@ -2069,7 +2094,15 @@ void PeeringState::calc_ec_acting_stretch(
       [&](block_holdings_t::const_iterator b, const zone_fit_t &fit,
           const set<pg_shard_t> &served) {
         if (b == holdings.cend()) {
-          const score_t score{is_recoverable(served), fit};
+          vector<int> current(size, CRUSH_ITEM_NONE);
+          for (const auto &s : served) {
+            if (is_current(s)) {
+              current[s.shard.id] = s.osd;
+            }
+          }
+          const block_zones_score_t score{
+            is_recoverable(served),
+            osdmap->acting_set_writeable(pool.info, current), fit};
           if (score > best) {
             best = score;
             block_zone = trial;
@@ -2093,7 +2126,11 @@ void PeeringState::calc_ec_acting_stretch(
   };
   map<int, int> block_zone;
   if (one_zone_per_block) {
-    block_zone = choose_block_zones(holders, acting);
+    block_zone = choose_block_zones(
+      holders, acting, [&](const pg_shard_t &shard) {
+        return all_info.at(shard).last_update >=
+               auth_log_shard->second.last_update;
+      });
     for (const auto &[block, zone] : block_zone) {
       ss << "zone block " << block << " served from zone " << zone
          << std::endl;
@@ -2142,7 +2179,8 @@ void PeeringState::calc_ec_acting_stretch(
       }
       add_holder(goal[i], i, want[i]);
     }
-    goal_zone = choose_block_zones(goal, want);
+    goal_zone = choose_block_zones(
+      goal, want, [](const pg_shard_t &) { return true; });
   }
   for (unsigned i = 0; i < size && i < up.size(); ++i) {
     if (up[i] == CRUSH_ITEM_NONE || want[i] == up[i]) {
@@ -4284,7 +4322,8 @@ void PeeringState::merge_from(
 
   info.last_complete = info.last_update;  // to fake out trim()
   pg_log.reset_recovery_pointers();
-  pg_log.trim(info.last_update, info);
+  const bool migration_src = pool.info.is_migration_src();
+  pg_log.trim(info.last_update, info, true, false, migration_src);
 
   vector<PGLog*> log_from;
   for (auto& i : sources) {
@@ -4322,7 +4361,7 @@ void PeeringState::merge_from(
     source->pg_log.roll_forward(&info, handler.get());
     source->info.last_complete = source->info.last_update;  // to fake out trim()
     source->pg_log.reset_recovery_pointers();
-    source->pg_log.trim(source->info.last_update, source->info);
+    source->pg_log.trim(source->info.last_update, source->info, true, false, migration_src);
     log_from.push_back(&source->pg_log);
 
     // combine stats
@@ -5192,7 +5231,7 @@ bool PeeringState::append_log_entries_update_missing(
       // write can result in trim_to being ahead of crt
       trim = pg_log.get_can_rollback_to();
     }
-    pg_log.trim(trim, info);
+    pg_log.trim(trim, info, true, false, pool.info.is_migration_src());
   }
   dirty_info = true;
   write_if_dirty(t);
@@ -5382,7 +5421,7 @@ void PeeringState::append_log(
     // write can result in trim_to being ahead of crt
     trim_to = pg_log.get_can_rollback_to();
   }
-  pg_log.trim(trim_to, info, transaction_applied, async);
+  pg_log.trim(trim_to, info, transaction_applied, async, pool.info.is_migration_src());
 
   // update the local pg, pg log
   dirty_info = true;
@@ -6747,13 +6786,14 @@ PeeringState::MigratingSource::react(const DeferPoolMigration &c)
   psdout(10) << "defer pool migration, retry delay " << c.delay << dendl;
   ps->state_set(PG_STATE_MIGRATION_WAIT);
   suspend_migration();
-
-  pl->schedule_event_after(
-    std::make_shared<PGPeeringEvent>(
-      ps->get_osdmap_epoch(),
-      ps->get_osdmap_epoch(),
-      DoPoolMigration()),
-    c.delay);
+  if (!pl->pool_migration_resume_after_drain(c.delay)) {
+    pl->schedule_event_after(
+      std::make_shared<PGPeeringEvent>(
+        ps->get_osdmap_epoch(),
+        ps->get_osdmap_epoch(),
+        DoPoolMigration()),
+      c.delay);
+  }
   return transit<NotMigrating>();
 }
 
@@ -6793,13 +6833,15 @@ PeeringState::MigratingSource::react(const PoolMigrationStoppedTooFull &)
   DECLARE_LOCALS;
   ps->state_set(PG_STATE_MIGRATION_TOOFULL);
   suspend_migration();
-
-  pl->schedule_event_after(
-    std::make_shared<PGPeeringEvent>(
-      ps->get_osdmap_epoch(),
-      ps->get_osdmap_epoch(),
-      DoPoolMigration()),
-    ps->cct->_conf.get_val<double>("osd_pool_migration_retry_interval"));
+  float delay = ps->cct->_conf.get_val<double>("osd_pool_migration_retry_interval");
+  if (!pl->pool_migration_resume_after_drain(delay)) {
+    pl->schedule_event_after(
+      std::make_shared<PGPeeringEvent>(
+        ps->get_osdmap_epoch(),
+        ps->get_osdmap_epoch(),
+        DoPoolMigration()),
+      delay);
+  }
   return transit<NotMigrating>();
 }
 
@@ -6809,6 +6851,9 @@ PeeringState::MigratingSource::react(const PoolMigrationStoppedRevoked &)
   DECLARE_LOCALS;
   ps->state_set(PG_STATE_MIGRATION_WAIT);
   suspend_migration();
+  if (pl->pool_migration_resume_after_drain(0)) {
+    return transit<NotMigrating>();
+  }
   return transit<WaitLocalPoolMigrationReserved>();
 }
 
@@ -6816,7 +6861,7 @@ boost::statechart::result
 PeeringState::MigratingSource::react(const PoolMigrationStoppedError &evt)
 {
   DECLARE_LOCALS;
-  psdout(1) << "migration stopped due to I/O error " << evt.error_code << dendl;
+  psdout(1) << "migration stopped with error " << evt.error_code << dendl;
   ps->state_set(PG_STATE_MIGRATION_ERROR);
   ps->state_clear(PG_STATE_MIGRATING);
   suspend_migration();
@@ -6957,7 +7002,7 @@ PeeringState::WaitRemotePoolMigrationReserved::react(const RemotePoolMigrationRe
       context< Active >().remote_shards_to_reserve_migration.end()) {
     if (*migration_osd_it == ps->pg_whoami) {
       if (!pl->try_reserve_recovery_space(
-	     num_bytes, 0, num_objects)) {
+	     num_bytes, 0, num_objects, true)) {
 	post_event(RemotePoolMigrationRejectedTooFull());
       } else {
 	pl->request_remote_recovery_reservation(
@@ -7225,7 +7270,7 @@ PeeringState::RepNotRecovering::react(const RemotePoolMigrationRequest &evt)
 {
   DECLARE_LOCALS;
   if (!pl->try_reserve_recovery_space(
-	evt.source_num_bytes, 0, evt.source_num_objects)) {
+	evt.source_num_bytes, 0, evt.source_num_objects, true)) {
     post_event(RemotePoolMigrationRejectedTooFull());
   } else {
     pl->request_remote_recovery_reservation(
@@ -8530,7 +8575,7 @@ boost::statechart::result PeeringState::ReplicaActive::react(const MTrim& trim)
     // write can result in trim_to being ahead of crt
     trim_to = ps->pg_log.get_can_rollback_to();
   }
-  ps->pg_log.trim(trim.trim_to, ps->info);
+  ps->pg_log.trim(trim.trim_to, ps->info, true, false, ps->pool.info.is_migration_src());
   ps->dirty_info = true;
   return discard_event();
 }

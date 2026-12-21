@@ -3,6 +3,7 @@
 
 #include "pg.h"
 
+#include <algorithm>
 #include <functional>
 
 #include <boost/range/adaptor/filtered.hpp>
@@ -13,6 +14,7 @@
 #include <boost/range/numeric.hpp>
 #include <fmt/format.h>
 #include <fmt/ostream.h>
+#include <fmt/ranges.h>
 
 #include <seastar/util/defer.hh>
 
@@ -150,7 +152,8 @@ PG::PG(
     obc_loader{
       obc_registry,
       *backend.get(),
-      *this},
+      *this,
+      [this](ObjectContextRef &obc) { populate_obc_watchers(obc); }},
     osdriver(
       shard_services.get_store(store_index),
       coll_ref,
@@ -431,6 +434,7 @@ void PG::on_activate(interval_set<snapid_t> snaps)
 {
   logger().debug("{}: {} snaps={}", *this, __func__, snaps);
   snap_trimq = std::move(snaps);
+  snap_trimq_repeat.clear();
   projected_last_update = peering_state.get_info().last_update;
 }
 
@@ -656,11 +660,50 @@ PG::interruptible_future<seastar::stop_iteration> PG::trim_snap(
           seastar::stop_iteration::yes);
       })
     );
-  }).then_interruptible([this, trimmed=to_trim] {
+  }).then_interruptible([this, trimmed=to_trim]
+                        -> interruptible_future<seastar::stop_iteration> {
+    // Trim failed (corrupt clone or ENOENT). Leave the snap queued and
+    // stop. Classic snap trimming goes to NotTrimming and keeps the error.
+    if (peering_state.state_test(PG_STATE_SNAPTRIM_ERROR)) {
+      logger().debug("{}: snaptrim_error, leaving snap {} queued",
+                     *this, trimmed);
+      return interruptor::make_ready_future<seastar::stop_iteration>(
+        seastar::stop_iteration::yes);
+    }
     logger().debug("{}: trimmed snap={}", *this, trimmed);
     snap_trimq.erase(trimmed);
-    return seastar::make_ready_future<seastar::stop_iteration>(
-      seastar::stop_iteration::no);
+    if (snap_trimq_repeat.erase(trimmed) ||
+        peering_state.state_test(PG_STATE_SNAPTRIM_ERROR)) {
+      // a re-trimmed snap was already purged by the monitor: not to be
+      // reported as purged again
+      return interruptor::make_ready_future<seastar::stop_iteration>(
+        seastar::stop_iteration::no);
+    }
+    return mark_snap_purged(trimmed).then_interruptible([] {
+      return seastar::stop_iteration::no;
+    });
+  });
+}
+
+PG::interruptible_future<> PG::mark_snap_purged(snapid_t snap)
+{
+  // as Classic: the monitor considers a snap purged once all PGs of the
+  // pool report it in their purged_snaps
+  peering_state.adjust_purged_snaps([snap](auto& purged_snaps) {
+    if (!purged_snaps.contains(snap)) {
+      purged_snaps.insert(snap);
+    }
+  });
+  logger().debug("{}: purged_snaps now {}, snap_trimq now {}",
+                 *this, peering_state.get_info().purged_snaps, snap_trimq);
+  ceph::os::Transaction t;
+  peering_state.write_if_dirty(t);
+  return interruptor::make_interruptible(
+    crimson::os::with_store_do_transaction(
+      shard_services.get_store(store_index),
+      coll_ref, std::move(t))
+  ).then_interruptible([this] {
+    peering_state.share_pg_info();
   });
 }
 
@@ -673,7 +716,6 @@ void PG::on_active_actmap()
 void PG::initiate_snap_trim()
 {
   logger().debug("{}: {} snap_trimq={}", *this, __func__, snap_trimq);
-  peering_state.state_clear(PG_STATE_SNAPTRIM_ERROR);
 
   // Kick snap trim if active and clean
   if (peering_state.is_active() && peering_state.is_clean()) {
@@ -691,6 +733,11 @@ void PG::initiate_snap_trim()
     if (snap_trimq.empty()) {
       return;
     }
+    // Clear only when a new trim run starts. A map can arrive while a
+    // failed run is still in trim_snap(), and clearing the flag there
+    // makes that run drop the snap. on_change() is the other clearer,
+    // and it interrupts the run.
+    peering_state.state_clear(PG_STATE_SNAPTRIM_ERROR);
     Ref<PG> pg_ref = this;
     std::ignore = interruptor::with_interruption([this] {
       return interruptor::repeat(
@@ -710,7 +757,12 @@ void PG::initiate_snap_trim()
         logger().debug("{}: PG::initiate_snap_trim() finished trimming",
                        *this);
         peering_state.state_clear(PG_STATE_SNAPTRIM);
-        peering_state.state_clear(PG_STATE_SNAPTRIM_ERROR);
+        // Leave SNAPTRIM_ERROR set. It was cleared when this attempt
+        // started, and a clean finish does not set it.
+        if (peering_state.state_test(PG_STATE_SNAPTRIM_ERROR)) {
+          logger().info("{}: snap trimming stopped with snaptrim_error",
+                        *this);
+        }
         return seastar::now();
       });
     }, [this](std::exception_ptr eptr) {
@@ -724,7 +776,7 @@ void PG::initiate_snap_trim()
   }
 }
 
-void PG::kick_snap_trim()
+void PG::kick_snap_trim(std::string_view reason)
 {
   // Scrub completion may try to resume snaptrim during PG shutdown.
   if (stopping) {
@@ -733,9 +785,154 @@ void PG::kick_snap_trim()
   if (peering_state.is_active() && peering_state.is_clean()
       && !snap_trimq.empty()
       && !peering_state.state_test(PG_STATE_SNAPTRIM)) {
-    logger().info("{}: scrub complete, retriggering snap trim", *this);
+    logger().info("{}: {}, retriggering snap trim", *this, reason);
     (void) shard_services.start_operation<SnapTrimInitiate>(this);
   }
+}
+
+void PG::queue_snap_retrim(std::span<const snapid_t> snaps)
+{
+  if (stopping || !is_active() || !is_primary()) {
+    logger().debug("{}: {} not an active primary", *this, __func__);
+    return;
+  }
+  const auto queued_before = snap_trimq.size();
+  std::ranges::for_each(snaps, [this](snapid_t snap) {
+    if (!snap_trimq.contains(snap)) {
+      snap_trimq.insert(snap);
+      // already purged by the monitor: see snap_trimq_repeat
+      snap_trimq_repeat.insert(snap);
+    }
+  });
+  if (snap_trimq.size() == queued_before) {
+    logger().debug("{}: {} all of {} already queued",
+                   *this, __func__, snaps);
+    return;
+  }
+  logger().info("{}: {} requeued purged snaps {}, snap_trimq now {}",
+                *this, __func__, snaps, snap_trimq);
+  kick_snap_trim("purged snaps requeued");
+}
+
+seastar::future<std::vector<snapid_t>> PG::find_purged_strays(
+  const ceph::osd::purged_snaps::index_t& purged)
+{
+  namespace purged_snaps = ceph::osd::purged_snaps;
+  using omap_iter_ret_t = ObjectStore::omap_iter_ret_t;
+  LOG_PREFIX(PG::find_purged_strays);
+
+  std::vector<snapid_t> strays;
+  if (purged.pool_view(pgid.pool()).empty()) {
+    DEBUGDPP("no purged snaps in pool {}", *this, pgid.pool());
+    co_return strays;
+  }
+
+  // The mapping keys are sorted by snap, and each snap is looked up
+  // once. The keys are read in chunks, to keep each of the store's read
+  // transactions short (and less likely to conflict with snap trimming
+  // or with clones being created).
+  constexpr std::size_t keys_per_chunk = 1024;
+  // The snap-mapper object may hold keys of clones that are not in this
+  // PG: a PG split leaves the keys of the clones that moved to the child
+  // in the parent's object. Snap trimming never sees such keys (it only
+  // looks under the PG's hash prefixes), so they must not be reported.
+  // Hence, a snap is a stray only if one of its keys is under one of the
+  // PG's prefixes.
+  struct snap_state_t {
+    std::optional<snapid_t> snap;  ///< the snap of the last key seen
+    bool purged{false};            ///< is that snap a purged one?
+    bool recorded{false};          ///< was it already added to 'strays'?
+  };
+  snap_state_t prev;
+  std::string last_key{purged_snaps::mapping_prefix};
+  std::size_t total_keys = 0;
+  // the OSD stops the store before stopping the PGs: also check the
+  // OSD's state between chunks
+  for (bool more = true; more && !stopping && !shard_services.is_stopping();) {
+    // the state at the start of the chunk, for restarting it on a conflict
+    const auto strays_at_start = strays.size();
+    const auto prev_at_start = prev;
+    // a copy, as the callback may run outside of the reactor thread, and
+    // a split might update the prefixes between the chunks
+    const auto& own_prefixes = snap_mapper.get_object_prefixes();
+    const std::vector<std::string> prefixes(
+      own_prefixes.begin(), own_prefixes.end());
+    std::string chunk_last_key = last_key;
+    std::size_t keys = 0;
+    // the callbacks may run on the store's core or thread: they only
+    // collect the malformed keys, which are logged once the chunk is done
+    std::size_t malformed = 0;
+    std::string first_malformed;
+
+    auto check = [&](std::string_view key, std::string_view) {
+      if (!key.starts_with(purged_snaps::mapping_prefix)) {
+        more = false;
+        return omap_iter_ret_t::STOP;
+      }
+      chunk_last_key = key;
+      if (const auto mapping = purged_snaps::parse_mapping_key(key); !mapping) {
+        if (malformed++ == 0) {
+          first_malformed = key;
+        }
+      } else {
+        if (mapping->snap != prev.snap) {
+          prev = snap_state_t{
+            mapping->snap,
+            purged.find(mapping->pool, mapping->snap).has_value()};
+        }
+        if (prev.purged && !prev.recorded) {
+          const auto object = purged_snaps::mapping_key_object(key);
+          if (std::ranges::any_of(prefixes, [object](const auto& prefix) {
+                return object.starts_with(prefix);
+              })) {
+            strays.push_back(mapping->snap);
+            prev.recorded = true;
+          }
+        }
+      }
+      return ++keys < keys_per_chunk ? omap_iter_ret_t::NEXT
+                                     : omap_iter_ret_t::STOP;
+    };
+    auto restart = [&] {
+      strays.resize(strays_at_start);
+      prev = prev_at_start;
+      chunk_last_key = last_key;
+      keys = 0;
+      malformed = 0;
+      first_malformed.clear();
+      more = true;
+      return omap_iter_ret_t::NEXT;
+    };
+
+    const auto ret = co_await crimson::os::with_store<
+      &crimson::os::FuturizedStore::Shard::omap_iterate>(
+        shard_services.get_store(get_store_index()),
+        coll_ref,
+        pgid.make_snapmapper_oid(),
+        ObjectStore::omap_iter_seek_t{
+          last_key,
+          ObjectStore::omap_iter_seek_t::UPPER_BOUND},
+        std::move(check), 0, std::move(restart)
+    ).handle_error(
+      crimson::ct_error::enoent::handle([] {
+        // no snap-mapper object (yet, or anymore)
+        return omap_iter_ret_t::NEXT;
+      }),
+      crimson::ct_error::assert_all("snap-mapper omap_iterate error"));
+    if (ret == omap_iter_ret_t::NEXT) {
+      more = false;  // reached the end of the omap
+    }
+    if (malformed > 0) {
+      WARNDPP("ignoring {} malformed mapping key(s), the first: '{}'",
+              *this, malformed, first_malformed);
+    }
+    total_keys += keys;
+    last_key = std::move(chunk_last_key);
+  }
+
+  DEBUGDPP("{} mapping keys checked, {} purged snaps with clones: {}",
+           *this, total_keys, strays.size(), strays);
+  co_return strays;
 }
 
 void PG::on_active_advmap(const OSDMapRef &osdmap)
@@ -761,6 +958,39 @@ void PG::on_active_advmap(const OSDMapRef &osdmap)
                   *this, __func__, it->second, snap_trimq);
     assert(!bad || !local_conf().get_val<bool>("osd_debug_verify_cached_snaps"));
   }
+  drop_purged_snaps(*osdmap);
+}
+
+void PG::drop_purged_snaps(const OSDMap &osdmap)
+{
+  LOG_PREFIX(PG::drop_purged_snaps);
+  const auto& new_purged_snaps = osdmap.get_new_purged_snaps();
+  const auto it = new_purged_snaps.find(get_pgid().pool());
+  if (it == new_purged_snaps.end()) {
+    return;
+  }
+  for (const auto& [first, len] : it->second) {
+    if (peering_state.get_info().purged_snaps.contains(first, len)) {
+      peering_state.adjust_purged_snaps([first, len](auto& purged) {
+        purged.erase(first, len);
+      });
+      continue;
+    }
+    // As Classic: this may happen in the normal course of events. Adding
+    // a snap to purged_snaps neither bumps the PG version nor adds a log
+    // entry, so the addition may not reach a new primary.
+    interval_set<snapid_t> rm, overlap;
+    rm.insert(first, len);
+    overlap.intersection_of(peering_state.get_info().purged_snaps, rm);
+    INFODPP("purged_snaps does not contain {}, only {}", *this, rm, overlap);
+    if (!overlap.empty()) {
+      peering_state.adjust_purged_snaps([&overlap](auto& purged) {
+        purged.subtract(overlap);
+      });
+    }
+  }
+  DEBUGDPP("new purged snaps {}, purged_snaps now {}",
+           *this, it->second, peering_state.get_info().purged_snaps);
 }
 
 PG::interruptible_future<bool> PG::do_recover_missing(
@@ -1487,20 +1717,45 @@ RWState::State PG::get_lock_type(const OpInfo &op_info)
   }
 }
 
-void PG::check_blocklisted_obc_watchers(
+void PG::populate_obc_watchers(
   ObjectContextRef &obc)
 {
-  if (obc->watchers.empty()) {
-    for (auto &[src, winfo] : obc->obs.oi.watchers) {
-      auto watch = crimson::osd::Watch::create(
-        obc, winfo, src.second, this);
-      watch->disconnect();
-      [[maybe_unused]] auto [it, emplaced] =
-        obc->watchers.emplace(src, std::move(watch));
-      assert(emplaced);
-      logger().debug("added watch for obj {}, client {}",
-        obc->get_oid(), src.second);
+  // Only an active primary serves watch/notify. Watches are registered on
+  // head objects only.
+  if (!is_primary() || !is_active() || !obc->is_head()) {
+    return;
+  }
+  if (!obc->watchers.empty()) {
+    return;
+  }
+  // The in-memory watchers do not survive an interval change (see
+  // context_registry_on_change()), while the persisted oi.watchers do. Rebuild
+  // them as disconnected watches: a notify arriving before the client
+  // reconnects is then buffered, and replayed by Watch::connect(). A watch
+  // whose client never reconnects expires on the timer armed by disconnect().
+  // Mirrors PrimaryLogPG::populate_obc_watchers().
+  for (auto &[src, winfo] : obc->obs.oi.watchers) {
+    auto watch = crimson::osd::Watch::create(
+      obc, winfo, src.second, this);
+    watch->disconnect();
+    [[maybe_unused]] auto [it, emplaced] =
+      obc->watchers.emplace(src, std::move(watch));
+    assert(emplaced);
+    logger().debug("added watch for obj {}, client {}",
+      obc->get_oid(), src.second);
+  }
+  // Drop the watches of blocklisted clients. Collect them first: the timeout
+  // removes the watch from obc->watchers.
+  std::vector<seastar::shared_ptr<crimson::osd::Watch>> blocklisted;
+  for (const auto& [key, watch] : obc->watchers) {
+    if (get_osdmap()->is_blocklisted(watch->get_peer_addr())) {
+      blocklisted.emplace_back(watch);
     }
+  }
+  for (auto& watch : blocklisted) {
+    logger().info("watch: Found blocklisted watcher for {}",
+      watch->get_peer_addr());
+    watch->do_watch_timeout();
   }
 }
 
@@ -2324,7 +2579,7 @@ void PG::merge_from(
 }
 
 std::optional<hobject_t> PG::consider_updating_migration_watermark(
-  std::set<hobject_t> &deleted) {
+  std::set<hobject_t> &deleted, const eversion_t &version) {
   // TODO: Implement migration watermark logic
   return std::nullopt;  // For now, return empty
 }

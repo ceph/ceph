@@ -2494,6 +2494,34 @@ def test_bucket_log_trim_new_bucket_entrypoint_not_synced():
             zonegroup_meta_checkpoint(zonegroup)
 
 
+def reshard_bucket_retrying_cancel(zone_conn, bucket_name, num_shards, retries=5):
+    """Reshard, retrying a transient -ECANCELED.
+
+    On a secondary zone, metadata sync can apply another zone's reshard of the
+    same bucket while this command writes the bucket instance. radosgw-admin
+    then exits 125 (-ECANCELED). The reshard state machine treats that as
+    "someone else won"; once that writer finishes, trying again succeeds.
+    """
+    # Linux errno ECANCELED, which radosgw-admin returns as a positive status.
+    ecanceled = errno.ECANCELED
+    last = None
+    for attempt in range(retries):
+        _, last = zone_conn.zone.cluster.admin(
+            ['bucket', 'reshard',
+             '--bucket', bucket_name,
+             '--num-shards', str(num_shards),
+             '--yes-i-really-mean-it'],
+            check_retcode=False)
+        if last == 0:
+            return
+        if last != ecanceled or attempt + 1 == retries:
+            break
+        log.info('bucket reshard canceled (-ECANCELED), retry %s/%s bucket=%s',
+                 attempt + 1, retries, bucket_name)
+        time.sleep(2)
+    assert last == 0, 'bucket reshard failed with status %s' % last
+
+
 @attr('bucket_reshard')
 def test_bucket_reshard_incremental():
     zonegroup = realm.master_zonegroup()
@@ -2509,12 +2537,10 @@ def test_bucket_reshard_incremental():
         zone.s3_client.put_object(Bucket=bucket.name, Key=objname, Body='foo')
     zonegroup_bucket_checkpoint(zonegroup_conns, bucket.name)
 
-    # reshard in each zone
+    # reshard in each zone. The secondary races metadata sync of the primary
+    # reshard and can fail once with -ECANCELED.
     for z in zonegroup_conns.rw_zones:
-        z.zone.cluster.admin(['bucket', 'reshard',
-            '--bucket', bucket.name,
-            '--num-shards', '3',
-            '--yes-i-really-mean-it'])
+        reshard_bucket_retrying_cancel(z, bucket.name, 3)
 
     # upload more objects
     for objname in ('e', 'f', 'g', 'h'):
@@ -4406,6 +4432,17 @@ def test_topic_notification_sync():
         assert_equal(len(topic_list), len(topic_arns))
         for topic_arn_map in topic_list:
             assert_true(topic_arn_map['TopicArn'] in topic_arns)
+
+    # verify the queue of each persistent topic exists in all zones. topics
+    # created on another zone reach this one through metadata sync, and
+    # "topic dump" fails if any of the queue shards is missing
+    for conn in zonegroup_conns.zones:
+        for topic_arn in topic_arns:
+            topic_name = topic_arn.split(':')[-1]
+            cmd = ['topic', 'dump', '--topic', topic_name,
+                   '--account-id', user.account] + conn.zone.zone_args()
+            _, retcode = conn.zone.cluster.admin(cmd, check_retcode=False, read_only=True)
+            assert_equal(retcode, 0, 'topic dump failed for zone=%s topic=%s' % (conn.name, topic_name))
 
     # create a bucket
     bucket = zonegroup_conns.rw_zones[0].create_bucket(gen_bucket_name())

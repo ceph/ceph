@@ -1,9 +1,9 @@
 meta:
 - desc: |
-   install ceph/tentacle v20.2.0
+   install ceph/tentacle v20.2.2
 tasks:
 - install:
-    tag: v20.2.0
+    tag: v20.2.2
     exclude_packages:
       - librados3
       - ceph-mgr-dashboard
@@ -14,7 +14,7 @@ tasks:
       - cephadm
       - ceph-volume
     extra_packages: ['librados2']
-- print: "**** done installing v20.2.0"
+- print: "**** done installing v20.2.2"
 - ceph:
     log-ignorelist:
       - AUTH_INSECURE_KEYS_ALLOWED

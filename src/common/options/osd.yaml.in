@@ -88,8 +88,14 @@ options:
   level: advanced
   desc: how frequently to retry pool migration reservations after being denied (e.g., due
     to a full OSD)
-  fmt_desc: The number of seconds to wait before retrying pool migration requests.
+  fmt_desc: The number of seconds a placement group waits before it retries a pool
+    migration that was refused or stopped, for example because an OSD is too full.
+    If copies are still in flight when it stops, the wait starts once they finish.
   default: 30
+  services:
+  - osd
+  see_also:
+  - osd_backfill_retry_interval
 - name: osd_backfill_retry_interval
   type: float
   level: advanced
@@ -265,6 +271,14 @@ options:
     load on busy clusters.
   default: false
   with_legacy: true
+- name: osd_debug_purged_snaps_scrub_delay
+  type: float
+  level: dev
+  desc: Delay the purged_snaps scrub by this many seconds (for testing)
+  long_desc: Makes each purged_snaps scrub take (at least) this long, to test how
+    the OSD behaves while one is running. The delay ends early if the OSD shuts down.
+  default: 0
+  with_legacy: false
 - name: osd_debug_trim_objects
   type: bool
   level: advanced

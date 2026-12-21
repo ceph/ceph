@@ -277,7 +277,14 @@ int MonClient::ping_monitor(const string &mon_id, string *result_reply)
   int keyload = keyring.from_ceph_context(cct, css.get());
   if (keyload < 0) {
     ldout(cct, 10) << "could not load key: " << css->strv() << dendl;
-    return keyload;
+    // asking for cephx means providing a key, even when another method is
+    // allowed too. cephx is still listed if refresh_config() loaded the key
+    // and this load did not.
+    if (auth_registry.no_keyring_disabled_cephx(CEPH_ENTITY_TYPE_MON) ||
+        auth_registry.is_supported_method(CEPH_ENTITY_TYPE_MON,
+                                          CEPH_AUTH_CEPHX)) {
+      return keyload;
+    }
   }
   RotatingKeyRing rkeyring(cct, cct->get_module_type(), &keyring);
 

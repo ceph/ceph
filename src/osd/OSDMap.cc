@@ -2412,7 +2412,7 @@ bool OSDMap::check_pg_upmaps(
     }
     if (!keeps_zone_blocks(*pi, crush_rule, up)) {
       ldout(cct, 0) << __func__ << " pg " << pg << " upmap " << up
-                    << " puts a zone block in more than one zone"
+                    << " does not keep the pool's zone blocks"
                     << dendl;
       to_cancel->push_back(pg);
       continue;
@@ -3376,18 +3376,23 @@ bool OSDMap::acting_set_writeable(const pg_pool_t& pool,
 bool OSDMap::keeps_zone_blocks(const pg_pool_t& pool, int crush_rule,
                                const std::vector<int>& up) const
 {
-  if (!pool.is_erasure() || !pool.is_stretch_pool() ||
-      pool.get_num_zones() <= 1) {
+  if (!pool.is_stretch_pool() || pool.get_num_zones() <= 1) {
     return true;
   }
-  std::map<int, int> block_zone, zone_block;
+  std::map<int, int> block_zone, zone_block, zone_osds;
   for (unsigned i = 0; i < up.size(); ++i) {
     if (up[i] == CRUSH_ITEM_NONE) {
       continue;
     }
-    const int block = pool.get_shard_zone(shard_id_t(i));
     const int zone = crush->get_parent_of_type(
       up[i], pool.peering_crush_bucket_barrier, crush_rule);
+    if (!pool.is_erasure()) {
+      if (++zone_osds[zone] > pool.get_zone_size()) {
+        return false;
+      }
+      continue;
+    }
+    const int block = pool.get_shard_zone(shard_id_t(i));
     if (block_zone.emplace(block, zone).first->second != zone ||
         zone_block.emplace(zone, block).first->second != block) {
       return false;
@@ -4846,7 +4851,8 @@ string OSDMap::get_flag_string() const
 }
 
 void OSDMap::print_pools(CephContext *cct, ostream& out,
-                         bool show_rule_names, bool show_all) const
+                         bool show_rule_names, bool show_all,
+                         bool flat) const
 {
   const CrushWrapper *crush_for_names = show_rule_names ? crush.get() : nullptr;
   // Emits the full detail line for pool epid with the given indent prefix.
@@ -4884,6 +4890,11 @@ void OSDMap::print_pools(CephContext *cct, ostream& out,
   std::vector<int64_t> displayed_pools;
 
   for (const auto &[pid, pdata] : pools) {
+    if (flat) {
+      emit_pool(pid, "");
+      continue;
+    }
+
     // Without --show-all, suppress source/intermediate pools and only
     // show the tip of each migration chain (the target pool).
     if (!show_all && pdata.is_migration_src()) {
@@ -5033,7 +5044,9 @@ void OSDMap::print(CephContext *cct, ostream& out) const
   }
   out << "\n";
 
-  print_pools(cct, out);
+  // osd dump is a raw view of the map: show every pool, including migration
+  // source stubs, under its own id, as the JSON form does.
+  print_pools(cct, out, false, false, true);
 
   out << "max_osd " << get_max_osd() << "\n";
   print_osds(out);

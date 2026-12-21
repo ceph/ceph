@@ -777,6 +777,126 @@ function TEST_pg_dump_objects_scrubbed() {
     teardown $dir || return 1
 }
 
+# Verify that 'dump_scrubs' lists a PG that is being scrubbed.
+#
+# A scrub target is removed from the OSD's scrub queue when selected for
+# scrubbing (and so is the PG's other target). Those two targets are only
+# requeued when the scrub session ends. The active target is still expected
+# to be listed in the 'dump_scrubs' output, marked as 'active'.
+#
+# The test:
+# - a (slow) operator-requested deep scrub is initiated;
+# - while the PG is being scrubbed: 'dump_scrubs' should list one - active,
+#   not queued - target for that PG, and no other target;
+# - once the scrub is done: the PG should be listed as two queued targets.
+function TEST_dump_scrubs_active() {
+    local dir=$1
+    local poolname=test
+    local OSDS=3
+    local objects=30
+
+    TESTDATA="testdata.$$"
+
+    run_mon $dir a --osd_pool_default_size=$OSDS || return 1
+    run_mgr $dir x --mgr_stats_period=1 || return 1
+    for osd in $(seq 0 $(expr $OSDS - 1))
+    do
+        # using "wpq", as the "mclock_scheduler" overrides the scrub sleep
+        # (which is used here to slow the scrub down)
+        run_osd $dir $osd --osd_pool_default_pg_autoscale_mode=off \
+            --osd_scrub_min_interval=7200 \
+            --osd_deep_scrub_interval=14400 \
+            --osd_scrub_interval_randomize_ratio=0 \
+            --osd_deep_scrub_randomize_ratio=0.0 \
+            --osd_scrub_sleep=3.0 \
+            --osd_scrub_chunk_max=3 \
+            --osd_shallow_scrub_chunk_max=3 \
+            --osd_op_queue=wpq || return 1
+    done
+
+    # Create a pool with a single pg
+    create_pool $poolname 1 1
+    wait_for_clean || return 1
+    local poolid=$(ceph osd dump | grep "^pool.*[']${poolname}[']" | awk '{ print $2 }')
+
+    dd if=/dev/urandom of=$TESTDATA bs=1032 count=1
+    for i in `seq 1 $objects`
+    do
+        rados -p $poolname put obj${i} $TESTDATA
+    done
+    rm -f $TESTDATA
+
+    local primary=$(get_primary $poolname obj1)
+    local pgid="${poolid}.0"
+    local asok=$(get_asok_path osd.${primary})
+    local dump
+
+    # all the entries for our PG, as a JSON array
+    local for_pg="map(select(.pgid == \"$pgid\"))"
+
+    # before the scrub: both targets are queued, none is active
+    dump=$(CEPH_ARGS='' ceph --admin-daemon $asok dump_scrubs) || return 1
+    echo "dump_scrubs (before): $dump"
+    test "$(echo "$dump" | jq "$for_pg | map(select(.queued and (.active | not))) | length")" = "2" || return 1
+    test "$(echo "$dump" | jq "$for_pg | length")" = "2" || return 1
+
+    local last_scrub=$(get_last_scrub_stamp $pgid last_deep_scrub_stamp)
+    ceph tell $pgid deep-scrub || return 1
+
+    # wait for the PG to be listed as actively scrubbing
+    local found="no"
+    for i in $(seq 1 60)
+    do
+        dump=$(CEPH_ARGS='' ceph --admin-daemon $asok dump_scrubs) || return 1
+        if [ "$(echo "$dump" | jq "$for_pg | map(select(.active)) | length")" = "1" ]; then
+            found="yes"
+            break
+        fi
+        sleep 0.5
+    done
+    if [ "$found" = "no" ]; then
+        echo "PG $pgid never listed as active in dump_scrubs: $dump"
+        return 1
+    fi
+
+    # the scrub is a slow one, and should still be active. Sample again, so
+    # that the PG is not caught just as its scrub session starts.
+    sleep 1
+    dump=$(CEPH_ARGS='' ceph --admin-daemon $asok dump_scrubs) || return 1
+    echo "dump_scrubs (scrubbing): $dump"
+    # exactly one entry for the PG...
+    test "$(echo "$dump" | jq "$for_pg | length")" = "1" || return 1
+    # ... which is the active, operator-requested, deep-scrub target
+    local expected='.active and (.queued | not) and .forced and .level == "deep"'
+    test "$(echo "$dump" | jq "$for_pg | map(select($expected)) | length")" = "1" || return 1
+    # 'active' entries follow all the queued ones
+    test "$(echo "$dump" | jq '[.[].active] | index(true) as $first | if $first == null then false else (.[$first:] | all) end')" = "true" || return 1
+
+    # let the scrub complete
+    ceph tell osd.* config set osd_scrub_sleep 0 || return 1
+    TIMEOUT=120
+    wait_for_scrub $pgid "$last_scrub" last_deep_scrub_stamp || return 1
+
+    # the PG should (soon) be back in the queue: two queued targets, none active
+    found="no"
+    for i in $(seq 1 20)
+    do
+        dump=$(CEPH_ARGS='' ceph --admin-daemon $asok dump_scrubs) || return 1
+        if [ "$(echo "$dump" | jq "$for_pg | map(select(.queued and (.active | not))) | length")" = "2" ] &&
+           [ "$(echo "$dump" | jq "$for_pg | length")" = "2" ]; then
+            found="yes"
+            break
+        fi
+        sleep 0.5
+    done
+    echo "dump_scrubs (after): $dump"
+    if [ "$found" = "no" ]; then
+        echo "PG $pgid not requeued after the scrub"
+        return 1
+    fi
+    perf_counters $dir $OSDS
+}
+
 function wait_initial_scrubs() {
     local -n pg_to_prim_dict=$1
     local extr_dbg=1 # note: 3 and above leave some temp files around
@@ -1007,6 +1127,190 @@ function TEST_abort_periodic_for_operator() {
     echo "Done"
 }
 
+function get_pg_stat() {
+    local pgid=$1
+    local field=$2
+    ceph pg $pgid query -f json | jq ".info.stats.$field"
+}
+
+# Split the single PG of a pool into two. The stats of both resulting PGs
+# are invalid until they are scrubbed.
+function split_pool_pg() {
+    local poolname=$1
+
+    ceph osd pool set $poolname pg_num 2 || return 1
+    for ((i=0; i < $TIMEOUT; i++)); do
+        if test "$(ceph osd pool get $poolname pgp_num -f json | jq .pgp_num)" = 2 ; then
+            break
+        fi
+        sleep 1
+    done
+    test "$(ceph osd pool get $poolname pgp_num -f json | jq .pgp_num)" = 2 || return 1
+    wait_for_clean || return 1
+}
+
+# When a scrub fixes the stats of a PG whose stats are invalid (here:
+# after a split), it must only replace the stats it computes. The
+# cumulative I/O counters must not go backwards, and a shallow scrub must
+# keep the stats only a deep scrub computes (e.g. the omap stats).
+# https://tracker.ceph.com/issues/83304
+function TEST_scrub_invalid_stats_keeps_counters() {
+    local dir=$1
+    local poolname=test
+    local OSDS=3
+    local objects=40
+
+    run_mon $dir a --osd_pool_default_size=$OSDS || return 1
+    run_mgr $dir x --mgr_stats_period=1 || return 1
+    # do not scrub automatically because of the invalid stats: we want
+    # to see them before scrubbing
+    local ceph_osd_args="--osd-scrub-interval-randomize-ratio=0 --osd-deep-scrub-randomize-ratio=0 "
+    ceph_osd_args+="--osd_scrub_backoff_ratio=0 --osd_scrub_invalid_stats=false"
+    for osd in $(seq 0 $(expr $OSDS - 1))
+    do
+      run_osd $dir $osd $ceph_osd_args || return 1
+    done
+
+    # Create a pool with a single pg
+    create_pool $poolname 1 1
+    ceph osd pool set $poolname pg_autoscale_mode off || return 1
+    wait_for_clean || return 1
+    local poolid=$(ceph osd dump | grep "^pool.*[']${poolname}[']" | awk '{ print $2 }')
+
+    local testdata_file=$(file_with_random_data 1032)
+    for i in $(seq 1 $objects)
+    do
+        rados -p $poolname put obj${i} $testdata_file || return 1
+        rados -p $poolname setomapval obj${i} key${i} val${i} || return 1
+        rados -p $poolname get obj${i} $dir/obj.out || return 1
+    done
+    rm -f $testdata_file $dir/obj.out
+
+    # a deep scrub computes the omap stats
+    pg_deep_scrub ${poolid}.0 || return 1
+    test "$(get_pg_stat ${poolid}.0 stat_sum.num_omap_keys)" = $objects || return 1
+
+    split_pool_pg $poolname || return 1
+
+    # The omap stats are only known to the primary that did the deep scrub,
+    # so a PG whose primary changed with the split may not have them.
+    local pgs_with_omap_stats=0
+    for pgid in ${poolid}.0 ${poolid}.1
+    do
+        test "$(get_pg_stat $pgid stats_invalid)" = true || return 1
+        local rd_before=$(get_pg_stat $pgid stat_sum.num_read)
+        local wr_before=$(get_pg_stat $pgid stat_sum.num_write)
+        local omap_keys_before=$(get_pg_stat $pgid stat_sum.num_omap_keys)
+        echo "$pgid before scrub: num_read=$rd_before num_write=$wr_before num_omap_keys=$omap_keys_before"
+        test $rd_before -gt 0 || return 1
+        test $wr_before -gt 0 || return 1
+        if test $omap_keys_before -gt 0 ; then
+            pgs_with_omap_stats=$((pgs_with_omap_stats + 1))
+        fi
+
+        pg_scrub $pgid || return 1
+
+        test "$(get_pg_stat $pgid stats_invalid)" = false || return 1
+        local rd_after=$(get_pg_stat $pgid stat_sum.num_read)
+        local wr_after=$(get_pg_stat $pgid stat_sum.num_write)
+        local omap_keys_after=$(get_pg_stat $pgid stat_sum.num_omap_keys)
+        echo "$pgid after scrub: num_read=$rd_after num_write=$wr_after num_omap_keys=$omap_keys_after"
+        test $rd_after -ge $rd_before || return 1
+        test $wr_after -ge $wr_before || return 1
+        test $omap_keys_after = $omap_keys_before || return 1
+    done
+    test $pgs_with_omap_stats -gt 0 || return 1
+}
+
+# A shallow scrub that fixes the invalid stats of a PG must not drop the
+# errors found by an earlier deep scrub: the PG has to stay inconsistent
+# until a deep scrub (or a repair) shows that the damage is gone.
+# https://tracker.ceph.com/issues/83304
+function TEST_scrub_invalid_stats_keeps_deep_errors() {
+    local dir=$1
+    local poolname=test
+    local OSDS=3
+    local objects=10
+
+    run_mon $dir a --osd_pool_default_size=$OSDS || return 1
+    run_mgr $dir x --mgr_stats_period=1 || return 1
+    # set in the mon config db, so that the OSD restarted by
+    # objectstore_tool keeps them
+    ceph config set osd osd_scrub_invalid_stats false || return 1
+    ceph config set osd osd_deep_scrub_update_digest_min_age 0 || return 1
+    local ceph_osd_args="--osd-scrub-interval-randomize-ratio=0 --osd-deep-scrub-randomize-ratio=0 "
+    ceph_osd_args+="--osd_scrub_backoff_ratio=0"
+    for osd in $(seq 0 $(expr $OSDS - 1))
+    do
+      run_osd $dir $osd $ceph_osd_args || return 1
+    done
+
+    # Create a pool with a single pg
+    create_pool $poolname 1 1
+    ceph osd pool set $poolname pg_autoscale_mode off || return 1
+    wait_for_clean || return 1
+    local poolid=$(ceph osd dump | grep "^pool.*[']${poolname}[']" | awk '{ print $2 }')
+    local pgid=${poolid}.0
+
+    echo ABCDEF > $dir/ORIG
+    for i in $(seq 1 $objects)
+    do
+        rados -p $poolname put obj${i} $dir/ORIG || return 1
+    done
+
+    # record the data digests, then corrupt the data of obj1 on a replica
+    # without changing its size, so that only a deep scrub can see it
+    pg_deep_scrub $pgid || return 1
+    local replica=$(get_not_primary $poolname obj1)
+    echo UVWXYZ > $dir/CORRUPT
+    objectstore_tool $dir $replica obj1 set-bytes $dir/CORRUPT || return 1
+    rm -f $dir/ORIG $dir/CORRUPT
+
+    pg_deep_scrub $pgid || return 1
+    test "$(get_pg_stat $pgid stat_sum.num_deep_scrub_errors)" -gt 0 || return 1
+    ceph pg $pgid query -f json | jq -r .state | grep -q inconsistent || return 1
+
+    split_pool_pg $poolname || return 1
+
+    # The scrub errors are only known to the primary that did the deep
+    # scrub, so a PG whose primary changed with the split may not have them.
+    local pgs_with_deep_errors=0
+    for pgid in ${poolid}.0 ${poolid}.1
+    do
+        test "$(get_pg_stat $pgid stats_invalid)" = true || return 1
+        local deep_errors_before=$(get_pg_stat $pgid stat_sum.num_deep_scrub_errors)
+        local state_before=$(ceph pg $pgid query -f json | jq -r .state)
+        echo "$pgid before scrub: num_deep_scrub_errors=$deep_errors_before state=$state_before"
+        if test $deep_errors_before -eq 0 ; then
+            continue
+        fi
+        pgs_with_deep_errors=$((pgs_with_deep_errors + 1))
+        echo $state_before | grep -q inconsistent || return 1
+        local last_deep_scrub=$(get_last_scrub_stamp $pgid last_deep_scrub_stamp)
+
+        pg_scrub $pgid || return 1
+
+        # make sure that it was a shallow scrub
+        test "$(get_last_scrub_stamp $pgid last_deep_scrub_stamp)" = "$last_deep_scrub" || return 1
+        test "$(get_pg_stat $pgid stats_invalid)" = false || return 1
+        local deep_errors_after=$(get_pg_stat $pgid stat_sum.num_deep_scrub_errors)
+        local scrub_errors_after=$(get_pg_stat $pgid stat_sum.num_scrub_errors)
+        local state_after=$(ceph pg $pgid query -f json | jq -r .state)
+        echo "$pgid after scrub: num_deep_scrub_errors=$deep_errors_after num_scrub_errors=$scrub_errors_after state=$state_after"
+        test $deep_errors_after = $deep_errors_before || return 1
+        test $scrub_errors_after -ge $deep_errors_before || return 1
+        echo $state_after | grep -q inconsistent || return 1
+    done
+    test $pgs_with_deep_errors -gt 0 || return 1
+
+    flush_pg_stats || return 1
+    for ((i=0; i < 30; i++)); do
+        ceph health detail | grep -q OSD_SCRUB_ERRORS && return 0
+        sleep 1
+    done
+    ceph health detail
+    return 1
+}
 
 
 main osd-scrub-test "$@"

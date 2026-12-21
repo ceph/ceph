@@ -1,6 +1,11 @@
 ===============
 Telegraf Module 
 ===============
+
+.. meta::
+   :description: Send Ceph statistics to a Telegraf agent with the Manager telegraf module: enable it, set its address and interval, and configure the Telegraf socket listener.
+   :ceph-page-type: procedure
+
 The Telegraf module collects and sends statistics series to a Telegraf agent.
 
 The Telegraf agent can buffer, aggregate, parse and process the data before

@@ -1,3 +1,8 @@
+# uses the manifest ops: set-redirect, set-chunk, tier-promote/flush/evict
+# (see qa/config/crimson_osd_type.yaml)
+teuthology:
+  requires:
+    - manifest-ops
 overrides:
   ceph:
     log-ignorelist:

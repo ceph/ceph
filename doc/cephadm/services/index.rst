@@ -1,9 +1,19 @@
-==================
-Service Management
-==================
+.. _cephadm-service-management:
 
-A service is a group of daemons configured together. See these chapters
-for details on individual services:
+====================
+ Service Management
+====================
+
+.. meta::
+   :description: Check cephadm services and daemons, write and apply service specifications, place daemons, add container arguments and config files, and remove services.
+   :ceph-page-type: procedure
+
+A service is a group of daemons configured together. :term:`cephadm` deploys
+and manages each service from its service specification. The tasks on this
+page check services and daemons, write and apply service specifications,
+place daemons on hosts, pass extra arguments and config files to containers,
+remove services, and stop cephadm from managing a service. For details on
+individual services, see these pages:
 
 .. toctree::
     :maxdepth: 1
@@ -27,15 +37,20 @@ for details on individual services:
     agent
 
 
+Prerequisites
+=============
+
+- A cluster deployed with cephadm. See :ref:`cephadm_deploying_new_cluster`.
+- The ``ceph`` command and the admin keyring on the host where you run the
+  commands, or a ``cephadm shell``. See :ref:`cephadm-enable-cli`.
+- To place daemons, hosts added to the cluster. See
+  :ref:`cephadm-adding-hosts`.
+
+Run the commands on this page as root.
+
+
 Service Status
 ==============
-
-To see the status of one of the services running in the Ceph cluster, do
-the following:
-
-#. Use the command line to print a list of services.
-#. Locate the service whose status you want to check.
-#. Print the status of the service.
 
 The following command prints a list of services known to the orchestrator. To
 limit the output to services of one type, use the optional ``--service_type``
@@ -46,7 +61,7 @@ see `Daemon Status`_.
 
 .. prompt:: bash #
 
-    ceph orch ls [--service_type type] [--service_name name] [--export] [--format f] [--refresh]
+    ceph orch ls [--service_type type] [--service_name name] [--export] [--last-success] [--format f] [--refresh]
 
 Discover the status of a particular service:
 
@@ -66,50 +81,84 @@ and that YAML can be used with the ``ceph orch apply -i`` command.
 For information about retrieving the specifications of single services
 (including examples of commands), see :ref:`orchestrator-cli-service-spec-retrieve`.
 
+.. _orchestrator-cli-last-success-spec:
+
+Last successfully applied specification
+---------------------------------------
+
+``ceph orch ls --export`` shows the most recently submitted specification of
+a service, even if cephadm failed to apply it. To show the last specification
+of each service that cephadm applied successfully, add ``--last-success``:
+
+.. prompt:: bash #
+
+    ceph orch ls --service_name <name> --export --last-success
+
+If an apply fails, you can save this output and apply it again with
+``ceph orch apply -i`` to return to the previous specification. Services for
+which nothing has been recorded yet are left out. When ``--service_name`` is
+given, the command fails with an error if the service does not exist or
+nothing has been recorded for it yet.
+
+A specification counts as successfully applied once cephadm has applied it
+with no error reported: no failure to place, deploy, or start a daemon, no
+rejected ``config:`` option, and no failed RGW endpoint update. It does not
+mean that the service works. The following are still recorded:
+
+* Daemons that start cleanly but then fail at runtime, for example because of
+  a bad ``config:`` value or a container argument that only fails later.
+* OSD specifications whose device filters match no devices.
+* Specifications applied while some of the target hosts are offline or in
+  maintenance, when cephadm skips those hosts without reporting an error.
+
+A specification whose daemon failed to start (``systemctl start`` failed) is
+recorded once that daemon is seen running again, or once it is removed.
+
 
 Daemon Status
 =============
 
 A daemon is a systemd unit that is running and part of a service.
 
-To see the status of a daemon, do the following:
-
-#. Print a list of all daemons known to the orchestrator.
-#. Query the status of the target daemon.
-
-First, print a list of all daemons known to the orchestrator:
+To list the daemons known to the orchestrator, run the following command:
 
 .. prompt:: bash #
 
-    ceph orch ps [--hostname host] [--daemon_type type] [--service_name name] [--daemon_id id] [--format f] [--refresh]
+   ceph orch ps [--hostname host] [--daemon_type type] [--service_name name] [--daemon_id id] [--format f] [--refresh]
 
-Then query the status of a particular daemon. For OSDs the ``id`` is the
-numeric OSD ID:
+The ``STATUS`` column shows whether each daemon is running: ``running``,
+followed by the time since the daemon started, or ``stopped``, ``error``,
+``starting``, ``unknown`` or ``host is offline``. The output might not
+reflect the current status of the daemons: cephadm updates the status every
+10 minutes by default (:confval:`mgr/cephadm/daemon_cache_timeout`). The
+``REFRESHED`` column of ``ceph orch ps`` and similar commands shows the age
+of the information displayed.
+
+- To request fresh information, add ``--refresh``. The refresh might take some
+  time, depending on the size of the cluster.
+- To shorten the interval, set ``mgr/cephadm/daemon_cache_timeout`` (in
+  seconds). For example, the following command reduces the refresh interval
+  to one minute:
+
+  .. prompt:: bash #
+
+     ceph config set mgr mgr/cephadm/daemon_cache_timeout 60
+
+To query one daemon, give its type and ID. For :term:`OSDs <Ceph OSD>` the
+``id`` is the numeric OSD ID:
 
 .. prompt:: bash #
 
-    ceph orch ps --daemon_type osd --daemon_id 0
+   ceph orch ps --daemon_type osd --daemon_id 1701
 
-For MDS daemons the ``id`` is the service ID (normally the file system name),
-the short host name and a random suffix joined by dots, for example
-``myfs.host1.ozkelu``. To list all MDS daemons of one file system, filter by
-service name:
+For :term:`MDS` daemons the ``id`` is the service ID (normally the file
+system name), the short host name and a random suffix joined by dots, for
+example ``fs1701.host1701.ozkelu``. To list all MDS daemons of one file
+system, filter by service name:
 
 .. prompt:: bash #
 
-    ceph orch ps --service_name mds.<fs_name>
-
-.. note::
-   The output of the command ``ceph orch ps`` may not reflect the current
-   status of the daemons. By default, the status is updated every 10 minutes.
-   This interval can be shortened by modifying the
-   ``mgr/cephadm/daemon_cache_timeout``
-   configuration variable (in seconds) e.g: ``ceph config set mgr
-   mgr/cephadm/daemon_cache_timeout 60`` would reduce the refresh interval to
-   one minute. The ``--refresh`` option can be used to trigger
-   a request to refresh the information, which may take some time depending on
-   the size of the cluster. In general ``REFRESHED`` value indicates how recent
-   the information displayed by ``ceph orch ps`` and similar commands is.
+   ceph orch ps --service_name mds.<fs_name>
 
 
 .. _orchestrator-cli-service-spec:
@@ -118,33 +167,8 @@ Service Specification
 =====================
 
 A *service specification* is a data structure that is used to specify the
-deployment of services. In addition to parameters such as ``placement`` or
-``networks``, the user can set Ceph configuration options for the service by
-means of the ``config`` section. Each time cephadm reconciles a managed
-service, it compares each option in ``config`` with the current value and, if
-they differ, runs a command of the following form:
-
-.. prompt:: bash #
-
-    ceph config set <who> <option> <value>
-
-``<who>`` depends on the service type:
-
-* For ``mon``, ``mgr``, ``mds`` and ``osd`` services, it is the service name,
-  for example ``mon`` or ``mds.myfs``.
-* For ``rgw``, ``nfs``, ``iscsi``, ``nvmeof``, ``smb``, ``rbd-mirror``,
-  ``crash`` and ``ceph-exporter`` services, it is ``client.`` followed by the
-  service name, for example ``client.rgw.realm.zone``.
-* For all other service types, it is ``mon``.
-
-When the service is removed, cephadm removes these options with
-``ceph config rm``.
-
-Cephadm raises health warnings in case invalid configuration parameters are
-found in the spec (``CEPHADM_INVALID_CONFIG_OPTION``) or if an error occurs while
-trying to apply the new configuration option(s) (``CEPHADM_FAILED_SET_OPTION``).
-
-Here is an example of a service specification in YAML:
+deployment of services. Here is an example of a service specification in
+YAML:
 
 .. code-block:: yaml
 
@@ -152,9 +176,9 @@ Here is an example of a service specification in YAML:
     service_id: realm.zone
     placement:
       hosts:
-        - host1
-        - host2
-        - host3
+        - host1701
+        - host1702
+        - host1703
     config:
       rgw_enable_usage_log: "true"
     unmanaged: false
@@ -167,7 +191,39 @@ Service-specific attributes go under ``spec``. Do not leave the ``spec`` key
 empty: ``ceph orch apply`` rejects a specification whose ``spec`` key has no
 value.
 
-In this example, the properties of this service specification are:
+``service_id`` is required for ``container``, ``ingress``, ``iscsi``, ``mds``,
+``nfs``, ``nvmeof``, ``rgw`` and ``smb`` services, and for ``osd``
+specifications applied with ``ceph orch apply -i``. Other service types do
+not use it: most, such as ``mon``, ``mgr`` and the monitoring types, ignore
+it, and some, such as ``ceph-exporter`` and ``node-proxy``, reject it.
+
+In addition to parameters such as ``placement`` or ``networks``, you can set
+Ceph configuration options for the service in the ``config`` section. Each
+time cephadm reconciles a managed service, it compares each option in
+``config`` with the current value and, if they differ, runs
+``ceph config set <who> <option> <value>``. ``<who>`` depends on the service
+type:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 50 50
+
+   * - Service type
+     - ``<who>``
+   * - ``mon``, ``mgr``, ``mds`` and ``osd``
+     - The service name, for example ``mon`` or ``mds.fs1701``
+   * - ``rgw``, ``rgw-gap-list``, ``nfs``, ``iscsi``, ``nvmeof``, ``smb``,
+       ``rbd-mirror``, ``crash`` and ``ceph-exporter``
+     - ``client.`` followed by the service name, for example
+       ``client.rgw.realm.zone``
+   * - All other service types
+     - ``mon``
+
+When the service is removed, cephadm removes these options with
+``ceph config rm``. Cephadm raises a health warning when an option in
+``config`` is invalid or cannot be set. See `Troubleshooting`_.
+
+The properties common to every service specification are:
 
 .. py:currentmodule:: ceph.deployment.service_spec
 
@@ -176,32 +232,39 @@ In this example, the properties of this service specification are:
 
 Each service type can have additional service-specific properties.
 
-Service specifications of type ``mon``, ``mgr``, and the monitoring
-types do not require a ``service_id``.
-
 A service of type ``osd`` is described in :ref:`drivegroups`.
 
-Many service specifications can be applied at once using ``ceph orch apply -i``
-by submitting a multi-document YAML file:
+To apply several service specifications at once, pass a multi-document YAML
+file to ``ceph orch apply -i``:
+
+.. warning::
+
+   The ``osd`` specification in this example sets ``data_devices`` to
+   ``all: true``, which matches all devices: cephadm creates OSDs on every
+   available device of each matching host. On a cluster that holds data, name
+   the devices instead. See :ref:`drivegroups`.
 
 .. prompt:: bash # auto
 
     # cat <<EOF | ceph orch apply -i -
     service_type: mon
     placement:
-      host_pattern: "mon*"
+      host_pattern: "host170[1-3]"
     ---
     service_type: mgr
     placement:
-      host_pattern: "mgr*"
+      host_pattern: "host170[1-3]"
     ---
     service_type: osd
     service_id: default_drive_group
     placement:
-      host_pattern: "osd*"
+      host_pattern: "host170[4-5]"
     data_devices:
       all: true
     EOF
+
+The command prints one ``Scheduled <service-name> update...`` line for each
+specification.
 
 
 .. _orchestrator-cli-service-spec-retrieve:
@@ -209,33 +272,38 @@ by submitting a multi-document YAML file:
 Retrieving the Running Service Specification
 --------------------------------------------
 
-If the services have been started via ``ceph orch apply ...``, then directly changing
-the service specification is complicated. Instead of attempting to directly change
-the service specification, we suggest exporting the running service specification by
-following these instructions:
+To change a service that is already running, export its specification, edit
+the file and apply it again. To export the specification of one service, run
+a command of the following form:
 
 .. prompt:: bash #
 
-    ceph orch ls --service-name rgw.<realm>.<zone> --export > rgw.<realm>.<zone>.yaml
-    ceph orch ls --service-type mgr --export > mgr.yaml
-    ceph orch ls --export > cluster.yaml
+   ceph orch ls --service-name rgw.<realm>.<zone> --export > rgw.<realm>.<zone>.yaml
 
-The specification can then be changed and re-applied as above.
+To export the specifications of all services of one type, for example
+``mgr``, run the following command:
+
+.. prompt:: bash #
+
+   ceph orch ls --service-type mgr --export > mgr.yaml
+
+To change a specification and apply it again, see
+`Updating Service Specifications`_.
 
 
 Updating Service Specifications
 -------------------------------
 
-The Ceph orchestrator maintains a declarative state of each
-service in a ``ServiceSpec``. For certain operations, like updating
-the RGW HTTP port, we need to update the existing
-specification.
+Some changes, such as updating the RGW HTTP port, require you to update the
+existing specification:
 
-#. List the current ``ServiceSpec``:
+#. Export the current ``ServiceSpec`` to a file:
 
    .. prompt:: bash #
 
       ceph orch ls --service_name=<service-name> --export > myservice.yaml
+
+   The command writes the specification to ``myservice.yaml``.
 
 #. Update the YAML file:
 
@@ -243,11 +311,22 @@ specification.
 
       vi myservice.yaml
 
+#. Preview the changes:
+
+   .. prompt:: bash #
+
+      ceph orch apply -i myservice.yaml --dry-run
+
+   The command prints preview tables of what cephadm would change, and does
+   not save the specification.
+
 #. Apply the new ``ServiceSpec``:
 
    .. prompt:: bash #
 
-      ceph orch apply -i myservice.yaml [--dry-run]
+      ceph orch apply -i myservice.yaml
+
+   The command prints ``Scheduled <service-name> update...``.
 
 
 .. _orchestrator-cli-placement-spec:
@@ -256,73 +335,111 @@ Daemon Placement
 ================
 
 For the orchestrator to deploy a *service*, it needs to know where to deploy
-*daemons*, and how many to deploy.  This is the role of a placement
-specification.  Placement specifications can either be passed as command line
-arguments or in a YAML files.
+*daemons*, and how many to deploy. This is the role of a placement
+specification. Placement specifications can either be passed as command-line
+arguments or in a YAML file. A placement has these fields:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 15 40 25 20
+
+   * - Field
+     - On the command line (``--placement``)
+     - Selects
+     - See
+   * - ``hosts``
+     - Host names separated by spaces, commas or semicolons, such as
+       ``"host1701 host1702"``. A :term:`Monitor <Ceph Monitor>` entry can
+       add a network and a name.
+     - The named hosts
+     - `Explicit Placements`_
+   * - ``label``
+     - ``label:<label>``
+     - Hosts that carry the label
+     - `Placement by Labels`_
+   * - ``host_pattern``
+     - A pattern such as ``'host170[1-3]'`` (fnmatch), or
+       ``'regex:<expression>'``
+     - Hosts whose names match
+     - `Placement by Pattern Matching`_
+   * - ``count``
+     - A number first, such as ``"3"`` or
+       ``"2 host1701 host1702 host1703"``, or ``count:<n>``
+     - How many daemons the service has
+     - `Changing the Number of Daemons`_
+   * - ``count_per_host``
+     - ``count-per-host:<n>``
+     - How many daemons run on each selected host
+     - `Co-location of Daemons`_
+
+.. note::
+
+   Cephadm enforces these rules:
+
+   - ``hosts`` cannot be combined with ``label`` or with ``host_pattern``.
+   - ``count`` cannot be combined with ``count_per_host``.
+   - ``count_per_host`` needs ``label``, ``hosts`` or ``host_pattern``, and
+     cannot be combined with ``hosts`` entries that carry a network or a
+     name.
+   - ``count`` and ``count_per_host`` are whole numbers of at least 1.
 
 .. note::
 
    Cephadm will not deploy daemons on hosts with the ``_no_schedule`` label;
    see :ref:`cephadm-special-host-labels`.
 
-.. note::
+.. warning::
 
-   The ``apply`` command can be confusing. For this reason, we recommend using
-   YAML specifications.
+   Each ``ceph orch apply <service-name>`` command replaces the placement that
+   the command before it set. Name all hosts in one command, or use a YAML
+   specification.
 
-   Each ``ceph orch apply <service-name>`` command supersedes the one before it.
-   If you do not use the proper syntax, you will clobber your work
-   as you go.
+For example:
 
-   For example:
+.. prompt:: bash #
 
-   .. prompt:: bash #
+   ceph orch apply mon host1701
+   ceph orch apply mon host1702
+   ceph orch apply mon host1703
 
-      ceph orch apply mon host1
-      ceph orch apply mon host2
-      ceph orch apply mon host3
+This leaves the ``mon`` service specification with only one host:
+``host1703``. Cephadm then deploys a Monitor on ``host1703``, and removes the
+Monitors on the other hosts only if the remaining Monitors can keep quorum.
 
-   This leaves the ``mon`` service specification with only one host: ``host3``.
+To make certain that a Monitor is applied to each of these three hosts, name
+them in one command:
 
-   (Each command replaces the placement that the command before it set. Cephadm
-   then deploys a Monitor on ``host3``. It removes the Monitors on the other
-   hosts only if the remaining Monitors can keep quorum.)
+.. prompt:: bash #
 
-   To make certain that a monitor is applied to each of these three hosts,
-   run a command like this:
+   ceph orch apply mon "host1701,host1702,host1703"
 
-   .. prompt:: bash #
+You can also use a YAML file. Instead of the ``ceph orch apply mon``
+commands, run a command of this form:
 
-      ceph orch apply mon "host1,host2,host3"
+.. prompt:: bash #
 
-   There is another way to apply monitors to multiple hosts: a YAML file
-   can be used. Instead of using the ``ceph orch apply mon`` commands, run a
-   command of this form:
+   ceph orch apply -i file.yaml
 
-   .. prompt:: bash #
+Here is a sample ``file.yaml`` file:
 
-      ceph orch apply -i file.yaml
+.. code-block:: yaml
 
-   Here is a sample ``file.yaml`` file:
-
-   .. code-block:: yaml
-
-        service_type: mon
-        placement:
-          hosts:
-           - host1
-           - host2
-           - host3
+    service_type: mon
+    placement:
+      hosts:
+       - host1701
+       - host1702
+       - host1703
 
 
 Explicit Placements
 -------------------
 
-Daemons can be explicitly placed on hosts by simply specifying them:
+To place daemons on specific hosts, name the hosts:
 
 .. prompt:: bash #
 
-    ceph orch apply prometheus --placement="host1 host2 host3"
+   ceph orch apply prometheus --placement="host1701 host1702 host1703"
 
 Or in YAML:
 
@@ -331,19 +448,19 @@ Or in YAML:
     service_type: prometheus
     placement:
       hosts:
-        - host1
-        - host2
-        - host3
+        - host1701
+        - host1702
+        - host1703
 
 For Monitors, a host entry can also carry the network address and the name of
 the daemon:
 
 .. prompt:: bash #
 
-    ceph orch daemon add mon --placement="myhost:[v2:1.2.3.4:3300,v1:1.2.3.4:6789]=name"
+   ceph orch daemon add mon --placement="host1701:[v2:192.0.2.1:3300,v1:192.0.2.1:6789]=name"
 
-where ``[v2:1.2.3.4:3300,v1:1.2.3.4:6789]`` is the network address of the monitor
-and ``=name`` specifies the name of the new monitor.
+where ``[v2:192.0.2.1:3300,v1:192.0.2.1:6789]`` is the network address of the
+Monitor and ``=name`` specifies the name of the new Monitor.
 
 
 .. _orch-placement-by-labels:
@@ -351,44 +468,35 @@ and ``=name`` specifies the name of the new monitor.
 Placement by Labels
 -------------------
 
-Daemon placement can be limited to hosts that match a specific label. To set
-a label ``mylabel`` to the appropriate hosts, run this command:
+Daemon placement can be limited to hosts that match a specific label. To add
+a label to a host, run ``ceph orch host label add <hostname> <label>``.
+``ceph orch host ls`` shows the current hosts and their labels. For example,
+to add the label ``mylabel`` to three hosts and check the result, run these
+commands:
 
 .. prompt:: bash #
 
-    ceph orch host label add <hostname> mylabel
-
-To view the current hosts and labels, run this command:
-
-.. prompt:: bash #
-
-    ceph orch host ls
-
-For example:
-
-.. prompt:: bash #
-
-    ceph orch host label add host1 mylabel
-    ceph orch host label add host2 mylabel
-    ceph orch host label add host3 mylabel
-    ceph orch host ls
+   ceph orch host label add host1701 mylabel
+   ceph orch host label add host1702 mylabel
+   ceph orch host label add host1703 mylabel
+   ceph orch host ls
 
 .. code-block:: console
 
-    HOST   ADDR       LABELS   STATUS
-    host1  10.1.2.11  mylabel
-    host2  10.1.2.12  mylabel
-    host3  10.1.2.13  mylabel
-    host4  10.1.2.14
-    host5  10.1.2.15
+    HOST      ADDR       LABELS   STATUS
+    host1701  10.1.2.11  mylabel
+    host1702  10.1.2.12  mylabel
+    host1703  10.1.2.13  mylabel
+    host1704  10.1.2.14
+    host1705  10.1.2.15
     5 hosts in cluster
 
-Now, tell cephadm to deploy daemons based on the label by running
-this command:
+Now, tell cephadm to deploy daemons based on the label by running this
+command:
 
 .. prompt:: bash #
 
-    ceph orch apply prometheus --placement="label:mylabel"
+   ceph orch apply prometheus --placement="label:mylabel"
 
 Or in YAML:
 
@@ -398,7 +506,7 @@ Or in YAML:
     placement:
       label: "mylabel"
 
-See :ref:`orchestrator-host-labels` for more information.
+For more about host labels, see :ref:`orchestrator-host-labels`.
 
 
 .. _cephadm-services-placement-by-pattern-matching:
@@ -406,13 +514,14 @@ See :ref:`orchestrator-host-labels` for more information.
 Placement by Pattern Matching
 -----------------------------
 
-Daemons can be placed on hosts using a host pattern as well.
-By default, the host pattern is matched using fnmatch which supports
-UNIX shell-style wildcards (see https://docs.python.org/3/library/fnmatch.html):
+Daemons can be placed on hosts using a host pattern as well. By default, the
+host pattern is matched using
+`fnmatch <https://docs.python.org/3/library/fnmatch.html>`_, which supports
+UNIX shell-style wildcards:
 
 .. prompt:: bash #
 
-    ceph orch apply prometheus --placement='myhost[1-3]'
+   ceph orch apply prometheus --placement='host170[1-3]'
 
 Or in YAML:
 
@@ -420,13 +529,13 @@ Or in YAML:
 
     service_type: prometheus
     placement:
-      host_pattern: "myhost[1-3]"
+      host_pattern: "host170[1-3]"
 
 To place a service on *all* hosts, use ``"*"``:
 
 .. prompt:: bash #
 
-    ceph orch apply node-exporter --placement='*'
+   ceph orch apply node-exporter --placement='*'
 
 Or in YAML:
 
@@ -436,16 +545,15 @@ Or in YAML:
     placement:
       host_pattern: "*"
 
-The host pattern also has support for using a regular expression. To use a regex, you
-must either add "regex:" to the start of the pattern when using the
-command line, or specify a ``pattern_type`` field to be ``regex``
-when using YAML.
+The host pattern also supports regular expressions. To use a regular
+expression, add ``regex:`` to the start of the pattern on the command line,
+or set the ``pattern_type`` field to ``regex`` in YAML.
 
 On the command line:
 
 .. prompt:: bash #
 
-    ceph orch apply prometheus --placement='regex:FOO[0-9]|BAR[0-9]'
+   ceph orch apply prometheus --placement='regex:FOO[0-9]|BAR[0-9]'
 
 In YAML:
 
@@ -465,14 +573,14 @@ By specifying ``count``, only the number of daemons specified will be created:
 
 .. prompt:: bash #
 
-    ceph orch apply prometheus --placement=3
+   ceph orch apply prometheus --placement=3
 
 To deploy *daemons* on a subset of hosts, specify the count and host names or
 :ref:`patterns <cephadm-services-placement-by-pattern-matching>` for the subset:
 
 .. prompt:: bash #
 
-    ceph orch apply prometheus --placement="2 host1 host2 host3"
+   ceph orch apply prometheus --placement="2 host1701 host1702 host1703"
 
 If the count is bigger than the number of hosts, the result depends on the
 service type. For a service type that does not allow more than one daemon on
@@ -480,13 +588,13 @@ a host, such as ``prometheus``, cephadm deploys one daemon per host:
 
 .. prompt:: bash #
 
-    ceph orch apply prometheus --placement="3 host1 host2"
+   ceph orch apply prometheus --placement="3 host1701 host1702"
 
 The command immediately above results in two Prometheus daemons.
 
-For ``mds``, ``rgw``, ``nfs`` and ``rbd-mirror`` services, and for ``mgr`` when
-``mgr_standby_modules`` is ``false``, cephadm places more than one daemon on a
-host to reach the count. See :ref:`cephadm_co_location`.
+For ``mds``, ``rgw``, ``rgw-gap-list``, ``nfs`` and ``rbd-mirror`` services,
+and for ``mgr`` when ``mgr_standby_modules`` is ``false``, cephadm places more
+than one daemon on a host to reach the count. See :ref:`cephadm_co_location`.
 
 YAML can also be used to specify limits, in the following way:
 
@@ -504,9 +612,9 @@ YAML can also be used to specify limits on hosts:
     placement:
       count: 2
       hosts:
-        - host1
-        - host2
-        - host3
+        - host1701
+        - host1702
+        - host1703
 
 
 .. _cephadm_co_location:
@@ -519,7 +627,7 @@ Cephadm supports the deployment of multiple daemons on the same host:
 .. code-block:: yaml
 
     service_type: rgw
-    service_id: myrgw
+    service_id: rgw1701
     placement:
       label: rgw
       count_per_host: 2
@@ -527,64 +635,60 @@ Cephadm supports the deployment of multiple daemons on the same host:
 The main reason for deploying multiple daemons per host is an additional
 performance benefit for running multiple RGW and MDS daemons on the same host.
 
-See also:
-
-* :ref:`cephadm_mgr_co_location`.
-* :ref:`cephadm-rgw-designated_gateways`.
+See :ref:`cephadm_mgr_co_location` and
+:ref:`cephadm-rgw-designated_gateways`.
 
 
 Algorithm Description
 ---------------------
 
 Cephadm's declarative state consists of a list of service specifications
-containing placement specifications.
+containing placement specifications. Cephadm continually compares a list of
+daemons actually running in the cluster against the list in the service
+specifications, and adds new daemons and removes old daemons as necessary to
+conform to the service specifications. To do so, cephadm does the following:
 
-Cephadm continually compares a list of daemons actually running in the cluster
-against the list in the service specifications. Cephadm adds new daemons and
-removes old daemons as necessary in order to conform to the service
-specifications.
+#. Cephadm selects a list of candidate hosts:
 
-Cephadm does the following to maintain compliance with the service
-specifications.
+   - the hosts that the placement names explicitly, if it names any;
+   - otherwise, the hosts that carry the label, narrowed to the hosts that
+     match ``host_pattern`` when the placement also gives one;
+   - otherwise, the hosts that match ``host_pattern``;
+   - otherwise, when the placement gives only a count, all known hosts.
 
-Cephadm first selects a list of candidate hosts. Cephadm seeks explicit host
-names and selects them. If cephadm finds no explicit host names, it looks for
-label specifications. If no label is defined in the specification, cephadm
-selects hosts based on a host pattern. If no host pattern is defined, as a last
-resort, cephadm selects all known hosts as candidates.
+#. Cephadm is aware of existing daemons running services and tries to avoid
+   moving them.
 
-Cephadm is aware of existing daemons running services and tries to avoid moving
-them.
+#. If the placement gives a count, cephadm deploys or removes daemons to reach
+   it. It chooses hosts for new daemons among the candidates in a random
+   order, which stays the same for each service name. If the count is bigger
+   than the number of candidate hosts, the result depends on the service type
+   (see `Changing the Number of Daemons`_). If the placement gives no count,
+   cephadm deploys one daemon on each candidate host, or ``count_per_host``
+   daemons on each when the placement sets it.
 
-Cephadm supports the deployment of a specific amount of services.
-Consider the following service specification:
+#. Cephadm removes daemons on hosts that are outside of the list of candidate
+   hosts.
+
+Cephadm supports the deployment of a specific number of daemons. Consider the
+following service specification:
 
 .. code-block:: yaml
 
     service_type: mds
-    service_id: myfs
+    service_id: fs1701
     placement:
       count: 3
-      label: myfs
+      label: fs1701
 
 This service specification instructs cephadm to deploy three daemons on hosts
-labeled ``myfs`` across the cluster.
+labeled ``fs1701`` across the cluster.
 
 If there are fewer than three daemons deployed on the candidate hosts, cephadm
 randomly chooses hosts on which to deploy new daemons.
 
 If there are more than three daemons deployed on the candidate hosts, cephadm
 removes existing daemons.
-
-Finally, cephadm removes daemons on hosts that are outside of the list of
-candidate hosts.
-
-.. note::
-
-   There is a special case that cephadm must consider.
-
-   If there are fewer hosts selected by the placement specification than
-   demanded by ``count``, cephadm will deploy only on the selected hosts.
 
 
 .. _cephadm-extra-container-args:
@@ -594,20 +698,19 @@ Extra Container Arguments
 
 .. warning::
 
-  The arguments provided for extra container args are limited to whatever arguments are available for
-  a ``run`` command from whichever container engine you are using. Providing any arguments the ``run``
-  command does not support (or invalid values for arguments) will cause the daemon to fail to start.
+   Use only arguments that the ``run`` command of your container engine
+   supports. An argument that the ``run`` command does not support, or an
+   invalid value, stops the daemon from starting.
 
 .. note::
 
-  For arguments passed to the process running inside the container rather than the for
-  the container runtime itself, see :ref:`cephadm-extra-entrypoint-args`.
+   For arguments passed to the process running inside the container rather
+   than for the container runtime itself, see
+   :ref:`cephadm-extra-entrypoint-args`.
 
-
-Cephadm supports providing extra miscellaneous container arguments for
-specific cases when they may be necessary. For example, if a user needed
-to limit the amount of CPUs their Monitor daemons make use of they could apply
-a spec like:
+To pass extra arguments to the container engine for specific cases, list them
+under ``extra_container_args``. For example, to limit the number of CPUs that
+the Monitor daemons use, apply a specification like this:
 
 .. code-block:: yaml
 
@@ -615,19 +718,39 @@ a spec like:
     service_name: mon
     placement:
       hosts:
-        - host1
-        - host2
-        - host3
+        - host1701
+        - host1702
+        - host1703
     extra_container_args:
       - "--cpus=2"
 
-which would cause each Monitor daemon to be deployed with ``--cpus=2``.
+Each Monitor daemon is then deployed with ``--cpus=2``.
 
-There are two ways to express arguments in the ``extra_container_args`` list.
-To start, an item in the list can be a string. When passing an argument
-as a string and the string contains spaces, cephadm will automatically split it
-into multiple arguments. For example, ``--cpus 2`` would become ``["--cpus",
-"2"]`` when processed. Example:
+An item in the ``extra_container_args`` list takes one of these forms:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 35 30 35
+
+   * - List item
+     - How cephadm passes it
+     - Example
+   * - A string
+     - Split on spaces into several arguments
+     - ``"--cpus 2"`` becomes ``["--cpus", "2"]``
+   * - A mapping with ``argument`` and ``split: true``
+     - Split on spaces into several arguments
+     - ``argument: "--cpuset-cpus 1-3,7-11"``, ``split: true``
+   * - A mapping with ``argument`` and ``split: false``, or with no
+       ``split`` key
+     - One argument, with its spaces kept
+     - ``argument: "--annotation=com.example.name=my favorite mon"``
+
+In a mapping, the ``argument`` key is required and its value must be a single
+string. The ``split`` key is optional, takes the boolean value ``true`` or
+``false``, and defaults to ``false``.
+
+A string item that contains spaces:
 
 .. code-block:: yaml
 
@@ -635,21 +758,13 @@ into multiple arguments. For example, ``--cpus 2`` would become ``["--cpus",
     service_name: mon
     placement:
       hosts:
-        - host1
-        - host2
-        - host3
+        - host1701
+        - host1702
+        - host1703
     extra_container_args:
       - "--cpus 2"
 
-As an alternative, an item in the list can be an object (mapping) containing
-the required key ``argument`` and an optional key ``split``. The value associated
-with the ``argument`` key must be a single string. The value associated with
-the ``split`` key is a boolean value. The ``split`` key explicitly controls if
-spaces in the argument value cause the value to be split into multiple
-arguments. If ``split`` is true then cephadm will automatically split the value
-into multiple arguments.  If ``split`` is false then spaces in the value will
-be retained in the argument.  The default, when ``split`` is not provided, is
-false. Examples:
+Mapping items:
 
 .. code-block:: yaml
 
@@ -657,7 +772,7 @@ false. Examples:
     service_name: mon
     placement:
       hosts:
-        - tiebreaker
+        - host1701
     extra_container_args:
       # No spaces, always treated as a single argument
       - argument: "--cpus=2"
@@ -701,13 +816,13 @@ Extra Entrypoint Arguments
 
 .. note::
 
-  For arguments intended for the container runtime rather than the process inside
-  it, see :ref:`cephadm-extra-container-args`.
+   For arguments intended for the container runtime rather than the process
+   inside it, see :ref:`cephadm-extra-container-args`.
 
-Similar to extra container args for the container runtime, cephadm supports
-appending to args passed to the entrypoint process running
-within a container. For example, to set the collector textfile directory for
-the ``node-exporter`` service, one could apply a service spec like:
+Cephadm appends the arguments listed under ``extra_entrypoint_args`` to the
+arguments passed to the entrypoint process running within a container. For
+example, to set the collector textfile directory for the ``node-exporter``
+service, apply a specification like this:
 
 .. code-block:: yaml
 
@@ -718,11 +833,11 @@ the ``node-exporter`` service, one could apply a service spec like:
     extra_entrypoint_args:
       - "--collector.textfile.directory=/var/lib/node_exporter/textfile_collector2"
 
-There are two ways to express arguments in the ``extra_entrypoint_args`` list.
-To start, an item in the list can be a string. When passing an argument as a
-string and the string contains spaces, cephadm will automatically split it into
-multiple arguments. For example, ``--debug_ms 10`` would become
-``["--debug_ms", "10"]`` when processed. Example:
+The items in the ``extra_entrypoint_args`` list take the same forms as the
+items of ``extra_container_args`` (see :ref:`cephadm-extra-container-args`).
+For example, the string ``--debug_ms 10`` becomes ``["--debug_ms", "10"]``.
+
+A string item that contains spaces:
 
 .. code-block:: yaml
 
@@ -730,21 +845,13 @@ multiple arguments. For example, ``--debug_ms 10`` would become
     service_name: mon
     placement:
       hosts:
-        - host1
-        - host2
-        - host3
+        - host1701
+        - host1702
+        - host1703
     extra_entrypoint_args:
       - "--debug_ms 2"
 
-As an alternative, an item in the list can be an object (mapping) containing
-the required key ``argument`` and an optional key ``split``. The value associated
-with the ``argument`` key must be a single string. The value associated with
-the ``split`` key is a boolean value. The ``split`` key explicitly controls if
-spaces in the argument value cause the value to be split into multiple
-arguments. If ``split`` is true then cephadm will automatically split the value
-into multiple arguments.  If ``split`` is false then spaces in the value will
-be retained in the argument.  The default, when ``split`` is not provided, is
-false. Examples:
+Mapping items:
 
 .. code-block:: yaml
 
@@ -753,7 +860,7 @@ false. Examples:
     service_name: imagine1
     placement:
       hosts:
-        - host1
+        - host1701
     extra_entrypoint_args:
       # No spaces, always treated as a single argument
       - argument: "--timeout=30m"
@@ -772,12 +879,10 @@ false. Examples:
 Custom Config Files
 ===================
 
-Cephadm supports specifying miscellaneous config files for daemons.
-To do so, users must provide both the content of the config file and the
-location within the daemon's container at which it should be mounted. After
-applying a YAML spec with custom config files specified and having cephadm
-redeploy the daemons for which the config files are specified, these files will
-be mounted within the daemon's container at the specified location.
+To give a daemon extra config files, list them under ``custom_configs`` in
+its service specification. Each entry gives both the content of the config
+file and the location (``mount_path``) within the daemon's container at which
+it should be mounted.
 
 Cephadm writes each custom config file on the host to
 ``/var/lib/ceph/<cluster-fsid>/custom_config_files/<daemon-name>/``, under the
@@ -795,46 +900,58 @@ container. Give each entry of one service a different base name.
    example, ``/etc/ganesha-override.conf`` rather than
    ``/etc/ganesha/override.conf``).
 
-Example service spec:
+#. Write a service specification with ``custom_configs``. For example:
 
-.. code-block:: yaml
+   .. code-block:: yaml
 
-    service_type: grafana
-    service_name: grafana
-    custom_configs:
-      - mount_path: /etc/example.conf
-        content: |
-          setting1 = value1
-          setting2 = value2
-      - mount_path: /usr/share/grafana/example.cert
-        content: |
-          -----BEGIN PRIVATE KEY-----
-          V2VyIGRhcyBsaWVzdCBpc3QgZG9vZi4gTG9yZW0gaXBzdW0gZG9sb3Igc2l0IGFt
-          ZXQsIGNvbnNldGV0dXIgc2FkaXBzY2luZyBlbGl0ciwgc2VkIGRpYW0gbm9udW15
-          IGVpcm1vZCB0ZW1wb3IgaW52aWR1bnQgdXQgbGFib3JlIGV0IGRvbG9yZSBtYWdu
-          YSBhbGlxdXlhbSBlcmF0LCBzZWQgZGlhbSB2b2x1cHR1YS4gQXQgdmVybyBlb3Mg
-          ZXQgYWNjdXNhbSBldCBqdXN0byBkdW8=
-          -----END PRIVATE KEY-----
-          -----BEGIN CERTIFICATE-----
-          V2VyIGRhcyBsaWVzdCBpc3QgZG9vZi4gTG9yZW0gaXBzdW0gZG9sb3Igc2l0IGFt
-          ZXQsIGNvbnNldGV0dXIgc2FkaXBzY2luZyBlbGl0ciwgc2VkIGRpYW0gbm9udW15
-          IGVpcm1vZCB0ZW1wb3IgaW52aWR1bnQgdXQgbGFib3JlIGV0IGRvbG9yZSBtYWdu
-          YSBhbGlxdXlhbSBlcmF0LCBzZWQgZGlhbSB2b2x1cHR1YS4gQXQgdmVybyBlb3Mg
-          ZXQgYWNjdXNhbSBldCBqdXN0byBkdW8=
-          -----END CERTIFICATE-----
+       service_type: grafana
+       service_name: grafana
+       custom_configs:
+         - mount_path: /etc/example.conf
+           content: |
+             setting1 = value1
+             setting2 = value2
+         - mount_path: /usr/share/grafana/example.cert
+           content: |
+             -----BEGIN PRIVATE KEY-----
+             V2VyIGRhcyBsaWVzdCBpc3QgZG9vZi4gTG9yZW0gaXBzdW0gZG9sb3Igc2l0IGFt
+             ZXQsIGNvbnNldGV0dXIgc2FkaXBzY2luZyBlbGl0ciwgc2VkIGRpYW0gbm9udW15
+             IGVpcm1vZCB0ZW1wb3IgaW52aWR1bnQgdXQgbGFib3JlIGV0IGRvbG9yZSBtYWdu
+             YSBhbGlxdXlhbSBlcmF0LCBzZWQgZGlhbSB2b2x1cHR1YS4gQXQgdmVybyBlb3Mg
+             ZXQgYWNjdXNhbSBldCBqdXN0byBkdW8=
+             -----END PRIVATE KEY-----
+             -----BEGIN CERTIFICATE-----
+             V2VyIGRhcyBsaWVzdCBpc3QgZG9vZi4gTG9yZW0gaXBzdW0gZG9sb3Igc2l0IGFt
+             ZXQsIGNvbnNldGV0dXIgc2FkaXBzY2luZyBlbGl0ciwgc2VkIGRpYW0gbm9udW15
+             IGVpcm1vZCB0ZW1wb3IgaW52aWR1bnQgdXQgbGFib3JlIGV0IGRvbG9yZSBtYWdu
+             YSBhbGlxdXlhbSBlcmF0LCBzZWQgZGlhbSB2b2x1cHR1YS4gQXQgdmVybyBlb3Mg
+             ZXQgYWNjdXNhbSBldCBqdXN0byBkdW8=
+             -----END CERTIFICATE-----
 
-To make these new config files actually get mounted within the
-containers for the daemons, run a command of the following form:
+#. Apply the specification. Run a command of the following form:
 
-.. prompt:: bash #
+   .. prompt:: bash #
 
-    ceph orch redeploy <service-name>
+      ceph orch apply -i <spec-file>
 
-For example:
+   The command prints ``Scheduled <service-name> update...``.
 
-.. prompt:: bash #
+#. Redeploy the daemons of the service, so that the new config files are
+   mounted within their containers. Run a command of the following form:
 
-    ceph orch redeploy grafana
+   .. prompt:: bash #
+
+      ceph orch redeploy <service-name>
+
+   For example:
+
+   .. prompt:: bash #
+
+      ceph orch redeploy grafana
+
+   The command prints one line ``Scheduled to redeploy <daemon-name> on host
+   '<host>'`` for each daemon of the service. The files are mounted only
+   after this step.
 
 
 .. _orch-rm:
@@ -846,24 +963,45 @@ To remove a service and its daemons, run a command of the following form:
 
 .. prompt:: bash #
 
-    ceph orch rm <service-name>
+   ceph orch rm <service-name>
 
 For example:
 
 .. prompt:: bash #
 
-    ceph orch rm rgw.myrgw
+   ceph orch rm rgw.rgw1701
+
+The command prints ``Removed service <service-name>``.
 
 The ``mon`` and ``mgr`` services cannot be removed. Removing an ``osd`` service
 removes only the service specification: the OSD daemons remain, and cephadm
-asks for ``--force`` when the service still has OSDs.
+asks for ``--force`` when the service still has OSDs, with the message
+``If <service-name> is removed then the following OSDs will remain, --force
+to proceed anyway``.
 
-The same command accepts ``--force`` and ``--force-delete-data``. Use
-``ceph orch rm <service-name> --force --force-delete-data`` when you want
-cephadm to remove on-disk data for supported daemon types instead of relocating
-it under ``<fsid>/removed/``. The latter flag requires ``--force``. The same
-pair of flags applies to ``ceph orch daemon rm <daemon-name>`` when removing
-individual daemons.
+.. note::
+
+   For an ``nfs.<id>`` service, ``ceph orch rm`` removes only the NFS daemons
+   and prints a ``WARNING`` that the RADOS config objects, exports and ingress
+   service are not cleaned up. To remove those as well, use
+   ``ceph nfs cluster rm <id>``.
+
+The same command accepts ``--force`` and ``--force-delete-data``. The
+``--force-delete-data`` option is not available in Squid, Tentacle or
+Umbrella. To have cephadm remove on-disk data for supported daemon types
+instead of relocating it under ``<fsid>/removed/``, run a command of the
+following form:
+
+.. warning::
+
+   By default, when cephadm removes a ``mon``, ``osd`` or ``prometheus``
+   daemon, it moves the daemon's data directory under ``<fsid>/removed/``.
+   With ``--force-delete-data``, cephadm deletes these data directories
+   instead. ``--force-delete-data`` requires ``--force``.
+
+.. prompt:: bash #
+
+   ceph orch rm <service-name> --force --force-delete-data
 
 
 .. _cephadm-spec-unmanaged:
@@ -871,18 +1009,42 @@ individual daemons.
 Disabling Automatic Deployment of Daemons
 =========================================
 
-Cephadm supports disabling the automated deployment and removal of daemons on a
-per-service basis. The CLI supports two commands for this.
+Cephadm supports disabling the automated deployment and removal of daemons on
+a per-service basis. The CLI supports two commands for this:
+``ceph orch set-unmanaged`` and ``ceph orch set-managed``.
 
-In order to fully remove a service, see :ref:`orch-rm`.
+To fully remove a service, see :ref:`orch-rm`. For the special handling of
+unmanaged OSDs, see :ref:`cephadm-osd-declarative`. To pause cephadm for the
+whole cluster, see :ref:`cephadm-pause`.
 
 
 Disabling Automatic Management of Daemons
 -----------------------------------------
 
-To disable the automatic management of daemons, set ``unmanaged=True`` in the
-:ref:`orchestrator-cli-service-spec` (``mgr.yaml``).
+The ``ceph orch set-unmanaged`` and ``ceph orch set-managed`` commands take
+the service name (as reported in ``ceph orch ls``) as the only argument.
 
+To set ``unmanaged: true`` for the ``mon`` service, run the following command:
+
+.. prompt:: bash #
+
+   ceph orch set-unmanaged mon
+
+The command prints ``Set unmanaged to True for service mon``. If the service
+is already unmanaged, it prints ``Service mon already marked unmanaged. No
+action taken.``
+
+To set ``unmanaged: false`` for the ``mon`` service, run the following
+command:
+
+.. prompt:: bash #
+
+   ceph orch set-managed mon
+
+The command prints ``Set unmanaged to False for service mon``.
+
+You can also disable the automatic management of daemons by setting
+``unmanaged=True`` in the :ref:`orchestrator-cli-service-spec`, as in this
 ``mgr.yaml``:
 
 .. code-block:: yaml
@@ -892,56 +1054,45 @@ To disable the automatic management of daemons, set ``unmanaged=True`` in the
     placement:
       label: mgr
 
-
 .. prompt:: bash #
 
-    ceph orch apply -i mgr.yaml
+   ceph orch apply -i mgr.yaml
 
-Cephadm also supports setting the unmanaged parameter to true or false
-using the ``ceph orch set-unmanaged`` and ``ceph orch set-managed`` commands.
-The commands take the service name (as reported in ``ceph orch ls``) as
-the only argument. For example,
+The output includes a line that starts with ``NOTE: mgr is unmanaged. The
+spec has been saved but daemon changes will take effect only when the service
+becomes managed``.
 
-.. prompt:: bash #
+While ``unmanaged: true`` is set on a service spec:
 
-    ceph orch set-unmanaged mon
-
-would set ``unmanaged: true`` for the ``mon`` service and
-
-.. prompt:: bash #
-
-    ceph orch set-managed mon
-
-would set ``unmanaged: false`` for the ``mon`` service.
-
-.. note::
-
-  After you apply this change in the service specification, cephadm will no
-  longer deploy any new daemons (even if the placement specification matches
-  additional hosts).
-
-.. note::
-
-  When ``unmanaged: true`` is set on a service spec, cephadm stops reconciling
-  that service: it will not deploy, remove, restart, redeploy, or reconfigure
-  its daemons to match the spec. Running ``ceph orch apply`` still saves the
-  updated spec, but daemon changes take effect only after the service becomes
-  managed again. Commands such as ``ceph orch daemon restart``,
+- Cephadm stops reconciling that service: it does not deploy, remove,
+  restart, redeploy, or reconfigure its daemons to match the spec, even if
+  the placement specification matches additional hosts.
+- Running ``ceph orch apply`` still saves the updated spec, but daemon
+  changes take effect only after the service becomes managed again.
+- Commands such as ``ceph orch daemon restart``,
   ``ceph orch daemon redeploy``, or ``ceph orch daemon reconfig`` print
   ``Scheduled...`` and append a short ``NOTE`` that the operation will take
   effect only when the service becomes managed.
 
-  To apply pending spec or scheduled daemon changes, temporarily re-enable
-  automatic management:
+To apply pending spec or scheduled daemon changes, temporarily re-enable
+automatic management:
 
-  .. prompt:: bash #
+#. Set the service to managed:
+
+   .. prompt:: bash #
 
       ceph orch set-managed <service-name>
 
-  Wait for the reconciliation loop to apply the changes (check progress with
-  ``ceph orch ls``), then set the service back to unmanaged:
+#. Wait for the reconciliation loop to apply the changes. Check progress
+   with the following command:
 
-  .. prompt:: bash #
+   .. prompt:: bash #
+
+      ceph orch ls
+
+#. Set the service back to unmanaged:
+
+   .. prompt:: bash #
 
       ceph orch set-unmanaged <service-name>
 
@@ -962,56 +1113,151 @@ Deploying a Daemon on a Host Manually
 
 .. note::
 
-  This workflow has a very limited use case and should only be used
-  in rare circumstances.
+   Use this workflow only in rare cases.
 
-To manually deploy a daemon on a host, follow these steps:
+.. warning::
 
-Modify the service spec for a service by getting the
-existing spec, adding ``unmanaged: true``, and applying the modified spec.
+   Setting the service back to managed (removing ``unmanaged: true`` from the
+   service spec) enables the reconciliation loop for this service and might
+   lead to the removal of the daemon, depending on the placement spec.
 
-Then manually deploy the daemon by running a command of the following form:
+#. Set the service to unmanaged, either with ``ceph orch set-unmanaged`` or
+   by getting the existing spec, adding ``unmanaged: true``, and applying the
+   modified spec (see `Disabling Automatic Management of Daemons`_):
 
-.. prompt:: bash #
+   .. prompt:: bash #
 
-    ceph orch daemon add <daemon-type> --placement=<placement spec>
+      ceph orch set-unmanaged <service-name>
 
-For example :
+   The command prints ``Set unmanaged to True for service <service-name>``.
 
-.. prompt:: bash #
+#. Deploy the daemon. Run a command of the following form:
 
-    ceph orch daemon add mgr --placement=host1
+   .. prompt:: bash #
 
-.. note::
+      ceph orch daemon add <daemon-type> --placement=<placement spec>
 
-  Removing ``unmanaged: true`` from the service spec will
-  enable the reconciliation loop for this service and will
-  potentially lead to the removal of the daemon, depending
-  on the placement spec.
+   For example:
+
+   .. prompt:: bash #
+
+      ceph orch daemon add mgr --placement=host1701
+
+   The command prints ``Deployed <daemon-name> on host '<host>'``.
 
 
 Removing a Daemon from a Host Manually
 --------------------------------------
 
+.. note::
+
+   For managed services (``unmanaged=False``), cephadm will automatically
+   deploy a new daemon a few seconds later.
+
+Removing an ``osd``, ``mon`` or ``prometheus`` daemon requires ``--force``.
+The command also accepts ``--force-delete-data``. See the warning in
+`Removing a Service`_.
+
 To manually remove a daemon, run a command of the following form:
 
 .. prompt:: bash #
 
-    ceph orch daemon rm <daemon name>... [--force]
+   ceph orch daemon rm <daemon name>... [--force]
 
 For example:
 
 .. prompt:: bash #
 
-    ceph orch daemon rm mgr.host1.xyzxyz
+   ceph orch daemon rm mgr.host1701.xyzxyz
 
-.. note::
+The command prints one line ``Removed <daemon-name> from host '<host>'`` for
+each daemon.
 
-  For managed services (``unmanaged=False``), cephadm will automatically
-  deploy a new daemon a few seconds later.
 
-See Also
---------
+Verification
+============
 
-* See :ref:`cephadm-osd-declarative` for special handling of unmanaged OSDs.
-* See also :ref:`cephadm-pause`.
+- Check the service:
+
+  .. prompt:: bash #
+
+     ceph orch ls --service_name <service-name>
+
+  In the ``RUNNING`` column, the number of running daemons equals the number
+  expected, as in ``3/3``. For an ``osd`` service, the column shows one
+  number, the running OSDs. The ``PLACEMENT`` column shows the placement, or
+  ``<unmanaged>`` for an unmanaged service.
+
+- Check the daemons of the service:
+
+  .. prompt:: bash #
+
+     ceph orch ps --service_name <service-name>
+
+  The ``STATUS`` column shows ``running`` for each daemon.
+
+
+Troubleshooting
+===============
+
+- **"Cannot add Service: id required" from "ceph orch apply".** The service
+  type requires a ``service_id``: ``container``, ``ingress``, ``iscsi``,
+  ``mds``, ``nfs``, ``nvmeof``, ``rgw`` or ``smb``. Add ``service_id`` to the
+  specification, then apply it again.
+- **"Please provide the service_id field in your OSD spec" from "ceph orch
+  apply -i".** An ``osd`` specification applied from a file needs a
+  ``service_id``. Add one (see :ref:`drivegroups`), then apply it again.
+- **"Invalid config option <option> in spec" from "ceph orch apply -i".** An
+  option in the ``config`` section is not a known Ceph configuration option.
+  Correct or remove the option, then apply the specification again.
+- **"Invalid YAML received : ..." from "ceph orch apply -i".** The file is
+  not valid YAML. The rest of the message names the problem. Correct the
+  file, then apply it again.
+- **"Host and label are mutually exclusive", "cannot combine host patterns
+  and hosts", "cannot combine count and count-per-host" or "count-per-host
+  must be combined with label or hosts or host_pattern".** The placement
+  breaks one of the rules in `Daemon Placement`_. Change the placement, then
+  apply it again.
+- **CEPHADM_INVALID_CONFIG_OPTION, "Ignoring <n> invalid config option(s)",
+  in "ceph health detail".** Cephadm found invalid configuration parameters
+  in the ``config`` section of a specification, and skipped them. Correct or
+  remove the options named in the detail lines, then apply the specification
+  again.
+- **CEPHADM_FAILED_SET_OPTION, "Failed to set <n> option(s)", in "ceph health
+  detail".** An error occurred while cephadm tried to apply an option from
+  the ``config`` section. The detail lines give the error for each option.
+  Correct the value, then apply the specification again.
+- **"No daemons reported" from "ceph orch ps --daemon_type mds --daemon_id
+  <fs_name>".** The ID of an MDS daemon also holds the short host name and a
+  suffix, and ``--daemon_id`` must match the whole ID. Filter by service
+  name instead: ``ceph orch ps --service_name mds.<fs_name>``.
+- **"The mon and mgr services cannot be removed" from "ceph orch rm".** These
+  services cannot be removed. With ``--force``, cephadm only answers
+  ``Unable to remove <service-name> service.`` and suggests marking the
+  service as unmanaged. To stop cephadm from changing their daemons, set the
+  service to unmanaged instead (see `Disabling Automatic Management of
+  Daemons`_).
+- **"--force-delete-data requires --force" from "ceph orch rm" or "ceph orch
+  daemon rm".** ``--force-delete-data`` was given without ``--force``. Read
+  the warning in `Removing a Service`_, then add ``--force``.
+- **"must pass --force to remove daemon with potentially precious data for
+  <daemon-name>" from "ceph orch daemon rm".** The daemon is an ``osd``,
+  ``mon`` or ``prometheus`` daemon. Check that you mean to remove it, then
+  add ``--force``.
+
+
+Next Steps
+==========
+
+- Deploy OSDs from a service specification. See :ref:`drivegroups`.
+- Label hosts for placement. See :ref:`orchestrator-host-labels`.
+- Watch cephadm apply your changes. See :ref:`watching_cephadm_logs`.
+
+
+Additional Resources
+====================
+
+- :ref:`orchestrator-cli-module`
+- :ref:`orchestrator-cli-host-management`
+- :ref:`cephadm-pause`
+- :ref:`cephadm-osd-declarative`

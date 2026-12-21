@@ -198,7 +198,7 @@ def test_rgw_share_missing_bucket_rejected(smb_cfg):
         jres = cmd_res.obj
         assert not jres['success']
         assert len(jres['results']) == 1
-        assert 'does not exist' in jres['results'][0]['msg']
+        assert 'is not usable' in jres['results'][0]['msg']
 
 
 def _get_rgw_user_info(smb_cfg, user_id):

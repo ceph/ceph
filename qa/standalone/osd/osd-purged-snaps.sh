@@ -173,6 +173,109 @@ function TEST_purged_snaps_while_down() {
     check_purged $dir 0 $snap1 $snap2 || return 1
 }
 
+# wait (up to $4 seconds) for the pattern ($3) to show up in osd.$2's log
+function wait_for_osd_log() {
+    local dir=$1
+    local id=$2
+    local pattern=$3
+    local timeout=$4
+    local i
+
+    for ((i=0; i < $timeout; i++)); do
+        grep -q -- "$pattern" $dir/osd.$id.log && return 0
+        sleep 1
+    done
+    echo "osd.$id did not log '$pattern' in ${timeout}s" >&2
+    return 1
+}
+
+# a cluster in which osd.0's purged_snaps scrub takes (at least) 10 minutes.
+# The scrub is due as soon as osd.0 is active: it never ran.
+function setup_cluster_long_scrub() {
+    local dir=$1
+    shift
+
+    run_mon $dir a --osd_pool_default_size=1 --mon_allow_pool_size_one=true || return 1
+    run_mgr $dir x || return 1
+    run_osd $dir 0 --debug_osd=10 --osd_debug_purged_snaps_scrub_delay=600 "$@" || return 1
+    run_osd $dir 1 || return 1
+    create_pool $POOL 8 8 || return 1
+    wait_for_clean || return 1
+    wait_for_osd_log $dir 0 "scrub_purged_snaps delaying" 60 || return 1
+}
+
+# https://tracker.ceph.com/issues/83692: an OSD marked down while its
+# purged_snaps scrub is running is back up without waiting for the scrub
+function TEST_markdown_during_purged_snaps_scrub() {
+    local dir=$1
+    local i
+
+    setup_cluster_long_scrub $dir || return 1
+    ceph osd down 0 || return 1
+    wait_for_osd_log $dir 0 "wrongly marked me down" 30 || return 1
+    for ((i=0; i < 30; i++)); do
+        ceph osd dump -f json | jq -e '.osds[] | select(.osd == 0) | .up == 1' \
+          > /dev/null && break
+        sleep 1
+    done
+    ceph osd dump -f json | jq -e '.osds[] | select(.osd == 0) | .up == 1' \
+      > /dev/null || {
+        echo "osd.0 is not back up after 30s" >&2
+        return 1
+    }
+    # the scrub is still running
+    ! grep -q "purged_snaps scrub ok" $dir/osd.0.log || return 1
+    ceph tell osd.0 scrub_purged_snaps 2>&1 | grep -q "already running" || return 1
+}
+
+# a (non-fast) shutdown does not wait for the purged_snaps scrub
+function TEST_shutdown_during_purged_snaps_scrub() {
+    local dir=$1
+
+    setup_cluster_long_scrub $dir --osd_fast_shutdown=false || return 1
+    local start=$(date +%s)
+    kill_daemons $dir TERM osd.0 >&2 || return 1
+    local took=$(( $(date +%s) - start ))
+    echo "osd.0 shut down in ${took}s" >&2
+    test $took -lt 60 || return 1
+    grep -q "scrub_purged_snaps aborted" $dir/osd.0.log || return 1
+}
+
+# how many purged_snaps scrubs has osd.$2 completed
+function count_scrubs_done() {
+    local dir=$1
+    local id=$2
+
+    grep -c "scrub_purged_snaps done$" $dir/osd.$id.log
+}
+
+# the 'scrub_purged_snaps' command runs a scrub, and succeeds
+function TEST_scrub_purged_snaps_command() {
+    local dir=$1
+    local i
+
+    run_mon $dir a --osd_pool_default_size=1 --mon_allow_pool_size_one=true || return 1
+    run_mgr $dir x || return 1
+    run_osd $dir 0 --debug_osd=10 || return 1
+    create_pool $POOL 8 8 || return 1
+    wait_for_clean || return 1
+    # the first scrub is started by the OSD itself, once it is active. Wait
+    # for it: the command is refused while that one is running.
+    wait_for_osd_log $dir 0 "scrub_purged_snaps done$" 60 || return 1
+    test "$(count_scrubs_done $dir 0)" = 1 || return 1
+
+    # CEPH_CLI_TEST_DUP_COMMAND (set in teuthology) would send the command
+    # twice, running two purged_snaps scrubs
+    (unset CEPH_CLI_TEST_DUP_COMMAND; ceph tell osd.0 scrub_purged_snaps) || return 1
+    # the command waits for its scrub. Its last log line may still be on
+    # its way to the log file, though.
+    for ((i=0; i < 10; i++)); do
+        test "$(count_scrubs_done $dir 0)" = 2 && break
+        sleep 1
+    done
+    test "$(count_scrubs_done $dir 0)" = 2 || return 1
+}
+
 main osd-purged-snaps "$@"
 
 # Local Variables:

@@ -2090,12 +2090,44 @@ void OSDService::prune_sent_ready_to_merge(const OSDMapRef& osdmap)
 
 void OSDService::send_pg_migrated_pool(std::optional<int64_t> migration_target, pg_t pgid)
 {
-  dout(20) << __func__
-	   << " send_pg_migrated_pool " << pgid << dendl;
   ceph_assert(migration_target.has_value());
-  monc->send_mon_message(new MOSDPGMigratedPool(osdmap->get_epoch(),
+  std::lock_guard l(pg_migrated_pool_lock);
+  dout(20) << __func__ << " " << pgid << dendl;
+  // Remember it until the osdmap shows the PG has stopped migrating, so it
+  // can be resent on a new mon session.
+  pg_migrated_pool[pgid] = *migration_target;
+  monc->send_mon_message(new MOSDPGMigratedPool(get_osdmap_epoch(),
 						*migration_target,
 						pgid));
+}
+
+void OSDService::send_pg_migrated_pool()
+{
+  std::lock_guard l(pg_migrated_pool_lock);
+  epoch_t epoch = get_osdmap_epoch();
+  for (const auto& [pgid, migration_target] : pg_migrated_pool) {
+    dout(20) << __func__ << " resending " << pgid << dendl;
+    monc->send_mon_message(new MOSDPGMigratedPool(epoch,
+						  migration_target,
+						  pgid));
+  }
+}
+
+void OSDService::prune_pg_migrated_pool()
+{
+  std::lock_guard l(pg_migrated_pool_lock);
+  auto o = get_osdmap();
+  auto i = pg_migrated_pool.begin();
+  while (i != pg_migrated_pool.end()) {
+    auto p = o->get_pg_pool(i->first.pool());
+    if (!p || !p->is_pg_migrating(i->first) ||
+	p->migration_target != i->second) {
+      dout(20) << __func__ << " pruning " << i->first << dendl;
+      i = pg_migrated_pool.erase(i);
+    } else {
+      ++i;
+    }
+  }
 }
 
 // ---
@@ -3304,8 +3336,21 @@ will start to track new ops received afterwards.";
   }
 
   else if (prefix == "scrub_purged_snaps") {
-    lock_guard l(osd_lock);
-    scrub_purged_snaps();
+    // the scrub runs on its own thread. The command still waits for it.
+    // Unlike the periodic scrub (see tick()), the scrub of the command is
+    // started whatever the state of the OSD - e.g. while it is booting.
+    C_SaferCond scrub_done;
+    bool queued = false;
+    {
+      lock_guard l(osd_lock);
+      queued = queue_purged_snaps_scrub(&scrub_done);
+    }
+    if (queued) {
+      scrub_done.wait();
+    } else {
+      ret = -EBUSY;
+      ss << "a purged_snaps scrub is already running, or the OSD is stopping";
+    }
   }
 
   else if (prefix == "clear_shards_repaired") {
@@ -3703,6 +3748,7 @@ int OSD::init()
   service.sleep_timer.init();
 
   boot_finisher.start();
+  purged_snaps_scrub_finisher.start();
 
   {
     string val;
@@ -4194,7 +4240,7 @@ void OSD::final_init()
 
   r = admin_socket->register_command("dump_scrubs",
 				     asok_hook,
-				     "print scheduled scrubs");
+				     "print scheduled and active scrubs");
   ceph_assert(r == 0);
 
   r = admin_socket->register_command("calc_objectstore_db_histogram",
@@ -4684,6 +4730,10 @@ int OSD::shutdown()
   // don't accept new task for this OSD
   set_state(STATE_STOPPING);
 
+  // the purged_snaps scrub reads the store and requeues snaps in the PGs:
+  // it must be done before those are shut down
+  stop_purged_snaps_scrub();
+
   // Disabled debugging during fast-shutdown
   if (!cct->_conf->osd_fast_shutdown && cct->_conf.get_val<bool>("osd_debug_shutdown")) {
     cct->_conf.set_val("debug_osd", "100");
@@ -4820,6 +4870,7 @@ int OSD::shutdown()
   osd_lock.lock();
 
   boot_finisher.stop();
+  purged_snaps_scrub_finisher.stop();
   reset_heartbeat_peers(true);
 
   tick_timer.shutdown();
@@ -6476,8 +6527,12 @@ void OSD::tick()
     }
   }
 
-  // scrub purged_snaps every deep scrub interval
-  {
+  // scrub purged_snaps once per osd_scrub_min_interval (the interval of
+  // the PGs' regular scrubs, not of their deep scrubs), plus a random
+  // delay, counted from the end of the previous scrub. The scrub runs on
+  // its own thread: it may take hours, and tick() must keep running (e.g.
+  // to re-boot the OSD if it is marked down meanwhile).
+  if (is_active() && !purged_snaps_scrub_running) {
     const utime_t last = superblock.last_purged_snaps_scrub;
     utime_t next = last;
     next += cct->_conf->osd_scrub_min_interval;
@@ -6492,7 +6547,7 @@ void OSD::tick()
     if (next < ceph_clock_now()) {
       dout(20) << __func__ << " last_purged_snaps_scrub " << last
 	       << " next " << next << " ... now" << dendl;
-      scrub_purged_snaps();
+      queue_purged_snaps_scrub();
     } else {
       dout(20) << __func__ << " last_purged_snaps_scrub " << last
 	       << " next " << next << dendl;
@@ -6845,6 +6900,7 @@ void OSD::ms_handle_connect(Connection *con)
       service.send_pg_temp();
       service.send_ready_to_merge();
       service.send_pg_created();
+      service.send_pg_migrated_pool();
       requeue_failures();
       send_failures();
 
@@ -7556,16 +7612,75 @@ namespace {
   };
 }
 
+bool OSD::queue_purged_snaps_scrub(Context *on_finish)
+{
+  ceph_assert(ceph_mutex_is_locked(osd_lock));
+  if (purged_snaps_scrub_running || is_stopping()) {
+    dout(10) << __func__ << " not queued: "
+	     << (is_stopping() ? "stopping" : "already running") << dendl;
+    return false;
+  }
+  dout(10) << __func__ << dendl;
+  purged_snaps_scrub_running = true;
+  purged_snaps_scrub_finisher.queue(new LambdaContext(
+    [this, on_finish](int) {
+      scrub_purged_snaps();
+      if (on_finish) {
+	on_finish->complete(0);
+      }
+    }));
+  return true;
+}
+
+void OSD::stop_purged_snaps_scrub()
+{
+  ceph_assert(ceph_mutex_is_locked(osd_lock));
+  ceph_assert(is_stopping());  // no new scrub is queued from now on
+  dout(10) << __func__ << dendl;
+  purged_snaps_scrub_abort = true;
+  // the scrub takes osd_lock to finish
+  osd_lock.unlock();
+  purged_snaps_scrub_finisher.wait_for_empty();
+  osd_lock.lock();
+  dout(10) << __func__ << " done" << dendl;
+}
+
 void OSD::scrub_purged_snaps()
 {
   dout(10) << __func__ << dendl;
-  ceph_assert(ceph_mutex_is_locked(osd_lock));
+  std::unique_lock l{osd_lock};
+  // destroyed before 'l': osd_lock is held
+  auto clear_running = make_scope_guard([this] {
+    ceph_assert(ceph_mutex_is_locked_by_me(osd_lock));
+    purged_snaps_scrub_running = false;
+  });
+  if (is_stopping()) {
+    return;
+  }
   SnapMapper::Scrubber s(cct, store.get(), service.meta_ch,
 			 make_snapmapper_oid(),
-			 make_purged_snaps_oid());
+			 make_purged_snaps_oid(),
+			 &purged_snaps_scrub_abort);
   clog->debug() << "purged_snaps scrub starts";
-  osd_lock.unlock();
+  l.unlock();
+
+  // for testing: a long scrub
+  if (const auto delay = cct->_conf.get_val<double>(
+	"osd_debug_purged_snaps_scrub_delay"); delay > 0) {
+    dout(10) << __func__ << " delaying for " << delay << "s" << dendl;
+    const auto until = ceph::mono_clock::now() + ceph::make_timespan(delay);
+    while (!purged_snaps_scrub_abort && ceph::mono_clock::now() < until) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+  }
+
   s.run();
+  if (s.aborted) {
+    // stray results are incomplete, and the PGs are about to be shut down
+    dout(10) << __func__ << " aborted" << dendl;
+    l.lock();
+    return;
+  }
   if (s.stray.size()) {
     clog->debug() << "purged_snaps scrub found " << s.stray.size() << " strays";
   } else {
@@ -7573,6 +7688,13 @@ void OSD::scrub_purged_snaps()
   }
   set<pair<spg_t,snapid_t>> queued;
   for (auto& [pool, snap, hash, shard] : s.stray) {
+    if (purged_snaps_scrub_abort) {
+      // shutting down: do not hold it up by waiting for the PGs' locks.
+      // last_purged_snaps_scrub is not updated, so the scrub is due again
+      // once the OSD is restarted
+      dout(10) << __func__ << " aborted while requeueing" << dendl;
+      break;
+    }
     const pg_pool_t *pi = get_osdmap()->get_pg_pool(pool);
     if (!pi) {
       dout(20) << __func__ << " pool " << pool << " dne" << dendl;
@@ -7597,7 +7719,7 @@ void OSD::scrub_purged_snaps()
     pg->queue_snap_retrim(snap);
     pg->unlock();
   }
-  osd_lock.lock();
+  l.lock();
   if (is_stopping()) {
     return;
   }
@@ -9383,6 +9505,7 @@ void OSD::consume_map()
   }
 
   service.prune_pg_created();
+  service.prune_pg_migrated_pool();
 
   unsigned pushes_to_free = 0;
   for (auto& shard : shards) {

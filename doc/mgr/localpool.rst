@@ -1,6 +1,10 @@
 Local Pool Module
 =================
 
+.. meta::
+   :description: The Manager localpool module, which creates a RADOS pool per rack or other CRUSH subtree, and its options for subtree, failure domain, PG count, replicas and pool names.
+   :ceph-page-type: reference
+
 .. mgr_module:: localpool
 
 The ``localpool`` module can automatically create RADOS pools that are

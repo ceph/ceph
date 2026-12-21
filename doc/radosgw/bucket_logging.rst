@@ -22,7 +22,8 @@ objects in the log bucket.
     - The log bucket cannot be the same as the bucket being logged.
     - The log bucket cannot have logging enabled on it.
     - The log bucket cannot have any encryption set on it (including SSE-S3
-      with AES-256).
+      with AES-256). Setting encryption on a bucket that is already used
+      as a log bucket is refused with ``InvalidArgument``.
     - The log bucket cannot have any compression set on it.
     - The log bucket must not have RequestPayer enabled.
     - Source and log buckets must be in the same zonegroup.

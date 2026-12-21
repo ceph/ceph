@@ -125,52 +125,6 @@ public:
     buffer.clear();
   }
 
-  std::optional<laddr_t> get_latest_dup_head_addr() {
-    std::optional<laddr_t> l = std::nullopt;
-    for (auto it = buffer.rbegin(); it != buffer.rend(); ++it) {
-      if (it->op == delta_t::op_t::ADD_DUP_ADDR) {
-        l = it->prev;
-	return l;
-      }
-    }
-    return l;
-  }
-
-  std::optional<laddr_t> get_latest_prev_addr() {
-    std::optional<laddr_t> l = std::nullopt;
-    for (auto it = buffer.rbegin(); it != buffer.rend(); ++it) {
-      if (it->op == delta_t::op_t::ADD_PREV) {
-        l = it->prev;
-	return l;
-      }
-
-    }
-    return l;
-  }
-
-  std::optional<bufferlist> get_latest_d_bitmap() {
-    std::optional<bufferlist> ret = std::nullopt;
-    for (auto it = buffer.rbegin(); it != buffer.rend(); ++it) {
-      if (it->op == delta_t::op_t::REMOVE) {
-	ret = it->val;
-	return ret;
-      }
-    }
-    return ret;
-  }
-
-  std::optional<delta_t> get_latest_write_delta() {
-    std::optional<delta_t> ret = std::nullopt;
-    for (auto it = buffer.rbegin(); it != buffer.rend(); ++it) {
-      if (it->op == delta_t::op_t::APPEND ||
-	it->op == delta_t::op_t::OVERWRITE) {
-	ret = *it;
-	return ret;
-      }
-    }
-    return ret;
-  }
-
   DENC(delta_buffer_t, v, p) {
     DENC_START(1, 1, p);
     denc(v.buffer, p);
@@ -364,8 +318,6 @@ class LogKVNodeLayout {
   char *buf;
   extent_len_t len = 0;
 
-  uint32_t reserved_len = 0;
-  uint32_t reserved_size = 0;
   using L = absl::container_internal::Layout<ceph_le32, laddr_le_t, ceph_le32, d_bitmap_le_t, laddr_le_t, log_key_le_t>;
   static constexpr L layout{1, 1, 1, 1, 1, 1};
 public:
@@ -636,22 +588,6 @@ public:
     _set_d_bitmap(bitmap);
   }
 
-  void set_reserved_len(const uint32_t len) {
-    reserved_len = len;
-  }
-
-  uint32_t get_reserved_len() const {
-    return reserved_len;
-  }
-
-  void set_reserved_size(const uint32_t size) {
-    reserved_size = size;
-  }
-
-  uint32_t get_reserved_size() const {
-    return reserved_size;
-  }
-
   uint16_t get_entry_size(size_t ksize, size_t vsize) const {
     return (sizeof(log_key_le_t) + ksize + vsize);
   }
@@ -711,41 +647,6 @@ public:
     iter.set_node_val(key, val);
   }
 
-  void journal_append(
-    const std::string &key,
-    const ceph::bufferlist &val,
-    delta_buffer_t *recorder) {
-    recorder->insert_append(key, val);
-    reserved_len += this->get_entry_size(key.size(), val.length());
-    reserved_size += 1;
-  }
-
-  void journal_append_prev_addr(
-    const laddr_t l,
-    delta_buffer_t *recorder) {
-    recorder->insert_prev_addr(l);
-  }
-
-  void journal_append_dup_head_addr(
-    const laddr_t l,
-    delta_buffer_t *recorder) {
-    recorder->insert_dup_head_addr(l);
-  }
-
-  void journal_append_init(
-    delta_buffer_t *recorder) {
-    recorder->insert_init();
-  }
-
-  void journal_append_remove(delta_buffer_t *recorder, ceph::bufferlist bl);
-
-  void journal_overwrite(
-    const std::string &key,
-    const ceph::bufferlist &val,
-    delta_buffer_t *recorder) {
-    recorder->insert_overwrite(key, val);
-  }
-
   void append(
     const std::string &key,
     const ceph::bufferlist &val) {
@@ -764,9 +665,6 @@ public:
     set_size(0);
     set_prev_node(L_ADDR_NULL);
     set_dup_head(L_ADDR_NULL);
-    set_reserved_len(0);
-    set_reserved_size(0);
-    
   }
 
   std::string get_last_key() const {
@@ -789,14 +687,15 @@ struct LogNode
   }
   explicit LogNode(extent_len_t length) : LogicalChildNode(length) {}
 
+  /*
+   * The copy a transaction changes: it has its own buffer, so a change goes
+   * into the buffer at once and every later lookup in the transaction sees
+   * it, while other transactions keep reading the committed version. The
+   * changes are also recorded in delta_buffer for the journal.
+   */
   LogNode(const LogNode &rhs)
-    : LogicalChildNode(rhs, share_buffer_t()) {
+    : LogicalChildNode(rhs) {
     set_layout_buf(this->get_bptr().c_str(), this->get_bptr().length());
-    set_last_pos(*get_last_pos_ptr()); // shared buf
-    set_size(get_size());
-    set_reserved_len(rhs.get_reserved_len());
-    set_reserved_size(rhs.get_reserved_size());
-    set_dup_head(rhs.get_dup_head_addr());
   }
   ~LogNode() {}
 
@@ -813,6 +712,9 @@ struct LogNode
     ceph::bufferlist bl;
     if (!delta_buffer.empty()) {
       encode(delta_buffer, bl);
+      // The changes are already in the buffer: once they are in the
+      // record, the record of them is not needed.
+      delta_buffer.clear();
     }
     return bl;
   }
@@ -825,6 +727,8 @@ struct LogNode
     buffer.replay(*this);
   }
 
+  // The changes of this transaction, for get_delta(). They are already in
+  // the buffer.
   mutable delta_buffer_t delta_buffer;
   delta_buffer_t *maybe_get_delta_buffer() const {
     return is_mutation_pending() ? &delta_buffer : nullptr;
@@ -840,10 +744,8 @@ struct LogNode
     const ceph::bufferlist &val);
 
   /*
-   *
-   * set laddr directly if LogNode is not mutating
-   * add laddr to delta_buffer if LogNode is mutating
-   *
+   * Set laddr in the node. If the LogNode is mutating, also record it in
+   * delta_buffer for the journal.
    */
   void set_prev_addr(laddr_t l);
 
@@ -863,8 +765,6 @@ struct LogNode
   // Remove all matching keys in LogNode
   bool remove_entry(std::string_view key);
 
-  // Remove the last entry, including one that is appended in this
-  // transaction but not applied yet
   void remove_last_entry();
 
   void set_cur_bitmap(uint32_t begin, uint32_t end);
@@ -888,7 +788,7 @@ struct LogNode
     uint32_t index = 0;
     bool remove = false;
     std::string last;
-    d_bitmap_t map = get_live_bitmap();
+    d_bitmap_t map = get_d_bitmap();
     while(iter != iter_end()) {
       auto key = iter->get_key();
       if (s <= key && key <= e) {
@@ -919,10 +819,6 @@ struct LogNode
   range_t has_between(const std::optional<std::string>& start,
     const std::optional<std::string>& end);
 
-  // The deletion bitmap in effect for this transaction, i.e. including any
-  // pending delta.
-  d_bitmap_t get_live_bitmap() const;
-
   /*
    * Invoke fn(entry, index) for every entry of this node that is not marked
    * deleted, stopping early if fn returns true. Defined here rather than in
@@ -931,7 +827,7 @@ struct LogNode
    */
   template <typename F>
   void for_each_live_entry(F&& fn) const {
-    d_bitmap_t bitmap = get_live_bitmap();
+    d_bitmap_t bitmap = get_d_bitmap();
     uint32_t index = 0;
     auto iter = iter_begin();
     while (iter != iter_end()) {
@@ -952,26 +848,10 @@ struct LogNode
   std::ostream &print_detail_l(std::ostream &out) const final;
 
   laddr_t get_dup_head_addr() const {
-    if (is_mutation_pending() || is_exist_mutation_pending()) {
-      if (!delta_buffer.empty()) {
-	auto ret = delta_buffer.get_latest_dup_head_addr();
-	if (ret) {
-	  return *ret;
-	}
-      }
-    }
     return this->get_dup_head();
   }
 
   laddr_t get_prev_addr() const {
-    if (is_mutation_pending() || is_exist_mutation_pending()) {
-      if (!delta_buffer.empty()) {
-	auto ret = delta_buffer.get_latest_prev_addr();
-	if (ret) {
-	  return *ret;
-	}
-      }
-    }
     return this->get_prev();
   }
 
@@ -989,10 +869,10 @@ struct LogNode
 
   bool expect_overflow(const std::string &key, size_t vsize, bool can_ow);
   bool expect_overflow(size_t ksize, size_t vsize) const {
-    if (get_size() + reserved_size + 1 > d_bitmap_t::MAX_ENTRY) {
+    if (get_size() + 1 > d_bitmap_t::MAX_ENTRY) {
       return true;
     }
-    return free_space() < get_entry_size(ksize, vsize) + reserved_len;
+    return free_space() < get_entry_size(ksize, vsize);
   }
 
   size_t get_max_val_length(size_t ksize) {
@@ -1019,30 +899,13 @@ struct LogNode
     return (iter->get_chunk_idx() >= 1 && iter->get_key_view() == key);
   }
 
-  void update_delta() {
-    if (!delta_buffer.empty()) {
-      delta_buffer.replay(*this);
-      delta_buffer.clear();
-    }
-  }
-
-  void logical_on_delta_write() final {
-    update_delta();
-    set_reserved_len(0);
-    set_reserved_size(0);
-  }
-
-  // TODO: consistent view in a transaction
   void prepare_commit(Transaction &t) final {
     if (is_rewrite_transaction(t.get_src())) {
       return;
     }
-    if (is_mutation_pending() || is_exist_mutation_pending()) {
-      ceph_assert(!delta_buffer.empty());
-      update_delta();
-    } else {
-      assert(delta_buffer.empty());
-    }
+    // get_delta() has already put the changes in the record and cleared
+    // delta_buffer.
+    assert(delta_buffer.empty());
   }
 
   void on_fully_loaded() final {

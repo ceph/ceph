@@ -637,6 +637,16 @@ OpsExecuter::do_execute_op(OSDOp& osd_op)
     "handling op {} on object {}",
     ceph_osd_op_name(osd_op.op.op),
     get_target());
+  // alter a -1 truncate to a 0 truncate, taken from
+  // PrimaryLogPG::do_osd_ops(). cephfs sends truncate_seq 1 and
+  // truncate_size -1 for a file that was never truncated.
+  if (ceph_osd_op& op = osd_op.op;
+      ceph_osd_op_uses_extent(op.op) &&
+      op.extent.truncate_seq == 1 &&
+      op.extent.truncate_size == (-1ULL)) {
+    op.extent.truncate_size = 0;
+    op.extent.truncate_seq = 0;
+  }
   // Best-effort capacity gate (failsafe): drop data-allocating ops before a
   // transaction is created if the store that will receive the write is full.
   // This is Crimson's analog to classic's osd_failsafe_full_ratio check

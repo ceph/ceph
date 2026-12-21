@@ -2,6 +2,10 @@
 Tracing Services
 ================
 
+.. meta::
+   :description: Deploy the Jaeger services for Ceph tracing with ceph orch apply jaeger: all three with a new Elasticsearch container, or only agents and collectors with an existing Elasticsearch cluster.
+   :ceph-page-type: procedure
+
 .. _cephadm-tracing:
 
 

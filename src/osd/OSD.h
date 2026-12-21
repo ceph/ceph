@@ -494,7 +494,13 @@ public:
   void prune_sent_ready_to_merge(const OSDMapRef& osdmap);
 
   // -- pg migrated pool --
+  ceph::mutex pg_migrated_pool_lock = ceph::make_mutex("OSDService::pg_migrated_pool_lock");
+  /// PGs that have reported finishing their migration (pgid -> migration
+  /// target) and are still listed as migrating in our osdmap
+  std::map<pg_t, int64_t> pg_migrated_pool;
   void send_pg_migrated_pool(std::optional<int64_t> migration_target, pg_t pgid);
+  void send_pg_migrated_pool();
+  void prune_pg_migrated_pool();
 
   // -- pg_temp --
 private:
@@ -2249,7 +2255,26 @@ private:
                          std::ostream& ss);
   void mon_cmd_set_config(const std::string &key, const std::string &val);
 
+  // -- the purged_snaps scrub --
+  // It runs on its own thread: it may take hours, and must not hold up
+  // tick() (and thus the OSD's re-boot after being marked down).
+  Finisher purged_snaps_scrub_finisher{
+    cct, "purged_snaps_scrub", "osd_psnap_scrb"};
+  /// a scrub is queued or running. Protected by osd_lock.
+  bool purged_snaps_scrub_running = false;
+  /// set when shutting down: the running scrub stops early
+  std::atomic<bool> purged_snaps_scrub_abort{false};
+
+  /// queue a purged_snaps scrub, unless one is already queued or running,
+  /// or the OSD is stopping. 'on_finish' (if queued) is completed when the
+  /// scrub is done. Called with osd_lock held.
+  bool queue_purged_snaps_scrub(Context *on_finish = nullptr);
+  /// the scrub itself. Runs on purged_snaps_scrub_finisher; takes osd_lock.
   void scrub_purged_snaps();
+  /// abort the running scrub (if any), and wait for it. Called with
+  /// osd_lock held (released while waiting).
+  void stop_purged_snaps_scrub();
+
   void probe_smart(const std::string& devid, std::ostream& ss);
 
 public:

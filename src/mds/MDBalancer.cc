@@ -36,12 +36,15 @@
 #include <vector>
 #include <map>
 
+#include <boost/tokenizer.hpp>
+
 using namespace std;
 
 #include "common/Cond.h"
 #include "common/config.h"
 #include "common/debug.h"
 #include "common/errno.h"
+#include "common/strtol.h" // for ceph::parse()
 #include "include/util.h"
 
 /* Note, by default debug_mds_balancer is 1/5. For debug messages 1<lvl<=5,
@@ -146,7 +149,55 @@ void MDBalancer::handle_conf_change(const std::set<std::string>& changed, const 
 
 bool MDBalancer::test_rank_mask(mds_rank_t rank)
 {
-  return mds->mdsmap->get_bal_rank_mask_bitset().test(rank);
+  return bal_rank_mask_bitset.test(rank);
+}
+
+void MDBalancer::handle_rank_mask(void)
+{
+  dout(20) << " start " << dendl;
+  mds->mdsmap->update_num_mdss_in_rank_mask_bitset();
+  const mds_rank_t whoami = mds->get_nodeid();
+  const mds_rank_t max_mds = mds->mdsmap->get_max_mds();
+  std::vector<CDir*> authsubs = mds->mdcache->get_auth_subtrees();
+  for (auto &cd : authsubs) {
+    if (cd->inode->is_system() || cd->inode->is_root()) {
+      continue;
+    }
+
+    max_mds_bitset_t rank_mask_bitset;
+    int r = get_rank_mask_bitset(cd, rank_mask_bitset);
+    if (r != 0) {
+      // placed by an export pin, or no usable mask
+      continue;
+    }
+
+    dout(7) << "rank_mask_bitset " << bitmask_to_str(rank_mask_bitset) << " " << cd->get_path() << dendl;
+    if (rank_mask_bitset.test(whoami)) {
+      continue;
+    }
+
+    // not allowed here: send it to the lowest rank of its mask
+    mds_rank_t target = MDS_RANK_NONE;
+    for (mds_rank_t mds_rank = 0; mds_rank < max_mds && mds_rank < MAX_MDS; mds_rank++) {
+      if (rank_mask_bitset.test(mds_rank)) {
+        target = mds_rank;
+        break;
+      }
+    }
+    if (target == MDS_RANK_NONE) {
+      continue;
+    }
+
+    /* Only export a directory if it's non-empty. An empty directory will
+     * be sent back by the importer.
+     */
+    if (cd->get_num_head_items() == 0) {
+      continue;
+    }
+
+    dout(7) << "try to export nicely " << cd->get_path() << " to " << target << " mask " << bitmask_to_str(rank_mask_bitset) << dendl;
+    mds->mdcache->migrator->export_dir_nicely(cd, target);
+  }
 }
 
 void MDBalancer::handle_export_pins(void)
@@ -163,6 +214,9 @@ void MDBalancer::handle_export_pins(void)
     ceph_assert(in->is_dir());
 
     mds_rank_t export_pin = in->get_export_pin(false);
+    if (export_pin == MDS_RANK_NONE && in->has_bal_rank_mask()) {
+      export_pin = MDS_RANK_MASK;
+    }
     in->check_pin_policy(export_pin);
 
     if (export_pin >= max_mds) {
@@ -175,7 +229,6 @@ void MDBalancer::handle_export_pins(void)
       continue;
     }
 
-    dout(20) << " executing export_pin=" << export_pin << " on " << *in << dendl;
     unsigned min_frag_bits = 0;
     mds_rank_t target = MDS_RANK_NONE;
     if (export_pin >= 0)
@@ -184,6 +237,10 @@ void MDBalancer::handle_export_pins(void)
       target = mdcache->hash_into_rank_bucket(in->ino());
     else if (export_pin == MDS_RANK_EPHEMERAL_DIST)
       min_frag_bits = mdcache->get_ephemeral_dist_frag_bits();
+    else if (export_pin == MDS_RANK_MASK)
+      target = MDS_RANK_MASK;
+
+    dout(20) << " executing export_pin=" << export_pin << " on " << *in << " target " << target << dendl;
 
     bool remove = true;
     for (auto&& dir : in->get_dirfrags()) {
@@ -213,7 +270,7 @@ void MDBalancer::handle_export_pins(void)
 	  dir->state_clear(CDir::STATE_AUXSUBTREE);
 	  mds->mdcache->try_subtree_merge(dir);
 	}
-      } else if (target == mds->get_nodeid()) {
+      } else if (target == mds->get_nodeid() || target == MDS_RANK_MASK) {
         if (dir->state_test(CDir::STATE_AUXSUBTREE)) {
           ceph_assert(dir->is_subtree_root());
         } else if (dir->state_test(CDir::STATE_CREATING) ||
@@ -283,6 +340,7 @@ void MDBalancer::tick()
 
   if (bal_export_pin) {
     handle_export_pins();
+    handle_rank_mask();
   }
 
   // sample?
@@ -507,6 +565,85 @@ void MDBalancer::send_heartbeat()
   }
 }
 
+int MDBalancer::rank_mask_list_str_to_bitset(CInode *cur, std::string& rank_mask_list_str, max_mds_bitset_t& rank_mask_bitset, std::ostream& ss)
+{
+  typedef boost::tokenizer<boost::char_separator<char>> tokenizer;
+  // keep empty tokens so that "1,,2" and a trailing ',' are rejected
+  boost::char_separator<char> sep{",", "", boost::keep_empty_tokens};
+  tokenizer tokens{rank_mask_list_str, sep};
+  max_mds_bitset_t temp_mask_bitset;
+
+  for (const auto &token : tokens) {
+    // The value comes from a client. ceph::parse() does not throw and
+    // fails on an empty token, whitespace, a base prefix, trailing
+    // characters and on a number that does not fit.
+    auto rank = ceph::parse<mds_rank_t>(token);
+    if (!rank || *rank < 0 || *rank >= MAX_MDS) {
+      ss << "bad vxattr value, unable to parse string";
+      return -EINVAL;
+    }
+    temp_mask_bitset.set(*rank);
+  }
+
+  if (temp_mask_bitset.none()) {
+    ss << "at least one rank must be set";
+    return -EINVAL;
+  }
+
+  if (cur->is_root() && !temp_mask_bitset.test(0)) {
+    ss << "bad vxattr value, rank0 must be set for root dir";
+    return -EINVAL;
+  }
+
+  rank_mask_bitset = temp_mask_bitset;
+  return 0;
+}
+
+/*
+ * The ranks the subtree at dir may be balanced to. Fails if the subtree is
+ * placed by an export pin instead (its own, or one inherited with no
+ * ceph.dir.bal.mask in between), or if no usable mask applies.
+ */
+int MDBalancer::get_rank_mask_bitset(CDir *dir, max_mds_bitset_t& rank_mask_bitset)
+{
+  CInode *diri = dir->get_inode();
+  if (diri->get_export_pin() != MDS_RANK_NONE) {
+    return -ENOENT;
+  }
+
+  CInode *in = diri->get_rank_mask_inode();
+  std::string bal_rank_mask = in->get_bal_rank_mask_from_xattrs();
+  int r;
+
+  if (in->is_root() && bal_rank_mask.size() == 0) {
+    rank_mask_bitset = mds->mdsmap->get_bal_rank_mask_bitset();
+    dout(10) << " bal_rank_mask is obtained from mdsmap " << mds->mdsmap->get_num_mdss_in_rank_mask_bitset() << 
+      " " <<
+      mds->mdsmap->get_bal_rank_mask() << dendl;
+    if (rank_mask_bitset.count() == 0) {
+      dout(10) << "at least one rank must be set" << dendl;
+      r = -EINVAL;
+    } else {
+      r = 0;
+    }
+  } else {
+    dout(7) << dir->get_path() << " " << bal_rank_mask << dendl;
+    CachedStackStringStream css;
+    r = rank_mask_list_str_to_bitset(in, bal_rank_mask, rank_mask_bitset, *css);
+    dout(10) << css->str() << dendl;
+  }
+  return r;
+}
+
+std::string MDBalancer::bitmask_to_str(max_mds_bitset_t& bitmask)
+{
+    std::string mask_str = bitmask.to_string();
+    std::reverse(mask_str.begin(), mask_str.end());
+    mask_str.resize(mds->mdsmap->get_max_mds());
+    std::reverse(mask_str.begin(), mask_str.end());
+    return mask_str;
+}
+
 void MDBalancer::handle_heartbeat(const cref_t<MHeartbeat> &m)
 {
   mds_rank_t who = mds_rank_t(m->get_source().num());
@@ -551,6 +688,8 @@ void MDBalancer::handle_heartbeat(const cref_t<MHeartbeat> &m)
     }
   }
 
+  // Keep the load of every rank, in my mask or not: prep_rebalance() and
+  // mantle_prep_rebalance() index mds_load by rank once it is complete.
   {
     auto em = mds_load.emplace(std::piecewise_construct, std::forward_as_tuple(who), std::forward_as_tuple(m->get_load()));
     if (!em.second) {
@@ -561,7 +700,32 @@ void MDBalancer::handle_heartbeat(const cref_t<MHeartbeat> &m)
 
   mds->mdsmap->update_num_mdss_in_rank_mask_bitset();
 
-  if (mds->mdsmap->get_num_mdss_in_rank_mask_bitset() > 0)
+  max_mds_bitset_t my_bal_rank_mask_bitset;
+  std::vector<CDir*> authsubs = mds->mdcache->get_auth_subtrees();
+  int overlap_count = 0;
+  for (auto &cd : authsubs) {
+    max_mds_bitset_t temp_bitset;
+    int r = get_rank_mask_bitset(cd, temp_bitset);
+    if (r != 0)
+      continue;
+
+    dout(10) << " authsubtree bitset mask "<< bitmask_to_str(temp_bitset) << " bit count " << temp_bitset.count() << " auth " << cd->authority().first << " " << cd->get_path() << dendl;
+
+    if (temp_bitset.test(mds->get_nodeid())) {
+      my_bal_rank_mask_bitset |= temp_bitset;
+      overlap_count++;
+      if (overlap_count > 1)
+        dout(10) << " rank_mask overlap subdir " << *cd << dendl;
+    }
+  }
+
+  if (overlap_count > 1) {
+    dout(10) << " bal_rank_mask of multiple subdirectories overlap with the value: " << overlap_count << dendl;
+  }
+
+  bal_rank_mask_bitset = my_bal_rank_mask_bitset;
+
+  if (bal_rank_mask_bitset.any())
   {
     unsigned cluster_size = mds->get_mds_map()->get_num_in_mds();
     if (mds_load.size() == cluster_size) {
@@ -578,6 +742,8 @@ void MDBalancer::handle_heartbeat(const cref_t<MHeartbeat> &m)
       }
       prep_rebalance(m->get_beat());
     }
+  } else {
+    dout(10) << "Nothing to do because rank mask bitset is cleared "<< bitmask_to_str(bal_rank_mask_bitset) << dendl;
   }
 }
 
@@ -797,6 +963,9 @@ void MDBalancer::prep_rebalance(int beat)
     double total_load = 0.0;
     multimap<double,mds_rank_t> load_map;
     for (mds_rank_t i=mds_rank_t(0); i < mds_rank_t(cluster_size); i++) {
+      if (test_rank_mask(i) == false) {
+        continue;
+      }
       mds_load_t& load = mds_load.at(i);
 
       double l = load.mds_load(bal_mode) * load_fac;
@@ -814,8 +983,14 @@ void MDBalancer::prep_rebalance(int beat)
       load_map.insert(pair<double,mds_rank_t>( l, i ));
     }
 
-    // target load
-    target_load = total_load / (double)mds->mdsmap->get_num_mdss_in_rank_mask_bitset();
+    if (load_map.empty()) {
+      dout(7) << "no rank of my mask is in the cluster, doing nothing." << dendl;
+      return;
+    }
+
+    // target load: only the ranks of my mask that are in the cluster
+    // count, a mask may name ranks beyond it
+    target_load = total_load / (double)load_map.size();
     dout(7) << "my load " << my_load
 	    << "   target " << target_load
 	    << "   total " << total_load
@@ -854,7 +1029,7 @@ void MDBalancer::prep_rebalance(int beat)
     for (multimap<double,mds_rank_t>::iterator it = load_map.begin();
 	 it != load_map.end();
 	 ++it) {
-      if (it->first < target_load && test_rank_mask(it->second)) {
+      if (it->first < target_load) {
 	dout(15) << "   mds." << it->second << " is importer" << dendl;
 	importers.insert(pair<double,mds_rank_t>(it->first,it->second));
 	importer_set.insert(it->second);
@@ -888,6 +1063,9 @@ void MDBalancer::prep_rebalance(int beat)
 	for (map<mds_rank_t, float>::iterator im = mds_import_map[ex->second].begin();
 	     im != mds_import_map[ex->second].end();
 	     ++im) {
+          if (!test_rank_mask(im->first)) {
+            continue;
+          }
 	  double maxim = get_maxim(state, im->first, target_load);
 	  if (maxim <= .001) continue;
 	  try_match(state, ex->second, maxex, im->first, maxim);
@@ -979,8 +1157,6 @@ int MDBalancer::mantle_prep_rebalance()
   return 0;
 }
 
-
-
 void MDBalancer::try_rebalance(balance_state_t& state)
 {
   if (g_conf()->mds_thrash_exports) {
@@ -992,6 +1168,14 @@ void MDBalancer::try_rebalance(balance_state_t& state)
   // make a sorted list of my imports
   multimap<double, CDir*> import_pop_map;
   multimap<mds_rank_t, pair<CDir*, double> > import_from_map;
+  // the ranks each subtree below may be sent to
+  std::map<CDir*, max_mds_bitset_t> subtree_masks;
+  auto may_export_to = [&subtree_masks](CDir *dir, mds_rank_t target) {
+    auto it = subtree_masks.find(dir);
+    return it != subtree_masks.end() &&
+	   target >= 0 && target < MAX_MDS &&
+	   it->second.test(target);
+  };
 
   for (auto& dir : mds->mdcache->get_fullauth_subtrees()) {
     CInode *diri = dir->get_inode();
@@ -1002,13 +1186,26 @@ void MDBalancer::try_rebalance(balance_state_t& state)
     if (dir->is_freezing() || dir->is_frozen())
       continue;  // export pbly already in progress
 
+    max_mds_bitset_t rank_mask_bitset;
+    int r = get_rank_mask_bitset(dir, rank_mask_bitset);
+    if (r != 0) {
+      continue;
+    }
+
+    if (!rank_mask_bitset.test(mds->get_nodeid())) {
+      // handle_rank_mask() moves it
+      continue;
+    }
+    subtree_masks[dir] = rank_mask_bitset;
+
     mds_rank_t from = diri->authority().first;
     double pop = dir->pop_auth_subtree.meta_load();
     const auto bal_idle_threshold = g_conf().get_val<double>("mds_bal_idle_threshold");
     if (bal_idle_threshold > 0 &&
 	pop < bal_idle_threshold &&
 	diri != mds->mdcache->get_root() &&
-	from != mds->get_nodeid()) {
+	from != mds->get_nodeid() &&
+	may_export_to(dir, from)) {
       dout(5) << " exporting idle (" << pop << ") import " << *dir
 	      << " back to mds." << from << dendl;
       mds->mdcache->migrator->export_dir_nicely(dir, from);
@@ -1055,6 +1252,9 @@ void MDBalancer::try_rebalance(balance_state_t& state)
 
 	if (dir->inode->is_base())
 	  continue;
+	if (!may_export_to(dir, target)) {
+	  continue;
+	}
 	ceph_assert(dir->inode->authority().first == target);  // cuz that's how i put it in the map, dummy
 
 	if (pop <= amount-have) {
@@ -1094,7 +1294,7 @@ void MDBalancer::try_rebalance(balance_state_t& state)
     for (auto p = import_pop_map.begin();
 	 p != import_pop_map.end(); ) {
       CDir *dir = p->second;
-      if (dir->inode->is_base()) {
+      if (dir->inode->is_base() || !may_export_to(dir, target)) {
 	++p;
 	continue;
       }
@@ -1133,6 +1333,9 @@ void MDBalancer::try_rebalance(balance_state_t& state)
 	 p != import_pop_map.rend();
 	 ++p) {
       CDir *dir = p->second;
+      if (!may_export_to(dir, target)) {
+	continue;
+      }
       find_exports(dir, amount, &exports, have, already_exporting);
       if (amount-have < MIN_OFFLOAD)
 	break;
@@ -1191,6 +1394,13 @@ void MDBalancer::find_exports(CDir *dir,
 
     ceph_assert(in->is_dir());
     ceph_assert(in->get_parent_dir() == dir);
+
+    if (in->has_bal_rank_mask()) {
+      // It has a ceph.dir.bal.mask of its own and becomes its own subtree
+      // (see handle_export_pins()). Do not hand it out under the mask of
+      // the subtree it is still part of.
+      continue;
+    }
 
     auto&& dfls = in->get_nested_dirfrags();
 

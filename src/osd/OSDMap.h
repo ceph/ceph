@@ -899,7 +899,8 @@ public:
                             std::ostream *out = nullptr) const;
 
   /// Whether up keeps each zone block of an erasure coded pool over zones in
-  /// one zone of its own, as peering needs.
+  /// one zone of its own, and puts no more than a zone's share of a
+  /// replicated pool's PG in one zone, as peering needs.
   bool keeps_zone_blocks(const pg_pool_t& pool, int crush_rule,
                          const std::vector<int>& up) const;
 
@@ -1697,8 +1698,10 @@ public:
   void print(CephContext *cct, std::ostream& out) const;
   void print_osd(int id, std::ostream& out) const;
   void print_osds(std::ostream& out) const;
+  /// flat: list every pool in id order with no migration grouping; overrides show_all
   void print_pools(CephContext *cct, std::ostream& out,
-                   bool show_rule_names = false, bool show_all = false) const;
+                   bool show_rule_names = false, bool show_all = false,
+                   bool flat = false) const;
   void print_summary(ceph::Formatter *f, std::ostream& out,
 		     const std::string& prefix, bool extra=false) const;
   void print_oneline_summary(std::ostream& out) const;

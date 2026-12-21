@@ -149,7 +149,7 @@ LogManager::omap_set_keys(
     }
     for (auto &[key, val] : kvs) {
       const bool ends_with_ow_key = is_log_key(key) &&
-	cur->get_size() + cur->get_reserved_size() > 0 && cur->can_ow();
+	cur->get_size() > 0 && cur->can_ow();
       const bool multi_block =
 	cur->get_max_val_length(key.size()) < val.length();
       const bool can_reuse_ow_slot = ends_with_ow_key && !multi_block &&

@@ -27,7 +27,7 @@ from ceph.deployment.service_spec import (
 )
 from .service_registry import register_cephadm_service
 
-from orchestrator import DaemonDescription
+from orchestrator import DaemonDescription, OrchestratorError
 from .cephadmservice import (
     AuthEntity,
     CephService,
@@ -224,18 +224,33 @@ class SMBService(CephService):
         )
 
     @classmethod
-    def _lookup_rgw_creds_uri(
+    def _lookup_rgw_creds_uris(
         cls, mgr: 'CephadmOrchestrator', cluster_id: str
-    ) -> Optional[str]:
-        from smb.external import rgw_config_key as _smb_rgw_config_key
-        from smb.mon_store import MonKeyConfigStore
-        _rgw_entry = MonKeyConfigStore(mgr)[_smb_rgw_config_key(cluster_id)]
-        if _rgw_entry.exists():
-            return _rgw_entry.uri
-        return None
+    ) -> List[str]:
+        """Return the uris of all the stubs holding RGW credentials. The
+        credentials of a cluster are spread over multiple config-key entries.
 
-    def _rgw_creds_uri(self, cluster_id: str) -> Optional[str]:
-        return self._lookup_rgw_creds_uri(self.mgr, cluster_id)
+        A failed lookup raises OrchestratorError rather than returning an
+        empty list: the serve loop only survives OrchestratorError, and an
+        empty list would look like "no credentials" and get daemons
+        redeployed without them.
+        """
+        from smb.external import stored_rgw_stub_keys
+        from smb.mon_store import MonKeyConfigStore
+        store = MonKeyConfigStore(mgr)
+        try:
+            return [
+                store[key].uri
+                for key in stored_rgw_stub_keys(store, cluster_id)
+            ]
+        except (KeyError, ValueError) as err:
+            raise OrchestratorError(
+                f'failed to list smb rgw credential entries for cluster '
+                f'{cluster_id!r}: {err}'
+            )
+
+    def _rgw_creds_uris(self, cluster_id: str) -> List[str]:
+        return self._lookup_rgw_creds_uris(self.mgr, cluster_id)
 
     def generate_config(
             self,
@@ -253,14 +268,14 @@ class SMBService(CephService):
         config_blobs['cluster_id'] = smb_spec.cluster_id
         config_blobs['features'] = smb_spec.features
         config_blobs['config_uri'] = smb_spec.config_uri
-        # For RGW clusters, append the private-store config as an extra URI
+        # For RGW clusters, append the private-store configs as extra URIs
         # loaded after the public config.  sambacc's config:merge is a general
         # merge mechanism; here the mgr populates it with only the RGW
         # credential fields, keeping the public config the primary source of
         # truth.
-        rgw_creds_uri = self._rgw_creds_uri(smb_spec.cluster_id)
-        if rgw_creds_uri:
-            config_blobs['extra_config_uris'] = [rgw_creds_uri]
+        rgw_creds_uris = self._rgw_creds_uris(smb_spec.cluster_id)
+        if rgw_creds_uris:
+            config_blobs['extra_config_uris'] = rgw_creds_uris
         _add_cfg(config_blobs, 'join_sources', smb_spec.join_sources)
         _add_cfg(config_blobs, 'user_sources', smb_spec.user_sources)
         _add_cfg(config_blobs, 'custom_dns', smb_spec.custom_dns)
@@ -306,12 +321,10 @@ class SMBService(CephService):
                     self.mgr.cert_mgr.register_cert_key_pair(
                         'smb', cert_name, key_name, self.SCOPE, ca_cert_name
                     )
-                    if cert_pem:
-                        self.mgr.cert_mgr.save_cert(cert_name, cert_pem, svc_name, host, user_made=True)
-                    if key_pem:
-                        self.mgr.cert_mgr.save_key(key_name, key_pem, svc_name, host, user_made=True)
-                    if ca_pem:
-                        self.mgr.cert_mgr.save_cert(ca_cert_name, ca_pem, svc_name, host, user_made=True)
+                    self.mgr.cert_mgr.save_cert_key_pair(
+                        cert_name, key_name, cert_pem, key_pem,
+                        ca_cert_name=ca_cert_name, ca_cert=ca_pem,
+                        service_name=svc_name, host=host)
         for ext_cluster in smb_spec.ceph_cluster_configs or []:
             files = config_blobs.setdefault('files', {})
             c_name = f'{ext_cluster.alias}.ceph.conf'
@@ -541,8 +554,13 @@ class SMBService(CephService):
                 # specific ctdb_ip? (someday?)
             }
         logger.debug("smb daemon map: %r", smb_dmap)
-        with clustermeta.rados_object(self.mgr, uri) as cmeta:
-            cmeta.sync_ranks(rank_map, smb_dmap)
+        # rados_object() reads, mutates and writes back as separate steps, so
+        # concurrent updates of one cluster must not interleave; other
+        # clusters do not wait. This serializes only this mgr's updates, it is
+        # not a cluster-wide lock on the RADOS object.
+        with self.mgr.named_lock(f'smb-cluster-meta/{name}'):
+            with clustermeta.rados_object(self.mgr, uri) as cmeta:
+                cmeta.sync_ranks(rank_map, smb_dmap)
 
     def _ctdb_node_ip(
         self, daemon: Any, addr_src: Optional['AddressPool'] = None
@@ -630,8 +648,8 @@ class SMBService(CephService):
                     )
                 )
 
-        rgw_creds_uri = cls._lookup_rgw_creds_uri(mgr, smb_spec.cluster_id) or ''
-        out.append(Dep.FIELD('rgw_creds_uri', rgw_creds_uri))
+        rgw_creds_uris = cls._lookup_rgw_creds_uris(mgr, smb_spec.cluster_id)
+        out.append(Dep.FIELD('rgw_creds_uri', ','.join(rgw_creds_uris)))
         return out
 
     def choose_next_action(

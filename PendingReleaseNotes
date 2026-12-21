@@ -1,5 +1,12 @@
 >=22.0.0
 
+* RADOS: Fixed a potential data corruption bug on Legacy Erasure Coded (EC) pools
+  with EC overwrites enabled (Luminous onwards). Client I/O requests containing
+  both a write and a truncate in the same request (theoretically possible via
+  librbd discard coalescing or concurrent CephFS write/truncate) could cause the
+  last stripe unit of an object to be improperly overwritten with zeros. Fast EC
+  pools, Replicated pools, krbd, and RGW were not affected.
+
 * CephFS: The new ``client_reconnect_stale_interval`` option sets how often a
   client with ``client_reconnect_stale`` may reconnect by itself after being
   blocklisted: it used to be a fixed 30 minutes, which stays the default, and 0
@@ -19,6 +26,12 @@
   specify the schedule interval in weeks (e.g. ``2w``), in addition to the
   existing ``d``, ``h``, and ``m`` suffixes.
 
+* Cephadm: ``ceph orch ls --export --last-success`` shows the last
+  specification of each service that cephadm applied successfully. Plain
+  ``ceph orch ls --export`` shows the most recently submitted specification,
+  even if applying it failed. See "Last successfully applied specification"
+  in the cephadm service documentation for what counts as success.
+
 * Cephadm: ``ceph orch upgrade start`` and ``ceph orch upgrade check`` now
   verify that every host's CPU supports the x86-64 microarchitecture level
   required by the target release (official builds of 21.x and later require
@@ -28,6 +41,16 @@
   ``cpu_isa_level`` host fact (e.g. ``x86-64-v2``). The check can be disabled
   with ``ceph config set mgr mgr/cephadm/upgrade_cpu_isa_check false``, e.g.
   when running custom-built images targeting an older CPU generation.
+
+* Cephadm: ``ceph orch host maintenance enter`` now sets the ``noout`` flag on
+  each OSD of the host instead of on the host's CRUSH bucket, so it no longer
+  fails when the bucket is not named after the short hostname. As a result,
+  ``ceph health detail`` lists every OSD of a host in maintenance under the
+  ``OSD_FLAGS`` section instead of the host itself. ``noout`` flags that were
+  set before entering maintenance are no longer removed on exit. If stopping
+  the host's daemons fails, the host is now kept in maintenance with the
+  ``noout`` flags set, so that ``ceph orch host maintenance exit`` can bring
+  it back.
 
 * RBD: The Python ``Image.list_lockers()`` method now returns a dictionary
   containing ``tag``, ``exclusive``, and ``lockers`` fields even when no clients
@@ -47,6 +70,18 @@
   be removed in the X release. People wanting to continue using
   Elasticsearch can populate it with bucket notifications. The
   upcoming S3 Inventory feature also covers some of the use case.
+
+* RGW: In a multisite configuration, a zone that received a persistent topic
+  through metadata sync created only the first of the topic's queue shards.
+  Requests on that zone that publish a notification to such a topic failed
+  for most object keys. New and updated topics now get all their shards.
+  Persistent topics synced by an earlier release keep the missing shards until
+  their metadata is synced again. To restore the shards of a topic, run
+  ``radosgw-admin metadata get topic:<key> > topic.json`` and then
+  ``radosgw-admin metadata put topic:<key> < topic.json`` on each zone other
+  than the metadata master zone. ``<key>`` is ``<tenant>:<topic>`` or
+  ``<account-id>:<topic>``, and ``:<topic>`` for a topic with neither. Run
+  ``radosgw-admin metadata list topic`` to list the keys.
 
 * RADOS: Erasure-coded (FastEC) and replicated pools can be stretched over two
   zones, one pool at a time, with ``ceph osd pool create --num_zones 2`` or
@@ -214,6 +249,14 @@
   A stale ``rwl`` in ceph.conf or the Monitor config store is merely ignored,
   and such an image simply runs without a cache. Note that ``ceph config set
   ... rwl`` now fails, which may break automation.
+
+* BlueStore: The kernel block device backend now submits each batch of
+  asynchronous I/Os in disk offset order on rotational devices, so the block
+  layer can merge adjacent requests. This mostly affects reads of objects
+  made of many small blobs, which used to reach the disk as many small
+  requests. The new ``bdev_sort_io`` option controls this: ``auto`` (the
+  default) sorts on rotational devices only, and ``on`` or ``off`` force it
+  for every device.
 
 >=21.0.0
 * CephFS: The ``fs subvolumegroup create`` command now supports the
