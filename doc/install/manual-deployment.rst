@@ -498,7 +498,7 @@ Add OSDs once the Monitor is running. A cluster cannot reach ``active+clean``
 (every placement group serves I/O and holds all of its object replicas or
 shards) until it has at least as many OSDs as object replicas or shards. For
 example, ``osd_pool_default_size = 2`` requires at least two OSDs. To reach
-``active+clean`` with the default :confval:`osd_pool_default_size` of 3,
+``active+clean`` with :confval:`osd_pool_default_size`,
 create OSDs on at least three hosts. For a two-host test cluster, run
 ``sudo ceph config set global osd_pool_default_size 2`` on ``host1701``
 before you create the OSDs: the Monitor and the Manager are already running,
@@ -507,7 +507,7 @@ and they read ``ceph.conf`` only when they start. The Manager creates the
 
 After bootstrapping, the cluster has a default :term:`CRUSH` map, but no OSDs
 in it. When a new OSD starts, it adds itself to the CRUSH map under its host
-(``osd_crush_update_on_start``, default ``true``).
+(:confval:`osd_crush_update_on_start`).
 
 Create one OSD on each OSD host (``host1702``, ``host1703``, and
 ``host1704``) with either the short form or the long form. With the long

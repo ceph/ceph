@@ -677,9 +677,9 @@ ExtentPlacementManager is responsible for:
 
   Configurable:
 
-  - ``seastore_segment_cleaner_gc_autotune`` (bool, default true):
+  - :confval:`seastore_segment_cleaner_gc_autotune` (bool):
     operators can disable the override unconditionally.
-  - ``seastore_segment_cleaner_gc_autotune_ratio`` (float, default 2.0,
+  - :confval:`seastore_segment_cleaner_gc_autotune_ratio` (float,
     min 1.0): operators can tune the threshold; higher is more
     conservative (preserves age weighting more aggressively).
 
