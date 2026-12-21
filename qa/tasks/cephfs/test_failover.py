@@ -776,6 +776,67 @@ class TestStandbyReplay(CephFSTestCase):
             self.fs.mds_restart(mds_id=victim['name'])
             status = self._confirm_single_replay(status=status)
 
+    def test_standby_replay_takeover_replay_time(self):
+        """
+        That a standby-replay daemon taking over the rank counts its replay
+        time from the takeover: the time it followed the journal before
+        does not raise MDS_ESTIMATED_REPLAY_TIME, which needs more than 30
+        seconds of replay.
+        """
+
+        self.fs.set_max_mds(1)
+        self.fs.set_allow_standby_replay(True)
+        status = self._confirm_single_replay()
+        follower = self.fs.get_replay(status=status)['name']
+        # follow the journal for longer than the 30 seconds
+        time.sleep(40)
+        # hold the takeover in up:replay for several beacons: the follower
+        # replays one event a second, and falls behind the creates below
+        self.config_set('mds.' + follower,
+                        'mds_delay_journal_replay_for_testing', '1000')
+        # the monitor passes the setting on to the follower in a while
+        self.wait_until_true(
+            lambda: self.fs.mds_asok(
+                ['config', 'get', 'mds_delay_journal_replay_for_testing'],
+                mds_id=follower)['mds_delay_journal_replay_for_testing']
+                    not in ('0', '0ms'),
+            timeout=30)
+        self.mount_a.create_n_files('takeover/f', 30)
+        # the creates must be in the journal on disk before the rank fails:
+        # the ones that are not are replayed by the client after the
+        # takeover.  The follower reads the end of the journal on disk when
+        # it catches up, and reports it as wrpos once it replays an event.
+        def wrpos(name):
+            return self.fs.mds_asok(['perf', 'dump', 'mds_log'],
+                                    mds_id=name)['mds_log']['wrpos']
+        submitted = wrpos(self.fs.get_rank(rank=0)['name'])
+        self.wait_until_true(lambda: wrpos(follower) >= submitted, timeout=60)
+        self.fs.rank_fail()
+        self.wait_until_true(
+            lambda: self.fs.get_rank(rank=0)['name'] == follower and
+                    self.fs.get_rank(rank=0)['state'] == 'up:replay',
+            timeout=30)
+
+        mon = self.ceph_cluster.mon_manager
+        start = time.time()
+        in_replay = 0
+        warned = []
+        # 15 seconds are about 4 beacons
+        while time.time() - start < 15:
+            if self.fs.get_rank(rank=0)['state'] != 'up:replay':
+                break
+            in_replay = time.time() - start
+            checks = mon.get_mon_health(debug=False, detail=True)['checks']
+            if 'MDS_ESTIMATED_REPLAY_TIME' in checks:
+                warned.append(checks['MDS_ESTIMATED_REPLAY_TIME']['detail'])
+            time.sleep(1)
+        self.config_rm('mds.' + follower, 'mds_delay_journal_replay_for_testing')
+        self.fs.wait_for_daemons()
+        log.info(f"takeover in up:replay for {in_replay:.0f}s, warnings {warned}")
+        # long enough for the beacons to report the replay
+        self.assertGreater(in_replay, 10)
+        self.assertEqual(warned, [])
+
     def test_standby_replay_prepare_beacon(self):
         """
         That a MDSMonitor::prepare_beacon handles standby-replay daemons
