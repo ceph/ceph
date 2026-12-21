@@ -3682,7 +3682,7 @@ void Monitor::handle_command(MonOpRequestRef op)
   const auto& mgr_cmds = mgrmon()->get_command_descs();
   const MonCommand *mgr_cmd = nullptr;
   if (!mgr_cmds.empty()) {
-    mgr_cmd = _get_moncommand(prefix, mgr_cmds);
+    mgr_cmd = mgr_command_for_prefix(prefix, mgr_cmds);
   }
   leader_cmd = _get_moncommand(prefix, leader_mon_commands);
   if (!leader_cmd) {

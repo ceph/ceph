@@ -5,6 +5,7 @@
 
 #include <map>
 #include <string>
+#include <vector>
 
 #include "include/common_fwd.h"
 
@@ -13,6 +14,20 @@ class KeyServer;
 struct entity_addr_t;
 struct MonCap;
 struct MonCommand;
+
+/**
+ * The description of the manager command a monitor forwards for a prefix.
+ *
+ * The manager runs the command whose own prefix is the one sent: a module
+ * command, or a built-in one. A prefix that only begins another command's
+ * runs nothing there. So a forwarded command is checked against the first
+ * description whose prefix equals the one sent, in the order the manager
+ * published them, and not against the first one that starts with it.
+ *
+ * @return the description, or nullptr if no command has that prefix
+ */
+const MonCommand *mgr_command_for_prefix(const std::string& prefix,
+                                         const std::vector<MonCommand>& cmds);
 
 /**
  * Whether a client's caps allow it to have a monitor forward a manager

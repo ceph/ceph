@@ -6,6 +6,7 @@
 #include "common/ceph_context.h"
 #include "auth/Auth.h"
 #include "auth/cephx/CephxKeyServer.h"
+#include "common/cmdparse.h"
 #include "include/buffer.h"
 #include "include/encoding.h"
 #include "mgr/MgrCap.h"
@@ -16,16 +17,16 @@
 using std::map;
 using std::string;
 
-// whether the manager takes the prefix for one of its built-in commands:
-// it matches a prefix against the beginning of each built-in command
-static bool is_builtin(const string& prefix)
+const MonCommand *mgr_command_for_prefix(const string& prefix,
+                                         const std::vector<MonCommand>& cmds)
 {
-  for (const auto& c : mgr_commands) {
-    if (c.cmdstring.compare(0, prefix.size(), prefix) == 0) {
-      return true;
+  for (const auto& c : cmds) {
+    if (c.cmdstring.compare(0, prefix.size(), prefix) == 0 &&
+        ceph::common::cmddesc_get_prefix(c.cmdstring) == prefix) {
+      return &c;
     }
   }
-  return false;
+  return nullptr;
 }
 
 bool mgr_proxy_capable(CephContext *cct,
@@ -68,6 +69,7 @@ bool mgr_proxy_capable(CephContext *cct,
       return false;
     }
   }
-  return mgr_caps.is_capable(cct, name, is_builtin(prefix) ? "mgr" : "py", "",
+  const bool builtin = mgr_command_for_prefix(prefix, mgr_commands) != nullptr;
+  return mgr_caps.is_capable(cct, name, builtin ? "mgr" : "py", "",
                              prefix, args, r, w, x, addr);
 }

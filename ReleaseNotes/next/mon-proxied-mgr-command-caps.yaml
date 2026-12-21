@@ -25,3 +25,8 @@ release-notes:
           `service` commands are unchanged: they report statistics or change OSD
           and PG state that the same `mon` grant already reads or changes
           through the Monitor's own commands.
+
+          A forwarded command is checked against the permissions of the command
+          the Manager runs, the one whose prefix equals the prefix sent. A
+          prefix that names no Manager command exactly is refused by the Monitor
+          as an unknown command.

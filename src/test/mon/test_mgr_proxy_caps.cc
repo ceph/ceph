@@ -3,6 +3,7 @@
 
 #include <map>
 #include <string>
+#include <vector>
 
 #include "common/ceph_context.h"
 #include "auth/Auth.h"
@@ -148,4 +149,48 @@ TEST_F(MgrProxyCaps, MgrCapIsReadForEachCommand) {
 TEST_F(MgrProxyCaps, UnparsableMgrCapAllowsNothing) {
   set_mgr_caps("allow bogus");
   ASSERT_FALSE(capable("allow r", py_read));
+}
+
+TEST(MgrCommandForPrefix, ExactPrefixNotTheFirstThatStartsWithIt) {
+  const std::vector<MonCommand> cmds{
+    {"foo bar name=a,type=CephString", "", "mgr", "r", MonCommand::FLAG_MGR},
+    {"foo name=b,type=CephString", "", "mgr", "w", MonCommand::FLAG_MGR},
+    {"baz", "", "mgr", "r", MonCommand::FLAG_MGR},
+    {"baz", "", "mgr", "w", MonCommand::FLAG_MGR},
+  };
+  ASSERT_EQ(&cmds[1], mgr_command_for_prefix("foo", cmds));
+  ASSERT_EQ(&cmds[0], mgr_command_for_prefix("foo bar", cmds));
+  // the first of two descriptions with the same prefix, as the manager runs
+  ASSERT_EQ(&cmds[2], mgr_command_for_prefix("baz", cmds));
+  // a prefix that only begins a command's prefix names none
+  ASSERT_EQ(nullptr, mgr_command_for_prefix("fo", cmds));
+  ASSERT_EQ(nullptr, mgr_command_for_prefix("foo b", cmds));
+  ASSERT_EQ(nullptr, mgr_command_for_prefix("foo bar name=a", cmds));
+}
+
+TEST_F(MgrProxyCaps, ForwardedCommandIsCheckedWithItsOwnBits) {
+  // a read command whose prefix begins with the prefix of a write command
+  // published after it
+  const std::vector<MonCommand> cmds{
+    {"orch client-keyring ls name=format,type=CephString,req=false", "", "mgr",
+     "r", MonCommand::FLAG_MGR},
+    {"orch name=action,type=CephString name=service_name,type=CephString", "",
+     "mgr", "w", MonCommand::FLAG_MGR},
+  };
+  const MonCommand *cmd = mgr_command_for_prefix("orch", cmds);
+  ASSERT_NE(nullptr, cmd);
+  ASSERT_EQ("w", cmd->req_perms);
+
+  auto capable = [&](const string& mon) {
+    MonCap mon_caps;
+    EXPECT_TRUE(mon_caps.parse(mon, nullptr)) << mon;
+    return mgr_proxy_capable(g_ceph_context, keys, name, mon_caps, *cmd,
+                             "orch", {}, addr);
+  };
+  set_mgr_caps("allow r");
+  ASSERT_FALSE(capable("allow r"));
+  ASSERT_FALSE(capable("allow service mon r, allow service mgr r"));
+  set_mgr_caps("allow rw");
+  ASSERT_TRUE(capable("allow rw"));
+  ASSERT_TRUE(capable("allow service mon r, allow service mgr rw"));
 }
