@@ -195,3 +195,19 @@ def test_caching_fs_path_resolver():
     assert path == '/volumes/cool/path/f00d-600d/zowie'
     assert len(fspr._cache) == 1
     assert m.mon_command.call_count == 2
+
+
+@pytest.mark.parametrize('listing', ['{', '{}', '[{}]', '[{"name": null}]'])
+def test_invalid_subvolume_listing(listing):
+    import errno
+
+    mgr = mock.MagicMock()
+    mgr.mon_command.side_effect = [
+        (-errno.ENOENT, '', 'not found'),
+        (0, listing, ''),
+    ]
+    resolver = smb.fs.CephFSPathResolver(mgr, client=mgr)
+    with pytest.raises(smb.fs.CephFSSubvolumeResolutionError) as exc:
+        resolver.resolve('cephfs', '', 'target', '/')
+    assert type(exc.value) is smb.fs.CephFSSubvolumeResolutionError
+    assert str(exc.value) == 'Invalid subvolume listing'

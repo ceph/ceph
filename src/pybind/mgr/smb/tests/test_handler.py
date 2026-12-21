@@ -1,3 +1,5 @@
+from typing import Optional
+
 import dataclasses
 import logging
 import time
@@ -11,8 +13,38 @@ from smb.handler import _FakeEarmarkResolver
 class _FakeToolExecer:
     """Mock tool executor for testing."""
 
+    def __init__(self, owners: Optional[dict[str, str]] = None) -> None:
+        self.owners: dict[str, str] = dict(owners or {})
+
     def tool_exec(self, cmd: list[str]) -> tuple[int, str, str]:
         """Mock tool_exec that returns success."""
+        import json
+
+        if 'radosgw-admin' in cmd and 'bucket' in cmd and 'stats' in cmd:
+            bucket = (
+                cmd[cmd.index('--bucket') + 1]
+                if '--bucket' in cmd
+                else 'my-bucket'
+            )
+            return (
+                0,
+                json.dumps(
+                    {
+                        'owner': self.owners.get(bucket, 'testuser'),
+                        'bucket': bucket,
+                        'usage': {},
+                    }
+                ),
+                '',
+            )
+        if 'radosgw-admin' in cmd and 'user' in cmd and 'info' in cmd:
+            info = {
+                'user_id': 'testuser',
+                'keys': [
+                    {'access_key': 'ACCESS123', 'secret_key': 'SECRET456'}
+                ],
+            }
+            return (0, json.dumps(info), '')
         return (0, '{}', '')
 
 
@@ -50,6 +82,149 @@ def test_clusters_empty(thandler):
 def test_shares_empty(thandler):
     clusters = thandler.share_ids()
     assert clusters == []
+
+
+def _stale_msg(subvolume, share_id):
+    return (
+        f"Subvolume '{subvolume}' does not exist for share '{share_id}' in "
+        "cluster 'smb2'. This share references a subvolume that no longer "
+        "exists. Please verify the share configuration and remove or update "
+        "the share."
+    )
+
+
+def test_cephfs_share_with_stale_share_shows_in_additional_results(
+    thandler, monkeypatch
+):
+    cluster = _cluster(
+        cluster_id='smb2',
+        auth_mode=smb.enums.AuthMode.USER,
+        user_group_settings=[
+            smb.resources.UserGroupSource(
+                source_type=smb.resources.UserGroupSourceType.EMPTY,
+            ),
+        ],
+    )
+    stale_share = smb.resources.Share(
+        cluster_id='smb2',
+        share_id='stale-cephfs',
+        cephfs=_cephfs(volume='mycephfs', path='/', subvolume='sv_deleted'),
+    )
+    target = smb.resources.RemovedShare(
+        cluster_id='smb2', share_id='target-share'
+    )
+    target_share = smb.resources.Share(
+        cluster_id='smb2',
+        share_id='target-share',
+        cephfs=_cephfs(volume='mycephfs', path='/'),
+    )
+    initial = thandler.apply([cluster, stale_share, target_share])
+    assert initial.success, initial.to_simplified()
+
+    # Mock resolver so only sv_deleted fails during sync
+    orig_resolve = thandler._path_resolver.resolve
+
+    def mock_resolve(vol, group, subvol, path):
+        if subvol == 'sv_deleted':
+            raise smb.fs.MissingSubvolumeError(
+                f"Subvolume '{subvol}' not found"
+            )
+        return orig_resolve(vol, group, subvol, path)
+
+    monkeypatch.setattr(thandler._path_resolver, 'resolve', mock_resolve)
+
+    group = thandler.apply([target])
+    squashed = group.squash(target).to_simplified()
+
+    # Assert CLI output
+    assert squashed['success'] is True
+    assert squashed['state'] == 'removed'
+    assert squashed['resource'] == target.to_simplified()
+    assert len(squashed['additional_results']) == 1
+    assert squashed['additional_results'][0]['resource'] == (
+        stale_share.to_simplified()
+    )
+    assert squashed['additional_results'][0]['success'] is False
+    assert squashed['additional_results'][0]['missing_subvolume'] is True
+    assert squashed['additional_results'][0]['msg'] == _stale_msg(
+        'sv_deleted', 'stale-cephfs'
+    )
+
+    # Assert public_store (target share removed and stale share skipped)
+    cfg = thandler.public_store['smb2', 'config.smb'].get()
+    active_shares = cfg['configs']['smb2']['shares']
+    assert 'target-share' not in active_shares
+    assert 'stale-cephfs' not in active_shares
+
+
+def test_rgw_share_creation_with_stale_share_shows_in_additional_results(
+    thandler, monkeypatch
+):
+    cluster = _cluster(
+        cluster_id='smb2',
+        auth_mode=smb.enums.AuthMode.USER,
+        user_group_settings=[
+            smb.resources.UserGroupSource(
+                source_type=smb.resources.UserGroupSourceType.EMPTY,
+            ),
+        ],
+    )
+    stale_share = smb.resources.Share(
+        cluster_id='smb2',
+        share_id='stale-cephfs',
+        cephfs=_cephfs(volume='mycephfs', path='/', subvolume='sv_deleted'),
+    )
+    initial = thandler.apply([cluster, stale_share])
+    assert initial.success, initial.to_simplified()
+
+    # Mock resolver so only sv_deleted fails during sync
+    orig_resolve = thandler._path_resolver.resolve
+
+    def mock_resolve(vol, group, subvol, path):
+        if subvol == 'sv_deleted':
+            raise smb.fs.MissingSubvolumeError(
+                f"Subvolume '{subvol}' not found"
+            )
+        return orig_resolve(vol, group, subvol, path)
+
+    monkeypatch.setattr(thandler._path_resolver, 'resolve', mock_resolve)
+
+    rgw_share = smb.resources.Share(
+        cluster_id='smb2',
+        share_id='rgw-share1',
+        rgw=smb.resources.RGWStorage(
+            bucket='my-bucket',
+            user_id='testuser',
+        ),
+    )
+
+    group = thandler.apply([rgw_share])
+    squashed = group.squash(rgw_share).to_simplified()
+
+    # Assert CLI output
+    assert squashed['success'] is True
+    assert squashed['state'] == 'created'
+    assert squashed['resource']['share_id'] == 'rgw-share1'
+    assert len(squashed['additional_results']) == 2
+    assert (
+        squashed['additional_results'][0]['resource']['resource_type']
+        == 'ceph.smb.rgw.credential'
+    )
+    assert squashed['additional_results'][0]['success'] is True
+    assert squashed['additional_results'][1]['resource'] == (
+        stale_share.to_simplified()
+    )
+    assert squashed['additional_results'][1]['success'] is False
+    assert squashed['additional_results'][1]['missing_subvolume'] is True
+    assert squashed['additional_results'][1]['msg'] == _stale_msg(
+        'sv_deleted', 'stale-cephfs'
+    )
+
+    # Assert public_store (new RGW share published, stale share skipped)
+    cfg = thandler.public_store['smb2', 'config.smb'].get()
+    active_shares = cfg['configs']['smb2']['shares']
+    assert 'rgw-share1' in active_shares
+    assert 'stale-cephfs' not in active_shares
 
 
 def test_internal_apply_cluster(thandler):
