@@ -150,6 +150,8 @@ class TestClusterAffinity(CephFSTestCase):
         fs2 = self.mds_cluster.newfs(name="cephfs2")
         for mds in standbys:
             self._change_target_state(target, mds, {'join_fscid': fs2.id})
+        # the monitor must have the new mds_join_fs of the standbys
+        self._reach_target(target)
         self.fs.rank_fail()
         status = self.fs.status()
         ranks = list(self.fs.get_ranks(status=status))
@@ -175,6 +177,8 @@ class TestClusterAffinity(CephFSTestCase):
         fs2 = self.mds_cluster.newfs(name="cephfs2")
         for mds in standbys:
             self._change_target_state(target, mds, {'join_fscid': fs2.id})
+        # the monitor must have the new mds_join_fs of the standbys
+        self._reach_target(target)
         self.fs.set_refuse_standby_for_another_fs(True)
         self.fs.rank_fail()
         status = self.fs.status()
