@@ -7,10 +7,6 @@
 .. meta::
    :description: Where to find current Ceph upgrade instructions and per-release upgrade steps.
 
-The old ``install/upgrading-ceph`` chapter described version-to-version upgrades
-for pre-cephadm clusters. That content is no longer maintained as a single
-page. Use the guides below instead.
-
 **cephadm clusters**
 
   Follow :doc:`/cephadm/upgrade` for upgrading a cluster that cephadm manages.
