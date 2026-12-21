@@ -860,6 +860,9 @@ bool ParseState::do_string(CephContext* cct, const char* s, size_t l) {
 	a->account = *pp->tenant;
       (w->id == TokenID::Resource ? t->resource : t->notresource)
 	.emplace(std::move(*a));
+      if (pp->tenant) {
+	t->tenant = *pp->tenant;
+      }
     } else {
       annotate(fmt::format("Policy owned by tenant `{}` cannot grant access to "
 			   "resource owned by tenant `{}`.",
@@ -1330,6 +1333,11 @@ Statement::eval(
             return false;
           })) {
       eval_log.format("Match found in NotResource. Passing.");
+      return Effect::Pass;
+    }
+    if (effect == Effect::Allow && tenant && res->account != *tenant) {
+      eval_log.format("`{}` is outside the policy's tenant `{}`. Passing.",
+                      *res, *tenant);
       return Effect::Pass;
     }
   }

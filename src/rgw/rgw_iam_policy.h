@@ -735,6 +735,9 @@ struct Statement {
 
   boost::container::flat_set<ARN> resource;
   boost::container::flat_set<ARN> notresource;
+  // the tenant the policy was parsed for, which binds its resource ARNs. an
+  // Allow with NotResource grants nothing outside that tenant
+  boost::optional<std::string> tenant;
 
   std::vector<Condition> conditions;
 
