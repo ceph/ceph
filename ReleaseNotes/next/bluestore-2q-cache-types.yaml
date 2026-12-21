@@ -1,0 +1,19 @@
+release-notes:
+  section:
+    bluestore:
+      notes:
+        - |
+          A second onode cache type, `2q`, can be selected with
+          `bluestore_onode_cache_type` when an OSD starts. It admits an onode to
+          the main cache only when the onode is used again, so a deep scrub or a
+          backfill does not evict the onodes that clients use repeatedly. It is
+          meant for OSDs with far more objects than the onode cache holds, such as
+          those serving RGW pools of small objects. The default stays `lru`. See
+          [issue 85453](https://tracker.ceph.com/issues/85453).
+    rados:
+      notes:
+        - |
+          Recovery reads on the source OSD (replicated pushes and the shard
+          reads of an EC reconstruction) are now issued with `FADVISE_DONTNEED`, as
+          scrub reads already are, so recovered data does not fill the BlueStore
+          buffer cache.

@@ -265,6 +265,52 @@ split by bytes held also applies when ``bluestore_cache_autotune`` is disabled.
 .. confval:: bluestore_cache_data_shard_weighted
 
 
+Onode Cache Type
+================
+
+BlueStore's onode cache has two types, selected with
+:confval:`bluestore_onode_cache_type` when the OSD starts. A change of this
+option takes effect only after the OSD is restarted.
+
+``lru``, the default, moves an onode to the front of one LRU list whenever it
+is used.
+
+``2q`` holds each new onode in a probation part. An onode moves to the main
+part only after it is used again in two later cache age bins (one second each,
+by default). A deep scrub or a backfill uses each object once, so its onodes
+pass through the probation part and are evicted from it. They do not push the
+onodes that clients use repeatedly out of the main part.
+
+``2q`` is meant for OSDs that hold far more objects than the onode cache can,
+with a subset that clients read again and again, as RGW pools of small objects
+do. It applies to the whole OSD, so it also covers the other pools on that
+OSD. It needs :confval:`bluestore_cache_autotune`: without the cache tuner
+the age bins do not rotate, and ``2q`` admits every onode at once, as ``lru``
+does.
+
+Each shard's probation part may hold the largest of
+:confval:`bluestore_onode_cache_probation_ratio` of the shard,
+:confval:`bluestore_onode_cache_probation_floor` onodes, and the onodes that
+arrived in the last four age bins, but only as far as the shard's budget
+allows after its main part. When the main part fills the budget, the
+probation part keeps half of its ratio share. Beyond that limit the shard
+evicts from its probation part first; otherwise it evicts from its main part
+first. Both options can be changed while the OSD runs. A ratio of ``0``
+admits every onode at once.
+
+The ``2q`` type also remembers the keys of the onodes most recently evicted
+from each part, up to its budget for each. An onode evicted from the main
+part that is looked up again while its key is remembered goes straight back
+to the main part. An onode evicted from the probation part keeps the uses it
+had, so a working set larger than the probation part is still admitted. The
+``onodes_probation`` perf counter reports the number of onodes on probation,
+and the ``onodes_ghost`` counter reports the number of remembered keys.
+
+.. confval:: bluestore_onode_cache_type
+.. confval:: bluestore_onode_cache_probation_ratio
+.. confval:: bluestore_onode_cache_probation_floor
+
+
 Manual Cache Sizing
 ===================
 
