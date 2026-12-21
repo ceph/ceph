@@ -65,6 +65,22 @@ class TestExports(CephFSTestCase):
         directory make common, and an "export dir" is not retried.
         """
 
+        self._export_busy_dir()
+
+    def test_export_busy_dir_read(self):
+        """
+        As test_export_busy_dir, with a second client reading the busy
+        directory's inode all the while.
+
+        The reads move the directory inode's filelock on its auth, mds.0,
+        out of mix towards sync again and again.  An export back to mds.0
+        was given up whenever mds.0 got the prep in the middle of that,
+        though the exporter holds the lock in mix on its replica and so
+        holds the change back until the export is over anyway.
+        """
+        self._export_busy_dir(reader=self.mount_b)
+
+    def _export_busy_dir(self, reader=None):
         self.fs.set_max_mds(2)
         status = self.fs.wait_for_daemons()
         # "export dir" exports the whole dirfrag only, so keep the busy
@@ -112,6 +128,14 @@ class TestExports(CephFSTestCase):
         self.config_set('mds', 'mds_tick_interval', 20)
         self.addCleanup(self.config_rm, 'mds', 'mds_tick_interval')
         times = []
+        readers = []
+        if reader:
+            rmnt = reader.mountpoint
+            readers.append(reader._run_python(dedent(f"""
+                import os
+                while not os.path.exists("{rmnt}/stop"):
+                    os.stat("{rmnt}/busy")
+            """)))
         try:
             time.sleep(2)
             for i in range(6):
@@ -120,6 +144,8 @@ class TestExports(CephFSTestCase):
         finally:
             self.mount_a.run_shell(["touch", "stop"])
             writer.wait()
+            for r in readers:
+                r.wait()
         log.info(f"exports of a busy directory took {times}")
         self.assertLess(max(times), 10)
 
