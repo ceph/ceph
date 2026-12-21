@@ -6,6 +6,7 @@
 #include "include/stringify.h"
 #include "common/ceph_time.h"
 #include "os/bluestore/BlueStore.h"
+#include "onode_cache_fixture.h"
 #include "os/bluestore/BlueStore_objects.h"
 #include "os/bluestore/BlueStore_components.h"
 #include "os/bluestore/BlueStore_inlines.h"
@@ -5108,6 +5109,134 @@ TEST_F(UT_bluestore_cache_shards, request_at_last_takes_nothing_from_age_bins) {
   EXPECT_NEAR(t.kv_onode->bytes[PriorityCache::Priority::PRI10] - 59 * MiB,
               v3.kv_onode->bytes[PriorityCache::Priority::PRI10], 4096);
 }
+
+// ---------------------------------------------------------------------------
+// onode cache: what any onode cache type must do, checked on the LRU type
+// ---------------------------------------------------------------------------
+
+TEST(OnodeCache, added_onode_is_found) {
+  OnodeCacheFixture f;
+  f.create(1);
+  EXPECT_TRUE(f.cached(1));
+  EXPECT_FALSE(f.cached(2));
+  EXPECT_EQ(1u, f.stats().onodes);
+  EXPECT_EQ(0u, f.stats().pinned);
+}
+
+TEST(OnodeCache, trim_keeps_the_limit_and_evicts_the_least_recently_used) {
+  OnodeCacheFixture f;
+  for (unsigned i = 0; i < 10; i++) {
+    f.create(i);
+  }
+  f.trim_to(4);
+  EXPECT_EQ(4u, f.stats().onodes);
+  for (unsigned i = 0; i < 6; i++) {
+    EXPECT_FALSE(f.cached(i)) << i;
+  }
+  for (unsigned i = 6; i < 10; i++) {
+    EXPECT_TRUE(f.cached(i)) << i;
+  }
+}
+
+TEST(OnodeCache, a_use_saves_an_onode_from_the_next_trim) {
+  OnodeCacheFixture f;
+  for (unsigned i = 0; i < 4; i++) {
+    f.create(i);
+  }
+  ASSERT_TRUE(f.access(0));   // the oldest becomes the most recently used
+  f.trim_to(2);
+  EXPECT_TRUE(f.cached(0));
+  EXPECT_FALSE(f.cached(1));
+  EXPECT_FALSE(f.cached(2));
+  EXPECT_TRUE(f.cached(3));
+}
+
+TEST(OnodeCache, add_over_the_limit_evicts_the_least_recently_used) {
+  OnodeCacheFixture f;
+  f.oc->set_max(4);
+  for (unsigned i = 0; i < 10; i++) {
+    f.create(i);
+  }
+  f.oc->trim();
+  EXPECT_EQ(4u, f.stats().onodes);
+  EXPECT_FALSE(f.cached(0));
+  EXPECT_TRUE(f.cached(9));
+}
+
+TEST(OnodeCache, held_onode_survives_trim_and_counts_as_pinned) {
+  OnodeCacheFixture f;
+  for (unsigned i = 0; i < 4; i++) {
+    f.create(i);
+  }
+  {
+    BlueStore::OnodeRef held = f.get(0);
+    ASSERT_TRUE(held);
+    // pinning is lazy: the trim that meets a held onode takes it off the
+    // list and keeps it
+    f.trim_to(0);
+    EXPECT_EQ(1u, f.stats().onodes);
+    EXPECT_EQ(1u, f.stats().pinned);
+  }
+  // released: unpinned, and back under the limit at the next trim
+  EXPECT_EQ(1u, f.stats().onodes);
+  EXPECT_EQ(0u, f.stats().pinned);
+  f.oc->trim();
+  EXPECT_EQ(0u, f.stats().onodes);
+}
+
+TEST(OnodeCache, pinned_onode_that_no_longer_exists_leaves_on_release) {
+  OnodeCacheFixture f;
+  f.create(1);
+  f.create(2);
+  {
+    BlueStore::OnodeRef o = f.get(1);
+    ASSERT_TRUE(o);
+    f.trim_to(1);        // meets the held onode: pinned now
+    ASSERT_EQ(1u, f.stats().pinned);
+    o->exists = false;   // as a remove does
+  }
+  EXPECT_EQ(1u, f.stats().onodes);
+  EXPECT_EQ(0u, f.stats().pinned);
+  EXPECT_FALSE(f.cached(1));
+  EXPECT_TRUE(f.cached(2));
+}
+
+TEST(OnodeCache, pinned_onode_moves_to_another_shard) {
+  OnodeCacheFixture f;
+  std::unique_ptr<BlueStore::OnodeCacheShard> to{
+      BlueStore::OnodeCacheShard::create(g_ceph_context, "lru", NULL)};
+  to->set_bin_count(64);
+  to->set_max(1ull << 40);
+  f.create(1);
+  f.create(2);
+  {
+    BlueStore::OnodeRef held = f.get(1);
+    ASSERT_TRUE(held);
+    {
+      std::scoped_lock l(f.oc->lock, to->lock);
+      f.oc->_move_pinned(to.get(), held.get());
+      f.coll->onode_space.cache = to.get();   // as split_cache() does
+    }
+    EXPECT_EQ(1u, f.stats().onodes);
+    uint64_t onodes = 0, pinned = 0;
+    to->add_stats(&onodes, &pinned);
+    EXPECT_EQ(1u, onodes);
+    EXPECT_EQ(1u, pinned);
+  }
+  // released into the shard that holds it now
+  uint64_t onodes = 0, pinned = 0;
+  to->add_stats(&onodes, &pinned);
+  EXPECT_EQ(1u, onodes);
+  EXPECT_EQ(0u, pinned);
+  // the fixture clears the collection through its own shard
+  {
+    std::scoped_lock l(f.oc->lock, to->lock);
+    BlueStore::OnodeRef held = f.coll->onode_space.lookup(f.oid(1));
+    to->_move_pinned(f.oc.get(), held.get());
+    f.coll->onode_space.cache = f.oc.get();
+  }
+}
+
 
 int main(int argc, char **argv) {
   auto args = argv_to_vec(argc, argv);
