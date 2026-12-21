@@ -27,6 +27,8 @@ releases:
   tentacle:
     target_eol: 2027-06-01
     releases:
+      - version: 20.2.6
+        released: 2026-12-21
       - version: 20.2.5
         released: 2026-11-02
       - version: 20.2.4
