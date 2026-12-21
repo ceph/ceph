@@ -2598,6 +2598,79 @@ TEST_F(POSIXVerObjectTest, BucketListV)
 }
 
 
+/* A listing a page at a time, as a client pages it:  each page's marker is
+ * the last row or common prefix of the page before, and a listing of
+ * versions gives back "null" for one without a version.  Sorted, so a row
+ * or prefix listed twice shows. */
+static void walk_pages(rgw::sal::Bucket* bucket, const DoutPrefixProvider* dpp,
+		       bool versions, const std::string& prefix,
+		       const std::string& delim, int max,
+		       std::vector<std::string>& rows)
+{
+  rgw::sal::Bucket::ListParams params;
+  params.list_versions = versions;
+  params.delim = delim;
+  for (int page = 0; page < 1000; ++page) {
+    params.prefix = prefix;
+    rgw::sal::Bucket::ListResults results;
+    ASSERT_EQ(bucket->list(dpp, params, max, results, null_yield), 0);
+    for (const auto& e : results.objs) {
+      const rgw_obj_key key{e.key};
+      rows.push_back(key.name + " [" + key.instance + "]");
+    }
+    for (const auto& [common, unused] : results.common_prefixes) {
+      rows.push_back(common + " (prefix)");
+    }
+    if (!results.is_truncated) {
+      std::sort(rows.begin(), rows.end());
+      return;
+    }
+    ASSERT_FALSE(results.objs.empty() && results.common_prefixes.empty());
+    params.marker = results.next_marker;
+    if (versions && params.marker.instance.empty()) {
+      params.marker.instance = "null";
+    }
+  }
+  FAIL() << "the listing has no last page";
+}
+
+/* A page starts at the row after its marker:  the pages are the listing
+ * taken whole, for versions and for objects, with and without a delimiter
+ * and a prefix. */
+TEST_F(POSIXVerObjectTest, PagedListingsGiveEachRowAndPrefixOnce)
+{
+  for (int round = 0; round < 2; ++round) {
+    for (const char* key : {"a", "p/a/1", "p/a/2", "p/b/1", "p/c/1", "p/d",
+			    "p/e/1", "p/f", "q/1", "r"}) {
+      ASSERT_NE(write_version(key).get(), nullptr);
+    }
+  }
+  for (const bool versions : {true, false}) {
+    for (const char* delim : {"", "/"}) {
+      for (const char* prefix : {"", "p/"}) {
+	std::vector<std::string> whole;
+	ASSERT_NO_FATAL_FAILURE(walk_pages(bucket.get(), env->dpp, versions,
+					   prefix, delim, 1000, whole));
+	const size_t per = versions ? 2 : 1;
+	const size_t expected = !*delim ? (*prefix ? 7 : 10) * per
+	  : (*prefix ? 2 * per + 4 : 2 * per + 2);
+	ASSERT_EQ(whole.size(), expected)
+	  << "versions=" << versions << " delim='" << delim << "' prefix='"
+	  << prefix << "'";
+	for (const int max : {1, 2, 3, 4, 5, 7, 9, 20}) {
+	  SCOPED_TRACE("versions=" + std::to_string(versions) + " delim='" +
+		       delim + "' prefix='" + prefix + "', " +
+		       std::to_string(max) + " rows a page");
+	  std::vector<std::string> paged;
+	  ASSERT_NO_FATAL_FAILURE(walk_pages(bucket.get(), env->dpp, versions,
+					     prefix, delim, max, paged));
+	  EXPECT_EQ(paged, whole);
+	}
+      }
+    }
+  }
+}
+
 TEST_F(POSIXVerObjectTest, DeleteCurVersion)
 {
   std::string srcname{testname + "-1"};
