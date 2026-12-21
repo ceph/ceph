@@ -5111,11 +5111,16 @@ TEST_F(UT_bluestore_cache_shards, request_at_last_takes_nothing_from_age_bins) {
 }
 
 // ---------------------------------------------------------------------------
-// onode cache: what any onode cache type must do, checked on the LRU type
+// onode cache: what any onode cache type must do, checked on every type
 // ---------------------------------------------------------------------------
 
-TEST(OnodeCache, added_onode_is_found) {
-  OnodeCacheFixture f;
+class OnodeCacheTypes : public ::testing::TestWithParam<const char*> {};
+
+INSTANTIATE_TEST_SUITE_P(OnodeCache, OnodeCacheTypes,
+                         ::testing::Values("lru", "2q"));
+
+TEST_P(OnodeCacheTypes, added_onode_is_found) {
+  OnodeCacheFixture f(GetParam());
   f.create(1);
   EXPECT_TRUE(f.cached(1));
   EXPECT_FALSE(f.cached(2));
@@ -5123,8 +5128,8 @@ TEST(OnodeCache, added_onode_is_found) {
   EXPECT_EQ(0u, f.stats().pinned);
 }
 
-TEST(OnodeCache, trim_keeps_the_limit_and_evicts_the_least_recently_used) {
-  OnodeCacheFixture f;
+TEST_P(OnodeCacheTypes, trim_keeps_the_limit_and_evicts_the_least_recently_used) {
+  OnodeCacheFixture f(GetParam());
   for (unsigned i = 0; i < 10; i++) {
     f.create(i);
   }
@@ -5138,8 +5143,8 @@ TEST(OnodeCache, trim_keeps_the_limit_and_evicts_the_least_recently_used) {
   }
 }
 
-TEST(OnodeCache, a_use_saves_an_onode_from_the_next_trim) {
-  OnodeCacheFixture f;
+TEST_P(OnodeCacheTypes, a_use_saves_an_onode_from_the_next_trim) {
+  OnodeCacheFixture f(GetParam());
   for (unsigned i = 0; i < 4; i++) {
     f.create(i);
   }
@@ -5151,8 +5156,8 @@ TEST(OnodeCache, a_use_saves_an_onode_from_the_next_trim) {
   EXPECT_TRUE(f.cached(3));
 }
 
-TEST(OnodeCache, add_over_the_limit_evicts_the_least_recently_used) {
-  OnodeCacheFixture f;
+TEST_P(OnodeCacheTypes, add_over_the_limit_evicts_the_least_recently_used) {
+  OnodeCacheFixture f(GetParam());
   f.oc->set_max(4);
   for (unsigned i = 0; i < 10; i++) {
     f.create(i);
@@ -5163,8 +5168,8 @@ TEST(OnodeCache, add_over_the_limit_evicts_the_least_recently_used) {
   EXPECT_TRUE(f.cached(9));
 }
 
-TEST(OnodeCache, held_onode_survives_trim_and_counts_as_pinned) {
-  OnodeCacheFixture f;
+TEST_P(OnodeCacheTypes, held_onode_survives_trim_and_counts_as_pinned) {
+  OnodeCacheFixture f(GetParam());
   for (unsigned i = 0; i < 4; i++) {
     f.create(i);
   }
@@ -5184,8 +5189,8 @@ TEST(OnodeCache, held_onode_survives_trim_and_counts_as_pinned) {
   EXPECT_EQ(0u, f.stats().onodes);
 }
 
-TEST(OnodeCache, pinned_onode_that_no_longer_exists_leaves_on_release) {
-  OnodeCacheFixture f;
+TEST_P(OnodeCacheTypes, pinned_onode_that_no_longer_exists_leaves_on_release) {
+  OnodeCacheFixture f(GetParam());
   f.create(1);
   f.create(2);
   {
@@ -5201,10 +5206,10 @@ TEST(OnodeCache, pinned_onode_that_no_longer_exists_leaves_on_release) {
   EXPECT_TRUE(f.cached(2));
 }
 
-TEST(OnodeCache, pinned_onode_moves_to_another_shard) {
-  OnodeCacheFixture f;
+TEST_P(OnodeCacheTypes, pinned_onode_moves_to_another_shard) {
+  OnodeCacheFixture f(GetParam());
   std::unique_ptr<BlueStore::OnodeCacheShard> to{
-      BlueStore::OnodeCacheShard::create(g_ceph_context, "lru", NULL)};
+      BlueStore::OnodeCacheShard::create(g_ceph_context, GetParam(), NULL)};
   to->set_bin_count(64);
   to->set_max(1ull << 40);
   f.create(1);
