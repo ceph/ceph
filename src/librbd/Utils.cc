@@ -12,11 +12,13 @@
 #include "include/rbd/features.h"
 #include "common/dout.h"
 #include "common/errno.h"
+#include "common/JSONFormatter.h"
 #include "librbd/ImageCtx.h"
 #include "librbd/Features.h"
 
 #include <boost/algorithm/string/predicate.hpp>
 #include <bitset>
+#include <sstream>
 #include <random>
 
 #define dout_subsys ceph_subsys_rbd
@@ -236,11 +238,16 @@ int get_config_key(librados::Rados& rados, const std::string& uri,
   }
 
   std::string key = uri.substr(CONFIG_KEY_URI_PREFIX.size());
-  std::string cmd =
-    "{"
-      "\"prefix\": \"config-key get\", "
-      "\"key\": \"" + key + "\""
-    "}";
+  // JSONFormatter escapes quotes, backslashes and control characters and
+  // passes other bytes through, so the monitor reads back the same name
+  ceph::JSONFormatter f;
+  f.open_object_section("command");
+  f.dump_string("prefix", "config-key get");
+  f.dump_string("key", key);
+  f.close_section();
+  std::ostringstream oss;
+  f.flush(oss);
+  std::string cmd = oss.str();
 
   bufferlist in_bl;
   bufferlist out_bl;
