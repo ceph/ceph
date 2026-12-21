@@ -199,6 +199,12 @@ Automatic tuning never raises the stats period above 60 seconds. If you set
 :confval:`mgr_stats_period` yourself, that value becomes the new baseline
 and is not capped.
 
+The tuned period is sent to the daemons directly and is not written to the
+configuration, so ``ceph config get`` and ``ceph tell mgr config get`` always
+show the configured value. Each change is logged in the Manager log.
+Disabling :confval:`mgr_stats_period_autotune` sends the configured value to
+the daemons right away; each daemon switches to it after its next report.
+
 
 Using Modules
 -------------

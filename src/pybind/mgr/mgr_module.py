@@ -1585,7 +1585,7 @@ class MgrModule(ceph_module.BaseMgrModule, MgrModuleLoggingMixin):
                 health, mon_status, devices, device <devid>, pg_stats,
                 pool_stats, pg_ready, osd_ping_times, mgr_map, mgr_ips,
                 modified_config_options, service_map, mds_metadata,
-                have_local_config_map, osd_pool_stats, pg_status.
+                have_local_config_map, osd_pool_stats, pg_status, stats_period.
         :param bool mutable: If True, returns a mutable copy of the data that can
                 be modified safely. If False (default), returns read-only cached
                 data (in case cached enabled) for better performance and cache protection.

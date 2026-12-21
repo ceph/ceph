@@ -472,6 +472,11 @@ PyObject *ActivePyModules::get_python(std::string_view what, bool use_cache)
     });
   } else if (what == "pg_ready") {
     server.dump_pg_ready(&f);
+  } else if (what == "stats_period") {
+    without_gil_t no_gil;
+    const auto period = server.get_stats_period();
+    no_gil.acquire_gil();
+    f.dump_int("stats_period", period);
   } else if (what == "pg_progress") {
     without_gil_t no_gil;
     cluster_state.with_pgmap([&](const PGMap &pg_map) {
