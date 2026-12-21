@@ -188,3 +188,24 @@ class TestX86_64IsaLevel:
         # avx512 support present
         flags = (self.V4_FLAGS - {'bmi2'})
         assert get_x86_64_isa_level(flags) == 'x86-64-v2'
+
+
+@pytest.mark.parametrize(
+    'family, product, expected',
+    [
+        ('ACME STORE', 'ACME STORE: - [1234-X10]-', 'ACME STORE: - [1234-X10]-'),
+        ('Contoso', 'Contoso S100 -[9Z99ABC1XX]-', 'Contoso S100 -[9Z99ABC1XX]-'),
+        ('Fabrikam', 'Fabrikam F200', 'Fabrikam F200'),
+        ('Initech', 'IT300 Gen1', 'Initech (IT300 Gen1)'),
+        ('Unknown', 'Generic PC (v1.0)', 'Generic PC (v1.0)'),
+    ],
+)
+def test_host_model(family, product, expected):
+    from cephadmlib.host_facts import HostFacts
+
+    dmi = {'product_family': family, 'product_name': product}
+    with mock.patch(
+        'cephadmlib.host_facts.read_file',
+        side_effect=lambda _paths, name: dmi[name],
+    ):
+        assert HostFacts.model.fget(mock.Mock()) == expected

@@ -681,8 +681,9 @@ class HostFacts:
         """Determine server model information from DMI data in sysfs"""
         family = read_file(HostFacts._dmi_path_list, 'product_family')
         product = read_file(HostFacts._dmi_path_list, 'product_name')
-        if family == 'Unknown' and product:
-            return '{}'.format(product)
+        # product_name may already include the family, e.g. 'ACME STORE: ...'
+        if product and (family == 'Unknown' or product.startswith(family)):
+            return product
 
         return '{} ({})'.format(family, product)
 
