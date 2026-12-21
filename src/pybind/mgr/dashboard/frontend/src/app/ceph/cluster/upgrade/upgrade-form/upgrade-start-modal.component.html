@@ -1,17 +1,29 @@
-<cd-modal [modalRef]="activeModal">
-  <ng-container class="modal-title">
-    <ng-container i18n>Upgrade Cluster</ng-container>&nbsp;
-  </ng-container>
+<cds-modal
+  size="sm"
+  [open]="open"
+  (overlaySelected)="closeModal()"
+>
+  <cds-modal-header (closeSelect)="closeModal()">
+    <h3
+      cdsModalHeaderHeading
+      modal-primary-focus
+      i18n
+    >
+      Upgrade Cluster
+    </h3>
+  </cds-modal-header>
 
-  <ng-container class="modal-content">
+  <section cdsModalContent>
     <form
       name="upgradeForm"
-      class="form"
       #formDir="ngForm"
       [formGroup]="upgradeForm"
       novalidate
     >
-      <div class="modal-body">
+      <div
+        cdsStack="vertical"
+        [gap]="5"
+      >
         @if (showImageField) {
           <cd-alert-panel
             type="warning"
@@ -21,122 +33,99 @@
             into an undesired state.</cd-alert-panel
           >
         }
+
         @if (versions) {
-          <div class="form-group row">
-            <label
-              class="cd-col-form-label"
-              [ngClass]="{ required: !showImageField }"
+          <div class="form-item">
+            <cds-select
+              label="New Version"
+              i18n-label
               for="availableVersions"
-              i18n
-              >New Version</label
+              id="availableVersions"
+              name="availableVersions"
+              formControlName="availableVersions"
+              [invalid]="upgradeForm.showError('availableVersions', formDir, 'required')"
+              [invalidText]="versionError"
             >
-            <div class="cd-col-form-input">
-              <select
-                id="availableVersions"
-                name="availableVersions"
-                class="form-select"
-                formControlName="availableVersions"
-              >
-                @if (versions === null) {
-                  <option
-                    ngValue="null"
-                    i18n
-                  >
-                    Loading...
-                  </option>
-                }
-                @if (versions !== null && versions.length === 0) {
-                  <option
-                    [ngValue]="null"
-                    i18n
-                  >
-                    -- No version available --
-                  </option>
-                }
-                @if (versions !== null && versions.length > 0) {
-                  <option
-                    [ngValue]="null"
-                    i18n
-                  >
-                    -- Select a version --
-                  </option>
-                }
-                @for (version of versions; track version) {
-                  <option [value]="version">
-                    {{ version }}
-                  </option>
-                }
-              </select>
-              @if (upgradeForm.showError('availableVersions', formDir, 'required')) {
-                <span
-                  class="invalid-feedback"
+              @if (versions.length === 0) {
+                <option
+                  value=""
                   i18n
-                  >This field is required!</span
                 >
+                  -- No version available --
+                </option>
+              } @else {
+                <option
+                  value=""
+                  i18n
+                >
+                  -- Select a version --
+                </option>
               }
-            </div>
+              @for (version of versions; track version) {
+                <option [value]="version">
+                  {{ version }}
+                </option>
+              }
+            </cds-select>
+            <ng-template #versionError>
+              <span
+                class="invalid-feedback"
+                i18n
+                >This field is required!</span
+              >
+            </ng-template>
           </div>
-        }
 
-        @if (versions) {
-          <div class="form-group row">
-            <div class="cd-col-form-offset">
-              <div class="custom-control custom-checkbox">
-                <input
-                  type="checkbox"
-                  class="custom-control-input"
-                  id="useImage"
-                  name="useImage"
-                  formControlName="useImage"
-                  (click)="useImage()"
-                />
-                <label
-                  class="custom-control-label"
-                  for="useImage"
-                  i18n
-                  >Use image</label
-                >
-              </div>
-            </div>
-          </div>
-        }
-
-        <!-- Custom image name input-->
-        @if (showImageField || !versions) {
-          <div class="form-group row">
-            <label
-              class="cd-col-form-label required"
-              for="customImageName"
+          <div class="form-item">
+            <cds-checkbox
+              id="useImage"
+              name="useImage"
+              formControlName="useImage"
+              (checkedChange)="useImage()"
               i18n
-              >Image</label
+              >Use image</cds-checkbox
             >
-            <div class="cd-col-form-input">
+          </div>
+        }
+
+        <!-- Custom image name input -->
+        @if (showImageField || !versions) {
+          <div class="form-item">
+            <cds-text-label
+              label="Image"
+              i18n-label
+              for="customImageName"
+              cdRequiredField="Image"
+              i18n
+              [invalid]="upgradeForm.showError('customImageName', formDir, 'required')"
+              [invalidText]="imageError"
+            >
               <input
+                cdsText
                 type="text"
-                class="form-control"
                 id="customImageName"
                 name="customImageName"
                 formControlName="customImageName"
+                [invalid]="upgradeForm.showError('customImageName', formDir, 'required')"
               />
-              @if (upgradeForm.showError('customImageName', formDir, 'required')) {
-                <span
-                  class="invalid-feedback"
-                  i18n
-                  >This field is required!</span
-                >
-              }
-            </div>
+            </cds-text-label>
+            <ng-template #imageError>
+              <span
+                class="invalid-feedback"
+                i18n
+                >This field is required!</span
+              >
+            </ng-template>
           </div>
         }
       </div>
-
-      <div class="modal-footer">
-        <cd-form-button-panel
-          (submitActionEvent)="startUpgrade()"
-          [form]="upgradeForm"
-          [submitText]="actionLabels.START_UPGRADE"
-        ></cd-form-button-panel>
-      </div>
     </form>
-  </ng-container>
-</cd-modal>
+  </section>
+
+  <cd-form-button-panel
+    (submitActionEvent)="startUpgrade()"
+    [form]="upgradeForm"
+    [submitText]="actionLabels.START_UPGRADE"
+    [modalForm]="true"
+  ></cd-form-button-panel>
+</cds-modal>
