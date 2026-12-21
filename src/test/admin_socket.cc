@@ -123,6 +123,29 @@ TEST(AdminSocket, SendTooLongRequest) {
   ASSERT_EQ(true, asoct.shutdown());
 }
 
+TEST(AdminSocket, IdleClientDoesNotBlock) {
+  std::unique_ptr<AdminSocket> asokc = std::make_unique<AdminSocket>(g_ceph_context);
+  AdminSocketTest asoct(asokc.get());
+  ASSERT_EQ(true, asoct.shutdown());
+  std::string path = get_rand_socket_path();
+  ASSERT_EQ(true, asoct.init(path));
+
+  // connect and send nothing
+  int idle_fd = ::socket(PF_UNIX, SOCK_STREAM, 0);
+  ASSERT_GE(idle_fd, 0);
+  struct sockaddr_un address = {};
+  address.sun_family = AF_UNIX;
+  snprintf(address.sun_path, sizeof(address.sun_path), "%s", path.c_str());
+  ASSERT_EQ(0, ::connect(idle_fd, (struct sockaddr*)&address, sizeof(address)));
+
+  // the next client is served before its own 10 s timeout
+  AdminSocketClient client(path);
+  string result;
+  ASSERT_EQ("", client.do_request("{\"prefix\":\"0\"}", &result));
+  ::close(idle_fd);
+  ASSERT_EQ(true, asoct.shutdown());
+}
+
 class MyTest : public AdminSocketHook {
   int call(std::string_view command, const cmdmap_t& cmdmap,
 	   const bufferlist&,
