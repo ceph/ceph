@@ -1132,12 +1132,13 @@ int RGWHandler_REST_PSTopic_AWS::authorize(const DoutPrefixProvider* dpp, option
   return 0;
 }
 
-int remove_notification_by_topic(const DoutPrefixProvider *dpp, const std::string& topic_name, const RGWPubSub::Bucket& b, optional_yield y, const RGWPubSub& ps) {
+int remove_notification_by_topic(const DoutPrefixProvider *dpp, const rgw_pubsub_topic& generated, const RGWPubSub::Bucket& b, optional_yield y, const RGWPubSub& ps) {
+  const std::string& topic_name = generated.name;
   int op_ret = b.remove_notification(dpp, topic_name, y);
   if (op_ret < 0) {
     ldpp_dout(dpp, 1) << "failed to remove notification of topic '" << topic_name << "', ret=" << op_ret << dendl;
   }
-  op_ret = ps.remove_topic(dpp, topic_name, y);
+  op_ret = ps.remove_topic(dpp, topic_name, y, &generated);
   if (op_ret < 0) {
     ldpp_dout(dpp, 1) << "failed to remove auto-generated topic '" << topic_name << "', ret=" << op_ret << dendl;
   }
@@ -1147,7 +1148,7 @@ int remove_notification_by_topic(const DoutPrefixProvider *dpp, const std::strin
 int delete_all_notifications(const DoutPrefixProvider *dpp, const rgw_pubsub_bucket_topics& bucket_topics, const RGWPubSub::Bucket& b, optional_yield y, const RGWPubSub& ps) {
   // delete all notifications of on a bucket
   for (const auto& topic : bucket_topics.topics) {
-    const auto op_ret = remove_notification_by_topic(dpp, topic.first, b, y, ps);
+    const auto op_ret = remove_notification_by_topic(dpp, topic.second.topic, b, y, ps);
     if (op_ret < 0) {
       return op_ret;
     }
@@ -1571,8 +1572,7 @@ void RGWPSDeleteNotifOp::execute(optional_yield y) {
     // delete a specific notification
     const auto unique_topic = find_unique_topic(bucket_topics, notif_name);
     if (unique_topic) {
-      const auto unique_topic_name = unique_topic->topic.name;
-      op_ret = remove_notification_by_topic(this, unique_topic_name, b, y, ps);
+      op_ret = remove_notification_by_topic(this, unique_topic->topic, b, y, ps);
       return;
     }
     // notification to be removed is not found - considered success

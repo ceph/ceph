@@ -819,7 +819,7 @@ int RGWPubSub::Bucket::remove_notifications(const DoutPrefixProvider *dpp, optio
   // remove all auto-generated topics
   for (const auto& topic : bucket_topics.topics) {
     const auto& topic_name = topic.first;
-    ret = ps.remove_topic(dpp, topic_name, y);
+    ret = ps.remove_topic(dpp, topic_name, y, &topic.second.topic);
     if (ret < 0 && ret != -ENOENT) {
       ldpp_dout(dpp, 5) << "WARNING: failed to remove auto-generated topic '" << topic_name << "', ret=" << ret << dendl;
     }
@@ -951,7 +951,8 @@ int RGWPubSub::remove_topic_v2(const DoutPrefixProvider* dpp,
   return 0;
 }
 
-int RGWPubSub::remove_topic(const DoutPrefixProvider *dpp, const std::string& name, optional_yield y) const
+int RGWPubSub::remove_topic(const DoutPrefixProvider *dpp, const std::string& name, optional_yield y,
+                            const rgw_pubsub_topic* generated) const
 {
   if (use_notification_v2) {
     if (const auto ret = driver->stat_topics_v1(tenant, y, dpp); ret != -ENOENT) {
@@ -977,6 +978,14 @@ int RGWPubSub::remove_topic(const DoutPrefixProvider *dpp, const std::string& na
   auto t = topics.topics.find(name);
   if (t == topics.topics.end()) {
     return -ENOENT;
+  }
+  // a topic created with CreateTopic, or another user's notification's
+  // auto-generated topic, may have taken the name since
+  if (generated && (!is_auto_generated_topic(t->second) ||
+                    t->second.owner != generated->owner)) {
+    ldpp_dout(dpp, 4) << "INFO: topic '" << name << "' is not the topic the "
+        "notification generated, not removing it" << dendl;
+    return 0;
   }
   if (!t->second.dest.push_endpoint.empty() && t->second.dest.persistent &&
       !t->second.dest.persistent_queue.empty()) {

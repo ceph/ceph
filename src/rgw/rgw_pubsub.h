@@ -616,7 +616,11 @@ public:
   // remove a topic according to its name
   // if the topic does not exists it is a no-op (considered success)
   // return 0 on success, error code otherwise
-  int remove_topic(const DoutPrefixProvider *dpp, const std::string& name, optional_yield y) const;
+  // with |generated|, the copy of its auto-generated topic that a v1
+  // notification stored, the topic is removed only while it is still that
+  // notification's auto-generated topic, and is otherwise left in place
+  int remove_topic(const DoutPrefixProvider *dpp, const std::string& name, optional_yield y,
+                   const rgw_pubsub_topic* generated = nullptr) const;
 };
 
 namespace rgw::notify {
