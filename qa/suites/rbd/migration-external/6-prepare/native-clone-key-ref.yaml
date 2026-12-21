@@ -29,8 +29,10 @@ tasks:
           set -ex
           MON_HOST="$(ceph-conf --cluster cluster2 mon_host)"
           KEY="$(ceph --cluster cluster2 auth get-key client.0)"
-          ceph --cluster cluster1 config-key set rbd/migration/native/client.0/cluster2_key "$KEY"
-          ceph --cluster cluster1 auth caps client.0 mon 'profile rbd, allow command "config-key get" with key prefix rbd/migration/native/client.0/' mgr 'profile rbd' osd 'profile rbd'
-          echo '{"type":"native","mon_host":"'"$MON_HOST"'","key":"config://rbd/migration/native/client.0/cluster2_key","client_name":"client.0","pool_name":"rbd","image_name":"client.0.0","snap_name":"snap"}' | rbd --cluster cluster1 migration prepare --import-only --source-spec-path - client.0.0
-          echo '{"type":"native","mon_host":"'"$MON_HOST"'","key":"config://rbd/migration/native/client.0/cluster2_key","client_name":"client.0","pool_name":"rbd","image_name":"client.0.1","snap_name":"snap"}' | rbd --cluster cluster1 migration prepare --import-only --source-spec-path - client.0.1
-          echo '{"type":"native","mon_host":"'"$MON_HOST"'","key":"config://rbd/migration/native/client.0/cluster2_key","client_name":"client.0","pool_name":"rbd","image_name":"client.0.2","snap_name":"snap"}' | rbd --cluster cluster1 migration prepare --import-only --source-spec-path - client.0.2
+          POOL_ID="$(ceph --cluster cluster1 osd pool ls detail --format json | jq '.[] | select(.pool_name == "rbd") | .pool_id')"
+          KEY_PREFIX="rbd/migration/${POOL_ID}/default/"
+          ceph --cluster cluster1 config-key set "${KEY_PREFIX}cluster2_key" "$KEY"
+          ceph --cluster cluster1 auth caps client.0 mon "profile rbd, allow command \"config-key get\" with key prefix ${KEY_PREFIX}" mgr 'profile rbd' osd 'profile rbd'
+          echo '{"type":"native","mon_host":"'"$MON_HOST"'","key":"config://'"${KEY_PREFIX}"'cluster2_key","client_name":"client.0","pool_name":"rbd","image_name":"client.0.0","snap_name":"snap"}' | rbd --cluster cluster1 migration prepare --import-only --source-spec-path - client.0.0
+          echo '{"type":"native","mon_host":"'"$MON_HOST"'","key":"config://'"${KEY_PREFIX}"'cluster2_key","client_name":"client.0","pool_name":"rbd","image_name":"client.0.1","snap_name":"snap"}' | rbd --cluster cluster1 migration prepare --import-only --source-spec-path - client.0.1
+          echo '{"type":"native","mon_host":"'"$MON_HOST"'","key":"config://'"${KEY_PREFIX}"'cluster2_key","client_name":"client.0","pool_name":"rbd","image_name":"client.0.2","snap_name":"snap"}' | rbd --cluster cluster1 migration prepare --import-only --source-spec-path - client.0.2
