@@ -75,6 +75,9 @@ struct Params {
   uint64_t accesses;         // measured accesses, hot and scan together
   double skew;
   uint64_t seed;
+  double probation_ratio;    // what the 2q type's probation may hold: a share
+  uint64_t probation_floor;  // of the shard, and a floor in onodes
+  uint32_t bins;             // age bins of the shard
 };
 
 struct Result {
@@ -89,6 +92,8 @@ Result run(const Params& p, const Zipf& zipf)
 {
   OnodeCacheFixture f(p.type);
   f.oc->set_max(p.cache);
+  f.oc->set_bin_count(p.bins);
+  f.oc->set_probation(p.probation_ratio, p.probation_floor);
   std::mt19937_64 gen(p.seed);
   std::bernoulli_distribution is_scan(p.scan_share);
   uint64_t next_scan = p.working_set;  // scan onodes never meet the hot ones
@@ -138,7 +143,7 @@ void usage()
 {
   std::cout <<
     "usage: ceph_bench_onode_cache [options]\n"
-    "  --types <list>        onode cache types (default: lru)\n"
+    "  --types <list>        onode cache types (default: lru,2q)\n"
     "  --working-set <n>     onodes the hot load draws from (default: 200000)\n"
     "  --cache-pct <list>    cache size, % of the working set (default: 1,5,20)\n"
     "  --scan-pct <list>     share of accesses that are the scan's, % (default: 0,10,50)\n"
@@ -146,7 +151,11 @@ void usage()
     "  --skew <f>            Zipf exponent of the hot load (default: 0.9)\n"
     "  --warmup <n>          hot accesses before measuring (default: 500000)\n"
     "  --accesses <n>        measured accesses (default: 1000000)\n"
-    "  --seed <n>            random seed (default: 1)\n";
+    "  --seed <n>            random seed (default: 1)\n"
+    "  --probation-ratio <f> bluestore_onode_cache_probation_ratio (default: 0.1)\n"
+    "  --probation-floor <n> bluestore_onode_cache_probation_floor (default: 1024)\n"
+    "  --bins <n>            age bins of the shard (default: 720, what the default\n"
+    "                        bluestore_cache_age_bins_meta gives)\n";
 }
 
 } // anonymous namespace
@@ -154,10 +163,11 @@ void usage()
 int main(int argc, char **argv)
 {
   auto args = argv_to_vec(argc, argv);
-  std::string types = "lru", cache_pct = "1,5,20", scan_pct = "0,10,50",
+  std::string types = "lru,2q", cache_pct = "1,5,20", scan_pct = "0,10,50",
     per_bin = "100,1000";
   uint64_t working_set = 200000, warmup = 500000, accesses = 1000000, seed = 1;
-  double skew = 0.9;
+  uint64_t probation_floor = 1024, bins = 720;
+  double skew = 0.9, probation_ratio = 0.1;
   std::string val;
   for (auto i = args.begin(); i != args.end();) {
     if (ceph_argparse_flag(args, i, "--help", "-h", (char*)nullptr)) {
@@ -181,6 +191,12 @@ int main(int argc, char **argv)
       seed = std::stoull(val);
     } else if (ceph_argparse_witharg(args, i, &val, "--skew", (char*)nullptr)) {
       skew = std::stod(val);
+    } else if (ceph_argparse_witharg(args, i, &val, "--probation-ratio", (char*)nullptr)) {
+      probation_ratio = std::stod(val);
+    } else if (ceph_argparse_witharg(args, i, &val, "--probation-floor", (char*)nullptr)) {
+      probation_floor = std::stoull(val);
+    } else if (ceph_argparse_witharg(args, i, &val, "--bins", (char*)nullptr)) {
+      bins = std::stoull(val);
     } else {
       ++i;
     }
@@ -208,7 +224,8 @@ int main(int argc, char **argv)
         for (auto& type : parse_list<std::string>(types, to_s)) {
           Params p{type, working_set,
                    std::max<uint64_t>(1, working_set * cpct / 100),
-                   spct / 100, pb, warmup, accesses, skew, seed};
+                   spct / 100, pb, warmup, accesses, skew, seed,
+                   probation_ratio, probation_floor, (uint32_t)bins};
           Result r = run(p, zipf);
           std::printf("%-6s %9.1f %8.1f %9llu %10.2f %10.0f\n",
                       type.c_str(), cpct, spct, (unsigned long long)pb,
