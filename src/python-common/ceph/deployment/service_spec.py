@@ -1457,6 +1457,13 @@ class NFSServiceSpec(ServiceSpec):
                  mem_stats_disable: bool = False,
                  clients_per_pool: Optional[int] = None,
                  log_to_file: bool = False,
+                 grpc_certificate_source: Optional[str] = CertificateSource.CEPHADM_SIGNED.value,
+                 grpc_server_cert: Optional[str] = None,
+                 grpc_server_key: Optional[str] = None,
+                 grpc_client_cert: Optional[str] = None,
+                 grpc_client_key: Optional[str] = None,
+                 grpc_ca_cert: Optional[str] = None,
+                 grpc_port: Optional[int] = None,
                  ):
         assert service_type == 'nfs'
         super(NFSServiceSpec, self).__init__(
@@ -1537,16 +1544,47 @@ class NFSServiceSpec(ServiceSpec):
         self.tls_debug = tls_debug
         self.tls_min_version = tls_min_version
 
+        # grpc_certificate_source controls cert management: cephadm_signed (default),
+        # inline, or reference.
+        self.grpc_certificate_source = (
+            grpc_certificate_source or CertificateSource.CEPHADM_SIGNED.value)
+        self.grpc_server_cert = grpc_server_cert
+        self.grpc_server_key = grpc_server_key
+        self.grpc_client_cert = grpc_client_cert
+        self.grpc_client_key = grpc_client_key
+        self.grpc_ca_cert = grpc_ca_cert
+        self.grpc_port = grpc_port
+
     def get_colocation_port_fields(self) -> List[str]:
-        """Return port fields for colocation; include rdma_port when RDMA is enabled."""
-        if self.enable_rdma:
-            return self.COLOCATION_PORT_FIELDS_WITH_RDMA
-        return self.COLOCATION_PORT_FIELDS
+        """Return port fields for colocation.
+
+        rdma_port is included when RDMA is enabled and grpc_port when it is set.
+        """
+        fields = list(self.COLOCATION_PORT_FIELDS_WITH_RDMA if self.enable_rdma
+                      else self.COLOCATION_PORT_FIELDS)
+        if self.grpc_port is not None:
+            fields.append('grpc_port')
+        return fields
 
     def get_port_start(self) -> List[int]:
-        ports = [self.port or 2049, self.monitoring_port or 9587, self.cluster_qos_port or 31311]
+        ports = [self.port or 2049, self.monitoring_port or 9587,
+                 self.cluster_qos_port or 31311]
         if self.enable_rdma:
             ports.append(self.rdma_port or 20049)
+        # Appended last so the layout of already deployed daemons stays a prefix.
+        ports.append(self.grpc_port or 50051)
+        return ports
+
+    def _build_colocation_port_list(self, port_dict: Dict[str, int], idx: int) -> List[int]:
+        """Port list for the colocated daemon at position idx + 1.
+
+        When grpc_port is set in the spec, get_colocation_port_fields() already
+        makes it mandatory in every entry. Otherwise the gRPC port is not read
+        from the entry and is incremented from the 50051 default.
+        """
+        ports = [port_dict[field] for field in self.get_colocation_port_fields()]
+        if self.grpc_port is None:
+            ports.append(50051 + idx + 1)
         return ports
 
     def get_colocation_ports_list(self) -> List[List[int]]:
@@ -1556,9 +1594,8 @@ class NFSServiceSpec(ServiceSpec):
         """
         if not self.colocation_ports:
             return []
-        fields = self.get_colocation_port_fields()
-        return [[port_dict[field] for field in fields]
-                for port_dict in self.colocation_ports]
+        return [self._build_colocation_port_list(port_dict, idx)
+                for idx, port_dict in enumerate(self.colocation_ports)]
 
     def rados_config_name(self):
         # type: () -> str
@@ -1603,6 +1640,9 @@ class NFSServiceSpec(ServiceSpec):
                     f"Invalid NFS spec: colocation_ports[{idx}] missing required "
                     f"fields: {missing_str}. Expected format: {{{format_str}}}"
                 )
+            if 'grpc_port' in port_dict:
+                field_name = f'colocation_ports[{idx}].grpc_port'
+                validate_port(port_dict['grpc_port'], field_name)
 
     def validate(self) -> None:
         super(NFSServiceSpec, self).validate()
@@ -1670,6 +1710,26 @@ class NFSServiceSpec(ServiceSpec):
 
         # Validate colocation_ports
         self.validate_colocation_ports()
+
+        # gRPC certificate validation — must run before any early return below
+        valid_grpc_sources = {e.value for e in CertificateSource}
+        if self.grpc_certificate_source not in valid_grpc_sources:
+            raise SpecValidationError(
+                f"Invalid grpc_certificate_source '{self.grpc_certificate_source}'. "
+                f"Valid values: {sorted(valid_grpc_sources)}"
+            )
+        if self.grpc_certificate_source == CertificateSource.INLINE.value:
+            grpc_field_names = ['grpc_server_cert', 'grpc_server_key',
+                                'grpc_client_cert', 'grpc_client_key', 'grpc_ca_cert']
+            grpc_fields = [getattr(self, f) for f in grpc_field_names]
+            if not all(grpc_fields):
+                raise SpecValidationError(
+                    f'All of {grpc_field_names} must be set when using inline certificate source'
+                )
+        if self.monitoring_port is not None:
+            validate_port(self.monitoring_port, 'monitoring_port')
+        if self.grpc_port is not None:
+            validate_port(self.grpc_port, 'grpc_port')
 
         # validate qos dict
         if self.cluster_qos_config:
