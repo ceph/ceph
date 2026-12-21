@@ -206,6 +206,16 @@ TEST_F(TestMockMigrationUtils, ParseUrl) {
                                 &url_spec));
    ASSERT_EQ(-EINVAL, parse_url(g_ceph_context, "http://google.com:absd/path",
                                 &url_spec));
+   ASSERT_EQ(-EINVAL, parse_url(g_ceph_context,
+                                "http://ceph.io/path\r\nX-Added: 1",
+                                &url_spec));
+   ASSERT_EQ(-EINVAL, parse_url(g_ceph_context,
+                                "http://ceph.io\r\nX-Added/path",
+                                &url_spec));
+   ASSERT_EQ(-EINVAL, parse_url(g_ceph_context, "http://ceph.io/pa\tth",
+                                &url_spec));
+   ASSERT_EQ(-EINVAL, parse_url(g_ceph_context, "http://ceph.io/path\x7f",
+                                &url_spec));
 
    ASSERT_EQ(0, parse_url(g_ceph_context, "ceph.io/path", &url_spec));
    ASSERT_EQ(UrlSpec(URL_SCHEME_HTTP, "ceph.io", "80", "/path"), url_spec);
