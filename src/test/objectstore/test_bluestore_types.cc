@@ -5607,6 +5607,207 @@ TEST(OnodeCache2Q, ratio_set_to_zero_keeps_probation_onodes) {
   EXPECT_EQ(1499u, c.probation);
 }
 
+TEST(OnodeCache2Q, working_set_larger_than_probation_gets_promoted) {
+  const unsigned HOT = 1000, NEW = 200, PER_BIN = 100;
+  TwoQFixture f(0.1);  // probation keeps 50 beside a full lru
+  for (unsigned i = 0; i < HOT; i++) f.create(i);
+  for (int r = 0; r < 2; r++) {
+    f.oc->shift_bins();
+    for (unsigned i = 0; i < HOT; i++) f.use(i);
+  }
+  f.oc->set_max(HOT);
+  unsigned next = 0, hits = 0;
+  for (unsigned b = 0; b < 8; b++) {
+    f.oc->shift_bins();
+    if (b == 6) hits = 0;  // three passes over the new set are done
+    for (unsigned i = 0; i < PER_BIN; i++) hits += f.access(HOT + next++ % NEW);
+  }
+  f.trim_all();
+  auto c = f.stats();
+  EXPECT_EQ(2 * PER_BIN, hits) << "every use of the fourth pass is a hit";
+  EXPECT_EQ(0u, c.probation) << "the new set is promoted";
+  EXPECT_EQ(HOT, c.onodes) << "at budget";
+  EXPECT_FALSE(f.cached(0)) << "the least recently used old onodes made room";
+  EXPECT_TRUE(f.cached(HOT - 1));
+}
+
+TEST(OnodeCache2Q, re_misses_within_one_bin_do_not_promote) {
+  const unsigned HOT = 1000, NEW = 200;
+  TwoQFixture f(0.1);
+  for (unsigned i = 0; i < HOT; i++) f.create(i);
+  for (int r = 0; r < 2; r++) {
+    f.oc->shift_bins();
+    for (unsigned i = 0; i < HOT; i++) f.use(i);
+  }
+  f.oc->set_max(HOT);
+  f.oc->shift_bins();
+  for (int pass = 0; pass < 5; pass++) {
+    for (unsigned i = HOT; i < HOT + NEW; i++) f.access(i);
+  }
+  f.trim_all();
+  auto c = f.stats();
+  EXPECT_EQ(HOT / 20, c.probation);
+  EXPECT_EQ(HOT - HOT / 20, c.onodes - c.probation);
+  EXPECT_TRUE(f.cached(HOT / 20)) << "nothing promoted: the old set is intact";
+}
+
+TEST(OnodeCache2Q, re_miss_in_the_bin_of_the_eviction_is_a_later_use) {
+  const unsigned HOT = 1000, N = 50;  // N: what probation keeps here
+  TwoQFixture f(0.1);
+  for (unsigned i = 0; i < HOT; i++) f.create(i);
+  for (int r = 0; r < 2; r++) {
+    f.oc->shift_bins();
+    for (unsigned i = 0; i < HOT; i++) f.use(i);
+  }
+  f.oc->set_max(HOT);
+  f.oc->shift_bins();
+  for (unsigned i = HOT; i < HOT + N; i++) f.create(i);
+  f.oc->shift_bins();
+  for (unsigned i = HOT + N; i < HOT + 2 * N; i++) f.create(i);  // evicts the first N
+  unsigned hits = 0;
+  for (unsigned i = HOT; i < HOT + N; i++) hits += f.access(i);
+  ASSERT_EQ(0u, hits);
+  auto c = f.stats();
+  const uint64_t promoted = c.onodes - c.probation;
+  f.oc->shift_bins();
+  for (unsigned i = HOT; i < HOT + N; i++) hits += f.access(i);
+  EXPECT_EQ(N, hits);
+  c = f.stats();
+  EXPECT_EQ(promoted + N, c.onodes - c.probation)
+      << "promoted at the second later use";
+}
+
+TEST(OnodeCache2Q, re_miss_after_the_age_bins_is_a_first_use) {
+  const unsigned HOT = 1000, N = 50;
+  TwoQFixture f(0.1);
+  for (unsigned i = 0; i < HOT; i++) f.create(i);
+  for (int r = 0; r < 2; r++) {
+    f.oc->shift_bins();
+    for (unsigned i = 0; i < HOT; i++) f.use(i);
+  }
+  f.oc->set_max(HOT);
+  f.oc->shift_bins();
+  for (unsigned i = HOT; i < HOT + N; i++) f.create(i);
+  f.oc->shift_bins();
+  // evict the first N: one more arrival than that, since an arrival is
+  // trimmed for at the next one
+  for (unsigned i = HOT + N; i <= HOT + 2 * N; i++) f.create(i);
+  for (int b = 0; b < 64; b++) f.oc->shift_bins();
+  unsigned hits = 0;
+  for (unsigned i = HOT; i < HOT + N; i++) hits += f.access(i);
+  ASSERT_EQ(0u, hits);
+  auto c = f.stats();
+  const uint64_t promoted = c.onodes - c.probation;
+  f.oc->shift_bins();
+  for (unsigned i = HOT; i < HOT + N; i++) hits += f.access(i);
+  EXPECT_EQ(N, hits);
+  c = f.stats();
+  EXPECT_EQ(promoted, c.onodes - c.probation) << "one later use: not promoted";
+}
+
+TEST(OnodeCache2Q, re_missed_lru_onode_skips_probation) {
+  const unsigned HOT = 1000, BUDGET = 500;
+  TwoQFixture f(0.1);
+  for (unsigned i = 0; i < HOT; i++) f.create(i);
+  for (int r = 0; r < 2; r++) {
+    f.oc->shift_bins();
+    for (unsigned i = 0; i < HOT; i++) f.use(i);
+  }
+  f.oc->set_max(BUDGET);
+  f.oc->trim();
+  ASSERT_EQ(BUDGET, f.stats().onodes);
+  ASSERT_FALSE(f.cached(0)) << "the least recently used half is gone";
+
+  f.create(0);  // a miss on an onode the LRU evicted
+  auto c = f.stats();
+  EXPECT_EQ(0u, c.probation) << "back to the LRU, not on probation";
+  EXPECT_EQ(BUDGET + 1, c.onodes);
+  f.oc->trim();
+  EXPECT_TRUE(f.cached(0)) << "the LRU's tail made room, not the newcomer";
+  EXPECT_FALSE(f.cached(BUDGET)) << "the LRU's tail made room";
+
+  f.create(HOT + 1);  // a miss on an onode never seen
+  c = f.stats();
+  EXPECT_EQ(1u, c.probation) << "on probation as before";
+}
+
+TEST(OnodeCache2Q, ghost_list_is_bounded_by_the_budget) {
+  const unsigned HOT = 1000, BUDGET = 100;
+  TwoQFixture f(0.1);
+  for (unsigned i = 0; i < HOT; i++) f.create(i);
+  for (int r = 0; r < 2; r++) {
+    f.oc->shift_bins();
+    for (unsigned i = 0; i < HOT; i++) f.use(i);
+  }
+  f.oc->set_max(BUDGET);
+  f.oc->trim();  // evicts onodes 0..899, oldest first; remembers 800..899
+  ASSERT_EQ(BUDGET, f.stats().onodes);
+  EXPECT_EQ(BUDGET, f.stats().ghosts);
+
+  f.create(HOT - 2 * BUDGET - 1);  // the newest of the forgotten evictions
+  EXPECT_EQ(1u, f.stats().probation) << "forgotten: on probation";
+  // the next arrival is over budget by that one: its own add evicts the
+  // LRU's tail (onode 900) first, and that eviction forgets ghost 800
+  f.create(HOT - 2 * BUDGET + 1);  // the oldest remembered one then
+  auto c = f.stats();
+  EXPECT_EQ(1u, c.probation) << "remembered: back to the LRU";
+  EXPECT_EQ(BUDGET + 1, c.onodes);
+  EXPECT_TRUE(f.cached(HOT - 2 * BUDGET - 1)) << "the one on probation";
+  EXPECT_TRUE(f.cached(HOT - 2 * BUDGET + 1));
+  EXPECT_FALSE(f.cached(HOT - BUDGET)) << "the LRU's tail made room";
+}
+
+TEST(OnodeCache2Q, flush_remembers_no_evictions) {
+  const unsigned HOT = 100;
+  TwoQFixture f(0.1);
+  for (unsigned i = 0; i < HOT; i++) f.create(i);
+  for (int r = 0; r < 2; r++) {
+    f.oc->shift_bins();
+    for (unsigned i = 0; i < HOT; i++) f.use(i);
+  }
+  f.oc->set_max(HOT / 2);
+  f.oc->trim();
+  ASSERT_EQ(HOT / 2, f.stats().ghosts) << "the budget's evictions";
+  f.oc->flush();
+  auto c = f.stats();
+  ASSERT_EQ(0u, c.onodes);
+  EXPECT_EQ(0u, c.ghosts);
+  f.oc->set_max(HOT);
+  for (unsigned i = 0; i < HOT; i++) f.create(i);
+  c = f.stats();
+  EXPECT_EQ(HOT, c.onodes);
+  EXPECT_EQ(HOT, c.probation) << "on probation, not straight back to the LRU";
+}
+
+TEST(OnodeCache2Q, admission_off_remembers_no_evictions) {
+  TwoQFixture f(0);
+  for (unsigned i = 0; i < 10; i++) f.create(i);  // admitted at once
+  f.oc->set_max(5);
+  f.oc->trim();  // evicts 0..4 from the LRU
+  EXPECT_EQ(0u, f.stats().ghosts);
+  f.set_ratio(0.1);
+  f.create(0);
+  EXPECT_EQ(1u, f.stats().probation) << "evicted with admission off: unknown";
+}
+
+TEST(OnodeCache2Q, admission_turned_off_forgets_the_evictions) {
+  TwoQFixture f(0.1);
+  for (unsigned i = 0; i < 10; i++) f.create(i);
+  for (int r = 0; r < 2; r++) {
+    f.oc->shift_bins();
+    for (unsigned i = 0; i < 10; i++) f.use(i);
+  }
+  f.oc->set_max(5);
+  f.oc->trim();  // evicts 0..4: remembered
+  EXPECT_EQ(5u, f.stats().ghosts);
+  f.set_ratio(0);
+  f.oc->trim();  // forgets them
+  EXPECT_EQ(0u, f.stats().ghosts);
+  f.set_ratio(0.1);
+  f.create(0);
+  EXPECT_EQ(1u, f.stats().probation) << "forgotten: on probation";
+}
+
 int main(int argc, char **argv) {
   auto args = argv_to_vec(argc, argv);
   auto cct =
