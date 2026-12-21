@@ -57,7 +57,8 @@ public:
       o << "[{prefix=" << prefix
         << ", name=" << name << "}]"
         << "=" << r << " " << rs << " v" << version << ")";
-    } else if (prefix == "config-key set") {
+    } else if (prefix == "config-key set" ||
+               prefix == "config-key put") {
       std::string key;
       cmd_getval(cmdmap, "key", key);
       o << "[{prefix=" << prefix << ", key=" << key << "}]"

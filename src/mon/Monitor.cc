@@ -153,6 +153,18 @@ static ostream& _prefix(std::ostream *_dout, const Monitor *mon) {
 		<< "(" << mon->get_state_name() << ") e" << mon->monmap->get_epoch() << " ";
 }
 
+/**
+ * True for commands that set config values, which can be secrets: their
+ * arguments must stay out of the audit log. MMonCommand and MMonCommandAck
+ * leave the values out of the daemon logs; keep them in sync with this.
+ */
+static bool command_args_are_sensitive(std::string_view prefix)
+{
+  return prefix == "config set" ||
+         prefix == "config-key set" ||
+         prefix == "config-key put";  // deprecated name of config-key set
+}
+
 void Monitor::C_Command::_finish(int r) {
   auto m = op->get_req<MMonCommand>();
   if (r >= 0) {
@@ -175,7 +187,7 @@ void Monitor::C_Command::_finish(int r) {
     std::string prefix;
     cmdmap_from_json(m->cmd, &cmdmap, ds);
     cmd_getval(cmdmap, "prefix", prefix);
-    if (prefix != "config set" && prefix != "config-key set")
+    if (!command_args_are_sensitive(prefix))
       ss << "cmd='" << m->cmd << "': finished";
 
     mon.audit_clog->info() << ss.str();
@@ -3752,7 +3764,7 @@ void Monitor::handle_command(MonOpRequestRef op)
   if (!_allowed_command(session, service, prefix, cmdmap,
                         param_str_map, mon_cmd)) {
     dout(1) << __func__ << " access denied" << dendl;
-    if (prefix != "config set" && prefix != "config-key set")
+    if (!command_args_are_sensitive(prefix))
       (cmd_is_rw ? audit_clog->info() : audit_clog->debug())
         << "from='" << session->name << " " << session->addrs << "' "
         << "entity='" << session->entity_name << "' "
@@ -3761,7 +3773,7 @@ void Monitor::handle_command(MonOpRequestRef op)
     return;
   }
 
-  if (prefix != "config set" && prefix != "config-key set")
+  if (!command_args_are_sensitive(prefix))
     (cmd_is_rw ? audit_clog->info() : audit_clog->debug())
         << "from='" << session->name << " " << session->addrs << "' "
         << "entity='" << session->entity_name << "' "
