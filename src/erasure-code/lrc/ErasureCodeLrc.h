@@ -19,6 +19,8 @@
 #ifndef CEPH_ERASURE_CODE_LRC_H
 #define CEPH_ERASURE_CODE_LRC_H
 
+#include <algorithm>
+
 #include "include/err.h"
 #include "json_spirit/json_spirit.h"
 #include "erasure-code/ErasureCode.h"
@@ -61,6 +63,22 @@ public:
     ceph::ErasureCodeProfile profile;
   };
   std::vector<Layer> layers;
+
+  // true if layer i reads a chunk that a lower layer computes in this encode
+  template <typename Pred>
+  bool reads_lower_coding(unsigned i, Pred being_encoded) const {
+    for (int c : layers[i].data) {
+      if (!being_encoded(c))
+        continue;
+      for (unsigned j = 0; j < i; ++j) {
+        if (std::find(layers[j].coding.begin(), layers[j].coding.end(), c) !=
+            layers[j].coding.end())
+          return true;
+      }
+    }
+    return false;
+  }
+
   std::string directory;
   unsigned int chunk_count;
   unsigned int data_chunk_count;
