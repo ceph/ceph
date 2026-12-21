@@ -748,6 +748,7 @@ void Server::handle_client_session(const cref_t<MClientSession> &m)
 
       if (client_metadata.features.empty())
 	infer_supported_features(session, client_metadata);
+      ignore_kernel_charmap_feature(client_metadata);
 
       dout(20) << __func__ << " CEPH_SESSION_REQUEST_OPEN metadata entries:" << dendl;
       dout(20) << " features: '" << client_metadata.features << "'" << dendl;
@@ -1108,8 +1109,11 @@ version_t Server::prepare_force_open_sessions(map<client_t,entity_inst_t>& cm,
 	session->is_killing()) {
       sseq = mds->sessionmap.set_state(session, Session::STATE_OPENING);
       auto q = cmm.find(p->first);
-      if (q != cmm.end())
+      if (q != cmm.end()) {
 	session->info.client_metadata.merge(q->second);
+	// the exporting MDS may not have cleared it
+	ignore_kernel_charmap_feature(session->info.client_metadata);
+      }
     } else {
       ceph_assert(session->is_open() ||
 	     session->is_opening() ||
@@ -1673,6 +1677,7 @@ void Server::handle_client_reconnect(const cref_t<MClientReconnect> &m)
     } else {
       if (session->info.client_metadata.features.empty())
 	infer_supported_features(session,  session->info.client_metadata);
+      ignore_kernel_charmap_feature(session->info.client_metadata);
 
       feature_bitset_t missing_features = required_client_features;
       missing_features -= session->info.client_metadata.features;
@@ -1812,6 +1817,23 @@ void Server::infer_supported_features(Session *session, client_metadata_t& clien
     unsigned long value = (1UL << (supported + 1)) - 1;
     client_metadata.features = feature_bitset_t(value);
     dout(10) << __func__ << " got '" << client_metadata.features << "'" << dendl;
+  }
+}
+
+/*
+ * No kernel client applies charmaps, but Linux 7.1 and later set
+ * CEPHFS_FEATURE_CHARMAP's bit to mean subvolume metrics. Clear it, so
+ * that such a kernel neither passes a "charmap" required client feature
+ * nor adds names to a directory with a charmap. This is called wherever
+ * a session's metadata reaches this MDS: when the client opens the
+ * session or reconnects, and when another MDS hands the session over.
+ */
+void Server::ignore_kernel_charmap_feature(client_metadata_t& client_metadata)
+{
+  if (client_metadata.features.test(CEPHFS_FEATURE_CHARMAP) &&
+      client_metadata.find("kernel_version") != client_metadata.end()) {
+    dout(5) << __func__ << " ignoring CEPHFS_FEATURE_CHARMAP from a kernel client" << dendl;
+    client_metadata.features.erase(CEPHFS_FEATURE_CHARMAP);
   }
 }
 
