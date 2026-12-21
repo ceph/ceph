@@ -60,18 +60,33 @@ case for most clusters), its CRUSH location can be specified as follows::
       types suffice for nearly all clusters, but can be customized by
       modifying the CRUSH map.
 
-The CRUSH location for an OSD can be set by adding the ``crush_location``
-option in ``ceph.conf``, example:
+The CRUSH location for an OSD is normally set from the central configuration
+database or from ``ceph.conf``. Daemons read the central store before they
+determine their CRUSH location, so prefer ``ceph config set`` when possible.
 
-   crush_location = root=default row=a rack=a2 chassis=a2a host=a2a1
+Per-OSD example::
 
-When this option has been added, every time the OSD
-starts it verifies that it is in the correct location in the CRUSH map and
-moves itself if it is not. To disable this automatic CRUSH map management, add
-the following to the ``ceph.conf`` configuration file in the ``[osd]``
-section::
+  ceph config set osd.0 crush_location "root=default row=a rack=a2 chassis=a2a host=a2a1"
 
-   osd_crush_update_on_start = false
+For all OSDs on a host, use a host mask::
+
+  ceph config set osd/host:HOSTNAME crush_location "root=default row=a rack=a2 chassis=a2a host=a2a1"
+
+The same value can be set in ``ceph.conf`` in the ``[osd]`` section::
+
+  [osd]
+  crush_location = root=default row=a rack=a2 chassis=a2a host=a2a1
+
+When ``crush_location`` is set, every time the OSD starts it verifies that it
+is in the correct location in the CRUSH map and moves itself if it is not. To
+disable this automatic CRUSH map management, set
+:confval:`osd_crush_update_on_start` to false in the central store or in
+``ceph.conf``::
+
+  ceph config set osd osd_crush_update_on_start false
+
+  [osd]
+  osd_crush_update_on_start = false
 
 Note that this action is unnecessary in most cases.
 
