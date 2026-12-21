@@ -37,9 +37,16 @@ check_dev() {
     fi
 }
 
-check_word() {
+# nvme-cli reads the vendor word as more than a plugin name: a built-in
+# command or a unique prefix of one, "help" or "version", or a plugin name
+# followed by any of its commands ("intel-help" runs man for the plugin's
+# smart-log-add page).  Accept only the plugins that implement
+# smart-log-add (nvme-cli 2.11 through 3.3), by exact name; nvme-cli
+# matches plugin names case-sensitively.
+check_vendor() {
     case "$1" in
-        ''|*[!A-Za-z0-9_-]*) echo "$0: refusing argument '$1'" >&2; exit 65 ;;
+        dapustor|dera|intel|memblaze|sfx|shannon|solidigm|ssstc|ymtc) ;;
+        *) echo "$0: refusing nvme vendor '$1'" >&2; exit 65 ;;
     esac
 }
 
@@ -55,7 +62,7 @@ case "$mode" in
         ;;
     nvme)
         [ $# -eq 2 ] || usage
-        check_word "$1"
+        check_vendor "$1"
         check_dev "$2"
         exec nvme "$1" smart-log-add --json "$2"
         ;;
