@@ -525,7 +525,7 @@ at recovery since the existing metadata pool would not be modified.
 
 #. After recovery, some recovered directories will have incorrect statistics.
    Ensure that the parameters ``mds_verify_scatter`` and
-   ``mds_debug_scatterstat`` are set to false (the default) to prevent the MDS
+   :confval:`mds_debug_scatterstat` are set to false to prevent the MDS
    from checking the statistics:
 
    .. prompt:: bash #
