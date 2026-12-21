@@ -105,7 +105,7 @@ Participation and Inactivity
 
 CSC members are expected to take an active part in the governance of the
 project.  At a minimum, this means casting a ballot in CSC votes.  An
-abstention counts as participation.
+explicit abstention counts as participation.
 
 Notice on a missed ballot
 ^^^^^^^^^^^^^^^^^^^^^^^^^
