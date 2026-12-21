@@ -44,7 +44,7 @@ public:
   bool operator==(const Anchor &r) const {
     return ino == r.ino && dirino == r.dirino &&
 	   d_name == r.d_name && d_type == r.d_type &&
-	   frags == r.frags;
+	   frags == r.frags && client_writeable == r.client_writeable;
   }
 
   inodeno_t ino;	// anchored ino
@@ -52,6 +52,7 @@ public:
   std::string d_name;
   __u8 d_type = 0;
   std::set<frag_t> frags;
+  bool client_writeable = false; // some client may hold a client range
 
   int omap_idx = -1;	// stored in which omap object
 };

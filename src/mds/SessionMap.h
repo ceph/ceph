@@ -349,7 +349,7 @@ public:
   }
 
   uint64_t get_num_caps() const {
-    return caps.size();
+    return caps.size() + num_deferred_caps;
   }
 
   unsigned get_num_completed_flushes() const { return info.completed_flushes.size(); }
@@ -429,6 +429,7 @@ public:
   interval_set<inodeno_t> delegated_inos; // hand these out to client
 
   xlist<Capability*> caps;     // inodes with caps; front=most recently used
+  uint64_t num_deferred_caps = 0; // reconnected caps not attached yet
   xlist<ClientLease*> leases;  // metadata leases to clients
   time last_cap_renew = clock::zero();
   time last_seen = clock::zero();

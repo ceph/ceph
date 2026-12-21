@@ -651,7 +651,8 @@ void Session::dump(Formatter *f, bool cap_dump) const
   f->dump_object("entity", info.inst);
   f->dump_string("state", get_state_name());
   f->dump_int("num_leases", leases.size());
-  f->dump_int("num_caps", caps.size());
+  f->dump_int("num_caps", get_num_caps());
+  f->dump_int("num_deferred_caps", num_deferred_caps);
   if (cap_dump) {
     f->open_array_section("caps");
     for (const auto& cap : caps) {
@@ -1044,7 +1045,7 @@ void Session::notify_cap_release(size_t n_caps)
  */
 uint64_t Session::notify_recall_sent(size_t new_limit)
 {
-  const auto num_caps = caps.size();
+  const auto num_caps = get_num_caps();
   ceph_assert(new_limit < num_caps);  // Behaviour of Server::recall_client_state
   const auto count = num_caps-new_limit;
   uint64_t new_change;
@@ -1244,7 +1245,7 @@ void SessionMap::handle_conf_change(const std::set<std::string>& changed)
     auto d = g_conf().get_val<double>("mds_session_cache_liveness_decay_rate");
     auto mut = [d](auto s) {
       s->session_cache_liveness = DecayCounter(d);
-      s->session_cache_liveness.hit(s->caps.size()); /* so the MDS doesn't immediately start trimming a new session */
+      s->session_cache_liveness.hit(s->get_num_caps()); /* so the MDS doesn't immediately start trimming a new session */
     };
     apply_to_open_sessions(mut);
   }
