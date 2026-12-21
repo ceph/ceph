@@ -42,6 +42,7 @@ from .enums import (
     State,
     UserGroupSourceType,
 )
+from .fs import CephFSSubvolumeResolutionError, MissingSubvolumeError
 from .internal import (
     ClusterEntry,
     CommonResourceEntry,
@@ -121,6 +122,7 @@ class ClusterChangeGroup:
         self.ext_ceph_clusters = ext_ceph_clusters
         # a cache for modified entries
         self.cache = config_store.EntryCache()
+        self.errors: List[ErrorResult] = []
 
     def cache_updated_entry(self, entry: ConfigEntry) -> None:
         self.cache[entry.full_key] = entry
@@ -368,6 +370,9 @@ class ClusterConfigHandler:
         self._earmark_resolver = earmark_resolver
         self._tool_execer = tool_execer
         self._apply_lock = threading.Lock()
+        # clusters whose synchronization was rolled back after a transient
+        # failure. They are retried by the next apply that touches them.
+        self._sync_pending: Set[str] = set()
         log.info(
             'Initialized new ClusterConfigHandler with'
             f' internal store {self.internal_store!r},'
@@ -395,6 +400,7 @@ class ClusterConfigHandler:
         log.debug('applying changes to internal data store')
         results = ResultGroup()
         staging = Staging(self.internal_store, self._tool_execer)
+        incoming: List[SMBResource] = []
         try:
             incoming = order_resources(inputs)
             for resource in incoming:
@@ -429,6 +435,8 @@ class ClusterConfigHandler:
                 msg = f"error updating resource: {type(err)} (see logs for details)"
             result = ErrorResult(resource, msg=msg)
             results.replace(result)
+        if not results.success:
+            self._flag_unapplied(incoming, results)
         if results.success:
             log.debug(
                 'successfully updated %s resources. syncing changes to public stores',
@@ -440,9 +448,53 @@ class ClusterConfigHandler:
                 results = db_results
                 staging.prune_linked_entries()
             _reconcile_store(staging.destination_store)
-            with _store_transaction(staging.destination_store):
-                self._sync_modified(results)
+            try:
+                with _store_transaction(staging.destination_store):
+                    try:
+                        self._sync_modified(results)
+                    except ErrorResult as err:
+                        log.warning('sync failed: %s', err)
+                        results.append(err)
+            except CephFSSubvolumeResolutionError as err:
+                # The sync transaction was rolled back, so nothing was
+                # published. The resources remain saved internally and are
+                # synchronized again by the next apply that touches them.
+                log.warning('synchronization failed: %s', err)
+                self._flag_sync_failed(results, err)
         return results
+
+    @staticmethod
+    def _flag_sync_failed(
+        results: ResultGroup, err: CephFSSubvolumeResolutionError
+    ) -> None:
+        """Mark resources as failed when their synchronization was rolled
+        back, so a requested change is never reported as applied while the
+        public configuration does not contain it.
+        """
+        for res in list(results.resources(check=False)):
+            if res.success:
+                results.replace(
+                    ErrorResult(
+                        res.src,
+                        msg=f'saved but not synchronized: {err}',
+                    )
+                )
+
+    @staticmethod
+    def _flag_unapplied(
+        incoming: Iterable[SMBResource], results: ResultGroup
+    ) -> None:
+        reported = [r.src for r in results.resources(check=False)]
+        for res in incoming:
+            if res in reported:
+                continue
+            results.append(
+                ErrorResult(
+                    res,
+                    msg="not applied: batch aborted due to an error in "
+                    "another resource; no changes were saved",
+                )
+            )
 
     def cluster_ids(self) -> List[str]:
         return list(ClusterEntry.ids(self.internal_store))
@@ -524,8 +576,21 @@ class ClusterConfigHandler:
             'staging resource: %r',
             resource.convert(resources.HIDE_SECRETS),
         )
-        if create_only:
-            if not staging.is_new(resource):
+        if create_only and not staging.is_new(resource):
+            retry_pending_share = False
+            # Allow an identical share creation to retry synchronization
+            # after a CephFS subvolume resolution failure.
+            if (
+                isinstance(resource, resources.Share)
+                and resource.cluster_id in self._sync_pending
+            ):
+                stored = ShareEntry.from_store(
+                    self.internal_store,
+                    resource.cluster_id,
+                    resource.share_id,
+                ).get_share()
+                retry_pending_share = stored == resource
+            if not retry_pending_share:
                 return ErrorResult(
                     resource,
                     msg='a resource with the same ID already exists',
@@ -584,20 +649,29 @@ class ClusterConfigHandler:
         return self._earmark_resolver
 
     def _sync_clusters(
-        self, modified_cluster_ids: Optional[Collection[str]] = None
+        self,
+        modified_cluster_ids: Optional[Collection[str]] = None,
+        results: Optional[ResultGroup] = None,
     ) -> None:
         """Trigger synchronization for all the clusters listed in
         `modified_cluster_ids` or all clusters if None.
+
+        A CephFSSubvolumeResolutionError that is not a confirmed missing
+        subvolume (see MissingSubvolumeError) is deliberately not handled
+        here so that the caller's store transaction is rolled back and no
+        partial synchronization is committed.
         """
         present_cluster_ids = set()
         removed_cluster_ids = set()
         change_groups = []
-        cluster_ids = modified_cluster_ids or ClusterEntry.ids(
-            self.internal_store
+        cluster_ids = list(
+            ClusterEntry.ids(self.internal_store)
+            if modified_cluster_ids is None
+            else modified_cluster_ids
         )
         log.debug(
             'syncing %s clusters: %s',
-            'all' if not modified_cluster_ids else 'selected',
+            'all' if modified_cluster_ids is None else 'selected',
             ' '.join(cluster_ids),
         )
         for cluster_id in cluster_ids:
@@ -644,12 +718,37 @@ class ClusterConfigHandler:
                 ],
             )
             change_groups.append(change_group)
+        requested: Dict[Tuple[str, str], resources.Share] = {}
+        if results is not None:
+            requested = {
+                (r.src.cluster_id, r.src.share_id): r.src
+                for r in results.resources(check=False)
+                if isinstance(r.src, resources.Share)
+            }
         for change_group in change_groups:
             self._save_cluster_settings(change_group)
+            if results is not None:
+                for err in change_group.errors:
+                    key = (
+                        (err.src.cluster_id, err.src.share_id)
+                        if isinstance(err.src, resources.Share)
+                        else None
+                    )
+                    if key is not None and key in requested:
+                        # the requested share could not be published, so
+                        # the request itself failed
+                        results.replace(
+                            ErrorResult(
+                                requested[key],
+                                msg=f'saved but not published: {err.msg}',
+                            )
+                        )
+                    else:
+                        results.append(err)
 
         # if there are clusters in the public store, that don't exist
         # in the internal store, we need to clean them up.
-        if not modified_cluster_ids:
+        if modified_cluster_ids is None:
             ext_ids = set(
                 external.stored_cluster_ids(
                     self.public_store, self.priv_store
@@ -679,10 +778,23 @@ class ClusterConfigHandler:
                     entry.set(
                         {'cluster_id': cluster_id, 'orch_submitted': False}
                     )
-        cluster_ids = self._find_modifications(updated)
-        self._sync_clusters(cluster_ids)
+        cluster_ids = set(self._find_modifications(updated))
+        if self._sync_pending:
+            # unchanged resources do not normally trigger a sync, but a
+            # cluster whose last sync was rolled back must be retried.
+            cluster_ids |= self._sync_pending & set(
+                self._find_modifications(updated, include_unchanged=True)
+            )
+        try:
+            self._sync_clusters(cluster_ids, results=updated)
+        except CephFSSubvolumeResolutionError:
+            self._sync_pending |= cluster_ids
+            raise
+        self._sync_pending -= cluster_ids
 
-    def _find_modifications(self, updated: ResultGroup) -> Collection[str]:
+    def _find_modifications(
+        self, updated: ResultGroup, *, include_unchanged: bool = False
+    ) -> Collection[str]:
         """Given a ResultGroup tracking what was recently updated in the
         internal store, return all cluster_ids that may need external syncing.
         """
@@ -699,8 +811,18 @@ class ClusterConfigHandler:
         chg_extc_ids: Set[str] = set()
         for result in updated.resources():
             state = (result.status or {}).get('state', None)
-            if state in (State.PRESENT, State.NOT_PRESENT):
-                # these are the no-change states. we can ignore them
+            if (
+                not include_unchanged
+                and state in (State.PRESENT, State.NOT_PRESENT)
+                and not isinstance(
+                    result.src, (resources.Share, resources.RemovedShare)
+                )
+            ):
+                # these are the no-change states. we can ignore them,
+                # except for shares: stale shares (missing subvolume) are
+                # only detected while generating the cluster config, so a
+                # share request must always sync its cluster in order to
+                # report them.
                 continue
             if isinstance(
                 result.src, (resources.Cluster, resources.RemovedCluster)
@@ -1129,12 +1251,25 @@ def _generate_share(conf: _ShareConf) -> Dict[str, Dict[str, str]]:
     assert cephfs.provider.is_vfs(), "not a vfs provider"
     assert cephx_entity, "cephx entity name missing"
     cephx_entity = cephx_stripped_entity(cephx_entity)
-    path = conf.resolver.resolve(
-        cephfs.volume,
-        cephfs.subvolumegroup,
-        cephfs.subvolume,
-        cephfs.path,
-    )
+    try:
+        path = conf.resolver.resolve(
+            cephfs.volume,
+            cephfs.subvolumegroup,
+            cephfs.subvolume,
+            cephfs.path,
+        )
+    except MissingSubvolumeError as err:
+        raise ErrorResult(
+            share,
+            msg=(
+                f"Subvolume '{cephfs.subvolume}' does not exist for share "
+                f"'{share.share_id}' in cluster '{share.cluster_id}'. "
+                "This share references a subvolume that no longer exists. "
+                "Please verify the share configuration and remove or "
+                "update the share."
+            ),
+            status={'missing_subvolume': True},
+        ) from err
     try:
         ceph_vfs, proxy_val = {
             CephFSStorageProvider.SAMBA_VFS_CLASSIC: ('ceph', ''),
@@ -1351,14 +1486,23 @@ def _generate_config(conf: _ClusterConf) -> Dict[str, Any]:
         c.rgw_credential_id: c for c in conf.change_group.rgw_credentials
     }
 
-    share_configs = {
-        share.resource.name: (
-            _generate_rgw_share(share, cred_map)
-            if share.resource.rgw
-            else _generate_share(share)
-        )
-        for share in conf.shares
-    }
+    share_configs = {}
+    for share in conf.shares:
+        if share.resource.rgw:
+            share_configs[share.resource.name] = _generate_rgw_share(
+                share, cred_map
+            )
+        else:
+            try:
+                share_configs[share.resource.name] = _generate_share(share)
+            except ErrorResult as err:
+                log.warning(
+                    "Skipping stale share '%s' for cluster '%s': %s",
+                    share.resource.share_id,
+                    conf.resource.cluster_id,
+                    err,
+                )
+                conf.change_group.errors.append(err)
 
     instance_features = []
     if cluster.is_clustered():
