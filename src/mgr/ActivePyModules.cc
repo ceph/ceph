@@ -327,33 +327,26 @@ PyObject *ActivePyModules::get_python(std::string_view what, bool use_cache)
       no_gil.acquire_gil();
       service_map.dump(&f);
     });
-  } else if (what == "osd_metadata") {
-    without_gil_t no_gil;
-    auto dmc = daemon_state.get_by_service("osd");
-    for (const auto &[key, state] : dmc) {
-      std::lock_guard l(state->lock);
-      with_gil(no_gil, [&f, &name=key.name, state=state] {
-        f.open_object_section(name.c_str());
-        f.dump_string("hostname", state->hostname);
-        for (const auto &[name, val] : state->metadata) {
-          f.dump_string(name.c_str(), val);
-        }
-        f.close_section();
-      });
-    }
-  } else if (what == "mds_metadata") {
-    without_gil_t no_gil;
-    auto dmc = daemon_state.get_by_service("mds");
-    for (const auto &[key, state] : dmc) {
-      std::lock_guard l(state->lock);
-      with_gil(no_gil, [&f, &name=key.name, state=state] {
-        f.open_object_section(name.c_str());
-        f.dump_string("hostname", state->hostname);
-        for (const auto &[name, val] : state->metadata) {
-          f.dump_string(name.c_str(), val);
-        }
-        f.close_section();
-      });
+  } else if (what == "osd_metadata" || what == "mds_metadata") {
+    // copy without the GIL, then take it once rather than once per daemon
+    std::vector<std::tuple<std::string, std::string,
+                           std::map<std::string, std::string>>> copies;
+    without_gil([&] {
+      const auto dmc = daemon_state.get_by_service(
+        what == "osd_metadata" ? "osd" : "mds");
+      copies.reserve(dmc.size());
+      for (const auto &[key, state] : dmc) {
+        std::lock_guard l(state->lock);
+        copies.emplace_back(key.name, state->hostname, state->metadata);
+      }
+    });
+    for (const auto &[name, hostname, metadata] : copies) {
+      f.open_object_section(name.c_str());
+      f.dump_string("hostname", hostname);
+      for (const auto &[key, val] : metadata) {
+        f.dump_string(key.c_str(), val);
+      }
+      f.close_section();
     }
   } else if (what == "pg_summary") {
     without_gil_t no_gil;
