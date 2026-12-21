@@ -30,3 +30,12 @@ release-notes:
           the Manager runs, the one whose prefix equals the prefix sent. A
           prefix that names no Manager command exactly is refused by the Monitor
           as an unknown command.
+        - |
+          A command sent to a Monitor is now checked against the permissions of
+          the command that runs, the one whose prefix equals the prefix sent,
+          and not against those of the first command whose name starts with it.
+
+          `osd in` now needs `osd` `rw`, where it was checked with the `r` of
+          `osd info`. `fs compat` needs `fs` `rw`, where it was checked with the
+          `mds` `r` of `fs compat show`. A prefix that names no Monitor command
+          is matched as before.

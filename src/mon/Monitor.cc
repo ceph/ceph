@@ -3467,14 +3467,10 @@ void Monitor::_generate_command_map(cmdmap_t& cmdmap,
 
 const MonCommand *Monitor::_get_moncommand(
   const string &cmd_prefix,
-  const vector<MonCommand>& cmds)
+  const vector<MonCommand>& cmds,
+  const MonCommand *mgr_cmd)
 {
-  for (auto& c : cmds) {
-    if (c.cmdstring.compare(0, cmd_prefix.size(), cmd_prefix) == 0) {
-      return &c;
-    }
-  }
-  return nullptr;
+  return mon_command_for_prefix(cmd_prefix, cmds, mgr_cmd);
 }
 
 bool Monitor::_allowed_command(MonSession *s, const string &module,
@@ -3684,21 +3680,16 @@ void Monitor::handle_command(MonOpRequestRef op)
   if (!mgr_cmds.empty()) {
     mgr_cmd = mgr_command_for_prefix(prefix, mgr_cmds);
   }
-  leader_cmd = _get_moncommand(prefix, leader_mon_commands);
+  leader_cmd = _get_moncommand(prefix, leader_mon_commands, mgr_cmd);
   if (!leader_cmd) {
-    leader_cmd = mgr_cmd;
-    if (!leader_cmd) {
-      reply_command(op, -EINVAL, "command not known", 0);
-      return;
-    }
+    reply_command(op, -EINVAL, "command not known", 0);
+    return;
   }
   // validate command is in our map & matches, or forward if it is allowed
   const MonCommand *mon_cmd = _get_moncommand(
     prefix,
-    get_local_commands(quorum_mon_features));
-  if (!mon_cmd) {
-    mon_cmd = mgr_cmd;
-  }
+    get_local_commands(quorum_mon_features),
+    mgr_cmd);
   if (!is_leader()) {
     if (!mon_cmd) {
       if (leader_cmd->is_noforward()) {

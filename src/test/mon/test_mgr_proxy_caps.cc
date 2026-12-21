@@ -1,6 +1,7 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
 // vim: ts=8 sw=2 sts=2 expandtab
 
+#include <algorithm>
 #include <map>
 #include <string>
 #include <vector>
@@ -11,6 +12,8 @@
 #include "auth/cephx/CephxKeyServer.h"
 #include "global/global_context.h"
 #include "include/encoding.h"
+#include "common/cmdparse.h"
+#include "mgr/mgr_commands.h"
 #include "mon/MgrProxyCaps.h"
 #include "mon/MonCap.h"
 #include "mon/MonCommand.h"
@@ -21,6 +24,22 @@ using std::map;
 using std::string;
 
 namespace {
+
+#define FLAG(f) (MonCommand::FLAG_##f)
+#define COMMAND(parsesig, helptext, modulename, req_perms) \
+  {parsesig, helptext, modulename, req_perms, FLAG(NONE)},
+#define COMMAND_WITH_FLAG(parsesig, helptext, modulename, req_perms, flags) \
+  {parsesig, helptext, modulename, req_perms, flags},
+const std::vector<MonCommand> monitor_commands{
+#include "mon/MonCommands.h"
+};
+#undef COMMAND
+#undef COMMAND_WITH_FLAG
+#undef FLAG
+
+string prefix_of(const MonCommand& c) {
+  return ceph::common::cmddesc_get_prefix(c.cmdstring);
+}
 
 const MonCommand py_read{"balancer status", "", "mgr", "r",
                          MonCommand::FLAG_MGR};
@@ -166,6 +185,84 @@ TEST(MgrCommandForPrefix, ExactPrefixNotTheFirstThatStartsWithIt) {
   ASSERT_EQ(nullptr, mgr_command_for_prefix("fo", cmds));
   ASSERT_EQ(nullptr, mgr_command_for_prefix("foo b", cmds));
   ASSERT_EQ(nullptr, mgr_command_for_prefix("foo bar name=a", cmds));
+}
+
+TEST(MonCommandForPrefix, ExactPrefixNotTheFirstThatStartsWithIt) {
+  const std::vector<MonCommand> cmds{
+    {"foo info name=id,type=CephOsdName,req=false", "", "foo", "r", 0},
+    {"foo in name=ids,type=CephString,n=N", "", "foo", "rw", 0},
+  };
+  ASSERT_EQ(&cmds[1], mon_command_for_prefix("foo in", cmds, nullptr));
+  ASSERT_EQ(&cmds[0], mon_command_for_prefix("foo info", cmds, nullptr));
+}
+
+TEST(MonCommandForPrefix, EveryMonitorCommandIsFoundByItsPrefix) {
+  for (const auto& expected : monitor_commands) {
+    const string prefix = prefix_of(expected);
+    const MonCommand *c =
+      mon_command_for_prefix(prefix, monitor_commands, nullptr);
+    ASSERT_NE(nullptr, c) << prefix;
+    EXPECT_EQ(prefix, prefix_of(*c));
+    EXPECT_EQ(expected.module, c->module) << prefix;
+    EXPECT_EQ(expected.req_perms, c->req_perms) << prefix;
+  }
+}
+
+TEST(MonCommandForPrefix, PrefixThatNamesNoCommand) {
+  const std::vector<MonCommand> cmds{
+    {"foo info name=id,type=CephOsdName,req=false", "", "foo", "r", 0},
+    {"foo set -- name=x,type=CephString", "", "config", "rw", 0},
+  };
+  // a description that goes on with words its handler does not compare
+  ASSERT_EQ(&cmds[1], mon_command_for_prefix("foo set", cmds, nullptr));
+  ASSERT_EQ(&cmds[0], mon_command_for_prefix("foo i", cmds, nullptr));
+  ASSERT_EQ(nullptr, mon_command_for_prefix("bar", cmds, nullptr));
+}
+
+TEST(MonCommandForPrefix, ManagerCommandOnlyWhenNoMonitorCommandMatches) {
+  const std::vector<MonCommand> cmds{
+    {"foo destroy-actual name=id,type=CephOsdName", "", "foo", "rw", 0},
+  };
+  const MonCommand destroy{"foo destroy name=id,type=CephOsdName", "", "foo",
+                           "rw", MonCommand::FLAG_MGR};
+  const MonCommand bar{"foo bar", "", "foo", "r", MonCommand::FLAG_MGR};
+  ASSERT_EQ(&cmds[0], mon_command_for_prefix("foo destroy", cmds, &destroy));
+  ASSERT_EQ(&cmds[0],
+            mon_command_for_prefix("foo destroy-actual", cmds, &destroy));
+  ASSERT_EQ(&bar, mon_command_for_prefix("foo bar", cmds, &bar));
+}
+
+TEST(MonCommandForPrefix, EveryManagerBuiltInUnlessAMonitorCommandStartsWithIt) {
+  for (const auto& expected : mgr_commands) {
+    const string prefix = prefix_of(expected);
+    const MonCommand *c = mon_command_for_prefix(
+      prefix, monitor_commands, mgr_command_for_prefix(prefix, mgr_commands));
+    ASSERT_NE(nullptr, c) << prefix;
+    const bool shadowed = std::any_of(
+      monitor_commands.begin(), monitor_commands.end(),
+      [&](const MonCommand& m) {
+        return m.cmdstring.compare(0, prefix.size(), prefix) == 0;
+      });
+    if (shadowed) {
+      EXPECT_FALSE(c->is_mgr()) << prefix;
+    } else {
+      EXPECT_EQ(&expected, c) << prefix;
+    }
+  }
+}
+
+TEST(MonCommandForPrefix, ShadowedManagerCommandIsNotForwarded) {
+  // a monitor cap that names "osd destroy" or "osd purge" as a command, with
+  // no osd write grant, must not reach the manager's command, which runs the
+  // monitor's "-actual" command as the manager
+  for (const string prefix : {"osd destroy", "osd purge"}) {
+    const MonCommand *mgr = mgr_command_for_prefix(prefix, mgr_commands);
+    ASSERT_NE(nullptr, mgr) << prefix;
+    const MonCommand *c = mon_command_for_prefix(prefix, monitor_commands, mgr);
+    ASSERT_NE(nullptr, c) << prefix;
+    EXPECT_FALSE(c->is_mgr()) << prefix;
+    EXPECT_NE(prefix, prefix_of(*c));
+  }
 }
 
 TEST_F(MgrProxyCaps, ForwardedCommandIsCheckedWithItsOwnBits) {

@@ -118,6 +118,10 @@ Capability syntax follows this form::
 
     mon 'profile {name}'
 
+  Each command is checked against its own access requirement. Two commands
+  that begin alike can differ: ``osd info`` requires ``r`` access to the
+  ``osd`` service, while ``osd in`` requires ``rw``.
+
   The ``{access-spec}`` syntax is as follows: ::
 
         * | all | [r][w][x]

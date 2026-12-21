@@ -30,6 +30,26 @@ const MonCommand *mgr_command_for_prefix(const std::string& prefix,
                                          const std::vector<MonCommand>& cmds);
 
 /**
+ * The description of the command a monitor checks for a prefix.
+ *
+ * The monitor's services run the command whose own prefix is the one sent,
+ * so that command is checked, and not the first one whose description starts
+ * with it: the first of cmds whose prefix equals the one sent; else, as
+ * before, the first of cmds whose description starts with it (a description
+ * may go on with words its handler does not compare); else mgr_cmd, the
+ * manager's command with that prefix. A manager command that a monitor
+ * command's name begins with is therefore not forwarded, as before.
+ *
+ * @param cmds the monitor's commands, in order
+ * @param mgr_cmd the manager's command, from mgr_command_for_prefix(), or
+ *                nullptr
+ * @return the description, or nullptr if none matches
+ */
+const MonCommand *mon_command_for_prefix(const std::string& prefix,
+                                         const std::vector<MonCommand>& cmds,
+                                         const MonCommand *mgr_cmd);
+
+/**
  * Whether a client's caps allow it to have a monitor forward a manager
  * command published under service "mgr", given that its monitor cap allows
  * the command.

@@ -29,6 +29,24 @@ const MonCommand *mgr_command_for_prefix(const string& prefix,
   return nullptr;
 }
 
+const MonCommand *mon_command_for_prefix(const string& prefix,
+                                         const std::vector<MonCommand>& cmds,
+                                         const MonCommand *mgr_cmd)
+{
+  for (const auto& c : cmds) {
+    if (c.cmdstring.compare(0, prefix.size(), prefix) == 0 &&
+        ceph::common::cmddesc_get_prefix(c.cmdstring) == prefix) {
+      return &c;
+    }
+  }
+  for (const auto& c : cmds) {
+    if (c.cmdstring.compare(0, prefix.size(), prefix) == 0) {
+      return &c;
+    }
+  }
+  return mgr_cmd;
+}
+
 bool mgr_proxy_capable(CephContext *cct,
                        const KeyServer& keys,
                        const EntityName& name,
