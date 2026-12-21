@@ -2788,6 +2788,40 @@ void Migrator::decode_export_prep_trace(bufferlist::const_iterator& blp, mds_ran
   DECODE_FINISH(blp);
 }
 
+/*
+ * Whether the importer may wrlock a lock of the dir inode of an import
+ * that the exporter has prepped.
+ *
+ * The exporter wrlocks the dir inode's filelock and nestlock before it
+ * sends the prep and holds them until the export is over.  On a replica
+ * these locks can only be wrlocked in MIX, so when the exporter has a
+ * replica of the inode and we are its auth, a lock that cannot be
+ * wrlocked here is on its way out of MIX, and that change gathers from
+ * the exporter, which holds its wrlock and so cannot answer before the
+ * export is over.  Our wrlock then holds the change back no longer than
+ * the exporter's does, and keeps it from finishing while the import is
+ * frozen, as it does in MIX.  Failing the prep here instead throws the
+ * export away whenever a client of ours reads the dir inode meanwhile.
+ */
+static bool import_can_wrlock(ScatterLock *lock, mds_rank_t oldauth)
+{
+  CInode *in = static_cast<CInode*>(lock->get_parent());
+  if (lock->can_wrlock(in->get_loner()))
+    return true;
+  if (!in->is_auth() || !in->is_replica(oldauth))
+    return false;
+  switch (lock->get_state()) {
+  case LOCK_MIX_SYNC:
+  case LOCK_MIX_LOCK:
+  case LOCK_MIX_LOCK2:
+  case LOCK_MIX_TSYN:
+  case LOCK_MIX_EXCL:
+    return true;
+  default:
+    return false;
+  }
+}
+
 void Migrator::handle_export_prep(const cref_t<MExportDirPrep> &m, bool did_assim)
 {
   mds_rank_t oldauth = mds_rank_t(m->get_source().num());
@@ -2926,8 +2960,8 @@ void Migrator::handle_export_prep(const cref_t<MExportDirPrep> &m, bool did_assi
 
     if (!mdcache->is_readonly() &&
 	// for pinning scatter gather. loner has a higher chance to get wrlock
-	diri->filelock.can_wrlock(diri->get_loner()) &&
-	diri->nestlock.can_wrlock(diri->get_loner())) {
+	import_can_wrlock(&diri->filelock, oldauth) &&
+	import_can_wrlock(&diri->nestlock, oldauth)) {
       it->second.mut = new MutationImpl();
       // force some locks.  hacky.
       mds->locker->wrlock_force(&dir->inode->filelock, it->second.mut);
