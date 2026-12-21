@@ -243,7 +243,6 @@ TEST_F(TestMockExclusiveLockPostAcquireRequest, SuccessRefresh) {
   expect_test_features(mock_image_ctx, RBD_FEATURE_OBJECT_MAP, false);
   expect_test_features(mock_image_ctx, RBD_FEATURE_JOURNALING,
                        mock_image_ctx.image_lock, false);
-  expect_handle_prepare_lock_complete(mock_image_ctx);
 
   expect_acquired_exclusive_lock(mock_image_ctx, 0);
 
@@ -276,7 +275,6 @@ TEST_F(TestMockExclusiveLockPostAcquireRequest, SuccessJournalDisabled) {
 
   expect_test_features(mock_image_ctx, RBD_FEATURE_JOURNALING,
                        mock_image_ctx.image_lock, false);
-  expect_handle_prepare_lock_complete(mock_image_ctx);
 
   expect_acquired_exclusive_lock(mock_image_ctx, 0);
 
@@ -341,7 +339,6 @@ TEST_F(TestMockExclusiveLockPostAcquireRequest, RefreshError) {
   InSequence seq;
   expect_is_refresh_required(mock_image_ctx, true);
   expect_refresh(mock_image_ctx, mock_refresh_request, -EINVAL);
-  expect_handle_prepare_lock_complete(mock_image_ctx);
 
   C_SaferCond *acquire_ctx = new C_SaferCond();
   C_SaferCond ctx;
@@ -370,7 +367,6 @@ TEST_F(TestMockExclusiveLockPostAcquireRequest, RefreshLockDisabled) {
   expect_test_features(mock_image_ctx, RBD_FEATURE_OBJECT_MAP, false);
   expect_test_features(mock_image_ctx, RBD_FEATURE_JOURNALING,
                        mock_image_ctx.image_lock, false);
-  expect_handle_prepare_lock_complete(mock_image_ctx);
 
   expect_acquired_exclusive_lock(mock_image_ctx, 0);
 
@@ -522,7 +518,6 @@ TEST_F(TestMockExclusiveLockPostAcquireRequest, OpenObjectMapError) {
   expect_test_features(mock_image_ctx, RBD_FEATURE_OBJECT_MAP, true);
   expect_create_object_map(mock_image_ctx, &mock_object_map);
   expect_open_object_map(mock_image_ctx, mock_object_map, -EINVAL);
-  expect_handle_prepare_lock_complete(mock_image_ctx);
 
   C_SaferCond *acquire_ctx = new C_SaferCond();
   C_SaferCond ctx;

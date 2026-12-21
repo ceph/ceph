@@ -70,6 +70,7 @@ struct ManagedLock<MockExclusiveLockImageCtx> {
   MOCK_METHOD0(set_state_unlocked, void());
   MOCK_METHOD0(set_state_waiting_for_lock, void());
   MOCK_METHOD0(set_state_post_acquiring, void());
+  MOCK_METHOD0(set_state_releasing, void());
 
   MOCK_CONST_METHOD0(is_state_shutdown, bool());
   MOCK_CONST_METHOD0(is_state_acquiring, bool());
@@ -216,8 +217,18 @@ public:
     EXPECT_CALL(*managed_lock, set_state_post_acquiring());
   }
 
+  void expect_set_state_releasing(MockManagedLock *managed_lock) {
+    EXPECT_CALL(*managed_lock, set_state_releasing());
+  }
+
   void expect_is_state_acquiring(MockManagedLock *managed_lock, bool ret_val) {
     EXPECT_CALL(*managed_lock, is_state_acquiring())
+      .WillOnce(Return(ret_val));
+  }
+
+  void expect_is_state_post_acquiring(MockManagedLock *managed_lock,
+                                      bool ret_val) {
+    EXPECT_CALL(*managed_lock, is_state_post_acquiring())
       .WillOnce(Return(ret_val));
   }
 
@@ -439,6 +450,7 @@ TEST_F(TestMockExclusiveLock, StateTransitions) {
   MockPostAcquireRequest try_lock_post_acquire;
   expect_post_acquire_request(exclusive_lock, try_lock_post_acquire, 0);
   expect_is_state_acquiring(exclusive_lock, true);
+  expect_prepare_lock_complete(mock_image_ctx);
   expect_notify_acquired_lock(mock_image_ctx);
   expect_unset_require_lock(mock_image_dispatch);
   ASSERT_EQ(0, when_post_acquire_lock_handler(exclusive_lock, 0));
@@ -451,6 +463,7 @@ TEST_F(TestMockExclusiveLock, StateTransitions) {
   expect_is_state_pre_releasing(exclusive_lock, false);
   expect_is_state_releasing(exclusive_lock, true);
   expect_notify_released_lock(mock_image_ctx);
+  expect_prepare_lock_complete(mock_image_ctx);
   ASSERT_EQ(0, when_post_release_lock_handler(exclusive_lock, false, 0));
 
   // (try) acquire lock
@@ -461,6 +474,7 @@ TEST_F(TestMockExclusiveLock, StateTransitions) {
   MockPostAcquireRequest request_lock_post_acquire;
   expect_post_acquire_request(exclusive_lock, request_lock_post_acquire, 0);
   expect_is_state_acquiring(exclusive_lock, true);
+  expect_prepare_lock_complete(mock_image_ctx);
   expect_notify_acquired_lock(mock_image_ctx);
   expect_unset_require_lock(mock_image_dispatch);
   ASSERT_EQ(0, when_post_acquire_lock_handler(exclusive_lock, 0));
@@ -680,7 +694,10 @@ TEST_F(TestMockExclusiveLock, PostAcquireLockError) {
   MockPostAcquireRequest request_lock_post_acquire;
   expect_post_acquire_request(exclusive_lock, request_lock_post_acquire,
                               -EPERM);
-  expect_is_state_acquiring(exclusive_lock, true);
+  expect_is_state_acquiring(exclusive_lock, false);
+  expect_is_state_post_acquiring(exclusive_lock, true);
+  expect_set_state_releasing(exclusive_lock);
+  expect_prepare_lock_complete(mock_image_ctx);
   ASSERT_EQ(-EPERM, when_post_acquire_lock_handler(exclusive_lock, 0));
 }
 
@@ -712,6 +729,7 @@ TEST_F(TestMockExclusiveLock, PreReleaseLockError) {
   ASSERT_EQ(-EINVAL, when_pre_release_lock_handler(exclusive_lock, false));
 
   expect_is_state_pre_releasing(exclusive_lock, true);
+  expect_prepare_lock_complete(mock_image_ctx);
   ASSERT_EQ(-EINVAL, when_post_release_lock_handler(exclusive_lock, false,
                                                     -EINVAL));
 }
@@ -746,6 +764,7 @@ TEST_F(TestMockExclusiveLock, ReacquireLock) {
   MockPostAcquireRequest try_lock_post_acquire;
   expect_post_acquire_request(exclusive_lock, try_lock_post_acquire, 0);
   expect_is_state_acquiring(exclusive_lock, true);
+  expect_prepare_lock_complete(mock_image_ctx);
   expect_notify_acquired_lock(mock_image_ctx);
   expect_unset_require_lock(mock_image_dispatch);
   ASSERT_EQ(0, when_post_acquire_lock_handler(exclusive_lock, 0));

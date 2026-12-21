@@ -77,7 +77,6 @@ private:
   decltype(m_image_ctx.object_map) m_object_map;
   decltype(m_image_ctx.journal) m_journal;
 
-  bool m_prepare_lock_completed = false;
   int m_error_result;
 
   void send_refresh();

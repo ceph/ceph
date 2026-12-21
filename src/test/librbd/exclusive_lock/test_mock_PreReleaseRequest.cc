@@ -161,10 +161,6 @@ public:
                 }));
   }
 
-  void expect_handle_prepare_lock_complete(MockTestImageCtx &mock_image_ctx) {
-    EXPECT_CALL(*mock_image_ctx.state, handle_prepare_lock_complete());
-  }
-
   void expect_flush_io(MockTestImageCtx &mock_image_ctx, int r) {
     EXPECT_CALL(*mock_image_ctx.io_image_dispatcher, send(_))
       .WillOnce(Invoke([&mock_image_ctx, r](io::ImageDispatchSpec* spec) {
@@ -221,8 +217,6 @@ TEST_F(TestMockExclusiveLockPreReleaseRequest, Success) {
   mock_image_ctx.object_map = &mock_object_map;
   expect_close_object_map(mock_image_ctx, mock_object_map);
 
-  expect_handle_prepare_lock_complete(mock_image_ctx);
-
   C_SaferCond ctx;
   MockPreReleaseRequest *req = MockPreReleaseRequest::create(
     mock_image_ctx, &mock_image_dispatch, false, m_async_op_tracker, &ctx);
@@ -257,8 +251,6 @@ TEST_F(TestMockExclusiveLockPreReleaseRequest, SuccessJournalDisabled) {
   MockObjectMap mock_object_map;
   mock_image_ctx.object_map = &mock_object_map;
   expect_close_object_map(mock_image_ctx, mock_object_map);
-
-  expect_handle_prepare_lock_complete(mock_image_ctx);
 
   C_SaferCond ctx;
   MockPreReleaseRequest *req = MockPreReleaseRequest::create(
@@ -330,8 +322,6 @@ TEST_F(TestMockExclusiveLockPreReleaseRequest, Blocklisted) {
   mock_image_ctx.object_map = &mock_object_map;
   expect_close_object_map(mock_image_ctx, mock_object_map);
 
-  expect_handle_prepare_lock_complete(mock_image_ctx);
-
   C_SaferCond ctx;
   MockPreReleaseRequest *req = MockPreReleaseRequest::create(
     mock_image_ctx, &mock_image_dispatch, false, m_async_op_tracker, &ctx);
@@ -372,8 +362,6 @@ TEST_F(TestMockExclusiveLockPreReleaseRequest, Disabled) {
   MockObjectMap mock_object_map;
   mock_image_ctx.object_map = &mock_object_map;
   expect_close_object_map(mock_image_ctx, mock_object_map);
-
-  expect_handle_prepare_lock_complete(mock_image_ctx);
 
   C_SaferCond ctx;
   MockPreReleaseRequest *req = MockPreReleaseRequest::create(
@@ -470,7 +458,6 @@ TEST_F(TestMockExclusiveLockPreReleaseRequest, PrepareLockShutdown) {
                           -ESHUTDOWN);
   expect_prepare_lock(mock_image_ctx, -ESHUTDOWN);
   expect_unset_require_lock(mock_image_dispatch);
-  expect_handle_prepare_lock_complete(mock_image_ctx);
 
   C_SaferCond ctx;
   MockPreReleaseRequest *req = MockPreReleaseRequest::create(

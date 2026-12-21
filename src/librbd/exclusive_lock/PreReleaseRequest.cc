@@ -53,9 +53,6 @@ PreReleaseRequest<I>::PreReleaseRequest(I &image_ctx,
 
 template <typename I>
 PreReleaseRequest<I>::~PreReleaseRequest() {
-  if (!m_shutting_down) {
-    m_image_ctx.state->handle_prepare_lock_complete();
-  }
 }
 
 template <typename I>

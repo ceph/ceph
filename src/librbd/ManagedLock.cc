@@ -562,6 +562,8 @@ void ManagedLock<I>::handle_post_acquire_lock(int r) {
 template <typename I>
 void ManagedLock<I>::revert_to_unlock_state(int r) {
   ldout(m_cct, 10) << "r=" << r << dendl;
+  ceph_assert(ceph_mutex_is_locked(m_lock));
+  m_state = STATE_RELEASING;
 
   using managed_lock::ReleaseRequest;
   ReleaseRequest<I>* req = ReleaseRequest<I>::create(m_ioctx, m_watcher,
