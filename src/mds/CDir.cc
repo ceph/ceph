@@ -3783,6 +3783,7 @@ void CDir::dump(Formatter *f, int flags) const
     if (state_test(CDir::STATE_EXPORTBOUND)) f->dump_string("state", "exportbound");
     if (state_test(CDir::STATE_IMPORTBOUND)) f->dump_string("state", "importbound");
     if (state_test(CDir::STATE_BADFRAG)) f->dump_string("state", "badfrag");
+    if (state_test(CDir::STATE_AUXSUBTREE)) f->dump_string("state", "auxsubtree");
     f->close_section();
   }
   if (flags & DUMP_MDS_CACHE_OBJECT) {

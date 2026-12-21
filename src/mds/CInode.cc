@@ -6089,12 +6089,36 @@ bool CInode::is_dist_tree_placed(const CDir *dir) const
    * A fragment the balancer exported is not one, and is left where the
    * balancer put it, even when dist_tree_rank() happens to map it to this
    * rank.  The bit is not journaled: the first tick after an import or a
-   * restart sets it again while the directory is distributed.  A placed
-   * fragment that has no bit yet when its directory turns small stays
-   * where it is, as a plain subtree, as the fragments do when the policy
-   * is cleared.
+   * restart sets it again while the directory is distributed, or
+   * mark_dist_tree_placed() does when the directory turns small before
+   * that tick.  The fragments stay where they are, as plain subtrees,
+   * when the policy is cleared.
    */
   return dir->state_test(CDir::STATE_AUXSUBTREE);
+}
+
+void CInode::mark_dist_tree_placed()
+{
+  /* The first tick after an import or a restart marks the fragments that
+   * the policy placed here (see is_dist_tree_placed()).  A directory that
+   * turns small before that tick would leave the unmarked ones here as
+   * plain subtrees instead of sending them back to the auth of the inode:
+   * mark them now, while the policy still places them.
+   */
+  if (!is_dist_tree_gathered())
+    return;
+  mds_rank_t whoami = mdcache->mds->get_nodeid();
+  for (auto&& dir : get_dirfrags()) {
+    if (!dir->is_auth() || !dir->is_subtree_root() ||
+	dir->state_test(CDir::STATE_AUXSUBTREE) ||
+	dir->is_frozen() || dir->is_freezing())
+      continue;
+    if (get_ephemeral_dist_rank(dir->get_frag()) != whoami ||
+	mdcache->is_in_auth_parent_subtree(dir))
+      continue;
+    dout(10) << __func__ << " " << *dir << dendl;
+    dir->state_set(CDir::STATE_AUXSUBTREE);
+  }
 }
 
 void CInode::set_export_pin(mds_rank_t rank)
@@ -6230,6 +6254,8 @@ void CInode::check_pin_policy(mds_rank_t export_pin)
     clear_ephemeral_pin(true, false);
   } else if (is_ephemerally_pinned()) {
     // export_pin >= 0 || export_pin == MDS_RANK_NONE
+    if (state_test(STATE_DISTEPHEMERALPIN))
+      mark_dist_tree_placed();
     clear_ephemeral_pin(true, true);
     if (export_pin != get_inode()->export_pin) // inherited export_pin
       queue_export_pin(MDS_RANK_NONE);

@@ -1105,6 +1105,9 @@ class CInode : public MDSCacheObject, public InodeStoreBase, public Counter<CIno
   // whether a dirfrag of it, a subtree root here, was put on this rank by
   // a ceph.dir.pin.fragtree policy, not moved here by the balancer
   bool is_dist_tree_placed(const CDir *dir) const;
+  // before the policy stops distributing it, mark the dirfrags that it
+  // placed here and that no tick has marked yet
+  void mark_dist_tree_placed();
   // on the auth, whether the replicas have not been sent the current
   // decision on the size yet
   bool is_dist_tree_unshared() const;
