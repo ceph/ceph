@@ -1913,9 +1913,9 @@ class SubvolumeV3(SubvolHelper, SubvolumeV2):
         self._reset_basic_paths()
 
         if not (v1_uuid_path_exists or self.path_exists(self.gen_mnt_path())):
-            raise V1UpgradeError(f'subvol {self.name}: neither v1 UUID dir '
-                                 f'{to_str(v1_uuid_path)} nor mnt dir '
-                                 f'{to_str(self.gen_mnt_path())} exists')
+            raise V1UpgradeError(errmsg=f'subvol {self.name}: neither v1 '
+                                 f'UUID dir {to_str(v1_uuid_path)} nor mnt '
+                                 f'dir {to_str(self.gen_mnt_path())} exists')
 
         self._add_v1_incar_to_meta_file(v1_uuid_path)
         self._upgrade_v1_layout(v1_uuid_path)

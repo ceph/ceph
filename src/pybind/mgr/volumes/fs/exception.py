@@ -1,4 +1,4 @@
-from errno import errorcode, EACCES, ENOTSUP
+from errno import errorcode, EACCES, EIO, ENOTSUP
 from sys import exc_info
 from traceback import format_exception, format_stack
 
@@ -8,17 +8,34 @@ class VolumesError(Exception):
     Generic exception for CephFS volumes plugin.
     '''
 
-    def __init__(self, error_code=None, error_message=None, exception=None):
+    def __init__(self, error_code=None, errmsg=None, exception=None):
         assert error_code is not None or exception is not None, \
             'either error_code or exception must be passed'
 
         self.errno = error_code
-        self.errmsg = error_message
+        self.errmsg = errmsg
 
         self.exception = exception
         if self.exception:
-            self.errno = self.exception.args[0]
-            self.errmsg = self.exception.args[1]
+            if isinstance(self.exception, VolumesError):
+                self.errno = self.exception.errno
+                self.errmsg = self.exception.errmsg
+            # Exceptions like cephfs.Error and OSError have 2 args, ones like
+            # UnicodeDecodeError have more than 2 args, and ones like TypeError
+            # have arg[0] of non-int type.
+            elif len(self.exception.args) >= 2 and \
+                 type(self.exception.args[0]) == int:
+                self.errno = self.exception.args[0]
+                self.errmsg = self.exception.args[1]
+            # exceptions like AssertionError and KeyError have only 1 or 0 arg
+            else:
+                if self.errno is None:
+                    self.errno = EIO
+
+                if str(self.exception):
+                    self.errmsg = str(self.exception)
+                else:
+                    self.errmsg = self.exception.__class__.__name__
 
         self.errcode = 'UNKNOWN_ERROR'
         if self.errno:
@@ -80,7 +97,7 @@ class SubvolAutoUpgradeDeferred(VolumesError):
     '''
 
     def __init__(self, errmsg):
-        super().__init__(error_code=ENOTSUP, error_message=errmsg)
+        super().__init__(error_code=ENOTSUP, errmsg=errmsg)
 
 
 class V2UpgradeError(VolumesError):
@@ -88,8 +105,11 @@ class V2UpgradeError(VolumesError):
     Subvol auto-upgrade from v2 to v3.
     '''
 
-    def __init__(self, exception=None):
-        super().__init__(exception=exception)
+    def __init__(self, exception=None, errmsg=None):
+        if exception is None:
+            super().__init__(error_code=EIO, errmsg=errmsg)
+        else:
+            super().__init__(exception=exception)
         self.errmsg = f'Error upgrading subvol from v2 to v3: {self.errmsg}'
 
 
@@ -98,8 +118,11 @@ class V1UpgradeError(VolumesError):
     Subvol auto-upgrade from v1 to v3.
     '''
 
-    def __init__(self, exception=None):
-        super().__init__(exception=exception)
+    def __init__(self, exception=None, errmsg=None):
+        if exception is None:
+            super().__init__(error_code=EIO, errmsg=errmsg)
+        else:
+            super().__init__(exception=exception)
         self.errmsg = f'Error upgrading subvol from v1 to v3: {self.errmsg}'
 
 
