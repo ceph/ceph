@@ -175,6 +175,18 @@ Capability syntax follows this form::
 
         mgr 'allow module {module-name} [with {key1} {match-type} {value1} ...] {access-spec} [network {network/prefix}]'
 
+  A client can also send a Manager command to a Monitor, which forwards it to
+  the active Manager. The Monitor checks such a command against the user's
+  Monitor capability. For the commands of the Manager's modules, and for the
+  Manager's ``config show`` and ``device`` commands, the user's Manager
+  capability must allow the command as well. This second check is skipped when
+  the Monitor capability is ``allow *`` or ``profile mgr``, or when it names
+  the ``mgr`` service or the command. A Manager capability that is limited to
+  one module does not satisfy the second check, because the Monitor does not
+  know which module serves a command. The Manager's ``pg``, ``osd`` and
+  ``service`` commands sent to a Monitor are checked against the Monitor
+  capability only.
+
   The ``{access-spec}`` syntax is as follows: ::
 
         * | all | [r][w][x]
