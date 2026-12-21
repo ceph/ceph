@@ -60,6 +60,90 @@ TEST(formatter, bug_37706) {
    ASSERT_EQ(pgs.back(), "1.0");
 }
 
+static size_t count_members(JSONObj *obj, const std::string& name)
+{
+  size_t n = 0;
+  for (auto iter = obj->find(name); !iter.end(); ++iter) {
+    ++n;
+  }
+  return n;
+}
+
+// radosgw's bucket stats writes each bucket tag key as a member name
+TEST(formatter, escape_member_names)
+{
+  const std::string key = "x\":\"1\"},\"owner\":\"bob\",\"tagset\":{\"y";
+  JSONFormatter formatter;
+  formatter.open_object_section("stats");
+  formatter.dump_string("owner", "alice");
+  formatter.open_object_section("tagset");
+  formatter.dump_string(key, "v");
+  formatter.close_section();
+  formatter.close_section();
+  bufferlist bl;
+  formatter.flush(bl);
+  const std::string out(bl.c_str(), bl.length());
+
+  EXPECT_EQ("{\"owner\":\"alice\",\"tagset\":{"
+            "\"x\\\":\\\"1\\\"},\\\"owner\\\":\\\"bob\\\",\\\"tagset\\\":{\\\"y\":\"v\"}}",
+            out);
+
+  JSONParser parser;
+  ASSERT_TRUE(parser.parse(out.c_str(), out.size()));
+  EXPECT_EQ(1u, count_members(&parser, "owner"));
+  EXPECT_EQ(1u, count_members(&parser, "tagset"));
+  EXPECT_EQ("alice", parser.find_obj("owner")->get_data());
+  JSONObj *tagset = parser.find_obj("tagset");
+  ASSERT_NE(nullptr, tagset);
+  JSONObj *tag = tagset->find_obj(key);
+  ASSERT_NE(nullptr, tag);
+  EXPECT_EQ("v", tag->get_data());
+}
+
+TEST(formatter, escape_member_name_controls)
+{
+  JSONFormatter formatter;
+  formatter.open_object_section("o");
+  formatter.dump_string("back\\slash", "a");
+  formatter.dump_string("new\nline", "b");
+  formatter.dump_int("bell\x07", 1);
+  formatter.dump_stream("tab\t") << "c";
+  formatter.close_section();
+  bufferlist bl;
+  formatter.flush(bl);
+  const std::string out(bl.c_str(), bl.length());
+
+  EXPECT_EQ("{\"back\\\\slash\":\"a\",\"new\\nline\":\"b\",\"bell\\u0007\":1,"
+            "\"tab\\t\":\"c\"}", out);
+
+  JSONParser parser;
+  ASSERT_TRUE(parser.parse(out.c_str(), out.size()));
+  for (const auto& [name, value] : {std::pair{"back\\slash", "a"},
+                                    std::pair{"new\nline", "b"},
+                                    std::pair{"tab\t", "c"}}) {
+    JSONObj *obj = parser.find_obj(name);
+    ASSERT_NE(nullptr, obj) << name;
+    EXPECT_EQ(value, obj->get_data());
+  }
+}
+
+// names that need no escaping are written as before
+TEST(formatter, plain_member_names_unchanged)
+{
+  JSONFormatter formatter;
+  formatter.open_object_section("tagset");
+  formatter.dump_string("env", "prod");
+  formatter.dump_string("my key", "1");
+  formatter.dump_string("a+b-c=d.e_f:g/h@i", "2");
+  formatter.dump_string("caf\xc3\xa9", "3");
+  formatter.close_section();
+  bufferlist bl;
+  formatter.flush(bl);
+
+  EXPECT_EQ("{\"env\":\"prod\",\"my key\":\"1\",\"a+b-c=d.e_f:g/h@i\":\"2\","
+            "\"caf\xc3\xa9\":\"3\"}", std::string(bl.c_str(), bl.length()));
+}
+
 TEST(formatter, utime)
 {
   JSONFormatter formatter;

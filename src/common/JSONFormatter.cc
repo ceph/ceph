@@ -85,7 +85,8 @@ void JSONFormatter::print_name(std::string_view name)
     if (m_pretty) {
       ss << "    ";
     }
-    ss << "\"" << name << "\"";
+    // callers may pass data, such as a tag key, as a member name
+    ss << "\"" << json_stream_escaper(name) << "\"";
     if (m_pretty)
       ss << ": ";
     else
