@@ -877,12 +877,12 @@ struct UringReadWindow::Impl {
   unsigned qd;
   int64_t chunk_size;
   bool direct_io;
-  ResolveRead resolve;
   std::deque<std::unique_ptr<IoSlot>> inflight;
   unsigned pending_sqes = 0;
 
   bool nsfs;
   UringPersonality* personality;
+  ResolveRead resolve;
 
   Impl(const DoutPrefixProvider* dpp, optional_yield y, int fd, unsigned qd,
        int64_t chunk_size, bool direct_io, bool nsfs,

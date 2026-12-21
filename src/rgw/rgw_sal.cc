@@ -319,6 +319,10 @@ rgw::sal::Driver* DriverManager::init_raw_storage_provider(const DoutPrefixProvi
   } else if (cfg.store_name.compare("posix") == 0) {
 #ifdef WITH_RADOSGW_POSIX
     driver = newPOSIXDriver(cct);
+    if (driver == nullptr) {
+      ldpp_dout(dpp, 0) << "newPOSIXDriver() failed!" << dendl;
+      return driver;
+    }
 
     if (driver->initialize(cct, dpp) < 0) {
       delete driver;
@@ -330,6 +334,10 @@ rgw::sal::Driver* DriverManager::init_raw_storage_provider(const DoutPrefixProvi
   } else if (cfg.store_name.compare("nsfs") == 0) {
 #ifdef WITH_RADOSGW_NSFS
     driver = newNSFSDriver(cct, io_context);
+    if (driver == nullptr) {
+      ldpp_dout(dpp, 0) << "newNSFSDriver() failed!" << dendl;
+      return driver;
+    }
 
     if (driver->initialize(cct, dpp) < 0) {
       delete driver;
