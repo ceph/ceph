@@ -1548,7 +1548,11 @@ class Module(MgrModule, OrchestratorClientMixin):
                 int(flag in osd_flags)
             )
 
-        osd_devices = self.get('osd_map_crush')['devices']
+        dev_classes = {d['id']: d.get('class', '')
+                       for d in self.get('osd_map_crush')['devices']}
+        # mutable skips the api cache, which can miss metadata that the mgr
+        # loads after the osdmap that invalidated it
+        all_osd_metadata = self.get('osd_metadata', mutable=True)
         servers = self.get_service_list()
         for osd in osd_map['osds']:
             # id can be used to link osd metrics and metadata
@@ -1563,12 +1567,7 @@ class Module(MgrModule, OrchestratorClientMixin):
                 )
                 continue
 
-            dev_class = None
-            for osd_device in osd_devices:
-                if osd_device['id'] == id_:
-                    dev_class = osd_device.get('class', '')
-                    break
-
+            dev_class = dev_classes.get(id_)
             if dev_class is None:
                 self.log.info("OSD {0} is missing from CRUSH map, "
                               "skipping output".format(id_))
@@ -1577,7 +1576,7 @@ class Module(MgrModule, OrchestratorClientMixin):
             osd_version = servers.get((str(id_), 'osd'), ('', '', ''))
 
             # collect disk occupation metadata
-            osd_metadata = self.get_metadata("osd", str(id_))
+            osd_metadata = all_osd_metadata.get(str(id_))
             if osd_metadata is None:
                 continue
 
