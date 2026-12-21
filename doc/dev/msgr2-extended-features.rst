@@ -230,9 +230,9 @@ either runs out, or cannot tell the servers what a client has.
      - It is the same work as a variable set and runs out again.
    * - **A variable-length set in msgr2**
      - **Chosen**
-     - Negotiated by an unused msgr2 banner bit (2 of 64 are used), carried in
-       the banner before authentication, and invisible to every peer that does
-       not offer it. Sage proposed it in 2018.
+     - Negotiated by an unused msgr2 banner bit (6 of 64 are used or
+       reserved), carried in the banner before authentication, and invisible
+       to every peer that does not offer it. Sage proposed it in 2018.
 
 The chosen design keeps the OSDMap idea for one thing: where a pool requires a
 feature (pool migration, pools over zones), the requirement is computed from
@@ -274,18 +274,21 @@ worse than appending a set to the banner.
 Design: extended features in the msgr2 banner
 =============================================
 
-One unused msgr2 banner bit, ``EXTENDED_FEATURES`` (bit 2), switches the
-extension on. A peer that sets it appends its 64-bit feature word and a
-variable-length extended set to the banner it already sends. Nothing else on
-the wire changes: there are no new frame types, and the identification frames
-keep their layout.
+One unused msgr2 banner bit, ``EXTENDED_FEATURES`` (bit 4), switches the
+extension on. Bits 2 and 3 are taken by ``KEY_SHARE`` and ``KEY_UPDATE``
+(https://github.com/ceph/ceph/pull/74488) and bit 5 is kept for TLS; the
+extended feature registry (https://github.com/ceph/ceph/pull/75673) reserves
+all four in ``msgr.h``. A peer that sets it appends its 64-bit feature word
+and a variable-length extended set to the banner it already sends. Nothing
+else on the wire changes: there are no new frame types, and the identification
+frames keep their layout.
 
 ::
 
    "ceph v2\n"  __le16 payload_len
-   __le64 msgr2_supported    bit 2 = EXTENDED_FEATURES (never set in required)
+   __le64 msgr2_supported    bit 4 = EXTENDED_FEATURES (never set in required)
    __le64 msgr2_required
-   -- only if bit 2 is set --
+   -- only if bit 4 is set --
    __le64 features           the CEPH_FEATURE_* word it sends in CLIENT_IDENT
                              or SERVER_IDENT
    __le32 ext_len            bytes, a multiple of 8, at most 512
@@ -384,7 +387,7 @@ below.
      - errno 93; unpatched kernels log "mauth authentication failed: -93" (5.4:
        "auth method 'x' error -93"); a patched kernel prints the reason
    * - Older userspace over msgr2, missing an extended feature
-     - Refused at authentication, since its banner has no bit 2
+     - Refused at authentication, since its banner has no bit 4
      - "Permission denied"; the mon logs the reason
    * - Older userspace over msgr2, missing a 64-bit feature
      - Two strikes: identification is refused once, then its next
@@ -510,7 +513,7 @@ brought none of them back.
 Compatibility and upgrades
 ==========================
 
-Nothing changes for a peer that does not set bit 2. Everything below follows
+Nothing changes for a peer that does not set bit 4. Everything below follows
 from that.
 
 .. list-table::
@@ -534,14 +537,14 @@ from that.
      - msgr1 cannot carry them. ``rbd device map`` has defaulted to msgr2 since
        Tentacle; ``mount.ceph`` uses it with the new syntax.
    * - crimson
-     - Its own msgr2 mask, without bit 2
+     - Its own msgr2 mask, without bit 4
      - No extended features until it opts in (about 60 to 90 lines).
    * - Older userspace releases
      - A longer banner, which they ignore
      - Nothing, unless something is required: then they are refused at
        authentication in under a second.
    * - New clients and daemons against an older cluster
-     - Older mons and OSDs ignore bit 2 and the trailer, and set no bit 2
+     - Older mons and OSDs ignore bit 4 and the trailer, and set no bit 4
        themselves
      - Nothing. The client marks the peer as unable to exchange extended
        features and the connection runs as today. Tested with released mons
@@ -702,7 +705,7 @@ No risk found blocks the design. Most are rules to write down and keep testing.
      - Only mons in the quorum refuse at authentication.
    * - A flood of refused kernels fills the mon log.
      - Each refusal at ``debug_mon`` 10; one cluster-log line a minute.
-   * - Auth ``none`` gives no integrity, so a man in the middle can strip bit 2
+   * - Auth ``none`` gives no integrity, so a man in the middle can strip bit 4
        silently.
      - As today; document it. With cephx the strip is detected.
    * - The banner is readable before authentication, even in secure mode, so it
