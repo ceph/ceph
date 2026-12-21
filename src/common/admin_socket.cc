@@ -361,6 +361,20 @@ void AdminSocket::do_accept()
   }
   ldout(m_cct, 30) << "AdminSocket: finished accept" << dendl;
 
+  // one silent or stalled client must not block this thread, which also
+  // serves tell commands and shutdown
+  struct timeval timeout = {5, 0};
+  if (::setsockopt(connection_fd, SOL_SOCKET, SO_RCVTIMEO,
+                   (SOCKOPT_VAL_TYPE)&timeout, sizeof(timeout)) ||
+      ::setsockopt(connection_fd, SOL_SOCKET, SO_SNDTIMEO,
+                   (SOCKOPT_VAL_TYPE)&timeout, sizeof(timeout))) {
+    int err = ceph_sock_errno();
+    lderr(m_cct) << "AdminSocket: failed to set socket timeout: "
+                 << cpp_strerror(err) << dendl;
+    retry_sys_call(::compat_closesocket, connection_fd);
+    return;
+  }
+
   char cmd[1024];
   unsigned pos = 0;
   string c;
