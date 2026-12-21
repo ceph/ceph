@@ -41,7 +41,7 @@ Shards per failure domain
 full_ratio and backfillfull_ratio
    Ceph stops writes when an OSD reaches :confval:`mon_osd_full_ratio`, 0.95
    by default, and backfill stops when an OSD reaches
-   :confval:`mon_osd_backfillfull_ratio`, 0.90 by default. ``ceph osd dump`` shows
+   :confval:`mon_osd_backfillfull_ratio`. ``ceph osd dump`` shows
    the values in effect.
 
 Failure domains

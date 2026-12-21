@@ -1016,7 +1016,7 @@ form:
 
 This will set the update interval to two seconds. The score is recalculated
 only when the Monitors commit an update, and they normally commit at most once
-per :confval:`paxos_propose_interval` (1 second by default), so a smaller value
+per :confval:`paxos_propose_interval`, so a smaller value
 usually has no further effect.
 
 While the feature is turned off, the last calculated score will be preserved.

@@ -85,11 +85,11 @@ OSD #
 
 Target PGs per OSD
    200 suits most clusters. Beginning with the Umbrella release, it is the
-   default value of :confval:`mon_target_pg_per_osd`, the number of PG
+   value of :confval:`mon_target_pg_per_osd`, the number of PG
    replicas per OSD that the PG autoscaler aims for. Use 300 if the number of
    OSDs is expected to grow, by up to double, in the foreseeable future. The
    monitors refuse to create pools or to raise ``pg_num`` past
-   :confval:`mon_max_pg_per_osd` PG replicas per OSD, which is 500 by default
+   :confval:`mon_max_pg_per_osd` PG replicas per OSD
    beginning with the Umbrella release, and 250 in earlier releases.
 
 How the suggested PG count is calculated
@@ -118,7 +118,7 @@ size. CRUSH places PGs in proportion to OSD weight, so when OSD sizes vary,
 the number of PG replicas on each OSD varies with them, and the largest OSDs
 hold the most. Set :confval:`mon_max_pg_per_osd` generously enough to allow
 for them: an OSD refuses to create PGs beyond
-:confval:`osd_max_pg_per_osd_hard_ratio` (3 by default) times that value.
+:confval:`osd_max_pg_per_osd_hard_ratio` times that value.
 
 The generated commands
 ======================

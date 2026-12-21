@@ -328,11 +328,11 @@ No Free Drive Space
 If an OSD is full, Ceph prevents data loss by ensuring that no new data is
 written to the OSD. In a properly running cluster, health checks are raised
 when the cluster's OSDs and pools approach certain "fullness" ratios. The
-``mon_osd_full_ratio`` threshold defaults to ``0.95`` (or 95% of capacity):
+:confval:`mon_osd_full_ratio` threshold (95% of capacity):
 this is the point above which clients are prevented from writing data. The
-``mon_osd_backfillfull_ratio`` threshold defaults to ``0.90`` (or 90% of
+:confval:`mon_osd_backfillfull_ratio` threshold (90% of
 capacity): this is the point above which backfills will not start. The
-``mon_osd_nearfull_ratio`` threshold defaults to ``0.85`` (or 85% of capacity):
+:confval:`mon_osd_nearfull_ratio` threshold (85% of capacity):
 this is the point at which it raises the ``OSD_NEARFULL`` health check.
 
 OSDs within a cluster will vary in how much data is allocated to them by Ceph.
@@ -707,7 +707,7 @@ Blocked Requests or Slow Requests
 
 When a ``ceph-osd`` daemon is slow to respond to a request, the cluster log
 receives messages reporting ops that are taking too long. The warning threshold
-defaults to 30 seconds and is configurable via the ``osd_op_complaint_time``
+is configurable via :confval:`osd_op_complaint_time`
 setting.
 
 Legacy versions of Ceph complain about ``old requests``::
@@ -811,7 +811,7 @@ response includes:
 - ``size``: maximum ops retained (= :confval:`osd_op_history_size`,
   default 20)
 - ``duration``: retention window in seconds (=
-  :confval:`osd_op_history_duration`, default 600)
+  :confval:`osd_op_history_duration`)
 - ``ops``: array of operation objects
 
 The OSD retains ops from the last 600 seconds or up to 20 operations,
@@ -827,9 +827,8 @@ Run a command of the following form:
    ceph daemon osd.<id> dump_historic_slow_ops [filterstr]
 
 Use this when you want to filter for operations whose ``duration``
-meets or exceeds :confval:`osd_op_history_slow_op_threshold` (default
-10.0 seconds). The OSD retains up to
-:confval:`osd_op_history_slow_op_size` (default 20) such operations.
+meets or exceeds :confval:`osd_op_history_slow_op_threshold`. The OSD retains up to
+:confval:`osd_op_history_slow_op_size` such operations.
 If passed, the ``filterstr`` argument filters results by client IP address.
 
 .. note::

@@ -79,9 +79,9 @@ protocol is used:
 
 Similarly, two options control whether IPv4 and IPv6 addresses are used:
 
-* :confval:`ms_bind_ipv4` [default: true] controls whether a daemon binds
+* :confval:`ms_bind_ipv4` controls whether a daemon binds
   to an IPv4 address
-* :confval:`ms_bind_ipv6` [default: false] controls whether a daemon binds
+* :confval:`ms_bind_ipv6` controls whether a daemon binds
   to an IPv6 address
 
 Connection modes
