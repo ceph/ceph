@@ -1,0 +1,151 @@
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab
+
+#include <map>
+#include <string>
+
+#include "common/ceph_context.h"
+#include "auth/Auth.h"
+#include "auth/KeyRing.h"
+#include "auth/cephx/CephxKeyServer.h"
+#include "global/global_context.h"
+#include "include/encoding.h"
+#include "mon/MgrProxyCaps.h"
+#include "mon/MonCap.h"
+#include "mon/MonCommand.h"
+
+#include "gtest/gtest.h"
+
+using std::map;
+using std::string;
+
+namespace {
+
+const MonCommand py_read{"balancer status", "", "mgr", "r",
+                         MonCommand::FLAG_MGR};
+const MonCommand py_write{"balancer mode", "", "mgr", "w",
+                          MonCommand::FLAG_MGR};
+// a built-in manager command published under service "mgr"
+const MonCommand builtin_read{"device ls", "", "mgr", "r",
+                              MonCommand::FLAG_MGR};
+
+class MgrProxyCaps : public ::testing::Test {
+protected:
+  KeyRing keyring;
+  KeyServer keys{g_ceph_context, &keyring};
+  EntityName name;
+  entity_addr_t addr;
+
+  void SetUp() override {
+    name.from_str("client.foo");
+    addr.parse("10.1.2.3");
+  }
+
+  // the client's entity in the auth database, with this mgr cap ("" = none)
+  void set_mgr_caps(const string& mgr) {
+    EntityAuth auth;
+    if (!mgr.empty()) {
+      ceph::encode(mgr, auth.caps["mgr"]);
+    }
+    keys.add_auth(name, auth);
+  }
+
+  bool capable(const string& mon, const MonCommand& cmd,
+               const entity_addr_t& from) {
+    MonCap mon_caps;
+    EXPECT_TRUE(mon_caps.parse(mon, nullptr)) << mon;
+    return mgr_proxy_capable(g_ceph_context, keys, name, mon_caps, cmd,
+                             cmd.cmdstring, {}, from);
+  }
+  bool capable(const string& mon, const MonCommand& cmd) {
+    return capable(mon, cmd, addr);
+  }
+};
+
+} // anonymous namespace
+
+TEST_F(MgrProxyCaps, BlanketMonGrantNeedsTheMgrCap) {
+  // not in the auth database
+  ASSERT_FALSE(capable("allow r", py_read));
+
+  set_mgr_caps("");
+  for (const char *mon : {"allow r", "allow rw", "allow rwx",
+                          "allow r fsname=a", "allow r network 10.0.0.0/8",
+                          "profile read-only", "profile read-write",
+                          "allow r, allow service osd r"}) {
+    ASSERT_FALSE(capable(mon, py_read)) << mon;
+    ASSERT_FALSE(capable(mon, builtin_read)) << mon;
+  }
+
+  set_mgr_caps("allow r");
+  ASSERT_TRUE(capable("allow r", py_read));
+  ASSERT_TRUE(capable("allow r", builtin_read));
+  ASSERT_TRUE(capable("profile read-only", py_read));
+  ASSERT_FALSE(capable("allow rw", py_write));
+
+  set_mgr_caps("allow rw");
+  ASSERT_TRUE(capable("allow rw", py_write));
+
+  set_mgr_caps("allow *");
+  ASSERT_TRUE(capable("allow rw", py_write));
+}
+
+TEST_F(MgrProxyCaps, ExplicitMonGrantIsEnough) {
+  set_mgr_caps("");
+  ASSERT_TRUE(capable("allow *", py_write));
+  ASSERT_TRUE(capable("profile mgr", py_write));
+  ASSERT_TRUE(capable("allow service mon r, allow service mgr r", py_read));
+  ASSERT_TRUE(capable("allow command \"balancer status\"", py_read));
+  // the explicit grant must allow the bits itself
+  ASSERT_FALSE(capable("allow service mgr r, allow rw", py_write));
+  ASSERT_TRUE(capable("allow service mgr r, allow rw", py_read));
+
+  // not even in the auth database
+  name.from_str("client.bar");
+  ASSERT_TRUE(capable("allow service mgr r", py_read));
+  ASSERT_FALSE(capable("allow r", py_read));
+}
+
+TEST_F(MgrProxyCaps, MgrCapAsTheManagerChecksIt) {
+  // a module's command is service "py", a built-in one service "mgr"
+  set_mgr_caps("allow service py r");
+  ASSERT_TRUE(capable("allow r", py_read));
+  ASSERT_FALSE(capable("allow r", builtin_read));
+  set_mgr_caps("allow service mgr r");
+  ASSERT_FALSE(capable("allow r", py_read));
+  ASSERT_TRUE(capable("allow r", builtin_read));
+
+  // a command grant applies to its own command only
+  set_mgr_caps("allow command \"balancer status\"");
+  ASSERT_TRUE(capable("allow r", py_read));
+  ASSERT_FALSE(capable("allow rw", py_write));
+
+  // the module serving a command is not known here: grants limited to a
+  // module, as the rbd profiles are, do not count
+  for (const char *mgr : {"allow module balancer r", "profile rbd",
+                          "profile rbd pool=a", "profile rbd-read-only"}) {
+    set_mgr_caps(mgr);
+    ASSERT_FALSE(capable("allow r", py_read)) << mgr;
+  }
+
+  // a network-limited manager grant, from the client's address
+  set_mgr_caps("allow r network 10.0.0.0/8");
+  ASSERT_TRUE(capable("allow r", py_read));
+  entity_addr_t elsewhere;
+  elsewhere.parse("192.168.1.1");
+  ASSERT_FALSE(capable("allow r", py_read, elsewhere));
+}
+
+TEST_F(MgrProxyCaps, MgrCapIsReadForEachCommand) {
+  set_mgr_caps("allow r");
+  ASSERT_TRUE(capable("allow r", py_read));
+  set_mgr_caps("");
+  ASSERT_FALSE(capable("allow r", py_read));
+  set_mgr_caps("allow r");
+  ASSERT_TRUE(capable("allow r", py_read));
+}
+
+TEST_F(MgrProxyCaps, UnparsableMgrCapAllowsNothing) {
+  set_mgr_caps("allow bogus");
+  ASSERT_FALSE(capable("allow r", py_read));
+}

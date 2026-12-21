@@ -1,0 +1,27 @@
+release-notes:
+  section:
+    mon:
+      notes:
+        - |
+          A Manager command that a client sends to a Monitor, which forwards it
+          to the Manager, now also needs the client's `mgr` cap when the
+          client's `mon` cap allows the command only through a blanket grant. A
+          blanket grant names no service, command or profile (`allow r`,
+          `allow rw`, `allow rwx`, also with `fsname=` or `network`). The
+          `read-only` and `read-write` profiles count as blanket grants. Without
+          a `mgr` cap that allows it, as the Manager would check it, the command
+          is refused with `EACCES`.
+
+          This applies to the commands a Monitor forwards under service `mgr`:
+          those of the Manager modules and the built-in `config show` and
+          `device` commands. For a command sent to a Monitor, a `mgr` grant
+          limited to one module (`allow module`, `profile rbd`) does not count.
+          Send such commands to the Manager, as the `ceph` and `rbd`
+          command-line tools do.
+
+          A `mon` grant that names service `mgr` or the command, `profile mgr`
+          and `allow *` are enough as before, so commands that Manager modules
+          send through a Monitor are unaffected. The built-in `pg`, `osd` and
+          `service` commands are unchanged: they report statistics or change OSD
+          and PG state that the same `mon` grant already reads or changes
+          through the Monitor's own commands.

@@ -8,6 +8,7 @@ set(lib_mon_srcs
   CommandHandler.cc
   FSCommands.cc
   MgrMonitor.cc
+  MgrProxyCaps.cc
   MgrStatMonitor.cc
   Monitor.cc
   MonitorBackup.cc

@@ -92,6 +92,7 @@
 #include "LogMonitor.h"
 #include "AuthMonitor.h"
 #include "MgrMonitor.h"
+#include "MgrProxyCaps.h"
 #include "MgrStatMonitor.h"
 #include "ConfigMonitor.h"
 #include "KVMonitor.h"
@@ -3760,15 +3761,28 @@ void Monitor::handle_command(MonOpRequestRef op)
     return;
   }
 
-  if (!_allowed_command(session, service, prefix, cmdmap,
-                        param_str_map, mon_cmd)) {
+  bool allowed = _allowed_command(session, service, prefix, cmdmap,
+                                  param_str_map, mon_cmd);
+  string denied = "access denied";
+  // the manager runs a command forwarded to it on this monitor's session,
+  // so the client's manager cap is checked here
+  if (allowed && mon_cmd->is_mgr() && service == "mgr" &&
+      !mgr_proxy_capable(g_ceph_context, *this, session->entity_name,
+                         session->caps, *mon_cmd, prefix, param_str_map,
+                         session->get_peer_socket_addr())) {
+    allowed = false;
+    denied = "access denied: does your client key have mgr caps? See "
+             "http://docs.ceph.com/en/latest/mgr/administrator/"
+             "#client-authentication";
+  }
+  if (!allowed) {
     dout(1) << __func__ << " access denied" << dendl;
     if (prefix != "config set" && prefix != "config-key set")
       (cmd_is_rw ? audit_clog->info() : audit_clog->debug())
         << "from='" << session->name << " " << session->addrs << "' "
         << "entity='" << session->entity_name << "' "
         << "cmd=" << m->cmd << ":  access denied";
-    reply_command(op, -EACCES, "access denied", 0);
+    reply_command(op, -EACCES, denied, 0);
     return;
   }
 

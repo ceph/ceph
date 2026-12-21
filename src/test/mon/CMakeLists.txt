@@ -33,6 +33,14 @@ add_executable(unittest_mon_moncap
 add_ceph_unittest(unittest_mon_moncap)
 target_link_libraries(unittest_mon_moncap mon global)
 
+# unittest_mon_mgr_proxy_caps
+add_executable(unittest_mon_mgr_proxy_caps
+  test_mgr_proxy_caps.cc
+  $<TARGET_OBJECTS:unit-main>
+  )
+add_ceph_unittest(unittest_mon_mgr_proxy_caps)
+target_link_libraries(unittest_mon_mgr_proxy_caps mon global)
+
 # unittest_mon_map
 add_executable(unittest_mon_monmap
   MonMap.cc
