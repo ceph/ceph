@@ -685,13 +685,7 @@ void MetricAggregator::remove_metrics_for_rank(const entity_inst_t &client,
     auto &p = rank_it->second;
     dout(20) << ": rank=" << rank << " has " << p.size() << " connected"
              << " client(s)" << dendl;
-    auto crpair = std::make_pair(client, rank);
-    auto perf_it = client_perf_counters.find(crpair);
-    if (perf_it != client_perf_counters.end()) {
-      m_cct->get_perfcounters_collection()->remove(perf_it->second);
-      delete perf_it->second;
-      client_perf_counters.erase(perf_it);
-    } else {
+    if (!remove_client_perf_counters(client, rank)) {
       dout(5) << ": missing perf counters for client=" << client
               << " rank=" << rank << dendl;
     }
