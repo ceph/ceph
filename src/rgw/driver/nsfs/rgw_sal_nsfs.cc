@@ -8438,9 +8438,23 @@ int NSFSBucket::list(const DoutPrefixProvider* dpp, ListParams& params,
 
 int count{0};
 bool in_prefix{false};
-// Names in the cache are in OID format
+/* A name in the cache is an index key's name:  it carries the
+ * namespace, and the instance is the other half of the cache's key
+ * (BucketCache::concat_key()).  Not rgw_obj_key::get_oid(), which puts
+ * the instance in the name.
+ *
+ * A listing of versions resumes after the version it is given, the last
+ * row of the page before.  Given a key alone, as a listing of objects
+ * is, it resumes after the key and every version of it. */
 rgw_obj_key marker_key(params.marker);
-params.marker = marker_key.get_oid();
+rgw_obj_index_key marker_index;
+marker_key.get_index_key(&marker_index);
+const bool version_marker = params.list_versions && !marker_key.empty() &&
+  marker_key.have_instance();
+const std::string seek = version_marker
+  ? nsfs::BucketCache::concat_key(marker_index)
+  : marker_index.name;
+params.marker = marker_index.name;
 {
   rgw_obj_key key(params.prefix);
   params.prefix = key.name;
@@ -8451,7 +8465,7 @@ if (max <= 0) {
 
   //params.list_versions
   int ret = driver->get_bucket_cache()->list_bucket(
-    dpp, y, this, params.marker.name, [&](const rgw_bucket_dir_entry& bde) -> bool
+    dpp, y, this, seek, [&](const rgw_bucket_dir_entry& bde) -> bool
       {
 	std::string ns;
 	// bde.key can be encoded with the namespace.  Decode it here
@@ -8463,7 +8477,9 @@ if (max <= 0) {
           // Namespace must match
           return true;
         }
-        if (!marker_key.empty() && marker_key == bde_key.name) {
+        if (!marker_key.empty() && (bde_key.name == marker_key.name) &&
+	    (!version_marker ||
+	     (bde_key.instance == marker_key.instance))) {
 	  // Skip marker
 	  return true;
 	}
@@ -8491,6 +8507,11 @@ if (max <= 0) {
           auto delim_pos = bde_key.name.find(params.delim, params.prefix.size());
           if (delim_pos == std::string_view::npos) {
 	    // Straight prefix match
+	    if (count >= max) {
+	      // The page ended with a common prefix;  this is the next one's
+	      results.is_truncated = true;
+	      return false;
+	    }
             results.next_marker.set(bde.key);
             results.objs.push_back(bde);
 	    count++;
@@ -8500,20 +8521,26 @@ if (max <= 0) {
 	    }
 	    return true;
 	  }
-          results.next_marker =
+          const std::string prefix_key =
               bde_key.name.substr(0, delim_pos + params.delim.length());
-          if (!results.common_prefixes.contains(results.next_marker.name)) {
-            results.common_prefixes[results.next_marker.name] = true;
-            count++; // Count will be checked when we exit prefix
-            if (in_prefix) {
-              // We've hit the next prefix entry.  Check count
-              if (count >= max) {
-                results.is_truncated = true;
-                // Time to stop
-                return false;
-	      }
-            }
+          if (marker_key.name == prefix_key) {
+            // Skip marker:  the page before ended with this prefix
+            in_prefix = true;
+            return true;
           }
+          if (!results.common_prefixes.contains(prefix_key)) {
+            if (count >= max) {
+              // The page is full, and this prefix is the next one's.  A
+              // page ends here, at the first row past its last prefix,
+              // and not at the prefix, so that it is truncated only if
+              // something follows.
+              results.is_truncated = true;
+              return false;
+            }
+            results.common_prefixes[prefix_key] = true;
+            count++;
+          }
+          results.next_marker = prefix_key;
           in_prefix = true;
           return true;
         }
@@ -8533,8 +8560,9 @@ if (max <= 0) {
           }
           std::string prefix_key =
               bde_key.name.substr(0, delim_pos + params.delim.length());
-          if (!marker_key.empty() && marker_key == prefix_key) {
-            // Skip marker
+          if (marker_key.name == prefix_key) {
+            // Skip marker, which a listing of versions gives back with
+            // the version "null"
             return true;
           }
 	  std::string decoded_key;

@@ -9955,6 +9955,199 @@ static std::map<std::string, bool> listed_versions(rgw::sal::Bucket* bucket,
   return out;
 }
 
+/* A listing of versions, a page at a time:  each page's marker is the last
+ * row of the page before, key and version. */
+static void walk_versions(rgw::sal::Bucket* bucket,
+			  const DoutPrefixProvider* dpp, int max,
+			  std::vector<std::string>& rows,
+			  bool as_a_client = false)
+{
+  rgw::sal::Bucket::ListParams params;
+  params.list_versions = true;
+  for (int page = 0; page < 1000; ++page) {
+    rgw::sal::Bucket::ListResults results;
+    ASSERT_EQ(bucket->list(dpp, params, max, results, null_yield), 0);
+    ASSERT_LE(results.objs.size(), static_cast<size_t>(max));
+    for (const auto& e : results.objs) {
+      const rgw_obj_key key{e.key};
+      rows.push_back(fmt::format("{} [{}]", key.name, key.instance));
+    }
+    if (!results.is_truncated) {
+      return;
+    }
+    ASSERT_FALSE(results.objs.empty());
+    params.marker = results.next_marker;
+    if (as_a_client && params.marker.instance.empty()) {
+      /* NextVersionIdMarker for a row without a version */
+      params.marker.instance = "null";
+    }
+  }
+  FAIL() << "the listing has no last page";
+}
+
+/* A page of versions starts at the row after its marker, whatever the
+ * page's size and whichever walk of the cache serves it:  the pages are
+ * the listing taken whole, in its order.  The rows are a null version
+ * under later ones, a delete marker, and a key the index escapes. */
+TEST_F(NSFSBucketTest, APagedListingOfVersionsResumesAfterItsMarker)
+{
+  put_object(driver.get(), bucket.get(), env->dpp, acl_owner, "a/first",
+	     "before versioning", "text/plain");
+  bucket->get_info().flags |= BUCKET_VERSIONED;
+  ASSERT_EQ(bucket->put_info(env->dpp, false, real_time(), null_yield), 0);
+  const std::vector<std::string> keys{"_under", "a/first", "b", "c/d", "c/e"};
+  for (int round = 0; round < 3; ++round) {
+    for (const auto& key : keys) {
+      put_object(driver.get(), bucket.get(), env->dpp, acl_owner, key,
+		 fmt::format("round {}", round), "text/plain");
+    }
+  }
+  {
+    auto obj = bucket->get_object(rgw_obj_key("b"));
+    auto del = obj->get_delete_op(rgw::sal::no_authenticated_user);
+    del->params.versioning_status = bucket->get_info().versioning_status();
+    ASSERT_EQ(del->delete_obj(env->dpp, null_yield, 0), 0);
+  }
+  const size_t expected = 1 + 3 * keys.size() + 1;
+
+  for (const char* revalidate : {"true", "false"}) {
+    SCOPED_TRACE(fmt::format("rgw_nsfs_listing_revalidate={}", revalidate));
+    ConfSetting setting("rgw_nsfs_listing_revalidate", revalidate);
+    std::vector<std::string> whole;
+    ASSERT_NO_FATAL_FAILURE(walk_versions(bucket.get(), env->dpp, 1000,
+					  whole));
+    ASSERT_EQ(whole.size(), expected);
+    EXPECT_EQ(std::set<std::string>(whole.begin(), whole.end()).size(),
+	      expected);
+    EXPECT_EQ(std::count(whole.begin(), whole.end(), "a/first [null]"), 1);
+    for (const int max : {1, 2, 3, 5, 16, 17, 18}) {
+      SCOPED_TRACE(fmt::format("{} rows a page", max));
+      std::vector<std::string> paged;
+      ASSERT_NO_FATAL_FAILURE(walk_versions(bucket.get(), env->dpp, max,
+					    paged));
+      EXPECT_EQ(paged, whole);
+    }
+  }
+}
+
+/* Given a key and no version, a listing of versions resumes after the
+ * key's last version. */
+TEST_F(NSFSBucketTest, AListingOfVersionsResumesAfterAKeyGivenAlone)
+{
+  bucket->get_info().flags |= BUCKET_VERSIONED;
+  ASSERT_EQ(bucket->put_info(env->dpp, false, real_time(), null_yield), 0);
+  for (int round = 0; round < 2; ++round) {
+    for (const char* key : {"a", "b", "c"}) {
+      put_object(driver.get(), bucket.get(), env->dpp, acl_owner, key,
+		 fmt::format("round {}", round), "text/plain");
+    }
+  }
+  rgw::sal::Bucket::ListParams params;
+  params.list_versions = true;
+  params.marker = rgw_obj_key("b");
+  rgw::sal::Bucket::ListResults results;
+  ASSERT_EQ(bucket->list(env->dpp, params, 1000, results, null_yield), 0);
+  ASSERT_EQ(results.objs.size(), 2u);
+  EXPECT_EQ(results.objs[0].key.name, "c");
+  EXPECT_EQ(results.objs[1].key.name, "c");
+  EXPECT_NE(results.objs[0].key.instance, results.objs[1].key.instance);
+}
+
+/* An unversioned bucket's objects are null versions:  a client listing
+ * its versions is given "null" as each page's version marker, and gives
+ * it back. */
+TEST_F(NSFSBucketTest, AnUnversionedBucketsVersionsPageByTheNullVersion)
+{
+  const std::vector<std::string> keys{"k1", "k2", "k3"};
+  for (const auto& key : keys) {
+    put_object(driver.get(), bucket.get(), env->dpp, acl_owner, key, "body",
+	       "text/plain");
+  }
+  for (const int max : {1, 2, 3}) {
+    SCOPED_TRACE(fmt::format("{} rows a page", max));
+    std::vector<std::string> paged;
+    ASSERT_NO_FATAL_FAILURE(walk_versions(bucket.get(), env->dpp, max, paged,
+					  true));
+    ASSERT_EQ(paged.size(), keys.size());
+    for (size_t i = 0; i < keys.size(); ++i) {
+      EXPECT_TRUE(paged[i].starts_with(keys[i] + " [")) << paged[i];
+    }
+  }
+}
+
+/* A listing under a delimiter, a page at a time:  objects and common
+ * prefixes, sorted.  A page's marker is its last row or prefix;  a client
+ * listing versions gives back "null" for one without a version. */
+static void walk_delimited(rgw::sal::Bucket* bucket,
+			   const DoutPrefixProvider* dpp, bool versions,
+			   const std::string& prefix, int max,
+			   std::vector<std::string>& rows)
+{
+  rgw::sal::Bucket::ListParams params;
+  params.list_versions = versions;
+  params.delim = "/";
+  for (int page = 0; page < 1000; ++page) {
+    params.prefix = prefix;
+    rgw::sal::Bucket::ListResults results;
+    ASSERT_EQ(bucket->list(dpp, params, max, results, null_yield), 0);
+    for (const auto& e : results.objs) {
+      const rgw_obj_key key{e.key};
+      rows.push_back(fmt::format("{} [{}]", key.name, key.instance));
+    }
+    for (const auto& [common, unused] : results.common_prefixes) {
+      rows.push_back(fmt::format("{} (prefix)", common));
+    }
+    if (!results.is_truncated) {
+      std::sort(rows.begin(), rows.end());
+      return;
+    }
+    ASSERT_FALSE(results.objs.empty() && results.common_prefixes.empty());
+    params.marker = results.next_marker;
+    if (versions && params.marker.instance.empty()) {
+      params.marker.instance = "null";
+    }
+  }
+  FAIL() << "the listing has no last page";
+}
+
+/* A common prefix is listed once, on the page it ends or begins, with or
+ * without a prefix to list under, for objects and for versions. */
+TEST_F(NSFSBucketTest, APagedListingUnderADelimiterGivesEachPrefixOnce)
+{
+  bucket->get_info().flags |= BUCKET_VERSIONED;
+  ASSERT_EQ(bucket->put_info(env->dpp, false, real_time(), null_yield), 0);
+  for (int round = 0; round < 2; ++round) {
+    for (const char* key : {"a", "p/a/1", "p/a/2", "p/b/1", "p/c/1", "p/d",
+			    "p/e/1", "p/f", "q/1", "r"}) {
+      put_object(driver.get(), bucket.get(), env->dpp, acl_owner, key,
+		 fmt::format("round {}", round), "text/plain");
+    }
+  }
+  for (const char* revalidate : {"true", "false"}) {
+    ConfSetting setting("rgw_nsfs_listing_revalidate", revalidate);
+    for (const bool versions : {false, true}) {
+      for (const char* prefix : {"", "p/"}) {
+	std::vector<std::string> whole;
+	ASSERT_NO_FATAL_FAILURE(walk_delimited(bucket.get(), env->dpp,
+					       versions, prefix, 1000, whole));
+	const size_t objects = 2;
+	const size_t prefixes = *prefix ? 4 : 2;
+	ASSERT_EQ(whole.size(), objects * (versions ? 2 : 1) + prefixes);
+	for (const int max : {1, 2, 3, 4, 5, 6, 7, 8}) {
+	  SCOPED_TRACE(fmt::format(
+	    "revalidate={} versions={} prefix='{}', {} rows a page",
+	    revalidate, versions, prefix, max));
+	  std::vector<std::string> paged;
+	  ASSERT_NO_FATAL_FAILURE(walk_delimited(bucket.get(), env->dpp,
+						 versions, prefix, max,
+						 paged));
+	  EXPECT_EQ(paged, whole);
+	}
+      }
+    }
+  }
+}
+
 /* ------------------------------------------------------------------ *
  * The gate on a bucket not taken over (DECISIONS.md 2026-10-21).
  *
