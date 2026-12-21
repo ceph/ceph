@@ -64,6 +64,28 @@ TEST(Option, parse)
   }
 }
 
+TEST(Option, parse_millisecs)
+{
+  auto opt = Option{"foo", Option::TYPE_MILLISECS, Option::LEVEL_ADVANCED}
+    .set_default(42);
+  for (const auto& [text, ms] : std::vector<std::pair<string, unsigned>>{
+         {"0", 0}, {"250", 250}, {" 250", 250}, {"250ms", 250},
+         {"250 ms", 250}, {"250ms ", 250}}) {
+    Option::value_t parsed_val;
+    std::string err;
+    ASSERT_EQ(0, opt.parse_value(text, &parsed_val, &err)) << text;
+    ASSERT_EQ(Option::value_t{std::chrono::milliseconds{ms}}, parsed_val)
+      << text;
+  }
+  // these used to parse as their leading digits, or wrap below zero
+  for (const string text : {"5s", "1.5", "-1", "+5", "", "ms", "5 min",
+                            "99999999999999999999"}) {
+    Option::value_t parsed_val;
+    std::string err;
+    ASSERT_EQ(-EINVAL, opt.parse_value(text, &parsed_val, &err)) << text;
+  }
+}
+
 /*
  * Local Variables:
  * compile-command: "cd ../../../build ;
