@@ -4256,6 +4256,28 @@ int RGWRados::rewrite_obj(RGWBucketInfo& dest_bucket_info, const rgw_obj& src_ob
     }
   }
 
+  // rewrite in the object's own storage class (e.g. one it was transitioned
+  // to), not the bucket's default. an object without one keeps the default
+  // rule's class. a legacy bucket has no placement rule of its own, and uses
+  // the zonegroup's default
+  std::string storage_class;
+  if (auto i = attrset.find(RGW_ATTR_STORAGE_CLASS); i != attrset.end()) {
+    storage_class = i->second.to_str();
+  }
+  const rgw_placement_rule& default_rule =
+      dest_bucket_info.placement_rule.name.empty()
+          ? svc.zone->get_zonegroup().default_placement
+          : dest_bucket_info.placement_rule;
+  const rgw_placement_rule placement_rule{default_rule, storage_class};
+  // a storage class that isn't in the zone's placement (e.g. synced from a
+  // zone that has it) has no pool: its data would go to the standard pool,
+  // labeled with the class
+  if (!svc.zone->get_zone_params().valid_placement(placement_rule)) {
+    return skip("its storage class " + placement_rule.get_storage_class() +
+                    " isn't in the zone's placement " + placement_rule.name,
+                -EINVAL);
+  }
+
   attrset.erase(RGW_ATTR_ID_TAG);
   attrset.erase(RGW_ATTR_TAIL_TAG);
   attrset.erase(RGW_ATTR_STORAGE_CLASS);
@@ -4301,15 +4323,14 @@ int RGWRados::rewrite_obj(RGWBucketInfo& dest_bucket_info, const rgw_obj& src_ob
 
   // no olh epoch: the version isn't relinked, which would make it current
   // (epoch 0 is taken as now) or move it among the other versions. not
-  // logged: the rewrite keeps the data and mtime and only changes this
-  // zone's copy (its placement and storage class), so the other zones have
-  // nothing to sync; each zone rewrites its own copy
+  // logged: the rewrite keeps the data, mtime and storage class and only
+  // changes how this zone stores its copy, so the other zones have nothing
+  // to sync; each zone rewrites its own copy
   bool canceled = false;
-  ret = copy_obj_data(octx, owner, dest_bucket_info,
-                      dest_bucket_info.placement_rule,
-                      read_op, obj_size - 1, dest_obj, NULL, mtime,
-                      attrset, std::nullopt, real_time(), NULL, NULL, NULL,
-                      NULL, dpp, y, 0, false /* log_op */, &canceled,
+  ret = copy_obj_data(octx, owner, dest_bucket_info, placement_rule, read_op,
+                      obj_size - 1, dest_obj, NULL, mtime, attrset,
+                      std::nullopt, real_time(), NULL, NULL, NULL, NULL, dpp, y,
+                      0, false /* log_op */, &canceled,
                       id_tag.length() ? &id_tag : nullptr);
   if (ret < 0) {
     return ret;

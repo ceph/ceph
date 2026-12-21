@@ -20,3 +20,10 @@ release-notes:
           If refreshing a rewritten version's listing entry fails (OSDs without the
           updated cls_rgw, or an error), listings show its old metadata, e.g. its
           storage class, until it is rewritten again.
+        - |
+          `radosgw-admin object rewrite` and `bucket rewrite` keep an
+          object's storage class, e.g. one it was transitioned to, instead of moving
+          it to the bucket's default one. An object whose storage class isn't in the
+          zone's placement, e.g. one synced from a zone that defines a storage class
+          this zone doesn't, isn't rewritten (EINVAL); `bucket rewrite` reports it
+          as `Skipped` with a reason.

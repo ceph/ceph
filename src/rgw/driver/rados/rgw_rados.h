@@ -1201,12 +1201,13 @@ public:
 
   D3nDataCache* d3n_data_cache{nullptr};
 
-  // rewrites a version of the object in place, or its current version if obj
-  // has no instance. the version isn't relinked, so it keeps its place among
-  // the other versions; its bucket listing entry is refreshed instead. the
-  // rewrite isn't logged for multisite sync. an object that can't be
-  // rewritten (cloud tiered or temporarily restored: EOPNOTSUPP; versioned
-  // in a bucket that isn't: EINVAL) is refused with *skip_reason set
+  // rewrites a version of the object in place, in its own storage class, or
+  // its current version if obj has no instance. the version isn't relinked,
+  // so it keeps its place among the other versions; its bucket listing entry
+  // is refreshed instead. the rewrite isn't logged for multisite sync. an
+  // object that can't be rewritten (cloud tiered or temporarily restored:
+  // EOPNOTSUPP; versioned in a bucket that isn't, or in a storage class that
+  // isn't in the zone: EINVAL) is refused with *skip_reason set
   int rewrite_obj(RGWBucketInfo& dest_bucket_info, const rgw_obj& obj,
                   const DoutPrefixProvider *dpp, optional_yield y,
                   std::string* skip_reason = nullptr);

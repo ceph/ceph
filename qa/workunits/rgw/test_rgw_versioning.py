@@ -71,6 +71,29 @@ def version_tag(bucket_name, key, version_id='null'):
     # other attrs are dumped as raw bytes, which may not be utf-8
     return json.loads(out.decode('utf-8', errors='replace'), strict=False)['tag']
 
+def storage_class_pool(storage_class):
+    """ the data pool of a storage class of the default placement """
+    zone = json.loads(exec_cmd('radosgw-admin zone get'))
+    for p in zone.get('placement_pools', []):
+        if p['key'] == 'default-placement':
+            classes = p.get('val', {}).get('storage_classes', {})
+            return classes.get(storage_class, {}).get('data_pool')
+    return None
+
+def version_placement(bucket_name, key, version_id='null'):
+    """ the storage class attr, the tail placement rule and the tail prefix of
+    a version of the key """
+    out = exec_cmd(f'radosgw-admin object stat --bucket {bucket_name} '
+                   f'--object {key} --object-version {version_id}')
+    stat = json.loads(out.decode('utf-8', errors='replace'), strict=False)
+    manifest = stat['manifest']
+    return (stat['attrs'].get('user.rgw.storage_class'),
+            manifest['tail_placement']['placement_rule'], manifest['prefix'])
+
+def pool_has_prefix(pool, prefix):
+    """ whether the pool has a rados object with the tail prefix """
+    return any(prefix in o for o in exec_cmd(f'rados -p {pool} ls').decode().split())
+
 def bucket_rewrite(bucket_name):
     """ runs bucket rewrite, checks that it rewrote every entry but the delete
     markers, and returns the (name, instance) of each rewritten entry """
@@ -854,14 +877,10 @@ def main():
                 assert list_entry[field] == before[v][field], \
                   f'rewrite of {v} changed the {field} of its list entry from ' \
                   f'{before[v][field]} to {list_entry[field]}'
-        # a plain rewrite moves a version to the default storage class, if the
-        # zone has another one (the rgw/verify suite does)
-        zonegroup = json.loads(exec_cmd('radosgw-admin zonegroup get'))
-        classes = {c for t in zonegroup['placement_targets']
-                   if t['name'] == 'default-placement'
-                   for c in t.get('storage_classes', [])}
+        # a rewrite keeps a version's storage class, if the zone has another
+        # one than the default (the rgw/verify suite does)
         v3 = None
-        if 'LUKEWARM' in classes:
+        if storage_class_pool('LUKEWARM'):
             v3 = client.put_object(Bucket=rewrite_bucket, Key=key, Body=b'v3 data',
                                    StorageClass='LUKEWARM')['VersionId']
         else:
@@ -870,14 +889,106 @@ def main():
             exec_cmd(f'radosgw-admin object rewrite --bucket {rewrite_bucket} --object {key}')
             resp = client.list_object_versions(Bucket=rewrite_bucket, Prefix=key)
             listed = [(v['VersionId'], v['StorageClass'], v['IsLatest']) for v in resp['Versions']]
-            expected = [(v3, 'STANDARD', True), (v2, 'STANDARD', False), (v1, 'STANDARD', False)]
+            expected = [(v3, 'LUKEWARM', True), (v2, 'STANDARD', False), (v1, 'STANDARD', False)]
             assert listed == expected, f'rewrite of {v3} listed the versions as {listed}, not {expected}'
             listed = [(o['Key'], o['StorageClass']) for o in client.list_objects_v2(Bucket=rewrite_bucket)['Contents']]
-            assert listed == [(key, 'STANDARD')], f'rewrite of {v3}: ListObjects listed {listed}'
+            assert listed == [(key, 'LUKEWARM')], f'rewrite of {v3}: ListObjects listed {listed}'
             assert get_version(client, rewrite_bucket, key) == (v3, b'v3 data'), \
               f'get did not return {v3} after its rewrite'
     finally:
         delete_versioned_bucket(connection, rewrite_bucket)
+
+    # TESTCASE 'verify that a rewrite keeps the storage class of an object, a version and the null version'
+    log.debug('TEST: verify that a rewrite keeps the storage class of an object, a version and the null version\n')
+    lukewarm_pool = storage_class_pool('LUKEWARM')
+    if not lukewarm_pool:
+        log.info('no LUKEWARM storage class, skipping the storage class test')
+    for case in ('unversioned', 'version', 'null version') if lukewarm_pool else ():
+        rewrite_bucket = f'versioning-rewrite-{uuid.uuid4().hex[:8]}'
+        connection.create_bucket(Bucket=rewrite_bucket)
+        try:
+            key = 'obj'
+            body = b'cold data' * 1000
+            if case != 'unversioned':
+                connection.BucketVersioning(rewrite_bucket).enable()
+            if case == 'null version':
+                connection.BucketVersioning(rewrite_bucket).suspend()
+            resp = client.put_object(Bucket=rewrite_bucket, Key=key, Body=body,
+                                     StorageClass='LUKEWARM')
+            cold = resp.get('VersionId', 'null')
+            if case == 'version':
+                # a noncurrent version
+                put_version(client, rewrite_bucket, key, b'new data')
+            before = version_placement(rewrite_bucket, key, cold)
+            for rewrite in ('object', 'bucket'):
+                if rewrite == 'object':
+                    exec_cmd(f'radosgw-admin object rewrite --bucket {rewrite_bucket} '
+                             f'--object {key} --object-version {cold}')
+                else:
+                    bucket_rewrite(rewrite_bucket)
+                storage_class, rule, prefix = version_placement(rewrite_bucket, key, cold)
+                assert prefix != before[2], f'{rewrite} rewrite of the {case} did not rewrite it'
+                assert (storage_class, rule) == ('LUKEWARM', 'default-placement/LUKEWARM'), \
+                  f'{rewrite} rewrite of the {case} moved it from LUKEWARM to {storage_class}, {rule}'
+                assert pool_has_prefix(lukewarm_pool, prefix), \
+                  f'{rewrite} rewrite of the {case} did not write its data to {lukewarm_pool}'
+                assert not pool_has_prefix(DATA_POOL, prefix), \
+                  f'{rewrite} rewrite of the {case} wrote its data to {DATA_POOL}'
+                before = (storage_class, rule, prefix)
+                if case == 'unversioned':
+                    listed = [(o['Key'], o['StorageClass']) for o in
+                              client.list_objects_v2(Bucket=rewrite_bucket)['Contents']]
+                    assert listed == [(key, 'LUKEWARM')], \
+                      f'{rewrite} rewrite of the {case}: ListObjects listed {listed}'
+                else:
+                    resp = client.list_object_versions(Bucket=rewrite_bucket, Prefix=key)
+                    listed = {v['VersionId']: v['StorageClass'] for v in resp['Versions']}
+                    assert listed.get(cold) == 'LUKEWARM', \
+                      f'{rewrite} rewrite of the {case} {cold}: ListObjectVersions listed {listed}'
+                    assert len(listed) == (2 if case == 'version' else 1), \
+                      f'{rewrite} rewrite of the {case} changed the versions to {listed}'
+                assert get_version(client, rewrite_bucket, key, cold if case != 'unversioned' else None)[1] == body, \
+                  f'{rewrite} rewrite of the {case} changed its data'
+        finally:
+            delete_versioned_bucket(connection, rewrite_bucket)
+
+    # TESTCASE 'verify that a rewrite skips an object whose storage class isn't in the zone's placement'
+    log.debug('TEST: verify that a rewrite skips an object whose storage class isn\'t in the zone\'s placement\n')
+    if lukewarm_pool:
+        rewrite_bucket = f'versioning-rewrite-{uuid.uuid4().hex[:8]}'
+        connection.create_bucket(Bucket=rewrite_bucket)
+        zone_file = f'/tmp/versioning-zone-{uuid.uuid4().hex[:8]}.json'
+        try:
+            key = 'obj'
+            client.put_object(Bucket=rewrite_bucket, Key=key, Body=b'cold data',
+                              StorageClass='LUKEWARM')
+            before = version_placement(rewrite_bucket, key)
+            with open(zone_file, 'wb') as f:
+                f.write(exec_cmd('radosgw-admin zone get'))
+            # as for an object synced from a zone that has the class: radosgw-admin
+            # reads the zone when it starts, so the gateway doesn't need a restart
+            exec_cmd('radosgw-admin zone placement rm --placement-id default-placement '
+                     '--storage-class LUKEWARM')
+            try:
+                out, status = exec_cmd(f'radosgw-admin object rewrite --bucket {rewrite_bucket} '
+                                       f'--object {key} 2>&1', check_retcode=False)
+                assert status == errno.EINVAL, \
+                  f'rewrite of an object in a storage class not in the zone returned {status}: {out}'
+                assert b"isn't in the zone's placement" in out, \
+                  f'rewrite of an object in a storage class not in the zone gave no reason: {out}'
+                out = exec_cmd(f'radosgw-admin bucket rewrite --bucket {rewrite_bucket} '
+                               '--min-rewrite-size 0')
+                objects = {o['name']: o for o in json.loads(out)['objects']}
+                assert objects.get(key, {}).get('status') == 'Skipped' and objects[key].get('reason'), \
+                  f'bucket rewrite did not skip an object in a storage class not in the zone: {out}'
+            finally:
+                exec_cmd(f'radosgw-admin zone set --infile {zone_file}')
+            assert version_placement(rewrite_bucket, key) == before, \
+              'a skipped rewrite of an object in a storage class not in the zone rewrote it'
+        finally:
+            if os.path.exists(zone_file):
+                os.remove(zone_file)
+            delete_versioned_bucket(connection, rewrite_bucket)
 
     # TESTCASE 'verify that a rewrite of the null version fails if a write replaces it meanwhile'
     log.debug('TEST: verify that a rewrite of the null version fails if a write replaces it meanwhile\n')
