@@ -187,10 +187,12 @@ void PreReleaseRequest<I>::handle_process_plugin_release_lock(int r) {
   if (r < 0) {
     lderr(cct) << "failed to handle plugins before releasing lock: "
                << cpp_strerror(r) << dendl;
-    m_image_dispatch->unset_require_lock(io::DIRECTION_BOTH);
     save_result(r);
-    finish();
-    return;
+    if (!m_shutting_down && r != -EBLOCKLISTED) {
+      m_image_dispatch->unset_require_lock(io::DIRECTION_BOTH);
+      finish();
+      return;
+    }
   }
 
   send_invalidate_cache();
@@ -215,10 +217,12 @@ void PreReleaseRequest<I>::handle_invalidate_cache(int r) {
   if (r < 0 && r != -EBLOCKLISTED && r != -EBUSY) {
     lderr(cct) << "failed to invalidate cache: " << cpp_strerror(r)
                << dendl;
-    m_image_dispatch->unset_require_lock(io::DIRECTION_BOTH);
     save_result(r);
-    finish();
-    return;
+    if (!m_shutting_down) {
+      m_image_dispatch->unset_require_lock(io::DIRECTION_BOTH);
+      finish();
+      return;
+    }
   }
 
   send_flush_io();

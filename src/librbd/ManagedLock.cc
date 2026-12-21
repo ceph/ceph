@@ -705,7 +705,19 @@ void ManagedLock<I>::handle_pre_release_lock(int r) {
   }
 
   if (r < 0) {
-    handle_release_lock(r);
+    if (r == -EBLOCKLISTED) {
+      handle_release_lock(r);
+    } else {
+      // Pre-release aborted before running ReleaseRequest; stay locked even
+      // for -ENOENT so we do not orphan the OSD lock.
+      std::lock_guard locker{m_lock};
+      ceph_assert(m_state == STATE_RELEASING);
+      m_post_next_state = STATE_LOCKED;
+      m_work_queue->queue(new LambdaContext([this, r](int ret) {
+        post_release_lock_handler(false, r, create_context_callback<
+            ManagedLock<I>, &ManagedLock<I>::handle_post_release_lock>(this));
+      }));
+    }
     return;
   }
 

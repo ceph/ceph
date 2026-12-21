@@ -382,5 +382,77 @@ TEST_F(TestMockExclusiveLockPreReleaseRequest, Disabled) {
   ASSERT_EQ(0, ctx.wait());
 }
 
+TEST_F(TestMockExclusiveLockPreReleaseRequest, ShutDownPluginError) {
+  REQUIRE_FEATURE(RBD_FEATURE_EXCLUSIVE_LOCK);
+
+  librbd::ImageCtx *ictx;
+  ASSERT_EQ(0, open_image(m_image_name, &ictx));
+
+  MockTestImageCtx mock_image_ctx(*ictx);
+  expect_op_work_queue(mock_image_ctx);
+
+  InSequence seq;
+  expect_cancel_op_requests(mock_image_ctx, 0);
+  MockImageDispatch mock_image_dispatch;
+  expect_set_require_lock(mock_image_ctx, mock_image_dispatch, true, 0);
+
+  expect_prerelease_exclusive_lock(mock_image_ctx, -EIO);
+  expect_invalidate_cache(mock_image_ctx, 0);
+  expect_flush_io(mock_image_ctx, 0);
+  expect_flush_notifies(mock_image_ctx);
+
+  MockJournal mock_journal;
+  mock_image_ctx.journal = &mock_journal;
+  expect_close_journal(mock_image_ctx, mock_journal, 0);
+
+  MockObjectMap mock_object_map;
+  mock_image_ctx.object_map = &mock_object_map;
+  expect_close_object_map(mock_image_ctx, mock_object_map);
+
+  C_SaferCond ctx;
+  MockPreReleaseRequest *req = MockPreReleaseRequest::create(
+    mock_image_ctx, &mock_image_dispatch, true, m_async_op_tracker, &ctx);
+  req->send();
+  ASSERT_EQ(-EIO, ctx.wait());
+  ASSERT_EQ(nullptr, mock_image_ctx.journal);
+  ASSERT_EQ(nullptr, mock_image_ctx.object_map);
+}
+
+TEST_F(TestMockExclusiveLockPreReleaseRequest, ShutDownInvalidateCacheError) {
+  REQUIRE_FEATURE(RBD_FEATURE_EXCLUSIVE_LOCK);
+
+  librbd::ImageCtx *ictx;
+  ASSERT_EQ(0, open_image(m_image_name, &ictx));
+
+  MockTestImageCtx mock_image_ctx(*ictx);
+  expect_op_work_queue(mock_image_ctx);
+
+  InSequence seq;
+  expect_cancel_op_requests(mock_image_ctx, 0);
+  MockImageDispatch mock_image_dispatch;
+  expect_set_require_lock(mock_image_ctx, mock_image_dispatch, true, 0);
+
+  expect_prerelease_exclusive_lock(mock_image_ctx, 0);
+  expect_invalidate_cache(mock_image_ctx, -EIO);
+  expect_flush_io(mock_image_ctx, 0);
+  expect_flush_notifies(mock_image_ctx);
+
+  MockJournal mock_journal;
+  mock_image_ctx.journal = &mock_journal;
+  expect_close_journal(mock_image_ctx, mock_journal, 0);
+
+  MockObjectMap mock_object_map;
+  mock_image_ctx.object_map = &mock_object_map;
+  expect_close_object_map(mock_image_ctx, mock_object_map);
+
+  C_SaferCond ctx;
+  MockPreReleaseRequest *req = MockPreReleaseRequest::create(
+    mock_image_ctx, &mock_image_dispatch, true, m_async_op_tracker, &ctx);
+  req->send();
+  ASSERT_EQ(-EIO, ctx.wait());
+  ASSERT_EQ(nullptr, mock_image_ctx.journal);
+  ASSERT_EQ(nullptr, mock_image_ctx.object_map);
+}
+
 } // namespace exclusive_lock
 } // namespace librbd
