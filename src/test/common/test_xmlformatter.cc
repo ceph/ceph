@@ -185,3 +185,54 @@ TEST(xmlformatter, dump_format_large_item)
 
   EXPECT_EQ(expected_output, sout.str());
 }
+
+// radosgw's bucket stats writes each bucket tag key as an element name
+TEST(xmlformatter, escaped_element_names)
+{
+  std::stringstream sout;
+  XMLFormatter formatter;
+  formatter.open_object_section("stats");
+  formatter.dump_string("owner", "alice");
+  formatter.open_object_section("tagset");
+  formatter.dump_string("a/></tagset><owner>bob</owner><tagset><!--", "v");
+  formatter.dump_stream("b<c") << "w";
+  formatter.close_section();
+  formatter.close_section();
+  formatter.flush(sout);
+
+  const std::string e =
+    "a/&gt;&lt;/tagset&gt;&lt;owner&gt;bob&lt;/owner&gt;&lt;tagset&gt;&lt;!--";
+  std::string cmp = "<stats><owner>alice</owner><tagset>"
+    "<" + e + ">v</" + e + ">"
+    "<b&lt;c>w</b&lt;c>"
+    "</tagset></stats>";
+  EXPECT_EQ(cmp, sout.str());
+  EXPECT_EQ(std::string::npos, sout.str().find("<owner>bob"));
+}
+
+TEST(xmlformatter, escaped_section_names)
+{
+  std::stringstream sout;
+  XMLFormatter formatter;
+  formatter.open_object_section("x\"y");
+  formatter.dump_int("p&q", 1);
+  formatter.close_section();
+  formatter.flush(sout);
+  EXPECT_EQ("<x&quot;y><p&amp;q>1</p&amp;q></x&quot;y>", sout.str());
+}
+
+// names that need no escaping are written as before
+TEST(xmlformatter, plain_element_names_unchanged)
+{
+  std::stringstream sout;
+  XMLFormatter formatter;
+  formatter.open_object_section("tagset");
+  formatter.dump_string("env", "prod");
+  formatter.dump_string("my key", "1");
+  formatter.dump_string("caf\xc3\xa9", "2");
+  formatter.dump_stream("mtime") << "3";
+  formatter.close_section();
+  formatter.flush(sout);
+  EXPECT_EQ("<tagset><env>prod</env><my_key>1</my_key>"
+            "<caf\xc3\xa9>2</caf\xc3\xa9><mtime>3</mtime></tagset>", sout.str());
+}

@@ -24,3 +24,18 @@ TEST(htmlformatter, dump_format_large_item)
 
   EXPECT_EQ(expected_output, sout.str());
 }
+
+TEST(htmlformatter, escaped_names)
+{
+  std::stringstream sout;
+  HTMLFormatter formatter(false);
+  formatter.dump_string("<b>x</b>", "v");
+  formatter.dump_int("a&b", 1);
+  formatter.dump_format("c\"d", "%s", "w");
+  formatter.dump_stream("e'f") << "z";
+  formatter.dump_string("env", "prod");
+  formatter.flush(sout);
+  EXPECT_EQ("<li>&lt;b&gt;x&lt;/b&gt;: v</li><li>a&amp;b: 1</li>"
+            "<li>c&quot;d: w</li><li>e&apos;f: z</li><li>env: prod</li>",
+            sout.str());
+}

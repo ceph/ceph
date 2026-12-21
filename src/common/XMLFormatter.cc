@@ -117,7 +117,11 @@ std::string XMLFormatter::get_xml_name(std::string_view name) const
   std::string e(name);
   std::transform(e.begin(), e.end(), e.begin(),
       [this](char c) { return this->to_lower_underscore(c); });
-  return e;
+  // callers may pass data, such as a tag key, as an element name: escape it
+  // so that it cannot add markup
+  CachedStackStringStream css;
+  *css << xml_stream_escaper(e);
+  return std::string(css->strv());
 }
 
 void XMLFormatter::close_section()
@@ -191,7 +195,7 @@ std::ostream& XMLFormatter::dump_stream(std::string_view name)
 {
   print_spaces();
   m_pending_string_name = name;
-  m_ss << "<" << m_pending_string_name << ">";
+  m_ss << "<" << xml_stream_escaper(m_pending_string_name) << ">";
   return m_pending_string;
 }
 
@@ -277,7 +281,7 @@ void XMLFormatter::finish_pending_string()
 {
   if (!m_pending_string_name.empty()) {
     m_ss << xml_stream_escaper(m_pending_string.str())
-      << "</" << m_pending_string_name << ">";
+      << "</" << xml_stream_escaper(m_pending_string_name) << ">";
     m_pending_string_name.clear();
     m_pending_string.str(std::string());
     if (m_pretty) {
