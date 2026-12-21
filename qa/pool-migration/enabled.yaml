@@ -1,4 +1,6 @@
-# Disabled until pool migration is stable
+# Disabled until pool migration is stable. When enabled, qa/tasks/rados.py
+# sets the require_pool_migration osdmap flag via set-require-min-compat-client;
+# mon osd initial require min compat client alone does not set that flag.
 #overrides:
 #  rados:
 #    migrate_pool: true
