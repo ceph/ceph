@@ -4,6 +4,26 @@ Umbrella
 
 Umbrella is the 21st stable release of Ceph.
 
+v21.2.2 Umbrella
+================
+
+This is the second minor release in the Umbrella series. We recommend that all users update to this release.
+
+Release Date
+------------
+
+December 21, 2026
+
+Notable Changes
+---------------
+
+* RGW: This release contains a fix for a vulnerability in Swift TempURLs in which a user with a write grant could read another user's objects by adding an ``X-Copy-From`` header. For this to work both URLs needed to be created with ``radosgw-admin`` and share the anonymous tenant. No admin actions are needed beyond the upgrade. See `GHSA-hx7p-2crw-hxhc <https://github.com/ceph/ceph/security/advisories/GHSA-hx7p-2crw-hxhc>`_.
+
+Changelog
+---------
+
+* rgw: disallow temp urls to be used with x-copy-from headers (`pr#75404 <https://github.com/ceph/ceph/pull/75404>`_, J. Eric Ivancich)
+
 v21.2.1 Umbrella
 ================
 
