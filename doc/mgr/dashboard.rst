@@ -871,6 +871,16 @@ To enable SSO:
 
    ceph dashboard sso enable oauth2
 
+On logout, the dashboard ends the session at the IDP configured in the
+``oauth2-proxy`` service. If ``oauth2-proxy`` is not deployed by cephadm, set
+the OIDC issuer URL of the IDP:
+
+.. prompt:: bash $
+
+   ceph config set mgr mgr/dashboard/sso_oauth2_issuer_url <issuer_url>
+
+If no issuer is found, only the ``oauth2-proxy`` session is ended.
+
 Automatic SSO Disable on Service Failure
 """""""""""""""""""""""""""""""""""""""""
 
