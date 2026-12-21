@@ -1341,7 +1341,7 @@ options:
   long_desc: A TCP connection can stop delivering data while both ends still
     consider it open. Each end checks its own messages against its own setting,
     so either end can reset the connection. After a reset, a client or a peer
-    daemon (OSD to OSD, MDS to MDS, mon to mon) reconnects and resends the
+    daemon (OSD to OSD, MDS to MDS, Monitor to Monitor) reconnects and resends the
     unacknowledged messages, while a server end, such as an MDS's connection to
     a client, closes it and waits for the peer to reconnect. Only msgr2
     connections are checked.
@@ -1861,7 +1861,7 @@ options:
 - name: mon_osd_report_timeout
   type: int
   level: advanced
-  desc: Time before OSDs who do not report to the mons are marked down (seconds)
+  desc: Time before OSDs who do not report to the Monitors are marked down (seconds)
   fmt_desc: The grace period in seconds before declaring
               unresponsive Ceph OSD Daemons ``down``.
   default: 15_min
@@ -1988,7 +1988,7 @@ options:
 - name: mon_probe_timeout
   type: float
   level: advanced
-  desc: Timeout for querying other mons during bootstrap pre-election phase (seconds)
+  desc: Timeout for querying other Monitors during bootstrap pre-election phase (seconds)
   fmt_desc: Number of seconds the Monitor will wait to find peers before bootstrapping.
   default: 2
   services:
@@ -1997,7 +1997,7 @@ options:
 - name: mon_client_bytes
   type: size
   level: advanced
-  desc: Max bytes of outstanding client messages mon will read off the network
+  desc: Max bytes of outstanding client messages the Monitor will read off the network
   fmt_desc: The amount of client message data allowed in memory (in bytes).
   default: 100_M
   services:
@@ -2035,7 +2035,7 @@ options:
 - name: mon_scrub_timeout
   type: int
   level: advanced
-  desc: Timeout to restart scrub of mon quorum participant does not respond for the
+  desc: Timeout to restart scrub of Monitor quorum participant does not respond for the
     latest chunk
   default: 5_min
   services:
@@ -2054,7 +2054,7 @@ options:
 - name: mon_scrub_inject_crc_mismatch
   type: float
   level: dev
-  desc: Probability for injecting crc mismatches into mon scrub
+  desc: Probability for injecting crc mismatches into Monitor scrub
   default: 0
   services:
   - mon
