@@ -147,6 +147,18 @@ class TestExportPin(CephFSTestCase):
         self.mount_a.setfattr("1", "ceph.dir.pin", "1")
         self._wait_subtrees([('/1', 1)], status=self.status, rank=1)
 
+    def test_pin_without_tick(self):
+        """
+        That a changed export pin takes effect without waiting for the tick,
+        on the auth of the inode and on another rank that holds the subtree.
+        """
+        self.config_set('mds', 'mds_tick_interval', 120)
+        time.sleep(10) # for the ticks already scheduled at the old interval
+        self.mount_a.setfattr("1", "ceph.dir.pin", "1")
+        self._wait_subtrees([('/1', 1)], status=self.status, rank=1)
+        self.mount_a.setfattr("1", "ceph.dir.pin", "2")
+        self._wait_subtrees([('/1', 2)], status=self.status, rank=2)
+
     def test_export_targets(self):
         self.mount_a.setfattr("1", "ceph.dir.pin", "1")
         self._wait_subtrees([('/1', 1)], status=self.status, rank=1)
