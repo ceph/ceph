@@ -76,13 +76,13 @@ void Transaction::remap_shard(shard_id_t new_shard) {
   coll_index = std::move(new_coll_index);
 }
 
-void Transaction::dump(ceph::Formatter *f)
+void Transaction::dump(ceph::Formatter *f, uint64_t max_ops)
 {
   f->open_array_section("ops");
   iterator i = begin();
-  int op_num = 0;
+  uint64_t op_num = 0;
   bool stop_looping = false;
-  while (i.have_op() && !stop_looping) {
+  while (op_num < max_ops && i.have_op() && !stop_looping) {
     Transaction::Op *op = i.decode_op();
     f->open_object_section("op");
     f->dump_int("op_num", op_num);

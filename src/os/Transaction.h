@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <limits>
 #include <map>
 
 #include "include/Context.h"
@@ -1443,7 +1444,9 @@ public:
     DECODE_FINISH(p_bl);
   }
 
-  void dump(ceph::Formatter *f);
+  /// dump (at most max_ops of) the transaction's operations
+  void dump(ceph::Formatter *f,
+            uint64_t max_ops = std::numeric_limits<uint64_t>::max());
   static std::list<Transaction> generate_test_instances();
 };
 WRITE_CLASS_ENCODER(ceph::os::Transaction)
