@@ -635,7 +635,7 @@ public:
     return !data.ops;
   }
   /// Number of operations in the transaction
-  uint64_t get_num_ops() {
+  uint64_t get_num_ops() const {
     return data.ops;
   }
 
