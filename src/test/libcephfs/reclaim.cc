@@ -41,6 +41,25 @@
 
 /* execl argv[1] for ReclaimResetAfterMDSFailover child */
 static const char DYING_FAILOVER[] = "--failover";
+/* execl argv[1] for the ReclaimLocks child */
+static const char DYING_LOCKS[] = "--locks";
+
+/* The two ranges that the dying client locks: start and length. */
+static const off_t LOCK_A[] = {0, 10};
+static const off_t LOCK_B[] = {100, 10};
+
+static int try_lock(struct ceph_mount_info *cmount, Fh *fh, const off_t *range,
+		    uint64_t owner)
+{
+  struct flock fl;
+
+  memset(&fl, 0, sizeof(fl));
+  fl.l_type = F_WRLCK;
+  fl.l_whence = SEEK_SET;
+  fl.l_start = range[0];
+  fl.l_len = range[1];
+  return ceph_ll_setlk(cmount, fh, &fl, owner, 0);
+}
 
 static int dying_client(int argc, char **argv)
 {
@@ -137,6 +156,189 @@ static int dying_client_failover(const char *uuid)
   /*since this is called from the child inside an execl(), returning from here
     without cloing fd would mimic client crash*/
   return 0;
+}
+
+/* Takes two file locks and exits without unmounting. */
+static int dying_client_locks(const char *uuid)
+{
+  struct ceph_mount_info *cmount;
+
+  if (ceph_create(&cmount, nullptr) != 0)
+    return 1;
+  if (ceph_conf_read_file(cmount, nullptr) != 0)
+    return 1;
+  if (ceph_conf_parse_env(cmount, nullptr) != 0)
+    return 1;
+  if (ceph_init(cmount) != 0)
+    return 1;
+
+  ceph_set_session_timeout(cmount, CEPHFS_RECLAIM_TIMEOUT);
+
+  if (ceph_start_reclaim(cmount, uuid, CEPH_RECLAIM_RESET) != -ENOENT)
+    return 1;
+  ceph_finish_reclaim(cmount);
+  ceph_set_uuid(cmount, uuid);
+
+  if (ceph_mount(cmount, "/") != 0)
+    return 1;
+
+  Inode *root, *file;
+  if (ceph_ll_lookup_root(cmount, &root) != 0)
+    return 1;
+
+  Fh *fh;
+  struct ceph_statx stx;
+  UserPerm *perms = ceph_mount_perms(cmount);
+
+  if (ceph_ll_create(cmount, root, uuid, 0666, O_RDWR|O_CREAT|O_EXCL,
+		     &file, &fh, &stx, 0, 0, perms) != 0)
+    return 1;
+  if (try_lock(cmount, fh, LOCK_A, 1) != 0)
+    return 1;
+  if (try_lock(cmount, fh, LOCK_B, 1) != 0)
+    return 1;
+  if (ceph_ll_fsync(cmount, fh, 0) != 0)
+    return 1;
+
+  return 0;
+}
+
+static void run_dying_client(const char *how, const char *uuid)
+{
+  const char *exe = "/proc/self/exe";
+  pid_t pid = fork();
+
+  ASSERT_GE(pid, 0);
+  if (pid == 0) {
+    errno = 0;
+    execl(exe, exe, how, uuid, nullptr);
+    _exit(1);
+  }
+
+  int status = 0;
+  ASSERT_EQ(waitpid(pid, &status, 0), pid);
+  ASSERT_TRUE(WIFEXITED(status));
+  ASSERT_EQ(WEXITSTATUS(status), 0);
+}
+
+static void mount_other(struct ceph_mount_info **cmount, const char *name,
+			Fh **fh)
+{
+  ASSERT_EQ(ceph_create(cmount, nullptr), 0);
+  ASSERT_EQ(ceph_conf_read_file(*cmount, nullptr), 0);
+  ASSERT_EQ(ceph_conf_parse_env(*cmount, nullptr), 0);
+  ASSERT_EQ(ceph_mount(*cmount, "/"), 0);
+
+  Inode *root, *file;
+  struct ceph_statx stx;
+  UserPerm *perms = ceph_mount_perms(*cmount);
+
+  ASSERT_EQ(ceph_ll_lookup_root(*cmount, &root), 0);
+  ASSERT_EQ(ceph_ll_lookup(*cmount, root, name, &file, &stx, 0, 0, perms), 0);
+  ASSERT_EQ(ceph_ll_open(*cmount, file, O_RDWR, fh, perms), 0);
+}
+
+static void mount_successor(struct ceph_mount_info **cmount, const char *uuid,
+			    unsigned flags, int expect, Fh **fh)
+{
+  ASSERT_EQ(ceph_create(cmount, nullptr), 0);
+  ASSERT_EQ(ceph_conf_read_file(*cmount, nullptr), 0);
+  ASSERT_EQ(ceph_conf_parse_env(*cmount, nullptr), 0);
+  ASSERT_EQ(ceph_init(*cmount), 0);
+  ceph_set_session_timeout(*cmount, CEPHFS_RECLAIM_TIMEOUT);
+  ASSERT_EQ(ceph_start_reclaim(*cmount, uuid, flags), expect);
+  ceph_set_uuid(*cmount, uuid);
+  ASSERT_EQ(ceph_mount(*cmount, "/"), 0);
+
+  if (!fh)
+    return;
+
+  Inode *root, *file;
+  struct ceph_statx stx;
+  UserPerm *perms = ceph_mount_perms(*cmount);
+
+  ASSERT_EQ(ceph_ll_lookup_root(*cmount, &root), 0);
+  ASSERT_EQ(ceph_ll_lookup(*cmount, root, uuid, &file, &stx, 0, 0, perms), 0);
+  ASSERT_EQ(ceph_ll_open(*cmount, file, O_RDWR, fh, perms), 0);
+}
+
+/*
+ * CEPH_RECLAIM_LOCKS: nobody else gets a lock of the old session before the
+ * successor has had the chance to set it again, and those that it does not
+ * set are released when it says that it has finished.
+ */
+TEST(LibCephFS, ReclaimLocks) {
+  char uuid[256];
+
+  sprintf(uuid, "reclaimlocks:%x", getpid());
+  run_dying_client(DYING_LOCKS, uuid);
+
+  struct ceph_mount_info *other, *cmount;
+  Fh *other_fh, *fh;
+
+  mount_successor(&cmount, uuid, CEPH_RECLAIM_LOCKS, 0, &fh);
+
+  /*
+   * Only now can another client open the file: before, the MDS would have
+   * waited for the dead client to give its caps back. The old session is
+   * gone, its locks are not.
+   */
+  mount_other(&other, uuid, &other_fh);
+  ASSERT_EQ(try_lock(other, other_fh, LOCK_A, 2), -EAGAIN);
+  ASSERT_EQ(try_lock(other, other_fh, LOCK_B, 2), -EAGAIN);
+
+  /* the successor sets one of the two again */
+  ASSERT_EQ(try_lock(cmount, fh, LOCK_A, 1), 0);
+  ASSERT_EQ(try_lock(other, other_fh, LOCK_B, 2), -EAGAIN);
+
+  ceph_finish_reclaim(cmount);
+
+  /* the one that was set again stays, the other one is free */
+  ASSERT_EQ(try_lock(other, other_fh, LOCK_A, 2), -EAGAIN);
+  int r = -EAGAIN;
+  for (int i = 0; i < 50 && r == -EAGAIN; i++) {
+    r = try_lock(other, other_fh, LOCK_B, 2);
+    if (r == -EAGAIN)
+      usleep(100000);
+  }
+  ASSERT_EQ(r, 0);
+
+  ceph_unmount(cmount);
+  ceph_release(cmount);
+  ceph_unmount(other);
+  ceph_release(other);
+}
+
+/* Without CEPH_RECLAIM_LOCKS the locks go with the old session. */
+TEST(LibCephFS, ReclaimResetDropsLocks) {
+  char uuid[256];
+
+  sprintf(uuid, "reclaimdrops:%x", getpid());
+  run_dying_client(DYING_LOCKS, uuid);
+
+  struct ceph_mount_info *other, *cmount;
+  Fh *other_fh;
+
+  mount_successor(&cmount, uuid, CEPH_RECLAIM_RESET, 0, nullptr);
+  mount_other(&other, uuid, &other_fh);
+  ASSERT_EQ(try_lock(other, other_fh, LOCK_A, 2), 0);
+  ASSERT_EQ(try_lock(other, other_fh, LOCK_B, 2), 0);
+
+  ceph_unmount(cmount);
+  ceph_release(cmount);
+  ceph_unmount(other);
+  ceph_release(other);
+}
+
+/* There is nothing to keep when there is no session with that uuid. */
+TEST(LibCephFS, ReclaimLocksNoSession) {
+  char uuid[256];
+  struct ceph_mount_info *cmount;
+
+  sprintf(uuid, "reclaimnone:%x", getpid());
+  mount_successor(&cmount, uuid, CEPH_RECLAIM_LOCKS, -ENOENT, nullptr);
+  ceph_unmount(cmount);
+  ceph_release(cmount);
 }
 
 TEST(LibCephFS, ReclaimReset) {
@@ -387,6 +589,9 @@ int main(int argc, char **argv)
 
   if (argc == 2)
     return dying_client(argc, argv);
+
+  if (argc == 3 && strcmp(argv[1], DYING_LOCKS) == 0)
+    return dying_client_locks(argv[2]);
 
   if (argc == 3 && strcmp(argv[1], DYING_FAILOVER) == 0) {
     r = dying_client_failover(argv[2]);
