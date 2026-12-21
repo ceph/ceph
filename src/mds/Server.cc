@@ -3071,6 +3071,19 @@ void Server::handle_peer_request(const cref_t<MMDSPeerRequest> &m)
       mdcache->request_finish(mdr);
       mdr.reset();
     } else if (mdr->peer_to_mds != from) {
+      if (!mdr->is_peer() && !straydn) {
+	/*
+	 * The client sent its request to us too, with the same attempt,
+	 * after its session with the leader went away (e.g. it was
+	 * killed): the leader's attempt is aborted and waits for our
+	 * reply to go away.  Handle the peer request once our own attempt
+	 * is gone, as request_start() does in the other direction.
+	 */
+	dout(10) << "local request " << *mdr << " not peer to mds." << from
+		 << ", waiting for finish" << dendl;
+	mdr->more()->waiting_for_finish.push_back(new C_MDS_RetryMessage(mds, m));
+	return;
+      }
       dout(10) << "local request " << *mdr << " not peer to mds." << from << dendl;
       return;
     }
