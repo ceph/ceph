@@ -5,42 +5,42 @@ options:
 - name: rbd_mirror_journal_commit_age
   type: float
   level: advanced
-  desc: commit time interval, seconds
+  desc: Commit time interval, seconds
   default: 5
   services:
   - rbd-mirror
 - name: rbd_mirror_journal_poll_age
   type: float
   level: advanced
-  desc: maximum age (in seconds) between successive journal polls
+  desc: Maximum age (in seconds) between successive journal polls
   default: 5
   services:
   - rbd-mirror
 - name: rbd_mirror_sync_point_update_age
   type: float
   level: advanced
-  desc: number of seconds between each update of the image sync point object number
+  desc: Number of seconds between each update of the image sync point object number
   default: 30
   services:
   - rbd-mirror
 - name: rbd_mirror_concurrent_image_syncs
   type: uint
   level: advanced
-  desc: maximum number of image syncs in parallel
+  desc: Maximum number of image syncs in parallel
   default: 5
   services:
   - rbd-mirror
 - name: rbd_mirror_pool_replayers_refresh_interval
   type: uint
   level: advanced
-  desc: interval to refresh peers in rbd-mirror daemon
+  desc: Interval to refresh peers in rbd-mirror daemon
   default: 30
   services:
   - rbd-mirror
 - name: rbd_mirror_concurrent_image_deletions
   type: uint
   level: advanced
-  desc: maximum number of image deletions in parallel
+  desc: Maximum number of image deletions in parallel
   default: 1
   services:
   - rbd-mirror
@@ -48,14 +48,14 @@ options:
 - name: rbd_mirror_delete_retry_interval
   type: float
   level: advanced
-  desc: interval to check and retry the failed deletion requests
+  desc: Interval to check and retry the failed deletion requests
   default: 30
   services:
   - rbd-mirror
 - name: rbd_mirror_image_state_check_interval
   type: uint
   level: advanced
-  desc: interval to get images from pool watcher and set sources in replayer
+  desc: Interval to get images from pool watcher and set sources in replayer
   default: 30
   services:
   - rbd-mirror
@@ -63,7 +63,7 @@ options:
 - name: rbd_mirror_leader_heartbeat_interval
   type: uint
   level: advanced
-  desc: interval (in seconds) between mirror leader heartbeats
+  desc: Interval (in seconds) between mirror leader heartbeats
   default: 5
   services:
   - rbd-mirror
@@ -71,14 +71,14 @@ options:
 - name: rbd_mirror_leader_max_missed_heartbeats
   type: uint
   level: advanced
-  desc: number of missed heartbeats for non-lock owner to attempt to acquire lock
+  desc: Number of missed heartbeats for non-lock owner to attempt to acquire lock
   default: 2
   services:
   - rbd-mirror
 - name: rbd_mirror_leader_max_acquire_attempts_before_break
   type: uint
   level: advanced
-  desc: number of failed attempts to acquire lock after missing heartbeats before
+  desc: Number of failed attempts to acquire lock after missing heartbeats before
     breaking lock
   default: 3
   services:
@@ -86,7 +86,7 @@ options:
 - name: rbd_mirror_image_policy_type
   type: str
   level: advanced
-  desc: active/active policy type for mapping images to instances
+  desc: Active/active policy type for mapping images to instances
   default: simple
   services:
   - rbd-mirror
@@ -96,14 +96,14 @@ options:
 - name: rbd_mirror_image_policy_migration_throttle
   type: uint
   level: advanced
-  desc: number of seconds after which an image can be reshuffled (migrated) again
+  desc: Number of seconds after which an image can be reshuffled (migrated) again
   default: 300
   services:
   - rbd-mirror
 - name: rbd_mirror_image_policy_update_throttle_interval
   type: float
   level: advanced
-  desc: interval (in seconds) to throttle images for mirror daemon peer updates
+  desc: Interval (in seconds) to throttle images for mirror daemon peer updates
   default: 1
   services:
   - rbd-mirror
@@ -111,7 +111,7 @@ options:
 - name: rbd_mirror_image_policy_rebalance_timeout
   type: float
   level: advanced
-  desc: number of seconds policy should be idle before triggering reshuffle (rebalance)
+  desc: Number of seconds policy should be idle before triggering reshuffle (rebalance)
     of images
   default: 0
   services:
