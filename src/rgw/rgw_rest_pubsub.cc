@@ -1333,6 +1333,36 @@ void RGWPSCreateNotifOp::execute(optional_yield y) {
     return;
   }
 
+  const auto refuse = [this] (const std::string& unique_topic_name,
+                              const std::string& notif_name) {
+    s->err.message = fmt::format(
+        "Topic '{}' exists: the topic of notification '{}' would replace it, "
+        "use another notification Id", unique_topic_name, notif_name);
+    op_ret = -EINVAL;
+  };
+  // refuse before anything is written when a topic to be generated has the
+  // name of a topic that was not auto-generated. create_topic() checks again
+  // under its write
+  rgw_pubsub_topics existing_topics;
+  op_ret = ps.get_topics_v1(this, existing_topics, y);
+  if (op_ret < 0 && op_ret != -ENOENT) {
+    ldpp_dout(this, 1) << "failed to read topics, ret=" << op_ret << dendl;
+    return;
+  }
+  op_ret = 0;
+  for (const auto& c : configurations.list) {
+    const auto arn = rgw::ARN::parse(c.topic_arn);
+    if (!arn) { // already validated above
+      continue;
+    }
+    const auto unique_topic_name = topic_to_unique(arn->resource, c.id);
+    if (const auto t = existing_topics.topics.find(unique_topic_name);
+        t != existing_topics.topics.end() && !is_auto_generated_topic(t->second)) {
+      refuse(unique_topic_name, c.id);
+      return;
+    }
+  }
+
   for (const auto& c : configurations.list) {
     const auto& notif_name = c.id;
 
@@ -1360,7 +1390,12 @@ void RGWPSCreateNotifOp::execute(optional_yield y) {
     // ARN is cached to make the "GET" method faster
     op_ret = ps.create_topic(this, unique_topic_name, topic_info.dest,
                              topic_info.arn, topic_info.opaque_data,
-                             s->owner.id, topic_info.policy_text, y);
+                             s->owner.id, topic_info.policy_text, y,
+                             /*auto_generated=*/true);
+    if (op_ret == -EEXIST) {
+      refuse(unique_topic_name, notif_name);
+      return;
+    }
     if (op_ret < 0) {
       ldpp_dout(this, 1) << "failed to auto-generate unique topic '" << unique_topic_name << 
         "', ret=" << op_ret << dendl;

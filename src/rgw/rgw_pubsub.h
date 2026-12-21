@@ -605,10 +605,14 @@ public:
   // create a topic with a name only
   // if the topic already exists it is a no-op (considered success)
   // return 0 on success, error code otherwise
+  // with |auto_generated|, the topic is the one a v1 notification generates,
+  // and -EEXIST is returned instead of overwriting a topic that was not
+  // auto-generated
   int create_topic(const DoutPrefixProvider* dpp, const std::string& name,
                    const rgw_pubsub_dest& dest, const std::string& arn,
                    const std::string& opaque_data, const rgw_owner& owner,
-                   const std::string& policy_text, optional_yield y) const;
+                   const std::string& policy_text, optional_yield y,
+                   bool auto_generated = false) const;
   // remove a topic according to its name
   // if the topic does not exists it is a no-op (considered success)
   // return 0 on success, error code otherwise

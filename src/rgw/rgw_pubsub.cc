@@ -855,7 +855,8 @@ int RGWPubSub::create_topic(const DoutPrefixProvider* dpp,
                             const std::string& opaque_data,
                             const rgw_owner& owner,
                             const std::string& policy_text,
-                            optional_yield y) const {
+                            optional_yield y,
+                            bool auto_generated) const {
   if (use_notification_v2) {
     if (const auto ret = driver->stat_topics_v1(tenant, y, dpp); ret != -ENOENT) {
       ldpp_dout(dpp, 1) << "WARNING: " << (ret == 0 ? "topic migration in process" : "cannot determine topic migration status. ret = " + std::to_string(ret))
@@ -879,6 +880,17 @@ int RGWPubSub::create_topic(const DoutPrefixProvider* dpp,
     // its not an error if not topics exist, we create one
     ldpp_dout(dpp, 1) << "ERROR: failed to read topics info: ret=" << ret << dendl;
     return ret;
+  }
+
+  // an auto-generated topic is named "<notification id>_<topic name>", which
+  // can be the name of a topic created by any user of the tenant
+  if (auto_generated) {
+    if (const auto t = topics.topics.find(name);
+        t != topics.topics.end() && !is_auto_generated_topic(t->second)) {
+      ldpp_dout(dpp, 4) << "INFO: topic '" << name
+          << "' exists and was not auto-generated, not overwriting it" << dendl;
+      return -EEXIST;
+    }
   }
  
   rgw_pubsub_topic& new_topic = topics.topics[name];

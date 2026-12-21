@@ -1,0 +1,12 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          In a zonegroup without the `notification_v2` zone feature,
+          `PutBucketNotificationConfiguration` stores a topic named
+          `<notification id>_<topic name>` for each notification. It no longer
+          overwrites a topic of that name that was created with `CreateTopic`.
+          When any user of the tenant has created such a topic, the request now
+          fails with `InvalidArgument` and configures none of its notifications.
+          Use another notification Id.
