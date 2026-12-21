@@ -103,17 +103,31 @@ Custom location hooks
 A custom location hook can be used to generate a more complete CRUSH location,
 on startup.
 
-This is useful when some location fields are not known at the time
-``ceph.conf`` is written (for example, fields ``rack`` or ``datacenter``
-when deploying a single configuration across multiple datacenters).
+This is useful when some location fields are not known when the daemon is
+first deployed (for example, ``rack`` or ``datacenter`` when reusing one
+configuration across sites). It is also useful when a host's physical
+location can change, such as moving a machine to another rack. The hook runs
+only when the daemon starts, not periodically. With
+:confval:`osd_crush_update_on_start` enabled (the default), the OSD updates
+its CRUSH position at the next restart after the hook reports a new location.
 
 If configured, executed, and parsed successfully, the hook's output replaces
 any previously set CRUSH location.
 
-The hook can be enabled in the central configuration store or in the legacy ``ceph.conf`` by providing a path to an
-executable file (often a script), example::
+The hook can be enabled in the central configuration store or in the legacy
+``ceph.conf`` by providing a path to an executable file (often a script).
+Examples::
 
-   crush_location_hook = /path/to/customized-ceph-crush-location
+  ceph config set osd crush_location_hook /path/to/customized-ceph-crush-location
+
+  [osd]
+  crush_location_hook = /path/to/customized-ceph-crush-location
+
+Under :ref:`cephadm`, the OSD runs inside a container, so the hook script must
+be available inside that container at the configured path. One approach is to
+ship the script with ``custom_configs`` in the OSD service specification (see
+:ref:`cephadm-custom-config-files`), mount it at the path referenced by
+``crush_location_hook``, and ensure the file is executable.
 
 This hook is passed several arguments (see below). The hook outputs a single
 line to ``stdout`` that contains the CRUSH location description. The arguments
