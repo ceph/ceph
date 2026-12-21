@@ -235,46 +235,89 @@ int64_t bluestore::GarbageCollector::estimate(
   return expected_for_release - expected_allocations;
 }
 
+// OnodeCacheShard: what every onode cache type shares
+void bluestore::OnodeCacheShard::_stamp(bluestore::Onode* o)
+{
+  if (o->cache_age_bin == age_bins.front()) {
+    return;  // the common case on the unpin path: touched again this bin
+  }
+  if (o->cache_age_bin) {
+    *(o->cache_age_bin) -= 1;
+  }
+  o->cache_age_bin = age_bins.front();
+  *(o->cache_age_bin) += 1;
+}
+
+void bluestore::OnodeCacheShard::_link_front(list_t& l, bluestore::Onode* o)
+{
+  l.push_front(*o);
+  _stamp(o);
+}
+
+void bluestore::OnodeCacheShard::_unlink(list_t& l, bluestore::Onode* o)
+{
+  *(o->cache_age_bin) -= 1;
+  o->cache_age_bin.reset();
+  l.erase(l.iterator_to(*o));
+}
+
+void bluestore::OnodeCacheShard::_evict(bluestore::Onode* o)
+{
+  ceph_assert(num);
+  --num;
+  o->clear_cached();
+  // remove will also decrement nref
+  o->c->onode_space._remove(o->oid);
+}
+
+void bluestore::OnodeCacheShard::maybe_unpin(bluestore::Onode* o)
+{
+  OnodeCacheShard* ocs = this;
+  ocs->lock.lock();
+  // It is possible that during waiting split_cache moved us to different OnodeCacheShard.
+  while (ocs != o->c->get_onode_cache()) {
+    ocs->lock.unlock();
+    ocs = o->c->get_onode_cache();
+    ocs->lock.lock();
+  }
+  ocs->_maybe_unpin_do(o);
+  ocs->lock.unlock();
+}
+
+void bluestore::OnodeCacheShard::_maybe_unpin_do(bluestore::Onode* o)
+{
+  if (o->is_cached() && o->pin_nref == 1) {
+    if (o->exists) {
+      _touch(o);
+    } else if (!o->lru_item.is_linked()) {
+      dout(20) << __func__ << " " << this << " " << o->oid << " removed"
+               << dendl;
+      _evict(o);
+    }
+  }
+}
+
+void bluestore::OnodeCacheShard::_move_pinned(bluestore::OnodeCacheShard *to,
+                                              bluestore::Onode *o)
+{
+  if (to == this) {
+    return;
+  }
+  _rm(o);
+  ceph_assert(o->nref > 1);
+  to->_add(o);
+}
+
 // LruOnodeCacheShard
 namespace bluestore {
 struct LruOnodeCacheShard : public bluestore::OnodeCacheShard {
-  typedef boost::intrusive::list<
-    bluestore::Onode,
-    boost::intrusive::member_hook<
-      bluestore::Onode,
-      boost::intrusive::list_member_hook<>,
-      &bluestore::Onode::lru_item> > list_t;
-
   list_t lru;
 
   explicit LruOnodeCacheShard(CephContext *cct) : bluestore::OnodeCacheShard(cct) {}
 
-  /// stamp the onode into the newest age bin, moving its count there
-  void _stamp(bluestore::Onode* o)
-  {
-    if (o->cache_age_bin == age_bins.front()) {
-      return;  // the common case on the unpin path: touched again this bin
-    }
-    if (o->cache_age_bin) {
-      *(o->cache_age_bin) -= 1;
-    }
-    o->cache_age_bin = age_bins.front();
-    *(o->cache_age_bin) += 1;
-  }
-  void _link_front(list_t& l, bluestore::Onode* o)
-  {
-    l.push_front(*o);
-    _stamp(o);
-  }
-  void _unlink(bluestore::Onode* o)
-  {
-    *(o->cache_age_bin) -= 1;
-    o->cache_age_bin.reset();
-    lru.erase(lru.iterator_to(*o));
-  }
   /// A use of the onode ended (its last pin was dropped): link the onode,
   /// or move it to the front.  Lock held, o->exists.
-  void _touch(bluestore::Onode* o)
+  void _touch(bluestore::Onode* o) override
   {
     if (o->lru_item.is_linked()) {
       // move onode within LRU
@@ -302,43 +345,11 @@ struct LruOnodeCacheShard : public bluestore::OnodeCacheShard {
   {
     o->clear_cached();
     if (o->lru_item.is_linked()) {
-      _unlink(o);
+      _unlink(lru, o);
     }
     ceph_assert(num);
     --num;
     dout(20) << __func__ << " " << this << " " << " " << o->oid << " removed, num=" << num << dendl;
-  }
-
-  void maybe_unpin(bluestore::Onode* o) override
-  {
-    LruOnodeCacheShard* ocs = this;
-    ocs->lock.lock();
-    // It is possible that during waiting split_cache moved us to different OnodeCacheShard.
-    while (ocs != o->c->get_onode_cache()) {
-      ocs->lock.unlock();
-      // all onode cache shards of a store are of the same type
-      ocs = static_cast<LruOnodeCacheShard*>(o->c->get_onode_cache());
-      ocs->lock.lock();
-    }
-    ocs->_maybe_unpin_do(o);
-    ocs->lock.unlock();
-  }
-
-  void _maybe_unpin_do(bluestore::Onode* o)
-  {
-    if (o->is_cached() && o->pin_nref == 1) {
-      if (o->exists) {
-        _touch(o);
-      } else if (!o->lru_item.is_linked()) {
-	ceph_assert(num);
-	--num;
-	o->clear_cached();
-	dout(20) << __func__ << " " << this << " " << o->oid << " removed"
-                 << dendl;
-        // remove will also decrement nref
-        o->c->onode_space._remove(o->oid);
-      }
-    }
   }
 
   void _trim_to(uint64_t new_size) override
@@ -358,27 +369,14 @@ struct LruOnodeCacheShard : public bluestore::OnodeCacheShard {
                << o->nref << " " << o->cached << dendl;
 
       *(o->cache_age_bin) -= 1;
+      o->cache_age_bin.reset();  // unlinked onodes carry no stamp
       if (o->pin_nref > 1) {
         // still in use: it is linked again, and stamped, when that use ends
-        o->cache_age_bin.reset();
         dout(20) << __func__ << " " << this << " " << " " << " " << o->oid << dendl;
       } else {
-	ceph_assert(num);
-        --num;
-        o->clear_cached();
-        o->cache_age_bin.reset();  // unlinked onodes carry no stamp
-        o->c->onode_space._remove(o->oid);
+        _evict(o);
       }
     }
-  }
-  void _move_pinned(bluestore::OnodeCacheShard *to, bluestore::Onode *o) override
-  {
-    if (to == this) {
-      return;
-    }
-    _rm(o);
-    ceph_assert(o->nref > 1);
-    to->_add(o);
   }
   void add_stats(uint64_t *onodes, uint64_t *pinned_onodes) override
   {

@@ -156,7 +156,7 @@ namespace bluestore {
 
     friend struct Collection;         // for split_cache()
     friend struct Onode;              // for put()
-    friend struct LruOnodeCacheShard; // for _remove()
+    friend struct OnodeCacheShard;    // for _remove()
     void _remove(const ghobject_t& oid);
   public:
     OnodeSpace(bluestore::OnodeCacheShard* c) : cache(c) {}

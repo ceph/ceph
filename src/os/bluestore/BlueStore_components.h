@@ -559,14 +559,41 @@ namespace bluestore {
     static OnodeCacheShard* create(CephContext* cct, std::string type,
       PerfCounters* logger);
 
+    typedef boost::intrusive::list<
+      Onode,
+      boost::intrusive::member_hook<
+        Onode,
+        boost::intrusive::list_member_hook<>,
+        &Onode::lru_item> > list_t;
+
     //The following methods prefixed with '_' to be called under
     // Shard's lock
     virtual void _add(Onode* o) = 0;
     virtual void _rm(Onode* o) = 0;
-    virtual void _move_pinned(OnodeCacheShard* to, Onode* o) = 0;
+    void _move_pinned(OnodeCacheShard* to, Onode* o);
 
-    virtual void maybe_unpin(Onode* o) = 0;
+    /// The last pin of an onode was dropped: a use of it ended. Takes the
+    /// lock of the shard that holds the onode now, which a PG split may
+    /// have changed.
+    void maybe_unpin(Onode* o);
     virtual void add_stats(uint64_t* onodes, uint64_t* pinned_onodes) = 0;
+
+  protected:
+    /// A use of a cached onode that exists ended: link it into the type's
+    /// list, or move it there. Lock held.
+    virtual void _touch(Onode* o) = 0;
+
+    /// stamp the onode into the newest age bin, moving its count there
+    void _stamp(Onode* o);
+    void _link_front(list_t& l, Onode* o);
+    void _unlink(list_t& l, Onode* o);
+    /// drop an unlinked, unpinned onode from the cache and its collection
+    void _evict(Onode* o);
+
+  private:
+    void _maybe_unpin_do(Onode* o);
+
+  public:
     bool empty() {
       return _get_num() == 0;
     }
