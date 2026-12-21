@@ -237,7 +237,9 @@ options:
     it was set to false is removed at the next update from them; what that
     value already set up, such as the messenger, stays. RBD and CephFS
     mirroring set it to false, before connecting, on their connections to a
-    peer cluster, whose monitors are run by that cluster's administrators.
+    peer cluster, and so does an RBD live-migration source in another cluster
+    on its connection to that cluster: their monitors are run by that
+    cluster's administrators.
   default: true
   tags:
   - config

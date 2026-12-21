@@ -192,10 +192,28 @@ it utilizes native Ceph operations. For example, to import from the image
 .. note::
   The ``key`` parameter supports storing the key in the MON config-key store
   by utilizing ``config://`` prefix followed by the path in the MON config-key
-  store to the key (key reference). Values can be stored in the config-key store
-  via ``ceph config-key set <key-path> <value>`` (e.g.
-  ``ceph config-key set rbd/native/my_key AQAz7EVWygILFRAAdIcuJ12opU/JKyfFmxhuaw==``
-  and ``"key": "config://rbd/native/my_key"`` in ``source-spec``).
+  store to the key (key reference). The path must be
+  ``rbd/migration/<pool-id>/default/<name>`` for a target image in the pool's
+  default namespace, or ``rbd/migration/<pool-id>/namespace/<namespace>/<name>``
+  for one in a namespace, where ``<pool-id>`` is the ID of the target image's
+  pool (``ceph osd pool ls detail``) and ``<name>`` contains no ``/``. Values
+  can be stored in the config-key store via
+  ``ceph config-key set <key-path> <value>`` (e.g.
+  ``ceph config-key set rbd/migration/2/default/my_key AQAz7EVWygILFRAAdIcuJ12opU/JKyfFmxhuaw==``
+  and ``"key": "config://rbd/migration/2/default/my_key"`` in ``source-spec``).
+  Every client that opens the target image reads the key with its own
+  credentials, so store under a pool's or namespace's path only what the users
+  of that pool or namespace may know. The client option
+  ``rbd_migration_allow_any_config_key`` allows any path; a migration prepared
+  with another path opens only with that option set on the clients that open
+  it, until it is committed. It can also be aborted and prepared again, which
+  deletes the target image with every write made to it since it was prepared.
+
+.. note::
+  The connection to another cluster (``mon_host`` and ``key``, or
+  ``cluster_name``) takes no options from that cluster's Monitor configuration
+  database. Options for it can be set in the local ``<cluster-name>.conf`` file
+  when ``cluster_name`` is used.
 
 The ``qcow`` format can be used to describe a QCOW (QEMU copy-on-write) block
 device. Both the QCOW (v1) and QCOW2 formats are currently supported with the
@@ -317,18 +335,22 @@ as follows::
             "stream": {
                 "type": "s3",
                 "url": "https://s3.ceph.com/bucket/image.raw",
-                "access_key": "config://rbd/s3/my_access_key",
-                "secret_key": "config://rbd/s3/my_secret_key"
+                "access_key": "config://rbd/migration/2/default/my_access_key",
+                "secret_key": "config://rbd/migration/2/default/my_secret_key"
             }
         }
 
 .. note::
   The ``access_key`` and ``secret_key`` parameters support storing the keys in
   the MON config-key store by utilizing ``config://`` prefix followed by the
-  path in the MON config-key store to the key (key reference). Values can be
-  stored in the config-key store via ``ceph config-key set <key-path> <value>``
-  (e.g. ``ceph config-key set rbd/s3/my_access_key NX5QOQKC6BH2IDN8HC7A`` and
-  ``"access_key": "config://rbd/s3/my_access_key"`` in ``source-spec``).
+  path in the MON config-key store to the key (key reference), under the same
+  path as for the ``native`` format's ``key``. Values can be stored in the
+  config-key store via ``ceph config-key set <key-path> <value>`` (e.g.
+  ``ceph config-key set rbd/migration/2/default/my_access_key NX5QOQKC6BH2IDN8HC7A``
+  and ``"access_key": "config://rbd/migration/2/default/my_access_key"`` in
+  ``source-spec``). The access key is sent to the URL as it is, and must not
+  contain control characters; neither may the URL of an ``http`` or ``s3``
+  stream.
 
 The ``nbd`` stream can be used to import from a remote NBD export. Its
 ``source-spec`` JSON is encoded as follows::
