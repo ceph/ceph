@@ -34,6 +34,22 @@ TEST(utime_t, gmtime)
   }
 }
 
+TEST(utime_t, normalize_whole_second)
+{
+  utime_t half(1, 500000000);
+  utime_t sum = half + half;
+  EXPECT_EQ(3u, sum.sec());
+  EXPECT_EQ(0, sum.nsec());
+  EXPECT_EQ(utime_t(3, 0), sum);
+  utime_t acc = half;
+  acc += half;
+  EXPECT_EQ(utime_t(3, 0), acc);
+  EXPECT_EQ(utime_t(2, 0), utime_t(1, 1000000000));
+  utime_t t(5, 500000000);
+  t -= 0.5;
+  EXPECT_EQ(utime_t(5, 0), t);
+}
+
 TEST(utime_t, asctime)
 {
   utime_t t(1556122013, 839991182);
