@@ -566,6 +566,16 @@ class CephadmOrchestrator(orchestrator.Orchestrator, MgrModule):
             'Set to true to keep autoscaling on during upgrade.'
         ),
         Option(
+            'availability_tracking_during_upgrade',
+            type='bool',
+            default=False,
+            desc='Opt-in to keep pool availability tracking enabled during an upgrade. '
+            'When False (default), cephadm disables the mon option '
+            'enable_availability_tracking for the duration of each upgrade, so that '
+            'daemon restarts are not counted as pool downtime, and restores the '
+            'previous setting when the upgrade completes or is stopped.'
+        ),
+        Option(
             'service_discovery_port',
             type='int',
             default=8765,
@@ -822,6 +832,7 @@ class CephadmOrchestrator(orchestrator.Orchestrator, MgrModule):
             self.autotune_memory_target_ratio = 0.0
             self.autotune_interval = 0
             self.pg_autoscale_during_upgrade = False
+            self.availability_tracking_during_upgrade = False
             self.ssh_user: Optional[str] = None
             self._ssh_options: Optional[str] = None
             self.tkey = NamedTemporaryFile()

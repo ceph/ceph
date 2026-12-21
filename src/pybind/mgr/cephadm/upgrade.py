@@ -67,6 +67,10 @@ CEPH_MDSMAP_NOT_JOINABLE = (1 << 0)
 # TODO: need a better way to handle these for staggered upgrades
 # currently they just disappear and re-appear as each bit of the
 # staggered upgrade starts and stops
+# mon option that cephadm turns off for the duration of an upgrade, so that
+# the daemon restarts of an upgrade are not counted as pool downtime
+AVAILABILITY_TRACKING_OPTION = 'enable_availability_tracking'
+
 MID_UPGRADE_MUTED_WARNINGS = [
     'AUTH_INSECURE_KEYS_ALLOWED',
     'AUTH_INSECURE_KEYS_CREATABLE',
@@ -319,6 +323,9 @@ class UpgradeState:
                  health_warnings_mute_skipped: Optional[bool] = False,
                  health_warnings_muted_by_upgrade: Optional[List[str]] = None,
                  target_image_pre_pull_hosts: Optional[List[str]] = None,
+                 availability_tracking_disabled: Optional[bool] = False,
+                 availability_tracking_skipped: Optional[bool] = False,
+                 availability_tracking_prior_value: Optional[str] = None,
                  ):
 
         self._target_name: str = target_name  # Use CephadmUpgrade.target_image instead.
@@ -356,6 +363,16 @@ class UpgradeState:
         # before that list was stored, so every mid-upgrade mute is cleared.
         self.health_warnings_muted_by_upgrade = health_warnings_muted_by_upgrade
         self.target_image_pre_pull_hosts = list(target_image_pre_pull_hosts or [])
+        # True while this upgrade holds enable_availability_tracking off.
+        # Stored, so that a new mgr does not record its own 'false' as the
+        # value to restore.
+        self.availability_tracking_disabled = availability_tracking_disabled
+        # set when tracking was found off (or is kept on by the operator), so
+        # the decision is made once per upgrade
+        self.availability_tracking_skipped = availability_tracking_skipped
+        # mon section value before the upgrade; None means there was no mon
+        # section entry, and the restore removes the entry
+        self.availability_tracking_prior_value = availability_tracking_prior_value
 
     def to_json(self) -> dict:
         return {
@@ -385,6 +402,9 @@ class UpgradeState:
             'health_warnings_mute_skipped': self.health_warnings_mute_skipped,
             'health_warnings_muted_by_upgrade': self.health_warnings_muted_by_upgrade,
             'target_image_pre_pull_hosts': self.target_image_pre_pull_hosts,
+            'availability_tracking_disabled': self.availability_tracking_disabled,
+            'availability_tracking_skipped': self.availability_tracking_skipped,
+            'availability_tracking_prior_value': self.availability_tracking_prior_value,
         }
 
     @classmethod
@@ -434,6 +454,7 @@ class CephadmUpgrade:
         # cannot schedule OSDs outside the bucket.
         self._ok_to_upgrade_osds_in_crush_bucket: Optional[Set[str]] = None
         self._logged_health_mute_read_failure = False
+        self._logged_availability_tracking_failure = False
         self._nvmeof_disabled_daemons: Set[str] = set()
         self.image_prepull = UpgradeImagePrePull(self)
 
@@ -989,6 +1010,125 @@ class CephadmUpgrade:
                     f'Failed to unmute health warning {health_warning_name} after upgrade: {str(e)}'
                 )
 
+    def _log_availability_tracking_failure(self, message: str, *args: Any) -> None:
+        # _do_upgrade retries on every pass, so log the first failure as an
+        # error and later ones at debug level
+        if self._logged_availability_tracking_failure:
+            self.mgr.log.debug(message, *args)
+            return
+        self._logged_availability_tracking_failure = True
+        self.mgr.log.error(message, *args)
+
+    def _availability_tracking_mon_value(self) -> Optional[str]:
+        """Return the value set for the mon section, or None if not set.
+
+        Only an entry without a mask counts: that is the entry that this
+        upgrade sets and removes.
+        """
+        _, out, _ = self.mgr.check_mon_command({
+            'prefix': 'config dump',
+            'format': 'json',
+        })
+        for entry in json.loads(out):
+            if (entry.get('section') == 'mon'
+                    and entry.get('name') == AVAILABILITY_TRACKING_OPTION
+                    and not entry.get('mask')):
+                return str(entry.get('value'))
+        return None
+
+    def _ensure_availability_tracking_disabled(self) -> None:
+        """Turn pool availability tracking off for the duration of the upgrade.
+
+        The daemon restarts of an upgrade are planned, so they must not be
+        counted as pool downtime. This runs on every pass of _do_upgrade, so
+        a mgr that takes over an upgrade started by an older mgr also turns
+        tracking off before it upgrades the mons and OSDs.
+        """
+        assert self.upgrade_state
+        if (self.upgrade_state.availability_tracking_disabled
+                or self.upgrade_state.availability_tracking_skipped):
+            return
+        if self.mgr.availability_tracking_during_upgrade:
+            logger.info('Upgrade: mgr/cephadm/availability_tracking_during_upgrade is true, '
+                        'leaving pool availability tracking as it is')
+            self.upgrade_state.availability_tracking_skipped = True
+            self._save_upgrade_state()
+            return
+        try:
+            _, out, _ = self.mgr.check_mon_command({
+                'prefix': 'config get',
+                'who': 'mon',
+                'key': AVAILABILITY_TRACKING_OPTION,
+            })
+            if out.strip().lower() not in ('true', '1', 'yes', 'on'):
+                logger.info('Upgrade: pool availability tracking is off, nothing to do')
+                self.upgrade_state.availability_tracking_skipped = True
+                self._save_upgrade_state()
+                return
+            prior = self._availability_tracking_mon_value()
+            self.mgr.check_mon_command({
+                'prefix': 'config set',
+                'who': 'mon',
+                'name': AVAILABILITY_TRACKING_OPTION,
+                'value': 'false',
+            })
+        except MonCommandFailed as e:
+            if f'retval: {-errno.ENOENT}' in str(e):
+                # mons from before the option existed do not track availability
+                logger.info('Upgrade: mons do not know %s, nothing to do',
+                            AVAILABILITY_TRACKING_OPTION)
+                self.upgrade_state.availability_tracking_skipped = True
+                self._save_upgrade_state()
+                return
+            self._log_availability_tracking_failure(
+                'Upgrade: failed to turn off pool availability tracking: %s', e)
+            return
+        except Exception as e:
+            self._log_availability_tracking_failure(
+                'Upgrade: failed to turn off pool availability tracking: %s', e)
+            return
+        logger.info('Upgrade: turned off pool availability tracking for the upgrade '
+                    '(mon value before: %s)', prior)
+        self.upgrade_state.availability_tracking_disabled = True
+        self.upgrade_state.availability_tracking_prior_value = prior
+        self._save_upgrade_state()
+
+    def _restore_availability_tracking(self) -> None:
+        """Restore the value that enable_availability_tracking had before the upgrade.
+
+        If the operator changed the mon value during the upgrade, keep the
+        operator's value.
+        """
+        assert self.upgrade_state
+        if not self.upgrade_state.availability_tracking_disabled:
+            return
+        prior = self.upgrade_state.availability_tracking_prior_value
+        try:
+            current = self._availability_tracking_mon_value()
+            if current != 'false':
+                logger.info('Upgrade: %s was changed during the upgrade (mon value: %s), '
+                            'not restoring it', AVAILABILITY_TRACKING_OPTION, current)
+            elif prior is None:
+                self.mgr.check_mon_command({
+                    'prefix': 'config rm',
+                    'who': 'mon',
+                    'name': AVAILABILITY_TRACKING_OPTION,
+                })
+            else:
+                self.mgr.check_mon_command({
+                    'prefix': 'config set',
+                    'who': 'mon',
+                    'name': AVAILABILITY_TRACKING_OPTION,
+                    'value': prior,
+                })
+        except Exception as e:
+            self.mgr.log.error(
+                f'Upgrade: failed to restore pool availability tracking: {e}. Restore it '
+                f'with: ceph config set mon {AVAILABILITY_TRACKING_OPTION} true')
+            return
+        logger.info('Upgrade: restored pool availability tracking')
+        self.upgrade_state.availability_tracking_disabled = False
+
     def _hosts_include_osds(self, hosts: List[str]) -> bool:
         """Return True if any OSD daemon is on one of the given hosts."""
         osds = self.mgr.cache.get_daemons_by_type('osd')
@@ -1303,6 +1443,8 @@ class CephadmUpgrade:
 
         if self.upgrade_state.health_warnings_muted:
             self._unmute_upgrade_related_health_warnings()
+
+        self._restore_availability_tracking()
 
         target_image = self.target_image
         self.mgr.log.info('Upgrade: Stopped')
@@ -2925,6 +3067,7 @@ class CephadmUpgrade:
         if getattr(self.upgrade_state, 'noautoscale_set', False):
             self._unset_noautoscale()
             self.upgrade_state.noautoscale_set = False
+        self._restore_availability_tracking()
         logger.info('Upgrade: Complete!')
         self.mgr.version_tracker.update_cluster_version_status(upgrade_state=self.upgrade_state, status=UpgradeStatus.COMPLETE)
         if self.upgrade_state.progress_id:
@@ -3068,6 +3211,7 @@ class CephadmUpgrade:
         image_settings = self.get_distinct_container_image_settings()
 
         self._ensure_upgrade_health_mutes()
+        self._ensure_availability_tracking_disabled()
         daemons = self._get_filtered_daemons()
         upgraded_daemon_count: int = 0
         for daemon_type in CEPH_UPGRADE_ORDER:
