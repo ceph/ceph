@@ -1139,6 +1139,60 @@ done
             lambda: set(self._dirfrag_auth("/tree/a/big").values()) == prank,
             timeout=150)
 
+    def test_ephemeral_pin_dist_tree_gathered_before_tick(self):
+        """
+        That a directory that turns small before the ranks that imported its
+        fragments ticked once since the import still gathers them back.
+        Those ranks mark the fragments that the policy placed on them at
+        that tick, and gather back only marked ones.
+        """
+
+        path = "/tree/a/big"
+        _config_set_tmp(self, 'mds_export_ephemeral_fragtree_min_entries', 100000)
+        self._setup_big_dir(tree="tree", count=1000)
+        prank = set(self._dirfrag_auth("/tree/a").values())
+        self.assertEqual(len(prank), 1)
+        # Space the ticks of the other ranks out, so that they get the size
+        # decision of the auth before they tick after the import.  The
+        # tick resets the internal heartbeat of the MDS: raise its grace
+        # first, or the MDS reports itself unhealthy and is replaced, and
+        # restore it only once a tick at the old interval has passed.
+        others = [f"mds.{info['name']}" for info in self.fs.get_ranks(status=self.status)
+                  if info['rank'] not in prank]
+        for who in others:
+            self.config_set(who, 'mds_heartbeat_grace', 300)
+            self.addCleanup(self.config_rm, who, 'mds_heartbeat_grace')
+        self.addCleanup(time.sleep, 65)
+        for who in others:
+            self.config_set(who, 'mds_tick_interval', 60)
+            self.addCleanup(self.config_rm, who, 'mds_tick_interval')
+        # let a tick at the old interval pass
+        time.sleep(10)
+
+        self.wait_until_true(lambda: len(self._dirfrag_auth(path)) > 1, timeout=60)
+        self.config_set('mds', 'mds_export_ephemeral_fragtree_min_entries', 500)
+        self._wait_dist_tree(path, 3)
+
+        # the fragments that no tick has marked yet
+        unmarked = []
+        for info in self.fs.get_ranks(status=self.status):
+            if info['rank'] in prank:
+                continue
+            dirs = self.fs.rank_asok(["dump", "dir", path], rank=info['rank'],
+                                     status=self.status)
+            unmarked += [d['dirfrag'] for d in dirs or []
+                         if d.get('is_auth') and 'auxsubtree' not in d['states']]
+        log.info(f"{path}: {len(unmarked)} fragments not marked yet: {unmarked}")
+        self.assertNotEqual(unmarked, [], "the importers ticked after the "
+                            "import")
+        self.config_set('mds', 'mds_export_ephemeral_fragtree_min_entries', 100000)
+
+        self._wait_no_dist_tree(path)
+        # failed if buggy: the unmarked fragments stay on the importers
+        self.wait_until_true(
+            lambda: set(self._dirfrag_auth(path).values()) == prank,
+            timeout=150)
+
     def test_ephemeral_pin_dist_tree_min_entries_from_zero(self):
         """
         That setting mds_export_ephemeral_fragtree_min_entries from 0 to
