@@ -100,6 +100,23 @@ function TEST_enable_names_pool_and_rule() {
         return 1
 }
 
+# Every pool whose rule cannot be created is named, in pool id order.
+function TEST_enable_names_every_pool() {
+    local dir=$1
+
+    setup_two_datacenters $dir || return 1
+    create_ec_pool ec-k4-m2 4 2 || return 1
+    ceph osd pool create rep-1zone --pool_type replicated || return 1
+    create_ec_pool ec-k5-m2 5 2 || return 1
+    expect_error $dir \
+        "Error EINVAL: pool 'ec-k4-m2': cannot create crush rule ec-k4-m2-stretch: zone dc[12] has only 3 items of type host; replica 6 per zone requires at least 6 hosts; pool 'ec-k5-m2': cannot create crush rule ec-k5-m2-stretch: zone dc[12] has only 3 items of type host; replica 7 per zone requires at least 7 hosts$" \
+        ceph mon enable_stretch_mode --dividing_bucket datacenter || return 1
+    ! grep -q rep-1zone $dir/err || return 1
+    ceph osd crush rule ls
+    ! ceph osd crush rule ls | grep -qx -e rep-1zone -e 'ec-k.-m2-stretch' || \
+        return 1
+}
+
 # The same rule, created by ceph osd pool set num_zones.
 function TEST_pool_set_num_zones_names_pool_and_rule() {
     local dir=$1

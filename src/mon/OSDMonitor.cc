@@ -19988,25 +19988,38 @@ int OSDMonitor::enable_stretch_mode(ostream& ss,
   cmdmap_t replicated_cmdmap = ec_cmdmap;
   replicated_cmdmap["replica"] = int64_t(STRETCH_MODE_REPLICA);
   bool created = false;
+  int failed = 0;
   for (const auto& [id, change] : plan) {
     const pg_pool_t& p = osdmap.pools.at(id);
     if (p.is_replicated() && !new_crush_rule.empty()) {
       continue;
     }
     int rule = -1;
+    stringstream pss;
     if (change == StretchModeChange::STRETCH) {
       r = prepare_num_zones_crush_rule(
         p.is_erasure() ? ec_cmdmap : replicated_cmdmap,
-        osdmap.pool_name.at(id), 2, p, &rule, &ss);
+        osdmap.pool_name.at(id), 2, p, &rule, &pss);
     } else {
       r = prepare_replica_crush_rule(osdmap.pool_name.at(id), p,
-                                     STRETCH_MODE_REPLICA, &rule, &ss);
+                                     STRETCH_MODE_REPLICA, &rule, &pss);
     }
     if (r == -EAGAIN) {
       created = true;
     } else if (r < 0) {
-      return r;
+      // every pool whose rule cannot be created, on the one line of the
+      // reply; the failed command removes the rules it created
+      string why = pss.str();
+      std::replace(why.begin(), why.end(), '\n', ' ');
+      ss << (failed ? "; " : "")
+         << why.substr(0, why.find_last_not_of(' ') + 1);
+      if (!failed) {
+        failed = r;
+      }
     }
+  }
+  if (failed) {
+    return failed;
   }
   if (created) {
     return -EAGAIN;
