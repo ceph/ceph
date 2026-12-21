@@ -1,3 +1,5 @@
+from typing import Optional
+
 import dataclasses
 import logging
 import time
@@ -11,8 +13,38 @@ from smb.handler import _FakeEarmarkResolver
 class _FakeToolExecer:
     """Mock tool executor for testing."""
 
+    def __init__(self, owners: Optional[dict[str, str]] = None) -> None:
+        self.owners: dict[str, str] = dict(owners or {})
+
     def tool_exec(self, cmd: list[str]) -> tuple[int, str, str]:
         """Mock tool_exec that returns success."""
+        import json
+
+        if 'radosgw-admin' in cmd and 'bucket' in cmd and 'stats' in cmd:
+            bucket = (
+                cmd[cmd.index('--bucket') + 1]
+                if '--bucket' in cmd
+                else 'my-bucket'
+            )
+            return (
+                0,
+                json.dumps(
+                    {
+                        'owner': self.owners.get(bucket, 'testuser'),
+                        'bucket': bucket,
+                        'usage': {},
+                    }
+                ),
+                '',
+            )
+        if 'radosgw-admin' in cmd and 'user' in cmd and 'info' in cmd:
+            info = {
+                'user_id': 'testuser',
+                'keys': [
+                    {'access_key': 'ACCESS123', 'secret_key': 'SECRET456'}
+                ],
+            }
+            return (0, json.dumps(info), '')
         return (0, '{}', '')
 
 
@@ -50,6 +82,172 @@ def test_clusters_empty(thandler):
 def test_shares_empty(thandler):
     clusters = thandler.share_ids()
     assert clusters == []
+
+
+def test_cephfs_share_with_stale_share_shows_in_additional_results(
+    thandler, monkeypatch
+):
+    cluster = _cluster(
+        cluster_id='smb2',
+        auth_mode=smb.enums.AuthMode.USER,
+        user_group_settings=[
+            smb.resources.UserGroupSource(
+                source_type=smb.resources.UserGroupSourceType.EMPTY,
+            ),
+        ],
+    )
+    stale_share = smb.resources.Share(
+        cluster_id='smb2',
+        share_id='stale-cephfs',
+        cephfs=_cephfs(volume='mycephfs', path='/', subvolume='sv_deleted'),
+    )
+    target = smb.resources.RemovedShare(
+        cluster_id='smb2', share_id='target-share'
+    )
+    target_share = smb.resources.Share(
+        cluster_id='smb2',
+        share_id='target-share',
+        cephfs=_cephfs(volume='mycephfs', path='/'),
+    )
+    initial = thandler.apply([cluster, stale_share, target_share])
+    assert initial.success, initial.to_simplified()
+
+    # Mock resolver so only sv_deleted fails during sync
+    orig_resolve = thandler._path_resolver.resolve
+
+    def mock_resolve(vol, group, subvol, path):
+        if subvol == 'sv_deleted':
+            raise smb.fs.CephFSSubvolumeResolutionError(
+                f"Subvolume '{subvol}' not found"
+            )
+        return orig_resolve(vol, group, subvol, path)
+
+    monkeypatch.setattr(thandler._path_resolver, 'resolve', mock_resolve)
+
+    group = thandler.apply([target])
+    squashed = group.squash(target).to_simplified()
+
+    # Assert CLI output
+    assert squashed['success'] is True
+    assert squashed['resource'] == target.to_simplified()
+    assert len(squashed['additional_results']) == 1
+    assert squashed['additional_results'][0]['resource'] == (
+        stale_share.to_simplified()
+    )
+    assert squashed['additional_results'][0]['success'] is False
+
+    # Assert public_store (Samba config was updated and stale share skipped)
+    cfg = thandler.public_store['smb2', 'config.smb'].get()
+    active_shares = cfg['configs']['smb2']['shares']
+    assert 'target-share' not in active_shares
+    assert 'stale-cephfs' not in active_shares
+
+
+def test_rgw_share_creation_with_stale_share_shows_in_additional_results(
+    thandler, monkeypatch
+):
+    cluster = _cluster(
+        cluster_id='smb2',
+        auth_mode=smb.enums.AuthMode.USER,
+        user_group_settings=[
+            smb.resources.UserGroupSource(
+                source_type=smb.resources.UserGroupSourceType.EMPTY,
+            ),
+        ],
+    )
+    stale_share = smb.resources.Share(
+        cluster_id='smb2',
+        share_id='stale-cephfs',
+        cephfs=_cephfs(volume='mycephfs', path='/', subvolume='sv_deleted'),
+    )
+    initial = thandler.apply([cluster, stale_share])
+    assert initial.success, initial.to_simplified()
+
+    # Mock resolver so only sv_deleted fails during sync
+    orig_resolve = thandler._path_resolver.resolve
+
+    def mock_resolve(vol, group, subvol, path):
+        if subvol == 'sv_deleted':
+            raise smb.fs.CephFSSubvolumeResolutionError(
+                f"Subvolume '{subvol}' not found"
+            )
+        return orig_resolve(vol, group, subvol, path)
+
+    monkeypatch.setattr(thandler._path_resolver, 'resolve', mock_resolve)
+
+    rgw_share = smb.resources.Share(
+        cluster_id='smb2',
+        share_id='rgw-share1',
+        rgw=smb.resources.RGWStorage(
+            bucket='my-bucket',
+            user_id='testuser',
+        ),
+    )
+
+    group = thandler.apply([rgw_share])
+    squashed = group.squash(rgw_share).to_simplified()
+
+    # Assert CLI output
+    assert squashed['success'] is True
+    assert squashed['resource']['share_id'] == 'rgw-share1'
+    assert len(squashed['additional_results']) == 2
+    assert (
+        squashed['additional_results'][0]['resource']['resource_type']
+        == 'ceph.smb.rgw.credential'
+    )
+    assert squashed['additional_results'][0]['success'] is True
+    assert squashed['additional_results'][1]['resource'] == (
+        stale_share.to_simplified()
+    )
+    assert squashed['additional_results'][1]['success'] is False
+
+    # Assert public_store (Samba config was updated with new RGW share, stale share skipped)
+    cfg = thandler.public_store['smb2', 'config.smb'].get()
+    active_shares = cfg['configs']['smb2']['shares']
+    assert 'rgw-share1' in active_shares
+    assert 'stale-cephfs' not in active_shares
+
+
+def test_apply_error_reports_all_unapplied_shares(thandler, monkeypatch):
+    cluster = _cluster(
+        cluster_id='smb2',
+        auth_mode=smb.enums.AuthMode.USER,
+        user_group_settings=[
+            smb.resources.UserGroupSource(
+                source_type=smb.resources.UserGroupSourceType.EMPTY,
+            ),
+        ],
+    )
+    assert thandler.apply([cluster]).success
+
+    orig = thandler._path_resolver.resolve_exists
+
+    def flaky(vol, group, subvol, path):
+        if subvol == 'sv1':
+            raise smb.fs.CephFSSubvolumeResolutionError('temporary failure')
+        return orig(vol, group, subvol, path)
+
+    monkeypatch.setattr(thandler._path_resolver, 'resolve_exists', flaky)
+
+    s1 = smb.resources.Share(
+        cluster_id='smb2',
+        share_id='share1',
+        cephfs=_cephfs(volume='mycephfs', path='/', subvolume='sv1'),
+    )
+    s2 = smb.resources.Share(
+        cluster_id='smb2',
+        share_id='share2',
+        cephfs=_cephfs(volume='mycephfs', path='/'),
+    )
+
+    group = thandler.apply([s1, s2])
+    assert not group.success
+    by_id = {r.src.share_id: r for r in group.resources(check=False)}
+    assert by_id['share1'].msg == 'temporary failure'
+    assert 'not applied' in by_id['share2'].msg
+    # nothing was published
+    cfg = thandler.public_store['smb2', 'config.smb'].get()
+    assert cfg['configs']['smb2']['shares'] == []
 
 
 def test_internal_apply_cluster(thandler):

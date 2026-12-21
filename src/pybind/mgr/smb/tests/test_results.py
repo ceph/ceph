@@ -568,6 +568,58 @@ def test_result_group_squash_fail():
         rg.squash(share)
 
 
+def test_result_group_squash_keeps_primary_success_with_failed_extra():
+    removed = smb.resources.RemovedShare(
+        cluster_id='smb2', share_id='share16'
+    )
+    stale_share = smb.resources.Share(
+        cluster_id='smb2',
+        share_id='share10',
+        cephfs=smb.resources.CephFSStorage(
+            volume='mycephfs', path='/', subvolume='sv10'
+        ),
+    )
+    extra = smb.results.ErrorResult(
+        stale_share,
+        msg='Subvolume no longer exists',
+    )
+    group = smb.results.ResultGroup(
+        [
+            smb.results.ResourceResult(removed, success=True),
+            extra,
+        ]
+    )
+
+    squashed = group.squash(removed).to_simplified()
+
+    assert squashed['success'] is True
+    assert squashed['resource'] == removed.to_simplified()
+    assert squashed['additional_results'] == [
+        {
+            'resource': stale_share.to_simplified(),
+            'msg': 'Subvolume no longer exists',
+            'success': False,
+        }
+    ]
+
+
+def test_result_group_squash_omits_empty_additional_results():
+    share = smb.resources.Share(
+        cluster_id='smb2',
+        share_id='share1',
+        cephfs=smb.resources.CephFSStorage(volume='myvol', path='/'),
+    )
+    group = smb.results.ResultGroup(
+        [smb.results.ResourceResult(share, success=True)]
+    )
+
+    squashed = group.squash(share).to_simplified()
+
+    assert squashed['success'] is True
+    assert squashed['resource'] == share.to_simplified()
+    assert 'additional_results' not in squashed
+
+
 def test_result_group_convert():
     ja = smb.resources.JoinAuth(
         auth_id='join1',
