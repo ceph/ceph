@@ -134,6 +134,9 @@ enum {
 };
 
 
+class ceph_lock_state_t;
+struct ceph_filelock;
+
 class Server {
 public:
   using clock = ceph::coarse_mono_clock;
@@ -189,6 +192,12 @@ public:
   void reclaim_session(Session *session, const cref_t<MClientReclaim> &m);
   void finish_reclaim_session(Session *session, const ref_t<MClientReclaimReply> &reply=nullptr);
   void handle_client_reclaim(const cref_t<MClientReclaim> &m);
+  void hold_session_locks(Session *target, std::string_view uuid);
+  void release_reclaim_locks(std::string_view uuid, std::string_view why);
+  void expire_reclaim_locks();
+  bool take_reclaim_locks(Session *session, CInode *in,
+			  ceph_lock_state_t *lock_state,
+			  const ceph_filelock& fl);
 
   void reconnect_clients(MDSContext *reconnect_done_);
   void handle_client_reconnect(const cref_t<MClientReconnect> &m);
@@ -389,6 +398,20 @@ public:
   bool terminating_sessions = false;
 
   std::set<client_t> client_reclaim_gather;
+
+  /*
+   * The file locks of sessions that a reclaim with CEPH_RECLAIM_LOCKS
+   * killed, by the uuid of these sessions. The locks stay in the lock
+   * state of their inodes, under the clients that set them, so that they
+   * conflict as before. A session with that uuid takes them over, lock by
+   * lock.
+   */
+  struct ReclaimLocks {
+    std::set<client_t> clients;
+    std::set<CInode*> inodes;	// each holds PIN_RECLAIMLOCKS and an auth pin
+    clock::time_point expires;
+  };
+  std::map<std::string, ReclaimLocks, std::less<>> reclaim_locks;
 
   std::set<client_t> get_laggy_clients() const {
     return laggy_clients;

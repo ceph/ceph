@@ -2513,6 +2513,7 @@ private:
   int reclaim_errno = 0;
   epoch_t reclaim_osd_epoch = 0;
   entity_addrvec_t reclaim_target_addrs;
+  bool reclaim_locks_held = false;
 
   // dentry lease metrics
   uint64_t dentry_nr = 0;

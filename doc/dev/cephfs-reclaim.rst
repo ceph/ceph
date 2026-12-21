@@ -89,6 +89,33 @@ CEPH_RECLAIM_RESET
    should just be discarded. Any state held by the previous client
    should be released immediately.
 
+CEPH_RECLAIM_LOCKS
+   Like CEPH_RECLAIM_RESET, the old session is killed at once. The file
+   locks that it held are not released though: the MDS keeps them, where
+   they go on conflicting with the requests of every other client. When
+   the new session, once it has the uuid of the old one, takes a file
+   lock, what is kept of the old session in that range gives way to it.
+   What is left is released when the client calls ceph_finish_reclaim,
+   or by the MDS after the ``session_autoclose`` of the file system.
+
+   An NFS server whose clients reclaim their locks after its restart
+   uses this to keep the clients of other NFS servers from taking those
+   locks meanwhile. The other servers then need no grace period for
+   that restart.
+
+   This flag is used alone. An MDS that does not know it answers
+   -EINVAL, upon which the client should call ceph_finish_reclaim and
+   start again with CEPH_RECLAIM_RESET.
+
+   Limits: the locks are kept in the memory of the MDS, so they are lost
+   as before when the MDS fails over while they are kept. An inode
+   with such locks is not exported to another MDS rank until they are
+   released. With more than one active MDS only the first rank that
+   the client asks keeps locks: it has the old client blocklisted, upon
+   which the other ranks drop the session, and its locks, before they
+   are asked. Open files, and the caps of the old session, are released
+   as with CEPH_RECLAIM_RESET.
+
 Finishing Reclaim
 -----------------
 After the Ceph client has completed all of its reclaim operations, the
@@ -209,3 +236,32 @@ immediately.
 	 */
 	ceph_mount(cmount, rootpath);
 	...
+
+Example 2: Keep The File Locks For The New Session
+--------------------------------------------------
+An NFS server that restarts starts its own grace period, and has the MDS
+keep the file locks of its previous session while its clients reclaim
+them. The other NFS servers go on as usual.
+
+(Note: error handling omitted for clarity)
+
+.. code-block:: c
+
+	ceph_set_session_timeout(cmount, 300);
+
+	rc = ceph_start_reclaim(cmount, uuid, CEPH_RECLAIM_LOCKS);
+	if (rc != 0 && rc != -ENOENT) {
+		/* An older MDS: discard the old session instead */
+		ceph_finish_reclaim(cmount);
+		rc = ceph_start_reclaim(cmount, uuid, CEPH_RECLAIM_RESET);
+		ceph_finish_reclaim(cmount);
+	}
+
+	/* The locks are kept for the session with this uuid */
+	ceph_set_uuid(cmount, uuid);
+	ceph_mount(cmount, rootpath);
+
+	/* ... the NFS clients reclaim their locks: ceph_ll_setlk ... */
+
+	/* The grace period is over: release what was not reclaimed */
+	ceph_finish_reclaim(cmount);

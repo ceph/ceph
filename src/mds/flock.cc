@@ -356,6 +356,42 @@ void ceph_lock_state_t::remove_lock(ceph_filelock removal_lock)
   }
 }
 
+bool ceph_lock_state_t::remove_client_range(client_t client, uint64_t start,
+					    uint64_t length)
+{
+  if (!client_held_lock_counts.count(client))
+    return false;
+
+  // one unlock for each owner of the client that has a lock in the range
+  list<ceph_filelock> unlocks;
+  for (const auto& [lock_start, lock] : held_locks) {
+    if ((client_t)lock.client != client)
+      continue;
+    if (length && lock_start >= start + length)
+      break;
+    if (lock.length && lock_start + lock.length <= start)
+      continue;
+    bool seen = false;
+    for (const auto& u : unlocks) {
+      if (ceph_filelock_owner_equal(u, lock)) {
+	seen = true;
+	break;
+      }
+    }
+    if (seen)
+      continue;
+    ceph_filelock unlock = lock;
+    unlock.start = start;
+    unlock.length = length;
+    unlock.type = CEPH_LOCK_UNLOCK;
+    unlocks.push_back(unlock);
+  }
+
+  for (const auto& u : unlocks)
+    remove_lock(u);
+  return !unlocks.empty();
+}
+
 bool ceph_lock_state_t::remove_all_from (client_t client)
 {
   bool cleared_any = false;
@@ -371,6 +407,12 @@ bool ceph_lock_state_t::remove_all_from (client_t client)
     cleared_any = true;
   }
 
+  remove_waiting_from(client);
+  return cleared_any;
+}
+
+void ceph_lock_state_t::remove_waiting_from(client_t client)
+{
   if (client_waiting_lock_counts.count(client)) {
     multimap<uint64_t, ceph_filelock>::iterator iter = waiting_locks.begin();
     while (iter != waiting_locks.end()) {
@@ -385,7 +427,6 @@ bool ceph_lock_state_t::remove_all_from (client_t client)
     }
     client_waiting_lock_counts.erase(client);
   }
-  return cleared_any;
 }
 
 void ceph_lock_state_t::adjust_locks(list<multimap<uint64_t, ceph_filelock>::iterator> old_locks,

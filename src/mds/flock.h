@@ -118,6 +118,18 @@ public:
   void remove_lock(const ceph_filelock removal_lock);
 
   bool remove_all_from(client_t client);
+  /// Forget the locks that a client waits for, and keep those that it holds
+  void remove_waiting_from(client_t client);
+
+  /**
+   * Remove what a client holds in a range, whoever of it holds it.
+   *
+   * @param client The client
+   * @param start The start of the range
+   * @param length The length of the range, 0 for all that follows start
+   * @returns True if a lock was removed or made smaller
+   */
+  bool remove_client_range(client_t client, uint64_t start, uint64_t length);
 
   void encode(ceph::bufferlist& bl) const;
   void decode(ceph::bufferlist::const_iterator& bl);
