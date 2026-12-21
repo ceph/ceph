@@ -90,8 +90,11 @@ tasks:
       - ceph versions
       # to make sure mgr daemons upgrade is fully completed, including being deployed by a mgr on a new version
       # also serves as an early failure if manually upgrading the mgrs failed as --daemon-types won't be recognized
+      # pool availability tracking is on: each upgrade step turns it off and restores it
+      - ceph config set mon enable_availability_tracking true
       - ceph orch upgrade start --image quay.ceph.io/ceph-ci/ceph:$sha1 --daemon-types mgr
       - while ceph orch upgrade status | jq '.in_progress' | grep true && ! ceph orch upgrade status | jq '.message' | grep Error ; do ceph orch ps ; ceph versions ; ceph orch upgrade status ; sleep 30 ; done
+      - test "$(ceph config get mon enable_availability_tracking)" = true
       # verify only one version found for mgrs and that their version hash matches what we are upgrading to
       - ceph versions | jq -e '.mgr | length == 1'
       - ceph versions | jq -e '.mgr | keys' | grep $sha1
@@ -104,6 +107,7 @@ tasks:
       # upgrade only the mons on one of the two hosts
       - ceph orch upgrade start --image quay.ceph.io/ceph-ci/ceph:$sha1 --daemon-types mon --hosts $(ceph orch ps | grep mgr.x | awk '{print $2}')
       - while ceph orch upgrade status | jq '.in_progress' | grep true && ! ceph orch upgrade status | jq '.message' | grep Error ; do ceph orch ps ; ceph versions ; ceph orch upgrade status ; sleep 30 ; done
+      - test "$(ceph config get mon enable_availability_tracking)" = true
       - ceph orch ps
       # verify two different version seen for mons
       - ceph versions | jq -e '.mon | length == 2'
@@ -112,6 +116,7 @@ tasks:
       # upgrade mons on the other hosts
       - ceph orch upgrade start --image quay.ceph.io/ceph-ci/ceph:$sha1 --daemon-types mon --hosts $(ceph orch ps | grep mgr.y | awk '{print $2}')
       - while ceph orch upgrade status | jq '.in_progress' | grep true && ! ceph orch upgrade status | jq '.message' | grep Error ; do ceph orch ps ; ceph versions ; ceph orch upgrade status ; sleep 30 ; done
+      - test "$(ceph config get mon enable_availability_tracking)" = true
       - ceph orch ps
       # verify all mons now on same version and version hash matches what we are upgrading to
       - ceph versions | jq -e '.mon | length == 1'
@@ -121,8 +126,13 @@ tasks:
       - ceph orch upgrade status
       - ceph health detail
       # upgrade exactly 2 osd daemons
+      # pool availability tracking is off before this step: the upgrade must not turn it on
+      - ceph config rm mon enable_availability_tracking
       - ceph orch upgrade start --image quay.ceph.io/ceph-ci/ceph:$sha1 --daemon-types osd --limit 2
       - while ceph orch upgrade status | jq '.in_progress' | grep true && ! ceph orch upgrade status | jq '.message' | grep Error ; do ceph orch ps ; ceph versions ; ceph orch upgrade status ; sleep 30 ; done
+      - test "$(ceph config get mon enable_availability_tracking)" = false
+      - ceph config dump -f json | jq -e 'map(select(.name == "enable_availability_tracking")) | length == 0'
+      - ceph config set mon enable_availability_tracking true
       - ceph orch ps
       # verify two different versions now seen for osds
       - ceph versions | jq -e '.osd | length == 2'
@@ -133,6 +143,7 @@ tasks:
       # upgrade one more osd
       - ceph orch upgrade start --image quay.ceph.io/ceph-ci/ceph:$sha1 --daemon-types crash,osd --limit 1
       - while ceph orch upgrade status | jq '.in_progress' | grep true && ! ceph orch upgrade status | jq '.message' | grep Error ; do ceph orch ps ; ceph versions ; ceph orch upgrade status ; sleep 30 ; done
+      - test "$(ceph config get mon enable_availability_tracking)" = true
       - ceph orch ps
       - ceph versions | jq -e '.osd | length == 2'
       # verify now 8 daemons have been upgraded
@@ -141,7 +152,38 @@ tasks:
       - ceph orch upgrade status
       - ceph health detail
       - ceph orch upgrade start --image quay.ceph.io/ceph-ci/ceph:$sha1 --daemon-types crash,osd
+      # pool availability tracking is off while the upgrade runs, a mgr failover
+      # keeps it off, and a stop restores it
+      - |
+        set -ex
+        for i in $(seq 150); do
+          [ "$(ceph config get mon enable_availability_tracking)" = false ] && break
+          ceph orch upgrade status | jq -e '.in_progress == true'
+          sleep 2
+        done
+        test "$(ceph config get mon enable_availability_tracking)" = false
+      - *fail_mgr_and_wait
+      - ceph orch upgrade status | jq -e '.in_progress == true'
+      - test "$(ceph config get mon enable_availability_tracking)" = false
+      - ceph orch upgrade stop
+      - test "$(ceph config get mon enable_availability_tracking)" = true
+      - ceph config dump -f json | jq -e 'map(select(.section == "mon" and .name == "enable_availability_tracking")) | .[0].value == "true"'
+      # start the step again and let it complete. The new active mgr
+      # refuses the start until its daemon cache shows that both mgrs
+      # are upgraded, so retry for a short time.
+      - |
+        set -ex
+        ok=0
+        for i in $(seq 30); do
+          if ceph orch upgrade start --image quay.ceph.io/ceph-ci/ceph:$sha1 --daemon-types crash,osd; then
+            ok=1
+            break
+          fi
+          sleep 10
+        done
+        [ "$ok" = 1 ]
       - while ceph orch upgrade status | jq '.in_progress' | grep true && ! ceph orch upgrade status | jq '.message' | grep Error ; do ceph orch ps ; ceph versions ; ceph orch upgrade status ; sleep 30 ; done
+      - test "$(ceph config get mon enable_availability_tracking)" = true
       - ceph orch ps
       # verify all osds are now on same version and version hash matches what we are upgrading to
       - ceph versions | jq -e '.osd | length == 1'
@@ -159,5 +201,19 @@ tasks:
       - ceph versions | jq -e '.rgw | keys' | grep $sha1
       - ceph orch upgrade status
       - ceph health detail
+      # pool availability tracking is on before the upgrade: the upgrade must
+      # turn it off while it restarts daemons and restore it at the end.
+      # 4-wait.yaml checks the result against this baseline.
+      - ceph config set mon enable_availability_tracking true
+      - |
+        set -ex
+        for i in $(seq 60); do
+          ceph osd pool availability-status -f json | jq -e '.[] | select(.pool == "foo")' && break
+          sleep 5
+        done
+        b=$(ceph osd pool availability-status -f json | jq -c '[.[] | {pool, num_failures, downtime}]')
+        echo "$b" | jq -e '.[] | select(.pool == "foo")'
+        ceph config-key set upgrade-availability/baseline "$b"
+        ceph config-key set upgrade-availability/expect true
       # run upgrade one more time with no filter parameters to make sure anything left gets upgraded
       - ceph orch upgrade start --image quay.ceph.io/ceph-ci/ceph:$sha1

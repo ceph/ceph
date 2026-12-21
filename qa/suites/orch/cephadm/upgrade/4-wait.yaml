@@ -14,3 +14,23 @@ tasks:
       - ceph versions | jq -e '.overall | length == 1'
       - ceph versions | jq -e '.overall | keys' | grep $sha1
       - ceph orch ls | grep 'osd'
+      # pool availability tracking: restored after the upgrade, and the upgrade
+      # added no failures or downtime (baseline from 3-upgrade)
+      - |
+        set -ex
+        expect=$(ceph config-key get upgrade-availability/expect) || exit 0
+        ceph config dump -f json | jq -e --arg v "$expect" 'map(select(.section == "mon" and .name == "enable_availability_tracking")) | .[0].value == $v'
+        test "$(ceph config get mon enable_availability_tracking)" = "$expect"
+        b=$(ceph config-key get upgrade-availability/baseline)
+        sleep 30
+        a=$(ceph osd pool availability-status -f json)
+        echo "before: $b"
+        echo "after: $a"
+        jq -n -e --argjson b "$b" --argjson a "$a" '[$b[] as $x | $a[] | select(.pool == $x.pool) | .num_failures <= $x.num_failures and .downtime <= $x.downtime] | all'
+        # tracking runs again: the uptime of pool foo grows
+        u1=$(echo "$a" | jq '.[] | select(.pool == "foo") | .uptime')
+        sleep 20
+        u2=$(ceph osd pool availability-status -f json | jq '.[] | select(.pool == "foo") | .uptime')
+        [ "$u2" -gt "$u1" ]
+        ceph config-key rm upgrade-availability/baseline
+        ceph config-key rm upgrade-availability/expect
