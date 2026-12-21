@@ -377,8 +377,8 @@ options:
   level: advanced
   desc: The desired interval in seconds between scrubs of a specific PG.
   long_desc: The desired interval in seconds between scrubs of a specific PG.
-    Note that this option must be set at the global scope, or for
-    both mgr and osd.
+    Note that this option must be set at the ``global`` scope, or for
+    both ``mgr`` and ``osd``.
   fmt_desc: The desired interval in seconds between scrubs of a specific PG.
     Note that this option must be set at the ``global`` scope, or for
     both ``mgr`` and ``osd``.
@@ -391,7 +391,7 @@ options:
   level: advanced
   desc: The maximum interval in seconds for scrubbing each PG.
   long_desc: Scrub each PG no less often than this interval. Note that this option
-    must be set at the global scope, or for both mgr and osd.
+    must be set at the ``global`` scope, or for both ``mgr`` and ``osd``.
   fmt_desc: Scrub each PG no less often than this interval. Note that this option
     must be set at the ``global`` scope, or for both ``mgr`` and ``osd``.
   default: 7_day
@@ -535,8 +535,8 @@ options:
   level: advanced
   desc: The interval for "deep" scrubbing (fully reading all data).
   long_desc: Deep scrub each PG (i.e., verify data checksums) at least this
-    often. Note that this option must be set at the global scope, or for
-    both mgr and osd.
+    often. Note that this option must be set at the ``global`` scope, or for
+    both ``mgr`` and ``osd``.
   fmt_desc: Deep scrub each PG (i.e., verify data checksums) at least this
     often. Note that this option must be set at the ``global`` scope, or for
     both ``mgr`` and ``osd``.
