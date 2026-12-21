@@ -124,13 +124,16 @@ struct MonCapGrant {
    * @param service service (if any)
    * @param command command (if any)
    * @param command_args command args (if any)
+   * @param blanket whether a blanket grant counts, as such or as a
+   *                profile expands to one
    * @return bits we allow
    */
   mon_rwxa_t get_allowed(CephContext *cct,
 			 EntityName name,
 			 const std::string& service,
 			 const std::string& command,
-			 const std::map<std::string, std::string>& command_args) const;
+			 const std::map<std::string, std::string>& command_args,
+			 bool blanket = true) const;
 
   bool is_allow_all() const {
     return
@@ -175,6 +178,9 @@ struct MonCap {
    * @param op_may_read whether the operation may need to read
    * @param op_may_write whether the operation may need to write
    * @param op_may_exec whether the operation may exec
+   * @param blanket whether a blanket grant ('allow r', 'allow rw', also as
+   *                the read-only and read-write profiles expand to one)
+   *                counts; 'allow *' always does
    * @return true if the operation is allowed, false otherwise
    */
   bool is_capable(CephContext *cct,
@@ -183,7 +189,8 @@ struct MonCap {
 		  const std::string& command,
 		  const std::map<std::string, std::string>& command_args,
 		  bool op_may_read, bool op_may_write, bool op_may_exec,
-		  const entity_addr_t& addr) const;
+		  const entity_addr_t& addr,
+		  bool blanket = true) const;
 
   void encode(ceph::buffer::list& bl) const;
   void decode(ceph::buffer::list::const_iterator& bl);

@@ -402,14 +402,15 @@ void MonCapGrant::expand_profile(const EntityName& name) const
 mon_rwxa_t MonCapGrant::get_allowed(CephContext *cct,
 				    EntityName name,
 				    const std::string& s, const std::string& c,
-				    const map<string,string>& c_args) const
+				    const map<string,string>& c_args,
+				    bool blanket) const
 {
   if (profile.length()) {
     expand_profile(name);
     mon_rwxa_t a;
     for (auto p = profile_grants.begin();
 	 p != profile_grants.end(); ++p)
-      a = a | p->get_allowed(cct, name, s, c, c_args);
+      a = a | p->get_allowed(cct, name, s, c, c_args, blanket);
     return a;
   }
   if (service.length()) {
@@ -449,6 +450,9 @@ mon_rwxa_t MonCapGrant::get_allowed(CephContext *cct,
       }
     }
     return MON_CAP_ALL;
+  }
+  if (!blanket) {
+    return 0;
   }
   // we don't allow config-key service to be accessed with blanket caps other
   // than '*' (i.e., 'any'), and that should have been checked by the caller
@@ -490,7 +494,8 @@ bool MonCap::is_capable(
   const string& service,
   const string& command, const map<string,string>& command_args,
   bool op_may_read, bool op_may_write, bool op_may_exec,
-  const entity_addr_t& addr) const
+  const entity_addr_t& addr,
+  bool blanket) const
 {
   if (cct)
     ldout(cct, 20) << "is_capable service=" << service << " command=" << command
@@ -523,7 +528,8 @@ bool MonCap::is_capable(
     }
 
     // check enumerated caps
-    allow = allow | p->get_allowed(cct, name, service, command, command_args);
+    allow = allow | p->get_allowed(cct, name, service, command, command_args,
+				   blanket);
     if ((!op_may_read || (allow & MON_CAP_R)) &&
 	(!op_may_write || (allow & MON_CAP_W)) &&
 	(!op_may_exec || (allow & MON_CAP_X))) {

@@ -485,3 +485,65 @@ TEST(MonCap, ProfileRBDMirror) {
                                {"key", "rbd/mirror/peer/1/1234"},
                              }, true, false, false, {}));
 }
+
+TEST(MonCap, IsCapableWithoutBlanketGrants) {
+  EntityName name;
+  name.from_str("client.foo");
+  const map<string, string> no_args;
+  entity_addr_t addr;
+  addr.parse("10.1.2.3");
+
+  auto capable = [&](const string& caps, const string& service,
+                     const string& command, bool r, bool w, bool blanket) {
+    MonCap cap;
+    EXPECT_TRUE(cap.parse(caps, nullptr)) << caps;
+    return cap.is_capable(nullptr, name, service, command, no_args, r, w,
+                          false, addr, blanket);
+  };
+
+  // a grant that names no service, command or profile, alone or as the
+  // read-only and read-write profiles expand to one
+  for (const char *caps : {"allow r", "allow rw", "allow rwx",
+                           "allow r fsname=a", "profile read-only",
+                           "profile read-write"}) {
+    ASSERT_TRUE(capable(caps, "mgr", "balancer status", true, false, true))
+      << caps;
+    ASSERT_FALSE(capable(caps, "mgr", "balancer status", true, false, false))
+      << caps;
+  }
+  ASSERT_TRUE(capable("allow r network 10.0.0.0/8", "mgr", "x", true, false,
+                      true));
+  ASSERT_FALSE(capable("allow r network 10.0.0.0/8", "mgr", "x", true, false,
+                       false));
+  ASSERT_TRUE(capable("allow * network 10.0.0.0/8", "mgr", "x", true, true,
+                      false));
+  ASSERT_FALSE(capable("allow * network 192.168.0.0/16", "mgr", "x", true,
+                       false, true));
+
+  // 'allow *', a service grant, a command grant and a profile with a service
+  // grant count either way
+  for (const char *caps : {"allow *", "allow service mgr r",
+                           "allow command \"balancer status\"",
+                           "profile mgr"}) {
+    ASSERT_TRUE(capable(caps, "mgr", "balancer status", true, false, true))
+      << caps;
+    ASSERT_TRUE(capable(caps, "mgr", "balancer status", true, false, false))
+      << caps;
+  }
+  ASSERT_FALSE(capable("allow service mgr r", "mgr", "x", true, true, false));
+  ASSERT_FALSE(capable("allow command \"balancer status\"", "mgr",
+                       "balancer off", true, true, false));
+
+  // bits from a blanket grant do not complete those of a service grant
+  ASSERT_TRUE(capable("allow service mgr r, allow rw", "mgr", "x", true, true,
+                      true));
+  ASSERT_FALSE(capable("allow service mgr r, allow rw", "mgr", "x", true,
+                       true, false));
+  ASSERT_TRUE(capable("allow service mgr r, allow rw", "mgr", "x", true,
+                      false, false));
+
+  // a profile without the service grants nothing either way
+  ASSERT_FALSE(capable("profile rbd", "mgr", "x", true, false, true));
+  ASSERT_FALSE(capable("profile rbd", "mgr", "x", true, false, false));
+  ASSERT_TRUE(capable("profile rbd", "pg", "pg stat", true, false, false));
+}
