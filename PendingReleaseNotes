@@ -1,3 +1,21 @@
+>= 19.2.8
+
+NFS: When an export is created or updated with ``ceph nfs export apply``
+using a JSON specification that omits the top-level ``access_type``, the
+export-level access type now defaults to ``none`` instead of ``RO``.
+Previously, such exports were readable by any client with network access,
+in addition to the clients listed in the ``clients`` section (e.g. exports
+created by the OpenStack Manila CephFS NFS driver). Only explicitly listed
+clients are now granted access. Users relying on the implicit ``RO``
+default must set ``access_type`` explicitly. Existing exports are not
+modified on upgrade and keep their stored top-level ``access_type`` of
+``RO``. To fix such an export, dump it with ``ceph nfs export info``,
+remove the top-level ``access_type`` (or set it to ``none``) from the
+JSON, and re-apply it with ``ceph nfs export apply``. Re-applying the
+dumped JSON unchanged keeps the export readable by all clients. For
+OpenStack Manila shares, any access rule change made after the upgrade
+re-applies the export without ``access_type`` and fixes it.
+
 >=19.2.6
 
 * Cephadm: ``ceph orch upgrade start`` and ``ceph orch upgrade check`` now
