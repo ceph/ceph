@@ -137,6 +137,37 @@ def test_host_facts_skips_sysfs_only_nvme_alias_entries(cephadm_fs):
     assert hfacts._get_block_devs() == ['nvme2n1']
 
 
+class TestFormatDmiHostModel:
+    def test_ibm_storage_product_name(self):
+        from cephadmlib.host_facts import format_dmi_host_model
+
+        assert format_dmi_host_model(
+            'IBM STORAGE',
+            'IBM STORAGE: - [4983-A40]-',
+        ) == 'IBM STORAGE 4983-A40'
+
+    def test_lenovo_style_product_name(self):
+        from cephadmlib.host_facts import format_dmi_host_model
+
+        assert format_dmi_host_model(
+            'ThinkSystem',
+            'SR650 - [7X06CTO1WW]-',
+        ) == 'ThinkSystem (SR650 7X06CTO1WW)'
+
+    def test_product_already_includes_family(self):
+        from cephadmlib.host_facts import format_dmi_host_model
+
+        assert format_dmi_host_model(
+            'Dell',
+            'Dell PowerEdge R740',
+        ) == 'Dell PowerEdge R740'
+
+    def test_unknown_family_uses_product_only(self):
+        from cephadmlib.host_facts import format_dmi_host_model
+
+        assert format_dmi_host_model('Unknown', 'OpenStack Nova') == 'OpenStack Nova'
+
+
 class TestX86_64IsaLevel:
     """Verify x86-64 microarchitecture level detection from cpu flags"""
 
