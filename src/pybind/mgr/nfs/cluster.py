@@ -858,6 +858,33 @@ class NFSCluster:
         monitor_port: Optional[int] = None
         ingress_placement = None
 
+        deployment_type = "standalone"
+        placement = None
+        enable_nfsv3 = False
+        enable_rdma = False
+        enable_nfs_metrics = False
+        clients_per_pool = None
+        nfs_networks: List[str] = []
+        nfs_ip_addrs: Dict[str, str] = {}
+
+        nfs_port = None
+        monitoring_port = None
+        rdma_port = None
+        nfs_spec = get_nfs_spec_for_cluster(self.mgr, cluster_id)
+        if nfs_spec:
+            placement = nfs_spec.placement
+            enable_nfsv3 = bool(getattr(nfs_spec, 'enable_nfsv3', False))
+            enable_rdma = bool(getattr(nfs_spec, 'enable_rdma', False))
+            enable_nfs_metrics = bool(getattr(nfs_spec, 'enable_nfs_metrics', False))
+            clients_per_pool = getattr(nfs_spec, 'clients_per_pool', None)
+            nfs_networks = list(getattr(nfs_spec, 'networks', []) or [])
+            nfs_ip_addrs = dict(getattr(nfs_spec, 'ip_addrs', {}) or {})
+            # Service-spec ports are the configured values (updated immediately on
+            # edit). Per-daemon runtime ports remain on backend[] for colocation.
+            nfs_port = getattr(nfs_spec, 'port', None)
+            monitoring_port = getattr(nfs_spec, 'monitoring_port', None)
+            rdma_port = getattr(nfs_spec, 'rdma_port', None)
+
         sc = self.mgr.describe_service(
             service_type='ingress',
             service_name=f'ingress.nfs.{cluster_id}'
@@ -873,7 +900,7 @@ class NFSCluster:
                 virtual_ip = spec.virtual_ip or svc.virtual_ip or None
                 if spec.keepalive_only:
                     ingress_mode = IngressType.keepalive_only
-                elif spec.enable_haproxy_protocol:
+                elif nfs_spec and nfs_spec.enable_haproxy_protocol:
                     ingress_mode = IngressType.haproxy_protocol
                 else:
                     ingress_mode = IngressType.haproxy_standard
@@ -914,33 +941,6 @@ class NFSCluster:
                 continue
 
         backends.sort(key=lambda x: x["hostname"])
-
-        deployment_type = "standalone"
-        placement = None
-        enable_rdma = False
-        enable_nfsv3 = False
-        enable_nfs_metrics = False
-        clients_per_pool = None
-        nfs_networks: List[str] = []
-        nfs_ip_addrs: Dict[str, str] = {}
-
-        nfs_port = None
-        monitoring_port = None
-        rdma_port = None
-        nfs_spec = get_nfs_spec_for_cluster(self.mgr, cluster_id)
-        if nfs_spec:
-            placement = nfs_spec.placement
-            enable_rdma = bool(getattr(nfs_spec, 'enable_rdma', False))
-            enable_nfsv3 = bool(getattr(nfs_spec, 'enable_nfsv3', False))
-            enable_nfs_metrics = bool(getattr(nfs_spec, 'enable_nfs_metrics', False))
-            clients_per_pool = getattr(nfs_spec, 'clients_per_pool', None)
-            nfs_networks = list(getattr(nfs_spec, 'networks', []) or [])
-            nfs_ip_addrs = dict(getattr(nfs_spec, 'ip_addrs', {}) or {})
-            # Service-spec ports are the configured values (updated immediately on
-            # edit). Per-daemon runtime ports remain on backend[] for colocation.
-            nfs_port = getattr(nfs_spec, 'port', None)
-            monitoring_port = getattr(nfs_spec, 'monitoring_port', None)
-            rdma_port = getattr(nfs_spec, 'rdma_port', None)
 
         if ingress_mode:
             if placement and placement.count and placement.count > 1:
