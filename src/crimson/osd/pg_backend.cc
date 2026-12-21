@@ -507,7 +507,7 @@ PGBackend::stat(
   OSDOp& osd_op,
   object_stat_sum_t& delta_stats)
 {
-  if (os.exists/* TODO: && !os.is_whiteout() */) {
+  if (os.exists && !os.oi.is_whiteout()) {
     logger().debug("stat os.oi.size={}, os.oi.mtime={}", os.oi.size, os.oi.mtime);
     encode(os.oi.size, osd_op.outdata);
     encode(os.oi.mtime, osd_op.outdata);
