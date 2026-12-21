@@ -45,8 +45,8 @@ The dashboard provides the following features:
 * **Single Sign-On (SSO)**: The dashboard supports authentication
   via an external identity provider using the SAML 2.0 protocol or the
   OAuth2 protocol (Tentacle and later). See
-  :ref:`dashboard-saml2-sso-support` and :ref:`dashboard-oauth2-sso-support`
-  for details.
+  :ref:`dashboard-saml2-sso-support` and
+  :ref:`dashboard-oauth2-sso-support` for details.
 * **SSL/TLS support**: All HTTP communication between the web browser and the
   dashboard is secured via SSL. A self-signed certificate can be created with
   a built-in command, but it's also possible to import custom certificates
