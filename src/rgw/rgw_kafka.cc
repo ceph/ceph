@@ -14,7 +14,7 @@
 #include <thread>
 #include <atomic>
 #include <mutex>
-#include <condition_variable>
+#include <semaphore>
 #include <boost/algorithm/string.hpp>
 #include <boost/functional/hash.hpp>
 #include <boost/lockfree/queue.hpp>
@@ -562,8 +562,7 @@ private:
   std::atomic<size_t> dequeued;
   CephContext* const cct;
   mutable std::mutex connections_lock;
-  std::mutex work_lock;
-  std::condition_variable work_available;
+  std::counting_semaphore<> work_available{0};
   std::thread runner;
 
   // TODO use rd_kafka_produce_batch for better performance
@@ -707,10 +706,13 @@ private:
       if (send_count == 0 && reply_count == 0 && !has_pending_replies) {
         const auto idle_timeout = std::max(std::chrono::milliseconds(1),
             std::chrono::milliseconds(read_timeout) * 3);
-        std::unique_lock lock(work_lock);
-        work_available.wait_for(lock, idle_timeout, [this] {
-          return stopped || !messages.empty();
-        });
+        work_available.try_acquire_for(idle_timeout);
+      }
+
+      // A successful enqueue releases one permit after pushing to the queue.
+      // Consume permits for messages handled above. A producer may still be
+      // between push and release, leaving a harmless permit for the next pass.
+      for (auto i = 0U; i < send_count && work_available.try_acquire(); ++i) {
       }
     }
   }
@@ -721,14 +723,10 @@ private:
   }
 
   bool enqueue(message_wrapper_t* message) {
-    {
-      // Synchronize the push with the wait predicate to avoid missed wakeups.
-      std::lock_guard lock(work_lock);
-      if (!messages.push(message)) {
-        return false;
-      }
+    if (!messages.push(message)) {
+      return false;
     }
-    work_available.notify_one();
+    work_available.release();
     return true;
   }
 
@@ -761,11 +759,8 @@ public:
 
   // stop the main thread
   void stop() {
-    {
-      std::lock_guard lock(work_lock);
-      stopped = true;
-    }
-    work_available.notify_all();
+    stopped = true;
+    work_available.release();
   }
 
   // connect to a broker, or reuse an existing connection if already connected
