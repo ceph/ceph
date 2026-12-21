@@ -129,6 +129,10 @@ void ImageWatcher<I>::schedule_async_progress(const AsyncRequestId &request,
 template <typename I>
 int ImageWatcher<I>::notify_async_progress(const AsyncRequestId &request,
 				           uint64_t offset, uint64_t total) {
+  if (is_unregistered()) {
+    return 0;
+  }
+
   ldout(m_image_ctx.cct, 20) << this << " remote async request progress: "
 			     << request << " @ " << offset
 			     << "/" << total << dendl;
@@ -144,6 +148,8 @@ void ImageWatcher<I>::schedule_async_complete(const AsyncRequestId &request,
   auto ctx = new LambdaContext([this, request, ret_val=r](int r) {
     if (r != -ECANCELED) {
       notify_async_complete(request, ret_val);
+    } else {
+      m_async_op_tracker.finish_op();
     }
   });
   m_task_finisher->queue(ctx);
@@ -152,6 +158,13 @@ void ImageWatcher<I>::schedule_async_complete(const AsyncRequestId &request,
 template <typename I>
 void ImageWatcher<I>::notify_async_complete(const AsyncRequestId &request,
                                             int r) {
+  if (is_unregistered()) {
+    std::unique_lock async_request_locker{m_async_request_lock};
+    mark_async_request_complete(request, r);
+    m_async_op_tracker.finish_op();
+    return;
+  }
+
   ldout(m_image_ctx.cct, 20) << this << " remote async request finished: "
 			     << request << "=" << r << dendl;
 
@@ -944,10 +957,12 @@ bool ImageWatcher<I>::handle_operation_request(
         complete = false;
       }
       if (r == 0 && new_request) {
+        m_async_op_tracker.start_op();
         ctx = new LambdaContext(
           [this, operation, ctx](int r) {
             m_image_ctx.operations->finish_op(operation, r);
             ctx->complete(r);
+            m_async_op_tracker.finish_op();
           });
         ctx = new LambdaContext(
           [this, execute, prog_ctx, ctx](int r) {
