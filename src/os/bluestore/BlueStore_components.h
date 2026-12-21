@@ -577,6 +577,13 @@ namespace bluestore {
     /// have changed.
     void maybe_unpin(Onode* o);
     virtual void add_stats(uint64_t* onodes, uint64_t* pinned_onodes) = 0;
+    /// What a type with a probation list may hold on it: a share of the
+    /// shard and a floor in onodes. A ratio of 0 turns probation off. Types
+    /// without probation ignore it.
+    virtual void set_probation(double ratio, uint64_t floor) {}
+    /// onodes on probation and evictions remembered, for types that have them
+    virtual void add_probation_stats(uint64_t* probation_onodes,
+                                     uint64_t* ghost_onodes) {}
 
   protected:
     /// A use of a cached onode that exists ended: link it into the type's
