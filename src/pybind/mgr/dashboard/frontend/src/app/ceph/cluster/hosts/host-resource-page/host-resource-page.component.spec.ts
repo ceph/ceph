@@ -57,7 +57,7 @@ describe('HostResourcePageComponent', () => {
       {
         provide: ActivatedRoute,
         useValue: {
-          parent: { paramMap: parentParamMap$.asObservable() },
+          paramMap: parentParamMap$.asObservable(),
           snapshot: { data: { section: 'overview' } }
         }
       },

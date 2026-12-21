@@ -59,7 +59,7 @@ export class NvmeofInitiatorsFormComponent implements OnInit {
       this.group = params.get('group');
     });
     this.allowAllHosts = !this.getDisableAllowAllState();
-    this.route.parent.params.subscribe((params: Params) => {
+    this.route.params.subscribe((params: Params) => {
       if (params.subsystem_nqn) {
         this.subsystemNQN = params.subsystem_nqn;
       }

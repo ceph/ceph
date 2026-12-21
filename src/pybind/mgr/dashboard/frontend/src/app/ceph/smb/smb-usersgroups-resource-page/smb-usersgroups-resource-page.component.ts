@@ -31,9 +31,7 @@ export class SmbUsersgroupsResourcePageComponent implements OnInit, OnDestroy {
 
   ngOnInit(): void {
     this.section = this.route.snapshot.data['section'] ?? 'overview';
-    const usersGroupsIdParamMap = this.route.parent
-      ? this.route.parent.paramMap
-      : this.route.paramMap;
+    const usersGroupsIdParamMap = this.route.paramMap;
     this.columns = [
       {
         name: $localize`Username`,

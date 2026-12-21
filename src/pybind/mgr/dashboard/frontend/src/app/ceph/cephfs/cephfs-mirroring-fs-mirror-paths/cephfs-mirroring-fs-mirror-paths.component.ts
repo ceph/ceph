@@ -329,7 +329,7 @@ export class CephfsMirroringFsMirrorPathsComponent implements OnInit, OnDestroy 
 
   private fetchFsName(): void {
     this.subscriptions.add(
-      this.route.parent?.paramMap.subscribe((paramMap) => {
+      this.route.paramMap.subscribe((paramMap) => {
         this.fsName = paramMap.get('fsName') || '';
         if (this.fsName) {
           this.loadMirrorPaths();

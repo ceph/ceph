@@ -62,7 +62,7 @@ export class NvmeofGatewaySubsystemComponent implements OnInit {
       }
     ];
 
-    this.route.parent?.params.subscribe((params) => {
+    this.route.params.subscribe((params) => {
       if (params['group']) {
         this.groupName = params['group'];
         this.getSubsystemsData();

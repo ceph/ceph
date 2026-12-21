@@ -8,7 +8,7 @@ import { BreadcrumbsResolver, IBreadcrumb } from '~/app/shared/models/breadcrumb
 })
 export class NvmeGatewayViewBreadcrumbResolver extends BreadcrumbsResolver {
   resolve(route: ActivatedRouteSnapshot): IBreadcrumb[] {
-    const group = route.parent?.params?.group || route.params?.group;
+    const group = route.params?.group;
     return [{ text: group, path: this.getFullPath(route) }];
   }
 }

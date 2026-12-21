@@ -8,7 +8,7 @@ import { BreadcrumbsResolver, IBreadcrumb } from '~/app/shared/models/breadcrumb
 })
 export class RgwBucketResourceBreadcrumbResolver extends BreadcrumbsResolver {
   resolve(route: ActivatedRouteSnapshot): IBreadcrumb[] {
-    const bid = route.params?.bid || route.parent?.params?.bid || '';
+    const bid = route.params?.bid || '';
 
     return [{ text: bid, path: this.getFullPath(route) }];
   }

@@ -6,7 +6,7 @@ import {
   ViewEncapsulation
 } from '@angular/core';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
-import { ActivatedRoute, convertToParamMap, ParamMap } from '@angular/router';
+import { ActivatedRoute, ParamMap } from '@angular/router';
 import { EMPTY, forkJoin, Observable, of } from 'rxjs';
 import { catchError, exhaustMap, map, shareReplay, switchMap } from 'rxjs/operators';
 
@@ -38,7 +38,7 @@ export class CephfsMirroringFsOverviewComponent {
 
   readonly iconSize = IconSize;
 
-  private readonly fsName$ = (this.route.parent?.paramMap ?? of(convertToParamMap({}))).pipe(
+  private readonly fsName$ = this.route.paramMap.pipe(
     map((paramMap: ParamMap) => paramMap.get('fsName') ?? '-')
   );
 

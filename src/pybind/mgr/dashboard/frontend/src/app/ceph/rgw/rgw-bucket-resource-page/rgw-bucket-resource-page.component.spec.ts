@@ -64,9 +64,7 @@ describe('RgwBucketResourcePageComponent', () => {
             snapshot: {
               data: { section: 'overview' }
             },
-            parent: {
-              paramMap: paramMapSubject.asObservable()
-            }
+            paramMap: paramMapSubject.asObservable()
           }
         },
         { provide: RgwBucketService, useValue: mockRgwBucketService },

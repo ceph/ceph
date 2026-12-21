@@ -56,7 +56,7 @@ describe('SmbUsersgroupsResourcePageComponent', () => {
 
     const activatedRouteMock = {
       snapshot: { data: { section: 'overview' } },
-      parent: { paramMap: paramMapSubject.asObservable() }
+      paramMap: paramMapSubject.asObservable()
     };
 
     await TestBed.configureTestingModule({

@@ -51,9 +51,7 @@ describe('NvmeofSubsystemNamespacesListComponent', () => {
         {
           provide: ActivatedRoute,
           useValue: {
-            parent: {
-              params: of({ subsystem_nqn: 'nqn.2016-06.io.spdk:cnode1', group: 'group1' })
-            },
+            params: of({ subsystem_nqn: 'nqn.2016-06.io.spdk:cnode1', group: 'group1' }),
             queryParams: of({ group: 'group1' })
           }
         },

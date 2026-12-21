@@ -38,7 +38,7 @@ export class SmbClusterResourcePageComponent implements OnInit, OnDestroy {
     );
 
     this.sub.add(
-      this.route.parent?.paramMap.subscribe((pm: ParamMap) => {
+      this.route.paramMap.subscribe((pm: ParamMap) => {
         this.clusterId = pm.get('cluster_id') ?? '';
         this.isOverviewLoading = !!this.clusterId;
         this.loadError = false;

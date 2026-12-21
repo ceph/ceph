@@ -58,13 +58,9 @@ describe('RgwMultisiteSyncPolicyResourcePageComponent', () => {
           useValue: {
             data: of({ section: 'overview' }),
             queryParamMap: of({ get: (key: string) => (key === 'bucketName' ? '' : null) }),
-            parent: {
-              paramMap: of({
-                get: (key: string) => (key === 'groupName' ? 'sync-group-a' : null)
-              }),
-              queryParamMap: of({ get: () => null })
-            },
-            paramMap: of({ get: () => null })
+            paramMap: of({
+              get: (key: string) => (key === 'groupName' ? 'sync-group-a' : null)
+            })
           }
         },
         {
@@ -260,13 +256,9 @@ describe('RgwMultisiteSyncPolicyResourcePageComponent', () => {
           useValue: {
             data: of({ section: 'overview' }),
             queryParamMap: of({ get: (key: string) => (key === 'bucketName' ? '' : null) }),
-            parent: {
-              paramMap: of({
-                get: (key: string) => (key === 'groupName' ? 'sync-group-a' : null)
-              }),
-              queryParamMap: of({ get: () => null })
-            },
-            paramMap: of({ get: () => null })
+            paramMap: of({
+              get: (key: string) => (key === 'groupName' ? 'sync-group-a' : null)
+            })
           }
         },
         {

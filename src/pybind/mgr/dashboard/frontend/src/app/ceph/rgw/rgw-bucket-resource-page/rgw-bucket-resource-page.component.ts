@@ -92,7 +92,7 @@ export class RgwBucketResourcePageComponent implements OnInit, OnDestroy {
     this.section = this.route.snapshot.data['section'] ?? '';
 
     this.sub.add(
-      this.route.parent?.paramMap.subscribe((pm: ParamMap) => {
+      this.route.paramMap.subscribe((pm: ParamMap) => {
         this.bid = pm.get('bid') ?? '';
         this.owner = pm.get('owner') ?? '';
         this.updateBucketDetails();

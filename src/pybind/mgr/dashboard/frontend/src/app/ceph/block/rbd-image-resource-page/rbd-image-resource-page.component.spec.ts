@@ -1,7 +1,7 @@
 import { ComponentFixture, TestBed } from '@angular/core/testing';
-import { ActivatedRoute } from '@angular/router';
+import { ActivatedRoute, convertToParamMap } from '@angular/router';
 import { NO_ERRORS_SCHEMA } from '@angular/core';
-import { BehaviorSubject } from 'rxjs';
+import { BehaviorSubject, of } from 'rxjs';
 
 import { RbdImageResourcePageComponent } from './rbd-image-resource-page.component';
 import { RbdImageResourceStateService } from '../../../shared/services/rbd-image-resource-state.service';
@@ -76,7 +76,8 @@ describe('RbdImageResourcePageComponent', () => {
     } as any;
 
     const activatedRouteMock = {
-      snapshot: { data: { section: 'overview' } }
+      snapshot: { data: { section: 'overview' } },
+      paramMap: of(convertToParamMap({}))
     };
 
     await TestBed.configureTestingModule({

@@ -44,9 +44,7 @@ describe('SmbClusterResourcePageComponent', () => {
           provide: ActivatedRoute,
           useValue: {
             data: of({ section: 'overview' }),
-            parent: {
-              paramMap: of(convertToParamMap({ cluster_id: 'test-cluster' }))
-            }
+            paramMap: of(convertToParamMap({ cluster_id: 'test-cluster' }))
           }
         }
       ],

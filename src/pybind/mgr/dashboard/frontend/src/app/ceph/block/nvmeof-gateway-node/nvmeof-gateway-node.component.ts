@@ -116,7 +116,7 @@ export class NvmeofGatewayNodeComponent implements OnInit, OnDestroy, OnChanges 
     this.selectionType = this.mode === NvmeofGatewayNodeMode.SELECTOR ? 'multiClick' : 'single';
 
     if (this.mode === NvmeofGatewayNodeMode.DETAILS) {
-      this.route.parent?.params.subscribe((params: any) => {
+      this.route.params.subscribe((params: any) => {
         this.groupName = params.group;
       });
       this.setTableActions();

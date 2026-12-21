@@ -8,7 +8,7 @@ import { BreadcrumbsResolver, IBreadcrumb } from '~/app/shared/models/breadcrumb
 })
 export class HostResourceBreadcrumbResolver extends BreadcrumbsResolver {
   resolve(route: ActivatedRouteSnapshot): IBreadcrumb[] {
-    const hostname = route.parent?.params?.hostname || route.params?.hostname || '';
+    const hostname = route.params?.hostname || '';
     return [
       { text: 'Cluster/Hosts', path: '/hosts' },
       { text: hostname, path: this.getFullPath(route) }

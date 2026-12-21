@@ -112,13 +112,9 @@ describe('NvmeofGatewayNodeComponent', () => {
       {
         provide: ActivatedRoute,
         useValue: {
-          parent: {
-            params: new BehaviorSubject({ group: 'group1' }),
-            snapshot: {
-              params: { group: 'group1' }
-            }
-          },
+          params: new BehaviorSubject({ group: 'group1' }),
           snapshot: {
+            params: { group: 'group1' },
             data: { mode: 'selector' }
           }
         }

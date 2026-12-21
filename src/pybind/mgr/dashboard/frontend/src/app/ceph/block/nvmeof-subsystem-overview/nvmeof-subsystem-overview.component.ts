@@ -47,7 +47,7 @@ export class NvmeofSubsystemOverviewComponent implements OnInit, OnDestroy {
 
   ngOnInit() {
     this.subscriptions.add(
-      this.route.parent?.params.subscribe((params) => {
+      this.route.params.subscribe((params) => {
         this.subsystemNQN = params['subsystem_nqn'];
         this.fetchIfReady();
       })

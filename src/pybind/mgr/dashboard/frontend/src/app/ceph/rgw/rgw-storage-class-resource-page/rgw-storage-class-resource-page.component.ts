@@ -76,7 +76,7 @@ export class RgwStorageClassResourcePageComponent implements OnInit, OnDestroy {
 
   ngOnInit(): void {
     this.sub.add(
-      this.route.parent?.paramMap.subscribe((pm: ParamMap) => {
+      this.route.paramMap.subscribe((pm: ParamMap) => {
         this.zonegroupName = pm.get('zonegroup_name') ?? '';
         this.placementTarget = pm.get('placement_target') ?? '';
         this.storageClassName = pm.get('storage_class') ?? '';

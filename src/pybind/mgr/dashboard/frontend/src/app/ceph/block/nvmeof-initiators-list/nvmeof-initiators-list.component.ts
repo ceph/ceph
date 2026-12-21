@@ -81,7 +81,7 @@ export class NvmeofInitiatorsListComponent implements OnInit, OnDestroy {
 
   ngOnInit() {
     if (!this.subsystemNQN || !this.group) {
-      this.route.parent?.params.subscribe((params) => {
+      this.route.params.subscribe((params) => {
         if (params['subsystem_nqn']) {
           this.subsystemNQN = params['subsystem_nqn'];
         }

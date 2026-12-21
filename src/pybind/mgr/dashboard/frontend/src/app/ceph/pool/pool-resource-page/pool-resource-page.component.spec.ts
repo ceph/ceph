@@ -69,7 +69,7 @@ describe('PoolResourcePageComponent', () => {
 
     paramMapSubject = new Subject();
     mockActivatedRoute = {
-      parent: { paramMap: paramMapSubject.asObservable() },
+      paramMap: paramMapSubject.asObservable(),
       snapshot: { data: { section: 'overview' } }
     };
 

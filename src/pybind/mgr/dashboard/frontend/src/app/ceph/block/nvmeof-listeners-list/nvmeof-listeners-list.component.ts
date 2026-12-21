@@ -52,7 +52,7 @@ export class NvmeofListenersListComponent implements OnInit {
   ngOnInit() {
     // If inputs are not provided, try to get from route params (when used as routed component)
     if (!this.subsystemNQN || !this.group) {
-      this.route.parent?.params.subscribe((params) => {
+      this.route.params.subscribe((params) => {
         if (params['subsystem_nqn']) {
           this.subsystemNQN = params['subsystem_nqn'];
         }

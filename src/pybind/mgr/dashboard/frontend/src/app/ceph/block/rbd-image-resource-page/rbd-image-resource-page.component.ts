@@ -41,7 +41,7 @@ export class RbdImageResourcePageComponent implements OnInit, OnDestroy {
     this.section = this.route.snapshot.data['section'] ?? 'overview';
 
     this.sub.add(
-      this.route.parent?.paramMap.subscribe((pm: ParamMap) => {
+      this.route.paramMap.subscribe((pm: ParamMap) => {
         if (!pm.get('image_spec')) {
           this.isOverviewLoading = false;
           return;

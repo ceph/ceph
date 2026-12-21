@@ -23,7 +23,7 @@ export class NvmeofSubsystemPerformanceComponent implements OnInit {
   }
 
   ngOnInit() {
-    this.route.parent?.params.subscribe((params) => {
+    this.route.params.subscribe((params) => {
       this.subsystemNQN = params['subsystem_nqn'];
     });
     this.route.queryParams.subscribe((qp) => {
