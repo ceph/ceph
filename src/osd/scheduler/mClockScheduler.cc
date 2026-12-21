@@ -744,6 +744,14 @@ void mClockScheduler::handle_conf_change(
       dout(10) << __func__ << " Restored " << *key << " to default" << dendl;
       cct->_conf.apply_changes(nullptr);
     }
+    // Reload the QoS values for a built-in profile too. A QoS key can be
+    // removed after osd_mclock_profile was switched away from "custom".
+    // Without this reload the scheduler keeps the custom value until the
+    // OSD restarts, while "config get" shows the profile value.
+    if (mclock_profile != "custom") {
+      client_registry.update_from_config(
+        conf, osd_bandwidth_capacity_per_shard);
+    }
   }
 }
 
