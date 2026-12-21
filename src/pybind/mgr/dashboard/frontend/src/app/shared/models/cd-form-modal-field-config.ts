@@ -38,7 +38,7 @@ export class CdFormModalFieldConfig {
     // 'checkbox':
     // -----------
     // helperText?: string;
-    // checkedWarning?: string; shown as a warning alert while checked
+    // checkedWarning?: string; shown as a danger alert while checked
     // checkedWarningTitle?: string; title of that alert, defaults to 'Warning'
   };
 }

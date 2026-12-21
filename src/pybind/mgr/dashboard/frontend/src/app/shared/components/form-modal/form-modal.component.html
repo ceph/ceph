@@ -113,7 +113,7 @@
             }
             @if (field?.typeConfig?.checkedWarning && formGroup.get(field.name).value) {
               <cd-alert-panel
-                type="warning"
+                type="danger"
                 spacingClass="cds-mt-3"
                 [alertTitle]="field.typeConfig.checkedWarningTitle"
                 >{{ field.typeConfig.checkedWarning }}</cd-alert-panel
