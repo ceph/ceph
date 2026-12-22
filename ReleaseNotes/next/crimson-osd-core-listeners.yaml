@@ -1,0 +1,12 @@
+release-notes:
+  section:
+    crimson:
+      notes:
+        - |
+          The new `crimson_osd_core_listeners` option (default `false`, read at
+          OSD start) makes a Crimson OSD listen for clients on one more port per
+          reactor core, taken from the `ms_bind_port_min` to `ms_bind_port_max`
+          range, and name in each op reply the core owning the PG. Clients with
+          the new `objecter_use_osd_core_hints` option (default `false`, may be
+          changed at runtime) then send the PG's ops directly to that core,
+          saving the OSD a cross-core hop per op.
