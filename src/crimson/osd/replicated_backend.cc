@@ -102,6 +102,7 @@ ReplicatedBackend::submit_transaction(
   crimson::osd::ObjectContextRef &&obc,
   crimson::osd::ObjectContextRef &&new_clone,
   crimson::osd::ObjectContextRef &&rollback_to,
+  crimson::osd::ObjectContextRef &&head_obc,
   ceph::os::Transaction&& t,
   osd_op_params_t&& opp,
   epoch_t min_epoch, epoch_t map_epoch,
@@ -120,9 +121,10 @@ ReplicatedBackend::submit_transaction(
   // obcs sees the new xattrs and omap header
   {
     static_assert(std::is_same_v<ObjectContext::attr_cache_t, attr_map_t>);
-    std::array<tracked_attrs_t, 3> objs;
+    std::array<tracked_attrs_t, 4> objs;
     size_t num_objs = 0;
-    for (auto o : {obc.get(), _new_clone.get(), rollback_to.get()}) {
+    for (auto o : {obc.get(), _new_clone.get(), rollback_to.get(),
+                   head_obc.get()}) {
       if (o) {
         objs[num_objs++] = {&o->get_oid(), &o->attr_cache, &o->omap_header};
       }
