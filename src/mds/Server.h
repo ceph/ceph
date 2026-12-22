@@ -193,6 +193,7 @@ public:
   void reconnect_clients(MDSContext *reconnect_done_);
   void handle_client_reconnect(const cref_t<MClientReconnect> &m);
   void infer_supported_features(Session *session, client_metadata_t& client_metadata);
+  void ignore_kernel_charmap_feature(client_metadata_t& client_metadata);
   void update_required_client_features();
 
   //void process_reconnect_cap(CInode *in, int from, ceph_mds_cap_reconnect& capinfo);

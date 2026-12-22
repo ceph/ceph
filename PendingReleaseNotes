@@ -12,6 +12,14 @@
   blocklisted: it used to be a fixed 30 minutes, which stays the default, and 0
   now means no limit. The first such reconnect is always allowed.
 
+* CephFS: The MDS no longer takes the ``charmap`` client feature from kernel
+  clients. Linux 7.1 to 7.4 advertise its feature bit without applying charmaps
+  (https://tracker.ceph.com/issues/84954), which let them add names to
+  directories with a ``charmap`` (case-insensitive or normalized). They now get
+  EPERM there, as older kernels do. If ``charmap`` is one of the file system's
+  required client features, these kernels can no longer mount, and their
+  existing sessions are refused when they reconnect to an upgraded MDS.
+
 * RBD: The ``schedule_time`` field in the output of
   ``rbd mirror snapshot schedule status`` and
   ``rbd trash purge schedule status`` has been renamed to
