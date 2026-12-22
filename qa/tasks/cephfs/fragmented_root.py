@@ -11,6 +11,7 @@ tree of the root.
 from io import BytesIO
 import json
 import logging
+import re
 import struct
 
 from teuthology.contextutil import safe_while
@@ -111,6 +112,21 @@ class FragmentedRoot(object):
         """
         incompat = fs.get_mds_map()['compat']['incompat']
         test.assertIn("feature_13", incompat)
+
+    def wait_dirfrags_on_rank(self, test, rank, timeout=120):
+        """
+        Wait until `rank` is the auth of each leaf of the root, for example
+        after "fs drain <fs> 0".
+        """
+        def all_on_rank():
+            # The path of a dirfrag of the root is ""
+            subtrees = test._get_subtrees(rank=rank, path="")
+            frags = [s['dir']['dirfrag'] for s in subtrees
+                     if re.match(r"^0x1(\.|$)", s['dir']['dirfrag']) and
+                     s['auth_first'] == rank]
+            log.info(f"dirfrags of the root on rank {rank}: {frags}")
+            return len(frags) == len(self.leaves)
+        test.wait_until_true(all_on_rank, timeout=timeout, period=2)
 
     def write(self):
         """
