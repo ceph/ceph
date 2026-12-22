@@ -935,6 +935,25 @@ options:
   - mds
   flags:
   - runtime
+- name: mds_bal_fragment_root
+  type: bool
+  level: advanced
+  desc: let the balancer split and merge the root directory
+  long_desc: If this option is true, the balancer splits and merges the
+    dirfrags of the root directory by size and by load, like other
+    directories. If it is false, the balancer does not split or merge the
+    root directory. The option has an effect only if the MDSMap has the
+    incompat feature "fragmented root directory". The "dirfrag split" and
+    "dirfrag merge" commands do not depend on it.
+  default: true
+  services:
+  - mds
+  flags:
+  - runtime
+  see_also:
+  - mds_bal_fragment_dirs
+  - mds_bal_split_size
+  - mds_bal_merge_size
 - name: mds_bal_idle_threshold
   type: float
   level: advanced
