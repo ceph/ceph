@@ -63,6 +63,20 @@ advantage of new functionality. Read the upgrade documentation before you
 upgrade your cluster. Sometimes upgrading Ceph requires you to follow an upgrade
 sequence.
 
+Upgrading the Ceph packages on a host that cephadm does not manage does not
+restart the Ceph daemons, except the Manager as described below: restart the
+others yourself, in the order that the release notes give. On RPM-based
+systems, ``CEPH_AUTO_RESTART_ON_UPGRADE=yes`` in
+``/etc/sysconfig/ceph`` makes a package upgrade restart the Ceph daemons that
+are running on the host. With that setting, an upgrade of ``ceph-selinux``
+that changes the SELinux file contexts also stops ``ceph.target`` while it
+relabels the files, and then starts it again, which restarts every Ceph
+daemon on the host. Upgrading a Manager module package other than
+``ceph-mgr-modules-core``, such as ``ceph-mgr-dashboard`` or
+``ceph-mgr-cephadm``, restarts a running Manager on both Debian-based and
+RPM-based systems, through ``try-restart ceph-mgr.target`` in the package
+scripts. ``ceph-mgr-k8sevents`` does this only on RPM-based systems.
+
 .. toctree::
    :maxdepth: 2
 
