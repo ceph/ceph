@@ -14,6 +14,7 @@
 
 
 #include <sstream>
+#include <utility>
 
 #include "common/ceph_argparse.h"
 #include "common/debug.h"
@@ -1203,10 +1204,23 @@ int JournalTool::recover_dentries(
       dout(4) << "writing root ino " << root_oid.name
                << " version " << fb.inode->version << dendl;
 
+      // The fragment tree of a base inode is only in its inode object. It
+      // must describe the dirfrag objects of the pool that holds the inode
+      // object. The journal has the fragment tree of the input pool, so
+      // keep the fragment tree of the other pool.
+      fragtree_t output_dirfragtree;
+      if (other_pool) {
+        r = read_output_dirfragtree(root_oid.name, &output_dirfragtree);
+        if (r < 0) {
+          return r;
+        }
+      }
+
       // Compose: root ino format is magic,InodeStore
       bufferlist new_root_ino_bl;
       encode(std::string(CEPH_FS_ONDISK_MAGIC), new_root_ino_bl);
-      encode_fullbit_as_inode(fb, &new_root_ino_bl);
+      encode_fullbit_as_inode(fb, &new_root_ino_bl,
+                              other_pool ? &output_dirfragtree : nullptr);
 
       // Write to RADOS
       r = output.write_full(root_oid.name, new_root_ino_bl);
@@ -1313,10 +1327,13 @@ int JournalTool::erase_region(JournalScanner const &js, uint64_t const pos, uint
  * @param fb a fullbit extracted from a journal entry
  * @param bare if true, leave out [EN|DE]CODE_START decoration
  * @param out_bl output, write serialized inode to this bufferlist
+ * @param dirfragtree if not null, write this fragment tree instead of the
+ *                    fragment tree of the fullbit
  */
 void JournalTool::encode_fullbit_as_inode(
   const EMetaBlob::fullbit &fb,
-  bufferlist *out_bl)
+  bufferlist *out_bl,
+  const fragtree_t *dirfragtree)
 {
   ceph_assert(out_bl != NULL);
 
@@ -1324,13 +1341,65 @@ void JournalTool::encode_fullbit_as_inode(
   InodeStore new_inode;
   new_inode.inode = fb.inode;
   new_inode.xattrs = fb.xattrs;
-  new_inode.dirfragtree = fb.dirfragtree;
+  new_inode.dirfragtree = dirfragtree ? *dirfragtree : fb.dirfragtree;
   new_inode.snap_blob = fb.snapbl;
   new_inode.symlink = fb.symlink;
   new_inode.old_inodes = fb.old_inodes;
 
   // Serialize InodeStore
   new_inode.encode(*out_bl, CEPH_FEATURES_SUPPORTED_DEFAULT);
+}
+
+/**
+ * Read the fragment tree of a base inode from its inode object in the
+ * output pool.
+ *
+ * @param oid the name of the inode object, for example 1.00000000.inode
+ * @param dirfragtree output: the fragment tree of the object, or an empty
+ *                    fragment tree (one leaf 0/0) if the object does not
+ *                    exist or does not decode
+ * @returns 0 on success, else the negative error code of the read
+ */
+int JournalTool::read_output_dirfragtree(
+  const std::string &oid,
+  fragtree_t *dirfragtree)
+{
+  ceph_assert(dirfragtree != NULL);
+  dirfragtree->clear();
+
+  bufferlist inode_bl;
+  int r = output.read(oid, inode_bl, (1<<22), 0);
+  if (r == -ENOENT) {
+    dout(4) << "no inode object " << oid << " in the output pool, "
+            << "use the fragment tree 0/0" << dendl;
+    return 0;
+  } else if (r < 0) {
+    derr << "error reading inode object " << oid << " of the output pool: "
+         << cpp_strerror(r) << dendl;
+    return r;
+  }
+
+  InodeStore old_inode;
+  try {
+    auto q = inode_bl.cbegin();
+    std::string magic;
+    decode(magic, q);
+    if (magic != CEPH_FS_ONDISK_MAGIC) {
+      dout(4) << "bad magic '" << magic << "' in inode object " << oid
+              << " of the output pool, use the fragment tree 0/0" << dendl;
+      return 0;
+    }
+    old_inode.decode(q);
+  } catch (const buffer::error &err) {
+    dout(4) << "corrupt inode object " << oid << " in the output pool ("
+            << err.what() << "), use the fragment tree 0/0" << dendl;
+    return 0;
+  }
+
+  *dirfragtree = old_inode.dirfragtree;
+  dout(4) << "keep the fragment tree " << std::as_const(*dirfragtree)
+          << " of inode object " << oid << " of the output pool" << dendl;
+  return 0;
 }
 
 /**
