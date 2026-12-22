@@ -1,6 +1,7 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
 // vim: ts=8 sw=2 sts=2 expandtab ft=cpp
 
+#include <algorithm>
 #include <cstring>
 #include <iostream>
 #include <regex>
@@ -481,6 +482,30 @@ struct ParseState {
   bool number(const char* str, size_t l);
 };
 
+namespace {
+// Adds the entries in v to s in one sort instead of one sorted insert each:
+// inserting an entry that sorts before those already in a flat_set moves
+// all of them, so a list in descending order cost time quadratic in its
+// length. As with inserting the entries in turn, an entry already in s, or
+// the first of several equivalent entries in v, is the one kept.
+template <typename T>
+void insert_entries(flat_set<T>& s, typename flat_set<T>::sequence_type& v)
+{
+  if (v.empty()) {
+    return;
+  }
+  auto seq = s.extract_sequence();
+  seq.insert(seq.end(), std::make_move_iterator(v.begin()),
+             std::make_move_iterator(v.end()));
+  v.clear();
+  std::stable_sort(seq.begin(), seq.end());
+  seq.erase(std::unique(seq.begin(), seq.end(),
+                        [](const T& a, const T& b) { return !(a < b); }),
+            seq.end());
+  s.adopt_sequence(boost::container::ordered_unique_range, std::move(seq));
+}
+}
+
 // If this confuses you, look up the Curiously Recurring Template Pattern
 struct PolicyParser : public BaseReaderHandler<UTF8<>, PolicyParser> {
   keyword_hash tokens;
@@ -495,6 +520,20 @@ struct PolicyParser : public BaseReaderHandler<UTF8<>, PolicyParser> {
   uint32_t seen = 0;
 
   std::string annotation{"No error?"};
+
+  // The current statement's lists, added to it when the statement ends.
+  decltype(Statement::princ)::sequence_type princ;
+  decltype(Statement::noprinc)::sequence_type noprinc;
+  decltype(Statement::resource)::sequence_type resource;
+  decltype(Statement::notresource)::sequence_type notresource;
+
+  void end_statement() {
+    auto& t = policy.statements.back();
+    insert_entries(t.princ, princ);
+    insert_entries(t.noprinc, noprinc);
+    insert_entries(t.resource, resource);
+    insert_entries(t.notresource, notresource);
+  }
 
   uint32_t dex(TokenID in) const {
     switch (in) {
@@ -669,6 +708,9 @@ void ParseState::annotate(std::string&& a) {
 
 bool ParseState::obj_end() {
   if (objecting) {
+    if (w->id == TokenID::Statement) {
+      pp->end_statement();
+    }
     objecting = false;
     if (!arraying) {
       pp->s.pop_back();
@@ -858,8 +900,8 @@ bool ParseState::do_string(CephContext* cct, const char* s, size_t l) {
 	a->account == *pp->tenant || a->account == "*") {
       if (pp->tenant && (a->account.empty() || a->account == "*"))
 	a->account = *pp->tenant;
-      (w->id == TokenID::Resource ? t->resource : t->notresource)
-	.emplace(std::move(*a));
+      (w->id == TokenID::Resource ? pp->resource : pp->notresource)
+	.push_back(std::move(*a));
     } else {
       annotate(fmt::format("Policy owned by tenant `{}` cannot grant access to "
 			   "resource owned by tenant `{}`.",
@@ -892,11 +934,11 @@ bool ParseState::do_string(CephContext* cct, const char* s, size_t l) {
       return false;
     }
     auto& pri = pp->s[pp->s.size() - 2].w->id == TokenID::Principal ?
-      t->princ : t->noprinc;
+      pp->princ : pp->noprinc;
 
     string errmsg;
     if (auto o = parse_principal({s, l}, &errmsg)) {
-      pri.emplace(std::move(*o));
+      pri.push_back(std::move(*o));
     } else if (pp->reject_invalid_principals) {
       annotate(std::move(errmsg));
       return false;
@@ -923,7 +965,8 @@ bool ParseState::do_string(CephContext* cct, const char* s, size_t l) {
 
   // NotPrincipal must be used with "Effect":"Deny". Using it with "Effect":"Allow" is not supported.
   // cf. https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_elements_notprincipal.html
-  if (t && t->effect == Effect::Allow && !t->noprinc.empty()) {
+  if (t && t->effect == Effect::Allow &&
+      (!t->noprinc.empty() || !pp->noprinc.empty())) {
     annotate("Allow with NotPrincipal is not allowed.");
     return false;
   }
