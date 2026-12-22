@@ -963,6 +963,7 @@ OpsExecuter::flush_changes_and_submit(
       std::move(obc),
       cloning_ctx ? std::move(cloning_ctx->clone_obc) : nullptr,
       std::move(rollback_to),
+      nullptr,  // head_obc: only a snap trim gives one
       std::move(txn),
       std::move(*osd_op_params),
       std::move(log_entries)
