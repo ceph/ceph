@@ -732,11 +732,17 @@ seastar::future<> OSD::start_cluster_lanes(uint64_t osd_required)
 
 seastar::future<> OSD::start_boot()
 {
+  LOG_PREFIX(OSD::start_boot);
   pg_shard_manager.set_preboot();
-  return monc->get_version("osdmap").then([this](auto&& ret) {
-    auto [newest, oldest] = ret;
-    return _preboot(oldest, newest);
-  });
+  std::tuple<version_t, version_t> versions;
+  try {
+    versions = co_await monc->get_version("osdmap");
+  } catch (const crimson::common::system_shutdown_exception&) {
+    INFO("the mon client stopped, not booting");
+    co_return;
+  }
+  const auto [newest, oldest] = versions;
+  co_await _preboot(oldest, newest);
 }
 
 seastar::future<> OSD::_preboot(version_t oldest, version_t newest)
@@ -1007,6 +1013,9 @@ seastar::future<> OSD::stop()
       local_service.stop_cluster_lane();
     });
     auto gate_close_fut = gate.close_all();
+    // Stop the mon client before waiting for the work below
+    // See: https://tracker.ceph.com/issues/84451
+    co_await monc->stop();
     co_await asok->stop();
     co_await heartbeat->stop();
     co_await pg_shard_manager.stop_registries();
@@ -1025,7 +1034,6 @@ seastar::future<> OSD::stop()
     co_await std::move(gate_close_fut);
     co_await store.umount();
     co_await store.stop();
-    co_await monc->stop();
     co_await mgrc->stop();
     co_await shard_services.invoke_on_all([](auto &local_service) {
       return local_service.shutdown_cluster_lane();
