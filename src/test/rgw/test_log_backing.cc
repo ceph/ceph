@@ -143,6 +143,27 @@ TEST(CursorGen, RoundTrip) {
   }
 }
 
+TEST(CursorGen, Behind) {
+  const std::string_view pcurs = "fded";
+  const std::string_view qcurs = "ffff";
+  // A cursor in an older generation is behind, whatever the cursors
+  // within the generations are.
+  ASSERT_TRUE(cursor_gen_behind(gencursor(0, pcurs), gencursor(1, qcurs)));
+  ASSERT_TRUE(cursor_gen_behind(gencursor(0, qcurs), gencursor(1, pcurs)));
+  ASSERT_TRUE(cursor_gen_behind(gencursor(9, pcurs), gencursor(10, pcurs)));
+  // An empty cursor is the beginning of generation 0.
+  ASSERT_TRUE(cursor_gen_behind(std::string{}, gencursor(1, pcurs)));
+  ASSERT_FALSE(cursor_gen_behind(std::string{}, gencursor(0, pcurs)));
+  // Within one generation nothing is behind, whichever way the cursors
+  // compare.
+  ASSERT_FALSE(cursor_gen_behind(gencursor(0, pcurs), gencursor(0, qcurs)));
+  ASSERT_FALSE(cursor_gen_behind(gencursor(7, pcurs), gencursor(7, qcurs)));
+  ASSERT_FALSE(cursor_gen_behind(gencursor(7, qcurs), gencursor(7, pcurs)));
+  // Neither is a cursor in a newer generation.
+  ASSERT_FALSE(cursor_gen_behind(gencursor(1, pcurs), gencursor(0, qcurs)));
+  ASSERT_FALSE(cursor_gen_behind(gencursor(10, pcurs), gencursor(9, pcurs)));
+}
+
 class generations final : public logback_generations {
 public:
 
