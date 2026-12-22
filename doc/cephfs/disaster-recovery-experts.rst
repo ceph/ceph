@@ -523,6 +523,13 @@ at recovery since the existing metadata pool would not be modified.
 
       cephfs-journal-tool --rank=<fs_name>:0 event recover_dentries list --alternate-pool cephfs_recovery_meta
 
+   .. warning:: ``recover_dentries`` also writes the stray entries of the
+      journal into the recovery pool. A stray entry is a file that was
+      unlinked in the damaged file system. When an MDS daemon of the recovery
+      file system is active, it purges these files and deletes their data
+      objects. The two file systems share the data pool, so the damaged file
+      system also loses these data objects.
+
 #. After recovery, some recovered directories will have incorrect statistics.
    Ensure that the parameters ``mds_verify_scatter`` and
    ``mds_debug_scatterstat`` are set to false (the default) to prevent the MDS
