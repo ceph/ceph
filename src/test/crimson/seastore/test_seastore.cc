@@ -2624,6 +2624,109 @@ TEST_P(seastore_test_t, pglog_rm_many_missing_keys_mixed)
   });
 }
 
+
+TEST_P(seastore_test_t, pglog_replay_pending_deltas)
+{
+  run_async([this] {
+    auto &test_obj = get_pgmeta_object(0);
+    test_obj.touch(*sharded_seastore);
+    test_obj.set_log_object(*sharded_seastore);
+
+    auto make_value = [](const std::string& str) {
+      bufferlist bl;
+      bl.append(str);
+      return bl;
+    };
+
+    auto restart_store = [this, &test_obj] {
+      // Release collection references before restarting.
+      test_obj.coll.reset();
+      coll.reset();
+
+      restart();
+
+      // Reopen the existing collection after mount.
+      coll = sharded_seastore->open_collection(
+        coll_name).get();
+      ASSERT_TRUE(coll);
+      test_obj.coll = coll;
+    };
+
+    auto check_lognode = [this, &test_obj] {
+      auto kvs = test_obj.get_omaps(
+        *sharded_seastore, std::string());
+
+      EXPECT_EQ(kvs, test_obj.omap);
+    };
+
+    // 1. Replay pending INSERT and DELETE.
+    //
+    // Flush the initial key to the LogNode first.
+    test_obj.set_omap(
+      *sharded_seastore,
+      "missing/base",
+      make_value("base"));
+
+    check_lognode();
+
+    // Leave these operations pending before restart.
+    test_obj.set_omap(
+      *sharded_seastore,
+      "missing/pending",
+      make_value("pending"));
+
+    test_obj.rm_omap(
+      *sharded_seastore,
+      "missing/base");
+
+    restart_store();
+    check_lognode();
+
+    // 2. Replay CLEAR.
+    //
+    // The INSERT before CLEAR must not reappear.
+    test_obj.set_omap(
+      *sharded_seastore,
+      "missing/old",
+      make_value("old"));
+
+    {
+      CTransaction t;
+      t.omap_clear(test_obj.cid, test_obj.oid);
+      do_transaction(std::move(t));
+      test_obj.omap.clear();
+    }
+
+    test_obj.set_omap(
+      *sharded_seastore,
+      "missing/new",
+      make_value("new"));
+
+    restart_store();
+    check_lognode();
+
+    // 3. Replay after a partial flush.
+    //
+    // Flush an earlier update first, then leave
+    // a later update pending before restart.
+    test_obj.set_omap(
+      *sharded_seastore,
+      "missing/flushed",
+      make_value("flushed"));
+
+    check_lognode();
+
+    test_obj.set_omap(
+      *sharded_seastore,
+      "missing/unflushed",
+      make_value("unflushed"));
+
+    restart_store();
+    check_lognode();
+  });
+}
+
+
 INSTANTIATE_TEST_SUITE_P(
   seastore_test,
   seastore_test_t,
