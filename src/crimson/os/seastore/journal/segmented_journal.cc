@@ -110,7 +110,7 @@ SegmentedJournal::prep_replay_segments(
   auto last_header = segments.rbegin()->second;
   return scan_last_segment(last_segment_id, last_header
   ).safe_then([this, FNAME, segments=std::move(segments)] {
-    INFO("dirty_tail={}, alloc_tail={}",
+    INFO("dirty_tail={}, alloc_tail={}, log_tail={}",
          get_dirty_tail(),
          get_alloc_tail(),
 	 get_log_tail());
