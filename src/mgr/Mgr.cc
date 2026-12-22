@@ -79,7 +79,8 @@ Mgr::Mgr(MonClient *monc_, const MgrMap& mgrmap,
   audit_clog(audit_clog_),
   initialized(false),
   initializing(false),
-  initialization_start_time(ceph::coarse_mono_clock::zero())
+  initialization_start_time(ceph::coarse_mono_clock::zero()),
+  exceeded_expiration(false)
 {
   cluster_state.set_objecter(objecter);
 }
@@ -91,10 +92,8 @@ Mgr::~Mgr()
 
 void Mgr::shutdown()
 {
-  if (initialized) {
-    AdminSocket *admin_socket = g_ceph_context->get_admin_socket();
-    admin_socket->unregister_commands(this);
-  }
+  AdminSocket *admin_socket = g_ceph_context->get_admin_socket();
+  admin_socket->unregister_commands(this);
 
   finisher.wait_for_empty();
   finisher.stop();
@@ -881,22 +880,32 @@ bool Mgr::exceeded_initialization_expiration()
     return false;
   }
 
-  // Save the amount of time elapsed
+  auto expiration = g_conf().get_val<std::chrono::milliseconds>("mgr_module_load_expiration");
   auto time_elapsed = ceph::coarse_mono_clock::now() - initialization_start_time;
   dout(20) << "time elapsed since mgr module loading began: " << time_elapsed << dendl;
 
-  // Reset start time if the expiration time has been exceeded.
-  // Signal initialization=true so the mgr forcibly sends an "active" beacon
-  auto expiration = g_conf().get_val<std::chrono::milliseconds>("mgr_module_load_expiration");
-  bool exceeded_expiration = time_elapsed > expiration;
+  // Once the expiration is exceeded, we use this latch (exceeded_expiration) to report
+  // accurately in case the runtime config (mgr_module_load_expiration) is adjusted before
+  // the mgr modules are fully initialized (initialized=true).
   if (exceeded_expiration) {
-    std::lock_guard l(lock);
-    initialization_start_time = ceph::coarse_mono_clock::zero();
-    initializing = false;
-    initialized = true;
+    dout(20) << "mgr module loading exceeded " << expiration
+             << "; reporting the mgr as available with modules still pending"
+             << dendl;
+    return true;
   }
 
-  return exceeded_expiration;
+  // Set the "exceeded_expiration" latch so the mgr knows to report itself "available"
+  // even though modules are still pending initialization.
+  if (time_elapsed > expiration) {
+    dout(1) << "mgr module loading exceeded " << expiration
+            << "; reporting the mgr as available with modules still pending"
+            << dendl;
+    std::lock_guard l(lock);
+    exceeded_expiration = true;
+    return true;
+  }
+
+  return false;
 }
 
 void Mgr::handle_mgr_digest(ref_t<MMgrDigest> m)
