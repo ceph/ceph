@@ -240,9 +240,9 @@ void StrayManager::_purge_stray_purged(
     CDir *dir = dn->get_dir();
     auto& dns = purged_strays[dir];
     dns.push_back(dn);
-    // A stopping rank caps its log once its strays are journaled; do not
-    // hold any back for a timer that may fire after that.
-    if (dns.size() >= max_batch || mds->is_stopping()) {
+    // A rank that stops or drains caps its log once its strays are
+    // journaled; do not hold any back for a timer that may fire after that.
+    if (dns.size() >= max_batch || mds->is_leaving()) {
       auto batch = std::move(dns);
       purged_strays.erase(dir);
       _journal_purged_strays(dir, batch);
@@ -362,7 +362,7 @@ void StrayManager::_purge_strays_logged(CDir *dir, std::vector<PurgedStray>& str
 
     dir->auth_unpin(this);
 
-    if (mds->is_stopping())
+    if (mds->is_leaving())
       mds->mdcache->shutdown_export_stray_finish(ino);
   }
 }
@@ -769,16 +769,18 @@ void StrayManager::_eval_stray_remote(CDentry *stray_dn, CDentry *remote_dn)
 
     } else if (stray_dn->is_auth()) {
       mds_rank_t to = remote_dn->authority().first;
-      if (mds->mdsmap->is_stopping(to)) {
-	/* The target rank exports its metadata: do not send the stray to
-	 * it. The stray stays in the stray directory of this rank until the
+      if (mds->mdsmap->is_leaving(to)) {
+	/* The target rank exports its metadata and leaves: do not send the
+	 * stray to it. Rank 0 in up:draining does not leave: it takes the
+	 * stray. The stray stays in the stray directory of this rank until the
 	 * next access of a remote link evaluates it again
 	 * (CDentry::link_remote() or the trace of a client reply). No data
 	 * is lost. A stray with no remote parent in the cache has the same
 	 * result. Do not test this in migrate_stray():
 	 * MDCache::shutdown_export_strays() also uses it.
 	 */
-	dout(20) << __func__ << ": not migrating to stopping mds." << to << dendl;
+	dout(20) << __func__ << ": not migrating to stopping or draining mds."
+		 << to << dendl;
 	logger->inc(l_mdc_strays_migration_deferred);
       } else {
 	migrate_stray(stray_dn, to);
@@ -892,7 +894,7 @@ void StrayManager::drop_requests_to(mds_rank_t who)
   // deferred until the target was active may still go out later. If it
   // moves the stray first, the next migration gets -ENOENT, and its
   // reply releases that request.
-  if (mds->is_stopping()) {
+  if (mds->is_leaving()) {
     for (auto ino : migrating)
       mds->mdcache->shutdown_export_stray_finish(ino);
   }
@@ -954,7 +956,7 @@ void StrayManager::_truncate_stray_logged(CDentry *dn, MutationRef& mut)
 
   eval_stray(dn);
 
-  if (!dn->state_test(CDentry::STATE_PURGING) &&  mds->is_stopping())
+  if (!dn->state_test(CDentry::STATE_PURGING) &&  mds->is_leaving())
     mds->mdcache->shutdown_export_stray_finish(in->ino());
 }
 

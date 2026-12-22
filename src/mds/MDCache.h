@@ -102,7 +102,8 @@ enum {
   l_mdc_strays_reintegrated,
   // How many strays have been migrated?
   l_mdc_strays_migrated,
-  // How many stray migrations were not done, because the target rank stops?
+  // How many stray migrations were not done, because the target rank stops
+  // or drains?
   l_mdc_strays_migration_deferred,
 
   // How many inode sizes currently being recovered
@@ -918,7 +919,7 @@ private:
 
   void shutdown_start();
   void shutdown_check();
-  /* Run one pass of the stop of this rank. Return true when
+  /* Run one pass of the stop or the drain of this rank. Return true when
    * the rank can finish. If show_state is false, do not dump the cache
    * and the subtrees at a high debug level.
    */
@@ -939,14 +940,48 @@ private:
    */
   bool has_auth_subtree_except_mdsdir() const;
   /**
-   * Get the destination of a subtree that this stopping rank exports. If
-   * the subtree has a ceph.dir.bal.mask or bal_rank_mask, select a rank of
-   * the mask that is active and lower than max_mds: the rank of the
-   * parent directory if the mask has it, else the lowest such rank. Else
-   * select the rank of the parent directory, or rank 0 if that rank is
-   * not active.
+   * Export the subtrees of rank 0 while it is in the draining set, except
+   * the dirfrags of the root directory and the MDS directory of rank 0.
+   * Rank 0 keeps the active role and runs this pass on each tick.
+   */
+  void drain_root_rank_pass();
+  /**
+   * Return true if MDBalancer::handle_export_pins() can export the
+   * ephemerally pinned directory to the rank of its pin: that rank has
+   * the active role, it is not this rank, and it is not in the draining or
+   * drained set.
+   */
+  bool can_export_to_ephemeral_pin(const CDir *dir) const;
+  /**
+   * Get the destination of a subtree that this rank exports while it
+   * stops or drains. A rank can take metadata if it has the active role
+   * (see MDSMap::state_has_active_role()), it is not this rank, and it is
+   * not in the draining set or the drained set.
+   * Select, in this order:
+   *
+   * 1. If mds_bal_export_pin is true and the subtree has a
+   *    ceph.dir.bal.mask or bal_rank_mask (also the default mask), a rank
+   *    of the mask that is lower than max_mds and can take metadata: the
+   *    rank of the parent directory if the mask has it, else one rank of
+   *    the mask (see MDSMap::get_active_import_rank()).
+   * 2. The rank of the parent directory, if it can take metadata.
+   * 3. The rank of get_shutdown_fallback_target().
+   *
+   * A rank in up:stopping selects the lowest rank in steps 1 and 3. A rank
+   * that drains selects by rjhash64() of the inode number.
+   *
+   * @returns MDS_RANK_NONE if no rank can take metadata
    */
   mds_rank_t get_shutdown_export_target(CDir *dir) const;
+  /**
+   * Get a rank that is lower than max_mds and can take metadata, by the
+   * index `key` modulo the number of such ranks. If there is no such rank,
+   * get the lowest active rank that is not this rank and is not in the
+   * draining set or the drained set.
+   *
+   * @returns MDS_RANK_NONE if no rank can take metadata
+   */
+  mds_rank_t get_shutdown_fallback_target(uint64_t key) const;
   bool shutdown();                    // clear cache (ie at shutodwn)
   bool shutdown_export_strays();
   /**
@@ -1477,6 +1512,11 @@ private:
 			    bool discover, bool want_xlocked, mds_rank_t *hint);
   void open_ino_finish(inodeno_t ino, open_ino_info_t& info, int err);
   void do_open_ino(inodeno_t ino, open_ino_info_t& info, int err);
+  /**
+   * Get the ranks that can have an inode in their cache: the ranks that
+   * are in, except the drained ranks.
+   */
+  void get_ino_peer_set(std::set<mds_rank_t>& s) const;
   void do_open_ino_peer(inodeno_t ino, open_ino_info_t& info);
   void handle_open_ino(const cref_t<MMDSOpenIno> &m, int err=0);
   void handle_open_ino_reply(const cref_t<MMDSOpenInoReply> &m);
