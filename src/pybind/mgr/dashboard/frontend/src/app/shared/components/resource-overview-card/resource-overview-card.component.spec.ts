@@ -3,6 +3,7 @@ import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { By } from '@angular/platform-browser';
 import { RouterTestingModule } from '@angular/router/testing';
 import { NO_ERRORS_SCHEMA } from '@angular/core';
+import { GridModule, GridService } from 'carbon-components-angular';
 
 import { OverviewComponent } from './resource-overview-card.component';
 import { PipesModule } from '~/app/shared/pipes/pipes.module';
@@ -14,7 +15,7 @@ describe('OverviewComponent', () => {
   beforeEach(async () => {
     await TestBed.configureTestingModule({
       declarations: [OverviewComponent],
-      imports: [PipesModule, RouterTestingModule],
+      imports: [PipesModule, RouterTestingModule, GridModule],
       schemas: [NO_ERRORS_SCHEMA]
     }).compileComponents();
 
@@ -25,6 +26,17 @@ describe('OverviewComponent', () => {
 
   it('should create', () => {
     expect(component).toBeTruthy();
+  });
+
+  it('should enable css grid for the card only', () => {
+    const isCssGrid = (service: GridService) => {
+      let enabled: boolean;
+      service.gridObservable.subscribe((value) => (enabled = value)).unsubscribe();
+      return enabled;
+    };
+
+    expect(isCssGrid(fixture.debugElement.injector.get(GridService))).toBe(true);
+    expect(isCssGrid(TestBed.inject(GridService))).toBe(false);
   });
 
   describe('Template Rendering', () => {
@@ -134,11 +146,17 @@ describe('OverviewComponent', () => {
   });
 
   describe('Loading State', () => {
-    it('should set loading property to true', () => {
+    it('should render placeholders instead of fields while loading', () => {
+      component.fields = [
+        { label: 'CPU', value: 'Example' },
+        { label: 'Memory', value: '1 GiB' }
+      ];
       component.loading = true;
+      component.ngOnChanges();
       fixture.detectChanges();
 
-      expect(component.loading).toBe(true);
+      expect(fixture.debugElement.queryAll(By.css('.cd-overview-skeleton-value')).length).toBe(2);
+      expect(fixture.debugElement.query(By.css('.cd-overview-value'))).toBeNull();
     });
 
     it('should calculate the correct number of loading placeholders based on columns when fields are empty', () => {
