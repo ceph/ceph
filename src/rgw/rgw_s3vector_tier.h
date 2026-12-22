@@ -188,6 +188,33 @@ inline bool in_compact_cooldown(int64_t now_epoch, int64_t cooldown_until_epoch)
   return cooldown_until_epoch > 0 && now_epoch < cooldown_until_epoch;
 }
 
+// PRUNE cooldown (follow-ups §3). A PRUNE only reclaims table versions older than the
+// retention window, so running it more often than that window reclaims ~nothing while still
+// paying the version scan (e.g. a prune fired seconds after a COMPACT cannot reclaim that
+// compaction's just-written garbage). Returns true when a PRUNE should be SKIPPED because the
+// previous successful PRUNE for this index ran less than cooldown_sec ago.
+//   last_prune_epoch <= 0 → never pruned (or unknown) → not on cooldown.
+//   cooldown_sec     <= 0 → cooldown disabled → never on cooldown.
+inline bool prune_on_cooldown(int64_t now_epoch, int64_t last_prune_epoch,
+                              int64_t cooldown_sec) {
+  return cooldown_sec > 0 && last_prune_epoch > 0 &&
+         (now_epoch - last_prune_epoch) < cooldown_sec;
+}
+
+// Which COMPACT invocations force materialization of ALL deletions
+// (materialize_deletions_threshold = 0, see follow-ups §6). Only the delete-driven tiers — whose
+// whole purpose is to clear ghost (tombstoned) rows that the DELETE trigger flagged — do: with
+// Lance's default 0.1 threshold a fragment keeps its ghosts unless >10% of its rows are deleted,
+// so spread-out deletes leave ghosts behind and the DELETE tier keeps re-firing. The discretionary
+// compactions (FRAGMENT_COMPACT, piggy-back, compact-before-rebuild) keep the default threshold to
+// avoid rewriting every deletion-bearing fragment on non-delete workloads (write amplification);
+// the extra old-version garbage from aggressive materialization is reclaimed by the following
+// PRUNE. Orthogonal to PRUNE (ghost rows vs old versions), not a replacement for it.
+inline bool compact_materializes_deletions(RebuildTier t) {
+  return t == RebuildTier::DELETE_MERGE_COMPACT ||
+         t == RebuildTier::DELETE_COMPACT;
+}
+
 // Piggy-back COMPACT. Under a steady PutVectors workload insert_trigger is true on
 // every cycle, so FRAGMENT_COMPACT (last in priority) can never be selected on its own.
 // To keep the number of small fragments bounded, every tier that does not compact by

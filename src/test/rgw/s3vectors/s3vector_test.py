@@ -7873,6 +7873,93 @@ def test_background_delete_compact_tier():
         _delete_vector_bucket(conn, bucket_name)
 
 
+def test_background_delete_compact_materializes_deletions():
+    """DELETE-tier COMPACT must materialize ALL deletions (threshold=0), not just the
+    fragments past Lance's default 10% threshold, so the ghost (tombstoned) rows that
+    triggered the tier are physically purged. Verified through the admin API only (no RGW
+    log scraping, so it is environment-independent): the DELETE_COMPACT tier fires, the
+    deleted vectors are gone, and because the ghosts were materialized away the delete
+    trigger does not re-fire (no second DELETE_COMPACT event). See follow-ups
+    section 6 / tier::compact_materializes_deletions()."""
+    _grant_admin_caps()
+    dimension = 32
+    total_vectors = 600
+    conn = connection()
+    bucket_name = gen_bucket_name()
+    index_name = 'delete-materialize-index'
+    _ensure_s3_bucket_for_vector_bucket(bucket_name)
+    conn.create_vector_bucket(vectorBucketName=bucket_name)
+    conn.create_index(vectorBucketName=bucket_name, indexName=index_name,
+                      dataType='float32', dimension=dimension, distanceMetric='euclidean')
+
+    set_rgw_config_option('rgw_s3vector_index_rebuild_cooldown', '1')
+    set_rgw_config_option('rgw_s3vector_index_delete_rebuild_ratio', '0.05')
+
+    try:
+        # Phase 1: initial index build (pause the background during the put, then release).
+        set_rgw_config_option('rgw_s3vector_max_concurrent_rebuilds', 0)
+        wait_for_max_concurrent_rebuilds(0)
+        vectors = generate_vectors(total_vectors, dimension)
+        # PutVectors caps at 500 vectors/call; batch (also spreads rows across fragments).
+        for i in range(0, total_vectors, 250):
+            conn.put_vectors(vectorBucketName=bucket_name, indexName=index_name,
+                             vectors=vectors[i:i + 250])
+        set_rgw_config_option('rgw_s3vector_max_concurrent_rebuilds', 4)
+        wait_for_max_concurrent_rebuilds(4)
+        wait_for_index_rebuild(conn, bucket_name, index_name, timeout=90)
+        stats0 = get_index_stats(conn, bucket_name, index_name)
+        segments0 = stats0['numIndexSegments']
+        assert segments0 == 1
+
+        # Phase 2: delete a spread-out 40% (every i%5<2) — well above the 5% ghost threshold.
+        set_rgw_config_option('rgw_s3vector_max_concurrent_rebuilds', 0)
+        wait_for_max_concurrent_rebuilds(0)
+        del_keys = [f'vec-{i}' for i in range(total_vectors) if i % 5 < 2]
+        for i in range(0, len(del_keys), 500):
+            conn.delete_vectors(vectorBucketName=bucket_name, indexName=index_name,
+                                keys=del_keys[i:i + 500])
+
+        t0 = time.time()
+        set_rgw_config_option('rgw_s3vector_max_concurrent_rebuilds', 4)
+        wait_for_max_concurrent_rebuilds(4)
+
+        # The delete-driven COMPACT (the materialize path) must run.
+        event = _wait_for_new_finish_event(bucket_name, t0, timeout=90)
+        assert event.get('tier') == 'DELETE_COMPACT', \
+            f'expected DELETE_COMPACT tier, got {event.get("tier")!r} (event={event})'
+        t1 = time.time()
+
+        # Correctness: deleted vectors are gone; no rows were added (COMPACT, not REBUILD).
+        got = conn.get_vectors(vectorBucketName=bucket_name, indexName=index_name,
+                               keys=del_keys[:10])
+        assert got['ResponseMetadata']['HTTPStatusCode'] == 200
+        assert len(got['vectors']) == 0, f'deleted vectors still present: {got["vectors"]}'
+        post = get_index_stats(conn, bucket_name, index_name)
+        assert post['numUnindexedRows'] == 0
+        assert post['numIndexSegments'] == segments0
+
+        # Materialization end-state: the ghosts were physically purged, so the delete trigger
+        # no longer fires — no further DELETE_COMPACT event. (If the deletions had been left as
+        # tombstones the ghost ratio would stay above threshold and the tier would re-fire.)
+        # Other tiers (e.g. KEY_REFRESH) after the compact are allowed.
+        threshold_str = time.strftime('%Y-%m-%dT%H:%M:%S', time.gmtime(t1))
+        deadline = time.time() + 25
+        while time.time() < deadline:
+            events = get_rebuild_admin_status(bucket=bucket_name).get('rebuild_events', [])
+            repeats = [e for e in events
+                       if e.get('type') == 'finish' and e.get('tier') == 'DELETE_COMPACT'
+                       and e.get('timestamp', '') > threshold_str]
+            assert not repeats, \
+                f'DELETE_COMPACT re-fired after ghosts should be cleared: {repeats}'
+            time.sleep(3)
+    finally:
+        set_rgw_config_option('rgw_s3vector_index_delete_rebuild_ratio', '0.05')
+        set_rgw_config_option('rgw_s3vector_index_rebuild_cooldown', '5')
+        set_rgw_config_option('rgw_s3vector_max_concurrent_rebuilds', 4)
+        _clean_s3_objects_for_vector_bucket(bucket_name)
+        _delete_vector_bucket(conn, bucket_name)
+
+
 def test_background_segment_merge_tier():
     """Verify that accumulating 8+ delta segments triggers the SEGMENT_MERGE tier,
     collapsing them back to 1.

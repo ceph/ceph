@@ -267,6 +267,13 @@ private:
   // rgw_s3vector_index_compact_cooldown_seconds.
   std::unordered_map<table_name_t, int64_t,
                      boost::hash<table_name_t>> compact_cooldown_until_;
+  // Per-table epoch (seconds) of the last successful PRUNE. Gates the next PRUNE behind
+  // rgw_s3vector_index_prune_cooldown_seconds (follow-ups §3) so PRUNE does not ride every
+  // COMPACT: a prune can only reclaim versions older than the retention window, so running it
+  // more often than that window re-scans versions for ~zero reclamation. Protected by
+  // pending_mutex. Erased on index REMOVE together with the other per-table state.
+  std::unordered_map<table_name_t, int64_t,
+                     boost::hash<table_name_t>> last_prune_epoch_;
   // guards both `active_locks` together (updated as a pair when a build
   // starts/ends). A short-held plain mutex — never held across I/O.
   std::mutex active_builds_mutex;
@@ -1081,11 +1088,31 @@ private:
   // are not a correctness issue, only a performance one).
   // When `tn` is given and the compaction turns out to be "long" (growth model §6-2),
   // open a cooldown window for that table so the discretionary compaction paths back off.
-  int run_compact_table(LanceDBTable* table, const table_name_t* tn = nullptr) {
+  // materialize_all_deletions: when true, run COMPACT via the configurable action API with
+  // materialize_deletions=1 and materialize_deletions_threshold=0 so EVERY fragment that holds a
+  // deletion is rewritten, physically purging the ghost rows. Only the delete-driven tiers set
+  // this (follow-ups §6) — their purpose is to clear ghosts; discretionary compactions keep
+  // Lance's default 0.1 threshold to avoid rewriting every deletion-bearing fragment (write
+  // amplification). The extra old-version garbage this produces is reclaimed by the following
+  // PRUNE. Use tier::compact_materializes_deletions(tier) at the call sites.
+  int run_compact_table(LanceDBTable* table, const table_name_t* tn = nullptr,
+                        bool materialize_all_deletions = false) {
     char* error_message = nullptr;
     const auto _t_start = ceph::coarse_mono_clock::now();
-    const LanceDBError result = lancedb_table_optimize(
-        table, LANCEDB_OPTIMIZE_COMPACT, &error_message);
+    LanceDBOptimizeStats stats = {};
+    LanceDBError result;
+    if (materialize_all_deletions) {
+      LanceDBOptimizeConfig config = {};
+      config.action = LANCEDB_OPTIMIZE_COMPACT;
+      config.compaction.set_fields =
+          LANCEDB_COMPACTION_MATERIALIZE_DELETIONS |
+          LANCEDB_COMPACTION_MATERIALIZE_DELETIONS_THRESHOLD;
+      config.compaction.materialize_deletions = 1;
+      config.compaction.materialize_deletions_threshold = 0.0f;
+      result = lancedb_table_optimize_with_action(table, &config, &stats, &error_message);
+    } else {
+      result = lancedb_table_optimize(table, LANCEDB_OPTIMIZE_COMPACT, &error_message);
+    }
     const auto _elapsed = ceph::coarse_mono_clock::now() - _t_start;
     if (perf_counters_) {
       perf_counters_->tinc(l_rgw_s3v_bg_t_compact, _elapsed);
@@ -1096,6 +1123,14 @@ private:
           << (error_message ? error_message : "unknown") << dendl;
       lancedb_free_string(error_message);
       return -EIO;
+    }
+    if (materialize_all_deletions && stats.has_compaction) {
+      ldpp_dout(this, 1) << "INFO: DELETE-tier COMPACT materialized deletions (threshold=0)"
+          << (tn ? std::string(" for ") + tn->bucket + "." + tn->index : std::string())
+          << ": fragments_removed=" << stats.compaction.fragments_removed
+          << " fragments_added=" << stats.compaction.fragments_added
+          << " files_removed=" << stats.compaction.files_removed
+          << " files_added=" << stats.compaction.files_added << dendl;
     }
     // Record a cooldown window after an expensive (O(rows) remap) COMPACT so the router
     // does not immediately compact the same table again.
@@ -1130,9 +1165,31 @@ private:
   // still protecting recent versions and in-flight readers (delete_unverified stays false).
   // A retention of 0 keeps the lancedb default (7-day) behaviour.  Non-fatal: a PRUNE failure
   // leaves old files on disk but does not affect correctness or search performance.
-  int run_prune_table(LanceDBTable* table) {
+  int run_prune_table(LanceDBTable* table, const table_name_t* tn = nullptr) {
     const uint64_t retention_sec =
         cct->_conf.get_val<uint64_t>("rgw_s3vector_index_prune_retention_seconds");
+
+    // PRUNE cooldown (follow-ups §3): do not prune the same index more than once per cooldown
+    // window. A PRUNE only reclaims versions older than the retention window, so a prune fired
+    // right after a COMPACT reclaims nothing newer and merely re-scans the version history.
+    // cooldown 0 → track the retention window (default); both 0 → cooldown disabled.
+    const uint64_t cooldown_cfg =
+        cct->_conf.get_val<uint64_t>("rgw_s3vector_index_prune_cooldown_seconds");
+    const int64_t cooldown_sec =
+        static_cast<int64_t>(cooldown_cfg > 0 ? cooldown_cfg : retention_sec);
+    const int64_t now =
+        ceph::coarse_real_clock::to_time_t(ceph::coarse_real_clock::now());
+    if (tn && cooldown_sec > 0) {
+      std::lock_guard lg(pending_mutex);
+      auto it = last_prune_epoch_.find(*tn);
+      if (it != last_prune_epoch_.end() &&
+          tier::prune_on_cooldown(now, it->second, cooldown_sec)) {
+        ldpp_dout(this, 20) << "INFO: PRUNE skipped for " << tn->bucket << "." << tn->index
+            << " (last prune " << (now - it->second) << "s ago < cooldown "
+            << cooldown_sec << "s)" << dendl;
+        return 0;
+      }
+    }
 
     LanceDBOptimizeConfig config = {};
     config.action = LANCEDB_OPTIMIZE_PRUNE;
@@ -1160,6 +1217,11 @@ private:
           << (error_message ? error_message : "unknown") << dendl;
       lancedb_free_string(error_message);
       return -EIO;
+    }
+    // Record this successful PRUNE so the cooldown gates the next one for this index.
+    if (tn && cooldown_sec > 0) {
+      std::lock_guard lg(pending_mutex);
+      last_prune_epoch_[*tn] = now;
     }
     if (stats.has_prune) {
       ldpp_dout(this, 10) << "INFO: PRUNE removed " << stats.prune.old_versions
@@ -1705,8 +1767,9 @@ private:
         build_ret = tier::run_delete_merge_compact(
             [&] { return run_optimize_indices(table, LANCEDB_REINDEX_MERGE,
                                               static_cast<int>(num_segments)); },
-            [&] { return run_compact_table(table, &table_name); },
-            [&] { return run_prune_table(table); },
+            [&] { return run_compact_table(table, &table_name,
+                                           tier::compact_materializes_deletions(tier)); },
+            [&] { return run_prune_table(table, &table_name); },
             [&](int merge_ret) {
               ldpp_dout(this, 1) << "WARNING: s3vectors MERGE failed (ret=" << merge_ret
                   << ") in DELETE_MERGE_COMPACT for " << bucket_name << "." << index_name
@@ -1714,9 +1777,10 @@ private:
             });
         break;
       case RebuildTier::DELETE_COMPACT:
-        build_ret = run_compact_table(table, &table_name);
+        build_ret = run_compact_table(table, &table_name,
+                                      tier::compact_materializes_deletions(tier));
         if (build_ret == 0)
-          run_prune_table(table);  // best-effort: removes versions older than
+          run_prune_table(table, &table_name);  // best-effort: removes versions older than
                                    // rgw_s3vector_index_prune_retention_seconds (see run_prune_table)
         break;
 
@@ -1727,9 +1791,10 @@ private:
           ldpp_dout(this, 1) << "INFO: COMPACT before DRIFT_REBUILD for " << bucket_name << "."
               << index_name << " (small_fragments=" << small_fragments << " >= "
               << effective_max_small_fragments << ")" << dendl;
-          if (run_compact_table(table, &table_name) == 0) {
+          if (run_compact_table(table, &table_name,
+                                tier::compact_materializes_deletions(tier)) == 0) {
             compacted_first = true;
-            run_prune_table(table);
+            run_prune_table(table, &table_name);
             if (tier_label) {
               *tier_label = std::string("COMPACT+") + tier::tier_name(tier);
             }
@@ -1769,9 +1834,10 @@ private:
       case RebuildTier::FRAGMENT_COMPACT:
         // I/O hygiene: merge many small fragment files into fewer large ones.
         // No index change — only the data layer is reorganised.
-        build_ret = run_compact_table(table, &table_name);
+        build_ret = run_compact_table(table, &table_name,
+                                      tier::compact_materializes_deletions(tier));
         if (build_ret == 0)
-          run_prune_table(table);
+          run_prune_table(table, &table_name);
         break;
 
       case RebuildTier::KEY_REFRESH:
@@ -1797,8 +1863,9 @@ private:
           << " for " << bucket_name << "." << index_name
           << " (small_fragments=" << small_fragments
           << " >= " << effective_max_small_fragments << ")" << dendl;
-      if (run_compact_table(table, &table_name) == 0) {
-        run_prune_table(table);  // best-effort (see run_prune_table)
+      if (run_compact_table(table, &table_name,
+                            tier::compact_materializes_deletions(tier)) == 0) {
+        run_prune_table(table, &table_name);  // best-effort (see run_prune_table)
         if (tier_label) {
           *tier_label += "+COMPACT";
         }
@@ -2013,6 +2080,16 @@ private:
               std::lock_guard lg(pending_mutex);
               pending_mutations.erase(table_name);
               last_rebuild_epoch.erase(table_name);
+              // Drop ALL per-table in-memory state keyed by this index (follow-ups §5b).
+              // Without this, create/delete churn leaks one map entry per ever-deleted index,
+              // and an index recreated with the same (bucket, index) name would inherit stale
+              // drift baselines / cooldowns from the dropped one. All of these maps are
+              // guarded by pending_mutex, already held here.
+              rows_at_rebuild_.erase(table_name);
+              rows_at_retrain_.erase(table_name);
+              compact_cooldown_until_.erase(table_name);
+              last_memory_alert_epoch_.erase(table_name);
+              last_prune_epoch_.erase(table_name);
               return;
             }
           case message_t::Op::SESSION_CREATE:

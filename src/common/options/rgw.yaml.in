@@ -5627,6 +5627,21 @@ options:
   min: 0
   services:
   - rgw
+- name: rgw_s3vector_index_prune_cooldown_seconds
+  type: uint
+  level: advanced
+  desc: Minimum seconds between successive PRUNE runs on the same index (0 = track retention)
+  long_desc: PRUNE can only reclaim table versions older than
+    rgw_s3vector_index_prune_retention_seconds, so running it more often than that window
+    re-scans the version history for near-zero reclamation (a prune fired right after a COMPACT
+    cannot reclaim that compaction's just-written garbage). This gates PRUNE so it runs at most
+    once per cooldown window per index, keeping it off the hot COMPACT path. A value of 0 means
+    use rgw_s3vector_index_prune_retention_seconds as the cooldown; when both are 0 the cooldown
+    is disabled and PRUNE runs after every optimize.
+  default: 0
+  min: 0
+  services:
+  - rgw
 - name: rgw_s3vector_malloc_trim
   type: bool
   level: advanced

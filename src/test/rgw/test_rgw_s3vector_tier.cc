@@ -368,6 +368,45 @@ TEST(S3VectorTierCompactCooldown, WindowOpenAndElapsed) {
   EXPECT_FALSE(in_compact_cooldown(now, 900));     // past
 }
 
+// ---- PRUNE cooldown: do not prune more than once per retention window (§3) --------
+
+TEST(S3VectorTierPruneCooldown, SkipsWithinWindow) {
+  const int64_t now = 10000;
+  const int64_t cooldown = 3600;
+  // Last prune 100 s ago (< cooldown) → skip.
+  EXPECT_TRUE(prune_on_cooldown(now, now - 100, cooldown));
+  // Last prune exactly cooldown ago → window elapsed → run.
+  EXPECT_FALSE(prune_on_cooldown(now, now - cooldown, cooldown));
+  // Last prune longer than cooldown ago → run.
+  EXPECT_FALSE(prune_on_cooldown(now, now - (cooldown + 1), cooldown));
+}
+
+TEST(S3VectorTierPruneCooldown, DisabledOrNeverPruned) {
+  const int64_t now = 10000;
+  // cooldown <= 0 → cooldown disabled → never on cooldown.
+  EXPECT_FALSE(prune_on_cooldown(now, now - 1, 0));
+  EXPECT_FALSE(prune_on_cooldown(now, now - 1, -5));
+  // last_prune_epoch <= 0 → never pruned (or unknown) → not on cooldown.
+  EXPECT_FALSE(prune_on_cooldown(now, 0, 3600));
+  EXPECT_FALSE(prune_on_cooldown(now, -1, 3600));
+}
+
+// ---- materialize_deletions_threshold=0 only on the delete-driven tiers (§6) -------
+
+TEST(S3VectorTierMaterializeDeletions, OnlyDeleteTiers) {
+  // Delete-driven tiers purge ghost rows → force materialize all deletions.
+  EXPECT_TRUE(compact_materializes_deletions(RebuildTier::DELETE_MERGE_COMPACT));
+  EXPECT_TRUE(compact_materializes_deletions(RebuildTier::DELETE_COMPACT));
+  // Discretionary / non-delete tiers keep Lance's default threshold (no forced rewrite).
+  EXPECT_FALSE(compact_materializes_deletions(RebuildTier::FRAGMENT_COMPACT));
+  EXPECT_FALSE(compact_materializes_deletions(RebuildTier::DRIFT_REBUILD));
+  EXPECT_FALSE(compact_materializes_deletions(RebuildTier::DRIFT_RETRAIN));
+  EXPECT_FALSE(compact_materializes_deletions(RebuildTier::SEGMENT_MERGE));
+  EXPECT_FALSE(compact_materializes_deletions(RebuildTier::INSERT_APPEND));
+  EXPECT_FALSE(compact_materializes_deletions(RebuildTier::INSERT_REBUILD));
+  EXPECT_FALSE(compact_materializes_deletions(RebuildTier::KEY_REFRESH));
+}
+
 // Steady-ingest model: every cycle PutVectors adds small fragments and leaves
 // insert_trigger set, so select_tier() always returns INSERT_APPEND. FRAGMENT_COMPACT
 // is shaded; the piggy-back step alone must keep small fragments within bounds.
