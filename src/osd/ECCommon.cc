@@ -2220,9 +2220,13 @@ ECTransaction::WritePlan ECCommon::get_write_plan(
         if (obc) {
           old_oi = get_object_info_from_obc(obc);
         }
-        if (old_oi && !inner_op.delete_first) {
+        if (old_oi) {
           old_object_size = old_oi->size;
         }
+      }
+      if (inner_op.delete_first) {
+        // The rest of the transaction makes a new object.
+        old_object_size = 0;
       }
 
       auto [readable_shards, writable_shards] =
