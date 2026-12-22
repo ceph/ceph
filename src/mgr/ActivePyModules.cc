@@ -1826,26 +1826,31 @@ void ActivePyModules::unregister_client(std::string_view name, std::string addrs
 
 PyObject* ActivePyModules::get_daemon_health_metrics()
 {
-  PyFormatter f;
-  without_gil_t no_gil;
-  daemon_state.with_daemons_by_server([&no_gil, &f]
-      (const std::map<std::string, DaemonStateCollection> &all) {
-    for (const auto &[hostname, daemon_state] : all) {
-      for (const auto &[key, state] : daemon_state) {
-        std::lock_guard l(state->lock);
-        with_gil(no_gil, [&f, key=ceph::to_string(key), state=state] {
-          f.open_array_section(key.c_str());
-          for (const auto &metric : state->daemon_health_metrics) {
-            f.open_object_section(metric.get_type_name());
-            f.dump_int("value", metric.get_n1());
-            f.dump_string("type", metric.get_type_name());
-            f.close_section();
-          }
-          f.close_section();
-        });
+  // copy without the GIL, then take it once rather than once per daemon
+  const auto copies = without_gil([this] {
+    std::vector<std::pair<std::string, std::vector<DaemonHealthMetric>>> copies;
+    daemon_state.with_daemons_by_server([&copies]
+        (const std::map<std::string, DaemonStateCollection> &all) {
+      for (const auto &[hostname, daemon_state] : all) {
+        for (const auto &[key, state] : daemon_state) {
+          std::lock_guard l(state->lock);
+          copies.emplace_back(ceph::to_string(key), state->daemon_health_metrics);
+        }
       }
-    }
+    });
+    return copies;
   });
+  PyFormatter f;
+  for (const auto &[key, metrics] : copies) {
+    f.open_array_section(key);
+    for (const auto &metric : metrics) {
+      f.open_object_section(metric.get_type_name());
+      f.dump_int("value", metric.get_n1());
+      f.dump_string("type", metric.get_type_name());
+      f.close_section();
+    }
+    f.close_section();
+  }
   return f.get();
 }
 
