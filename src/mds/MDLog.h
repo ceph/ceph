@@ -288,6 +288,10 @@ protected:
 
   inodeno_t ino;
   Journaler *journaler = nullptr;
+  // journaler->get_layout_period(), cached by _segment_upkeep() for the
+  // Journaler it was read from; reset wherever that Journaler is deleted
+  uint64_t layout_period = 0;
+  Journaler *layout_period_journaler = nullptr;
 
   PerfCounters *logger = nullptr;
 
@@ -303,6 +307,7 @@ protected:
   uint64_t expired_events = 0;
 
   int64_t mdsmap_up_features = 0;
+  epoch_t mdsmap_up_features_epoch = (epoch_t)-1; // none computed yet
   std::map<uint64_t,std::list<PendingEvent> > pending_events; // log segment -> event list
   ceph::fair_mutex submit_mutex{"MDLog::submit_mutex"};
   std::condition_variable_any submit_cond;

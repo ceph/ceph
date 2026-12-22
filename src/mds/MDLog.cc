@@ -349,6 +349,7 @@ void MDLog::reopen(MDSContext *c)
 
   delete journaler;
   journaler = NULL;
+  layout_period_journaler = nullptr;
 
   // recovery_thread was started at some point in the past.  Although
   // it has called it's completion if we made it back here, it might
@@ -430,7 +431,12 @@ LogSegment::seq_t MDLog::_submit_entry(LogEvent *le, MDSLogContextBase* c)
   le->update_segment();
   le->set_stamp(ceph_clock_now());
 
-  mdsmap_up_features = mds->mdsmap->get_up_features();
+  // the up features only change with the mdsmap: recompute them once
+  // per epoch, not for every event under mds_lock and submit_mutex
+  if (mdsmap_up_features_epoch != mds->mdsmap->get_epoch()) {
+    mdsmap_up_features = mds->mdsmap->get_up_features();
+    mdsmap_up_features_epoch = mds->mdsmap->get_epoch();
+  }
   pending_events[ls->seq].push_back(PendingEvent(le, c));
   num_events++;
 
@@ -447,7 +453,16 @@ void MDLog::_segment_upkeep()
 {
   ceph_assert(ceph_mutex_is_locked_by_me(mds->mds_lock));
   ceph_assert(ceph_mutex_is_locked_by_me(submit_mutex));
-  uint64_t period = journaler->get_layout_period();
+  // The layout of a writeable journal does not change: read it once per
+  // Journaler instead of taking Journaler::lock for every event, which the
+  // submit thread holds while it appends and flushes.  Keyed by the
+  // Journaler, as the journal becomes writeable in create(), append() and
+  // MDSRank::replay_done().
+  if (layout_period_journaler != journaler) {
+    layout_period = journaler->get_layout_period();
+    layout_period_journaler = journaler;
+  }
+  const uint64_t period = layout_period;
   auto ls = get_current_segment();
   // start a new segment?
   if (minor_segments_since_last_major_segment > minor_segments_per_major_segment) {
@@ -1314,6 +1329,7 @@ void MDLog::_recovery_thread(MDSContext *completion)
       std::lock_guard l(mds->mds_lock);
       if (mds->is_daemon_stopping()) {
         journaler = NULL;
+        layout_period_journaler = nullptr;
         delete front_journal;
         return;
       }
@@ -1496,6 +1512,7 @@ void MDLog::_reformat_journal(JournalPointer const &jp_in, Journaler *old_journa
     }
     ceph_assert(journaler == old_journal);
     journaler = NULL;
+    layout_period_journaler = nullptr;
     delete old_journal;
 
     /* Update the pointer to reflect we're back in clean single journal state. */
