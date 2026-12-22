@@ -1198,9 +1198,13 @@ seastar::future<> Client::send_message(MessageURef m)
 
 seastar::future<> Client::on_session_opened()
 {
-  co_await active_con->renew_rotating_keyring();
-  if (!active_con) {
-    // the connection can be closed even in the middle of the opening sequence
+  // The session can reset while it opens, and by the time a wait below
+  // ends another hunt may have opened a new session, which runs its own
+  // on_session_opened(). Go on only while the session is the one we were
+  // called for.
+  const auto con = active_con;
+  co_await con->renew_rotating_keyring();
+  if (active_con != con) {
     logger().info("on_session_opened {}: connection closed", __LINE__);
     co_return;
   }
@@ -1213,7 +1217,7 @@ seastar::future<> Client::on_session_opened()
   if (sub.reload()) {
     co_await renew_subs();
   }
-  if (!active_con) {
+  if (active_con != con) {
     logger().info("on_session_opened {}: connection closed", __LINE__);
     co_return;
   }
