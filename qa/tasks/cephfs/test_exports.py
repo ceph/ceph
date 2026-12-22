@@ -1782,6 +1782,141 @@ class TestBalMask(CephFSTestCase):
         self.status = self.fs.wait_for_daemons()
         self._wait_subtrees([('/1', 2)], status=self.status)
 
+    def _keep_dir1_on_rank0(self):
+        """
+        Turn the automatic balancer off, and move /1 and /1/a of setUp()
+        back to rank 0 if another rank has them. setUp() enables the
+        balancer, and the balancer of rank 0 can move these directories to
+        another rank before a test starts. An export that the balancer
+        started before it was turned off can end later, so move the
+        directories back at each poll. Call this at the start of a test
+        that compares the subtrees of all ranks or counts the imports of a
+        rank. MDBalancer::handle_rank_mask() also runs with the balancer
+        off.
+        """
+        self.fs.set_balance_automate(False)
+
+        def move_back():
+            for s in self._get_subtrees(status=self.status, rank="all"):
+                path = s['dir']['path']
+                if path in ('/1', '/1/a') and s['auth_first'] != 0:
+                    try:
+                        self.fs.rank_asok(['export', 'dir', path, '0'],
+                                          rank=s['auth_first'],
+                                          status=self.status)
+                    except CommandFailedError as e:
+                        # for example, an export of the directory runs:
+                        # the next poll tries again
+                        log.info(f"export of {path} to rank 0: {e}")
+        move_back()
+        self._wait_subtrees([], status=self.status, rank="all",
+                            action=move_back)
+
+    def test_mds_shrink_one_export(self):
+        """
+        That a rank that stops sends a directory with a ceph.dir.bal.mask
+        directly to a rank of the mask. The directory /1 has the mask "1,2"
+        and is on rank 2, and rank 2 stops. The directory goes to rank 1,
+        and rank 0 does not import it on the way.
+        """
+
+        self._keep_dir1_on_rank0()
+        self.mount_a.run_shell_payload(
+            "for i in $(seq 1 10); do echo $i > 1/f$i; done")
+        self.mount_a.setfattr("1", "ceph.dir.bal.mask", "2")
+        self._wait_xattrs(self.mount_a, "1", "ceph.dir.bal.mask", "2")
+        self._wait_subtrees([('/1', 2)], status=self.status)
+
+        # rank 2 is in the new mask: the directory stays on rank 2
+        self.mount_a.setfattr("1", "ceph.dir.bal.mask", "1,2")
+        self._wait_xattrs(self.mount_a, "1", "ceph.dir.bal.mask", "1,2")
+        # Rank 2 reads the mask from its replica of the inode of /1. Wait
+        # until the replica has the new mask before the stop.
+        ino = self.mount_a.path_to_ino("1")
+
+        def replica_mask():
+            inode = self.fs.rank_asok(['dump', 'inode', str(ino)], rank=2,
+                                      status=self.status)
+            for x in inode.get('xattrs', []):
+                if x['key'] == "ceph.dir.bal.mask":
+                    return x['val']
+            return None
+        self.wait_until_equal(replica_mask, "1,2", timeout=60)
+        self._wait_subtrees([('/1', 2)], status=self.status)
+
+        def imported(rank):
+            return self.fs.rank_asok(['perf', 'dump', 'mds'], rank=rank,
+                                     status=self.status)['mds']['imported']
+        imported0 = imported(0)
+
+        self.fs.set_max_mds(2)
+        self.status = self.fs.wait_for_daemons()
+        self._wait_subtrees([('/1', 1)], status=self.status)
+        self.assertEqual(imported(0) - imported0, 0,
+                         "rank 0 imported /1 before rank 1")
+        self.mount_a.run_shell_payload("test $(cat 1/f10) = 10")
+
+    def test_mds_shrink_no_mask_one_export(self):
+        """
+        That a rank that stops sends a directory with no ceph.dir.bal.mask
+        directly to rank 0 when max_mds goes from 3 to 1: the default mask
+        then has only rank 0. The directory /x/y is on rank 2, and its
+        parent directory /x is on rank 1. Rank 0 imports /x/y one time,
+        and rank 1 does not import it on the way.
+
+        Rank 1 runs with mds_bal_export_pin false, so that
+        MDBalancer::handle_rank_mask() of rank 1 does not send /x to rank 0
+        before the stop of rank 2. Rank 2 stays up:active until the monitor
+        stops it, and its handle_rank_mask() can then send /x/y to rank 0
+        before the stop. Thus rank 2 runs with mds_max_export_size 0 until
+        it is in up:stopping. Its exports then stay in the export queue,
+        and each pass of the stop clears this queue. Only the stop selects
+        the destination of /x/y.
+        """
+
+        self._keep_dir1_on_rank0()
+
+        self.mount_a.run_shell_payload(
+            "mkdir -p x/y && touch x/f && "
+            "for i in $(seq 1 10); do echo $i > x/y/f$i; done")
+        self.fs.rank_asok(['config', 'set', 'mds_bal_export_pin', 'false'],
+                          rank=1, status=self.status)
+        self.fs.rank_asok(['export', 'dir', '/x', '1'], rank=0,
+                          status=self.status)
+        self._wait_subtrees([('/x', 1)], status=self.status, rank="all")
+        self.fs.rank_asok(['export', 'dir', '/x/y', '2'], rank=1,
+                          status=self.status)
+        self._wait_subtrees([('/x', 1), ('/x/y', 2)], status=self.status,
+                            rank="all")
+
+        def imported(rank):
+            return self.fs.rank_asok(['perf', 'dump', 'mds'], rank=rank,
+                                     status=self.status)['mds']['imported']
+        imported0 = imported(0)
+        imported1 = imported(1)
+
+        def rank2_asok(cmd):
+            return self.fs.rank_asok(cmd, rank=2, status=self.status)
+        size = rank2_asok(['config', 'get',
+                           'mds_max_export_size'])['mds_max_export_size']
+        rank2_asok(['config', 'set', 'mds_max_export_size', '0'])
+        self.fs.set_max_mds(1)
+        # MDBalancer::tick() does not run on a rank in up:stopping.
+        self.wait_until_true(
+            lambda: rank2_asok(['status'])['state'] == 'up:stopping',
+            timeout=60, period=0.5)
+        rank2_asok(['config', 'set', 'mds_max_export_size', size])
+        # The monitor stops rank 1 only after rank 2 is stopped.
+        self.wait_until_true(lambda: 2 in self.fs.get_mds_map()['stopped'],
+                             timeout=120, period=0.5)
+        self.assertEqual(imported(1) - imported1, 0,
+                         "rank 1 imported /x/y before rank 0")
+        self.status = self.fs.wait_for_daemons()
+        # /x/y from rank 2 and /x from rank 1
+        self.assertEqual(imported(0) - imported0, 2,
+                         "rank 0 did not import /x/y and /x one time each")
+        self.mount_a.run_shell_payload("test $(cat x/y/f10) = 10")
+
     def test_mds_grow(self):
         """
         That ceph.dir.bal.mask is sustained during growing MDS.
