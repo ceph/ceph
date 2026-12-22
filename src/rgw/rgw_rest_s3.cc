@@ -3372,7 +3372,8 @@ int RGWPostObj_ObjStore_S3::get_params(optional_yield y)
     }
 
     bool boundary;
-    r = read_form_field(part.data, boundary, done);
+    uint64_t chunk_size = s->cct->_conf->rgw_max_chunk_size;
+    r = read_data(part.data, chunk_size, boundary, done);
     if (r == -ERR_MAX_POST_PRE_DATA_LENGTH_EXCEEDED) {
       return r;
     }

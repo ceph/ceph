@@ -272,10 +272,6 @@ protected:
 
   int read_form_part_header(struct post_form_part *part, bool& done);
 
-  int read_form_field(ceph::bufferlist& bl,
-                      bool& reached_boundary,
-                      bool& done);
-
   int get_params(optional_yield y) override;
 
   static int parse_part_field(const std::string& line,

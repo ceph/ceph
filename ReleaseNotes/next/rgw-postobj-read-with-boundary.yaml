@@ -1,0 +1,8 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          S3 POST object and Swift FormPost no longer store a file up to a few
+          dozen bytes shorter than `rgw_max_chunk_size` (4 MiB by default) with
+          CR LF, or CR LF and the closing multipart delimiter, appended.

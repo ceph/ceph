@@ -2303,7 +2303,8 @@ int RGWFormPost::get_params(optional_yield y)
     } else {
       /* Control part ahead. Receive, parse and driver for later usage. */
       bool boundary;
-      ret = read_form_field(part.data, boundary, stream_done);
+      ret = read_data(part.data, s->cct->_conf->rgw_max_chunk_size,
+                      boundary, stream_done);
       if (ret < 0) {
         return ret;
       } else if (! boundary) {

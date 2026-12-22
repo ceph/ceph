@@ -1197,7 +1197,14 @@ int RGWPostObj_ObjStore::read_with_boundary(ceph::bufferlist& bl,
   }
   uint64_t cl = max + 2 + boundary.size();
 
-  if (max > in_data.length()) {
+  /* Search what is buffered first: appending to in_data makes index_of()
+   * copy all of it into one buffer. Receive when that finds nothing and
+   * fewer than cl bytes are buffered, since a boundary or a line end that
+   * starts before max can end after it. */
+  int skip;
+  int index = index_of(in_data, cl, boundary, check_crlf,
+                       reached_boundary, skip);
+  if (index < 0 && cl > in_data.length()) {
     uint64_t need_to_read = cl - in_data.length();
 
     bufferptr bp(need_to_read);
@@ -1209,12 +1216,11 @@ int RGWPostObj_ObjStore::read_with_boundary(ceph::bufferlist& bl,
       return read_len;
     }
     in_data.append(bp, 0, read_len);
+    index = index_of(in_data, cl, boundary, check_crlf,
+                     reached_boundary, skip);
   }
 
   done = false;
-  int skip;
-  const int index = index_of(in_data, cl, boundary, check_crlf,
-                             reached_boundary, skip);
   if (index >= 0) {
     max = index;
   }
@@ -1242,7 +1248,7 @@ int RGWPostObj_ObjStore::read_with_boundary(ceph::bufferlist& bl,
       if (r < 0) {
         return r;
       }
-      in_data.append(boundary_bp);
+      in_data.append(boundary_bp, 0, r);
     }
     max += skip; // skip boundary for next time
     if (in_data.length() >= max + 2) {
@@ -1287,22 +1293,6 @@ int RGWPostObj_ObjStore::read_data(ceph::bufferlist& bl,
                                    bool& done)
 {
   return read_with_boundary(bl, max, false, reached_boundary, done);
-}
-
-int RGWPostObj_ObjStore::read_form_field(ceph::bufferlist& bl,
-                                         bool& reached_boundary,
-                                         bool& done)
-{
-  const int r = read_data(bl, s->cct->_conf->rgw_max_chunk_size,
-                          reached_boundary, done);
-  if (r < 0) {
-    return r;
-  }
-  /* bl is a substring of in_data, whose buffer read_with_boundary()
-   * reallocates on every read: copy the field out so that a kept field
-   * does not pin a whole receive buffer. */
-  bl.rebuild();
-  return 0;
 }
 
 int RGWPostObj_ObjStore::read_form_part_header(struct post_form_part* const part,
