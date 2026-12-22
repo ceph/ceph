@@ -12,6 +12,7 @@ overrides:
       - Metadata damage detected
       - MDS_FAILED
       - MDS_DAMAGE
+      - inconsistent rstat on inode 0x100,
 
 tasks:
   - cephfs_test_runner:
