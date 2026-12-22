@@ -75,6 +75,10 @@ class TestCharMapKernel(CephFSTestCase):
           "ln -s . ci/link",
           "ln plain/f1 ci/f1",
           "mv plain/f1 ci/f1",
+          "mkfifo ci/FIFO",
+          # a regular file made with mknod(2), not open(2). No single quotes:
+          # run_shell_payload() puts the command in them
+          'python3 -c "import os, sys; os.mknod(sys.argv[1])" ci/REG',
           "dd if=/dev/zero of=utf8/name bs=4k count=1",
         ]
         for cmd in cmds:

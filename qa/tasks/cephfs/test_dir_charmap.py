@@ -204,6 +204,7 @@ class TestCharMapVxattr(CephFSTestCase, CharMapMixin):
           "ln foo/Test1 foo/test2",
           "dd if=/dev/urandom of=foo/test2 bs=4k count=1",
           "mv foo/Test1 foo/Test2",
+          "mkfifo foo/test2",
         ]
         for cmd in cmds:
             try:
