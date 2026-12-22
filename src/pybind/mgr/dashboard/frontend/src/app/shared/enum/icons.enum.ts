@@ -195,7 +195,8 @@ export const ICON_TYPE = {
   chevronUp: 'chevron--up',
   folder: 'folder',
   userAccessLocked: 'user--access-locked',
-  userAdmin: 'user--admin'
+  userAdmin: 'user--admin',
+  deepCheck: 'deepCheck'
 } as const;
 
 export const EMPTY_STATE_IMAGE = {
