@@ -2,6 +2,10 @@
  Logging and Debugging
 =======================
 
+.. meta::
+   :description: The default log and memory levels of each Ceph subsystem, the logging options, the guard that reverts high debug levels, and how to raise debug levels at runtime or at boot and rotate log files.
+   :ceph-page-type: reference
+
 Ceph component debug log levels can be adjusted at runtime, while services are
 running. In some circumstances you might want to adjust debug log levels in
 ``ceph.conf`` or in the central config store. Increased debug logging can be

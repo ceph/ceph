@@ -2,6 +2,10 @@
  CPU Profiling
 ===============
 
+.. meta::
+   :description: Profile the CPU use of a Ceph daemon with Linux perf: find its PID, watch it live with perf top, and record and read a profile with call graphs.
+   :ceph-page-type: procedure
+
 Use ``perf``, the Linux profiler, to see where a Ceph daemon spends its CPU
 time. ``perf`` works with the release packages: no special build of Ceph is
 needed. Install the debug symbols for the daemon that you want to profile so
