@@ -1357,6 +1357,7 @@ void EMetaBlob::replay(MDSRank *mds, LogSegmentRef const& logseg, int type, MDPe
 	dout(10) << "EMetaBlob.replay for [" << fb.dnfirst << "," << fb.dnlast << "] had " << *dn << dendl;
 	dn->first = fb.dnfirst;
 	ceph_assert(dn->last == fb.dnlast);
+	dn->set_alternate_name(mempool::mds_co::string(fb.alternate_name));
       }
       ceph_assert(dn->get_alternate_name() == fb.alternate_name);
       if (lump.is_importing())
