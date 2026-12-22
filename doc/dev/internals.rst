@@ -58,6 +58,7 @@ Development Processes
    continuous-integration
    release-process
    release-checklists
+   release-notes
    crm
 
 Documentation Processes
