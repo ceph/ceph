@@ -15542,7 +15542,7 @@ bool MDCache::is_leaving_with_nothing_to_quiesce(bool root_path) const
    * leave. CDir::is_auth() is false on the importer until the import data
    * arrives.
    */
-  if (!mds->is_stopping() || migrator->is_importing())
+  if (!mds->is_leaving() || migrator->is_importing())
     return false;
   /* The root rank keeps the root inode and all metadata that it did not
    * export, and MDCache::trim() can remove its root dirfrags from the
@@ -15574,9 +15574,10 @@ bool MDCache::is_leaving_with_nothing_to_quiesce(bool root_path) const
    * root inode. Thus the rank has no metadata and no replica below the
    * quiesce root, but for a stray with a remote link there: the parents of
    * a stray end at the MDS directory. With no client session, the rank
-   * gave no cap on such a stray. A leaving rank other than the root rank
-   * opens a session only while has_auth_subtree_except_mdsdir() is true
-   * (Server::drops_session_open()), and this condition needs it false.
+   * gave no cap on such a stray. A rank in up:stopping or up:draining
+   * other than the root rank opens a session only while
+   * has_auth_subtree_except_mdsdir() is true (Server::drops_session_open()),
+   * and this condition needs it false.
    * path_traverse() cannot discover the root inode: it returns -ESTALE,
    * and the set fails. Usually a client session keeps the root inode: the
    * rank gives caps on its replica of the root.
@@ -15766,9 +15767,9 @@ void MDCache::dispatch_quiesce_path(const MDRequestRef& mdr)
     return;
   }
 
-  // a rank in up:stopping serves clients until it has
+  // a rank in up:draining or up:stopping serves clients until it has
   // exported its metadata
-  if (!(mds->is_active() || mds->is_stopping())) {
+  if (!(mds->is_active() || mds->is_stopping_or_draining())) {
     dout(20) << __func__ << " is not active!" << dendl;
     mds->server->respond_to_request(mdr, -EAGAIN);
     return;
@@ -15779,7 +15780,7 @@ void MDCache::dispatch_quiesce_path(const MDRequestRef& mdr)
   C_MDS_QuiescePath* qfinisher = static_cast<C_MDS_QuiescePath*>(mdr->internal_op_finish);
   ceph_assert(qfinisher->mdr == mdr);
 
-  /* On a rank in up:stopping with nothing to quiesce (see
+  /* On a rank in up:draining or up:stopping with nothing to quiesce (see
    * is_leaving_with_nothing_to_quiesce()), no client request can change
    * metadata through this rank: the other ranks quiesce their subtrees.
    * An internal request that belongs to no session can still run on the
