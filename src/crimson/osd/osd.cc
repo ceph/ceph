@@ -1044,6 +1044,58 @@ void OSD::print(std::ostream& out) const
       << "}";
 }
 
+namespace {
+// The message types OSD::do_ms_dispatch() handles. ms_dispatch() returns
+// std::nullopt for the others, so that the next dispatchers in the chain
+// (the monitor and mgr clients) get them.
+bool is_osd_message_type(int type)
+{
+  switch (type) {
+  case CEPH_MSG_OSD_MAP:
+  case MSG_MON_GET_PURGED_SNAPS_REPLY:
+  case CEPH_MSG_OSD_OP:
+  case CEPH_MSG_PING:
+  case MSG_OSD_PG_CREATE2:
+  case MSG_COMMAND:
+  case MSG_OSD_MARK_ME_DOWN:
+  case MSG_OSD_PG_PULL:
+  case MSG_OSD_PG_PUSH:
+  case MSG_OSD_PG_PUSH_REPLY:
+  case MSG_OSD_PG_RECOVERY_DELETE:
+  case MSG_OSD_PG_RECOVERY_DELETE_REPLY:
+  case MSG_OSD_PG_SCAN:
+  case MSG_OSD_PG_BACKFILL:
+  case MSG_OSD_PG_BACKFILL_REMOVE:
+  case MSG_OSD_PG_LEASE:
+  case MSG_OSD_PG_LEASE_ACK:
+  case MSG_OSD_PG_NOTIFY2:
+  case MSG_OSD_PG_INFO2:
+  case MSG_OSD_PG_QUERY2:
+  case MSG_OSD_BACKFILL_RESERVE:
+  case MSG_OSD_RECOVERY_RESERVE:
+  case MSG_OSD_POOLMIGRATION_RESERVE:
+  case MSG_OSD_PG_LOG:
+  case MSG_OSD_PG_REMOVE:
+  case MSG_OSD_REPOP:
+  case MSG_OSD_REPOPREPLY:
+  case MSG_OSD_SCRUB2:
+  case MSG_OSD_REP_SCRUB:
+  case MSG_OSD_REP_SCRUBMAP:
+  case MSG_OSD_SCRUB_RESERVE:
+  case MSG_OSD_PG_UPDATE_LOG_MISSING:
+  case MSG_OSD_PG_UPDATE_LOG_MISSING_REPLY:
+  case MSG_OSD_PG_PCT:
+  case MSG_OSD_EC_WRITE:
+  case MSG_OSD_EC_WRITE_REPLY:
+  case MSG_OSD_EC_READ:
+  case MSG_OSD_EC_READ_REPLY:
+    return true;
+  default:
+    return false;
+  }
+}
+} // anonymous namespace
+
 std::optional<seastar::future<>>
 OSD::ms_dispatch(crimson::net::ConnectionRef conn, MessageRef m)
 {
@@ -1067,6 +1119,9 @@ OSD::do_ms_dispatch(
    crimson::net::ConnectionRef conn,
    MessageRef m)
 {
+  if (!is_osd_message_type(m->get_type())) {
+    return std::nullopt;
+  }
   if (seastar::this_shard_id() != PRIMARY_CORE) {
     switch (m->get_type()) {
     case CEPH_MSG_OSD_MAP:
@@ -1186,7 +1241,9 @@ OSD::do_ms_dispatch(
     return handle_ec_messages(conn, m);
 #endif
   default:
-    return std::nullopt;
+    ceph_abort_msgf(
+      "is_osd_message_type() lists message type %d, which do_ms_dispatch()"
+      " does not handle", m->get_type());
   }
 }
 
