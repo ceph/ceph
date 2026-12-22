@@ -1285,14 +1285,37 @@ void MDSMap::calc_quiesce_db_cluster(mds_gid_t &leader, std::unordered_set<mds_g
   members.clear();
 
   const mds_info_t* best = nullptr;
+  // A daemon in up:active is a better leader than a daemon in
+  // up:stopping: such a daemon leaves the cluster when its rank is
+  // stopped.
+  auto better_leader = [](const mds_info_t& l, const mds_info_t* r) {
+    if (r == nullptr)
+      return true;
+    const bool l_active = l.state == STATE_ACTIVE;
+    const bool r_active = r->state == STATE_ACTIVE;
+    if (l_active != r_active)
+      return l_active;
+    return l.rank < r->rank;
+  };
+
   for (const auto& [gid, info] : mds_info) {
     if (info.rank == MDS_RANK_NONE)
       continue;
-    const bool member = info.state == STATE_ACTIVE;
+    /* A daemon in up:stopping serves clients until it has
+     * exported its metadata, so it must quiesce its metadata. A daemon of
+     * an older release in up:stopping is not a member: it resets its
+     * quiesce agent, and its inactive responder acknowledges a quiesce
+     * without the roots. The leader counts a root that an ack does not list
+     * as QUIESCING, so such a member keeps each set in QUIESCING until the
+     * timeout.
+     */
+    const bool member =
+      info.state == STATE_ACTIVE ||
+      (info.state == STATE_STOPPING && info.quiesces_when_stopping());
     if (!member)
       continue;
     members.insert(gid);
-    if (best == nullptr || info.rank < best->rank)
+    if (better_leader(info, best))
       best = &info;
   }
 
