@@ -239,6 +239,8 @@ target_link_libraries(unittest_mgr_mgrclient
 
 add_mgr_full_unittest(unittest_mgr_mgr test_mgr.cc)
 add_mgr_full_unittest(unittest_mgr_daemonserver test_daemonserver.cc)
+add_mgr_full_unittest(unittest_mgr_pymoduleregistry test_pymoduleregistry.cc)
+add_mgr_full_unittest(unittest_mgr_threadmonitor test_threadmonitor.cc)
 
 #scripts
 if(WITH_MGR_DASHBOARD_FRONTEND)
