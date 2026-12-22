@@ -1,0 +1,9 @@
+release-notes:
+  section:
+    rados:
+      notes:
+        - |
+          Added `radostrace`, an eBPF tool that traces running `librados`
+          clients in real time (latency, object, pool/PG, acting set, and
+          ops). Requires Linux 5.8+, debuginfo/dbgsym packages, and x86_64
+          or aarch64; see `radostrace(8)`.
