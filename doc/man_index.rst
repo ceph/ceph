@@ -5,6 +5,7 @@
    :maxdepth: 3
    :hidden:
 
+   man/7/ceph-news
    man/8/ceph-authtool
    man/8/ceph-clsinfo
    man/8/ceph-conf
