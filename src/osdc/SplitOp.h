@@ -377,8 +377,10 @@ class SplitOp {
   * @param op Operation to prepare
   * @param objecter Objecter instance
   * @param cct CephContext for logging
+  * @param has_primary_ops Operation holds ops only the primary may run
   */
- static void prepare_single_op(Objecter::Op *op, Objecter &objecter, CephContext *cct);
+ static void prepare_single_op(Objecter::Op *op, Objecter &objecter,
+                               CephContext *cct, bool has_primary_ops);
  
  /**
   * @brief Add version tracking to sub-operations for consistency.
@@ -585,3 +587,9 @@ class ReplicaSplitOp : public SplitOp {
   }
 };
 
+#ifdef UNIT_TESTS_BUILT
+bool test_validate_operations(Objecter::Op *op, const pg_pool_t *pi,
+                              bool is_erasure, uint64_t replica_min_read_size,
+                              CephContext *cct, bool &has_primary_ops,
+                              bool &single_direct_op);
+#endif
