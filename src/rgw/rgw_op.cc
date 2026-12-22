@@ -6221,7 +6221,10 @@ int RGWDeleteObj::verify_permission(optional_yield y)
     if (r < 0) {
       return r;
     }
-    rgw_iam_add_objtags(this, s, has_s3_existing_tag, has_s3_resource_tag);
+    r = rgw_iam_add_objtags(this, s, has_s3_existing_tag, has_s3_resource_tag);
+    if (r < 0 && r != -ENOENT) {
+      return r;
+    }
   }
 
   const auto arn = ARN{s->object->get_obj()};
