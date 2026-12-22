@@ -308,5 +308,10 @@ to note the change that is being made, the reviewer should contact the component
 lead, who should arrange for the missing section to be created with sufficient
 detail for the PR submitter to document their changes.
 
+If users or operators see the change, add a release note file to
+``ReleaseNotes/next/`` in the same pull request. See
+``doc/dev/release-notes.rst`` for the format of the file and the procedure:
+https://docs.ceph.com/en/latest/dev/release-notes/
+
 When writing and/or editing documentation, follow the Google Developer
 Documentation Style Guide: https://developers.google.com/style/

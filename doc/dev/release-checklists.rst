@@ -45,7 +45,6 @@ Scripts
 
 - [x] src/script/backport-resolve-issue (`releases()`, `ver_to_release()`)
 - [x] src/script/backport-create-issue (`releases()`)
-- [x] src/script/ceph-release-notes (up to X)
 
 Misc
 ~~~~
@@ -130,6 +129,7 @@ After dev freeze
 ================
 
 - [ ] create branch for new release
+- [ ] in the same step as the creation of the branch, on ``main``, run ``git rm --ignore-unmatch 'ReleaseNotes/next/*.yaml' 'ReleaseNotes/next/*.yml'`` and commit. These notes belong to the new release branch. See :ref:`dev-release-notes` for a late deletion.
 - [ ] remove ``doc/releases/*.rst``. This should leave behind ``doc/releases/releases.yml`` which is used for doc building purposes. See also commit 33d63c3 ("doc: remove release notes for release branch") for details.
 - [ ] cherry-pick 8cf9ad62949516666ad0f2c0bb7726ef68e4d666 ("doc: add releases links to toc"). There will be trivial conflicts.
 - [ ] add redirect for new major release at `RTD <https://readthedocs.org/dashboard/ceph/redirects/>`_.
@@ -149,6 +149,9 @@ First stable release
 ====================
 
 - [x] src/ceph_release: change type `stable`
+- [ ] make sure that the tag commit has ``ReleaseNotes/release/vX.2.0.yaml``, and no note file and no ``prelude.yaml`` in ``ReleaseNotes/next/``. The step that makes the tag commit runs ``ReleaseNotes/generate-release-doc.py release vX.2.0``. See :ref:`dev-release-notes`.
+- [ ] after the tag, in one pull request to ``main``: copy ``ReleaseNotes/release/vX.2.0.yaml`` with ``ReleaseNotes/generate-release-doc.py import vX.2.0``, make ``ReleaseNotes/changelog/vX.2.0.yaml`` from git and the GitHub API with ``ReleaseNotes/generate-release-doc.py changelog vX.2.0`` (set ``GITHUB_TOKEN``), and add ``.. ceph-release-notes:: vX.2.0`` to ``doc/releases/<name>.rst``. See :ref:`dev-release-notes`.
+- [ ] in the branch of that pull request, make the e-mail text and the blog Markdown with ``generate ReleaseNotes/release/vX.2.0.yaml``. They show the changelog as the last section. See :ref:`dev-release-notes`.
 - [x] generate new object corpus for encoding/decoding tests - see :doc:`corpus`
 - [x] src/cephadm/cephadmlib/constants.py: update `LATEST_STABLE_RELEASE`
 - [x] activate latest release in readthedocs, as described in `the readthedocs
