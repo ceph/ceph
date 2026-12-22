@@ -63,7 +63,7 @@ PGBackend::create(pg_t pgid,
 					       coll, shard_services,
 					       dpp);
   case pg_pool_t::TYPE_ERASURE:
-    return std::make_unique<ECBackend>(whoami, coll, shard_services, pg.get_store_index(),
+    return std::make_unique<ECBackend>(whoami, pg, coll, shard_services, pg.get_store_index(),
                                        std::move(ec_profile),
                                        pool.stripe_width,
 				       pool.fast_read,

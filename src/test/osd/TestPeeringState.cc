@@ -4012,6 +4012,155 @@ TEST_F(PeeringStateTest, RebuildSpanPauseSharesWithReplicasImmediately) {
   }
 }
 
+TEST_F(PeeringStateTest, CompleteWriteAdvancesCommittedToAndUnblocksTrim)
+{
+  dout(0) << "== CompleteWriteAdvancesCommittedToAndUnblocksTrim ==" << dendl;
+  test_create_peering_state();
+  test_init();
+  test_event_initialize();
+  test_peering();
+
+  PeeringState *primary = get_ps(acting_primary);
+  MockPeeringListener *listener = get_listener(acting_primary);
+  const unsigned old_target = listener->target_pg_log_entries;
+  listener->target_pg_log_entries = 2;
+  const auto old_trim_min = g_ceph_context->_conf.get_val<uint64_t>("osd_pg_log_trim_min");
+  g_ceph_context->_conf.set_val_or_die("osd_pg_log_trim_min", "1");
+  g_ceph_context->_conf.apply_changes(nullptr);
+
+  const epoch_t cur_epoch = primary->get_osdmap_epoch();
+  eversion_t last_v = primary->get_info().last_update;
+  for (uint64_t i = 1; i <= 5; ++i) {
+    eversion_t v(cur_epoch, last_v.version + 1);
+    std::vector<pg_log_entry_t> entries;
+    pg_log_entry_t e;
+    e.op = pg_log_entry_t::MODIFY;
+    e.soid = hobject_t(object_t("obj" + std::to_string(i)), "", CEPH_NOSNAP, i, pool_id, "");
+    e.version = v;
+    e.prior_version = last_v;
+    entries.push_back(std::move(e));
+
+    ObjectStore::Transaction t;
+    primary->append_log(
+      std::move(entries),
+      eversion_t(),
+      v,
+      v,
+      t,
+      true,
+      false);
+    last_v = v;
+  }
+
+  // Simulate all replica shards reporting last_complete_ondisk (as EC
+  // handle_rep_write_reply() does). Without complete_write() on the primary
+  // (as happened on Crimson EC before this fix), pg_committed_to and primary
+  // last_complete_ondisk stay at 0'0 and calc_trim_to() is clamped to 0'0.
+  for (auto shard : primary->get_actingset()) {
+    if (shard.osd != acting_primary) {
+      primary->update_peer_last_complete_ondisk(shard, last_v);
+    }
+  }
+  EXPECT_EQ(primary->get_pg_committed_to(), eversion_t());
+  primary->update_trim_to();
+  EXPECT_EQ(primary->get_pg_trim_to(), eversion_t());
+
+  // Calling complete_write() on commit advances pg_committed_to and
+  // last_complete_ondisk / min_last_complete_ondisk, unblocking trimming.
+  primary->complete_write(last_v, primary->get_info().last_complete);
+  EXPECT_EQ(primary->get_pg_committed_to(), last_v);
+  primary->update_trim_to();
+  EXPECT_GT(primary->get_pg_trim_to(), eversion_t());
+
+  listener->target_pg_log_entries = old_target;
+  g_ceph_context->_conf.set_val_or_die("osd_pg_log_trim_min", std::to_string(old_trim_min));
+  g_ceph_context->_conf.apply_changes(nullptr);
+}
+
+TEST_F(PeeringStateTest, CompleteWriteClampsTrimToLaggingReplicaAndPreLogLc)
+{
+  dout(0) << "== CompleteWriteClampsTrimToLaggingReplicaAndPreLogLc ==" << dendl;
+  test_create_peering_state();
+  test_init();
+  test_event_initialize();
+  test_peering();
+
+  PeeringState *primary = get_ps(acting_primary);
+  MockPeeringListener *listener = get_listener(acting_primary);
+  const unsigned old_target = listener->target_pg_log_entries;
+  listener->target_pg_log_entries = 1;
+  const auto old_trim_min = g_ceph_context->_conf.get_val<uint64_t>("osd_pg_log_trim_min");
+  g_ceph_context->_conf.set_val_or_die("osd_pg_log_trim_min", "1");
+  g_ceph_context->_conf.apply_changes(nullptr);
+
+  const epoch_t cur_epoch = primary->get_osdmap_epoch();
+  eversion_t last_v = primary->get_info().last_update;
+  std::vector<eversion_t> versions;
+  // Simulate ECBackend::submit_transaction() capturing pre-log_operation
+  // last_complete before appending each entry.
+  std::vector<eversion_t> pre_log_lcs;
+  for (uint64_t i = 1; i <= 4; ++i) {
+    pre_log_lcs.push_back(primary->get_info().last_complete);
+    eversion_t v(cur_epoch, last_v.version + 1);
+    std::vector<pg_log_entry_t> entries;
+    pg_log_entry_t e;
+    e.op = pg_log_entry_t::MODIFY;
+    e.soid = hobject_t(object_t("lag_obj" + std::to_string(i)), "", CEPH_NOSNAP, i, pool_id, "");
+    e.version = v;
+    e.prior_version = last_v;
+    entries.push_back(std::move(e));
+
+    ObjectStore::Transaction t;
+    primary->append_log(
+      std::move(entries),
+      eversion_t(),
+      v,
+      v,
+      t,
+      true,
+      false);
+    versions.push_back(v);
+    last_v = v;
+  }
+
+  // First write's pre-log lc is 0'0 -> complete_write(v0, 0'0) advances
+  // pg_committed_to but keeps min_last_complete_ondisk at 0'0.
+  pg_shard_t lagging_peer;
+  for (auto shard : primary->get_actingset()) {
+    if (shard.osd != acting_primary) {
+      if (lagging_peer == pg_shard_t()) {
+        lagging_peer = shard;
+        primary->update_peer_last_complete_ondisk(shard, versions[0]);
+      } else {
+        primary->update_peer_last_complete_ondisk(shard, versions[3]);
+      }
+    }
+  }
+  primary->complete_write(versions[0], pre_log_lcs[0]);
+  EXPECT_EQ(primary->get_pg_committed_to(), versions[0]);
+  primary->update_trim_to();
+  EXPECT_EQ(primary->get_pg_trim_to(), eversion_t());
+
+  // Subsequent writes capture pre-log lc = versions[i-1], so complete_write()
+  // advances primary lcod, but trim_to must remain clamped to lagging_peer's
+  // versions[0] until that peer catches up.
+  primary->complete_write(versions[3], pre_log_lcs[3]); // lc = versions[2]
+  EXPECT_EQ(primary->get_pg_committed_to(), versions[3]);
+  primary->update_trim_to();
+  EXPECT_EQ(primary->get_pg_trim_to(), versions[0]);
+
+  // Once the lagging replica reports versions[3], trim_to advances up to
+  // primary's last_complete_ondisk (versions[2]).
+  primary->update_peer_last_complete_ondisk(lagging_peer, versions[3]);
+  primary->complete_write(versions[3], pre_log_lcs[3]);
+  primary->update_trim_to();
+  EXPECT_EQ(primary->get_pg_trim_to(), versions[2]);
+
+  listener->target_pg_log_entries = old_target;
+  g_ceph_context->_conf.set_val_or_die("osd_pg_log_trim_min", std::to_string(old_trim_min));
+  g_ceph_context->_conf.apply_changes(nullptr);
+}
+
 // ============================================================================
 // Main
 // ============================================================================
