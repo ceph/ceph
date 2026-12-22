@@ -906,6 +906,14 @@ private:
   bool is_shutdown_exported() const {
     return shutdown_exported;
   }
+  /**
+   * Return true if this rank is the auth of a subtree, or one of the two
+   * auths of a subtree that it exports, other than an MDS directory and
+   * other than a dirfrag of a directory in a stray directory. Such a
+   * directory is unlinked, and no path from the root gets to it. If the
+   * inode of the dirfrag has no parent dentry, the subtree counts.
+   */
+  bool has_auth_subtree_except_mdsdir() const;
   bool shutdown();                    // clear cache (ie at shutodwn)
   bool shutdown_export_strays();
   /**
@@ -1683,14 +1691,6 @@ private:
    * unfreeze waiter list.
    */
   void quiesce_overdrive_export_async(CDir* dir);
-  /**
-   * Return true if this rank is the auth of a subtree, or one of the two
-   * auths of a subtree that it exports, other than an MDS directory and
-   * other than a dirfrag of a directory in a stray directory. Such a
-   * directory is unlinked, and no path from the root gets to it. If the
-   * inode of the dirfrag has no parent dentry, the subtree counts.
-   */
-  bool has_auth_subtree_except_mdsdir() const;
   /**
    * Return true if this rank is in up:stopping, the last
    * shutdown_pass() reached its steps after the exports (see

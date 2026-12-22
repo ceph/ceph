@@ -598,6 +598,39 @@ void Server::handle_client_reclaim(const cref_t<MClientReclaim> &m)
   }
 }
 
+/* A rank in up:stopping serves its clients while it has metadata, also
+ * while a quiesce set keeps a subtree on the rank. Thus a rank other than
+ * the root rank accepts a new session while it has an auth subtree other
+ * than its MDS directory (MDCache::has_auth_subtree_except_mdsdir()). The
+ * dirfrag of an unlinked directory in a stray directory does not count: no
+ * client gets to it by a path. While only such a dirfrag is left, the rank
+ * drops each session open request and keeps the sessions that are open,
+ * until the dirfrag leaves. MDCache::shutdown_pass() closes the sessions
+ * only when no auth subtree is left, so a session that opens late does not
+ * hold the stop. MDCache::is_leaving_with_nothing_to_quiesce() uses the
+ * same subtree test.
+ *
+ * shutdown_pass() caps the log only when no subtree other than the MDS
+ * directory is left, so the subtree test is false after the cap. The test
+ * of the cap keeps a session open out of the journal also if a later
+ * change breaks that order: a journal entry after the cap aborts the
+ * daemon.
+ *
+ * The root rank always drops the request. It stops only as the last rank,
+ * and it always has the root subtree: new sessions could stop "fs set down
+ * true" from ending.
+ */
+bool Server::drops_session_open() const
+{
+  if (!mds->is_stopping())
+    return false;
+  if (mds->get_nodeid() == mds->mdsmap->get_root())
+    return true;
+  if (mdlog->is_capped())
+    return true;
+  return !mdcache->has_auth_subtree_except_mdsdir();
+}
+
 void Server::handle_client_session(const cref_t<MClientSession> &m)
 {
   version_t pv;
@@ -668,7 +701,7 @@ void Server::handle_client_session(const cref_t<MClientSession> &m)
 	session->is_killing() ||
 	terminating_sessions) {
       if (m->supported_features.test(CEPHFS_FEATURE_NOTIFY_SESSION_STATE)) {
-	if (session->is_open() && !mds->is_stopping()) {
+	if (session->is_open() && !drops_session_open()) {
           dout(10) << "currently already opened" << dendl;
 
           auto reply = make_message<MClientSession>(CEPH_SESSION_OPEN,
@@ -689,8 +722,9 @@ void Server::handle_client_session(const cref_t<MClientSession> &m)
     }
     ceph_assert(session->is_closed() || session->is_closing());
 
-    if (mds->is_stopping()) {
-      dout(10) << "mds is stopping, dropping open req" << dendl;
+    if (drops_session_open()) {
+      dout(10) << "mds is stopping and accepts no new session, "
+               << "dropping open req" << dendl;
       return;
     }
 

@@ -40,6 +40,11 @@
   0 stops. The MDS daemons hold the quiesce database in memory, so the set
   does not exist after the file system is down.
 
+* CephFS: An MDS daemon in ``up:stopping`` of a rank other than 0 now accepts
+  a new client session while it owns a subtree. Before, a new mount that
+  selected the rank, a request that was forwarded to the rank, or a session
+  reclaim waited until the end of the stop.
+
 * RBD: The ``rbd mirror snapshot schedule add`` and
   ``rbd trash purge schedule add`` commands now accept a ``w`` suffix to
   specify the schedule interval in weeks (e.g. ``2w``), in addition to the
