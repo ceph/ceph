@@ -415,6 +415,13 @@ void PGLog::rewind_divergent_log(eversion_t newhead,
     pool.get_relative_shard(shard.shard),
     this);
 
+  // Do not wait for activation to lower last_complete: if peering is
+  // interrupted first, the next primary uses it to decide whether to fetch
+  // our missing set
+  if (missing.have_missing()) {
+    reset_complete_to(&info, ec_optimizations_enabled);
+  }
+
   dirty_info = true;
   dirty_big_info = true;
 }
@@ -569,6 +576,15 @@ void PGLog::merge_log(pg_info_t &oinfo, pg_log_t&& olog, pg_shard_t fromosd,
     changed = true;
     if (pool.is_crimson()) {
       mark_dirty_to_dups(eversion_t::max());
+    }
+  }
+
+  // as in rewind_divergent_log, lower last_complete now
+  if (missing.have_missing()) {
+    eversion_t old_last_complete = info.last_complete;
+    reset_complete_to(&info, ec_optimizations_enabled);
+    if (info.last_complete != old_last_complete) {
+      changed = true;
     }
   }
 

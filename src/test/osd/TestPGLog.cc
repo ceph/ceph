@@ -475,7 +475,8 @@ TEST_F(PGLogTest, rewind_divergent_log) {
     EXPECT_EQ(2U, log.log.size());
     EXPECT_TRUE(remove_snap.empty());
     EXPECT_EQ(newhead, info.last_update);
-    EXPECT_EQ(newhead, info.last_complete);
+    // The divergent object is missing at (1,4), so last_complete is (1,1)
+    EXPECT_EQ(eversion_t(1, 1), info.last_complete);
     EXPECT_TRUE(is_dirty());
     EXPECT_TRUE(dirty_info);
     EXPECT_TRUE(dirty_big_info);
