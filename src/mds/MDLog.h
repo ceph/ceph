@@ -259,9 +259,13 @@ protected:
 
   void set_safe_pos(uint64_t pos)
   {
-    std::lock_guard l(submit_mutex);
-    ceph_assert(pos >= safe_pos);
-    safe_pos = pos;
+    // Called for every journaled event by the MDS finisher, a single
+    // thread (the Journaler completes a waiter in the caller only once it
+    // is shutting down, after the submit thread is gone).  Keep it
+    // off submit_mutex: that is a fair mutex which the dispatch threads
+    // take under mds_lock, so they would queue behind it.
+    ceph_assert(pos >= safe_pos.load());
+    safe_pos.store(pos);
   }
 
   void _submit_thread();
@@ -284,7 +288,7 @@ protected:
   // Log position which is persistent *and* for which
   // submit_entry wait_for_safe callbacks have already
   // been called.
-  uint64_t safe_pos = 0;
+  std::atomic<uint64_t> safe_pos = 0; // written by set_safe_pos() without submit_mutex
 
   inodeno_t ino;
   Journaler *journaler = nullptr;
