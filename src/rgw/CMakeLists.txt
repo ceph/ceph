@@ -291,6 +291,7 @@ endif()
 
 target_link_libraries(rgw_common
   PRIVATE
+    Boost::url
     legacy-option-headers
     global
     cls_2pc_queue_client
