@@ -324,6 +324,11 @@ int POSIXDriver::initialize(CephContext *cct, const DoutPrefixProvider *dpp)
 
 void POSIXDriver::finalize()
 {
+  /* The lifecycle workers first, and joined:  they call into the driver
+   * and its database, and use what the rest of this stops. */
+  delete lc;
+  lc = nullptr;
+
   if (syncfs_thread) {
     syncfs_thread->shutdown();
   }

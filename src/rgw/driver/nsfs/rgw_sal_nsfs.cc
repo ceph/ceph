@@ -6317,6 +6317,11 @@ void NSFSDriver::shutdown()
 
 void NSFSDriver::finalize()
 {
+  /* The lifecycle workers first, and joined:  they call into the driver
+   * and its database, and use what the rest of this stops. */
+  delete lc;
+  lc = nullptr;
+
   if (fill_pool_started) {
     nsfs::fill_pool().stop();
     fill_pool_started = false;
