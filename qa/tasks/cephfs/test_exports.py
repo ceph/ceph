@@ -259,6 +259,37 @@ done
         self.assertLessEqual(getlrg()-1, lrg) # at most one ESubtree separating events
         self.assertLess(time.time()-start, 120)
 
+    def test_stop_with_minor_last_segment(self):
+        """
+        That a rank stops when its log ends in a minor segment.
+
+        With mds_log_events_per_segment=2 and no mds_debug_subtrees, the
+        log of a stopping rank often ended in a minor segment after the
+        last subtree map. The rank could not trim it, and it stayed in
+        up:stopping with "still >1 segments, waiting for log to trim".
+        """
+        for key, value in (('mds_debug_subtrees', 'false'),
+                           ('mds_log_events_per_segment', '2')):
+            self.config_set('mds', key, value)
+            self.addCleanup(self.config_rm, 'mds', key)
+        for cycle in range(3):
+            log.info(f"cycle {cycle}")
+            path = f"minor{cycle}"
+            # an export pin moves only a directory with entries
+            self.mount_a.run_shell_payload(f"mkdir {path} && touch {path}/keep")
+            self.mount_a.setfattr(path, "ceph.dir.pin", "2")
+            self._wait_subtrees([(f"/{path}", 2)], rank=2, path=f"/{path}")
+            self.mount_a.run_shell_payload(
+                f"for i in $(seq 1 20); do echo $i > {path}/f$i; done && "
+                f"for i in $(seq 2 2 20); do rm {path}/f$i; done")
+            self.fs.set_max_mds(2)
+            self.wait_until_true(
+                lambda: 2 not in self.fs.get_mds_map()['in'], timeout=180)
+            self.fs.set_max_mds(3)
+            self.fs.wait_for_daemons()
+        self.mount_a.run_shell_payload(
+            "test $(cat minor0/f19) = 19 && test $(cat minor2/f1) = 1")
+
     def test_export_pin_cache_drop(self):
         """
         That the export pin does not prevent empty (nothing in cache) subtree merging.
