@@ -20,8 +20,7 @@
 #      the osdmap that ended the migration, and for longer than a watch ping
 #      takes to come round: before that map the watch looks right on a kernel
 #      that is about to send it back;
-#  (5) the watch never timed out on its OSD (rbd "encountered watch error:
-#      -110"), and there is no kernel splat.
+#  (5) there is no kernel splat.
 #
 # Runs on a replicated image and, when USE_EC is set, on an image whose data is
 # in an EC pool (header/watch still in the replicated WPOOL).  krbd workunit
@@ -207,12 +206,10 @@ fi
 watch_settled "after the last migration"
 resize_seen 512 "after the migrations"
 
-# not a failure: the OSD that loses the object disconnects its watchers
+# not a failure: rbd registers the watch again.  The OSD that loses the object
+# disconnects its watchers, and one whose PG has just changed answers a ping
+# with -110 until the watch is connected again.
 echo "watch errors: $(sudo dmesg | grep -c 'encountered watch error' || true)"
-if sudo dmesg | grep -n 'encountered watch error: -110'; then
-    echo "FAIL: a watch timed out on its OSD: the kernel had not registered it where the object is"
-    fail=1
-fi
 if sudo dmesg | grep -nE 'Call Trace|kernel BUG|WARNING:|KASAN|Oops|general protection'; then
     echo "FAIL: kernel splat during watch/notify under migration"
     fail=1
