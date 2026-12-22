@@ -4259,6 +4259,34 @@ int RadosMultipartUpload::cleanup_orphaned_parts(const DoutPrefixProvider *dpp,
   return 0;
 }
 
+// A part's earlier upload is known only by its prefix, and the manifest of the
+// part's last upload lays out no more of its stripes than that upload has. An
+// upload writes all of its stripes before its part info is recorded, so the
+// earlier upload's further stripes run up to the first name that is missing.
+static void chain_further_part_stripes(const DoutPrefixProvider* dpp,
+                                       optional_yield y, RGWRados* rados,
+                                       const RGWObjManifest& manifest,
+                                       uint64_t part_num, uint64_t stripe,
+                                       cls_rgw_obj_chain& chain)
+{
+  for (;; ++stripe) {
+    rgw_obj_select loc;
+    manifest.get_implicit_location(part_num, stripe, 0, nullptr, &loc);
+    rgw_raw_obj raw = loc.get_raw_obj(rados);
+    uint64_t size = 0;
+    int r = rados->raw_obj_stat(dpp, raw, &size, nullptr, nullptr, nullptr,
+                                nullptr, nullptr, y);
+    if (r < 0) {
+      if (r != -ENOENT) {
+        ldpp_dout(dpp, 0) << "WARNING: failed to stat " << raw
+                          << " of an earlier part upload, ret=" << r << dendl;
+      }
+      return;
+    }
+    chain.push_obj(raw.pool.to_str(), cls_rgw_obj_key(raw.oid), raw.loc);
+  }
+}
+
 int RadosMultipartUpload::cleanup_part_history(const DoutPrefixProvider* dpp,
                                                optional_yield y,
                                                RadosMultipartPart *part,
@@ -4281,12 +4309,15 @@ int RadosMultipartUpload::cleanup_part_history(const DoutPrefixProvider* dpp,
 
     RGWObjManifest manifest = part->get_manifest();
     manifest.set_prefix(ppfx);
+    uint64_t stripes = 0;
     RGWObjManifest::obj_iterator miter = manifest.obj_begin(dpp);
-    for (; miter != manifest.obj_end(dpp); ++miter) {
+    for (; miter != manifest.obj_end(dpp); ++miter, ++stripes) {
       rgw_raw_obj raw_part_obj = miter.get_location().get_raw_obj(store->getRados());
       cls_rgw_obj_key part_key(raw_part_obj.oid);
       chain.push_obj(raw_part_obj.pool.to_str(), part_key, raw_part_obj.loc);
     }
+    chain_further_part_stripes(dpp, y, store->getRados(), manifest,
+                               part->info.num, stripes, chain);
   }
   if (store->getRados()->get_gc() == nullptr) {
     // Delete objects inline if gc hasn't been initialised (in case when bypass gc is specified)
@@ -4371,7 +4402,7 @@ int RadosMultipartUpload::abort(const DoutPrefixProvider *dpp, CephContext *cct,
             head->get_key().get_index_key(&key);
             remove_objs.push_back(key);
 
-            cleanup_part_history(dpp, null_yield, obj_part, remove_objs, it->second);
+            cleanup_part_history(dpp, y, obj_part, remove_objs, it->second);
           }
         }
         parts_accounted_size += obj_part->info.accounted_size;
