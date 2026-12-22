@@ -471,12 +471,15 @@ public:
     ceph::os::Transaction& trans);
 
   /// Also applies the xattr changes of txn to the attr_cache of obc,
-  /// new_clone and rollback_to, before the first suspension point.
+  /// new_clone, rollback_to and head_obc, before the first suspension
+  /// point.
+  /// head_obc: the head of clone obc, when txn also changes it (snap trim).
   virtual rep_op_fut_t
   submit_transaction(const std::set<pg_shard_t> &pg_shards,
        crimson::osd::ObjectContextRef&& obc,
        crimson::osd::ObjectContextRef&& new_clone,
        crimson::osd::ObjectContextRef&& rollback_to,
+       crimson::osd::ObjectContextRef&& head_obc,
        ceph::os::Transaction&& txn,
        osd_op_params_t&& osd_op_p,
        epoch_t min_epoch, epoch_t max_epoch,

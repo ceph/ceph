@@ -325,7 +325,8 @@ struct ECCrimsonOp : ECCommon::RMWPipeline::Op {
     ceph::os::Transaction&& t,
     crimson::osd::ObjectContextRef &&obc,
     crimson::osd::ObjectContextRef &&new_clone,
-    crimson::osd::ObjectContextRef &&rollback_to)
+    crimson::osd::ObjectContextRef &&rollback_to,
+    crimson::osd::ObjectContextRef &&head_obc)
   {
     auto t_pg = std::make_unique<PGTransaction>();
     t_pg->add_obc(std::move(obc));
@@ -338,6 +339,10 @@ struct ECCrimsonOp : ECCommon::RMWPipeline::Op {
     // can read the OI and the xattrs of the source of the clone op
     if (rollback_to) {
       t_pg->add_obc(std::move(rollback_to));
+    }
+    // as classic issue_repop() does with ctx->head_obc
+    if (head_obc) {
+      t_pg->add_obc(std::move(head_obc));
     }
     auto i = std::begin(t);
     while (i.have_op()) {
@@ -473,12 +478,14 @@ struct ECCrimsonOp : ECCommon::RMWPipeline::Op {
               crimson::osd::ObjectContextRef &&obc,
               crimson::osd::ObjectContextRef &&new_clone,
               crimson::osd::ObjectContextRef &&rollback_to,
+              crimson::osd::ObjectContextRef &&head_obc,
               const PGLog &pg_log,
        ECCommon::RMWPipeline& rmw_pipeline)
     : Op(rmw_pipeline),
       t(translate_transaction(std::move(t), std::move(obc),
                               std::move(new_clone),
-                              std::move(rollback_to))),
+                              std::move(rollback_to),
+                              std::move(head_obc))),
       pg_log(pg_log) {
   }
 
@@ -553,6 +560,7 @@ ECBackend::submit_transaction(const std::set<pg_shard_t> &pg_shards,
                               crimson::osd::ObjectContextRef&& obc,
 			      crimson::osd::ObjectContextRef&& new_clone,
 			      crimson::osd::ObjectContextRef&& rollback_to,
+			      crimson::osd::ObjectContextRef&& head_obc,
                               ceph::os::Transaction&& txn,
                               osd_op_params_t&& osd_op_p,
                               epoch_t min_epoch, epoch_t max_epoch,
@@ -565,7 +573,7 @@ ECBackend::submit_transaction(const std::set<pg_shard_t> &pg_shards,
   auto op =
     std::make_unique<ECCrimsonOp>(
       std::move(txn), std::move(obc), std::move(new_clone),
-      std::move(rollback_to), pg_log, rmw_pipeline);
+      std::move(rollback_to), std::move(head_obc), pg_log, rmw_pipeline);
   op->hoid = hoid;
   //op->delta_stats = delta_stats;
   op->version = osd_op_p.at_version;

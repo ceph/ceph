@@ -502,6 +502,7 @@ SnapTrimObjSubEvent::start()
       ObjectContextRef(obc_manager.get_obc()),
       nullptr,
       nullptr,
+      nullptr,
       std::move(txn),
       std::move(osd_op_p),
       std::move(log_entries)
