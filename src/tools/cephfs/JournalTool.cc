@@ -146,7 +146,8 @@ int JournalTool::main(std::vector<const char*> &argv)
  
   auto& fs = fsmap->get_filesystem(role_selector.get_ns());
   stringstream (rank_str.substr(rank_str.find(':') + 1)) >> rank;
-  if (fs.get_mds_map().is_active(rank)) {
+  // Rank 0 in up:draining has the active role: it writes its journal.
+  if (fs.get_mds_map().has_active_role(rank)) {
     derr << "Cannot run cephfs-journal-tool on an active file system!" << dendl;
     return -EPERM;
   }
