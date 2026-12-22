@@ -744,6 +744,54 @@ class TestSkipReplayInoTable(CephFSTestCase):
         self.assertEqual(ls_out, set({"dir1", "dir2"}))
 
 
+class TestReplayClosedSession(CephFSTestCase):
+    MDSS_REQUIRED = 1
+    CLIENTS_REQUIRED = 1
+
+    def test_unsafe_replay_closed_session(self):
+        """
+        With mds_replay_unsafe_with_closed_session, a replayed unsafe
+        request of a session that was closed in reconnect is executed in
+        clientreplay.  An open of an existing file then must not issue caps
+        to the closed session (the MDS used to crash in
+        CInode::get_xlocker_mask() on the missing session).
+        """
+        self.mount_a.run_shell(["mkdir", "closed_replay"])
+        self.mount_a.run_shell(["sync"])
+
+        rank0 = self.fs.get_rank(rank=0)
+        self.fs.set_ceph_conf('mds', 'mds_replay_unsafe_with_closed_session', True)
+        self.fs.set_ceph_conf('mds', 'mds_deny_all_reconnect', True)
+
+        # The MDS dies once the create is journaled, so the client keeps it
+        # as an unsafe request and replays it to the restarted MDS, which
+        # closes the session in reconnect.
+        self.fs.mds_asok(['config', 'set', 'mds_kill_after_journal_logs_flushed', "true"])
+        self.mount_a.run_shell(["touch", "closed_replay/f"], wait=False)
+        time.sleep(10)
+
+        self.fs.mds_restart()
+        time.sleep(5)
+        self.fs.wait_for_daemons()
+        self.delete_mds_coredump(rank0['name'])
+
+        # The MDS must have gone through clientreplay without crashing.
+        time.sleep(10)
+        self.fs.wait_for_daemons(timeout=60)
+        rank0_now = self.fs.get_rank(rank=0)
+        self.assertEqual(rank0_now['state'], 'up:active')
+
+        # The open of the closed session must have skipped the caps.
+        perf = self.fs.rank_asok(['perf', 'dump', 'mds'], rank=0)
+        self.assertGreater(perf['mds']['closed_session_caps_skipped'], 0)
+
+        self.fs.set_ceph_conf('mds', 'mds_deny_all_reconnect', False)
+        self.fs.set_ceph_conf('mds', 'mds_replay_unsafe_with_closed_session', False)
+        self.mount_a.umount_wait(force=True)
+        self.mount_a.mount_wait()
+        self.assertIn("f", self.mount_a.ls("closed_replay"))
+
+
 class TestNewFSCreation(CephFSTestCase):
     MDSS_REQUIRED = 1
     TEST_FS = "test_fs"
