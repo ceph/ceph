@@ -27,6 +27,25 @@ options:
   - startup
   min: 0
   max: 32
+- name: crimson_cpu_placement
+  type: str
+  level: advanced
+  default: auto
+  desc: Pin the crimson_cpu_num reactors to cpus chosen from the host topology
+  long_desc: With crimson_cpu_set unset, the OSD pins its crimson_cpu_num reactors
+             to cpus in as few L3 cache domains as possible. auto fills a domain's
+             cores, then their SMT siblings (if present), before the next domain.
+             auto_whole_cores uses the cores of every domain before any SMT sibling.
+             OSDs claim separate physical cores through lock files in run_dir.
+  enum_values:
+  - none
+  - auto
+  - auto_whole_cores
+  see_also:
+  - crimson_cpu_num
+  - crimson_cpu_set
+  flags:
+  - startup
 - name: crimson_memory
   type: size
   level: advanced

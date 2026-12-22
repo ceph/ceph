@@ -126,6 +126,26 @@ the :confval:`crimson_cpu_set` parameter. This enables CPU pinning, which *may*
 improve performance. However, using this option requires manually setting the
 CPU set for each OSD and is generally less recommended due to its complexity.
 
+By default (:confval:`crimson_cpu_placement` ``auto``), each OSD pins its
+:confval:`crimson_cpu_num` reactors itself. To keep them unpinned instead:
+
+.. prompt:: bash #
+
+   ceph config set osd crimson_cpu_placement none
+
+At startup the OSD reads the CPU topology from ``/sys``, and pins its reactors
+to CPUs that share as few L3 caches as possible: it fills one L3 domain's
+cores, then their SMT siblings (if present), before using the next domain. OSDs on the same
+host take different physical cores, which they claim with lock files in
+:confval:`run_dir`; when no free core is left, an OSD shares one with another
+OSD instead of failing to start. OSDs whose :confval:`run_dir` differs,
+such as those of two vstart clusters on one host, do not see each other's
+claims and may pin to the same cores: give them ``none`` or a
+:confval:`crimson_cpu_set` each. ``auto_whole_cores`` uses the cores of every
+L3 domain before any SMT sibling, which can suit workloads with little traffic
+between reactors. The OSD logs the CPUs it chose. The option has no effect
+when :confval:`crimson_cpu_set` is set.
+
 .. _enable-io-uring:
 
 Enabling io_uring

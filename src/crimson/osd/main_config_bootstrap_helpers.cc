@@ -18,6 +18,8 @@
 
 #include "common/ceph_argparse.h"
 #include "common/config_tracker.h"
+#include "common/cpu_placement.h"
+#include "common/errno.h"
 #include "crimson/common/buffer_io.h"
 #include "crimson/common/config_proxy.h"
 #include "crimson/common/fatal_signal.h"
@@ -257,6 +259,14 @@ _get_early_config(
 	    ret.early_args.emplace_back(fmt::format("{}", reactor_num));
 	    ret.early_args.emplace_back("--thread-affinity");
 	    ret.early_args.emplace_back("0");
+	    if (const auto placement =
+		  crimson::common::get_conf<std::string>("crimson_cpu_placement");
+		placement != "none") {
+	      // placed by the parent, which holds the core locks
+	      ret.auto_cpu_num = reactor_num;
+	      ret.auto_whole_cores = placement == "auto_whole_cores";
+	      ret.run_dir = crimson::common::get_conf<std::string>("run_dir");
+	    }
 	    logger().info("get_early_config: set --thread-affinity 0 --smp {}",
 	                  reactor_num);
 
@@ -388,6 +398,48 @@ get_early_config(
       return tl::unexpected(-EINVAL);
     }
   }
+}
+
+
+void apply_cpu_placement(early_config_t& config)
+{
+  namespace cp = ceph::cpu_placement;
+  std::set<int> allowed;
+  std::vector<cp::Cpu> cpus;
+  if (int r = cp::get_allowed_cpus(&allowed); r < 0) {
+    logger().warn("cpu placement: cannot read the affinity mask: {}", r);
+    return;
+  }
+  if (int r = cp::load_topology("/sys/devices/system/cpu", allowed, &cpus); r < 0) {
+    logger().warn("cpu placement: cannot read the cpu topology: {}", r);
+    return;
+  }
+  std::vector<int> chosen;
+  static std::vector<int> held_fds;
+  if (int r = cp::claim(cp::group_domains(cpus, -1), config.auto_cpu_num,
+                        config.run_dir, &chosen, &held_fds,
+                        config.auto_whole_cores ? cp::Fill::whole_cores
+                                                : cp::Fill::pack); r < 0) {
+    if (r == -ERANGE) {
+      logger().warn("cpu placement: the affinity mask has {} cpus, fewer than "
+                    "crimson_cpu_num {}", allowed.size(), config.auto_cpu_num);
+    } else {
+      logger().warn("cpu placement: cannot lock cores in {}: {}; reactors stay "
+                    "unpinned", config.run_dir, cpp_strerror(r));
+    }
+    return;
+  }
+  auto& args = config.early_args;
+  for (auto opt : {"--smp", "--thread-affinity"}) {
+    if (auto it = std::find(args.begin(), args.end(), opt);
+        it != args.end() && std::next(it) != args.end()) {
+      args.erase(it, std::next(it, 2));
+    }
+  }
+  const auto cpuset = fmt::format("{}", fmt::join(chosen, ","));
+  args.insert(args.end(), {"--cpuset", cpuset, "--thread-affinity", "1"});
+  logger().info("cpu placement: reactors on cpus {} ({} core lock(s) held)",
+                cpuset, held_fds.size());
 }
 
 }

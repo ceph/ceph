@@ -572,9 +572,8 @@ seastar::future<> OSD::start()
 {
   LOG_PREFIX(OSD::start);
   INFO("smp shard count {}", seastar::this_smp_shard_count());
-  if (auto cpu_cores =
-        local_conf().get_val<std::string>("crimson_cpu_set");
-      cpu_cores.empty()) {
+  if (local_conf().get_val<std::string>("crimson_cpu_set").empty() &&
+      local_conf().get_val<std::string>("crimson_cpu_placement") == "none") {
     clog->info() << "for optimal performance please set crimson_cpu_set";
   }
 
