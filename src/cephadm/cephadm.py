@@ -691,6 +691,7 @@ def create_daemon_dirs(
     gid: int,
     config: Optional[str] = None,
     keyring: Optional[str] = None,
+    start_rotated_osd: bool = True,
 ) -> None:
     # unpack fsid and daemon_type from ident because they're used very frequently
     fsid, daemon_type = ident.fsid, ident.daemon_type
@@ -740,7 +741,9 @@ def create_daemon_dirs(
         if update_bluestore_label_osd_keyring:
             osd_daemon_form = OSD.create(ctx, ident)
             # osd_daemon_form = OSD.init(ctx, ctx.fsid, ident.daemon_id)
-            osd_daemon_form.rotate_osd_lv_keyring(ctx, keyring_path)
+            osd_daemon_form.rotate_osd_lv_keyring(
+                ctx, keyring_path, start_unit=start_rotated_osd
+            )
 
     if daemon_type in Monitoring.components.keys():
         config_json = fetch_configs(ctx)
@@ -1600,7 +1603,17 @@ def deploy_daemon(
             f.write(config)
     else:
         # dirs, conf, keyring
-        create_daemon_dirs(ctx, ident, uid, gid, config, keyring)
+        # Only a reconfig needs the OSD started again after a key rotation:
+        # otherwise deploy_daemon_units() below restarts the unit.
+        create_daemon_dirs(
+            ctx,
+            ident,
+            uid,
+            gid,
+            config,
+            keyring,
+            start_rotated_osd=deployment_type == DeploymentType.RECONFIG,
+        )
 
         if ident.daemon_type == 'rgw':
             config_json = fetch_configs(ctx)
