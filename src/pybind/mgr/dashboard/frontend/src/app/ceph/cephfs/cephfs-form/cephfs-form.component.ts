@@ -1,4 +1,4 @@
-import { Component, OnInit, ViewChild } from '@angular/core';
+import { Component, OnInit, ViewChild, ChangeDetectionStrategy } from '@angular/core';
 import { FormControl, Validators } from '@angular/forms';
 import { ActivatedRoute, Router } from '@angular/router';
 import _ from 'lodash';
@@ -27,6 +27,7 @@ import { Host } from '~/app/shared/models/host.interface';
   selector: 'cd-cephfs-form',
   templateUrl: './cephfs-form.component.html',
   styleUrls: ['./cephfs-form.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class CephfsVolumeFormComponent extends CdForm implements OnInit {

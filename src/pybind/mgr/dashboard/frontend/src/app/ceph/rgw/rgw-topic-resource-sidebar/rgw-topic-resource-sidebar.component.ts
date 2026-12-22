@@ -1,4 +1,10 @@
-import { Component, OnDestroy, OnInit, ViewEncapsulation } from '@angular/core';
+import {
+  Component,
+  OnDestroy,
+  OnInit,
+  ViewEncapsulation,
+  ChangeDetectionStrategy
+} from '@angular/core';
 import { ActivatedRoute, ParamMap } from '@angular/router';
 import { Subscription } from 'rxjs';
 
@@ -12,6 +18,7 @@ import { RgwTopicKeyService } from '~/app/shared/services/rgw-topic-key.service'
   templateUrl: './rgw-topic-resource-sidebar.component.html',
   styleUrls: ['./rgw-topic-resource-sidebar.component.scss'],
   encapsulation: ViewEncapsulation.None,
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class RgwTopicResourceSidebarComponent implements OnInit, OnDestroy {

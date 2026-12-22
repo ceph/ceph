@@ -1,4 +1,11 @@
-import { Component, NgZone, OnInit, TemplateRef, ViewChild } from '@angular/core';
+import {
+  Component,
+  NgZone,
+  OnInit,
+  TemplateRef,
+  ViewChild,
+  ChangeDetectionStrategy
+} from '@angular/core';
 
 import { forkJoin as observableForkJoin, Observable, Subscriber, Subject, of } from 'rxjs';
 import { RgwUserAccountsService } from '~/app/shared/api/rgw-user-accounts.service';
@@ -30,6 +37,7 @@ const BASE_URL = 'rgw/user';
   templateUrl: './rgw-user-list.component.html',
   styleUrls: ['./rgw-user-list.component.scss'],
   providers: [{ provide: URLBuilderService, useValue: new URLBuilderService(BASE_URL) }],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class RgwUserListComponent extends ListWithDetails implements OnInit {

@@ -1,5 +1,5 @@
 import { HttpParams } from '@angular/common/http';
-import { Component, OnInit, ViewChild } from '@angular/core';
+import { Component, OnInit, ViewChild, ChangeDetectionStrategy } from '@angular/core';
 import { UntypedFormControl, Validators } from '@angular/forms';
 import { ActivatedRoute, Router } from '@angular/router';
 import { of } from 'rxjs';
@@ -30,6 +30,7 @@ import {
   selector: 'cd-nvmeof-group-form',
   templateUrl: './nvmeof-group-form.component.html',
   styleUrls: ['./nvmeof-group-form.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class NvmeofGroupFormComponent extends CdForm implements OnInit {

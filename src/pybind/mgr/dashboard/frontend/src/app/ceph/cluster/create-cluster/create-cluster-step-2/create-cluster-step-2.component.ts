@@ -1,4 +1,11 @@
-import { Component, EventEmitter, OnInit, Output, ViewEncapsulation } from '@angular/core';
+import {
+  Component,
+  EventEmitter,
+  OnInit,
+  Output,
+  ViewEncapsulation,
+  ChangeDetectionStrategy
+} from '@angular/core';
 import { UntypedFormControl } from '@angular/forms';
 
 import { CdFormGroup } from '~/app/shared/forms/cd-form-group';
@@ -10,6 +17,7 @@ import { DriveGroup } from '../../osd/osd-form/drive-group.model';
   templateUrl: './create-cluster-step-2.component.html',
   styleUrls: ['./create-cluster-step-2.component.scss'],
   standalone: false,
+  changeDetection: ChangeDetectionStrategy.Eager,
   encapsulation: ViewEncapsulation.None
 })
 export class CreateClusterStep2Component implements OnInit, TearsheetStep {

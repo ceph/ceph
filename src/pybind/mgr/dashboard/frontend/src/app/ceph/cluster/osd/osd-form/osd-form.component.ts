@@ -5,7 +5,8 @@ import {
   OnDestroy,
   OnInit,
   Output,
-  ViewChild
+  ViewChild,
+  ChangeDetectionStrategy
 } from '@angular/core';
 import { UntypedFormControl } from '@angular/forms';
 import { Router } from '@angular/router';
@@ -65,6 +66,7 @@ const STEP_LABELS = {
   selector: 'cd-osd-form',
   templateUrl: './osd-form.component.html',
   styleUrls: ['./osd-form.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class OsdFormComponent extends CdForm implements OnInit, OnDestroy {

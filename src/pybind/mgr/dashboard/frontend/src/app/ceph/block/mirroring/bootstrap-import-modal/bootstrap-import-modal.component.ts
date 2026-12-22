@@ -1,4 +1,11 @@
-import { Component, Inject, OnDestroy, OnInit, Optional } from '@angular/core';
+import {
+  Component,
+  Inject,
+  OnDestroy,
+  OnInit,
+  Optional,
+  ChangeDetectionStrategy
+} from '@angular/core';
 import { UntypedFormControl, UntypedFormGroup, ValidatorFn, Validators } from '@angular/forms';
 
 import { BaseModal } from 'carbon-components-angular';
@@ -17,6 +24,7 @@ import { TaskWrapperService } from '~/app/shared/services/task-wrapper.service';
   selector: 'cd-bootstrap-import-modal',
   templateUrl: './bootstrap-import-modal.component.html',
   styleUrls: ['./bootstrap-import-modal.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class BootstrapImportModalComponent extends BaseModal implements OnInit, OnDestroy {

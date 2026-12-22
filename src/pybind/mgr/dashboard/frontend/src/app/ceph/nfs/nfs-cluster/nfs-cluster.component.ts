@@ -1,4 +1,12 @@
-import { Component, DestroyRef, OnInit, TemplateRef, ViewChild, inject } from '@angular/core';
+import {
+  Component,
+  DestroyRef,
+  OnInit,
+  TemplateRef,
+  ViewChild,
+  inject,
+  ChangeDetectionStrategy
+} from '@angular/core';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { Router } from '@angular/router';
 import { Observable, Subject, forkJoin, of } from 'rxjs';
@@ -45,6 +53,7 @@ const toEmptyCluster = (name: string): NFSCluster => ({
   templateUrl: './nfs-cluster.component.html',
   styleUrls: ['./nfs-cluster.component.scss'],
   providers: [{ provide: URLBuilderService, useValue: new URLBuilderService(BASE_URL) }],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class NfsClusterComponent implements OnInit {

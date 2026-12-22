@@ -1,4 +1,11 @@
-import { ChangeDetectorRef, Component, Inject, OnInit, Optional } from '@angular/core';
+import {
+  ChangeDetectorRef,
+  Component,
+  Inject,
+  OnInit,
+  Optional,
+  ChangeDetectionStrategy
+} from '@angular/core';
 import {
   AbstractControl,
   FormArray,
@@ -31,6 +38,7 @@ export interface Tags {
   selector: 'cd-rgw-bucket-tiering',
   templateUrl: './rgw-bucket-tiering-form.component.html',
   styleUrls: ['./rgw-bucket-tiering-form.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class RgwBucketTieringFormComponent extends CdForm implements OnInit {

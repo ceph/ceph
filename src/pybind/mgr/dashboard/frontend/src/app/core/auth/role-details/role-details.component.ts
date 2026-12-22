@@ -1,4 +1,4 @@
-import { Component, Input, OnChanges, OnInit } from '@angular/core';
+import { Component, Input, OnChanges, OnInit, ChangeDetectionStrategy } from '@angular/core';
 
 import _ from 'lodash';
 
@@ -9,6 +9,7 @@ import { CdTableColumn } from '~/app/shared/models/cd-table-column';
   selector: 'cd-role-details',
   templateUrl: './role-details.component.html',
   styleUrls: ['./role-details.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class RoleDetailsComponent implements OnChanges, OnInit {

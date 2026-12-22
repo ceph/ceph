@@ -1,4 +1,4 @@
-import { Component, OnInit } from '@angular/core';
+import { Component, OnInit, ChangeDetectionStrategy } from '@angular/core';
 import {
   AbstractControl,
   AsyncValidatorFn,
@@ -25,6 +25,7 @@ import { NotificationService } from '~/app/shared/services/notification.service'
   selector: 'cd-rbd-namespace-form-modal',
   templateUrl: './rbd-namespace-form-modal.component.html',
   styleUrls: ['./rbd-namespace-form-modal.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class RbdNamespaceFormModalComponent extends BaseModal implements OnInit {

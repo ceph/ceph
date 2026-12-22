@@ -1,4 +1,11 @@
-import { AfterViewInit, Component, Inject, OnInit, Optional } from '@angular/core';
+import {
+  AfterViewInit,
+  Component,
+  Inject,
+  OnInit,
+  Optional,
+  ChangeDetectionStrategy
+} from '@angular/core';
 import { UntypedFormControl } from '@angular/forms';
 import { PoolService } from '~/app/shared/api/pool.service';
 
@@ -15,6 +22,7 @@ import { NotificationService } from '~/app/shared/services/notification.service'
   selector: 'cd-rgw-multisite-zonegroup-deletion-form',
   templateUrl: './rgw-multisite-zonegroup-deletion-form.component.html',
   styleUrls: ['./rgw-multisite-zonegroup-deletion-form.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class RgwMultisiteZonegroupDeletionFormComponent

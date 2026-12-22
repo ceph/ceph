@@ -1,4 +1,4 @@
-import { Component, Input } from '@angular/core';
+import { Component, Input, ChangeDetectionStrategy } from '@angular/core';
 
 import { Icons } from '~/app/shared/enum/icons.enum';
 import { TextToDownloadService } from '~/app/shared/services/text-to-download.service';
@@ -7,6 +7,7 @@ import { TextToDownloadService } from '~/app/shared/services/text-to-download.se
   selector: 'cd-download-button',
   templateUrl: './download-button.component.html',
   styleUrls: ['./download-button.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class DownloadButtonComponent {

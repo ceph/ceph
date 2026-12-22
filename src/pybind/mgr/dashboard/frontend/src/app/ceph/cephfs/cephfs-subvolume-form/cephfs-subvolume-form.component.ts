@@ -1,4 +1,4 @@
-import { Component, Inject, OnInit, Optional } from '@angular/core';
+import { Component, Inject, OnInit, Optional, ChangeDetectionStrategy } from '@angular/core';
 import { FormControl, Validators } from '@angular/forms';
 import { CephfsSubvolumeService } from '~/app/shared/api/cephfs-subvolume.service';
 import { ConfigurationService } from '~/app/shared/api/configuration.service';
@@ -28,6 +28,7 @@ import { catchError, map, switchMap } from 'rxjs/operators';
   selector: 'cd-cephfs-subvolume-form',
   templateUrl: './cephfs-subvolume-form.component.html',
   styleUrls: ['./cephfs-subvolume-form.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class CephfsSubvolumeFormComponent extends CdForm implements OnInit {

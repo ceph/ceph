@@ -1,4 +1,4 @@
-import { Component, DestroyRef, inject, OnInit } from '@angular/core';
+import { Component, DestroyRef, inject, OnInit, ChangeDetectionStrategy } from '@angular/core';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { ActivatedRoute, ParamMap, Router } from '@angular/router';
 
@@ -12,6 +12,7 @@ import { getFsalFromRoute, getPathfromFsal } from '../utils';
   templateUrl: './nfs-cluster-resource-sidebar.component.html',
   styleUrls: ['./nfs-cluster-resource-sidebar.component.scss'],
   providers: [NfsClusterResourceStateService],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class NfsClusterResourceSidebarComponent implements OnInit {

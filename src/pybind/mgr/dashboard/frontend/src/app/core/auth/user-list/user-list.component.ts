@@ -1,4 +1,4 @@
-import { Component, OnInit, TemplateRef, ViewChild } from '@angular/core';
+import { Component, OnInit, TemplateRef, ViewChild, ChangeDetectionStrategy } from '@angular/core';
 
 import { NgbModalRef } from '@ng-bootstrap/ng-bootstrap';
 
@@ -27,6 +27,7 @@ const BASE_URL = 'user-management/users';
   templateUrl: './user-list.component.html',
   styleUrls: ['./user-list.component.scss'],
   providers: [{ provide: URLBuilderService, useValue: new URLBuilderService(BASE_URL) }],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class UserListComponent implements OnInit {

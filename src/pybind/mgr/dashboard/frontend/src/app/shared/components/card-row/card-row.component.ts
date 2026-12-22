@@ -1,4 +1,4 @@
-import { Component, Input, OnChanges } from '@angular/core';
+import { Component, Input, OnChanges, ChangeDetectionStrategy } from '@angular/core';
 import { Icons } from '~/app/shared/enum/icons.enum';
 import { HardwareNameMapping } from '~/app/shared/enum/hardware.enum';
 
@@ -6,6 +6,7 @@ import { HardwareNameMapping } from '~/app/shared/enum/hardware.enum';
   selector: 'cd-card-row',
   templateUrl: './card-row.component.html',
   styleUrls: ['./card-row.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class CardRowComponent implements OnChanges {

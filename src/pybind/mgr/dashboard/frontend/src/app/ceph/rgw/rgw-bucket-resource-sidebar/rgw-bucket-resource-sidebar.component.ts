@@ -1,4 +1,10 @@
-import { Component, OnDestroy, OnInit, ViewEncapsulation } from '@angular/core';
+import {
+  Component,
+  OnDestroy,
+  OnInit,
+  ViewEncapsulation,
+  ChangeDetectionStrategy
+} from '@angular/core';
 import { ActivatedRoute, ParamMap } from '@angular/router';
 
 import { Subscription } from 'rxjs';
@@ -9,6 +15,7 @@ import { SidebarItem } from '~/app/shared/components/sidebar-layout/sidebar-layo
   templateUrl: './rgw-bucket-resource-sidebar.component.html',
   styleUrls: ['./rgw-bucket-resource-sidebar.component.scss'],
   encapsulation: ViewEncapsulation.None,
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class RgwBucketResourceSidebarComponent implements OnInit, OnDestroy {

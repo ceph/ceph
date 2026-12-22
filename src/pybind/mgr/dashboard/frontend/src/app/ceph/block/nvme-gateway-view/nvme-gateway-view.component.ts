@@ -1,4 +1,4 @@
-import { Component, OnInit, ViewEncapsulation } from '@angular/core';
+import { Component, OnInit, ViewEncapsulation, ChangeDetectionStrategy } from '@angular/core';
 import { ActivatedRoute, ParamMap } from '@angular/router';
 import { Observable, of } from 'rxjs';
 import { NvmeofSubsystem } from '~/app/shared/models/nvmeof';
@@ -9,6 +9,7 @@ import { SidebarItem } from '~/app/shared/components/sidebar-layout/sidebar-layo
   templateUrl: './nvme-gateway-view.component.html',
   styleUrls: ['./nvme-gateway-view.component.scss'],
   encapsulation: ViewEncapsulation.None,
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class NvmeGatewayViewComponent implements OnInit {

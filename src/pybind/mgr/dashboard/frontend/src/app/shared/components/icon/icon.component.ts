@@ -4,7 +4,8 @@ import {
   OnChanges,
   OnInit,
   SimpleChanges,
-  ViewEncapsulation
+  ViewEncapsulation,
+  ChangeDetectionStrategy
 } from '@angular/core';
 import { ICON_TYPE, Icons, IconSize } from '../../enum/icons.enum';
 
@@ -13,6 +14,7 @@ import { ICON_TYPE, Icons, IconSize } from '../../enum/icons.enum';
   templateUrl: './icon.component.html',
   styleUrl: './icon.component.scss',
   standalone: false,
+  changeDetection: ChangeDetectionStrategy.Eager,
   encapsulation: ViewEncapsulation.None
 })
 export class IconComponent implements OnInit, OnChanges {

@@ -1,4 +1,4 @@
-import { Component } from '@angular/core';
+import { Component, ChangeDetectionStrategy } from '@angular/core';
 import { Router } from '@angular/router';
 
 import { AuthService } from '~/app/shared/api/auth.service';
@@ -14,6 +14,7 @@ import { UserPasswordFormComponent } from '../user-password-form/user-password-f
   selector: 'cd-login-password-form',
   templateUrl: './login-password-form.component.html',
   styleUrls: ['./login-password-form.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class LoginPasswordFormComponent extends UserPasswordFormComponent {

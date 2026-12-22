@@ -1,4 +1,4 @@
-import { Component } from '@angular/core';
+import { ChangeDetectionStrategy, Component } from '@angular/core';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
 
 import { Permissions } from '~/app/shared/models/permissions';
@@ -6,6 +6,7 @@ import { AuthStorageService } from '~/app/shared/services/auth-storage.service';
 import { configureTestBed } from '~/testing/unit-test-helper';
 import { AuthStorageDirective } from './auth-storage.directive';
 @Component({
+  changeDetection: ChangeDetectionStrategy.Eager,
   template: `<div
     id="permitted"
     *cdScope="condition; matchAll: matchAll"

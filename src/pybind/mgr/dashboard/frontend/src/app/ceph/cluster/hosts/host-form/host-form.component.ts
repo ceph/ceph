@@ -1,4 +1,4 @@
-import { Component, Inject, OnInit, Optional } from '@angular/core';
+import { Component, Inject, OnInit, Optional, ChangeDetectionStrategy } from '@angular/core';
 import { UntypedFormControl, Validators } from '@angular/forms';
 import { ActivatedRoute, Router } from '@angular/router';
 import { expand } from 'brace-expansion';
@@ -19,6 +19,7 @@ const HOSTS = 'hosts';
   selector: 'cd-host-form',
   templateUrl: './host-form.component.html',
   styleUrls: ['./host-form.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class HostFormComponent extends CdForm implements OnInit {

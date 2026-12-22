@@ -1,4 +1,4 @@
-import { Component, DestroyRef, inject, OnInit } from '@angular/core';
+import { Component, DestroyRef, inject, OnInit, ChangeDetectionStrategy } from '@angular/core';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { ActivatedRoute, ParamMap } from '@angular/router';
 
@@ -15,6 +15,7 @@ import {
   selector: 'cd-nfs-cluster-resource-page',
   templateUrl: './nfs-cluster-resource-page.component.html',
   styleUrls: ['./nfs-cluster-resource-page.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class NfsClusterResourcePageComponent implements OnInit {

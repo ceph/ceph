@@ -5,7 +5,8 @@ import {
   Input,
   OnInit,
   Output,
-  ViewChild
+  ViewChild,
+  ChangeDetectionStrategy
 } from '@angular/core';
 import {
   AbstractControl,
@@ -39,6 +40,7 @@ import {
   selector: 'cd-rgw-rate-limit',
   templateUrl: './rgw-rate-limit.component.html',
   styleUrls: ['./rgw-rate-limit.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class RgwRateLimitComponent implements OnInit, AfterViewInit {

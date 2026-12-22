@@ -1,4 +1,4 @@
-import { Component, OnInit } from '@angular/core';
+import { Component, OnInit, ChangeDetectionStrategy } from '@angular/core';
 import { Step } from 'carbon-components-angular';
 import { NvmeofService } from '~/app/shared/api/nvmeof.service';
 import { FinishedTask } from '~/app/shared/models/finished-task';
@@ -10,6 +10,7 @@ import { ActivatedRoute, Router } from '@angular/router';
   selector: 'cd-nvmeof-listeners-form',
   templateUrl: './nvmeof-listeners-form.component.html',
   styleUrls: ['./nvmeof-listeners-form.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class NvmeofListenersFormComponent implements OnInit {

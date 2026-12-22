@@ -6,7 +6,8 @@ import {
   Output,
   TemplateRef,
   ViewChild,
-  ViewEncapsulation
+  ViewEncapsulation,
+  ChangeDetectionStrategy
 } from '@angular/core';
 import { FormControl, UntypedFormControl } from '@angular/forms';
 import { NgbActiveModal } from '@ng-bootstrap/ng-bootstrap';
@@ -24,6 +25,7 @@ import { TearsheetStep } from '~/app/shared/models/tearsheet-step';
   templateUrl: './nvmeof-subsystem-step-2.component.html',
   styleUrls: ['./nvmeof-subsystem-step-2.component.scss'],
   standalone: false,
+  changeDetection: ChangeDetectionStrategy.Eager,
   encapsulation: ViewEncapsulation.None
 })
 export class NvmeofSubsystemsStepTwoComponent implements OnInit, TearsheetStep {

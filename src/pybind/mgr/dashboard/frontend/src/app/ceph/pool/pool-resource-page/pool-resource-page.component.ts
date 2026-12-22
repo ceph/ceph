@@ -1,4 +1,4 @@
-import { Component, OnDestroy, OnInit } from '@angular/core';
+import { Component, OnDestroy, OnInit, ChangeDetectionStrategy } from '@angular/core';
 import { ActivatedRoute, ParamMap } from '@angular/router';
 
 import _ from 'lodash';
@@ -32,6 +32,7 @@ type RatePoint = [number, number] | number;
   selector: 'cd-pool-resource-page',
   templateUrl: './pool-resource-page.component.html',
   styleUrls: ['./pool-resource-page.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class PoolResourcePageComponent implements OnInit, OnDestroy {

@@ -1,4 +1,4 @@
-import { Component, OnInit } from '@angular/core';
+import { Component, OnInit, ChangeDetectionStrategy } from '@angular/core';
 import { AbstractControl, UntypedFormControl } from '@angular/forms';
 
 import { NgbActiveModal } from '@ng-bootstrap/ng-bootstrap';
@@ -12,6 +12,7 @@ import { CdFormGroup } from '~/app/shared/forms/cd-form-group';
   selector: 'cd-iscsi-target-image-settings-modal',
   templateUrl: './iscsi-target-image-settings-modal.component.html',
   styleUrls: ['./iscsi-target-image-settings-modal.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class IscsiTargetImageSettingsModalComponent implements OnInit {

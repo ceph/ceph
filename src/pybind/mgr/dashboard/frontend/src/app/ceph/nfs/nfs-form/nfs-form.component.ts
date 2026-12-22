@@ -1,4 +1,4 @@
-import { Component, OnInit, ViewChild } from '@angular/core';
+import { Component, OnInit, ViewChild, ChangeDetectionStrategy } from '@angular/core';
 import {
   AbstractControl,
   AsyncValidatorFn,
@@ -40,6 +40,7 @@ import { NFSCluster, NFSClusterOption } from '../models/nfs.model';
   selector: 'cd-nfs-form',
   templateUrl: './nfs-form.component.html',
   styleUrls: ['./nfs-form.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class NfsFormComponent extends CdForm implements OnInit {

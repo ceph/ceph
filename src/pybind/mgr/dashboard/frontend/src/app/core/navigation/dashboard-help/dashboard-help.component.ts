@@ -1,4 +1,4 @@
-import { Component, OnInit } from '@angular/core';
+import { Component, OnInit, ChangeDetectionStrategy } from '@angular/core';
 
 import { Icons } from '~/app/shared/enum/icons.enum';
 import { Permission } from '~/app/shared/models/permissions';
@@ -13,6 +13,7 @@ import { FeedbackComponent } from '~/app/ceph/shared/feedback/feedback.component
   selector: 'cd-dashboard-help',
   templateUrl: './dashboard-help.component.html',
   styleUrls: ['./dashboard-help.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class DashboardHelpComponent implements OnInit {

@@ -1,4 +1,4 @@
-import { Component, OnDestroy, OnInit } from '@angular/core';
+import { Component, OnDestroy, OnInit, ChangeDetectionStrategy } from '@angular/core';
 import { ActivatedRoute, ParamMap } from '@angular/router';
 import { Subscription, combineLatest } from 'rxjs';
 import { SidebarItem } from '~/app/shared/components/sidebar-layout/sidebar-layout.component';
@@ -7,6 +7,7 @@ import { SidebarItem } from '~/app/shared/components/sidebar-layout/sidebar-layo
   selector: 'cd-rgw-multisite-sync-policy-resource-sidebar',
   templateUrl: './rgw-multisite-sync-policy-resource-sidebar.component.html',
   styleUrls: ['./rgw-multisite-sync-policy-resource-sidebar.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class RgwMultisiteSyncPolicyResourceSidebarComponent implements OnInit, OnDestroy {

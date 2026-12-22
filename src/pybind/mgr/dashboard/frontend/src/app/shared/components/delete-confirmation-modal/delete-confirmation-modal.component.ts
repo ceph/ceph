@@ -1,4 +1,12 @@
-import { Component, Inject, OnInit, Optional, TemplateRef, ViewChild } from '@angular/core';
+import {
+  Component,
+  Inject,
+  OnInit,
+  Optional,
+  TemplateRef,
+  ViewChild,
+  ChangeDetectionStrategy
+} from '@angular/core';
 import { UntypedFormControl, AbstractControl, ValidationErrors, Validators } from '@angular/forms';
 import { Observable, of } from 'rxjs';
 import { map, startWith } from 'rxjs/operators';
@@ -14,6 +22,7 @@ import { DeleteConfirmationBodyContext } from '../../models/delete-confirmation.
   selector: 'cd-deletion-modal',
   templateUrl: './delete-confirmation-modal.component.html',
   styleUrls: ['./delete-confirmation-modal.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class DeleteConfirmationModalComponent extends BaseModal implements OnInit {

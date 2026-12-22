@@ -7,7 +7,8 @@ import {
   OnInit,
   signal,
   TemplateRef,
-  viewChild
+  viewChild,
+  ChangeDetectionStrategy
 } from '@angular/core';
 import { ActivatedRoute, ParamMap } from '@angular/router';
 
@@ -51,6 +52,7 @@ function maxTemperature(report: HardwareHostResponse, context: string): string |
 @Component({
   selector: 'cd-host-resource-page',
   templateUrl: './host-resource-page.component.html',
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class HostResourcePageComponent implements OnInit, OnDestroy {

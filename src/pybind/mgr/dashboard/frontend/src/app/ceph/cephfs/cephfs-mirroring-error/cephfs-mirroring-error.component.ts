@@ -1,4 +1,4 @@
-import { Component, ViewEncapsulation } from '@angular/core';
+import { Component, ViewEncapsulation, ChangeDetectionStrategy } from '@angular/core';
 import { MgrModuleService } from '~/app/shared/api/mgr-module.service';
 
 @Component({
@@ -6,6 +6,7 @@ import { MgrModuleService } from '~/app/shared/api/mgr-module.service';
   templateUrl: './cephfs-mirroring-error.component.html',
   styleUrls: ['./cephfs-mirroring-error.component.scss'],
   encapsulation: ViewEncapsulation.None,
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class CephfsMirroringErrorComponent {

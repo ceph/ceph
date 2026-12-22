@@ -1,4 +1,12 @@
-import { Component, Input, OnDestroy, OnInit, TemplateRef, ViewChild } from '@angular/core';
+import {
+  Component,
+  Input,
+  OnDestroy,
+  OnInit,
+  TemplateRef,
+  ViewChild,
+  ChangeDetectionStrategy
+} from '@angular/core';
 import { Router } from '@angular/router';
 
 import _ from 'lodash';
@@ -46,6 +54,7 @@ const HOST_FACT_PROPS = new Set([
   templateUrl: './hosts.component.html',
   styleUrls: ['./hosts.component.scss'],
   providers: [{ provide: URLBuilderService, useValue: new URLBuilderService(BASE_URL) }],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class HostsComponent extends ListWithDetails implements OnDestroy, OnInit {

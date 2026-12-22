@@ -1,4 +1,11 @@
-import { Component, Input, ElementRef, OnInit, TemplateRef } from '@angular/core';
+import {
+  Component,
+  Input,
+  ElementRef,
+  OnInit,
+  TemplateRef,
+  ChangeDetectionStrategy
+} from '@angular/core';
 import { ChartTabularData, MeterChartOptions, Statuses } from '@carbon/charts-angular';
 import { StatusToCssMap } from '../../enum/usage-bar-chart.enum';
 import { CssHelper } from '../../classes/css-helper';
@@ -11,6 +18,7 @@ const PRIMARY_COLOR = 'primary'; // Default theme primary color variable
   selector: 'cd-usage-bar',
   templateUrl: './usage-bar.component.html',
   styleUrls: ['./usage-bar.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class UsageBarComponent implements OnInit {

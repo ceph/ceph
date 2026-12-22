@@ -1,4 +1,4 @@
-import { Component, Input, OnInit } from '@angular/core';
+import { Component, Input, OnInit, ChangeDetectionStrategy } from '@angular/core';
 
 import { DocService } from '~/app/shared/services/doc.service';
 
@@ -6,6 +6,7 @@ import { DocService } from '~/app/shared/services/doc.service';
   selector: 'cd-doc',
   templateUrl: './doc.component.html',
   styleUrls: ['./doc.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class DocComponent implements OnInit {

@@ -1,4 +1,4 @@
-import { Component, OnInit } from '@angular/core';
+import { Component, OnInit, ChangeDetectionStrategy } from '@angular/core';
 import { UntypedFormGroup } from '@angular/forms';
 
 import { NgbActiveModal } from '@ng-bootstrap/ng-bootstrap';
@@ -14,6 +14,7 @@ import { NotificationService } from '~/app/shared/services/notification.service'
   selector: 'cd-osd-scrub-modal',
   templateUrl: './osd-scrub-modal.component.html',
   styleUrls: ['./osd-scrub-modal.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class OsdScrubModalComponent implements OnInit {

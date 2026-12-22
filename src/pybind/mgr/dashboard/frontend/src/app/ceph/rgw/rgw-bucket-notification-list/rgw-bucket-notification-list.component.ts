@@ -5,7 +5,8 @@ import {
   OnInit,
   Output,
   TemplateRef,
-  ViewChild
+  ViewChild,
+  ChangeDetectionStrategy
 } from '@angular/core';
 import { BehaviorSubject, Observable, of } from 'rxjs';
 import { RgwBucketService } from '~/app/shared/api/rgw-bucket.service';
@@ -36,6 +37,7 @@ const BASE_URL = 'rgw/bucket';
   templateUrl: './rgw-bucket-notification-list.component.html',
   styleUrl: './rgw-bucket-notification-list.component.scss',
   providers: [{ provide: URLBuilderService, useValue: new URLBuilderService(BASE_URL) }],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class RgwBucketNotificationListComponent extends ListWithDetails implements OnInit {

@@ -6,7 +6,8 @@ import {
   TemplateRef,
   OnDestroy,
   Inject,
-  ViewEncapsulation
+  ViewEncapsulation,
+  ChangeDetectionStrategy
 } from '@angular/core';
 import { Subscription } from 'rxjs';
 
@@ -28,6 +29,7 @@ import { TaskMessageService } from '~/app/shared/services/task-message.service';
   templateUrl: './nvmeof-gateway-node-add-modal.component.html',
   styleUrls: ['./nvmeof-gateway-node-add-modal.component.scss'],
   standalone: false,
+  changeDetection: ChangeDetectionStrategy.Eager,
   encapsulation: ViewEncapsulation.None
 })
 export class NvmeofGatewayNodeAddModalComponent extends CdForm implements OnInit, OnDestroy {

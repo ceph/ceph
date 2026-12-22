@@ -1,4 +1,11 @@
-import { Component, Inject, OnInit, Optional, ViewChild } from '@angular/core';
+import {
+  Component,
+  Inject,
+  OnInit,
+  Optional,
+  ViewChild,
+  ChangeDetectionStrategy
+} from '@angular/core';
 import { FormArray, NgForm, Validators } from '@angular/forms';
 import { BaseModal } from 'carbon-components-angular';
 import { forkJoin, of } from 'rxjs';
@@ -16,6 +23,7 @@ import { RgwRole } from '../models/rgw-role';
   selector: 'cd-rgw-account-role-form',
   templateUrl: './rgw-account-role-form.component.html',
   styleUrls: ['./rgw-account-role-form.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class RgwAccountRoleFormComponent extends BaseModal implements OnInit {

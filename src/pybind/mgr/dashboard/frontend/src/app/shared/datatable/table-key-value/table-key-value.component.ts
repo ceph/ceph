@@ -7,7 +7,8 @@ import {
   Output,
   TemplateRef,
   ViewChild,
-  ViewEncapsulation
+  ViewEncapsulation,
+  ChangeDetectionStrategy
 } from '@angular/core';
 
 import _ from 'lodash';
@@ -35,6 +36,7 @@ interface KeyValueItem {
   templateUrl: './table-key-value.component.html',
   styleUrls: ['./table-key-value.component.scss'],
   encapsulation: ViewEncapsulation.None,
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class TableKeyValueComponent implements OnInit, OnChanges {

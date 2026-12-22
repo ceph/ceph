@@ -1,4 +1,4 @@
-import { Component, OnDestroy, OnInit } from '@angular/core';
+import { Component, OnDestroy, OnInit, ChangeDetectionStrategy } from '@angular/core';
 import { ActivatedRoute } from '@angular/router';
 import { Subscription } from 'rxjs';
 import { finalize } from 'rxjs/operators';
@@ -11,6 +11,7 @@ import { SMBUsersGroups } from '../smb.model';
   selector: 'cd-smb-usersgroups-resource-page',
   templateUrl: './smb-usersgroups-resource-page.component.html',
   styleUrls: ['./smb-usersgroups-resource-page.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class SmbUsersgroupsResourcePageComponent implements OnInit, OnDestroy {

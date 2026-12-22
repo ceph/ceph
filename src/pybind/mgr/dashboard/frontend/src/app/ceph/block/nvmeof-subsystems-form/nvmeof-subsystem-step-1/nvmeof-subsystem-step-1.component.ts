@@ -1,4 +1,4 @@
-import { Component, Input, OnInit } from '@angular/core';
+import { Component, Input, OnInit, ChangeDetectionStrategy } from '@angular/core';
 import { forkJoin, of } from 'rxjs';
 import { shareReplay } from 'rxjs/operators';
 import { UntypedFormControl, Validators } from '@angular/forms';
@@ -18,6 +18,7 @@ import { CephServiceSpec } from '~/app/shared/models/service.interface';
   selector: 'cd-nvmeof-subsystem-step-one',
   templateUrl: './nvmeof-subsystem-step-1.component.html',
   styleUrls: ['./nvmeof-subsystem-step-1.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class NvmeofSubsystemsStepOneComponent implements OnInit, TearsheetStep {

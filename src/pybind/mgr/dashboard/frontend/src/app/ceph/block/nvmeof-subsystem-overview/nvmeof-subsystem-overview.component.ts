@@ -1,4 +1,4 @@
-import { Component, OnDestroy, OnInit } from '@angular/core';
+import { Component, OnDestroy, OnInit, ChangeDetectionStrategy } from '@angular/core';
 import { ActivatedRoute, NavigationEnd, Router } from '@angular/router';
 import { forkJoin, Subscription } from 'rxjs';
 import { filter } from 'rxjs/operators';
@@ -28,6 +28,7 @@ export interface SubsystemDetail {
   selector: 'cd-nvmeof-subsystem-overview',
   templateUrl: './nvmeof-subsystem-overview.component.html',
   styleUrls: ['./nvmeof-subsystem-overview.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class NvmeofSubsystemOverviewComponent implements OnInit, OnDestroy {

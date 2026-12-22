@@ -1,4 +1,4 @@
-import { Component, Inject, OnInit } from '@angular/core';
+import { Component, Inject, OnInit, ChangeDetectionStrategy } from '@angular/core';
 import { UntypedFormControl, Validators } from '@angular/forms';
 import { BaseModal } from 'carbon-components-angular';
 import { NvmeofService } from '~/app/shared/api/nvmeof.service';
@@ -11,6 +11,7 @@ import { TaskWrapperService } from '~/app/shared/services/task-wrapper.service';
   selector: 'cd-nvmeof-edit-host-key-modal',
   templateUrl: './nvmeof-edit-host-key-modal.component.html',
   styleUrls: ['./nvmeof-edit-host-key-modal.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class NvmeofEditHostKeyModalComponent extends BaseModal implements OnInit {

@@ -1,4 +1,12 @@
-import { Component, NgZone, OnDestroy, OnInit, TemplateRef, ViewChild } from '@angular/core';
+import {
+  Component,
+  NgZone,
+  OnDestroy,
+  OnInit,
+  TemplateRef,
+  ViewChild,
+  ChangeDetectionStrategy
+} from '@angular/core';
 
 import _ from 'lodash';
 import { forkJoin as observableForkJoin, Observable, Subscriber, Subscription } from 'rxjs';
@@ -33,6 +41,7 @@ const BASE_URL = 'rgw/bucket';
   templateUrl: './rgw-bucket-list.component.html',
   styleUrls: ['./rgw-bucket-list.component.scss'],
   providers: [{ provide: URLBuilderService, useValue: new URLBuilderService(BASE_URL) }],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class RgwBucketListComponent extends ListWithDetails implements OnInit, OnDestroy {

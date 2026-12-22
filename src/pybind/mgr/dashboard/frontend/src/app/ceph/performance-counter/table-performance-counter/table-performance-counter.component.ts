@@ -1,4 +1,11 @@
-import { Component, Input, OnInit, TemplateRef, ViewChild } from '@angular/core';
+import {
+  Component,
+  Input,
+  OnInit,
+  TemplateRef,
+  ViewChild,
+  ChangeDetectionStrategy
+} from '@angular/core';
 
 import { PerformanceCounterService } from '~/app/shared/api/performance-counter.service';
 import { CdTableColumn } from '~/app/shared/models/cd-table-column';
@@ -11,6 +18,7 @@ import { CdTableFetchDataContext } from '~/app/shared/models/cd-table-fetch-data
   selector: 'cd-table-performance-counter',
   templateUrl: './table-performance-counter.component.html',
   styleUrls: ['./table-performance-counter.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class TablePerformanceCounterComponent implements OnInit {

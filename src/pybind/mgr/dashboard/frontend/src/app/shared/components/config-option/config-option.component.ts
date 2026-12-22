@@ -1,4 +1,4 @@
-import { Component, Input, OnInit } from '@angular/core';
+import { Component, Input, OnInit, ChangeDetectionStrategy } from '@angular/core';
 import { UntypedFormControl, NgForm } from '@angular/forms';
 
 import _ from 'lodash';
@@ -12,6 +12,7 @@ import { ConfigOptionTypes } from './config-option.types';
   selector: 'cd-config-option',
   templateUrl: './config-option.component.html',
   styleUrls: ['./config-option.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class ConfigOptionComponent implements OnInit {

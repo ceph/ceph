@@ -1,4 +1,4 @@
-import { Component, Input, OnChanges, OnInit } from '@angular/core';
+import { Component, Input, OnChanges, OnInit, ChangeDetectionStrategy } from '@angular/core';
 import { DomSanitizer, SafeUrl } from '@angular/platform-browser';
 
 import { SettingsService } from '~/app/shared/api/settings.service';
@@ -8,6 +8,7 @@ import { Icons } from '~/app/shared/enum/icons.enum';
   selector: 'cd-grafana',
   templateUrl: './grafana.component.html',
   styleUrls: ['./grafana.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class GrafanaComponent implements OnInit, OnChanges {

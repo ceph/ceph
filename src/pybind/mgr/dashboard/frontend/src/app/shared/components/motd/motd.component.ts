@@ -1,4 +1,4 @@
-import { Component, OnDestroy, OnInit } from '@angular/core';
+import { Component, OnDestroy, OnInit, ChangeDetectionStrategy } from '@angular/core';
 
 import { Subscription } from 'rxjs';
 
@@ -9,6 +9,7 @@ import { MotdNotificationService } from '~/app/shared/services/motd-notification
   selector: 'cd-motd',
   templateUrl: './motd.component.html',
   styleUrls: ['./motd.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class MotdComponent implements OnInit, OnDestroy {

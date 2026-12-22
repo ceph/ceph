@@ -1,4 +1,4 @@
-import { Component, OnDestroy, OnInit } from '@angular/core';
+import { Component, OnDestroy, OnInit, ChangeDetectionStrategy } from '@angular/core';
 import { ActivatedRoute } from '@angular/router';
 import { Subscription } from 'rxjs';
 import { finalize } from 'rxjs/operators';
@@ -11,6 +11,7 @@ import { OverviewField } from '~/app/shared/components/resource-overview-card/re
   selector: 'cd-rgw-daemon-resource-page',
   templateUrl: './rgw-daemon-resource-page.component.html',
   styleUrls: ['./rgw-daemon-resource-page.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class RgwDaemonResourcePageComponent implements OnInit, OnDestroy {

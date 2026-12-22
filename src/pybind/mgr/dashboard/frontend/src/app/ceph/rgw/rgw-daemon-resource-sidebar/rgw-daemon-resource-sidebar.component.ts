@@ -1,4 +1,4 @@
-import { Component, OnDestroy, OnInit } from '@angular/core';
+import { Component, OnDestroy, OnInit, ChangeDetectionStrategy } from '@angular/core';
 import { ActivatedRoute, ParamMap } from '@angular/router';
 import { Subscription } from 'rxjs';
 
@@ -9,6 +9,7 @@ import { SidebarItem } from '~/app/shared/components/sidebar-layout/sidebar-layo
   selector: 'cd-rgw-daemon-resource-sidebar',
   templateUrl: './rgw-daemon-resource-sidebar.component.html',
   styleUrls: ['./rgw-daemon-resource-sidebar.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class RgwDaemonResourceSidebarComponent implements OnInit, OnDestroy {

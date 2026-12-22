@@ -1,4 +1,4 @@
-import { Component, Input, OnChanges } from '@angular/core';
+import { Component, Input, OnChanges, ChangeDetectionStrategy } from '@angular/core';
 
 import { CdTableColumn } from '~/app/shared/models/cd-table-column';
 
@@ -6,6 +6,7 @@ import { CdTableColumn } from '~/app/shared/models/cd-table-column';
   selector: 'cd-nfs-details',
   templateUrl: './nfs-details.component.html',
   styleUrls: ['./nfs-details.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class NfsDetailsComponent implements OnChanges {

@@ -1,5 +1,13 @@
 import { Location } from '@angular/common';
-import { Component, EventEmitter, Input, OnInit, Output, ViewChild } from '@angular/core';
+import {
+  Component,
+  EventEmitter,
+  Input,
+  OnInit,
+  Output,
+  ViewChild,
+  ChangeDetectionStrategy
+} from '@angular/core';
 import { UntypedFormGroup, NgForm } from '@angular/forms';
 
 import { ActionLabelsI18n } from '~/app/shared/constants/app.constants';
@@ -12,6 +20,7 @@ import { ActivatedRoute } from '@angular/router';
   selector: 'cd-form-button-panel',
   templateUrl: './form-button-panel.component.html',
   styleUrls: ['./form-button-panel.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class FormButtonPanelComponent implements OnInit {

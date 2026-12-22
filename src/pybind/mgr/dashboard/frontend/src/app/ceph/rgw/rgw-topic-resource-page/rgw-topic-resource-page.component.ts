@@ -1,4 +1,4 @@
-import { Component, OnDestroy, OnInit } from '@angular/core';
+import { Component, OnDestroy, OnInit, ChangeDetectionStrategy } from '@angular/core';
 import { ActivatedRoute, ParamMap } from '@angular/router';
 import _ from 'lodash';
 import { Subscription } from 'rxjs';
@@ -11,6 +11,7 @@ import { RgwTopicKeyService } from '~/app/shared/services/rgw-topic-key.service'
 @Component({
   selector: 'cd-rgw-topic-resource-page',
   templateUrl: './rgw-topic-resource-page.component.html',
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class RgwTopicResourcePageComponent implements OnInit, OnDestroy {

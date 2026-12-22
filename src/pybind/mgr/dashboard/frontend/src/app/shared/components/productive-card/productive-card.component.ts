@@ -1,5 +1,11 @@
 import { CommonModule } from '@angular/common';
-import { Component, ContentChild, Input, TemplateRef } from '@angular/core';
+import {
+  Component,
+  ContentChild,
+  Input,
+  TemplateRef,
+  ChangeDetectionStrategy
+} from '@angular/core';
 import { GridModule, LayerModule, TilesModule } from 'carbon-components-angular';
 
 /**
@@ -18,6 +24,7 @@ import { GridModule, LayerModule, TilesModule } from 'carbon-components-angular'
   imports: [GridModule, TilesModule, CommonModule, LayerModule],
   standalone: true,
   templateUrl: './productive-card.component.html',
+  changeDetection: ChangeDetectionStrategy.Eager,
   styleUrl: './productive-card.component.scss'
 })
 export class ProductiveCardComponent {

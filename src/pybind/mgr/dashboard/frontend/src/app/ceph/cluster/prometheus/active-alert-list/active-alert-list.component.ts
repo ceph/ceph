@@ -1,4 +1,12 @@
-import { Component, Inject, OnDestroy, OnInit, TemplateRef, ViewChild } from '@angular/core';
+import {
+  Component,
+  Inject,
+  OnDestroy,
+  OnInit,
+  TemplateRef,
+  ViewChild,
+  ChangeDetectionStrategy
+} from '@angular/core';
 import { ActivatedRoute } from '@angular/router';
 
 import { Subscription } from 'rxjs';
@@ -32,6 +40,7 @@ const SeverityMap = {
   providers: [{ provide: URLBuilderService, useValue: new URLBuilderService(BASE_URL) }],
   templateUrl: './active-alert-list.component.html',
   styleUrls: ['./active-alert-list.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class ActiveAlertListComponent extends PrometheusListHelper implements OnInit, OnDestroy {

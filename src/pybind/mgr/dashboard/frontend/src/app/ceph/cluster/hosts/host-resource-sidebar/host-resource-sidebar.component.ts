@@ -4,7 +4,8 @@ import {
   OnInit,
   TemplateRef,
   ViewChild,
-  ViewEncapsulation
+  ViewEncapsulation,
+  ChangeDetectionStrategy
 } from '@angular/core';
 import { ActivatedRoute, ParamMap } from '@angular/router';
 
@@ -33,6 +34,7 @@ import { Permissions } from '~/app/shared/models/permissions';
   templateUrl: './host-resource-sidebar.component.html',
   styleUrls: ['./host-resource-sidebar.component.scss'],
   encapsulation: ViewEncapsulation.None,
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class HostSidebarComponent implements OnInit, OnDestroy {

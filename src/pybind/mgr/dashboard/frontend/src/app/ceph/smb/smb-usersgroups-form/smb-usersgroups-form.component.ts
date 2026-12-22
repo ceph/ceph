@@ -6,7 +6,8 @@ import {
   inject,
   OnInit,
   Signal,
-  OnDestroy
+  OnDestroy,
+  ChangeDetectionStrategy
 } from '@angular/core';
 import { FormArray, FormControl, Validators } from '@angular/forms';
 import { ActivatedRoute } from '@angular/router';
@@ -27,6 +28,7 @@ import { Location } from '@angular/common';
   selector: 'cd-smb-usersgroups-form',
   templateUrl: './smb-usersgroups-form.component.html',
   styleUrls: ['./smb-usersgroups-form.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class SmbUsersgroupsFormComponent extends CdForm implements OnInit, OnDestroy {

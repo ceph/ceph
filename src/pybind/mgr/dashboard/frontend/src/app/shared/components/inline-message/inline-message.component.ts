@@ -1,10 +1,11 @@
-import { Component, Input } from '@angular/core';
+import { Component, Input, ChangeDetectionStrategy } from '@angular/core';
 import { Icons } from '../../enum/icons.enum';
 
 @Component({
   selector: 'cd-inline-message',
   templateUrl: './inline-message.component.html',
   styleUrl: './inline-message.component.scss',
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class InlineMessageComponent {

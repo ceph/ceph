@@ -1,4 +1,4 @@
-import { Component, OnDestroy, OnInit } from '@angular/core';
+import { Component, OnDestroy, OnInit, ChangeDetectionStrategy } from '@angular/core';
 
 import _ from 'lodash';
 import { Observable, ReplaySubject, Subject, Subscription, combineLatest, of } from 'rxjs';
@@ -35,6 +35,7 @@ import { PerformanceCardService } from '~/app/shared/api/performance-card.servic
   selector: 'cd-rgw-overview-dashboard',
   templateUrl: './rgw-overview-dashboard.component.html',
   styleUrls: ['./rgw-overview-dashboard.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class RgwOverviewDashboardComponent implements OnInit, OnDestroy {

@@ -1,4 +1,12 @@
-import { Component, Input, OnChanges, OnInit, TemplateRef, ViewChild } from '@angular/core';
+import {
+  Component,
+  Input,
+  OnChanges,
+  OnInit,
+  TemplateRef,
+  ViewChild,
+  ChangeDetectionStrategy
+} from '@angular/core';
 
 import { CdTableColumn } from '~/app/shared/models/cd-table-column';
 import { DimlessBinaryPipe } from '~/app/shared/pipes/dimless-binary.pipe';
@@ -8,6 +16,7 @@ import { DimlessPipe } from '~/app/shared/pipes/dimless.pipe';
   selector: 'cd-cephfs-detail',
   templateUrl: './cephfs-detail.component.html',
   styleUrls: ['./cephfs-detail.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class CephfsDetailComponent implements OnChanges, OnInit {

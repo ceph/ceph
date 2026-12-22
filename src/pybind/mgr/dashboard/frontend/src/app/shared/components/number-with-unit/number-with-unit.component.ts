@@ -1,10 +1,11 @@
-import { Component, Input, Optional, TemplateRef } from '@angular/core';
+import { Component, Input, Optional, TemplateRef, ChangeDetectionStrategy } from '@angular/core';
 import { ControlContainer, FormGroup } from '@angular/forms';
 
 @Component({
   selector: 'cd-number-with-unit',
   templateUrl: './number-with-unit.component.html',
   styleUrls: ['./number-with-unit.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class NumberWithUnitComponent {

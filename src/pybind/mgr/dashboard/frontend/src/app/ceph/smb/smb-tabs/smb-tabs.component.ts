@@ -1,4 +1,4 @@
-import { Component, inject, OnInit } from '@angular/core';
+import { Component, inject, OnInit, ChangeDetectionStrategy } from '@angular/core';
 import { Router } from '@angular/router';
 
 import { SMB_CONTEXT } from '~/app/shared/constants/smb.constant';
@@ -14,6 +14,7 @@ enum TABS {
   selector: 'cd-smb-tabs',
   templateUrl: './smb-tabs.component.html',
   styleUrls: ['./smb-tabs.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class SmbTabsComponent implements OnInit {

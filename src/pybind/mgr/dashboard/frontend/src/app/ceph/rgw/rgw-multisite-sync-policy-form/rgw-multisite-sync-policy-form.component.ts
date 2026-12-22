@@ -1,4 +1,4 @@
-import { Component, OnInit } from '@angular/core';
+import { Component, OnInit, ChangeDetectionStrategy } from '@angular/core';
 import { AbstractControl, AsyncValidatorFn, ValidationErrors, Validators } from '@angular/forms';
 import { ActivatedRoute, Router } from '@angular/router';
 import { Observable, timer as observableTimer, of } from 'rxjs';
@@ -25,6 +25,7 @@ import _ from 'lodash';
   selector: 'cd-rgw-multisite-sync-policy-form',
   templateUrl: './rgw-multisite-sync-policy-form.component.html',
   styleUrls: ['./rgw-multisite-sync-policy-form.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class RgwMultisiteSyncPolicyFormComponent extends CdForm implements OnInit {

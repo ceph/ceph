@@ -1,4 +1,12 @@
-import { Component, Inject, OnDestroy, OnInit, Optional, TemplateRef } from '@angular/core';
+import {
+  Component,
+  Inject,
+  OnDestroy,
+  OnInit,
+  Optional,
+  TemplateRef,
+  ChangeDetectionStrategy
+} from '@angular/core';
 import { UntypedFormGroup } from '@angular/forms';
 
 import { BaseModal } from 'carbon-components-angular';
@@ -12,6 +20,7 @@ import { BaseModal } from 'carbon-components-angular';
     { provide: 'showSubmit', useValue: true },
     { provide: 'showCancel', useValue: true }
   ],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class ConfirmationModalComponent extends BaseModal implements OnInit, OnDestroy {

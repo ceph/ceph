@@ -1,4 +1,4 @@
-import { Component, OnInit } from '@angular/core';
+import { Component, OnInit, ChangeDetectionStrategy } from '@angular/core';
 import { UntypedFormControl, Validators } from '@angular/forms';
 import { ActivatedRoute, Router } from '@angular/router';
 
@@ -21,6 +21,7 @@ import { RoleFormModel } from './role-form.model';
   selector: 'cd-role-form',
   templateUrl: './role-form.component.html',
   styleUrls: ['./role-form.component.scss'],
+  changeDetection: ChangeDetectionStrategy.Eager,
   standalone: false
 })
 export class RoleFormComponent extends CdForm implements OnInit {

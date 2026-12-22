@@ -4,7 +4,8 @@ import {
   OnInit,
   TemplateRef,
   ViewChild,
-  ViewEncapsulation
+  ViewEncapsulation,
+  ChangeDetectionStrategy
 } from '@angular/core';
 import { Router } from '@angular/router';
 import { BehaviorSubject, forkJoin, Observable, of, Subject } from 'rxjs';
@@ -42,6 +43,7 @@ const BASE_URL = 'block/nvmeof/gateways';
   styleUrls: ['./nvmeof-gateway-group.component.scss'],
   standalone: false,
   encapsulation: ViewEncapsulation.None,
+  changeDetection: ChangeDetectionStrategy.Eager,
   providers: [{ provide: URLBuilderService, useValue: new URLBuilderService(BASE_URL) }]
 })
 export class NvmeofGatewayGroupComponent implements OnInit, OnDestroy {
