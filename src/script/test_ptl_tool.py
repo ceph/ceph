@@ -463,3 +463,232 @@ def test_format_subject_length_cap_marks_truncation(ptl_tool):
 
 def test_format_subject_overlong_current_is_cut(ptl_tool):
     assert ptl_tool.format_subject(B4, [B1], max_len=10) == B4[:10]
+
+
+# ---------------------------------------------------------------------------
+# pr_metadata_trailers() and merge_message(): the metadata trailers of the
+# merge message of a pull request. No network and no repository.
+# ---------------------------------------------------------------------------
+
+import subprocess
+from types import SimpleNamespace
+
+
+def _commit(name, email, subject, body=""):
+    message = subject + "\n" + ("\n" + body + "\n" if body else "")
+    return SimpleNamespace(
+        author=SimpleNamespace(name=name, email=email),
+        message=message,
+        summary=subject,
+    )
+
+
+def _response(body, title="a title", number=1):
+    return {
+        "title": title,
+        "html_url": f"https://github.com/ceph/ceph/pull/{number}",
+        "body": body,
+    }
+
+
+def _round_trip_fixture():
+    response = _response(
+        "backport tracker: https://tracker.ceph.com/issues/70001\n\n---\n\n"
+        "backport of https://github.com/ceph/ceph/pull/72000\n"
+        "parent tracker: https://tracker.ceph.com/issues/70000",
+        title="umbrella: rgw: radoslist skips the head stat of delete markers",
+        number=72629,
+    )
+    commits = [
+        _commit("Jane Doe", "jdoe@example.com",
+                "rgw: radoslist skips the head stat of delete markers",
+                "Fixes: https://tracker.ceph.com/issues/70000"),
+        _commit("Jo Roe", "jroe@example.com", "rgw: add a test for radoslist"),
+    ]
+    return response, commits
+
+
+ROUND_TRIP_MESSAGE = (
+    "Merge PR #72629 into umbrella\n"
+    "\n"
+    "* refs/pull/72629/head:\n"
+    "\trgw: add a test for radoslist\n"
+    "\trgw: radoslist skips the head stat of delete markers\n"
+    "\n"
+    "PR-Title: umbrella: rgw: radoslist skips the head stat of delete markers\n"
+    "PR-URL: https://github.com/ceph/ceph/pull/72629\n"
+    "PR-Author: Jane Doe <jdoe@example.com>\n"
+    "PR-Author: Jo Roe <jroe@example.com>\n"
+    "Fixes: https://tracker.ceph.com/issues/70000\n"
+    "Fixes-Backport: https://tracker.ceph.com/issues/70001\n"
+    "Reviewed-by: Adam C. Emerson <aemerson@redhat.com>"
+)
+
+
+def _round_trip_message(ptl_tool, credits):
+    response, commits = _round_trip_fixture()
+    trailers = ptl_tool.pr_metadata_trailers(response, commits)
+    return ptl_tool.merge_message(72629, "umbrella", "refs/pull/72629/head",
+                                  commits, trailers, credits)
+
+
+def _parse_trailers(message, tmp_path):
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    out = subprocess.run(
+        ["git", "-C", str(tmp_path), "interpret-trailers", "--parse"],
+        input=message, capture_output=True, text=True, check=True)
+    return out.stdout.splitlines()
+
+
+def test_merge_message_round_trip_fixture(ptl_tool):
+    message = _round_trip_message(
+        ptl_tool, "Reviewed-by: Adam C. Emerson <aemerson@redhat.com>")
+    assert message == ROUND_TRIP_MESSAGE
+
+
+def test_merge_message_trailers_parse_with_git(ptl_tool, tmp_path):
+    message = _round_trip_message(
+        ptl_tool, "Reviewed-by: Adam C. Emerson <aemerson@redhat.com>\n"
+                  "Acked-by: Jo Roe <jroe@example.com>")
+    last_paragraph = message.split("\n\n")[-1].splitlines()
+    assert len(last_paragraph) == 8
+    assert _parse_trailers(message, tmp_path) == last_paragraph
+
+
+def test_merge_message_without_credits(ptl_tool, tmp_path):
+    message = _round_trip_message(ptl_tool, "")
+    expected = ROUND_TRIP_MESSAGE.rsplit("\n", 1)[0]
+    assert message == expected
+    assert not message.endswith("\n")
+    assert _parse_trailers(message, tmp_path) == expected.split("\n\n")[-1].splitlines()
+
+
+def test_merge_message_keeps_the_old_parts(ptl_tool):
+    """The parts before the trailers are as before: the subject, the ref
+    line and the subjects, the newest commit first, with a tab."""
+    commits = [_commit("A", "a@example.com", "first"),
+               _commit("B", "b@example.com", "second")]
+    message = ptl_tool.merge_message(5, "main", "refs/pull/5/head", commits,
+                                     ["PR-Title: t"], "Reviewed-by: X <x@example.com>")
+    assert message == ("Merge PR #5 into main\n\n* refs/pull/5/head:\n"
+                       "\tsecond\n\tfirst\n\n"
+                       "PR-Title: t\nReviewed-by: X <x@example.com>")
+
+
+def test_trailers_order_and_keys(ptl_tool):
+    response, commits = _round_trip_fixture()
+    trailers = ptl_tool.pr_metadata_trailers(response, commits)
+    assert [t.split(":", 1)[0] for t in trailers] == [
+        "PR-Title", "PR-URL", "PR-Author", "PR-Author", "Fixes", "Fixes-Backport"]
+
+
+def test_trailers_body_lines_and_ticket_forms(ptl_tool):
+    # Fixes has only the tickets of the commits. The "Fixes:" and
+    # "parent tracker:" lines of the description give no ticket.
+    body = ("Some text about #1 that is not a ticket line.\n"
+            "  Backport Tracker: #300, http://tracker.ceph.com/issues/301\r\n"
+            "PARENT TRACKER: http://tracker.ceph.com/issues/200\r\n"
+            "\tfixes: #20, https://tracker.ceph.com/issues/10\n"
+            "Fixes: #0\n")
+    commits = [_commit("A", "a@example.com", "s",
+                       "Fixes: https://tracker.ceph.com/issues/5\n"
+                       "  fixes: #20, http://tracker.ceph.com/issues/30\n"
+                       "Fixes: #0")]
+    trailers = ptl_tool.pr_metadata_trailers(_response(body), commits)
+    assert trailers[2:] == [
+        "PR-Author: A <a@example.com>",
+        "Fixes: https://tracker.ceph.com/issues/5",
+        "Fixes: https://tracker.ceph.com/issues/20",
+        "Fixes: https://tracker.ceph.com/issues/30",
+        "Fixes-Backport: https://tracker.ceph.com/issues/300",
+        "Fixes-Backport: https://tracker.ceph.com/issues/301",
+    ]
+
+
+def test_trailers_description_fixes_lines_give_no_ticket(ptl_tool):
+    # src/script/redmine-upkeep.py reads "Fixes: <URL>" in merge^..merge.
+    # The merge must not add a ticket of the PR description: the commits
+    # do not have it, and redmine-upkeep.py would comment on the PR.
+    body = ("Fixes: https://tracker.ceph.com/issues/7\n"
+            "parent tracker: https://tracker.ceph.com/issues/8\n")
+    commits = [_commit("A", "a@example.com", "s")]
+    trailers = ptl_tool.pr_metadata_trailers(_response(body), commits)
+    assert not [t for t in trailers if t.startswith("Fixes")]
+
+
+def test_trailers_ignore_non_tracker_references(ptl_tool):
+    message = ("Fixes: https://github.com/ceph/ceph/pull/7 and a&#8 and x#9\n"
+               "Fixes: https://example.com/issues/11\n")
+    body = "backport tracker: https://github.com/ceph/ceph/pull/12 x#13\n"
+    trailers = ptl_tool.pr_metadata_trailers(
+        _response(body), [_commit("A", "a@example.com", "s", message)])
+    assert not [t for t in trailers if t.startswith("Fixes")]
+
+
+def test_trailers_duplicates_written_once(ptl_tool):
+    body = ("Fixes: #7\nparent tracker: https://tracker.ceph.com/issues/7\n"
+            "backport tracker: #8\nbackport tracker: #8\n")
+    commits = [_commit("A", "a@example.com", "s", "Fixes: #7"),
+               _commit("A", "a@example.com", "t", "Fixes: https://tracker.ceph.com/issues/7")]
+    trailers = ptl_tool.pr_metadata_trailers(_response(body), commits)
+    assert trailers[2:] == [
+        "PR-Author: A <a@example.com>",
+        "Fixes: https://tracker.ceph.com/issues/7",
+        "Fixes-Backport: https://tracker.ceph.com/issues/8",
+    ]
+
+
+def test_trailers_ticket_in_both_lists_is_a_backport(ptl_tool):
+    body = "backport tracker: #8\nparent tracker: #8\nFixes: #10\n"
+    commits = [_commit("A", "a@example.com", "s", "Fixes: #8\nFixes: #9")]
+    trailers = ptl_tool.pr_metadata_trailers(_response(body), commits)
+    assert [t for t in trailers if t.startswith("Fixes")] == [
+        "Fixes: https://tracker.ceph.com/issues/9",
+        "Fixes-Backport: https://tracker.ceph.com/issues/8",
+    ]
+
+
+def test_trailers_body_none(ptl_tool):
+    commits = [_commit("A", "a@example.com", "s", "Fixes: #3")]
+    trailers = ptl_tool.pr_metadata_trailers(_response(None), commits)
+    assert trailers == [
+        "PR-Title: a title",
+        "PR-URL: https://github.com/ceph/ceph/pull/1",
+        "PR-Author: A <a@example.com>",
+        "Fixes: https://tracker.ceph.com/issues/3",
+    ]
+
+
+def test_trailers_without_fixes(ptl_tool):
+    commits = [_commit("A", "a@example.com", "s", "Reviewed-by: B <b@example.com>")]
+    trailers = ptl_tool.pr_metadata_trailers(_response("no tickets here"), commits)
+    assert trailers == [
+        "PR-Title: a title",
+        "PR-URL: https://github.com/ceph/ceph/pull/1",
+        "PR-Author: A <a@example.com>",
+    ]
+
+
+def test_trailers_authors_deduplicated_in_commit_order(ptl_tool):
+    commits = [
+        _commit("Zed", "z@example.com", "1"),
+        _commit("Amy", "a@example.com", "2"),
+        _commit("Zed", "z@example.com", "3"),
+        _commit("Zed", "zed@example.com", "4"),
+        _commit("", "nobody@example.com", "5"),
+        _commit("Amy", "a@example.com", "6"),
+    ]
+    trailers = ptl_tool.pr_metadata_trailers(_response(None), commits)
+    assert [t for t in trailers if t.startswith("PR-Author")] == [
+        "PR-Author: Zed <z@example.com>",
+        "PR-Author: Amy <a@example.com>",
+        "PR-Author: Zed <zed@example.com>",
+    ]
+
+
+def test_trailers_title_on_one_line(ptl_tool):
+    response = _response(None, title="  mds: fix\r\nthe thing\n")
+    trailers = ptl_tool.pr_metadata_trailers(response, [])
+    assert trailers[0] == "PR-Title: mds: fix  the thing"
+    assert trailers == ["PR-Title: mds: fix  the thing",
+                        "PR-URL: https://github.com/ceph/ceph/pull/1"]
