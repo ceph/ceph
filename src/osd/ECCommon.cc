@@ -883,7 +883,25 @@ void ECCommon::ReadPipeline::objects_read_and_reconstruct(
   }
 
   map<hobject_t, read_request_t> for_read_op;
-  for (auto &&[hoid, to_read]: reads) {
+  for (auto &&[hoid, to_read_asked]: reads) {
+    // As a store read: nothing past the end of the object. The shard reads
+    // and the zero padding for decode stop there (read_mask, zero_mask),
+    // so the pipeline could not return more than this.
+    std::list<ec_align_t> to_read;
+    for (const auto &read: to_read_asked) {
+      if (read.offset < object_size && read.size > 0) {
+        to_read.emplace_back(ec_align_t{
+          read.offset, std::min(read.size, object_size - read.offset),
+          read.flags});
+      }
+    }
+    if (to_read.empty()) {
+      dout(20) << __func__ << ": nothing to read for " << hoid
+               << " below object_size " << object_size << dendl;
+      in_progress_client_reads.back().complete_object(
+        hoid, 0, extent_map(), ECUtil::shard_extent_map_t(&sinfo));
+      continue;
+    }
     ECUtil::shard_extent_set_t want_shard_reads(sinfo.get_k_plus_m());
 #ifndef WITH_CRIMSON
     if (cct->_conf->bluestore_debug_inject_read_err &&
@@ -907,6 +925,10 @@ void ECCommon::ReadPipeline::objects_read_and_reconstruct(
     ceph_assert(r == 0);
 
     for_read_op.insert(make_pair(hoid, read_request));
+  }
+  if (for_read_op.empty()) {
+    kick_reads();
+    return;
   }
 
   start_read_op(
