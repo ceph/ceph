@@ -76,6 +76,11 @@ mountpoint -q /sys/kernel/debug || sudo mount -t debugfs none /sys/kernel/debug
 # Pool migration is experimental: until this is set the monitor refuses
 # "osd pool migrate", and nothing below would migrate.
 ceph config set global enable_experimental_unrecoverable_data_corrupting_features poolmigration
+# It also refuses while clients that cannot follow a migration are admitted.
+# The kernel under test can; one that is already connected may not say so in
+# its features, hence the second form.
+ceph osd set-require-min-compat-client vampire ||
+    ceph osd set-require-min-compat-client vampire --yes-i-really-mean-it
 
 ceph osd erasure-code-profile set "$EC_PROFILE" \
     k=2 m=1 crush-failure-domain=osd plugin=jerasure technique=reed_sol_van
