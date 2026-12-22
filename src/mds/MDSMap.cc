@@ -1215,6 +1215,15 @@ bool MDSMap::state_transition_valid(DaemonState prev, DaemonState next,
   }
 }
 
+bool MDSMap::beacon_transition_valid(DaemonState prev, DaemonState next,
+                                     mds_rank_t rank)
+{
+  if (prev == STATE_DRAINING && next == STATE_ACTIVE) {
+    return false;
+  }
+  return state_transition_valid(prev, next, rank);
+}
+
 bool MDSMap::check_health(mds_rank_t standby_daemon_count)
 {
   std::set<mds_rank_t> standbys;
@@ -1409,6 +1418,84 @@ bool MDSMap::is_degraded() const {
       return true;
   }
   return false;
+}
+
+bool MDSMap::have_drain_target(mds_rank_t max_mds, mds_rank_t except) const
+{
+  for (const auto& rank : in) {
+    // A rank with no daemon that is not failed (for example after "mds
+    // rmfailed") gets a daemon only when max_mds grows.
+    if (!is_in(rank)) {
+      continue;
+    }
+    if (rank == except || rank >= max_mds) {
+      continue;
+    }
+    if (is_draining_or_drained(rank) || damaged.count(rank)) {
+      continue;
+    }
+    // get_state() is STATE_NULL for a rank with no daemon
+    if (is_stopping_or_draining(rank)) {
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
+
+bool MDSMap::stops_above_drain(mds_rank_t max_mds, mds_rank_t drain,
+                               std::set<mds_rank_t>* stops,
+                               std::set<mds_rank_t>* drains) const
+{
+  std::set<mds_rank_t> held(draining);
+  held.insert(drained.begin(), drained.end());
+  if (drain != MDS_RANK_NONE) {
+    held.insert(drain);
+  }
+  // A daemon in up:draining finishes its drain also after "fs clear-drain"
+  get_mds_set(held, STATE_DRAINING);
+  held.erase(mds_rank_t(0));
+  if (held.empty()) {
+    return false;
+  }
+  const mds_rank_t lowest = *held.begin();
+
+  std::set<mds_rank_t> s;
+  for (const auto& rank : in) {
+    if (rank > lowest && rank >= max_mds && !is_drained(rank)) {
+      s.insert(rank);
+    }
+  }
+  if (s.empty()) {
+    return false;
+  }
+  if (stops) {
+    stops->insert(s.begin(), s.end());
+  }
+  if (drains) {
+    const mds_rank_t highest = *s.rbegin();
+    for (const auto& rank : held) {
+      if (rank < highest) {
+        drains->insert(rank);
+      }
+    }
+  }
+  return true;
+}
+
+bool MDSMap::can_rank0_report_drained() const
+{
+  return is_draining(mds_rank_t(0)) && is_drain_requested(mds_rank_t(0));
+}
+
+bool MDSMap::must_hold_drained_report(const mds_info_t& info) const
+{
+  if (info.rank == 0 || info.state != STATE_DRAINING) {
+    return false;
+  }
+  return get_num_mds(STATE_RESOLVE) > 0 ||
+         get_num_mds(STATE_RECONNECT) > 0 ||
+         get_num_mds(STATE_REJOIN) > 0;
 }
 
 bool MDSMap::have_inst(mds_rank_t m) const {
