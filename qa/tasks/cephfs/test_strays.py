@@ -698,6 +698,40 @@ ln dir_1/original dir_2/linkto
         # See that the stray counter on rank 0 has incremented
         self.assertEqual(self.get_mdc_stat("strays_created", rank_0_id), 1)
 
+    def test_migration_on_shutdown_open_file(self):
+        """
+        That when an MDS rank is shut down while a client has an unlinked
+        file open, the stray migrated to another rank is purged once the
+        client closes the file.
+        """
+
+        rank_0_id, rank_1_id = self._setup_two_ranks()
+
+        # An empty subtree goes back to the rank that has its inode, so there
+        # is a file in the directory that stays.
+        self.mount_a.run_shell_payload("mkdir dir_1 && touch dir_1/keep")
+        self._force_migrate("dir_1")
+
+        p = self.mount_a.open_background("dir_1/file")
+        ino = self.mount_a.path_to_ino("dir_1/file")
+        size = len("content")
+        # The file needs an object for the purge to remove.
+        self.mount_a.run_shell(["sync"])
+        self.wait_until_true(lambda: self.fs.data_objects_present(ino, size),
+                             timeout=30, period=2)
+        self.mount_a.run_shell(["rm", "dir_1/file"])
+        self._wait_for_counter("mds_cache", "strays_created", 1,
+                               mds_id=rank_1_id)
+
+        # Shut down rank 1. The stray is still open, so it is migrated.
+        self.fs.set_max_mds(1)
+        self.fs.wait_for_daemons(timeout=120)
+        self.assertEqual(self.get_mdc_stat("strays_created", rank_0_id), 1)
+
+        self.mount_a.kill_background(p)
+        self.wait_until_true(lambda: self.fs.data_objects_absent(ino, size),
+                             timeout=60, period=2)
+
     def test_migration_on_shutdown_target_fails(self):
         """
         That when mds.0 fails before replying to a stray migration from a
