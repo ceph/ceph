@@ -208,6 +208,11 @@ public:
     }
   }
 
+  bool target_store_is(const pg_shard_t& target,
+                       const FakeStore& reference) const {
+    return backfill_targets.at(target).store == reference;
+  }
+
   bool all_stores_look_like(const FakeStore& reference) const {
     const bool all_replica_match = std::all_of(
       std::begin(backfill_targets), std::end(backfill_targets),
@@ -453,18 +458,38 @@ struct BackfillFixtureBuilder {
 
   BackfillFixtureBuilder&& add_target(FakeStore::objs_t objs) && {
     const auto new_osd_num = std::size(backfill_targets);
-    const auto new_shard_id = shard_id_t(1 + new_osd_num);
+    return std::move(*this).add_target_on_shard(
+      shard_id_t(1 + new_osd_num), std::move(objs));
+  }
+
+  BackfillFixtureBuilder&& add_target_on_shard(shard_id_t shard,
+                                               FakeStore::objs_t objs) && {
+    const auto new_osd_num = std::size(backfill_targets);
     const auto [ _, inserted ] = backfill_targets.emplace(
-      pg_shard_t(new_osd_num, new_shard_id),
+      pg_shard_t(new_osd_num, shard),
       FakeReplica{ FakeStore{std::move(objs)} });
     ceph_assert(inserted);
     return std::move(*this);
   }
 
+  // to set the primary's pool, versions and logs
+  BackfillFixtureBuilder&& set_up_primary(
+    std::function<void(FakePrimary&)> set_up) && {
+    set_up_source = std::move(set_up);
+    return std::move(*this);
+  }
+
   BackfillFixture get_result() && {
-    return BackfillFixture{ std::move(backfill_source),
+    FakePrimary primary{ std::move(backfill_source) };
+    if (set_up_source) {
+      set_up_source(primary);
+    }
+    return BackfillFixture{ std::move(primary),
                             std::move(backfill_targets) };
   }
+
+private:
+  std::function<void(FakePrimary&)> set_up_source;
 };
 
 // The straightest case: single primary, single replica. All have the same
@@ -864,4 +889,42 @@ TEST(backfill, two_pseudorandomized_replicas)
   cluster_fixture.next_till_done();
 
   EXPECT_TRUE(cluster_fixture.all_stores_look_like(reference_store));
+}
+
+// An EC pool over two zones of k + m = 3 shards: absolute shard 4 is
+// relative shard 1 of the second zone. written_shards holds relative shard
+// ids, so a partial write of relative shard 1, which the primary scanned
+// before it and finds in its projected log, must reach the backfill target
+// on shard 4.
+TEST(backfill, partial_write_of_second_zone_shard)
+{
+  const auto obj = improved_hobject_t{
+    "1:00058bcc:::rbd_data.1018ac3e755.00000000000000d5:head"};
+  const eversion_t scanned_v{10, 100};
+  const eversion_t written_v{10, 110};
+  const auto old_store = FakeStore{ { { obj, scanned_v } } };
+  const auto reference_store = FakeStore{ { { obj, written_v } } };
+  auto cluster_fixture = BackfillFixtureBuilder::add_source(
+    old_store.objs
+  ).add_target_on_shard(
+    shard_id_t(4), old_store.objs
+  ).set_up_primary([&](FakePrimary& primary) {
+    primary.pool.size = 6;
+    primary.pool.num_zones = 2;
+    primary.last_update = scanned_v;
+    primary.projected_last_update = written_v;
+    pg_log_entry_t e;
+    e.op = pg_log_entry_t::MODIFY;
+    e.soid = obj;
+    e.version = written_v;
+    e.prior_version = scanned_v;
+    e.written_shards.insert(shard_id_t(1));
+    primary.projected_log.add(e);
+  }).get_result();
+
+  EXPECT_CALL(cluster_fixture, backfilled);
+  cluster_fixture.next_till_done();
+
+  EXPECT_TRUE(cluster_fixture.target_store_is(
+    pg_shard_t(0, shard_id_t(4)), reference_store));
 }
