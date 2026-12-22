@@ -2767,18 +2767,27 @@ void Server::handle_client_reply(const cref_t<MClientReply> &reply)
   }
 
   // a stopping mds waits for each stray it migrates, see
-  // MDCache::shutdown_export_strays(). -EAGAIN comes from
-  // MDCache::request_forward(): the rename was not done, so migrate
-  // the stray again.
+  // MDCache::shutdown_export_strays(). A negative result tells that the
+  // rename was not done, so migrate the stray again. -EAGAIN comes from
+  // MDCache::request_forward(): migrate the stray again at once. Another
+  // error can stay for some time, for example -ENOSPC from a full
+  // stray dirfrag of the target. Then migrate the stray again in a
+  // later MDCache::shutdown_pass(), so that the two ranks do not send the
+  // request and the error with no pause.
   inodeno_t again;
   bool retry = false;
-  if (reply->get_result() == -EAGAIN && mds->is_stopping()) {
+  int r = reply->get_result();
+  if (r < 0 && mds->is_stopping()) {
     auto req = dynamic_cast<StrayManager::StrayEvalRequest*>(it->second.get());
     if (req) {
       auto dnl = req->dentry->get_projected_linkage();
       if (dnl->is_primary()) {
 	again = dnl->get_inode()->ino();
 	retry = true;
+	if (r != -EAGAIN) {
+	  dout(5) << " rename of stray " << again << " failed: "
+		  << cpp_strerror(r) << ", try again in a later pass" << dendl;
+	}
       }
     }
   }
@@ -2787,7 +2796,7 @@ void Server::handle_client_reply(const cref_t<MClientReply> &reply)
   mds->internal_client_requests.erase(it);
 
   if (retry)
-    mdcache->shutdown_export_stray_finish(again);
+    mdcache->shutdown_export_stray_finish(again, r == -EAGAIN);
 }
 
 void Server::handle_osd_map()
