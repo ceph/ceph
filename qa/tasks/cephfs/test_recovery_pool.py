@@ -10,6 +10,8 @@ from io import BytesIO, StringIO
 
 from teuthology.exceptions import CommandFailedError
 from tasks.cephfs.cephfs_test_case import CephFSTestCase
+from tasks.cephfs.filesystem import ROOT_INO
+from tasks.cephfs.fragmented_root import FragmentedRoot
 
 log = logging.getLogger(__name__)
 
@@ -258,12 +260,13 @@ class TestRecoveryPool(CephFSTestCase):
         That "recover_dentries --alternate-pool" writes the journal entries
         of the root directory into the recovery pool when the dirfrag object
         of the root does not exist in the damaged metadata pool or in the
-        recovery pool.
+        recovery pool. "init" creates that object in the recovery pool, so
+        the test removes it after the rebuild.
         """
         self._keep_log_segments()
         # A directory has no data objects: only the journal has its dentry.
-        # Thus scan_inodes does not create the dirfrag object of the root in
-        # the recovery pool.
+        # Thus scan_inodes does not write the dentry into the dirfrag object
+        # of the root in the recovery pool.
         self.mount_a.run_shell(["mkdir", "journal_dir"])
         self.mount_a.umount_wait()
         self._fail_with_journal()
@@ -272,6 +275,10 @@ class TestRecoveryPool(CephFSTestCase):
         self.fs.radosm(["rm", "1.00000000"])
 
         recovery_fs = self._rebuild_in_recovery_pool()
+        # "init" created the dirfrag object of the root in the recovery pool
+        # with an fnode. Remove it: then the object is in neither pool, and
+        # the tool must write the fnode of the journal.
+        recovery_fs.radosm(["rm", "1.00000000"])
         self._recover_dentries(recovery_fs)
 
         # The tool created the dirfrag object of the root in the recovery
@@ -359,3 +366,127 @@ class TestRecoveryPool(CephFSTestCase):
         # purges the stray entry at any time.
         self._start_recovery_fs(recovery_fs)
         self.assertIn("journal_dir", self.mount_a.ls(sudo=True))
+
+    # Entries of the root after the split in the tests of a fragmented root
+    AFTER_SPLIT = "fr_after_split"
+    DIR_AFTER_SPLIT = "fr_dir_after_split"
+
+    def _rebuild_fragmented_root_with_journal(self, lose_leaves=False):
+        """
+        Split the root directory, write entries into the root after the
+        split, and fail the file system with these entries only in the
+        journal. Then do the procedure of disaster-recovery-experts.rst
+        with an alternate metadata pool, and start the recovery file
+        system.
+
+        :param lose_leaves: if true, also remove the dirfrag objects of the
+                            leaves of the root from the damaged pool.
+        :return the output of "recover_dentries summary".
+        """
+        FragmentedRoot.configure(self)
+        root = FragmentedRoot(self.fs, self.mount_a)
+        self._keep_log_segments()
+        root.write()
+        root.split()
+        self.assertGreater(len(root.leaves), 1)
+        # Entries of the root after the split: the journal has their dentries
+        # in the leaves of the split, and the root inode with the fragment
+        # tree of the split. The files have data objects, but no backtrace:
+        # scan_inodes puts them into lost+found. "dd conv=fsync" calls
+        # fsync() before it closes the file, so that the journal has the
+        # size of the file.
+        self.mount_a.run_shell_payload(
+            f"echo {self.AFTER_SPLIT} | "
+            f"dd of={self.AFTER_SPLIT} conv=fsync status=none && "
+            f"mkdir {self.DIR_AFTER_SPLIT} && "
+            f"echo {self.DIR_AFTER_SPLIT} | "
+            f"dd of={self.DIR_AFTER_SPLIT}/file conv=fsync status=none")
+        self.mount_a.umount_wait()
+        self._fail_with_journal()
+
+        if lose_leaves:
+            for leaf in root.leaves:
+                oid = self.fs.dirfrag_obj_name(ROOT_INO, leaf)
+                self.fs.radosm(["rm", oid])
+
+        # Remove only the root inode object of the damaged file system:
+        # then recover_dentries writes the root inode of the journal into
+        # the recovery pool, whatever its version.
+        self.fs.radosm(["rm", "1.00000000.inode"])
+
+        recovery_fs = self._rebuild_in_recovery_pool()
+        init_root = recovery_fs.radosmo(["get", "1.00000000.inode", "-"],
+                                        stdout=BytesIO())
+        summary = self._recover_dentries(recovery_fs, output="summary")
+        objects = recovery_fs.radosmo(["ls"], stdout=StringIO()).split()
+        root_objects = sorted(o for o in objects
+                              if re.match(r"^1\.[0-9a-f]{8}$", o))
+        for oid in root_objects:
+            keys = recovery_fs.radosmo(["listomapkeys", oid],
+                                       stdout=StringIO()).split()
+            log.info(f"recovery pool: {oid} has {len(keys)} keys")
+
+        # The tool wrote the root inode of the journal, with the fragment
+        # tree of the recovery pool.
+        recovered_root = FragmentedRoot(recovery_fs, None)
+        self.assertNotEqual(
+            recovery_fs.radosmo(["get", "1.00000000.inode", "-"],
+                                stdout=BytesIO()),
+            init_root)
+        self.assertEqual(recovered_root.inode_object_leaves(), ["0/0"])
+
+        # The tool wrote the entries after the split into the dirfrag
+        # object of the root that the recovery file system reads, and
+        # created no other dirfrag object of the root.
+        keys = recovery_fs.radosmo(["listomapkeys", "1.00000000"],
+                                   stdout=StringIO()).split()
+        self.assertIn(f"{self.AFTER_SPLIT}_head", keys)
+        self.assertIn(f"{self.DIR_AFTER_SPLIT}_head", keys)
+        self.assertEqual(root_objects, ["1.00000000"])
+
+        # Rank 0 of the recovery file system starts, and the root shows the
+        # entries of the workload: the journal flush after the split wrote
+        # their backtraces, so scan_inodes put them into the root. The root
+        # also shows the entries after the split, and lost+found keeps no
+        # entry: the tool removes from lost+found each inode that it
+        # writes.
+        self._start_recovery_fs(recovery_fs)
+        ls = self.mount_a.ls(sudo=True)
+        self.assertEqual(
+            sorted(set(root.names + [self.AFTER_SPLIT, self.DIR_AFTER_SPLIT])
+                   - set(ls)), [])
+        if "lost+found" in ls:
+            self.assertEqual(self.mount_a.ls("lost+found", sudo=True), [])
+        # The OSD capabilities of the client do not include the recovery
+        # file system, so compare the sizes and do not read the files. Each
+        # file holds the name of its first path component and a newline.
+        paths = (root.files + [f"{d}/file" for d in root.dirs] +
+                 [self.AFTER_SPLIT, f"{self.DIR_AFTER_SPLIT}/file"])
+        out = self.mount_a.run_shell(["sudo", "stat", "-c", "%n %s"] + paths)
+        sizes = dict(line.split() for line in
+                     out.stdout.getvalue().strip().split("\n"))
+        self.assertEqual(
+            sizes,
+            {p: str(len(p.split("/")[0]) + 1) for p in paths})
+        return summary
+
+    def test_rebuild_fragmented_root_with_journal(self):
+        """
+        That "recover_dentries --alternate-pool" with the journal of a file
+        system whose root directory is fragmented keeps the fragment tree of
+        the root inode of the recovery pool, and writes the entries of the
+        root from the journal into the dirfrag of that fragment tree. Rank 0
+        of the recovery file system then starts and shows the entries that
+        scan_inodes recovered into the root, and the entries that only the
+        journal has.
+        """
+        self._rebuild_fragmented_root_with_journal()
+
+    def test_rebuild_fragmented_root_with_journal_lost_leaves(self):
+        """
+        As test_rebuild_fragmented_root_with_journal, but the damaged pool
+        also lost the dirfrag objects of the leaves of the root. The tool
+        must process each event with no error.
+        """
+        summary = self._rebuild_fragmented_root_with_journal(lose_leaves=True)
+        self.assertRegex(summary, r"(?m)^Errors: 0$")
