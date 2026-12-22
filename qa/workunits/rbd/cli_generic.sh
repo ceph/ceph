@@ -497,6 +497,14 @@ test_trash() {
     rbd ls | wc -l | grep 1
     rbd ls -l | grep 'test2.*2.*'
 
+    local move_output
+    move_output=$(expect_fail rbd trash mv test2 --expires-at "1 minute ago" 2>&1)
+    grep -F 'cannot use a date in the past as an expiration date' <<< "$move_output"
+    rbd ls | grep -x test2
+    local trash_images
+    trash_images=$(rbd trash ls)
+    test -z "$trash_images"
+
     rbd trash mv test2 --expires-at "3600 sec"
     rbd trash ls | grep test2
     rbd trash ls | wc -l | grep 1
