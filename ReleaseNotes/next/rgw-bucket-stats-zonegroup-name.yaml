@@ -1,0 +1,9 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          `radosgw-admin bucket stats` JSON output includes `zonegroup_name`, the
+          display name of the zonegroup, when the bucket's `zonegroup` id is
+          known in the local period. The existing `zonegroup` field remains the
+          zonegroup id.
