@@ -1287,6 +1287,7 @@ void ECBackend::objects_read_async(
               pair<bufferlist*, Context*>>> to_read;
     unique_ptr<Context> on_complete;
     CephContext *cct;
+    uint64_t object_size;
     cb(const cb &) = delete;
     cb(cb &&) = default;
 
@@ -1295,12 +1296,14 @@ void ECBackend::objects_read_async(
        const list<pair<ec_align_t,
                        pair<bufferlist*, Context*>>> &to_read,
        Context *on_complete,
-       CephContext *cct)
+       CephContext *cct,
+       uint64_t object_size)
       : ec(ec),
         hoid(hoid),
         to_read(to_read),
         on_complete(on_complete),
-        cct(cct) {}
+        cct(cct),
+        object_size(object_size) {}
 
     void operator()(ECCommon::ec_extents_t &&results) {
       auto dpp = ec->get_parent()->get_dpp();
@@ -1322,11 +1325,22 @@ void ECBackend::objects_read_async(
         } else {
           ceph_assert(bufs);
           uint64_t offset = read.offset;
-          uint64_t length = read.size;
+          // The read pipeline returns nothing past the end of the
+          // object, as a store read.
+          uint64_t length = offset < object_size ?
+            std::min<uint64_t>(read.size, object_size - offset) : 0;
+          if (length == 0) {
+            bufs->clear();
+            if (ctx) {
+              ctx->complete(0);
+              ctx = nullptr;
+            }
+            continue;
+          }
           auto range = got.emap.get_containing_range(offset, length);
+          ceph_assert(range.first != range.second);
           uint64_t range_offset = range.first.get_off();
           uint64_t range_length = range.first.get_len();
-          ceph_assert(range.first != range.second);
           ceph_assert(range_offset <= offset);
           ldpp_dout(dpp, 20) << "offset: " << offset << dendl;
           ldpp_dout(dpp, 20) << "range offset: " << range_offset << dendl;
@@ -1370,7 +1384,8 @@ void ECBackend::objects_read_async(
          hoid,
          to_read,
          on_complete,
-         cct)));
+         cct,
+         object_size)));
 }
 
 bool ECBackend::ec_can_decode(const shard_id_set &available_shards) const {
