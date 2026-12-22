@@ -2,6 +2,10 @@
 Cloud Sync Module
 =================
 
+.. meta::
+   :description: The RGW cloud sync module settings for syncing a zone to an S3-compatible cloud, such as connections, ACL mappings and profiles, and the commands that create the zone and sync selected buckets.
+   :ceph-page-type: reference
+
 This module syncs zone data to a remote cloud service. The sync is unidirectional; data is not synced back from the
 remote zone. The goal of this module is to enable syncing data to multiple cloud providers. The currently supported
 cloud providers are those that are compatible with AWS (S3).

@@ -2,6 +2,10 @@
 UADK Acceleration for Compression
 ===============================================
 
+.. meta::
+   :description: Enable UADK hardware acceleration for zlib compression in Ceph: check the kernel for UACCE and SVA, build Ceph with UADK, and set uadk_compressor_enabled to true.
+   :ceph-page-type: procedure
+
 UADK is a framework that makes it possible for applications to access hardware
 accelerators in a unified, secure, and efficient way. UADK is comprised of
 UACCE, libwd, and many other algorithm libraries.

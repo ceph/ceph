@@ -4,6 +4,10 @@
 Full RGW Object Dedup
 =====================
 
+.. meta::
+   :description: The radosgw-admin dedup commands for full RGW object deduplication, whose experimental exec command can lose data, with filters, settings, skipped objects, processing steps and memory use.
+   :ceph-page-type: reference
+
 Full RGW object deduplication adds ``radosgw-admin`` commands to deduplicate
 RGW tail RADOS objects and to collect and report statistics.
 

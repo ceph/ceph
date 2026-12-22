@@ -2,6 +2,11 @@
 
 RGW Module
 ============
+
+.. meta::
+   :description: Bootstrap a Ceph Object Gateway (RGW) multisite realm, zonegroup and zone with the Manager rgw module, create a secondary zone from a realm token, and update root CA certificates.
+   :ceph-page-type: procedure
+
 The ``rgw`` module provides a simple interface to deploy RGW :ref:`multisite`.
 It helps with bootstrapping and configuring RGW realm, zonegroup and
 the different related entities.

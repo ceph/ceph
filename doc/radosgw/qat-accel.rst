@@ -2,6 +2,10 @@
 QAT Acceleration for Encryption and Compression
 ===============================================
 
+.. meta::
+   :description: Build Ceph with Intel QAT support and enable QAT acceleration for Ceph Object Gateway (RGW) encryption and zlib compression, with the in-tree QATlib or the out-of-tree QAT driver.
+   :ceph-page-type: procedure
+
 Intel QAT (QuickAssist Technology) can provide extended accelerated encryption
 and compression services by offloading the actual encryption and compression
 request(s) to the hardware QuickAssist accelerators, which are more efficient
