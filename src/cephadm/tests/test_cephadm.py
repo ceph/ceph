@@ -772,6 +772,14 @@ class TestCephAdm(object):
             ]
         }
 
+        # no repo digest: loaded from an archive, or in a read-only image store
+        out = """3bdf27275a2bd61cec8799f76e632e213470c7185504ab7b49f77dce9f53c743,[]"""
+        r = _cephadm.get_image_info_from_inspect(out, 'localhost/ceph:test')
+        assert r == {
+            'image_id': '3bdf27275a2bd61cec8799f76e632e213470c7185504ab7b49f77dce9f53c743',
+            'repo_digests': [],
+        }
+
 
     def test_dict_get(self):
         from cephadmlib.data_utils import dict_get

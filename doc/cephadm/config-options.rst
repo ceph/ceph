@@ -32,6 +32,7 @@ pins image names, and how cephadm runs containers.
 .. confval:: container_image_base
 .. confval:: default_registry
 .. confval:: use_repo_digest
+.. confval:: image_pull_policy
 .. confval:: registry_insecure
 .. confval:: container_init
 .. confval:: cgroups_split
