@@ -1,0 +1,11 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          PutBucketEncryption and GetBucketEncryption now support the
+          `BlockedEncryptionTypes` element. Blocking `SSE-C` on a bucket rejects new
+          SSE-C uploads with `403 AccessDenied` while leaving existing SSE-C objects
+          readable. Newly created buckets are unchanged by default. Enable the new
+          `rgw_s3_block_sse_c_by_default` option to block SSE-C on them instead,
+          matching the AWS behavior for new buckets.
