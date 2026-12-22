@@ -666,6 +666,11 @@ namespace rgw::notify {
 std::string topic_to_unique(const std::string& topic,
                             const std::string& notification);
 
+// a v1 notification is stored with a topic that it auto-generates, named by
+// topic_to_unique(), which delivers to the topic named by dest.arn_topic. any
+// other topic has its own name in dest.arn_topic
+bool is_auto_generated_topic(const rgw_pubsub_topic& topic);
+
 std::optional<rgw_pubsub_topic_filter> find_unique_topic(
     const rgw_pubsub_bucket_topics& bucket_topics,
     const std::string& notif_name);
