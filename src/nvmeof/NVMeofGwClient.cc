@@ -15,10 +15,23 @@
 #include "NVMeofGwClient.h"
 
 bool NVMeofGwClient::get_subsystems(subsystems_info& reply) {
-  get_subsystems_req request;
   ClientContext context;
+  return get_subsystems(reply, std::chrono::milliseconds(0), &context);
+}
 
-  Status status = stub_->get_subsystems(&context, request, &reply);
+bool NVMeofGwClient::get_subsystems(subsystems_info& reply,
+                                    std::chrono::milliseconds timeout,
+                                    ClientContext* context) {
+  get_subsystems_req request;
+  ClientContext local_context;
+  if (context == nullptr) {
+    context = &local_context;
+  }
+  if (timeout.count() > 0) {
+    context->set_deadline(std::chrono::system_clock::now() + timeout);
+  }
+
+  Status status = stub_->get_subsystems(context, request, &reply);
 
   return status.ok();
 }
