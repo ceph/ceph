@@ -1839,6 +1839,11 @@ void RocksDBStore::RocksDBTransactionImpl::rm_range_keys(const string &prefix,
                      << " enter prefix=" << prefix
                      << " start=" << pretty_binary_string(start)
 		     << " end=" << pretty_binary_string(end) << dendl;
+  if (start >= end) {
+    // Nothing is in this range, but RocksDB would fail the whole transaction
+    // for a DeleteRange with the end before the start
+    return;
+  }
   auto p_iter = db->cf_handles.find(prefix);
   uint64_t cnt = db->get_delete_range_threshold();
   if (wrote_under(prefix)) {

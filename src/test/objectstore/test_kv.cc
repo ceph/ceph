@@ -486,6 +486,32 @@ TEST_P(KVTest, ShardingRMRange) {
 }
 
 
+// Nothing is in such a range. RocksDB would refuse a DeleteRange for it.
+TEST_P(KVTest, RMRangeEndBeforeStart) {
+  if (string(GetParam()) == "rocksdb") {
+    ASSERT_EQ(0, db->create_and_open(cout, "O(7)="));
+  } else {
+    ASSERT_EQ(0, db->create_and_open(cout));
+  }
+  bufferlist value;
+  value.append("value");
+  // "O" is sharded, "prefix" is in the default column family
+  for (const string prefix : {"O", "prefix"}) {
+    KeyValueDB::Transaction t = db->get_transaction();
+    for (int i = 1; i < 10; ++i) {
+      t->set(prefix, "key" + stringify(i), value);
+    }
+    t->rm_range_keys(prefix, "key7", "key3");
+    t->rm_range_keys(prefix, "key5", "key5");
+    ASSERT_EQ(0, db->submit_transaction_sync(t));
+    for (int i = 1; i < 10; ++i) {
+      bufferlist bl;
+      EXPECT_EQ(0, db->get(prefix, "key" + stringify(i), &bl)) << prefix << i;
+    }
+  }
+  fini();
+}
+
 TEST_P(KVTest, ShardingRmKeysByPrefix) {
   if(string(GetParam()) != "rocksdb")
     return;
