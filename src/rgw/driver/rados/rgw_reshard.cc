@@ -1719,8 +1719,10 @@ int RGWReshard::process_entry(const cls_rgw_reshard_entry& entry,
       needs_resharding, &suggested_shard_count);
 
     // if we no longer need resharding or currently need to expand
-    // number of shards, drop this request
-    if (! needs_resharding || suggested_shard_count > current_shard_count) {
+    // number of shards, or if the bucket's minimum was raised above
+    // the queued number of shards, drop this request
+    if (! needs_resharding || suggested_shard_count > current_shard_count ||
+	entry.new_num_shards < min_layout_shards) {
       return clean_up("reshard reduction no longer appropriate");
     }
 
