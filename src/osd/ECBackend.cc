@@ -496,16 +496,29 @@ void ECBackend::handle_sub_write(
   tls.push_back(std::move(op.t));
   tls.push_back(std::move(localt));
   dout(20) << __func__ << " queue_transactions=";
-  Formatter *f = Formatter::create("json");
-  f->open_array_section("tls");
-  for (ObjectStore::Transaction t: tls) {
-    f->open_object_section("t");
-    t.dump(f);
-    f->close_section();
+  {
+    // a single op may carry thousands of omap keys; dumping such a
+    // transaction is slow enough to stall the OSD. Dump only the first
+    // ops, and the op and byte counts of any transaction cut short.
+    constexpr uint64_t max_dumped_ops = 10;
+    uint64_t ops_budget = max_dumped_ops;
+    JSONFormatter f;
+    {
+      Formatter::ArraySection tls_section{f, "tls"};
+      for (auto& t : tls) {
+        Formatter::ObjectSection t_section{f, "t"};
+        const uint64_t num_ops = t.get_num_ops();
+        const uint64_t dumped_ops = std::min(num_ops, ops_budget);
+        t.dump(&f, dumped_ops);
+        ops_budget -= dumped_ops;
+        if (dumped_ops < num_ops) {
+          f.dump_unsigned("num_ops", num_ops);
+          f.dump_unsigned("num_bytes", t.get_num_bytes());
+        }
+      }
+    }
+    f.flush(*_dout);
   }
-  f->close_section();
-  f->flush(*_dout);
-  delete f;
   *_dout << dendl;
   get_parent()->queue_transactions(tls, msg);
   dout(30) << __func__ << " missing after" << get_parent()->get_log().
