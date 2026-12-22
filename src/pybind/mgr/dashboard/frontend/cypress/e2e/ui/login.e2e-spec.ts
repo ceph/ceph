@@ -9,8 +9,11 @@ describe('Login page', () => {
   });
 
   it('should logout when clicking the button', () => {
+    cy.intercept('GET', '**/ui-api/standard_settings').as('settings');
     login.navigateTo();
     login.doLogin();
+    // Logging out while this request is pending makes it fail with 401
+    cy.wait('@settings', { requestTimeout: 30000 });
 
     login.doLogout();
   });
