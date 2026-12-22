@@ -275,6 +275,20 @@ public:
   C_IO_OFT_Save(OpenFileTable *t, uint64_t s, MDSContext *c) :
     oft(t), log_seq(s), fin(c) {}
   void finish(int r) {
+    auto delay = g_conf().get_val<std::chrono::milliseconds>(
+      "mds_delay_oft_commit_finish_for_testing");
+    if (unlikely(delay > 0ms) && r >= 0) {
+      auto oft = this->oft;
+      auto log_seq = this->log_seq;
+      auto fin = this->fin;
+      // mds->timer runs its events with mds_lock held, as here
+      oft->mds->timer.add_event_after(
+        std::chrono::duration<double>(delay).count(),
+        new LambdaContext([oft, log_seq, fin](int) {
+          oft->_commit_finish(0, log_seq, fin);
+        }));
+      return;
+    }
     oft->_commit_finish(r, log_seq, fin);
   }
   void print(ostream& out) const override {
