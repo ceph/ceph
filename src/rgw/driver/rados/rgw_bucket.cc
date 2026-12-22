@@ -1781,6 +1781,11 @@ static bool format_bucket_limit_entry(const DoutPrefixProvider *dpp,
 
   bool warn;
   stringstream ss;
+  // dynamic resharding allows versioned buckets only a third of the
+  // limit; see RGWRados::calculate_preferred_shards()
+  if (bucket.get_info().versioned() && safe_max_objs_per_shard >= 3) {
+    safe_max_objs_per_shard /= 3;
+  }
   const uint64_t fill_pct = safe_max_objs_per_shard
     ? objs_per_shard * 100 / safe_max_objs_per_shard
     : 0;
