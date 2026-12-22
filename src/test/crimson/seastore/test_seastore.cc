@@ -42,6 +42,13 @@ ghobject_t make_oid(int i) {
   return ret;
 }
 
+bufferlist make_bufferlist(size_t len) {
+  bufferptr ptr(len);
+  bufferlist bl;
+  bl.append(ptr);
+  return bl;
+}
+
 ghobject_t make_temp_oid(int i) {
   stringstream ss;
   ss << "temp_object_" << i;
@@ -714,6 +721,39 @@ struct seastore_test_t :
     ceph_assert(erased == 1);
   }
 
+  // One transaction for each key, so that leaf splits change the inner node
+  // in place.
+  void fill_multi_level_omap(object_state_t &obj, int num_keys) {
+    for (int i = 0; i < num_keys; i++) {
+      obj.set_omap(
+        *sharded_seastore, fmt::format("key{:04}", i), make_bufferlist(4000));
+    }
+  }
+
+  void check_omaps(std::vector<object_state_t> &objs) {
+    for (auto &obj : objs) {
+      EXPECT_EQ(obj.get_omaps(*sharded_seastore, std::string()), obj.omap);
+    }
+  }
+
+  void check_and_mutate_moved_omaps(std::vector<object_state_t> &objs) {
+    check_omaps(objs);
+    // Use the memory of the retired nodes again, then read the trees again.
+    auto other = object_state_t{coll_name, coll, make_oid(1000)};
+    other.touch(*sharded_seastore);
+    fill_multi_level_omap(other, 60);
+    check_omaps(objs);
+    for (auto &obj : objs) {
+      obj.set_omap(*sharded_seastore, "key0001", make_bufferlist(200));
+      // removals merge leaves
+      for (int i = 5; i < 35; i++) {
+        obj.rm_omap(*sharded_seastore, fmt::format("key{:04}", i));
+      }
+    }
+    check_omaps(objs);
+    other.remove(*sharded_seastore);
+  }
+
   void validate_objects() const {
     std::vector<ghobject_t> oids;
     for (auto& [oid, obj] : test_objects) {
@@ -1021,6 +1061,175 @@ TEST_P(seastore_test_t, collection_split_with_omap)
   });
 }
 
+// Moving an object moves each node of its omap tree to a new laddr: a clean
+// node by its paddr, a dirty node by a copy. The moved inner node must not
+// keep pointers to the old leaves, which are retired. Trees of different
+// sizes give all the combinations of clean and dirty nodes.
+TEST_P(seastore_test_t, collection_split_with_multi_level_omap)
+{
+  run_async([this] {
+    coll_t test_coll{spg_t{pg_t{1, 0}}};
+    coll_t test_coll2{spg_t{pg_t{17, 0}}};
+    auto src_coll = sharded_seastore->create_new_collection(test_coll).get();
+    {
+      CTransaction t;
+      t.create_collection(test_coll, 0);
+      do_transaction(std::move(t));
+    }
+    auto dst_coll = sharded_seastore->create_new_collection(test_coll2).get();
+    {
+      CTransaction t;
+      t.create_collection(test_coll2, 0);
+      do_transaction(std::move(t));
+    }
+
+    std::vector<object_state_t> src_objs;
+    for (int i = 0; i < 12; i++) {
+      auto &obj = src_objs.emplace_back(
+        object_state_t{test_coll, src_coll, make_oid(i)});
+      obj.touch(*sharded_seastore);
+      fill_multi_level_omap(obj, 40 + i * 3);
+    }
+
+    {
+      CTransaction t;
+      // bits=0 matches every object regardless of hash
+      t.split_collection(test_coll, 0, 0, test_coll2);
+      do_transaction(std::move(t));
+    }
+
+    std::vector<object_state_t> dst_objs;
+    for (auto &src : src_objs) {
+      auto &dst = dst_objs.emplace_back(
+        object_state_t{test_coll2, dst_coll, src.oid});
+      dst.omap = src.omap;
+    }
+    check_and_mutate_moved_omaps(dst_objs);
+  });
+}
+
+// The head shares its data with the clone, so the split first copies the
+// mappings of the object that needs copy-on-write, and then moves them. The
+// omap tree of that object moves two times in one transaction.
+TEST_P(seastore_test_t, collection_split_with_clone_and_multi_level_omap)
+{
+  run_async([this] {
+    for (bool clean : {false, true}) {
+      coll_t test_coll{spg_t{pg_t{clean ? 3u : 1u, 0}}};
+      coll_t test_coll2{spg_t{pg_t{clean ? 19u : 17u, 0}}};
+      auto src_coll = sharded_seastore->create_new_collection(test_coll).get();
+      {
+        CTransaction t;
+        t.create_collection(test_coll, 0);
+        do_transaction(std::move(t));
+      }
+      auto dst_coll = sharded_seastore->create_new_collection(test_coll2).get();
+      {
+        CTransaction t;
+        t.create_collection(test_coll2, 0);
+        do_transaction(std::move(t));
+      }
+
+      std::vector<object_state_t> src_objs;
+      for (int i = 0; i < 8; i++) {
+        auto head = object_state_t{test_coll, src_coll, make_oid(i)};
+        head.write(*sharded_seastore, 0, 4096, 'a');
+        fill_multi_level_omap(head, 40 + i * 4);
+        auto clone = head.clone(*sharded_seastore, 10);
+        clone.omap = head.omap;
+        src_objs.push_back(head);
+        src_objs.push_back(clone);
+      }
+
+      if (clean) {
+        // read the trees again from the device, so that all nodes are clean
+        restart();
+        coll = sharded_seastore->open_collection(coll_name).get();
+        dst_coll = sharded_seastore->open_collection(test_coll2).get();
+        ASSERT_TRUE(coll);
+        ASSERT_TRUE(dst_coll);
+      }
+
+      {
+        CTransaction t;
+        // bits=0 matches every object regardless of hash
+        t.split_collection(test_coll, 0, 0, test_coll2);
+        do_transaction(std::move(t));
+      }
+
+      std::vector<object_state_t> dst_objs;
+      for (auto &src : src_objs) {
+        auto &dst = dst_objs.emplace_back(
+          object_state_t{test_coll2, dst_coll, src.oid});
+        dst.contents = src.contents;
+        dst.omap = src.omap;
+        dst.read(*sharded_seastore, 0, 4096);
+      }
+      check_and_mutate_moved_omaps(dst_objs);
+    }
+  });
+}
+
+TEST_P(seastore_test_t, rename_with_multi_level_omap)
+{
+  run_async([this] {
+    std::vector<object_state_t> dst_objs;
+    for (int i = 0; i < 12; i++) {
+      auto src = object_state_t{coll_name, coll, make_oid(i)};
+      src.write(*sharded_seastore, 0, 4096, 'a');
+      fill_multi_level_omap(src, 40 + i * 3);
+      auto &dst = dst_objs.emplace_back(
+        object_state_t{coll_name, coll, make_oid(100 + i)});
+      src.rename(*sharded_seastore, dst);
+    }
+    check_and_mutate_moved_omaps(dst_objs);
+  });
+}
+
+// The transaction that moves the tree also changes it, so it must find the
+// moved nodes before they are committed.
+TEST_P(seastore_test_t, multi_level_omap_moved_and_mutated)
+{
+  run_async([this] {
+    for (bool clean : {false, true}) {
+      std::vector<object_state_t> srcs;
+      for (int i = 0; i < 6; i++) {
+        auto &src = srcs.emplace_back(
+          object_state_t{coll_name, coll, make_oid(i)});
+        src.write(*sharded_seastore, 0, 4096, 'a');
+        fill_multi_level_omap(src, 40 + i * 5);
+      }
+      if (clean) {
+        // read the trees again from the device, so that all nodes are clean
+        restart();
+        coll = sharded_seastore->open_collection(coll_name).get();
+        ASSERT_TRUE(coll);
+      }
+      std::vector<object_state_t> dsts;
+      for (int i = 0; i < 6; i++) {
+        auto &dst = dsts.emplace_back(
+          object_state_t{coll_name, coll, make_oid(100 + i)});
+        dst.omap = srcs[i].omap;
+        CTransaction t;
+        t.collection_move_rename(
+          coll_name, srcs[i].oid, coll_name, dst.oid);
+        dst.set_omap(t, "key0000", make_bufferlist(100));
+        dst.rm_omap(t, "key0020");
+        for (int k = 0; k < 20; k++) {
+          // split leaves of the moved tree
+          dst.set_omap(t, fmt::format("key0010_{:04}", k),
+                       make_bufferlist(4000));
+        }
+        do_transaction(std::move(t));
+      }
+      check_and_mutate_moved_omaps(dsts);
+      for (auto &dst : dsts) {
+        dst.remove(*sharded_seastore);
+      }
+    }
+  });
+}
+
 TEST_P(seastore_test_t, collection_merge)
 {
   run_async([this] {
@@ -1221,13 +1430,6 @@ TEST_P(seastore_test_t, list_objects_normal_only)
 TEST_P(seastore_test_t, list_objects_normal_overlap)
 {
   run_async([this] { test_list(5, 5, normal_list_cases); });
-}
-
-bufferlist make_bufferlist(size_t len) {
-  bufferptr ptr(len);
-  bufferlist bl;
-  bl.append(ptr);
-  return bl;
 }
 
 TEST_P(seastore_test_t, omap_test_simple)
