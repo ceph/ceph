@@ -721,6 +721,11 @@ options:
   type: bool
   level: advanced
   desc: allow setting directory export pins to particular ranks
+  long_desc: If this option is false, the MDS ignores the export pins
+    (ceph.dir.pin) and the ephemeral pins. The option does not apply to the
+    dirfrags of the root directory, because no operator can pin them. The
+    MDS moves them to the other ranks during a drain of rank 0, and back to
+    rank 0 when the drain is cleared, also if this option is false.
   default: true
   services:
   - mds
@@ -943,8 +948,8 @@ options:
     dirfrags of the root directory by size and by load, like other
     directories. If it is false, the balancer does not split or merge the
     root directory. The option has an effect only if the MDSMap has the
-    incompat feature "fragmented root directory". The "dirfrag split" and
-    "dirfrag merge" commands do not depend on it.
+    incompat feature "fragmented root directory". The drain of rank 0 and
+    the "dirfrag split" and "dirfrag merge" commands do not depend on it.
   default: true
   services:
   - mds

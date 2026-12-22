@@ -92,6 +92,14 @@ public:
   bool get_bal_export_pin() const {
     return bal_export_pin;
   }
+  /**
+   * Return true if the export pin of the inode applies. The option
+   * mds_bal_export_pin gates the export pins that an operator sets. The
+   * MDS sets the export pin of the root (see
+   * MDCache::get_root_export_pin()), and an operator cannot set one, so
+   * the option does not gate the pin of the root.
+   */
+  bool export_pin_enabled(const CInode *in) const;
   int64_t get_bal_merge_size() const {
     return bal_merge_size;
   }

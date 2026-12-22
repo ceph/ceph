@@ -5672,7 +5672,7 @@ void CInode::queue_export_pin(mds_rank_t export_pin)
 void CInode::maybe_export_pin(bool update)
 {
   auto&& balancer = mdcache->mds->balancer;
-  if (!balancer->get_bal_export_pin())
+  if (!balancer->export_pin_enabled(this))
     return;
   // the MDS sets the export pin of the root (see get_export_pin())
   if (!is_dir() || (!is_normal() && !is_root()))
@@ -5865,8 +5865,7 @@ charmap_md_t<mempool::mds_co::pool_allocator> const* CInode::get_charmap() const
 mds_rank_t CInode::get_export_pin(bool inherit) const
 {
   auto&& balancer = mdcache->mds->balancer;
-  auto export_pin = balancer->get_bal_export_pin();
-  if (!export_pin)
+  if (!balancer->export_pin_enabled(this))
     return MDS_RANK_NONE;
 
   /* The MDS sets the export pin of the root. The root does not give it to

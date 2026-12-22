@@ -211,10 +211,27 @@ void MDBalancer::handle_rank_mask(void)
   }
 }
 
+bool MDBalancer::export_pin_enabled(const CInode *in) const
+{
+  return bal_export_pin || in->is_root();
+}
+
 void MDBalancer::handle_export_pins(void)
 {
   const mds_rank_t max_mds = mds->mdsmap->get_max_mds();
   auto mdcache = mds->mdcache;
+
+  /* tick() calls this function on a rank with the active role, also when
+   * mds_bal_export_pin is false. Then both loops skip each inode other
+   * than the root (see export_pin_enabled()), and a skipped inode stays
+   * in the queue until its export pin applies. MDCache::shutdown_pass()
+   * calls this function on a rank that leaves (up:stopping, or
+   * up:draining of a rank other than 0). That rank does not skip an
+   * inode: with the option false, get_export_pin() gives MDS_RANK_NONE
+   * for an inode other than the root, so the loops clear its aux
+   * subtrees and its ephemeral pin flags, and take it off the queue.
+   */
+  const bool leaving = mds->is_leaving();
 
   auto &q = mdcache->export_pin_queue;
   auto it = q.begin();
@@ -223,6 +240,9 @@ void MDBalancer::handle_export_pins(void)
     auto cur = it++;
     CInode *in = *cur;
     ceph_assert(in->is_dir());
+
+    if (!leaving && !export_pin_enabled(in))
+      continue;
 
     mds_rank_t export_pin = in->get_export_pin(false);
     // the root gets no MDS_RANK_MASK (see CInode::maybe_export_pin())
@@ -330,10 +350,28 @@ void MDBalancer::handle_export_pins(void)
   }
 
   for (auto &cd : authsubs) {
+    if (!leaving && !export_pin_enabled(cd->inode))
+      continue;
     mds_rank_t export_pin = cd->inode->get_export_pin();
     cd->inode->check_pin_policy(export_pin);
 
     if (export_pin == MDS_RANK_EPHEMERAL_DIST) {
+      /* While the root rank drains, split each dirfrag of the root to
+       * get_ephemeral_dist_frag_bits() bits first, and then export it.
+       * Do not export a dirfrag of the root with fewer bits: queue the
+       * root, and the first loop splits the dirfrag on a later call.
+       * Only a rank with the active role splits, also the root rank in
+       * up:draining. A rank that leaves exports the dirfrag to the rank of
+       * its hash, and that rank splits it. Else the rank keeps the dirfrag
+       * and never finishes, for example when max_mds grows during its
+       * drain.
+       */
+      if (cd->inode->is_root() && mds->has_active_role() &&
+          cd->get_frag().bits() < mdcache->get_ephemeral_dist_frag_bits()) {
+        dout(20) << "split before export " << *cd << dendl;
+        cd->inode->queue_export_pin(MDS_RANK_EPHEMERAL_DIST);
+        continue;
+      }
       export_pin = mdcache->hash_into_rank_bucket(cd->ino(), cd->get_frag());
     } else if (export_pin == MDS_RANK_EPHEMERAL_RAND) {
       export_pin = mdcache->hash_into_rank_bucket(cd->ino());
@@ -355,10 +393,14 @@ void MDBalancer::tick()
   bool balance_automate = mds->mdsmap->allows_balance_automate();
   time now = clock::now();
 
-  if (bal_export_pin) {
-    handle_export_pins();
+  /* mds_bal_export_pin does not gate the export pin of the root (see
+   * export_pin_enabled()). On this rank with the active role,
+   * handle_export_pins() skips the other inodes when the option is false.
+   * A rank that leaves runs it from MDCache::shutdown_pass().
+   */
+  handle_export_pins();
+  if (bal_export_pin)
     handle_rank_mask();
-  }
 
   // sample?
   if (chrono::duration<double>(now-last_sample).count() >
