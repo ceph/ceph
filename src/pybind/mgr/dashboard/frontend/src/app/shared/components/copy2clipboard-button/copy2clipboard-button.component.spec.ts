@@ -81,4 +81,63 @@ describe('Copy2ClipboardButtonComponent', () => {
       ]);
     });
   });
+
+  describe('disabled input', () => {
+    it('should default disabled to false', () => {
+      component = new Copy2ClipboardButtonComponent(null);
+      expect(component.disabled).toBe(false);
+    });
+  });
+
+  describe('getText', () => {
+    let textarea: HTMLTextAreaElement;
+    let input: HTMLInputElement;
+    let div: HTMLDivElement;
+
+    beforeEach(() => {
+      component = new Copy2ClipboardButtonComponent(TestBed.inject(NotificationService));
+    });
+
+    afterEach(() => {
+      textarea?.remove();
+      input?.remove();
+      div?.remove();
+    });
+
+    it('should extract value from HTMLTextAreaElement', () => {
+      textarea = document.createElement('textarea');
+      textarea.id = 'copy-source-token';
+      textarea.value = 'secret-token';
+      textarea.textContent = '\n          ';
+      document.body.appendChild(textarea);
+      (component as any).source = textarea.id;
+
+      expect((component as any).getText()).toBe('secret-token');
+    });
+
+    it('should extract value from HTMLInputElement', () => {
+      input = document.createElement('input');
+      input.id = 'copy-source-input';
+      input.value = 'input-token';
+      document.body.appendChild(input);
+      (component as any).source = input.id;
+
+      expect((component as any).getText()).toBe('input-token');
+    });
+
+    it('should extract textContent from other elements', () => {
+      div = document.createElement('div');
+      div.id = 'copy-source-div';
+      div.textContent = 'div content';
+      document.body.appendChild(div);
+      (component as any).source = div.id;
+
+      expect((component as any).getText()).toBe('div content');
+    });
+
+    it('should return empty string if element is not found', () => {
+      (component as any).source = 'non-existent-id';
+      expect((component as any).getText()).toBe('');
+    });
+  });
 });
