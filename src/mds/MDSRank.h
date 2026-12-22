@@ -283,6 +283,11 @@ class MDSRank {
     void respawn();
     // <<<
 
+    /* Cancel the pending short pass of a stop (see
+     * shutdown_tick()). Call it with mds_lock held.
+     */
+    void cancel_shutdown_tick();
+
     /**
      * Call this periodically if inside a potentially long running piece
      * of code while holding the mds_lock
@@ -588,6 +593,14 @@ class MDSRank {
     void active_start();
     void stopping_start();
     void stopping_done();
+    /* Run MDCache::shutdown_pass(). Finish the stop when it
+     * returns true and the purge queue is empty. tick() calls it with
+     * from_tick true. After the subtrees and the strays left the rank,
+     * also run the next call after SHUTDOWN_TICK_INTERVAL seconds, not
+     * only on the next tick. Rank 0 exports nothing, so all passes of a
+     * stop of rank 0 use the short interval.
+     */
+    void shutdown_tick(bool from_tick);
 
     void validate_sessions();
 
@@ -695,6 +708,10 @@ private:
     boost::asio::io_context& ioc;
 
     std::atomic_bool m_is_active = false; /* accessed outside mds_lock */
+
+    // seconds between the last passes of a stop
+    static constexpr double SHUTDOWN_TICK_INTERVAL = 0.5;
+    Context *shutdown_tick_event = nullptr;
 
     mutable std::mutex qtine_mutex;
     std::unordered_map<inodeno_t, std::shared_ptr<QuarantineTracker>> qtine_ops;

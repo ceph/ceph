@@ -788,33 +788,68 @@ void MDSRankDispatcher::tick()
 
   // shut down?
   if (is_stopping()) {
-    if (mdcache->shutdown_pass()) {
-      uint64_t pq_progress = 0 ;
-      uint64_t pq_total = 0;
-      size_t pq_in_flight = 0;
-      if (!purge_queue.drain(&pq_progress, &pq_total, &pq_in_flight)) {
-        dout(5) << "shutdown_pass=true, but still waiting for purge queue"
-                << dendl;
-        // This takes unbounded time, so we must indicate progress
-        // to the administrator: we do it in a slightly imperfect way
-        // by sending periodic (tick frequency) clog messages while
-        // in this state.
-        clog->info() << "MDS rank " << whoami << " waiting for purge queue ("
-          << std::dec << pq_progress << "/" << pq_total << " " << pq_in_flight
-          << " files purging" << ")";
-      } else {
-        dout(5) << "shutdown_pass=true, finished w/ shutdown, moving to "
-                   "down:stopped" << dendl;
-        stopping_done();
-      }
-    }
-    else {
-      dout(5) << "shutdown_pass=false" << dendl;
-    }
+    shutdown_tick(true);
   }
 
   // Expose ourselves to Beacon to update health indicators
   beacon.notify_health(this);
+}
+
+void MDSRank::shutdown_tick(bool from_tick)
+{
+  if (!mdcache->shutdown_pass(from_tick)) {
+    dout(5) << "shutdown_pass=false" << dendl;
+  } else {
+    uint64_t pq_progress = 0 ;
+    uint64_t pq_total = 0;
+    size_t pq_in_flight = 0;
+    if (!purge_queue.drain(&pq_progress, &pq_total, &pq_in_flight)) {
+      dout(5) << "shutdown_pass=true, but still waiting for purge queue"
+              << dendl;
+      // This takes unbounded time, so we must indicate progress
+      // to the administrator: we do it in a slightly imperfect way
+      // by sending periodic (tick frequency) clog messages while
+      // in this state.
+      if (from_tick) {
+        clog->info() << "MDS rank " << whoami << " waiting for purge queue ("
+          << std::dec << pq_progress << "/" << pq_total << " " << pq_in_flight
+          << " files purging" << ")";
+      }
+    } else {
+      dout(5) << "shutdown_pass=true, finished w/ shutdown, moving to "
+                 "down:stopped" << dendl;
+      stopping_done();
+      return;
+    }
+  }
+
+  /* After the subtrees and the strays left the rank, the remaining steps
+   * of MDCache::shutdown_pass() close the client sessions, trim the log
+   * and empty the cache. Each step waits for I/O that usually takes much
+   * less time than a tick. A client that wants to open a session with
+   * this rank waits until the MDSMap shows the rank down. Thus do not
+   * wait for the next tick: run the next pass after a short delay.
+   */
+  if (mdcache->is_shutdown_exported() && !shutdown_tick_event) {
+    shutdown_tick_event = timer.add_event_after(
+      SHUTDOWN_TICK_INTERVAL,
+      new LambdaContext([this](int) {
+        shutdown_tick_event = nullptr;
+        // tick() does no work while the connection to the monitors is laggy
+        if (is_stopping() && !beacon.is_laggy()) {
+          shutdown_tick(false);
+        }
+      }));
+  }
+}
+
+void MDSRank::cancel_shutdown_tick()
+{
+  ceph_assert(ceph_mutex_is_locked_by_me(mds_lock));
+  if (shutdown_tick_event) {
+    timer.cancel_event(shutdown_tick_event);
+    shutdown_tick_event = nullptr;
+  }
 }
 
 void MDSRankDispatcher::shutdown()
