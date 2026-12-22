@@ -556,6 +556,12 @@ void CDir::remove_dentry(CDentry *dn)
     mdcache->bottom_lru.lru_remove(dn);
   else
     mdcache->lru.lru_remove(dn);
+
+  /* A stray dentry can wait for a delayed evaluation (see
+   * StrayManager::queue_delayed()), also after it became null.
+   */
+  if (dn->item_stray.is_on_list())
+    mdcache->dequeue_delayed_stray(dn);
   delete dn;
 
   // unpin?
