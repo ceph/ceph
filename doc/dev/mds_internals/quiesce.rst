@@ -119,3 +119,33 @@ that would invalidate the guarantees of the reportedly "quiesced" tree. To
 avoid this, importer MDS will skip discovery of the root inode for an import if
 it encounters a directory inode that is quiesced. If skipped, the rank
 will send a NAK message back to the exporter which will abort the export.
+
+
+Exports and Fragment Operations Above the Quiesce Root
+------------------------------------------------------
+
+A ``quiesce_path`` request keeps an rdlock and an auth pin on each dentry of
+its path, from the root directory to the quiesce root, until the request
+ends. The request ends when the quiesce set is released, canceled, expired,
+or timed out, when the set fails, or when the op is killed. Thus a dirfrag on
+this path cannot freeze. An export or a fragment operation (a split or a
+merge) of such a dirfrag would stay in the freezing state until the release.
+While a dirfrag freezes, the requests that need an auth pin in it wait too,
+also the requests outside the quiesce root.
+
+The rules of ``quiesce_inode`` apply only to the dirfrags at and below the
+quiesce root. For the dirfrags above the root, the MDS keeps the root inode of
+each live ``quiesce_path`` request. ``MDCache::is_on_quiesce_path()`` tells if
+a dirfrag is on the path of such a root:
+
+- ``Migrator::export_dir()`` does not export such a dirfrag.
+- ``MDCache::can_fragment()`` refuses a split or a merge of such a dirfrag.
+- When a ``quiesce_path`` request finds its root,
+  ``MDCache::quiesce_overdrive_path()`` cancels each export and each fragment
+  operation that is not frozen yet and that freezes a dirfrag of the path.
+
+An export of a dirfrag that is not on the path continues. A refused operation
+can start again after the release: the balancer tries an export pin again on
+each tick, and it splits or merges a directory again when the directory gets
+new hits. The quiesce of a quarantine holds no auth pins, so it does not stop
+these operations.
