@@ -8320,6 +8320,9 @@ bool MDCache::shutdown_pass()
     return true;
   }
 
+  // journal queued client range removals; they hold auth pins
+  mds->locker->flush_client_range_trims();
+
   // empty stray dir
   bool strays_all_exported = shutdown_export_strays();
 

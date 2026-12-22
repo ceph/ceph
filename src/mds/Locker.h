@@ -66,6 +66,10 @@ public:
   void handle_lock(const cref_t<MLock> &m);
 
   void tick();
+  void handle_conf_change(const std::set<std::string>& changed);
+
+  // journal the client writeable range removals collected so far
+  void flush_client_range_trims();
 
   bool nudge_log(SimpleLock *lock);
 
@@ -299,6 +303,16 @@ private:
   friend class C_Locker_ScatterWB;
   friend class LockerContext;
   friend class LockerLogContext;
+  friend class C_Locker_RangeTrimFinish;
+
+  // inodes and the clients whose writeable range was removed from them
+  using range_trim_vec = std::vector<std::pair<CInode*, std::vector<client_t>>>;
+
+  void queue_client_range_trim(CInode *in, client_t client);
+  void schedule_client_range_trims(double delay, bool flush_log);
+  bool is_client_range_trim_pending(CInode *in, client_t client) const;
+  void client_range_trim_finish(MutationRef& mut, const range_trim_vec& queued,
+				const std::set<CInode*>& trimmed);
 
   void handle_quiesce_failure(const MDRequestRef& mdr, std::string_view& marker);
 
@@ -311,6 +325,16 @@ private:
   MDSRank *mds;
   MDCache *mdcache;
   xlist<ScatterLock*> updated_filelocks;
+
+  // Client writeable range removals not journaled yet.  The mutation holds
+  // a pin, an auth pin and a filelock wrlock on each inode until its
+  // removals are journaled.
+  uint64_t range_trim_batch;
+  double range_trim_delay;
+  MutationRef range_trim_mut;
+  std::map<CInode*, std::set<client_t>> pending_range_trims;
+  size_t num_pending_range_trims = 0;
+  Context *range_trim_timer = nullptr;
 
   // cap messages held back by should_defer_client_caps_for_snap(), in
   // arrival order
