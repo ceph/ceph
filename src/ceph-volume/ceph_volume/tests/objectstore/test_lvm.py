@@ -436,6 +436,68 @@ class TestLvm:
                       lv_uuid='fake-db-uuid')]
         assert self.lvm.get_osd_device_path(lvs, 'db') == '/fake-db-path'
 
+    @patch('ceph_volume.objectstore.lvm.encryption_utils.luks_open')
+    def test_get_osd_device_path_lv_db_cleartext_when_block_encrypted(self, m_luks_open):
+        lvs = [Volume(lv_name='lv_foo-block',
+                      lv_path='/fake-block-path',
+                      vg_name='vg_foo',
+                      lv_tags='ceph.type=block,ceph.block_uuid=fake-block-uuid,ceph.db_uuid=fake-db-uuid,ceph.encrypted=1',
+                      lv_uuid='fake-block-uuid'),
+               Volume(lv_name='lv_foo-db',
+                      lv_path='/fake-db-path',
+                      vg_name='vg_foo_db',
+                      lv_tags='ceph.type=db,ceph.db_uuid=fake-db-uuid,ceph.encrypted=0',
+                      lv_uuid='fake-db-uuid')]
+        assert self.lvm.get_osd_device_path(lvs, 'db') == '/fake-db-path'
+        m_luks_open.assert_not_called()
+
+    @patch('ceph_volume.objectstore.lvm.encryption_utils.luks_open')
+    def test_get_osd_device_path_lv_wal_cleartext_when_block_encrypted(self, m_luks_open):
+        lvs = [Volume(lv_name='lv_foo-block',
+                      lv_path='/fake-block-path',
+                      vg_name='vg_foo',
+                      lv_tags='ceph.type=block,ceph.block_uuid=fake-block-uuid,ceph.wal_uuid=fake-wal-uuid,ceph.encrypted=1',
+                      lv_uuid='fake-block-uuid'),
+               Volume(lv_name='lv_foo-wal',
+                      lv_path='/fake-wal-path',
+                      vg_name='vg_foo_wal',
+                      lv_tags='ceph.type=wal,ceph.wal_uuid=fake-wal-uuid,ceph.encrypted=0',
+                      lv_uuid='fake-wal-uuid')]
+        assert self.lvm.get_osd_device_path(lvs, 'wal') == '/fake-wal-path'
+        m_luks_open.assert_not_called()
+
+    @patch('ceph_volume.objectstore.lvm.encryption_utils.luks_open')
+    def test_get_osd_device_path_lv_db_missing_tag_follows_block(self, m_luks_open):
+        lvs = [Volume(lv_name='lv_foo-block',
+                      lv_path='/fake-block-path',
+                      vg_name='vg_foo',
+                      lv_tags='ceph.type=block,ceph.block_uuid=fake-block-uuid,ceph.db_uuid=fake-db-uuid,ceph.encrypted=1',
+                      lv_uuid='fake-block-uuid'),
+               Volume(lv_name='lv_foo-db',
+                      lv_path='/fake-db-path',
+                      vg_name='vg_foo_db',
+                      lv_tags='ceph.type=db,ceph.db_uuid=fake-db-uuid',
+                      lv_uuid='fake-db-uuid')]
+        assert self.lvm.get_osd_device_path(lvs, 'db', dmcrypt_secret='secret') == '/dev/mapper/fake-db-uuid'
+        m_luks_open.assert_called_once_with(
+            'secret', '/fake-db-path', 'fake-db-uuid', with_tpm=self.lvm.with_tpm)
+
+    @patch('ceph_volume.objectstore.lvm.encryption_utils.luks_open')
+    def test_get_osd_device_path_lv_db_encrypted_when_block_cleartext(self, m_luks_open):
+        lvs = [Volume(lv_name='lv_foo-block',
+                      lv_path='/fake-block-path',
+                      vg_name='vg_foo',
+                      lv_tags='ceph.type=block,ceph.block_uuid=fake-block-uuid,ceph.db_uuid=fake-db-uuid,ceph.encrypted=0',
+                      lv_uuid='fake-block-uuid'),
+               Volume(lv_name='lv_foo-db',
+                      lv_path='/fake-db-path',
+                      vg_name='vg_foo_db',
+                      lv_tags='ceph.type=db,ceph.db_uuid=fake-db-uuid,ceph.encrypted=1',
+                      lv_uuid='fake-db-uuid')]
+        assert self.lvm.get_osd_device_path(lvs, 'db', dmcrypt_secret='secret') == '/dev/mapper/fake-db-uuid'
+        m_luks_open.assert_called_once_with(
+            'secret', '/fake-db-path', 'fake-db-uuid', with_tpm=self.lvm.with_tpm)
+
     def test_get_osd_device_path_no_device_uuid(self):
         lvs = [Volume(lv_name='lv_foo-block',
                       lv_path='/fake-block-path',
@@ -563,6 +625,57 @@ class TestLvm:
                                       {'args': (['systemctl', 'start', 'ceph-osd@0'],),
                                       'kwargs': {}}]
         assert m_success.mock_calls == [call('ceph-volume lvm activate successful for osd ID: 0')]
+
+    @patch('ceph_volume.objectstore.lvm.encryption_utils.write_lockbox_keyring', MagicMock())
+    @patch('ceph_volume.objectstore.lvm.encryption_utils.get_dmcrypt_key', MagicMock())
+    @patch('ceph_volume.objectstore.lvm.prepare_utils.create_osd_path')
+    @patch('ceph_volume.terminal.success')
+    def test__activate_encrypted_block_cleartext_db_wal(self,
+                                                        m_success, m_create_osd_path,
+                                                        monkeypatch, fake_run, fake_call,
+                                                        conf_ceph_stub, patch_udevdata):
+        conf_ceph_stub('[global]\nfsid=asdf-lkjh')
+        monkeypatch.setattr(system, 'chown', lambda path: 0)
+        monkeypatch.setattr('ceph_volume.configuration.load', lambda: None)
+        monkeypatch.setattr('ceph_volume.util.system.path_is_mounted', lambda path: False)
+        monkeypatch.setattr('ceph_volume.util.disk.has_holders', lambda path: False)
+        m_create_osd_path.return_value = MagicMock()
+        m_success.return_value = MagicMock()
+        lvs = [Volume(lv_name='lv_foo-block',
+                      lv_path='/fake-block-path',
+                      vg_name='vg_foo',
+                      lv_tags='ceph.type=block,ceph.db_uuid=fake-db-uuid,ceph.block_uuid=fake-block-uuid,ceph.wal_uuid=fake-wal-uuid,ceph.osd_id=0,ceph.osd_fsid=abcd,ceph.cluster_name=ceph,ceph.encrypted=1,ceph.cephx_lockbox_secret=abcd',
+                      lv_uuid='fake-block-uuid'),
+               Volume(lv_name='lv_foo-db',
+                      lv_path='/fake-db-path',
+                      vg_name='vg_foo_db',
+                      lv_tags='ceph.type=db,ceph.db_uuid=fake-db-uuid,ceph.block_uuid=fake-block-uuid,ceph.wal_uuid=fake-wal-uuid,ceph.osd_id=0,ceph.osd_fsid=abcd,ceph.cluster_name=ceph,ceph.encrypted=0,ceph.cephx_lockbox_secret=abcd',
+                      lv_uuid='fake-db-uuid'),
+               Volume(lv_name='lv_foo-wal',
+                      lv_path='/fake-wal-path',
+                      vg_name='vg_foo_wal',
+                      lv_tags='ceph.type=wal,ceph.block_uuid=fake-block-uuid,ceph.wal_uuid=fake-wal-uuid,ceph.db_uuid=fake-db-uuid,ceph.osd_id=0,ceph.osd_fsid=abcd,ceph.cluster_name=ceph,ceph.encrypted=0,ceph.cephx_lockbox_secret=abcd',
+                      lv_uuid='fake-wal-uuid')]
+        self.lvm._activate(lvs)
+        assert fake_run.calls == [{'args': (['ceph-bluestore-tool', '--cluster=ceph',
+                                              'prime-osd-dir', '--dev', '/dev/mapper/fake-block-uuid',
+                                              '--path', '/var/lib/ceph/osd/ceph-0', '--no-mon-config'],),
+                                    'kwargs': {}},
+                                   {'args': (['ln', '-snf', '/dev/mapper/fake-block-uuid',
+                                              '/var/lib/ceph/osd/ceph-0/block'],),
+                                    'kwargs': {}},
+                                   {'args': (['ln', '-snf', '/fake-db-path',
+                                              '/var/lib/ceph/osd/ceph-0/block.db'],),
+                                    'kwargs': {}},
+                                   {'args': (['ln', '-snf', '/fake-wal-path',
+                                              '/var/lib/ceph/osd/ceph-0/block.wal'],),
+                                    'kwargs': {}},
+                                   {'args': (['systemctl', 'enable', 'ceph-volume@lvm-0-abcd'],),
+                                    'kwargs': {}},
+                                   {'args': (['systemctl', 'enable', '--runtime', 'ceph-osd@0'],),
+                                    'kwargs': {}},
+                                   {'args': (['systemctl', 'start', 'ceph-osd@0'],),
+                                    'kwargs': {}}]
 
     @patch('ceph_volume.systemd.systemctl.osd_is_active', return_value=False)
     def test_activate_all(self,

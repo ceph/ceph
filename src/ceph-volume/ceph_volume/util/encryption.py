@@ -208,6 +208,19 @@ def dmsetup_remove(mapper_name: str = '', skip_path_check: bool = False, **kwarg
     process.run(['dmsetup', 'remove', mapper_name], **kwargs)
 
 
+def lv_tag_is_encrypted(tags: Dict[str, Any], fallback: bool) -> bool:
+    """Whether an LV's ``ceph.encrypted`` tag says to open it with LUKS.
+
+    The tag is stored on each logical volume. When it is missing, ``fallback``
+    (the block LV) is used so OSDs that only tagged the data device still open
+    every dmcrypt device. An explicit ``0`` on a db or wal LV stays cleartext
+    even when the data LV is encrypted.
+    """
+    if 'ceph.encrypted' not in tags:
+        return fallback
+    return str(tags['ceph.encrypted']) == '1'
+
+
 def luks_open(key: str,
               device: str,
               mapping: str,
