@@ -75,26 +75,29 @@ void ECRecoveryBackend::commit_txn_send_replies(
   ceph::os::Transaction&& txn,
   std::map<int, MOSDPGPushReply*> replies)
 {
-  std::ignore = crimson::os::with_store_do_transaction(
+  std::ignore = do_commit_txn_send_replies(std::move(txn), std::move(replies));
+}
+
+seastar::future<> ECRecoveryBackend::do_commit_txn_send_replies(
+  ceph::os::Transaction txn,
+  std::map<int, MOSDPGPushReply*> replies)
+{
+  co_await crimson::os::with_store_do_transaction(
     shard_services.get_store(pg.get_store_index()),
     crimson::osd::RecoveryBackend::coll,
-    std::move(txn)
-  ).then([replies=std::move(replies), this]() mutable {
-    if (auto msgit = replies.find(get_parent()->whoami_shard().osd);
-        msgit != std::end(replies)) {
-      std::ignore = handle_push_reply(Ref<MOSDPGPushReply>{msgit->second});
-      replies.erase(msgit);
-    }
-    // A plain loop: seastar::do_for_each() moves on in a later task when the
-    // reactor needs to preempt, and would then go on with iterators into
-    // replies, which goes with this lambda when it returns.
-    for (auto& [osd, msg] : replies) {
-      std::ignore = pg.get_shard_services().send_to_osd(
-        osd,
-        MessageURef{msg},
-        pg.get_osdmap_epoch());
-    }
-  });
+    std::move(txn));
+  if (auto msgit = replies.find(get_parent()->whoami_shard().osd);
+      msgit != std::end(replies)) {
+    std::ignore = handle_push_reply(Ref<MOSDPGPushReply>{msgit->second});
+    replies.erase(msgit);
+  }
+  // all in a plain loop, as PG::send_message_osd_cluster() does
+  for (auto& [osd, msg] : replies) {
+    std::ignore = pg.get_shard_services().send_to_osd(
+      osd,
+      MessageURef{msg},
+      pg.get_osdmap_epoch());
+  }
 }
 
 void ECRecoveryBackend::maybe_load_obc(

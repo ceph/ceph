@@ -103,7 +103,7 @@ private:
     ECSubWrite&& op,
     ECListener& pg,
     std::optional<ceph::os::Transaction> &&snap_txn);
-  // the primary's own sub-write
+  // the primary's own sub-write, and its reply to itself
   write_iertr::future<> handle_local_sub_write(
     pg_shard_t from,
     ECSubWrite &op,
