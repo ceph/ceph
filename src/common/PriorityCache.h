@@ -17,6 +17,7 @@
 #define CEPH_PRIORITY_CACHE_H
 
 #include <stdint.h>
+#include <chrono>
 #include <string>
 #include <vector>
 #include <memory>
@@ -62,6 +63,61 @@ namespace PriorityCache {
   };
 
   int64_t get_chunk(uint64_t usage, uint64_t total_bytes);
+
+  /* How tune_memory() gives free heap memory back to the OS.
+   *
+   * With free_reserve_ratio and max_bytes both zero (the default) all free
+   * memory is released in a single call each time, which holds the
+   * allocator's page heap lock for the whole release.
+   *
+   * Otherwise free memory is kept for reuse while there is room for it
+   * below the memory target, and released once the memory in use gets
+   * close to the target:
+   *
+   *   max_free_kept = min(free_reserve_ratio * target, MAX_FREE_RESERVE)
+   *   free_to_keep  = min(target - in_use - max_free_kept, max_free_kept)
+   *
+   * (0 when the first term is negative), where in_use is mapped memory
+   * minus free memory.  The second term keeps
+   * a margin below the target that free memory may not fill, so that the
+   * cache autotuner, which grows the caches only while mapped memory is
+   * below the target, keeps growing them into that space.  An OSD whose
+   * caches have grown to the target therefore keeps no free memory.
+   *
+   * Free memory above free_to_keep is released, at most max_bytes per call
+   * (0 means no limit) unless mapped memory is above the target, in which
+   * case at least the excess is released.  The release is done in
+   * chunk_bytes pieces (0 means one piece, otherwise at least
+   * MIN_RELEASE_CHUNK) with a pause between pieces so that other threads can
+   * take the lock.  The allocator releases whole free spans, so a free span
+   * larger than a piece is still released, under the lock, at once.
+   * release_all_at_once() mode ignores chunk_bytes and pause; to release all
+   * free memory in pieces, set free_reserve_ratio to 0 and max_bytes to a
+   * large value.
+   */
+  constexpr uint64_t MIN_RELEASE_CHUNK = 1ull << 20;
+  constexpr uint64_t MAX_FREE_RESERVE = 512ull << 20;
+
+  struct HeapReleaseParams {
+    double free_reserve_ratio = 0;
+    uint64_t max_bytes = 0;
+    uint64_t chunk_bytes = 0;
+    std::chrono::microseconds pause{0};
+
+    bool release_all_at_once() const {
+      return free_reserve_ratio <= 0 && max_bytes == 0;
+    }
+  };
+
+  // Free memory to leave unreleased, given the memory in use (mapped minus
+  // free).
+  uint64_t get_free_to_keep(const HeapReleaseParams& params, uint64_t target,
+                            uint64_t in_use);
+
+  // Bytes to ask the allocator to release this time.
+  uint64_t get_bytes_to_release(const HeapReleaseParams& params,
+                                uint64_t target, uint64_t mapped,
+                                uint64_t free_bytes, uint64_t free_to_keep);
 
   struct PriCache {
     virtual ~PriCache();
@@ -131,9 +187,13 @@ namespace PriorityCache {
     uint64_t tuned_mem = 0;
     bool reserve_extra;
     std::string name;
+    HeapReleaseParams release_params;
+
+    void release_free_memory();
   public:
     Manager(CephContext *c, uint64_t min, uint64_t max, uint64_t target,
-            bool reserve_extra, const std::string& name = std::string());
+            bool reserve_extra, const std::string& name = std::string(),
+            const HeapReleaseParams& release_params = HeapReleaseParams());
     ~Manager();
     void set_min_memory(uint64_t min) {
       min_mem = min;
@@ -143,6 +203,9 @@ namespace PriorityCache {
     }
     void set_target_memory(uint64_t target) {
       target_mem = target;
+    }
+    void set_heap_release_params(const HeapReleaseParams& p) {
+      release_params = p;
     }
     uint64_t get_tuned_mem() const {
       return tuned_mem;
