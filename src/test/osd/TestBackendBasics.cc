@@ -560,6 +560,82 @@ TEST_P(TestBackendBasics, TruncateGrowWithSuspendedReads)
   delete_object(obj);
 }
 
+// An object is deleted and made again in one transaction, as RGW does when it
+// replaces one, while a write to it waits for its reads. The object is then in
+// the extent cache, with the size that it had before.
+TEST_P(TestBackendBasics, ReplaceWithWriteInFlight)
+{
+  const auto& backend_config = GetParam().backend;
+
+  if (backend_config.pool_type != EC) {
+    GTEST_SKIP() << "Test only applies to EC backends";
+  }
+
+  const uint64_t stripe_width = get_stripe_width();
+  const uint64_t chunk_size = stripe_unit;
+  const std::string obj = "replace_" + backend_config.label;
+  const std::string new_data(chunk_size + 100, 'N');
+
+  ASSERT_EQ(0, create_and_write(obj, std::string(stripe_width * 2, 'A')));
+
+  // Flush extent cache.
+  {
+    auto new_osdmap = std::make_shared<OSDMap>();
+    new_osdmap->deepish_copy_from(*osdmap);
+    new_osdmap->inc_epoch();
+    update_osdmap(new_osdmap);
+  }
+
+  // Not a whole stripe: it has to read first
+  write(obj, 100, std::string(chunk_size, 'B'), stripe_width * 2, false);
+
+  ASSERT_EQ(-EINPROGRESS, run_primary_op(
+    [this, obj, new_data](std::shared_ptr<int> result) {
+      const hobject_t hoid = make_test_object(obj);
+      auto pg_t = std::make_unique<PGTransaction>();
+      ObjectContextRef obc = get_object_context(hoid, false);
+      pg_t->obc_map[hoid] = obc;
+      get_test_pg()->outstanding_writes[hoid]++;
+
+      // What [DELETE, CREATE, WRITEFULL] becomes on an EC pool
+      bufferlist bl;
+      bl.append(new_data);
+      pg_t->remove(hoid);
+      pg_t->create(hoid);
+      pg_t->truncate(hoid, 0);
+      pg_t->write(hoid, 0, bl.length(), bl);
+
+      const eversion_t at_version = get_next_version();
+      object_info_t new_oi(hoid);
+      new_oi.version = at_version;
+      new_oi.prior_version = obc->obs.oi.version;
+      new_oi.size = new_data.length();
+      bufferlist oi_bl;
+      new_oi.encode(oi_bl,
+        osdmap->get_features(CEPH_ENTITY_TYPE_OSD, nullptr));
+      pg_t->setattr(hoid, OI_ATTR, oi_bl);
+
+      pg_log_entry_t entry;
+      entry.op = pg_log_entry_t::MODIFY;
+      entry.soid = hoid;
+      entry.version = at_version;
+      entry.prior_version = obc->obs.oi.version;
+
+      object_stat_sum_t delta_stats;
+      delta_stats.num_bytes =
+        static_cast<int64_t>(new_oi.size) - obc->obs.oi.size;
+      obc->obs.oi = new_oi;
+      do_transaction(hoid, std::move(pg_t), delta_stats, at_version, {entry},
+        make_write_completion(get_test_pg(), hoid, result, nullptr, nullptr));
+    }, false));
+  event_loop->run_until_idle();
+
+  verify_object(obj, new_data, 0, new_data.length());
+
+  // Delete object so teardown scrub doesn't verify against stale ObjectTracker state
+  delete_object(obj);
+}
+
 // Emulate a rollback operation. We use multiple objects here in an attempt
 // to provoke rollback invalidation issues with suspended operations.
 TEST_P(TestBackendBasics, RollbackInvalidateRealistic)

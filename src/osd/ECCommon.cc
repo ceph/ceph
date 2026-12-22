@@ -2217,6 +2217,10 @@ ECTransaction::WritePlan ECCommon::get_write_plan(
           old_object_size = old_oi->size;
         }
       }
+      if (inner_op.delete_first && !inner_op.has_source()) {
+        // The rest of the transaction starts with an empty object.
+        old_object_size = 0;
+      }
 
       auto [readable_shards, writable_shards] =
         read_pipeline.get_readable_writable_shard_id_sets();
