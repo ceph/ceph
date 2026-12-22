@@ -241,6 +241,8 @@ add_mgr_full_unittest(unittest_mgr_mgr test_mgr.cc)
 add_mgr_full_unittest(unittest_mgr_daemonserver test_daemonserver.cc)
 add_mgr_full_unittest(unittest_mgr_pymoduleregistry test_pymoduleregistry.cc)
 add_mgr_full_unittest(unittest_mgr_threadmonitor test_threadmonitor.cc)
+add_mgr_full_unittest(unittest_mgr_pymodulerunner test_pymodulerunner.cc)
+add_mgr_full_unittest(unittest_mgr_standbypymodules test_standbypymodules.cc)
 
 #scripts
 if(WITH_MGR_DASHBOARD_FRONTEND)
