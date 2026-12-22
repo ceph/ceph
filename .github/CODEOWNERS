@@ -285,7 +285,7 @@ README*                                         @ceph/doc-writers
 /src/test/test_rgw*                             @ceph/rgw
 
 # releases
-/PendingReleaseNotes                            @ceph/ceph-release-manager
+/ReleaseNotes                                   @ceph/ceph-release-manager
 /doc/releases                                   @ceph/ceph-release-manager @ceph/doc-writers
 /qa/distros                                     @ceph/ceph-release-manager
 /qa/overrides/upgrade_ignorelist_health.yaml    @ceph/core @ceph/ceph-release-manager

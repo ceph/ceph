@@ -1,0 +1,7 @@
+release-notes:
+  section:
+    rados:
+      notes:
+        - |
+          The `ceph osd pool set threshold` command is deprecated in favor of the
+          `ceph config set mgr mgr/pg_autoscaler/threshold` command.
