@@ -225,6 +225,15 @@ SegmentedJournal::scan_last_segment(
       nonce,
       std::numeric_limits<std::size_t>::max(),
       handler);
+  }).safe_then([this] {
+    // Older version journals may not have log_tail.
+    if (trimmer.get_log_tail() == JOURNAL_SEQ_NULL) {
+      ceph_assert(trimmer.get_dirty_tail() != JOURNAL_SEQ_NULL);
+      trimmer.update_journal_tails(
+        JOURNAL_SEQ_NULL,
+        JOURNAL_SEQ_NULL,
+        trimmer.get_dirty_tail());
+    }
   });
 }
 
