@@ -203,6 +203,11 @@ int run_as(const DoutPrefixProvider* dpp, const Credentials& cred,
 int run_on_helper(const DoutPrefixProvider* dpp, const ImpersonatedFn& fn,
 		  optional_yield y);
 
+/* Whether this thread is running a call as an identity:  a helper inside
+ * run_as().  What it reads it reads as that identity, so its work is not
+ * to be handed to a thread that is the gateway. */
+bool thread_impersonating();
+
 /* What an operation needs to be performed as somebody.
  *
  * Who, not a personality id.  An id names a credential on one

@@ -453,6 +453,11 @@ PersonalityTable& thread_personality_table()
 
 thread_local bool tl_impersonating;
 
+bool thread_impersonating()
+{
+  return tl_impersonating;
+}
+
 /* Which identity that thread assumed.
  *
  * `tl_impersonating` says only *that* a pool thread is running

@@ -5280,6 +5280,25 @@ options:
   - rgw
   see_also:
   - rgw_nsfs_listing_revalidate
+- name: rgw_nsfs_listing_fill_threads
+  type: uint
+  level: advanced
+  desc: Threads that read a bucket's files when its listing cache is filled
+  long_desc: The first listing of a bucket, and the first after its cache is
+    evicted or the gateway restarts, reads every file of the bucket's tree -
+    a stat, an open and the file's attributes - to build the listing cache.
+    This many threads read the files of a directory at a time, and the
+    request's own thread stores what they read, in the order it would have
+    read them.  The threads are shared by every bucket being filled.  Read
+    once, when the gateway starts.  0 reads on the request's thread, one file
+    at a time.
+  default: 16
+  min: 0
+  max: 256
+  services:
+  - rgw
+  see_also:
+  - rgw_nsfs_listing_revalidate
 - name: rgw_nsfs_read_fadvise
   type: int
   level: advanced

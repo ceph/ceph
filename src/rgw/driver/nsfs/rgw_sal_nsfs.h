@@ -264,6 +264,11 @@ enum class AttrWriteMode {
   DELTA,
 };
 
+/* the listing-cache fill's threads (fill_pool.h), and what one makes of a
+ * directory entry */
+class FillPool;
+struct FillBuilt;
+
 class FSEnt {
 protected:
   std::string fname;
@@ -482,6 +487,15 @@ public:
 		     const rgw_obj_key& key, uint32_t flags,
 		     const ACLOwner& bucket_owner,
 		     rgw_bucket_dir_entry& bde);
+  /* fill_cache()'s row, keyed from `path_prefix`, and into `st`, where
+   * given, the stat the row describes:  what fill_cache() hands its
+   * callback and its recorder, for a caller that hands them over itself
+   * (Directory::fill_build()). */
+  int build_cache_entry(const DoutPrefixProvider* dpp, optional_yield y,
+			uint32_t flags, const ACLOwner& bucket_owner,
+			const std::string& path_prefix,
+			rgw_bucket_dir_entry& bde,
+			file::listing::EntryStat* st);
   /* An attribute was written or removed on this entry's file other than
    * through write_attrs():  `written_attrs` no longer says what is on it. */
   void forget_written_attrs() {
@@ -595,6 +609,20 @@ public:
 	       const char* name, fill_cache_cb_t& cb, uint32_t flags,
 	       const ACLOwner& bucket_owner, const std::string& path_prefix,
 	       file::listing::FillRecorder* rec);
+  /* fill_cache()'s walk of this directory's own entries, with the rows
+   * of its files built on `pool`'s threads and handed to `cb` and `rec`
+   * on the caller's, in the order read */
+  int fill_entries_pooled(const DoutPrefixProvider* dpp, optional_yield y,
+			  fill_cache_cb_t& cb, uint32_t flags,
+			  const ACLOwner& bucket_owner,
+			  const std::string& path_prefix,
+			  file::listing::FillRecorder* rec, FillPool& pool);
+  /* What fill_one() would make of `name`, short of the callback:  a
+   * file's row, or word that the entry is fill_one()'s.  Safe on any
+   * thread while this directory is open;  it changes nothing of it. */
+  void fill_build(const DoutPrefixProvider* dpp, const std::string& name,
+		  uint32_t flags, const ACLOwner& bucket_owner,
+		  const std::string& path_prefix, bool stat, FillBuilt& out);
 
   int get_ent(const DoutPrefixProvider *dpp, optional_yield y, const std::string& name, const std::string& version, std::unique_ptr<FSEnt>& ent);
 
@@ -924,6 +952,9 @@ protected:
   std::unique_ptr<nsfs::IdentityDB> userDB;
   NSFSZone zone;
   std::unique_ptr<nsfs::BucketCache> bucket_cache;
+  /* this driver started the listing cache's fill threads (fill_pool.h),
+   * and so stops them */
+  bool fill_pool_started{false};
   /* the listing cache's revalidation:  what touches the filesystem */
   std::unique_ptr<file::listing::Revalidation<NSFSBucket>> listing_revalidation;
   std::unique_ptr<nsfs::MultipartCache> multipart_cache;

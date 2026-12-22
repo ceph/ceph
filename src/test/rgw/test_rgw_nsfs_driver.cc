@@ -42,6 +42,7 @@
 #include "rgw_bucket_encryption.h"
 #include "driver/nsfs/identity_db.h"
 #include "driver/nsfs/object_attr_cache.h"
+#include "driver/nsfs/fill_pool.h"
 #include "driver/nsfs/impersonate.h"
 #include "driver/nsfs/name_resolve.h"
 #include <condition_variable>
@@ -24361,6 +24362,147 @@ TEST_F(NSFSBucketTest, WithoutANooBaaStoreResolutionIsUnchanged)
   ASSERT_EQ(driver->load_bucket(env->dpp, rgw_bucket{"", testname},
 				&loaded, null_yield), 0);
   EXPECT_TRUE(sf::is_directory(bp / "root" / testname));
+}
+
+/* The listing cache's fill threads (fill_pool.h) build the rows the walk
+ * builds without them.
+ *
+ * TestDriver::init() does not start the threads, as initialize() does, so
+ * every other test fills on its own thread.  These fill one tree both
+ * ways and compare every row:  a gateway started over a tree has an empty
+ * listing cache, and its first listing fills it. */
+class NSFSFillThreadsTest : public NSFSBucketTest {
+protected:
+  bool started{false};
+
+  void TearDown() override {
+    if (started) {
+      nsfs::fill_pool().stop();
+    }
+    NSFSBucketTest::TearDown();
+  }
+
+  void start_fill_threads(unsigned n) {
+    nsfs::fill_pool().start(n);
+    started = true;
+    ASSERT_EQ(nsfs::fill_pool().size(), n);
+  }
+
+  /* a gateway started over the same tree */
+  void restart() {
+    const bool versioned = bucket->get_info().versioned();
+    bucket.reset();
+    driver.reset();
+    driver = std::make_unique<TestDriver>(bp);
+    ASSERT_EQ(driver->init(env->dpp), 0);
+    ASSERT_EQ(driver->load_bucket(env->dpp, rgw_bucket{"", testname}, &bucket,
+				  null_yield), 0);
+    ASSERT_EQ(bucket->get_info().versioned(), versioned);
+  }
+
+  /* every row of the bucket's listing:  what a client is told of each
+   * object, by key and version.  A page at a time, but for a listing of
+   * versions, which is taken whole:  this is not a test of its paging. */
+  std::map<std::string, std::string> rows(bool versions) {
+    std::map<std::string, std::string> out;
+    rgw::sal::Bucket::ListParams params;
+    params.list_versions = versions;
+    const int max = versions ? 10000 : 100;
+    for (int page = 0; page < 1000; ++page) {
+      rgw::sal::Bucket::ListResults results;
+      const int ret = bucket->list(env->dpp, params, max, results, null_yield);
+      EXPECT_EQ(ret, 0);
+      if (ret != 0) {
+	break;
+      }
+      for (const auto& e : results.objs) {
+	const auto [it, fresh] = out.emplace(
+	  fmt::format("{} [{}]", e.key.name, e.key.instance),
+	  fmt::format("size {} etag {} owner {} mtime {} class {} flags {:#x}",
+		      e.meta.size, e.meta.etag, e.meta.owner,
+		      ceph::real_clock::to_time_t(e.meta.mtime),
+		      e.meta.storage_class, e.flags));
+	EXPECT_TRUE(fresh) << it->first << " is listed twice";
+      }
+      if (!results.is_truncated || versions) {
+	EXPECT_FALSE(results.is_truncated);
+	break;
+      }
+      params.marker = results.next_marker;
+    }
+    return out;
+  }
+};
+
+/* What the two walks treat differently:  a directory of more files than
+ * one task takes, so that tasks are handed out, and one of fewer, which
+ * the walk builds itself;  directories inside directories, which stay the
+ * walk's;  objects the gateway wrote, which carry attributes, beside
+ * files it did not;  and a link, which is not an object. */
+TEST_F(NSFSFillThreadsTest, TheFillThreadsBuildWhatTheWalkBuilds)
+{
+  for (int i = 0; i < 40; ++i) {
+    put_object(driver.get(), bucket.get(), env->dpp, acl_owner,
+	       fmt::format("put/obj{:03}", i), std::string(i + 1, 'x'),
+	       "text/plain");
+  }
+  for (int i = 0; i < 300; ++i) {
+    sideload(bucket_path(), fmt::format("file{:04}", i),
+	     std::string(i % 7, 'a'));
+  }
+  for (int i = 0; i < 100; ++i) {
+    sideload(bucket_path(), fmt::format("big/f{:03}", i), "b");
+  }
+  for (int i = 0; i < 5; ++i) {
+    sideload(bucket_path(), fmt::format("small/f{}", i), "s");
+  }
+  for (int i = 0; i < 70; ++i) {
+    sideload(bucket_path(), fmt::format("deep/a/b/f{:02}", i), "d");
+  }
+  ASSERT_EQ(::symlink("file0000", (bucket_path() / "link").c_str()), 0);
+
+  ASSERT_EQ(nsfs::fill_pool().size(), 0u);
+  ASSERT_NO_FATAL_FAILURE(restart());
+  const auto walked = rows(false);
+  ASSERT_EQ(walked.size(), 40u + 300 + 100 + 5 + 70);
+  EXPECT_FALSE(walked.contains("link []"));
+  EXPECT_TRUE(walked.contains("deep/a/b/f69 []"));
+
+  ASSERT_NO_FATAL_FAILURE(start_fill_threads(8));
+  ASSERT_NO_FATAL_FAILURE(restart());
+  EXPECT_EQ(rows(false), walked);
+
+  /* and one thread, which is every task in the order it was handed out */
+  nsfs::fill_pool().stop();
+  started = false;
+  ASSERT_NO_FATAL_FAILURE(start_fill_threads(1));
+  ASSERT_NO_FATAL_FAILURE(restart());
+  EXPECT_EQ(rows(false), walked);
+}
+
+/* A versioned bucket's rows carry each object's version, read from the
+ * file on the thread that builds the row, and its `.versions` are the
+ * walk's to read. */
+TEST_F(NSFSFillThreadsTest, TheFillThreadsBuildAVersionedBucketsRows)
+{
+  bucket->get_info().flags |= BUCKET_VERSIONED;
+  ASSERT_EQ(bucket->put_info(env->dpp, false, real_time(), null_yield), 0);
+  for (int round = 0; round < 3; ++round) {
+    for (int i = 0; i < 50; ++i) {
+      put_object(driver.get(), bucket.get(), env->dpp, acl_owner,
+		 fmt::format("v/k{:02}", i), fmt::format("round {}", round),
+		 "text/plain");
+    }
+  }
+
+  ASSERT_EQ(nsfs::fill_pool().size(), 0u);
+  ASSERT_NO_FATAL_FAILURE(restart());
+  const auto walked = rows(true);
+  ASSERT_EQ(walked.size(), 150u);
+
+  ASSERT_NO_FATAL_FAILURE(start_fill_threads(8));
+  ASSERT_NO_FATAL_FAILURE(restart());
+  EXPECT_EQ(rows(true), walked);
 }
 
 int main(int argc, char *argv[]) {

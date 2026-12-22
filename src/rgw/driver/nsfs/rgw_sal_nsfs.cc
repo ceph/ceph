@@ -33,6 +33,7 @@
 #include "common/code_environment.h"
 
 #include "impersonate.h"
+#include "fill_pool.h"
 #include "rgw_pubsub_push.h"
 #include "rgw_pubsub.h"
 #include "rgw_object_ownership.h"
@@ -3452,19 +3453,37 @@ ObjectAttrCache& object_attr_cache()
   return cache;
 }
 
-int FSEnt::fill_cache(const DoutPrefixProvider *dpp, optional_yield y, fill_cache_cb_t& cb, uint32_t flags, const ACLOwner& bucket_owner, const std::string& path_prefix, file::listing::FillRecorder* rec)
+int FSEnt::build_cache_entry(const DoutPrefixProvider* dpp, optional_yield y,
+			     uint32_t flags, const ACLOwner& bucket_owner,
+			     const std::string& path_prefix,
+			     rgw_bucket_dir_entry& bde,
+			     file::listing::EntryStat* st)
 {
-  rgw_bucket_dir_entry bde{};
-
   rgw_obj_key key = path_strategy->key_from_name(path_prefix + get_name());
 
   int ret = make_dir_entry(dpp, y, key, flags, bucket_owner, bde);
   if (ret < 0) {
     return ret;
   }
-  if (rec) {
+  if (st) {
     /* the stat make_dir_entry() described */
-    rec->entry(bde.key.name, file::listing::EntryStat::of(stx));
+    *st = file::listing::EntryStat::of(stx);
+  }
+  return 0;
+}
+
+int FSEnt::fill_cache(const DoutPrefixProvider *dpp, optional_yield y, fill_cache_cb_t& cb, uint32_t flags, const ACLOwner& bucket_owner, const std::string& path_prefix, file::listing::FillRecorder* rec)
+{
+  rgw_bucket_dir_entry bde{};
+  file::listing::EntryStat st;
+
+  int ret = build_cache_entry(dpp, y, flags, bucket_owner, path_prefix, bde,
+			      rec ? &st : nullptr);
+  if (ret < 0) {
+    return ret;
+  }
+  if (rec) {
+    rec->entry(bde.key.name, st);
   }
   return cb(dpp, bde);
 }
@@ -4910,6 +4929,247 @@ int Directory::fill_one(const DoutPrefixProvider *dpp, optional_yield y,
   return 0;
 }
 
+/* What a fill thread makes of one name in a directory being filled
+ * (Directory::fill_build()). */
+struct FillBuilt {
+  enum class Kind : uint8_t {
+    skip,	/* not listed */
+    entry,	/* a file's row, for the callback */
+    walk,	/* fill_one()'s, on the walk's thread */
+    error,	/* `ret` ends the fill */
+  };
+  Kind kind{Kind::skip};
+  int ret{0};
+  rgw_bucket_dir_entry bde;
+  file::listing::EntryStat st;
+};
+
+void Directory::fill_build(const DoutPrefixProvider* dpp,
+			   const std::string& name, uint32_t flags,
+			   const ACLOwner& bucket_owner,
+			   const std::string& path_prefix, bool stat,
+			   FillBuilt& out)
+{
+  /* Only a file's row is built here.  A reserved name, a directory's
+   * object and a directory are the walk's:  fill_one() decides the first
+   * two from the directory, and descends into the third. */
+  if (is_reserved_name(name, reserved_or_none(reserved_names)) ||
+      path_strategy->names_directory_object(name)) {
+    out.kind = FillBuilt::Kind::walk;
+    return;
+  }
+
+  /* no coroutine is this thread's to suspend, and with no identity
+   * nothing below asks to */
+  std::unique_ptr<FSEnt> ent;
+  int ret = get_ent(dpp, null_yield, name, std::string(), ent);
+  if ((ret == -ENOENT) || (ret == -EINVAL)) {
+    /* as fill_one() skips it */
+    ldpp_dout_fmt(dpp, 10, "nsfs: listing skips {} in {}: {}", name,
+			   get_name(), cpp_strerror(-ret));
+    return;
+  }
+  if (ret < 0) {
+    out.kind = FillBuilt::Kind::error;
+    out.ret = ret;
+    return;
+  }
+  if (ent->get_type() != ObjectType::FILE) {
+    out.kind = FillBuilt::Kind::walk;
+    return;
+  }
+
+  /* FSEnt::fill_cache() up to its callback, which is the walk's to make */
+  ret = ent->build_cache_entry(dpp, null_yield, flags, bucket_owner,
+			       path_prefix, out.bde, stat ? &out.st : nullptr);
+  if (ret < 0) {
+    out.kind = FillBuilt::Kind::error;
+    out.ret = ret;
+    return;
+  }
+  out.kind = FillBuilt::Kind::entry;
+}
+
+/* for_each(fill_one), with the rows of the directory's files built on the
+ * fill threads.
+ *
+ * This thread reads the names and hands them out a chunk at a time, and
+ * takes the chunks back in the order it read them:  the callback and the
+ * recorder are called here and only here, with the rows in the order
+ * fill_one() would have made them, so what the cache is given does not
+ * depend on how many threads built it.  The callback writes to the
+ * listing cache inside one transaction, which is this thread's. */
+int Directory::fill_entries_pooled(const DoutPrefixProvider* dpp,
+				   optional_yield y, fill_cache_cb_t& cb,
+				   uint32_t flags,
+				   const ACLOwner& bucket_owner,
+				   const std::string& path_prefix,
+				   file::listing::FillRecorder* rec,
+				   FillPool& pool)
+{
+  /* Names to a task:  enough that a task is worth its handoff, few enough
+   * that a directory of a few hundred files is read by every thread. */
+  static constexpr size_t CHUNK = 32;
+
+  struct Chunk {
+    std::vector<std::string> names;
+    std::vector<FillBuilt> built;
+    bool done{false};			/* under Walk::m */
+  };
+  struct Walk {
+    std::mutex m;
+    std::condition_variable cv;
+    size_t running{0};			/* tasks handed out and not done */
+    std::atomic<bool> ended{false};	/* nothing more is wanted */
+  } walk;
+
+  /* chunks handed out and not yet taken back, oldest first:  what bounds
+   * the rows held ahead of the callback */
+  std::deque<std::unique_ptr<Chunk>> flight;
+  const size_t window = std::max<size_t>(pool.size(), 1) * 4;
+
+  /* on a fill thread, or on this one;  `built` is sized by the caller */
+  const auto build = [&, this](Chunk& c) {
+    for (size_t i = 0; i < c.names.size(); ++i) {
+      if (walk.ended.load(std::memory_order_relaxed)) {
+	return;
+      }
+      FillBuilt& b = c.built[i];
+      try {
+	fill_build(dpp, c.names[i], flags, bucket_owner, path_prefix,
+		   rec != nullptr, b);
+      } catch (const std::exception& e) {
+	/* on this thread it would end the fill in the cache's handler;
+	 * on a fill thread nothing would catch it */
+	ldpp_dout_fmt(dpp, 0, "ERROR: listing {}: could not build the entry "
+			      "of {}: {}", get_name(), c.names[i], e.what());
+	b.kind = FillBuilt::Kind::error;
+	b.ret = -EIO;
+      }
+    }
+  };
+
+  /* No task outlives this call:  each works in this frame.  Whatever ends
+   * the walk -- an error, the callback's limit, an exception out of the
+   * callback -- waits here for the tasks still running, which build
+   * nothing more once told. */
+  auto drain = make_scope_guard([&walk] {
+    walk.ended = true;
+    std::unique_lock l{walk.m};
+    walk.cv.wait(l, [&walk] { return walk.running == 0; });
+  });
+
+  const auto hand_out = [&](std::unique_ptr<Chunk> c) {
+    Chunk* p = c.get();
+    p->built.resize(p->names.size());
+    flight.push_back(std::move(c));
+    {
+      std::lock_guard l{walk.m};
+      ++walk.running;
+    }
+    bool queued = false;
+    try {
+      queued = pool.submit([p, &walk, &build] {
+	build(*p);
+	/* woken under the lock, and nothing of the frame touched after:
+	 * the walk may return as soon as it sees the count */
+	std::lock_guard l{walk.m};
+	p->done = true;
+	--walk.running;
+	walk.cv.notify_all();
+      });
+    } catch (...) {
+      std::lock_guard l{walk.m};
+      --walk.running;
+      throw;
+    }
+    if (!queued) {
+      /* the pool stopped under the walk */
+      build(*p);
+      std::lock_guard l{walk.m};
+      p->done = true;
+      --walk.running;
+    }
+  };
+
+  /* the oldest chunk's rows to the callback, once they are built */
+  const auto take_back = [&, this]() -> int {
+    std::unique_ptr<Chunk> c = std::move(flight.front());
+    flight.pop_front();
+    {
+      std::unique_lock l{walk.m};
+      walk.cv.wait(l, [&c] { return c->done; });
+    }
+    for (size_t i = 0; i < c->names.size(); ++i) {
+      FillBuilt& b = c->built[i];
+      int r = 0;
+      switch (b.kind) {
+      case FillBuilt::Kind::skip:
+	break;
+      case FillBuilt::Kind::entry:
+	if (rec) {
+	  rec->entry(b.bde.key.name, b.st);
+	}
+	r = cb(dpp, b.bde);
+	break;
+      case FillBuilt::Kind::walk:
+	r = fill_one(dpp, y, c->names[i].c_str(), cb, flags, bucket_owner,
+		     path_prefix, rec);
+	break;
+      case FillBuilt::Kind::error:
+	r = b.ret;
+	break;
+      }
+      if (r < 0) {
+	return r;
+      }
+    }
+    return 0;
+  };
+
+  auto cur = std::make_unique<Chunk>();
+  /* for_each() returns 0 for the callback's limit as for the end of the
+   * directory;  this tells them apart */
+  bool stopped = false;
+  int ret = for_each(dpp, [&](const char* name) {
+    cur->names.emplace_back(name);
+    if (cur->names.size() < CHUNK) {
+      return 0;
+    }
+    hand_out(std::move(cur));
+    cur = std::make_unique<Chunk>();
+    while (flight.size() >= window) {
+      const int r = take_back();
+      if (r < 0) {
+	stopped = true;
+	return r;
+      }
+    }
+    return 0;
+  });
+  if ((ret < 0) || stopped) {
+    return ret;
+  }
+
+  /* The last names are built here.  This thread would only wait for
+   * them, and a directory smaller than a chunk then costs no handoff. */
+  if (!cur->names.empty()) {
+    cur->built.resize(cur->names.size());
+    build(*cur);
+    cur->done = true;
+    flight.push_back(std::move(cur));
+  }
+  while (!flight.empty()) {
+    const int r = take_back();
+    if (r < 0) {
+      /* the callback's limit ends the walk and is not an error, as in
+       * for_each() */
+      return (r == -EAGAIN) ? 0 : r;
+    }
+  }
+  return 0;
+}
+
 /* What the listing cache's revalidation records of a directory:  its own
  * inode and mtime, and its .versions/'s where the walk reads one. */
 static file::listing::DirStat directory_stat(const DoutPrefixProvider* dpp,
@@ -4954,9 +5214,19 @@ int Directory::fill_cache(const DoutPrefixProvider *dpp, optional_yield y,
 		   directory_stat(dpp, get_fd(),
 				  flags & FSEnt::FLAG_LIST_VERSIONS));
   }
-  int ret = for_each(dpp, [&](const char *name) {
-    return fill_one(dpp, y, name, cb, flags, bucket_owner, path_prefix, rec);
-  });
+  /* On the fill threads where the driver started them.  Not from a helper
+   * running as an identity:  its reads are that identity's, and the fill
+   * threads' are the gateway's. */
+  FillPool& pool = fill_pool();
+  int ret;
+  if ((pool.size() > 0) && !nsfs::thread_impersonating()) {
+    ret = fill_entries_pooled(dpp, y, cb, flags, bucket_owner, path_prefix,
+			      rec, pool);
+  } else {
+    ret = for_each(dpp, [&](const char *name) {
+      return fill_one(dpp, y, name, cb, flags, bucket_owner, path_prefix, rec);
+    });
+  }
 
   if (ret < 0) {
     ldpp_dout_fmt(dpp, 0, "ERROR: could not list directory {}: {}", get_name(),
@@ -5864,6 +6134,12 @@ int NSFSDriver::initialize(CephContext *cct, const DoutPrefixProvider *dpp)
   nsfs::init_create_modes(dpp, cct);
   init_strategies(dpp);
 
+  /* the listing cache's fill threads, made here, by a thread that holds
+   * no raised capability and before any request is served (fill_pool.h) */
+  nsfs::fill_pool().start(
+    g_conf().get_val<uint64_t>("rgw_nsfs_listing_fill_threads"));
+  fill_pool_started = true;
+
   /* ordered listing cache */
   bucket_cache.reset(
     new BucketCache(
@@ -6041,6 +6317,10 @@ void NSFSDriver::shutdown()
 
 void NSFSDriver::finalize()
 {
+  if (fill_pool_started) {
+    nsfs::fill_pool().stop();
+    fill_pool_started = false;
+  }
   if (sync_set) {
     sync_set->shutdown();
   }
