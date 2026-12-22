@@ -178,7 +178,11 @@ ReplicatedBackend::submit_transaction(
       m = new_repop_msg(
 	pg_shard, hoid, encoded_txn_p_bl, encoded_txn_d_bl, osd_op_p,
 	min_epoch, map_epoch, log_entries, false, tid);
-      if (pg.is_missing_on_peer(pg_shard, hoid)) {
+      // Explicit pushes/deletes are only needed for backfill targets.
+      // Async recovery targets already got these log entries added to
+      // their peer_missing (and missing_loc) by pre_submit_op().
+      if (pg.is_backfill_target(pg_shard) &&
+        pg.is_missing_on_peer(pg_shard, hoid)) {
 	if (_new_clone) {
 	  // The head is in the push queue but hasn't been pushed yet.
 	  // We need to ensure that the newly created clone will be
