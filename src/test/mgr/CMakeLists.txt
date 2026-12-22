@@ -237,6 +237,9 @@ target_link_libraries(unittest_mgr_mgrclient
   Python3::Python
 )
 
+add_mgr_full_unittest(unittest_mgr_mgr test_mgr.cc)
+add_mgr_full_unittest(unittest_mgr_daemonserver test_daemonserver.cc)
+
 #scripts
 if(WITH_MGR_DASHBOARD_FRONTEND)
   if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|AARCH64|arm|ARM")
