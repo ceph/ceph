@@ -23,10 +23,11 @@ namespace crimson::osd {
 void maybe_install_pgo_dump_handler()
 {
 #ifdef CRIMSON_PGO_GENERATE
+  LOG_PREFIX(maybe_install_pgo_dump_handler);
   // Register after osd.start() so helper/alien threads spawned during
   // startup inherit SIGUSR2 blocked and delivery goes to shard 0.
-  seastar::handle_signal(SIGUSR2, [] {
-    logger().info("flushing PGO profile data on SIGUSR2");
+  seastar::handle_signal(SIGUSR2, [FNAME] {
+    INFO("flushing PGO profile data on SIGUSR2");
 #if defined(__clang__)
     __llvm_profile_write_file();
 #elif defined(__GNUC__)
