@@ -679,6 +679,14 @@ std::string topic_to_unique(const std::string& topic,
 // other topic has its own name in dest.arn_topic
 bool is_auto_generated_topic(const rgw_pubsub_topic& topic);
 
+// whether the persistent queue that |topic|'s destination names is the
+// topic's own. CreateTopic and SetTopicAttributes name a topic's queue
+// "<tenant or account>:<topic name>", and a destination decoded from an
+// encoding older than that names it after the topic; an auto-generated topic
+// carries the queue of the topic it was generated from. |tenant| is the
+// tenant or account the topic belongs to
+bool topic_owns_queue(const std::string& tenant, const rgw_pubsub_topic& topic);
+
 std::optional<rgw_pubsub_topic_filter> find_unique_topic(
     const rgw_pubsub_bucket_topics& bucket_topics,
     const std::string& notif_name);

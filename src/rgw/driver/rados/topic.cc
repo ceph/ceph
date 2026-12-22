@@ -397,7 +397,9 @@ class MetadataHandler : public RGWMetadataHandler {
     }
 
     const rgw_pubsub_dest& dest = info.dest;
-    if (!dest.push_endpoint.empty() && dest.persistent &&
+    // a topic removes only a persistent queue of its own
+    if (topic_owns_queue(tenant, info) &&
+        !dest.push_endpoint.empty() && dest.persistent &&
         !dest.persistent_queue.empty()) {
       // delete all the persistent topic queue shards
       librados::IoCtx ioctx;

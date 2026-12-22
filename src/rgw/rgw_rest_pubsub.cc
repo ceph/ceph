@@ -416,7 +416,10 @@ void RGWPSCreateTopicOp::execute(optional_yield y) {
   // if we already have an existing persistent queue - do nothing - resharding not supported
   // if we don't have a persistent queue already, just make shards or a single based on dest's num_shards from config
 
-  const bool already_persistent = topic && topic_needs_queue(topic->dest); 
+  // a topic keeps a persistent queue only if it is its own: an
+  // auto-generated topic carries the queue of the topic it was generated from
+  const bool already_persistent = topic && topic_needs_queue(topic->dest) &&
+      topic_owns_queue(get_account_or_tenant(s->owner.id), *topic);
   if (!already_persistent && topic_needs_queue(dest)) {
     // initialize the persistent queue's location, using ':' as the namespace
     // delimiter because its inclusion in a TopicName would break ARNs
@@ -903,8 +906,11 @@ void RGWPSSetTopicAttributesOp::execute(optional_yield y) {
       return;
     }
   }
-  // don't add a persistent queue if we already have one
-  const bool already_persistent = topic_needs_queue(result.dest);
+  // don't add a persistent queue if we already have one. a topic removes or
+  // keeps a persistent queue only if it is its own: an auto-generated topic
+  // carries the queue of the topic it was generated from
+  const bool already_persistent = topic_needs_queue(result.dest) &&
+      topic_owns_queue(topic_arn.account, result);
   if (!already_persistent && topic_needs_queue(dest)) {
     // initialize the persistent queue's location, using ':' as the namespace
     // delimiter because its inclusion in a TopicName would break ARNs

@@ -10,3 +10,12 @@ release-notes:
           When any user of the tenant has created such a topic, the request now
           fails with `InvalidArgument` and configures none of its notifications.
           Use another notification Id.
+
+          Removing such a notification, or its bucket, no longer removes a topic
+          that has since been created under that name. It also no longer removes the
+          persistent queue of the topic that the notification was configured with.
+
+          In any zonegroup, a topic now removes, keeps or takes over only a
+          persistent queue that is named after it. Updating or deleting the topic
+          that a notification generated therefore no longer removes the queue of the
+          topic that the notification was configured with.
