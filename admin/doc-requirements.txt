@@ -5,6 +5,7 @@ git+https://github.com/vlasovskikh/funcparserlib.git
 breathe >= 4.20.0,!=4.33
 cryptography
 Jinja2
+markdown-it-py
 pyyaml >= 5.1.2
 Cython
 pcpp

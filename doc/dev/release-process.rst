@@ -46,13 +46,14 @@ A hotfix release has a couple differences.
 
 1. Check out the most recent tag. For example, if we're releasing a hotfix on top of 19.2.1, ``git checkout -f -B squid-release tags/v19.2.1``.
 2. ``git cherry-pick -x`` the necessary hotfix commits (Note: only "cherry-pick" must be used).
-3. ``git push -f origin squid-release``.
-4. Verify the commits in the ``$release-release`` branch:
+3. If the branch has ``ReleaseNotes/generate-release-doc.py``, commit ``ReleaseNotes/next/prelude.yaml`` with the prelude of the hotfix release and ``standard-sentence: false`` (see :ref:`dev-release-notes` for an example). Without this file, the prelude starts with the standard sentence of a backport release. Put the same commit in the RC branch in ``ceph-ci``.
+4. ``git push -f origin squid-release``.
+5. Verify the commits in the ``$release-release`` branch:
 
    1. To check against the previous point release (if we are making 19.2.2, this would be 19.2.1), run ``git log --pretty=oneline --no-merges tags/v19.2.1..origin/squid-release``. Verify that the commits produced are exactly what we want in the next point release.
    2. To check against the RC in the "ceph-ci" repo (``ceph-ci`` in this example), run ``git log --pretty=oneline --no-merges origin/squid-release...ceph-ci/squid-release``. There should be no output produced if the ``$release-release`` branch in the ceph repo is identical to the RC in ``ceph-ci``. Note the use of git `triple dot notation <https://git-scm.com/book/en/v2/Git-Tools-Revision-Selection>`_, which shows any commit discrepencies between both references.
-5. Notify the "Build Lead" to start the build.
-6. The "Build Lead" should set ``RELEASE_TYPE=HOTFIX`` instead of ``STABLE``.
+6. Notify the "Build Lead" to start the build.
+7. The "Build Lead" should set ``RELEASE_TYPE=HOTFIX`` instead of ``STABLE``.
 
 Security Release Process Deviation
 ----------------------------------
@@ -64,11 +65,12 @@ A security/CVE release is similar to a hotfix release with two differences:
 
 1. Check out the most recent tag. For example, if we're releasing a security fix on top of 19.2.2, ``git checkout -f -B squid-release origin/v19.2.2``
 2. ``git cherry-pick -x`` the necessary security fix commits
-3. ``git remote add security git@github.com:ceph/ceph-private.git``
-4. ``git push -f security squid-release``
-5. Notify the "Build Lead" to start the build.
-6. The "Build Lead" should set ``RELEASE_TYPE=SECURITY`` instead of ``STABLE``.
-7. Finally, the `ceph-tag <https://github.com/ceph/ceph-build/blob/main/ansible/roles/ceph-release/tasks/push.yml>`_ steps need to be manually run by the "Build Lead" as close to the Announcement time as possible::
+3. Optional: if the release branch has ``ReleaseNotes/generate-release-doc.py``, and the release notes need more text after the standard sentence of the prelude, write the file ``ReleaseNotes/next/prelude.yaml`` (see :ref:`dev-release-notes`). Commit only this file on the release branch. The commit does not change the tested code. Do not open a public pull request for the prelude: it shows the release before the announcement.
+4. ``git remote add security git@github.com:ceph/ceph-private.git``
+5. ``git push -f security squid-release``
+6. Notify the "Build Lead" to start the build.
+7. The "Build Lead" should set ``RELEASE_TYPE=SECURITY`` instead of ``STABLE``.
+8. Finally, the `ceph-tag <https://github.com/ceph/ceph-build/blob/main/ansible/roles/ceph-release/tasks/push.yml>`_ steps need to be manually run by the "Build Lead" as close to the Announcement time as possible::
 
     # Example using squid pretending 19.2.3 is the security release version
     # Add the ceph-releases repo (also requires GitHub Admin Role). The `ceph-setup <https://jenkins.ceph.com/job/ceph-setup>`_ job will have already created and pushed the tag to ceph-releases.git.
@@ -86,6 +88,14 @@ A security/CVE release is similar to a hotfix release with two differences:
 Once QE has determined a stopping point in the working (e.g., ``squid``) branch, that commit should be pushed to the corresponding ``squid-release`` branch.
 
 Notify the "Build Lead" that the release branch is ready.
+
+The ``release`` command starts the prelude of the release notes with a
+standard sentence, for example "This is the second backport release in the
+Umbrella series." The sentence comes from the version and from the release
+name in ``src/ceph_release``. For more text in the prelude, add the file
+``ReleaseNotes/next/prelude.yaml`` before the build starts. Open a pull
+request against the release branch with only this file. The branch is
+frozen, so the CRM merges the pull request. See :ref:`dev-release-notes`.
 
 2. Starting the build
 =====================
@@ -130,6 +140,45 @@ Packages take hours to build. Use those hours to create the Release Notes and An
 3. E-mail announcement
 
 See `the Ceph Tracker wiki page that explains how to write the release notes <https://tracker.ceph.com/projects/ceph-releases/wiki/HOWTO_write_the_release_notes>`_.
+
+The developers write the "Notable Changes" as note files in
+``ReleaseNotes/next/``. The step that makes the release tag commit runs
+``ReleaseNotes/generate-release-doc.py release vX.Y.Z``. For a stable
+release ``vX.2.Z``, that command merges the note files and the prelude into
+``ReleaseNotes/release/vX.Y.Z.yaml`` and deletes the note files and the
+prelude file. It starts the prelude with the standard sentence. It writes
+no other file. For a development release or a release candidate, the
+command writes no file, and the notes stay in ``ReleaseNotes/next/`` as a
+preview of the stable release.
+
+The ``import`` and ``changelog`` commands need the tag ``vX.Y.Z``. During
+the build, the tag is only in the private ``ceph-releases`` repository. The
+"push ceph release tag" stage pushes it to ``ceph/ceph``. Run ``import``
+and ``changelog`` after that stage. Before that stage, fetch the tag from
+``ceph-releases`` instead of ``ceph/ceph``.
+
+Make one pull request to ``main``. In its branch, copy the merged note file
+from the tag with the ``import`` command. Make the changelog file
+``ReleaseNotes/changelog/vX.Y.Z.yaml`` from git and the GitHub API with
+the ``changelog`` command. The clone must have the full history, the tag
+of the release and the tag of the previous release. The command needs the
+network. A GitHub token with read access in ``GITHUB_TOKEN`` is optional
+but recommended: without a token, GitHub permits only 60 requests an hour,
+and the command writes a warning. If GitHub asks the command to wait, the
+command waits and tries again. Show the notes and the changelog in
+``doc/releases/`` with the directive ``ceph-release-notes``. In the same
+branch, make the text for the e-mail and the Markdown for the blog from the
+merged note file. These documents show the changelog as the last section.
+See :ref:`dev-release-notes` for the full procedure:
+
+.. prompt:: bash $
+
+   git fetch <remote> main --tags
+   ReleaseNotes/generate-release-doc.py import vX.Y.Z
+   export GITHUB_TOKEN=<token>
+   ReleaseNotes/generate-release-doc.py changelog vX.Y.Z
+   ReleaseNotes/generate-release-doc.py generate ReleaseNotes/release/vX.Y.Z.yaml -f text -o notes.txt
+   ReleaseNotes/generate-release-doc.py generate ReleaseNotes/release/vX.Y.Z.yaml -f md -o notes.md
 
 .. _Signing and Publishing the Build:
 
