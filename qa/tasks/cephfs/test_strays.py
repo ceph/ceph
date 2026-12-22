@@ -698,6 +698,190 @@ ln dir_1/original dir_2/linkto
         # See that the stray counter on rank 0 has incremented
         self.assertEqual(self.get_mdc_stat("strays_created", rank_0_id), 1)
 
+    def test_migration_on_shutdown_open_file(self):
+        """
+        That when an MDS rank is shut down while a client has an unlinked
+        file open, the stray migrated to another rank is purged once the
+        client closes the file.
+        """
+
+        rank_0_id, rank_1_id = self._setup_two_ranks()
+
+        # An empty subtree goes back to the rank that has its inode, so there
+        # is a file in the directory that stays.
+        self.mount_a.run_shell_payload("mkdir dir_1 && touch dir_1/keep")
+        self._force_migrate("dir_1")
+
+        p = self.mount_a.open_background("dir_1/file")
+        ino = self.mount_a.path_to_ino("dir_1/file")
+        size = len("content")
+        # The file needs an object for the purge to remove.
+        self.mount_a.run_shell(["sync"])
+        self.wait_until_true(lambda: self.fs.data_objects_present(ino, size),
+                             timeout=30, period=2)
+        self.mount_a.run_shell(["rm", "dir_1/file"])
+        self._wait_for_counter("mds_cache", "strays_created", 1,
+                               mds_id=rank_1_id)
+
+        # Shut down rank 1. The stray is still open, so it is migrated.
+        self.fs.set_max_mds(1)
+        self.fs.wait_for_daemons(timeout=120)
+        self.assertEqual(self.get_mdc_stat("strays_created", rank_0_id), 1)
+
+        self.mount_a.kill_background(p)
+        self.wait_until_true(lambda: self.fs.data_objects_absent(ino, size),
+                             timeout=60, period=2)
+
+    def test_open_migrated_stray_not_purged(self):
+        """
+        That rank 0 does not purge a stray that rank 1 migrates to it while
+        a client holds the unlinked file open. The file has 4 objects.
+        """
+        rank_0_id, rank_1_id = self._setup_two_ranks()
+        size = 16 * 1024 * 1024
+
+        # An export pin moves only a directory with entries.
+        self.mount_a.run_shell_payload("mkdir pin && touch pin/placeholder")
+        self._force_migrate("pin")
+
+        # Hold the file open, so that the client keeps its caps.
+        p = self.mount_a.open_background("pin/open_file")
+        self.mount_a.write_n_mb("pin/open_file", size // (1024 * 1024))
+        ino = self.mount_a.path_to_ino("pin/open_file")
+        self.wait_until_true(lambda: self.fs.data_objects_present(ino, size),
+                             timeout=60, period=2)
+
+        # Unlink the file: rank 1 gets a stray with a link count of 0.
+        self.mount_a.run_shell(["rm", "-f", "pin/open_file"])
+        self.wait_until_equal(
+            lambda: self.get_mdc_stat("num_strays", mds_id=rank_1_id),
+            expect_val=1, timeout=60, reject_fn=lambda x: x > 1)
+        enqueued = self.get_mdc_stat("strays_enqueued", mds_id=rank_0_id)
+
+        # Stop rank 1: it migrates the stray to rank 0.
+        self.fs.set_max_mds(1)
+        self.fs.wait_for_daemons(timeout=120)
+        self.wait_until_true(lambda: self._is_stopped(1), timeout=60)
+        self.wait_until_equal(
+            lambda: self.get_mdc_stat("num_strays", mds_id=rank_0_id),
+            expect_val=1, timeout=60, reject_fn=lambda x: x > 1)
+
+        # A wrong purge starts from the delayed list of strays, which the
+        # MDS examines each mds_cache_trim_interval (1 s by default).
+        time.sleep(5)
+
+        # The client still holds the file open: rank 0 must not purge the
+        # stray.
+        self.assertEqual(
+            self.get_mdc_stat("strays_enqueued", mds_id=rank_0_id), enqueued)
+        self.assertTrue(self.fs.data_objects_present(ino, size))
+        self.assertEqual(
+            self.get_mdc_stat("num_strays", mds_id=rank_0_id), 1)
+
+        self.mount_a.kill_background(p)
+
+    def test_stop_with_hard_link_load(self):
+        """
+        That no MDS aborts while ranks stop and start again under a load of
+        hard links. Clients make a file, make a hard link to it, and unlink
+        the primary name, in directories of rank 1. Rank 1 renames the
+        stray of each unlinked primary name into its remote link, and the
+        stop of rank 1 exports these inodes. Then max_mds goes from 2 to 1
+        and back, in 5 cycles.
+
+        Before, rank 0 could expire an inode that a rename still exported,
+        and abort in MDCache::expire_recursive(). The test is probabilistic:
+        without the correction, it does not fail in each run.
+        """
+        load = dedent("""
+            import os, sys
+            d, stop = sys.argv[1], sys.argv[2]
+            pid = os.getpid()
+            i = 0
+            err = 0
+            errs_in_sequence = 0
+            while not os.path.exists(stop) and os.path.isdir(d):
+                h = "%s/h.%d.%d" % (d, pid, i)
+                link = "%s/l.%d.%d" % (d, pid, i)
+                try:
+                    with open(h, "w") as f:
+                        f.write("%d %d" % (pid, i))
+                    os.link(h, link)
+                    os.unlink(h)
+                    if i % 10 != 0:
+                        os.unlink(link)
+                    errs_in_sequence = 0
+                except OSError as e:
+                    print("error: %s" % e, file=sys.stderr)
+                    err += 1
+                    errs_in_sequence += 1
+                    if errs_in_sequence >= 20:
+                        break
+                i += 1
+            print("ops=%d err=%d" % (i, err))
+            """)
+        self.fs.set_max_mds(2)
+        status = self.fs.wait_for_daemons()
+        gid0 = self.fs.get_rank(rank=0, status=status)['gid']
+        dirs = [f"hl{n}" for n in range(6)]
+        # an export pin moves only a directory with entries
+        self.mount_a.run_shell_payload(
+            " && ".join(f"mkdir {d} && touch {d}/keep" for d in dirs))
+        script = self.mount_a.client_remote.mktemp(data=load)
+
+        def on_rank1(d):
+            # The load can fragment a directory, so it can be more than one
+            # subtree. A dirfrag that is still in a subtree of rank 0 is not
+            # examined, so a load can start before the last dirfrag moves.
+            subtrees = self._get_subtrees(rank="all", path=f"/{d}")
+            return bool(subtrees) and \
+                all(s['auth_first'] == 1 for s in subtrees)
+
+        for cycle in range(5):
+            log.info(f"cycle {cycle}")
+            for d in dirs:
+                self.mount_a.setfattr(d, "ceph.dir.pin", "1")
+            self.wait_until_true(lambda: all(map(on_rank1, dirs)),
+                                 timeout=120)
+            self.mount_a.run_shell_payload("rm -f stop_hl")
+            loads = [self.mount_a.run_shell_payload(
+                f"python3 {script} {d} stop_hl", wait=False)
+                for d in dirs for _ in range(2)]
+            try:
+                time.sleep(8)
+                start = time.monotonic()
+                self.fs.set_max_mds(1)
+                # The loads continue during the stop: the race needs them.
+                # Then a stop can take some minutes.
+                self.wait_until_true(lambda: self._is_stopped(1),
+                                     timeout=600)
+                log.info(f"cycle {cycle}: rank 1 stopped in "
+                         f"{time.monotonic() - start:.1f} s")
+            finally:
+                # Stop the loads also when the test fails, before tearDown
+                # unmounts the client.
+                self.mount_a.run_shell_payload("touch stop_hl", timeout=30,
+                                               check_status=False)
+                self.wait_until_true(
+                    lambda: all(p.finished for p in loads), timeout=60)
+            for p in loads:
+                p.wait()
+                out = p.stdout.getvalue().strip()
+                log.info(f"load: {out}")
+                self.assertRegex(out, r"^ops=[1-9][0-9]* err=0$")
+            self.assertEqual(self.fs.get_rank(rank=0)['gid'], gid0)
+            self.mount_a.run_shell_payload(
+                "for f in hl*/l.*; do n=${f##*/l.}; "
+                "test \"$(cat $f)\" = \"${n%.*} ${n##*.}\" || exit 1; done")
+            # Each cycle starts with the directories of the first cycle: only
+            # "keep" stays.
+            self.mount_a.run_shell_payload(
+                f"find {' '.join(dirs)} -type f ! -name keep -delete")
+            self.fs.set_max_mds(2)
+            status = self.fs.wait_for_daemons()
+            self.assertEqual(
+                self.fs.get_rank(rank=0, status=status)['gid'], gid0)
+
     def test_migration_on_shutdown_target_fails(self):
         """
         That when mds.0 fails before replying to a stray migration from a
@@ -752,6 +936,187 @@ ln dir_1/original dir_2/linkto
 
         # See that the stray reached rank 0
         self.assertEqual(self.get_mdc_stat("strays_created", rank_0_id), 1)
+
+    def test_migration_on_shutdown_after_error(self):
+        """
+        That a stopping rank migrates a stray again after the target rank
+        replies to the migration with an error, and finishes stopping when
+        the target accepts the stray.
+        """
+        rank_0_id, rank_1_id = self._setup_two_ranks()
+
+        # The balancer does not export an empty directory.
+        self.mount_a.run_shell_payload("""
+mkdir pin
+touch pin/placeholder
+""")
+        self._force_migrate("pin")
+
+        # Hold the file open, so that rank 1 does not purge the stray.
+        p = self.mount_a.open_background("pin/open_file")
+        self.mount_a.run_shell(["rm", "-f", "pin/open_file"])
+        self.wait_until_equal(
+            lambda: self.get_mdc_stat("num_strays", mds_id=rank_1_id),
+            expect_val=1, timeout=60, reject_fn=lambda x: x > 1)
+
+        # mds.0 refuses each new entry of a dirfrag with ENOSPC, also the
+        # rename that migrates the stray. Set at runtime only.
+        self.fs.mds_asok(['config', 'set', 'mds_bal_fragment_size_max', '0'],
+                         mds_id=rank_0_id)
+
+        # Shut down rank 1
+        self.fs.set_max_mds(1)
+        self.wait_until_true(
+            lambda: self.get_mdc_stat("strays_migrated", mds_id=rank_1_id) >= 1,
+            timeout=60)
+        time.sleep(10)
+        self.assertFalse(self._is_stopped(1))
+        self.assertEqual(self.get_mdc_stat("num_strays", mds_id=rank_1_id), 1)
+
+        # mds.0 accepts the stray again. Rank 1 must migrate the stray
+        # again, or it stays in up:stopping.
+        self.fs.mds_asok(['config', 'set', 'mds_bal_fragment_size_max', '100000'],
+                         mds_id=rank_0_id)
+        self.fs.wait_for_daemons(timeout=120)
+        self.assertTrue(self._is_stopped(1))
+        self.assertEqual(self.get_mdc_stat("num_strays", mds_id=rank_0_id), 1)
+
+        self.mount_a.kill_background(p)
+
+    def test_no_stray_migration_to_stopping_rank(self):
+        """
+        That rank 0 migrates no stray to rank 1 after the MDSMap shows rank 1
+        in up:stopping, and that the stop ends.
+
+        Clients make a file, make a hard link to it, and unlink the primary
+        name, in directories of rank 1. The stop of rank 1 migrates the
+        strays to rank 0. Rank 1 then reintegrates a stray of rank 0 into
+        its remote link, and rank 0 caches the remote link as the peer of
+        that rename. Before, rank 0 then migrated the stray back to rank 1,
+        the auth rank of the remote link, also while rank 1 stopped.
+
+        A stop does not reach this state each time. The counter
+        strays_migration_deferred of rank 0 counts each time that
+        StrayManager::_eval_stray_remote() keeps a stray for the stopping
+        rank. The test repeats the cycle (two ranks, load, stop) until the
+        counter increases during a stop.
+        """
+        load = dedent("""
+            import os, sys
+            d, stop = sys.argv[1], sys.argv[2]
+            pid = os.getpid()
+            i = 0
+            err = 0
+            errs_in_sequence = 0
+            while not os.path.exists(stop) and os.path.isdir(d):
+                h = "%s/h.%d.%d" % (d, pid, i)
+                link = "%s/l.%d.%d" % (d, pid, i)
+                try:
+                    with open(h, "w") as f:
+                        f.write("%d %d" % (pid, i))
+                    os.link(h, link)
+                    os.unlink(h)
+                    if i % 10 != 0:
+                        os.unlink(link)
+                    errs_in_sequence = 0
+                except OSError as e:
+                    print("error: %s" % e, file=sys.stderr)
+                    err += 1
+                    errs_in_sequence += 1
+                    if errs_in_sequence >= 20:
+                        break
+                i += 1
+            print("ops=%d err=%d" % (i, err))
+            """)
+        cycles = 5
+        dirs = [f"mig{n}" for n in range(4)]
+        # an export pin moves only a directory with entries
+        self.mount_a.run_shell_payload(
+            " && ".join(f"mkdir {d} && touch {d}/keep" for d in dirs))
+        script = self.mount_a.client_remote.mktemp(data=load)
+
+        def rank1_stopping_epoch():
+            """
+            Return the epoch of the MDSMap of the file system if rank 1 is
+            in up:stopping or stopped, else None. "status" of the MDS gives
+            this epoch as mdsmap_epoch. The epoch of the FSMap can be
+            higher, for example after a change of a standby. Read the map
+            one time: rank 1 can leave it between two reads.
+            """
+            mdsmap = self.fs.get_mds_map()
+            if 1 in mdsmap['stopped']:
+                return mdsmap['epoch']
+            for info in mdsmap['info'].values():
+                if info['rank'] == 1 and info['state'] == 'up:stopping':
+                    return mdsmap['epoch']
+            return None
+
+        for cycle in range(cycles):
+            self.fs.set_max_mds(2)
+            status = self.fs.wait_for_daemons()
+            rank_0_id = self.fs.get_rank(rank=0, status=status)['name']
+            for d in dirs:
+                self._force_migrate(d)
+            self.mount_a.run_shell_payload("rm -f stop_load")
+            loads = [self.mount_a.run_shell_payload(
+                f"python3 {script} {d} stop_load", wait=False)
+                for d in dirs for _ in range(2)]
+            try:
+                time.sleep(8)
+                deferred = self.get_mdc_stat("strays_migration_deferred",
+                                             mds_id=rank_0_id)
+                before = self.get_mdc_stat("strays_migrated",
+                                           mds_id=rank_0_id)
+                self.fs.set_max_mds(1)
+                epochs = []
+
+                def stopping_seen():
+                    epochs.append(rank1_stopping_epoch())
+                    return epochs[-1] is not None
+                self.wait_until_true(stopping_seen, timeout=60, period=0.2)
+                epoch = epochs[-1]
+                # Rank 0 can migrate a stray until it has the MDSMap.
+                self.wait_until_true(
+                    lambda: self.fs.rank_tell(["status"],
+                                              rank=0)['mdsmap_epoch']
+                    >= epoch, timeout=30, period=0.2)
+                migrated = self.get_mdc_stat("strays_migrated",
+                                             mds_id=rank_0_id)
+                # The loads continue during the stop: the migrations need
+                # them. Then a stop can take some minutes.
+                self.wait_until_true(lambda: self._is_stopped(1),
+                                     timeout=600)
+                after = self.get_mdc_stat("strays_migrated",
+                                          mds_id=rank_0_id)
+                deferred = self.get_mdc_stat("strays_migration_deferred",
+                                             mds_id=rank_0_id) - deferred
+            finally:
+                self.mount_a.run_shell_payload("touch stop_load", timeout=30,
+                                               check_status=False)
+                self.wait_until_true(
+                    lambda: all(p.finished for p in loads), timeout=60)
+            for p in loads:
+                p.wait()
+                out = p.stdout.getvalue().strip()
+                log.info(f"load: {out}")
+                self.assertRegex(out, r"^ops=[1-9][0-9]* err=0$")
+            log.info(f"cycle {cycle}: strays that rank 0 migrated: {before} "
+                     f"before the stop, {migrated - before} before rank 0 "
+                     f"saw up:stopping, {after - migrated} during the stop; "
+                     f"rank 0 kept a stray for the stopping rank {deferred} "
+                     f"times")
+            self.assertEqual(after, migrated,
+                             "rank 0 migrated strays to the stopping rank 1")
+            self.mount_a.run_shell_payload(
+                "for f in mig*/l.*; do n=${f##*/l.}; "
+                "test \"$(cat $f)\" = \"${n%.*} ${n##*.}\" || exit 1; done")
+            if deferred > 0:
+                break
+            self.mount_a.run_shell_payload(
+                f"find {' '.join(dirs)} -type f ! -name keep -delete")
+        else:
+            self.fail(f"no stop of {cycles} made rank 0 keep a stray "
+                      f"for the stopping rank")
 
     def test_migration_target_stops_and_restarts(self):
         """
@@ -926,6 +1291,108 @@ ln dir_1/original dir_2/linkto
 
         # See that the stray reached rank 0
         self.assertEqual(self.get_mdc_stat("strays_created", rank_0_id), 1)
+
+    def test_stop_with_stray_reintegration(self):
+        """
+        That a rank stops while clients make hard links, unlink the
+        primary names and rename the remote links in its directories. The
+        MDS reintegrates the strays of the unlinked primary names. In each
+        cycle the rank stops, each kept link has its content, no operation
+        fails, and rank 0 keeps its daemon.
+
+        This is a stress test for a race: a stop waited for ever for a
+        stray that a reintegration moved. A run does not hit the race in
+        each cycle.
+        """
+        load = dedent("""
+            import os, sys
+            d, stop = sys.argv[1], sys.argv[2]
+            pid = os.getpid()
+            i = 0
+            err = 0
+            errs_in_sequence = 0
+            while not os.path.exists(stop) and os.path.isdir(d):
+                h = "%s/h.%d.%d" % (d, pid, i)
+                link = "%s/l.%d.%d" % (d, pid, i)
+                try:
+                    with open(h, "w") as f:
+                        f.write("%d %d" % (pid, i))
+                    os.link(h, link)
+                    os.unlink(h)
+                    if i % 10 == 0:
+                        os.rename(link, "%s/k.%d.%d" % (d, pid, i))
+                    else:
+                        os.unlink(link)
+                    errs_in_sequence = 0
+                except OSError as e:
+                    print("error: %s" % e, file=sys.stderr)
+                    err += 1
+                    errs_in_sequence += 1
+                    if errs_in_sequence >= 20:
+                        break
+                i += 1
+            print("ops=%d err=%d" % (i, err))
+            """)
+        self.fs.set_max_mds(2)
+        status = self.fs.wait_for_daemons()
+        gid0 = self.fs.get_rank(rank=0, status=status)['gid']
+        dirs = [f"x{n}" for n in range(3)]
+        # an export pin moves only a directory with entries
+        self.mount_a.run_shell_payload(
+            " && ".join(f"mkdir {d} && touch {d}/keep" for d in dirs))
+        script = self.mount_a.client_remote.mktemp(data=load)
+
+        def on_rank1(d):
+            # The load can fragment a directory, so it can be more than one
+            # subtree. A dirfrag that is still in a subtree of rank 0 is not
+            # examined, so a load can start before the last dirfrag moves.
+            subtrees = self._get_subtrees(rank="all", path=f"/{d}")
+            return bool(subtrees) and \
+                all(s['auth_first'] == 1 for s in subtrees)
+
+        for cycle in range(3):
+            log.info(f"cycle {cycle}")
+            for d in dirs:
+                self.mount_a.setfattr(d, "ceph.dir.pin", "1")
+            self.wait_until_true(lambda: all(map(on_rank1, dirs)),
+                                 timeout=120)
+            self.mount_a.run_shell_payload("rm -f stop_load")
+            loads = [self.mount_a.run_shell_payload(
+                f"python3 {script} {d} stop_load", wait=False)
+                for d in dirs for _ in range(2)]
+            try:
+                time.sleep(5)
+                start = time.monotonic()
+                self.fs.set_max_mds(1)
+                # The loads continue during the stop: the race needs them.
+                # Then a stop can take some minutes.
+                self.wait_until_true(lambda: self._is_stopped(1),
+                                     timeout=600)
+                log.info(f"cycle {cycle}: rank 1 stopped in "
+                         f"{time.monotonic() - start:.1f} s")
+            finally:
+                # Stop the loads also when the test fails, before tearDown
+                # unmounts the client.
+                self.mount_a.run_shell_payload("touch stop_load", timeout=30,
+                                               check_status=False)
+                self.wait_until_true(
+                    lambda: all(p.finished for p in loads), timeout=60)
+            for p in loads:
+                p.wait()
+                out = p.stdout.getvalue().strip()
+                log.info(f"load: {out}")
+                self.assertRegex(out, r"^ops=[1-9][0-9]* err=0$")
+            self.mount_a.run_shell_payload(
+                "for f in x*/k.*; do n=${f##*/k.}; "
+                "test \"$(cat $f)\" = \"${n%.*} ${n##*.}\" || exit 1; done")
+            # Each cycle starts with the directories of the first cycle: only
+            # "keep" stays.
+            self.mount_a.run_shell_payload(
+                f"find {' '.join(dirs)} -type f ! -name keep -delete")
+            self.fs.set_max_mds(2)
+            status = self.fs.wait_for_daemons()
+            self.assertEqual(
+                self.fs.get_rank(rank=0, status=status)['gid'], gid0)
 
     def test_migrate_unlinked_dir(self):
         """
@@ -1120,6 +1587,60 @@ touch pin/placeholder
         self._wait_for_counter("purge_queue", "pq_executed", 2)
 
         self.await_data_pool_empty()
+
+    def test_snapshot_remove_reloaded_stray(self):
+        """
+        That a stray which was trimmed from the cache while a snapshot kept
+        it is purged once the snapshot is gone and the stray is loaded again
+        and released, here by a scrub of ~mdsdir.
+        """
+        self.fs.set_allow_new_snaps(True)
+
+        # A hard link gives the file its own snaprealm, so that the
+        # snapshot keeps the stray of the file.
+        size = 1024 * 1024
+        self.mount_a.run_shell(["mkdir", "snapdir"])
+        self.mount_a.write_n_mb("snapdir/file_a", 1)
+        self.mount_a.run_shell(["ln", "snapdir/file_a", "snapdir/file_b"])
+        file_a_ino = self.mount_a.path_to_ino("snapdir/file_a")
+        self.mount_a.run_shell(["mkdir", "snapdir/.snap/snap1"])
+        self.mount_a.run_shell(["rm", "-f", "snapdir/file_b"])
+        self.mount_a.run_shell(["rm", "-f", "snapdir/file_a"])
+        self.mount_a.umount_wait()
+
+        # The snapshot keeps the stray; only its head objects are truncated.
+        self._wait_for_counter("mds_cache", "strays_enqueued", 1)
+        self._wait_for_counter("purge_queue", "pq_executed", 1)
+        self.assertEqual(self.get_mdc_stat("num_strays"), 1)
+
+        # Trim the clean stray from the cache.
+        self.fs.rank_asok(["flush", "journal"])
+        self.fs.rank_tell(["cache", "drop"])
+        self.assertFalse(self.fs.rank_asok(["dump", "inode", str(file_a_ino)]))
+
+        # Nothing evaluates a stray that is not in the cache.
+        self.mount_a.mount_wait()
+        self.mount_a.run_shell(["rmdir", "snapdir/.snap/snap1"])
+        self.fs.rank_asok(["flush", "journal"])
+        self.assertEqual(self.get_mdc_stat("num_strays"), 1)
+        self.assertEqual(self.get_mdc_stat("strays_enqueued"), 1)
+
+        # The scrub loads the stray and lets go of it again.
+        self.fs.run_scrub(["start", "~mdsdir", "recursive"])
+        self.assertTrue(self.fs.wait_until_scrub_complete(sleep=5, timeout=60))
+        self.assertTrue(self.fs.rank_asok(["dump", "inode", str(file_a_ino)])
+                        or self.get_mdc_stat("num_strays") == 0)
+
+        self.wait_until_equal(
+            lambda: self.get_mdc_stat("num_strays"),
+            expect_val=0, timeout=60
+        )
+        self.assertEqual(self.get_mdc_stat("strays_enqueued"), 2)
+        self.fs.rank_asok(["flush", "journal"])
+        self.wait_until_true(
+            lambda: self.fs.data_objects_absent(file_a_ino, size),
+            timeout=60
+        )
 
     def test_stale_snap_remote_dentry_purging_stray(self):
         """

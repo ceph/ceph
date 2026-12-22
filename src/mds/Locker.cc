@@ -3509,7 +3509,7 @@ void Locker::handle_client_caps(const cref_t<MClientCaps> &m)
 	  << " flags 0x" << std::hex << m->flags << std::dec << dendl;
 
   Session *session = mds->get_session(m);
-  if (!mds->is_clientreplay() && !mds->is_active() && !mds->is_stopping()) {
+  if (!mds->is_clientreplay() && !mds->is_active() && !mds->is_stopping_or_draining()) {
     if (!session) {
       dout(5) << " no session, dropping " << *m << dendl;
       return;
@@ -4384,7 +4384,7 @@ void Locker::handle_client_cap_release(const cref_t<MClientCapRelease> &m)
   client_t client = m->get_source().num();
   dout(10) << "handle_client_cap_release " << *m << dendl;
 
-  if (!mds->is_clientreplay() && !mds->is_active() && !mds->is_stopping()) {
+  if (!mds->is_clientreplay() && !mds->is_active() && !mds->is_stopping_or_draining()) {
     mds->wait_for_replay(new C_MDS_RetryMessage(mds, m));
     return;
   }
@@ -4828,7 +4828,7 @@ SimpleLock *Locker::get_lock(int lock_type, const MDSCacheObjectInfo &info)
 void Locker::handle_lock(const cref_t<MLock> &m)
 {
   // nobody should be talking to us during recovery.
-  ceph_assert(mds->is_rejoin() || mds->is_clientreplay() || mds->is_active() || mds->is_stopping());
+  ceph_assert(mds->is_rejoin() || mds->is_clientreplay() || mds->is_active() || mds->is_stopping_or_draining());
 
   SimpleLock *lock = get_lock(m->get_lock_type(), m->get_object_info());
   if (!lock) {
@@ -5451,6 +5451,20 @@ void Locker::scatter_writebehind_finish(ScatterLock *lock, MutationRef& mut)
 
   if (lock->is_stable())
     lock->finish_waiters(ScatterLock::WAIT_STABLE);
+
+  /* The root rank gathered a change of the fragment tree of the root from
+   * another rank, for example a split or a merge of a dirfrag of the
+   * root that the other rank owns, or the resolve after a journal reset
+   * changed the tree (MDCache::mark_root_fragtree_dirty()). The root
+   * inode object gets the new fragment tree only when the log segment of
+   * this event expires. A root rank with little work can keep the segment
+   * for a long time, so flush the journal. The event is safe and the root
+   * inode is dirty in its segment here.
+   */
+  if (lock->get_type() == CEPH_LOCK_IDFT && in->is_root()) {
+    mds->mdcache->queue_root_journal_flush(
+      "fragment tree of the root directory changed");
+  }
 
   //scatter_eval_gather(lock);
 }

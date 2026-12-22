@@ -895,10 +895,14 @@ class VolumeClient(CephfsClient["Module"]):
         """
         Send quarantine command to any active MDS. The MDS will forward the
         request to the authoritative rank via rdlock_path_pin_ref() if needed.
+        Rank 0 in up:draining has the active role: it does not leave, and it
+        takes the command, like a rank in up:active.
         """
         for rank_name, gid in sorted(mds_map.get('up', {}).items()):
             info = mds_map['info'].get(f"gid_{gid}")
-            if info and info['state'] in ('up:active', 'up:clientreplay'):
+            if info and (info['state'] in ('up:active', 'up:clientreplay') or
+                         (info['state'] == 'up:draining' and
+                          info.get('rank') == 0)):
                 cmd_dict = {"prefix": cmd_prefix, "path": path}
                 log.debug("Sending %s to MDS gid %s (%s)", cmd_prefix, gid, rank_name)
                 # one_shot: fail with EPIPE (and let the caller retry) should

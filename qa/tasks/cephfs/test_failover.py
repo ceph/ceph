@@ -340,6 +340,48 @@ class TestClusterResize(CephFSTestCase):
 
         self.fs.wait_for_daemons(timeout=90)
 
+    def test_shrink_after_rmfailed(self):
+        """
+        That a lower max_mds does not abort the monitor when the highest rank
+        is in the file system with no daemon, after "mds rmfailed".
+        """
+
+        self.fs.grow(2)
+        self.fs.set_joinable(False)
+        self.fs.rank_fail(rank=1)
+        self.run_ceph_cmd("mds", "rmfailed", f"{self.fs.name}:1",
+                          "--yes-i-really-mean-it")
+
+        mds_map = self.fs.get_mds_map()
+        self.assertIn(1, mds_map['in'])
+        self.assertNotIn(1, mds_map['failed'])
+
+        quorum = json_loads(self.get_ceph_cmd_stdout(
+            "quorum_status", "--format=json"))['quorum_names']
+
+        # The leader monitor resizes the cluster in its tick. Before the fix,
+        # the tick called get_info() for rank 1 and the leader aborted.
+        # Read the interval now: after an abort, a command with no time
+        # limit waits for a monitor.
+        tick = float(self.config_get("mon", "mon_tick_interval"))
+
+        # "fs set max_mds" also makes the file system joinable. Before the
+        # fix, the leader can abort before it answers the command: limit its
+        # time, so that the test fails and does not wait with no end.
+        self.run_ceph_cmd("fs", "set", self.fs.name, "max_mds", "1",
+                          "--yes-i-really-mean-it", timeoutcmd=60)
+        time.sleep(2 * tick + 1)
+
+        # The other monitors can make a new quorum after the leader aborts,
+        # so "ceph status" can still answer. Ask each monitor.
+        for mon in quorum:
+            self.run_ceph_cmd("tell", f"mon.{mon}", "mon_status",
+                              timeoutcmd=60)
+        mds_map = self.fs.get_mds_map()
+        self.assertEqual(mds_map['max_mds'], 1)
+        self.assertIn(1, mds_map['in'])
+        self.assertNotIn('mds_1', mds_map['up'])
+
 class TestFailoverBeaconHealth(CephFSTestCase):
     CLIENTS_REQUIRED = 1
     MDSS_REQUIRED = 1
@@ -811,6 +853,64 @@ class TestStandbyReplay(CephFSTestCase):
 
         status = self._confirm_single_replay()
         self.assertTrue(standby_count, len(list(status.get_standbys())))
+
+    def test_reset_with_standby_replay(self):
+        """
+        That "fs reset" fails a standby-replay daemon that stays in the file
+        system after the failure of its rank, and that the monitors stay up.
+        """
+
+        for mount in self.mounts:
+            mount.umount_wait()
+
+        self._confirm_no_replay()
+        self.fs.set_max_mds(1)
+        self.fs.set_allow_standby_replay(True)
+        status = self._confirm_single_replay()
+        replay = self.fs.get_replay(rank=0, status=status)
+        self.assertIsNotNone(replay)
+
+        # The monitor does not promote the follower of a failed rank while
+        # the file system is not joinable, so the follower stays.
+        self.fs.set_joinable(False)
+        self.fs.rank_fail(rank=0)
+
+        def rank_down_follower_up():
+            st = self.fs.status()
+            mds_map = self.fs.get_mds_map(status=st)
+            replays = [info['gid'] for info in self.fs.get_replays(status=st)]
+            return len(mds_map['up']) == 0 and replays == [replay['gid']]
+        self.wait_until_true(rank_down_follower_up, timeout=60)
+
+        status = self.fs.status()
+        epoch = status['epoch']
+        created = self.fs.get_mds_map(status=status)['created']
+
+        # Before the fix, the leader monitor aborted in FSMap::sanity() and
+        # the command did not return.
+        self.run_ceph_cmd("fs", "reset", self.fs.name,
+                          "--yes-i-really-mean-it", timeoutcmd=120)
+
+        # Find the first map of the new file system. It must not have the
+        # follower: the reset failed it. The new file system is joinable,
+        # so a standby can take rank 0 in the same map.
+        latest = self.fs.status()['epoch']
+        reset_map = None
+        for e in range(epoch + 1, latest + 1):
+            mds_map = self.fs.get_mds_map(status=self.fs.status(epoch=e))
+            if mds_map['created'] != created:
+                reset_map = mds_map
+                break
+        self.assertIsNotNone(reset_map)
+        self.assertNotIn(f"gid_{replay['gid']}", reset_map['info'])
+        self.assertEqual([info['name'] for info in reset_map['info'].values()
+                          if info['state'] == 'up:standby-replay'], [])
+        self.assertEqual(reset_map['in'], [0])
+
+        self.fs.set_joinable(True)
+        status = self.fs.wait_for_daemons()
+        self.assertEqual(len(list(self.fs.get_ranks(status=status))), 1)
+        self.assertEqual(list(self.fs.get_replays(status=status)), [])
 
     def test_health_warn_oversize_cache_has_no_counters(self):
         '''

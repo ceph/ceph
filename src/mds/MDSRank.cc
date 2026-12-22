@@ -100,7 +100,7 @@ public:
       return;
     }
 
-    if (!mds->is_active()) {
+    if (!mds->has_active_role()) {
       dout(5) << __func__ << ": MDS not active, no-op" << dendl;
       complete(0);
       return;
@@ -741,7 +741,7 @@ void MDSRankDispatcher::tick()
   sessionmap.update_average_session_age();
 
   // ...
-  if (is_clientreplay() || is_active() || is_stopping()) {
+  if (is_clientreplay() || is_active() || is_stopping_or_draining()) {
     MDSPhaseTracker::Timer locker_timer(&phase_tracker, l_mdsp_locker_tick);
     server->clear_laggy_clients();
     server->find_idle_sessions();
@@ -758,11 +758,25 @@ void MDSRankDispatcher::tick()
   if (is_reconnect())
     server->reconnect_tick();
 
-  if (is_active()) {
+  if (has_active_role()) {
     {
       MDSPhaseTracker::Timer balancer_timer(&phase_tracker, l_mdsp_balancer_tick);
       balancer->tick();
     }
+    /* Rank 0 keeps the root inode, so it keeps the active role while it
+     * is in the draining set. It exports its subtrees. Do this after
+     * MDBalancer::tick(), which handles the export pins, and before the
+     * cancel of a stale freeze below: the cancel only queues the waiters
+     * of the subtree. If the pass ran after the cancel, it could freeze
+     * the same subtree again before these waiters run.
+     */
+    if (whoami == 0 && mdsmap->is_drain_requested(whoami)) {
+      mdcache->drain_root_rank_pass();
+    }
+    /* Merge the dirfrags of the root after the drain of rank 0. Do this
+     * before the cancel of a stale fragment freeze, for the same reason.
+     */
+    mdcache->maybe_merge_root_dirfrags();
     mdcache->find_stale_fragment_freeze();
     mdcache->migrator->find_stale_export_freeze();
 
@@ -782,39 +796,94 @@ void MDSRankDispatcher::tick()
     }
   }
 
-  if (is_active() || is_stopping()) {
+  if (is_active() || is_stopping_or_draining()) {
     update_targets();
   }
 
   // shut down?
-  if (is_stopping()) {
-    if (mdcache->shutdown_pass()) {
-      uint64_t pq_progress = 0 ;
-      uint64_t pq_total = 0;
-      size_t pq_in_flight = 0;
-      if (!purge_queue.drain(&pq_progress, &pq_total, &pq_in_flight)) {
-        dout(5) << "shutdown_pass=true, but still waiting for purge queue"
-                << dendl;
-        // This takes unbounded time, so we must indicate progress
-        // to the administrator: we do it in a slightly imperfect way
-        // by sending periodic (tick frequency) clog messages while
-        // in this state.
-        clog->info() << "MDS rank " << whoami << " waiting for purge queue ("
-          << std::dec << pq_progress << "/" << pq_total << " " << pq_in_flight
-          << " files purging" << ")";
-      } else {
-        dout(5) << "shutdown_pass=true, finished w/ shutdown, moving to "
-                   "down:stopped" << dendl;
-        stopping_done();
-      }
-    }
-    else {
-      dout(5) << "shutdown_pass=false" << dendl;
-    }
+  if (is_leaving()) {
+    shutdown_tick(true);
+  }
+
+  if (is_draining() && is_leaving()) {
+    /* Two ranks that leave at the same time can each freeze a subtree for
+     * an export, while a request on each rank waits for an auth pin in the
+     * subtree of the other rank (see Migrator::find_stale_export_freeze()).
+     * A rank with the active role cancels such a freeze (see above). A
+     * rank in up:draining that leaves also cancels it, so that two
+     * draining ranks do not wait with no end. One rank that cancels ends
+     * the cycle, so up:stopping does not do this.
+     *
+     * Do this after shutdown_tick(): the cancel only queues the waiters of
+     * the subtree, and they run after tick(). If MDCache::shutdown_pass()
+     * ran after the cancel, it could start the export of the same subtree
+     * again and freeze it before these waiters run. The next pass that can
+     * start an export comes with the next tick: between the ticks,
+     * shutdown_tick() runs only when no auth subtree is left.
+     */
+    mdcache->find_stale_fragment_freeze();
+    mdcache->migrator->find_stale_export_freeze();
   }
 
   // Expose ourselves to Beacon to update health indicators
   beacon.notify_health(this);
+}
+
+void MDSRank::shutdown_tick(bool from_tick)
+{
+  if (!mdcache->shutdown_pass(from_tick)) {
+    dout(5) << "shutdown_pass=false" << dendl;
+  } else {
+    uint64_t pq_progress = 0 ;
+    uint64_t pq_total = 0;
+    size_t pq_in_flight = 0;
+    if (!purge_queue.drain(&pq_progress, &pq_total, &pq_in_flight)) {
+      dout(5) << "shutdown_pass=true, but still waiting for purge queue"
+              << dendl;
+      // This takes unbounded time, so we must indicate progress
+      // to the administrator: we do it in a slightly imperfect way
+      // by sending periodic (tick frequency) clog messages while
+      // in this state.
+      if (from_tick) {
+        clog->info() << "MDS rank " << whoami << " waiting for purge queue ("
+          << std::dec << pq_progress << "/" << pq_total << " " << pq_in_flight
+          << " files purging" << ")";
+      }
+    } else {
+      dout(5) << "shutdown_pass=true, finished w/ shutdown, moving to "
+              << (is_draining() ? "down:drained" : "down:stopped") << dendl;
+      stopping_done();
+      return;
+    }
+  }
+
+  /* After the subtrees and the strays left the rank, the remaining steps
+   * of MDCache::shutdown_pass() close the client sessions, trim the log
+   * and empty the cache. Each step waits for I/O that usually takes much
+   * less time than a tick. A client that wants to open a session with
+   * this rank waits until the MDSMap shows the rank down. Thus do not
+   * wait for the next tick: run the next pass after a short delay.
+   */
+  if (mdcache->is_shutdown_exported() && !shutdown_tick_event) {
+    shutdown_tick_event = timer.add_event_after(
+      SHUTDOWN_TICK_INTERVAL,
+      new LambdaContext([this](int) {
+        shutdown_tick_event = nullptr;
+        // tick() does no work while the connection to the monitors is laggy
+        if (is_leaving() && !beacon.is_laggy()) {
+          shutdown_tick(false);
+        }
+      }));
+  }
+}
+
+void MDSRank::cancel_shutdown_tick()
+{
+  ceph_assert(ceph_mutex_is_locked_by_me(mds_lock));
+  if (shutdown_tick_event) {
+    timer.cancel_event(shutdown_tick_event);
+    shutdown_tick_event = nullptr;
+  }
 }
 
 void MDSRankDispatcher::shutdown()
@@ -1012,6 +1081,136 @@ void MDSRank::handle_write_error_with_lock(int err)
   handle_write_error(err);
 }
 
+void MDSRank::queue_journal_flush(std::string_view reason)
+{
+  ceph_assert(ceph_mutex_is_locked_by_me(mds_lock));
+
+  switch (queued_journal_flush) {
+  case QueuedJournalFlush::QUEUED:
+    dout(10) << __func__ << ": " << reason << ": a flush is queued already"
+             << dendl;
+    return;
+  case QueuedJournalFlush::RUNNING:
+    dout(10) << __func__ << ": " << reason
+             << ": flush again after the flush in progress" << dendl;
+    queued_journal_flush_again = true;
+    return;
+  case QueuedJournalFlush::IDLE:
+    break;
+  }
+
+  if (is_leaving()) {
+    dout(10) << __func__ << ": " << reason
+             << ": no flush, the rank trims its journal when it leaves" << dendl;
+    return;
+  }
+
+  queued_journal_flush = QueuedJournalFlush::QUEUED;
+
+  /* Keep a minimum interval between the end of the last flush and the
+   * start of the next one. The first flush after a quiet time starts
+   * immediately.
+   */
+  const auto interval = g_conf().get_val<std::chrono::seconds>(
+    "mds_flush_journal_after_root_fragment_interval");
+  const auto now = mono_clock::now();
+  if (has_active_role() && interval.count() > 0 &&
+      queued_journal_flush_end != mono_clock::zero() &&
+      now < queued_journal_flush_end + interval) {
+    const double delay = std::chrono::duration<double>(
+      queued_journal_flush_end + interval - now).count();
+    dout(5) << __func__ << ": " << reason << ": queue a flush in " << delay
+            << "s, at the end of the minimum interval" << dendl;
+    queued_journal_flush_event = timer.add_event_after(
+      delay,
+      new LambdaContext([this](int) {
+        queued_journal_flush_event = nullptr;
+        start_queued_journal_flush();
+      }));
+    return;
+  }
+
+  auto fin = new MDSInternalContextWrapper(this,
+    new LambdaContext([this](int r) {
+      start_queued_journal_flush();
+    }));
+  if (has_active_role()) {
+    dout(5) << __func__ << ": " << reason << ": queue a flush" << dendl;
+    queue_waiter(fin);
+  } else {
+    dout(5) << __func__ << ": " << reason
+            << ": flush when the rank is active" << dendl;
+    wait_for_active(fin);
+  }
+}
+
+void MDSRank::cancel_queued_journal_flush()
+{
+  ceph_assert(ceph_mutex_is_locked_by_me(mds_lock));
+  if (queued_journal_flush_event) {
+    timer.cancel_event(queued_journal_flush_event);
+    queued_journal_flush_event = nullptr;
+    queued_journal_flush = QueuedJournalFlush::IDLE;
+  }
+}
+
+void MDSRank::start_queued_journal_flush()
+{
+  ceph_assert(queued_journal_flush == QueuedJournalFlush::QUEUED);
+  /* The rank can lose the active role after the flush was queued: it can
+   * leave up:active, or a rank other than 0 can become up:draining in
+   * place of up:active. C_Flush_Journal does nothing then. A rank that
+   * drains or stops trims its journal when it leaves. A new flush is not
+   * necessary: the repeat flag is set only while a flush runs, and the end
+   * of that flush cleared it.
+   */
+  if (!has_active_role()) {
+    dout(5) << __func__ << ": no flush: the rank is not active" << dendl;
+    queued_journal_flush = QueuedJournalFlush::IDLE;
+    return;
+  }
+  /* A queued flush can start some time after the request: at the end of
+   * the minimum interval, or when the rank becomes active. Do not start it
+   * if the operator set the option to false in that time.
+   */
+  if (!g_conf().get_val<bool>("mds_flush_journal_after_root_fragment")) {
+    dout(5) << __func__ << ": no flush: "
+            << "mds_flush_journal_after_root_fragment is false" << dendl;
+    queued_journal_flush = QueuedJournalFlush::IDLE;
+    return;
+  }
+  queued_journal_flush = QueuedJournalFlush::RUNNING;
+  dout(5) << __func__ << dendl;
+
+  auto ss = std::make_shared<std::ostringstream>();
+  auto fin = new LambdaContext([this, ss](int r) {
+    finish_queued_journal_flush(r, ss->str());
+  });
+  auto flush = new C_Flush_Journal(mdcache, mdlog, this, ss.get(), fin);
+  flush->send();
+}
+
+void MDSRank::finish_queued_journal_flush(int r, std::string_view err)
+{
+  ceph_assert(queued_journal_flush == QueuedJournalFlush::RUNNING);
+  queued_journal_flush = QueuedJournalFlush::IDLE;
+  queued_journal_flush_end = mono_clock::now();
+  if (r == 0) {
+    dout(5) << __func__ << ": the journal is flushed" << dendl;
+  } else {
+    dout(1) << "flush of the journal failed: "
+            << (err.empty() ? cpp_strerror(r) : std::string(err)) << dendl;
+  }
+  /* Request the next flush as the first one: the request tests
+   * mds_flush_journal_after_root_fragment and the minimum interval.
+   */
+  if (queued_journal_flush_again) {
+    queued_journal_flush_again = false;
+    mdcache->queue_root_journal_flush(
+      "events after the start of the last flush");
+  }
+}
+
 void *MDSRank::ProgressThread::entry()
 {
   std::unique_lock l(mds->mds_lock);
@@ -1118,7 +1317,7 @@ bool MDSRank::_dispatch(const cref_t<Message> &m, bool new_msg)
     el < 60.0)*/
   for (int i=0; i<g_conf()->mds_thrash_exports; i++) {
     set<mds_rank_t> s;
-    if (!is_active()) break;
+    if (!has_active_role()) break;
     mdsmap->get_mds_set(s, MDSMap::STATE_ACTIVE);
     if (s.size() < 2 || CInode::count() < 10)
       break;  // need peers for this to work.
@@ -1149,7 +1348,7 @@ bool MDSRank::_dispatch(const cref_t<Message> &m, bool new_msg)
   }
   // hack: thrash fragments
   for (int i=0; i<g_conf()->mds_thrash_fragments; i++) {
-    if (!is_active()) break;
+    if (!has_active_role()) break;
     if (mdcache->get_num_fragmenting_dirs() > 5 * g_conf()->mds_thrash_fragments) break;
     dout(7) << "mds thrashing fragments pass " << (i+1) << "/" << g_conf()->mds_thrash_fragments << dendl;
 
@@ -1975,7 +2174,13 @@ void MDSRank::replay_done()
     inotable->save(new C_MDSInternalNoop);
   }
 
-  if (mdsmap->get_num_in_mds() == 1 &&
+  /* A drained rank with no daemon is in, but it has no metadata and an
+   * empty journal. It takes no part in resolve, so do not count it. Rank 0
+   * keeps its daemon when it is drained, and it takes part in resolve.
+   */
+  std::set<mds_rank_t> drained;
+  mdsmap->get_drained_down_mds_set(drained);
+  if (mdsmap->get_num_in_mds() - drained.size() == 1 &&
       mdsmap->get_num_failed_mds() == 0) { // just me!
     dout(2) << "i am alone, moving to state reconnect" << dendl;
     request_state(MDSMap::STATE_RECONNECT);
@@ -2090,7 +2295,22 @@ void MDSRank::rejoin_done()
       ceph_assert(mdcache->is_subtrees());
     } else {
       dout(1) << " empty cache, no subtrees, leaving cluster" << dendl;
-      request_state(MDSMap::STATE_STOPPED);
+      /* The rank finished its drain or its stop before the last failure.
+       * Request down:drained if the drain is still requested. Also
+       * request it for a rank whose drain was cleared, if the rank is
+       * below max_mds or a higher rank is in: down:stopped removes the
+       * rank from in, and "in" must have no gap. A drained rank stays in.
+       * A standby starts it again, or the monitor stops it when it is the
+       * highest rank and max_mds is lower.
+       */
+      if (whoami != 0 &&
+          (mdsmap->is_drain_requested(whoami) ||
+           whoami < mdsmap->get_max_mds() ||
+           whoami < mdsmap->get_last_in_mds())) {
+        request_state(MDSMap::STATE_DRAINED);
+      } else {
+        request_state(MDSMap::STATE_STOPPED);
+      }
     }
     return;
   }
@@ -2189,7 +2409,7 @@ void MDSRank::active_start()
 void MDSRank::recovery_done(int oldstate)
 {
   dout(1) << "recovery_done -- successful recovery!" << dendl;
-  ceph_assert(is_clientreplay() || is_active());
+  ceph_assert(is_clientreplay() || is_active() || is_draining());
 
   if (oldstate == MDSMap::STATE_CREATING)
     return;
@@ -2308,10 +2528,30 @@ void MDSRank::stopping_start()
 
 void MDSRank::stopping_done()
 {
+  if (is_draining()) {
+    dout(2) << "Finished draining..." << dendl;
+    // tell monitor that the rank is drained: it has no metadata and an
+    // empty journal.
+    request_state(MDSMap::STATE_DRAINED);
+    return;
+  }
+
   dout(2) << "Finished stopping..." << dendl;
 
   // tell monitor we shut down cleanly.
   request_state(MDSMap::STATE_STOPPED);
+}
+
+void MDSRank::draining_start()
+{
+  // Rank 0 keeps the root inode: it drains with the active role and
+  // does not leave (see MDCache::drain_root_rank_pass()).
+  ceph_assert(whoami != 0);
+
+  dout(2) << "Draining..." << dendl;
+  // A draining rank exports its metadata and flushes its journal like a
+  // stopping rank. Only the final state differs (see stopping_done()).
+  stopping_start();
 }
 
 void MDSRankDispatcher::handle_mds_map(
@@ -2348,7 +2588,7 @@ void MDSRankDispatcher::handle_mds_map(
   }
 
   // Validate state transitions while I hold a rank
-  if (!MDSMap::state_transition_valid(oldstate, state)) {
+  if (!MDSMap::state_transition_valid(oldstate, state, whoami)) {
     derr << "Invalid state transition " << ceph_mds_state_name(oldstate)
       << "->" << ceph_mds_state_name(state) << dendl;
     respawn();
@@ -2419,7 +2659,8 @@ void MDSRankDispatcher::handle_mds_map(
 	    handle_mds_failure(r);
 	  } else {
 	    ceph_assert(info.state == MDSMap::STATE_STARTING ||
-		   info.state == MDSMap::STATE_ACTIVE);
+		   info.state == MDSMap::STATE_ACTIVE ||
+		   info.state == MDSMap::STATE_DRAINING);
 	    // -> stopped (missing) -> starting -> active
 	    restart.insert(r);
 	    mdcache->migrator->handle_mds_failure_or_stop(r);
@@ -2437,7 +2678,8 @@ void MDSRankDispatcher::handle_mds_map(
 	} else {
 	  ceph_assert(info.state == MDSMap::STATE_CREATING ||
 		 info.state == MDSMap::STATE_STARTING ||
-		 info.state == MDSMap::STATE_ACTIVE);
+		 info.state == MDSMap::STATE_ACTIVE ||
+		 info.state == MDSMap::STATE_DRAINING);
 	}
       }
     }
@@ -2455,14 +2697,25 @@ void MDSRankDispatcher::handle_mds_map(
         ceph_assert (state == MDSMap::STATE_REPLAY);
     } else {
       // did i just recover?
-      if ((is_active() || is_clientreplay()) &&
+      if ((is_active() || is_clientreplay() || is_draining()) &&
           (oldstate == MDSMap::STATE_CREATING ||
 	   oldstate == MDSMap::STATE_REJOIN ||
 	   oldstate == MDSMap::STATE_RECONNECT))
         recovery_done(oldstate);
 
-      if (is_active()) {
-        active_start();
+      if (is_active() || is_draining()) {
+        /* The monitor sets up:draining in place of up:active for a rank in
+         * the draining set: do the up:active work first. Rank 0 keeps the
+         * active role in up:draining: a change between up:active and
+         * up:draining does not start it again, and it does not leave.
+         */
+        if (oldstate != MDSMap::STATE_ACTIVE &&
+            oldstate != MDSMap::STATE_DRAINING) {
+          active_start();
+        }
+        if (is_leaving()) {
+          draining_start();
+        }
       } else if (is_any_replay()) {
         replay_start();
       } else if (is_resolve()) {
@@ -2482,6 +2735,27 @@ void MDSRankDispatcher::handle_mds_map(
         stopping_start();
       }
     }
+  }
+
+  /* Rank 0 drains with the active role. When its drain is cleared, drop
+   * the exports that MDCache::drain_root_rank_pass() queued.
+   */
+  if (has_active_role() && oldmap.is_drain_requested(whoami) &&
+      !mdsmap->is_drain_requested(whoami)) {
+    dout(2) << "drain of rank " << whoami << " cleared" << dendl;
+    mdcache->migrator->clear_export_queue();
+  }
+
+  /* Rank 0 requests down:drained at the end of its drain (see
+   * MDCache::drain_root_rank_pass()). The monitor adds rank 0 to the
+   * drained set and keeps this daemon in up:draining. When the map shows
+   * rank 0 in the drained set, stop the request.
+   */
+  if (whoami == 0 && is_draining() && mdsmap->is_drained(whoami) &&
+      get_want_state() == MDSMap::STATE_DRAINED) {
+    dout(2) << "rank " << whoami << " is drained, staying "
+            << ceph_mds_state_name(state) << dendl;
+    beacon.set_want_state(*mdsmap, MDSMap::STATE_DRAINING);
   }
 
   // RESOLVE
@@ -2602,11 +2876,16 @@ void MDSRankDispatcher::handle_mds_map(
     }
   }
 
-  if (is_clientreplay() || is_active() || is_stopping()) {
-    // did anyone stop?
-    set<mds_rank_t> oldstopped, stopped;
+  if (is_clientreplay() || is_active() || is_stopping_or_draining()) {
+    // did anyone stop or finish draining? Rank 0 keeps its daemon when it
+    // is drained: count only the drained ranks with no daemon.
+    set<mds_rank_t> oldstopped, stopped, drained;
     oldmap.get_stopped_mds_set(oldstopped);
+    oldmap.get_drained_down_mds_set(drained);
+    oldstopped.insert(drained.begin(), drained.end());
     mdsmap->get_stopped_mds_set(stopped);
+    mdsmap->get_drained_down_mds_set(drained);
+    stopped.insert(drained.begin(), drained.end());
     for (const auto& r : stopped)
       if (oldstopped.count(r) == 0) {     // newly so?
 	mdcache->migrator->handle_mds_failure_or_stop(r);
@@ -2626,7 +2905,7 @@ void MDSRankDispatcher::handle_mds_map(
     }
   }
 
-  if (is_active()) {
+  if (is_active() || is_draining()) {
     // Before going active, set OSD epoch barrier to latest (so that
     // we don't risk handing out caps to clients with old OSD maps that
     // might not include barriers from the previous incarnation of this MDS)
@@ -2921,7 +3200,7 @@ void MDSRankDispatcher::handle_asok_command(
     r = config_client(client_id, !got_value, option, value, *css);
   } else if (command == "scrub start" ||
 	     command == "scrub_start") {
-    if (!is_active()) {
+    if (!has_active_role()) {
       *css << "MDS is not active";
       r = -EINVAL;
       goto out;
@@ -2952,7 +3231,7 @@ void MDSRankDispatcher::handle_asok_command(
 	}));
     return;
   } else if (command == "scrub abort") {
-    if (!is_active()) {
+    if (!has_active_role()) {
       *css << "MDS is not active";
       r = -EINVAL;
       goto out;
@@ -2972,7 +3251,7 @@ void MDSRankDispatcher::handle_asok_command(
         }));
     return;
   } else if (command == "scrub pause") {
-    if (!is_active()) {
+    if (!has_active_role()) {
       *css << "MDS is not active";
       r = -EINVAL;
       goto out;
@@ -2992,7 +3271,7 @@ void MDSRankDispatcher::handle_asok_command(
         }));
     return;
   } else if (command == "scrub resume") {
-    if (!is_active()) {
+    if (!has_active_role()) {
       *css << "MDS is not active";
       r = -EINVAL;
       goto out;
@@ -3934,7 +4213,7 @@ void MDSRank::check_ops_in_flight()
 
 void MDSRankDispatcher::handle_osd_map()
 {
-  if (is_active() &&
+  if (has_active_role() &&
       mdsmap->get_tableserver() == whoami) {
     snapserver->check_osd_map(true);
   }
@@ -4185,6 +4464,7 @@ std::vector<std::string> MDSRankDispatcher::get_tracked_keys()
     "mds_bal_fragment_dirs",
     "mds_bal_fragment_fast_factor",
     "mds_bal_fragment_interval",
+    "mds_bal_fragment_root",
     "mds_bal_fragment_size_max",
     "mds_bal_interval",
     "mds_bal_max",

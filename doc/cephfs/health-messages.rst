@@ -231,6 +231,69 @@ other daemons, please see :ref:`health-checks`.
     configuration variable. This health warning is generated when the number
     of MDS ranks falls below this configured value.
 
+``FS_WITH_DRAINING_RANK``
+-------------------------
+
+  Message
+    "N MDS rank(s) is/are draining or drained"
+
+  Description
+    One or more ranks are in the draining set or in the drained set, or
+    their MDS daemon is in ``up:draining`` after ``ceph fs clear-drain`` (see
+    :ref:`cephfs-drain`). ``ceph health detail`` shows one line for each
+    rank. The line starts with ``fs <fs_name> rank <rank>`` and ends with one
+    of these texts:
+
+    - ``is draining``: the rank moves its metadata to the other ranks. Wait
+      until the drain is complete. During a failover of the rank, the line
+      also ends with ``is draining``.
+    - ``is drained and its daemon mds.<name> stays up:draining; run 'ceph mds
+      fail <fs_name>:0' to replace the daemon, or 'ceph fs clear-drain
+      <fs_name> 0' to end the drain``: the drain of rank 0 is complete. Rank
+      0 keeps its MDS daemon, which continues to serve clients. Replace the
+      daemon with a failover, and then clear the drain (see
+      :ref:`cephfs-drain-rank-0`). After the failover, the new MDS daemon
+      drains rank 0 again, and the line ends with ``is draining`` until that
+      drain is complete.
+    - ``is drained and held; run 'ceph fs clear-drain <fs_name> <rank>' to
+      start it again``: the drain is complete. Do the maintenance, and then
+      clear the drain. A ``ceph-fuse`` or libcephfs client older than Vampire
+      can wait on the rank until the drain is cleared (see
+      :ref:`cephfs-drain`).
+    - ``is drained; a standby daemon will start it``: the drain was cleared.
+      Make sure that a standby daemon is available.
+    - ``is drained; a standby daemon will start it when no other rank is
+      failed, damaged, recovering, creating, starting, stopping or
+      draining``: the drain was cleared, but the Monitors start the rank only
+      when no other rank is in one of these states. Rank 0 in
+      ``up:draining`` does not count. Wait until the other ranks are
+      ``up:active``.
+    - ``is drained; no standby daemon starts it while the file system is not
+      joinable``: the drain was cleared, but the file system is not joinable.
+      To start the rank, run ``ceph fs set <fs_name> joinable true``.
+    - ``is drained; max_mds is <n>, the monitor stops the rank when it is the
+      highest rank``: the rank is not lower than ``max_mds``. No action is
+      necessary.
+    - ``is in the draining set and is stopping; max_mds is <n>``: a lower
+      ``max_mds`` stops the rank. The stop removes the rank from the draining
+      set at its end.
+    - ``is in the draining set and has no daemon``: the rank is failed or
+      damaged, so it does not drain now. Correct the cause, or clear the
+      drain.
+    - ``is in the draining set, but daemon mds.<name> does not support a
+      drain``: an MDS daemon of an older release holds the rank. Upgrade the
+      MDS daemon, or clear the drain.
+    - ``finishes its drain; a standby daemon will then start the rank``: the
+      drain was cleared while the MDS daemon was in ``up:draining``. The
+      daemon finishes the drain first. If the rank is not lower than
+      ``max_mds``, the line ends with ``max_mds is <n>, the monitor will then
+      stop the rank when it is the highest rank``. If the file system is not
+      joinable, the line ends with ``no standby daemon will then start the
+      rank while the file system is not joinable``.
+
+    The warning clears when no rank is in the draining set or in the drained
+    set, and no MDS daemon is in ``up:draining``.
+
 ``MDS_ALL_DOWN``
 ----------------------------
 
@@ -349,12 +412,16 @@ MDS's cache, so run them soon after the scrub.
 The warning clears after the next deep scrub of the placement group that the
 message names. To clear it sooner, run ``ceph pg deep-scrub <pgid>``.
 
-The MDS never fragments the root directory, whose object is
-``1.00000000``, or directories inside stray directories. The MDS splits a
-stray directory fragment on its own when it has more than
+The MDS never fragments directories inside stray directories. The MDS
+splits a stray directory fragment on its own when it has more than
 :confval:`mds_bal_split_size` entries, but not when it is too large only in
 bytes. For rank 0, the names of the stray directories' objects start with
 ``600.`` through ``609.``, for example ``600.00000000``.
-For the root directory, move its entries into subdirectories. For stray
-directories, evaluate the strays with a recursive scrub of ``~mdsdir`` (see
-:ref:`mds-scrub`).
+For stray directories, evaluate the strays with a recursive scrub of
+``~mdsdir`` (see :ref:`mds-scrub`).
+
+The object of the root directory is ``1.00000000`` before a split. The MDS
+fragments the root directory only if the file system has the incompat
+feature ``fragmented root directory`` (see :ref:`cephfs-root-dirfrags`).
+Without this feature, move the entries of the root directory into
+subdirectories.

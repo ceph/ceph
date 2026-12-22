@@ -913,9 +913,29 @@ bool Migrator::export_try_grab_locks(CDir *dir, MutationRef& mut)
 }
 
 
+/* Rank 0 drains with the active role (see
+ * MDCache::drain_root_rank_pass()). It ignores an export pin to a rank
+ * that cannot take metadata, for example a pin to rank 0. A rank that
+ * leaves (up:stopping, or up:draining of a rank other than 0) ignores all
+ * export pins.
+ */
+static bool ignores_export_pin(MDSRank *mds, const CDir *dir)
+{
+  if (mds->is_leaving())
+    return true;
+  if (!mds->mdsmap->is_drain_requested(mds->get_nodeid()))
+    return false;
+  const mds_rank_t pin = dir->get_export_pin();
+  return pin >= 0 &&
+         (!mds->mdsmap->has_active_role(pin) ||
+          mds->mdsmap->is_draining_or_drained(pin));
+}
+
 /** export_dir(dir, dest)
  * public method to initiate an export.
- * will fail if the directory is freezing, frozen, unpinnable, or root. 
+ * will fail if the directory is freezing, frozen, unpinnable, or a system
+ * directory. A dirfrag of the root directory can be exported only if the
+ * file system has the incompat feature for root dirfrags.
  */
 void Migrator::export_dir(CDir *dir, mds_rank_t dest)
 {
@@ -923,22 +943,39 @@ void Migrator::export_dir(CDir *dir, mds_rank_t dest)
   ceph_assert(dest != mds->get_nodeid());
    
   CDir* parent = dir->inode->get_projected_parent_dir();
-  if (!mds->is_stopping() && !dir->is_exportable(dest) && dir->get_num_head_items() > 0) {
+  const bool in_stray = parent && parent->inode->is_stray();
+  /* The dirfrag of an unlinked directory in a stray directory of dest can
+   * go to dest also when dest is in the draining set: dest holds the inode
+   * as a stray, the dirfrag has no head entry, and dest cannot purge the
+   * stray while this rank holds the dirfrag. A rank that leaves then does
+   * not wait for the end of the drain of dest.
+   */
+  const bool in_dest_stray = in_stray &&
+    parent->get_parent_dir()->ino() == MDS_INO_MDSDIR(dest);
+  if (!ignores_export_pin(mds, dir) && !dir->is_exportable(dest) && dir->get_num_head_items() > 0) {
     dout(7) << "Cannot export to mds." << dest << " " << *dir << ": dir is export pinned" << dendl;
     return;
-  } else if (!(mds->is_active() || mds->is_stopping())) {
+  } else if (!(mds->is_active() || mds->is_stopping_or_draining())) {
     dout(7) << "Cannot export to mds." << dest << " " << *dir << ": not active" << dendl;
     return;
   } else if (mdcache->is_readonly()) {
     dout(7) << "Cannot export to mds." << dest << " " << *dir << ": read-only FS, no exports for now" << dendl;
     return;
-  } else if (!mds->mdsmap->is_active(dest)) {
+  } else if (!mds->mdsmap->has_active_role(dest)) {
     dout(7) << "Cannot export to mds." << dest << " " << *dir << ": destination not active" << dendl;
+    return;
+  } else if (mds->mdsmap->is_draining_or_drained(dest) && !in_dest_stray) {
+    dout(7) << "Cannot export to mds." << dest << " " << *dir << ": destination is draining" << dendl;
     return;
   } else if (mds->is_cluster_degraded()) {
     dout(7) << "Cannot export to mds." << dest << " " << *dir << ": cluster degraded" << dendl;
     return;
-  } else if (dir->inode->is_system()) {
+  } else if (dir->inode->is_root() && !mdcache->allows_root_dirfrags()) {
+    dout(7) << "Cannot export to mds." << dest << " " << *dir
+            << ": the file system does not have the incompat feature "
+            << MDS_FEATURE_INCOMPAT_ROOT_DIRFRAGS << dendl;
+    return;
+  } else if (dir->inode->is_system() && !dir->inode->is_root()) {
     dout(7) << "Cannot export to mds." << dest << " " << *dir << ": is a system directory" << dendl;
     return;
   } else if (dir->is_frozen() || dir->is_freezing()) {
@@ -947,12 +984,14 @@ void Migrator::export_dir(CDir *dir, mds_rank_t dest)
   } else if (dir->state_test(CDir::STATE_EXPORTING)) {
     dout(7) << "Cannot export to mds." << dest << " " << *dir << ": already exporting" << dendl;
     return;
-  } else if (parent && parent->inode->is_stray()
-             && parent->get_parent_dir()->ino() != MDS_INO_MDSDIR(dest)) {
+  } else if (in_stray && !in_dest_stray) {
     dout(7) << "Cannot export to mds." << dest << " " << *dir << ": in stray directory" << dendl;
     return;
   } else if (dir->inode->is_quiesced()) {
     dout(7) << "Cannot export to mds." << dest << " " << *dir << ": is quiesced" << dendl;
+    return;
+  } else if (mdcache->is_on_quiesce_path(dir)) {
+    dout(7) << "Cannot export to mds." << dest << " " << *dir << ": holds a quiesce path" << dendl;
     return;
   } else if (dir->inode->is_under_quarantine()) {
     dout(7) << "Cannot export to mds." << dest << " " << *dir << ": is under quarantine" << dendl;
@@ -1197,7 +1236,8 @@ void Migrator::dispatch_export_dir(const MDRequestRef& mdr, int count)
     return;
   }
 
-  if (!dir->inode->get_parent_dn()) {
+  // the root has no parent dentry
+  if (!dir->inode->is_root() && !dir->inode->get_parent_dn()) {
     dout(7) << "waiting for dir to become stable before export: " << *dir << dendl;
     dir->add_waiter(CDir::WAIT_CREATED, new C_M_ExportDirWait(this, mdr, 1));
     return;
@@ -2382,6 +2422,19 @@ void Migrator::export_finish(CDir *dir)
   ceph_assert(dir->state_test(CDir::STATE_EXPORTING));
   dir->clear_exporting();
 
+  /* The journal of this rank keeps the import of the dirfrag of the root,
+   * with all its dentries, and the later events, until the segments
+   * expire. After the dirfrag goes back to the root rank, the root rank
+   * can merge it. Then "recover_dentries" would write these entries into
+   * an object that is no longer a dirfrag of the root. A rank can export
+   * many dirfrags of the root in a short time: the calls give few
+   * flushes.
+   */
+  if (dir->get_inode()->is_root()) {
+    mdcache->queue_root_journal_flush(
+      "export of a dirfrag of the root directory ended");
+  }
+
   mdcache->show_subtrees();
   audit();
 
@@ -2438,7 +2491,7 @@ void Migrator::handle_export_discover(const cref_t<MExportDirDiscover> &m, bool 
   // note import state
   dirfrag_t df = m->get_dirfrag();
 
-  if (!started && !mds->is_active()) {
+  if (!started && !mds->has_active_role()) {
     dout(7) << " not active, send NACK " << dendl;
     mds->send_message_mds(make_message<MExportDirDiscoverAck>(df, m->get_tid(), false), from);
     return;
@@ -2462,7 +2515,7 @@ void Migrator::handle_export_discover(const cref_t<MExportDirDiscover> &m, bool 
       return;
     }
     ceph_assert(it->second.state == IMPORT_DISCOVERING);
-    if (!mds->is_active()) {
+    if (!mds->has_active_role()) {
       // e.g. went up:stopping while waiting on path_traverse; nothing is
       // pinned yet, so just drop the import state and NACK the exporter.
       dout(7) << " no longer active, send NACK " << dendl;
@@ -2734,7 +2787,7 @@ void Migrator::handle_export_prep(const cref_t<MExportDirPrep> &m, bool did_assi
 
 
   bool success = true;
-  if (mds->is_active()) {
+  if (mds->has_active_role()) {
     // open all bounds
     set<CDir*> import_bounds;
     for (map<inodeno_t,fragset_t>::iterator p = import_bound_fragset.begin();
@@ -3362,6 +3415,10 @@ void Migrator::import_finish(CDir *dir, bool notify, bool last)
     // reexport!
     export_empty_import(dir);
   }
+
+  // merge the root dirfrags that come back after a drain
+  if (dir->inode->is_root())
+    mdcache->root_dirfrag_imported(dir);
 }
 
 void Migrator::dump_export_states(Formatter *f)
@@ -3751,7 +3808,7 @@ void Migrator::decode_import_dir(bufferlist::const_iterator& blp,
 
 void Migrator::handle_export_notify(const cref_t<MExportDirNotify> &m)
 {
-  if (!(mds->is_clientreplay() || mds->is_active() || mds->is_stopping())) {
+  if (!(mds->is_clientreplay() || mds->is_active() || mds->is_stopping_or_draining())) {
     return;
   }
 

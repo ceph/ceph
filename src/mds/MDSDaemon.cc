@@ -995,6 +995,10 @@ void MDSDaemon::suicide()
     timer.cancel_event(tick_event);
     tick_event = 0;
   }
+  if (mds_rank) {
+    mds_rank->cancel_shutdown_tick();
+    mds_rank->cancel_queued_journal_flush();
+  }
 
   clean_up_admin_socket();
 

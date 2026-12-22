@@ -275,6 +275,20 @@ public:
   C_IO_OFT_Save(OpenFileTable *t, uint64_t s, MDSContext *c) :
     oft(t), log_seq(s), fin(c) {}
   void finish(int r) {
+    auto delay = g_conf().get_val<std::chrono::milliseconds>(
+      "mds_delay_oft_commit_finish_for_testing");
+    if (unlikely(delay > 0ms) && r >= 0) {
+      auto oft = this->oft;
+      auto log_seq = this->log_seq;
+      auto fin = this->fin;
+      // mds->timer runs its events with mds_lock held, as here
+      oft->mds->timer.add_event_after(
+        std::chrono::duration<double>(delay).count(),
+        new LambdaContext([oft, log_seq, fin](int) {
+          oft->_commit_finish(0, log_seq, fin);
+        }));
+      return;
+    }
     oft->_commit_finish(r, log_seq, fin);
   }
   void print(ostream& out) const override {
@@ -297,11 +311,20 @@ void OpenFileTable::_commit_finish(int r, uint64_t log_seq, MDSContext *fin)
   num_pending_commit--;
 
   {
-    auto last = waiting_for_commit.upper_bound(log_seq);
-    for (auto it = waiting_for_commit.begin(); it != last; it++) {
-      finish_contexts(g_ceph_context, it->second);
-    }
+    // A LogSegment may expire only once committed_log_seq is past its seq
+    // (see LogSegment::try_to_expire()), so wake only the waiters of the
+    // segments before log_seq: a segment woken for its own seq would only
+    // wait again.  Take them out of the map before completing them, since
+    // a waiter can wait again from its completion, and that must not land
+    // in an entry erased afterwards.
+    std::map<uint64_t, std::vector<Context*>> ready;
+    auto last = waiting_for_commit.lower_bound(log_seq);
+    ready.insert(std::make_move_iterator(waiting_for_commit.begin()),
+                 std::make_move_iterator(last));
     waiting_for_commit.erase(waiting_for_commit.begin(), last);
+    for (auto& [seq, waiters] : ready) {
+      finish_contexts(g_ceph_context, waiters);
+    }
   }
 
   if (fin)

@@ -71,6 +71,16 @@ using namespace std;
 #define MIN_REEXPORT 5  // will automatically reexport
 #define MIN_OFFLOAD 10   // point at which i stop trying, close enough
 
+/* Get the number of ranks that are in, less the drained ranks with no
+ * daemon. Such a rank is in, but it sends no load and gets no replicas.
+ * Rank 0 keeps its daemon when it is drained, so it counts.
+ */
+static unsigned get_num_in_not_drained(const MDSMap &mdsmap)
+{
+  std::set<mds_rank_t> drained;
+  mdsmap.get_drained_down_mds_set(drained);
+  return mdsmap.get_num_in_mds() - drained.size();
+}
 
 int MDBalancer::proc_message(const cref_t<Message> &m)
 {
@@ -95,6 +105,7 @@ MDBalancer::MDBalancer(MDSRank *m, Messenger *msgr, MonClient *monc) :
   bal_fragment_dirs = g_conf().get_val<bool>("mds_bal_fragment_dirs");
   bal_fragment_fast_factor = g_conf().get_val<double>("mds_bal_fragment_fast_factor");
   bal_fragment_interval = g_conf().get_val<int64_t>("mds_bal_fragment_interval");
+  bal_fragment_root = g_conf().get_val<bool>("mds_bal_fragment_root");
   bal_interval = g_conf().get_val<int64_t>("mds_bal_interval");
   bal_max_until = g_conf().get_val<int64_t>("mds_bal_max_until");
   bal_merge_size = g_conf().get_val<int64_t>("mds_bal_merge_size");
@@ -121,6 +132,8 @@ void MDBalancer::handle_conf_change(const std::set<std::string>& changed, const 
     bal_fragment_fast_factor = g_conf().get_val<double>("mds_bal_fragment_fast_factor");
   if (changed.count("mds_bal_fragment_interval"))
     bal_fragment_interval = g_conf().get_val<int64_t>("mds_bal_fragment_interval");
+  if (changed.count("mds_bal_fragment_root"))
+    bal_fragment_root = g_conf().get_val<bool>("mds_bal_fragment_root");
   if (changed.count("mds_bal_interval"))
     bal_interval = g_conf().get_val<int64_t>("mds_bal_interval");
   if (changed.count("mds_bal_max_until"))
@@ -149,7 +162,9 @@ void MDBalancer::handle_conf_change(const std::set<std::string>& changed, const 
 
 bool MDBalancer::test_rank_mask(mds_rank_t rank)
 {
-  return bal_rank_mask_bitset.test(rank);
+  // a rank that drains or is drained must not import metadata
+  return bal_rank_mask_bitset.test(rank) &&
+         !mds->mdsmap->is_draining_or_drained(rank);
 }
 
 void MDBalancer::handle_rank_mask(void)
@@ -157,7 +172,6 @@ void MDBalancer::handle_rank_mask(void)
   dout(20) << " start " << dendl;
   mds->mdsmap->update_num_mdss_in_rank_mask_bitset();
   const mds_rank_t whoami = mds->get_nodeid();
-  const mds_rank_t max_mds = mds->mdsmap->get_max_mds();
   std::vector<CDir*> authsubs = mds->mdcache->get_auth_subtrees();
   for (auto &cd : authsubs) {
     if (cd->inode->is_system() || cd->inode->is_root()) {
@@ -176,14 +190,11 @@ void MDBalancer::handle_rank_mask(void)
       continue;
     }
 
-    // not allowed here: send it to the lowest rank of its mask
-    mds_rank_t target = MDS_RANK_NONE;
-    for (mds_rank_t mds_rank = 0; mds_rank < max_mds && mds_rank < MAX_MDS; mds_rank++) {
-      if (rank_mask_bitset.test(mds_rank)) {
-        target = mds_rank;
-        break;
-      }
-    }
+    /* Not allowed here: send it to the lowest rank of its mask that can
+     * take metadata. If each rank of the mask drains or is drained, keep
+     * it here until a rank of the mask can take it.
+     */
+    const mds_rank_t target = mds->mdsmap->get_lowest_import_rank(rank_mask_bitset);
     if (target == MDS_RANK_NONE) {
       continue;
     }
@@ -200,10 +211,27 @@ void MDBalancer::handle_rank_mask(void)
   }
 }
 
+bool MDBalancer::export_pin_enabled(const CInode *in) const
+{
+  return bal_export_pin || in->is_root();
+}
+
 void MDBalancer::handle_export_pins(void)
 {
   const mds_rank_t max_mds = mds->mdsmap->get_max_mds();
   auto mdcache = mds->mdcache;
+
+  /* tick() calls this function on a rank with the active role, also when
+   * mds_bal_export_pin is false. Then both loops skip each inode other
+   * than the root (see export_pin_enabled()), and a skipped inode stays
+   * in the queue until its export pin applies. MDCache::shutdown_pass()
+   * calls this function on a rank that leaves (up:stopping, or
+   * up:draining of a rank other than 0). That rank does not skip an
+   * inode: with the option false, get_export_pin() gives MDS_RANK_NONE
+   * for an inode other than the root, so the loops clear its aux
+   * subtrees and its ephemeral pin flags, and take it off the queue.
+   */
+  const bool leaving = mds->is_leaving();
 
   auto &q = mdcache->export_pin_queue;
   auto it = q.begin();
@@ -213,13 +241,21 @@ void MDBalancer::handle_export_pins(void)
     CInode *in = *cur;
     ceph_assert(in->is_dir());
 
+    if (!leaving && !export_pin_enabled(in))
+      continue;
+
     mds_rank_t export_pin = in->get_export_pin(false);
-    if (export_pin == MDS_RANK_NONE && in->has_bal_rank_mask()) {
+    // the root gets no MDS_RANK_MASK (see CInode::maybe_export_pin())
+    if (export_pin == MDS_RANK_NONE && in->has_bal_rank_mask() &&
+        !in->is_root()) {
       export_pin = MDS_RANK_MASK;
     }
     in->check_pin_policy(export_pin);
 
-    if (export_pin >= max_mds) {
+    if (export_pin >= max_mds ||
+        (export_pin >= 0 && mds->mdsmap->is_draining_or_drained(export_pin))) {
+      // MDCache::handle_mdsmap queues the pin again when the rank can
+      // take metadata
       dout(20) << " delay export_pin=" << export_pin << " on " << *in << dendl;
       in->state_clear(CInode::STATE_QUEUEDEXPORTPIN);
       q.erase(cur);
@@ -314,10 +350,28 @@ void MDBalancer::handle_export_pins(void)
   }
 
   for (auto &cd : authsubs) {
+    if (!leaving && !export_pin_enabled(cd->inode))
+      continue;
     mds_rank_t export_pin = cd->inode->get_export_pin();
     cd->inode->check_pin_policy(export_pin);
 
     if (export_pin == MDS_RANK_EPHEMERAL_DIST) {
+      /* While the root rank drains, split each dirfrag of the root to
+       * get_ephemeral_dist_frag_bits() bits first, and then export it.
+       * Do not export a dirfrag of the root with fewer bits: queue the
+       * root, and the first loop splits the dirfrag on a later call.
+       * Only a rank with the active role splits, also the root rank in
+       * up:draining. A rank that leaves exports the dirfrag to the rank of
+       * its hash, and that rank splits it. Else the rank keeps the dirfrag
+       * and never finishes, for example when max_mds grows during its
+       * drain.
+       */
+      if (cd->inode->is_root() && mds->has_active_role() &&
+          cd->get_frag().bits() < mdcache->get_ephemeral_dist_frag_bits()) {
+        dout(20) << "split before export " << *cd << dendl;
+        cd->inode->queue_export_pin(MDS_RANK_EPHEMERAL_DIST);
+        continue;
+      }
       export_pin = mdcache->hash_into_rank_bucket(cd->ino(), cd->get_frag());
     } else if (export_pin == MDS_RANK_EPHEMERAL_RAND) {
       export_pin = mdcache->hash_into_rank_bucket(cd->ino());
@@ -327,7 +381,8 @@ void MDBalancer::handle_export_pins(void)
       dout(25) << "auth tree " << *cd << " export_pin=" << export_pin << dendl;
 
     if (export_pin >= 0 && export_pin != mds->get_nodeid() &&
-	export_pin < mds->mdsmap->get_max_mds()) {
+	export_pin < mds->mdsmap->get_max_mds() &&
+	!mds->mdsmap->is_draining_or_drained(export_pin)) {
       mdcache->migrator->export_dir(cd, export_pin);
     }
   }
@@ -338,10 +393,14 @@ void MDBalancer::tick()
   bool balance_automate = mds->mdsmap->allows_balance_automate();
   time now = clock::now();
 
-  if (bal_export_pin) {
-    handle_export_pins();
+  /* mds_bal_export_pin does not gate the export pin of the root (see
+   * export_pin_enabled()). On this rank with the active role,
+   * handle_export_pins() skips the other inodes when the option is false.
+   * A rank that leaves runs it from MDCache::shutdown_pass().
+   */
+  handle_export_pins();
+  if (bal_export_pin)
     handle_rank_mask();
-  }
 
   // sample?
   if (chrono::duration<double>(now-last_sample).count() >
@@ -355,7 +414,7 @@ void MDBalancer::tick()
   // balance?
   if (balance_automate
       && mds->get_nodeid() == 0
-      && mds->is_active()
+      && mds->has_active_role()
       && bal_interval > 0
       && chrono::duration_cast<chrono::seconds>(now - last_heartbeat).count() >= bal_interval
       && (num_bal_times || (bal_max_until >= 0 && mds->get_uptime().count() > bal_max_until))) {
@@ -649,7 +708,7 @@ void MDBalancer::handle_heartbeat(const cref_t<MHeartbeat> &m)
   mds_rank_t who = mds_rank_t(m->get_source().num());
   dout(25) << "=== got heartbeat " << m->get_beat() << " from " << m->get_source().num() << " " << m->get_load() << dendl;
 
-  if (!mds->is_active())
+  if (!mds->has_active_role())
     return;
 
   if (!mds->mdcache->is_open()) {
@@ -688,8 +747,11 @@ void MDBalancer::handle_heartbeat(const cref_t<MHeartbeat> &m)
     }
   }
 
-  // Keep the load of every rank, in my mask or not: prep_rebalance() and
-  // mantle_prep_rebalance() index mds_load by rank once it is complete.
+  // Keep the load of every rank, in my mask or not: the test below
+  // compares the size of mds_load with the number of ranks that are in
+  // and not drained, and mantle_prep_rebalance() gives Mantle the load of
+  // each rank.
+  // prep_rebalance() uses only the loads of the ranks of my mask.
   {
     auto em = mds_load.emplace(std::piecewise_construct, std::forward_as_tuple(who), std::forward_as_tuple(m->get_load()));
     if (!em.second) {
@@ -727,7 +789,11 @@ void MDBalancer::handle_heartbeat(const cref_t<MHeartbeat> &m)
 
   if (bal_rank_mask_bitset.any())
   {
-    unsigned cluster_size = mds->get_mds_map()->get_num_in_mds();
+    // wait for the load of each rank that is in, less the drained ranks
+    // with no daemon. A rank that leaves (up:stopping, or up:draining of a
+    // rank other than 0) does not answer the heartbeat, so the balancer
+    // does not run while such a rank is in.
+    unsigned cluster_size = get_num_in_not_drained(*mds->get_mds_map());
     if (mds_load.size() == cluster_size) {
       // let's go!
       //export_empties();  // no!
@@ -785,7 +851,7 @@ void MDBalancer::queue_split(const CDir *dir, bool fast)
       return;
     }
 
-    if (mds->is_stopping()) {
+    if (mds->is_leaving()) {
       // not a good time. This could have been (!mds->is_active())
       // or at least (mds->is_stopping() || mds->is_stopped()), but
       // is_stopped() is never true because an MDS respawns as soon as it's removed from the map;
@@ -848,7 +914,7 @@ void MDBalancer::queue_merge(CDir *dir)
     // starting one), and this context is the only one that erases it.
     merge_pending.erase(frag);
 
-    if (mds->is_stopping()) {
+    if (mds->is_leaving()) {
       // not a good time. This could have been (!mds->is_active())
       // or at least (mds->is_stopping() || mds->is_stopped()), but
       // is_stopped() is never true because an MDS respawns as soon as it's removed from the map;
@@ -937,7 +1003,6 @@ void MDBalancer::prep_rebalance(int beat)
       state.targets[rank] = 0.0;
     }
   } else {
-    int cluster_size = mds->get_mds_map()->get_num_in_mds();
     mds_rank_t whoami = mds->get_nodeid();
     rebalance_time = clock::now();
 
@@ -962,11 +1027,14 @@ void MDBalancer::prep_rebalance(int beat)
 
     double total_load = 0.0;
     multimap<double,mds_rank_t> load_map;
-    for (mds_rank_t i=mds_rank_t(0); i < mds_rank_t(cluster_size); i++) {
-      if (test_rank_mask(i) == false) {
+    // Use the ranks that sent a load: a drained rank has no daemon.
+    unsigned num_importers = 0;
+    for (auto& [i, load] : mds_load) {
+      // Only the ranks of my mask count. A rank of my mask that drains
+      // counts too: it is an exporter with no target load.
+      if (!bal_rank_mask_bitset.test(i)) {
         continue;
       }
-      mds_load_t& load = mds_load.at(i);
 
       double l = load.mds_load(bal_mode) * load_fac;
       mds_meta_load[i] = l;
@@ -981,16 +1049,18 @@ void MDBalancer::prep_rebalance(int beat)
       total_load += l;
 
       load_map.insert(pair<double,mds_rank_t>( l, i ));
+      if (test_rank_mask(i))
+        ++num_importers;
     }
 
-    if (load_map.empty()) {
-      dout(7) << "no rank of my mask is in the cluster, doing nothing." << dendl;
+    if (num_importers == 0) {
+      dout(7) << "no rank of my mask can import metadata, doing nothing." << dendl;
       return;
     }
 
-    // target load: only the ranks of my mask that are in the cluster
-    // count, a mask may name ranks beyond it
-    target_load = total_load / (double)load_map.size();
+    // target load: only the ranks of my mask that sent a load and can
+    // import metadata count, a mask may name ranks beyond the cluster
+    target_load = total_load / (double)num_importers;
     dout(7) << "my load " << my_load
 	    << "   target " << target_load
 	    << "   total " << total_load
@@ -1029,7 +1099,7 @@ void MDBalancer::prep_rebalance(int beat)
     for (multimap<double,mds_rank_t>::iterator it = load_map.begin();
 	 it != load_map.end();
 	 ++it) {
-      if (it->first < target_load) {
+      if (it->first < target_load && test_rank_mask(it->second)) {
 	dout(15) << "   mds." << it->second << " is importer" << dendl;
 	importers.insert(pair<double,mds_rank_t>(it->first,it->second));
 	importer_set.insert(it->second);
@@ -1126,14 +1196,21 @@ int MDBalancer::mantle_prep_rebalance()
   }
 
   /* prepare for balancing */
-  int cluster_size = mds->get_mds_map()->get_num_in_mds();
   rebalance_time = clock::now();
   mds->mdcache->migrator->clear_export_queue();
+
+  /* Mantle indexes the metrics by rank. A drained rank is in, but it has
+   * no daemon and no load: give it an empty load.
+   */
+  int cluster_size = mds->get_mds_map()->get_num_in_mds();
 
   /* fill in the metrics for each mds by grabbing load struct */
   vector < map<string, double> > metrics (cluster_size);
   for (mds_rank_t i=mds_rank_t(0); i < mds_rank_t(cluster_size); i++) {
-    mds_load_t& load = mds_load.at(i);
+    mds_load_t load;
+    if (auto it = mds_load.find(i); it != mds_load.end()) {
+      load = it->second;
+    }
 
     metrics[i] = {{"auth.meta_load", load.auth.meta_load()},
                   {"all.meta_load", load.all.meta_load()},
@@ -1506,9 +1583,15 @@ void MDBalancer::hit_inode(CInode *in, int type)
 void MDBalancer::maybe_fragment(CDir *dir, bool hot)
 {
   // split/merge
+  // not mdsdir, and the root only if the file system allows it and
+  // mds_bal_fragment_root is true. "dirfrag split" and "dirfrag merge"
+  // do not come here.
+  const bool can_fragment_base = dir->inode->is_root() &&
+                                 mds->mdcache->allows_root_dirfrags() &&
+                                 bal_fragment_root;
   if (bal_fragment_dirs && bal_fragment_interval > 0 &&
       dir->is_auth() &&
-      !dir->inode->is_base() &&  // not root/mdsdir (for now at least)
+      (!dir->inode->is_base() || can_fragment_base) &&
       !dir->inode->is_stray()) { // not straydir
 
     // split
@@ -1560,7 +1643,7 @@ void MDBalancer::hit_dir(CDir *dir, int type, double amount)
       if (dir_pop >= bal_replicate_threshold) {
 	// replicate
 	double rdp = dir->pop_me.get(META_POP_IRD).get();
-	rd_adj = rdp / mds->get_mds_map()->get_num_in_mds() - rdp;
+	rd_adj = rdp / get_num_in_not_drained(*mds->get_mds_map()) - rdp;
 	rd_adj /= 2.0;  // temper somewhat
 
 	dout(5) << "replicating dir " << *dir << " pop " << dir_pop << " .. rdp " << rdp << " adj " << rd_adj << dendl;

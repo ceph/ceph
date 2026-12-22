@@ -1306,6 +1306,18 @@ void EMetaBlob::replay(MDSRank *mds, LogSegmentRef const& logseg, int type, MDPe
 	}
       }
 
+      /* The journal has the root inode only when this rank changed it. A
+       * rank other than the root rank starts with a root inode whose
+       * fragtree has only 0/0. On the root rank, the fragtree can be older
+       * than a dirfrag that another rank split. Make the fragtree agree
+       * with the dirfrag of the root in the journal.
+       */
+      if (diri->is_root() && !diri->dirfragtree.is_leaf(lp.frag)) {
+        dout(10) << "EMetaBlob.replay force " << lp.frag << " to leaf of "
+                 << diri->dirfragtree << " on " << *diri << dendl;
+        diri->dirfragtree.force_to_leaf(g_ceph_context, lp.frag);
+      }
+
       // create the dirfrag
       dir = diri->get_or_open_dirfrag(mds->mdcache, lp.frag);
 
@@ -3377,10 +3389,26 @@ void EResetJournal::replay(MDSRank *mds)
 
   mds->sessionmap.wipe();
   mds->inotable->replay_reset();
+  // The expiry of the segment of this event must save the reset tables.
+  // Else the tables on disk keep the old versions, and the replay of a
+  // later event that needs the new versions fails.
+  get_segment()->sessionmapv = mds->sessionmap.get_version();
+  get_segment()->inotablev = mds->inotable->get_version();
 
   if (mds->mdsmap->get_root() == mds->get_nodeid()) {
-    CDir *rootdir = mds->mdcache->get_root()->get_or_open_dirfrag(mds->mdcache, frag_t());
-    mds->mdcache->adjust_subtree_auth(rootdir, mds->get_nodeid());   
+    /* The root can be fragmented, and its dirfrags can have had other
+     * auths. The journal of the root rank no longer tells about them:
+     * claim each leaf of the fragtree from the root inode object. In
+     * resolve, the claim of another rank whose journal claims a dirfrag
+     * of the root replaces this claim (MDCache::handle_resolve()).
+     */
+    CInode *root = mds->mdcache->get_root();
+    frag_vec_t leaves;
+    root->dirfragtree.get_leaves(leaves);
+    for (const auto& fg : leaves) {
+      CDir *rootdir = root->get_or_open_dirfrag(mds->mdcache, fg);
+      mds->mdcache->adjust_subtree_auth(rootdir, mds->get_nodeid());
+    }
   }
 
   CDir *mydir = mds->mdcache->get_myin()->get_or_open_dirfrag(mds->mdcache, frag_t());

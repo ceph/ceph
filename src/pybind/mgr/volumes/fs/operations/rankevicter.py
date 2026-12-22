@@ -51,12 +51,14 @@ class RankEvicter(threading.Thread):
 
         info = self._mds_map['info']["gid_{0}".format(self.gid)]
         log.debug("_ready_to_evict: state={0}".format(info['state']))
-        return info['state'] in ["up:active", "up:clientreplay"]
+        # A rank in up:draining serves its clients until the end of the
+        # drain, and it can evict them.
+        return info['state'] in ["up:active", "up:clientreplay", "up:draining"]
 
     def _wait_for_ready(self):
         """
-        Wait for that MDS rank to reach an active or clientreplay state, and
-        not be laggy.
+        Wait for that MDS rank to reach the active, clientreplay or draining
+        state.
         """
         while not self._ready_to_evict():
             if self._ready_waited > self._ready_timeout:
