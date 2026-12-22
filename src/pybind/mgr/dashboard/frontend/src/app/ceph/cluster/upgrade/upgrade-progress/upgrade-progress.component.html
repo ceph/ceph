@@ -13,49 +13,54 @@
         [isPaused]="upgradeStatus.is_paused"
       >
       </cd-progress>
-      <div class="text-center mt-3">
-        <button
-          class="btn btn-light"
-          aria-label="Go back"
-          routerLink="/upgrade"
-          type="button"
-          i18n
+      <div class="text-center cds-mt-3">
+        <div
+          cdsStack="horizontal"
+          [gap]="3"
         >
-          Back
-        </button>
-        @if (upgradeStatus.in_progress && !upgradeStatus.is_paused) {
           <button
-            (click)="pauseUpgrade()"
-            class="btn btn-light m-2"
-            aria-label="Pause Upgrade"
+            cdsButton="tertiary"
+            aria-label="Go back"
+            routerLink="/upgrade"
             type="button"
             i18n
           >
-            Pause
+            Back
           </button>
-        }
-        @if (upgradeStatus.in_progress && upgradeStatus.is_paused) {
-          <button
-            (click)="resumeUpgrade()"
-            class="btn btn-light m-2"
-            aria-label="Resume Upgrade"
-            type="button"
-            i18n
-          >
-            Resume
-          </button>
-        }
-        @if (upgradeStatus.in_progress) {
-          <button
-            (click)="stopUpgradeModal()"
-            class="btn btn-danger"
-            aria-label="Stop Upgrade"
-            type="button"
-            i18n
-          >
-            Stop
-          </button>
-        }
+          @if (upgradeStatus.in_progress && !upgradeStatus.is_paused) {
+            <button
+              cdsButton="secondary"
+              (click)="pauseUpgrade()"
+              aria-label="Pause Upgrade"
+              type="button"
+              i18n
+            >
+              Pause
+            </button>
+          }
+          @if (upgradeStatus.in_progress && upgradeStatus.is_paused) {
+            <button
+              cdsButton="primary"
+              (click)="resumeUpgrade()"
+              aria-label="Resume Upgrade"
+              type="button"
+              i18n
+            >
+              Resume
+            </button>
+          }
+          @if (upgradeStatus.in_progress) {
+            <button
+              cdsButton="danger"
+              (click)="stopUpgradeModal()"
+              aria-label="Stop Upgrade"
+              type="button"
+              i18n
+            >
+              Stop
+            </button>
+          }
+        </div>
       </div>
     </ng-container>
   </div>
