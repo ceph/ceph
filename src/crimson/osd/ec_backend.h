@@ -30,6 +30,7 @@ class ECBackend : public PGBackend,
 
 public:
   ECBackend(pg_shard_t whoami,
+	    crimson::osd::PG& pg,
 	    CollectionRef coll,
 	    crimson::osd::ShardServices& shard_services,
 	    store_index_t store_index,
@@ -141,6 +142,7 @@ private:
     std::map<hobject_t, read_request_t> &&to_read,
     GenContextURef<ec_extents_t&&> &&func) override;
 
+  crimson::osd::PG& pg;
   ceph::ErasureCodeInterfaceRef ec_impl;
   const ECUtil::stripe_info_t sinfo;
 

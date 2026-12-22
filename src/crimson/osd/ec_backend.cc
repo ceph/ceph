@@ -34,6 +34,7 @@ ceph::ErasureCodeInterfaceRef ECBackend::create_ec_impl(
 }
 
 ECBackend::ECBackend(pg_shard_t whoami,
+                     crimson::osd::PG& pg,
                      ECBackend::CollectionRef coll,
                      crimson::osd::ShardServices& shard_services,
                      store_index_t store_index,
@@ -45,6 +46,7 @@ ECBackend::ECBackend(pg_shard_t whoami,
 		     ECListener &eclistener)
   : PGBackend{whoami, coll, shard_services, store_index, dpp},
     ECCommon(dpp),
+    pg{pg},
     ec_impl{create_ec_impl(ec_profile)},
     sinfo(ec_impl, &(eclistener.get_pool()), stripe_width),
     fast_read{fast_read},
@@ -328,11 +330,21 @@ struct ECCrimsonOp : ECCommon::RMWPipeline::Op {
 };
 
 class C_AllSubWritesCommited : public Context {
+  crimson::osd::PG& pg;
+  eversion_t at_version;
+  eversion_t last_complete;
   seastar::promise<> on_complete;
 public:
-  C_AllSubWritesCommited() = default;
+  C_AllSubWritesCommited(
+    crimson::osd::PG& pg,
+    eversion_t at_version,
+    eversion_t last_complete)
+    : pg{pg}, at_version{at_version}, last_complete{last_complete} {}
 
   void finish(int) override {
+    if (at_version != eversion_t()) {
+      pg.complete_write(at_version, last_complete);
+    }
     on_complete.set_value();
   }
 
@@ -395,11 +407,14 @@ ECBackend::submit_transaction(const std::set<pg_shard_t> &pg_shards,
   //op->delta_stats = delta_stats;
   op->version = osd_op_p.at_version;
   op->trim_to = osd_op_p.pg_trim_to;
-  op->pg_committed_to =
-    std::max(osd_op_p.pg_committed_to, rmw_pipeline.committed_to);
+  op->pg_committed_to = std::max(
+    {osd_op_p.pg_committed_to,
+     pg.get_pg_committed_to(),
+     rmw_pipeline.committed_to});
   op->log_entries = std::move(log_entries);
   //std::swap(op->updated_hit_set_history, hset_history);
-  auto on_all_commit = new C_AllSubWritesCommited;
+  auto on_all_commit = new C_AllSubWritesCommited(
+    pg, op->version, pg.get_last_complete());
   op->on_all_commit = on_all_commit;
   op->tid = shard_services.get_tid();
   op->reqid = osd_op_p.req_id;
