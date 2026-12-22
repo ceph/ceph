@@ -116,7 +116,7 @@
 #include "common/config.h"
 #include "include/ceph_assert.h"
 
-#define dout_context g_ceph_context
+#define dout_context mds_dout_cct(mds)
 #define dout_subsys ceph_subsys_mds
 #undef dout_prefix
 #define dout_prefix _prefix(_dout, mds)
@@ -175,6 +175,14 @@ struct QuiesceInodeState {
 };
 using QuiesceInodeStateRef = std::shared_ptr<QuiesceInodeState>;
 
+namespace {
+// all ranks in this process share the mds_co mempool
+std::atomic<unsigned> process_caches{0};
+std::atomic<uint64_t> process_cache_items{0};
+// caches in the process, including those of ranks shut down
+std::atomic<unsigned> process_cache_objects{0};
+}
+
 MDCache::MDCache(MDSRank *m, PurgeQueue &purge_queue_) :
   mds(m),
   open_file_table(m),
@@ -186,6 +194,8 @@ MDCache::MDCache(MDSRank *m, PurgeQueue &purge_queue_) :
   quiesce_threshold(g_conf().get_val<Option::size_t>("mds_cache_quiesce_threshold")),
   quiesce_sleep(g_conf().get_val<std::chrono::milliseconds>("mds_cache_quiesce_sleep"))
 {
+  ++process_caches;
+  ++process_cache_objects;
   migrator.reset(new Migrator(mds, this));
 
   max_dir_commit_size = g_conf()->mds_dir_max_commit_size ?
@@ -218,11 +228,172 @@ MDCache::MDCache(MDSRank *m, PurgeQueue &purge_queue_) :
 
 MDCache::~MDCache() 
 {
+  leave_process_budget();
+  --process_cache_objects;
   if (logger) {
-    g_ceph_context->get_perfcounters_collection()->remove(logger.get());
+    mds->cct->get_perfcounters_collection()->remove(logger.get());
   }
   if (upkeeper.joinable())
     upkeeper.join();
+}
+
+void MDCache::discard_cache()
+{
+  dout(1) << __func__ << " " << inode_map.size() << " inodes, "
+          << active_requests.size() << " requests" << dendl;
+  for (auto& [rid, mdr] : active_requests) {
+    mdr->item_session_request.remove_myself();
+    mdr->discard();
+  }
+  active_requests.clear();
+
+  std::vector<CInode*> inodes;
+  inodes.reserve(inode_map.size() + snap_inode_map.size());
+  for (auto& p : inode_map)
+    inodes.push_back(p.second);
+  for (auto& p : snap_inode_map)
+    inodes.push_back(p.second);
+
+  for (CInode *in : inodes) {
+    for (auto& [client, cap] : in->client_caps) {
+      while (!cap.lock_caches.empty()) {
+        MDLockCache *lc = cap.lock_caches.front();
+        lc->item_cap_lock_cache.remove_myself();
+        if (lc->items_lock) {
+          for (size_t i = 0; i < lc->locks.size(); ++i)
+            lc->items_lock[i].item_lock.remove_myself();
+        }
+        if (lc->items_dir) {
+          for (size_t i = 0; i < lc->auth_pinned_dirfrags.size(); ++i)
+            lc->items_dir[i].item_dir.remove_myself();
+        }
+        lc->discard();
+        lc->put();
+      }
+      cap.item_session_caps.remove_myself();
+      cap.item_snaprealm_caps.remove_myself();
+      cap.item_revoking_caps.remove_myself();
+      cap.item_client_revoking_caps.remove_myself();
+    }
+    in->client_caps.clear();
+  }
+
+  for (CInode *in : inodes) {
+    for (auto& [fg, dir] : in->dirfrags) {
+      for (auto& [key, dn] : dir->items) {
+        while (!dn->client_leases.empty()) {
+          ClientLease *l = &*dn->client_leases.begin();
+          l->item_lease.remove_myself();
+          l->item_session_lease.remove_myself();
+          dn->client_leases.erase(dn->client_leases.begin());
+          delete l;
+        }
+        dn->item_dirty.remove_myself();
+        dn->item_dir_dirty.remove_myself();
+        dn->item_stray.remove_myself();
+        dn->item_scrub.remove_myself();
+        dn->batch_ops.clear();
+        dn->discard_waiters();
+        delete dn;
+      }
+      dir->items.clear();
+      dir->item_dirty.remove_myself();
+      dir->item_new.remove_myself();
+      dir->item_scrub.remove_myself();
+      dir->dirty_rstat_inodes.clear_list();
+      dir->dirty_dentries.clear_list();
+      dir->lock_caches_with_auth_pins.clear_list();
+      dir->freezing_inodes.clear_list();
+      dir->pop_lru_subdirs.clear_list();
+      dir->discard_waiters();
+      delete dir;
+    }
+    in->dirfrags.clear();
+
+    in->dirty_rstat_item.remove_myself();
+    in->item_dirty.remove_myself();
+    in->item_caps.remove_myself();
+    in->item_open_file.remove_myself();
+    in->item_dirty_parent.remove_myself();
+    in->item_dirty_dirfrag_dir.remove_myself();
+    in->item_dirty_dirfrag_nest.remove_myself();
+    in->item_dirty_dirfrag_dirfragtree.remove_myself();
+    in->item_to_flush.remove_myself();
+    in->item_pop_lru.remove_myself();
+    in->item_freezing_inode.remove_myself();
+    in->item_scrub.remove_myself();
+    in->dirfragtreelock.discard();
+    in->filelock.discard();
+    in->nestlock.discard();
+    in->batch_ops.clear();
+    in->num_projected_srnodes = 0;
+    in->num_caps_notable = 0;
+    in->num_subtree_roots = 0;
+    in->num_exporting_dirs = 0;
+    if (in->snaprealm) {
+      in->snaprealm->parent = nullptr;
+      in->snaprealm->open_children.clear();
+    }
+    in->discard_waiters();
+  }
+  for (CInode *in : inodes)
+    delete in;
+
+  inode_map.clear();
+  snap_inode_map.clear();
+  base_inodes.clear();
+  subtrees.clear();
+  root = nullptr;
+  myin = nullptr;
+  for (auto& s : strays)
+    s = nullptr;
+}
+
+void MDCache::leave_process_budget()
+{
+  if (!in_process_budget)
+    return;
+  in_process_budget = false;
+  process_cache_items -= cache_items;
+  --process_caches;
+}
+
+uint64_t MDCache::cache_size() const
+{
+  uint64_t bytes = mempool::get_pool(mempool::mds_co::id).allocated_bytes();
+  unsigned caches = process_caches;
+  if (caches <= 1)
+    return bytes;
+  // other ranks in this process: take the share of our dentries, counting
+  // ours live so that trim_lru() sees its progress
+  uint64_t mine = lru.lru_get_size() + bottom_lru.lru_get_size();
+  uint64_t total = process_cache_items - cache_items + mine;
+  if (total == 0)
+    return bytes / caches;
+  return (uint64_t)((double)bytes * mine / total);
+}
+
+void MDCache::update_cache_share()
+{
+  if (!in_process_budget)
+    return;
+  uint64_t n = lru.lru_get_size() + bottom_lru.lru_get_size();
+  if (n >= cache_items)
+    process_cache_items += n - cache_items;
+  else
+    process_cache_items -= cache_items - n;
+  cache_items = n;
+
+  uint64_t process_limit =
+    g_conf().get_val<Option::size_t>("mds_process_cache_memory_limit");
+  if (process_caches <= 1 || process_limit == 0) {
+    cache_memory_limit = g_conf().get_val<Option::size_t>("mds_cache_memory_limit");
+    return;
+  }
+
+  // the balancer keeps the ranks' load even, so split the budget evenly
+  cache_memory_limit = process_limit / process_caches;
+  dout(10) << __func__ << " limit " << bytes2str(cache_memory_limit) << dendl;
 }
 
 void MDCache::handle_conf_change(const std::set<std::string>& changed, const MDSMap& mdsmap)
@@ -323,6 +494,7 @@ void MDCache::log_stat()
 
 bool MDCache::shutdown()
 {
+  leave_process_budget();
   {
     std::scoped_lock lock(upkeep_mutex);
     upkeep_trim_shutdown = true;
@@ -7292,6 +7464,7 @@ std::pair<bool, uint64_t> MDCache::trim_lru(uint64_t count, expiremap& expiremap
  */
 std::pair<bool, uint64_t> MDCache::trim(uint64_t count)
 {
+  update_cache_share();
   uint64_t used = cache_size();
   uint64_t limit = cache_memory_limit;
   expiremap expiremap;
@@ -8236,8 +8409,11 @@ void MDCache::check_memory_usage()
   }
   // else - no access to memory stats. The problem was already reported at thread's init.
 
-  // check client caps
-  ceph_assert(CInode::count() == inode_map.size() + snap_inode_map.size() + num_shadow_inodes);
+  update_cache_share();
+
+  // check client caps; CInode::count() covers every rank in the process
+  if (process_cache_objects == 1)
+    ceph_assert(CInode::count() == inode_map.size() + snap_inode_map.size() + num_shadow_inodes);
   double caps_per_inode = 0.0;
   if (CInode::count())
     caps_per_inode = (double)Capability::count() / (double)CInode::count();
@@ -14186,7 +14362,7 @@ void MDCache::flush_dentry_work(const MDRequestRef& mdr)
  */
 void MDCache::register_perfcounters()
 {
-    PerfCountersBuilder pcb(g_ceph_context, "mds_cache", l_mdc_first, l_mdc_last);
+    PerfCountersBuilder pcb(mds->cct, "mds_cache", l_mdc_first, l_mdc_last);
 
     pcb.add_u64_counter(l_mdc_dir_update, "dir_update",
                         "Directory replication directives");
@@ -14263,7 +14439,7 @@ void MDCache::register_perfcounters()
                         PerfCountersBuilder::PRIO_INTERESTING);
 
     logger.reset(pcb.create_perf_counters());
-    g_ceph_context->get_perfcounters_collection()->add(logger.get());
+    mds->cct->get_perfcounters_collection()->add(logger.get());
     recovery_queue.set_logger(logger.get());
     stray_manager.set_logger(logger.get());
 }

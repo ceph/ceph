@@ -14,6 +14,7 @@
  */
 
 #include "CInode.h"
+#include "LocalExport.h"
 
 #include <string>
 
@@ -24,6 +25,7 @@
 
 #include "MDSRank.h"
 #include "MDCache.h"
+#include "Migrator.h"
 #include "MDLog.h"
 #include "Locker.h"
 #include "Mutation.h"
@@ -58,7 +60,7 @@
 #include "messages/MClientCaps.h"
 #include "messages/MClientReply.h" // for struct InodeStat
 
-#define dout_context g_ceph_context
+#define dout_context mds_dout_cct(mdcache ? mdcache->mds : nullptr)
 #define dout_subsys ceph_subsys_mds
 #undef dout_prefix
 #define dout_prefix *_dout << "mds." << mdcache->mds->get_nodeid() << ".cache.ino(" << ino() << ") "
@@ -345,6 +347,11 @@ ostream& operator<<(ostream& out, const CInode& in)
   out << " " << &in;
   out << "]";
   return out;
+}
+
+ceph_lock_waiters_t *CInode::get_waiting_fcntl_locks()
+{
+  return &mdcache->waiting_fcntl_locks;
 }
 
 CInode::CInode(MDCache *c, bool auth, snapid_t f, snapid_t l) :
@@ -2598,6 +2605,9 @@ void CInode::finish_scatter_update(ScatterLock *lock, CDir *dir,
       pf->version = dir->pre_dirty();
       
       mdlog->submit_entry(le, new C_Inode_FragUpdate(this, dir, mut));
+      // the update holds an auth pin that keeps an export from freezing
+      if (dir->is_freezing())
+        mdlog->flush();
     } else {
       dout(10) << __func__ << " " << fg << " accounted " << *lock
 	       << " scatter stat unchanged at v" << dir_accounted_version << dendl;
@@ -3713,6 +3723,20 @@ void CInode::clear_client_caps_after_export()
   }
 }
 
+void CInode::clear_client_caps_for_move()
+{
+  // removing a cap drops the client's file locks, which move with the inode
+  auto fcntl = fcntl_locks;
+  auto flock = flock_locks;
+  fcntl_locks = flock_locks = nullptr;
+  while (!client_caps.empty())
+    remove_client_cap(client_caps.begin()->first);
+  fcntl_locks = fcntl;
+  flock_locks = flock;
+  loner_cap = -1;
+  want_loner_cap = -1;
+}
+
 void CInode::export_client_caps(map<client_t,Capability::Export>& cl)
 {
   for (const auto &p : client_caps) {
@@ -4043,7 +4067,10 @@ int CInode::encode_inodestat(bufferlist& bl, Session *session,
 		 session->is_stale() ||
 		 (dir_realm && realm != dir_realm) ||
 		 is_frozen() ||
-		 state_test(CInode::STATE_EXPORTINGCAPS);
+		 state_test(CInode::STATE_EXPORTINGCAPS) ||
+		 // the client may still hold the cap we lazily handed over
+		 (!is_auth() && snapid == CEPH_NOSNAP &&
+		  mdcache->migrator->route_lazy_cap(ino(), client));
   if (no_caps)
     dout(20) << __func__ << " no caps"
 	     << (!valid?", !valid":"")
@@ -4517,24 +4544,41 @@ void CInode::encode_cap_message(const ref_t<MClientCaps> &m, Capability *cap)
 
 
 
-void CInode::_encode_base(bufferlist& bl, uint64_t features)
+void CInode::_encode_base(bufferlist& bl, uint64_t features,
+                          LocalExportBundle *local)
 {
   ENCODE_START(1, 1, bl);
   encode(first, bl);
-  encode(*get_inode(), bl, features);
+  if (local) {
+    encode((uint32_t)local->inodes.size(), bl);
+    local->inodes.push_back(get_inode());
+    local->xattrs.push_back(xattrs && !xattrs->empty() ? xattrs : nullptr);
+    local->old_inodes.push_back(old_inodes && !old_inodes->empty() ?
+                                old_inodes : nullptr);
+  } else {
+    encode(*get_inode(), bl, features);
+  }
   encode(symlink, bl);
   encode(dirfragtree, bl);
-  encode_xattrs(bl);
-  encode_old_inodes(bl, features);
+  if (!local) {
+    encode_xattrs(bl);
+    encode_old_inodes(bl, features);
+  }
   encode(damage_flags, bl);
   encode_snap(bl);
   ENCODE_FINISH(bl);
 }
-void CInode::_decode_base(bufferlist::const_iterator& p)
+void CInode::_decode_base(bufferlist::const_iterator& p,
+                          const LocalExportBundle *local)
 {
   DECODE_START(1, p);
   decode(first, p);
-  {
+  uint32_t i = 0;
+  if (local) {
+    decode(i, p);
+    ceph_assert(i < local->inodes.size());
+    reset_inode(inode_const_ptr(local->inodes[i]));
+  } else {
     auto _inode = allocate_inode();
     decode(*_inode, p);
     reset_inode(std::move(_inode));
@@ -4545,8 +4589,13 @@ void CInode::_decode_base(bufferlist::const_iterator& p)
     symlink = std::string_view(tmp);
   }
   decode(dirfragtree, p);
-  decode_xattrs(p);
-  decode_old_inodes(p);
+  if (local) {
+    reset_xattrs(xattr_map_const_ptr(local->xattrs[i]));
+    reset_old_inodes(old_inode_map_const_ptr(local->old_inodes[i]));
+  } else {
+    decode_xattrs(p);
+    decode_old_inodes(p);
+  }
   decode(damage_flags, p);
   decode_snap(p);
   DECODE_FINISH(p);
@@ -4668,10 +4717,10 @@ void CInode::_decode_locks_rejoin(bufferlist::const_iterator& p, MDSContext::vec
 
 // IMPORT/EXPORT
 
-void CInode::encode_export(bufferlist& bl)
+void CInode::encode_export(bufferlist& bl, LocalExportBundle *local)
 {
   ENCODE_START(5, 4, bl);
-  _encode_base(bl, mdcache->mds->mdsmap->get_up_features());
+  _encode_base(bl, mdcache->mds->mdsmap->get_up_features(), local);
 
   encode(state, bl);
 
@@ -4719,11 +4768,12 @@ void CInode::finish_export()
 }
 
 void CInode::decode_import(bufferlist::const_iterator& p,
-			   LogSegmentRef const& ls)
+			   LogSegmentRef const& ls,
+			   const LocalExportBundle *local)
 {
   DECODE_START(5, p);
 
-  _decode_base(p);
+  _decode_base(p, local);
 
   {
     unsigned s;

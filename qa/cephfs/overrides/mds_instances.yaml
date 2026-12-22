@@ -1,0 +1,9 @@
+# Three MDS daemons in each ceph-mds process: role mds.a runs mds.a, mds.a.1
+# and mds.a.2, which share one cache budget. The ceph task reads this from
+# conf (not cluster-conf) to create the keys of the extra daemons.
+overrides:
+  ceph:
+    conf:
+      mds:
+        mds instances: 3
+        mds process cache memory limit: 4294967296

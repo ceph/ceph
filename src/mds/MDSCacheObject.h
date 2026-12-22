@@ -1,6 +1,7 @@
 #ifndef CEPH_MDSCACHEOBJECT_H
 #define CEPH_MDSCACHEOBJECT_H
 
+#include <atomic>
 #include <bitset>
 #include <ostream>
 #include <string_view>
@@ -270,7 +271,7 @@ class MDSCacheObject {
 
     waiter_seq_t seq = 0;
     if ((mask & waitmask_t(WAIT_ORDERED)).any()) {
-      seq = ++last_wait_seq;
+      seq = last_wait_seq.fetch_add(1, std::memory_order_relaxed) + 1;
       mask &= ~waitmask_t(WAIT_ORDERED);
     } else {
       /* always at the front */
@@ -304,6 +305,9 @@ class MDSCacheObject {
   // ordering
   virtual bool is_lt(const MDSCacheObject *r) const = 0;
 
+  // for a rank torn down: forget the waiters, which never run
+  void discard_waiters() { waiting.clear(); }
+
   // state
  protected:
   __u32 state = 0;     // state bits
@@ -332,7 +336,7 @@ class MDSCacheObject {
     MDSContext* c;
   };
   mempool::mds_co::compact_multimap<waiter_seq_t, struct waiter> waiting;
-  static waiter_seq_t last_wait_seq;
+  static std::atomic<waiter_seq_t> last_wait_seq;
 };
 
 inline std::ostream& operator<<(std::ostream& out, const mdsco_db_line_prefix& o) {

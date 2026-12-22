@@ -28,7 +28,7 @@
 #include "messages/MMDSScrubStats.h"
 #include "osdc/Objecter.h"
 
-#define dout_context g_ceph_context
+#define dout_context mds_dout_cct(mdcache ? mdcache->mds : nullptr)
 #define dout_subsys ceph_subsys_mds
 #undef dout_prefix
 #define dout_prefix _prefix(_dout, mdcache->mds)

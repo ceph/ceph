@@ -92,6 +92,17 @@ bool MDSIOContextBase::check_ios_in_flight(ceph::coarse_mono_time cutoff,
   }
 }
 
+void MDSIOContextBase::untrack(MDSRank *mds)
+{
+  std::lock_guard l(ioctx_list.lock);
+  for (auto p = ioctx_list.list.begin(); !p.end(); ) {
+    MDSIOContextBase *c = *p;
+    ++p;
+    if (c->get_mds() == mds)
+      c->list_item.remove_myself();
+  }
+}
+
 void MDSIOContextBase::complete(int r) {
   MDSRank *mds = get_mds();
 
@@ -123,7 +134,7 @@ void MDSIOContextBase::complete_locked(int r) {
   // respawn it.
   if (r == -EBLOCKLISTED || r == -ETIMEDOUT) {
     derr << "MDSIOContextBase: failed with " << r << ", restarting..." << dendl;
-    mds->respawn();
+    mds->restart();
   } else {
     MDSContext::complete(r);
   }

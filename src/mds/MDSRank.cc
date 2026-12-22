@@ -68,7 +68,7 @@
 #include "QuiesceDbManager.h"
 #include "QuiesceAgent.h"
 
-#define dout_context g_ceph_context
+#define dout_context cct
 #define dout_subsys ceph_subsys_mds
 #undef dout_prefix
 #define dout_prefix *_dout << "mds." << whoami << '.' << incarnation << ' '
@@ -79,6 +79,9 @@ using std::string;
 using std::vector;
 using TOPNSPC::common::cmd_getval;
 using TOPNSPC::common::cmd_getval_or;
+
+#undef dout_context
+#define dout_context mds_dout_cct(get_mds())
 
 class C_Flush_Journal : public MDSInternalContext {
 public:
@@ -466,6 +469,15 @@ private:
   }
 };
 
+#undef dout_context
+#define dout_context cct
+
+namespace {
+// the addresses of the MDS daemons in this process that hold a rank
+ceph::mutex colocated_lock = ceph::make_mutex("MDSRank::colocated");
+std::map<const MDSRank*, entity_addrvec_t> colocated_ranks;
+}
+
 MDSRank::MDSRank(
     mds_rank_t whoami_,
     ceph::fair_mutex &mds_lock_,
@@ -481,13 +493,13 @@ MDSRank::MDSRank(
     boost::asio::io_context& ioc) :
     cct(msgr->cct), mds_lock(mds_lock_), clog(clog_),
     timer(timer_), mdsmap(mdsmap_),
-    objecter(new Objecter(g_ceph_context, msgr, monc_, ioc)),
+    objecter(new Objecter(msgr->cct, msgr, monc_, ioc)),
     damage_table(whoami_), sessionmap(this),
-    op_tracker(g_ceph_context, g_conf()->mds_enable_op_tracker,
+    op_tracker(msgr->cct, g_conf()->mds_enable_op_tracker,
                g_conf()->osd_num_op_tracker_shard),
     phase_tracker(msgr->cct, mds_lock_),
     progress_thread(this), whoami(whoami_),
-    purge_queue(g_ceph_context, whoami_,
+    purge_queue(msgr->cct, whoami_,
       mdsmap_->get_metadata_pool(), objecter,
       new LambdaContext([this](int r) {
 	  std::lock_guard l(mds_lock);
@@ -504,7 +516,11 @@ MDSRank::MDSRank(
     starttime(mono_clock::now()),
     ioc(ioc)
 {
-  hb = g_ceph_context->get_heartbeat_map()->add_worker("MDSRank", pthread_self());
+  hb = cct->get_heartbeat_map()->add_worker("MDSRank", pthread_self());
+  {
+    std::lock_guard l(colocated_lock);
+    colocated_ranks[this] = messenger->get_myaddrs();
+  }
 
   // The metadata pool won't change in the whole life time
   // of the fs, with this we can get rid of the mds_lock
@@ -552,8 +568,12 @@ MDSRank::MDSRank(
 
 MDSRank::~MDSRank()
 {
+  {
+    std::lock_guard l(colocated_lock);
+    colocated_ranks.erase(this);
+  }
   if (hb) {
-    g_ceph_context->get_heartbeat_map()->remove_worker(hb);
+    cct->get_heartbeat_map()->remove_worker(hb);
     hb = nullptr;
   }
 
@@ -570,12 +590,12 @@ MDSRank::~MDSRank()
   if (mds_dmclock_scheduler) { delete mds_dmclock_scheduler; mds_dmclock_scheduler = 0; }
 
   if (logger) {
-    g_ceph_context->get_perfcounters_collection()->remove(logger);
+    cct->get_perfcounters_collection()->remove(logger);
     delete logger;
     logger = 0;
   }
   if (mlogger) {
-    g_ceph_context->get_perfcounters_collection()->remove(mlogger);
+    cct->get_perfcounters_collection()->remove(mlogger);
     delete mlogger;
     mlogger = 0;
   }
@@ -621,6 +641,15 @@ void MDSRank::update_targets()
 
   dout(20) << "updating export targets, currently " << map_targets.size() << " ranks are targets" << dendl;
 
+  // ranks in this process stay export targets, so that moving load to them
+  // never waits for the mons
+  std::set<mds_rank_t> active;
+  mdsmap->get_active_mds_set(active);
+  for (auto rank : active) {
+    if (rank != whoami && is_colocated(rank))
+      hit_export_target(rank, -1);
+  }
+
   bool send = false;
   set<mds_rank_t> new_map_targets;
 
@@ -654,6 +683,48 @@ void MDSRank::update_targets()
     auto m = make_message<MMDSLoadTargets>(mds_gid_t(monc->get_global_id()), new_map_targets);
     monc->send_mon_message(m.detach());
   }
+}
+
+bool MDSRank::is_colocated(mds_rank_t rank) const
+{
+  if (!mdsmap->is_up(rank))
+    return false;
+  auto addrs = mdsmap->get_addrs(rank);
+  std::lock_guard l(colocated_lock);
+  for (auto& [r, a] : colocated_ranks) {
+    if (r != this && a == addrs)
+      return true;
+  }
+  return false;
+}
+
+namespace {
+class C_IO_Colocated : public MDSIOContextBase {
+  MDSRank *mds;
+  std::function<void(MDSRank*)> fn;
+public:
+  C_IO_Colocated(MDSRank *m, std::function<void(MDSRank*)>&& f)
+    : mds(m), fn(std::move(f)) {}
+  MDSRank *get_mds() override { return mds; }
+  void finish(int r) override { fn(mds); }
+  void print(std::ostream& out) const override { out << "colocated_call"; }
+};
+}
+
+bool MDSRank::call_colocated(mds_rank_t rank, std::function<void(MDSRank*)> fn)
+{
+  if (!mdsmap->is_up(rank))
+    return false;
+  auto addrs = mdsmap->get_addrs(rank);
+  std::lock_guard l(colocated_lock);
+  for (auto& [r, a] : colocated_ranks) {
+    if (r != this && a == addrs) {
+      auto peer = const_cast<MDSRank*>(r);
+      peer->finisher->queue(new C_IO_Colocated(peer, std::move(fn)));
+      return true;
+    }
+  }
+  return false;
 }
 
 void MDSRank::hit_export_target(mds_rank_t rank, double amount)
@@ -827,6 +898,11 @@ void MDSRankDispatcher::shutdown()
 
   dout(1) << __func__ << ": shutting down rank " << whoami << dendl;
 
+  {
+    std::lock_guard l(colocated_lock);
+    colocated_ranks.erase(this);
+  }
+
   g_conf().remove_observer(this);
 
   timer.shutdown();
@@ -838,7 +914,10 @@ void MDSRankDispatcher::shutdown()
   // shut down cache
   mdcache->shutdown();
 
+  // its finisher may be waiting for mds_lock (the error handler)
+  mds_lock.unlock();
   purge_queue.shutdown();
+  mds_lock.lock();
 
   // shutdown metrics handler/updater -- this is ok even if it was not
   // inited.
@@ -871,6 +950,8 @@ void MDSRankDispatcher::shutdown()
 
   // the quiesce db membership is
   // managed by the mds map update, no need to address that here
+  if (quiesce_db_manager)
+    quiesce_db_manager->shutdown();
   if (quiesce_agent) {
     // reset any tracked roots
     quiesce_agent->shutdown();
@@ -882,7 +963,7 @@ void MDSRankDispatcher::shutdown()
   // worker is not removed (as we do in ~MDS), but ~MDS is not
   // always called after suicide.
   if (hb) {
-    g_ceph_context->get_heartbeat_map()->remove_worker(hb);
+    cct->get_heartbeat_map()->remove_worker(hb);
     hb = NULL;
   }
 }
@@ -952,6 +1033,32 @@ void MDSRank::respawn()
   }
 }
 
+void MDSRank::restart()
+{
+  if (restart_hook)
+    restart_hook();
+  else
+    respawn();
+}
+
+bool MDSRank::can_restart_alone() const
+{
+  // false if co-located peers assume we fail together
+  return Migrator::colocated_quiet();
+}
+
+void MDSRank::discard_state()
+{
+  ceph_assert(stopping);
+  mdcache->join_upkeeper();
+  std::lock_guard l(mds_lock);
+  MDSIOContextBase::untrack(this);
+  mdcache->discard_cache();
+  if (scrubstack)
+    scrubstack->discard();
+  sessionmap.discard();
+}
+
 void MDSRank::abort(std::string_view msg)
 {
   monc->flush_log();
@@ -990,7 +1097,7 @@ void MDSRank::handle_write_error(int err)
 {
   if (err == -EBLOCKLISTED) {
     derr << "we have been blocklisted (fenced), respawning..." << dendl;
-    respawn();
+    restart();
     return;
   }
 
@@ -1389,7 +1496,7 @@ void MDSRank::heartbeat_reset()
   // NB not enabling suicide grace, because the mon takes care of killing us
   // (by blocklisting us) when we fail to send beacons, and it's simpler to
   // only have one way of dying.
-  g_ceph_context->get_heartbeat_map()->reset_timeout(hb,
+  cct->get_heartbeat_map()->reset_timeout(hb,
     ceph::make_timespan(heartbeat_grace),
     ceph::timespan::zero());
 }
@@ -3764,7 +3871,7 @@ void MDSRank::create_logger()
 {
   dout(10) << "create_logger" << dendl;
   {
-    PerfCountersBuilder mds_plb(g_ceph_context, "mds", l_mds_first, l_mds_last);
+    PerfCountersBuilder mds_plb(cct, "mds", l_mds_first, l_mds_last);
 
     // super useful (high prio) perf stats
     mds_plb.add_u64_counter(l_mds_request, "request", "Requests", "req",
@@ -3878,11 +3985,11 @@ void MDSRank::create_logger()
                     "Scrub file inodes");
 
     logger = mds_plb.create_perf_counters();
-    g_ceph_context->get_perfcounters_collection()->add(logger);
+    cct->get_perfcounters_collection()->add(logger);
   }
 
   {
-    PerfCountersBuilder mdm_plb(g_ceph_context, "mds_mem", l_mdm_first, l_mdm_last);
+    PerfCountersBuilder mdm_plb(cct, "mds_mem", l_mdm_first, l_mdm_last);
     mdm_plb.add_u64(l_mdm_ino, "ino", "Inodes", "ino",
                     PerfCountersBuilder::PRIO_INTERESTING);
     mdm_plb.add_u64(l_mdm_dn, "dn", "Dentries", "dn",
@@ -3905,7 +4012,7 @@ void MDSRank::create_logger()
     mdm_plb.add_u64(l_mdm_heap, "heap", "Heap size");
 
     mlogger = mdm_plb.create_perf_counters();
-    g_ceph_context->get_perfcounters_collection()->add(mlogger);
+    cct->get_perfcounters_collection()->add(mlogger);
   }
 
   mdlog->create_logger();

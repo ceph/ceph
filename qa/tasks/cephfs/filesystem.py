@@ -370,22 +370,50 @@ class MDSClusterBase(CephClusterBase):
         service_id = random.sample(running_daemons, 1)[0]
         return self.json_asok(['config', 'get', key], service_type, service_id)[key]
 
+    def mds_process(self, mds_id):
+        """
+        The ceph-mds process (role id) that runs the MDS daemon mds_id. With
+        mds_instances > 1, the extra daemons of process <id> are <id>.<n>.
+        """
+        if mds_id not in self.mds_ids:
+            base, _, n = mds_id.rpartition('.')
+            if n.isdigit() and base in self.mds_ids:
+                return base
+        return mds_id
+
+    def mds_instances(self, mds_id, status=None):
+        """
+        The MDS daemons in the FSMap that the ceph-mds process mds_id runs.
+        """
+        if status is None:
+            status = self.status()
+        return [info['name'] for info in status.get_all()
+                if self.mds_process(info['name']) == mds_id]
+
     def mds_stop(self, mds_id=None):
         """
         Stop the MDS daemon process(se).  If it held a rank, that rank
         will eventually go laggy.
         """
-        self._one_or_all(mds_id, lambda id_: self.mds_daemons[id_].stop())
+        self._one_or_all(mds_id, lambda id_: self.mds_daemons[self.mds_process(id_)].stop())
+
+    def _fail_process(self, id_):
+        names = [id_]
+        if id_ in self.mds_ids:
+            names = self.mds_instances(id_) or names
+        for name in names:
+            self.get_ceph_cmd_stdout("mds", "fail", name)
 
     def mds_fail(self, mds_id=None):
         """
         Inform MDSMonitor of the death of the daemon process(es).  If it held
-        a rank, that rank will be relinquished.
+        a rank, that rank will be relinquished.  Failing a process fails every
+        MDS daemon it runs.
         """
-        self._one_or_all(mds_id, lambda id_: self.get_ceph_cmd_stdout("mds", "fail", id_))
+        self._one_or_all(mds_id, self._fail_process)
 
     def mds_restart(self, mds_id=None):
-        self._one_or_all(mds_id, lambda id_: self.mds_daemons[id_].restart())
+        self._one_or_all(mds_id, lambda id_: self.mds_daemons[self.mds_process(id_)].restart())
 
     def mds_fail_restart(self, mds_id=None):
         """
@@ -395,8 +423,9 @@ class MDSClusterBase(CephClusterBase):
         that existed before the restart.
         """
         def _fail_restart(id_):
+            id_ = self.mds_process(id_)
             self.mds_daemons[id_].stop()
-            self.run_ceph_cmd("mds", "fail", id_)
+            self._fail_process(id_)
             self.mds_daemons[id_].restart()
 
         self._one_or_all(mds_id, _fail_restart)
@@ -405,10 +434,10 @@ class MDSClusterBase(CephClusterBase):
         """
         signal a MDS daemon
         """
-        self.mds_daemons[mds_id].signal(sig, silent);
+        self.mds_daemons[self.mds_process(mds_id)].signal(sig, silent);
 
     def mds_is_running(self, mds_id):
-        return self.mds_daemons[mds_id].running()
+        return self.mds_daemons[self.mds_process(mds_id)].running()
 
     def newfs(self, name='cephfs', create=True, **kwargs):
         """

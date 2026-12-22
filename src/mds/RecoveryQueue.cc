@@ -21,7 +21,7 @@
 #include "Locker.h"
 #include "common/debug.h"
 
-#define dout_context g_ceph_context
+#define dout_context mds_dout_cct(mds)
 #define dout_subsys ceph_subsys_mds
 #undef dout_prefix
 #define dout_prefix *_dout << "mds." << mds->get_nodeid() << " RecoveryQueue::" << __func__ << " "
@@ -192,7 +192,7 @@ void RecoveryQueue::_recovered(CInode *in, int r, uint64_t size, utime_t mtime)
   if (r != 0) {
     dout(0) << "recovery error! " << r << dendl;
     if (r == -EBLOCKLISTED) {
-      mds->respawn();
+      mds->restart();
       return;
     } else {
       // Something wrong on the OSD side trying to recover the size

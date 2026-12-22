@@ -75,6 +75,9 @@ To remain available in the event of multiple server failures, increase the
 number of standby daemons in the system to match the number of server failures
 you wish to withstand.
 
+Several MDS daemons can also run in one ``ceph-mds`` process, which then
+fail together: see :ref:`cephfs-colocated-ranks`.
+
 Decreasing the number of ranks
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 

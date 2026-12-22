@@ -155,6 +155,15 @@ public:
     ceph_assert(num_auth_pins == 0);
   }
 
+  // forget pins and locks without touching the objects, for a rank torn down
+  void discard() {
+    object_states.clear();
+    num_pins = num_auth_pins = num_remote_auth_pins = 0;
+    locks.clear();
+    lock_cache = nullptr;
+    locking = nullptr;
+  }
+
   const ObjectState* find_object_state(MDSCacheObject *obj) const {
     auto it = object_states.find(obj);
     return it != object_states.end() ? &it->second : nullptr;

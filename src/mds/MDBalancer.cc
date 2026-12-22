@@ -52,7 +52,7 @@ using namespace std;
  * set to 20/20. For this reason, some messages may not appear in the log.
  * Increase both debug levels to get expected output!
  */
-#define dout_context g_ceph_context
+#define dout_context mds_dout_cct(mds)
 #undef dout_prefix
 #define dout_prefix *_dout << "mds." << mds->get_nodeid() << ".bal " << __func__ << " "
 #undef dout

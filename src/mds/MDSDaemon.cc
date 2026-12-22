@@ -71,7 +71,7 @@
 #include "perfglue/cpu_profiler.h"
 #include "perfglue/heap_profiler.h"
 
-#define dout_context g_ceph_context
+#define dout_context cct
 #define dout_subsys ceph_subsys_mds
 #undef dout_prefix
 #define dout_prefix *_dout << "mds." << name << ' '
@@ -196,7 +196,7 @@ void MDSDaemon::asok_command(
 		    // our response before seeing us disappear from mdsmap
 		    sleep(1);
 		    std::lock_guard l(mds_lock);
-		    respawn();
+		    restart();
 		  });
     t.detach();
   } else if (command == "heap") {
@@ -300,7 +300,7 @@ void MDSDaemon::dump_status(Formatter *f)
 void MDSDaemon::set_up_admin_socket()
 {
   int r;
-  AdminSocket *admin_socket = g_ceph_context->get_admin_socket();
+  AdminSocket *admin_socket = cct->get_admin_socket();
   ceph_assert(asok_hook == nullptr);
   asok_hook = new MDSSocketHook(this);
   r = admin_socket->register_command("status", asok_hook,
@@ -630,7 +630,7 @@ void MDSDaemon::set_up_admin_socket()
 
 void MDSDaemon::clean_up_admin_socket()
 {
-  g_ceph_context->get_admin_socket()->unregister_commands(asok_hook);
+  cct->get_admin_socket()->unregister_commands(asok_hook);
   delete asok_hook;
   asok_hook = NULL;
 }
@@ -895,7 +895,8 @@ void MDSDaemon::handle_mds_map(const cref_t<MMDSMap> &m)
     const auto& oldinfo = oldmap->get_info_gid(mygid);
     dout(1) << "Map removed me " << oldinfo
             << " from cluster; respawning! See cluster/monitor logs for details." << dendl;
-    respawn();
+    restart();
+    return;
   }
 
   if (old_state == DS::STATE_NULL && new_state != DS::STATE_NULL) {
@@ -953,6 +954,7 @@ void MDSDaemon::handle_mds_map(const cref_t<MMDSMap> &m)
           new LambdaContext([this](int r){respawn();}),
           new LambdaContext([this](int r){suicide();}),
 	  ioctx);
+      mds_rank->restart_hook = [this] { restart(); };
       dout(10) <<  __func__ << ": initializing MDS rank "
                << mds_rank->get_nodeid() << dendl;
       mds_rank->init();
@@ -1029,6 +1031,37 @@ void MDSDaemon::suicide()
   }
 }
 
+void MDSDaemon::discard_rank()
+{
+  if (mds_rank)
+    mds_rank->discard_state();
+}
+
+void MDSDaemon::restart()
+{
+  ceph_assert(ceph_mutex_is_locked_by_me(mds_lock));
+  if (stopping || is_restarting())
+    return;
+  if (!restart_alone)
+    respawn();
+  // a rank that finished stopping has exported and flushed everything
+  if (mds_rank && mds_rank->get_want_state() != MDSMap::STATE_STOPPED &&
+      !mds_rank->can_restart_alone()) {
+    dout(1) << "restart: rank " << mds_rank->get_nodeid()
+            << " has co-located moves its peers rely on, respawning the process"
+            << dendl;
+    respawn();
+  }
+  dout(1) << "restart: stopping this daemon only, the process starts a new one"
+          << dendl;
+  // suicide() joins the threads that may have called us
+  restart_thread = std::thread([this] {
+    std::lock_guard l(mds_lock);
+    if (!stopping)
+      suicide();
+  });
+}
+
 void MDSDaemon::respawn()
 {
   // --- WARNING TO FUTURE COPY/PASTERS ---
@@ -1092,7 +1125,7 @@ Dispatcher::dispatch_result_t MDSDaemon::ms_dispatch2(const ref_t<Message> &m)
 {
   dout(25) << __func__ << ": processing " << m << dendl;
   std::lock_guard l(mds_lock);
-  if (stopping) {
+  if (stopping || is_restarting()) {
     return false;
   }
 

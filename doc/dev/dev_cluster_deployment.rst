@@ -139,6 +139,15 @@ Example: ::
 
 	OSD=3 MON=3 RGW=1 vstart.sh -n
 
+MDS_INSTANCES
+
+The number of MDS daemons that each ``ceph-mds`` process runs (default 1),
+see :ref:`cephfs-colocated-ranks`. ``MDS`` still counts processes: the
+following starts the MDS daemons ``a``, ``a.1``, ``a.2``, ``b``, ``b.1`` and
+``b.2`` in two processes: ::
+
+	MDS=2 MDS_INSTANCES=3 vstart.sh -n
+
 
 ============================================================
  Deploying multiple development clusters on the same machine

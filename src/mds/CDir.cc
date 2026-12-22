@@ -51,15 +51,15 @@
 
 #include "messages/MClientReply.h" // for struct DirStat
 
-#define dout_context g_ceph_context
+#define dout_context mds_dout_cct(mdcache ? mdcache->mds : nullptr)
 #define dout_subsys ceph_subsys_mds
 #undef dout_prefix
 #define dout_prefix *_dout << "mds." << mdcache->mds->get_nodeid() << ".cache.dir(" << this->dirfrag() << ") "
 
 using namespace std;
 
-int CDir::num_frozen_trees = 0;
-int CDir::num_freezing_trees = 0;
+std::atomic<int> CDir::num_frozen_trees{0};
+std::atomic<int> CDir::num_freezing_trees{0};
 
 CDir::fnode_const_ptr CDir::empty_fnode = CDir::allocate_fnode();
 
@@ -617,6 +617,47 @@ void CDir::link_primary_inode(CDentry *dn, CInode *in)
   }
 
   ceph_assert(get_num_any() == items.size());
+}
+
+void CDir::detach_dentry_for_move(CDentry *dn)
+{
+  dout(12) << __func__ << " " << *dn << dendl;
+  ceph_assert(dn->last == CEPH_NOSNAP);
+  ceph_assert(dn->client_leases.empty());
+  ceph_assert(!dn->is_dirty());
+  ceph_assert(!state_test(CDir::STATE_DNPINNEDFRAG));
+  if (dn->get_linkage()->is_null())
+    num_head_null--;
+  else
+    num_head_items--;
+  ceph_assert(items.count(dn->key()) == 1);
+  items.erase(dn->key());
+  if (dn->state_test(CDentry::STATE_BOTTOMLRU))
+    mdcache->bottom_lru.lru_remove(dn);
+  else
+    mdcache->lru.lru_remove(dn);
+  dn->state_clear(CDentry::STATE_BOTTOMLRU);
+  if (get_num_any() == 0)
+    put(PIN_CHILD);
+  ceph_assert(get_num_any() == items.size());
+}
+
+void CDir::attach_moved_dentry(CDentry *dn)
+{
+  ceph_assert(dn->last == CEPH_NOSNAP);
+  ceph_assert(!state_test(CDir::STATE_DNPINNEDFRAG));
+  ceph_assert(items.count(dn->key()) == 0);
+  dn->dir = this;
+  items[dn->key()] = dn;
+  if (dn->get_linkage()->is_null())
+    num_head_null++;
+  else
+    num_head_items++;
+  mdcache->lru.lru_insert_mid(dn);
+  if (get_num_any() == 1)
+    get(PIN_CHILD);
+  ceph_assert(get_num_any() == items.size());
+  dout(12) << __func__ << " " << *dn << dendl;
 }
 
 void CDir::link_inode_work( CDentry *dn, CInode *in)

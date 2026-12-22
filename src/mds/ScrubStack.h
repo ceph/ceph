@@ -46,6 +46,12 @@ public:
     ceph_assert(scrub_stack.empty());
     ceph_assert(!scrubs_in_progress);
   }
+  // for a rank torn down with its cache
+  void discard() {
+    scrub_stack.clear_list();
+    scrub_waiting.clear_list();
+    scrubs_in_progress = 0;
+  }
   /**
    * Put the inode at either the top or bottom of the stack, with the
    * given scrub params, and kick off more scrubbing.
