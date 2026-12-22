@@ -1189,9 +1189,11 @@ seastar::future<> Client::send_message(MessageURef m)
 
 seastar::future<> Client::on_session_opened()
 {
-  co_await active_con->renew_rotating_keyring();
-  if (!active_con) {
-    // the connection can be closed even in the middle of the opening sequence
+  // A wait below can end after a newer session has opened, which runs its
+  // own on_session_opened(): go on only with the session we were called for.
+  const auto con = active_con;
+  co_await con->renew_rotating_keyring();
+  if (active_con != con) {
     logger().info("on_session_opened {}: connection closed", __LINE__);
     co_return;
   }
@@ -1204,7 +1206,7 @@ seastar::future<> Client::on_session_opened()
   if (sub.reload()) {
     co_await renew_subs();
   }
-  if (!active_con) {
+  if (active_con != con) {
     logger().info("on_session_opened {}: connection closed", __LINE__);
     co_return;
   }
