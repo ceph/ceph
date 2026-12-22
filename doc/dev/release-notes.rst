@@ -509,6 +509,13 @@ the pull request. GitHub makes the merge commit only for a pull request
 without a merge conflict. If the pull request has a merge conflict, the
 check fails. Rebase the pull request, and the check runs at the next push.
 
+To run the check again without a push, add the label
+``retest-release-notes`` to the pull request. For example, do this after a
+change of the base branch. Only a user with the triage permission or more
+can add a label. The workflow removes the label after the check, so that you
+can add it again later. The label starts the check only for a pull request
+that the workflow checks at a push.
+
 The Jenkins ``make check`` job runs the ctest ``run-tox-release-notes``.
 The test runs ``ReleaseNotes/generate-release-doc.py check`` and
 ``pytest ReleaseNotes/`` with the files of the pull request. These are the
