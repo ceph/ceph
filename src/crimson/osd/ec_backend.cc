@@ -336,6 +336,11 @@ public:
     on_complete.set_value();
   }
 
+  template <typename Exception>
+  void cancel(Exception&& e) {
+    on_complete.set_exception(std::forward<Exception>(e));
+  }
+
   PGBackend::interruptible_future<> get_future() {
     return on_complete.get_future();
   }
@@ -349,6 +354,22 @@ static bool has_clone_entries(const std::vector<pg_log_entry_t> &log_entries)
   return std::any_of(
     log_entries.begin(), log_entries.end(),
     [](const pg_log_entry_t &e) { return e.soid.snap < CEPH_MAXSNAP; });
+}
+
+void ECBackend::on_actingset_changed(bool same_primary)
+{
+  crimson::common::actingset_changed e_actingset_changed{same_primary};
+  for (auto& [tid, op] : rmw_pipeline.tid_to_op_map) {
+    if (auto* cb = dynamic_cast<C_AllSubWritesCommited*>(op->on_all_commit)) {
+      cb->cancel(e_actingset_changed);
+      op->on_all_commit = nullptr;
+      delete cb;
+    }
+  }
+  rmw_pipeline.on_change();
+  rmw_pipeline.pending_roll_forward.clear();
+  read_pipeline.on_change();
+  rmw_pipeline.on_change2();
 }
 
 ECBackend::rep_op_fut_t
@@ -603,9 +624,14 @@ ECBackend::handle_rep_write_reply(ECSubWriteReply&& op)
 {
   LOG_PREFIX(ECBackend::handle_rep_write_reply);
   DEBUGDPP("tid={} handling reply from osd={}", dpp, op.tid, op.from.osd);
-  assert(rmw_pipeline.tid_to_op_map.contains(op.tid));
+  auto it = rmw_pipeline.tid_to_op_map.find(op.tid);
+  if (it == rmw_pipeline.tid_to_op_map.end()) {
+    WARNDPP("tid={} not found in tid_to_op_map (cancelled by interval change)",
+            dpp, op.tid);
+    return write_iertr::now();
+  }
   const auto& from = op.from;
-  auto& wop = *rmw_pipeline.tid_to_op_map.at(op.tid);
+  auto& wop = *it->second;
   if (op.committed) {
     // TODO: trace.event("sub write committed");
     DEBUGDPP("tid={} hoid={} from={} pending_commits={}",
