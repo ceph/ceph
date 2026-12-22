@@ -90,7 +90,6 @@
     "@angular/cli": "21.2.24",
     "@angular/compiler-cli": "21.2.23",
     "@angular/language-service": "21.2.23",
-    "@babel/preset-env": "7.29.7",
     "@badeball/cypress-cucumber-preprocessor": "28.0.1",
     "@bahmutov/cypress-esbuild-preprocessor": "2.2.8",
     "@compodoc/compodoc": "2.0.0",
