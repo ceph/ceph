@@ -281,6 +281,92 @@ if [ $alive -eq 0 ]; then
 fi
 echo "PASS: Mgr survived its load expiration elapsing before its modules were started."
 
+# ----- Test 6 -----
+# Regression test for the "exceeded_expiration" latch.
+#
+# mgr_module_load_expiration can be changed at runtime, and the beacon
+# re-evaluates it on every tick (mgr_tick_period, 2 s by default). Without a
+# latch, raising the expiration after the mgr has already declared itself
+# available makes the comparison false again: the next beacon sends
+# available=false, and the mon revokes availability until the new, longer
+# expiration passes.
+#
+# Mgr::exceeded_initialization_expiration() latches the overrun instead, so a
+# mgr that has gone available stays available regardless of later config changes.
+echo "Test 6: Raise mgr_module_load_expiration at runtime after the mgr has already exceeded it"
+
+echo "Select balancer module to receive loading delays..."
+"$ceph" config set mgr mgr_module_load_delay_name balancer
+
+echo "Inject large delay (10000000000 ms) so the mgr can only go available via the load expiration..."
+"$ceph" config set mgr mgr_module_load_delay 10000000000
+
+"$ceph" mgr fail
+
+# The modules never finish loading, so the mgr can only be marked available once
+# mgr_module_load_expiration (20000 ms) is exceeded. `ceph -s` prints
+# "(active, starting, since ...)" while the mgr is up but not yet available, and
+# "(active, since ...)" once the mon has marked it available.
+echo "Waiting for the mgr to declare itself available via the load expiration (up to 120 seconds)..."
+available=0
+deadline=$((SECONDS + 120))
+while [ $SECONDS -lt $deadline ]; do
+    if timeout 10 "$ceph" -s 2>&1 | grep -q "active, since"; then
+        available=1
+        break
+    fi
+    sleep 1
+done
+
+if [ $available -eq 0 ]; then
+    echo "FAIL: Test 6: the mgr never became available via the load expiration."
+    "$ceph" -s
+    exit 1
+fi
+
+echo "Check mgr_status to ensure 'pending_modules' is populated..."
+mgr_status=$("$ceph" tell mgr mgr_status | jq -c '.pending_modules')
+if [[ "$mgr_status" == "[]" ]]; then
+    echo "FAIL: No modules are pending, so the mgr is available because it fully initialized."
+    echo "The latch would not be under test."
+    echo "Actual:   $mgr_status"
+    exit 1
+fi
+echo "PASS: Modules are still pending, so the mgr is available only because of the expiration."
+
+echo "Raising mgr_module_load_expiration (600000 ms) while the modules are still pending..."
+"$ceph" config set mgr mgr_module_load_expiration 600000
+
+echo "Confirming the mgr stays available over the next several beacons..."
+stayed=1
+for _ in $(seq 10); do
+    stat=$("$ceph" -s 2>&1)
+    if [[ "$stat" != *"active, since"* ]]; then
+        stayed=0
+        break
+    fi
+    sleep 2
+done
+
+if [ $stayed -eq 1 ]; then
+    echo "PASS: Mgr stayed available after mgr_module_load_expiration was raised."
+else
+    echo "FAIL: Mgr lost availability after mgr_module_load_expiration was raised."
+    echo "$stat"
+    exit 1
+fi
+
+echo "Restoring default config..."
+"$ceph" config rm mgr mgr_module_load_expiration
+"$ceph" config set mgr mgr_module_load_delay_name ""
+"$ceph" config set mgr mgr_module_load_delay 0
+
+echo "Failing the mgr once more so it comes back without any injected delays..."
+"$ceph" mgr fail
+
+# Give the mgr time to come back and the health error to clear
+sleep 20
+
 "$ceph" -s
 
 echo "All tests passed."
