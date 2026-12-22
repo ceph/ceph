@@ -14,6 +14,8 @@
 #include "messages/MPGStats.h"
 #include "mgr/ClusterState.h"
 #include "mgr/DaemonState.h"
+#include "mgr/MDSPerfMetricCollector.h"
+#include "mgr/OSDPerfMetricCollector.h"
 #include "mon/MgrMap.h"
 #include "mon/MonClient.h"
 #include "msg/Messenger.h"
@@ -210,20 +212,25 @@ struct PythonEnv : public ::testing::Environment {
   }
 };
 
-class MgrOpRequestTestHelper : public ::testing::Test {
+// for tests that need a CephContext, but none of the TestMgr plumbing
+class CephContextTestHelper : public ::testing::Test {
 public:
   static inline boost::intrusive_ptr<CephContext> cct;
-  std::unique_ptr<OpTracker> tracker;
 
   static void SetUpTestSuite() {
     if (!cct) {
-      std::vector<const char*> args = {"unittest_mgr_mgroprequest"};
+      std::vector<const char*> args = {"unittest_mgr"};
       cct = global_init(
           nullptr, args, CEPH_ENTITY_TYPE_CLIENT, CODE_ENVIRONMENT_UTILITY,
           CINIT_FLAG_NO_DEFAULT_CONFIG_FILE);
       common_init_finish(cct.get());
     }
   }
+};
+
+class MgrOpRequestTestHelper : public CephContextTestHelper {
+public:
+  std::unique_ptr<OpTracker> tracker;
 
   void SetUp() override {
     tracker = std::make_unique<OpTracker>(cct.get(), true, 1);
@@ -233,3 +240,20 @@ public:
     tracker.reset();
   }
 };
+
+inline OSDPerfMetricQuery make_osd_query() {
+  return OSDPerfMetricQuery(
+      OSDPerfMetricKeyDescriptor{
+          OSDPerfMetricSubKeyDescriptor(OSDPerfMetricSubKeyType::CLIENT_ID, ".*")},
+      PerformanceCounterDescriptors{
+          PerformanceCounterDescriptor(PerformanceCounterType::OPS)});
+}
+
+inline MDSPerfMetricQuery make_mds_query() {
+  return MDSPerfMetricQuery(
+      MDSPerfMetricKeyDescriptor{
+          MDSPerfMetricSubKeyDescriptor(MDSPerfMetricSubKeyType::MDS_RANK, ".*")},
+      MDSPerformanceCounterDescriptors{
+          MDSPerformanceCounterDescriptor(
+              MDSPerformanceCounterType::CAP_HIT_METRIC)});
+}
