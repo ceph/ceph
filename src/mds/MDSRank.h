@@ -158,6 +158,7 @@ class MgrClient;
 class Finisher;
 class Server;
 class ScrubStack;
+class MigrateQueue;
 class C_ExecAndReply;
 class QuiesceDbManager;
 class QuiesceAgent;
@@ -435,6 +436,7 @@ class MDSRank {
     MDLog *mdlog = nullptr;
     MDBalancer *balancer = nullptr;
     ScrubStack *scrubstack = nullptr;
+    MigrateQueue *migrate_queue = nullptr;
     DamageTable damage_table;
 
     InoTable *inotable = nullptr;
@@ -532,7 +534,7 @@ class MDSRank {
 
     void command_get_subtrees(Formatter *f);
     void command_export_dir(Formatter *f,
-        std::string_view path, mds_rank_t dest);
+        std::string_view path, mds_rank_t dest, frag_t fg);
     bool command_dirfrag_split(
         cmdmap_t cmdmap,
         std::ostream &ss);
@@ -543,7 +545,7 @@ class MDSRank {
         cmdmap_t cmdmap,
         std::ostream &ss,
         Formatter *f);
-    int _command_export_dir(std::string_view path, mds_rank_t dest);
+    int _command_export_dir(std::string_view path, mds_rank_t dest, frag_t fg);
     CDir *_command_dirfrag_get(
         const cmdmap_t &cmdmap,
         std::ostream &ss);

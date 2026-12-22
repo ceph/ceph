@@ -1,0 +1,30 @@
+# the remove-clones tests that take an OSD down; nothing else may run
+roles:
+- - mon.a
+  - mgr.x
+  - osd.0
+  - osd.1
+  - osd.2
+  - client.0
+openstack:
+  - volumes: # attached to each instance
+      count: 3
+      size: 10 # GB
+tasks:
+- install:
+- ceph:
+    pre-mgr-commands:
+      - sudo ceph config set mgr mgr_pool false --force
+    log-ignorelist:
+    - overall HEALTH_
+    - \(OSD_DOWN\)
+    - \(OSDMAP_FLAGS\)
+    - \(PG_AVAILABILITY\)
+    - \(PG_DEGRADED\)
+    - \(POOL_APP_NOT_ENABLED\)
+    - but it is still running
+    - had wrong client addr
+- workunit:
+    clients:
+      all:
+        - rados/test_remove_clones_disrupt.sh
