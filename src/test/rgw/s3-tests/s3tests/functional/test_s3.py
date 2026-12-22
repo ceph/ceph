@@ -14329,6 +14329,207 @@ def test_bucket_policy_put_obj_tagging_existing_tag():
     assert status == 403
 
 
+def _delete_tag_condition_policy(bucket_name, effect, tag_key, tag_value):
+    # Allow the alt user s3:DeleteObject and s3:DeleteObjectVersion; with
+    # effect "Deny", deny them for objects tagged tag_key=tag_value, with
+    # effect "Allow", allow them only for such objects.
+    resource = _make_arn_resource("{}/{}".format(bucket_name, "*"))
+    principal = {"AWS": ["arn:aws:iam:::user/{}".format(get_alt_user_id())]}
+    actions = ["s3:DeleteObject", "s3:DeleteObjectVersion"]
+    condition = {"StringEquals": {"s3:ExistingObjectTag/" + tag_key: tag_value}}
+    policy = Policy()
+    if effect == "Deny":
+        policy.add_statement(Statement(actions, resource, principal))
+        policy.add_statement(Statement(actions, resource, principal, effect="Deny", condition=condition))
+    else:
+        policy.add_statement(Statement(actions, resource, principal, condition=condition))
+    return policy.to_json()
+
+def _multi_delete_outcome(response):
+    deleted = sorted(d['Key'] for d in response.get('Deleted', []))
+    errors = sorted((e['Key'], e['Code']) for e in response.get('Errors', []))
+    return deleted, errors
+
+# AWS does not support s3:ExistingObjectTag for deletes; RGW checks DeleteObject
+# against the object's tags, and DeleteObjects must agree with it.
+@pytest.mark.tagging
+@pytest.mark.bucket_policy
+@pytest.mark.fails_on_aws
+@pytest.mark.fails_on_dbstore
+def test_bucket_policy_delete_objects_existing_tag_deny():
+    bucket_name = get_new_bucket()
+    client = get_client()
+    for key in ['protected1', 'protected2', 'protected3']:
+        client.put_object(Bucket=bucket_name, Key=key, Body=key, Tagging='class=protected')
+    for key in ['open1', 'open2']:
+        client.put_object(Bucket=bucket_name, Key=key, Body=key)
+    policy_document = _delete_tag_condition_policy(bucket_name, "Deny", "class", "protected")
+    client.put_bucket_policy(Bucket=bucket_name, Policy=policy_document)
+
+    alt_client = get_alt_client()
+    e = assert_raises(ClientError, alt_client.delete_object, Bucket=bucket_name, Key='protected1')
+    status, error_code = _get_status_and_error_code(e.response)
+    assert status == 403
+
+    objects = [{'Key': key} for key in ['protected2', 'open1', 'protected3', 'open2']]
+    response = alt_client.delete_objects(Bucket=bucket_name, Delete={'Objects': objects})
+    assert _multi_delete_outcome(response) == (['open1', 'open2'],
+                                               [('protected2', 'AccessDenied'), ('protected3', 'AccessDenied')])
+
+    response = client.list_objects_v2(Bucket=bucket_name)
+    assert sorted(o['Key'] for o in response['Contents']) == ['protected1', 'protected2', 'protected3']
+
+@pytest.mark.tagging
+@pytest.mark.bucket_policy
+@pytest.mark.fails_on_aws
+@pytest.mark.fails_on_dbstore
+def test_bucket_policy_delete_objects_existing_tag_allow():
+    bucket_name = get_new_bucket()
+    client = get_client()
+    for key in ['disposable1', 'disposable2']:
+        client.put_object(Bucket=bucket_name, Key=key, Body=key, Tagging='lifetime=disposable')
+    client.put_object(Bucket=bucket_name, Key='kept', Body='kept')
+    policy_document = _delete_tag_condition_policy(bucket_name, "Allow", "lifetime", "disposable")
+    client.put_bucket_policy(Bucket=bucket_name, Policy=policy_document)
+
+    alt_client = get_alt_client()
+    response = alt_client.delete_object(Bucket=bucket_name, Key='disposable1')
+    assert response['ResponseMetadata']['HTTPStatusCode'] == 204
+
+    objects = [{'Key': key} for key in ['disposable2', 'kept']]
+    response = alt_client.delete_objects(Bucket=bucket_name, Delete={'Objects': objects})
+    assert _multi_delete_outcome(response) == (['disposable2'], [('kept', 'AccessDenied')])
+
+    response = client.list_objects_v2(Bucket=bucket_name)
+    assert [o['Key'] for o in response['Contents']] == ['kept']
+
+# an IfExists condition holds when its key is absent, so a DeleteObjects
+# that ignored the keys' tags let such an Allow grant every key
+@pytest.mark.tagging
+@pytest.mark.bucket_policy
+@pytest.mark.fails_on_aws
+@pytest.mark.fails_on_dbstore
+def test_bucket_policy_delete_objects_existing_tag_allow_ifexists():
+    bucket_name = get_new_bucket()
+    client = get_client()
+    for key in ['disposable1', 'disposable2']:
+        client.put_object(Bucket=bucket_name, Key=key, Body=key, Tagging='lifetime=disposable')
+    for key in ['kept1', 'kept2']:
+        client.put_object(Bucket=bucket_name, Key=key, Body=key, Tagging='lifetime=kept')
+    resource = _make_arn_resource("{}/{}".format(bucket_name, "*"))
+    principal = {"AWS": ["arn:aws:iam:::user/{}".format(get_alt_user_id())]}
+    condition = {"StringEqualsIfExists": {"s3:ExistingObjectTag/lifetime": "disposable"}}
+    policy_document = make_json_policy("s3:DeleteObject", resource, principal=principal, conditions=condition)
+    client.put_bucket_policy(Bucket=bucket_name, Policy=policy_document)
+
+    alt_client = get_alt_client()
+    e = assert_raises(ClientError, alt_client.delete_object, Bucket=bucket_name, Key='kept1')
+    status, error_code = _get_status_and_error_code(e.response)
+    assert status == 403
+    response = alt_client.delete_object(Bucket=bucket_name, Key='disposable1')
+    assert response['ResponseMetadata']['HTTPStatusCode'] == 204
+
+    objects = [{'Key': key} for key in ['disposable2', 'kept2']]
+    response = alt_client.delete_objects(Bucket=bucket_name, Delete={'Objects': objects})
+    assert _multi_delete_outcome(response) == (['disposable2'], [('kept2', 'AccessDenied')])
+
+    response = client.list_objects_v2(Bucket=bucket_name)
+    assert sorted(o['Key'] for o in response['Contents']) == ['kept1', 'kept2']
+
+@pytest.mark.tagging
+@pytest.mark.bucket_policy
+@pytest.mark.versioning
+@pytest.mark.fails_on_aws
+@pytest.mark.fails_on_dbstore
+def test_bucket_policy_delete_objects_version_existing_tag():
+    bucket_name = get_new_bucket()
+    client = get_client()
+    check_configure_versioning_retry(bucket_name, "Enabled", "Enabled")
+    protected = client.put_object(Bucket=bucket_name, Key='protected', Body='protected',
+                                  Tagging='class=protected')['VersionId']
+    open_version = client.put_object(Bucket=bucket_name, Key='open', Body='open')['VersionId']
+    policy_document = _delete_tag_condition_policy(bucket_name, "Deny", "class", "protected")
+    client.put_bucket_policy(Bucket=bucket_name, Policy=policy_document)
+
+    alt_client = get_alt_client()
+    objects = [{'Key': 'protected', 'VersionId': protected}, {'Key': 'open', 'VersionId': open_version}]
+    response = alt_client.delete_objects(Bucket=bucket_name, Delete={'Objects': objects})
+    assert _multi_delete_outcome(response) == (['open'], [('protected', 'AccessDenied')])
+
+    # without a version id, the entry would hide the protected version behind a delete marker
+    response = alt_client.delete_objects(Bucket=bucket_name, Delete={'Objects': [{'Key': 'protected'}]})
+    assert _multi_delete_outcome(response) == ([], [('protected', 'AccessDenied')])
+
+    response = client.list_object_versions(Bucket=bucket_name)
+    assert [(v['Key'], v['VersionId']) for v in response['Versions']] == [('protected', protected)]
+    assert 'DeleteMarkers' not in response
+
+# a policy that uses a tag condition key makes DeleteObjects read each
+# object's tags, and that read must not change which version an entry
+# without a version id affects
+@pytest.mark.tagging
+@pytest.mark.bucket_policy
+@pytest.mark.versioning
+@pytest.mark.fails_on_dbstore
+def test_bucket_policy_delete_objects_existing_tag_writes_marker():
+    bucket_name = get_new_bucket()
+    client = get_client()
+    check_configure_versioning_retry(bucket_name, "Enabled", "Enabled")
+    versions = {key: client.put_object(Bucket=bucket_name, Key=key, Body=key)['VersionId']
+                for key in ['key1', 'key2']}
+    resource = _make_arn_resource("{}/{}".format(bucket_name, "*"))
+    principal = {"AWS": ["arn:aws:iam:::user/{}".format(get_alt_user_id())]}
+    policy = Policy()
+    policy.add_statement(Statement("s3:DeleteObject", resource, principal))
+    policy.add_statement(Statement("s3:DeleteObjectVersion", resource, principal, effect="Deny"))
+    policy.add_statement(Statement("s3:DeleteObject", resource, principal, effect="Deny",
+                                   condition={"StringEquals": {"s3:ExistingObjectTag/class": "protected"}}))
+    client.put_bucket_policy(Bucket=bucket_name, Policy=policy.to_json())
+
+    alt_client = get_alt_client()
+    objects = [{'Key': key} for key in versions]
+    response = alt_client.delete_objects(Bucket=bucket_name, Delete={'Objects': objects})
+    assert sorted((d['Key'], d['DeleteMarker']) for d in response['Deleted']) == [('key1', True), ('key2', True)]
+
+    response = client.list_object_versions(Bucket=bucket_name)
+    assert sorted((v['Key'], v['VersionId']) for v in response['Versions']) == sorted(versions.items())
+    assert sorted(m['Key'] for m in response['DeleteMarkers']) == ['key1', 'key2']
+
+# with versioning suspended, a delete without a version id removes the null
+# version, so it is checked against the null version's tags too
+@pytest.mark.tagging
+@pytest.mark.bucket_policy
+@pytest.mark.versioning
+@pytest.mark.fails_on_aws
+@pytest.mark.fails_on_dbstore
+def test_versioning_suspended_delete_existing_tag_of_null_version():
+    bucket_name = get_new_bucket()
+    client = get_client()
+    keys = ['key1', 'key2']
+    for key in keys:
+        client.put_object(Bucket=bucket_name, Key=key, Body='null version', Tagging='class=protected')
+    check_configure_versioning_retry(bucket_name, "Enabled", "Enabled")
+    for key in keys:
+        client.put_object(Bucket=bucket_name, Key=key, Body='current version')
+    check_configure_versioning_retry(bucket_name, "Suspended", "Suspended")
+    policy_document = _delete_tag_condition_policy(bucket_name, "Deny", "class", "protected")
+    client.put_bucket_policy(Bucket=bucket_name, Policy=policy_document)
+
+    alt_client = get_alt_client()
+    e = assert_raises(ClientError, alt_client.delete_object, Bucket=bucket_name, Key='key1', VersionId='null')
+    status, error_code = _get_status_and_error_code(e.response)
+    assert status == 403
+    e = assert_raises(ClientError, alt_client.delete_object, Bucket=bucket_name, Key='key1')
+    status, error_code = _get_status_and_error_code(e.response)
+    assert status == 403
+    response = alt_client.delete_objects(Bucket=bucket_name, Delete={'Objects': [{'Key': 'key2'}]})
+    assert _multi_delete_outcome(response) == ([], [('key2', 'AccessDenied')])
+
+    response = client.list_object_versions(Bucket=bucket_name)
+    null_versions = [v['Key'] for v in response['Versions'] if v['VersionId'] == 'null']
+    assert sorted(null_versions) == keys
+    assert 'DeleteMarkers' not in response
+
 @pytest.mark.bucket_policy
 @pytest.mark.fails_on_dbstore
 def test_bucket_policy_upload_part_copy():
