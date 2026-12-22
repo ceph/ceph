@@ -117,6 +117,16 @@
   profile of its own, such as ``mypool-k2-m2``, as does each new pool created
   without a named profile.
 
+* RADOS: Cluster log entries can now carry a ``payload``, a machine-readable
+  form of the message, in the JSON output of ``ceph log last`` and in the
+  entries that ``clog`` notifications pass to Manager modules. The message
+  text and the log files are unchanged. The Monitors attach a ``mon_command``
+  payload to the audit log entries of commands that can change the cluster:
+  the client, the command, its state and result, and an ID that all entries
+  of a command share. Scripts that strictly check the keys of ``ceph log
+  last`` JSON output need to allow the new key. See
+  https://docs.ceph.com/en/latest/rados/operations/monitoring/#log-entry-payloads.
+
 * RGW: The default value of ``rgw_crypt_sse_algorithm`` changed from
   ``aes-256-cbc`` to ``aes-256-gcm``, so newly written objects using
   Server-Side Encryption are encrypted with AES-256-GCM. Existing objects are

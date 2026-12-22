@@ -185,6 +185,85 @@ Instead of printing log lines as they are added, you might want to print only
 the most recent lines. Run ``ceph log last [n]`` to see the most recent ``n``
 lines from the cluster log.
 
+.. _cluster-log-payload:
+
+Log Entry Payloads
+------------------
+
+Some cluster log entries also carry a *payload*: the content of the message
+in a machine-readable form, for tools that act on the log and would otherwise
+have to parse the message text. The message text and the log files are not
+affected. The payload shows up in the JSON output of ``ceph log last`` and in
+the log entries that Manager modules receive (see
+:ref:`mgr-module-notifications`).
+
+A payload is an object of this form::
+
+    {"type": <type>, "data": {...}}
+
+``type`` names the kind of message and decides which fields ``data`` has.
+Later releases may add fields to the ``data`` of a type; a change that is not
+compatible gets a new type. If an entry has a payload that is not such an
+object, it is shown as a ``payload_raw`` string instead.
+
+The Monitors attach a ``mon_command`` payload to the ``dispatch``, ``access
+denied`` and ``finished`` entries that the ``audit`` channel logs for commands
+that need ``w`` or ``x`` capabilities, which are the commands that can change
+the cluster. The entries of other commands are logged at the ``debug`` level
+and have no payload. To see recent audit entries with their payloads, run:
+
+.. prompt:: bash #
+
+   ceph log last 20 info audit --format=json-pretty
+
+The ``data`` of a ``mon_command`` payload has these fields:
+
+``name``, ``addrs``, ``entity_name``
+    The client that sent the command, as named in the message text. These
+    are left out if the client's session was gone by the time the entry was
+    logged.
+
+``cmd``
+    The command as the client sent it, for example ``{"prefix": "osd set",
+    "key": "noout"}``. The arguments of ``config set``, ``config-key set`` and
+    ``config-key put`` are kept out of the log, so for these ``cmd`` has only
+    the ``prefix``.
+
+``cmd_state``
+    ``dispatch``, ``access denied`` or ``finished``.
+
+``cmd_retval``
+    The result of the command. ``dispatch`` entries don't have it.
+
+``event_id``
+    A UUID that all entries of a command share, for example to match a
+    ``finished`` entry to its ``dispatch`` entry. This holds across
+    Monitors: a Monitor that forwards a command to the leader logs a
+    ``dispatch`` entry with the same ID as the leader's entries. If a client
+    sends a command again, for example after reconnecting to another
+    Monitor, the entries of both attempts normally share the ID as well.
+
+For example, the ``finished`` entry of ``ceph osd set noout`` carries this
+payload:
+
+::
+
+    "payload": {
+        "type": "mon_command",
+        "data": {
+            "name": "client.4123",
+            "addrs": "127.0.0.1:0/2894760517",
+            "entity_name": "client.admin",
+            "cmd": {
+                "key": "noout",
+                "prefix": "osd set"
+            },
+            "cmd_state": "finished",
+            "cmd_retval": 0,
+            "event_id": "7d3ac0a9-1eaa-57eb-b9c4-729b7ca2a049"
+        }
+    }
+
 Monitoring Health Checks
 ========================
 

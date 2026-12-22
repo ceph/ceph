@@ -690,6 +690,8 @@ to the cluster.
 
 .. automethod:: MgrModule.send_command
 
+.. _mgr-module-notifications:
+
 Receiving notifications
 -----------------------
 
@@ -716,8 +718,15 @@ in that array. Internally, it checks ``should_notify`` before dispatching
 the notification.
 
 The notification does not include the actual data - it's just a cue to
-tell the module that something has changed. It's up to the module to retrieve 
+tell the module that something has changed. It's up to the module to retrieve
 fresh data using mgr.get(...) if needed.
+
+``clog`` notifications are the exception: for these, the second argument of
+``notify`` is the cluster log entry itself, as a dict with the same keys as an
+entry in the output of ``ceph log last --format=json``. If the entry has a
+payload, it is a dict under ``payload``, so a module that acts on log entries,
+for example one that records the ``audit`` channel, can read the fields it
+needs instead of parsing ``message``. See :ref:`cluster-log-payload`.
 
 .. automethod:: MgrModule.notify
 

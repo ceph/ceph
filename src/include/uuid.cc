@@ -17,6 +17,7 @@
 #include "random.h"
 #include "common/Formatter.h"
 
+#include <boost/uuid/name_generator_sha1.hpp>
 #include <boost/uuid/random_generator.hpp>
 #include <boost/uuid/string_generator.hpp>
 #include <boost/uuid/uuid_io.hpp>
@@ -27,6 +28,11 @@ void uuid_d::generate_random() {
   random_device_t rng;
   boost::uuids::basic_random_generator gen(rng);
   uuid = gen();
+}
+
+void uuid_d::generate_name_based(const uuid_d& ns, std::string_view name) {
+  boost::uuids::name_generator_sha1 gen(ns.uuid);
+  uuid = gen(name.data(), name.size());
 }
 
 bool uuid_d::parse(const char *s) {

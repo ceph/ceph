@@ -82,6 +82,13 @@ add_executable(unittest_str_map
 add_ceph_unittest(unittest_str_map)
 target_link_libraries(unittest_str_map ceph-common)
 
+# unittest_log_entry
+add_executable(unittest_log_entry
+  test_log_entry.cc
+  )
+add_ceph_unittest(unittest_log_entry)
+target_link_libraries(unittest_log_entry ceph-common)
+
 # unittest_json_formattable
 add_executable(unittest_json_formattable
   test_json_formattable.cc
@@ -160,6 +167,13 @@ add_executable(unittest_random
   )
 add_ceph_unittest(unittest_random)
 target_link_libraries(unittest_random Boost::random)
+
+# unittest_uuid
+add_executable(unittest_uuid
+  test_uuid.cc
+  )
+add_ceph_unittest(unittest_uuid)
+target_link_libraries(unittest_uuid ceph-common)
 
 # unittest_throttle
 add_executable(unittest_throttle
