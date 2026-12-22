@@ -86,7 +86,7 @@
                       @if (info.versions.length > 0) {
                         <div
                           [cdsTip]="
-                            (healthData.mgr_map | mgrSummary)?.total <= 1
+                            ((healthData.mgr_map | mgrSummary)?.total ?? 0) <= 1
                               ? 'To upgrade, you need minimum 2 mgr service instances.'
                               : ''
                           "
@@ -98,7 +98,7 @@
                             id="upgrade"
                             aria-label="Upgrade now"
                             (click)="upgradeNow(info.versions[info.versions.length - 1])"
-                            [disabled]="(healthData.mgr_map | mgrSummary)?.total <= 1"
+                            [disabled]="((healthData.mgr_map | mgrSummary)?.total ?? 0) <= 1"
                             type="button"
                             i18n
                           >

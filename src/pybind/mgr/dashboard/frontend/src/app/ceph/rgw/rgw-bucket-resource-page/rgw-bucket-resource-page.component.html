@@ -177,7 +177,7 @@
                 class="cds-mt-5"
                 display="multi"
               >
-                {{ replicationData?.policy | json }}
+                {{ replicationData?.policy ?? null | json }}
               </cds-code-snippet>
             }
           </cds-tab>

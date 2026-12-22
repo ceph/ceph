@@ -171,7 +171,9 @@
         class="overview-health-card-tab"
         [class.overview-health-card-tab-selected]="activeSection === 'system'"
       >
-        <div class="cds-mb-1"><cd-icon [type]="vm?.overallSystemSev"></cd-icon></div>
+        <div class="cds-mb-1">
+          <cd-icon [type]="vm?.overallSystemSev"></cd-icon>
+        </div>
         <cds-tooltip-definition
           [highContrast]="true"
           [openOnHover]="true"
@@ -228,7 +230,9 @@
         class="overview-health-card-tab"
         [class.overview-health-card-tab-selected]="activeSection === 'resiliency'"
       >
-        <div class="cds-mb-1"><cd-icon [type]="vm?.resiliencyHealth?.icon"></cd-icon></div>
+        <div class="cds-mb-1">
+          <cd-icon [type]="vm?.resiliencyHealth?.icon"></cd-icon>
+        </div>
         <cds-tooltip-definition
           [highContrast]="true"
           [openOnHover]="true"
