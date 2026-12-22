@@ -12,10 +12,7 @@ on:
       - opened
       - synchronize
       - reopened
-    paths:
-      - 'ReleaseNotes/**'
-      - 'PendingReleaseNotes'
-      - 'doc/_ext/ceph_release_notes.py'
+      - labeled
 permissions:
   contents: read
   pull-requests: read
@@ -32,7 +29,10 @@ jobs:
     # runs a file of the "pr" checkout, and do not give a secret to a step.
     name: "Check release notes"
     runs-on: ubuntu-latest
-    if: github.repository == 'ceph/ceph'
+    if: >-
+      github.repository == 'ceph/ceph' &&
+      (github.event.action != 'labeled' ||
+       github.event.label.name == 'retest-release-notes')
     timeout-minutes: 10
     steps:
       # GitHub makes the merge commit of the pull request into its base
@@ -210,3 +210,28 @@ jobs:
             --source-dir pr/ReleaseNotes/next \
             --release-dir pr/ReleaseNotes/release \
             --changelog-dir pr/ReleaseNotes/changelog
+
+  # Remove the label, so that a user can add it again for the next check.
+  # This job has write permission. Thus it checks out nothing and runs no
+  # file of the pull request.
+  remove-retest-label:
+    name: "Remove the retest-release-notes label"
+    runs-on: ubuntu-latest
+    needs: check-release-notes
+    if: >-
+      always() &&
+      github.repository == 'ceph/ceph' &&
+      github.event.action == 'labeled' &&
+      github.event.label.name == 'retest-release-notes'
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Remove the label
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          gh api --method DELETE \
+            "repos/$REPO/issues/$PR_NUMBER/labels/retest-release-notes" > /dev/null
