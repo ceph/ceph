@@ -11,7 +11,7 @@ from .call_wrappers import call, call_throws, CallVerbosity
 from .container_engines import Docker, Podman
 from .context import CephadmContext
 from .daemon_identity import DaemonIdentity, DaemonSubIdentity
-from .file_utils import write_new
+from .file_utils import unlink_file, write_new
 from .logging import write_cluster_logrotate_config
 
 
@@ -134,6 +134,29 @@ def _install_success_exit_status_drop_in(
         f.write(content)
 
 
+def _remove_obsolete_sidecars(ctx: CephadmContext, pinfo: PathInfo) -> None:
+    """Retire old sidecars while the previous drop-in still lists them."""
+    previous = sidecars_from_dropin(pinfo, missing_ok=True)
+    wanted = set(pinfo.sidecar_unit_files.values())
+    primary = pinfo.identity.service_name
+    for sidecar, unit in previous.sidecar_unit_files.items():
+        if unit in wanted:
+            continue
+        if sidecar.parent_identity().service_name != primary:
+            continue
+        # ExecStop and ExecStopPost need the old run script. On failure,
+        # leave the drop-in intact so the next deploy can retry cleanup.
+        if unit.exists():
+            call_throws(ctx, ['systemctl', 'disable', '--now', unit.name])
+            call(
+                ctx,
+                ['systemctl', 'reset-failed', unit.name],
+                verbosity=CallVerbosity.DEBUG,
+            )
+            unlink_file(unit, missing_ok=True)
+        unlink_file(sidecar.sidecar_script(ctx.data_dir), missing_ok=True)
+
+
 def _install_extended_systemd_services(
     ctx: CephadmContext,
     pinfo: PathInfo,
@@ -158,6 +181,8 @@ def _install_extended_systemd_services(
             _write_sidecar_unit_file(sufh, ctx, identity, si)
             sids.append(si)
 
+        _remove_obsolete_sidecars(ctx, pinfo)
+
         # create a drop-in to create a relationship between the primary
         # service and the init- and sidecar-based services.
         if enable_init_containers or sids:
@@ -166,6 +191,8 @@ def _install_extended_systemd_services(
                 write_new(pinfo.drop_in_file, perms=None)
             )
             _write_drop_in(difh, ctx, identity, enable_init_containers, sids)
+        else:
+            unlink_file(pinfo.drop_in_file, missing_ok=True)
 
 
 def _get_unit_file(ctx: CephadmContext, fsid: str) -> str:
@@ -244,9 +271,12 @@ def update_files(
     pathinfo = PathInfo(ctx.unit_dir, ident, sidecar_ids=sidecar_ids)
     with write_new(pathinfo.default_unit_file, perms=None) as f:
         f.write(unit)
-    _install_extended_systemd_services(
-        ctx, pathinfo, ident, bool(init_container_ids)
-    )
+    # unit-install only refreshes the base units, without a deployment spec.
+    # An explicit empty list during deployment means remove all sidecars.
+    if init_container_ids is not None or sidecar_ids is not None:
+        _install_extended_systemd_services(
+            ctx, pathinfo, ident, bool(init_container_ids)
+        )
     _install_success_exit_status_drop_in(
         pathinfo, ident, success_exit_status or []
     )

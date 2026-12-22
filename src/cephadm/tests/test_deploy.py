@@ -4,9 +4,12 @@ import pathlib
 import unittest
 from unittest import mock
 
+import pytest
+
 from .fixtures import (
     cephadm_fs,
     import_cephadm,
+    mock_docker,
     mock_podman,
     with_cephadm_ctx,
     FunkyPatcher,
@@ -823,3 +826,88 @@ def test_deploy_smb_container(cephadm_fs, funkypatch):
     assert '-e SAMBA_CONTAINER_ID=smb1' in runfile_lines[-1]
     assert '-e \'SAMBACC_CONFIG=["http://localhost:9876/smb.json"]\'' in runfile_lines[-1]
     assert '--publish' in runfile_lines[-1]
+
+
+@pytest.mark.parametrize('engine', [mock_docker, mock_podman])
+def test_redeploy_smb_without_proxy(cephadm_fs, funkypatch, engine):
+    funkypatch.patch('shutil.rmtree')  # fakefs + shutil.rmtree breaks on py3.12
+    funkypatch.patch('cephadm.port_in_use').return_value = False
+    mocks = _common_patches(funkypatch)
+    fsid = 'b01dbeef-701d-9abe-0000-e1e5a47004a7'
+    name = 'smb.b01s'
+    unit_dir = pathlib.Path('/etc/systemd/system')
+    proxy = unit_dir / f'ceph-{fsid}-sidecar@{name}:proxy.service'
+    watch = unit_dir / f'ceph-{fsid}-sidecar@{name}:configwatch.service'
+    drop_in = unit_dir / f'ceph-{fsid}@{name}.service.d/99-cephadm.conf'
+    script = pathlib.Path(f'/var/lib/ceph/{fsid}/{name}/sidecar-proxy.run')
+
+    with with_cephadm_ctx([]) as ctx:
+        ctx.container_engine = engine()
+        ctx.fsid = fsid
+        ctx.name = name
+        ctx.image = 'quay.io/essembee/samba-server:latest'
+        ctx.reconfig = False
+        ctx.config_blobs = {
+            'cluster_id': 'smb1',
+            'config_uri': 'http://localhost:9876/smb.json',
+            'config': 'SAMPLE',
+            'keyring': 'SOMETHING',
+            'features': ['cephfs-proxy'],
+        }
+        _cephadm._common_deploy(ctx)
+        assert proxy.exists() and script.exists()
+        assert proxy.name in drop_in.read_text()
+
+        # The proxy is still required while any proxied share remains.
+        disable = ['systemctl', 'disable', '--now', proxy.name]
+        _cephadm._common_deploy(ctx)
+        assert mock.call(ctx, disable) not in mocks['call_throws'].call_args_list
+        assert proxy.exists() and script.exists()
+
+        # Removing the last proxied share triggers a redeploy.
+        ctx.config_blobs['features'] = []
+        _cephadm._common_deploy(ctx)
+        mocks['call_throws'].assert_any_call(ctx, disable)
+        assert proxy.name not in drop_in.read_text()
+        assert not proxy.exists()
+        assert not script.exists()
+        assert watch.exists() and watch.name in drop_in.read_text()
+
+        _cephadm.command_rm_daemon(ctx)
+        assert not watch.exists()
+        assert not drop_in.exists()
+
+
+def test_remove_last_sidecar_on_redeploy(cephadm_fs, funkypatch):
+    from cephadmlib import systemd_unit
+    from cephadmlib.daemon_identity import DaemonIdentity, DaemonSubIdentity
+
+    mocks = _common_patches(funkypatch)
+    ident = DaemonIdentity('b01dbeef-701d-9abe-0000-e1e5a47004a7', 'smb', 'test')
+    sidecar = DaemonSubIdentity.from_parent(ident, 'proxy')
+    with with_cephadm_ctx([]) as ctx:
+        paths = systemd_unit.PathInfo(ctx.unit_dir, ident, [sidecar])
+        unit = paths.sidecar_unit_files[sidecar]
+        systemd_unit.update_files(ctx, ident, sidecar_ids=[sidecar])
+
+        # unit-install has no deployment spec. Preserve existing dependencies.
+        systemd_unit.update_files(ctx, ident)
+        assert unit.exists() and unit.name in paths.drop_in_file.read_text()
+
+        # Never retire a sidecar belonging to another daemon.
+        other = unit.with_name(unit.name.replace('smb.test:', 'smb.other:'))
+        other.touch()
+        with paths.drop_in_file.open('a') as fh:
+            fh.write(f'\nWants={other.name}\n')
+
+        # An unsuccessful stop must leave enough state for a retry.
+        mocks['call_throws'].side_effect = RuntimeError('failed to stop sidecar')
+        with pytest.raises(RuntimeError, match='failed to stop sidecar'):
+            systemd_unit.update_files(ctx, ident, sidecar_ids=[])
+        assert unit.exists() and unit.name in paths.drop_in_file.read_text()
+        mocks['call_throws'].side_effect = None
+        systemd_unit.update_files(ctx, ident, sidecar_ids=[])
+        assert not unit.exists()
+        assert other.exists()
+        assert not paths.drop_in_file.exists()
+        systemd_unit.update_files(ctx, ident, sidecar_ids=[])
