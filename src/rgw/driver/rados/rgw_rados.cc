@@ -9814,6 +9814,7 @@ int RGWRados::apply_olh_log(const DoutPrefixProvider *dpp,
           need_to_link = true;
           need_to_remove = false;
           key = entry.key;
+          link_epoch = entry.epoch;
           delete_marker = entry.delete_marker;
         } else {
           ldpp_dout(dpp, 20) << "apply_olh skipping key=" << entry.key<< " epoch=" << iter->first << " delete_marker=" << entry.delete_marker
