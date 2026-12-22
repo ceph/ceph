@@ -1,0 +1,11 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          Operators can attach a platform policy to a bucket with
+          `radosgw-admin bucket platform-policy get|set|rm`. The platform policy
+          may contain only `Deny` statements, is evaluated before the bucket
+          policy, and cannot be read or changed by the bucket owner through the
+          S3 bucket policy APIs. See
+          [Platform Bucket Policy](https://docs.ceph.com/en/latest/radosgw/bucketpolicy/#radosgw-platform-bucket-policy).
