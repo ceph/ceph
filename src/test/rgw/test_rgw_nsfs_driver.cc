@@ -10149,6 +10149,89 @@ TEST_F(NSFSBucketTest, APagedListingUnderADelimiterGivesEachPrefixOnce)
   }
 }
 
+/* A listing under a prefix or a delimiter gives what the whole listing,
+ * filtered, gives, for names either side of the prefix, for names which
+ * are escaped in the cache, and in pages of any size. */
+TEST_F(NSFSBucketTest, AListingUnderAPrefixIsTheWholeListingFiltered)
+{
+  const std::vector<std::string> keys{
+    "a/1", "a/b/1", "a/b/2", "a/b0", "a/c/1", "a.b", "a0", "ab/1", "b/1",
+    "b/c/d/1", "b/c/d/2", "z", "_u/1", "_u/2", "_v", "A/1"};
+  for (const auto& key : keys) {
+    put_object(driver.get(), bucket.get(), env->dpp, acl_owner, key, "body",
+	       "text/plain");
+  }
+  for (const char* revalidate : {"true", "false"}) {
+    ConfSetting setting("rgw_nsfs_listing_revalidate", revalidate);
+    for (const std::string prefix : {"", "a", "a/", "a/b", "a/b/", "b/c/",
+				     "b/c/d/", "_", "_u/", "A/", "nothing/",
+				     "zz"}) {
+      std::set<std::string> want;
+      for (const auto& key : keys) {
+	if (!key.starts_with(prefix)) {
+	  continue;
+	}
+	const auto slash = key.find('/', prefix.size());
+	want.insert((slash == std::string::npos) ? key + " []"
+		    : key.substr(0, slash + 1) + " (prefix)");
+      }
+      for (const int max : {1, 2, 3, 1000}) {
+	SCOPED_TRACE(fmt::format("revalidate={} prefix='{}', {} rows a page",
+				 revalidate, prefix, max));
+	std::vector<std::string> got;
+	ASSERT_NO_FATAL_FAILURE(walk_delimited(bucket.get(), env->dpp, false,
+					       prefix, max, got));
+	EXPECT_EQ(got, std::vector<std::string>(want.begin(), want.end()));
+      }
+    }
+  }
+}
+
+/* A folder is one row however much is in it:  listing the folders does not
+ * compare the objects in them, and listing one does not compare those of
+ * the others.  Changes made outside RGW show all the same. */
+TEST_F(NSFSBucketTest, AFolderListedIsNotWalked)
+{
+  ConfSetting on("rgw_nsfs_listing_revalidate", "true");
+  ConfSetting every("rgw_nsfs_listing_entry_interval", "0");
+  for (int d = 0; d < 5; ++d) {
+    for (int i = 0; i < 100; ++i) {
+      sideload(bucket_path(), fmt::format("d{}/s/f{:03}", d, i), "x");
+    }
+  }
+  const auto list = [&](const std::string& prefix) {
+    std::vector<std::string> got;
+    walk_delimited(bucket.get(), env->dpp, false, prefix, 1000, got);
+    return got;
+  };
+  using rows = std::vector<std::string>;
+  ASSERT_EQ(list("").size(), 5u);
+
+  auto* bc = driver->get_bucket_cache();
+  uint64_t compared = bc->entry_check_count;
+  EXPECT_EQ(list(""), (rows{"d0/ (prefix)", "d1/ (prefix)", "d2/ (prefix)",
+			    "d3/ (prefix)", "d4/ (prefix)"}));
+  EXPECT_LE(uint64_t(bc->entry_check_count) - compared, 5u);
+  compared = bc->entry_check_count;
+  EXPECT_EQ(list("d3/"), rows{"d3/s/ (prefix)"});
+  EXPECT_LE(uint64_t(bc->entry_check_count) - compared, 2u);
+  compared = bc->entry_check_count;
+  EXPECT_EQ(list("d3/s/").size(), 100u);
+  EXPECT_LE(uint64_t(bc->entry_check_count) - compared, 101u);
+
+  /* a folder made, one removed, and an object in a folder passed over */
+  sideload(bucket_path(), "d2x/s/f", "x");
+  sf::remove_all(bucket_path() / "d1");
+  sideload(bucket_path(), "d3/s/late", "x");
+  sideload(bucket_path(), "d3/t/f", "x");
+  EXPECT_EQ(list("d2x/"), rows{"d2x/s/ (prefix)"});
+  EXPECT_EQ(list("d1/"), rows{});
+  EXPECT_EQ(list(""), (rows{"d0/ (prefix)", "d2/ (prefix)", "d2x/ (prefix)",
+			    "d3/ (prefix)", "d4/ (prefix)"}));
+  EXPECT_EQ(list("d3/"), (rows{"d3/s/ (prefix)", "d3/t/ (prefix)"}));
+  EXPECT_EQ(list("d3/s/").size(), 101u);
+}
+
 /* ------------------------------------------------------------------ *
  * The gate on a bucket not taken over (DECISIONS.md 2026-10-21).
  *

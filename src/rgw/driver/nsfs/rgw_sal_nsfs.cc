@@ -8775,7 +8775,7 @@ rgw_obj_index_key marker_index;
 marker_key.get_index_key(&marker_index);
 const bool version_marker = params.list_versions && !marker_key.empty() &&
   marker_key.have_instance();
-const std::string seek = version_marker
+std::string seek = version_marker
   ? nsfs::BucketCache::concat_key(marker_index)
   : marker_index.name;
 params.marker = marker_index.name;
@@ -8783,6 +8783,20 @@ params.marker = marker_index.name;
   rgw_obj_key key(params.prefix);
   params.prefix = key.name;
 }
+/* Only names with the prefix are listed, and their keys are together:
+ * start at the first, and stop after the last. */
+const std::string index_prefix = params.prefix.empty()
+  ? std::string{} : file::listing::index_name(params.prefix, params.ns);
+if (seek < index_prefix) {
+  seek = index_prefix;
+}
+/* A common prefix is one row, whatever is in it:  once it is listed the
+ * walk goes on after its last key. */
+std::string skip_to;
+const auto skip_prefix = [&](const std::string& common) {
+  skip_to = file::listing::past_prefix(
+    file::listing::index_name(common, params.ns));
+};
 if (max <= 0) {
     return 0;
   }
@@ -8791,6 +8805,9 @@ if (max <= 0) {
   int ret = driver->get_bucket_cache()->list_bucket(
     dpp, y, this, seek, [&](const rgw_bucket_dir_entry& bde) -> bool
       {
+	if (!bde.key.name.starts_with(index_prefix)) {
+	  return false;
+	}
 	std::string ns;
 	// bde.key can be encoded with the namespace.  Decode it here
 	rgw_obj_key bde_key{bde.key};
@@ -8850,6 +8867,7 @@ if (max <= 0) {
           if (marker_key.name == prefix_key) {
             // Skip marker:  the page before ended with this prefix
             in_prefix = true;
+            skip_prefix(prefix_key);
             return true;
           }
           if (!results.common_prefixes.contains(prefix_key)) {
@@ -8866,6 +8884,7 @@ if (max <= 0) {
           }
           results.next_marker = prefix_key;
           in_prefix = true;
+          skip_prefix(prefix_key);
           return true;
         }
         if (!params.delim.empty()) {
@@ -8887,6 +8906,7 @@ if (max <= 0) {
           if (marker_key.name == prefix_key) {
             // Skip marker, which a listing of versions gives back with
             // the version "null"
+            skip_prefix(prefix_key);
             return true;
           }
 	  std::string decoded_key;
@@ -8905,6 +8925,7 @@ if (max <= 0) {
 	    // Fallthrough
           }
 	  results.next_marker.name = decoded_key;
+	  skip_prefix(prefix_key);
 	  return true;
         }
 
@@ -8916,7 +8937,7 @@ if (max <= 0) {
           return false;
         }
         return true;
-    }, size_t(max) + 1 /* and the marker's */);
+    }, size_t(max) + 1 /* and the marker's */, &skip_to);
 
   if (ret < 0) {
     ldpp_dout_fmt(dpp, 0, "ERROR: could not list bucket {}: {}", get_name(),

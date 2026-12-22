@@ -512,6 +512,28 @@ inline std::string parent_prefix(std::string_view name) {
     ? std::string{} : std::string{name.substr(0, slash + 1)};
 }
 
+/* The cache's name for `name`, or for a prefix of names, in namespace
+ * `ns`:  what the keys of those names begin with. */
+inline std::string index_name(const std::string& name, const std::string& ns) {
+  rgw_obj_key k{name};
+  k.ns = ns;
+  return k.get_index_key_name();
+}
+
+/* The least string sorting after every one that begins with `prefix`;
+ * empty where there is none. */
+inline std::string past_prefix(std::string prefix) {
+  while (!prefix.empty() &&
+	 (static_cast<unsigned char>(prefix.back()) == 0xff)) {
+    prefix.pop_back();
+  }
+  if (!prefix.empty()) {
+    prefix.back() = static_cast<char>(
+      static_cast<unsigned char>(prefix.back()) + 1);
+  }
+  return prefix;
+}
+
 using list_bucket_each_t =
   const fu2::unique_function<bool(const rgw_bucket_dir_entry&) const>;
 
@@ -1053,9 +1075,13 @@ public:
 
   int list_bucket(const DoutPrefixProvider* dpp, optional_yield y, B* sal_bucket,
 		  std::string marker, list_bucket_each_t each_func,
-		  size_t expect = 0) {
+		  size_t expect = 0, std::string* skip_to = nullptr) {
     /* `expect`:  how many entries the caller is likely to take, 0 where
-     * it cannot say;  it bounds what a revalidating walk reads ahead */
+     * it cannot say;  it bounds what a revalidating walk reads ahead.
+     *
+     * `skip_to`:  where each_func leaves a key here, one after the entry
+     * it was given, the walk goes on from the first entry at or after it,
+     * and clears it.  What lies between is neither read nor checked. */
 
     using namespace LMDBSafe;
 
@@ -1089,7 +1115,7 @@ public:
 
     if (revalidating(sal_bucket)) {
       return walk_revalidating(dpp, y, b, sal_bucket, marker, each_func,
-			       expect);
+			       expect, skip_to);
     }
 
     try {
@@ -1134,10 +1160,14 @@ public:
 	  proc_result();
 	}
       }
-      while(cursor.get(key, data, MDB_NEXT) == MDB_SUCCESS) {
-	if (!again) {
-	  return 0;
+      const auto next = [&]() {
+	if (skip_to && !skip_to->empty()) {
+	  const std::string to = std::exchange(*skip_to, {});
+	  return cursor.lower_bound(MDBInVal(to), key, data);
 	}
+	return cursor.get(key, data, MDB_NEXT);
+      };
+      while (again && (next() == MDB_SUCCESS)) {
 	proc_result();
       }
     } catch (const std::exception& e) {
@@ -1190,7 +1220,7 @@ public:
     return true;
   }
 
-  /* The recorded directories the walk enters after the name `after` and
+  /* The recorded directories the walk enters from the name `after`
    * through `upto` -- every one after `after` where `upto` is none -- and
    * those on the path to `upto` (to `after`, where none).  Each is checked
    * once a page (`checked`):  one stat, compared with its record.  Those
@@ -1221,7 +1251,7 @@ public:
 	}
 	pos = slash + 1;
       }
-      for (auto it = b->dirs.upper_bound(std::string{after});
+      for (auto it = b->dirs.lower_bound(std::string{after});
 	   (it != b->dirs.end()) &&
 	     (!upto || (std::string_view{it->first} <= *upto));
 	   ++it) {
@@ -1554,11 +1584,17 @@ public:
    * of the entries ahead of it, a few at first and twice as many each
    * time, so that what a page asks for and does not use is no more than
    * what it used.  An entry found changed by such a stat is stat'd again:
-   * it may have been rebuilt since. */
+   * it may have been rebuilt since.
+   *
+   * Where the caller skips (`skip_to`, see list_bucket()), the directories
+   * and entries skipped are not checked:  nothing in them changes what it
+   * lists.  The stats start again from one, since the next entry may be
+   * skipped from too. */
   int walk_revalidating(const DoutPrefixProvider* dpp, optional_yield y,
 			BucketCacheEntry<D, B, YP>* b, B* sal_bucket,
 			const std::string& marker,
-			list_bucket_each_t& each_func, size_t expect) {
+			list_bucket_each_t& each_func, size_t expect,
+			std::string* skip_to) {
     using namespace LMDBSafe;
     const auto ival = rv->entry_interval();
     const int64_t ival_ns = ival
@@ -1668,6 +1704,15 @@ public:
 	  if (!each_func(bde)) {
 	    done = true;
 	    break;
+	  }
+	  if (skip_to && !skip_to->empty()) {
+	    pos = std::exchange(*skip_to, {});
+	    inclusive = true;
+	    after = pos;
+	    ahead.clear();
+	    ahead_n = 1;
+	    rc = cursor.lower_bound(MDBInVal(pos), key, data);
+	    continue;
 	  }
 	  rc = cursor.get(key, data, MDB_NEXT);
 	}
