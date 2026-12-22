@@ -6,6 +6,7 @@
 #include <cassert>
 
 #include "common/async/context_pool.h"
+#include "common/LogClient.h"
 #include "common/TrackedOp.h"
 #include "global/global_context.h"
 #include "global/global_init.h"
@@ -16,9 +17,11 @@
 #include "mgr/DaemonState.h"
 #include "mgr/MDSPerfMetricCollector.h"
 #include "mgr/OSDPerfMetricCollector.h"
+#include "mgr/PyModule.h"
 #include "mgr/PyModuleRegistry.h"
 #include "mon/MgrMap.h"
 #include "mon/MonClient.h"
+#include "mon/MonMap.h"
 #include "msg/Messenger.h"
 #include "osdc/Objecter.h"
 
@@ -277,5 +280,56 @@ public:
     audit_clog.reset();
     clog.reset();
     TestMgr::TearDown();
+  }
+};
+
+// Needs a PythonEnv. Releases the GIL while a test runs, as ceph-mgr does.
+class PyModuleRunnerTestHelper : public TestMgr {
+public:
+  PyThreadState *save_ts = nullptr;
+  MonMap monmap;
+  std::unique_ptr<LogClient> log_client;
+  LogChannelRef clog;
+
+  void SetUp() override {
+    TestMgr::SetUp();
+    // an exception in serve() is logged to clog, which needs a real LogClient
+    log_client = std::make_unique<LogClient>(
+        cct.get(), messenger.get(), &monmap, LogClient::NO_FLAGS);
+    clog = log_client->create_channel();
+    save_ts = PyEval_SaveThread();
+  }
+
+  void TearDown() override {
+    PyEval_RestoreThread(save_ts);
+    clog.reset();
+    log_client.reset();
+    TestMgr::TearDown();
+  }
+
+  PyModuleRef make_test_module(const std::string& name) {
+    // save_ts is borrowed from the main interpreter. Clear it before
+    // ~PyModule(), which may otherwise end that interpreter.
+    PyModuleRef mod(new PyModule(name), [](PyModule *m) {
+      m->pMyThreadState.ts = nullptr;
+      delete m;
+    });
+    mod->pMyThreadState.set(save_ts);
+    return mod;
+  }
+
+  // Run python code, and return a new reference to the class `cls` it defines.
+  // The GIL must be held.
+  static PyObject *define_class(const char *code, const char *cls) {
+    PyObject *globals = PyDict_New();
+    PyObject *r = PyRun_String(code, Py_file_input, globals, globals);
+    if (!r) {
+      PyErr_Print();
+    }
+    Py_XDECREF(r);
+    PyObject *obj = PyDict_GetItemString(globals, cls);  // borrowed
+    Py_XINCREF(obj);
+    Py_DECREF(globals);
+    return obj;
   }
 };
