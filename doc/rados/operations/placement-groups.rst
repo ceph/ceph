@@ -11,8 +11,9 @@
 :term:`Placement groups (PGs) <Placement Groups (PGs)>` are subsets of each
 logical Ceph pool. Ceph places objects on OSDs by PG. Each RADOS object maps
 to one PG, and each PG belongs to exactly one pool. Cluster administrators
-use these tasks to let the autoscaler size pools, choose and set ``pg_num``,
-inspect and scrub PGs, prioritize recovery, and handle unfound objects.
+perform these operations to let the autoscaler size pools, choose and set
+``pg_num``, inspect and scrub PGs, prioritize recovery, and handle unfound
+objects.
 
 Prerequisites
 =============
@@ -46,7 +47,8 @@ following modes:
    * - ``off``
      - Autoscaling is disabled for the pool. The administrator chooses an
        appropriate ``pg_num`` for each pool. See
-       :ref:`choosing-number-of-placement-groups`.
+       :ref:`choosing-number-of-placement-groups`. The PG calculator, at
+       :ref:`pgcalc`, suggests a value for each pool.
    * - ``on``
      - The autoscaler adjusts the PG count of the pool automatically.
    * - ``warn``
@@ -231,13 +233,15 @@ roots``, see `Troubleshooting`_.
 The target number of PG replicas for each OSD is set by
 :confval:`mon_target_pg_per_osd`. Its default is 200 in Umbrella and later,
 and 100 in Tentacle and Squid. For all but the very smallest deployments a
-value of 200 is recommended. A value above 500 might result in excessive
-peering traffic and RAM usage. To change the target, run the following
-command:
+value of 200-300 is recommended. In Tentacle and Squid, if you choose a value
+above 250, also raise ``mon_max_pg_per_osd``, whose default there is 250 (see
+`Factors Relevant To Specifying pg_num`_). A value above 500 might result in
+excessive peering traffic and RAM usage. To change the target, run a command of
+the following form:
 
 .. prompt:: bash #
 
-   ceph config set global mon_target_pg_per_osd 200
+   ceph config set global mon_target_pg_per_osd <value>
 
 .. _overlapping_crush_roots:
 
@@ -281,17 +285,18 @@ The PG target allocation for each root is calculated as follows:
 - Root -3: pg_target = 300 = (300 / 2 roots for OSD 2) +
   (300 / 2 roots for OSD 3)
 
-Tentacle 20.2.5 and later Tentacle releases use this budget. Umbrella 21.2.0,
-Tentacle 20.2.4 and earlier, and Squid do not: they skip pools whose CRUSH
-roots overlap and do not scale them (see `Troubleshooting`_).
+Umbrella 21.2.1 and later, and Tentacle 20.2.5 and later Tentacle releases,
+use this budget. Releases earlier than Umbrella 21.2.1 and Tentacle 20.2.5 do
+not: they skip pools whose CRUSH roots overlap and do not scale them (see
+`Troubleshooting`_).
 
 .. _allocation_algorithm:
 
 Allocation Algorithm
 ~~~~~~~~~~~~~~~~~~~~
 
-Umbrella and later, and Tentacle 20.2.5 and later Tentacle releases, use this
-algorithm.
+Umbrella and later, and Tentacle 20.2.5 and later Tentacle releases, use the
+allocation algorithm that this section describes.
 
 The autoscaler sets each pool's ``final_pool_pg_target`` to be rounded to the
 nearest power of two while ensuring that the number of PGs to be placed on
@@ -320,17 +325,17 @@ For example:
 .. prompt:: bash #
 
    ceph config set global mon_target_pg_per_osd 250
-   ceph osd pool create pool1701
-   ceph osd pool create pool1702
-   ceph osd pool create pool1703
-   ceph osd pool set pool1701 target_size_ratio 0.4
-   ceph osd pool set pool1702 target_size_ratio 0.3
-   ceph osd pool set pool1703 target_size_ratio 0.3
+   ceph osd pool create swimming
+   ceph osd pool create billiards
+   ceph osd pool create rbd
+   ceph osd pool set swimming target_size_ratio 0.4
+   ceph osd pool set billiards target_size_ratio 0.3
+   ceph osd pool set rbd target_size_ratio 0.3
 
-There are 4 OSDs with replication size 3, so the budget is 1000 PG replicas.
+If there are 4 OSDs with replication size 3, the budget is 1000 PG replicas.
 0.4 * 1000 = 400. 400 / 3 = 133.33. Rounded to the nearest power of two, this
-becomes 128, so pool ``pool1701`` has ``final_pool_pg_target = 128``.
-1000 - (128 * 3) = 616. Since ``pool1702`` and ``pool1703`` both have
+becomes 128, so pool ``swimming`` has ``final_pool_pg_target = 128``.
+1000 - (128 * 3) = 616. Since ``billiards`` and ``rbd`` both have
 ``pg_target = 0.3 * 1000 = 300`` and the same (``pg_target``, replication
 size, bias, is bulk, is autoscale enabled), they are treated as a group.
 616 / 2 / 3 = 102.67. They must both be rounded down to 64, since rounding up
@@ -512,7 +517,7 @@ aggregates objects within a pool. The tracking of RADOS object placement and
 object metadata on a per-object basis is computationally expensive. It would
 be infeasible for a system with millions of RADOS objects to efficiently track
 placement on a per-object basis. A cluster that has a larger number of PGs
-(for example, 150 per OSD) is better balanced than an otherwise identical
+(for example, 215 per OSD) is better balanced than an otherwise identical
 cluster with a smaller number of PGs.
 
 .. ditaa::
@@ -581,7 +586,7 @@ Factors Relevant To Specifying pg_num
 Performance and even data distribution across OSDs weigh in favor of a higher
 number of PGs. Conserving CPU resources and minimizing memory usage weigh in
 favor of a lower number of PGs. Clusters can favor the former by configuring a
-value of 200-250 for :confval:`mon_target_pg_per_osd` and 500 for
+value of 200-300 for :confval:`mon_target_pg_per_osd` and 500 for
 ``mon_max_pg_per_osd``. Note that the latter is only a failsafe and does not
 itself influence ``pg_num`` calculations. The default of
 ``mon_max_pg_per_osd`` is 500 in Umbrella and later and 250 in Tentacle and
@@ -712,9 +717,9 @@ size of the RADOS objects, the presence of a few very large RADOS objects can
 create an imbalance. Suppose that one million 4 KB RADOS objects totaling 4 GB
 are evenly distributed among 512 PGs on 10 OSDs in a three-replica pool.
 These RADOS objects will consume 3 x 4 GB / 10 = 1.2 GB on each OSD. If a
-single 400 MB RADOS object is then added to the pool, the three OSDs
+single 100 MB RADOS object is then added to the pool, the three OSDs
 supporting the PG in which the RADOS object has been placed will each be
-filled with 1.2 GB + 400 MB = 1.6 GB but the seven other OSDs will still
+filled with 1.2 GB + 100 MB = 1.3 GB but the seven other OSDs will still
 contain only 1.2 GB.
 
 .. _resource usage:
@@ -724,7 +729,7 @@ Memory, CPU and network usage
 
 Every PG in the cluster imposes memory, network, and CPU demands upon OSDs and
 Monitors. These needs must be met at all times and are increased during
-recovery. One of the chief reasons PGs were developed was to decrease this
+recovery. One of the chief reasons PGs were introduced was to decrease this
 overhead by aggregating RADOS objects into sets of a manageable size.
 
 For this reason, limiting the number of PGs saves significant resources.
@@ -775,14 +780,14 @@ a reasonable total number of PGs. It is important to find a number that
 provides reasonably low variance per OSD without taxing system resources or
 making the peering process too slow.
 
-For example, suppose you have a cluster of 10 pools, each with 64 PGs on 10
-OSDs. That amounts to 640 PGs distributed across 10 OSDs, or 64 PGs per OSD
-(192 PG replicas per OSD in three-replica pools). This cluster will not use
-too many resources. However, in a cluster of 1,000 pools, each with 64 PGs on
-10 OSDs, the OSDs would have to handle ~6,400 PGs each. Such a cluster would
-require significantly more resources and significantly more time for peering,
-and with default settings the Monitors refuse to create pools past the
-``mon_max_pg_per_osd`` limit.
+For example, suppose you have a cluster with 10 RADOS pools, each with 64 PGs
+across 10 OSDs. That amounts to 640 PGs distributed across 10 OSDs, or 64 PGs
+per OSD (192 PG replicas per OSD in three-replica pools). This cluster will
+not use too many resources. However, in a cluster of 1,000 pools, each with
+64 PGs on 10 OSDs, the OSDs would have to handle ~6,400 PGs each. Such a
+cluster would require significantly more resources and significantly more time
+for peering, and with default settings the Monitors refuse to create pools past
+the ``mon_max_pg_per_osd`` limit.
 
 .. _setting the number of placement groups:
 
@@ -862,7 +867,7 @@ command of the following form:
 
    ceph pg dump_stuck [inactive|unclean|stale|undersized|degraded ...] [--format <format>] [--threshold <seconds>]
 
-The states are:
+The states include:
 
 .. list-table::
    :header-rows: 1
@@ -1003,12 +1008,13 @@ following commands with one or more PG IDs:
    * - ``ceph pg cancel-force-backfill <pg-id> [<pg-id> ...]``
      - Removes the ``force`` flag for backfill from the PGs.
 
-The force commands instruct Ceph to perform recovery or backfill on the
-specified PGs before processing the other PGs. Prioritization does not
-interrupt current backfills or recovery, but places the specified PGs at the
-top of the queue so that they will be acted upon next. The cancel commands
-remove the ``force`` flag from the specified PGs, so that the PGs will be
-processed in their usual order. As in the case of adding the ``force`` flag,
+The ``force-recovery`` and ``force-backfill`` commands instruct Ceph to perform
+recovery or backfill on the specified PGs before processing the other PGs.
+Prioritization does not interrupt current backfills or recovery, but places the
+specified PGs at the front of the queue so that they will be acted upon next.
+The ``cancel-force-recovery`` and ``cancel-force-backfill`` commands remove the
+``force`` flag from the specified PGs, so that the PGs will be processed in
+their usual order. As in the case of adding the ``force`` flag,
 this affects only those PGs that are still queued but does not affect PGs
 currently undergoing recovery. The ``force`` flag is cleared automatically
 after recovery or backfill of the PGs is complete.
@@ -1152,7 +1158,7 @@ Troubleshooting
 ===============
 
 - **"ceph osd pool autoscale-status" prints no output at all, or leaves
-  pools out.** In Umbrella 21.2.0, Tentacle 20.2.4 and earlier, and Squid,
+  pools out.** In releases earlier than Umbrella 21.2.1 and Tentacle 20.2.5,
   the autoscaler skips pools whose CRUSH roots overlap, and the Manager log
   shows "pool <pool-name> won't scale due to overlapping roots: <roots>" and
   "pool <pool-id> contains an overlapping root <root-id>... skipping
