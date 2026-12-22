@@ -202,8 +202,12 @@ directory are ``1.03000000`` through ``1.03e00000``.
 
 By default, rank 0 owns the dirfrags of the root directory. Another rank can
 own a dirfrag of the root directory for a short time, for example after
-``ceph tell mds.<fs_name>:0 export dir``. If ``mds_bal_export_pin`` is
-``true``, which is the default, that rank sends the dirfrag back to rank 0.
+``ceph tell mds.<fs_name>:0 export dir``. During a drain of rank 0, the MDS
+splits the root directory and moves its dirfrags to the other ranks (see
+:ref:`cephfs-drain-rank-0`). When no drain of rank 0 is requested, a rank
+that owns a dirfrag of the root directory sends it back to rank 0. The
+``mds_bal_export_pin`` option does not stop this move: the option applies
+only to the export pins that an operator sets.
 
 The root directory has no parent dentry, so its fragment tree is only in the
 root inode object, ``1.00000000.inode``. If this object is lost, the recovery

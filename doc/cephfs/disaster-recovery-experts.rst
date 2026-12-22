@@ -134,7 +134,9 @@ another rank keeps, rank 0 writes a cluster log message of this form::
     mds.1 keeps 8 dirfrag(s) of the root directory that mds.0 also claims: mds.0 gives up its claim
 
 Some seconds after the ranks are active, rank 0 writes the fragment tree of
-the other ranks to the root inode object. A reset of the journal of rank 0
+the other ranks to the root inode object. If rank 0 is in the draining set,
+it moves the dirfrags of the root directory to the other ranks again after
+the recovery (see :ref:`cephfs-drain-rank-0`). A reset of the journal of rank 0
 only has these limits:
 
 - The root inode object can have an older fragment tree after a dirfrag of
@@ -149,7 +151,9 @@ only has these limits:
   start, with ``FAILED ceph_assert(auth >= 0)`` in
   ``MDCache::rejoin_send_rejoins()``. To recover, run ``ceph fs fail
   <fs_name>``, run ``recover_dentries`` for each rank, and reset the journals
-  of all ranks.
+  of all ranks. Other ranks keep dirfrags of the root directory during a
+  drain of rank 0, and after ``ceph fs clear-drain <fs_name> 0`` until the
+  dirfrags are back on rank 0 (see :ref:`cephfs-drain-rank-0`).
 
 After a reset of the journal of rank 0, the cluster log can show the messages
 ``unmatched fragstat`` and ``inconsistent rstat on inode`` for the root

@@ -33,6 +33,11 @@ command. Older versions of Ceph require you to stop these daemons manually.
 
     ceph fs set <fs_name> max_mds 1
 
+This command can fail with ``EBUSY`` while a rank drains or is drained (see
+:ref:`cephfs-drain`). Clear each drain first, and wait until each rank is
+``up:active``. This also applies to rank 0: while rank 0 drains or is
+drained, its MDS daemon is in ``up:draining``.
+
 3. Wait for cluster to stop non-zero ranks where only rank 0 is active and the rest are standbys.
 
 ::
@@ -81,10 +86,22 @@ new rank to an upgraded standby daemon and add its features. Then the MDS
 daemon of rank 0 stops. Do not increase ``max_mds`` until all MDS daemons run
 the new release.
 
+.. note:: You cannot use ``ceph fs drain`` during the upgrade to Vampire. The
+   drain commands need all Monitors and all MDS daemons of the file system to
+   run Vampire or later. Use them for later upgrades and for maintenance (see
+   :ref:`cephfs-drain`). Clear each drain, also the drain of rank 0, and
+   wait until each rank is ``up:active``, before you start a ``cephadm``
+   upgrade. Otherwise, the command of the upgrade that sets ``max_mds`` to 1
+   can fail with ``EBUSY``, and the upgrade pauses. With the ``fail_fs``
+   option, the upgrade waits for each rank that is not ``up:active``, also
+   for rank 0 in ``up:draining``, and pauses after 10 minutes (see
+   :doc:`/cephadm/upgrade`).
+
 The Vampire release adds the incompat feature ``fragmented root directory``.
 This feature lets the MDS fragment the root directory (see
-:ref:`cephfs-root-dirfrags`). To show the features of a file system, run
-this command:
+:ref:`cephfs-root-dirfrags`). The drain of rank 0 needs this feature (see
+:ref:`cephfs-drain-rank-0`). To show the features of a file system, run this
+command:
 
 ::
 
