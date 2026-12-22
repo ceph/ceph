@@ -321,6 +321,10 @@ void *RGWLC::LCWorker::entry() {
 		      << rgw_to_asctime(next) << " worker=" << ix << dendl;
 
     std::unique_lock l{lock};
+    /* stop() notifies under the lock, once;  asked again here, so that one
+     * sent since the check above is not slept through */
+    if (lc->going_down())
+      break;
     cond.wait_for(l, std::chrono::seconds(secs));
   } while (!lc->going_down());
 

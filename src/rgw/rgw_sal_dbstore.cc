@@ -424,6 +424,11 @@ namespace rgw::sal {
 
   void DBStore::finalize(void)
   {
+    /* The lifecycle workers first, and joined:  they call into the
+     * databases that the rest of this closes and frees. */
+    delete lc;
+    lc = nullptr;
+
     if (dbsm)
       dbsm->destroyAllHandles();
   }
