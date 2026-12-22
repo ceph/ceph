@@ -1,0 +1,11 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          ``radosgw-admin sync status`` no longer reports "data is caught up with
+          source" when the local data sync marker sits in an older data log
+          generation than the head marker of the source zone. Such a shard stays in
+          the behind list, and the output names the condition with "sync marker is
+          in an older data log generation on N shards". See
+          [issue 83064](https://tracker.ceph.com/issues/83064).
