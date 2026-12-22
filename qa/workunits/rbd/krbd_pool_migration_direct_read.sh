@@ -40,17 +40,42 @@ ec_counters() {
     sudo sh -c 'cat /sys/kernel/debug/ceph/*/osdc' 2>/dev/null |
         grep -m1 '^EC_DIRECT_READS' || true
 }
-# true while a migration of $EC_POOL is in progress
-migrating() {
-    ceph osd pool ls detail -f json |
-        python3 -c 'import json,sys
-pools=json.load(sys.stdin)
-sys.exit(0 if any(p["pool_name"]==sys.argv[1] and
-    (p.get("migration_src") not in (None,-1) or p.get("migration_target") not in (None,-1) or
-     "migrating" in p.get("flags_names","")) for p in pools) else 1)' "$EC_POOL"
+pool_id() {     # id of the pool that has this name now
+    ceph osd dump -f json | python3 -c '
+import json, sys
+print(next(p["pool"] for p in json.load(sys.stdin)["pools"] if p["pool_name"] == sys.argv[1]))' "$1"
+}
+migrating() {   # true while the pool of this name is the target of a migration
+    ceph osd pool ls detail -f json | python3 -c '
+import json, sys
+p = next(p for p in json.load(sys.stdin) if p["pool_name"] == sys.argv[1])
+sys.exit(0 if p.get("migration_src", -1) not in (None, -1) else 1)' "$1"
+}
+# migrate_pool <pool> <pg_num>: 0 once the pool has moved to a new pool of that
+# many PGs.  The name stays with the data, so a finished migration shows as a
+# new pool id under the same name.
+migrate_pool() {
+    local pool=$1 pg=$2 was now
+    was=$(pool_id "$pool")
+    ceph osd pool migrate "$pool" "$pg" "$pg" ||
+        { echo "FAIL: the monitor refused to migrate $pool to pg_num $pg"; return 1; }
+    for _ in $(seq 300); do
+        now=$(pool_id "$pool")
+        if [ "$now" != "$was" ] && ! migrating "$pool"; then
+            echo "migrated $pool to pg_num $pg: pool id $was -> $now"
+            return 0
+        fi
+        sleep 2
+    done
+    echo "FAIL: the migration of $pool to pg_num $pg did not finish (pool id $was -> $now)"
+    return 1
 }
 
 mountpoint -q /sys/kernel/debug || sudo mount -t debugfs none /sys/kernel/debug
+
+# Pool migration is experimental: until this is set the monitor refuses
+# "osd pool migrate", and nothing below would migrate.
+ceph config set global enable_experimental_unrecoverable_data_corrupting_features poolmigration
 
 ceph osd erasure-code-profile set "$EC_PROFILE" \
     k=2 m=1 crush-failure-domain=osd plugin=jerasure technique=reed_sol_van
@@ -87,12 +112,12 @@ verify_object() {
 for ((i = 0; i < OBJECTS; i++)); do write_object $i; done
 for ((i = 0; i < OBJECTS; i++)); do verify_object $i; done
 
-# background: migrate the data pool through a sequence of pg_num changes; the
-# kernel must keep serving reads across each migration interval.
+# background: migrate the data pool five times in a row, each to a new pool of
+# another pg_num; the kernel must keep serving reads through each migration.  A
+# migration the monitor refuses, or one that does not finish, fails the test.
 ( for pg in 32 64 48 32 16; do
-    ceph osd pool migrate "$EC_POOL" "$pg" "$pg" --yes-i-really-mean-it 2>/dev/null ||
-        ceph osd pool migrate "$EC_POOL" "$pg" "$pg" 2>/dev/null || true
-    for _ in $(seq 180); do migrating || break; sleep 2; done
+    migrate_pool "$EC_POOL" "$pg" || exit 1
+    echo "$pg" >> "$DATA/migrated"
     sleep 5
   done ) &
 MIGPID=$!
@@ -105,8 +130,21 @@ while ((SECONDS < end)) && kill -0 "$MIGPID" 2>/dev/null; do
     for ((i = 0; i < OBJECTS; i++)); do verify_object $i; done
     echo "cycle $cycle OK $(ec_counters)"
 done
-wait "$MIGPID" 2>/dev/null || true
+mig_rc=0
+if kill -0 "$MIGPID" 2>/dev/null; then
+    # out of time with a migration still going: the ones that finished must do
+    kill "$MIGPID" 2>/dev/null
+    wait "$MIGPID" 2>/dev/null || true
+else
+    wait "$MIGPID" || mig_rc=$?
+fi
 MIGPID=""
+migrated=$(wc -l < "$DATA/migrated" 2>/dev/null || echo 0)
+if [ "$mig_rc" != 0 ] || [ "$migrated" -eq 0 ]; then
+    echo "FAIL: the data pool did not migrate ($migrated of 5 migrations finished, rc $mig_rc)"
+    exit 1
+fi
+echo "$migrated of 5 migrations finished under I/O"
 
 if sudo dmesg | grep -nE 'Call Trace|kernel BUG|WARNING:|general protection|KASAN|Oops'; then
     echo "FAIL: kernel splat during pool migration"
@@ -114,7 +152,7 @@ if sudo dmesg | grep -nE 'Call Trace|kernel BUG|WARNING:|general protection|KASA
 fi
 
 counters=$(ec_counters)
-echo "after $cycle cycles across migrations: ${counters:-no EC direct read counters}"
+echo "after $cycle cycles across $migrated migrations: ${counters:-no EC direct read counters}"
 if [ -n "$counters" ]; then
     read -r _ direct _ _ _ split _ _ <<< "$counters"
     # balance always takes the direct-read path; localize needs a crush_location
