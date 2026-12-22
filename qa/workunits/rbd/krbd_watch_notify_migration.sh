@@ -5,6 +5,7 @@
 # then migrated four times in a row while rbd resize is run repeatedly.  Each
 # resize notifies the kernel's watcher, so the kernel must keep its watch
 # registered where the header object is and refresh the mapped device size.
+# Before that, the pool is migrated once with the image idle.
 #
 # Checks:
 #  (1) every migration is accepted by the monitor and finishes: the pool's name
@@ -12,10 +13,13 @@
 #  (2) a watcher is registered after map and stays registered throughout;
 #  (3) every resize done during the migrations, and one done after the last, is
 #      seen by the kernel (device size updates);
-#  (4) once the migrations are over, the kernel's linger request is aimed at
-#      the pool that has the name now, not at a pool that was left behind
-#      (there, every ping would be redirected and the watch would not follow
-#      the header's PG);
+#  (4) after the idle migration and after the last one, the kernel's linger
+#      request is aimed at the pool that has the name now, not at a pool that
+#      was left behind (there, every ping would be redirected and the watch
+#      would not follow the header's PG).  Looked at only once the kernel has
+#      the osdmap that ended the migration, and for longer than a watch ping
+#      takes to come round: before that map the watch looks right on a kernel
+#      that is about to send it back;
 #  (5) the watch never timed out on its OSD (rbd "encountered watch error:
 #      -110"), and there is no kernel splat.
 #
@@ -99,6 +103,41 @@ linger_pools() {    # the pools the kernel's linger (watch) requests are aimed a
         sort -u | tr '\n' ' ' | sed 's/ $//'
 }
 
+kernel_epoch() {
+    sudo sh -c 'cat /sys/kernel/debug/ceph/*/osdmap' | awk '/^epoch/ && $2 > e {e = $2} END {print e + 0}'
+}
+# watch_settled <when>: the watch is aimed at the pool that has the name now,
+# and stays there.  The kernel may need one ping (5 s) to find the pool.
+watch_settled() {
+    local when=$1 want epoch got bad=0
+    want=$(pool_id "$WPOOL")
+    epoch=$(ceph osd dump -f json | python3 -c 'import json,sys; print(json.load(sys.stdin)["epoch"])')
+    for _ in $(seq 60); do
+        # an OSD that gets a read sends the maps the kernel is missing
+        sudo dd if="$DEV" of=/dev/null bs=4096 count=1 iflag=direct status=none
+        [ "$(kernel_epoch)" -ge "$epoch" ] && break
+        sleep 1
+    done
+    if [ "$(kernel_epoch)" -lt "$epoch" ]; then
+        echo "FAIL: the kernel still has osdmap $(kernel_epoch), not $epoch ($when)"
+        fail=1
+        return
+    fi
+    sleep 7
+    for _ in $(seq 12); do
+        got=$(linger_pools)
+        [ "$got" = "$want" ] || bad=1
+        [ "$bad" = 0 ] || break
+        sleep 1
+    done
+    if [ "$bad" = 0 ]; then
+        echo "watch follows the pool: linger request aimed at pool $got ($when)"
+    else
+        echo "FAIL: linger request aimed at pool(s) '$got', but $WPOOL is pool $want now ($when)"
+        fail=1
+    fi
+}
+
 # --- a replicated pool for the image header (+ watch) ------------------------
 ceph osd pool create "$WPOOL" 8 8
 ceph osd pool application enable "$WPOOL" rbd
@@ -132,9 +171,16 @@ resize_seen() {     # <MiB> <when>
     [ "$(watchers)" -ge 1 ] || { echo "FAIL: watcher gone ($2)"; fail=1; }
 }
 
-# --- migrate the header's pool in the background, four times ------------------
+fail=0
 FIRST_ID=$(pool_id "$WPOOL")
 BASE_PG=$(pgnum)
+
+# --- migrate the header's pool once, with the image idle ----------------------
+sudo dd if=/dev/urandom of="$DEV" bs=4096 count=1 oflag=direct status=none
+migrate_pool "$WPOOL" $((BASE_PG * 2)) || exit 1
+watch_settled "after the idle migration"
+
+# --- and four times in the background -----------------------------------------
 (
     for pg in $((BASE_PG * 4)) $((BASE_PG * 2)) $((BASE_PG * 4)) $BASE_PG; do
         migrate_pool "$WPOOL" "$pg" || exit 1
@@ -143,7 +189,6 @@ BASE_PG=$(pgnum)
 MIGPID=$!
 
 # --- resize during the migrations; the kernel must see each new size ---------
-fail=0
 for mb in 128 192 256 320 384 448; do
     resize_seen $mb "during the migrations"
 done
@@ -159,19 +204,11 @@ if [ "$want" = "$FIRST_ID" ]; then
     echo "FAIL: $WPOOL still has pool id $FIRST_ID: nothing migrated"
     fail=1
 fi
-for _ in $(seq 30); do
-    got=$(linger_pools)
-    [ "$got" = "$want" ] && break
-    sleep 1
-done
-if [ "$got" = "$want" ]; then
-    echo "watch follows the pool: linger request aimed at pool $got (was $FIRST_ID at map)"
-else
-    echo "FAIL: linger request aimed at pool(s) '$got', but $WPOOL is pool $want now (was $FIRST_ID at map)"
-    fail=1
-fi
+watch_settled "after the last migration"
 resize_seen 512 "after the migrations"
 
+# not a failure: the OSD that loses the object disconnects its watchers
+echo "watch errors: $(sudo dmesg | grep -c 'encountered watch error' || true)"
 if sudo dmesg | grep -n 'encountered watch error: -110'; then
     echo "FAIL: a watch timed out on its OSD: the kernel had not registered it where the object is"
     fail=1
