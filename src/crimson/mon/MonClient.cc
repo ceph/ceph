@@ -912,6 +912,10 @@ seastar::future<> Client::handle_subscribe_ack(Ref<MMonSubscribeAck> m)
 
 Client::get_version_t Client::get_version(const std::string& map)
 {
+  if (stopped) {
+    return seastar::make_exception_future<std::tuple<version_t, version_t>>(
+      crimson::common::system_shutdown_exception());
+  }
   auto tid = ++last_version_req_id;
   auto& req = version_reqs[tid];
   req.what = map;
@@ -1076,6 +1080,25 @@ seastar::future<> Client::stop()
 seastar::future<> Client::do_stop()
 {
   logger().info("{}", __func__);
+  // Release first what waits for a mon session that will not come, as the
+  // classic MonClient::shutdown() does: the gates may wait for it.
+  logger().info("{}: discarding {} pending message(s), cancelling {} version"
+                " request(s) and {} command(s)", __func__,
+                pending_messages.size(), version_reqs.size(),
+                mon_commands.size());
+  for (auto& m : pending_messages) {
+    m.pr.set_value();
+  }
+  pending_messages.clear();
+  for (auto& [tid, req] : version_reqs) {
+    req.result.set_exception(crimson::common::system_shutdown_exception());
+  }
+  version_reqs.clear();
+  for (auto& command : mon_commands) {
+    command.result.set_value(
+      std::make_tuple(-ECANCELED, std::string{}, ceph::bufferlist{}));
+  }
+  mon_commands.clear();
   auto fut = gates.close_all();
   timer.cancel();
   ready_to_send = false;
@@ -1185,6 +1208,9 @@ Client::command_result_t
 Client::run_command(std::string&& cmd,
                     bufferlist&& bl)
 {
+  if (stopped) {
+    co_return std::make_tuple(-ECANCELED, std::string{}, ceph::bufferlist{});
+  }
   auto m = crimson::make_message<MMonCommand>(monmap.fsid);
   auto tid = ++last_mon_command_id;
   m->set_tid(tid);
@@ -1198,6 +1224,11 @@ Client::run_command(std::string&& cmd,
 
 seastar::future<> Client::send_message(MessageURef m)
 {
+  if (stopped) {
+    // as the messages that were waiting for a session when stop() came
+    logger().debug("{}: stopped, discarding {}", __func__, m->get_type_name());
+    return seastar::now();
+  }
   if (active_con && ready_to_send) {
     assert(pending_messages.empty());
     return active_con->get_conn()->send(std::move(m));
