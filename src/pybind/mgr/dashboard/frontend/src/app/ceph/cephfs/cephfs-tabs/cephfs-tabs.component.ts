@@ -62,6 +62,7 @@ export class CephfsTabsComponent implements OnChanges, OnDestroy {
 
   private setupSelected(id: number, mdsInfo: any) {
     this.id = id;
+    this.data = undefined;
     const firstMds: any = _.first(Object.values(mdsInfo));
     this.grafanaId = firstMds && firstMds['name'];
     this.details = {
@@ -111,10 +112,14 @@ export class CephfsTabsComponent implements OnChanges, OnDestroy {
   }
 
   softRefresh() {
+    // Tabs can be switched before the first response arrives
+    if (!this.data) {
+      return;
+    }
     const data = _.cloneDeep(this.data); // Forces update of tab tables on tab switch
     // Clients tab
-    this.clients = data?.clients;
-    this.clients.status = new TableStatusViewCache(this.clients?.status);
+    this.clients = data.clients;
+    this.clients.status = new TableStatusViewCache(this.clients.status);
     // Details tab
     this.details = {
       standbys: data.standbys,
