@@ -43,6 +43,11 @@ public:
   virtual std::string_view get_admin_tenant() const noexcept = 0;
   virtual std::string_view get_admin_project() const noexcept = 0;
   virtual std::string_view get_admin_domain() const noexcept = 0;
+
+  /* Keystone v3 application credential. If the ID is non-empty, it takes
+   * precedence over the password based authentication. */
+  virtual std::string_view get_admin_app_cred_id() const noexcept = 0;
+  virtual std::string get_admin_app_cred_secret() const noexcept = 0;
 };
 
 class CephCtxConfig : public Config {
@@ -77,6 +82,12 @@ public:
   std::string_view get_admin_domain() const noexcept override {
     return g_ceph_context->_conf->rgw_keystone_admin_domain;
   }
+
+  std::string_view get_admin_app_cred_id() const noexcept override {
+    return g_ceph_context->_conf->rgw_keystone_admin_application_credential_id;
+  }
+
+  std::string get_admin_app_cred_secret() const noexcept override;
 };
 
 

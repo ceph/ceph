@@ -115,6 +115,14 @@ When using API version 3::
    rgw keystone barbican project
    rgw keystone barbican domain
 
+Alternatively, a Keystone v3 application credential can be used instead of the
+user and password. In that case the user, password, tenant, project and domain
+options are ignored::
+
+   rgw keystone barbican application credential id = {application credential id}
+   rgw keystone barbican application credential secret path = /path/to/secret # preferred
+   rgw keystone barbican application credential secret = {application credential secret}
+
 
 .. _Barbican: https://docs.openstack.org/barbican/latest/
 .. _Manage projects, users, and roles: https://docs.openstack.org/keystone/latest/admin/cli-manage-projects-users-and-roles.html#create-a-user
