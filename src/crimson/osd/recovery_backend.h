@@ -116,7 +116,7 @@ public:
     INTERVAL_CHANGE,
     MAX
   };
-  void on_peering_interval_change(ceph::os::Transaction& t) {
+  virtual void on_peering_interval_change(ceph::os::Transaction& t) {
     clean_up(t, interrupt_cause_t::INTERVAL_CHANGE);
   }
 
