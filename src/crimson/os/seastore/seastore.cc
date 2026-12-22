@@ -1915,7 +1915,7 @@ SeaStore::Shard::repeat_with_onode_after_lognode_flush(
 	  needs_flush =
             oid.is_pgmeta() &&
 	    root.get_type() == omap_type_t::LOG &&
-	    transaction_manager->has_pending_lognode_deltas();
+            transaction_manager->has_unflushed_lognode_deltas(oid);
 
 	  if (needs_flush) {
 	    return base_iertr::make_ready_future<Result>(
@@ -1931,13 +1931,22 @@ SeaStore::Shard::repeat_with_onode_after_lognode_flush(
 	    return read_errorator::make_ready_future<Result>(
 	      std::move(result));
 	  }
-	  // Flush this OID, then run the requested read in a new transaction.
-	  return pgoid_log_flush(oid
-          ).safe_then(
+          return ::crimson::repeat([this, oid] {
+            return pgoid_log_flush(oid).safe_then([this, oid] {
+              if (!transaction_manager->has_unflushed_lognode_deltas(oid)) {
+                return seastar::make_ready_future<seastar::stop_iteration>(
+                  seastar::stop_iteration::yes);
+              }
+              // Wait for another transaction to complete its flush.
+              return seastar::sleep(std::chrono::milliseconds(1)).then([] {
+                return seastar::stop_iteration::no;
+              });
+            });
+          }).safe_then(
             [this, ch, oid, src, op_name, op_type, op_flags, &read_func]() mutable {
               return repeat_with_onode<Result>(
-                ch, oid, src, op_name, op_type, op_flags, [&read_func](
-                  auto& t, auto& onode) {
+                ch, oid, src, op_name, op_type, op_flags,
+                [&read_func](auto& t, auto& onode) {
                   return read_func(t, onode);
               });
           });

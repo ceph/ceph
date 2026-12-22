@@ -1038,6 +1038,10 @@ public:
     return cache->delete_lognode_delta(oid); 
   }
 
+  bool has_unflushed_lognode_deltas(ghobject_t oid) const {
+    return cache->has_unflushed_lognode_deltas(oid);
+  }
+
   using ExtentCallbackInterface::rewrite_extent_ret;
   rewrite_extent_ret rewrite_extent(
     Transaction &t,

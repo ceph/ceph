@@ -1785,6 +1785,13 @@ public:
       });
   }
 
+  bool has_unflushed_lognode_deltas(ghobject_t oid) const {
+    auto it = pending_lognode_deltas_by_oid.find(oid);
+    return (it != pending_lognode_deltas_by_oid.end() &&
+            !it->second.empty()) ||
+           pending_lognode_deltas_by_oid_reserved.contains(oid);
+  }
+
   static constexpr size_t PENDING_MAX_NODE_DELTAS = 18;
   // Get pending deltas for this OID and the number of entries to remove.
   // Normally require PENDING_MAX_NODE_DELTAS entries unless forced.
