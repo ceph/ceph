@@ -304,6 +304,58 @@ done
         # drop cache multiple times to clear replica pins
         self._wait_subtrees([], status=self.status, action=_drop)
 
+    def test_stop_ends_soon_after_session_close(self):
+        """
+        That a stopping rank ends soon after it closes the sessions of its
+        clients: the time from the close of the sessions to the MDSMap that
+        shows the rank stopped is less than 10 s, while a client writes in a
+        directory that leaves the rank. Before, each step of the stop after
+        the close waited for the next tick of the rank: about 20 s in all.
+        """
+        self.mount_a.run_shell_payload("mkdir soon && touch soon/keep")
+        self.mount_a.setfattr("soon", "ceph.dir.pin", "2")
+        self._wait_subtrees([("/soon", 2)], rank=2, path="/soon")
+        name = self.fs.get_rank(rank=2)['name']
+
+        def open_sessions():
+            try:
+                sessions = self.fs.mds_asok(['session', 'ls'], mds_id=name)
+            except CommandFailedError:
+                return None
+            return len([s for s in sessions
+                        if s['state'] in ("open", "opening", "stale")])
+
+        writer = self.mount_a.run_shell_payload(
+            "i=0; while ! test -f stop_soon && test -d soon; do "
+            "echo $i > soon/f$((i % 20)); i=$((i + 1)); sleep 0.05; done",
+            wait=False)
+        t_close = t_down = None
+        try:
+            self.wait_until_true(lambda: (open_sessions() or 0) > 0,
+                                 timeout=30)
+            self.fs.set_max_mds(2)
+            deadline = time.time() + 120
+            t_poll = time.time()
+            while time.time() < deadline:
+                if 2 not in self.fs.get_mds_map()['in']:
+                    t_down = time.time()
+                    # the close came after the last poll of the sessions
+                    t_close = t_close or t_poll
+                    break
+                t_poll = time.time()
+                if t_close is None and open_sessions() == 0:
+                    t_close = t_poll
+                time.sleep(0.2)
+        finally:
+            self.mount_a.run_shell_payload("touch stop_soon", timeout=30,
+                                           check_status=False)
+            self.wait_until_true(lambda: writer.finished, timeout=60)
+        self.assertIsNotNone(t_down, "rank 2 did not stop")
+        log.info(f"rank 2 stopped {t_down - t_close:.1f}s after the close "
+                 f"of the sessions")
+        self.assertLess(t_down - t_close, 10)
+        writer.wait()
+
     def test_open_file(self):
         """
         Test opening a file via a hard link that is not in the same mds as the inode.
