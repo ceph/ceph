@@ -618,7 +618,8 @@ class MDSRank {
 
     // Flag to indicate we entered shutdown: anyone seeing this to be true
     // after taking mds_lock must drop out.
-    bool stopping = false;
+    // read without mds_lock by the journal submit thread
+    std::atomic<bool> stopping = false;
 
     // PurgeQueue is only used by StrayManager, but it is owned by MDSRank
     // because its init/shutdown happens at the top level.

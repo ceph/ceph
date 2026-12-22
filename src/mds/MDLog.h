@@ -366,7 +366,7 @@ private:
   int64_t max_events;
   uint64_t max_segments;
   uint64_t minor_segments_per_major_segment;
-  bool pause;
+  std::atomic<bool> pause = false; // read by the submit thread without submit_mutex
   bool skip_corrupt_events;
   bool skip_unbounded_events;
 

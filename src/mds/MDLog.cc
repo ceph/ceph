@@ -36,6 +36,8 @@
 #include "common/errno.h"
 #include "include/ceph_assert.h"
 
+#include <algorithm>
+
 #define dout_context g_ceph_context
 #define dout_subsys ceph_subsys_mds
 #undef dout_prefix
@@ -628,73 +630,105 @@ void MDLog::_submit_thread()
       continue;
     }
 
+    // Take the events in one go, up to and including the first flush
+    // marker, so the dispatch threads queueing under mds_lock do not hand
+    // submit_mutex back and forth with this thread for every event.  The
+    // key stays in pending_events while the batch is in flight, as it did
+    // for a single event: flush() and wait_for_safe() append behind it.
+    // Stopping at a flush keeps the "unflushed = 0" below as close to the
+    // flush as before.
     int64_t features = mdsmap_up_features;
-    PendingEvent data = it->second.front();
-    it->second.pop_front();
+    const uint64_t seq = it->first;
+    auto last = std::find_if(it->second.begin(), it->second.end(),
+                             [](const PendingEvent& e) { return e.flush; });
+    if (last != it->second.end())
+      ++last;
+    std::list<PendingEvent> batch;
+    batch.splice(batch.end(), it->second, it->second.begin(), last);
 
     locker.unlock();
 
-    if (data.le) {
-      LogEvent *le = data.le;
-      auto&& ls = le->_segment;
-      // encode it, with event type
-      bufferlist bl;
-      le->encode_with_header(bl, features);
+    bool flushed = false;
+    uint64_t journaled = 0;
+    while (!batch.empty()) {
+      if (pause || mds->is_daemon_stopping())
+        break;
+      PendingEvent data = std::move(batch.front());
+      batch.pop_front();
 
-      uint64_t write_pos = journaler->get_write_pos();
+      if (data.le) {
+        LogEvent *le = data.le;
+        auto&& ls = le->_segment;
+        // encode it, with event type
+        bufferlist bl;
+        le->encode_with_header(bl, features);
 
-      le->set_start_off(write_pos);
-      if (dynamic_cast<SegmentBoundary*>(le)) {
-	ls->offset = write_pos;
-      }
+        uint64_t write_pos = journaler->get_write_pos();
 
-      if (bl.length() >= event_large_threshold.load()) {
-        dout(5) << "large event detected!" << dendl;
-        logger->inc(l_mdl_evlrg);
-      }
+        le->set_start_off(write_pos);
+        if (dynamic_cast<SegmentBoundary*>(le)) {
+	  ls->offset = write_pos;
+        }
 
-      dout(5) << "_submit_thread " << write_pos << "~" << bl.length()
-	      << " : " << *le << dendl;
+        if (bl.length() >= event_large_threshold.load()) {
+          dout(5) << "large event detected!" << dendl;
+          logger->inc(l_mdl_evlrg);
+        }
 
-      // journal it.
-      const uint64_t new_write_pos = journaler->append_entry(bl);  // bl is destroyed.
-      ls->end = new_write_pos;
+        dout(5) << "_submit_thread " << write_pos << "~" << bl.length()
+	        << " : " << *le << dendl;
 
-      MDSLogContextBase *fin;
-      if (data.fin) {
-	fin = dynamic_cast<MDSLogContextBase*>(data.fin);
-	ceph_assert(fin);
-	fin->set_write_pos(new_write_pos);
+        // journal it.
+        const uint64_t new_write_pos = journaler->append_entry(bl);  // bl is destroyed.
+        ls->end = new_write_pos;
+
+        MDSLogContextBase *fin;
+        if (data.fin) {
+	  fin = dynamic_cast<MDSLogContextBase*>(data.fin);
+	  ceph_assert(fin);
+	  fin->set_write_pos(new_write_pos);
+        } else {
+	  fin = new C_MDL_Flushed(this, new_write_pos);
+        }
+
+        _wait_for_flush(fin);
+
+        if (data.flush)
+	  journaler->flush();
+
+        if (logger)
+	  logger->set(l_mdl_wrpos, ls->end);
+
+        delete le;
       } else {
-	fin = new C_MDL_Flushed(this, new_write_pos);
+        if (data.fin) {
+	  Context* fin = dynamic_cast<Context*>(data.fin);
+	  ceph_assert(fin);
+	  C_MDL_Flushed *fin2 = new C_MDL_Flushed(this, fin);
+	  fin2->set_write_pos(journaler->get_write_pos());
+	  _wait_for_flush(fin2);
+        }
+        if (data.flush)
+	  journaler->flush();
       }
 
-      _wait_for_flush(fin);
-
       if (data.flush)
-	journaler->flush();
-
-      if (logger)
-	logger->set(l_mdl_wrpos, ls->end);
-
-      delete le;
-    } else {
-      if (data.fin) {
-	Context* fin = dynamic_cast<Context*>(data.fin);
-	ceph_assert(fin);
-	C_MDL_Flushed *fin2 = new C_MDL_Flushed(this, fin);
-	fin2->set_write_pos(journaler->get_write_pos());
-	_wait_for_flush(fin2);
-      }
-      if (data.flush)
-	journaler->flush();
+        flushed = true;
+      else if (data.le)
+        journaled++;
     }
 
     locker.lock();
-    if (data.flush)
-      unflushed = 0;
-    else if (data.le)
-      unflushed++;
+    if (flushed)
+      unflushed = 0;   // the flush is the last event of the batch
+    else
+      unflushed += journaled;
+    if (!batch.empty()) {
+      // paused or stopping: put the rest back, ahead of what was queued
+      // meanwhile
+      auto& q = pending_events[seq];
+      q.splice(q.begin(), batch);
+    }
   }
 }
 
