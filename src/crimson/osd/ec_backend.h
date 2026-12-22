@@ -32,6 +32,7 @@ class ECBackend : public PGBackend,
 
 public:
   ECBackend(pg_shard_t whoami,
+	    crimson::osd::PG& pg,
 	    CollectionRef coll,
 	    crimson::osd::ShardServices& shard_services,
 	    store_index_t store_index,
@@ -215,6 +216,7 @@ private:
     return false;
   }
 
+  crimson::osd::PG& pg;
   ceph::ErasureCodeInterfaceRef ec_impl;
   const ECUtil::stripe_info_t sinfo;
 
