@@ -4183,10 +4183,14 @@ void RGWCopyObj_ObjStore_S3::send_partial_response(off_t ofs)
     for (auto &it : crypt_http_responses)
       dump_header(s, it.first, it.second);
 
-    // the destination version is chosen before the copy starts, so it is
-    // known even when headers go out early with a progress update
+    // both versions are known even when headers go out early with a
+    // progress update: the destination version is chosen before the copy
+    // starts, and a remote source's version comes with the response headers
+    // of its fetch, before any data
     if (op_ret == 0) {
       dump_header_if_nonempty(s, "x-amz-version-id", version_id);
+      dump_header_if_nonempty(s, "x-amz-copy-source-version-id",
+                              copy_source_version_id);
     }
 
     // Explicitly use chunked transfer encoding so that we can stream the result

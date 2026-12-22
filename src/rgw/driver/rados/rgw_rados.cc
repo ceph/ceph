@@ -3861,6 +3861,8 @@ class RGWRadosPutObj : public RGWHTTPStreamRWRequest::ReceiveCB
   */
  const rgw_obj& src_obj;
  const std::optional<RGWUserPermHandler::Bucket>& src_bucket_perms;
+  // if set, receives the version of the source object
+  std::string* src_version_id{nullptr};
 
 public:
   RGWRadosPutObj(const DoutPrefixProvider *dpp,
@@ -3886,6 +3888,9 @@ public:
                        src_obj(src_obj),
                        src_bucket_perms(_src_bucket_perms) {}
 
+  void set_src_version_id(std::string* p) {
+    src_version_id = p;
+  }
 
   int process_attrs(void) {
     bool encrypted = false;
@@ -4083,6 +4088,14 @@ public:
           ldpp_dout(dpp, 4) << "ERROR: " << __func__ << "(): fallback permission check denied" << dendl;
           return -EACCES;
         }
+      }
+    }
+
+    if (src_version_id && http_status >= 200 && http_status < 300) {
+      // the headers come before the data, so this is set before the first
+      // progress update. no header for the null version
+      if (auto i = headers.find("X_AMZ_VERSION_ID"); i != headers.end()) {
+        *src_version_id = i->second;
       }
     }
 
@@ -4744,7 +4757,8 @@ int RGWRados::fetch_remote_obj(RGWObjectCtx& dest_obj_ctx,
                std::optional<rgw_zone_set_entry> source_trace_entry,
                rgw_zone_set *zones_trace,
                std::optional<uint64_t>* bytes_transferred,
-               bool keep_tags)
+               bool keep_tags,
+               std::string* src_version_id)
 {
   /* source is in a different zonegroup, copy from there */
 
@@ -4864,6 +4878,7 @@ int RGWRados::fetch_remote_obj(RGWObjectCtx& dest_obj_ctx,
                       }
                       return 0;
                     }, src_obj, src_bucket_perms);
+  cb.set_src_version_id(src_version_id);
 
   string etag;
   real_time set_mtime;
@@ -5306,7 +5321,9 @@ int RGWRados::copy_obj(RGWObjectCtx& src_obj_ctx,
                    if_match, if_nomatch, dest_if_match, dest_if_nomatch,
                    attrs_mod, copy_if_newer, attrs, category,
                    olh_epoch, delete_at, ptag, petag, progress_cb, progress_data, rctx,
-                   nullptr /* filter */, stat_follow_olh, stat_dest_obj, std::nullopt);
+                   nullptr /* filter */, stat_follow_olh, stat_dest_obj, std::nullopt,
+                   nullptr /* zones_trace */, nullptr /* bytes_transferred */,
+                   true /* keep_tags */, &op->get_copy_source_version_id());
 
         progress_tracker.done = true;
         progress_tracker.cv.notify_one();

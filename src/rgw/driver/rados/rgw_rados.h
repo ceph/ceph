@@ -1264,7 +1264,8 @@ public:
                        std::optional<rgw_zone_set_entry> source_trace_entry,
                        rgw_zone_set *zones_trace = nullptr,
                        std::optional<uint64_t>* bytes_transferred = 0,
-                       bool keep_tags = true);
+                       bool keep_tags = true,
+                       std::string* src_version_id = nullptr);
   /**
    * Copy an object.
    * dest_obj: the object to copy into
