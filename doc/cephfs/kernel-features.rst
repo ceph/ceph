@@ -1,6 +1,11 @@
 
 Supported Features of the Kernel Driver
 ========================================
+
+.. meta::
+   :description: The Linux kernel versions required or recommended for CephFS kernel client features: quotas, multiple file systems, multiple active MDS daemons, snapshots and deprecated inline data.
+   :ceph-page-type: reference
+
 The kernel driver is developed separately from the core Ceph code, and as
 such it sometimes differs from the FUSE driver in feature implementation.
 The following details the implementation status of various CephFS features

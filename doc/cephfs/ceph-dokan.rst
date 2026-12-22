@@ -4,6 +4,10 @@
 Mount CephFS on Windows
 =======================
 
+.. meta::
+   :description: Mount CephFS on Windows with ceph-dokan and Dokany, on a drive letter or a folder, as a chosen CephX user, unmount it, and check the limits of Windows mounts.
+   :ceph-page-type: procedure
+
 ``ceph-dokan`` is used to mount CephFS file systems on Windows. It leverages
 Dokany, a Windows driver that allows implementing file systems in userspace in
 a manner similar to FUSE.

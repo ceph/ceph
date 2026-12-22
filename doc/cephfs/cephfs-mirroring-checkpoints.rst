@@ -2,6 +2,10 @@
 CephFS Snapshot Mirroring Checkpoints
 ========================================
 
+.. meta::
+   :description: The ceph fs snapshot mirror checkpoint commands that mark CephFS snapshots and track whether they reach the remote site: checkpoint states, add, now, ls, remove and automatic retention.
+   :ceph-page-type: reference
+
 .. contents::
    :depth: 3
    :local:

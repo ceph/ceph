@@ -4,6 +4,10 @@
  Mount CephFS using Kernel Driver
 =================================
 
+.. meta::
+   :description: Mount CephFS with the Linux kernel driver and the mount.ceph helper, in the new or the old device string syntax, unmount it, and make the mount persistent in /etc/fstab.
+   :ceph-page-type: procedure
+
 The CephFS kernel driver is part of the Linux kernel. It makes possible the
 mounting of CephFS as a regular file system with native kernel performance. It
 is the client of choice for most use-cases.
