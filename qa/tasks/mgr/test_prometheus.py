@@ -77,3 +77,21 @@ class TestPrometheus(MgrTestCase):
             ))
 
         self.assertListEqual(failures, [])
+
+    def test_balancer_metrics(self):
+        self._assign_ports("prometheus", "server_port")
+        self._load_module("prometheus")
+        uri = self._get_uri("prometheus").rstrip("/") + "/metrics"
+
+        def has(text):
+            return text in requests.get(uri, allow_redirects=False).text
+
+        cmd = self.mgr_cluster.mon_manager.raw_cluster_cmd
+        try:
+            cmd("balancer", "off")
+            self.wait_until_true(lambda: has("ceph_balancer_active 0.0"), timeout=60)
+            cmd("balancer", "on")
+            self.wait_until_true(lambda: has("ceph_balancer_active 1.0"), timeout=60)
+            self.assertTrue(has('ceph_balancer_info{mode="upmap"} 1.0'))
+        finally:
+            cmd("balancer", "on")
