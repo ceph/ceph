@@ -8576,9 +8576,48 @@ public:
 		 const std::string& name,
 		 file::listing::EntryStat& st) override {
     const int fd = bucket_fd(dpp, b);
+    return (fd < 0) ? fd : stat_entry_under(dpp, fd, name, st);
+  }
+
+  /* the fill threads read as the gateway;  a thread running as an
+   * identity asks for each stat itself */
+  size_t stat_width() const override {
+    return nsfs::thread_impersonating() ? 1 : nsfs::fill_pool().size() + 1;
+  }
+
+  void stat_entries(const DoutPrefixProvider* dpp, optional_yield,
+		    NSFSBucket* b, const std::vector<std::string>& names,
+		    std::vector<EntryResult>& out) override {
+    /* opened here, once:  the threads only use it */
+    const int fd = bucket_fd(dpp, b);
     if (fd < 0) {
-      return fd;
+      for (auto& o : out) {
+	o.ret = fd;
+      }
+      return;
     }
+    const auto one = [&](size_t i) {
+      try {
+	out[i].ret = stat_entry_under(dpp, fd, names[i], out[i].st);
+      } catch (const std::exception&) {
+	out[i].ret = -EIO;
+      }
+    };
+    /* names to a task:  a stat is short beside a task's handoff */
+    static constexpr size_t CHUNK = 16;
+    if (stat_width() > 1) {
+      nsfs::pooled_for_each(nsfs::fill_pool(), names.size(), CHUNK, one);
+    } else {
+      for (size_t i = 0; i < names.size(); ++i) {
+	one(i);
+      }
+    }
+  }
+
+  /* the file of `name`, under the bucket's directory `fd` */
+  static int stat_entry_under(const DoutPrefixProvider* dpp, int fd,
+			      const std::string& name,
+			      file::listing::EntryStat& st) {
     hold(dpp);
     struct statx stx;
     if (nsfs::statx(fd, path_of(name).c_str(), AT_SYMLINK_NOFOLLOW,
@@ -8877,7 +8916,7 @@ if (max <= 0) {
           return false;
         }
         return true;
-    });
+    }, size_t(max) + 1 /* and the marker's */);
 
   if (ret < 0) {
     ldpp_dout_fmt(dpp, 0, "ERROR: could not list bucket {}: {}", get_name(),

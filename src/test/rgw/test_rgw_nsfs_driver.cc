@@ -24480,6 +24480,57 @@ TEST_F(NSFSFillThreadsTest, TheFillThreadsBuildWhatTheWalkBuilds)
   EXPECT_EQ(rows(false), walked);
 }
 
+/* A revalidating listing compares its entries with their files on the fill
+ * threads, and finds what a listing without them finds:  files changed in
+ * place, replaced, removed and added since the fill, in pages of any
+ * size.  Every entry is compared, and none twice a page. */
+TEST_F(NSFSFillThreadsTest, TheFillThreadsRevalidateWhatTheWalkDoes)
+{
+  ConfSetting on("rgw_nsfs_listing_revalidate", "true");
+  ConfSetting every("rgw_nsfs_listing_entry_interval", "0");
+  const auto file = [](int i) { return fmt::format("d{}/f{:03}", i % 2, i); };
+  for (int i = 0; i < 600; ++i) {
+    sideload(bucket_path(), file(i), "x");
+  }
+  ASSERT_NO_FATAL_FAILURE(start_fill_threads(8));
+  ASSERT_NO_FATAL_FAILURE(restart());
+  auto* bc = driver->get_bucket_cache();
+  ASSERT_EQ(rows(false).size(), 600u);
+
+  uint64_t compared = bc->entry_check_count;
+  uint64_t rebuilt = bc->rebuild_count;
+  ASSERT_EQ(rows(false).size(), 600u);
+  EXPECT_GE(uint64_t(bc->entry_check_count) - compared, 600u);
+  EXPECT_EQ(uint64_t(bc->rebuild_count), rebuilt);
+
+  /* in place, which only the entries' stats show */
+  for (int i = 0; i < 600; i += 7) {
+    std::ofstream(bucket_path() / file(i), std::ios::app) << "more";
+  }
+  rebuilt = bc->rebuild_count;
+  const auto changed = rows(false);
+  EXPECT_EQ(uint64_t(bc->rebuild_count) - rebuilt, 86u);
+  for (int i = 0; i < 600; ++i) {
+    const auto& row = changed.at(file(i) + " []");
+    EXPECT_TRUE(row.starts_with((i % 7) ? "size 1 " : "size 5 ")) << row;
+  }
+
+  for (int i = 0; i < 600; i += 11) {
+    sf::remove(bucket_path() / file(i));
+  }
+  for (int i = 600; i < 640; ++i) {
+    sideload(bucket_path(), file(i), "new");
+  }
+  const auto pooled = rows(false);
+  EXPECT_EQ(pooled.size(), 600u - 55 + 40);
+
+  nsfs::fill_pool().stop();
+  started = false;
+  EXPECT_EQ(rows(false), pooled);
+  ASSERT_NO_FATAL_FAILURE(restart());
+  EXPECT_EQ(rows(false), pooled);
+}
+
 /* A versioned bucket's rows carry each object's version, read from the
  * file on the thread that builds the row, and its `.versions` are the
  * walk's to read. */
