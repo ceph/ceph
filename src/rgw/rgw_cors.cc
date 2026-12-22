@@ -294,7 +294,7 @@ RGWCORSRule * RGWCORSConfiguration::match_rule(const char *origin,
       return &r;
     }
   }
-  return NULL;
+  return nullptr;
 }
 
 RGWCORSRule * RGWCORSConfiguration::host_name_rule(const char *origin) {

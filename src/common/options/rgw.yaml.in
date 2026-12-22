@@ -5099,6 +5099,66 @@ options:
   services:
   - rgw
   with_legacy: true
+- name: rgw_nsfs_cors_defaults
+  type: bool
+  level: advanced
+  desc: Write a default CORS rule into every bucket created from rgw_nsfs_cors_* options.
+  long_desc:  Matches NooBaa's S3_CORS_DEFAULTS_ENABLED, it writes default CORS in every bucket created,
+    when rgw_nsfs_cors_defaults is enabled it matches that, by building the rule from rgw_nsfs_cors_* options.
+    since the rule is written on the bucket itself, Get/Put/Delete/BucketCors operate on the bucket itself.
+  default: true
+  services:
+  - rgw
+  see_also:
+  - rgw_nsfs_cors_allow_origins
+  - rgw_nsfs_cors_allow_methods
+  - rgw_nsfs_cors_allow_headers
+  - rgw_nsfs_cors_expose_headers
+  with_legacy: true
+- name: rgw_nsfs_cors_allow_origins
+  type: str
+  level: advanced
+  desc: AllowedOrigin of the rule rgw_nsfs_cors_defaults writes
+  long_desc: Matches NooBaa's S3_CORS_ALLOW_ORIGIN. A list of allowed origins.
+  default: '*'
+  services:
+  - rgw
+  see_also:
+  - rgw_nsfs_cors_defaults
+  with_legacy: true
+- name: rgw_nsfs_cors_allow_methods
+  type: str
+  level: advanced
+  desc: AllowedMethod of the rule rgw_nsfs_cors_defaults writes
+  long_desc: Matches NooBaa's S3_CORS_ALLOW_METHODS. A list of allowed methods.
+  default: GET,POST,PUT,DELETE
+  services:
+  - rgw
+  see_also:
+  - rgw_nsfs_cors_defaults
+  with_legacy: true
+- name: rgw_nsfs_cors_allow_headers
+  type: str
+  level: advanced
+  desc: AllowedHeader of the rule rgw_nsfs_cors_defaults writes
+  long_desc: Matches NooBaa's S3_CORS_ALLOW_HEADERS. A list of allowed headers.
+  default: Content-Type,Content-MD5,Authorization,X-Amz-User-Agent,X-Amz-Date,ETag,X-Amz-Content-Sha256,amz-sdk-invocation-id,amz-sdk-request
+  services:
+  - rgw
+  see_also:
+  - rgw_nsfs_cors_defaults
+  with_legacy: true
+- name: rgw_nsfs_cors_expose_headers
+  type: str
+  level: advanced
+  desc: ExposeHeader of the rule rgw_nsfs_cors_defaults writes
+  long_desc: Matches NooBaa's S3_CORS_EXPOSE_HEADERS. A list of exposed headers.
+  default: ETag,X-Amz-Version-Id
+  services:
+  - rgw
+  see_also:
+  - rgw_nsfs_cors_defaults
+  with_legacy: true
 - name: rgw_nsfs_enable_rename
   type: bool
   level: advanced
