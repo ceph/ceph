@@ -340,6 +340,48 @@ class TestClusterResize(CephFSTestCase):
 
         self.fs.wait_for_daemons(timeout=90)
 
+    def test_shrink_after_rmfailed(self):
+        """
+        That a lower max_mds does not abort the monitor when the highest rank
+        is in the file system with no daemon, after "mds rmfailed".
+        """
+
+        self.fs.grow(2)
+        self.fs.set_joinable(False)
+        self.fs.rank_fail(rank=1)
+        self.run_ceph_cmd("mds", "rmfailed", f"{self.fs.name}:1",
+                          "--yes-i-really-mean-it")
+
+        mds_map = self.fs.get_mds_map()
+        self.assertIn(1, mds_map['in'])
+        self.assertNotIn(1, mds_map['failed'])
+
+        quorum = json_loads(self.get_ceph_cmd_stdout(
+            "quorum_status", "--format=json"))['quorum_names']
+
+        # The leader monitor resizes the cluster in its tick. Before the fix,
+        # the tick called get_info() for rank 1 and the leader aborted.
+        # Read the interval now: after an abort, a command with no time
+        # limit waits for a monitor.
+        tick = float(self.config_get("mon", "mon_tick_interval"))
+
+        # "fs set max_mds" also makes the file system joinable. Before the
+        # fix, the leader can abort before it answers the command: limit its
+        # time, so that the test fails and does not wait with no end.
+        self.run_ceph_cmd("fs", "set", self.fs.name, "max_mds", "1",
+                          "--yes-i-really-mean-it", timeoutcmd=60)
+        time.sleep(2 * tick + 1)
+
+        # The other monitors can make a new quorum after the leader aborts,
+        # so "ceph status" can still answer. Ask each monitor.
+        for mon in quorum:
+            self.run_ceph_cmd("tell", f"mon.{mon}", "mon_status",
+                              timeoutcmd=60)
+        mds_map = self.fs.get_mds_map()
+        self.assertEqual(mds_map['max_mds'], 1)
+        self.assertIn(1, mds_map['in'])
+        self.assertNotIn('mds_1', mds_map['up'])
+
 class TestFailoverBeaconHealth(CephFSTestCase):
     CLIENTS_REQUIRED = 1
     MDSS_REQUIRED = 1
