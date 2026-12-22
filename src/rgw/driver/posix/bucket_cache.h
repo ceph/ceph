@@ -81,6 +81,11 @@
  */
 
 #define NDEBUG 1
+#if defined(BOOST_ASIO_HAS_CO_AWAIT)
+#include <boost/redis/config.hpp>
+using boost::redis::config;
+#endif
+
 #define dout_subsys ceph_subsys_rgw
 namespace file::listing {
 
@@ -514,6 +519,7 @@ struct BucketCache : public Notifiable
   std::atomic<uint64_t> recycle_count;
   std::atomic<uint64_t> cleanup_count;
   std::mutex mtx;
+  std::string notification_option;
 
   /* the bucket lru cache keeps track of the buckets whose listings are
    * being cached in lmdb databases and updated from notify */
@@ -709,15 +715,17 @@ public:
 
 public:
   BucketCache(D* driver, std::string bucket_root, std::string database_root,
+              std::string notification_option,
 	      uint32_t max_buckets=100, uint8_t max_lanes=3,
 	      uint8_t max_partitions=3, uint8_t lmdb_count=3,
 	      bool use_inotify=false)
     : driver(driver), bucket_root(bucket_root), max_buckets(max_buckets),
+      notification_option(notification_option),
       lru(max_lanes, max_buckets/max_lanes),
       cache(max_lanes, max_buckets/max_partitions),
       rp(bucket_root),
       lmdbs(driver->ctx(), database_root, lmdb_count, max_buckets),
-      un(Notify::factory(this, bucket_root, use_inotify))
+      un(Notify::factory(this, bucket_root, notification_option))
     {
       if (! (sf::exists(rp) && sf::is_directory(rp))) {
 	std::cerr << fmt::format("{} bucket root {} invalid", __func__,
@@ -1877,6 +1885,8 @@ public:
 
     GetBucketResult gbr = get_bucket(dpp, bname, BucketCache<D, B, YP>::FLAG_LOCK);
     auto [b /* BucketCacheEntry */, flags] = gbr;
+    std::string publish_message = bde.key.name + "_ADD";
+    un->send_event(bname, publish_message);
     if (b) {
       auto unref_guard = make_scope_guard([this, b]{ lru.unref(b, cohort::lru::FLAG_NONE); });
       unique_lock ulk{b->mtx, std::adopt_lock};
@@ -2203,6 +2213,8 @@ public:
 
     GetBucketResult gbr = get_bucket(dpp, bname, BucketCache<D, B, YP>::FLAG_LOCK);
     auto [b /* BucketCacheEntry */, flags] = gbr;
+    std::string publish_message = key.name + "_REMOVE";  // Is this key.name correct?
+    un->send_event(bname, publish_message);
     if (b) {
       auto unref_guard = make_scope_guard([this, b]{ lru.unref(b, cohort::lru::FLAG_NONE); });
       unique_lock ulk{b->mtx, std::adopt_lock};
@@ -2250,6 +2262,8 @@ public:
 
     GetBucketResult gbr = get_bucket(dpp, bname, BucketCache<D, B, YP>::FLAG_LOCK);
     auto [b /* BucketCacheEntry */, flags] = gbr;
+    std::string publish_message = "_INVALID";
+    un->send_event(bname, publish_message);
     if (b) {
       auto unref_guard = make_scope_guard([this, b]{ lru.unref(b, cohort::lru::FLAG_NONE); });
       unique_lock ulk{b->mtx, std::adopt_lock};
