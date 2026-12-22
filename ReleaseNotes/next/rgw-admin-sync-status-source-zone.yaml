@@ -1,0 +1,12 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          `radosgw-admin metadata sync` commands reject `--source-zone` and
+          `--source-zone-id`. On the metadata master zone,
+          `metadata sync status` now fails with a clear error instead of an
+          empty `init` status; use `radosgw-admin mdlog status` there.
+        - |
+          `radosgw-admin data sync` commands reject a source zone that is the
+          local zone.
