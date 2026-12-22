@@ -92,29 +92,44 @@ ActivePyModules::~ActivePyModules()
   cmd_finisher.stop();
 }
 
-void ActivePyModules::dump_server(const std::string &hostname,
-                      const DaemonStateCollection &dmc,
-                      Formatter *f)
+namespace {
+
+struct ServerService {
+  DaemonKey key;
+  std::string ceph_version;
+  std::string id;
+};
+
+// takes each daemon's lock, so call it without the GIL
+std::vector<ServerService> read_server(const DaemonStateCollection &dmc)
 {
-  f->dump_string("hostname", hostname);
-  f->open_array_section("services");
+  std::vector<ServerService> services;
+  services.reserve(dmc.size());
   std::string ceph_version;
 
   for (const auto &[key, state] : dmc) {
-    std::string id;
-    without_gil([&ceph_version, &id, state=state] {
-      std::lock_guard l(state->lock);
-      // TODO: pick the highest version, and make sure that
-      // somewhere else (during health reporting?) we are
-      // indicating to the user if we see mixed versions
-      auto ver_iter = state->metadata.find("ceph_version");
-      if (ver_iter != state->metadata.end()) {
-        ceph_version = state->metadata.at("ceph_version");
-      }
-      if (state->metadata.find("id") != state->metadata.end()) {
-        id = state->metadata.at("id");
-      }
-    });
+    std::lock_guard l(state->lock);
+    // TODO: pick the highest version, and make sure that
+    // somewhere else (during health reporting?) we are
+    // indicating to the user if we see mixed versions
+    auto ver_iter = state->metadata.find("ceph_version");
+    if (ver_iter != state->metadata.end()) {
+      ceph_version = ver_iter->second;
+    }
+    auto id_iter = state->metadata.find("id");
+    services.emplace_back(key, ceph_version,
+      id_iter != state->metadata.end() ? id_iter->second : "");
+  }
+  return services;
+}
+
+void dump_server(const std::string &hostname,
+                 const std::vector<ServerService> &services,
+                 Formatter *f)
+{
+  f->dump_string("hostname", hostname);
+  f->open_array_section("services");
+  for (const auto &[key, ceph_version, id] : services) {
     f->open_object_section("service");
     f->dump_string("type", key.type);
     f->dump_string("id", key.name);
@@ -126,18 +141,23 @@ void ActivePyModules::dump_server(const std::string &hostname,
   }
   f->close_section();
 
-  f->dump_string("ceph_version", ceph_version);
+  f->dump_string("ceph_version",
+                 services.empty() ? "" : services.back().ceph_version);
 }
+
+} // anonymous namespace
 
 PyObject *ActivePyModules::get_server_python(const std::string &hostname)
 {
-  const auto dmc = without_gil([&]{
-    std::lock_guard l(lock);
+  const auto services = without_gil([&]{
+    std::unique_lock l(lock);
     dout(10) << " (" << hostname << ")" << dendl;
-    return daemon_state.get_by_server(hostname);
+    const auto dmc = daemon_state.get_by_server(hostname);
+    l.unlock();
+    return read_server(dmc);
   });
   PyFormatter f;
-  dump_server(hostname, dmc, &f);
+  dump_server(hostname, services, &f);
   return f.get();
 }
 
@@ -147,13 +167,19 @@ PyObject *ActivePyModules::list_servers_python()
   dout(10) << " >" << dendl;
 
   without_gil_t no_gil;
-  return daemon_state.with_daemons_by_server([this, &no_gil]
+  return daemon_state.with_daemons_by_server([&no_gil]
       (const std::map<std::string, DaemonStateCollection> &all) {
+    // read every daemon first, then take the GIL once rather than once per daemon
+    std::vector<std::pair<std::string, std::vector<ServerService>>> servers;
+    servers.reserve(all.size());
+    for (const auto &[hostname, dmc] : all) {
+      servers.emplace_back(hostname, read_server(dmc));
+    }
     no_gil.acquire_gil();
     PyFormatter f(false, true);
-    for (const auto &[hostname, daemon_state] : all) {
+    for (const auto &[hostname, services] : servers) {
       f.open_object_section("server");
-      dump_server(hostname, daemon_state, &f);
+      dump_server(hostname, services, &f);
       f.close_section();
     }
     return f.get();
