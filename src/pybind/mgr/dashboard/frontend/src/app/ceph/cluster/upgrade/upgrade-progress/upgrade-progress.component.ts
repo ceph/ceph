@@ -1,7 +1,6 @@
 import { Component, OnDestroy, OnInit } from '@angular/core';
 
 import { Observable, ReplaySubject, Subscription } from 'rxjs';
-import { NgbModalRef } from '@ng-bootstrap/ng-bootstrap';
 
 import { Icons } from '~/app/shared/enum/icons.enum';
 import { DeleteConfirmationModalComponent } from '~/app/shared/components/delete-confirmation-modal/delete-confirmation-modal.component';
@@ -27,7 +26,7 @@ import { UpgradeStatusInterface } from '~/app/shared/models/upgrade.interface';
 export class UpgradeProgressComponent implements OnInit, OnDestroy {
   permission: Permission;
   icons = Icons;
-  modalRef: NgbModalRef;
+  modalRef: any;
   interval = new Subscription();
   executingTask: ExecutingTask;
 
@@ -88,7 +87,7 @@ export class UpgradeProgressComponent implements OnInit, OnDestroy {
     this.subject.next();
   }
 
-  resumeUpgrade(modal = false) {
+  resumeUpgrade() {
     this.upgradeService.resume().subscribe({
       error: (error) => {
         this.notificationService.show(
@@ -100,9 +99,6 @@ export class UpgradeProgressComponent implements OnInit, OnDestroy {
       complete: () => {
         this.fetchStatus();
         this.notificationService.show(NotificationType.success, $localize`Upgrade is resumed`);
-        if (modal) {
-          this.modalRef.close();
-        }
       }
     });
   }
@@ -113,25 +109,44 @@ export class UpgradeProgressComponent implements OnInit, OnDestroy {
     this.modalRef = this.modalService.show(DeleteConfirmationModalComponent, {
       itemDescription: 'Upgrade',
       actionDescription: 'stop',
-      submitAction: () => this.stopUpgrade(),
-      callBackAtionObservable: () => this.resumeUpgrade(true)
-    });
-  }
-
-  stopUpgrade() {
-    this.modalRef.close();
-    this.upgradeService.stop().subscribe({
-      error: (error) => {
-        this.notificationService.show(
-          NotificationType.error,
-          $localize`Failed to stop the upgrade`,
-          error
-        );
-      },
-      complete: () => {
-        this.notificationService.show(NotificationType.success, $localize`The upgrade is stopped`);
-        this.router.navigate(['/upgrade']);
-      }
+      submitActionObservable: () =>
+        this.upgradeService.stop().pipe(
+          tap({
+            next: () => {
+              this.notificationService.show(
+                NotificationType.success,
+                $localize`The upgrade is stopped`
+              );
+              this.router.navigate(['/upgrade']);
+            },
+            error: (error) => {
+              this.notificationService.show(
+                NotificationType.error,
+                $localize`Failed to stop the upgrade`,
+                error
+              );
+            }
+          })
+        ),
+      callBackAtionObservable: () =>
+        this.upgradeService.resume().pipe(
+          tap({
+            next: () => {
+              this.fetchStatus();
+              this.notificationService.show(
+                NotificationType.success,
+                $localize`Upgrade is resumed`
+              );
+            },
+            error: (error) => {
+              this.notificationService.show(
+                NotificationType.error,
+                $localize`Failed to resume the upgrade`,
+                error
+              );
+            }
+          })
+        )
     });
   }
 
