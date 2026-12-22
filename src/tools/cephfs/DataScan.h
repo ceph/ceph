@@ -180,6 +180,16 @@ class MetadataTool
    */
   int read_dentry(inodeno_t parent_ino, frag_t frag,
 		  const std::string &dname, InodeStore *inode, snapid_t *dnfirst=nullptr);
+
+  /**
+   * Read the inode object of a base inode: the root directory or an MDS
+   * directory. A base inode has no parent dentry, so this object is the
+   * only place that holds its fragment tree.
+   *
+   * @returns 0 on success, -ENOENT if the object does not exist, -EINVAL
+   *          if the object is corrupt, else another error code.
+   */
+  int read_base_inode(inodeno_t ino, InodeStore *inode);
 };
 
 /**
