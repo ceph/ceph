@@ -425,14 +425,21 @@ class TestQuiesce(QuiesceTestCase):
         self._configure_subvolume()
         self._client_background_workload()
 
-        P = self.fs.rank_tell(["ops"])
+        # The ops are dumped for debugging only.  With the workload there
+        # are thousands of quiesce_inode ops once the quiesce completes:
+        # have the MDS write them to a file instead of sending them to the
+        # stdout of `ceph tell`, which may not get them all out before its
+        # timeout when the job log is slow.
+        ops_path = "/tmp/mds.0-ops"
+
+        P = self.fs.get_ops(path=ops_path)
         log.debug(f"{P}")
 
         J = self.fs.rank_tell(["quiesce", "path", self.subvolume])
         reqid = self._reqid_tostr(J['op']['reqid'])
         self._wait_for_quiesce_complete(reqid)
 
-        P = self.fs.rank_tell(["ops"])
+        P = self.fs.get_ops(path=ops_path)
         log.debug(f"{P}")
 
         self.fs.kill_op(reqid)
@@ -456,7 +463,7 @@ class TestQuiesce(QuiesceTestCase):
 
         self.wait_until_true(resumed, 60)
 
-        P = self.fs.rank_tell(["ops"])
+        P = self.fs.get_ops(path=ops_path)
         log.debug(f"{P}")
 
     def test_quiesce_path_link_terminal(self):
