@@ -310,6 +310,28 @@ and the ``onodes_ghost`` counter reports the number of remembered keys.
 .. confval:: bluestore_onode_cache_probation_ratio
 .. confval:: bluestore_onode_cache_probation_floor
 
+RocksDB Block Cache Type
+========================
+
+The RocksDB block cache has a matching type, selected with
+``rocksdb_cache_type = binned_2q`` when the OSD starts. The default stays
+``binned_lru``.
+
+``binned_2q`` holds each new block in a probation part. A block moves to the
+main part only after it is used again in two later cache age bins. The
+probation part holds :confval:`rocksdb_cache_probation_ratio` of the cache and
+is trimmed to that share even while the cache has room, so one pass over many
+keys does not fill the cache. Index and filter blocks skip probation. Like the
+``2q`` onode cache, it needs :confval:`bluestore_cache_autotune`.
+
+The onode column family names its own cache type in
+:confval:`bluestore_rocksdb_cfs`, as ``O(3,0-13)=block_cache={type=binned_lru}``
+by default. Set ``type=binned_2q`` there as well to cover the onode blocks.
+That option is read when an OSD is created, so on an existing OSD the onode
+column family keeps the type it was created with.
+
+.. confval:: rocksdb_cache_probation_ratio
+
 
 Manual Cache Sizing
 ===================

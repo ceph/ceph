@@ -10,6 +10,13 @@ release-notes:
           meant for OSDs with far more objects than the onode cache holds, such as
           those serving RGW pools of small objects. The default stays `lru`. See
           [issue 85453](https://tracker.ceph.com/issues/85453).
+        - |
+          A second RocksDB block cache type, `binned_2q`, can be selected
+          with `rocksdb_cache_type`. It admits a block to the main cache only when
+          the block is used again, so one pass over many keys does not fill the block
+          cache. The default stays `binned_lru`. The onode column family takes
+          its type from `bluestore_rocksdb_cfs` when the OSD is created, so it must
+          be set there as well, and an existing OSD keeps `binned_lru` for it.
     rados:
       notes:
         - |
