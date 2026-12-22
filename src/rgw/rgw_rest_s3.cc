@@ -3361,7 +3361,7 @@ int RGWPostObj_ObjStore_S3::get_params(optional_yield y)
     }
 
     if (stringcasecmp(part.name, "file") == 0) { /* beginning of data transfer */
-      end_pre_data();
+      in_pre_data = false;
       struct post_part_field& field = part.fields["Content-Disposition"];
       map<string, string>::iterator iter = field.params.find("filename");
       if (iter != field.params.end()) {

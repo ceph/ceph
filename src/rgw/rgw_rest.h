@@ -249,10 +249,10 @@ protected:
   ceph::bufferlist in_data;
 
   /* The body before the first file part is read before the request is
-   * authenticated; pre_data_len counts its bytes against
-   * rgw_max_post_pre_data_length. */
+   * authenticated; pre_data_left is how much more of it
+   * rgw_max_post_pre_data_length allows. */
   bool in_pre_data = true;
-  uint64_t pre_data_len = 0;
+  uint64_t pre_data_left = 0;
 
   int read_with_boundary(ceph::bufferlist& bl,
                          uint64_t max,
@@ -272,15 +272,9 @@ protected:
 
   int read_form_part_header(struct post_form_part *part, bool& done);
 
-  uint64_t form_read_max() const;
-
   int read_form_field(ceph::bufferlist& bl,
                       bool& reached_boundary,
                       bool& done);
-
-  void end_pre_data() {
-    in_pre_data = false;
-  }
 
   int get_params(optional_yield y) override;
 
