@@ -6,6 +6,7 @@
 #include "alien_log.h"
 
 #include <algorithm>
+#include <csignal>
 #include <iterator>
 #include <limits>
 #include <map>
@@ -65,6 +66,27 @@ public:
     });
   }
 };
+
+// Seastar's SIGHUP/SIGINT/SIGTERM handlers deref seastar::engine(), which is
+// null off a reactor thread, so a signal on an alien thread crashes the OSD.
+// Block them while the alien threads are created, so they never receive them.
+class SeastarSignalsBlocker {
+  sigset_t old_mask;
+public:
+  SeastarSignalsBlocker() {
+    sigset_t mask;
+    sigemptyset(&mask);
+    for (int signum : {SIGHUP, SIGINT, SIGTERM}) {
+      sigaddset(&mask, signum);
+    }
+    [[maybe_unused]] auto r = pthread_sigmask(SIG_BLOCK, &mask, &old_mask);
+    ceph_assert(r == 0);
+  }
+  ~SeastarSignalsBlocker() {
+    [[maybe_unused]] auto r = pthread_sigmask(SIG_SETMASK, &old_mask, nullptr);
+    ceph_assert(r == 0);
+  }
+};
 }
 
 namespace crimson::os {
@@ -87,6 +109,7 @@ AlienStore::~AlienStore()
 
 seastar::future<uint32_t> AlienStore::start()
 {
+  SeastarSignalsBlocker signals_blocker;  // covers the log thread + thread pool
   cct = std::make_unique<CephContext>(
     CEPH_ENTITY_TYPE_OSD,
     CephContext::create_options { CODE_ENVIRONMENT_UTILITY, 0,
