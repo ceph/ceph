@@ -629,9 +629,7 @@ void MDLog::_submit_thread()
       uint64_t write_pos = journaler->get_write_pos();
 
       le->set_start_off(write_pos);
-      if (dynamic_cast<SegmentBoundary*>(le)) {
-	ls->offset = write_pos;
-      }
+      const bool is_boundary = dynamic_cast<SegmentBoundary*>(le) != nullptr;
 
       if (bl.length() >= event_large_threshold.load()) {
         dout(5) << "large event detected!" << dendl;
@@ -643,7 +641,20 @@ void MDLog::_submit_thread()
 
       // journal it.
       const uint64_t new_write_pos = journaler->append_entry(bl);  // bl is destroyed.
+
+      /* _segment_upkeep() and the trim functions read the offset and the
+       * end of the segment with submit_mutex locked. Set both values
+       * together, with the lock. A new segment has offset and end -1.
+       * Without the lock, _segment_upkeep() can see the new offset with
+       * the end -1. Then it starts a new minor segment that is not
+       * necessary.
+       */
+      locker.lock();
+      if (is_boundary) {
+        ls->offset = write_pos;
+      }
       ls->end = new_write_pos;
+      locker.unlock();
 
       MDSLogContextBase *fin;
       if (data.fin) {
