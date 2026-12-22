@@ -40,6 +40,14 @@ add_executable(unittest_mds_quiesce_agent
 add_ceph_unittest(unittest_mds_quiesce_agent)
 target_link_libraries(unittest_mds_quiesce_agent ceph-common global)
 
+# unittest_mds_fsmap
+add_executable(unittest_mds_fsmap
+  TestFSMap.cc
+  $<TARGET_OBJECTS:unit-main>
+)
+add_ceph_unittest(unittest_mds_fsmap)
+target_link_libraries(unittest_mds_fsmap mds ceph-common global ${BLKID_LIBRARIES})
+
 # unittest_mds_standby_affinity
 add_executable(unittest_mds_standby_affinity
   TestStandbyAffinity.cc
