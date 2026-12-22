@@ -1915,6 +1915,10 @@ bool verify_bucket_permission(
   const uint64_t op);
 bool verify_bucket_permission(const DoutPrefixProvider* dpp, req_state* s,
                               const rgw::ARN& arn, uint64_t op);
+// the same, evaluating the policies' conditions in env instead of s->env
+bool verify_bucket_permission(const DoutPrefixProvider* dpp, req_state* s,
+                              const rgw::IAM::Environment& env,
+                              const rgw::ARN& arn, uint64_t op);
 bool verify_bucket_permission(const DoutPrefixProvider* dpp,
                               req_state* s, uint64_t op);
 bool verify_bucket_permission_no_policy(

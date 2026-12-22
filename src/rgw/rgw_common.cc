@@ -1115,8 +1115,11 @@ namespace {
 struct perm_state_from_req_state : public perm_state_base {
   req_state * const s;
   perm_state_from_req_state(req_state * const _s)
+    : perm_state_from_req_state(_s, _s->env) {}
+  perm_state_from_req_state(req_state * const _s,
+                            const rgw::IAM::Environment& env)
     : perm_state_base(_s->cct,
-		      _s->env,
+		      env,
 		      _s->auth.identity.get(),
 		      _s->bucket.get() ? _s->bucket->get_info() : RGWBucketInfo(),
 		      _s->bucket_object_ownership,
@@ -1518,17 +1521,18 @@ bool verify_bucket_permission(const DoutPrefixProvider* dpp,
   return verify_bucket_permission_no_policy(dpp, s, user_acl, bucket_acl, perm, granted_by_acl);
 }
 
-bool verify_bucket_permission(const DoutPrefixProvider* dpp,
-                              req_state * const s,
-                              const rgw::ARN& arn,
-                              const RGWAccessControlPolicy& user_acl,
-                              const RGWAccessControlPolicy& bucket_acl,
-			      const boost::optional<Policy>& bucket_policy,
-                              const vector<Policy>& user_policies,
-                              const vector<Policy>& session_policies,
-                              const uint64_t op)
+static bool verify_bucket_permission(const DoutPrefixProvider* dpp,
+                                     req_state * const s,
+                                     const rgw::IAM::Environment& env,
+                                     const rgw::ARN& arn,
+                                     const RGWAccessControlPolicy& user_acl,
+                                     const RGWAccessControlPolicy& bucket_acl,
+                                     const boost::optional<Policy>& bucket_policy,
+                                     const vector<Policy>& user_policies,
+                                     const vector<Policy>& session_policies,
+                                     const uint64_t op)
 {
-  perm_state_from_req_state ps(s);
+  perm_state_from_req_state ps(s, env);
   auto expected = s->info.env->get("HTTP_X_AMZ_EXPECTED_BUCKET_OWNER");
 
   if (expected && expected != to_expected_bucket_owner(s->bucket->get_owner())) {
@@ -1567,6 +1571,21 @@ bool verify_bucket_permission(const DoutPrefixProvider* dpp,
                                   bucket_policy, user_policies,
                                   session_policies, op,
                                   cross_account, &s->granted_by_acl);
+}
+
+bool verify_bucket_permission(const DoutPrefixProvider* dpp,
+                              req_state * const s,
+                              const rgw::ARN& arn,
+                              const RGWAccessControlPolicy& user_acl,
+                              const RGWAccessControlPolicy& bucket_acl,
+			      const boost::optional<Policy>& bucket_policy,
+                              const vector<Policy>& user_policies,
+                              const vector<Policy>& session_policies,
+                              const uint64_t op)
+{
+  return verify_bucket_permission(dpp, s, s->env, arn, user_acl, bucket_acl,
+                                  bucket_policy, user_policies,
+                                  session_policies, op);
 }
 
 bool verify_bucket_permission_no_policy(const DoutPrefixProvider* dpp,
@@ -1628,6 +1647,15 @@ bool verify_bucket_permission(const DoutPrefixProvider* dpp, req_state* s,
                               const rgw::ARN& arn, uint64_t op)
 {
   return verify_bucket_permission(dpp, s, arn, s->user_acl, s->bucket_acl,
+                                  s->iam_policy, s->iam_identity_policies,
+                                  s->session_policies, op);
+}
+
+bool verify_bucket_permission(const DoutPrefixProvider* dpp, req_state* s,
+                              const rgw::IAM::Environment& env,
+                              const rgw::ARN& arn, uint64_t op)
+{
+  return verify_bucket_permission(dpp, s, env, arn, s->user_acl, s->bucket_acl,
                                   s->iam_policy, s->iam_identity_policies,
                                   s->session_policies, op);
 }

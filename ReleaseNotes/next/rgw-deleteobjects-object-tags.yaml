@@ -1,0 +1,14 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          DeleteObjects now evaluates the policy conditions on
+          `s3:ExistingObjectTag/<key>` and `s3:ResourceTag/<key>` against the
+          tags of each object it deletes, as DeleteObject does. Before, it
+          evaluated them as if no object had tags. Depending on the operator
+          that the condition uses (for example `StringEquals` or
+          `StringNotEquals`), a Deny that depends on an object's tags did not
+          stop DeleteObjects, and an Allow that depends on them did not grant
+          it or, written with `IfExists` or `ForAllValues`, granted it for
+          every object.

@@ -886,6 +886,47 @@ static int rgw_iam_add_objtags(const DoutPrefixProvider *dpp, req_state* s, bool
   return 0;
 }
 
+// Unlike rgw_iam_add_objtags(), this leaves s->env and s->tagset alone, so
+// the objects that one request checks concurrently can each have their own
+// environment. Reading the attributes of an object without a version id
+// points its handle at the current version, so pass a clone, not the handle
+// the request deletes through.
+static int rgw_iam_add_objtags_to_env(const DoutPrefixProvider *dpp,
+                                      optional_yield y,
+                                      rgw::sal::Object* object,
+                                      bool has_existing_obj_tag,
+                                      bool has_resource_tag,
+                                      rgw::IAM::Environment& env)
+{
+  object->set_atomic(true);
+  int r = object->get_obj_attrs(y, dpp);
+  if (r < 0) {
+    return r;
+  }
+  const auto& attrs = object->get_attrs();
+  auto tags = attrs.find(RGW_ATTR_TAGS);
+  if (tags == attrs.end()) {
+    return 0;
+  }
+  RGWObjTags tagset;
+  try {
+    auto bliter = tags->second.cbegin();
+    tagset.decode(bliter);
+  } catch (const buffer::error&) {
+    ldpp_dout(dpp, 0) << "ERROR: caught buffer::error, couldn't decode TagSet" << dendl;
+    return -EIO;
+  }
+  for (const auto& [key, value] : tagset.get_tags()) {
+    if (has_existing_obj_tag) {
+      rgw_add_to_iam_environment(env, "s3:ExistingObjectTag/" + key, value);
+    }
+    if (has_resource_tag) {
+      rgw_add_to_iam_environment(env, "s3:ResourceTag/" + key, value);
+    }
+  }
+  return 0;
+}
+
 static int rgw_iam_add_buckettags(const DoutPrefixProvider *dpp, req_state* s, rgw::sal::Bucket* bucket) {
   rgw::sal::Attrs attrs = bucket->get_attrs();
   auto tags = attrs.find(RGW_ATTR_TAGS);
@@ -8485,9 +8526,9 @@ int RGWDeleteMultiObj::init_processing(optional_yield y)
 
 int RGWDeleteMultiObj::verify_permission(optional_yield y)
 {
-  auto [has_s3_existing_tag, has_s3_resource_tag] = rgw_check_policy_condition(this, s);
-  if (has_s3_existing_tag || has_s3_resource_tag)
-    rgw_iam_add_objtags(this, s, has_s3_existing_tag, has_s3_resource_tag);
+  // the request names no object: each key's tags are read where that key
+  // is checked, in handle_individual_object()
+  std::tie(has_s3_existing_tag, has_s3_resource_tag) = rgw_check_policy_condition(this, s);
 
   if (s->bucket->get_info().obj_lock_enabled() && bypass_governance_mode) {
     // require s3BypassGovernanceRetention for x-amz-bypass-governance-retention
@@ -8577,10 +8618,21 @@ void RGWDeleteMultiObj::handle_individual_object(const RGWMultiDelObject& object
   const auto action = o.instance.empty() ?
       rgw::IAM::s3DeleteObject :
       rgw::IAM::s3DeleteObjectVersion;
-  if (!verify_bucket_permission(dpp, s, ARN(obj->get_obj()), s->user_acl,
-                                s->bucket_acl, s->iam_policy,
-                                s->iam_identity_policies,
-                                s->session_policies, action)) {
+  // as in DeleteObject, the policies see the object's tags; keys are
+  // handled concurrently, so each key's tags go into its own copy of s->env
+  std::optional<rgw::IAM::Environment> obj_env;
+  if (has_s3_existing_tag || has_s3_resource_tag) {
+    obj_env.emplace(s->env);
+    const int r = rgw_iam_add_objtags_to_env(dpp, y, obj->clone().get(),
+                                             has_s3_existing_tag,
+                                             has_s3_resource_tag, *obj_env);
+    if (r < 0 && r != -ENOENT) {
+      send_partial_response(o, false, "", r);
+      return;
+    }
+  }
+  if (!verify_bucket_permission(dpp, s, obj_env ? *obj_env : s->env,
+                                ARN(obj->get_obj()), action)) {
     send_partial_response(o, false, "", -EACCES);
     return;
   }

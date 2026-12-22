@@ -249,6 +249,7 @@ The following table shows which s3 resource tag type (bucket/object) are support
 | **GetObjectTags**                 |                   |
 | **DeleteObjectTags**              |                   |
 | **DeleteObject**                  |                   |
+| **DeleteObjects**                 |                   |
 | **PutACLs**                       |                   |
 | **InitMultipart**                 |                   |
 | **AbortMultipart**                |                   |
