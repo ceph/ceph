@@ -55,3 +55,11 @@ add_executable(unittest_mds_standby_affinity
 )
 add_ceph_unittest(unittest_mds_standby_affinity)
 target_link_libraries(unittest_mds_standby_affinity mds ceph-common global ${BLKID_LIBRARIES})
+
+# unittest_mds_quiesce_cluster
+add_executable(unittest_mds_quiesce_cluster
+  TestMDSQuiesceCluster.cc
+  $<TARGET_OBJECTS:unit-main>
+)
+add_ceph_unittest(unittest_mds_quiesce_cluster)
+target_link_libraries(unittest_mds_quiesce_cluster mds ceph-common global ${BLKID_LIBRARIES})
