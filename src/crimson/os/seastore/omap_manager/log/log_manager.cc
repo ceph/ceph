@@ -1235,9 +1235,15 @@ LogManager::_omap_rm_key_range(
 
   co_await remove_kvs(t, log_root.addr, first, last, nullptr);
   // for dup list
-  co_await remove_kvs(t, 
-    co_await get_dup_addr_from_root(t, log_root.addr),
-    first, last, nullptr);
+  // For a bounded key range, first and last are the lower and
+  // upper bounds. Since dup keys start with "dup_", the dup chain
+  // can be skipped when last < "dup_".
+  // An empty last denotes an unbounded range.
+  if (last.empty() || last >= "dup_") {
+    co_await remove_kvs(t, 
+      co_await get_dup_addr_from_root(t, log_root.addr),
+      first, last, nullptr);
+  }
   co_return;
 }
 
