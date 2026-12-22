@@ -3396,8 +3396,19 @@ void EResetJournal::replay(MDSRank *mds)
   get_segment()->inotablev = mds->inotable->get_version();
 
   if (mds->mdsmap->get_root() == mds->get_nodeid()) {
-    CDir *rootdir = mds->mdcache->get_root()->get_or_open_dirfrag(mds->mdcache, frag_t());
-    mds->mdcache->adjust_subtree_auth(rootdir, mds->get_nodeid());   
+    /* The root can be fragmented, and its dirfrags can have had other
+     * auths. The journal of the root rank no longer tells about them:
+     * claim each leaf of the fragtree from the root inode object. In
+     * resolve, the claim of another rank whose journal claims a dirfrag
+     * of the root replaces this claim (MDCache::handle_resolve()).
+     */
+    CInode *root = mds->mdcache->get_root();
+    frag_vec_t leaves;
+    root->dirfragtree.get_leaves(leaves);
+    for (const auto& fg : leaves) {
+      CDir *rootdir = root->get_or_open_dirfrag(mds->mdcache, fg);
+      mds->mdcache->adjust_subtree_auth(rootdir, mds->get_nodeid());
+    }
   }
 
   CDir *mydir = mds->mdcache->get_myin()->get_or_open_dirfrag(mds->mdcache, frag_t());
