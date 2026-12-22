@@ -5,6 +5,10 @@
 CephFS health messages
 ======================
 
+.. meta::
+   :description: The CephFS health messages that the Monitors and MDS daemons raise, such as MDS_TRIM and MDS_SLOW_REQUEST, what each means, and how to split a directory fragment that raises a large omap warning.
+   :ceph-page-type: reference
+
 Cluster health checks
 =====================
 

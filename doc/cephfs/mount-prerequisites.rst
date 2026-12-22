@@ -1,6 +1,10 @@
 Mount CephFS: Prerequisites
 ===========================
 
+.. meta::
+   :description: Prepare a client host to mount CephFS with the kernel driver or FUSE: choose a client, then generate a minimal ceph.conf and a CephX user keyring on the host.
+   :ceph-page-type: procedure
+
 You can use CephFS by mounting the file system on a machine or by using
 :ref:`cephfs-shell <cephfs-shell>`. A system mount can be performed using
 :ref:`the kernel driver <cephfs_mount_using_kernel_driver>` as well as
@@ -34,7 +38,7 @@ Ceph Monitor resides.
    standard location::
 
     # on client host
-    mkdir -p -m 755 /etc/ceph
+    sudo mkdir -p -m 755 /etc/ceph
     ssh {user}@{mon-host} "sudo ceph config generate-minimal-conf" | sudo tee /etc/ceph/ceph.conf
 
    Alternatively, you may copy the conf file. But the above method generates
@@ -43,7 +47,7 @@ Ceph Monitor resides.
 
 #. Ensure that the conf has appropriate permissions::
 
-    chmod 644 /etc/ceph/ceph.conf
+    sudo chmod 644 /etc/ceph/ceph.conf
 
 #. Create a CephX user and get its secret key::
 
@@ -64,7 +68,7 @@ Ceph Monitor resides.
 
 #. Ensure that the keyring has appropriate permissions::
 
-    chmod 600 /etc/ceph/ceph.client.foo.keyring
+    sudo chmod 600 /etc/ceph/ceph.client.foo.keyring
 
 .. note:: There might be few more prerequisites for kernel and FUSE mounts
    individually, please check respective mount documents.

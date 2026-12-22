@@ -4,6 +4,7 @@ import { HttpClientTestingModule, HttpTestingController } from '@angular/common/
 import { TestBed } from '@angular/core/testing';
 import { SummaryService } from '../services/summary.service';
 import { BehaviorSubject } from 'rxjs';
+import { ModalModule } from 'carbon-components-angular';
 import { VERSION_PREFIX } from '~/app/shared/constants/app.constants';
 
 export class SummaryServiceMock {
@@ -24,7 +25,7 @@ describe('UpgradeService', () => {
   let httpTesting: HttpTestingController;
 
   configureTestBed({
-    imports: [HttpClientTestingModule],
+    imports: [HttpClientTestingModule, ModalModule],
     providers: [UpgradeService, { provide: SummaryService, useClass: SummaryServiceMock }]
   });
 

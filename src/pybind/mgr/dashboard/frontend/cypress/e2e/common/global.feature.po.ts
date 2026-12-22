@@ -49,6 +49,11 @@ And('I go to the {string} tab', (names: string) => {
   }
 });
 
+// Navigates through the sidebar of a resource page
+And('I go to the {string} sidebar item', (name: string) => {
+  cy.contains('cds-sidenav-item a', new RegExp(`^\\s*${name}\\s*$`)).click();
+});
+
 And('I wait for {string} seconds', (seconds: number) => {
   cy.wait(seconds * 1000);
 });

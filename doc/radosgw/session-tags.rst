@@ -175,7 +175,7 @@ An example of a role's permission policy that uses s3:ResourceTag is as follows:
             "Action":["s3:*"],
             "Resource":["*"],
             "Condition":{"StringEquals":{"s3:ResourceTag/Department":"Engineering"}}
-        }
+        }]
     }
 
 For the above to work, you need to attach 'Department=Engineering' tag to the bucket (and on the object too) on which you want this policy
@@ -220,7 +220,7 @@ the s3 resource (object/ bucket):
             "Action":["s3:*"],
             "Resource":["*"],
             "Condition":{"StringEquals":{"s3:ResourceTag/Department":"${aws:PrincipalTag/Department}"}}
-        }
+        }]
     }
 
 Properties of Session Tags

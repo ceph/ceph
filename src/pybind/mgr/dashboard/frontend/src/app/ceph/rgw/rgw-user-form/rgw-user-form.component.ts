@@ -404,7 +404,22 @@ export class RgwUserFormComponent extends CdForm implements OnInit {
     } else {
       // Add
       const args = this._getCreateArgs();
-      observables.push(this.rgwUserService.create(args));
+      observables.push(
+        this.rgwUserService.create(args).pipe(
+          tap({
+            error: (error) => {
+              if (error.status === 400 && error.preventDefault) {
+                error.preventDefault();
+                this.notificationService.show(
+                  NotificationType.error,
+                  $localize`Unable to create user`,
+                  error.error?.detail
+                );
+              }
+            }
+          })
+        )
+      );
       notificationTitle = $localize`Created Object Gateway user '${this.uid}'`;
     }
     // Check if user quota has been modified.

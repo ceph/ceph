@@ -4,6 +4,10 @@
 Zone Features
 =============
 
+.. meta::
+   :description: The Ceph Object Gateway (RGW) zone and zonegroup features resharding, compress-encrypted and notification_v2, their release and default, and the radosgw-admin commands that enable or disable them.
+   :ceph-page-type: reference
+
 Some features require support from all cooperating radosgws before they can be enabled. Each zone lists its ``supported_features``, and each zonegroup lists its ``enabled_features``. Before a feature can be enabled in the zonegroup, it must be supported by all of its zones.
 
 On creation of new zones and zonegroups, all known features are supported and some features (see table below) are enabled by default. After upgrading an existing zone, however, new features must be enabled manually.

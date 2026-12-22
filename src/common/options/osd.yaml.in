@@ -271,6 +271,14 @@ options:
     load on busy clusters.
   default: false
   with_legacy: true
+- name: osd_debug_purged_snaps_scrub_delay
+  type: float
+  level: dev
+  desc: Delay the purged_snaps scrub by this many seconds (for testing)
+  long_desc: Makes each purged_snaps scrub take (at least) this long, to test how
+    the OSD behaves while one is running. The delay ends early if the OSD shuts down.
+  default: 0
+  with_legacy: false
 - name: osd_debug_trim_objects
   type: bool
   level: advanced

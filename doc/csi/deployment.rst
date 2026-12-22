@@ -4,6 +4,10 @@
  Deploying Ceph-CSI
 ====================
 
+.. meta::
+   :description: Deploy the Ceph-CSI drivers in Kubernetes with the Ceph-CSI-Operator or the deprecated Helm charts and raw manifests, collect the fsid and Monitor addresses, and see what Rook does for you.
+   :ceph-page-type: procedure
+
 There are several ways to deploy the Ceph-CSI drivers into a Kubernetes
 cluster. The `Ceph-CSI-Operator`_ is the recommended method for new
 deployments. Helm charts and raw manifests remain available but are

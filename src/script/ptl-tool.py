@@ -31,6 +31,22 @@
 #  - PTL_TOOL_REDMINE_API_KEY (your redmine api key, or what is stored in ~/redmine_key)
 #  - PTL_TOOL_USER (your desired username embedded in test branch names)
 #  - PTL_TOOL_PR_NUMBER (the PR number to audit/merge when running in CI mode)
+#
+# == Merge Messages ==
+#
+# The message of each merge ends with one trailer block. The metadata of the
+# pull request comes first, then the credits (Reviewed-by, Acked-by and
+# Tested-by; --no-credits removes them):
+#
+#  - PR-Title: the title of the PR, on one line
+#  - PR-URL: the GitHub URL of the PR
+#  - PR-Author: "Name <email>" of each different commit author, oldest first
+#  - Fixes: each tracker issue in a "Fixes:" line of a commit of the PR
+#  - Fixes-Backport: each tracker issue in a "backport tracker:" line of the
+#    PR description
+#
+# With these trailers, a release changelog can come from git with no GitHub
+# query. Read them with "git interpret-trailers --parse".
 
 import argparse
 from dataclasses import dataclass, field
@@ -202,6 +218,19 @@ NEW_CONTRIBUTORS = {}
 
 BZ_MATCH = re.compile("(.*https?://bugzilla.redhat.com/.*)")
 TRACKER_MATCH = re.compile("(.*https?://tracker.ceph.com/.*)")
+
+# The lines that give the tracker issues of a pull request: a "Fixes:" line
+# of a commit message, and a "backport tracker:" line of the PR description,
+# which ceph-backport.sh writes. The Fixes trailer has only the tickets of
+# the commits, not of the PR description. src/script/redmine-upkeep.py reads
+# "Fixes: https://tracker.ceph.com/issues/N" in merge^..merge. It thus also
+# reads a ticket that a commit gives in a different form, for example "#N".
+FIXES_RE = re.compile(r'^[ \t]*fixes:(.*)$', re.I | re.M)
+PR_BACKPORT_RE = re.compile(r'^[ \t]*backport tracker:(.*)$', re.I | re.M)
+# A tracker issue in the value of one of these lines: a URL or "#N".
+FIXES_ISSUE_RE = re.compile(
+    r'(?:\bhttps?://tracker\.ceph\.com/issues/|(?<![\w#&/])#)([0-9]+)\b', re.I)
+TRACKER_ISSUE_URL = "https://tracker.ceph.com/issues/{}"
 
 
 class SkipToMerge(Exception):
@@ -565,6 +594,67 @@ def get_credits(session, pr, pr_req):
                         continue
 
     return "\n".join(credits), new_new_contributors
+
+def tracker_issues(text, line_re):
+    """
+    Return the set of tracker issue numbers in the lines of text that
+    line_re finds. Issue 0 is not an issue.
+    """
+    issues = set()
+    for line in line_re.finditer(text or ""):
+        for m in FIXES_ISSUE_RE.finditer(line.group(1)):
+            issue = int(m.group(1))
+            if issue != 0:
+                issues.add(issue)
+    return issues
+
+def pr_metadata_trailers(response, pr_commits):
+    """
+    Return the metadata trailer lines of the merge of a pull request.
+
+    response is the GitHub API response of the PR (get_pr_info). pr_commits
+    are the commits of the PR, the oldest commit first. The function uses
+    no network and no repository.
+    """
+    title = response.get('title') or ""
+    title = title.replace('\r', ' ').replace('\n', ' ').strip()
+    trailers = [
+        f"PR-Title: {title}",
+        f"PR-URL: {response['html_url']}",
+    ]
+
+    authors = []
+    for commit in pr_commits:
+        author = (commit.author.name, commit.author.email)
+        if author[0] and author not in authors:
+            authors.append(author)
+    trailers.extend(f"PR-Author: {name} <{email}>" for name, email in authors)
+
+    fixes = set()
+    for commit in pr_commits:
+        fixes |= tracker_issues(commit.message, FIXES_RE)
+    backport_fixes = tracker_issues(response.get('body'), PR_BACKPORT_RE)
+    # A backport ticket is only a backport ticket.
+    fixes -= backport_fixes
+    trailers.extend("Fixes: " + TRACKER_ISSUE_URL.format(i) for i in sorted(fixes))
+    trailers.extend("Fixes-Backport: " + TRACKER_ISSUE_URL.format(i) for i in sorted(backport_fixes))
+    return trailers
+
+def merge_message(pr, merge_branch_name, remote_ref, pr_commits, trailers, credits=""):
+    """
+    Return the message of the merge of a pull request.
+
+    pr_commits are the commits of the PR, the oldest commit first. The
+    message lists their subjects, the newest commit first. The last
+    paragraph is one trailer block: the trailers, then the credits of
+    get_credits() (lines that a newline separates, or empty).
+    """
+    message = "Merge PR #%d into %s\n\n* %s:\n" % (pr, merge_branch_name, remote_ref)
+    for commit in reversed(pr_commits):
+        message += "\t%s\n" % commit.summary
+    message += "\n"
+    message += "\n".join(list(trailers) + ([credits] if credits else []))
+    return message
 
 def align_bp_src_commits(bp_commits, src_commits):
     """
@@ -2479,7 +2569,6 @@ def build_branch(args):
         log.info("Now have head for PR #%d: %s", pr, str(tip))
 
         qa_tracker_description.append(get_pr_tracker_string(session, pr, response))
-        message = "Merge PR #%d into %s\n\n* %s:\n" % (pr, merge_branch_name, remote_ref)
         pr_commits = list(G.iter_commits(rev="HEAD.."+str(tip), topo_order=True))
         pr_commits.reverse() # topological order for simulation
 
@@ -2502,8 +2591,7 @@ def build_branch(args):
             # Skip merge
             continue
 
-        for commit in reversed(pr_commits): # back to reverse-topological for the message
-            message = message + ("\t%s\n" % commit.summary)
+        for commit in reversed(pr_commits):
             # Get tracker issues / bzs cited so the PTL can do updates
             short = commit.hexsha[:8]
             for m in BZ_MATCH.finditer(commit.message):
@@ -2511,13 +2599,14 @@ def build_branch(args):
             for m in TRACKER_MATCH.finditer(commit.message):
                 log.info("[ {sha1} ] Ceph tracker cited: {cite}".format(sha1=short, cite=m.group(1)))
 
-        message = message + "\n"
-
         if args.credits:
             (addendum, new_contributors) = get_credits(session, pr, response)
-            message += addendum
         else:
+            addendum = ""
             new_contributors = []
+
+        trailers = pr_metadata_trailers(response, pr_commits)
+        message = merge_message(pr, merge_branch_name, remote_ref, pr_commits, trailers, addendum)
 
         merge_pr_or_abort(G, tip, message, pr)
 

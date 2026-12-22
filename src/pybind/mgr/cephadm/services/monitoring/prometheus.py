@@ -31,6 +31,8 @@ class PrometheusService(CephadmService):
     DEFAULT_MGR_PROMETHEUS_PORT = 9283
     USER_CFG_KEY = 'prometheus/web_user'
     PASS_CFG_KEY = 'prometheus/web_password'
+    # the two keys above are read and written as one pair, under this name
+    WEB_CREDENTIALS_LOCK = 'prometheus/web_credentials'
 
     def config(self, spec: ServiceSpec) -> None:
         # make sure module is enabled

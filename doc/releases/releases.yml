@@ -19,6 +19,8 @@ releases:
   umbrella:
     target_eol: 2028-06-01
     releases:
+      - version: 21.2.2
+        released: 2026-12-21
       - version: 21.2.1
         released: 2026-12-16
       - version: 21.2.0
@@ -27,6 +29,8 @@ releases:
   tentacle:
     target_eol: 2027-06-01
     releases:
+      - version: 20.2.6
+        released: 2026-12-21
       - version: 20.2.5
         released: 2026-11-02
       - version: 20.2.4
@@ -43,6 +47,8 @@ releases:
   squid:
     target_eol: 2026-12-02
     releases:
+      - version: 19.2.8
+        released: 2026-12-21
       - version: 19.2.7
         released: 2026-10-12
       - version: 19.2.6

@@ -662,6 +662,14 @@ PG::interruptible_future<seastar::stop_iteration> PG::trim_snap(
     );
   }).then_interruptible([this, trimmed=to_trim]
                         -> interruptible_future<seastar::stop_iteration> {
+    // Trim failed (corrupt clone or ENOENT). Leave the snap queued and
+    // stop. Classic snap trimming goes to NotTrimming and keeps the error.
+    if (peering_state.state_test(PG_STATE_SNAPTRIM_ERROR)) {
+      logger().debug("{}: snaptrim_error, leaving snap {} queued",
+                     *this, trimmed);
+      return interruptor::make_ready_future<seastar::stop_iteration>(
+        seastar::stop_iteration::yes);
+    }
     logger().debug("{}: trimmed snap={}", *this, trimmed);
     snap_trimq.erase(trimmed);
     if (snap_trimq_repeat.erase(trimmed) ||
@@ -708,7 +716,6 @@ void PG::on_active_actmap()
 void PG::initiate_snap_trim()
 {
   logger().debug("{}: {} snap_trimq={}", *this, __func__, snap_trimq);
-  peering_state.state_clear(PG_STATE_SNAPTRIM_ERROR);
 
   // Kick snap trim if active and clean
   if (peering_state.is_active() && peering_state.is_clean()) {
@@ -726,6 +733,11 @@ void PG::initiate_snap_trim()
     if (snap_trimq.empty()) {
       return;
     }
+    // Clear only when a new trim run starts. A map can arrive while a
+    // failed run is still in trim_snap(), and clearing the flag there
+    // makes that run drop the snap. on_change() is the other clearer,
+    // and it interrupts the run.
+    peering_state.state_clear(PG_STATE_SNAPTRIM_ERROR);
     Ref<PG> pg_ref = this;
     std::ignore = interruptor::with_interruption([this] {
       return interruptor::repeat(
@@ -745,7 +757,12 @@ void PG::initiate_snap_trim()
         logger().debug("{}: PG::initiate_snap_trim() finished trimming",
                        *this);
         peering_state.state_clear(PG_STATE_SNAPTRIM);
-        peering_state.state_clear(PG_STATE_SNAPTRIM_ERROR);
+        // Leave SNAPTRIM_ERROR set. It was cleared when this attempt
+        // started, and a clean finish does not set it.
+        if (peering_state.state_test(PG_STATE_SNAPTRIM_ERROR)) {
+          logger().info("{}: snap trimming stopped with snaptrim_error",
+                        *this);
+        }
         return seastar::now();
       });
     }, [this](std::exception_ptr eptr) {
@@ -815,7 +832,18 @@ seastar::future<std::vector<snapid_t>> PG::find_purged_strays(
   // transactions short (and less likely to conflict with snap trimming
   // or with clones being created).
   constexpr std::size_t keys_per_chunk = 1024;
-  std::optional<snapid_t> prev_snap;
+  // The snap-mapper object may hold keys of clones that are not in this
+  // PG: a PG split leaves the keys of the clones that moved to the child
+  // in the parent's object. Snap trimming never sees such keys (it only
+  // looks under the PG's hash prefixes), so they must not be reported.
+  // Hence, a snap is a stray only if one of its keys is under one of the
+  // PG's prefixes.
+  struct snap_state_t {
+    std::optional<snapid_t> snap;  ///< the snap of the last key seen
+    bool purged{false};            ///< is that snap a purged one?
+    bool recorded{false};          ///< was it already added to 'strays'?
+  };
+  snap_state_t prev;
   std::string last_key{purged_snaps::mapping_prefix};
   std::size_t total_keys = 0;
   // the OSD stops the store before stopping the PGs: also check the
@@ -823,7 +851,12 @@ seastar::future<std::vector<snapid_t>> PG::find_purged_strays(
   for (bool more = true; more && !stopping && !shard_services.is_stopping();) {
     // the state at the start of the chunk, for restarting it on a conflict
     const auto strays_at_start = strays.size();
-    const auto prev_snap_at_start = prev_snap;
+    const auto prev_at_start = prev;
+    // a copy, as the callback may run outside of the reactor thread, and
+    // a split might update the prefixes between the chunks
+    const auto& own_prefixes = snap_mapper.get_object_prefixes();
+    const std::vector<std::string> prefixes(
+      own_prefixes.begin(), own_prefixes.end());
     std::string chunk_last_key = last_key;
     std::size_t keys = 0;
     // the callbacks may run on the store's core or thread: they only
@@ -841,10 +874,20 @@ seastar::future<std::vector<snapid_t>> PG::find_purged_strays(
         if (malformed++ == 0) {
           first_malformed = key;
         }
-      } else if (mapping->snap != prev_snap) {
-        prev_snap = mapping->snap;
-        if (purged.find(mapping->pool, mapping->snap)) {
-          strays.push_back(mapping->snap);
+      } else {
+        if (mapping->snap != prev.snap) {
+          prev = snap_state_t{
+            mapping->snap,
+            purged.find(mapping->pool, mapping->snap).has_value()};
+        }
+        if (prev.purged && !prev.recorded) {
+          const auto object = purged_snaps::mapping_key_object(key);
+          if (std::ranges::any_of(prefixes, [object](const auto& prefix) {
+                return object.starts_with(prefix);
+              })) {
+            strays.push_back(mapping->snap);
+            prev.recorded = true;
+          }
         }
       }
       return ++keys < keys_per_chunk ? omap_iter_ret_t::NEXT
@@ -852,7 +895,7 @@ seastar::future<std::vector<snapid_t>> PG::find_purged_strays(
     };
     auto restart = [&] {
       strays.resize(strays_at_start);
-      prev_snap = prev_snap_at_start;
+      prev = prev_at_start;
       chunk_last_key = last_key;
       keys = 0;
       malformed = 0;
@@ -1743,18 +1786,37 @@ PG::handle_rep_op_fut PG::handle_rep_op(Ref<MOSDRepOp> req)
   const eversion_t last_log_version =
     log_entries.empty() ? eversion_t{} : log_entries.rbegin()->version;
 
-  co_await update_snap_map(
-    log_entries,
-    txn);
+  // A non-empty txn means the primary considers us at/before last_backfill
+  // and not async-missing this object (see should_send_op()). Otherwise we
+  // only get the log entries; the object (and its snap mappings) arrive
+  // later via push. Must be computed before update_snap_map() appends to txn.
+  const bool transaction_applied = !txn.empty();
+
+  // flag set to true during async recovery
+  bool async = false;
+  if (is_missing_object(req->poid)) {
+    async = true;
+    DEBUGDPP("{} is missing locally, async recovery target", *this, req->poid);
+    for (const auto &e : log_entries) {
+      DEBUGDPP("add_next_event entry {} is_delete {}", *this, e, e.is_delete());
+      add_local_next_event(e);
+    }
+  }
+
+  if (transaction_applied) {
+    co_await update_snap_map(
+      log_entries,
+      txn);
+  }
 
   log_operation(std::move(log_entries),
-                std::nullopt,
+                req->updated_hit_set_history,
                 req->pg_trim_to,
                 req->version,
                 req->pg_committed_to,
-                !txn.empty(),
+                transaction_applied,
                 txn,
-                false);
+                async);
   DEBUGDPP("{} do_transaction", *this, *req);
 
   // Notify the scrubber that this transaction is in-flight before
@@ -1847,8 +1909,8 @@ void PG::log_operation(
                            roll_forward_to,
                            pg_committed_to,
                            txn,
-                           !txn.empty(),
-                           false);
+                           transaction_applied,
+                           async);
 }
 
 void PG::clear_repop_obc(
@@ -2192,7 +2254,10 @@ bool PG::is_degraded_or_backfilling_object(const hobject_t& soid) const {
     // This will not block the op and the object is async recovered later.
     if (peer_missing_entry != peering_state.get_peer_missing().end() &&
 	peer_missing_entry->second.get_items().count(soid)) {
-	return true;
+      if (peering_state.is_async_recovery_target(peer)) {
+	continue;
+      }
+      return true;
     }
     // Object is degraded if after last_backfill AND
     // we are backfilling it

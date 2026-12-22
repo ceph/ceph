@@ -501,6 +501,7 @@ void compare_and_write_test_data(rbd_image_t image, const char *cmp_data,
 
 class TestLibRBD : public ::testing::Test {
 public:
+  void test_break_lock(const char* expire_seconds);
 
   TestLibRBD() : m_pool_number() {
   }
@@ -11765,6 +11766,16 @@ TEST_F(TestLibRBD, ExclusiveLockTransient)
 
 TEST_F(TestLibRBD, BreakLock)
 {
+  test_break_lock(nullptr);
+}
+
+TEST_F(TestLibRBD, BreakLockWithExplicitExpiry)
+{
+  test_break_lock("60");
+}
+
+void TestLibRBD::test_break_lock(const char* expire_seconds)
+{
   REQUIRE_FEATURE(RBD_FEATURE_EXCLUSIVE_LOCK);
   REQUIRE(!is_rbd_pwl_enabled((CephContext *)_rados.cct()));
 
@@ -11784,10 +11795,14 @@ TEST_F(TestLibRBD, BreakLock)
   ASSERT_EQ(0, create_image(ioctx, name.c_str(), size, &order));
 
   rbd_image_t image, blocklist_image;
-  ASSERT_EQ(0, rbd_open(ioctx, name.c_str(), &image, NULL));
   ASSERT_EQ(0, rbd_open(blocklist_ioctx, name.c_str(), &blocklist_image, NULL));
-
-  ASSERT_EQ(0, rbd_metadata_set(image, "conf_rbd_blocklist_on_break_lock", "true"));
+  ASSERT_EQ(0, rbd_metadata_set(blocklist_image, "conf_rbd_blocklist_on_break_lock", "true"));
+  if (expire_seconds != nullptr) {
+    ASSERT_EQ(0, rbd_metadata_set(blocklist_image, "conf_rbd_blocklist_expire_seconds",
+                                  expire_seconds));
+  }
+  // The lock manager reads the blocklist settings when the image opens.
+  ASSERT_EQ(0, rbd_open(ioctx, name.c_str(), &image, NULL));
   ASSERT_EQ(0, rbd_lock_acquire(blocklist_image, RBD_LOCK_MODE_EXCLUSIVE));
 
   rbd_lock_mode_t lock_mode;

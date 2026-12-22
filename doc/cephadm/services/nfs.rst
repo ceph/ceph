@@ -4,6 +4,10 @@
 NFS Service
 ===========
 
+.. meta::
+   :description: Deploy NFS-Ganesha directly as the cephadm nfs service, set its specification for ID mapping, logging, RDMA, caching, colocation and TLS, and add ingress for high availability.
+   :ceph-page-type: procedure
+
 .. note:: Only the NFSv4 protocol is supported.
 
 The simplest way to manage NFS is via the ``ceph nfs cluster ...``
@@ -48,7 +52,7 @@ Alternatively, an NFS service can be applied using a YAML specification.
         - host1
         - host2
     networks:
-    - 1.2.3.4/24
+    - 1.2.3.0/24
     ip_addrs:
       host1: 10.0.0.100
       host2: 10.0.0.101
@@ -500,10 +504,13 @@ using the ``colocation_ports`` parameter:
       colocation_ports:
         - data_port: 3049
           monitoring_port: 9588
+          cluster_qos_port: 31312
         - data_port: 3050
           monitoring_port: 9589
+          cluster_qos_port: 31313
         - data_port: 3051
           monitoring_port: 9590
+          cluster_qos_port: 31314
 
 In this configuration, 4 daemons total are deployed (2 per host), distributed across
 ``host1`` and ``host2``:
@@ -528,30 +535,11 @@ In this configuration, 4 daemons total are deployed (2 per host), distributed ac
 Per-Host Colocation
 ~~~~~~~~~~~~~~~~~~~
 
-You can also use ``count_per_host`` to specify exactly how many daemons should
-run on each host:
-
-.. code-block:: yaml
-
-    service_type: nfs
-    service_id: mynfs
-    placement:
-      count_per_host: 3
-      hosts:
-        - host1
-        - host2
-        - host3
-    spec:
-      port: 2049
-      monitoring_port: 9587
-      colocation_ports:
-        - data_port: 3049
-          monitoring_port: 9588
-        - data_port: 4049
-          monitoring_port: 9589
-
-This will deploy exactly 3 NFS daemons on each of the 3 hosts (9 daemons total),
-with custom ports for the 2nd and 3rd daemons on each host.
+The NFS service does not accept ``count_per_host`` in its placement, and
+``ceph orch apply`` refuses a specification that sets it. To run more than one
+NFS daemon on each host, set ``count`` to the number of hosts multiplied by the
+number of daemons for each host, and list the ports of the additional daemons
+in ``colocation_ports``, as in the example above.
 
 TLS/SSL Example
 ---------------
@@ -568,7 +556,7 @@ Here's an example NFS service specification with TLS/SSL configuration:
     spec:
       port: 12345
       ssl: true
-      certificate_source: inline|reference|cephadm-signed
+      certificate_source: inline
       ssl_cert: |
         -----BEGIN CERTIFICATE-----
         (PEM cert contents here)
@@ -577,10 +565,10 @@ Here's an example NFS service specification with TLS/SSL configuration:
         -----BEGIN PRIVATE KEY-----
         (PEM key contents here)
         -----END PRIVATE KEY-----
-      ssl_ca_cert:
-        -----BEGIN PRIVATE KEY-----
-        (PEM key contents here)
-        -----END PRIVATE KEY-----
+      ssl_ca_cert: |
+        -----BEGIN CERTIFICATE-----
+        (PEM CA cert contents here)
+        -----END CERTIFICATE-----
       tls_ktls: true
       tls_debug: true
       tls_min_version: TLSv1.3
@@ -698,9 +686,9 @@ A few notes:
     :ref:`ingress-virtual-ip` for more information.
   * The *monitor_port* is used to access the haproxy load status
     page.  The user is ``admin`` by default, but can be modified
-    via an *admin* property in the spec.  If a password is not
-    specified via a *password* property in the spec, the auto-generated password
-    can be found with:
+    via a *monitor_user* property in the spec.  If a password is not
+    specified via a *monitor_password* property in the spec, the
+    auto-generated password can be found with:
 
     .. prompt:: bash #
 
@@ -804,6 +792,7 @@ For example:
       - host3
     spec:
       backend_service: nfs.foo
+      frontend_port: 2049
       monitor_port: 9049
       virtual_ip: 192.168.122.100/24
       enable_haproxy_protocol: true
@@ -819,7 +808,7 @@ For example:
       - host2
       - host3
     spec:
-      port: 2049
+      port: 12049
       enable_haproxy_protocol: true
 
 

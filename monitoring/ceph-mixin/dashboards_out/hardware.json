@@ -1635,7 +1635,7 @@
                "styles": [ ],
                "targets": [
                   {
-                     "expr": "ceph_hardware_status{hostname=~\"$hostname\",state!=\"Enabled\"}",
+                     "expr": "max by (hostname, category, component, state) (ceph_hardware_status{hostname=~\"$hostname\",state!=\"Enabled\"})",
                      "format": "table",
                      "instant": true,
                      "intervalFactor": 1,
@@ -1652,11 +1652,7 @@
                      "options": {
                         "excludeByName": {
                            "Time": true,
-                           "Value": true,
-                           "__name__": true,
-                           "cluster": true,
-                           "instance": true,
-                           "job": true
+                           "Value": true
                         },
                         "indexByName": {
                            "category": 1,

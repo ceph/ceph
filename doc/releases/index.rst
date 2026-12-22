@@ -120,6 +120,7 @@ receive bug fixes or backports.
 
 
 .. _Umbrella: umbrella
+.. _21.2.2: umbrella#v21-2-2-umbrella
 .. _21.2.1: umbrella#v21-2-1-umbrella
 .. _21.2.0: umbrella#v21-2-0-umbrella
 
@@ -130,6 +131,7 @@ receive bug fixes or backports.
 .. _20.2.3: tentacle#v20-2-3-tentacle
 .. _20.2.4: tentacle#v20-2-4-tentacle
 .. _20.2.5: tentacle#v20-2-5-tentacle
+.. _20.2.6: tentacle#v20-2-6-tentacle
 
 .. _Squid: squid
 .. _19.2.0: squid#v19-2-0-squid
@@ -140,6 +142,7 @@ receive bug fixes or backports.
 .. _19.2.5: squid#v19-2-5-squid
 .. _19.2.6: squid#v19-2-6-squid
 .. _19.2.7: squid#v19-2-7-squid
+.. _19.2.8: squid#v19-2-8-squid
 
 .. _Reef: reef
 .. _18.2.0: reef#v18-2-0-reef

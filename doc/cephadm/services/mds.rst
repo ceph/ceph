@@ -2,6 +2,10 @@
 MDS Service
 ===========
 
+.. meta::
+   :description: Deploy MDS daemons for CephFS: create a volume with a placement through ceph fs volume create, or apply an MDS service specification with ceph orch apply.
+   :ceph-page-type: procedure
+
 
 .. _orchestrator-cli-cephfs:
 

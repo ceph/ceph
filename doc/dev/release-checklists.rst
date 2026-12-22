@@ -43,11 +43,6 @@ Github Actions
 
 - [x] ``.github/workflows/*.yml`` add release branch to pull_request_target trigger
 
-Scripts
-~~~~~~~
-
-- [x] src/script/ceph-release-notes (up to X)
-
 Misc
 ~~~~
 - [x] update src/ceph-volume/ceph_volume/__init__.py (`__release__`)
@@ -144,6 +139,7 @@ After dev freeze
 ================
 
 - [ ] create branch for new release
+- [ ] in the same step as the creation of the branch, on ``main``, run ``git rm --ignore-unmatch 'ReleaseNotes/next/*.yaml' 'ReleaseNotes/next/*.yml'`` and commit. These notes belong to the new release branch. See :ref:`dev-release-notes` for a late deletion.
 - [ ] open the Branch Protection settings of the Ceph repo.  Duplicate settings to the new release branch.
 - [ ] create vX.3.0 annotated tag on ``main`` so upgrades from new release to main are not wrongly considered downgrades.
 - [ ] remove ``doc/releases/*.rst``. This should leave behind ``doc/releases/releases.yml`` which is used for doc building purposes. See also commit 33d63c3 ("doc: remove release notes for release branch") for details.
@@ -167,6 +163,9 @@ First stable release
 ====================
 
 - [ ] src/ceph_release: change type `stable`
+- [ ] make sure that the tag commit has ``ReleaseNotes/release/vX.2.0.yaml``, and no note file and no ``prelude.yaml`` in ``ReleaseNotes/next/``. The step that makes the tag commit runs ``ReleaseNotes/generate-release-doc.py release vX.2.0``. See :ref:`dev-release-notes`.
+- [ ] after the tag, in one pull request to ``main``: copy ``ReleaseNotes/release/vX.2.0.yaml`` with ``ReleaseNotes/generate-release-doc.py import vX.2.0``, make ``ReleaseNotes/changelog/vX.2.0.yaml`` from git and the GitHub API with ``ReleaseNotes/generate-release-doc.py changelog vX.2.0`` (set ``GITHUB_TOKEN``), and add ``.. ceph-release-notes:: vX.2.0`` to ``doc/releases/<name>.rst``. See :ref:`dev-release-notes`.
+- [ ] in the branch of that pull request, make the e-mail text and the blog Markdown with ``generate ReleaseNotes/release/vX.2.0.yaml``. They show the changelog as the last section. See :ref:`dev-release-notes`.
 - [ ] generate new object corpus for encoding/decoding tests - see :doc:`corpus`
 - [ ] src/cephadm/cephadmlib/constants.py: update `LATEST_STABLE_RELEASE`
 - [ ] src/cephadm/cephadmlib/constants.py: set DEFAULT_IMAGE 'quay.io/ceph/ceph:vX' (e.g. v21 for Umbrella)

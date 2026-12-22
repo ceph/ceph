@@ -636,7 +636,7 @@ local g = import 'grafonnet/grafana.libsonnet';
           },
         )
         .addTarget($.addTargetSchema(
-          'ceph_hardware_status{hostname=~"$hostname",state!="Enabled"}',
+          'max by (hostname, category, component, state) (ceph_hardware_status{hostname=~"$hostname",state!="Enabled"})',
           legendFormat='',
           instant=true
         ) + { format: 'table' })
@@ -647,10 +647,6 @@ local g = import 'grafonnet/grafana.libsonnet';
               excludeByName: {
                 Time: true,
                 Value: true,
-                __name__: true,
-                cluster: true,
-                job: true,
-                instance: true,
               },
               indexByName: {
                 hostname: 0,

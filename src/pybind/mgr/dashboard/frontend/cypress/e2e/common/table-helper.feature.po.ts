@@ -28,6 +28,15 @@ When('I expand the row {string}', (row: string) => {
     .click();
 });
 
+// Opens the resource page of the row whose link text contains the given name
+When('I open the resource page of the row {string}', (row: string) => {
+  cy.contains('[cdstablerow] [cdstabledata]', row)
+    .parent('[cdstablerow]')
+    .find('[cdstabledata] a, [cdstabledata] [cdslink]')
+    .contains(row)
+    .click();
+});
+
 /**
  * Selects any row on the datatable if it matches the given name
  */

@@ -4,6 +4,10 @@
  RBD with Ceph-CSI
 ===================
 
+.. meta::
+   :description: Prepare Ceph for the Ceph-CSI RBD driver in Kubernetes: create and initialize a pool, create a CephX user, define a StorageClass, and see which features the driver supports.
+   :ceph-page-type: procedure
+
 The RBD driver (``rbd.csi.ceph.com``) provisions
 :ref:`Ceph Block Device<ceph_block_device>` images and maps them on
 the nodes that run the workloads which consume them. Volumes may be

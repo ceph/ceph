@@ -1,0 +1,10 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          Fixed a bug in same-account evaluation of bucket policy statements that
+          allow the account principal. Users and roles in that account now require a
+          corresponding allow from identity policy to match AWS behavior. The evaluation
+          of bucket policy against user or role principals is unchanged and still does
+          not require identity policy.

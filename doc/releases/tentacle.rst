@@ -18,6 +18,28 @@ Tentacle is the 20th stable release of Ceph.
    when it shipped -- v19.2.6 postdates v20.2.3, so v19.2.6 to v20.2.3 was never
    a tested combination.
 
+v20.2.6 Tentacle
+================
+
+This is the sixth minor release in the Tentacle series. We recommend that all users update to this release.
+
+Release Date
+------------
+
+December 21, 2026
+
+Notable Changes
+---------------
+
+* RGW: This release contains a fix for a vulnerability in Swift TempURLs in which a user with a write grant could read another user's objects by adding an ``X-Copy-From`` header. For this to work both URLs needed to be created with ``radosgw-admin`` and share the anonymous tenant. No admin actions are needed beyond the upgrade. See `GHSA-hx7p-2crw-hxhc <https://github.com/ceph/ceph/security/advisories/GHSA-hx7p-2crw-hxhc>`_.
+* This release also contains RPM packaging changes: ``ceph.spec.in`` no longer supports RHEL 8.
+
+Changelog
+---------
+
+* ceph.spec.in: drop RHEL 8 support and use pkgconfig() when possible (`pr#75345 <https://github.com/ceph/ceph/pull/75345>`_, Kefu Chai)
+* rgw: disallow temp urls to be used with x-copy-from headers (`pr#75403 <https://github.com/ceph/ceph/pull/75403>`_, J. Eric Ivancich)
+
 v20.2.5 Tentacle
 ================
 

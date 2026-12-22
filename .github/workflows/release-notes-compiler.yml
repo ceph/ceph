@@ -1,0 +1,212 @@
+---
+name: "Check release notes"
+on:
+  pull_request_target:
+    branches:
+      - main
+      - vampire
+      - umbrella
+      - tentacle
+      - squid
+    types:
+      - opened
+      - synchronize
+      - reopened
+    paths:
+      - 'ReleaseNotes/**'
+      - 'PendingReleaseNotes'
+      - 'doc/_ext/ceph_release_notes.py'
+permissions:
+  contents: read
+  pull-requests: read
+# "shell: bash" runs each script with "bash --noprofile --norc -eo pipefail".
+# Without it, a failed command in a pipe does not stop the script.
+defaults:
+  run:
+    shell: bash
+jobs:
+  check-release-notes:
+    # SECURITY: this job never runs a file of the pull request. It runs the
+    # script and the requirements.txt of the base branch. The note files of
+    # the pull request are only data for that script. Do not add a step that
+    # runs a file of the "pr" checkout, and do not give a secret to a step.
+    name: "Check release notes"
+    runs-on: ubuntu-latest
+    if: github.repository == 'ceph/ceph'
+    timeout-minutes: 10
+    steps:
+      # GitHub makes the merge commit of the pull request into its base
+      # branch after some time. "mergeable" is null until then. After a
+      # push, GitHub can still give the merge commit of an earlier head for
+      # some time. Thus parent 2 of the merge commit must be the head.
+      - name: Find the merge commit
+        id: merge
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          found=no
+          for attempt in 1 2 3 4 5 6 7 8 9 10 11 12; do
+            info=$(gh api "repos/$REPO/pulls/$PR_NUMBER" \
+                     --jq '"\(.mergeable) \(.merge_commit_sha) \(.head.sha)"')
+            read -r mergeable merge head <<< "$info"
+            if [ "$mergeable" = false ]; then
+              echo "::error::The pull request has a merge conflict." \
+                   "Rebase it. The check runs at the next push."
+              exit 1
+            fi
+            if [ "$mergeable" = true ]; then
+              for sha in "$merge" "$head"; do
+                if ! [[ "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+                  echo "::error::GitHub gave a commit ID that is not valid: $sha"
+                  exit 1
+                fi
+              done
+              parent=$(gh api "repos/$REPO/commits/$merge" --jq '.parents[1].sha')
+              if [ "$parent" = "$head" ]; then
+                found=yes
+                break
+              fi
+            fi
+            [ "$attempt" = 12 ] || sleep 5
+          done
+          if [ "$found" != yes ]; then
+            echo "::error::GitHub did not make the merge commit. Run the job again."
+            exit 1
+          fi
+          echo "merge=$merge" >> "$GITHUB_OUTPUT"
+          echo "head=$head" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout the note files of the merge commit
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ steps.merge.outputs.merge }}
+          path: pr
+          fetch-depth: 2
+          persist-credentials: false
+          sparse-checkout: |
+            /ReleaseNotes/next/
+            /ReleaseNotes/release/
+            /ReleaseNotes/changelog/
+            /ReleaseNotes/sections.yaml
+            /PendingReleaseNotes
+          sparse-checkout-cone-mode: false
+
+      # Parent 1 of the merge commit is the base branch. Parent 2 is the
+      # head of the pull request.
+      - name: Find the format of the base branch
+        id: format
+        working-directory: pr
+        env:
+          HEAD_SHA: ${{ steps.merge.outputs.head }}
+        run: |
+          if [ "$(git rev-parse HEAD^2)" != "$HEAD_SHA" ]; then
+            echo "::error::The merge commit is not the merge of the head" \
+                 "of the pull request. Run the job again."
+            exit 1
+          fi
+          # The sparse checkout does not show a symbolic link that replaces a
+          # directory of its list. Thus read the tree of the merge commit.
+          links=$(git ls-tree -r HEAD -- ReleaseNotes PendingReleaseNotes |
+                    awk -F '\t' '$1 ~ /^120000 / { print $2 }')
+          if [ -n "$links" ]; then
+            while IFS= read -r link; do
+              echo "::error file=$link::A symbolic link is not permitted here."
+            done <<< "$links"
+            exit 1
+          fi
+          script=ReleaseNotes/generate-release-doc.py
+          if [ -n "$(git ls-tree HEAD^1 -- "$script")" ]; then
+            format=new
+          elif [ -n "$(git ls-tree HEAD -- "$script")" ]; then
+            format=added
+          else
+            format=old
+          fi
+          echo "format=$format" >> "$GITHUB_OUTPUT"
+          echo "sha=$(git rev-parse HEAD^1)" >> "$GITHUB_OUTPUT"
+          if [ "$format" = new ]; then
+            status=0
+            git diff-tree -r --quiet HEAD^1 HEAD -- "$script" \
+              ReleaseNotes/requirements.txt 'ReleaseNotes/test_*.py' \
+              ReleaseNotes/tox/tox.ini ReleaseNotes/CMakeLists.txt \
+              doc/_ext/ceph_release_notes.py || status=$?
+            if [ "$status" = 1 ]; then
+              echo "::notice::This pull request changes the release notes script," \
+                   "its tests, its requirements or the Sphinx extension" \
+                   "doc/_ext/ceph_release_notes.py. This job checks the note files" \
+                   "with the script of the base branch and runs no unit test." \
+                   "Jenkins make check runs the unit tests with the code of the" \
+                   "pull request. See doc/dev/release-notes.rst."
+            elif [ "$status" != 0 ]; then
+              exit "$status"
+            fi
+          fi
+
+      - name: Check a base branch without the release notes script
+        if: steps.format.outputs.format != 'new'
+        working-directory: pr
+        env:
+          FORMAT: ${{ steps.format.outputs.format }}
+        run: |
+          if [ "$FORMAT" = old ] && [ -d ReleaseNotes/next ]; then
+            notes=$(find ReleaseNotes/next -type f \( -name '*.yaml' -o -name '*.yml' \))
+            if [ -n "$notes" ]; then
+              while IFS= read -r note; do
+                echo "::error file=$note::The base branch uses PendingReleaseNotes." \
+                     "Do not add a note file. Add the note to PendingReleaseNotes." \
+                     "See \"Backports\" in doc/dev/release-notes.rst."
+              done <<< "$notes"
+              exit 1
+            fi
+          fi
+          if [ "$FORMAT" = added ]; then
+            echo "::notice::The base branch has no ReleaseNotes/generate-release-doc.py," \
+                 "so this job runs no check. Run 'tox -c ReleaseNotes/tox/tox.ini'" \
+                 "before you push. Jenkins make check runs it only on a branch with" \
+                 "ReleaseNotes/CMakeLists.txt and Python 3.10 or later."
+          else
+            echo "::notice::The base branch has no ReleaseNotes/generate-release-doc.py," \
+                 "so this job runs no check."
+          fi
+
+      - name: Checkout the release notes script of the base branch
+        if: steps.format.outputs.format == 'new'
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ steps.format.outputs.sha }}
+          path: base
+          fetch-depth: 1
+          persist-credentials: false
+          sparse-checkout: |
+            /ReleaseNotes/generate-release-doc.py
+            /ReleaseNotes/requirements.txt
+          sparse-checkout-cone-mode: false
+
+      - name: Set up Python
+        if: steps.format.outputs.format == 'new'
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.12'
+
+      # The script reads the section list, the note files, the merged note
+      # files and the changelog files of the merge commit. "check" with the
+      # directory options applies the rules of each directory: it refuses
+      # an unexpected file. A branch without a release directory or a
+      # changelog directory passes.
+      - name: Check the note files
+        if: steps.format.outputs.format == 'new'
+        run: |
+          if [ -e pr/PendingReleaseNotes ]; then
+            echo "::error file=PendingReleaseNotes::Do not add PendingReleaseNotes." \
+                 "Add a note file to ReleaseNotes/next/. See doc/dev/release-notes.rst."
+            exit 1
+          fi
+          python -m pip install -r base/ReleaseNotes/requirements.txt
+          script=base/ReleaseNotes/generate-release-doc.py
+          sections=pr/ReleaseNotes/sections.yaml
+          python "$script" check --sections "$sections" \
+            --source-dir pr/ReleaseNotes/next \
+            --release-dir pr/ReleaseNotes/release \
+            --changelog-dir pr/ReleaseNotes/changelog

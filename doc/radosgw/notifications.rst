@@ -447,7 +447,7 @@ Request parameters:
         "Effect": "Allow",
         "Principal": {"AWS": ["arn:aws:iam::usfolks:user/fred:subuser"]},
         "Action": ["sns:GetTopicAttributes","sns:Publish"],
-        "Resource": ["arn:aws:sns:default::mytopic"],
+        "Resource": ["arn:aws:sns:default::mytopic"]
       }]
     }
 
@@ -859,8 +859,6 @@ Valid ``AttributeName`` that can be passed:
 - ``mechanism``: May be provided together with ``user``/``password`` (default: ``PLAIN``)
 - ``kafka-ack-level``: No end2end acknowledgement is required. Messages may persist in the
   broker before being delivered to their final destinations.
-- ``kafka-brokers``: Set endpoint with broker(s) as a comma-separated list of
-  ``host`` or ``host:port`` (default port 9092).
 - ``user-name``: User name to use when connecting to the Kafka broker.
 - ``password``: Password to use when connecting to the Kafka broker.
 - ``ssl-certificate-location``: Path to a PEM-encoded client certificate for mTLS

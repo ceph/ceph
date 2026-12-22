@@ -4,6 +4,10 @@
 Elasticsearch Sync Module
 =========================
 
+.. meta::
+   :description: The deprecated RGW Elasticsearch sync module: its tier type settings, the object metadata it indexes, and the bucket requests for metadata search and custom metadata fields.
+   :ceph-page-type: reference
+
 .. deprecated:: Vampire
      The Elasticsearch module will be removed in the X release. (The
      W and X releases after Vampire are unnamed as of this note.)
