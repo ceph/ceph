@@ -497,6 +497,8 @@ std::shared_ptr<rocksdb::Cache> RocksDBStore::create_block_cache(
   auto shard_bits = cct->_conf->rocksdb_cache_shard_bits;
   if (cache_type == "binned_lru") {
     cache = rocksdb_cache::NewBinnedLRUCache(cct, name, cache_size, shard_bits, false, cache_prio_high);
+  } else if (cache_type == "binned_2q") {
+    cache = rocksdb_cache::NewBinned2QCache(cct, name, cache_size, shard_bits, false, cache_prio_high);
   } else if (cache_type == "lru") {
     cache = rocksdb::NewLRUCache(cache_size, shard_bits);
   } else if (cache_type == "clock") {
