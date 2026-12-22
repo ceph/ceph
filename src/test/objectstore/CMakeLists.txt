@@ -1,3 +1,13 @@
+# unittest_binned_2q_cache
+add_executable(unittest_binned_2q_cache
+  test_binned_2q_cache.cc
+  $<TARGET_OBJECTS:unit-main>
+  )
+add_ceph_unittest(unittest_binned_2q_cache)
+target_link_libraries(unittest_binned_2q_cache
+  global kv
+  RocksDB::RocksDB)
+
 add_executable(ceph_perf_objectstore 
   ObjectStoreTransactionBenchmark.cc)
 target_link_libraries(ceph_perf_objectstore os osdc global ${UNITTEST_LIBS})
