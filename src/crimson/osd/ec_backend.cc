@@ -3,7 +3,6 @@
 #include "crimson/osd/pg.h"
 #include "crimson/osd/shard_services.h"
 #include "ec_backend.h"
-#include "ec_read_reply.h"
 #include "include/Context.h"
 
 #include "osd/PGTransaction.h"
@@ -658,7 +657,9 @@ ECBackend::handle_rep_read_reply(ECSubReadReply& mop)
     return ll_read_ierrorator::now();
   }
   auto& rop = read_pipeline.tid_to_read_map.at(mop.tid);
-  merge_ec_sub_read_reply(sinfo, mop, rop.to_read, rop.complete, dpp);
+  merge_sub_read_reply(
+    sinfo, read_pipeline.get_parent()->get_pool().supports_omap(), mop,
+    rop.to_read, rop.complete, rop.debug_log, &dpp);
   {
     auto it = read_pipeline.shard_to_read_map.find(from);
     assert(it != std::end(read_pipeline.shard_to_read_map));

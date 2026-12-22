@@ -776,7 +776,6 @@ void ECBackend::handle_sub_read_reply(
     pg_shard_t from,
     ECSubReadReply &op,
     const ZTracer::Trace &trace) {
-  auto from_rel_shard = sinfo.get_rel_shard(from.shard);
   trace.event("ec sub read reply");
   dout(10) << __func__ << ": reply " << op << dendl;
   map<ceph_tid_t, ReadOp>::iterator iter = read_pipeline.tid_to_read_map.
@@ -802,32 +801,6 @@ void ECBackend::handle_sub_read_reply(
       }
     }
   }
-  for (auto &&[hoid, offset_buffer_map]: op.buffers_read) {
-    ceph_assert(!op.errors.contains(hoid));
-    // If attribute error we better not have sent a buffer
-    if (!rop.to_read.contains(hoid)) {
-      rop.debug_log.emplace_back(ECUtil::CANCELLED, op.from);
-
-      // We canceled this read! @see filter_read_op
-      dout(20) << __func__ << " to_read skipping" << dendl;
-      continue;
-    }
-
-    if (!rop.complete.contains(hoid)) {
-      rop.complete.emplace(hoid, &sinfo);
-    }
-
-    auto &buffers_read = rop.complete.at(hoid).buffers_read;
-    for (auto &&[offset, buffer_list]: offset_buffer_map) {
-      buffers_read.insert_in_shard(sinfo.get_rel_shard(from_rel_shard), offset, buffer_list);
-    }
-    rop.debug_log.emplace_back(ECUtil::READ_DONE, op.from, buffers_read);
-
-    // zero length reads may need to be zero padded during recovery
-    if (!buffers_read.contains_shard(from_rel_shard)) {
-      rop.complete.at(hoid).zero_length_reads.insert(from_rel_shard);
-    }
-  }
   // only cross zone reads in tracked
   if (rop.cross_zone_read_dispatch_time.contains(from)) {
     uint64_t recv_bytes = 0;
@@ -844,92 +817,9 @@ void ECBackend::handle_sub_read_reply(
                                        lat.to_nsec(), recv_bytes);
     }
   }
-  for (auto &&[hoid, req]: rop.to_read) {
-    if (!rop.complete.contains(hoid)) {
-      rop.complete.emplace(hoid, &sinfo);
-    }
-    auto &complete = rop.complete.at(hoid);
-    if (!req.shard_reads.contains(from_rel_shard)) {
-      continue;
-    }
-    const shard_read_t &read = req.shard_reads.at(from_rel_shard);
-    if (!complete.errors.contains(from)) {
-      dout(20) << __func__ <<" read:" << read << dendl;
-      complete.processed_read_requests[from_rel_shard].union_of(read.extents);
-    }
-  }
-  for (auto &&[hoid, attr]: op.attrs_read) {
-    ceph_assert(!op.errors.contains(hoid));
-    // if read error better not have sent an attribute
-    if (!rop.to_read.contains(hoid)) {
-      // We canceled this read! @see filter_read_op
-      dout(20) << __func__ << " to_read skipping" << dendl;
-      continue;
-    }
-    if (!rop.complete.contains(hoid)) {
-      rop.complete.emplace(hoid, &sinfo);
-    }
-    rop.complete.at(hoid).attrs.emplace();
-    (*(rop.complete.at(hoid).attrs)).swap(attr);
-  }
-  if (get_parent()->get_pool().supports_omap()) {
-    for (auto &&[hoid, header]: op.omap_headers_read) {
-      ceph_assert(!op.errors.contains(hoid));
-      // if read error better not have sent an attribute
-      if (!rop.to_read.contains(hoid)) {
-        // We canceled this read! @see filter_read_op
-        dout(20) << __func__ << " to_read skipping" << dendl;
-        continue;
-      }
-      if (!rop.complete.contains(hoid)) {
-        rop.complete.emplace(hoid, &sinfo);
-      }
-      rop.complete.at(hoid).omap_header.emplace();
-      (*(rop.complete.at(hoid).omap_header)).swap(header);
-    }
-    for (auto &&[hoid, entries]: op.omap_entries_read) {
-      ceph_assert(!op.errors.contains(hoid));
-      // if read error better not have sent any entries
-      if (!rop.to_read.contains(hoid)) {
-        // We canceled this read! @see filter_read_op
-        dout(20) << __func__ << " to_read skipping" << dendl;
-        continue;
-      }
-      if (!rop.complete.contains(hoid)) {
-        rop.complete.emplace(hoid, &sinfo);
-      }
-      rop.complete.at(hoid).omap_entries.emplace();
-      (*(rop.complete.at(hoid).omap_entries)).swap(entries);
-    }
-    for (auto &&[hoid, omap_complete]: op.omaps_complete) {
-      ceph_assert(!op.errors.contains(hoid));
-      // if read error better not have sent any entries
-      if (!rop.to_read.contains(hoid)) {
-        // We canceled this read! @see filter_read_op
-        dout(20) << __func__ << " to_read skipping" << dendl;
-        continue;
-      }
-      if (!rop.complete.contains(hoid)) {
-        rop.complete.emplace(hoid, &sinfo);
-      }
-      rop.complete.at(hoid).omap_complete = omap_complete;
-    }
-  }
-  for (auto &&[hoid, err]: op.errors) {
-    if (!rop.complete.contains(hoid)) {
-      rop.complete.emplace(hoid, &sinfo);
-    }
-    auto &complete = rop.complete.at(hoid);
-    complete.errors.emplace(from, err);
-    rop.debug_log.emplace_back(ECUtil::ERROR, op.from, complete.buffers_read);
-    complete.buffers_read.erase_shard(from_rel_shard);
-    complete.processed_read_requests.erase(from_rel_shard);
-    // If there was an error for non-zero data on this shard, then we must also
-    // ignore all zeros, or minimum_to_decode may conclude that it has enough
-    // shards available.
-    rop.to_read.at(hoid).zeros_for_decode.erase(from_rel_shard);
-    dout(20) << __func__ << " shard=" << from << " error=" << err << dendl;
-  }
+  merge_sub_read_reply(
+    sinfo, get_parent()->get_pool().supports_omap(), op, rop.to_read,
+    rop.complete, rop.debug_log, get_parent()->get_dpp());
 
   map<pg_shard_t, set<ceph_tid_t>>::iterator siter =
     read_pipeline.shard_to_read_map.find(from);

@@ -53,6 +53,7 @@ typedef crimson::osd::ObjectContextRef ObjectContextRef;
 struct ECBackend;
 struct ECSubWrite;
 struct ECSubRead;
+struct ECSubReadReply;
 struct PGLog;
 struct RecoveryMessages;
 
@@ -357,6 +358,23 @@ struct ECCommon {
           << ", debug_log=" << debug_log << ")";
     }
   };
+
+  /**
+   * Fold one shard's reply to an EC sub-read into the results of its read
+   * op: the buffers read, the extents read, the attrs, the omap and the
+   * errors. The caller then decides whether the op has what it needs to
+   * complete. Shared by the classic and the crimson OSD, so that their
+   * reply handlers cannot drift apart. Defined in ECReadReply.cc, which
+   * needs nothing else from ECCommon.cc.
+   */
+  static void merge_sub_read_reply(
+    const ECUtil::stripe_info_t &sinfo,
+    bool supports_omap,
+    ECSubReadReply &reply,
+    std::map<hobject_t, read_request_t> &to_read,
+    std::map<hobject_t, read_result_t> &complete,
+    std::list<ECUtil::log_entry_t> &debug_log,
+    const DoutPrefixProvider *dpp);
 
   struct ReadPipeline {
     void objects_read_and_reconstruct(
