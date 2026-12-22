@@ -729,9 +729,36 @@ It is allowed to be any complete path hierarchy between ``/`` and the
 ``EXPORT {path}``. (i.e. if ``EXPORT { Path }`` parameter is ``/foo/bar``
 then ``cmount_path`` could be ``/``, ``/foo`` or ``/foo/bar``).
 
+If not specified, ``cmount_path`` defaults to the export's own ``path``, so the
+export gets a CephFS client of its own, mounted at and with CephX credentials
+restricted to that path.
+
 .. note:: If this and the other ``EXPORT { FSAL {} }`` options are the same
           between multiple exports, those exports will share a single
-          CephFS client. If not specified, the default is ``/``.
+          CephFS client.
+
+.. warning:: A shared CephFS client can read and write everything below its
+             ``cmount_path``, and NFS-Ganesha does not subtree check the file
+             handles that NFS clients send it. An NFS client allowed on any one
+             of the exports sharing a client can therefore reach the data of
+             every other export sharing it. Only set ``cmount_path`` to a
+             directory that the NFS clients of all the exports sharing it are
+             trusted with, and do not set it to ``/`` unless those clients are
+             trusted with the whole file system.
+
+An export that already shares a client keeps it, so narrowing one is a
+deliberate step: take the export's definition from ``ceph nfs export info``,
+set ``cmount_path`` to the export's own ``path``, delete the ``user_id`` line,
+and feed the result back to ``ceph nfs export apply``. The ``user_id`` has to
+go because it names the client being left behind; the new one is derived from
+the new ``cmount_path``. An export whose ``path`` is moved to a directory its
+client cannot serve is given one of its own at the new path for the same
+reason, so delete the ``cmount_path`` line as well when moving a ``path``:
+kept, it still names the client of the directory being left, and the export
+is refused as being outside its own mount. Giving an export a different
+identity restarts the NFS service of the cluster, which briefly interrupts
+every export it serves, and leaves the CephX user of the client it moved off
+behind; remove it with ``ceph auth rm`` once no export names it.
 
 ``<transports>`` is optional. List of NFS transport protocols. Valid values are
 ``TCP``, ``UDP``, and ``RDMA``. Multiple values may be passed (e.g.

@@ -257,6 +257,26 @@
   requests. The new ``bdev_sort_io`` option controls this: ``auto`` (the
   default) sorts on rotational devices only, and ``on`` or ``off`` force it
   for every device.
+* NFS: A CephFS export now gets a libcephfs client of its own. ``cmount_path``
+  defaults to the export's own ``path`` rather than to ``/``, so the client is
+  mounted at that path and its CephX credentials are restricted to it. Exports
+  still share one client when they are given the same ``cmount_path``
+  explicitly, which is also how an export joins the client pool of a cluster
+  deployed with ``clients_per_pool``. Note that a shared client can read and
+  write everything below its ``cmount_path`` and that NFS-Ganesha does not
+  subtree check the file handles NFS clients send it, so an NFS client allowed
+  on any one of the exports sharing a client can reach the data of every other
+  export sharing it. Existing exports keep the ``cmount_path`` they were
+  created with, ``/`` included, when they are updated. Two updates are the
+  exception and do move an export onto a client of its own: one that moves its
+  ``path`` out from under the client it mounts on, and the first update of an
+  export old enough to carry no ``cmount_path`` at all. Both give the export a
+  new CephX identity and restart the cluster's NFS service, so plan such an
+  update rather than letting it happen in passing. The CephX user of the
+  client the export moved off is left behind, as other exports may still be
+  using it; remove it with ``ceph auth rm`` once none of them names it. A
+  cluster deployed with ``clients_per_pool`` likewise provisions its pool only
+  once an export asks for a shared ``cmount_path``.
 
 >=21.0.0
 * CephFS: The ``fs subvolumegroup create`` command now supports the
