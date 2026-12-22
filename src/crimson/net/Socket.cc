@@ -366,11 +366,31 @@ ShardedServerSocket::ShardedServerSocket(
     seastar::shard_id sid,
     bool dispatch_only_on_primary_sid,
     bool listen_on_primary_only,
+    std::optional<seastar::shard_id> fixed_sid,
     construct_tag)
   : primary_sid{sid},
     dispatch_only_on_primary_sid{dispatch_only_on_primary_sid},
-    listen_on_primary_only{listen_on_primary_only}
+    listen_on_primary_only{listen_on_primary_only},
+    fixed_sid{fixed_sid}
 {
+}
+
+bool ShardedServerSocket::listens_on_this_shard() const
+{
+  if (listen_on_primary_only) {
+    // a per-reactor messenger: #0 owns the kernel listening socket, and
+    // primary_sid accepts the connections this messenger started.
+    return seastar::this_shard_id() == 0 ||
+           seastar::this_shard_id() == primary_sid;
+  }
+  if (!fixed_sid || dispatch_only_on_primary_sid) {
+    return true;
+  }
+  // With seastar's posix stack (no SO_REUSEPORT), the kernel listening
+  // socket is owned by #0, which accepts and hands the sockets over to
+  // the fixed target shard. Other shards would never receive a socket.
+  return seastar::this_shard_id() == 0 ||
+         seastar::this_shard_id() == *fixed_sid;
 }
 
 ShardedServerSocket::~ShardedServerSocket()
@@ -391,11 +411,12 @@ ShardedServerSocket::listen(entity_addr_t addr)
       ss.listener.reset();
     }
     ss.listen_addr = addr;
+    assert(ss.listens_on_this_shard());
     seastar::socket_address s_addr(addr.in4_addr());
     seastar::listen_options lo;
     lo.reuse_address = true;
-    if (ss.dispatch_only_on_primary_sid) {
-      lo.set_fixed_cpu(ss.primary_sid);
+    if (ss.fixed_sid) {
+      lo.set_fixed_cpu(*ss.fixed_sid);
     }
     ss.listener = seastar::listen(s_addr, lo);
   };
@@ -403,19 +424,30 @@ ShardedServerSocket::listen(entity_addr_t addr)
   // also registers on its own reactor so accepted connections are handed
   // there. Listening on every reactor races the other messengers and
   // exhausts ms_bind_port_min..max.
-  seastar::future<> bound = seastar::now();
+  //
+  // The one shard that listens besides #0, unless all of them do (see
+  // listens_on_this_shard()). A listener with a fixed target shard is
+  // bound by a port scan too: a port found taken then costs a call to
+  // these two shards, not to all of them.
+  std::optional<seastar::shard_id> other_sid;
   if (listen_on_primary_only) {
     ceph_assert_always(dispatch_only_on_primary_sid);
-    if (primary_sid == 0) {
-      bound = this->container().invoke_on(0, bind_on_shard);
-    } else {
-      bound = seastar::when_all_succeed(
-        this->container().invoke_on(0, bind_on_shard),
-        this->container().invoke_on(primary_sid, bind_on_shard)
-      ).discard_result();
-    }
-  } else {
+    other_sid = primary_sid;
+  } else if (fixed_sid && !dispatch_only_on_primary_sid) {
+    other_sid = *fixed_sid;
+    // not necessarily one of the two: for this shard's logs
+    listen_addr = addr;
+  }
+  seastar::future<> bound = seastar::now();
+  if (!other_sid) {
     bound = this->container().invoke_on_all(bind_on_shard);
+  } else if (*other_sid == 0) {
+    bound = this->container().invoke_on(0, bind_on_shard);
+  } else {
+    bound = seastar::when_all_succeed(
+      this->container().invoke_on(0, bind_on_shard),
+      this->container().invoke_on(*other_sid, bind_on_shard)
+    ).discard_result();
   }
   return bound.then([] {
     return listen_ertr::now();
@@ -441,9 +473,7 @@ ShardedServerSocket::accept(accept_func_t &&_fn_accept)
   ceph_assert_always(seastar::this_shard_id() == primary_sid);
   logger().debug("ShardedServerSocket({})::accept()...", listen_addr);
   return this->container().invoke_on_all([_fn_accept](auto &ss) {
-    if (ss.listen_on_primary_only &&
-        seastar::this_shard_id() != 0 &&
-        seastar::this_shard_id() != ss.primary_sid) {
+    if (!ss.listens_on_this_shard()) {
       return;
     }
     assert(ss.listener);
@@ -456,9 +486,9 @@ ShardedServerSocket::accept(accept_func_t &&_fn_accept)
         return ss.listener->accept(
         ).then([&ss](seastar::accept_result accept_result) {
 #ifndef NDEBUG
-          if (ss.dispatch_only_on_primary_sid) {
+          if (ss.fixed_sid) {
             // see seastar::listen_options::set_fixed_cpu()
-            ceph_assert_always(seastar::this_shard_id() == ss.primary_sid);
+            ceph_assert_always(seastar::this_shard_id() == *ss.fixed_sid);
           }
 #endif
           auto [socket, paddr] = std::move(accept_result);
@@ -544,14 +574,36 @@ seastar::future<ShardedServerSocket*>
 ShardedServerSocket::create(bool dispatch_only_on_this_shard,
                              bool listen_on_primary_only)
 {
+  return do_create(
+      dispatch_only_on_this_shard,
+      listen_on_primary_only,
+      dispatch_only_on_this_shard
+        ? std::make_optional(seastar::this_shard_id())
+        : std::nullopt);
+}
+
+seastar::future<ShardedServerSocket*>
+ShardedServerSocket::create_fixed(seastar::shard_id target_sid)
+{
+  ceph_assert_always(target_sid < seastar::this_smp_shard_count());
+  return do_create(false, false, target_sid);
+}
+
+seastar::future<ShardedServerSocket*>
+ShardedServerSocket::do_create(
+    bool dispatch_only_on_this_shard,
+    bool listen_on_primary_only,
+    std::optional<seastar::shard_id> fixed_sid)
+{
   auto primary_sid = seastar::this_shard_id();
   // start the sharded service: we should only construct/stop shards on #0
-  return seastar::smp::submit_to(0, [primary_sid, dispatch_only_on_this_shard,
-                                     listen_on_primary_only] {
+  return seastar::smp::submit_to(0,
+      [primary_sid, dispatch_only_on_this_shard,
+       listen_on_primary_only, fixed_sid] {
     auto service = std::make_unique<sharded_service_t>();
     return service->start(
         primary_sid, dispatch_only_on_this_shard, listen_on_primary_only,
-        construct_tag{}
+        fixed_sid, construct_tag{}
     ).then([service = std::move(service)]() mutable {
       auto p_shard = service.get();
       p_shard->local().service = std::move(service);
