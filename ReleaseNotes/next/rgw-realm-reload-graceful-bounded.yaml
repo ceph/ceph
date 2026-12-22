@@ -1,0 +1,15 @@
+release-notes:
+  section:
+    rgw:
+      notes:
+        - |
+          When `rgw_graceful_stop` is enabled, a realm reload, for example after
+          `radosgw-admin period update --commit`, now waits at most
+          `rgw_realm_reload_pause_timeout` (default 30 seconds) for outstanding
+          requests before it closes the remaining connections. Previously it
+          waited without a limit.
+        - |
+          The new option `rgw_realm_reload_max_delay` delays the realm reload of
+          each gateway by a random amount, so that gateways behind a load
+          balancer do not all pause together. The default `0` keeps the current
+          behavior.
