@@ -80,7 +80,7 @@ class RgwGapListService(CephService):
         if spec.extra_opts:
             gap_list_config['extra_opts'] = spec.extra_opts
 
-        # One daemon posts. --promexport reads the whole sync pool.
+        # One daemon posts, same election as the RGW bucket metrics.
         pushgateway_url = RgwService(self.mgr)._get_pushgateway_url()
         elected = RgwService._elected_metrics_push_daemon(
             self.mgr, cast(Any, spec))
@@ -95,6 +95,12 @@ class RgwGapListService(CephService):
                     spec, daemon_spec, 'gap_list_push')
                 gap_list_config['client_cert'] = tls_pair.cert
                 gap_list_config['client_key'] = tls_pair.key
+        elif pushgateway_url:
+            # Not the exporter. A later reconfig deletes the saved group
+            # only when this target changes, and keeps it across a handoff.
+            gap_list_config['push_target_url'] = pushgateway_url
+        else:
+            gap_list_config['push_cleanup'] = True
 
         daemon_spec.final_config, daemon_spec.deps = self.generate_config(deploy_ctx)
         daemon_spec.final_config['gap_list'] = gap_list_config

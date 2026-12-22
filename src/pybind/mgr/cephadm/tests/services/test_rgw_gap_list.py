@@ -260,7 +260,9 @@ def test_only_the_elected_daemon_posts():
     second = MagicMock()
     second.name.return_value = 'rgw-gap-list.host1.abc'
     mgr.cache.get_daemons_by_service.return_value = [second, first]
-    assert 'pushgateway_url' not in _prepare(svc).final_config['gap_list']
+    idle = _prepare(svc).final_config['gap_list']
+    assert 'pushgateway_url' not in idle
+    assert idle['push_target_url'] == 'http://192.168.100.101:9091'
     mgr._get_security_config.return_value = (True, False, None)
     mgr.cert_mgr.get_root_ca.return_value = 'CA'
     tls = MagicMock()
@@ -282,3 +284,4 @@ def test_prepare_create_omits_pushgateway_when_absent():
     svc.generate_config = MagicMock(return_value=({}, []))
     out = svc.prepare_create(DaemonDeployContext(_daemon_spec(), _spec()))
     assert 'pushgateway_url' not in out.final_config['gap_list']
+    assert out.final_config['gap_list']['push_cleanup'] is True
