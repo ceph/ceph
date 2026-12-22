@@ -781,6 +781,16 @@ as follows:
 :command:`reshard cancel`
   Cancel resharding a bucket
 
+:command:`reshard block`
+  Block resharding of a bucket, both dynamic and manual, until it is
+  unblocked. Refuses while the bucket is being resharded.
+
+:command:`reshard unblock`
+  Allow resharding of a bucket again.
+
+:command:`reshard block status`
+  Show whether resharding of a bucket is blocked.
+
 :command:`topic list`
   List bucket notifications topics
 

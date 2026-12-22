@@ -186,6 +186,28 @@ in the future. This command allows administrators to set a per-bucket
 minimum. This does not, however, prevent administrators from manually
 resharding to a lower number of shards.
 
+Blocking Resharding of a Bucket
+-------------------------------
+
+.. prompt:: bash #
+
+   radosgw-admin reshard block --bucket <bucket_name>
+   radosgw-admin reshard block status --bucket <bucket_name>
+   radosgw-admin reshard unblock --bucket <bucket_name>
+
+``rgw_dynamic_resharding`` applies to all buckets. To keep one bucket from
+being resharded, block it. A blocked bucket is not resharded dynamically or
+with ``bucket reshard``, and ``reshard cancel`` fails for it. Dynamic
+resharding keeps the bucket in its queue and resharding happens after the
+bucket is unblocked.
+
+``reshard block`` refuses while the bucket is being resharded. Wait for the
+reshard to finish, or cancel it, then retry. The block does not expire. It
+stays until ``reshard unblock`` is run.
+
+The block is held in the zone's log pool, so in a multisite configuration run
+the command in each zone.
+
 Troubleshooting
 ===============
 
