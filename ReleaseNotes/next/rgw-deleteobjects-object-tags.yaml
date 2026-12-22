@@ -12,3 +12,9 @@ release-notes:
           stop DeleteObjects, and an Allow that depends on them did not grant
           it or, written with `IfExists` or `ForAllValues`, granted it for
           every object.
+        - |
+          In a bucket whose versioning is suspended, a DeleteObject request or
+          a DeleteObjects entry without a version ID removes the key's null
+          version. These condition keys are now also evaluated against the
+          null version's tags, not only against the tags of the key's current
+          version.

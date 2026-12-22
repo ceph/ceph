@@ -927,6 +927,40 @@ static int rgw_iam_add_objtags_to_env(const DoutPrefixProvider *dpp,
   return 0;
 }
 
+// In a bucket whose versioning is suspended, a delete without a version id
+// removes the key's null version, which need not be the current version
+// whose tags the request is otherwise checked against. Sets env to a copy
+// of s->env with the null version's tags, and leaves it empty when the
+// delete removes no null version.
+static int rgw_iam_null_version_env(const DoutPrefixProvider *dpp,
+                                    optional_yield y, req_state* s,
+                                    rgw::sal::Bucket* bucket,
+                                    rgw::sal::Object* object,
+                                    bool has_existing_obj_tag,
+                                    bool has_resource_tag,
+                                    std::optional<rgw::IAM::Environment>& env)
+{
+  const int versioning = bucket->get_info().versioning_status();
+  if (!object->get_instance().empty() || !(versioning & BUCKET_VERSIONED) ||
+      !(versioning & BUCKET_VERSIONS_SUSPENDED)) {
+    return 0;
+  }
+  std::unique_ptr<rgw::sal::Object> null_obj = object->clone();
+  null_obj->set_instance("null");
+  rgw::IAM::Environment null_env = s->env;
+  const int r = rgw_iam_add_objtags_to_env(dpp, y, null_obj.get(),
+                                           has_existing_obj_tag,
+                                           has_resource_tag, null_env);
+  if (r == -ENOENT) {
+    return 0;
+  }
+  if (r < 0) {
+    return r;
+  }
+  env = std::move(null_env);
+  return 0;
+}
+
 static int rgw_iam_add_buckettags(const DoutPrefixProvider *dpp, req_state* s, rgw::sal::Bucket* bucket) {
   rgw::sal::Attrs attrs = bucket->get_attrs();
   auto tags = attrs.find(RGW_ATTR_TAGS);
@@ -6178,8 +6212,17 @@ int RGWDeleteObj::init_processing(optional_yield y)
 int RGWDeleteObj::verify_permission(optional_yield y)
 {
   auto [has_s3_existing_tag, has_s3_resource_tag] = rgw_check_policy_condition(this, s);
-  if (has_s3_existing_tag || has_s3_resource_tag)
+  std::optional<rgw::IAM::Environment> null_env;
+  if (has_s3_existing_tag || has_s3_resource_tag) {
+    // before s->env gets the tags of the current version
+    int r = rgw_iam_null_version_env(this, y, s, s->bucket.get(),
+                                     s->object.get(), has_s3_existing_tag,
+                                     has_s3_resource_tag, null_env);
+    if (r < 0) {
+      return r;
+    }
     rgw_iam_add_objtags(this, s, has_s3_existing_tag, has_s3_resource_tag);
+  }
 
   const auto arn = ARN{s->object->get_obj()};
   const auto action = s->object_key.instance.empty() ?
@@ -6187,6 +6230,9 @@ int RGWDeleteObj::verify_permission(optional_yield y)
       rgw::IAM::s3DeleteObjectVersion;
 
   if (!verify_bucket_permission(this, s, arn, action)) {
+    return -EACCES;
+  }
+  if (null_env && !verify_bucket_permission(this, s, *null_env, arn, action)) {
     return -EACCES;
   }
 
@@ -8621,18 +8667,29 @@ void RGWDeleteMultiObj::handle_individual_object(const RGWMultiDelObject& object
   // as in DeleteObject, the policies see the object's tags; keys are
   // handled concurrently, so each key's tags go into its own copy of s->env
   std::optional<rgw::IAM::Environment> obj_env;
+  std::optional<rgw::IAM::Environment> null_env;
   if (has_s3_existing_tag || has_s3_resource_tag) {
     obj_env.emplace(s->env);
-    const int r = rgw_iam_add_objtags_to_env(dpp, y, obj->clone().get(),
-                                             has_s3_existing_tag,
-                                             has_s3_resource_tag, *obj_env);
-    if (r < 0 && r != -ENOENT) {
+    int r = rgw_iam_add_objtags_to_env(dpp, y, obj->clone().get(),
+                                       has_s3_existing_tag,
+                                       has_s3_resource_tag, *obj_env);
+    if (r == -ENOENT) {
+      r = 0;
+    }
+    if (r == 0) {
+      r = rgw_iam_null_version_env(dpp, y, s, bucket, obj.get(),
+                                   has_s3_existing_tag, has_s3_resource_tag,
+                                   null_env);
+    }
+    if (r < 0) {
       send_partial_response(o, false, "", r);
       return;
     }
   }
-  if (!verify_bucket_permission(dpp, s, obj_env ? *obj_env : s->env,
-                                ARN(obj->get_obj()), action)) {
+  const ARN arn(obj->get_obj());
+  if (!verify_bucket_permission(dpp, s, obj_env ? *obj_env : s->env, arn,
+                                action) ||
+      (null_env && !verify_bucket_permission(dpp, s, *null_env, arn, action))) {
     send_partial_response(o, false, "", -EACCES);
     return;
   }
