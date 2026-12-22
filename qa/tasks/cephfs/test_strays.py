@@ -732,6 +732,54 @@ ln dir_1/original dir_2/linkto
         self.wait_until_true(lambda: self.fs.data_objects_absent(ino, size),
                              timeout=60, period=2)
 
+    def test_open_migrated_stray_not_purged(self):
+        """
+        That rank 0 does not purge a stray that rank 1 migrates to it while
+        a client holds the unlinked file open. The file has 4 objects.
+        """
+        rank_0_id, rank_1_id = self._setup_two_ranks()
+        size = 16 * 1024 * 1024
+
+        # An export pin moves only a directory with entries.
+        self.mount_a.run_shell_payload("mkdir pin && touch pin/placeholder")
+        self._force_migrate("pin")
+
+        # Hold the file open, so that the client keeps its caps.
+        p = self.mount_a.open_background("pin/open_file")
+        self.mount_a.write_n_mb("pin/open_file", size // (1024 * 1024))
+        ino = self.mount_a.path_to_ino("pin/open_file")
+        self.wait_until_true(lambda: self.fs.data_objects_present(ino, size),
+                             timeout=60, period=2)
+
+        # Unlink the file: rank 1 gets a stray with a link count of 0.
+        self.mount_a.run_shell(["rm", "-f", "pin/open_file"])
+        self.wait_until_equal(
+            lambda: self.get_mdc_stat("num_strays", mds_id=rank_1_id),
+            expect_val=1, timeout=60, reject_fn=lambda x: x > 1)
+        enqueued = self.get_mdc_stat("strays_enqueued", mds_id=rank_0_id)
+
+        # Stop rank 1: it migrates the stray to rank 0.
+        self.fs.set_max_mds(1)
+        self.fs.wait_for_daemons(timeout=120)
+        self.wait_until_true(lambda: self._is_stopped(1), timeout=60)
+        self.wait_until_equal(
+            lambda: self.get_mdc_stat("num_strays", mds_id=rank_0_id),
+            expect_val=1, timeout=60, reject_fn=lambda x: x > 1)
+
+        # A wrong purge starts from the delayed list of strays, which the
+        # MDS examines each mds_cache_trim_interval (1 s by default).
+        time.sleep(5)
+
+        # The client still holds the file open: rank 0 must not purge the
+        # stray.
+        self.assertEqual(
+            self.get_mdc_stat("strays_enqueued", mds_id=rank_0_id), enqueued)
+        self.assertTrue(self.fs.data_objects_present(ino, size))
+        self.assertEqual(
+            self.get_mdc_stat("num_strays", mds_id=rank_0_id), 1)
+
+        self.mount_a.kill_background(p)
+
     def test_stop_with_hard_link_load(self):
         """
         That no MDS aborts while ranks stop and start again under a load of
