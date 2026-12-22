@@ -2036,13 +2036,16 @@ record_t Cache::prepare_record(
     record.push_back(std::move(delta));
 
     auto oid = b.oid;
-    DEBUGT("last_idx_to_delete:{} oid queue length:{}, oid:{}", t,
-      b.last_idx_to_delete, pending_lognode_deltas_by_oid[oid].size(), oid);
     if (b.last_idx_to_delete > 0) {
       // Remove pending deltas already applied to the LogNode list
       // by merge_deltas().
       auto &seqs_by_oid = pending_lognode_deltas_by_oid[oid];
       ceph_assert(b.last_idx_to_delete <= seqs_by_oid.size());
+      DEBUGT("oid={}, pending deltas={}, removed={}, remaining={}", t,
+        oid,
+        seqs_by_oid.size(),
+        b.last_idx_to_delete,
+        seqs_by_oid.size() - b.last_idx_to_delete);
       // Remove old_seq and its condition.
       for (auto it = seqs_by_oid.begin();
 	   it != seqs_by_oid.begin() + b.last_idx_to_delete;
