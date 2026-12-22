@@ -517,11 +517,16 @@ def get(session, url, params=None, paging=True):
             link = response.headers.get('link', None)
             page += 1
 
+# GitHub reviewDecision values that mean "not approved". A null decision means
+# that the branch requires no review, so it does not block.
+UNAPPROVED_REVIEW_DECISIONS = ('REVIEW_REQUIRED', 'CHANGES_REQUESTED')
+
 def check_pr_approvals(session, prs, label, dry_run=False, ci_mode=False):
     """
     Pre-flight check: verifies every PR about to be merged via --pr-label has
-    GitHub's own reviewDecision (not REVIEW_REQUIRED) before the PRE-FLIGHT
-    base-branch check runs. Native equivalent of ptl-check-approvals.sh.
+    been approved, per GitHub's own reviewDecision (see
+    UNAPPROVED_REVIEW_DECISIONS), before the PRE-FLIGHT base-branch check
+    runs. Native equivalent of ptl-check-approvals.sh.
     reviewDecision is a computed field GitHub only exposes over GraphQL (the
     same one `gh pr list --json reviewDecision` reads), not over REST, so
     this uses one batched GraphQL query instead of N REST calls.
@@ -558,7 +563,7 @@ def check_pr_approvals(session, prs, label, dry_run=False, ci_mode=False):
                 f"Could not fetch review status for PR #{pr} (GraphQL returned no data for "
                 f"it -- check it actually exists in {BASE_PROJECT}/{BASE_REPO})"
             )
-        if node.get('reviewDecision') == 'REVIEW_REQUIRED':
+        if node.get('reviewDecision') in UNAPPROVED_REVIEW_DECISIONS:
             title = (node.get('title') or '').encode('ascii', 'replace').decode('ascii')
             author = (node.get('author') or {}).get('login') or 'unknown'
             unapproved.append({'number': pr, 'title': title, 'author': author})
@@ -2082,16 +2087,15 @@ class MergeConflictCheck(BaseAuditCheck):
 
 class ApprovalCheck(BaseAuditCheck):
     """
-    Verifies GitHub's own reviewDecision (not REVIEW_REQUIRED) before a PR is
-    finally merged. reviewDecision is a computed field GitHub only exposes
-    over GraphQL (the same one `gh pr list --json reviewDecision` reads),
+    Verifies that a PR is approved, per GitHub's own reviewDecision (see
+    UNAPPROVED_REVIEW_DECISIONS), before it is finally merged.
+    reviewDecision is a computed field GitHub only exposes over GraphQL (the same one `gh pr list --json reviewDecision` reads),
     not over REST -- get_pr_info()'s REST /pulls/{pr} response has no
     equivalent field (only requested_reviewers / review_comments*, neither
     of which reflect an approve/changes-requested decision).
 
-    Only wired into verify_pr_readiness(), which itself only runs under
-    --final-merge/--audit -- ordinary --pr-label/--integration/--qe-label
-    batch merges never reach this check.
+    verify_pr_readiness() adds this check for --final-merge only, not for
+    --audit -- ordinary --pr-label/--integration/--qe-label batch merges never reach this check.
     """
     @property
     def name(self) -> str:
@@ -2115,10 +2119,11 @@ class ApprovalCheck(BaseAuditCheck):
         if node is None:
             raise SystemExit(f"Could not fetch review status for PR #{pr} (GraphQL returned no data for it)")
 
-        if node.get('reviewDecision') != 'REVIEW_REQUIRED':
+        decision = node.get('reviewDecision')
+        if decision not in UNAPPROVED_REVIEW_DECISIONS:
             return
 
-        log.error(f"PR #{pr} is not approved (reviewDecision=REVIEW_REQUIRED).")
+        log.error(f"PR #{pr} is not approved (reviewDecision={decision}).")
         md_text = "### Automated PR Review - Approval Required\n\n"
         md_text += "This PR has not been approved yet. Please request a review from the component lead before it can be finally tested and merged."
         if args.ci_mode:
@@ -3027,7 +3032,7 @@ def main():
     group.add_argument('--audit', dest='audit', action='store_true', help='run parity and conflict simulations')
     group.add_argument('--skip-conflict-check', dest='skip_conflict_check', action='store_true', help='skip conflict resolution simulation')
     group.add_argument('--ci-mode', dest='ci_mode', action='store_true', help='run non-interactively and post multiple separate reviews for failures')
-    group.add_argument('--check-approvals', dest='check_approvals', action='store_true', help='interactively triage unapproved PRs in a --pr-label batch (accept/remove-label/ignore) before merging; unrelated to the automatic approval gate --final-merge/--audit already run')
+    group.add_argument('--check-approvals', dest='check_approvals', action='store_true', help='interactively triage unapproved PRs in a --pr-label batch (accept/remove-label/ignore) before merging; unrelated to the approval check that --final-merge always runs')
 
     def parse_pr(value):
         m = re.search(r'/pull/(\d+)', value)

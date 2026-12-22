@@ -765,6 +765,19 @@ def test_check_pr_approvals_graphql_error_response_exits(ptl_tool):
         ptl_tool.check_pr_approvals(session, [100], "wip-yuri-testing")
 
 
+def test_check_pr_approvals_changes_requested_is_not_approved(ptl_tool):
+    session = mock.Mock()
+    session.post.return_value = _graphql_response({
+        100: ("CHANGES_REQUESTED", "needs work", "alice"),
+        200: ("APPROVED", "fine", "bob"),
+    })
+    session.delete.return_value = FakeResponse(200)
+    with mock.patch("builtins.input", return_value="r"):
+        result = ptl_tool.check_pr_approvals(session, [100, 200], "wip-yuri-testing")
+    assert result == [200]
+    session.delete.assert_called_once()
+
+
 def test_check_pr_approvals_ci_mode_skips_prompt_and_proceeds(ptl_tool, caplog):
     session = mock.Mock()
     session.post.return_value = _graphql_response({
@@ -993,6 +1006,22 @@ def test_approval_check_ci_mode_adds_error_without_prompting(ptl_tool):
         ptl_tool.ApprovalCheck().run(ctx)
     fake_input.assert_not_called()
     assert report.has_errors()
+
+
+def test_approval_check_changes_requested_is_not_approved(ptl_tool):
+    session = mock.Mock()
+    session.post.return_value = _single_pr_graphql_response("CHANGES_REQUESTED")
+    ctx, report = _audit_ctx(ptl_tool, session, ci_mode=True)
+    ptl_tool.ApprovalCheck().run(ctx)
+    assert report.has_errors()
+
+
+def test_approval_check_no_review_decision_is_noop(ptl_tool):
+    session = mock.Mock()
+    session.post.return_value = _single_pr_graphql_response(None)
+    ctx, report = _audit_ctx(ptl_tool, session, ci_mode=True)
+    ptl_tool.ApprovalCheck().run(ctx)
+    assert not report.has_errors()
 
 
 def test_approval_check_interactive_record_failure_adds_to_report(ptl_tool):
