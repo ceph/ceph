@@ -8996,6 +8996,9 @@ static ClientView client_view(rgw::sal::Bucket* bucket,
  * new inode change either (DECISIONS.md 2026-10-13). */
 TEST_F(NSFSNooBaaBucketTest, ADirectoryObjectReadsTheSameBeforeAndAfterConversion)
 {
+  if (!nsfs::have_credential_capabilities(nullptr)) {
+    GTEST_SKIP() << "Skipping: Missing Capabilities";
+  }
   lay_noobaa_directory_object(bucket_path() / "e", "", "text/x-e", "e");
   lay_noobaa_directory_object(bucket_path() / "c", "dir bytes", "text/x-c", "c");
 
@@ -9056,6 +9059,9 @@ TEST_F(NSFSNooBaaBucketTest, ADirectoryObjectReadsTheSameBeforeAndAfterConversio
  * state beside it that must survive as the bucket's. */
 TEST_F(NSFSNooBaaBucketTest, TheRootObjectReadsTheSameBeforeAndAfterConversion)
 {
+  if (!nsfs::have_credential_capabilities(nullptr)) {
+    GTEST_SKIP() << "Skipping: Missing Capabilities";
+  }
   for (const std::string body : {"root bytes", ""}) {
     SCOPED_TRACE(body.empty() ? "empty" : "with content");
     /* a fresh bucket each time:  the second case must not see the first */
@@ -9138,6 +9144,9 @@ TEST_F(NSFSNooBaaBucketTest, AStrayAttributeOnTheBucketDirectoryIsNotBucketState
  * the ETag recorded for an empty object must not replace it. */
 TEST_F(NSFSNooBaaBucketTest, ConversionKeepsAnEmptyDirectoryObjectsStoredMD5)
 {
+  if (!nsfs::have_credential_capabilities(nullptr)) {
+    GTEST_SKIP() << "Skipping: Missing Capabilities";
+  }
   lay_noobaa_directory_object(bucket_path() / "e", "", "text/x-e", "e");
   const std::string md5{"d41d8cd98f00b204e9800998ecf8427e"};
   ASSERT_EQ(::setxattr((bucket_path() / "e").c_str(), "user.content_md5",
@@ -9628,6 +9637,9 @@ TEST_F(NSFSBucketTest, TheUnmarkedBucketHintIsNarrow)
  * before adoption, after it, and after the next PUT demotes it. */
 TEST_F(NSFSNooBaaBucketTest, AVersionKeepsTheIdItWasRecordedWith)
 {
+  if (!nsfs::have_credential_capabilities(nullptr)) {
+    GTEST_SKIP() << "Skipping: Missing Capabilities";
+  }
   /* versioning in the bucket's state, as adoption's first step writes
    * it from NooBaa's record */
   auto* b = static_cast<rgw::sal::NSFSBucket*>(bucket.get());
@@ -9685,6 +9697,9 @@ TEST_F(NSFSNooBaaBucketTest, AVersionKeepsTheIdItWasRecordedWith)
  * BucketNotEmpty. */
 TEST_F(NSFSNooBaaBucketTest, AnEmptyTempDirectoryDoesNotKeepABucket)
 {
+  if (!nsfs::have_credential_capabilities(nullptr)) {
+    GTEST_SKIP() << "Skipping: Missing Capabilities";
+  }
   sf::create_directories(bucket_path() / ".noobaa-nsfs_6ace0000aaaabbbbccccdddd"
 			 / "multipart-uploads");
   /* adopted first:  a bucket not taken over takes no DeleteBucket */
@@ -9702,6 +9717,9 @@ TEST_F(NSFSNooBaaBucketTest, AnEmptyTempDirectoryDoesNotKeepABucket)
  * One NooBaa started, carried through adoption. */
 TEST_F(NSFSNooBaaBucketTest, DeletingABucketAbortsTheUploadTheyStarted)
 {
+  if (!nsfs::have_credential_capabilities(nullptr)) {
+    GTEST_SKIP() << "Skipping: Missing Capabilities";
+  }
   TestTree tree;
   make_noobaa_tree(bucket_path(), TreeShape::with_upload, tree);
   ASSERT_TRUE(sf::is_directory(tree.staging));
@@ -9954,6 +9972,9 @@ TEST_F(NSFSNooBaaStateTest, NsfsStateWinsOverNooBaas)
  * The sideloaded file has no ACL by construction, which is the case. */
 TEST_F(NSFSNooBaaBucketTest, ConversionRecordsTheBucketOwner)
 {
+  if (!nsfs::have_credential_capabilities(nullptr)) {
+    GTEST_SKIP() << "Skipping: Missing Capabilities";
+  }
   const sf::path obj{bucket_path() / "sideloaded.txt"};
   {
     int fd = ::open(obj.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
@@ -10031,6 +10052,9 @@ TEST_F(NSFSNooBaaBucketTest, ConversionRecordsTheBucketOwner)
  * distinguishes the two rather than passing on either. */
 TEST_F(NSFSNooBaaBucketTest, ALoadedBaseBucketListsInNooBaaFormat)
 {
+  if (!nsfs::have_credential_capabilities(nullptr)) {
+    GTEST_SKIP() << "Skipping: Missing Capabilities";
+  }
   const sf::path obj{bucket_path() / "sideloaded.txt"};
   {
     int fd = ::open(obj.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
@@ -10088,6 +10112,9 @@ TEST_F(NSFSNooBaaBucketTest, ALoadedBaseBucketListsInNooBaaFormat)
  * write bit, so this also requires the create mode to be restored. */
 TEST_F(NSFSNooBaaBucketTest, ConversionGivesTheSentinelAnObjectMode)
 {
+  if (!nsfs::have_credential_capabilities(nullptr)) {
+    GTEST_SKIP() << "Skipping: Missing Capabilities";
+  }
   const mode_t saved = ::umask(022);
   auto restore = make_scope_guard([saved] { ::umask(saved); });
   nsfs::init_create_modes(env->dpp, env->cct.get());
@@ -10162,6 +10189,9 @@ TEST_F(NSFSNooBaaBucketTest, AnObjectCarryingAnUnknownNooBaaAttributeIsNotRead)
  * its release is reviewed.  The resume is the control. */
 TEST_F(NSFSNooBaaBucketTest, AnUnknownNooBaaAttributeStopsTheConversion)
 {
+  if (!nsfs::have_credential_capabilities(nullptr)) {
+    GTEST_SKIP() << "Skipping: Missing Capabilities";
+  }
   write_file(bucket_path() / "plain", "abc");
   write_file(bucket_path() / "odd", "abc");
   const sf::path odd = bucket_path() / "odd";
@@ -10217,6 +10247,9 @@ static std::optional<gid_t> other_group()
  * what this varies, and it exercises the same `fchown`. */
 TEST_F(NSFSNooBaaBucketTest, ConversionGivesTheSentinelTheDirectorysGroup)
 {
+  if (!nsfs::have_credential_capabilities(nullptr)) {
+    GTEST_SKIP() << "Skipping: Missing Capabilities";
+  }
   const auto alt = other_group();
   if (!alt) {
     GTEST_SKIP() << "only one group;  nothing to inherit that differs";
@@ -10395,6 +10428,9 @@ TEST_F(NSFSNooBaaBucketTest, AStickyDirectoryAnotherUidOwnsConverts)
  * gateway's ownership is the outcome the failure exists to prevent. */
 TEST_F(NSFSNooBaaBucketTest, ConversionFailsWhenItCannotInheritOwnership)
 {
+  if (!nsfs::have_credential_capabilities(nullptr)) {
+    GTEST_SKIP() << "Skipping: Missing Capabilities";
+  }
   const auto alt = other_group();
   if (!alt) {
     GTEST_SKIP() << "only one group;  the chown would be skipped anyway";
@@ -11356,6 +11392,9 @@ TEST_F(NSFSNooBaaBucketTest, ListsThePartsOfNooBaaUpload)
  * adoption has carried its staging into RGW's layout. */
 TEST_F(NSFSNooBaaBucketTest, CompletesAnUploadTheyStarted)
 {
+  if (!nsfs::have_credential_capabilities(nullptr)) {
+    GTEST_SKIP() << "Skipping: Missing Capabilities";
+  }
   TestTree tree;
   make_noobaa_tree(bucket_path(), TreeShape::with_upload, tree);
   auto* b = static_cast<rgw::sal::NSFSBucket*>(bucket.get());
@@ -11398,6 +11437,9 @@ TEST_F(NSFSNooBaaBucketTest, CompletesAnUploadTheyStarted)
  * the same part is taken, and the completion assembles all four. */
 TEST_F(NSFSNooBaaBucketTest, APartUploadedMidAdoptionIsRefused)
 {
+  if (!nsfs::have_credential_capabilities(nullptr)) {
+    GTEST_SKIP() << "Skipping: Missing Capabilities";
+  }
   TestTree tree;
   make_noobaa_tree(bucket_path(), TreeShape::with_upload, tree);
   auto* b = static_cast<rgw::sal::NSFSBucket*>(bucket.get());
@@ -11764,6 +11806,9 @@ TEST_F(NSFSConvertingBucketTest, ReadsNooBaaDirectoryObjects)
  * directory object, which the sweep rewrites the most. */
 TEST_F(NSFSConvertingBucketTest, ADeleteBeforeTheSweepIsRefused)
 {
+  if (!nsfs::have_credential_capabilities(nullptr)) {
+    GTEST_SKIP() << "Skipping: Missing Capabilities";
+  }
   lay_noobaa_directory_object(bucket_path() / "e", "", "text/x-e", "e");
   lay_noobaa_directory_object(bucket_path() / "c", "dir bytes", "text/x-c", "c");
 
@@ -11788,6 +11833,9 @@ TEST_F(NSFSConvertingBucketTest, ADeleteBeforeTheSweepIsRefused)
 
 TEST_F(NSFSConvertingBucketTest, APutBeforeTheSweepIsRefused)
 {
+  if (!nsfs::have_credential_capabilities(nullptr)) {
+    GTEST_SKIP() << "Skipping: Missing Capabilities";
+  }
   lay_noobaa_directory_object(bucket_path() / "c", "dir bytes", "text/x-c", "c");
   put_object(driver.get(), bucket.get(), env->dpp, acl_owner, "c/", "new body",
 	     "text/x-new", -ERR_INVALID_BUCKET_STATE);
@@ -11812,6 +11860,9 @@ TEST_F(NSFSConvertingBucketTest, APutBeforeTheSweepIsRefused)
 
 TEST_F(NSFSConvertingBucketTest, AnAttributeWrittenBeforeTheSweepIsRefused)
 {
+  if (!nsfs::have_credential_capabilities(nullptr)) {
+    GTEST_SKIP() << "Skipping: Missing Capabilities";
+  }
   lay_noobaa_directory_object(bucket_path() / "e", "", "text/x-e", "e");
 
   Attrs attrs;
@@ -11994,6 +12045,9 @@ TEST_F(NSFSBucketTest, DoesNotListNooBaaDirectoryObjectWithoutTheMarker)
  * run the same writes take effect, as RGW attributes only. */
 TEST_F(NSFSConvertingBucketTest, AnOrdinaryObjectsWriteIsRefusedWhileConverting)
 {
+  if (!nsfs::have_credential_capabilities(nullptr)) {
+    GTEST_SKIP() << "Skipping: Missing Capabilities";
+  }
   write_nb_object("theirs.bin");
   const sf::path p{bucket_path() / "theirs.bin"};
   for (const auto& [k, v] : {std::pair{"a", "1"}, std::pair{"b", "2"}}) {
@@ -12455,6 +12509,9 @@ TEST_F(NSFSUpgradeTest, ABaseBucketWritesItsStateAsRGWAttributes)
  * RGW's. */
 TEST_F(NSFSUpgradeTest, ConvertsVersionEntries)
 {
+  if (!nsfs::have_credential_capabilities(nullptr)) {
+    GTEST_SKIP() << "Skipping: Missing Capabilities";
+  }
   const std::string v1{"mtime-dlyy3p93o4mt-ino-430o2"};
   const std::string v2{"mtime-dlyy3p96naq6-ino-430o3"};
   nb_object("photo.jpg", "image/jpeg");
@@ -12491,6 +12548,9 @@ TEST_F(NSFSUpgradeTest, ConvertsVersionEntries)
  * root. */
 TEST_F(NSFSUpgradeTest, TheConversionCountsEveryLinkByWhatItResolvesTo)
 {
+  if (!nsfs::have_credential_capabilities(nullptr)) {
+    GTEST_SKIP() << "Skipping: Missing Capabilities";
+  }
   nb_object("photo.jpg", "image/jpeg");
   const sf::path bdir = bucket_path();
   const sf::path outside = bp / "outside-the-bucket";
@@ -12539,6 +12599,9 @@ TEST_F(NSFSUpgradeTest, TheConversionCountsEveryLinkByWhatItResolvesTo)
  * S3 owes 404 -- and nothing reports it. */
 TEST_F(NSFSUpgradeTest, ADeleteMarkerStillReadsAsOneAfterConversion)
 {
+  if (!nsfs::have_credential_capabilities(nullptr)) {
+    GTEST_SKIP() << "Skipping: Missing Capabilities";
+  }
   const std::string vid{"mtime-dlyy3p9ezde0-ino-hu35vm"};
   /* no leaf object:  a DELETE of a key that does not exist still
    * writes a marker, and that is the case with no ACL to inherit */
@@ -12559,6 +12622,9 @@ TEST_F(NSFSUpgradeTest, ADeleteMarkerStillReadsAsOneAfterConversion)
  * this too -- RGW emits an <Owner> for one. */
 TEST_F(NSFSUpgradeTest, ConversionCapturesTheOwnerOfAVersion)
 {
+  if (!nsfs::have_credential_capabilities(nullptr)) {
+    GTEST_SKIP() << "Skipping: Missing Capabilities";
+  }
   const std::string vid{"mtime-dlyy3p99mgtk-ino-430o4"};
   const std::string dmid{"mtime-dlyy3p9muo1r-ino-hu35vn"};
   nb_version("doc.txt", vid, "text/plain");
@@ -12595,6 +12661,9 @@ TEST_F(NSFSUpgradeTest, ConversionCapturesTheOwnerOfAVersion)
  * rewritten as one. */
 TEST_F(NSFSUpgradeTest, TheVersionsLockIsNotAVersion)
 {
+  if (!nsfs::have_credential_capabilities(nullptr)) {
+    GTEST_SKIP() << "Skipping: Missing Capabilities";
+  }
   const std::string vid{"mtime-dlyy3p9clmwx-ino-430o5"};
   nb_version("only.bin", vid, "text/plain");
   write_file(bucket_path() / ".versions" / ".lock", "");
@@ -12659,6 +12728,9 @@ TEST_F(NSFSUpgradeTest, TheMarkersAreNotBucketAttributes)
  * way. */
 TEST_F(NSFSUpgradeTest, ConversionLeavesNoSpreadNooBaaName)
 {
+  if (!nsfs::have_credential_capabilities(nullptr)) {
+    GTEST_SKIP() << "Skipping: Missing Capabilities";
+  }
   nb_object("locked.bin", "text/plain");
   nb_folder("photos", "application/directory");
   const sf::path p{bucket_path() / "locked.bin"};
@@ -12714,6 +12786,9 @@ TEST_F(NSFSUpgradeTest, ConversionLeavesNoSpreadNooBaaName)
  * marker. */
 TEST_F(NSFSUpgradeTest, NooBaaMetadataUnderNsfsStaysMetadata)
 {
+  if (!nsfs::have_credential_capabilities(nullptr)) {
+    GTEST_SKIP() << "Skipping: Missing Capabilities";
+  }
   nb_object("aliased.bin", "text/plain");
   const sf::path p{bucket_path() / "aliased.bin"};
   const std::map<std::string, std::string> meta{
@@ -12760,6 +12835,9 @@ TEST_F(NSFSUpgradeTest, NooBaaMetadataUnderNsfsStaysMetadata)
  * is still base, and the metadata is the root object's. */
 TEST_F(NSFSUpgradeTest, RootMetadataCannotForgeAMarker)
 {
+  if (!nsfs::have_credential_capabilities(nullptr)) {
+    GTEST_SKIP() << "Skipping: Missing Capabilities";
+  }
   set_u64_xattr(bucket_path(), "user.noobaa.dir_content", 0);
   const std::string v{"3"};
   ASSERT_EQ(::setxattr(bucket_path().c_str(),
@@ -12786,6 +12864,9 @@ TEST_F(NSFSUpgradeTest, RootMetadataCannotForgeAMarker)
 /* Everything in the tree ends up in nsfs names, and the marker is gone. */
 TEST_F(NSFSUpgradeTest, ConvertsTheTree)
 {
+  if (!nsfs::have_credential_capabilities(nullptr)) {
+    GTEST_SKIP() << "Skipping: Missing Capabilities";
+  }
   nb_object("flat.bin", "text/plain");
   nb_object("deep/nested.bin", "application/json");
   nb_folder("photos", "application/directory");
@@ -12830,6 +12911,9 @@ TEST_F(NSFSUpgradeTest, ConvertsTheTree)
 /* Every phase is reported, in order, for every item. */
 TEST_F(NSFSUpgradeTest, ReportsEachPhase)
 {
+  if (!nsfs::have_credential_capabilities(nullptr)) {
+    GTEST_SKIP() << "Skipping: Missing Capabilities";
+  }
   nb_object("a.bin", "text/plain");
   nb_object("b.bin", "text/plain");
 
@@ -12866,6 +12950,9 @@ TEST_F(NSFSUpgradeTest, ReportsEachPhase)
  */
 TEST_F(NSFSUpgradeTest, AReaderHeldAtWrittenSeesTheNewValue)
 {
+  if (!nsfs::have_credential_capabilities(nullptr)) {
+    GTEST_SKIP() << "Skipping: Missing Capabilities";
+  }
   nb_object("held.bin", "text/plain");
 
   std::string seen_ct, seen_etag;
@@ -12909,6 +12996,9 @@ TEST_F(NSFSUpgradeTest, AReaderHeldAtWrittenSeesTheNewValue)
  */
 TEST_F(NSFSUpgradeTest, StopsAndResumes)
 {
+  if (!nsfs::have_credential_capabilities(nullptr)) {
+    GTEST_SKIP() << "Skipping: Missing Capabilities";
+  }
   for (int i = 0; i < 4; ++i) {
     nb_object("obj-" + std::to_string(i) + ".bin", "text/plain");
   }
@@ -12973,6 +13063,9 @@ TEST_F(NSFSUpgradeTest, StopsAndResumes)
  * idempotent or a restart corrupts what the first run finished. */
 TEST_F(NSFSUpgradeTest, ConvertingTwiceIsTheSameAsOnce)
 {
+  if (!nsfs::have_credential_capabilities(nullptr)) {
+    GTEST_SKIP() << "Skipping: Missing Capabilities";
+  }
   nb_object("once.bin", "text/plain");
   ASSERT_EQ(upgrade(nullptr, nullptr), 0);
   const auto after_one = xattr_names(bucket_path() / "once.bin");
@@ -13000,6 +13093,9 @@ TEST_F(NSFSUpgradeTest, ConvertingTwiceIsTheSameAsOnce)
  */
 TEST_F(NSFSUpgradeTest, ReStagesAnUploadInFlight)
 {
+  if (!nsfs::have_credential_capabilities(nullptr)) {
+    GTEST_SKIP() << "Skipping: Missing Capabilities";
+  }
   TestTree tree;
   make_noobaa_tree(bucket_path(), TreeShape::with_upload, tree);
   nb_object("beside.bin", "text/plain");
@@ -13059,6 +13155,9 @@ TEST_F(NSFSUpgradeTest, ReStagesAnUploadInFlight)
  * name. */
 TEST_F(NSFSUpgradeTest, ConversionRemovesTheirEmptiedTempDirectory)
 {
+  if (!nsfs::have_credential_capabilities(nullptr)) {
+    GTEST_SKIP() << "Skipping: Missing Capabilities";
+  }
   TestTree tree;
   make_noobaa_tree(bucket_path(), TreeShape::with_upload, tree);
   nb_object("beside.bin", "text/plain");
@@ -13120,6 +13219,9 @@ static nsfs::convert_cb_t stop_at_upload()
  * under it, and counts it.  The markers stay after completion. */
 TEST_F(NSFSUpgradeTest, AResumedWalkPassesAConvertedSubtree)
 {
+  if (!nsfs::have_credential_capabilities(nullptr)) {
+    GTEST_SKIP() << "Skipping: Missing Capabilities";
+  }
   TestTree tree;
   make_noobaa_tree(bucket_path(), TreeShape::with_upload, tree);
   nb_object("top.bin", "text/plain");
@@ -13165,6 +13267,9 @@ TEST_F(NSFSUpgradeTest, AResumedWalkPassesAConvertedSubtree)
  * conversion, and the walk goes through the subtree. */
 TEST_F(NSFSUpgradeTest, AMarkerNamingAnotherSetIsNotPassed)
 {
+  if (!nsfs::have_credential_capabilities(nullptr)) {
+    GTEST_SKIP() << "Skipping: Missing Capabilities";
+  }
   TestTree tree;
   make_noobaa_tree(bucket_path(), TreeShape::with_upload, tree);
   nb_object("a/one.bin", "text/plain");
@@ -13190,6 +13295,9 @@ TEST_F(NSFSUpgradeTest, AMarkerNamingAnotherSetIsNotPassed)
  * names a key's removal used to list whether or not they were there. */
 TEST_F(NSFSUpgradeTest, AWalkWritesNothingToAConvertedObject)
 {
+  if (!nsfs::have_credential_capabilities(nullptr)) {
+    GTEST_SKIP() << "Skipping: Missing Capabilities";
+  }
   nb_object("top.bin", "text/plain");
   nb_object("d/inner.bin", "text/plain");
   {
@@ -13247,6 +13355,9 @@ served_as(rgw::sal::Bucket* bucket, const DoutPrefixProvider* dpp,
  * appears (DECISIONS.md 2026-10-13). */
 TEST_F(NSFSUpgradeTest, AnEmptyDirectoryObjectKeepsItsETagAcrossAStop)
 {
+  if (!nsfs::have_credential_capabilities(nullptr)) {
+    GTEST_SKIP() << "Skipping: Missing Capabilities";
+  }
   nb_folder("photos", "application/x-directory");
   const auto before = served_as(bucket.get(), env->dpp, "photos/");
   ASSERT_FALSE(before.first.empty());
@@ -13273,6 +13384,9 @@ TEST_F(NSFSUpgradeTest, AnEmptyDirectoryObjectKeepsItsETagAcrossAStop)
  * the sentinel for NooBaa's and record none. */
 TEST_F(NSFSUpgradeTest, AResumedWalkRecordsTheETagOfAnEmptyDirectoryObject)
 {
+  if (!nsfs::have_credential_capabilities(nullptr)) {
+    GTEST_SKIP() << "Skipping: Missing Capabilities";
+  }
   nb_folder("photos", "application/x-directory");
   const auto before = served_as(bucket.get(), env->dpp, "photos/");
   ASSERT_FALSE(before.first.empty());
@@ -13300,6 +13414,9 @@ TEST_F(NSFSUpgradeTest, AResumedWalkRecordsTheETagOfAnEmptyDirectoryObject)
  * the profile it is converting to still resumes it. */
 TEST_F(NSFSUpgradeTest, AConvertingBucketKeepsItsProfile)
 {
+  if (!nsfs::have_credential_capabilities(nullptr)) {
+    GTEST_SKIP() << "Skipping: Missing Capabilities";
+  }
   TestTree tree;
   make_noobaa_tree(bucket_path(), TreeShape::with_upload, tree);
   nb_object("a/one.bin", "text/plain");
@@ -13333,6 +13450,9 @@ TEST_F(NSFSUpgradeTest, AConvertingBucketKeepsItsProfile)
  * either. */
 TEST_F(NSFSUpgradeTest, AnUploadListedBeforeTheUpgradeCompletesAfterIt)
 {
+  if (!nsfs::have_credential_capabilities(nullptr)) {
+    GTEST_SKIP() << "Skipping: Missing Capabilities";
+  }
   TestTree tree;
   make_noobaa_tree(bucket_path(), TreeShape::with_upload, tree);
 
@@ -13656,6 +13776,9 @@ TEST_F(NSFSBucketTest, AVersionedWriteOverALinkMakesNoVersionOfIt)
  * an invalidation, or a fix to conversion, is needed. */
 TEST_F(NSFSUpgradeTest, AListingCachedBeforeTheUpgradeEqualsOneBuiltAfterIt)
 {
+  if (!nsfs::have_credential_capabilities(nullptr)) {
+    GTEST_SKIP() << "Skipping: Missing Capabilities";
+  }
   bucket->get_info().flags |= BUCKET_VERSIONED;
   /* as adoption's first step writes it from NooBaa's record */
   rgw::sal::Attrs none;
@@ -13721,6 +13844,9 @@ TEST_F(NSFSUpgradeTest, AListingCachedBeforeTheUpgradeEqualsOneBuiltAfterIt)
  * N" would then describe bytes that are no longer there. */
 TEST_F(NSFSUpgradeTest, ReStagingDropsCachedPartsWhosePlacementChanged)
 {
+  if (!nsfs::have_credential_capabilities(nullptr)) {
+    GTEST_SKIP() << "Skipping: Missing Capabilities";
+  }
   TestTree tree;
   make_noobaa_tree(bucket_path(), TreeShape::with_upload, tree);
   ASSERT_GE(tree.parts, 2u);
@@ -13765,6 +13891,9 @@ TEST_F(NSFSUpgradeTest, ReStagingDropsCachedPartsWhosePlacementChanged)
 /* Every part is reported, and a stop inside one leaves the rest. */
 TEST_F(NSFSUpgradeTest, ReportsPartsAndStopsInsideAnUpload)
 {
+  if (!nsfs::have_credential_capabilities(nullptr)) {
+    GTEST_SKIP() << "Skipping: Missing Capabilities";
+  }
   TestTree tree;
   make_noobaa_tree(bucket_path(), TreeShape::with_upload, tree);
 
@@ -13802,6 +13931,9 @@ TEST_F(NSFSUpgradeTest, ReportsPartsAndStopsInsideAnUpload)
  * the next run can find it. */
 TEST_F(NSFSUpgradeTest, StoppingMidUploadKeepsNooBaaStaging)
 {
+  if (!nsfs::have_credential_capabilities(nullptr)) {
+    GTEST_SKIP() << "Skipping: Missing Capabilities";
+  }
   TestTree tree;
   make_noobaa_tree(bucket_path(), TreeShape::with_upload, tree);
 
@@ -13854,6 +13986,9 @@ TEST_F(NSFSUpgradeTest, StoppingMidUploadKeepsNooBaaStaging)
  */
 TEST_F(NSFSUpgradeTest, AnUploadIsListedThroughoutTheConversion)
 {
+  if (!nsfs::have_credential_capabilities(nullptr)) {
+    GTEST_SKIP() << "Skipping: Missing Capabilities";
+  }
   TestTree tree;
   make_noobaa_tree(bucket_path(), TreeShape::with_upload, tree);
 
@@ -13898,6 +14033,9 @@ TEST_F(NSFSUpgradeTest, AnUploadIsListedThroughoutTheConversion)
  */
 TEST_F(NSFSUpgradeTest, HoldsOffMutationsAndNotReads)
 {
+  if (!nsfs::have_credential_capabilities(nullptr)) {
+    GTEST_SKIP() << "Skipping: Missing Capabilities";
+  }
   /* the rejection is what is under test, not how long it takes to
    * arrive;  the production wait would put five seconds in the suite */
   driver->set_gate_waits(std::chrono::milliseconds(20),
@@ -13958,6 +14096,9 @@ TEST_F(NSFSUpgradeTest, HoldsOffMutationsAndNotReads)
  * adopted.  Resumed and finished, the same write is taken. */
 TEST_F(NSFSUpgradeTest, AStoppedConversionReopensTheGate)
 {
+  if (!nsfs::have_credential_capabilities(nullptr)) {
+    GTEST_SKIP() << "Skipping: Missing Capabilities";
+  }
   nb_object("a.bin", "text/plain");
   nb_object("b.bin", "text/plain");
 
@@ -13994,6 +14135,9 @@ TEST_F(NSFSUpgradeTest, AStoppedConversionReopensTheGate)
  * first is not already doing. */
 TEST_F(NSFSUpgradeTest, RejectsASecondConversion)
 {
+  if (!nsfs::have_credential_capabilities(nullptr)) {
+    GTEST_SKIP() << "Skipping: Missing Capabilities";
+  }
   nb_object("a.bin", "text/plain");
 
   int inner = 0;
@@ -14268,6 +14412,9 @@ TEST_F(NSFSStrongBucketTest, AnFSIOClonedObjectCarriesTheObjectMode)
  */
 TEST_F(NSFSUpgradeTest, ReissuingTheSameProfileResumes)
 {
+  if (!nsfs::have_credential_capabilities(nullptr)) {
+    GTEST_SKIP() << "Skipping: Missing Capabilities";
+  }
   for (int i = 0; i < 4; ++i) {
     nb_object("obj-" + std::to_string(i) + ".bin", "text/plain");
   }
@@ -14314,6 +14461,9 @@ TEST_F(NSFSUpgradeTest, ReissuingTheSameProfileResumes)
  * rewrite runs. */
 TEST_F(NSFSUpgradeTest, ReportsTheProfileAndTheConvertingState)
 {
+  if (!nsfs::have_credential_capabilities(nullptr)) {
+    GTEST_SKIP() << "Skipping: Missing Capabilities";
+  }
   nb_object("a.bin", "text/plain");
   nb_object("b.bin", "text/plain");
 
@@ -20420,6 +20570,9 @@ TEST_F(NooBaaAbandonTest, AnAbandonedRecordIsNotAdoptedByName)
  * since nothing writes a bucket not taken over. */
 TEST_F(NooBaaAbandonTest, APartlyConvertedBucketCanBeAbandoned)
 {
+  if (!nsfs::have_credential_capabilities(nullptr)) {
+    GTEST_SKIP() << "Skipping: Missing Capabilities";
+  }
   ASSERT_EQ(ask({{"identities", "true"}})["ran"], "true");
   /* adoption's first step alone:  the bucket's state written, the
    * bucket not marked */

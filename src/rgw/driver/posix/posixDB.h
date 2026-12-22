@@ -3,8 +3,6 @@
 
 #pragma once
 
-#include "driver/rados/rgw_bucket.h"
-
 #include <errno.h>
 #include <stdlib.h>
 #include <string>
@@ -22,8 +20,6 @@
 #include "global/global_init.h"
 #include "common/ceph_context.h"
 #include "rgw_multi.h"
-
-#include "driver/rados/rgw_obj_manifest.h" // FIXME: subclass dependency
 
 namespace rgw::sal {
   class DBStoreRole;
