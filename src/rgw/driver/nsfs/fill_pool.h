@@ -3,10 +3,12 @@
 
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -144,6 +146,53 @@ public:
     return true;
   }
 };
+
+/* fn(i) for every i below `n`, `chunk` of them at a time, on the pool's
+ * threads and on this one;  returns when all are done.  `fn` must not
+ * throw.
+ *
+ * This thread works too, and waits only for chunks a thread has taken, so
+ * a pool busy with a fill delays it by nothing it has queued:  a task
+ * that starts after the last chunk was taken returns without touching
+ * this frame. */
+template <typename F>
+void pooled_for_each(FillPool& pool, size_t n, size_t chunk, F&& fn)
+{
+  const size_t chunks = (n + chunk - 1) / chunk;
+  struct Shared {
+    std::atomic<size_t> next{0};
+    std::mutex m;
+    std::condition_variable cv;
+    size_t done{0};			/* chunks, under m */
+  };
+  auto s = std::make_shared<Shared>();
+  auto work = [s, f = &fn, n, chunk, chunks] {
+    size_t mine = 0;
+    for (size_t c; (c = s->next.fetch_add(1)) < chunks; ++mine) {
+      const size_t end = std::min(n, (c + 1) * chunk);
+      for (size_t i = c * chunk; i < end; ++i) {
+	(*f)(i);
+      }
+    }
+    if (mine > 0) {
+      std::lock_guard l{s->m};
+      s->done += mine;
+      if (s->done == chunks) {
+	s->cv.notify_all();
+      }
+    }
+  };
+  const size_t helpers = (chunks > 1) ? std::min(pool.size(), chunks - 1) : 0;
+  try {
+    for (size_t i = 0; (i < helpers) && pool.submit(work); ++i) {
+    }
+  } catch (const std::exception&) {
+    /* fewer helpers:  this thread takes what they do not */
+  }
+  work();
+  std::unique_lock l{s->m};
+  s->cv.wait(l, [&] { return s->done == chunks; });
+}
 
 /* the process's, started and stopped by NSFSDriver */
 inline FillPool& fill_pool()

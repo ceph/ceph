@@ -10,6 +10,7 @@
 #include <optional>
 #include <set>
 #include <tuple>
+#include <unordered_map>
 #include <vector>
 #include <string>
 #include <string_view>
@@ -473,6 +474,23 @@ struct Revalidation {
    * where no file does */
   virtual int stat_entry(const DoutPrefixProvider* dpp, optional_yield y,
 			 B* b, const std::string& name, EntryStat& st) = 0;
+
+  /* What stat_entries() returns of one name:  stat_entry()'s result. */
+  struct EntryResult {
+    int ret{0};
+    EntryStat st;
+  };
+  /* how many stats the driver makes at once;  1, and the walk asks for
+   * each entry as it reaches it */
+  virtual size_t stat_width() const { return 1; }
+  /* stat_entry() for each of `names`, in any order;  `out` is as long */
+  virtual void stat_entries(const DoutPrefixProvider* dpp, optional_yield y,
+			    B* b, const std::vector<std::string>& names,
+			    std::vector<EntryResult>& out) {
+    for (size_t i = 0; i < names.size(); ++i) {
+      out[i].ret = stat_entry(dpp, y, b, names[i], out[i].st);
+    }
+  }
 
   /* For the watcher, which names paths under the bucket's directory.
    * The name read_dir() gives the file, or the directory (`is_dir`), at
@@ -1034,7 +1052,10 @@ public:
     } /* fill */
 
   int list_bucket(const DoutPrefixProvider* dpp, optional_yield y, B* sal_bucket,
-		  std::string marker, list_bucket_each_t each_func) {
+		  std::string marker, list_bucket_each_t each_func,
+		  size_t expect = 0) {
+    /* `expect`:  how many entries the caller is likely to take, 0 where
+     * it cannot say;  it bounds what a revalidating walk reads ahead */
 
     using namespace LMDBSafe;
 
@@ -1067,7 +1088,8 @@ public:
     /*! LOCKED */
 
     if (revalidating(sal_bucket)) {
-      return walk_revalidating(dpp, y, b, sal_bucket, marker, each_func);
+      return walk_revalidating(dpp, y, b, sal_bucket, marker, each_func,
+			       expect);
     }
 
     try {
@@ -1467,16 +1489,76 @@ public:
     touched.clear();
   }
 
+  using EntryResult = typename Revalidation<B>::EntryResult;
+
+  /* An entry's stat, made ahead of the walk, and when it was asked for. */
+  struct Ahead {
+    EntryResult res;
+    int64_t at{0};
+  };
+
+  static constexpr size_t AHEAD_MIN = 32;
+  static constexpr size_t AHEAD_MAX = 1024;
+
+  /* Stat the file of `first`, whose entry the walk is at (`at_key`), and
+   * those of the entries after it the walk will compare, `want` keys at
+   * most, together. */
+  template <typename TxnT>
+  void stat_ahead(const DoutPrefixProvider* dpp, optional_yield y,
+		  BucketCacheEntry<D, B, YP>* b, B* sal_bucket, TxnT& txn,
+		  std::string_view at_key, const std::string& first,
+		  size_t want, int64_t now, int64_t ival_ns,
+		  const std::set<std::string>& entries_checked,
+		  std::unordered_map<std::string, Ahead>& ahead) {
+    using namespace LMDBSafe;
+    std::vector<std::string> names{first};
+    if (want > 1) {
+      auto cursor = txn->getCursor(b->dbi);
+      MDBOutVal key, data;
+      const std::string from{at_key};
+      int rc = cursor.lower_bound(MDBInVal(from), key, data);
+      for (size_t n = 1; (rc == MDB_SUCCESS) && (n < want); ++n) {
+	rc = cursor.get(key, data, MDB_NEXT);
+	if (rc != MDB_SUCCESS) {
+	  break;
+	}
+	const std::string_view kv = key.get<std::string_view>();
+	std::string name{kv.substr(0, kv.find('\0'))};
+	rgw_bucket_dir_entry bde{};
+	EntryStat st;
+	if ((deser_entry(data.get<std::string_view>(), bde, &st).code ==
+	     std::errc{0}) &&
+	    compares(bde, name) && ((now - st.checked_ns) >= ival_ns) &&
+	    (name != names.back()) && !entries_checked.contains(name) &&
+	    !ahead.contains(name)) {
+	  names.push_back(std::move(name));
+	}
+      }
+    }
+    const int64_t at = revalidation_now_ns();
+    std::vector<EntryResult> out(names.size());
+    rv->stat_entries(dpp, y, sal_bucket, names, out);
+    for (size_t i = 0; i < names.size(); ++i) {
+      ahead.insert_or_assign(std::move(names[i]), Ahead{out[i], at});
+    }
+  }
+
   /* The listing walk, checking the tree as it goes:  a directory as the
    * walk enters it, a current entry at most once per entry interval.  A
    * change is applied between read transactions:  the walk stops before
    * the key that found it, brings the cache up to date, and resumes after
    * the last key it returned.  Each directory and entry is checked once a
-   * page, so a page ends however busy the tree. */
+   * page, so a page ends however busy the tree.
+   *
+   * Where the driver makes several stats at once, the walk asks for those
+   * of the entries ahead of it, a few at first and twice as many each
+   * time, so that what a page asks for and does not use is no more than
+   * what it used.  An entry found changed by such a stat is stat'd again:
+   * it may have been rebuilt since. */
   int walk_revalidating(const DoutPrefixProvider* dpp, optional_yield y,
 			BucketCacheEntry<D, B, YP>* b, B* sal_bucket,
 			const std::string& marker,
-			list_bucket_each_t& each_func) {
+			list_bucket_each_t& each_func, size_t expect) {
     using namespace LMDBSafe;
     const auto ival = rv->entry_interval();
     const int64_t ival_ns = ival
@@ -1489,6 +1571,10 @@ public:
     std::set<std::string> checked;		/* directories, this page */
     std::set<std::string> entries_checked;	/* names, this page */
     std::vector<Touched> touched;
+    std::unordered_map<std::string, Ahead> ahead;	/* stats not yet used */
+    const bool look_ahead = rv->stat_width() > 1;
+    size_t ahead_n = AHEAD_MIN;
+    size_t seen = 0;				/* entries given to each_func */
     std::string pos{marker};	/* resume here:  inclusive until a key is returned */
     bool inclusive = true;
     std::string after{marker.substr(0, marker.find('\0'))};
@@ -1539,16 +1625,35 @@ public:
 	      ((now - st.checked_ns) >= ival_ns) &&
 	      entries_checked.emplace(name).second) {
 	    ++entry_check_count;
-	    EntryStat cur;
-	    const int r = rv->stat_entry(dpp, y, sal_bucket, std::string{name},
-					 cur);
+	    const std::string n{name};
+	    auto it = ahead.find(n);
+	    if (it == ahead.end()) {
+	      size_t want = 1;
+	      if (look_ahead) {
+		want = (expect > seen) ? std::min(ahead_n, expect - seen)
+		  : ahead_n;
+		ahead_n = std::min(ahead_n * 2, AHEAD_MAX);
+	      }
+	      stat_ahead(dpp, y, b, sal_bucket, txn, kv, n, want, now, ival_ns,
+			 entries_checked, ahead);
+	      it = ahead.find(n);
+	    }
+	    int r = it->second.res.ret;
+	    EntryStat cur = it->second.res.st;
+	    int64_t at = it->second.at;
+	    ahead.erase(it);
+	    if (look_ahead &&
+		((r == -ENOENT) || ((r == 0) && !st.same_file(cur)))) {
+	      at = revalidation_now_ns();
+	      r = rv->stat_entry(dpp, y, sal_bucket, n, cur);
+	    }
 	    if ((r == -ENOENT) || ((r == 0) && !st.same_file(cur))) {
 	      rebuild.emplace(name);
 	      break;
 	    }
 	    if (r == 0) {
 	      EntryStat nst = st;
-	      nst.checked_ns = now;
+	      nst.checked_ns = at;
 	      std::string v;
 	      if (ser_entry(bde, nst, v).code == std::errc{0}) {
 		touched.push_back({std::string{kv}, std::string{sv},
@@ -1559,6 +1664,7 @@ public:
 	  pos.assign(kv);
 	  inclusive = false;
 	  after.assign(name);
+	  ++seen;
 	  if (!each_func(bde)) {
 	    done = true;
 	    break;
