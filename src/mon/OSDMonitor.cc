@@ -10425,12 +10425,20 @@ int OSDMonitor::prepare_replica_crush_rule(
     return r;
   }
   const string name = replica_rule_name(poolstr, replica);
-  const int err = crush_rule_create_replica(
-    name, crush.get_item_name(placement.root), p.get_num_zones(), replica,
-    crush.get_type_name(placement.zone_type),
-    crush.get_type_name(placement.osd_type), placement.device_class, false,
-    crush_rule, ss);
-  return handle_crush_rule_creation_result(err, name);
+  ostringstream create_ss;
+  const int err = handle_crush_rule_creation_result(
+    crush_rule_create_replica(
+      name, crush.get_item_name(placement.root), p.get_num_zones(), replica,
+      crush.get_type_name(placement.zone_type),
+      crush.get_type_name(placement.osd_type), placement.device_class, false,
+      crush_rule, &create_ss),
+    name);
+  if (err < 0 && err != -EAGAIN) {
+    *ss << "pool '" << poolstr << "': cannot create crush rule " << name
+        << ": ";
+  }
+  *ss << create_ss.str();
+  return err;
 }
 
 int OSDMonitor::prepare_num_zones_crush_rule(
@@ -10459,9 +10467,12 @@ int OSDMonitor::prepare_num_zones_crush_rule(
   }
   const bool erasure = p.is_erasure();
   const bool zones = n > 1;
-  return prepare_pool_crush_rule(
+  const string ec_rule_name =
+    erasure ? poolstr + (zones ? "-stretch" : "-single-zone") : "";
+  ostringstream create_ss;
+  const int r = prepare_pool_crush_rule(
     p.get_type(), poolstr, erasure ? p.erasure_code_profile : "",
-    erasure ? poolstr + (zones ? "-stretch" : "-single-zone") : "", n,
+    ec_rule_name, n,
     placement.root,
     zones ? cmd_getval_or<int64_t>(cmdmap, "replica", d.replica) : 0,
     zones ? placement.zone_failure_domain : "", placement.osd_failure_domain,
@@ -10469,7 +10480,18 @@ int OSDMonitor::prepare_num_zones_crush_rule(
     cmdmap.contains("root") || cmdmap.contains("osd_failure_domain") ||
       cmdmap.contains("class") ||
       cmd_getval_or<bool>(cmdmap, "no_class", false),
-    crush_rule, ss);
+    crush_rule, &create_ss);
+  if (r < 0 && r != -EAGAIN) {
+    *ss << "pool '" << poolstr << "': ";
+    // a replicated pool over zones gets a rule named after it; one in a
+    // single zone may get the default rule instead
+    if (erasure || zones) {
+      *ss << "cannot create crush rule "
+          << (erasure ? ec_rule_name : poolstr) << ": ";
+    }
+  }
+  *ss << create_ss.str();
+  return r;
 }
 
 // The pg_temp, primary_temp and pg_upmap of the pool's PGs name an OSD for
