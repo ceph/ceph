@@ -2,7 +2,6 @@ add_executable(crimson-osd
   attr_cache_update.cc
   backfill_state.cc
   ec_backend.cc
-  ec_read_reply.cc
   ec_recovery_backend.cc
   heartbeat.cc
   lsan_suppressions.cc
@@ -58,6 +57,7 @@ add_executable(crimson-osd
   ${PROJECT_SOURCE_DIR}/src/objclass/class_api.cc
   ${PROJECT_SOURCE_DIR}/src/osd/ClassHandler.cc
   ${PROJECT_SOURCE_DIR}/src/osd/ECCommon.cc
+  ${PROJECT_SOURCE_DIR}/src/osd/ECReadReply.cc
   ${PROJECT_SOURCE_DIR}/src/osd/ECExtentCache.cc
   ${PROJECT_SOURCE_DIR}/src/osd/ECUtil.cc
   ${PROJECT_SOURCE_DIR}/src/osd/ECUtilL.cc

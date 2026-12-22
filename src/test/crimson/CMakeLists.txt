@@ -159,7 +159,7 @@ add_ceph_unittest(unittest-crimson-scrub
 
 add_executable(unittest-crimson-ec-read-reply
   test_ec_read_reply.cc
-  ${PROJECT_SOURCE_DIR}/src/crimson/osd/ec_read_reply.cc
+  ${PROJECT_SOURCE_DIR}/src/osd/ECReadReply.cc
   ${PROJECT_SOURCE_DIR}/src/osd/ECUtil.cc)
 target_link_libraries(
   unittest-crimson-ec-read-reply
