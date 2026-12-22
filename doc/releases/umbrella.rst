@@ -7,7 +7,7 @@ Umbrella is the 21st stable release of Ceph.
 v21.2.2 Umbrella
 ================
 
-This is the second minor release in the Umbrella series. We recommend that all users update to this release.
+This is the second minor release in the Umbrella series.
 
 Release Date
 ------------
@@ -27,7 +27,7 @@ Changelog
 v21.2.1 Umbrella
 ================
 
-This is the first backport release in the Umbrella series. We recommend that all users update to this release.
+This is the first backport release in the Umbrella series.
 
 Release Date
 ------------

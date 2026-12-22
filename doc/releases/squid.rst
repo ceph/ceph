@@ -7,7 +7,7 @@ Squid is the 19th stable release of Ceph.
 v19.2.8 Squid
 =============
 
-This is the eighth minor release in the Squid series. We recommend that all users update to this release.
+This is the eighth minor release in the Squid series.
 
 Release Date
 ------------
@@ -29,7 +29,7 @@ Changelog
 v19.2.7 Squid
 =============
 
-This is the seventh backport release in the Squid series. We recommend that all users update to this release.
+This is the seventh backport release in the Squid series.
 
 Release Date
 ------------
@@ -231,7 +231,7 @@ Changelog
 v19.2.6 Squid
 =============
 
-This is the sixth minor release in the Squid series. We recommend that all users update to this release.
+This is the sixth minor release in the Squid series.
 
 Release Date
 ------------
@@ -268,7 +268,6 @@ Changelog
 v19.2.5 Squid
 =============
 This is the fifth backport release in the Squid series.
-We recommend that all users update to this release.
 
 Release Date
 ------------
@@ -349,7 +348,6 @@ Changelog
 v19.2.4 Squid
 =============
 This is the fourth backport release in the Squid series.
-We recommend that all users update to this release.
 
 Release Date
 ------------
@@ -713,7 +711,6 @@ Changelog
 v19.2.3 Squid
 =============
 This is the third backport release in the Squid series.
-We recommend that all users update to this release.
 
 Release Date
 ------------
@@ -1212,7 +1209,6 @@ Changelog
 v19.2.2 Squid
 =============
 This is the second hotfix release in the Squid series.
-We recommend that all users update to this release.
 
 .. warning:: Upgrade to Squid v19.2.2. Do not upgrade to Squid v19.2.1.
 

@@ -8,7 +8,7 @@ Quincy Tentacles from Spongebob Squarepants.
 v17.2.9 Quincy
 ==============
 
-This is the ninth backport (hotfix) release in the Quincy series. We recommend that all users update to this release.
+This is the ninth backport (hotfix) release in the Quincy series.
 
 Please be aware that this hotfix was finalized after its end-of-life (EOL) declaration and subsequent removal from the build system. As a result, container builds were not created, and the hotfix has only been subject to limited testing.
 
@@ -42,8 +42,7 @@ Changelog
 v17.2.8 Quincy
 ==============
 
-This is the eighth, and expected to be last, backport release in the Quincy series. We recommend
-that all users update to this release.
+This is the eighth, and expected to be last, backport release in the Quincy series.
 
 v17.2.8 will have RPM/centos 9 packages instead of RPM/centos 8 built.
 
@@ -802,8 +801,7 @@ Changelog
 v17.2.7 Quincy
 ==============
 
-This is the seventh backport release in the Quincy series. We recommend
-that all users update to this release.
+This is the seventh backport release in the Quincy series.
 
 Notable Changes
 ---------------
@@ -1395,8 +1393,7 @@ Changelog
 v17.2.6 Quincy
 ==============
 
-This is the sixth backport release in the Quincy series. We recommend
-that all users update to this release.
+This is the sixth backport release in the Quincy series.
 
 Notable Changes
 ---------------
@@ -1926,7 +1923,6 @@ v17.2.5 Quincy
 ==============
 
 This is a hotfix release that addresses missing commits in the 17.2.4 release.
-We recommend that all users update to this release.
 
 Related tracker: https://tracker.ceph.com/issues/57858
 
@@ -1960,8 +1956,7 @@ Changelog
 v17.2.4 Quincy
 ==============
 
-This is the fourth backport release in the Quincy series. We recommend
-that all users update to this release.
+This is the fourth backport release in the Quincy series.
 
 Notable Changes
 ---------------

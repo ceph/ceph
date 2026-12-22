@@ -21,7 +21,7 @@ Tentacle is the 20th stable release of Ceph.
 v20.2.6 Tentacle
 ================
 
-This is the sixth minor release in the Tentacle series. We recommend that all users update to this release.
+This is the sixth minor release in the Tentacle series.
 
 Release Date
 ------------
@@ -43,7 +43,7 @@ Changelog
 v20.2.5 Tentacle
 ================
 
-This is the fifth minor release in the Tentacle series. We recommend that all users update to this release.
+This is the fifth minor release in the Tentacle series.
 
 Release Date
 ------------
@@ -307,7 +307,7 @@ Changelog
 v20.2.4 Tentacle
 ================
 
-This is the fourth minor release in the Tentacle series. We recommend that all users update to this release.
+This is the fourth minor release in the Tentacle series.
 
 Release Date
 ------------
@@ -344,7 +344,7 @@ Changelog
 v20.2.3 Tentacle
 ================
 
-This is the third minor release in the Tentacle series. We recommend that all users update to this release.
+This is the third minor release in the Tentacle series.
 
 Release Date
 ------------
@@ -569,7 +569,7 @@ Changelog
 v20.2.2 Tentacle
 ================
 
-This is the second minor release in the Tentacle series. We recommend that all users update to this release.
+This is the second minor release in the Tentacle series.
 
 Release Date
 ------------
@@ -817,7 +817,7 @@ Changelog
 v20.2.1 Tentacle
 ================
 
-This is the first minor release in the Tentacle series. We recommend that all users update to this release.
+This is the first minor release in the Tentacle series.
 
 Release Date
 ------------

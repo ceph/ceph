@@ -7,7 +7,7 @@ Reef is the 18th stable release of Ceph. It is named after the reef squid (Sepio
 v18.2.8 Reef
 ============
 
-This is the eighth, and expected to be last, backport release in the Reef series. We recommend that all users update to this release.
+This is the eighth, and expected to be last, backport release in the Reef series.
 
 Release Date
 ------------
@@ -469,7 +469,7 @@ Changelog
 
 v18.2.7 Reef
 ============
-This is the seventh backport (hotfix) release in the Reef series. We recommend that all users update to this release.
+This is the seventh backport (hotfix) release in the Reef series.
 
 Release Date
 ------------
@@ -499,7 +499,7 @@ Changelog
 v18.2.6 Reef
 ============
 
-This is the sixth backport (hotfix) release in the Reef series. We recommend that all users update to this release.
+This is the sixth backport (hotfix) release in the Reef series.
 
 Release Date
 ------------
@@ -524,7 +524,7 @@ Changelog
 v18.2.5 Reef
 ============
 
-This is the fifth backport release in the Reef series. We recommend that all users update to this release.
+This is the fifth backport release in the Reef series.
 
 Release Date
 ------------
@@ -1269,7 +1269,7 @@ Changelog
 v18.2.4 Reef
 ============
 
-This is the fourth backport release in the Reef series. We recommend that all users update to this release.
+This is the fourth backport release in the Reef series.
 
 An early build of this release was accidentally exposed and packaged as 18.2.3 by the Debian project in April.
 That 18.2.3 release should not be used. The official release was re-tagged as v18.2.4 to avoid
@@ -1731,7 +1731,7 @@ v18.2.1 Reef
 ============
 
 This is the first backport release in the Reef series, and the first with Debian packages,
-for Debian Bookworm. We recommend that all users update to this release.
+for Debian Bookworm.
 
 Release Date
 ------------
